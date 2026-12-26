@@ -1,56 +1,121 @@
-//! What's known about the rows of a table.
+//! What's known about rows.
 
-use super::{Bounds, Exact, Type};
+use super::{Arithmetic, Bounds, ColumnType, Exact, Expr, Type};
 
+/// What's known about some rows: those of a table, the result of a query, or groups. All of it is certain, apart from the estimate.
 #[derive(Clone, Debug, PartialEq)]
+pub struct Facts {
+    /// There are never more rows than this. For everything that would give wrong results if there were: whether counts fit in
+    /// 32 bits and sums in 64, and the bounds of both.
+    pub most_rows: usize,
+    pub estimated_rows: Estimate,
+    pub columns: Vec<Column>,
+}
+
+/// About how many rows there are, which can be far off. Only for choosing what's probably faster.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Estimate(pub usize);
+
+/// What a column of these rows is like. If it has floats, the bounds are about their [order](super::float_order), unlike those of an expression.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Column {
-    pub name: String,
     pub ty: Type,
-    pub nullable: bool,
-    /// All values are between these two. For floats, that's about their [order](float_order).
-    pub min: i64,
-    pub max: i64,
+    pub bounds: Bounds,
 }
 
 impl Column {
-    /// A column that can have any value that fits.
-    pub fn new(name: impl Into<String>, ty: Type, nullable: bool) -> Self {
-        let (min, max) = Column::widest(ty);
-        Column { name: name.into(), ty, nullable, min, max }
+    /// Whatever a file says about it, no value is outside of its type.
+    pub fn new(ty: Type, known: Bounds) -> Self {
+        let range = Exact::from(known);
+        // Dates and timestamps can also be infinite.
+        let range = if matches!(ty, Type::Date | Type::Timestamp | Type::TimestampNs) { range.within(Bounds::ANY) } else { range.within(ty.limits()) };
+        Column { ty, bounds: Bounds { nullable: known.nullable, ..range } }
     }
 
-    /// What `min` and `max` are if nothing is known about the values.
+    /// It can have any value that fits.
+    pub fn any(ty: Type, nullable: bool) -> Self {
+        let (min, max) = Column::widest(ty);
+        Column::new(ty, Bounds { min, max, nullable })
+    }
+
+    /// The smallest and largest number if nothing is known about the values.
     pub fn widest(ty: Type) -> (i64, i64) {
         let stored = ty.stored();
         if ty.is_float() { (-stored.infinity(), stored.infinity() + 1) } else { (stored.min(), stored.max()) }
     }
+}
 
-    /// Also about the order of floats, unlike the bounds of an expression.
-    pub fn bounds(&self) -> Bounds {
-        let known = Exact::from(Bounds::new(self.min, self.max));
-        // Dates and timestamps can also be infinite.
-        let range = if matches!(self.ty, Type::Date | Type::Timestamp | Type::TimestampNs) { known.within(Bounds::ANY) } else { known.within(self.ty.limits()) };
-        Bounds { nullable: self.nullable, ..range }
+impl Facts {
+    /// If it's known how many rows there are.
+    pub fn exact(rows: usize, columns: Vec<Column>) -> Self {
+        Facts { most_rows: rows, estimated_rows: Estimate(rows), columns }
+    }
+
+    /// Nothing but the types of the columns.
+    pub fn unknown(types: impl IntoIterator<Item = Type>) -> Self {
+        // A larger number could rule out plans that are possible.
+        Facts::exact(u32::MAX as usize, types.into_iter().map(|ty| Column::any(ty, true)).collect())
+    }
+
+    /// How many rows several ones have together, or how many the largest one has: `both` says that for two of them.
+    pub fn rows<'a>(all: impl Iterator<Item = &'a Facts>, both: fn(usize, usize) -> usize) -> (usize, Estimate) {
+        all.fold((0, Estimate(0)), |(most, about), facts| (both(most, facts.most_rows), Estimate(both(about.0, facts.estimated_rows.0))))
+    }
+
+    /// Of a column.
+    pub fn of(&self, column: usize) -> Bounds {
+        self.columns[column].bounds
+    }
+
+    /// Of all of them.
+    pub fn all_bounds(&self) -> Vec<Bounds> {
+        self.columns.iter().map(|column| column.bounds).collect()
+    }
+
+    /// Of the value that is calculated for an expression.
+    pub fn bounds(&self, expr: &Expr) -> Bounds {
+        let known = |number: usize| self.of(number);
+        expr.simplified(&known).bounds(&known)
+    }
+
+    pub fn can_fail(&self, expr: &Expr) -> bool {
+        expr.can_fail(&|number| self.of(number))
+    }
+
+    /// How values are stored for each group.
+    pub fn stored(&self, expr: &Expr) -> ColumnType {
+        if self.bounds(expr).is_narrow() { ColumnType::Int32 } else { ColumnType::Int64 }
+    }
+
+    pub fn count_bounds(&self) -> Bounds {
+        Bounds::new(0, self.most_rows as i64)
+    }
+
+    /// All values that the sum of an expression can have, also of only some of the rows.
+    pub fn sum_bounds(&self, expr: &Expr) -> Exact {
+        Arithmetic::Multiply.range(self.bounds(expr), self.count_bounds())
     }
 }
 
+/// What a query can use of a table.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Schema {
-    /// The table never has more rows than this. For everything that would give wrong results if it had: whether counts fit in
-    /// 32 bits and sums in 64, and the bounds of both.
-    pub most_rows: usize,
-    /// About how many there are, which can be far off. Only for choosing what's probably faster.
-    pub estimated_rows: usize,
-    pub columns: Vec<Column>,
+    pub facts: Facts,
+    /// Of its columns.
+    pub names: Vec<String>,
     pub unsupported: Vec<UnsupportedColumn>,
 }
 
 impl Schema {
+    /// All of its columns are supported.
+    pub fn new(names: impl IntoIterator<Item = impl Into<String>>, facts: Facts) -> Self {
+        Schema { facts, names: names.into_iter().map(Into::into).collect(), unsupported: vec![] }
+    }
+
     /// Columns with these names and types, about which nothing else is known yet.
-    pub fn unknown(columns: impl Iterator<Item = (String, Type)>) -> Schema {
-        // A larger number could rule out plans that are possible.
-        let rows = u32::MAX as usize;
-        Schema { most_rows: rows, estimated_rows: rows, columns: columns.map(|(name, ty)| Column::new(name, ty, true)).collect(), unsupported: vec![] }
+    pub fn unknown(columns: impl IntoIterator<Item = (String, Type)>) -> Self {
+        let (names, types): (Vec<String>, Vec<Type>) = columns.into_iter().unzip();
+        Schema::new(names, Facts::unknown(types))
     }
 }
 

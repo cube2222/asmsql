@@ -1192,7 +1192,7 @@ mod tests {
         let long = |number| Expr::column(number, Type::Int64);
         // SELECT k, count(*), sum(v) FROM t GROUP BY k HAVING count(*) > 1
         let first = || Plan::Filter {
-            input: Box::new(Plan::Aggregate { input: Box::new(Plan::Scan { origin: Origin::Table(0), schema: table.schema() }), keys: vec![long(0)], sets: vec![], aggregates: vec![Aggregate::CountRows, Aggregate::Sum(long(1))] }),
+            input: Box::new(Plan::Aggregate { input: Box::new(Plan::Scan { origin: Origin::Table(0), facts: table.schema().facts }), keys: vec![long(0)], sets: vec![], aggregates: vec![Aggregate::CountRows, Aggregate::Sum(long(1))] }),
             predicate: Expr::compare(Comparison::Gt, long(1), Expr::constant(1, Type::Int64)),
         };
         let second = |keys: Vec<Expr>, aggregates: Vec<Aggregate>| Plan::Aggregate { input: Box::new(first()), keys, sets: vec![], aggregates };
@@ -1220,7 +1220,7 @@ mod tests {
         };
         // Not even that needs any rows.
         let empty = Table::from(MemoryTable::new(vec![("k".into(), MemoryColumn::int64(&[]))]));
-        let total = Plan::Aggregate { input: Box::new(Plan::Scan { origin: Origin::Table(0), schema: empty.schema() }), keys: vec![], sets: vec![], aggregates: vec![Aggregate::CountRows] };
+        let total = Plan::Aggregate { input: Box::new(Plan::Scan { origin: Origin::Table(0), facts: empty.schema().facts }), keys: vec![], sets: vec![], aggregates: vec![Aggregate::CountRows] };
         let total = Plan::Aggregate { input: Box::new(total), keys: vec![long(0)], sets: vec![], aggregates: vec![Aggregate::CountRows, Aggregate::Max(long(0))] };
         let pipelines = Pipelines::new(&Plan::Project { input: Box::new(total), columns: (0..3).map(long).collect() }, u32::MAX).unwrap();
         let rows = Engine::new(Options::default()).run_table(&empty, &pipelines, &QueryMemory::new(usize::MAX), &Cancel::new()).unwrap();

@@ -160,7 +160,7 @@ impl Joins {
             let (rows, mut then) = (&rows[..left.len()], rows[left.len()..].iter());
             let cost = |((candidate, left), rows): ((&Candidate, &Left), &f64)| {
                 // If only some of the rows are left, that's probably also about how many of the other ones have a match.
-                let share = (rows / self.tables[left.table].schema.estimated_rows.max(1) as f64).min(1.0);
+                let share = (rows / self.tables[left.table].facts.estimated_rows.0.max(1) as f64).min(1.0);
                 let after = candidate.then.map_or(0.0, |_| share * then.next().expect("it's one of these"));
                 rows + estimates.reading_texts(left, *rows) + after
             };
@@ -186,7 +186,7 @@ impl Joins {
     fn guess(&self, progress: &Progress, last: Option<usize>) -> Option<Stage> {
         let (ready, others) = self.candidates(progress, last);
         let candidates = if ready.is_empty() { others } else { ready };
-        let rows = |candidate: &Candidate| self.tables[candidate.stage.table].schema.estimated_rows;
+        let rows = |candidate: &Candidate| self.tables[candidate.stage.table].facts.estimated_rows;
         let best = candidates.into_iter().min_by_key(|candidate| (candidate.then.is_some(), rows(candidate), Reverse(candidate.stage.keys.len())));
         Some(Stage { filters: vec![], ..best?.stage })
     }
@@ -306,7 +306,7 @@ impl Joins {
                 return rows[1] / rows[0];
             }
             // If only some of its rows are left, that's probably also about how many of the keys are.
-            find(filter).rows as f64 / self.tables[filter].schema.estimated_rows.max(1) as f64
+            find(filter).rows as f64 / self.tables[filter].facts.estimated_rows.0.max(1) as f64
         };
         let mut checked = lookups.clone();
         for filter in filters {

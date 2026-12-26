@@ -2,7 +2,7 @@
 //! and conditions about a row and its match. See [`Link`](crate::Link).
 
 use super::Table;
-use crate::{Arithmetic, Bounds, Column, ColumnSource, Comparison, Expr, ExprKind, Finished, Joins, Keeps, LinkKind, PairFilter, RangeEnd, RangeFilter, RowFilter, Schema, Stage, Type, joins::{ColumnOf, find}};
+use crate::{Arithmetic, Bounds, Column, ColumnSource, Comparison, Expr, ExprKind, Facts, Finished, Joins, Keeps, LinkKind, PairFilter, RangeEnd, RangeFilter, RowFilter, Stage, Type, joins::{ColumnOf, find}};
 
 /// How the matches in a table are copied, if it's not just all of them.
 #[derive(Debug)]
@@ -97,7 +97,7 @@ impl Joins {
 
     /// Which rows of a stored table are left, given what has marked them.
     pub(super) fn conditions_of_marks(&self, table: usize, finished: &[Finished]) -> Vec<Expr> {
-        let first = self.tables[table].schema.columns.len() + find(table, finished).matches.len();
+        let first = self.tables[table].facts.columns.len() + find(table, finished).matches.len();
         let condition = |(number, link): (usize, usize)| {
             let is_marked = Expr::column(first + number, Type::Boolean);
             match self.links[link].kind {
@@ -164,15 +164,15 @@ impl Joins {
     }
 
     /// The columns of all inputs, with what's known about those of stored tables.
-    fn schema_of_pairs(&self, finished: &[Finished]) -> Schema {
-        let mut schema = self.schema(true);
+    fn facts_of_pairs(&self, finished: &[Finished]) -> Facts {
+        let mut facts = self.facts(true);
         for other in finished {
             for (number, bounds) in &other.columns {
-                let column = &mut schema.columns[self.tables[other.stage.table].first + number];
-                *column = Column { min: bounds.min, max: bounds.max, ..column.clone() };
+                let column = &mut facts.columns[self.tables[other.stage.table].first + number];
+                *column = Column::new(column.ty, Bounds { nullable: column.bounds.nullable, ..*bounds });
             }
         }
-        schema
+        facts
     }
 
     /// Conditions about rows of a table that is scanned, and of others that are stored. One of the latter is looked up.
@@ -180,8 +180,8 @@ impl Joins {
         let (range, covered) = self.range_filter(conditions, stored, own, table, finished).unzip();
         let others = conditions.iter().filter(|condition| !covered.iter().flatten().any(|covered| covered == *condition));
         let filter = others.cloned().reduce(Expr::and).map(|condition| {
-            let schema = self.schema_of_pairs(finished);
-            let scan = Table::new(&schema, Some(&condition)).scan();
+            let facts = self.facts_of_pairs(finished);
+            let scan = Table::new(&facts, Some(&condition)).scan();
             let sources = self.sources(&scan.columns, own, table, finished, &[]);
             RowFilter { scan, sources }
         });
@@ -198,9 +198,9 @@ impl Joins {
         if both.is_empty() {
             return None;
         }
-        let schema = self.schema_of_pairs(finished);
-        let known: Vec<_> = schema.columns.iter().map(|column| column.bounds()).collect();
-        let mut pairs = Table::new(&schema, None);
+        let facts = self.facts_of_pairs(finished);
+        let known: Vec<_> = facts.all_bounds();
+        let mut pairs = Table::new(&facts, None);
         let ends = pairs.key_rows(&both.iter().map(|end| &end.value).collect::<Vec<_>>(), &known);
         // Such as the result of comparing two strings. Only filters can do that for pairs.
         if pairs.columns.iter().any(|column| column.is_calculated(&pairs.columns)) {
@@ -216,7 +216,7 @@ impl Joins {
     pub(super) fn matches(&self, table: &mut Table, stage: &Stage, finished: &[Finished]) -> (Vec<(usize, ColumnSource)>, Vec<(usize, ColumnSource)>) {
         let (mut matches, mut marks) = (vec![], vec![]);
         if stage.again {
-            let first = self.tables[stage.table].schema.columns.len();
+            let first = self.tables[stage.table].facts.columns.len();
             let stored = &find(stage.table, finished).matches;
             for (number, other) in stored.iter().enumerate() {
                 matches.push((*other, ColumnSource::Scan(table.column(&Expr::column(first + number, Type::Int32)))));

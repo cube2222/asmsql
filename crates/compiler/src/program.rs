@@ -11,7 +11,7 @@
 //! The front end makes a query for each subquery that can't be merged into the one around it. This finds out which of them can do
 //! without storing their result, and which columns nobody needs.
 
-use crate::{Aggregate, Expr, ExprKind, KeySet, Plan, Schema, Type, WindowFunction, plan::{Numbering, columns_of_keys, with_sorted_texts}};
+use crate::{Aggregate, Expr, ExprKind, Facts, KeySet, Plan, Schema, Type, WindowFunction, plan::{Numbering, columns_of_keys, with_sorted_texts}};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     ops::Range,
@@ -99,9 +99,9 @@ pub struct Constants {
 
 impl Constants {
     /// A single row without columns, and what that's like as a table.
-    pub fn row() -> (Origin, Schema) {
-        let schema = Schema { most_rows: 1, estimated_rows: 1, columns: vec![], unsupported: vec![] };
-        (Origin::Constants(Arc::new(Constants { rows: 1, columns: vec![] })), schema)
+    pub fn row() -> (Origin, Facts) {
+        let facts = Facts::exact(1, vec![]);
+        (Origin::Constants(Arc::new(Constants { rows: 1, columns: vec![] })), facts)
     }
 }
 
@@ -177,7 +177,7 @@ impl Query {
     /// Whether everything is known that it needs, apart from the results of other queries.
     fn is_complete(&self) -> bool {
         let is_known = |expr: &Expr| expr.find(|part| part.kind == ExprKind::Unknown).is_empty();
-        let are_known = |(origin, _): &(&Origin, &Schema)| if let Origin::Constants(rows) = origin { rows.columns.iter().flatten().all(is_known) } else { true };
+        let are_known = |(origin, _): &(&Origin, &Facts)| if let Origin::Constants(rows) = origin { rows.columns.iter().flatten().all(is_known) } else { true };
         self.plan.exprs().into_iter().all(is_known) && self.plan.tables().iter().all(are_known)
     }
 }
@@ -252,9 +252,9 @@ impl Plan {
                 let numbering = Numbering::new(inputs);
                 self.numbers_of_tables().into_iter().map(|input| numbering.columns_of(input)).collect()
             }
-            _ => self.tables().iter().map(|(_, schema)| 0..schema.columns.len()).collect(),
+            _ => self.tables().iter().map(|(_, facts)| 0..facts.columns.len()).collect(),
         };
-        let queries = |((origin, _), columns): ((&Origin, &Schema), Range<usize>)| origin.queries().iter().map(|query| (*query, columns.clone())).collect::<Vec<_>>();
+        let queries = |((origin, _), columns): ((&Origin, &Facts), Range<usize>)| origin.queries().iter().map(|query| (*query, columns.clone())).collect::<Vec<_>>();
         self.tables().into_iter().zip(columns).flat_map(queries).collect()
     }
 
@@ -520,13 +520,13 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Column, Statement};
+    use crate::{Column, Schema, Statement};
 
     /// All tables have the numbers `k` and `x`.
     fn program(sql: &str) -> Program {
         let statement = Statement::new(sql).unwrap();
-        let columns = ["k", "x"].map(|name| Column::new(name, Type::Int64, true)).to_vec();
-        let schemas = vec![Schema { most_rows: 100, estimated_rows: 100, columns, unsupported: vec![] }; statement.tables().len()];
+        let schema = Schema::new(["k", "x"], Facts::exact(100, vec![Column::any(Type::Int64, true); 2]));
+        let schemas = vec![schema; statement.tables().len()];
         statement.program(&schemas, &Known::default()).unwrap()
     }
 

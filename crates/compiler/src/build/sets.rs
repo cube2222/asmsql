@@ -8,8 +8,8 @@
 //!                                       └→ by b
 //! ```
 
-use super::{Query, facts::Facts, output};
-use crate::{Bounds, Expr, ExprKind, KeySet, plan::missing_keys};
+use super::{Query, output};
+use crate::{Bounds, Column, Expr, ExprKind, Facts, KeySet, plan::missing_keys};
 use std::cmp::Reverse;
 
 /// One of the groupings.
@@ -35,7 +35,7 @@ pub fn tree(keys: &[Expr], sets: &[KeySet], facts: &Facts) -> Vec<Node> {
     }
     different.sort_by_key(|set| Reverse(set.len()));
     // About how many groups there can be at most, as a logarithm. That's all that's known before they are there.
-    let most = (facts.estimated_rows.max(1) as f64).ln();
+    let most = (facts.estimated_rows.0.max(1) as f64).ln();
     let values = |key: &Expr| {
         let Bounds { min, max, .. } = facts.bounds(&key.clone().ordered());
         if key.ty.is_text() { most } else { (max as f64 - min as f64 + 1.0).ln().min(most) }
@@ -81,15 +81,15 @@ impl Query {
         let column = |number: usize| {
             // Where a key is missing, there are no values.
             let known = of_sets.iter().filter(|(_, columns)| columns[number].kind != ExprKind::Null).map(|(own, columns)| match columns[number].kind {
-                ExprKind::Column(column) => own.bounds[column],
+                ExprKind::Column(column) => own.of(column),
                 _ => own.bounds(&columns[number]),
             });
             let known: Vec<Bounds> = known.collect();
             let nullable = known.len() < of_sets.len() || known.iter().any(|bounds| bounds.nullable);
             let values = known.into_iter().reduce(|a, b| Bounds::new(a.min.min(b.min), a.max.max(b.max)));
-            Bounds { nullable, ..values.unwrap_or(Bounds::NULL) }
+            Column { ty: of_sets[0].1[number].ty, bounds: Bounds { nullable, ..values.unwrap_or(Bounds::NULL) } }
         };
-        let sum = |rows: fn(&Facts) -> usize| of_sets.iter().map(|(facts, _)| rows(facts)).fold(0, usize::saturating_add);
-        Facts { bounds: (0..of_sets[0].1.len()).map(column).collect(), most_rows: sum(|facts| facts.most_rows), estimated_rows: sum(|facts| facts.estimated_rows) }
+        let (most_rows, estimated_rows) = Facts::rows(of_sets.iter().map(|(facts, _)| facts), usize::saturating_add);
+        Facts { most_rows, estimated_rows, columns: (0..of_sets[0].1.len()).map(column).collect() }
     }
 }

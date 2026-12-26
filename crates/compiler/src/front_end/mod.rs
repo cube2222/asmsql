@@ -494,7 +494,7 @@ fn output(item: &SelectItem, scope: &mut dyn Scope) -> Result<Columns> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Aggregate, Arithmetic, Column, ColumnType, Comparison, DAY, ExprKind, Schema, TextFunction, Type, UnsupportedColumn, float_order};
+    use crate::{Aggregate, Arithmetic, Column, ColumnType, Comparison, DAY, ExprKind, Facts, Schema, TextFunction, Type, UnsupportedColumn, float_order};
 
     fn plan(sql: &str) -> Result<Query> {
         plan_with(sql, vec![UnsupportedColumn { name: "url".into(), reason: "which is text".into() }])
@@ -505,10 +505,10 @@ mod tests {
             ("a", Type::Int32), ("v", Type::Int64), ("d", Type::Date), ("price", decimal(9, 2)), ("tax", decimal(18, 4)), ("small", Type::Float32),
             ("large", Type::Float64), ("t", Type::Timestamp), ("name", Type::Text),
         ];
-        let columns = columns.map(|(name, ty)| Column::new(name, ty, false)).to_vec();
+        let (names, columns): (Vec<&str>, Vec<Column>) = columns.map(|(name, ty)| (name, Column::any(ty, false))).into_iter().unzip();
         parse(sql, |table| {
             assert_eq!(table, "ints");
-            Ok(Schema { most_rows: 10, estimated_rows: 10, columns: columns.clone(), unsupported: unsupported.clone() })
+            Ok(Schema { unsupported: unsupported.clone(), ..Schema::new(names.clone(), Facts::exact(10, columns.clone())) })
         })
     }
 
@@ -963,8 +963,7 @@ mod tests {
 
     #[test]
     fn conditions_on_text() {
-        let columns = [("s", Type::Text), ("t", Type::Text), ("a", Type::Int32)].map(|(name, ty)| Column::new(name, ty, true)).to_vec();
-        let schema = Schema { most_rows: 10, estimated_rows: 10, columns, unsupported: vec![] };
+        let schema = Schema::unknown([("s", Type::Text), ("t", Type::Text), ("a", Type::Int32)].map(|(name, ty)| (name.to_string(), ty)));
         let filter = |sql: &str| {
             let plan = parse(&format!("SELECT a FROM x WHERE {sql}"), |_| Ok::<_, Error>(schema.clone()))?.plan;
             let Plan::Project { input, .. } = plan else { panic!("{sql}") };
@@ -1014,8 +1013,8 @@ mod tests {
                 "b" => &["k", "x", "y"],
                 _ => &["k", "z"],
             };
-            let columns = columns.iter().map(|name| Column::new(*name, Type::Int32, false)).collect();
-            Ok::<_, Error>(Schema { most_rows: 10, estimated_rows: 10, columns, unsupported: vec![] })
+            let facts = Facts::exact(10, vec![Column::any(Type::Int32, false); columns.len()]);
+            Ok::<_, Error>(Schema::new(columns.iter().copied(), facts))
         })?;
         let Plan::Join { tree, .. } = plan.source() else { panic!("{sql}") };
         let tree = tree.clone();

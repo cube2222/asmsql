@@ -20,7 +20,7 @@ use super::{
     tables::Inputs,
     outputs_of, types, unsupported, walk::walk,
 };
-use crate::{Comparison, Error, Expr, ExprKind, First, JoinKind, JoinTree, Known, Origin, Plan, Query, Result, Schema, SubqueryId, Type, Wanted};
+use crate::{Comparison, Error, Expr, ExprKind, Facts, First, JoinKind, JoinTree, Known, Origin, Plan, Query, Result, Schema, SubqueryId, Type, Wanted};
 use sqlparser::{
     ast::{self, InTarget, SetExpr, Visitor},
     tokenizer::Location,
@@ -783,8 +783,8 @@ impl<'a> Context<'a> {
 
     /// Stores the rows of a query, for several others that read them.
     pub fn stored(&self, query: Query) -> Plan {
-        let schema = query.schema();
-        Plan::Scan { origin: Origin::Query(self.add(query)), schema }
+        let facts = Facts::unknown(query.types());
+        Plan::Scan { origin: Origin::Query(self.add(query)), facts }
     }
 
     /// A subquery in `FROM` that needs a query of its own. If it has a name from `WITH`, there's only one for all places where it's
@@ -959,7 +959,7 @@ impl<'a> Context<'a> {
         let names: Vec<(ast::Expr, usize)> = names.into_iter().map(|(name, expr)| (name, number(expr))).collect();
         let types: Vec<Type> = exprs.iter().map(|expr| expr.ty).collect();
         let keys = exprs.iter().map(|expr| expr.map_columns(position)).collect();
-        let rows = Plan::Scan { origin: Origin::Query(query), schema: self.schema_of(query) };
+        let rows = Plan::Scan { origin: Origin::Query(query), facts: self.schema_of(query).facts };
         let query = self.add(Query::of_all(Plan::Aggregate { input: Box::new(rows), keys, sets: vec![], aggregates: vec![] }, &types));
         (Values { query, types, names }, exprs)
     }

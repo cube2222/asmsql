@@ -2,7 +2,7 @@
 
 use super::{Ending, filter::column, numbers, steps::{ColumnStep, Steps}, windows::BestRows};
 use crate::{
-    BestOfGroups, BestText, Bounds, Code, Expr, ExprKind, Field, FieldType, FirstKey, FirstText, KeyEnd, KeyText, Layout, Merge, Packed, SortKey, Step, TextFunction, Type, Value,
+    BestOfGroups, BestText, Bounds, Code, Estimate, Expr, ExprKind, Field, FieldType, FirstKey, FirstText, KeyEnd, KeyText, Layout, Merge, Packed, SortKey, Step, TextFunction, Type, Value,
 };
 
 /// The bits that a value gets. More than one piece if its number and null don't fit into 64 bits.
@@ -45,7 +45,7 @@ const FEWEST_BITS: usize = 8;
 impl Packing {
     /// `None` if there's nothing to sort by, so that any order is right, unless it's for window functions. `rows` is about how many there are,
     /// and `can_fail` says whether something before sorting can fail for some of them. `needed` is what comes after it needs of each row.
-    pub fn new(ending: &Ending, needed: Vec<Expr>, rows: usize, can_fail: bool, bounds: &dyn Fn(usize) -> Bounds) -> Option<Self> {
+    pub fn new(ending: &Ending, needed: Vec<Expr>, rows: Estimate, can_fail: bool, bounds: &dyn Fn(usize) -> Bounds) -> Option<Self> {
         let mut bits = 0;
         let mut keys: Vec<Key> = vec![];
         let mut ends = vec![];
@@ -76,7 +76,7 @@ impl Packing {
         });
         let key_bits = bits;
         // Threads only look for the best rows once they have twice as many as needed. Window functions can depend on all of them.
-        let keeps_best = ending.windows.is_none() && ending.limit.is_some_and(|limit| limit.saturating_add(ending.offset) < rows / 2);
+        let keeps_best = ending.windows.is_none() && ending.limit.is_some_and(|limit| limit.saturating_add(ending.offset) < rows.0 / 2);
         let strings = keys.iter().filter(|key| key.expr.ty.is_text()).map(|key| (key.expr.clone(), 0)).collect();
         let mut packing = Packing { keys, key_bits, others: vec![], strings, words: 0, ends, keeps_best, best, text: None };
         for number in needed.into_iter().flat_map(|expr| numbers(expr.simplified(bounds))) {

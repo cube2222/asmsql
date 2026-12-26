@@ -13,7 +13,7 @@
 //! ```
 
 use super::{Side, Table, filter};
-use crate::{Column, ColumnType, Expr, ExprKind, KeyRows, Scan, Schema};
+use crate::{ColumnType, Expr, ExprKind, Facts, KeyRows, Scan};
 
 /// How to read one of the tables.
 #[derive(Debug)]
@@ -36,7 +36,7 @@ pub enum SideColumn {
 impl SideScan {
     /// `scan` is about a table with the rows of all sides.
     pub fn new(scan: &Scan, side: &Side) -> SideScan {
-        let mut table = Table::new(&side.schema, side.filter.as_ref());
+        let mut table = Table::new(&side.facts, side.filter.as_ref());
         table.know_conditions(scan, side);
         let known = table.bounds.clone();
         let columns = scan.columns.iter().map(|column| {
@@ -63,15 +63,15 @@ impl SideScan {
 impl Side {
     /// Whether calculating one of its columns can fail. Then it's not certain that it only happens for rows that are needed.
     pub fn can_fail(&self) -> bool {
-        self.columns.iter().any(|value| value.can_fail(&|number| self.schema.columns[number].bounds()))
+        self.columns.iter().any(|value| value.can_fail(&|number| self.facts.of(number)))
     }
 }
 
 impl Table<'_> {
     /// Takes over what a scan of all sides can skip, as far as it's about columns of this one.
     fn know_conditions(&mut self, scan: &Scan, side: &Side) {
-        let schema = self.schema;
-        let bounds = |number: usize| schema.columns[number].bounds();
+        let all = self.all;
+        let bounds = |number: usize| all.of(number);
         let compared = scan.conditions.iter().map(|condition| {
             let value = side.columns[condition.column].clone().ordered();
             Expr::compare(condition.op, value.clone(), Expr::constant(condition.constant, value.ty)).simplified(&bounds)
@@ -90,15 +90,10 @@ impl Table<'_> {
     }
 }
 
-impl Schema {
-    /// What's known about the rows of all sides together. The names and types are those of this one.
-    pub fn of_sides(&self, sides: &[Side]) -> Schema {
-        let tables: Vec<Table> = sides.iter().map(|side| Table::known(&side.schema, side.filter.as_ref()).0).collect();
-        let facts = super::sides::facts(0, sides, &tables, None);
-        let column = |(column, bounds): (&Column, &crate::Bounds)| {
-            let (min, max) = if column.ty.is_text() { Column::widest(column.ty) } else { (bounds.min, bounds.max) };
-            Column { min, max, nullable: bounds.nullable, ..column.clone() }
-        };
-        Schema { most_rows: facts.most_rows, estimated_rows: facts.estimated_rows, columns: self.columns.iter().zip(&facts.bounds).map(column).collect(), unsupported: vec![] }
+impl Facts {
+    /// What's known about the rows of all sides together. The types are those of this one.
+    pub fn of_sides(&self, sides: &[Side]) -> Facts {
+        let tables: Vec<Table> = sides.iter().map(|side| Table::known(&side.facts, side.filter.as_ref()).0).collect();
+        super::sides::facts(0, self, sides, &tables, None)
     }
 }

@@ -1,6 +1,6 @@
 //! How the tables of a query are joined.
 
-use super::{Expr, Numbering, Schema, Type};
+use super::{Expr, Facts, Numbering, Type};
 use crate::Origin;
 
 /// Something that has columns in a join.
@@ -8,7 +8,7 @@ use crate::Origin;
 pub enum JoinInput {
     /// Each of these is in the tree once. With `keeps_order`, the result has to have the rows in the order of this table, because something after the
     /// join goes by it. Then all others have at most one match for each of its rows.
-    Table { origin: Origin, schema: Schema, keeps_order: bool },
+    Table { origin: Origin, facts: Facts, keeps_order: bool },
     /// A column that's true if there's a row of a table, given the number of its input, and false if an outer join found no match for
     /// it. For values of a table that wouldn't be null otherwise, such as constants of a subquery. It isn't in the tree.
     Present(usize),
@@ -19,12 +19,12 @@ pub enum JoinInput {
 impl JoinInput {
     /// How many columns it has.
     pub fn width(&self) -> usize {
-        if let JoinInput::Table { schema, .. } = self { schema.columns.len() } else { 1 }
+        if let JoinInput::Table { facts, .. } = self { facts.columns.len() } else { 1 }
     }
 
     /// The type of one of them.
     pub fn type_of(&self, column: usize) -> Type {
-        if let JoinInput::Table { schema, .. } = self { schema.columns[column].ty } else { Type::Boolean }
+        if let JoinInput::Table { facts, .. } = self { facts.columns[column].ty } else { Type::Boolean }
     }
 
     pub fn types(&self) -> impl Iterator<Item = Type> {

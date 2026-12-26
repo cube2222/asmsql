@@ -597,7 +597,7 @@ pub fn collect(shared: &Results, writers: Vec<Writer>, options: &Options, cancel
 mod tests {
     use super::*;
     use crate::batch::Filtering;
-    use compiler::{Column, Kind, Pipelines, Schema, Type};
+    use compiler::{Column, Facts, Kind, Pipelines, Schema, Type};
 
     /// A batch where all values are the same.
     struct Repeated([i64; 8]);
@@ -614,7 +614,7 @@ mod tests {
 
     /// Runs a query that fails for large values over batches with 8 rows each, and returns how many rows there are.
     fn run(end: &str, batches: &[i64]) -> Result<usize> {
-        let schema = Schema { most_rows: 1000, estimated_rows: 1000, columns: vec![Column::new("x", Type::Int64, false)], unsupported: vec![] };
+        let schema = Schema::new(["x"], Facts::exact(1000, vec![Column::any(Type::Int64, false)]));
         let query = compiler::parse(&format!("SELECT x * 4294967296 FROM t {end}"), |_| Ok::<_, Error>(schema.clone()))?;
         let pipelines = Pipelines::new(&query.plan, u32::MAX)?;
         let Kind::Rows(select) = &pipelines.kind else { panic!() };

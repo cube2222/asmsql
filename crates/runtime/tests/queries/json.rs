@@ -134,7 +134,7 @@ fn types() {
     let of = |values: &[&str]| {
         let file: String = values.iter().map(|value| format!("{{\"x\": {value}}}\n")).collect();
         let engine = engine_with(100, Filtering::Adaptive);
-        let ty = open(&engine, LineFormat::Json, &[&file], false).unwrap().schema().columns[0].ty;
+        let ty = open(&engine, LineFormat::Json, &[&file], false).unwrap().schema().facts.columns[0].ty;
         (ty, select(&file, "SELECT x FROM t").unwrap().into_iter().map(|mut row| row.swap_remove(0).unwrap_or("NULL".into())).collect::<Vec<_>>())
     };
     for (values, ty, expected) in [
@@ -211,7 +211,7 @@ fn keys_that_are_written_differently_later() {
         let file = line(first, 1).repeat(5) + &line(later, 10) + "{\"x\": \"\", \"y\": 0}\n" + &line(first, 100);
         let mut engine = Engine::new(Options { lines: LineOptions { sample: 2, ..Default::default() }, ..Default::default() });
         let table = open(&engine, LineFormat::Json, &[&file], false).unwrap();
-        let name = table.schema().columns[1].name.replace('"', "\"\"");
+        let name = table.schema().names[1].replace('"', "\"\"");
         engine.add("t", table);
         for (filter, sum) in [("", 115), ("WHERE y::VARCHAR <> '[1]'", 110)] {
             let sql = format!("SELECT sum(\"{name}\"), count(*) - count(\"{name}\") FROM t {filter}");

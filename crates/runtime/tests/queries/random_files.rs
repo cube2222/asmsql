@@ -10,7 +10,7 @@ use crate::{
     common::*,
     parquet_writer::{RandomFile, write},
 };
-use runtime::{BoxFuture, End, Engine, Filtering, Options, ParquetTable, Storage, Type};
+use runtime::{BoxFuture, End, Engine, Filtering, Options, ParquetTable, Schema, Storage, Type};
 use std::{
     io,
     ops::Range,
@@ -171,11 +171,12 @@ impl Storage for InMemory {
 }
 
 fn check_schema(table: &ParquetTable, columns: &[TestColumn], rows: usize) {
-    let schema = table.schema();
-    assert_eq!((schema.most_rows, schema.estimated_rows), (rows, rows));
+    let Schema { facts, names, .. } = table.schema();
+    assert_eq!((facts.most_rows, facts.estimated_rows.0), (rows, rows));
     for column in columns {
-        let promised = schema.columns.iter().find(|c| c.name == column.name).unwrap();
+        let promised = facts.columns[names.iter().position(|name| *name == column.name).unwrap()];
         assert_eq!(promised.ty, column.ty);
+        let promised = promised.bounds;
         assert!(promised.nullable || !column.values.contains(&None), "{} has nulls", column.name);
         let is_between = |v: &i64| (promised.min..=promised.max).contains(v);
         assert!(column.values.iter().flatten().all(is_between), "{} has values outside of {}..={}", column.name, promised.min, promised.max);

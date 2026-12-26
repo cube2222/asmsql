@@ -41,9 +41,9 @@ impl Data {
     fn column(&self) -> Column {
         let order = |value: &i64| if self.ty.is_float() { float_order(*value, self.ty.stored()) } else { *value };
         let present = || self.values.iter().flatten().map(order);
-        let column = Column::new(&self.name, self.ty, self.values.contains(&None));
-        if self.ty == Type::Text { return column }
-        Column { min: present().min().unwrap_or(0), max: present().max().unwrap_or(0), ..column }
+        let nullable = self.values.contains(&None);
+        if self.ty == Type::Text { return Column::any(self.ty, nullable) }
+        Column::new(self.ty, Bounds { min: present().min().unwrap_or(0), max: present().max().unwrap_or(0), nullable })
     }
 
     fn text(&self, row: usize) -> Option<Vec<u8>> {
@@ -59,7 +59,7 @@ fn range<T>(slice: &[T]) -> Range<usize> {
 /// Runs a query with a single column of text, and returns that in all rows.
 fn run(expr: &str, data: &[Data], pool: Pool, interprets: bool) -> Option<Vec<Option<Vec<u8>>>> {
     let rows = data[0].values.len();
-    let schema = Schema { most_rows: rows, estimated_rows: rows, columns: data.iter().map(Data::column).collect(), unsupported: vec![] };
+    let schema = Schema::new(data.iter().map(|data| &data.name), Facts::exact(rows, data.iter().map(Data::column).collect()));
     let query = parse(&format!("SELECT {expr} FROM t"), |_| Ok::<_, Error>(schema.clone())).unwrap();
     let pipelines = Pipelines::new(&query.plan, u32::MAX).unwrap();
     let columns = &pipelines.scan.columns;

@@ -14,7 +14,7 @@
 //! match, that's the row that stands for this, which has null everywhere.
 
 use super::{ColumnOf, Finished, Joins, Stage, find, split::plan_over};
-use crate::{Aggregate, Column, Expr, ExprKind, Plan, Schema, Type};
+use crate::{Aggregate, Column, Expr, ExprKind, Facts, Plan, Type};
 use std::collections::BTreeSet;
 
 /// A query that is grouped like this, in two parts.
@@ -82,7 +82,7 @@ impl Joins {
 
     /// Those for which it's worth it, if there are about this many rows to group.
     pub fn worth_grouping(&self, all: Vec<GroupedRows>, rows: f64, finished: &[Finished]) -> Vec<GroupedRows> {
-        let has_text = |of: &GroupedRows| of.columns.iter().any(|column| self.tables[of.table].schema.columns[*column].ty.is_text());
+        let has_text = |of: &GroupedRows| of.columns.iter().any(|column| self.tables[of.table].facts.columns[*column].ty.is_text());
         let is_worth_it = |of: &GroupedRows| has_text(of) && (of.are_different || rows >= ENOUGH_ROWS * find(of.table, finished).rows as f64);
         all.into_iter().filter(is_worth_it).collect()
     }
@@ -156,11 +156,11 @@ impl ByRow {
     /// The columns of the groups. More is known about them once these are finished.
     pub fn columns(&self) -> Vec<Column> {
         let Plan::Project { columns, .. } = &self.groups else { unreachable!("it picks columns at the end") };
-        columns.iter().map(|column| Column::new("", column.ty, true)).collect()
+        columns.iter().map(|column| Column::any(column.ty, true)).collect()
     }
 
     /// The second part, over a table with the groups and the columns from the tables.
-    pub(crate) fn then_over(&self, schema: Schema) -> Plan {
-        plan_over(&self.then, schema, std::iter::empty())
+    pub(crate) fn then_over(&self, facts: Facts) -> Plan {
+        plan_over(&self.then, facts, std::iter::empty())
     }
 }

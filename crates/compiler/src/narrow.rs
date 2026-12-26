@@ -8,7 +8,7 @@
 //!
 //! That's only worth it if few rows of the table are left. Whoever runs the plan decides that.
 
-use crate::{Comparison, Expr, JoinInput, JoinKind, JoinTree, Joins, Origin, Plan, Schema, Type, plan::Numbering};
+use crate::{Comparison, Expr, Facts, JoinInput, JoinKind, JoinTree, Joins, Origin, Plan, Type, plan::Numbering};
 use std::collections::BTreeSet;
 
 /// A table of a join that can filter another one, which is the result of a subquery. Both are numbered as in [`Joins::tables`].
@@ -48,7 +48,7 @@ impl Plan {
     /// The same rows, but only those that have a match in another table. Each key is something about that table, and what has to be the
     /// same in the result of this plan. `is_null_same` says whether null has a match in null. Returns `None` if this can't be known before the
     /// rows are grouped or counted.
-    pub fn with_matches(&self, origin: Origin, schema: Schema, keys: &[(Expr, Expr)], is_null_same: bool) -> Option<Plan> {
+    pub fn with_matches(&self, origin: Origin, facts: Facts, keys: &[(Expr, Expr)], is_null_same: bool) -> Option<Plan> {
         let own = |own: &Expr| self.before_grouping(own.clone()).filter(|own| !own.columns().is_empty());
         let keys: Vec<(&Expr, Expr)> = keys.iter().filter_map(|(outer, key)| Some((outer, own(key)?))).collect();
         if keys.is_empty() {
@@ -57,7 +57,7 @@ impl Plan {
         let mut plan = self.clone();
         let condition = plan.take_filter();
         let (mut inputs, tree) = match plan.source().clone() {
-            Plan::Scan { origin, schema } => (vec![JoinInput::Table { origin, schema, keeps_order: false }], JoinTree::Table(0)),
+            Plan::Scan { origin, facts } => (vec![JoinInput::Table { origin, facts, keeps_order: false }], JoinTree::Table(0)),
             Plan::Join { inputs, tree } => (inputs, tree),
             _ => unreachable!("it starts with tables"),
         };
@@ -69,7 +69,7 @@ impl Plan {
             if is_null_same { same.or(are_null) } else { same }
         };
         let on = keys.into_iter().map(same).reduce(Expr::and);
-        inputs.push(JoinInput::Table { origin, schema, keeps_order: false });
+        inputs.push(JoinInput::Table { origin, facts, keeps_order: false });
         let left = match condition {
             Some(condition) => tree.filtered(condition),
             None => tree,
@@ -109,13 +109,13 @@ impl Plan {
     }
 
     /// The rows of a table that pass some conditions, or some of these if there are more than `most`. Only with these of its columns.
-    pub fn some_rows(origin: Origin, schema: Schema, conditions: &[Expr], columns: &[usize], most: Option<usize>) -> Plan {
-        let mut columns: Vec<Expr> = columns.iter().map(|number| Expr::column(*number, schema.columns[*number].ty)).collect();
+    pub fn some_rows(origin: Origin, facts: Facts, conditions: &[Expr], columns: &[usize], most: Option<usize>) -> Plan {
+        let mut columns: Vec<Expr> = columns.iter().map(|number| Expr::column(*number, facts.columns[*number].ty)).collect();
         if columns.is_empty() {
             // Then only the number of rows matters, but a row can't be empty.
             columns.push(Expr::constant(1, Type::Int32));
         }
-        let rows = Plan::Scan { origin, schema }.filtered(conditions.iter().cloned().reduce(Expr::and));
+        let rows = Plan::Scan { origin, facts }.filtered(conditions.iter().cloned().reduce(Expr::and));
         let input = if most.is_some() { Plan::Limit { input: Box::new(rows), offset: 0, rows: most } } else { rows };
         Plan::Project { input: Box::new(input), columns }
     }
@@ -124,13 +124,13 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Column, Known, Program, Statement};
+    use crate::{Column, Known, Program, Schema, Statement};
 
     /// All tables have the numbers `k` and `x`. Also returns the names of the tables.
     fn program(sql: &str) -> (Program, Vec<String>) {
         let statement = Statement::new(sql).unwrap();
-        let columns = ["k", "x"].map(|name| Column::new(name, Type::Int64, true)).to_vec();
-        let schemas = vec![Schema { most_rows: 100, estimated_rows: 100, columns, unsupported: vec![] }; statement.tables().len()];
+        let schema = Schema::new(["k", "x"], Facts::exact(100, vec![Column::any(Type::Int64, true); 2]));
+        let schemas = vec![schema; statement.tables().len()];
         (statement.program(&schemas, &Known::default()).unwrap(), statement.tables().to_vec())
     }
 
@@ -157,11 +157,11 @@ mod tests {
 
     #[test]
     fn where_matches_are_looked_up() {
-        let schema = Schema::unknown([("0".to_string(), Type::Int64)].into_iter());
+        let facts = Facts::unknown([Type::Int64]);
         let filtered = |sql: &str, column: usize| {
             let (mut program, _) = program(sql);
             let key = Expr::column(0, Type::Int64);
-            program.queries.swap_remove(program.root).plan.with_matches(Origin::Known((0, 0)), schema.clone(), &[(key, Expr::column(column, Type::Int64))], false)
+            program.queries.swap_remove(program.root).plan.with_matches(Origin::Known((0, 0)), facts.clone(), &[(key, Expr::column(column, Type::Int64))], false)
         };
         let plan = filtered("SELECT k, max(x) FROM b WHERE x > 5 GROUP BY k", 0).unwrap();
         let Plan::Join { inputs, tree: JoinTree::Other { kind: JoinKind::Semi, left, right, on: Some(on) } } = plan.source() else { panic!("{plan:?}") };

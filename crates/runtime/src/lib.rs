@@ -36,7 +36,7 @@ mod union;
 mod zstd;
 
 pub use batch::Filtering;
-pub use compiler::{Column, ColumnType, Estimates, Finished, JoinRule, Joins, Left, Link, LinkKind, Progress, Schema, Stage, Type};
+pub use compiler::{Bounds, Column, ColumnType, Estimate, Estimates, Facts, Finished, JoinRule, Joins, Left, Link, LinkKind, Progress, Schema, Stage, Type};
 pub use groups::{GroupOptions, MergeEarly, Strategy};
 pub use joins::{AtOnce, ByRows, JoinOptions, JoinedRows, KeyFilters, Tables};
 pub use kernels::Compiled;
@@ -124,7 +124,16 @@ impl Table {
             Table::Memory(table) => table.schema(),
             Table::Parquet(table) => table.schema(),
             Table::Lines(table) => table.schema(),
-            Table::Union(table) => table.schema(),
+            Table::Union(_) => unreachable!("only queries have these"),
+        }
+    }
+
+    fn facts(&self) -> Facts {
+        match self {
+            Table::Memory(table) => table.facts(),
+            Table::Parquet(table) => table.facts(),
+            Table::Lines(table) => table.facts(),
+            Table::Union(table) => table.facts(),
         }
     }
 
@@ -144,7 +153,7 @@ impl Table {
         match self {
             Table::Parquet(table) => table.needed_rows(scan),
             Table::Union(table) => table.scans(scan).map(|(table, side)| table.needed_rows(&side.scan)).sum(),
-            _ => self.schema().estimated_rows,
+            _ => self.facts().estimated_rows.0,
         }
     }
 

@@ -7,7 +7,7 @@
 //! ```
 
 use super::split::{Split, Stop};
-use crate::{Column, Constants, Expr, ExprKind, JoinInput, JoinKind, JoinTree, Origin, Plan, Schema, Type, plan::{Copied, Kept, Numbering}};
+use crate::{Column, Constants, Expr, ExprKind, Facts, JoinInput, JoinKind, JoinTree, Origin, Plan, Type, plan::{Copied, Kept, Numbering}};
 use std::collections::BTreeSet;
 
 impl Plan {
@@ -103,17 +103,12 @@ impl Plan {
         let own_tree = part.renumbered(&|input| within.input(input).expect("it's one of these"), &own_column);
         let columns = needed.iter().map(|expr| expr.map_columns(&own_column)).collect();
         let own_plan = Plan::Project { input: Box::new(Plan::Join { inputs: within.inputs, tree: own_tree }), columns };
-        let schema = Schema {
-            most_rows: usize::MAX,
-            estimated_rows: usize::MAX,
-            columns: needed.iter().map(|expr| Column::new("", expr.ty, true)).collect(),
-            unsupported: vec![],
-        };
+        let facts = Facts::exact(usize::MAX, needed.iter().map(|expr| Column::any(expr.ty, true)).collect());
 
         // Its own table is the last one.
         let mut other_inputs = without.inputs.clone();
         let (new_table, first) = Numbering::new(&other_inputs).end();
-        other_inputs.push(JoinInput::Table { origin: Origin::Plan(Box::new(own_plan)), schema, keeps_order: false });
+        other_inputs.push(JoinInput::Table { origin: Origin::Plan(Box::new(own_plan)), facts, keeps_order: false });
         let change = |expr: &Expr| expr.with_columns(&|column| {
             let ty = numbering.type_of(column);
             if let Some(number) = without.column(column) {
@@ -143,8 +138,8 @@ impl JoinTree {
                 for side in [left, right] {
                     side.add_rows(inputs);
                     if side.tables().is_empty() {
-                        let (origin, schema) = Constants::row();
-                        inputs.push(JoinInput::Table { origin, schema, keeps_order: false });
+                        let (origin, facts) = Constants::row();
+                        inputs.push(JoinInput::Table { origin, facts, keeps_order: false });
                         // It may still have conditions.
                         let empty = std::mem::replace(&mut **side, JoinTree::Table(inputs.len() - 1));
                         **side = JoinTree::Inner { parts: vec![JoinTree::Table(inputs.len() - 1), empty], on: None };

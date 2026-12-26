@@ -1,7 +1,7 @@
 //! Tables in memory, for testing and for measuring queries without IO and decoding.
 
 use crate::{
-    Column, Result, Rows, Schema, Type,
+    Bounds, Column, Facts, Result, Rows, Schema, Type,
     batch::{Columns, Results, TextKernels},
     sample,
     schedule::Stop,
@@ -202,11 +202,11 @@ pub struct MemoryTable {
 
 impl MemoryTable {
     /// The result of a query, which has some of these columns, with these numbers.
-    pub(crate) fn of_result(rows: Rows, outputs: &[usize], columns: &[Column], threads: usize) -> Self {
+    pub(crate) fn of_result(rows: Rows, outputs: &[usize], all: &[Type], threads: usize) -> Self {
         let count = rows.len();
         // With `LIMIT 0`, a query doesn't even run, so it has no columns.
         let outputs = if rows.columns().is_empty() { &[] } else { outputs };
-        let types: Vec<Type> = outputs.iter().map(|number| columns[*number].ty).collect();
+        let types: Vec<Type> = outputs.iter().map(|number| all[*number]).collect();
         let size = |ty: &Type| count.next_multiple_of(ROWS_PER_STEP) * ty.stored().width() + TEXT_SLACK;
         let mut values: Vec<Vec<u8>> = types.iter().map(|ty| Vec::with_capacity(size(ty))).collect();
         let mut valid: Vec<Vec<u8>> = types.iter().map(|_| Vec::with_capacity(count.div_ceil(64) * 8)).collect();
@@ -250,7 +250,7 @@ impl MemoryTable {
         });
         drop(tasks);
         let texts = rows.into_texts();
-        let mut table = MemoryTable { names: columns.iter().map(|column| column.name.clone()).collect(), columns: vec![None; columns.len()], types: columns.iter().map(|column| column.ty).collect(), rows: count };
+        let mut table = MemoryTable { names: vec![], columns: vec![None; all.len()], types: all.to_vec(), rows: count };
         for ((((number, ty), mut values), mut valid), found) in outputs.iter().copied().zip(types).zip(values).zip(valid).zip(found) {
             let all = found.into_iter().fold(nothing, |a, b| Found { min: a.min.min(b.min), max: a.max.max(b.max), has_nulls: a.has_nulls || b.has_nulls });
             let (min, max) = match ty {
@@ -293,12 +293,15 @@ impl MemoryTable {
     }
 
     pub fn schema(&self) -> Schema {
-        let column = |((name, ty), column): ((&String, &Type), &Option<MemoryColumn>)| match column {
-            Some(c) => Column { name: name.clone(), ty: c.ty, nullable: c.valid.is_some(), min: c.min, max: c.max },
-            None => Column::new(name.clone(), *ty, true),
+        Schema::new(&self.names, self.facts())
+    }
+
+    pub(crate) fn facts(&self) -> Facts {
+        let column = |(ty, column): (&Type, &Option<MemoryColumn>)| match column {
+            Some(column) => Column::new(*ty, Bounds { min: column.min, max: column.max, nullable: column.valid.is_some() }),
+            None => Column::any(*ty, true),
         };
-        let columns = self.names.iter().zip(&self.types).zip(&self.columns).map(column).collect();
-        Schema { most_rows: self.rows, estimated_rows: self.rows, columns, unsupported: vec![] }
+        Facts::exact(self.rows, self.types.iter().zip(&self.columns).map(column).collect())
     }
 
     /// Leaves out the last ones if fewer rows are enough.

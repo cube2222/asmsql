@@ -229,7 +229,7 @@ impl<'a> Run<'a> {
     fn at_once(&self, stages: &[Stage]) -> usize {
         let scan = |stage: &Stage| self.joins.skipping(stage.table, &[&stage.lookups[..], &stage.filters].concat(), &self.finished);
         let is_remote = |stage: &Stage| self.tables[stage.table].is_remote();
-        let rows = |stage: &Stage| self.joins.tables[stage.table].schema.estimated_rows;
+        let rows = |stage: &Stage| self.joins.tables[stage.table].facts.estimated_rows.0;
         // If the statistics rule out all rows of the first one, the query is probably done after it.
         let has_rows = |first: &Stage| self.tables[first.table].needed_rows(&scan(first)) > 0;
         // If they are remote, most of the time goes to waiting, and it doesn't matter much if one was stored for nothing.
@@ -373,9 +373,9 @@ impl<'a> Run<'a> {
             return self.engine.scan(&self.tables[stage.table], scan, Part::All, stop, start);
         }
         let table = find(&self.stored, stage.table);
-        let mut columns = vec![StoredValues::NONE; self.joins.tables[stage.table].schema.columns.len()];
+        let mut columns = vec![StoredValues::NONE; self.joins.tables[stage.table].facts.columns.len()];
         for (number, column) in &table.columns {
-            columns[*number] = StoredValues { values: column.all(), width: self.joins.tables[stage.table].schema.columns[*number].ty.stored().width() };
+            columns[*number] = StoredValues { values: column.all(), width: self.joins.tables[stage.table].facts.columns[*number].ty.stored().width() };
         }
         let others = table.matches.iter().chain(&table.marks);
         columns.extend(others.map(|(_, column)| StoredValues { values: column.all(), width: ColumnType::Int32.width() }));

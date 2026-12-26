@@ -6,7 +6,7 @@ use crate::{
     limit::{QueryMemory, Reservation},
     union::UnionTable,
 };
-use compiler::{Compared, Constants, Expr, ExprKind, First, FirstOfEach, Joins, Known, Narrowing, Origin, Pipelines, Plan, Program, Query, Schema, Side, Statement, SubqueryId, Wanted};
+use compiler::{Compared, Constants, Expr, ExprKind, Facts, First, FirstOfEach, Joins, Known, Narrowing, Origin, Pipelines, Plan, Program, Query, Schema, Side, Statement, SubqueryId, Wanted};
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet, hash_map::Entry},
@@ -50,6 +50,8 @@ pub struct Execution<'a> {
     cancel: RefCell<Cancel>,
     /// Results that can be needed by a later program.
     shared: RefCell<HashMap<SubqueryId, Stored<'a>>>,
+    /// The names of their columns.
+    names: RefCell<HashMap<SubqueryId, Vec<String>>>,
     /// Those that several queries of this program read, by the number of the query, with how many of these haven't run yet.
     several: RefCell<HashMap<usize, (Stored<'a>, usize)>>,
     /// A subquery that failed, but maybe for no reason.
@@ -84,7 +86,7 @@ struct Stored<'a> {
 
 impl<'a> Execution<'a> {
     fn new(engine: &'a Engine, tables: &'a [Arc<Table>], memory: &'a QueryMemory, cancel: &Cancel) -> Self {
-        Execution { engine, tables, memory, cancel: cancel.inner().into(), shared: RefCell::default(), several: RefCell::default(), failed: Cell::default(), depth: Cell::default() }
+        Execution { engine, tables, memory, cancel: cancel.inner().into(), shared: RefCell::default(), names: RefCell::default(), several: RefCell::default(), failed: Cell::default(), depth: Cell::default() }
     }
 
     /// Returns the rows of the statement, and the names of their columns.
@@ -122,15 +124,15 @@ impl<'a> Execution<'a> {
             let rows = self.rows(&program, &program.queries[query].plan)?;
             known.values.insert(subquery, value(&rows, wanted, program.queries[query].types()[0])?);
         }
-        known.results = self.shared.borrow().iter().map(|(id, stored)| (*id, stored.table.schema())).collect();
+        known.results = self.shared.borrow().iter().map(|(id, stored)| (*id, Schema::new(&self.names.borrow()[id], stored.table.facts()))).collect();
         Ok(None)
     }
 
     /// Runs a plan, which can read the results of others in the program. These run first.
     pub fn rows(&self, program: &Program, plan: &Plan) -> Result<Rows> {
         let cancel = &self.cancel.borrow().clone();
-        if let Plan::Scan { origin: Origin::Union { queries, compared }, schema } = plan.source() {
-            let (tables, sides): (Vec<Stored>, Vec<Side>) = self.sides(program, queries, *compared, schema, plan.table_filter(), true)?.into_iter().unzip();
+        if let Plan::Scan { origin: Origin::Union { queries, compared }, facts } = plan.source() {
+            let (tables, sides): (Vec<Stored>, Vec<Side>) = self.sides(program, queries, *compared, facts, plan.table_filter(), true)?.into_iter().unzip();
             let tables: Vec<Arc<Table>> = tables.iter().map(|stored| stored.table.clone()).collect();
             let rows = self.engine.run_tables(&tables, &Pipelines::over_sides(plan, &sides, self.engine.options.groups.hash_mask)?, self.memory, cancel)?;
             // Constants from the sides are copied like all other values of their columns.
@@ -147,9 +149,9 @@ impl<'a> Execution<'a> {
         // A result that comes several times is only calculated once. So it has to have the rows that any of them needs.
         let origins: Vec<Origin> = plan.tables().into_iter().map(|(origin, _)| origin.clone()).collect();
         let mut stored: Vec<Stored> = vec![];
-        for (number, (origin, schema)) in plan.tables_mut().into_iter().enumerate() {
+        for (number, (origin, facts)) in plan.tables_mut().into_iter().enumerate() {
             if let Some(table) = filters.remove(&number) {
-                *schema = table.table.schema();
+                *facts = table.table.facts();
                 stored.push(table);
                 continue;
             }
@@ -159,12 +161,12 @@ impl<'a> Execution<'a> {
                 None => {
                     let is_only = !(number + 1..origins.len()).any(|other| is_same(&other));
                     let conditions = joins.as_ref().filter(|_| is_only).map_or(&[][..], |joins| &joins.tables[number].filter);
-                    self.table(program, origin, schema, Needed { conditions, matches: needed.get(&number).filter(|_| is_only) })?
+                    self.table(program, origin, facts, Needed { conditions, matches: needed.get(&number).filter(|_| is_only) })?
                 }
             };
             if !matches!(origin, Origin::Table(_)) {
                 // Now, everything is known about it.
-                *schema = table.table.schema();
+                *facts = table.table.facts();
             }
             stored.push(table);
         }
@@ -209,19 +211,19 @@ impl<'a> Execution<'a> {
         let mut tried = HashSet::new();
         for Narrowing { table, subquery, keys } in joins.narrowings(&is_subquery) {
             let (Origin::Table(_), Origin::Query(query)) = (tables[table].0, tables[subquery].0) else { continue };
-            let (origin, schema) = (tables[table].0, tables[table].1);
-            let (rows, conditions) = (schema.estimated_rows, &joins.tables[table].filter);
+            let (origin, facts) = (tables[table].0, tables[table].1);
+            let (rows, conditions) = (facts.estimated_rows.0, &joins.tables[table].filter);
             let is_worth_it = !conditions.is_empty() && rows <= rows_read(program, &program.queries[*query].plan);
             if mode == SubqueryFilters::Never || mode == SubqueryFilters::Adaptive && !is_worth_it {
                 continue;
             }
             if tried.insert(table) {
                 let first = joins.tables[table].first;
-                let columns: Vec<usize> = plan.needed_columns().range(first..first + schema.columns.len()).map(|column| column - first).collect();
+                let columns: Vec<usize> = plan.needed_columns().range(first..first + facts.columns.len()).map(|column| column - first).collect();
                 let most = (mode == SubqueryFilters::Adaptive).then_some(rows / FEW + 1);
-                let rows = self.rows(program, &Plan::some_rows(origin.clone(), schema.clone(), conditions, &columns, most))?;
+                let rows = self.rows(program, &Plan::some_rows(origin.clone(), facts.clone(), conditions, &columns, most))?;
                 if most.is_none_or(|most| rows.len() < most) {
-                    filters.insert(table, self.as_table(rows, &columns, schema)?);
+                    filters.insert(table, self.as_table(rows, &columns, facts)?);
                 }
             }
             if let Some(filter) = filters.get(&table) {
@@ -234,12 +236,12 @@ impl<'a> Execution<'a> {
     /// The tables that a query over the results of several others reads. If one of these only filters a table and calculates something, that's the
     /// table itself, and its result isn't stored. `all` has their columns, and only rows that pass the filter are needed. `can_fail` says whether
     /// calculating the columns of such a table may fail. If not, that has to happen before.
-    fn sides(&self, program: &Program, queries: &[usize], compared: Option<Compared>, all: &Schema, needed: Option<&Expr>, can_fail: bool) -> Result<Vec<(Stored<'a>, Side)>> {
+    fn sides(&self, program: &Program, queries: &[usize], compared: Option<Compared>, all: &Facts, needed: Option<&Expr>, can_fail: bool) -> Result<Vec<(Stored<'a>, Side)>> {
         let mut sides = vec![];
         let stored = |table: Stored<'a>| {
             let columns = all.columns.iter().enumerate().map(|(number, column)| Expr::column(number, column.ty)).collect();
-            let schema = table.table.schema();
-            (table, Side { schema, filter: None, columns })
+            let facts = table.table.facts();
+            (table, Side { facts, filter: None, columns })
         };
         let known = compared.map_or(Ok([None, None]), |compared| self.compare(program, [queries[0], queries[1]], compared, all))?;
         for (query, known) in queries.iter().map(|number| &program.queries[*number]).zip(known.into_iter().chain(repeat_with(|| None))) {
@@ -262,16 +264,16 @@ impl<'a> Execution<'a> {
                 Ok::<_, crate::Error>(stored(self.query(program, query, &with_conditions(query, &conditions), all)?))
             };
             match source {
-                Plan::Scan { origin: Origin::Union { queries, compared }, schema } if can_fail || !columns.iter().any(Expr::is_fallible) => {
-                    for (table, side) in self.sides(program, queries, *compared, schema, filter, can_fail)? {
+                Plan::Scan { origin: Origin::Union { queries, compared }, facts } if can_fail || !columns.iter().any(Expr::is_fallible) => {
+                    for (table, side) in self.sides(program, queries, *compared, facts, filter, can_fail)? {
                         let of_side = |expr: &Expr| expr.with_columns(&|number| side.columns[number].clone());
                         let filter = side.filter.iter().cloned().chain(filter.map(of_side)).reduce(Expr::and);
                         sides.push((table, Side { filter, columns: columns.iter().map(of_side).collect(), ..side }));
                     }
                 }
-                Plan::Scan { origin, schema } if !matches!(origin, Origin::Union { .. }) && query.first_of_each.is_none() && !query.is_repeated => {
-                    let table = self.table(program, origin, schema, Needed { conditions: &[], matches: None })?;
-                    let side = Side { schema: table.table.schema(), filter: filter.cloned(), columns };
+                Plan::Scan { origin, facts } if !matches!(origin, Origin::Union { .. }) && query.first_of_each.is_none() && !query.is_repeated => {
+                    let table = self.table(program, origin, facts, Needed { conditions: &[], matches: None })?;
+                    let side = Side { facts: table.table.facts(), filter: filter.cloned(), columns };
                     if !can_fail && side.can_fail() { sides.push(whole()?) } else { sides.push((table, side)) }
                 }
                 _ => sides.push(whole()?),
@@ -282,7 +284,7 @@ impl<'a> Execution<'a> {
 
     /// For `INTERSECT` and `EXCEPT`: if one side turns out to have far fewer rows than the other one, that one only has to return those that are
     /// also on this side. Returns the results of the sides that had to run for that.
-    fn compare(&self, program: &Program, numbers: [usize; 2], compared: Compared, all: &Schema) -> Result<[Option<Stored<'a>>; 2]> {
+    fn compare(&self, program: &Program, numbers: [usize; 2], compared: Compared, all: &Facts) -> Result<[Option<Stored<'a>>; 2]> {
         let queries = numbers.map(|number| &program.queries[number]);
         let read = queries.map(|query| rows_read(program, &query.plan));
         let mut results = [None, None];
@@ -310,7 +312,7 @@ impl<'a> Execution<'a> {
                 continue;
             };
             results[side] = Some(result.clone());
-            if result.table.schema().most_rows <= most && results[other].is_none() {
+            if result.table.facts().most_rows <= most && results[other].is_none() {
                 let columns = all.columns.iter().enumerate().skip(1).map(|(number, column)| Expr::column(number, column.ty));
                 let keys = columns.map(|column| (column.clone(), column)).collect();
                 let matches = [Match { table: result, keys, is_null_same: true }];
@@ -321,15 +323,15 @@ impl<'a> Execution<'a> {
         Ok(results)
     }
 
-    fn table(&self, program: &Program, origin: &Origin, schema: &Schema, needed: Needed<'_, 'a>) -> Result<Stored<'a>> {
+    fn table(&self, program: &Program, origin: &Origin, facts: &Facts, needed: Needed<'_, 'a>) -> Result<Stored<'a>> {
         let Needed { conditions, matches } = needed;
         let from = |table: Arc<Table>| Ok(Stored { table, _reservations: vec![] });
         match origin {
             Origin::Table(number) => from(self.tables[*number].clone()),
-            Origin::Constants(constants) => from(Arc::new(constant_table(constants, schema).into())),
+            Origin::Constants(constants) => from(Arc::new(constant_table(constants, facts).into())),
             Origin::Known(id) => Ok(self.shared.borrow()[id].clone()),
-            Origin::Plan(plan) => self.stored(program, &plan.with_conditions(conditions), &(0..schema.columns.len()).collect::<Vec<_>>(), schema),
-            Origin::Query(number) if is_view(program, *number) => self.union(program, &[*number], None, schema, conditions),
+            Origin::Plan(plan) => self.stored(program, &plan.with_conditions(conditions), &(0..facts.columns.len()).collect::<Vec<_>>(), facts),
+            Origin::Query(number) if is_view(program, *number) => self.union(program, &[*number], None, facts, conditions),
             Origin::Query(number) => {
                 let query = &program.queries[*number];
                 if let Some(stored) = query.shared.and_then(|id| self.shared.borrow().get(&id).cloned()) {
@@ -340,32 +342,35 @@ impl<'a> Execution<'a> {
                     return Ok(if entry.get().1 == 0 { entry.remove().0 } else { entry.get().0.clone() });
                 }
                 if query.shared.is_none() && query.uses == 1 {
-                    return self.query_with_matches(program, query, schema, conditions, matches.map_or(&[], |matches| matches));
+                    return self.query_with_matches(program, query, facts, conditions, matches.map_or(&[], |matches| matches));
                 }
-                let stored = self.query(program, query, &query.plan, schema)?;
+                let stored = self.query(program, query, &query.plan, facts)?;
                 match query.shared {
-                    Some(id) => _ = self.shared.borrow_mut().insert(id, stored.clone()),
+                    Some(id) => {
+                        self.names.borrow_mut().insert(id, query.names.clone());
+                        self.shared.borrow_mut().insert(id, stored.clone());
+                    }
                     None if query.uses > 1 => _ = self.several.borrow_mut().insert(*number, (stored.clone(), query.uses - 1)),
                     None => {}
                 }
                 Ok(stored)
             }
-            Origin::Union { queries, compared } => self.union(program, queries, *compared, schema, conditions),
+            Origin::Union { queries, compared } => self.union(program, queries, *compared, facts, conditions),
             Origin::Joined => unreachable!("a join reads its own tables"),
         }
     }
 
     /// The rows of several queries as a table that isn't stored, as far as that's possible.
-    fn union(&self, program: &Program, queries: &[usize], compared: Option<Compared>, schema: &Schema, conditions: &[Expr]) -> Result<Stored<'a>> {
+    fn union(&self, program: &Program, queries: &[usize], compared: Option<Compared>, facts: &Facts, conditions: &[Expr]) -> Result<Stored<'a>> {
         let needed = conditions.iter().cloned().reduce(Expr::and);
-        let sides = self.sides(program, queries, compared, schema, needed.as_ref(), false)?;
+        let sides = self.sides(program, queries, compared, facts, needed.as_ref(), false)?;
         let _reservations = sides.iter().flat_map(|(table, _)| table._reservations.clone()).collect();
-        let union = UnionTable::new(sides.into_iter().map(|(stored, side)| (stored.table, side)).collect(), schema);
+        let union = UnionTable::new(sides.into_iter().map(|(stored, side)| (stored.table, side)).collect(), facts);
         Ok(Stored { table: Arc::new(union.into()), _reservations })
     }
 
     /// Runs a query that nothing else needs, so that it only has to return some rows.
-    fn query_with_matches(&self, program: &Program, query: &Query, schema: &Schema, conditions: &[Expr], matches: &[Match<'a>]) -> Result<Stored<'a>> {
+    fn query_with_matches(&self, program: &Program, query: &Query, facts: &Facts, conditions: &[Expr], matches: &[Match<'a>]) -> Result<Stored<'a>> {
         // Its plan only has some of the columns.
         let position = |column: usize| query.outputs.binary_search(&column).expect("it's needed");
         let mut plan = with_conditions(query, conditions);
@@ -375,21 +380,21 @@ impl<'a> Execution<'a> {
         for (number, Match { table, keys, is_null_same }) in matches.iter().enumerate() {
             let keys = keys.iter().filter(|(_, own)| own.column_numbers().iter().all(|column| *column >= carried));
             let keys: Vec<(Expr, Expr)> = keys.map(|(outer, own)| (outer.clone(), own.map_columns(&position))).collect();
-            if let Some(filtered) = plan.with_matches(Origin::Known(id(number)), table.table.schema(), &keys, *is_null_same) {
+            if let Some(filtered) = plan.with_matches(Origin::Known(id(number)), table.table.facts(), &keys, *is_null_same) {
                 plan = filtered;
                 self.shared.borrow_mut().insert(id(number), table.clone());
             }
         }
         self.depth.set(depth + 1);
-        let result = self.query(program, query, &plan, schema);
+        let result = self.query(program, query, &plan, facts);
         self.depth.set(depth);
         (0..matches.len()).for_each(|number| _ = self.shared.borrow_mut().remove(&id(number)));
         result
     }
 
     /// The result of a query as a table, given its plan, which can have more conditions.
-    fn query(&self, program: &Program, query: &Query, plan: &Plan, schema: &Schema) -> Result<Stored<'a>> {
-        self.as_table(self.rows_of(program, query, plan)?, &query.outputs, schema)
+    fn query(&self, program: &Program, query: &Query, plan: &Plan, facts: &Facts) -> Result<Stored<'a>> {
+        self.as_table(self.rows_of(program, query, plan)?, &query.outputs, facts)
     }
 
     fn rows_of(&self, program: &Program, query: &Query, plan: &Plan) -> Result<Rows> {
@@ -408,16 +413,16 @@ impl<'a> Execution<'a> {
         result
     }
 
-    /// The result of a plan as a table. The plan has some of the columns of the schema, which have these numbers there.
-    fn stored(&self, program: &Program, plan: &Plan, outputs: &[usize], schema: &Schema) -> Result<Stored<'a>> {
-        self.as_table(self.rows(program, plan)?, outputs, schema)
+    /// The result of a plan as a table. The facts are about all columns that it could have, and the plan has these.
+    fn stored(&self, program: &Program, plan: &Plan, outputs: &[usize], facts: &Facts) -> Result<Stored<'a>> {
+        self.as_table(self.rows(program, plan)?, outputs, facts)
     }
 
-    /// A result as a table. It has some of the columns of the schema, which have these numbers there.
-    fn as_table(&self, rows: Rows, outputs: &[usize], schema: &Schema) -> Result<Stored<'a>> {
-        let columns = outputs.iter().map(|number| schema.columns[*number].ty.stored().width() + 1).sum::<usize>();
+    /// A result as a table. The facts are about all columns that it could have, and it has these.
+    fn as_table(&self, rows: Rows, outputs: &[usize], facts: &Facts) -> Result<Stored<'a>> {
+        let columns = outputs.iter().map(|number| facts.columns[*number].ty.stored().width() + 1).sum::<usize>();
         let reservation = self.memory.reserve(rows.len() * columns)?;
-        let table = MemoryTable::of_result(rows, outputs, &schema.columns, self.engine.options.threads);
+        let table = MemoryTable::of_result(rows, outputs, &facts.columns.iter().map(|column| column.ty).collect::<Vec<_>>(), self.engine.options.threads);
         Ok(Stored { table: Arc::new(table.into()), _reservations: vec![Arc::new(reservation)] })
     }
 }
@@ -449,10 +454,10 @@ fn is_view(program: &Program, number: usize) -> bool {
 
 /// How many rows the largest table has that a plan reads.
 fn rows_read(program: &Program, plan: &Plan) -> usize {
-    let rows = |(origin, schema): (&Origin, &Schema)| match origin {
+    let rows = |(origin, facts): (&Origin, &Facts)| match origin {
         Origin::Query(_) | Origin::Union { .. } => origin.queries().iter().map(|number| rows_read(program, &program.queries[*number].plan)).max().unwrap_or(0),
         Origin::Plan(plan) => rows_read(program, plan),
-        _ => schema.estimated_rows,
+        _ => facts.estimated_rows.0,
     };
     plan.tables().into_iter().map(rows).max().unwrap_or(0)
 }
@@ -466,7 +471,7 @@ fn value(rows: &Rows, wanted: Wanted, ty: Type) -> Result<Expr> {
     }
 }
 
-fn constant_table(Constants { rows, columns }: &Constants, schema: &Schema) -> MemoryTable {
+fn constant_table(Constants { rows, columns }: &Constants, facts: &Facts) -> MemoryTable {
     let column = |(values, column): (&Vec<Expr>, &compiler::Column)| {
         let number = |value: &Expr| if let ExprKind::Constant(number) = value.kind { Some(number) } else { None };
         let text = |value: &Expr| if let ExprKind::Text(text) = &value.kind { Some(text.bytes().to_vec()) } else { None };
@@ -474,7 +479,7 @@ fn constant_table(Constants { rows, columns }: &Constants, schema: &Schema) -> M
             ty if ty.is_text() => MemoryColumn::text_as(ty, &values.iter().map(text).collect::<Vec<_>>()),
             ty => MemoryColumn::nullable(ty, &values.iter().map(number).collect::<Vec<_>>()),
         };
-        (column.name.clone(), values)
+        (String::new(), values)
     };
-    MemoryTable::with_rows(*rows, columns.iter().zip(&schema.columns).map(column).collect())
+    MemoryTable::with_rows(*rows, columns.iter().zip(&facts.columns).map(column).collect())
 }

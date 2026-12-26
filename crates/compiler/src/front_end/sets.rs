@@ -11,7 +11,7 @@
 //! ```
 
 use super::{Clauses, subqueries::{Carried, Context, Outer}, types, unsupported};
-use crate::{Aggregate, Arithmetic, Compared, Comparison, Error, Expr, Origin, Plan, Query, Result, Schema, Type};
+use crate::{Aggregate, Arithmetic, Compared, Comparison, Error, Expr, Facts, Origin, Plan, Query, Result, Type};
 use sqlparser::ast::{self, SetExpr, SetOperator, SetQuantifier};
 
 /// What's in a subquery.
@@ -115,7 +115,7 @@ impl<'a> SetOperation<'a> {
             _ => Some(Compared::WithFirst),
         };
         let origin = Origin::Union { queries: origins.collect(), compared };
-        let rows = Plan::Scan { origin, schema: Schema::unknown(names.iter().cloned().zip(types.iter().copied())) };
+        let rows = Plan::Scan { origin, facts: Facts::unknown(types.iter().copied()) };
         let columns: Vec<Expr> = types.iter().enumerate().map(|(number, ty)| Expr::column(number, *ty)).collect();
         if is_union {
             let plan = if self.is_all { rows } else { Plan::Aggregate { input: Box::new(rows), keys: columns.clone(), sets: vec![], aggregates: vec![] } };
@@ -146,9 +146,9 @@ impl<'a> SetOperation<'a> {
             ..Query::new(Plan::Project { input: Box::new(some), columns: keys.into_iter().chain([times]).collect() }, names.iter().cloned().chain(["times".into()]).collect())
         };
         // Without that number.
-        let schema = query.schema();
-        let columns = schema.columns[..count].iter().enumerate().map(|(number, column)| Expr::column(number, column.ty)).collect();
-        Query::new(Plan::Project { input: Box::new(Plan::Scan { origin: Origin::Query(context.add(query)), schema }), columns }, names)
+        let facts = Facts::unknown(query.types());
+        let columns = facts.columns[..count].iter().enumerate().map(|(number, column)| Expr::column(number, column.ty)).collect();
+        Query::new(Plan::Project { input: Box::new(Plan::Scan { origin: Origin::Query(context.add(query)), facts }), columns }, names)
     }
 
     /// The queries whose rows a side has, if it's a `UNION` as well, so that it doesn't need a query of its own.
@@ -161,7 +161,7 @@ impl<'a> SetOperation<'a> {
             rows => rows,
         };
         match rows {
-            Plan::Scan { origin: Origin::Union { queries, compared: None }, schema } if columns.len() == schema.columns.len() && are_same(columns) => Some(queries),
+            Plan::Scan { origin: Origin::Union { queries, compared: None }, facts } if columns.len() == facts.columns.len() && are_same(columns) => Some(queries),
             _ => None,
         }
     }

@@ -188,7 +188,7 @@ impl Simplifier<'_> {
     /// Going by the tables, and not by outer joins.
     fn is_nullable(&self, column: usize) -> bool {
         let input = self.numbering.owner(column);
-        if let JoinInput::Table { schema, .. } = &self.inputs[input] { schema.columns[column - self.first(input)].nullable } else { false }
+        if let JoinInput::Table { facts, .. } = &self.inputs[input] { facts.of(column - self.first(input)).nullable } else { false }
     }
 }
 

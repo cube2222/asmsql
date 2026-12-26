@@ -1,7 +1,7 @@
 //! `VALUES`, whose rows are a part of the statement.
 
 use super::{Columns, Output, expression::{NoColumns, alternatives, is_null}, subqueries::{Around, is_constant}, tables::Inputs, unsupported};
-use crate::{Column, Comparison, Constants, Expr, JoinTree, Origin, Result, Schema, Type};
+use crate::{Column, Comparison, Constants, Expr, Facts, JoinTree, Origin, Result, Schema, Type};
 use sqlparser::ast;
 use std::sync::Arc;
 
@@ -29,15 +29,15 @@ impl<'a> Rows<'a> {
         let columns = (0..rows[0].len()).map(column).collect::<Result<Vec<Vec<Expr>>>>()?;
         // As in DuckDB.
         let name = |number: usize| format!("col{number}");
-        let schema = |columns| Schema { most_rows: rows.len(), estimated_rows: rows.len(), columns, unsupported: vec![] };
         if columns.iter().flatten().all(is_constant) {
-            let types = columns.iter().enumerate().map(|(number, values)| Column::new(name(number), values[0].ty, true)).collect();
-            return Ok(inputs.add_table(Origin::Constants(Arc::new(Constants { rows: rows.len(), columns })), schema(types)));
+            let facts = Facts::exact(rows.len(), columns.iter().map(|values| Column::any(values[0].ty, true)).collect());
+            let schema = Schema::new((0..columns.len()).map(name), facts);
+            return Ok(inputs.add_table(Origin::Constants(Arc::new(Constants { rows: rows.len(), columns })), schema));
         }
         // The rows only have their number, which decides about the value that has to be calculated.
         let numbers = (0..rows.len() as i64).map(|row| Expr::constant(row, Type::Int32)).collect();
         let constants = Constants { rows: rows.len(), columns: vec![numbers] };
-        let (numbers, tree) = inputs.add_table(Origin::Constants(Arc::new(constants)), schema(vec![Column::new("row", Type::Int32, false)]));
+        let (numbers, tree) = inputs.add_table(Origin::Constants(Arc::new(constants)), Schema::new(["row"], Facts::exact(rows.len(), vec![Column::any(Type::Int32, false)])));
         let is_row = |row: usize| Expr::compare(Comparison::Eq, numbers.supported[0].expr.clone(), Expr::constant(row as i64, Type::Int32));
         let picked = |(number, values): (usize, Vec<Expr>)| {
             let mut values = values.into_iter().enumerate().rev();

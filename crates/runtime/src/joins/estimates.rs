@@ -95,7 +95,7 @@ impl Estimates for Asked<'_, '_> {
         }
         match &*tables[*table] {
             own @ (Table::Parquet(_) | Table::Union(_)) => own.needed_rows(&joins.skipping(*table, checked, finished)),
-            _ => joins.tables[*table].schema.estimated_rows,
+            _ => joins.tables[*table].facts.estimated_rows.0,
         }
     }
 
@@ -178,19 +178,19 @@ impl<'a> Asked<'_, 'a> {
                 return 1.0;
             }
             let Finished { rows, key_values, .. } = compiler::find_finished(*other, finished);
-            let all = joins.tables[*other].schema.estimated_rows.max(1) as f64;
+            let all = joins.tables[*other].facts.estimated_rows.0.max(1) as f64;
             let shared: Vec<&usize> = key_values.keys().filter(|key| joins.keys[**key].of.contains_key(&last.table)).collect();
             let possible = if shared.is_empty() { all } else { shared.into_iter().map(|key| self.different_numbers(last.table, *key)).product::<f64>().min(all) };
             (*rows as f64 / possible).min(1.0)
         };
-        let all = joins.tables[last.table].schema.estimated_rows as f64;
+        let all = joins.tables[last.table].facts.estimated_rows.0 as f64;
         (all * last.lookups.iter().map(share).product::<f64>()).min(self.most(left) as f64)
     }
 
     /// A table can't have more different values of a key than there are numbers between the smallest and the largest.
     fn different_numbers(&self, table: usize, key: usize) -> f64 {
         let joins = self.run.joins;
-        let bounds = joins.keys[key].of[&table].bounds(&|column| joins.tables[table].schema.columns[column].bounds());
+        let bounds = joins.keys[key].of[&table].bounds(&|column| joins.tables[table].facts.of(column));
         (bounds.max as f64 - bounds.min as f64 + 1.0).max(1.0)
     }
 

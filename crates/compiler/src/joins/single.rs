@@ -37,7 +37,7 @@ impl Plan {
         let tree = tree.changed(&|input| left.input(input).expect("it's left"), &change);
         let inputs = left.inputs.clone();
         let tables = match (&inputs[..], tree) {
-            ([JoinInput::Table { origin, schema, .. }], tree) => Plan::Scan { origin: origin.clone(), schema: schema.clone() }.filtered(tree.into_condition()),
+            ([JoinInput::Table { origin, facts, .. }], tree) => Plan::Scan { origin: origin.clone(), facts: facts.clone() }.filtered(tree.into_condition()),
             (_, tree) => Plan::Join { inputs, tree },
         };
         (self.over_tables(tables, &change), left.numbers)
@@ -91,16 +91,15 @@ impl JoinTree {
 
 #[cfg(test)]
 mod tests {
-    use crate::{Column, Error, Expr, Origin, Plan, Schema, Type};
+    use crate::{Column, Error, Expr, Facts, Origin, Plan, Schema, Type};
 
     /// All tables have the numbers `x` and `y`. Those that are called `one` have a single row, with 7 and null.
     fn plan(sql: &str) -> (Plan, usize) {
         let schema = |name: &str| {
-            let columns = ["x", "y"].map(|column| Column::new(column, Type::Int64, true)).to_vec();
-            Ok::<_, Error>(Schema { most_rows: if name == "one" { 1 } else { 100 }, estimated_rows: 100, columns, unsupported: vec![] })
+            Ok::<_, Error>(Schema::new(["x", "y"], Facts::exact(if name == "one" { 1 } else { 100 }, vec![Column::any(Type::Int64, true); 2])))
         };
         let plan = crate::parse(sql, schema).unwrap().plan;
-        let rows: Vec<usize> = plan.tables().iter().map(|(_, schema)| schema.most_rows).collect();
+        let rows: Vec<usize> = plan.tables().iter().map(|(_, facts)| facts.most_rows).collect();
         let row = |input: usize| (rows[input] == 1).then(|| vec![Expr::constant(7, Type::Int64), Expr::null(Type::Int64)]);
         let (plan, left) = plan.without_single_rows(&row);
         (plan, left.len())

@@ -73,7 +73,7 @@ impl<'a> ScanPlan<'a> {
     pub fn new(table: &LineTable, scan: &compiler::Scan, kernels: &'a TextKernels<'a>) -> Self {
         let filtered = scan.read_by_filters();
         let field = |(column, outputs): (usize, Vec<usize>)| {
-            let ty = table.columns[column].ty;
+            let ty = table.facts.columns[column].ty;
             // The others are functions of these.
             let mut first = outputs.iter().map(|output| &kernels.columns[*output]).filter(|column| column.of.is_none());
             let has_paths = ty == Type::Json && first.all(|column| column.function.as_ref().is_some_and(|function| function.in_json().is_some()));
@@ -450,8 +450,8 @@ impl<'a, 'b> Batch<'a, 'b> {
 impl Origin<'_> {
     /// The error for a value that's different from those in the sample.
     fn misfit(&self, column: usize, place: usize, value: &[u8]) -> Error {
-        let column = &self.scan.table.columns[column];
-        let kind = match column.ty {
+        let LineTable { facts, names, .. } = self.scan.table;
+        let kind = match facts.columns[column].ty {
             Type::Int64 => "whole numbers",
             Type::Float64 => "numbers",
             Type::Boolean => "true or false",
@@ -461,7 +461,7 @@ impl Origin<'_> {
             _ => "strings",
         };
         let value: String = String::from_utf8_lossy(value).chars().take(50).collect();
-        let what = format!("column `{}` only has {kind} in the first rows, but this is `{value}`", column.name);
+        let what = format!("column `{}` only has {kind} in the first rows, but this is `{value}`", names[column]);
         self.scan.error(self.file, self.start + place as u64, what)
     }
 

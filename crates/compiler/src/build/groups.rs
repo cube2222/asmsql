@@ -35,14 +35,13 @@
 
 use super::{
     Ending, Query, RunningKey, Table,
-    facts::Facts,
     numbers,
     output::{self, Complete, Groups},
     sets::{self, View},
     states::{Extreme, Kept, Key, State, Stored, states},
     steps::Steps,
 };
-use crate::{Aggregate, Arithmetic, Bounds, ColumnType, Error, Expr, Grouped, Grouping, Input, KeySet, Loop, Merge, Next, Output, OverTable, Pipeline, Result, RowsToSort, RunningGroups, SortKey, SortedGroups, Step, TextFunction, TextOfRows, Type, Value, Ways, plan::with_sorted_texts};
+use crate::{Aggregate, Arithmetic, Bounds, Column, ColumnType, Error, Expr, Facts, Grouped, Grouping, Input, KeySet, Loop, Merge, Next, Output, OverTable, Pipeline, Result, RowsToSort, RunningGroups, SortKey, SortedGroups, Step, TextFunction, TextOfRows, Type, Value, Ways, plan::with_sorted_texts};
 use std::{iter::repeat_n, ops::Range};
 
 /// Takes the groupings of the plan, starting with the one that reads the table.
@@ -227,10 +226,10 @@ impl Level {
         }
         // The values are more columns of the input. Even if none of them is null, rows for another one don't have it.
         let mut all = facts.clone();
-        all.bounds.extend(values.iter().map(|(value, _)| Bounds { nullable: true, ..facts.bounds(&value.clone().ordered()) }));
+        all.columns.extend(values.iter().map(|(value, _)| Column { ty: value.ty, bounds: Bounds { nullable: true, ..facts.bounds(&value.clone().ordered()) } }));
         let column = |value: &(Expr, Before)| {
             let number = values.iter().position(|other| other == value).expect("it's one of the values");
-            Expr::column(facts.bounds.len() + number, value.0.ty)
+            Expr::column(facts.columns.len() + number, value.0.ty)
         };
         let aggregates = query.aggregates.iter().map(|aggregate| aggregate.of_column(&column)).collect();
         let query = Query { aggregates, ..query };
@@ -239,7 +238,7 @@ impl Level {
         // The last one has the fewest keys. Without any, it needs the most, and all others need the same so that they can be merged into it.
         let states = states(&query.only(&nodes.last().expect("there is at least one").keys).0, &all);
 
-        let is_plain = |state: &&State| state.columns().iter().all(|number| *number < facts.bounds.len());
+        let is_plain = |state: &&State| state.columns().iter().all(|number| *number < facts.columns.len());
         let plain: Vec<State> = states.iter().filter(is_plain).cloned().collect();
         let is_distinct = |value: &&(Expr, Before)| value.1 == Before::Distinct;
         let different_texts = |value: &(Expr, Before)| if let Before::Sorted(sorted) = &value.1 { sorted.different_texts().cloned() } else { None };
@@ -411,8 +410,8 @@ impl Level {
             }
             // Parts of groups have everything already.
             if parts.is_none() && (complete.having().is_some_and(|having| having.needs_table()) || next.needs_table()) {
-                let schema = output::as_table(complete);
-                let mut table = Table::new(&schema, complete.having());
+                let facts = complete.facts();
+                let mut table = Table::new(&facts, complete.having());
                 let ways = next.over_table(&mut table, None, hash_mask);
                 let (rows, table) = output::group_table(complete, table, ways);
                 return Next::Table(rows, Box::new(table));

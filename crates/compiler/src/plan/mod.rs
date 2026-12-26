@@ -13,7 +13,7 @@ mod windows;
 pub use aggregates::{Aggregate, Spread, TextOfRows, with_sorted_texts};
 pub use change::{Copied, Kept, Numbering};
 pub use expr::{Expr, ExprKind, PLACES_IN_MORSEL, either_bounds, extreme_bounds};
-pub use facts::{Column, Schema, UnsupportedColumn};
+pub use facts::{Column, Estimate, Facts, Schema, UnsupportedColumn};
 pub use joins::{JoinInput, JoinKind, JoinTree, conditions_of};
 pub use numbers::{Arithmetic, Bounds, Comparison, Condition, Exact, KeyCondition, NO_RESULT, TextCondition};
 pub use types::{ColumnType, Type, conversion_can_fail, converted, float_order, from_float_order, power_of_ten};
@@ -26,7 +26,7 @@ use std::collections::BTreeSet;
 /// project. Most of them are optional. Expressions refer to the columns of the operator's input.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Plan {
-    Scan { origin: Origin, schema: Schema },
+    Scan { origin: Origin, facts: Facts },
     /// Combines the rows of several tables. Its columns are those of the first input, then those of the second one, and so on,
     /// wherever these are in the tree. Conditions on its rows are part of the tree, and never in a filter after it.
     Join { inputs: Vec<JoinInput>, tree: JoinTree },
@@ -119,10 +119,10 @@ impl Plan {
     }
 
     /// Where the rows of its tables come from, and what these are like.
-    pub fn tables(&self) -> Vec<(&Origin, &Schema)> {
+    pub fn tables(&self) -> Vec<(&Origin, &Facts)> {
         match self.source() {
-            Plan::Scan { origin, schema } => vec![(origin, schema)],
-            Plan::Join { inputs, .. } => inputs.iter().filter_map(|input| if let JoinInput::Table { origin, schema, .. } = input { Some((origin, schema)) } else { None }).collect(),
+            Plan::Scan { origin, facts } => vec![(origin, facts)],
+            Plan::Join { inputs, .. } => inputs.iter().filter_map(|input| if let JoinInput::Table { origin, facts, .. } = input { Some((origin, facts)) } else { None }).collect(),
             _ => unreachable!("it starts with tables"),
         }
     }
@@ -135,11 +135,11 @@ impl Plan {
         }
     }
 
-    pub fn tables_mut(&mut self) -> Vec<(&mut Origin, &mut Schema)> {
+    pub fn tables_mut(&mut self) -> Vec<(&mut Origin, &mut Facts)> {
         match self.source_mut() {
-            Plan::Scan { origin, schema } => vec![(origin, schema)],
+            Plan::Scan { origin, facts } => vec![(origin, facts)],
             Plan::Join { inputs, .. } => {
-                inputs.iter_mut().filter_map(|input| if let JoinInput::Table { origin, schema, .. } = input { Some((origin, schema)) } else { None }).collect()
+                inputs.iter_mut().filter_map(|input| if let JoinInput::Table { origin, facts, .. } = input { Some((origin, facts)) } else { None }).collect()
             }
             _ => unreachable!("it starts with tables"),
         }

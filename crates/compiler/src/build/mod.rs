@@ -1,7 +1,6 @@
 //! Makes pipelines from a plan.
 
 mod across;
-mod facts;
 pub(crate) mod filter;
 mod groups;
 mod joins;
@@ -18,8 +17,7 @@ mod steps;
 mod totals;
 mod windows;
 
-use crate::{Aggregate, Bounds, ColumnType, Comparison, Condition, Error, Expr, ExprKind, FirstOfKeys, Input, JoinedColumn, JsonFunction, JsonRecord, KeyCondition, KeySet, Kind, Layout, Lookup, Loop, OverTable, Pipeline, PipelineColumn, Pipelines, Plan, Result, Scan, Schema, SortKey, Step, TextCondition, TextFunction, Value, json_values::MOST_TOGETHER};
-use facts::Facts;
+use crate::{Aggregate, Bounds, Column, ColumnType, Comparison, Condition, Error, Expr, ExprKind, Facts, FirstOfKeys, Input, JoinedColumn, JsonFunction, JsonRecord, KeyCondition, KeySet, Kind, Layout, Lookup, Loop, OverTable, Pipeline, PipelineColumn, Pipelines, Plan, Result, Scan, SortKey, Step, TextCondition, TextFunction, Value, json_values::MOST_TOGETHER};
 pub use joins::{Fetching, LastStage, MarkingStage, RunningStage, SampledTable, StoredStage};
 pub use links::{CopiedLink, StoredOrder};
 pub use one_side::{SideColumn, SideScan};
@@ -44,11 +42,11 @@ impl Pipelines {
 
     /// The same if each group that's made from the table also needs everything in those before it.
     pub(crate) fn with_running(plan: &Plan, hash_mask: u32, running: Option<RunningKey>) -> Result<Pipelines> {
-        let Plan::Scan { schema, .. } = plan.source() else { unreachable!("the front end starts with a table") };
+        let Plan::Scan { facts, .. } = plan.source() else { unreachable!("the front end starts with a table") };
         let parts = Parts::of(plan)?;
-        let can_fail = parts.filter.is_some_and(|filter| filter.can_fail(&|number| schema.columns[number].bounds()));
+        let can_fail = parts.filter.is_some_and(|filter| filter.can_fail(&|number| facts.of(number)));
         let filter = parts.filter.cloned().into_iter().chain(parts.present(can_fail)).reduce(Expr::and);
-        parts.build(Table::new(schema, filter.as_ref()), hash_mask, running)
+        parts.build(Table::new(facts, filter.as_ref()), hash_mask, running)
     }
 }
 
@@ -199,7 +197,8 @@ impl Query {
 
 /// What all loops over the table have in common.
 struct Table<'a> {
-    schema: &'a Schema,
+    /// What's known about all of its rows, before the filter.
+    all: &'a Facts,
     /// All of these have to be true.
     filter: Vec<Expr>,
     conditions: Vec<Condition>,
@@ -222,22 +221,22 @@ struct Table<'a> {
 }
 
 impl Table<'_> {
-    fn new<'a>(schema: &'a Schema, filter: Option<&Expr>) -> Table<'a> {
-        let (mut table, [safe, others]) = Table::known(schema, filter);
+    fn new<'a>(facts: &'a Facts, filter: Option<&Expr>) -> Table<'a> {
+        let (mut table, [safe, others]) = Table::known(facts, filter);
         table.make_filters(safe, others);
         table
     }
 
     /// Without any pipelines, but with everything that the scan has to know. Also returns the filter in two parts, see
     /// [`filter::conjuncts`].
-    fn known<'a>(schema: &'a Schema, filter: Option<&Expr>) -> (Table<'a>, [Vec<Expr>; 2]) {
-        let before = |number: usize| schema.columns[number].bounds();
+    fn known<'a>(facts: &'a Facts, filter: Option<&Expr>) -> (Table<'a>, [Vec<Expr>; 2]) {
+        let before = |number: usize| facts.of(number);
         let [safe, others] = filter.map_or_else(Default::default, |filter| filter::conjuncts(filter, &before));
         let filter = [&safe[..], &others].concat();
         let (conditions, text_conditions) = (filter::conditions(&filter, &before), filter::text_conditions(&filter, &before));
-        let bounds = filter::narrow(&filter, schema.columns.iter().map(|column| column.bounds()).collect());
+        let bounds = filter::narrow(&filter, facts.all_bounds());
         let table = Table {
-            schema,
+            all: facts,
             filter,
             conditions,
             text_conditions,
@@ -258,7 +257,7 @@ impl Table<'_> {
     /// fail. That one is protected by all others, which don't rely on each other, so that they can run in any order.
     fn make_filters(&mut self, safe: Vec<Expr>, others: Vec<Expr>) {
         self.filter_in_any_order(&safe);
-        let known = filter::narrow(&safe, self.schema.columns.iter().map(|column| column.bounds()).collect());
+        let known = filter::narrow(&safe, self.all.all_bounds());
         // Some columns are made before a filter runs, so whatever comes before it has to rule out rows on its own.
         if others.iter().any(Expr::has_made) {
             others.iter().for_each(|expr| self.make_filter(std::slice::from_ref(expr), &|number| known[number]));
@@ -270,17 +269,17 @@ impl Table<'_> {
     fn filter_in_any_order(&mut self, conditions: &[Expr]) {
         let is_text = |expr: &Expr| expr.inputs().iter().any(|input| matches!(input.kind, ExprKind::OfText { .. }) || input.is_made() || input.compares_texts());
         let (texts, numbers): (Vec<Expr>, Vec<Expr>) = conditions.iter().cloned().partition(is_text);
-        let schema = self.schema;
+        let all = self.all;
         for predicates in [numbers].into_iter().chain(texts.into_iter().map(|expr| vec![expr])) {
-            self.make_filter(&predicates, &|number| schema.columns[number].bounds());
+            self.make_filter(&predicates, &|number| all.of(number));
         }
         self.any_order = self.filters.len();
     }
 
     /// Adds conditions that can fail, but don't have to wait for all others. The scan doesn't skip anything because of them.
     fn filter_more(&mut self, conditions: &[Expr]) {
-        let schema = self.schema;
-        let conditions: Vec<Expr> = conditions.iter().map(|condition| condition.simplified(&|number| schema.columns[number].bounds())).collect();
+        let all = self.all;
+        let conditions: Vec<Expr> = conditions.iter().map(|condition| condition.simplified(&|number| all.of(number))).collect();
         self.filter_in_any_order(&conditions);
         self.bounds = filter::narrow(&conditions, std::mem::take(&mut self.bounds));
         self.filter.extend(conditions);
@@ -369,12 +368,12 @@ impl Table<'_> {
             // Another function is calculated first, and has a position of its own.
             let of = (!matches!(value.kind, ExprKind::Column(_))).then(|| self.column(value));
             let number = of.map_or_else(|| value.column_number(), |of| self.columns[of].number);
-            let nullable = of.map_or_else(|| self.schema.columns[number].nullable, |of| self.columns[of].nullable);
+            let nullable = of.map_or_else(|| self.all.of(number).nullable, |of| self.columns[of].nullable);
             return self.find_or_add(PipelineColumn { number, function: Some(function.clone()), of, comparison: None, made: None, ty: function.stored(), nullable });
         }
         let number = column.column_number();
-        let column = &self.schema.columns[number];
-        self.find_or_add(PipelineColumn { number, function: None, of: None, comparison: None, made: None, ty: column.ty.stored(), nullable: column.nullable })
+        let column = &self.all.columns[number];
+        self.find_or_add(PipelineColumn { number, function: None, of: None, comparison: None, made: None, ty: column.ty.stored(), nullable: column.bounds.nullable })
     }
 
     /// The same for comparing two columns with text.
@@ -397,9 +396,9 @@ impl Table<'_> {
         if self.after_filters {
             return;
         }
-        let schema = self.schema;
+        let all = self.all;
         for predicate in self.filter.clone() {
-            steps.keep(&predicate, &mut |steps, input| self.input(steps, input, input.bounds(&|number| schema.columns[number].bounds())));
+            steps.keep(&predicate, &mut |steps, input| self.input(steps, input, input.bounds(&|number| all.of(number))));
         }
         steps.assume(&|number| self.bounds[number]);
     }
@@ -417,7 +416,8 @@ impl Table<'_> {
 
     /// About the columns of the query.
     fn facts(&self) -> Facts {
-        let own = || Facts { bounds: self.bounds.clone(), most_rows: self.schema.most_rows, estimated_rows: self.schema.estimated_rows };
+        let column = |(column, bounds): (&Column, &Bounds)| Column { bounds: *bounds, ..*column };
+        let own = || Facts { columns: self.all.columns.iter().zip(&self.bounds).map(column).collect(), ..*self.all };
         self.of_query.as_ref().map_or_else(own, |query| query.facts.clone())
     }
 
@@ -428,7 +428,7 @@ impl Table<'_> {
 
     /// Whether one of them can fail.
     fn filter_can_fail(&self) -> bool {
-        let own = || self.filter.iter().any(|expr| expr.can_fail(&|number| self.schema.columns[number].bounds()));
+        let own = || self.filter.iter().any(|expr| expr.can_fail(&|number| self.all.of(number)));
         self.of_query.as_ref().map_or_else(own, |query| query.filter_can_fail)
     }
 }

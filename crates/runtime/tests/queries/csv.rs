@@ -45,7 +45,7 @@ fn read(file: &str) -> (Vec<String>, Vec<Vec<String>>) {
     let read = |piece: usize| {
         let mut engine = engine_with(piece, Filtering::Adaptive);
         let table = open(&engine, COMMAS, &[file], false).unwrap();
-        let names = table.schema().columns.into_iter().map(|column| column.name).collect::<Vec<_>>();
+        let names = table.schema().names;
         engine.add("t", table);
         let mut rows = texts(cells(&engine.query("SELECT * FROM t").unwrap()));
         rows.sort();
@@ -135,7 +135,7 @@ fn delimiters() {
     let engine = engine_with(5, Filtering::Adaptive);
     let columns = |file: &str| {
         let table = open(&engine, LineFormat::Csv { delimiter: None }, &[file], false).unwrap();
-        table.schema().columns.into_iter().map(|column| column.name).collect::<Vec<_>>()
+        table.schema().names
     };
     for (file, expected) in [
         ("a,b\n1,2\n", vec!["a", "b"]),
@@ -204,7 +204,7 @@ fn several_files() {
                 (Err(Error::File(_)), Err(message)) => assert!(!message.contains("column")),
                 (table, _) => {
                     let table = table.unwrap();
-                    assert_eq!(table.schema().columns.iter().map(|column| column.ty).collect::<Vec<_>>(), [Type::Int64, if other.starts_with("c,a\n") { Type::Int64 } else { Type::Text }, Type::Float64]);
+                    assert_eq!(table.schema().facts.columns.iter().map(|column| column.ty).collect::<Vec<_>>(), [Type::Int64, if other.starts_with("c,a\n") { Type::Int64 } else { Type::Text }, Type::Float64]);
                     engine.add("t", table);
                     assert_eq!(cells(&engine.query("SELECT a FROM t").unwrap()).len(), 3);
                 }
@@ -217,7 +217,7 @@ fn several_files() {
 fn types() {
     let ty = |values: &[&str]| {
         let file = format!("x,y\n{}", values.iter().map(|value| format!("{value},\n")).collect::<String>());
-        open(&engine_with(100, Filtering::Adaptive), COMMAS, &[file], false).unwrap().schema().columns[0].ty
+        open(&engine_with(100, Filtering::Adaptive), COMMAS, &[file], false).unwrap().schema().facts.columns[0].ty
     };
     for (values, expected) in [
         (&["1", "", "-5"][..], Type::Int64), (&["1", "2.5"], Type::Float64), (&["1", "nan"], Type::Float64), (&["\"1\"", "\"2\""], Type::Int64), (&["true", "FALSE"], Type::Boolean),
@@ -233,7 +233,7 @@ fn timestamps() {
         let file = "x,n\n".to_string() + &values.iter().zip(0..).map(|(value, i)| format!("{value},{i}\n")).collect::<String>();
         let mut engine = Engine::new(Options { threads: 2, lines: LineOptions { sample: 2, ..Default::default() }, ..Default::default() });
         let table = open(&engine, COMMAS, &[file], false).unwrap();
-        let ty = table.schema().columns[0].ty;
+        let ty = table.schema().facts.columns[0].ty;
         engine.add("t", table);
         let text = |value: Option<Value>| value.map_or("NULL".into(), |value| value.to_string());
         (ty, engine.query("SELECT x FROM t").map(|result| result.rows.iter().flatten().map(text).collect::<Vec<String>>()))

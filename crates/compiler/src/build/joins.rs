@@ -2,8 +2,8 @@
 
 use super::{RunningKey, Table, filter::{column, conditions, narrow}, links::{CopiedLink, StoredOrder}};
 use crate::{
-    Bounds, Column, ColumnSource, Comparison, Error, Expr, ExprKind, Finished, Joins, Keeps, KeyCondition, KeyRows, KeyValues, Lookup, PairFilter,
-    PipelineColumn, Pipelines, Result, Scan, Schema, Stage, TextCondition, Type,
+    Bounds, Column, ColumnSource, Comparison, Error, Estimate, Expr, ExprKind, Facts, Finished, Joins, Keeps, KeyCondition, KeyRows, KeyValues, Lookup, PairFilter,
+    PipelineColumn, Pipelines, Result, Scan, Stage, TextCondition, Type,
     joins::{ByRow, ColumnOf, JoinTable, Running, find, plan_over, without_failing},
 };
 use std::borrow::Cow;
@@ -94,20 +94,20 @@ const FEW_ROWS: usize = u32::MAX as usize;
 impl Joins {
     /// The pipelines for a stage whose rows are stored.
     pub fn stored_stage(&self, stage: &Stage, finished: &[Finished]) -> StoredStage {
-        let schema = self.stage_schema(stage, finished);
+        let facts = self.stage_facts(stage, finished);
         let (order, keeps_all) = (self.useful_order(stage, finished), self.keeps_all(stage, finished));
         let mut keys: Vec<Expr> = stage.keys.iter().map(|key| self.keys[*key].of[&stage.table].clone()).collect();
         // Rows without a key never have a match. That only rules them out if they aren't needed without one.
         let conditions = keys.iter().chain(&order).filter(|_| !keeps_all).map(|key| key.clone().is_present()).collect();
-        let mut table = self.scan_with_lookups(&schema, stage, finished, conditions);
+        let mut table = self.scan_with_lookups(&facts, stage, finished, conditions);
         let known = table.bounds.clone();
         let order = order.and_then(|by| StoredOrder::new(by, keeps_all, &known));
         keys.extend(order.as_ref().map(StoredOrder::number));
         let key = table.key_rows(&keys.iter().collect::<Vec<_>>(), &known);
         let needed = self.needed_later(stage, finished).into_iter();
-        let columns: Vec<(usize, usize)> = needed.map(|number| (number, table.column(&Expr::column(number, schema.columns[number].ty)))).collect();
+        let columns: Vec<(usize, usize)> = needed.map(|number| (number, table.column(&Expr::column(number, facts.columns[number].ty)))).collect();
         let (matches, marks) = self.matches(&mut table, stage, finished);
-        let joined = self.joined_schema(stage, finished, &table, 1, false);
+        let joined = self.joined_facts(stage, finished, &table, 1, false);
         self.add_checks(&mut table, stage, finished, &joined);
         let is_read_again = self.pending(stage, finished).any(|link| self.links[link].left.contains(&stage.table));
         let only_keys = !self.is_copied(stage.table) && !is_read_again && columns.is_empty() && order.is_none();
@@ -118,8 +118,8 @@ impl Joins {
     pub fn marking_stage(&self, stage: &Stage, finished: &[Finished]) -> MarkingStage {
         let stored = stage.marks.expect("it's one that marks rows");
         let link = self.link_between(stage.table, stored).expect("there's a link between them");
-        let schema = self.stage_schema(stage, finished);
-        let mut table = self.scan_with_lookups(&schema, stage, finished, vec![]);
+        let facts = self.stage_facts(stage, finished);
+        let mut table = self.scan_with_lookups(&facts, stage, finished, vec![]);
         self.add_lookup(&mut table, stage.table, find(stored, finished), Keeps::Matched, None);
         let condition = self.pair_filter(&self.links[link].rest, stored, stage.table, &mut table, finished);
         MarkingStage { scan: table.scan(), link, condition }
@@ -128,8 +128,8 @@ impl Joins {
     /// The pipelines for the last stage. All others are finished, so it's known how many rows there can be.
     /// `can_run` says whether it may do without some pairs. With `by_row`, it's only up to the groups.
     pub fn last_stage(&self, stage: &Stage, finished: &[Finished], hash_mask: u32, can_run: bool, by_row: Option<&ByRow>) -> Result<LastStage> {
-        let own_schema = self.stage_schema(stage, finished);
-        let mut table = self.scan_with_lookups(&own_schema, stage, finished, vec![]);
+        let own_facts = self.stage_facts(stage, finished);
+        let mut table = self.scan_with_lookups(&own_facts, stage, finished, vec![]);
         let (matches, marks) = self.matches(&mut table, stage, finished);
         let (links, covered) = self.copied_links(stage, &mut table, finished);
         let left_for_the_end = self.left_for_the_end(stage, finished, &covered);
@@ -139,13 +139,13 @@ impl Joins {
             (range.from.is_some() != range.to.is_some()).then(|| (running, RunningStage { table: running.table, descending: range.to.is_some() }))
         });
         let build = |most_rows: usize| {
-            let schema = self.joined_schema(stage, finished, &table, most_rows, true);
+            let facts = self.joined_facts(stage, finished, &table, most_rows, true);
             match running {
                 Some((running, RunningStage { descending, .. })) => {
-                    let schema = self.schema_of_running(running, schema, finished);
-                    Pipelines::with_running(&plan_over(&running.rest, schema, std::iter::empty()), hash_mask, Some(RunningKey { key: running.key, descending }))
+                    let facts = self.facts_of_running(running, facts, finished);
+                    Pipelines::with_running(&plan_over(&running.rest, facts, std::iter::empty()), hash_mask, Some(RunningKey { key: running.key, descending }))
                 }
-                None => Pipelines::new(&plan_over(by_row.map_or(&self.rest, |by_row| &by_row.groups), schema, left_for_the_end.iter().cloned()), hash_mask),
+                None => Pipelines::new(&plan_over(by_row.map_or(&self.rest, |by_row| &by_row.groups), facts, left_for_the_end.iter().cloned()), hash_mask),
             }
         };
         let possible = match running {
@@ -162,7 +162,7 @@ impl Joins {
             pipelines => (pipelines?, None),
         };
         let sources = self.sources(&pipelines.scan.columns, stage.table, &mut table, finished, &marks);
-        let joined = self.joined_schema(stage, finished, &table, 1, false);
+        let joined = self.joined_facts(stage, finished, &table, 1, false);
         self.add_checks(&mut table, stage, finished, &joined);
         let rest_of = self.rest_of(stage);
         // Row groups can still be skipped by a key of this table, unless rows without a match in there are needed.
@@ -175,14 +175,14 @@ impl Joins {
     }
 
     /// The pipelines for what comes after the groups of the last stage, which are a table with these columns.
-    pub fn fetching(&self, by_row: &ByRow, groups: &Schema, finished: &[Finished], hash_mask: u32) -> Result<Fetching> {
+    pub fn fetching(&self, by_row: &ByRow, groups: &Facts, finished: &[Finished], hash_mask: u32) -> Result<Fetching> {
         let own = groups.columns.len();
         let fetched = by_row.fetched.iter().map(|(table, number)| {
-            let Bounds { min, max, nullable } = find(*table, finished).columns[number];
-            Column { min, max, nullable: nullable || self.can_be_missing(*table), ..self.tables[*table].schema.columns[*number].clone() }
+            let known = find(*table, finished).columns[number];
+            Column::new(self.tables[*table].facts.columns[*number].ty, Bounds { nullable: known.nullable || self.can_be_missing(*table), ..known })
         });
-        let schema = Schema { columns: groups.columns.iter().cloned().chain(fetched).collect(), unsupported: vec![], ..*groups };
-        let pipelines = Pipelines::new(&by_row.then_over(schema), hash_mask)?;
+        let facts = Facts { columns: groups.columns.iter().copied().chain(fetched).collect(), ..*groups };
+        let pipelines = Pipelines::new(&by_row.then_over(facts), hash_mask)?;
         let columns = &pipelines.scan.columns;
         let mut table = Table::new(groups, None);
         let source = |position: usize| match columns[position].number.checked_sub(own) {
@@ -200,15 +200,15 @@ impl Joins {
     }
 
     /// All other tables have no row for the rows of that table on their own.
-    fn schema_of_running(&self, running: &Running, mut schema: Schema, finished: &[Finished]) -> Schema {
-        for (column, of) in schema.columns.iter_mut().zip(&self.columns) {
+    fn facts_of_running(&self, running: &Running, mut facts: Facts, finished: &[Finished]) -> Facts {
+        for (column, of) in facts.columns.iter_mut().zip(&self.columns) {
             match of {
-                ColumnOf::Table(table) if *table != running.table => column.nullable = true,
-                ColumnOf::Row(table) => column.max = find(*table, finished).rows.saturating_sub(1) as i64,
+                ColumnOf::Table(table) if *table != running.table => column.bounds.nullable = true,
+                ColumnOf::Row(table) => column.bounds.max = find(*table, finished).rows.saturating_sub(1) as i64,
                 _ => {}
             }
         }
-        schema
+        facts
     }
 
     /// Where each column of joined rows comes from, given the scan of the last table and what it knows about links.
@@ -241,7 +241,7 @@ impl Joins {
     /// be looked up.
     pub fn skipping(&self, table: usize, checked: &[usize], finished: &[Finished]) -> Scan {
         let of = &self.tables[table];
-        let (mut scan, _) = Table::known(&of.schema, of.filter.iter().cloned().reduce(Expr::and).as_ref());
+        let (mut scan, _) = Table::known(&of.facts, of.filter.iter().cloned().reduce(Expr::and).as_ref());
         self.know_ranges(&mut scan, table);
         self.know_matches(&mut scan, table, checked, finished);
         scan.scan()
@@ -255,7 +255,7 @@ impl Joins {
 
     /// Reads some rows of a table, with the same `checked`.
     pub fn sampled(&self, table: usize, checked: &[usize], finished: &[Finished]) -> SampledTable {
-        let mut scan = self.filtered(&self.tables[table].schema, table, vec![]);
+        let mut scan = self.filtered(&self.tables[table].facts, table, vec![]);
         // Only the filter has run when the keys are made.
         let known = scan.bounds.clone();
         let mut key_rows = |key: &Expr| {
@@ -269,12 +269,12 @@ impl Joins {
     }
 
     /// Starts with the filters of a stage. Its rows also have to pass some more conditions, which can't fail.
-    fn scan_with_lookups<'s>(&self, schema: &'s Schema, stage: &Stage, finished: &[Finished], conditions: Vec<Expr>) -> Table<'s> {
+    fn scan_with_lookups<'s>(&self, facts: &'s Facts, stage: &Stage, finished: &[Finished], conditions: Vec<Expr>) -> Table<'s> {
         let mut table = if stage.again {
             let marks = self.conditions_of_marks(stage.table, finished);
-            Table::new(schema, conditions.into_iter().chain(marks).reduce(Expr::and).as_ref())
+            Table::new(facts, conditions.into_iter().chain(marks).reduce(Expr::and).as_ref())
         } else {
-            self.filtered(schema, stage.table, conditions)
+            self.filtered(facts, stage.table, conditions)
         };
         for &other in &stage.lookups {
             self.look_up(&mut table, stage.table, other, finished);
@@ -288,7 +288,7 @@ impl Joins {
     /// Adds a lookup in a finished table.
     pub(super) fn add_lookup(&self, table: &mut Table, own: usize, finished: &Finished, keeps: Keeps, condition: Option<PairFilter>) {
         // It can run before the filter, which may be what rules out null.
-        let known: Vec<Bounds> = table.schema.columns.iter().map(|column| column.bounds()).collect();
+        let known: Vec<Bounds> = table.all.all_bounds();
         let key: Vec<&Expr> = finished.stage.keys.iter().map(|key| &self.keys[*key].of[&own]).collect();
         let key = table.key_rows(&key, &known);
         table.lookups.push(Lookup { table: finished.stage.table, key, keeps, condition });
@@ -298,9 +298,9 @@ impl Joins {
     }
 
     /// Starts with the filters of a table, and more conditions, which can't fail.
-    fn filtered<'s>(&self, schema: &'s Schema, table: usize, more: Vec<Expr>) -> Table<'s> {
+    fn filtered<'s>(&self, facts: &'s Facts, table: usize, more: Vec<Expr>) -> Table<'s> {
         let JoinTable { filter, then, .. } = &self.tables[table];
-        let mut scan = Table::new(schema, filter.iter().cloned().chain(more).reduce(Expr::and).as_ref());
+        let mut scan = Table::new(facts, filter.iter().cloned().chain(more).reduce(Expr::and).as_ref());
         if !then.is_empty() {
             scan.filter_more(then);
         }
@@ -316,13 +316,13 @@ impl Joins {
             if value.ty.is_text() || key.of.values().any(|value| matches!(value.kind, ExprKind::FloatOrder(_))) {
                 continue;
             }
-            let bounds = |table: &usize| key.of[table].bounds(&|column| self.tables[*table].schema.columns[column].bounds());
+            let bounds = |table: &usize| key.of[table].bounds(&|column| self.tables[*table].facts.of(column));
             let (own, others) = (bounds(&table), key.of.keys().filter(|other| self.can_filter(**other, table)).map(bounds));
             let (min, max) = others.fold((own.min, own.max), |(min, max), other| (min.max(other.min), max.min(other.max)));
             if min > own.min || max < own.max {
                 let compare = |op, limit: i64| Expr::compare(op, value.clone(), Expr::constant(limit, value.ty));
                 let range = [compare(Comparison::Ge, min), compare(Comparison::Le, max)];
-                scan.conditions.extend(conditions(&range, &|number| scan.schema.columns[number].bounds()));
+                scan.conditions.extend(conditions(&range, &|number| scan.all.of(number)));
             }
         }
     }
@@ -338,7 +338,7 @@ impl Joins {
                     let range = [compare(Comparison::Ge, *min), compare(Comparison::Le, *max)];
                     // Some files don't mention NaN in their statistics.
                     if !matches!(value.kind, ExprKind::FloatOrder(_)) || *max <= value.ty.stored().infinity() {
-                        scan.conditions.extend(conditions(&range, &|number| scan.schema.columns[number].bounds()));
+                        scan.conditions.extend(conditions(&range, &|number| scan.all.of(number)));
                         scan.key_conditions.extend(column(value).zip(all.clone()).map(|(column, numbers)| KeyCondition { column, numbers }));
                     }
                     known.extend(range);
@@ -364,7 +364,7 @@ impl Joins {
 
     /// The most rows that there can be after the last stage.
     pub(crate) fn most_rows(&self, last: &Stage, finished: &[Finished]) -> usize {
-        let own = if last.again { find(last.table, finished).rows } else { self.tables[last.table].schema.most_rows };
+        let own = if last.again { find(last.table, finished).rows } else { self.tables[last.table].facts.most_rows };
         let without_match = self.rest_of(last).map_or(0, |table| {
             let other = find(table, finished);
             other.rows.saturating_mul(self.most_copies(&other.stage, finished))
@@ -374,43 +374,43 @@ impl Joins {
 
     /// The columns of all inputs, with what's known about them in rows that have a match in all lookups. After the last stage, some
     /// tables can have no row.
-    pub(super) fn joined_schema(&self, last: &Stage, finished: &[Finished], table: &Table, most_rows: usize, is_end: bool) -> Schema {
-        let mut schema = self.schema(is_end);
-        let mut set = |table: usize, number: usize, Bounds { min, max, nullable }: Bounds| {
-            let column = &mut schema.columns[self.tables[table].first + number];
-            *column = Column { min, max, nullable: nullable || is_end && self.can_be_missing(table), ..column.clone() };
+    pub(super) fn joined_facts(&self, last: &Stage, finished: &[Finished], table: &Table, most_rows: usize, is_end: bool) -> Facts {
+        let mut facts = self.facts(is_end);
+        let mut set = |table: usize, number: usize, known: Bounds| {
+            let column = &mut facts.columns[self.tables[table].first + number];
+            *column = Column::new(column.ty, Bounds { nullable: known.nullable || is_end && self.can_be_missing(table), ..known });
         };
         for other in finished {
             other.columns.iter().for_each(|(number, bounds)| set(other.stage.table, *number, *bounds));
         }
-        let own = self.tables[last.table].schema.columns.len();
+        let own = self.tables[last.table].facts.columns.len();
         table.bounds[..own].iter().enumerate().for_each(|(number, bounds)| set(last.table, number, *bounds));
-        for (column, of) in schema.columns.iter_mut().zip(&self.columns) {
+        for (column, of) in facts.columns.iter_mut().zip(&self.columns) {
             if let ColumnOf::Row(table) = of
                 && let Some(finished) = finished.iter().rfind(|finished| finished.stage.table == *table)
             {
                 // There can also be the one that stands for no match.
-                column.max = finished.rows as i64;
+                column.bounds.max = finished.rows as i64;
             }
         }
-        Schema { most_rows, estimated_rows: self.tables[last.table].schema.estimated_rows.min(most_rows), ..schema }
+        Facts { most_rows, estimated_rows: self.tables[last.table].facts.estimated_rows.min(Estimate(most_rows)), ..facts }
     }
 
     /// The columns of a table for a stage. If it's read again, these are followed by its matches in other tables, and by whether some
     /// links have a match.
-    fn stage_schema(&self, stage: &Stage, finished: &[Finished]) -> Cow<'_, Schema> {
-        let schema = &self.tables[stage.table].schema;
+    fn stage_facts(&self, stage: &Stage, finished: &[Finished]) -> Cow<'_, Facts> {
+        let facts = &self.tables[stage.table].facts;
         if !stage.again {
-            return Cow::Borrowed(schema);
+            return Cow::Borrowed(facts);
         }
         let stored = find(stage.table, finished);
-        let mut columns = schema.columns.clone();
-        for (number, Bounds { min, max, nullable }) in &stored.columns {
-            columns[*number] = Column { min: *min, max: *max, nullable: *nullable, ..columns[*number].clone() };
+        let mut columns = facts.columns.clone();
+        for (number, known) in &stored.columns {
+            columns[*number] = Column::new(columns[*number].ty, *known);
         }
-        columns.extend(stored.matches.iter().map(|_| Column::new("", Type::Int32, false)));
-        columns.extend(self.marks_of(stage.table, finished).iter().map(|_| Column { min: 0, max: 1, ..Column::new("", Type::Boolean, false) }));
-        Cow::Owned(Schema { most_rows: stored.rows, estimated_rows: stored.rows, columns, unsupported: vec![] })
+        columns.extend(stored.matches.iter().map(|_| Column::any(Type::Int32, false)));
+        columns.extend(self.marks_of(stage.table, finished).iter().map(|_| Column::any(Type::Boolean, false)));
+        Cow::Owned(Facts::exact(stored.rows, columns))
     }
 }
 
@@ -419,7 +419,7 @@ impl Table<'_> {
     fn same_column(&mut self, columns: &[PipelineColumn], position: usize, first: usize) -> usize {
         let PipelineColumn { number, ref function, of, ty, .. } = columns[position];
         let (number, of) = (number - first, of.map(|of| self.same_column(columns, of, first)));
-        let nullable = self.schema.columns[number].nullable;
+        let nullable = self.all.of(number).nullable;
         self.find_or_add(PipelineColumn { number, function: function.clone(), of, comparison: None, made: None, ty, nullable })
     }
 }

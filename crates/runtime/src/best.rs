@@ -162,10 +162,12 @@ mod tests {
         };
         let memory = QueryMemory::new(1 << 30);
         for ties in [Ties::InOrder, Ties::Same, Ties::One] {
-            for (groups, keys, rows) in [(1, 1000, 1), (1, 1 << 30, 10), (5, 3, 2), (100, 1 << 30, 3), (3000, 100, 7), (200_000, 1000, 1), (200_000, 5, 40)] {
+            for (groups, keys, rows) in [(1, 1000, 1), (1, 1 << 30, 10), (5, 3, 2), (30, 1 << 30, 3), (3000, 100, 7), (200_000, 1000, 1), (200_000, 5, 40)] {
+                // Few groups can have only two different hashes.
+                let hash_mask = if groups <= 100 { 1 << 63 } else { u64::MAX };
                 for direction in [0, 1, 2] {
                     // The group has the first 40 bits, and the key the next 50.
-                    let of = BestOfGroups { words: 4, group: KeyEnd { bits: 40, texts: 0 }, order: KeyEnd { bits: 90, texts: 0 }, texts: vec![], rows, ties, position: 2 };
+                    let of = BestOfGroups { words: 4, group: KeyEnd { bits: 40, texts: 0 }, order: KeyEnd { bits: 90, texts: 0 }, texts: vec![], rows, ties, position: 2, hash_mask };
                     let kernel = compile(|| of.generate());
                     let mut best = Best::new(&of, unsafe { kernel.function() }, &memory);
                     let count = 150_000;
@@ -213,8 +215,8 @@ mod tests {
                         };
                         assert!(found.len() >= needed && found[..needed] == rows_of_group[..needed], "{name}");
                     }
-                    // With few groups, hardly anything else stays.
-                    if groups <= 100 && ties == Ties::InOrder {
+                    // If there's room for all groups, nothing else stays.
+                    if groups <= 3000 && ties == Ties::InOrder {
                         assert!(kept.len() / 4 <= groups as usize * rows, "{name}: {} rows", kept.len() / 4);
                     }
                 }

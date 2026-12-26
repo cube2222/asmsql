@@ -38,6 +38,8 @@ pub struct BestOfGroups {
     pub ties: Ties,
     /// The word where each row gets its place in the table, which comes after all keys.
     pub position: usize,
+    /// Which bits of a hash count. Anything but all of them is for tests, so that different groups have the same one.
+    pub hash_mask: u64,
 }
 
 /// What rows count as where all keys of the order are the same.
@@ -148,6 +150,11 @@ impl BestOfGroups {
                 let mixed = mix(&mut f, hash.fixed(), number);
                 f.set(hash, mixed);
             }
+        }
+        if self.hash_mask != u64::MAX {
+            let mask = f.constant::<X>(self.hash_mask);
+            let some = f.and_x(hash, mask);
+            f.set(hash, some);
         }
         let slot = f.lsr_x_by(hash, shift);
         let slot = f.variable(slot);

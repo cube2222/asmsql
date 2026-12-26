@@ -107,6 +107,8 @@ fn with_an_order() {
         "SELECT id, s, rank() OVER (PARTITION BY s ORDER BY x), sum(x) OVER (ORDER BY id, s, x ROWS 1 PRECEDING) FROM (SELECT id, s, x FROM a UNION ALL SELECT id + 1000, s, x + 1 FROM b) AS t",
         "SELECT a.id, b.id, rank() OVER (PARTITION BY a.k ORDER BY b.x) FROM a LEFT JOIN b ON a.k = b.k AND a.m = b.m",
         "SELECT n, count(*) FROM (SELECT rank() OVER (PARTITION BY k ORDER BY x) AS n FROM a) AS t GROUP BY n",
+        // Any five rows are right here.
+        "SELECT n IS NULL FROM (SELECT row_number() OVER (ORDER BY id) AS n FROM a LIMIT 5) AS t",
         "SELECT * FROM (SELECT id, k, sum(x) OVER (PARTITION BY k ORDER BY id) AS n FROM a) AS t WHERE k IN (2, 3) AND n > 5",
         "SELECT count(*) FROM (SELECT rank() OVER (PARTITION BY k ORDER BY x) AS n FROM a) AS t",
         "SELECT id, (SELECT max(n) FROM (SELECT rank() OVER (ORDER BY x) AS n FROM b WHERE b.k = a.k) AS t) FROM a",
@@ -123,6 +125,7 @@ fn sliding_frames() {
         "SELECT id, max(x) OVER w, min(money) OVER w FROM a WINDOW w AS (PARTITION BY s ORDER BY k GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING)",
         "SELECT id, max(x) OVER w, min(s) OVER w FROM a WINDOW w AS (PARTITION BY k ORDER BY id ROWS BETWEEN 1 PRECEDING AND UNBOUNDED FOLLOWING)",
         "SELECT id, max(x) OVER (PARTITION BY k ORDER BY id ROWS 1 PRECEDING), max(x) OVER (PARTITION BY k ORDER BY id ROWS 2 PRECEDING), max(x) OVER (PARTITION BY k ORDER BY id) FROM a",
+        "SELECT id, max(x) OVER (PARTITION BY k ORDER BY m GROUPS 1 PRECEDING), max(x) OVER (PARTITION BY k ORDER BY m, id GROUPS 1 PRECEDING) FROM a",
         "SELECT id, max(x) FILTER (WHERE m > 1) OVER (ORDER BY id ROWS BETWEEN 4 PRECEDING AND 2 PRECEDING) FROM a",
         // By the values of the key.
         "SELECT id, sum(x) OVER w, max(x) OVER w, count(*) OVER w, min(s) OVER w, first_value(x) OVER w, last_value(x) OVER w FROM a WINDOW w AS (ORDER BY x RANGE 5 PRECEDING)",
@@ -380,6 +383,12 @@ fn best_of_many_rows() {
             }
         }
     }
+    // After another sort, which changes the order of the rows.
+    for partition in ["PARTITION BY few ", "PARTITION BY name "] {
+        for order in ["up", "text"] {
+            queries.push(format!("SELECT id, lag(few, 0) OVER (ORDER BY down) AS same, row_number() OVER ({partition}ORDER BY {order}, id) AS n FROM t QUALIFY n <= 3"));
+        }
+    }
     // All of them would have the same place in the last ones.
     queries.retain(|query| !query.contains("rank() OVER (ORDER BY few)") && !query.contains("rank() OVER (PARTITION BY few ORDER BY few)"));
     let expected = expected(&setup, &queries);
@@ -436,7 +445,12 @@ fn over_rollups() {
 /// Rows with the same place stay in the order of the table, whatever the threads do.
 #[test]
 fn ties_stay_in_order() {
-    let rows = 200_000;
+    // Fewer rows are a single part, which can already be in order, or the other way around.
+    check_ties(3000);
+    check_ties(200_000);
+}
+
+fn check_ties(rows: usize) {
     let mut random = Random(1);
     let mut column = |name: &str, values: usize, ty: Type| TestColumn {
         texts: (0..values).map(|i| format!("a longer text {i}")).collect(),
@@ -454,8 +468,15 @@ fn ties_stay_in_order() {
         ] {
             for more in ["", ", s", ", s, p, o, wide * 1000000007"] {
                 let count = |sql: &str| rows_of(&engine, sql);
-                let wrong = count(&format!("SELECT count(*) FROM (SELECT id, lag(id) OVER ({window}) AS before, row_number() OVER ({window} {} id) AS n, row_number() OVER ({window}) AS m{more} FROM t) WHERE n <> m", if window.contains("ORDER") { "," } else { "ORDER BY" }));
-                assert_eq!(wrong, 0, "{name}: {all}{more}");
+                let by = if window.contains("ORDER") { "," } else { "ORDER BY" };
+                let functions = format!("row_number() OVER ({window} {by} id) AS n, row_number() OVER ({window}) AS m");
+                // Others can leave the rows in another order, or join them with something.
+                let others = ["", "rank() OVER (WINDOW id DESC) AS r, ", "row_number() OVER (ORDER BY o + p, id DESC) AS r, ", "count(*) OVER (PARTITION BY o) AS r, "];
+                for others in &others[..if more.is_empty() { 4 } else { 1 }] {
+                    let others = others.replace("WINDOW", &format!("{window} {by}"));
+                    let wrong = count(&format!("SELECT count(*) FILTER (WHERE n <> m){} FROM (SELECT {others}{functions}{more} FROM t)", if others.is_empty() { "" } else { ", sum(r)" }));
+                    assert_eq!(wrong, 0, "{name}: {others}{all}{more}");
+                }
             }
         }
     }
@@ -480,6 +501,25 @@ fn running_sums_that_do_not_fit() {
     // The sum up to each row doesn't matter if the frame starts later.
     for window in ["", "ORDER BY id ROWS CURRENT ROW", "PARTITION BY id", "ORDER BY 1"] {
         assert_eq!(run(window).unwrap().rows.len(), 3, "{window}");
+    }
+}
+
+/// Nothing is further away than the largest number. DuckDB fails there, but PostgreSQL returns the same.
+#[test]
+fn limits_of_the_largest_numbers() {
+    let mut engine = Engine::new(Options { threads: 2, ..Options::default() });
+    let values = [i64::MIN, i64::MIN + 3, 0, i64::MAX - 3, i64::MAX].map(Some).to_vec();
+    engine.add("t", table(&[TestColumn::new("x", Type::Int64, values, false)]));
+    for (order, limits, expected) in [
+        ("x", "BETWEEN 5 PRECEDING AND 5 FOLLOWING", [2, 2, 1, 2, 2]),
+        ("x DESC", "BETWEEN 5 PRECEDING AND 5 FOLLOWING", [2, 2, 1, 2, 2]),
+        ("x", "9223372036854775807 PRECEDING", [1, 2, 2, 2, 3]),
+        ("x DESC", "BETWEEN 1 FOLLOWING AND 9223372036854775807 FOLLOWING", [0, 1, 1, 1, 2]),
+    ] {
+        let result = engine.query(&format!("SELECT x, count(*) OVER (ORDER BY {order} RANGE {limits}) FROM t")).unwrap();
+        // These are sorted.
+        let counts: Vec<i128> = rows(&result).iter().map(|row| row[1].unwrap()).collect();
+        assert_eq!(counts, expected, "{order}, {limits}");
     }
 }
 

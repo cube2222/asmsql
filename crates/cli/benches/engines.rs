@@ -4,6 +4,7 @@
 //! cargo bench -p cli            # a few queries of different kinds, takes about 20 seconds
 //! cargo bench -p cli -- tpch    # only queries whose name contains "tpch". There can be several parts, such as "tpch|sort"
 //! cargo bench -p cli -- all     # everything, takes about an hour, so rarely
+//! cargo bench -p cli -- all --names   # only prints the names of these queries
 //! ```
 //!
 //! It needs the data and tools described in `poc/README.md`, with DuckDB and DataFusion compiled for this
@@ -1367,6 +1368,9 @@ fn main() {
         parts => parts.split('|').any(|part| name.contains(part)),
     };
     let mut queries: Vec<Query> = queries().into_iter().filter(|q| wanted(&q.name)).collect();
+    if std::env::args().any(|a| a == "--names") {
+        return queries.iter().for_each(|q| println!("{}", q.name));
+    }
     // Tables in memory take several GB, and so does DataFusion for some joins. So these queries come last, and their
     // tables are only made then.
     queries.sort_by_key(|q| matches!(q.source, Source::Memory(_)));

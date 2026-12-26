@@ -691,6 +691,8 @@ pub struct Context<'a> {
     names: &'a [String],
     schemas: &'a [Schema],
     known: &'a Known,
+    /// What `now()` returns.
+    pub now: i64,
     state: RefCell<State>,
 }
 
@@ -750,8 +752,8 @@ pub struct EarlyFilter<'a> {
 }
 
 impl<'a> Context<'a> {
-    pub fn new(names: &'a [String], schemas: &'a [Schema], known: &'a Known) -> Self {
-        Context { names, schemas, known, state: RefCell::default() }
+    pub fn new(names: &'a [String], schemas: &'a [Schema], known: &'a Known, now: i64) -> Self {
+        Context { names, schemas, known, now, state: RefCell::default() }
     }
 
     /// All queries that were made, and those that have to run first.

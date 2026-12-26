@@ -614,6 +614,19 @@ fn function_queries(queries: &mut Vec<Query>) {
         ("numbers to text", "SELECT sum(length(CAST(l_partkey AS VARCHAR))), max(CAST(l_extendedprice AS VARCHAR)) FROM {}".into()),
         ("regex, rare", "SELECT count(*) FROM {} WHERE regexp_matches(l_comment, 'fox(es)? (sleep|nag)')".into()),
         ("regex, common", "SELECT count(*) FROM {} WHERE regexp_matches(l_comment, '[a-z]+ [a-z]+')".into()),
+        ("trim", "SELECT sum(length(trim(l_comment))) FROM {}".into()),
+        ("trim, several characters", "SELECT sum(length(trim(l_comment, 'aeiou .'))) FROM {}".into()),
+        ("replace, a character", "SELECT sum(length(replace(l_comment, ' ', '_'))) FROM {}".into()),
+        ("replace, a character by nothing", "SELECT sum(length(replace(l_comment, ' ', ''))) FROM {}".into()),
+        ("replace, a common word", "SELECT sum(length(replace(l_comment, 'the', 'one or more'))) FROM {}".into()),
+        ("replace, a rare word", "SELECT sum(length(replace(l_comment, 'zebra', 'horse'))) FROM {}".into()),
+        ("position", "SELECT sum(position('the' in l_comment)) FROM {}".into()),
+        ("left, from a column", "SELECT sum(length(left(l_comment, l_linenumber))) FROM {}".into()),
+        ("lpad", "SELECT max(lpad(CAST(l_partkey AS VARCHAR), 10, '0')) FROM {}".into()),
+        ("repeat, from a column", "SELECT sum(length(repeat('*', l_linenumber))) FROM {}".into()),
+        ("reverse", "SELECT max(reverse(l_comment)) FROM {}".into()),
+        ("concat_ws", "SELECT max(concat_ws(', ', l_shipmode, l_shipinstruct, l_returnflag)) FROM {}".into()),
+        ("greatest, text", "SELECT max(least(l_shipmode, l_shipinstruct)) FROM {}".into()),
     ] {
         add(name, &sql, &tpch("lineitem"));
     }
@@ -626,6 +639,8 @@ fn function_queries(queries: &mut Vec<Query>) {
         add(name, sql, &tpch("orders"));
     }
     for (name, sql) in [
+        ("split_part", "SELECT split_part(message, ' ', 2), count(*) FROM {} GROUP BY split_part(message, ' ', 2)"),
+        ("split_part, from the end", "SELECT sum(length(split_part(message, ' ', -2))) FROM {}"),
         ("hour of a time", "SELECT extract(hour FROM time), count(*) FROM {} GROUP BY extract(hour FROM time)"),
         ("truncated times", "SELECT date_trunc('hour', time), count(*) FROM {} GROUP BY date_trunc('hour', time)"),
         ("range of times", "SELECT count(*), min(time), max(time) FROM {} WHERE time >= TIMESTAMP '2024-03-01 12:00:00' AND time < TIMESTAMP '2024-03-01 12:00:00' + INTERVAL '45' DAY"),
@@ -648,6 +663,13 @@ fn function_queries(queries: &mut Vec<Query>) {
     }
     for (name, sql) in [
         ("rounded floats", "SELECT sum(round(x, 2)), sum(abs(y - x)) FROM {}"),
+        ("greatest", "SELECT sum(greatest(x, y)), sum(least(a, b, few)) FROM {}"),
+        ("sqrt", "SELECT sum(sqrt(price)) FROM {}"),
+        ("exp", "SELECT sum(exp(x)) FROM {}"),
+        ("ln", "SELECT sum(ln(price + 1)) FROM {}"),
+        ("log10", "SELECT sum(log10(price + 1)) FROM {}"),
+        ("power", "SELECT sum(power(price, 0.3)) FROM {}"),
+        ("power, two columns", "SELECT sum(power(price, y)) FROM {}"),
         ("stddev", "SELECT stddev(x), stddev(price) FROM {}"),
         ("stddev of whole numbers", "SELECT stddev(a), var_pop(b) FROM {}"),
         ("stddev, few groups", "SELECT few, stddev(x) FROM {} GROUP BY few"),

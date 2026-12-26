@@ -63,13 +63,18 @@ impl<'a> Clauses<'a> {
     /// Checks that the query has no other parts. `named` are the subqueries from `WITH` around it.
     fn new(query: &'a ast::Query, named: &[&'a ast::Cte]) -> Result<Clauses<'a>> {
         let text = query.to_string();
-        let ast::Query { with, body, order_by, limit_clause, .. } = query;
+        let ast::Query { with, body, order_by, limit_clause, fetch, .. } = query;
         let SetExpr::Select(select) = &**body else { return unsupported(text) };
         let order_by = order_by.as_ref().map(|order_by| &order_by.kind);
         let (limit, offset) = match limit_clause {
             Some(ast::LimitClause::LimitOffset { limit, offset, .. }) => (limit.as_ref(), offset.as_ref().map(|offset| &offset.value)),
             _ => (None, None),
         };
+        // All others were turned into a limit.
+        if let Some(fetch) = fetch {
+            let reason = if fetch.with_ties || fetch.percent { "only a number of rows is" } else { "there's a `LIMIT` as well, and only one of them is" };
+            return unsupported(format!("`{fetch}`, because {reason} possible"));
+        }
         let own: Vec<&ast::Cte> = with.iter().flat_map(|with| &with.cte_tables).collect();
 
         // A query can have dozens of other clauses. Rebuilding it from the parts we look at finds all of
@@ -79,7 +84,9 @@ impl<'a> Clauses<'a> {
         let from = list(select.from.iter().map(|f| f.to_string()).collect());
         let filter = select.selection.as_ref().map_or(String::new(), |s| format!(" WHERE {s}"));
         let with = list(own.iter().map(|query| format!("{} AS ({})", query.alias, query.query)).collect());
-        let with = if own.is_empty() { with } else { format!("WITH {with} ") };
+        // Whether any of them uses itself was checked before.
+        let is_recursive = query.with.as_ref().is_some_and(|with| with.recursive);
+        let with = if own.is_empty() { with } else { format!("WITH {}{with} ", if is_recursive { "RECURSIVE " } else { "" }) };
         let group_by = GroupBy::new(select)?;
         let keys = if group_by.is_there { format!(" {}", select.group_by) } else { String::new() };
         let having = select.having.as_ref().map_or(String::new(), |h| format!(" HAVING {h}"));
@@ -694,6 +701,9 @@ mod tests {
         assert_eq!(limit("limit null offset null"), (0, None));
         assert_eq!(limit("limit (5000000000) offset 1"), (1, Some(5_000_000_000)));
         assert_eq!(limit("limit 1 + 2 * 3 offset 5 - 5"), (0, Some(7)));
+        assert_eq!(limit("fetch first 5 rows only"), (0, Some(5)));
+        assert_eq!(limit("offset 1 row fetch next row only"), (1, Some(1)));
+        assert_eq!(limit("fetch first 0 rows only offset 2 rows"), (2, Some(0)));
     }
 
     #[test]
@@ -1201,7 +1211,9 @@ mod tests {
             "select a from ints limit '1'",
             "select a from ints limit 99999999999999999999",
             "select a from ints offset -1",
-            "select a from ints fetch first 5 rows only",
+            "select a from ints fetch first 5 rows with ties",
+            "select a from ints fetch first 5 percent rows only",
+            "select a from ints limit 5 fetch first 5 rows only",
             "select a from ints order by 2",
             "select a from ints order by 0",
             "select a from ints order by -1",
@@ -1227,7 +1239,7 @@ mod tests {
             "select sum(a) from (select a from ints) as t (a, v)",
             "select sum(a) from (select a from ints union all select a from ints)",
             "select sum(a) from (from ints)",
-            "with recursive t as (select a from ints) select sum(a) from t",
+            "with recursive t as (select a from ints union all select a + 1 from t) select sum(a) from t",
             "with t as materialized (select a from ints) select sum(a) from t",
             "with t as (select a from ints), T as (select a from ints) select sum(a) from t",
             "select count(a := 1) from ints",
@@ -1287,8 +1299,7 @@ mod tests {
             "select max(coalesce(a, d)) from ints",
             "select max(nullif(a)) from ints",
             "select max(substring(a, 1, 2)) from ints",
-            "select max(substring('text', a)) from ints",
-            "select max(substring('text', 2, -1)) from ints",
+            "select max(substring('text', price)) from ints",
             "select count(regexp_extract(name, name)) from ints",
             "select count(regexp_extract(name, 'a', 1)) from ints",
             "select count(regexp_extract(name, 'a', a)) from ints",

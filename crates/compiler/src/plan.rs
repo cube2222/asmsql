@@ -1,9 +1,9 @@
 //! What a query computes, with resolved columns and known types.
 
 use crate::{
-    ConstantText, End, FloatFunction, JsonFunction, Origin, TextFunction, TextRange,
+    ConstantText, End, FloatFunction, JsonFunction, Origin, RowFunction, TextFunction, TextRange,
     calendar::{self, DateFunction},
-    json_values::{self, Found}, parse_text,
+    json_values::{self, Found}, math, parse_text,
     print::printed,
     text::unreadable,
 };
@@ -667,6 +667,9 @@ pub enum ExprKind {
     Text(ConstantText),
     /// The text of all of these, one right after the other. What isn't text looks as it does in a result. Null if one of them is.
     Concat(Vec<Expr>),
+    /// Of several values, of which the first ones are text and all others whole numbers. If some of them are constants, it can be an `OfText` instead,
+    /// see [`Expr::of_row`].
+    OfRow { function: RowFunction, values: Vec<Expr> },
     /// The constant that isn't there, of any type.
     Null,
     /// A value that isn't known yet: the one of a subquery that has to run first. While a subquery is looked at, it's also one from
@@ -675,6 +678,8 @@ pub enum ExprKind {
     /// The first value where the condition is true, and otherwise the second one, also where it's null. Only what's picked
     /// can fail. If it's text, both of its numbers are picked on their own.
     Case { condition: Box<Expr>, then: Box<Expr>, otherwise: Box<Expr> },
+    /// The larger or the smaller one of two values that aren't text. If one of them is null, it's the other one.
+    Extreme { largest: bool, left: Box<Expr>, right: Box<Expr> },
     /// Calculates with the numbers that stand for the values, so both sides of a sum have the same
     /// scale. Null if either side is. Fails if the type can't have the result.
     Arithmetic { op: Arithmetic, left: Box<Expr>, right: Box<Expr> },
@@ -810,8 +815,9 @@ impl Expr {
                 Found::Number(_) => number(0),
                 Found::Wrong(error) => Expr::text(&error).rest(),
             },
-            (ExprKind::Text(text), TextFunction::Parse { ty, .. }) => match parse_text(text.bytes(), *ty) {
+            (ExprKind::Text(text), TextFunction::Parse { ty, explains }) => match parse_text(text.bytes(), *ty) {
                 Some(_) => number(0),
+                None if !explains => number(1),
                 // This is always long enough to have an address.
                 None => Expr::text(&unreadable(text.bytes(), *ty)).rest(),
             },
@@ -935,6 +941,42 @@ impl Expr {
         }
     }
 
+    /// A function of several values, or a simpler one if only a single text isn't a constant.
+    pub fn of_row(function: RowFunction, mut values: Vec<Expr>) -> Expr {
+        let ty = function.ty();
+        if function.ignores_nulls() {
+            values.retain(|value| value.kind != ExprKind::Null);
+            match &values[..] {
+                [] => return Expr::null(ty),
+                [only] => return only.clone(),
+                _ => {}
+            }
+        } else if values.iter().any(|value| value.kind == ExprKind::Null) {
+            return Expr::null(ty);
+        }
+        let (texts, numbers) = values.split_at(function.texts());
+        let texts: Vec<Option<&[u8]>> = texts.iter().map(|value| if let ExprKind::Text(text) = &value.kind { Some(text.bytes()) } else { None }).collect();
+        let numbers: Option<Vec<i64>> = numbers.iter().map(|value| if let ExprKind::Constant(number) = value.kind { Some(number) } else { None }).collect();
+        if let (Some(texts), Some(numbers)) = (texts.iter().copied().collect::<Option<Vec<&[u8]>>>(), &numbers) {
+            return if ty == Type::Text { Expr::text(&function.apply_text(&texts, numbers)) } else { Expr::constant(function.apply(&texts), ty) };
+        }
+        match numbers.and_then(|numbers| function.with_constants(&texts[1..], &numbers)) {
+            Some(function) => Expr::of_text(function, values.swap_remove(0)),
+            None => Expr { ty, kind: ExprKind::OfRow { function, values } },
+        }
+    }
+
+    /// The larger or the smaller one of two values with the same type. Null doesn't count.
+    pub fn extreme(largest: bool, left: Expr, right: Expr) -> Expr {
+        let ty = left.ty;
+        match (&left.kind, &right.kind) {
+            (ExprKind::Null, _) => right,
+            (_, ExprKind::Null) => left,
+            _ if ty.is_text() => Expr { ty, ..Expr::of_row(RowFunction::Extreme { largest }, vec![left, right]) },
+            _ => Expr { ty, kind: ExprKind::Extreme { largest, left: Box::new(left), right: Box::new(right) } },
+        }
+    }
+
     pub fn compare(op: Comparison, left: Expr, right: Expr) -> Expr {
         Expr::boolean(ExprKind::Compare { op, left: Box::new(left), right: Box::new(right) })
     }
@@ -1017,9 +1059,9 @@ impl Expr {
     pub fn parts(&self) -> Vec<&Expr> {
         match &self.kind {
             ExprKind::Column(_) | ExprKind::Constant(_) | ExprKind::Text(_) | ExprKind::Null | ExprKind::Unknown => vec![],
-            ExprKind::Concat(parts) => parts.iter().collect(),
+            ExprKind::Concat(parts) | ExprKind::OfRow { values: parts, .. } => parts.iter().collect(),
             ExprKind::Case { condition, then, otherwise } => vec![condition, then, otherwise],
-            ExprKind::Arithmetic { left, right, .. } | ExprKind::Compare { left, right, .. } => vec![left, right],
+            ExprKind::Arithmetic { left, right, .. } | ExprKind::Compare { left, right, .. } | ExprKind::Extreme { left, right, .. } => vec![left, right],
             ExprKind::Parsed { value, error } => vec![value, error],
             ExprKind::And(left, right) | ExprKind::Or(left, right) => vec![left, right],
             ExprKind::FloatArithmetic { left, right, .. } => vec![left, right],
@@ -1031,13 +1073,16 @@ impl Expr {
 
     /// The same expression with other parts.
     pub fn map_parts(&self, mut change: impl FnMut(&Expr) -> Expr) -> Expr {
-        if let ExprKind::Concat(parts) = &self.kind {
-            return Expr::concat(parts.iter().map(change).collect());
+        match &self.kind {
+            ExprKind::Concat(parts) => return Expr::concat(parts.iter().map(change).collect()),
+            ExprKind::OfRow { function, values } => return Expr { ty: self.ty, ..Expr::of_row(*function, values.iter().map(change).collect()) },
+            ExprKind::Extreme { largest, left, right } => return Expr::extreme(*largest, change(left), change(right)),
+            _ => {}
         }
         let mut change = |part: &Expr| Box::new(change(part));
         let kind = match &self.kind {
             ExprKind::Column(_) | ExprKind::Constant(_) | ExprKind::Text(_) | ExprKind::Null | ExprKind::Unknown => self.kind.clone(),
-            ExprKind::Concat(_) => unreachable!("they are handled above"),
+            ExprKind::Concat(_) | ExprKind::OfRow { .. } | ExprKind::Extreme { .. } => unreachable!("they are handled above"),
             ExprKind::Case { condition, then, otherwise } => {
                 ExprKind::Case { condition: change(condition), then: change(then), otherwise: change(otherwise) }
             }
@@ -1099,6 +1144,12 @@ impl Expr {
             ExprKind::Rest(_) | ExprKind::Concat(_) | ExprKind::FromFloatOrder(_) | ExprKind::Parsed { .. } => Bounds { nullable, ..self.ty.limits() },
             ExprKind::FloatArithmetic { .. } | ExprKind::OfFloat { .. } | ExprKind::Convert(_) => Bounds { nullable, ..self.ty.limits() },
             ExprKind::OfText { function, .. } => Bounds { nullable, ..function.bounds() },
+            ExprKind::OfRow { function, .. } => {
+                let nullable = if function.ignores_nulls() { bounds.iter().all(|b| b.nullable) } else { nullable };
+                let limits = if *function == RowFunction::Position { Bounds::new(0, i32::MAX as i64) } else { self.ty.limits() };
+                Bounds { nullable, ..limits }
+            }
+            ExprKind::Extreme { largest, .. } => extreme_bounds(*largest, self.ty, [bounds[0], bounds[1]]),
             ExprKind::Constant(value) => Bounds::constant(*value),
             ExprKind::Text(_) => self.ty.limits(),
             ExprKind::Null => Bounds::NULL,
@@ -1236,39 +1287,44 @@ impl Expr {
         self.find(|expr| matches!(expr.kind, ExprKind::Column(_)))
     }
 
-    /// What it needs from its input: columns, the rest of those with text, functions and comparisons of text, and text that's put
-    /// together. Each of them once.
+    /// What it needs from its input: columns, the rest of those with text, functions and comparisons of text, and what's [made](Expr::is_made)
+    /// from several columns. Each of them once.
     pub fn inputs(&self) -> Vec<&Expr> {
         self.find(|expr| match &expr.kind {
-            ExprKind::Column(_) | ExprKind::OfText { .. } | ExprKind::Concat(_) => true,
+            ExprKind::Column(_) | ExprKind::OfText { .. } | ExprKind::Concat(_) | ExprKind::OfRow { .. } => true,
             ExprKind::Rest(text) => !matches!(text.kind, ExprKind::Text(_)),
             _ => expr.compares_texts(),
         })
     }
 
     /// Whether text comes from a column, or is calculated like one.
-    fn is_like_column(&self) -> bool {
-        matches!(self.kind, ExprKind::Column(_) | ExprKind::OfText { .. } | ExprKind::Concat(_))
+    pub fn is_like_column(&self) -> bool {
+        matches!(self.kind, ExprKind::Column(_) | ExprKind::OfText { .. }) || self.is_made()
+    }
+
+    /// Whether it's calculated for all rows of a batch, before anything knows where it's needed. That's the case for text that's put together,
+    /// and for functions of several values.
+    pub fn is_made(&self) -> bool {
+        matches!(self.kind, ExprKind::Concat(_) | ExprKind::OfRow { .. })
     }
 
     pub fn compares_texts(&self) -> bool {
         matches!(&self.kind, ExprKind::Compare { left, .. } if left.ty.is_text())
     }
 
-    /// Whether it can only be calculated for the columns of a table, because some of it is text that's put together, or a function of text
-    /// that needs memory.
+    /// Whether it can only be calculated for the columns of a table, because some of it is [made](Expr::is_made), or a function of text that needs
+    /// memory.
     pub fn needs_table(&self) -> bool {
         let needs_table = |expr: &Expr| match &expr.kind {
             ExprKind::OfText { function, .. } => function.needs_work(),
-            ExprKind::Concat(_) => true,
-            _ => false,
+            _ => expr.is_made(),
         };
         needs_table(self) || self.parts().iter().any(|part| part.needs_table())
     }
 
-    /// Whether some of it is text that's put together.
-    pub fn has_concat(&self) -> bool {
-        !self.find(|expr| matches!(expr.kind, ExprKind::Concat(_))).is_empty()
+    /// Whether some of it [is made](Expr::is_made).
+    pub fn has_made(&self) -> bool {
+        self.is_made() || self.parts().iter().any(|part| part.has_made())
     }
 
     /// The outermost parts of this kind, each of them once.
@@ -1303,7 +1359,8 @@ impl Expr {
     pub fn strict_columns(&self) -> BTreeSet<usize> {
         match &self.kind {
             ExprKind::Column(number) => BTreeSet::from([*number]),
-            ExprKind::And(left, right) | ExprKind::Or(left, right) => &left.strict_columns() & &right.strict_columns(),
+            ExprKind::And(left, right) | ExprKind::Or(left, right) | ExprKind::Extreme { left, right, .. } => &left.strict_columns() & &right.strict_columns(),
+            ExprKind::OfRow { function, values } if function.ignores_nulls() => values.iter().map(Expr::strict_columns).reduce(|a, b| &a & &b).unwrap_or_default(),
             // Null is always null.
             ExprKind::Case { then: value, otherwise: null, .. } | ExprKind::Case { then: null, otherwise: value, .. } if null.kind == ExprKind::Null => value.strict_columns(),
             ExprKind::Case { then, otherwise, .. } => &then.strict_columns() & &otherwise.strict_columns(),
@@ -1377,6 +1434,22 @@ pub fn either_bounds(values: [&Expr; 2], [a, b]: [Bounds; 2]) -> Bounds {
     }
 }
 
+/// The bounds of the larger or smaller one of two values, given those of both.
+pub fn extreme_bounds(largest: bool, ty: Type, [a, b]: [Bounds; 2]) -> Bounds {
+    let nullable = a.nullable && b.nullable;
+    if ty.is_float() {
+        // These are about their bits, which have another order. But it's one of the two in any case.
+        return Bounds { min: a.min.min(b.min), max: a.max.max(b.max), nullable };
+    }
+    // If one of them is null, it's the other one.
+    let ends = |of: fn(Bounds) -> i64| {
+        let both = if largest { of(a).max(of(b)) } else { of(a).min(of(b)) };
+        [Some(both), a.nullable.then_some(of(b)), b.nullable.then_some(of(a))].into_iter().flatten()
+    };
+    let (min, max) = (ends(|bounds| bounds.min).min(), ends(|bounds| bounds.max).max());
+    Bounds { min: min.expect("there's always one"), max: max.expect("there's always one"), nullable }
+}
+
 /// See [`ExprKind::FloatOrder`]. Takes the bits of a float that's stored like this.
 pub fn float_order(bits: i64, ty: ColumnType) -> i64 {
     // The first bit is the sign.
@@ -1441,6 +1514,8 @@ pub enum Arithmetic {
     /// if the right side is a constant that's larger than 0.
     Floor,
     Modulo,
+    /// The left side to the power of the right one. Only for floats.
+    Power,
 }
 
 /// In place of the result of dividing by 0. It doesn't fit in any type, so that fails.
@@ -1458,6 +1533,7 @@ impl Arithmetic {
             Arithmetic::Remainder => left.checked_rem(right).unwrap_or(NO_RESULT),
             Arithmetic::Floor => left.div_euclid(right),
             Arithmetic::Modulo => left.rem_euclid(right),
+            Arithmetic::Power => unreachable!("this is for floats"),
         }
     }
 
@@ -1476,13 +1552,17 @@ impl Arithmetic {
                 let rest = remainder(bits[0], bits[1]);
                 return if is_narrow { narrowed(rest) as i32 as i64 } else { rest as i64 };
             }
+            Arithmetic::Power => {
+                let power = math::power(&mut math::Simple, bits[0], bits[1]);
+                return if is_narrow { narrowed(power) as i32 as i64 } else { power as i64 };
+            }
             Arithmetic::Floor | Arithmetic::Modulo => unreachable!("these are for whole numbers"),
         };
         if is_narrow { or_nan32(result as f32, &[left as u32, right as u32]) as i32 as i64 } else { or_nan64(result, &bits) as i64 }
     }
 
     pub fn divides(self) -> bool {
-        !matches!(self, Arithmetic::Add | Arithmetic::Subtract | Arithmetic::Multiply)
+        matches!(self, Arithmetic::Divide | Arithmetic::Remainder | Arithmetic::Floor | Arithmetic::Modulo)
     }
 
     /// All results, including [`NO_RESULT`] if the right side can be 0.

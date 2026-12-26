@@ -43,13 +43,32 @@ pub fn narrowed(bits: u64) -> u32 {
     if float.is_nan() { nan } else { (float as f32).to_bits() }
 }
 
-/// `a - n * m`, only rounded at the end.
-pub fn multiply_subtract(a: u64, n: u64, m: u64) -> u64 {
+/// `a + n * m`, only rounded at the end.
+pub fn multiply_add(a: u64, n: u64, m: u64) -> u64 {
     let [a_, n_, m_] = [a, n, m].map(f64::from_bits);
     // The only case where a NaN among the inputs isn't the result.
     let is_new = a_.is_nan() && a & QUIET_64 != 0 && !n_.is_nan() && !m_.is_nan() && (n_ * m_).is_nan();
-    let inputs = [a, n ^ 1 << 63, m];
-    or_nan64((-n_).mul_add(m_, a_), if is_new { &[] } else { &inputs })
+    let inputs = [a, n, m];
+    or_nan64(n_.mul_add(m_, a_), if is_new { &[] } else { &inputs })
+}
+
+/// `a - n * m`. If `n` is NaN, its sign is changed as well.
+pub fn multiply_subtract(a: u64, n: u64, m: u64) -> u64 {
+    multiply_add(a, n ^ 1 << 63, m)
+}
+
+/// The smaller one of two floats. NaN if one of them is.
+pub fn smaller(n: u64, m: u64) -> u64 {
+    let [n_, m_] = [n, m].map(f64::from_bits);
+    // Of 0 and -0, it's the one with the sign.
+    let result = if n_ < m_ || n_ == m_ && n_.is_sign_negative() { n_ } else { m_ };
+    or_nan64(if n_.is_nan() { n_ } else { result }, &[n, m])
+}
+
+pub fn larger(n: u64, m: u64) -> u64 {
+    let [n_, m_] = [n, m].map(f64::from_bits);
+    let result = if n_ > m_ || n_ == m_ && n_.is_sign_positive() { n_ } else { m_ };
+    or_nan64(if n_.is_nan() { n_ } else { result }, &[n, m])
 }
 
 /// What's left when `n` is divided by `m`, with the sign of `n`, also if it's NaN.

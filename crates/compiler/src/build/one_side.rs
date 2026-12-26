@@ -47,7 +47,7 @@ impl SideScan {
             // If it's a function of another function, that one is a column as well.
             let functions = std::iter::successors(Some(column), |column| column.of.map(|of| &scan.columns[of])).filter_map(|column| column.function.clone());
             let functions: Vec<_> = functions.collect();
-            let is_scanned = matches!(value.kind, ExprKind::Column(_) | ExprKind::OfText { .. } | ExprKind::Concat(_));
+            let is_scanned = value.is_like_column();
             if is_scanned {
                 let value = functions.into_iter().rev().fold(value, |value, function| Expr::of_text(function, value));
                 return Some(SideColumn::Scanned(table.column(&value)));

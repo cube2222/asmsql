@@ -1009,6 +1009,24 @@ fn limits_for_each_outer_row() {
     ]);
 }
 
+/// `FETCH FIRST` works wherever `LIMIT` does.
+#[test]
+fn fetch_first() {
+    compare_fixed("fetch", &[
+        "SELECT id, x FROM a ORDER BY id FETCH FIRST 5 ROWS ONLY",
+        "SELECT id FROM a ORDER BY x DESC NULLS LAST, id OFFSET 3 ROWS FETCH NEXT 4 ROWS ONLY",
+        "SELECT id FROM a ORDER BY id FETCH NEXT ROW ONLY OFFSET 1 ROW",
+        "SELECT k, count(*) FROM a GROUP BY k ORDER BY count(*) DESC, k FETCH FIRST 2 ROWS ONLY",
+        "SELECT id, (SELECT x FROM b WHERE b.k = a.k ORDER BY x, id FETCH FIRST 1 ROW ONLY) FROM a",
+        "SELECT id, (SELECT sum(x) FROM (SELECT x FROM b WHERE b.k = a.k ORDER BY id OFFSET 1 ROW FETCH FIRST 2 ROWS ONLY)) FROM a",
+        "SELECT id FROM a WHERE x IN (SELECT x FROM b ORDER BY id FETCH FIRST 3 ROWS ONLY)",
+        "SELECT id FROM a UNION SELECT id + 5 FROM b ORDER BY id DESC FETCH FIRST 3 ROWS ONLY",
+        "(SELECT id FROM a ORDER BY id FETCH FIRST 2 ROWS ONLY) UNION ALL (SELECT id FROM b ORDER BY id DESC FETCH FIRST ROW ONLY)",
+        "WITH c AS (SELECT id FROM a ORDER BY id DESC FETCH FIRST 4 ROWS ONLY) SELECT sum(id) FROM c",
+        "VALUES (1), (2), (3) ORDER BY 1 DESC FETCH FIRST 2 ROWS ONLY",
+    ]);
+}
+
 /// Only what outer rows need can fail.
 #[test]
 fn errors_that_no_outer_row_needs() {

@@ -1,0 +1,232 @@
+//! Functions of several values in a row, of which at least one is text. If all but one of them are constants, it's mostly a
+//! [`TextFunction`](super::TextFunction) instead, whose code is made for these.
+//!
+//! The values are calculated first, for all rows of a batch, and then a kernel makes the results:
+//!
+//! ```text
+//! columns → pipeline → texts and numbers of each row → kernel → a text or a number for each row
+//! ```
+
+use super::{
+    ConstantText, NEW_TEXT_SLACK, Replace, Substring, Text, TextFunction, TextVars, TextWork, compare_texts, constants,
+    find::{self, Needle, PartNumber, longest_replaced},
+    length, pad,
+    substring::{branch_if_not_ascii, part, walk},
+};
+use crate::{ColumnType, Type};
+use backend::{Builder, Cond, Function, P, Val, Var, X};
+use std::{array::from_fn, mem::offset_of, ops::Range};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RowFunction {
+    /// Of a text, the characters between two places, counted from 0. If there's no end, that's [`RowFunction::NO_END`].
+    Substring,
+    /// A text this many times. The result has at most [`LONGEST_REPEATED`](super::LONGEST_REPEATED) bytes.
+    Repeat,
+    /// Where the second text comes first in the first one, see [`TextFunction::Position`](super::TextFunction::Position).
+    Position,
+    /// The first text with the third one in place of the second one.
+    Replace,
+    /// A part of the first text, which the second one splits. See [`TextFunction::Split`](super::TextFunction::Split).
+    Split,
+    /// The larger or the smaller one of two texts. Unlike for all others, null doesn't count.
+    Extreme { largest: bool },
+}
+
+/// Takes the values of each row, how many rows there are, and where to write the results. It must be possible to read
+/// [`TEXT_SLACK`](super::TEXT_SLACK) bytes after the last value. The memory for new strings has to be as large as [`RowFunction::work_size`] says.
+pub type RowFn = unsafe extern "C" fn(*const u64, usize, *mut u8, *mut TextWork);
+
+impl RowFunction {
+    pub const NO_END: i64 = i64::MAX;
+
+    /// How many texts it needs, which come first.
+    pub fn texts(self) -> usize {
+        match self {
+            RowFunction::Substring | RowFunction::Repeat => 1,
+            RowFunction::Position | RowFunction::Split | RowFunction::Extreme { .. } => 2,
+            RowFunction::Replace => 3,
+        }
+    }
+
+    /// And how many numbers.
+    pub fn numbers(self) -> usize {
+        match self {
+            RowFunction::Substring => 2,
+            RowFunction::Repeat | RowFunction::Split => 1,
+            RowFunction::Position | RowFunction::Replace | RowFunction::Extreme { .. } => 0,
+        }
+    }
+
+    /// Whether null doesn't count. Then the kernel gets a number for each text at the end, which is 1 if there is one, and 0 if it's null.
+    pub fn ignores_nulls(self) -> bool {
+        matches!(self, RowFunction::Extreme { .. })
+    }
+
+    /// How many numbers with 64 bits a row has.
+    pub fn width(self) -> usize {
+        2 * self.texts() + self.numbers() + if self.ignores_nulls() { self.texts() } else { 0 }
+    }
+
+    pub fn ty(self) -> Type {
+        if self == RowFunction::Position { Type::Int64 } else { Type::Text }
+    }
+
+    pub fn stored(self) -> ColumnType {
+        self.ty().stored()
+    }
+
+    /// How many bytes all of its new strings need, given the values of all rows.
+    pub fn work_size(self, values: &[u64]) -> usize {
+        let len = |row: &[u64], text: usize| Text { first: row[2 * text], rest: 0 }.len();
+        let rows = values.chunks_exact(self.width());
+        match self {
+            RowFunction::Repeat => rows.map(|row| pad::repeated(len(row, 0), row[2] as i64)).sum::<usize>() + NEW_TEXT_SLACK,
+            RowFunction::Replace => rows.map(|row| longest_replaced(len(row, 0), len(row, 1), len(row, 2))).sum::<usize>() + NEW_TEXT_SLACK,
+            _ => 0,
+        }
+    }
+
+    /// The memory of the function itself that its code reads.
+    pub fn memory(self) -> Range<usize> {
+        constants()
+    }
+
+    /// A simple version, for tests and constants. Only for functions whose result is a number.
+    pub fn apply(self, texts: &[&[u8]]) -> i64 {
+        assert!(self == RowFunction::Position, "the result is a string");
+        find::simple_position(texts[1], texts[0]) as i64
+    }
+
+    /// The same for the others.
+    pub fn apply_text(self, texts: &[&[u8]], numbers: &[i64]) -> Vec<u8> {
+        match self {
+            RowFunction::Substring => {
+                let starts: Vec<usize> = (0..texts[0].len()).filter(|at| !super::is_continuation(texts[0][*at])).chain([texts[0].len()]).collect();
+                let [from, to] = [numbers[0], numbers[1]].map(|place| starts[place.clamp(0, starts.len() as i64 - 1) as usize]);
+                texts[0][from..to.max(from)].to_vec()
+            }
+            RowFunction::Repeat => pad::simple_repeat(texts[0], numbers[0]),
+            RowFunction::Replace => find::simple_replace(texts[0], texts[1], texts[2]),
+            RowFunction::Split => find::simple_split(texts[1], texts[0], numbers[0]).to_vec(),
+            RowFunction::Extreme { largest } => if (texts[0] > texts[1]) == largest { texts[0] } else { texts[1] }.to_vec(),
+            RowFunction::Position => unreachable!("the result is a number"),
+        }
+    }
+
+    /// The same as a function of only the first text, if there are constants for all others.
+    pub fn with_constants(self, texts: &[Option<&[u8]>], numbers: &[i64]) -> Option<TextFunction> {
+        Some(match self {
+            RowFunction::Substring => TextFunction::Substring(Substring::between(numbers[0], (numbers[1] != RowFunction::NO_END).then_some(numbers[1]))),
+            RowFunction::Repeat => TextFunction::Repeat(numbers[0].clamp(0, u32::MAX as i64) as u32),
+            RowFunction::Position => TextFunction::Position(ConstantText::new(texts[0]?)),
+            RowFunction::Replace => TextFunction::Replace(Replace::new(texts[0]?, texts[1]?)),
+            RowFunction::Split => TextFunction::Split { delimiter: ConstantText::new(texts[0]?), number: numbers[0] },
+            RowFunction::Extreme { .. } => return None,
+        })
+    }
+
+    /// See [`RowFn`].
+    pub fn generate(self) -> Function {
+        let mut builder = Builder::new();
+        let f = &mut builder;
+        let (values, left, out, work) = (f.parameter::<P>(), f.parameter::<X>(), f.parameter::<P>(), f.parameter::<P>());
+        let strings = f.ldr_p(work, offset_of!(TextWork, strings));
+        let strings = f.variable(strings);
+        let done = f.label();
+        f.branch_zero(left, done);
+        let next = f.place_here();
+        let texts: Vec<TextVars> = (0..self.texts()).map(|text| {
+            let place = f.add_p_imm(values, text * size_of::<Text>());
+            let (first, rest) = f.ldp_x(place, 0);
+            TextVars { first: f.variable(first), rest: f.variable(rest), place: f.variable(place) }
+        }).collect();
+        let numbers: Vec<Var<X>> = (2 * self.texts()..self.width()).map(|word| {
+            let number = f.ldr_x(values, word * size_of::<u64>());
+            f.variable(number)
+        }).collect();
+        if self.ty() == Type::Text {
+            let [first, rest] = self.emit(f, &texts, &numbers, strings);
+            f.stp_x(first, rest, out, 0);
+        } else {
+            let needle = Needle::of(f, texts[1]);
+            let result = find::position(f, &needle, texts[0]);
+            f.str_x(result, out, 0);
+        }
+        for (pointer, by) in [(values, self.width() * size_of::<u64>()), (out, self.stored().width())] {
+            let after = f.add_p_imm(pointer, by);
+            f.set(pointer, after);
+        }
+        let fewer = f.sub_x_imm(left, 1);
+        f.set(left, fewer);
+        f.branch_not_zero(left, next);
+        f.place(done);
+        let ok = f.mov_x_imm(0);
+        f.ret(ok);
+        builder.finish()
+    }
+
+    fn emit(self, f: &mut Builder, texts: &[TextVars], numbers: &[Var<X>], strings: Var<P>) -> [Val<X>; 2] {
+        match self {
+            RowFunction::Substring => substring(f, texts[0], [numbers[0], numbers[1]]),
+            RowFunction::Repeat => pad::repeat(f, texts[0], numbers[0].fixed(), strings),
+            RowFunction::Replace => {
+                let [from, to] = [1, 2].map(|text| Needle::of(f, texts[text]));
+                find::replace(f, texts[0], strings, &from, &to)
+            }
+            RowFunction::Split => {
+                let delimiter = Needle::of(f, texts[1]);
+                find::split(f, &delimiter, texts[0], PartNumber::Number(numbers[0]))
+            }
+            RowFunction::Extreme { largest } => {
+                let [left, right] = [texts[0], texts[1]].map(|text| [text.first, text.rest]);
+                let order = compare_texts(f, left, right);
+                let (zero, one) = (f.constant::<X>(0), f.constant::<X>(1));
+                let is_left = f.compare_x(order, if largest { Cond::Gt } else { Cond::Lt }, zero);
+                // If one of them is null, it's the other one.
+                let is_missing = f.sub_x(one, numbers[1]);
+                let is_left = f.orr_x(is_left, is_missing);
+                let is_left = f.and_x(is_left, numbers[0]);
+                from_fn(|half| f.select_x(is_left, Cond::Ne, zero, left[half], right[half]))
+            }
+            RowFunction::Position => unreachable!("the result is a number"),
+        }
+    }
+}
+
+/// The characters between two places, counted from 0. This starts new blocks.
+fn substring(f: &mut Builder, text: TextVars, places: [Var<X>; 2]) -> [Val<X>; 2] {
+    let (start, len) = (text.start(f), length(f, text.first));
+    let (start, len) = (f.variable(start), f.variable(len));
+    let zero = f.constant::<X>(0);
+    let places = places.map(|place| {
+        let place = f.select_x(place, Cond::Gt, zero, place.fixed(), zero);
+        f.variable(place)
+    });
+    let no_end = f.constant::<X>(RowFunction::NO_END as u64);
+    let (others, done) = (f.label(), f.label());
+    // If all characters before both places have a single byte, these are the same in bytes.
+    let last = f.select_x(places[1], Cond::Eq, no_end, places[0], places[1]);
+    let matters = f.select_x(last, Cond::Below, len, last, len);
+    let matters = f.variable(matters);
+    branch_if_not_ascii(f, start.fixed(), matters, u64::MAX, others);
+    let bytes = places.map(|place| {
+        let byte = f.select_x(place, Cond::Below, len, place, len);
+        f.variable(byte)
+    });
+    f.jump(done);
+
+    f.place(others);
+    let zero = f.mov_x_imm(0);
+    let at = f.variable(zero);
+    let more = f.sub_or_zero_x(places[1], places[0]);
+    let more = f.variable(more);
+    walk(f, start, len, at, places[0]);
+    let from = f.get(at);
+    f.set(bytes[0], from);
+    walk(f, start, len, at, more);
+    let to = f.get(at);
+    f.set(bytes[1], to);
+    f.place(done);
+    part(f, start, bytes)
+}

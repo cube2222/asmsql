@@ -7,35 +7,62 @@ use backend::{B16, BitRange, Builder, Cond, D2, Label, Mask, P, Val, Var, X};
 /// Some characters of a string in a row.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Substring {
-    /// The first one: 0 is where the string starts, or `count - start` if it counts from the end. That can be before the
-    /// string starts, and then the ones before that count as well.
-    from_end: bool,
-    start: u64,
-    /// `None` for all that come after it.
-    len: Option<u64>,
+    /// The first one, and the one after the last. If that's before the first one, there are none.
+    start: Place,
+    end: Place,
+}
+
+/// Between two characters of a string. If it has fewer, it's the start or the end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Place {
+    /// After this many of them.
+    After(u64),
+    /// Before this many of the last ones.
+    Before(u64),
 }
 
 /// Longer ones aren't supported.
 const MOST: u64 = u32::MAX as u64;
+
+const END: Place = Place::Before(0);
 
 impl Substring {
     /// As in SQL, where the first character is number 1. What comes before it isn't there, but counts. Negative numbers
     /// count from the end.
     pub fn new(start: i64, len: Option<u64>) -> Substring {
         let len = len.map(|len| len.min(MOST));
+        let from = start.unsigned_abs().min(MOST);
         match start {
-            1.. => Substring { from_end: false, start: (start as u64 - 1).min(MOST), len },
-            0 => Substring { from_end: false, start: 0, len: len.map(|len| len.saturating_sub(1)) },
-            _ => Substring { from_end: true, start: start.unsigned_abs().min(MOST), len },
+            1.. => Substring { start: Place::After(from - 1), end: len.map_or(END, |len| Place::After(from - 1 + len)) },
+            0 => Substring { start: Place::After(0), end: len.map_or(END, |len| Place::After(len.saturating_sub(1))) },
+            _ => Substring { start: Place::Before(from), end: len.map_or(END, |len| Place::Before(from.saturating_sub(len))) },
         }
+    }
+
+    /// From one place to another, both counted from 0. What's before the start isn't there.
+    pub fn between(from: i64, to: Option<i64>) -> Substring {
+        let place = |characters: i64| Place::After(characters.clamp(0, MOST as i64) as u64);
+        Substring { start: place(from), end: to.map_or(END, place) }
+    }
+
+    /// The first characters of a string, or all but the last ones if the number is negative.
+    pub fn left(count: i64) -> Substring {
+        let size = count.unsigned_abs().min(MOST);
+        Substring { start: Place::After(0), end: if count < 0 { Place::Before(size) } else { Place::After(size) } }
+    }
+
+    /// The last ones, or all but the first ones.
+    pub fn right(count: i64) -> Substring {
+        let size = count.unsigned_abs().min(MOST);
+        Substring { start: if count < 0 { Place::After(size) } else { Place::Before(size) }, end: END }
     }
 
     /// The numbers of the first character and of the one after the last, in a string with this many.
     fn range(&self, count: usize) -> std::ops::Range<usize> {
-        let (count, distance) = (count as i64, self.start as i64);
-        let start = if self.from_end { count - distance } else { distance };
-        let end = self.len.map_or(count, |len| start + len as i64);
-        let [start, end] = [start, end].map(|at| at.clamp(0, count) as usize);
+        let [start, end] = [self.start, self.end].map(|place| match place {
+            Place::After(characters) => count.min(characters as usize),
+            Place::Before(characters) => count.saturating_sub(characters as usize),
+        });
         start..end.max(start)
     }
 
@@ -51,85 +78,85 @@ impl Substring {
         let (start, len) = (text.start(f), length(f, text.first));
         let (start, len) = (f.variable(start), f.variable(len));
         let (others, done) = (f.label(), f.label());
-        let zero = f.mov_x_imm(0);
-        // In bytes. If all characters before the end of the part have a single one, these are the same.
-        let (from, to) = (f.variable(zero), f.uninitialized::<X>());
-        // What has to be looked at for that: these bytes from the start, or from the end.
-        let matters = if self.from_end { self.start } else { self.start.saturating_add(self.len.unwrap_or(0)) };
-        let most = f.constant::<X>(matters);
-        let size = f.select_x(len, Cond::Below, most, len, most);
-        let size = f.variable(size);
-        let first = if self.from_end { let before = f.sub_x(len, size); f.add_p(start, before) } else { f.get(start) };
-        if matters > 0 {
-            branch_if_not_ascii(f, first, size, matters, others);
-        }
-        let first = f.constant::<X>(self.start);
-        if self.from_end {
-            let first = f.sub_or_zero_x(len, first);
-            f.set(from, first);
-        } else {
-            let first = f.select_x(len, Cond::Below, first, len, first);
-            f.set(from, first);
-        }
-        let end = match self.len {
-            None => f.get(len),
-            Some(count) if self.from_end => {
-                // It's before the start of the string if both of them are.
-                let (more, back) = (f.constant::<X>(count), f.constant::<X>(self.start));
-                let end = f.add_x(len, more);
-                let end = f.sub_or_zero_x(end, back);
-                f.select_x(end, Cond::Below, len, end, len)
+        // In bytes. If all characters between a place and the end that it's counted from have a single one, these are the same.
+        let counted = |of: fn(Place) -> Option<u64>| [self.start, self.end].into_iter().filter_map(of).max().unwrap_or(0);
+        let from_start = counted(|place| if let Place::After(count) = place { Some(count) } else { None });
+        let from_end = counted(|place| if let Place::Before(count) = place { Some(count) } else { None });
+        for (count, is_end) in [(from_start, false), (from_end, true)] {
+            if count > 0 {
+                let most = f.constant::<X>(count);
+                let size = f.select_x(len, Cond::Below, most, len, most);
+                let size = f.variable(size);
+                let first = if is_end { let before = f.sub_x(len, size); f.add_p(start, before) } else { f.get(start) };
+                branch_if_not_ascii(f, first, size, count, others);
             }
-            Some(_) => f.get(size),
-        };
-        f.set(to, end);
+        }
+        let [from, to] = [self.start, self.end].map(|place| {
+            let byte = place.byte(f, len);
+            f.variable(byte)
+        });
         f.jump(done);
 
         f.place(others);
-        self.emit_walk(f, text, start, len, [from, to]);
-        f.place(done);
-        let address = f.add_p(start, from);
-        let len = f.sub_x(to, from);
-        text_at(f, len, address)
-    }
-
-    /// Finds the first and last byte by going from one character to the next.
-    fn emit_walk(&self, f: &mut Builder, text: TextVars, start: Var<P>, len: Var<X>, [from, to]: [Var<X>; 2]) {
-        // The numbers of the characters, first of the first one, and then of how many there are.
-        let first = f.constant::<X>(self.start);
-        let first = f.variable(first);
-        let count = f.constant::<X>(self.len.unwrap_or(0));
+        let count = if from_end > 0 { characters(f, text.first, text.rest) } else { f.mov_x_imm(0) };
         let count = f.variable(count);
-        if self.from_end {
-            let all = characters(f, text.first, text.rest);
-            let all = f.variable(all);
-            let distance = f.constant::<X>(self.start);
-            let end = f.add_x(all, count);
-            let end = f.sub_or_zero_x(end, distance);
-            let begin = f.sub_or_zero_x(all, distance);
-            f.set(first, begin);
-            let begin = f.get(first);
-            let left = f.sub_or_zero_x(end, begin);
-            f.set(count, left);
-        }
         let zero = f.mov_x_imm(0);
         let at = f.variable(zero);
+        let first = self.start.character(f, count);
+        let first = f.variable(first);
         walk(f, start, len, at, first);
         let begin = f.get(at);
         f.set(from, begin);
-        if self.len.is_some() {
-            walk(f, start, len, at, count);
-        } else {
+        if self.end == END {
             let end = f.get(len);
-            f.set(at, end);
+            f.set(to, end);
+        } else {
+            let [first, last] = [self.start, self.end].map(|place| place.character(f, count));
+            let more = f.sub_or_zero_x(last, first);
+            let more = f.variable(more);
+            walk(f, start, len, at, more);
+            let end = f.get(at);
+            f.set(to, end);
         }
-        let end = f.get(at);
-        f.set(to, end);
+        f.place(done);
+        part(f, start, [from, to])
+    }
+}
+
+/// The two numbers of what's between two places in a string, in bytes. It's empty if the second one comes first.
+pub(super) fn part(f: &mut Builder, start: Var<P>, [from, to]: [Var<X>; 2]) -> [Val<X>; 2] {
+    let address = f.add_p(start, from);
+    let len = f.sub_or_zero_x(to, from);
+    text_at(f, len, address)
+}
+
+impl Place {
+    /// Where it is in a string with this many bytes, if each character that matters has a single one.
+    fn byte(self, f: &mut Builder, len: Var<X>) -> Val<X> {
+        match self {
+            Place::After(characters) => {
+                let characters = f.constant::<X>(characters);
+                f.select_x(len, Cond::Below, characters, len, characters)
+            }
+            _ => self.character(f, len),
+        }
+    }
+
+    /// How many characters come before it in a string with this many. If it's counted from the start, that can be more than there are.
+    fn character(self, f: &mut Builder, count: Var<X>) -> Val<X> {
+        match self {
+            Place::After(characters) => f.constant(characters),
+            END => f.get(count),
+            Place::Before(characters) => {
+                let characters = f.constant::<X>(characters);
+                f.sub_or_zero_x(count, characters)
+            }
+        }
     }
 }
 
 /// Moves a position on by some characters, but not beyond the end.
-fn walk(f: &mut Builder, start: Var<P>, len: Var<X>, at: Var<X>, count: Var<X>) {
+pub(super) fn walk(f: &mut Builder, start: Var<P>, len: Var<X>, at: Var<X>, count: Var<X>) {
     let done = f.label();
     let next = f.place_here();
     f.branch_zero(count, done);
@@ -148,7 +175,7 @@ fn walk(f: &mut Builder, start: Var<P>, len: Var<X>, at: Var<X>, count: Var<X>) 
 }
 
 /// Jumps if one of these bytes isn't a character of its own. There are at most `most`.
-fn branch_if_not_ascii(f: &mut Builder, at: Val<P>, count: Var<X>, most: u64, to: Label) {
+pub(super) fn branch_if_not_ascii(f: &mut Builder, at: Val<P>, count: Var<X>, most: u64, to: Label) {
     let last_ascii = f.constant::<B16>([0x7f; 16]);
     let is_any = |f: &mut Builder, bits: Val<B16>| {
         // The sum of both halves is only 0 if they are, as all bits of a byte are the same.

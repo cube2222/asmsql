@@ -217,7 +217,7 @@ impl Sql {
     }
 
     fn has_new_text(&self) -> bool {
-        ["||", "concat(", "VARCHAR", "TEXT"].iter().any(|part| self.ours.contains(part))
+        ["||", "concat", "VARCHAR", "TEXT", "repeat", "left(", "right(", "pad(", "replace("].iter().any(|part| self.ours.contains(part))
     }
 
     /// Whether it has a constant in it, or something that looks like one.
@@ -342,8 +342,29 @@ impl Expressions<'_> {
             let column = if self.chance(80) { self.column(is_number) } else { None };
             return column.unwrap_or_else(|| self.number_constant());
         }
-        match self.random.below(18) {
+        match self.random.below(21) {
             14 | 15 => self.part_of_day(depth - 1),
+            18 if self.columns.iter().any(|column| column.ty == Type::Text) => {
+                let (text, other) = (self.text(1), self.text(0));
+                let pattern = self.pattern(&["length({})", "position('1' in {})", "strpos({}, '-')", "strpos({}, {2})"]);
+                if text.is_constant || text.duckdb == other.duckdb {
+                    return self.number(depth - 1);
+                }
+                let number = if pattern.contains("{2}") { Sql::of(&pattern.replace("{2}", "{}"), &[&text, &other], Type::Int64) } else { Sql::of(pattern, &[&text], Type::Int64) };
+                Sql { huge: false, ..number }
+            }
+            19 => {
+                let value = self.number(depth - 1);
+                if value.is_constant || value.huge { value } else { Sql::of("sign({})", &[&value], Type::Int32) }
+            }
+            20 => {
+                let [left, right] = [self.number(depth - 1), self.number(depth - 1)];
+                // Others would get another type. DuckDB looks at constants before it looks at any rows.
+                if left.ty != right.ty || left.huge || right.huge || left.is_constant || right.is_constant || left.ours == right.ours {
+                    return left;
+                }
+                Sql { columns: None, can_fail: left.can_fail || right.can_fail, ..Sql::of(self.pattern(&["greatest({}, {})", "least({}, {})", "least({}, NULL, {})"]), &[&left, &right], left.ty) }
+            }
             16 => {
                 let value = self.number(depth - 1);
                 if value.is_constant {
@@ -456,10 +477,17 @@ impl Expressions<'_> {
             return column.unwrap_or_else(|| self.float_constant());
         }
         let boolean = |sql: &Sql| sql.ty == Type::Boolean;
-        match self.random.below(12) {
+        match self.random.below(14) {
             10 => {
                 let value = self.float(depth - 1);
                 Sql::of(self.pattern(&["abs({})", "floor({})", "ceil({})", "round({})"]), &[&value], value.ty)
+            }
+            12 | 13 => {
+                let [left, right] = [self.float(depth - 1), self.float(depth - 1)];
+                if left.ty != right.ty || left.is_constant || right.is_constant || left.ours == right.ours {
+                    return left;
+                }
+                Sql { columns: None, ..Sql::of(self.pattern(&["greatest({}, {})", "least({}, {})"]), &[&left, &right], left.ty) }
             }
             11 => {
                 let (value, places) = (self.float(depth - 1), self.random.below(9) as i32 - 3);
@@ -525,6 +553,13 @@ impl Expressions<'_> {
     fn any_float(&mut self, depth: usize) -> Sql {
         if self.chance(70) {
             return self.float(depth);
+        }
+        if self.chance(40) {
+            let number = self.number_for_floats();
+            if !number.is_constant {
+                let patterns = ["exp({} / 100e0)", "ln(abs({}) + 1)", "log10(abs({}) + 0.5)", "sqrt(abs({}))", "power(abs({}) + 1, 0.3)", "power({} / 50e0, 3)", "pow(1.01, {} % 1000)"];
+                return Sql { rounded: true, ..Sql::of(self.pattern(&patterns), &[&number], Type::Float64) };
+            }
         }
         let [left, right] = [self.number(1), self.number(1)];
         if left.is_constant && right.is_constant || left.ours == right.ours {
@@ -978,16 +1013,50 @@ impl Expressions<'_> {
         if parts.iter().all(|part| part.is_constant) {
             return self.as_text(depth - 1);
         }
-        match self.random.below(6) {
+        match self.random.below(10) {
             0 => self.as_text(depth - 1),
             5 => {
                 let text = self.text(depth - 1);
-                Sql::of(self.pattern(&["upper({})", "lower({})"]), &[&text], Type::Text)
+                let patterns = [
+                    "upper({})", "lower({})", "trim({})", "ltrim({}, '-1')", "trim(both 'e0-' from {})", "rtrim({}, '0')", "replace({}, '0', 'zero')", "replace({}, '-', '')", "replace({}, '1', 'I')", "left({}, 3)",
+                    "left({}, -2)", "right({}, 4)", "right({}, -1)", "lpad({}, 12, 'xy')", "rpad({}, 5, '0')", "repeat({}, 2)", "split_part({}, '-', 2)", "split_part({}, '0', -1)", "substring({}, 2, 5)",
+                ];
+                Sql::of(self.pattern(&patterns), &[&text], Type::Text)
+            }
+            6 | 7 => {
+                let (text, other, number) = (self.text(depth - 1), self.text(depth - 1), self.few());
+                let patterns = [
+                    "left({}, {})", "right({}, {})", "substring({}, {})", "substring({}, {}, 3)", "substring({}, 3, abs({}))", "repeat({}, {})", "repeat('*', {1})", "lpad({}, {}, 'ab')", "rpad({}, {}, '-')", "split_part({}, '0', abs({}) + 1)",
+                    "replace({}, {2}, 'x')", "replace({}, '0', {2})", "split_part({}, {2} || '-', 1)",
+                ];
+                let pattern = self.pattern(&patterns);
+                let second = if pattern.contains("{2}") { &other } else { &number };
+                let pattern = pattern.replace("{2}", "{}");
+                if let Some(pattern) = pattern.contains("{1}").then(|| pattern.replace("{1}", "{}")) {
+                    return Sql::of(&pattern, &[&number], Type::Text);
+                }
+                Sql::of(&pattern, &[&text, second], Type::Text)
+            }
+            8 => {
+                let [left, right] = [self.text(depth - 1), self.text(depth - 1)];
+                Sql { columns: None, ..Sql::of(self.pattern(&["greatest({}, {})", "least({}, {})", "greatest({}, NULL, {}, '5')"]), &[&left, &right], Type::Text) }
+            }
+            9 => {
+                let separator = self.pattern(&["', '", "''", "'é'"]);
+                Sql { columns: None, ..Sql::of(&format!("concat_ws({separator}, {})", vec!["{}"; parts.len()].join(", ")), &parts, Type::Text) }
             }
             // Null is an empty string there.
             1 => Sql { columns: None, ..Sql::of(&format!("concat({})", vec!["{}"; parts.len()].join(", ")), &parts, Type::Text) },
             // Two numbers would be an error in DuckDB.
             _ => Sql::of(&format!("('' || {})", vec!["{}"; parts.len()].join(" || ")), &parts, Type::Text),
+        }
+    }
+
+    /// A small whole number, which can be negative.
+    fn few(&mut self) -> Sql {
+        match self.column(|ty| matches!(ty, Type::Int32 | Type::Int64)) {
+            Some(column) if !column.huge && !column.can_fail => Sql::of("CAST({} % 9 AS INTEGER)", &[&column], Type::Int32),
+            _ => Sql::constant(self.random.below(9).to_string(), Type::Int32),
         }
     }
 
@@ -1328,7 +1397,7 @@ fn ordered(random: &mut Random, columns: &[TestColumn], keys: usize) -> RowQuery
     let rows_before = table.input();
     let (mut ours, mut from) = (format!(" FROM {}", rows_before.ours), rows_before.duckdb.clone());
     let mut input = table;
-    let mut sums: Vec<(String, String)> = vec![];
+    let mut sums: Vec<(String, String, String)> = vec![];
     if keys > 0 {
         let mut group: Vec<Sql> = (0..keys).map(|_| if input.chance(50) { input.column(|_| true).unwrap() } else { input.any(2) }).collect();
         group.retain(|key| !key.is_constant);
@@ -1348,7 +1417,7 @@ fn ordered(random: &mut Random, columns: &[TestColumn], keys: usize) -> RowQuery
         from = format!("(SELECT {} FROM {from} GROUP BY {})", list(&mut { named }), list(&mut group.iter().map(|key| key.duckdb.clone())));
         ours += &format!(" GROUP BY {}", list(&mut group.iter().map(|key| key.ours.clone())));
         let columns = all.iter().enumerate().map(|(i, sql)| Sql { ours: sql.ours.clone(), huge: sql.huge && sql.ty != Type::Int64, can_fail: sql.can_fail, ..Sql::column(&format!("c{i}"), sql.ty) });
-        sums.extend(all[group.len()..].iter().zip(group.len()..).filter(|(sql, _)| sql.can_fail).map(|(sql, i)| (sql.ours.clone(), format!("c{i}"))));
+        sums.extend(all[group.len()..].iter().zip(group.len()..).filter(|(sql, _)| sql.can_fail).map(|(sql, i)| (sql.ours.clone(), sql.duckdb.clone(), format!("c{i}"))));
         input = Expressions { random: input.random, columns: columns.collect(), earlier: vec![] };
         // What comes before `HAVING` can fail here for groups that it removes, but not in DuckDB.
         if input.chance(30) && !rows_before.can_fail && !all.iter().any(|sql| sql.can_fail) && let Some(having) = input.filter() {
@@ -1386,8 +1455,11 @@ fn ordered(random: &mut Random, columns: &[TestColumn], keys: usize) -> RowQuery
         ours += &format!(" ORDER BY {}", list(sort));
     }
     let value = |output: &Sql| if output.can_fail { format!("TRY({})", output.duckdb) } else { output.duckdb.clone() };
-    // All aggregates in the query are calculated, but DuckDB leaves out those that make no difference. This does.
-    let used = sums.iter().filter(|(sum, _)| ours.contains(sum)).map(|(_, name)| format!("coalesce({name}::VARCHAR, '') = 'x'"));
+    // All aggregates in the query are calculated, but DuckDB leaves out those that make no difference. This does. And it can still calculate those that
+    // aren't used.
+    let (used, unused): (Vec<_>, Vec<_>) = sums.iter().partition(|(sum, ..)| ours.contains(sum));
+    unused.iter().for_each(|(_, sum, name)| from = from.replace(&format!("{sum} AS {name}"), &format!("NULL AS {name}")));
+    let used = used.iter().map(|(.., name)| format!("coalesce({name}::VARCHAR, '') = 'x'"));
     let fails: Vec<String> = outputs.iter().filter_map(Sql::fails).chain(used).collect();
     let mut all = format!("SELECT {}, {}{} FROM {from}", list(outputs.iter().map(value).collect()), fails.join(" OR "), sort_keys.concat());
     if sorts {

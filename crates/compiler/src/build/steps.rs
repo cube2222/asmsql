@@ -1,6 +1,6 @@
 //! Makes the steps of a loop.
 
-use crate::{Arithmetic, Bounds, Check, Comparison, ConstantText, DateFunction, Exact, Expr, ExprKind, Input, Loop, Step, TextFunction, Type, Value, conversion_can_fail, from_float_order, plan::either_bounds};
+use crate::{Arithmetic, Bounds, Check, Comparison, ConstantText, DateFunction, Exact, Expr, ExprKind, Input, Loop, Step, TextFunction, Type, Value, conversion_can_fail, from_float_order, plan::{either_bounds, extreme_bounds}};
 use std::collections::HashMap;
 
 #[derive(Default)]
@@ -117,7 +117,7 @@ impl Steps {
     fn calculate(&mut self, expr: &Expr, column: &mut ColumnStep) -> Value {
         match &expr.kind {
             ExprKind::Rest(text) if let ExprKind::Text(text) = &text.kind => self.text(text, true),
-            ExprKind::Column(_) | ExprKind::Rest(_) | ExprKind::OfText { .. } | ExprKind::Concat(_) => column(self, expr),
+            ExprKind::Column(_) | ExprKind::Rest(_) | ExprKind::OfText { .. } | ExprKind::Concat(_) | ExprKind::OfRow { .. } => column(self, expr),
             _ if expr.compares_texts() => column(self, expr),
             ExprKind::Constant(value) => self.constant(*value, expr.ty),
             ExprKind::Text(text) => self.text(text, false),
@@ -134,6 +134,10 @@ impl Steps {
                 });
                 let bounds = either_bounds(exprs, [then, otherwise].map(|value| self.bounds(value)));
                 self.add_bounded(bounds, |out| Step::Select { out, condition, then, otherwise })
+            }
+            ExprKind::Extreme { largest, left, right } => {
+                let [left, right] = [left, right].map(|side| self.expression(side, column));
+                self.extreme(*largest, left, right, expr.ty)
             }
             ExprKind::Arithmetic { op, left, right } => {
                 let [left, right] = [left, right].map(|side| self.expression(side, column));
@@ -302,6 +306,26 @@ impl Steps {
                 if self.bounds(value).nullable { self.boolean(&[], |out| Step::OrZero { out, value }) } else { value }
             }
         }
+    }
+
+    /// The larger one of two values, or the smaller one. If one of them is null, it's the other one.
+    fn extreme(&mut self, largest: bool, left: Value, right: Value, ty: Type) -> Value {
+        let op = if largest { Comparison::Ge } else { Comparison::Le };
+        let mut condition = if ty.is_float() {
+            self.boolean(&[left, right], |out| Step::CompareFloats { out, op, left, right, ty: ty.stored(), right_can_be_nan: true })
+        } else {
+            self.compare(op, left, right)
+        };
+        let bounds = [left, right].map(|side| self.bounds(side));
+        if bounds[1].nullable {
+            let present = self.boolean(&[], |out| Step::Present { out, value: right });
+            let is_missing = self.boolean(&[], |out| Step::Not { out, value: present });
+            condition = self.boolean(&[condition], |out| Step::Or { out, left: condition, right: is_missing });
+        }
+        if self.bounds(condition).nullable {
+            condition = self.boolean(&[], |out| Step::OrZero { out, value: condition });
+        }
+        self.add_bounded(extreme_bounds(largest, ty, bounds), |out| Step::Select { out, condition, then: left, otherwise: right })
     }
 
     /// Whether the value is in the list, which is sorted. Numbers in a row only take two comparisons.

@@ -19,13 +19,13 @@ pub enum Case {
 }
 
 /// No character after this one has another case.
-const LAST: u32 = 0x1ffff;
+pub const LAST: u32 = 0x1ffff;
 
 /// How much can be written after the last new string.
 const SLACK: usize = 64;
 
 impl Case {
-    fn change(self, char: char) -> char {
+    pub fn change(self, char: char) -> char {
         if self == Case::Lower {
             return lower(char);
         }
@@ -47,7 +47,7 @@ impl Case {
         WorkSize { strings: lens.map(|len| len + len / 2 + 4).sum::<usize>() + SLACK, ..WorkSize::default() }
     }
 
-    fn table(self) -> &'static Table {
+    pub fn table(self) -> &'static Table {
         &TABLES[self as usize]
     }
 
@@ -68,11 +68,11 @@ static UNUSUAL: LazyLock<BTreeMap<char, char>> = LazyLock::new(|| {
     all.map(|upper| (lower(upper), upper)).filter(|(lower, _)| lower.to_uppercase().count() > 1).collect()
 });
 
-struct Table {
+pub struct Table {
     /// By the number of a character without its last 6 bits.
-    pages: Vec<u16>,
+    pub pages: Vec<u16>,
     /// With 64 of them in each page.
-    entries: Vec<u32>,
+    pub entries: Vec<u32>,
 }
 
 static TABLES: LazyLock<[Table; 2]> = LazyLock::new(|| {
@@ -241,30 +241,7 @@ fn change_all(f: &mut Builder, case: Case, from: Var<P>, len: Var<X>, strings: V
     f.branch_x_imm(byte, Cond::Below, 0x80, ascii);
 
     f.place(other);
-    // How many bytes the character has: as many as there are ones before the first zero. Bytes that can't start one stay as they are.
-    let bytes = f.ldur_w(from, 0);
-    let reversed = f.rev_x(bytes);
-    let flipped = f.orn_x(zero, reversed);
-    let size = f.leading_zeros_x(flipped);
-    let four = f.constant::<X>(4);
-    let size = f.select_x(size, Cond::Above, four, four, size);
-    let bits = f.lsl_x(size, 3);
-    let all = f.constant::<X>(64);
-    let missing = f.sub_x(all, bits);
-    // Only these bytes, in the order of the string and the other way around.
-    let number = f.lsr_x_by(reversed, missing);
-    let bytes = f.lsl_x_by(bytes, missing);
-    let bytes = f.lsr_x_by(bytes, missing);
-    // All bytes but the first one have 6 bits of the number. In a character with 3 bytes, the first one still has a bit that says that.
-    let six = |f: &mut Builder, start: u32| f.ubfx_x(number, BitRange { start, len: 6 });
-    let (last, middle, before) = (six(f, 0), six(f, 8), six(f, 16));
-    let first = f.ubfx_x(number, BitRange { start: 24, len: 3 });
-    let page = f.add_x_lsl(middle, before, 6);
-    let page = f.add_x_lsl(page, first, 12);
-    let mark = f.constant::<X>(0x20 << 6);
-    let without = f.sub_x(page, mark);
-    let three = f.constant::<X>(3);
-    let page = f.select_x(size, Cond::Eq, three, without, page);
+    let Character { size, bytes, page, last } = Character::read(f, from);
     let most = f.constant::<X>(pages.len() as u64 - 1);
     let page = f.select_x(page, Cond::Above, most, most, page);
     let (pages, entries) = (f.constant::<P>(pages.as_ptr() as u64), f.constant::<P>(entries.as_ptr() as u64));
@@ -294,4 +271,45 @@ fn change_all(f: &mut Builder, case: Case, from: Var<P>, len: Var<X>, strings: V
     f.stp_x(first, rest, out, 0);
     let to = f.get(to);
     f.set(strings, to);
+}
+
+/// A character that isn't ASCII.
+pub struct Character {
+    /// How many bytes it has, and these as a number.
+    pub size: Val<X>,
+    pub bytes: Val<X>,
+    /// Its number without the last 6 bits, and those.
+    pub page: Val<X>,
+    pub last: Val<X>,
+}
+
+impl Character {
+    pub fn read(f: &mut Builder, from: Var<P>) -> Character {
+        let zero = f.constant::<X>(0);
+        // How many bytes the character has: as many as there are ones before the first zero. Bytes that can't start one stay as they are.
+        let bytes = f.ldur_w(from, 0);
+        let reversed = f.rev_x(bytes);
+        let flipped = f.orn_x(zero, reversed);
+        let size = f.leading_zeros_x(flipped);
+        let four = f.constant::<X>(4);
+        let size = f.select_x(size, Cond::Above, four, four, size);
+        let bits = f.lsl_x(size, 3);
+        let all = f.constant::<X>(64);
+        let missing = f.sub_x(all, bits);
+        // Only these bytes, in the order of the string and the other way around.
+        let number = f.lsr_x_by(reversed, missing);
+        let bytes = f.lsl_x_by(bytes, missing);
+        let bytes = f.lsr_x_by(bytes, missing);
+        // All bytes but the first one have 6 bits of the number. In a character with 3 bytes, the first one still has a bit that says that.
+        let six = |f: &mut Builder, start: u32| f.ubfx_x(number, BitRange { start, len: 6 });
+        let (last, middle, before) = (six(f, 0), six(f, 8), six(f, 16));
+        let first = f.ubfx_x(number, BitRange { start: 24, len: 3 });
+        let page = f.add_x_lsl(middle, before, 6);
+        let page = f.add_x_lsl(page, first, 12);
+        let mark = f.constant::<X>(0x20 << 6);
+        let without = f.sub_x(page, mark);
+        let three = f.constant::<X>(3);
+        let page = f.select_x(size, Cond::Eq, three, without, page);
+        Character { size, bytes, page, last }
+    }
 }

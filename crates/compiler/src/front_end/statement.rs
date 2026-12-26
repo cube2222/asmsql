@@ -3,17 +3,19 @@
 use super::{Clauses, outside, subqueries::{Carried, Context, id}, unsupported, walk::{walk, walk_mut}, windows};
 use crate::{Error, Known, Program, Query, Result, Schema, SubqueryId};
 use sqlparser::{
-    ast::{self, ObjectNamePart, SetExpr, SetOperator, SetQuantifier, Visitor, VisitorMut},
+    ast::{self, LimitClause, ObjectNamePart, SetExpr, SetOperator, SetQuantifier, Visitor, VisitorMut},
     dialect::{Dialect, DuckDbDialect, Precedence},
     parser::{Parser, ParserError},
     tokenizer::{Location, Token, TokenWithSpan, Tokenizer},
 };
-use std::{any::TypeId, collections::{BTreeMap, HashMap}, ops::ControlFlow};
+use std::{any::TypeId, collections::{BTreeMap, HashMap}, ops::ControlFlow, time::{SystemTime, UNIX_EPOCH}};
 
 /// A statement in SQL. Whenever more is known about its subqueries, it can be turned into a program again.
 pub struct Statement {
     query: Box<ast::Query>,
     tables: Vec<String>,
+    /// When it started, as a [`Type::Timestamp`](crate::Type::Timestamp) in UTC. That's what `now()` returns everywhere in it.
+    now: i64,
 }
 
 impl Statement {
@@ -22,8 +24,9 @@ impl Statement {
         let (Some(ast::Statement::Query(mut query)), None) = (statements.pop(), statements.pop()) else { return unsupported("anything but a single query") };
         _ = walk_mut(&mut query, &mut OnlySelects::default());
         windows::without_names(&mut query)?;
-        let tables = TableNames::of(&query);
-        Ok(Statement { query, tables })
+        let tables = TableNames::of(&query)?;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).expect("it's after 1970").as_micros() as i64;
+        Ok(Statement { query, tables, now })
     }
 
     /// The names of all tables, each of them once.
@@ -35,7 +38,7 @@ impl Statement {
     pub fn program(&self, schemas: &[Schema], known: &Known) -> Result<Program> {
         let mut marked: Option<Box<ast::Query>> = None;
         loop {
-            let context = Context::new(&self.tables, schemas, known);
+            let context = Context::new(&self.tables, schemas, known, self.now);
             let query = marked.as_ref().unwrap_or(&self.query);
             let root = Clauses::new(query, &[]).and_then(|clauses| clauses.resolve(&context, None, &Carried::default()));
             if let Some(at) = context.found_outside() {
@@ -80,9 +83,16 @@ impl Dialect for QueryDialect {
 
     /// `->` and `->>` come before all other operators, also before `::`. So `n->>'x' = 'a'` compares the field, and `n->'x'::INTEGER` casts
     /// it. In DuckDB, they come last, and in PostgreSQL somewhere in the middle, where both would cast the key.
+    ///
+    /// `^` is a power, and not an operation on bits. So it comes before `*`, but after a sign, for which the parser uses the same number as for `*`.
     fn get_next_precedence(&self, parser: &Parser) -> Option<std::result::Result<u8, ParserError>> {
-        let is_arrow = matches!(parser.peek_token_ref().token, Token::Arrow | Token::LongArrow);
-        is_arrow.then(|| Ok(self.prec_value(Precedence::DoubleColon) + 1))
+        let of_sign = self.prec_value(Precedence::MulDivModOp);
+        match parser.peek_token_ref().token {
+            Token::Arrow | Token::LongArrow => Some(Ok(self.prec_value(Precedence::DoubleColon) + 1)),
+            Token::Caret => Some(Ok(of_sign)),
+            Token::Mul | Token::Div | Token::DuckIntDiv | Token::Mod | Token::StringConcat => Some(Ok(of_sign - 1)),
+            _ => None,
+        }
     }
 
     /// Otherwise, `count(a = 1)` is a function with an argument that's called `a`. DuckDB itself doesn't have that either.
@@ -190,7 +200,7 @@ fn with_brackets_around_keys(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
 }
 
 /// Turns everything that isn't a `SELECT` into one. So `VALUES (1), (2) LIMIT 1` becomes `SELECT * FROM (VALUES (1), (2)) LIMIT 1`, and
-/// `a UNION b ORDER BY x` becomes `SELECT * FROM (a UNION b) ORDER BY x`.
+/// `a UNION b ORDER BY x` becomes `SELECT * FROM (a UNION b) ORDER BY x`. The end of a query also gets simpler, see [`only_limit`].
 #[derive(Default)]
 struct OnlySelects {
     /// The addresses of the subqueries in `FROM`. If they are only a list of values, or `UNION` and so on, they stay as they are.
@@ -216,6 +226,18 @@ fn address(query: &ast::Query) -> usize {
 fn is_same_union(operation: (SetOperator, SetQuantifier), side: &SetExpr) -> bool {
     let is_simple = operation.0 == SetOperator::Union && !matches!(operation.1, SetQuantifier::ByName | SetQuantifier::AllByName | SetQuantifier::DistinctByName);
     is_simple && matches!(side, SetExpr::SetOperation { op, set_quantifier, .. } if (*op, *set_quantifier) == operation)
+}
+
+/// Turns `OFFSET 5 ROWS FETCH FIRST 10 ROWS ONLY` into `LIMIT 10 OFFSET 5`. Without a number, it's one row. Other kinds of `FETCH` stay.
+fn only_limit(query: &mut ast::Query) {
+    if let Some(LimitClause::LimitOffset { offset: Some(offset), .. }) = &mut query.limit_clause {
+        offset.rows = ast::OffsetRows::None;
+    }
+    let is_limited = matches!(&query.limit_clause, Some(clause) if !matches!(clause, LimitClause::LimitOffset { limit: None, .. }));
+    let Some(fetch) = query.fetch.take_if(|fetch| !fetch.with_ties && !fetch.percent && !is_limited) else { return };
+    let rows = fetch.quantity.unwrap_or_else(|| ast::Expr::value(ast::Value::Number("1".into(), false)));
+    let offset = if let Some(LimitClause::LimitOffset { offset, .. }) = query.limit_clause.take() { offset } else { None };
+    query.limit_clause = Some(LimitClause::LimitOffset { limit: Some(rows), offset, limit_by: vec![] });
 }
 
 impl OnlySelects {
@@ -247,6 +269,7 @@ impl VisitorMut for OnlySelects {
         {
             *query = (**inner).clone();
         }
+        only_limit(query);
         self.others.extend(query.with.iter().flat_map(|with| &with.cte_tables).map(|named| address(&named.query)));
         let (is_in_from, is_other) = (self.in_from.contains(&address(query)), self.others.contains(&address(query)));
         let stays = match &*query.body {
@@ -289,6 +312,8 @@ struct TableNames {
     named: Vec<Vec<(String, SubqueryId)>>,
     /// The same for the subqueries in `WITH`, which can only use those before them.
     in_with: HashMap<SubqueryId, Vec<(String, SubqueryId)>>,
+    /// The name of a subquery in `WITH RECURSIVE` that uses itself, if there is one.
+    recursive: Option<String>,
 }
 
 #[derive(Clone)]
@@ -299,9 +324,12 @@ enum Used {
 
 impl TableNames {
     /// Each of them once.
-    fn of(query: &ast::Query) -> Vec<String> {
+    fn of(query: &ast::Query) -> Result<Vec<String>> {
         let mut names = TableNames::default();
         _ = walk(query, &mut names);
+        if let Some(name) = names.recursive {
+            return unsupported(format!("`WITH RECURSIVE` where `{name}` uses itself. It only works for subqueries that don't"));
+        }
         let (mut found, mut next) = (vec![], vec![id(query)]);
         while let Some(subquery) = next.pop() {
             // A subquery can be used several times.
@@ -313,7 +341,7 @@ impl TableNames {
                 }
             }
         }
-        found
+        Ok(found)
     }
 }
 
@@ -326,9 +354,13 @@ impl Visitor for TableNames {
             self.around.push(id(query));
         }
         let mut named = before.unwrap_or_else(|| self.named.last().cloned().unwrap_or_default());
+        let is_recursive = query.with.as_ref().is_some_and(|with| with.recursive);
         for ast::Cte { alias, query, .. } in query.with.iter().flat_map(|with| &with.cte_tables) {
-            self.in_with.insert(id(query), named.clone());
-            named.push((alias.name.value.to_lowercase(), id(query)));
+            let own = (alias.name.value.to_lowercase(), id(query));
+            // Otherwise, its own name in there means a table.
+            let before = named.iter().cloned().chain(is_recursive.then(|| own.clone())).collect();
+            self.in_with.insert(id(query), before);
+            named.push(own);
         }
         self.named.push(named);
         ControlFlow::Continue(())
@@ -345,7 +377,12 @@ impl Visitor for TableNames {
         if let ([ObjectNamePart::Identifier(name)], Some(around)) = (&name.0[..], self.around.last()) {
             let mut named = self.named.last().into_iter().flatten().rev();
             let used = match named.find(|(other, _)| *other == name.value.to_lowercase()) {
-                Some((_, subquery)) => Used::Subquery(*subquery),
+                Some((_, subquery)) => {
+                    if self.around.contains(subquery) {
+                        self.recursive = Some(name.value.clone());
+                    }
+                    Used::Subquery(*subquery)
+                }
                 None => Used::Table(name.value.clone()),
             };
             self.used.entry(*around).or_default().push(used);

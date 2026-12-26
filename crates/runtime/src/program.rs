@@ -390,13 +390,13 @@ impl<'a> Execution<'a> {
     }
 
     fn rows_of(&self, program: &Program, query: &Query, plan: &Plan) -> Result<Rows> {
-        use compiler::Error::{DivisionByZero, NotConverted, OutOfRange, SeveralRows, SumOverflow};
+        use compiler::Error::{DivisionByZero, NoResult, NotConverted, OutOfRange, SeveralRows, SumOverflow};
         let result = self.rows(program, plan).map(|rows| match query.first_of_each {
             Some(FirstOfEach { columns, offset, rows: most }) => rows.first_of_each(columns, offset, most),
             None if query.is_repeated => rows.repeated(),
             None => rows,
         });
-        if let Err(crate::Error::Compiler(DivisionByZero | NotConverted(_) | OutOfRange | SeveralRows | SumOverflow)) = &result
+        if let Err(crate::Error::Compiler(DivisionByZero | NoResult(_) | NotConverted(_) | OutOfRange | SeveralRows | SumOverflow)) = &result
             && self.failed.get().is_none()
         {
             // If there's one within this one, that one failed first.

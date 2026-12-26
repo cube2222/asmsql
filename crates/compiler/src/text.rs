@@ -1,25 +1,38 @@
 //! Strings, and functions of them. While a column is read, a kernel calculates a function for many strings at once.
 
+mod capitalize;
 mod case;
+mod find;
 pub mod json;
 mod like;
+mod new;
 mod order;
+mod pad;
 mod parse;
 mod regex;
+mod reverse;
+mod row;
 mod search;
 mod substring;
+mod trim;
 
 use crate::{Bounds, ColumnType, Type, hash, lines::Converter};
 use backend::{B16, BitRange, Builder, Cond, D2, Function, Mask, P, Val, Var, X};
 pub use case::Case;
 pub use json::{JsonFunction, JsonRecord};
+pub use find::Replace;
 pub use like::Pattern;
 pub use order::{CompareFn, End, TextList, TextRange, compare_columns, compare_with};
-pub use parse::{description as cannot_convert, error as unreadable, error_at, error_bytes, parse as parse_text};
+pub use pad::{LONGEST_REPEATED, MOST_PADDED, Pad};
+pub use parse::{description as cannot_convert, error as unreadable, error_at, error_bytes, no_result, parse as parse_text};
 pub use regex::{Regex, WorkSize};
+pub use row::{RowFn, RowFunction};
 pub use substring::Substring;
+pub use trim::Trim;
+use find::{Needle, PartNumber};
 use like::is_continuation;
-use std::{array::from_fn, fmt, ops::Range, sync::Arc};
+use new::NEW_TEXT_SLACK;
+use std::{array::from_fn, fmt, mem::offset_of, ops::Range, sync::Arc};
 
 /// A string the way generated code sees it: its length in 32 bits, and then all of its bytes with zeros after
 /// them, or the first 4 bytes and the address of all of them.
@@ -126,8 +139,22 @@ pub enum TextFunction {
     Prefix(u32),
     /// A part of it, which is a string again.
     Substring(Substring),
+    /// The same without some characters at its ends.
+    Trim(Trim),
+    /// What's between two delimiters, by its number. That's counted from 1, or from the end if it's negative, but isn't 0.
+    Split { delimiter: ConstantText, number: i64 },
+    /// The number of the character where this first comes, counted from 1, or 0 if it's nowhere.
+    Position(ConstantText),
     /// The same string with another case.
     Case(Case),
+    /// Only the first letters of words are in uppercase.
+    Capitalize,
+    Replace(Replace),
+    /// The last character comes first.
+    Reverse,
+    Pad(Pad),
+    /// Several times the same, but at most [`LONGEST_REPEATED`] bytes.
+    Repeat(u32),
     /// Whether it matches a regular expression, or a string that's made from the matches.
     Regex(Arc<Regex>),
     /// The value that it stands for. This gives two numbers, like a string: the second one isn't 0 if it doesn't stand for one. If
@@ -193,12 +220,20 @@ impl TextFunction {
         match self {
             TextFunction::Equals(_) | TextFunction::Within(_) | TextFunction::In(_) | TextFunction::Like(_) => Type::Boolean,
             TextFunction::Hash => Type::Int32,
-            TextFunction::Length | TextFunction::Characters | TextFunction::Prefix(_) => Type::Int64,
-            TextFunction::Substring(_) | TextFunction::Case(_) | TextFunction::JsonRecord(_) | TextFunction::JsonEntry(_) => Type::Text,
+            TextFunction::Length | TextFunction::Characters | TextFunction::Prefix(_) | TextFunction::Position(_) => Type::Int64,
+            TextFunction::Substring(_) | TextFunction::Trim(_) | TextFunction::Split { .. } => Type::Text,
+            TextFunction::JsonRecord(_) | TextFunction::JsonEntry(_) => Type::Text,
+            _ if self.makes_text() => Type::Text,
             TextFunction::Regex(regex) => if regex.is_condition() { Type::Boolean } else { Type::Text },
             TextFunction::Parse { ty, .. } => *ty,
             TextFunction::Json(function) => function.ty(),
+            _ => unreachable!("these make text"),
         }
+    }
+
+    /// Whether it writes new strings, one at a time.
+    fn makes_text(&self) -> bool {
+        matches!(self, TextFunction::Case(_) | TextFunction::Capitalize | TextFunction::Replace(_) | TextFunction::Reverse | TextFunction::Pad(_) | TextFunction::Repeat(_))
     }
 
     /// How the results are stored.
@@ -215,11 +250,10 @@ impl TextFunction {
         match self {
             TextFunction::Like(pattern) if pattern.matches_all() => Bounds::constant(1),
             TextFunction::Equals(_) | TextFunction::Within(_) | TextFunction::In(_) | TextFunction::Like(_) => Type::Boolean.limits(),
-            TextFunction::Length | TextFunction::Characters => Bounds::new(0, i32::MAX as i64),
-            TextFunction::Hash => Type::Int32.limits(),
-            TextFunction::Prefix(64) | TextFunction::Substring(_) | TextFunction::Case(_) | TextFunction::JsonRecord(_) | TextFunction::JsonEntry(_) => Bounds::ANY,
-            TextFunction::Regex(_) | TextFunction::Parse { .. } | TextFunction::Json(_) => self.ty().limits(),
+            TextFunction::Length | TextFunction::Characters | TextFunction::Position(_) => Bounds::new(0, i32::MAX as i64),
+            TextFunction::Prefix(64) => Bounds::ANY,
             TextFunction::Prefix(bits) => Bounds::new(0, i64::MAX >> (63 - bits)),
+            _ => self.ty().limits(),
         }
     }
 
@@ -235,11 +269,12 @@ impl TextFunction {
             TextFunction::Length => text.len() as i64,
             TextFunction::Characters => text.iter().filter(|byte| !is_continuation(**byte)).count() as i64,
             TextFunction::Hash => hash::of_text(text) as i64,
+            TextFunction::Position(needle) => find::simple_position(needle.bytes(), text) as i64,
             TextFunction::Prefix(64) => (u64::from_be_bytes(word(0)) ^ SIGN) as i64,
             TextFunction::Prefix(bits) => (u64::from_be_bytes(word(0)) >> (64 - bits)) as i64,
             TextFunction::Regex(regex) => regex.apply(text),
             TextFunction::Parse { ty, .. } => parse_text(text, *ty).unwrap_or(0),
-            TextFunction::Substring(_) | TextFunction::Case(_) | TextFunction::Json(_) | TextFunction::JsonRecord(_) | TextFunction::JsonEntry(_) => unreachable!("the result is a string"),
+            _ => unreachable!("the result is a string"),
         }
     }
 
@@ -247,7 +282,14 @@ impl TextFunction {
     pub fn apply_text(&self, text: &[u8]) -> Vec<u8> {
         match self {
             TextFunction::Substring(substring) => substring.apply(text).to_vec(),
+            TextFunction::Trim(trim) => trim.apply(text).to_vec(),
+            TextFunction::Split { delimiter, number } => find::simple_split(delimiter.bytes(), text, *number).to_vec(),
             TextFunction::Case(case) => case.apply(text),
+            TextFunction::Capitalize => capitalize::simple(text),
+            TextFunction::Replace(replace) => replace.apply(text),
+            TextFunction::Reverse => reverse::simple(text),
+            TextFunction::Pad(pad) => pad.apply(text),
+            TextFunction::Repeat(count) => pad::simple_repeat(text, *count as i64),
             TextFunction::Regex(regex) => regex.apply_text(text),
             TextFunction::Json(_) => unreachable!("there may be no result"),
             _ => unreachable!("the result is a number"),
@@ -282,13 +324,21 @@ impl TextFunction {
         }
         let mut f = Builder::new();
         let (input, left, out) = (f.parameter::<P>(), f.parameter::<X>(), f.parameter::<P>());
+        let strings = self.makes_text().then(|| {
+            let work = f.parameter::<P>();
+            let strings = f.ldr_p(work, offset_of!(TextWork, strings));
+            f.variable(strings)
+        });
         let done = f.label();
         f.branch_zero(left, done);
         let start = f.place_here();
         let (first, rest) = f.ldp_x(input, 0);
         let (first, rest) = (f.variable(first), f.variable(rest));
         let text = TextVars { first, rest, place: input };
-        if self.ty() == Type::Text {
+        if let Some(strings) = strings {
+            let [first, rest] = self.emit_new(&mut f, text, strings);
+            f.stp_x(first, rest, out, 0);
+        } else if self.ty() == Type::Text {
             let [first, rest] = self.emit_text(&mut f, text);
             f.stp_x(first, rest, out, 0);
         } else {
@@ -319,7 +369,7 @@ impl TextFunction {
 
     /// Whether its kernel gets a [`TextWork`].
     pub fn needs_work(&self) -> bool {
-        matches!(self, TextFunction::Regex(_) | TextFunction::Case(_) | TextFunction::Parse { .. } | TextFunction::Json(_) | TextFunction::JsonRecord(_))
+        self.makes_text() || matches!(self, TextFunction::Regex(_) | TextFunction::Parse { .. } | TextFunction::Json(_) | TextFunction::JsonRecord(_))
     }
 
     /// How much memory that needs for strings with these lengths.
@@ -327,6 +377,12 @@ impl TextFunction {
         match self {
             TextFunction::Regex(regex) => regex.work_size(lens),
             TextFunction::Case(case) => case.work_size(lens),
+            // As for the others.
+            TextFunction::Capitalize => Case::Upper.work_size(lens),
+            TextFunction::Replace(replace) => WorkSize { strings: lens.map(|len| replace.longest(len)).sum::<usize>() + NEW_TEXT_SLACK, ..WorkSize::default() },
+            TextFunction::Reverse => reverse::work_size(lens),
+            TextFunction::Pad(pad) => pad.work_size(lens),
+            TextFunction::Repeat(count) => WorkSize { strings: lens.map(|len| pad::repeated(len, *count as i64)).sum::<usize>() + NEW_TEXT_SLACK, ..WorkSize::default() },
             TextFunction::Parse { explains, .. } => parse::work_size(lens, *explains),
             TextFunction::Json(function) => function.work_size(lens),
             TextFunction::JsonRecord(record) => record.work_size(lens),
@@ -346,9 +402,9 @@ impl TextFunction {
             TextFunction::Length => length(f, first),
             TextFunction::Characters => characters(f, first, rest),
             TextFunction::Hash => hash::emit_text(f, first, rest),
-            TextFunction::Regex(_) | TextFunction::Case(_) | TextFunction::Parse { .. } | TextFunction::Json(_) | TextFunction::JsonRecord(_) => unreachable!("it has a kernel of its own"),
             TextFunction::Prefix(bits) => prefix(f, first, rest, *bits),
-            TextFunction::Substring(_) | TextFunction::JsonEntry(_) => unreachable!("the result is a string"),
+            TextFunction::Position(needle) => find::position(f, &Needle::Constant(needle.clone()), text),
+            _ => unreachable!("the result is a string, or it has a kernel of its own"),
         }
     }
 
@@ -356,12 +412,29 @@ impl TextFunction {
     pub fn emit_text(&self, f: &mut Builder, text: TextVars) -> [Val<X>; 2] {
         match self {
             TextFunction::Substring(substring) => substring.emit(f, text),
+            TextFunction::Trim(trim) => trim.emit(f, text),
+            TextFunction::Split { delimiter, number } => find::split(f, &Needle::Constant(delimiter.clone()), text, PartNumber::Constant(*number)),
             TextFunction::JsonEntry(number) => {
                 let record = address(f, text.rest);
                 let (first, rest) = f.ldp_x(record, number * size_of::<Text>());
                 [first, rest]
             }
             _ => unreachable!("the result is a number"),
+        }
+    }
+
+    /// The same if it's a new string. It goes to `strings`, which moves on.
+    fn emit_new(&self, f: &mut Builder, text: TextVars, strings: Var<P>) -> [Val<X>; 2] {
+        match self {
+            TextFunction::Capitalize => capitalize::emit(f, text, strings),
+            TextFunction::Replace(replace) => replace.emit(f, text, strings),
+            TextFunction::Reverse => reverse::emit(f, text, strings),
+            TextFunction::Pad(pad) => pad.emit(f, text, strings),
+            TextFunction::Repeat(count) => {
+                let count = f.constant(*count as u64);
+                pad::repeat(f, text, count, strings)
+            }
+            _ => unreachable!("it has a kernel of its own"),
         }
     }
 
@@ -375,8 +448,7 @@ impl TextFunction {
                 let (prefix, is_all) = pattern.prefix();
                 (!prefix.is_empty()).then(|| (TextRange::starting_with(&prefix), is_all))
             }
-            TextFunction::Length | TextFunction::Characters | TextFunction::Hash | TextFunction::Prefix(_) | TextFunction::Substring(_) => None,
-            TextFunction::Regex(_) | TextFunction::Case(_) | TextFunction::Parse { .. } | TextFunction::Json(_) | TextFunction::JsonRecord(_) | TextFunction::JsonEntry(_) => None,
+            _ => None,
         }
     }
 
@@ -388,9 +460,14 @@ impl TextFunction {
             TextFunction::In(list) => list.memory().collect(),
             _ => vec![],
         };
+        let constants_of = |text: &ConstantText| vec![text.memory()];
         let of_kernel = match self {
             TextFunction::Regex(regex) => regex.memory(),
             TextFunction::Case(case) => case.memory(),
+            TextFunction::Capitalize => capitalize::memory(),
+            TextFunction::Position(text) | TextFunction::Split { delimiter: text, .. } => constants_of(text),
+            TextFunction::Replace(replace) => replace.memory().to_vec(),
+            TextFunction::Pad(pad) => pad.memory(),
             TextFunction::Parse { .. } => Converter::memory(),
             TextFunction::Json(function) => function.memory(),
             TextFunction::JsonRecord(record) => record.memory(),
@@ -585,43 +662,36 @@ fn equals(f: &mut Builder, first: Var<X>, rest: Var<X>, text: &Arc<[u8]>) -> Val
     f.compare_x(different, Cond::Eq, zero)
 }
 
-/// Counts the first bytes of all characters, 16 bytes at a time.
+/// Counts the first bytes of all characters.
 fn characters(f: &mut Builder, first: Var<X>, rest: Var<X>) -> Val<X> {
-    // As signed numbers, all others are up to this one.
-    let last_other = f.constant::<B16>([0xbf; 16]);
-    let count = |f: &mut Builder, bytes: Val<B16>, matters: Option<Val<B16>>| {
-        let mut firsts = f.cmgt_16b(bytes, last_other);
-        if let Some(matters) = matters {
-            firsts = f.and(firsts, matters);
-        }
-        let firsts = f.ushr_16b(firsts, 7);
-        let sum = f.uaddlv_16b(firsts);
-        f.fmov_x_d(sum)
-    };
     // If it's short, the string is in there after its length, and has zeros after it.
     let len = length(f, first);
     let len = f.variable(len);
     let bytes = f.fmov_d_x(first);
     let bytes = f.ins_high(bytes.cast(), rest);
-    let all = count(f, bytes.cast(), None);
+    let all = count_firsts(f, bytes.cast(), None);
     let unused = f.constant::<X>(16);
     let unused = f.sub_x(unused, len);
     let all = f.sub_x(all, unused);
     let all = f.variable(all);
     let done = f.label();
     f.branch_x_imm(len, Cond::BelowEq, SHORT_TEXT, done);
-
     let start = address(f, rest);
-    let start = f.variable(start);
-    let zero = f.mov_x_imm(0);
-    f.set(all, zero);
-    let left = f.get(len);
-    let left = f.variable(left);
+    let count = characters_at(f, start, len.fixed());
+    f.set(all, count);
+    f.place(done);
+    f.get(all)
+}
+
+/// The same for this many bytes at an address, 16 of them at a time. This starts new blocks.
+fn characters_at(f: &mut Builder, start: Val<P>, len: Val<X>) -> Val<X> {
+    let (start, zero, left) = (f.variable(start), f.mov_x_imm(0), f.variable(len));
+    let all = f.variable(zero);
     let (next, end) = (f.label(), f.label());
     f.place(next);
     f.branch_x_imm(left, Cond::Below, 16, end);
     let bytes = f.ldr_q(start, 0);
-    let more = count(f, bytes.cast(), None);
+    let more = count_firsts(f, bytes.cast(), None);
     let more = f.add_x(all, more);
     f.set(all, more);
     let after = f.add_p_imm(start, 16);
@@ -634,11 +704,21 @@ fn characters(f: &mut Builder, first: Var<X>, rest: Var<X>) -> Val<X> {
     let left = f.dup_16b(left);
     let numbers = f.constant::<B16>(from_fn(|i| i as u8));
     let matters = f.cmgt_16b(left, numbers);
-    let more = count(f, bytes.cast(), Some(matters));
-    let more = f.add_x(all, more);
-    f.set(all, more);
-    f.place(done);
-    f.get(all)
+    let more = count_firsts(f, bytes.cast(), Some(matters));
+    f.add_x(all, more)
+}
+
+/// How many of the bytes are the first ones of a character.
+fn count_firsts(f: &mut Builder, bytes: Val<B16>, matters: Option<Val<B16>>) -> Val<X> {
+    // As signed numbers, all others are up to this one.
+    let last_other = f.constant::<B16>([0xbf; 16]);
+    let mut firsts = f.cmgt_16b(bytes, last_other);
+    if let Some(matters) = matters {
+        firsts = f.and(firsts, matters);
+    }
+    let firsts = f.ushr_16b(firsts, 7);
+    let sum = f.uaddlv_16b(firsts);
+    f.fmov_x_d(sum)
 }
 
 fn prefix(f: &mut Builder, first: Var<X>, rest: Var<X>, bits: u32) -> Val<X> {
@@ -672,7 +752,15 @@ impl fmt::Debug for TextFunction {
             TextFunction::Hash => write!(f, "Hash"),
             TextFunction::Prefix(bits) => write!(f, "Prefix({bits})"),
             TextFunction::Substring(substring) => write!(f, "{substring:?}"),
+            TextFunction::Trim(trim) => write!(f, "{trim:?}"),
+            TextFunction::Split { delimiter, number } => write!(f, "Split({delimiter:?}, {number})"),
+            TextFunction::Position(needle) => write!(f, "Position({needle:?})"),
             TextFunction::Case(case) => write!(f, "{case:?}"),
+            TextFunction::Capitalize => write!(f, "Capitalize"),
+            TextFunction::Replace(replace) => write!(f, "{replace:?}"),
+            TextFunction::Reverse => write!(f, "Reverse"),
+            TextFunction::Pad(pad) => write!(f, "{pad:?}"),
+            TextFunction::Repeat(count) => write!(f, "Repeat({count})"),
             TextFunction::Parse { ty, .. } => write!(f, "Parse({ty})"),
             TextFunction::Json(function) => write!(f, "{function:?}"),
             TextFunction::JsonRecord(record) => write!(f, "{:?}", record.functions),

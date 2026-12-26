@@ -78,7 +78,7 @@ fn check(status: u64) -> Result<()> {
         SUM_OVERFLOW => Err(Error::SumOverflow.into()),
         OUT_OF_RANGE => Err(Error::OutOfRange.into()),
         DIVISION_BY_ZERO => Err(Error::DivisionByZero.into()),
-        error => Err(Error::NotConverted(unsafe { error_at(error) }).into()),
+        error => Err(unsafe { error_at(error) }.into()),
     }
 }
 

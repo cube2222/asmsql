@@ -3,9 +3,9 @@
 
 use super::{dates::Interval, json, unsupported};
 use crate::{
-    Arithmetic, Bounds, Column, Comparison, Error, Expr, ExprKind, FloatFunction, JsonFunction, Pattern, Result, TextFunction, TextList, Type,
+    Arithmetic, Bounds, Column, Comparison, Error, Expr, ExprKind, FloatFunction, JsonFunction, Pad, Pattern, Result, RowFunction, Substring, TextFunction, TextList, Type,
     calendar::{DAY, DateFunction, HOUR, MINUTE, SECOND}, converted as closest, float_order, floats::MOST_DIGITS,
-    from_float_order, json_values::Form, parse_text, plan::power_of_ten, text::cannot_convert,
+    from_float_order, json_values::Form, parse_text, plan::power_of_ten, text::{LONGEST_REPEATED, MOST_PADDED, cannot_convert, no_result},
 };
 use std::{cmp::Ordering, sync::Arc};
 
@@ -327,23 +327,23 @@ pub fn concat(parts: Vec<Expr>) -> Result<Expr> {
     }
 }
 
-/// Text is put together before anything knows where it's needed. So if a calculation in it can fail, this makes sure that it only does so
-/// where the condition is true. Elsewhere, the text is null.
+/// Some values are [made](Expr::is_made) before anything knows where they are needed. So if a calculation in one can fail, this makes sure that it
+/// only does so where the condition is true. Elsewhere, the value is null.
 fn needed_where(expr: Expr, condition: &Expr) -> Expr {
-    if !expr.has_concat() || !expr.is_fallible() {
+    if !expr.has_made() || !expr.is_fallible() {
         return expr;
     }
     match expr.kind {
-        ExprKind::Concat(parts) => Expr::concat(parts.into_iter().map(|part| null_unless(part, condition)).collect()),
+        ExprKind::Concat(_) | ExprKind::OfRow { .. } => expr.map_parts(|part| null_unless(part.clone(), condition)),
         _ => expr.map_parts(|part| needed_where(part.clone(), condition)),
     }
 }
 
-/// The same for something that a text is made from. Text in it is put together on its own.
+/// The same for something that it's made from, which can have other such values in it.
 fn null_unless(part: Expr, condition: &Expr) -> Expr {
     match part.is_fallible() {
         false => part,
-        true if part.has_concat() => part.map_parts(|part| null_unless(part.clone(), condition)),
+        true if part.has_made() => part.map_parts(|part| null_unless(part.clone(), condition)),
         true => {
             let null = Expr::null(part.ty);
             Expr::case(condition.clone(), part, null)
@@ -810,6 +810,190 @@ pub fn float(number: f64, ty: Type) -> Expr {
     let bits = if ty == Type::Float32 { (number as f32).to_bits() as i32 as i64 } else { number.to_bits() as i64 };
     Expr::constant(bits, ty)
 }
+
+// ---- Functions of text ----
+
+fn long(number: i64) -> Expr {
+    Expr::constant(number, Type::Int64)
+}
+
+fn characters(text: Expr) -> Expr {
+    Expr::of_text(TextFunction::Characters, text)
+}
+
+/// One of two whole numbers.
+fn either(condition: Expr, then: Expr, otherwise: Expr) -> Expr {
+    match constant(&condition) {
+        Some(1) => then,
+        Some(_) => otherwise,
+        None => Expr::case(condition, then, otherwise),
+    }
+}
+
+/// Whether a whole number is negative.
+fn is_negative(number: &Expr) -> Expr {
+    match constant(number) {
+        Some(number) => Expr::constant((number < 0) as i64, Type::Boolean),
+        None => Expr::compare(Comparison::Lt, number.clone(), long(0)),
+    }
+}
+
+/// The value, unless there's none because the condition is true. As for a cast, a constant without a result is an error right away. Where the value is null
+/// anyway, there's no error.
+fn unless(mut condition: Expr, error: &str, value: Expr) -> Result<Expr> {
+    if !value.strict_columns().is_subset(&condition.strict_columns()) {
+        condition = condition.and(value.clone().is_present());
+    }
+    let is_known = condition.find(|part| matches!(part.kind, ExprKind::Column(_) | ExprKind::Unknown)).is_empty();
+    if is_known {
+        let has_none = constant(&condition.simplified(&|_| unreachable!("there are no columns"))) == Some(1);
+        return if has_none { Err(Error::NoResult(error.into())) } else { Ok(value) };
+    }
+    let error = Expr::text(&no_result(error)).rest();
+    let error = Expr::case(condition, error, long(0));
+    Ok(Expr { ty: value.ty, kind: ExprKind::Parsed { value: Box::new(value), error: Box::new(error) } })
+}
+
+/// `substring`. As in DuckDB, a negative start counts from the end.
+pub fn substring(text: Expr, start: Expr, len: Option<Expr>) -> Result<Expr> {
+    if constant(&start) == Some(1) && len.is_none() {
+        return Ok(text);
+    }
+    let numbers = [Some(&start), len.as_ref()].map(|number| number.map(constant));
+    if let [Some(Some(start)), len @ (None | Some(Some(0..)))] = numbers {
+        let len = len.flatten().map(|len| len as u64);
+        return Ok(Expr::of_text(TextFunction::Substring(Substring::new(start, len)), text));
+    }
+    // What comes before the start isn't there, but counts.
+    let from = either(is_negative(&start), calculation(Arithmetic::Add, characters(text.clone()), start.clone(), Type::Int64), calculation(Arithmetic::Subtract, start, long(1), Type::Int64));
+    let Some(len) = len else { return Ok(Expr::of_row(RowFunction::Substring, vec![text, from, long(RowFunction::NO_END)])) };
+    let to = calculation(Arithmetic::Add, from.clone(), len.clone(), Type::Int64);
+    let result = Expr::of_row(RowFunction::Substring, vec![text, from, to]);
+    unless(is_negative(&len), "the length of a substring is negative", result)
+}
+
+/// The first characters, or all but the last ones if the number is negative.
+pub fn left(text: Expr, count: Expr) -> Result<Expr> {
+    if let Some(count) = constant(&count) {
+        return Ok(Expr::of_text(TextFunction::Substring(Substring::left(count)), text));
+    }
+    let to = either(is_negative(&count), calculation(Arithmetic::Add, characters(text.clone()), count.clone(), Type::Int64), count);
+    Ok(Expr::of_row(RowFunction::Substring, vec![text, long(0), to]))
+}
+
+/// The last ones, or all but the first ones.
+pub fn right(text: Expr, count: Expr) -> Result<Expr> {
+    if let Some(count) = constant(&count) {
+        return Ok(Expr::of_text(TextFunction::Substring(Substring::right(count)), text));
+    }
+    let from = either(is_negative(&count), calculation(Arithmetic::Subtract, long(0), count.clone(), Type::Int64), calculation(Arithmetic::Subtract, characters(text.clone()), count, Type::Int64));
+    Ok(Expr::of_row(RowFunction::Substring, vec![text, from, long(RowFunction::NO_END)]))
+}
+
+/// `repeat`. Fails if the result has more than 1 GB, as in PostgreSQL.
+pub fn repeated(text: Expr, count: Expr) -> Result<Expr> {
+    let most = long(LONGEST_REPEATED as i64);
+    let is_too_long = |count: Expr| Expr::compare(Comparison::Gt, count, most.clone());
+    let size = Expr::of_text(TextFunction::Length, text.clone());
+    let is_too_long = match constant(&size) {
+        Some(size @ 1..) => Expr::compare(Comparison::Gt, count.clone(), long(LONGEST_REPEATED as i64 / size)),
+        // Only if the number is small enough, the product certainly fits.
+        _ => is_too_long(count.clone()).or(is_too_long(calculation(Arithmetic::Multiply, count.clone(), size, Type::Int64))),
+    };
+    unless(is_too_long, "`repeat` would make a text of more than 1 GB", Expr::of_row(RowFunction::Repeat, vec![text, count]))
+}
+
+/// `lpad`, or `rpad`: this many characters. What's missing is filled with another text, and what's too much is cut off at the end.
+pub fn padded(text: Expr, len: Expr, fill: Expr, at_start: bool) -> Result<Expr> {
+    if let (Some(len), ExprKind::Text(fill)) = (constant(&len), &fill.kind)
+        && let Some(len) = usize::try_from(len.max(0)).ok().filter(|len| *len <= MOST_PADDED)
+    {
+        return Ok(Expr::of_text(TextFunction::Pad(Pad::new(len, &String::from_utf8_lossy(fill.bytes()), at_start)), text));
+    }
+    let missing = calculation(Arithmetic::Subtract, len.clone(), characters(text.clone()), Type::Int64);
+    let filled = Expr::of_row(RowFunction::Substring, vec![repeated(fill, len.clone())?, long(0), missing]);
+    let text = Expr::of_row(RowFunction::Substring, vec![text, long(0), len]);
+    concat(if at_start { vec![filled, text] } else { vec![text, filled] })
+}
+
+/// `split_part`: a part of a text, by its number, which counts from the end if it's negative.
+pub fn split_part([text, delimiter]: [Expr; 2], number: Expr) -> Result<Expr> {
+    let is_zero = Expr::compare(Comparison::Eq, number.clone(), long(0));
+    unless(is_zero, "the parts of `split_part` are counted from 1, so there's none with the number 0", Expr::of_row(RowFunction::Split, vec![text, delimiter, number]))
+}
+
+/// `concat_ws`: the text of all values that aren't null, with a separator between them.
+pub fn concat_with(separator: Expr, values: Vec<Expr>) -> Result<Expr> {
+    if is_null(&separator) {
+        return Ok(separator);
+    }
+    let empty = || Expr::text(b"");
+    // Every value gets a separator before it, and then the first one is left out.
+    let mut parts = vec![];
+    for value in values {
+        let is_there = value.clone().is_null().negated();
+        parts.push(Expr::case(is_there, separator.clone(), empty()));
+        parts.push(first_present(vec![cast(value, Type::Text)?, empty()]));
+    }
+    substring(concat(parts)?, calculation(Arithmetic::Add, characters(separator), long(1), Type::Int64), None)
+}
+
+// ---- Math ----
+
+/// -1, 0 or 1. It's 0 for NaN, as in PostgreSQL and DuckDB.
+pub fn sign(value: Expr) -> Result<Expr> {
+    if is_null(&value) {
+        return Ok(value);
+    }
+    let ty = value.ty;
+    let is_negative = against(Comparison::Lt, value.clone(), 0, 0)?;
+    let mut is_positive = against(Comparison::Gt, value.clone(), 0, 0)?;
+    if ty.is_float() {
+        // NaN is larger than everything else.
+        is_positive = is_positive.and(Expr::compare(Comparison::Le, value.float_order(), float(f64::INFINITY, ty).float_order()));
+    }
+    arithmetic(Arithmetic::Subtract, cast(is_positive, Type::Int32)?, cast(is_negative, Type::Int32)?)
+}
+
+/// A number as a float with 64 bits, for functions that only exist for these.
+fn real(value: Expr) -> Result<Expr> {
+    if is_number(value.ty) || value.ty.is_float() || is_null(&value) { cast(value, Type::Float64) } else { unsupported(format!("math with {}", value.ty)) }
+}
+
+/// A function of real numbers. It's an error if the result isn't one, which is the case for the root and the logarithm of negative numbers.
+pub fn of_real(function: FloatFunction, value: Expr) -> Result<Expr> {
+    let value = real(value)?;
+    if is_null(&value) {
+        return Ok(value);
+    }
+    let error = match function {
+        FloatFunction::SquareRoot => "a negative number has no square root",
+        FloatFunction::Logarithm | FloatFunction::Logarithm10 => "a negative number has no logarithm",
+        _ => return Ok(of_float(function, value)),
+    };
+    let is_negative = against(Comparison::Lt, value.clone(), 0, 0)?;
+    unless(is_negative, error, of_float(function, value))
+}
+
+/// `power`. A negative number only has a real one if the exponent is a whole number.
+pub fn power(base: Expr, exponent: Expr) -> Result<Expr> {
+    let [base, exponent] = [real(base)?, real(exponent)?];
+    let known = constant(&exponent).map(|bits| f64::from_bits(bits as u64));
+    if known == Some(2.0) {
+        // That's exact up to the last digit, and much faster.
+        return Ok(float_calculation(Arithmetic::Multiply, base.clone(), base));
+    }
+    let result = float_calculation(Arithmetic::Power, base.clone(), exponent.clone());
+    if is_null(&result) || known.is_some_and(|exponent| exponent.fract() == 0.0) {
+        return Ok(result);
+    }
+    let is_negative = against(Comparison::Lt, base, 0, 0)?;
+    let is_whole = compare(Comparison::Eq, of_float(FloatFunction::Floor, exponent.clone()), exponent)?;
+    let has_no_power = is_negative.and(is_whole.negated());
+    unless(has_no_power, "a negative number to a power that isn't a whole number has no real result", result)
+}
+
+// ---- Types that fit together ----
 
 /// The type of a value that can come from several places with these types. As in DuckDB.
 fn common(left: Type, right: Type) -> Result<Type> {

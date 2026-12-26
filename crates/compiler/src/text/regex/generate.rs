@@ -1630,7 +1630,7 @@ fn look_up_halves(f: &mut Builder, bytes: Val<B16>, [of_low, of_high]: [[u8; 16]
 
 /// All bits of a byte are set if it's one of these. If any that isn't ASCII is wanted, all of them can count, unless [`rows`] can
 /// tell them apart.
-fn members(f: &mut Builder, bytes: Val<B16>, wanted: &Bytes) -> Val<B16> {
+pub fn members(f: &mut Builder, bytes: Val<B16>, wanted: &Bytes) -> Val<B16> {
     if wanted[..0x80] == [true; 0x80] && wanted[0x80..0xc0] == [false; 0x40] && wanted[0xc0..] == [true; 0x40] {
         // As signed numbers, all others are up to this one.
         let last_other = f.constant::<B16>([0xbf; 16]);

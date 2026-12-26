@@ -167,12 +167,13 @@ fn compare(rows: usize, per_column: usize, pieces: &[usize]) {
         for (format, files) in [(LineFormat::Json, json), csv] {
             let mut engine = engine_with(*piece, filtering[(i + tables.len()) % 4]);
             let table = open(&engine, format, &files, i % 2 == 0).unwrap();
-            let found: Vec<_> = table.schema().columns.into_iter().map(|column| (column.name, column.ty)).collect();
+            let schema = table.schema();
+            let found: Vec<_> = schema.names.into_iter().zip(&schema.facts.columns).map(|(name, column)| (name, column.ty)).collect();
             for column in &columns {
                 let ty = if column.ty == Type::Int32 { Type::Int64 } else { column.ty };
                 assert!(found.contains(&(column.name.clone(), ty)), "{} should be {ty} in {format:?}: {found:?}", column.name);
             }
-            assert!(table.schema().most_rows >= rows);
+            assert!(schema.facts.most_rows >= rows);
             engine.add("t", table);
             tables.push((format!("{format:?} in pieces of {piece} bytes, {} files", files.len()), engine));
         }
@@ -421,10 +422,10 @@ fn wrong_estimates() {
             let engine = |sample: usize| {
                 let mut engine = Engine::new(Options { threads: 3, lines: LineOptions { sample, piece: 100_000, ..Default::default() }, ..Default::default() });
                 let table = open(&engine, format, &[&file], false).unwrap();
-                let schema = table.schema();
-                assert!(schema.most_rows >= ROWS && schema.estimated_rows <= schema.most_rows);
+                let facts = table.schema().facts;
+                assert!(facts.most_rows >= ROWS && facts.estimated_rows.0 <= facts.most_rows);
                 engine.add("t", table);
-                (engine, schema.estimated_rows)
+                (engine, facts.estimated_rows.0)
             };
             let (wrong, estimate) = engine(400);
             assert!(if first == 0 { estimate > 4 * ROWS } else { estimate < ROWS / 5 }, "{estimate}");

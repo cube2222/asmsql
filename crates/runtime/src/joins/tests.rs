@@ -4,8 +4,8 @@
 #[path = "../../tests/queries/orders.rs"]
 mod orders;
 
-use crate::{Cancel, Engine, Error, JoinOptions, JoinRule, MemoryColumn, MemoryTable, Options, Table, Type, Value, limit::QueryMemory, program::run_plan};
-use compiler::{Comparison, Expr, JoinInput, JoinKind, JoinTree, Plan};
+use crate::{Cancel, Engine, Error, JoinOptions, JoinRule, MemoryColumn, MemoryTable, Options, Table, Type, Value, limit::QueryMemory, program::Execution};
+use compiler::{Comparison, Expr, JoinInput, JoinKind, JoinTree, Known, Plan, Program, Query};
 use std::sync::Arc;
 
 /// A key, another value, and the number of the row.
@@ -65,10 +65,15 @@ fn rules(seed: u64) -> Vec<JoinRule> {
 /// The rows of a plan in all kinds of orders, which have to be the same.
 fn run(plan: &Plan, tables: &[&[Row]], seed: u64) -> Result<Vec<Vec<Option<i64>>>, String> {
     let tables: Vec<Arc<Table>> = tables.iter().map(|rows| Arc::new(table(rows))).collect();
+    let Plan::Project { columns, .. } = plan else { panic!("it ends with the columns") };
+    let count = columns.len();
     let results = rules(seed).into_iter().enumerate().map(|(i, rule)| {
         let joins = JoinOptions { rule, always_sorts: i % 2 == 1, ..Default::default() };
         let engine = Engine::new(Options { threads: 3, joins, ..Default::default() });
-        let rows = run_plan(&engine, plan, &tables, &QueryMemory::new(1 << 30), &Cancel::new()).map_err(|error| error.to_string())?;
+        let query = Query::new(plan.clone(), vec![String::new(); count]);
+        let front_end = |_: &Known| Ok(Program { queries: vec![query.clone()], root: 0, first: vec![] });
+        let memory = QueryMemory::new(1 << 30);
+        let (rows, _) = Execution::new(&engine, &tables, &memory).run_program(&front_end, &Cancel::new()).map_err(|error| error.to_string())?;
         let value = |value: Option<Value>| value.map(|value| match value {
             Value::Integer(number) => number,
             Value::Boolean(value) => value as i64,
@@ -85,7 +90,12 @@ fn run(plan: &Plan, tables: &[&[Row]], seed: u64) -> Result<Vec<Vec<Option<i64>>
 
 /// `SELECT a.v FROM a ...` with other kinds of joins. The tables are `a`, `b` and `c`.
 fn plan(joins: &str, tables: &[&[Row]], change: impl FnOnce(Vec<JoinInput>, JoinTree) -> (Vec<JoinInput>, JoinTree, Vec<Expr>)) -> Plan {
-    let schema = |name: &str| Ok::<_, compiler::Error>(table(tables[(name.as_bytes()[0] - b'a') as usize]).schema());
+    // Without any rows, there might be no join.
+    let schema = |name: &str| {
+        let mut schema = table(tables[(name.as_bytes()[0] - b'a') as usize]).schema();
+        schema.facts.most_rows = schema.facts.most_rows.max(1);
+        Ok::<_, compiler::Error>(schema)
+    };
     let mut query = compiler::parse(&format!("SELECT a.v FROM a {joins}"), schema).unwrap();
     let Plan::Join { inputs, tree } = query.plan.source_mut() else { panic!("it has a join") };
     let (new_inputs, new_tree, more) = change(inputs.clone(), tree.clone());

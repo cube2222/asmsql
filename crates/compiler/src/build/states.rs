@@ -1,7 +1,7 @@
 //! What is kept for each group while going through its rows.
 
-use super::{Query, facts::Facts};
-use crate::{Aggregate, Arithmetic, Bounds, ConstantText, Error, Exact, Expr, ExprKind, Field, FieldType, Layout, Merge, Result, Type};
+use super::Query;
+use crate::{Aggregate, Arithmetic, Bounds, ConstantText, Error, Exact, Expr, ExprKind, Facts, Field, FieldType, Layout, Merge, Result, Type};
 use std::{collections::BTreeSet, ops::Range};
 
 /// Something that is kept for each group. Most of these are a single number.

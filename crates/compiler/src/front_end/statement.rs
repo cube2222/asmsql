@@ -1,7 +1,7 @@
 //! Parses SQL, and finds out what's in there before anything is known about the tables.
 
 use super::{Clauses, outside, subqueries::{Carried, Context, id}, unsupported, walk::{walk, walk_mut}, windows};
-use crate::{Error, Known, Program, Query, Result, Schema, SubqueryId};
+use crate::{Known, Program, Result, Schema, SubqueryId};
 use sqlparser::{
     ast::{self, LimitClause, ObjectNamePart, SetExpr, SetOperator, SetQuantifier, Visitor, VisitorMut},
     dialect::{Dialect, DuckDbDialect, Precedence},
@@ -47,20 +47,9 @@ impl Statement {
             }
             let root = context.add(root?);
             let (queries, first) = context.into_queries();
-            return Ok(Program::new(queries, root, first));
+            return Ok(Program { queries, root, first });
         }
     }
-}
-
-/// For a statement that is a single query, also after merging its subqueries. `schema_of` looks up a table by name. It's called once
-/// for each of them.
-pub fn parse<E: From<Error>>(sql: &str, schema_of: impl FnMut(&str) -> std::result::Result<Schema, E>) -> std::result::Result<Query, E> {
-    let statement = Statement::new(sql)?;
-    let schemas = statement.tables.iter().map(|name| &name[..]).map(schema_of).collect::<std::result::Result<Vec<Schema>, E>>()?;
-    let mut program = statement.program(&schemas, &Known::default())?;
-    let query = program.queries.swap_remove(program.root);
-    let is_only = program.first.is_empty() && query.plan.tables().iter().all(|(origin, _)| origin.queries().is_empty());
-    if is_only { Ok(query) } else { Ok(unsupported("subqueries that have to run on their own")?) }
 }
 
 /// SQL as in DuckDB, with a few exceptions. Everything else that a query could need is the same as in [`DuckDbDialect`].

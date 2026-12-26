@@ -4,7 +4,7 @@
 //! lookups. If there can be several matches, it's too early for that, and they have to wait until these are copied at the end.
 
 use super::{Table, steps::Steps};
-use crate::{Comparison, Expr, ExprKind, Finished, Input, JoinedColumn, JoinedValue, Joins, Pipeline, PipelineColumn, Schema, Stage, Step, Type, joins::find};
+use crate::{Comparison, Expr, ExprKind, Facts, Finished, Input, JoinedColumn, JoinedValue, Joins, Pipeline, PipelineColumn, Stage, Step, Type, optimizer::joins::find};
 use std::collections::BTreeSet;
 
 impl Joins {
@@ -93,7 +93,7 @@ impl Joins {
     /// The columns that something needs after the stage: the rest of the query, a condition, comparing a key, or another join.
     pub(super) fn needed_later(&self, stage: &Stage, finished: &[Finished]) -> BTreeSet<usize> {
         let first = self.tables[stage.table].first;
-        let own = first..first + self.tables[stage.table].schema.columns.len();
+        let own = first..first + self.tables[stage.table].facts.columns.len();
         let mut needed = self.needed.clone();
         let is_first = self.tables[stage.table].side.is_none();
         for condition in self.others.iter().filter(|condition| is_first && !self.is_checked(condition, stage, finished)) {
@@ -126,10 +126,10 @@ impl Joins {
         self.children(stage, finished).into_iter().flat_map(|table| self.below(&find(table, finished).stage, finished)).chain([stage.table]).collect()
     }
 
-    /// Adds the filters for what a stage can check. Everything else that needs columns or lookups has to be there already. `schema` has
+    /// Adds the filters for what a stage can check. Everything else that needs columns or lookups has to be there already. `facts` has
     /// the columns of all tables, with what's known about them in rows that have a match in all lookups.
-    pub(super) fn add_checks(&self, table: &mut Table, stage: &Stage, finished: &[Finished], schema: &Schema) {
-        let known = |number: usize| schema.columns[number].bounds();
+    pub(super) fn add_checks(&self, table: &mut Table, stage: &Stage, finished: &[Finished], facts: &Facts) {
+        let known = |number: usize| facts.of(number);
         let conditions: Vec<Expr> = self.checks(stage, finished).iter().map(|condition| condition.simplified(&known)).collect();
         let is_own = |expr: &Expr| self.owner(first_column(expr)) == stage.table;
         let within = |expr: &Expr| expr.map_columns(&|column| column - self.tables[stage.table].first);
@@ -185,7 +185,7 @@ impl Joins {
         let parent = finished.iter().rfind(|finished| finished.matches.contains(&other)).expect("something looks it up");
         if parent.stage.table == stage.table {
             let number = parent.matches.iter().position(|table| *table == other).expect("it's one of these");
-            return table.column(&Expr::column(self.tables[stage.table].schema.columns.len() + number, Type::Int32));
+            return table.column(&Expr::column(self.tables[stage.table].facts.columns.len() + number, Type::Int32));
         }
         let rows = self.stored_rows(table, stage, finished, parent.stage.table);
         let value = JoinedValue::Match { rows, table: parent.stage.table, other };

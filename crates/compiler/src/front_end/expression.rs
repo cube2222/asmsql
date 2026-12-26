@@ -9,6 +9,7 @@ use sqlparser::ast::{
     self, BinaryOperator, CastKind, CeilFloorKind, DataType, DateTimeField, ExactNumberInfo, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, InTarget, TimezoneInfo, TrimWhereField,
     UnaryOperator,
 };
+use std::collections::HashMap;
 
 /// What expressions in some part of a query are made of.
 pub trait Scope<'a> {
@@ -30,6 +31,8 @@ pub struct GroupScope<'a> {
     pub table: TableScope<'a>,
     pub keys: Keys,
     pub aggregates: Vec<Aggregate>,
+    /// Their numbers.
+    pub known: HashMap<Aggregate, usize>,
     /// The groups, once all of their aggregates are known.
     pub level: Option<&'a Level>,
 }
@@ -38,9 +41,8 @@ impl GroupScope<'_> {
     /// The column of an aggregate, which can be there already.
     fn aggregate(&mut self, aggregate: Aggregate) -> Expr {
         let ty = aggregate.ty();
-        let known = self.aggregates.iter().position(|other| *other == aggregate);
-        let number = known.unwrap_or_else(|| {
-            self.aggregates.push(aggregate);
+        let number = *self.known.entry(aggregate).or_insert_with_key(|aggregate| {
+            self.aggregates.push(aggregate.clone());
             self.aggregates.len() - 1
         });
         Expr::column(self.keys.types().len() + number, ty)

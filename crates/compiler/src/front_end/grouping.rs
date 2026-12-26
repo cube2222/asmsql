@@ -18,7 +18,7 @@ use super::{
     types, unsupported,
 };
 use crate::{
-    Aggregate, Arithmetic, Error, Expr, JoinInput, JoinKind, JoinTree, KeySet, Origin, Plan, Query, Result, Schema, Type,
+    Aggregate, Arithmetic, Error, Expr, Facts, JoinInput, JoinKind, JoinTree, KeySet, Origin, Plan, Query, Result, Schema, Side, Type,
     plan::{missing_keys, type_of_missing_keys},
 };
 use sqlparser::ast;
@@ -269,9 +269,9 @@ impl Keys {
         let types: Vec<Type> = self.types().into_iter().chain(aggregates.iter().map(|aggregate| aggregate.ty())).collect();
         let others = (!others.is_empty()).then(|| Query::of_all(groups(rows.clone(), others), &types));
         let totals = totals.iter().map(|set| self.total_for_each(set, rows.clone(), aggregates, values, context));
-        let queries = others.into_iter().chain(totals).map(|query| context.add(query)).collect();
-        let columns = types.iter().enumerate().map(|(number, ty)| (number.to_string(), *ty));
-        Plan::Scan { origin: Origin::Union { queries, compared: None }, schema: Schema::unknown(columns) }
+        let facts = Facts::unknown(types.iter().copied());
+        let sides = others.into_iter().chain(totals).map(|query| Side::whole(Origin::Query(context.add(query)), facts.clone())).collect();
+        Plan::Scan { origin: Origin::Union { sides, compared: None }, facts }
     }
 
     /// The groups of a set that has no keys but the values that a subquery carries. Each of the values has a group then, also if there are no
@@ -285,7 +285,7 @@ impl Keys {
         let types: Vec<Type> = keys.iter().map(|key| key.ty).chain(aggregates.iter().map(|aggregate| aggregate.ty())).collect();
         let groups = Plan::Aggregate { input: Box::new(rows), keys, sets: vec![], aggregates: aggregates.to_vec() };
         let groups = context.add(Query::of_all(groups, &types));
-        let input = |query: usize, schema: Schema| JoinInput::Table { origin: Origin::Query(query), schema, keeps_order: false };
+        let input = |query: usize, schema: Schema| JoinInput::Table { origin: Origin::Query(query), facts: schema.facts, keeps_order: false };
         let inputs = vec![input(values.query, values.schema()), input(groups, context.schema_of(groups))];
         let count = set.len();
         let same = |(number, ty): (usize, &Type)| types::same_or_null(Expr::column(number, *ty), Expr::column(count + number, *ty));

@@ -15,7 +15,6 @@
 
 use super::{
     Query,
-    facts::Facts,
     filter::ranges,
     groups::{Source, states_of_row},
     order::Packing,
@@ -24,7 +23,7 @@ use super::{
     steps::Steps,
 };
 use crate::{
-    AddedUp, Aggregate, Arithmetic, Bounds, Comparison, Excluded, Expr, ExprKind, Frame, FrameEnd, FrameLimit, FrameUnits, Input, KeyEnd, Merge, Pipeline, Searched, Slid, Step, Ties, Type, Value, WindowFunction,
+    AddedUp, Aggregate, Arithmetic, Bounds, Comparison, Excluded, Expr, ExprKind, Facts, Frame, FrameEnd, FrameLimit, FrameUnits, Input, KeyEnd, Merge, Pipeline, Searched, Slid, Step, Ties, Type, Value, WindowFunction,
     WindowPlace, WindowValue, Windows, plan::either_bounds, windows::group_size,
 };
 use std::collections::HashMap;
@@ -706,7 +705,7 @@ fn limited(steps: &mut Steps, number: Value, least: i64, most: i64) -> Value {
 
 /// See [`NumberedRows::of_row`].
 fn of_row(steps: &mut Steps, packing: &Packing, facts: &Facts, words: &mut HashMap<(Option<Value>, usize), Value>, row: Option<Value>, expr: &Expr) -> Value {
-    let known = |number: usize| facts.bounds[number];
+    let known = |number: usize| facts.of(number);
     let expr = expr.simplified(&known);
     let mut load = |steps: &mut Steps, field: usize| *words.entry((row, field)).or_insert_with(|| steps.add(|out| match row {
         Some(row) => Step::FieldOf { out, row, field },

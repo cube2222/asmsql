@@ -10,7 +10,7 @@ mod text;
 pub mod thrift;
 
 use crate::{
-    Column, Error, Result, Schema, Type,
+    Bounds, Column, Error, Facts, Result, Schema, Type,
     batch::{Columns, TextKernels, stored_columns},
     bound::{Bound, Start, TextBound},
     extremes::Extremes,
@@ -164,7 +164,16 @@ impl ParquetTable {
         self.files.iter().any(|file| file.storage.is_remote())
     }
 
+    pub(crate) fn is_repeatable(&self) -> bool {
+        self.files.iter().all(|file| file.storage.is_repeatable())
+    }
+
     pub fn schema(&self) -> Schema {
+        let names = self.columns.iter().map(|column| column.name.clone()).collect();
+        Schema { facts: self.facts(), names, unsupported: self.unsupported.clone() }
+    }
+
+    pub(crate) fn facts(&self) -> Facts {
         let groups = || self.files.iter().enumerate().flat_map(|(i, file)| file.metadata.row_groups.iter().map(move |group| (i, group)));
         let column = |c: &TableColumn| {
             let ranges = groups().filter_map(|(i, group)| group.values(c.files[i].leaf, c.ty));
@@ -172,11 +181,9 @@ impl ParquetTable {
             let (min, max) = ranges.reduce(|(min, max), (a, b)| (min.min(a), max.max(b))).unwrap_or((0, 0));
             // Most writers declare all columns as optional, so the footer often knows better.
             let nullable = groups().any(|(i, group)| c.files[i].optional && group.can_have_nulls(c.files[i].leaf));
-            Column { name: c.name.clone(), ty: c.ty, nullable, min, max }
+            Column::new(c.ty, Bounds { min, max, nullable })
         };
-        let columns = self.columns.iter().map(column).collect();
-        let rows = groups().map(|(_, group)| group.rows).sum();
-        Schema { most_rows: rows, estimated_rows: rows, columns, unsupported: self.unsupported.clone() }
+        Facts::exact(groups().map(|(_, group)| group.rows).sum(), self.columns.iter().map(column).collect())
     }
 
     pub(crate) fn type_of(&self, column: usize) -> Type {

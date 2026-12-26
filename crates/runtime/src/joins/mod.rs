@@ -54,7 +54,7 @@ use crate::{
 };
 use across::JoinedColumns;
 use check::Check;
-use compiler::{ColumnSource, Finished, JoinRule, Joins, Keeps, LastStage, LinkKind, MarkingStage, Scan, Stage, StoredOrder};
+use compiler::{AtOnce, ByRows, Choosing, ColumnSource, Finished, JoinRule, JoinStep, Joins, Keeps, LastStage, LinkKind, MarkingStage, Scan, Stage, StoredOrder};
 use copies::Copies;
 use estimates::{Asked, Samples};
 use marks::{Marking, Marks};
@@ -85,31 +85,6 @@ pub struct JoinOptions {
     pub by_row: ByRows,
     /// Which bits of the hashes to use.
     pub hash_mask: u64,
-}
-
-/// If the last table has at least this many times as many rows as another one, storing the latter is right whatever is left of the others.
-/// Otherwise, it could be better to look up rows from it, which is only known after the first one. Tables with 100,000 rows gain a bit more with 2
-/// instead of 8, but a single thread may also have to store a million rows.
-const FAR_LARGER: usize = 8;
-
-/// Whether to group by the rows of a table instead of by its columns, see [`ByRow`](compiler::ByRow).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub enum ByRows {
-    Never,
-    /// If that's probably faster.
-    #[default]
-    Adaptive,
-    Always,
-}
-
-/// Which tables are read at the same time, if none of them needs another one.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub enum AtOnce {
-    Never,
-    /// Small ones, if that's probably faster.
-    #[default]
-    Small,
-    Always,
 }
 
 impl Default for JoinOptions {
@@ -176,37 +151,32 @@ impl Engine {
             return nothing();
         }
         let samples = Samples::default();
+        let JoinOptions { rule, at_once, by_row, running, .. } = &self.options.joins;
+        let choosing = Choosing { rule, at_once: *at_once, by_row: *by_row };
         loop {
-            let asked = Asked { run: &run, samples: &samples };
-            let stages = (self.options.joins.rule)(joins, &run.finished, &asked);
-            if !joins.is_valid(&run.finished, &stages) {
-                debug_assert!(false, "{stages:?} after {:?}", run.finished);
-                return Err(compiler::Error::Unsupported("these joins, because no order for them was found".into()).into());
-            }
-            let stage = &stages[0];
-            if stages.len() == 1 {
-                let grouped = asked.grouped_rows(stage);
-                if !grouped.is_empty() {
-                    return run.by_row(stage, &joins.by_row(grouped, &run.finished));
+            let step = joins.next_step(&run.finished, choosing, &Asked { run: &run, samples: &samples });
+            match step.ok_or_else(|| compiler::Error::Unsupported("these joins, because no order for them was found".into()))? {
+                JoinStep::ByRow(stage, by_row) => return run.by_row(&stage, &by_row),
+                JoinStep::Last(stage) => {
+                    let last = joins.last_stage(&stage, &run.finished, self.options.groups.hash_mask, *running, None)?;
+                    return self.run(&LastTable { run: &run, stage: &stage, last: &last }, &[(&last.pipelines, self.options.filtering)], memory, cancel);
                 }
-                let last = joins.last_stage(stage, &run.finished, self.options.groups.hash_mask, self.options.joins.running, None)?;
-                return self.run(&LastTable { run: &run, stage, last: &last }, &[(&last.pipelines, self.options.filtering)], memory, cancel);
-            }
-            if let Some(table) = stage.marks {
-                let rows = run.mark(stage, table)?;
-                if run.is_enough(table, rows) {
-                    return nothing();
+                JoinStep::Mark(stage) => {
+                    let table = stage.marks.expect("it marks its rows");
+                    let rows = run.mark(&stage, table)?;
+                    if run.is_enough(table, rows) {
+                        return nothing();
+                    }
                 }
-                continue;
-            }
-            // In the usual order, so that it's always the same one that counts if several fail or have no rows.
-            for (stage, stored) in stages.iter().zip(run.stored_at_once(&stages[..run.at_once(&stages)])?) {
-                let (finished, table) = stored?;
-                let rows = finished.rows;
-                run.add(finished, table);
-                if run.is_enough(stage.table, rows) {
-                    return nothing();
-                }
+                // In the usual order, so that it's always the same one that counts if several fail or have no rows.
+                JoinStep::Store(stages) => for (stage, stored) in stages.iter().zip(run.stored_at_once(&stages)?) {
+                    let (finished, table) = stored?;
+                    let rows = finished.rows;
+                    run.add(finished, table);
+                    if run.is_enough(stage.table, rows) {
+                        return nothing();
+                    }
+                },
             }
         }
     }
@@ -225,27 +195,6 @@ struct Run<'a> {
 }
 
 impl<'a> Run<'a> {
-    /// How many of the next stages to run at the same time. That's faster if they are small, because a single thread reads such a table.
-    fn at_once(&self, stages: &[Stage]) -> usize {
-        let scan = |stage: &Stage| self.joins.skipping(stage.table, &[&stage.lookups[..], &stage.filters].concat(), &self.finished);
-        let is_remote = |stage: &Stage| self.tables[stage.table].is_remote();
-        let rows = |stage: &Stage| self.joins.tables[stage.table].schema.estimated_rows;
-        // If the statistics rule out all rows of the first one, the query is probably done after it.
-        let has_rows = |first: &Stage| self.tables[first.table].needed_rows(&scan(first)) > 0;
-        // If they are remote, most of the time goes to waiting, and it doesn't matter much if one was stored for nothing.
-        let is_worth_it = |stage: &&Stage| {
-            let is_small = self.tables[stage.table].is_for_one_thread(&scan(stage));
-            is_small && (is_remote(stage) || rows(stage).saturating_mul(FAR_LARGER) <= rows(&stages[stages.len() - 1]))
-        };
-        let count = match self.engine.options.joins.at_once {
-            AtOnce::Small if has_rows(&stages[0]) => stages[..self.joins.at_once(stages, &self.finished)].iter().take_while(is_worth_it).count(),
-            AtOnce::Always => compiler::independent(stages),
-            _ => 1,
-        };
-        // A stage on its own can also read a stored table again.
-        count.max(1)
-    }
-
     /// Stores the tables of some stages that don't need each other. If the query ends with one of them, because it fails or has no rows, all
     /// after it stop. The ones before it still go on, because the first one decides what happens.
     #[allow(clippy::type_complexity)]
@@ -373,9 +322,9 @@ impl<'a> Run<'a> {
             return self.engine.scan(&self.tables[stage.table], scan, Part::All, stop, start);
         }
         let table = find(&self.stored, stage.table);
-        let mut columns = vec![StoredValues::NONE; self.joins.tables[stage.table].schema.columns.len()];
+        let mut columns = vec![StoredValues::NONE; self.joins.tables[stage.table].facts.columns.len()];
         for (number, column) in &table.columns {
-            columns[*number] = StoredValues { values: column.all(), width: self.joins.tables[stage.table].schema.columns[*number].ty.stored().width() };
+            columns[*number] = StoredValues { values: column.all(), width: self.joins.tables[stage.table].facts.columns[*number].ty.stored().width() };
         }
         let others = table.matches.iter().chain(&table.marks);
         columns.extend(others.map(|(_, column)| StoredValues { values: column.all(), width: ColumnType::Int32.width() }));

@@ -1,0 +1,189 @@
+//! What values mean, and how they are stored.
+
+use super::Bounds;
+use crate::calendar;
+use backend::floats::{narrowed, widened};
+use std::fmt;
+
+/// How the values of a column are stored. That's all that generated code knows about them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ColumnType {
+    Int32,
+    Int64,
+    /// Two numbers with 64 bits, see [`Text`](crate::Text).
+    Text,
+}
+
+impl ColumnType {
+    /// The size of a value in bytes.
+    pub fn width(self) -> usize {
+        match self {
+            ColumnType::Int32 => 4,
+            ColumnType::Int64 => 8,
+            ColumnType::Text => 16,
+        }
+    }
+
+    /// The smallest number, for each of the two if it's text.
+    pub fn min(self) -> i64 {
+        match self {
+            ColumnType::Int32 => i32::MIN as i64,
+            ColumnType::Int64 | ColumnType::Text => i64::MIN,
+        }
+    }
+
+    pub fn max(self) -> i64 {
+        match self {
+            ColumnType::Int32 => i32::MAX as i64,
+            ColumnType::Int64 | ColumnType::Text => i64::MAX,
+        }
+    }
+
+    /// The bits of a float that is infinite, if it's stored like this.
+    pub fn infinity(self) -> i64 {
+        match self {
+            ColumnType::Int32 => f32::INFINITY.to_bits() as i64,
+            ColumnType::Int64 => f64::INFINITY.to_bits() as i64,
+            ColumnType::Text => unreachable!("floats aren't text"),
+        }
+    }
+}
+
+/// What a value means. Each one is an integer to generated code, or two of them if it's text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Type {
+    /// 1 for true, and 0 for false.
+    Boolean,
+    Int32,
+    Int64,
+    /// The number of days since 1970-01-01.
+    Date,
+    /// The number of microseconds since then, without a time zone.
+    Timestamp,
+    /// The number of nanoseconds, which is only possible from 1677 to 2262.
+    TimestampNs,
+    /// The number without its point, which has `scale` digits after it. Columns have at most 18 digits
+    /// in total. Results can have up to 38, but we only support those that fit in 64 bits.
+    Decimal { digits: u8, scale: u8 },
+    /// The bits of a float.
+    Float32,
+    Float64,
+    Text,
+    /// Any value in JSON, as text. It's compared, sorted and grouped as that, so `1` and `1.0` are different.
+    Json,
+}
+
+impl Type {
+    pub fn stored(self) -> ColumnType {
+        match self {
+            Type::Boolean | Type::Int32 | Type::Date | Type::Float32 => ColumnType::Int32,
+            Type::Decimal { digits, .. } if digits <= 9 => ColumnType::Int32,
+            Type::Int64 | Type::Timestamp | Type::TimestampNs | Type::Decimal { .. } | Type::Float64 => ColumnType::Int64,
+            Type::Text | Type::Json => ColumnType::Text,
+        }
+    }
+
+    pub fn is_float(self) -> bool {
+        matches!(self, Type::Float32 | Type::Float64)
+    }
+
+    /// Whether it's stored as text.
+    pub fn is_text(self) -> bool {
+        self.stored() == ColumnType::Text
+    }
+
+    /// How many digits come after the point.
+    pub fn scale(self) -> u8 {
+        if let Type::Decimal { scale, .. } = self { scale } else { 0 }
+    }
+
+    /// Whether the numbers of its values are also in the order of the values.
+    pub(super) fn has_order(self) -> bool {
+        !self.is_float() && !self.is_text()
+    }
+
+    /// The numbers that it can have.
+    pub fn limits(self) -> Bounds {
+        let symmetric = |max: i64| Bounds::new(-max, max);
+        match self {
+            Type::Boolean => Bounds::new(0, 1),
+            // The two around it stand for infinity in DuckDB.
+            Type::Date => symmetric(i32::MAX as i64 - 1),
+            // The same goes for these. The smallest one is at midnight, so cutting off the time of day is always possible.
+            Type::Timestamp => Bounds::new(-(i64::MAX / calendar::DAY) * calendar::DAY, i64::MAX - 1),
+            Type::TimestampNs => symmetric(i64::MAX - 1),
+            Type::Decimal { digits: digits @ ..=18, .. } => symmetric(10i64.pow(digits as u32) - 1),
+            _ => Bounds::new(self.stored().min(), self.stored().max()),
+        }
+    }
+}
+
+/// As in SQL.
+impl fmt::Display for Type {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Type::Boolean => write!(f, "BOOLEAN"),
+            Type::Int32 => write!(f, "INTEGER"),
+            Type::Int64 => write!(f, "BIGINT"),
+            Type::Date => write!(f, "DATE"),
+            Type::Timestamp => write!(f, "TIMESTAMP"),
+            Type::TimestampNs => write!(f, "TIMESTAMP_NS"),
+            Type::Decimal { digits, scale } => write!(f, "DECIMAL({digits}, {scale})"),
+            Type::Float32 => write!(f, "FLOAT"),
+            Type::Float64 => write!(f, "DOUBLE"),
+            Type::Text => write!(f, "VARCHAR"),
+            Type::Json => write!(f, "JSON"),
+        }
+    }
+}
+
+/// See [`ExprKind::FloatOrder`]. Takes the bits of a float that's stored like this.
+pub fn float_order(bits: i64, ty: ColumnType) -> i64 {
+    // The first bit is the sign.
+    let (size, infinity) = (bits & ty.max(), ty.infinity());
+    match size {
+        _ if size > infinity => infinity + 1,
+        _ if bits < 0 => -size,
+        _ => size,
+    }
+}
+
+/// The closest float to it.
+pub fn power_of_ten(exponent: impl Into<u32>) -> f64 {
+    format!("1e{}", exponent.into()).parse().unwrap()
+}
+
+/// Whether some value of a type has no counterpart in another one, where at least one of the two is a float.
+pub fn conversion_can_fail(from: Type, to: Type) -> bool {
+    from.is_float() && to != Type::Float64
+}
+
+/// The closest value of another type, where at least one of the two is a float. `None` if there is none: a number that's
+/// too large, but also NaN if the other type isn't a float.
+///
+/// If two are equally close, a decimal is the one further away from 0, and a whole number the even one, as in DuckDB.
+pub fn converted(value: i64, from: Type, to: Type) -> Option<i64> {
+    let bits = match from {
+        Type::Float32 => widened(value as u32),
+        Type::Float64 => value as u64,
+        _ => (value as f64 / power_of_ten(from.scale())).to_bits(),
+    };
+    let float = f64::from_bits(bits);
+    match to {
+        Type::Float64 => Some(bits as i64),
+        Type::Float32 => {
+            let result = narrowed(bits) as i32;
+            (!f32::from_bits(result as u32).is_infinite() || float.is_infinite()).then_some(result as i64)
+        }
+        _ => {
+            let is_decimal = matches!(to, Type::Decimal { .. });
+            let rounded = if is_decimal { (float * power_of_ten(to.scale())).round() } else { float.round_ties_even() };
+            (!rounded.is_nan() && to.limits().contains(rounded as i128)).then_some(rounded as i64)
+        }
+    }
+}
+
+/// The bits of the float with this order. See [`ExprKind::FromFloatOrder`].
+pub fn from_float_order(order: i64, ty: ColumnType) -> i64 {
+    if order < 0 { ty.min() - order } else { order }
+}

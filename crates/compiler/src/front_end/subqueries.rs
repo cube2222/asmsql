@@ -20,7 +20,7 @@ use super::{
     tables::Inputs,
     outputs_of, types, unsupported, walk::walk,
 };
-use crate::{Comparison, Error, Expr, ExprKind, First, JoinKind, JoinTree, Known, Origin, Plan, Query, Result, Schema, SubqueryId, Type, Wanted};
+use crate::{Comparison, Error, Expr, ExprKind, Facts, First, JoinKind, JoinTree, Known, Named, Origin, Plan, Query, Result, Schema, SubqueryId, Type, Wanted};
 use sqlparser::{
     ast::{self, InTarget, SetExpr, Visitor},
     tokenizer::Location,
@@ -450,7 +450,7 @@ fn is_count(aggregate: &ast::Expr) -> bool {
 
 /// What comes after the aggregates of a subquery with a single group, in the query around it.
 struct OnlyGroup<'s, 'a, 'b> {
-    aggregates: Vec<(ast::Expr, Expr)>,
+    aggregates: HashMap<ast::Expr, Expr>,
     outer: &'s mut dyn Scope<'a>,
     named: &'b [&'b ast::Cte],
 }
@@ -461,7 +461,7 @@ impl<'b, 'a: 'b> Scope<'b> for OnlyGroup<'_, 'a, 'b> {
     }
 
     fn column(&mut self, expr: &ast::Expr) -> Result<Option<Expr>> {
-        if let Some((_, value)) = self.aggregates.iter().find(|(aggregate, _)| aggregate == expr) {
+        if let Some(value) = self.aggregates.get(expr) {
             return Ok(Some(value.clone()));
         }
         match expr {
@@ -783,30 +783,24 @@ impl<'a> Context<'a> {
 
     /// Stores the rows of a query, for several others that read them.
     pub fn stored(&self, query: Query) -> Plan {
-        let schema = query.schema();
-        Plan::Scan { origin: Origin::Query(self.add(query)), schema }
+        let facts = Facts::unknown(query.types());
+        Plan::Scan { origin: Origin::Query(self.add(query)), facts }
     }
 
     /// A subquery in `FROM` that needs a query of its own. If it has a name from `WITH`, there's only one for all places where it's
     /// used.
     pub fn table_of(&self, query: &ast::Query, body: &Body, is_named: bool, outer: Option<&dyn Outer>) -> Result<(Origin, Schema)> {
         let id = id(query);
-        if let Some(schema) = self.known.results.get(&id) {
-            return Ok((Origin::Known(id), schema.clone()));
-        }
         let before = self.state.borrow().named.get(&id).copied();
         let number = match before {
-            Some(number) => {
-                self.state.borrow_mut().queries[number].shared = Some(id);
+            Some(number) => number,
+            None if is_named => {
+                let query = Query { named: Some(Named::Subquery(id)), ..body.resolve(self, outer)? };
+                let number = self.add(query);
+                self.state.borrow_mut().named.insert(id, number);
                 number
             }
-            None => {
-                let number = self.add(body.resolve(self, outer)?);
-                if is_named {
-                    self.state.borrow_mut().named.insert(id, number);
-                }
-                number
-            }
+            None => self.add(body.resolve(self, outer)?),
         };
         Ok((Origin::Query(number), self.state.borrow().queries[number].schema()))
     }
@@ -959,7 +953,7 @@ impl<'a> Context<'a> {
         let names: Vec<(ast::Expr, usize)> = names.into_iter().map(|(name, expr)| (name, number(expr))).collect();
         let types: Vec<Type> = exprs.iter().map(|expr| expr.ty).collect();
         let keys = exprs.iter().map(|expr| expr.map_columns(position)).collect();
-        let rows = Plan::Scan { origin: Origin::Query(query), schema: self.schema_of(query) };
+        let rows = Plan::Scan { origin: Origin::Query(query), facts: self.schema_of(query).facts };
         let query = self.add(Query::of_all(Plan::Aggregate { input: Box::new(rows), keys, sets: vec![], aggregates: vec![] }, &types));
         (Values { query, types, names }, exprs)
     }
@@ -970,7 +964,7 @@ impl<'a> Context<'a> {
 
     /// Whether reading the same rows again is faster than storing them. These can be stored already.
     pub fn is_cheap(&self, origin: &Origin) -> bool {
-        if let Origin::Table(number) = origin { !self.known.slow_tables.contains(number) } else { matches!(origin, Origin::Query(_) | Origin::Known(_) | Origin::Constants(_)) }
+        if let Origin::Table(number) = origin { !self.known.slow_tables.contains(number) } else { matches!(origin, Origin::Query(_) | Origin::Constants(_)) }
     }
 
     pub fn schema_of(&self, query: usize) -> Schema {
@@ -992,7 +986,7 @@ impl<'a> Context<'a> {
                 }
             };
             let query = self.add(query);
-            self.state.borrow_mut().first.push(First { query, subquery: id, wanted, is_ready: false });
+            self.state.borrow_mut().first.push(First { query, subquery: id, wanted });
         }
         Ok(Expr::unknown(ty))
     }

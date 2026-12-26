@@ -11,7 +11,7 @@
 //! ```
 
 use super::{Clauses, subqueries::{Carried, Context, Outer}, types, unsupported};
-use crate::{Aggregate, Arithmetic, Compared, Comparison, Error, Expr, Origin, Plan, Query, Result, Schema, Type};
+use crate::{Aggregate, Arithmetic, Compared, Comparison, Error, Expr, Facts, Origin, Plan, Query, Result, Type};
 use sqlparser::ast::{self, SetExpr, SetOperator, SetQuantifier};
 
 /// What's in a subquery.
@@ -105,17 +105,18 @@ impl<'a> SetOperation<'a> {
             }
         }
         let (names, types) = (sides[0].names.clone(), sides[0].types());
-        let origins = sides.into_iter().flat_map(|side| match self.rows_of(&side) {
-            Some(queries) => queries.to_vec(),
-            None => vec![context.add(side)],
+        let of_all = Facts::unknown(types.iter().copied());
+        let sides = sides.into_iter().flat_map(|side| match self.rows_of(&side) {
+            Some(sides) => sides.to_vec(),
+            None => vec![crate::Side::whole(Origin::Query(context.add(side)), of_all.clone())],
         });
         let compared = match self.op {
             SetOperator::Union => None,
             SetOperator::Intersect => Some(Compared::WithEachOther),
             _ => Some(Compared::WithFirst),
         };
-        let origin = Origin::Union { queries: origins.collect(), compared };
-        let rows = Plan::Scan { origin, schema: Schema::unknown(names.iter().cloned().zip(types.iter().copied())) };
+        let origin = Origin::Union { sides: sides.collect(), compared };
+        let rows = Plan::Scan { origin, facts: of_all };
         let columns: Vec<Expr> = types.iter().enumerate().map(|(number, ty)| Expr::column(number, *ty)).collect();
         if is_union {
             let plan = if self.is_all { rows } else { Plan::Aggregate { input: Box::new(rows), keys: columns.clone(), sets: vec![], aggregates: vec![] } };
@@ -146,13 +147,13 @@ impl<'a> SetOperation<'a> {
             ..Query::new(Plan::Project { input: Box::new(some), columns: keys.into_iter().chain([times]).collect() }, names.iter().cloned().chain(["times".into()]).collect())
         };
         // Without that number.
-        let schema = query.schema();
-        let columns = schema.columns[..count].iter().enumerate().map(|(number, column)| Expr::column(number, column.ty)).collect();
-        Query::new(Plan::Project { input: Box::new(Plan::Scan { origin: Origin::Query(context.add(query)), schema }), columns }, names)
+        let facts = Facts::unknown(query.types());
+        let columns = facts.columns[..count].iter().enumerate().map(|(number, column)| Expr::column(number, column.ty)).collect();
+        Query::new(Plan::Project { input: Box::new(Plan::Scan { origin: Origin::Query(context.add(query)), facts }), columns }, names)
     }
 
-    /// The queries whose rows a side has, if it's a `UNION` as well, so that it doesn't need a query of its own.
-    fn rows_of<'q>(&self, side: &'q Query) -> Option<&'q [usize]> {
+    /// The sides whose rows a side has, if it's a `UNION` as well, so that it doesn't need a query of its own.
+    fn rows_of<'q>(&self, side: &'q Query) -> Option<&'q [crate::Side]> {
         let (Plan::Project { input, .. }, columns) = (&side.plan, side.columns()) else { unreachable!("the front end picks columns at the end") };
         let are_same = |exprs: &[Expr]| exprs.iter().enumerate().all(|(number, expr)| *expr == Expr::column(number, expr.ty));
         let rows = match &**input {
@@ -161,7 +162,7 @@ impl<'a> SetOperation<'a> {
             rows => rows,
         };
         match rows {
-            Plan::Scan { origin: Origin::Union { queries, compared: None }, schema } if columns.len() == schema.columns.len() && are_same(columns) => Some(queries),
+            Plan::Scan { origin: Origin::Union { sides, compared: None }, facts } if columns.len() == facts.columns.len() && are_same(columns) => Some(sides),
             _ => None,
         }
     }

@@ -423,7 +423,7 @@ fn codes(mut content: Content) -> Values {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Column, Error, Schema, Type};
+    use crate::{Error, Schema, Type};
     use compiler::Pipelines;
 
     const TEXT: &str = "a string with an address";
@@ -438,7 +438,7 @@ mod tests {
     type Batch<'a> = (usize, Option<&'a [u32]>, &'a [Option<&'a str>]);
 
     fn check(pages: Vec<Page>, batches: &[Batch]) {
-        let schema = Schema { most_rows: 6, estimated_rows: 6, columns: vec![Column::new("x", Type::Text, true)], unsupported: vec![] };
+        let schema = Schema::unknown([("x".to_string(), Type::Text)]);
         let query = compiler::parse("SELECT x FROM t", |_| Ok::<_, Error>(schema.clone())).unwrap();
         let pipelines = Pipelines::new(&query.plan, u32::MAX).unwrap();
         let (kernels, mut buffers) = (TextKernels::new(&pipelines.scan.columns), TextBuffers::default());

@@ -8,9 +8,9 @@
 
 use crate::{
     common::*,
-    parquet_writer::{RandomFile, write},
+    parquet_writer::{Contents, RandomFile, write},
 };
-use runtime::{BoxFuture, End, Engine, Filtering, Options, ParquetTable, Storage, Type};
+use runtime::{BoxFuture, End, Engine, Filtering, Options, ParquetTable, Schema, Storage, Type};
 use std::{
     io,
     ops::Range,
@@ -51,11 +51,12 @@ impl RandomTable {
         columns.extend((0..1 + random.below(4)).map(|i| random_column(i, rows, &mut random)));
 
         let exotic = random.below(4) == 0;
+        let contents = if exotic { Contents::Exotic } else { Contents::Mixed };
         let mut files = vec![];
         let mut start = 0;
         for left in (0..1 + random.below(3)).rev() {
             let end = if left == 0 { rows } else { start + random.below(rows - start + 1) };
-            files.push(write(&columns, start..end, exotic, &mut random));
+            files.push(write(&columns, start..end, contents, &mut random));
             start = end;
         }
         RandomTable { seed, columns, files, exotic }
@@ -171,11 +172,12 @@ impl Storage for InMemory {
 }
 
 fn check_schema(table: &ParquetTable, columns: &[TestColumn], rows: usize) {
-    let schema = table.schema();
-    assert_eq!((schema.most_rows, schema.estimated_rows), (rows, rows));
+    let Schema { facts, names, .. } = table.schema();
+    assert_eq!((facts.most_rows, facts.estimated_rows.0), (rows, rows));
     for column in columns {
-        let promised = schema.columns.iter().find(|c| c.name == column.name).unwrap();
+        let promised = facts.columns[names.iter().position(|name| *name == column.name).unwrap()];
         assert_eq!(promised.ty, column.ty);
+        let promised = promised.bounds;
         assert!(promised.nullable || !column.values.contains(&None), "{} has nulls", column.name);
         let is_between = |v: &i64| (promised.min..=promised.max).contains(v);
         assert!(column.values.iter().flatten().all(is_between), "{} has values outside of {}..={}", column.name, promised.min, promised.max);

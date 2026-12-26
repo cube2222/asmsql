@@ -1,10 +1,10 @@
 //! The last pipeline of a query, which makes the rows of the result, and the one before it if they are
 //! sorted.
 
-use super::{Ending, Query, Table, columns, facts::Facts, numbers, filter::conjuncts, order::Packing, sets::View, states::{self, Centered, Extreme, State, Stored, Sum}, steps::{ColumnStep, Steps}, windows::NumberedRows};
+use super::{Ending, Query, Table, columns, numbers, filter::conjuncts, order::Packing, sets::View, states::{self, Centered, Extreme, State, Stored, Sum}, steps::{ColumnStep, Steps}, windows::NumberedRows};
 use crate::{
-    Aggregate, Arithmetic, Bounds, Column, Comparison, ConstantText, Exact, Expr, ExprKind, FirstOfGroups, FirstOfKeys, FloatFunction, GroupTable, Input, KeyEnd, Layout, LeftOfGroup, Order, Output, OutputColumn, OverTable,
-    Pipeline, RowsToSort, Schema, Select, SortKey, SortedGroups, Spread, Step, TextOfRows, Type, Value, Ways,
+    Aggregate, Arithmetic, Bounds, Column, Comparison, ConstantText, Exact, Expr, ExprKind, Facts, FirstOfGroups, FirstOfKeys, FloatFunction, GroupTable, Input, KeyEnd, Layout, LeftOfGroup, Order, Output, OutputColumn, OverTable,
+    Pipeline, RowsToSort, Select, SortKey, SortedGroups, Spread, Step, TextOfRows, Type, Value, Ways,
 };
 use std::collections::BTreeSet;
 
@@ -16,7 +16,7 @@ pub fn of_rows(ending: &Ending, table: &mut Table) -> Select {
 /// The same for rows that also pass this condition. The filter of the table has nothing to do with it. Also returns how they are packed.
 fn of_some_rows(ending: &Ending, condition: Option<&Expr>, table: &mut Table) -> (Select, Option<Packing>) {
     let passing = table.facts();
-    let bounds = |number: usize| passing.bounds[number];
+    let bounds = |number: usize| passing.of(number);
     let packing = Packing::new(ending, ending.needed(&passing), passing.estimated_rows, table.filter_can_fail(), &bounds);
     let best = packing.as_ref().filter(|packing| packing.keeps_best);
     if let Some(best) = best {
@@ -95,12 +95,11 @@ impl<'a> ToSort<'a> {
     /// The rows that are left of each group, as a table with the keys and the value.
     fn left(&self, facts: &Facts, output: &Output, then: impl FnOnce(&mut Table) -> Ways<OverTable>) -> GroupTable<Ways<OverTable>> {
         let column = |expr: &Expr| {
-            let Bounds { min, max, nullable } = facts.bounds(expr);
-            Column { name: String::new(), ty: expr.ty, nullable: nullable && self.text != Some(expr), min, max }
+            let known = facts.bounds(expr);
+            Column::new(expr.ty, Bounds { nullable: known.nullable && self.text != Some(expr), ..known })
         };
-        let columns = self.outputs.iter().chain(self.text).map(column).collect();
-        let schema = Schema { most_rows: facts.most_rows, estimated_rows: facts.estimated_rows, columns, unsupported: vec![] };
-        let mut left = Table::new(&schema, None);
+        let facts = Facts { columns: self.outputs.iter().chain(self.text).map(column).collect(), ..*facts };
+        let mut left = Table::new(&facts, None);
         let then = then(&mut left);
         let scan = left.scan();
         let needed: BTreeSet<usize> = scan.columns.iter().map(|column| column.number).collect();
@@ -157,7 +156,7 @@ pub struct Complete<'a> {
 impl Complete<'_> {
     /// About the columns of the groups. For floats, that's about their order.
     fn bounds(&self, number: usize) -> Bounds {
-        self.view.map_or_else(|| bounds(self.query, self.facts, number), |view| view.facts.bounds[number])
+        self.view.map_or_else(|| bounds(self.query, self.facts, number), |view| view.facts.of(number))
     }
 
     fn types(&self) -> Vec<Type> {
@@ -171,7 +170,7 @@ impl Complete<'_> {
     }
 
     /// What's known about the groups, by the columns of the query.
-    fn facts(&self) -> Facts {
+    pub fn facts(&self) -> Facts {
         self.view.map_or_else(|| facts(self.query, self.facts), |view| view.facts.clone())
     }
 
@@ -220,24 +219,14 @@ fn of_passing_groups(complete: Complete, ending: &Ending) -> (Pipeline, Output, 
 
 /// The same if it needs groups as a table.
 fn through_table(complete: Complete, ending: &Ending) -> (Pipeline, Option<Box<GroupTable<OverTable>>>, Output) {
-    let schema = as_table(complete);
-    let mut table = Table::new(&schema, complete.having());
+    let facts = complete.facts();
+    let mut table = Table::new(&facts, complete.having());
     // A single row doesn't have to be sorted.
     let sort = if complete.is_single() && ending.windows.is_none() { &[][..] } else { ending.sort };
     let Select { rows, output } = of_rows(&Ending { sort, ..*ending }, &mut table);
     let (pipeline, table) = group_table(complete, table, rows);
     let can_fail = output.can_fail || pipeline.can_fail();
     (pipeline, Some(Box::new(table)), Output { can_fail, ..output })
-}
-
-/// Complete groups as a table.
-pub fn as_table(complete: Complete) -> Schema {
-    let column = |(number, ty): (usize, Type)| {
-        let Bounds { min, max, nullable } = complete.bounds(number);
-        Column { name: String::new(), ty, nullable, min, max }
-    };
-    let Facts { most_rows, estimated_rows, .. } = complete.facts();
-    Schema { most_rows, estimated_rows, columns: complete.types().into_iter().enumerate().map(column).collect(), unsupported: vec![] }
 }
 
 /// Makes the rows of such a table. Everything that needs its columns has to be there already.
@@ -267,7 +256,7 @@ pub fn group_table<T>(complete: Complete, table: Table, then: T) -> (Pipeline, G
 /// Adds the steps that make a row. `is_checked` says whether something before has skipped all rows that aren't good enough. The facts are about
 /// the columns here.
 fn finish(steps: &mut Steps, ending: &Ending, packing: Option<&Packing>, is_checked: bool, column: &mut ColumnStep, facts: &Facts) -> Output {
-    let bounds = &|number: usize| facts.bounds[number];
+    let bounds = &|number: usize| facts.of(number);
     let (columns, width, order);
     if let Some(packing) = packing {
         packing.append(steps, is_checked, column);
@@ -360,10 +349,10 @@ pub fn bounds(query: &Query, facts: &Facts, number: usize) -> Bounds {
 
 /// The same for all of them, as the input of another grouping.
 pub fn facts(query: &Query, facts: &Facts) -> Facts {
-    let bounds = (0..query.keys.len() + query.aggregates.len()).map(|number| bounds(query, facts, number)).collect();
+    let types = query.keys.iter().map(|key| key.ty).chain(query.aggregates.iter().map(Aggregate::ty));
+    let columns = types.enumerate().map(|(number, ty)| Column { ty, bounds: bounds(query, facts, number) }).collect();
     // Without keys, there's a group even if there are no rows.
-    let [most_rows, estimated_rows] = if query.keys.is_empty() { [1; 2] } else { [facts.most_rows, facts.estimated_rows] };
-    Facts { bounds, most_rows, estimated_rows }
+    if query.keys.is_empty() { Facts::exact(1, columns) } else { Facts { columns, ..*facts } }
 }
 
 /// The keys and aggregates of a group. Each one is only calculated when it's needed, and then kept.
@@ -425,7 +414,7 @@ impl<'a> Groups<'a> {
             _ => [steps.add_bounded(Bounds::NULL, |out| Step::Null { out }); 2],
         };
         // Whatever comes next has to work for the values of all sets.
-        let bounds = Expr::column(number, column.ty).bounds(&|number| view.facts.bounds[number]);
+        let bounds = Expr::column(number, column.ty).bounds(&|number| view.facts.of(number));
         let values = values.map(|value| if steps.bounds(value) == bounds { value } else { steps.add_bounded(bounds, |out| Step::Assume { out, value }) });
         self.viewed[number] = Some(values);
         values

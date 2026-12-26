@@ -5,52 +5,78 @@
 //! SELECT t.x - 5.5 FROM t
 //! ```
 
-use crate::{Expr, JoinInput, JoinKind, JoinTree, Plan, Type};
+use super::Planner;
+use crate::{Expr, ExprKind, JoinInput, JoinKind, JoinTree, Origin, Plan, Type, plan::{Kept, Numbering, float_order}};
 use std::collections::BTreeSet;
 
+impl Planner<'_> {
+    pub(super) fn use_single_rows(&mut self, number: usize) -> bool {
+        let plan = &self.program.queries[number].plan;
+        let Plan::Join { inputs, .. } = plan.source() else { return false };
+        let row = |input: usize| if let JoinInput::Table { origin, .. } = &inputs[input] { self.only_row(origin) } else { None };
+        let Some(plan) = plan.without_single_rows(&row) else { return false };
+        self.set_plan(number, plan);
+        true
+    }
+
+    /// The values of a table that has a single row, if they are known, and can be used as constants.
+    fn only_row(&self, origin: &Origin) -> Option<Vec<Expr>> {
+        match origin {
+            Origin::Table(number) => self.sources[*number].row.clone(),
+            Origin::Stored(part) => self.results[part].0.row.clone(),
+            Origin::Constants(rows) if rows.rows == 1 => {
+                let row: Vec<Expr> = rows.columns.iter().map(|column| column[0].clone()).collect();
+                row.iter().all(is_usable).then_some(row)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Whether a value can take the place of a column. Comparing something with NaN could skip a part of a file that doesn't say that it has some.
+fn is_usable(value: &Expr) -> bool {
+    match value.kind {
+        ExprKind::Constant(bits) if value.ty.is_float() => float_order(bits, value.ty.stored()) <= value.ty.stored().infinity(),
+        ExprKind::Unknown => false,
+        _ => true,
+    }
+}
+
 impl Plan {
-    /// The same query without such tables. `row` has the values of an input if it's a table with a single row. Also returns the numbers of
-    /// the inputs that are left.
-    pub fn without_single_rows(self, row: &dyn Fn(usize) -> Option<Vec<Expr>>) -> (Plan, Vec<usize>) {
-        let Plan::Join { inputs, tree } = self.source() else { return (self, vec![0]) };
+    /// The rows of these joins, which may only have a single table by now.
+    pub(super) fn joined(inputs: Vec<JoinInput>, tree: JoinTree) -> Plan {
+        match (&inputs[..], tree) {
+            ([JoinInput::Table { origin, facts, .. }], tree) => Plan::Scan { origin: origin.clone(), facts: facts.clone() }.filtered(tree.into_condition()),
+            (_, tree) => Plan::Join { inputs, tree },
+        }
+    }
+
+    /// The same query without such tables, if there are any. `row` has the values of an input if it's a table with a single row.
+    fn without_single_rows(&self, row: &dyn Fn(usize) -> Option<Vec<Expr>>) -> Option<Plan> {
+        let Plan::Join { inputs, tree } = self.source() else { return None };
         let mut rows: Vec<Option<Vec<Expr>>> = vec![None; inputs.len()];
         let mut tree = tree.clone();
         // Other joins may be connected with the rest by nothing else.
         let used = tree.columns_of_links();
-        let first = |input: usize| inputs[..input].iter().map(|input| input.width()).sum::<usize>();
-        let is_needed = |input: usize| used.range(first(input)..first(input) + inputs[input].width()).next().is_some();
+        let numbering = Numbering::new(inputs);
+        let is_needed = |input: usize| used.range(numbering.columns_of(input)).next().is_some();
         tree.take_single_rows(&|input| if is_needed(input) { None } else { row(input) }, &mut rows);
-        let left: Vec<usize> = (0..inputs.len()).filter(|input| rows[*input].is_none() && !matches!(inputs[*input], JoinInput::Present(table) if rows[table].is_some())).collect();
-        if left.len() == inputs.len() {
-            return (self, left);
+        let is_left = |input: usize| rows[input].is_none() && !matches!(inputs[input], JoinInput::Present(table) if rows[table].is_some());
+        let left = Kept::new(inputs, numbering.clone(), is_left);
+        if left.inputs.len() == inputs.len() {
+            return None;
         }
-        let new_input = |input: usize| left.binary_search(&input).expect("it's left");
-        let mut columns = vec![];
-        let mut next = 0;
-        for (number, input) in inputs.iter().enumerate() {
-            let values = match input {
-                JoinInput::Present(table) if rows[*table].is_some() => Some(vec![Expr::constant(1, Type::Boolean)]),
-                _ => rows[number].take(),
-            };
-            columns.extend(values.map_or_else(|| (next..next + input.width()).map(|column| Err(column)).collect::<Vec<_>>(), |values| values.into_iter().map(Ok).collect()));
-            next += if left.contains(&number) { input.width() } else { 0 };
-        }
-        let change = |expr: &Expr| {
-            let types = expr.columns();
-            let ty = |number: usize| types.iter().find(|column| column.column_number() == number).expect("it's one of its columns").ty;
-            expr.with_columns(&|number| columns[number].clone().unwrap_or_else(|new| Expr::column(new, ty(number))))
-        };
-        let tree = tree.changed(&new_input, &change);
-        let input = |input: &usize| match &inputs[*input] {
-            JoinInput::Present(table) => JoinInput::Present(new_input(*table)),
-            input => input.clone(),
-        };
-        let inputs: Vec<JoinInput> = left.iter().map(input).collect();
-        let tables = match (&inputs[..], tree) {
-            ([JoinInput::Table { origin, schema, .. }], tree) => Plan::Scan { origin: origin.clone(), schema: schema.clone() }.filtered(tree.into_condition()),
-            (_, tree) => Plan::Join { inputs, tree },
-        };
-        (self.over_tables(tables, &change), left)
+        let change = |expr: &Expr| expr.with_columns(&|number| {
+            let owner = numbering.owner(number);
+            match (left.column(number), &rows[owner]) {
+                (Some(new), _) => Expr::column(new, numbering.type_of(number)),
+                (None, Some(values)) => values[number - numbering.columns_of(owner).start].clone(),
+                // It says that there's a row.
+                (None, None) => Expr::constant(1, Type::Boolean),
+            }
+        });
+        let tree = tree.changed(&|input| left.input(input).expect("it's left"), &change);
+        Some(self.over_tables(Plan::joined(left.inputs.clone(), tree), &change))
     }
 }
 
@@ -101,19 +127,19 @@ impl JoinTree {
 
 #[cfg(test)]
 mod tests {
-    use crate::{Column, Error, Expr, Origin, Plan, Schema, Type};
+    use crate::{Column, Error, Expr, Facts, Origin, Plan, Schema, Type};
 
     /// All tables have the numbers `x` and `y`. Those that are called `one` have a single row, with 7 and null.
     fn plan(sql: &str) -> (Plan, usize) {
         let schema = |name: &str| {
-            let columns = ["x", "y"].map(|column| Column::new(column, Type::Int64, true)).to_vec();
-            Ok::<_, Error>(Schema { most_rows: if name == "one" { 1 } else { 100 }, estimated_rows: 100, columns, unsupported: vec![] })
+            Ok::<_, Error>(Schema::new(["x", "y"], Facts::exact(if name == "one" { 1 } else { 100 }, vec![Column::any(Type::Int64, true); 2])))
         };
         let plan = crate::parse(sql, schema).unwrap().plan;
-        let rows: Vec<usize> = plan.tables().iter().map(|(_, schema)| schema.most_rows).collect();
+        let rows: Vec<usize> = plan.tables().iter().map(|(_, facts)| facts.most_rows).collect();
         let row = |input: usize| (rows[input] == 1).then(|| vec![Expr::constant(7, Type::Int64), Expr::null(Type::Int64)]);
-        let (plan, left) = plan.without_single_rows(&row);
-        (plan, left.len())
+        let plan = plan.without_single_rows(&row).unwrap_or_else(|| plan.clone());
+        let left = plan.tables().len();
+        (plan, left)
     }
 
     #[test]

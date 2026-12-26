@@ -9,12 +9,13 @@ pub type Extremes = Vec<[Option<i64>; 2]>;
 impl Engine {
     /// `None` if it's another kind of query, or if that's not faster.
     pub(crate) fn run_over_extremes(&self, table: &Table, plan: &Plan, hash_mask: u32, memory: &QueryMemory, cancel: &Cancel) -> Result<Option<Rows>> {
-        let (Table::Parquet(table), Some(OverExtremes { plan, columns, conditions, rest })) = (table, plan.over_extremes()) else { return Ok(None) };
-        let (mut parts, [known, left], others) = table.extremes(&columns, &conditions);
+        let (Table::Parquet(table), Some(over)) = (table, plan.over_extremes()) else { return Ok(None) };
+        let (mut parts, [known, left], others) = table.extremes(&over.columns, &over.conditions);
+        if !over.is_worth_it(known, left, self.options.enough_known, table.is_remote()) {
+            return Ok(None);
+        }
+        let OverExtremes { plan, columns, rest, .. } = over;
         if left > 0 {
-            if known < self.options.enough_known && !table.is_remote() || known == 0 {
-                return Ok(None);
-            }
             let rest = Pipelines::new(&rest, hash_mask)?;
             parts.push(only_row(&self.run_table(&others.into(), &rest, memory, cancel)?, &columns));
         }

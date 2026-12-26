@@ -1,7 +1,7 @@
 //! Turns SQL into code for the backend:
 //!
 //! ```text
-//! SQL → front end → Plan → pipeline builder → Pipelines (loops, as plain data) → code generator → Function
+//! SQL → front end → Program → optimizer → Plan → pipeline builder → Pipelines (loops, as plain data) → code generator → Function
 //! ```
 
 mod best;
@@ -9,7 +9,6 @@ mod build;
 mod calendar;
 mod decode;
 mod decode_text;
-mod extremes;
 mod finder;
 mod floats;
 mod frames;
@@ -17,11 +16,9 @@ mod front_end;
 mod generate;
 mod hash;
 mod interpret;
-mod joins;
 mod lines;
 mod math;
-mod narrow;
-mod nulls;
+mod optimizer;
 pub mod pieces;
 mod pipeline;
 mod plan;
@@ -33,19 +30,19 @@ mod text;
 mod windows;
 pub mod zstd;
 
-pub use build::{CopiedLink, Fetching, LastStage, MOST_WORDS_TO_MOVE, MarkingStage, RunningStage, SampledTable, Side, SideColumn, SideScan, StoredOrder, StoredStage};
+pub use build::{CopiedLink, Fetching, LastStage, MOST_WORDS_TO_MOVE, MarkingStage, RunningStage, SampledTable, SideColumn, SideScan, StoredOrder, StoredStage};
 pub use calendar::{DAY, DateFunction, civil, days};
 pub use decode::{DECODE_SLACK, DecodeFn, Decoder, DeltaState, MAX_CODE_WIDTH, MAX_DECIMAL_BYTES, TimeUnit};
 pub use decode_text::{TEXT_DECODE_SLACK, TextDecodeFn, TextDecoder, TextInput};
-pub use extremes::{ExtremeColumn, OverExtremes};
+pub use optimizer::extremes::{ExtremeColumn, OverExtremes};
 pub use finder::{BUCKET, CopyFn, CopyState, KEYS_IN_BUCKET, KeyBucket, KeyFindFn, KeyFinder, KeyShape, KeyState, copy_matches, filter_bits, hash_key};
 pub use floats::FloatFunction;
-pub use front_end::{Statement, parse};
+pub use front_end::Statement;
 pub use generate::{
     CONCAT_SLACK, ColumnBatch, DIVISION_BY_ZERO, DONE, GroupState, NewText, OUT_OF_RANGE, PipelineFn, ROWS_PER_STEP, SUM_OVERFLOW, TextRoom, constants,
 };
 pub use interpret::{NumberedRows, Results, Rows};
-pub use joins::{ByRow, Estimates, Finished, GroupedRows, JoinKey, JoinRule, JoinTable, Joins, KeyValues, Left, Link, LinkKind, Progress, Running, Stage, find as find_finished, independent};
+pub use optimizer::joins::{AtOnce, ByRow, ByRows, Choosing, Estimates, Finished, JoinKey, JoinRule, JoinStep, JoinTable, Joins, KeyValues, Left, Link, LinkKind, Progress, Running, Stage, find as find_finished};
 pub use lines::{ConvertFn, Converter, Fields, Guess, LINES_SLACK, NullsFn, csv, ends, json, parse as parse_value};
 pub use pipeline::{
     BestText, Check, Code, ColumnSource, Field, FieldType, FirstKey, FirstOfGroups, FirstText, GroupTable, Grouped, Grouping, Input, JoinedColumn, JoinedValue, Keeps,
@@ -53,12 +50,12 @@ pub use pipeline::{
     Pipelines, RangeEnd, RangeFilter, RowFilter, RowsToSort, RunningGroups, Scan, Select, SortedGroups, Step, TextPart, Totals, Value, Ways, Searched, Slid, Windows, merged_spread,
 };
 pub use plan::{
-    Aggregate, Arithmetic, Bounds, Column, ColumnType, Comparison, Condition, Exact, Excluded, Expr, ExprKind, FirstOfKeys, Frame, FrameEnd, FrameLimit, FrameUnits, JoinInput, JoinKind, JoinTree, KeyCondition, KeySet, Plan, PLACES_IN_MORSEL, Schema, SortKey, Spread, TextCondition, TextOfRows, Type, UnsupportedColumn, WindowFunction, WindowPlace, WindowValue,
+    Aggregate, Arithmetic, Bounds, Column, ColumnType, Comparison, Condition, Estimate, Exact, Excluded, Expr, ExprKind, Facts, FirstOfKeys, Frame, FrameEnd, FrameLimit, FrameUnits, JoinInput, JoinKind, JoinTree, KeyCondition, KeySet, Plan, PLACES_IN_MORSEL, Schema, SortKey, Spread, TextCondition, TextOfRows, Type, UnsupportedColumn, WindowFunction, WindowPlace, WindowValue,
     conversion_can_fail, converted, float_order, from_float_order,
 };
-pub use narrow::Narrowing;
 pub use print::{printed, write_value};
-pub use program::{Compared, Constants, First, FirstOfEach, Known, Origin, Program, Query, SubqueryId, Wanted};
+pub use optimizer::{FrontEnd, Optimization, OptimizerOptions, Outcome, Part, Planner, Source, Stored, SubqueryFilters, Then};
+pub use program::{Compared, Constants, First, FirstOfEach, Known, Named, Origin, Program, Query, Side, SubqueryId, Wanted};
 pub use snappy::{FIRST_CHUNK, SNAPPY_SLACK, SNAPPY_TAIL, Snappy, SnappyFn, SnappyState, SnappyTables};
 pub use sort::{GroupBounds, KNOWN_TEXTS, KnownText, Place, SortFn, SortState, Sorter, SplitNode, SplitTree, logarithm, string_word};
 pub use text::json as json_values;
@@ -110,3 +107,17 @@ impl Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// For a statement that is a single query, also after merging its subqueries. `schema_of` looks up a table by name. It's called once
+/// for each of them.
+pub fn parse<E: From<Error>>(sql: &str, schema_of: impl FnMut(&str) -> std::result::Result<Schema, E>) -> std::result::Result<Query, E> {
+    let statement = Statement::new(sql)?;
+    let schemas = statement.tables().iter().map(|name| &name[..]).map(schema_of).collect::<std::result::Result<Vec<Schema>, E>>()?;
+    let options = OptimizerOptions::default();
+    let front_end = |known: &Known| statement.program(&schemas, known);
+    let mut planner = Planner::new(&front_end, vec![Source::default(); schemas.len()], &options)?;
+    match planner.next()? {
+        Some(Part { plan, then: Then::Return(names), .. }) => Ok(Query::new(plan, names)),
+        _ => Err(Error::Unsupported("subqueries that have to run on their own".into()).into()),
+    }
+}

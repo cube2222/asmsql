@@ -38,7 +38,7 @@ impl Kept {
 
 impl<'a> Shared<'a> {
     pub fn new(plan: &'a StoredStage, table: &JoinTable, stored: &Stored) -> Self {
-        let columns = plan.columns.iter().map(|(number, position)| (*position, Kept::Column(*number, table.schema.columns[*number].ty)));
+        let columns = plan.columns.iter().map(|(number, position)| (*position, Kept::Column(*number, table.facts.columns[*number].ty)));
         // For the others, it's enough that there was a match.
         let matches = plan.matches.iter().filter(|(table, _)| find(stored, *table).is_needed).map(|(table, source)| (position(&plan.scan, *source), Kept::Match(*table)));
         let marks = plan.marks.iter().map(|(link, source)| (position(&plan.scan, *source), Kept::Mark(*link)));

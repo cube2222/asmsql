@@ -18,16 +18,28 @@ pub struct RandomFile {
     pub layout: String,
 }
 
-/// Writes some rows of a table. `exotic` also uses what DuckDB can't read.
-pub fn write(columns: &[TestColumn], rows: Range<usize>, exotic: bool, random: &mut Random) -> RandomFile {
+/// What a file has apart from the values.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Contents {
+    /// Exactly these columns, in this order.
+    Same,
+    /// The columns in any order, with others in between.
+    Mixed,
+    /// The same, and also what DuckDB can't read.
+    Exotic,
+}
+
+/// Writes some rows of a table.
+pub fn write(columns: &[TestColumn], rows: Range<usize>, contents: Contents, random: &mut Random) -> RandomFile {
     let old_statistics = random.below(4) == 0;
-    let mut writer = Writer { random, exotic, old_statistics, bytes: b"PAR1".to_vec(), layout: format!("file with rows {rows:?}\n") };
+    let mut writer = Writer { random, is_mixed: contents != Contents::Same, exotic: contents == Contents::Exotic, old_statistics, bytes: b"PAR1".to_vec(), layout: format!("file with rows {rows:?}\n") };
     writer.file(columns, rows);
     RandomFile { bytes: writer.bytes, layout: writer.layout }
 }
 
 struct Writer<'a> {
     random: &'a mut Random,
+    is_mixed: bool,
     exotic: bool,
     /// Whether the bounds in statistics are only in the fields that older writers used.
     old_statistics: bool,
@@ -249,14 +261,18 @@ impl Writer<'_> {
         self.bytes.extend(b"PAR1");
     }
 
-    /// The columns in any order, with others in between.
+    /// All columns, and others in between.
     fn fields<'a>(&mut self, columns: &'a [TestColumn], rows: &Range<usize>) -> Vec<Field<'a>> {
         let mut fields = vec![];
         for column in columns {
             // Whether a column is required can differ between files.
             let has_nulls = column.values[rows.clone()].contains(&None);
             let field = Field::Column { column, optional: has_nulls || self.chance(2), physical: self.physical(column) };
-            fields.insert(self.random.below(fields.len() + 1), field);
+            let place = if self.is_mixed { self.random.below(fields.len() + 1) } else { fields.len() };
+            fields.insert(place, field);
+        }
+        if !self.is_mixed {
+            return fields;
         }
         for i in 0..self.random.below(3) {
             let other = self.other_field(&format!("other{i}"));

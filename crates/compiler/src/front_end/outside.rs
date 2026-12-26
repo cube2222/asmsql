@@ -14,7 +14,7 @@ use sqlparser::{
     ast::{self, Ident, ObjectNamePart, SetExpr, Visitor, VisitorMut},
     tokenizer::Location,
 };
-use std::ops::ControlFlow;
+use std::{collections::HashSet, ops::ControlFlow};
 
 /// Comes before the name of the function. A name in SQL can only have a space within quotes.
 const MARK: &str = "outer query";
@@ -107,6 +107,8 @@ pub struct FindAggregates {
     /// How many subqueries it's in.
     subqueries: usize,
     pub found: Vec<ast::Expr>,
+    /// The same ones. Some statements have hundreds of them.
+    known: HashSet<ast::Expr>,
 }
 
 impl Visitor for FindAggregates {
@@ -127,7 +129,7 @@ impl Visitor for FindAggregates {
             && marks(function) == self.subqueries
         {
             let own = (0..self.subqueries).fold(expr.clone(), |expr, _| seen_from_outside(&expr));
-            if matches!(&own, ast::Expr::Function(function) if is_aggregate(function)) && !self.found.contains(&own) {
+            if matches!(&own, ast::Expr::Function(function) if is_aggregate(function)) && self.known.insert(own.clone()) {
                 self.found.push(own);
             }
         }

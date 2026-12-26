@@ -176,12 +176,13 @@ const TYPES: [Type; 7] =
 /// The name of columns with floats that have few digits, so that their sum is the same in any order.
 const EXACT: &str = "exact";
 
-fn float_column(i: usize, random: &mut Random) -> Column {
+fn float_column(i: usize, random: &mut Random) -> (String, Column) {
     let ty = random.pick(&[Type::Float32, Type::Float64]);
     let is_exact = random.chance(60);
-    let any = Column::new(if is_exact { format!("{EXACT}{i}") } else { format!("f{i}") }, ty, random.chance(50));
+    let (name, any) = (if is_exact { format!("{EXACT}{i}") } else { format!("f{i}") }, Column::any(ty, random.chance(50)));
     let order = |float: f64| float_order(converted(float.to_bits() as i64, Type::Float64, ty).unwrap(), ty.stored());
-    if is_exact && random.chance(50) { Column { min: order(-1000.0), max: order(1000.0), ..any } } else { any }
+    let few = Bounds { min: order(-1000.0), max: order(1000.0), ..any.bounds };
+    (name, if is_exact && random.chance(50) { Column::new(ty, few) } else { any })
 }
 
 fn schema(random: &mut Random) -> Schema {
@@ -202,17 +203,17 @@ fn schema(random: &mut Random) -> Schema {
             _ => limits,
         };
         let (min, max) = (min.clamp(limits.min, limits.max), max.clamp(limits.min, limits.max));
-        Column { min, max, ..Column::new(format!("c{i}"), ty, random.chance(50)) }
+        (format!("c{i}"), Column::new(ty, Bounds { min, max, nullable: random.chance(50) }))
     });
-    let columns = columns.collect();
-    Schema { most_rows: random.pick(&[1000, 1 << 31, 1 << 33]), estimated_rows: random.pick(&[0, 1000, 1 << 33]), columns, unsupported: vec![] }
+    let (names, columns): (Vec<String>, Vec<Column>) = columns.unzip();
+    Schema::new(names, Facts { most_rows: random.pick(&[1000, 1 << 31, 1 << 33]), estimated_rows: Estimate(random.pick(&[0, 1000, 1 << 33])), columns })
 }
 
 /// Replaces some of the columns.
 fn with_types(mut schema: Schema, types: &[Type], random: &mut Random) -> Schema {
-    for column in &mut schema.columns {
+    for column in &mut schema.facts.columns {
         if column.ty == Type::Int64 && random.chance(50) {
-            *column = Column::new(column.name.clone(), random.pick(types), column.nullable);
+            *column = Column::any(random.pick(types), column.bounds.nullable);
         }
     }
     schema
@@ -244,9 +245,9 @@ impl Expressions<'_> {
     }
 
     fn over_table<'a>(random: &'a mut Random, schema: &Schema) -> Expressions<'a> {
-        let is_exact = |(i, column): (usize, &Column)| column.name.starts_with(EXACT).then(|| Expr::column(i, column.ty));
-        let exact = schema.columns.iter().enumerate().filter_map(is_exact).collect();
-        Expressions { exact, parses: true, ..Expressions::new(random, schema.columns.iter().map(|column| column.ty)) }
+        let is_exact = |(i, name): (usize, &String)| name.starts_with(EXACT).then(|| Expr::column(i, schema.facts.columns[i].ty));
+        let exact = schema.names.iter().enumerate().filter_map(is_exact).collect();
+        Expressions { exact, parses: true, ..Expressions::new(random, schema.facts.columns.iter().map(|column| column.ty)) }
     }
 
     fn constant(&mut self) -> Expr {
@@ -569,21 +570,20 @@ fn plan(random: &mut Random, schema: &Schema, grouped: bool) -> Plan {
 }
 
 /// The pipelines of a plan, and what its table is like. In some cases, the plan is about the rows of several tables, and this is one of them.
-fn pipelines(random: &mut Random, plan: &Plan, hash_mask: u32) -> Result<(Pipelines, Schema)> {
-    let Plan::Scan { schema, .. } = plan.source() else { panic!() };
+fn pipelines(random: &mut Random, plan: &Plan, schema: &Schema, hash_mask: u32) -> Result<(Pipelines, Schema)> {
     if random.chance(60) {
         return Ok((Pipelines::new(plan, hash_mask)?, schema.clone()));
     }
-    let mut sides: Vec<Side> = (0..1 + random.below(3)).map(|_| side(random, schema)).collect();
+    let (sides, mut schemas): (Vec<Side>, Vec<Schema>) = (0..1 + random.below(3)).map(|_| side(random, schema)).unzip();
     let number = random.below(sides.len());
-    Ok((Pipelines::over_sides(plan, &sides, hash_mask)?.swap_remove(number), sides.swap_remove(number).schema))
+    Ok((Pipelines::over_sides(plan, &sides, hash_mask)?.swap_remove(number), schemas.swap_remove(number)))
 }
 
 /// A table where the columns of a query are other columns, constants, or calculated.
-fn side(random: &mut Random, query: &Schema) -> Side {
+fn side(random: &mut Random, query: &Schema) -> (Side, Schema) {
     let mut own = with_types(schema(random), &[Type::Text], random);
-    let columns = query.columns.iter().map(|column| {
-        let ty = column.ty;
+    let columns = query.names.iter().zip(&query.facts.columns).map(|(name, column)| {
+        let Column { ty, bounds: Bounds { min, max, .. } } = *column;
         let mut table = Expressions::over_table(random, &own);
         let value = match table.random.below(10) {
             0 => Some(Expr::null(ty)),
@@ -600,22 +600,23 @@ fn side(random: &mut Random, query: &Schema) -> Side {
             _ => None,
         };
         value.unwrap_or_else(|| {
-            let (nullable, middle) = (random.chance(50), column.min / 2 + column.max / 2);
-            let ranges = [(column.min, column.max), (column.min, middle), (middle, column.max), (column.min, column.min)];
+            let (nullable, middle) = (random.chance(50), min / 2 + max / 2);
+            let ranges = [(min, max), (min, middle), (middle, max), (min, min)];
             // The test data goes by the name of a column with floats, and not by its bounds.
             let (min, max) = if ty.is_float() { ranges[0] } else { random.pick(&ranges) };
-            own.columns.push(Column { nullable, min, max, ..column.clone() });
-            Expr::column(own.columns.len() - 1, ty)
+            own.names.push(name.clone());
+            own.facts.columns.push(Column::new(ty, Bounds { min, max, nullable }));
+            Expr::column(own.names.len() - 1, ty)
         })
     });
     let columns = columns.collect();
     let filter = random.chance(50).then(|| Expressions::over_table(random, &own).condition(2));
-    Side { schema: own, filter, columns }
+    (Side { origin: Origin::Table(0), facts: own.facts.clone(), filter, columns }, own)
 }
 
 /// The table, usually with a filter.
 fn scan(table: &mut Expressions, schema: &Schema) -> Plan {
-    let input = Plan::Scan { origin: Origin::Table(0), schema: schema.clone() };
+    let input = Plan::Scan { origin: Origin::Table(0), facts: schema.facts.clone() };
     if table.random.chance(20) {
         return input;
     }
@@ -695,15 +696,15 @@ impl Batch {
     fn new(columns: &[PipelineColumn], schema: &Schema, nulls: bool, random: &mut Random) -> Batch {
         let rows = random.below(40);
         // Functions of a column are null in the same rows.
-        let is_null: Vec<Vec<bool>> = schema.columns.iter().map(|column| {
-            let percent = if nulls && column.nullable { random.pick(&[0, 10, 90, 100]) } else { 0 };
+        let is_null: Vec<Vec<bool>> = schema.facts.columns.iter().map(|column| {
+            let percent = if nulls && column.bounds.nullable { random.pick(&[0, 10, 90, 100]) } else { 0 };
             (0..rows).map(|_| random.below(100) < percent).collect()
         }).collect();
         let few = 1 + random.below(TEXTS.1.len());
-        let texts: Vec<Vec<Text>> = schema.columns.iter().map(|_| (0..rows).map(|_| random.pick(&TEXTS.1[..few])).collect()).collect();
+        let texts: Vec<Vec<Text>> = schema.facts.columns.iter().map(|_| (0..rows).map(|_| random.pick(&TEXTS.1[..few])).collect()).collect();
         let errors = random.pick(&[0, 0, 0, 5]);
         let column = |c: &PipelineColumn| {
-            let column = &schema.columns[c.number];
+            let column = &schema.facts.columns[c.number];
             let value = |row: usize, random: &mut Random| match (&c.function, column.ty) {
                 _ if let Some((op, sides)) = c.comparison => {
                     let [left, right] = sides.map(|side| {
@@ -724,13 +725,13 @@ impl Batch {
                 }
                 (Some(function), _) => [function.apply(&argument(columns, &texts, c, row)), 0],
                 (_, Type::Text) => numbers(texts[c.number][row]),
-                (_, Type::Float32 | Type::Float64) if !column.name.starts_with(EXACT) => [random_float(random, column.ty), 0],
-                (_, Type::Float32 | Type::Float64) if (column.min, column.max) == Column::widest(column.ty) && random.chance(2) => {
+                (_, Type::Float32 | Type::Float64) if !schema.names[c.number].starts_with(EXACT) => [random_float(random, column.ty), 0],
+                (_, Type::Float32 | Type::Float64) if (column.bounds.min, column.bounds.max) == Column::widest(column.ty) && random.chance(2) => {
                     let float = random.pick(&[f64::INFINITY, f64::NEG_INFINITY, f64::NAN, -f64::NAN]);
                     [converted(float.to_bits() as i64, Type::Float64, column.ty).unwrap(), 0]
                 }
                 (_, Type::Float32 | Type::Float64) => [exact_float(random, column.ty), 0],
-                _ => [random.between(column.min, column.max), 0],
+                _ => [random.between(column.bounds.min, column.bounds.max), 0],
             };
             // Comparisons are null where one of the sides is.
             let sides = c.comparison.map_or(vec![c.number], |(_, sides)| sides.map(|side| columns[side].number).to_vec());
@@ -872,7 +873,7 @@ fn totals() {
         let schema = schema(&mut random);
         let schema = with_types(schema, &[Type::Text], &mut random);
         let plan = plan(&mut random, &schema, false);
-        let (pipelines, schema) = self::pipelines(&mut random, &plan, u32::MAX).unwrap();
+        let (pipelines, schema) = self::pipelines(&mut random, &plan, &schema, u32::MAX).unwrap();
         let context = || format!("seed {seed}\n{pipelines}");
         let Kind::Totals(totals) = &pipelines.kind else { panic!() };
         let Totals { aggregates, texts, rows, output, .. } = &**totals;
@@ -935,7 +936,7 @@ fn totals() {
 
         // The tag is never 0.
         state[0] = 1;
-        let state = repeated(&state, &rows.layout, &totals.halves, times(&mut random, schema.most_rows));
+        let state = repeated(&state, &rows.layout, &totals.halves, times(&mut random, schema.facts.most_rows));
         failed_later += !check_output(rows, output, &[state], &mut random, &context) as usize;
     }
     println!("{failed} queries failed, and {failed_later} at the end");
@@ -1088,9 +1089,8 @@ fn best_groups_with_texts() {
 /// What's in place of a null can be any number, also one that isn't 0 or 1.
 #[test]
 fn conditions_with_nulls() {
-    let column = |name: &str, ty, nullable| Column { min: 0, max: 1, ..Column::new(name, ty, nullable) };
-    let columns = vec![column("k", Type::Int32, false), column("f", Type::Boolean, true), column("g", Type::Boolean, true)];
-    let schema = Schema { most_rows: 1000, estimated_rows: 1000, columns, unsupported: vec![] };
+    let columns = [(Type::Int32, false), (Type::Boolean, true), (Type::Boolean, true)].map(|(ty, nullable)| Column::new(ty, Bounds { min: 0, max: 1, nullable }));
+    let schema = Schema::new(["k", "f", "g"], Facts::exact(1000, columns.to_vec()));
     let sql = "SELECT k, sum(f OR g), count(f OR g), sum(f AND g), count(f AND g), max(f OR g), min(f AND NOT g) FROM t GROUP BY k";
     let query = parse(sql, |_| Ok::<_, Error>(schema.clone())).unwrap();
     let pipelines = Pipelines::new(&query.plan, u32::MAX).unwrap();
@@ -1112,11 +1112,12 @@ fn conditions_with_nulls() {
 /// after it only for those in the result.
 #[test]
 fn pipelines_know_whether_they_can_fail() {
-    let column = |name: &str, ty, min, max| Column { min, max, ..Column::new(name, ty, true) };
+    let column = |ty, min, max| Column::new(ty, Bounds { min, max, nullable: true });
     let (small, large) = ((0, 9), (i32::MIN as i64, i32::MAX as i64));
-    let columns = vec![column("small", Type::Int32, small.0, small.1), column("large", Type::Int32, large.0, large.1), column("wide", Type::Int64, i64::MIN, i64::MAX)];
+    let columns = vec![column(Type::Int32, small.0, small.1), column(Type::Int32, large.0, large.1), column(Type::Int64, i64::MIN, i64::MAX)];
+    let schema = Schema::new(["small", "large", "wide"], Facts::exact(1000, columns));
     let can_fail = |sql: &str| {
-        let query = parse(&format!("SELECT {sql}"), |_| Ok::<_, Error>(Schema { most_rows: 1000, estimated_rows: 1000, columns: columns.clone(), unsupported: vec![] })).unwrap();
+        let query = parse(&format!("SELECT {sql}"), |_| Ok::<_, Error>(schema.clone())).unwrap();
         let pipelines = Pipelines::new(&query.plan, u32::MAX).unwrap();
         pipelines.kind.output().can_fail
     };
@@ -1152,8 +1153,8 @@ fn pipelines_know_whether_they_can_fail() {
 /// With this many rows, not even the sum of 32-bit numbers has to fit.
 #[test]
 fn sums_over_huge_tables() {
-    let columns = vec![Column::new("a", Type::Int32, false)];
-    let query = parse("SELECT sum(a), avg(a) FROM t", |_| Ok::<_, Error>(Schema { most_rows: 1 << 40, estimated_rows: 1 << 40, columns: columns.clone(), unsupported: vec![] })).unwrap();
+    let schema = Schema::new(["a"], Facts::exact(1 << 40, vec![Column::any(Type::Int32, false)]));
+    let query = parse("SELECT sum(a), avg(a) FROM t", |_| Ok::<_, Error>(schema.clone())).unwrap();
     let pipelines = Pipelines::new(&query.plan, u32::MAX).unwrap();
     let Kind::Totals(totals) = &pipelines.kind else { panic!() };
     let mut results = Results { slots: vec![0; totals.rows.layout.fields.len()], ..Default::default() };
@@ -1301,7 +1302,7 @@ fn plain_rows() {
             table.columns.extend([Expr::place(), Expr::place()]);
         }
         let plan = ending(&mut table, input);
-        let Ok((pipelines, schema)) = pipelines(random, &plan, u32::MAX) else { continue };
+        let Ok((pipelines, schema)) = pipelines(random, &plan, &schema, u32::MAX) else { continue };
         tested += 1;
         let Kind::Rows(select) = &pipelines.kind else { panic!() };
         let Select { rows, output } = &**select;
@@ -2151,7 +2152,7 @@ fn groups() {
         // With few different hashes, most groups aren't in their own slot.
         let mask = random.pick(&[u32::MAX, u32::MAX, 0x8010_0000, 0]);
         let plan = plan(random, &schema, true);
-        let Ok((pipelines, schema)) = pipelines(random, &plan, mask) else { continue };
+        let Ok((pipelines, schema)) = pipelines(random, &plan, &schema, mask) else { continue };
         tested += 1;
         let Kind::Groups(grouped) = &pipelines.kind else { panic!() };
         let Grouped { scan, groupings, output, .. } = &**grouped;
@@ -2199,7 +2200,7 @@ fn groups() {
         // At one of the stages, the sums become much larger.
         // A later one may rely on a total being a single row.
         let has_total = groupings[..groupings.len() - 1].iter().any(|grouping| grouping.is_total);
-        let (large, times) = (if has_total { 0 } else { random.below(stages) }, times(random, schema.most_rows));
+        let (large, times) = (if has_total { 0 } else { random.below(stages) }, times(random, schema.facts.most_rows));
         for (number, grouping) in groupings.iter().enumerate() {
             let layout = &grouping.merge.layout;
             let is_only = groupings.iter().filter(|other| other.stage == grouping.stage).count() == 1;
@@ -2252,10 +2253,10 @@ fn groups() {
 #[test]
 fn layouts() {
     let types = |rows, max, sql: &str| {
-        let column = |name: &str, nullable, max: i64| Column { min: -max, max, ..Column::new(name, Type::Int64, nullable) };
-        let texts = [("s", false), ("t", true)].map(|(name, nullable)| Column::new(name, Type::Text, nullable));
-        let columns: Vec<Column> = [column("k", false, i64::MAX), column("n", true, max), column("v", false, max)].into_iter().chain(texts).collect();
-        let query = parse(sql, |_| Ok::<_, Error>(Schema { most_rows: rows, estimated_rows: rows, columns: Vec::clone(&columns), unsupported: vec![] })).unwrap();
+        let column = |nullable, max: i64| Column::new(Type::Int64, Bounds { min: -max, max, nullable });
+        let columns = vec![column(false, i64::MAX), column(true, max), column(false, max), Column::any(Type::Text, false), Column::any(Type::Text, true)];
+        let schema = Schema::new(["k", "n", "v", "s", "t"], Facts::exact(rows, columns));
+        let query = parse(sql, |_| Ok::<_, Error>(schema.clone())).unwrap();
         let pipelines = Pipelines::new(&query.plan, u32::MAX)?;
         let Kind::Groups(grouped) = &pipelines.kind else { panic!() };
         let layout = &grouped.groupings.last().unwrap().merge.layout;

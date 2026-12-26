@@ -36,15 +36,14 @@ mod union;
 mod zstd;
 
 pub use batch::Filtering;
-pub use compiler::{Column, ColumnType, Estimates, Finished, JoinRule, Joins, Left, Link, LinkKind, Progress, Schema, Stage, Type};
+pub use compiler::{AtOnce, Bounds, ByRows, Column, ColumnType, Estimate, Estimates, Facts, Optimization, OptimizerOptions, SubqueryFilters, Finished, JoinRule, Joins, Left, Link, LinkKind, Progress, Schema, Stage, Type};
 pub use groups::{GroupOptions, MergeEarly, Strategy};
-pub use joins::{AtOnce, ByRows, JoinOptions, JoinedRows, KeyFilters, Tables};
+pub use joins::{JoinOptions, JoinedRows, KeyFilters, Tables};
 pub use kernels::Compiled;
 pub use lines::{LineFormat, LineOptions, LineTable};
 pub use memory::{MemoryColumn, MemoryTable};
 pub use parquet::ParquetTable;
 pub use process::{allow_many_files, use_large_regions};
-pub use program::{SubqueryFilters, SubqueryOptions};
 pub use result::{QueryResult, Rows, Value};
 pub use s3::S3Options;
 pub use schedule::Cancel;
@@ -124,7 +123,16 @@ impl Table {
             Table::Memory(table) => table.schema(),
             Table::Parquet(table) => table.schema(),
             Table::Lines(table) => table.schema(),
-            Table::Union(table) => table.schema(),
+            Table::Union(_) => unreachable!("only queries have these"),
+        }
+    }
+
+    fn facts(&self) -> Facts {
+        match self {
+            Table::Memory(table) => table.facts(),
+            Table::Parquet(table) => table.facts(),
+            Table::Lines(table) => table.facts(),
+            Table::Union(table) => table.facts(),
         }
     }
 
@@ -144,7 +152,7 @@ impl Table {
         match self {
             Table::Parquet(table) => table.needed_rows(scan),
             Table::Union(table) => table.scans(scan).map(|(table, side)| table.needed_rows(&side.scan)).sum(),
-            _ => self.schema().estimated_rows,
+            _ => self.facts().estimated_rows.0,
         }
     }
 
@@ -219,7 +227,7 @@ pub struct Options {
     pub groups: GroupOptions,
     pub sort: SortOptions,
     pub joins: JoinOptions,
-    pub subqueries: SubqueryOptions,
+    pub optimizer: OptimizerOptions,
     pub s3: S3Options,
     pub lines: LineOptions,
 }
@@ -237,7 +245,7 @@ impl Default for Options {
             groups: GroupOptions::default(),
             sort: SortOptions::default(),
             joins: JoinOptions::default(),
-            subqueries: SubqueryOptions::default(),
+            optimizer: OptimizerOptions::default(),
             s3: S3Options::default(),
             lines: LineOptions::default(),
         }
@@ -328,7 +336,7 @@ impl Engine {
         let before = (Compiled::so_far(), JoinedRows::so_far());
         let statement = Statement::new(sql)?;
         let tables = statement.tables().iter().map(|name| self.table(name, cancel)).collect::<Result<Vec<_>>>()?;
-        let (rows, names) = Execution::run(self, &statement, &tables, &QueryMemory::new(self.options.query_memory), cancel)?;
+        let (rows, names) = Execution::new(self, &tables, &QueryMemory::new(self.options.query_memory)).run(&statement, cancel)?;
         // Unmapping files that were opened for this query takes a while, and nobody has to wait for it.
         self.io.spawn_blocking(move || drop(tables));
         Ok(QueryResult { names, rows, compiled: Compiled::so_far().since(before.0), joined: JoinedRows::so_far().since(before.1) })

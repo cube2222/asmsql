@@ -11,8 +11,8 @@
 //! Every row of `v` needs a group for that, even if nothing was added to it. That's why they also come on their own after all pairs, with
 //! nulls for all other tables. The groups are numbered by the rows of `v`, and one without any pair up to it isn't in the result.
 
-use super::{ColumnOf, Joins};
-use crate::{Aggregate, Comparison, Expr, ExprKind, Finished, Plan, Stage, Type, joins::find, program::operators};
+use super::{ColumnOf, Joins, find};
+use crate::{Aggregate, Comparison, Expr, ExprKind, Finished, Plan, Stage, Type};
 use std::collections::BTreeSet;
 
 /// A query that can run like this.
@@ -37,7 +37,7 @@ impl Joins {
     }
 
     fn running(&self) -> Option<Running> {
-        let above = operators(&self.rest);
+        let above = self.rest.operators();
         let [Plan::Aggregate { keys, sets, aggregates, .. }, above @ ..] = &above[..] else { return None };
         if !sets.is_empty() || !self.links.is_empty() || !self.late.is_empty() {
             return None;
@@ -82,12 +82,7 @@ impl Joins {
             [Plan::Filter { predicate, .. }, above @ ..] => (has_pairs.and(moved(predicate)), above),
             above => (has_pairs, above),
         };
-        let (mut plan, mut is_first) = (groups.filtered(Some(having)), true);
-        for operator in above {
-            plan = if is_first { operator.again(plan, &moved) } else { operator.again(plan, &Expr::clone) };
-            is_first &= !operator.has_own_columns();
-        }
-        Running { table, rest: plan, key }
+        Running { table, rest: groups.filtered(Some(having)).then(above, &moved), key }
     }
 
     /// Whether the last stage can do that, if everything before it is finished: the rows have to be sorted, all of them different, and

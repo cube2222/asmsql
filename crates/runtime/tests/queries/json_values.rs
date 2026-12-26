@@ -205,7 +205,7 @@ fn random_values() {
         for (number, (name, open)) in data.tables(&directory).into_iter().enumerate() {
             for (kind, engine) in engines.iter_mut().skip((number + seed as usize) % 4).step_by(4) {
                 let table = open(engine);
-                assert_eq!(table.schema().columns.iter().map(|column| column.ty).collect::<Vec<_>>()[1..], [Type::Json, Type::Json], "{name}");
+                assert_eq!(table.schema().facts.columns.iter().map(|column| column.ty).collect::<Vec<_>>()[1..], [Type::Json, Type::Json], "{name}");
                 engine.add("t", table);
                 for (query, expected) in queries.iter().zip(&expected) {
                     check(&format!("{query}, from {name} with {kind}"), engine.query(query), expected);

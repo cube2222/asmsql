@@ -1624,7 +1624,7 @@ fn only_rows_that_pass_can_fail() {
         // Conditions are only decided from left to right in a filter.
         "SELECT count(k <> 2 AND i * i > 0), max(k <> 2 AND i * i > 0) FROM t",
         "SELECT k, i + 1 FROM t GROUP BY k, i + 1",
-        "SELECT k, max(i + 1) FROM t GROUP BY k HAVING k <> 2",
+        "SELECT k, max(i + 1) FROM t GROUP BY k HAVING min(k) <> 2",
         "SELECT max(i) + 1 FROM t",
         "SELECT max(x) FROM (SELECT i + 1 AS x FROM t)",
         "SELECT count(*) FROM (SELECT k, i * i AS x FROM t WHERE k > 1) WHERE x > 0",
@@ -1645,6 +1645,8 @@ fn only_rows_that_pass_can_fail() {
         ("SELECT count(*) FROM (SELECT k, i * i AS x FROM t) WHERE x > 0 AND k <> 2", "2"),
         ("SELECT count(*) FROM (SELECT * FROM (SELECT k, i * i AS x FROM t) WHERE x > 0) WHERE k <> 2", "2"),
         ("SELECT max(k) FROM (SELECT k, i * i AS x, 1 // (k - k) AS y FROM t)", "3"),
+        // Groups that a condition about keys removes aren't even there.
+        ("SELECT max(n) FROM (SELECT k, max(i + 1) AS n FROM t GROUP BY k HAVING k <> 2)", "6"),
         // Here, no value has to be calculated.
         ("SELECT count(i + 1) FROM t", "3"),
         ("SELECT count(i * i BETWEEN 5 AND 10) FROM t", "3"),

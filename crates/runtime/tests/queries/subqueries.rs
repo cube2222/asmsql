@@ -1,8 +1,8 @@
 //! Subqueries of all kinds, compared with DuckDB. Random ones are nested up to five levels deep, in every place where an expression
 //! can be.
 
-use crate::{common::*, joins::{compare_real, tpch_query}, memory::table, orders::random_rule};
-use runtime::{Engine, JoinOptions, JoinRule, MemoryColumn, MemoryTable, Options, SubqueryFilters, SubqueryOptions, Type};
+use crate::{common::*, joins::{compare_real, tpch_query}, memory::table, once::{OnceFile, add_once}, orders::random_rule};
+use runtime::{Engine, JoinOptions, JoinRule, MemoryColumn, MemoryTable, Optimization, OptimizerOptions, Options, SubqueryFilters, Type};
 use std::{
     collections::BTreeMap,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -390,10 +390,17 @@ struct From {
     names: Vec<Named>,
 }
 
-/// Engines that run subqueries in different ways: with and without a filter from the query around them, and for all keys or just for the
-/// values that the outer rows have. They also read tables in different orders.
-fn all_ways(seed: u64) -> Vec<Engine> {
-    let default = SubqueryOptions::default();
+/// Engines that run subqueries in different ways, all with the same tables.
+struct Ways {
+    engines: Vec<(String, Engine)>,
+    /// The tables of the last one, which can only be read once.
+    files: Vec<Arc<OnceFile>>,
+}
+
+/// With and without a filter from the query around them, and for all keys or just for the values that the outer rows have. They also read tables in
+/// different orders, and go without some optimizations.
+fn all_ways(seed: u64, tables: &[Vec<TestColumn>]) -> Ways {
+    let default = OptimizerOptions::default();
     let usual = JoinOptions::default().rule;
     // With many tables, it takes too long to find any order that's possible.
     let random = |seed: u64| {
@@ -401,13 +408,43 @@ fn all_ways(seed: u64) -> Vec<Engine> {
         let rule: JoinRule = Arc::new(move |joins, finished, estimates| if joins.tables.len() > 12 { usual(joins, finished, estimates) } else { random(joins, finished, estimates) });
         JoinOptions { rule, ..Default::default() }
     };
+    let one = Optimization::ALL[seed as usize % Optimization::ALL.len()];
+    let without = |without: &[Optimization]| OptimizerOptions { without: without.iter().copied().collect(), ..default.clone() };
     let options = [
-        (default, JoinOptions::default()),
-        (SubqueryOptions { filters: SubqueryFilters::Never, ..default }, JoinOptions::default()),
-        (SubqueryOptions { filters: SubqueryFilters::Always, ..default }, random(seed)),
-        (SubqueryOptions { only_outer_values: true, ..default }, random(seed + 1)),
+        ("usual".to_string(), default.clone(), JoinOptions::default()),
+        ("filters never".into(), OptimizerOptions { filters: SubqueryFilters::Never, ..default.clone() }, JoinOptions::default()),
+        ("filters always".into(), OptimizerOptions { filters: SubqueryFilters::Always, ..default.clone() }, random(seed)),
+        ("only outer values".into(), OptimizerOptions { only_outer_values: true, ..default.clone() }, random(seed + 1)),
+        (format!("without {one:?}"), without(&[one]), JoinOptions::default()),
+        ("without any optimization".into(), without(&Optimization::ALL), JoinOptions::default()),
+        ("tables that can only be read once".into(), default.clone(), JoinOptions::default()),
     ];
-    options.into_iter().enumerate().map(|(i, (subqueries, joins))| Engine::new(Options { threads: 1 + i % 3, subqueries, joins, ..Default::default() })).collect()
+    Ways::new(options.into(), seed, tables)
+}
+
+/// The usual one, one without each of the optimizations, one without all of them, and one with tables that can only be read once.
+fn without_each(seed: u64, tables: &[Vec<TestColumn>]) -> Ways {
+    let without = |without: &[Optimization]| OptimizerOptions { without: without.iter().copied().collect(), ..Default::default() };
+    let mut options = vec![("usual".to_string(), OptimizerOptions::default())];
+    options.extend(Optimization::ALL.iter().map(|one| (format!("without {one:?}"), without(&[*one]))));
+    options.push(("without any optimization".into(), without(&Optimization::ALL)));
+    options.push(("tables that can only be read once".into(), OptimizerOptions::default()));
+    Ways::new(options.into_iter().map(|(name, options)| (name, options, JoinOptions::default())).collect(), seed, tables)
+}
+
+impl Ways {
+    /// The tables of the last one can only be read once.
+    fn new(options: Vec<(String, OptimizerOptions, JoinOptions)>, seed: u64, tables: &[Vec<TestColumn>]) -> Ways {
+        let engine = |(i, (name, optimizer, joins))| (name, Engine::new(Options { threads: 1 + i % 3, optimizer, joins, ..Default::default() }));
+        let mut engines: Vec<(String, Engine)> = options.into_iter().enumerate().map(engine).collect();
+        let (last, others) = engines.split_last_mut().unwrap();
+        for (_, engine) in others {
+            TABLES.iter().zip(tables).for_each(|(name, columns)| engine.add(*name, table(columns)));
+        }
+        let mut random = Random(seed);
+        let files = TABLES.iter().zip(tables).map(|(name, columns)| add_once(&mut last.1, name, columns, seed % 2 == 0, &mut random)).collect();
+        Ways { engines, files }
+    }
 }
 
 /// How queries did.
@@ -443,10 +480,11 @@ fn message(error: Box<dyn std::any::Any + Send>) -> String {
 }
 
 /// Runs queries on all engines, and compares them with DuckDB.
-fn compare(engines: &[Engine], queries: &[String], expected: Vec<Result<Vec<Row>, String>>, outcome: &mut Outcome) {
+fn compare(ways: &Ways, queries: &[String], expected: Vec<Result<Vec<Row>, String>>, outcome: &mut Outcome) {
     for (query, expected) in queries.iter().zip(expected) {
-        for (way, engine) in engines.iter().enumerate() {
-            let named = format!("{query} -- way {way}");
+        for (way, engine) in &ways.engines {
+            let named = format!("{query} -- {way}");
+            ways.files.iter().for_each(|file| file.start());
             let ours = match catch_unwind(AssertUnwindSafe(|| engine.query(query))) {
                 Ok(ours) => ours,
                 Err(error) => {
@@ -487,11 +525,8 @@ fn try_queries() {
     let tables = random_tables(&mut Random(seed));
     let directory = Directory::new("subqueries-try");
     let setup: String = TABLES.iter().zip(&tables).map(|(name, columns)| create_named_table(name, columns, &directory.0)).collect();
-    let mut engines = all_ways(seed);
-    for engine in &mut engines {
-        TABLES.iter().zip(&tables).for_each(|(name, columns)| engine.add(*name, table(columns)));
-    }
-    let engine = &engines[std::env::var("SUBQUERY_WAY").map_or(0, |way| way.parse().unwrap())];
+    let ways = all_ways(seed, &tables);
+    let (_, engine) = &ways.engines[std::env::var("SUBQUERY_WAY").map_or(0, |way| way.parse().unwrap())];
     for (query, expected) in queries.iter().zip(results(&setup, &queries)) {
         let sorted = |mut rows: Vec<Row>| {
             rows.sort();
@@ -501,29 +536,40 @@ fn try_queries() {
     }
 }
 
-/// `SUBQUERY_SEED` and `SUBQUERY_SETS` are for longer hunts.
+/// Random queries over tables with these names, with and without each of the optimizations. For longer hunts, there are `SUBQUERY_SEED` and `SUBQUERY_SETS`.
+pub fn compare_without_each(name: &str, query: impl Fn(&mut Random, &[&str]) -> String) {
+    let outcome = compare_random(name, without_each, |random| (0..100).map(|_| query(random, &TABLES)).collect());
+    let Outcome { same, unsupported, only_fails_in_duckdb, wrong, .. } = outcome;
+    println!("{same} are the same, and {only_fails_in_duckdb} only fail in DuckDB");
+    assert!(wrong.0.is_empty(), "these are wrong: {wrong:#?}");
+    assert!(unsupported.0.is_empty(), "{unsupported:#?}");
+}
+
 fn random_subqueries(correlated: Correlated) {
+    let queries = |random: &mut Random| (0..100).map(|i| Generator { random, correlated, aliases: 0 }.statement(i % 6)).collect();
+    let Outcome { same, unsupported, only_fails_in_duckdb, has_several_rows, wrong } = compare_random(&format!("{correlated:?}"), all_ways, queries);
+    println!("{same} are the same, {only_fails_in_duckdb} only fail in DuckDB, and these aren't supported: {unsupported:#?}");
+    assert!(wrong.0.is_empty(), "these are wrong: {wrong:#?}");
+    assert!(same > 10 * only_fails_in_duckdb, "too many of them fail in DuckDB");
+    assert!(same > 100 * has_several_rows, "{has_several_rows} of them fail because of several rows");
+}
+
+/// `SUBQUERY_SEED` and `SUBQUERY_SETS` are for longer hunts.
+fn compare_random(name: &str, ways: fn(u64, &[Vec<TestColumn>]) -> Ways, queries: impl Fn(&mut Random) -> Vec<String>) -> Outcome {
     let number = |name: &str, usual: u64| std::env::var(name).map_or(usual, |value| value.parse().unwrap());
     let (seed, sets) = (number("SUBQUERY_SEED", 1), number("SUBQUERY_SETS", 6));
     let mut outcome = Outcome::default();
     for seed in seed..seed + sets {
         let mut random = Random(seed);
         let tables = random_tables(&mut random);
-        let directory = Directory::new(&format!("subqueries-test-{correlated:?}-{seed}"));
+        let directory = Directory::new(&format!("subqueries-test-{name}-{seed}"));
         let setup: String = TABLES.iter().zip(&tables).map(|(name, columns)| create_named_table(name, columns, &directory.0)).collect();
-        let mut engines = all_ways(seed);
-        for engine in &mut engines {
-            TABLES.iter().zip(&tables).for_each(|(name, columns)| engine.add(*name, table(columns)));
-        }
-        let queries: Vec<String> = (0..100).map(|i| Generator { random: &mut random, correlated, aliases: 0 }.statement(i % 6)).collect();
+        let ways = ways(seed, &tables);
+        let queries = queries(&mut random);
         println!("seed {seed}");
-        compare(&engines, &queries, results(&setup, &queries), &mut outcome);
+        compare(&ways, &queries, results(&setup, &queries), &mut outcome);
     }
-    let Outcome { same, unsupported, only_fails_in_duckdb, has_several_rows, wrong } = outcome;
-    println!("{same} are the same, {only_fails_in_duckdb} only fail in DuckDB, and these aren't supported: {unsupported:#?}");
-    assert!(wrong.0.is_empty(), "these are wrong: {wrong:#?}");
-    assert!(same > 10 * only_fails_in_duckdb, "too many of them fail in DuckDB");
-    assert!(same > 100 * has_several_rows, "{has_several_rows} of them fail because of several rows");
+    outcome
 }
 
 #[test]
@@ -551,11 +597,8 @@ pub fn compare_rewritten(name: &str, queries: &[(&str, &str)]) {
         let tables = random_tables(&mut Random(seed));
         let directory = Directory::new(&format!("subqueries-{name}-{seed}"));
         let setup: String = TABLES.iter().zip(&tables).map(|(name, columns)| create_named_table(name, columns, &directory.0)).collect();
-        let mut engines = all_ways(seed);
-        for engine in &mut engines {
-            TABLES.iter().zip(&tables).for_each(|(name, columns)| engine.add(*name, table(columns)));
-        }
-        compare(&engines, &queries, results(&setup, &others), &mut outcome);
+        let ways = all_ways(seed, &tables);
+        compare(&ways, &queries, results(&setup, &others), &mut outcome);
     }
     let Outcome { unsupported, only_fails_in_duckdb, has_several_rows, wrong, .. } = outcome;
     assert!(wrong.0.is_empty(), "these are wrong: {wrong:#?}");
@@ -1069,6 +1112,31 @@ fn several_rows_for_a_value() {
     assert_eq!(run("SELECT k, (SELECT x FROM b WHERE b.k = a.k) FROM a").unwrap_err(), several);
     assert_eq!(run("SELECT k, (SELECT x FROM b WHERE b.k = a.k AND x < 31) FROM a").unwrap(), [[Some(1), Some(10)], [Some(2), None], [Some(3), Some(30)]]);
     assert_eq!(run("SELECT k, (SELECT max(x) FROM b WHERE b.k = a.k GROUP BY x) FROM a").unwrap_err(), several);
+}
+
+/// Then nothing has to be read, but some queries still have a row.
+#[test]
+fn conditions_that_no_row_passes() {
+    let within = |sql: &str| format!("SELECT * FROM ({sql}) AS t WHERE 1 = (SELECT NULL::INTEGER)");
+    let queries = [
+        "SELECT k, x FROM a",
+        "SELECT k, count(*) FROM a GROUP BY k",
+        "SELECT count(*), max(x) FROM a",
+        "SELECT k, count(*) FROM a GROUP BY ROLLUP (k)",
+        "SELECT k, m, sum(x) FROM a GROUP BY GROUPING SETS ((k), (m))",
+        "SELECT k, sum(x) OVER (PARTITION BY k), count(*) OVER () FROM a",
+        "SELECT k, count(*) OVER () FROM (SELECT count(*) AS k FROM a) AS u",
+        "SELECT a.k, b.x FROM a LEFT JOIN b ON a.k = b.k",
+        "SELECT a.k, b.x FROM a FULL JOIN b ON a.k = b.k",
+        "SELECT k FROM a ORDER BY k LIMIT 3",
+        "SELECT k FROM a UNION ALL SELECT m FROM b",
+        "SELECT k FROM a EXCEPT SELECT m FROM b",
+        "SELECT DISTINCT k FROM a",
+    ];
+    let whole = queries.iter().flat_map(|sql| [within(sql), format!("SELECT count(*) FROM ({}) AS u", within(sql))]);
+    let own = ["SELECT count(*), sum(x) FROM a HAVING 1 = 2", "SELECT k, count(*) FROM a GROUP BY ROLLUP (k) HAVING 1 = 2", "SELECT k, count(*) OVER () FROM a WHERE 1 = 2"];
+    let all: Vec<String> = whole.chain(own.map(String::from)).collect();
+    compare_fixed("no-row", &all.iter().map(|query| &query[..]).collect::<Vec<_>>());
 }
 
 #[test]

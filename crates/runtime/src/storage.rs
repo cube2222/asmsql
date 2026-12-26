@@ -28,6 +28,11 @@ pub trait Storage: Send + Sync {
         false
     }
 
+    /// Whether it can be read several times, and always has the same bytes. If not, its table is only read once after it was opened.
+    fn is_repeatable(&self) -> bool {
+        true
+    }
+
     /// How much to read from the end at first, before it's known how long the footer is. If every read
     /// takes a while, it's worth reading more than necessary.
     fn first_read(&self) -> usize {

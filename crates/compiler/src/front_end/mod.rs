@@ -18,12 +18,15 @@ mod windows;
 use crate::{Error, Expr, ExprKind, FirstOfEach, FirstOfKeys, JoinTree, Origin, Plan, Query, Result, Schema, SortKey, Type, UnsupportedColumn};
 use expression::{AliasScope, GroupScope, NoColumns, Scope, expression, integer, predicate};
 use sqlparser::ast::{self, SelectItem, SetExpr, Visit, Visitor};
-pub use statement::{Statement, parse};
+pub use statement::Statement;
 use std::ops::ControlFlow;
 use grouping::{GroupBy, Keys};
 use level::Level;
 use sets::Body;
-use std::{cell::RefCell, collections::BTreeSet};
+use std::{
+    cell::RefCell,
+    collections::{BTreeSet, HashMap},
+};
 use subqueries::{Around, Carried, Context, EarlyFilter, FromValues, Outer, Part};
 use tables::{FromClause, Inputs, TableScope, Tables};
 use walk::walk;
@@ -123,6 +126,10 @@ impl<'a> Clauses<'a> {
     /// this was merged into the query around it, and also needs values from there.
     fn has_subqueries(&self) -> bool {
         has_subquery(&self.select.projection) || has_subquery(&self.select.selection)
+    }
+
+    fn has_joins(&self) -> bool {
+        self.from.has_joins() || self.has_subqueries()
     }
 
     /// Whether it's about groups, or about all rows as a single one.
@@ -227,7 +234,7 @@ impl<'a> Clauses<'a> {
                 Ok((table.with_places(key), expression(key, &mut table)?))
             })?;
             let own: Vec<Expr> = own.into_iter().map(|key| keys.carry(key)).collect();
-            let mut groups = GroupScope { table, keys, aggregates: vec![], level: None };
+            let mut groups = GroupScope { table, keys, aggregates: vec![], known: HashMap::new(), level: None };
             let aggregates = self.aggregates().iter().map(|aggregate| expression(aggregate, &mut groups)).collect::<Result<Vec<Expr>>>()?;
             // From here on, subqueries are joined with the groups.
             level.close();
@@ -494,7 +501,7 @@ fn output(item: &SelectItem, scope: &mut dyn Scope) -> Result<Columns> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Aggregate, Arithmetic, Column, ColumnType, Comparison, DAY, ExprKind, Schema, TextFunction, Type, UnsupportedColumn, float_order};
+    use crate::{Aggregate, Arithmetic, Column, ColumnType, Comparison, DAY, ExprKind, Facts, Known, Schema, TextFunction, Type, UnsupportedColumn, float_order, parse};
 
     fn plan(sql: &str) -> Result<Query> {
         plan_with(sql, vec![UnsupportedColumn { name: "url".into(), reason: "which is text".into() }])
@@ -505,10 +512,10 @@ mod tests {
             ("a", Type::Int32), ("v", Type::Int64), ("d", Type::Date), ("price", decimal(9, 2)), ("tax", decimal(18, 4)), ("small", Type::Float32),
             ("large", Type::Float64), ("t", Type::Timestamp), ("name", Type::Text),
         ];
-        let columns = columns.map(|(name, ty)| Column::new(name, ty, false)).to_vec();
+        let (names, columns): (Vec<&str>, Vec<Column>) = columns.map(|(name, ty)| (name, Column::any(ty, false))).into_iter().unzip();
         parse(sql, |table| {
             assert_eq!(table, "ints");
-            Ok(Schema { most_rows: 10, estimated_rows: 10, columns: columns.clone(), unsupported: unsupported.clone() })
+            Ok(Schema { unsupported: unsupported.clone(), ..Schema::new(names.clone(), Facts::exact(10, columns.clone())) })
         })
     }
 
@@ -573,8 +580,8 @@ mod tests {
         assert_eq!(all.having, compare(Comparison::Lt, long(4), 3_000_000_000));
         assert_eq!(all.columns, [long(2), int(1), long(3)]);
         // Keys keep their own type.
-        let having = parts("select v from ints group by a, v having 3000000000 > a").having;
-        assert_eq!(having, compare(Comparison::Le, int(0), i32::MAX as i64));
+        let filter = parts("select v from ints group by a, v having 3000000000 > a").filter;
+        assert_eq!(filter, compare(Comparison::Le, int(0), i32::MAX as i64));
         assert!(matches!(plan("select a, count(*) from ints group by v"), Err(Error::NotGrouped(_))));
         assert!(matches!(plan("select a, count(*) from ints"), Err(Error::NotGrouped(_))));
         assert!(matches!(plan("select v from ints group by v having a = 1"), Err(Error::NotGrouped(_))));
@@ -630,12 +637,12 @@ mod tests {
     #[test]
     fn aliases_and_positions_of_groups() {
         let query = |sql| {
-            let Parts { keys, having, .. } = parts(sql);
-            (keys, having)
+            let Parts { keys, having, filter, .. } = parts(sql);
+            (keys, having.or(filter))
         };
         assert_eq!(query("select a as x, count(*) as n from ints group by X having n > 5").0, [int(0)]);
         assert_eq!(query("select a as x, count(*) as n from ints group by 1 having n > 5").1, compare(Comparison::Gt, long(1), 5));
-        assert_eq!(query("select a as v, count(*) from ints group by v, a having v > 5"), (vec![long(1), int(0)], compare(Comparison::Gt, long(0), 5)));
+        assert_eq!(query("select a as v, count(*) from ints group by v, a having v > 5"), (vec![long(1), int(0)], compare(Comparison::Gt, long(1), 5)));
         let all = |sql| plan_with(sql, vec![]).map(|query| query.plan);
         let Ok(Plan::Project { columns, .. }) = all("select * from ints group by v, a, tax, d, price, small, large, t, name") else { panic!() };
         assert_eq!(columns, [int(1), long(0), Expr::column(3, Type::Date), Expr::column(4, decimal(9, 2)), Expr::column(2, decimal(18, 4)), Expr::column(5, Type::Float32), Expr::column(6, Type::Float64), Expr::column(7, Type::Timestamp), Expr::column(8, Type::Text)]);
@@ -646,8 +653,8 @@ mod tests {
 
         let sum = Expr::arithmetic(Arithmetic::Add, int(0), Expr::constant(1, Type::Int32), Type::Int32);
         for sql in ["group by a + 1 having a + 1 > 5", "group by x having x > 5", "group by 1 having X > 5", "group by (a + 1) having x > 5"] {
-            let Parts { keys, having, .. } = parts(&format!("select a + 1 as x, count(*) from ints {sql}"));
-            assert_eq!((keys, having), (vec![sum.clone()], compare(Comparison::Gt, int(0), 5)), "{sql}");
+            let Parts { keys, filter, .. } = parts(&format!("select a + 1 as x, count(*) from ints {sql}"));
+            assert_eq!((keys, filter), (vec![sum.clone()], compare(Comparison::Gt, sum.clone(), 5)), "{sql}");
         }
         // Other positions are only possible for constants.
         assert_eq!(query("select 7, count(*) from ints group by 1 having count(*) > 5").0, [Expr::constant(7, Type::Int32)]);
@@ -678,7 +685,7 @@ mod tests {
         assert_eq!(keys, [Expr::arithmetic(Arithmetic::Multiply, int(0), Expr::constant(2, Type::Int32), Type::Int32), int(0), Expr::of_text(TextFunction::Characters, name)]);
 
         // Groups can be grouped again, but a single row is always different.
-        let all = plan("select distinct count(*) from ints group by a having a > 1 limit 5").unwrap().plan;
+        let all = plan("select distinct count(*) from ints group by a having count(*) > 1 limit 5").unwrap().plan;
         let Plan::Project { input, columns } = all else { panic!() };
         assert_eq!(columns, [long(0)]);
         let Plan::Limit { input, .. } = *input else { panic!("{input:?}") };
@@ -963,8 +970,7 @@ mod tests {
 
     #[test]
     fn conditions_on_text() {
-        let columns = [("s", Type::Text), ("t", Type::Text), ("a", Type::Int32)].map(|(name, ty)| Column::new(name, ty, true)).to_vec();
-        let schema = Schema { most_rows: 10, estimated_rows: 10, columns, unsupported: vec![] };
+        let schema = Schema::unknown([("s", Type::Text), ("t", Type::Text), ("a", Type::Int32)].map(|(name, ty)| (name.to_string(), ty)));
         let filter = |sql: &str| {
             let plan = parse(&format!("SELECT a FROM x WHERE {sql}"), |_| Ok::<_, Error>(schema.clone()))?.plan;
             let Plan::Project { input, .. } = plan else { panic!("{sql}") };
@@ -1008,15 +1014,19 @@ mod tests {
     /// The same for any expressions as the result. The tables are `a` with `k` and `x`, `b` with `k`, `x` and `y`, and `dir/c.parquet` with
     /// `k` and `z`.
     fn joined_values(sql: &str) -> Result<(Vec<Expr>, Vec<String>, JoinTree)> {
-        let Query { plan, names, .. } = parse(sql, |table| {
-            let columns: &[&str] = match table {
+        let statement = Statement::new(sql)?;
+        let schema = |table: &String| {
+            let columns: &[&str] = match &table[..] {
                 "a" => &["k", "x"],
                 "b" => &["k", "x", "y"],
                 _ => &["k", "z"],
             };
-            let columns = columns.iter().map(|name| Column::new(*name, Type::Int32, false)).collect();
-            Ok::<_, Error>(Schema { most_rows: 10, estimated_rows: 10, columns, unsupported: vec![] })
-        })?;
+            Schema::new(columns.iter().copied(), Facts::exact(10, vec![Column::any(Type::Int32, false); columns.len()]))
+        };
+        let schemas: Vec<Schema> = statement.tables().iter().map(schema).collect();
+        let mut program = statement.program(&schemas, &Known::default())?;
+        // Before anything makes the joins better.
+        let Query { plan, names, .. } = program.queries.swap_remove(program.root);
         let Plan::Join { tree, .. } = plan.source() else { panic!("{sql}") };
         let tree = tree.clone();
         let Plan::Project { columns, .. } = plan else { panic!("{sql}") };
@@ -1237,7 +1247,6 @@ mod tests {
             "select sum(url) from (select * from ints)",
             "select sum(a) from (select a, url from ints)",
             "select sum(a) from (select a from ints) as t (a, v)",
-            "select sum(a) from (select a from ints union all select a from ints)",
             "select sum(a) from (from ints)",
             "with recursive t as (select a from ints union all select a + 1 from t) select sum(a) from t",
             "with t as materialized (select a from ints) select sum(a) from t",

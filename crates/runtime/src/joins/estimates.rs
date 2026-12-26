@@ -3,7 +3,7 @@
 //! The filter of a table runs on these rows like on all others. Of those that pass, some keys are kept, and looked up in every table
 //! that's finished. So conditions that depend on each other aren't a problem, also if they are about several tables.
 
-use super::{ByRows, Run, find, lookup::KeyKernel};
+use super::{Run, find, lookup::KeyKernel};
 use crate::{
     Part, Result, Table,
     batch::{Batch, Columns, Filtering, Filters},
@@ -12,7 +12,7 @@ use crate::{
     sink::{BATCH, NO_STATE, Sink},
     text::Texts,
 };
-use compiler::{Estimates, Finished, GroupedRows, KeyRows, Left, ROWS_PER_STEP, SampledTable, Stage, Text};
+use compiler::{Estimates, Finished, KeyRows, Left, ROWS_PER_STEP, SampledTable, Text};
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -95,7 +95,7 @@ impl Estimates for Asked<'_, '_> {
         }
         match &*tables[*table] {
             own @ (Table::Parquet(_) | Table::Union(_)) => own.needed_rows(&joins.skipping(*table, checked, finished)),
-            _ => joins.tables[*table].schema.estimated_rows,
+            _ => joins.tables[*table].facts.estimated_rows.0,
         }
     }
 
@@ -132,7 +132,7 @@ impl Estimates for Asked<'_, '_> {
         let all = Left { table, checked: vec![] };
         if !self.samples.0.borrow().contains_key(&table) {
             let most = self.most(&all);
-            let fewest = most as f64 / keys.iter().map(|key| self.different_numbers(table, *key)).product::<f64>();
+            let fewest = most as f64 / keys.iter().map(|key| self.run.joins.different_numbers(table, *key)).product::<f64>();
             if fewest > 1.0 || self.run.engine.options.joins.sample_price > most {
                 return fewest.max(1.0);
             }
@@ -140,60 +140,18 @@ impl Estimates for Asked<'_, '_> {
         }
         self.samples.0.borrow()[&table].iter().flatten().map(|sample| sample.rows_per_key(keys)).fold(1.0, f64::max)
     }
+
+    fn is_remote(&self, table: usize) -> bool {
+        self.run.tables[table].is_remote()
+    }
+
+    fn is_for_one_thread(&self, Left { table, checked }: &Left) -> bool {
+        let Run { tables, joins, finished, .. } = self.run;
+        tables[*table].is_for_one_thread(&joins.skipping(*table, checked, finished))
+    }
 }
 
-/// How many rows can be stored in the time that it takes to find out for one whether others have the same values. Measured on Graviton5 with
-/// texts of different lengths.
-const TO_FIND: usize = 4;
-
 impl<'a> Asked<'_, 'a> {
-    /// The tables whose rows the last stage should be grouped by, instead of by their columns.
-    pub fn grouped_rows(&self, last: &Stage) -> Vec<GroupedRows> {
-        let Run { engine, joins, finished, .. } = self.run;
-        if joins.running.is_some() {
-            return vec![];
-        }
-        let all = joins.grouped_rows(last, finished);
-        match engine.options.joins.by_row {
-            _ if all.is_empty() => all,
-            ByRows::Never => vec![],
-            ByRows::Always => all,
-            ByRows::Adaptive => {
-                let left = Left { table: last.table, checked: [&last.lookups[..], &last.filters].concat() };
-                // If a sample is cheaper than finding the rows with the same values, it's worth it to know whether that pays off.
-                let to_find: usize = TO_FIND * all.iter().filter(|rows| !rows.are_different).map(|rows| compiler::find_finished(rows.table, finished).rows).sum::<usize>();
-                let rows = if self.price(std::slice::from_ref(&left)) < to_find { self.about(&[left])[0] } else { self.guess(last, &left) };
-                joins.worth_grouping(all, rows, finished)
-            }
-        }
-    }
-
-    /// About how many rows of the last table are left, without a sample. If its keys are spread evenly, as many have a match in another table as this
-    /// one still has rows for each key that's possible. These are all of its rows, or the numbers between the smallest and largest key in the last
-    /// table if there are fewer. For example, a year is only a small part of a calendar, but a large one of five years of orders.
-    fn guess(&self, last: &Stage, left: &Left) -> f64 {
-        let Run { joins, finished, .. } = self.run;
-        let share = |other: &usize| {
-            if joins.needs_match(last.table, *other) != Some(true) {
-                return 1.0;
-            }
-            let Finished { rows, key_values, .. } = compiler::find_finished(*other, finished);
-            let all = joins.tables[*other].schema.estimated_rows.max(1) as f64;
-            let shared: Vec<&usize> = key_values.keys().filter(|key| joins.keys[**key].of.contains_key(&last.table)).collect();
-            let possible = if shared.is_empty() { all } else { shared.into_iter().map(|key| self.different_numbers(last.table, *key)).product::<f64>().min(all) };
-            (*rows as f64 / possible).min(1.0)
-        };
-        let all = joins.tables[last.table].schema.estimated_rows as f64;
-        (all * last.lookups.iter().map(share).product::<f64>()).min(self.most(left) as f64)
-    }
-
-    /// A table can't have more different values of a key than there are numbers between the smallest and the largest.
-    fn different_numbers(&self, table: usize, key: usize) -> f64 {
-        let joins = self.run.joins;
-        let bounds = joins.keys[key].of[&table].bounds(&|column| joins.tables[table].schema.columns[column].bounds());
-        (bounds.max as f64 - bounds.min as f64 + 1.0).max(1.0)
-    }
-
     /// Whether it takes a sample to say something about these rows. If it's all of them, there's no need for that.
     fn is_missing(&self, Left { table, checked }: &Left) -> bool {
         let is_all = checked.is_empty() && !self.run.joins.tables[*table].is_filtered();

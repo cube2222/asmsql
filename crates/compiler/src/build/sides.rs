@@ -12,18 +12,8 @@
 //! b: column 7 = x, column 8 = y * 2
 //! ```
 
-use super::{Parts, Table, facts::Facts, filter};
-use crate::{Bounds, Expr, ExprKind, Kind, Pipelines, Plan, Result, Schema};
-
-/// One of the tables.
-#[derive(Clone, Debug)]
-pub struct Side {
-    pub schema: Schema,
-    /// Which of its rows are read.
-    pub filter: Option<Expr>,
-    /// What the columns of the query are.
-    pub columns: Vec<Expr>,
-}
+use super::{Parts, Table, filter};
+use crate::{Bounds, Column, Expr, ExprKind, Facts, Kind, Pipelines, Plan, Result, Side, Type};
 
 /// What the columns of a query are in one of its tables. Their numbers come after those of any table.
 pub struct OfQuery<'a> {
@@ -50,19 +40,20 @@ fn in_side(first: usize, columns: &[Expr], expr: &Expr) -> Expr {
 impl Pipelines {
     /// One for each table. They only differ in what they do with its batches, and for everything else, each of them can be used.
     pub fn over_sides(plan: &Plan, sides: &[Side], hash_mask: u32) -> Result<Vec<Pipelines>> {
-        let first = sides.iter().map(|side| side.schema.columns.len()).max().expect("there are some tables");
+        let first = sides.iter().map(|side| side.facts.columns.len()).max().expect("there are some tables");
         let plan = &plan.moved(first);
         let query = Parts::of(plan)?;
         let own_filter = |side: &Side, more: Option<&Expr>| {
             let of_query = query.filter.into_iter().chain(more).map(|filter| in_side(first, &side.columns, filter));
             side.filter.iter().cloned().chain(of_query).reduce(Expr::and)
         };
-        let can_fail = |side: &Side| own_filter(side, None).is_some_and(|filter| filter.can_fail(&|number| side.schema.columns[number].bounds()));
+        let can_fail = |side: &Side| own_filter(side, None).is_some_and(|filter| filter.can_fail(&|number| side.facts.of(number)));
         let filter_can_fail = sides.iter().any(can_fail);
         let present = query.present(filter_can_fail);
-        let mut tables: Vec<Table> = sides.iter().map(|side| Table::new(&side.schema, own_filter(side, present.as_ref()).as_ref())).collect();
+        let mut tables: Vec<Table> = sides.iter().map(|side| Table::new(&side.facts, own_filter(side, present.as_ref()).as_ref())).collect();
 
-        let facts = facts(first, sides, &tables, query.filter);
+        let Plan::Scan { facts: known, .. } = plan.source() else { unreachable!("it's about the rows of all tables") };
+        let facts = facts(first, known, sides, &tables, query.filter);
         let has_filter = tables.iter().any(|table| !table.filter.is_empty());
         for (table, side) in tables.iter_mut().zip(sides) {
             table.of_query = Some(OfQuery { first, columns: &side.columns, facts: facts.clone(), has_filter, filter_can_fail });
@@ -80,10 +71,10 @@ impl Pipelines {
     }
 }
 
-/// What's true for the rows of all tables.
-pub(super) fn facts(first: usize, sides: &[Side], tables: &[Table], filter: Option<&Expr>) -> Facts {
+/// What's true for the rows of all tables, whose columns have the types in `known`. They get the numbers from `first` on.
+pub(super) fn facts(first: usize, known: &Facts, sides: &[Side], tables: &[Table], filter: Option<&Expr>) -> Facts {
     let of_column = |number: usize| {
-        let known = sides.iter().zip(tables).filter(|(side, _)| side.schema.most_rows > 0).map(|(side, table)| {
+        let known = sides.iter().zip(tables).filter(|(side, _)| side.facts.most_rows > 0).map(|(side, table)| {
             let value = side.columns[number].clone().ordered();
             let bounds = table.own_bounds(&value);
             (value, bounds)
@@ -94,11 +85,14 @@ pub(super) fn facts(first: usize, sides: &[Side], tables: &[Table], filter: Opti
         let all = values.reduce(|a, b| Bounds::new(a.min.min(b.min), a.max.max(b.max))).unwrap_or(Bounds::NULL);
         Bounds { nullable: known.iter().any(|(_, bounds)| bounds.nullable), ..all }
     };
+    let own = known.columns.iter().enumerate().map(|(number, column)| Column { ty: column.ty, bounds: of_column(number) });
     // Nothing has the first numbers.
-    let bounds: Vec<Bounds> = std::iter::repeat_n(Bounds::ANY, first).chain((0..sides[0].columns.len()).map(of_column)).collect();
-    let filter = filter.map_or(vec![], |filter| filter::conjuncts(filter, &|number| bounds[number]).concat());
-    let rows = |of: fn(&Schema) -> usize| sides.iter().map(|side| of(&side.schema)).fold(0, usize::saturating_add);
-    Facts { bounds: filter::narrow(&filter, bounds), most_rows: rows(|schema| schema.most_rows), estimated_rows: rows(|schema| schema.estimated_rows) }
+    let mut columns: Vec<Column> = std::iter::repeat_n(Column::any(Type::Int64, false), first).chain(own).collect();
+    let filter = filter.map_or(vec![], |filter| filter::conjuncts(filter, &|number| columns[number].bounds).concat());
+    let passing = filter::narrow(&filter, columns.iter().map(|column| column.bounds).collect());
+    columns.iter_mut().zip(passing).for_each(|(column, bounds)| column.bounds = bounds);
+    let (most_rows, estimated_rows) = Facts::rows(sides.iter().map(|side| &side.facts), usize::saturating_add);
+    Facts { most_rows, estimated_rows, columns }
 }
 
 /// Makes sure that what's shared is right for all tables: if one of them can fail, then the query can.

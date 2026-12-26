@@ -8,23 +8,23 @@ use crate::{
     schedule::Stop,
     sink::{BATCH, NO_STATE, Sink},
 };
-use compiler::{ColumnBatch, ColumnType, ROWS_PER_STEP, Scan, Schema, Side, SideColumn, SideScan};
+use compiler::{ColumnBatch, ColumnType, Facts, ROWS_PER_STEP, Scan, Side, SideColumn, SideScan};
 use std::{ptr::null, sync::{Arc, Mutex}};
 
 pub struct UnionTable {
     sides: Vec<(Arc<Table>, Side)>,
-    schema: Schema,
+    facts: Facts,
 }
 
 impl UnionTable {
-    /// Nothing about the columns of a side can fail. `schema` has their names and types.
-    pub fn new(sides: Vec<(Arc<Table>, Side)>, schema: &Schema) -> Self {
-        let schema = schema.of_sides(&sides.iter().map(|(_, side)| side.clone()).collect::<Vec<_>>());
-        UnionTable { sides, schema }
+    /// Nothing about the columns of a side can fail. `facts` has their types.
+    pub fn new(sides: Vec<(Arc<Table>, Side)>, facts: &Facts) -> Self {
+        let facts = facts.of_sides(&sides.iter().map(|(_, side)| side.clone()).collect::<Vec<_>>());
+        UnionTable { sides, facts }
     }
 
-    pub fn schema(&self) -> Schema {
-        self.schema.clone()
+    pub fn facts(&self) -> Facts {
+        self.facts.clone()
     }
 
     pub fn is_remote(&self) -> bool {
@@ -33,14 +33,14 @@ impl UnionTable {
 
     /// Each side on its own.
     pub fn parts(&self) -> impl Iterator<Item = UnionTable> {
-        self.sides.iter().map(|side| UnionTable { sides: vec![side.clone()], schema: self.schema.clone() })
+        self.sides.iter().map(|side| UnionTable { sides: vec![side.clone()], facts: self.facts.clone() })
     }
 
     /// See [`Table::small_enough`], for one of the parts.
     pub async fn small_enough(&self) -> Result<Option<UnionTable>> {
         let [(table, side)] = &self.sides[..] else { unreachable!("it's only a part") };
         let small = Box::pin(table.small_enough()).await?;
-        Ok(small.map(|small| UnionTable { sides: vec![(Arc::new(small), side.clone())], schema: self.schema.clone() }))
+        Ok(small.map(|small| UnionTable { sides: vec![(Arc::new(small), side.clone())], facts: self.facts.clone() }))
     }
 
     /// Each table with how to read it for a scan of all of them.

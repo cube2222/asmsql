@@ -1,7 +1,7 @@
 //! Columns of ClickBench and TPC-H files. See `poc/README.md` for how to get them.
 
 use crate::common::*;
-use runtime::{Column, Type};
+use runtime::{Column, Schema, Type};
 use std::path::Path;
 
 /// Runs queries on every column of a table that we can read, with constants that occur in the data.
@@ -10,29 +10,29 @@ fn compare(files: &[&str], per_column: usize) {
     let paths: Vec<_> = files.iter().map(|f| data.join(f)).collect();
     let mut engine = engine();
     let table = engine.open(&paths).unwrap();
-    let schema = table.schema();
+    let Schema { facts, names, .. } = table.schema();
 
     let list: Vec<String> = paths.iter().map(|p| format!("'{}'", p.display())).collect();
     let view = format!("CREATE VIEW t AS SELECT * FROM read_parquet([{}], binary_as_string = true);\n", list.join(", "));
     // The numbers that we store for values.
-    let number = |c: &Column| match c.ty {
-        Type::Date => format!("{} - DATE '1970-01-01'", c.name),
-        Type::Decimal { scale, .. } => format!("({} * 1{:0<2$})::BIGINT", c.name, "", scale as usize),
+    let number = |(name, c): (&String, &Column)| match c.ty {
+        Type::Date => format!("{name} - DATE '1970-01-01'"),
+        Type::Decimal { scale, .. } => format!("({name} * 1{:0<1$})::BIGINT", "", scale as usize),
         // So that no string looks like a number.
-        Type::Text => format!("'x' || hex({})", c.name),
-        _ => c.name.clone(),
+        Type::Text => format!("'x' || hex({name})"),
+        _ => name.clone(),
     };
-    let numbers: Vec<String> = schema.columns.iter().map(number).collect();
+    let numbers: Vec<String> = names.iter().zip(&facts.columns).map(number).collect();
     let row = |n| format!("SELECT {} FROM t LIMIT 1 OFFSET {}", numbers.join(", "), n * 7919);
     let sample = expected(&view, &(0..20).map(row).collect::<Vec<_>>());
-    let columns: Vec<TestColumn> = schema
-        .columns
+    let columns: Vec<TestColumn> = names
         .into_iter()
+        .zip(facts.columns)
         .enumerate()
-        .map(|(i, c)| {
+        .map(|(i, (name, c))| {
             let cells = sample.iter().map(|row| row[0][i].as_ref());
             if c.ty != Type::Text {
-                return TestColumn::new(c.name, c.ty, cells.map(|cell| cell.map(Cell::number)).collect(), c.nullable);
+                return TestColumn::new(name, c.ty, cells.map(|cell| cell.map(Cell::number)).collect(), c.bounds.nullable);
             }
             let text = |cell: &Cell| {
                 let Cell::Text(hex) = cell else { panic!("{cell:?} is not text") };
@@ -40,7 +40,7 @@ fn compare(files: &[&str], per_column: usize) {
                 String::from_utf8(bytes).unwrap()
             };
             let values = (0..sample.len()).map(|row| sample[row][0][i].is_some().then_some(row as i64)).collect();
-            TestColumn { texts: cells.map(|cell| cell.map_or(String::new(), text)).collect(), ..TestColumn::new(c.name, c.ty, values, c.nullable) }
+            TestColumn { texts: cells.map(|cell| cell.map_or(String::new(), text)).collect(), ..TestColumn::new(name, c.ty, values, c.bounds.nullable) }
         })
         .collect();
     let mut queries = queries(&columns, "t", per_column, 1);

@@ -14,7 +14,7 @@
 //! match, that's the row that stands for this, which has null everywhere.
 
 use super::{ColumnOf, Finished, Joins, Stage, find, split::plan_over};
-use crate::{Aggregate, Column, Expr, ExprKind, Plan, Schema, Type, program::operators};
+use crate::{Aggregate, Column, Expr, ExprKind, Facts, Plan, Type};
 use std::collections::BTreeSet;
 
 /// A query that is grouped like this, in two parts.
@@ -47,7 +47,7 @@ const ENOUGH_ROWS: f64 = 2.0;
 impl Joins {
     /// All tables whose rows can take the place of some keys, given the last stage.
     pub fn grouped_rows(&self, last: &Stage, finished: &[Finished]) -> Vec<GroupedRows> {
-        let above = operators(&self.rest);
+        let above = self.rest.operators();
         let [Plan::Aggregate { keys, sets, .. }, ..] = &above[..] else { return vec![] };
         // With several sets, some keys are null for another reason.
         if !sets.is_empty() {
@@ -82,14 +82,14 @@ impl Joins {
 
     /// Those for which it's worth it, if there are about this many rows to group.
     pub fn worth_grouping(&self, all: Vec<GroupedRows>, rows: f64, finished: &[Finished]) -> Vec<GroupedRows> {
-        let has_text = |of: &GroupedRows| of.columns.iter().any(|column| self.tables[of.table].schema.columns[*column].ty.is_text());
+        let has_text = |of: &GroupedRows| of.columns.iter().any(|column| self.tables[of.table].facts.columns[*column].ty.is_text());
         let is_worth_it = |of: &GroupedRows| has_text(of) && (of.are_different || rows >= ENOUGH_ROWS * find(of.table, finished).rows as f64);
         all.into_iter().filter(is_worth_it).collect()
     }
 
     /// Splits the query.
     pub fn by_row(&self, tables: Vec<GroupedRows>, finished: &[Finished]) -> ByRow {
-        let above = operators(&self.rest);
+        let above = self.rest.operators();
         let [Plan::Aggregate { keys, aggregates, .. }, above @ ..] = &above[..] else { unreachable!("it has groups") };
         let owner = |number: usize| if let ColumnOf::Table(table) = self.columns[number] { Some((table, number - self.tables[table].first)) } else { None };
         // What's the same in all rows of a group then.
@@ -128,13 +128,9 @@ impl Joins {
         let is_possible = |operator: &&&Plan| matches!(operator, Plan::Filter { .. } | Plan::Sort { .. } | Plan::Limit { .. }) && !needs_fetched(operator);
         let first = above.iter().take_while(is_possible).count();
         let groups = Plan::Aggregate { input: Box::new(self.rest.source().clone()), keys: new_keys.clone(), sets: vec![], aggregates: aggregates.clone() };
-        let groups = above[..first].iter().fold(groups, |plan, operator| operator.again(plan, &new));
+        let groups = groups.then(&above[..first], &new);
         let columns = types.iter().enumerate().map(|(number, ty)| Expr::column(number, *ty)).collect();
-        let (mut then, mut is_about_groups) = (self.rest.source().clone(), true);
-        for operator in &above[first..] {
-            then = if is_about_groups { operator.again(then, &new) } else { operator.again(then, &Expr::clone) };
-            is_about_groups &= !operator.has_own_columns();
-        }
+        let then = self.rest.source().clone().then(&above[first..], &new);
         let fetched = fetched.iter().map(|column| owner(column.column_number()).expect("it's from a table")).collect();
         ByRow { tables, groups: Plan::Project { input: Box::new(groups), columns }, then, fetched }
     }
@@ -142,7 +138,7 @@ impl Joins {
     /// The numbers of rows that a query can be grouped by, for all tables with columns that are keys.
     pub(super) fn with_rows(mut self) -> Joins {
         let owner = |key: &Expr| if let ExprKind::Column(number) = key.kind && let ColumnOf::Table(table) = self.columns[number] { Some(table) } else { None };
-        let tables: BTreeSet<usize> = match operators(&self.rest)[..] {
+        let tables: BTreeSet<usize> = match self.rest.operators()[..] {
             [Plan::Aggregate { keys, .. }, ..] => keys.iter().filter_map(owner).collect(),
             _ => BTreeSet::new(),
         };
@@ -160,11 +156,11 @@ impl ByRow {
     /// The columns of the groups. More is known about them once these are finished.
     pub fn columns(&self) -> Vec<Column> {
         let Plan::Project { columns, .. } = &self.groups else { unreachable!("it picks columns at the end") };
-        columns.iter().map(|column| Column::new("", column.ty, true)).collect()
+        columns.iter().map(|column| Column::any(column.ty, true)).collect()
     }
 
     /// The second part, over a table with the groups and the columns from the tables.
-    pub(crate) fn then_over(&self, schema: Schema) -> Plan {
-        plan_over(&self.then, schema, std::iter::empty())
+    pub(crate) fn then_over(&self, facts: Facts) -> Plan {
+        plan_over(&self.then, facts, std::iter::empty())
     }
 }

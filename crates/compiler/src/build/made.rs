@@ -14,7 +14,7 @@ impl Table<'_> {
             return position;
         }
         // Nothing says which filters have run before.
-        let known = self.schema.columns.iter().map(|column| column.bounds()).collect::<Vec<Bounds>>();
+        let known = self.all.all_bounds();
         let known = |number: usize| known[number];
         let mut steps = Steps::default();
         let how = match &expr.kind {

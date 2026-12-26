@@ -26,8 +26,8 @@ impl Run<'_> {
         let options = &engine.options;
         for rows in by_row.tables.iter().filter(|rows| !rows.are_different) {
             let table = &mut self.stored.iter_mut().find(|(number, _)| *number == rows.table).expect("it was stored before").1;
-            let schema = &joins.tables[rows.table].schema;
-            let columns: Vec<_> = rows.columns.iter().map(|number| (*number, schema.columns[*number].ty.stored())).collect();
+            let facts = &joins.tables[rows.table].facts;
+            let columns: Vec<_> = rows.columns.iter().map(|number| (*number, facts.columns[*number].ty.stored())).collect();
             table.find_same_rows(&columns, joins.can_be_missing(rows.table), options, memory, cancel)?;
         }
         let last = joins.last_stage(stage, &self.finished, options.groups.hash_mask, false, Some(by_row))?;
@@ -35,8 +35,8 @@ impl Run<'_> {
         let columns = by_row.columns();
         let outputs: Vec<usize> = (0..columns.len()).collect();
         let _reservation = memory.reserve(groups.len() * columns.iter().map(|column| column.ty.stored().width() + 1).sum::<usize>())?;
-        let table: Table = MemoryTable::of_result(groups, &outputs, &columns, options.threads).into();
-        let fetching = joins.fetching(by_row, &table.schema(), &self.finished, options.groups.hash_mask)?;
+        let table: Table = MemoryTable::of_result(groups, &outputs, &columns.iter().map(|column| column.ty).collect::<Vec<_>>(), options.threads).into();
+        let fetching = joins.fetching(by_row, &table.facts(), &self.finished, options.groups.hash_mask)?;
         engine.run(&Groups { engine, table: &table, fetching: &fetching, stored: &self.stored, memory }, &[(&fetching.pipelines, options.filtering)], memory, cancel)
     }
 }

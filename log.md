@@ -2,6 +2,13 @@
 
 What happened since 2026-12-25, also while Kuba was away. Newest first, and all times are in UTC. Entries without a date are from 2026-12-25. The [action plan](current_status.md#right-now-the-action-plan) says what comes next.
 
+## 2026-12-26, 06:50: the slower queries are done
+
+- **The 14 queries where we were slower take 25% less time together,** 514 instead of 683 ms. TPC-DS's Q4 went from 189 to 104 ms, and Q11 from 127 to 66. ([All of them](research/20261225-benchmark-results.md#what-became-of-them))
+- **Seven are still clearly slower than in DuckDB.** The largest gap is TPC-DS's Q95, with 62 against 26 ms. Most of them need the optimizer.
+- **What the optimizer should know about joins** is in [its plan](research/20261225-optimizer-plan.md#what-the-work-on-joins-taught-us).
+- **All 535 tests pass,** and it's pushed. Next is the careful benchmark.
+
 ## 2026-12-26, 06:15: window functions are measured
 
 - **They're faster than DuckDB and DataFusion on all 23 queries,** by 2.0 to 63 times. The lead is smallest for the latest row of each partition, and for text. ([Numbers](research/20261225-windows-and-rollup-plan.md#windows-as-built))

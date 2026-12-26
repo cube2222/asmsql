@@ -480,6 +480,24 @@ The queries of TPC-DS ran on a busy machine, and with changes by others in betwe
 
 - **The limit of 2 rows is a bit too careful for long texts:** with about one row for each row of the table, two long keys take 38 ms, and would take 30. For short ones, it's right.
 
+### Looking up by a unique part of a key
+
+**Built** on 2026-12-26. With a key such as `tenant = ... AND id = ...`, the id alone may already say what the tenant is. Then only the id is looked up, with a bitmap or by its distance to the smallest one, and the other numbers are just compared.
+
+- **It's decided when the table is built,** first with 1,024 rows, and then with all of them. The part doesn't have to be unique itself, as long as rows with the same id have the same in all other parts.
+- **Only for keys of numbers.** With a text as another part, following the addresses of all texts took longer than it saved.
+- **It also helps `INTERSECT`** and everything else that joins by several columns.
+
+First numbers in ms, on a quiet Graviton5 with 4 cores, for 10M rows joined with a table of this size, before → now:
+
+| | 1,000 | 100,000 | 3M |
+|---|---|---|---|
+| Two numbers | 16.0 → 10.4 | 25.5 → 15.6 | 74.2 → 44.6 |
+| Half of the rows match | 15.8 → 10.9 | 22.7 → 15.6 | 62.0 → 40.9 |
+| Only the last row shows that it isn't unique | 16.2 → 16.2 | 28.5 → 29.5 | 79.0 → 83.2 |
+
+**Loose idea:** the same for parts that are nearly unique, with a short list for each value. (Claude)
+
 ### Tried, but not built
 
 **Several cheap lookups in one kernel,** as in the [loose idea](20261223-operators-architecture.md#strings) about merging filters. In ns per row, for three small tables:

@@ -12,13 +12,14 @@ This is for whoever continues this session, also after a compaction. Kuba leaves
 2. **The careful benchmarks:** done at 18:45. They're in the [results](research/20261225-benchmark-results.md): faster in 591 of 608 queries, and slower in 14. Kuba asked to compare with a DuckDB that's compiled for the local CPU, which made it 2% faster.
 3. **Faster builds:** done and on `main` since 22:25. [Builds take a third of the CPU time](research/20261225-codebase-review.md#as-built), and a full test run takes 14 minutes next to three agents.
 4. **[Window functions and `ROLLUP`](research/20261225-windows-and-rollup-plan.md),** by two agents:
-   - **Windows** (workspace `order`): all of it is on `main` since 23:57, and all 99 TPC-DS queries run. The agent still measures the speed, and checks the tests with mistakes on purpose. **To fix first:** with several windows in a query, keeping tied rows in the order of the file takes up to 2.45 times as long. By Kuba's rule of 10%, that goes, but results have to stay the same in every run.
+   - **Windows** (workspace `order`): all of it is on `main` since 23:57, and all 99 TPC-DS queries run. The agent still measures the speed, and checks the tests with mistakes on purpose.
    - **`ROLLUP`:** done, and its agent is finished, so workspace `distinct` is free. All of it is on `main` since 00:57 on 2026-12-26.
 5. **The [slower queries](research/20261225-benchmark-results.md#where-were-slower),** by a third agent (workspace `joins`). It leaves everything that rewrites plans to the optimizer, and works on how queries run:
    - Joining a `UNION ALL` without storing it: on `main` since 23:37, and [1.8 times faster](research/20261225-union-plan.md#as-built) in total.
    - Reading small tables at the same time: on `main` with a [better rule](research/20261224-joins-plan.md#small-tables-at-the-same-time) since 03:10 on 2026-12-26.
    - Grouping by the row of a table that's looked up: on `main` since 00:42 on 2026-12-26.
-   - Next: looking up by a part of a key that's unique by itself, `min` and `max` from footers, and maybe filters by other keys of a finished table.
+   - [Looking up by a unique part of a key](research/20261224-joins-plan.md#looking-up-by-a-unique-part-of-a-key), and `min`, `max` and `count` [from footers](research/20261223-file-formats.md#smallest-and-largest-values-are-only-bounds): on `main` since 04:12 on 2026-12-26. The final measurements are missing.
+   - Maybe: filters by other keys of a finished table, if that's common enough.
    - Last: [reading stored results in small batches](research/20261226-stored-results.md#plan-reading-rows-in-small-batches), instead of turning all of their rows into columns first. Only if it turns out to be a proper improvement. (Kuba, 2026-12-26)
 6. **A careful benchmark on a quiet machine,** once 4 and 5 are done: everything, with SQLStorm, the second half of the Join Order Benchmark for the [join order](research/20261224-joins-plan.md#is-it-overfitted-to-the-join-order-benchmark), and the two numbers that decide whether [splitting the `compiler` crate](research/20261225-codebase-review.md#splitting-the-compiler-crate) is worth it.
 7. **[`string_agg` and small functions](research/20261225-string-agg-plan.md),** by one agent (workspace `json-type`): both are on `main` since 03:10 on 2026-12-26. The agent still measures the speed, compares open SQLStorm queries with DuckDB, and breaks the code on purpose to check the tests. It pauses for the benchmark in 6.
@@ -341,6 +342,7 @@ crates/compiler/            SQL → functions for the backend
   src/front_end/grouping.rs     `ROLLUP`, `CUBE`, `GROUPING SETS` and `grouping`
   src/front_end/windows.rs      window functions, `QUALIFY` and names from `WINDOW`
   src/front_end/walk.rs         goes through the syntax tree with a visitor, compiled only once
+  src/extremes.rs             queries for the smallest and largest values, over what footers say about them
   src/program.rs              a statement as several queries, and merging these where that's possible. `narrow.rs` filters a subquery by a table around it
   src/plan.rs                 plans, schemas, types, typed expressions and their bounds, conditions
   src/joins/                  queries over several tables: making their tree simpler (`tree.rs`), splitting it (`split.rs`, `separate.rs`), finding keys (`equal.rs`) and what else follows from conditions (`implied.rs`), which stages are possible (`progress.rs`), aggregates over ranges without all pairs (`running.rs`), grouping by the rows of a table instead of its columns (`by_row.rs`), tables with a single row that become constants (`single.rs`), and the rule that decides which table is read when
@@ -394,6 +396,7 @@ crates/runtime/             everything around generated code: files, threads, me
   src/lines/                  tables in JSON and CSV files: the sample that gives the columns, splitting files, finding fields in lines, and converting them. `marks.rs` has the marks for CSV
   src/memory.rs               tables in memory
   src/union.rs                the rows of several tables as one that isn't stored, for joins
+  src/extremes.rs             answers queries from footers, as far as they can
   src/storage.rs              where bytes come from: local files, which are used in place if they are cached, or small ones in memory
   src/s3/                     files on S3: listing, requests, connections, HTTP, credentials, and how much to do at once
   src/schedule.rs             IO tasks, ready queue, worker threads, memory budget, cancelling, stopping early
@@ -405,7 +408,7 @@ crates/runtime/             everything around generated code: files, threads, me
   src/sink.rs                 what a scan passes its batches to: one of the next three. Also runs the code of pipelines
   src/totals.rs               queries with aggregates, but without groups
   src/groups.rs               queries with groups: tables, partitions, merging, and choosing between strategies. In `groups/`, `early.rs` merges them if memory gets scarce, and `running.rs` adds each one to the next. `group_table.rs` turns groups into a table, for functions of text
-  src/joins/                  runs joins: storing rows (`store.rs`), tables (`table.rs`) and how threads build them together (`building.rs`, `places.rs`), the kinds of tables (`index.rs`, `hash_tables.rs`) and the Bloom filter (`filter.rs`), looking up (`lookup.rs`), checking other conditions for each match (`check.rs`), marks (`marks.rs`), copying matches (`copies.rs`, `joined.rs`), checking conditions about several tables (`across.rs`), grouping by rows (`by_row.rs`), and samples (`estimates.rs`)
+  src/joins/                  runs joins: storing rows (`store.rs`), tables (`table.rs`) and how threads build them together (`building.rs`, `places.rs`), the kinds of tables (`index.rs`, `hash_tables.rs`, and `parts.rs` for keys where one part is enough) and the Bloom filter (`filter.rs`), looking up (`lookup.rs`), checking other conditions for each match (`check.rs`), marks (`marks.rs`), copying matches (`copies.rs`, `joined.rs`), checking conditions about several tables (`across.rs`), grouping by rows (`by_row.rs`), and samples (`estimates.rs`)
   src/rows.rs                 queries about rows, and how all kinds of queries collect their result: `LIMIT`, and keeping the best rows
   src/first.rs                when a query has the first rows that it needs, for `LIMIT` without an order
   src/bound.rs                what the best rows so far say about all others, for `ORDER BY` with `LIMIT`

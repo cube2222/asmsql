@@ -156,6 +156,8 @@ A statement is a list of [queries that read each other's results](20261225-subqu
 
 **Loose idea:** `min(x)` and `max(x)` without reading everything, also if a footer [doesn't say that its values are exact](20261223-file-formats.md#smallest-and-largest-values-are-only-bounds). As for `ORDER BY x LIMIT 1`, the row group with the best bound comes first, and all others that can't be better than what was found are skipped. (Claude)
 
+**Loose idea:** the order of several sorts for window functions. The widest key should be sorted first if nothing needs it after that, because then the rows of the next sort are narrower. In some queries, the order of two sorts makes a difference of 1.2 to 1.8 times. (Claude)
+
 **Each optimization is a small function of its own,** which reads facts and needs and changes the plan. All of them are in `crates/compiler/src/optimizer/`, and what exists already moves there.
 
 **Some things come first,** because everything else relies on them: constants are calculated, simple subqueries are merged, outer joins become inner ones where that's the same, and joins that have to run on their own are split off. The last one happens twice today.

@@ -2,6 +2,14 @@
 
 What happened since 2026-12-25, also while Kuba was away. Newest first, and all times are in UTC. Entries without a date are from 2026-12-25. The [action plan](current_status.md#right-now-the-action-plan) says what comes next.
 
+## 2026-12-26, 04:12: unique parts of keys, and answers from footers
+
+- **Joins with two numbers as a key are about 1.6 times as fast** if one of them is enough to find the row, such as `tenant` and `id`. ([Numbers](research/20261224-joins-plan.md#looking-up-by-a-unique-part-of-a-key))
+- **`min`, `max` and `count` come from the footers of files** where that's certain. ClickBench's files don't say so, so its Q7 stays as it is. ([Details](research/20261223-file-formats.md#smallest-and-largest-values-are-only-bounds))
+- **Windows with several orders are as fast as before** the fix for tied rows. By your rule of 10%, tied rows only go by the file if that's nearly free. If two orders have nothing to do with each other, they go by the other window, always in the same way. ([Details](research/20261225-windows-and-rollup-plan.md#windows-as-built))
+- **`string_agg` was checked with 317 open queries of SQLStorm,** and no wrong result was found. Without `DISTINCT` and `ORDER BY`, it's still slower than DuckDB, and a faster way is being tested.
+- **All 528 tests pass,** and it's pushed.
+
 ## 2026-12-26, 03:10: `string_agg`, and two wrong results fixed
 
 - **`string_agg` works,** also with `DISTINCT`, `ORDER BY`, `FILTER`, numbers, and over partitions. 4,301 of the 4,713 open queries of SQLStorm can be planned now. Most of the others need a real `WITH RECURSIVE` (294) or `array_agg` (61). ([Details](research/20261225-string-agg-plan.md#string_agg-as-built))

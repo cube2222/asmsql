@@ -1427,19 +1427,24 @@ fn main() {
     use_large_regions();
     allow_many_files();
     let filter = std::env::args().skip(1).find(|a| !a.starts_with("--")).unwrap_or_default();
+    let group = std::env::args().find_map(|arg| arg.strip_prefix("--group=").map(String::from));
     let wanted = |name: &str| match &filter[..] {
+        "all" => group.as_ref().is_none_or(|group| group_of(name) == group),
         "" => QUICK.contains(&name),
-        "all" => true,
         parts => parts.split('|').any(|part| name.contains(part)),
     };
     let mut queries: Vec<Query> = queries().into_iter().filter(|q| wanted(&q.name)).collect();
     if std::env::args().any(|a| a == "--names") {
         return queries.iter().for_each(|q| println!("{}", q.name));
     }
+    let again = std::env::args().any(|arg| arg == "--others");
+    if filter == "all" && group.is_none() {
+        return run_all(&queries, again);
+    }
     // Tables in memory take several GB, and so does DataFusion for some joins. So these queries come last, and their
     // tables are only made then.
     queries.sort_by_key(|q| matches!(q.source, Source::Memory(_)));
-    if let Some(Query { name, sql, source }) = queries.first() {
+    if let (Some(Query { name, sql, source }), None) = (queries.first(), &group) {
         queries.push(Query { name: format!("{name}, again"), sql: sql.clone(), source: source.clone() });
     }
     let mut engine = Engine::new(Options::default());
@@ -1449,10 +1454,11 @@ fn main() {
         engine.add(name, table);
     }
     queries.retain(|q| !matches!(q.source, Source::Named(_)) || engine.query(&q.sql).is_ok());
-    println!("Best (median) of {RUNS} runs, in ms.\n");
-    println!("| Query | DuckDB | DataFusion | OctoSQL | Ours | Faster than the best one | Kernels |\n|---|---|---|---|---|---|---|");
+    if group.is_none() {
+        print_head();
+    }
     let (mut last, mut loaded) = (None, BTreeSet::new());
-    let (mut others, mut stored, mut disturbed) = (Others::open(std::env::args().any(|arg| arg == "--others")), vec![], vec![]);
+    let (mut others, mut stored, mut disturbed) = (Others::open(again), vec![], vec![]);
     for query in &queries {
         let files = match &query.source {
             Source::Memory(_) => None,
@@ -1496,10 +1502,45 @@ fn main() {
         let [datafusion, octosql] = [datafusion, octosql].map(|times| times.map_or("-".into(), |times| times.to_string()));
         println!("| {} | {duckdb} | {datafusion} | {octosql} | {ours} | {faster:.1}x | {} |", query.name, compiling(query));
     }
-    let (again, never_quiet) = (disturbed.iter().filter(|times| **times > 0).count(), disturbed.iter().filter(|times| **times == MOST_REPEATED).count());
-    println!("\n{again} queries were measured again, because something else was running. For {never_quiet} of them, that never stopped.");
-    if !stored.is_empty() {
-        let (ratio, count) = compare_with_stored(&stored);
+    let (repeated, never_quiet) = (disturbed.iter().filter(|times| **times > 0).count(), disturbed.iter().filter(|times| **times == MOST_REPEATED).count());
+    if repeated > 0 {
+        eprintln!("{repeated} queries were measured again, because something else was running. For {never_quiet} of them, that never stopped. ({})", queries[0].name);
+    }
+    if group.is_none() {
+        check_stored(&stored);
+    }
+}
+
+/// The part of a name before the first comma.
+fn group_of(name: &str) -> &str {
+    name.split(',').next().expect("there's always one part")
+}
+
+fn print_head() {
+    println!("Best (median) of {RUNS} runs, in ms.\n");
+    println!("| Query | DuckDB | DataFusion | OctoSQL | Ours | Faster than the best one | Kernels |\n|---|---|---|---|---|---|---|");
+}
+
+/// Runs each group of queries in a process of its own. After hundreds of other queries, some of them take up to 12% longer.
+fn run_all(queries: &[Query], again: bool) {
+    print_head();
+    let mut groups: Vec<&str> = queries.iter().map(|query| group_of(&query.name)).collect();
+    groups.sort();
+    groups.dedup();
+    for group in groups {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args(["all", &format!("--group={group}")]).args(again.then_some("--others"));
+        assert!(command.status().unwrap().success(), "the group {group} failed");
+    }
+    let mut others = Others::open(false);
+    let mut stored = |query| others.times("duckdb", "", &format!("{:?}", duckdb_script(query, 1)), |_| None).0;
+    check_stored(&queries.iter().filter_map(|query| Some((query, stored(query)?))).collect::<Vec<_>>());
+}
+
+/// Prints whether times that were stored earlier can be compared with new ones.
+fn check_stored(stored: &[(&Query, Times)]) {
+    let (ratio, count) = compare_with_stored(stored);
+    if count > 0 {
         let verdict = if (ratio - 1.0).abs() > 0.03 { "That's too different, so nothing here can be compared" } else { "So the stored times can be used" };
         println!("\nDuckDB takes {ratio:.3} times as long as when its times were stored, over {count} queries. {verdict}.");
     }

@@ -44,6 +44,8 @@ The script and the timers weren't kept.
 
 The result stays as rows, and is one more kind of table. A scan turns 2,048 rows at a time into columns, in a small buffer that stays in the cache. All kernels after that stay as they are. The agent for the slower queries builds it.
 
+**It only goes into the engine if it's a proper improvement.** (Kuba) So whole queries with large results have to get clearly faster, and none with small ones slower. Otherwise, columns stay, only with faster memory, and this note says what was measured.
+
 - **The smallest and largest values, nulls, and the number of rows** still have to be known before the next part is planned.
 - **Getting memory** has to become parallel where columns are still made.
 - **To measure:** whether columns are still better if a result is read several times, or if only a few of its columns are.

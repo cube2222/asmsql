@@ -375,13 +375,15 @@ fn random_tree(sizes: &[Size], joins: usize, next: &mut usize, random: &mut Rand
         }
         if random.below(5) == 0 && all.rows * other.rows < 1e6 {
             let (a, b) = (random.pick(&["i", "l", "m", "v"]), random.pick(&["i", "l", "m", "v"]));
-            on = vec![match random.below(8) {
+            on = vec![match random.below(10) {
                 0 => format!("{left}.{a} BETWEEN {right}.{b} AND {right}.v + 5"),
                 1 => format!("{right}.{b} BETWEEN {left}.{a} - 2 AND {left}.{a} + 2"),
                 2 => format!("({left}.{a} = {right}.{b} OR {left}.s = {right}.t)"),
                 3 => format!("{left}.{a} <> {right}.{b}"),
                 4 => format!("{left}.s > {right}.t"),
+                // Then nothing is needed of a table just for joining it.
                 5 => "true".into(),
+                8 | 9 => format!("{right}.v < {}", random.below(2000)),
                 6 => format!("{left}.f >= {right}.g AND {left}.f <= {right}.f"),
                 _ => format!("{left}.{a} {} {right}.{b}", random.pick(&["<", "<=", ">", ">="])),
             }];

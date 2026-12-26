@@ -1,8 +1,8 @@
 //! Splits the tree and the conditions of a query with joins: into what single tables have to pass, what has to be the same in several
 //! of them, and what's left.
 
-use super::{Finished, 
-    ColumnOf, Connections, JoinKey, JoinTable, Joins, Link, LinkKind,
+use super::{
+    ColumnOf, Connections, Finished, JoinKey, JoinTable, Joins, Link, LinkKind,
     equal::{as_key, equal_sides, null_safe, true_or_failing, with_more_bits},
     implied::{for_some_tables, for_the_same, is_same_number, without_common},
     tree::{Known, Simplified, simplified},
@@ -118,7 +118,9 @@ impl Joins {
 
     /// Whether it makes no difference how many matches there are in a table, as long as nothing needs its rows.
     pub(crate) fn is_only_there(&self, table: usize) -> bool {
-        !self.counts_rows && self.running.is_none() && self.tables[table].side.is_none() && !self.needs_presence(table)
+        // Rows on the left of an outer join are also there without a match.
+        let is_left = self.links.iter().any(|link| link.kind.adds_right() && link.left.contains(&table));
+        !self.counts_rows && self.running.is_none() && self.tables[table].side.is_none() && !is_left && !self.needs_presence(table)
     }
 }
 

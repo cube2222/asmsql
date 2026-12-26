@@ -123,6 +123,21 @@ fn duplicates_that_do_not_matter() {
     let query = |select: &str, from: &str| format!("{select} {from}{}", if select.starts_with("SELECT a.k, max") { " GROUP BY a.k" } else { "" });
     let mut queries: Vec<String> = from.iter().flat_map(|from| select.iter().map(move |select| query(select, from))).collect();
     let others = [
+        // Nothing is needed of the left side, but its rows are there without a match as well.
+        "SELECT DISTINCT b.m FROM a LEFT JOIN b ON a.k = b.k",
+        "SELECT max(b.x), count(DISTINCT b.m), min(b.s) FROM a LEFT JOIN b ON a.k = b.k AND b.x > a.x",
+        "SELECT DISTINCT c.x FROM a JOIN b ON a.k = b.k LEFT JOIN c ON c.m = a.m",
+        "SELECT DISTINCT c.x FROM a JOIN b ON a.k = b.k LEFT JOIN c ON c.m = b.m AND c.k = a.k",
+        "SELECT DISTINCT a.m FROM b FULL JOIN a ON a.k = b.k",
+        // Without a key, not even that is needed of it.
+        "SELECT DISTINCT b.m FROM a LEFT JOIN b ON true",
+        "SELECT max(b.x), min(b.s) FROM a LEFT JOIN b ON b.x > 1000000",
+        "SELECT max(c.x) FROM a JOIN b ON a.k = b.k LEFT JOIN c ON c.x > 5",
+        "SELECT count(DISTINCT a.m) FROM b RIGHT JOIN a ON true",
+        "SELECT max(b.x), max(b.s) FROM a LEFT JOIN b ON b.x > 5 WHERE EXISTS (SELECT * FROM c WHERE c.x > 5)",
+        "SELECT DISTINCT b.m FROM a LEFT JOIN b ON true WHERE a.k NOT IN (SELECT k FROM c WHERE k IS NOT NULL)",
+        "SELECT DISTINCT b.m, EXISTS (SELECT * FROM c WHERE c.k = a.k) FROM a LEFT JOIN b ON true",
+        "SELECT k, (SELECT max(n) FROM (SELECT max(b.x) + max(a.x) AS n FROM b) AS t) FROM a GROUP BY k",
         "SELECT a.id FROM a LEFT JOIN (SELECT k, sum(x) AS n FROM b GROUP BY k) AS t ON t.k = a.k",
         "SELECT a.id FROM a LEFT JOIN (SELECT k, m, sum(x) AS n FROM b GROUP BY k, m) AS t ON t.k = a.k",
         "SELECT a.id FROM a LEFT JOIN (SELECT k, m, sum(x) AS n FROM b GROUP BY k, m) AS t ON t.k = a.k AND t.m = a.m AND t.n > 5",

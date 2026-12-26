@@ -6,30 +6,28 @@ What we know so far about the optimizer. There's no separate one yet: [what exis
 
 ## What exists
 
-**Checked on 2026-12-25,** in the code and with queries.
+Since 2026-12-26, all of it is in `crates/compiler/src/optimizer/`. How it works is in the [plan](20261225-optimizer-plan.md), and at the top of `mod.rs`:
 
-| What | Where in `crates/compiler/src` |
+- **Rules** are small functions that look at one query of a statement, and change it if that makes it better. They run until nothing changes anymore.
+- **Facts go up,** from the tables to the result: the most rows that there can be, bounds of values, and whether they can be null.
+- **Needs go down,** from the result to the tables: which columns, which rows, and whether it matters how often a row comes.
+- **After each part of a statement has run,** the rest is planned again with what's known by then.
+
+| Rule | Where |
 |---|---|
-| Merging simple subqueries into the query around them | `front_end/tables.rs`, `program.rs` |
-| Moving filters into subqueries that can't be merged | `program.rs` |
-| Removing columns that nobody needs, from the end of a statement backwards | `program.rs` |
-| Filtering a subquery by the keys of a table outside | `narrow.rs` |
-| Outer joins that can be inner ones, and semi joins written in other ways | `joins/tree.rs` |
-| Moving conditions to single tables, and what follows from them for others | `joins/split.rs`, `joins/implied.rs` |
-| The order of joins, while the query runs | `joins/rule.rs` |
-| Skipping parts of files, and bounds of values | `build/filter.rs` |
+| Queries run together instead of storing a result | `merge.rs`, `inline.rs`. For subqueries in `FROM`, still `front_end/tables.rs` |
+| Columns and aggregates that nobody needs | `columns.rs` |
+| Conditions are checked as early as possible, also `HAVING` and `QUALIFY` about keys, and for a `WITH` that's used several times | `conditions.rs` |
+| Joins stop at the first match, and outer joins or `DISTINCT` disappear, if that makes no difference | `duplicates.rs` |
+| Sides of a `UNION ALL` are read in place, or not at all | `sides.rs` |
+| Nothing is read if something else has no rows | `empty.rs` |
+| Tables with a single row become constants | `single.rs` |
+| A small table filters a subquery, or a side of `INTERSECT` | `narrow.rs` |
+| `min`, `max` and `count` from footers | `extremes.rs` |
+| Outer joins become inner ones, conditions for single tables, and the order of joins | `joins/` |
+| Skipping parts of files, and bounds of values | `build/filter.rs`, outside of the optimizer |
 
-**Which filters are moved down.** Each query was compared with the same one filtered by hand, on TPC-H at scale 1, in ms on a busy Graviton5:
-
-| | As written | By hand | DuckDB, as written |
-|---|---|---|---|
-| A filter on a key in `HAVING` | 53 | 3 | 4 |
-| On a `WITH` with groups that's used twice | 65 | 4 | 3 |
-| Around a subquery with groups | 1.6 | 1.5 | 8 |
-| On one key of a join, for the other table | 3.2 | 2.7 | 7 |
-
-- **The first two are missing.** They come with step 2 of the [plan](20261225-optimizer-plan.md#steps).
-- **These work as well:** through `UNION ALL`, `UNION`, `DISTINCT`, a `WITH` that's used once, below a `LEFT JOIN`, and what all parts of an `OR` have in common.
+**Each rule that only makes things faster can be switched off,** and random queries have to return the same without it.
 
 ## Unused fields are never read
 

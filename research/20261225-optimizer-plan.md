@@ -6,7 +6,7 @@ Kuba asked for this plan on 2026-12-25, and to go beyond what others do instead 
 
 ## In short
 
-- **We have most of the usual rules already,** but [spread over the compiler](20261223-query-optimizer.md#what-exists). Each one only sees its own part of a statement. They move into one place, which looks at the whole statement.
+- **All rules are in one place,** which looks at the whole statement. We had most of the usual ones before, but spread over the compiler, and each one only saw its own part. ([What exists](20261223-query-optimizer.md#what-exists))
 - **A query is planned again and again while it runs.** After each finished part, we know exact numbers instead of estimates. And within a long part, we measure what's fast, and switch.
 - **A wrong decision must stay cheap.** Trying something may cost a few percent, and never more.
 - **How long planning may take depends on the query.** Up to 1 or 2 ms are mostly fine if the query gains more than that (Kuba), and a query of 10 s can get much more.
@@ -163,13 +163,13 @@ A statement is a list of [queries that read each other's results](20261225-subqu
 
 | Optimization | From | Exists |
 |---|---|---|
-| Filters go through subqueries, groupings, `UNION`, windows, and into a `WITH` | which rows | mostly |
-| `HAVING` on keys is checked before grouping | which rows | |
-| A join only looks for the first match, if nothing else is needed of the table | duplicates, columns | only for a direct `EXISTS` |
-| A `LEFT JOIN` whose columns nobody reads disappears | columns, unique keys | |
-| `DISTINCT` over rows that are unique already disappears | unique columns | |
+| Filters go through subqueries, groupings, `UNION`, windows, and into a `WITH` | which rows | yes |
+| `HAVING` on keys is checked before grouping | which rows | yes |
+| A join only looks for the first match, if nothing else is needed of the table | duplicates, columns | yes |
+| A `LEFT JOIN` whose columns nobody reads disappears | columns, unique keys | yes |
+| `DISTINCT` over rows that are unique already disappears | unique columns | yes |
 | Keys of a grouping that others decide aren't compared | decided columns | |
-| A side of a `UNION ALL` that can't have any rows disappears | constant columns, conditions | |
+| A side of a `UNION ALL` that can't have any rows disappears | constant columns, conditions | yes |
 | Sorting in a subquery disappears if nobody needs the order | order | partly |
 
 **Loose idea:** `min(x)` and `max(x)` without reading everything, also if a footer [doesn't say that its values are exact](20261223-file-formats.md#smallest-and-largest-values-are-only-bounds). As for `ORDER BY x LIMIT 1`, the row group with the best bound comes first, and all others that can't be better than what was found are skipped. (Claude)

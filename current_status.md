@@ -16,7 +16,7 @@ This is for whoever continues this session, also after a compaction. Kuba leaves
 6. **A careful benchmark on a quiet machine:** done on 2026-12-26. We're [faster in 698 of 714 queries](research/20261225-benchmark-results.md), and slower in 12. On 859 random queries of SQLStorm, we're [3.1 times as fast](research/20261225-benchmark-results.md#on-queries-that-weve-never-seen) as DuckDB, and none of the results is wrong. The [join order](research/20261224-joins-plan.md#is-it-overfitted-to-the-join-order-benchmark) isn't overfitted.
 7. **[`string_agg` and small functions](research/20261225-string-agg-plan.md):** done, and the agent is finished. The workspace `json-type` is free.
 8. **[The optimizer](research/20261225-optimizer-plan.md),** running since 10:44 on 2026-12-26, by one agent (workspace `order`), from step 1 on. By 14:00, the planner of step 1 works, and the rules of steps 2 and 3 are written, but none of it is fully tested or merged. The agent passes on all three together. Kuba agreed to the plan. **It runs alone,** without any other agent that changes code, because it changes code everywhere. (Kuba) Its first step includes items 4 to 6 of the [review](research/20261225-codebase-review.md#as-a-part-of-the-optimizers-first-step). The parked commit `54e91c44` and `local/experiments/optimizer/variants.py` are its starting point for step 2. The main session merges after each step, and runs all benchmarks after steps 3 and 5. Meanwhile, it only looks into queries, such as TPC-DS's Q14, Q22 and Q57, without changing code.
-9. **[`WITH RECURSIVE`](research/20261225-recursive-plan.md), [lists](research/20261225-lists-plan.md) with `array_agg`, and a [Parquet reader that's safe](research/20261226-safe-parquet-plan.md) with files that nobody trusts,** after the optimizer and all three at the same time. Kuba agreed to the first two plans. The third one is from him as well (2026-12-26): a bad file may give wrong results or crash the query, but must [never make us read or write memory that isn't ours](clarifications.md#parquet), or run foreign code. It should cost as little speed as possible. The [detailed plan](research/20261226-safe-parquet-plan.md) waits for Kuba.
+9. **[`WITH RECURSIVE`](research/20261225-recursive-plan.md), [lists](research/20261225-lists-plan.md) with `array_agg`, and a [Parquet reader that's safe](research/20261226-safe-parquet-plan.md) with files that nobody trusts,** after the optimizer and all three at the same time. Kuba agreed to all three plans. The third one was his idea (2026-12-26): a bad file may give wrong results or crash the query, but must [never make us read or write memory that isn't ours](clarifications.md#parquet), or run foreign code. It should cost as little speed as possible. Kuba agreed to the [detailed plan](research/20261226-safe-parquet-plan.md), and would accept up to 10% less speed.
 10. **[Two experiments with stored results](research/20261226-stored-results.md#plan-two-experiments),** after that: passing them on without storing them, and possibly kernels that work directly on rows. (Kuba, 2026-12-26)
 
 **SQLStorm** (`scripts/sqlstorm.py`) works as a test and benchmark by now. A run needs up to 10 GB of memory, so it needs a quiet machine.
@@ -337,11 +337,14 @@ crates/compiler/            SQL → functions for the backend
   src/front_end/grouping.rs     `ROLLUP`, `CUBE`, `GROUPING SETS` and `grouping`
   src/front_end/windows.rs      window functions, `QUALIFY` and names from `WINDOW`
   src/front_end/walk.rs         goes through the syntax tree with a visitor, compiled only once
-  src/extremes.rs             queries for the smallest and largest values, over what footers say about them
-  src/program.rs              a statement as several queries, and merging these where that's possible. `narrow.rs` filters a subquery by a table around it
-  src/plan.rs                 plans, schemas, types, typed expressions and their bounds, conditions
-  src/joins/                  queries over several tables: making their tree simpler (`tree.rs`), splitting it (`split.rs`, `separate.rs`), finding keys (`equal.rs`) and what else follows from conditions (`implied.rs`), which stages are possible (`progress.rs`), aggregates over ranges without all pairs (`running.rs`), grouping by the rows of a table instead of its columns (`by_row.rs`), tables with a single row that become constants (`single.rs`), and the rule that decides which table is read when
-  src/nulls.rs                what's left of an expression if an outer join found no match for a table
+  src/program.rs              a statement as several queries, as the front end returns it. Only data
+  src/plan/                   plans, and everything in them: types, expressions and their bounds (`expr.rs`, `numbers.rs`), aggregates, windows, trees of joins, and what's known about rows (`facts.rs`). `change.rs` has the tools that every change of a plan uses, and `nulls.rs` what's left of an expression if an outer join found no match
+  src/optimizer/mod.rs        the planner: says which part of a statement runs next, and plans the rest again when it's finished
+  src/optimizer/rules.rs        the list of all rules, and which ones can be switched off
+  src/optimizer/needs.rs        what's needed of the result of a query, by everything that reads it
+  src/optimizer/source.rs       what tables can do, such as whether they can be read twice
+  src/optimizer/                the rules: merging queries (`merge.rs`) and joining their tables directly (`inline.rs`), unused columns, conditions that move down, duplicates that don't matter, tables without rows (`empty.rs`) or with a single one (`single.rs`), sides of a `UNION ALL` that are read in place (`sides.rs`), filtering a subquery by a table around it (`narrow.rs`), and queries for the smallest and largest values (`extremes.rs`)
+  src/optimizer/joins/          queries over several tables: making their tree simpler (`tree.rs`), splitting it (`split.rs`, `separate.rs`), finding keys (`equal.rs`) and what else follows from conditions (`implied.rs`), which stages are possible (`progress.rs`), which table is read when (`rule.rs`), and everything else that's decided between two stages (`next.rs`), aggregates over ranges without all pairs (`running.rs`), and grouping by the rows of a table instead of its columns (`by_row.rs`)
   src/build/mod.rs            plan → pipelines
   src/build/filter.rs           what follows from a filter: what can be skipped, and bounds of the rows that pass
   src/build/steps.rs            the steps of a loop, from expressions
@@ -387,7 +390,7 @@ crates/compiler/            SQL → functions for the backend
 
 crates/runtime/             everything around generated code: files, threads, memory
   src/lib.rs                  `Engine`: tables, options, and running a query
-  src/program.rs              runs the queries of a statement one after the other
+  src/program.rs              runs the parts of a statement that the planner asks for, and stores their results
   src/parquet/                metadata (footers, pages, statistics), row groups, the content of pages as a stream, and reading columns in batches: `column.rs` for numbers, `text.rs` for text, and `strings.rs` for the strings of a page
   src/lines/                  tables in JSON and CSV files: the sample that gives the columns, splitting files, finding fields in lines, and converting them. `marks.rs` has the marks for CSV
   src/memory.rs               tables in memory
@@ -422,6 +425,8 @@ crates/runtime/             everything around generated code: files, threads, me
   tests/queries/lines.rs, json.rs, csv.rs   random JSON and CSV files, also broken ones, in pieces of any size
   tests/queries/joins.rs      random joins in any order, and TPC-H and the Join Order Benchmark. `join_order.rs` and `orders.rs` test the choice of the order
   tests/queries/subqueries.rs   random subqueries within others, and fixed ones. `tpcds.rs` has TPC-DS, and what's missing for the rest of it
+  tests/queries/needed_rows.rs   what the optimizer changes, also with each of its rules switched off
+  tests/queries/once.rs       a storage like a remote database could be: slow, and everything can only be read once
   tests/queries/grouping_sets.rs   random `ROLLUP`s and the like, with all strategies
   tests/queries/windows.rs    window functions
   tests/queries/string_agg.rs   `string_agg`

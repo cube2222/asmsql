@@ -2,7 +2,7 @@
 
 Kuba asked for this on 2026-12-26, as one of three things that start after the optimizer.
 
-**Status:** a draft that waits for Kuba. The rule is his, and the design is from Claude. An agent read the reader and everything that uses its values, about 7,000 lines, and found the places below. Claude checked the first three writes, booleans and bit widths in the code as well. **Nobody has tried any of it with a real file yet.**
+**Status:** Kuba agreed to this on 2026-12-26, with the [choices](#choices) below. It starts after the optimizer. The rule is his, and the design is from Claude. An agent read the reader and everything that uses its values, about 7,000 lines, and found the places below. Claude checked the first three writes, booleans and bit widths in the code as well. **Nobody has tried any of it with a real file yet.**
 
 ## In short
 
@@ -104,8 +104,16 @@ The queries use everything that depends on bounds: text from numbers and boolean
 ## Goals
 
 - **No broken file causes a crash with a signal, an endless loop, or bytes from outside of the file in a result,** in at least a million random ones.
-- **Queries over good files get at most 1% slower** on average, and none by more than 3%. That's from Claude.
+- **Queries over good files get as little slower as possible.** Kuba would accept up to 10%. Claude expects about 1% on average, because nearly all checks are for a whole page or batch. What each check costs is measured, so that we know where the time goes.
 - **The error names the file and the column.**
+
+## Choices
+
+Kuba decided on 2026-12-26:
+
+1. **Up to 10% slower is acceptable,** but we try to do much better, as long as it stays safe.
+2. **There's no option to turn the checks off.**
+3. **Files that another program changes while we read them** are left out.
 
 ## Not included
 

@@ -29,7 +29,7 @@ Bounds have to be right, because [sorting](20261223-sorting-results.md#rows-are-
 - **At most 16 numbers per loop.** With more, there are several loops, and each one filters again. With 60 sums, that's up to 30% faster than a single loop that keeps some of them in memory.
 - **Keys that follow from others aren't stored,** such as `k + 1` if there's also `k`.
 
-Source: `crates/compiler/src/plan.rs` (bounds), `build/filter.rs`, `build/steps.rs`, `build/states.rs`, and `generate/lanes.rs`
+Source: `crates/compiler/src/plan/numbers.rs` (bounds), `build/filter.rs`, `build/steps.rs`, `build/states.rs`, and `generate/lanes.rs`
 
 ## Against DuckDB and DataFusion
 

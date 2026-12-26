@@ -2,7 +2,7 @@
 
 use crate::{common::*, orders::with_last};
 use futures_util::future::try_join_all;
-use runtime::{BoxFuture, Cancel, End, Engine, Error, JoinOptions, Options, QueryResult, Storage};
+use runtime::{AtOnce, BoxFuture, Cancel, End, Engine, Error, JoinOptions, Options, QueryResult, Storage};
 use std::{
     io,
     ops::Range,
@@ -29,8 +29,8 @@ enum Fails {
 
 struct SlowFile {
     bytes: Vec<u8>,
-    /// The longest a read may take.
-    delay: Duration,
+    /// The shortest and the longest that a read may take.
+    delay: [Duration; 2],
     fails: Fails,
     started: AtomicUsize,
     finished: AtomicUsize,
@@ -84,7 +84,8 @@ impl Shared {
         let in_progress = InProgress(file.reads.clone(), file.in_progress.clone(), len);
         Box::pin(async move {
             let _in_progress = in_progress;
-            tokio::time::sleep(file.delay.mul_f64((Random(number as u64).below(1000) + 1) as f64 / 1000.0)).await;
+            let [shortest, longest] = file.delay;
+            tokio::time::sleep(shortest + (longest - shortest).mul_f64((Random(number as u64).below(1000) + 1) as f64 / 1000.0)).await;
             match file.fails {
                 Fails::Read(n) if n == number => return Err(io::Error::other("connection lost")),
                 Fails::Panics(n) if n == number => panic!("bug in the storage"),
@@ -122,6 +123,10 @@ fn setup_with(rows: &str, delay: Duration, fails: Fails, memory: usize) -> (Engi
 }
 
 fn add_file(engine: &mut Engine, name: &str, rows: &str, delay: Duration, fails: Fails) -> Shared {
+    add_file_with(engine, name, rows, [Duration::ZERO, delay], fails)
+}
+
+fn add_file_with(engine: &mut Engine, name: &str, rows: &str, delay: [Duration; 2], fails: Fails) -> Shared {
     let slow = Shared(Arc::new(SlowFile {
         bytes: file(rows),
         delay,
@@ -760,21 +765,43 @@ fn joins_can_be_cancelled_and_fail() {
 }
 
 /// Small tables don't wait for each other. If the first one of them decides about the query, nobody waits for the others.
+/// A large table without a delay, and three small ones where each read takes this many milliseconds. The first of them can fail.
+fn with_small_tables(delays: [u64; 3], fails: Fails, threads: usize, at_once: AtOnce) -> (Engine, [Shared; 3]) {
+    let joins = JoinOptions { at_once, ..Default::default() };
+    let mut engine = Engine::new(Options { threads, joins, ..Default::default() });
+    let mut add = |name: &str, rows: usize, delay: u64, fails: Fails| {
+        let columns = if name == "large" { "range::INTEGER a, range::INTEGER b, range::INTEGER c" } else { "range::INTEGER id, range::INTEGER x, range::INTEGER y" };
+        add_file_with(&mut engine, name, &format!("SELECT {columns} FROM range({rows})"), [delay, delay].map(Duration::from_millis), fails)
+    };
+    add("large", 20_000, 0, Fails::Never);
+    let files = [add("first", 100, delays[0], fails), add("second", 200, delays[1], Fails::Never), add("third", 300, delays[2], Fails::Never)];
+    (engine, files)
+}
+
+#[test]
+fn waiting_for_three_tables_takes_as_long_as_for_one() {
+    const ONE: &str = "SELECT count(*), sum(first.x + first.y) FROM large, first WHERE a = first.id";
+    const THREE: &str = "SELECT count(*), sum(first.x + second.x + third.y) FROM large, first, second, third WHERE a = first.id AND b = second.id AND c = third.id";
+    let time = |sql: &str, threads: usize, at_once: AtOnce| {
+        let (engine, _) = with_small_tables([50; 3], Fails::Never, threads, at_once);
+        let run = || {
+            let start = Instant::now();
+            assert_eq!(rows_of_one(&engine.query(sql).unwrap()), 100);
+            start.elapsed()
+        };
+        (0..3).map(|_| run()).min().unwrap()
+    };
+    for threads in [1, 3] {
+        let one = time(ONE, threads, AtOnce::Small);
+        let [at_once, one_by_one] = [AtOnce::Small, AtOnce::Never].map(|at_once| time(THREE, threads, at_once));
+        assert!(at_once < one.mul_f64(1.5) && one_by_one > one.mul_f64(2.0), "{threads} threads: {one:?} for one, {at_once:?} at once, {one_by_one:?} one by one");
+    }
+}
+
 #[test]
 fn small_tables_are_read_at_the_same_time() {
     const SQL: &str = "SELECT count(*), sum(second.x + second.y), sum(third.x + third.y) FROM large, first, second, third WHERE a = first.id AND b = second.id AND c = third.id AND first.x < LIMIT_OF_FIRST";
-    let setup = |delays: [u64; 3], fails: Fails| {
-        let mut engine = Engine::new(Options { threads: 3, ..Default::default() });
-        let mut add = |name: &str, rows: usize, delay: u64, fails: Fails| {
-            let columns = if name == "large" { "range::INTEGER a, range::INTEGER b, range::INTEGER c" } else { "range::INTEGER id, range::INTEGER x, range::INTEGER y" };
-            add_file(&mut engine, name, &format!("SELECT {columns} FROM range({rows})"), Duration::from_millis(delay), fails)
-        };
-        add("large", 20_000, 0, Fails::Never);
-        let files = [add("first", 100, delays[0], fails), add("second", 200, delays[1], Fails::Never), add("third", 300, delays[2], Fails::Never)];
-        (engine, files)
-    };
-
-    let (engine, files) = setup([200; 3], Fails::Never);
+    let (engine, files) = with_small_tables([200; 3], Fails::Never, 3, AtOnce::Small);
     std::thread::scope(|scope| {
         let query = scope.spawn(|| engine.query(&SQL.replace("LIMIT_OF_FIRST", "50")).unwrap());
         wait_until("reading all three", || files.iter().all(|file| file.0.reads.load(SeqCst) > 0));
@@ -782,7 +809,7 @@ fn small_tables_are_read_at_the_same_time() {
     });
 
     for (limit, fails) in [("0", Fails::Never), ("50", Fails::Read(3))] {
-        let (engine, files) = setup([0, 2000, 2000], fails);
+        let (engine, files) = with_small_tables([0, 2000, 2000], fails, 3, AtOnce::Small);
         let start = Instant::now();
         let result = engine.query(&SQL.replace("LIMIT_OF_FIRST", limit)).map(|result| rows_of_one(&result)).map_err(|error| error.to_string());
         assert_eq!(result, if limit == "0" { Ok(0) } else { Err("slow: connection lost".into()) });

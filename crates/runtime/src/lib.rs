@@ -7,6 +7,7 @@ extern crate self as runtime;
 mod batch;
 mod best;
 mod bound;
+mod extremes;
 mod first;
 mod group_table;
 mod groups;
@@ -210,6 +211,9 @@ pub struct Options {
     /// The most memory that a query may take for its groups, for rows that are sorted, for tables that are joined, and for its
     /// result. If it needs more, it fails.
     pub query_memory: usize,
+    /// If the footers of files answer a query for only some of the rows, the others need a scan of their own. So for local files, it's only worth it
+    /// if at least this many rows don't have to be read.
+    pub enough_known: usize,
     pub filtering: Filtering,
     pub groups: GroupOptions,
     pub sort: SortOptions,
@@ -227,6 +231,7 @@ impl Default for Options {
             threads,
             memory: 1 << 30,
             query_memory: installed / 2,
+            enough_known: 500_000,
             filtering: Filtering::Adaptive,
             groups: GroupOptions::default(),
             sort: SortOptions::default(),

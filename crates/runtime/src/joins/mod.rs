@@ -33,6 +33,7 @@ mod index;
 mod joined;
 mod lookup;
 mod marks;
+mod parts;
 mod places;
 mod store;
 mod table;

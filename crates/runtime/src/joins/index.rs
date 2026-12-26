@@ -4,13 +4,15 @@
 //! - If every number from the smallest key to the largest one exists, it only has to be subtracted.
 //! - If there aren't too many other numbers in between, a bitmap says which ones exist, and how many come before every 64 of them.
 //! - All other keys that are a single number go to a hash table that has these numbers.
+//! - If a key has several numbers, and one of them already says what the others are, only that one has to be found. See `parts.rs`.
 //! - Everything else goes to a hash table with a part of the hash, and the number of the key. So most lookups only have to compare a
 //!   single key.
 
 use super::{
     JoinOptions,
-    building::{Building, prefix_sums},
+    building::{Building, List, prefix_sums},
     filter::{Choice, KeyFilter},
+    parts::Part,
     places::Places,
 };
 use crate::{Result, kernels::key_finder, limit::Reservation, sink::BATCH};
@@ -60,6 +62,7 @@ pub struct Index<'a> {
 /// The kernels for a table.
 pub(super) enum Finder<'a> {
     Numbers(KeyFindFn),
+    Part(Part),
     Hashes { hash: KeyFindFn, find: KeyFindFn, passed: KeyFinder, find_passed: OnceLock<KeyFindFn>, filter: KeyFilter<'a> },
 }
 
@@ -76,6 +79,8 @@ pub struct Found {
     /// Which keys were found.
     pub keys: Vec<u32>,
     choice: Choice,
+    /// Of each key, the part that is looked up.
+    parts: Vec<i64>,
 }
 
 pub(super) const NO_KEYS: KeyState = KeyState {
@@ -97,26 +102,34 @@ impl<'m> Index<'m> {
     /// The strings of the keys have to stay for as long as this is used.
     pub fn new(building: &Building<'_, 'm>, width: usize, texts: &[usize], &JoinOptions { tables, filters, hash_mask, .. }: &JoinOptions) -> Result<(Self, Places<'m>)> {
         let shape = KeyShape { width, texts: texts.to_vec(), hash_mask };
-        if width != 1 || building.rows == 0 || tables == Tables::Hashes {
+        if building.rows == 0 || tables == Tables::Hashes {
             return Index::hash_table(building, shape, filters);
         }
-        let (min, max) = building.key_range(0).expect("there are rows");
-        let numbers = (max as i128 - min as i128 + 1) as u128;
         let most = |keys: usize| match tables {
             Tables::Adaptive => SMALL_RANGE.max(GAPS.saturating_mul(keys)),
             Tables::Bitmaps => LARGEST_RANGE,
             Tables::Keys | Tables::Hashes => 0,
         };
-        if numbers <= most(building.rows) as u128
-            && let Some(index) = Index::bitmap(building, min, numbers as usize, most)?
-        {
-            return Ok(index);
+        // The smallest number, and how many there are up to the largest one, unless that's too many.
+        let range = |at: usize| {
+            let (min, max) = building.key_range(at).expect("there are rows");
+            usize::try_from(max as i128 - min as i128 + 1).ok().filter(|range| *range <= most(building.rows)).map(|range| (min, range))
+        };
+        if width > 1 {
+            return Index::by_part(building, &shape, range, most)?.map_or_else(|| Index::hash_table(building, shape, filters), Ok);
         }
-        Index::key_table(building, (min, max), shape, filters)
+        if let Some((min, numbers)) = range(0)
+            && let Some((index, numbers)) = Index::numbered(building, (0, 1), min, numbers, most)?
+        {
+            let keys = index.keys;
+            return Ok((index, Places::new(building, Some(numbers), keys)?));
+        }
+        Index::key_table(building, building.key_range(0).expect("there are rows"), shape, filters)
     }
 
-    /// `None` if there are more numbers than there may be for so many different keys.
-    fn bitmap(building: &Building<'_, 'm>, min: i64, range: usize, most: impl Fn(usize) -> usize) -> Result<Option<(Self, Places<'m>)>> {
+    /// Finds keys by one of their numbers, given which one of how many. Also returns the number of the key for each row. `None` if there are more numbers between the smallest and
+    /// the largest one than there may be for so many different ones.
+    pub(super) fn numbered(building: &Building<'_, 'm>, (at, width): (usize, usize), min: i64, range: usize, most: impl Fn(usize) -> usize) -> Result<Option<(Self, List<'m, u32>)>> {
         // Each thread has bits of its own, unless that takes much more memory than the rows.
         let len = range.div_ceil(64);
         let threads = building.threads.min((2 * building.rows).max(SMALL_RANGE / 64) / len).max(1);
@@ -125,7 +138,7 @@ impl<'m> Index<'m> {
         building.in_parallel(building.rows, groups.iter().zip(&bits), |(chunks, bits)| {
             let bits = unsafe { bits.part(0..len) };
             bits.fill(0);
-            for key in chunks.iter().flat_map(|(_, chunk)| &chunk.keys) {
+            for key in chunks.iter().flat_map(|(_, chunk)| chunk.keys.iter().skip(at).step_by(width)) {
                 let bit = key.wrapping_sub(min) as usize;
                 bits[bit / 64] |= 1 << (bit % 64);
             }
@@ -167,9 +180,14 @@ impl<'m> Index<'m> {
         };
         let numbers = building.list(building.rows)?;
         building.each_chunk(|first, chunk| {
-            let mut found = Found::default();
-            for (number, keys) in chunk.keys.chunks(BATCH).enumerate() {
+            let (mut found, mut own) = (Found::default(), vec![]);
+            for (number, keys) in chunk.keys.chunks(BATCH * width).enumerate() {
                 let first = first + number * BATCH;
+                let keys = if width == 1 { keys } else {
+                    own.clear();
+                    own.extend(keys.iter().skip(at).step_by(width));
+                    &own[..]
+                };
                 let numbers = unsafe { numbers.part(first..first + keys.len()) };
                 if has_all {
                     numbers.iter_mut().zip(keys).for_each(|(number, key)| *number = key.wrapping_sub(min) as u32);
@@ -179,7 +197,7 @@ impl<'m> Index<'m> {
                 }
             }
         })?;
-        Ok(Some((index, Places::new(building, Some(numbers), keys)?)))
+        Ok(Some((index, numbers)))
     }
 
     /// Roughly how many nanoseconds it takes to look up a key.
@@ -188,6 +206,7 @@ impl<'m> Index<'m> {
         let is_cached = size <= CACHE;
         match self.finder {
             Finder::Numbers(_) => if is_cached { 1.5 } else { 4.0 },
+            Finder::Part(_) => if is_cached { 3.0 } else { 6.0 },
             Finder::Hashes { .. } => if is_cached { 3.0 } else { 8.0 },
         }
     }
@@ -213,6 +232,7 @@ impl<'m> Index<'m> {
         };
         let (hash, find, passed, find_passed, filter) = match &self.finder {
             Finder::Numbers(find) => return unsafe { find(&mut state, count) as usize },
+            Finder::Part(part) => return unsafe { part.find(&mut state, keys, count, &self.stored, &mut found.parts) },
             Finder::Hashes { hash, find, passed, find_passed, filter } => (hash, find, passed, find_passed, filter),
         };
         let words = filter.get(&found.choice, |part, parts, words, add| unsafe { self.hash_stored(part, parts, words, add) });

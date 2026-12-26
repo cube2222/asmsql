@@ -2,7 +2,7 @@
 
 mod across;
 mod facts;
-mod filter;
+pub(crate) mod filter;
 mod groups;
 mod joins;
 mod keys;

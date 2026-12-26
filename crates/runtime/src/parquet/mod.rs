@@ -13,18 +13,19 @@ use crate::{
     Column, Error, Result, Schema, Type,
     batch::{Columns, TextKernels, stored_columns},
     bound::{Bound, Start, TextBound},
+    extremes::Extremes,
     sample,
     schedule::{Fetch, Fetched, Stop},
     sink::{BATCH, Sink},
     storage::{End, InMemory, Storage, USUAL_FOOTER},
 };
 use column::{Buffers as ColumnBuffers, ColumnReader};
-use compiler::{ColumnBatch, FirstKey, Scan, TimeUnit, UnsupportedColumn};
+use compiler::{ColumnBatch, Condition, ExtremeColumn, FirstKey, Scan, TimeUnit, UnsupportedColumn};
 use content::PADDING;
 use metadata::{Metadata, Physical, RowGroup, TAIL, footer_len};
 use std::{
     cmp::Reverse,
-    collections::BTreeSet,
+    collections::{BTreeSet, HashSet},
     ops::Range,
     sync::{
         Arc,
@@ -42,10 +43,13 @@ pub struct Buffers {
 }
 
 /// One or more files. They can have their columns in a different order.
+#[derive(Clone)]
 pub struct ParquetTable {
-    files: Vec<ParquetFile>,
-    columns: Vec<TableColumn>,
+    files: Arc<Vec<ParquetFile>>,
+    columns: Arc<Vec<TableColumn>>,
     unsupported: Vec<UnsupportedColumn>,
+    /// Row groups that no scan reads, because everything about them is known. Each has the number of its file.
+    known: Arc<HashSet<(usize, usize)>>,
     /// The size of all files that are kept in memory.
     in_memory: usize,
 }
@@ -148,7 +152,7 @@ impl ParquetTable {
                 (Err(reason), _) => unsupported.push(UnsupportedColumn { name, reason: reason.into() }),
             }
         }
-        Ok(ParquetTable { files, columns, unsupported, in_memory: memory - left.load(Relaxed) })
+        Ok(ParquetTable { files: Arc::new(files), columns: Arc::new(columns), unsupported, known: Default::default(), in_memory: memory - left.load(Relaxed) })
     }
 
     /// How much memory the table takes while nothing is read from it.
@@ -173,6 +177,43 @@ impl ParquetTable {
         let columns = self.columns.iter().map(column).collect();
         let rows = groups().map(|(_, group)| group.rows).sum();
         Schema { most_rows: rows, estimated_rows: rows, columns, unsupported: self.unsupported.clone() }
+    }
+
+    pub(crate) fn type_of(&self, column: usize) -> Type {
+        self.columns[column].ty
+    }
+
+    /// What the footers say about some columns, for each row group where these conditions are true for all rows, and how many rows that are.
+    /// Also returns the table without these row groups.
+    pub(crate) fn extremes(&self, columns: &[ExtremeColumn], conditions: &[Condition]) -> (Vec<Extremes>, usize, ParquetTable) {
+        let (mut all, mut rows, mut known) = (vec![], 0, HashSet::new());
+        let groups = self.files.iter().enumerate().flat_map(|(file, ParquetFile { metadata, .. })| metadata.row_groups.iter().enumerate().map(move |(number, group)| (file, number, group)));
+        for (file, number, group) in groups {
+            let in_file = |column: usize| &self.columns[column].files[file];
+            // How many rows have a value in a column.
+            let present = |column: usize| if in_file(column).optional { Some(group.rows - group.nulls(in_file(column).leaf)?) } else { Some(group.rows) };
+            let always_holds = |condition: &Condition| {
+                let bounds = group.bounds(in_file(condition.column).leaf);
+                present(condition.column) == Some(group.rows) && bounds.is_some_and(|(min, max)| condition.always_holds(min, max))
+            };
+            let extremes = |column: &ExtremeColumn| {
+                let count = |rows: usize| [Some(rows as i64), Some(0)];
+                match *column {
+                    ExtremeColumn::Rows => Some(count(group.rows)),
+                    ExtremeColumn::Present(number) => present(number).map(count),
+                    ExtremeColumn::Values(number) if present(number) == Some(0) => Some([None; 2]),
+                    ExtremeColumn::Values(number) => group.extremes(in_file(number).leaf).map(|(min, max)| [Some(min), Some(max)]),
+                }
+            };
+            if conditions.iter().all(always_holds)
+                && let Some(extremes) = columns.iter().map(extremes).collect()
+            {
+                all.push(extremes);
+                rows += group.rows;
+                known.insert((file, number));
+            }
+        }
+        (all, rows, ParquetTable { known: Arc::new(known), ..self.clone() })
     }
 
     /// Splits the table into morsels, with the range of each column that they need. Leaves out row
@@ -206,7 +247,8 @@ impl ParquetTable {
                 && text_conditions.iter().all(|c| self.files[file].metadata.can_match_text(group, c, leaf(c.column)))
         };
         let mut has_enough = has_enough;
-        groups.take_while(move |(_, _, group)| !has_enough(group)).filter(move |(file, _, group)| can_match(*file, group)).map(|(file, number, _)| (file, number))
+        let is_known = |file: usize, number: usize| self.known.contains(&(file, number));
+        groups.take_while(move |(_, _, group)| !has_enough(group)).filter(move |(file, number, group)| can_match(*file, group) && !is_known(*file, *number)).map(|(file, number, _)| (file, number))
     }
 
     /// How many rows there are in the row groups that a scan can't leave out.

@@ -316,6 +316,10 @@ fn the_fewest_rows_come_first() {
     assert_eq!(order(&sizes, 0, "SELECT count(*) FROM x, y WHERE x.id = y.id AND y.v < 90"), "0 1+0");
     // A small table can do the same.
     assert_eq!(order(&sizes, 0, "SELECT count(*) FROM x, y, z WHERE x.id = y.id AND y.a = z.id"), "2 1+2 0+1");
+    // Nothing passes in the first side of a union, and everything in the second one, or the other way around.
+    let union = |sides: &str| order(&sizes, 0, &format!("SELECT count(*) FROM x, ({sides}) AS u WHERE x.id = u.id AND u.v >= 1000"));
+    assert_eq!(union("SELECT id, v FROM z UNION ALL SELECT id, v + 1000 FROM y"), "0 1+0");
+    assert_eq!(union("SELECT id, v + 1000 AS v FROM z UNION ALL SELECT id, v FROM y"), "1 0+1");
     // If finding out would take longer than what it could save, the sizes are enough.
     assert_eq!(order(&sizes, 100_000, "SELECT count(*) FROM x, y WHERE x.id = y.id AND y.v < 10"), "0 1+0");
     assert_eq!(order(&sizes, 99_999, "SELECT count(*) FROM x, y WHERE x.id = y.id AND y.v < 10"), "1 0+1");

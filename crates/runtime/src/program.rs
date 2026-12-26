@@ -188,7 +188,10 @@ impl<'a> Execution<'a> {
                 }
             }
             Some(joins) => engine.run_joins(&tables, &joins, self.memory, cancel)?,
-            None => engine.run_table(&tables[0], &Pipelines::new(&plan, hash_mask)?, self.memory, cancel)?,
+            None => match engine.run_over_extremes(&tables[0], &plan, hash_mask, self.memory, cancel)? {
+                Some(rows) => rows,
+                None => engine.run_table(&tables[0], &Pipelines::new(&plan, hash_mask)?, self.memory, cancel)?,
+            },
         };
         Ok(rows.with_constants(plan.constant_texts()))
     }

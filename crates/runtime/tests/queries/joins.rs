@@ -1749,3 +1749,55 @@ fn join_order_benchmark() {
     compare_real(&["1a", "1d", "4c"].map(query), true);
     compare_real(&["2b", "3c", "6d", "8c", "11a", "12c", "13d", "15d", "18a", "21c", "22d", "24a", "27c", "28c", "29a", "30c", "32b", "33c"].map(query), false);
 }
+
+/// Keys with two or three parts, where the id would be enough to find the row, or nearly.
+#[test]
+fn keys_with_a_part_that_decides() {
+    let directory = Directory::new("parts-of-keys");
+    let path = |name: &str| directory.0.join(format!("{name}.parquet")).display().to_string();
+    let of_id = |id: &str| {
+        let float = format!("CASE {id} % 6 WHEN 0 THEN '-0'::DOUBLE WHEN 1 THEN 'nan'::DOUBLE WHEN 2 THEN NULL WHEN 3 THEN 0 ELSE {id} / 4 END");
+        let name = format!("CASE {id} % 9 WHEN 0 THEN NULL WHEN 1 THEN '' WHEN 2 THEN 'a name that is longer, ' || {id} ELSE 'n' || {id} % 50 END");
+        format!("{id}::INTEGER AS id, (hash({id}) % 40)::INTEGER AS tenant, {name} AS name, {float} AS f")
+    };
+    let sessions = format!("SELECT {}, range::INTEGER AS y FROM range(6000)", of_id("(range * 7 % 6000 - 1000)"));
+    // For some events, one of the other parts is a different one. For others, there's no such id.
+    let other = |column: &str, number: u32, otherwise: &str| format!("CASE WHEN i % 8 = {number} THEN {otherwise} ELSE {column} END AS {column}");
+    let events = format!(
+        "SELECT id, {}, {}, {}, i::INTEGER AS x FROM (SELECT {}, range AS i FROM range(40000))",
+        other("tenant", 1, "tenant + 1"), other("name", 2, "'n' || i % 50"), other("f", 3, "0"), of_id("((hash(range, 3) % 7000)::BIGINT - 1500)"),
+    );
+    let tables = [
+        ("events", events),
+        ("unique", sessions.clone()),
+        // The same keys several times, with rows of their own.
+        ("repeated", format!("SELECT * REPLACE ((y + 10000 * n)::INTEGER AS y) FROM ({sessions}), range(3) t(n)")),
+        // An id that has something else in another part, right at the start or only in the last row.
+        ("early", format!("SELECT id + 5000 AS id, tenant + 1 AS tenant, name, f, 1 AS y FROM ({sessions} LIMIT 1) UNION ALL FROM ({sessions})")),
+        ("late", format!("FROM ({sessions}) UNION ALL SELECT id, tenant + 1, 'n7', 0, 1 FROM ({sessions}) WHERE id = 77")),
+        ("none", format!("FROM ({sessions}) WHERE id > 10000")),
+    ];
+    let setup: String = tables.iter().map(|(name, select)| format!("CREATE TABLE \"{name}\" AS {select};\nCOPY \"{name}\" TO '{}' (ROW_GROUP_SIZE 4096);\n", path(name))).collect();
+    let mut queries = vec![];
+    for (name, _) in &tables[1..] {
+        for on in ["e.id = s.id AND e.tenant = s.tenant", "e.tenant = s.tenant AND e.id = s.id", "e.id = s.id AND e.name = s.name", "e.f = s.f AND e.id = s.id", "e.name = s.name AND e.id = s.id AND e.f = s.f AND e.tenant = s.tenant"] {
+            queries.push(format!("SELECT count(*), sum(x), sum(y) FROM events AS e JOIN \"{name}\" AS s ON {on}"));
+            queries.push(format!("SELECT count(*), sum(x), sum(y), count(y) FROM events AS e LEFT JOIN \"{name}\" AS s ON {on}"));
+            queries.push(format!("SELECT count(*), sum(x), sum(y), count(x) FROM events AS e FULL JOIN \"{name}\" AS s ON {on}"));
+            queries.push(format!("SELECT count(*), sum(x) FROM events AS e WHERE NOT EXISTS (SELECT 1 FROM \"{name}\" AS s WHERE {on})"));
+        }
+        // Null is the same as null here.
+        queries.push(format!("SELECT count(*), sum(id) FROM (SELECT id, name, f FROM events INTERSECT SELECT id, name, f FROM \"{name}\")"));
+    }
+    let expected = expected(&setup, &queries);
+    let kinds = [(Tables::Adaptive, None, 1), (Tables::Adaptive, None, 3), (Tables::Bitmaps, Some(4), 3), (Tables::Adaptive, Some(9), 2), (Tables::Hashes, None, 3)];
+    for (kind, rule, threads) in kinds {
+        let joins = JoinOptions { tables: kind, ..Default::default() };
+        let joins = if let Some(seed) = rule { JoinOptions { rule: random_rule(seed), ..joins } } else { joins };
+        let mut engine = Engine::new(Options { threads, joins, ..Default::default() });
+        tables.iter().for_each(|(name, _)| engine.add(*name, engine.open(&[path(name)]).unwrap()));
+        for (query, expected) in queries.iter().zip(&expected) {
+            check(&format!("{query} -- {kind:?}, {rule:?}, {threads}"), engine.query(query), expected);
+        }
+    }
+}

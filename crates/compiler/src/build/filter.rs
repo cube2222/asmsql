@@ -94,7 +94,7 @@ pub fn narrow(filter: &[Expr], mut columns: Vec<Bounds>) -> Vec<Bounds> {
 }
 
 /// A comparison between a column and a constant.
-fn comparison(expr: &Expr) -> Option<Condition> {
+pub fn comparison(expr: &Expr) -> Option<Condition> {
     let ExprKind::Compare { op, left, right } = &expr.kind else { return None };
     match (&left.kind, &right.kind) {
         (_, &ExprKind::Constant(constant)) => Some(Condition { column: column(left)?, op: *op, constant }),

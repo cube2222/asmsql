@@ -208,7 +208,7 @@ fn subqueries_only_read_what_they_need() {
     assert_eq!(read(&format!("WITH q AS ({groups}) SELECT k FROM q WHERE n = (SELECT max(n) FROM q)")), column);
     assert_eq!(read(&format!("WITH q AS ({groups}) SELECT k FROM q WHERE n > (SELECT max(s) FROM q)")), 2 * column);
     assert_eq!(read(&format!("WITH q AS ({groups}) SELECT q.k FROM q JOIN q AS r ON q.k = r.n")), column);
-    assert_eq!(read("WITH q AS (SELECT max(v) AS v FROM t) SELECT max(a) FROM t"), column);
+    assert_eq!(read("WITH q AS (SELECT sum(v) AS v FROM t) SELECT sum(a) FROM t"), column);
     // Some rows are enough to know these, and none are needed if a condition is false for all.
     for sql in ["SELECT EXISTS (SELECT * FROM t WHERE v > 0)".into(), format!("SELECT count(*) FROM (SELECT * FROM ({groups}) LIMIT 3)")] {
         let few = read(&sql);
@@ -238,6 +238,9 @@ fn a_limit_stops_reading() {
     assert_eq!(run("SELECT b FROM (SELECT *, a + 1 AS b FROM t) LIMIT 2048"), (2048, 1));
     assert_eq!(run("SELECT v FROM t LIMIT 1 OFFSET 2048"), (1, 2));
     assert_eq!(run(&format!("SELECT a FROM t LIMIT 5 OFFSET {ROWS}")), (0, ROWS.div_ceil(2048)));
+    // The footer has the answer.
+    assert_eq!(run("SELECT min(a), max(v), count(*), count(a) FROM t"), (1, 0));
+    assert_eq!(run("SELECT max(a) - min(a) AS x FROM t HAVING count(*) > 5"), (1, 0));
     // Otherwise, it starts with a row group for each of the 3 threads.
     let (rows, reads) = run("SELECT v FROM t WHERE a < 500 LIMIT 10");
     assert!(rows == 10 && reads <= 2 * 3, "{reads} reads for {rows} rows");

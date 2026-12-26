@@ -27,7 +27,7 @@ impl Joins {
     /// Whether a condition was checked once a stage is done, by itself or by one below it.
     pub(super) fn is_checked(&self, condition: &Expr, stage: &Stage, finished: &[Finished]) -> bool {
         // Text is only put together in a query's last stage, if it's from several tables, or compared with something in another one.
-        !condition.has_concat() && self.tables_of(condition).is_subset(&self.single(stage, finished))
+        !condition.has_made() && self.tables_of(condition).is_subset(&self.single(stage, finished))
     }
 
     /// The tables below a stage, and its own one, that may still have other values of a key. The first one is always the stage's own
@@ -45,7 +45,7 @@ impl Joins {
             tables.extend(self.different(key, other, finished).0.into_iter().filter(|below| !is_same(below)));
         }
         let single = self.single(stage, finished);
-        let is_early = !of.values().any(Expr::has_concat);
+        let is_early = !of.values().any(Expr::has_made);
         let Some(at) = tables.iter().position(|table| is_early && single.contains(table)) else { return (tables, vec![]) };
         let first = tables.remove(at);
         let (compared, left): (Vec<usize>, Vec<usize>) = tables.into_iter().partition(|table| single.contains(table));

@@ -77,7 +77,7 @@ impl<'a> TextWriter<'a> {
     }
 
     /// Adds up to 16 bytes. The others can be anything.
-    fn write(&mut self, bytes: Val<B16>, mut count: Val<X>) {
+    pub fn write(&mut self, bytes: Val<B16>, mut count: Val<X>) {
         let f = &mut *self.f;
         if let Some(present) = self.present {
             let zero = f.constant::<X>(0);

@@ -64,7 +64,8 @@ fn run(expr: &str, data: &[Data], pool: Pool, interprets: bool) -> Option<Vec<Op
     let pipelines = Pipelines::new(&query.plan, u32::MAX).unwrap();
     let columns = &pipelines.scan.columns;
     // If all values are the same, it's a constant.
-    let Some(concat) = columns.iter().rev().find_map(|column| column.concat.as_ref()) else { return None };
+    let Some(made) = columns.iter().rev().find_map(|column| column.made.as_ref()) else { return None };
+    let MadeOf::Parts { bytes, texts } = &made.how else { unreachable!("it's put together") };
 
     let mut inputs: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = vec![];
     for column in columns {
@@ -87,13 +88,13 @@ fn run(expr: &str, data: &[Data], pool: Pool, interprets: bool) -> Option<Vec<Op
     let batches: Vec<ColumnBatch> = inputs.iter().map(|(values, valid, _)| ColumnBatch { values: values.as_ptr(), valid: if nulls { valid.as_ptr() } else { null() } }).collect();
 
     let longest = |column: &usize| (0..rows).map(|row| data[columns[*column].number].text(row).map_or(0, |text| text.len())).sum::<usize>();
-    let size = concat.bytes * rows + concat.texts.iter().map(longest).sum::<usize>() + CONCAT_SLACK;
+    let size = bytes * rows + texts.iter().map(longest).sum::<usize>() + CONCAT_SLACK;
     let (mut strings, mut output, mut valid) = (vec![0xee; size], vec![[0u64; 2]; rows], vec![u64::MAX; rows.div_ceil(64)]);
     let (strings_at, output_at) = (strings.as_mut_ptr(), output.as_mut_ptr());
     // Nothing else is used.
     let mut state: GroupState = unsafe { std::mem::zeroed() };
     (state.strings, state.output, state.valid) = (strings_at, output_at.cast(), valid.as_mut_ptr());
-    let function = concat.pipeline.generate(nulls, false).allocate(pool);
+    let function = made.pipeline.generate(nulls, false).allocate(pool);
     let arguments = [batches.as_ptr() as u64, rows as u64, &raw mut state as u64];
     let status = if interprets {
         let mut memory: Vec<Range<usize>> = inputs.iter().flat_map(|(values, valid, strings)| [range(values), range(valid), range(strings)]).collect();

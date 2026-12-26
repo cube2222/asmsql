@@ -170,7 +170,7 @@ fn fixed(f: &mut Builder, text: TextVars, parts: &[Vec<Piece>]) -> Option<Val<X>
 }
 
 /// Up to 8 bytes as a number, the way they are loaded.
-fn word(bytes: &[u8]) -> u64 {
+pub(super) fn word(bytes: &[u8]) -> u64 {
     bytes.iter().rev().fold(0, |word, byte| word << 8 | *byte as u64)
 }
 
@@ -372,7 +372,7 @@ impl Matcher<'_> {
         let any = self.f.addp_d(any.cast());
         let any = self.f.fmov_x_d(any);
         self.f.branch_zero(any, next);
-        let places = self.places(hits);
+        let places = places(self.f, hits);
         let places = self.f.variable(places);
 
         let candidate = self.f.place_here();
@@ -438,21 +438,20 @@ impl Matcher<'_> {
             all.into_iter().reduce(|a, b| f.orr(a, b)).unwrap()
         })
     }
+}
 
-    /// The same as a number with a bit for each place.
-    fn places(&mut self, hits: [Val<B16>; BLOCK / 16]) -> Val<X> {
-        let f = &mut *self.f;
-        let bits = f.constant::<B16>(from_fn(|i| 1 << (i % 8)));
-        let [a, b, c, d] = hits.map(|hits| f.and(hits, bits));
-        let (low, high) = (f.addp_16b(a, b), f.addp_16b(c, d));
-        let all = f.addp_16b(low, high);
-        let all = f.addp_16b(all, all);
-        f.fmov_x_d(all.cast())
-    }
+/// A number with a bit for each of these places.
+pub(super) fn places(f: &mut Builder, hits: [Val<B16>; BLOCK / 16]) -> Val<X> {
+    let bits = f.constant::<B16>(from_fn(|i| 1 << (i % 8)));
+    let [a, b, c, d] = hits.map(|hits| f.and(hits, bits));
+    let (low, high) = (f.addp_16b(a, b), f.addp_16b(c, d));
+    let all = f.addp_16b(low, high);
+    let all = f.addp_16b(all, all);
+    f.fmov_x_d(all.cast())
 }
 
 /// How many places a search compares at once.
-const BLOCK: usize = 64;
+pub(super) const BLOCK: usize = 64;
 
 /// A byte of the string that has to be this one, once the bits in `fold` are set.
 #[derive(Clone, Copy, Debug, PartialEq)]

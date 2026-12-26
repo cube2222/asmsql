@@ -8,12 +8,14 @@ use sqlparser::{
     parser::{Parser, ParserError},
     tokenizer::{Location, Token, TokenWithSpan, Tokenizer},
 };
-use std::{any::TypeId, collections::{BTreeMap, HashMap}, ops::ControlFlow};
+use std::{any::TypeId, collections::{BTreeMap, HashMap}, ops::ControlFlow, time::{SystemTime, UNIX_EPOCH}};
 
 /// A statement in SQL. Whenever more is known about its subqueries, it can be turned into a program again.
 pub struct Statement {
     query: Box<ast::Query>,
     tables: Vec<String>,
+    /// When it started, as a [`Type::Timestamp`](crate::Type::Timestamp) in UTC. That's what `now()` returns everywhere in it.
+    now: i64,
 }
 
 impl Statement {
@@ -22,8 +24,9 @@ impl Statement {
         let (Some(ast::Statement::Query(mut query)), None) = (statements.pop(), statements.pop()) else { return unsupported("anything but a single query") };
         _ = walk_mut(&mut query, &mut OnlySelects::default());
         windows::without_names(&mut query)?;
-        let tables = TableNames::of(&query);
-        Ok(Statement { query, tables })
+        let tables = TableNames::of(&query)?;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).expect("it's after 1970").as_micros() as i64;
+        Ok(Statement { query, tables, now })
     }
 
     /// The names of all tables, each of them once.
@@ -35,7 +38,7 @@ impl Statement {
     pub fn program(&self, schemas: &[Schema], known: &Known) -> Result<Program> {
         let mut marked: Option<Box<ast::Query>> = None;
         loop {
-            let context = Context::new(&self.tables, schemas, known);
+            let context = Context::new(&self.tables, schemas, known, self.now);
             let query = marked.as_ref().unwrap_or(&self.query);
             let root = Clauses::new(query, &[]).and_then(|clauses| clauses.resolve(&context, None, &Carried::default()));
             if let Some(at) = context.found_outside() {
@@ -80,9 +83,16 @@ impl Dialect for QueryDialect {
 
     /// `->` and `->>` come before all other operators, also before `::`. So `n->>'x' = 'a'` compares the field, and `n->'x'::INTEGER` casts
     /// it. In DuckDB, they come last, and in PostgreSQL somewhere in the middle, where both would cast the key.
+    ///
+    /// `^` is a power, and not an operation on bits. So it comes before `*`, but after a sign, for which the parser uses the same number as for `*`.
     fn get_next_precedence(&self, parser: &Parser) -> Option<std::result::Result<u8, ParserError>> {
-        let is_arrow = matches!(parser.peek_token_ref().token, Token::Arrow | Token::LongArrow);
-        is_arrow.then(|| Ok(self.prec_value(Precedence::DoubleColon) + 1))
+        let of_sign = self.prec_value(Precedence::MulDivModOp);
+        match parser.peek_token_ref().token {
+            Token::Arrow | Token::LongArrow => Some(Ok(self.prec_value(Precedence::DoubleColon) + 1)),
+            Token::Caret => Some(Ok(of_sign)),
+            Token::Mul | Token::Div | Token::DuckIntDiv | Token::Mod | Token::StringConcat => Some(Ok(of_sign - 1)),
+            _ => None,
+        }
     }
 
     /// Otherwise, `count(a = 1)` is a function with an argument that's called `a`. DuckDB itself doesn't have that either.
@@ -289,6 +299,8 @@ struct TableNames {
     named: Vec<Vec<(String, SubqueryId)>>,
     /// The same for the subqueries in `WITH`, which can only use those before them.
     in_with: HashMap<SubqueryId, Vec<(String, SubqueryId)>>,
+    /// The name of a subquery in `WITH RECURSIVE` that uses itself, if there is one.
+    recursive: Option<String>,
 }
 
 #[derive(Clone)]
@@ -299,9 +311,12 @@ enum Used {
 
 impl TableNames {
     /// Each of them once.
-    fn of(query: &ast::Query) -> Vec<String> {
+    fn of(query: &ast::Query) -> Result<Vec<String>> {
         let mut names = TableNames::default();
         _ = walk(query, &mut names);
+        if let Some(name) = names.recursive {
+            return unsupported(format!("`WITH RECURSIVE` where `{name}` uses itself. It only works for subqueries that don't"));
+        }
         let (mut found, mut next) = (vec![], vec![id(query)]);
         while let Some(subquery) = next.pop() {
             // A subquery can be used several times.
@@ -313,7 +328,7 @@ impl TableNames {
                 }
             }
         }
-        found
+        Ok(found)
     }
 }
 
@@ -326,9 +341,13 @@ impl Visitor for TableNames {
             self.around.push(id(query));
         }
         let mut named = before.unwrap_or_else(|| self.named.last().cloned().unwrap_or_default());
+        let is_recursive = query.with.as_ref().is_some_and(|with| with.recursive);
         for ast::Cte { alias, query, .. } in query.with.iter().flat_map(|with| &with.cte_tables) {
-            self.in_with.insert(id(query), named.clone());
-            named.push((alias.name.value.to_lowercase(), id(query)));
+            let own = (alias.name.value.to_lowercase(), id(query));
+            // Otherwise, its own name in there means a table.
+            let before = named.iter().cloned().chain(is_recursive.then(|| own.clone())).collect();
+            self.in_with.insert(id(query), before);
+            named.push(own);
         }
         self.named.push(named);
         ControlFlow::Continue(())
@@ -345,7 +364,12 @@ impl Visitor for TableNames {
         if let ([ObjectNamePart::Identifier(name)], Some(around)) = (&name.0[..], self.around.last()) {
             let mut named = self.named.last().into_iter().flatten().rev();
             let used = match named.find(|(other, _)| *other == name.value.to_lowercase()) {
-                Some((_, subquery)) => Used::Subquery(*subquery),
+                Some((_, subquery)) => {
+                    if self.around.contains(subquery) {
+                        self.recursive = Some(name.value.clone());
+                    }
+                    Used::Subquery(*subquery)
+                }
                 None => Used::Table(name.value.clone()),
             };
             self.used.entry(*around).or_default().push(used);

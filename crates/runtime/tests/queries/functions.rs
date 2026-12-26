@@ -135,6 +135,196 @@ fn joined_text() {
     }
 }
 
+/// What PostgreSQL returns for all of these, apart from what a comment says.
+#[test]
+fn functions_of_text() {
+    let texts = [Some("aéb"), None, Some(""), Some("  hello wORLD  "), Some("a,,b,c"), Some("the quick brown fox, which jumps over the lazy dog")];
+    let columns = [
+        ("s", MemoryColumn::text(&texts)), ("n", MemoryColumn::int64(&[2, -1, 0, 5, -3, 40])), ("i", MemoryColumn::nullable(Type::Int32, &[Some(1), Some(2), None, Some(4), Some(5), Some(6)])),
+        ("d", MemoryColumn::text(&[Some("é"), Some("b"), Some(","), Some("l"), Some(","), None])),
+    ];
+    let list = |sql: &str| column(&columns, &format!("SELECT {sql} FROM t")).map(|values| values.join("|"));
+    for (sql, expected) in [
+        ("trim(s)", "aéb|NULL||hello wORLD|a,,b,c|the quick brown fox, which jumps over the lazy dog"),
+        ("ltrim(s) || '.'", "aéb.|NULL|.|hello wORLD  .|a,,b,c.|the quick brown fox, which jumps over the lazy dog."),
+        ("trim(both 'até' from s)", "b|NULL||  hello wORLD  |,,b,c|he quick brown fox, which jumps over the lazy dog"),
+        ("trim(trailing 'gb' from s)", "aé|NULL||  hello wORLD  |a,,b,c|the quick brown fox, which jumps over the lazy do"),
+        ("trim(leading from rtrim(s, 'c'))", "aéb|NULL||hello wORLD  |a,,b,|the quick brown fox, which jumps over the lazy dog"),
+        ("btrim(s, '')", "aéb|NULL||  hello wORLD  |a,,b,c|the quick brown fox, which jumps over the lazy dog"),
+        ("replace(s, ',', '')", "aéb|NULL||  hello wORLD  |abc|the quick brown fox which jumps over the lazy dog"),
+        ("replace(s, 'e', '<e>') || '.'", "aéb.|NULL|.|  h<e>llo wORLD  .|a,,b,c.|th<e> quick brown fox, which jumps ov<e>r th<e> lazy dog."),
+        ("replace(s, d, '12')", "a12b|NULL||  he1212o wORLD  |a1212b12c|NULL"),
+        ("replace(s, NULL, 'x')", "NULL|NULL|NULL|NULL|NULL|NULL"),
+        ("left(s, 2)", "aé|NULL||  |a,|th"),
+        ("left(s, -2)", "a|NULL||  hello wORLD|a,,b|the quick brown fox, which jumps over the lazy d"),
+        ("right(s, 3)", "aéb|NULL||D  |b,c|dog"),
+        ("right(s, -44)", "|NULL||||zy dog"),
+        ("left(s, n)", "aé|NULL||  hel|a,,|the quick brown fox, which jumps over th"),
+        ("right(s, n)", "éb|NULL||RLD  |b,c|brown fox, which jumps over the lazy dog"),
+        ("left(s, i)", "a|NULL|NULL|  he|a,,b,|the qu"),
+        // As in DuckDB, which counts negative numbers from the end.
+        ("substring(s, n)", "éb|NULL||llo wORLD  |b,c|he lazy dog"),
+        ("substring(s, n, 2)", "éb|NULL||ll|b,|he"),
+        ("substring(s FROM 2 FOR i)", "é|NULL|NULL| hel|,,b,c|he qui"),
+        ("substring(s, i, i) || '.'", "a.|NULL|NULL|ello.|,c.|uick b."),
+        // Null comes before any error.
+        ("substring(s, 1, CASE WHEN s IS NULL THEN -1 ELSE 1 END)", "a|NULL|| |a|t"),
+        ("substr(s, 3)", "b|NULL||hello wORLD  |,b,c|e quick brown fox, which jumps over the lazy dog"),
+        ("position('b' in s)", "3|NULL|0|0|4|11"),
+        ("strpos(s, d)", "2|NULL|0|5|2|NULL"),
+        ("strpos(s, '')", "1|NULL|1|1|1|1"),
+        ("initcap(s)", "Aéb|NULL||  Hello World  |A,,B,C|The Quick Brown Fox, Which Jumps Over The Lazy Dog"),
+        ("reverse(s)", "béa|NULL||  DLROw olleh  |c,b,,a|god yzal eht revo spmuj hcihw ,xof nworb kciuq eht"),
+        ("lpad(s, 6, 'xy')", "xyxaéb|NULL|xyxyxy|  hell|a,,b,c|the qu"),
+        ("rpad(s, 6, 'é')", "aébééé|NULL|éééééé|  hell|a,,b,c|the qu"),
+        ("lpad(s, 5)", "  aéb|NULL|     |  hel|a,,b,|the q"),
+        ("lpad(s, i + 4, d)", "ééaéb|NULL|NULL|  hello |,,,a,,b,c|NULL"),
+        ("rpad(s, n, '')", "aé|NULL||  hel||the quick brown fox, which jumps over th"),
+        ("lpad(s, 5000, 'ab') = repeat('ab', (5000 - length(s)) // 2) || CASE WHEN length(s) % 2 = 1 THEN 'a' ELSE '' END || s", "true|NULL|true|true|true|true"),
+        ("lpad(i::TEXT, 3, '0')", "001|002|NULL|004|005|006"),
+        ("repeat(s, 2)", "aébaéb|NULL||  hello wORLD    hello wORLD  |a,,b,ca,,b,c|the quick brown fox, which jumps over the lazy dogthe quick brown fox, which jumps over the lazy dog"),
+        ("repeat('*', n)", "**|||*****||****************************************"),
+        ("repeat('ab', i)", "ab|abab|NULL|abababab|ababababab|abababababab"),
+        ("repeat(s, 0) || repeat(s, -5) || '.'", ".|NULL|.|.|.|."),
+        ("split_part(s, ',', 3)", "|NULL|||b|"),
+        ("split_part(s, ',', -2)", "|NULL|||b|the quick brown fox"),
+        ("split_part(s, ' ', n + 1)", "|NULL||||"),
+        ("split_part(s, d, 1)", "a|NULL||  he|a|NULL"),
+        ("concat_ws('-', s, i, NULL, 1.50, true)", "aéb-1-1.50-true|2-1.50-true|-1.50-true|  hello wORLD  -4-1.50-true|a,,b,c-5-1.50-true|the quick brown fox, which jumps over the lazy dog-6-1.50-true"),
+        ("concat_ws(d, 'x', i, 'y')", "xé1éy|xb2by|x,y|xl4ly|x,5,y|NULL"),
+        ("concat_ws(',', NULL) || '.'", ".|.|.|.|.|."),
+        ("concat_ws(NULL, s, i)", "NULL|NULL|NULL|NULL|NULL|NULL"),
+        ("concat_ws('', s, d)", "aébé|b|,|  hello wORLD  l|a,,b,c,|the quick brown fox, which jumps over the lazy dog"),
+        ("greatest(s, d)", "é|b|,|l|a,,b,c|the quick brown fox, which jumps over the lazy dog"),
+        ("least(d, s, NULL, 'c')", "aéb|b||  hello wORLD  |,|c"),
+        // Several of them, and next to other functions.
+        ("upper(trim(replace(s, 'l', d)))", "AÉB|NULL||HELLO WORLD|A,,B,C|NULL"),
+        ("length(repeat(left(s, i), i))", "1|NULL|NULL|16|25|36"),
+        ("position(right(s, 1) in s)", "3|NULL|1|1|6|50"),
+        ("coalesce(split_part(s, ',', 2), 'none') || '/' || i", "/1|none/2|NULL|/4|/5| which jumps over the lazy dog/6"),
+    ] {
+        assert_eq!(list(sql).unwrap(), expected, "{sql}");
+    }
+    let of_query = |sql: &str| column(&columns, sql).map(|values| values.join("|"));
+    for (sql, expected) in [
+        ("SELECT i FROM t WHERE left(s, i) = 'a' OR repeat(s, n) = ''", "1|NULL|5"),
+        ("SELECT i FROM t WHERE strpos(s, d) > 1 ORDER BY strpos(s, d) DESC, i", "4|1|5"),
+        ("SELECT split_part(s, ',', 1) AS p FROM t GROUP BY p ORDER BY p NULLS FIRST", "NULL||  hello wORLD  |a|aéb|the quick brown fox"),
+        ("SELECT repeat('x', count(*)) || lpad(max(i)::TEXT, 3, '-') FROM t", "xxxxxx--6"),
+        ("SELECT max(right(s, n)) FROM t", "éb"),
+        ("SELECT left(max(s), min(i)) FROM t WHERE i > 3", "the "),
+        ("SELECT repeat(d, count(*)) AS r FROM t GROUP BY d HAVING repeat(d, count(*)) <> 'l' ORDER BY r", ",,|b|é"),
+        ("SELECT a.i FROM t AS a, t AS b WHERE left(a.s, 1) = left(b.d, a.i) AND a.i < 9 ORDER BY a.i", ""),
+        ("SELECT a.i || left(b.s, a.i) FROM t AS a, t AS b WHERE strpos(b.s, a.d) > 3 AND a.i <> 5 ORDER BY 1", "2a,|2th|4  he|4the "),
+        ("SELECT count(*) FROM t WHERE left('abc', i) = left('abd', i)", "2"),
+        ("SELECT trim('  x ') || reverse('aé') || initcap('ab cd') || strpos('abc', 'c') || lpad('7', 3, '0') || repeat('ab', 2) || split_part('a-b', '-', 2) || replace('aaa', 'aa', 'b') || left('abc', 1) || greatest('a', 'b') FROM t LIMIT 1", "xéaAb Cd3007ababbbaab"),
+        // Rows that don't matter never fail.
+        ("SELECT split_part(s, ',', n) FROM t WHERE n <> 0 ORDER BY i LIMIT 1", ""),
+        ("SELECT CASE WHEN n >= 0 THEN substring(s, 1, n) ELSE 'negative' END FROM t", "aé|negative||  hel|negative|the quick brown fox, which jumps over th"),
+    ] {
+        assert_eq!(of_query(sql).unwrap(), expected, "{sql}");
+    }
+    let wrong = |sql: &str| match of_query(sql) {
+        Err(Error::Compiler(compiler::Error::NoResult(error))) => error,
+        result => panic!("{sql}: {result:?}"),
+    };
+    assert_eq!(wrong("SELECT substring(s, 1, n) FROM t"), "the length of a substring is negative");
+    assert_eq!(wrong("SELECT substring(s, 1, -1) FROM t"), "the length of a substring is negative");
+    assert_eq!(wrong("SELECT split_part(s, ',', n) FROM t"), "the parts of `split_part` are counted from 1, so there's none with the number 0");
+    assert_eq!(wrong("SELECT split_part(s, ',', 0) FROM t"), "the parts of `split_part` are counted from 1, so there's none with the number 0");
+    for sql in ["repeat(s, 1000000000000)", "repeat(s, n * 100000000)", "repeat('x', 10000000000)", "repeat(s, 500000000)", "lpad(s, i * 1000000000000, 'ab')"] {
+        assert_eq!(wrong(&format!("SELECT {sql} FROM t WHERE i IN (1, 6)")), "`repeat` would make a text of more than 1 GB", "{sql}");
+    }
+    for sql in ["trim(5)", "replace(s, 1, 'a')", "left(s, 'a')", "lpad(s, 1.5, 'a')", "trim(s, d)", "split_part(s, ',')", "repeat(s)", "concat_ws(',')", "greatest(s, i)", "concat_ws(1, s, s)"] {
+        assert!(matches!(list(sql), Err(Error::Compiler(compiler::Error::Unsupported(_)))), "{sql}: {:?}", list(sql));
+    }
+}
+
+#[test]
+fn functions_of_numbers() {
+    let numbers = [1, -7, 0, 9];
+    let columns = [
+        ("n", MemoryColumn::int64(&numbers)), ("m", MemoryColumn::nullable(Type::Int32, &[Some(3), None, Some(-2), Some(9)])), ("f", float_column([2.5, f64::NAN, -0.0, f64::INFINITY])),
+        ("p", MemoryColumn::typed(Type::Decimal { digits: 9, scale: 2 }, &[25, 100, 0, 10_000])), ("day", MemoryColumn::nullable(Type::Date, &[Some(1), None, Some(3), Some(4)])),
+        ("g", float_column([0.25, 1000.0, 0.0, -1.0])),
+    ];
+    let of_query = |sql: &str| column(&columns, sql).map(|values| values.join("|"));
+    let list = |sql: &str| of_query(&format!("SELECT {sql} FROM t"));
+    for (sql, expected) in [
+        ("mod(n, 3)", "1|-1|0|0"), ("mod(p, 0.3)", "0.25|0.10|0.00|0.10"), ("sign(n)", "1|-1|0|1"), ("sign(f)", "1|0|0|1"), ("sign(g)", "1|1|0|-1"), ("sign(p - 1)", "-1|0|-1|1"), ("sign(m)", "1|NULL|-1|1"),
+        ("greatest(n, m)", "3|-7|0|9"), ("least(n, m)", "1|-7|-2|9"), ("greatest(n, NULL, m, 2)", "3|2|2|9"), ("least(m, m + 1)", "3|NULL|-2|9"), ("greatest(n, 0.5)", "1.0|0.5|0.5|9.0"), ("greatest(5)", "5|5|5|5"),
+        ("greatest(NULL, NULL)", "NULL|NULL|NULL|NULL"), ("greatest(f, 1)", "2.5|nan|1.0|inf"), ("least(f, 1)", "1.0|1.0|-0.0|1.0"), ("greatest(day, '1970-01-03')", "1970-01-03|1970-01-03|1970-01-04|1970-01-05"),
+        ("least(n > 0, m > 0)", "true|false|false|true"), ("greatest(n, m) + least(n, m)", "4|-14|-2|18"),
+        ("sqrt(p)", "0.5|1.0|0.0|10.0"), ("sqrt(abs(n))", "1.0|2.6457513110645907|0.0|3.0"), ("exp(n)", "2.718281828459045|0.0009118819655545162|1.0|8103.083927575384"), ("ln(p + 1)", "0.22314355131420976|0.6931471805599453|0.0|4.61512051684126"),
+        ("ln(n * n)", "0.0|3.8918202981106265|-inf|4.394449154672439"), ("log10(p * 10)", "0.3979400086720376|1.0|-inf|3.0"), ("log(1000)", "3.0|3.0|3.0|3.0"), ("power(n, 2)", "1.0|49.0|0.0|81.0"), ("power(n, 3)", "1.0|-343.0|0.0|729.0"),
+        ("pow(2, n)", "2.0|0.0078125|1.0|512.0"), ("power(p, 0.5)", "0.5|1.0|0.0|10.0"), ("n ^ 2 * 2", "2.0|98.0|0.0|162.0"), ("3 - 2 * -n ^ 2", "1.0|-95.0|3.0|-159.0"), ("2 ^ 3 ^ 2", "64.0|64.0|64.0|64.0"), ("power(n, -1)", "1.0|-0.14285714285714285|inf|0.1111111111111111"), ("power(m, m)", "27.0|NULL|0.25|387420489.0"),
+        ("exp(f)", "12.182493960703473|nan|1.0|inf"), ("power(-8, m)", "-512.0|NULL|0.015625|-134217728.0"), ("sqrt(f)", "1.5811388300841898|nan|-0.0|inf"), ("power(0, 0)", "1.0|1.0|1.0|1.0"), ("exp(NULL)", "NULL|NULL|NULL|NULL"), ("exp(1000 * n)", "inf|0.0|1.0|inf"),
+    ] {
+        assert_eq!(list(sql).unwrap(), expected, "{sql}");
+    }
+    for (sql, expected) in [
+        ("SELECT n FROM t WHERE sqrt(g) = 0.5 AND g >= 0", "1"),
+        ("SELECT CASE WHEN g > 0 THEN round(ln(g), 3) END FROM t", "-1.386|6.908|NULL|NULL"),
+        ("SELECT sum(sqrt(p)) FROM t", "11.5"),
+        ("SELECT sqrt(sum(p) + 98.75) FROM t", "14.142135623730951"),
+        ("SELECT greatest(max(n), count(*)) FROM t", "9"),
+        ("SELECT greatest(n % 2, 0) AS k FROM t GROUP BY k ORDER BY k", "0|1"),
+        ("SELECT n FROM t WHERE greatest(n, m) = 3 OR least(n, m) = -7 ORDER BY n", "-7|1"),
+        ("SELECT max(greatest(f, g)) FROM t WHERE n <> -7", "inf"),
+        ("SELECT greatest(a.n, b.m) FROM t AS a, t AS b WHERE a.n = b.n ORDER BY 1", "-7|0|3|9"),
+    ] {
+        assert_eq!(of_query(sql).unwrap(), expected, "{sql}");
+    }
+    for (sql, expected) in [
+        ("sqrt(n)", "a negative number has no square root"), ("sqrt(-1)", "a negative number has no square root"), ("ln(g)", "a negative number has no logarithm"), ("log10(-5)", "a negative number has no logarithm"),
+        ("power(n, 0.5)", "a negative number to a power that isn't a whole number has no real result"), ("power(-8, g)", "a negative number to a power that isn't a whole number has no real result"),
+    ] {
+        let result = list(sql);
+        assert!(matches!(&result, Err(Error::Compiler(compiler::Error::NoResult(error))) if error == expected), "{sql}: {result:?}");
+    }
+    assert!(matches!(list("mod(n, 0)"), Err(Error::Compiler(compiler::Error::DivisionByZero))));
+    for sql in ["sqrt('a')", "greatest(n, 'a')", "power(day, 2)", "sign(true)", "exp()"] {
+        assert!(matches!(list(sql), Err(Error::Compiler(compiler::Error::Unsupported(_)))), "{sql}: {:?}", list(sql));
+    }
+}
+
+/// It's the same everywhere in a statement, and in UTC.
+#[test]
+fn time_of_the_statement() {
+    let columns = [("n", MemoryColumn::int64(&[1, 2]))];
+    let list = |sql: &str| column(&columns, sql).unwrap().join("|");
+    let micros = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros() as i64;
+    let before = micros();
+    let now = list("SELECT now() FROM t WHERE n = 1");
+    let after = micros();
+    let now = compiler::parse_value(now.as_bytes(), Type::Timestamp).unwrap();
+    assert!((before..=after).contains(&now), "{before} {now} {after}");
+    for sql in [
+        "now() = current_timestamp", "current_date = now()::DATE", "current_date = today()", "now() = localtimestamp", "now() = (SELECT max(now()) FROM t)", "now() - INTERVAL '1' DAY < now()", "current_date > DATE '2024-01-01'",
+        "now() IN (SELECT now() FROM t)", "current_date + 1 > current_date",
+    ] {
+        assert_eq!(list(&format!("SELECT {sql} FROM t")), "true|true", "{sql}");
+    }
+}
+
+/// The word alone doesn't make a difference.
+#[test]
+fn recursive_without_recursion() {
+    let columns = [("n", MemoryColumn::int64(&[1, 2]))];
+    let list = |sql: &str| column(&columns, sql).map(|values| values.join("|"));
+    assert_eq!(list("WITH RECURSIVE a AS (SELECT n + 1 AS x FROM t), b AS (SELECT x * 2 AS y FROM a) SELECT x + y FROM a, b ORDER BY 1").unwrap(), "6|7|8|9");
+    assert_eq!(list("WITH RECURSIVE a AS (WITH a AS (SELECT n FROM t) SELECT n * 5 AS n FROM a) SELECT n FROM a").unwrap(), "5|10");
+    // Without the word, it's the table.
+    assert_eq!(list("WITH t AS (SELECT n * 5 AS n FROM t) SELECT n FROM t").unwrap(), "5|10");
+    for sql in [
+        "WITH RECURSIVE a AS (SELECT 1 AS x UNION ALL SELECT x + 1 FROM a WHERE x < 5) SELECT x FROM a", "WITH RECURSIVE t AS (SELECT n FROM t) SELECT n FROM t",
+        "WITH RECURSIVE a AS (SELECT n FROM t WHERE n IN (SELECT n FROM a)) SELECT n FROM a",
+    ] {
+        let result = list(sql);
+        assert!(matches!(&result, Err(Error::Compiler(compiler::Error::Unsupported(error))) if error.contains("uses itself")), "{sql}: {result:?}");
+    }
+}
+
 /// Strings in all kinds of forms, and what DuckDB makes of them.
 #[test]
 fn casting_text() {
@@ -517,4 +707,18 @@ fn unusual_medians() {
         assert_eq!(list(sql).unwrap(), expected.replace("e18", "e+18").replace("e308", "e+308"), "{sql}");
     }
     assert!(matches!(list("SELECT median(CAST(s AS INT)) FROM t"), Err(Error::Compiler(compiler::Error::NotConverted(_)))));
+}
+
+/// With only a `LIMIT`, rows after the first one with an error are left out. Functions of their text still run, so nothing in its place may be from an
+/// earlier batch, whose memory could be gone.
+#[test]
+fn text_after_an_error() {
+    let rows = 5000;
+    let len = |row: usize| if row < 2048 { 500 } else { 5000 };
+    let texts: Vec<Option<String>> = (0..rows).map(|row| Some("x".repeat(len(row)))).collect();
+    let numbers: Vec<i64> = (0..rows).map(|row| if row == 3000 { i64::MAX } else { 1 }).collect();
+    let columns = [("s", MemoryColumn::text(&texts)), ("n", MemoryColumn::int64(&numbers))];
+    let list = |limit: usize| column(&columns, &format!("SELECT length(upper(s || (n * 2))) FROM t LIMIT {limit}"));
+    assert_eq!(list(3000).unwrap(), (0..3000).map(|row| (len(row) + 1).to_string()).collect::<Vec<_>>());
+    assert!(matches!(list(3001), Err(Error::Compiler(compiler::Error::OutOfRange))));
 }

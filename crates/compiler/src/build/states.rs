@@ -193,7 +193,7 @@ fn place(types: Vec<(FieldType, Merge)>) -> (Vec<Field>, usize) {
 fn derive(keys: &[Expr]) -> (Vec<Expr>, Vec<Expr>) {
     // Not functions of text, or text that's put together, because these are calculated like columns.
     let from = |key: &Expr, others: &[Expr]| {
-        key.in_terms_of(others).filter(|expr| expr.find(|part| matches!(part.kind, ExprKind::OfText { .. } | ExprKind::Concat(_))).is_empty())
+        key.in_terms_of(others).filter(|expr| expr.find(|part| matches!(part.kind, ExprKind::OfText { .. }) || part.is_made()).is_empty())
     };
     let mut left: Vec<Expr> = vec![];
     for key in keys {

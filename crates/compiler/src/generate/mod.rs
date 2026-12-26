@@ -13,16 +13,16 @@ mod rows;
 mod texts;
 
 pub use batch::active_lanes;
-pub use concat::CONCAT_SLACK;
-pub use texts::{branch_if_different, first_bytes};
+pub use concat::{CONCAT_SLACK, TextWriter};
+pub use texts::{branch_if_any, branch_if_different, first_bytes};
 
-use crate::{Input, Pipeline, PipelineColumn, Step, TEXT_SLACK, Text, WindowState};
+use crate::{Input, Pipeline, PipelineColumn, Step, TEXT_SLACK, Text, WindowState, math};
 use backend::{Builder, Function, Label, P, Val, Var, X};
 use std::{mem::offset_of, ops::Range};
 
 /// The memory that generated code reads apart from what it gets as arguments.
 pub fn constants() -> Vec<Range<usize>> {
-    [vec![batch::constants()], concat::memory()].concat()
+    [vec![batch::constants(), math::memory()], concat::memory()].concat()
 }
 
 pub const ROWS_PER_STEP: usize = 8;
@@ -88,8 +88,8 @@ pub struct GroupState {
     pub text_rooms: *mut TextRoom,
     pub text_shift: u64,
     /// For [`Step::Concat`](crate::Step::Concat): where new strings go, with room for all of them and for [`CONCAT_SLACK`] bytes more.
-    /// The output gets a [`Text`] for each row, and this a bit that says whether it isn't null. If none of them can be, nothing is
-    /// written there.
+    /// The output gets a [`Text`] for each row, and `valid` a bit that says whether it isn't null. If none of them can be, nothing is
+    /// written there. The same goes for [`Step::Valid`](crate::Step::Valid).
     pub strings: *mut u8,
     pub valid: *mut u64,
     /// For [`Input::Numbered`].

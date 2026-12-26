@@ -59,6 +59,8 @@ pub struct Results {
     pub bound: Vec<u64>,
     /// The strings that were put together, or `None` for null.
     pub strings: Vec<Option<Vec<u8>>>,
+    /// Whether each row has a result that isn't null, if that was written down.
+    pub valid: Vec<bool>,
 }
 
 impl Pipeline {
@@ -183,7 +185,7 @@ impl Row<'_> {
                 Step::Parsed { out, value, error, when } => {
                     let matters = when.is_none_or(|when| values[&when] == Some(1));
                     if let Some(error) = get(error).filter(|error| matters && *error != 0) {
-                        return Err(Error::NotConverted(unsafe { error_at(error as u64) }));
+                        return Err(unsafe { error_at(error as u64) });
                     }
                     (out, get(value))
                 }
@@ -389,6 +391,10 @@ impl Row<'_> {
                         TextPart::Number { value, ty, optional } => values[value].map(|number| printed(number, *ty).into_bytes()).or(optional.then(Vec::new)),
                     };
                     results.strings.push(parts.iter().map(part).collect::<Option<Vec<_>>>().map(|parts| parts.concat()));
+                    continue;
+                }
+                Step::Valid(value) => {
+                    results.valid.push(number(value) != 0);
                     continue;
                 }
                 Step::Output { cells } => {

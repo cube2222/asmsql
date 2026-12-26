@@ -2,8 +2,8 @@
 
 use backend::{Builder, Function, Kernel, P, Pool};
 use compiler::{
-    Case, ColumnType, CompareFn, Comparison, End, Pattern, Regex, Substring, TEXT_DECODE_SLACK, TEXT_SLACK, Text, TextDecodeFn, TextDecoder, TextFn, TextFunction, TextInput, TextList,
-    TextRange, TextWork, Type, WorkSize, compare_columns, compare_texts, error_at, parse_text, run_text,
+    Case, ColumnType, CompareFn, Comparison, ConstantText, End, Error, Pad, Pattern, Regex, Replace, RowFn, RowFunction, Substring, TEXT_DECODE_SLACK, TEXT_SLACK, Text, TextDecodeFn, TextDecoder, TextFn,
+    TextFunction, TextInput, TextList, TextRange, TextWork, Trim, Type, WorkSize, compare_columns, compare_texts, error_at, parse_text, run_text,
 };
 use std::{ops::Range, ptr::{null, null_mut}};
 
@@ -371,13 +371,188 @@ fn substrings() {
     }
 }
 
+/// The first or last characters, or all others.
+#[test]
+fn ends() {
+    let mut random = Random(13);
+    for round in 0..400 {
+        let strings = texts(&mut random);
+        let views = Views::new(&strings, &mut random);
+        let most = [3, 14, 40, 200][random.below(4)];
+        let count = random.below(2 * most) as i64 - most as i64;
+        for substring in [Substring::left(count), Substring::right(count), Substring::between(count, Some(random.below(most) as i64))] {
+            check(&TextFunction::Substring(substring), &strings, &views, round % 4 == 0, |_| true);
+        }
+    }
+    let of = |substring: Substring| String::from_utf8(substring.apply("aéb".as_bytes()).to_vec()).unwrap();
+    assert_eq!([2, -1, 0, 9, -9].map(|count| of(Substring::left(count))), ["aé", "aé", "", "aéb", ""]);
+    assert_eq!([2, -1, 0, 9, -9].map(|count| of(Substring::right(count))), ["éb", "éb", "", "aéb", ""]);
+}
+
+/// Characters with one byte and with several, at the ends of strings with any number of them.
+#[test]
+fn trimmed() {
+    let mut random = Random(14);
+    for round in 0..500 {
+        let characters: String = (0..1 + random.below(4)).map(|_| [" ", "x", "y", "é", "€", "\u{c3}", "0", "\n", "z", "è"][random.below(if round % 2 == 0 { 3 } else { 10 })]).collect();
+        let some = |random: &mut Random| {
+            let most = [1, 3, 20, 70][random.below(4)];
+            let all: Vec<char> = characters.chars().collect();
+            (0..random.below(most)).map(|_| all[random.below(all.len())]).collect::<String>()
+        };
+        let mut strings = texts(&mut random);
+        strings.iter_mut().for_each(|text| *text = [some(&mut random).as_bytes(), text, some(&mut random).as_bytes()].concat());
+        strings.extend((0..5).map(|_| some(&mut random).into_bytes()));
+        let views = Views::new(&strings, &mut random);
+        for (start, end) in [(true, true), (true, false), (false, true)] {
+            check(&TextFunction::Trim(Trim::new(&characters, start, end).unwrap()), &strings, &views, round % 4 == 0, |_| true);
+        }
+    }
+    assert!(Trim::new("", true, true).is_none());
+}
+
+/// Texts to look for: parts of these strings, and others. Some of them overlap with themselves.
+fn needle(strings: &[Vec<u8>], random: &mut Random) -> Vec<u8> {
+    let text = &strings[random.below(strings.len())];
+    match random.below(4) {
+        0 => ["", "a", "aa", "aba", " ", "é", ", ", "not in there"][random.below(8)].into(),
+        1 => vec![random.next() as u8],
+        _ => {
+            let start = random.below(text.len() + 1);
+            let most = [2, 4, 40][random.below(3)];
+            text[start..text.len().min(start + 1 + random.below(most))].to_vec()
+        }
+    }
+}
+
+#[test]
+fn searching_for_constants() {
+    let mut random = Random(15);
+    for round in 0..500 {
+        let mut strings = [strings(&mut random), texts(&mut random)][random.below(2)].clone();
+        strings.extend((0..6).map(|_| repetitive(&mut random)));
+        let views = Views::new(&strings, &mut random);
+        let [needle, other] = [(); 2].map(|()| self::needle(&strings, &mut random));
+        let number = 1 + random.below(5) as i64;
+        let delimiter = ConstantText::new(&needle);
+        let functions = [
+            TextFunction::Position(delimiter.clone()),
+            TextFunction::Split { delimiter: delimiter.clone(), number },
+            TextFunction::Split { delimiter, number: -number },
+            TextFunction::Replace(Replace::new(&needle, &other)),
+            TextFunction::Replace(Replace::new(&needle[..needle.len().min(1)], &other[..other.len().min(1)])),
+        ];
+        for function in functions {
+            check(&function, &strings, &views, round % 4 == 0, |_| true);
+        }
+    }
+    let replaced = |text: &str, from: &str, to: &str| String::from_utf8(Replace::new(from.as_bytes(), to.as_bytes()).apply(text.as_bytes())).unwrap();
+    assert_eq!([replaced("aaaxa", "aa", "b"), replaced("aaaxa", "", "x"), replaced("aaaxa", "a", "")], ["baxa", "aaaxa", "x"]);
+}
+
+#[test]
+fn new_strings() {
+    let mut random = Random(16);
+    for round in 0..500 {
+        let strings = texts(&mut random);
+        let views = Views::new(&strings, &mut random);
+        let fill = ["", " ", "0", "xy", "é", "a€", "longer than 16 bytes"][random.below(7)];
+        let [most, most_repeated] = [[4, 14, 60, 300][random.below(4)], [3, 12, 70][random.below(3)]];
+        let len = random.below(most);
+        let functions = [
+            TextFunction::Reverse,
+            TextFunction::Capitalize,
+            TextFunction::Pad(Pad::new(len, fill, random.below(2) == 0)),
+            TextFunction::Repeat(random.below(most_repeated) as u32),
+        ];
+        // Bytes that aren't valid only have to stay within the memory.
+        let byte = |random: &mut Random| [b'a', b'Z', b' ', 0x80, 0xbf, 0xc3, 0xe2, 0xf0, 0xff, random.next() as u8][random.below(10)];
+        let invalid: Vec<Vec<u8>> = (0..30).map(|_| (0..random.below(40)).map(|_| byte(&mut random)).collect()).collect();
+        let invalid_views = Views::new(&invalid, &mut random);
+        for function in functions {
+            check(&function, &strings, &views, round % 4 == 0, |_| true);
+            check(&function, &invalid, &invalid_views, round % 4 == 0, |_| false);
+        }
+    }
+    let capitalized = |text: &str| String::from_utf8(TextFunction::Capitalize.apply_text(text.as_bytes())).unwrap();
+    assert_eq!(capitalized("hello wORLD o'neil x-ray_2ND 3rd élan ÉCOLE straße"), "Hello World O'Neil X-Ray_2nd 3rd Élan École Straße");
+}
+
+/// Functions of several values in a row, with random ones for all of them.
+#[test]
+fn several_values() {
+    const FUNCTIONS: [RowFunction; 7] =
+        [RowFunction::Substring, RowFunction::Repeat, RowFunction::Position, RowFunction::Replace, RowFunction::Split, RowFunction::Extreme { largest: true }, RowFunction::Extreme { largest: false }];
+    let mut random = Random(17);
+    for round in 0..1000 {
+        let function = FUNCTIONS[round % FUNCTIONS.len()];
+        let mut strings = texts(&mut random);
+        strings.extend((0..6).map(|_| repetitive(&mut random)));
+        let rows: Vec<(Vec<Vec<u8>>, Vec<i64>)> = (0..random.below(40)).map(|_| {
+            let mut texts = vec![strings[random.below(strings.len())].clone()];
+            for _ in 1..function.texts() {
+                texts.push(if random.below(3) == 0 { texts[0].clone() } else { needle(&strings, &mut random) });
+            }
+            let mut number = || match random.below(6) {
+                0 => [i64::MIN, i64::MAX, 0, -1, 1 << 40][random.below(5)],
+                _ => random.below(30) as i64 - 5,
+            };
+            (texts, (0..function.numbers()).map(|_| number()).collect())
+        }).collect();
+        let views = Views::new(&rows.iter().flat_map(|(texts, _)| texts.clone()).collect::<Vec<_>>(), &mut random);
+        let mut present: Vec<Vec<bool>> = vec![];
+        let mut values: Vec<u64> = vec![];
+        for ((_, numbers), views) in rows.iter().zip(views.all().chunks(function.texts())) {
+            let is_there: Vec<bool> = (0..function.texts()).map(|_| !function.ignores_nulls() || random.below(4) > 0).collect();
+            values.extend(views.iter().zip(&is_there).flat_map(|(text, is_there)| if *is_there { [text.first, text.rest] } else { [0; 2] }));
+            values.extend(numbers.iter().map(|number| *number as u64));
+            values.extend(is_there.iter().filter(|_| function.ignores_nulls()).map(|is_there| *is_there as u64));
+            present.push(is_there);
+        }
+        let size = function.work_size(&values);
+        values.extend([(); TEXT_SLACK / 8].map(|()| random.next()));
+        let code = function.generate();
+        let width = function.stored().width();
+        for interpreted in [false, true] {
+            if interpreted && round % 4 != 0 {
+                continue;
+            }
+            let (mut results, mut memory) = (vec![0x55u8; rows.len() * width], vec![0xa5u8; size]);
+            let work = [TextWork { strings: memory.as_mut_ptr(), stack: null_mut(), bitmap: null_mut() }];
+            if interpreted {
+                let place = work.as_ptr_range();
+                let numbers = values.as_ptr_range();
+                let ranges = [views.ranges(), vec![range(&results), range(&memory), function.memory(), place.start as usize..place.end as usize, numbers.start as usize..numbers.end as usize]].concat();
+                assert_eq!(unsafe { code.interpret(&[values.as_ptr() as u64, rows.len() as u64, results.as_mut_ptr() as u64, work.as_ptr() as u64], &ranges) }, 0);
+            } else {
+                let kernel = Kernel::new(&code.allocate(Pool::ALL));
+                unsafe { kernel.function::<RowFn>()(values.as_ptr(), rows.len(), results.as_mut_ptr(), work.as_ptr().cast_mut()) };
+            }
+            for (((texts, numbers), present), result) in rows.iter().zip(&present).zip(results.chunks(width)) {
+                let is_same = |expected: &[u8]| {
+                    let result = text(result);
+                    unsafe { result.bytes() == expected && (result.has_address() || result == Text::new(expected)) }
+                };
+                let refs: Vec<&[u8]> = texts.iter().map(|text| &text[..]).collect();
+                let is_right = match present[..] {
+                    [true, false] => is_same(&texts[0]),
+                    [false, true] => is_same(&texts[1]),
+                    [false, false] => true,
+                    _ if function.ty() == Type::Text => is_same(&function.apply_text(&refs, numbers)),
+                    _ => result == function.apply(&refs).to_le_bytes(),
+                };
+                assert!(is_right, "{function:?} of {:?} and {numbers:?}, {present:?}, interpreted: {interpreted}", texts.iter().map(|text| String::from_utf8_lossy(text)).collect::<Vec<_>>());
+            }
+        }
+    }
+}
+
 /// Every character on its own and next to others, and random strings.
 #[test]
 fn upper_and_lower() {
     let mut random = Random(12);
     let characters: Vec<char> = ('\0'..=char::MAX).filter(|char| (*char as u32) < 0x3_0000 || (*char as u32).is_multiple_of(97)).collect();
-    for case in [Case::Upper, Case::Lower] {
-        let function = TextFunction::Case(case);
+    for function in [TextFunction::Case(Case::Upper), TextFunction::Case(Case::Lower), TextFunction::Capitalize, TextFunction::Reverse] {
         for (number, some) in characters.chunks(2000).enumerate() {
             let around = |char: &char| match number % 3 {
                 0 => format!("{char}"),
@@ -478,7 +653,7 @@ fn casts() {
                 let result = if *error == 0 { Some(*value as i64) } else { None };
                 assert_eq!(result, parse_text(string, ty), "{shown:?} to {ty}");
                 if let None = result {
-                    let error = unsafe { error_at(*error) };
+                    let Error::NotConverted(error) = (unsafe { error_at(*error) }) else { panic!("it's about a conversion") };
                     assert!(error == "an empty string" || error.contains(&shown.chars().take(20).collect::<String>()) && error.ends_with(&format!("to {ty}")), "{error}");
                 }
                 (converted, failed) = (converted + result.is_some() as usize, failed + result.is_none() as usize);
@@ -565,7 +740,8 @@ fn check(function: &TextFunction, strings: &[Vec<u8>], views: &Views, interprete
     for (i, (string, copy)) in strings.iter().zip(&copies).enumerate() {
         let show = |text: &[u8]| String::from_utf8_lossy(text).to_string();
         let result = text(&results[i * width..][..width]);
-        let same = unsafe { result.bytes() } == copy;
+        // Without that, the result can depend on what's around the bytes.
+        let same = unsafe { result.bytes() } == copy || !matters(string);
         assert!(same, "{function:?} of {:?} is {:?} if interpreted", show(string), show(copy));
     }
     all.push(("compiled", results.clone()));

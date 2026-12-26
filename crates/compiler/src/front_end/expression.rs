@@ -2,10 +2,10 @@
 
 use super::{Columns, Output, dates, grouping::Keys, json, level::Level, outside::is_name, subqueries::{self, Around}, tables::TableScope, types, unsupported, windows};
 use crate::{
-    Aggregate, Arithmetic, Case, Comparison, Error, Expr, ExprKind, Pattern, Regex, Result, Spread, Substring, TextFunction, Type, json_values::Form, parse_text, text::cannot_convert,
+    Aggregate, Arithmetic, Case, Comparison, Error, Expr, ExprKind, FloatFunction, Pattern, Regex, Result, RowFunction, Spread, TextFunction, Trim, Type, json_values::Form, parse_text, text::cannot_convert,
 };
 use sqlparser::ast::{
-    self, BinaryOperator, CastKind, CeilFloorKind, DataType, DateTimeField, ExactNumberInfo, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, InTarget, TimezoneInfo,
+    self, BinaryOperator, CastKind, CeilFloorKind, DataType, DateTimeField, ExactNumberInfo, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, InTarget, TimezoneInfo, TrimWhereField,
     UnaryOperator,
 };
 
@@ -205,15 +205,23 @@ pub fn expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
             }
             Ok(result)
         }
-        ast::Expr::Substring { expr: text, substring_from, substring_for, .. } => {
-            let whole = |number: &Option<Box<ast::Expr>>| number.as_ref().map(|number| integer(number).and_then(|number| i64::try_from(number).ok()));
-            let start = whole(substring_from).unwrap_or(Some(1));
-            // Neither of them can be calculated from a column so far. A negative length is most likely a mistake. DuckDB then
-            // returns what's before the start, and DataFusion fails.
-            let len = whole(substring_for).map_or(Some(None), |len| len.and_then(|len| u64::try_from(len).ok()).map(Some));
-            let (Some(start), Some(len)) = (start, len) else { return unsupported(expr) };
-            of_text(expr, TextFunction::Substring(Substring::new(start, len)), text, scope)
+        ast::Expr::Substring { expr: value, substring_from, substring_for, .. } => {
+            let value = text(expr, value, scope)?;
+            let start = substring_from.as_ref().map_or(Ok(Expr::constant(1, Type::Int64)), |start| whole_number(expr, start, scope))?;
+            let len = substring_for.as_ref().map(|len| whole_number(expr, len, scope)).transpose()?;
+            types::substring(value, start, len)
         }
+        ast::Expr::Trim { trim_where, trim_what, expr: value, trim_characters } => {
+            let characters = match (trim_what, trim_characters.as_deref()) {
+                (Some(characters), None) => Some(&**characters),
+                (None, Some([characters])) => Some(characters),
+                (None, None) => None,
+                _ => return unsupported(expr),
+            };
+            let sides = [*trim_where != Some(TrimWhereField::Trailing), *trim_where != Some(TrimWhereField::Leading)];
+            trim(expr, value, characters, sides, scope)
+        }
+        ast::Expr::Position { expr: needle, r#in: value } => Ok(Expr::of_row(RowFunction::Position, vec![text(expr, value, scope)?, text(expr, needle, scope)?])),
         ast::Expr::Floor { expr: value, field: CeilFloorKind::DateTimeField(DateTimeField::NoDateTime) } => types::whole(expression(value, scope)?, false),
         ast::Expr::Ceil { expr: value, field: CeilFloorKind::DateTimeField(DateTimeField::NoDateTime) } => types::whole(expression(value, scope)?, true),
         ast::Expr::Function(function) => self::function(expr, function, scope),
@@ -252,6 +260,8 @@ fn binary(expr: &ast::Expr, left: &ast::Expr, op: &BinaryOperator, right: &ast::
         BinaryOperator::Multiply => return arithmetic(Arithmetic::Multiply),
         BinaryOperator::DuckIntegerDivide => return arithmetic(Arithmetic::Divide),
         BinaryOperator::Modulo => return arithmetic(Arithmetic::Remainder),
+        // The parser has another name for `^`.
+        BinaryOperator::BitwiseXor => return types::power(expression(left, scope)?, expression(right, scope)?),
         BinaryOperator::Divide => return types::quotient(expression(left, scope)?, expression(right, scope)?),
         BinaryOperator::And => return Ok(types::and(predicate(left, scope)?, predicate(right, scope)?)),
         BinaryOperator::Or => return Ok(types::or(predicate(left, scope)?, predicate(right, scope)?)),
@@ -297,8 +307,53 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
         return windows::value(expr, scope);
     }
     let name = function.name.to_string().to_lowercase();
-    let arguments: Vec<ast::Expr> = unnamed_arguments(expr, function)?.into_iter().cloned().collect();
+    // Some come without brackets.
+    let is_only_name = expr.to_string() == function.name.to_string();
+    let arguments: Vec<ast::Expr> = if is_only_name { vec![] } else { unnamed_arguments(expr, function)?.into_iter().cloned().collect() };
     match (&name[..], &arguments[..]) {
+        ("now" | "current_timestamp" | "localtimestamp", []) => Ok(now(scope)),
+        ("current_date" | "today", []) => types::cast(now(scope), Type::Date),
+        ("btrim" | "ltrim" | "rtrim", [text, characters @ ..]) if characters.len() <= 1 => trim(expr, text, characters.first(), [name != "rtrim", name != "ltrim"], scope),
+        ("initcap", [text]) => of_text(expr, TextFunction::Capitalize, text, scope),
+        ("reverse", [text]) => of_text(expr, TextFunction::Reverse, text, scope),
+        ("strpos" | "instr", [text, needle]) => {
+            let texts = [text, needle].map(|value| self::text(expr, value, scope));
+            Ok(Expr::of_row(RowFunction::Position, texts.into_iter().collect::<Result<_>>()?))
+        }
+        ("replace", [_, _, _]) => {
+            let texts = arguments.iter().map(|value| text(expr, value, scope)).collect::<Result<_>>()?;
+            Ok(Expr::of_row(RowFunction::Replace, texts))
+        }
+        ("split_part", [value, delimiter, number]) => {
+            let values = [text(expr, value, scope)?, text(expr, delimiter, scope)?];
+            types::split_part(values, whole_number(expr, number, scope)?)
+        }
+        ("left" | "right", [value, count]) => {
+            let (value, count) = (text(expr, value, scope)?, whole_number(expr, count, scope)?);
+            if name == "left" { types::left(value, count) } else { types::right(value, count) }
+        }
+        ("repeat", [value, count]) => types::repeated(text(expr, value, scope)?, whole_number(expr, count, scope)?),
+        ("lpad" | "rpad", [value, len, fill @ ..]) if fill.len() <= 1 => {
+            let fill = fill.first().map_or(Ok(Expr::text(b" ")), |fill| text(expr, fill, scope))?;
+            types::padded(text(expr, value, scope)?, whole_number(expr, len, scope)?, fill, name == "lpad")
+        }
+        ("concat_ws", [separator, others @ ..]) if !others.is_empty() => {
+            let others = others.iter().filter(|value| !is_null(value)).map(|value| expression(value, scope)).collect::<Result<_>>()?;
+            types::concat_with(text(expr, separator, scope)?, others)
+        }
+        ("greatest" | "least", [_, ..]) => {
+            // Null doesn't count.
+            let values: Vec<Option<&ast::Expr>> = arguments.iter().filter(|value| !is_null(value)).map(Some).collect();
+            let values = alternatives(&values, scope)?;
+            Ok(values.into_iter().reduce(|a, b| Expr::extreme(name == "greatest", a, b)).unwrap_or(Expr::null(Type::Int32)))
+        }
+        ("mod", [left, right]) => types::arithmetic(Arithmetic::Remainder, expression(left, scope)?, expression(right, scope)?),
+        ("sign", [value]) => types::sign(expression(value, scope)?),
+        ("sqrt", [value]) => types::of_real(FloatFunction::SquareRoot, expression(value, scope)?),
+        ("exp", [value]) => types::of_real(FloatFunction::Exponential, expression(value, scope)?),
+        ("ln", [value]) => types::of_real(FloatFunction::Logarithm, expression(value, scope)?),
+        ("log10" | "log", [value]) => types::of_real(FloatFunction::Logarithm10, expression(value, scope)?),
+        ("power" | "pow", [base, exponent]) => types::power(expression(base, scope)?, expression(exponent, scope)?),
         // In characters, or in bytes.
         ("length" | "len" | "char_length" | "character_length", [text]) => of_text(expr, TextFunction::Characters, text, scope),
         ("upper" | "ucase", [text]) => of_text(expr, TextFunction::Case(Case::Upper), text, scope),
@@ -410,6 +465,43 @@ fn of_text(expr: &ast::Expr, function: TextFunction, text: &ast::Expr, scope: &m
         return Ok(Expr::null(function.ty()));
     }
     if value.ty.is_text() { Ok(Expr::of_text(function, value)) } else { unsupported(expr) }
+}
+
+/// A text, or null.
+fn text(expr: &ast::Expr, value: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
+    let value = expression(value, scope)?;
+    if types::is_null(&value) {
+        return Ok(Expr::null(Type::Text));
+    }
+    if value.ty.is_text() { Ok(value.as_text(Type::Text)) } else { unsupported(expr) }
+}
+
+/// A whole number, or null.
+fn whole_number(expr: &ast::Expr, value: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
+    let value = expression(value, scope)?;
+    if matches!(value.ty, Type::Int32 | Type::Int64) { types::cast(value, Type::Int64) } else { unsupported(expr) }
+}
+
+/// Without some characters at the start, the end or both. These are spaces if there's nothing else.
+fn trim(expr: &ast::Expr, value: &ast::Expr, characters: Option<&ast::Expr>, [start, end]: [bool; 2], scope: &mut dyn Scope) -> Result<Expr> {
+    let value = text(expr, value, scope)?;
+    let characters = characters.map_or(Ok(Expr::text(b" ")), |characters| text(expr, characters, scope))?;
+    match &characters.kind {
+        ExprKind::Null => Ok(characters),
+        ExprKind::Text(characters) => {
+            let characters = String::from_utf8_lossy(characters.bytes());
+            Ok(match Trim::new(&characters, start, end) {
+                Some(trim) => Expr::of_text(TextFunction::Trim(trim), value),
+                None => value,
+            })
+        }
+        _ => unsupported(format!("`{expr}`, because the characters aren't a constant")),
+    }
+}
+
+/// When the statement started.
+fn now(scope: &dyn Scope) -> Expr {
+    Expr::constant(scope.around().context.now, Type::Timestamp)
 }
 
 /// A timestamp from a whole number of units, each of which is this many of the type's.

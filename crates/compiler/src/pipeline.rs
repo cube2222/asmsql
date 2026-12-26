@@ -44,7 +44,7 @@
 //! With joins, each table has a [`Scan`] of its own, whose lookups are filters as well. See [`Joins`](crate::Joins).
 
 use crate::{
-    AddedUp, Arithmetic, BestOfGroups, Bounds, ColumnType, Comparison, Condition, ConstantText, DateFunction, Expr, FloatFunction, KeyCondition, KeyEnd, TextCondition, TextFunction,
+    AddedUp, Arithmetic, BestOfGroups, Bounds, ColumnType, Comparison, Condition, ConstantText, DateFunction, Expr, FloatFunction, KeyCondition, KeyEnd, RowFunction, TextCondition, TextFunction,
     Type,
     conversion_can_fail,
 };
@@ -607,26 +607,36 @@ pub struct PipelineColumn {
     pub of: Option<usize>,
     /// If it's set, this isn't read, but whether a column with text compares like this to another one. The positions of both.
     pub comparison: Option<(Comparison, [usize; 2])>,
-    /// If it's set, this isn't read, but text that's put together from other columns.
-    pub concat: Option<Arc<Concat>>,
+    /// If it's set, this isn't read, but made from other columns.
+    pub made: Option<Arc<Made>>,
     pub ty: ColumnType,
     pub nullable: bool,
 }
 
-/// Text that's put together from several columns, for the rows of a batch.
+/// Something that's made from several columns, for all rows of a batch at once.
 #[derive(Debug)]
-pub struct Concat {
+pub struct Made {
     /// What it is.
     pub expr: Expr,
-    /// Appends the text of each row to its output.
+    /// Appends the text of each row to its output, or what the function needs.
     pub pipeline: Pipeline,
-    /// The most bytes that a row can have, not counting those that come from other text.
-    pub bytes: usize,
-    /// The positions of the columns with that, each of them as often as it can be a part of it.
-    pub texts: Vec<usize>,
+    pub how: MadeOf,
 }
 
-impl PartialEq for Concat {
+#[derive(Debug)]
+pub enum MadeOf {
+    /// Text that's put together. The pipeline does all of it.
+    Parts {
+        /// The most bytes that a row can have, not counting those that come from other text.
+        bytes: usize,
+        /// The positions of the columns with that, each of them as often as it can be a part of it.
+        texts: Vec<usize>,
+    },
+    /// Its kernel runs after the pipeline.
+    Function(RowFunction),
+}
+
+impl PartialEq for Made {
     fn eq(&self, other: &Self) -> bool {
         self.expr == other.expr
     }
@@ -635,13 +645,13 @@ impl PartialEq for Concat {
 impl PipelineColumn {
     /// Something that isn't read from the table, so that only its type matters.
     pub fn plain(ty: ColumnType, nullable: bool) -> Self {
-        PipelineColumn { number: 0, function: None, of: None, comparison: None, concat: None, ty, nullable }
+        PipelineColumn { number: 0, function: None, of: None, comparison: None, made: None, ty, nullable }
     }
 
     /// The positions of the columns that this is calculated from. Empty if it's read, which includes functions of what's read.
     pub fn sources(&self, columns: &[PipelineColumn]) -> Vec<usize> {
-        match (&self.concat, self.comparison, self.of) {
-            (Some(concat), ..) => concat.pipeline.reads().into_iter().collect(),
+        match (&self.made, self.comparison, self.of) {
+            (Some(made), ..) => made.pipeline.reads().into_iter().collect(),
             (_, Some((_, sides)), _) => sides.to_vec(),
             (_, _, Some(of)) if columns[of].is_calculated(columns) => vec![of],
             _ => vec![],
@@ -650,7 +660,7 @@ impl PipelineColumn {
 
     /// Whether whoever reads the table has nothing to do with it.
     pub fn is_calculated(&self, columns: &[PipelineColumn]) -> bool {
-        self.concat.is_some() || self.comparison.is_some() || self.of.is_some_and(|of| columns[of].is_calculated(columns))
+        self.made.is_some() || self.comparison.is_some() || self.of.is_some_and(|of| columns[of].is_calculated(columns))
     }
 }
 
@@ -925,8 +935,10 @@ pub enum Step {
     /// table is read, functions are columns instead.
     OfText { out: Value, function: TextFunction, text: [Value; 2], rest: bool },
     /// Puts together a string from several parts, and appends it to the output. If one of them is null, so is the string, unless that one is
-    /// optional. This is only for the loops that make a [`Concat`].
+    /// optional. This is only for the loops that make a column, see [`Made`].
     Concat { parts: Vec<TextPart> },
+    /// The same for a [`RowFunction`], whose values were appended to the output: writes down that the result is null if this is 0.
+    Valid(Value),
     /// The same for comparing two strings.
     CompareTexts { out: Value, op: Comparison, left: [Value; 2], right: [Value; 2] },
 
@@ -1082,7 +1094,7 @@ impl Step {
             Step::Sum { .. } | Step::SumLow { .. } | Step::SumHigh { .. } | Step::Add { .. } | Step::Raise { .. } => false,
             Step::RaiseText { .. } | Step::OnlyGroup | Step::CopyText => false,
             Step::Buffer { .. } | Step::Push { .. } | Step::Output { .. } => false,
-            Step::OfText { .. } | Step::Concat { .. } | Step::CompareTexts { .. } => false,
+            Step::OfText { .. } | Step::Concat { .. } | Step::Valid(_) | Step::CompareTexts { .. } => false,
             Step::RowNumber(_) | Step::GroupNumber { .. } | Step::OfGroup { .. } => false,
             Step::FieldOf { .. } | Step::Recorded { .. } | Step::Listed { .. } | Step::Found { .. } | Step::Merged { .. } | Step::Larger { .. } | Step::Smaller { .. } => false,
         }
@@ -1161,7 +1173,7 @@ impl Step {
             Step::MergeSpread { count, start, sums, .. } => [*count, *start].into_iter().chain(sums.iter().flatten().copied()).collect(),
             Step::Compare { left, right, .. } | Step::And { left, right, .. } | Step::Or { left, right, .. } => vec![*left, *right],
             Step::Hash { of, .. } => of.iter().map(|(value, _)| *value).collect(),
-            Step::Keep(value) | Step::Sum { value, .. } | Step::SumLow { value, .. } | Step::SumHigh { value, .. } => vec![*value],
+            Step::Keep(value) | Step::Valid(value) | Step::Sum { value, .. } | Step::SumLow { value, .. } | Step::SumHigh { value, .. } => vec![*value],
             Step::CountValues { values, .. } => values.clone(),
             Step::Extreme { value, .. } | Step::Abs { value, .. } | Step::OfFloat { value, .. } => vec![*value],
             Step::Assume { value, .. } | Step::OfDate { value, .. } | Step::Not { value, .. } | Step::Raise { value, .. } => vec![*value],
@@ -1351,6 +1363,7 @@ impl fmt::Display for Step {
                 };
                 write!(f, "output text of {}", parts.iter().map(part).collect::<Vec<_>>().join(" || "))
             }
+            Step::Valid(value) => write!(f, "output null if {value} is 0"),
             Step::CompareTexts { out, op, left, right } => write!(f, "{out} = {} {op:?} {}", list(left), list(right)),
             Step::RowNumber(out) => write!(f, "{out} = number of the row"),
             Step::GroupNumber { out, level } => write!(f, "{out} = number of the group at level {level}"),

@@ -10,7 +10,7 @@ use crate::{
 };
 use backend::Kernel;
 use compiler::{
-    CONCAT_SLACK, ColumnBatch, ColumnType, CompareFn, Comparison, Concat, Decoder, GroupState, OverTable, PipelineColumn, ROWS_PER_STEP, Scan, Text, TextFn, TextFunction,
+    CONCAT_SLACK, ColumnBatch, ColumnType, CompareFn, Comparison, Decoder, GroupState, Made, MadeOf, OverTable, PipelineColumn, ROWS_PER_STEP, RowFn, Scan, TEXT_SLACK, Text, TextFn, TextFunction,
     TextWork, WorkSize, run_text,
     compare_columns,
 };
@@ -229,7 +229,7 @@ pub struct Filters<'a> {
     any_order: usize,
     order: Shared,
     comparisons: Vec<Option<TextComparison>>,
-    concats: Vec<Option<ConcatKernel<'a>>>,
+    made: Vec<Option<MadeKernel<'a>>>,
     /// Those of text that is calculated from other columns. Whoever reads the table does all others.
     functions: TextKernels<'a>,
     /// All columns that one is calculated from, also through others.
@@ -251,10 +251,12 @@ struct TextComparison {
     kernel: OnceLock<Kernel>,
 }
 
-/// A column with text that is put together from others.
-struct ConcatKernel<'a> {
-    concat: &'a Concat,
+/// A column that is made from others.
+struct MadeKernel<'a> {
+    made: &'a Made,
     kernel: BatchKernel<'a>,
+    /// If it's a function.
+    function: OnceLock<Kernel>,
 }
 
 impl TextComparison {
@@ -269,8 +271,8 @@ impl<'a> Filters<'a> {
         let needed = pipelines.into_iter().flat_map(|pipeline| pipeline.left.reads());
         // Text is so expensive to read that everything else hardly matters.
         let has_text = scan.columns.iter().any(|column| column.function.is_some() || column.ty == ColumnType::Text);
-        // Text is put together before a pipeline runs, so only a filter that has run before can keep it from failing.
-        let can_fail = scan.columns.iter().filter_map(|column| column.concat.as_ref()).any(|concat| concat.pipeline.can_fail());
+        // These columns are made before a pipeline runs, so only a filter that has run before can keep them from failing.
+        let can_fail = scan.columns.iter().filter_map(|column| column.made.as_ref()).any(|made| made.pipeline.can_fail());
         let filtering = if can_fail && filtering == Filtering::Together || has_text && filtering == Filtering::Adaptive { Filtering::First } else { filtering };
         Filters::with_lookups(scan, vec![], &[], needed, filtering)
     }
@@ -323,7 +325,7 @@ impl<'a> Filters<'a> {
             any_order,
             order,
             comparisons: comparisons.map(|comparison| comparison.map(TextComparison::new)).collect(),
-            concats: scan.columns.iter().map(|column| column.concat.as_ref().map(|concat| ConcatKernel { concat, kernel: BatchKernel::new(&concat.pipeline) })).collect(),
+            made: scan.columns.iter().map(|column| column.made.as_ref().map(|made| MadeKernel { made, kernel: BatchKernel::new(&made.pipeline), function: OnceLock::new() })).collect(),
             functions: TextKernels::new(&scan.columns),
             sources,
             joined,
@@ -354,7 +356,7 @@ impl<'a> Filters<'a> {
 /// Roughly how many nanoseconds it takes to read a value, only for the first few batches.
 fn guess(column: &PipelineColumn) -> f64 {
     match (&column.function, column.comparison) {
-        _ if column.concat.is_some() => 10.0,
+        _ if column.made.is_some() => 10.0,
         (Some(TextFunction::Like(_)), _) => 10.0,
         (Some(TextFunction::Regex(_)), _) => 30.0,
         (Some(_), _) | (_, Some(_)) => 4.0,
@@ -462,9 +464,11 @@ impl Picked {
     }
 }
 
-/// Text that was put together, or a function of that.
+/// A column that was made from others, or a function of that.
 #[derive(Default)]
 struct Calculated {
+    /// What its own function needs of each row, if it has one.
+    arguments: Vec<u64>,
     /// The values, whatever their type is.
     values: Vec<u64>,
     valid: Vec<u64>,
@@ -747,9 +751,9 @@ impl<'a> Batch<'a> {
                 self.columns[column] = self.picked[column].compare(comparison, sides, rows);
                 continue;
             }
-            if let Some(Some(concat)) = self.filters.concats.get(column) {
-                self.load(source, &concat.kernel.reads, position)?;
-                self.concat(concat, column)?;
+            if let Some(Some(made)) = self.filters.made.get(column) {
+                self.load(source, &made.kernel.reads, position)?;
+                self.make(made, column)?;
                 continue;
             }
             if let Some(Some(of)) = self.filters.functions.columns.get(column).map(|function| function.of)
@@ -794,30 +798,47 @@ impl<'a> Batch<'a> {
         Ok(())
     }
 
-    /// Puts together the text of a column, for the rows that are left. What it's made from is there already.
-    fn concat(&mut self, ConcatKernel { concat, kernel }: &ConcatKernel, column: usize) -> Result<()> {
+    /// Makes a column from others, for the rows that are left. These are there already.
+    fn make(&mut self, MadeKernel { made, kernel, function }: &MadeKernel, column: usize) -> Result<()> {
         let (count, columns) = (self.count(), &mut self.columns);
-        let len = |of: &usize| {
-            let ColumnBatch { values, valid } = columns[*of];
-            let is_valid = |row: usize| valid.is_null() || unsafe { *valid.add(row / 8) } >> (row % 8) & 1 == 1;
-            (0..count).filter(|row| is_valid(*row)).map(|row| unsafe { &*values.cast::<Text>().add(row) }.len()).sum::<usize>()
-        };
-        let bytes = concat.bytes * count + concat.texts.iter().map(len).sum::<usize>() + CONCAT_SLACK;
-        let Calculated { values, valid, work: WorkBuffers { strings, .. } } = &mut self.calculated[column];
+        let Calculated { arguments, values, valid, work } = &mut self.calculated[column];
         values.resize((BATCH + ROWS_PER_STEP) * 2, 0);
         valid.clear();
         valid.resize(count.div_ceil(64), u64::MAX);
-        // Nothing is ever in there, so this doesn't copy or write anything.
-        strings.reserve(bytes);
-        let (output, valid_at, strings) = (values.as_mut_ptr().cast(), valid.as_mut_ptr(), strings.as_mut_ptr());
+        let (output, width) = match &made.how {
+            MadeOf::Parts { bytes, texts } => {
+                let len = |of: &usize| {
+                    let ColumnBatch { values, valid } = columns[*of];
+                    let is_valid = |row: usize| valid.is_null() || unsafe { *valid.add(row / 8) } >> (row % 8) & 1 == 1;
+                    (0..count).filter(|row| is_valid(*row)).map(|row| unsafe { &*values.cast::<Text>().add(row) }.len()).sum::<usize>()
+                };
+                let bytes = bytes * count + texts.iter().map(len).sum::<usize>() + CONCAT_SLACK;
+                // Nothing is ever in there, so this doesn't copy or write anything.
+                work.strings.reserve(bytes);
+                (&mut *values, 2)
+            }
+            MadeOf::Function(function) => {
+                arguments.resize(BATCH * function.width() + TEXT_SLACK / 8, 0);
+                (&mut *arguments, function.width())
+            }
+        };
+        let (output_at, valid_at, strings) = (output.as_mut_ptr().cast(), valid.as_mut_ptr(), work.strings.as_mut_ptr());
         let mut run = |rows: usize| {
-            let mut state = GroupState { output, valid: valid_at, strings, ..NO_STATE };
+            let mut state = GroupState { output: output_at, valid: valid_at, strings, ..NO_STATE };
             if rows > 0 { unsafe { kernel.run(columns, rows, false, &raw mut state) } } else { Ok(()) }
         };
         if self.ends_at_errors {
-            self.works = self.works.min(run_until_error(count, &mut self.failed, run)?.0);
+            let works = run_until_error(count, &mut self.failed, run)?.0;
+            self.works = self.works.min(works);
+            // Other columns can be made from this one in all rows, so there must not be anything from an earlier batch.
+            output[works * width..count * width].fill(0);
         } else {
             run(count)?;
+        }
+        if let MadeOf::Function(of_row) = &made.how {
+            let mut work = work.reserve(WorkSize { strings: of_row.work_size(&arguments[..count * width]), ..WorkSize::default() });
+            let kernel = unsafe { function.get_or_init(|| compile(|| of_row.generate())).function::<RowFn>() };
+            unsafe { kernel(arguments.as_ptr(), count, values.as_mut_ptr().cast(), &mut work) };
         }
         let is_all = |(i, bits): (usize, &u64)| bits | u64::MAX.checked_shl((count - i * 64) as u32).unwrap_or(0) == u64::MAX;
         let has_nulls = !valid.iter().enumerate().all(is_all);

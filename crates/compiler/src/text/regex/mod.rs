@@ -17,6 +17,7 @@ mod program;
 mod table;
 
 use super::ConstantText;
+pub(super) use generate::members;
 use backend::Function;
 use check::needs_bitmap;
 use parse::{Flags, Node, Place, Set, WORD};

@@ -87,7 +87,7 @@ pub fn branch_if_different(f: &mut Builder, first: Var<X>, rests: [Var<X>; 2], i
 }
 
 /// Jumps if any of the bits are set.
-fn branch_if_any(f: &mut Builder, bits: Val<Q>, to: Label) {
+pub fn branch_if_any(f: &mut Builder, bits: Val<Q>, to: Label) {
     let halves = [f.fmov_x_d(bits.cast()), f.umov_x_high(bits.cast::<D2>())];
     let any = f.orr_x(halves[0], halves[1]);
     f.branch_not_zero(any, to);

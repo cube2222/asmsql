@@ -1,7 +1,7 @@
 //! Calculations with vectors of floats: four with 32 bits, or two with 64. Loops over single rows also use these, and only
 //! look at the first lane, so that they get the same results.
 
-use crate::{Arithmetic, ColumnType, Comparison, FloatFunction, Type, floats::ALL_WHOLE, plan::power_of_ten};
+use crate::{Arithmetic, ColumnType, Comparison, FloatFunction, Type, floats::ALL_WHOLE, math, plan::power_of_ten};
 use backend::{Builder, D2, Q, S4, Val};
 
 fn is_narrow(ty: ColumnType) -> bool {
@@ -45,6 +45,12 @@ pub fn arithmetic(f: &mut Builder, op: Arithmetic, ty: ColumnType, left: Val<Q>,
             let rest = multiples.into_iter().fold(left, |rest, multiple| f.remainder_2d(rest, multiple));
             f.remainder_2d(rest, right).cast()
         }
+        (Arithmetic::Power, true) => {
+            let (l, r) = (widened(f, l), widened(f, r));
+            let powers = [0, 1].map(|i| math::power(f, l[i], r[i]));
+            narrowed(f, powers).cast()
+        }
+        (Arithmetic::Power, false) => math::power(f, left, right).cast(),
         (Arithmetic::Floor | Arithmetic::Modulo, _) => unreachable!("these are for whole numbers"),
     }
 }
@@ -57,9 +63,9 @@ pub fn of_narrow(f: &mut Builder, function: FloatFunction, floats: Val<S4>) -> V
         FloatFunction::SquareRoot => f.fsqrt_4s(floats),
         FloatFunction::Round(0) => f.frinta_4s(floats),
         // In between, 32 bits aren't enough.
-        FloatFunction::Round(_) => {
-            let rounded = widened(f, floats).map(|floats| of_wide(f, function, floats));
-            narrowed(f, rounded)
+        FloatFunction::Round(_) | FloatFunction::Exponential | FloatFunction::Logarithm | FloatFunction::Logarithm10 => {
+            let results = widened(f, floats).map(|floats| of_wide(f, function, floats));
+            narrowed(f, results)
         }
     }
 }
@@ -72,6 +78,9 @@ pub fn of_wide(f: &mut Builder, function: FloatFunction, floats: Val<D2>) -> Val
         FloatFunction::SquareRoot => f.fsqrt_2d(floats),
         FloatFunction::Round(0) => f.frinta_2d(floats),
         FloatFunction::Round(digits) => rounded(f, floats, digits),
+        FloatFunction::Exponential => math::exponential(f, floats),
+        FloatFunction::Logarithm => math::logarithm(f, floats),
+        FloatFunction::Logarithm10 => math::logarithm_10(f, floats),
     }
 }
 

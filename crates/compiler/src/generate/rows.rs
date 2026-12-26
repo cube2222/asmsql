@@ -176,8 +176,10 @@ struct Generator<'a> {
     output: Option<Var<P>>,
     /// Where the numbers of rows go, and how many there are so far.
     buffer: Option<(Var<P>, Var<X>)>,
-    /// Where new strings go, where the bits go that say which ones aren't null, and those of the last 64 rows.
-    strings: Option<(Var<P>, Var<P>, Var<X>)>,
+    /// Where new strings go.
+    strings: Option<Var<P>>,
+    /// Where the bits go that say which rows aren't null, and those of the last 64 rows.
+    valid: Option<(Var<P>, Var<X>)>,
     bound: Vec<Var<X>>,
     /// The cells of the result that a value goes to. Once it's certain that the row stays, they are stored
     /// right after calculating it, so that it doesn't have to be kept in a register.
@@ -243,9 +245,10 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
         (pointer(f, offset_of!(GroupState, rows)), f.variable(none))
     });
 
-    let strings = uses(|s| matches!(s, Step::Concat { .. })).then(|| {
+    let strings = uses(|s| matches!(s, Step::Concat { .. })).then(|| pointer(f, offset_of!(GroupState, strings)));
+    let valid = uses(|s| matches!(s, Step::Concat { .. } | Step::Valid(_))).then(|| {
         let none = f.mov_x_imm(0);
-        (pointer(f, offset_of!(GroupState, strings)), pointer(f, offset_of!(GroupState, valid)), f.variable(none))
+        (pointer(f, offset_of!(GroupState, valid)), f.variable(none))
     });
 
     let bound_words = steps.iter().find_map(|s| if let Step::KeepBest { words, texts } = s { Some(words.len() + 2 * texts.len()) } else { None });
@@ -327,7 +330,7 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
         }
     }
     let mut g = Generator {
-        f, steps, bounds, layout, made, state, columns, position, numbered, table, search, partitions, partition, new_texts, better_texts, output, buffer, strings, bound, cells, values,
+        f, steps, bounds, layout, made, state, columns, position, numbered, table, search, partitions, partition, new_texts, better_texts, output, buffer, strings, valid, bound, cells, values,
         vectors: HashMap::new(), next, failures,
     };
     let last_filter = steps.iter().rposition(|s| matches!(s, Step::Keep(_) | Step::KeepBest { .. } | Step::KeepPartition { .. }));
@@ -810,6 +813,7 @@ impl Generator<'_> {
                 (out, Scalar { number: result, present: present.map(|present| present.fixed()) })
             }
             Step::Concat { parts } => return self.concat(parts),
+            Step::Valid(value) => return self.write_valid(get(value).number),
             Step::Output { cells } => {
                 return advance(f, self.output.unwrap(), cells.len() * 8);
             }
@@ -850,8 +854,7 @@ impl Generator<'_> {
             TextPart::Text(text) => text.iter().map(&mut number).collect(),
             TextPart::Number { value, .. } => vec![number(value)],
         }).collect();
-        let (strings, valid, bits) = self.strings.unwrap();
-        let mut writer = TextWriter::new(self.f, strings);
+        let mut writer = TextWriter::new(self.f, self.strings.unwrap());
         for ((part, numbers), present) in parts.iter().zip(numbers).zip(options) {
             match part {
                 TextPart::Constant(text) => writer.constant(text),
@@ -863,7 +866,15 @@ impl Generator<'_> {
         let (f, output) = (&mut *self.f, self.output.unwrap());
         f.stp_x(first, rest, output, 0);
         advance(f, output, size_of::<Text>());
-        let (Some(present), &Position::Batch { row, .. }) = (present, &self.position) else { return };
+        if let Some(present) = present {
+            self.write_valid(present.fixed());
+        }
+    }
+
+    /// Writes down whether the result of the current row isn't null.
+    fn write_valid(&mut self, present: Val<X>) {
+        let ((valid, bits), &Position::Batch { row, .. }) = (self.valid.unwrap(), &self.position) else { unreachable!("groups have no numbers") };
+        let f = &mut *self.f;
         let bit = f.lsl_x_by(present, row);
         let more = f.orr_x(bits, bit);
         let word = f.lsr_x(row, 6);

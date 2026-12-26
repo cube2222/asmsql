@@ -3,7 +3,7 @@
 
 use backend::{Function, Kernel, Pool};
 use compiler::*;
-use std::{cmp::Ordering, collections::BTreeMap, ops::Range, ptr::null_mut, sync::LazyLock};
+use std::{cmp::Ordering, collections::BTreeMap, ops::Range, ptr::null_mut, sync::{LazyLock, Mutex}};
 
 /// SplitMix64.
 struct Random(u64);
@@ -235,6 +235,10 @@ impl Expressions<'_> {
             // It isn't a condition, even if the first value is one.
             return Expr { ty, ..Expr::case(condition, value(ty), value(ty)) };
         }
+        if self.random.chance(8) {
+            let [left, right] = [self.number(depth - 1), self.number(depth - 1)];
+            return Expr { ty, ..Expr::extreme(self.random.chance(50), left, right) };
+        }
         // Floats don't become timestamps.
         if !self.floats.is_empty() && ty != Type::Timestamp && self.random.chance(15) {
             return self.float(depth - 1).convert(ty);
@@ -283,7 +287,7 @@ impl Expressions<'_> {
         match self.random.below(10) {
             0 => Expr::constant(random_float(self.random, ty), ty),
             1..4 if depth > 0 => {
-                let ops = [Arithmetic::Add, Arithmetic::Subtract, Arithmetic::Multiply, Arithmetic::Divide, Arithmetic::Remainder];
+                let ops = [Arithmetic::Add, Arithmetic::Subtract, Arithmetic::Multiply, Arithmetic::Divide, Arithmetic::Remainder, Arithmetic::Power];
                 let [left, right] = [self.float_of(ty, depth - 1), self.float_of(ty, depth - 1)];
                 Expr::float_arithmetic(self.random.pick(&ops), left, right)
             }
@@ -294,8 +298,15 @@ impl Expressions<'_> {
                 let [then, otherwise] = [self.float_of(ty, depth - 1), if self.random.chance(20) { Expr::null(ty) } else { self.float_of(ty, depth - 1) }];
                 Expr::case(self.condition(depth - 1), then, otherwise)
             }
+            8 if depth > 0 && self.random.chance(50) => {
+                let [left, right] = [self.float_of(ty, depth - 1), self.float_of(ty, depth - 1)];
+                Expr::extreme(self.random.chance(50), left, right)
+            }
             7 if depth > 0 => {
-                let functions = [FloatFunction::Abs, FloatFunction::Floor, FloatFunction::Ceil, FloatFunction::Round(0), FloatFunction::Round(2), FloatFunction::Round(-1), FloatFunction::Round(30)];
+                let functions = [
+                    FloatFunction::Abs, FloatFunction::Floor, FloatFunction::Ceil, FloatFunction::Round(0), FloatFunction::Round(2), FloatFunction::Round(-1), FloatFunction::Round(30), FloatFunction::SquareRoot,
+                    FloatFunction::Exponential, FloatFunction::Logarithm, FloatFunction::Logarithm10,
+                ];
                 Expr::of_float(self.random.pick(&functions), self.float_of(ty, depth - 1))
             }
             _ if columns.is_empty() => self.random.pick(&self.columns).convert(ty),
@@ -1791,6 +1802,21 @@ fn end_of_keys(input: &Plan, keys: &[SortKey], count: usize) -> KeyEnd {
 
 const PARTITIONS: usize = 64;
 
+/// The same error, wherever it is now. Each pipeline has its own constants, so it can have several addresses.
+fn found_error(address: i64) -> i64 {
+    static ERRORS: Mutex<Vec<&[u8]>> = Mutex::new(vec![]);
+    if address == 0 {
+        return 0;
+    }
+    let bytes = unsafe { error_bytes(address as u64) };
+    let mut all = ERRORS.lock().unwrap();
+    let known = all.iter().position(|error| *error == bytes).unwrap_or_else(|| {
+        all.push(bytes.to_vec().leak());
+        all.len() - 1
+    });
+    all[known].as_ptr() as i64
+}
+
 /// Makes sure that the texts in rows of the output don't need the batch anymore.
 fn find_texts(rows: &mut [i64], output: &Output) {
     let columns = output.columns.iter().filter(|column| column.ty == Type::Text).map(|column| column.value);
@@ -1799,6 +1825,9 @@ fn find_texts(rows: &mut [i64], output: &Output) {
         for &at in &texts {
             let text = found(&row[at..]);
             row[at..at + 2].copy_from_slice(&text);
+        }
+        for &at in output.order.iter().flat_map(|order| &order.errors) {
+            row[at] = found_error(row[at]);
         }
     }
 }

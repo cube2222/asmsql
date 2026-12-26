@@ -153,6 +153,7 @@ impl Calculator<'_> {
             Arithmetic::Multiply => (self.product(lanes, bounds, check, active), None),
             Arithmetic::Divide | Arithmetic::Remainder => return self.division(op, lanes, bounds, check, active),
             Arithmetic::Floor | Arithmetic::Modulo => (self.rounded_down(op, lanes[0], bounds[0], bounds[1].min), active),
+            Arithmetic::Power => unreachable!("this is for floats"),
         };
         check.map_or(result, |check| self.limit(result, exact, check, active))
     }
@@ -204,7 +205,7 @@ impl Calculator<'_> {
                 }
             }
             // Units of time are like this.
-            [true, false] if let Lanes::Constant(factor) = right && !saturate && NARROW.contains((factor >> factor.trailing_zeros()) as i128) => {
+            [true, false] if let Lanes::Constant(factor) = right && factor != 0 && !saturate && NARROW.contains((factor >> factor.trailing_zeros()) as i128) => {
                 let shift = factor.trailing_zeros();
                 let (l, r) = (self.narrow(left), self.f.constant([(factor >> shift) as u32; 4]));
                 let l = self.or_zero(l, active);

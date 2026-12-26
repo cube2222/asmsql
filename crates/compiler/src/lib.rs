@@ -18,6 +18,7 @@ mod hash;
 mod interpret;
 mod joins;
 mod lines;
+mod math;
 mod narrow;
 mod nulls;
 mod pipeline;
@@ -44,8 +45,8 @@ pub use interpret::{NumberedRows, Results, Rows};
 pub use joins::{Estimates, Finished, JoinKey, JoinRule, JoinTable, Joins, KeyValues, Left, Link, LinkKind, Progress, Running, Stage, find as find_finished, independent};
 pub use lines::{ConvertFn, Converter, Fields, Guess, LINES_SLACK, NullsFn, csv, ends, json, parse as parse_value};
 pub use pipeline::{
-    BestText, Check, Code, ColumnSource, Concat, Field, FieldType, FirstKey, FirstOfGroups, FirstText, GroupTable, Grouped, Grouping, Input, JoinedColumn, JoinedValue, Keeps,
-    KeyRows, KeyText, Kind, Layout, Lookup, Loop, Merge, Middle, Next, Order, Output, OutputColumn, OverTable, Packed, PairFilter, Pipeline, PipelineColumn,
+    BestText, Check, Code, ColumnSource, Field, FieldType, FirstKey, FirstOfGroups, FirstText, GroupTable, Grouped, Grouping, Input, JoinedColumn, JoinedValue, Keeps,
+    KeyRows, KeyText, Kind, Layout, Lookup, Loop, Made, MadeOf, Merge, Middle, Next, Order, Output, OutputColumn, OverTable, Packed, PairFilter, Pipeline, PipelineColumn,
     Pipelines, RangeEnd, RangeFilter, RowFilter, RunningGroups, Scan, Select, Step, TextPart, Totals, Value, Ways, Searched, Slid, Windows, merged_spread,
 };
 pub use plan::{
@@ -59,7 +60,8 @@ pub use snappy::{FIRST_CHUNK, SNAPPY_SLACK, SNAPPY_TAIL, Snappy, SnappyFn, Snapp
 pub use sort::{GroupBounds, KNOWN_TEXTS, KnownText, Place, SortFn, SortState, Sorter, SplitNode, SplitTree, logarithm, string_word};
 pub use text::json as json_values;
 pub use text::{
-    Case, CompareFn, ConstantText, End, JsonFunction, JsonRecord, Pattern, Regex, SHORT_TEXT, Substring, TEXT_SLACK, Text, TextFn, TextFunction, TextList, TextRange, TextVars, TextWork, WorkSize, compare_columns, compare_texts, compare_with, error_at, error_bytes, parse_text, run_text,
+    Case, CompareFn, ConstantText, End, JsonFunction, JsonRecord, Pad, Pattern, Regex, Replace, RowFn, RowFunction, SHORT_TEXT, Substring, TEXT_SLACK, Text, TextFn, TextFunction, TextList, TextRange, TextVars, TextWork,
+    Trim, WorkSize, compare_columns, compare_texts, compare_with, error_at, error_bytes, parse_text, run_text,
 };
 pub use frames::{SEARCHED, SearchFn, SearchState, SlideFn, SlideState, search, slide};
 pub use best::{BestFn, BestOfGroups, BestState, Ties};
@@ -91,6 +93,8 @@ pub enum Error {
     DivisionByZero,
     #[error("cannot convert {0}. `TRY_CAST` would give null instead")]
     NotConverted(String),
+    #[error("{0}")]
+    NoResult(String),
     #[error("{0} isn't valid JSON. To compare a value in JSON with text, use `->>`")]
     NotJson(String),
 }
@@ -98,7 +102,7 @@ pub enum Error {
 impl Error {
     /// Whether something couldn't be calculated for a single row or group, so that it doesn't matter if that isn't needed.
     pub fn is_about_row(&self) -> bool {
-        matches!(self, Error::OutOfRange | Error::DivisionByZero | Error::NotConverted(_))
+        matches!(self, Error::OutOfRange | Error::DivisionByZero | Error::NotConverted(_) | Error::NoResult(_))
     }
 }
 

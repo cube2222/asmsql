@@ -79,7 +79,9 @@ impl<'a> Clauses<'a> {
         let from = list(select.from.iter().map(|f| f.to_string()).collect());
         let filter = select.selection.as_ref().map_or(String::new(), |s| format!(" WHERE {s}"));
         let with = list(own.iter().map(|query| format!("{} AS ({})", query.alias, query.query)).collect());
-        let with = if own.is_empty() { with } else { format!("WITH {with} ") };
+        // Whether any of them uses itself was checked before.
+        let is_recursive = query.with.as_ref().is_some_and(|with| with.recursive);
+        let with = if own.is_empty() { with } else { format!("WITH {}{with} ", if is_recursive { "RECURSIVE " } else { "" }) };
         let group_by = GroupBy::new(select)?;
         let keys = if group_by.is_there { format!(" {}", select.group_by) } else { String::new() };
         let having = select.having.as_ref().map_or(String::new(), |h| format!(" HAVING {h}"));
@@ -1227,7 +1229,7 @@ mod tests {
             "select sum(a) from (select a from ints) as t (a, v)",
             "select sum(a) from (select a from ints union all select a from ints)",
             "select sum(a) from (from ints)",
-            "with recursive t as (select a from ints) select sum(a) from t",
+            "with recursive t as (select a from ints union all select a + 1 from t) select sum(a) from t",
             "with t as materialized (select a from ints) select sum(a) from t",
             "with t as (select a from ints), T as (select a from ints) select sum(a) from t",
             "select count(a := 1) from ints",
@@ -1287,8 +1289,7 @@ mod tests {
             "select max(coalesce(a, d)) from ints",
             "select max(nullif(a)) from ints",
             "select max(substring(a, 1, 2)) from ints",
-            "select max(substring('text', a)) from ints",
-            "select max(substring('text', 2, -1)) from ints",
+            "select max(substring('text', price)) from ints",
             "select count(regexp_extract(name, name)) from ints",
             "select count(regexp_extract(name, 'a', 1)) from ints",
             "select count(regexp_extract(name, 'a', a)) from ints",

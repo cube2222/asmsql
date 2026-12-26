@@ -6,7 +6,7 @@
 
 use super::{Text, TextWork, WorkSize, address, json, length};
 use crate::{
-    Type,
+    Error, Type,
     front_end::dates,
     lines::{OfValues, Source, dates::{date, timestamp}, moment, numbers, others_before, whole_number},
 };
@@ -34,21 +34,32 @@ pub fn error(text: &[u8], ty: Type) -> Vec<u8> {
     [&(description.len() as u32).to_le_bytes(), description.as_bytes()].concat()
 }
 
+/// Set in the size of an error that isn't about a conversion.
+const IS_OTHER: u32 = 1 << 31;
+
+/// The error of a function that has no result for some values. The text says it all.
+pub fn no_result(text: &str) -> Vec<u8> {
+    [&(text.len() as u32 | IS_OTHER).to_le_bytes(), text.as_bytes()].concat()
+}
+
 /// All bytes of such an error.
 ///
 /// # Safety
 /// There has to be one at the address, for as long as the result is used.
 pub unsafe fn error_bytes<'a>(address: u64) -> &'a [u8] {
     let start = address as *const u8;
-    unsafe { std::slice::from_raw_parts(start, 4 + start.cast::<u32>().read_unaligned() as usize) }
+    unsafe { std::slice::from_raw_parts(start, 4 + (start.cast::<u32>().read_unaligned() & !IS_OTHER) as usize) }
 }
 
 /// What it says.
 ///
 /// # Safety
 /// There has to be one at the address.
-pub unsafe fn error_at(address: u64) -> String {
-    str::from_utf8(unsafe { &error_bytes(address)[4..] }).expect("it was a string").into()
+pub unsafe fn error_at(address: u64) -> Error {
+    let (size, text) = unsafe { error_bytes(address) }.split_at(4);
+    let text = str::from_utf8(text).expect("it was a string").into();
+    // The highest byte comes last.
+    if size[3] & (IS_OTHER >> 24) as u8 != 0 { Error::NoResult(text) } else { Error::NotConverted(text) }
 }
 
 /// The value of a string. `None` if it can't be converted.

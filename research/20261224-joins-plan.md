@@ -355,9 +355,13 @@ These are CPU times of all threads, measured by the agent that built it on a bus
 | **TPC-DS** | 163 | 1.07 | 1.04 | 1.22 | 2 |
 | Synthetic, as before | 24 | 1.09 | 1.07 | 1.19 | 0 |
 | Join Order Benchmark, 1a to 15d | 55 | 1.11 | 1.10 | 1.42 | 4 |
+| **Join Order Benchmark, 16a to 33c** | 58 | 1.14 | 1.11 | 1.50 | 5 |
 | Synthetic, new | 42 | 1.20 | 1.09 | 1.28 | 2 |
 
-- **The other half of the Join Order Benchmark is missing,** because the machine ran out of memory. "Best" is the best of every table as the last one and 12 random orders, so there could be a better one.
+- **The second half of the Join Order Benchmark** was only measured on 2026-12-26, on a quiet machine, because it had run out of memory before. It's nearly as good as the first half.
+- **Samples cost more than wrong orders there.** Our orders alone take 1.05 times as long as the best ones, and the samples that find them add another 8%. In 23b, they take a third of the CPU time.
+- **The largest gaps in that half** are 18b (1.66), 23b (1.65), 29a (1.59), and 29b and 33b (both 1.58).
+- "Best" is the best of every table as the last one and 12 random orders, so there could be a better one.
 - **A weakness that the new ones found:** three tables with the same key, where a filter leaves 90% of the rows or more. We take 1.5 times as long as the best order there.
 - **The three constants stay as they are:**
   - **How long strings count** (`BYTES_PER_ROW`) was chosen on the Join Order Benchmark. Without it, 29 of 65 queries there change their order, and are 2% slower in total. It also helps one synthetic query with long text by 1.14x, and TPC-H and TPC-DS don't change at all.

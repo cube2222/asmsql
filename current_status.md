@@ -13,16 +13,15 @@ This is for whoever continues this session, also after a compaction. Kuba leaves
 3. **Faster builds:** done and on `main` since 22:25. [Builds take a third of the CPU time](research/20261225-codebase-review.md#as-built), and a full test run takes 14 minutes next to three agents.
 4. **[Window functions and `ROLLUP`](research/20261225-windows-and-rollup-plan.md),** by two agents:
    - **Windows** (workspace `order`): all of it is on `main` since 23:57, and all 99 TPC-DS queries run. The agent still measures the speed, and checks the tests with mistakes on purpose.
-   - **Two wrong results of windows are on `main`,** found at 02:33 on 2026-12-26. With several windows in a query, `row_number()` can number rows with the same key in another order than that of the table. And `RANGE BETWEEN 1 FOLLOWING AND ...` counts the row itself if its key is the largest possible number. The agent is testing the fixes for both.
    - **`ROLLUP`:** done, and its agent is finished, so workspace `distinct` is free. All of it is on `main` since 00:57 on 2026-12-26.
 5. **The [slower queries](research/20261225-benchmark-results.md#where-were-slower),** by a third agent (workspace `joins`). It leaves everything that rewrites plans to the optimizer, and works on how queries run:
    - Joining a `UNION ALL` without storing it: on `main` since 23:37, and [1.8 times faster](research/20261225-union-plan.md#as-built) in total.
-   - Reading small tables at the same time: stays on, with a better rule. 7 queries of TPC-DS are 5 to 14% faster at the same CPU time. The new rule (`892e1e85`) is being tested by the agent, and gets merged after that.
+   - Reading small tables at the same time: on `main` with a [better rule](research/20261224-joins-plan.md#small-tables-at-the-same-time) since 03:10 on 2026-12-26.
    - Grouping by the row of a table that's looked up: on `main` since 00:42 on 2026-12-26.
    - Next: looking up by a part of a key that's unique by itself, `min` and `max` from footers, and maybe filters by other keys of a finished table.
    - Last: [reading stored results in small batches](research/20261226-stored-results.md#plan-reading-rows-in-small-batches), instead of turning all of their rows into columns first. Only if it turns out to be a proper improvement. (Kuba, 2026-12-26)
 6. **A careful benchmark on a quiet machine,** once 4 and 5 are done: everything, with SQLStorm, the second half of the Join Order Benchmark for the [join order](research/20261224-joins-plan.md#is-it-overfitted-to-the-join-order-benchmark), and the two numbers that decide whether [splitting the `compiler` crate](research/20261225-codebase-review.md#splitting-the-compiler-crate) is worth it.
-7. **[`string_agg` and small functions](research/20261225-string-agg-plan.md),** by one agent (workspace `json-type`), since 23:41. Kuba agreed to the plan. The functions are on `main` since 02:19, and `string_agg` is being tested by the agent. The agent pauses for the benchmark in 6.
+7. **[`string_agg` and small functions](research/20261225-string-agg-plan.md),** by one agent (workspace `json-type`): both are on `main` since 03:10 on 2026-12-26. The agent still measures the speed, compares open SQLStorm queries with DuckDB, and breaks the code on purpose to check the tests. It pauses for the benchmark in 6.
 8. **[The optimizer](research/20261225-optimizer-plan.md),** from step 1 on. Kuba agreed to the plan. **It runs alone,** without any other agent that changes code, because it changes code everywhere. (Kuba) Its first step includes items 4 to 6 of the [review](research/20261225-codebase-review.md#as-a-part-of-the-optimizers-first-step). The parked commit `54e91c44` and `local/experiments/optimizer/variants.py` are its starting point for step 2.
 9. **[`WITH RECURSIVE`](research/20261225-recursive-plan.md), and [lists](research/20261225-lists-plan.md) with `array_agg`,** after the optimizer and at the same time. Kuba agreed to both plans.
 10. **[Two experiments with stored results](research/20261226-stored-results.md#plan-two-experiments),** after that: passing them on without storing them, and possibly kernels that work directly on rows. (Kuba, 2026-12-26)
@@ -260,7 +259,7 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 
 ### 13. `string_agg` and small functions
 
-**[Planned](research/20261225-string-agg-plan.md).** Kuba agreed on 2026-12-25.
+**[Built](research/20261225-string-agg-plan.md#string_agg-as-built)** on 2026-12-26. Measuring them isn't finished yet.
 
 ### 14. Optimizer
 

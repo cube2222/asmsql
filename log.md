@@ -2,6 +2,14 @@
 
 What happened since 2026-12-25, also while Kuba was away. Newest first, and all times are in UTC. Entries without a date are from 2026-12-25. The [action plan](current_status.md#right-now-the-action-plan) says what comes next.
 
+## 2026-12-26, 03:10: `string_agg`, and two wrong results fixed
+
+- **`string_agg` works,** also with `DISTINCT`, `ORDER BY`, `FILTER`, numbers, and over partitions. 4,301 of the 4,713 open queries of SQLStorm can be planned now. Most of the others need a real `WITH RECURSIVE` (294) or `array_agg` (61). ([Details](research/20261225-string-agg-plan.md#string_agg-as-built))
+- **Two wrong results of window functions are fixed,** which were on `main` since 23:57. With several windows in a query, `row_number()` could number rows with the same key in another order than that of the table. And with `RANGE`, the largest possible number counted itself where it shouldn't. Both came up because the agent looked again at a test that had passed for the wrong reason.
+- **Small tables of a join are read at the same time,** with a better rule: 7 queries of TPC-DS are 5 to 14% faster. ([Numbers](research/20261224-joins-plan.md#small-tables-at-the-same-time))
+- **Something for you to decide:** the order of `string_agg(DISTINCT x, ', ')`, because DuckDB doesn't do what the plan said. It's on the [list](current_status.md#for-kuba-afterwards).
+- **All 523 tests pass,** and it's pushed.
+
 ## 2026-12-26, 02:19: small functions
 
 - **About 25 new functions,** such as `trim`, `replace`, `left`, `position`, `concat_ws`, `split_part`, `greatest`, `power`, `ln` and `now()`, and `FETCH FIRST 10 ROWS ONLY`. ([List and details](research/20261225-string-agg-plan.md#the-functions-as-built))

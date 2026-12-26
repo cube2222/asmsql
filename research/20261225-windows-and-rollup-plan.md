@@ -189,6 +189,7 @@ For example, `avg(x) OVER (ORDER BY day ROWS BETWEEN 6 PRECEDING AND CURRENT ROW
 - **Filters on the partition** run before the window, because they remove whole partitions.
 - **Aggregates over whole partitions** go along with a sort by the same partition, if there is one, instead of being grouped.
 - **Functions share a sort** if their partition is the same and one order starts like the other.
+- **With several sorts,** each one leaves the rows in another order for the next. So functions that go by the place in the table come first. If an earlier sort has other keys, the place becomes one more key, but only for functions where ties matter, and only over a single table or subquery. (Fixed on 2026-12-26. Before that, such rows could be numbered in another order)
 
 ## `ROLLUP`, as built
 

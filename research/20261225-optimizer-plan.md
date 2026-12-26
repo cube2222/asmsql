@@ -2,7 +2,7 @@
 
 Kuba asked for this plan on 2026-12-25, and to go beyond what others do instead of only following them.
 
-**Status:** Kuba agreed to the second version on 2026-12-25. Step 0 is done, and the others start once window functions, the slower queries and [`string_agg`](20261225-string-agg-plan.md) are. So far, there's only an [experiment](#what-its-worth) that isn't merged. The design is from Claude, unless it says something else.
+**Status:** Kuba agreed to the second version on 2026-12-25. Step 0 is done, and step 1 starts on 2026-12-26, after the careful benchmark. So far, there's only an [experiment](#what-its-worth) that isn't merged. The design is from Claude, unless it says something else.
 
 ## In short
 
@@ -11,7 +11,7 @@ Kuba asked for this plan on 2026-12-25, and to go beyond what others do instead 
 - **A wrong decision must stay cheap.** Trying something may cost a few percent, and never more.
 - **How long planning may take depends on the query.** A query of 5 ms gets 0.1 ms, and one of 10 s can get much more.
 - **Sources say what they can do.** Files are cheap to read twice, but a remote PostgreSQL isn't. So no decision may rely on that without asking.
-- **It's tested on 44,000 queries that we didn't write,** from [SQLStorm](#how-we-dont-overfit), most of which we never look at. A first sample shows that we need it: we're slower than DuckDB in 27 of 108 queries there, compared with 14 of 608 in our own benchmark.
+- **It's tested on 44,000 queries that we didn't write,** from [SQLStorm](#how-we-dont-overfit), most of which we never look at. A first sample on a busy machine looked bad, with 27 of 108 queries slower than in DuckDB. On a quiet one, with windows and `string_agg`, it's [5% of 859](20261225-benchmark-results.md#on-queries-that-weve-never-seen), and 3% are more than 1.5x slower. So what's left are a few large gaps, of up to 80x.
 
 ## Why now
 
@@ -314,7 +314,7 @@ So all of them are something for a night, now and then, mostly to check results.
 
 ## Goals
 
-- **On the closed part of SQLStorm, slower than DuckDB in at most 5%** of the queries, and never by more than 1.5x, except for very short ones.
+- **On the closed part of SQLStorm, slower than DuckDB in at most 5%** of the queries, and never by more than 1.5x, except for very short ones. The first half of this is reached already on 2026-12-26, before the optimizer: 5% of 747 are slower, but 3% by more than 1.5x.
 - **All 13 pairs of the experiment** take at most 1.2 times as long as written by hand.
 - **Trying things never costs more than 5%,** also with data that's made to mislead it.
 - **Short queries don't get slower.** Half of TPC-DS's queries are planned in at most 0.3 ms at the start. Today it's 0.1, and at most 0.8.

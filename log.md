@@ -2,6 +2,15 @@
 
 What happened since 2026-12-25, also while Kuba was away. Newest first, and all times are in UTC. Entries without a date are from 2026-12-25. The [action plan](current_status.md#right-now-the-action-plan) says what comes next.
 
+## 2026-12-26, 10:44: the careful benchmark is done
+
+- **We're faster than DuckDB and DataFusion in 698 of 714 queries,** by 2.6 times on average, and slower in 12. All 99 queries of TPC-DS run now. ([Everything](research/20261225-benchmark-results.md))
+- **On 859 random queries of SQLStorm, we're 3.1 times as fast as DuckDB,** and slower in 5%. Nearly all of them are queries that nobody has read. None of the results is wrong, as far as we can tell. ([Details](research/20261225-benchmark-results.md#on-queries-that-weve-never-seen))
+- **The join order isn't overfitted:** on the half of the Join Order Benchmark that it wasn't developed with, it's 1.14 times as expensive as the best order, and 1.11 on the other half.
+- **`string_agg` and the small functions are finished.** They're faster than in both others, apart from `power`, which is the same.
+- **SQLStorm's script opened too many queries,** because DuckDB doesn't always return the same itself. It recognizes that now, and 72 of them went back unread. 3 stay open.
+- **All 535 tests pass,** and it's pushed. Next is the optimizer, with a single agent.
+
 ## 2026-12-26, 06:50: the slower queries are done
 
 - **The 14 queries where we were slower take 25% less time together,** 514 instead of 683 ms. TPC-DS's Q4 went from 189 to 104 ms, and Q11 from 127 to 66. ([All of them](research/20261225-benchmark-results.md#what-became-of-them))

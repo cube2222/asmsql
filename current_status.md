@@ -12,7 +12,7 @@ This is for whoever continues this session, also after a compaction. Kuba leaves
 2. **The careful benchmarks:** done at 18:45. They're in the [results](research/20261225-benchmark-results.md): faster in 591 of 608 queries, and slower in 14. Kuba asked to compare with a DuckDB that's compiled for the local CPU, which made it 2% faster.
 3. **Faster builds:** done and on `main` since 22:25. [Builds take a third of the CPU time](research/20261225-codebase-review.md#as-built), and a full test run takes 14 minutes next to three agents.
 4. **[Window functions and `ROLLUP`](research/20261225-windows-and-rollup-plan.md),** by two agents:
-   - **Windows** (workspace `order`): all of it is on `main` since 23:57, and all 99 TPC-DS queries run. The agent still measures the speed, and checks the tests with mistakes on purpose.
+   - **Windows** (workspace `order`): all of it is on `main` since 23:57, and all 99 TPC-DS queries run. The agent still measures the speed, and checks the tests with mistakes on purpose. **To fix first:** with several windows in a query, keeping tied rows in the order of the file takes up to 2.45 times as long. By Kuba's rule of 10%, that goes, but results have to stay the same in every run.
    - **`ROLLUP`:** done, and its agent is finished, so workspace `distinct` is free. All of it is on `main` since 00:57 on 2026-12-26.
 5. **The [slower queries](research/20261225-benchmark-results.md#where-were-slower),** by a third agent (workspace `joins`). It leaves everything that rewrites plans to the optimizer, and works on how queries run:
    - Joining a `UNION ALL` without storing it: on `main` since 23:37, and [1.8 times faster](research/20261225-union-plan.md#as-built) in total.

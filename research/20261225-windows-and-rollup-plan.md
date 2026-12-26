@@ -231,6 +231,8 @@ Source: `cargo bench -p cli -- rollup`, on the 4-core Graviton5
 
 **Tried, but not built:** choosing the partitions by only some of the keys, so that the next level can stay in the same partition. Of 20 queries, one got 10% faster and another one 8%, but one with eight keys got 3% slower. Partitioning is cheap, and most of the time goes into hash tables, with 21 to 38 ns for each group and level, which stays the same. (The code is in commit `23c5a172`.)
 
+**Loose idea for several windows with different orders:** sort only the key and the place of each row, calculate the function, and write its value back to that place in a new column. All other columns stay where they are, and each sort starts from the order of the file. So ties would be right for free, and with wide rows, it could be faster than today, where each sort moves everything. (Claude)
+
 **Loose idea:** with `GROUPING SETS ((a), (b))` and many different pairs, grouping by both keys first may be wasted. Both sets could read the rows instead. That needs an estimate of the number of groups, so it fits the optimizer. (Claude)
 
 **More details:**
@@ -282,5 +284,6 @@ Kuba agreed to all of these on 2026-12-25:
 
 1. **The scope:** all ranking functions, `lag` and the like, and aggregates over whole partitions, up to the current row, and over sliding frames with `ROWS`, `RANGE` and `GROUPS`. Also `QUALIFY`, named windows, `IGNORE NULLS`, `DISTINCT` over whole partitions, and `FILTER (WHERE ...)`, which we don't have for normal aggregates either. `EXCLUDE` comes last. With that, we have everything from the [table above](#what-they-mean) that PostgreSQL has.
 2. **`row_number()` goes by the place in the file** if several rows have the same key, so that a query always returns the same. None of the others does that. It makes the sorted rows a bit larger, so it's only done if that costs less than about 10%.
+   - **What came out of that on 2026-12-26:** with a single sort, it's free. But with two windows whose orders have nothing to do with each other, it takes 2.0 to 2.45 times as long. So by this rule, tied rows go by the order that the first window leaves then. The result still has to be the same every time. That's being built, and until then, `main` has the slow version.
 3. **A running sum that doesn't fit into 64 bits** is an error, even if a later row would fit again.
 4. **Two agents** build this, one for each part.

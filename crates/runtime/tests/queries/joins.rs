@@ -884,8 +884,9 @@ fn groups_by_columns_of_stored_tables() {
         ("fact", vec![ints("k", (0..100_000).map(|i| mixed(i, DIMS + 500)).collect()), ints("m", (0..100_000).map(|i| i % 3).collect()), ints("x", (0..100_000).map(|i| mixed(i + 7, 1000)).collect())]),
         ("dim", vec![
             ints("id", (0..DIMS).collect()),
-            texts("name", names, (0..DIMS).map(|i| (i % 50 > 0).then_some(i % 1000)).collect()),
-            texts("city", cities, (0..DIMS).map(|i| (i % 10 > 0).then(|| mixed(i % 1000, 4))).collect()),
+            // Some rows have null in both, but not the first one, because its number is also what's in memory that nobody wrote to.
+            texts("name", names, (0..DIMS).map(|i| (i % 50 != 7).then_some(i % 1000)).collect()),
+            texts("city", cities, (0..DIMS).map(|i| (i % 10 != 7).then(|| mixed(i % 1000, 4))).collect()),
             ints("n", (0..DIMS).map(|i| i % 1000 / 7).collect()),
             ints("other", (0..DIMS).map(|i| i % 20).collect()),
         ]),

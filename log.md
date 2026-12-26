@@ -2,6 +2,13 @@
 
 What happened since 2026-12-25, also while Kuba was away. Newest first, and all times are in UTC. Entries without a date are from 2026-12-25. The [action plan](current_status.md#right-now-the-action-plan) says what comes next.
 
+## 2026-12-26, 11:02: a wrong guess, and the design of the optimizer
+
+- **A query that groups by several texts of a small table was 4 times slower than it should be,** if a filter on a calendar left few days. It was on `main` since this morning, and takes 9 instead of 33 ms now. ([Why](research/20261224-joins-plan.md#grouping-by-the-row-of-a-table))
+- **The optimizer's agent has sent its design:** a planner in the compiler says what runs next, and learns what came out. It's building the first step.
+- **TPC-DS's Q22 could be 2.6 times as fast,** if grouping by the row of a table also worked with `ROLLUP`. That's for later.
+- **All 535 tests pass,** and it's pushed.
+
 ## 2026-12-26, 10:44: the careful benchmark is done
 
 - **We're faster than DuckDB and DataFusion in 698 of 714 queries,** by 2.6 times on average, and slower in 12. All 99 queries of TPC-DS run now. ([Everything](research/20261225-benchmark-results.md))

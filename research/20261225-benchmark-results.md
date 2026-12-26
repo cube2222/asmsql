@@ -108,7 +108,8 @@ Kuba suggested this. The official DuckDB is built for [`armv8-a`](https://github
 What's known about them:
 
 - **TPC-DS's Q95 makes all pairs of a table with itself,** although the query only asks whether there are any. The pairs alone take us 11 ms, and DuckDB 33. But DuckDB runs the whole query in 25 ms, so it doesn't seem to make all of them.
-- **Q14, Q22 and Q57 are new here,** because they need `ROLLUP` or window functions, which only work since 2026-12-26. Nobody has looked at them yet.
+- **Q14, Q22 and Q57 are new here,** because they need `ROLLUP` or window functions, which only work since 2026-12-26.
+- **Q22 groups 2.3M rows by four texts of a small table, with `ROLLUP`.** We [group by the row](20261224-joins-plan.md#grouping-by-the-row-of-a-table) of such a table, but not with `ROLLUP` yet. If the query is written so that it groups by item first, it takes us 16.5 instead of 42.7 ms.
 - **Q87 and Q38 are `EXCEPT` and `INTERSECT` over three text and date columns.** The first of the three parts of Q87 alone takes 14 ms, and 17 in DuckDB, so the time is lost after that.
 - **"The latest one before"** copies all earlier rows of each group, although only the last one is needed.
 - **ClickBench's Q7** is `min` and `max` of a column. DataFusion takes them from the footers of the files.

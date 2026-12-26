@@ -19,10 +19,12 @@ This is for whoever continues this session, also after a compaction. Kuba leaves
    - Reading small tables at the same time: also on `main`, but it hardly helps for most local files. Three queries of TPC-DS may gain 8 to 17%, which the agent measures on its own now. Without a clear gain, it only stays on for remote files (`42a09162`). A small table that's empty has to get as fast as before in any case.
    - Grouping by the row of a table that's looked up: on `main` since 00:42 on 2026-12-26.
    - Next: looking up by a part of a key that's unique by itself, `min` and `max` from footers, and maybe filters by other keys of a finished table.
+   - Last: [reading stored results in small batches](research/20261226-stored-results.md#plan-reading-rows-in-small-batches), instead of turning all of their rows into columns first. (Kuba, 2026-12-26)
 6. **A careful benchmark on a quiet machine,** once 4 and 5 are done: everything, with SQLStorm, the second half of the Join Order Benchmark for the [join order](research/20261224-joins-plan.md#is-it-overfitted-to-the-join-order-benchmark), and the two numbers that decide whether [splitting the `compiler` crate](research/20261225-codebase-review.md#splitting-the-compiler-crate) is worth it.
 7. **[`string_agg` and small functions](research/20261225-string-agg-plan.md),** by one agent (workspace `json-type`), since 23:41. Kuba agreed to the plan. The functions come first and get merged on their own, then `string_agg`. The agent pauses for the benchmark in 6.
 8. **[The optimizer](research/20261225-optimizer-plan.md),** from step 1 on. Kuba agreed to the plan. **It runs alone,** without any other agent that changes code, because it changes code everywhere. (Kuba) Its first step includes items 4 to 6 of the [review](research/20261225-codebase-review.md#as-a-part-of-the-optimizers-first-step). The parked commit `54e91c44` and `local/experiments/optimizer/variants.py` are its starting point for step 2.
 9. **[`WITH RECURSIVE`](research/20261225-recursive-plan.md), and [lists](research/20261225-lists-plan.md) with `array_agg`,** after the optimizer and at the same time. Kuba agreed to both plans.
+10. **[Two experiments with stored results](research/20261226-stored-results.md#plan-two-experiments),** after that: passing them on without storing them, and possibly kernels that work directly on rows. (Kuba, 2026-12-26)
 
 **SQLStorm** (`scripts/sqlstorm.py`) works as a test and benchmark by now. A run needs up to 10 GB of memory, so it needs a quiet machine.
 
@@ -266,6 +268,10 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 
 After the optimizer, at the same time. (Kuba, 2026-12-25) He agreed to the plans for [`WITH RECURSIVE`](research/20261225-recursive-plan.md) and [lists](research/20261225-lists-plan.md).
 
+### 16. Experiments with stored results
+
+**[Planned](research/20261226-stored-results.md#plan-two-experiments).** Kuba asked for them on 2026-12-26, as a step of their own.
+
 ## Where to find things
 
 | What | Where |
@@ -291,6 +297,7 @@ After the optimizer, at the same time. (Kuba, 2026-12-25) He agreed to the plans
 | The detailed plan for subqueries | [subqueries](research/20261225-subqueries-plan.md) |
 | Detailed plans for JSON and CSV, and for functions | [JSON and CSV](research/20261224-json-and-csv-plan.md), [functions](research/20261224-functions-plan.md) |
 | Detailed plans for what's built in these hours, or comes next | [more functions](research/20261225-more-functions-plan.md), [zstd](research/20261225-zstd-plan.md), [JSON type](research/20261225-json-type-plan.md), [`UNION`](research/20261225-union-plan.md), [windows and `ROLLUP`](research/20261225-windows-and-rollup-plan.md), [`string_agg` and small functions](research/20261225-string-agg-plan.md), [optimizer](research/20261225-optimizer-plan.md), [`WITH RECURSIVE`](research/20261225-recursive-plan.md), [lists](research/20261225-lists-plan.md) |
+| What storing the results of a part costs, and how to avoid it | [stored results](research/20261226-stored-results.md) |
 | Reading from S3, and what we learned about it | [files on S3](research/20261223-files-on-s3.md) |
 | Snappy experiments | [Snappy experiments](research/20261223-snappy-experiments.md) |
 | How it does on Linux and Graviton5 | [Graviton5 results](research/20261223-graviton-results.md) |

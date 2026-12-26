@@ -177,6 +177,7 @@ A statement is a list of [queries that read each other's results](20261225-subqu
 | Nanoseconds for each row | How long the rest will take, and so how much planning is worth |
 
 - **A `WITH` once, or for each use,** is decided like that as well: for each use if it's only a cheap scan, or if the uses need few of the same rows.
+- **A result can also be passed on without storing it.** That's faster for large ones, but then its exact numbers aren't known before the rest is planned. It's an [experiment](20261226-stored-results.md#plan-two-experiments) for later, so nothing here should assume that every part ends with a stored result.
 - **What to run next is chosen for what we'd learn from it,** too. If two plans are close, and a small part would settle it, that one runs first. All plans need it anyway, so it's not wasted.
 
 ### Within a part

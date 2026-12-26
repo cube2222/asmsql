@@ -193,9 +193,9 @@ impl Split {
         for input in inputs {
             first.push(columns.len());
             match input {
-                JoinInput::Table { schema, .. } => {
+                JoinInput::Table { schema, keeps_order, .. } => {
                     columns.extend((0..input.width()).map(|_| ColumnOf::Table(tables.len())));
-                    tables.push(JoinTable { schema: schema.clone(), first: first[first.len() - 1], filter: vec![], then: vec![], side: None });
+                    tables.push(JoinTable { schema: schema.clone(), first: first[first.len() - 1], filter: vec![], then: vec![], side: None, keeps_order: *keeps_order });
                 }
                 JoinInput::Present(table) => columns.push(ColumnOf::Present(numbers[table])),
                 // The tree says of which join it is, unless a condition has decided about it.

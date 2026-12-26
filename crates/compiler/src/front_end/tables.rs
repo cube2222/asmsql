@@ -649,7 +649,7 @@ impl Inputs {
     pub fn add_table(&mut self, origin: Origin, schema: Schema) -> (Columns, JoinTree) {
         let unsupported = schema.unsupported.clone();
         let named: Vec<(String, Type)> = schema.columns.iter().map(|column| (column.name.clone(), column.ty)).collect();
-        let (input, columns) = self.add(JoinInput::Table { origin, schema });
+        let (input, columns) = self.add(JoinInput::Table { origin, schema, keeps_order: false });
         let supported = columns.zip(named).map(|(number, (name, ty))| Output { expr: Expr::column(number, ty), name }).collect();
         (Columns { supported, unsupported }, JoinTree::Table(input))
     }
@@ -710,8 +710,14 @@ impl Inputs {
 
     /// Of the first table, where its rows come from. Returns the types of its columns.
     pub fn set_origin(&mut self, new: impl FnOnce(&[Type]) -> Origin) {
-        let Some(JoinInput::Table { origin, schema }) = self.inputs.first_mut() else { unreachable!("it starts with a table") };
+        let Some(JoinInput::Table { origin, schema, .. }) = self.inputs.first_mut() else { unreachable!("it starts with a table") };
         *origin = new(&schema.columns.iter().map(|column| column.ty).collect::<Vec<_>>());
+    }
+
+    /// Something after the join goes by the order of the rows in the first table.
+    pub fn keep_order(&mut self) {
+        let Some(JoinInput::Table { keeps_order, .. }) = self.inputs.first_mut() else { unreachable!("it starts with a table") };
+        *keeps_order = true;
     }
 
     /// Returns the number of the input, and those of its columns.
@@ -800,8 +806,8 @@ impl Inputs {
             self.inputs.iter_mut().for_each(|other| if let JoinInput::Present(number) = other { *number -= input });
         }
         match (tree, &mut self.inputs[..]) {
-            (JoinTree::Table(_), [JoinInput::Table { origin, schema }]) => Plan::Scan { origin: origin.clone(), schema: schema.clone() },
-            (JoinTree::Inner { on, .. }, [JoinInput::Table { origin, schema }]) => Plan::Scan { origin: origin.clone(), schema: schema.clone() }.filtered(on),
+            (JoinTree::Table(_), [JoinInput::Table { origin, schema, .. }]) => Plan::Scan { origin: origin.clone(), schema: schema.clone() },
+            (JoinTree::Inner { on, .. }, [JoinInput::Table { origin, schema, .. }]) => Plan::Scan { origin: origin.clone(), schema: schema.clone() }.filtered(on),
             (tree, _) => Plan::Join { inputs: self.inputs, tree },
         }
     }

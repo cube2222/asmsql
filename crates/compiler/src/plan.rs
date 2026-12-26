@@ -404,8 +404,9 @@ impl WindowFunction {
 /// Something that has columns in a join.
 #[derive(Clone, Debug, PartialEq)]
 pub enum JoinInput {
-    /// Each of these is in the tree once.
-    Table { origin: Origin, schema: Schema },
+    /// Each of these is in the tree once. With `keeps_order`, the result has to have the rows in the order of this table, because something after the
+    /// join goes by it. Then all others have at most one match for each of its rows.
+    Table { origin: Origin, schema: Schema, keeps_order: bool },
     /// A column that's true if there's a row of a table, given the number of its input, and false if an outer join found no match for
     /// it. For values of a table that wouldn't be null otherwise, such as constants of a subquery. It isn't in the tree.
     Present(usize),
@@ -570,7 +571,7 @@ impl Plan {
     pub fn tables(&self) -> Vec<(&Origin, &Schema)> {
         match self.source() {
             Plan::Scan { origin, schema } => vec![(origin, schema)],
-            Plan::Join { inputs, .. } => inputs.iter().filter_map(|input| if let JoinInput::Table { origin, schema } = input { Some((origin, schema)) } else { None }).collect(),
+            Plan::Join { inputs, .. } => inputs.iter().filter_map(|input| if let JoinInput::Table { origin, schema, .. } = input { Some((origin, schema)) } else { None }).collect(),
             _ => unreachable!("it starts with tables"),
         }
     }
@@ -587,7 +588,7 @@ impl Plan {
         match self.source_mut() {
             Plan::Scan { origin, schema } => vec![(origin, schema)],
             Plan::Join { inputs, .. } => {
-                inputs.iter_mut().filter_map(|input| if let JoinInput::Table { origin, schema } = input { Some((origin, schema)) } else { None }).collect()
+                inputs.iter_mut().filter_map(|input| if let JoinInput::Table { origin, schema, .. } = input { Some((origin, schema)) } else { None }).collect()
             }
             _ => unreachable!("it starts with tables"),
         }

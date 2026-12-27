@@ -2,6 +2,13 @@
 
 What happened since 2026-12-25, also while Kuba was away. Newest first, and all times are in UTC. Entries without a date are from 2026-12-25. The [action plan](current_status.md#right-now-the-action-plan) says what comes next.
 
+## 2026-12-27, 19:30: a wrong result with subqueries that are null
+
+- **`WHERE (SELECT max(x) FROM t WHERE false) IS NULL` could be false,** if it was in another subquery that joins at least two tables. The planner didn't consider that a subquery can be null before it has run. So nothing was read, and `count(*)` returned 0.
+- **Random queries found it,** while an agent was testing something else. It's older than today's work, but we don't know since when it was there.
+- **A new test has over 200 variants,** and it fails without the fix.
+- **All 621 tests pass,** and it's pushed.
+
 ## 2026-12-27, 18:20: recursion is finished, and nothing got slower
 
 - **`WITH RECURSIVE` is done,** and its agent is finished. On SQLStorm's open recursive queries, no result differs from DuckDB's. ([What isn't covered](research/20261225-recursive-plan.md#what-isnt-covered))

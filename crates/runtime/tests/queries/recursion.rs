@@ -488,6 +488,37 @@ fn rounds_are_in_order() {
     }
 }
 
+/// The value of a subquery is there, or fails, while the recursion that it's from is still running. `r` has 1 to 5, and `e` never ends.
+#[test]
+fn single_values() {
+    let recursions = "WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 5), e (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM e), v (x) AS (VALUES (1), (2))";
+    for first_rounds in [None, Some(1), Some(3)] {
+        let engine = Engine::new(Options { threads: 2, optimizer: OptimizerOptions { first_rounds, ..Default::default() }, ..Default::default() });
+        let run = |select: &str| run(&engine, &format!("{recursions} {select}"));
+        for (select, expected) in [
+            ("SELECT (SELECT n FROM r LIMIT 1)", vec![1]),
+            ("SELECT (SELECT n FROM e LIMIT 1)", vec![1]),
+            ("SELECT (SELECT n FROM r WHERE n > 4)", vec![5]),
+            ("SELECT (SELECT n FROM e WHERE n > 4 LIMIT 1)", vec![5]),
+            ("SELECT x + (SELECT n FROM r LIMIT 1 OFFSET 2) FROM v ORDER BY x", vec![4, 5]),
+            ("SELECT count(*) FROM v WHERE x = (SELECT n FROM e LIMIT 1)", vec![1]),
+        ] {
+            let result = run(select).unwrap_or_else(|error| panic!("{select}: {error}"));
+            assert_eq!(rows(&result), expected.into_iter().map(|value| vec![Some(value)]).collect::<Vec<_>>(), "{select}");
+        }
+        for select in ["SELECT (SELECT n FROM r)", "SELECT (SELECT 1 FROM r)", "SELECT (SELECT n FROM e)", "SELECT (SELECT 1 FROM e)", "SELECT (SELECT n FROM r LIMIT 2)", "SELECT x, (SELECT n FROM r) FROM v",
+            "SELECT count(*) FROM v WHERE x = (SELECT n FROM r)", "SELECT (SELECT n FROM r) FROM e LIMIT 3", "SELECT (SELECT (SELECT n FROM e) + count(*) FROM r)"] {
+            let result = run(select);
+            assert!(matches!(result, Err(runtime::Error::Compiler(Error::SeveralRows))), "{select}: {:?}", result.map(|result| rows(&result)));
+        }
+        // The calculation fails before it's known how many rows there are.
+        for select in ["SELECT (SELECT 1 // (n - 1) FROM r LIMIT 1)", "SELECT (SELECT 1 // (n - 1) FROM e LIMIT 1)", "SELECT x, (SELECT 7 // (n - 3) FROM e LIMIT 1 OFFSET 2) FROM v"] {
+            let result = run(select);
+            assert!(matches!(result, Err(runtime::Error::Compiler(Error::DivisionByZero))), "{select}: {:?}", result.map(|result| rows(&result)));
+        }
+    }
+}
+
 /// Without any column that's needed, nothing is stored for a row. So it would take billions of rounds to reach the limit.
 #[test]
 fn rounds_without_columns() {

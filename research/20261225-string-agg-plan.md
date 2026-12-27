@@ -214,7 +214,7 @@ One agent, in two steps: the functions first, because they're independent of eve
 
 Kuba decided on 2026-12-25:
 
-1. **`string_agg(DISTINCT x, ', ')` without an order** puts the texts in the order in which they first come. **Correction from 2026-12-26:** this plan said that DuckDB does the same, but that was a coincidence. It returns them in any order, which even changes between runs. PostgreSQL sorts them.
+1. **`string_agg(DISTINCT x, ', ')` without an order** puts the texts in the order in which they first come. **Correction from 2026-12-26:** this plan said that DuckDB does the same, but that was a coincidence. It returns them in any order, which even changes between runs. PostgreSQL sorts them. Kuba kept our order on 2026-12-27, knowing that, and that it can change between runs over a join.
 2. **Numbers are allowed,** as in DuckDB and DataFusion. In PostgreSQL, they need a cast first. **A missing separator is an error,** as in PostgreSQL and DataFusion. DuckDB takes a comma.
 3. **Math without a real result is an error,** and an infinite one is infinity, as for our `1 / 0`.
 4. **The list of functions** is fine as it is.

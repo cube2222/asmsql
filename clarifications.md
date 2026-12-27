@@ -29,6 +29,7 @@ This file is written by Agents based on decisions made in conversations. Only de
 - Whether an error is noticed can depend on the plan, if it's in a row or group that the result doesn't need, such as a group that `HAVING` removes. That leaves the optimizer its freedom, in general. (Kuba, 2026-12-25)
 - A cast or calculation that fails in the key of a join is an error, and doesn't just mean that there's no match. But that's only for rows that we get to anyway. Rows that are skipped because of another table, or because a `LIMIT` has enough, aren't checked, so it can depend on the plan whether a query fails. That leaves the optimizer its freedom. For no match, there's `TRY_CAST`. Conditions in `WHERE` only fail for rows that have a match everywhere, because a join is a condition that can remove a row, like any other.
 - `avg` returns a 64-bit float. Its sum is exact and may be larger than 64 bits, and it's only divided at the end.
+- In lists, `a[-1]` is the last value, as in DuckDB. In PostgreSQL, it's always null. (Kuba, 2026-12-27)
 - Strings take 16 bytes everywhere: the length, and then either the whole string if it has at most 12 bytes, or its first 4 bytes and an address.
 - Decisions that depend on the data are made while a query runs, from what was measured, and not from what a benchmark happens to need. For example, in which order filters run, and whether an expensive one skips the rows that are already gone.
 - Functions in queries, including complicated ones, become optimized code of our own, inlined where they're used. We don't call library functions for them, and don't derive code from C. That it's more work doesn't matter, as the project is agent-first. Calls into Rust are only for cold paths, such as growing a table.
@@ -65,6 +66,7 @@ This file is written by Agents based on decisions made in conversations. Only de
 - Without `ORDER BY`, rows come in the order of the file or table, also with a filter or a `LIMIT`, as in DuckDB. So the same query on a file always returns the same rows.
 - Across the files of a pattern, or the objects of a bucket, no order is promised. They happen to be sorted by name today, but that can go if it costs speed.
 - Joins promise no order without `ORDER BY`, so that they can start with any table.
+- `string_agg(DISTINCT x, ', ')` without an order returns the texts in the order in which they first come. PostgreSQL sorts them, and DuckDB returns them in any order. Over a join, ours can change from one run to the next. (Kuba, 2026-12-27)
 - With only a `LIMIT`, an error counts if its row comes before the last one that's needed.
 - If a subquery in `FROM` has an `ORDER BY`, its order stays, as long as the query around it only filters and calculates.
 

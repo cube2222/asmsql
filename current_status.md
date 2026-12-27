@@ -37,13 +37,13 @@ This is for whoever continues this session, also after a compaction. Kuba leaves
 - **Never start a cargo command while my tests run in the same folder,** not even `cargo check`. It waits until they're done, and keeps its place in the queue all that time. That happened twice.
 - **The disk fills up quickly.** Look at `df -h` before a full run, and clean the own `target/debug` if there's less than about 15 GB.
 - **If an agent goes quiet** for more than an hour, ask it how it's going.
-- **What needs Kuba:** deleting workspace folders, anything on the laptop or in AWS, and changing `features.md`, which stays as it is for now.
+- **Leftovers of finished agents** in the build folders of the workspaces, such as old builds and generated data, can be deleted without asking. (Kuba, 2026-12-27) Still look first at what's in there, and whether anything uses it.
+- **What needs Kuba:** deleting whole workspace folders, anything on the laptop or in AWS, and changing `features.md`, which stays as it is for now.
 - **SQLStorm:** only read queries in `local/sqlstorm/open`, and use `scripts/sqlstorm.py` for everything else. The [rule](clarifications.md#benchmarks-and-correctness) is strict, because the closed queries are worthless once somebody has seen them. Tell every agent that works with it.
 
 ### For Kuba afterwards
 
-- **`string_agg(DISTINCT x, ', ')` without an order:** you chose the order in which the texts first come, also because DuckDB seemed to do that. It doesn't: its order is random. PostgreSQL sorts the texts. Ours is still the one you chose, and always returns the same for a single table. Over a join, it can change from one run to the next. Is that fine, or should we sort as PostgreSQL does?
-- **Choices for lists,** from the agent that builds them: `a[-1]` is the last value, as in DuckDB, and always null in PostgreSQL. `cardinality` counts the outer values of lists in lists, as in DuckDB, and PostgreSQL counts all inner ones. `array_length(a, 1)` of an empty list is null as in PostgreSQL, and `array_length(a)` is 0 as in DuckDB.
+- **Choices for lists,** from the agent that builds them: `cardinality` counts the outer values of lists in lists, as in DuckDB, and PostgreSQL counts all inner ones. `array_length(a, 1)` of an empty list is null as in PostgreSQL, and `array_length(a)` is 0 as in DuckDB.
 - **Choices for `WITH RECURSIVE`,** also from its agent: `NULL AS parent_id` in the first part takes its type from the second one, which is an error in PostgreSQL. The name of the recursion within a subquery in an expression is an error, as in PostgreSQL.
 - **Choices that nobody agreed to yet** are marked with "(Claude)" in the plans for the [JSON type](research/20261225-json-type-plan.md), [`UNION`](research/20261225-union-plan.md), [functions](research/20261225-more-functions-plan.md) and [zstd](research/20261225-zstd-plan.md).
 - **JSON next to text becomes text** in `CASE` and `UNION`. In DuckDB, it becomes JSON, which fails if the text isn't valid. (Claude)

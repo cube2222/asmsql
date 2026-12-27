@@ -2,6 +2,13 @@
 
 What happened since 2026-12-25, also while Kuba was away. Newest first, and all times are in UTC. Entries without a date are from 2026-12-25. The [action plan](current_status.md#right-now-the-action-plan) says what comes next.
 
+## 2026-12-27, 05:32: the optimizer is done, and three new things start
+
+- **The optimizer is finished,** 18 hours after it started. [How it works](research/20261223-query-optimizer.md#what-exists) is in the notes. On random queries that nobody has read, 2% are slower than in DuckDB, and it was about a quarter in the first rough sample two days ago.
+- **Larger samples don't pay off:** they'd have been its last step, but take more time and hardly ever change a plan.
+- **Three agents have started at the same time:** a Parquet reader that's safe with bad files, `WITH RECURSIVE`, and lists with `array_agg`.
+- **An open question for later:** grouping by about 30,000 keys takes longer than by 60,000. ([Numbers](research/20261223-grouping-results.md#open-about-30000-groups))
+
 ## 2026-12-27, 03:57: faster planning
 
 - **The 0.7 to 1 ms that steps 4 and 5 cost in short queries are gone** in those that were measured, such as TPC-DS's Q62 and Q99. Large expressions were simplified in a way that took longer and longer the deeper they are, and that was older than the optimizer.

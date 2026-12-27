@@ -1,6 +1,6 @@
 //! Turns expressions in SQL into typed ones.
 
-use super::{Columns, Output, dates, grouping::Keys, json, level::Level, outside::is_name, sort_key, subqueries::{self, Around}, tables::TableScope, types, unsupported, windows};
+use super::{Columns, Output, dates, grouping::Keys, json, level::Level, lists, outside::is_name, sort_key, subqueries::{self, Around}, tables::TableScope, types, unsupported, windows};
 use crate::{
     Aggregate, Arithmetic, Case, Comparison, ConstantText, Error, Expr, ExprKind, FloatFunction, Pattern, Regex, Result, RowFunction, SortKey, Spread, TextFunction, TextOfRows, Trim, Type, json_values::Form, parse_text,
     text::cannot_convert,
@@ -65,8 +65,8 @@ impl<'a> Scope<'a> for GroupScope<'a> {
         {
             self.table.check_place(function)?;
             let aggregates = aggregates(expr, function, &mut self.table)?;
-            let columns: Vec<Expr> = aggregates.iter().map(|aggregate| self.aggregate(aggregate.clone())).collect();
-            return Ok(Some(aggregate_value(&aggregates, columns.into_iter())));
+            let columns: Vec<Expr> = aggregates.parts.iter().map(|aggregate| self.aggregate(aggregate.clone())).collect();
+            return Ok(Some(aggregates.value(columns.into_iter())));
         }
         if let ast::Expr::Function(function) = expr
             && is_grouping(function)
@@ -165,10 +165,10 @@ pub fn expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
         ast::Expr::CompoundFieldAccess { root, access_chain } => json::fields(expr, root, access_chain, scope),
         ast::Expr::Nested(inner) => expression(inner, scope),
         ast::Expr::Value(value) => literal(expr, &value.value),
-        ast::Expr::TypedString(string) if let Some(ty) = day_type(&string.data_type) => match constant(&string.value.value, Type::TimestampNs) {
+        ast::Expr::TypedString(string) if let Some(ty) = day_type(&string.data_type) => match literal_of(&string.value.value, Type::TimestampNs) {
             // The digits say how exact it has to be, as in standard SQL.
             Ok(exact) if ty == Type::Timestamp && types::constant(&exact).is_some_and(|number| number % 1000 != 0) => Ok(exact),
-            _ => constant(&string.value.value, ty),
+            _ => literal_of(&string.value.value, ty),
         },
         ast::Expr::UnaryOp { op, expr: inner } => match op {
             UnaryOperator::Plus => expression(inner, scope),
@@ -228,6 +228,16 @@ pub fn expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
         ast::Expr::Floor { expr: value, field: CeilFloorKind::DateTimeField(DateTimeField::NoDateTime) } => types::whole(expression(value, scope)?, false),
         ast::Expr::Ceil { expr: value, field: CeilFloorKind::DateTimeField(DateTimeField::NoDateTime) } => types::whole(expression(value, scope)?, true),
         ast::Expr::Function(function) => self::function(expr, function, scope),
+        ast::Expr::Array(ast::Array { elem, .. }) => lists::make(alternatives(&elem.iter().map(Some).collect::<Vec<_>>(), scope)?),
+        ast::Expr::AnyOp { left, compare_op, right, .. } if let (Some(op), false) = (subqueries::comparison(compare_op), subqueries::is_about_subquery(expr)) => {
+            let list = expression(right, scope)?;
+            lists::any(left, op, list, scope)
+        }
+        // It holds for all values if the opposite doesn't for any of them.
+        ast::Expr::AllOp { left, compare_op, right } if let (Some(op), false) = (subqueries::comparison(compare_op), subqueries::is_about_subquery(expr)) => {
+            let list = expression(right, scope)?;
+            Ok(not(lists::any(left, op.negated(), list, scope)?))
+        }
         ast::Expr::Subquery(_) | ast::Expr::Exists { .. } | ast::Expr::In { target: InTarget::Subquery(_), .. } | ast::Expr::AnyOp { .. } | ast::Expr::AllOp { .. } => {
             subqueries::value(expr, scope)
         }
@@ -240,7 +250,7 @@ pub fn expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
         ast::Expr::Cast { kind: CastKind::Cast | CastKind::DoubleColon, expr: value, data_type, format: None } => {
             let ty = sql_type(data_type)?;
             match string(value) {
-                Some(text) if !ty.is_text() => constant(text, ty),
+                Some(text) if !ty.is_text() => literal_of(text, ty),
                 _ => types::cast(expression(value, scope)?, ty),
             }
         }
@@ -287,7 +297,7 @@ fn binary(expr: &ast::Expr, left: &ast::Expr, op: &BinaryOperator, right: &ast::
 
 fn like(expr: &ast::Expr, value: &ast::Expr, pattern: &ast::Expr, escape: Option<&ast::Expr>, ignores_case: bool, scope: &mut dyn Scope) -> Result<Expr> {
     let value = expression(value, scope)?;
-    let Some(pattern) = constant_text(pattern).filter(|_| value.ty.is_text()) else { return unsupported(expr) };
+    let Some(pattern) = constant_text(pattern).filter(|_| value.ty.is_string()) else { return unsupported(expr) };
     let escape = match escape {
         None => Some('\\'),
         Some(escape) => {
@@ -349,7 +359,7 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
             // Null doesn't count.
             let values: Vec<Option<&ast::Expr>> = arguments.iter().filter(|value| !is_null(value)).map(Some).collect();
             let values = alternatives(&values, scope)?;
-            Ok(values.into_iter().reduce(|a, b| Expr::extreme(name == "greatest", a, b)).unwrap_or(Expr::null(Type::Int32)))
+            Ok(values.into_iter().reduce(|a, b| lists::extreme(name == "greatest", a, b)).unwrap_or(Expr::null(Type::Int32)))
         }
         ("mod", [left, right]) => types::arithmetic(Arithmetic::Remainder, expression(left, scope)?, expression(right, scope)?),
         ("sign", [value]) => types::sign(expression(value, scope)?),
@@ -358,6 +368,15 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
         ("ln", [value]) => types::of_real(FloatFunction::Logarithm, expression(value, scope)?),
         ("log10" | "log", [value]) => types::of_real(FloatFunction::Logarithm10, expression(value, scope)?),
         ("power" | "pow", [base, exponent]) => types::power(expression(base, scope)?, expression(exponent, scope)?),
+        ("cardinality" | "len" | "length" | "array_length" | "list_length" | "array_size", [list, dimension @ ..]) if dimension.len() <= 1 && let Some(list) = list_argument(list, scope)? => {
+            match dimension.first().map(integer) {
+                None => Ok(lists::length(list)),
+                Some(Some(1)) if name == "array_length" => Ok(lists::length_or_null(list)),
+                _ => unsupported(format!("`{expr}`, because lists only have one dimension")),
+            }
+        }
+        ("array_contains" | "list_contains" | "array_has" | "list_has", [list, value]) if let Some(list) = list_argument(list, scope)? => lists::contains(list, value, scope),
+        ("array_position" | "list_position" | "array_indexof" | "list_indexof", [list, value]) if let Some(list) = list_argument(list, scope)? => lists::position(list, value, scope),
         // In characters, or in bytes.
         ("length" | "len" | "char_length" | "character_length", [text]) => of_text(expr, TextFunction::Characters, text, scope),
         ("upper" | "ucase", [text]) => of_text(expr, TextFunction::Case(Case::Upper), text, scope),
@@ -436,6 +455,12 @@ pub fn unnamed_arguments<'a>(expr: &ast::Expr, function: &'a ast::Function) -> R
     args.iter().map(argument).collect::<Option<_>>().map_or_else(|| unsupported(expr), Ok)
 }
 
+/// An argument, if it's a list.
+fn list_argument(argument: &ast::Expr, scope: &mut dyn Scope) -> Result<Option<Expr>> {
+    let value = expression(argument, scope)?;
+    Ok(lists::values_of(value.ty).map(|_| value))
+}
+
 /// These arguments, if they are constant texts. The last one can be left out, and is empty then.
 fn strings<const N: usize>(arguments: &[ast::Expr]) -> Option<[String; N]> {
     let mut texts = arguments.iter().map(constant_text).collect::<Option<Vec<String>>>()?;
@@ -472,7 +497,7 @@ fn of_text(expr: &ast::Expr, function: TextFunction, text: &ast::Expr, scope: &m
     if types::is_null(&value) {
         return Ok(Expr::null(function.ty()));
     }
-    if value.ty.is_text() { Ok(Expr::of_text(function, value)) } else { unsupported(expr) }
+    if value.ty.is_string() { Ok(Expr::of_text(function, value)) } else { unsupported(expr) }
 }
 
 /// A text, or null.
@@ -481,7 +506,7 @@ fn text(expr: &ast::Expr, value: &ast::Expr, scope: &mut dyn Scope) -> Result<Ex
     if types::is_null(&value) {
         return Ok(Expr::null(Type::Text));
     }
-    if value.ty.is_text() { Ok(value.as_text(Type::Text)) } else { unsupported(expr) }
+    if value.ty.is_string() { Ok(value.as_text(Type::Text)) } else { unsupported(expr) }
 }
 
 /// A whole number, or null.
@@ -571,12 +596,12 @@ fn comparison(left: &ast::Expr, op: Comparison, right: &ast::Expr, scope: &mut d
         (Side::Value(value), Side::Huge(number)) => types::against(op, json::as_number(value), number, 0),
         (Side::Huge(number), Side::Value(value)) => types::against(op.swapped(), json::as_number(value), number, 0),
         (Side::Value(value), Side::String(_, text)) if types::is_day(value.ty) => types::compare(op, value.clone(), day_next_to(text, value.ty)?),
-        (Side::Value(value), Side::String(expr, text)) if value.ty.is_text() => types::compare(op, value, literal(expr, text)?),
+        (Side::Value(value), Side::String(expr, text)) if value.ty.is_string() => types::compare(op, value, literal(expr, text)?),
         (Side::String(expr, text), Side::String(other_expr, other)) => types::compare(op, literal(expr, text)?, literal(other_expr, other)?),
-        (Side::String(expr, text), Side::Value(value)) if value.ty.is_text() => types::compare(op, literal(expr, text)?, value),
+        (Side::String(expr, text), Side::Value(value)) if value.ty.is_string() => types::compare(op, literal(expr, text)?, value),
         (Side::String(_, text), Side::Value(value)) if types::is_day(value.ty) => types::compare(op, day_next_to(text, value.ty)?, value),
-        (Side::Value(value), Side::String(_, text)) if value.ty.is_float() => types::compare(op, value.clone(), constant(text, value.ty)?),
-        (Side::String(_, text), Side::Value(value)) if value.ty.is_float() => types::compare(op, constant(text, value.ty)?, value),
+        (Side::Value(value), Side::String(_, text)) if value.ty.is_float() => types::compare(op, value.clone(), literal_of(text, value.ty)?),
+        (Side::String(_, text), Side::Value(value)) if value.ty.is_float() => types::compare(op, literal_of(text, value.ty)?, value),
         _ => unsupported(format!("comparing `{left}` with `{right}`")),
     }
 }
@@ -648,7 +673,7 @@ fn floats(value: &Expr, list: &[&ast::Expr], scope: &mut dyn Scope) -> Result<Op
     for expr in list {
         constants.push(match side(expr, scope)? {
             Side::Huge(number) if value.ty.is_float() => types::float(number as f64, value.ty),
-            Side::String(_, text) if value.ty.is_float() => constant(text, value.ty)?,
+            Side::String(_, text) if value.ty.is_float() => literal_of(text, value.ty)?,
             Side::Value(constant) if types::constant(&constant).is_some() && (constant.ty.is_float() || types::is_number(constant.ty)) => constant,
             _ if value.ty.is_float() => return unsupported(format!("`{expr}` in a list for {}", value.ty)),
             _ => return Ok(None),
@@ -712,7 +737,7 @@ pub fn constant_text(expr: &ast::Expr) -> Option<String> {
 }
 
 /// The value of a string, of any type apart from text.
-fn constant(text: &ast::Value, ty: Type) -> Result<Expr> {
+pub fn literal_of(text: &ast::Value, ty: Type) -> Result<Expr> {
     let ast::Value::SingleQuotedString(text) = text else { return unsupported(format!("`{text}` as a {ty}")) };
     parse_text(text.as_bytes(), ty).map(|value| Expr::constant(value, ty)).ok_or_else(|| Error::NotConverted(cannot_convert(text.as_bytes(), ty)))
 }
@@ -730,7 +755,7 @@ fn day_type(ty: &DataType) -> Option<Type> {
 
 /// A date or a timestamp next to something with that type. If it's too far away for nanoseconds, it can still be compared with them.
 fn day_next_to(text: &ast::Value, ty: Type) -> Result<Expr> {
-    constant(text, ty).or_else(|error| if ty == Type::TimestampNs { constant(text, Type::Timestamp) } else { Err(error) })
+    literal_of(text, ty).or_else(|error| if ty == Type::TimestampNs { literal_of(text, Type::Timestamp) } else { Err(error) })
 }
 
 /// A date or a timestamp plus or minus an interval.
@@ -765,6 +790,7 @@ fn sql_type(ty: &DataType) -> Result<Type> {
         DataType::Float(ExactNumberInfo::None) | DataType::Real | DataType::Float4 => Ok(Type::Float32),
         DataType::Double(ExactNumberInfo::None) | DataType::DoublePrecision | DataType::Float8 => Ok(Type::Float64),
         _ if let Some(day) = day_type(ty) => Ok(day),
+        DataType::Array(ast::ArrayElemTypeDef::SquareBracket(of, None) | ast::ArrayElemTypeDef::Qualified(of, None)) => sql_type(of).map(Type::list),
         DataType::Decimal(info) | DataType::Numeric(info) => match *info {
             ExactNumberInfo::None => Ok(decimal(18, 3)),
             ExactNumberInfo::Precision(digits @ 1..=38) => Ok(decimal(digits as u8, 0)),
@@ -795,10 +821,28 @@ pub fn is_aggregate(function: &ast::Function) -> bool {
     function.over.is_none() && (["count", "sum", "avg", "min", "max", "median", "string_agg"].contains(&&name[..]) || spread(&name).is_some())
 }
 
-/// The value of an aggregate, given what [`aggregates`] returned for it, and the columns with these.
-pub fn aggregate_value(aggregates: &[Aggregate], mut columns: impl Iterator<Item = Expr>) -> Expr {
-    let first = columns.next().expect("there is at least one");
-    if aggregates[0].middle_value().is_some() { types::median(first, columns.next()) } else { first }
+/// What an aggregate is calculated from.
+pub struct Aggregates {
+    /// Most need a single one, but a median can be between two values.
+    pub parts: Vec<Aggregate>,
+    /// If it's a [key](lists::sort_key_with_list) for a list, the type of its values.
+    list_of: Option<Type>,
+}
+
+impl Aggregates {
+    fn new(parts: Vec<Aggregate>) -> Aggregates {
+        Aggregates { parts, list_of: None }
+    }
+
+    /// Its value, given the columns with those of its parts.
+    pub fn value(&self, mut columns: impl Iterator<Item = Expr>) -> Expr {
+        let first = columns.next().expect("there is at least one");
+        match self.list_of {
+            Some(of) => lists::of_sort_key(first, of),
+            None if self.parts[0].middle_value().is_some() => types::median(first, columns.next()),
+            None => first,
+        }
+    }
 }
 
 /// Whether it says which keys of a group are missing.
@@ -807,11 +851,10 @@ pub fn is_grouping(function: &ast::Function) -> bool {
     ["grouping", "grouping_id"].into_iter().any(|other| name.eq_ignore_ascii_case(other))
 }
 
-/// Most need a single one, but a median can be between two values.
-pub fn aggregates(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -> Result<Vec<Aggregate>> {
+pub fn aggregates(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -> Result<Aggregates> {
     let FunctionArguments::List(list) = &function.args else { return unsupported(expr) };
     if function.name.to_string().eq_ignore_ascii_case("string_agg") {
-        return text_of_rows(expr, function, list, scope).map(|of| vec![Aggregate::Concat(Box::new(of))]);
+        return text_of_rows(expr, function, list, scope).map(|of| Aggregates::new(vec![Aggregate::Concat(Box::new(of))]));
     }
     let [FunctionArg::Unnamed(argument)] = &list.args[..] else { return unsupported(expr) };
     let (name, is_distinct) = (function.name.to_string(), list.duplicate_treatment == Some(ast::DuplicateTreatment::Distinct));
@@ -826,7 +869,7 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Sc
     let value = match argument {
         FunctionArgExpr::Wildcard if name == "count" && !is_distinct => {
             let row = Expr::constant(1, Type::Int32);
-            return Ok(vec![if filter.is_some() { Aggregate::Count(filtered(row)) } else { Aggregate::CountRows }]);
+            return Ok(Aggregates::new(vec![if filter.is_some() { Aggregate::Count(filtered(row)) } else { Aggregate::CountRows }]));
         }
         FunctionArgExpr::Expr(value) => expression(value, scope).map(filtered),
         _ => return unsupported(expr),
@@ -840,10 +883,13 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Sc
     };
     if name == "median" {
         let value = value?;
+        if lists::values_of(value.ty).is_some() {
+            return unsupported(format!("`{expr}`, because it's of {}", value.ty));
+        }
         // Of others, it's the smaller one.
         let uppers = if types::has_middle(value.ty) { &[false, true][..] } else { &[false] };
         let aggregates = uppers.iter().map(|upper| Aggregate::Middle { of: value.clone(), upper: *upper });
-        return Ok(aggregates.map(|aggregate| if is_distinct { Aggregate::Distinct(Box::new(aggregate)) } else { aggregate }).collect());
+        return Ok(Aggregates::new(aggregates.map(|aggregate| if is_distinct { Aggregate::Distinct(Box::new(aggregate)) } else { aggregate }).collect()));
     }
     let aggregate = match &name[..] {
         "count" => Aggregate::Count(value?),
@@ -851,11 +897,17 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Sc
         "avg" => of_numbers(&Aggregate::Average, value?, &[])?,
         name if let Some(kind) = spread(name) => of_numbers(&|of| Aggregate::Spread { of, kind }, value?, &[])?,
         // Which values come more than once doesn't matter for these.
-        "min" => return Ok(vec![Aggregate::Min(value?)]),
-        "max" => return Ok(vec![Aggregate::Max(value?)]),
+        "min" | "max" => {
+            let mut value = value?;
+            let list_of = lists::values_of(value.ty);
+            if list_of.is_some() {
+                value = lists::sort_key_with_list(value);
+            }
+            return Ok(Aggregates { parts: vec![if name == "min" { Aggregate::Min(value) } else { Aggregate::Max(value) }], list_of });
+        }
         _ => return unsupported(expr),
     };
-    Ok(vec![if is_distinct { Aggregate::Distinct(Box::new(aggregate)) } else { aggregate }])
+    Ok(Aggregates::new(vec![if is_distinct { Aggregate::Distinct(Box::new(aggregate)) } else { aggregate }]))
 }
 
 /// The value of an aggregate if the row passes its filter. No aggregate counts nulls, so these can take the place of what's left out.

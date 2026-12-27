@@ -13,11 +13,13 @@ mod rows;
 mod texts;
 
 pub use batch::active_lanes;
+pub use pack::float_order;
+pub use rows::Scalar;
 pub use concat::{CONCAT_SLACK, TextWriter};
 pub use texts::{branch_if_any, branch_if_different, first_bytes};
 
-use crate::{Input, Pipeline, PipelineColumn, Step, TEXT_SLACK, Text, WindowState, math, pieces::Piece};
-use backend::{Builder, Function, Label, P, Val, Var, X};
+use crate::{Comparison, Input, Pipeline, PipelineColumn, Step, TEXT_SLACK, Text, WindowState, math, pieces::Piece};
+use backend::{Builder, Cond, Function, Label, P, Val, Var, X};
 use std::{mem::offset_of, ops::Range};
 
 /// The memory that generated code reads apart from what it gets as arguments.
@@ -214,4 +216,16 @@ fn column_pointers(f: &mut Builder, columns: Var<P>, number: usize, column: &Pip
     };
     let values = pointer(offset_of!(ColumnBatch, values));
     (values, (nulls && column.nullable).then(|| pointer(offset_of!(ColumnBatch, valid))))
+}
+
+/// The same comparison for numbers with a sign.
+pub fn condition(op: Comparison) -> Cond {
+    match op {
+        Comparison::Eq => Cond::Eq,
+        Comparison::Ne => Cond::Ne,
+        Comparison::Lt => Cond::Lt,
+        Comparison::Le => Cond::Le,
+        Comparison::Gt => Cond::Gt,
+        Comparison::Ge => Cond::Ge,
+    }
 }

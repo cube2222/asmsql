@@ -82,6 +82,8 @@ pub enum Error {
     QueryMemory(usize),
     #[error("the text of a group has more than 4 GB")]
     TextTooLong,
+    #[error("a list has more than 4 GB")]
+    ListTooLong,
     #[error("the query was cancelled")]
     Cancelled,
 }

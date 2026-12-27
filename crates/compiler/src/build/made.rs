@@ -4,7 +4,7 @@
 //! sorting work as for any other column, and none of them has to know how it's made.
 
 use super::{Table, numbers, steps::Steps};
-use crate::{Bounds, Expr, ExprKind, Input, Made, MadeOf, Pipeline, PipelineColumn, RowFunction, Step, TextPart, Value, print::longest};
+use crate::{Bounds, Expr, ExprKind, Input, Made, MadeOf, Nulls, Pipeline, PipelineColumn, RowFunction, Step, TextPart, Value, print::longest};
 use std::sync::Arc;
 
 impl Table<'_> {
@@ -78,16 +78,18 @@ impl Table<'_> {
             present.push(nullable.map(|value| steps.boolean(&[], |out| Step::Present { out, value })));
             cells.extend(numbers.into_iter().map(|value| if nullable.is_some() { steps.add(|out| Step::OrZero { out, value }) } else { value }));
         }
-        if function.ignores_nulls() {
+        if function.nulls() != Nulls::Result {
             let present: Vec<Value> = present.iter().map(|present| present.unwrap_or_else(|| steps.constant(1, crate::Type::Int64))).collect();
             cells.extend(present);
         }
         steps.push(Step::Output { cells });
-        let is_there = if function.ignores_nulls() {
-            let all: Option<Vec<Value>> = present.into_iter().collect();
-            all.and_then(|all| all.into_iter().reduce(|left, right| steps.boolean(&[], |out| Step::Or { out, left, right })))
-        } else {
-            present.into_iter().flatten().reduce(|left, right| steps.boolean(&[], |out| Step::And { out, left, right }))
+        let is_there = match function.nulls() {
+            Nulls::Result => present.into_iter().flatten().reduce(|left, right| steps.boolean(&[], |out| Step::And { out, left, right })),
+            Nulls::Ignored => {
+                let all: Option<Vec<Value>> = present.into_iter().collect();
+                all.and_then(|all| all.into_iter().reduce(|left, right| steps.boolean(&[], |out| Step::Or { out, left, right })))
+            }
+            Nulls::Kept => None,
         };
         if let Some(is_there) = is_there {
             steps.push(Step::Valid(is_there));

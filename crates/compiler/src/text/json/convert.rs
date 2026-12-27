@@ -142,7 +142,7 @@ pub fn convert(texts: &mut Texts, ty: Type) {
             source.f().place(has_time);
             timestamp(&mut source, at.fixed(), ty);
         }
-        Type::Text | Type::Json => unreachable!("these are strings"),
+        Type::Text | Type::Json | Type::List(_) => unreachable!("these are strings"),
     }
 }
 

@@ -78,7 +78,7 @@ fn resolved(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
 }
 
 /// Whether [`value`] is for this kind of expression.
-fn is_about_subquery(expr: &ast::Expr) -> bool {
+pub fn is_about_subquery(expr: &ast::Expr) -> bool {
     match expr {
         ast::Expr::Subquery(_) | ast::Expr::Exists { .. } | ast::Expr::In { target: InTarget::Subquery(_), .. } => true,
         ast::Expr::AnyOp { right, .. } | ast::Expr::AllOp { right, .. } => subquery(right).is_some(),
@@ -124,7 +124,7 @@ fn subquery(expr: &ast::Expr) -> Option<&ast::Query> {
     }
 }
 
-fn comparison(op: &ast::BinaryOperator) -> Option<Comparison> {
+pub fn comparison(op: &ast::BinaryOperator) -> Option<Comparison> {
     match op {
         ast::BinaryOperator::Eq => Some(Comparison::Eq),
         ast::BinaryOperator::NotEq => Some(Comparison::Ne),

@@ -837,6 +837,9 @@ impl<'a> Batch<'a> {
             run(count)?;
         }
         if let MadeOf::Function(of_row) = &made.how {
+            if of_row.is_too_long(&arguments[..count * width]) {
+                return Err(Error::ListTooLong);
+            }
             let mut work = work.reserve(WorkSize { strings: of_row.work_size(&arguments[..count * width]), ..WorkSize::default() });
             let kernel = unsafe { function.get_or_init(|| compile(|| of_row.generate())).function::<RowFn>() };
             unsafe { kernel(arguments.as_ptr(), count, values.as_mut_ptr().cast(), &mut work) };

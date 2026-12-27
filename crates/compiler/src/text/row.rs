@@ -10,10 +10,10 @@
 use super::{
     ConstantText, NEW_TEXT_SLACK, Replace, Substring, Text, TextFunction, TextVars, TextWork, compare_texts, constants,
     find::{self, Needle, PartNumber, longest_replaced},
-    length, pad,
+    length, list::{self, ListRow}, pad,
     substring::{branch_if_not_ascii, part, walk},
 };
-use crate::{ColumnType, Type};
+use crate::{Bounds, ColumnType, Type};
 use backend::{Builder, Cond, Function, P, Val, Var, X};
 use std::{array::from_fn, mem::offset_of, ops::Range};
 
@@ -31,6 +31,19 @@ pub enum RowFunction {
     Split,
     /// The larger or the smaller one of two texts. Unlike for all others, null doesn't count.
     Extreme { largest: bool },
+    /// Of a list, or of values that become one. `of` is the type of its values.
+    List { of: Type, kind: ListRow },
+}
+
+/// What a null among the values means.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Nulls {
+    /// The result is null as well.
+    Result,
+    /// It doesn't count, so the result is only null if all values are.
+    Ignored,
+    /// It's a part of the result, which is never null.
+    Kept,
 }
 
 /// Takes the values of each row, how many rows there are, and where to write the results. It must be possible to read
@@ -46,6 +59,7 @@ impl RowFunction {
             RowFunction::Substring | RowFunction::Repeat => 1,
             RowFunction::Position | RowFunction::Split | RowFunction::Extreme { .. } => 2,
             RowFunction::Replace => 3,
+            RowFunction::List { of, kind } => kind.texts(of),
         }
     }
 
@@ -55,21 +69,38 @@ impl RowFunction {
             RowFunction::Substring => 2,
             RowFunction::Repeat | RowFunction::Split => 1,
             RowFunction::Position | RowFunction::Replace | RowFunction::Extreme { .. } => 0,
+            RowFunction::List { of, kind } => kind.numbers(of),
         }
     }
 
-    /// Whether null doesn't count. Then the kernel gets a number for each text at the end, which is 1 if there is one, and 0 if it's null.
-    pub fn ignores_nulls(self) -> bool {
-        matches!(self, RowFunction::Extreme { .. })
+    /// If a null doesn't make the result null, the kernel gets a number for each value at the end, which is 1 if there is one, and 0 if it's null.
+    pub fn nulls(self) -> Nulls {
+        match self {
+            RowFunction::Extreme { .. } => Nulls::Ignored,
+            RowFunction::List { kind: ListRow::Make(_), .. } => Nulls::Kept,
+            _ => Nulls::Result,
+        }
     }
 
     /// How many numbers with 64 bits a row has.
     pub fn width(self) -> usize {
-        2 * self.texts() + self.numbers() + if self.ignores_nulls() { self.texts() } else { 0 }
+        2 * self.texts() + self.numbers() + if self.nulls() == Nulls::Result { 0 } else { self.texts() + self.numbers() }
     }
 
     pub fn ty(self) -> Type {
-        if self == RowFunction::Position { Type::Int64 } else { Type::Text }
+        match self {
+            RowFunction::Position => Type::Int64,
+            RowFunction::List { of, kind } => kind.ty(of),
+            _ => Type::Text,
+        }
+    }
+
+    /// Without null.
+    pub fn bounds(self) -> Bounds {
+        match self {
+            RowFunction::Position | RowFunction::List { kind: ListRow::Position, .. } => Bounds::new(0, i32::MAX as i64),
+            _ => self.ty().limits(),
+        }
     }
 
     pub fn stored(self) -> ColumnType {
@@ -83,8 +114,14 @@ impl RowFunction {
         match self {
             RowFunction::Repeat => rows.map(|row| pad::repeated(len(row, 0), row[2] as i64)).sum::<usize>() + NEW_TEXT_SLACK,
             RowFunction::Replace => rows.map(|row| longest_replaced(len(row, 0), len(row, 1), len(row, 2))).sum::<usize>() + NEW_TEXT_SLACK,
+            RowFunction::List { of, kind } => kind.work_size(of, values, rows.len()),
             _ => 0,
         }
+    }
+
+    /// Whether a result could be longer than a string can be, given the values of all rows.
+    pub fn is_too_long(self, values: &[u64]) -> bool {
+        if let RowFunction::List { of, kind } = self { values.chunks_exact(self.width()).any(|row| kind.is_too_long(of, row)) } else { false }
     }
 
     /// The memory of the function itself that its code reads.
@@ -93,9 +130,12 @@ impl RowFunction {
     }
 
     /// A simple version, for tests and constants. Only for functions whose result is a number.
-    pub fn apply(self, texts: &[&[u8]]) -> i64 {
-        assert!(self == RowFunction::Position, "the result is a string");
-        find::simple_position(texts[1], texts[0]) as i64
+    pub fn apply(self, texts: &[&[u8]], numbers: &[i64]) -> i64 {
+        match self {
+            RowFunction::Position => find::simple_position(texts[1], texts[0]) as i64,
+            RowFunction::List { of, kind } => kind.with_constants(of, &texts[1..].iter().map(|text| Some(*text)).collect::<Vec<_>>(), numbers).expect("the others are constants").apply(texts[0]),
+            _ => unreachable!("the result is a string"),
+        }
     }
 
     /// The same for the others.
@@ -110,6 +150,10 @@ impl RowFunction {
             RowFunction::Replace => find::simple_replace(texts[0], texts[1], texts[2]),
             RowFunction::Split => find::simple_split(texts[1], texts[0], numbers[0]).to_vec(),
             RowFunction::Extreme { largest } => if (texts[0] > texts[1]) == largest { texts[0] } else { texts[1] }.to_vec(),
+            RowFunction::List { of, kind } => {
+                let function = kind.with_constants(of, &texts[1..].iter().map(|text| Some(*text)).collect::<Vec<_>>(), numbers);
+                function.expect("the others are constants").apply_text(texts[0])
+            }
             RowFunction::Position => unreachable!("the result is a number"),
         }
     }
@@ -123,11 +167,15 @@ impl RowFunction {
             RowFunction::Replace => TextFunction::Replace(Replace::new(texts[0]?, texts[1]?)),
             RowFunction::Split => TextFunction::Split { delimiter: ConstantText::new(texts[0]?), number: numbers[0] },
             RowFunction::Extreme { .. } => return None,
+            RowFunction::List { of, kind } => TextFunction::List(kind.with_constants(of, texts, numbers)?),
         })
     }
 
     /// See [`RowFn`].
     pub fn generate(self) -> Function {
+        if let RowFunction::List { of, kind: ListRow::Make(count) } = self {
+            return list::make_kernel(of, count);
+        }
         let mut builder = Builder::new();
         let f = &mut builder;
         let (values, left, out, work) = (f.parameter::<P>(), f.parameter::<X>(), f.parameter::<P>(), f.parameter::<P>());
@@ -145,13 +193,15 @@ impl RowFunction {
             let number = f.ldr_x(values, word * size_of::<u64>());
             f.variable(number)
         }).collect();
-        if self.ty() == Type::Text {
+        if self.stored() == ColumnType::Text {
             let [first, rest] = self.emit(f, &texts, &numbers, strings);
             f.stp_x(first, rest, out, 0);
         } else {
-            let needle = Needle::of(f, texts[1]);
-            let result = find::position(f, &needle, texts[0]);
-            f.str_x(result, out, 0);
+            let result = if let RowFunction::List { of, kind } = self { kind.emit(f, of, &texts, &numbers) } else {
+                let needle = Needle::of(f, texts[1]);
+                find::position(f, &needle, texts[0])
+            };
+            if self.stored() == ColumnType::Int32 { f.str_w(result, out, 0) } else { f.str_x(result, out, 0) }
         }
         for (pointer, by) in [(values, self.width() * size_of::<u64>()), (out, self.stored().width())] {
             let after = f.add_p_imm(pointer, by);
@@ -189,6 +239,7 @@ impl RowFunction {
                 let is_left = f.and_x(is_left, numbers[0]);
                 from_fn(|half| f.select_x(is_left, Cond::Ne, zero, left[half], right[half]))
             }
+            RowFunction::List { of, kind } => kind.emit_text(f, of, texts, numbers, strings),
             RowFunction::Position => unreachable!("the result is a number"),
         }
     }

@@ -607,7 +607,7 @@ fn duckdb_with_errors(script: &str) -> (String, String) {
     (String::from_utf8(output.stdout).unwrap(), String::from_utf8(output.stderr).unwrap())
 }
 
-fn sql_type(ty: Type) -> String {
+pub fn sql_type(ty: Type) -> String {
     match ty {
         Type::Boolean => "BOOLEAN".into(),
         Type::Int32 => "INTEGER".into(),
@@ -620,6 +620,7 @@ fn sql_type(ty: Type) -> String {
         Type::Float64 => "DOUBLE".into(),
         Type::Text => "VARCHAR".into(),
         Type::Json => "JSON".into(),
+        Type::List(of) => format!("{}[]", sql_type(*of)),
     }
 }
 

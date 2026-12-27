@@ -3,13 +3,13 @@
 //! All numbers are extended to 64 bits, with their sign unless they don't have one.
 
 use super::{
-    Failures, GroupState, NewText, Parameters, address, advance, calendar, column_pointers, concat::TextWriter, division, floats,
+    Failures, GroupState, NewText, Parameters, address, advance, calendar, column_pointers, concat::TextWriter, condition, division, floats,
     lanes::{Calculator, Known, Lanes},
     pack,
     texts::{self, NewTexts},
 };
 use crate::{
-    Arithmetic, Bounds, Check, ColumnType, Comparison, ConstantText, Exact, Field, FieldType, Input, Layout, Loop, Pipeline, Step, Text, TextPart, TextVars, Type, Value, compare_texts,
+    Arithmetic, Bounds, Check, ColumnType, ConstantText, Exact, Field, FieldType, Input, Layout, Loop, Pipeline, Step, Text, TextPart, TextVars, Type, Value, compare_texts,
     WindowState, compare_with, conversion_can_fail, hash, pieces::Pieces,
 };
 use backend::{BitRange, Builder, Cond, D, D2, Label, Mask, P, S4, Val, Var, X};
@@ -524,15 +524,7 @@ impl Generator<'_> {
             }
             Step::Compare { out, op, left, right } => {
                 let (left, right) = (get(left), get(right));
-                let cond = match op {
-                    Comparison::Eq => Cond::Eq,
-                    Comparison::Ne => Cond::Ne,
-                    Comparison::Lt => Cond::Lt,
-                    Comparison::Le => Cond::Le,
-                    Comparison::Gt => Cond::Gt,
-                    Comparison::Ge => Cond::Ge,
-                };
-                let number = f.compare_x(left.number, cond, right.number);
+                let number = f.compare_x(left.number, condition(*op), right.number);
                 (out, Scalar { number, present: both(f, left.present, right.present) })
             }
             Step::And { out, left, right } => (out, self.and_or(get(left), get(right), false)),

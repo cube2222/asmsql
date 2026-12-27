@@ -15,7 +15,7 @@
 
 use super::{
     Clauses,
-    expression::{self, Scope, aggregate_value, aggregates, alternatives, expression, is_aggregate, unnamed_arguments},
+    expression::{self, Aggregates, Scope, aggregates, alternatives, expression, is_aggregate, unnamed_arguments},
     level::Level,
     sort_key,
     subqueries::Context,
@@ -306,8 +306,7 @@ struct Call {
 }
 
 enum Of {
-    /// Most aggregates are a single one, but a median can be between two values.
-    Aggregates(Vec<Aggregate>, Frame),
+    Aggregates(Aggregates, Frame),
     /// Everything that isn't an aggregate.
     Function(WindowValue),
 }
@@ -400,7 +399,7 @@ fn add_groups(level: &Level, context: &Context, mut calls: Vec<Call>, keeps_orde
         let columns = level.join_groups(context, &partition, &all, keeps_order);
         for call in same {
             let columns = call.aggregates().iter().map(|aggregate| columns[all.iter().position(|other| other == aggregate).expect("it was added")].clone());
-            level.remember(&call.expr, &aggregate_value(call.aggregates(), columns));
+            level.remember(&call.expr, &call.value(columns));
         }
     }
 }
@@ -433,7 +432,7 @@ impl Sort {
         let mut functions: Vec<WindowFunction> = vec![];
         let of_calls: Vec<usize> = calls.iter().map(|call| {
             let value = match &call.of {
-                Of::Aggregates(aggregates, frame) => WindowValue::Aggregate(aggregates[0].clone(), frame.clone()),
+                Of::Aggregates(aggregates, frame) => WindowValue::Aggregate(aggregates.parts[0].clone(), frame.clone()),
                 Of::Function(value) => value.clone(),
             };
             let function = WindowFunction { partition: partition.len(), order: partition.len() + call.order.len(), value };
@@ -444,7 +443,7 @@ impl Sort {
         }).collect();
         let keys = partition.into_iter().map(|expr| SortKey { expr, descending: false, nulls_first: false }).chain(order).collect();
         let columns = level.sort_for(context, keys, functions);
-        calls.iter().zip(of_calls).for_each(|(call, number)| level.remember(&call.expr, &columns[number]));
+        calls.iter().zip(of_calls).for_each(|(call, number)| level.remember(&call.expr, &call.value(std::iter::once(columns[number].clone()))));
     }
 }
 
@@ -487,7 +486,7 @@ impl Call {
                 return unsupported(&expr);
             }
             let aggregates = aggregates(&ast::Expr::Function(plain.clone()), &plain, scope)?;
-            if frame != Frame::WHOLE && aggregates[0].needs_all_values() {
+            if frame != Frame::WHOLE && aggregates.parts[0].needs_all_values() {
                 return unsupported(format!("`{expr}`, because medians, `string_agg` and different values are only possible for whole partitions"));
             }
             Of::Aggregates(aggregates, frame)
@@ -503,7 +502,15 @@ impl Call {
     }
 
     fn aggregates(&self) -> &[Aggregate] {
-        if let Of::Aggregates(aggregates, _) = &self.of { aggregates } else { &[] }
+        if let Of::Aggregates(aggregates, _) = &self.of { &aggregates.parts } else { &[] }
+    }
+
+    /// Its value, given the columns of what it's calculated from.
+    fn value(&self, mut columns: impl Iterator<Item = Expr>) -> Expr {
+        match &self.of {
+            Of::Aggregates(aggregates, _) => aggregates.value(columns),
+            Of::Function(_) => columns.next().expect("there is one"),
+        }
     }
 
     /// Whether it's not enough to go through the rows once.

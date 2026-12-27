@@ -1,0 +1,279 @@
+//! Lists: making them, looking into them, comparing, sorting, grouping and joining, compared with DuckDB.
+
+use crate::common::*;
+use compiler::lists::{Item, List, list_of, same_float, write_list};
+use runtime::{Engine, MemoryColumn, MemoryTable, Type, Value};
+use std::fmt::Write;
+
+/// A list, or a value of one, as it's stored.
+#[derive(Clone)]
+enum Stored {
+    Number(i64),
+    Bytes(Vec<u8>),
+}
+
+impl Stored {
+    fn item(&self) -> Item<'_> {
+        match self {
+            Stored::Number(number) => Item::Number(*number),
+            Stored::Bytes(bytes) => Item::Bytes(bytes),
+        }
+    }
+}
+
+/// Mostly one of a few, so that many lists are the same, or start in the same way.
+fn value(ty: Type, random: &mut Random) -> Stored {
+    if let Type::List(of) = ty {
+        return Stored::Bytes(list(*of, 4, random));
+    }
+    match ty {
+        Type::Text => {
+            let texts = ["a", "b", "ab", "", "NULL", "it's", "a, b", "x y", " z", "[a]", "exactly 12 b", "a longer text with more than 12 bytes", "a longer text with more than 13 bytes", "ünï"];
+            Stored::Bytes(random.pick(&texts[..if random.below(2) == 0 { 3 } else { texts.len() }]).as_bytes().to_vec())
+        }
+        Type::Float64 => Stored::Number(same_float(random.pick(&[0.0f64, 1.5, -2.25, 100.0, f64::INFINITY, f64::NAN, 0.1]).to_bits() as i64, ty)),
+        _ if random.below(20) == 0 => Stored::Number(*random.pick(&[ty.stored().min(), ty.stored().max()])),
+        _ => Stored::Number(random.below(5) as i64 - 1),
+    }
+}
+
+fn list(of: Type, most: usize, random: &mut Random) -> Vec<u8> {
+    let nulls = *random.pick(&[0, 0, 0, 2, 9]);
+    let values: Vec<Option<Stored>> = (0..random.below(most)).map(|_| (random.below(10) >= nulls).then(|| value(of, random))).collect();
+    list_of(of, &values.iter().map(|value| value.as_ref().map(Stored::item)).collect::<Vec<_>>())
+}
+
+/// Several columns with lists, and some values to look for in them.
+struct Data {
+    rows: usize,
+    lists: Vec<(&'static str, Type, Vec<Option<Vec<u8>>>)>,
+    numbers: Vec<Option<i64>>,
+    places: Vec<Option<i64>>,
+    texts: Vec<Option<String>>,
+}
+
+impl Data {
+    fn new(rows: usize, random: &mut Random) -> Data {
+        let int = Type::Int32;
+        let columns = [("a", int, 4), ("a2", int, 3), ("b", Type::Int64, 5), ("d", Type::Float64, 4), ("s", Type::Text, 4), ("s2", Type::Text, 3), ("n", Type::list(int), 4), ("m", Type::list(Type::Text), 3), ("long", int, 300)];
+        let lists = columns.map(|(name, of, most)| (name, of, (0..rows).map(|_| (random.below(9) > 0).then(|| list(of, most, random))).collect())).into();
+        let mut some = |count: usize, less: i64| (0..rows).map(|_| (random.below(9) > 0).then(|| random.below(count) as i64 - less)).collect();
+        let (numbers, places) = (some(6, 1), some(9, 4));
+        let text = |random: &mut Random| if let Stored::Bytes(bytes) = value(Type::Text, random) { String::from_utf8(bytes).unwrap() } else { unreachable!() };
+        Data { rows, lists, numbers, places, texts: (0..rows).map(|_| (random.below(9) > 0).then(|| text(random))).collect() }
+    }
+
+    fn table(&self) -> MemoryTable {
+        let mut columns = vec![("id".to_string(), MemoryColumn::int32(&(0..self.rows as i32).collect::<Vec<_>>()))];
+        columns.extend(self.lists.iter().map(|(name, of, lists)| (name.to_string(), MemoryColumn::text_as(Type::list(*of), lists))));
+        columns.push(("x".into(), MemoryColumn::nullable(Type::Int32, &self.numbers)));
+        columns.push(("p".into(), MemoryColumn::nullable(Type::Int64, &self.places)));
+        columns.push(("y".into(), MemoryColumn::text(&self.texts)));
+        MemoryTable::new(columns)
+    }
+
+    /// A statement that makes the same table in DuckDB, which reads lists the way that we both print them.
+    fn setup(&self, directory: &Directory) -> String {
+        let path = directory.0.join("t.csv");
+        let mut csv = String::new();
+        for row in 0..self.rows {
+            write!(csv, "{row}").unwrap();
+            for (_, of, lists) in &self.lists {
+                match &lists[row] {
+                    None => csv.push_str(",N"),
+                    Some(list) => {
+                        let mut text = String::new();
+                        write_list(&mut text, List::new(*of, list)).unwrap();
+                        write!(csv, ",\"{}\"", text.replace('"', "\"\"")).unwrap();
+                    }
+                }
+            }
+            for number in [self.numbers[row], self.places[row]] {
+                write!(csv, ",{}", number.map_or("N".into(), |number| number.to_string())).unwrap();
+            }
+            writeln!(csv, ",{}", self.texts[row].as_ref().map_or("N".into(), |text| format!("\"{text}\""))).unwrap();
+        }
+        std::fs::write(&path, csv).unwrap();
+        let columns: String = self.lists.iter().map(|(name, ..)| format!("{name}: 'VARCHAR', ")).collect();
+        let casts: String = self.lists.iter().map(|(name, of, _)| format!("{name}::{}[] AS {name}, ", sql_type(*of))).collect();
+        let options = format!("auto_detect = false, delim = ',', quote = '\"', escape = '\"', header = false, nullstr = 'N', columns = {{id: 'INTEGER', {columns} x: 'INTEGER', p: 'BIGINT', y: 'VARCHAR'}}");
+        format!("CREATE TABLE t AS SELECT id, {casts} x, p, y FROM read_csv('{}', {options});\n", path.display())
+    }
+}
+
+/// Columns with lists that have the same type, or values of it. All of them can be null.
+struct Kind {
+    lists: &'static [&'static str],
+    values: &'static [&'static str],
+    has_order: bool,
+}
+
+const KINDS: [Kind; 6] = [
+    Kind { lists: &["a", "a2", "long", "ARRAY[x, p, 2]", "a[p:]", "ARRAY[x]", "n[1]"], values: &["x", "2", "a[1]", "NULL", "p + 1"], has_order: true },
+    Kind { lists: &["b", "b[2:p]", "ARRAY[p, id, 7]", "ARRAY[p]"], values: &["p", "x", "-1", "b[-1]"], has_order: true },
+    Kind { lists: &["d", "ARRAY[d[1], d[2]]", "d[p:p]"], values: &["d[1]", "1.5::DOUBLE", "d[p]"], has_order: true },
+    Kind { lists: &["s", "s2", "ARRAY[y, 'a']", "s[2:]", "m[1]", "ARRAY[upper(y), y || '-' || id, NULL]"], values: &["y", "'a'", "'a longer text with more than 12 bytes'", "s[2]", "NULL"], has_order: true },
+    Kind { lists: &["n", "ARRAY[a, a2]", "ARRAY[a]", "n[2:]"], values: &["a", "a2", "n[1]", "ARRAY[1]", "ARRAY[]"], has_order: false },
+    Kind { lists: &["m", "ARRAY[s, s2, NULL]", "m[p:3]"], values: &["s", "s2", "ARRAY['a']"], has_order: false },
+];
+
+fn queries(random: &mut Random) -> Vec<String> {
+    let mut queries = vec!["SELECT * FROM t".to_string(), "SELECT id, ARRAY[], ARRAY[NULL], ARRAY[1, NULL], [[1], []] FROM t WHERE id < 5".into()];
+    for kind in &KINDS {
+        for _ in 0..2 {
+            let l = *random.pick(kind.lists);
+            let r = *random.pick(kind.lists);
+            let v = *random.pick(kind.values);
+            let place = *random.pick(&["1", "2", "-1", "p", "x", "0", "40", "-7"]);
+            let op = *random.pick(&["=", "<>", "<", "<=", ">", ">="]);
+            let any = if kind.has_order { op } else { *random.pick(&["=", "<>"]) };
+            // For a list that's null, DuckDB returns false or true instead of null.
+            let known = |condition: String| format!("CASE WHEN {l} IS NOT NULL THEN {condition} END");
+            let of = |alias: &str, expr: &str| {
+                let mut words = String::new();
+                let is_part = |char: char| char.is_ascii_alphanumeric() || char == '_';
+                let mut rest = expr;
+                while let Some(first) = rest.chars().next() {
+                    let len = rest.find(|char| !is_part(char)).unwrap_or(rest.len()).max(first.len_utf8());
+                    let (word, after) = rest.split_at(len);
+                    let is_column = ["id", "a", "a2", "b", "d", "s", "s2", "n", "m", "long", "x", "p", "y"].contains(&word) && words.matches('\'').count() % 2 == 0;
+                    write!(words, "{}{word}", if is_column { alias } else { "" }).unwrap();
+                    rest = after;
+                }
+                words
+            };
+            queries.extend([
+                format!("SELECT id, {l}, {l} IS NULL, cardinality({l}), len({r}), array_length({r}) FROM t"),
+                format!("SELECT id, ({l})[{place}], ({r})[{place}], ({l})[{place}:], ({l})[:{place}], ({r})[2:{place}] FROM t"),
+                format!("SELECT id, {l} = {r}, {l} <> {r}, {l} < {r}, {l} >= {r} FROM t"),
+                format!("SELECT id FROM t WHERE {l} {op} {r}"),
+                format!("SELECT id, {}, {} FROM t", known(format!("{v} {any} ANY({l})")), known(format!("{v} {any} ALL({l})"))),
+                format!("SELECT id FROM t WHERE {v} {any} ANY({l}) AND {l} IS NOT NULL"),
+                format!("SELECT id, array_contains({l}, {v}), array_position({l}, {v}) FROM t"),
+                format!("SELECT id FROM t WHERE array_contains({l}, {v}) AND id % 3 > 0"),
+                format!("SELECT {l} AS k, count(*), min(id), max({r}) FROM t GROUP BY k"),
+                format!("SELECT {l} AS k, x, count(*), count(DISTINCT {r}) FROM t GROUP BY k, x"),
+                format!("SELECT DISTINCT {l}, {r} FROM t"),
+                format!("SELECT count({l}), count(DISTINCT {l}), min({l}), max({l}), min({r}) FILTER (WHERE id % 5 = 1) FROM t"),
+                format!("SELECT ({l})[1] AS k, count(*), max({r}) FROM t GROUP BY 1 HAVING count(*) > 2"),
+                format!("SELECT k[1], cardinality(k), c FROM (SELECT {l} AS k, count(*) AS c FROM t GROUP BY 1) g"),
+                format!("SELECT id, coalesce({l}, {r}), CASE WHEN x > 1 THEN {l} ELSE {r} END, greatest({l}, {r}), least({l}, {r}), nullif({l}, {r}) FROM t"),
+                format!("SELECT a.id, b.id FROM t a JOIN t b ON {} = {} WHERE a.id < 300 AND b.id < 300", of("a.", l), of("b.", r)),
+                format!("SELECT a.id, b.id, {}, {} FROM t a LEFT JOIN t b ON a.id = b.id * 2 AND {} <> {}", of("a.", l), of("b.", l), of("a.", l), of("b.", r)),
+                format!("SELECT a.id, b.id FROM t a JOIN t b ON {} < {} WHERE a.id < 60 AND b.id < 60", of("a.", l), of("b.", r)),
+                format!("SELECT id FROM t WHERE {l} IN (SELECT {r} FROM t WHERE id < 50)"),
+                format!("SELECT id FROM t WHERE {l} IN ({r}, {l}) AND x = 1"),
+                format!("SELECT id, (SELECT max({}) FROM t o WHERE o.x = t.x) FROM t", of("o.", l)),
+                format!("SELECT id, (SELECT {} FROM t o WHERE o.id = t.id + 3) FROM t", of("o.", l)),
+                format!("SELECT {l} FROM t WHERE id % 3 = 0 UNION SELECT {r} FROM t WHERE id % 3 = 1"),
+                format!("SELECT {l} FROM t EXCEPT SELECT {r} FROM t WHERE id % 3 = 1"),
+                format!("SELECT id, l[1], cardinality(l) FROM (SELECT id, {l} AS l FROM t UNION ALL SELECT -id, {r} FROM t) u"),
+                format!("WITH w AS MATERIALIZED (SELECT id, {l} AS l, {r} AS r FROM t WHERE id % 2 = 0) SELECT a.id, a.l, b.r, a.l[1] = b.r[1] FROM w a JOIN w b ON a.id = b.id + 2"),
+                format!("SELECT id, rank() OVER (ORDER BY {l}), max({r}) OVER (PARTITION BY {l}), lag({l}) OVER (ORDER BY id) FROM t"),
+                format!("SELECT id, min({l}) OVER (PARTITION BY x ORDER BY id ROWS 3 PRECEDING), first_value({r}) OVER (PARTITION BY {l} ORDER BY id) FROM t"),
+            ]);
+        }
+    }
+    queries
+}
+
+/// The same queries as in DuckDB, with all ways to filter and to group.
+#[test]
+fn random_lists() {
+    for (seed, rows) in [(1, 3000), (2, 200)] {
+        let mut random = Random(seed);
+        let directory = Directory::new(&format!("lists-{seed}"));
+        let data = Data::new(rows, &mut random);
+        let queries = queries(&mut random);
+        let expected = expected(&data.setup(&directory), &queries);
+        let engines = filtering_engines().into_iter().map(|engine| ("another way to filter", engine)).chain(grouping_engines());
+        for (kind, mut engine) in engines {
+            engine.add("t", data.table());
+            for (query, expected) in queries.iter().zip(&expected) {
+                check(&format!("{query}, with {kind}"), engine.query(query), expected);
+            }
+        }
+    }
+}
+
+/// Lists as the keys of a sort, in both directions and with nulls at both ends.
+#[test]
+fn sorted_by_lists() {
+    let mut random = Random(7);
+    let directory = Directory::new("sorted-lists");
+    let data = Data::new(2500, &mut random);
+    let mut queries = vec![];
+    for kind in &KINDS {
+        for _ in 0..6 {
+            let (l, r) = (*random.pick(kind.lists), *random.pick(kind.lists));
+            let mut end = || format!("{} {}", random.pick(&["", "DESC"]), random.pick(&["", "NULLS FIRST", "NULLS LAST"]));
+            let (first, second) = (end(), end());
+            queries.extend([
+                format!("SELECT id, {l} FROM t ORDER BY {l} {first}, id"),
+                format!("SELECT {l}, id, {r} FROM t ORDER BY x, {l} {first}, {r} {second}, id LIMIT 100"),
+                format!("SELECT id FROM t WHERE x > 0 ORDER BY {l} {first}, id DESC LIMIT 20 OFFSET 7"),
+                format!("SELECT {l} AS k, count(*) FROM t GROUP BY k ORDER BY k {first}"),
+                format!("SELECT DISTINCT {l} FROM t ORDER BY {l} {second} LIMIT 30"),
+            ]);
+        }
+    }
+    let expected = results(&data.setup(&directory), &queries);
+    for (kind, mut engine) in sorting_engines() {
+        engine.add("t", data.table());
+        for (query, expected) in queries.iter().zip(&expected) {
+            let ours = engine.query(query).unwrap_or_else(|error| panic!("{query}: {error}"));
+            assert!(cells(&ours) == *expected.as_ref().unwrap(), "{query}, with {kind}");
+        }
+    }
+}
+
+fn single(engine: &Engine, sql: &str) -> String {
+    match engine.query(&format!("SELECT {sql}")) {
+        Ok(result) => {
+            let row = result.rows.iter().next().unwrap();
+            row.map(|value| value.map_or("NULL".into(), |value: Value| value.to_string())).collect::<Vec<_>>().join("; ")
+        }
+        Err(error) => format!("error: {error}"),
+    }
+}
+
+/// What we do in another way than others, and what isn't possible.
+#[test]
+fn single_lists() {
+    let engine = engine();
+    for (sql, expected) in [
+        ("ARRAY[1, 2.5, NULL]", "[1.0, 2.5, NULL]"),
+        ("[[1, 2], [], NULL]", "[[1, 2], [], NULL]"),
+        ("[[], ['a']]", "[[], [a]]"),
+        ("ARRAY['a', 'b c', 'd,e', '', 'null', NULL]", "[a, b c, 'd,e', '', 'null', NULL]"),
+        // There's only one zero in a list, unlike in DuckDB.
+        ("ARRAY[-0.0::DOUBLE, 0.0::DOUBLE], ARRAY[-0.0::DOUBLE] = ARRAY[0.0::DOUBLE]", "[0.0, 0.0]; true"),
+        // As in PostgreSQL. In DuckDB, it's 0.
+        ("array_length(ARRAY[]::INTEGER[], 1), array_length(ARRAY[]::INTEGER[]), array_length([1, 2], 1)", "NULL; 0; 2"),
+        ("array_length([1, 2], 2)", "error: not supported: `array_length([1, 2], 2)`, because lists only have one dimension"),
+        // The same goes for a list that's null. In DuckDB, these are false and true.
+        ("1 = ANY(NULL::INTEGER[]), 1 <> ALL(NULL::INTEGER[])", "NULL; NULL"),
+        // From the end, as in DuckDB. In PostgreSQL, there's never anything before the first value.
+        ("ARRAY[1, 2, 3][-1], ARRAY[1, 2, 3][-3], ARRAY[1, 2, 3][-4], ARRAY[1, 2, 3][0], ARRAY[1, 2, 3][NULL]", "3; 1; NULL; NULL; NULL"),
+        ("ARRAY[1, 2, 3][2:], ARRAY[1, 2, 3][:-2], ARRAY[1, 2, 3][-9:9], ARRAY[1, 2, 3][3:2]", "[2, 3]; [1, 2]; [1, 2, 3]; []"),
+        ("[[1, 2], [3]][1][2], [['a']][1]", "2; [a]"),
+        // Numbers of other types are the same if their values are.
+        ("1.0 = ANY([1, 2]), 1.5 = ANY([1, 2]), 1.5 = ANY([1, NULL]), 1.5 <> ALL([1, 2]), 2 = ANY([1.0, 2.0])", "true; false; NULL; true; true"),
+        ("'2020-01-02' = ANY([DATE '2020-01-02']), [1, 2] = [1.0, 2.0], [1, 2] < [1.5::DOUBLE]", "true; true; true"),
+        ("[1, NULL]::VARCHAR[], ['1', '2']::BIGINT[], [NULL]::DATE[], [[], [1]]::VARCHAR[][]", "[1, NULL]; [1, 2]; [NULL]; [[], [1]]"),
+        ("['x']::INTEGER[]", "error: cannot convert \"x\" to INTEGER. `TRY_CAST` would give null instead"),
+        // Nothing that's for text works for lists.
+        ("upper([1])", "error: not supported: upper([1])"),
+        ("['a'] LIKE 'a'", "error: not supported: ['a'] LIKE 'a'"),
+        ("['a'] = 'a'", "error: not supported: comparing `['a']` with `'a'`"),
+        ("[1] = 1", "error: not supported: comparing INTEGER[] with INTEGER"),
+        ("[1] + 1", "error: not supported: calculating with INTEGER[] and INTEGER"),
+        ("sum([1])", "error: not supported: `sum([1])`, because it's of INTEGER[]"),
+        ("median([1])", "error: not supported: `median([1])`, because it's of INTEGER[]"),
+        ("('{\"x\": 1}'::JSON)['x'], 5[1]", "error: not supported: `5[1]`, because `5` is INTEGER and neither a list nor JSON"),
+        ("[1]['x']", "error: not supported: `[1]['x']`, because a place in a list has to be a whole number"),
+        ("['{\"x\": [1, 7]}'::JSON][1]['x'][1]", "7"),
+    ] {
+        assert_eq!(single(&engine, sql), expected, "{sql}");
+    }
+}

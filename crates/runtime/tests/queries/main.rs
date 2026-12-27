@@ -13,6 +13,7 @@ mod joins;
 mod json;
 mod json_values;
 mod lines;
+mod lists;
 mod memory;
 mod needed_rows;
 mod once;

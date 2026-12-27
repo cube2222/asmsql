@@ -5,6 +5,7 @@ mod expression;
 mod grouping;
 mod json;
 mod level;
+mod lists;
 mod outside;
 mod recursion;
 mod sets;
@@ -489,7 +490,7 @@ fn sort_key(expr: Expr, options: &ast::OrderByOptions) -> Result<SortKey> {
         Some(ast::OrderBySort::Desc) => true,
         Some(ast::OrderBySort::Using(_)) => return unsupported(format!("`ORDER BY ...{options}`")),
     };
-    Ok(SortKey { expr, descending, nulls_first: options.nulls_first.unwrap_or(false) })
+    Ok(SortKey { expr: lists::in_order(expr), descending, nulls_first: options.nulls_first.unwrap_or(false) })
 }
 
 fn output(item: &SelectItem, scope: &mut dyn Scope) -> Result<Columns> {

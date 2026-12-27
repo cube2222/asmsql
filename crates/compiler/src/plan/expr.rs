@@ -2,9 +2,9 @@
 
 use super::{Arithmetic, Bounds, Column, Comparison, Exact, Type, conversion_can_fail, float_order};
 use crate::{
-    ConstantText, End, FloatFunction, JsonFunction, RowFunction, TextFunction, TextRange,
+    ConstantText, End, FloatFunction, JsonFunction, Nulls, RowFunction, TextFunction, TextRange,
     calendar::{self, DateFunction},
-    json_values::{self, Found}, parse_text,
+    json_values::{self, Found}, lists::{Item, list_of}, parse_text,
     print::printed,
     text::unreadable,
 };
@@ -95,6 +95,11 @@ impl Expr {
         Expr { ty: Type::Text, kind: ExprKind::Text(ConstantText::new(text)) }
     }
 
+    /// A constant list of values with this type.
+    pub fn list(of: Type, items: &[Option<Item>]) -> Expr {
+        Expr { ty: Type::list(of), ..Expr::text(&list_of(of, items)) }
+    }
+
     /// See [`ExprKind::Place`].
     pub fn place() -> Expr {
         Expr { ty: Type::Int64, kind: ExprKind::Place }
@@ -171,7 +176,7 @@ impl Expr {
             ExprKind::OfText { function: TextFunction::Json(first), value } if first.ty() == Type::Json && let TextFunction::Json(function) = &function => {
                 Expr { ty, kind: ExprKind::OfText { function: TextFunction::Json(first.then(function)), value } }
             }
-            ExprKind::Text(text) if ty == Type::Text => Expr::text(&function.apply_text(text.bytes())),
+            ExprKind::Text(text) if ty.is_text() => Expr { ty, ..Expr::text(&function.apply_text(text.bytes())) },
             ExprKind::Text(text) => Expr::constant(function.apply(text.bytes()), ty),
             _ => Expr { ty, kind: ExprKind::OfText { function: function.clone(), value: Box::new(text) } },
         })
@@ -318,21 +323,24 @@ impl Expr {
     /// A function of several values, or a simpler one if only a single text isn't a constant.
     pub fn of_row(function: RowFunction, mut values: Vec<Expr>) -> Expr {
         let ty = function.ty();
-        if function.ignores_nulls() {
-            values.retain(|value| value.kind != ExprKind::Null);
-            match &values[..] {
-                [] => return Expr::null(ty),
-                [only] => return only.clone(),
-                _ => {}
+        match function.nulls() {
+            Nulls::Kept => return if let Some(items) = values.iter().map(constant_item).collect::<Option<Vec<_>>>() { Expr::list(values[0].ty, &items) } else { Expr { ty, kind: ExprKind::OfRow { function, values } } },
+            Nulls::Ignored => {
+                values.retain(|value| value.kind != ExprKind::Null);
+                match &values[..] {
+                    [] => return Expr::null(ty),
+                    [only] => return only.clone(),
+                    _ => {}
+                }
             }
-        } else if values.iter().any(|value| value.kind == ExprKind::Null) {
-            return Expr::null(ty);
+            Nulls::Result if values.iter().any(|value| value.kind == ExprKind::Null) => return Expr::null(ty),
+            Nulls::Result => {}
         }
         let (texts, numbers) = values.split_at(function.texts());
         let texts: Vec<Option<&[u8]>> = texts.iter().map(|value| if let ExprKind::Text(text) = &value.kind { Some(text.bytes()) } else { None }).collect();
         let numbers: Option<Vec<i64>> = numbers.iter().map(|value| if let ExprKind::Constant(number) = value.kind { Some(number) } else { None }).collect();
         if let (Some(texts), Some(numbers)) = (texts.iter().copied().collect::<Option<Vec<&[u8]>>>(), &numbers) {
-            return if ty == Type::Text { Expr::text(&function.apply_text(&texts, numbers)) } else { Expr::constant(function.apply(&texts), ty) };
+            return if ty.is_text() { Expr { ty, ..Expr::text(&function.apply_text(&texts, numbers)) } } else { Expr::constant(function.apply(&texts, numbers), ty) };
         }
         match numbers.and_then(|numbers| function.with_constants(&texts[1..], &numbers)) {
             Some(function) => Expr::of_text(function, values.swap_remove(0)),
@@ -524,9 +532,12 @@ impl Expr {
             ExprKind::FloatArithmetic { .. } | ExprKind::OfFloat { .. } | ExprKind::Convert(_) => Bounds { nullable, ..self.ty.limits() },
             ExprKind::OfText { function, .. } => Bounds { nullable, ..function.bounds() },
             ExprKind::OfRow { function, .. } => {
-                let nullable = if function.ignores_nulls() { bounds.iter().all(|b| b.nullable) } else { nullable };
-                let limits = if *function == RowFunction::Position { Bounds::new(0, i32::MAX as i64) } else { self.ty.limits() };
-                Bounds { nullable, ..limits }
+                let nullable = match function.nulls() {
+                    Nulls::Result => nullable,
+                    Nulls::Ignored => bounds.iter().all(|b| b.nullable),
+                    Nulls::Kept => false,
+                };
+                Bounds { nullable, ..function.bounds() }
             }
             ExprKind::Extreme { largest, .. } => extreme_bounds(*largest, self.ty, [bounds[0], bounds[1]]),
             ExprKind::Constant(value) => Bounds::constant(*value),
@@ -606,6 +617,11 @@ impl Expr {
             ExprKind::Null => Expr::constant(0, Type::Boolean),
             ExprKind::And(left, right) => left.as_filter().and(right.as_filter()),
             ExprKind::Or(left, right) => left.as_filter().or(right.as_filter()),
+            ExprKind::Case { condition, then, otherwise } if self.as_json().is_none() => {
+                let (then, otherwise) = (then.as_filter(), otherwise.as_filter());
+                let is_never = |value: &Expr| value.kind == ExprKind::Constant(0);
+                if is_never(&then) && is_never(&otherwise) && !condition.is_fallible() { otherwise } else { Expr::case((**condition).clone(), then, otherwise) }
+            }
             _ => self.clone(),
         }
     }
@@ -758,7 +774,8 @@ impl Expr {
         match &self.kind {
             ExprKind::Column(number) => BTreeSet::from([*number]),
             ExprKind::And(left, right) | ExprKind::Or(left, right) | ExprKind::Extreme { left, right, .. } => &left.strict_columns() & &right.strict_columns(),
-            ExprKind::OfRow { function, values } if function.ignores_nulls() => values.iter().map(Expr::strict_columns).reduce(|a, b| &a & &b).unwrap_or_default(),
+            ExprKind::OfRow { function, .. } if function.nulls() == Nulls::Kept => BTreeSet::new(),
+            ExprKind::OfRow { function, values } if function.nulls() == Nulls::Ignored => values.iter().map(Expr::strict_columns).reduce(|a, b| &a & &b).unwrap_or_default(),
             // Null is always null.
             ExprKind::Case { then: value, otherwise: null, .. } | ExprKind::Case { then: null, otherwise: value, .. } if null.kind == ExprKind::Null => value.strict_columns(),
             ExprKind::Case { then, otherwise, .. } => &then.strict_columns() & &otherwise.strict_columns(),
@@ -820,6 +837,16 @@ impl Expr {
 pub const LAST_PLACE: i64 = (1 << (PLACES_IN_MORSEL + 20)) - 1;
 /// How many bits the second one of these has.
 pub const PLACES_IN_MORSEL: u32 = 32;
+
+/// What a list has for a constant. `None` if it isn't one, and `Some(None)` for null.
+pub fn constant_item(value: &Expr) -> Option<Option<Item<'_>>> {
+    match &value.kind {
+        ExprKind::Null => Some(None),
+        ExprKind::Constant(number) => Some(Some(Item::Number(*number))),
+        ExprKind::Text(text) => Some(Some(Item::Bytes(text.bytes()))),
+        _ => None,
+    }
+}
 
 /// Compares text with a constant.
 fn against_text(op: Comparison, value: Expr, text: &[u8]) -> Expr {

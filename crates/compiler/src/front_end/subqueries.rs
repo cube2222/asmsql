@@ -346,7 +346,7 @@ impl Joining<'_, '_> {
                 // Without a match, it's null, whatever it's calculated from.
                 if value.is_null_without(&|column| own.contains(&column)) { value } else {
                     let ty = value.ty;
-                    types::case(level.presence(&tree), value, Expr::null(ty))
+                    Expr::case_if_needed(level.presence(&tree), value, Expr::null(ty))
                 }
             }
         })
@@ -433,7 +433,7 @@ fn only_row(asked: Asked, columns: Vec<Expr>, exists: Option<Expr>) -> Result<Ex
         }
     };
     Ok(match exists {
-        Some(exists) => types::case(exists, value, otherwise),
+        Some(exists) => Expr::case_if_needed(exists, value, otherwise),
         None => value,
     })
 }

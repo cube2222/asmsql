@@ -59,7 +59,7 @@ pub fn limited_sum(op: Arithmetic, value: Expr, offset: i64) -> Expr {
     let (is_beyond, last, most) = if op == Arithmetic::Add { (Comparison::Gt, i64::MAX, i64::MAX - offset) } else { (Comparison::Lt, i64::MIN, i64::MIN + offset) };
     let number = |number: i64| Expr::constant(number, Type::Int64);
     let is_too_far = Expr::compare(is_beyond, value.clone(), number(most));
-    case(is_too_far, number(last), calculation(op, value, number(offset), Type::Int64))
+    Expr::case_if_needed(is_too_far, number(last), calculation(op, value, number(offset), Type::Int64))
 }
 
 /// Calculates it right away if both sides are constants, unless that fails.
@@ -331,49 +331,6 @@ pub fn concat(parts: Vec<Expr>) -> Result<Expr> {
         Some(part) => unsupported(format!("{} as text", part.ty)),
         None => Ok(Expr::concat(parts)),
     }
-}
-
-/// Some values are [made](Expr::is_made) before anything knows where they are needed. So if a calculation in one can fail, this makes sure that it
-/// only does so where the condition is true. Elsewhere, the value is null.
-fn needed_where(expr: Expr, condition: &Expr) -> Expr {
-    if !expr.has_made() || !expr.is_fallible() {
-        return expr;
-    }
-    match expr.kind {
-        ExprKind::Concat(_) | ExprKind::OfRow { .. } => expr.map_parts(|part| null_unless(part.clone(), condition)),
-        ExprKind::EachValue { .. } => null_unless(expr, condition),
-        _ => expr.map_parts(|part| needed_where(part.clone(), condition)),
-    }
-}
-
-/// The same for something that it's made from, which can have other such values in it.
-fn null_unless(part: Expr, condition: &Expr) -> Expr {
-    match part.is_fallible() {
-        false => part,
-        // Without a list, there's nothing to calculate.
-        true if let ExprKind::EachValue { list, value } = &part.kind && value.is_fallible() => {
-            let list = Expr::case(condition.clone(), null_unless((**list).clone(), condition), Expr::null(list.ty));
-            Expr::each_value(list, (**value).clone())
-        }
-        true if part.has_made() => part.map_parts(|part| null_unless(part.clone(), condition)),
-        true => {
-            let null = Expr::null(part.ty);
-            Expr::case(condition.clone(), part, null)
-        }
-    }
-}
-
-/// Both values have the same type.
-pub fn case(condition: Expr, then: Expr, otherwise: Expr) -> Expr {
-    let is_not_true = condition.clone().negated().or(condition.clone().is_null());
-    let (then, otherwise) = (needed_where(then, &condition), needed_where(otherwise, &is_not_true));
-    Expr::case(condition, then, otherwise)
-}
-
-pub fn or(left: Expr, right: Expr) -> Expr {
-    let is_not_true = left.clone().negated().or(left.clone().is_null());
-    let right = needed_where(right, &is_not_true);
-    left.or(right)
 }
 
 // ---- Medians ----
@@ -867,6 +824,8 @@ fn unless(mut condition: Expr, error: &str, value: Expr) -> Result<Expr> {
     Ok(Expr { ty: value.ty, kind: ExprKind::Parsed { value: Box::new(value), error: Box::new(error) } })
 }
 
+const LONGEST: i64 = 1 << 40;
+
 /// `substring`. As in DuckDB, a negative start counts from the end.
 pub fn substring(text: Expr, start: Expr, len: Option<Expr>) -> Result<Expr> {
     if constant(&start) == Some(1) && len.is_none() {
@@ -877,6 +836,13 @@ pub fn substring(text: Expr, start: Expr, len: Option<Expr>) -> Result<Expr> {
         let len = len.flatten().map(|len| len as u64);
         return Ok(Expr::of_text(TextFunction::Substring(Substring::new(start, len)), text));
     }
+    // No text is as long as that, and nothing overflows with it.
+    let within = |number: Expr| match constant(&number) {
+        Some(number) => long(number.min(LONGEST)),
+        None if number.ty == Type::Int32 => number,
+        None => either(compare(Comparison::Gt, number.clone(), long(LONGEST)).expect("both are numbers"), long(LONGEST), number),
+    };
+    let (start, len) = (within(start), len.map(within));
     // What comes before the start isn't there, but counts.
     let from = either(is_negative(&start), calculation(Arithmetic::Add, characters(text.clone()), start.clone(), Type::Int64), calculation(Arithmetic::Subtract, start, long(1), Type::Int64));
     let Some(len) = len else { return Ok(Expr::of_row(RowFunction::Substring, vec![text, from, long(RowFunction::NO_END)])) };
@@ -1050,7 +1016,7 @@ pub fn alternatives(values: Vec<Option<Expr>>) -> Result<Vec<Expr>> {
 
 /// `coalesce`: the first one that isn't null. The others are only calculated if they are needed.
 pub fn first_present(values: Vec<Expr>) -> Expr {
-    let first = |rest: Expr, value: Expr| case(value.clone().is_null().negated(), value, rest);
+    let first = |rest: Expr, value: Expr| Expr::case_if_needed(value.clone().is_null().negated(), value, rest);
     values.into_iter().rev().reduce(first).unwrap_or(Expr::null(Type::Int32))
 }
 
@@ -1069,9 +1035,7 @@ pub fn and(left: Expr, right: Expr) -> Expr {
     match (range(&left), range(&right)) {
         (Some((a, value)), Some((b, other))) if value == other => Expr::of_text(TextFunction::Within(a.and(b)), value),
         _ => {
-            let is_not_false = left.clone().or(left.clone().is_null());
-            let right = needed_where(right, &is_not_false);
-            left.and(right)
+            left.and_if_needed(right)
         }
     }
 }

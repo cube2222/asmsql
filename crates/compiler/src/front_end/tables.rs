@@ -452,7 +452,7 @@ impl Join<'_> {
         let (has_left, has_right) = (inputs.presence(&left.tree), inputs.presence(&other_right.tree));
         first.can_be_missing(inputs);
         for (expr, other) in own_right.exprs_mut().zip(other_right.exprs_mut()) {
-            *expr = types::case(is_part(2), other.clone(), expr.clone());
+            *expr = Expr::case_if_needed(is_part(2), other.clone(), expr.clone());
         }
         let join = |tree: JoinTree, right: JoinTree, number: i64| JoinTree::Other { kind: JoinKind::Left, left: Box::new(tree), right: Box::new(right), on: Some(is_part(number)) };
         let tree = join(join(tree, first.tree, 1), second.tree, 2);
@@ -530,7 +530,7 @@ impl Join<'_> {
             let mut own = copies[0][number].clone();
             if let (Some(other), Some(presence)) = (copies.get(1), &presence) {
                 on.push(types::same_or_null(own.clone(), other[number].clone()));
-                own = types::case(presence.clone(), own, other[number].clone());
+                own = Expr::case_if_needed(presence.clone(), own, other[number].clone());
             }
             outer.link(types::same_or_null(column.clone(), own));
         }

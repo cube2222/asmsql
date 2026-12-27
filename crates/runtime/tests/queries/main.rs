@@ -17,6 +17,7 @@ mod lines;
 mod lists;
 mod memory;
 mod needed_rows;
+mod needed_values;
 mod once;
 mod orders;
 mod parquet;
@@ -45,7 +46,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 struct Overwriting;
 
 /// Larger memory usually goes back to the system, where nobody can read it anymore.
-const MOST: usize = 1 << 20;
+const MOST: usize = 64 << 10;
 
 unsafe impl GlobalAlloc for Overwriting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {

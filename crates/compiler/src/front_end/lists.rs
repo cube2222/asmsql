@@ -94,7 +94,7 @@ pub fn of_json(json: Expr, to: Type, or_null: bool) -> Result<Expr> {
     let find = |form: Form, json: Expr| Expr::json(JsonFunction { path: [].into(), form }, json);
     let is_array = JsonFunction { path: [].into(), form: Form::IsArray };
     let is_array = if or_null { Expr::json_or_null(is_array, json.clone()) } else { Expr::json(is_array, json.clone()) };
-    let values = types::case(is_array, find(Form::Values, json), Expr::null(Type::list(Type::Json)));
+    let values = Expr::case_if_needed(is_array, find(Form::Values, json), Expr::null(Type::list(Type::Json)));
     each_value(values, to, &|value| match to {
         // Without its quotes.
         Type::Text => Ok(find(Form::Text, value)),
@@ -294,7 +294,7 @@ pub fn any(value: &ast::Expr, op: Comparison, list: Expr, scope: &mut dyn Scope)
     if let Some(values) = values_made(&list).filter(|values| values.len() <= FEW_VALUES) {
         let mut found = values.iter().map(|other| types::compare(op, value.clone(), other.clone()));
         let first = found.next().expect("it isn't empty, or it would be a constant")?;
-        return found.try_fold(first, |all, found| Ok(types::or(all, found?)));
+        return found.try_fold(first, |all, found| Ok(all.or_if_needed(found?)));
     }
     let found = of_row(ListRow::Any(op), of, vec![list.clone(), value.clone()]);
     Ok(unless_empty(list, value, found.or(nobody_knows)))

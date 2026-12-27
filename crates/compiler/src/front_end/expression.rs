@@ -157,6 +157,17 @@ impl<'a> Scope<'a> for NoColumns<'a> {
 }
 
 pub fn expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
+    let value = any_expression(expr, scope)?;
+    // Only these get copies of their conditions.
+    let can_grow = matches!(value.kind, ExprKind::Case { .. } | ExprKind::And(..) | ExprKind::Or(..));
+    if can_grow { checked_size(value) } else { Ok(value) }
+}
+
+fn checked_size(value: Expr) -> Result<Expr> {
+    if value.is_too_large() { Err(Error::TooLarge) } else { Ok(value) }
+}
+
+fn any_expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
     if let Some(column) = json::column(expr, scope)? {
         return Ok(column);
     }
@@ -204,7 +215,7 @@ pub fn expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
                     Some(operand) => comparison(operand, Comparison::Eq, &case.condition, scope)?,
                     None => predicate(&case.condition, scope)?,
                 };
-                result = types::case(condition, value, result);
+                result = checked_size(Expr::case_if_needed(condition, value, result))?;
             }
             Ok(result)
         }
@@ -279,7 +290,7 @@ fn binary(expr: &ast::Expr, left: &ast::Expr, op: &BinaryOperator, right: &ast::
         BinaryOperator::BitwiseXor => return types::power(expression(left, scope)?, expression(right, scope)?),
         BinaryOperator::Divide => return types::quotient(expression(left, scope)?, expression(right, scope)?),
         BinaryOperator::And => return Ok(types::and(predicate(left, scope)?, predicate(right, scope)?)),
-        BinaryOperator::Or => return Ok(types::or(predicate(left, scope)?, predicate(right, scope)?)),
+        BinaryOperator::Or => return Ok(predicate(left, scope)?.or_if_needed(predicate(right, scope)?)),
         BinaryOperator::StringConcat => {
             let sides = [expression(left, scope)?, expression(right, scope)?];
             let is_list = sides.iter().any(|side| lists::values_of(side.ty).is_some());
@@ -430,7 +441,7 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
         }
         ("nullif", [value, other]) => {
             let (condition, value) = (comparison(value, Comparison::Eq, other, scope)?, expression(value, scope)?);
-            Ok(types::case(condition, Expr::null(value.ty), value))
+            Ok(Expr::case_if_needed(condition, Expr::null(value.ty), value))
         }
         ("regexp_matches" | "regexp_like", [text, others @ ..]) if let Some([pattern, options]) = strings(others) => {
             let is_plain = |char: char| !r"\.+*?()|[]{}^$".contains(char);
@@ -996,7 +1007,7 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Sc
 fn only_if(filter: Option<&Expr>, value: Expr) -> Expr {
     let ty = value.ty;
     match filter {
-        Some(filter) => types::case(filter.clone(), value, Expr::null(ty)),
+        Some(filter) => Expr::case_if_needed(filter.clone(), value, Expr::null(ty)),
         None => value,
     }
 }

@@ -252,6 +252,25 @@ fn joined_text() {
         ("SELECT 'n' || (n * 2) FROM t WHERE n < 5", "n2;n4;n8"),
         ("SELECT n FROM t WHERE n < 5 AND ('n' || (n * 2)) LIKE '%4'", "2"),
         ("SELECT 'n' || (n * 2) FROM t LIMIT 2", "n2;n4"),
+        // The same calculation twice, and one that nobody needs in the third row.
+        ("SELECT CASE WHEN n < 5 THEN 'n' || (n * 2) || (n * 2 + 1) || abs(n * -2) ELSE n || '' END FROM t", "n232;n454;9223372036854775807;n898"),
+        ("SELECT CASE WHEN n < 5 THEN 'n' || CAST(n + 1 AS INTEGER) || CAST(n * 1e0 AS INTEGER) || (DATE '2020-01-01' + n) ELSE '-' END FROM t", "n212020-01-02;n322020-01-03;-;n542020-01-05"),
+        // Neither can its text, or the length of a part of it. The `CASE` can also be around a subquery.
+        ("SELECT CASE WHEN n < 5 THEN u ELSE 'large' END FROM (SELECT n, 'n' || (n * 2) AS u FROM t) AS t", "n2;n4;large;n8"),
+        ("SELECT CASE WHEN n < 5 AND u <> 'n4' THEN 'x' || u END FROM (SELECT n, 'n' || (n * 2) AS u FROM t) AS t", "xn2;NULL;NULL;xn8"),
+        ("SELECT CASE WHEN n < 3 THEN 'x' || substring('abcdef', 2, 3 - n) || length('n' || n) * (n + 1) ELSE 'large' END FROM t", "xbc4;xb6;large;large"),
+        ("SELECT CASE WHEN n > 4 THEN 'large' ELSE 'x' || length('n' || n) * (n * 4611686018427387904 // 4611686018427387904) END FROM t WHERE n <> 2 AND n <> 4", "x2;large"),
+        // Null, so the other side doesn't matter.
+        ("SELECT CASE WHEN CASE WHEN n < 5 THEN n END > 9 AND n * 2 > n THEN 'never' ELSE 'n' || CASE WHEN n < 5 THEN n * 3 ELSE 0 END END FROM t", "n3;n6;n0;n12"),
+        // The same text, once where it's needed and once where it may not be.
+        ("SELECT 'a' || (s || (n * 2)) || concat(s || (n * 2), '!') FROM t WHERE n < 5", "aa2a2!;NULL;aß8ß8!"),
+        ("SELECT concat(s || (n * 2), '!') || (s || (n * 2)) FROM t WHERE n < 5", "a2!a2;NULL;ß8!ß8"),
+        ("SELECT concat(s || (n - 1), '!') || (s || (n - 1)) FROM t WHERE n < 5", "a0!a0;NULL;ß3!ß3"),
+        ("SELECT concat(array_to_string(CAST([n] AS INTEGER[]), ''), '!') || array_to_string(CAST([n] AS INTEGER[]), '') FROM t WHERE n < 5", "1!1;2!2;4!4"),
+        ("SELECT array_to_string(CAST([n] AS INTEGER[]), '') || concat(array_to_string(CAST([n] AS INTEGER[]), ''), '!') FROM t WHERE n < 5", "11!;22!;44!"),
+        // Of the next row, if there is one.
+        ("SELECT coalesce(lead('n' || (n * 2)) OVER (ORDER BY n), 'none') FROM t WHERE n < 5", "n4;n8;none"),
+        ("SELECT CASE WHEN n > 1 THEN lead('n' || (n * 2)) OVER (ORDER BY n) ELSE 'first' END FROM t WHERE n < 5", "first;n8;NULL"),
         // Groups as a table, which may need none of their columns.
         ("SELECT 'sum ' || count(*) || '/' || max(n) FROM t", "sum 4/9223372036854775807"),
         ("SELECT 'n' || (n % 2) AS k FROM t GROUP BY n % 2 HAVING ('h' || count(*)) = 'h2' ORDER BY k DESC", "n1;n0"),
@@ -261,7 +280,7 @@ fn joined_text() {
     ] {
         assert_eq!(list(sql).unwrap(), expected, "{sql}");
     }
-    for sql in ["SELECT 'n' || (n * 2) FROM t", "SELECT count(*) FROM t WHERE ('n' || (n * 2)) = 'n2'", "SELECT 'n' || (max(n) + 1) FROM t", "SELECT 'n' || (n * 2) FROM t ORDER BY n LIMIT 1"] {
+    for sql in ["SELECT 'n' || (n * 2) FROM t", "SELECT CASE WHEN n < 5 THEN 'n' || (n * 2) ELSE '' END, n * 2 FROM t", "SELECT n * 2, CASE WHEN n < 5 THEN 'n' || (n * 2) ELSE '' END FROM t", "SELECT count(*) FROM t WHERE ('n' || (n * 2)) = 'n2'", "SELECT 'n' || (max(n) + 1) FROM t", "SELECT 'n' || (n * 2) FROM t ORDER BY n LIMIT 1"] {
         assert!(matches!(list(sql), Err(Error::Compiler(compiler::Error::OutOfRange))), "{sql}");
     }
 }
@@ -350,6 +369,9 @@ fn functions_of_text() {
         ("SELECT a.i || left(b.s, a.i) FROM t AS a, t AS b WHERE strpos(b.s, a.d) > 3 AND a.i <> 5 ORDER BY 1", "2a,|2th|4  he|4the "),
         ("SELECT count(*) FROM t WHERE left('abc', i) = left('abd', i)", "2"),
         ("SELECT trim('  x ') || reverse('aé') || initcap('ab cd') || strpos('abc', 'c') || lpad('7', 3, '0') || repeat('ab', 2) || split_part('a-b', '-', 2) || replace('aaa', 'aa', 'b') || left('abc', 1) || greatest('a', 'b') FROM t LIMIT 1", "xéaAb Cd3007ababbbaab"),
+        // Everything up to the end. No text is as long, and the end mustn't be too large for a number either.
+        ("SELECT substring('abcdef', 2, 9223372036854775807) || substring('abcdef', i, 9223372036854775807) FROM t WHERE i = 4", "bcdefdef"),
+        ("SELECT substring('abcdef', 5, 9223372036854775807 - i) || substring('abcdef', 9223372036854775807 - i, 3) || substring('abcdef', -2 - i, 9223372036854775807) FROM t WHERE i = 1", "efdef"),
         // Rows that don't matter never fail.
         ("SELECT split_part(s, ',', n) FROM t WHERE n <> 0 ORDER BY i LIMIT 1", ""),
         ("SELECT CASE WHEN n >= 0 THEN substring(s, 1, n) ELSE 'negative' END FROM t", "aé|negative||  hel|negative|the quick brown fox, which jumps over th"),

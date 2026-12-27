@@ -399,6 +399,12 @@ impl Engine {
 
     /// Runs the pipelines of a query over all rows of the input. If these are from several tables, each of them has its own.
     fn run(&self, input: &impl Input, tables: &[(&Pipelines, Filtering)], memory: &QueryMemory, cancel: &Cancel) -> Result<Rows> {
+        let rows = self.run_kind(input, tables, memory, cancel)?;
+        // What's calculated after sorting isn't copied anymore.
+        Ok(rows.with_constants(tables.iter().flat_map(|(pipelines, _)| pipelines.constant_texts()).collect()))
+    }
+
+    fn run_kind(&self, input: &impl Input, tables: &[(&Pipelines, Filtering)], memory: &QueryMemory, cancel: &Cancel) -> Result<Rows> {
         let kind = &tables[0].0.kind;
         if kind.output().limit == Some(0) {
             return Ok(Rows::default());

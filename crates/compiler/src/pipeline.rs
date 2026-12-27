@@ -1275,6 +1275,83 @@ impl Step {
     }
 }
 
+// ---- All pipelines ----
+
+impl Pipelines {
+    /// The strings in the code that a value can have the address of. They can be others than those of the query, because expressions get simpler. A result has to
+    /// keep them.
+    pub fn constant_texts(&self) -> Vec<ConstantText> {
+        let steps = self.all().into_iter().flat_map(|pipeline| &pipeline.loops).flat_map(|l| &l.steps);
+        steps.filter_map(|step| if let Step::Text { text, .. } = step { Some(text.clone()) } else { None }).collect()
+    }
+
+    /// All that can make a value.
+    fn all(&self) -> Vec<&Pipeline> {
+        let of_kind = match &self.kind {
+            Kind::Rows(select) => [select.rows.both().to_vec(), select.output.all()].concat(),
+            Kind::Totals(totals) => {
+                let over_table = totals.aggregates.iter().chain(&totals.texts).flat_map(OverTable::both).collect();
+                let of_table = totals.table.iter().flat_map(|table| [table.scan.all(), table.then.both().to_vec()].concat()).collect();
+                [over_table, vec![&totals.rows], of_table, totals.output.all()].concat()
+            }
+            Kind::Groups(grouped) => {
+                let over_table = grouped.scan.iter().flat_map(Ways::named).flat_map(|(_, rows)| rows.both()).collect();
+                let sorted = grouped.sorted.iter().flat_map(|sorted| {
+                    let rows = match &sorted.rows {
+                        RowsToSort::OfTable(rows) => rows.both().to_vec(),
+                        RowsToSort::OfGroups { rows, .. } => vec![rows],
+                    };
+                    [rows, sorted.output.all(), sorted.table.all_ways()].concat()
+                });
+                let groupings = grouped.groupings.iter().flat_map(|grouping| {
+                    let next = grouping.next.iter().flat_map(|(_, next)| match next {
+                        Next::Rows(ways) => ways.named().map(|(_, pipeline)| pipeline).to_vec(),
+                        Next::Table(rows, table) => [vec![rows], table.all_ways()].concat(),
+                        Next::Count { .. } => vec![],
+                    });
+                    [&grouping.partition_groups, &grouping.merge].into_iter().chain(next).chain(&grouping.rows).chain(grouping.running.iter().map(|running| &running.add))
+                });
+                let of_table = grouped.table.iter().flat_map(|table| [table.scan.all(), table.then.both().to_vec()].concat()).collect();
+                [over_table, sorted.collect(), groupings.collect(), of_table, grouped.output.all()].concat()
+            }
+        };
+        [self.scan.all(), of_kind].concat()
+    }
+}
+
+impl Scan {
+    fn all(&self) -> Vec<&Pipeline> {
+        let made = self.columns.iter().filter_map(|column| column.made.as_ref()).flat_map(|made| {
+            let of_values = if let MadeOf::Values(of) = &made.how { [of.scan.all(), vec![&of.items.pipeline]].concat() } else { vec![] };
+            [vec![&made.pipeline], of_values].concat()
+        });
+        self.filters.iter().chain(made).collect()
+    }
+}
+
+impl OverTable {
+    fn both(&self) -> [&Pipeline; 2] {
+        [&self.all, &self.left]
+    }
+}
+
+impl GroupTable<Ways<OverTable>> {
+    fn all_ways(&self) -> Vec<&Pipeline> {
+        [self.scan.all(), self.then.named().into_iter().flat_map(|(_, rows)| rows.both()).collect()].concat()
+    }
+}
+
+impl Output {
+    fn all(&self) -> Vec<&Pipeline> {
+        let Some(Order { output, windows, .. }) = &self.order else { return vec![] };
+        let of_windows = windows.iter().flat_map(|windows| {
+            let slid = windows.slid.iter().flat_map(|slid| slid.frames.iter().chain([&slid.records]));
+            windows.records.iter().chain(&windows.lists).chain(windows.searched.iter().map(|searched| &searched.rows)).chain(slid)
+        });
+        [output].into_iter().chain(of_windows).collect()
+    }
+}
+
 // ---- Printing ----
 
 impl fmt::Display for Pipelines {

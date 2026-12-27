@@ -133,8 +133,8 @@ fn case_of_all_characters() {
     assert_eq!(column(&columns, "SELECT upper('straße ' || c || lower(' ÄÖ')) FROM t WHERE n = 228").unwrap(), ["STRAẞE Ä ÄÖ"]);
 }
 
-/// A result can have the address of a constant, also if generated code took it from another place that has the same one, such as a condition. See the
-/// allocator in `main.rs`.
+/// A result can have the address of a constant. After sorting, a part of it is calculated from the packed rows, by code that has constants of its own. See the
+/// allocator in `main.rs`, which overwrites them once they are gone.
 #[test]
 fn constants_outlive_their_query() {
     let numbers = MemoryColumn::int64(&(0..100).collect::<Vec<_>>());
@@ -147,6 +147,13 @@ fn constants_outlive_their_query() {
         (format!("SELECT {text}, n FROM t WHERE {same} = {same} ORDER BY 1, n"), 100),
         (format!("SELECT CASE WHEN {same} = {same} THEN {same} ELSE replace({text}, 'a', 'b') END, n FROM t WHERE {same} = {same} ORDER BY 1, n"), 100),
         (format!("SELECT {text} AS t FROM t WHERE {text} <> 'x' || n GROUP BY t, n HAVING {text} < 'b'"), 100),
+        // These are calculated after sorting. A `CASE` that only has one possible value gets simpler.
+        (format!("SELECT CASE WHEN {same} = {same} THEN {same} ELSE replace('b' || n, 'a text with an address', reverse('' || n)) END FROM t ORDER BY 1"), 100),
+        (format!("SELECT CASE WHEN n >= 0 THEN 'a text with ' || 'an address' ELSE 'b' || n END FROM t ORDER BY n DESC"), 100),
+        (format!("SELECT CASE WHEN n >= 0 THEN 'a text with an address' ELSE max('b' || n) OVER () END FROM t ORDER BY 1"), 100),
+        (format!("SELECT CASE WHEN count(*) > 0 THEN 'a text with an address' ELSE max('b' || n) END FROM t GROUP BY n ORDER BY n"), 100),
+        (format!("SELECT {text} FROM t UNION ALL SELECT 'a text with an address' FROM t WHERE n > 90 ORDER BY 1"), 109),
+        (format!("SELECT greatest('a text with an address', 'a t' || n) FROM t WHERE n > 90 ORDER BY 1"), 9),
         (format!("SELECT {text} AS t FROM t GROUP BY t ORDER BY {text}"), 2),
         (format!("SELECT max({text}) OVER (ORDER BY n) FROM t WHERE {text} <> 'x' || n"), 100),
         (format!("SELECT u.a FROM (SELECT n, {text} AS a FROM t) AS u JOIN t ON u.n = t.n AND u.a <> 'x' || t.n"), 100),

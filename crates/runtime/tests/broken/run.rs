@@ -57,28 +57,35 @@ pub fn child(job: &str) {
 
 static PANIC: Mutex<String> = Mutex::new(String::new());
 
+/// What's next to the buffers, and what's in new memory.
+const KINDS_OF_MEMORY: [(Side, u8); 2] = [(Side::After, 0xc9), (Side::Before, 0x9c)];
+
+/// How often to try again if they lead to different results.
+const TRIES: usize = 20;
+
+/// What each query returns, in any order, or `None` if it fails. Which error it is can depend on timing.
+type Results = Vec<(String, Option<Vec<Row>>)>;
+
 /// Runs all queries twice. If something is wrong, the process ends.
 fn check(name: &str, files: &[Vec<u8>], queries: &[String], is_mapped: bool, filtering: Filtering) {
     println!("{MARK}file {name}");
-    unsafe { libc::alarm(TIME_LIMIT) };
     let paths: Vec<PathBuf> = (0..files.len()).map(|i| PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{}-{i}.parquet", std::process::id()))).collect();
     if is_mapped {
         files.iter().zip(&paths).for_each(|(bytes, path)| std::fs::write(path, bytes).unwrap());
     }
     let files: Vec<Arc<Vec<u8>>> = files.iter().cloned().map(Arc::new).collect();
-    // From here on, panics are fine, and only go into the report.
-    set_hook(Box::new(|info| *PANIC.lock().unwrap() = info.to_string()));
-    let mut runs = [(Side::After, 0xc9), (Side::Before, 0x9c)].map(|(side, pattern)| {
+    let run_all = |(side, pattern): (Side, u8)| {
+        unsafe { libc::alarm(TIME_LIMIT) };
+        // Panics are fine here, and only go into the report.
+        set_hook(Box::new(|info| *PANIC.lock().unwrap() = info.to_string()));
         guard::protect(side, pattern);
         let run = if is_mapped { run_mapped(&paths, queries) } else { run(&files, queries, filtering) };
         guard::stop_protecting();
+        _ = take_hook();
+        unsafe { libc::alarm(0) };
         run
-    });
-    _ = take_hook();
-    if is_mapped {
-        paths.iter().for_each(|path| std::fs::remove_file(path).unwrap());
-    }
-    unsafe { libc::alarm(0) };
+    };
+    let runs = KINDS_OF_MEMORY.map(run_all);
     for (query, outcome) in &runs[0] {
         let text = match outcome {
             Outcome::Rows(rows) => format!("{} rows", rows.len()),
@@ -87,20 +94,39 @@ fn check(name: &str, files: &[Vec<u8>], queries: &[String], is_mapped: bool, fil
         };
         println!("{MARK}query {query} -- {}", text.replace('\n', " "));
     }
-    let problem = |problem: &str| {
+    let first = runs.map(results);
+    let problem = difference(&first, || KINDS_OF_MEMORY.map(run_all).map(results)).or_else(|| {
+        let secret = SECRET.to_string();
+        format!("{:?}", first[0]).contains(&secret).then(|| "something from another file".into())
+    });
+    if is_mapped {
+        paths.iter().for_each(|path| std::fs::remove_file(path).unwrap());
+    }
+    if let Some(problem) = problem {
         println!("{MARK}problem {problem}");
         std::process::exit(0);
-    };
-    // Which kind of error it is can depend on timing.
-    let results = runs.each_mut().map(|run| run.iter_mut().map(|(query, outcome)| (query.clone(), if let Outcome::Rows(rows) = outcome { rows.sort(); Some(rows.clone()) } else { None })).collect::<Vec<_>>());
-    if let Some(((query, first), (_, second))) = results[0].iter().zip(&results[1]).find(|(first, second)| first != second) {
-        let show = |rows: &Option<Vec<Row>>| rows.as_ref().map_or("an error".into(), |rows| format!("{:?}", rows.iter().take(3).collect::<Vec<_>>()).chars().take(300).collect::<String>());
-        problem(&format!("two different results of {query}: {} and {}", show(first), show(second)));
     }
-    let secret = SECRET.to_string();
-    if format!("{:?}", results[0]).contains(&secret) {
-        problem("something from another file");
+}
+
+fn results(run: Vec<(String, Outcome)>) -> Results {
+    let result = |outcome| if let Outcome::Rows(mut rows) = outcome { rows.sort(); Some(rows) } else { None };
+    run.into_iter().map(|(query, outcome)| (query, result(outcome))).collect()
+}
+
+/// Whether something else in memory leads to another result. That can also be a coincidence: which parts of a file are read at all can depend on
+/// how soon others are there, for example with `LIMIT`, and only some of them may be broken. But then, each kind of memory can also lead to the
+/// result of the other one, if everything runs again.
+fn difference(first: &[Results; 2], again: impl Fn() -> [Results; 2]) -> Option<String> {
+    let mut different: Vec<usize> = (0..first[0].len().min(first[1].len())).filter(|query| first[0][*query] != first[1][*query]).collect();
+    for _ in 0..TRIES {
+        if different.is_empty() {
+            return None;
+        }
+        let again = again();
+        different.retain(|query| (0..2).all(|kind| again[kind].get(*query) != Some(&first[1 - kind][*query])));
     }
+    let show = |(_, rows): &(String, Option<Vec<Row>>)| rows.as_ref().map_or("an error".into(), |rows| format!("{:?}", rows.iter().take(3).collect::<Vec<_>>()).chars().take(300).collect::<String>());
+    different.first().map(|query| format!("two different results of {}: {} and {}", first[0][*query].0, show(&first[0][*query]), show(&first[1][*query])))
 }
 
 /// Runs a function, and turns a panic into an outcome.
@@ -113,7 +139,7 @@ fn outcome<T>(run: impl FnOnce() -> Result<T, Error>) -> Result<T, Outcome> {
 }
 
 fn run(files: &[Arc<Vec<u8>>], queries: &[String], filtering: Filtering) -> Vec<(String, Outcome)> {
-    // With a single thread, the results don't depend on time.
+    // With a single thread, the results mostly don't depend on time.
     let mut engine = Engine::new(Options { threads: 1, query_memory: 512 << 20, enough_known: 0, filtering, ..Default::default() });
     let mut queries = queries.to_vec();
     for (file, name) in files.iter().zip(["t", "u"]) {

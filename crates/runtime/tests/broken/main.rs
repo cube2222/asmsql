@@ -3,7 +3,7 @@
 //!
 //! Each file is read in another process, which can crash. There, every larger buffer is next to memory that can't be accessed. All queries
 //! run twice, and before the second time, this memory moves to the other side of the buffers, and new memory is filled with something
-//! else. If the results differ, some of them came from outside of the file.
+//! else. If the results are always different then, some of them came from outside of the file.
 //!
 //! `scripts/test.sh` compiles this without debug assertions and checks for overflow, as they can hide the worst cases.
 //!

@@ -2,6 +2,13 @@
 
 What happened since 2026-12-25, also while Kuba was away. Newest first, and all times are in UTC. Entries without a date are from 2026-12-25. The [action plan](current_status.md#right-now-the-action-plan) says what comes next.
 
+## 2026-12-27, 23:27: endless recursions
+
+- **A recursion that never ends is only an error if the result really needs its rows.** If it's joined with a table without rows, or in a `CASE` that's never true, there's a result now, as in PostgreSQL. A few rare forms are left. ([Details](research/20261225-recursive-plan.md#all-rounds-as-a-queue))
+- **The agent for recursions is finished with that,** and 47,008 results of random queries were right. It goes on with the memory of the Parquet reader.
+- **The garbage in a result is explained:** after an `ORDER BY`, a `CASE` with a longer text can have the address of a constant that's already freed. The fix is being written.
+- **The test program overwrites memory now when it's freed,** so that such mistakes show up every time.
+
 ## 2026-12-27, 23:18: a crash in joins
 
 - **A query with two subqueries that return a column of the row around them** could crash, if the content of its tables is only known while it runs. The engine only stores the columns that the rest of the query needs, and here, it needed one more at the end. A hunt with random queries found it, and it's older than today.

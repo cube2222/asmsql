@@ -5,6 +5,7 @@ What happened since 2026-12-25, also while Kuba was away. Newest first, and all 
 ## 2026-12-27, 12:51: a memory limit for texts from functions
 
 - **`repeat('ab', n)` with huge numbers ended the whole process before.** Now, all text that functions make counts towards the memory limit of a query, also in recursions, and it ends with a clear error.
+- **Two things aren't good yet,** both in recursions without an end: one that doubles a text took 1.6 GB with a limit of 1,000 MB, and one whose column nobody reads takes 0.22 s for each MB of its limit, so about half an hour with the default. ([Numbers](research/20261225-recursive-plan.md#all-rounds-as-a-queue))
 - **Columns with nulls are as fast as before** the checks for bad files. They had been up to 16% slower.
 - **The tests with broken files got stricter:** 40 of 44 mistakes on purpose are noticed by them, and there are 84 known places now.
 - **All 595 tests pass,** and it's pushed.

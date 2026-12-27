@@ -79,6 +79,11 @@ rows: [ done │ next ones ]  ──→  filters, lookups, calculations
 - **At the start, rounds are planned one by one,** until they took as long as storing the other tables probably would. Otherwise, few rows over a large table would take up to 7 times as long. The price is up to 1.95 times the time of the better way, in the worst of 14 queries.
 - **Conditions from outside** about a column that every round passes on as it is are checked in the first part already.
 
+**Open: recursions without an end reach their memory limit too late.** Each of these ran once on 2026-12-27, on a Graviton5 with 4 cores, with `sqlasm --query-memory`:
+
+- **If nobody reads the column,** it takes very long. `WITH RECURSIVE r(s) AS (SELECT 'ab' UNION ALL SELECT s || s FROM r) SELECT count(*) FROM r` fails after 0.36 s with a limit of 1 MB, 1.01 s with 4, and 3.61 s with 16. That's 0.22 s for each MB, so it would be about half an hour with 7.8 GB, the default on this machine (calculated, not measured). `SELECT 1 UNION ALL SELECT n FROM r` takes as long. The process only used 19 MB in all of them, so what's counted isn't what's used. We don't know the reason yet.
+- **If the text is read,** as in `max(length(s))`, it fails after 0.6 s, but used 1.6 GB with a limit of 1,000 MB.
+
 Best of 9 runs in ms, alone on a Graviton5 with 4 cores:
 
 | | DuckDB | DataFusion | Ours | Speedup |

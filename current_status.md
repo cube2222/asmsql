@@ -34,7 +34,7 @@ This is for whoever continues this session, also after a compaction. Kuba leaves
 **How to work:**
 
 - **Merging:** make a merge commit of the newest state and the agent's commit (`jj new <newest> <commit> -m "Merge ..."`), resolve, compile, `jj new`, and then run all tests: `RUST_TEST_THREADS=3 MAIN=1 /home/ubuntu/sql-asm-compiler/local/heavy.sh scripts/test.sh`, in the background. With several agents at once, set `CARGO_INCREMENTAL=0`, or the disk fills up. With one or two, don't, because a small change then only takes [a sixth of the CPU time](research/20261225-codebase-review.md#splitting-the-compiler-crate). Look for what one side assumes and the other one changes, and try some queries by hand against DuckDB. Then write the notes and the [log](log.md), and move `main`.
-- **Several finished pieces can go into one test run,** because it takes 20 minutes. Tell the agents the new base.
+- **Several finished pieces go into one test run,** because it takes 20 minutes. (Kuba, 2026-12-27) The agents only run the tests that their change can affect, and not the whole suite. If something fails, find out which piece it was before anything is pushed. Tell the agents the new base.
 - **`main` can be pushed** now and then, after merges that pass all tests. It's a private repository that nobody relies on yet, so there's no need to worry too much. (Kuba)
 - **The main folder** should show the newest notes, because Kuba reads them there, and they're loaded from there after a compaction. So after each commit with notes, run `jj -R /home/ubuntu/sql-asm-compiler new <commit>`. No work happens in that folder.
 - **Write a short entry into [log.md](log.md)** after each bit that's finished, newest first. (Kuba)

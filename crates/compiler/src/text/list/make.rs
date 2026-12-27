@@ -8,7 +8,7 @@ use std::mem::offset_of;
 const WORD: usize = 8;
 
 /// The two numbers of a list that was written to `strings`, given how many bytes it has. If they are all that's needed of it, the next one takes its place.
-fn finish(f: &mut Builder, header: Val<X>, len: Val<X>, strings: Var<P>) -> [Val<X>; 2] {
+pub fn finish(f: &mut Builder, header: Val<X>, len: Val<X>, strings: Var<P>) -> [Val<X>; 2] {
     let (first, rest) = (f.add_x_lsl(len, header, 32), f.ldur_x(strings, START));
     let numbers = numbers_at(f, len, first, rest, strings.fixed());
     let (after, longest) = (f.add_p(strings, len), f.constant::<X>(SHORT_TEXT as u64));
@@ -17,7 +17,7 @@ fn finish(f: &mut Builder, header: Val<X>, len: Val<X>, strings: Var<P>) -> [Val
     numbers
 }
 
-fn header(f: &mut Builder, count: Val<X>, has_nulls: Val<X>) -> Val<X> {
+pub fn header(f: &mut Builder, count: Val<X>, has_nulls: Val<X>) -> Val<X> {
     f.add_x_lsl(count, has_nulls, HAS_NULLS.trailing_zeros() as usize)
 }
 
@@ -148,17 +148,7 @@ pub fn slice(f: &mut Builder, of: Type, text: TextVars, [from, to]: [Val<X>; 2],
     let next = f.place_here();
     let place = f.add_x(start, number);
     let bit_there = bit(f, bits.fixed(), place);
-    let in_byte = f.and_x_imm(number, Mask(BitRange { start: 0, len: 3 }));
-    let zero = f.constant::<X>(0);
-    let before = f.select_x(in_byte, Cond::Eq, zero, zero, byte.fixed());
-    let bit_there = f.lsl_x_by(bit_there, in_byte);
-    let all = f.orr_x(before, bit_there);
-    f.set(byte, all);
-    let at = f.lsr_x(number, 3);
-    let at = f.add_p(to, at);
-    f.strb(byte, at, 0);
-    let after = f.add_x_imm(number, 1);
-    f.set(number, after);
+    add_bit(f, to, byte, number, bit_there);
     f.branch_x(number, Cond::Below, count, next);
     f.place(known);
 
@@ -210,8 +200,23 @@ pub fn slice(f: &mut Builder, of: Type, text: TextVars, [from, to]: [Val<X>; 2],
     result.map(|number| f.get(number))
 }
 
+/// Adds a bit to those that say which values aren't null, given how many there are already, and the byte with the last ones.
+pub fn add_bit(f: &mut Builder, bits: Var<P>, byte: Var<X>, number: Var<X>, bit: Val<X>) {
+    let in_byte = f.and_x_imm(number, Mask(BitRange { start: 0, len: 3 }));
+    let zero = f.constant::<X>(0);
+    let before = f.select_x(in_byte, Cond::Eq, zero, zero, byte.fixed());
+    let bit = f.lsl_x_by(bit, in_byte);
+    let all = f.orr_x(before, bit);
+    f.set(byte, all);
+    let at = f.lsr_x(number, 3);
+    let at = f.add_p(bits, at);
+    f.strb(byte, at, 0);
+    let after = f.add_x_imm(number, 1);
+    f.set(number, after);
+}
+
 /// Copies a multiple of 4 bytes, and never writes any others. This starts new blocks.
-fn copy_exactly(f: &mut Builder, from: Val<P>, to: Val<P>, len: Val<X>) {
+pub fn copy_exactly(f: &mut Builder, from: Val<P>, to: Val<P>, len: Val<X>) {
     let (from, to, left) = (f.variable(from), f.variable(to), f.variable(len));
     let (few, done) = (f.label(), f.label());
     let next = f.place_here();

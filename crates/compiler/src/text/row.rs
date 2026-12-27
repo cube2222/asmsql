@@ -77,7 +77,7 @@ impl RowFunction {
     pub fn nulls(self) -> Nulls {
         match self {
             RowFunction::Extreme { .. } => Nulls::Ignored,
-            RowFunction::List { kind: ListRow::Make(_), .. } => Nulls::Kept,
+            RowFunction::List { kind: ListRow::Make(_) | ListRow::Item, .. } => Nulls::Kept,
             _ => Nulls::Result,
         }
     }
@@ -175,6 +175,9 @@ impl RowFunction {
     pub fn generate(self) -> Function {
         if let RowFunction::List { of, kind: ListRow::Make(count) } = self {
             return list::make_kernel(of, count);
+        }
+        if let RowFunction::List { of, kind: ListRow::Item } = self {
+            return list::item_kernel(of);
         }
         let mut builder = Builder::new();
         let f = &mut builder;

@@ -5,6 +5,7 @@ use crate::{
     Cancel, Engine, MemoryColumn, MemoryTable, Result, Rows, Table, Type,
     limit::{QueryMemory, Reservation},
     union::UnionTable,
+    unnest::UnnestTable,
 };
 use compiler::{Constants, Expr, ExprKind, Facts, FirstOfEach, FrontEnd, Joins, OptimizerOptions, Origin, Outcome, Part, Pipelines, Plan, Planner, Schema, Side, Source, Statement, Stored, Then, Wanted};
 use std::{collections::HashMap, sync::Arc};
@@ -84,6 +85,12 @@ impl<'a> Execution<'a> {
                 let tables: Vec<Arc<Table>> = sides.iter().map(|side| self.table(&side.origin, &side.facts)).collect();
                 engine.run_tables(&tables, &Pipelines::over_sides(plan, sides, hash_mask)?, memory, cancel)?
             }
+            Plan::Scan { origin: origin @ Origin::Unnested(_), facts } => {
+                let table = self.table(origin, facts);
+                let mut plan = plan.clone();
+                plan.tables_mut().into_iter().for_each(|(_, facts)| *facts = table.facts());
+                engine.run_table(&table, &Pipelines::new(&plan, hash_mask)?, memory, cancel)?
+            }
             Plan::Scan { origin, facts } => {
                 let table = self.table(origin, facts);
                 match engine.run_over_extremes(&table, plan, hash_mask, memory, cancel)? {
@@ -104,8 +111,8 @@ impl<'a> Execution<'a> {
         for (origin, facts) in plan.tables_mut() {
             names.push(self.name(origin));
             let table = self.table(origin, facts);
-            if let Table::Union(union) = &*table {
-                *facts = union.facts();
+            if let Table::Union(_) | Table::Unnest(_) = &*table {
+                *facts = table.facts();
             }
             tables.push(table);
         }
@@ -127,6 +134,7 @@ impl<'a> Execution<'a> {
             Origin::Table(number) => self.names.get(*number).cloned().unwrap_or_default(),
             Origin::Stored(part) => format!("part {part}"),
             Origin::Union { sides, .. } => sides.iter().map(|side| self.name(&side.origin)).collect::<Vec<_>>().join(" ∪ "),
+            Origin::Unnested(of) => format!("values of lists in {}", self.name(&of.side.origin)),
             _ => "constants".into(),
         }
     }
@@ -139,6 +147,13 @@ impl<'a> Execution<'a> {
             Origin::Union { sides, .. } => {
                 let sides: Vec<(Arc<Table>, Side)> = sides.iter().map(|side| (self.table(&side.origin, &side.facts), side.clone())).collect();
                 Arc::new(UnionTable::new(sides, facts).into())
+            }
+            Origin::Unnested(of) => {
+                let below = of.below();
+                let types = Facts::unknown(below.columns.iter().map(|column| column.ty));
+                let below = UnionTable::new(vec![(self.table(&below.origin, &below.facts), below)], &types);
+                let facts = of.facts(&below.facts());
+                Arc::new(UnnestTable::new(below, (**of).clone(), facts).into())
             }
             Origin::Query(_) | Origin::Joined | Origin::Recursion(_) | Origin::LastRound(_) => unreachable!("a part only reads what's there"),
         }
@@ -172,7 +187,7 @@ impl Table {
             Table::Memory(table) => Source { name, is_slow, is_repeatable: true, row: table.only_row() },
             Table::Parquet(table) => Source { name, is_slow, is_repeatable: table.is_repeatable(), row: None },
             Table::Lines(table) => Source { name, is_slow, is_repeatable: table.is_repeatable(), row: None },
-            Table::Union(_) => unreachable!("only queries have these"),
+            Table::Union(_) | Table::Unnest(_) => unreachable!("only queries have these"),
         }
     }
 }

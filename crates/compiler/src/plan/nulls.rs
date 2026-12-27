@@ -80,6 +80,7 @@ impl Expr {
                 let then = if condition.yes { of(then) } else { none };
                 then.or(if condition.no || condition.null { of(otherwise) } else { none })
             }
+            _ if self.keeps_nulls() => YES,
             _ if self.ignores_nulls() => {
                 let parts: Vec<Possible> = self.parts().into_iter().map(of).collect();
                 if parts.iter().all(|part| *part == NULL) { NULL } else { Possible { null: parts.iter().all(|part| part.null), ..ANY } }

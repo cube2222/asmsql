@@ -7,10 +7,7 @@ use crate::{
 };
 use sqlparser::ast::{self, Subscript};
 
-/// The type of the values if it's a list.
-pub fn values_of(ty: Type) -> Option<Type> {
-    if let Type::List(of) = ty { Some(*of) } else { None }
-}
+pub use crate::lists::values_of;
 
 fn of_list(kind: ListKind, list: Expr) -> Expr {
     let of = values_of(list.ty).expect("it's a list");
@@ -63,7 +60,7 @@ fn has_no_values(of: Type, list: &[u8]) -> bool {
 }
 
 /// A value of a constant list as a constant.
-fn constant_of(item: Option<Item>, ty: Type) -> Expr {
+pub fn constant_of(item: Option<Item>, ty: Type) -> Expr {
     match item {
         None => Expr::null(ty),
         Some(Item::Number(number)) => Expr::constant(number, ty),
@@ -241,6 +238,19 @@ pub fn position(list: Expr, value: &ast::Expr, scope: &mut dyn Scope) -> Result<
             Ok(if matches!(value.kind, ExprKind::Constant(_) | ExprKind::Text(_)) { place } else { Expr::case(value.is_null(), of_null(), place) })
         }
     }
+}
+
+// ---- `array_agg` ----
+
+/// What's collected for a value, which can be null. The text of all of them together is something for [`of_items`].
+pub fn as_collected(value: Expr) -> Expr {
+    let value = as_item(value);
+    of_row(ListRow::Item, value.ty, vec![value])
+}
+
+/// The list of what was collected.
+pub fn of_items(items: Expr, of: Type) -> Expr {
+    Expr::of_text(TextFunction::List(ListFunction { of, kind: ListKind::OfItems }), items)
 }
 
 // ---- Order ----

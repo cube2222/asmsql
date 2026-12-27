@@ -241,6 +241,11 @@ impl Planner<'_> {
                 let expr = &side.columns[column];
                 expr.is_fallible() || expr.column_numbers().into_iter().any(|column| self.origin_can_fail(&side.origin, column))
             }),
+            Origin::Unnested(of) => {
+                let rows = of.side.columns.len();
+                let expr = if column < rows { Some(&of.side.columns[column]) } else { of.lists.get(column - rows) };
+                expr.is_some_and(|expr| expr.is_fallible() || expr.column_numbers().into_iter().any(|column| self.origin_can_fail(&of.side.origin, column)))
+            }
             _ => false,
         }
     }
@@ -275,8 +280,9 @@ impl Planner<'_> {
             return None;
         }
         let (offset, enough) = query.plan.rows_that_stay(&|origin| self.is_growing(origin))?;
-        // Joins can have more rows than what they read.
-        let least = if let Plan::Join { .. } = query.plan.source() { 0 } else { offset.saturating_add(enough) };
+        // Joins and lists can have more rows than what they read.
+        let has_more = matches!(query.plan.source(), Plan::Join { .. } | Plan::Scan { origin: Origin::Unnested(_), .. });
+        let least = if has_more { 0 } else { offset.saturating_add(enough) };
         Some(Early { recursions, enough, least })
     }
 
@@ -321,6 +327,10 @@ impl Planner<'_> {
                     self.stop_here(origin, facts);
                 }
             }
+            Origin::Unnested(of) => {
+                let Side { origin, facts, .. } = &mut of.side;
+                self.stop_here(origin, facts);
+            }
             _ => {}
         }
     }
@@ -350,6 +360,7 @@ impl Origin {
     fn parts(&self) -> Vec<&Origin> {
         match self {
             Origin::Union { sides, .. } => sides.iter().flat_map(|side| side.origin.parts()).collect(),
+            Origin::Unnested(of) => of.side.origin.parts(),
             origin => vec![origin],
         }
     }

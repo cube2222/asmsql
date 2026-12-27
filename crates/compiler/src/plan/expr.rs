@@ -324,7 +324,9 @@ impl Expr {
     pub fn of_row(function: RowFunction, mut values: Vec<Expr>) -> Expr {
         let ty = function.ty();
         match function.nulls() {
-            Nulls::Kept => return if let Some(items) = values.iter().map(constant_item).collect::<Option<Vec<_>>>() { Expr::list(values[0].ty, &items) } else { Expr { ty, kind: ExprKind::OfRow { function, values } } },
+            // One that's collected for `array_agg` is never a constant.
+            Nulls::Kept if ty != Type::Text && let Some(items) = values.iter().map(constant_item).collect::<Option<Vec<_>>>() => return Expr::list(values[0].ty, &items),
+            Nulls::Kept => return Expr { ty, kind: ExprKind::OfRow { function, values } },
             Nulls::Ignored => {
                 values.retain(|value| value.kind != ExprKind::Null);
                 match &values[..] {
@@ -788,9 +790,14 @@ impl Expr {
     pub(super) fn ignores_nulls(&self) -> bool {
         match &self.kind {
             ExprKind::Extreme { .. } => true,
-            ExprKind::OfRow { function, .. } => function.ignores_nulls(),
+            ExprKind::OfRow { function, .. } => function.nulls() == Nulls::Ignored,
             _ => false,
         }
+    }
+
+    /// Whether it never is, because a null is a part of the value.
+    pub fn keeps_nulls(&self) -> bool {
+        matches!(&self.kind, ExprKind::OfRow { function, .. } if function.nulls() == Nulls::Kept)
     }
 
     /// Whether it's null exactly if one of its columns is.

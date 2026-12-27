@@ -13,12 +13,12 @@
 
 use super::{
     Body, Columns, Output, conjuncts, has_subquery,
-    expression::{Scope, is_aggregate, is_grouping, predicate},
+    expression::{NoColumns, Scope, is_aggregate, is_grouping, predicate},
     level::Level,
     outside::{self, is_name, names},
     recursion::{self, Named, NamedRows, Recursion, RoundOf},
     subqueries::{self, Around, EarlyFilter, Further, Outer},
-    types, unsupported, walk::walk_mut,
+    types, unnest::{self, Unnest}, unsupported, walk::walk_mut,
     values::Rows,
 };
 use crate::{Column, Comparison, Constants, Error, Expr, Facts, JoinInput, JoinKind, JoinTree, Origin, Plan, Result, Schema, Type, plan::{Copied, Kept, Numbering, conditions_of}};
@@ -77,6 +77,7 @@ enum SourceKind<'a> {
     /// Within a recursion.
     LastRound(RoundOf<'a>),
     Rows(Rows<'a>),
+    Unnest(Unnest<'a>),
     Joined(Box<Joined<'a>>),
 }
 
@@ -179,10 +180,16 @@ impl<'a> Joined<'a> {
         }
         for join in &self.joins {
             let left = before.iter().cloned().chain([all.clone()]).reduce(Tables::with).expect("there's at least one");
+            if join.keeps_rows() && let Some(Lateral { left, right, .. }) = join.table.unnested(&left, true, inputs, around)? {
+                before = None;
+                all = left.with(right);
+                continue;
+            }
             // The rows of an inner join have to pass its own condition as well.
             let filters = if let (None, JoinConstraint::On(on)) = (&join.kind, join.condition) { conjuncts(on) } else { vec![] };
             all = match join.table.lateral(&left, &filters, inputs, around, is_inner)? {
                 Some(_) if join.is_swapped || join.kind == Some(JoinKind::Full) => return unsupported("`RIGHT JOIN` or `FULL JOIN` with a subquery that uses the tables before it"),
+                Some(_) if join.kind.is_some() && matches!(join.table.of, SourceKind::Unnest(_)) => return unsupported("outer joins with `unnest` of the tables before it, unless the condition is `true`"),
                 Some(Lateral { left, right, on }) => {
                     before = None;
                     join.resolve(&mut before, left, right, on, inputs, around)?
@@ -222,6 +229,11 @@ impl<'a> Join<'a> {
             return unsupported(join);
         }
         Ok(Join { kind, is_swapped, table: Source::new(&join.relation, named)?, condition })
+    }
+
+    /// Whether all rows of the left side stay, and all pairs are matches.
+    fn keeps_rows(&self) -> bool {
+        self.kind == Some(JoinKind::Left) && !self.is_swapped && matches!(self.condition, JoinConstraint::On(on) if on.to_string() == "true")
     }
 
     /// `links` is a condition that comes in addition to the join's own.
@@ -546,6 +558,10 @@ impl<'a> Source<'a> {
             // It can use the tables before it in any case.
             TableFactor::Derived { lateral, subquery, alias, .. } => (format!("{}({subquery})", if *lateral { "LATERAL " } else { "" }), alias),
             TableFactor::NestedJoin { table_with_joins, alias } => (format!("({table_with_joins})"), alias),
+            TableFactor::UNNEST { alias, array_exprs, with_ordinality, .. } => {
+                let lists: Vec<String> = array_exprs.iter().map(|list| list.to_string()).collect();
+                (format!("UNNEST({}){}", lists.join(", "), if *with_ordinality { " WITH ORDINALITY" } else { "" }), alias)
+            }
             _ => return unsupported(table),
         };
         // There can be many other parts, which would be in the text.
@@ -580,6 +596,7 @@ impl<'a> Source<'a> {
                     None => (SourceKind::Table(&own.value), TableName::Table(own.value.clone())),
                 }
             }
+            TableFactor::UNNEST { array_exprs, with_ordinality, .. } => (SourceKind::Unnest(Unnest { lists: array_exprs, has_place: *with_ordinality }), TableName::Alias("unnest".into())),
             _ => unreachable!("the others aren't supported"),
         };
         let name = alias.as_ref().map_or(name, |alias| TableName::Alias(alias.name.value.clone()));
@@ -589,7 +606,8 @@ impl<'a> Source<'a> {
     /// See [`Body::last_rounds`].
     fn last_rounds(&self) -> Vec<RoundOf<'a>> {
         match &self.of {
-            SourceKind::Table(_) | SourceKind::Rows(_) => vec![],
+            // Lists can only use tables that are somewhere else.
+            SourceKind::Table(_) | SourceKind::Rows(_) | SourceKind::Unnest(_) => vec![],
             SourceKind::Subquery { body, .. } => body.last_rounds(),
             SourceKind::LastRound(round) => vec![*round],
             SourceKind::Joined(joined) => joined.last_rounds().collect(),
@@ -628,6 +646,17 @@ impl<'a> Source<'a> {
             })?,
             SourceKind::LastRound(round) => recursion::last_round(*round, context, inputs, outer)?,
             SourceKind::Rows(rows) => rows.resolve(inputs, around)?,
+            SourceKind::Unnest(unnest) => {
+                let lists = unnest.lists(&mut NoColumns(around))?;
+                let (types, names) = (unnest.types(&lists), self.names_of(unnest));
+                if context.is_looking() {
+                    // Only the types matter then.
+                    let (columns, tree) = inputs.add_table(Origin::Joined, Schema::unknown(names.into_iter().zip(types)));
+                    return self.named(columns, tree);
+                }
+                let (columns, tree) = unnest.resolve(lists, names.clone(), inputs, context)?;
+                (columns_with(names, columns), tree)
+            }
             SourceKind::Joined(joined) => {
                 // An outer join around the brackets can add rows without these tables.
                 let tables = joined.resolve(None, inputs, Around { filters: &[], ..around }, is_inner)?;
@@ -644,6 +673,9 @@ impl<'a> Source<'a> {
     /// A subquery can use the tables before it, which are these. Then it's joined with them right here. Otherwise, nothing happens.
     /// `filters` are conditions that rows have to pass, in addition to those of the whole query.
     fn lateral(&self, left: &Tables, filters: &[&ast::Expr], inputs: &mut Inputs, around: Around, is_inner: bool) -> Result<Option<Lateral>> {
+        if let SourceKind::Unnest(_) = self.of {
+            return self.unnested(left, false, inputs, around);
+        }
         let SourceKind::Subquery { query, body, is_named: false } = &self.of else { return Ok(None) };
         let context = around.context;
         around.outer.inspect(|outer| outer.nest(true));
@@ -666,6 +698,32 @@ impl<'a> Source<'a> {
         Ok(Some(Lateral { left: Tables { tree: left_tree, ..left.clone() }, right: self.named(columns, tree)?, on }))
     }
 
+    /// The same for `unnest`, which replaces the rows of these tables.
+    fn unnested(&self, left: &Tables, keeps_rows: bool, inputs: &mut Inputs, around: Around) -> Result<Option<Lateral>> {
+        let (SourceKind::Unnest(unnest), context) = (&self.of, around.context) else { return Ok(None) };
+        let lists = unnest.lists(&mut left.scope(around))?;
+        if !lists.iter().any(unnest::depends_on_rows) && !keeps_rows {
+            return Ok(None);
+        }
+        let names = self.names_of(unnest);
+        if context.is_looking() {
+            let (columns, _) = inputs.add_table(Origin::Joined, Schema::unknown(names.into_iter().zip(unnest.types(&lists))));
+            return Ok(Some(Lateral { left: left.clone(), right: self.named(columns, JoinTree::default())?, on: None }));
+        }
+        if left.tree.tables().len() < inputs.count_tables() {
+            return unsupported("`unnest` of the tables before it within brackets in `FROM`");
+        }
+        let level = Level::new(std::mem::take(inputs), left.tree.clone());
+        let columns = level.unnest(context, &lists, keeps_rows, unnest.has_place);
+        let (own, tree) = level.into_parts();
+        *inputs = own;
+        Ok(Some(Lateral { left: Tables { tree, ..left.clone() }, right: self.named(columns_with(names, columns), JoinTree::default())?, on: None }))
+    }
+
+    fn names_of(&self, unnest: &Unnest) -> Vec<String> {
+        unnest.names(if let (TableName::Alias(name), true) = (&self.name, self.columns.is_empty()) { Some(name) } else { None })
+    }
+
     /// Gives the columns their names in the query.
     fn named(&self, mut columns: Columns, tree: JoinTree) -> Result<Tables> {
         if let (Some(name), Some(column)) = (self.columns.first(), columns.unsupported.first()) {
@@ -677,6 +735,10 @@ impl<'a> Source<'a> {
         columns.supported.iter_mut().zip(&self.columns).for_each(|(column, name)| column.name = name.clone());
         Ok(Tables { tables: vec![Table { name: self.name.clone(), columns, merged: BTreeSet::new(), shown: BTreeMap::new() }], tree })
     }
+}
+
+fn columns_with(names: Vec<String>, columns: Vec<Expr>) -> Columns {
+    Columns { supported: names.into_iter().zip(columns).map(|(name, expr)| Output { expr, name }).collect(), unsupported: vec![] }
 }
 
 /// The names in `AS t (a, b)`.

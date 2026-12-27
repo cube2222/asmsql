@@ -2,23 +2,32 @@
 
 mod kernels;
 
+use backend::{Kernel, Pool};
 use compiler::{
     Comparison, ListFunction, RowFunction, TextFunction, Type, float_order,
-    lists::{ConstantItem, Item, List, ListKind, ListRow, list_of, same_float, write_list},
+    lists::{ConstantItem, Item, List, ListKind, ListRow, item, list_of, same_float, write_list},
+    unnest::{UNNEST_SLACK, UnnestFn, UnnestState, unnest},
 };
-use kernels::{Random, Row, Views, applied, check, check_rows};
+use kernels::{Random, Row, Views, applied, check, check_rows, range, text};
 use std::cmp::Ordering;
 
 const COMPARISONS: [Comparison; 6] = [Comparison::Eq, Comparison::Ne, Comparison::Lt, Comparison::Le, Comparison::Gt, Comparison::Ge];
 
 /// A value of a list, as an [`Item`] with its own memory.
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 enum Value {
     Number(i64),
     Bytes(Vec<u8>),
 }
 
 impl Value {
+    fn new(item: Item) -> Value {
+        match item {
+            Item::Number(number) => Value::Number(number),
+            Item::Bytes(bytes) => Value::Bytes(bytes.to_vec()),
+        }
+    }
+
     fn item(&self) -> Item<'_> {
         match self {
             Value::Number(number) => Item::Number(*number),
@@ -188,6 +197,101 @@ fn new_lists() {
             check_rows(RowFunction::List { of, kind: ListRow::Make(count) }, &rows, round % 10 == 0, &mut random, &expected);
         }
     }
+}
+
+/// `array_agg` makes an item of each value, and a list of all of them in the end.
+#[test]
+fn lists_of_collected_values() {
+    let mut random = Random(6);
+    for round in 0..100 {
+        for of in types() {
+            let nulls = [0, 1, 5, 10][random.below(4)];
+            let rows: Vec<Row> = (0..random.below(20)).map(|_| {
+                let (texts, numbers) = match value(of, &mut random) {
+                    Value::Bytes(bytes) => (vec![bytes], vec![]),
+                    Value::Number(number) => (vec![], vec![number]),
+                };
+                Row { texts, numbers, present: vec![random.below(10) >= nulls] }
+            }).collect();
+            let expected = |row: &Row| {
+                let value = row.texts.first().map_or_else(|| Item::Number(row.numbers[0]), |text| Item::Bytes(text));
+                Some(item(of, row.present[0].then_some(value)))
+            };
+            check_rows(RowFunction::List { of, kind: ListRow::Item }, &rows, round % 10 == 0, &mut random, &expected);
+
+            let all: Vec<Vec<Option<Value>>> = (0..20).map(|_| {
+                let most = [1, 3, 10, 70][random.below(4)];
+                values(of, most, &mut random)
+            }).collect();
+            let items: Vec<Vec<u8>> = all.iter().map(|values| values.iter().flat_map(|value| item(of, value.as_ref().map(Value::item))).collect()).collect();
+            let function = ListFunction { of, kind: ListKind::OfItems };
+            for (values, items) in all.iter().zip(&items) {
+                assert_eq!(function.apply_text(items), list_of(of, &values.iter().map(|value| value.as_ref().map(Value::item)).collect::<Vec<_>>()));
+            }
+            check(&TextFunction::List(function), &items, &Views::new(&items, &mut random), round % 10 == 0, |_| true);
+        }
+    }
+}
+
+/// The values of all lists as rows, with room for any number at once.
+#[test]
+fn values_as_rows() {
+    let mut random = Random(7);
+    for round in 0..60 {
+        for of in types() {
+            let lists = lists(of, 12, &mut random);
+            let views = Views::new(&lists, &mut random);
+            let counts: Vec<u32> = lists.iter().map(|list| (List::new(of, list).len() + random.below(3) * random.below(20)) as u32).collect();
+            for (padded, interpreted) in [(false, false), (true, false), (round % 2 == 0, true)] {
+                let most = 1 + random.below(80);
+                let code = unnest(of, padded);
+                let kernel = Kernel::new(&code.allocate(Pool::ALL));
+                let width = of.stored().width();
+                let (mut parents, mut values, mut present) = (vec![0u32; most + UNNEST_SLACK / 4], vec![0u8; most * width + UNNEST_SLACK], vec![0u8; most + UNNEST_SLACK]);
+                let mut state = [UnnestState {
+                    lists: views.all().as_ptr(), rows: lists.len(), counts: counts.as_ptr(), row: 0, done: 0, most,
+                    parents: parents.as_mut_ptr(), values: values.as_mut_ptr(), present: present.as_mut_ptr(), has_nulls: 0,
+                }];
+                let place = state.as_ptr_range();
+                let ranges = [views.ranges(), vec![range(&values), range(&present), bytes_of(&parents), bytes_of(&counts), place.start as usize..place.end as usize, compiler::unnest::memory()]].concat();
+                let mut found: Vec<(u32, Option<Value>)> = vec![];
+                loop {
+                    let count = unsafe { if interpreted { code.interpret(&[state.as_mut_ptr() as u64], &ranges) as usize } else { kernel.function::<UnnestFn>()(state.as_mut_ptr()) } };
+                    assert!(count <= most);
+                    for i in 0..count {
+                        let bytes = &values[i * width..][..width];
+                        let value = match width {
+                            4 => Value::Number(i32::from_le_bytes(bytes.try_into().unwrap()) as i64),
+                            8 => Value::Number(i64::from_le_bytes(bytes.try_into().unwrap())),
+                            _ => {
+                                let text = text(bytes);
+                                Value::Bytes(unsafe { text.bytes() }.to_vec())
+                            }
+                        };
+                        assert!(present[i] == 1 || state[0].has_nulls != 0);
+                        assert!(present[i] == 1 || matches!(&value, Value::Number(0)) || matches!(&value, Value::Bytes(bytes) if bytes.is_empty()));
+                        found.push((parents[i], (present[i] == 1).then_some(value)));
+                    }
+                    if count < most {
+                        break;
+                    }
+                }
+                let expected = lists.iter().zip(&counts).enumerate().flat_map(|(row, (list, count))| {
+                    let mut values: Vec<Option<Value>> = List::new(of, list).iter().map(|item| item.map(Value::new)).collect();
+                    if padded {
+                        values.resize(*count as usize, None);
+                    }
+                    values.into_iter().map(move |value| (row as u32, value))
+                });
+                assert_eq!(found, expected.collect::<Vec<_>>(), "{of}, padded: {padded}, interpreted: {interpreted}");
+            }
+        }
+    }
+}
+
+fn bytes_of(numbers: &[u32]) -> std::ops::Range<usize> {
+    let range = numbers.as_ptr_range();
+    range.start as usize..range.end as usize
 }
 
 /// What the order should be, without any keys. Null is larger than everything else.

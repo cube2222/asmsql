@@ -480,6 +480,7 @@ fn queries() -> Vec<Query> {
     grouping_queries(&mut queries);
     distinct_queries(&mut queries);
     text_of_groups_queries(&mut queries);
+    list_queries(&mut queries);
     rollup_queries(&mut queries);
     sorting_queries(&mut queries);
     expression_queries(&mut queries);
@@ -1109,6 +1110,35 @@ fn text_of_groups_queries(queries: &mut Vec<Query>) {
     let lineitem = Source::Files(data().join("tpch/lineitem_duckdb.parquet"));
     add("orders", "l_orderkey", "string_agg(l_shipmode, ', ')", lineitem.clone());
     add("distinct, orders", "l_orderkey", "string_agg(DISTINCT l_shipmode, ', ')", lineitem);
+}
+
+/// `array_agg`, and `unnest` of what it makes.
+fn list_queries(queries: &mut Vec<Query>) {
+    let mut add = |name: &str, sql: String, source| queries.push(Query { name: format!("lists, {name}"), sql, source });
+    let lineitem = || Source::Files(data().join("tpch/lineitem_duckdb.parquet"));
+    let integers = || Source::Files(synthetic("duckdb_v1"));
+    for (name, key, call, source) in [
+        ("array_agg, few large groups", "repeated", "array_agg(random)", integers()),
+        ("array_agg, many groups", "a", "array_agg(random)", integers()),
+        ("array_agg, nulls", "a % 1000", "array_agg(some_nulls)", integers()),
+        ("array_agg, orders", "l_orderkey", "array_agg(l_partkey)", lineitem()),
+        ("array_agg, texts", "l_orderkey", "array_agg(l_shipmode)", lineitem()),
+        ("array_agg, long texts", "few", "array_agg(repeated_urls)", Source::Files(texts())),
+        ("array_agg, sorted", "l_orderkey", "array_agg(l_partkey ORDER BY l_shipdate)", lineitem()),
+        ("array_agg, sorted, few large groups", "repeated", "array_agg(a ORDER BY random)", integers()),
+        ("array_agg, distinct", "l_suppkey", "array_agg(DISTINCT l_shipmode)", lineitem()),
+        ("array_agg, distinct numbers", "repeated", "array_agg(DISTINCT a)", integers()),
+    ] {
+        add(name, format!("SELECT max(cardinality(l)), count(*) FROM (SELECT {key} AS k, {call} AS l FROM {{}} GROUP BY {key}) AS g"), source);
+    }
+    add("array_agg, a single list", "SELECT cardinality(array_agg(random)) FROM {}".into(), integers());
+    for (name, key, value, source) in [
+        ("unnest, small lists", "l_orderkey", "l_partkey", lineitem()),
+        ("unnest, large lists", "repeated", "random", integers()),
+        ("unnest, texts", "l_orderkey", "l_shipmode", lineitem()),
+    ] {
+        add(name, format!("SELECT count(k), max(v) FROM (SELECT k, unnest(l) AS v FROM (SELECT {key} AS k, array_agg({value}) AS l FROM {{}} GROUP BY {key}) AS g) AS u"), source);
+    }
 }
 
 /// Several groupings of the same rows. In some of them, the largest one has much fewer groups than there are rows, and in others hardly fewer.

@@ -28,8 +28,10 @@ fn value(ty: Type, random: &mut Random) -> Stored {
     }
     match ty {
         Type::Text => {
-            let texts = ["a", "b", "ab", "", "NULL", "it's", "a, b", "x y", " z", "[a]", "exactly 12 b", "a longer text with more than 12 bytes", "a longer text with more than 13 bytes", "ünï"];
-            Stored::Bytes(random.pick(&texts[..if random.below(2) == 0 { 3 } else { texts.len() }]).as_bytes().to_vec())
+            // The word itself would be the same as null in the results.
+            let texts = ["a", "b", "ab", "", "Null", "it's", "a, b", "x y", " z", "[a]", "exactly 12 b", "a longer text with more than 12 bytes", "a longer text with more than 13 bytes", "ünï"];
+            let count = if random.below(2) == 0 { 3 } else { texts.len() };
+            Stored::Bytes(random.pick(&texts[..count]).as_bytes().to_vec())
         }
         Type::Float64 => Stored::Number(same_float(random.pick(&[0.0f64, 1.5, -2.25, 100.0, f64::INFINITY, f64::NAN, 0.1]).to_bits() as i64, ty)),
         _ if random.below(20) == 0 => Stored::Number(*random.pick(&[ty.stored().min(), ty.stored().max()])),
@@ -109,16 +111,27 @@ struct Kind {
 }
 
 const KINDS: [Kind; 6] = [
-    Kind { lists: &["a", "a2", "long", "ARRAY[x, p, 2]", "a[p:]", "ARRAY[x]", "n[1]"], values: &["x", "2", "a[1]", "NULL", "p + 1"], has_order: true },
+    Kind { lists: &["a", "a2", "long", "ARRAY[x, p::INTEGER, 2]", "a[p:]", "ARRAY[x]", "n[1]"], values: &["x", "2", "a[1]", "NULL", "p::INTEGER"], has_order: true },
     Kind { lists: &["b", "b[2:p]", "ARRAY[p, id, 7]", "ARRAY[p]"], values: &["p", "x", "-1", "b[-1]"], has_order: true },
     Kind { lists: &["d", "ARRAY[d[1], d[2]]", "d[p:p]"], values: &["d[1]", "1.5::DOUBLE", "d[p]"], has_order: true },
-    Kind { lists: &["s", "s2", "ARRAY[y, 'a']", "s[2:]", "m[1]", "ARRAY[upper(y), y || '-' || id, NULL]"], values: &["y", "'a'", "'a longer text with more than 12 bytes'", "s[2]", "NULL"], has_order: true },
+    Kind { lists: &["s", "s2", "ARRAY[y, 'a']", "s[2:]", "m[1]", "ARRAY[lower(y), y || '-' || id, NULL]"], values: &["y", "'a'", "'a longer text with more than 12 bytes'", "s[2]", "NULL"], has_order: true },
     Kind { lists: &["n", "ARRAY[a, a2]", "ARRAY[a]", "n[2:]"], values: &["a", "a2", "n[1]", "ARRAY[1]", "ARRAY[]"], has_order: false },
     Kind { lists: &["m", "ARRAY[s, s2, NULL]", "m[p:3]"], values: &["s", "s2", "ARRAY['a']"], has_order: false },
 ];
 
 fn queries(random: &mut Random) -> Vec<String> {
-    let mut queries = vec!["SELECT * FROM t".to_string(), "SELECT id, ARRAY[], ARRAY[NULL], ARRAY[1, NULL], [[1], []] FROM t WHERE id < 5".into()];
+    let mut queries = vec![
+        "SELECT * FROM t".to_string(),
+        "SELECT id, ARRAY[], ARRAY[NULL], ARRAY[1, NULL], [[1], []] FROM t WHERE id < 5".into(),
+        // A list with a null in it isn't null, also if that's because there's no match.
+        "SELECT a.id, b.id, ARRAY[b.x], ARRAY[b.y, NULL], cardinality(ARRAY[b.a]) FROM t a LEFT JOIN t b ON a.id = b.id * 2".into(),
+        "SELECT a.id, b.id FROM t a LEFT JOIN t b ON a.id = b.id * 2 WHERE cardinality(ARRAY[b.x]) = 1".into(),
+        "SELECT a.id, b.id FROM t a LEFT JOIN t b ON a.id = b.id * 2 WHERE ARRAY[b.x] = ARRAY[NULL::INTEGER]".into(),
+        "SELECT a.id, b.id FROM t a LEFT JOIN t b ON a.id = b.id * 2 WHERE ARRAY[b.y, 'a'] > ARRAY['b']".into(),
+        "SELECT a.id, b.id FROM t a FULL JOIN t b ON a.id = b.id + 2990 WHERE ARRAY[a.x, b.x] <> ARRAY[1, 2]".into(),
+        "SELECT a.id, u.v FROM t a LEFT JOIN t b ON a.id = b.id * 2, unnest(ARRAY[b.x, a.x]) u(v) WHERE a.id < 300".into(),
+        "SELECT id, (SELECT cardinality(ARRAY[o.x, 1]) FROM t o WHERE o.id = t.id * 2), (SELECT count(*) FROM t o WHERE o.id = t.id * 2 AND ARRAY[o.x] = ARRAY[t.x]) FROM t".into(),
+    ];
     for kind in &KINDS {
         for _ in 0..2 {
             let l = *random.pick(kind.lists);
@@ -168,7 +181,7 @@ fn queries(random: &mut Random) -> Vec<String> {
                 format!("SELECT {l} FROM t WHERE id % 3 = 0 UNION SELECT {r} FROM t WHERE id % 3 = 1"),
                 format!("SELECT {l} FROM t EXCEPT SELECT {r} FROM t WHERE id % 3 = 1"),
                 format!("SELECT id, l[1], cardinality(l) FROM (SELECT id, {l} AS l FROM t UNION ALL SELECT -id, {r} FROM t) u"),
-                format!("WITH w AS MATERIALIZED (SELECT id, {l} AS l, {r} AS r FROM t WHERE id % 2 = 0) SELECT a.id, a.l, b.r, a.l[1] = b.r[1] FROM w a JOIN w b ON a.id = b.id + 2"),
+                format!("WITH w AS (SELECT id, {l} AS l, {r} AS r FROM t WHERE id % 2 = 0) SELECT a.id, a.l, b.r, a.l[1] = b.r[1] FROM w a JOIN w b ON a.id = b.id + 2"),
                 format!("SELECT id, rank() OVER (ORDER BY {l}), max({r}) OVER (PARTITION BY {l}), lag({l}) OVER (ORDER BY id) FROM t"),
                 format!("SELECT id, min({l}) OVER (PARTITION BY x ORDER BY id ROWS 3 PRECEDING), first_value({r}) OVER (PARTITION BY {l} ORDER BY id) FROM t"),
             ]);
@@ -227,6 +240,89 @@ fn sorted_by_lists() {
     }
 }
 
+/// `array_agg` in all its forms, and `unnest` in `FROM` and in `SELECT`.
+#[test]
+fn lists_from_rows_and_back() {
+    for (seed, rows) in [(1, 3000), (2, 150)] {
+        let mut random = Random(seed);
+        let directory = Directory::new(&format!("lists-and-rows-{seed}"));
+        let data = Data::new(rows, &mut random);
+        let mut queries: Vec<String> = vec![
+            "SELECT array_agg(id) FROM t WHERE id < 0".into(),
+            "SELECT array_agg(id ORDER BY id) FROM t".into(),
+            "SELECT x, array_agg(id ORDER BY id) FILTER (WHERE id % 7 = 3) FROM t GROUP BY x".into(),
+            "SELECT u.x, count(*) FROM unnest([1, 2, 2, NULL]) AS u(x) GROUP BY u.x".into(),
+            "SELECT id, v, o FROM t, unnest(a) WITH ORDINALITY AS u(v, o)".into(),
+            "SELECT id, unnest(a), unnest(s) FROM t".into(),
+            "SELECT id, unnest(n) FROM t WHERE id % 3 = 1".into(),
+            "SELECT id, unnest(unnested) FROM (SELECT id, unnest(n) AS unnested FROM t) u".into(),
+            "SELECT id, v FROM t LEFT JOIN LATERAL unnest(a) AS u(v) ON true".into(),
+            "SELECT t.id, v, o.y FROM t CROSS JOIN unnest(t.a) AS u(v) JOIN t o ON o.id = v::BIGINT + 5".into(),
+            "SELECT v, count(*), sum(id), min(y) FROM t, unnest(b) u(v) GROUP BY v".into(),
+            "SELECT count(*), sum(v), min(v), max(v), count(DISTINCT v) FROM t, unnest(long) u(v)".into(),
+            "SELECT id, (SELECT max(v) FROM unnest(t.a) u(v)), (SELECT count(*) FROM unnest(t.s) u(v) WHERE v > 'a') FROM t".into(),
+            "SELECT id FROM t WHERE x IN (SELECT unnest(a))".into(),
+            "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM unnest(t.a) u(v) WHERE v > t.x)".into(),
+            "SELECT id, unnest(a) AS v FROM t ORDER BY v DESC, id LIMIT 50".into(),
+            "SELECT DISTINCT unnest(s) FROM t".into(),
+            "SELECT x, unnest(array_agg(id ORDER BY id)) FROM t WHERE id < 500 GROUP BY x".into(),
+            "SELECT id, unnest(a)::BIGINT + 1, upper(unnest(s)) || '!', x FROM t WHERE id % 5 = 2".into(),
+            "SELECT id, v FROM (SELECT id, unnest(long) AS v FROM t) u WHERE v > 2 AND id % 11 = 0".into(),
+            "SELECT id, array_agg(v ORDER BY v DESC) FROM t, unnest(a) u(v) GROUP BY id".into(),
+            "SELECT id, array_agg(v ORDER BY o) = a FROM t, unnest(a) WITH ORDINALITY u(v, o) GROUP BY id, a".into(),
+            "SELECT v, id FROM t, unnest(d) u(v) WHERE v = 1.5 OR v IS NULL".into(),
+        ];
+        for column in ["id", "x", "p", "y", "a", "s", "d[1]", "x > 1", "n", "'a longer text for number ' || id", "x * 1.5::DOUBLE", "DATE '2020-01-01' + x"] {
+            queries.extend([
+                format!("SELECT x, array_agg({column} ORDER BY id) FROM t GROUP BY x"),
+                format!("SELECT id % 1000 AS k, array_agg({column} ORDER BY y DESC, id), count(*) FROM t GROUP BY k"),
+                format!("SELECT x, array_agg(DISTINCT {column} ORDER BY {column}), array_agg(DISTINCT {column} ORDER BY {column} DESC NULLS FIRST) FROM t GROUP BY x"),
+                format!("SELECT y, cardinality(array_agg(DISTINCT {column})), cardinality(array_agg({column})), max(id) FROM t GROUP BY y"),
+                format!("SELECT array_agg({column} ORDER BY id) FILTER (WHERE id % 3 = 0) FROM t"),
+                format!("SELECT x, p, array_agg({column} ORDER BY id) FROM t GROUP BY ROLLUP (x, p)"),
+                format!("SELECT id, array_agg({column}) OVER (PARTITION BY x, p) = array_agg({column}) OVER (PARTITION BY x, p) FROM t"),
+                format!("SELECT k, l[1], l[-1] FROM (SELECT x AS k, array_agg({column} ORDER BY id) AS l FROM t GROUP BY x) g"),
+                format!("SELECT g.k, u.v FROM (SELECT x AS k, array_agg({column} ORDER BY id) AS l FROM t WHERE id < 100 GROUP BY x) g, unnest(g.l) u(v)"),
+            ]);
+        }
+        let expected = expected(&data.setup(&directory), &queries);
+        let engines = filtering_engines().into_iter().map(|engine| ("another way to filter", engine)).chain(grouping_engines());
+        for (kind, mut engine) in engines {
+            engine.add("t", data.table());
+            for (query, expected) in queries.iter().zip(&expected) {
+                check(&format!("{query}, with {kind}"), engine.query(query), expected);
+            }
+        }
+    }
+}
+
+/// Without an order, values come in the one of the table.
+#[test]
+fn lists_in_the_order_of_the_table() {
+    let mut random = Random(5);
+    let directory = Directory::new("lists-in-order");
+    let data = Data::new(5000, &mut random);
+    let mut pairs = vec![];
+    for column in ["id", "x", "y", "a", "s"] {
+        for (key, condition) in [("1", "true"), ("x", "id % 3 < 2"), ("id // 3", "true"), ("y", "x IS NOT NULL")] {
+            pairs.push((format!("SELECT {key} AS k, array_agg({column}) FROM t WHERE {condition} GROUP BY k"), format!("SELECT {key} AS k, array_agg({column} ORDER BY id) FROM t WHERE {condition} GROUP BY k")));
+            // Of values that come more than once, the first one counts.
+            pairs.push((
+                format!("SELECT {key} AS k, array_agg(DISTINCT {column}) FROM t WHERE {condition} GROUP BY k"),
+                format!("SELECT k, array_agg(v ORDER BY first) FROM (SELECT {key} AS k, {column} AS v, min(id) AS first FROM t WHERE {condition} GROUP BY ALL) f GROUP BY k"),
+            ));
+        }
+    }
+    let (ours, theirs): (Vec<String>, Vec<String>) = pairs.into_iter().unzip();
+    let expected = expected(&data.setup(&directory), &theirs);
+    for (kind, mut engine) in grouping_engines() {
+        engine.add("t", data.table());
+        for (query, expected) in ours.iter().zip(&expected) {
+            check(&format!("{query}, with {kind}"), engine.query(query), expected);
+        }
+    }
+}
+
 fn single(engine: &Engine, sql: &str) -> String {
     match engine.query(&format!("SELECT {sql}")) {
         Ok(result) => {
@@ -261,7 +357,7 @@ fn single_lists() {
         ("1.0 = ANY([1, 2]), 1.5 = ANY([1, 2]), 1.5 = ANY([1, NULL]), 1.5 <> ALL([1, 2]), 2 = ANY([1.0, 2.0])", "true; false; NULL; true; true"),
         ("'2020-01-02' = ANY([DATE '2020-01-02']), [1, 2] = [1.0, 2.0], [1, 2] < [1.5::DOUBLE]", "true; true; true"),
         ("[1, NULL]::VARCHAR[], ['1', '2']::BIGINT[], [NULL]::DATE[], [[], [1]]::VARCHAR[][]", "[1, NULL]; [1, 2]; [NULL]; [[], [1]]"),
-        ("['x']::INTEGER[]", "error: cannot convert \"x\" to INTEGER. `TRY_CAST` would give null instead"),
+        ("['x']::INTEGER[]", "error: cannot convert 'x' to INTEGER. `TRY_CAST` would give null instead"),
         // Nothing that's for text works for lists.
         ("upper([1])", "error: not supported: upper([1])"),
         ("['a'] LIKE 'a'", "error: not supported: ['a'] LIKE 'a'"),

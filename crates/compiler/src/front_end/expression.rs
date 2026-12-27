@@ -1,6 +1,6 @@
 //! Turns expressions in SQL into typed ones.
 
-use super::{Columns, Output, dates, grouping::Keys, json, level::Level, lists, outside::is_name, sort_key, subqueries::{self, Around}, tables::TableScope, types, unsupported, windows};
+use super::{Columns, Output, dates, grouping::Keys, json, level::Level, lists, outside::is_name, sort_key, subqueries::{self, Around}, tables::TableScope, types, unnest, unsupported, windows};
 use crate::{
     Aggregate, Arithmetic, Case, Comparison, ConstantText, Error, Expr, ExprKind, FloatFunction, Pattern, Regex, Result, RowFunction, SortKey, Spread, TextFunction, TextOfRows, Trim, Type, json_values::Form, parse_text,
     text::cannot_convert,
@@ -320,6 +320,9 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
         return windows::value(expr, scope);
     }
     let name = function.name.to_string().to_lowercase();
+    if name == "unnest" {
+        return unnest::value(expr, scope);
+    }
     // Some come without brackets.
     let is_only_name = matches!(function.args, FunctionArguments::None);
     let arguments: Vec<ast::Expr> = if is_only_name { vec![] } else { unnamed_arguments(expr, function)?.into_iter().cloned().collect() };
@@ -818,29 +821,40 @@ fn spread(name: &str) -> Option<Spread> {
 /// Not if it's a window function, which has a value for each row.
 pub fn is_aggregate(function: &ast::Function) -> bool {
     let name = function.name.to_string().to_lowercase();
-    function.over.is_none() && (["count", "sum", "avg", "min", "max", "median", "string_agg"].contains(&&name[..]) || spread(&name).is_some())
+    function.over.is_none() && (["count", "sum", "avg", "min", "max", "median", "string_agg", "array_agg", "list"].contains(&&name[..]) || spread(&name).is_some())
 }
 
 /// What an aggregate is calculated from.
 pub struct Aggregates {
     /// Most need a single one, but a median can be between two values.
     pub parts: Vec<Aggregate>,
-    /// If it's a [key](lists::sort_key_with_list) for a list, the type of its values.
-    list_of: Option<Type>,
+    result: ResultOf,
+}
+
+/// How to get from the columns of the parts to the value.
+enum ResultOf {
+    Itself,
+    Median,
+    /// It's a [key](lists::sort_key_with_list) for a list with values of this type.
+    SortKey(Type),
+    /// The same for what was [collected](lists::as_collected) for a list.
+    Items(Type),
 }
 
 impl Aggregates {
     fn new(parts: Vec<Aggregate>) -> Aggregates {
-        Aggregates { parts, list_of: None }
+        let result = if parts[0].middle_value().is_some() { ResultOf::Median } else { ResultOf::Itself };
+        Aggregates { parts, result }
     }
 
     /// Its value, given the columns with those of its parts.
     pub fn value(&self, mut columns: impl Iterator<Item = Expr>) -> Expr {
         let first = columns.next().expect("there is at least one");
-        match self.list_of {
-            Some(of) => lists::of_sort_key(first, of),
-            None if self.parts[0].middle_value().is_some() => types::median(first, columns.next()),
-            None => first,
+        match self.result {
+            ResultOf::Itself => first,
+            ResultOf::Median => types::median(first, columns.next()),
+            ResultOf::SortKey(of) => lists::of_sort_key(first, of),
+            ResultOf::Items(of) => lists::of_items(first, of),
         }
     }
 }
@@ -853,8 +867,10 @@ pub fn is_grouping(function: &ast::Function) -> bool {
 
 pub fn aggregates(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -> Result<Aggregates> {
     let FunctionArguments::List(list) = &function.args else { return unsupported(expr) };
-    if function.name.to_string().eq_ignore_ascii_case("string_agg") {
-        return text_of_rows(expr, function, list, scope).map(|of| Aggregates::new(vec![Aggregate::Concat(Box::new(of))]));
+    let name = function.name.to_string().to_lowercase();
+    if ["string_agg", "array_agg", "list"].contains(&&name[..]) {
+        let (of, result) = text_of_rows(expr, function, list, name != "string_agg", scope)?;
+        return Ok(Aggregates { parts: vec![Aggregate::Concat(Box::new(of))], result });
     }
     let [FunctionArg::Unnamed(argument)] = &list.args[..] else { return unsupported(expr) };
     let (name, is_distinct) = (function.name.to_string(), list.duplicate_treatment == Some(ast::DuplicateTreatment::Distinct));
@@ -899,11 +915,11 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Sc
         // Which values come more than once doesn't matter for these.
         "min" | "max" => {
             let mut value = value?;
-            let list_of = lists::values_of(value.ty);
-            if list_of.is_some() {
-                value = lists::sort_key_with_list(value);
+            let mut result = ResultOf::Itself;
+            if let Some(of) = lists::values_of(value.ty) {
+                (value, result) = (lists::sort_key_with_list(value), ResultOf::SortKey(of));
             }
-            return Ok(Aggregates { parts: vec![if name == "min" { Aggregate::Min(value) } else { Aggregate::Max(value) }], list_of });
+            return Ok(Aggregates { parts: vec![if name == "min" { Aggregate::Min(value) } else { Aggregate::Max(value) }], result });
         }
         _ => return unsupported(expr),
     };
@@ -919,10 +935,14 @@ fn only_if(filter: Option<&Expr>, value: Expr) -> Expr {
     }
 }
 
-/// `string_agg(value, separator)`, also with `DISTINCT` and `ORDER BY`.
-fn text_of_rows(expr: &ast::Expr, function: &ast::Function, list: &ast::FunctionArgumentList, scope: &mut dyn Scope) -> Result<TextOfRows> {
-    let [FunctionArg::Unnamed(FunctionArgExpr::Expr(value)), FunctionArg::Unnamed(FunctionArgExpr::Expr(separator))] = &list.args[..] else {
-        return unsupported(format!("`{expr}`, because it needs a value and a separator"));
+/// `string_agg(value, separator)`, also with `DISTINCT` and `ORDER BY`. The same goes for `array_agg(value)`, which puts texts together that have the values in
+/// them, but also counts nulls.
+fn text_of_rows(expr: &ast::Expr, function: &ast::Function, list: &ast::FunctionArgumentList, is_list: bool, scope: &mut dyn Scope) -> Result<(TextOfRows, ResultOf)> {
+    let (value, separator) = match &list.args[..] {
+        [FunctionArg::Unnamed(FunctionArgExpr::Expr(value))] if is_list => (value, None),
+        [FunctionArg::Unnamed(FunctionArgExpr::Expr(value)), FunctionArg::Unnamed(FunctionArgExpr::Expr(separator))] if !is_list => (value, Some(separator)),
+        _ if is_list => return unsupported(format!("`{expr}`, because it needs a single value")),
+        _ => return unsupported(format!("`{expr}`, because it needs a value and a separator")),
     };
     let is_distinct = list.duplicate_treatment == Some(ast::DuplicateTreatment::Distinct);
     let keys = match &list.clauses[..] {
@@ -935,17 +955,20 @@ fn text_of_rows(expr: &ast::Expr, function: &ast::Function, list: &ast::Function
     let order: Vec<String> = keys.iter().map(|key| key.to_string()).collect();
     let order = if keys.is_empty() { String::new() } else { format!(" ORDER BY {}", order.join(", ")) };
     let filter = function.filter.as_ref().map_or(String::new(), |filter| format!(" FILTER (WHERE {filter})"));
-    if expr.to_string() != format!("{}({distinct}{value}, {separator}{order}){filter}", function.name) {
+    let arguments = separator.map_or(value.to_string(), |separator| format!("{value}, {separator}"));
+    if expr.to_string() != format!("{}({distinct}{arguments}{order}){filter}", function.name) {
         return unsupported(expr);
     }
-    let separator = match text(expr, separator, scope)?.kind {
-        ExprKind::Text(separator) => separator,
-        ExprKind::Null => ConstantText::new(b""),
+    let separator = match separator.map(|separator| text(expr, separator, scope)).transpose()?.map(|separator| separator.kind) {
+        Some(ExprKind::Text(separator)) => separator,
+        None | Some(ExprKind::Null) => ConstantText::new(b""),
         _ => return unsupported(format!("`{expr}`, because the separator isn't a constant")),
     };
     let value = expression(value, scope)?;
     let filter = function.filter.as_ref().map(|filter| predicate(filter, scope)).transpose()?;
-    let text = only_if(filter.as_ref(), types::cast(value.clone(), Type::Text)?);
+    let (text, result) = if is_list { (lists::as_collected(value.clone()), ResultOf::Items(value.ty)) } else { (types::cast(value.clone(), Type::Text)?, ResultOf::Itself) };
+    let text = only_if(filter.as_ref(), text);
+    let value = lists::in_order(value);
     let mut order: Vec<SortKey> = vec![];
     for ast::OrderByExpr { expr: key, options, .. } in keys {
         let key = sort_key(expression(key, scope)?, options)?;
@@ -957,5 +980,5 @@ fn text_of_rows(expr: &ast::Expr, function: &ast::Function, list: &ast::Function
             order.push(key);
         }
     }
-    Ok(TextOfRows { text, separator, is_distinct, order })
+    Ok((TextOfRows { text, separator, is_distinct, order }, result))
 }

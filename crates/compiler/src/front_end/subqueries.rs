@@ -301,7 +301,7 @@ impl Joining<'_, '_> {
     /// Whether its tables can become a part of the join.
     fn can_merge(&self, asked: &Asked) -> bool {
         let Clauses { select, limit, offset, .. } = self.clauses;
-        let is_about_rows = !self.clauses.is_grouped() && !self.clauses.has_windows() && limit.is_none() && offset.is_none();
+        let is_about_rows = !self.clauses.is_grouped() && !self.clauses.has_windows() && !self.clauses.has_unnests() && limit.is_none() && offset.is_none();
         // If it's the same row twice, that only matters for a value.
         let is_possible = is_about_rows && (select.distinct.is_none() || !matches!(asked, Asked::Value));
         is_possible && self.look.outer.iter().all(|used| !used.elsewhere)
@@ -398,6 +398,9 @@ impl Joining<'_, '_> {
     fn only_group(&self, needs_columns: bool, scope: &mut dyn Scope) -> Result<(Vec<Output>, Option<Expr>)> {
         if self.clauses.has_windows() {
             return unsupported("window functions over the only group of a subquery that depends on the query around it");
+        }
+        if self.clauses.has_unnests() {
+            return unsupported("`unnest` of the only group of a subquery that depends on the query around it");
         }
         let (aggregates, inputs, tree, on) = self.table(true, scope)?;
         self.level.join(JoinKind::Left, inputs, tree, on);

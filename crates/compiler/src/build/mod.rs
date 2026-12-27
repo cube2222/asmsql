@@ -16,6 +16,7 @@ mod sides;
 mod states;
 mod steps;
 mod totals;
+mod unnest;
 mod windows;
 
 use crate::{Aggregate, Bounds, Column, ColumnType, Comparison, Condition, Error, Expr, ExprKind, Facts, FirstOfKeys, Input, JoinedColumn, JsonFunction, JsonRecord, KeyCondition, KeySet, Kind, Layout, Lookup, Loop, OverTable, Pipeline, PipelineColumn, Pipelines, Plan, Result, Scan, SortKey, Step, TextCondition, TextFunction, Value, json_values::MOST_TOGETHER};
@@ -24,6 +25,7 @@ pub use joins::{Fetching, LastStage, MarkingStage, RunningStage, SampledTable, S
 pub use links::{CopiedLink, StoredOrder};
 pub use one_side::{SideColumn, SideScan};
 pub use output::MOST_WORDS_TO_MOVE;
+pub use unnest::{UnnestColumn, UnnestScan};
 use groups::EarlyStates;
 use sides::OfQuery;
 use std::collections::{BTreeMap, BTreeSet};

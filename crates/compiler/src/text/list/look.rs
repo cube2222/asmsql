@@ -19,6 +19,7 @@ pub struct ListVars {
 }
 
 impl ListVars {
+    /// This is about the memory of the list, and doesn't copy anything.
     pub fn new(f: &mut Builder, list: TextVars) -> ListVars {
         let (start, count, has_nulls) = (list.start(f), count(f, list.first), f.lsr_x(list.first, 63));
         ListVars { start: f.variable(start), count: f.variable(count), has_nulls: f.variable(has_nulls) }

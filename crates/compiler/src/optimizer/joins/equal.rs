@@ -140,7 +140,7 @@ impl Quiet {
                 if parts.iter().zip(expr.parts()).any(|(quiet, part)| quiet.value.ty != part.ty) {
                     return None;
                 }
-                let is_strict = !matches!(expr.kind, ExprKind::And(..) | ExprKind::Or(..) | ExprKind::IsNull(_));
+                let is_strict = !matches!(expr.kind, ExprKind::And(..) | ExprKind::Or(..) | ExprKind::IsNull(_)) && !expr.keeps_nulls();
                 let is_null = is_strict && parts.iter().all(|part| part.is_null);
                 let mut values = parts.iter().map(|part| part.value.clone());
                 let value = expr.map_parts(|_| values.next().expect("it has as many parts"));

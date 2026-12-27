@@ -21,3 +21,9 @@ SELECT count(*), sum(k) FROM (SELECT o_custkey AS k, x FROM (SELECT o_custkey, c
 SELECT (SELECT count(*) FROM nation AS a JOIN nation AS b ON a.n_regionkey = b.n_regionkey WHERE (SELECT max(r_regionkey) FROM region WHERE r_regionkey < -99) IS NULL)
 ;
 SELECT (SELECT count(*) FROM nation AS a JOIN nation AS b ON a.n_regionkey = b.n_regionkey WHERE CASE WHEN (SELECT max(r_regionkey) FROM region WHERE r_regionkey < -99) IS NULL THEN a.n_nationkey > 5 ELSE false END)
+;
+WITH a(k) AS (SELECT * FROM (VALUES (1), (5)) v OFFSET 1), b(k) AS (SELECT * FROM (VALUES (1), (8), (0)) v OFFSET 1) SELECT CASE WHEN k > 5 THEN (SELECT count(*) + p.k FROM a) ELSE 3 END AS x FROM b AS p WHERE k > 7 AND k < CASE WHEN k > 11 THEN (SELECT count(*) + p.k FROM a) ELSE 3 END
+;
+WITH a(k) AS (SELECT * FROM (VALUES (1), (5)) v OFFSET 1), b(k) AS (SELECT * FROM (VALUES (1), (8), (0)) v OFFSET 1) SELECT count(*), sum(x), min(x) FROM (SELECT CASE WHEN k > 5 THEN (SELECT count(*) + p.k FROM a) ELSE 3 END AS x FROM b AS p WHERE k > 7 AND k < CASE WHEN k > 11 THEN (SELECT count(*) + p.k FROM a) ELSE 3 END) AS q
+;
+WITH a(k) AS (SELECT * FROM (VALUES (1), (5)) v OFFSET 1), b(k) AS (SELECT * FROM (VALUES (1), (8), (0)) v OFFSET 1) SELECT x, k, count(*) FROM (SELECT k, CASE WHEN k > 5 THEN (SELECT count(*) + p.k FROM a) ELSE 3 END AS x FROM b AS p WHERE k > 7 AND k < CASE WHEN k > 11 THEN (SELECT count(*) + p.k FROM a) ELSE 3 END) AS q GROUP BY x, k ORDER BY x LIMIT 5

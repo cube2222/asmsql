@@ -133,6 +133,34 @@ fn case_of_all_characters() {
     assert_eq!(column(&columns, "SELECT upper('straße ' || c || lower(' ÄÖ')) FROM t WHERE n = 228").unwrap(), ["STRAẞE Ä ÄÖ"]);
 }
 
+/// A result can have the address of a constant, also if generated code took it from another place that has the same one, such as a condition. See the
+/// allocator in `main.rs`.
+#[test]
+fn constants_outlive_their_query() {
+    let numbers = MemoryColumn::int64(&(0..100).collect::<Vec<_>>());
+    let columns = [("n", numbers)];
+    let text = "CASE WHEN n > 50 THEN 'a text with an address' ELSE 'another text with an address' END";
+    let same = "CASE WHEN n > 50 THEN 'a text with an address' ELSE 'a text with an address' END";
+    for (sql, count) in [
+        (format!("SELECT {text} FROM t WHERE {text} <> 'x' || n"), 100),
+        (format!("SELECT {text} FROM t WHERE {text} <> 'x' || n ORDER BY {text}, n LIMIT 80"), 80),
+        (format!("SELECT {text}, n FROM t WHERE {same} = {same} ORDER BY 1, n"), 100),
+        (format!("SELECT CASE WHEN {same} = {same} THEN {same} ELSE replace({text}, 'a', 'b') END, n FROM t WHERE {same} = {same} ORDER BY 1, n"), 100),
+        (format!("SELECT {text} AS t FROM t WHERE {text} <> 'x' || n GROUP BY t, n HAVING {text} < 'b'"), 100),
+        (format!("SELECT {text} AS t FROM t GROUP BY t ORDER BY {text}"), 2),
+        (format!("SELECT max({text}) OVER (ORDER BY n) FROM t WHERE {text} <> 'x' || n"), 100),
+        (format!("SELECT u.a FROM (SELECT n, {text} AS a FROM t) AS u JOIN t ON u.n = t.n AND u.a <> 'x' || t.n"), 100),
+        (format!("SELECT 'a text with an address' FROM t WHERE {text} = 'a text with an address'"), 49),
+        (format!("SELECT string_agg({text}, 'a text with an address') FROM t WHERE n < 1"), 1),
+        (format!("SELECT unnest(['a text with an address', {text}]) FROM t WHERE {text} <> 'x'"), 200),
+        (format!("SELECT (SELECT min({text}) FROM t) FROM t WHERE {text} <> 'x' ORDER BY 1"), 100),
+    ] {
+        let texts = column(&columns, &sql).unwrap();
+        let wrong = texts.iter().find(|text| !["a text with an address", "another text with an address"].contains(&&text[..]));
+        assert_eq!((texts.len(), wrong), (count, None), "{sql}");
+    }
+}
+
 /// Where text is put together: before filters that need it, only for rows that need it, and from groups.
 #[test]
 fn joined_text() {

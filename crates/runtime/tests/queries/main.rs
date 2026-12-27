@@ -38,3 +38,45 @@ mod subqueries;
 mod text;
 mod tpcds;
 mod windows;
+
+use std::alloc::{GlobalAlloc, Layout, System};
+
+/// Overwrites memory that's freed. If a result still has the address of something in there, it's wrong right away, and not only once somebody else uses the memory.
+struct Overwriting;
+
+/// Larger memory usually goes back to the system, where nobody can read it anymore.
+const MOST: usize = 1 << 20;
+
+unsafe impl GlobalAlloc for Overwriting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn dealloc(&self, memory: *mut u8, layout: Layout) {
+        unsafe {
+            memory.write_bytes(b'?', layout.size().min(MOST));
+            System.dealloc(memory, layout);
+        }
+    }
+
+    unsafe fn realloc(&self, memory: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        if layout.size() > MOST {
+            return unsafe { System.realloc(memory, layout, size) };
+        }
+        unsafe {
+            let new = self.alloc(Layout::from_size_align_unchecked(size, layout.align()));
+            if !new.is_null() {
+                new.copy_from_nonoverlapping(memory, size.min(layout.size()));
+                self.dealloc(memory, layout);
+            }
+            new
+        }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Overwriting = Overwriting;

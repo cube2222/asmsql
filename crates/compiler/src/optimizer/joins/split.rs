@@ -529,7 +529,8 @@ impl Split {
         let facts = facts(&tables, &columns, &|table| can_be_missing(&links, tables[table].side));
         let pipelines = |conditions: &[Expr]| Pipelines::new(&plan_over(&rest, facts.clone(), conditions.iter().cloned()), hash_mask);
         let without_rows = pipelines(&[&others[..], &late].concat())?;
-        // Knowing more about the columns later can only mean that fewer of them are needed. Conditions may be checked before the end.
+        // Usually, knowing more about the columns later means that fewer of them are needed. If not, the last stage goes by these facts again. Conditions may be
+        // checked before the end.
         let needed = pipelines(&late)?.scan.columns.iter().map(|column| column.number).collect();
         let counts_rows = rest.counts_rows() != Some(false);
         Ok(Joins { tables, keys, links, columns, others, late, rest, without_rows, needed, counts_rows, running: None, filters_early }.with_rows().with_running())

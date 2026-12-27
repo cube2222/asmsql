@@ -17,6 +17,7 @@ use crate::{
     Result,
     batch::{Batch, Columns, Picked, TextKernels},
     limit::QueryMemory,
+    recursion::MakesRows,
     schedule::Stop,
     sink::{NO_STATE, Sink},
 };
@@ -396,6 +397,20 @@ impl<'a, S: Sink> Worker<'a, S> {
         }
         let mut joined = JoinedBatch { sources: &shared.sources, scan: &mut |position| batch.column(source, position), rows, picked, positions };
         unsafe { inner.batch(&mut joined, rows.count) }
+    }
+}
+
+impl<S: MakesRows> MakesRows for Worker<'_, S> {
+    fn pieces(&self) -> Vec<(usize, &[i64])> {
+        self.inner.pieces()
+    }
+
+    fn forget(&mut self) {
+        self.inner.forget();
+    }
+
+    fn take_texts(&mut self) -> Vec<Vec<u8>> {
+        self.inner.take_texts()
     }
 }
 

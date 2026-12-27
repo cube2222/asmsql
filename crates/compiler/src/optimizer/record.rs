@@ -24,6 +24,7 @@ impl Planner<'_> {
             (For::Query(query), _) => format!("query {query}"),
             (For::Attempt(attempt), Then::Store { unless: Some(most), .. }) => format!("filters for what query {} reads, if there are fewer than {most} rows", attempt.reader),
             (For::Attempt(attempt), _) => format!("filters for what query {} reads", attempt.reader),
+            (For::Rounds(recursion), _) => format!("all rounds of query {recursion}"),
         };
         format!("part {number}, {purpose}: {}", self.describe(plan))
     }

@@ -48,15 +48,17 @@ pub use ways::GroupsFirst;
 
 use crate::{
     ColumnType, groups, Engine, Error, Input, Part, Result, Rows, Table,
-    batch::{Batch, Filtering, Filters, TextKernels},
+    batch::{Batch, Filtering, Filters, OfTable, TableKernel, TextKernels},
     limit::{QueryMemory, Reservation},
     memory::{self, StoredValues},
+    recursion::Feeds,
+    rows,
     schedule::{self, Cancel, Stop, in_parallel},
     sink::{BATCH, Sink},
 };
 use across::JoinedColumns;
 use check::Check;
-use compiler::{AtOnce, ByRow, ByRows, Choosing, ColumnSource, Finished, JoinRule, JoinStep, Joins, Keeps, LastStage, EarlyStage, Pipelines, LinkKind, MarkingStage, Scan, Stage, StoredOrder};
+use compiler::{AtOnce, ByRow, ByRows, Choosing, ColumnSource, Finished, JoinRule, JoinStep, Joins, Keeps, Kind, LastStage, EarlyStage, Pipelines, LinkKind, MarkingStage, Scan, Stage, StoredOrder};
 use copies::Copies;
 use estimates::{Asked, Samples};
 use marks::{Marking, Marks};
@@ -193,6 +195,44 @@ impl Engine {
     }
 }
 
+impl Engine {
+    /// The same for a query whose last table gets its rows from somewhere else while it runs, and has no groups. All others are stored first. Returns `false`
+    /// if that's not possible, because that table would have to be stored as well.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn feed_joins(&self, tables: &[Arc<Table>], names: &[String], joins: &Joins, last: usize, memory: &QueryMemory, cancel: &Cancel, rows: &mut impl Feeds) -> Result<bool> {
+        let mut run = Run { engine: self, tables, names, joins, memory, cancel, finished: vec![], stored: vec![] };
+        let samples = Samples::default();
+        let rule: JoinRule = Arc::new(move |joins, finished, estimates| joins.smallest_first(finished, Some(last), estimates));
+        let choosing = Choosing { rule: &rule, at_once: self.options.joins.at_once, by_row: ByRows::Never };
+        loop {
+            let step = joins.next_step(&run.finished, choosing, &Asked { run: &run, samples: &samples });
+            let is_about = |stage: &Stage| stage.table == last || stage.marks == Some(last);
+            match step {
+                Some(JoinStep::Last(stage)) if stage.table == last && !stage.again => return run.feed(&stage, rows),
+                Some(JoinStep::Mark(stage)) if !is_about(&stage) => {
+                    let table = stage.marks.expect("it marks its rows");
+                    let left = run.mark(&stage, table)?;
+                    if run.is_enough(table, left) {
+                        return Ok(true);
+                    }
+                }
+                Some(JoinStep::Store(stages)) if !stages.iter().any(is_about) => {
+                    for (stage, stored) in stages.iter().zip(run.stored_at_once(&stages)?) {
+                        let (finished, table) = stored?;
+                        let left = finished.rows;
+                        cancel.note(|| format!("  {} is stored for all rounds, {left} rows with at most {} for a key", run.describe(stage), finished.most_matches));
+                        run.add(finished, table);
+                        if run.is_enough(stage.table, left) {
+                            return Ok(true);
+                        }
+                    }
+                }
+                _ => return Ok(false),
+            }
+        }
+    }
+}
+
 /// A query with joins while it runs.
 struct Run<'a> {
     engine: &'a Engine,
@@ -225,6 +265,33 @@ impl Run<'_> {
         let rows = self.engine.run(&input, &pipelines, self.memory, self.cancel)?;
         shared.iter().for_each(|shared| shared.choice.note(self.cancel));
         Ok(rows)
+    }
+
+    /// Runs the last stage over rows that come from somewhere else. See [`Engine::feed_joins`].
+    fn feed(&self, stage: &Stage, rows: &mut impl Feeds) -> Result<bool> {
+        let options = &self.engine.options;
+        let last = self.joins.last_stage(stage, &self.finished, options.groups.hash_mask, false, None)?;
+        if last.rest_of.is_some() || last.most_rows.is_some() {
+            return Ok(false);
+        }
+        if self.is_impossible(&last.scan) {
+            return Ok(true);
+        }
+        let Pipelines { scan, kind: Kind::Rows(select) } = &last.pipelines else { unreachable!("it has no aggregates") };
+        let functions = TextKernels::new(&scan.columns);
+        let copies = Copies::new(&last, &functions, &self.stored, self.memory)?;
+        let across = JoinedColumns::new(&last.scan.joined, &self.stored, self.memory)?;
+        let filters = self.filters(&last.scan, &across, copies.reads())?;
+        let stop = Stop::new(self.cancel);
+        let results = rows::Results::new(&select.output, self.memory, &stop);
+        let tables = [OfTable::new(scan, TableKernel::new(&select.rows), [&select.rows], options.filtering)];
+        rows.feed(&last.scan, &select.output, &stop, &|| Ok(copies::Worker::new(&copies, Batch::new(&filters, &last.scan.columns), &stop, rows::Worker::new(&results, &tables))))?;
+        Ok(true)
+    }
+
+    /// Whether nothing can have a match.
+    fn is_impossible(&self, scan: &Scan) -> bool {
+        scan.lookups.iter().any(|lookup| lookup.keeps == Keeps::Matched && find(&self.stored, lookup.table).index.keys == 0)
     }
 
     fn names_of(&self, tables: impl IntoIterator<Item = usize>) -> String {
@@ -362,8 +429,7 @@ impl<'a> Run<'a> {
 
     /// Reads the table of a stage, from where it's stored if it's read again.
     fn scan<S: Sink + Send>(&self, stage: &Stage, scan: &Scan, stop: &Stop, start: impl Fn() -> Result<S> + Sync) -> Result<Vec<S>> {
-        let is_impossible = |lookup: &compiler::Lookup| lookup.keeps == Keeps::Matched && find(&self.stored, lookup.table).index.keys == 0;
-        if scan.lookups.iter().any(is_impossible) {
+        if self.is_impossible(scan) {
             return Ok(vec![start()?]);
         }
         if !stage.again {
@@ -398,7 +464,7 @@ impl LastTable<'_> {
     /// Chooses between both ways for every few batches.
     fn read_both_ways<S: Sink + Send>(&self, early: &EarlyStage, shared: &ways::Early, stop: &Stop, start: impl Fn() -> Result<S> + Sync) -> Result<Vec<S>> {
         let run = self.run;
-        if self.is_impossible(&self.last.scan) {
+        if run.is_impossible(&self.last.scan) {
             return Ok(vec![start()?]);
         }
         let functions = TextKernels::new(&self.last.pipelines.scan.columns);
@@ -438,11 +504,6 @@ impl LastTable<'_> {
         };
         let done = groups::before::finish(&shared.groups, workers, stop, another, |after, columns, rows| unsafe { after.batch(columns, rows) })?;
         Ok(done.into_iter().map(|after| after.inner.expect("nothing else has it anymore")).collect())
-    }
-
-    /// Whether nothing can have a match.
-    fn is_impossible(&self, scan: &Scan) -> bool {
-        scan.lookups.iter().any(|lookup| lookup.keeps == Keeps::Matched && find(&self.run.stored, lookup.table).index.keys == 0)
     }
 }
 

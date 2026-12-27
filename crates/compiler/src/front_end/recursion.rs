@@ -138,9 +138,10 @@ impl<'a> Recursion<'a> {
             side.set_columns(columns, side.names.clone());
         }
         let is_all = self.first.is_all();
-        let only = |part: &SetOperation, mut sides: Vec<Query>| if is_all && sides.len() == 1 { sides.remove(0) } else { part.combined(context, sides) };
-        let first = context.add(only(&self.first, first));
-        let next = context.add(only(&self.next, next));
+        let only = |part: &SetOperation, mut sides: Vec<Query>, can_repeat: bool| if can_repeat && sides.len() == 1 { sides.remove(0) } else { part.combined(context, sides) };
+        let first = context.add(only(&self.first, first, is_all));
+        // Its rows are compared with all others later on, and with each other.
+        let next = context.add(only(&self.next, next, true));
         let recursion = AllRounds { id, next, is_distinct: !is_all, rounds: Rounds::First(first) };
         let plan = Plan::Scan { origin: Origin::Recursion(recursion), facts: Facts::unknown(types.iter().copied()) };
         let columns = types.iter().enumerate().map(|(number, ty)| Expr::column(number, *ty)).collect();

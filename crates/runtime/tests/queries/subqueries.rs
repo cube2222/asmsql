@@ -412,8 +412,8 @@ fn all_ways(seed: u64, tables: &[Vec<TestColumn>]) -> Ways {
     let without = |without: &[Optimization]| OptimizerOptions { without: without.iter().copied().collect(), ..default.clone() };
     let options = [
         ("usual".to_string(), default.clone(), JoinOptions::default()),
-        ("filters never".into(), OptimizerOptions { filters: SubqueryFilters::Never, ..default.clone() }, JoinOptions::default()),
-        ("filters always".into(), OptimizerOptions { filters: SubqueryFilters::Always, ..default.clone() }, random(seed)),
+        ("filters never".into(), OptimizerOptions { filters: SubqueryFilters::Never, first_rounds: Some(1), ..default.clone() }, JoinOptions::default()),
+        ("filters always".into(), OptimizerOptions { filters: SubqueryFilters::Always, first_rounds: Some(2), ..default.clone() }, random(seed)),
         ("only outer values".into(), OptimizerOptions { only_outer_values: true, ..default.clone() }, random(seed + 1)),
         (format!("without {one:?}"), without(&[one]), JoinOptions::default()),
         ("groups first now and then".into(), default.clone(), JoinOptions { groups_first: GroupsFirst::Random(seed), ..random(seed + 2) }),
@@ -427,7 +427,8 @@ fn all_ways(seed: u64, tables: &[Vec<TestColumn>]) -> Ways {
 fn without_each(seed: u64, tables: &[Vec<TestColumn>]) -> Ways {
     let without = |without: &[Optimization]| OptimizerOptions { without: without.iter().copied().collect(), ..Default::default() };
     let mut options = vec![("usual".to_string(), OptimizerOptions::default())];
-    options.extend(Optimization::ALL.iter().map(|one| (format!("without {one:?}"), without(&[*one]))));
+    // These also differ in how many rounds of a recursion are planned one by one.
+    options.extend(Optimization::ALL.iter().enumerate().map(|(i, one)| (format!("without {one:?}"), OptimizerOptions { first_rounds: Some((i + seed as usize) % 4), ..without(&[*one]) })));
     options.push(("without any optimization".into(), without(&Optimization::ALL)));
     options.push(("tables that can only be read once".into(), OptimizerOptions::default()));
     Ways::new(options.into_iter().map(|(name, options)| (name, options, JoinOptions::default())).collect(), seed, tables)

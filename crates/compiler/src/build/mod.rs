@@ -11,6 +11,7 @@ mod one_side;
 mod made;
 mod order;
 mod output;
+mod series;
 mod sets;
 mod sides;
 mod states;
@@ -24,6 +25,7 @@ pub use joins::{Fetching, LastStage, MarkingStage, RunningStage, SampledTable, S
 pub use links::{CopiedLink, StoredOrder};
 pub use one_side::{SideColumn, SideScan};
 pub use output::MOST_WORDS_TO_MOVE;
+pub use series::Series;
 use groups::EarlyStates;
 use sides::OfQuery;
 use std::collections::{BTreeMap, BTreeSet};

@@ -45,7 +45,7 @@ use joins::Connections;
 use narrow::Attempt;
 use duplicates::Unique;
 use needs::{Needs, Rows};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::{collections::{BTreeSet, HashMap, HashSet}, time::{Duration, Instant}};
 
 /// Makes a program, given what's known about the subqueries of a statement.
 pub type FrontEnd<'a> = dyn Fn(&Known) -> Result<Program> + 'a;
@@ -59,6 +59,8 @@ pub struct OptimizerOptions {
     pub only_outer_values: bool,
     /// What it does without.
     pub without: BTreeSet<Optimization>,
+    /// How many rounds of a recursion are planned one by one, before all others [run at once](Then::Repeat). `None` decides that by how long they take.
+    pub first_rounds: Option<usize>,
     /// Whether to say what it decided, see [`Planner::take_notes`].
     pub takes_notes: bool,
 }
@@ -96,6 +98,10 @@ pub enum Then {
     /// They become a table with columns of these types. The plan only makes some of them, which have these numbers. If there are as many rows as
     /// in `unless`, nobody needs it. With `adds_to`, they are also added at the end of the result of another part, which has the same columns.
     Store { types: Vec<Type>, columns: Vec<usize>, unless: Option<usize>, adds_to: Option<usize> },
+    /// The plan is what every round of a recursion does, and reads the [last one](Origin::LastRound). It runs again and again, and its rows are added to the
+    /// result `all`, which has the ones so far. The first `done` of these aren't from the last round. With `is_distinct`, only rows that aren't there yet are
+    /// added. Once there are as many as in `look_at`, something may have enough of them, see [`Planner::grew`].
+    Repeat { all: usize, done: usize, is_distinct: bool, look_at: Option<usize> },
     /// They say what a subquery stands for.
     /// The type is that of its value.
     Constant(Wanted, Type),
@@ -109,6 +115,12 @@ pub enum Outcome {
     TooMany,
     /// There weren't [enough](Part::enough).
     TooFew,
+    /// All rounds of a recursion are done.
+    Repeated,
+    /// Its rounds can't run at once, so each one has to be planned. Nothing has changed yet.
+    NotAtOnce,
+    /// Nobody needs it anymore.
+    Unneeded,
     Constant(Expr),
 }
 
@@ -169,11 +181,16 @@ struct State {
     has_tried_outer: bool,
     /// With how many rows of recursions it has been tried in vain.
     tried: usize,
+    /// If it's a recursion, whether each round has to be planned.
+    has_single_rounds: bool,
+    /// How many rounds were planned, how long they took together, and when the last one started.
+    rounds: (usize, Duration),
+    round_started: Option<Instant>,
 }
 
 impl State {
     fn new(before: Option<usize>) -> Self {
-        State { needs: Needs::default(), connections: None, passed: Rows::all(), is_as_early_as_possible: vec![], narrowed_by: vec![], before, is_separate: false, most: None, has_tried_outer: false, tried: 0 }
+        State { needs: Needs::default(), connections: None, passed: Rows::all(), is_as_early_as_possible: vec![], narrowed_by: vec![], before, is_separate: false, most: None, has_tried_outer: false, tried: 0, has_single_rounds: false, rounds: (0, Duration::ZERO), round_started: None }
     }
 }
 
@@ -211,6 +228,8 @@ enum For {
     Query(usize),
     /// If there are few rows, these filter others.
     Attempt(Attempt),
+    /// These are all rounds that are left of a recursion, which is this query.
+    Rounds(usize),
 }
 
 /// Rules can only change so much. If they need more rounds than this, two of them undo each other's work.
@@ -330,6 +349,7 @@ impl<'a> Planner<'a> {
         match of {
             For::Query(query) => Some(*query),
             For::Attempt(attempt) => Some(attempt.reader),
+            For::Rounds(recursion) => Some(*recursion),
             For::Constant(subquery) => self.program.first.iter().find(|first| first.subquery == *subquery).map(|first| first.query),
             For::Result => Some(self.program.root),
         }
@@ -362,6 +382,12 @@ impl<'a> Planner<'a> {
                 self.program.first.retain(|first| first.subquery != subquery);
                 self.is_outdated = true;
             }
+            (For::Rounds(recursion), Outcome::Repeated) => self.finish_recursion(recursion),
+            (For::Rounds(recursion), Outcome::NotAtOnce) => {
+                self.note(|_| "each round has to run on its own".into());
+                self.states[recursion].has_single_rounds = true;
+            }
+            (For::Rounds(_), Outcome::Unneeded) => {}
             (For::Query(query), Outcome::Stored(mut stored)) => {
                 let all = stored.all.take();
                 self.results.insert(part, Finished { stored, columns, unique: self.unique_columns(query) });
@@ -399,7 +425,7 @@ impl<'a> Planner<'a> {
         let Running { of, can_fail, .. } = self.running.remove(&part).expect("it was running");
         let is_about_values = error.is_about_row() || matches!(error, Error::SeveralRows | Error::SumOverflow);
         let Some(subquery) = can_fail.filter(|_| is_about_values) else {
-            if self.query_of(&of).is_none_or(|query| !self.is_of_round(query)) {
+            if !matches!(of, For::Rounds(_)) && self.query_of(&of).is_none_or(|query| !self.is_of_round(query)) {
                 return Err(error);
             }
             self.note(|_| format!("part {part} failed: {error}. That doesn't matter if the rounds before are enough"));
@@ -630,6 +656,7 @@ pub(crate) mod tests {
                     let facts = Facts::exact(10, types.iter().map(|ty| Column::any(*ty, true)).collect());
                     Outcome::Stored(Stored { facts, row: None, all: None })
                 }
+                Then::Repeat { .. } => Outcome::Repeated,
             };
             planner.finished(number, outcome);
         }

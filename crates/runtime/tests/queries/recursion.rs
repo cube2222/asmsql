@@ -1,8 +1,8 @@
 //! `WITH RECURSIVE`, compared with DuckDB: series of numbers, walks through graphs with and without cycles, and random ones.
 
-use crate::{common::*, subqueries::{compare_fixed, compare_without_each}};
+use crate::{common::*, memory::table, subqueries::{compare_fixed, compare_without_each}};
 use compiler::Error;
-use runtime::{Cancel, Engine, MemoryColumn, MemoryTable, Options, Type};
+use runtime::{Cancel, Engine, GroupOptions, MemoryColumn, MemoryTable, Optimization, OptimizerOptions, Options, Type};
 use std::time::{Duration, Instant};
 
 /// All of these are quick, unless they have no end.
@@ -62,6 +62,19 @@ fn fixed() {
         "WITH RECURSIVE r (n, level, s, unused) AS (SELECT k, 0, s, day FROM a UNION ALL SELECT b.m::INTEGER, level + 1, r.s, b.day FROM r JOIN b ON b.id = r.n WHERE level < 5) SELECT s FROM r",
         "WITH RECURSIVE r (n, a, b, c) AS (SELECT id, k, m::INTEGER, x FROM a UNION ALL SELECT n + 1, b, c, 7 FROM r WHERE n < 20) SELECT a FROM r",
         "WITH RECURSIVE r (n, a) AS (SELECT id, k FROM a UNION ALL SELECT n + 1, a FROM r WHERE n < 20) SELECT count(*) FROM r",
+        // Conditions about columns that every round passes on as they are, and about others.
+        "WITH RECURSIVE r (start, id, level) AS (SELECT id, id, 0 FROM a UNION ALL SELECT start, b.x, level + 1 FROM r JOIN b ON b.id = r.id WHERE level < 4) SELECT id, level FROM r WHERE start = 3",
+        "WITH RECURSIVE r (start, id, level) AS (SELECT id, id, 0 FROM a UNION ALL SELECT start, b.x, level + 1 FROM r JOIN b ON b.id = r.id WHERE level < 4) SELECT * FROM r WHERE start > 3 AND id < 5",
+        "WITH RECURSIVE r (start, id) AS (SELECT k, id FROM a UNION SELECT start, b.x FROM r JOIN b ON b.id = r.id) SELECT p.id, q.start FROM r AS p JOIN r AS q ON p.id = q.id WHERE p.start = 1 AND q.start IN (2, 3)",
+        "WITH RECURSIVE r (s, id, level) AS (SELECT s, id, 0 FROM a UNION ALL SELECT r.s, b.x, level + 1 FROM b JOIN r ON b.id = r.id WHERE level < 4) SELECT * FROM r WHERE s = 'x' AND id > (SELECT count(*) FROM r WHERE s = 'one')",
+        "WITH RECURSIVE r (a, b, level) AS (SELECT k, m::INTEGER, 0 FROM a UNION ALL SELECT b, a, level + 1 FROM r WHERE level < 3) SELECT * FROM r WHERE a = 3",
+        "WITH RECURSIVE r (start, id, level) AS (SELECT id, id, 0 FROM a UNION ALL SELECT start, b.x, level + 1 FROM r JOIN b ON b.id = r.id WHERE level < 4) SELECT * FROM r WHERE start < id",
+        // Only the first part has nulls, or only the second one. They are different from 0 and from an empty string.
+        "WITH RECURSIVE r (n) AS (SELECT * FROM (VALUES (NULL::INTEGER), (5)) AS v (x) UNION SELECT n - 5 FROM r WHERE n = 5) SELECT * FROM r",
+        "WITH RECURSIVE r (n, s) AS (SELECT * FROM (VALUES (1, NULL::VARCHAR)) AS v (a, b) UNION SELECT n, '' FROM r) SELECT * FROM r",
+        "WITH RECURSIVE r (n, s) AS (SELECT 0, '' UNION SELECT nullif(n, 0), nullif(s, '') FROM r) SELECT * FROM r",
+        // Both zeros are the same, and so is every NaN.
+        "WITH RECURSIVE r (n, i) AS (SELECT * FROM (VALUES (0.0::DOUBLE), ('nan'::DOUBLE)) AS v (x), (VALUES (1)) AS w (i) UNION SELECT -n, i FROM r) SELECT count(*), sum(i) FROM r",
         // More digits, and a type that's only known in the second part.
         "WITH RECURSIVE r (n) AS (SELECT 1.5::DECIMAL(9, 1) UNION ALL SELECT (n + 1)::DECIMAL(9, 1) FROM r WHERE n < 12) SELECT * FROM r",
     ]);
@@ -253,6 +266,9 @@ fn without_an_end() {
     assert_eq!(first(&format!("{numbers} SELECT p.n FROM (SELECT n FROM r LIMIT 5) AS p JOIN (SELECT n FROM r WHERE n > 3 LIMIT 5) AS q ON p.n = q.n ORDER BY 1")), [4, 5]);
     assert_eq!(first(&format!("{numbers} SELECT n FROM r WHERE n > (SELECT max(n) FROM (SELECT n FROM r LIMIT 9) AS t) LIMIT 2")), [10, 11]);
     assert_eq!(numbers_of(&format!("{tree} SELECT n, level FROM r WHERE n = 5 LIMIT 2")), [[5, 4], [5, 104]]);
+    // Two that both have no end.
+    let two = "WITH RECURSIVE p (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM p), q (n) AS (SELECT 20 UNION ALL SELECT n + 1 FROM q)";
+    assert_eq!(first(&format!("{two} SELECT p.n FROM p JOIN q ON p.n = q.n LIMIT 1")), [20]);
     // With `UNION`, the same row doesn't come again.
     assert_eq!(first("WITH RECURSIVE r (n) AS (SELECT 1 UNION SELECT x FROM r JOIN edges ON id = n) SELECT count(*) FROM r"), [100]);
 }
@@ -313,18 +329,21 @@ fn memory_and_cancelling() {
     let grows = "WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r UNION ALL SELECT n + 2 FROM r) SELECT count(*) FROM r";
     let engine = Engine::new(Options { threads: 2, query_memory: 10 << 20, ..Default::default() });
     assert!(matches!(run(&engine, grows), Err(runtime::Error::QueryMemory(_))));
-    let stays = "WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT 1 - n FROM r) SELECT count(*) FROM r";
-    let cancel = Cancel::new();
-    let start = Instant::now();
-    let result = std::thread::scope(|scope| {
-        scope.spawn(|| {
-            std::thread::sleep(Duration::from_millis(100));
-            cancel.cancel();
+    // Generated code goes from round to round in the first one, and all rounds run at once in the second one. Each round of the last one is planned.
+    let engine = Engine::new(Options { threads: 2, query_memory: 4 << 30, ..Default::default() });
+    for stays in ["SELECT 1 UNION ALL SELECT 1 - n FROM r", "SELECT 'a' UNION ALL SELECT reverse(n) FROM r", "SELECT 1 UNION ALL SELECT max(n) OVER () FROM r"] {
+        let cancel = Cancel::new();
+        let start = Instant::now();
+        let result = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(50));
+                cancel.cancel();
+            });
+            engine.query_with(&format!("WITH RECURSIVE r (n) AS ({stays}) SELECT count(n) FROM r"), &cancel)
         });
-        engine.query_with(stays, &cancel)
-    });
-    assert!(matches!(result, Err(runtime::Error::Cancelled)));
-    assert!(start.elapsed() < Duration::from_secs(5), "it goes on for {:?}", start.elapsed());
+        assert!(matches!(result, Err(runtime::Error::Cancelled)), "{stays}: {:?}", result.map(|result| result.rows.len()));
+        assert!(start.elapsed() < Duration::from_secs(5), "{stays}: it goes on for {:?}", start.elapsed());
+    }
 }
 
 #[test]
@@ -367,10 +386,163 @@ fn types_of_both_parts() {
     // Sums of decimals get more digits.
     assert_eq!(values("9.5", "n + 1"), "9.5 10.5 11.5 12.5");
     assert_eq!(values("9.5", "n * 1000"), "9.5 9500.0 9500000.0 9500000000.0");
+    let too_many = "WITH RECURSIVE r (n, level) AS (SELECT 9.5, 0 UNION ALL SELECT n * 1000000, level + 1 FROM r WHERE level < 3) SELECT n FROM r";
+    assert!(run(&engine, too_many).err().unwrap().to_string().contains("out of range"));
     // If there's only null at first, the other part decides.
     assert_eq!(values("NULL", "'x' || level"), "NULL x0 x1 x2");
     assert_eq!(values("NULL", "coalesce(n + 1.5, 7)"), "NULL 7.0 8.5 10.0");
     assert_eq!(values("NULL", "coalesce(n, 0) + 5000000000"), "NULL 5000000000 10000000000 15000000000");
+    // The type of a subquery depends on that as well: at first, it has 32 bits.
+    assert_eq!(values("NULL", "coalesce((SELECT max(n + x) FROM (VALUES (1), (0)) AS e (x)), 5000000000)"), "NULL 5000000000 5000000001 5000000002");
+    assert_eq!(values("9.5", "(SELECT max(n * x) FROM (VALUES (1000), (0)) AS e (x))"), "9.5 9500.0 9500000.0 9500000000.0");
     assert_eq!(values("NULL", "NULL"), "NULL NULL NULL NULL");
     assert_eq!(values("1", "NULL"), "1 NULL NULL NULL");
+}
+
+// ---- All rounds at once ----
+
+/// Trees and graphs that are large enough for several threads, and for many rounds with few rows. `chain` leads from each row to the next one, `tree` has ten children for
+/// each row, `graph` connects 3,000 points at random, some of them with null, and `loops` has many small circles.
+fn large_tables() -> Vec<(&'static str, Vec<TestColumn>)> {
+    let mixed = |i: i64, below: i64| (i * 2_654_435_761 % 4_294_967_291) % below;
+    let ints = |name: &str, values: Vec<Option<i64>>| TestColumn { nullable: values.contains(&None), ..TestColumn::new(name, Type::Int32, values, false) };
+    let all = |rows: i64, value: &dyn Fn(i64) -> i64| (0..rows).map(|row| Some(value(row))).collect::<Vec<_>>();
+    let texts: Vec<String> = (0..500).map(|i| if i % 3 == 0 { format!("{i}") } else { format!("a name that doesn't fit into a number, {i}") }).collect();
+    let name = |rows: i64| TestColumn { name: "name".into(), ty: Type::Text, values: (0..rows).map(|row| (row % 11 > 0).then_some(row % 500)).collect(), texts: texts.clone(), nullable: true };
+    // In another order than the one of the numbers.
+    let shuffled = |row: i64, rows: i64| row * 7919 % rows;
+    const CHAIN: i64 = 5000;
+    const TREE: i64 = 60_000;
+    vec![
+        ("chain", vec![ints("id", all(CHAIN, &|row| shuffled(row, CHAIN))), ints("next", all(CHAIN, &|row| shuffled(row, CHAIN) + 1)), name(CHAIN)]),
+        ("tree", vec![ints("id", all(TREE, &|row| shuffled(row, TREE))), ints("parent", (0..TREE).map(|row| shuffled(row, TREE)).map(|id| (id > 0).then(|| (id - 1) / 10)).collect()), name(TREE)]),
+        ("graph", vec![ints("a", all(20_000, &|row| mixed(row, 3000))), ints("b", (0..20_000).map(|row| (row % 50 > 0).then(|| mixed(row + 77_777, 3000))).collect()), name(20_000)]),
+        ("loops", vec![ints("a", all(20_000, &|row| row)), ints("b", all(20_000, &|row| row / 5 * 5 + (row + 1) % 5)), name(20_000)]),
+    ]
+}
+
+const LARGE: [&str; 17] = [
+    // Many rounds with a single row.
+    "WITH RECURSIVE r (id, n) AS (SELECT 0, 0 UNION ALL SELECT c.next, n + 1 FROM r JOIN chain AS c ON c.id = r.id) SELECT count(*), sum(n), max(id) FROM r",
+    "WITH RECURSIVE r (id, last) AS (SELECT 4000, 'start' UNION ALL SELECT c.next, c.name FROM r JOIN chain AS c ON c.id = r.id) SELECT * FROM r",
+    // Few rounds, with up to 50,000 rows.
+    "WITH RECURSIVE r (id, level) AS (SELECT id, 0 FROM tree WHERE parent IS NULL UNION ALL SELECT t.id, level + 1 FROM r JOIN tree AS t ON t.parent = r.id) SELECT level, count(*), sum(id) FROM r GROUP BY level",
+    "WITH RECURSIVE r (id, name, path) AS (SELECT id, name, 'top' FROM tree WHERE parent IS NULL UNION ALL SELECT t.id, t.name, r.path || '/' || coalesce(t.name, '-') FROM r JOIN tree AS t ON t.parent = r.id) SELECT count(*), count(name), max(path), sum(length(path)) FROM r",
+    "WITH RECURSIVE r (id, name) AS (SELECT id, name FROM tree WHERE id < 100 UNION ALL SELECT t.id, r.name FROM r JOIN tree AS t ON t.parent = r.id WHERE t.id % 3 > 0) SELECT name, count(*) FROM r GROUP BY name",
+    // From many rows up to the top, and with a condition about both sides.
+    "WITH RECURSIVE r (start, id) AS (SELECT id, parent FROM tree UNION ALL SELECT start, t.parent FROM r JOIN tree AS t ON t.id = r.id) SELECT count(*), count(id), sum(start), sum(id) FROM r",
+    "WITH RECURSIVE r (id, sum) AS (SELECT id, 0::BIGINT FROM tree WHERE id < 10 UNION ALL SELECT t.id, r.sum + t.id FROM r JOIN tree AS t ON t.parent = r.id AND t.id > r.sum) SELECT count(*), sum(sum) FROM r",
+    // Without a match, with an outer join and with subqueries.
+    "WITH RECURSIVE r (id, level) AS (SELECT id, 0 FROM tree WHERE id % 7 = 0 UNION ALL SELECT t.parent, level + 1 FROM r LEFT JOIN tree AS t ON t.id = r.id AND t.id > 50 WHERE level < 8) SELECT level, count(*), count(id), sum(id) FROM r GROUP BY level",
+    "WITH RECURSIVE r (id, level) AS (SELECT id, 0 FROM tree UNION ALL SELECT id + 1, level + 1 FROM r WHERE level < 5 AND EXISTS (SELECT * FROM chain AS c WHERE c.next = r.id AND c.id % 3 > 0)) SELECT level, count(*), sum(id) FROM r GROUP BY level",
+    "WITH RECURSIVE r (id, level) AS (SELECT id, 0 FROM tree WHERE id < 6000 UNION ALL SELECT (SELECT max(b) FROM graph AS g WHERE g.a = r.id), level + 1 FROM r WHERE level < 4) SELECT level, count(id), sum(id) FROM r GROUP BY level",
+    // Two tables, one of which is looked up from the other one.
+    "WITH RECURSIVE r (id, level) AS (SELECT id, 0 FROM tree WHERE id < 1000 UNION ALL SELECT l.b, level + 1 FROM r JOIN graph AS g ON g.a = r.id JOIN loops AS l ON l.a = g.b WHERE level < 2) SELECT level, count(*), sum(id) FROM r GROUP BY level",
+    // Only rows that are new.
+    "WITH RECURSIVE r (id) AS (SELECT 5 UNION SELECT g.b FROM r JOIN graph AS g ON g.a = r.id) SELECT count(*), count(id), sum(id) FROM r",
+    "WITH RECURSIVE r (start, id) AS (SELECT a, a FROM loops UNION SELECT start, l.b FROM r JOIN loops AS l ON l.a = r.id) SELECT count(*), sum(start), sum(id) FROM r",
+    "WITH RECURSIVE r (id, name) AS (SELECT a, name FROM graph WHERE a < 20 UNION SELECT g.b, r.name FROM r JOIN graph AS g ON g.a = r.id WHERE g.a % 5 > 0) SELECT count(*), count(name), sum(id), max(name) FROM r",
+    // Only calculations, from one row and from many.
+    "WITH RECURSIVE r (n, x) AS (SELECT 0, 7::BIGINT UNION ALL SELECT n + 1, (x * 31 + n) % 1000003 FROM r WHERE n < 40000) SELECT count(*), sum(n), sum(x), max(x) FROM r",
+    "WITH RECURSIVE r (id, n) AS (SELECT id, 0 FROM tree UNION ALL SELECT id // 2, n + 1 FROM r WHERE id > 1) SELECT n, count(*), sum(id) FROM r GROUP BY n",
+    "WITH RECURSIVE r (n, f, even) AS (SELECT 1, 1.5::DOUBLE, false UNION ALL SELECT n + 1, f / 2 + n, n % 2 = 1 FROM r WHERE n < 6000) SELECT count(*), sum(n), max(f), min(f), count(*) FILTER (WHERE even) FROM r",
+];
+
+#[test]
+fn all_rounds_at_once() {
+    let tables = large_tables();
+    let directory = Directory::new("recursion-large");
+    let setup: String = tables.iter().map(|(name, columns)| create_named_table(name, columns, &directory.0)).collect();
+    let queries: Vec<String> = LARGE.iter().map(|query| query.to_string()).collect();
+    let expected = expected(&setup, &queries);
+    for (threads, first_rounds, without) in [(1, Some(0), vec![]), (4, Some(0), vec![]), (4, Some(3), vec![]), (3, None, vec![Optimization::RoundsAtOnce])] {
+        let optimizer = OptimizerOptions { without: without.iter().copied().collect(), first_rounds, ..Default::default() };
+        let mut engine = Engine::new(Options { threads, optimizer, query_memory: 1 << 30, record: true, ..Default::default() });
+        tables.iter().for_each(|(name, columns)| engine.add(*name, table(columns)));
+        for (query, expected) in queries.iter().zip(&expected) {
+            // Planning thousands of rounds takes too long.
+            if !without.is_empty() && (query.contains("JOIN chain") || query.contains("40000") || query.contains("6000)")) {
+                continue;
+            }
+            let result = run(&engine, query).unwrap_or_else(|error| panic!("{query}: {error}"));
+            let runs_at_once = result.record.iter().any(|note| note.text.contains("all rounds of query") && note.text.starts_with("part "));
+            // Some have fewer than three rounds.
+            assert!(runs_at_once == without.is_empty() || first_rounds == Some(3), "{query}: {:#?}", result.record.iter().map(|note| &note.text).collect::<Vec<_>>());
+            check(&format!("{query} -- {threads} threads, the first {first_rounds:?} rounds are planned, without {without:?}"), Ok(result), expected);
+        }
+    }
+}
+
+/// If only calculations are needed, rows come in the order of the rounds, however they run.
+#[test]
+fn rounds_are_in_order() {
+    let sql = "WITH RECURSIVE r (id, n) AS (SELECT * FROM (VALUES (10, 0), (20, 0), (30, 0)) UNION ALL SELECT id + 1, n + 1 FROM r WHERE n < 3 AND id <> 21) SELECT id FROM r";
+    for without in [vec![], vec![Optimization::RoundsAtOnce]] {
+        let engine = Engine::new(Options { optimizer: OptimizerOptions { without: without.into_iter().collect(), ..Default::default() }, ..Default::default() });
+        let ids: Vec<i64> = cells(&run(&engine, sql).unwrap()).into_iter().map(|row| row[0].as_ref().unwrap().number()).collect();
+        assert_eq!(ids, [10, 20, 30, 11, 21, 31, 12, 32, 13, 33]);
+    }
+}
+
+/// With `UNION`, rows are only the same if all of their values are, and not only their hashes. Here, there are just four of these.
+#[test]
+fn different_rows_with_the_same_hash() {
+    let groups = GroupOptions { hash_mask: 3 << 4, ..Default::default() };
+    let optimizer = OptimizerOptions { first_rounds: Some(0), ..Default::default() };
+    let engines = [Options { threads: 2, groups, optimizer: optimizer.clone(), ..Default::default() }, Options { optimizer: OptimizerOptions { without: [Optimization::RoundsAtOnce].into(), ..optimizer }, ..Default::default() }];
+    let mut engines = engines.map(Engine::new);
+    let text = |i: i64| (i % 7 > 0).then(|| if i % 2 == 0 { format!("{}", i % 9) } else { format!("a longer text with {}", i % 5) });
+    let numbers = |value: &dyn Fn(i64) -> Option<i64>| MemoryColumn::nullable(Type::Int32, &(0..300).map(value).collect::<Vec<_>>());
+    for engine in &mut engines {
+        let columns = vec![("a".into(), numbers(&|i| Some(i % 50))), ("b".into(), numbers(&|i| (i % 6 > 0).then_some(i * 7 % 50))), ("s".into(), MemoryColumn::text(&(0..300).map(text).collect::<Vec<_>>()))];
+        engine.add("edges", MemoryTable::new(columns));
+    }
+    for r in [
+        "SELECT a, s FROM edges WHERE a < 3 UNION SELECT e.b, e.s FROM r JOIN edges AS e ON e.a = r.n",
+        "SELECT a, NULL::VARCHAR FROM edges WHERE a < 3 UNION SELECT e.b, coalesce(e.s, '') FROM r JOIN edges AS e ON e.a = r.n",
+        "SELECT 0, '' UNION SELECT e.b, nullif(e.s, '1') FROM r JOIN edges AS e ON e.a = r.n",
+    ] {
+        let rows = |engine: &Engine| cells(&run(engine, &format!("WITH RECURSIVE r (n, s) AS ({r}) SELECT n, s FROM r ORDER BY n, s")).unwrap());
+        let (ours, expected) = (rows(&engines[0]), rows(&engines[1]));
+        assert!(expected.len() > 5 && ours == expected, "{r}: {} rows instead of {}", ours.len(), expected.len());
+    }
+}
+
+/// Threads add their rows in the order of the ones that these come from. So a query always returns the same, also with a limit. Each row only has a single match, because
+/// joins don't promise an order for several of them.
+#[test]
+fn threads_keep_the_order() {
+    let tables = large_tables();
+    let engine = |threads: usize| {
+        let mut engine = Engine::new(Options { threads, ..Default::default() });
+        tables.iter().for_each(|(name, columns)| engine.add(*name, table(columns)));
+        engine
+    };
+    let (one, several) = (engine(1), engine(4));
+    let up = "WITH RECURSIVE r (start, id, name) AS (SELECT id, parent, name FROM tree UNION ALL SELECT start, t.parent, t.name FROM r JOIN tree AS t ON t.id = r.id)";
+    let around = "WITH RECURSIVE r (start, id) AS (SELECT a, a FROM loops UNION SELECT start, l.b FROM r JOIN loops AS l ON l.a = r.id)";
+    let queries = [
+        format!("{up} SELECT start, id, name FROM r"), format!("{up} SELECT start, id FROM r LIMIT 100000"), format!("{up} SELECT start, id FROM r WHERE id % 7 = 3 LIMIT 12345"),
+        format!("{around} SELECT start, id FROM r"), format!("{around} SELECT start, id FROM r LIMIT 50000"),
+    ];
+    for query in &queries {
+        let expected = cells(&run(&one, query).unwrap());
+        assert!(expected.len() > 10_000, "{query}: {} rows", expected.len());
+        for _ in 0..3 {
+            assert!(cells(&run(&several, query).unwrap()) == expected, "{query}: other rows, or in another order");
+        }
+    }
+}
+
+/// Storing a large table for all rounds can need more memory than joining it with each of them. Then the query still works.
+#[test]
+fn tables_that_are_too_large_to_store() {
+    let mut engine = Engine::new(Options { threads: 2, query_memory: 2 << 20, record: true, ..Default::default() });
+    const ROWS: i64 = 400_000;
+    let ids: Vec<i64> = (0..ROWS).map(|row| row * 7919 % ROWS).collect();
+    let next: Vec<i64> = ids.iter().map(|id| id + ROWS / 4).collect();
+    engine.add("large", MemoryTable::new(vec![("id".into(), MemoryColumn::int64(&ids)), ("next".into(), MemoryColumn::int64(&next))]));
+    let result = run(&engine, "WITH RECURSIVE r (id) AS (SELECT 5::BIGINT UNION ALL SELECT l.next FROM r JOIN large AS l ON l.id = r.id) SELECT count(*), max(id) FROM r").unwrap();
+    assert_eq!(rows(&result), [[Some(5), Some((ROWS + 5) as i128)]]);
+    assert!(result.record.iter().any(|note| note.text.contains("each round has to run on its own")));
 }

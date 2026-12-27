@@ -37,9 +37,11 @@ impl QueryMemory {
 }
 
 impl<'a> Reservation<'a> {
-    /// The same for some more bytes.
-    pub fn add(&mut self, bytes: usize) -> Result<()> {
-        self.bytes += self.memory.reserve(bytes)?.keep();
+    /// The same for this many bytes, if they are more than before.
+    pub fn grow_to(&mut self, bytes: usize) -> Result<()> {
+        if bytes > self.bytes {
+            self.bytes += self.memory.reserve(bytes - self.bytes)?.keep();
+        }
         Ok(())
     }
 

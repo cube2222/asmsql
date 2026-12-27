@@ -484,6 +484,29 @@ fn rounds_are_in_order() {
     }
 }
 
+/// Strings of stored results count as well, for as long as these are there.
+#[test]
+fn memory_of_strings() {
+    let fits = |megabytes: usize, sql: &str| {
+        let mut engine = Engine::new(Options { threads: 2, query_memory: megabytes << 20, ..Default::default() });
+        engine.add("numbers", MemoryTable::new(vec![("n".into(), MemoryColumn::int64(&(0..200).collect::<Vec<_>>()))]));
+        match run(&engine, sql) {
+            Ok(_) => true,
+            Err(runtime::Error::QueryMemory(_)) => false,
+            Err(error) => panic!("{sql}: {error}"),
+        }
+    };
+    // Each of these takes 20 MB. Both are read twice, so they are stored.
+    let long = |start: &str| format!("SELECT n, lpad('{start}' || n, 100000, 'x') AS s FROM numbers");
+    let two = format!("WITH a AS ({}), b AS ({}) SELECT (SELECT max(s) FROM a), (SELECT min(s) FROM a), (SELECT max(s) FROM b), (SELECT min(s) FROM b)", long("a"), long("b"));
+    assert!(fits(200, &two));
+    assert!(!fits(35, &two));
+    // 100 rounds with 1 MB for each of them.
+    let rounds = "WITH RECURSIVE r (n, s) AS (SELECT 0, lpad('a', 1000000, 'x') UNION ALL SELECT n + 1, lpad(n || 'b', 1000000, 'x') FROM r WHERE n < 100) SELECT max(length(s)) FROM r";
+    assert!(fits(300, rounds));
+    assert!(!fits(80, rounds));
+}
+
 /// With `UNION`, rows are only the same if all of their values are, and not only their hashes. Here, there are just four of these.
 #[test]
 fn different_rows_with_the_same_hash() {

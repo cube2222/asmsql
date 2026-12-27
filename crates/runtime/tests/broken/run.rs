@@ -74,7 +74,9 @@ fn check(name: &str, files: &[Vec<u8>], before: &[String], queries: &[String], i
     println!("{MARK}file {name}");
     let paths: Vec<PathBuf> = (0..files.len()).map(|i| PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{}-{i}.parquet", std::process::id()))).collect();
     let run_all = |(side, pattern): (Side, u8)| {
-        let files: Vec<Vec<u8>> = files.iter().map(|file| if side == Side::Before { with_other_secret(file) } else { file.clone() }).collect();
+        // A single file has no secret, but it could have the same bytes by chance.
+        let is_other = side == Side::Before && files.len() > 1;
+        let files: Vec<Vec<u8>> = files.iter().map(|file| if is_other { with_other_secret(file) } else { file.clone() }).collect();
         if is_mapped {
             files.iter().zip(&paths).for_each(|(bytes, path)| std::fs::write(path, bytes).unwrap());
         }

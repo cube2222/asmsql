@@ -144,6 +144,11 @@ impl Rows {
         self.pieces.iter().map(|piece| &self.parts[piece.part][piece.numbers.clone()])
     }
 
+    /// How much memory the strings of the rows take.
+    pub(crate) fn size_of_texts(&self) -> usize {
+        self._texts.iter().map(Vec::capacity).sum()
+    }
+
     /// What the strings of the rows need.
     pub(crate) fn into_texts(self) -> Arc<dyn Any + Send + Sync> {
         Arc::new((self._texts, self._constants))

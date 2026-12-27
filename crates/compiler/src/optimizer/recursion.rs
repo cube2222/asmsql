@@ -218,7 +218,7 @@ impl Planner<'_> {
     /// The next part of a recursion that can run.
     pub(super) fn find_round(&self, number: usize, can_fail: Option<SubqueryId>) -> Option<(Part, Running)> {
         let Recursion { next, is_distinct, rounds, .. } = self.recursion(number).expect("it's a recursion");
-        if self.is_waiting(number) {
+        if self.is_waiting(number) || self.states[number].is_endless {
             return None;
         }
         let find = |query: usize| self.find(query, For::Query(query), self.store(query), can_fail);
@@ -476,7 +476,7 @@ impl State {
 
 impl Origin {
     /// Itself, or the tables that it's made of.
-    fn parts(&self) -> Vec<&Origin> {
+    pub(super) fn parts(&self) -> Vec<&Origin> {
         match self {
             Origin::Union { sides, .. } => sides.iter().flat_map(|side| side.origin.parts()).collect(),
             Origin::Unnested(of) => of.side.origin.parts(),

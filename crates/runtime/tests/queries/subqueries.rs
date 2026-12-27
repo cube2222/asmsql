@@ -12,11 +12,11 @@ use std::{
 // ---- Random queries ----
 
 /// All tables have the same columns, but different rows.
-const TABLES: [&str; 5] = ["a", "b", "c", "d", "e"];
+pub const TABLES: [&str; 5] = ["a", "b", "c", "d", "e"];
 
 /// Tables with few different values, so that subqueries often have a match, no match, or several ones. One of them is empty now and
 /// then.
-fn random_tables(random: &mut Random) -> Vec<Vec<TestColumn>> {
+pub fn random_tables(random: &mut Random) -> Vec<Vec<TestColumn>> {
     let has_empty = random.below(3) == 0;
     let empty = random.below(TABLES.len());
     let mut table = |number: usize| {

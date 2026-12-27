@@ -22,6 +22,7 @@ mod columns;
 mod conditions;
 mod duplicates;
 mod empty;
+mod endless;
 pub mod extremes;
 pub mod joins;
 mod inline;
@@ -41,6 +42,7 @@ pub use rules::Optimization;
 pub use source::Source;
 
 use crate::{Error, Expr, ExprKind, Facts, First, FirstOfEach, Known, Named, Origin, Plan, Program, Query, Result, SubqueryId, Type, Wanted};
+use endless::Check;
 use joins::Connections;
 use narrow::Attempt;
 use duplicates::Unique;
@@ -156,6 +158,10 @@ pub struct Planner<'a> {
     large: Vec<(Plan, usize)>,
     /// Why a recursion can't go on. That only matters if something needs more than the rounds before that.
     failure: Option<Error>,
+    /// What decides whether something needs a recursion that has no end.
+    check: Option<Check>,
+    /// Whether there are values that fail because they need one.
+    has_endless: bool,
     notes: Vec<String>,
 }
 
@@ -186,11 +192,15 @@ struct State {
     /// How many rounds were planned, how long they took together, and when the last one started.
     rounds: (usize, Duration),
     round_started: Option<Instant>,
+    /// If it's a recursion, whether it has no end.
+    is_endless: bool,
+    /// Rows that were looked for already, see [`Check`].
+    checked: Vec<Plan>,
 }
 
 impl State {
     fn new(before: Option<usize>) -> Self {
-        State { needs: Needs::default(), connections: None, passed: Rows::all(), is_as_early_as_possible: vec![], narrowed_by: vec![], before, is_separate: false, most: None, has_tried_outer: false, tried: 0, has_single_rounds: false, rounds: (0, Duration::ZERO), round_started: None }
+        State { needs: Needs::default(), connections: None, passed: Rows::all(), is_as_early_as_possible: vec![], narrowed_by: vec![], before, is_separate: false, most: None, has_tried_outer: false, tried: 0, has_single_rounds: false, rounds: (0, Duration::ZERO), round_started: None, is_endless: false, checked: vec![] }
     }
 }
 
@@ -230,6 +240,8 @@ enum For {
     Attempt(Attempt),
     /// These are all rounds that are left of a recursion, which is this query.
     Rounds(usize),
+    /// Whether there are any rows, see [`Check`].
+    Check,
 }
 
 /// Rules can only change so much. If they need more rounds than this, two of them undo each other's work.
@@ -255,6 +267,8 @@ impl<'a> Planner<'a> {
             named: HashMap::new(),
             large: vec![],
             failure: None,
+            check: None,
+            has_endless: false,
             notes: vec![],
         };
         planner.start()?;
@@ -264,7 +278,7 @@ impl<'a> Planner<'a> {
     /// Makes a new program with everything that's known by now.
     fn start(&mut self) -> Result<()> {
         (self.is_outdated, self.failure) = (false, None);
-        self.program = (self.front_end)(&self.known)?;
+        self.program = (self.front_end)(&self.known).map_err(|error| self.reason(error))?;
         self.states = self.program.queries.iter().map(|query| State::new(query.named.and_then(|named| self.named.get(&named)).map(|result| result.part))).collect();
         self.store_unrepeatable();
         Ok(())
@@ -280,11 +294,18 @@ impl<'a> Planner<'a> {
                 continue;
             }
             let found = match ready.peek() {
+                _ if let Some(check) = &self.check => self.find_check(check),
                 Some(_) => ready.find_map(|First { query, subquery, wanted }| self.find(query, For::Constant(subquery), Then::Constant(wanted, self.program.queries[query].types()[0]), None)),
                 None if self.is_outdated => None,
                 None => self.find(self.program.root, For::Result, Then::Return(self.program.queries[self.program.root].names.clone()), None),
             };
-            let Some((part, running)) = found else { return self.take_failure().map(|()| None) };
+            let Some((part, running)) = found else {
+                self.take_failure()?;
+                if self.avoid_endless()? {
+                    continue;
+                }
+                return Ok(None);
+            };
             #[cfg(debug_assertions)]
             part.plan.check().unwrap_or_else(|reason| panic!("part {} has a plan that nothing expects: {reason:.300}, in {}", part.number, self.describe(&part.plan)));
             self.note(|planner| planner.describe_part(part.number, &part.plan, &running.of, &part.then));
@@ -350,6 +371,7 @@ impl<'a> Planner<'a> {
             For::Query(query) => Some(*query),
             For::Attempt(attempt) => Some(attempt.reader),
             For::Rounds(recursion) => Some(*recursion),
+            For::Check => None,
             For::Constant(subquery) => self.program.first.iter().find(|first| first.subquery == *subquery).map(|first| first.query),
             For::Result => Some(self.program.root),
         }
@@ -388,6 +410,7 @@ impl<'a> Planner<'a> {
                 self.states[recursion].has_single_rounds = true;
             }
             (For::Rounds(_), Outcome::Unneeded) => {}
+            (For::Check, Outcome::Stored(stored)) => self.finish_check(stored.facts.most_rows > 0),
             (For::Query(query), Outcome::Stored(mut stored)) => {
                 let all = stored.all.take();
                 self.results.insert(part, Finished { stored, columns, unique: self.unique_columns(query) });
@@ -423,6 +446,24 @@ impl<'a> Planner<'a> {
     /// The same for one that has failed. If there's no other way, the statement fails as well.
     pub fn failed(&mut self, part: usize, error: Error) -> Result<()> {
         let Running { of, can_fail, .. } = self.running.remove(&part).expect("it was running");
+        let error = self.reason(error);
+        match of {
+            For::Rounds(number) if matches!(error, Error::Endless) => {
+                self.states[number].is_endless = true;
+                return Ok(());
+            }
+            // The recursion is still the reason if there's no other way.
+            For::Check => {
+                self.finish_check(true);
+                return Ok(());
+            }
+            // Its value needs another one that has no end.
+            For::Constant(subquery) if matches!(error, Error::Endless) && let Some(first) = self.program.first.iter().find(|first| first.subquery == subquery).copied() => {
+                self.fail_where_needed(first);
+                return Ok(());
+            }
+            _ => {}
+        }
         let is_about_values = error.is_about_row() || matches!(error, Error::SeveralRows | Error::SumOverflow);
         let Some(subquery) = can_fail.filter(|_| is_about_values) else {
             if !matches!(of, For::Rounds(_)) && self.query_of(&of).is_none_or(|query| !self.is_of_round(query)) {
@@ -432,12 +473,21 @@ impl<'a> Planner<'a> {
             self.failure = Some(error);
             return Ok(());
         };
-        // Then it only runs for what the query around it needs.
         self.note(|_| format!("part {part} failed: {error}. The subquery runs again for fewer rows"));
+        self.run_where_needed(subquery);
+        Ok(())
+    }
+
+    /// Runs a subquery again, only for the rows for which the query around it needs a value.
+    fn run_where_needed(&mut self, subquery: SubqueryId) {
         self.known.failed.insert(subquery);
         self.program.first.clear();
         self.is_outdated = true;
-        Ok(())
+    }
+
+    /// Why something failed. Values that have no end fail like any calculation.
+    fn reason(&self, error: Error) -> Error {
+        if self.has_endless && error.is_about_row() { Error::Endless } else { error }
     }
 
     /// Whether anything that's left can read the result of a part.
@@ -531,7 +581,7 @@ impl Planner<'_> {
 
     /// The queries whose results aren't just for others.
     fn targets(&self) -> impl Iterator<Item = usize> {
-        self.program.first.iter().map(|first| first.query).chain([self.program.root])
+        self.program.first.iter().map(|first| first.query).chain([self.program.root]).chain(self.check.as_ref().map(Check::query))
     }
 
     /// Runs the rules that go by what a query reads.

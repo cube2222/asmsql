@@ -324,7 +324,7 @@ So all of them are something for a night, now and then, mostly to check results.
 ## Goals
 
 - **On the closed part of SQLStorm, slower than DuckDB in at most 5%** of the queries, and never by more than 1.5x, except for very short ones. The first half of this is reached already on 2026-12-26, before the optimizer: 5% of 747 are slower, but 3% by more than 1.5x.
-- **All 16 pairs of the experiment** take at most 1.2 times as long as written by hand.
+- **All 16 pairs of the experiment** take at most 1.2 times as long as written by hand. 15 do since 2026-12-27, and most of them are within 3%. TPC-DS's Q22 takes 1.32 times as long, 21 instead of 16 ms, because both ways of grouping are measured first. DuckDB takes 29.
 - **Trying things never costs more than 5%,** also with data that's made to mislead it.
 - **Planning is worth its time.** Kuba thinks that even 1 to 2 ms would mostly be fine, and that we shouldn't leave out something useful just to be faster than that. (2026-12-26) It's an analytical tool, so it hardly matters if a query of 1 ms takes 2, as long as longer ones get noticeably faster. (Kuba, 2026-12-26) Before, the goal was at most 0.3 ms at the start for half of TPC-DS's queries.
 - **Nothing returns other results.**

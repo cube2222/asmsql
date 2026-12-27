@@ -253,8 +253,9 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
         next: pointer(f, offset_of!(GroupState, pieces)),
         end: pointer(f, offset_of!(GroupState, pieces_end)),
         far: pointer(f, offset_of!(GroupState, far_pieces)),
+        shift: number(f, offset_of!(GroupState, piece_shift)),
     });
-    let place = uses(|s| matches!(s, Step::Place(_) | Step::AppendText { .. } | Step::OnlyPiece { .. })).then(|| number(f, offset_of!(GroupState, place)));
+    let place = uses(|s| matches!(s, Step::Place(_) | Step::AppendText { .. } | Step::OnlyPiece { .. } | Step::OnlyShort { .. })).then(|| number(f, offset_of!(GroupState, place)));
     let strings = uses(|s| matches!(s, Step::Concat { .. })).then(|| pointer(f, offset_of!(GroupState, strings)));
     let valid = uses(|s| matches!(s, Step::Concat { .. } | Step::Valid(_))).then(|| {
         let none = f.mov_x_imm(0);
@@ -784,13 +785,18 @@ impl Generator<'_> {
                 let piece = self.pieces.expect("there are some").single(self.f, text, present, place, separator);
                 (out, some(piece))
             }
-            Step::MergePieces { field, part } => {
+            Step::OnlyShort { out, text, is_last } => {
+                let Scalar { number: first, present } = get(&text[0]);
+                let place = is_last.then(|| self.place_of_row());
+                (out, some(Pieces::only(self.f, first, present, place)))
+            }
+            Step::MergePieces { field, part, separator } => {
                 let part = part.each_ref().map(|value| f.variable(get(value).number));
                 self.keep_values(&self.steps[number + 1..]);
                 let (f, table) = (&mut *self.f, self.table.as_ref().unwrap());
                 let of_group = f.add_bytes(table.group, self.made.fields[*field].offset);
                 let of_group = f.variable(of_group);
-                return self.pieces.expect("there are some").merge(f, of_group, part);
+                return self.pieces.expect("there are some").merge(f, of_group, part, separator);
             }
             Step::OnlyGroup => {
                 let table = self.table.as_ref().unwrap();

@@ -101,6 +101,9 @@ pub struct GroupState {
     pub pieces: *mut u8,
     pub pieces_end: *mut u8,
     pub far_pieces: *mut Piece,
+    /// Two rows can be in the same piece if their places are the same after shifting them by this: `PLACES_IN_MORSEL`, or 63 if everything that's added comes
+    /// after what's there already.
+    pub piece_shift: u64,
     /// For [`Input::Numbered`].
     pub windows: *const WindowState,
 }

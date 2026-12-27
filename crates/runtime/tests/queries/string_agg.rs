@@ -1,7 +1,7 @@
 //! `string_agg`: with any order, with each text only once, and within all kinds of queries.
 
 use crate::{common::*, memory::table, subqueries::{compare_fixed, compare_rewritten}};
-use runtime::{Engine, Error, MemoryColumn, MemoryTable, Options, Type};
+use runtime::{Engine, Error, GroupOptions, MemoryColumn, MemoryTable, MergeEarly, Options, Type};
 use std::collections::BTreeMap;
 
 /// The rows of a table that has texts of one kind.
@@ -265,6 +265,29 @@ fn in_the_order_of_a_file() {
     };
     let expected = expected(setup, &queries(" ORDER BY i"));
     for (name, mut engine) in grouping_engines() {
+        engine.add("t", engine.open(&[&path]).unwrap());
+        for (sql, expected) in queries("").iter().zip(&expected) {
+            check(&format!("{sql} -- {name}"), engine.query(sql), expected);
+        }
+    }
+}
+
+/// So many groups that each row group only has a few rows of them. Their rows go to partitions, which are then merged in the order of the file. Most texts are short,
+/// and many groups only have one.
+#[test]
+fn many_groups_in_the_order_of_a_file() {
+    let directory = Directory::new("string-agg-many");
+    let path = directory.0.join("t.parquet");
+    let setup = "CREATE TABLE t AS SELECT i, (hash(i) % 400000)::INT AS many, (hash(i) % 30000)::INT AS some, (hash(i) % 9000)::INT AS few, CASE WHEN hash(i + 1) % 9 > 0 THEN i || repeat('-', CASE WHEN i % 7 = 0 THEN i % 30 WHEN i % 997 = 0 THEN 400 ELSE 0 END) END AS s FROM range(600000) AS r(i);\n";
+    duckdb(&format!("{setup}COPY t TO '{}' (FORMAT parquet, ROW_GROUP_SIZE 61440);\n", path.display()));
+    let queries = |order: &str| {
+        let call = format!("string_agg(s, ', '{order})");
+        ["many", "some", "few"].map(|key| format!("SELECT {key}, {call}, count(*) FROM t WHERE {key} % 3 = 0 GROUP BY {key}"))
+    };
+    let expected = expected(setup, &queries(" ORDER BY i"));
+    let tiny = GroupOptions { table_size: 1 << 16, merge_size: 1 << 14, ..GroupOptions::default() };
+    for (name, threads, groups) in [("one thread", 1, GroupOptions::default()), ("four threads", 4, GroupOptions::default()), ("small partitions", 4, tiny.clone()), ("merged early", 3, GroupOptions { merge_early: MergeEarly::Always, ..tiny })] {
+        let mut engine = Engine::new(Options { threads, groups, ..Default::default() });
         engine.add("t", engine.open(&[&path]).unwrap());
         for (sql, expected) in queries("").iter().zip(&expected) {
             check(&format!("{sql} -- {name}"), engine.query(sql), expected);

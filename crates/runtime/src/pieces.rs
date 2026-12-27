@@ -4,7 +4,7 @@ use crate::{Result, kernels::compile, limit::QueryMemory, text::Texts};
 use backend::Kernel;
 use compiler::{
     ConstantText, GroupState, Layout, TEXT_SLACK, Text,
-    pieces::{COPIES_AHEAD, Copy, CopyFn, Far, FinishTexts, FinishTextsFn, Merged, Part, Piece, copy_pieces, least_room},
+    pieces::{self, COPIES_AHEAD, Copy, CopyFn, Far, FinishTexts, FinishTextsFn, Merged, Part, Piece, copy_pieces, least_room},
 };
 use std::{arch::asm, ops::Range, ptr::{null, null_mut}};
 
@@ -58,9 +58,12 @@ impl<'a> PieceRoom<'a> {
     /// # Safety
     /// There has to be such a group, and its pieces.
     pub unsafe fn copy_again(&mut self, fields: *mut u8, separator: &ConstantText) -> Result<()> {
-        let part = fields.cast::<Part>();
+        let pieces::Texts { part, only } = unsafe { &mut *fields.cast() };
+        if *only != 0 {
+            return Ok(());
+        }
         let mut before = null();
-        for piece in unsafe { compiler::pieces::pieces_of(*part) } {
+        for piece in unsafe { pieces::pieces_of(*part) } {
             let [bytes, rest] = unsafe { Piece::bytes(piece, separator.bytes()) };
             let len = bytes.len() + rest.len();
             let new = self.texts.allocate((size_of::<Piece>() + len).next_multiple_of(8))?.cast::<Piece>();
@@ -72,7 +75,7 @@ impl<'a> PieceRoom<'a> {
             }
             before = new;
         }
-        unsafe { *part = Part { merged: null(), piece: before } };
+        *part = Part { merged: null(), piece: before };
         Ok(())
     }
 

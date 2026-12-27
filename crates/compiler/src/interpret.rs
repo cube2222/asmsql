@@ -384,11 +384,13 @@ impl Row<'_> {
                     });
                     (out, Some(piece.unwrap_or(0)))
                 }
-                Step::MergePieces { field, part } => {
+                // Short texts are pieces as well here.
+                Step::OnlyShort { out, .. } => (out, Some(0)),
+                Step::MergePieces { field, part, .. } => {
                     let group = results.table.get_mut(self.group.as_ref().unwrap()).unwrap();
                     let start = group.len() + field - self.layout.fields.len();
                     let part = part.each_ref().map(number);
-                    if part != [0; 2] {
+                    if part != [0; 3] {
                         results.pieces.push([group[start], group[start + 1], part[0], part[1]].map(|number| number as u64).into());
                         (group[start], group[start + 1]) = (results.pieces.last().unwrap().as_ptr() as i64, 0);
                     }

@@ -854,8 +854,8 @@ impl<S: Source> Builder<'_, S> {
             }
             State::Texts { value: expr, separator } => {
                 let text = self.numbers_of_row(steps, expr).try_into().expect("text has two numbers");
-                let zero = steps.constant(0, Type::Int64);
-                return Some(vec![zero, steps.add(|out| Step::OnlyPiece { out, text, separator: separator.clone() }), zero]);
+                let [first, last] = [false, true].map(|is_last| steps.add(|out| Step::OnlyShort { out, text, is_last }));
+                return Some(vec![first, steps.add(|out| Step::OnlyPiece { out, text, separator: separator.clone() }), last]);
             }
         };
         Some(vec![value])
@@ -881,8 +881,9 @@ impl Stored {
             let value = values.try_into().expect("they have three fields");
             return steps.push(Step::RaiseText { field: kept.fields.start, value, largest });
         }
-        if let Merge::Pieces = self.layout.fields[kept.fields.start].merge {
-            return steps.push(Step::MergePieces { field: kept.fields.start, part: [values[0], values[1]] });
+        if let State::Texts { separator, .. } = &kept.state {
+            let part = values.try_into().expect("they have three fields");
+            return steps.push(Step::MergePieces { field: kept.fields.start, part, separator: separator.clone() });
         }
         if let Merge::Spread = self.layout.fields[kept.fields.start].merge {
             let [count, start, sum, squares] = values.try_into().expect("they have four fields");

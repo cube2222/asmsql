@@ -132,7 +132,7 @@ const SEPARATOR: &[u8] = b"\x01";
 /// All texts of a part of a group, with a separator after each of them. In the tests, their places aren't different, so they are sorted. `None` if there are none.
 fn sorted_texts(part: &[i64]) -> Option<Vec<u8>> {
     let mut texts: Vec<u8> = vec![];
-    texts.extend(unsafe { pieces::joined(pieces::Part { merged: part[0] as *const _, piece: part[1] as *const _ }, SEPARATOR) }?);
+    texts.extend(unsafe { pieces::joined(part.as_ptr().cast::<pieces::Texts>().read(), SEPARATOR) }?);
     let mut texts: Vec<&[u8]> = texts.split(|byte| *byte == SEPARATOR[0]).collect();
     texts.sort();
     Some(texts.into_iter().flat_map(|text| [text, SEPARATOR]).flatten().copied().collect())
@@ -155,7 +155,7 @@ fn with_found(mut group: Vec<i64>, layout: &Layout) -> Vec<i64> {
             let bytes: Vec<u8> = piece.iter().flat_map(|word| word.to_le_bytes()).collect();
             OTHERS.of(&bytes, bytes.len()).as_ptr() as i64
         });
-        group[at..at + 2].copy_from_slice(&[0, piece.unwrap_or(0)]);
+        group[at..at + 3].copy_from_slice(&[0, piece.unwrap_or(0), 0]);
     }
     for &at in &layout.texts {
         let text = found(&group[at..]);
@@ -1973,6 +1973,7 @@ impl Memory {
             pieces: null_mut(),
             pieces_end: null_mut(),
             far_pieces: null_mut(),
+            piece_shift: PLACES_IN_MORSEL as u64,
             windows: null_mut(),
         });
         memory

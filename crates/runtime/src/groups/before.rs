@@ -132,11 +132,17 @@ impl<'a> EarlyWorker<'a> {
         self.collector.shared.options.groups.table_size / self.collector.shared.layout().size / 2
     }
 
-    /// Lets the table grow until it has all groups of a trial, or goes back to the usual size. It has to be empty.
-    pub fn set_trial(&mut self, is_trial: bool) -> Result<()> {
+    /// Lets the table grow until it has all groups of a trial.
+    pub fn start_trial(&mut self) {
+        self.collector.table_size = usize::MAX;
+    }
+
+    /// Goes back to the usual size. All groups have to be [passed on](Self::pass_on) already.
+    pub fn end_trial(&mut self) -> Result<()> {
         let EarlyWorker { collector, .. } = self;
+        assert!(collector.table.used == 0 && collector.partitions.is_none(), "a trial passes on all of its groups");
         let of = collector.shared;
-        collector.table_size = if is_trial { usize::MAX } else { of.options.groups.table_size };
+        collector.table_size = of.options.groups.table_size;
         if collector.table.bytes() > collector.table_size {
             collector.table = of.table(START_SLOTS)?;
         }
@@ -148,6 +154,7 @@ impl<'a> EarlyWorker<'a> {
         let EarlyWorker { shared, collector, passing, .. } = self;
         let of = collector.shared;
         if let Some(mut partitions) = collector.partitions.take() {
+            collector.window.start_empty();
             let tables = [std::mem::replace(&mut collector.table, of.table(START_SLOTS)?)];
             let mut merger = Merger::new(of)?;
             for (number, chunks) in partitions.finish().iter_mut().enumerate() {

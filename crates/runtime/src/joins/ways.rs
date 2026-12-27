@@ -357,8 +357,8 @@ impl<'a, S: Sink> Worker<'a, S> {
             self.usual.inner = after.inner.take();
             self.usual.inner.start_table(0);
         }
-        if next.is_early {
-            self.groups.set_trial(next.is_trial)?;
+        if next.is_early && next.is_trial {
+            self.groups.start_trial();
         }
         // Nothing has run yet before the first one.
         let is_first = self.turn.batches == 0;
@@ -388,6 +388,7 @@ impl<'a, S: Sink> Worker<'a, S> {
         // A trial has to show how long all of it takes. Otherwise, groups can still get more rows.
         if let Worker { groups, after: Some(after), taken, turn: Turn { is_early: true, is_trial: true, .. }, .. } = self {
             groups.pass_on(&mut |columns, rows| look_up(after, taken, columns, rows))?;
+            groups.end_trial()?;
         }
         self.taken.time = (self.taken.time + working_time() - self.start).saturating_sub(self.taken.after);
         (self.taken.capacity, self.taken.has_partitions) = (self.groups.capacity(), self.groups.has_partitions());

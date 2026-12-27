@@ -69,8 +69,15 @@ impl<'a> Reader<'a> {
         bytes
     }
 
+    /// Most of them have a single byte.
+    #[inline(always)]
     pub fn varint(&mut self) -> u64 {
-        let (mut value, mut shift) = (0, 0);
+        let first = self.byte() as u64;
+        if first < 0x80 { first } else { self.longer_varint(first & 0x7f) }
+    }
+
+    fn longer_varint(&mut self, mut value: u64) -> u64 {
+        let mut shift = 7;
         loop {
             let b = self.byte();
             value |= ((b & 0x7f) as u64) << shift;

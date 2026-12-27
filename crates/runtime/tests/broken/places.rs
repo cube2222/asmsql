@@ -259,7 +259,7 @@ pub const PLACES: &[(&str, Expected, fn() -> Place)] = &[
     ("decimals without bytes", Safe, || of(vec![Chunk { meaning: Some(5), digits: (3, 2), ..chunk(FIXED_LEN_BYTE_ARRAY, vec![data_page(10, PLAIN, vec![])]) }], 10)),
     ("decimals with a negative size", Safe, || of(vec![Chunk { type_len: -8, meaning: Some(5), digits: (3, 2), ..chunk(FIXED_LEN_BYTE_ARRAY, vec![data_page(10, PLAIN, vec![0; 100])]) }], 10)),
     ("bounds that are wrong", Safe, || {
-        let values = (0..3000).map(|i| (i * 0x1234_5678_9abc_def1_i64).rotate_left(i as u32));
+        let values = (0..3000_i64).map(|i| i.wrapping_mul(0x1234_5678_9abc_def1).rotate_left(i as u32));
         of(vec![with_wrong_bounds(chunk(INT64, vec![data_page(3000, PLAIN, numbers(values))]))], 3000)
     }),
     // Text can need more bytes than it could have within the bounds.

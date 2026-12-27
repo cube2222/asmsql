@@ -176,13 +176,15 @@ impl Counts {
             1
         };
         let mut next: [u16; 256] = self.counts.map(|count| count.unsigned_abs());
+        // This runs for every entry of every table, and everything is small, so it doesn't need checks for overflow.
+        let most_bits = (self.bits as u32).wrapping_sub(31);
         for entry in 0..size {
             let symbol = symbols[entry.wrapping_mul(factor) % size % MOST_ENTRIES];
             let next = &mut next[symbol as usize];
             // Those with a lower number need more bits.
-            let bits = self.bits as u32 + (*next as u32 | 1).leading_zeros() - 31;
-            set(entry, symbol, bits, ((*next as usize) << bits) - size);
-            *next += 1;
+            let bits = most_bits.wrapping_add((*next as u32 | 1).leading_zeros());
+            set(entry, symbol, bits, (*next as usize).wrapping_shl(bits).wrapping_sub(size));
+            *next = next.wrapping_add(1);
         }
     }
 
@@ -193,7 +195,7 @@ impl Counts {
         let mut symbols = [Entry::default(); 256];
         symbols[..SYMBOLS[kind].len()].copy_from_slice(SYMBOLS[kind]);
         let table = &mut states[first..first + (1 << self.bits)];
-        self.entries(|entry, symbol, bits, next| table[entry] = symbols[symbol as usize].with_next(first + next, bits));
+        self.entries(|entry, symbol, bits, next| table[entry] = symbols[symbol as usize].with_next(first.wrapping_add(next), bits));
         self.bits
     }
 }
@@ -305,7 +307,7 @@ impl Codes {
     /// Builds the table for pairs, if at least this part of the entries would have two symbols.
     pub fn add_pairs(&mut self, least: f32) {
         // What the entries of a symbol are without the symbol itself only depends on the length of its code.
-        let mut seconds = [0_u32; 1 << PAIR_BITS];
+        let (mut seconds, unused) = ([0_u32; 1 << PAIR_BITS], PAIR_BITS - self.bits);
         let mut count = 0;
         for length in 1..=self.bits {
             if self.lengths[length] == 0 {
@@ -314,11 +316,12 @@ impl Codes {
             let entries = &mut seconds[Self::entries(length)];
             let mut twice = 0;
             for (i, entry) in entries.iter_mut().enumerate() {
-                let second = self.singles[(i << length) >> (PAIR_BITS - self.bits)];
-                let both = length as u32 + (second & 0xff) as u32;
+                // The same as for `Counts::entries`.
+                let second = self.singles[i.wrapping_shl(length as u32) >> unused];
+                let both = (length as u32).wrapping_add((second & 0xff) as u32);
                 let fits = both <= PAIR_BITS as u32;
                 *entry = if fits { pair([0, (second >> 8) as u8], 2, both) } else { pair([0; 2], 1, length as u32) };
-                twice += fits as usize;
+                twice = usize::wrapping_add(twice, fits as usize);
             }
             count += twice * self.lengths[length];
         }

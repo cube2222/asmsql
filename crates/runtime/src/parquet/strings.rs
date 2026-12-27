@@ -72,7 +72,7 @@ impl StringBuffers {
     }
 }
 
-const TOO_LONG: &str = "a string is longer than its page";
+const TOO_LONG: &str = "a string is longer than what's there";
 
 /// All strings of a batch have to fit into this, if they are put together.
 const MOST_IN_BATCH: usize = 4 << 30;
@@ -115,9 +115,10 @@ impl Lengths {
     }
 }
 
-/// They can be far larger than their page.
+/// Together, they can be far longer than their page. But there are never enough of them for more than 64 bits, and with a check for that, the CPU
+/// couldn't add up several at once.
 fn sum(lengths: &[u32]) -> usize {
-    lengths.iter().map(|len| *len as usize).sum()
+    lengths.iter().fold(0, |sum: usize, len| sum.wrapping_add(*len as usize))
 }
 
 /// How many of the strings are in the first `room` bytes.
@@ -144,7 +145,7 @@ fn run(decoder: TextDecoder, mut input: TextInput, to: &mut [Text]) -> *const u8
     input.next
 }
 
-const NO_INPUT: TextInput = TextInput { next: null(), end: null(), lengths: null(), shared: null(), before: null(), buffer: null_mut() };
+const NO_INPUT: TextInput = TextInput { next: null(), end: null(), lengths: null(), shared: null(), before: null(), before_len: 0, buffer: null_mut() };
 
 impl<'a> Strings<'a> {
     /// Unless only their lengths come first, they have to be in one piece.
@@ -211,12 +212,9 @@ impl<'a> Strings<'a> {
                 let (left_out, rest) = (sum(shared), sum(lengths));
                 require(rest <= bytes.in_one_piece(), TOO_LONG);
                 require(left_out <= MOST_IN_BATCH, "the strings of a page need too much memory");
-                // Each string can only share what the one before it has. The sums can't wrap around, as both parts have less than 32 bits.
-                let lens = shared.iter().zip(lengths).map(|(shared, len)| *shared as u64 + *len as u64);
-                let are_there = shared[1..].iter().zip(lens).fold(true, |all, (shared, before)| all & (*shared as u64 <= before));
-                require(are_there && shared[0] as usize <= before.len() - TEXT_DECODE_SLACK, "a string shares more with the one before than that has");
                 let (next, buffer) = (bytes.start(), buffers.memory.take(left_out + rest));
-                let input = TextInput { next, lengths: lengths.as_ptr(), shared: shared.as_ptr(), before: before.as_ptr(), buffer, ..NO_INPUT };
+                let before_len = before.len() - TEXT_DECODE_SLACK;
+                let input = TextInput { next, lengths: lengths.as_ptr(), shared: shared.as_ptr(), before: before.as_ptr(), before_len, buffer, ..NO_INPUT };
                 let end = run(TextDecoder::Shared, input, to);
                 bytes.skip(end.addr() - next.addr());
                 // The memory may be gone when the next string needs this one.

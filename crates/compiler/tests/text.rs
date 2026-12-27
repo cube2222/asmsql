@@ -1077,7 +1077,7 @@ fn strings_that_are_too_long() {
             }
             let end = page[..page.len() - TEXT_DECODE_SLACK].as_ptr_range().end;
             let mut texts = vec![Text::default(); strings.len()];
-            let mut input = TextInput { next: page.as_ptr(), end, lengths: lengths.as_ptr(), shared: null(), before: null(), buffer: null_mut() };
+            let mut input = TextInput { next: page.as_ptr(), end, lengths: lengths.as_ptr(), shared: null(), before: null(), before_len: 0, buffer: null_mut() };
             let range = |start: usize, len: usize| start..start + len;
             let ranges = [
                 range(&raw const input as usize, size_of::<TextInput>()),
@@ -1090,6 +1090,38 @@ fn strings_that_are_too_long() {
             // Together, they are longer than the page now.
             assert_eq!(result, 1, "{decoder:?}, seed {seed}");
         }
+    }
+}
+
+/// The same for a string that leaves out more bytes than there are in the one before.
+#[test]
+fn strings_that_share_too_much() {
+    let code = TextDecoder::Shared.generate();
+    for seed in 0..100 {
+        let mut random = Random(seed);
+        let strings = strings(&mut random);
+        let Stored { page, lengths, mut shared, .. } = Stored::new(&strings, TextDecoder::Shared, &mut random);
+        let wrong = random.below(strings.len());
+        let len = if wrong == 0 { 0 } else { strings[wrong - 1].len() };
+        shared[wrong] = (len as u32 + 1).saturating_add((random.next() >> (32 + random.below(32))) as u32);
+        // As much as the strings before it need.
+        let mut buffer = vec![0u8; strings[..wrong].iter().map(Vec::len).sum::<usize>() + TEXT_DECODE_SLACK];
+        let mut texts = vec![Text::default(); strings.len()];
+        let before = [0u8; TEXT_DECODE_SLACK];
+        let mut input = TextInput { next: page.as_ptr(), end: null(), lengths: lengths.as_ptr(), shared: shared.as_ptr(), before: before.as_ptr(), before_len: 0, buffer: buffer.as_mut_ptr() };
+        let range = |start: usize, len: usize| start..start + len;
+        let ranges = [
+            range(&raw const input as usize, size_of::<TextInput>()),
+            range(page.as_ptr() as usize, page.len()),
+            range(before.as_ptr() as usize, before.len()),
+            range(buffer.as_ptr() as usize, buffer.len()),
+            range(lengths.as_ptr() as usize, 4 * lengths.len()),
+            range(shared.as_ptr() as usize, 4 * shared.len()),
+            range(texts.as_ptr() as usize, size_of_val(&texts[..])),
+            range(&raw const STATIC as usize - (16 << 20), 32 << 20),
+        ];
+        let result = unsafe { code.interpret(&[&raw mut input as u64, texts.len() as u64, texts.as_mut_ptr() as u64], &ranges) };
+        assert_eq!(result, 1, "seed {seed}");
     }
 }
 
@@ -1111,7 +1143,7 @@ fn stored_strings() {
                 let len = if decoder == TextDecoder::Shared { strings.iter().map(Vec::len).sum() } else { 0 };
                 let mut buffer = vec![0x55u8; len + TEXT_DECODE_SLACK + 8];
                 let mut texts = vec![Text::default(); strings.len() + 1];
-                let mut input = TextInput { next: start, end, lengths: null(), shared: null(), before: page.as_ptr(), buffer: buffer.as_mut_ptr() };
+                let mut input = TextInput { next: start, end, lengths: null(), shared: null(), before: page.as_ptr(), before_len: 0, buffer: buffer.as_mut_ptr() };
                 let mut done = 0;
                 while done < strings.len() {
                     let count = 1 + random.below(strings.len() - done);
@@ -1135,7 +1167,8 @@ fn stored_strings() {
                     }
                     done += count;
                     input.buffer = buffer.as_mut_ptr().wrapping_add(strings[..done].iter().map(Vec::len).sum());
-                    input.before = input.buffer.wrapping_sub(strings[done - 1].len());
+                    input.before_len = strings[done - 1].len();
+                    input.before = input.buffer.wrapping_sub(input.before_len);
                 }
                 assert_eq!(input.next, end, "{decoder:?}");
                 assert!(texts[done] == Text::default() && buffer.ends_with(&[0x55; 8]), "{decoder:?} wrote too much");

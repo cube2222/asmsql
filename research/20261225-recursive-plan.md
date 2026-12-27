@@ -107,11 +107,11 @@ Source: `cargo bench -p cli -- "recursion, "`
 
 From the last report of the agent that built it:
 
-- **The order of rows can change from run to run,** if the recursion looks up rows in large tables. How many rounds are planned one by one at the start depends on measured time, and those return the rows of a join in another order. 12 runs of one query gave two different orders. So a `LIMIT` without `ORDER BY` can return other rows each time. We don't [promise an order](../clarifications.md#order-of-rows) for joins.
+- **The order of rows can change from run to run,** if the recursion looks up rows in large tables. How many rounds are planned one by one at the start depends on measured time, and those return the rows of a join in another order. 12 runs of one query gave two different orders. So a `LIMIT` without `ORDER BY` can return other rows each time. We don't [promise an order](../clarifications.md#order-of-rows) for joins, and Kuba decided on 2026-12-27 that this is fine here as well.
 - **Recursions with the name twice,** or with `DISTINCT`, a window function or a `LIMIT` inside, are still planned round by round. What a round costs there wasn't measured.
 - **The limits come from this machine,** such as 3 ns for storing a row. Nothing was tried on the M4 or macOS.
 
-**On SQLStorm's open recursive queries,** none of the results differs from DuckDB's: 165 are the same, and for 59, there's nothing to compare with, mostly because DuckDB runs out of memory on the data of the Join Order Benchmark. We're slower than DuckDB in three of them: tpch/30216, tpch/34176, and job/34468 (3.2 against 0.8 s). Another one, tpcds/24335, doesn't finish within 60 s, because of a `LEFT JOIN` and not of its recursion.
+**On SQLStorm's open recursive queries,** none of the results differs from DuckDB's: 165 are the same, and for 59, there's nothing to compare with. 43 of these are on the data of the Join Order Benchmark, where DuckDB ran out of memory in most of those that the agent looked at. We're slower than DuckDB in three of them: tpch/30216, tpch/34176, and job/34468 (3.2 against 0.8 s). Another one, tpcds/24335, doesn't finish within 60 s, because of a `LEFT JOIN` and not of its recursion.
 
 ## Steps
 

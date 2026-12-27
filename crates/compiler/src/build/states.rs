@@ -225,7 +225,7 @@ impl State {
     }
 
     /// How its numbers are stored, and what happens to them when two parts of a group are merged.
-    fn fields(&self, facts: &Facts) -> Vec<(FieldType, Merge)> {
+    pub fn fields(&self, facts: &Facts) -> Vec<(FieldType, Merge)> {
         let unsigned = |is_small| if is_small { FieldType::Unsigned32 } else { FieldType::Int64 };
         match self {
             State::Rows | State::Values(_) => vec![(unsigned(has_few_rows(facts)), Merge::Add)],
@@ -249,6 +249,21 @@ impl State {
             State::Values(exprs) => exprs.iter().collect(),
             State::Sum(value) | State::FloatSum(value) | State::Halves(value) | State::Spread(value) => vec![value],
             State::Extreme { value, .. } | State::ExtremeText { value, .. } | State::Texts { value, .. } => vec![value],
+        }
+    }
+
+    /// The same about something else.
+    pub fn map(&self, change: &dyn Fn(&Expr) -> Expr) -> State {
+        match self {
+            State::Rows => State::Rows,
+            State::Values(values) => State::Values(values.iter().map(change).collect()),
+            State::Sum(value) => State::Sum(change(value)),
+            State::FloatSum(value) => State::FloatSum(change(value)),
+            State::Spread(value) => State::Spread(change(value)),
+            State::Halves(value) => State::Halves(change(value)),
+            State::Extreme { value, largest } => State::Extreme { value: change(value), largest: *largest },
+            State::ExtremeText { value, largest } => State::ExtremeText { value: change(value), largest: *largest },
+            State::Texts { value, separator } => State::Texts { value: change(value), separator: separator.clone() },
         }
     }
 

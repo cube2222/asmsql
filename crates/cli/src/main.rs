@@ -4,20 +4,22 @@
 //! sqlasm "SELECT sum(v), count(*) FROM 'ints.parquet' WHERE a < 500000"
 //! ```
 
-use runtime::{Engine, Options, QueryResult, allow_many_files, use_large_regions};
+use runtime::{Engine, GroupsFirst, Optimization, Options, QueryResult, allow_many_files, use_large_regions};
 use std::{
     io::{self, BufWriter, Write},
     process::ExitCode,
     time::Instant,
 };
 
-const USAGE: &str = "usage: sqlasm [--timing] [--query-memory <megabytes>] [--sample <rows>] <query>
+const USAGE: &str = "usage: sqlasm [--timing] [--record] [--without <optimization>] [--groups-first <always or never>] [--query-memory <megabytes>] [--sample <rows>] <query>
 
 Tables are paths of files, such as 'hits.parquet', 'hits_*.parquet' or 's3://bucket/hits/*.parquet'. For S3,
 it uses the same settings as AWS's own tools. Besides Parquet, it reads JSON with an object in each line
 ('.json', '.jsonl', '.ndjson'), and values with commas, semicolons, bars or tabs in between ('.csv', '.tsv').
 The first 1000 rows of these say which columns there are, and what their types are, unless there's another number.
-Groups, sorting, joins and the result may take half of the machine's memory, unless there's another limit.";
+Groups, sorting, joins and the result may take half of the machine's memory, unless there's another limit.
+With --record, it says what it decided while the query ran. To see what a decision is worth, --without leaves out an
+optimization as it's called there, and --groups-first says whether rows are grouped before a join.";
 
 fn main() -> ExitCode {
     use_large_regions();
@@ -30,6 +32,21 @@ fn main() -> ExitCode {
     }
     if let Some(rows) = take_number(&mut args, "--sample") {
         options.lines.sample = rows;
+    }
+    options.record = args.iter().position(|a| a == "--record").map(|i| args.remove(i)).is_some();
+    while let Some(name) = take_value(&mut args, "--without") {
+        let Some(optimization) = Optimization::ALL.into_iter().find(|optimization| optimization.to_string() == name) else {
+            eprintln!("there's no optimization called \"{name}\", only {}", Optimization::ALL.map(|optimization| format!("\"{optimization}\"")).join(", "));
+            return ExitCode::from(2);
+        };
+        options.optimizer.without.insert(optimization);
+    }
+    if let Some(way) = take_value(&mut args, "--groups-first") {
+        options.joins.groups_first = match &way[..] {
+            "always" => GroupsFirst::Always,
+            "never" => GroupsFirst::Never,
+            _ => GroupsFirst::Adaptive,
+        };
     }
     let [sql] = &args[..] else {
         eprintln!("{USAGE}");
@@ -47,6 +64,9 @@ fn main() -> ExitCode {
     let total = start.elapsed();
     // Whoever reads the output may stop early.
     let _ = print(&result);
+    for note in &result.record {
+        eprintln!("{:>8.2} ms  {}", note.at.as_secs_f64() * 1000.0, note.text);
+    }
     if timing {
         let compiled = &result.compiled;
         eprintln!("{total:.1?} in total. Generated {} kernels in {:.1?}, added up over all threads.", compiled.kernels, compiled.time);
@@ -57,10 +77,13 @@ fn main() -> ExitCode {
 
 /// Removes an option and the number after it.
 fn take_number(args: &mut Vec<String>, name: &str) -> Option<usize> {
-    let at = args.iter().position(|a| a == name)?;
-    let number = args.get(at + 1)?.parse().ok()?;
-    args.drain(at..at + 2);
-    Some(number)
+    take_value(args, name)?.parse().ok()
+}
+
+/// Removes an option and what's after it.
+fn take_value(args: &mut Vec<String>, name: &str) -> Option<String> {
+    let at = args.iter().position(|a| a == name).filter(|at| at + 1 < args.len())?;
+    args.drain(at..at + 2).nth(1)
 }
 
 fn print(result: &QueryResult) -> io::Result<()> {

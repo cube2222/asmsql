@@ -107,7 +107,12 @@ impl Estimates for Asked<'_, '_> {
             let samples = samples.get_mut(&left.table).and_then(Option::as_mut);
             samples.map_or(most, |samples| samples.iter_mut().map(|sample| sample.rows_left(self.run, left.table, &left.checked)).sum::<f64>().min(most))
         };
-        left.iter().map(rows).collect()
+        let rows: Vec<f64> = left.iter().map(rows).collect();
+        self.run.cancel.note(|| {
+            let each = left.iter().zip(&rows).map(|(left, rows)| format!("{} {rows:.0}", self.run.names[left.table])).collect::<Vec<_>>();
+            format!("  about how many rows are left: {}", each.join(", "))
+        });
+        rows
     }
 
     fn price(&self, left: &[Left]) -> usize {

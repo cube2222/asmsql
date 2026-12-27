@@ -7,6 +7,7 @@ use compiler::{
     zstd,
 };
 use std::{
+    cell::Cell,
     collections::HashMap,
     hash::Hash,
     sync::{
@@ -40,9 +41,21 @@ impl Compiled {
 pub fn compile(generate: impl FnOnce() -> Function) -> Kernel {
     let start = Instant::now();
     let kernel = Kernel::new(&generate().allocate(Pool::ALL));
+    let time = start.elapsed();
     KERNELS.fetch_add(1, Relaxed);
-    NANOSECONDS.fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
+    NANOSECONDS.fetch_add(time.as_nanos() as u64, Relaxed);
+    COMPILED_HERE.set(COMPILED_HERE.get() + time);
     kernel
+}
+
+thread_local! {
+    static COMPILED_HERE: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+}
+
+/// A clock that stands still while this thread generates code. For measuring how long something takes that happens many times.
+pub fn working_time() -> Duration {
+    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+    START.elapsed().saturating_sub(COMPILED_HERE.get())
 }
 
 /// The kernel for a decoder. The first caller generates it. This runs several times for each batch and column. If it's

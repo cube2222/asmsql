@@ -58,7 +58,7 @@ impl Pipelines {
         for (table, side) in tables.iter_mut().zip(sides) {
             table.of_query = Some(OfQuery { first, columns: &side.columns, facts: facts.clone(), has_filter, filter_can_fail });
         }
-        let mut all = tables.into_iter().map(|table| Parts::of(plan)?.build(table, hash_mask, None)).collect::<Result<Vec<Pipelines>>>()?;
+        let mut all = tables.into_iter().map(|table| Parts::of(plan)?.build(table, hash_mask, None, None)).collect::<Result<Vec<Pipelines>>>()?;
         share(&mut all);
         for (pipelines, side) in all.iter_mut().zip(sides) {
             // Row groups can only be compared if they have the key itself.

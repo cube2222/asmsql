@@ -6,14 +6,15 @@ use crate::{
     limit::{QueryMemory, Reservation},
     union::UnionTable,
 };
-use compiler::{Constants, Expr, ExprKind, Facts, FirstOfEach, FrontEnd, Joins, Origin, Outcome, Part, Pipelines, Plan, Planner, Schema, Side, Source, Statement, Stored, Then, Wanted};
+use compiler::{Constants, Expr, ExprKind, Facts, FirstOfEach, FrontEnd, Joins, OptimizerOptions, Origin, Outcome, Part, Pipelines, Plan, Planner, Schema, Side, Source, Statement, Stored, Then, Wanted};
 use std::{collections::HashMap, sync::Arc};
 
 /// A statement while it runs.
 pub struct Execution<'a> {
     engine: &'a Engine,
-    /// The tables of the statement.
+    /// The tables of the statement, and what they are called there.
     tables: &'a [Arc<Table>],
+    names: &'a [String],
     memory: &'a QueryMemory,
     /// The results that something still needs, by the numbers of their parts.
     stored: HashMap<usize, (Arc<Table>, Reservation<'a>)>,
@@ -21,21 +22,25 @@ pub struct Execution<'a> {
 
 impl<'a> Execution<'a> {
     pub fn new(engine: &'a Engine, tables: &'a [Arc<Table>], memory: &'a QueryMemory) -> Self {
-        Execution { engine, tables, memory, stored: HashMap::new() }
+        Execution { engine, tables, names: &[], memory, stored: HashMap::new() }
     }
 
     /// Returns the rows of the statement, and the names of their columns.
-    pub fn run(self, statement: &Statement, cancel: &Cancel) -> Result<(Rows, Vec<String>)> {
+    pub fn run(mut self, statement: &'a Statement, cancel: &Cancel) -> Result<(Rows, Vec<String>)> {
+        self.names = statement.tables();
         let schemas: Vec<Schema> = self.tables.iter().map(|table| table.schema()).collect();
         self.run_program(&|known| statement.program(&schemas, known), cancel)
     }
 
     pub fn run_program(mut self, front_end: &FrontEnd, cancel: &Cancel) -> Result<(Rows, Vec<String>)> {
-        let mut planner = Planner::new(front_end, self.tables.iter().map(|table| table.source()).collect(), &self.engine.options.optimizer)?;
+        let options = OptimizerOptions { takes_notes: self.engine.options.record, ..self.engine.options.optimizer.clone() };
+        let sources = self.tables.iter().enumerate().map(|(number, table)| table.source(self.names.get(number).cloned().unwrap_or_default())).collect();
+        let mut planner = Planner::new(front_end, sources, &options)?;
         // A part that fails also stops everything else that has the same one.
         let mut own_cancel = cancel.inner();
         loop {
             let part = planner.next()?.expect("nothing else is running");
+            planner.take_notes().into_iter().for_each(|note| cancel.note(|| note));
             self.stored.retain(|part, _| planner.is_needed(*part));
             let rows = match self.rows_of(&part, &own_cancel) {
                 Ok(rows) => rows,
@@ -45,6 +50,7 @@ impl<'a> Execution<'a> {
                 }
                 Err(error) => return Err(error),
             };
+            cancel.note(|| format!("part {} has {} rows", part.number, rows.len()));
             let outcome = match part.then {
                 Then::Return(names) => return Ok((rows, names)),
                 Then::Constant(wanted, ty) => Outcome::Constant(value(&rows, wanted, ty)?),
@@ -88,8 +94,9 @@ impl<'a> Execution<'a> {
     fn joined_rows(&self, plan: &Plan, cancel: &Cancel) -> Result<Rows> {
         let (engine, memory) = (self.engine, self.memory);
         let mut plan = plan.clone();
-        let mut tables = vec![];
+        let (mut tables, mut names) = (vec![], vec![]);
         for (origin, facts) in plan.tables_mut() {
+            names.push(self.name(origin));
             let table = self.table(origin, facts);
             if let Table::Union(union) = &*table {
                 *facts = union.facts();
@@ -99,12 +106,22 @@ impl<'a> Execution<'a> {
         let joins = |filters_early: bool| Joins::new(&plan, engine.options.groups.hash_mask, filters_early).map(|joins| joins.expect("it has a join"));
         let first = joins(engine.options.joins.filters_early)?;
         if !first.filters_early || first.tables.iter().all(|table| table.then.is_empty()) {
-            return engine.run_joins(&tables, &first, memory, cancel);
+            return engine.run_joins(&tables, &names, &first, memory, cancel);
         }
         // Its error must not stop the second try, which decides whether the row with it matters.
-        match engine.run_joins(&tables, &first, memory, &cancel.inner()) {
-            Err(crate::Error::Compiler(error)) if error.is_about_row() => engine.run_joins(&tables, &joins(false)?, memory, cancel),
+        match engine.run_joins(&tables, &names, &first, memory, &cancel.inner()) {
+            Err(crate::Error::Compiler(error)) if error.is_about_row() => engine.run_joins(&tables, &names, &joins(false)?, memory, cancel),
             rows => rows,
+        }
+    }
+
+    /// For the record.
+    fn name(&self, origin: &Origin) -> String {
+        match origin {
+            Origin::Table(number) => self.names.get(*number).cloned().unwrap_or_default(),
+            Origin::Stored(part) => format!("part {part}"),
+            Origin::Union { sides, .. } => sides.iter().map(|side| self.name(&side.origin)).collect::<Vec<_>>().join(" ∪ "),
+            _ => "constants".into(),
         }
     }
 
@@ -134,12 +151,12 @@ impl<'a> Execution<'a> {
 
 impl Table {
     /// What the planner has to know about a table of a statement.
-    fn source(&self) -> Source {
+    fn source(&self, name: String) -> Source {
         let is_slow = self.is_remote() || matches!(self, Table::Lines(_));
         match self {
-            Table::Memory(table) => Source { is_slow, is_repeatable: true, row: table.only_row() },
-            Table::Parquet(table) => Source { is_slow, is_repeatable: table.is_repeatable(), row: None },
-            Table::Lines(table) => Source { is_slow, is_repeatable: table.is_repeatable(), row: None },
+            Table::Memory(table) => Source { name, is_slow, is_repeatable: true, row: table.only_row() },
+            Table::Parquet(table) => Source { name, is_slow, is_repeatable: table.is_repeatable(), row: None },
+            Table::Lines(table) => Source { name, is_slow, is_repeatable: table.is_repeatable(), row: None },
             Table::Union(_) => unreachable!("only queries have these"),
         }
     }

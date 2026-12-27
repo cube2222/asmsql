@@ -1,6 +1,6 @@
 //! What the optimizer changes, compared with DuckDB, and with engines that go without some of it.
 
-use crate::{common::*, subqueries::{compare_fixed, compare_without_each}};
+use crate::{common::*, subqueries::{compare_fixed, compare_rewritten, compare_without_each}};
 
 /// Each reader of a result needs other rows. These are all that's calculated.
 #[test]
@@ -31,6 +31,17 @@ fn rows_that_several_readers_need() {
     ];
     let mut queries: Vec<String> = [groups, windows, sets, sides].iter().flat_map(|with| readers.iter().map(move |reader| format!("{with} {reader}"))).collect();
     queries.extend(of_kinds.iter().map(|reader| format!("{sides} {reader}")));
+    // Here, one side is only needed as far as the other one has the same rows, but somebody else needs all of it.
+    let whole = "WITH t AS (SELECT k, count(*) AS n FROM a GROUP BY k)";
+    let compared = [
+        "SELECT k, m FROM b INTERSECT SELECT * FROM t UNION ALL SELECT * FROM t",
+        "SELECT * FROM t INTERSECT SELECT k, m FROM b UNION ALL SELECT * FROM t",
+        "SELECT * FROM t EXCEPT SELECT k, m FROM b UNION ALL SELECT * FROM t",
+        "SELECT k, m FROM b EXCEPT SELECT * FROM t UNION ALL SELECT * FROM t",
+        "SELECT u.k, (SELECT sum(n) FROM t) FROM (SELECT k, m FROM b INTERSECT SELECT * FROM t) AS u",
+        "SELECT u.k, t.n FROM (SELECT k, m FROM b INTERSECT SELECT * FROM t) AS u RIGHT JOIN t ON t.k = u.k",
+    ];
+    queries.extend(compared.iter().map(|reader| format!("{whole} {reader}")));
     compare_fixed("readers", &queries.iter().map(|query| &query[..]).collect::<Vec<_>>());
 }
 
@@ -61,6 +72,61 @@ fn conditions_about_keys() {
         "SELECT count(*) FROM (SELECT s AS n, row_number() OVER (PARTITION BY k % 3 ORDER BY id) AS r FROM a) AS t WHERE r <= 5 AND replace(n, 'o', 'x') || r LIKE 'x%'",
         "SELECT count(*) FROM (SELECT s AS n, row_number() OVER (PARTITION BY s ORDER BY id) AS r FROM a) AS t WHERE r <= 5 AND upper(n) LIKE 'O%'",
     ]);
+}
+
+/// Whatever has to be the same in both tables is a key, however it's written. Otherwise, all pairs would have to be compared.
+#[test]
+fn keys_that_are_calculated() {
+    let same = [
+        "coalesce(a.s, '') = coalesce(b.s, '')",
+        "coalesce(substring(a.s, 1, 3), '') = coalesce(substring(b.s, 1, 3), '')",
+        "coalesce(upper(a.s), 'one') = coalesce(upper(b.s), 'one')",
+        "coalesce(a.s, 'one') = b.s",
+        "coalesce(a.s, 'one') = coalesce(b.s, 'two')",
+        "CASE WHEN a.k > 3 THEN a.s ELSE 'x' END = CASE WHEN b.k > 3 THEN b.s ELSE 'x' END",
+        "CASE WHEN a.k > 3 THEN 'x' ELSE a.s END = CASE WHEN b.k > 3 THEN b.s WHEN b.m > 2 THEN 'x' ELSE 'one' END",
+        "coalesce(a.k, -1) = coalesce(b.k, -1)",
+    ];
+    let around = ["SELECT a.id, b.id FROM a JOIN b ON SAME", "SELECT a.id, b.id FROM a LEFT JOIN b ON SAME AND a.x < b.x", "SELECT a.id FROM a WHERE NOT EXISTS (SELECT * FROM b WHERE SAME)"];
+    let queries: Vec<String> = same.iter().flat_map(|same| around.iter().map(move |around| around.replace("SAME", same))).collect();
+    compare_fixed("calculated", &queries.iter().map(|query| &query[..]).collect::<Vec<_>>());
+}
+
+/// Rows can be grouped before they are looked up in the first of several tables, where only the last one has what's needed.
+#[test]
+fn groups_by_tables_far_away() {
+    let from = ["FROM a JOIN b ON a.k = b.k JOIN c ON b.m = c.k JOIN d ON c.m = d.id", "FROM a JOIN b ON a.id = b.id JOIN c ON b.id = c.id JOIN d ON c.k = d.id", "FROM a LEFT JOIN b ON a.k = b.id LEFT JOIN c ON b.m = c.id LEFT JOIN d ON c.k = d.id"];
+    let select = ["SELECT d.s, d.day, sum(a.x), count(*)", "SELECT d.id, d.s, max(a.y), count(a.m)", "SELECT d.m, b.m, sum(a.money), min(a.day), avg(a.x)", "SELECT c.s, sum(a.x) + count(*), sum(b.x)"];
+    let queries: Vec<String> = from.iter().flat_map(|from| select.iter().map(move |select| (from, select))).map(|(from, select)| {
+        let keys = select.trim_start_matches("SELECT ").split(", ").filter(|output| !output.contains('(')).collect::<Vec<_>>().join(", ");
+        format!("{select} {from} GROUP BY {keys}")
+    }).collect();
+    compare_fixed("far-away", &queries.iter().map(|query| &query[..]).collect::<Vec<_>>());
+}
+
+/// Some of these divide by zero for a row that another condition removes, or that has no match. That's no reason to fail, wherever conditions are checked.
+#[test]
+fn conditions_that_can_fail_wait_for_the_others() {
+    let with = "WITH v (k, x) AS (VALUES (0, 1), (1, 2), (1, 3), (2, 4), (2, 5), (3, 6))";
+    let queries = [
+        "SELECT * FROM (SELECT k, count(*) AS n FROM v GROUP BY k) AS t WHERE n > 1 AND 10 // k > 3",
+        "SELECT k, count(*) FROM v GROUP BY k HAVING count(*) > 1 AND 10 // k > 3",
+        "SELECT k, x, count(*) FROM v GROUP BY ROLLUP (k, x) HAVING count(*) > 1 AND 10 // k > 3",
+        "SELECT * FROM (SELECT k, x, count(*) OVER (PARTITION BY k) AS n FROM v) AS t WHERE n > 1 AND 10 // k > 3",
+        "SELECT k, x FROM v QUALIFY count(*) OVER (PARTITION BY k) > 1 AND 10 // k > 3",
+        "SELECT * FROM (SELECT k, x FROM v UNION ALL SELECT k, count(*) FROM v GROUP BY k) AS t WHERE x > 1 AND 10 // k > 3",
+        ", g AS (SELECT k, count(*) AS n FROM v GROUP BY k) SELECT * FROM g WHERE n > 1 AND 10 // k > 3 UNION ALL SELECT * FROM g WHERE n > 1 AND k < 3",
+        ", g AS (SELECT k, count(*) AS n FROM v GROUP BY k) SELECT p.k, q.n FROM g AS p JOIN g AS q ON p.k = q.k AND q.n > 1 WHERE 10 // p.k > 3 AND p.n < 5",
+        ", g AS (SELECT p.k, q.x FROM v AS p JOIN v AS q ON p.k = q.k) SELECT g.x, w.x FROM g JOIN v AS w ON w.x = g.k + 1 WHERE 10 // (g.k - 3) < 0 AND g.x < 6",
+        "SELECT * FROM (SELECT DISTINCT k FROM v) AS t WHERE k IN (SELECT k FROM v WHERE x > 1) AND 10 // k > 3",
+        // The first joins run on their own.
+        "SELECT p.x, t.n FROM v AS p JOIN v AS q ON p.k = q.k JOIN (SELECT k, count(*) AS n FROM v GROUP BY k HAVING count(*) > 1) AS t ON t.k = p.k WHERE 10 // p.k > 3",
+        "SELECT p.x, r.x FROM v AS p JOIN v AS q ON p.k = q.k JOIN v AS r ON r.x < p.x WHERE p.x || '-' || q.x LIKE '%-%' AND 10 // p.k > 3",
+    ];
+    // DuckDB fails for some of them.
+    let without_errors = |sql: &str| ["k", "p.k", "(g.k - 3)"].iter().fold(sql.to_string(), |sql, by| sql.replace(&format!("10 // {by} "), &format!("TRY(10 // {by}) ")));
+    let queries = queries.map(|query| format!("{with}{}{query}", if query.starts_with(',') { "" } else { " " })).map(|query| (without_errors(&query), query));
+    compare_rewritten("fallible", &queries.iter().map(|(other, query)| (&query[..], &other[..])).collect::<Vec<_>>());
 }
 
 /// Subqueries from `WITH` that join tables are joined with others directly, or run once.

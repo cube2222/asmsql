@@ -115,17 +115,19 @@ impl Joins {
     /// one still has rows for each key that's possible. These are all of its rows, or the numbers between the smallest and largest key in the last
     /// table if there are fewer. For example, a year is only a small part of a calendar, but a large one of five years of orders.
     fn guess_last(&self, last: &Stage, finished: &[Finished]) -> f64 {
-        let share = |other: &usize| {
-            if self.needs_match(last.table, *other) != Some(true) {
-                return 1.0;
-            }
-            let Finished { rows, key_values, .. } = find(*other, finished);
-            let all = self.tables[*other].facts.estimated_rows.0.max(1) as f64;
-            let shared: Vec<&usize> = key_values.keys().filter(|key| self.keys[**key].of.contains_key(&last.table)).collect();
-            let possible = if shared.is_empty() { all } else { shared.into_iter().map(|key| self.different_numbers(last.table, *key)).product::<f64>().min(all) };
-            (*rows as f64 / possible).min(1.0)
-        };
-        self.tables[last.table].facts.estimated_rows.0 as f64 * last.lookups.iter().map(share).product::<f64>()
+        self.tables[last.table].facts.estimated_rows.0 as f64 * last.lookups.iter().map(|other| self.share_with_match(last, *other, finished)).product::<f64>()
+    }
+
+    /// The same for just one of the tables, as a share of the rows.
+    pub(crate) fn share_with_match(&self, last: &Stage, other: usize, finished: &[Finished]) -> f64 {
+        if self.needs_match(last.table, other) != Some(true) {
+            return 1.0;
+        }
+        let Finished { rows, key_values, .. } = find(other, finished);
+        let all = self.tables[other].facts.estimated_rows.0.max(1) as f64;
+        let shared: Vec<&usize> = key_values.keys().filter(|key| self.keys[**key].of.contains_key(&last.table)).collect();
+        let possible = if shared.is_empty() { all } else { shared.into_iter().map(|key| self.different_numbers(last.table, *key)).product::<f64>().min(all) };
+        (*rows as f64 / possible).min(1.0)
     }
 
     /// A table can't have more different values of a key than there are numbers between the smallest and the largest.

@@ -2,7 +2,7 @@
 //! can be.
 
 use crate::{common::*, joins::{compare_real, tpch_query}, memory::table, once::{OnceFile, add_once}, orders::random_rule};
-use runtime::{Engine, JoinOptions, JoinRule, MemoryColumn, MemoryTable, Optimization, OptimizerOptions, Options, SubqueryFilters, Type};
+use runtime::{Engine, GroupsFirst, JoinOptions, JoinRule, MemoryColumn, MemoryTable, Optimization, OptimizerOptions, Options, SubqueryFilters, Type};
 use std::{
     collections::BTreeMap,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -416,6 +416,7 @@ fn all_ways(seed: u64, tables: &[Vec<TestColumn>]) -> Ways {
         ("filters always".into(), OptimizerOptions { filters: SubqueryFilters::Always, ..default.clone() }, random(seed)),
         ("only outer values".into(), OptimizerOptions { only_outer_values: true, ..default.clone() }, random(seed + 1)),
         (format!("without {one:?}"), without(&[one]), JoinOptions::default()),
+        ("groups first now and then".into(), default.clone(), JoinOptions { groups_first: GroupsFirst::Random(seed), ..random(seed + 2) }),
         ("without any optimization".into(), without(&Optimization::ALL), JoinOptions::default()),
         ("tables that can only be read once".into(), default.clone(), JoinOptions::default()),
     ];

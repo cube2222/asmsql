@@ -7,7 +7,7 @@
 //! IO tasks only start a read once there's room for it in the memory budget. Workers never wait for
 //! anything but the queue.
 
-use crate::{Error, Result, bound::{Bound, SharedBound, Start}, storage::{Bytes, Storage}};
+use crate::{Error, Result, bound::{Bound, SharedBound, Start}, record::Record, storage::{Bytes, Storage}};
 use crossbeam_channel::{Receiver, Sender};
 use std::{
     ops::Range,
@@ -31,6 +31,8 @@ struct Signal {
     notify: Notify,
     /// Another one that counts as well.
     outer: Option<Cancel>,
+    /// Everything that runs for a query has this, so what it decides can be written down here.
+    record: Option<Arc<Record>>,
 }
 
 impl Cancel {
@@ -40,7 +42,19 @@ impl Cancel {
 
     /// One that's cancelled together with this one, but not the other way around. For something that can be tried again if it fails.
     pub(crate) fn inner(&self) -> Self {
-        Cancel(Arc::new(Signal { outer: Some(self.clone()), ..Signal::default() }))
+        Cancel(Arc::new(Signal { outer: Some(self.clone()), record: self.0.record.clone(), ..Signal::default() }))
+    }
+
+    /// The same, with a record of what's decided from then on.
+    pub(crate) fn recording(&self, record: Arc<Record>) -> Self {
+        Cancel(Arc::new(Signal { outer: Some(self.clone()), record: Some(record), ..Signal::default() }))
+    }
+
+    /// Writes something down, if anyone wants to know.
+    pub(crate) fn note(&self, text: impl FnOnce() -> String) {
+        if let Some(record) = &self.0.record {
+            record.note(text());
+        }
     }
 
     pub fn cancel(&self) {

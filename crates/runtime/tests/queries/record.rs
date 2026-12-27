@@ -1,0 +1,93 @@
+//! What a query says about its decisions, and that these are the right ones for data that leaves no doubt.
+
+use compiler::{Optimization, SubqueryFilters, Type};
+use runtime::{Engine, GroupsFirst, MemoryColumn, MemoryTable, Options};
+
+/// `few` has 100 rows with the numbers up to 100 as its keys, `more` has 1,000, and `many` has 4 million with those up to 2 million. `x` is never 7.
+fn engine(change: impl Fn(&mut Options)) -> Engine {
+    let mut options = Options { record: true, ..Options::default() };
+    change(&mut options);
+    let mut engine = Engine::new(options);
+    let table = |rows: i64, keys: i64| {
+        let column = |value: &dyn Fn(i64) -> i64| MemoryColumn::typed(Type::Int64, &(0..rows).map(value).collect::<Vec<_>>());
+        MemoryTable::new(vec![("k".into(), column(&|row| row * 7919 % keys)), ("x".into(), column(&|row| (row * 31 + 5) % 1000 * 2))])
+    };
+    engine.add("few", table(100, 100));
+    engine.add("more", table(1000, 1000));
+    engine.add("many", table(4_000_000, 2_000_000));
+    engine
+}
+
+/// The parts that ran, and everything else that was said.
+fn parts(engine: &Engine, sql: &str) -> (Vec<String>, String) {
+    let result = engine.query(sql).unwrap();
+    let texts: Vec<String> = result.record.iter().map(|note| note.text.clone()).collect();
+    let (parts, others): (Vec<String>, Vec<String>) = texts.into_iter().partition(|text| text.strip_prefix("part ").is_some_and(|text| text.split(' ').next().is_some_and(|number| number.ends_with(','))));
+    (parts, others.join("\n"))
+}
+
+#[test]
+fn nothing_is_recorded_without_being_asked() {
+    let engine = engine(|options| options.record = false);
+    assert!(engine.query("SELECT count(*) FROM few JOIN many ON few.k = many.k").unwrap().record.is_empty());
+}
+
+/// Once a part has no rows, nothing that's joined with it is read anymore.
+#[test]
+fn a_part_without_rows_ends_a_query() {
+    let sql = "WITH none AS (SELECT k, count(*) AS n FROM few WHERE x = 7 GROUP BY k)
+        SELECT many.k, t.n FROM none JOIN many ON none.k = many.k LEFT JOIN (SELECT k, count(*) AS n FROM many GROUP BY k) AS t ON t.k = many.k";
+    let reads_many = |engine: &Engine| parts(engine, sql).0.iter().filter(|part| part.contains("many")).count();
+    assert_eq!(reads_many(&engine(|_| {})), 0);
+    assert!(reads_many(&engine(|options| _ = options.optimizer.without.insert(Optimization::NothingToDo))) > 0);
+    // An outer join still has all rows of the other table.
+    let sql = "SELECT few.k, t.n FROM few LEFT JOIN (SELECT k, count(*) AS n FROM many WHERE x = 7 GROUP BY k) AS t ON t.k = few.k";
+    let result = engine(|_| {}).query(sql).unwrap();
+    assert_eq!(result.rows.len(), 100);
+}
+
+/// What a part turns out to be like can make other rules possible.
+#[test]
+fn learning_about_a_result_changes_the_rest() {
+    // Rows of `few` could come several times. But there's just a single one on the other side, so nothing has to be joined.
+    let sql = "SELECT few.k FROM few LEFT JOIN (SELECT x % 3 AS y FROM more WHERE k = 5 LIMIT 100) AS t ON t.y = few.k";
+    let (parts, others) = parts(&engine(|_| {}), sql);
+    assert!(parts.len() == 2 && !parts[1].contains("left"), "{parts:#?}");
+    assert!(others.contains("leaving out joins"), "{others}");
+}
+
+/// The tables around a subquery run first if they have far fewer rows. If too many of these are left, they are joined together with it instead.
+#[test]
+fn few_outer_rows_filter_a_subquery() {
+    let sql = |condition: &str| format!("SELECT few.k, more.x, t.n FROM few JOIN more ON few.k = more.k LEFT JOIN (SELECT k, count(*) AS n FROM many GROUP BY k) AS t ON t.k = more.k WHERE {condition}");
+    let (few, _) = parts(&engine(|_| {}), &sql("few.x < more.x + 5000"));
+    assert!(few.iter().any(|part| part.contains("many semi")), "{few:#?}");
+    let (never, _) = parts(&engine(|options| options.optimizer.filters = SubqueryFilters::Never), &sql("few.x < more.x + 5000"));
+    assert!(never.iter().all(|part| !part.contains("semi")), "{never:#?}");
+
+    // Here, they have 50,000 rows together.
+    let sql = "SELECT count(*), sum(t.n), sum(few.x) FROM few JOIN more ON few.k % 2 = more.k % 2 LEFT JOIN (SELECT k, count(*) AS n FROM many GROUP BY k) AS t ON t.k = more.k";
+    let (parts, others) = parts(&engine(|_| {}), sql);
+    assert!(others.contains("too many rows"), "{others}");
+    assert!(parts.iter().all(|part| !part.contains("semi")) && parts.last().is_some_and(|part| part.contains("few") && part.contains("more")), "{parts:#?}");
+    let rows = |filters| engine(|options| options.optimizer.filters = filters).query(sql).unwrap().rows.iter().map(|row| format!("{:?}", row.collect::<Vec<_>>())).collect::<Vec<_>>();
+    assert_eq!(rows(SubqueryFilters::Adaptive), rows(SubqueryFilters::Never));
+}
+
+/// A subquery waits for another one that can filter it, even if that one reads more.
+#[test]
+fn subqueries_that_filter_others_come_first() {
+    let sql = "SELECT t.k, u.n FROM (SELECT k, max(x) AS x FROM many WHERE x < 4 GROUP BY k) AS t LEFT JOIN (SELECT k, count(*) AS n FROM more GROUP BY k) AS u ON u.k = t.k";
+    let (parts, _) = parts(&engine(|_| {}), sql);
+    assert!(parts[0].contains("many") && parts[1].contains("more"), "{parts:#?}");
+}
+
+/// Rows are grouped before a join if that's faster, which only shows while it runs.
+#[test]
+fn grouping_before_a_join_is_recorded() {
+    let sql = "SELECT few.x, sum(many.x) FROM many JOIN few ON few.k = many.k JOIN more ON more.k = many.k GROUP BY few.x";
+    let said = |way: GroupsFirst| parts(&engine(|options| options.joins.groups_first = way), sql).1;
+    assert!(said(GroupsFirst::Always).contains(" 0 rows were looked up"));
+    assert!(said(GroupsFirst::Adaptive).contains("rows were looked up"));
+    assert!(!said(GroupsFirst::Never).contains("were grouped first (") || said(GroupsFirst::Never).contains("and 0 were grouped first"));
+}

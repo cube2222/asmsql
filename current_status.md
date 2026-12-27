@@ -4,7 +4,7 @@ Last updated: 2026-12-27. Keep this file current: update it when the state of th
 
 ## Right now: the action plan
 
-This is for whoever continues this session, also after a compaction. Kuba leaves the main session to it until step 9 is done, so go on from one step to the next without waiting. **Before step 10, there's a pause.** (Kuba, 2026-12-27) Keep the states up to date, and remove what's done once it's in the notes. All times are in UTC, on 2026-12-25 unless there's another date.
+This is for whoever continues this session, also after a compaction. Kuba leaves the main session to it until step 9 is done, so go on from one step to the next without waiting. **Then there's a pause,** before SQLStorm and step 10. (Kuba, 2026-12-27) Keep the states up to date, and remove what's done once it's in the notes. All times are in UTC, on 2026-12-25 unless there's another date.
 
 **The order,** as agreed with Kuba at about 12:30:
 
@@ -22,8 +22,9 @@ This is for whoever continues this session, also after a compaction. Kuba leaves
    - **[Lists](research/20261225-lists-plan.md#as-built) with `array_agg` and `unnest`** (workspace `json-type`): steps 1, 2 and 4 are on `main` since 17:12. The agent builds step 3 now, lists in Parquet files. Options for two limits are ready there as well (`5e9a1faa`). After that come two queries that are slower than in DuckDB.
    - **Small things that came up,** in this order, by the agent of the reader (workspace `distinct`): `IS [NOT] DISTINCT FROM` isn't supported, nested `CASE`s whose conditions can fail take exponentially long to plan if they make text (0.22 s for 10 levels, `needed_where` and `null_unless` in `front_end/types.rs`), and [a slow `LEFT JOIN`](research/20261225-optimizer-plan.md#on-queries-that-weve-never-seen) whose condition is only about its right side. The first two are built and in their last tests. After the third one, the same agent lets the memory of the Parquet reader count towards the limit of a query, which Kuba agreed to.
    - **After all of them, with no agent running:** rename `Text`, the 16 bytes for a string, a list or JSON, to `Bytes`. (Kuba, 2026-12-27) And go through `clarifications.md` for details that came from Claude and aren't marked as such.
-   - **At the end of step 9:** a full benchmark and SQLStorm.
-   - **Then pause, and don't start step 10** before Kuba says so. (Kuba, 2026-12-27)
+   - **At the end of step 9:** a full benchmark, without SQLStorm. It takes about 15 minutes.
+   - **Then pause,** and don't start anything below before Kuba says so. (Kuba, 2026-12-27)
+   - **After the pause, before step 10:** SQLStorm with 1,000 random queries, which takes 30 to 40 minutes on a quiet machine. It also shows why DuckDB has no result for some.
 10. **[Two experiments with stored results](research/20261226-stored-results.md#plan-two-experiments),** after the pause: passing them on without storing them, and possibly kernels that work directly on rows. (Kuba, 2026-12-26)
 
 **SQLStorm** (`scripts/sqlstorm.py`) works as a test and benchmark by now. A run needs up to 10 GB of memory, so it needs a quiet machine.

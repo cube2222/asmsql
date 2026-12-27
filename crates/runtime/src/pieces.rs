@@ -22,6 +22,11 @@ impl<'a> PieceRoom<'a> {
         PieceRoom { texts: Texts::new(memory), least: separators.iter().map(|(_, separator)| least_room(separator.bytes().len())).sum(), memory }
     }
 
+    /// How much memory it has taken, which is about as much as the texts have.
+    pub fn bytes(&self) -> usize {
+        self.texts.bytes()
+    }
+
     /// Lets generated code add pieces for this many rows or groups.
     pub fn start(&mut self, state: &mut GroupState, rows: usize) -> Result<()> {
         if self.least > 0 {
@@ -183,10 +188,11 @@ impl<'a> Finisher<'a> {
                 to = unsafe { to.add(part.len()) };
             }
         }
-        let (count, bytes) = (copies.len(), new.iter().map(|(_, len)| len).sum::<usize>());
+        // Only a large group needs help. If there are many of them, other threads already have the others.
+        let (count, largest) = (copies.len(), new.iter().map(|(_, len)| *len).max().unwrap_or(0));
         copies.extend([Copy::NONE; COPIES_AHEAD]);
         let (copy, copies) = (unsafe { self.copy.function::<CopyFn>() }, &Copies(copies));
-        let threads = (bytes / self.large + 1).min(self.threads);
+        let threads = (largest / self.large + 1).min(self.threads);
         if threads > 1 {
             std::thread::scope(|scope| parts(count, threads).for_each(|part| _ = scope.spawn(move || unsafe { copies.copy(copy, part) })));
         } else if count > 0 {

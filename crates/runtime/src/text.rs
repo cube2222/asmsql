@@ -72,6 +72,11 @@ impl<'a> Texts<'a> {
         Ok(Text { rest: to as u64, ..text })
     }
 
+    /// How much memory it has taken.
+    pub fn bytes(&self) -> usize {
+        self.chunks.iter().map(|chunk| chunk.bytes.capacity()).sum()
+    }
+
     /// Memory for this many bytes. What comes after them can be read and written as well.
     pub fn allocate(&mut self, bytes: usize) -> Result<*mut u8> {
         // Even if there are none, something can be written there.

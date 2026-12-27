@@ -17,9 +17,9 @@ This is for whoever continues this session, also after a compaction. Kuba leaves
 7. **[`string_agg` and small functions](research/20261225-string-agg-plan.md):** done, and the agent is finished. The workspace `json-type` is free.
 8. **[The optimizer](research/20261225-optimizer-plan.md):** done since 05:10 on 2026-12-27, and the agent is finished. [How it works](research/20261223-query-optimizer.md#what-exists), and [what it brings](research/20261225-benchmark-results.md#with-all-of-the-optimizers-rules). The workspace `order` is free.
 9. **Three agents at the same time,** since 05:32 on 2026-12-27. Kuba agreed to all three plans. Their shared rules are in `local/agents.md`:
-   - **[A Parquet reader that's safe](research/20261226-safe-parquet-plan.md)** with files that nobody trusts (workspace `distinct`). A bad file must [never make us read or write memory that isn't ours](clarifications.md#parquet), and Kuba would accept up to 10% less speed. The full list of places is in `local/experiments/safe-parquet/places.md`.
-   - **[`WITH RECURSIVE`](research/20261225-recursive-plan.md)** (workspace `order`).
-   - **[Lists](research/20261225-lists-plan.md) with `array_agg` and `unnest`** (workspace `json-type`). Its third step, lists in Parquet files, only starts when the checks of the safe reader are on `main`.
+   - **[A Parquet reader that's safe](research/20261226-safe-parquet-plan.md#as-built)** with files that nobody trusts (workspace `distinct`): on `main` since 10:07. The agent looks at columns that are almost entirely null, makes the memory of functions such as `repeat` count towards the limit of a query, tries mistakes on purpose, and hunts with random files in between.
+   - **[`WITH RECURSIVE`](research/20261225-recursive-plan.md#as-built)** (workspace `order`): the first step, right results, is on `main` since 10:07. Next is the second one, cheap rounds.
+   - **[Lists](research/20261225-lists-plan.md) with `array_agg` and `unnest`** (workspace `json-type`). The first two steps work, and get faster before they're merged. The third one, lists in Parquet files, can start since 10:07, because the checks of the safe reader are on `main`.
 10. **[Two experiments with stored results](research/20261226-stored-results.md#plan-two-experiments),** after that: passing them on without storing them, and possibly kernels that work directly on rows. (Kuba, 2026-12-26)
 
 **SQLStorm** (`scripts/sqlstorm.py`) works as a test and benchmark by now. A run needs up to 10 GB of memory, so it needs a quiet machine.
@@ -340,6 +340,7 @@ crates/compiler/            SQL → functions for the backend
   src/front_end/tables.rs       the tables of a query: `FROM`, `ON`, `USING`, `WITH`, merging simple subqueries, and finding columns by their names
   src/front_end/level.rs        the rows of a query while subqueries are joined with them. `outside.rs` finds aggregates that belong to a query further out
   src/front_end/sets.rs         `UNION`, `INTERSECT` and `EXCEPT`
+  src/front_end/recursion.rs    `WITH RECURSIVE`: its two parts, and their types
   src/front_end/grouping.rs     `ROLLUP`, `CUBE`, `GROUPING SETS` and `grouping`
   src/front_end/windows.rs      window functions, `QUALIFY` and names from `WINDOW`
   src/front_end/walk.rs         goes through the syntax tree with a visitor, compiled only once
@@ -350,6 +351,7 @@ crates/compiler/            SQL → functions for the backend
   src/optimizer/needs.rs        what's needed of the result of a query, by everything that reads it
   src/optimizer/source.rs       what tables can do, such as whether they can be read twice
   src/optimizer/record.rs       the record of all decisions, for `sqlasm --record`
+  src/optimizer/recursion.rs    the rounds of a recursion, what they need, and when it can stop early
   src/optimizer/                the rules: merging queries (`merge.rs`) and joining their tables directly (`inline.rs`), unused columns, conditions that move down, duplicates that don't matter, tables without rows (`empty.rs`) or with a single one (`single.rs`), sides of a `UNION ALL` that are read in place (`sides.rs`), filtering a subquery by a table around it (`narrow.rs`) or by several joined ones, and which part runs first (`outer_first.rs`), filtering text of several tables before all pairs are made (`pairs.rs`), and queries for the smallest and largest values (`extremes.rs`)
   src/optimizer/joins/          queries over several tables: making their tree simpler (`tree.rs`), splitting it (`split.rs`, `separate.rs`), finding keys (`equal.rs`) and what else follows from conditions (`implied.rs`), which stages are possible (`progress.rs`), which table is read when (`rule.rs`), and everything else that's decided between two stages (`next.rs`), aggregates over ranges without all pairs (`running.rs`), and grouping by the rows of a table instead of its columns (`by_row.rs`)
   src/build/mod.rs            plan → pipelines
@@ -399,6 +401,7 @@ crates/compiler/            SQL → functions for the backend
 crates/runtime/             everything around generated code: files, threads, memory
   src/lib.rs                  `Engine`: tables, options, and running a query
   src/program.rs              runs the parts of a statement that the planner asks for, and stores their results
+  src/broken.rs               what happens if a file is broken: checks for everything that it says, and errors with the file and the column
   src/parquet/                metadata (footers, pages, statistics), row groups, the content of pages as a stream, and reading columns in batches: `column.rs` for numbers, `text.rs` for text, and `strings.rs` for the strings of a page
   src/lines/                  tables in JSON and CSV files: the sample that gives the columns, splitting files, finding fields in lines, and converting them. `marks.rs` has the marks for CSV
   src/memory.rs               tables in memory
@@ -429,7 +432,9 @@ crates/runtime/             everything around generated code: files, threads, me
   src/process.rs              settings for the whole process, for programs to call when they start: Linux's memory allocator, and open files
   tests/queries/              whole queries against DuckDB. `common.rs` has the test data and makes random queries
   tests/queries/text.rs       random conditions on strings, and filters in any order
-  tests/queries/random_files.rs, parquet_writer.rs, random_snappy.rs   random Parquet files, with everything that the format allows
+  tests/queries/random_files.rs, random_columns.rs, parquet_writer.rs, random_snappy.rs   random Parquet files, with everything that the format allows. `changes.rs` replaces single numbers in them
+  tests/queries/recursion.rs  `WITH RECURSIVE`
+  tests/broken/               broken Parquet files: known places, and random ones. Each is read twice with different unused memory, next to protected pages
   tests/queries/lines.rs, json.rs, csv.rs   random JSON and CSV files, also broken ones, in pieces of any size
   tests/queries/joins.rs      random joins in any order, and TPC-H and the Join Order Benchmark. `join_order.rs` and `orders.rs` test the choice of the order
   tests/queries/subqueries.rs   random subqueries within others, and fixed ones. `tpcds.rs` has TPC-DS, and what's missing for the rest of it
@@ -550,7 +555,7 @@ The tests were checked by breaking the code on purpose, one place at a time, to 
 
 ### Known limits
 
-- **Files are trusted.** A corrupt Parquet file can crash the process, or make it read and write memory that it shouldn't. There's a [plan](research/20261226-safe-parquet-plan.md) to change that. Another program that shortens a file while we read it can crash us as well. If the smallest and largest values in a footer are wrong, so are the results, because sorting and sums rely on them.
+- **Bad files are safe** since 2026-12-27: a corrupt Parquet file gives an error or wrong results, but [never access to other memory](research/20261226-safe-parquet-plan.md#as-built). But another program that shortens a file while we read it can crash us. If the smallest and largest values in a footer are wrong, so are the results, because sorting and sums rely on them.
 - **Some Parquet columns can't be read yet:** decimals with more than 18 digits, unsigned integers with 32 or 64 bits, times without a date, nested columns, and bytes of a fixed length that aren't decimals. The error says why.
 - **All files of a table need the same types.** Columns are matched by name. A column that's missing in some file, or has another type there, can't be used.
 - **The memory budget only covers what's read from files,** not the buffers for decompressed pages, which every thread keeps for each column. On Linux, the process also keeps memory that was freed, which no limit covers.

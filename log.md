@@ -2,6 +2,13 @@
 
 What happened since 2026-12-25, also while Kuba was away. Newest first, and all times are in UTC. Entries without a date are from 2026-12-25. The [action plan](current_status.md#right-now-the-action-plan) says what comes next.
 
+## 2026-12-27, 10:07: safe Parquet files, and `WITH RECURSIVE`
+
+- **Bad Parquet files can't make us read or write memory that isn't ours anymore,** as far as we know. That's true for 67 files with a known problem, 8,000 random broken ones, and 65 that DuckDB and Arrow have collected. Before, about one in ten random ones went wrong. An error now says which file and which column is broken. ([As built](research/20261226-safe-parquet-plan.md#as-built))
+- **It costs about 1.5% on average,** and you'd have accepted 10.
+- **`WITH RECURSIVE` works,** with `UNION` and `UNION ALL`, and a `LIMIT` also ends a recursion that would go on forever. 147 open queries of SQLStorm return the same as DuckDB, and none returns something else. Many small rounds are still slow, and that's next. ([As built](research/20261225-recursive-plan.md#as-built))
+- **All 586 tests pass,** and it's pushed.
+
 ## 2026-12-27, 08:29: large texts of `string_agg`
 
 - **A fourth wrong result is fixed:** without an order, `string_agg` could return garbage in between, once a text had more than 4 MB. Several threads put such texts together, and the end of one part could overwrite the start of the next one. It depended on which thread was faster, and was on `main` since the morning of the 26th.

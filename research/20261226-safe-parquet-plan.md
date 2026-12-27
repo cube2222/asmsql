@@ -2,7 +2,7 @@
 
 Kuba asked for this on 2026-12-26, as one of three things that start after the optimizer.
 
-**Status:** Kuba agreed to this on 2026-12-26, with the [choices](#choices) below. It starts after the optimizer. The rule is his, and the design is from Claude. An agent read the reader and everything that uses its values, about 7,000 lines, and found the places below. Claude checked the first three writes, booleans and bit widths in the code as well. Since 2026-12-27, there are [files that show them](#what-the-first-tests-showed), and nearly all are real.
+**Status:** the reader is safe since 2026-12-27, [as built](#as-built). A longer hunt with random files is still running. Kuba agreed to this on 2026-12-26, with the [choices](#choices) below. The rule is his, and the design is from Claude. An agent read the reader and everything that uses its values, about 7,000 lines, and found the places below. Claude checked the first three writes, booleans and bit widths in the code as well. Since 2026-12-27, there are [files that show them](#what-the-first-tests-showed), and nearly all are real.
 
 ## In short
 
@@ -88,6 +88,31 @@ An agent read all of this, the code only in the relevant parts, and some of the 
 
 - **Check each sequence in the kernel.** That's exact, and takes about 3 instructions. The agent guesses 2 to 3% of the time for decompression.
 - **Use the table of each block,** which says how large its distances can be at most. If that's less than what's in front of the output, there's nothing to check. Only other blocks need to go through their sequences.
+
+## As built
+
+**In `runtime`, everything that a file says is checked with one of two small functions** (`broken.rs`). If a check fails, reading stops, and the query gets an error with the file and the column. A panic that nobody thought of ends in such an error as well.
+
+**What it was tested with:** 67 files that show a known place, 8,000 random broken ones, and the 65 broken files that DuckDB's source contains. All of them give a result or a clear error now.
+
+| What it costs, over 42 queries with all encodings | On average | The most |
+|---|---|---|
+| Sizes, pages, dictionaries and strings | 0.4% | `DELTA_BYTE_ARRAY` 5%, and 1.3% after its check moved into the kernel |
+| Plus Snappy and zstd | 0.8 to 0.9% | zstd on sorted numbers, 4 to 5% |
+| Plus Rust's checks for overflow in release builds | about 1.4% | one zstd column, 6% |
+
+Measured by the agent that built it, on one thread of a Graviton5, 12 processes for each version in turns. The last line comes from 25 of the queries. In our own benchmark, 96 queries over files got 1.5% slower on average: ClickBench 1.1%, zstd 3.9%, short queries that mostly read footers 5%, and columns that are almost entirely null 8%, one of them 16%.
+
+**Both open tradeoffs are decided:**
+
+- **The length of each plain string is checked exactly, and it costs nothing.** The CPU has to wait for the next length anyway.
+- **Distances in zstd are compared in the kernel.** That's exact as well, and takes 0.8% of a query over zstd.
+
+**Zeros instead of a check** are in front of Snappy's output (64 KB), and of zstd's Huffman streams (90 KB, only if they are close to the start of their column). So each thread needs a bit more memory for each column.
+
+**Memory of our own isn't enough to be safe.** Buffers are reused, so what's left in them can be from another file. It's cleared wherever a broken file could reach it.
+
+**Some files are an error now** that could be read before: those with more nulls than rows, with pages that have fewer rows than their row group, or with columns outside of the file. There are also limits that no real file should reach, such as 2^48 rows.
 
 ## Testing
 

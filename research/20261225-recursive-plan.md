@@ -47,6 +47,17 @@ Tried on 2026-12-25 with PostgreSQL 18.7, DuckDB 2.0.1 and DataFusion 56.0.0:
 
 **If the second part only calculates and filters, the whole recursion becomes a loop in machine code.** That's the case for series of numbers or days. There's nothing to schedule between rounds, so a round could take some nanoseconds instead of microseconds. The same may work for a single thread that looks up a few rows in a finished hash table, which would be the usual walk through a tree. As far as we know, DuckDB doesn't do that, because it isn't compiled.
 
+## As built
+
+**The first step works** since 2026-12-27: right results, with each round as a query of its own.
+
+- **The second part is a template.** Nothing but types is known about the last round there. For each round, the planner makes a copy that reads the stored last round with its exact numbers, and rules can change it again. What doesn't depend on the last round runs once, and stays stored.
+- **With `UNION`,** a round only has the rows that aren't there yet. That still reads all rows in each round, so many rounds are slow.
+- **A `LIMIT` outside stops an endless recursion,** also with a filter, a join, `DISTINCT` or `EXISTS` in between. It's tried whenever there are twice as many rows as the last time. An error in a later round only counts if the rows before it weren't enough.
+- **A calculation that can fail is always done,** also if nobody needs its result. Otherwise, `SELECT count(*)` over a recursion that only ends with an overflow would never end. That's an exception to the [rule about errors](../clarifications.md#code-generation).
+- **What Claude chose:** the name within a subquery in an expression, such as in `NOT IN`, and on the right side of `EXCEPT`, is an error as in PostgreSQL. `DISTINCT` and window functions in the second part are about a single round. A decimal gets 18 digits right away, and a plain `NULL` in the first part takes its type from the second one.
+- **Tested with** random trees and graphs, and with 209 open recursive queries of SQLStorm: 169 ran, 147 return the same as DuckDB, and none returns something else. For the other 22, there was nothing to compare with.
+
 ## Steps
 
 1. **Right results:** rounds as separate queries, `UNION` and `UNION ALL`, `LIMIT`, and clear errors.

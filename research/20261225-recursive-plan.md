@@ -79,10 +79,9 @@ rows: [ done │ next ones ]  ──→  filters, lookups, calculations
 - **At the start, rounds are planned one by one,** until they took as long as storing the other tables probably would. Otherwise, few rows over a large table would take up to 7 times as long. The price is up to 1.95 times the time of the better way, in the worst of 14 queries.
 - **Conditions from outside** about a column that every round passes on as it is are checked in the first part already.
 
-**Open: recursions without an end reach their memory limit too late.** Each of these ran once on 2026-12-27, on a Graviton5 with 4 cores, with `sqlasm --query-memory`:
+**Open: some recursions without an end take very long to reach their memory limit.** If nobody reads the column, nothing is stored, and each row only counts as one byte. So `WITH RECURSIVE r(s) AS (SELECT 'ab' UNION ALL SELECT s || s FROM r) SELECT count(*) FROM r` takes 0.22 s for each MB of its limit (3.61 s with 16 MB, one run on 2026-12-27), and would take about half an hour with 7.8 GB (calculated). **Plan:** an error right away, where it's certain that a recursion never ends.
 
-- **If nobody reads the column,** it takes very long. `WITH RECURSIVE r(s) AS (SELECT 'ab' UNION ALL SELECT s || s FROM r) SELECT count(*) FROM r` fails after 0.36 s with a limit of 1 MB, 1.01 s with 4, and 3.61 s with 16. That's 0.22 s for each MB, so it would be about half an hour with 7.8 GB, the default on this machine (calculated, not measured). `SELECT 1 UNION ALL SELECT n FROM r` takes as long. The process only used 19 MB in all of them, so what's counted isn't what's used. We don't know the reason yet.
-- **If the text is read,** as in `max(length(s))`, it fails after 0.6 s, but used 1.6 GB with a limit of 1,000 MB.
+**Strings count towards the limit since 2026-12-27.** Before, a recursion that doubles a text took 1.6 GB with a limit of 1,000 MB, and 1.1 GB since then (one run each).
 
 Best of 9 runs in ms, alone on a Graviton5 with 4 cores:
 

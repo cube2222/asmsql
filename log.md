@@ -2,6 +2,13 @@
 
 What happened since 2026-12-25, also while Kuba was away. Newest first, and all times are in UTC. Entries without a date are from 2026-12-25. The [action plan](current_status.md#right-now-the-action-plan) says what comes next.
 
+## 2026-12-27, 13:57: a memory limit that counts everything, and the end of the safe reader
+
+- **Long strings in stored results count towards the memory limit now,** in all queries. Before, nobody counted them: with a limit of 1,000 MB, a query took 1.36 GB and went through. Now it ends with an error at 1.09 GB. So queries close to their limit can fail that worked before.
+- **A recursion that doubles a text** stops at 1.1 instead of 1.6 GB, with the same limit.
+- **The safe Parquet reader is finished:** another 50,000 broken files, without a crash or access to other memory. [What isn't covered](research/20261226-safe-parquet-plan.md#as-built) is in the notes.
+- **All 596 tests pass,** and it's pushed.
+
 ## 2026-12-27, 12:51: a memory limit for texts from functions
 
 - **`repeat('ab', n)` with huge numbers ended the whole process before.** Now, all text that functions make counts towards the memory limit of a query, also in recursions, and it ends with a clear error.

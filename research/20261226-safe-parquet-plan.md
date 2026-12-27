@@ -93,7 +93,7 @@ An agent read all of this, the code only in the relevant parts, and some of the 
 
 **In `runtime`, everything that a file says is checked with one of two small functions** (`broken.rs`). If a check fails, reading stops, and the query gets an error with the file and the column. A panic that nobody thought of ends in such an error as well.
 
-**What it was tested with:** 84 files that show a known place, 8,000 random broken ones, and the 65 broken files that DuckDB's source contains. All of them give a result or a clear error now.
+**What it was tested with:** 84 files that show a known place, 58,000 random broken ones, and the 65 broken files that DuckDB's source contains. None of them crashes or reads other memory. In the last 50,000, two of 173,649 queries hit the limit of 10 seconds, because their footers claim millions of rows. About 0.8% of the queries end with a technical message, such as "range end index 9 out of range", which still names the file and the column.
 
 | What it costs, over 42 queries with all encodings | On average | The most |
 |---|---|---|
@@ -117,6 +117,17 @@ Measured by the agent that built it, on one thread of a Graviton5, 12 processes 
 **Not everything that looks broken is:** some writers leave out the end of the last group of differences in a page. A check for that would have rejected valid files, so there isn't one.
 
 **Memory of our own isn't enough to be safe.** Buffers are reused, so what's left in them can be from another file. It's cleared wherever a broken file could reach it.
+
+**What isn't covered,** from the last report of the agent that built it (2026-12-27):
+
+- **The M4 and macOS,** where nothing was tested or measured yet.
+- **The memory that the reader itself takes** doesn't count towards the limit of a query. A file made for it can ask for up to 2 GB for a page, and 4 GB for a batch of strings that share their beginnings.
+- **How long a query takes.** The number of rows is only a claim, and a valid file of a few KB can have billions of them. Only cancelling helps.
+- **Several threads and S3,** where no broken file was tried. The reader is the same.
+- **Buffers under 512 bytes** aren't next to protected memory in the tests, so a mistake there only shows if it changes a result.
+- **Nested columns,** which aren't supported yet. Their levels need the same checks.
+
+**For a longer hunt** after larger changes to the reader: `BROKEN_SEED=... BROKEN_FILES=10000` with the test `random_files` in `tests/broken`. 10,000 files take about 3 minutes.
 
 **Some files are an error now** that could be read before: those with more nulls than rows, with pages that have fewer rows than their row group, or with columns outside of the file. There are also limits that no real file should reach, such as 2^48 rows.
 

@@ -1,0 +1,49 @@
+-- Functions of numbers, text and dates, and `LIKE`
+
+SELECT trim(p_comment), ltrim(p_name, 'abc'), rtrim(p_type, 'LNE'), trim(both 'aeiou ' from p_name), replace(p_name, 'a', '<A>'), left(p_name, 5), right(p_name, 7), left(p_name, -3), right(p_name, -4) FROM part WHERE p_partkey < 20000
+;
+-- DuckDB: rpad(p_container, 4) → rpad(p_container, 4, ' ')
+SELECT position('green' in p_name), strpos(p_type, 'STEEL'), lpad(p_brand, 14, '*-'), rpad(p_container, 4), repeat(p_mfgr, p_size % 4), reverse(p_name), concat_ws('|', p_brand, NULL, p_size, p_type), split_part(p_name, ' ', 2), substring(p_name, p_size % 9 + 1, p_size % 5) FROM part WHERE p_partkey < 20000
+;
+SELECT count(*), sum(greatest(l_quantity, l_discount * 500)), sum(least(l_partkey, l_suppkey, NULL)), sum(mod(l_partkey, 7)), sum(sign(l_partkey - 1000)), min(greatest(l_shipdate, l_commitdate)), sum(round(sqrt(l_partkey), 6)), sum(round(ln(l_partkey), 6)), sum(round(log10(l_partkey), 6)), sum(round(power(l_linenumber, 3), 6)), sum(round(exp(l_discount), 6)::DECIMAL(18, 6)) FROM lineitem
+;
+SELECT split_part(p_name, ' ', 1) AS w, count(*), max(replace(p_type, 'STEEL', 'x')) FROM part GROUP BY w ORDER BY count(*) DESC, w FETCH FIRST 10 ROWS ONLY
+;
+SELECT trim(replace(c_phone, '-', ' ')) AS t, sum(o_totalprice) FROM orders JOIN customer ON c_custkey = o_custkey WHERE right(c_name, 2) = '77' GROUP BY t
+;
+SELECT left(s_name, 12) AS k, u.w, count(*) FROM (SELECT ps_suppkey AS s, left(ps_comment, 3) AS w FROM partsupp UNION ALL SELECT l_suppkey, reverse(l_shipmode) FROM lineitem) AS u JOIN supplier ON s_suppkey = u.s WHERE position('a' in u.w) > 0 GROUP BY k, u.w
+;
+SELECT n_name, x, r FROM (SELECT n_name, lpad(s_name, 20, '.') AS x, rank() OVER (PARTITION BY left(n_name, 1) ORDER BY reverse(s_phone), s_suppkey) AS r FROM supplier JOIN nation ON n_nationkey = s_nationkey) AS t WHERE r <= 5
+;
+SELECT a.p_partkey, b.p_partkey FROM part AS a JOIN part AS b ON split_part(a.p_name, ' ', 1) = split_part(b.p_name, ' ', 5) AND a.p_size = b.p_size AND a.p_brand = replace(b.p_brand, '#1', '#2') WHERE a.p_partkey < 3000
+;
+SELECT upper('n' || (o_orderkey * 2)) FROM orders ORDER BY o_orderkey OFFSET 5 ROWS FETCH NEXT 7 ROWS ONLY
+;
+WITH RECURSIVE t AS (SELECT n_name AS a, repeat('ab', n_nationkey) AS b FROM nation) SELECT a, b, length(b), concat_ws(', ', a, nullif(b, ''), 'x') FROM t
+;
+SELECT strpos('äöüß€', '€'), left('äöüß€', 2), right('äöüß€', 2), reverse('äöüß€'), lpad('ß', 3, 'ä€'), replace('ääa', 'ä', 'ö'), trim('  ä  '), substring('äöüß€', 3, 2), split_part('a,b,,c', ',', 3), split_part('a,b,,c', ',', -1), repeat('€', 3), 2 ^ 10, power(2, 0.5), sqrt(2), greatest('a', 'B', 'ä'), least(1.5, 2)
+;
+SELECT (SELECT string FROM (SELECT left(c_comment, 10) AS string FROM customer WHERE c_nationkey = n_nationkey ORDER BY c_custkey FETCH FIRST ROW ONLY) AS q) FROM nation
+;
+SELECT position('green' in p_name), strpos(p_type, 'STEEL'), lpad(p_brand, 14, '*-'), rpad(p_container, 4, ' '), repeat(p_mfgr, p_size % 4), reverse(p_name), concat_ws('|', p_brand, NULL, p_size, p_type), split_part(p_name, ' ', 2), substring(p_name, p_size % 9 + 1, p_size % 5) FROM part WHERE p_partkey < 20000
+;
+-- DuckDB: btrim('--a-', '-') → trim('--a-', '-')
+SELECT trim(leading 'x' from 'xxaxx'), trim(trailing from ' a '), btrim('--a-', '-'), initcap2 FROM (SELECT upper(left('hello wORLD', 1)) AS initcap2) AS t
+;
+SELECT count(*), sum(length(t)), min(t), max(t) FROM (SELECT concat_ws(p_type, p_brand, p_name, NULLIF(p_size, 7)) AS t FROM part) AS x
+;
+SELECT p_size, count(*), min(repeat(p_brand, p_size - 20)), max(replace(p_name, split_part(p_name, ' ', 2), p_brand)) FROM part GROUP BY p_size
+;
+SELECT count(*) FROM lineitem WHERE position(l_shipmode in l_comment) > 0 OR replace(l_comment, 'e', '') LIKE '%quickly%' OR trim(l_shipinstruct) = 'NONE' AND left(l_comment, l_linenumber) = right(l_shipmode, 1)
+;
+SELECT round(power(o_totalprice, 0.3), 8), round(ln(o_totalprice) * exp(-o_custkey / 100000), 8), round(sqrt(o_custkey) ^ 2, 6) FROM orders WHERE o_orderkey < 100000
+;
+SELECT count(*) FROM (SELECT p_name AS n, row_number() OVER (PARTITION BY p_partkey % 7 ORDER BY sum(p_retailprice) DESC, p_partkey) AS r FROM part GROUP BY p_partkey, p_name) WHERE r <= 5 AND upper(n) LIKE 'A%'
+;
+SELECT n, r FROM (SELECT p_name AS n, row_number() OVER (PARTITION BY p_brand ORDER BY p_retailprice DESC, p_partkey) AS r FROM part) WHERE r <= 50 AND replace(n, 'a', 'b') || r LIKE 'b%1' ORDER BY n, r
+;
+SELECT upper(t), count(*) FROM (SELECT p_type AS t, rank() OVER (PARTITION BY p_brand ORDER BY count(*) DESC, p_type) AS r FROM part GROUP BY p_brand, p_type) WHERE r <= 3 AND lower(t) <> 'x' GROUP BY upper(t) ORDER BY 1
+;
+SELECT count(*) FROM part WHERE p_name LIKE '%' || 'green' || '%' AND p_type NOT LIKE ('%' || 'BRASS')
+;
+SELECT count(*), max(date_trunc('mo' || 'nth', o_orderdate)) FROM orders WHERE regexp_matches(o_clerk, '0' || '7$')

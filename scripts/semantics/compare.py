@@ -27,6 +27,7 @@ CASES = [
     ("order: alias or column, x", "SELECT -x AS x FROM (VALUES (1), (2)) t(x) ORDER BY x"),
     ("order: alias in HAVING", "SELECT y AS z, count(*) FROM (VALUES (1)) t(y) GROUP BY y HAVING z > 0"),
     ("order: text", "SELECT s FROM (VALUES ('z'), ('é'), ('B'), ('a'), ('')) t(s) ORDER BY s"),
+    ("text: trim removes only normal spaces", "SELECT length(trim(' a ')), length(trim('\u00a0a\u00a0')), length(trim('\u2003a')), length(trim('\ta'))"),
     ("order: alias or column in GROUP BY", "SELECT x % 2 AS x, count(*) FROM (VALUES (1), (2), (3)) t(x) GROUP BY x ORDER BY 1, 2"),
     ("order: alias or column in HAVING", "SELECT -x AS x, count(*) FROM (VALUES (1), (2)) t(x) GROUP BY x HAVING x > 0 ORDER BY 1"),
     ("order: two columns of the same name in a result", "SELECT 1 AS x, 2 AS x"),

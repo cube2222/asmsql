@@ -109,6 +109,7 @@ Why we chose what we did, where it isn't obvious:
 | `ESCAPE ''` | Nothing is escaped | Nothing is escaped | Error | Nothing is escaped |
 | `'İ' ILIKE 'i'` | True | True | False | True |
 | `'ς' ILIKE 'Σ'`, `'ſ' ILIKE 's'` | False | False | True | False |
+| `trim` of a space that prevents a line break (U+00A0), and other special ones | Stay | Removed | Stay | Stay |
 | `WHERE x > 100`, `NaN` in a file from PyArrow | - | Can miss it | Can miss it | Can miss it |
 | `WHERE x < 100`, the same file | - | Can return it | Never returns it | Never returns it |
 | `max(x)`, the same file | - | Can miss it | Misses it without a filter | Finds it |

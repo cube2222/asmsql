@@ -22,7 +22,6 @@ This is for whoever continues this session, also after a compaction. Kuba leaves
    - **[Lists](research/20261225-lists-plan.md#as-built) with `array_agg` and `unnest`** (workspace `json-type`): steps 1, 2 and 4 are on `main` since 17:12. The agent builds step 3 now, lists in Parquet files. Options for two limits are ready there as well (`5e9a1faa`). After that come two queries that are slower than in DuckDB.
    - **Small things that came up,** in this order, by the agent of the reader (workspace `distinct`): `IS [NOT] DISTINCT FROM` isn't supported, nested `CASE`s whose conditions can fail take exponentially long to plan if they make text (0.22 s for 10 levels, `needed_where` and `null_unless` in `front_end/types.rs`), and [a slow `LEFT JOIN`](research/20261225-optimizer-plan.md#on-queries-that-weve-never-seen) whose condition is only about its right side. The first two are built and in their last tests. After the third one, the same agent lets the memory of the Parquet reader count towards the limit of a query, which Kuba agreed to.
    - **After all of them, with no agent running:** rename `Text`, the 16 bytes for a string, a list or JSON, to `Bytes`. (Kuba, 2026-12-27) And go through `clarifications.md` for details that came from Claude and aren't marked as such.
-   - **Also at the end of step 9:** make a normal test of the 196 queries over TPC-H that the main session compares with DuckDB before each merge. They're in `local/experiments/byhand`, and not checked in yet.
    - **At the end of step 9:** a full benchmark, without SQLStorm. It takes about 15 minutes.
    - **Then pause,** and don't start anything below before Kuba says so. (Kuba, 2026-12-27)
    - **After the pause, before step 10:** SQLStorm with 1,000 random queries, which takes 30 to 40 minutes on a quiet machine.
@@ -447,6 +446,7 @@ crates/runtime/             everything around generated code: files, threads, me
   src/result.rs               the rows of a result, and their values with types
   src/process.rs              settings for the whole process, for programs to call when they start: Linux's memory allocator, and open files
   tests/queries/              whole queries against DuckDB. `common.rs` has the test data and makes random queries
+  tests/queries/by_hand/      queries over realistic data, one plain `.sql` file for each topic. `by_hand.rs` compares them with DuckDB, and says how to add one
   tests/queries/text.rs       random conditions on strings, and filters in any order
   tests/queries/random_files.rs, random_columns.rs, parquet_writer.rs, random_snappy.rs   random Parquet files, with everything that the format allows. `changes.rs` replaces single numbers in them
   tests/queries/recursion.rs  `WITH RECURSIVE`
@@ -846,6 +846,8 @@ While several agents work at once (Kuba, 2026-12-23):
 **Memory in tests.** On the remote machine, a test process that holds several results with millions of rows can use up all of the memory, and is killed. Tests on real files skip results with more than a million rows for that reason.
 
 **Adding an instruction** takes one entry in `crates/backend/src/inst.rs`. The tests against `clang` and with random programs then cover it automatically.
+
+**Queries that somebody tries by hand** go into `tests/queries/by_hand/`, as plain `.sql` files. (Kuba, 2026-12-27) `BY_HAND=lists cargo test --workspace --test queries -- by_hand` runs a single one of them.
 
 **Limits that decide between two ways** are options, such as those in `GroupOptions`, so that random tests with small tables get to both. (Claude) Without that, two mistakes got past all tests on 2026-12-27.
 

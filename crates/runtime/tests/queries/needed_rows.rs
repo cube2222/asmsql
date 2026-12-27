@@ -160,6 +160,33 @@ fn joins_within_subqueries() {
     compare_fixed("joined", &queries.iter().map(|query| &query[..]).collect::<Vec<_>>());
 }
 
+/// Joins with a table that has no rows, within others that still have some.
+#[test]
+fn joins_with_nothing() {
+    let nothing = ["(SELECT * FROM b WHERE false)", "(SELECT * FROM b WHERE x < -1000000)"];
+    let joins = [
+        "SELECT c.k, c.m FROM c WHERE EXISTS (SELECT * FROM NOTHING AS n WHERE n.k = c.k)",
+        "SELECT c.k, c.m FROM c WHERE NOT EXISTS (SELECT * FROM NOTHING AS n WHERE n.k = c.k)",
+        "SELECT c.k, n.m FROM c JOIN NOTHING AS n ON n.k = c.k",
+        "SELECT c.k, n.m FROM c LEFT JOIN NOTHING AS n ON n.k = c.k",
+        "SELECT c.k, c.m FROM NOTHING AS n LEFT JOIN c ON n.k = c.k",
+        "SELECT c.k, coalesce(n.m, c.m) AS m FROM c FULL JOIN NOTHING AS n ON n.k = c.k",
+        "SELECT c.k, coalesce(n.m, c.m) AS m FROM NOTHING AS n FULL JOIN c ON n.k = c.k",
+        "SELECT c.k, d.m FROM c LEFT JOIN d ON d.k = c.k AND d.x < -1000000",
+        "SELECT c.k, d.m FROM c FULL JOIN d ON d.k = c.k AND d.x < -1000000",
+    ];
+    let around = [
+        "SELECT a.id, t.k, t.m FROM a LEFT JOIN (JOINED) AS t ON t.k = a.k",
+        "SELECT a.id, t.k, t.m FROM (JOINED) AS t LEFT JOIN a ON t.k = a.k",
+        "SELECT a.id, t.k, t.m FROM a FULL JOIN (JOINED) AS t ON t.k = a.k",
+        "SELECT a.id FROM a WHERE NOT EXISTS (SELECT * FROM (JOINED) AS t WHERE t.k = a.k)",
+        "SELECT a.id, (SELECT count(t.m) FROM (JOINED) AS t WHERE t.k = a.k) FROM a",
+    ];
+    let queries = joins.iter().flat_map(|join| around.iter().map(move |around| around.replace("JOINED", join)));
+    let queries: Vec<String> = queries.enumerate().map(|(i, query)| query.replace("NOTHING", nothing[i % 2])).collect();
+    compare_fixed("nothing", &queries.iter().map(|query| &query[..]).collect::<Vec<_>>());
+}
+
 /// Where it makes no difference how often a row comes, joins only look for a match, or aren't needed at all.
 #[test]
 fn duplicates_that_do_not_matter() {

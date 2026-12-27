@@ -174,5 +174,7 @@ pub fn finish<'a, T: Send>(shared: &EarlyGroups<'a>, workers: Vec<(EarlyWorker<'
     let (done, _) = merge_all(&shared.groups.groupings, vec![collectors], stop, start, |(rest, passing), _, table| {
         passing.pass_on(shared, table, &mut |columns, rows| take(rest, columns, rows))
     })?;
-    Ok(done.into_iter().map(|(rest, _)| rest).chain(waiting.into_inner().unwrap()).collect())
+    // Each table is merged on its own, or there are more partitions than threads. So there are at least as many threads as before.
+    assert!(waiting.into_inner().unwrap().is_empty(), "every thread goes on with what another one had");
+    Ok(done.into_iter().map(|(rest, _)| rest).collect())
 }

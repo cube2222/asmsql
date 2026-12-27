@@ -13,6 +13,10 @@ use std::{any::Any, ops::Range, ptr::null, slice::from_raw_parts, sync::{Arc, Mu
 /// How many rows a thread takes at once. Columns have chunks of this size, so all values of a morsel are next to each other.
 pub const MORSEL: usize = 128 * 1024;
 
+/// Pieces with fewer rows than this are copied together before they are added to a table, because each one would take some extra time. There can be one for each row,
+/// for example if they are the first ones of their groups.
+const SMALL_PIECE: usize = BATCH / 8;
+
 /// The numbers of a value, or `None` if it's null. Only strings have a second one.
 pub type Value = Option<[i64; 2]>;
 
@@ -352,15 +356,33 @@ impl MemoryTable {
             let room = if number == 0 { end } else { MORSEL };
             chunks.iter_mut().for_each(|(chunk, place, _)| chunk.values.reserve(bytes_for(room, place.ty).saturating_sub(chunk.values.len())));
             let mut piece = starts.partition_point(|start| *start <= row) - 1;
+            // Few enough rows that they stay in the cache until all columns have them.
+            let mut add = |row: usize, rows: &[i64]| {
+                for (chunk, place, range) in chunks.iter_mut() {
+                    *range = wider(*range, chunk.add(row - start, rows, width, *place));
+                }
+            };
+            // The last rows, if they came in small pieces.
+            let mut gathered: Vec<i64> = vec![];
             while row < end {
                 let (numbers, from) = (pieces[piece], row - starts[piece]);
-                // Few enough that they stay in the cache until all columns have them.
                 let count = (numbers.len() / width - from).min(end - row).min(BATCH);
-                for (chunk, place, range) in chunks.iter_mut() {
-                    *range = wider(*range, chunk.add(row - start, &numbers[from * width..(from + count) * width], width, *place));
-                }
-                row += count;
+                let part = &numbers[from * width..(from + count) * width];
                 piece += (from + count == numbers.len() / width) as usize;
+                let is_small = count < SMALL_PIECE;
+                if is_small {
+                    gathered.extend_from_slice(part);
+                    row += count;
+                }
+                let waiting = gathered.len() / width;
+                if waiting > 0 && (!is_small || waiting > BATCH - SMALL_PIECE || row == end) {
+                    add(row - waiting, &gathered);
+                    gathered.clear();
+                }
+                if !is_small {
+                    add(row, part);
+                    row += count;
+                }
             }
         };
         if tasks.len() == 1 {
@@ -583,13 +605,17 @@ mod tests {
         // Nulls start at another row in each column, so some chunks have none.
         let value = |row: usize, column: usize| (row < [MORSEL + 77, 3, 2 * MORSEL, usize::MAX][column] || mixed(row + column) % 5 > 0).then(|| mixed(row * 7 + column) as i64 % 100_000 - 50_000);
         let number = |row: usize, column: usize| value(row, column).map(|value| if column == 2 { (value as f64 / 8.0).to_bits() as i64 } else { value });
-        for (seed, sizes) in [[1, 2, 3], [1, 2, 3], [64, 5000, 1], [64, 5000, 1], [2048, 2049, 100_000], [300_000, 1, 40_000]].into_iter().enumerate() {
+        for (seed, sizes) in [[1, 2, 3], [1, 2, 3], [64, 5000, 1], [64, 5000, 1], [2048, 2049, 100_000], [300_000, 1, 40_000], [1, 0, 700]].into_iter().enumerate() {
             let mut table = MemoryTable::without_rows(&[0, 1, 2, 4], &types);
             let most = if sizes[2] == 3 { 5000 } else { 2 * MORSEL + 90_000 };
+            // The last ones come in very many pieces.
+            let many = if sizes[1] == 0 { 3000 } else { 0 };
             let mut next = 0;
             while next < most {
-                let pieces: Vec<Vec<i64>> = (0..1 + mixed(next + seed) % 3).map(|piece| {
-                    let rows = next..next + sizes[mixed(next + piece) % 3];
+                let pieces: Vec<Vec<i64>> = (0..1 + many + mixed(next + seed) % 3).map(|piece| {
+                    // Most of them are small.
+                    let size = if many > 0 && piece % 50 > 0 { mixed(piece) % 2 } else { mixed(next + piece) % 3 };
+                    let rows = next..next + sizes[size];
                     next = rows.end;
                     rows.flat_map(|row| {
                         let cells = [0, 1, 2].into_iter().flat_map(|column| [number(row, column).unwrap_or(-1), number(row, column).is_some() as i64]);

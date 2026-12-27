@@ -1,72 +1,51 @@
-//! The mix of runs and bit-packed groups that's used for dictionary codes and definition levels.
+//! Definition levels, which say for each row of an optional column whether it has a value.
 
 use super::thrift::Reader;
-use crate::broken::{broken, require};
+use crate::broken::require;
 use std::ops::Range;
 
-#[derive(Clone, Copy, Debug)]
-pub enum Run<'a> {
-    Repeated { value: usize, count: usize },
-    /// The number of values is a multiple of 8, so the last ones may not be real.
-    Packed { data: &'a [u8], count: usize },
-}
-
-pub struct Runs<'a> {
-    reader: Reader<'a>,
-    width: usize,
-}
-
-impl<'a> Runs<'a> {
-    pub fn new(data: &'a [u8], width: usize) -> Self {
-        Runs { reader: Reader::new(data), width }
-    }
-}
-
-impl<'a> Iterator for Runs<'a> {
-    type Item = Run<'a>;
-
-    fn next(&mut self) -> Option<Run<'a>> {
-        if self.reader.is_empty() {
-            return None;
-        }
-        let header = self.reader.varint() as usize;
-        Some(if header & 1 == 0 {
-            let value = self.reader.bytes(self.width.div_ceil(8)).iter().rev().fold(0, |v, b| v << 8 | *b as usize);
-            Run::Repeated { value, count: header >> 1 }
-        } else {
-            let (groups, left) = (header >> 1, self.reader.data.len() - self.reader.pos);
-            // Some writers cut the last group short, but it always has something.
-            require(groups <= left, "a run is longer than what's there");
-            let len = (groups * self.width).min(left);
-            Run::Packed { data: self.reader.bytes(len), count: groups * 8 }
-        })
-    }
-}
-
-/// Definition levels of an optional column, which say for each row whether it has a value.
 pub struct Levels<'a> {
-    runs: Runs<'a>,
-    /// The current run, and how many of its rows were already read.
-    run: Run<'a>,
-    read: usize,
+    reader: Reader<'a>,
+    run: Run,
+    /// How many rows of the run weren't read yet.
+    left: usize,
+}
+
+/// Rows whose levels are stored together.
+#[derive(Clone, Copy)]
+enum Run {
+    Null,
+    Present,
+    /// One bit for each row, up to this bit of all levels.
+    Packed { end: usize },
 }
 
 impl<'a> Levels<'a> {
     pub fn new(data: &'a [u8]) -> Self {
-        Levels { runs: Runs::new(data, 1), run: Run::Repeated { value: 0, count: 0 }, read: 0 }
+        Levels { reader: Reader::new(data), run: Run::Null, left: 0 }
+    }
+
+    fn next_run(&mut self) {
+        require(!self.reader.is_empty(), "there are fewer levels than rows");
+        let header = self.reader.varint() as usize;
+        if header & 1 == 0 {
+            self.run = if self.reader.byte() == 0 { Run::Null } else { Run::Present };
+            self.left = header >> 1;
+        } else {
+            let bytes = self.reader.bytes(header >> 1).len();
+            self.run = Run::Packed { end: self.reader.pos * 8 };
+            self.left = bytes * 8;
+        }
     }
 
     /// Moves on by this many rows if none of them is null, as long as that's clear without looking at each of them.
     pub fn skip_present(&mut self, rows: usize) -> bool {
-        if let Run::Repeated { count, .. } | Run::Packed { count, .. } = self.run
-            && self.read == count
-            && let Some(run) = self.runs.next()
-        {
-            (self.run, self.read) = (run, 0);
+        if self.left == 0 && !self.reader.is_empty() {
+            self.next_run();
         }
-        let are_present = matches!(self.run, Run::Repeated { value: 1, count } if count - self.read >= rows);
+        let are_present = matches!(self.run, Run::Present) && self.left >= rows;
         if are_present {
-            self.read += rows;
+            self.left -= rows;
         }
         are_present
     }
@@ -75,31 +54,42 @@ impl<'a> Levels<'a> {
     /// be 0 before. Returns how many were set.
     ///
     /// `bitmap` needs 8 more bytes than are used.
-    pub fn read(&mut self, bitmap: &mut [u8], mut at: usize, rows: usize) -> usize {
-        let (end, mut set) = (at + rows, 0);
-        while at < end {
-            let count = match self.run {
-                Run::Repeated { count, .. } | Run::Packed { count, .. } => count,
-            };
-            if self.read == count {
-                self.run = self.runs.next().unwrap_or_else(|| broken("there are fewer levels than rows"));
-                self.read = 0;
-                continue;
+    pub fn read(&mut self, bitmap: &mut [u8], mut at: usize, mut rows: usize) -> usize {
+        let mut set = 0;
+        while rows > 0 {
+            if self.left == 0 {
+                self.next_run();
             }
-            // This many bits always fit in a word, wherever they start within a byte.
-            let n = (end - at).min(count - self.read).min(56);
-            let bits = match self.run {
-                Run::Repeated { value, .. } => if value == 0 { 0 } else { u64::MAX },
-                Run::Packed { data, .. } => bits_at(data, self.read),
-            } & ((1 << n) - 1);
-            let word: &mut [u8; 8] = bitmap[at / 8..].first_chunk_mut().unwrap();
-            *word = (u64::from_le_bytes(*word) | bits << (at % 8)).to_le_bytes();
-            set += bits.count_ones() as usize;
-            self.read += n;
-            at += n;
+            let count = rows.min(self.left);
+            match self.run {
+                Run::Null => {}
+                Run::Present => set += set_bits(bitmap, at, count, |_| u64::MAX),
+                Run::Packed { end } => {
+                    let first = end - self.left;
+                    set += set_bits(bitmap, at, count, |i| bits_at(self.reader.data, first + i));
+                }
+            }
+            self.left -= count;
+            rows -= count;
+            at += count;
         }
         set
     }
+}
+
+/// Sets bits from `at` on, given at least 56 of them from any one on. Returns how many aren't 0.
+fn set_bits(bitmap: &mut [u8], at: usize, count: usize, bits: impl Fn(usize) -> u64) -> usize {
+    let (mut done, mut set) = (0, 0);
+    while done < count {
+        // This many always fit in a word, wherever they start within a byte.
+        let n = (count - done).min(56);
+        let bits = bits(done) & ((1 << n) - 1);
+        let word: &mut [u8; 8] = bitmap[(at + done) / 8..].first_chunk_mut().unwrap();
+        *word = (u64::from_le_bytes(*word) | bits << ((at + done) % 8)).to_le_bytes();
+        set += bits.count_ones() as usize;
+        done += n;
+    }
+    set
 }
 
 /// Finds out which rows have a value, given the bits of all rows, and where these values are among those that come after the

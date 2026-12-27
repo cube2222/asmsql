@@ -2,14 +2,14 @@
 
 Kuba asked for this on 2026-12-26, as one of three things that start after the optimizer.
 
-**Status:** Kuba agreed to this on 2026-12-26, with the [choices](#choices) below. It starts after the optimizer. The rule is his, and the design is from Claude. An agent read the reader and everything that uses its values, about 7,000 lines, and found the places below. Claude checked the first three writes, booleans and bit widths in the code as well. **Nobody has tried any of it with a real file yet.**
+**Status:** Kuba agreed to this on 2026-12-26, with the [choices](#choices) below. It starts after the optimizer. The rule is his, and the design is from Claude. An agent read the reader and everything that uses its values, about 7,000 lines, and found the places below. Claude checked the first three writes, booleans and bit widths in the code as well. Since 2026-12-27, there are [files that show them](#what-the-first-tests-showed), and nearly all are real.
 
 ## In short
 
 - **The rule:** a bad file may return wrong results or crash the query, though a clear error is better. But it must [never make us read or write memory that isn't ours](../clarifications.md#parquet), or run foreign code.
 - **Today, a bad file can do both,** in at least 7 ways for writing and 9 for reading. Nearly all of them come from sizes and counts that nobody compares with each other.
 - **Nearly all of them only need one check for each page or batch,** and none needs a branch for each value. So this should cost hardly any speed.
-- **Wrong statistics are harmless for memory.** They only lead to wrong results, which was the largest worry before.
+- **Wrong statistics are mostly harmless for memory,** but [not everywhere](#whats-harmless), as this plan had claimed at first.
 - **The tests come first:** files that are broken on purpose, in a process of their own, with protected memory around each buffer.
 
 ## Where we trust a file
@@ -41,15 +41,27 @@ Kuba asked for this on 2026-12-26, as one of three things that start after the o
 
 Some others can only crash the process: too many sequences or literals in zstd, for example, which are noticed right afterwards. And one also happens with good files: old timestamps (`INT96`) are read up to 20 bytes too far, though these bytes are never used.
 
+**One more write** came up in the tests: miniblocks of delta-packed numbers whose size isn't a multiple of 8. The kernel gets 0 groups, counts down from there, and never stops writing. The list had it as an endless loop.
+
 **Endless loops** aren't about memory, but they'd be the most common result of a broken file. They come from checks that only exist in debug builds. The same goes for lists and counts that ask for huge amounts of memory.
 
 ### What's harmless
 
-- **Wrong smallest and largest values, and wrong counts of nulls.** We use them to pack rows into fewer bits, to choose between 32 and 64 bits, and to leave out checks. If they're wrong, bits end up in the wrong place, but texts and positions of rows have a number of their own. Joins only use the smallest and largest values that they've stored themselves. So there's no need to compare the values with the footer.
+- **Wrong smallest and largest values, and wrong counts of nulls, with one exception.** If a footer says that a column is between 5 and 2,000,000,000, but it has -1, `CAST(a AS VARCHAR)` writes 16 digits where there's only room for 11. So memory must never be sized by what a value can be according to a file. (Corrected on 2026-12-27, after a test had shown it) Everything else only gives wrong results. We use these values to pack rows into fewer bits, to choose between 32 and 64 bits, and to leave out checks. If they're wrong, bits end up in the wrong place, but texts and positions of rows have a number of their own. Joins only use the smallest and largest values that they've stored themselves. So there's no need to compare the values with the footer.
 - **Text that isn't valid UTF-8.** The kernels for text are made for that already, and are tested with it.
-- **One open point:** window functions leave out a check for frames that contain the current row. If a value wraps around, a frame might start one row after the last one. The agent couldn't show that this can happen.
+- **One open point:** window functions leave out a check for frames that contain the current row. If a value wraps around, a frame might start one row after the last one. A file that was made for that returned rows and didn't crash, in four queries. Random files keep trying it.
 
 **So there's a rule for everything that's built from now on:** a position in memory never comes from what a footer says, but only from values that we've seen or checked. That matters for the [optimizer](20261225-optimizer-plan.md) as well, because it collects such facts.
+
+### What the first tests showed
+
+An agent built 59 files on 2026-12-27, with one wrong number each, and read them with a release build, each in a process of its own:
+
+- **All seven kinds of writes** crash the process, never end, or need more than 3 GB.
+- **Reads do end up in results.** One file returned numbers from another file that was mapped in front of it, and another one text from another table of the same engine.
+- **66 of 600 random broken files** went wrong as well. Files without a change never did.
+
+**How the tests find leaks:** each file is read twice, with a different pattern in unused memory, and with a protected page on the other side of each buffer. If the results differ, something came from outside of the file.
 
 ## What others do
 

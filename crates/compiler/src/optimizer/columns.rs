@@ -108,7 +108,9 @@ impl Plan {
             Plan::Filter { input, predicate } => {
                 needed.extend(predicate.column_numbers());
                 let (renumbered, needed) = input.keep_needed(needed);
-                *predicate = renumbered(predicate);
+                let predicate = renumbered(predicate);
+                // If window functions were in between, there can be another filter or a join right below by now.
+                *self = (**input).clone().filtered(Some(predicate));
                 (renumbered, needed)
             }
             Plan::Sort { input, keys, .. } => {

@@ -661,6 +661,34 @@ fn all_kinds() {
     ]);
 }
 
+/// That the rows of `w` are different is only known once there's a single one. Then `DISTINCT` goes away, and the filters before and after it come together. The
+/// second one can fail, so it couldn't be checked any earlier.
+#[test]
+fn filters_that_come_together() {
+    let w = "WITH w AS (SELECT k, x, id FROM a WHERE id < 1), v AS (SELECT w.k, w.x, b.m FROM w JOIN b ON b.id = w.id)";
+    let queries = [
+        "SELECT k FROM (SELECT DISTINCT k, x FROM w WHERE x < 100) AS d WHERE k * x = 1000003 UNION ALL SELECT max(x) FROM w",
+        "SELECT k FROM (SELECT DISTINCT k, x FROM w WHERE x < 100) AS d WHERE k * x <> 1000003 UNION ALL SELECT max(x) FROM w",
+        "SELECT k FROM (SELECT DISTINCT k, x FROM w WHERE x < 100) AS d WHERE k * x = 1000003 AND k < (SELECT max(x) + 1000 FROM w)",
+        "SELECT d.k, c.id FROM (SELECT DISTINCT k, x FROM w WHERE x < 100) AS d JOIN c ON c.k = d.k WHERE d.k * d.x = 1000003 OR (SELECT max(x) FROM w) IS NULL",
+        // The same after a join.
+        "SELECT k FROM (SELECT DISTINCT k, m FROM v WHERE m < 100) AS d WHERE k * m = 1000003 UNION ALL SELECT max(m) FROM v",
+        "SELECT count(*) FROM (SELECT DISTINCT k, m FROM v WHERE m < 100) AS d WHERE k * m <> 1000003 AND k < (SELECT max(m) + 1000 FROM v)",
+    ];
+    let mut queries: Vec<String> = queries.iter().map(|query| format!("{w} {query}")).collect();
+    // If nobody needs them, window functions go away between two filters as well, or between a join and a filter.
+    let windows = "SELECT k, x, id, row_number() OVER (ORDER BY id) AS n FROM a WHERE x > 5";
+    let joined = "SELECT a.k, a.x, b.id, rank() OVER (ORDER BY b.id) AS n FROM a JOIN b ON a.k = b.k WHERE a.x > 5";
+    let around = [
+        "SELECT k FROM (INNER) AS q WHERE k = 2 UNION ALL SELECT max(k) FROM c",
+        "SELECT x FROM (INNER) AS q WHERE x + k < 20 UNION ALL SELECT k FROM (INNER) AS q WHERE n < 4 AND k > 3",
+        "SELECT c.id, q.x FROM (INNER) AS q JOIN c ON c.k = q.k WHERE q.id < 9",
+        "SELECT k, count(*) FROM (INNER) AS q WHERE id < 9 GROUP BY k",
+    ];
+    queries.extend([windows, joined].iter().flat_map(|inner| around.iter().map(move |around| around.replace("INNER", inner))));
+    compare_fixed("filters-together", &queries.iter().map(|query| &query[..]).collect::<Vec<_>>());
+}
+
 #[test]
 fn values_in_all_places() {
     compare_fixed("values", &[

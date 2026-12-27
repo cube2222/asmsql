@@ -66,7 +66,7 @@ impl Plan {
         let all = |exprs: &[Expr]| exprs.iter().map(change).collect();
         match self {
             Plan::Scan { .. } | Plan::Join { .. } => unreachable!("they don't have an input"),
-            Plan::Filter { predicate, .. } => Plan::Filter { input, predicate: change(predicate) },
+            Plan::Filter { predicate, .. } => (*input).filtered(Some(change(predicate))),
             Plan::Aggregate { keys, sets, aggregates, .. } => {
                 Plan::Aggregate { input, keys: all(keys), sets: sets.clone(), aggregates: aggregates.iter().map(|aggregate: &Aggregate| aggregate.map(change)).collect() }
             }

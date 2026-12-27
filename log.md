@@ -2,6 +2,13 @@
 
 What happened since 2026-12-25, also while Kuba was away. Newest first, and all times are in UTC. Entries without a date are from 2026-12-25. The [action plan](current_status.md#right-now-the-action-plan) says what comes next.
 
+## 2026-12-27, 19:38: a suite of queries over realistic data
+
+- **242 queries are checked in now** that were only tried by hand before each merge so far, as Kuba had wanted from the beginning. They're plain `.sql` files in `crates/runtime/tests/queries/by_hand/`, one for each topic, and a test compares all of them with DuckDB.
+- **48 of them are new, over real data:** IMDb's films and the visits of ClickBench. Unlike TPC-H, these have many nulls, a few very frequent values, and texts in many languages.
+- **Where we differ from DuckDB on purpose,** a line above the query says how to write the same for DuckDB. One such difference was new: DuckDB's `trim` also removes special spaces. PostgreSQL, DataFusion and ours don't.
+- **It would have found** today's wrong result with subqueries that are null. The two queries for that are in there as well.
+
 ## 2026-12-27, 19:30: a wrong result with subqueries that are null
 
 - **`WHERE (SELECT max(x) FROM t WHERE false) IS NULL` could be false,** if it was in another subquery that joins at least two tables. The planner didn't consider that a subquery can be null before it has run. So nothing was read, and `count(*)` returned 0.

@@ -68,6 +68,20 @@ Everything else in this note was measured before the [optimizer](20261225-optimi
 
 **Totals of SQLStorm from different times can't be compared.** The same old version took 80 s in the morning and 105 in the evening. Queries over 0.3 s only run once there, and with fresh memory, so it matters [how fragmented the memory of the machine is](20261223-graviton-results.md#large-results-and-memory-in-small-pieces). That's Claude's explanation, and it wasn't checked. The averages changed less, from 3.10 to 2.95 times.
 
+### With all of the optimizer's rules
+
+Steps 4 and 5 plan again with what earlier parts have shown, and group rows before a join if that's measured to be faster. For SQLStorm, both versions ran on the night to 2026-12-27, and long queries ran twice in both engines:
+
+| 1,000 random queries | Compared with DuckDB | Slower | Over 1.5x slower | Ours | DuckDB |
+|---|---|---|---|---|---|
+| Steps 1 to 3 | 3.09x faster | 4% | 2% | 73.8 s | 198.4 s |
+| **Steps 1 to 5** | 3.43x faster | 2% | 1% | 62.1 s | 198.6 s |
+
+- **On the data of the Join Order Benchmark,** the average went from 5.27 to 6.92x.
+- **On those that nobody has read,** it went from 3.06 to 3.37x, and 2 instead of 4% are slower than in DuckDB.
+- **36 queries only finish in our engine** within 5 s and 4 GB, and none only in DuckDB.
+- **In our own benchmark,** Q22 of TPC-DS takes 17 instead of 35 ms.
+
 ## On queries that we've never seen
 
 **We're about as far ahead there.** These are 1,000 random queries of [SQLStorm](https://github.com/SQL-Storm/SQLStorm), which a language model wrote for the data of TPC-H, TPC-DS and the Join Order Benchmark. We've never read 877 of them, and were careful [not to](20261225-optimizer-plan.md#how-we-dont-overfit). Both engines had up to 5 s and 4 GB of memory for each query:

@@ -1177,6 +1177,36 @@ fn several_rows_for_a_value() {
     assert_eq!(run("SELECT k, (SELECT max(x) FROM b WHERE b.k = a.k GROUP BY x) FROM a").unwrap_err(), several);
 }
 
+/// A subquery decides whether a condition is true, but nothing is known about it until it has run. That matters in another subquery with several tables, because
+/// these are planned before that.
+#[test]
+fn conditions_about_values_that_are_not_known_yet() {
+    let conditions = [
+        "{} IS NULL",
+        "{} IS NOT NULL",
+        "NOT ({} IS NOT NULL)",
+        "{} + 1 IS NULL",
+        "CASE WHEN {} IS NULL THEN a.m > 2 ELSE false END",
+        "a.m > 2 AND ({} IS NULL OR a.k = 1)",
+        "a.m IS NOT NULL AND ({} + a.m) IS NULL",
+        "coalesce({}, 7) = 7",
+        "({} > 3) IS NOT TRUE",
+    ];
+    let mut queries = vec![];
+    for value in ["(SELECT max(c.k) FROM c WHERE c.k < -1000)", "(SELECT max(c.k) FROM c)", "(SELECT c.k FROM c WHERE c.k IS NULL LIMIT 1)"] {
+        for condition in conditions {
+            let condition = condition.replace("{}", value);
+            for joins in ["a JOIN b ON a.k = b.k", "a LEFT JOIN b ON a.k = b.k", "a", "a JOIN b ON a.k = b.k AND a.m = b.m JOIN d ON d.k = b.k"] {
+                queries.push(format!("SELECT (SELECT count(*) FROM {joins} WHERE {condition})"));
+                queries.push(format!("SELECT count(*) FROM {joins} WHERE {condition}"));
+            }
+            queries.push(format!("SELECT count(*) FROM a LEFT JOIN b ON a.k = b.k AND {condition}"));
+            queries.push(format!("SELECT e.k, (SELECT count(*) FROM a JOIN b ON a.k = b.k WHERE a.k = e.k AND {condition}) FROM e"));
+        }
+    }
+    compare_fixed("not-known-yet", &queries.iter().map(|query| &query[..]).collect::<Vec<_>>());
+}
+
 /// Then nothing has to be read, but some queries still have a row.
 #[test]
 fn conditions_that_no_row_passes() {

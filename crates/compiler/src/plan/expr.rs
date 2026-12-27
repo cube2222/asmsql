@@ -816,9 +816,9 @@ impl Expr {
         matches!(&self.kind, ExprKind::OfRow { function, .. } if function.nulls() == Nulls::Kept)
     }
 
-    /// Whether it's null exactly if one of its columns is.
+    /// Whether it's null exactly if one of its columns is. Not if it has the value of a subquery that hasn't run yet, because that can be null.
     pub fn is_strict(&self) -> bool {
-        self.strict_columns() == self.column_numbers() && self.find(|expr| expr.kind == ExprKind::Null).is_empty()
+        self.strict_columns() == self.column_numbers() && self.find(|expr| matches!(expr.kind, ExprKind::Null | ExprKind::Unknown)).is_empty()
     }
 
     /// The condition that it isn't null.

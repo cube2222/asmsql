@@ -60,7 +60,8 @@ pub struct GroupOptions {
     /// rows on average. See [`Chunk::morsels`].
     pub many_groups: usize,
     pub few_rows: usize,
-    /// For each of so many bytes, another thread helps to put the texts of a few groups together. If there are few groups, they have nothing else to do.
+    /// Groups with several times as many bytes of text are split between threads, however few there are. For each of so many bytes in a single group, another thread
+    /// helps to put them together.
     pub large_texts: usize,
 }
 
@@ -289,6 +290,14 @@ impl<'a> Shared<'a> {
             partitions.added(count, size);
         }
         Ok(())
+    }
+
+    /// Into how many parts to split groups with so many bytes of text. Even a few of them are worth it then, because their texts still have to be put together, and
+    /// functions of these come after that.
+    fn parts_for_texts(&self, bytes: usize, tables: &[Table]) -> usize {
+        // Some have far more than others, so there are more parts than threads. But if there are too many, most of them have no groups.
+        let groups = tables.iter().map(|table| table.used).max().unwrap_or(0);
+        (bytes / self.options.groups.large_texts).min(8 * self.options.threads).min(4 * groups.saturating_sub(1))
     }
 
     /// Puts the texts of complete groups together.
@@ -1099,9 +1108,10 @@ fn merge_all<'a, T: Send>(
     let mut parts = vec![];
     for (number, collectors) in collectors.into_iter().enumerate() {
         let mut chunks: Vec<Vec<Chunk>> = (0..1 << PARTITION_BITS).map(|_| vec![]).collect();
-        let (mut tables, mut is_partitioned) = (vec![], false);
+        let (mut tables, mut is_partitioned, mut text) = (vec![], false, 0);
         for mut collector in collectors {
             collector.end_morsel(true)?;
+            text += collector.pieces.bytes();
             tables.push(collector.table);
             if let Some(mut partitions) = collector.partitions {
                 is_partitioned = true;
@@ -1119,7 +1129,8 @@ fn merge_all<'a, T: Send>(
         } else if !tables.is_empty() {
             // If everything is still in the tables, they can be split into any number of partitions.
             let groups = tables.iter().map(|t| t.used).sum::<usize>();
-            let bits = if is_partitioned { PARTITION_BITS } else { (groups / SMALL_PARTITION + 1).ilog2().min(PARTITION_BITS as u32) as usize };
+            let wanted = (groups / SMALL_PARTITION + 1).max(stage[number].parts_for_texts(text, &tables));
+            let bits = if is_partitioned { PARTITION_BITS } else { wanted.ilog2().min(PARTITION_BITS as u32) as usize };
             parts.extend(chunks.into_iter().take(1 << bits).enumerate().map(|(part, chunks)| (number, ToMerge::Part(Part { number: part, bits }, chunks))));
         }
         all_tables.push(tables);

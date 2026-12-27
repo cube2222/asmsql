@@ -82,7 +82,14 @@ rows: [ done │ next ones ]  ──→  filters, lookups, calculations
 - **At the start, rounds are planned one by one,** until they took as long as storing the other tables probably would. Otherwise, few rows over a large table would take up to 7 times as long. The price is up to 1.95 times the time of the better way, in the worst of 14 queries.
 - **Conditions from outside** about a column that every round passes on as it is are checked in the first part already.
 
-**A recursion that certainly never ends is an error right away.** If its second part doesn't use any column of the last round, every row makes the same number of new ones, so there's never a round without any. That's only checked where each row comes from a single one of the last round, and not if something outside could have enough rows, such as a `LIMIT` or `EXISTS`. Before, such a query only ended at the memory limit, after about half an hour with 7.8 GB (calculated), because nothing is stored if nobody reads a column. Kuba agreed to that on 2026-12-27, as long as there are no false positives. **There still are some:** if the result doesn't need the rows of the recursion, for example because it's joined with an empty table, or in a `CASE` that's never true, PostgreSQL returns a result, and ours the error. That's being fixed.
+**A recursion that certainly never ends is an error right away.** If its second part doesn't use any column of the last round, every row makes the same number of new ones, so there's never a round without any. That's only checked where each row comes from a single one of the last round, and not if something outside could have enough rows, such as a `LIMIT` or `EXISTS`. Before, such a query only ended at the memory limit, after about half an hour with 7.8 GB (calculated), because nothing is stored if nobody reads a column. Kuba agreed to that on 2026-12-27, as long as there are no false positives.
+
+**So it's only an error if the result really needs the rows** (`optimizer/endless.rs`). Nothing of this starts before a recursion has turned out to have no end:
+
+- **If nothing could match,** because the tables that are joined with it have no rows left, the recursion is left out.
+- **If only a value depends on it,** as in `CASE WHEN x > 5 THEN (SELECT count(*) FROM r) END`, only rows that need the value fail.
+- **What's left:** a few rare forms where PostgreSQL still has a result. A constant from the recursion that's compared (`x IN (SELECT 6 FROM r)`), a subquery that fails before it's known that no row needs it, `HAVING` over an outer join with the recursion, and a `max` that depends on the outer row by an inequality. In random queries that are made for this, that's 18 of 197 errors.
+- **Tested with** 87 fixed queries, with PostgreSQL's results wherever it finishes, and 47,008 results of random ones.
 
 **Strings count towards the limit since 2026-12-27.** Before, a recursion that doubles a text took 1.6 GB with a limit of 1,000 MB, and 1.1 GB since then (one run each).
 

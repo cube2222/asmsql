@@ -2,6 +2,12 @@
 
 What happened since 2026-12-25, also while Kuba was away. Newest first, and all times are in UTC. Entries without a date are from 2026-12-25. The [action plan](current_status.md#right-now-the-action-plan) says what comes next.
 
+## 2026-12-27, 23:18: a crash in joins
+
+- **A query with two subqueries that return a column of the row around them** could crash, if the content of its tables is only known while it runs. The engine only stores the columns that the rest of the query needs, and here, it needed one more at the end. A hunt with random queries found it, and it's older than today.
+- **Still open: garbage in a result.** One of 32,500 random queries returned something else in place of a text. The cause isn't known yet.
+- **Only the affected tests ran on this,** as for all merges from now on. The whole suite runs on several of them together.
+
 ## 2026-12-27, 22:27: an optimization that didn't work out
 
 - **Grouping by 30,000 to 125,000 keys could be up to 2.5 times as fast,** and by several values up to 5 times, if a thread's table was a bit larger. That's what an experiment showed.

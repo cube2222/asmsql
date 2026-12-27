@@ -2,6 +2,11 @@
 
 What happened since 2026-12-25, also while Kuba was away. Newest first, and all times are in UTC. Entries without a date are from 2026-12-25. The [action plan](current_status.md#right-now-the-action-plan) says what comes next.
 
+## 2026-12-27, 20:11: an error instead of a crash
+
+- **`SELECT (SELECT n FROM s)` crashed** if `s` is a recursion with more than one row. Now it's the error that the subquery has more than one row, as everywhere else. That was on `main` since this afternoon, and only for queries that are an error in any case.
+- **All 623 tests pass,** for the first time with the new suite, and it's pushed.
+
 ## 2026-12-27, 19:38: a suite of queries over realistic data
 
 - **242 queries are checked in now** that were only tried by hand before each merge so far, as Kuba had wanted from the beginning. They're plain `.sql` files in `crates/runtime/tests/queries/by_hand/`, one for each topic, and a test compares all of them with DuckDB.

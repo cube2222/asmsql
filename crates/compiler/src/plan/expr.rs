@@ -767,6 +767,15 @@ impl Expr {
         }
     }
 
+    /// Whether it's only null if all of its parts are.
+    pub(super) fn ignores_nulls(&self) -> bool {
+        match &self.kind {
+            ExprKind::Extreme { .. } => true,
+            ExprKind::OfRow { function, .. } => function.ignores_nulls(),
+            _ => false,
+        }
+    }
+
     /// Whether it's null exactly if one of its columns is.
     pub fn is_strict(&self) -> bool {
         self.strict_columns() == self.column_numbers() && self.find(|expr| expr.kind == ExprKind::Null).is_empty()

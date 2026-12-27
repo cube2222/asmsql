@@ -40,7 +40,16 @@ We tried 304 random queries from SQLStorm on 2026-12-25, over the data of TPC-H,
 | job/26895 | 482 ms | 1,260 | Groups by a number, and by long texts that depend on it |
 | job/28498 | 14 ms | 1,229 | Puts the texts of all movies together, although only a few are left after the joins. The rows outside should filter what's grouped, as in TPC-DS's Q95. |
 
-Nobody has looked at our plans for them yet.
+The optimizer has solved most of this since 2026-12-27: job/28498 takes 1.6 ms, and job/26895 141.
+
+**One that's still open,** tpch/32149, takes DuckDB 94 ms, and ours was stopped after 5.4 s. An agent found it with `WITH RECURSIVE`, but that isn't the reason:
+
+```sql
+SELECT ... FROM small AS s
+LEFT JOIN (SELECT k, sum(...) FROM a JOIN b ... GROUP BY k) AS t ON t.k IN (SELECT k FROM c JOIN d ... WHERE ...)
+```
+
+The condition of the `LEFT JOIN` is only about its right side. So it could filter `t` before the join, which makes no difference for the result. Where the time goes, nobody has looked at yet.
 
 **A third sample, on a quiet machine,** shows a better picture: on 2026-12-26, we were slower in only 5% of 859 queries, and 3.1 times as fast [on average](20261225-benchmark-results.md#on-queries-that-weve-never-seen). So the optimizer is less urgent than it looked, but the few large gaps are still there.
 

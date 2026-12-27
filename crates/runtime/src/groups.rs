@@ -876,8 +876,8 @@ impl<'a> Merger<'a> {
         if (self.split.skip, self.split.bits) != (part.bits, bits) {
             self.split = Partitions::new(part.bits, bits);
         }
-        for (number, (groups, bytes)) in groups.into_iter().enumerate() {
-            self.split.start_morsel(in_order_of_table.then_some(number));
+        // They stay in the same order.
+        for (groups, bytes) in groups {
             unsafe { shared.partition(groups, bytes / size, &mut self.split)? };
         }
         drop(chunks);

@@ -156,7 +156,7 @@ fn queries(random: &mut Random) -> Vec<String> {
                 words
             };
             queries.extend([
-                format!("SELECT id, {l}, {l} IS NULL, cardinality({l}), len({r}), array_length({r}) FROM t"),
+                format!("SELECT id, {l}, {l} IS NULL, cardinality({l}), len({r}), array_length({r}), array_length({l}, 1) FROM t"),
                 format!("SELECT id, ({l})[{place}], ({r})[{place}], ({l})[{place}:], ({l})[:{place}], ({r})[2:{place}] FROM t"),
                 format!("SELECT id, {l} = {r}, {l} <> {r}, {l} < {r}, {l} >= {r} FROM t"),
                 format!("SELECT id FROM t WHERE {l} {op} {r}"),
@@ -255,6 +255,15 @@ fn lists_from_rows_and_back() {
             "SELECT id, v, o FROM t, unnest(a) WITH ORDINALITY AS u(v, o)".into(),
             "SELECT id, unnest(a), unnest(s) FROM t".into(),
             "SELECT id, unnest(n) FROM t WHERE id % 3 = 1".into(),
+            // More values than a batch has.
+            "SELECT id, upper(unnest(s)) || '!' FROM t".into(),
+            "SELECT id, length(v), len(w) FROM t, unnest(s) u(v), unnest(n) o(w)".into(),
+            // Lists that are null because something else is.
+            "SELECT id, v FROM t, unnest(long[p:]) u(v)".into(),
+            "SELECT id, v FROM t, unnest(s[x:p]) u(v)".into(),
+            // Subqueries before and after it that refer to the same rows.
+            "SELECT t.id, l.c, v, (SELECT count(*) FROM t o WHERE o.x = t.x AND o.id % 2 = 0) FROM t, LATERAL (SELECT count(*) AS c FROM t o WHERE o.x = t.x) l, unnest(t.a) u(v) WHERE t.id < 500".into(),
+            "SELECT t.id, v FROM t, LATERAL (SELECT count(*) AS c FROM t o WHERE o.x = t.x) l, unnest(t.a) u(v) WHERE v < (SELECT avg(o.x) FROM t o WHERE o.p = t.p) AND t.id < 900".into(),
             "SELECT id, unnest(unnested) FROM (SELECT id, unnest(n) AS unnested FROM t) u".into(),
             "SELECT id, v FROM t LEFT JOIN LATERAL unnest(a) AS u(v) ON true".into(),
             "SELECT t.id, v, o.y FROM t CROSS JOIN unnest(t.a) AS u(v) JOIN t o ON o.id = v::BIGINT + 5".into(),
@@ -340,6 +349,8 @@ fn lists_in_other_forms() {
         "a::VARCHAR", "b::VARCHAR", "d::VARCHAR", "s::VARCHAR", "n::VARCHAR", "m::VARCHAR", "long::VARCHAR", "length(s::VARCHAR)", "'list: ' || a::VARCHAR",
         "a = b", "a < b", "b >= a", "a = a2::BIGINT[]", "array_position(a, p)", "array_contains(a, p)", "a::BIGINT[] = b", "(a::VARCHAR[])[1]", "len(a::VARCHAR[])",
         "a::VARCHAR[] = s", "greatest(a::BIGINT[], b)", "CASE WHEN x > 1 THEN a ELSE b END",
+        // For negative numbers, that's -0.
+        "ARRAY[d[1] * 0.0::DOUBLE] = ARRAY[0.0::DOUBLE]", "ARRAY[d[1] * 0.0::DOUBLE, 1.5::DOUBLE] < ARRAY[0.0::DOUBLE, 1.0::DOUBLE]",
     ]);
     // Whether something is in a list that's null is null, and not false.
     values.extend([("p", "a"), ("x", "b"), ("1.5", "d"), ("y", "a::VARCHAR[]")].map(|(value, list)| (format!("{value} = ANY({list})"), format!("CASE WHEN {list} IS NOT NULL THEN {value} = ANY({list}) END"))));
@@ -422,7 +433,8 @@ fn single_lists() {
         // There's only one zero in a list, unlike in DuckDB.
         ("ARRAY[-0.0::DOUBLE, 0.0::DOUBLE], ARRAY[-0.0::DOUBLE] = ARRAY[0.0::DOUBLE]", "[0.0, 0.0]; true"),
         // As in PostgreSQL. In DuckDB, it's 0.
-        ("array_length(ARRAY[]::INTEGER[], 1), array_length(ARRAY[]::INTEGER[]), array_length([1, 2], 1)", "NULL; 0; 2"),
+        ("array_length(ARRAY[]::INTEGER[], 1), array_length(ARRAY[]::INTEGER[]), array_length([1, 2], 1)", "0; 0; 2"),
+        ("array_length(NULL::INTEGER[], 1), array_length(NULL::INTEGER[])", "NULL; NULL"),
         ("array_length([1, 2], 2)", "error: not supported: `array_length([1, 2], 2)`, because lists only have one dimension"),
         // The same goes for a list that's null. In DuckDB, these are false and true.
         ("1 = ANY(NULL::INTEGER[]), 1 <> ALL(NULL::INTEGER[])", "NULL; NULL"),
@@ -466,6 +478,22 @@ fn single_lists() {
         }
     }
     assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// Null in a list is a value like any other, so whatever fails in one can't count as a list that's null.
+#[test]
+fn keys_that_fail() {
+    let mut engine = Engine::new(Options::default());
+    let table = |values: &[Option<i64>]| MemoryTable::new(vec![("x".into(), MemoryColumn::nullable(Type::Int32, values))]);
+    engine.add("t", table(&[Some(1), Some(i32::MAX as i64)]));
+    engine.add("u", table(&[Some(2), None]));
+    for (condition, fails) in [("ARRAY[t.x + 1] = ARRAY[u.x]", true), ("ARRAY[t.x + 1, 5] = ARRAY[u.x, 5]", true), ("ARRAY[t.x] = ARRAY[u.x - 1]", false)] {
+        let result = engine.query(&format!("SELECT count(*) FROM t JOIN u ON {condition}"));
+        match result {
+            Ok(result) => assert!(!fails && cells(&result) == [[Some(Cell::Number(1))]], "{condition}: {:?}", cells(&result)),
+            Err(error) => assert!(fails && matches!(error, runtime::Error::Compiler(compiler::Error::OutOfRange)), "{condition}: {error}"),
+        }
+    }
 }
 
 /// Lists in stored results count towards the memory of a query, for as long as these are there.

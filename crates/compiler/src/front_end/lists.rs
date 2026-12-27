@@ -217,12 +217,9 @@ pub fn length(list: Expr) -> Expr {
     if let Some(values) = values_made(&list) { long(values.len() as i64) } else { of_list(ListKind::Length, list) }
 }
 
-/// `array_length(a, 1)`, where the 1 is the dimension. As in PostgreSQL, it's null for an empty list.
-pub fn length_or_null(list: Expr) -> Expr {
-    let length = length(list);
-    null_if_zero(length)
-}
+// ---- Finding values ----
 
+/// Places are counted from 1, and 0 says that there's none.
 fn null_if_zero(number: Expr) -> Expr {
     match types::constant(&number) {
         Some(0) => Expr::null(number.ty),
@@ -230,8 +227,6 @@ fn null_if_zero(number: Expr) -> Expr {
         None => Expr::case(Expr::compare(Comparison::Ne, number.clone(), long(0)), number, Expr::null(Type::Int64)),
     }
 }
-
-// ---- Finding values ----
 
 /// What a list can have, as an expression that has the type of its values.
 enum Wanted {

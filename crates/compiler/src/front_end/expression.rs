@@ -383,7 +383,7 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
         ("cardinality" | "len" | "length" | "array_length" | "list_length" | "array_size", [list, dimension @ ..]) if dimension.len() <= 1 && let Some(list) = list_argument(list, scope)? => {
             match dimension.first().map(integer) {
                 None => Ok(lists::length(list)),
-                Some(Some(1)) if name == "array_length" => Ok(lists::length_or_null(list)),
+                Some(Some(1)) if name == "array_length" => Ok(lists::length(list)),
                 _ => unsupported(format!("`{expr}`, because lists only have one dimension")),
             }
         }

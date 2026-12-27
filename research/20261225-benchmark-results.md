@@ -1,47 +1,47 @@
-# All benchmarks, most recently on 2026-12-26
+# All benchmarks, most recently on 2026-12-27
 
-Everything that the engine can do, against DuckDB 2.0.1, DataFusion 56.0.0, and OctoSQL 0.13.0 for JSON and CSV files. It was measured in the morning on a Graviton5 with 4 cores and 16 GB of memory (`m9g.xlarge`), with nothing else running. The M4 and the Graviton5 with 8 cores weren't measured. The first version of this note was from the evening before, and [little has changed](#did-older-queries-get-slower) since then for queries that ran already.
+Everything that the engine can do, against DuckDB 2.0.1, DataFusion 56.0.0, and OctoSQL 0.13.0 for JSON and CSV files. It was measured on a Graviton5 with 4 cores and 16 GB of memory (`m9g.xlarge`), with nothing else running. The M4 and the Graviton5 with 8 cores weren't measured. The first version of this note was from the evening of 2026-12-25. Where a section is from another day, it says so.
 
 Times are the best of 9 runs in ms (3 for OctoSQL). "Speedup" always compares with the best of the others, and averages are geometric. DuckDB and DataFusion only print whole milliseconds, so very short queries are less certain.
 
 ## In short
 
-**We're faster in 698 of 714 queries,** about the same in 4, and [slower in 12](#where-were-slower). On average, it's 2.6x.
+**We're faster in 702 of 714 queries,** about the same in 5, and [slower in 7](#where-were-slower). On average, it's 2.6x. That's with the finished [optimizer](20261225-optimizer-plan.md), in the morning of 2026-12-27.
 
 | | Queries | Speedup | On average | Slower |
 |---|---|---|---|---|
-| Filters and sums on numbers | 38 | 1.4 to 4.1x | 2.5x | - |
-| `GROUP BY` | 21 | 1.8 to 5.8x | 3.3x | - |
-| Distinct counts | 22 | 1.6 to 4.6x | 2.6x | - |
-| Sorting | 33 | 2.2 to 8.8x | 5.0x | - |
-| The best rows, and plain rows | 27 | 1.1 to 10.3x | 2.6x | - |
+| Filters and sums on numbers | 38 | 1.4 to 4.0x | 2.5x | - |
+| `GROUP BY` | 21 | 1.8 to 5.7x | 3.3x | - |
+| Distinct counts | 22 | 1.7 to 4.7x | 2.6x | - |
+| Sorting | 33 | 2.5 to 8.8x | 5.0x | - |
+| The best rows, and plain rows | 27 | 1.1 to 11.0x | 2.7x | - |
 | Expressions | 31 | 1.9 to 8.2x | 3.5x | - |
-| Floats | 34 | 2.0 to 5.3x | 2.9x | - |
-| Functions | 66 | 1.0 to 14.6x | 2.6x | - |
-| Joins, without the benchmarks below | 35 | 1.0 to 32.6x | 2.6x | - |
-| Subqueries, likewise | 24 | 0.7 to 21.3x | 2.9x | 1 |
-| `UNION`, `INTERSECT`, `EXCEPT` | 13 | 1.3 to 3.4x | 2.2x | - |
-| Window functions | 23 | 2.0 to 70.7x | 8.3x | - |
-| `ROLLUP`, `CUBE`, `GROUPING SETS` | 20 | 1.9 to 6.3x | 3.5x | - |
-| `string_agg` | 12 | 1.3 to 3.3x | 1.7x | - |
-| JSON files | 8 | 2.0 to 7.0x | 3.9x | - |
-| Values within JSON | 14 | 3.6 to 8.2x | 5.4x | - |
-| CSV files | 7 | 2.7 to 8.7x | 5.0x | - |
+| Floats | 34 | 1.9 to 5.3x | 2.9x | - |
+| Functions | 66 | 1.0 to 15.2x | 2.6x | - |
+| Joins, without the benchmarks below | 35 | 1.0 to 32.5x | 2.6x | - |
+| Subqueries, likewise | 24 | 0.7 to 20.0x | 2.8x | 1 |
+| `UNION`, `INTERSECT`, `EXCEPT` | 13 | 1.3 to 3.3x | 2.2x | - |
+| Window functions | 23 | 2.0 to 70.8x | 8.2x | - |
+| `ROLLUP`, `CUBE`, `GROUPING SETS` | 20 | 1.8 to 6.5x | 3.4x | - |
+| `string_agg` | 12 | 1.2 to 3.4x | 1.6x | - |
+| JSON files | 8 | 2.0 to 6.9x | 3.9x | - |
+| Values within JSON | 14 | 3.6 to 8.3x | 5.4x | - |
+| CSV files | 7 | 2.7 to 8.7x | 4.9x | - |
 | zstd | 7 | 1.5 to 2.5x | 1.9x | - |
-| ClickBench | 43 | 0.8 to 5.3x | 2.5x | 1 |
+| ClickBench | 43 | 0.9 to 5.4x | 2.6x | 1 |
 | TPC-H | 22 | 1.3 to 2.6x | 1.8x | - |
-| TPC-DS | 99 | 0.4 to 3.7x | 1.6x | 9 |
+| TPC-DS | 99 | 0.8 to 4.4x | 1.7x | 4 |
 | Join Order Benchmark | 113 | 0.8 to 8.0x | 2.0x | 1 |
-| **All** | 714 | 0.4 to 70.7x | 2.6x | 12 |
+| **All** | 714 | 0.7 to 70.8x | 2.6x | 7 |
 
 The last four are standard benchmarks. Added up over all of their queries:
 
 | | DuckDB | DataFusion | Ours |
 |---|---|---|---|
-| ClickBench | 5.04 s | 4.98 s | 1.35 s |
+| ClickBench | 5.04 s | 4.98 s | 1.31 s |
 | TPC-H | 0.80 s | 1.08 s | 0.44 s |
-| TPC-DS | 3.15 s | 6.29 s | 2.06 s |
-| Join Order Benchmark | 9.39 s | 96.13 s | 4.74 s |
+| TPC-DS | 3.15 s | 6.29 s | 1.83 s |
+| Join Order Benchmark | 9.39 s | 96.13 s | 4.79 s |
 
 - **Most of DataFusion's time for the Join Order Benchmark** goes into the ten variants of Q16 and Q17, which take 2.6 to 10 s each. In DuckDB, none of them takes longer than 0.2 s.
 - **TPC-DS is where we lead the least.** Its queries have many small tables and many parts, and all of its files together have only 371 MB, so little time goes into reading them. (Claude's guess)
@@ -52,7 +52,7 @@ Source: `cargo bench -p cli -- all`. It ran in 15 parts, each in a process of it
 
 ### After the first half of the optimizer
 
-Everything else in this note was measured before the [optimizer](20261225-optimizer-plan.md). Its first three steps were measured in the evening of 2026-12-26, with the same machine and the same times of the others:
+The first three steps of the [optimizer](20261225-optimizer-plan.md) were measured in the evening of 2026-12-26, with the same machine and the same times of the others:
 
 | | Before | Now | DuckDB | DataFusion |
 |---|---|---|---|---|
@@ -84,7 +84,7 @@ Steps 4 and 5 plan again with what earlier parts have shown, and group rows befo
 
 ## On queries that we've never seen
 
-**We're about as far ahead there.** These are 1,000 random queries of [SQLStorm](https://github.com/SQL-Storm/SQLStorm), which a language model wrote for the data of TPC-H, TPC-DS and the Join Order Benchmark. We've never read 877 of them, and were careful [not to](20261225-optimizer-plan.md#how-we-dont-overfit). Both engines had up to 5 s and 4 GB of memory for each query:
+**We're even further ahead there,** 3.43 times as fast as DuckDB on average with the finished optimizer, and slower in 2% of the queries ([numbers](#with-all-of-the-optimizers-rules)). The rest of this section is from the morning of 2026-12-26, before the optimizer. These are 1,000 random queries of [SQLStorm](https://github.com/SQL-Storm/SQLStorm), which a language model wrote for the data of TPC-H, TPC-DS and the Join Order Benchmark. We've never read 877 of them, and were careful [not to](20261225-optimizer-plan.md#how-we-dont-overfit). Both engines had up to 5 s and 4 GB of memory for each query:
 
 | Data | Tried | Run | Compared with DuckDB | On average | Slower | Over 1.5x slower | Ours | DuckDB |
 |---|---|---|---|---|---|---|---|---|
@@ -124,26 +124,18 @@ Kuba suggested this. The official DuckDB is built for [`armv8-a`](https://github
 
 | Query | DuckDB | DataFusion | Ours | Speedup |
 |---|---|---|---|---|
-| tpcds, q95 | 25 | 53 | 59 | 0.42x |
-| tpcds, q14 | 97 | 185 | 152 | 0.64x |
-| subqueries, the latest one before | 12 | - | 17 | 0.71x |
-| tpcds, q72 | 41 | 1,192 | 52 | 0.79x |
-| tpcds, q87 | 31 | 37 | 38.8 | 0.80x |
-| tpcds, q38 | 28 | 36 | 34.3 | 0.82x |
-| tpcds, q22 | 29 | 231 | 35.5 | 0.82x |
+| subqueries, the latest one before | 12 | - | 17.5 | 0.69x |
+| tpcds, q72 | 41 | 1,192 | 52.4 | 0.78x |
+| tpcds, q87 | 31 | 37 | 39.3 | 0.79x |
+| tpcds, q38 | 28 | 36 | 33.8 | 0.83x |
 | job, 2c | 11 | 6 | 7.2 | 0.83x |
-| clickbench, q07 | 7 | 1 | 1.2 | 0.83x |
-| tpcds, q27 | 45 | 103 | 48.6 | 0.93x |
-| tpcds, q83 | 12 | 16 | 12.8 | 0.94x |
-| tpcds, q57 | 23 | 100 | 24.5 | 0.94x |
+| tpcds, q95 | 25 | 53 | 29.4 | 0.85x |
+| clickbench, q07 | 7 | 1 | 1.1 | 0.91x |
 
 What's known about them:
 
 - **TPC-DS's Q95 makes all pairs of a table with itself,** although the query only asks whether there are any. The pairs alone take us 11 ms, and DuckDB 33. But DuckDB runs the whole query in 25 ms, so it doesn't seem to make all of them.
-- **Q14, Q22 and Q57 are new here,** because they need `ROLLUP` or window functions, which only work since 2026-12-26.
-- **Q14 calculates a `WITH` three times,** once for each use. With only once, it takes us 80 instead of 154 ms. A part of it is an `INTERSECT` of three joins with many duplicates, and we store all of these rows before comparing them. If each side drops its duplicates first, that part takes 22 instead of 38 ms.
-- **Q57 is nearly the same as in DuckDB,** and wasn't looked at.
-- **Q22 groups 2.3M rows by four texts of a small table, with `ROLLUP`.** We [group by the row](20261224-joins-plan.md#grouping-by-the-row-of-a-table) of such a table, but not with `ROLLUP` yet. If the query is written so that it groups by item first, it takes us 16.5 instead of 42.7 ms.
+- **What the optimizer has solved** isn't in this list anymore: Q14, Q22, Q27 and Q31 are faster than in DuckDB now.
 - **Q87 and Q38 are `EXCEPT` and `INTERSECT` over three text and date columns.** The first of the three parts of Q87 alone takes 14 ms, and 17 in DuckDB, so the time is lost after that.
 - **"The latest one before"** copies all earlier rows of each group, although only the last one is needed.
 - **ClickBench's Q7** is `min` and `max` of a column. DataFusion takes them from the footers of the files.
@@ -179,6 +171,8 @@ Together, they take 514 instead of 683 ms, and 1,302 instead of 1,903 ms of CPU 
 - **Joins as sides of a `UNION ALL`,** without storing their results.
 
 ## Did older queries get slower?
+
+This compares 2026-12-26 with the day before. What the optimizer changed is [above](#after-the-first-half-of-the-optimizer).
 
 No. 608 queries ran on both days, and we're 3% faster than on the evening before on average. DuckDB and DataFusion are the same programs as before, and took 1 and 2% less time, so the two measurements can be compared. Six queries got more than 10% slower:
 

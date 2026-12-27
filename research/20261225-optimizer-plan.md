@@ -250,7 +250,7 @@ Here, `lineitem` can be grouped by `l_partkey` first. Then there's one row for e
 
 - **At the start,** we only know the sizes of tables. A quick plan is always made. That takes about 0.3 ms today, and up to 1 or 2 ms are [mostly fine](#goals).
 - **For anything beyond that, about 2% of the time that the rest will take** is a rule of thumb. So a query that needs another 10 s can spend 200 ms on larger samples, or on comparing more plans, and one that needs 5 ms doesn't take larger samples.
-- **Planning isn't linear yet.** 90 sums take 0.81 ms, and 500 take 9.0, although that's only 5.5 times as many. The parser only takes 1.5 ms of that, so something after it is probably quadratic. (Measured on 2026-12-25, best of 200 on a busy Graviton5. Nobody has looked for the reason.)
+- **Planning grows evenly with sums now:** 90 take 1.0 ms, and 500 take 5.9. (2026-12-27) Before, it was 9.0 for 500, because each sum was compared with all others. What still grows too fast are joined subqueries: 10 take 0.7 ms, and 30 take 3.0. Nobody has looked for the reason. For all 99 queries of TPC-DS together, planning takes 70 ms, and running them 1,790.
 - **Planning doesn't stop the other threads.** While one plans, the others work on something that's needed in any case.
 
 ### Seeing and repeating decisions

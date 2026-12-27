@@ -2,6 +2,11 @@
 
 What happened since 2026-12-25, also while Kuba was away. Newest first, and all times are in UTC. Entries without a date are from 2026-12-25. The [action plan](current_status.md#right-now-the-action-plan) says what comes next.
 
+## 2026-12-27, 03:57: faster planning
+
+- **The 0.7 to 1 ms that steps 4 and 5 cost in short queries are gone** in those that were measured, such as TPC-DS's Q62 and Q99. Large expressions were simplified in a way that took longer and longer the deeper they are, and that was older than the optimizer.
+- **All 565 tests pass,** and it's pushed.
+
 ## 2026-12-27, 03:13: the optimizer plans again, and groups before a join
 
 - **Steps 4 and 5 are on `main`.** The rest of a statement is planned again with what earlier parts have shown. And rows are grouped before a join if that's faster, which threads measure while they run.

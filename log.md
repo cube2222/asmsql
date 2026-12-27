@@ -2,6 +2,13 @@
 
 What happened since 2026-12-25, also while Kuba was away. Newest first, and all times are in UTC. Entries without a date are from 2026-12-25. The [action plan](current_status.md#right-now-the-action-plan) says what comes next.
 
+## 2026-12-27, 17:12: lists
+
+- **Lists work,** with `array_agg`, `unnest`, `ARRAY[...]`, looking into them, comparing, sorting and grouping by them, casts from JSON, and most functions. ([As built](research/20261225-lists-plan.md#as-built))
+- **Faster than DuckDB and DataFusion in 12 of 14 queries.** With many groups, `array_agg` takes 106 ms, DataFusion 282, and DuckDB 714. DuckDB is faster for long texts and for distinct numbers.
+- **`string_agg` with many groups got faster on the way,** because it's the same code.
+- **All 620 tests pass,** and it's pushed. Lists in Parquet files come next.
+
 ## 2026-12-27, 16:40: the last part of recursion
 
 - **`UNION` in recursions runs on all threads,** which takes 35% less time on a dense graph. Its tests had a gap: nothing in them was large enough to get to that code. The limits are options now, so the random tests get there as well.

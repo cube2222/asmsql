@@ -19,8 +19,8 @@ This is for whoever continues this session, also after a compaction. Kuba leaves
 9. **Three agents at the same time,** since 05:32 on 2026-12-27. Kuba agreed to all three plans. Their shared rules are in `local/agents.md`:
    - **[A Parquet reader that's safe](research/20261226-safe-parquet-plan.md#as-built)** with files that nobody trusts (workspace `distinct`): done since 13:45, with 50,000 more random files. Its agent does the small things below now.
    - **[`WITH RECURSIVE`](research/20261225-recursive-plan.md#as-built)** (workspace `order`): everything is on `main` since 16:40. What's left is the comparison of memory errors on SQLStorm, 542 queries that may not crash, and the last report.
-   - **[Lists](research/20261225-lists-plan.md) with `array_agg` and `unnest`** (workspace `json-type`): steps 1, 2 and 4 are ready (`3dcae71b`), and being merged. The agent builds step 3 now, lists in Parquet files. After that come options for two limits, and two queries that are slower than in DuckDB.
-   - **After both merges,** compare our benchmark in turns with the version before them (`ec8d08ec`).
+   - **[Lists](research/20261225-lists-plan.md#as-built) with `array_agg` and `unnest`** (workspace `json-type`): steps 1, 2 and 4 are on `main` since 17:12. The agent builds step 3 now, lists in Parquet files. Options for two limits are ready there as well (`5e9a1faa`). After that come two queries that are slower than in DuckDB.
+   - **Next for the main session:** compare our benchmark in turns with the version before the last two merges (`ec8d08ec`).
    - **Small things that came up,** in this order, by the agent of the reader (workspace `distinct`): `IS [NOT] DISTINCT FROM` isn't supported, nested `CASE`s whose conditions can fail take exponentially long to plan if they make text (0.22 s for 10 levels, `needed_where` and `null_unless` in `front_end/types.rs`), and [a slow `LEFT JOIN`](research/20261225-optimizer-plan.md#on-queries-that-weve-never-seen) whose condition is only about its right side.
    - **After all of them, with no agent running:** rename `Text`, the 16 bytes for a string, a list or JSON, to `Bytes`. (Kuba, 2026-12-27) And go through `clarifications.md` for details that came from Claude and aren't marked as such.
 10. **[Two experiments with stored results](research/20261226-stored-results.md#plan-two-experiments),** after that: passing them on without storing them, and possibly kernels that work directly on rows. (Kuba, 2026-12-26)
@@ -45,7 +45,7 @@ This is for whoever continues this session, also after a compaction. Kuba leaves
 
 ### For Kuba afterwards
 
-- **Choices for lists,** from the agent that builds them: `cardinality` counts the outer values of lists in lists, as in DuckDB, and PostgreSQL counts all inner ones.
+- **Choices for lists,** from the agent that built them, are [in the plan](research/20261225-lists-plan.md#as-built). For example, `cardinality` counts the outer values of lists in lists, as in DuckDB, and PostgreSQL counts all inner ones.
 - **Choices for `WITH RECURSIVE`,** also from its agent: `NULL AS parent_id` in the first part takes its type from the second one, which is an error in PostgreSQL. The name of the recursion within a subquery in an expression is an error, as in PostgreSQL. A recursion that certainly never ends is going to be an error right away, unless a `LIMIT` or the like stops it. If it's joined with a table that turns out to be empty, DuckDB returns 0 instead.
 - **Choices that nobody agreed to yet** are marked with "(Claude)" in the plans for the [JSON type](research/20261225-json-type-plan.md), [`UNION`](research/20261225-union-plan.md), [functions](research/20261225-more-functions-plan.md) and [zstd](research/20261225-zstd-plan.md).
 - **JSON next to text becomes text** in `CASE` and `UNION`. In DuckDB, it becomes JSON, which fails if the text isn't valid. (Claude)
@@ -341,6 +341,7 @@ crates/compiler/            SQL → functions for the backend
   src/front_end/types.rs, dates.rs  the types of results, conversions, comparing with constants, and dates
   src/front_end/subqueries.rs, values.rs  subqueries, and `VALUES`
   src/front_end/json.rs         `->`, `->>` and paths
+  src/front_end/lists.rs, unnest.rs  functions and operators for lists, and `unnest`
   src/front_end/tables.rs       the tables of a query: `FROM`, `ON`, `USING`, `WITH`, merging simple subqueries, and finding columns by their names
   src/front_end/level.rs        the rows of a query while subqueries are joined with them. `outside.rs` finds aggregates that belong to a query further out
   src/front_end/sets.rs         `UNION`, `INTERSECT` and `EXCEPT`
@@ -366,6 +367,7 @@ crates/compiler/            SQL → functions for the backend
   src/build/sets.rs             several sets of keys, as in `ROLLUP`: which one is made from which, and what's known about all of them together
   src/build/windows.rs          window functions over sorted rows, as calculations with the numbers of rows
   src/build/sides.rs            pipelines over several tables, for `UNION ALL`. `one_side.rs` is how to read one of them, if a join reads all of them as a single table
+  src/build/unnest.rs           pipelines over the values of lists
   src/build/made.rs             columns that are made from several others, such as text that's put together
   src/build/series.rs           recursions where generated code can go from round to round
   src/build/early.rs            pipelines that group rows before they are looked up in other tables
@@ -376,6 +378,8 @@ crates/compiler/            SQL → functions for the backend
   src/text.rs                 what strings look like, and functions of them, such as their length, with their kernels
   src/text/                     the larger ones: `like.rs` for patterns, `search.rs` for finding them, `order.rs` for comparisons, ranges and lists, `substring.rs`, `case.rs` for `upper` and `lower`, one for each of the smaller functions (`capitalize.rs`, `find.rs`, `pad.rs`, `reverse.rs`, `trim.rs`), `row.rs` for functions of several values, `new.rs` for writing new strings, `json/` for finding and checking JSON values, and `regex/` for regular expressions, from the pattern to the code
   src/text/json.rs, json/       values in JSON: finding them, also several at once and right in a line (`find.rs`), turning them into other types (`convert.rs`), and checking text (`check.rs`)
+  src/text/list.rs, list/       lists: what they look like, making them, finding values, comparing, and putting them together. `text/quote.rs` prints them
+  src/unnest.rs               generates the kernels that take lists apart
   src/text/groups.rs          puts the texts of a group together, for `string_agg` with an order
   src/pieces.rs               the same in the order of the table, without sorting
   src/math.rs                 `exp`, `ln`, `log10` and `power`
@@ -411,6 +415,7 @@ crates/runtime/             everything around generated code: files, threads, me
   src/lines/                  tables in JSON and CSV files: the sample that gives the columns, splitting files, finding fields in lines, and converting them. `marks.rs` has the marks for CSV
   src/memory.rs               tables in memory
   src/recursion.rs            runs all rounds of a recursion from a queue. `seen.rs` knows which rows are there already, for `UNION`
+  src/unnest.rs               the values of lists as a table that isn't stored. `each_value.rs` is for casts of all values in a list
   src/union.rs                the rows of several tables as one that isn't stored, for joins
   src/extremes.rs             answers queries from footers, as far as they can
   src/storage.rs              where bytes come from: local files, which are used in place if they are cached, or small ones in memory
@@ -450,6 +455,7 @@ crates/runtime/             everything around generated code: files, threads, me
   tests/queries/grouping_sets.rs   random `ROLLUP`s and the like, with all strategies
   tests/queries/windows.rs    window functions
   tests/queries/string_agg.rs   `string_agg`
+  tests/queries/lists.rs      lists, `array_agg` and `unnest`
   tests/queries/s3.rs, s3_server.rs   files on a small S3 server of our own, which is slow, fails, and hangs
 
 crates/cli/                 the `sqlasm` tool

@@ -2,7 +2,7 @@
 
 Kuba asked for this plan on 2026-12-25.
 
-**Status:** Kuba agreed to it on 2026-12-25, with his [choices](#choices). It's built after the [optimizer](20261225-optimizer-plan.md), at the same time as [`WITH RECURSIVE`](20261225-recursive-plan.md). (Kuba) The design is from Claude.
+**Status:** Kuba agreed to it on 2026-12-25, with his [choices](#choices). Steps 1, 2 and 4 are [built](#as-built) since 2026-12-27, and step 3, lists in Parquet files, is in progress. The design is from Claude.
 
 ## What for
 
@@ -92,6 +92,48 @@ So ClickHouse and DuckDB have two formats and convert between them, and we'd onl
 2. **`array_agg` and `unnest`**
 3. **Lists in Parquet files,** also without putting them together where that's faster
 4. **Casts from JSON,** and the other functions
+
+## As built
+
+**Steps 1, 2 and 4 are on `main`** since 2026-12-27.
+
+- **A list looks like this:** how many values there are, an entry for each one, a bit for each one if there are nulls, and then the bytes of texts. An entry is the number itself, or where a text ends.
+- **`array_agg` is `string_agg` with items in place of texts.** Each value is appended to its group in binary, with a byte that says whether it's null. A last pass turns that into a list.
+- **With many groups,** a thread's groups leave its table after each morsel, so all rows of a partition can be merged in their order. And a single short text is kept right in the state of its group. That made `array_agg` with a million groups 6 times faster.
+- **`unnest` is a table over the rows below it,** which isn't stored. The other columns are only copied if something needs them.
+- **Casts of lists** turn all values of a batch into one column, which goes through the usual code for casts.
+- **Rows are never grouped before a join** if a query has `array_agg` or `string_agg`.
+
+Best runs in ms, on a Graviton5 with 4 cores, measured by the agent that built it, shortly before the merge:
+
+| | DuckDB | DataFusion | Ours |
+|---|---|---|---|
+| Few large groups | 130 | 147 | 53 |
+| Many groups | 714 | 282 | 106 |
+| With nulls | 179 | 203 | 102 |
+| Texts | 128 | 64 | 50 |
+| Long texts | 51 | 80 | **71** |
+| Sorted | 282 | 4,297 | 117 |
+| Sorted, few large groups | 1,116 | 1,238 | 244 |
+| Distinct texts | 34 | 33 | 24 |
+| Distinct numbers | 230 | 357 | **294** |
+| A single list | 80 | 72 | 49 |
+| `unnest`, small lists | 98 | 75 | 52 |
+| `unnest`, large lists | 141 | 166 | 73 |
+| `unnest`, texts | 140 | 83 | 63 |
+
+**What Kuba decided on 2026-12-27:** `a[-1]` is the last value, and `array_length(a, 1)` is the same as `array_length(a)`, so 0 for an empty list.
+
+**What the agent chose,** and nobody has confirmed:
+
+- `cardinality` counts the outer values of lists in lists. PostgreSQL counts all inner ones.
+- `x = ANY(a)` is null if `a` is null. Within a list, null is a value: `[NULL] = [NULL]` is true, and null is sorted last.
+- `||` and `array_append` treat a null list as an empty one, as PostgreSQL does. If both sides are null, so is the result.
+- Several `unnest` in `SELECT` go side by side, and shorter ones are filled up with null.
+- `array_to_string` of an empty list is an empty text, and an error for lists in lists. `string_to_array('', ',')` is an empty list. Separators have to be constants.
+- In arrays from JSON, texts lose their quotes. Something that isn't an array is an error, and `TRY_CAST` works for each value on its own.
+- `-0.0` in a list becomes `0.0`, so that equal lists have the same bytes.
+- `ARRAY[...]` takes up to 1,000 values that aren't constants, and a list has at most 4 GB.
 
 ## Testing
 

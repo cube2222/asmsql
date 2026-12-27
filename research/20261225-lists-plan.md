@@ -178,7 +178,7 @@ Best runs in ms, on a Graviton5 with 4 cores, measured by the agent that built i
 
 Kuba decided on 2026-12-25:
 
-1. **`array_agg(DISTINCT x)` without an order** returns the values in the order in which they first come, as `string_agg` does.
+1. **`array_agg(DISTINCT x)` without an order** returned the values in the order in which they first come at first, as `string_agg` does. On 2026-12-27, Kuba changed that to any order, as in DuckDB, because most of the time went to sorting them. It's not built yet.
 2. **Lists are printed like in DuckDB,** as `[b, NULL, a]`.
 3. **Lists in Parquet files** are a part of this.
 4. **`STRUCT` and `MAP` can wait.** Parquet files that have them can still be read, but not these columns.

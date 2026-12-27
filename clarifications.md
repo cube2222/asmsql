@@ -69,6 +69,7 @@ This file is written by Agents based on decisions made in conversations. Only de
 - Across the files of a pattern, or the objects of a bucket, no order is promised. They happen to be sorted by name today, but that can go if it costs speed.
 - Joins promise no order without `ORDER BY`, so that they can start with any table. That's also true within a recursion, where it can change from one run to the next. (Kuba, 2026-12-27)
 - `string_agg(DISTINCT x, ', ')` without an order returns the texts in the order in which they first come. PostgreSQL sorts them, and DuckDB returns them in any order. Over a join, ours can change from one run to the next. (Kuba, 2026-12-27)
+- `array_agg(DISTINCT x)` without an order returns the values in any order, as DuckDB does, because sorting them takes most of the time. (Kuba, 2026-12-27)
 - With only a `LIMIT`, an error counts if its row comes before the last one that's needed.
 - If a subquery in `FROM` has an `ORDER BY`, its order stays, as long as the query around it only filters and calculates.
 

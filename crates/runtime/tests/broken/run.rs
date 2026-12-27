@@ -191,6 +191,16 @@ impl Report {
         self.problem.clone()
     }
 
+    /// How the queries went, without what's different for each file.
+    pub fn outcomes(&self) -> impl Iterator<Item = &str> {
+        let outcome = |query: &'_ str| -> usize { query.find(" -- ").map_or(0, |at| at + 4) };
+        self.queries.iter().map(move |query| &query[outcome(query)..]).map(|outcome| match outcome.split_once("`: ") {
+            Some((_, error)) => error,
+            None if outcome.ends_with(" rows") => "rows",
+            None => outcome,
+        })
+    }
+
     /// Whether any query failed, which is fine if the file is broken.
     pub fn fails(&self) -> bool {
         self.queries.iter().any(|query| query.contains(" -- error: ") || query.contains(" -- panic: "))

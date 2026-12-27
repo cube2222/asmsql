@@ -5,15 +5,20 @@
 //! order.
 
 use super::{
+    Around, BROKEN,
     format::{Block, BlockKind, Blocks, Literals, literals, sequence_count},
-    tables::{Codes, KINDS, SIZES, USUAL_BITS, only, read_counts, usual_counts},
+    tables::{Codes, KINDS, MOST_CODE_BITS, SIZES, USUAL_BITS, only, read_counts, usual_counts},
 };
-use crate::kernels;
-use compiler::zstd::{Copier, CopyState, Entry, Huffman, LANES, Lane, MOST_IN_ROUND, PairHuffman, PairStream, STRIDE, SYMBOLS, Sequence, Stream};
+use crate::{
+    broken::{broken, require},
+    kernels,
+};
+use compiler::zstd::{COPY_SLACK, Copier, CopyState, Entry, Huffman, LANES, Lane, MOST_IN_ROUND, PairHuffman, PairStream, STRIDE, SYMBOLS, Sequence, Stream};
 use std::{
     array::from_fn,
     ops::Range,
     ptr::{null, null_mut},
+    slice::from_raw_parts,
 };
 
 /// How many streams of literals are decoded at once.
@@ -24,6 +29,15 @@ const WORTH_PAIRS: usize = 8 << 10;
 
 /// Kernels read this much more than the literals.
 const LITERALS_SLACK: usize = 32;
+
+/// In broken data, streams with Huffman codes can go on before their start. That's not checked while decoding them, so there has to be something
+/// that can be read. This is for a stream with as many literals as possible.
+const BEFORE_STREAMS: usize = before_stream((1 << 18) / 4);
+
+/// How far before its start a stream with this many literals can go. Kernels may decode some more.
+const fn before_stream(literals: usize) -> usize {
+    (literals + 2 * MOST_IN_ROUND) * MOST_CODE_BITS / 8 + 16
+}
 
 /// How many rounds a kernel for pairs decodes at once.
 const MOST_ROUNDS: usize = 256;
@@ -41,6 +55,8 @@ pub struct Decoder {
     literals: Vec<u8>,
     sequences: Vec<Sequence>,
     symbols: Vec<u16>,
+    /// Copies of streams that are too close to the start of their column, each after [`BEFORE_STREAMS`] zeros.
+    copies: Vec<Vec<u8>>,
     /// The last tables that were built, by number. The next ones replace the oldest ones.
     last_states: [usize; KINDS],
     last_codes: usize,
@@ -62,14 +78,17 @@ struct Table {
 /// A page to decompress, and where its output goes.
 pub struct Task<'a> {
     pub blocks: Blocks<'a>,
+    /// What can be read, which is the page and everything else of its column.
+    readable: Range<*const u8>,
     copy: CopyState,
 }
 
 impl<'a> Task<'a> {
     /// The safety rules are those of [`Decoder::run`].
-    pub fn new(data: &'a [u8], output: *mut u8, len: usize) -> Self {
-        let copy = CopyState { sequence: null(), literals: null(), output, output_end: output.wrapping_add(len), recent: START };
-        Task { blocks: Blocks::new(data), copy }
+    pub fn new(Around { data, before, after }: Around<'a>, output: *mut u8, len: usize) -> Self {
+        let Range { start, end } = data.as_ptr_range();
+        let copy = CopyState { sequence: null(), literals: null(), output_start: output, output, output_end: output.wrapping_add(len), recent: START };
+        Task { blocks: Blocks::new(data), readable: start.wrapping_sub(before)..end.wrapping_add(after), copy }
     }
 
     /// Where the next output goes.
@@ -81,9 +100,14 @@ impl<'a> Task<'a> {
         self.copy.output == self.copy.output_end
     }
 
+    /// How much output is missing.
+    fn left(&self) -> usize {
+        self.copy.output_end as usize - self.copy.output as usize
+    }
+
     /// Makes sure that there's enough room for more output, and returns where it goes.
     fn room(&mut self, len: usize) -> *mut u8 {
-        assert!(len <= self.copy.output_end as usize - self.copy.output as usize, "corrupt zstd data");
+        require(len <= self.left(), BROKEN);
         let output = self.copy.output;
         self.copy.output = output.wrapping_add(len);
         output
@@ -122,6 +146,8 @@ struct Batch<'a> {
     sequences: Vec<Sequences>,
     literals_len: usize,
     sequences_len: usize,
+    /// How many of [`Decoder::copies`] are in use.
+    copies: usize,
 }
 
 /// Literals in four streams.
@@ -177,6 +203,7 @@ impl Decoder {
             literals: vec![],
             sequences: vec![],
             symbols: vec![0; STREAMS * STRIDE],
+            copies: vec![],
             last_states: [0; KINDS],
             last_codes: 0,
             recent: [None; KINDS],
@@ -189,23 +216,26 @@ impl Decoder {
     /// if there was nothing left.
     ///
     /// # Safety
-    /// It must be possible to read 64 bytes after each page, and as many before it as the header of a Parquet page has. There must be
-    /// room for the output, and [`SLACK`](super::SLACK) more bytes. Distances in the page must be valid.
+    /// It must be possible to read what [`Around`] says, 64 bytes after that, and as many before each page as the header of a Parquet page has.
+    /// There must be room for the output, and [`SLACK`](super::SLACK) more bytes.
     pub unsafe fn run(&mut self, tasks: &mut [Task], most: usize) -> bool {
         debug_assert!(most <= LANES);
         let mut batch = Batch::default();
         // Pairs help with waiting for the previous code, but take more instructions. Two blocks at once don't wait as much.
         self.least_pairs = if most == 1 { 0.1 } else { 0.3 };
         let mut left = most;
-        for (task, Task { blocks, .. }) in tasks.iter_mut().enumerate() {
+        for (number, task) in tasks.iter_mut().enumerate() {
             while left > 0
-                && let Some(block) = blocks.next()
+                && let Some(block) = task.blocks.next()
             {
                 left -= (block.kind == BlockKind::Compressed) as usize;
-                let action = unsafe { self.prepare(&block, &mut batch) };
-                batch.steps.push(Step { task, is_first: block.is_first, action });
+                let action = unsafe { self.prepare(&block, task, &mut batch) };
+                batch.steps.push(Step { task: number, is_first: block.is_first, action });
             }
         }
+        // Sequences can use more literals than there are, which is only noticed at the end. But they never use more than the output has.
+        let most = tasks.iter().map(Task::left).max().unwrap_or(0);
+        self.reserve_literals(batch.literals_len + most + COPY_SLACK);
         unsafe {
             self.decode_literals(&mut batch.coded);
             self.decode_pairs(&mut batch.pairs);
@@ -216,7 +246,7 @@ impl Decoder {
     }
 
     /// Builds the tables of a block, and finds its streams.
-    unsafe fn prepare<'a>(&mut self, block: &Block<'a>, batch: &mut Batch<'a>) -> Action<'a> {
+    unsafe fn prepare<'a>(&mut self, block: &Block<'a>, task: &Task<'a>, batch: &mut Batch<'a>) -> Action<'a> {
         if block.is_first {
             (self.recent, self.recent_codes) = ([None; KINDS], None);
         }
@@ -227,6 +257,12 @@ impl Decoder {
         }
         let (literals, rest) = literals(block.data);
         let (place, literals_len) = match literals {
+            // See `run`.
+            Literals::Stored(bytes) if task.left() > task.readable.end.addr() - bytes.as_ptr().addr() => {
+                let start = self.reserve(batch, bytes.len());
+                self.literals[start..start + bytes.len()].copy_from_slice(bytes);
+                (Place::Buffer(start), bytes.len())
+            }
             Literals::Stored(bytes) => (Place::Page(bytes), bytes.len()),
             Literals::Repeated(byte, len) => {
                 let start = self.reserve(batch, len);
@@ -235,7 +271,7 @@ impl Decoder {
             }
             Literals::Coded { data, len, has_codes, has_four } => {
                 let start = self.reserve(batch, len);
-                unsafe { self.prepare_codes(data, start..start + len, has_codes, has_four, batch) };
+                unsafe { self.prepare_codes(data, task, start..start + len, has_codes, has_four, batch) };
                 (Place::Buffer(start), len)
             }
         };
@@ -253,13 +289,30 @@ impl Decoder {
     fn reserve(&mut self, batch: &mut Batch, len: usize) -> usize {
         let start = batch.literals_len;
         batch.literals_len += len + LITERALS_SLACK;
-        if self.literals.len() < batch.literals_len {
-            self.literals.resize(batch.literals_len, 0);
-        }
+        self.reserve_literals(batch.literals_len);
         start
     }
 
-    unsafe fn prepare_codes(&mut self, mut data: &[u8], output: Range<usize>, has_codes: bool, has_four: bool, batch: &mut Batch) {
+    fn reserve_literals(&mut self, len: usize) {
+        if self.literals.len() < len {
+            self.literals.resize(len, 0);
+        }
+    }
+
+    /// Copies streams to where there's enough before them.
+    fn copy(&mut self, data: &[u8], batch: &mut Batch) -> &'static [u8] {
+        if batch.copies == self.copies.len() {
+            self.copies.push(vec![0; BEFORE_STREAMS]);
+        }
+        let copy = &mut self.copies[batch.copies];
+        batch.copies += 1;
+        copy.truncate(BEFORE_STREAMS);
+        copy.extend_from_slice(data);
+        // Nobody uses it for something else until the streams are decoded.
+        unsafe { from_raw_parts(copy.as_ptr().add(BEFORE_STREAMS), data.len()) }
+    }
+
+    unsafe fn prepare_codes(&mut self, mut data: &[u8], task: &Task, output: Range<usize>, has_codes: bool, has_four: bool, batch: &mut Batch) {
         if has_codes {
             self.last_codes = (self.last_codes + 1) % TABLES;
             let codes = &mut self.codes[self.last_codes];
@@ -269,7 +322,10 @@ impl Decoder {
             }
             self.recent_codes = Some(self.last_codes);
         }
-        let codes = &self.codes[self.recent_codes.expect("corrupt zstd data")];
+        if data.as_ptr().addr() - task.readable.start.addr() < before_stream(if has_four { output.len().div_ceil(4) } else { output.len() }) {
+            data = self.copy(data, batch);
+        }
+        let codes = &self.codes[self.recent_codes.unwrap_or_else(|| broken(BROKEN))];
         let shift = 64 - codes.bits as u64;
         if !has_four {
             let mut stream = unsafe { start(data) };
@@ -278,6 +334,8 @@ impl Decoder {
             }
             return;
         }
+        // Otherwise, the last stream would start after its end.
+        require(output.len() >= 6 && data.len() >= 6, BROKEN);
         let mut ends = [6; 5];
         for i in 0..3 {
             ends[i + 1] = ends[i] + u16::from_le_bytes([data[2 * i], data[2 * i + 1]]) as usize;
@@ -323,7 +381,7 @@ impl Decoder {
         }
         let mut lane = Lane { stream: data.as_ptr().wrapping_sub(7), left: bits_of(data), states: [0; 3], output: null_mut() };
         let [literals, offset, len] = self.recent.map(|table| {
-            let Table { first, bits } = table.expect("corrupt zstd data");
+            let Table { first, bits } = table.unwrap_or_else(|| broken(BROKEN));
             first as u64 + unsafe { read_bits(&mut lane, bits as u64) }
         });
         lane.states = [literals, len, offset];
@@ -430,11 +488,11 @@ impl Decoder {
                 block.left -= unsafe { lane.output.offset_from_unsigned(block.lane.output) };
                 block.lane = lane;
             }
-            // The kernel stops before the last one of a block, and before one with too many bits.
+            // The kernel stops before the last one of a block, and before one with more bits than it can load, or than there are.
             for block in sequences.iter_mut() {
                 unsafe { decode_one(&self.states, &mut block.lane, block.left == 1) };
                 block.left -= 1;
-                assert!(block.left > 0 || block.lane.left == 0, "corrupt zstd data");
+                require(block.left > 0 || block.lane.left == 0, BROKEN);
             }
             sequences.retain(|block| block.left > 0);
         }
@@ -463,13 +521,13 @@ impl Decoder {
                     for (copier, count) in [(Copier::Short, first), (copier, sequences.len() - first)] {
                         if count > 0 {
                             let result = unsafe { kernels::zstd_copy(copier)(&mut task.copy, count) };
-                            assert_eq!(result, 0, "corrupt zstd data");
+                            require(result == 0, BROKEN);
                         }
                     }
                 }
                 // What's left comes at the end.
                 let used = task.copy.literals as usize - start as usize;
-                let left = literals_len.checked_sub(used).expect("corrupt zstd data");
+                let left = literals_len.checked_sub(used).unwrap_or_else(|| broken(BROKEN));
                 let from = task.copy.literals;
                 unsafe { task.room(left).copy_from_nonoverlapping(from, left) };
             }
@@ -488,7 +546,8 @@ fn choose(sequences: &[Sequence], mut recent: [u32; 3]) -> Copier {
         let which = *offset as usize - (*literals > 0) as usize;
         let distance = match which {
             _ if *offset > 3 => offset - 3,
-            3 => recent[0] - 1,
+            // It can also be 0 already, if the data is broken.
+            3 => recent[0].wrapping_sub(1),
             which => recent[which],
         };
         recent = match which {
@@ -515,14 +574,14 @@ fn choose(sequences: &[Sequence], mut recent: [u32; 3]) -> Copier {
 
 /// How many bits a stream has. They end before the highest one that is set.
 fn bits_of(stream: &[u8]) -> u64 {
-    let last = *stream.last().expect("corrupt zstd data");
-    assert!(last != 0, "corrupt zstd data");
+    let last = *stream.last().unwrap_or_else(|| broken(BROKEN));
+    require(last != 0, BROKEN);
     stream.len() as u64 * 8 - last.leading_zeros() as u64 - 1
 }
 
 /// Reads bits from the end of a stream.
 unsafe fn read_bits(lane: &mut Lane, count: u64) -> u64 {
-    lane.left = lane.left.wrapping_sub(count);
+    lane.left = lane.left.checked_sub(count).unwrap_or_else(|| broken(BROKEN));
     let word = unsafe { lane.stream.wrapping_add(7).wrapping_offset((lane.left as i64 >> 3) as isize).cast::<u64>().read_unaligned() };
     word >> (lane.left & 7) & ((1 << count) - 1)
 }
@@ -545,7 +604,7 @@ unsafe fn decode_one(states: &[Entry], lane: &mut Lane, is_last: bool) {
 unsafe fn start(stream: &[u8]) -> Stream {
     let at = stream.as_ptr_range().end.wrapping_sub(8);
     let unused = stream.last().map_or(0, |last| last.leading_zeros()) + 1;
-    assert!(unused <= 8, "corrupt zstd data");
+    require(unused <= 8, BROKEN);
     Stream { bits: (unsafe { at.cast::<u64>().read_unaligned() } | 1) << unused, at }
 }
 

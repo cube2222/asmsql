@@ -25,8 +25,6 @@ pub struct Place {
 pub enum Expected {
     /// The query can return anything or fail.
     Safe,
-    /// It still goes wrong. Whoever fixes it changes this.
-    Fails,
     /// The file is valid.
     Works,
 }
@@ -57,7 +55,7 @@ pub const PLACES: &[(&str, Expected, fn() -> Place)] = &[
         let lengths = vec![100, 1 << 30, 1 << 30, 1 << 30, 1 << 30, 2000];
         of(vec![chunk(BYTE_ARRAY, vec![data_page(6, DELTA_BYTE_ARRAY, [delta(&shared), delta(&lengths), vec![b'a'; 200]].concat())])], 6)
     }),
-    ("four zstd streams for one literal", Fails, || {
+    ("four zstd streams for one literal", Safe, || {
         let (text, page) = coded_literals(100_000);
         let mut blocks = blocks(&page);
         // The same codes as before, four streams, one literal, 10 bytes, the lengths of three streams, a byte for each, and no sequences.
@@ -130,12 +128,12 @@ pub const PLACES: &[(&str, Expected, fn() -> Place)] = &[
         let pages = vec![data_page(3000, DELTA_BYTE_ARRAY, [delta(&vec![100_000; 3000]), delta(&vec![0; 3000])].concat())];
         of(vec![chunk(BYTE_ARRAY, pages)], 3000)
     }),
-    ("snappy offset before the page", Fails, || {
+    ("snappy offset before the page", Safe, || {
         let elements = [literals(&[1; 48]), copy(60_000, 64).repeat(100)].concat();
         of(vec![Chunk { codec: SNAPPY, ..chunk(INT64, vec![data_page(800, PLAIN, snappy(6448, elements)).claiming(6448)]) }], 800)
     }),
-    ("zstd distance before the page", Fails, || far_matches(&[(48, 1_000_000, 2000), (0, 900_000, 4000)])),
-    ("zstd distance below zero", Fails, || {
+    ("zstd distance before the page", Safe, || far_matches(&[(48, 1_000_000, 2000), (0, 900_000, 4000)])),
+    ("zstd distance below zero", Safe, || {
         // The last distance minus 1, which is 0 at first, and then as large as it can be. There are no literals, and all sequences have the
         // same symbols: 0 literals, 3 as the offset, for which one more bit is needed, and 34 bytes.
         const COUNT: usize = 1000;
@@ -144,7 +142,7 @@ pub const PLACES: &[(&str, Expected, fn() -> Place)] = &[
         let len = 48 + 2 * COUNT as i64 * 34;
         of(vec![Chunk { codec: ZSTD, ..chunk(INT64, vec![data_page(len / 8, PLAIN, zstd(&[(0, 48, vec![7; 48]), block.clone(), block])).claiming(len)]) }], len / 8)
     }),
-    ("zstd streams that end too early", Fails, || {
+    ("zstd streams that end too early", Safe, || {
         let (_, page) = coded_literals(1000);
         let block = blocks(&page).swap_remove(0).2;
         // The same literals, but with a header that says that there are far more.
@@ -169,7 +167,7 @@ pub const PLACES: &[(&str, Expected, fn() -> Place)] = &[
     ("chunk after the file", Safe, || of(vec![Chunk { range: Some((1 << 40, 100)), ..chunk(INT64, vec![]) }], 10)),
     ("chunk with a negative size", Safe, || of(vec![Chunk { range: Some((4, -4)), ..chunk(INT64, vec![]) }], 10)),
     // Reads that can only crash.
-    ("too many zstd sequences", Fails, || {
+    ("too many zstd sequences", Safe, || {
         let mut random = Random(2);
         let mut data: Vec<u8> = (0..500).map(|_| random.next() as u8).collect();
         let mut sequences = vec![];
@@ -185,7 +183,7 @@ pub const PLACES: &[(&str, Expected, fn() -> Place)] = &[
         block[at..at + 2].fill(254);
         of(vec![Chunk { codec: ZSTD, ..chunk(INT64, vec![data_page(100, PLAIN, zstd(&[(COMPRESSED, block.len(), block)])).claiming(data.len() as i64)]) }], 100)
     }),
-    ("fewer zstd literals than sequences need", Fails, || {
+    ("fewer zstd literals than sequences need", Safe, || {
         let data = vec![7; 130_000];
         let page = with_any_matches(&data, &[sequence(1, 60_000, 5000), sequence(1, 60_000, 5000), sequence(0, 0, 0)], true, &mut |_| 0);
         let block = blocks(&page).into_iter().find(|block| block.0 == COMPRESSED).expect("it's compressed").2;

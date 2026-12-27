@@ -1,7 +1,7 @@
 //! Reads a column with numbers in batches: decompresses its pages, and runs the generated kernels on them.
 
 use super::{
-    content::{Content, FIRST_STEP, MOST, PADDING},
+    content::{Content, FIRST_STEP, MOST, PADDING, PageBuffer},
     metadata::{Encoding, Page, PageKind, Physical, big_endian},
     pages::{Ahead, Pages},
     runs::{Levels, bits_at, find_present},
@@ -25,10 +25,10 @@ use std::{
 #[derive(Default)]
 pub struct Buffers {
     /// The dictionary as it's stored, and its values.
-    dictionary_page: Vec<u8>,
+    dictionary_page: PageBuffer,
     dictionary: Vec<u8>,
     levels: Vec<u8>,
-    page: Vec<u8>,
+    page: PageBuffer,
     ahead: Ahead,
     /// A page whose values have their bytes in different places, if it wasn't all in one piece.
     split: Vec<u8>,
@@ -55,7 +55,7 @@ pub struct ColumnReader<'a> {
     open: Option<OpenPage<'a>>,
     dictionary: Dictionary<'a>,
     levels: &'a mut Vec<u8>,
-    page: &'a mut Vec<u8>,
+    page: &'a mut PageBuffer,
     split: &'a mut Vec<u8>,
     stored: &'a mut Vec<u8>,
     values: &'a mut [u8],
@@ -76,7 +76,7 @@ fn aligned(buffer: &mut Vec<u8>, len: usize) -> &mut [u8] {
 /// The values that codes stand for. It's only read if a page needs it.
 struct Dictionary<'a> {
     page: Option<Page<'a>>,
-    page_buffer: &'a mut Vec<u8>,
+    page_buffer: &'a mut PageBuffer,
     buffer: &'a mut Vec<u8>,
     /// Where the values are, and how many.
     start: *const u8,
@@ -106,7 +106,7 @@ impl Dictionary<'_> {
         let Some(page) = self.page.take() else { return };
         let (width, encoded) = (ty.width(), Encoded::plain(ty, physical));
         // There's room for as much again, because the codes can usually be up to the next power of two.
-        let content = unsafe { Content::with_room(page.codec, page.data, page.uncompressed_len, page.uncompressed_len, self.page_buffer) };
+        let content = unsafe { Content::with_room(&page, page.uncompressed_len, self.page_buffer) };
         self.count = page.values;
         require(self.count <= content.len() / encoded.least_size(ty), "a dictionary has fewer values than it says");
         let mut values = Values::new(ty, encoded, content);
@@ -115,7 +115,7 @@ impl Dictionary<'_> {
             (self.readable, self.room) = match page.codec {
                 // Behind it, there are other pages of the same column.
                 None => (self.count + page.after / width, 0),
-                Some(_) => (self.count, (self.page_buffer.as_ptr_range().end.addr() - start.addr()) / width),
+                Some(_) => (self.count, (self.page_buffer.end().addr() - start.addr()) / width),
             };
         } else {
             self.buffer.clear();
@@ -634,15 +634,15 @@ impl Run {
 impl<'a> Page<'a> {
     /// The definition levels, if the column is optional, and the content after them. The buffers must not be used for
     /// anything else while these are.
-    pub fn open(&self, optional: bool, levels: &mut Vec<u8>, buffer: &mut Vec<u8>) -> (Option<&'a [u8]>, Content<'a>) {
+    pub fn open(&self, optional: bool, levels: &mut Vec<u8>, buffer: &mut PageBuffer) -> (Option<&'a [u8]>, Content<'a>) {
         let first_step = if self.is_sampled { FIRST_STEP } else { usize::MAX };
-        let content = unsafe { Content::in_steps(self.codec, self.data, self.uncompressed_len, first_step, buffer) };
+        let content = unsafe { Content::in_steps(self, first_step, buffer) };
         self.split(optional, levels, content)
     }
 
     /// The same, but the content is in one piece.
-    pub fn open_whole(&self, optional: bool, levels: &mut Vec<u8>, buffer: &mut Vec<u8>) -> (Option<&'a [u8]>, Content<'a>) {
-        let content = unsafe { Content::whole(self.codec, self.data, self.uncompressed_len, buffer) };
+    pub fn open_whole(&self, optional: bool, levels: &mut Vec<u8>, buffer: &mut PageBuffer) -> (Option<&'a [u8]>, Content<'a>) {
+        let content = unsafe { Content::whole(self, buffer) };
         self.split(optional, levels, content)
     }
 

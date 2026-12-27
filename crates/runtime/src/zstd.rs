@@ -4,7 +4,10 @@ mod decoder;
 mod format;
 mod tables;
 
-use crate::parquet::content::Piece;
+use crate::{
+    broken::require,
+    parquet::content::{PADDING, Piece},
+};
 use compiler::zstd::{self, LANES};
 use decoder::Decoder;
 pub use decoder::Task;
@@ -17,6 +20,16 @@ pub const SLACK: usize = zstd::COPY_SLACK;
 /// The shortest block that's used in place, if it wasn't compressed.
 const IN_PLACE: usize = 4 << 10;
 
+const BROKEN: &str = "the data in zstd is broken";
+
+/// Compressed data, and how many bytes of the same column come before and after it. Kernels may read them if the data is broken.
+#[derive(Clone, Copy)]
+pub struct Around<'a> {
+    pub data: &'a [u8],
+    pub before: usize,
+    pub after: usize,
+}
+
 /// How many blocks of a page are compressed.
 pub fn compressed_blocks(data: &[u8]) -> usize {
     Blocks::new(data).filter(|block| block.kind == BlockKind::Compressed).count()
@@ -26,7 +39,7 @@ pub fn compressed_blocks(data: &[u8]) -> usize {
 ///
 /// # Safety
 /// The same as for [`Pieces::new`].
-pub unsafe fn decompress(data: &[u8], out: *mut u8, len: usize) {
+pub unsafe fn decompress(data: Around, out: *mut u8, len: usize) {
     unsafe { finish(&mut [Task::new(data, out, len)]) };
 }
 
@@ -46,7 +59,7 @@ pub unsafe fn finish(tasks: &mut [Task]) {
             left = left.saturating_sub(now);
         }
     });
-    assert!(tasks.iter().all(Task::is_done), "corrupt zstd data");
+    require(tasks.iter().all(Task::is_done), BROKEN);
 }
 
 /// The output of a page, in pieces. Blocks that weren't compressed don't have to be copied, as long as only such blocks came before.
@@ -66,12 +79,12 @@ pub struct Pieces<'a> {
 
 impl<'a> Pieces<'a> {
     /// # Safety
-    /// It must be possible to read 64 bytes after `data`, and as many before it as the header of a Parquet page has, and to write
-    /// `len + SLACK` bytes to `out`, where `len` is the length of the output. The distances in it must be valid.
+    /// It must be possible to read 64 bytes after what comes after `data`, and as many before it as the header of a Parquet page has, and to
+    /// write `len + SLACK` bytes to `out`, where `len` is the length of the output.
     ///
     /// `first_step` is about how much to decompress at first, see [`FIRST_STEP`](crate::parquet::content::FIRST_STEP). It's always whole
     /// blocks, and most of those have 128 KB.
-    pub unsafe fn new(data: &'a [u8], out: *mut u8, len: usize, first_step: usize) -> Self {
+    pub unsafe fn new(data: Around<'a>, out: *mut u8, len: usize, first_step: usize) -> Self {
         let task = Task::new(data, out, len);
         let steps = (first_step < len).then(|| (Box::new(Decoder::new()), first_step));
         Pieces { next: task.blocks.clone(), task, out, done: 0, len, steps }
@@ -91,6 +104,7 @@ impl<'a> Iterator for Pieces<'a> {
         {
             self.next = after;
             self.done += data.len();
+            require(self.done <= self.len, BROKEN);
             return Some(Piece::InPlace(data));
         }
         unsafe {
@@ -104,8 +118,12 @@ impl<'a> Iterator for Pieces<'a> {
             }
             self.next = self.task.blocks.clone();
             let piece = from_raw_parts(from, self.task.output().offset_from_unsigned(from));
-            assert!(!piece.is_empty(), "corrupt zstd data");
+            require(!piece.is_empty(), BROKEN);
             self.done += piece.len();
+            if self.done == self.len {
+                // It's the last piece. Kernels have written something after it, which nobody may find there.
+                self.out.add(self.len).write_bytes(0, PADDING);
+            }
             Some(Piece::Buffered(piece))
         }
     }
@@ -124,6 +142,11 @@ pub mod tests {
         snappy::tests::{Guarded, Random, samples},
     };
 
+    /// A page with this many readable bytes before it. Nothing after its padding is readable.
+    pub fn around(data: &[u8], before: usize) -> Around<'_> {
+        Around { data, before, after: 0 }
+    }
+
     /// Decompresses a page in all ways. Returns the sizes of its pieces.
     fn check(data: &[u8], expected: &[u8], name: &str) -> Vec<usize> {
         // Nothing after the padding can be read, and nothing after the slack can be written.
@@ -132,7 +155,7 @@ pub mod tests {
         let out = out.as_ptr().cast_mut();
         unsafe {
             out.write_bytes(0xee, expected.len());
-            decompress(page, out, expected.len());
+            decompress(around(page, 0), out, expected.len());
             assert!(from_raw_parts(out, expected.len()) == expected, "{name}");
         }
         // The same for what comes before them. The smallest header of a page has more than this.
@@ -142,12 +165,12 @@ pub mod tests {
         unsafe {
             let page = start.start().add(BEFORE);
             page.copy_from_nonoverlapping(data.as_ptr(), data.len());
-            decompress(from_raw_parts(page, data.len()), out.start(), expected.len());
+            decompress(around(from_raw_parts(page, data.len()), BEFORE), out.start(), expected.len());
             assert!(from_raw_parts(out.start(), expected.len()) == expected, "{name}, at the start");
         }
         let in_pieces = |first_step: usize| {
             let out = Guarded::new(expected.len() + SLACK);
-            let pieces = unsafe { Pieces::new(page, out.start(), expected.len(), first_step) };
+            let pieces = unsafe { Pieces::new(around(page, 0), out.start(), expected.len(), first_step) };
             let (all, sizes): (Vec<&[u8]>, Vec<usize>) = pieces.map(|(Piece::InPlace(bytes) | Piece::Buffered(bytes))| (bytes, bytes.len())).unzip();
             assert!(all.concat() == expected, "{name}, in pieces with a first step of {first_step}");
             sizes
@@ -173,7 +196,7 @@ pub mod tests {
             let guarded: Vec<_> = pages.iter().map(|(page, sample)| (Guarded::at_end(page, 64), Guarded::at_end(sample, SLACK))).collect();
             let task = |((_, page), (_, out)): &((_, &'static [u8]), (_, &'static [u8]))| {
                 unsafe { out.as_ptr().cast_mut().write_bytes(0xee, out.len()) };
-                Task::new(page, out.as_ptr().cast_mut(), out.len())
+                Task::new(around(page, 0), out.as_ptr().cast_mut(), out.len())
             };
             unsafe { finish(&mut guarded.iter().map(task).collect::<Vec<_>>()) };
             assert!(pages.iter().zip(&guarded).all(|((_, sample), (_, (_, out)))| sample == out), "pages {i}");

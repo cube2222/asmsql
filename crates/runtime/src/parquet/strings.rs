@@ -2,7 +2,7 @@
 
 use super::{
     column::{Delta, Encoded, Values, gather},
-    content::Content,
+    content::{Content, PageBuffer},
     metadata::Encoding,
 };
 use crate::{
@@ -19,6 +19,9 @@ use std::{
 #[derive(Default)]
 pub struct StringBuffers {
     memory: BatchMemory,
+    /// Pages with strings of the batch, and buffers for others.
+    pages: Vec<PageBuffer>,
+    unused_pages: Vec<PageBuffer>,
     lengths: Vec<u32>,
     shared: Vec<u32>,
     addresses: Vec<*const u8>,
@@ -60,12 +63,12 @@ impl StringBuffers {
     pub fn start_batch(&mut self) {
         let BatchMemory { used, unused } = &mut self.memory;
         unused.append(used);
+        self.unused_pages.append(&mut self.pages);
     }
 
-    /// Keeps what's in a buffer until the next batch. The buffer can then be used for something else.
-    pub fn keep(&mut self, buffer: &mut Vec<u8>) {
-        let BatchMemory { used, unused } = &mut self.memory;
-        used.push(std::mem::replace(buffer, unused.pop().unwrap_or_default()));
+    /// Keeps a page until the next batch. Its buffer can then be used for another one.
+    pub fn keep(&mut self, page: &mut PageBuffer) {
+        self.pages.push(std::mem::replace(page, self.unused_pages.pop().unwrap_or_default()));
     }
 }
 
@@ -271,7 +274,10 @@ impl<'a> Strings<'a> {
 mod tests {
     use super::*;
     use crate::{
-        parquet::{content::PADDING, metadata::Codec},
+        parquet::{
+            content::PADDING,
+            metadata::{Codec, Page, PageKind},
+        },
         snappy::tests::Random,
     };
 
@@ -314,8 +320,9 @@ mod tests {
             let mut page = snap::raw::Encoder::new().compress_vec(&data).unwrap();
             let len = page.len();
             page.resize(len + PADDING, 0xff);
-            let mut buffer = vec![];
-            let content = unsafe { Content::in_steps(Some(Codec::Snappy), &page[..len], data.len(), usize::MAX, &mut buffer) };
+            let mut buffer = PageBuffer::default();
+            let page = Page { kind: PageKind::V1(Encoding::DeltaLength), values: 0, data: &page[..len], before: 0, after: 0, codec: Some(Codec::Snappy), uncompressed_len: data.len(), is_sampled: false };
+            let content = unsafe { Content::in_steps(&page, usize::MAX, &mut buffer) };
             let (mut read, mut buffers) = (Strings::new(Encoding::DeltaLength, content), StringBuffers::default());
             assert_eq!(read.count(), strings.len());
 

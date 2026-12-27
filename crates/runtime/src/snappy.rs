@@ -1,7 +1,7 @@
 //! Decompresses Snappy with generated kernels, and handles what they leave over. See
 //! `research/20261223-snappy-experiments.md` for how this compares to other implementations.
 
-use crate::{broken::require, kernels, parquet::{content::Piece, thrift::Reader}};
+use crate::{broken::require, kernels, parquet::{content::{PADDING, Piece}, thrift::Reader}};
 use compiler::{FIRST_CHUNK, Snappy, SnappyState};
 use std::{mem::MaybeUninit, ops::Range, slice::from_raw_parts};
 
@@ -13,7 +13,9 @@ const IN_PLACE: usize = 4 << 10;
 
 /// How far back copies can reach, except for those with an offset of 4 bytes. No compressor that we know
 /// of uses those.
-const HISTORY: usize = 64 << 10;
+pub const HISTORY: usize = 64 << 10;
+
+const BROKEN: &str = "the data in Snappy is broken";
 
 /// Decompresses a whole page.
 ///
@@ -22,7 +24,7 @@ const HISTORY: usize = 64 << 10;
 pub unsafe fn decompress(data: &[u8], out: *mut u8, len: usize) {
     let mut state = start(data, out, len);
     unsafe { run(&mut state, out, usize::MAX, |_| false) };
-    assert_eq!(state.output, state.output_end, "corrupt Snappy data");
+    require(state.output == state.output_end, BROKEN);
 }
 
 /// The output of a page, in pieces. Long literals don't have to be copied, and data that can't be
@@ -42,7 +44,8 @@ pub struct Pieces<'a> {
 
 impl<'a> Pieces<'a> {
     /// # Safety
-    /// It must be possible to read 64 bytes after `page`, and to write `len + SLACK` bytes to `out`. The offsets in it must be valid.
+    /// It must be possible to read 64 bytes after `page`, to write `len + SLACK` bytes to `out`, and to read [`HISTORY`] bytes before that, where
+    /// broken data can refer to.
     ///
     /// `first_step` is about how much to decompress at first, see [`FIRST_STEP`](crate::parquet::content::FIRST_STEP).
     pub unsafe fn new(page: &'a [u8], out: *mut u8, len: usize, first_step: usize) -> Self {
@@ -56,7 +59,7 @@ impl<'a> Iterator for Pieces<'a> {
 
     fn next(&mut self) -> Option<Piece<'a>> {
         if self.next == self.page.len() {
-            assert_eq!(self.out.wrapping_add(self.done), self.state.output_end, "corrupt Snappy data");
+            require(self.out.wrapping_add(self.done) == self.state.output_end, BROKEN);
             return None;
         }
         let rest = &self.page[self.next..];
@@ -75,6 +78,11 @@ impl<'a> Iterator for Pieces<'a> {
                 self.catch_up();
                 run(&mut self.state, self.out, self.done.max(self.first_step), |rest| long_literal(rest).is_some() || has_long_offset(rest));
             }
+            require(from <= self.state.output && self.state.output <= self.state.output_end, BROKEN);
+            if self.state.output == self.state.output_end {
+                // It's the last piece. Kernels have written something after it, which nobody may find there.
+                self.state.output.write_bytes(0, PADDING);
+            }
             let piece = from_raw_parts(from, self.state.output.offset_from_unsigned(from));
             self.next = offset(self.page, &self.state);
             self.done += piece.len();
@@ -86,7 +94,7 @@ impl<'a> Iterator for Pieces<'a> {
 impl Pieces<'_> {
     /// Copies the literals that were used in place to the buffer, as far as copies can refer to them.
     unsafe fn catch_up(&mut self) {
-        assert!(self.out.wrapping_add(self.done) <= self.state.output_end, "corrupt Snappy data");
+        require(self.out.wrapping_add(self.done) <= self.state.output_end, BROKEN);
         let needed = self.done.saturating_sub(HISTORY);
         let mut at = offset(self.page, &self.state);
         while at < self.next {
@@ -121,7 +129,11 @@ fn offset(page: &[u8], state: &SnappyState) -> usize {
 unsafe fn run(state: &mut SnappyState, out: *mut u8, most: usize, stop: impl Fn(&[u8]) -> bool) {
     let end = state.output_end;
     let until = if most < end as usize - state.output as usize { state.output.wrapping_add(most) } else { end };
-    let rest = |state: &SnappyState| unsafe { from_raw_parts(state.input, state.input_end.offset_from_unsigned(state.input)) };
+    let rest = |state: &SnappyState| {
+        // The last element can be longer than what's left.
+        require(state.input <= state.input_end, BROKEN);
+        unsafe { from_raw_parts(state.input, state.input_end.offset_from_unsigned(state.input)) }
+    };
     let kernel = kernels::snappy(choose(rest(state)));
     let mut tables = MaybeUninit::uninit();
     unsafe {
@@ -172,7 +184,7 @@ fn number(data: &[u8], bytes: usize) -> usize {
 /// Decompresses any element, with all checks.
 unsafe fn element(state: &mut SnappyState, start: *mut u8) {
     unsafe {
-        assert!(state.input < state.input_end && state.output <= state.output_end, "corrupt Snappy data");
+        require(state.input < state.input_end && state.output <= state.output_end, BROKEN);
         let data = from_raw_parts(state.input, state.input_end.offset_from_unsigned(state.input));
         let room = state.output_end.offset_from_unsigned(state.output);
         let tag = data[0] as usize;
@@ -180,7 +192,7 @@ unsafe fn element(state: &mut SnappyState, start: *mut u8) {
         if tag & 3 == 0 {
             let literal = literal(data);
             (len, size) = (literal.len(), literal.end);
-            assert!(len <= room, "corrupt Snappy data");
+            require(len <= room, BROKEN);
             // More of them may follow.
             state.chunk = FIRST_CHUNK;
             state.output.copy_from_nonoverlapping(data[literal].as_ptr(), len);
@@ -192,7 +204,7 @@ unsafe fn element(state: &mut SnappyState, start: *mut u8) {
                 _ => ((tag >> 2) + 1, number(data, 4), 5),
             };
             let done = state.output.offset_from_unsigned(start);
-            assert!(offset > 0 && offset <= done && len <= room, "corrupt Snappy data");
+            require(offset > 0 && offset <= done && len <= room, BROKEN);
             // Repeats the last `offset` bytes, and may write up to 15 bytes too many. Each round doubles
             // how much can be copied at once, until it's a whole vector.
             let (mut to, mut distance) = (state.output, offset);

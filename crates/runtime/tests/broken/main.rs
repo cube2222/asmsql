@@ -36,6 +36,8 @@ mod run;
 
 use places::{Expected, PLACES};
 use std::{
+    cmp::Reverse,
+    collections::BTreeMap,
     env::var,
     path::Path,
     str::FromStr,
@@ -92,10 +94,6 @@ fn places() {
             println!("{name}: {}\n{report}", report.problem().unwrap_or("safe".into()));
         }
         let problem = match (expected, report.problem()) {
-            // Checks can hide it there.
-            (Expected::Fails, _) if cfg!(debug_assertions) => return vec![],
-            (Expected::Fails, None) => "it's safe now, so `places.rs` has to say so".into(),
-            (Expected::Fails, Some(_)) => return vec![],
             (Expected::Works, None) if report.fails() => "it's a valid file".into(),
             (_, Some(problem)) => problem,
             (_, None) => return vec![],
@@ -106,10 +104,10 @@ fn places() {
 }
 
 #[test]
-#[ignore = "about one in ten still goes wrong"]
 fn random_files() {
     const AT_ONCE: usize = 50;
     let (first, count): (usize, usize) = (setting("BROKEN_SEED", 1), setting("BROKEN_FILES", 300));
+    let outcomes = Mutex::new(BTreeMap::<String, usize>::new());
     let problems = for_each(count.div_ceil(AT_ONCE), |i| {
         let start = first + i * AT_ONCE;
         let end = (start + AT_ONCE).min(first + count);
@@ -119,12 +117,18 @@ fn random_files() {
         while next < end {
             let reports = run::parent(&format!("random {next} {end}"));
             next += reports.len();
+            let mut outcomes = outcomes.lock().unwrap();
+            reports.iter().flat_map(|report| report.outcomes()).for_each(|outcome| *outcomes.entry(outcome.into()).or_default() += 1);
             if let Some((report, problem)) = reports.last().and_then(|report| Some((report, report.problem()?))) {
                 problems.push(format!("{}: {problem}\n{report}To repeat this: BROKEN_SEED={} BROKEN_FILES=1", report.name, next - 1));
             }
         }
         problems
     });
+    // Only visible with `--nocapture`.
+    let mut outcomes: Vec<(String, usize)> = outcomes.into_inner().unwrap().into_iter().collect();
+    outcomes.sort_by_key(|(_, count)| Reverse(*count));
+    outcomes.iter().for_each(|(outcome, count)| println!("{count:8} queries: {outcome}"));
     assert!(problems.is_empty(), "\n{}", problems.join("\n"));
 }
 

@@ -24,6 +24,8 @@ pub struct CopyState {
     pub sequence: *const Sequence,
     /// 32 bytes after the last one must be readable.
     pub literals: *const u8,
+    /// Where all of the output starts. Sequences can't refer to anything before that.
+    pub output_start: *mut u8,
     /// For [`Copier::Near`], there must be 8 bytes of output already.
     pub output: *mut u8,
     /// [`COPY_SLACK`] more bytes have to be writable.
@@ -32,7 +34,8 @@ pub struct CopyState {
     pub recent: [u32; 3],
 }
 
-/// Copies what the next `count` sequences say, which isn't 0. Returns 0, or 1 if there isn't enough room for that. Distances aren't checked.
+/// Copies what the next `count` sequences say, which isn't 0. Returns 0, or 1 if that's impossible, because there isn't enough room, or a
+/// distance is too large. The number of literals isn't checked, but it can't be more than there's room for.
 pub type CopyFn = unsafe extern "C" fn(*mut CopyState, count: usize) -> u64;
 
 pub const COPY_SLACK: usize = 64;
@@ -52,8 +55,7 @@ static REPEAT: [[u8; 32]; 16] = {
     table
 };
 
-/// How many of these 32 bytes to use, so that the next ones start at the first position again. A distance of 0 can only come from corrupt
-/// data, but has to end as well.
+/// How many of these 32 bytes to use, so that the next ones start at the first position again. There's no distance of 0.
 static STEP: [u64; 16] = {
     let mut table = [32; 16];
     let mut distance = 1;
@@ -69,6 +71,7 @@ struct Generator {
     count: Var<X>,
     sequence: Var<P>,
     literals: Var<P>,
+    output_start: Var<P>,
     output: Var<P>,
     output_end: Var<P>,
     recent: [Var<X>; 3],
@@ -96,6 +99,7 @@ impl Copier {
         };
         let sequence = pointer(offset_of!(CopyState, sequence));
         let literals = pointer(offset_of!(CopyState, literals));
+        let output_start = pointer(offset_of!(CopyState, output_start));
         let output = pointer(offset_of!(CopyState, output));
         let output_end = pointer(offset_of!(CopyState, output_end));
         let recent_at = |i: usize| offset_of!(CopyState, recent) + i * 4;
@@ -104,7 +108,7 @@ impl Copier {
             f.variable(distance)
         });
         let last = (self == Copier::Near).then(|| f.uninitialized());
-        let mut g = Generator { f, count, sequence, literals, output, output_end, recent, last };
+        let mut g = Generator { f, count, sequence, literals, output_start, output, output_end, recent, last };
         let [slow, done, full] = from_fn(|_| g.f.label());
 
         g.load_last();
@@ -196,6 +200,7 @@ impl Generator {
         let to = f.add_p(self.output, e.literals);
         let from = f.sub_p(to, e.distance);
         f.branch_x_imm(e.distance, Cond::Below, 16, slow);
+        f.branch_p(from, Cond::Below, self.output_start, slow);
         let either = f.orr_x(e.literals, e.len);
         f.branch_x_imm(either, Cond::AboveEq, most, slow);
         copy(f, from, to);
@@ -237,6 +242,7 @@ impl Generator {
 
         let to = f.add_p(self.output, e.literals);
         let from = f.sub_p(to, e.distance);
+        f.branch_p(from, Cond::Below, self.output_start, slow);
         // If the loaded bytes aren't needed, take some that nothing has to wait for.
         let from = f.select_p(e.distance, Cond::Eq, eight, self.literals, from);
         let far = f.ldr_x(from, 0);
@@ -285,6 +291,7 @@ impl Generator {
         f.set(to, start_of_match);
         let source = f.sub_p(self.output, distance);
         f.set(from, source);
+        f.branch_p(from, Cond::Below, self.output_start, full);
         step(f, self.output, len);
         f.branch_x_imm(distance, Cond::Below, 16, near);
         let far = f.place_here();
@@ -324,15 +331,17 @@ impl Generator {
         self.f.branch_not_zero(self.count, start);
         self.f.jump(done);
 
-        // The last distance minus 1. What was the last one is the second one now.
+        // The last distance minus 1, which can't be 0. What was the last one is the second one now.
         let f = &mut self.f;
         f.place(special);
         let one_less = f.sub_x_imm(self.recent[1], 1);
+        f.branch_zero(one_less, full);
         f.set(distance, one_less);
         let last = f.get(distance);
         f.set(self.recent[0], last);
         let source = f.sub_p(to, distance);
         f.set(from, source);
+        f.branch_p(from, Cond::Below, self.output_start, full);
         f.branch_x_imm(distance, Cond::Below, 16, repeat);
         f.jump(far);
     }

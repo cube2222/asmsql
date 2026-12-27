@@ -1,5 +1,7 @@
 //! Builds the tables for decoding from their descriptions, which are different in nearly every block.
 
+use super::BROKEN;
+use crate::broken::{broken, require};
 use compiler::zstd::{Entry, PAIR_BITS, pair};
 use std::{array::from_fn, ops::Range};
 
@@ -86,7 +88,7 @@ struct Bits<'a> {
 impl Bits<'_> {
     /// At least the next 57 bits.
     fn peek(&self) -> usize {
-        assert!(self.at < self.data.len() * 8 + 8, "corrupt zstd data");
+        require(self.at < self.data.len() * 8 + 8, BROKEN);
         unsafe { (self.data.as_ptr().add(self.at / 8).cast::<u64>().read_unaligned() >> (self.at % 8)) as usize }
     }
 }
@@ -98,7 +100,7 @@ impl Bits<'_> {
 pub unsafe fn read_counts(data: &[u8]) -> (Counts, usize) {
     let mut bits = Bits { data, at: 4 };
     let mut all = Counts { counts: [0; 256], symbols: 0, bits: (data[0] & 15) as usize + 5 };
-    assert!(all.bits <= MOST_STATE_BITS, "corrupt zstd data");
+    require(all.bits <= MOST_STATE_BITS, BROKEN);
     let mut left = 1 << all.bits;
     while left > 0 {
         // A number from 0 to `left + 1`. If that isn't a power of two minus 1, the smallest numbers take one bit less.
@@ -117,7 +119,7 @@ pub unsafe fn read_counts(data: &[u8]) -> (Counts, usize) {
         let count = value as i16 - 1;
         all.counts[all.symbols] = count;
         all.symbols += 1;
-        left = left.checked_sub(count.unsigned_abs() as usize).expect("corrupt zstd data");
+        left = left.checked_sub(count.unsigned_abs() as usize).unwrap_or_else(|| broken(BROKEN));
         // How many more symbols never occur, in steps of up to 3.
         while count == 0 {
             let more = bits.peek() & 3;
@@ -127,7 +129,7 @@ pub unsafe fn read_counts(data: &[u8]) -> (Counts, usize) {
                 break;
             }
         }
-        assert!(all.symbols < 256, "corrupt zstd data");
+        require(all.symbols < 256, BROKEN);
     }
     (all, bits.at.div_ceil(8))
 }
@@ -186,7 +188,7 @@ impl Counts {
 
     /// Writes the table for one kind of number to `states[first..]`. Returns how many bits select an entry.
     pub fn build(&self, kind: usize, states: &mut [Entry], first: usize) -> usize {
-        assert!(self.symbols <= SYMBOLS[kind].len() && 1 << self.bits <= SIZES[kind], "corrupt zstd data");
+        require(self.symbols <= SYMBOLS[kind].len() && 1 << self.bits <= SIZES[kind], BROKEN);
         // With this many, no symbol has to be checked.
         let mut symbols = [Entry::default(); 256];
         symbols[..SYMBOLS[kind].len()].copy_from_slice(SYMBOLS[kind]);
@@ -198,7 +200,7 @@ impl Counts {
 
 /// The entry of a table with a single symbol.
 pub fn only(kind: usize, symbol: u8, first: usize) -> Entry {
-    SYMBOLS[kind].get(symbol as usize).expect("corrupt zstd data").with_next(first, 0)
+    SYMBOLS[kind].get(symbol as usize).unwrap_or_else(|| broken(BROKEN)).with_next(first, 0)
 }
 
 /// Huffman codes, and tables for decoding them.
@@ -268,12 +270,12 @@ impl Codes {
         symbols[0] -= 256 - count;
         let needed = |symbols: &[usize; 16]| (1..16).map(|weight| symbols[weight] << (weight - 1)).sum::<usize>();
         let bits = needed(&symbols).ilog2() as usize + 1;
-        assert!(bits <= MOST_CODE_BITS, "corrupt zstd data");
+        require(bits <= MOST_CODE_BITS, BROKEN);
         let last = ((1 << bits) - needed(&symbols)).ilog2() as usize + 1;
         weights[count] = last as u8;
         symbols[last] += 1;
         count += 1;
-        assert_eq!(needed(&symbols), 1 << bits, "corrupt zstd data");
+        require(needed(&symbols) == 1 << bits, BROKEN);
 
         let mut ends = [0; 16];
         for weight in 1..15 {
@@ -349,14 +351,14 @@ impl Codes {
 /// The same as for [`Codes::read`].
 unsafe fn read_weights(data: &[u8], weights: &mut [u8; 256]) -> usize {
     let (counts, size) = unsafe { read_counts(data) };
-    assert!(counts.bits <= 6, "corrupt zstd data");
+    require(counts.bits <= 6, BROKEN);
     // The first of the next entries, how many bits follow to select one of them, and the weight.
     let mut table = [[0_u8; 4]; 64];
     counts.entries(|entry, weight, bits, next| table[entry] = [next as u8, bits as u8, weight, 0]);
 
     let stream = &data[size..];
-    let last = *stream.last().expect("corrupt zstd data");
-    assert!(last != 0, "corrupt zstd data");
+    let last = *stream.last().unwrap_or_else(|| broken(BROKEN));
+    require(last != 0, BROKEN);
     let mut left = stream.len() as isize * 8 - last.leading_zeros() as isize - 1;
     // At least the next 56 bits, starting at the second highest one. What comes after the start of the stream isn't used.
     let load = |left: isize| unsafe { stream.as_ptr().offset((left >> 3) - 7).cast::<u64>().read_unaligned() << (7 - (left & 7)) & !(1 << 63) };
@@ -386,6 +388,6 @@ unsafe fn read_weights(data: &[u8], weights: &mut [u8; 256]) -> usize {
                 count += 1;
             }
         }
-        assert!(count < 255, "corrupt zstd data");
+        require(count < 255, BROKEN);
     }
 }

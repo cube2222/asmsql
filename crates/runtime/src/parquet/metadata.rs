@@ -4,6 +4,7 @@ use super::thrift::{Field, Reader};
 use crate::{
     ColumnType, Error, Result, Type,
     broken::{broken, require},
+    zstd::Around,
 };
 use compiler::{Column, Condition, KeyCondition, TextCondition, TimeUnit, float_order};
 use std::ops::Range;
@@ -710,6 +711,13 @@ impl<'a> Page<'a> {
             }
             _ => return Ok(None),
         }))
+    }
+}
+
+impl<'a> Page<'a> {
+    /// What the zstd decoder needs to know.
+    pub fn around(&self) -> Around<'a> {
+        Around { data: self.data, before: self.before, after: self.after }
     }
 }
 

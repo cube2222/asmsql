@@ -1,5 +1,8 @@
 //! Finds the blocks of a page. Everything here follows [RFC 8878](https://datatracker.ietf.org/doc/html/rfc8878).
 
+use super::BROKEN;
+use crate::broken::{broken, require};
+
 pub struct Block<'a> {
     pub kind: BlockKind,
     /// What's in the page. That's a single byte if it's repeated.
@@ -32,7 +35,7 @@ impl<'a> Blocks<'a> {
     }
 
     fn take(&mut self, len: usize) -> &'a [u8] {
-        let (taken, rest) = self.rest.split_at(len);
+        let Some((taken, rest)) = self.rest.split_at_checked(len) else { broken(BROKEN) };
         self.rest = rest;
         taken
     }
@@ -47,14 +50,14 @@ impl<'a> Blocks<'a> {
             if magic == 0xfd2f_b528 {
                 break;
             }
-            assert_eq!(magic >> 4, 0x0184_d2a5, "corrupt zstd data");
+            require(magic >> 4 == 0x0184_d2a5, BROKEN);
             // Something for other programs.
             let len = number(self.take(4));
             self.take(len);
         }
         let descriptor = self.take(1)[0];
         self.has_checksum = descriptor >> 2 & 1 == 1;
-        assert_eq!(descriptor & 3, 0, "the zstd data needs a dictionary");
+        require(descriptor & 3 == 0, "the data in zstd needs a dictionary");
         // The size of the window, and of the output. We know the latter already, and all of it stays in memory.
         let has_window = descriptor >> 5 & 1 == 0;
         let size_len = match descriptor >> 6 {
@@ -81,7 +84,7 @@ impl<'a> Iterator for Blocks<'a> {
             0 => BlockKind::Stored,
             1 => BlockKind::Repeated,
             2 => BlockKind::Compressed,
-            _ => panic!("corrupt zstd data"),
+            _ => broken(BROKEN),
         };
         let data = self.take(if kind == BlockKind::Repeated { 1 } else { len });
         if header & 1 == 1 {
@@ -112,25 +115,31 @@ pub fn literals(data: &[u8]) -> (Literals<'_>, &[u8]) {
                 1 => (2, header >> 4 & 0xfff),
                 _ => (3, header >> 4 & 0xf_ffff),
             };
-            let (literals, rest) = data[size..].split_at(if kind == 0 { len } else { 1 });
+            let (literals, rest) = split(data, size, if kind == 0 { len } else { 1 });
             (if kind == 0 { Literals::Stored(literals) } else { Literals::Repeated(literals[0], len) }, rest)
         }
         kind => {
             // Both lengths have as many bits.
             let (size, bits) = [(3, 10), (3, 10), (4, 14), (5, 18)][format];
             let mask = (1 << bits) - 1;
-            let (literals, rest) = data[size..].split_at(header >> (4 + bits) & mask);
+            let (literals, rest) = split(data, size, header >> (4 + bits) & mask);
             (Literals::Coded { data: literals, len: header >> 4 & mask, has_codes: kind == 2, has_four: format > 0 }, rest)
         }
     }
 }
 
+/// Skips the start, and then splits what's left after some bytes.
+fn split(data: &[u8], start: usize, len: usize) -> (&[u8], &[u8]) {
+    data.get(start..).and_then(|rest| rest.split_at_checked(len)).unwrap_or_else(|| broken(BROKEN))
+}
+
 /// How many sequences a block has, and what comes after that.
 pub fn sequence_count(data: &[u8]) -> (usize, &[u8]) {
-    match data[0] as usize {
-        255 => (0x7f00 + number(&data[1..3]), &data[3..]),
-        high @ 128.. => ((high - 128) << 8 | data[1] as usize, &data[2..]),
-        count => (count, &data[1..]),
+    match *data {
+        [255, low, high, ref rest @ ..] => (0x7f00 + number(&[low, high]), rest),
+        [high @ 128..=254, low, ref rest @ ..] => ((high as usize - 128) << 8 | low as usize, rest),
+        [count @ ..128, ref rest @ ..] => (count as usize, rest),
+        _ => broken(BROKEN),
     }
 }
 

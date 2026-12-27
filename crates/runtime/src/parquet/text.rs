@@ -3,7 +3,7 @@
 
 use super::{
     column::{Codes, Encoded, Values, check_codes, code_width, gather},
-    content::{Content, PADDING},
+    content::{Content, PADDING, PageBuffer},
     metadata::{Encoding, Page, PageKind, Physical},
     pages::{Ahead, Pages},
     runs::{Levels, find_present},
@@ -28,10 +28,10 @@ const _: () = assert!(TEXT_SLACK <= ROWS_PER_STEP * size_of::<Text>());
 /// Buffers for reading a column, which are reused for all morsels.
 #[derive(Default)]
 pub struct TextBuffers {
-    dictionary_page: Vec<u8>,
+    dictionary_page: PageBuffer,
     dictionary: Vec<Text>,
     /// The current page, if it was compressed.
-    page: Vec<u8>,
+    page: PageBuffer,
     ahead: Ahead,
     /// Earlier pages whose strings are still in use, and strings that had to be put together.
     strings: StringBuffers,
@@ -77,7 +77,7 @@ struct Output<'a> {
 pub struct TextReader<'a> {
     optional: bool,
     dictionary_page: Option<Page<'a>>,
-    dictionary_buffer: Option<&'a mut Vec<u8>>,
+    dictionary_buffer: Option<&'a mut PageBuffer>,
     /// The pages after `open`.
     pages: Pages<'a>,
     open: Option<OpenPage<'a>>,
@@ -85,7 +85,7 @@ pub struct TextReader<'a> {
     dictionary: &'a mut Vec<Text>,
     /// How many of them are in the file. Codes have to be smaller than that.
     entries: usize,
-    page: &'a mut Vec<u8>,
+    page: &'a mut PageBuffer,
     strings: &'a mut StringBuffers,
     levels: &'a mut Vec<u8>,
     codes: &'a mut Vec<u32>,

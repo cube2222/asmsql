@@ -2,6 +2,13 @@
 
 What happened since 2026-12-25, also while Kuba was away. Newest first, and all times are in UTC. Entries without a date are from 2026-12-25. The [action plan](current_status.md#right-now-the-action-plan) says what comes next.
 
+## 2026-12-27, 18:20: recursion is finished, and nothing got slower
+
+- **`WITH RECURSIVE` is done,** and its agent is finished. On SQLStorm's open recursive queries, no result differs from DuckDB's. ([What isn't covered](research/20261225-recursive-plan.md#what-isnt-covered))
+- **Compared with the version before recursions on all threads and lists,** 402 queries take 0.6% less time, and `string_agg` with many groups half.
+- **One query had got slower,** "the latest one before", because its result comes in 93,000 tiny pieces, and storing each one took extra time. They are collected first now, and it takes 18.4 instead of 19.7 ms in the version before.
+- **All 620 tests pass,** and it's pushed.
+
 ## 2026-12-27, 17:12: lists
 
 - **Lists work,** with `array_agg`, `unnest`, `ARRAY[...]`, looking into them, comparing, sorting and grouping by them, casts from JSON, and most functions. ([As built](research/20261225-lists-plan.md#as-built))

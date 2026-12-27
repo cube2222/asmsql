@@ -79,7 +79,7 @@ rows: [ done │ next ones ]  ──→  filters, lookups, calculations
 - **At the start, rounds are planned one by one,** until they took as long as storing the other tables probably would. Otherwise, few rows over a large table would take up to 7 times as long. The price is up to 1.95 times the time of the better way, in the worst of 14 queries.
 - **Conditions from outside** about a column that every round passes on as it is are checked in the first part already.
 
-**Open: some recursions without an end take very long to reach their memory limit.** If nobody reads the column, nothing is stored, and each row only counts as one byte. So `WITH RECURSIVE r(s) AS (SELECT 'ab' UNION ALL SELECT s || s FROM r) SELECT count(*) FROM r` takes 0.22 s for each MB of its limit (3.61 s with 16 MB, one run on 2026-12-27), and would take about half an hour with 7.8 GB (calculated). **Plan:** an error right away, where it's certain that a recursion never ends.
+**Open: some recursions without an end take very long to reach their memory limit.** If nobody reads the column, nothing is stored, and each row only counts as one byte. So `WITH RECURSIVE r(s) AS (SELECT 'ab' UNION ALL SELECT s || s FROM r) SELECT count(*) FROM r` takes 0.22 s for each MB of its limit (3.61 s with 16 MB, one run on 2026-12-27), and would take about half an hour with 7.8 GB (calculated). An error right away, where it's certain that a recursion never ends, is being built. That's Claude's choice, and Kuba hasn't confirmed it yet.
 
 **Strings count towards the limit since 2026-12-27.** Before, a recursion that doubles a text took 1.6 GB with a limit of 1,000 MB, and 1.1 GB since then (one run each).
 

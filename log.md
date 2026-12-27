@@ -2,6 +2,13 @@
 
 What happened since 2026-12-25, also while Kuba was away. Newest first, and all times are in UTC. Entries without a date are from 2026-12-25. The [action plan](current_status.md#right-now-the-action-plan) says what comes next.
 
+## 2026-12-27, 08:29: large texts of `string_agg`
+
+- **A fourth wrong result is fixed:** without an order, `string_agg` could return garbage in between, once a text had more than 4 MB. Several threads put such texts together, and the end of one part could overwrite the start of the next one. It depended on which thread was faster, and was on `main` since the morning of the 26th.
+- **The first version of the fix wasn't complete,** although all tests had passed. 20 repeated runs by hand showed it. Now 120 runs over six kinds of texts are all right.
+- **In debug builds, all code that shares work between threads starts with the last part now.** So if something writes past its part, tests notice it each time, and not only by chance.
+- **All 569 tests pass,** and it's pushed.
+
 ## 2026-12-27, 07:33: three wrong results are fixed
 
 - **`greatest` and `least` with outer joins** lost rows without a match, such as in `... LEFT JOIN o ... WHERE greatest(o.x, 5) = 5`. That was on `main` for 28 hours.

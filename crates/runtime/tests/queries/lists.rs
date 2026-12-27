@@ -323,11 +323,6 @@ fn lists_in_the_order_of_the_table() {
     for column in ["id", "x", "y", "a", "s"] {
         for (key, condition) in [("1", "true"), ("x", "id % 3 < 2"), ("id // 3", "true"), ("y", "x IS NOT NULL")] {
             pairs.push((format!("SELECT {key} AS k, array_agg({column}) FROM t WHERE {condition} GROUP BY k"), format!("SELECT {key} AS k, array_agg({column} ORDER BY id) FROM t WHERE {condition} GROUP BY k")));
-            // Of values that come more than once, the first one counts.
-            pairs.push((
-                format!("SELECT {key} AS k, array_agg(DISTINCT {column}) FROM t WHERE {condition} GROUP BY k"),
-                format!("SELECT k, array_agg(v ORDER BY first) FROM (SELECT {key} AS k, {column} AS v, min(id) AS first FROM t WHERE {condition} GROUP BY ALL) f GROUP BY k"),
-            ));
         }
     }
     let (ours, theirs): (Vec<String>, Vec<String>) = pairs.into_iter().unzip();
@@ -336,6 +331,99 @@ fn lists_in_the_order_of_the_table() {
         engine.add("t", data.table());
         for (query, expected) in ours.iter().zip(&expected) {
             check(&format!("{query}, with {kind}"), engine.query(query), expected);
+        }
+    }
+}
+
+/// Different values can have any order in a list if the query doesn't say one. So they're sorted here, which still shows each one that's missing or there twice.
+#[test]
+fn different_values_in_any_order() {
+    let mut random = Random(8);
+    let directory = Directory::new("different-values");
+    let data = Data::new(4000, &mut random);
+    let sorted = |list: &str| format!("(SELECT array_agg(v ORDER BY v) FROM unnest(g.{list}) u(v))");
+    let mut queries = vec![];
+    for column in ["id", "x", "p", "y", "a", "s", "n", "d[1]", "x > 1", "CASE id % 5 WHEN 0 THEN 'nan'::DOUBLE ELSE x END", "DATE '2020-01-01' + x", "'a longer text for number ' || id % 100", "5", "NULL::INTEGER"] {
+        let of = format!("array_agg(DISTINCT {column})");
+        queries.extend([
+            format!("SELECT {} FROM (SELECT {of} AS l FROM t) g", sorted("l")),
+            format!("SELECT {} FROM (SELECT {of} AS l FROM t WHERE id < 0) g", sorted("l")),
+            format!("SELECT k, {} FROM (SELECT x AS k, {of} AS l FROM t GROUP BY x) g", sorted("l")),
+            format!("SELECT k, {}, c FROM (SELECT y AS k, {of} FILTER (WHERE p > 1) AS l, count(*) AS c FROM t GROUP BY y) g", sorted("l")),
+            // Next to others, also ones that need the order of the table or sort their values.
+            format!("SELECT k, {}, {}, c, i, e FROM (SELECT id % 700 AS k, {of} AS l, array_agg(DISTINCT p) AS m, count(DISTINCT {column}) AS c, array_agg(id) AS i, median(p) AS e FROM t GROUP BY k) g", sorted("l"), sorted("m")),
+            format!("SELECT k, {}, {}, i, c FROM (SELECT x AS k, {of} AS l, {of} FILTER (WHERE id % 3 = 1) AS m, array_agg(DISTINCT {column} ORDER BY {column} DESC) AS i, sum(DISTINCT p) AS c FROM t GROUP BY x HAVING count(*) > 2) g", sorted("l"), sorted("m")),
+            format!("SELECT k, q, {}, c, s FROM (SELECT x AS k, p AS q, {of} AS l, count(*) AS c, sum(DISTINCT id % 10) AS s FROM t GROUP BY CUBE (x, p)) g", sorted("l")),
+        ]);
+    }
+    let expected = expected(&data.setup(&directory), &queries);
+    for (kind, mut engine) in grouping_engines() {
+        engine.add("t", data.table());
+        for (query, expected) in queries.iter().zip(&expected) {
+            check(&format!("{query}, with {kind}"), engine.query(query), expected);
+        }
+    }
+}
+
+/// A random query with such lists, next to each other and to other aggregates.
+fn query_with_different_values(random: &mut Random) -> String {
+    let values = [
+        "id", "id % 100", "x", "p", "y", "a", "s", "n", "m", "d[1]", "x > 1", "p * 1.5::DOUBLE", "DATE '2020-01-01' + x", "'number ' || id % 1000 || ' has more than 12 bytes'", "NULLIF(x, 2)", "7",
+    ];
+    let mut keys: Vec<&str> = (0..random.below(3)).map(|_| *random.pick(&["x", "p", "y", "id % 3", "id % 1000", "id // 2", "a", "x > 1"])).collect();
+    keys.dedup();
+    let first = *random.pick(&values);
+    let lists: Vec<String> = (0..1 + random.below(3)).map(|_| {
+        // Several aggregates of the same values share a part of the work.
+        let value = if random.below(3) == 0 { first } else { *random.pick(&values) };
+        let filter = random.pick(&["", "", "", "id % 3 = 1", "p > 1", "x IS NOT NULL", "id < 0", "y <> 'a'"]);
+        format!("array_agg(DISTINCT {value}){}", if filter.is_empty() { String::new() } else { format!(" FILTER (WHERE {filter})") })
+    }).collect();
+    let others: Vec<String> = (0..random.below(3)).map(|_| {
+        let of_first = [format!("count(DISTINCT {first})"), format!("array_agg(DISTINCT {first} ORDER BY {first})")];
+        let others = ["count(*)", "sum(DISTINCT x)", "max(y)", "median(p)", "string_agg(DISTINCT y, ',' ORDER BY y)", "array_agg(id ORDER BY id)"].map(String::from);
+        random.pick(&[&of_first[..], &others[..]].concat()).clone()
+    }).collect();
+    let filter = random.pick(&["", "", "", " WHERE id % 7 = 3", " WHERE x > 100", " WHERE id < 2000"]);
+    let all = keys.join(", ");
+    let mut group = match random.below(5) {
+        _ if keys.is_empty() => String::new(),
+        0 => format!(" GROUP BY ROLLUP ({all})"),
+        1 => format!(" GROUP BY CUBE ({all})"),
+        2 => format!(" GROUP BY GROUPING SETS (({all}), ())"),
+        _ => format!(" GROUP BY {all}"),
+    };
+    if !keys.is_empty() && random.below(4) == 0 {
+        group += &format!(" HAVING {}", random.pick(&["count(*) > 2".to_string(), format!("array_length({}) > 1", lists[0])]));
+    }
+    let mut outputs: Vec<String> = (0..keys.len()).map(|number| format!("k{number}")).collect();
+    outputs.extend((0..lists.len()).map(|number| if random.below(4) == 0 { format!("array_length(l{number})") } else { format!("(SELECT array_agg(v ORDER BY v) FROM unnest(g.l{number}) u(v))") }));
+    outputs.extend((0..others.len()).map(|number| format!("o{number}")));
+    let named = |of: &[String], letter: &str| of.iter().enumerate().map(|(number, expr)| format!("{expr} AS {letter}{number}")).collect::<Vec<_>>();
+    let keys: Vec<String> = keys.iter().map(|key| key.to_string()).collect();
+    let inner = [named(&keys, "k"), named(&lists, "l"), named(&others, "o")].concat();
+    format!("SELECT {} FROM (SELECT {} FROM t{filter}{group}) g", outputs.join(", "), inner.join(", "))
+}
+
+/// `DISTINCT_SEED` and `DISTINCT_TABLES` choose the first table and how many there are.
+#[test]
+fn random_different_values() {
+    let number = |name: &str, usual: u64| std::env::var(name).map_or(usual, |value| value.parse().unwrap());
+    let (first, tables) = (number("DISTINCT_SEED", 1), number("DISTINCT_TABLES", 4));
+    for seed in first..first + tables {
+        let mut random = Random(seed);
+        let directory = Directory::new(&format!("random-different-values-{seed}"));
+        // A list can have a value from each row. The subqueries that sort them take memory for the square of how many that are, because the whole list is their key.
+        let data = Data::new(*random.pick(&[1, 30, 300, 1000, 1000]), &mut random);
+        let queries: Vec<String> = (0..30).map(|_| query_with_different_values(&mut random)).collect();
+        let expected = expected(&data.setup(&directory), &queries);
+        let mut engines = grouping_engines();
+        engines.iter_mut().for_each(|(_, engine)| engine.add("t", data.table()));
+        for (query, expected) in queries.iter().zip(&expected) {
+            for _ in 0..3 {
+                let (kind, engine) = random.pick(&engines);
+                check(&format!("{query}, with {kind}. To repeat this: DISTINCT_SEED={seed} DISTINCT_TABLES=1"), engine.query(query), expected);
+            }
         }
     }
 }

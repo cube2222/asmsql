@@ -14,6 +14,8 @@
 //! So in the first stage, each group is a part of a group of the query, with one value. In the second one, these parts are
 //! merged, and each of them is a single row for the aggregates of that value.
 //!
+//! A list with the different values of a group, in any order, works in the same way: these are the rows that it's made from.
+//!
 //! Medians need the values in the middle of each group. For these, all rows are sorted by the keys and the value, next to the groupings of the
 //! first stage. The few that are left after that are also parts with one value for the second stage, where the median is halfway between the
 //! smallest and the largest one of them. See [`SortedGroups`].
@@ -41,7 +43,7 @@ use super::{
     states::{Extreme, Kept, Key, State, Stored, states},
     steps::Steps,
 };
-use crate::{Aggregate, Arithmetic, Bounds, Column, ColumnType, Error, Expr, ExprKind, Facts, FieldType, Grouped, Grouping, Input, KeySet, Loop, Merge, Next, Output, OutputColumn, OverTable, Pipeline, Result, RowFunction, RowsToSort, RunningGroups, SortKey, SortedGroups, Step, TextFunction, TextOfRows, Type, Value, Ways, lists::ListRow, plan::with_sorted_texts};
+use crate::{Aggregate, Arithmetic, Bounds, Column, ColumnType, Error, Expr, Facts, FieldType, Grouped, Grouping, Input, KeySet, Loop, Merge, Next, Output, OutputColumn, OverTable, Pipeline, Result, RowsToSort, RunningGroups, SortKey, SortedGroups, Step, TextFunction, TextOfRows, Type, Value, Ways, plan::{collected, with_sorted_texts}};
 use std::{iter::repeat_n, ops::Range};
 
 /// Takes the groupings of the plan, starting with the one that reads the table.
@@ -591,7 +593,11 @@ impl Aggregate {
         let Some(value) = self.value_before() else { return self.clone() };
         let column = column(&value);
         match self {
-            Aggregate::Distinct(of) => of.with_value(column),
+            Aggregate::Distinct(of) => match &**of {
+                // All of its values are still there, and not only one.
+                Aggregate::Concat(_) => of.map(&|text| text.replaced(&|part| (*part == value.0).then(|| column.clone()))),
+                of => of.with_value(column),
+            },
             of => of.with_value(column),
         }
     }
@@ -624,14 +630,6 @@ enum Way {
     Aggregate,
     AggregateNew,
     Partition,
-}
-
-/// The value itself, if a text is what `array_agg` collects for one. Then it never has to be made on its own.
-fn collected(text: &Expr) -> (&Expr, bool) {
-    match &text.kind {
-        ExprKind::OfRow { function: RowFunction::List { kind: ListRow::Item, .. }, values } => (&values[0], true),
-        _ => (text, false),
-    }
 }
 
 /// Where the rows come from that are grouped.

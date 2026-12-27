@@ -205,10 +205,11 @@ impl Query {
         self.aggregates.iter().any(Aggregate::needs_all_values)
     }
 
-    /// The value that all aggregates are about, if it only counts once for each of them, and if there are no keys.
+    /// The value that all aggregates are about, if it only counts once for each of them, and if there are no keys. Lists also have a null, so they need more than that.
     fn only_value(&self) -> Option<&Expr> {
         let value = self.aggregates.first()?.distinct_value()?;
-        let is_only = self.keys.is_empty() && self.sets.is_empty() && self.aggregates.iter().all(|aggregate| aggregate.distinct_value() == Some(value));
+        let is_about = |aggregate: &Aggregate| aggregate.distinct_value() == Some(value) && aggregate.value() == Some(value);
+        let is_only = self.keys.is_empty() && self.sets.is_empty() && self.aggregates.iter().all(is_about);
         is_only.then_some(value)
     }
 }

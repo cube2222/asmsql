@@ -38,7 +38,7 @@ This is for whoever continues this session, also after a compaction. Kuba leaves
 - **The disk fills up quickly.** Look at `df -h` before a full run, and clean the own `target/debug` if there's less than about 15 GB.
 - **If an agent goes quiet** for more than an hour, ask it how it's going.
 - **Leftovers of finished agents** in the build folders of the workspaces, such as old builds and generated data, can be deleted without asking. (Kuba, 2026-12-27) Still look first at what's in there, and whether anything uses it.
-- **What needs Kuba:** deleting whole workspace folders, anything on the laptop or in AWS, and changing `features.md`, which stays as it is for now.
+- **What needs Kuba:** anything on the laptop or in AWS, and changing `features.md`, which stays as it is for now.
 - **SQLStorm:** only read queries in `local/sqlstorm/open`, and use `scripts/sqlstorm.py` for everything else. The [rule](clarifications.md#benchmarks-and-correctness) is strict, because the closed queries are worthless once somebody has seen them. Tell every agent that works with it.
 
 ### For Kuba afterwards
@@ -62,7 +62,7 @@ This is for whoever continues this session, also after a compaction. Kuba leaves
 
 ### Good to know
 
-- **Workspaces that are merged** can be reused for the next agent with `jj new main`. Deleting one is up to Kuba, because a safety check stops Claude from doing it.
+- **Workspaces that are merged** can be reused for the next agent with `jj new main`. Claude may also delete one that nobody needs anymore, if the safety check allows it. (Kuba, 2026-12-27) Before that, look for commits that aren't on `main`, and for files that aren't checked in. Then `jj workspace forget <name>`, and remove the folder.
 - **Scripts that aren't checked in:** `local/experiments/faults`, which puts mistakes into the code of subqueries and joins, one at a time with a single build. `local/experiments/joins` (the simulation of join orders, comparing the Join Order Benchmark), and `hunt.py` in `local/experiments/json` and `csv`, which compares random files with the values they were made from.
 
 ## Where we are

@@ -80,6 +80,10 @@ impl Expr {
                 let then = if condition.yes { of(then) } else { none };
                 then.or(if condition.no || condition.null { of(otherwise) } else { none })
             }
+            _ if self.ignores_nulls() => {
+                let parts: Vec<Possible> = self.parts().into_iter().map(of).collect();
+                if parts.iter().all(|part| *part == NULL) { NULL } else { Possible { null: parts.iter().all(|part| part.null), ..ANY } }
+            }
             // All others are null if one of their parts is.
             _ => {
                 let parts: Vec<Possible> = self.parts().into_iter().map(of).collect();
@@ -121,5 +125,12 @@ mod tests {
         assert!(!first(&b, Expr::constant(0, Type::Int32)).is_null_without(&is_missing));
         assert!(!first(&b, a.clone()).is_null_without(&is_missing));
         assert!(!Expr::constant(1, Type::Int32).is_null_without(&is_missing));
+        // The larger one of two is only null if both are.
+        for (ty, constant) in [(Type::Int32, Expr::constant(5, Type::Int32)), (Type::Text, Expr::text(b"5"))] {
+            let [a, b] = [0, 1].map(|number| Expr::column(number, ty));
+            assert!(!Expr::extreme(true, b.clone(), constant).is_null_without(&is_missing));
+            assert!(!Expr::extreme(true, a, b.clone()).is_null_without(&is_missing));
+            assert!(Expr::extreme(true, b.clone(), Expr { kind: ExprKind::Column(1), ..b }).is_null_without(&is_missing));
+        }
     }
 }

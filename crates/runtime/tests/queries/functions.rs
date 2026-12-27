@@ -325,6 +325,22 @@ fn what_comes_before_joining() {
     }
 }
 
+/// The larger one of two values is still there if an outer join finds no match for the other one.
+#[test]
+fn greatest_without_a_match() {
+    let columns = [("n", MemoryColumn::int64(&[1, 2])), ("s", MemoryColumn::text(&[Some("1"), Some("2")]))];
+    for (sql, expected) in [
+        ("SELECT t.n FROM t LEFT JOIN (SELECT n FROM t WHERE n = 1) o ON o.n = t.n WHERE greatest(o.n, 5) = 5 ORDER BY 1", ["1", "2"]),
+        ("SELECT t.n FROM t LEFT JOIN (SELECT s FROM t WHERE n = 1) o ON o.s = t.s WHERE greatest(o.s, '5') = '5' ORDER BY 1", ["1", "2"]),
+        ("SELECT least(o.n, t.n + 5) FROM t LEFT JOIN (SELECT n FROM t WHERE n = 1) o ON o.n = t.n ORDER BY t.n", ["1", "7"]),
+        // The subquery has no row for the second one.
+        ("SELECT (SELECT greatest(o.n, 5) FROM t o WHERE o.n = t.n AND o.n = 1) FROM t ORDER BY n", ["5", "NULL"]),
+        ("SELECT (SELECT least(o.s, '5') FROM t o WHERE o.s = t.s AND o.n = 1) FROM t ORDER BY n", ["1", "NULL"]),
+    ] {
+        assert_eq!(column(&columns, sql).unwrap(), expected, "{sql}");
+    }
+}
+
 /// Wherever only a constant text works, it can also be put together from several ones.
 #[test]
 fn constants_put_together() {

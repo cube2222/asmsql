@@ -941,3 +941,23 @@ impl<'a> TableKernel<'a> {
         TableKernel { all: BatchKernel::new(&pipeline.all), left: BatchKernel::new(&pipeline.left) }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whatever a buffer has, it's counted, also if it has more than what's needed.
+    #[test]
+    fn buffers_are_counted() {
+        let limit = 1 << 30;
+        let memory = QueryMemory::new(limit);
+        let mut buffers = WorkBuffers::default();
+        for (strings, stack) in [(68, 0), (72, 5), (192, 700), (100, 701), (320, 1), (5000, 1500), (5001, 1501)] {
+            buffers.reserve(WorkSize { strings, stack, ..WorkSize::default() }, &memory);
+            let size = buffers.strings.capacity() + buffers.stack.capacity() + buffers.bitmap.capacity();
+            assert!(buffers.strings.capacity() >= strings && buffers.stack.capacity() >= stack);
+            assert!(memory.reserve(limit - size).is_ok(), "more than {size} bytes are counted");
+            assert!(memory.reserve(limit - size + 1).is_err(), "fewer than {size} bytes are counted");
+        }
+    }
+}

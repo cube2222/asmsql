@@ -22,7 +22,7 @@ use crate::{
     rows,
     schedule::{Stop, in_parallel},
     seen::Seen,
-    sink::{GroupKernel, NO_STATE, Sink},
+    sink::{BATCH, GroupKernel, NO_STATE, Sink},
 };
 use compiler::{Facts, GroupState, Joins, Kind, Origin, Output, Pipelines, Plan, Planner, Scan, Series};
 use std::{sync::{Arc, Mutex}, time::Instant};
@@ -45,23 +45,36 @@ pub trait Feeds {
     fn feed<S: MakesRows>(&mut self, scan: &Scan, output: &Output, stop: &Stop, start: &(impl Fn() -> Result<S> + Sync)) -> Result<()>;
 }
 
-/// At most this many rows are looked at before the new ones are added, so that these don't need too much memory twice.
-const MOST: usize = 1 << 20;
+/// How the rounds of a recursion run. Anything but the default is only for tests, so that small tables also go every way.
+#[derive(Clone, Debug)]
+pub struct RoundOptions {
+    /// At most this many rows are looked at before the new ones are added, so that these don't need too much memory twice.
+    pub batch: usize,
+    /// If the next rows probably take less than this many nanoseconds, waking up other threads isn't worth it.
+    pub for_one_thread: f64,
+    /// About how many nanoseconds a morsel should take.
+    pub per_morsel: f64,
+    /// How many rows of a series are made before they are added to the others. They should stay in the cache until then.
+    pub series: usize,
+    /// With `UNION`, all threads find out which rows are known if there are at least this many. With fewer, a single one is faster.
+    pub for_all_threads: usize,
+    /// How many of these a thread takes at once.
+    pub part: usize,
+    /// Up to this many rows are added to a table without making tasks for it. There can be millions of rounds with a few rows.
+    pub few: usize,
+}
+
+impl Default for RoundOptions {
+    fn default() -> Self {
+        RoundOptions { batch: 1 << 20, for_one_thread: 200_000.0, per_morsel: 50_000.0, series: 1 << 12, for_all_threads: 1 << 15, part: 1 << 13, few: BATCH }
+    }
+}
 
 /// How many nanoseconds each row probably takes, before anything is measured.
 const FIRST_GUESS: f64 = 20.0;
 
 /// Measuring takes longer than what fewer rows are worth.
 const ENOUGH_TO_MEASURE: usize = 256;
-
-/// If the next rows take less than this many nanoseconds, waking up other threads isn't worth it.
-const FOR_ONE_THREAD: f64 = 200_000.0;
-
-/// How many rows of a series are made before they are added to the others. They should stay in the cache until then.
-const SERIES: usize = 1 << 12;
-
-/// About how many nanoseconds a morsel should take.
-const PER_MORSEL: f64 = 50_000.0;
 
 /// A recursion while it runs.
 pub struct Queue<'q, 'a, 'p> {
@@ -121,7 +134,7 @@ impl Queue<'_, '_, '_> {
         let Some(all) = self.execution.result(self.all) else { return Ok(()) };
         // Each row makes one other row at most, so there are never more that weren't read yet.
         let count = all.len() - self.done;
-        let size = SERIES.max(4 * count);
+        let size = self.execution.engine().options.rounds.series.max(4 * count);
         let _reservation = self.execution.memory().reserve(size * width * 8)?;
         let mut rows = vec![0; size * width];
         for (number, row) in rows.chunks_exact_mut(width).take(count).enumerate() {
@@ -197,11 +210,12 @@ impl Queue<'_, '_, '_> {
             return Ok(());
         }
         pieces.sort_by_key(|(morsel, _)| *morsel);
-        let pieces: Vec<&[i64]> = pieces.into_iter().map(|(_, piece)| piece).collect();
-        let pieces = match (seen, self.execution.result(self.all)) {
-            (Some(seen), Some(all)) => seen.add(&pieces, all)?,
-            _ => pieces,
-        };
+        let mut pieces: Vec<&[i64]> = pieces.into_iter().map(|(_, piece)| piece).collect();
+        let new;
+        if let (Some(seen), Some(all)) = (seen, self.execution.result(self.all)) {
+            new = seen.add(&pieces, all, &self.execution.engine().options, self.cancel)?;
+            pieces = vec![&new];
+        }
         self.execution.add_rows(self.all, &pieces, output.width, &output.columns)?;
         workers.iter_mut().for_each(MakesRows::forget);
         Ok(())
@@ -209,42 +223,46 @@ impl Queue<'_, '_, '_> {
 
     fn run<S: MakesRows>(&mut self, scan: &Scan, output: &Output, stop: &Stop, start: &(impl Fn() -> Result<S> + Sync), workers: &mut Vec<S>) -> Result<()> {
         let kernels = &TextKernels::new(&scan.columns, self.execution.memory());
-        let threads = self.execution.engine().options.threads;
+        let options = &self.execution.engine().options;
+        let (threads, rounds) = (options.threads, &options.rounds);
         let mut seen = match self.execution.result(self.all) {
-            Some(all) if self.is_distinct => Some(Seen::new(all, output.columns.clone(), output.width, self.execution.engine().options.groups.hash_mask, self.execution.memory())?),
+            Some(all) if self.is_distinct => Some(Seen::new(all, output.columns.clone(), output.width, options.groups.hash_mask, self.execution.memory())?),
             _ => None,
         };
         self.has_started = true;
+        let has_no_columns = self.execution.result(self.all).is_some_and(|all| all.numbers().is_empty());
         let (mut next, mut per_row) = (self.done, FIRST_GUESS);
         while let Some(rows) = self.execution.result(self.all).map(|all| all.len()).filter(|rows| next < *rows) {
             if stop.is_stopped() {
                 return Err(Error::Cancelled);
             }
-            let count = (rows - next).min(MOST);
-            let is_for_one = threads == 1 || (count as f64 * per_row) < FOR_ONE_THREAD;
+            let count = (rows - next).min(rounds.batch);
+            let is_for_one = threads == 1 || (count as f64 * per_row) < rounds.for_one_thread;
             if !is_for_one {
                 // Whatever fails takes the ends of its threads along, but not the strings of the rows that are there.
                 self.keep_texts(workers)?;
             }
             let Some(all) = self.execution.result(self.all) else { break };
-            let rows = &all.part(next..next + count);
+            let parts = &all.parts(next..next + count);
             let started = (count >= ENOUGH_TO_MEASURE).then(Instant::now);
             let mut used = 1;
             if is_for_one {
                 if workers.is_empty() {
                     workers.push(start()?);
                 }
-                memory::run_morsel(rows.columns(), 0, 0..count, kernels, &mut workers[0], stop)?;
+                for (number, part) in parts.iter().enumerate() {
+                    memory::run_morsel(part.columns(), number, 0..part.rows, kernels, &mut workers[0], stop)?;
+                }
             } else {
-                let size = ((PER_MORSEL / per_row) as usize).clamp(64, memory::MORSEL).next_multiple_of(64);
-                let morsels = (0..count).step_by(size).map(|start| start..count.min(start + size)).enumerate();
+                let size = ((rounds.per_morsel / per_row) as usize).clamp(64, memory::MORSEL).next_multiple_of(64);
+                let morsels = parts.iter().flat_map(|part| (0..part.rows).step_by(size).map(move |start| (part, start..part.rows.min(start + size)))).enumerate();
                 used = threads.min(count.div_ceil(size));
                 let idle = Mutex::new(std::mem::take(workers));
                 let go_on = || {
                     let worker = idle.lock().unwrap().pop();
                     worker.map_or_else(start, Ok)
                 };
-                *workers = in_parallel(used, morsels, self.cancel, go_on, |worker, (number, morsel)| memory::run_morsel(rows.columns(), number, morsel, kernels, worker, stop))?;
+                *workers = in_parallel(used, morsels, self.cancel, go_on, |worker, (number, (part, morsel))| memory::run_morsel(part.columns(), number, morsel, kernels, worker, stop))?;
                 workers.append(&mut idle.into_inner().unwrap());
             }
             if let Some(started) = started {
@@ -252,6 +270,11 @@ impl Queue<'_, '_, '_> {
             }
             next += count;
             self.add(workers, output, &mut seen)?;
+            // If no column is stored, the second part doesn't use any. Here, each row comes from a single one of the last round, without aggregates, window functions
+            // or a limit in between. So all of them make as many rows as this one did, and there's never a round without any. With `UNION`, all columns are stored.
+            if has_no_columns && self.look_at.is_none() && self.execution.result(self.all).is_some_and(|all| all.len() > rows) {
+                return Err(compiler::Error::Endless.into());
+            }
             if self.is_time_to_look() && !self.look()? {
                 break;
             }

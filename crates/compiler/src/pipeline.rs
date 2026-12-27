@@ -797,7 +797,10 @@ pub enum Input {
     Slots,
     /// Rows that another pipeline made, one at a time. The layout says where their numbers are.
     Rows,
-    /// The same, but the input has pairs of a number and a pointer to the row.
+    /// The same, but the output comes right after them in memory, and each new row is also a part of the input. It ends if there are no new ones, or if the
+    /// output has no more room. See [`Series`](crate::Series).
+    Queue,
+    /// The same as [`Input::Rows`], but the input has pairs of a number and a pointer to the row.
     RowPointers,
     /// The same for rows that are next to each other in memory and have numbers, so that steps can also look at others.
     Numbered,
@@ -1285,6 +1288,7 @@ impl fmt::Display for Pipeline {
                 Input::Buffer { filtered: false } => writeln!(f, "loop over rows")?,
                 Input::Groups | Input::Slots => writeln!(f, "loop over groups")?,
                 Input::Rows | Input::RowPointers | Input::Numbered => writeln!(f, "loop over sorted rows")?,
+                Input::Queue => writeln!(f, "loop over rows and the ones that it makes")?,
                 Input::NewTexts => writeln!(f, "loop over new texts")?,
             }
             l.steps.iter().try_for_each(|step| writeln!(f, "  {step}"))?;

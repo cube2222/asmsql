@@ -10,7 +10,10 @@ use crate::{
 use compiler::{ColumnBatch, ColumnType, Expr, OutputColumn, ROWS_PER_STEP, TEXT_SLACK, Text, float_order};
 use std::{any::Any, mem::MaybeUninit, ops::Range, ptr::null, slice::from_raw_parts, sync::{Arc, Mutex}};
 
-const MORSEL: usize = 128 * 1024;
+pub const MORSEL: usize = 128 * 1024;
+
+/// The numbers of a value, or `None` if it's null. Only strings have a second one.
+pub type Value = Option<[i64; 2]>;
 
 #[derive(Clone)]
 pub struct MemoryColumn {
@@ -23,22 +26,28 @@ pub struct MemoryColumn {
     /// The smallest and largest value, or the order of floats.
     min: i64,
     max: i64,
+    /// Whether these are about any value. Without one, all bounds are right.
+    has_bounds: bool,
     /// What the values point to, if they are strings.
     _texts: Vec<Arc<dyn Any + Send + Sync>>,
 }
 
 impl MemoryColumn {
     fn new(ty: Type, rows: usize, bytes: impl Iterator<Item = u8>, present: impl Iterator<Item = i64>) -> Self {
-        let size = rows.next_multiple_of(ROWS_PER_STEP) * ty.stored().width() + TEXT_SLACK;
+        let size = bytes_for(rows, ty);
         let mut values = Vec::with_capacity(size);
         values.extend(bytes);
         values.resize(size, 0);
         let range = |(min, max): (i64, i64), v: i64| (min.min(v), max.max(v));
         let present = present.map(|v| if ty.is_float() { float_order(v, ty.stored()) } else { v });
         let (min, max) = present.fold((i64::MAX, i64::MIN), range);
-        // Without any values, all bounds are right.
-        let (min, max) = if min > max { (0, 0) } else { (min, max) };
-        MemoryColumn { ty, rows, values, valid: None, min, max, _texts: vec![] }
+        let has_bounds = min <= max;
+        let (min, max) = match ty {
+            _ if ty.is_text() => Column::widest(ty),
+            _ if has_bounds => (min, max),
+            _ => (0, 0),
+        };
+        MemoryColumn { ty, rows, values, valid: None, min, max, has_bounds, _texts: vec![] }
     }
 
     pub fn int32(values: &[i32]) -> Self {
@@ -81,7 +90,6 @@ impl MemoryColumn {
         let views: Vec<Text> = values.iter().map(&mut view).collect();
         let numbers = views.iter().flat_map(|text| [text.first, text.rest]).flat_map(u64::to_le_bytes);
         let mut column = Self::new(ty, values.len(), numbers, std::iter::empty());
-        (column.min, column.max) = Column::widest(ty);
         column.set_valid(values.iter().map(|v| v.is_some()));
         column._texts = vec![Arc::new(bytes)];
         column
@@ -96,23 +104,46 @@ impl MemoryColumn {
         self.valid = has_nulls.then_some(bits);
     }
 
-    /// Adds the rows of another column at the end, which has the same type.
-    fn append(&mut self, more: &MemoryColumn) {
-        let (width, before) = (self.ty.stored().width(), self.rows);
-        self.rows += more.rows;
-        self.values.truncate(before * width);
-        self.values.extend_from_slice(&more.values[..more.rows * width]);
-        self.values.resize(self.rows.next_multiple_of(ROWS_PER_STEP) * width + TEXT_SLACK, 0);
-        if self.valid.is_some() || more.valid.is_some() {
-            let valid = self.valid.get_or_insert_with(|| ones(before));
-            valid.resize(self.rows.div_ceil(64) * 8, 0);
-            for row in 0..more.rows {
-                let is_valid = more.valid.as_ref().is_none_or(|valid| valid[row / 8] >> (row % 8) & 1 == 1);
-                valid[(before + row) / 8] |= (is_valid as u8) << ((before + row) % 8);
+    /// Adds a value from each of these rows at the end. A row has `width` numbers, and `place` is where the column is among them.
+    fn add(&mut self, rows: &[&[i64]], width: usize, place: OutputColumn) {
+        let (stored, before) = (self.ty.stored(), self.rows);
+        self.values.truncate(before * stored.width());
+        let OutputColumn { value, present, .. } = place;
+        for row in rows.iter().flat_map(|piece| piece.chunks_exact(width)) {
+            match stored {
+                ColumnType::Int32 => self.values.extend_from_slice(&(row[value] as i32).to_le_bytes()),
+                ColumnType::Int64 => self.values.extend_from_slice(&row[value].to_le_bytes()),
+                ColumnType::Text => self.values.extend_from_slice(&(row[value] as u128 & u64::MAX as u128 | (row[value + 1] as u128) << 64).to_le_bytes()),
             }
+            let is_present = present.is_none_or(|present| row[present] == 1);
+            if !is_present || self.valid.is_some() {
+                self.valid.get_or_insert_with(|| ones(self.rows)).resize((self.rows / 64 + 1) * 8, 0);
+                self.valid.as_mut().expect("it's there now")[self.rows / 8] |= (is_present as u8) << (self.rows % 8);
+            }
+            if is_present && stored != ColumnType::Text {
+                self.include(number_of(row[value], self.ty));
+            }
+            self.rows += 1;
         }
-        (self.min, self.max) = (self.min.min(more.min), self.max.max(more.max));
-        self._texts.extend(more._texts.iter().cloned());
+        self.values.resize(bytes_for(self.rows, self.ty), 0);
+    }
+
+    /// Makes sure that the bounds include a number. Floats have the one of their order.
+    fn include(&mut self, number: i64) {
+        (self.min, self.max) = if self.has_bounds { (self.min.min(number), self.max.max(number)) } else { (number, number) };
+        self.has_bounds = true;
+    }
+
+    fn value(&self, row: usize) -> Value {
+        if self.valid.as_ref().is_some_and(|valid| valid[row / 8] >> (row % 8) & 1 == 0) {
+            return None;
+        }
+        let word = |at: usize| i64::from_le_bytes(self.values[at..at + 8].try_into().unwrap());
+        Some(match self.ty.stored() {
+            ColumnType::Int32 => [i32::from_le_bytes(self.values[row * 4..row * 4 + 4].try_into().unwrap()) as i64, 0],
+            ColumnType::Int64 => [word(row * 8), 0],
+            ColumnType::Text => [word(row * 16), word(row * 16 + 8)],
+        })
     }
 
     /// The value in the first row as a constant.
@@ -133,6 +164,42 @@ impl MemoryColumn {
         let values = ColumnBatch { values: self.values.as_ptr(), valid: self.valid.as_ref().map_or(null(), |valid| valid.as_ptr()) };
         StoredValues { values, width: self.ty.stored().width() }
     }
+}
+
+/// Some rows of a table, as if they were all of it.
+pub struct LastRows {
+    columns: Vec<StoredValues>,
+    /// Bitmaps start at the first of these rows, which can be anywhere in a byte of the table's.
+    _valid: Vec<Vec<u8>>,
+}
+
+impl LastRows {
+    pub fn columns(&self) -> &[StoredValues] {
+        &self.columns
+    }
+}
+
+/// Some bits of a bitmap, starting with any one of them, in whole groups of 64.
+fn some_bits(bits: &[u8], range: Range<usize>) -> Vec<u8> {
+    let (first, shift) = (range.start / 8, range.start % 8);
+    let byte = |at: usize| bits.get(at).copied().unwrap_or(0) as u16;
+    (0..range.len().div_ceil(64) * 8).map(|at| ((byte(first + at) | byte(first + at + 1) << 8) >> shift) as u8).collect()
+}
+
+/// How many bytes the values of a column take, with what comes after them.
+fn bytes_for(rows: usize, ty: Type) -> usize {
+    rows.next_multiple_of(ROWS_PER_STEP) * ty.stored().width() + TEXT_SLACK
+}
+
+/// What the bounds of a column are about, given the number that a row of a result has for it.
+pub fn number_of(number: i64, ty: Type) -> i64 {
+    let number = if ty.stored() == ColumnType::Int32 { number as i32 as i64 } else { number };
+    if ty.is_float() { float_order(number, ty.stored()) } else { number }
+}
+
+/// Whether one of so many bits isn't set.
+fn has_nulls(valid: &[u8], rows: usize) -> bool {
+    valid.iter().zip(ones(rows)).any(|(valid, all)| *valid != all)
 }
 
 /// A bit for each of these rows, in whole groups of 64. All others are 0.
@@ -172,11 +239,12 @@ impl StoredValues {
 const MOVED: usize = 1 << 16;
 
 /// The part of a column that a thread writes, and what it finds out about the values. Nothing is there before. It takes long to get much memory from
-/// the system or to clear it, so all threads do that, each for its own part.
+/// the system, so all threads do that, each for its own part.
 struct Part<'a> {
     values: &'a mut [MaybeUninit<u8>],
-    /// Has to be cleared first.
-    valid: &'a mut [MaybeUninit<u8>],
+    /// A bit for each row that isn't null, starting with the one of the first row. That can be anywhere in the first of these. Empty if there are no nulls in the whole column.
+    valid: &'a mut [u64],
+    first_bit: usize,
     found: &'a mut Found,
 }
 
@@ -203,17 +271,15 @@ impl Part<'_> {
                 to[8..].write_copy_of_slice(&row[value + 1].to_le_bytes());
             }),
         }
-        if present.is_some() {
-            for (i, row) in rows().enumerate() {
-                let valid = unsafe { self.valid[(at + i) / 8].assume_init_mut() };
-                *valid |= (is_present(row) as u8) << ((at + i) % 8);
+        if !self.valid.is_empty() {
+            for (bit, row) in (self.first_bit + at..).zip(rows()) {
+                self.valid[bit / 64] |= (is_present(row) as u64) << (bit % 64);
                 self.found.has_nulls |= !is_present(row);
             }
         }
         if stored != ColumnType::Text {
             for row in rows().filter(|row| is_present(row)) {
-                let number = if stored == ColumnType::Int32 { row[value] as i32 as i64 } else { row[value] };
-                let number = if ty.is_float() { float_order(number, stored) } else { number };
+                let number = number_of(row[value], ty);
                 (self.found.min, self.found.max) = (self.found.min.min(number), self.found.max.max(number));
             }
         }
@@ -232,40 +298,70 @@ pub struct MemoryTable {
 impl MemoryTable {
     /// The result of a query, which has some of these columns, with these numbers.
     pub(crate) fn of_result(rows: Rows, outputs: &[usize], all: &[Type], threads: usize) -> Self {
-        let count = rows.len();
         // With `LIMIT 0`, a query doesn't even run, so it has no columns.
-        let outputs = if rows.columns().is_empty() { &[] } else { outputs };
-        let types: Vec<Type> = outputs.iter().map(|number| all[*number]).collect();
-        let size = |ty: &Type| count.next_multiple_of(ROWS_PER_STEP) * ty.stored().width() + TEXT_SLACK;
-        let mut values: Vec<Vec<u8>> = types.iter().map(|ty| Vec::with_capacity(size(ty))).collect();
-        let mut valid: Vec<Vec<u8>> = types.iter().map(|_| Vec::with_capacity(count.div_ceil(64) * 8)).collect();
+        let mut table = MemoryTable::without_rows(if rows.columns().is_empty() { &[] } else { outputs }, all);
+        table.add_rows(&rows.pieces().collect::<Vec<_>>(), rows.width(), rows.columns(), threads);
+        table.keep(rows.into_texts());
+        table
+    }
+
+    /// For the results of queries that have some of these columns.
+    pub(crate) fn without_rows(outputs: &[usize], all: &[Type]) -> Self {
+        let mut columns = vec![None; all.len()];
+        outputs.iter().for_each(|number| columns[*number] = Some(MemoryColumn::new(all[*number], 0, std::iter::empty(), std::iter::empty())));
+        MemoryTable { names: vec![], columns, types: all.to_vec(), rows: 0 }
+    }
+
+    /// Keeps the strings of rows for as long as the table.
+    pub(crate) fn keep(&mut self, texts: Arc<dyn Any + Send + Sync>) {
+        self.columns.iter_mut().flatten().filter(|column| column.ty.is_text()).for_each(|column| column._texts.push(texts.clone()));
+    }
+
+    /// Adds rows at the end. They come in pieces, where each row has this many numbers. `places` are those of the columns that this table has.
+    pub(crate) fn add_rows(&mut self, pieces: &[&[i64]], width: usize, places: &[OutputColumn], threads: usize) {
+        let count = pieces.iter().map(|piece| piece.len() / width).sum::<usize>();
+        let (before, rows) = (self.rows, self.rows + count);
+        self.rows = rows;
+        let mut columns: Vec<&mut MemoryColumn> = self.columns.iter_mut().flatten().collect();
+        if count <= BATCH {
+            return columns.iter_mut().zip(places).for_each(|(column, place)| column.add(pieces, width, *place));
+        }
+        // Parts end where the number of a row is a multiple of 64, so that no two of them write to the same number of bits.
+        let first = before / MOVED;
+        let range = |part: usize| before.max((first + part) * MOVED)..rows.min((first + part + 1) * MOVED);
+        let parts = rows.div_ceil(MOVED) - first;
         let nothing = Found { min: i64::MAX, max: i64::MIN, has_nulls: false };
-        let mut found = vec![vec![nothing; count.div_ceil(MOVED)]; types.len()];
+        let mut found = vec![vec![nothing; parts]; columns.len()];
+        let words = |rows: &Range<usize>| rows.end.div_ceil(64) - rows.start / 64;
+        let bits = |(column, place): (&&mut MemoryColumn, &OutputColumn)| if place.present.is_some() || column.valid.is_some() { vec![0u64; words(&(before..rows))] } else { vec![] };
+        let mut valid: Vec<Vec<u64>> = columns.iter().zip(places).map(bits).collect();
         // Each task has a part of every column.
-        let mut tasks: Vec<Vec<Part>> = (0..count.div_ceil(MOVED)).map(|_| vec![]).collect();
-        for (((ty, values), valid), found) in types.iter().zip(&mut values).zip(&mut valid).zip(&mut found) {
-            let (values, rest) = values.spare_capacity_mut()[..size(ty)].split_at_mut(count * ty.stored().width());
-            rest.fill(MaybeUninit::new(0));
-            let valid = &mut valid.spare_capacity_mut()[..count.div_ceil(64) * 8];
-            let parts = values.chunks_mut(MOVED * ty.stored().width()).zip(valid.chunks_mut(MOVED / 8)).zip(found);
-            for (task, ((values, valid), found)) in tasks.iter_mut().zip(parts) {
-                task.push(Part { values, valid, found });
+        let mut tasks: Vec<Vec<Part>> = (0..parts).map(|_| vec![]).collect();
+        for ((column, valid), found) in columns.iter_mut().zip(&mut valid).zip(&mut found) {
+            let width = column.ty.stored().width();
+            column.values.truncate(before * width);
+            column.values.reserve(bytes_for(rows, column.ty) - before * width);
+            let (mut values, mut valid) = (&mut column.values.spare_capacity_mut()[..count * width], &mut valid[..]);
+            for (number, (task, found)) in tasks.iter_mut().zip(found).enumerate() {
+                let rows = range(number);
+                let words = if valid.is_empty() { 0 } else { words(&rows) };
+                let own = values.split_off_mut(..rows.len() * width).expect("there's room for all rows");
+                let valid = valid.split_off_mut(..words).expect("there's a bit for each of them");
+                task.push(Part { values: own, valid, first_bit: rows.start % 64, found });
             }
         }
-        let (width, places) = (rows.width(), rows.columns());
-        let pieces: Vec<&[i64]> = rows.pieces().collect();
-        let starts: Vec<usize> = pieces.iter().scan(0, |next, piece| Some(std::mem::replace(next, *next + piece.len() / width))).collect();
+        let starts: Vec<usize> = pieces.iter().scan(before, |next, piece| Some(std::mem::replace(next, *next + piece.len() / width))).collect();
         let run = |number: usize, mut parts: Vec<Part>| {
-            let (mut row, end) = (number * MOVED, count.min((number + 1) * MOVED));
+            let Range { start, end } = range(number);
+            let mut row = start;
             let mut piece = starts.partition_point(|start| *start <= row) - 1;
-            parts.iter_mut().zip(places).filter(|(_, from)| from.present.is_some()).for_each(|(column, _)| column.valid.fill(MaybeUninit::new(0)));
             while row < end {
                 let numbers = pieces[piece];
                 let from = row - starts[piece];
                 // Few enough that they stay in the cache until all columns have them.
                 let count = (numbers.len() / width - from).min(end - row).min(BATCH);
                 let part = &numbers[from * width..(from + count) * width];
-                parts.iter_mut().zip(places).for_each(|(column, from)| column.fill(row - number * MOVED, part, *from, width));
+                parts.iter_mut().zip(places).for_each(|(column, place)| column.fill(row - start, part, *place, width));
                 row += count;
                 piece += (from + count == numbers.len() / width) as usize;
             }
@@ -278,24 +374,23 @@ impl MemoryTable {
             work();
         });
         drop(tasks);
-        let texts = rows.into_texts();
-        let mut table = MemoryTable { names: vec![], columns: vec![None; all.len()], types: all.to_vec(), rows: count };
-        for ((((number, ty), mut values), mut valid), found) in outputs.iter().copied().zip(types).zip(values).zip(valid).zip(found) {
-            let all = found.into_iter().fold(nothing, |a, b| Found { min: a.min.min(b.min), max: a.max.max(b.max), has_nulls: a.has_nulls || b.has_nulls });
-            let (min, max) = match ty {
-                _ if ty.is_text() => Column::widest(ty),
-                // Without any values, all bounds are right.
-                _ if all.min > all.max => (0, 0),
-                _ => (all.min, all.max),
-            };
-            // Every row was written, and so was what comes after the last one. The bits are only there if the column can have nulls.
-            unsafe {
-                values.set_len(size(&ty));
-                valid.set_len(if all.has_nulls { count.div_ceil(64) * 8 } else { 0 });
+        for ((column, valid), found) in columns.into_iter().zip(valid).zip(found) {
+            // Every row was written.
+            unsafe { column.values.set_len(rows * column.ty.stored().width()) };
+            column.values.resize(bytes_for(rows, column.ty), 0);
+            for found in found.iter().filter(|found| found.min <= found.max) {
+                column.include(found.min);
+                column.include(found.max);
             }
-            table.columns[number] = Some(MemoryColumn { ty, rows: count, values, valid: all.has_nulls.then_some(valid), min, max, _texts: vec![texts.clone()] });
+            column.rows = rows;
+            let has_nulls = found.iter().any(|found| found.has_nulls);
+            if !has_nulls && column.valid.is_none() {
+                continue;
+            }
+            let all = column.valid.get_or_insert_with(|| ones(before));
+            all.resize(rows.div_ceil(64) * 8, 0);
+            all[before / 64 * 8..].as_chunks_mut::<8>().0.iter_mut().zip(&valid).for_each(|(all, new)| *all = (u64::from_le_bytes(*all) | new).to_le_bytes());
         }
-        table
     }
 
     /// How many bytes a row takes in the result of a query with some of these columns. Never none, so that there's always an end to how many rows can be stored.
@@ -303,22 +398,38 @@ impl MemoryTable {
         columns.iter().map(|number| types[*number].stored().width() + 1).sum::<usize>().max(1)
     }
 
-    /// About how much memory its rows take.
-    pub(crate) fn size(&self) -> usize {
-        let columns: Vec<usize> = (0..self.columns.len()).filter(|number| self.columns[*number].is_some()).collect();
-        self.rows * MemoryTable::width_of(&columns, &self.types)
+    /// The columns that it has, by their numbers.
+    pub(crate) fn numbers(&self) -> Vec<usize> {
+        (0..self.columns.len()).filter(|number| self.columns[*number].is_some()).collect()
     }
 
-    /// Adds the rows of another one at the end, which has the same columns.
-    pub(crate) fn append(&mut self, more: &MemoryTable) {
-        self.rows += more.rows;
-        for (column, more) in self.columns.iter_mut().zip(&more.columns) {
-            match (column, more) {
-                (Some(column), Some(more)) => column.append(more),
-                (None, None) => {}
-                _ => unreachable!("both have the same columns"),
-            }
-        }
+    /// How much memory it takes, including the room for more rows. As in [`Self::width_of`], a row takes at least one byte.
+    pub(crate) fn bytes(&self) -> usize {
+        let of = |column: &MemoryColumn| column.values.capacity() + column.valid.as_ref().map_or(0, Vec::capacity);
+        self.columns.iter().flatten().map(of).sum::<usize>().max(self.rows)
+    }
+
+    /// Some of its rows. They are only there until others are added.
+    pub(crate) fn part(&self, rows: Range<usize>) -> LastRows {
+        let mut bits = vec![];
+        let columns = self.columns.iter().map(|column| {
+            let Some(MemoryColumn { values, valid, ty, .. }) = column else { return StoredValues::NONE };
+            let width = ty.stored().width();
+            let valid = valid.as_ref().map(|valid| some_bits(valid, rows.clone())).filter(|valid| has_nulls(valid, rows.len()));
+            let pointer = valid.as_ref().map_or(null(), |valid| valid.as_ptr());
+            bits.extend(valid);
+            StoredValues { values: ColumnBatch { values: values[rows.start * width..].as_ptr(), valid: pointer }, width }
+        });
+        LastRows { columns: columns.collect(), _valid: bits }
+    }
+
+    /// What a row has in each of the columns that are there.
+    pub(crate) fn row(&self, number: usize) -> impl Iterator<Item = Value> {
+        self.columns.iter().flatten().map(move |column| column.value(number))
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.rows
     }
 
     pub fn new(columns: Vec<(String, MemoryColumn)>) -> Self {
@@ -385,8 +496,12 @@ pub fn morsels(rows: usize) -> impl Iterator<Item = Range<usize>> {
 
 /// Passes on some rows of a table, given all of its columns by their number.
 pub fn run(stored: &[StoredValues], morsel: Range<usize>, columns: &TextKernels, sink: &mut impl Sink, stop: &Stop) -> Result<()> {
+    run_morsel(stored, morsel.start / MORSEL, morsel, columns, sink, stop)
+}
+
+/// The same for a morsel of any size, with its number. It has to start at a multiple of 64 rows.
+pub fn run_morsel(stored: &[StoredValues], number: usize, morsel: Range<usize>, columns: &TextKernels, sink: &mut impl Sink, stop: &Stop) -> Result<()> {
     let mut batch = MemoryBatch { stored, start: 0, rows: 0, functions: columns, results: columns.columns.iter().map(|_| Results::default()).collect() };
-    let number = morsel.start / MORSEL;
     sink.start_morsel(number);
     for start in morsel.clone().step_by(BATCH) {
         if stop.is_stopped() || !stop.needs(number) {

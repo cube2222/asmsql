@@ -25,10 +25,12 @@ pub enum Optimization {
     EarlyConditions,
     /// Small tables that filter larger ones, before these are grouped or compared.
     Narrowing,
+    /// All rounds of a recursion that run one after the other, without planning each of them.
+    RoundsAtOnce,
 }
 
 impl Optimization {
-    pub const ALL: [Optimization; 10] = [
+    pub const ALL: [Optimization; 11] = [
         Optimization::Merging,
         Optimization::SingleRows,
         Optimization::ReadingInPlace,
@@ -39,6 +41,7 @@ impl Optimization {
         Optimization::UnneededJoins,
         Optimization::EarlyConditions,
         Optimization::Narrowing,
+        Optimization::RoundsAtOnce,
     ];
 }
 
@@ -56,6 +59,7 @@ impl std::fmt::Display for Optimization {
             Optimization::UnneededJoins => "leaving out joins",
             Optimization::EarlyConditions => "moving conditions",
             Optimization::Narrowing => "filtering by a small table",
+            Optimization::RoundsAtOnce => "running all rounds at once",
         })
     }
 }

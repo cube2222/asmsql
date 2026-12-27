@@ -30,7 +30,7 @@ mod text;
 mod windows;
 pub mod zstd;
 
-pub use build::{EarlyStage, CopiedLink, Fetching, LastStage, MOST_WORDS_TO_MOVE, MarkingStage, RunningStage, SampledTable, SideColumn, SideScan, StoredOrder, StoredStage};
+pub use build::{EarlyStage, CopiedLink, Fetching, LastStage, MOST_WORDS_TO_MOVE, MarkingStage, RunningStage, SampledTable, Series, SideColumn, SideScan, StoredOrder, StoredStage};
 pub use calendar::{DAY, DateFunction, civil, days};
 pub use decode::{DECODE_SLACK, DecodeFn, Decoder, DeltaState, LARGEST_GROUP, MAX_CODE_WIDTH, MAX_DECIMAL_BYTES, TimeUnit};
 pub use decode_text::{TEXT_DECODE_SLACK, TextDecodeFn, TextDecoder, TextInput};

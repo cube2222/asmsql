@@ -83,7 +83,7 @@ impl Planner<'_> {
 
 impl Plan {
     /// Whether it only joins and filters tables, and calculates something for each row.
-    fn is_about_rows(&self) -> bool {
+    pub(super) fn is_about_rows(&self) -> bool {
         match self {
             Plan::Scan { .. } | Plan::Join { .. } => true,
             Plan::Filter { input, .. } | Plan::Project { input, .. } => input.is_about_rows(),

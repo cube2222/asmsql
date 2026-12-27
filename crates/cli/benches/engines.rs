@@ -491,6 +491,7 @@ fn queries() -> Vec<Query> {
     join_queries(&mut queries);
     subquery_queries(&mut queries);
     set_queries(&mut queries);
+    recursion_queries(&mut queries);
     window_queries(&mut queries);
     tpcds_queries(&mut queries);
     join_order_queries(&mut queries);
@@ -587,6 +588,49 @@ fn zstd_queries(queries: &mut Vec<Query>) {
     ] {
         queries.push(Query { name: format!("zstd, {name}"), sql: sql.into(), source: Source::Files(file.clone()) });
     }
+}
+
+/// Trees and graphs for recursions, with their rows in random order.
+const CONNECTED: [(&str, &str); 5] = [
+    // Small, because DuckDB reads all of it in each round.
+    ("chain", "SELECT i::INTEGER AS id, (i + 1)::INTEGER AS next FROM range(20000) t(i) ORDER BY hash(i)"),
+    // Everybody has ten children.
+    ("wide", "SELECT i::INTEGER AS id, CASE WHEN i > 0 THEN ((i - 1) // 10)::INTEGER END AS parent FROM range(5000000) t(i) ORDER BY hash(i)"),
+    // Everybody is the child of somebody before them, which makes about 45 levels.
+    ("tree", "SELECT i::INTEGER AS id, CASE WHEN i > 0 THEN (hash(i + 7) % i)::INTEGER END AS parent, 'part ' || i AS name FROM range(3000000) t(i) ORDER BY hash(i)"),
+    ("graph", "SELECT (hash(i, 1) % 100000)::INTEGER AS a, (hash(i, 2) % 100000)::INTEGER AS b FROM range(1000000) t(i)"),
+    ("rings", "SELECT i::INTEGER AS a, (i // 20 * 20 + (i + 1) % 20)::INTEGER AS b FROM range(2000000) t(i) ORDER BY hash(i)"),
+];
+
+/// Writes these tables to files, unless they exist.
+fn connected() -> PathBuf {
+    let folder = data().join("bench/recursion");
+    std::fs::create_dir_all(&folder).unwrap();
+    for (name, select) in CONNECTED {
+        let output = folder.join(format!("{name}.parquet"));
+        if !output.exists() {
+            duckdb(None, &format!("COPY ({select}) TO '{}' (FORMAT parquet, PARQUET_VERSION v2);\n", output.display()));
+        }
+    }
+    folder
+}
+
+/// `WITH RECURSIVE`, with few and many rounds, and few and many rows in each. There are fewer rounds than ours could do, because DuckDB takes long for each of them.
+fn recursion_queries(queries: &mut Vec<Query>) {
+    let mut add = |name: &str, sql: &str| queries.push(Query { name: format!("recursion, {name}"), sql: format!("WITH RECURSIVE {sql}"), source: Source::Folder(connected()) });
+    add("a series", "r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 100000) SELECT count(*), sum(n) FROM r");
+    add("many series", "r (id, n) AS (SELECT id, 0 FROM {chain} WHERE id < 10000 UNION ALL SELECT id, n + 1 FROM r WHERE n < 300) SELECT count(*), sum(n) FROM r");
+    add("a chain", "r (id) AS (SELECT 15000 UNION ALL SELECT c.next FROM r JOIN {chain} AS c ON c.id = r.id) SELECT count(*), max(id) FROM r");
+    let down = |start: &str| format!("r (id, level) AS ({start} UNION ALL SELECT p.id, level + 1 FROM r JOIN {{wide}} AS p ON p.parent = r.id) SELECT count(*), max(level) FROM r");
+    add("all descendants", &down("SELECT id, 0 FROM {wide} WHERE parent IS NULL"));
+    add("descendants of one", &down("SELECT 777, 0"));
+    add(
+        "paths",
+        "r (id, path) AS (SELECT id, name FROM {tree} WHERE id = 0 UNION ALL SELECT p.id, r.path || '/' || p.name FROM r JOIN {tree} AS p ON p.parent = r.id WHERE length(r.path) < 60) \
+         SELECT count(*), max(path) FROM r",
+    );
+    add("union, a graph", "r (id) AS (SELECT 5 UNION SELECT g.b FROM r JOIN {graph} AS g ON g.a = r.id) SELECT count(*), sum(id) FROM r");
+    add("union, rings", "r (start, id) AS (SELECT a, a FROM {rings} WHERE a % 200 = 0 UNION SELECT start, g.b FROM r JOIN {rings} AS g ON g.a = r.id) SELECT count(*), sum(id) FROM r");
 }
 
 /// `UNION`, `INTERSECT` and `EXCEPT`. Both sides are from the same file, which the other engines don't notice either.

@@ -4,10 +4,11 @@
 use crate::{
     Cancel, Engine, MemoryColumn, MemoryTable, Result, Rows, Table, Type,
     limit::{QueryMemory, Reservation},
+    recursion::Queue,
     union::UnionTable,
 };
-use compiler::{Constants, Expr, ExprKind, Facts, FirstOfEach, FrontEnd, Joins, OptimizerOptions, Origin, Outcome, Part, Pipelines, Plan, Planner, Schema, Side, Source, Statement, Stored, Then, Wanted};
-use std::{collections::HashMap, sync::Arc};
+use compiler::{Constants, Expr, ExprKind, Facts, FirstOfEach, FrontEnd, Joins, OptimizerOptions, Origin, Outcome, OutputColumn, Part, Pipelines, Plan, Planner, Schema, Side, Source, Statement, Stored, Then, Wanted};
+use std::{any::Any, collections::HashMap, sync::Arc};
 
 /// A statement while it runs.
 pub struct Execution<'a> {
@@ -36,34 +37,95 @@ impl<'a> Execution<'a> {
         let options = OptimizerOptions { takes_notes: self.engine.options.record, ..self.engine.options.optimizer.clone() };
         let sources = self.tables.iter().enumerate().map(|(number, table)| table.source(self.names.get(number).cloned().unwrap_or_default())).collect();
         let mut planner = Planner::new(front_end, sources, &options)?;
-        // A part that fails also stops everything else that has the same one.
-        let mut own_cancel = cancel.inner();
         loop {
             let part = planner.next()?.expect("nothing else is running");
-            planner.take_notes().into_iter().for_each(|note| cancel.note(|| note));
-            self.stored.retain(|part, _| planner.is_needed(*part));
-            let rows = match self.rows_of(&part, &own_cancel) {
-                Ok(rows) => rows,
-                Err(crate::Error::Compiler(error)) => {
-                    planner.failed(part.number, error)?;
-                    own_cancel = cancel.inner();
-                    continue;
+            if let Some(result) = self.run_part(part, &mut planner, cancel)? {
+                return Ok(result);
+            }
+        }
+    }
+
+    /// Returns the result of the statement if that's what this part makes.
+    pub fn run_part(&mut self, part: Part, planner: &mut Planner, cancel: &Cancel) -> Result<Option<(Rows, Vec<String>)>> {
+        planner.take_notes().into_iter().for_each(|note| cancel.note(|| note));
+        self.stored.retain(|part, _| planner.is_needed(*part));
+        // A part that fails also stops everything else that has the same one.
+        let own_cancel = cancel.inner();
+        if let Then::Repeat { .. } = part.then {
+            return self.repeat(&part, planner, &own_cancel);
+        }
+        let rows = match self.rows_of(&part, &own_cancel) {
+            Ok(rows) => rows,
+            Err(crate::Error::Compiler(error)) => return planner.failed(part.number, error).map(|()| None).map_err(Into::into),
+            Err(error) => return Err(error),
+        };
+        cancel.note(|| format!("part {} has {} rows", part.number, rows.len()));
+        let outcome = match part.then {
+            _ if part.enough.is_some_and(|enough| rows.len() < enough) => Outcome::TooFew,
+            Then::Return(names) => return Ok(Some((rows, names))),
+            Then::Constant(wanted, ty) => Outcome::Constant(value(&rows, wanted, ty)?),
+            Then::Store { unless: Some(many), .. } if rows.len() >= many => Outcome::TooMany,
+            Then::Store { types, columns, adds_to, .. } => Outcome::Stored(self.store(part.number, rows, &columns, &types, adds_to)?),
+            Then::Repeat { .. } => unreachable!("it runs in another way"),
+        };
+        planner.finished(part.number, outcome);
+        Ok(None)
+    }
+
+    /// Runs all rounds that are left of a recursion, see [`Queue`].
+    fn repeat(&mut self, part: &Part, planner: &mut Planner, cancel: &Cancel) -> Result<Option<(Rows, Vec<String>)>> {
+        let Then::Repeat { all, done, is_distinct, look_at } = part.then else { unreachable!("it's a recursion") };
+        let mut queue = Queue { execution: self, planner, cancel, part: part.number, all, done, is_distinct, look_at, has_started: false, is_unneeded: false, result: None };
+        let outcome = match queue.run_plan(&part.plan) {
+            Ok(is_possible) => {
+                if queue.result.is_some() {
+                    return Ok(queue.result);
                 }
-                Err(error) => return Err(error),
-            };
-            cancel.note(|| format!("part {} has {} rows", part.number, rows.len()));
-            let outcome = match part.then {
-                _ if part.enough.is_some_and(|enough| rows.len() < enough) => Outcome::TooFew,
-                Then::Return(names) => return Ok((rows, names)),
-                Then::Constant(wanted, ty) => Outcome::Constant(value(&rows, wanted, ty)?),
-                Then::Store { unless: Some(many), .. } if rows.len() >= many => Outcome::TooMany,
-                Then::Store { types, columns, adds_to, .. } => {
-                    let mut stored = self.store(part.number, rows, &columns, &types)?;
-                    stored.all = adds_to.map(|all| self.add(part.number, all)).transpose()?;
-                    Outcome::Stored(stored)
+                match queue.tell() {
+                    Some(_) if !is_possible => Outcome::NotAtOnce,
+                    Some(_) if !queue.is_unneeded => Outcome::Repeated,
+                    _ => Outcome::Unneeded,
                 }
-            };
-            planner.finished(part.number, outcome);
+            }
+            // Storing all of the other tables can need more memory than joining each round with them.
+            Err(crate::Error::QueryMemory(_)) if !queue.has_started => Outcome::NotAtOnce,
+            Err(crate::Error::Compiler(error)) => {
+                queue.tell();
+                return planner.failed(part.number, error).map(|()| None).map_err(Into::into);
+            }
+            Err(error) => return Err(error),
+        };
+        planner.finished(part.number, outcome);
+        Ok(None)
+    }
+
+    pub fn engine(&self) -> &'a Engine {
+        self.engine
+    }
+
+    pub fn memory(&self) -> &'a QueryMemory {
+        self.memory
+    }
+
+    /// The result of a part, if something still needs it.
+    pub fn result(&self, part: usize) -> Option<&MemoryTable> {
+        self.stored.get(&part).map(|(table, _)| if let Table::Memory(table) = &**table { table } else { unreachable!("results are in memory") })
+    }
+
+    /// Adds rows at the end of a result. See [`MemoryTable::add_rows`].
+    pub fn add_rows(&mut self, to: usize, pieces: &[&[i64]], width: usize, places: &[OutputColumn]) -> Result<()> {
+        let threads = self.engine.options.threads;
+        let Some((all, reservation)) = self.stored.get_mut(&to) else { return Ok(()) };
+        let Some(Table::Memory(all)) = Arc::get_mut(all) else { unreachable!("results are in memory, and nothing reads them right now") };
+        all.add_rows(pieces, width, places, threads);
+        reservation.grow_to(all.bytes())
+    }
+
+    /// Keeps the strings of rows that were added to a result.
+    pub fn keep_texts(&mut self, of: usize, texts: Arc<dyn Any + Send + Sync>) {
+        if let Some((all, _)) = self.stored.get_mut(&of) {
+            let Some(Table::Memory(all)) = Arc::get_mut(all) else { unreachable!("results are in memory, and nothing reads them right now") };
+            all.keep(texts);
         }
     }
 
@@ -97,18 +159,22 @@ impl<'a> Execution<'a> {
         Ok(rows.with_constants(plan.constant_texts()))
     }
 
-    fn joined_rows(&self, plan: &Plan, cancel: &Cancel) -> Result<Rows> {
-        let (engine, memory) = (self.engine, self.memory);
-        let mut plan = plan.clone();
-        let (mut tables, mut names) = (vec![], vec![]);
-        for (origin, facts) in plan.tables_mut() {
-            names.push(self.name(origin));
+    /// The tables of a join, and what they are called. Sets what's known about several ones that are read as a single one.
+    pub fn tables_of(&self, plan: &mut Plan) -> (Vec<Arc<Table>>, Vec<String>) {
+        let table = |(origin, facts): (&mut Origin, &mut Facts)| {
             let table = self.table(origin, facts);
             if let Table::Union(union) = &*table {
                 *facts = union.facts();
             }
-            tables.push(table);
-        }
+            (table, self.name(origin))
+        };
+        plan.tables_mut().into_iter().map(table).unzip()
+    }
+
+    fn joined_rows(&self, plan: &Plan, cancel: &Cancel) -> Result<Rows> {
+        let (engine, memory) = (self.engine, self.memory);
+        let mut plan = plan.clone();
+        let (tables, names) = self.tables_of(&mut plan);
         let joins = |filters_early: bool| Joins::new(&plan, engine.options.groups.hash_mask, filters_early).map(|joins| joins.expect("it has a join"));
         let first = joins(engine.options.joins.filters_early)?;
         if !first.filters_early || first.tables.iter().all(|table| table.then.is_empty()) {
@@ -127,6 +193,7 @@ impl<'a> Execution<'a> {
             Origin::Table(number) => self.names.get(*number).cloned().unwrap_or_default(),
             Origin::Stored(part) => format!("part {part}"),
             Origin::Union { sides, .. } => sides.iter().map(|side| self.name(&side.origin)).collect::<Vec<_>>().join(" ∪ "),
+            Origin::LastRound(_) => "the last round".into(),
             _ => "constants".into(),
         }
     }
@@ -140,27 +207,30 @@ impl<'a> Execution<'a> {
                 let sides: Vec<(Arc<Table>, Side)> = sides.iter().map(|side| (self.table(&side.origin, &side.facts), side.clone())).collect();
                 Arc::new(UnionTable::new(sides, facts).into())
             }
-            Origin::Query(_) | Origin::Joined | Origin::Recursion(_) | Origin::LastRound(_) => unreachable!("a part only reads what's there"),
+            // Its rows come from somewhere else, so it only has columns.
+            Origin::LastRound(_) => Arc::new(MemoryTable::without_rows(&[], &facts.columns.iter().map(|column| column.ty).collect::<Vec<_>>()).into()),
+            Origin::Query(_) | Origin::Joined | Origin::Recursion(_) => unreachable!("a part only reads what's there"),
         }
     }
 
-    /// Stores a result as a table. It has some of the columns with these types.
-    fn store(&mut self, part: usize, rows: Rows, columns: &[usize], types: &[Type]) -> Result<Stored> {
+    /// Stores a result as a table. It has some of the columns with these types. With `adds_to`, its rows are also added to another one.
+    fn store(&mut self, part: usize, rows: Rows, columns: &[usize], types: &[Type], adds_to: Option<usize>) -> Result<Stored> {
         let reservation = self.memory.reserve(rows.len() * MemoryTable::width_of(columns, types))?;
-        let table = MemoryTable::of_result(rows, columns, types, self.engine.options.threads);
-        let stored = Stored { facts: table.facts(), row: table.only_row(), all: None };
+        if let Some(all) = adds_to {
+            self.add_rows(all, &rows.pieces().collect::<Vec<_>>(), rows.width(), rows.columns())?;
+        }
+        // With `LIMIT 0`, a query doesn't even run, so it has no columns.
+        let mut table = MemoryTable::without_rows(if rows.columns().is_empty() { &[] } else { columns }, types);
+        table.add_rows(&rows.pieces().collect::<Vec<_>>(), rows.width(), rows.columns(), self.engine.options.threads);
+        let texts = rows.into_texts();
+        table.keep(texts.clone());
+        let all = adds_to.and_then(|all| {
+            self.keep_texts(all, texts);
+            Some(self.result(all)?.facts())
+        });
+        let stored = Stored { facts: table.facts(), row: table.only_row(), all };
         self.stored.insert(part, (Arc::new(table.into()), reservation));
         Ok(stored)
-    }
-
-    /// Adds the rows of a result at the end of another one, which has the same columns. Returns what's known about all of them.
-    fn add(&mut self, part: usize, to: usize) -> Result<Facts> {
-        let more = self.stored[&part].0.clone();
-        let (all, reservation) = self.stored.get_mut(&to).expect("it's still needed");
-        let (Some(Table::Memory(all)), Table::Memory(more)) = (Arc::get_mut(all), &*more) else { unreachable!("results are in memory, and nothing reads them right now") };
-        reservation.add(more.size())?;
-        all.append(more);
-        Ok(all.facts())
     }
 }
 

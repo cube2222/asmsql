@@ -14,6 +14,10 @@
 //! Query 1 never runs itself. Nothing but types is known about the last round there, so all that rules do with it is true for every round. Whatever it
 //! needs that doesn't depend on the last round only runs once. The copy for a round knows all about the rows of the last one, and rules can change it again.
 //!
+//! Most recursions don't need that. If each new row comes from a single one of the last round, query 1 can run for all rounds at once, see [`Then::Repeat`]. It
+//! stays the same then, and only the rows of the last round change. But all other tables have to be stored for that. If they are large, the first rounds are still
+//! planned one by one, in case there are only a few.
+//!
 //! With `UNION`, a round only has the rows that aren't there yet:
 //!
 //! ```text
@@ -23,9 +27,15 @@
 //! Queries that have enough with a few rows are tried with those that are there whenever there are twice as many. So `LIMIT` also ends a recursion that would
 //! go on forever.
 
-use super::{Finished, For, Part, Planner, Running, State, Then, needs::NeedsOfTable};
-use crate::{Aggregate, Compared, Comparison, Error, Expr, Facts, JoinKind, JoinTree, Origin, Plan, Rounds, Query, Recursion, Side, Stored, SubqueryId, Type};
-use std::{collections::{BTreeSet, HashMap}, ops::Range};
+use super::{Finished, For, Optimization, Part, Planner, Running, State, Then, needs::{NeedsOfTable, Rows}};
+use crate::{Aggregate, Compared, Comparison, Error, Expr, ExprKind, Facts, JoinInput, JoinKind, JoinTree, Origin, Plan, Rounds, Query, Recursion, Side, Stored, SubqueryId, Type};
+use std::{collections::{BTreeSet, HashMap}, ops::Range, time::{Duration, Instant}};
+
+/// About how long it takes to store a row of a table and to put it into a hash table, with several threads.
+const STORING_ROW: Duration = Duration::from_nanos(3);
+
+/// Tables that take less than this are always stored, because planning a round takes about as long.
+const STORING_FEW: Duration = Duration::from_micros(500);
 
 /// A query that may not need all rounds of the recursions that it reads.
 pub(super) struct Early {
@@ -91,7 +101,7 @@ impl Planner<'_> {
     /// Makes the query for the next round, if everything else is there. Returns whether there's a new one.
     pub(super) fn start_round(&mut self, number: usize) -> bool {
         let Some(Recursion { id, next, is_distinct, rounds: Rounds::SoFar { all, last, next: None } }) = self.recursion(number) else { return false };
-        if !self.queries_for_all_rounds(next).is_empty() {
+        if self.run_at_once(number) || !self.queries_for_all_rounds(next).is_empty() {
             return false;
         }
         // There can be millions of rounds, so those of the last one have to go.
@@ -127,20 +137,103 @@ impl Planner<'_> {
             round = self.add(Query::new(Plan::without_known(round, (Origin::Stored(all), known.clone())), names));
         }
         self.set_rounds(number, Rounds::SoFar { all, last, next: Some(round) });
+        self.states[number].round_started = Some(Instant::now());
         true
     }
 
     // ---- Running it ----
 
+    /// If each row of a round only comes from a single one of the last round, because nothing looks at that as a whole: where this table is among those of the
+    /// second part.
+    fn only_last_round(&self, next: usize) -> Option<usize> {
+        let plan = &self.program.queries[next].plan;
+        let tables = plan.tables();
+        let reads: Vec<usize> = (0..tables.len()).filter(|table| tables[*table].0.parts().iter().any(|part| matches!(part, Origin::LastRound(_)))).collect();
+        let [only] = reads[..] else { return None };
+        (matches!(tables[only].0, Origin::LastRound(_)) && self.queries_of_round(next) == [next] && plan.is_about_rows()).then_some(only)
+    }
+
+    /// Whether the rounds can run without planning each of them. Then the rows of the last one are the only part of the plan that changes.
+    fn run_at_once(&self, number: usize) -> bool {
+        let Some(Recursion { next, .. }) = self.recursion(number) else { return false };
+        let is_on = !self.options.without.contains(&Optimization::RoundsAtOnce) && !self.states[number].has_single_rounds;
+        let is_simple = self.only_last_round(next).is_some();
+        // If something needs several recursions that may never end, these take turns.
+        let is_alone = || self.order().into_iter().filter_map(|query| self.early(query)).all(|early| early.recursions.len() == 1 || !early.recursions.contains(&number));
+        is_on && is_simple && !self.is_too_early(number) && is_alone()
+    }
+
+    /// Whether storing the other tables for all rounds probably takes longer than the rounds so far did. Nobody knows how many are left. So this way, it never takes much
+    /// more than twice as long as the better choice.
+    fn is_too_early(&self, number: usize) -> bool {
+        let Some(Recursion { next, rounds: Rounds::SoFar { last, .. }, .. }) = self.recursion(number) else { return false };
+        let (rounds, time) = self.states[number].rounds;
+        if let Some(first) = self.options.first_rounds {
+            return rounds < first;
+        }
+        let others = self.program.queries[next].plan.tables().into_iter().filter(|(origin, _)| !matches!(origin, Origin::LastRound(_)));
+        let rows: usize = others.map(|(origin, facts)| self.rows_of(origin, facts)).sum();
+        let storing = STORING_ROW.saturating_mul(rows.try_into().unwrap_or(u32::MAX));
+        // A round with many rows takes about as long either way.
+        let has_few = self.results[&last].stored.facts.most_rows < rows / 4;
+        has_few && storing > STORING_FEW && time < storing
+    }
+
+    /// With how many rows of a recursion something may have enough of them. `None` if everything needs all of them.
+    fn first_look(&self, number: usize) -> Option<usize> {
+        let early = self.order().into_iter().filter_map(|query| Some((query, self.early(query)?)));
+        early.filter(|(_, early)| early.recursions.contains(&number)).map(|(query, early)| early.least.max(2 * self.states[query].tried).max(1)).min()
+    }
+
+    /// Tells what's known about the rows of a recursion while it [runs](Then::Repeat). After that, there can be other parts that only need some of them.
+    pub fn grew(&mut self, part: usize, all: Facts) {
+        let Some(For::Rounds(number)) = self.running.get(&part).map(|running| &running.of) else { unreachable!("it's a recursion") };
+        let Some(Recursion { is_distinct, rounds: Rounds::SoFar { all: result, .. }, .. }) = self.recursion(*number) else { unreachable!("its first part is done") };
+        if let Some(finished) = self.results.get_mut(&result)
+            && all.most_rows > finished.stored.facts.most_rows
+        {
+            finished.stored = Stored { facts: all, row: None, all: None };
+            if !is_distinct {
+                finished.unique.clear();
+            }
+        }
+    }
+
+    /// Whether something still needs a recursion that runs right now. Once there's going to be a new program, only the parts before that count.
+    pub fn is_wanted(&self, part: usize) -> bool {
+        let Some(For::Rounds(number)) = self.running.get(&part).map(|running| &running.of) else { return false };
+        fn reads(planner: &Planner, query: usize, number: usize) -> bool {
+            query == number || planner.program.queries[query].plan.queries().into_iter().any(|inner| reads(planner, inner, number))
+        }
+        let first = self.program.first.iter().map(|first| first.query).filter(|query| self.is_complete(*query));
+        first.chain((!self.is_outdated).then_some(self.program.root)).any(|query| reads(self, query, *number))
+    }
+
+    /// All of its rows are there.
+    pub(super) fn finish_recursion(&mut self, number: usize) {
+        let Some(Recursion { rounds: Rounds::SoFar { all, .. }, .. }) = self.recursion(number) else { unreachable!("its first part is done") };
+        self.finish_query(number, all);
+    }
+
     /// The next part of a recursion that can run.
     pub(super) fn find_round(&self, number: usize, can_fail: Option<SubqueryId>) -> Option<(Part, Running)> {
-        let Recursion { next, rounds, .. } = self.recursion(number).expect("it's a recursion");
+        let Recursion { next, is_distinct, rounds, .. } = self.recursion(number).expect("it's a recursion");
+        if self.is_waiting(number) {
+            return None;
+        }
         let find = |query: usize| self.find(query, For::Query(query), self.store(query), can_fail);
         match rounds {
             Rounds::First(first) => find(first),
             _ if self.failure.is_some() => None,
-            Rounds::SoFar { next: None, .. } => {
+            Rounds::SoFar { all, last, next: None } => {
                 let mut queries = self.queries_for_all_rounds(next);
+                if queries.is_empty() {
+                    let rows = |part: usize| self.results[&part].stored.facts.most_rows;
+                    let mut plan = self.program.queries[next].plan.clone();
+                    plan.last_round_comes_last();
+                    let part = Part { number: self.parts, plan, first_of_each: None, is_repeated: false, enough: None, then: Then::Repeat { all, done: rows(all) - rows(last), is_distinct, look_at: self.first_look(number) } };
+                    return Some((part, Running { of: For::Rounds(number), columns: vec![], can_fail, rows: 0 }));
+                }
                 queries.sort_by_key(|query| self.likely_rows(*query));
                 queries.into_iter().find_map(find)
             }
@@ -156,6 +249,11 @@ impl Planner<'_> {
     pub(super) fn finish_round(&mut self, query: usize, part: usize, all: Option<Facts>) {
         let is_it = |rounds: Rounds| matches!(rounds, Rounds::First(first) if first == query) || matches!(rounds, Rounds::SoFar { next: Some(round), .. } if round == query);
         let Some((number, Recursion { is_distinct, rounds, .. })) = (0..self.program.queries.len()).find_map(|number| Some((number, self.recursion(number).filter(|recursion| is_it(recursion.rounds))?))) else { return };
+        if let Some(started) = self.states[number].round_started.take() {
+            let (rounds, time) = &mut self.states[number].rounds;
+            *rounds += 1;
+            *time += started.elapsed();
+        }
         let is_last = self.results[&part].stored.facts.most_rows == 0;
         let first = match rounds {
             Rounds::First(_) => part,
@@ -170,6 +268,10 @@ impl Planner<'_> {
                 first
             }
         };
+        if let Rounds::First(_) = rounds {
+            // Whatever is true for the first rows is true for all of them, see `conditions_of_first`.
+            self.states[number].passed = self.states[query].passed.clone();
+        }
         self.set_rounds(number, Rounds::SoFar { all: first, last: part, next: None });
         if is_last {
             self.finish_query(number, first);
@@ -201,10 +303,27 @@ impl Planner<'_> {
             // The others have to fit to these.
             Rounds::SoFar { all, .. } => self.results[&all].columns.iter().copied().collect(),
         };
-        // What rows there are is up to the readers, because one that they don't need can lead to others that they do. And how often a row comes only doesn't
-        // matter before those that are known are left out.
-        let needs = |query: usize| (query, columns.clone(), vec![], !recursion.is_distinct || query != recursion.next);
+        // How often a row comes only doesn't matter before those that are known are left out.
+        let needs = |query: usize| {
+            let conditions = if recursion.rounds == Rounds::First(query) { self.conditions_of_first(number, recursion.next) } else { vec![] };
+            (query, columns.clone(), conditions, !recursion.is_distinct || query != recursion.next)
+        };
         Origin::Recursion(recursion).queries().into_iter().map(needs).collect()
+    }
+
+    /// What has to be true for the first rows of a recursion. In general, that's nothing, because a row that nobody needs can lead to others that somebody does. But if
+    /// each round passes on a column as it is, all rows that come from the same first one have the same value there:
+    ///
+    /// ```text
+    /// SELECT id FROM r WHERE start = 5    with r (start, id) AS (SELECT id, id FROM parts UNION ALL SELECT start, p.id FROM r JOIN parts AS p ON p.parent = r.id)
+    /// ```
+    fn conditions_of_first(&self, number: usize, next: usize) -> Vec<Expr> {
+        let is_on = !self.options.without.contains(&Optimization::EarlyConditions);
+        let (Some(table), Some(needed)) = (self.only_last_round(next).filter(|_| is_on), self.states[number].needs.rows.condition(&Rows::all())) else { return vec![] };
+        let Query { plan, outputs, .. } = &self.program.queries[next];
+        let first = plan.columns_of_tables()[table].start;
+        let is_same = |column: &usize| outputs.binary_search(column).is_ok_and(|position| self.program.queries[next].columns()[position].kind == ExprKind::Column(first + column));
+        needed.conjuncts().into_iter().filter(|condition| condition.column_numbers().iter().all(is_same)).cloned().collect()
     }
 
     /// The columns that every round has to have so that these ones are there in the end.
@@ -356,6 +475,17 @@ impl Origin {
 }
 
 impl Plan {
+    /// Makes sure that a join looks up the rows of the last round in all other tables, and not the other way around.
+    fn last_round_comes_last(&mut self) {
+        if let Plan::Join { inputs, .. } = self.source_mut() {
+            for input in inputs {
+                if let JoinInput::Table { origin: Origin::LastRound(_), keeps_order, .. } = input {
+                    *keeps_order = true;
+                }
+            }
+        }
+    }
+
     /// The different rows of a query that a table doesn't have yet. Both have the same columns.
     fn without_known(query: usize, (known, facts): (Origin, Facts)) -> Plan {
         let types: Vec<Type> = facts.columns.iter().map(|column| column.ty).collect();
@@ -403,5 +533,38 @@ impl JoinTree {
             JoinTree::Other { kind: JoinKind::Full, .. } => !grows(self),
             JoinTree::Other { left, right, .. } => left.only_adds(is_growing) && !grows(right),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Origin, Plan, Recursion, Rounds, optimizer::tests::{program, shape}};
+
+    /// What becomes of the first part of the only recursion in a statement.
+    fn first(sql: &str) -> String {
+        let program = program(&format!("WITH RECURSIVE {sql}"));
+        let first = program.queries.iter().find_map(|query| match query.plan.source() {
+            Plan::Scan { origin: Origin::Recursion(Recursion { rounds: Rounds::First(first), .. }), .. } => Some(*first),
+            _ => None,
+        });
+        shape(&program, first.unwrap())
+    }
+
+    #[test]
+    fn conditions_about_what_stays_the_same_are_checked_first() {
+        let r = |select: &str| first(&format!("r (start, id) AS (SELECT k, k FROM a UNION ALL SELECT start, b.x FROM r JOIN b ON b.k = r.id) {select}"));
+        assert_eq!(r("SELECT id FROM r WHERE start = 5"), "Scan Filter Project");
+        assert_eq!(r("SELECT id FROM r WHERE start = 5 AND id > 3"), "Scan Filter Project");
+        assert_eq!(r("SELECT id FROM r WHERE start = 5 UNION ALL SELECT id FROM r WHERE start = 7"), "Scan Filter Project");
+        // These rows can lead to others that are needed.
+        assert_eq!(r("SELECT id FROM r WHERE id = 5"), "Scan Project");
+        assert_eq!(r("SELECT id FROM r WHERE start = 5 OR id = 3"), "Scan Project");
+        assert_eq!(r("SELECT id FROM r WHERE start = 5 UNION ALL SELECT start FROM r"), "Scan Project");
+        // The name twice, and a round that isn't only about single rows.
+        let first_of = |step: &str| first(&format!("r (start, id) AS (SELECT k, k FROM a UNION ALL {step}) SELECT id FROM r WHERE start = 5"));
+        assert_eq!(first_of("SELECT start, id + 1 FROM r WHERE id < 10"), "Scan Filter Project");
+        assert_eq!(first_of("SELECT p.start, q.id FROM r AS p JOIN r AS q ON p.id = q.start"), "Scan Project");
+        assert_eq!(first_of("(SELECT start, id + 1 FROM r ORDER BY id LIMIT 5)"), "Scan Project");
+        assert_eq!(first_of("SELECT start + 1, id FROM r WHERE start < 5"), "Scan Project");
     }
 }

@@ -44,7 +44,7 @@ pub struct ColumnBatch {
 #[derive(Debug)]
 pub struct GroupState {
     /// A hash table: the start and end of its slots, which are zero if they're empty. The number of
-    /// slots is a power of two. There must be more empty ones than the input has rows.
+    /// slots is a power of two. There must be more empty ones than the input has rows. After [`Input::Queue`], the first row that wasn't read.
     pub slots: *mut u8,
     pub slots_end: *mut u8,
     /// A group goes to slot `hash >> shift & mask`, or the next one that's free.
@@ -68,7 +68,7 @@ pub struct GroupState {
     /// How many rows passed the filter. If there is none, how many were good enough to be sorted.
     pub passed: u64,
     /// Where the next row of the result goes, or the next one to sort. There must be room for the whole
-    /// input.
+    /// input. For [`Input::Queue`], also after an error.
     pub output: *mut i64,
     /// The largest row that's still good enough to be sorted. Has as many words as there are for keys. If some of these
     /// are text, their strings come after that, with two words each, and all of it is the smallest row that isn't good

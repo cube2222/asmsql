@@ -16,6 +16,7 @@ use crate::{
     first::FirstRows,
     kernels::compile,
     limit::{QueryMemory, Reservation},
+    recursion::MakesRows,
     result::{Piece, Rows},
     schedule::{Cancel, Stop},
     sink::{BATCH, NO_STATE, Sink},
@@ -388,6 +389,18 @@ impl<'a> Writer<'a> {
         (self.chunks, self.texts)
     }
 
+    /// See [`MakesRows`].
+    fn forget(&mut self) {
+        // The last one is the largest.
+        self.chunks.drain(..self.chunks.len().saturating_sub(1));
+        if let Some(chunk) = self.chunks.last_mut() {
+            chunk.numbers.clear();
+            chunk.starts.truncate(1);
+        }
+        self.pieces.clear();
+        self.in_piece = 0;
+    }
+
     /// The next rows are from somewhere else.
     fn end_morsel(&mut self) {
         if let Some(first) = &self.shared.first {
@@ -547,6 +560,21 @@ impl Sink for Worker<'_> {
 
     fn end_morsel(&mut self) {
         self.writer.end_morsel();
+    }
+}
+
+impl MakesRows for Worker<'_> {
+    fn pieces(&self) -> Vec<(usize, &[i64])> {
+        let Writer { pieces, chunks, .. } = &self.writer;
+        pieces.iter().map(|(morsel, piece)| (*morsel, &chunks[piece.part].numbers[piece.numbers.clone()])).collect()
+    }
+
+    fn forget(&mut self) {
+        self.writer.forget();
+    }
+
+    fn take_texts(&mut self) -> Vec<Vec<u8>> {
+        std::mem::replace(&mut self.writer.texts, Texts::new(self.writer.shared.memory)).into_chunks()
     }
 }
 

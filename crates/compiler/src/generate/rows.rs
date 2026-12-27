@@ -274,7 +274,9 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
         _ => f.get(rows),
     };
     let left = f.variable(left);
-    f.branch_zero(left, done);
+    if body.input != Input::Queue {
+        f.branch_zero(left, done);
+    }
 
     let (mut numbers, mut numbered) = (None, None);
     let position = match body.input {
@@ -287,7 +289,7 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
             let row = if filtered { f.uninitialized() } else { index };
             Position::Batch { row, index, hashes }
         }
-        Input::Groups | Input::Rows => {
+        Input::Groups | Input::Rows | Input::Queue => {
             let first = f.get(input);
             Position::Group(f.variable(first))
         }
@@ -353,7 +355,24 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
         }
     }
 
-    let Generator { f, position, .. } = &mut g;
+    let Generator { f, position, output, .. } = &mut g;
+    if body.input == Input::Queue {
+        // A row was added. If this one fails later on, those before it have to be known.
+        let output = output.expect("it makes rows");
+        f.str_p(output, state, offset_of!(GroupState, output));
+        let fewer = f.sub_x_imm(left, 1);
+        f.set(left, fewer);
+        f.place(next);
+        let Position::Group(row) = *position else { unreachable!("it reads rows") };
+        advance(f, row, layout.size);
+        f.branch_zero(left, done);
+        let unread = f.distance(output, row);
+        f.branch_not_zero(unread, start);
+        f.place(done);
+        // Where to go on.
+        f.str_p(row, state, offset_of!(GroupState, slots));
+        return;
+    }
     f.place(next);
     let fewer = f.sub_x_imm(left, 1);
     f.set(left, fewer);

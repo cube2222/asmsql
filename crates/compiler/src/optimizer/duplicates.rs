@@ -28,7 +28,10 @@ impl Planner<'_> {
     /// Joins that only look for the first match, because nobody needs the others.
     pub(super) fn find_first_matches(&mut self, number: usize) -> bool {
         self.change_tree(number, |planner, join| {
-            let is_known = planner.program.queries[number].plan.counts_rows().is_some();
+            let plan = &planner.program.queries[number].plan;
+            // The last round of a recursion has to come last, so that its rows can be looked up in tables that stay.
+            let has_last_round = plan.tables().iter().any(|(origin, _)| matches!(origin, Origin::LastRound(_)));
+            let is_known = plan.counts_rows().is_some() || has_last_round;
             if planner.has_duplicates(number) { None } else { join.tree.first_matches(join, &join.used, !is_known) }
         })
     }

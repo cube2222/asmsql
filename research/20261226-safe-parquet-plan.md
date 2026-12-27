@@ -93,7 +93,7 @@ An agent read all of this, the code only in the relevant parts, and some of the 
 
 **In `runtime`, everything that a file says is checked with one of two small functions** (`broken.rs`). If a check fails, reading stops, and the query gets an error with the file and the column. A panic that nobody thought of ends in such an error as well.
 
-**What it was tested with:** 67 files that show a known place, 8,000 random broken ones, and the 65 broken files that DuckDB's source contains. All of them give a result or a clear error now.
+**What it was tested with:** 84 files that show a known place, 8,000 random broken ones, and the 65 broken files that DuckDB's source contains. All of them give a result or a clear error now.
 
 | What it costs, over 42 queries with all encodings | On average | The most |
 |---|---|---|
@@ -101,7 +101,7 @@ An agent read all of this, the code only in the relevant parts, and some of the 
 | Plus Snappy and zstd | 0.8 to 0.9% | zstd on sorted numbers, 4 to 5% |
 | Plus Rust's checks for overflow in release builds | about 1.4% | one zstd column, 6% |
 
-Measured by the agent that built it, on one thread of a Graviton5, 12 processes for each version in turns. The last line comes from 25 of the queries. In our own benchmark, 96 queries over files got 1.5% slower on average: ClickBench 1.1%, zstd 3.9%, short queries that mostly read footers 5%, and columns that are almost entirely null 8%, one of them 16%.
+Measured by the agent that built it, on one thread of a Graviton5, 12 processes for each version in turns. The last line comes from 25 of the queries. In our own benchmark, 96 queries over files got 1.5% slower on average: ClickBench 1.1%, zstd 3.9%, and short queries that mostly read footers 5%. Columns that are almost entirely null were up to 16% slower at first, and are as fast as before since the levels of nulls have a loop of their own for each kind of run.
 
 **Both open tradeoffs are decided:**
 
@@ -109,6 +109,12 @@ Measured by the agent that built it, on one thread of a Graviton5, 12 processes 
 - **Distances in zstd are compared in the kernel.** That's exact as well, and takes 0.8% of a query over zstd.
 
 **Zeros instead of a check** are in front of Snappy's output (64 KB), and of zstd's Huffman streams (90 KB, only if they are close to the start of their column). So each thread needs a bit more memory for each column.
+
+**Kernels may read up to 128 bytes past the end of a page,** on purpose. What's there is always 0, so nothing from another file can end up in a result.
+
+**Text that functions make counts towards the memory limit** of a query, such as in `repeat('ab', n)`. That has nothing to do with files, but came up here: it could end the whole process before.
+
+**Not everything that looks broken is:** some writers leave out the end of the last group of differences in a page. A check for that would have rejected valid files, so there isn't one.
 
 **Memory of our own isn't enough to be safe.** Buffers are reused, so what's left in them can be from another file. It's cleared wherever a broken file could reach it.
 

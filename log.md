@@ -2,6 +2,13 @@
 
 What happened since 2026-12-25, also while Kuba was away. Newest first, and all times are in UTC. Entries without a date are from 2026-12-25. The [action plan](current_status.md#right-now-the-action-plan) says what comes next.
 
+## 2026-12-27, 12:51: a memory limit for texts from functions
+
+- **`repeat('ab', n)` with huge numbers ended the whole process before.** Now, all text that functions make counts towards the memory limit of a query, also in recursions, and it ends with a clear error.
+- **Columns with nulls are as fast as before** the checks for bad files. They had been up to 16% slower.
+- **The tests with broken files got stricter:** 40 of 44 mistakes on purpose are noticed by them, and there are 84 known places now.
+- **All 595 tests pass,** and it's pushed.
+
 ## 2026-12-27, 12:00: fast recursion
 
 - **Most recursions run as a queue now,** without planning any rounds: if each new row only needs a single one of the last round, it doesn't matter where a round ends. A round with one row and a lookup takes about 0.35 µs, and about 5 in DuckDB.

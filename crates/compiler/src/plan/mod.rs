@@ -21,7 +21,7 @@ pub use numbers::{Arithmetic, Bounds, Comparison, Condition, Exact, KeyCondition
 pub use types::{ColumnType, Type, conversion_can_fail, converted, float_order, from_float_order, power_of_ten};
 pub use windows::{Excluded, Frame, FrameEnd, FrameLimit, FrameUnits, WindowFunction, WindowPlace, WindowValue};
 
-use crate::{ConstantText, Origin};
+use crate::Origin;
 use std::collections::BTreeSet;
 
 /// A chain of operators, from the table to the result: scan, filter, aggregate, filter, window, filter, sort, limit,
@@ -164,12 +164,6 @@ impl Plan {
             Plan::Sort { keys, .. } => keys.iter().map(|key| &key.expr).collect(),
             Plan::Project { columns, .. } => columns.iter().collect(),
         }
-    }
-
-    /// The strings in the query, which can all be a part of its result: if one is in several places, generated code may take it from any of them.
-    pub fn constant_texts(&self) -> Vec<ConstantText> {
-        let texts = self.exprs().into_iter().flat_map(|expr| expr.find(|part| matches!(part.kind, ExprKind::Text(_))));
-        texts.filter_map(|text| if let ExprKind::Text(text) = &text.kind { Some(text.clone()) } else { None }).collect()
     }
 }
 

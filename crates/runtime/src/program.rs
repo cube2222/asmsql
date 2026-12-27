@@ -147,7 +147,7 @@ impl<'a> Execution<'a> {
     /// Runs a plan that only reads tables and stored results.
     pub fn rows(&self, plan: &Plan, cancel: &Cancel) -> Result<Rows> {
         let (engine, memory, hash_mask) = (self.engine, self.memory, self.engine.options.groups.hash_mask);
-        let rows = match plan.source() {
+        Ok(match plan.source() {
             Plan::Scan { origin: Origin::Union { sides, .. }, .. } => {
                 let tables: Vec<Arc<Table>> = sides.iter().map(|side| self.table(&side.origin, &side.facts)).collect();
                 engine.run_tables(&tables, &Pipelines::over_sides(plan, sides, hash_mask)?, memory, cancel)?
@@ -166,9 +166,7 @@ impl<'a> Execution<'a> {
                 }
             }
             _ => self.joined_rows(plan, cancel)?,
-        };
-        // Constants are copied like all other values of their columns.
-        Ok(rows.with_constants(plan.constant_texts()))
+        })
     }
 
     /// The tables of a join, and what they are called. Sets what's known about several ones that are read as a single one.

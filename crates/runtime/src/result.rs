@@ -30,7 +30,7 @@ pub struct Rows {
     pieces: Vec<Piece>,
     /// The strings that don't fit into a row.
     _texts: Vec<Vec<u8>>,
-    /// The same for those that are part of the query.
+    /// The same for those that are part of the code.
     _constants: Vec<ConstantText>,
 }
 

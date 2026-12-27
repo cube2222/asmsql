@@ -24,10 +24,39 @@ Since 2026-12-26, all of it is in `crates/compiler/src/optimizer/`. How it works
 | Tables with a single row become constants | `single.rs` |
 | A small table filters a subquery, or a side of `INTERSECT` | `narrow.rs` |
 | `min`, `max` and `count` from footers | `extremes.rs` |
+| The tables around a subquery run first, if they could filter it | `outer_first.rs` |
+| Text from several tables is filtered before their rows are combined with all rows of others | `pairs.rs` |
 | Outer joins become inner ones, conditions for single tables, and the order of joins | `joins/` |
 | Skipping parts of files, and bounds of values | `build/filter.rs`, outside of the optimizer |
 
 **Each rule that only makes things faster can be switched off,** and random queries have to return the same without it.
+
+### What runs first
+
+- **A part that can filter others comes first.** Otherwise, it's the one that probably has the fewest rows, because others may not have to run at all if there are none. How many rows a filter leaves is only a guess here, a tenth.
+- **A filtered table is tried before a subquery that it could filter,** and stops if it has too many rows. The limit is a third of the subquery's groups, or an eighth if it has fewer than 2,000. With 10 million rows, filtering was worth it for up to 7% of 500 groups, 20% of 1,000, and 33% of 2,000 to 16,000. With wide keys, it's closer to 25%.
+- **Several joined tables around a subquery run first** if that takes at most a twentieth of the time that the subquery is expected to take. If it was in vain, it isn't tried again.
+- **Only proven facts decide about results,** and never estimates.
+
+### Grouping before a join
+
+`SELECT p.name, sum(l.quantity) FROM lineitem AS l JOIN part AS p ... GROUP BY p.name` can group `lineitem` by the part first. Then only these groups have to be looked up.
+
+- **Each thread changes between both ways,** and measures them. It goes on with the faster one, and tries the other for 8 of its batches now and then. That may take a twentieth of the time.
+- **It's only tried** if the query is expected to take at least 80 ms of CPU time, and the table has 400,000 rows or more. For shorter ones, trying costs more than it gains.
+- **It's not possible if a value can fail,** because a row without a match must not cause an error, and not if a key is text.
+- **How good the choice is:** over 24 kinds of keys, at most 8% slower than never grouping first, and up to 14% faster. For TPC-DS's Q22, it's half the time.
+
+### Looking at decisions
+
+- **`sqlasm --record`** prints everything that was decided while a query ran, with its time.
+- **`--without <optimization>`** leaves one out, and `--groups-first always` or `never` forces that choice.
+
+### Tried: larger samples
+
+With samples of 4 and 16 times the size, 786 queries with joins took 1.4 and 4.8% longer in total, and also the 31 queries over 300 ms didn't get faster. In the data of TPC-H and TPC-DS, a single join order changed in 580 queries. So the samples stay as they are. That may be different for queries that take many seconds, over much larger data. (An agent measured this on 2026-12-27)
+
+Source for all numbers here: measurements by the agent that built it, on a Graviton5 with 4 cores
 
 ## Unused fields are never read
 

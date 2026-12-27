@@ -15,7 +15,7 @@ This is for whoever continues this session, also after a compaction. Kuba leaves
 5. **The [slower queries](research/20261225-benchmark-results.md#what-became-of-them):** done, and the agent is finished. The 14 queries take 25% less time together. What's left is mostly for the optimizer. The workspace `joins` is free, but its commits `54e91c44` and `6e4ed402` have to stay.
 6. **A careful benchmark on a quiet machine:** done on 2026-12-26. We're [faster in 698 of 714 queries](research/20261225-benchmark-results.md), and slower in 12. On 859 random queries of SQLStorm, we're [3.1 times as fast](research/20261225-benchmark-results.md#on-queries-that-weve-never-seen) as DuckDB, and none of the results is wrong. The [join order](research/20261224-joins-plan.md#is-it-overfitted-to-the-join-order-benchmark) isn't overfitted.
 7. **[`string_agg` and small functions](research/20261225-string-agg-plan.md):** done, and the agent is finished. The workspace `json-type` is free.
-8. **[The optimizer](research/20261225-optimizer-plan.md),** running since 10:44 on 2026-12-26, by one agent (workspace `order`), from step 1 on. Steps 1 to 5 are on `main` since 03:13 on 2026-12-27. [On random queries of SQLStorm](research/20261225-benchmark-results.md#with-all-of-the-optimizers-rules), only 2% are slower than in DuckDB. The agent checks its tests with mistakes on purpose, and measures whether larger samples pay off for step 6. Then come its last report, and the last full benchmark. Kuba agreed to the plan. **It runs alone,** without any other agent that changes code, because it changes code everywhere. (Kuba) Its first step includes items 4 to 6 of the [review](research/20261225-codebase-review.md#as-a-part-of-the-optimizers-first-step). The parked commit `54e91c44` and `local/experiments/optimizer/variants.py` are its starting point for step 2. The main session merges after each step, and runs all benchmarks after steps 3 and 5. Meanwhile, it only looks into queries, such as TPC-DS's Q14, Q22 and Q57, without changing code.
+8. **[The optimizer](research/20261225-optimizer-plan.md):** done since 05:10 on 2026-12-27, and the agent is finished. [How it works](research/20261223-query-optimizer.md#what-exists), and [what it brings](research/20261225-benchmark-results.md#with-all-of-the-optimizers-rules). A last full benchmark and SQLStorm are running since then, with `target/careful/final.sh` in the workspace `json`. The workspace `order` is free.
 9. **[`WITH RECURSIVE`](research/20261225-recursive-plan.md), [lists](research/20261225-lists-plan.md) with `array_agg`, and a [Parquet reader that's safe](research/20261226-safe-parquet-plan.md) with files that nobody trusts,** after the optimizer and all three at the same time. Kuba agreed to all three plans. The third one was his idea (2026-12-26): a bad file may give wrong results or crash the query, but must [never make us read or write memory that isn't ours](clarifications.md#parquet), or run foreign code. It should cost as little speed as possible. Kuba agreed to the [detailed plan](research/20261226-safe-parquet-plan.md), and would accept up to 10% less speed.
 10. **[Two experiments with stored results](research/20261226-stored-results.md#plan-two-experiments),** after that: passing them on without storing them, and possibly kernels that work directly on rows. (Kuba, 2026-12-26)
 
@@ -47,6 +47,7 @@ This is for whoever continues this session, also after a compaction. Kuba leaves
 - **Conditions between tables don't overflow as early as others:** `ON a.x * 2 > b.y` calculates with 64 bits, while `WHERE x * 2 > y` over a single table is an error if it doesn't fit into 32.
 - **On queries that we've never seen, we're faster than DuckDB in [95 of 100](research/20261225-benchmark-results.md#on-queries-that-weve-never-seen),** and 3.1 times as fast on average. That's from 859 random queries of SQLStorm, on a quiet machine. On the evening before, it had looked much worse.
 - **An as-of join,** for "the latest one before", is only a loose idea so far. (Claude)
+- **Ideas for more speed,** from the optimizer's agent, and not agreed: an as-of join, [grouping by about 30,000 keys](research/20261223-grouping-results.md#open-about-30000-groups), which is slower than it should be, starting with groups before a join if statistics already show that it's worth it, and comparing the sides of `INTERSECT` and `EXCEPT` without storing them.
 - **Where we're slower than DuckDB or DataFusion,** in [12 of 714 queries](research/20261225-benchmark-results.md#where-were-slower), and why, as far as we know. 9 of them are from TPC-DS. The largest gap is its Q95, with 59 against 25 ms.
 - **Should the `compiler` crate be split?** A change in `joins/` costs 44 s of CPU time for `compiler` alone, which is [slightly more](research/20261225-codebase-review.md#splitting-the-compiler-crate) than the 40 s where we wanted to ask again. It would come after the optimizer in any case. (Claude would wait, because incremental builds gain much more.)
 - **On the laptop,** the benchmarks need `scripts/duckdb.sh` once.
@@ -257,7 +258,7 @@ Both can be built at the same time (Kuba, 2026-12-23), after a small base with b
 
 ### 14. Optimizer
 
-**[Planned](research/20261225-optimizer-plan.md).** Kuba agreed on 2026-12-25. Queries are planned again while they run, from exact numbers and measured time.
+**[Done](research/20261223-query-optimizer.md#what-exists)** on 2026-12-27. Queries are planned again while they run, from exact numbers and measured time.
 
 ### 15. `WITH RECURSIVE`, lists, and Parquet files that nobody trusts
 
@@ -343,7 +344,8 @@ crates/compiler/            SQL → functions for the backend
   src/optimizer/rules.rs        the list of all rules, and which ones can be switched off
   src/optimizer/needs.rs        what's needed of the result of a query, by everything that reads it
   src/optimizer/source.rs       what tables can do, such as whether they can be read twice
-  src/optimizer/                the rules: merging queries (`merge.rs`) and joining their tables directly (`inline.rs`), unused columns, conditions that move down, duplicates that don't matter, tables without rows (`empty.rs`) or with a single one (`single.rs`), sides of a `UNION ALL` that are read in place (`sides.rs`), filtering a subquery by a table around it (`narrow.rs`), and queries for the smallest and largest values (`extremes.rs`)
+  src/optimizer/record.rs       the record of all decisions, for `sqlasm --record`
+  src/optimizer/                the rules: merging queries (`merge.rs`) and joining their tables directly (`inline.rs`), unused columns, conditions that move down, duplicates that don't matter, tables without rows (`empty.rs`) or with a single one (`single.rs`), sides of a `UNION ALL` that are read in place (`sides.rs`), filtering a subquery by a table around it (`narrow.rs`) or by several joined ones, and which part runs first (`outer_first.rs`), filtering text of several tables before all pairs are made (`pairs.rs`), and queries for the smallest and largest values (`extremes.rs`)
   src/optimizer/joins/          queries over several tables: making their tree simpler (`tree.rs`), splitting it (`split.rs`, `separate.rs`), finding keys (`equal.rs`) and what else follows from conditions (`implied.rs`), which stages are possible (`progress.rs`), which table is read when (`rule.rs`), and everything else that's decided between two stages (`next.rs`), aggregates over ranges without all pairs (`running.rs`), and grouping by the rows of a table instead of its columns (`by_row.rs`)
   src/build/mod.rs            plan → pipelines
   src/build/filter.rs           what follows from a filter: what can be skipped, and bounds of the rows that pass
@@ -354,6 +356,7 @@ crates/compiler/            SQL → functions for the backend
   src/build/windows.rs          window functions over sorted rows, as calculations with the numbers of rows
   src/build/sides.rs            pipelines over several tables, for `UNION ALL`. `one_side.rs` is how to read one of them, if a join reads all of them as a single table
   src/build/made.rs             columns that are made from several others, such as text that's put together
+  src/build/early.rs            pipelines that group rows before they are looked up in other tables
   src/build/output.rs           the last pipelines, which make the rows of the result, from the table or from complete groups
   src/build/order.rs            how rows are packed into numbers for sorting
   src/build/joins.rs, keys.rs   the pipelines for each stage of a join, and for its keys. `across.rs` is for conditions about several tables, and `links.rs` for joins that aren't inner ones
@@ -406,8 +409,8 @@ crates/runtime/             everything around generated code: files, threads, me
   src/order.rs                chooses the order of filters while a query runs
   src/sink.rs                 what a scan passes its batches to: one of the next three. Also runs the code of pipelines
   src/totals.rs               queries with aggregates, but without groups
-  src/groups.rs               queries with groups: tables, partitions, merging, and choosing between strategies. In `groups/`, `early.rs` merges them if memory gets scarce, and `running.rs` adds each one to the next. `group_table.rs` turns groups into a table, for functions of text
-  src/joins/                  runs joins: storing rows (`store.rs`), tables (`table.rs`) and how threads build them together (`building.rs`, `places.rs`), the kinds of tables (`index.rs`, `hash_tables.rs`, and `parts.rs` for keys where one part is enough) and the Bloom filter (`filter.rs`), looking up (`lookup.rs`), checking other conditions for each match (`check.rs`), marks (`marks.rs`), copying matches (`copies.rs`, `joined.rs`), checking conditions about several tables (`across.rs`), grouping by rows (`by_row.rs`), and samples (`estimates.rs`)
+  src/groups.rs               queries with groups: tables, partitions, merging, and choosing between strategies. In `groups/`, `before.rs` has groups that are made before a join, `early.rs` merges them if memory gets scarce, and `running.rs` adds each one to the next. `group_table.rs` turns groups into a table, for functions of text
+  src/joins/                  runs joins: storing rows (`store.rs`), tables (`table.rs`) and how threads build them together (`building.rs`, `places.rs`), the kinds of tables (`index.rs`, `hash_tables.rs`, and `parts.rs` for keys where one part is enough) and the Bloom filter (`filter.rs`), looking up (`lookup.rs`), checking other conditions for each match (`check.rs`), marks (`marks.rs`), copying matches (`copies.rs`, `joined.rs`), checking conditions about several tables (`across.rs`), grouping by rows (`by_row.rs`), choosing between grouping before or after the last lookups by measuring both (`ways.rs`), and samples (`estimates.rs`)
   src/rows.rs                 queries about rows, and how all kinds of queries collect their result: `LIMIT`, and keeping the best rows
   src/first.rs                when a query has the first rows that it needs, for `LIMIT` without an order
   src/bound.rs                what the best rows so far say about all others, for `ORDER BY` with `LIMIT`
@@ -426,6 +429,7 @@ crates/runtime/             everything around generated code: files, threads, me
   tests/queries/joins.rs      random joins in any order, and TPC-H and the Join Order Benchmark. `join_order.rs` and `orders.rs` test the choice of the order
   tests/queries/subqueries.rs   random subqueries within others, and fixed ones. `tpcds.rs` has TPC-DS, and what's missing for the rest of it
   tests/queries/needed_rows.rs   what the optimizer changes, also with each of its rules switched off
+  tests/queries/record.rs     what the optimizer decides
   tests/queries/once.rs       a storage like a remote database could be: slow, and everything can only be read once
   tests/queries/grouping_sets.rs   random `ROLLUP`s and the like, with all strategies
   tests/queries/windows.rs    window functions
@@ -820,7 +824,9 @@ While several agents work at once (Kuba, 2026-12-23):
 
 - **15 to 20 mistakes for a piece of work,** where a wrong result would come silently. None that only make something slower. If the tests miss more than two of them, do more in the same area.
 - **First find out which tests reach a place.** The code can note down that it got there, in a single run of all tests. If no test does, that's a gap right away. For all others, only the tests that reach them have to run, shortest first, until one fails.
-- Copy files without their old timestamps, or cargo keeps using code from the previous change.
+- Copy files without their old timestamps, or cargo keeps using code from the previous change. `rsync -rlpc` does that. It happened twice, and nearly led to wrong numbers.
+
+**Profiles:** `perf` isn't allowed on the remote machine. A small program that samples itself with a timer works without special rights: `local/experiments/optimizer/profile.rs`, with `tree.py` next to it. It isn't checked in.
 
 **Test data.** Evenly spaced numbers, such as `i * 7919 % 1000`, have only two distinct differences, so delta packing and Snappy shrink them to almost nothing. DuckDB's `hash(i)` gives numbers that don't compress.
 

@@ -164,3 +164,7 @@ The scripts for these comparisons weren't kept.
 - How much would it help to store rows that go straight to the partitions without counts and with narrower values? The prototype did that, with 12 bytes per row instead of 16.
 - Would it pay off to group by dictionary codes or, for small ranges of keys, without hashing? Both are [loose ideas](20261223-operators-architecture.md#aggregation).
 - How well does this work with keys that are much larger, such as strings? It works since 2026-12-24, but other than for [ClickBench](20261224-strings-to-csv-results.md#clickbench-and-tpc-h), there are only [rough measurements](20261224-strings-and-floats-plan.md#3-grouping-by-strings).
+
+## Open: about 30,000 groups
+
+An agent noticed on 2026-12-26 that 10 million rows take 15 ms with 16,000 groups, 27 with about 30,000, and 21 with 62,500, on a Graviton5 with 4 cores. So there's something in between that doesn't work well. Nobody has looked for the reason yet. It could be the size of the table that each thread starts with, or when it changes to another strategy. (Claude's guess)

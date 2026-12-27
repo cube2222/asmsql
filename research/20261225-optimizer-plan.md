@@ -2,7 +2,7 @@
 
 Kuba asked for this plan on 2026-12-25, and to go beyond what others do instead of only following them.
 
-**Status:** Kuba agreed to the second version on 2026-12-25. Steps 0 to 5 are done since 2026-12-27. What exists is in the [optimizer note](20261223-query-optimizer.md#what-exists), and what it brings in the [results](20261225-benchmark-results.md#after-the-first-half-of-the-optimizer). So far, there's only an [experiment](#what-its-worth) that isn't merged. The design is from Claude, unless it says something else.
+**Status:** Kuba agreed to the second version on 2026-12-25. It's done since 2026-12-27. Step 6 needed nothing more: a part of it came with step 4, and [larger samples](20261223-query-optimizer.md#tried-larger-samples) don't pay off. What exists is in the [optimizer note](20261223-query-optimizer.md#what-exists), and what it brings in the [results](20261225-benchmark-results.md#after-the-first-half-of-the-optimizer). So far, there's only an [experiment](#what-its-worth) that isn't merged. The design is from Claude, unless it says something else.
 
 ## In short
 
@@ -325,7 +325,7 @@ So all of them are something for a night, now and then, mostly to check results.
 
 - **On the closed part of SQLStorm, slower than DuckDB in at most 5%** of the queries, and never by more than 1.5x, except for very short ones. The first half of this is reached already on 2026-12-26, before the optimizer: 5% of 747 are slower, but 3% by more than 1.5x.
 - **All 16 pairs of the experiment** take at most 1.2 times as long as written by hand. 15 do since 2026-12-27, and most of them are within 3%. TPC-DS's Q22 takes 1.32 times as long, 21 instead of 16 ms, because both ways of grouping are measured first. DuckDB takes 29.
-- **Trying things never costs more than 5%,** also with data that's made to mislead it.
+- **Trying things never costs more than 5%,** also with data that's made to mislead it. That's not quite reached: over 24 kinds of keys, grouping before a join cost up to 8%, and more than 4% in two of them. (2026-12-27)
 - **Planning is worth its time.** Kuba thinks that even 1 to 2 ms would mostly be fine, and that we shouldn't leave out something useful just to be faster than that. (2026-12-26) It's an analytical tool, so it hardly matters if a query of 1 ms takes 2, as long as longer ones get noticeably faster. (Kuba, 2026-12-26) Before, the goal was at most 0.3 ms at the start for half of TPC-DS's queries.
 - **Nothing returns other results.**
 

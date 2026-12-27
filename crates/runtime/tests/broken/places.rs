@@ -51,9 +51,10 @@ pub const PLACES: &[(&str, Expected, fn() -> Place)] = &[
         of(vec![Chunk { codec: SNAPPY, optional: true, ..chunk(INT64, vec![page]) }], 100)
     }),
     ("shared lengths of more than 4 GB", Safe, || {
-        let shared = vec![0, 1 << 30, 1 << 30, 1 << 30, 1 << 30, 100];
-        let lengths = vec![100, 1 << 30, 1 << 30, 1 << 30, 1 << 30, 2000];
-        of(vec![chunk(BYTE_ARRAY, vec![data_page(6, DELTA_BYTE_ARRAY, [delta(&shared), delta(&lengths), vec![b'a'; 200]].concat())])], 6)
+        // Each of them is fine, but the sum doesn't fit in 32 bits.
+        let len = (1 << 32) / 2047 + 1;
+        let (shared, lengths) = ([vec![0], vec![len; 2047]].concat(), [vec![len], vec![0; 2047]].concat());
+        of(vec![chunk(BYTE_ARRAY, vec![data_page(2048, DELTA_BYTE_ARRAY, [delta(&shared), delta(&lengths), vec![b'a'; len as usize]].concat())])], 2048)
     }),
     ("four zstd streams for one literal", Safe, || {
         let (text, page) = coded_literals(100_000);
@@ -128,6 +129,9 @@ pub const PLACES: &[(&str, Expected, fn() -> Place)] = &[
         let pages = vec![data_page(3000, DELTA_BYTE_ARRAY, [delta(&vec![100_000; 3000]), delta(&vec![0; 3000])].concat())];
         of(vec![chunk(BYTE_ARRAY, pages)], 3000)
     }),
+    // All texts together have enough for these.
+    ("a few shared bytes before the first text", Safe, || shared_by_one_of(0)),
+    ("a few shared bytes after a short text", Safe, || shared_by_one_of(199)),
     ("snappy offset before the page", Safe, || {
         let elements = [literals(&[1; 48]), copy(60_000, 64).repeat(100)].concat();
         of(vec![Chunk { codec: SNAPPY, ..chunk(INT64, vec![data_page(800, PLAIN, snappy(6448, elements)).claiming(6448)]) }], 800)
@@ -376,6 +380,14 @@ fn booleans(page: Page) -> Place {
 fn after_split(chunk_with_width: Chunk, rows: i64) -> Place {
     let split = chunk(INT64, vec![data_page(rows, BYTE_STREAM_SPLIT, vec![0; rows as usize * 8])]);
     Place { queries: strings(&["SELECT a FROM t", "SELECT b FROM t", "SELECT sum(b) FROM t"]), ..of(vec![split, chunk_with_width], rows) }
+}
+
+/// 200 texts with 10 bytes, where one of them claims to share 1500 more with the one before it.
+fn shared_by_one_of(which: usize) -> Place {
+    let mut shared = vec![0; 200];
+    shared[which] = 1500;
+    let page = data_page(200, DELTA_BYTE_ARRAY, [delta(&shared), delta(&[10; 200]), vec![b'a'; 2000]].concat());
+    of(vec![chunk(BYTE_ARRAY, vec![page])], 200)
 }
 
 /// A text with this many bytes and its length, in zstd without any matches, so that all of it has Huffman codes.

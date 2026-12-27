@@ -211,9 +211,11 @@ impl<'a> Strings<'a> {
                 // The bytes that are left out can add up to more than there is in a page.
                 let (left_out, rest) = (sum(shared), sum(lengths));
                 require(rest <= bytes.in_one_piece(), TOO_LONG);
+                let before_len = before.len() - TEXT_DECODE_SLACK;
+                // The kernel checks each string, but only once there's memory for all of them. None can be longer than everything before it.
+                require(left_out <= to.len() * (before_len + rest), "a string shares more than there is");
                 require(left_out <= MOST_IN_BATCH, "the strings of a page need too much memory");
                 let (next, buffer) = (bytes.start(), buffers.memory.take(left_out + rest));
-                let before_len = before.len() - TEXT_DECODE_SLACK;
                 let input = TextInput { next, lengths: lengths.as_ptr(), shared: shared.as_ptr(), before: before.as_ptr(), before_len, buffer, ..NO_INPUT };
                 let end = run(TextDecoder::Shared, input, to);
                 bytes.skip(end.addr() - next.addr());

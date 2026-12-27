@@ -84,7 +84,7 @@ pub fn parse(text: &[u8], ty: Type) -> Option<i64> {
         }
         // The text itself is the value.
         Type::Json => return json::is_valid(text).then_some(0),
-        Type::Text => unreachable!("it's text already"),
+        Type::Text | Type::List(_) => unreachable!("it's text already, or a list"),
     };
     value.filter(|value| ty.limits().contains(*value as i128))
 }
@@ -129,7 +129,7 @@ pub fn kernel(ty: Type) -> Function {
         Type::Date | Type::Timestamp | Type::TimestampNs => dates_and_times(ty),
         Type::Boolean => booleans(),
         Type::Json => json::check_kernel(),
-        Type::Text => unreachable!("it's text already"),
+        Type::Text | Type::List(_) => unreachable!("it's text already, or a list"),
     }
 }
 

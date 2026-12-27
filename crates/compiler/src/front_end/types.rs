@@ -1,7 +1,7 @@
 //! The types of results, and conversions between types. Mostly as in DuckDB, except that we don't have integers
 //! with less than 32 or more than 64 bits.
 
-use super::{dates::Interval, json, unsupported};
+use super::{dates::Interval, json, lists, unsupported};
 use crate::{
     Arithmetic, Bounds, Column, Comparison, Error, Expr, ExprKind, FloatFunction, JsonFunction, Pad, Pattern, Result, RowFunction, Substring, TextFunction, TextList, Type,
     calendar::{DAY, DateFunction, HOUR, MINUTE, SECOND}, converted as closest, float_order, floats::MOST_DIGITS,
@@ -17,7 +17,7 @@ fn digits(ty: Type) -> Option<(u8, u8)> {
         Type::Int32 => Some((10, 0)),
         Type::Int64 => Some((19, 0)),
         Type::Decimal { digits, scale } => Some((digits, scale)),
-        Type::Boolean | Type::Date | Type::Timestamp | Type::TimestampNs | Type::Float32 | Type::Float64 | Type::Text | Type::Json => None,
+        Type::Boolean | Type::Date | Type::Timestamp | Type::TimestampNs | Type::Float32 | Type::Float64 | Type::Text | Type::Json | Type::List(_) => None,
     }
 }
 
@@ -283,6 +283,10 @@ pub fn cast(value: Expr, ty: Type) -> Result<Expr> {
         // The largest power of 10 that fits in 64 bits.
         (Decimal { scale: from, .. }, Int32 | Int64 | Decimal { .. }) if from - scale(ty) <= 18 => Ok(converted(without_digits(value, from - scale(ty)), ty)),
         (from, to) if is_day(from) && is_day(to) => Ok(moment(value, to)),
+        (List(_), List(to)) => lists::cast(value, *to, false),
+        (List(_), Text) => lists::as_text(value),
+        (Json, List(to)) => lists::of_json(value, *to, false),
+        (List(_), _) | (_, List(_)) => unsupported(format!("casting {} to {ty}", value.ty)),
         (Json, Text) => Ok(value.as_text(ty)),
         (Json, to) if can_parse(to) => Ok(Expr::json(json_cast(to), value)),
         (Text, Json) if let ExprKind::Text(text) = &value.kind => match parse_text(text.bytes(), ty) {
@@ -301,6 +305,8 @@ pub fn try_cast(value: Expr, ty: Type) -> Result<Expr> {
         (from, to) if from == to => Ok(value),
         (Type::Text, to) if can_parse(to) => Ok(Expr::parsed_or_null(value, to)),
         (Type::Json, to) if can_parse(to) && to != Type::Text => Ok(Expr::json_or_null(json_cast(to), value)),
+        (Type::Json, Type::List(to)) => lists::of_json(value, *to, true),
+        (Type::List(_), Type::List(to)) => lists::cast(value, *to, true),
         (from, to) => {
             let is_fallible = value.is_fallible();
             let cast = cast(value, to)?;
@@ -315,13 +321,13 @@ fn json_cast(ty: Type) -> JsonFunction {
 
 /// Powers of 10 above that don't fit in 64 bits.
 fn can_parse(ty: Type) -> bool {
-    scale(ty) <= 18
+    scale(ty) <= 18 && !matches!(ty, Type::List(_))
 }
 
 /// `||`: the text of all of them, one right after the other. Null if one of them is.
 pub fn concat(parts: Vec<Expr>) -> Result<Expr> {
     // The largest power of 10 that fits in 64 bits.
-    match parts.iter().find(|part| scale(part.ty) > 18) {
+    match parts.iter().find(|part| scale(part.ty) > 18 || matches!(part.ty, Type::List(_))) {
         Some(part) => unsupported(format!("{} as text", part.ty)),
         None => Ok(Expr::concat(parts)),
     }
@@ -335,6 +341,7 @@ fn needed_where(expr: Expr, condition: &Expr) -> Expr {
     }
     match expr.kind {
         ExprKind::Concat(_) | ExprKind::OfRow { .. } => expr.map_parts(|part| null_unless(part.clone(), condition)),
+        ExprKind::EachValue { .. } => null_unless(expr, condition),
         _ => expr.map_parts(|part| needed_where(part.clone(), condition)),
     }
 }
@@ -343,6 +350,11 @@ fn needed_where(expr: Expr, condition: &Expr) -> Expr {
 fn null_unless(part: Expr, condition: &Expr) -> Expr {
     match part.is_fallible() {
         false => part,
+        // Without a list, there's nothing to calculate.
+        true if let ExprKind::EachValue { list, value } = &part.kind && value.is_fallible() => {
+            let list = Expr::case(condition.clone(), null_unless((**list).clone(), condition), Expr::null(list.ty));
+            Expr::each_value(list, (**value).clone())
+        }
         true if part.has_made() => part.map_parts(|part| null_unless(part.clone(), condition)),
         true => {
             let null = Expr::null(part.ty);
@@ -650,6 +662,7 @@ pub fn compare(op: Comparison, left: Expr, right: Expr) -> Result<Expr> {
         (Type::Json, Type::Json) => {}
         (Type::Json, _) => return json::compare(op, left, right),
         (_, Type::Json) => return json::compare(op.swapped(), right, left),
+        (Type::List(_), Type::List(_)) => return lists::compare(op, left, right),
         _ => {}
     }
     if let Some(ty) = common_float(left.ty, right.ty) {
@@ -996,7 +1009,7 @@ pub fn power(base: Expr, exponent: Expr) -> Result<Expr> {
 // ---- Types that fit together ----
 
 /// The type of a value that can come from several places with these types. As in DuckDB.
-fn common(left: Type, right: Type) -> Result<Type> {
+pub fn common(left: Type, right: Type) -> Result<Type> {
     if left == right {
         return Ok(left);
     }
@@ -1008,6 +1021,7 @@ fn common(left: Type, right: Type) -> Result<Type> {
         (Type::Int32, Type::Int64) | (Type::Int64, Type::Int32) => Ok(Type::Int64),
         // Any text can stay what it is, but not all of it is JSON.
         (Type::Text, Type::Json) | (Type::Json, Type::Text) => Ok(Type::Text),
+        (Type::List(left), Type::List(right)) => common(*left, *right).map(Type::list),
         _ => {
             let (Some(l), Some(r)) = (digits(left), digits(right)) else { return unsupported(format!("choosing between {left} and {right}")) };
             let scale = l.1.max(r.1);
@@ -1018,16 +1032,18 @@ fn common(left: Type, right: Type) -> Result<Type> {
 
 /// Gives values of different rows the same type, where text can be next to anything.
 pub fn same_type_in_rows(values: Vec<Expr>) -> Result<Vec<Expr>> {
-    let mut types = values.iter().filter(|value| !is_null(value)).map(|value| value.ty);
-    let ty = types.next().unwrap_or(values[0].ty);
+    let mut types = values.iter().filter(|value| !is_null(value) && !lists::fits_any(value)).map(|value| value.ty);
+    let ty = types.next().or_else(|| values.iter().find(|value| !is_null(value)).map(|value| value.ty)).unwrap_or(values[0].ty);
     let ty = types.try_fold(ty, |a, b| if a == Type::Text || b == Type::Text { Ok(Type::Text) } else { common(a, b) })?;
     values.into_iter().map(|value| cast(value, ty)).collect()
 }
 
 /// Gives all of these the same type. The ones that are missing become null.
 pub fn alternatives(values: Vec<Option<Expr>>) -> Result<Vec<Expr>> {
-    let mut types = values.iter().flatten().filter(|value| !is_null(value)).map(|value| value.ty);
-    let first = types.next().or_else(|| values.iter().flatten().map(|value| value.ty).next()).unwrap_or(Type::Int32);
+    // A list without any values can have any type as well.
+    let mut types = values.iter().flatten().filter(|value| !is_null(value) && !lists::fits_any(value)).map(|value| value.ty);
+    let is_there = |value: &&Expr| !is_null(value);
+    let first = types.next().or_else(|| values.iter().flatten().find(is_there).or(values.iter().flatten().next()).map(|value| value.ty)).unwrap_or(Type::Int32);
     let ty = types.try_fold(first, common)?;
     values.into_iter().map(|value| value.map_or(Ok(Expr::null(ty)), |value| cast(value, ty))).collect()
 }

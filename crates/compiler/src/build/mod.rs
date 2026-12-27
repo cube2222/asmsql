@@ -17,6 +17,7 @@ mod sides;
 mod states;
 mod steps;
 mod totals;
+mod unnest;
 mod windows;
 
 use crate::{Aggregate, Bounds, Column, ColumnType, Comparison, Condition, Error, Expr, ExprKind, Facts, FirstOfKeys, Input, JoinedColumn, JsonFunction, JsonRecord, KeyCondition, KeySet, Kind, Layout, Lookup, Loop, OverTable, Pipeline, PipelineColumn, Pipelines, Plan, Result, Scan, SortKey, Step, TextCondition, TextFunction, Value, json_values::MOST_TOGETHER};
@@ -26,6 +27,7 @@ pub use links::{CopiedLink, StoredOrder};
 pub use one_side::{SideColumn, SideScan};
 pub use output::MOST_WORDS_TO_MOVE;
 pub use series::Series;
+pub use unnest::{UnnestColumn, UnnestScan};
 use groups::EarlyStates;
 use sides::OfQuery;
 use std::collections::{BTreeMap, BTreeSet};
@@ -330,7 +332,7 @@ impl Table<'_> {
 
     /// Whether making a column can fail, which happens before any pipeline that needs it.
     fn can_fail(&self) -> bool {
-        self.columns.iter().filter_map(|column| column.made.as_ref()).any(|made| made.pipeline.can_fail())
+        self.columns.iter().filter_map(|column| column.made.as_ref()).any(|made| made.can_fail())
     }
 
     /// Whether loops have to skip rows that don't pass the filter.

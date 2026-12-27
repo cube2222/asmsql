@@ -6,10 +6,12 @@ mod find;
 mod groups;
 pub mod json;
 mod like;
+pub mod list;
 mod new;
 mod order;
 mod pad;
 mod parse;
+mod quote;
 mod regex;
 mod reverse;
 mod row;
@@ -22,13 +24,14 @@ use backend::{B16, BitRange, Builder, Cond, D2, Function, Mask, P, Val, Var, X};
 pub use case::Case;
 pub use json::{JsonFunction, JsonRecord};
 pub use find::Replace;
+pub use list::ListFunction;
 pub use groups::{TextGroupState, TextGroups, TextGroupsFn, text_of};
 pub use like::Pattern;
 pub use order::{CompareFn, End, TextList, TextRange, compare_columns, compare_with};
 pub use pad::{LONGEST_REPEATED, MOST_PADDED, Pad};
 pub use parse::{description as cannot_convert, error as unreadable, error_at, error_bytes, no_result, parse as parse_text};
 pub use regex::{Regex, WorkSize};
-pub use row::{RowFn, RowFunction};
+pub use row::{Nulls, RowFn, RowFunction};
 pub use substring::Substring;
 pub use trim::Trim;
 use find::{Needle, PartNumber};
@@ -152,6 +155,8 @@ pub enum TextFunction {
     /// Only the first letters of words are in uppercase.
     Capitalize,
     Replace(Replace),
+    /// With quotes where a printed list needs them, see [`quote`].
+    Quote,
     /// The last character comes first.
     Reverse,
     Pad(Pad),
@@ -168,6 +173,8 @@ pub enum TextFunction {
     JsonRecord(JsonRecord),
     /// The one with this number.
     JsonEntry(usize),
+    /// The string is a list.
+    List(ListFunction),
 }
 
 /// Takes strings, how many there are, and where to write the results. It must be possible to read [`TEXT_SLACK`] bytes after the
@@ -220,6 +227,7 @@ const SIGN: u64 = 1 << 63;
 impl TextFunction {
     pub fn ty(&self) -> Type {
         match self {
+            TextFunction::List(function) => function.ty(),
             TextFunction::Equals(_) | TextFunction::Within(_) | TextFunction::In(_) | TextFunction::Like(_) => Type::Boolean,
             TextFunction::Hash => Type::Int32,
             TextFunction::Length | TextFunction::Characters | TextFunction::Prefix(_) | TextFunction::Position(_) => Type::Int64,
@@ -235,14 +243,17 @@ impl TextFunction {
 
     /// Whether it writes new strings, one at a time.
     fn makes_text(&self) -> bool {
-        matches!(self, TextFunction::Case(_) | TextFunction::Capitalize | TextFunction::Replace(_) | TextFunction::Reverse | TextFunction::Pad(_) | TextFunction::Repeat(_))
+        if let TextFunction::List(function) = self {
+            return function.makes_text();
+        }
+        matches!(self, TextFunction::Case(_) | TextFunction::Capitalize | TextFunction::Replace(_) | TextFunction::Quote | TextFunction::Reverse | TextFunction::Pad(_) | TextFunction::Repeat(_))
     }
 
     /// How the results are stored.
     pub fn stored(&self) -> ColumnType {
         match self.ty() {
             _ if let TextFunction::Parse { .. } | TextFunction::Json(_) = self => ColumnType::Text,
-            Type::Text | Type::Json => ColumnType::Text,
+            ty if ty.is_text() => ColumnType::Text,
             _ if self.bounds().is_narrow() => ColumnType::Int32,
             _ => ColumnType::Int64,
         }
@@ -255,6 +266,7 @@ impl TextFunction {
             TextFunction::Length | TextFunction::Characters | TextFunction::Position(_) => Bounds::new(0, i32::MAX as i64),
             TextFunction::Prefix(64) => Bounds::ANY,
             TextFunction::Prefix(bits) => Bounds::new(0, i64::MAX >> (63 - bits)),
+            TextFunction::List(function) => function.bounds(),
             _ => self.ty().limits(),
         }
     }
@@ -275,6 +287,7 @@ impl TextFunction {
             TextFunction::Prefix(64) => (u64::from_be_bytes(word(0)) ^ SIGN) as i64,
             TextFunction::Prefix(bits) => (u64::from_be_bytes(word(0)) >> (64 - bits)) as i64,
             TextFunction::Regex(regex) => regex.apply(text),
+            TextFunction::List(function) => function.apply(text),
             TextFunction::Parse { ty, .. } => parse_text(text, *ty).unwrap_or(0),
             _ => unreachable!("the result is a string"),
         }
@@ -289,10 +302,12 @@ impl TextFunction {
             TextFunction::Case(case) => case.apply(text),
             TextFunction::Capitalize => capitalize::simple(text),
             TextFunction::Replace(replace) => replace.apply(text),
+            TextFunction::Quote => quote::simple(text),
             TextFunction::Reverse => reverse::simple(text),
             TextFunction::Pad(pad) => pad.apply(text),
             TextFunction::Repeat(count) => pad::simple_repeat(text, *count as i64),
             TextFunction::Regex(regex) => regex.apply_text(text),
+            TextFunction::List(function) => function.apply_text(text),
             TextFunction::Json(_) => unreachable!("there may be no result"),
             _ => unreachable!("the result is a number"),
         }
@@ -305,7 +320,7 @@ impl TextFunction {
 
     /// Whether the second number of a result can be the address of an [error](error_at).
     pub fn has_errors(&self) -> bool {
-        matches!(self, TextFunction::Parse { explains: true, .. } | TextFunction::Json(JsonFunction { form: json::Form::Cast(_), .. }))
+        matches!(self, TextFunction::Parse { explains: true, .. } | TextFunction::Json(JsonFunction { form: json::Form::Cast(_) | json::Form::IsArray, .. }))
     }
 
     /// The kernel for strings that [the first one](Self::generate) can't do, if there are such.
@@ -340,7 +355,7 @@ impl TextFunction {
         if let Some(strings) = strings {
             let [first, rest] = self.emit_new(&mut f, text, strings);
             f.stp_x(first, rest, out, 0);
-        } else if self.ty() == Type::Text {
+        } else if self.ty().is_text() {
             let [first, rest] = self.emit_text(&mut f, text);
             f.stp_x(first, rest, out, 0);
         } else {
@@ -382,12 +397,14 @@ impl TextFunction {
             // As for the others.
             TextFunction::Capitalize => Case::Upper.work_size(lens),
             TextFunction::Replace(replace) => WorkSize { strings: lens.map(|len| replace.longest(len)).sum::<usize>() + NEW_TEXT_SLACK, ..WorkSize::default() },
+            TextFunction::Quote => WorkSize { strings: lens.map(quote::longest).sum::<usize>() + NEW_TEXT_SLACK, ..WorkSize::default() },
             TextFunction::Reverse => reverse::work_size(lens),
             TextFunction::Pad(pad) => pad.work_size(lens),
             TextFunction::Repeat(count) => WorkSize { strings: lens.map(|len| pad::repeated(len, *count as i64)).sum::<usize>() + NEW_TEXT_SLACK, ..WorkSize::default() },
             TextFunction::Parse { explains, .. } => parse::work_size(lens, *explains),
             TextFunction::Json(function) => function.work_size(lens),
             TextFunction::JsonRecord(record) => record.work_size(lens),
+            TextFunction::List(function) => function.work_size(lens),
             _ => WorkSize::default(),
         }
     }
@@ -406,6 +423,7 @@ impl TextFunction {
             TextFunction::Hash => hash::emit_text(f, first, rest),
             TextFunction::Prefix(bits) => prefix(f, first, rest, *bits),
             TextFunction::Position(needle) => find::position(f, &Needle::Constant(needle.clone()), text),
+            TextFunction::List(function) => function.emit(f, text),
             _ => unreachable!("the result is a string, or it has a kernel of its own"),
         }
     }
@@ -421,6 +439,7 @@ impl TextFunction {
                 let (first, rest) = f.ldp_x(record, number * size_of::<Text>());
                 [first, rest]
             }
+            TextFunction::List(function) => function.emit_text(f, text),
             _ => unreachable!("the result is a number"),
         }
     }
@@ -430,12 +449,14 @@ impl TextFunction {
         match self {
             TextFunction::Capitalize => capitalize::emit(f, text, strings),
             TextFunction::Replace(replace) => replace.emit(f, text, strings),
+            TextFunction::Quote => quote::emit(f, text, strings),
             TextFunction::Reverse => reverse::emit(f, text, strings),
             TextFunction::Pad(pad) => pad.emit(f, text, strings),
             TextFunction::Repeat(count) => {
                 let count = f.constant(*count as u64);
                 pad::repeat(f, text, count, strings)
             }
+            TextFunction::List(function) => function.emit_new(f, text, strings),
             _ => unreachable!("it has a kernel of its own"),
         }
     }
@@ -473,6 +494,7 @@ impl TextFunction {
             TextFunction::Parse { .. } => Converter::memory(),
             TextFunction::Json(function) => function.memory(),
             TextFunction::JsonRecord(record) => record.memory(),
+            TextFunction::List(function) => function.memory(),
             _ => vec![],
         };
         parts.into_iter().map(|part| part.as_ptr() as usize..part.as_ptr() as usize + part.len()).chain(of_kernel).chain([constants()]).collect()
@@ -624,8 +646,8 @@ pub fn compare_texts(f: &mut Builder, left: [Var<X>; 2], right: [Var<X>; 2]) -> 
 }
 
 /// Without any branches. If the length or the first 4 bytes differ, the string is replaced by the constant, so that the
-/// rest doesn't have to be loaded.
-fn equals(f: &mut Builder, first: Var<X>, rest: Var<X>, text: &Arc<[u8]>) -> Val<X> {
+/// rest doesn't have to be loaded. The constant has to exist for as long as the code does.
+pub(crate) fn equals(f: &mut Builder, first: Var<X>, rest: Var<X>, text: &[u8]) -> Val<X> {
     let expected = Text::new(text);
     let same = f.constant::<X>(expected.first);
     let mut different = f.eor_x(first, same);
@@ -760,6 +782,7 @@ impl fmt::Debug for TextFunction {
             TextFunction::Case(case) => write!(f, "{case:?}"),
             TextFunction::Capitalize => write!(f, "Capitalize"),
             TextFunction::Replace(replace) => write!(f, "{replace:?}"),
+            TextFunction::Quote => write!(f, "Quote"),
             TextFunction::Reverse => write!(f, "Reverse"),
             TextFunction::Pad(pad) => write!(f, "{pad:?}"),
             TextFunction::Repeat(count) => write!(f, "Repeat({count})"),
@@ -768,6 +791,7 @@ impl fmt::Debug for TextFunction {
             TextFunction::JsonRecord(record) => write!(f, "{:?}", record.functions),
             TextFunction::JsonEntry(number) => write!(f, "Entry({number})"),
             TextFunction::Regex(regex) => write!(f, "{regex:?}"),
+            TextFunction::List(function) => write!(f, "{function:?}"),
         }
     }
 }

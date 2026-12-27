@@ -1,27 +1,14 @@
 //! Compares the kernels for functions of strings with simple versions.
 
-use backend::{Builder, Function, Kernel, P, Pool};
+mod kernels;
+
+use backend::{Builder, Kernel, P, Pool};
 use compiler::{
-    Case, ColumnType, CompareFn, Comparison, ConstantText, End, Error, Pad, Pattern, Regex, Replace, RowFn, RowFunction, Substring, TEXT_DECODE_SLACK, TEXT_SLACK, Text, TextDecodeFn, TextDecoder, TextFn,
+    Case, ColumnType, CompareFn, Comparison, ConstantText, End, Error, Nulls, Pad, Pattern, Regex, Replace, RowFunction, Substring, TEXT_DECODE_SLACK, TEXT_SLACK, Text, TextDecodeFn, TextDecoder, TextFn,
     TextFunction, TextInput, TextList, TextRange, TextWork, Trim, Type, WorkSize, compare_columns, compare_texts, error_at, parse_text, run_text,
 };
+use kernels::{Random, Row, Views, applied, check, check_rows, text};
 use std::{ops::Range, ptr::{null, null_mut}};
-
-/// SplitMix64.
-struct Random(u64);
-
-impl Random {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e3779b97f4a7c15);
-        let z = (self.0 ^ self.0 >> 30).wrapping_mul(0xbf58476d1ce4e5b9);
-        let z = (z ^ z >> 27).wrapping_mul(0x94d049bb133111eb);
-        z ^ z >> 31
-    }
-
-    fn below(&mut self, n: usize) -> usize {
-        (self.next() % n as u64) as usize
-    }
-}
 
 /// Strings that often only differ in a single place. Some are the same as an earlier one.
 fn strings(random: &mut Random) -> Vec<Vec<u8>> {
@@ -84,41 +71,6 @@ fn pattern(text: &str, random: &mut Random) -> String {
         }
     }
     pattern
-}
-
-fn range(bytes: &[u8]) -> Range<usize> {
-    bytes.as_ptr() as usize..bytes.as_ptr() as usize + bytes.len()
-}
-
-/// Each string at the end of its own memory. What comes after it is different every time, and so is what comes after all
-/// of them.
-struct Views {
-    memory: Vec<Vec<u8>>,
-    views: Vec<Text>,
-    count: usize,
-}
-
-impl Views {
-    fn new(strings: &[Vec<u8>], random: &mut Random) -> Views {
-        let memory: Vec<Vec<u8>> = strings.iter().map(|text| [&text[..], &[(); TEXT_SLACK].map(|()| random.next() as u8)].concat()).collect();
-        let mut views: Vec<Text> = memory.iter().zip(strings).map(|(memory, text)| Text::new(&memory[..text.len()])).collect();
-        views.extend((0..TEXT_SLACK / size_of::<Text>()).map(|_| Text { first: random.next(), rest: random.next() }));
-        Views { memory, views, count: strings.len() }
-    }
-
-    fn all(&self) -> &[Text] {
-        &self.views[..self.count]
-    }
-
-    fn ranges(&self) -> Vec<Range<usize>> {
-        let views = self.views.as_ptr_range();
-        self.memory.iter().map(|memory| range(memory)).chain([views.start as usize..views.end as usize]).collect()
-    }
-}
-
-fn text(numbers: &[u8]) -> Text {
-    let number = |at: usize| u64::from_le_bytes(numbers[at..][..8].try_into().unwrap());
-    Text { first: number(0), rest: number(8) }
 }
 
 /// A longer string with only a few different words, so that a pattern matches in many places.
@@ -526,7 +478,7 @@ fn several_values() {
         let function = FUNCTIONS[round % FUNCTIONS.len()];
         let mut strings = texts(&mut random);
         strings.extend((0..6).map(|_| repetitive(&mut random)));
-        let rows: Vec<(Vec<Vec<u8>>, Vec<i64>)> = (0..random.below(40)).map(|_| {
+        let rows: Vec<Row> = (0..random.below(40)).map(|_| {
             let mut texts = vec![strings[random.below(strings.len())].clone()];
             for _ in 1..function.texts() {
                 texts.push(if random.below(3) == 0 { texts[0].clone() } else { needle(&strings, &mut random) });
@@ -536,53 +488,16 @@ fn several_values() {
                 0 => [i64::MIN, i64::MAX, 0, -1, 1 << 40, i64::MIN + 1, (1 << 62) + 1][random.below(7)],
                 _ => random.below(30) as i64 - 5,
             };
-            (texts, (0..function.numbers()).map(|_| number()).collect())
+            let numbers = (0..function.numbers()).map(|_| number()).collect();
+            Row { texts, numbers, present: if function.nulls() == Nulls::Result { vec![] } else { (0..function.texts()).map(|_| random.below(4) > 0).collect() } }
         }).collect();
-        let views = Views::new(&rows.iter().flat_map(|(texts, _)| texts.clone()).collect::<Vec<_>>(), &mut random);
-        let mut present: Vec<Vec<bool>> = vec![];
-        let mut values: Vec<u64> = vec![];
-        for ((_, numbers), views) in rows.iter().zip(views.all().chunks(function.texts())) {
-            let is_there: Vec<bool> = (0..function.texts()).map(|_| !function.ignores_nulls() || random.below(4) > 0).collect();
-            values.extend(views.iter().zip(&is_there).flat_map(|(text, is_there)| if *is_there { [text.first, text.rest] } else { [0; 2] }));
-            values.extend(numbers.iter().map(|number| *number as u64));
-            values.extend(is_there.iter().filter(|_| function.ignores_nulls()).map(|is_there| *is_there as u64));
-            present.push(is_there);
-        }
-        let size = function.work_size(&values);
-        values.extend([(); TEXT_SLACK / 8].map(|()| random.next()));
-        let code = function.generate();
-        let width = function.stored().width();
-        for interpreted in [false, true] {
-            if interpreted && round % 4 != 0 {
-                continue;
-            }
-            let (mut results, mut memory) = (vec![0x55u8; rows.len() * width], vec![0xa5u8; size]);
-            let work = [TextWork { strings: memory.as_mut_ptr(), stack: null_mut(), bitmap: null_mut() }];
-            if interpreted {
-                let place = work.as_ptr_range();
-                let numbers = values.as_ptr_range();
-                let ranges = [views.ranges(), vec![range(&results), range(&memory), function.memory(), place.start as usize..place.end as usize, numbers.start as usize..numbers.end as usize]].concat();
-                assert_eq!(unsafe { code.interpret(&[values.as_ptr() as u64, rows.len() as u64, results.as_mut_ptr() as u64, work.as_ptr() as u64], &ranges) }, 0);
-            } else {
-                let kernel = Kernel::new(&code.allocate(Pool::ALL));
-                unsafe { kernel.function::<RowFn>()(values.as_ptr(), rows.len(), results.as_mut_ptr(), work.as_ptr().cast_mut()) };
-            }
-            for (((texts, numbers), present), result) in rows.iter().zip(&present).zip(results.chunks(width)) {
-                let is_same = |expected: &[u8]| {
-                    let result = text(result);
-                    unsafe { result.bytes() == expected && (result.has_address() || result == Text::new(expected)) }
-                };
-                let refs: Vec<&[u8]> = texts.iter().map(|text| &text[..]).collect();
-                let is_right = match present[..] {
-                    [true, false] => is_same(&texts[0]),
-                    [false, true] => is_same(&texts[1]),
-                    [false, false] => true,
-                    _ if function.ty() == Type::Text => is_same(&function.apply_text(&refs, numbers)),
-                    _ => result == function.apply(&refs).to_le_bytes(),
-                };
-                assert!(is_right, "{function:?} of {:?} and {numbers:?}, {present:?}, interpreted: {interpreted}", texts.iter().map(|text| String::from_utf8_lossy(text)).collect::<Vec<_>>());
-            }
-        }
+        let expected = |row: &Row| match row.present[..] {
+            [true, false] => Some(row.texts[0].clone()),
+            [false, true] => Some(row.texts[1].clone()),
+            [false, false] => None,
+            _ => Some(applied(function, row)),
+        };
+        check_rows(function, &rows, round % 4 == 0, &mut random, &expected);
     }
 }
 
@@ -641,7 +556,7 @@ fn written(ty: Type, usual: bool, random: &mut Random) -> String {
             let zone = ["", "", "Z"][random.below(3)];
             format!("{year:04}-{month:02}-{day:02}{}", if random.below(3) == 0 { String::new() } else { format!("{time}{after}{zone}") })
         }
-        Type::Text | Type::Json => unreachable!(),
+        Type::Text | Type::Json | Type::List(_) => unreachable!(),
     };
     if usual {
         return text;
@@ -731,87 +646,6 @@ fn casts() {
             assert!(!usual || left == 0 || is_unusual(start + done), "{:?} to {ty} is unusual", String::from_utf8_lossy(&strings[start + done]));
         }
         assert!(converted > 3000 && failed > 1000, "{ty}: {converted} and {failed}");
-    }
-}
-
-/// Runs the kernel, and the interpreter as well if `interpreted`, and compares the results where `matters` is true.
-fn check(function: &TextFunction, strings: &[Vec<u8>], views: &Views, interpreted: bool, matters: impl Fn(&[u8]) -> bool) {
-    let width = function.stored().width();
-    let (code, other) = (function.generate(), function.generate_other());
-    let mut all = vec![];
-    let mut results = vec![0x55; strings.len() * width];
-    // Exactly as much as it says, with something in there from before.
-    let WorkSize { strings: new, stack, bitmap } = function.work_size(strings.iter().map(Vec::len));
-    let mut memory = [new, stack, bitmap].map(|size| vec![0xa5u8; size]);
-    let [new, stack, bitmap] = memory.each_mut().map(|memory| memory.as_mut_ptr());
-    let empty = [TextWork { strings: new, stack, bitmap }];
-    let mut work = empty;
-    let mut copies = vec![];
-    if interpreted {
-        let work = work.as_mut_ptr_range();
-        let of_work = [work.start as usize..work.end as usize].into_iter().chain(memory.iter().map(|memory| range(memory)));
-        let ranges = [views.ranges(), function.memory(), vec![range(&results)], of_work.collect()].concat();
-        let mut run = |code: &Function, start: usize, count: usize| {
-            let mut arguments = vec![views.views[start..].as_ptr() as u64, count as u64, results[start * width..].as_mut_ptr() as u64];
-            arguments.extend(function.needs_work().then_some(work.start as u64));
-            unsafe { code.interpret(&arguments, &ranges) as usize }
-        };
-        // The first kernel does all that it can, and then the other one does a single string.
-        let mut left = run(&code, 0, strings.len());
-        while left > 0 {
-            let start = strings.len() - left;
-            assert_eq!(run(other.as_ref().expect("the first one stopped"), start, 1), 0);
-            left = run(&code, start + 1, left - 1);
-        }
-        if function.ty() == Type::Text {
-            // The next one writes to the same place.
-            copies = results.chunks(width).map(|result| unsafe { text(result).bytes().to_vec() }).collect();
-        }
-        all.push(("interpreted", results.clone()));
-        results.fill(0x55);
-    }
-    let kernel = Kernel::new(&code.allocate(Pool::ALL));
-    let other = other.map(|other| Kernel::new(&other.allocate(Pool::ALL)));
-    work = empty;
-    let texts = &views.views[..strings.len()];
-    let other = || unsafe { other.as_ref().expect("the first one stopped").function::<TextFn>() };
-    unsafe { run_text(function, kernel.function(), other, texts, results.as_mut_ptr(), &mut work[0]) };
-    for (i, (string, copy)) in strings.iter().zip(&copies).enumerate() {
-        let show = |text: &[u8]| String::from_utf8_lossy(text).to_string();
-        let result = text(&results[i * width..][..width]);
-        // Without that, the result can depend on what's around the bytes.
-        let same = unsafe { result.bytes() } == copy || !matters(string);
-        assert!(same, "{function:?} of {:?} is {:?} if interpreted", show(string), show(copy));
-    }
-    all.push(("compiled", results.clone()));
-    // What's interpreted was compared with that already.
-    all.drain(..if function.ty() == Type::Text { all.len() - 1 } else { 0 });
-    all.iter().for_each(|(how, results)| check_results(function, strings, results, how, &matters));
-    // The other kernel has to work for all strings.
-    if function.generate_other().is_some() {
-        work = empty;
-        assert_eq!(unsafe { other()(texts.as_ptr(), texts.len(), results.as_mut_ptr(), &mut work[0]) }, 0);
-        check_results(function, strings, &results, "with the other kernel", &matters);
-    }
-}
-
-fn check_results(function: &TextFunction, strings: &[Vec<u8>], results: &[u8], how: &str, matters: &impl Fn(&[u8]) -> bool) {
-    let width = function.stored().width();
-    for (text, result) in strings.iter().zip(results.chunks(width)).filter(|(text, _)| matters(text)) {
-        if function.ty() == Type::Text {
-            let expected = function.apply_text(text);
-            let result = self::text(result);
-            let is_same = result.len() == expected.len() && unsafe { result.bytes() } == expected;
-            let show = |text: &[u8]| String::from_utf8_lossy(text).to_string();
-            let actual = || format!("{} bytes with {:?}", result.len(), result);
-            assert!(is_same, "{function:?} of {:?} should be {:?}, but it's {}, {how}", show(text), show(&expected), actual());
-            // Short ones have zeros after them.
-            assert!(result.has_address() || result == Text::new(&expected));
-            continue;
-        }
-        let expected = function.apply(text);
-        assert!(function.bounds().contains(expected as i128));
-        assert_eq!(result, &expected.to_le_bytes()[..width], "{function:?} of {:?} should be {expected}, {how}", String::from_utf8_lossy(text));
     }
 }
 

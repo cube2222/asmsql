@@ -3,7 +3,7 @@
 use super::Bounds;
 use crate::calendar;
 use backend::floats::{narrowed, widened};
-use std::fmt;
+use std::{fmt, sync::Mutex};
 
 /// How the values of a column are stored. That's all that generated code knows about them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -71,6 +71,8 @@ pub enum Type {
     Text,
     /// Any value in JSON, as text. It's compared, sorted and grouped as that, so `1` and `1.0` are different.
     Json,
+    /// Values of another type. See [`text::list`](crate::text::list) for how they are stored. Equal types share the same address.
+    List(&'static Type),
 }
 
 impl Type {
@@ -79,8 +81,25 @@ impl Type {
             Type::Boolean | Type::Int32 | Type::Date | Type::Float32 => ColumnType::Int32,
             Type::Decimal { digits, .. } if digits <= 9 => ColumnType::Int32,
             Type::Int64 | Type::Timestamp | Type::TimestampNs | Type::Decimal { .. } | Type::Float64 => ColumnType::Int64,
-            Type::Text | Type::Json => ColumnType::Text,
+            Type::Text | Type::Json | Type::List(_) => ColumnType::Text,
         }
+    }
+
+    /// Of values with a type.
+    pub fn list(of: Type) -> Type {
+        // There are only a few different ones, even if a process runs for a long time.
+        static KNOWN: Mutex<Vec<&Type>> = Mutex::new(vec![]);
+        let mut known = KNOWN.lock().unwrap();
+        let of = known.iter().copied().find(|known| **known == of).unwrap_or_else(|| {
+            known.push(Box::leak(Box::new(of)));
+            known.last().expect("it was just added")
+        });
+        Type::List(of)
+    }
+
+    /// Whether it's text that functions of text are for. Lists are only stored like it.
+    pub fn is_string(self) -> bool {
+        matches!(self, Type::Text | Type::Json)
     }
 
     pub fn is_float(self) -> bool {
@@ -133,6 +152,7 @@ impl fmt::Display for Type {
             Type::Float64 => write!(f, "DOUBLE"),
             Type::Text => write!(f, "VARCHAR"),
             Type::Json => write!(f, "JSON"),
+            Type::List(of) => write!(f, "{of}[]"),
         }
     }
 }

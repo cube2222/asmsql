@@ -44,6 +44,15 @@ impl UnionTable {
         Ok(small.map(|small| UnionTable { sides: vec![(Arc::new(small), side.clone())], facts: self.facts.clone() }))
     }
 
+    /// Its tables come one after the other.
+    pub fn is_for_one_thread(&self, scan: &Scan) -> bool {
+        self.scans(scan).all(|(table, side)| table.is_for_one_thread(&side.scan))
+    }
+
+    pub fn needed_rows(&self, scan: &Scan) -> usize {
+        self.scans(scan).map(|(table, side)| table.needed_rows(&side.scan)).sum()
+    }
+
     /// Each table with how to read it for a scan of all of them.
     pub fn scans(&self, scan: &Scan) -> impl Iterator<Item = (&Table, SideScan)> {
         self.sides.iter().map(|(table, side)| (&**table, SideScan::new(scan, side)))
@@ -216,7 +225,7 @@ impl Columns for SideBatch<'_, '_> {
                     values.set(keys, kernel.rows.can_be_null.then_some(rows), *ty, *count);
                 }
                 let ColumnBatch { values, valid } = values.all();
-                Ok(ColumnBatch { values: shared.functions.calculate(results, column, values.cast(), *count), valid })
+                Ok(ColumnBatch { values: shared.functions.calculate(results, column, values.cast(), *count)?, valid })
             }
         }
     }

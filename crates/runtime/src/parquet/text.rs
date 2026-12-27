@@ -384,7 +384,7 @@ impl Source<'_> {
             });
             let Some(function) = function else { return texts.cast() };
             let (to, work) = values.add(count, *ty);
-            unsafe { function.run(texts, count, to, work) };
+            unsafe { function.run(texts, count, to, work) }.expect("there are no lists in files");
             to
         }
     }
@@ -398,7 +398,7 @@ impl Source<'_> {
         let entries = &mut buffers.entries;
         if !std::mem::replace(has_entries, true) {
             entries.resize(self.dictionary.len() * ty.width() + TEXT_SLACK, 0);
-            unsafe { function.run(texts, self.dictionary.len(), entries.as_mut_ptr(), &mut buffers.entry_work) };
+            unsafe { function.run(texts, self.dictionary.len(), entries.as_mut_ptr(), &mut buffers.entry_work) }.expect("there are no lists in files");
         }
         entries.as_ptr()
     }

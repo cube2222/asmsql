@@ -1,0 +1,396 @@
+//! Lists in SQL: `ARRAY[1, 2]`, `a[1]`, `a[2:3]`, `x = ANY(a)`, their order, and functions.
+
+use super::{expression::{Scope, expression, literal_of, string}, types, unsupported};
+use crate::{
+    Comparison, ConstantText, Expr, ExprKind, JsonFunction, ListFunction, Result, RowFunction, TextFunction, Type,
+    json_values::Form,
+    lists::{Item, Joined, List, ListKind, ListRow, MOST_MADE, SplitItems, same_float},
+};
+use sqlparser::ast::{self, Subscript};
+
+pub use crate::lists::values_of;
+
+fn of_list(kind: ListKind, list: Expr) -> Expr {
+    let of = values_of(list.ty).expect("it's a list");
+    Expr::of_text(TextFunction::List(ListFunction { of, kind }), list)
+}
+
+fn of_row(kind: ListRow, of: Type, values: Vec<Expr>) -> Expr {
+    Expr::of_row(RowFunction::List { of, kind }, values)
+}
+
+fn long(number: i64) -> Expr {
+    Expr::constant(number, Type::Int64)
+}
+
+/// A list has only one kind of zero and of NaN, so what's compared with its values needs the same one.
+fn as_item(value: Expr) -> Expr {
+    let ty = value.ty;
+    match value.kind {
+        _ if !ty.is_float() => value,
+        ExprKind::Null => value,
+        ExprKind::Constant(number) => Expr::constant(same_float(number, ty), ty),
+        _ => value.float_order().from_float_order(ty),
+    }
+}
+
+// ---- Making them ----
+
+/// `ARRAY[...]`, or `[...]` as in DuckDB. All of the values already have the same type.
+pub fn make(values: Vec<Expr>) -> Result<Expr> {
+    let Some(first) = values.first() else { return Ok(Expr::list(Type::Int32, &[])) };
+    let (of, count) = (first.ty, values.len());
+    let list = of_row(ListRow::Make(count), of, values.into_iter().map(as_item).collect());
+    let is_constant = matches!(list.kind, ExprKind::Text(_));
+    if count > MOST_MADE && !is_constant { unsupported(format!("`ARRAY[...]` with more than {MOST_MADE} values that aren't constants")) } else { Ok(list) }
+}
+
+/// Whether it's a constant list without any values apart from nulls, so that nothing says what their type is.
+pub fn fits_any(value: &Expr) -> bool {
+    match (&value.kind, value.ty) {
+        (ExprKind::Text(bytes), Type::List(of)) => has_no_values(*of, bytes.bytes()),
+        _ => false,
+    }
+}
+
+fn has_no_values(of: Type, list: &[u8]) -> bool {
+    List::new(of, list).iter().flatten().all(|item| match (item, of) {
+        (Item::Bytes(bytes), Type::List(of)) => has_no_values(*of, bytes),
+        _ => false,
+    })
+}
+
+/// A value of a constant list as a constant.
+pub fn constant_of(item: Option<Item>, ty: Type) -> Expr {
+    match item {
+        None => Expr::null(ty),
+        Some(Item::Number(number)) => Expr::constant(number, ty),
+        Some(Item::Bytes(bytes)) => Expr { ty, ..Expr::text(bytes) },
+    }
+}
+
+/// The same list with values of another type. If `or_null`, those that can't be converted become null, and otherwise, that's an error.
+pub fn cast(list: Expr, to: Type, or_null: bool) -> Result<Expr> {
+    each_value(list, to, &|value| match (value.ty, to) {
+        // What doesn't have a type yet can have any.
+        (Type::List(_), Type::List(to)) if fits_any(&value) => cast(value, *to, false),
+        _ => if or_null { types::try_cast(value, to) } else { types::cast(value, to) },
+    })
+}
+
+/// A list with something calculated from each value of another one, which has this type.
+fn each_value(list: Expr, to: Type, calculate: &dyn Fn(Expr) -> Result<Expr>) -> Result<Expr> {
+    let of = values_of(list.ty).expect("it's a list");
+    let values: Vec<Expr> = match list.kind {
+        ExprKind::Text(bytes) => List::new(of, bytes.bytes()).iter().map(|item| calculate(constant_of(item, of))).collect::<Result<_>>()?,
+        ExprKind::OfRow { function: RowFunction::List { kind: ListRow::Make(_), .. }, values } => values.into_iter().map(calculate).collect::<Result<_>>()?,
+        _ => return Ok(Expr::each_value(list, as_item(calculate(Expr::column(0, of))?))),
+    };
+    if values.is_empty() { Ok(Expr::list(to, &[])) } else { make(values) }
+}
+
+/// The values of an array in JSON. Everything else that isn't null is an error, or null if `or_null`.
+pub fn of_json(json: Expr, to: Type, or_null: bool) -> Result<Expr> {
+    let find = |form: Form, json: Expr| Expr::json(JsonFunction { path: [].into(), form }, json);
+    let is_array = JsonFunction { path: [].into(), form: Form::IsArray };
+    let is_array = if or_null { Expr::json_or_null(is_array, json.clone()) } else { Expr::json(is_array, json.clone()) };
+    let values = types::case(is_array, find(Form::Values, json), Expr::null(Type::list(Type::Json)));
+    each_value(values, to, &|value| match to {
+        // Without its quotes.
+        Type::Text => Ok(find(Form::Text, value)),
+        _ => if or_null { types::try_cast(value, to) } else { types::cast(value, to) },
+    })
+}
+
+// ---- As text ----
+
+/// How it's printed, as in DuckDB: `[a, 'b, c', NULL]`.
+pub fn as_text(list: Expr) -> Result<Expr> {
+    let of = values_of(list.ty).expect("it's a list");
+    let texts = each_value(list, Type::Text, &|value| {
+        let text = types::cast(value, Type::Text)?;
+        // Colons need quotes, and nothing else that isn't text has any of the other characters.
+        Ok(if matches!(of, Type::Text | Type::Timestamp | Type::TimestampNs) { Expr::of_text(TextFunction::Quote, text) } else { text })
+    })?;
+    Ok(joined(texts, Joined { separator: ConstantText::new(b", "), null: Some(ConstantText::new(b"NULL")), in_brackets: true }))
+}
+
+fn joined(texts: Expr, joined: Joined) -> Expr {
+    of_list(ListKind::Joined(joined), texts)
+}
+
+/// `array_to_string(list, separator, null)`. Without the last one, nulls are left out.
+pub fn to_string(list: Expr, separator: &str, null: Option<&str>) -> Result<Expr> {
+    if values_of(values_of(list.ty).expect("it's a list")).is_some() {
+        return unsupported(format!("`array_to_string` of {}", list.ty));
+    }
+    let texts = each_value(list, Type::Text, &|value| types::cast(value, Type::Text))?;
+    let constant = |text: &str| ConstantText::new(text.as_bytes());
+    Ok(joined(texts, Joined { separator: constant(separator), null: null.map(constant), in_brackets: false }))
+}
+
+/// `string_to_array(text, separator, null)`. If the separator is null, every character is a value.
+pub fn of_string(text: Expr, separator: Option<&str>, null: Option<&str>) -> Expr {
+    let constant = |text: &str| ConstantText::new(text.as_bytes());
+    let split = SplitItems { separator: separator.map(constant), null: null.map(constant) };
+    of_items(Expr::of_text(TextFunction::List(ListFunction { of: Type::Text, kind: ListKind::SplitItems(split) }), text), Type::Text)
+}
+
+// ---- Putting them together ----
+
+/// `left || right`, if one of them is a list. The other one can be a value for it.
+pub fn concat(left: Expr, right: Expr) -> Result<Expr> {
+    let is_value = |value: &Expr, list: &Expr| depth(value.ty) < depth(list.ty);
+    match (is_value(&left, &right), is_value(&right, &left)) {
+        (true, _) => both(make(vec![left])?, right),
+        (_, true) => both(left, make(vec![right])?),
+        _ => both(left, right),
+    }
+}
+
+/// How deep the values of a type are nested.
+fn depth(ty: Type) -> usize {
+    if let Type::List(of) = ty { 1 + depth(*of) } else { 0 }
+}
+
+/// `array_append`, or `array_prepend` if the value comes first. It can be null.
+pub fn with_value(list: Expr, value: Expr, is_first: bool) -> Result<Expr> {
+    let value = make(vec![value])?;
+    if is_first { both(value, list) } else { both(list, value) }
+}
+
+/// The values of two lists. Null is like an empty one, unless both are.
+pub fn both(left: Expr, right: Expr) -> Result<Expr> {
+    let lists = types::alternatives(vec![Some(left), Some(right)])?;
+    let Some(of) = values_of(lists[0].ty) else { return unsupported(format!("putting {} together as lists", lists[0].ty)) };
+    Ok(of_row(ListRow::Concat, of, lists))
+}
+
+// ---- Looking into them ----
+
+/// A part of a list: `a[1]`, or `a[2:3]`.
+pub fn part(expr: &ast::Expr, list: Expr, part: &Subscript, scope: &mut dyn Scope) -> Result<Expr> {
+    let mut place = |place: &ast::Expr| {
+        let place = expression(place, scope)?;
+        let is_whole = types::is_null(&place) || matches!(place.ty, Type::Int32 | Type::Int64);
+        if is_whole { types::cast(place, Type::Int64) } else { unsupported(format!("`{expr}`, because a place in a list has to be a whole number")) }
+    };
+    match part {
+        Subscript::Index { index } => {
+            let place = place(index)?;
+            Ok(item(list, place))
+        }
+        Subscript::Slice { lower_bound, upper_bound, stride: None } => {
+            let from = lower_bound.as_ref().map_or(Ok(long(1)), &mut place)?;
+            let to = upper_bound.as_ref().map_or(Ok(long(i64::MAX)), &mut place)?;
+            let of = values_of(list.ty).expect("it's a list");
+            Ok(of_row(ListRow::Slice, of, vec![list, from, to]))
+        }
+        Subscript::Slice { .. } => unsupported(expr),
+    }
+}
+
+/// The values of `ARRAY[...]`. If all that's needed is one of them, or what they are like, the list never has to be made.
+fn values_made(list: &Expr) -> Option<&[Expr]> {
+    if let ExprKind::OfRow { function: RowFunction::List { kind: ListRow::Make(_), .. }, values } = &list.kind { Some(values) } else { None }
+}
+
+/// The value at a place, or null.
+fn item(list: Expr, place: Expr) -> Expr {
+    let of = values_of(list.ty).expect("it's a list");
+    if let (Some(values), Some(place)) = (values_made(&list), types::constant(&place)) {
+        let number = if place > 0 { place - 1 } else { values.len() as i64 + place };
+        let value = usize::try_from(number).ok().filter(|_| place != 0).and_then(|number| values.get(number));
+        return value.cloned().unwrap_or(Expr::null(of));
+    }
+    let get = |kind: ListRow| of_row(kind, of, vec![list.clone(), place.clone()]);
+    let (has, value) = (get(ListRow::Has), get(ListRow::Get));
+    match (&has.kind, types::constant(&has)) {
+        (ExprKind::Null, _) | (_, Some(0)) => Expr::null(of),
+        (_, Some(_)) => value,
+        _ => Expr::case(has, value, Expr::null(of)),
+    }
+}
+
+/// How many values it has.
+pub fn length(list: Expr) -> Expr {
+    if let Some(values) = values_made(&list) { long(values.len() as i64) } else { of_list(ListKind::Length, list) }
+}
+
+/// `array_length(a, 1)`, where the 1 is the dimension. As in PostgreSQL, it's null for an empty list.
+pub fn length_or_null(list: Expr) -> Expr {
+    let length = length(list);
+    null_if_zero(length)
+}
+
+fn null_if_zero(number: Expr) -> Expr {
+    match types::constant(&number) {
+        Some(0) => Expr::null(number.ty),
+        Some(_) => number,
+        None => Expr::case(Expr::compare(Comparison::Ne, number.clone(), long(0)), number, Expr::null(Type::Int64)),
+    }
+}
+
+// ---- Finding values ----
+
+/// What a list can have, as an expression that has the type of its values.
+enum Wanted {
+    Value(Expr),
+    /// No value of this type is the same.
+    Impossible,
+}
+
+/// A value to look for in a list, with the type of the list's values. If that type can't have all of them, the list gets another one.
+fn wanted(value: Expr, list: Expr) -> Result<(Wanted, Expr)> {
+    let of = values_of(list.ty).expect("it's a list");
+    if types::is_null(&value) {
+        return Ok((Wanted::Value(Expr::null(of)), list));
+    }
+    let common = types::common(value.ty, of)?;
+    if common == of {
+        return Ok((Wanted::Value(as_item(types::cast(value, of)?)), list));
+    }
+    // A constant can still be one, such as `1.0 = ANY(ARRAY[1, 2])`.
+    if types::constant(&value).is_some() {
+        let same = types::cast(value.clone(), of).ok().filter(|same| types::constant(same).is_some());
+        let is_same = |same: &Expr| types::compare(Comparison::Eq, same.clone(), value.clone()).map(|is_same| types::constant(&is_same.simplified(&|_| unreachable!("there are no columns"))) == Some(1));
+        return Ok(match same {
+            Some(same) if is_same(&same)? => (Wanted::Value(as_item(same)), list),
+            _ => (Wanted::Impossible, list),
+        });
+    }
+    Ok((Wanted::Value(as_item(types::cast(value, common)?)), cast(list, common, false)?))
+}
+
+/// A value next to a list. A string can stand for something else.
+fn value_for(value: &ast::Expr, of: Type, scope: &mut dyn Scope) -> Result<Expr> {
+    match string(value) {
+        Some(text) if !of.is_text() => literal_of(text, of),
+        _ => expression(value, scope),
+    }
+}
+
+/// With up to this many values, `x = ANY(ARRAY[a, b])` is the same as `x = a OR x = b`.
+const FEW_VALUES: usize = 8;
+
+/// `x op ANY(list)`: whether that's true for any of its values. If it's not, but there are nulls, nobody knows.
+pub fn any(value: &ast::Expr, op: Comparison, list: Expr, scope: &mut dyn Scope) -> Result<Expr> {
+    let Some(of) = values_of(list.ty) else { return unsupported(format!("`ANY` or `ALL` of {}", list.ty)) };
+    let value = value_for(value, of, scope)?;
+    if !matches!(op, Comparison::Eq | Comparison::Ne) && values_of(of).is_some() {
+        return unsupported(format!("`ANY` or `ALL` of {} with anything but `=` and `<>`", list.ty));
+    }
+    let (wanted, list) = wanted(value, list)?;
+    let of = values_of(list.ty).expect("it's still one");
+    let no = || Expr::constant(0, Type::Boolean);
+    let nobody_knows = {
+        let has_nulls = of_list(ListKind::HasNulls, list.clone());
+        match types::constant(&has_nulls) {
+            Some(0) => no(),
+            Some(_) => Expr::null(Type::Boolean),
+            None => Expr::case(has_nulls, Expr::null(Type::Boolean), no()),
+        }
+    };
+    let value = match wanted {
+        Wanted::Value(value) => value,
+        Wanted::Impossible if op == Comparison::Eq => return Ok(nobody_knows),
+        Wanted::Impossible => return unsupported(format!("comparing a constant that isn't {of} with {}", list.ty)),
+    };
+    if let Some(values) = values_made(&list).filter(|values| values.len() <= FEW_VALUES) {
+        let mut found = values.iter().map(|other| types::compare(op, value.clone(), other.clone()));
+        let first = found.next().expect("it isn't empty, or it would be a constant")?;
+        return found.try_fold(first, |all, found| Ok(types::or(all, found?)));
+    }
+    let found = of_row(ListRow::Any(op), of, vec![list.clone(), value.clone()]);
+    Ok(unless_empty(list, value, found.or(nobody_knows)))
+}
+
+/// Whether something holds for any value of a list. Without any values, it's false, even if it's about null.
+fn unless_empty(list: Expr, value: Expr, holds: Expr) -> Expr {
+    if matches!(value.kind, ExprKind::Constant(_) | ExprKind::Text(_)) {
+        return holds;
+    }
+    let is_empty = Expr::compare(Comparison::Eq, length(list), long(0));
+    Expr::case(value.is_null().and(is_empty), Expr::constant(0, Type::Boolean), holds)
+}
+
+/// `array_contains(list, x)`. Unlike for `ANY`, nulls in the list make no difference.
+pub fn contains(list: Expr, value: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
+    let of = values_of(list.ty).expect("it's a list");
+    let (wanted, list) = wanted(value_for(value, of, scope)?, list)?;
+    Ok(match wanted {
+        Wanted::Value(value) => {
+            let of = values_of(list.ty).expect("it's still one");
+            let found = of_row(ListRow::Any(Comparison::Eq), of, vec![list.clone(), value.clone()]);
+            unless_empty(list, value, found)
+        }
+        Wanted::Impossible => Expr::case(list.is_null(), Expr::null(Type::Boolean), Expr::constant(0, Type::Boolean)),
+    })
+}
+
+/// `array_position(list, x)`: the first place where a value is, or null. Here, null is the same as null.
+pub fn position(list: Expr, value: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
+    let of = values_of(list.ty).expect("it's a list");
+    let (Wanted::Value(value), list) = wanted(value_for(value, of, scope)?, list)? else { return Ok(Expr::null(Type::Int64)) };
+    let of = values_of(list.ty).expect("it's still one");
+    let of_null = || null_if_zero(of_list(ListKind::FirstNull, list.clone()));
+    match value.kind {
+        ExprKind::Null => Ok(of_null()),
+        _ => {
+            let place = null_if_zero(of_row(ListRow::Position, of, vec![list.clone(), value.clone()]));
+            Ok(if matches!(value.kind, ExprKind::Constant(_) | ExprKind::Text(_)) { place } else { Expr::case(value.is_null(), of_null(), place) })
+        }
+    }
+}
+
+// ---- `array_agg` ----
+
+/// What's collected for a value, which can be null. The text of all of them together is something for [`of_items`].
+pub fn as_collected(value: Expr) -> Expr {
+    let value = as_item(value);
+    of_row(ListRow::Item, value.ty, vec![value])
+}
+
+/// The list of what was collected.
+pub fn of_items(items: Expr, of: Type) -> Expr {
+    Expr::of_text(TextFunction::List(ListFunction { of, kind: ListKind::OfItems }), items)
+}
+
+// ---- Order ----
+
+/// Compares two lists, whose values can have different types.
+pub fn compare(op: Comparison, left: Expr, right: Expr) -> Result<Expr> {
+    let mut both = types::alternatives(vec![Some(left), Some(right)])?.into_iter();
+    let (left, right) = (both.next().expect("there are two"), both.next().expect("there are two"));
+    Ok(match op {
+        // They're the same if their bytes are.
+        Comparison::Eq | Comparison::Ne => Expr::compare_texts(op, left, right),
+        _ => Expr::compare_texts(op, sort_key(left, false), sort_key(right, false)),
+    })
+}
+
+/// Something with the same order as a value that isn't in the order of its bytes.
+pub fn in_order(value: Expr) -> Expr {
+    if values_of(value.ty).is_some() { sort_key(value, false) } else { value }
+}
+
+fn sort_key(list: Expr, with_list: bool) -> Expr {
+    of_list(ListKind::SortKey { with_list }, list)
+}
+
+/// The same with the list in it, so that [`of_sort_key`] can get it back.
+pub fn sort_key_with_list(list: Expr) -> Expr {
+    sort_key(list, true)
+}
+
+/// The list in its key.
+pub fn of_sort_key(key: Expr, of: Type) -> Expr {
+    Expr::of_text(TextFunction::List(ListFunction { of, kind: ListKind::OfSortKey }), key)
+}
+
+/// `greatest` or `least`.
+pub fn extreme(largest: bool, left: Expr, right: Expr) -> Expr {
+    let Some(of) = values_of(left.ty) else { return Expr::extreme(largest, left, right) };
+    let [left, right] = [left, right].map(sort_key_with_list);
+    of_sort_key(Expr::extreme(largest, left, right), of)
+}

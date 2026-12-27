@@ -1,7 +1,7 @@
 //! Results of queries.
 
 use crate::{JoinedRows, Note, Result, Type, kernels::Compiled, limit::QueryMemory, text::Texts};
-use compiler::{ColumnType, ConstantText, Expr, OutputColumn, Text, write_value};
+use compiler::{ColumnType, ConstantText, Expr, OutputColumn, Text, lists::{List, write_list}, write_value};
 use std::{any::Any, fmt, ops::Range, sync::Arc};
 
 #[derive(Debug)]
@@ -182,7 +182,10 @@ impl Rows {
         self.pieces.iter().flat_map(|piece| self.parts[piece.part][piece.numbers.clone()].chunks_exact(self.width)).map(|row| {
             let is_present = |column: &OutputColumn| column.present.is_none_or(|p| row[p] == 1);
             let value = |column: &OutputColumn| match column.ty {
-                Type::Text | Type::Json => Value::Text(unsafe { (*row[column.value..].as_ptr().cast::<Text>()).bytes() }),
+                ty if ty.is_text() => {
+                    let bytes = unsafe { (*row[column.value..].as_ptr().cast::<Text>()).bytes() };
+                    if let Type::List(of) = ty { Value::List(List::new(*of, bytes)) } else { Value::Text(bytes) }
+                }
                 ty => Value::new(row[column.value], ty),
             };
             self.columns.iter().map(move |column| is_present(column).then(|| value(column)))
@@ -206,6 +209,7 @@ pub enum Value<'a> {
     Float64(f64),
     /// Doesn't have to be valid UTF-8.
     Text(&'a [u8]),
+    List(List<'a>),
 }
 
 impl Value<'_> {
@@ -220,7 +224,7 @@ impl Value<'_> {
             Type::Decimal { scale, .. } => Value::Decimal(number, scale),
             Type::Float32 => Value::Float32(f32::from_bits(number as u32)),
             Type::Float64 => Value::Float64(f64::from_bits(number as u64)),
-            Type::Text | Type::Json => panic!("text has two numbers"),
+            Type::Text | Type::Json | Type::List(_) => panic!("text has two numbers"),
         }
     }
 }
@@ -237,6 +241,7 @@ impl fmt::Display for Value<'_> {
             Value::Float32(value) => (value.to_bits() as i64, Type::Float32),
             Value::Float64(value) => (value.to_bits() as i64, Type::Float64),
             Value::Text(text) => return f.write_str(&String::from_utf8_lossy(text)),
+            Value::List(list) => return write_list(f, list),
         };
         write_value(f, number, ty)
     }

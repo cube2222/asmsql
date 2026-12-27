@@ -110,7 +110,19 @@ impl Planner<'_> {
 }
 
 fn add<'a>(origin: &'a Origin, facts: &'a Facts, columns: BTreeSet<usize>, conditions: Vec<Expr>, only_matched: bool, all: &mut Vec<NeedsOfTable<'a>>) {
-    let Origin::Union { sides, .. } = origin else { return all.push(NeedsOfTable { origin, facts, columns, conditions, only_matched }) };
+    let sides = match origin {
+        Origin::Union { sides, .. } => sides,
+        Origin::Unnested(of) => {
+            // Conditions about the values say nothing about the rows. But all lists are needed, because they decide how often each row comes.
+            let rows = of.side.columns.len();
+            let is_about_rows = |condition: &Expr| condition.column_numbers().iter().all(|column| *column < rows);
+            let of_side = |condition: Expr| condition.with_columns(&|column| of.side.columns[column].clone());
+            let conditions = conditions.into_iter().filter(is_about_rows).map(of_side).chain(of.side.filter.iter().flat_map(|filter| filter.conjuncts()).cloned());
+            let own = columns.iter().filter(|column| **column < rows).map(|column| &of.side.columns[*column]).chain(&of.lists).chain(&of.side.filter).flat_map(|expr| expr.column_numbers()).collect();
+            return add(&of.side.origin, &of.side.facts, own, conditions.collect(), only_matched, all);
+        }
+        _ => return all.push(NeedsOfTable { origin, facts, columns, conditions, only_matched }),
+    };
     for side in sides {
         let own = columns.iter().map(|column| &side.columns[*column]).chain(&side.filter).flat_map(|expr| expr.column_numbers()).collect();
         let of_side = conditions.iter().map(|condition| condition.with_columns(&|column| side.columns[column].clone()));

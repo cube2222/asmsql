@@ -79,25 +79,26 @@ impl<'a> Texts<'a> {
     }
 
     fn allocate_in(&mut self, room: usize, bytes: usize) -> Result<*mut u8> {
-        self.make_room(room, bytes)?;
+        self.make_room(room, bytes, (2 * self.sizes[room]).clamp(FIRST_CHUNK, LARGEST_CHUNK))?;
         let next = &mut self.rooms[room].next;
         let start = *next;
         *next = unsafe { start.add(bytes) };
         Ok(start)
     }
 
-    /// Memory for generated code, which needs room for at least this many bytes, and says how much it used. There's much more, so that a new one isn't needed each time.
+    /// Memory for generated code, which needs room for at least this many bytes, and says how much it used. It rarely needs all of that, so there's several times as
+    /// much. Otherwise, most of it would never be used.
     pub fn room(&mut self, bytes: usize) -> Result<&mut TextRoom> {
-        self.sizes[0] = self.sizes[0].max(2 * bytes);
-        self.make_room(0, bytes)?;
+        let size = (2 * self.sizes[0]).clamp(2 * bytes, (8 * bytes).max(LARGEST_CHUNK));
+        self.make_room(0, bytes, size)?;
         Ok(&mut self.rooms[0])
     }
 
-    /// Makes sure that this many bytes fit into the last chunk of a room.
-    fn make_room(&mut self, room: usize, bytes: usize) -> Result<()> {
+    /// Makes sure that this many bytes fit into the last chunk of a room. If there has to be a new one, it has at least this size.
+    fn make_room(&mut self, room: usize, bytes: usize, size: usize) -> Result<()> {
         let TextRoom { next, end } = &mut self.rooms[room];
         if (*end as usize - *next as usize) < bytes {
-            let size = (2 * self.sizes[room]).clamp(FIRST_CHUNK, LARGEST_CHUNK).max(bytes + TEXT_SLACK);
+            let size = size.max(bytes + TEXT_SLACK);
             let reservation = self.memory.reserve(size)?;
             let mut bytes: Vec<u8> = Vec::with_capacity(size);
             (*next, *end) = (bytes.as_mut_ptr(), unsafe { bytes.as_mut_ptr().add(size - TEXT_SLACK) });
@@ -121,7 +122,7 @@ impl<'a> Texts<'a> {
             self.rooms[0].next = state.copies;
             rows = &mut rows[done * words..];
             if let Some(first) = rows.get(at) {
-                self.make_room(0, Text { first: *first as u64, rest: 0 }.len())?;
+                self.make_room(0, Text { first: *first as u64, rest: 0 }.len(), (2 * self.sizes[0]).clamp(FIRST_CHUNK, LARGEST_CHUNK))?;
             }
         }
         Ok(())

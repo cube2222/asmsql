@@ -190,7 +190,7 @@ impl<'a> Sources<'a> {
                             let size = size_of_values(rows, functions.columns[position].ty);
                             reservations.push(memory.reserve(size)?);
                             let (mut values, mut work) = (vec![0; size], WorkBuffers::default());
-                            unsafe { function.run(texts.values.cast(), rows, values.as_mut_ptr(), &mut work) };
+                            unsafe { function.run(texts.values.cast(), rows, values.as_mut_ptr(), &mut work)? };
                             results.push((values, work));
                             ColumnBatch { values: results.last().expect("it was just added").0.as_ptr(), ..texts }
                         }

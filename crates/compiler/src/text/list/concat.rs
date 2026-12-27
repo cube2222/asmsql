@@ -1,8 +1,13 @@
-//! Puts lists together: two of them for `||`, or the texts of one for `array_to_string`.
+//! Puts lists together: two of them for `||`, or the texts of one for `array_to_string`. And the opposite, for `string_to_array`.
 
-use super::{END_WIDTH, START, TextVars, entry_width, look::{Entry, ListVars, add_entries, bit, first_byte, for_each, load}, make::{copy_exactly, finish, header}};
-use crate::{ConstantText, Type, decode_text::copy, text::new::NewString};
+use super::{END_WIDTH, HAS_NULLS, START, TextVars, entry_width, look::{Entry, ListVars, add_entries, bit, first_byte, for_each, load}, make::{copy_exactly, finish, header}};
+use crate::{ConstantText, Type, decode_text::copy, text::{equals, find::{Needle, each_match}, is_continuation, length, new::NewString, text_at}};
 use backend::{Builder, Cond, P, Val, Var, X};
+
+/// The most bytes of two lists together, from how many both have. If only one of them has nulls, there are bits for the values of the other one as well.
+pub fn longest(len: usize) -> usize {
+    len + len / END_WIDTH / 8 + 2 * START + 1
+}
 
 /// The values of both lists. An empty text is an empty list. This starts new blocks. The new list goes to `strings`, which moves on.
 pub fn concat(f: &mut Builder, of: Type, lists: [TextVars; 2], strings: Var<P>) -> [Val<X>; 2] {
@@ -98,7 +103,7 @@ fn write_bits(f: &mut Builder, of: Type, list: ListVars, bits: Var<P>, byte: Var
 }
 
 /// How the texts of a list become a single one.
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Joined {
     pub separator: ConstantText,
     /// What stands for null. Otherwise, it's left out together with its separator.
@@ -156,5 +161,104 @@ impl Joined {
             new.append_constant(f, &ConstantText::new(b"]"));
         }
         new.finish(f)
+    }
+}
+
+/// Splits a text for `string_to_array`. What this makes becomes a list in the same way as what `array_agg` collects, see [`items`](super::items).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SplitItems {
+    /// Without one, every character is a part of its own. If it's empty, there's only one part. An empty text never has any.
+    pub separator: Option<ConstantText>,
+    /// Parts that are the same as this become null.
+    pub null: Option<ConstantText>,
+}
+
+impl SplitItems {
+    fn simple_parts<'t>(&self, text: &'t [u8]) -> Vec<&'t [u8]> {
+        let Some(separator) = self.separator.as_ref().map(ConstantText::bytes) else {
+            return text.chunk_by(|_, next| is_continuation(*next)).collect();
+        };
+        let (mut parts, mut rest) = (vec![], text);
+        while !separator.is_empty() && let Some(place) = (0..rest.len()).find(|at| rest[*at..].starts_with(separator)) {
+            parts.push(&rest[..place]);
+            rest = &rest[place + separator.len()..];
+        }
+        if !text.is_empty() {
+            parts.push(rest);
+        }
+        parts
+    }
+
+    /// A simple version.
+    pub fn apply(&self, text: &[u8]) -> Vec<u8> {
+        let is_null = |part: &[u8]| self.null.as_ref().is_some_and(|null| null.bytes() == part);
+        self.simple_parts(text).into_iter().flat_map(|part| super::item(Type::Text, (!is_null(part)).then_some(super::Item::Bytes(part)))).collect()
+    }
+
+    /// The most bytes, from how many the text has.
+    pub fn longest(&self, len: usize) -> usize {
+        let least = self.separator.as_ref().map_or(1, |separator| separator.bytes().len().max(1));
+        len + (len / least + 1) * END_WIDTH
+    }
+
+    /// Emits it for a single text. This starts new blocks. The result goes to `strings`, which moves on.
+    pub fn emit(&self, f: &mut Builder, text: TextVars, strings: Var<P>) -> [Val<X>; 2] {
+        let (start, len) = (text.start(f), length(f, text.first));
+        let (start, len, zero) = (f.variable(start), f.variable(len), f.mov_x_imm(0));
+        let (new, from, done) = (NewString::new(f, strings), f.variable(zero), f.label());
+        f.branch_zero(len, done);
+        let Some(separator) = &self.separator else {
+            let next = f.place_here();
+            let at = f.add_p(start, from);
+            // The first byte of a character says how many there are.
+            let first = f.ldrb(at, 0);
+            let mut to = f.add_x_imm(from, 1);
+            for least in [0xc0, 0xe0, 0xf0] {
+                let has_more = f.compare_x_imm(first, Cond::AboveEq, least);
+                to = f.add_x(to, has_more);
+            }
+            // Nothing is certain about the last one.
+            let to = f.select_x(to, Cond::Below, len, to, len.fixed());
+            let to = f.variable(to);
+            self.append(f, new, start, from, to.fixed());
+            let to = f.get(to);
+            f.set(from, to);
+            f.branch_x(from, Cond::Below, len, next);
+            f.place(done);
+            return new.finish(f);
+        };
+        let needle = Needle::Constant(separator.clone());
+        each_match(f, &needle, start, len, |f, place, next| {
+            self.append(f, new, start, from, place.fixed());
+            let after = f.add_x_imm(place, separator.bytes().len());
+            f.set(from, after);
+            f.jump(next);
+        });
+        self.append(f, new, start, from, len.fixed());
+        f.place(done);
+        new.finish(f)
+    }
+
+    /// Appends the part between two places.
+    fn append(&self, f: &mut Builder, new: NewString, start: Var<P>, from: Var<X>, to: Val<X>) {
+        let (at, len, after) = (f.add_p(start, from), f.sub_x(to, from), f.label());
+        let (at, len) = (f.variable(at), f.variable(len));
+        if let Some(null) = &self.null {
+            let numbers = text_at(f, len.fixed(), at.fixed());
+            let [first, rest] = numbers.map(|number| f.variable(number));
+            let (is_null, different) = (equals(f, first, rest, null.bytes()), f.label());
+            f.branch_zero(is_null, different);
+            let head = f.constant::<X>(HAS_NULLS as u64);
+            f.str_w(head, new.end, 0);
+            let four = f.constant::<X>(END_WIDTH as u64);
+            new.skip(f, four);
+            f.jump(after);
+            f.place(different);
+        }
+        f.str_w(len, new.end, 0);
+        let four = f.constant::<X>(END_WIDTH as u64);
+        new.skip(f, four);
+        new.append(f, at.fixed(), len.fixed());
+        f.place(after);
     }
 }

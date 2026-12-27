@@ -582,13 +582,20 @@ pub fn check_rows(name: &str, query: &RowQuery, ours: runtime::Result<runtime::Q
 
 /// A value made from two others of the same type by something that treats null in its own way. So if a table has no match in an outer join, it isn't always null.
 pub fn of_nullable(a: &str, b: &str, is_text: bool, random: &mut Random) -> String {
-    match random.below(if is_text { 8 } else { 6 }) {
-        0 => format!("greatest({a}, {b})"),
-        1 => format!("least({a}, {b})"),
-        2 => format!("coalesce({a}, {b})"),
-        3 => format!("CASE WHEN {a} IS NULL THEN {b} ELSE {a} END"),
-        4 => format!("(ARRAY[{a}, {b}])[{}]", 1 + random.below(2)),
-        5 => format!("nullif({a}, {b})"),
+    // Some of these need their values several times, or have to make something. With large ones within others, planning a query could take forever.
+    let kinds = match (a.len() > 40, is_text) {
+        (false, true) => 8,
+        (false, false) => 6,
+        (true, true) => 2,
+        (true, false) => 4,
+    };
+    match random.below(kinds) {
+        0 => format!("coalesce({a}, {b})"),
+        1 => format!("nullif({b}, {a})"),
+        2 => format!("greatest({a}, {b})"),
+        3 => format!("least({a}, {b})"),
+        4 => format!("CASE WHEN {a} IS NULL THEN {b} ELSE {a} END"),
+        5 => format!("(ARRAY[{a}, {b}])[{}]", 1 + random.below(2)),
         6 => format!("concat({a}, {b})"),
         _ => format!("concat_ws('/', {a}, {b})"),
     }
@@ -596,10 +603,10 @@ pub fn of_nullable(a: &str, b: &str, is_text: bool, random: &mut Random) -> Stri
 
 /// The same for conditions.
 pub fn is_nullable(a: &str, b: &str, random: &mut Random) -> String {
-    match random.below(8) {
+    match random.below(if a.len() > 40 { 2 } else { 8 }) {
         0 => format!("{a} IS NULL"),
         1 => format!("({a} IS NULL) = ({b} IS NULL)"),
-        2 => format!("{a} IS NOT DISTINCT FROM {b}"),
+        2 => format!("coalesce({a} = {b}, {a} IS NULL AND {b} IS NULL)"),
         3 => format!("{a} = ANY(ARRAY[{b}, {a}])"),
         4 => format!("({a} = ANY(ARRAY[{b}])) IS NOT TRUE"),
         5 => format!("ARRAY[{a}] {} ARRAY[{b}]", random.pick(&["=", "<>", "<", ">="])),

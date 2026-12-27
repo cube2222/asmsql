@@ -82,7 +82,7 @@ pub fn emit(f: &mut Builder, text: TextVars, strings: Var<P>) -> [Val<X>; 2] {
     let count = f.dup_16b(count);
     let numbers = f.constant::<B16>(from_fn(|i| i as u8));
     let inside: Val<Q> = f.cmhi_16b(count, numbers).cast();
-    let special = f.and(special, inside.cast());
+    let special: Val<B16> = f.and(special, inside.cast());
     let any = f.addp_d(special.cast::<D2>());
     let any = f.fmov_x_d(any);
     f.branch_not_zero(any, quoted);

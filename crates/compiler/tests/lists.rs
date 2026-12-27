@@ -4,8 +4,8 @@ mod kernels;
 
 use backend::{Kernel, Pool};
 use compiler::{
-    Comparison, ListFunction, RowFunction, TextFunction, Type, float_order,
-    lists::{ConstantItem, Item, List, ListKind, ListRow, item, list_of, same_float, write_list},
+    Comparison, ConstantText, ListFunction, RowFunction, TextFunction, Type, float_order,
+    lists::{ConstantItem, Item, Joined, List, ListKind, ListRow, SplitItems, item, list_of, same_float, write_list},
     unnest::{UNNEST_SLACK, UnnestFn, UnnestState, unnest},
 };
 use kernels::{Random, Row, Views, applied, check, check_rows, range, text};
@@ -231,6 +231,61 @@ fn lists_of_collected_values() {
             check(&TextFunction::List(function), &items, &Views::new(&items, &mut random), round % 10 == 0, |_| true);
         }
     }
+}
+
+/// Both can have nulls or not, and a null list is an empty one.
+#[test]
+fn two_lists_together() {
+    let mut random = Random(8);
+    for round in 0..100 {
+        for of in types() {
+            let most = [1, 2, 9, 70][random.below(4)];
+            let rows: Vec<Row> = (0..random.below(30)).map(|_| Row { texts: vec![list(of, most, &mut random), list(of, most, &mut random)], numbers: vec![], present: vec![random.below(5) > 0, random.below(5) > 0] }).collect();
+            let expected = |row: &Row| {
+                let sides = [0, 1].map(|side| if row.present[side] { &row.texts[side][..] } else { &[] });
+                let items: Vec<Option<Item>> = sides.iter().flat_map(|list| List::new(of, list).iter()).collect();
+                row.present.contains(&true).then(|| list_of(of, &items))
+            };
+            check_rows(RowFunction::List { of, kind: ListRow::Concat }, &rows, round % 10 == 0, &mut random, &expected);
+        }
+    }
+}
+
+fn constant_text(text: &str) -> ConstantText {
+    ConstantText::new(text.as_bytes())
+}
+
+/// The texts of a list as one, a text as the values of a list, and the quotes that texts have within a list.
+#[test]
+fn lists_and_texts() {
+    let mut random = Random(9);
+    let constants = ["", ",", ", ", "ab", "NULL", "a longer one, with more than 16 bytes"];
+    for round in 0..300 {
+        let pick = |random: &mut Random| constant_text(constants[random.below(constants.len())]);
+        let joined = Joined { separator: pick(&mut random), null: (random.below(2) == 0).then(|| pick(&mut random)), in_brackets: random.below(2) == 0 };
+        let split = SplitItems { separator: (random.below(4) > 0).then(|| pick(&mut random)), null: (random.below(2) == 0).then(|| pick(&mut random)) };
+        let lists = lists(Type::Text, 20, &mut random);
+        check(&TextFunction::List(ListFunction { of: Type::Text, kind: ListKind::Joined(joined) }), &lists, &Views::new(&lists, &mut random), round % 5 == 0, |_| true);
+
+        let parts = ["a", "b", "ab", ",", ", ", "NULL", "null", " ", "'", "\\", "\"", "[", "]", "(", ")", "{", "}", ":", "=", "\t", "ü", "€", "😀", "a longer one, with more than 16 bytes", "0123456789"];
+        let texts: Vec<Vec<u8>> = (0..40).map(|_| (0..random.below(6)).flat_map(|_| parts[random.below(parts.len())].bytes()).collect()).collect();
+        let views = Views::new(&texts, &mut random);
+        check(&TextFunction::List(ListFunction { of: Type::Text, kind: ListKind::SplitItems(split) }), &texts, &views, round % 5 == 0, |_| true);
+        check(&TextFunction::Quote, &texts, &views, round % 5 == 0, |_| true);
+    }
+    let split = |text: &str, separator: Option<&str>, null: Option<&str>| {
+        let split = SplitItems { separator: separator.map(constant_text), null: null.map(constant_text) };
+        let list = ListFunction { of: Type::Text, kind: ListKind::OfItems }.apply_text(&split.apply(text.as_bytes()));
+        let mut printed = String::new();
+        write_list(&mut printed, List::new(Type::Text, &list)).unwrap();
+        printed
+    };
+    // As in PostgreSQL.
+    assert_eq!(split("a,b,,c,", Some(","), None), "[a, b, '', c, '']");
+    assert_eq!(split("a,b,,c,", Some(","), Some("")), "[a, b, NULL, c, NULL]");
+    assert_eq!(split("aü€", None, Some("ü")), "[a, NULL, €]");
+    assert_eq!(split("a,b", Some(""), None), "['a,b']");
+    assert_eq!(split("", Some(","), None), "[]");
 }
 
 /// The values of all lists as rows, with room for any number at once.

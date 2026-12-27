@@ -278,11 +278,11 @@ fn in_the_order_of_a_file() {
 fn many_groups_in_the_order_of_a_file() {
     let directory = Directory::new("string-agg-many");
     let path = directory.0.join("t.parquet");
-    let setup = "CREATE TABLE t AS SELECT i, (hash(i) % 400000)::INT AS many, (hash(i) % 30000)::INT AS some, (hash(i) % 9000)::INT AS few, CASE WHEN hash(i + 1) % 9 > 0 THEN i || repeat('-', CASE WHEN i % 7 = 0 THEN i % 30 WHEN i % 997 = 0 THEN 400 ELSE 0 END) END AS s FROM range(600000) AS r(i);\n";
+    let setup = "CREATE TABLE t AS SELECT i, (hash(i) % 400000)::INT AS many, (hash(i) % 30000)::INT AS medium, (hash(i) % 9000)::INT AS few, CASE WHEN hash(i + 1) % 9 > 0 THEN i || repeat('-', CASE WHEN i % 7 = 0 THEN i % 30 WHEN i % 997 = 0 THEN 400 ELSE 0 END) END AS s FROM range(600000) AS r(i);\n";
     duckdb(&format!("{setup}COPY t TO '{}' (FORMAT parquet, ROW_GROUP_SIZE 61440);\n", path.display()));
     let queries = |order: &str| {
         let call = format!("string_agg(s, ', '{order})");
-        ["many", "some", "few"].map(|key| format!("SELECT {key}, {call}, count(*) FROM t WHERE {key} % 3 = 0 GROUP BY {key}"))
+        ["many", "medium", "few"].map(|key| format!("SELECT {key}, {call}, count(*) FROM t WHERE {key} % 3 = 0 GROUP BY {key}"))
     };
     let expected = expected(setup, &queries(" ORDER BY i"));
     let tiny = GroupOptions { table_size: 1 << 16, merge_size: 1 << 14, ..GroupOptions::default() };

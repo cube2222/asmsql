@@ -4,7 +4,10 @@
 //! sorting work as for any other column, and none of them has to know how it's made.
 
 use super::{Table, numbers, steps::Steps};
-use crate::{Bounds, Expr, ExprKind, Input, Made, MadeOf, Nulls, Pipeline, PipelineColumn, RowFunction, Step, TextPart, Value, print::longest};
+use crate::{
+    Bounds, Column, EachValue, Estimate, Expr, ExprKind, Facts, Input, Made, MadeOf, Nulls, Pipeline, PipelineColumn, RowFunction, Step, TextPart, Type, Value,
+    lists::{ListRow, values_of}, print::longest,
+};
 use std::sync::Arc;
 
 impl Table<'_> {
@@ -20,8 +23,12 @@ impl Table<'_> {
         let how = match &expr.kind {
             ExprKind::Concat(parts) => self.put_together(&mut steps, parts, &known),
             ExprKind::OfRow { function, values } => {
-                self.values_of(&mut steps, *function, values, &known);
+                self.values_of(&mut steps, function.nulls(), values, &known);
                 MadeOf::Function(*function)
+            }
+            ExprKind::EachValue { list, value } => {
+                self.values_of(&mut steps, Nulls::Result, std::slice::from_ref(&**list), &known);
+                MadeOf::Values(Box::new(EachValue::new(values_of(list.ty).expect("it's a list"), value)))
             }
             _ => unreachable!("{expr:?} isn't made from several columns"),
         };
@@ -70,7 +77,7 @@ impl Table<'_> {
     }
 
     /// Everything that a function needs of a row. Null becomes 0, or an empty text.
-    fn values_of(&mut self, steps: &mut Steps, function: RowFunction, values: &[Expr], known: &dyn Fn(usize) -> Bounds) {
+    fn values_of(&mut self, steps: &mut Steps, nulls: Nulls, values: &[Expr], known: &dyn Fn(usize) -> Bounds) {
         let (mut cells, mut present) = (vec![], vec![]);
         for value in values {
             let numbers = self.numbers_of(steps, &value.simplified(known), known);
@@ -78,12 +85,12 @@ impl Table<'_> {
             present.push(nullable.map(|value| steps.boolean(&[], |out| Step::Present { out, value })));
             cells.extend(numbers.into_iter().map(|value| if nullable.is_some() { steps.add(|out| Step::OrZero { out, value }) } else { value }));
         }
-        if function.nulls() != Nulls::Result {
-            let present: Vec<Value> = present.iter().map(|present| present.unwrap_or_else(|| steps.constant(1, crate::Type::Int64))).collect();
+        if nulls != Nulls::Result {
+            let present: Vec<Value> = present.iter().map(|present| present.unwrap_or_else(|| steps.constant(1, Type::Int64))).collect();
             cells.extend(present);
         }
         steps.push(Step::Output { cells });
-        let is_there = match function.nulls() {
+        let is_there = match nulls {
             Nulls::Result => present.into_iter().flatten().reduce(|left, right| steps.boolean(&[], |out| Step::And { out, left, right })),
             Nulls::Ignored => {
                 let all: Option<Vec<Value>> = present.into_iter().collect();
@@ -94,6 +101,17 @@ impl Table<'_> {
         if let Some(is_there) = is_there {
             steps.push(Step::Valid(is_there));
         }
+    }
+}
+
+impl EachValue {
+    fn new(from: Type, value: &Expr) -> EachValue {
+        let facts = Facts { most_rows: usize::MAX, estimated_rows: Estimate(usize::MAX), columns: vec![Column::any(from, true)] };
+        let mut table = Table::new(&facts, None);
+        let known = table.bounds.clone();
+        let item = Expr::of_row(RowFunction::List { of: value.ty, kind: ListRow::Item }, vec![value.clone()]);
+        let items = table.key_rows(&[&item], &known);
+        EachValue { from, to: value.ty, scan: table.scan(), items }
     }
 }
 

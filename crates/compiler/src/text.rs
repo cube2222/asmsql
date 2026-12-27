@@ -11,6 +11,7 @@ mod new;
 mod order;
 mod pad;
 mod parse;
+mod quote;
 mod regex;
 mod reverse;
 mod row;
@@ -154,6 +155,8 @@ pub enum TextFunction {
     /// Only the first letters of words are in uppercase.
     Capitalize,
     Replace(Replace),
+    /// With quotes where a printed list needs them, see [`quote`].
+    Quote,
     /// The last character comes first.
     Reverse,
     Pad(Pad),
@@ -243,7 +246,7 @@ impl TextFunction {
         if let TextFunction::List(function) = self {
             return function.makes_text();
         }
-        matches!(self, TextFunction::Case(_) | TextFunction::Capitalize | TextFunction::Replace(_) | TextFunction::Reverse | TextFunction::Pad(_) | TextFunction::Repeat(_))
+        matches!(self, TextFunction::Case(_) | TextFunction::Capitalize | TextFunction::Replace(_) | TextFunction::Quote | TextFunction::Reverse | TextFunction::Pad(_) | TextFunction::Repeat(_))
     }
 
     /// How the results are stored.
@@ -299,6 +302,7 @@ impl TextFunction {
             TextFunction::Case(case) => case.apply(text),
             TextFunction::Capitalize => capitalize::simple(text),
             TextFunction::Replace(replace) => replace.apply(text),
+            TextFunction::Quote => quote::simple(text),
             TextFunction::Reverse => reverse::simple(text),
             TextFunction::Pad(pad) => pad.apply(text),
             TextFunction::Repeat(count) => pad::simple_repeat(text, *count as i64),
@@ -316,7 +320,7 @@ impl TextFunction {
 
     /// Whether the second number of a result can be the address of an [error](error_at).
     pub fn has_errors(&self) -> bool {
-        matches!(self, TextFunction::Parse { explains: true, .. } | TextFunction::Json(JsonFunction { form: json::Form::Cast(_), .. }))
+        matches!(self, TextFunction::Parse { explains: true, .. } | TextFunction::Json(JsonFunction { form: json::Form::Cast(_) | json::Form::IsArray, .. }))
     }
 
     /// The kernel for strings that [the first one](Self::generate) can't do, if there are such.
@@ -393,6 +397,7 @@ impl TextFunction {
             // As for the others.
             TextFunction::Capitalize => Case::Upper.work_size(lens),
             TextFunction::Replace(replace) => WorkSize { strings: lens.map(|len| replace.longest(len)).sum::<usize>() + NEW_TEXT_SLACK, ..WorkSize::default() },
+            TextFunction::Quote => WorkSize { strings: lens.map(quote::longest).sum::<usize>() + NEW_TEXT_SLACK, ..WorkSize::default() },
             TextFunction::Reverse => reverse::work_size(lens),
             TextFunction::Pad(pad) => pad.work_size(lens),
             TextFunction::Repeat(count) => WorkSize { strings: lens.map(|len| pad::repeated(len, *count as i64)).sum::<usize>() + NEW_TEXT_SLACK, ..WorkSize::default() },
@@ -444,6 +449,7 @@ impl TextFunction {
         match self {
             TextFunction::Capitalize => capitalize::emit(f, text, strings),
             TextFunction::Replace(replace) => replace.emit(f, text, strings),
+            TextFunction::Quote => quote::emit(f, text, strings),
             TextFunction::Reverse => reverse::emit(f, text, strings),
             TextFunction::Pad(pad) => pad.emit(f, text, strings),
             TextFunction::Repeat(count) => {
@@ -776,6 +782,7 @@ impl fmt::Debug for TextFunction {
             TextFunction::Case(case) => write!(f, "{case:?}"),
             TextFunction::Capitalize => write!(f, "Capitalize"),
             TextFunction::Replace(replace) => write!(f, "{replace:?}"),
+            TextFunction::Quote => write!(f, "Quote"),
             TextFunction::Reverse => write!(f, "Reverse"),
             TextFunction::Pad(pad) => write!(f, "{pad:?}"),
             TextFunction::Repeat(count) => write!(f, "Repeat({count})"),

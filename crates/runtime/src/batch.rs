@@ -3,6 +3,7 @@
 
 use crate::{
     Error, Result,
+    each_value::{EachValueBuffers, EachValueKernels},
     joins::{Lookup, LookupBuffers},
     kernels::{compile, decode},
     order::{Order, Shared},
@@ -15,6 +16,7 @@ use compiler::{
     compare_columns,
 };
 use std::{
+    ops::Range,
     ptr::null,
     slice::from_raw_parts,
     sync::{
@@ -70,23 +72,22 @@ impl<'a> TextKernels<'a> {
     /// The function that takes the place of a column, if there is one.
     pub fn get(&'a self, column: usize) -> Option<TextKernel<'a>> {
         let function = self.columns[column].function.as_ref()?;
-        let kernel = unsafe { self.kernels[column].get_or_init(|| compile(|| function.generate())).function() };
-        Some(TextKernel { function, kernel, other: &self.others[column] })
+        Some(TextKernel::new(function, self.kernels[column].get_or_init(|| compile(|| function.generate())), &self.others[column]))
     }
 
     /// Calculates a function of these strings, or of what another function makes of them. If the column has none, that's the strings
     /// themselves. `results` are those of the batch, by column.
-    pub fn calculate(&self, results: &mut [Results], column: usize, texts: *const Text, count: usize) -> *const u8 {
-        let Some(function) = self.get(column) else { return texts.cast() };
+    pub fn calculate(&self, results: &mut [Results], column: usize, texts: *const Text, count: usize) -> Result<*const u8> {
+        let Some(function) = self.get(column) else { return Ok(texts.cast()) };
         // Several functions can need the same one first.
         if let Some(results) = results[column].get(count) {
-            return results;
+            return Ok(results);
         }
         let of = &self.columns[column];
-        let texts = of.of.map_or(texts, |of| self.calculate(results, of, texts, count).cast());
+        let texts = if let Some(of) = of.of { self.calculate(results, of, texts, count)?.cast() } else { texts };
         let (values, work) = results[column].add(count, of.ty);
-        unsafe { function.run(texts, count, values, work) };
-        values
+        unsafe { function.run(texts, count, values, work)? };
+        Ok(values)
     }
 }
 
@@ -149,20 +150,32 @@ impl Results {
     }
 }
 
-impl TextKernel<'_> {
+impl<'a> TextKernel<'a> {
+    pub fn new(function: &'a TextFunction, kernel: &Kernel, other: &'a OnceLock<Kernel>) -> Self {
+        TextKernel { function, kernel: unsafe { kernel.function() }, other }
+    }
+
     /// Calculates the function for some strings, one after the other.
     ///
     /// # Safety
     /// The strings have to be there, with some room after the last one, see [`TextFn`]. The same goes for the results.
-    pub unsafe fn run(self, texts: *const Text, count: usize, results: *mut u8, buffers: &mut WorkBuffers) {
+    pub unsafe fn run(self, texts: *const Text, count: usize, results: *mut u8, buffers: &mut WorkBuffers) -> Result<()> {
         let texts = unsafe { from_raw_parts(texts, count) };
         let size = if self.function.needs_work() { self.function.work_size(texts.iter().map(Text::len)) } else { WorkSize::default() };
+        let is_too_long = |text: &Text| self.function.work_size([text.len()].into_iter()).strings > LONGEST_TEXT;
+        if size.strings > LONGEST_TEXT && matches!(self.function, TextFunction::List(_)) && texts.iter().any(is_too_long) {
+            return Err(Error::ListTooLong);
+        }
         let mut work = buffers.reserve(size);
         let generate = || self.function.generate_other().expect("otherwise, the first one does all of them");
         let other = || unsafe { self.other.get_or_init(|| compile(generate)).function() };
         unsafe { run_text(self.function, self.kernel, other, texts, results, &mut work) };
+        Ok(())
     }
 }
+
+/// In bytes.
+const LONGEST_TEXT: usize = u32::MAX as usize;
 
 /// How rows are filtered. Anything but the default is only for tests and experiments.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -258,6 +271,15 @@ struct MadeKernel<'a> {
     kernel: BatchKernel<'a>,
     /// If it's a function.
     function: OnceLock<Kernel>,
+    /// If it's something for each value of a list.
+    each_value: Option<Box<EachValueKernels<'a>>>,
+}
+
+impl<'a> MadeKernel<'a> {
+    fn new(made: &'a Made) -> Self {
+        let each_value = if let MadeOf::Values(of) = &made.how { Some(Box::new(EachValueKernels::new(of))) } else { None };
+        MadeKernel { made, kernel: BatchKernel::new(&made.pipeline), function: OnceLock::new(), each_value }
+    }
 }
 
 impl TextComparison {
@@ -273,7 +295,7 @@ impl<'a> Filters<'a> {
         // Text is so expensive to read that everything else hardly matters.
         let has_text = scan.columns.iter().any(|column| column.function.is_some() || column.ty == ColumnType::Text);
         // These columns are made before a pipeline runs, so only a filter that has run before can keep them from failing.
-        let can_fail = scan.columns.iter().filter_map(|column| column.made.as_ref()).any(|made| made.pipeline.can_fail());
+        let can_fail = scan.columns.iter().filter_map(|column| column.made.as_ref()).any(|made| made.can_fail());
         let filtering = if can_fail && filtering == Filtering::Together || has_text && filtering == Filtering::Adaptive { Filtering::First } else { filtering };
         Filters::with_lookups(scan, vec![], &[], needed, filtering)
     }
@@ -326,7 +348,7 @@ impl<'a> Filters<'a> {
             any_order,
             order,
             comparisons: comparisons.map(|comparison| comparison.map(TextComparison::new)).collect(),
-            made: scan.columns.iter().map(|column| column.made.as_ref().map(|made| MadeKernel { made, kernel: BatchKernel::new(&made.pipeline), function: OnceLock::new() })).collect(),
+            made: scan.columns.iter().map(|column| column.made.as_ref().map(|made| MadeKernel::new(made))).collect(),
             functions: TextKernels::new(&scan.columns),
             sources,
             joined,
@@ -515,6 +537,8 @@ pub struct Batch<'a> {
     /// Those that were only read for some rows, but are needed again.
     put_back: Vec<Picked>,
     calculated: Vec<Calculated>,
+    /// For those with something for each value of a list.
+    each_value: Vec<Option<Box<EachValueBuffers<'a>>>>,
     lookups: Vec<Option<LookupBuffers<'a>>>,
     /// Output of a filter.
     numbers: Vec<u32>,
@@ -577,6 +601,7 @@ impl<'a> Batch<'a> {
             picked: (0..count).map(|_| Picked::default()).collect(),
             put_back: (0..count).map(|_| Picked::default()).collect(),
             calculated: columns.iter().map(|_| Calculated::default()).collect(),
+            each_value: filters.made.iter().map(|made| made.as_ref()?.each_value.as_ref().map(|each_value| Box::new(each_value.buffers()))).collect(),
             lookups: (0..lookups).map(|number| filters.buffers(number)).collect(),
             numbers: vec![0; BATCH + SLACK],
             unused: vec![],
@@ -764,7 +789,7 @@ impl<'a> Batch<'a> {
                 let (texts, count, Calculated { values, work, .. }) = (self.columns[of], self.count(), &mut self.calculated[column]);
                 values.resize((BATCH + ROWS_PER_STEP) * self.types[column].width() / 8, 0);
                 let function = self.filters.functions.get(column).expect("it's a function");
-                unsafe { function.run(texts.values.cast(), count, values.as_mut_ptr().cast(), work) };
+                unsafe { function.run(texts.values.cast(), count, values.as_mut_ptr().cast(), work)? };
                 self.columns[column] = ColumnBatch { values: values.as_ptr().cast(), ..texts };
                 continue;
             }
@@ -800,20 +825,26 @@ impl<'a> Batch<'a> {
     }
 
     /// Makes a column from others, for the rows that are left. These are there already.
-    fn make(&mut self, MadeKernel { made, kernel, function }: &MadeKernel, column: usize) -> Result<()> {
+    fn make(&mut self, MadeKernel { made, kernel, function, each_value }: &'a MadeKernel<'a>, column: usize) -> Result<()> {
         let (count, columns) = (self.count(), &mut self.columns);
         let Calculated { arguments, values, valid, work } = &mut self.calculated[column];
         values.resize((BATCH + ROWS_PER_STEP) * 2, 0);
         valid.clear();
         valid.resize(count.div_ceil(64), u64::MAX);
+        let results = values.as_mut_ptr();
         let (output, width) = match &made.how {
             MadeOf::Parts { bytes, texts } => {
-                let len = |of: &usize| {
+                let len = |of: &usize, rows: Range<usize>| {
                     let ColumnBatch { values, valid } = columns[*of];
                     let is_valid = |row: usize| valid.is_null() || unsafe { *valid.add(row / 8) } >> (row % 8) & 1 == 1;
-                    (0..count).filter(|row| is_valid(*row)).map(|row| unsafe { &*values.cast::<Text>().add(row) }.len()).sum::<usize>()
+                    rows.filter(|row| is_valid(*row)).map(|row| unsafe { &*values.cast::<Text>().add(row) }.len()).sum::<usize>()
                 };
-                let bytes = bytes * count + texts.iter().map(len).sum::<usize>() + CONCAT_SLACK;
+                let all = |rows: Range<usize>| bytes * rows.len() + texts.iter().map(|of| len(of, rows.clone())).sum::<usize>();
+                let bytes = all(0..count);
+                if bytes > LONGEST_TEXT && (0..count).any(|row| all(row..row + 1) > LONGEST_TEXT) {
+                    return Err(Error::TextTooLong);
+                }
+                let bytes = bytes + CONCAT_SLACK;
                 // Nothing is ever in there, so this doesn't copy or write anything.
                 work.strings.reserve(bytes);
                 (&mut *values, 2)
@@ -822,11 +853,21 @@ impl<'a> Batch<'a> {
                 arguments.resize(BATCH * function.width() + TEXT_SLACK / 8, 0);
                 (&mut *arguments, function.width())
             }
+            MadeOf::Values(_) => {
+                arguments.resize(BATCH * 2 + TEXT_SLACK / 8, 0);
+                (&mut *arguments, 2)
+            }
         };
         let (output_at, valid_at, strings) = (output.as_mut_ptr().cast(), valid.as_mut_ptr(), work.strings.as_mut_ptr());
+        let each_buffers = &mut self.each_value[column];
         let mut run = |rows: usize| {
             let mut state = GroupState { output: output_at, valid: valid_at, strings, ..NO_STATE };
-            if rows > 0 { unsafe { kernel.run(columns, rows, false, &raw mut state) } } else { Ok(()) }
+            if rows == 0 {
+                return Ok(());
+            }
+            unsafe { kernel.run(columns, rows, false, &raw mut state)? };
+            let (Some(each_value), Some(buffers)) = (each_value, &mut *each_buffers) else { return Ok(()) };
+            unsafe { each_value.run(from_raw_parts(output_at.cast(), rows), buffers, results.cast(), work) }
         };
         if self.ends_at_errors {
             let works = run_until_error(count, &mut self.failed, run)?.0;
@@ -837,10 +878,11 @@ impl<'a> Batch<'a> {
             run(count)?;
         }
         if let MadeOf::Function(of_row) = &made.how {
-            if of_row.is_too_long(&arguments[..count * width]) {
+            let strings = of_row.work_size(&arguments[..count * width]);
+            if strings > LONGEST_TEXT && of_row.is_too_long(&arguments[..count * width]) {
                 return Err(Error::ListTooLong);
             }
-            let mut work = work.reserve(WorkSize { strings: of_row.work_size(&arguments[..count * width]), ..WorkSize::default() });
+            let mut work = work.reserve(WorkSize { strings, ..WorkSize::default() });
             let kernel = unsafe { function.get_or_init(|| compile(|| of_row.generate())).function::<RowFn>() };
             unsafe { kernel(arguments.as_ptr(), count, values.as_mut_ptr().cast(), &mut work) };
         }

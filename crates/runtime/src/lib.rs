@@ -8,6 +8,7 @@ mod batch;
 mod best;
 mod bound;
 mod broken;
+mod each_value;
 mod extremes;
 mod first;
 mod group_table;
@@ -82,7 +83,7 @@ pub enum Error {
     File(String),
     #[error("the query needs more than the limit of {} MB of memory", .0 >> 20)]
     QueryMemory(usize),
-    #[error("the text of a group has more than 4 GB")]
+    #[error("a text has more than 4 GB")]
     TextTooLong,
     #[error("a list has more than 4 GB")]
     ListTooLong,

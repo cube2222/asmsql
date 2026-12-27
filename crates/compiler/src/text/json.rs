@@ -51,6 +51,10 @@ pub enum Form {
     Kind,
     /// How many values an array has, and 0 for everything else.
     Length,
+    /// Whether it's an array. Null is as if there was no value, and for everything else, there's an error as for a cast.
+    IsArray,
+    /// The values of an array as a list, each of them as it's written. Everything else is as if there was no value.
+    Values,
 }
 
 /// What a function makes of a text.
@@ -91,6 +95,8 @@ impl JsonFunction {
             Form::Text | Form::Kind => Type::Text,
             Form::Cast(ty) => ty,
             Form::Whole | Form::Length => Type::Int64,
+            Form::IsArray => Type::Boolean,
+            Form::Values => Type::list(Type::Json),
         }
     }
 
@@ -107,7 +113,8 @@ impl JsonFunction {
 
     pub fn work_size(&self, lens: impl Iterator<Item = usize>) -> WorkSize {
         match self.form {
-            Form::Cast(_) => super::parse::work_size(lens, true),
+            Form::Cast(_) | Form::IsArray => super::parse::work_size(lens, true),
+            Form::Values => WorkSize { strings: lens.map(find::longest_list).sum::<usize>() + SLACK, ..WorkSize::default() },
             // What an escaped character stands for never takes more bytes, but there are names that take more than a number.
             _ => WorkSize { strings: lens.map(|len| len.max(LONGEST_NAME)).sum::<usize>() + SLACK, ..WorkSize::default() },
         }

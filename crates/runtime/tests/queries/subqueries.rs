@@ -113,6 +113,11 @@ impl Generator<'_> {
         }
     }
 
+    /// A column or a constant. With other values in too many places, some queries would never end.
+    fn simple(&mut self, kind: Kind, scopes: Scopes) -> String {
+        self.column(kind, scopes).unwrap_or_else(|| self.constant(kind))
+    }
+
     fn value(&mut self, kind: Kind, scopes: Scopes, depth: usize) -> String {
         if depth > 0 && self.below(4) == 0 {
             return self.scalar(kind, scopes, depth - 1);
@@ -125,7 +130,7 @@ impl Generator<'_> {
             3 => format!("CASE WHEN {} THEN {} ELSE {} END", self.condition(scopes, depth), self.value(kind, scopes, depth / 2), self.value(kind, scopes, 0)),
             4 => format!("coalesce({}, {})", self.value(kind, scopes, depth), self.constant(kind)),
             5 => {
-                let (a, b) = (self.value(kind, scopes, depth), self.value(kind, scopes, 0));
+                let (a, b) = (self.value(kind, scopes, depth), self.simple(kind, scopes));
                 of_nullable(&a, &b, kind == Kind::Text, self.random)
             }
             _ => column.unwrap_or_else(|| self.constant(kind)),
@@ -148,7 +153,7 @@ impl Generator<'_> {
             4 => format!("{} IS {}NULL", self.value(kind, scopes, depth), self.pick(&["", "NOT "])),
             5 => format!("{} IN ({}, {})", self.value(kind, scopes, depth), self.constant(kind), self.constant(kind)),
             6 => {
-                let (a, b) = (self.value(kind, scopes, depth), self.value(kind, scopes, 0));
+                let (a, b) = (self.value(kind, scopes, depth), self.simple(kind, scopes));
                 is_nullable(&a, &b, self.random)
             }
             _ => format!("{} {} {}", self.value(kind, scopes, depth), self.pick(&["=", "<>", "<", "<=", ">", ">="]), self.value(kind, scopes, depth)),
@@ -466,6 +471,7 @@ struct Outcome {
     only_fails_in_duckdb: usize,
     /// A subquery had several rows for a value. It's up to us what happens if no row of the outer query needs that.
     has_several_rows: usize,
+    needs_memory: usize,
     wrong: Reasons,
 }
 
@@ -510,6 +516,8 @@ fn compare(ways: &Ways, seed: u64, queries: &[String], expected: Vec<Result<Vec<
                     outcome.unsupported.add(reason, query);
                 }
                 (Ok(_), Err(runtime::Error::Compiler(compiler::Error::SeveralRows))) => outcome.has_several_rows += 1,
+                // Without some of the optimizations, a few have billions of rows on the way.
+                (Ok(_), Err(runtime::Error::QueryMemory(_))) => outcome.needs_memory += 1,
                 (Ok(rows), ours) => match catch_unwind(AssertUnwindSafe(|| check(&named, ours, rows))) {
                     Ok(()) => outcome.same += 1,
                     Err(error) => {
@@ -560,11 +568,12 @@ pub fn compare_without_each(name: &str, query: impl Fn(&mut Random, &[&str]) -> 
 
 fn random_subqueries(correlated: Correlated) {
     let queries = |random: &mut Random| (0..100).map(|i| Generator { random, correlated, aliases: 0 }.statement(i % 6)).collect();
-    let Outcome { same, unsupported, only_fails_in_duckdb, has_several_rows, wrong } = compare_random(&format!("{correlated:?}"), all_ways, queries);
+    let Outcome { same, unsupported, only_fails_in_duckdb, has_several_rows, needs_memory, wrong } = compare_random(&format!("{correlated:?}"), all_ways, queries);
     println!("{same} are the same, {only_fails_in_duckdb} only fail in DuckDB, and these aren't supported: {unsupported:#?}");
     assert!(wrong.0.is_empty(), "these are wrong: {wrong:#?}");
     assert!(same > 10 * only_fails_in_duckdb, "too many of them fail in DuckDB");
     assert!(same > 100 * has_several_rows, "{has_several_rows} of them fail because of several rows");
+    assert!(same > 100 * needs_memory, "{needs_memory} of them need too much memory");
 }
 
 /// `SUBQUERY_SEED` and `SUBQUERY_SETS` are for longer hunts.

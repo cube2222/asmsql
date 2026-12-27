@@ -283,7 +283,9 @@ pub fn cast(value: Expr, ty: Type) -> Result<Expr> {
         // The largest power of 10 that fits in 64 bits.
         (Decimal { scale: from, .. }, Int32 | Int64 | Decimal { .. }) if from - scale(ty) <= 18 => Ok(converted(without_digits(value, from - scale(ty)), ty)),
         (from, to) if is_day(from) && is_day(to) => Ok(moment(value, to)),
-        (List(_), List(to)) => lists::cast(value, *to),
+        (List(_), List(to)) => lists::cast(value, *to, false),
+        (List(_), Text) => lists::as_text(value),
+        (Json, List(to)) => lists::of_json(value, *to, false),
         (List(_), _) | (_, List(_)) => unsupported(format!("casting {} to {ty}", value.ty)),
         (Json, Text) => Ok(value.as_text(ty)),
         (Json, to) if can_parse(to) => Ok(Expr::json(json_cast(to), value)),
@@ -303,6 +305,8 @@ pub fn try_cast(value: Expr, ty: Type) -> Result<Expr> {
         (from, to) if from == to => Ok(value),
         (Type::Text, to) if can_parse(to) => Ok(Expr::parsed_or_null(value, to)),
         (Type::Json, to) if can_parse(to) && to != Type::Text => Ok(Expr::json_or_null(json_cast(to), value)),
+        (Type::Json, Type::List(to)) => lists::of_json(value, *to, true),
+        (Type::List(_), Type::List(to)) => lists::cast(value, *to, true),
         (from, to) => {
             let is_fallible = value.is_fallible();
             let cast = cast(value, to)?;
@@ -337,6 +341,7 @@ fn needed_where(expr: Expr, condition: &Expr) -> Expr {
     }
     match expr.kind {
         ExprKind::Concat(_) | ExprKind::OfRow { .. } => expr.map_parts(|part| null_unless(part.clone(), condition)),
+        ExprKind::EachValue { .. } => null_unless(expr, condition),
         _ => expr.map_parts(|part| needed_where(part.clone(), condition)),
     }
 }
@@ -345,6 +350,11 @@ fn needed_where(expr: Expr, condition: &Expr) -> Expr {
 fn null_unless(part: Expr, condition: &Expr) -> Expr {
     match part.is_fallible() {
         false => part,
+        // Without a list, there's nothing to calculate.
+        true if let ExprKind::EachValue { list, value } = &part.kind && value.is_fallible() => {
+            let list = Expr::case(condition.clone(), null_unless((**list).clone(), condition), Expr::null(list.ty));
+            Expr::each_value(list, (**value).clone())
+        }
         true if part.has_made() => part.map_parts(|part| null_unless(part.clone(), condition)),
         true => {
             let null = Expr::null(part.ty);

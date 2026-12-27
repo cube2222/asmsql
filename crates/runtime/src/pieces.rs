@@ -64,14 +64,16 @@ impl<'a> PieceRoom<'a> {
         }
         let mut before = null();
         for piece in unsafe { pieces::pieces_of(*part) } {
-            let [bytes, rest] = unsafe { Piece::bytes(piece, separator.bytes()) };
-            let len = bytes.len() + rest.len();
+            let parts = unsafe { Piece::bytes(piece, separator.bytes()) };
+            let len = parts.iter().map(|part| part.len()).sum::<usize>();
             let new = self.texts.allocate((size_of::<Piece>() + len).next_multiple_of(8))?.cast::<Piece>();
             unsafe {
                 new.write(Piece { before, place: (*piece).place, len: len as u32, room: len.max(1) as u32 });
-                let to = new.add(1).cast::<u8>();
-                to.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
-                to.add(bytes.len()).copy_from_nonoverlapping(rest.as_ptr(), rest.len());
+                let mut to = new.add(1).cast::<u8>();
+                for part in parts {
+                    to.copy_from_nonoverlapping(part.as_ptr(), part.len());
+                    to = to.add(part.len());
+                }
             }
             before = new;
         }
@@ -170,9 +172,8 @@ impl<'a> Finisher<'a> {
         for Pieces { found, .. } in &mut groups[..slots.len()] {
             // The last one was found first, unless several threads had some.
             found.reverse();
-            if !found.is_sorted_by_key(|(place, _)| *place) {
-                found.sort_unstable_by_key(|(place, _)| *place);
-            }
+            // Those of each thread are in order, and this makes use of that.
+            found.sort_by_key(|(place, _)| *place);
             let bytes = found.iter().map(|(_, piece)| unsafe { Piece::bytes(*piece, self.separator) });
             let len = bytes.clone().flatten().map(<[u8]>::len).sum::<usize>();
             u32::try_from(len).map_err(|_| crate::Error::TextTooLong)?;

@@ -10,7 +10,7 @@ use super::{
 };
 use crate::{
     Arithmetic, Bounds, Check, ColumnType, ConstantText, Exact, Field, FieldType, Input, Layout, Loop, Pipeline, Step, Text, TextPart, TextVars, Type, Value, compare_texts,
-    WindowState, compare_with, conversion_can_fail, hash, pieces::Pieces,
+    WindowState, compare_with, conversion_can_fail, hash, pieces::{Content, Pieces},
 };
 use backend::{BitRange, Builder, Cond, D, D2, Label, Mask, P, S4, Val, Var, X};
 use std::{collections::{BTreeMap, HashMap}, mem::offset_of};
@@ -777,18 +777,35 @@ impl Generator<'_> {
                 let value = value.each_ref().map(|value| get(value).number);
                 return self.raise_text(*field, value, *largest, &self.steps[number + 1..]);
             }
-            Step::AppendText { field, text, separator } => return self.append_text(*field, *text, separator, &self.steps[number + 1..]),
-            Step::OnlyPiece { out, text, separator } => {
-                let present = get(&text[0]).present.map(|present| f.variable(present));
-                let (text, place) = (self.text(*text), self.place_of_row());
+            Step::AppendText { field, text, separator, is_item } => return self.append_text(*field, *text, separator, *is_item, &self.steps[number + 1..]),
+            Step::OnlyPiece { out, text, separator, is_item } => {
+                let ((content, present), place) = (self.content(*text, *is_item), self.place_of_row());
+                let present = present.map(|present| self.f.variable(present));
                 self.keep_values(&self.steps[number + 1..]);
-                let piece = self.pieces.expect("there are some").single(self.f, text, present, place, separator);
+                let piece = self.pieces.expect("there are some").single(self.f, content, present, place, separator);
                 (out, some(piece))
             }
-            Step::OnlyShort { out, text, is_last } => {
-                let Scalar { number: first, present } = get(&text[0]);
-                let place = is_last.then(|| self.place_of_row());
-                (out, some(Pieces::only(self.f, first, present, place)))
+            Step::Item { out, value, ty, is_second } => {
+                let Scalar { number, present } = get(value);
+                let zero = f.constant::<X>(0);
+                let present = present.unwrap_or_else(|| f.constant::<X>(1));
+                let number = f.select_x(present, Cond::Ne, zero, number, zero);
+                // The length comes first, then the number with 4 or 8 bytes, and 1 if it isn't null.
+                (out, some(match (ty, is_second) {
+                    (_, false) => {
+                        let len = f.constant::<X>(ty.width() as u64 + 1);
+                        f.add_x_lsl(len, number, 32)
+                    }
+                    (ColumnType::Int32, true) => present,
+                    (_, true) => {
+                        let high = f.lsr_x(number, 32);
+                        f.add_x_lsl(high, present, 32)
+                    }
+                }))
+            }
+            Step::OnlyShort { out, text, is_last, is_item } => {
+                let ((content, present), place) = (self.content(*text, *is_item), is_last.then(|| self.place_of_row()));
+                (out, some(Pieces::only(self.f, content, present, place)))
             }
             Step::MergePieces { field, part, separator } => {
                 let part = part.each_ref().map(|value| f.variable(get(value).number));
@@ -1269,9 +1286,16 @@ impl Generator<'_> {
         self.f.variable(place)
     }
 
-    fn append_text(&mut self, field: usize, text: [Value; 2], separator: &ConstantText, later: &[Step]) {
-        let present = self.values[&text[0]].present.map(|present| self.f.variable(present));
-        let (text, place) = (self.text(text), self.place_of_row());
+    /// What a row adds to its group, and whether it does, if that's not certain.
+    fn content(&mut self, text: [Value; 2], is_item: bool) -> (Content, Option<Val<X>>) {
+        let present = self.values[&text[0]].present;
+        let text = self.text(text);
+        if is_item { (Content::item(self.f, text, present), None) } else { (Content::text(self.f, text), present) }
+    }
+
+    fn append_text(&mut self, field: usize, text: [Value; 2], separator: &ConstantText, is_item: bool, later: &[Step]) {
+        let ((content, present), place) = (self.content(text, is_item), self.place_of_row());
+        let present = present.map(|present| self.f.variable(present));
         self.keep_values(later);
         let (f, group) = (&mut *self.f, self.table.as_ref().unwrap().group);
         let done = f.label();
@@ -1280,7 +1304,7 @@ impl Generator<'_> {
         }
         let part = f.add_bytes(group, self.made.fields[field].offset);
         let part = f.variable(part);
-        self.pieces.expect("there are some").append(f, part, text, place, separator);
+        self.pieces.expect("there are some").append(f, part, content, place, separator);
         f.jump(done);
         f.place(done);
     }

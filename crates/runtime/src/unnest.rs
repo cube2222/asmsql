@@ -255,7 +255,7 @@ impl UnnestBatch<'_, '_> {
                 if let Some(positions) = positions {
                     all = buffers.picked[column].pick(all, shared.lists[*list].ty, positions);
                 }
-                ColumnBatch { values: shared.functions.calculate(&mut buffers.results, column, all.values.cast(), positions.map_or(*count, <[u32]>::len)), ..all }
+                ColumnBatch { values: shared.functions.calculate(&mut buffers.results, column, all.values.cast(), positions.map_or(*count, <[u32]>::len))?, ..all }
             }
             UnnestColumn::Place => {
                 let places = &mut buffers.places;

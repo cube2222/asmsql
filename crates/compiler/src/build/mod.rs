@@ -330,7 +330,7 @@ impl Table<'_> {
 
     /// Whether making a column can fail, which happens before any pipeline that needs it.
     fn can_fail(&self) -> bool {
-        self.columns.iter().filter_map(|column| column.made.as_ref()).any(|made| made.pipeline.can_fail())
+        self.columns.iter().filter_map(|column| column.made.as_ref()).any(|made| made.can_fail())
     }
 
     /// Whether loops have to skip rows that don't pass the filter.

@@ -18,6 +18,7 @@
 //!
 //! The first 4 bytes of a string are always next to its length, so how many values there are is known without looking at the list itself.
 
+mod concat;
 mod find;
 mod items;
 mod look;
@@ -25,6 +26,7 @@ mod make;
 mod order;
 
 use super::{ConstantText, NEW_TEXT_SLACK, Text, TextVars, WorkSize};
+pub use concat::{Joined, SplitItems};
 pub use items::{item, kernel as item_kernel};
 pub use look::{ListVars, add_entries, bit};
 pub use make::kernel as make_kernel;
@@ -33,7 +35,7 @@ use backend::{Builder, P, Val, Var, X};
 use std::{fmt, ops::Range};
 
 /// If it's set, there are nulls.
-const HAS_NULLS: u32 = 1 << 31;
+pub const HAS_NULLS: u32 = 1 << 31;
 
 /// Before the entries.
 const START: usize = 4;
@@ -248,6 +250,10 @@ pub enum ListKind {
     OfSortKey,
     /// The list of what `array_agg` has collected, see [`items`].
     OfItems,
+    /// The texts of a list as a single one.
+    Joined(Joined),
+    /// This is about a text: its parts, as if `array_agg` had collected them.
+    SplitItems(SplitItems),
 }
 
 impl ListFunction {
@@ -257,7 +263,7 @@ impl ListFunction {
             ListKind::Length | ListKind::Position(_) | ListKind::FirstNull => Type::Int64,
             ListKind::Get(_) => self.of,
             ListKind::Slice(..) | ListKind::OfSortKey | ListKind::OfItems => Type::list(self.of),
-            ListKind::SortKey { .. } => Type::Text,
+            ListKind::SortKey { .. } | ListKind::Joined(_) | ListKind::SplitItems(_) => Type::Text,
         }
     }
 
@@ -270,7 +276,7 @@ impl ListFunction {
 
     /// Whether it writes new strings.
     pub fn makes_text(&self) -> bool {
-        matches!(self.kind, ListKind::Slice(..) | ListKind::SortKey { .. } | ListKind::OfItems)
+        matches!(self.kind, ListKind::Slice(..) | ListKind::SortKey { .. } | ListKind::OfItems | ListKind::Joined(_) | ListKind::SplitItems(_))
     }
 
     /// A simple version, for tests and constants. Only for functions whose result is a number.
@@ -284,7 +290,7 @@ impl ListFunction {
             ListKind::Any(op, item) => list.iter().flatten().any(|other| op.holds(order_of(item.item(), other, self.of), 0)) as i64,
             ListKind::Position(item) => list.iter().position(|other| other == Some(item.item())).map_or(0, |number| number as i64 + 1),
             ListKind::FirstNull => list.iter().position(|other| other.is_none()).map_or(0, |number| number as i64 + 1),
-            ListKind::Slice(..) | ListKind::SortKey { .. } | ListKind::OfSortKey | ListKind::OfItems => unreachable!("the result is a string"),
+            _ => unreachable!("the result is a string"),
         }
     }
 
@@ -304,6 +310,8 @@ impl ListFunction {
                 key
             }
             ListKind::OfItems => items::simple_list(self.of, text),
+            ListKind::Joined(joined) => joined.apply(list.iter().map(|item| item.map(|item| if let Item::Bytes(bytes) = item { bytes } else { unreachable!("it's a list of texts") }))),
+            ListKind::SplitItems(split) => split.apply(text),
             ListKind::OfSortKey => {
                 let (rest, len) = text.split_last_chunk::<4>().expect("there's a list in it");
                 rest[rest.len() - u32::from_le_bytes(*len) as usize..].to_vec()
@@ -314,10 +322,12 @@ impl ListFunction {
 
     /// How much memory it needs for new strings, for lists with these lengths.
     pub fn work_size(&self, lens: impl Iterator<Item = usize>) -> WorkSize {
-        let strings: usize = match self.kind {
+        let strings: usize = match &self.kind {
             ListKind::Slice(..) => lens.map(|len| len.max(START)).sum(),
-            ListKind::SortKey { with_list } => lens.map(|len| order::longest(len, with_list)).sum(),
+            ListKind::SortKey { with_list } => lens.map(|len| order::longest(len, *with_list)).sum(),
             ListKind::OfItems => lens.map(|len| items::longest(self.of, len)).sum(),
+            ListKind::Joined(joined) => lens.map(|len| joined.longest(len)).sum(),
+            ListKind::SplitItems(split) => lens.map(|len| split.longest(len)).sum(),
             _ => return WorkSize::default(),
         };
         WorkSize { strings: strings + NEW_TEXT_SLACK, ..WorkSize::default() }
@@ -326,6 +336,8 @@ impl ListFunction {
     pub fn memory(&self) -> Vec<Range<usize>> {
         match &self.kind {
             ListKind::Any(_, ConstantItem::Bytes(bytes)) | ListKind::Position(ConstantItem::Bytes(bytes)) => vec![bytes.memory()],
+            ListKind::Joined(Joined { separator, null, .. }) => null.iter().chain([separator]).map(ConstantText::memory).collect(),
+            ListKind::SplitItems(SplitItems { separator, null }) => separator.iter().chain(null).map(ConstantText::memory).collect(),
             _ => vec![],
         }
     }
@@ -346,7 +358,7 @@ impl ListFunction {
             ListKind::Any(op, item) => find::any(f, self.of, list, *op, &find::Wanted::Constant(item)),
             ListKind::Position(item) => find::position(f, self.of, list, &find::Wanted::Constant(item)),
             ListKind::FirstNull => find::first_null(f, self.of, list),
-            ListKind::Slice(..) | ListKind::SortKey { .. } | ListKind::OfSortKey | ListKind::OfItems => unreachable!("the result is a string"),
+            _ => unreachable!("the result is a string"),
         }
     }
 
@@ -371,6 +383,8 @@ impl ListFunction {
             }
             ListKind::SortKey { with_list } => order::emit(f, self.of, list, *with_list, strings),
             ListKind::OfItems => items::emit(f, self.of, list, strings),
+            ListKind::Joined(joined) => joined.emit(f, list, strings),
+            ListKind::SplitItems(split) => split.emit(f, list, strings),
             _ => unreachable!("it isn't a new string"),
         }
     }
@@ -390,6 +404,8 @@ pub enum ListRow {
     Make(usize),
     /// What `array_agg` collects for a value, see [`items`].
     Item,
+    /// The values of both lists.
+    Concat,
 }
 
 impl ListRow {
@@ -400,6 +416,7 @@ impl ListRow {
             ListRow::Any(_) | ListRow::Position => 1 + of.is_text() as usize,
             ListRow::Make(count) => if of.is_text() { count } else { 0 },
             ListRow::Item => of.is_text() as usize,
+            ListRow::Concat => 2,
         }
     }
 
@@ -410,6 +427,7 @@ impl ListRow {
             ListRow::Any(_) | ListRow::Position => !of.is_text() as usize,
             ListRow::Make(count) => if of.is_text() { 0 } else { count },
             ListRow::Item => !of.is_text() as usize,
+            ListRow::Concat => 0,
         }
     }
 
@@ -418,7 +436,7 @@ impl ListRow {
             ListRow::Has | ListRow::Any(_) => Type::Boolean,
             ListRow::Get => of,
             ListRow::Position => Type::Int64,
-            ListRow::Slice | ListRow::Make(_) => Type::list(of),
+            ListRow::Slice | ListRow::Make(_) | ListRow::Concat => Type::list(of),
             ListRow::Item => Type::Text,
         }
     }
@@ -432,7 +450,7 @@ impl ListRow {
             ListRow::Slice => ListKind::Slice(numbers[0], numbers[1]),
             ListRow::Any(op) => ListKind::Any(op, item()?),
             ListRow::Position => ListKind::Position(item()?),
-            ListRow::Make(_) | ListRow::Item => return None,
+            ListRow::Make(_) | ListRow::Item | ListRow::Concat => return None,
         };
         Some(ListFunction { of, kind })
     }
@@ -450,18 +468,21 @@ impl ListRow {
             ListRow::Slice => texts() + rows * START + NEW_TEXT_SLACK,
             ListRow::Make(count) => texts() + rows * make::size_without_texts(of, count) + NEW_TEXT_SLACK,
             ListRow::Item if of.is_text() => texts() + rows * END_WIDTH + NEW_TEXT_SLACK,
+            ListRow::Concat => values.chunks_exact(width.max(1)).map(|row| concat::longest(self.bytes(of, row))).sum::<usize>() + NEW_TEXT_SLACK,
             _ => 0,
         }
     }
 
     /// Whether the result of a row could be longer than a string can be.
     pub fn is_too_long(self, of: Type, row: &[u64]) -> bool {
-        let more = match self {
-            ListRow::Make(count) => make::size_without_texts(of, count),
-            ListRow::Item => END_WIDTH,
+        let bytes = self.bytes(of, row);
+        let longest = match self {
+            ListRow::Make(count) => bytes + make::size_without_texts(of, count),
+            ListRow::Item => bytes + END_WIDTH,
+            ListRow::Concat => concat::longest(bytes),
             _ => return false,
         };
-        u32::try_from(self.bytes(of, row) + more).is_err()
+        u32::try_from(longest).is_err()
     }
 
     /// For those whose result is a number.
@@ -472,7 +493,7 @@ impl ListRow {
             ListRow::Get => look::number(f, of, texts[0], numbers[0].fixed()),
             ListRow::Position => find::position(f, of, texts[0], &wanted()),
             ListRow::Any(op) => find::any(f, of, texts[0], op, &wanted()),
-            ListRow::Slice | ListRow::Make(_) | ListRow::Item => unreachable!("the result is a text"),
+            ListRow::Slice | ListRow::Make(_) | ListRow::Item | ListRow::Concat => unreachable!("the result is a text"),
         }
     }
 
@@ -481,9 +502,16 @@ impl ListRow {
         match self {
             ListRow::Get => look::text(f, texts[0], numbers[0].fixed()),
             ListRow::Slice => make::slice(f, of, texts[0], [numbers[0].fixed(), numbers[1].fixed()], strings),
+            ListRow::Concat => concat::concat(f, of, [texts[0], texts[1]], strings),
             _ => unreachable!("the result is a number, or it has a kernel of its own"),
         }
     }
+}
+
+/// The values of both lists. A simple version.
+pub fn simple_concat(of: Type, lists: [&[u8]; 2]) -> Vec<u8> {
+    let items: Vec<Option<Item>> = lists.iter().flat_map(|list| List::new(of, list).iter()).collect();
+    list_of(of, &items)
 }
 
 /// The number of the value at a place, counted from 0.
@@ -539,6 +567,8 @@ impl fmt::Debug for ListFunction {
             ListKind::SortKey { with_list } => write!(f, "SortKey({of}, {with_list})"),
             ListKind::OfSortKey => write!(f, "OfSortKey({of})"),
             ListKind::OfItems => write!(f, "OfItems({of})"),
+            ListKind::Joined(joined) => write!(f, "{joined:?}"),
+            ListKind::SplitItems(split) => write!(f, "{split:?}"),
         }
     }
 }

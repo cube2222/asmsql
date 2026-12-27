@@ -4,7 +4,7 @@
 
 use crate::{
     Arithmetic, BestText, Bounds, Check, Code, ColumnType, Error, Input, Layout, Loop, Packed, Pipeline, Result, Step, Text, TextFunction, TextPart, Value, converted,
-    error_at, float_order, from_float_order, hash, merged_spread, pieces::{Piece, simple_piece}, plan::NO_RESULT, print::printed,
+    Type, error_at, float_order, from_float_order, hash, lists::{Item, item}, merged_spread, pieces::{Piece, simple_piece}, plan::NO_RESULT, print::printed,
 };
 use std::{cmp::Ordering, collections::{BTreeMap, HashMap}, ptr::null};
 
@@ -368,24 +368,30 @@ impl Row<'_> {
                     }
                     continue;
                 }
-                Step::AppendText { field, text, separator } => {
-                    if let Some(text) = text_of(text.map(|part| values[&part])) {
+                Step::AppendText { field, text, separator, is_item } => {
+                    if let Some(bytes) = added_text(text_of(text.map(|part| values[&part])), *is_item) {
                         let group = results.table.get_mut(self.group.as_ref().unwrap()).unwrap();
                         let start = group.len() + field - self.layout.fields.len();
-                        results.pieces.push(simple_piece(group[start + 1] as *const Piece, results.place + self.row as u64, text_bytes(&text), separator.bytes()));
+                        results.pieces.push(simple_piece(group[start + 1] as *const Piece, results.place + self.row as u64, &bytes, separator.bytes()));
                         group[start + 1] = results.pieces.last().unwrap().as_ptr() as i64;
                     }
                     continue;
                 }
-                Step::OnlyPiece { out, text, separator } => {
-                    let piece = text_of(text.map(|part| values[&part])).map(|text| {
-                        results.pieces.push(simple_piece(null(), results.place + self.row as u64, text_bytes(&text), separator.bytes()));
+                Step::OnlyPiece { out, text, separator, is_item } => {
+                    let piece = added_text(text_of(text.map(|part| values[&part])), *is_item).map(|bytes| {
+                        results.pieces.push(simple_piece(null(), results.place + self.row as u64, &bytes, separator.bytes()));
                         results.pieces.last().unwrap().as_ptr() as i64
                     });
                     (out, Some(piece.unwrap_or(0)))
                 }
                 // Short texts are pieces as well here.
                 Step::OnlyShort { out, .. } => (out, Some(0)),
+                Step::Item { out, value, ty, is_second } => {
+                    let value = values[value];
+                    let bytes = [&value.unwrap_or(0).to_le_bytes()[..ty.width()], &[value.is_some() as u8]].concat();
+                    let Text { first, rest } = Text::new(&bytes);
+                    (out, Some(if *is_second { rest } else { first } as i64))
+                }
                 Step::MergePieces { field, part, .. } => {
                     let group = results.table.get_mut(self.group.as_ref().unwrap()).unwrap();
                     let start = group.len() + field - self.layout.fields.len();
@@ -468,6 +474,12 @@ fn is_good_enough(words: &[u64], texts: &[(usize, Text, bool)], bound: &[u64]) -
 fn text_of(numbers: [Option<i64>; 2]) -> Option<Text> {
     let [first, rest] = numbers;
     Some(Text { first: first? as u64, rest: rest? as u64 })
+}
+
+/// What a row adds to the texts of a group, which is never nothing if it's an item.
+fn added_text(text: Option<Text>, is_item: bool) -> Option<Vec<u8>> {
+    let bytes = text.as_ref().map(text_bytes);
+    if is_item { Some(item(Type::Text, bytes.map(Item::Bytes))) } else { bytes.map(<[u8]>::to_vec) }
 }
 
 /// Whoever made the numbers of the string has to keep its bytes.

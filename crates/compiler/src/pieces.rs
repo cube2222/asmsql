@@ -18,6 +18,7 @@
 use crate::{
     ConstantText, FieldType, Layout, SHORT_TEXT, TEXT_SLACK, Text,
     decode_text::copy,
+    lists::HAS_NULLS,
     text::{address, length, text_at},
 };
 use backend::{Builder, Cond, Function, P, Val, Var, X};
@@ -43,6 +44,9 @@ pub struct Far {
     pub text: Text,
     /// The next one that has to be copied, or null.
     pub next: *mut Piece,
+    /// See [`Content::head`], and how many bytes of it there are.
+    pub head: u32,
+    pub head_len: u32,
 }
 
 /// Two parts of a group.
@@ -98,17 +102,17 @@ fn size_of_piece(room: usize) -> usize {
 }
 
 impl Piece {
-    /// Its bytes, and what comes after them.
+    /// Its bytes, with what comes before and after them.
     ///
     /// # Safety
     /// It has to be there for as long as the result is used.
-    pub unsafe fn bytes<'a>(piece: *const Piece, separator: &'a [u8]) -> [&'a [u8]; 2] {
+    pub unsafe fn bytes<'a>(piece: *const Piece, separator: &'a [u8]) -> [&'a [u8]; 3] {
         unsafe {
             if (*piece).room > 0 {
-                return [std::slice::from_raw_parts(piece.add(1).cast(), (*piece).len as usize), &[]];
+                return [&[], std::slice::from_raw_parts(piece.add(1).cast(), (*piece).len as usize), &[]];
             }
-            let text = &*piece.add(1).cast::<Text>();
-            [text.bytes(), separator]
+            let far = &*piece.add(1).cast::<Far>();
+            [std::slice::from_raw_parts((&raw const far.head).cast(), far.head_len as usize), far.text.bytes(), separator]
         }
     }
 }
@@ -170,17 +174,62 @@ pub struct Pieces {
     pub shift: Var<X>,
 }
 
+/// What a row adds to its group.
+#[derive(Clone, Copy)]
+pub struct Content {
+    text: [Var<X>; 2],
+    /// Four bytes that come before the text: its length, for [items](crate::lists::item) of `array_agg`.
+    head: Option<Var<X>>,
+    /// How many bytes both have.
+    len: Var<X>,
+}
+
+const HEAD_OF_ITEM: usize = 4;
+
+impl Content {
+    pub fn text(f: &mut Builder, text: [Var<X>; 2]) -> Content {
+        let len = length(f, text[0]);
+        Content { text, head: None, len: f.variable(len) }
+    }
+
+    /// A text as an item, also if it's null.
+    pub fn item(f: &mut Builder, text: [Var<X>; 2], present: Option<Val<X>>) -> Content {
+        let (mut len, mut head) = (length(f, text[0]), length(f, text[0]));
+        if let Some(present) = present {
+            let (zero, null) = (f.constant::<X>(0), f.constant::<X>(HAS_NULLS as u64));
+            len = f.select_x(present, Cond::Ne, zero, len, zero);
+            head = f.select_x(present, Cond::Ne, zero, head, null);
+        }
+        let len = f.add_x_imm(len, HEAD_OF_ITEM);
+        Content { text, head: Some(f.variable(head)), len: f.variable(len) }
+    }
+
+    /// Both numbers of the whole content as a text, which is only right if it's a short one.
+    fn numbers(self, f: &mut Builder) -> [Val<X>; 2] {
+        let Some(head) = self.head else { return self.text.map(|number| number.fixed()) };
+        let [first, rest] = self.text;
+        let (start, last) = (f.lsr_x(first, 32), f.lsl_x(rest, 32));
+        let (rest, zero, only_head) = (f.orr_x(start, last), f.constant::<X>(0), f.compare_x_imm(self.len, Cond::Eq, HEAD_OF_ITEM));
+        // There can be anything in place of a null.
+        [f.add_x_lsl(self.len, head, 32), f.select_x(only_head, Cond::Eq, zero, rest, zero)]
+    }
+
+    /// How long the text itself is.
+    fn text_len(self, f: &mut Builder) -> Val<X> {
+        if self.head.is_some() { f.sub_x_imm(self.len, HEAD_OF_ITEM) } else { self.len.fixed() }
+    }
+}
+
 impl Pieces {
     fn take(self, f: &mut Builder, bytes: Val<X>) {
         let after = f.add_p(self.next, bytes);
         f.set(self.next, after);
     }
 
-    /// Appends a text to those of a group, whose three fields are at this address. This starts new blocks.
-    pub fn append(self, f: &mut Builder, part: Var<P>, text: [Var<X>; 2], place: Var<X>, separator: &ConstantText) {
+    /// Appends something to what a group has, whose three fields are at this address. This starts new blocks.
+    pub fn append(self, f: &mut Builder, part: Var<P>, content: Content, place: Var<X>, separator: &ConstantText) {
         let (short, no_other, new, far, fill, done) = (f.label(), f.label(), f.label(), f.label(), f.label(), f.label());
-        let len = length(f, text[0]);
-        let len = f.variable(len);
+        let len = content.len;
         let size = f.add_x_imm(len, separator.bytes().len());
         let size = f.variable(size);
         self.no_only(f, part, separator);
@@ -235,18 +284,19 @@ impl Pieces {
 
         f.place(far);
         let start = f.get(self.next);
-        self.write_far(f, before.fixed(), place.fixed(), text);
+        self.write_far(f, before.fixed(), place.fixed(), content);
         f.str_p(start, part, 8);
         f.jump(done);
 
         f.place(short);
-        f.stp_x(text[0], text[1], part, 0);
+        let [first, rest] = content.numbers(f);
+        f.stp_x(first, rest, part, 0);
         let only = f.add_x_imm(place, 1);
         f.str_x(only, part, offset_of!(Texts, only));
         f.jump(done);
 
         f.place(fill);
-        fill_in(f, to, text, len, separator);
+        fill_in(f, to, content, separator);
         f.place(done);
     }
 
@@ -260,9 +310,8 @@ impl Pieces {
         f.place(several);
         let (first, rest) = f.ldp_x(part, 0);
         let text = [f.variable(first), f.variable(rest)];
-        let len = length(f, text[0]);
-        let len = f.variable(len);
-        let (size, place, zero) = (f.add_x_imm(len, separator.bytes().len()), f.sub_x_imm(only, 1), f.constant::<X>(0));
+        let content = Content::text(f, text);
+        let (size, place, zero) = (f.add_x_imm(content.len, separator.bytes().len()), f.sub_x_imm(only, 1), f.constant::<X>(0));
         let room = room_after_only(separator.bytes().len());
         let (room, bytes) = (f.constant::<X>(room as u64), f.constant::<X>(size_of_piece(room) as u64));
         self.write_head(f, zero, place, size, room);
@@ -272,31 +321,29 @@ impl Pieces {
         f.stp_x(zero, start, part, 0);
         f.str_x(zero, part, offset_of!(Texts, only));
         self.take(f, bytes);
-        fill_in(f, to, text, len, separator);
+        fill_in(f, to, content, separator);
         f.jump(done);
         f.place(done);
     }
 
-    /// The first or the last field of a group that only has this text, unless `present` is 0. The one between them is [`Pieces::single`].
-    pub fn only(f: &mut Builder, first: Val<X>, present: Option<Val<X>>, place: Option<Var<X>>) -> Val<X> {
-        let first = f.variable(first);
-        let (len, short, zero) = (length(f, first), f.constant::<X>(SHORT_TEXT as u64), f.constant::<X>(0));
-        let field = place.map_or(first.fixed(), |place| f.add_x_imm(place, 1));
-        let field = f.select_x(len, Cond::BelowEq, short, field, zero);
+    /// The first or the last field of a group that only has this, unless `present` is 0. The one between them is [`Pieces::single`].
+    pub fn only(f: &mut Builder, content: Content, present: Option<Val<X>>, place: Option<Var<X>>) -> Val<X> {
+        let field = place.map(|place| f.add_x_imm(place, 1)).unwrap_or_else(|| content.numbers(f)[0]);
+        let (short, zero) = (f.constant::<X>(SHORT_TEXT as u64), f.constant::<X>(0));
+        let field = f.select_x(content.len, Cond::BelowEq, short, field, zero);
         present.map_or(field, |present| f.select_x(present, Cond::Ne, zero, field, zero))
     }
 
     /// The second field: a number of a short text, or the address of a new piece. This starts new blocks.
-    pub fn single(self, f: &mut Builder, text: [Var<X>; 2], present: Option<Var<X>>, place: Var<X>, separator: &ConstantText) -> Val<X> {
+    pub fn single(self, f: &mut Builder, content: Content, present: Option<Var<X>>, place: Var<X>, separator: &ConstantText) -> Val<X> {
         let (far, long, done) = (f.label(), f.label(), f.label());
         let zero = f.mov_x_imm(0);
         let (none, result) = (f.constant::<X>(0), f.variable(zero));
         if let Some(present) = present {
             f.branch_zero(present, done);
         }
-        let len = length(f, text[0]);
-        let len = f.variable(len);
-        let rest = f.get(text[1]);
+        let len = content.len;
+        let [_, rest] = content.numbers(f);
         f.set(result, rest);
         f.branch_x_imm(len, Cond::Above, SHORT_TEXT, long);
         f.jump(done);
@@ -312,10 +359,10 @@ impl Pieces {
         self.write_head(f, none, place.fixed(), size, size);
         let bytes = whole_size(f, size);
         self.take(f, bytes);
-        fill_in(f, to, text, len, separator);
+        fill_in(f, to, content, separator);
         f.jump(done);
         f.place(far);
-        self.write_far(f, none, place.fixed(), text);
+        self.write_far(f, none, place.fixed(), content);
         f.jump(done);
         f.place(done);
         f.get(result)
@@ -327,7 +374,8 @@ impl Pieces {
         f.branch_zero(more[2], several);
         let place = f.sub_x_imm(more[2], 1);
         let place = f.variable(place);
-        self.append(f, part, [more[0], more[1]], place, separator);
+        let content = Content::text(f, [more[0], more[1]]);
+        self.append(f, part, content, place, separator);
         f.jump(done);
         f.place(several);
         let any = f.orr_x(more[0], more[1]);
@@ -356,12 +404,18 @@ impl Pieces {
         f.str_w(room, self.next, offset_of!(Piece, room));
     }
 
-    fn write_far(self, f: &mut Builder, before: Val<X>, place: Val<X>, [first, rest]: [Var<X>; 2]) {
+    fn write_far(self, f: &mut Builder, before: Val<X>, place: Val<X>, content: Content) {
+        let [first, rest] = content.text;
         let [len, room] = [1, 0].map(|number| f.constant::<X>(number));
         self.write_head(f, before, place, len, room);
         let after = f.add_p_imm(self.next, HEAD);
         f.stp_x(first, rest, after, 0);
         f.str_p(self.far, self.next, HEAD + offset_of!(Far, next));
+        let head_len = f.constant::<X>(if content.head.is_some() { HEAD_OF_ITEM as u64 } else { 0 });
+        f.str_w(head_len, self.next, HEAD + offset_of!(Far, head_len));
+        if let Some(head) = content.head {
+            f.str_w(head, self.next, HEAD + offset_of!(Far, head));
+        }
         let start = f.get(self.next);
         f.set(self.far, start);
         let size = f.constant::<X>(FAR as u64);
@@ -376,8 +430,15 @@ fn whole_size(f: &mut Builder, room: Val<X>) -> Val<X> {
     f.and_x(bytes, rest)
 }
 
-/// Writes a text and a separator to this address.
-fn fill_in(f: &mut Builder, to: Var<P>, [first, rest]: [Var<X>; 2], len: Var<X>, separator: &ConstantText) {
+/// Writes something and a separator to this address.
+fn fill_in(f: &mut Builder, to: Var<P>, content: Content, separator: &ConstantText) {
+    let ([first, rest], len) = (content.text, content.text_len(f));
+    let len = f.variable(len);
+    if let Some(head) = content.head {
+        f.str_w(head, to, 0);
+        let after = f.add_p_imm(to, HEAD_OF_ITEM);
+        f.set(to, after);
+    }
     let (long, after) = (f.label(), f.label());
     f.branch_x_imm(len, Cond::Above, SHORT_TEXT, long);
     // The bytes are in the numbers.

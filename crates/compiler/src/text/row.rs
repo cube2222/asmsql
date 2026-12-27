@@ -76,7 +76,7 @@ impl RowFunction {
     /// If a null doesn't make the result null, the kernel gets a number for each value at the end, which is 1 if there is one, and 0 if it's null.
     pub fn nulls(self) -> Nulls {
         match self {
-            RowFunction::Extreme { .. } => Nulls::Ignored,
+            RowFunction::Extreme { .. } | RowFunction::List { kind: ListRow::Concat, .. } => Nulls::Ignored,
             RowFunction::List { kind: ListRow::Make(_) | ListRow::Item, .. } => Nulls::Kept,
             _ => Nulls::Result,
         }
@@ -150,6 +150,7 @@ impl RowFunction {
             RowFunction::Replace => find::simple_replace(texts[0], texts[1], texts[2]),
             RowFunction::Split => find::simple_split(texts[1], texts[0], numbers[0]).to_vec(),
             RowFunction::Extreme { largest } => if (texts[0] > texts[1]) == largest { texts[0] } else { texts[1] }.to_vec(),
+            RowFunction::List { of, kind: ListRow::Concat } => list::simple_concat(of, [texts[0], texts[1]]),
             RowFunction::List { of, kind } => {
                 let function = kind.with_constants(of, &texts[1..].iter().map(|text| Some(*text)).collect::<Vec<_>>(), numbers);
                 function.expect("the others are constants").apply_text(texts[0])

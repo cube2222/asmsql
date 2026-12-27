@@ -39,7 +39,7 @@ impl ListVars {
     }
 
     /// Where the bits are that say which values aren't null.
-    fn bits(self, f: &mut Builder, of: Type) -> Val<P> {
+    pub(super) fn bits(self, f: &mut Builder, of: Type) -> Val<P> {
         let entries = self.entries(f);
         add_entries(f, entries, self.count.fixed(), entry_width(of))
     }

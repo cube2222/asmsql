@@ -180,7 +180,7 @@ fn calculate(kernels: &TextKernels, columns: &[usize], outputs: &mut [OutputBuff
     };
     let Some(function) = kernels.get(columns[number]) else { return Ok(texts.cast()) };
     let (results, work) = outputs[number].results.add(count, *ty);
-    unsafe { function.run(texts, count, results, work) };
+    unsafe { function.run(texts, count, results, work)? };
     Ok(results)
 }
 

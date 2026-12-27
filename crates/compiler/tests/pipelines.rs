@@ -500,7 +500,12 @@ impl Expressions<'_> {
     /// Sometimes only of distinct values.
     fn any_aggregate(&mut self) -> Aggregate {
         if !self.texts.is_empty() && self.random.chance(20) {
-            return Aggregate::Concat(Box::new(TextOfRows { text: self.text(1), separator: ConstantText::new(SEPARATOR), is_distinct: false, order: vec![] }));
+            let mut text = if self.random.chance(20) { self.number(1) } else { self.text(1) };
+            // What `array_agg` collects.
+            if !text.ty.is_text() || self.random.chance(30) {
+                text = Expr::of_row(RowFunction::List { of: text.ty, kind: lists::ListRow::Item }, vec![text]);
+            }
+            return Aggregate::Concat(Box::new(TextOfRows { text, separator: ConstantText::new(SEPARATOR), is_distinct: false, order: vec![] }));
         }
         let aggregate = self.aggregate();
         let can_be_distinct = matches!(aggregate, Aggregate::Count(_) | Aggregate::Sum(_) | Aggregate::Average(_) | Aggregate::Spread { .. });
@@ -2154,6 +2159,10 @@ fn groups() {
         let mask = random.pick(&[u32::MAX, u32::MAX, 0x8010_0000, 0]);
         let plan = plan(random, &schema, true);
         let Ok((pipelines, schema)) = pipelines(random, &plan, &schema, mask) else { continue };
+        // If items are sorted, they have to be made first, which is up to the runtime.
+        if pipelines.scan.columns.iter().any(|column| column.made.is_some()) {
+            continue;
+        }
         tested += 1;
         let Kind::Groups(grouped) = &pipelines.kind else { panic!() };
         let Grouped { scan, groupings, output, .. } = &**grouped;

@@ -271,6 +271,11 @@ fn lists_from_rows_and_back() {
             "SELECT id, array_agg(v ORDER BY v DESC) FROM t, unnest(a) u(v) GROUP BY id".into(),
             "SELECT id, array_agg(v ORDER BY o) = a FROM t, unnest(a) WITH ORDINALITY u(v, o) GROUP BY id, a".into(),
             "SELECT v, id FROM t, unnest(d) u(v) WHERE v = 1.5 OR v IS NULL".into(),
+            // Each round has the values of the lists from the one before.
+            "WITH RECURSIVE r(n, l) AS (SELECT 1, [2, 3] UNION ALL SELECT v, [v * 2, v * 2 + 1] FROM r, unnest(r.l) AS u(v) WHERE v < 300) SELECT n, l FROM r".into(),
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION SELECT u.v FROM r, unnest([r.n * 2 % 101, r.n * 3 % 101, NULL]) AS u(v)) SELECT count(*), sum(n) FROM r".into(),
+            "WITH RECURSIVE r(id, path) AS (SELECT id, [id] FROM t WHERE id % 50 = 1 UNION ALL SELECT (r.id * 7 + 3) % 60, list_append(path, (r.id * 7 + 3) % 60) FROM r WHERE NOT (r.id * 7 + 3) % 60 = ANY(path)) SELECT id, path FROM r".into(),
+            "WITH RECURSIVE r(l) AS (SELECT array_agg(id ORDER BY id) FROM t WHERE id < 20 UNION ALL SELECT l[2:] FROM r WHERE len(l) > 0) SELECT u.v, count(*) FROM r, unnest(r.l) AS u(v) GROUP BY u.v".into(),
         ];
         for column in ["id", "x", "p", "y", "a", "s", "d[1]", "x > 1", "n", "'a longer text for number ' || id", "x * 1.5::DOUBLE", "DATE '2020-01-01' + x"] {
             queries.extend([
@@ -323,6 +328,77 @@ fn lists_in_the_order_of_the_table() {
     }
 }
 
+/// Casts, lists as text, and lists that are put together. The first query of each pair is ours, and the second one says the same in DuckDB.
+#[test]
+fn lists_in_other_forms() {
+    let mut random = Random(11);
+    let directory = Directory::new("other-lists");
+    let data = Data::new(4000, &mut random);
+    let same = |list: &[&str]| list.iter().map(|value| (value.to_string(), value.to_string())).collect::<Vec<_>>();
+    let mut values = same(&[
+        "a::BIGINT[]", "a::DOUBLE[]", "a::VARCHAR[]", "a::DECIMAL(18, 2)[]", "d::VARCHAR[]", "n::BIGINT[][]", "n::VARCHAR[][]", "n::VARCHAR[]", "long::VARCHAR[]", "TRY_CAST(s AS INTEGER[])",
+        "a::VARCHAR", "b::VARCHAR", "d::VARCHAR", "s::VARCHAR", "n::VARCHAR", "m::VARCHAR", "long::VARCHAR", "length(s::VARCHAR)", "'list: ' || a::VARCHAR",
+        "a = b", "a < b", "b >= a", "a = a2::BIGINT[]", "array_position(a, p)", "array_contains(a, p)", "a::BIGINT[] = b", "(a::VARCHAR[])[1]", "len(a::VARCHAR[])",
+        "a::VARCHAR[] = s", "greatest(a::BIGINT[], b)", "CASE WHEN x > 1 THEN a ELSE b END",
+    ]);
+    // Whether something is in a list that's null is null, and not false.
+    values.extend([("p", "a"), ("x", "b"), ("1.5", "d"), ("y", "a::VARCHAR[]")].map(|(value, list)| (format!("{value} = ANY({list})"), format!("CASE WHEN {list} IS NOT NULL THEN {value} = ANY({list}) END"))));
+    let or_empty = |list: &str, of: &str| format!("coalesce({list}, []::{of}[])");
+    for (left, right, of) in [("a", "a2", "INT"), ("a", "b", "BIGINT"), ("s", "s2", "VARCHAR"), ("n", "n", "INT[]"), ("long", "a", "INT"), ("a::VARCHAR[]", "s", "VARCHAR")] {
+        let both = format!("CASE WHEN {left} IS NOT NULL OR {right} IS NOT NULL THEN list_concat({}, {}) END", or_empty(left, of), or_empty(right, of));
+        values.extend([(format!("{left} || {right}"), both.clone()), (format!("array_cat({left}, {right})"), both)]);
+    }
+    for (list, value, of) in [("a", "x", "INT"), ("a", "p", "BIGINT"), ("s", "y", "VARCHAR"), ("n", "a", "INT[]"), ("b", "7", "BIGINT")] {
+        let list_of = or_empty(list, of);
+        values.extend([
+            (format!("{list} || {value}"), format!("list_concat({list_of}, [{value}])")), (format!("array_append({list}, {value})"), format!("list_concat({list_of}, [{value}])")),
+            (format!("{value} || {list}"), format!("list_concat([{value}], {list_of})")), (format!("array_prepend({value}, {list})"), format!("list_concat([{value}], {list_of})")),
+        ]);
+    }
+    for list in ["a", "b", "d", "s", "long"] {
+        let joined = |list: &str, separator: &str| format!("CASE WHEN {list} IS NOT NULL THEN coalesce(array_to_string({list}, '{separator}'), '') END");
+        values.push((format!("array_to_string({list}, ', ')"), joined(list, ", ")));
+        values.push((format!("array_to_string({list}, '', 'none')"), joined(&format!("list_transform({list}::VARCHAR[], lambda v: coalesce(v, 'none'))"), "")));
+    }
+    for (separator, null) in [("' '", None), ("'a'", None), ("','", Some("Null")), ("'er t'", Some("")), ("NULL", None), ("''", None)] {
+        let split = match separator {
+            "''" => "[y]".into(),
+            _ => format!("CASE WHEN y = '' THEN [] ELSE string_split(y, {}) END", separator.replace("NULL", "''")),
+        };
+        let split = format!("CASE WHEN y IS NOT NULL THEN {split} END").replace("THEN [y]", "THEN CASE WHEN y = '' THEN [] ELSE [y] END");
+        values.push(match null {
+            None => (format!("string_to_array(y, {separator})"), split),
+            Some(null) => (format!("string_to_array(y, {separator}, '{null}')"), format!("list_transform({split}, lambda v: nullif(v, '{null}'))")),
+        });
+    }
+    for (list, of) in [("a", "INTEGER[]"), ("b", "BIGINT[]"), ("n", "INTEGER[][]"), ("long", "INTEGER[]"), ("a", "VARCHAR[]"), ("n", "VARCHAR[][]")] {
+        values.push((format!("replace({list}::VARCHAR, 'NULL', 'null')::JSON::{of}"), format!("{list}::{of}")));
+    }
+    values.push(("('{\"x\": ' || replace(a::VARCHAR, 'NULL', 'null') || '}')::JSON->'x'::INTEGER[]".into(), "a".into()));
+    // A value that nobody needs never fails.
+    values.push(("CASE WHEN len(s) = 0 THEN s::INTEGER[] END".into(), "CASE WHEN len(s) = 0 THEN []::INTEGER[] END".into()));
+    values.push(("CASE WHEN y = 'a' THEN ('[\"' || y || '\"]')::JSON::VARCHAR[] WHEN y = 'b' THEN [y] ELSE NULL END".into(), "CASE WHEN y IN ('a', 'b') THEN [y] END".into()));
+    let mut pairs = vec![];
+    for (number, (ours, theirs)) in values.iter().enumerate() {
+        let query = |value: &str| match number % 4 {
+            0 => format!("SELECT id, {value} FROM t"),
+            1 => format!("SELECT id, {value} FROM t WHERE id % 13 = 5 AND x > 0"),
+            2 => format!("SELECT {value} AS k, count(*) FROM t GROUP BY k"),
+            _ => format!("SELECT t.id, {value} FROM t LEFT JOIN (SELECT id AS i FROM t WHERE x > 1) o ON t.id = o.i WHERE {value} IS NOT NULL"),
+        };
+        pairs.push((format!("SELECT id, {ours} FROM t"), format!("SELECT id, {theirs} FROM t")));
+        pairs.push((query(ours), query(theirs)));
+    }
+    let (ours, theirs): (Vec<String>, Vec<String>) = pairs.into_iter().unzip();
+    let expected = expected(&data.setup(&directory), &theirs);
+    for mut engine in filtering_engines() {
+        engine.add("t", data.table());
+        for (query, expected) in ours.iter().zip(&expected) {
+            check(query, engine.query(query), expected);
+        }
+    }
+}
+
 fn single(engine: &Engine, sql: &str) -> String {
     match engine.query(&format!("SELECT {sql}")) {
         Ok(result) => {
@@ -337,6 +413,7 @@ fn single(engine: &Engine, sql: &str) -> String {
 #[test]
 fn single_lists() {
     let engine = engine();
+    let mut wrong = String::new();
     for (sql, expected) in [
         ("ARRAY[1, 2.5, NULL]", "[1.0, 2.5, NULL]"),
         ("[[1, 2], [], NULL]", "[[1, 2], [], NULL]"),
@@ -369,7 +446,24 @@ fn single_lists() {
         ("('{\"x\": 1}'::JSON)['x'], 5[1]", "error: not supported: `5[1]`, because `5` is INTEGER and neither a list nor JSON"),
         ("[1]['x']", "error: not supported: `[1]['x']`, because a place in a list has to be a whole number"),
         ("['{\"x\": [1, 7]}'::JSON][1]['x'][1]", "7"),
+        // Arrays in JSON.
+        ("'[1, null, \"3\"]'::JSON::INTEGER[], '[\"a b\", null, 1, {\"x\": [2]}]'::JSON::TEXT[], 'null'::JSON::TEXT[]", "[1, NULL, 3]; [a b, NULL, 1, '{\"x\": [2]}']; NULL"),
+        ("'[1, null, {\"a\": \"b\"}]'::JSON::JSON[], '[[1], [], null]'::JSON::BIGINT[][]", "[1, null, {\"a\": \"b\"}]; [[1], [], NULL]"),
+        ("'[1, \"x\"]'::JSON::INTEGER[]", "error: cannot convert '\"x\"' to INTEGER. `TRY_CAST` would give null instead"),
+        ("'{\"a\": 1}'::JSON::INTEGER[]", "error: cannot convert '{\"a\": 1}' to JSON[]. `TRY_CAST` would give null instead"),
+        ("TRY_CAST('[1, \"x\"]'::JSON AS INTEGER[]), TRY_CAST('5'::JSON AS INTEGER[])", "[1, NULL]; NULL"),
+        // A list that's null is like an empty one, and the same goes for a null without a type. As in PostgreSQL.
+        ("[1] || NULL, NULL::INTEGER[] || [1], NULL::INTEGER[] || NULL::INTEGER[], array_append(NULL::INTEGER[], 1), [1] || NULL::INTEGER", "[1]; [1]; NULL; [1]; [1, NULL]"),
+        ("[1, 2] || 2.5, 'a' || ['b'], [[1]] || [2], [3] || [[1]], [] || [1]", "[1.0, 2.0, 2.5]; [a, b]; [[1], [2]]; [[3], [1]]; [1]"),
+        ("[1] || 'a'", "error: not supported: choosing between INTEGER and VARCHAR"),
+        ("array_to_string([1, NULL, 3], ','), array_to_string([1, NULL, 3], ',', '*'), array_to_string([]::TEXT[], ','), array_to_string(NULL::TEXT[], ',')", "1,3; 1,*,3; ; NULL"),
+        ("string_to_array('a,b,,c', ',', ''), string_to_array('', ','), string_to_array('abc', NULL), string_to_array('a,b', '')", "[a, b, NULL, c]; []; [a, b, c]; ['a,b']"),
+        ("['a b', 'c,d', NULL]::TEXT || '!', [[1, 2], NULL]::TEXT, [TIMESTAMP '2020-01-02 03:04:05']::TEXT, [DATE '2020-01-02', NULL]::TEXT", "[a b, 'c,d', NULL]!; [[1, 2], NULL]; ['2020-01-02 03:04:05']; [2020-01-02, NULL]"),
     ] {
-        assert_eq!(single(&engine, sql), expected, "{sql}");
+        let found = single(&engine, sql);
+        if found != expected {
+            writeln!(wrong, "{sql}\n    is {found}\n    not {expected}").unwrap();
+        }
     }
+    assert!(wrong.is_empty(), "{wrong}");
 }

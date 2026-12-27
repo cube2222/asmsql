@@ -224,7 +224,7 @@ impl Columns for SideBatch<'_, '_> {
                     values.set(keys, kernel.rows.can_be_null.then_some(rows), *ty, *count);
                 }
                 let ColumnBatch { values, valid } = values.all();
-                Ok(ColumnBatch { values: shared.functions.calculate(results, column, values.cast(), *count), valid })
+                Ok(ColumnBatch { values: shared.functions.calculate(results, column, values.cast(), *count)?, valid })
             }
         }
     }

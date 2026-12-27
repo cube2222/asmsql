@@ -278,8 +278,17 @@ fn binary(expr: &ast::Expr, left: &ast::Expr, op: &BinaryOperator, right: &ast::
         BinaryOperator::Divide => return types::quotient(expression(left, scope)?, expression(right, scope)?),
         BinaryOperator::And => return Ok(types::and(predicate(left, scope)?, predicate(right, scope)?)),
         BinaryOperator::Or => return Ok(types::or(predicate(left, scope)?, predicate(right, scope)?)),
-        BinaryOperator::StringConcat if is_null(left) || is_null(right) => return Ok(Expr::null(Type::Text)),
-        BinaryOperator::StringConcat => return types::concat(vec![expression(left, scope)?, expression(right, scope)?]),
+        BinaryOperator::StringConcat => {
+            let sides = [expression(left, scope)?, expression(right, scope)?];
+            let is_list = sides.iter().any(|side| lists::values_of(side.ty).is_some());
+            let [first, second] = sides;
+            return match is_list {
+                false => types::concat(vec![first, second]),
+                // Nothing says what a null without a type is, so it's a list, as in PostgreSQL.
+                true if is_null(left) || is_null(right) => lists::both(first, second),
+                true => lists::concat(first, second),
+            };
+        }
         BinaryOperator::Eq => Comparison::Eq,
         BinaryOperator::NotEq => Comparison::Ne,
         BinaryOperator::Lt => Comparison::Lt,
@@ -380,6 +389,21 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
         }
         ("array_contains" | "list_contains" | "array_has" | "list_has", [list, value]) if let Some(list) = list_argument(list, scope)? => lists::contains(list, value, scope),
         ("array_position" | "list_position" | "array_indexof" | "list_indexof", [list, value]) if let Some(list) = list_argument(list, scope)? => lists::position(list, value, scope),
+        ("array_append" | "list_append" | "array_push_back", [list, value]) => lists::with_value(expression(list, scope)?, expression(value, scope)?, false),
+        ("array_prepend" | "list_prepend", [value, list]) => lists::with_value(expression(list, scope)?, expression(value, scope)?, true),
+        ("array_cat" | "array_concat" | "list_cat" | "list_concat", [left, right]) => lists::both(expression(left, scope)?, expression(right, scope)?),
+        ("array_to_string", [list, separator, null @ ..]) if null.len() <= 1 && let Some(list) = list_argument(list, scope)? => {
+            let (null, separator) = (null.first().filter(|null| !is_null(null)), constant_text(separator));
+            let (Some(separator), true) = (separator, null.is_none_or(|null| constant_text(null).is_some())) else { return unsupported(format!("`{expr}`, because only a constant can be between the values")) };
+            lists::to_string(list, &separator, null.and_then(constant_text).as_deref())
+        }
+        ("string_to_array", [value, separator, null @ ..]) if null.len() <= 1 => {
+            let (null, constant) = (null.first().filter(|null| !is_null(null)), constant_text(separator));
+            if constant.is_none() && !is_null(separator) || null.is_some_and(|null| constant_text(null).is_none()) {
+                return unsupported(format!("`{expr}`, because only a constant can split a text"));
+            }
+            Ok(lists::of_string(text(expr, value, scope)?, constant.as_deref(), null.and_then(constant_text).as_deref()))
+        }
         // In characters, or in bytes.
         ("length" | "len" | "char_length" | "character_length", [text]) => of_text(expr, TextFunction::Characters, text, scope),
         ("upper" | "ucase", [text]) => of_text(expr, TextFunction::Case(Case::Upper), text, scope),

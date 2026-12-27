@@ -510,7 +510,12 @@ impl Expr {
     /// What's known about the numbers that stand for its values, given the columns of its input. For columns with
     /// floats, `input` is about their order, so it only says something about [`ExprKind::FloatOrder`].
     pub fn bounds(&self, input: &dyn Fn(usize) -> Bounds) -> Bounds {
-        let bounds: Vec<Bounds> = self.parts().iter().map(|part| part.bounds(input)).collect();
+        let parts: Vec<Bounds> = self.parts().iter().map(|part| part.bounds(input)).collect();
+        self.bounds_over(&parts, input)
+    }
+
+    /// The same if the bounds of its [parts](Self::parts) are known already.
+    fn bounds_over(&self, bounds: &[Bounds], input: &dyn Fn(usize) -> Bounds) -> Bounds {
         let nullable = bounds.iter().any(|b| b.nullable);
         match &self.kind {
             ExprKind::Column(number) if self.ty.has_order() => input(*number),
@@ -608,39 +613,57 @@ impl Expr {
     /// Replaces whatever is certain, given the columns of its input. Whether a query fails must not depend on
     /// statistics, so anything that can fail stays.
     pub fn simplified(&self, input: &dyn Fn(usize) -> Bounds) -> Expr {
+        self.simplified_with_bounds(input).0
+    }
+
+    /// Also returns the [bounds](Self::bounds) of the result. They're needed at every level, so working them out from the start each time would take far too long
+    /// for large expressions.
+    pub fn simplified_with_bounds(&self, input: &dyn Fn(usize) -> Bounds) -> (Expr, Bounds) {
+        let with_bounds = |expr: Expr| {
+            let bounds = expr.bounds(input);
+            (expr, bounds)
+        };
         // The text may be a constant by now.
         if let Some((function, text)) = self.as_second_of_text() {
-            return Expr::second_of_text(function.clone(), text.simplified(input));
+            return with_bounds(Expr::second_of_text(function.clone(), text.simplified(input)));
         }
-        let expr = self.map_parts(|part| part.simplified(input)).with_smaller_divisor(input);
+        let mut parts = vec![];
+        let simplify = |part: &Expr| {
+            let (part, bounds) = part.simplified_with_bounds(input);
+            parts.push(bounds);
+            part
+        };
+        let expr = self.map_parts(simplify).with_smaller_divisor(input);
         let is = |expr: &Expr, value: i64| expr.kind == ExprKind::Constant(value);
-        let constant = |value: i64| Expr::constant(value, self.ty);
+        let constant = |value: i64| (Expr::constant(value, self.ty), Bounds::constant(value));
         match &expr.kind {
             ExprKind::And(left, right) if (is(left, 0) || is(right, 0)) && !expr.can_fail(input) => return constant(0),
             ExprKind::Or(left, right) if (is(left, 1) || is(right, 1)) && !expr.can_fail(input) => return constant(1),
-            ExprKind::And(left, right) if is(left, 1) => return (**right).clone(),
-            ExprKind::And(left, right) if is(right, 1) => return (**left).clone(),
-            ExprKind::Or(left, right) if is(left, 0) => return (**right).clone(),
-            ExprKind::Or(left, right) if is(right, 0) => return (**left).clone(),
+            ExprKind::And(left, right) if is(left, 1) => return ((**right).clone(), parts[1]),
+            ExprKind::And(left, right) if is(right, 1) => return ((**left).clone(), parts[0]),
+            ExprKind::Or(left, right) if is(left, 0) => return ((**right).clone(), parts[1]),
+            ExprKind::Or(left, right) if is(right, 0) => return ((**left).clone(), parts[0]),
             // What isn't picked can't fail.
-            ExprKind::Case { condition, then, .. } if is(condition, 1) => return (**then).clone(),
-            ExprKind::Case { condition, otherwise, .. } if is(condition, 0) || condition.kind == ExprKind::Null => return (**otherwise).clone(),
-            ExprKind::Parsed { value, error } if is(error, 0) || value.kind == ExprKind::Null => return (**value).clone(),
+            ExprKind::Case { condition, then, .. } if is(condition, 1) => return ((**then).clone(), parts[1]),
+            ExprKind::Case { condition, otherwise, .. } if is(condition, 0) || condition.kind == ExprKind::Null => return ((**otherwise).clone(), parts[2]),
+            ExprKind::Parsed { value, error } if is(error, 0) || value.kind == ExprKind::Null => return ((**value).clone(), parts[0]),
             // What was calculated like a column may be a constant by now, or one of several texts.
-            ExprKind::Rest(text) if !text.is_like_column() => return (**text).clone().rest(),
-            ExprKind::OfText { function, value } if !value.is_like_column() => return Expr::of_text(function.clone(), (**value).clone()),
+            ExprKind::Rest(text) if !text.is_like_column() => return with_bounds((**text).clone().rest()),
+            ExprKind::OfText { function, value } if !value.is_like_column() => return with_bounds(Expr::of_text(function.clone(), (**value).clone())),
             ExprKind::Compare { op, left, right } if expr.compares_texts() && !(left.is_like_column() && right.is_like_column()) => {
-                return Expr::compare_texts(*op, (**left).clone(), (**right).clone());
+                return with_bounds(Expr::compare_texts(*op, (**left).clone(), (**right).clone()));
             }
             // All that matters is whether one of the columns is null.
             ExprKind::IsNull(value) if value.is_strict() && !matches!(value.kind, ExprKind::Column(_)) => {
                 let nullable = value.columns().into_iter().filter(|column| column.bounds(input).nullable);
-                return nullable.map(|column| column.clone().is_null()).reduce(Expr::or).unwrap_or(constant(0));
+                return nullable.map(|column| column.clone().is_null()).reduce(Expr::or).map_or(constant(0), with_bounds);
             }
             _ => {}
         }
-        let Bounds { min, max, nullable } = expr.bounds(input);
-        if min == max && !nullable && !expr.can_fail(input) { constant(min) } else { expr }
+        // These may have other parts by now.
+        let has_changed = matches!(self.kind, ExprKind::Concat(_) | ExprKind::OfRow { .. } | ExprKind::Extreme { .. } | ExprKind::Arithmetic { op: Arithmetic::Floor, .. });
+        let bounds = if has_changed { expr.bounds(input) } else { expr.bounds_over(&parts, input) };
+        if bounds.min == bounds.max && !bounds.nullable && !expr.can_fail(input) { constant(bounds.min) } else { (expr, bounds) }
     }
 
     /// `x * 6 // 60` is `x // 10`, rounded down, unless the product doesn't fit. Numbers of seconds often become timestamps like
@@ -828,4 +851,91 @@ pub fn extreme_bounds(largest: bool, ty: Type, [a, b]: [Bounds; 2]) -> Bounds {
     };
     let (min, max) = (ends(|bounds| bounds.min).min(), ends(|bounds| bounds.max).max());
     Bounds { min: min.expect("there's always one"), max: max.expect("there's always one"), nullable }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Random(u64);
+
+    impl Random {
+        fn below(&mut self, end: usize) -> usize {
+            self.0 = self.0.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+            (self.0 >> 33) as usize % end
+        }
+
+        /// Columns 0 to 3 are numbers, and 4 to 7 are text.
+        fn number(&mut self, depth: usize) -> Expr {
+            let ty = Type::Int64;
+            if depth == 0 {
+                return if self.below(3) == 0 { Expr::constant(self.below(4) as i64 - 1, ty) } else { Expr::column(self.below(4), ty) };
+            }
+            match self.below(8) {
+                0 | 1 => {
+                    let op = [Arithmetic::Add, Arithmetic::Subtract, Arithmetic::Multiply][self.below(3)];
+                    Expr::arithmetic(op, self.number(depth - 1), self.number(depth - 1), ty)
+                }
+                2 => Expr::arithmetic(Arithmetic::Floor, Expr::arithmetic(Arithmetic::Multiply, self.number(depth - 1), Expr::constant(6, ty), ty), Expr::constant(60, ty), ty),
+                3 => Expr::case(self.condition(depth - 1), self.number(depth - 1), self.number(depth - 1)),
+                4 => Expr::extreme(self.below(2) == 0, self.number(depth - 1), self.number(depth - 1)),
+                5 => self.number(depth - 1).abs(),
+                6 => Expr::of_text(TextFunction::Length, self.text(depth - 1)),
+                _ => Expr::null(ty),
+            }
+        }
+
+        fn condition(&mut self, depth: usize) -> Expr {
+            let op = [Comparison::Eq, Comparison::Lt, Comparison::Ge][self.below(3)];
+            if depth == 0 {
+                return Expr::compare(op, self.number(0), self.number(0));
+            }
+            match self.below(6) {
+                0 => self.condition(depth - 1).and(self.condition(depth - 1)),
+                1 => self.condition(depth - 1).or(self.condition(depth - 1)),
+                2 => self.condition(depth - 1).negated(),
+                3 => if self.below(2) == 0 { self.text(depth - 1) } else { self.number(depth - 1) }.is_null(),
+                4 => Expr::compare_texts(op, self.text(depth - 1), self.text(depth - 1)),
+                _ => Expr::compare(op, self.number(depth - 1), self.number(depth - 1)),
+            }
+        }
+
+        fn text(&mut self, depth: usize) -> Expr {
+            if depth == 0 {
+                return if self.below(3) == 0 { Expr::text(&b"some text"[..self.below(9)]) } else { Expr::column(4 + self.below(4), Type::Text) };
+            }
+            match self.below(4) {
+                0 => Expr::null(Type::Text),
+                1 => Expr::case(self.condition(depth - 1), self.text(depth - 1), self.text(depth - 1)),
+                2 => Expr::extreme(self.below(2) == 0, self.text(depth - 1), self.text(depth - 1)),
+                _ => Expr::concat((0..2 + self.below(3)).map(|_| self.text(depth - 1)).collect()),
+            }
+        }
+    }
+
+    /// The bounds that come out of simplifying are the same as those of the result.
+    #[test]
+    fn bounds_of_simplified_expressions() {
+        let mut random = Random(1);
+        let mut constants = 0;
+        for _ in 0..20_000 {
+            let known: Vec<Bounds> = (0..8)
+                .map(|column| {
+                    let min = random.below(5) as i64 - 2;
+                    let bounds = if column < 4 { Bounds::new(min, min + random.below(3) as i64) } else { Type::Text.limits() };
+                    Bounds { nullable: random.below(2) == 0, ..bounds }
+                })
+                .collect();
+            let known = |number: usize| known[number];
+            let expr = match random.below(3) {
+                0 => random.number(4),
+                1 => random.condition(4),
+                _ => random.text(4),
+            };
+            let (simplified, bounds) = expr.simplified_with_bounds(&known);
+            assert_eq!(bounds, simplified.bounds(&known), "{expr:?} became {simplified:?}");
+            constants += matches!(simplified.kind, ExprKind::Constant(_)) as usize;
+        }
+        assert!(constants > 1000 && constants < 10_000, "{constants}");
+    }
 }

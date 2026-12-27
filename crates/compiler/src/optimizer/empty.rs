@@ -2,6 +2,7 @@
 
 use super::Planner;
 use crate::{Bounds, Constants, Expr, ExprKind, JoinInput, JoinKind, JoinTree, Origin, Plan, Type, plan::{Kept, Numbering}};
+use std::cell::LazyCell;
 
 impl Planner<'_> {
     /// Doesn't read any table if there won't be any rows.
@@ -22,7 +23,7 @@ impl Planner<'_> {
         let plan = &self.program.queries[number].plan;
         let Plan::Join { inputs, tree } = plan.source() else { return false };
         let is_there = |input: usize| matches!(&inputs[input], JoinInput::Table { origin, facts, .. } if facts.most_rows > 0 && self.can_have_rows(origin));
-        let Some(new) = tree.without_empty(&Known { is_there: &is_there, is_never_true: &|condition| plan.is_never_true(condition) }) else { return false };
+        let Some(new) = tree.without_empty(&Known { is_there: &is_there, is_never_true: &plan.never_true() }) else { return false };
         let numbering = Numbering::new(inputs);
         let left = new.needed(inputs, &numbering);
         let kept = Kept::new(inputs, numbering.clone(), |input| left.contains(&input));
@@ -62,10 +63,10 @@ impl Plan {
     /// Whether anything can be left of its tables, given that for each of them.
     fn can_have_rows(&self, of: &dyn Fn(&Origin) -> bool) -> bool {
         match self.source() {
-            Plan::Scan { origin, facts } => facts.most_rows > 0 && of(origin) && !self.table_filter().is_some_and(|filter| self.is_never_true(filter)),
+            Plan::Scan { origin, facts } => facts.most_rows > 0 && of(origin) && !self.table_filter().is_some_and(self.never_true()),
             Plan::Join { inputs, tree } => {
                 let is_there = |input: usize| matches!(&inputs[input], JoinInput::Table { origin, facts, .. } if facts.most_rows > 0 && of(origin));
-                tree.can_have_rows(&Known { is_there: &is_there, is_never_true: &|condition| self.is_never_true(condition) })
+                tree.can_have_rows(&Known { is_there: &is_there, is_never_true: &self.never_true() })
             }
             _ => unreachable!("it starts with tables"),
         }
@@ -73,11 +74,12 @@ impl Plan {
 }
 
 impl Plan {
-    /// Whether that's certain for the rows of its tables, also because of what's known about their values.
-    fn is_never_true(&self, condition: &Expr) -> bool {
-        let known = self.bounds_of_tables();
+    /// Tells for conditions whether they can't be true for any row of its tables, also because of what's known about their values.
+    fn never_true(&self) -> impl Fn(&Expr) -> bool {
+        // A plan can have no such conditions, or several.
+        let known = LazyCell::new(|| self.bounds_of_tables());
         // An outer join can make any of them null.
-        is_never_true(&condition.clone().as_filter().simplified(&|number| Bounds { nullable: true, ..known[number] }))
+        move |condition| is_never_true(&condition.as_filter().simplified(&|number| Bounds { nullable: true, ..known[number] }))
     }
 }
 

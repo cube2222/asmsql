@@ -349,11 +349,12 @@ impl Table<'_> {
 
     /// Adds the steps for an expression of the query, in rows that pass the filter.
     fn expression(&mut self, steps: &mut Steps, expr: &Expr) -> Value {
-        let own = self.of_query.as_ref().map_or_else(|| expr.clone(), |query| query.own(expr));
-        let value = steps.expression(&own.simplified(&|number| self.bounds[number]), &mut |steps, input| self.input(steps, input, self.own_bounds(input)));
+        let known = |number: usize| self.bounds[number];
+        let own = self.of_query.as_ref().map_or_else(|| expr.simplified(&known), |query| query.own(expr).simplified(&known));
+        let value = steps.expression(&own, &mut |steps, input| self.input(steps, input, input.bounds(&|number| self.bounds[number])));
         // Whatever comes after this is the same for all tables, so it has to work for the values of all of them.
-        match self.bounds(expr) {
-            bounds if self.of_query.is_some() && steps.bounds(value) != bounds => steps.add_bounded(bounds, |out| Step::Assume { out, value }),
+        match self.of_query.as_ref().map(|query| query.facts.bounds(expr)) {
+            Some(bounds) if steps.bounds(value) != bounds => steps.add_bounded(bounds, |out| Step::Assume { out, value }),
             _ => value,
         }
     }
@@ -425,7 +426,7 @@ impl Table<'_> {
     /// Of something about the columns of this table, in rows that pass the filter.
     fn own_bounds(&self, expr: &Expr) -> Bounds {
         let known = |number: usize| self.bounds[number];
-        expr.simplified(&known).bounds(&known)
+        expr.simplified_with_bounds(&known).1
     }
 
     /// About the columns of the query.

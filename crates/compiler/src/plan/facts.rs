@@ -85,7 +85,7 @@ impl Facts {
     /// Of the value that is calculated for an expression.
     pub fn bounds(&self, expr: &Expr) -> Bounds {
         let known = |number: usize| self.of(number);
-        expr.simplified(&known).bounds(&known)
+        expr.simplified_with_bounds(&known).1
     }
 
     pub fn can_fail(&self, expr: &Expr) -> bool {

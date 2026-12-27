@@ -4,6 +4,7 @@ use super::thrift::{Field, Reader};
 use crate::{
     ColumnType, Error, Result, Type,
     broken::{broken, require},
+    limit::{Counted, ReadMemory},
     zstd::Around,
 };
 use compiler::{Column, Condition, KeyCondition, TextCondition, TimeUnit, float_order};
@@ -649,7 +650,7 @@ impl RowGroup {
     }
 
     /// The pages of a column, given the bytes in its range.
-    pub fn pages<'a>(&self, leaf: usize, levels: HasLevels, data: &'a [u8]) -> Result<Vec<Page<'a>>> {
+    pub fn pages<'a>(&self, leaf: usize, levels: HasLevels, data: &'a [u8], counted: &mut Counted, memory: &ReadMemory) -> Result<Vec<Page<'a>>> {
         let codec = match self.chunks[leaf].codec {
             0 => None,
             1 => Some(Codec::Snappy),
@@ -664,6 +665,12 @@ impl RowGroup {
             let is_dictionary = matches!(page.kind, PageKind::Dictionary);
             require(!is_dictionary || pages.is_empty(), "there's a dictionary after other pages");
             rows += if is_dictionary { 0 } else { page.values };
+            if pages.len() == pages.capacity() {
+                // A file can have far more headers than anything else.
+                let room = (2 * pages.len()).max(4);
+                counted.grow_to(room * size_of::<Page>(), memory);
+                pages.reserve_exact(room - pages.len());
+            }
             pages.push(page);
         }
         require(rows >= self.rows, "the pages have fewer rows than the row group");

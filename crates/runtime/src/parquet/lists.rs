@@ -29,7 +29,7 @@ use crate::{
     batch::{ListValues, Picked, TextKernels},
     broken::require,
     kernels::{decode, level_rows, level_starts, levels_reached, make_lists, number_like, same_numbers, unpack_levels},
-    limit::QueryMemory,
+    limit::{Buffer, ReadMemory},
     sink::BATCH,
 };
 use compiler::{
@@ -42,11 +42,11 @@ use std::{array::from_fn, ops::Range, ptr::{null, null_mut}, slice::from_raw_par
 /// Buffers that are used again for the next morsel.
 #[derive(Default)]
 pub struct ListBuffers {
-    levels: [Vec<u8>; 2],
+    levels: [Buffer<u8>; 2],
     nests: Vec<NestBuffers>,
     rows: Entries,
     /// Lists have no dictionary, but whoever uses these looks for one.
-    dictionary: Vec<Text>,
+    dictionary: Buffer<Text>,
     loaded: LoadedBuffers,
 }
 
@@ -59,7 +59,7 @@ pub struct ListReader<'a> {
 impl<'a> ListReader<'a> {
     /// `ty` is the type of the lists, and `values` reads what's in the innermost ones. The outputs are columns of the query, by number. If they only have to know
     /// whether there's a certain text, `values` returns 1 for each of these, and otherwise 0.
-    pub fn new(ty: Type, nesting: &Nesting, values: Values<'a>, buffers: &'a mut ListBuffers, needs: Needs, kernels: &'a TextKernels<'a>, outputs: &[usize]) -> Self {
+    pub fn new(ty: Type, nesting: &Nesting, values: Values<'a>, buffers: &'a mut ListBuffers, needs: Needs, kernels: &'a TextKernels<'a>, outputs: &[usize], memory: &'a ReadMemory<'a>) -> Self {
         let ListBuffers { levels, nests, rows, dictionary, loaded } = buffers;
         nests.resize_with(nesting.lists.len(), NestBuffers::default);
         let widths = [nesting.lists.len() as u8, nesting.value].map(|largest| (u8::BITS - largest.leading_zeros()) as usize);
@@ -71,7 +71,7 @@ impl<'a> ListReader<'a> {
         for (depth, ((of, levels), buffers)) in nests.into_iter().rev() {
             // If it only matters how many lists there are in another one, nobody looks at them either.
             let needs = if only_levels { Needs::Count } else { Needs::All };
-            source = Source::Lists(Box::new(Nest::new(of, depth as u8 + 1, *levels, needs, source, buffers, kernels.memory)));
+            source = Source::Lists(Box::new(Nest::new(of, depth as u8 + 1, *levels, needs, source, buffers, memory)));
         }
         let Source::Lists(nest) = source else { unreachable!("there's at least one list") };
         let mut nest = *nest;
@@ -84,7 +84,7 @@ impl<'a> ListReader<'a> {
         if let Needs::Found { wanted, .. } = &nest.needs {
             nest.buffers.answers.fill(nest.of, wanted, nest.levels);
         }
-        ListReader { nest, rows, loaded: Loaded::new(dictionary, loaded, outputs_of(kernels, outputs)).without_codes() }
+        ListReader { nest, rows, loaded: Loaded::new(dictionary, loaded, outputs_of(kernels, outputs), memory).without_codes() }
     }
 
     /// See [`TextReader::load`].
@@ -144,7 +144,7 @@ pub enum Values<'a> {
 }
 
 impl<'a> Values<'a> {
-    fn next_page(&mut self, levels: &mut [Vec<u8>; 2], only_levels: bool) -> Option<NestedPage<'a>> {
+    fn next_page(&mut self, levels: &mut [Buffer<u8>; 2], only_levels: bool) -> Option<NestedPage<'a>> {
         match self {
             Values::Numbers(reader) => reader.next_nested(levels, only_levels),
             Values::Text(reader) => reader.next_nested(levels, only_levels),
@@ -216,7 +216,7 @@ struct FileValues<'a> {
     widths: [usize; 2],
     levels: [Levels<'a>; 2],
     left: usize,
-    buffers: &'a mut [Vec<u8>; 2],
+    buffers: &'a mut [Buffer<u8>; 2],
     /// Whether nobody needs any values.
     only_levels: bool,
 }
@@ -377,7 +377,7 @@ struct Nest<'a> {
     needs: Needs,
     source: Source<'a>,
     buffers: &'a mut NestBuffers,
-    memory: &'a QueryMemory,
+    memory: &'a ReadMemory<'a>,
 }
 
 #[derive(Default)]
@@ -418,7 +418,7 @@ const MOST_BYTES: usize = u32::MAX as usize;
 const NO_VALUES: ColumnBatch = ColumnBatch { values: null(), valid: null() };
 
 impl<'a> Nest<'a> {
-    fn new(of: Type, depth: u8, levels: ListLevels, needs: Needs, source: Source<'a>, buffers: &'a mut NestBuffers, memory: &'a QueryMemory) -> Self {
+    fn new(of: Type, depth: u8, levels: ListLevels, needs: Needs, source: Source<'a>, buffers: &'a mut NestBuffers, memory: &'a ReadMemory<'a>) -> Self {
         // Nothing of an earlier morsel can be used anymore.
         (buffers.chunk.count, buffers.chunk.present, buffers.next) = (0, 0, 0);
         buffers.starts.clear();
@@ -726,14 +726,12 @@ fn total_len(texts: &[Text]) -> usize {
 }
 
 /// Memory for some more lists of a batch.
-fn take(strings: &mut BatchMemory, len: &mut usize, more: usize, memory: &QueryMemory) -> Result<*mut u8> {
+fn take(strings: &mut BatchMemory, len: &mut usize, more: usize, memory: &ReadMemory) -> Result<*mut u8> {
     *len += more;
     if *len > MOST_IN_BATCH {
         return Err(Error::ListTooLong);
     }
-    let start = strings.take(more);
-    memory.keep(std::mem::take(&mut strings.grown));
-    Ok(start)
+    Ok(strings.take(more, memory))
 }
 
 /// Lists that are next to each other in a column.
@@ -792,13 +790,13 @@ impl Ranges<'_> {
 #[derive(Default)]
 struct Pieces {
     count: usize,
-    numbers: Vec<u8>,
+    numbers: Buffer<u8>,
     /// Their bytes are copies.
-    texts: Vec<Text>,
+    texts: Buffer<Text>,
     strings: BatchMemory,
     bytes: usize,
     /// If any of them is null, a bit for each one that says whether it isn't.
-    valid: Vec<u8>,
+    valid: Buffer<u8>,
 }
 
 impl Pieces {
@@ -814,7 +812,7 @@ impl Pieces {
     ///
     /// # Safety
     /// They have to be there.
-    unsafe fn add(&mut self, of: Type, values: *const u8, valid: *const u8, entries: Range<usize>, memory: &QueryMemory) -> Result<()> {
+    unsafe fn add(&mut self, of: Type, values: *const u8, valid: *const u8, entries: Range<usize>, memory: &ReadMemory) -> Result<()> {
         let (first, count) = (self.count, entries.len());
         self.count += count;
         if of.is_text() {
@@ -822,7 +820,9 @@ impl Pieces {
             let len = total_len(texts);
             self.bytes += len;
             if self.bytes <= MOST_BYTES {
-                let mut to = self.strings.take(len);
+                let mut to = self.strings.take(len, memory);
+                // One more comes after them at the end.
+                self.texts.make_room(self.count + 1, memory);
                 self.texts.extend(texts.iter().map(|text| {
                     let bytes = unsafe { text.bytes() };
                     let copy = unsafe {
@@ -835,13 +835,14 @@ impl Pieces {
             }
         } else {
             let width = entry_width(of);
-            let before = self.numbers.capacity();
+            self.numbers.make_room(self.count * width + RANGES_SLACK, memory);
             self.numbers.extend_from_slice(unsafe { from_raw_parts(values.add(entries.start * width), count * width) });
-            memory.keep(self.numbers.capacity() - before);
         }
-        memory.keep(std::mem::take(&mut self.strings.grown));
         if self.count > MOST_VALUES || self.count * entry_width(of) + self.count / 8 + self.bytes > MOST_BYTES - 8 {
             return Err(Error::ListTooLong);
+        }
+        if !valid.is_null() || !self.valid.is_empty() {
+            self.valid.make_room(self.count.div_ceil(8) + 8, memory);
         }
         if !valid.is_null() && self.valid.is_empty() {
             // None was null so far.
@@ -860,10 +861,12 @@ impl Pieces {
 
     /// Kernels can read some more.
     fn finish(&mut self) {
-        self.numbers.resize(self.numbers.len() + RANGES_SLACK, 0);
+        let len = self.numbers.len();
+        self.numbers.resize(len + RANGES_SLACK, 0);
         self.texts.push(Text::default());
         if !self.valid.is_empty() {
-            self.valid.resize(self.valid.len() + 8, 0);
+            let len = self.valid.len();
+            self.valid.resize(len + 8, 0);
         }
     }
 

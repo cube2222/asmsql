@@ -8,6 +8,7 @@ use super::{
 use crate::{
     broken::{broken, require},
     kernels::decode_text,
+    limit::{Buffer, Counted, ReadMemory},
 };
 use compiler::{ColumnType, ROWS_PER_STEP, TEXT_DECODE_SLACK, TEXT_SLACK, Text, TextDecoder, TextInput};
 use std::{
@@ -26,6 +27,9 @@ pub struct StringBuffers {
     shared: Vec<u32>,
     addresses: Vec<*const u8>,
     texts: Vec<Text>,
+    /// For the last string before the batch, if others start like it, and for lengths that all come before the strings.
+    before: Counted,
+    lengths_of_page: Counted,
 }
 
 // Nobody follows the addresses after a call.
@@ -34,10 +38,8 @@ unsafe impl Send for StringBuffers {}
 /// Memory that's used again for the next batch.
 #[derive(Default)]
 pub struct BatchMemory {
-    used: Vec<Vec<u8>>,
-    unused: Vec<Vec<u8>>,
-    /// How many bytes of it are new, until somebody counts them.
-    pub grown: usize,
+    used: Vec<Buffer<u8>>,
+    unused: Vec<Buffer<u8>>,
 }
 
 impl BatchMemory {
@@ -46,23 +48,25 @@ impl BatchMemory {
     }
 
     /// Memory for strings, with something after them.
-    pub fn take(&mut self, len: usize) -> *mut u8 {
+    pub fn take(&mut self, len: usize, memory: &ReadMemory) -> *mut u8 {
         let mut buffer = self.unused.pop().unwrap_or_default();
-        let before = buffer.len();
-        buffer.resize(before.max(len + TEXT_SLACK.max(TEXT_DECODE_SLACK)), 0);
-        self.grown += buffer.len() - before;
+        let needed = len + TEXT_SLACK.max(TEXT_DECODE_SLACK);
+        buffer.make_room(needed, memory);
+        if buffer.len() < needed {
+            buffer.resize(needed, 0);
+        }
         let start = buffer.as_mut_ptr();
         self.used.push(buffer);
         start
     }
 
     /// Where the next string is. It's only copied if it isn't in one piece.
-    fn next_string(&mut self, content: &mut Content, len: usize) -> *const u8 {
+    fn next_string(&mut self, content: &mut Content, len: usize, memory: &ReadMemory) -> *const u8 {
         require(len <= content.len(), TOO_LONG);
         if len <= content.in_one_piece() {
             return content.take(len).as_ptr();
         }
-        let start = self.take(len);
+        let start = self.take(len, memory);
         content.copy_to(unsafe { from_raw_parts_mut(start, len) });
         start
     }
@@ -157,7 +161,11 @@ const NO_INPUT: TextInput = TextInput { next: null(), end: null(), lengths: null
 
 impl<'a> Strings<'a> {
     /// Unless only their lengths come first, they have to be in one piece.
-    pub fn new(encoding: Encoding, mut bytes: Content<'a>) -> Self {
+    pub fn new(encoding: Encoding, mut bytes: Content<'a>, buffers: &mut StringBuffers, memory: &ReadMemory) -> Self {
+        if encoding != Encoding::Plain {
+            // They are copied, and are never more than there is in the page.
+            buffers.lengths_of_page.grow_to(bytes.len(), memory);
+        }
         match encoding {
             Encoding::Plain => {
                 assert!(bytes.is_last_piece());
@@ -188,7 +196,7 @@ impl<'a> Strings<'a> {
     }
 
     /// Finds the next strings. They are valid as long as the page is, and until the buffers are used for the next batch.
-    pub fn read(&mut self, to: &mut [Text], buffers: &mut StringBuffers) {
+    pub fn read(&mut self, to: &mut [Text], buffers: &mut StringBuffers, memory: &ReadMemory) {
         if to.is_empty() {
             return;
         }
@@ -204,7 +212,7 @@ impl<'a> Strings<'a> {
                     let room = bytes.in_one_piece();
                     let count = if bytes.is_last_piece() { to.len() } else { count_within(lengths, room) };
                     let (now, later) = to.split_at_mut(count.max(1));
-                    let next = if count > 0 { bytes.start() } else { buffers.memory.next_string(bytes, lengths[0] as usize) };
+                    let next = if count > 0 { bytes.start() } else { buffers.memory.next_string(bytes, lengths[0] as usize, memory) };
                     // A single string is copied if it isn't in one piece.
                     let end = next.wrapping_add(if count > 0 { room } else { lengths[0] as usize });
                     let end = run(TextDecoder::Lengths, TextInput { next, end, lengths: lengths.as_ptr(), ..NO_INPUT }, now);
@@ -223,13 +231,15 @@ impl<'a> Strings<'a> {
                 // The kernel checks each string, but only once there's memory for all of them. None can be longer than everything before it.
                 require(left_out <= to.len() * (before_len + rest), "a string shares more than there is");
                 require(left_out <= MOST_IN_BATCH, "the strings of a page need too much memory");
-                let (next, buffer) = (bytes.start(), buffers.memory.take(left_out + rest));
+                let (next, buffer) = (bytes.start(), buffers.memory.take(left_out + rest, memory));
                 let input = TextInput { next, lengths: lengths.as_ptr(), shared: shared.as_ptr(), before: before.as_ptr(), before_len, buffer, ..NO_INPUT };
                 let end = run(TextDecoder::Shared, input, to);
                 bytes.skip(end.addr() - next.addr());
                 // The memory may be gone when the next string needs this one.
+                let last = &to[to.len() - 1];
+                buffers.before.grow_to(last.len() + TEXT_DECODE_SLACK, memory);
                 before.clear();
-                before.extend_from_slice(unsafe { to[to.len() - 1].bytes() });
+                before.extend_from_slice(unsafe { last.bytes() });
                 before.extend_from_slice(&[0; TEXT_DECODE_SLACK]);
             }
         }
@@ -237,7 +247,7 @@ impl<'a> Strings<'a> {
 
     /// Finds some of the next `count` strings, by position and in order, and moves on by all of them. After the positions come
     /// 7 zeros, and `to` needs room for 7 more strings.
-    pub fn pick(&mut self, count: usize, positions: &[u32], to: &mut [Text], buffers: &mut StringBuffers) {
+    pub fn pick(&mut self, count: usize, positions: &[u32], to: &mut [Text], buffers: &mut StringBuffers, memory: &ReadMemory) {
         if let Strings::Lengths { bytes, lengths } = self
             && positions.len() * FEW <= count
         {
@@ -257,7 +267,7 @@ impl<'a> Strings<'a> {
                     at += len as usize;
                 } else {
                     bytes.skip_far(at);
-                    addresses.push(buffers.memory.next_string(bytes, len as usize));
+                    addresses.push(buffers.memory.next_string(bytes, len as usize, memory));
                     (room, start, at) = (bytes.in_one_piece(), bytes.start(), 0);
                 }
                 done = position + 1;
@@ -271,7 +281,7 @@ impl<'a> Strings<'a> {
         }
         let mut all = std::mem::take(&mut buffers.texts);
         all.resize(all.len().max(count), Text::default());
-        self.read(&mut all[..count], buffers);
+        self.read(&mut all[..count], buffers, memory);
         assert!(to.len() >= positions.len().next_multiple_of(ROWS_PER_STEP));
         unsafe { gather(ColumnType::Text, all.as_ptr().cast(), positions.as_ptr(), positions.len(), to.as_mut_ptr().cast()) };
         buffers.texts = all;
@@ -282,6 +292,7 @@ impl<'a> Strings<'a> {
 mod tests {
     use super::*;
     use crate::{
+        limit::unlimited,
         parquet::{
             content::PADDING,
             metadata::{Codec, Page, PageKind},
@@ -330,8 +341,9 @@ mod tests {
             page.resize(len + PADDING, 0xff);
             let mut buffer = PageBuffer::default();
             let page = Page { kind: PageKind::V1(Encoding::DeltaLength), repetition: &[], values: 0, data: &page[..len], before: 0, after: 0, codec: Some(Codec::Snappy), uncompressed_len: data.len(), is_sampled: false };
-            let content = unsafe { Content::in_steps(&page, usize::MAX, &mut buffer) };
-            let (mut read, mut buffers) = (Strings::new(Encoding::DeltaLength, content), StringBuffers::default());
+            let content = unsafe { Content::in_steps(&page, usize::MAX, &mut buffer, unlimited()) };
+            let mut buffers = StringBuffers::default();
+            let mut read = Strings::new(Encoding::DeltaLength, content, &mut buffers, unlimited());
             assert_eq!(read.count(), strings.len());
 
             let mut left = &strings[..];
@@ -342,11 +354,11 @@ mod tests {
                 let mut texts = vec![Text::default(); now.len() + ROWS_PER_STEP];
                 buffers.start_batch();
                 let expected: Vec<&Vec<u8>> = if random.below(3) == 0 {
-                    read.read(&mut texts[..now.len()], &mut buffers);
+                    read.read(&mut texts[..now.len()], &mut buffers, unlimited());
                     now.iter().collect()
                 } else {
                     let padded = [&positions[..], &[0; ROWS_PER_STEP]].concat();
-                    read.pick(now.len(), &padded[..positions.len()], &mut texts, &mut buffers);
+                    read.pick(now.len(), &padded[..positions.len()], &mut texts, &mut buffers, unlimited());
                     positions.iter().map(|position| &now[*position as usize]).collect()
                 };
                 assert!(texts.iter().zip(&expected).all(|(text, expected)| unsafe { text.bytes() } == **expected));

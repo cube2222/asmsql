@@ -4,7 +4,7 @@ use super::{
     metadata::{Codec, Page},
     thrift::Reader,
 };
-use crate::{broken::require, snappy, zstd};
+use crate::{broken::require, limit::{Buffer, Counted, ReadMemory}, snappy, zstd};
 use compiler::{DECODE_SLACK, LARGEST_GROUP, ROWS_PER_STEP};
 use std::slice::from_raw_parts;
 
@@ -37,23 +37,32 @@ const _: () = assert!(SLACK >= PADDING);
 /// If a page is broken, copies can refer to something before its start. Kernels don't check that for Snappy, but there it can't be further
 /// away than the zeros, which nothing ever overwrites.
 #[derive(Default)]
-pub struct PageBuffer(Vec<u8>);
+pub struct PageBuffer {
+    bytes: Vec<u8>,
+    counted: Counted,
+}
 
 impl PageBuffer {
     const OUTPUT: usize = JOINT + snappy::HISTORY;
 
     /// Where the output goes, with room for this many bytes and the slack.
-    pub fn reserve(&mut self, len: usize) -> *mut u8 {
-        let needed = Self::OUTPUT + len + SLACK;
-        if self.0.len() < needed {
-            // Nothing has to be copied. If pages get larger and larger, this shouldn't happen for each of them.
-            self.0 = vec![0; needed.max(2 * self.0.len())];
+    pub fn reserve(&mut self, len: usize, memory: &ReadMemory) -> *mut u8 {
+        let mut needed = Self::OUTPUT + len + SLACK;
+        let is_enough = needed <= self.bytes.len();
+        if !is_enough {
+            // If pages get larger and larger, this shouldn't happen for each of them.
+            needed = needed.max(2 * self.bytes.len());
         }
-        self.0.as_mut_ptr().wrapping_add(Self::OUTPUT)
+        self.counted.grow_to(needed, memory);
+        if !is_enough {
+            // Nothing has to be copied.
+            self.bytes = vec![0; needed];
+        }
+        self.bytes.as_mut_ptr().wrapping_add(Self::OUTPUT)
     }
 
     pub fn end(&self) -> *const u8 {
-        self.0.as_ptr_range().end
+        self.bytes.as_ptr_range().end
     }
 }
 
@@ -111,18 +120,24 @@ impl<'a> Content<'a> {
     ///
     /// # Safety
     /// The buffer must not be used for anything else while the content is.
-    pub unsafe fn in_steps(page: &Page<'a>, first_step: usize, buffer: &mut PageBuffer) -> Self {
+    pub unsafe fn in_steps(page: &Page<'a>, first_step: usize, buffer: &mut PageBuffer, memory: &ReadMemory) -> Self {
         let Some(codec) = page.codec else { return Self::uncompressed(page.data) };
         let len = page.uncompressed_len;
         check_size(codec, page.data.len(), len);
-        let out = buffer.reserve(len);
+        let out = buffer.reserve(len, memory);
+        if codec == Codec::Zstd && first_step < len {
+            // It gets a decoder of its own.
+            buffer.counted.grow_to(PageBuffer::OUTPUT + 2 * len + SLACK, memory);
+        } else {
+            count_decoder(codec, len, memory);
+        }
         let pieces = unsafe {
             match codec {
                 Codec::Snappy => Pieces::Snappy(snappy::Pieces::new(page.data, out, len, first_step)),
                 Codec::Zstd => Pieces::Zstd(zstd::Pieces::new(page.around(), out, len, first_step)),
             }
         };
-        let joint = buffer.0.as_mut_ptr();
+        let joint = buffer.bytes.as_mut_ptr();
         Content { len, at: joint, left: 0, literal: &[], pieces: Some(pieces), joint }
     }
 
@@ -130,19 +145,20 @@ impl<'a> Content<'a> {
     ///
     /// # Safety
     /// The same as for [`Self::in_steps`].
-    pub unsafe fn whole(page: &Page<'a>, buffer: &mut PageBuffer) -> Self {
-        unsafe { Self::with_room(page, 0, buffer) }
+    pub unsafe fn whole(page: &Page<'a>, buffer: &mut PageBuffer, memory: &ReadMemory) -> Self {
+        unsafe { Self::with_room(page, 0, buffer, memory) }
     }
 
     /// The same, but the buffer has some more bytes after the content.
     ///
     /// # Safety
     /// The same as for [`Self::in_steps`].
-    pub unsafe fn with_room(page: &Page<'a>, room: usize, buffer: &mut PageBuffer) -> Self {
+    pub unsafe fn with_room(page: &Page<'a>, room: usize, buffer: &mut PageBuffer, memory: &ReadMemory) -> Self {
         let Some(codec) = page.codec else { return Self::uncompressed(page.data) };
         let len = page.uncompressed_len;
         check_size(codec, page.data.len(), len);
-        let out = buffer.reserve(len + room);
+        let out = buffer.reserve(len + room, memory);
+        count_decoder(codec, len, memory);
         unsafe {
             match codec {
                 Codec::Snappy => snappy::decompress(page.data, out, len),
@@ -211,11 +227,12 @@ impl<'a> Content<'a> {
     }
 
     /// All that's left, in one piece. The buffer is only used if it isn't already.
-    pub fn rest(mut self, buffer: &mut Vec<u8>) -> &'a [u8] {
+    pub fn rest(mut self, buffer: &mut Buffer<u8>, memory: &ReadMemory) -> &'a [u8] {
         if self.pieces.is_none() {
             return unsafe { from_raw_parts(self.at, self.left) };
         }
         buffer.clear();
+        buffer.make_room(self.len + PADDING, memory);
         while !self.peek(1).is_empty() {
             buffer.extend_from_slice(self.peek(1));
             self.skip(self.left);
@@ -291,12 +308,20 @@ pub fn check_size(codec: Codec, compressed: usize, uncompressed: usize) {
     require(uncompressed <= most, "a page is larger than it can be");
 }
 
+/// The decoder for zstd puts literals together, which can be as many as there are bytes in the page.
+pub fn count_decoder(codec: Codec, uncompressed: usize, memory: &ReadMemory) {
+    if codec == Codec::Zstd {
+        memory.count_decoder(uncompressed);
+    }
+}
+
 const TOO_SHORT: &str = "a page has less in it than it should";
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
+        limit::unlimited,
         parquet::metadata::{Encoding, PageKind},
         snappy::tests::{Guarded, Random, random_page},
         zstd::tests::compress,
@@ -340,7 +365,7 @@ mod tests {
     #[test]
     fn random_steps() {
         let mut random = Random(2);
-        let mut buffer = PageBuffer::default();
+        let (mut buffer, unlimited) = (PageBuffer::default(), unlimited());
         for _ in 0..1000 {
             let (page, output) = random_page(&mut random);
             let zstd = compress(&output, &mut |n| random.below(n));
@@ -348,8 +373,8 @@ mod tests {
                 let (_guard, page) = Guarded::at_end(&page, PADDING);
                 let first_step = [100, 5000, usize::MAX][random.below(3)];
                 let page = Page { kind: PageKind::V1(Encoding::Plain), repetition: &[], values: 0, data: page, before: 0, after: 0, codec, uncompressed_len: output.len(), is_sampled: false };
-                check(unsafe { Content::in_steps(&page, first_step, &mut buffer) }, &output, &mut random);
-                check(unsafe { Content::whole(&page, &mut buffer) }, &output, &mut random);
+                check(unsafe { Content::in_steps(&page, first_step, &mut buffer, unlimited) }, &output, &mut random);
+                check(unsafe { Content::whole(&page, &mut buffer, unlimited) }, &output, &mut random);
             }
             let (_guard, output) = Guarded::at_end(&output, PADDING);
             check(Content::uncompressed(output), output, &mut random);

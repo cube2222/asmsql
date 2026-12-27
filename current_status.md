@@ -61,7 +61,7 @@ This is for whoever continues this session, also after a compaction. Kuba leaves
 - **An as-of join,** for "the latest one before", is only a loose idea so far. (Claude)
 - **Ideas for faster recursions,** from its agent, and not agreed: trees with large rounds, where our lead is smallest at 2.5x, adding new rows of `UNION` on several threads, many series on several threads, and keeping tables between rounds if the name is used twice.
 - **Text that can fail, only for the rows that `LIMIT` returns:** `SELECT CAST(s AS INTEGER) || 'x' ... ORDER BY w LIMIT 10` was 39% faster that way in a test, and it would remove the exception for errors below. Also not agreed.
-- **Ideas for more speed,** from the optimizer's agent, and not agreed: an as-of join, [grouping by about 30,000 keys](research/20261223-grouping-results.md#open-about-30000-groups), which is slower than it should be, starting with groups before a join if statistics already show that it's worth it, and comparing the sides of `INTERSECT` and `EXCEPT` without storing them.
+- **Ideas for more speed,** from the optimizer's agent, and not agreed: an as-of join, starting with groups before a join if statistics already show that it's worth it, and comparing the sides of `INTERSECT` and `EXCEPT` without storing them.
 - **Where we're slower than DuckDB or DataFusion,** in [7 of 714 queries](research/20261225-benchmark-results.md#where-were-slower), and why, as far as we know. 4 of them are from TPC-DS. The largest gap is "the latest one before", with 17.5 against 12 ms.
 - **Should the `compiler` crate be split?** A change in `joins/` costs 44 s of CPU time for `compiler` alone, which is [slightly more](research/20261225-codebase-review.md#splitting-the-compiler-crate) than the 40 s where we wanted to ask again. It would come after the optimizer in any case. (Claude would wait, because incremental builds gain much more.)
 - **On the laptop,** the benchmarks need `scripts/duckdb.sh` once.
@@ -70,6 +70,7 @@ This is for whoever continues this session, also after a compaction. Kuba leaves
 
 ### Good to know
 
+- **[Larger tables for groups](research/20261223-grouping-results.md#tried-larger-tables-if-all-groups-fit)** were tried on 2026-12-27, and are parked as `58fa53db1b7f`. Up to 5 times as fast in an experiment, but 12 of 156 queries of our benchmark got slower.
 - **Workspaces that are merged** can be reused for the next agent with `jj new main`. Claude may also delete one that nobody needs anymore, if the safety check allows it. (Kuba, 2026-12-27) Before that, look for commits that aren't on `main`, and for files that aren't checked in. Then `jj workspace forget <name>`, and remove the folder.
 - **Scripts that aren't checked in:** `local/experiments/faults`, which puts mistakes into the code of subqueries and joins, one at a time with a single build. `local/experiments/joins` (the simulation of join orders, comparing the Join Order Benchmark), and `hunt.py` in `local/experiments/json` and `csv`, which compares random files with the values they were made from.
 

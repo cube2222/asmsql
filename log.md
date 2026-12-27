@@ -2,6 +2,11 @@
 
 What happened since 2026-12-25, also while Kuba was away. Newest first, and all times are in UTC. Entries without a date are from 2026-12-25. The [action plan](current_status.md#right-now-the-action-plan) says what comes next.
 
+## 2026-12-27, 22:27: an optimization that didn't work out
+
+- **Grouping by 30,000 to 125,000 keys could be up to 2.5 times as fast,** and by several values up to 5 times, if a thread's table was a bit larger. That's what an experiment showed.
+- **In our benchmark, it made more queries slower than faster,** also with much stricter rules. So it isn't on `main`. [What we learned](research/20261223-grouping-results.md#tried-larger-tables-if-all-groups-fit)
+
 ## 2026-12-27, 22:04: lists in Parquet files
 
 - **Lists in Parquet files can be read,** also lists in lists, and those of older programs. On 27 queries, we're 1.3 to 5.6 times as fast as the better one of DuckDB and DataFusion. ([How](research/20261225-lists-plan.md#lists-in-parquet-files))
@@ -107,7 +112,7 @@ What happened since 2026-12-25, also while Kuba was away. Newest first, and all 
 - **In our own benchmark, we're faster in 702 of 714 queries,** and slower in 7. ([Everything](research/20261225-benchmark-results.md))
 - **Larger samples don't pay off:** they'd have been its last step, but take more time and hardly ever change a plan.
 - **Three agents have started at the same time:** a Parquet reader that's safe with bad files, `WITH RECURSIVE`, and lists with `array_agg`.
-- **An open question for later:** grouping by about 30,000 keys takes longer than by 60,000. ([Numbers](research/20261223-grouping-results.md#open-about-30000-groups))
+- **An open question for later:** grouping by about 30,000 keys takes longer than by 60,000. ([Numbers](research/20261223-grouping-results.md#tried-larger-tables-if-all-groups-fit))
 
 ## 2026-12-27, 03:57: faster planning
 

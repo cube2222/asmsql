@@ -165,6 +165,31 @@ The scripts for these comparisons weren't kept.
 - Would it pay off to group by dictionary codes or, for small ranges of keys, without hashing? Both are [loose ideas](20261223-operators-architecture.md#aggregation).
 - How well does this work with keys that are much larger, such as strings? It works since 2026-12-24, but other than for [ClickBench](20261224-strings-to-csv-results.md#clickbench-and-tpc-h), there are only [rough measurements](20261224-strings-and-floats-plan.md#3-grouping-by-strings).
 
-## Open: about 30,000 groups
+## Tried: larger tables if all groups fit
 
-An agent noticed on 2026-12-26 that 10 million rows take 15 ms with 16,000 groups, 27 with about 30,000, and 21 with 62,500, on a Graviton5 with 4 cores. So there's something in between that doesn't work well. Nobody has looked for the reason yet. It could be the size of the table that each thread starts with, or when it changes to another strategy. (Claude's guess)
+**The start** was an odd number: 10 million rows took 15 ms with 16,000 groups, 27 with about 30,000, and 21 with 62,500 (noticed by an agent on 2026-12-26). Claude looked for the reason on 2026-12-27.
+
+**A thread's table has at most 1 MB.** If there are only a few more groups than fit, it's filled slowly, emptied, and filled again, hundreds of times. With more groups than that, most rows go straight to the partitions. In an experiment with evenly spread keys, a table with room for all groups was much faster, although it doesn't fit into the L2 cache:
+
+| 10 million rows, in ms | 1 MB, as today | Up to 8 MB |
+|---|---|---|
+| A sum, 33,000 groups | 25.7 | 10.2 |
+| A sum, 125,000 groups | 33.5 | 19.3 |
+| 5 values for each group, 8,000 groups | 69.4 | 14.1 |
+| 5 values for each group, 33,000 groups | 77.1 | 26.7 |
+
+**But in our own benchmark, it made more queries slower than faster,** so it isn't on `main`. Two versions were tried:
+
+1. **From two points of the curve,** a thread estimated how many groups there will be, and got a larger table if they fit. 269 queries took 1% longer on average. `string_agg` with many groups took 87 instead of 47 ms, and TPC-H's Q13 29 instead of 24.
+2. **With stricter rules:** a third point has to fit as well, there have to be 8 times as many rows as groups, and no texts are collected. ClickBench and the subqueries were as fast as before then. But 12 of 156 queries were still 6 to 27% slower, mostly distinct values and grouping by texts, and only 2 were faster (32 to 23, and 46 to 38 ms).
+
+**What we learned:**
+
+- **Whether keys are evenly spread shows in three points:** when a table is a quarter, half, and completely full. For evenly spread keys, the first point is within 1% of what follows from the other two, and the estimate within 3%. For search phrases, URLs, titles, users, and the keywords of films, it's off by 2 to 23%, or there's no end in sight. So real columns are hardly ever evenly spread, apart from numbers of customers or products.
+- **A table that's larger for everybody** makes keys that keep changing up to 40% slower.
+- **Sending rows to the partitions earlier,** from 15 or 25 instead of 40 new groups for 100 rows, doesn't help.
+- **The experiment was too artificial.** It had no texts that are compared, no distinct values, and very many rows for each group. The benchmark should have come first.
+
+**Still open:** why distinct values and texts get slower, although the estimate is right for them. Claude's guess is that all threads then have large tables, which have to be merged at the end, while partitions are merged one by one in the cache. And whether the gain for groups with several values, which is the largest, can be had on its own.
+
+Source: `local/experiments/groups`, with the experiment, the simulation, both results and the patch. The commit is parked as `58fa53db1b7f`.

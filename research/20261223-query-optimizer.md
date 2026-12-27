@@ -36,6 +36,7 @@ Since 2026-12-26, all of it is in `crates/compiler/src/optimizer/`. How it works
 ### What runs first
 
 - **A part that can filter others comes first.** Otherwise, it's the one that probably has the fewest rows, because others may not have to run at all if there are none. How many rows a filter leaves is only a guess here, a tenth. That's only about which of several subqueries runs first. For the order of joins, the filter runs on a [sample](20261224-joins-plan.md#the-order-as-built).
+  - **Loose idea:** take a sample there as well, if there really is a choice between large parts, and use it again for the order of joins. (Kuba, 2026-12-27) We don't expect much from it, because all parts usually have to run anyway.
 - **A filtered table is tried before a subquery that it could filter,** and stops if it has too many rows. The limit is a third of the subquery's groups, or an eighth if it has fewer than 2,000. With 10 million rows, filtering was worth it for up to 7% of 500 groups, 20% of 1,000, and 33% of 2,000 to 16,000. With wide keys, it's closer to 25%.
 - **Several joined tables around a subquery run first** if that takes at most a twentieth of the time that the subquery is expected to take. If it was in vain, it isn't tried again.
 - **A wrong estimate can make a query slower, but never its result wrong.** Whatever a result depends on is either proven, or checked while the query runs, with a way back.

@@ -54,6 +54,7 @@ This file is written by Agents based on decisions made in conversations. Only de
 - Parquet comes first, before JSON and CSV.
 - Generated code works directly on the raw Parquet value buffers, including the various types and encodings. We don't want a type-generic Rust Parquet reader that hands decoded arrays to generated code.
 - Files can come from somebody that nobody trusts. A bad file may return wrong results or crash the query, though a clear error is better. But it must never make us read or write memory that isn't ours, or run foreign code. That should cost as little speed as possible. (Kuba, 2026-12-26)
+- The memory that reading a file takes counts towards the limit of the query, such as for pages and shared strings. (Kuba, 2026-12-27)
 - Byte columns that a file doesn't label as text are read as text anyway. Both DuckDB and DataFusion need an option for that. If somebody needs it for data that really is binary, an option can be added later.
 
 ## Regular expressions
@@ -76,6 +77,7 @@ This file is written by Agents based on decisions made in conversations. Only de
 - Subqueries are always turned into joins or constants. They never run once for each row of the outer query.
 - Everything that DuckDB can do with subqueries should work, as far as we have the feature at all. That includes those that are only connected with the outer query by an inequality.
 - They can be nested to any depth, also in expressions, and each one can refer to any query around it.
+- A recursion that certainly never ends is an error right away, but only if the result needs all of its rows. So there are no false positives. (Kuba, 2026-12-27)
 - What happens with an error that no row of the outer query needs is up to whatever is fastest.
 
 ## JSON and CSV

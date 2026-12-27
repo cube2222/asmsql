@@ -129,7 +129,7 @@ class DuckDB:
                 result = {"ms": float(times[0]) * 1000, "rows": rows or [], "error": None}
                 if isinstance(rows, list) and len(rows) > MOST_ROWS:
                     result["rows"] = len(rows)
-                for _ in range(2 if result["ms"] <= 300 else 0):
+                for _ in range(2 if result["ms"] <= 300 else 1):
                     again = self.ask(f".timer on\n.mode trash\n{sql}\n;\n.mode csv\n.timer off", 2 * SECONDS)
                     result["ms"] = min([result["ms"], *(float(t) * 1000 for t in re.findall(taken, again or ""))])
         if keep:

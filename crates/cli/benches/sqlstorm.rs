@@ -19,9 +19,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Queries that take longer than this many ms only run once, unless something else uses the CPU meanwhile.
+/// Queries that take longer than this many ms run less often. A single run isn't enough, because it depends a lot on how fast the system provides fresh memory.
 const LONG: f64 = 300.0;
 const RUNS: usize = 3;
+const RUNS_IF_LONG: usize = 2;
 
 /// Larger results aren't compared, apart from their number of rows.
 const MOST_ROWS: usize = 100_000;
@@ -65,7 +66,7 @@ fn run(engine: &Engine, sql: &str, limit: Duration, file: &PathBuf) -> (f64, Str
             Ok(Err(error)) => return (best, format!("error\t{}", error.to_string().replace(['\n', '\t'], " "))),
             Err(_) => return (best, "panic\t".into()),
         };
-        if run == RUNS || best > LONG {
+        if run == RUNS || run == RUNS_IF_LONG && best > LONG {
             let rows = result.rows.len();
             if rows <= MOST_ROWS {
                 std::fs::write(file, csv(&result)).unwrap();

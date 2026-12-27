@@ -580,6 +580,34 @@ pub fn check_rows(name: &str, query: &RowQuery, ours: runtime::Result<runtime::Q
     assert!(if ours.is_some() { !must_fail } else { must_fail || can_fail && !is_exact }, "{}: whether it fails", context());
 }
 
+/// A value made from two others of the same type by something that treats null in its own way. So if a table has no match in an outer join, it isn't always null.
+pub fn of_nullable(a: &str, b: &str, is_text: bool, random: &mut Random) -> String {
+    match random.below(if is_text { 8 } else { 6 }) {
+        0 => format!("greatest({a}, {b})"),
+        1 => format!("least({a}, {b})"),
+        2 => format!("coalesce({a}, {b})"),
+        3 => format!("CASE WHEN {a} IS NULL THEN {b} ELSE {a} END"),
+        4 => format!("(ARRAY[{a}, {b}])[{}]", 1 + random.below(2)),
+        5 => format!("nullif({a}, {b})"),
+        6 => format!("concat({a}, {b})"),
+        _ => format!("concat_ws('/', {a}, {b})"),
+    }
+}
+
+/// The same for conditions.
+pub fn is_nullable(a: &str, b: &str, random: &mut Random) -> String {
+    match random.below(8) {
+        0 => format!("{a} IS NULL"),
+        1 => format!("({a} IS NULL) = ({b} IS NULL)"),
+        2 => format!("{a} IS NOT DISTINCT FROM {b}"),
+        3 => format!("{a} = ANY(ARRAY[{b}, {a}])"),
+        4 => format!("({a} = ANY(ARRAY[{b}])) IS NOT TRUE"),
+        5 => format!("ARRAY[{a}] {} ARRAY[{b}]", random.pick(&["=", "<>", "<", ">="])),
+        6 => format!("len(ARRAY[{a}, {b}]) = 2"),
+        _ => format!("{} IS NOT NULL", of_nullable(a, b, false, random)),
+    }
+}
+
 /// Runs statements in DuckDB, one per line, and returns what they print.
 pub fn duckdb(script: &str) -> String {
     let (output, errors) = duckdb_with_errors(script);

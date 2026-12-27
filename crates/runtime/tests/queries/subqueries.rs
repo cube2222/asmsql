@@ -118,12 +118,16 @@ impl Generator<'_> {
             return self.scalar(kind, scopes, depth - 1);
         }
         let column = self.column(kind, scopes);
-        match self.below(10) {
+        match self.below(11) {
             0 => self.constant(kind),
             1 if kind == Kind::Number => format!("({} + {})", self.value(kind, scopes, depth), self.value(kind, scopes, 0)),
             2 if kind == Kind::Number => format!("length({})", self.value(Kind::Text, scopes, depth)),
             3 => format!("CASE WHEN {} THEN {} ELSE {} END", self.condition(scopes, depth), self.value(kind, scopes, depth / 2), self.value(kind, scopes, 0)),
             4 => format!("coalesce({}, {})", self.value(kind, scopes, depth), self.constant(kind)),
+            5 => {
+                let (a, b) = (self.value(kind, scopes, depth), self.value(kind, scopes, 0));
+                of_nullable(&a, &b, kind == Kind::Text, self.random)
+            }
             _ => column.unwrap_or_else(|| self.constant(kind)),
         }
     }
@@ -137,12 +141,16 @@ impl Generator<'_> {
             return self.subquery_condition(scopes, depth - 1);
         }
         let kind = self.kind();
-        match self.below(12) {
+        match self.below(13) {
             0 => format!("({} AND {})", self.condition(scopes, depth), self.condition(scopes, depth / 2)),
             1 | 2 => format!("({} OR {})", self.condition(scopes, depth), self.condition(scopes, depth / 2)),
             3 => format!("NOT ({})", self.condition(scopes, depth)),
             4 => format!("{} IS {}NULL", self.value(kind, scopes, depth), self.pick(&["", "NOT "])),
             5 => format!("{} IN ({}, {})", self.value(kind, scopes, depth), self.constant(kind), self.constant(kind)),
+            6 => {
+                let (a, b) = (self.value(kind, scopes, depth), self.value(kind, scopes, 0));
+                is_nullable(&a, &b, self.random)
+            }
             _ => format!("{} {} {}", self.value(kind, scopes, depth), self.pick(&["=", "<>", "<", "<=", ">", ">="]), self.value(kind, scopes, depth)),
         }
     }

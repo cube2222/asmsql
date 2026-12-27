@@ -224,8 +224,9 @@ impl Planner<'_> {
             if let Origin::Query(query) = other.origin.clone()
                 && other.is_whole()
             {
+                assert_eq!(self.uses(query), 1, "each side has a query of its own, so nobody else needs the other rows");
                 let is_new = !self.states[query].narrowed_by.contains(&part);
-                if is_new && self.uses(query) == 1 && self.narrow(query, part, &keys, true) {
+                if is_new && self.narrow(query, part, &keys, true) {
                     return true;
                 }
                 continue;

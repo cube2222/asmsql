@@ -55,9 +55,16 @@ fn joining_engines(seed: u64) -> Vec<(String, Engine)> {
     // Groups before the last lookups wherever that's possible, or for some of the batches.
     options.push(("groups first".into(), JoinOptions { groups_first: GroupsFirst::Always, ..default.clone() }, Filtering::Adaptive));
     options.push(("groups first, by rows".into(), JoinOptions { groups_first: GroupsFirst::Always, by_row: ByRows::Always, rule: random_rule(seed + 50), ..default.clone() }, Filtering::First));
-    options.push(("groups first now and then".into(), JoinOptions { groups_first: GroupsFirst::Random(seed), rule: random_rule(seed + 60), ..default }, Filtering::AnyOrder));
+    options.push(("groups first now and then".into(), JoinOptions { groups_first: GroupsFirst::Random(seed), rule: random_rule(seed + 60), ..default.clone() }, Filtering::AnyOrder));
     let engine = |joins, filtering| Engine::new(Options { threads: 3, joins, filtering, ..Default::default() });
-    options.into_iter().map(|(name, joins, filtering)| (name, engine(joins, filtering))).collect()
+    let mut engines: Vec<(String, Engine)> = options.into_iter().map(|(name, joins, filtering)| (name, engine(joins, filtering))).collect();
+    // Tables for these groups are full all the time, and then the groups either go on, or to partitions.
+    for (name, few_shared) in [("go on", 101), ("go to partitions", 0)] {
+        let joins = JoinOptions { groups_first: GroupsFirst::Always, rule: random_rule(seed + 70), ..default.clone() };
+        let groups = GroupOptions { table_size: 0, few_shared, ..Default::default() };
+        engines.push((format!("groups first, which {name}"), Engine::new(Options { threads: 3, joins, groups, ..Default::default() })));
+    }
+    engines
 }
 
 // ---- Random joins ----

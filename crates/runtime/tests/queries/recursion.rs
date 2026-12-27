@@ -367,10 +367,15 @@ fn types_of_both_parts() {
     // Sums of decimals get more digits.
     assert_eq!(values("9.5", "n + 1"), "9.5 10.5 11.5 12.5");
     assert_eq!(values("9.5", "n * 1000"), "9.5 9500.0 9500000.0 9500000000.0");
+    let too_many = "WITH RECURSIVE r (n, level) AS (SELECT 9.5, 0 UNION ALL SELECT n * 1000000, level + 1 FROM r WHERE level < 3) SELECT n FROM r";
+    assert!(run(&engine, too_many).err().unwrap().to_string().contains("out of range"));
     // If there's only null at first, the other part decides.
     assert_eq!(values("NULL", "'x' || level"), "NULL x0 x1 x2");
     assert_eq!(values("NULL", "coalesce(n + 1.5, 7)"), "NULL 7.0 8.5 10.0");
     assert_eq!(values("NULL", "coalesce(n, 0) + 5000000000"), "NULL 5000000000 10000000000 15000000000");
+    // The type of a subquery depends on that as well: at first, it has 32 bits.
+    assert_eq!(values("NULL", "coalesce((SELECT max(n + x) FROM (VALUES (1), (0)) AS e (x)), 5000000000)"), "NULL 5000000000 5000000001 5000000002");
+    assert_eq!(values("9.5", "(SELECT max(n * x) FROM (VALUES (1000), (0)) AS e (x))"), "9.5 9500.0 9500000.0 9500000000.0");
     assert_eq!(values("NULL", "NULL"), "NULL NULL NULL NULL");
     assert_eq!(values("1", "NULL"), "1 NULL NULL NULL");
 }

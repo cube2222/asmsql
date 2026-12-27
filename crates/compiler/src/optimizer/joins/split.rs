@@ -628,17 +628,27 @@ impl Split {
                 return self.separate(left);
             }
             let right = of_right.first().copied().unwrap_or(self.of_side(Some(number))[0]);
-            let lefts = match of_left.iter().copied().find(is_outer) {
-                Some(table) => vec![table],
-                None => self.of_side(outer),
-            };
-            self.same.push(lefts.iter().chain([&right]).map(|table| (*table, constant())).collect());
             let mut rest: Vec<Expr> = vec![];
             for (condition, _) in conditions {
                 if !rest.contains(&condition) {
                     rest.push(condition);
                 }
             }
+            // Conditions that are only about the left side become a part of the key, so they have to be about a single table.
+            let only_left: BTreeSet<usize> = rest.iter().map(|condition| self.tables_of(condition)).filter(|tables| !tables.iter().any(|table| is_right(self, *table))).flatten().collect();
+            if only_left.len() > 1 || !only_left.iter().all(is_outer) {
+                return self.separate(left);
+            }
+            let lefts = match only_left.first().copied().or_else(|| of_left.iter().copied().find(is_outer)) {
+                Some(table) => vec![table],
+                None => self.of_side(outer),
+            };
+            let mut of_keys = vec![[constant(), constant()]];
+            if let [left] = lefts[..] {
+                self.add_conditions(kind, [left, right], &mut of_keys, &mut rest, &|_, _| false);
+            }
+            let [a, b] = of_keys.pop().expect("there's one");
+            self.same.push(lefts.iter().map(|table| (*table, a.clone())).chain([(right, b)]).collect());
             let link = &mut self.links[number];
             (link.left, link.right, link.rest) = (lefts, right, rest);
             link.keys.insert(self.same.len() - 1);
@@ -661,6 +671,13 @@ impl Split {
             let has_all = |other: &usize| of_keys.iter().all(|[a, _]| has(&same(self, &(left, a.clone())), *other).is_some());
             lefts.extend(self.of_side(outer).into_iter().filter(|other| *other != left && has_all(other)));
         }
+        let is_shared = |table: usize, key: &Expr| same(self, &(table, key.clone())).iter().any(|(other, _)| *other != table);
+        let known = of_keys.len();
+        self.add_conditions(kind, [left, right], &mut of_keys, &mut rest, &is_shared);
+        // The other tables don't have a key that's only there for conditions.
+        if of_keys.len() > known {
+            lefts.truncate(1);
+        }
         for [a, b] in of_keys {
             let of_left = same(self, &(left, a.clone()));
             let others = lefts.iter().filter(|other| **other != left).filter_map(|other| Some((*other, has(&of_left, *other)?)));
@@ -670,6 +687,25 @@ impl Split {
         let link = &mut self.links[number];
         (link.left, link.right, link.rest) = (lefts, right, rest);
         Ok(())
+    }
+
+    /// If a condition is only about one side, no row for which it isn't true has a match. So these get null in place of a key, and nobody looks at the rows
+    /// that otherwise have the same one, of which there can be many. For the right side, that's only needed for full joins. All others filter its rows.
+    ///
+    /// If other tables have the same key as well, it stays as it is, because they filter each other by it. Then it's one more key.
+    fn add_conditions(&self, kind: LinkKind, tables: [usize; 2], of_keys: &mut Vec<[Expr; 2]>, rest: &mut Vec<Expr>, is_shared: &dyn Fn(usize, &Expr) -> bool) {
+        for (side, table) in tables.into_iter().enumerate().take(if kind == LinkKind::Full { 2 } else { 1 }) {
+            let is_own = |condition: &Expr| self.tables_of(condition) == [table];
+            let Some(own) = rest.iter().filter(|condition| is_own(condition)).filter_map(true_or_failing).reduce(Expr::and) else { continue };
+            // If it can fail, that still only matters if there's a match.
+            rest.retain(|condition| condition.is_fallible() || !is_own(condition));
+            let at = of_keys.iter().position(|key| !is_shared(table, &key[side])).unwrap_or_else(|| {
+                of_keys.push([constant(), constant()]);
+                of_keys.len() - 1
+            });
+            let key = &mut of_keys[at][side];
+            *key = Expr::case(self.within(table, &own), key.clone(), Expr::null(key.ty));
+        }
     }
 
     /// Finds or makes the key for expressions that are the same if a link has a match: those on the left side, and the one on the right.

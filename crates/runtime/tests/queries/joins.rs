@@ -344,11 +344,14 @@ fn random_tree(sizes: &[Size], joins: usize, next: &mut usize, random: &mut Rand
         let source = if random.below(3) == 0 { table_or_subquery(NAMES[number], &COLUMNS, random) } else { NAMES[number].into() };
         Joined { sql: format!("{source} AS {name}"), names: vec![name], rows: sizes[number].rows as f64 }
     };
+    let is_outermost = *next == 0;
     let mut all = table(joins, next, random);
     // A side of the last equality. Several joins with the same one can share a stored table, whatever other conditions they have. And if it's
     // the right side, there are two tables with the same key that the next one could be looked up from.
     let mut last: Option<(String, &str, &[&str])> = None;
-    for _ in 0..joins {
+    for number in 0..joins {
+        // With `IN` in the condition of an outer join, DuckDB crashes if some other join comes after that. See docs/other_engine_bugs.md.
+        let can_have_in = is_outermost && number == joins - 1;
         let other = table(joins - 1, next, random);
         // Each row has about as many matches as there are rows with the same key. Some of them have more.
         let different = sizes.iter().map(|size| size.different).min().unwrap() as f64;
@@ -390,7 +393,13 @@ fn random_tree(sizes: &[Size], joins: usize, next: &mut usize, random: &mut Rand
         }
         if random.below(5) == 0 && all.rows * other.rows < 1e6 {
             let (a, b) = (random.pick(&["i", "l", "m", "v"]), random.pick(&["i", "l", "m", "v"]));
-            on = vec![match random.below(12) {
+            on = vec![match random.below(if can_have_in { 17 } else { 15 }) {
+                // Only about one of the sides, so it says for each row whether it matches all of the other side or none.
+                12 => format!("{left}.{a} {}", random.pick(&["< 9", "IS NULL", "% 3 = 0"])),
+                13 => format!("{left}.v % 2 = 0 AND {right}.{b} IS NULL"),
+                14 => format!("{}.v % 3 > 0 AND {left}.{a} <= {right}.{b}", random.pick(&all.names)),
+                15 => random_in(&left, sizes, 1, random),
+                16 => random_in(&right, sizes, 1, random),
                 0 => format!("{left}.{a} BETWEEN {right}.{b} AND {right}.v + 5"),
                 1 => format!("{right}.{b} BETWEEN {left}.{a} - 2 AND {left}.{a} + 2"),
                 2 => format!("({left}.{a} = {right}.{b} OR {left}.s = {right}.t)"),
@@ -409,7 +418,9 @@ fn random_tree(sizes: &[Size], joins: usize, next: &mut usize, random: &mut Rand
             let other = random.pick(&all.names);
             let numbers = [(&left, "i"), (&right, "l")].map(|(name, column)| format!("{name}.{column}"));
             let texts = [(&left, "s"), (&right, "t")].map(|(name, column)| format!("{name}.{column}"));
-            on.push(match random.below(26) {
+            on.push(match random.below(if can_have_in { 28 } else { 26 }) {
+                26 => random_in(&left, sizes, 2, random),
+                27 => random_in(&right, sizes, 2, random),
                 24 => format!("{left}.n IS DISTINCT FROM {right}.n"),
                 25 => format!("({left}.i IS NOT DISTINCT FROM {right}.l) IS NOT TRUE"),
                 0 => format!("{left}.v < {right}.v"),
@@ -515,7 +526,11 @@ fn query_of_all_kinds(sizes: &[Size], random: &mut Random) -> JoinQuery {
             _ => format!("CASE WHEN {a}.v IS NULL THEN {b}.i > 2 ELSE {a}.i < 9 END"),
         });
     }
-    let from = if filters.is_empty() { sql } else { format!("{sql} WHERE {}", filters.join(" AND ")) };
+    joined(if filters.is_empty() { sql } else { format!("{sql} WHERE {}", filters.join(" AND ")) }, names, random)
+}
+
+/// Asks for the columns of these tables, and for functions of them.
+fn joined(from: String, names: Vec<String>, random: &mut Random) -> JoinQuery {
     let functions = names.iter().flat_map(|name| {
         let other = random.pick(&names);
         [
@@ -527,6 +542,84 @@ fn query_of_all_kinds(sizes: &[Size], random: &mut Random) -> JoinQuery {
     let of = |columns: &[&str]| names.iter().flat_map(|name| columns.iter().map(move |column| format!("{name}.{column}"))).collect::<Vec<String>>();
     let columns = [of(&["i", "l", "s", "t", "day", "time", "money", "n", "v"]), functions].concat();
     JoinQuery { from, columns, numbers: of(&["i", "l", "m", "n", "v"]), all: of(&["i", "l", "s", "t", "f", "g", "day", "time", "money", "price", "n", "v"]) }
+}
+
+/// A join whose condition is also about just one of its sides, or only about that. Each side has one or two tables with the same key, all of which can be null.
+fn query_about_one_side(sizes: &[Size], random: &mut Random) -> JoinQuery {
+    // The tables of one side, their columns for each key, and about how many rows it has. The tables usually share a key that the other side is joined by, too.
+    let side = |names: [&str; 2], keys: &[&[&str]; 2], random: &mut Random| {
+        let number = random.below(sizes.len());
+        let mut rows = sizes[number].rows as f64;
+        let columns: [[String; 2]; 2] = names.map(|name| keys.map(|of| format!("{name}.{}", random.pick(of))));
+        let mut tables = vec![names[0].to_string()];
+        let mut sql = format!("{} AS {}", NAMES[number], names[0]);
+        let other = random.below(sizes.len());
+        if random.below(2) == 0 && rows * sizes[other].matches() < 5000.0 {
+            rows = (rows * sizes[other].matches()).max(rows);
+            tables.push(names[1].into());
+            let on: Vec<String> = (0..1 + random.below(2)).map(|key| format!("{} = {}", columns[0][key], columns[1][key])).collect();
+            sql = format!("{sql} {} {} AS {} ON {}", random.pick(&["JOIN", "JOIN", "JOIN", "LEFT JOIN"]), NAMES[other], names[1], on.join(" AND "));
+        }
+        (sql, tables, columns, rows)
+    };
+    let of_keys = [*random.pick(&KEYS), *random.pick(&KEYS)];
+    let (left, lefts, left_columns, left_rows) = side(["x0", "x1"], &of_keys, random);
+    let (mut right, mut rights, right_columns, mut right_rows) = side(["x2", "x3"], &of_keys, random);
+    let matches = |rows: f64| rows / sizes.iter().map(|size| size.different).min().unwrap() as f64;
+    let smallest = (0..sizes.len()).min_by_key(|table| sizes[*table].rows).unwrap();
+    if left_rows * matches(right_rows) > 50_000.0 {
+        (right, rights, right_rows) = (format!("{} AS x2", NAMES[smallest]), vec!["x2".into()], sizes[smallest].rows as f64);
+    }
+    let mut on = vec![];
+    // Without a key, each row matches all of the other side or none.
+    if random.below(4) > 0 || left_rows * right_rows > 100_000.0 {
+        for key in 0..1 + random.below(2) {
+            let (a, b) = (&left_columns[random.below(lefts.len())][key], &right_columns[random.below(rights.len())][key]);
+            on.push(if random.below(2) == 0 { format!("{a} IS NOT DISTINCT FROM {b}") } else { format!("{a} = {b}") });
+        }
+    }
+    // Conditions that are true, false or null, and some that could fail, but don't.
+    let about = |name: &str, random: &mut Random| match random.below(12) {
+        0 => format!("{name}.v % 3 > 0"),
+        1 => format!("{name}.i < 9"),
+        2 => format!("{name}.n > 3003"),
+        3 => format!("{name}.{} IS NULL", random.pick(&["i", "l", "n", "s"])),
+        4 => format!("{name}.{} IS NOT NULL", random.pick(&["i", "l", "n", "s"])),
+        5 => format!("({name}.n > 3003) IS NOT TRUE"),
+        6 => format!("{name}.s LIKE '%1%'"),
+        7 => format!("({name}.i = 3 OR {name}.n IS NULL)"),
+        8 => format!("CAST(replace(replace({name}.s, 'a long key with the same start ', ''), 'key ', '') AS INTEGER) % 2 = 0"),
+        9 => format!("{name}.l * 1000000007 % 5 > 1"),
+        _ => random_in(name, sizes, 2, random),
+    };
+    let about_left = *random.pick(&[0, 1, 2, 2]);
+    for _ in 0..1 + random.below(3) {
+        let names = if random.below(2) < about_left { &lefts } else { &rights };
+        on.push(about(random.pick(names), random));
+    }
+    if random.below(5) == 0 {
+        on.push(format!("{}.v {} {}.v", random.pick(&lefts), random.pick(&["<", "<>", ">="]), random.pick(&rights)));
+    }
+    let on = on.join(" AND ");
+    let [left, right] = [(left, &lefts), (right, &rights)].map(|(sql, tables)| if tables.len() > 1 { format!("({sql})") } else { sql });
+    let (name, other) = (random.pick(&lefts), random.pick(&rights));
+    let (value, of) = (random.pick(&["i", "l", "m"]), random.pick(&["i", "l", "m"]));
+    let not = random.pick(&["", "NOT "]);
+    let kind = random.below(10);
+    let from = match kind {
+        0..3 => format!("{left} LEFT JOIN {right} ON {on}"),
+        3 => format!("{left} RIGHT JOIN {right} ON {on}"),
+        4..6 => format!("{left} FULL JOIN {right} ON {on}"),
+        6 => format!("{left} ANTI JOIN {right} ON {on}"),
+        7 => format!("{left} SEMI JOIN {right} ON {on}"),
+        8 => format!("{left} WHERE {name}.v % 7 = 3 OR {not}EXISTS (SELECT * FROM {right} WHERE {on})"),
+        _ => format!("{left} WHERE {}", match random.below(3) {
+            0 => format!("{name}.{value} NOT IN (SELECT {other}.{of} FROM {right} WHERE {on})"),
+            1 => format!("({name}.{value} IN (SELECT {other}.{of} FROM {right} WHERE {on})) IS {not}NULL"),
+            _ => format!("({name}.v % 7 = 3 OR {name}.{value} NOT IN (SELECT {other}.{of} FROM {right} WHERE {on}))"),
+        }),
+    };
+    joined(from, if kind < 6 { [lefts, rights].concat() } else { lefts }, random)
 }
 
 /// What to check: all rows in any order, rows in order, or that some rows are among all of them.
@@ -695,6 +788,11 @@ fn random_joins() {
 #[test]
 fn random_joins_of_all_kinds() {
     check_random("kinds", 12, &query_of_all_kinds);
+}
+
+#[test]
+fn random_conditions_about_one_side() {
+    check_random("one-side", 12, &query_about_one_side);
 }
 
 /// `JOIN_SEED` and `JOIN_SETS` are for longer hunts. With `JOIN_SQL`, it's only this query over the tables of a seed.
@@ -1344,6 +1442,11 @@ fn special_joins() {
         "SELECT a.l, b.k, z FROM a JOIN b ON a.i = b.i LEFT JOIN c ON b.i = c.i AND b.k + 5 < c.z",
         "SELECT a.l, b.k, z FROM a JOIN b ON a.i = b.i LEFT JOIN c ON b.i = c.i AND a.l < c.z",
         "SELECT a.l, b.k, z FROM a JOIN b ON a.i = b.i FULL JOIN c ON b.i = c.i AND b.k < c.z",
+        // A condition that's only about the right side is a key of its own there, which only one of the tables on the left gets.
+        "SELECT a.l, b.k, c.z, d.z FROM (a JOIN b ON a.i = b.i) FULL JOIN (c JOIN c AS d ON c.i = d.i) ON a.i = c.i AND c.z > 7",
+        "SELECT a.l, b.k, c.z, d.z FROM (a JOIN b ON a.i = b.i) FULL JOIN (c JOIN c AS d ON c.i = d.i) ON b.i IS NOT DISTINCT FROM d.i AND c.z IS NOT NULL",
+        "SELECT a.l, b.k, z FROM (a JOIN b ON a.i = b.i) FULL JOIN c ON c.z > 7",
+        "SELECT a.l, b.k, z FROM (a CROSS JOIN b) FULL JOIN c ON c.z > 7",
         // Whatever a side of a full join needs to check has to be done before rows without a match are added.
         "SELECT a.l, b.k, z FROM a JOIN b ON a.i = b.i AND a.l > b.k FULL JOIN c ON c.i = a.i",
         "SELECT a.l, b.k, z FROM c FULL JOIN (a JOIN b ON a.i = b.i AND a.l > b.k) ON c.i = a.i",
@@ -1482,6 +1585,82 @@ fn null_as_a_key() {
         ] {
             assert_eq!(engine.query(&sql).unwrap_or_else(|error| panic!("{sql}: {error}")).rows.iter().next().unwrap().next().unwrap().unwrap().to_string(), expected.to_string(), "{sql}");
         }
+    }
+}
+
+/// If a condition is only about one side, rows for which it isn't true have no match, so nobody has to look for one. Checking it for all pairs of these
+/// rows would take minutes.
+#[test]
+fn conditions_about_one_side() {
+    const ROWS: i64 = 300_000;
+    let numbers = |of: &dyn Fn(i64) -> Option<i64>| MemoryColumn::nullable(Type::Int64, &(0..ROWS).map(of).collect::<Vec<_>>());
+    let texts = |bad: i64| MemoryColumn::text(&(0..ROWS).map(|row| Some(if row == bad { "bad".to_string() } else { row.to_string() })).collect::<Vec<_>>());
+    let mut engine = engine();
+    for name in ["a", "b", "c"] {
+        // Three rows have no `x`.
+        engine.add(name, MemoryTable::new(vec![
+            ("k".into(), numbers(&Some)), ("three".into(), numbers(&|row| Some(row % 3))), ("x".into(), numbers(&|row| (row % 100_000 != 7).then_some(row))), ("s".into(), texts(ROWS)), ("bad".into(), texts(9)),
+        ]));
+    }
+    engine.add("few", MemoryTable::new(vec![("three".into(), MemoryColumn::int64(&[0, 1, 2]))]));
+    let all = |matches: i64, unmatched: i64| Ok((matches * ROWS + unmatched).to_string());
+    let some = |count: i64| Ok(count.to_string());
+    for (sql, expected) in [
+        ("a LEFT JOIN b ON a.k < 2", all(2, ROWS - 2)),
+        ("a LEFT JOIN b ON a.x IS NULL", all(3, ROWS - 3)),
+        ("a LEFT JOIN b ON a.k < 0", some(ROWS)),
+        ("a LEFT JOIN b ON a.k < 9 AND a.k % 4 = 1", all(2, ROWS - 2)),
+        ("a LEFT JOIN b ON a.x IS NULL AND b.k < 5", some(15 + ROWS - 3)),
+        ("a LEFT JOIN b ON a.k < 2 AND b.k <= a.k", some(3 + ROWS - 2)),
+        ("a RIGHT JOIN b ON b.k < 2", all(2, ROWS - 2)),
+        ("a FULL JOIN b ON a.k < 2", all(2, ROWS - 2)),
+        ("a FULL JOIN b ON b.x IS NULL", all(3, ROWS - 3)),
+        ("a FULL JOIN b ON a.k < 2 AND b.k < 3", some(6 + ROWS - 2 + ROWS - 3)),
+        ("a FULL JOIN b ON a.k < 2 AND b.k < 3 AND a.k <> b.k", some(4 + ROWS - 2 + ROWS - 3)),
+        ("a SEMI JOIN b ON a.k < 2", some(2)),
+        ("a ANTI JOIN b ON a.k < 2", some(ROWS - 2)),
+        ("a ANTI JOIN b ON a.k < 2 AND b.k > a.k + 299998", some(ROWS - 1)),
+        ("a WHERE a.k = 7 OR EXISTS (SELECT * FROM b WHERE a.k < 2)", some(3)),
+        // These know first what's in a subquery.
+        ("a LEFT JOIN b ON a.k IN (SELECT k FROM c WHERE k % 100000 = 3)", all(3, ROWS - 3)),
+        ("a LEFT JOIN b ON b.k IN (SELECT k FROM c WHERE k % 100000 = 3)", some(3 * ROWS)),
+        ("a LEFT JOIN b ON EXISTS (SELECT * FROM c WHERE c.k = a.x AND c.k < 2)", all(2, ROWS - 2)),
+        // Null if there are nulls, unless a value is found.
+        ("a WHERE (x IN (SELECT x FROM b WHERE k < 5)) IS NULL", some(3)),
+        ("(SELECT k, x FROM a GROUP BY k, x) AS a WHERE (x IN (SELECT x FROM b WHERE k <> 5)) IS NULL", some(4)),
+        // The condition is about a table that isn't always there, or about several.
+        ("a LEFT JOIN b ON a.k = b.k AND b.k < 5 LEFT JOIN c ON b.k < 2", all(2, ROWS - 2)),
+        ("a LEFT JOIN b ON a.k = b.k AND b.k >= 4 LEFT JOIN c ON b.k IS NULL", all(4, ROWS - 4)),
+        ("a LEFT JOIN b ON a.k = b.k LEFT JOIN c ON greatest(a.k, b.k) < 2", all(2, ROWS - 2)),
+        ("a JOIN b ON a.k = b.k LEFT JOIN c ON a.k < 5 AND b.k > 2", all(2, ROWS - 2)),
+        // A third of all rows has the same key.
+        ("a LEFT JOIN b ON a.three = b.three AND a.k < 6", all(2, ROWS - 6)),
+        ("a LEFT JOIN b ON a.three = b.three AND a.k < 9 AND b.k < a.k", some(9 + ROWS - 6)),
+        ("a FULL JOIN b ON a.three = b.three AND a.k < 2 AND b.k < 9", some(6 + ROWS - 2 + ROWS - 6)),
+        ("a ANTI JOIN b ON a.three = b.three AND a.k < 2", some(ROWS - 2)),
+        ("a WHERE a.k = 7 OR EXISTS (SELECT * FROM b WHERE a.three = b.three AND a.k < 2)", some(3)),
+        ("a JOIN few ON a.three = few.three LEFT JOIN b ON a.three = b.three AND a.k < 6", all(2, ROWS - 6)),
+        ("(a JOIN few ON a.three = few.three) FULL JOIN b ON a.three = b.three AND a.k < 2 AND b.k < 9", some(6 + ROWS - 2 + ROWS - 6)),
+        // Several tables on both sides have this key.
+        ("(a JOIN few ON a.three = few.three) FULL JOIN (b JOIN few AS more ON b.three = more.three) ON a.three = b.three AND b.k < 6", all(2, ROWS - 6)),
+        ("(a JOIN few ON a.three = few.three) FULL JOIN (b JOIN few AS more ON b.three = more.three) ON few.three = more.three AND b.k < 6", all(2, ROWS - 6)),
+        // Without any equality, the condition can be about a side with several tables, or about the other one.
+        ("(a JOIN c ON a.k = c.k) FULL JOIN b ON b.k < 2", all(2, ROWS - 2)),
+        ("a LEFT JOIN b ON a.three = b.three AND CAST(a.s AS INTEGER) < 6", all(2, ROWS - 6)),
+        ("a LEFT JOIN b ON a.three = b.three AND CAST(a.bad AS INTEGER) < 6", Err(())),
+        ("a LEFT JOIN b ON a.k = b.k AND b.k <> 9 AND CAST(a.bad AS INTEGER) < 6", some(ROWS)),
+        // If it can't be calculated, that only matters if there's something on the other side.
+        ("a LEFT JOIN b ON CAST(a.s AS INTEGER) < 2", all(2, ROWS - 2)),
+        ("a LEFT JOIN b ON CAST(a.bad AS INTEGER) < 2", Err(())),
+        ("a LEFT JOIN b ON CAST(a.bad AS INTEGER) < 2 AND b.k < 0", some(ROWS)),
+        ("a ANTI JOIN b ON CAST(a.bad AS INTEGER) < 2", Err(())),
+        ("a FULL JOIN b ON CAST(b.s AS INTEGER) < 2", all(2, ROWS - 2)),
+        ("a FULL JOIN b ON CAST(b.bad AS INTEGER) < 2", Err(())),
+    ] {
+        let start = std::time::Instant::now();
+        let result = engine.query(&format!("SELECT count(*) FROM {sql}")).map(|result| result.rows.iter().next().unwrap().next().unwrap().unwrap().to_string());
+        assert_eq!(result.as_ref().map_err(|_| ()), expected.as_ref().map_err(|_| ()), "{sql}: {:?}", result.as_ref().err());
+        assert!(start.elapsed().as_secs() < 20, "{sql} takes {:?}", start.elapsed());
     }
 }
 

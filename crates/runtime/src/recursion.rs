@@ -183,6 +183,13 @@ impl Queue<'_, '_, '_> {
         Some(rows)
     }
 
+    /// Keeps the strings of the rows that the threads have made so far.
+    fn keep_texts<S: MakesRows>(&mut self, workers: &mut [S]) -> Result<()> {
+        let texts: Vec<Vec<u8>> = workers.iter_mut().flat_map(MakesRows::take_texts).collect();
+        let size = texts.iter().map(Vec::capacity).sum();
+        if size == 0 { Ok(()) } else { self.execution.keep_texts(self.all, Arc::new(texts), size) }
+    }
+
     /// Adds what the threads have made.
     fn add<S: MakesRows>(&mut self, workers: &mut [S], output: &Output, seen: &mut Option<Seen>) -> Result<()> {
         let mut pieces: Vec<(usize, &[i64])> = workers.iter().flat_map(|worker| worker.pieces()).collect();
@@ -200,7 +207,7 @@ impl Queue<'_, '_, '_> {
         Ok(())
     }
 
-    fn run<S: MakesRows>(&mut self, scan: &Scan, output: &Output, stop: &Stop, start: &(impl Fn() -> Result<S> + Sync), workers: &mut Vec<S>, texts: &mut Vec<Vec<u8>>) -> Result<()> {
+    fn run<S: MakesRows>(&mut self, scan: &Scan, output: &Output, stop: &Stop, start: &(impl Fn() -> Result<S> + Sync), workers: &mut Vec<S>) -> Result<()> {
         let kernels = &TextKernels::new(&scan.columns, self.execution.memory());
         let threads = self.execution.engine().options.threads;
         let mut seen = match self.execution.result(self.all) {
@@ -209,22 +216,26 @@ impl Queue<'_, '_, '_> {
         };
         self.has_started = true;
         let (mut next, mut per_row) = (self.done, FIRST_GUESS);
-        while let Some(all) = self.execution.result(self.all) && next < all.len() {
+        while let Some(rows) = self.execution.result(self.all).map(|all| all.len()).filter(|rows| next < *rows) {
             if stop.is_stopped() {
                 return Err(Error::Cancelled);
             }
-            let count = (all.len() - next).min(MOST);
+            let count = (rows - next).min(MOST);
+            let is_for_one = threads == 1 || (count as f64 * per_row) < FOR_ONE_THREAD;
+            if !is_for_one {
+                // Whatever fails takes the ends of its threads along, but not the strings of the rows that are there.
+                self.keep_texts(workers)?;
+            }
+            let Some(all) = self.execution.result(self.all) else { break };
             let rows = &all.part(next..next + count);
             let started = (count >= ENOUGH_TO_MEASURE).then(Instant::now);
             let mut used = 1;
-            if threads == 1 || count as f64 * per_row < FOR_ONE_THREAD {
+            if is_for_one {
                 if workers.is_empty() {
                     workers.push(start()?);
                 }
                 memory::run_morsel(rows.columns(), 0, 0..count, kernels, &mut workers[0], stop)?;
             } else {
-                // Whatever fails takes the ends of its threads along, but not the strings of the rows that are there.
-                texts.extend(workers.iter_mut().flat_map(MakesRows::take_texts));
                 let size = ((PER_MORSEL / per_row) as usize).clamp(64, memory::MORSEL).next_multiple_of(64);
                 let morsels = (0..count).step_by(size).map(|start| start..count.min(start + size)).enumerate();
                 used = threads.min(count.div_ceil(size));
@@ -251,11 +262,10 @@ impl Queue<'_, '_, '_> {
 
 impl Feeds for Queue<'_, '_, '_> {
     fn feed<S: MakesRows>(&mut self, scan: &Scan, output: &Output, stop: &Stop, start: &(impl Fn() -> Result<S> + Sync)) -> Result<()> {
-        let (mut workers, mut texts) = (vec![], vec![]);
-        let result = self.run(scan, output, stop, start, &mut workers, &mut texts);
+        let mut workers = vec![];
+        let result = self.run(scan, output, stop, start, &mut workers);
         // Also after an error, because the rows before it can be enough.
-        texts.extend(workers.iter_mut().flat_map(MakesRows::take_texts));
-        self.execution.keep_texts(self.all, Arc::new(texts));
-        result
+        let kept = self.keep_texts(&mut workers);
+        result.and(kept)
     }
 }

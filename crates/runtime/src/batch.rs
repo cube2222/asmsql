@@ -112,10 +112,15 @@ pub struct WorkBuffers {
 impl WorkBuffers {
     pub fn reserve(&mut self, size: WorkSize, memory: &QueryMemory) -> TextWork {
         let WorkBuffers { strings, stack, bitmap } = self;
-        // Nothing is ever in there, so this doesn't copy or write anything.
         for (buffer, size) in [(&mut *strings, size.strings), (stack, size.stack), (bitmap, size.bitmap)] {
-            memory.keep(size.saturating_sub(buffer.capacity()));
-            buffer.reserve(size);
+            let before = buffer.capacity();
+            if size > before {
+                // At least twice as much, so that it rarely has to grow. Nothing is ever in there, so the old one can go first.
+                let size = size.max(2 * before);
+                memory.keep(size - before);
+                *buffer = Vec::new();
+                buffer.reserve_exact(size);
+            }
         }
         TextWork { strings: strings.as_mut_ptr(), stack: stack.as_mut_ptr(), bitmap: bitmap.as_mut_ptr() }
     }

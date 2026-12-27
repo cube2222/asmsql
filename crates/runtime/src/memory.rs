@@ -293,6 +293,8 @@ pub struct MemoryTable {
     /// These are known for the others as well.
     types: Vec<Type>,
     rows: usize,
+    /// How much memory the strings take that it keeps.
+    size_of_texts: usize,
 }
 
 impl MemoryTable {
@@ -301,7 +303,8 @@ impl MemoryTable {
         // With `LIMIT 0`, a query doesn't even run, so it has no columns.
         let mut table = MemoryTable::without_rows(if rows.columns().is_empty() { &[] } else { outputs }, all);
         table.add_rows(&rows.pieces().collect::<Vec<_>>(), rows.width(), rows.columns(), threads);
-        table.keep(rows.into_texts());
+        let size = rows.size_of_texts();
+        table.keep(rows.into_texts(), size);
         table
     }
 
@@ -309,11 +312,13 @@ impl MemoryTable {
     pub(crate) fn without_rows(outputs: &[usize], all: &[Type]) -> Self {
         let mut columns = vec![None; all.len()];
         outputs.iter().for_each(|number| columns[*number] = Some(MemoryColumn::new(all[*number], 0, std::iter::empty(), std::iter::empty())));
-        MemoryTable { names: vec![], columns, types: all.to_vec(), rows: 0 }
+        MemoryTable { names: vec![], columns, types: all.to_vec(), rows: 0, size_of_texts: 0 }
     }
 
     /// Keeps the strings of rows for as long as the table.
-    pub(crate) fn keep(&mut self, texts: Arc<dyn Any + Send + Sync>) {
+    /// They take this many bytes, if they aren't counted elsewhere.
+    pub(crate) fn keep(&mut self, texts: Arc<dyn Any + Send + Sync>, size: usize) {
+        self.size_of_texts += size;
         self.columns.iter_mut().flatten().filter(|column| column.ty.is_text()).for_each(|column| column._texts.push(texts.clone()));
     }
 
@@ -406,7 +411,7 @@ impl MemoryTable {
     /// How much memory it takes, including the room for more rows. As in [`Self::width_of`], a row takes at least one byte.
     pub(crate) fn bytes(&self) -> usize {
         let of = |column: &MemoryColumn| column.values.capacity() + column.valid.as_ref().map_or(0, Vec::capacity);
-        self.columns.iter().flatten().map(of).sum::<usize>().max(self.rows)
+        self.columns.iter().flatten().map(of).sum::<usize>().max(self.rows) + self.size_of_texts
     }
 
     /// Some of its rows. They are only there until others are added.
@@ -441,7 +446,7 @@ impl MemoryTable {
         assert!(columns.iter().all(|(_, c)| c.rows == rows), "all columns have the same length");
         let types = columns.iter().map(|(_, column)| column.ty).collect();
         let (names, columns) = columns.into_iter().map(|(name, column)| (name, Some(column))).unzip();
-        MemoryTable { names, columns, types, rows }
+        MemoryTable { names, columns, types, rows, size_of_texts: 0 }
     }
 
     /// The values as constants, if there's just one row. Not if one is NaN, because comparing a column with that constant could skip a part of a

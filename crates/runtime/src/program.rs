@@ -3,6 +3,7 @@
 
 use crate::{
     Cancel, Engine, MemoryColumn, MemoryTable, Result, Rows, Table, Type,
+    broken::catch,
     limit::{QueryMemory, Reservation},
     recursion::Queue,
     union::UnionTable,
@@ -76,7 +77,7 @@ impl<'a> Execution<'a> {
     fn repeat(&mut self, part: &Part, planner: &mut Planner, cancel: &Cancel) -> Result<Option<(Rows, Vec<String>)>> {
         let Then::Repeat { all, done, is_distinct, look_at } = part.then else { unreachable!("it's a recursion") };
         let mut queue = Queue { execution: self, planner, cancel, part: part.number, all, done, is_distinct, look_at, has_started: false, is_unneeded: false, result: None };
-        let outcome = match queue.run_plan(&part.plan) {
+        let outcome = match catch(|| queue.run_plan(&part.plan)) {
             Ok(is_possible) => {
                 if queue.result.is_some() {
                     return Ok(queue.result);
@@ -121,12 +122,12 @@ impl<'a> Execution<'a> {
         reservation.grow_to(all.bytes())
     }
 
-    /// Keeps the strings of rows that were added to a result.
-    pub fn keep_texts(&mut self, of: usize, texts: Arc<dyn Any + Send + Sync>) {
-        if let Some((all, _)) = self.stored.get_mut(&of) {
-            let Some(Table::Memory(all)) = Arc::get_mut(all) else { unreachable!("results are in memory, and nothing reads them right now") };
-            all.keep(texts);
-        }
+    /// Keeps the strings of rows that were added to a result. They take this many bytes.
+    pub fn keep_texts(&mut self, of: usize, texts: Arc<dyn Any + Send + Sync>, size: usize) -> Result<()> {
+        let Some((all, reservation)) = self.stored.get_mut(&of) else { return Ok(()) };
+        let Some(Table::Memory(all)) = Arc::get_mut(all) else { unreachable!("results are in memory, and nothing reads them right now") };
+        all.keep(texts, size);
+        reservation.grow_to(all.bytes())
     }
 
     fn rows_of(&self, Part { plan, first_of_each, is_repeated, .. }: &Part, cancel: &Cancel) -> Result<Rows> {
@@ -215,7 +216,10 @@ impl<'a> Execution<'a> {
 
     /// Stores a result as a table. It has some of the columns with these types. With `adds_to`, its rows are also added to another one.
     fn store(&mut self, part: usize, rows: Rows, columns: &[usize], types: &[Type], adds_to: Option<usize>) -> Result<Stored> {
-        let reservation = self.memory.reserve(rows.len() * MemoryTable::width_of(columns, types))?;
+        // Strings that are also added to another one are counted there.
+        let size = rows.size_of_texts();
+        let own = if adds_to.is_some() { 0 } else { size };
+        let reservation = self.memory.reserve(rows.len() * MemoryTable::width_of(columns, types) + own)?;
         if let Some(all) = adds_to {
             self.add_rows(all, &rows.pieces().collect::<Vec<_>>(), rows.width(), rows.columns())?;
         }
@@ -223,11 +227,12 @@ impl<'a> Execution<'a> {
         let mut table = MemoryTable::without_rows(if rows.columns().is_empty() { &[] } else { columns }, types);
         table.add_rows(&rows.pieces().collect::<Vec<_>>(), rows.width(), rows.columns(), self.engine.options.threads);
         let texts = rows.into_texts();
-        table.keep(texts.clone());
-        let all = adds_to.and_then(|all| {
-            self.keep_texts(all, texts);
-            Some(self.result(all)?.facts())
-        });
+        table.keep(texts.clone(), own);
+        let mut all = None;
+        if let Some(number) = adds_to {
+            self.keep_texts(number, texts, size)?;
+            all = self.result(number).map(MemoryTable::facts);
+        }
         let stored = Stored { facts: table.facts(), row: table.only_row(), all };
         self.stored.insert(part, (Arc::new(table.into()), reservation));
         Ok(stored)

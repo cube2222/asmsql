@@ -110,7 +110,7 @@ impl Queue<'_, '_, '_> {
         let Kind::Rows(select) = &pipelines.kind else { unreachable!("it has no aggregates") };
         let stop = Stop::new(self.cancel);
         let results = rows::Results::new(&select.output, memory, &stop);
-        let tables = [OfTable::new(&pipelines.scan, TableKernel::new(&select.rows), [&select.rows], engine.options.filtering)];
+        let tables = [OfTable::new(&pipelines.scan, TableKernel::new(&select.rows), [&select.rows], engine.options.filtering, memory)];
         self.feed(&pipelines.scan, &select.output, &stop, &|| Ok(rows::Worker::new(&results, &tables)))?;
         Ok(true)
     }
@@ -201,7 +201,7 @@ impl Queue<'_, '_, '_> {
     }
 
     fn run<S: MakesRows>(&mut self, scan: &Scan, output: &Output, stop: &Stop, start: &(impl Fn() -> Result<S> + Sync), workers: &mut Vec<S>, texts: &mut Vec<Vec<u8>>) -> Result<()> {
-        let kernels = &TextKernels::new(&scan.columns);
+        let kernels = &TextKernels::new(&scan.columns, self.execution.memory());
         let threads = self.execution.engine().options.threads;
         let mut seen = match self.execution.result(self.all) {
             Some(all) if self.is_distinct => Some(Seen::new(all, output.columns.clone(), output.width, self.execution.engine().options.groups.hash_mask, self.execution.memory())?),

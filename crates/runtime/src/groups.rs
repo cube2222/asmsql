@@ -153,7 +153,7 @@ impl<'a> Groups<'a> {
                 RowsToSort::OfGroups { .. } => Results::of_groups(&plan.output, memory, stop, true),
             },
             groups: if let RowsToSort::OfGroups { from, rows } = &plan.rows { Some((*from, GroupKernel::new(rows))) } else { None },
-            reader: group_table::Reader::new(&plan.table, [&plan.table.then.aggregate, &plan.table.then.partition_rows]),
+            reader: group_table::Reader::new(&plan.table, [&plan.table.then.aggregate, &plan.table.then.partition_rows], memory),
             ways: plan.table.then.each(TableKernel::new),
         };
         Groups {
@@ -215,7 +215,7 @@ impl<'a> Shared<'a> {
         let next = |next: &'a Next| match next {
             Next::Rows(ways) => NextKernel::Rows(ways.each(GroupKernel::new)),
             Next::Table(rows, table) => {
-                let reader = group_table::Reader::new(table, [&table.then.aggregate, &table.then.partition_rows]);
+                let reader = group_table::Reader::new(table, [&table.then.aggregate, &table.then.partition_rows], memory);
                 NextKernel::Table { rows: GroupKernel::new(rows), reader: Box::new(reader), ways: table.then.each(TableKernel::new) }
             }
             Next::Count { field } => NextKernel::Count { field: *field },

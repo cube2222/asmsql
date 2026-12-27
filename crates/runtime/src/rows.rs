@@ -649,7 +649,7 @@ mod tests {
         let (memory, cancel) = (QueryMemory::new(1 << 30), Cancel::new());
         let stop = Stop::new(&cancel);
         let shared = Results::new(&select.output, &memory, &stop);
-        let tables = [OfTable::new(&pipelines.scan, TableKernel::new(&select.rows), [&select.rows], Filtering::Adaptive)];
+        let tables = [OfTable::new(&pipelines.scan, TableKernel::new(&select.rows), [&select.rows], Filtering::Adaptive, &memory)];
         let mut worker = Worker::new(&shared, &tables);
         for (number, value) in batches.iter().enumerate() {
             worker.start_morsel(number);

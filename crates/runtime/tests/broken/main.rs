@@ -5,7 +5,7 @@
 //! run twice, and before the second time, this memory moves to the other side of the buffers, and new memory is filled with something
 //! else. If the results are always different then, some of them came from outside of the file.
 //!
-//! `scripts/test.sh` compiles this without debug assertions and checks for overflow, as they can hide the worst cases.
+//! `scripts/test.sh` compiles this as for a release, because debug assertions can hide the worst cases.
 //!
 //! - `BROKEN_PLACE` only runs the files from `places.rs` with this in their name.
 //! - `BROKEN_SEED` and `BROKEN_FILES` choose the first random file, and how many there are.
@@ -34,6 +34,7 @@ mod random_snappy;
 mod random_zstd;
 mod run;
 
+use run::Report;
 use places::{Expected, PLACES};
 use std::{
     cmp::Reverse,
@@ -89,16 +90,18 @@ fn places() {
     let places: Vec<_> = PLACES.iter().filter(|(name, ..)| only.as_ref().is_none_or(|only| name.contains(only))).collect();
     let problems = for_each(places.len(), |i| {
         let (name, expected, _) = places[i];
-        let report = run::parent(&format!("place {name}")).swap_remove(0);
+        // One for each way to filter.
+        let reports = run::parent(&format!("place {name}"));
         if only.is_some() {
-            println!("{name}: {}\n{report}", report.problem().unwrap_or("safe".into()));
+            reports.iter().for_each(|report| println!("{name}: {}\n{report}", report.problem().unwrap_or("safe".into())));
         }
-        let problem = match (expected, report.problem()) {
-            (Expected::Works, None) if report.fails() => "it's a valid file".into(),
-            (_, Some(problem)) => problem,
-            (_, None) => return vec![],
+        let problem = |report: &Report| match (expected, report.problem()) {
+            (_, Some(problem)) => Some(problem),
+            (Expected::Works, None) if report.fails() => Some("it's a valid file".into()),
+            (Expected::Error, None) if !report.only_fails() => Some("it should be an error".into()),
+            (_, None) => None,
         };
-        vec![format!("{name}: {problem}\n{report}")]
+        reports.iter().filter_map(|report| Some(format!("{name}: {}\n{report}", problem(report)?))).collect()
     });
     assert!(problems.is_empty(), "\n{}", problems.join("\n"));
 }

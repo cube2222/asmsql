@@ -56,6 +56,7 @@ pub use sort::SortOptions;
 pub use storage::{BoxFuture, Bytes, End, LocalFile, Storage};
 
 use batch::{OfTable, TableKernel, TextKernels};
+use broken::catch;
 use compiler::{Kind, Pipelines, Scan, SortedGroups, Statement};
 use limit::QueryMemory;
 use program::Execution;
@@ -348,7 +349,7 @@ impl Engine {
         let record = self.options.record.then(|| Arc::new(Record::new()));
         let recording = record.clone().map(|record| cancel.recording(record));
         let memory = QueryMemory::new(self.options.query_memory);
-        let (rows, names) = Execution::new(self, &tables, &memory).run(&statement, recording.as_ref().unwrap_or(cancel))?;
+        let (rows, names) = catch(|| Execution::new(self, &tables, &memory).run(&statement, recording.as_ref().unwrap_or(cancel)))?;
         // Unmapping files that were opened for this query takes a while, and nobody has to wait for it.
         self.io.spawn_blocking(move || drop(tables));
         Ok(QueryResult { names, rows, compiled: Compiled::so_far().since(before.0), joined: JoinedRows::so_far().since(before.1), record: record.map_or(vec![], |record| record.take()) })
@@ -356,13 +357,13 @@ impl Engine {
 
     /// Runs a query over a single table.
     fn run_table(&self, table: &Table, pipelines: &Pipelines, memory: &QueryMemory, cancel: &Cancel) -> Result<Rows> {
-        let input = WholeTable { engine: self, table, scan: &pipelines.scan };
+        let input = WholeTable { engine: self, table, scan: &pipelines.scan, memory };
         self.run(&input, &[(pipelines, self.filtering(table))], memory, cancel)
     }
 
     /// The same for several tables, one after the other, see [`Pipelines::over_sides`].
     fn run_tables(&self, tables: &[Arc<Table>], pipelines: &[Pipelines], memory: &QueryMemory, cancel: &Cancel) -> Result<Rows> {
-        let input = WholeTables { engine: self, tables: tables.iter().zip(pipelines).map(|(table, pipelines)| (&**table, &pipelines.scan)).collect() };
+        let input = WholeTables { engine: self, tables: tables.iter().zip(pipelines).map(|(table, pipelines)| (&**table, &pipelines.scan)).collect(), memory };
         let pipelines: Vec<(&Pipelines, Filtering)> = pipelines.iter().zip(tables).map(|(pipelines, table)| (pipelines, self.filtering(table))).collect();
         self.run(&input, &pipelines, memory, cancel)
     }
@@ -384,7 +385,7 @@ impl Engine {
             Kind::Rows(select) => {
                 let of_tables = tables.iter().map(|(Pipelines { scan, kind }, filtering)| {
                     let Kind::Rows(select) = kind else { unreachable!("they are all of the same kind") };
-                    OfTable::new(scan, TableKernel::new(&select.rows), [&select.rows], *filtering)
+                    OfTable::new(scan, TableKernel::new(&select.rows), [&select.rows], *filtering, memory)
                 });
                 let tables: Vec<OfTable<_>> = of_tables.collect();
                 let shared = rows::Results::new(&select.output, memory, &stop);
@@ -394,7 +395,7 @@ impl Engine {
             Kind::Totals(totals) => {
                 let of_tables = tables.iter().map(|(Pipelines { scan, kind }, filtering)| {
                     let Kind::Totals(totals) = kind else { unreachable!("they are all of the same kind") };
-                    OfTable::new(scan, totals::Kernels::new(totals), totals.aggregates.iter().chain(&totals.texts), *filtering)
+                    OfTable::new(scan, totals::Kernels::new(totals), totals.aggregates.iter().chain(&totals.texts), *filtering, memory)
                 });
                 let tables: Vec<OfTable<_>> = of_tables.collect();
                 let workers = input.read(&stop, || Ok(totals::Worker::new(totals, &tables, memory)))?;
@@ -404,7 +405,7 @@ impl Engine {
                 let of_tables = tables.iter().map(|(Pipelines { scan, kind }, filtering)| {
                     let Kind::Groups(grouped) = kind else { unreachable!("they are all of the same kind") };
                     let groupings = grouped.scan.iter().flat_map(|ways| [&ways.aggregate, &ways.partition_rows]);
-                    OfTable::new(scan, groups::Kernels::new(grouped), groupings.chain(grouped.sorted.iter().filter_map(SortedGroups::rows_of_table)), *filtering)
+                    OfTable::new(scan, groups::Kernels::new(grouped), groupings.chain(grouped.sorted.iter().filter_map(SortedGroups::rows_of_table)), *filtering, memory)
                 });
                 let tables: Vec<OfTable<_>> = of_tables.collect();
                 let shared = groups::Groups::new(grouped, &tables, &self.options, memory, &stop);
@@ -437,8 +438,8 @@ impl Engine {
     }
 
     /// Reads a table with several threads, and returns the sinks that they filled.
-    fn scan<S: Sink + Send>(&self, table: &Table, scan: &Scan, part: Part, stop: &Stop, start: impl Fn() -> Result<S> + Sync) -> Result<Vec<S>> {
-        if let Table::Union(union) = table { self.scan_union(union, scan, part, stop, start) } else { self.scan_one(table, scan, part, stop, start) }
+    fn scan<S: Sink + Send>(&self, table: &Table, scan: &Scan, part: Part, stop: &Stop, memory: &QueryMemory, start: impl Fn() -> Result<S> + Sync) -> Result<Vec<S>> {
+        if let Table::Union(union) = table { self.scan_union(union, scan, part, stop, memory, start) } else { self.scan_one(table, scan, part, stop, memory, start) }
     }
 
     /// The same for one that isn't made of others.
@@ -448,12 +449,13 @@ impl Engine {
         scan: &Scan,
         part: Part,
         stop: &Stop,
+        memory: &QueryMemory,
         start: impl Fn() -> Result<S> + Sync,
     ) -> Result<Vec<S>> {
         let Scan { columns, enough, .. } = scan;
         let (sender, ready) = crossbeam_channel::unbounded();
         let mut fetching = None;
-        let kernels = &TextKernels::new(columns);
+        let kernels = &TextKernels::new(columns, memory);
         let (mut lines, mut threads) = (None, self.options.threads);
         match table {
             Table::Memory(table) => {
@@ -547,11 +549,12 @@ struct WholeTable<'a> {
     engine: &'a Engine,
     table: &'a Table,
     scan: &'a Scan,
+    memory: &'a QueryMemory,
 }
 
 impl Input for WholeTable<'_> {
     fn read<S: Sink + Send>(&self, stop: &Stop, start: impl Fn() -> Result<S> + Sync) -> Result<Vec<S>> {
-        self.engine.scan(self.table, self.scan, Part::All, stop, start)
+        self.engine.scan(self.table, self.scan, Part::All, stop, self.memory, start)
     }
 }
 
@@ -559,6 +562,7 @@ impl Input for WholeTable<'_> {
 struct WholeTables<'a> {
     engine: &'a Engine,
     tables: Vec<(&'a Table, &'a Scan)>,
+    memory: &'a QueryMemory,
 }
 
 impl Input for WholeTables<'_> {
@@ -575,7 +579,7 @@ impl Input for WholeTables<'_> {
                 sink.start_table(number);
                 Ok(sink)
             };
-            let used = self.engine.scan(table, scan, Part::All, stop, next)?;
+            let used = self.engine.scan(table, scan, Part::All, stop, self.memory, next)?;
             sinks.lock().unwrap().extend(used);
         }
         Ok(sinks.into_inner().unwrap())

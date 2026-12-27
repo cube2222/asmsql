@@ -8,6 +8,7 @@ use crate::{
     Error, Result,
     batch::{Columns, Picked, Results, TextKernels, WorkBuffers, stored_columns},
     kernels::{compile, converter},
+    limit::QueryMemory,
     sink::BATCH,
 };
 use backend::Kernel;
@@ -174,7 +175,7 @@ fn calculate(kernels: &TextKernels, columns: &[usize], outputs: &mut [OutputBuff
             let function = function.as_ref().expect("only functions are needed");
             let (results, work) = outputs[number].results.add(count, *ty);
             let texts = unsafe { std::slice::from_raw_parts(from, count) };
-            let found = unsafe { find_in_lines(function, &paths[number], texts, results, work, lines) };
+            let found = unsafe { find_in_lines(function, &paths[number], texts, results, work, lines, kernels.memory) };
             return found.map(|()| results.cast_const()).map_err(|broken| origin.broken(broken));
         }
     };
@@ -188,10 +189,10 @@ fn calculate(kernels: &TextKernels, columns: &[usize], outputs: &mut [OutputBuff
 ///
 /// # Safety
 /// There has to be room for the results.
-unsafe fn find_in_lines(function: &TextFunction, kernel: &OnceLock<Kernel>, texts: &[InLine], results: *mut u8, buffers: &mut WorkBuffers, lines: Lines) -> Read<()> {
+unsafe fn find_in_lines(function: &TextFunction, kernel: &OnceLock<Kernel>, texts: &[InLine], results: *mut u8, buffers: &mut WorkBuffers, lines: Lines, memory: &QueryMemory) -> Read<()> {
     let functions = function.in_json().expect("it looks for values in JSON");
     let find = unsafe { kernel.get_or_init(|| compile(|| find_kernel(functions, true))).function::<FindFn>() };
-    let mut work = buffers.reserve(function.work_size(texts.iter().map(|text| unsafe { text.end.offset_from_unsigned(text.start) })));
+    let mut work = buffers.reserve(function.work_size(texts.iter().map(|text| unsafe { text.end.offset_from_unsigned(text.start) })), memory);
     let mut left = texts;
     loop {
         let to = unsafe { results.add((texts.len() - left.len()) * function.stored().width()) };
@@ -508,7 +509,8 @@ mod tests {
             let table = Engine::new(Options::default()).open_lines(format, vec![storage]).unwrap();
             let query = compiler::parse("SELECT n, s FROM t", |_| Ok::<_, Error>(table.schema())).unwrap();
             let pipelines = Pipelines::new(&query.plan, u32::MAX).unwrap();
-            let kernels = TextKernels::new(&pipelines.scan.columns);
+            let memory = QueryMemory::new(usize::MAX);
+            let kernels = TextKernels::new(&pipelines.scan.columns, &memory);
             let scan = Scan::new(&table, 1 << 20, &pipelines.scan, &kernels);
             let start = if format == LineFormat::Json { 0 } else { 4 };
             let (bytes, mut marks) = (&bytes[..file.len()], Marks::default());

@@ -54,7 +54,7 @@ fn calculate<'a>(
     reservations: &mut Vec<Reservation<'a>>,
 ) -> Result<ColumnBatch> {
     let columns: Vec<PipelineColumn> = functions.iter().map(|function| PipelineColumn { function: Some(function.clone()), ..PipelineColumn::plain(ColumnType::Text, true) }).collect();
-    let kernels = TextKernels::new(&columns);
+    let kernels = TextKernels::new(&columns, memory);
     for (i, function) in functions.iter().enumerate() {
         let size = size_of_values(table.rows, function.stored());
         reservations.push(memory.reserve(size)?);

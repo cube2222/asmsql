@@ -1,10 +1,10 @@
 //! The limit for the memory of a query.
 
-use crate::{Error, Result};
+use crate::{Error, Result, broken::fail};
 use std::sync::{Mutex, atomic::{AtomicUsize, Ordering::Relaxed}};
 
-/// How much memory a query takes for its groups, for rows that are sorted, for tables that are joined, and for its result, over all
-/// threads.
+/// How much memory a query takes for its groups, for rows that are sorted, for tables that are joined, for text that functions make, and for its
+/// result, over all threads.
 pub struct QueryMemory {
     used: AtomicUsize,
     limit: usize,
@@ -33,6 +33,14 @@ impl QueryMemory {
         let reservation = Reservation { memory: self, bytes };
         let used = self.used.fetch_add(bytes, Relaxed) + bytes;
         if used > self.limit { Err(Error::QueryMemory(self.limit)) } else { Ok(reservation) }
+    }
+
+    /// For memory that stays for as long as the query runs, because it's used again for every batch. If that's too much, the query fails, but this
+    /// doesn't return an error, see [`fail`].
+    pub fn keep(&self, bytes: usize) {
+        if bytes > 0 && self.used.fetch_add(bytes, Relaxed) + bytes > self.limit {
+            fail(Error::QueryMemory(self.limit));
+        }
     }
 }
 

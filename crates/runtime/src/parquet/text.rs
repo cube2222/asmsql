@@ -437,7 +437,7 @@ fn codes(mut content: Content) -> Values {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Error, Schema, Type};
+    use crate::{Error, Schema, Type, limit::QueryMemory};
     use compiler::Pipelines;
 
     const TEXT: &str = "a string with an address";
@@ -455,7 +455,8 @@ mod tests {
         let schema = Schema::unknown([("x".to_string(), Type::Text)]);
         let query = compiler::parse("SELECT x FROM t", |_| Ok::<_, Error>(schema.clone())).unwrap();
         let pipelines = Pipelines::new(&query.plan, u32::MAX).unwrap();
-        let (kernels, mut buffers) = (TextKernels::new(&pipelines.scan.columns), TextBuffers::default());
+        let memory = QueryMemory::new(usize::MAX);
+        let (kernels, mut buffers) = (TextKernels::new(&pipelines.scan.columns, &memory), TextBuffers::default());
         let mut reader = TextReader::new(true, pages, &mut buffers, &kernels, &[0]);
         for (rows, some, expected) in batches {
             let padded = some.map(|some| [some, &[0; ROWS_PER_STEP]].concat());

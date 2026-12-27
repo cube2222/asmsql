@@ -1,7 +1,7 @@
 //! Functions where random queries aren't enough, because single values matter.
 
 use crate::{common::*, expressions::check_rows_and_batches};
-use runtime::{Error, MemoryColumn, MemoryTable, Type, Value};
+use runtime::{Engine, Error, MemoryColumn, MemoryTable, Options, Type, Value};
 use std::collections::BTreeMap;
 
 fn float_column(values: impl IntoIterator<Item = f64>) -> MemoryColumn {
@@ -14,6 +14,31 @@ fn column(columns: &[(&str, MemoryColumn)], sql: &str) -> Result<Vec<String>, Er
     engine.add("t", MemoryTable::new(columns.iter().map(|(name, column)| (name.to_string(), column.clone())).collect()));
     let result = engine.query(sql)?;
     Ok(result.rows.iter().map(|mut row| row.next().unwrap().map_or("NULL".into(), |value| value.to_string())).collect())
+}
+
+/// Memory for new text counts towards the limit of a query. A few bytes of a table are enough to ask for a lot more than there is.
+#[test]
+fn too_much_new_text() {
+    const ROWS: i32 = 5000;
+    let mut engine = Engine::new(Options { threads: 3, query_memory: 100 << 20, ..Default::default() });
+    let numbers = |of: fn(i32) -> i32| MemoryColumn::typed(Type::Int32, &(0..ROWS).map(|row| of(row) as i64).collect::<Vec<_>>());
+    let text = MemoryColumn::text(&(0..ROWS).map(|row| Some(format!("{}", row % 10))).collect::<Vec<_>>());
+    engine.add("t", MemoryTable::new(vec![("few".into(), numbers(|row| row % 100)), ("many".into(), numbers(|row| 500_000_000 - row)), ("s".into(), text)]));
+    let queries = [
+        "SELECT max(length(repeat('ab', {}))) FROM t",
+        "SELECT max(length(repeat(s, {}) || 'x')) FROM t",
+        "SELECT sum(length(replace(repeat(s, {}), '1', 'one'))) FROM t",
+        "SELECT count(*) FROM t WHERE repeat(s, {}) LIKE '%77%'",
+        "SELECT few, max(repeat(s, {})) FROM t GROUP BY few",
+        "SELECT count(*) FROM t JOIN t AS other ON repeat(t.s, t.{}) = other.s",
+    ];
+    for query in queries {
+        engine.query(&query.replace("{}", "few")).unwrap_or_else(|error| panic!("{query}: {error}"));
+        let result = engine.query(&query.replace("{}", "many"));
+        assert!(matches!(result, Err(Error::QueryMemory(_))), "{query}: {:?}", result.err());
+        // Nothing is left of that for others.
+        engine.query(&query.replace("{}", "few")).unwrap_or_else(|error| panic!("{query}, again: {error}"));
+    }
 }
 
 /// Floats around the middle between two numbers with fewer digits, where one bit decides.

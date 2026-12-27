@@ -75,6 +75,13 @@ fn page_size() -> usize {
     SIZE.load(Relaxed)
 }
 
+/// Ends the process, because something is wrong with the test itself.
+pub fn end(reason: &str) -> ! {
+    stop_protecting();
+    eprintln!("{reason}");
+    std::process::exit(1)
+}
+
 /// Nothing here may allocate memory or panic.
 fn stop(reason: &str, code: i32) -> ! {
     unsafe {

@@ -196,7 +196,7 @@ impl<'a> Run<'a> {
         let Run { engine, memory, .. } = *self;
         let kernels: Vec<KeyKernel> = keys.iter().map(|(_, key)| KeyKernel::new(key)).collect();
         let needed = kernels.iter().flat_map(|kernel| kernel.reads().iter().copied());
-        let filters = Filters::with_lookups(scan, vec![], &[], needed, Filtering::First);
+        let filters = Filters::with_lookups(scan, vec![], &[], needed, Filtering::First, memory);
         let start = || Ok(Worker::new(&kernels, Batch::new(&filters, &scan.columns), memory));
         // An error here mustn't cancel the whole query.
         let cancel = Cancel::new();
@@ -209,8 +209,8 @@ impl<'a> Run<'a> {
         });
         let stop = Stop::new(&cancel);
         let read = || match engine.io.block_on(table.small_enough())? {
-            Some(small) => engine.scan(&small, scan, Part::All, &stop, start),
-            None => engine.scan(table, scan, Part::Sample, &stop, start),
+            Some(small) => engine.scan(&small, scan, Part::All, &stop, memory, start),
+            None => engine.scan(table, scan, Part::Sample, &stop, memory, start),
         };
         let workers = read();
         watch.abort();

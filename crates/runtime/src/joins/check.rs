@@ -42,14 +42,14 @@ struct Filter<'a> {
 impl<'a> Check<'a> {
     /// `scan` is the one that the rows are from, and `tables` are those that their matches are from. The last one of them is `table`.
     pub fn new(pairs: &'a PairFilter, table: &'a StoredTable<'a>, scan: &Scan, tables: &[usize], stored: &Stored, memory: &'a QueryMemory) -> Result<Self> {
-        let sources = |sources, columns| Sources::new(sources, &TextKernels::new(columns), scan.columns.len(), tables, stored, memory);
+        let sources = |sources, columns| Sources::new(sources, &TextKernels::new(columns, memory), scan.columns.len(), tables, stored, memory);
         let range = pairs.range.as_ref().map(|range| {
             let sources = sources(&range.sources, &range.ends.pipeline.columns)?;
             Ok::<_, crate::Error>(Range { ends: KeyKernel::new(&range.ends), sources, from: range.from, to: range.to, null: range.null })
         });
         let filter = pairs.filter.as_ref().map(|filter| {
             let columns = &filter.scan.columns[..];
-            let filters = Filters::with_lookups(&filter.scan, vec![], &[], [], Filtering::First);
+            let filters = Filters::with_lookups(&filter.scan, vec![], &[], [], Filtering::First, memory);
             Ok::<_, crate::Error>(Filter { filters, columns, sources: sources(&filter.sources, columns)? })
         });
         Ok(Check { table, range: range.transpose()?, filter: filter.transpose()?, tables: tables.len() })

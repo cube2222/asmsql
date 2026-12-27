@@ -7,7 +7,7 @@
 //! IO tasks only start a read once there's room for it in the memory budget. Workers never wait for
 //! anything but the queue.
 
-use crate::{Error, Result, bound::{Bound, SharedBound, Start}, record::Record, storage::{Bytes, Storage}};
+use crate::{Error, Result, bound::{Bound, SharedBound, Start}, broken::catch, record::Record, storage::{Bytes, Storage}};
 use crossbeam_channel::{Receiver, Sender};
 use std::{
     ops::Range,
@@ -337,13 +337,13 @@ pub fn run_workers<M: Send, S: Send>(
     process: impl Fn(&mut S, M) -> Result<()> + Sync,
 ) -> Result<Vec<S>> {
     let work = || {
-        let mut state = start().inspect_err(|_| stop.cancel.cancel())?;
+        let mut state = catch(&start).inspect_err(|_| stop.cancel.cancel())?;
         // The queue ends when the last sender is dropped, which also happens after stopping.
         for morsel in &ready {
             if stop.is_stopped() {
                 break;
             }
-            morsel.and_then(|morsel| process(&mut state, morsel)).inspect_err(|_| stop.cancel.cancel())?;
+            morsel.and_then(|morsel| catch(|| process(&mut state, morsel))).inspect_err(|_| stop.cancel.cancel())?;
         }
         Ok(state)
     };
@@ -380,6 +380,8 @@ pub fn in_parallel<T: Send, S: Send>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::{BoxFuture, End};
+    use std::io;
 
     fn runtime() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap()
@@ -402,6 +404,36 @@ mod tests {
             assert_eq!(available(), 0);
             drop(all);
             assert_eq!(available(), 25);
+        });
+    }
+
+    /// Buffers are used again, so they can have something from another file.
+    #[test]
+    fn nothing_else_comes_after_a_range() {
+        struct Ones;
+        impl Storage for Ones {
+            fn name(&self) -> String {
+                "ones".into()
+            }
+
+            fn read_end(&self, _: usize) -> BoxFuture<io::Result<End>> {
+                unreachable!("only ranges are read")
+            }
+
+            fn read(&self, ranges: Vec<(Range<u64>, Vec<u8>)>) -> BoxFuture<io::Result<Vec<Vec<u8>>>> {
+                let fill = |(range, mut buffer): (Range<u64>, Vec<u8>)| {
+                    buffer[..(range.end - range.start) as usize].fill(1);
+                    buffer
+                };
+                Box::pin(async move { Ok(ranges.into_iter().map(fill).collect()) })
+            }
+        }
+        runtime().block_on(async {
+            let pool = Arc::new(BufferPool(Mutex::new(vec![vec![7; 200]])));
+            let fetch = Fetch { number: 0, file: Arc::new(Ones), ranges: vec![10..20], padding: 64, least: Start::default() };
+            let fetched = fetch.run(pool, Budget::new(UNIT, UNIT).reserve(1).await).await.unwrap();
+            let Bytes::Buffer(buffer, 10) = &fetched.ranges[0] else { panic!("it was read") };
+            assert_eq!(buffer[..], [[1; 10].as_slice(), &[0; 64]].concat());
         });
     }
 

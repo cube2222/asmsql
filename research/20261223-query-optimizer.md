@@ -35,10 +35,10 @@ Since 2026-12-26, all of it is in `crates/compiler/src/optimizer/`. How it works
 
 ### What runs first
 
-- **A part that can filter others comes first.** Otherwise, it's the one that probably has the fewest rows, because others may not have to run at all if there are none. How many rows a filter leaves is only a guess here, a tenth.
+- **A part that can filter others comes first.** Otherwise, it's the one that probably has the fewest rows, because others may not have to run at all if there are none. How many rows a filter leaves is only a guess here, a tenth. That's only about which of several subqueries runs first. For the order of joins, the filter runs on a [sample](20261224-joins-plan.md#the-order-as-built).
 - **A filtered table is tried before a subquery that it could filter,** and stops if it has too many rows. The limit is a third of the subquery's groups, or an eighth if it has fewer than 2,000. With 10 million rows, filtering was worth it for up to 7% of 500 groups, 20% of 1,000, and 33% of 2,000 to 16,000. With wide keys, it's closer to 25%.
 - **Several joined tables around a subquery run first** if that takes at most a twentieth of the time that the subquery is expected to take. If it was in vain, it isn't tried again.
-- **Only proven facts decide about results,** and never estimates.
+- **A wrong estimate can make a query slower, but never its result wrong.** Whatever a result depends on is either proven, or checked while the query runs, with a way back.
 
 ### Grouping before a join
 
@@ -47,6 +47,7 @@ Since 2026-12-26, all of it is in `crates/compiler/src/optimizer/`. How it works
 - **Each thread changes between both ways,** and measures them. It goes on with the faster one, and tries the other for 8 of its batches now and then. That may take a twentieth of the time.
 - **It's only tried** if the query is expected to take at least 80 ms of CPU time, and the table has 400,000 rows or more. For shorter ones, trying costs more than it gains.
 - **It's not possible if a value can fail,** because a row without a match must not cause an error, and not if a key is text.
+- **Corrected on 2026-12-27:** at first, threads could lose groups here if one had more than 128 bytes, so results were wrong without an error. The tests have large tables and full hash tables for this now.
 - **How good the choice is:** over 24 kinds of keys, at most 8% slower than never grouping first, and up to 14% faster. For TPC-DS's Q22, it's half the time.
 
 ### Looking at decisions

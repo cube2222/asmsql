@@ -264,6 +264,7 @@ fn lists_from_rows_and_back() {
             // Subqueries before and after it that refer to the same rows.
             "SELECT t.id, l.c, v, (SELECT count(*) FROM t o WHERE o.x = t.x AND o.id % 2 = 0) FROM t, LATERAL (SELECT count(*) AS c FROM t o WHERE o.x = t.x) l, unnest(t.a) u(v) WHERE t.id < 500".into(),
             "SELECT t.id, v FROM t, LATERAL (SELECT count(*) AS c FROM t o WHERE o.x = t.x) l, unnest(t.a) u(v) WHERE v < (SELECT avg(o.x) FROM t o WHERE o.p = t.p) AND t.id < 900".into(),
+            "SELECT t.id, m.x, l.c, v, (SELECT count(*) FROM t o WHERE o.x = m.x AND o.id % 2 = 0) FROM t JOIN t m ON m.id = t.id * 2, LATERAL (SELECT count(*) AS c FROM t o WHERE o.x = m.x) l, unnest(t.a) u(v) WHERE t.id < 500".into(),
             "SELECT id, unnest(unnested) FROM (SELECT id, unnest(n) AS unnested FROM t) u".into(),
             "SELECT id, v FROM t LEFT JOIN LATERAL unnest(a) AS u(v) ON true".into(),
             "SELECT t.id, v, o.y FROM t CROSS JOIN unnest(t.a) AS u(v) JOIN t o ON o.id = v::BIGINT + 5".into(),
@@ -284,6 +285,8 @@ fn lists_from_rows_and_back() {
             "WITH RECURSIVE r(n, l) AS (SELECT 1, [2, 3] UNION ALL SELECT v, [v * 2, v * 2 + 1] FROM r, unnest(r.l) AS u(v) WHERE v < 300) SELECT n, l FROM r".into(),
             "WITH RECURSIVE r(n) AS (SELECT 1 UNION SELECT u.v FROM r, unnest([r.n * 2 % 101, r.n * 3 % 101, NULL]) AS u(v)) SELECT count(*), sum(n) FROM r".into(),
             "WITH RECURSIVE r(id, path) AS (SELECT id, [id] FROM t WHERE id % 50 = 1 UNION ALL SELECT (r.id * 7 + 3) % 60, list_append(path, (r.id * 7 + 3) % 60) FROM r WHERE NOT (r.id * 7 + 3) % 60 = ANY(path)) SELECT id, path FROM r".into(),
+            "WITH RECURSIVE r(n, l) AS (SELECT 1, [2, 3] UNION ALL SELECT v, [v * 2, v * 3] FROM (SELECT DISTINCT u.v FROM r, unnest(r.l) AS u(v) WHERE v < 300) d) SELECT n, l FROM r".into(),
+            "WITH RECURSIVE r(n, l) AS (SELECT 1, [2, 3] UNION ALL SELECT t.id, [t.id * 2, t.id * 3] FROM (SELECT DISTINCT u.v FROM r, unnest(r.l) AS u(v) WHERE v < 300) d JOIN t ON t.id = d.v) SELECT n, l FROM r".into(),
             "WITH RECURSIVE r(l) AS (SELECT array_agg(id ORDER BY id) FROM t WHERE id < 20 UNION ALL SELECT l[2:] FROM r WHERE len(l) > 0) SELECT u.v, count(*) FROM r, unnest(r.l) AS u(v) GROUP BY u.v".into(),
         ];
         for column in ["id", "x", "p", "y", "a", "s", "d[1]", "x > 1", "n", "'a longer text for number ' || id", "x * 1.5::DOUBLE", "DATE '2020-01-01' + x"] {
@@ -351,6 +354,7 @@ fn lists_in_other_forms() {
         "a::VARCHAR[] = s", "greatest(a::BIGINT[], b)", "CASE WHEN x > 1 THEN a ELSE b END",
         // For negative numbers, that's -0.
         "ARRAY[d[1] * 0.0::DOUBLE] = ARRAY[0.0::DOUBLE]", "ARRAY[d[1] * 0.0::DOUBLE, 1.5::DOUBLE] < ARRAY[0.0::DOUBLE, 1.0::DOUBLE]",
+        "TRY_CAST(ARRAY['-0', p::VARCHAR] AS DOUBLE[]) = TRY_CAST(ARRAY['0', p::VARCHAR] AS DOUBLE[])",
     ]);
     // Whether something is in a list that's null is null, and not false.
     values.extend([("p", "a"), ("x", "b"), ("1.5", "d"), ("y", "a::VARCHAR[]")].map(|(value, list)| (format!("{value} = ANY({list})"), format!("CASE WHEN {list} IS NOT NULL THEN {value} = ANY({list}) END"))));
@@ -386,6 +390,9 @@ fn lists_in_other_forms() {
         values.push((format!("replace({list}::VARCHAR, 'NULL', 'null')::JSON::{of}"), format!("{list}::{of}")));
     }
     values.push(("('{\"x\": ' || replace(a::VARCHAR, 'NULL', 'null') || '}')::JSON->'x'::INTEGER[]".into(), "a".into()));
+    // Both have the same zero.
+    let zero = |zero: &str| format!("TRY_CAST(string_to_array('{zero},' || coalesce(y, ''), ',') AS DOUBLE[])");
+    values.push((format!("{} = {}", zero("-0"), zero("0")), "true".into()));
     // A value that nobody needs never fails.
     values.push(("CASE WHEN len(s) = 0 THEN s::INTEGER[] END".into(), "CASE WHEN len(s) = 0 THEN []::INTEGER[] END".into()));
     values.push(("CASE WHEN y = 'a' THEN ('[\"' || y || '\"]')::JSON::VARCHAR[] WHEN y = 'b' THEN [y] ELSE NULL END".into(), "CASE WHEN y IN ('a', 'b') THEN [y] END".into()));
@@ -484,14 +491,21 @@ fn single_lists() {
 #[test]
 fn keys_that_fail() {
     let mut engine = Engine::new(Options::default());
-    let table = |values: &[Option<i64>]| MemoryTable::new(vec![("x".into(), MemoryColumn::nullable(Type::Int32, values))]);
-    engine.add("t", table(&[Some(1), Some(i32::MAX as i64)]));
-    engine.add("u", table(&[Some(2), None]));
-    for (condition, fails) in [("ARRAY[t.x + 1] = ARRAY[u.x]", true), ("ARRAY[t.x + 1, 5] = ARRAY[u.x, 5]", true), ("ARRAY[t.x] = ARRAY[u.x - 1]", false)] {
+    let table = |values: &[Option<i64>], texts: &[Option<&str>]| {
+        let large = values.iter().map(|value| value.map(|value| if value == i32::MAX as i64 { i64::MAX } else { value })).collect::<Vec<_>>();
+        MemoryTable::new(vec![("x".into(), MemoryColumn::nullable(Type::Int32, values)), ("y".into(), MemoryColumn::nullable(Type::Int64, &large)), ("s".into(), MemoryColumn::text(texts))])
+    };
+    engine.add("t", table(&[Some(1), Some(i32::MAX as i64)], &[Some("2"), Some("two")]));
+    engine.add("u", table(&[Some(2), None], &[None, None]));
+    for (condition, fails) in [
+        ("ARRAY[t.x + 1] = ARRAY[u.x]", true), ("ARRAY[t.x + 1, 5] = ARRAY[u.x, 5]", true), ("ARRAY[t.x] = ARRAY[u.x - 1]", false), ("ARRAY[t.y + 1] = ARRAY[u.y]", true),
+        ("ARRAY[t.s::INTEGER] = ARRAY[u.x]", true), ("ARRAY[TRY_CAST(t.s AS INTEGER), 1] = ARRAY[u.x, u.x - 1]", false),
+    ] {
         let result = engine.query(&format!("SELECT count(*) FROM t JOIN u ON {condition}"));
         match result {
             Ok(result) => assert!(!fails && cells(&result) == [[Some(Cell::Number(1))]], "{condition}: {:?}", cells(&result)),
-            Err(error) => assert!(fails && matches!(error, runtime::Error::Compiler(compiler::Error::OutOfRange)), "{condition}: {error}"),
+            Err(runtime::Error::Compiler(error)) => assert!(fails && error.is_about_row(), "{condition}: {error}"),
+            Err(error) => panic!("{condition}: {error}"),
         }
     }
 }

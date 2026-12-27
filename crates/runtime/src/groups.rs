@@ -565,6 +565,12 @@ impl Window {
         self.before.extend((0..partitions.next.len()).map(|p| partitions.bytes(p)));
     }
 
+    /// The same for new partitions, which are still empty.
+    fn start_empty(&mut self) {
+        self.rows = 0;
+        self.before.fill(0);
+    }
+
     /// Whether a partition got a large part of the rows.
     fn is_uneven(&self, partitions: &Partitions, size: usize) -> bool {
         let most = self.before.iter().enumerate().map(|(p, before)| partitions.bytes(p) - before).max();

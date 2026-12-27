@@ -2,6 +2,13 @@
 
 What happened since 2026-12-25, also while Kuba was away. Newest first, and all times are in UTC. Entries without a date are from 2026-12-25. The [action plan](current_status.md#right-now-the-action-plan) says what comes next.
 
+## 2026-12-27, 15:10: lost rows in joins with many aggregates
+
+- **A query could silently return wrong results,** if rows were grouped before a join and a group had more than 128 bytes. That takes about 24 different aggregates. It was on `main` since this morning, with steps 4 and 5 of the optimizer. We only saw it with `--groups-first always`, but nothing ruled it out for the usual settings.
+- **It came up through a crash** in 2 of 542 queries of SQLStorm, which the agent for recursions noticed. That was a second mistake in the same place, which only cost speed before `runtime` got its checks for overflow.
+- **Why no test noticed:** the random ones only have small tables there. A new one has 800,000 rows and a table that's always full, and it fails without either fix.
+- **All 597 tests pass,** and it's pushed.
+
 ## 2026-12-27, 13:57: a memory limit that counts everything, and the end of the safe reader
 
 - **Long strings in stored results count towards the memory limit now,** in all queries. Before, nobody counted them: with a limit of 1,000 MB, a query took 1.36 GB and went through. Now it ends with an error at 1.09 GB. So queries close to their limit can fail that worked before.

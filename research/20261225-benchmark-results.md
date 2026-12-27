@@ -79,7 +79,7 @@ Steps 4 and 5 plan again with what earlier parts have shown, and group rows befo
 
 - **On the data of the Join Order Benchmark,** the average went from 5.27 to 6.92x.
 - **On those that nobody has read,** it went from 3.06 to 3.37x, and 2 instead of 4% are slower than in DuckDB.
-- **36 queries only finish in our engine** within 5 s and 4 GB, and none only in DuckDB.
+- **For 36 or 37 queries, only our engine has a time** within 5 s and 4 GB, depending on the run, and there's none where only DuckDB has one. **Correction from 2026-12-27:** this said that they only finish in our engine, but it also counts those that DuckDB rejects. Of the two in the open part, tpcds/6061 is a syntax error there, and job/25528 runs out of memory. For the others, we don't know the reason. Neither engine could write to disk.
 - **In our own benchmark,** Q22 of TPC-DS takes 17 instead of 35 ms. All 99 queries together take 1.84 instead of 1.82 s, because many short ones take 0.7 to 1 ms longer. That was measured in turns, and it's probably the time for planning more.
 
 ## On queries that we've never seen
@@ -95,7 +95,7 @@ Steps 4 and 5 plan again with what earlier parts have shown, and group rows befo
 | **All** | 1,000 | 892 | 859 | 3.1x | 5% | 3% | 80.3 s | 320.1 s |
 
 - **None of the results is wrong,** as far as we can tell. 809 are the same. For 46, nobody can tell, because of a `LIMIT`, or because DuckDB itself returns something else from time to time. The last 4 only differ in which of several equal rows gets a number from `row_number()`.
-- **33 only finish in our engine,** and 2 only in DuckDB.
+- **For 33, only our engine has a time,** which includes those that DuckDB rejects, and for 2, only DuckDB has one.
 - **108 don't run:** 67 need `WITH RECURSIVE`, 7 `array_agg`, and 10 more than the 4 GB of memory. The others need rare functions.
 - **On the evening before, it looked much worse:** 127 of 304 queries ran, and we were slower than DuckDB in 27 of the 108 that were compared. Window functions and `string_agg` were still missing then, and the machine was busy, so the two can't really be compared.
 - **The largest gap in the open part** is job/28498, with 1.1 s against 14 ms. It's one of the [examples](20261225-optimizer-plan.md#on-queries-that-weve-never-seen) for the optimizer.

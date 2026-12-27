@@ -1075,6 +1075,29 @@ fn run(tables: &[(&str, Vec<(&str, MemoryColumn)>)], sql: &str) -> Result<Vec<Ve
     results[0].1.clone()
 }
 
+/// Threads that group rows before a join pass on all of their groups now and then, and otherwise keep them from one turn to the next. Tables are full all the time here,
+/// so most rows go straight to partitions.
+#[test]
+fn groups_first_with_many_rows_and_keys() {
+    const KEYS: i64 = 200_000;
+    let engine = |threads: usize, groups_first: GroupsFirst| {
+        let joins = JoinOptions { groups_first, ..Default::default() };
+        let mut engine = Engine::new(Options { threads, joins, groups: GroupOptions { table_size: 0, ..Default::default() }, ..Default::default() });
+        let column = |rows: i64, value: &dyn Fn(i64) -> i64| MemoryColumn::int64(&(0..rows).map(value).collect::<Vec<_>>());
+        engine.add("keys", MemoryTable::new(vec![("k".into(), column(KEYS, &|row| row)), ("x".into(), column(KEYS, &|row| row % 10))]));
+        engine.add("many", MemoryTable::new(vec![("k".into(), column(4 * KEYS, &|row| row * 7919 % KEYS)), ("v".into(), column(4 * KEYS, &|row| row % 1000))]));
+        engine
+    };
+    let sql = "SELECT keys.x, sum(many.v), count(*) FROM many JOIN keys ON keys.k = many.k GROUP BY keys.x ORDER BY keys.x";
+    let expected = rows(&engine(1, GroupsFirst::Never).query(sql).unwrap());
+    assert_eq!(expected.len(), 10);
+    for way in (0..10).map(GroupsFirst::Random).chain([GroupsFirst::Always]) {
+        for threads in [1, 3] {
+            assert_eq!(rows(&engine(threads, way).query(sql).unwrap()), expected, "{way:?}, {threads} threads");
+        }
+    }
+}
+
 /// The statistics of a single table say that these fit, but rows can be there several times after a join.
 #[test]
 fn copies_count_for_sums() {

@@ -190,6 +190,12 @@ def reason(error):
     return " ".join(error.split()[:7])
 
 
+def kind(error):
+    """Only what kind of error DuckDB had, without anything from the query."""
+    found = re.search(r"\b([A-Z][A-Za-z ]*) Error\b", error or "")
+    return "too slow" if error == "slow" else found[1].lower() + " error" if found else "something else"
+
+
 def run(count, seed):
     subprocess.run(["cargo", "bench", "-q", "-p", "cli", "--bench", "sqlstorm", "--no-run"], cwd=repo, check=True)
     queries = all_queries()
@@ -232,7 +238,7 @@ def run_both(name, queries, folder, keep=True):
         entry = {"name": f"{name}/{query}", "set": name, "ms": float(ms), "status": status, "rest": rest}
         if status != "error":
             theirs = duckdb.run(query, queries[query], keep)
-            entry["duckdb"] = theirs["ms"]
+            entry["duckdb"], entry["why"] = theirs["ms"], theirs["error"]
             if status == "ok" and theirs["error"] is None:
                 ours = list(csv.reader(io.StringIO((folder / f"{query}.csv").read_text()))) if int(rest) <= MOST_ROWS else int(rest)
                 entry["same"] = compare(*(in_any_order(rows, queries[query]) for rows in (ours, theirs["rows"])))
@@ -259,7 +265,8 @@ def report(found):
         print(f"  {times:5}  {what}")
     only = [e for e in found if e["status"] == "ok" and not e.get("duckdb")]
     slow = [e for e in found if e["status"] == "slow" and e.get("duckdb")]
-    print(f"\nOnly we finish within the time: {len(only)}, only DuckDB: {len(slow)}. The same result: {sum(e.get('same') is True for e in found)}. Can't tell, because of a limit, or because DuckDB doesn't always return the same either: {sum('same' in e and e['same'] is None for e in found)}")
+    print(f"\nOnly we have a result: {len(only)}. In DuckDB: " + (", ".join(f"{what} ({times})" for what, times in Counter(kind(e["why"]) for e in only).most_common()) or "nothing"))
+    print(f"Only DuckDB finishes within the time: {len(slow)}. The same result: {sum(e.get('same') is True for e in found)}. Can't tell, because of a limit, or because DuckDB doesn't always return the same either: {sum('same' in e and e['same'] is None for e in found)}")
     wrong = [(e["name"], "another result") for e in found if e.get("same") is False]
     wrong += [(e["name"], "panic") for e in found if e["status"] == "panic"]
     if wrong:

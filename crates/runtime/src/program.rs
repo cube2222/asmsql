@@ -65,7 +65,11 @@ impl<'a> Execution<'a> {
         let outcome = match part.then {
             _ if part.enough.is_some_and(|enough| rows.len() < enough) => Outcome::TooFew,
             Then::Return(names) => return Ok(Some((rows, names))),
-            Then::Constant(wanted, ty) => Outcome::Constant(value(&rows, wanted, ty)?),
+            // A recursion may still be running, so the planner has to know if this fails.
+            Then::Constant(wanted, ty) => match value(&rows, wanted, ty) {
+                Ok(value) => Outcome::Constant(value),
+                Err(error) => return planner.failed(part.number, error).map(|()| None).map_err(Into::into),
+            },
             Then::Store { unless: Some(many), .. } if rows.len() >= many => Outcome::TooMany,
             Then::Store { types, columns, adds_to, .. } => Outcome::Stored(self.store(part.number, rows, &columns, &types, adds_to)?),
             Then::Repeat { .. } => unreachable!("it runs in another way"),
@@ -268,10 +272,10 @@ impl Table {
 }
 
 /// What a subquery stands for, given its first rows.
-fn value(rows: &Rows, wanted: Wanted, ty: Type) -> Result<Expr> {
+fn value(rows: &Rows, wanted: Wanted, ty: Type) -> compiler::Result<Expr> {
     match wanted {
         Wanted::Exists => Ok(Expr::constant(!rows.is_empty() as i64, Type::Boolean)),
-        Wanted::Value if rows.len() > 1 => Err(compiler::Error::SeveralRows.into()),
+        Wanted::Value if rows.len() > 1 => Err(compiler::Error::SeveralRows),
         Wanted::Value => Ok(rows.first_value().unwrap_or(Expr::null(ty))),
     }
 }

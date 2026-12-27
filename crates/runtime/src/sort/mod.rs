@@ -46,11 +46,13 @@ pub struct SortOptions {
     pub digit_bits: usize,
     /// How far rows can be moved one by one, in total and per 100 rows, before it looks at more bits instead.
     pub moves: usize,
+    /// How many bytes a thread copies at once, if a text is put together from large pieces.
+    pub large_texts: usize,
 }
 
 impl Default for SortOptions {
     fn default() -> Self {
-        SortOptions { part_size: 1 << 16, digit_bits: 10, moves: 50 }
+        SortOptions { part_size: 1 << 16, digit_bits: 10, moves: 50, large_texts: 1 << 20 }
     }
 }
 

@@ -23,9 +23,6 @@ use crate::{
 use backend::Kernel;
 use compiler::{KeyEnd, LeftOfGroup, Order, SortedGroups, Text, TextGroupState, TextGroups, TextGroupsFn, text_of};
 
-/// How many bytes a thread copies at once, if a text is put together from large pieces.
-const LARGE: usize = 1 << 20;
-
 /// The code, and what's the same for all threads.
 struct Joining<'a> {
     groups: Groups<'a>,
@@ -47,7 +44,7 @@ struct Edge {
 
 /// One row for each group, with its text, as rows of the result in no particular order. Their strings are in the second part.
 pub fn text_groups<'a>(shared: &Results<'a>, order: &Order, sorted: &SortedGroups, options: &SortOptions, chunks: Vec<Chunk>, threads: usize, cancel: &Cancel) -> Result<(Vec<Vec<i64>>, Vec<Texts<'a>>)> {
-    let joining = &Joining::new(order, sorted);
+    let (joining, large_len) = (&Joining::new(order, sorted), options.large_texts);
     let (mut rows, mut edges, mut texts) = (vec![], vec![], vec![]);
     let found = with_tasks(shared, order, options, chunks, threads, cancel, |tasks| {
         let start = || Ok((Sorting::new(order, options, shared.memory), Worker::new(shared.memory), vec![]));
@@ -75,12 +72,12 @@ pub fn text_groups<'a>(shared: &Results<'a>, order: &Order, sorted: &SortedGroup
         pairs.extend([group[0].row[0], group[0].row.as_ptr() as i64]);
         if group.len() > 1 {
             let pieces: Vec<Text> = group.iter_mut().map(|edge| *unsafe { text_of(edge.row.as_mut_ptr(), joining.at) }).collect();
-            wholes.push((&mut group[0].row, put_together(&pieces, joining.separator, &mut last, &mut large)?));
+            wholes.push((&mut group[0].row, put_together(&pieces, joining.separator, &mut last, large_len, &mut large)?));
         }
     }
     let threads = threads.min(large.len());
     in_parallel(threads, large.into_iter(), cancel, || Ok(()), |(), (from, to)| {
-        unsafe { (to as *mut u8).copy_from_nonoverlapping(from as *const u8, LARGE) };
+        unsafe { (to as *mut u8).copy_from_nonoverlapping(from as *const u8, large_len) };
         Ok(())
     })?;
     for (row, (start, len)) in wholes {
@@ -94,15 +91,15 @@ pub fn text_groups<'a>(shared: &Results<'a>, order: &Order, sorted: &SortedGroup
 }
 
 /// Makes room for a single text from some neighboring pieces of it, and returns where it is, and its length. `large` gets the addresses of all parts with
-/// [`LARGE`] bytes that still have to be copied there, from and to.
-fn put_together(pieces: &[Text], separator: &[u8], texts: &mut Texts, large: &mut Vec<(usize, usize)>) -> Result<(*const u8, usize)> {
+/// `large_len` bytes that still have to be copied there, from and to.
+fn put_together(pieces: &[Text], separator: &[u8], texts: &mut Texts, large_len: usize, large: &mut Vec<(usize, usize)>) -> Result<(*const u8, usize)> {
     let len = pieces.iter().map(Text::len).sum::<usize>() + (pieces.len() - 1) * separator.len();
     let start = texts.allocate(checked(len)?)?;
     let mut to = start;
     for (number, piece) in pieces.iter().enumerate() {
         let before = if number == 0 { &[][..] } else { separator };
-        for part in before.chunks(LARGE).chain(unsafe { piece.bytes() }.chunks(LARGE)) {
-            if part.len() == LARGE { large.push((part.as_ptr().addr(), to.addr())) } else { unsafe { to.copy_from_nonoverlapping(part.as_ptr(), part.len()) } }
+        for part in before.chunks(large_len).chain(unsafe { piece.bytes() }.chunks(large_len)) {
+            if part.len() == large_len { large.push((part.as_ptr().addr(), to.addr())) } else { unsafe { to.copy_from_nonoverlapping(part.as_ptr(), part.len()) } }
             to = unsafe { to.add(part.len()) };
         }
     }

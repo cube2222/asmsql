@@ -42,7 +42,8 @@ pub fn filtering_engines() -> [Engine; 4] {
 
 /// Engines that group in different ways, which are chosen so that rare cases happen all the time.
 pub fn grouping_engines() -> Vec<(&'static str, Engine)> {
-    let groups = |strategy, merge_size, hash_mask| GroupOptions { strategy, table_size: 0, merge_size, hash_mask, ..Default::default() };
+    // Otherwise, most tables here would be too small for some of the ways.
+    let groups = |strategy, merge_size, hash_mask| GroupOptions { strategy, table_size: 0, merge_size, hash_mask, many_groups: 1, few_rows: 1 << 20, large_texts: 5000, ..Default::default() };
     let (all, large) = (u32::MAX, usize::MAX);
     let options = [
         ("default", GroupOptions::default()),
@@ -66,8 +67,8 @@ pub fn grouping_engines() -> Vec<(&'static str, Engine)> {
 pub fn sorting_engines() -> Vec<(&'static str, Engine)> {
     let options = [
         ("default", SortOptions::default(), Filtering::Adaptive),
-        ("tiny parts, filters first", SortOptions { part_size: 100, ..Default::default() }, Filtering::First),
-        ("small digits, all of them", SortOptions { part_size: 1 << 12, digit_bits: 4, moves: 0 }, Filtering::Together),
+        ("tiny parts, filters first", SortOptions { part_size: 100, large_texts: 20, ..Default::default() }, Filtering::First),
+        ("small digits, all of them", SortOptions { part_size: 1 << 12, digit_bits: 4, moves: 0, ..Default::default() }, Filtering::Together),
     ];
     let engine = |sort, filtering| Engine::new(Options { threads: 3, sort, filtering, ..Default::default() });
     options.into_iter().map(|(name, options, filtering)| (name, engine(options, filtering))).collect()

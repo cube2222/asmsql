@@ -56,6 +56,12 @@ pub struct GroupOptions {
     /// Which bits of the hashes to use.
     pub hash_mask: u32,
     pub merge_early: MergeEarly,
+    /// If the order of the rows matters, groups leave a thread's table after each morsel if there are at least this many of them, and they have fewer than `few_rows`
+    /// rows on average. See [`Chunk::morsels`].
+    pub many_groups: usize,
+    pub few_rows: usize,
+    /// For each of so many bytes, another thread helps to put the texts of a few groups together. If there are few groups, they have nothing else to do.
+    pub large_texts: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -70,7 +76,7 @@ pub enum Strategy {
 
 impl Default for GroupOptions {
     fn default() -> Self {
-        GroupOptions { strategy: Strategy::Adaptive, table_size: 1 << 20, merge_size: 1 << 19, few_shared: FEW_SHARED, hash_mask: u32::MAX, merge_early: MergeEarly::IfNeeded }
+        GroupOptions { strategy: Strategy::Adaptive, table_size: 1 << 20, merge_size: 1 << 19, few_shared: FEW_SHARED, hash_mask: u32::MAX, merge_early: MergeEarly::IfNeeded, many_groups: START_SLOTS / 2, few_rows: 8, large_texts: 4 << 20 }
     }
 }
 
@@ -92,10 +98,6 @@ const TRY_AGAIN: usize = 32;
 const START_SLOTS: usize = 4 * BATCH;
 /// How many groups a partition should have at least, if there's a choice.
 const SMALL_PARTITION: usize = 4096;
-/// If the order of the rows matters, groups leave a thread's table after each morsel if there are this many of them, and they have fewer rows than this on
-/// average. See [`Chunk::morsels`].
-const MANY_GROUPS: usize = START_SLOTS / 2;
-const FEW_ROWS: usize = 8;
 /// The most bits for choosing a partition, including the first ones.
 const MAX_BITS: usize = 13;
 
@@ -231,7 +233,7 @@ impl<'a> Shared<'a> {
             partition_groups: GroupKernel::new(&grouping.partition_groups),
             merge: GroupKernel::new(&grouping.merge),
             next: grouping.next.iter().map(|(to, way)| (*to, next(way))).collect(),
-            finishers: grouping.texts.iter().map(|text| Finisher::new(&grouping.merge.layout, text, options.threads)).collect(),
+            finishers: grouping.texts.iter().map(|text| Finisher::new(&grouping.merge.layout, text, options)).collect(),
             rows: grouping.rows.iter().map(GroupKernel::new).collect(),
             running: grouping.running.as_ref().map(|running| (GroupKernel::new(&running.add), running)),
         }
@@ -622,7 +624,8 @@ impl<'a> Collector<'a> {
 
     /// Lets the groups of the last morsel leave the table if there are many with only a few rows. Then all rows of a partition can be merged in their order.
     fn end_morsel(&mut self, is_last: bool) -> Result<()> {
-        let have_few_rows = self.table.used >= MANY_GROUPS && self.table.used * FEW_ROWS > self.rows;
+        let GroupOptions { many_groups, few_rows, .. } = self.shared.options.groups;
+        let have_few_rows = self.table.used >= many_groups && self.table.used * few_rows > self.rows;
         if self.in_table.is_some() && self.rows > 0 && (have_few_rows || is_last && self.partitions.is_some()) {
             self.partition()?;
         }

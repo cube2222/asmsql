@@ -1,6 +1,6 @@
 //! Memory for the texts of `string_agg` in the order of the table, and how they become a single one for each group. See [`compiler::pieces`].
 
-use crate::{Result, kernels::compile, limit::QueryMemory, text::Texts};
+use crate::{Options, Result, kernels::compile, limit::QueryMemory, text::Texts};
 use backend::Kernel;
 use compiler::{
     ConstantText, GroupState, Layout, TEXT_SLACK, Text,
@@ -96,15 +96,13 @@ impl Drop for PieceRoom<'_> {
 /// How many groups it goes through at once, so that the CPU doesn't have to wait for each piece on its own.
 const AT_ONCE: usize = 16;
 
-/// From this many bytes on, other threads help. If there are few groups, they have nothing else to do.
-const LARGE: usize = 4 << 20;
-
 /// Puts the texts of complete groups together.
 pub struct Finisher<'a> {
     /// The offset of the three fields.
     at: usize,
     separator: &'a [u8],
     threads: usize,
+    large: usize,
     kernel: Kernel,
     copy: Kernel,
 }
@@ -132,12 +130,13 @@ struct Pieces {
 unsafe impl Send for Buffers {}
 
 impl<'a> Finisher<'a> {
-    pub fn new(layout: &Layout, (field, separator): &'a (usize, ConstantText), threads: usize) -> Self {
+    pub fn new(layout: &Layout, (field, separator): &'a (usize, ConstantText), options: &Options) -> Self {
         let bytes = separator.bytes();
         Finisher {
             at: layout.fields[*field].offset,
             separator: bytes,
-            threads,
+            threads: options.threads,
+            large: options.groups.large_texts,
             kernel: compile(|| FinishTexts::new(layout, *field, bytes.len()).generate()),
             copy: compile(copy_pieces),
         }
@@ -187,7 +186,7 @@ impl<'a> Finisher<'a> {
         let (count, bytes) = (copies.len(), new.iter().map(|(_, len)| len).sum::<usize>());
         copies.extend([Copy::NONE; COPIES_AHEAD]);
         let (copy, copies) = (unsafe { self.copy.function::<CopyFn>() }, &Copies(copies));
-        let threads = (bytes / LARGE + 1).min(self.threads);
+        let threads = (bytes / self.large + 1).min(self.threads);
         if threads > 1 {
             std::thread::scope(|scope| parts(count, threads).for_each(|part| _ = scope.spawn(move || unsafe { copies.copy(copy, part) })));
         } else if count > 0 {

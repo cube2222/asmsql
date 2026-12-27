@@ -259,6 +259,8 @@ fn in_the_order_of_a_file() {
         [
             format!("SELECT {call} FROM t"), format!("SELECT few, {call}, count(*) FROM t GROUP BY few"), format!("SELECT many, {call} FROM t WHERE i % 3 > 0 GROUP BY many"),
             format!("SELECT many, {call} FROM t GROUP BY many HAVING count(s) > 17"),
+            // So much that several threads put it together.
+            format!("SELECT string_agg(s || repeat('-', 90 + few), ', '{order}) FROM t"), format!("SELECT few, string_agg(s || repeat('-', 90 + few), ', '{order}) FROM t GROUP BY few"),
         ]
     };
     let expected = expected(setup, &queries(" ORDER BY i"));

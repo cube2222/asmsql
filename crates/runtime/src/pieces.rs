@@ -183,7 +183,18 @@ impl<'a> Finisher<'a> {
         let (count, bytes) = (copies.len(), new.iter().map(|(_, len)| len).sum::<usize>());
         copies.extend([Copy::NONE; COPIES_AHEAD]);
         let (copy, copies) = (unsafe { self.copy.function::<CopyFn>() }, copies.as_ptr().addr());
-        let run = |range: Range<usize>| if !range.is_empty() { unsafe { copy((copies as *const Copy).add(range.start), range.len()) }; };
+        let run = |range: Range<usize>| {
+            // The kernel writes a bit more than each piece has. The next one replaces that, but after the last one comes what another thread copies.
+            let copies = copies as *const Copy;
+            let Some(count) = range.len().checked_sub(1) else { return };
+            unsafe {
+                if count > 0 {
+                    copy(copies.add(range.start), count);
+                }
+                let Copy { from, to, len } = *copies.add(range.start + count);
+                to.copy_from_nonoverlapping(from, len);
+            }
+        };
         let threads = (bytes / LARGE + 1).min(self.threads);
         if threads > 1 {
             let size = count.div_ceil(threads);

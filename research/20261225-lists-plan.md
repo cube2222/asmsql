@@ -122,6 +122,12 @@ Best runs in ms, on a Graviton5 with 4 cores, measured by the agent that built i
 | `unnest`, large lists | 141 | 166 | 73 |
 | `unnest`, texts | 140 | 83 | 63 |
 
+**Why DuckDB is faster in two queries,** measured by the agent that built it, on 4 cores:
+
+- **Long texts** (100 groups, 5 million texts of 53 bytes): one thread does the last step, which turns the collected values into lists. That takes 35 of 76 ms. How many parts the groups are merged in only depends on their number, and not on how long their texts are. That's being changed.
+- **Distinct numbers** (100 groups, 18 million different pairs): finding the distinct pairs takes 67 of 300 ms. The rest is for the order in which the values first came. About a third of all time goes to a single instruction that reads a sorted row, because rows are sorted as pairs of a key and an address, and each value is somewhere else in memory. DuckDB has less to do here, because it returns them in any order.
+  - **Loose idea** (from the agent): sort numbers right next to their keys, without addresses. That could save up to a third, and also help `array_agg(x ORDER BY y)`, but takes about 250 lines.
+
 ### Lists in Parquet files
 
 **A file only has the values,** one after the other, and two numbers for each: whether a new list starts there, and whether the value, the list or the whole row is null or empty. The values are read like any other column, up to 2,048 at once, and a kernel makes lists of them. For lists in lists, that happens once for each level.

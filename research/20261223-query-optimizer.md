@@ -31,6 +31,8 @@ Since 2026-12-26, all of it is in `crates/compiler/src/optimizer/`. How it works
 
 **Each rule that only makes things faster can be switched off,** and random queries have to return the same without it.
 
+**Every plan has the same form,** and rules rely on that: `[Filter] [Aggregate [Filter]]... [Window [Filter] | Sort] [Limit] Project`, with no filter right after a join, because its conditions are a part of the join. Tests check this after the rules have run, and for each part before it starts (`plan/form.rs`). That came in after two mistakes on 2026-12-27, where a rule had removed something between two filters, and one of them got lost. The check doesn't cover whether facts are right, or what happens within pipelines.
+
 ### What runs first
 
 - **A part that can filter others comes first.** Otherwise, it's the one that probably has the fewest rows, because others may not have to run at all if there are none. How many rows a filter leaves is only a guess here, a tenth.

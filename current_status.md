@@ -344,7 +344,7 @@ crates/compiler/            SQL → functions for the backend
   src/front_end/windows.rs      window functions, `QUALIFY` and names from `WINDOW`
   src/front_end/walk.rs         goes through the syntax tree with a visitor, compiled only once
   src/program.rs              a statement as several queries, as the front end returns it. Only data
-  src/plan/                   plans, and everything in them: types, expressions and their bounds (`expr.rs`, `numbers.rs`), aggregates, windows, trees of joins, and what's known about rows (`facts.rs`). `change.rs` has the tools that every change of a plan uses, and `nulls.rs` what's left of an expression if an outer join found no match
+  src/plan/                   plans, and everything in them: types, expressions and their bounds (`expr.rs`, `numbers.rs`), aggregates, windows, trees of joins, what's known about rows (`facts.rs`), and the form that every plan has to have, which tests check (`form.rs`). `change.rs` has the tools that every change of a plan uses, and `nulls.rs` what's left of an expression if an outer join found no match
   src/optimizer/mod.rs        the planner: says which part of a statement runs next, and plans the rest again when it's finished
   src/optimizer/rules.rs        the list of all rules, and which ones can be switched off
   src/optimizer/needs.rs        what's needed of the result of a query, by everything that reads it

@@ -2,6 +2,14 @@
 
 What happened since 2026-12-25, also while Kuba was away. Newest first, and all times are in UTC. Entries without a date are from 2026-12-25. The [action plan](current_status.md#right-now-the-action-plan) says what comes next.
 
+## 2026-12-27, 07:33: three wrong results are fixed
+
+- **`greatest` and `least` with outer joins** lost rows without a match, such as in `... LEFT JOIN o ... WHERE greatest(o.x, 5) = 5`. That was on `main` for 28 hours.
+- **A filter could get lost** if a rule of the optimizer removed what was between two of them: a window function that nobody needs, or a `DISTINCT` that does nothing. It took a `UNION ALL` around it. The first one was on `main` for 15 hours, and the second one for 4.
+- **All three were found by agents** that were working on something else, with their random tests.
+- **Tests check the form of every plan now,** after the rules have run. It had found one of these three in its first run. So a rule that breaks what the others rely on fails right away.
+- **All 568 tests pass,** and it's pushed.
+
 ## 2026-12-27, 05:32: the optimizer is done, and three new things start
 
 - **The optimizer is finished,** 18 hours after it started. [How it works](research/20261223-query-optimizer.md#what-exists) is in the notes. On random queries that nobody has read, 2% are slower than in DuckDB, and it was about a quarter in the first rough sample two days ago.

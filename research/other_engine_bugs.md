@@ -109,6 +109,17 @@ FROM (VALUES (9223372036854775807), (9223372036854775806)) AS t(x);
 
 Nothing can be further than the largest number, so its frame is just empty. PostgreSQL returns 0 and 1. (2026-12-26)
 
+### `= ANY(list)` needs memory for the square of the length
+
+```sql
+SELECT count(*) FROM (SELECT i, 5 = ANY(a) AS f FROM (SELECT i, range(i, i + 8000) AS a FROM range(7) AS r(i))) WHERE f;
+```
+
+- **This takes 3.6 GB,** for 7 lists with 0.4 MB of numbers in total. With 4,000 values in each it's 1 GB, and with 16,000, it fails with a limit of 6 GB. The result is right if there's enough memory.
+- **`list_contains(a, 5)`** returns the same, and takes no more memory than an empty query.
+- **When:** it seems to need lists that are different from each other. With the same list in every row, the memory only grew evenly.
+- **Found by** the agent that built lists, on 2026-12-27, in version 2.0.1.
+
 ## DataFusion
 
 ### Sums of floats in sliding frames lose rows

@@ -124,7 +124,7 @@ fn split<'b>(reader: &'b Reader, numbers: &[i64], columns: &'b mut Vec<Column>, 
 impl Columns for GroupBatch<'_> {
     fn all(&mut self, column: usize) -> Result<ColumnBatch> {
         let Column { values, valid, has_nulls } = &self.columns[self.functions.columns[column].number];
-        let values = self.functions.calculate(self.results, column, values.as_ptr().cast(), self.rows);
+        let values = self.functions.calculate(self.results, column, values.as_ptr().cast(), self.rows)?;
         Ok(ColumnBatch { values, valid: if *has_nulls { valid.as_ptr().cast() } else { null() } })
     }
 

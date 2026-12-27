@@ -11,7 +11,7 @@
 //! The front end makes a query for each subquery that can't be merged into the one around it. What happens with them after that is up to the
 //! [`Planner`](crate::Planner).
 
-use crate::{Column, Expr, Facts, Plan, Type};
+use crate::{Column, Estimate, Expr, Facts, Plan, Type};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -77,6 +77,8 @@ pub enum Origin {
     Stored(usize),
     /// The rows of several tables, one after the other. All of them have the same types.
     Union { sides: Vec<Side>, compared: Option<Compared> },
+    /// The rows of a table, once for each value of a list.
+    Unnested(Box<Unnested>),
     /// Rows that are a part of the statement.
     Constants(Arc<Constants>),
     /// All rounds of a subquery that uses itself.
@@ -115,6 +117,19 @@ pub struct Side {
     pub filter: Option<Expr>,
     /// What the columns of all sides are in this one.
     pub columns: Vec<Expr>,
+}
+
+/// The values of lists as rows. The columns are those of the rows below, one for each list, and then the place of each value, if that's needed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Unnested {
+    /// The rows, and the columns that are needed of them.
+    pub side: Side,
+    /// About the same table as those columns. If there are several and some have fewer values, these are null after that.
+    pub lists: Vec<Expr>,
+    /// Whether a row without any values comes once, with null in place of them.
+    pub keeps_rows: bool,
+    /// Counted from 1.
+    pub has_place: bool,
 }
 
 /// Which rows of two sides make a difference, for `INTERSECT` and `EXCEPT`. Going by all of their columns but the first one, which only says
@@ -184,7 +199,45 @@ impl Side {
         let columns = facts.columns.iter().enumerate().map(|(number, column)| Expr::column(number, column.ty)).collect();
         Side { origin, facts, filter: None, columns }
     }
+
+    /// Everything that's calculated while it's read.
+    fn exprs(&self) -> Vec<&Expr> {
+        self.columns.iter().chain(&self.filter).chain(self.origin.exprs()).collect()
+    }
 }
+
+impl Unnested {
+    /// With more rows than this, some counts could be wrong.
+    pub const MOST_ROWS: usize = u32::MAX as usize;
+
+    /// The rows below with the lists as more columns.
+    pub fn below(&self) -> Side {
+        let columns = self.side.columns.iter().chain(&self.lists).cloned().collect();
+        Side { columns, ..self.side.clone() }
+    }
+
+    /// The types of all columns.
+    pub fn types(&self) -> Vec<Type> {
+        let items = self.lists.iter().map(|list| if let Type::List(of) = list.ty { *of } else { unreachable!("only lists have values") });
+        self.side.columns.iter().map(|column| column.ty).chain(items).chain(self.has_place.then_some(Type::Int64)).collect()
+    }
+
+    /// What's known about its rows, given the same for those below.
+    pub fn facts(&self, below: &Facts) -> Facts {
+        /// Of a single list, because each of them has less than 4 GB.
+        const MOST: usize = 1 << 30;
+        /// If there are more in total, whoever reads them [fails](Unnested::MOST_ROWS). A larger number would rule out plans that are possible.
+        const _: () = assert!(Unnested::MOST_ROWS >= MOST);
+        let rows = self.side.columns.len();
+        let types = self.types();
+        let columns = below.columns[..rows].iter().copied().chain(types[rows..].iter().map(|ty| Column::any(*ty, true)));
+        let estimated_rows = Estimate(below.estimated_rows.0.saturating_mul(USUAL_LENGTH));
+        Facts { most_rows: below.most_rows.saturating_mul(MOST).min(Unnested::MOST_ROWS), estimated_rows, columns: columns.collect() }
+    }
+}
+
+/// How many values a list has if nobody has looked at it. That's only a guess.
+const USUAL_LENGTH: usize = 4;
 
 impl Origin {
     /// The numbers of the queries that have to run before this can be read.
@@ -196,6 +249,7 @@ impl Origin {
                 Rounds::First(first) => vec![*first, *next],
                 Rounds::SoFar { next: round, .. } => [*next].into_iter().chain(*round).collect(),
             },
+            Origin::Unnested(of) => of.side.origin.queries(),
             _ => vec![],
         }
     }
@@ -206,20 +260,26 @@ impl Origin {
             Origin::Stored(number) => vec![*number],
             Origin::Union { sides, .. } => sides.iter().flat_map(|side| side.origin.stored()).collect(),
             Origin::Recursion(Recursion { rounds: Rounds::SoFar { all, last, .. }, .. }) => vec![*all, *last],
+            Origin::Unnested(of) => of.side.origin.stored(),
             _ => vec![],
         }
     }
 
     /// Everything that's calculated while it's read.
     pub fn exprs(&self) -> Vec<&Expr> {
-        let Origin::Union { sides, .. } = self else { return vec![] };
-        sides.iter().flat_map(|side| side.columns.iter().chain(&side.filter).chain(side.origin.exprs())).collect()
+        match self {
+            Origin::Union { sides, .. } => sides.iter().flat_map(Side::exprs).collect(),
+            Origin::Unnested(of) => of.side.exprs().into_iter().chain(&of.lists).collect(),
+            _ => vec![],
+        }
     }
 
     /// Changes it and those that it's made of, together with what's known about their rows.
     pub fn for_each(&mut self, facts: &mut Facts, change: &mut dyn FnMut(&mut Origin, &mut Facts)) {
-        if let Origin::Union { sides, .. } = self {
-            sides.iter_mut().for_each(|side| side.origin.for_each(&mut side.facts, change));
+        match self {
+            Origin::Union { sides, .. } => sides.iter_mut().for_each(|side| side.origin.for_each(&mut side.facts, change)),
+            Origin::Unnested(of) => of.side.origin.for_each(&mut of.side.facts, change),
+            _ => {}
         }
         change(self, facts);
     }

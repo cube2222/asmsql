@@ -1,6 +1,6 @@
 //! Parses SQL, and finds out what's in there before anything is known about the tables.
 
-use super::{Clauses, outside, subqueries::{Carried, Context, id}, unsupported, walk::{walk, walk_mut}, windows};
+use super::{Clauses, outside, subqueries::{Carried, Context, id}, unnest, unsupported, walk::{walk, walk_mut}, windows};
 use crate::{Known, Program, Result, Schema, SubqueryId};
 use sqlparser::{
     ast::{self, LimitClause, ObjectNamePart, SetExpr, SetOperator, SetQuantifier, Visitor, VisitorMut},
@@ -248,6 +248,7 @@ impl VisitorMut for OnlySelects {
     type Break = ();
 
     fn pre_visit_table_factor(&mut self, table: &mut ast::TableFactor) -> ControlFlow<()> {
+        unnest::in_one_form(table);
         if let ast::TableFactor::Derived { subquery, .. } = table {
             self.in_from.push(address(subquery));
         }

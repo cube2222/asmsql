@@ -6,7 +6,7 @@
 //! if no two rows share a group, all of this together doesn't move more than twice as much as there is in the end. And if there are only a
 //! few groups, its table can grow until it has all of them, and the partitions aren't needed anymore.
 
-use super::{Chunk, Collector, Merger, PARTITION_BITS, PATIENCE, Part, Strategy, first_chunk};
+use super::{Chunk, Collector, Merger, PARTITION_BITS, PATIENCE, Part, Strategy, first_chunk, in_order};
 use crate::Result;
 
 /// If it leaves less than one of this many groups, the next rows go to the table first, which may then get large enough for all of them.
@@ -64,6 +64,7 @@ impl Collector<'_> {
         let Collector { shared, partitions: Some(partitions), texts, pieces, .. } = self else { unreachable!("there's something to merge") };
         let (layout, mut merger) = (shared.layout(), Merger::new(shared)?);
         partitions.finish();
+        partitions.start_morsel(None);
         // Better texts and pieces of all partitions are in here.
         let _others = (texts.start_again(PARTITION_BITS), pieces.start_again());
         for number in 0..partitions.next.len() {
@@ -71,7 +72,7 @@ impl Collector<'_> {
             if chunks.is_empty() {
                 continue;
             }
-            merger.merge(part, &chunks, &[], usize::MAX)?;
+            merger.merge(part, &in_order(&chunks).0, &[], false, usize::MAX)?;
             // Everything is in the table now, apart from the strings.
             drop(chunks);
             let table = &merger.table;
@@ -80,7 +81,7 @@ impl Collector<'_> {
             // With as much room for the next rows as a new partition has.
             let capacity = bytes + first_chunk(layout.size);
             let reservation = shared.memory.reserve(capacity)?;
-            let mut chunk = Chunk { memory: Vec::with_capacity(capacity.div_ceil(8)), used: bytes, _reservation: reservation };
+            let mut chunk = Chunk { memory: Vec::with_capacity(capacity.div_ceil(8)), used: bytes, morsels: vec![], _reservation: reservation };
             let end = unsafe { chunk.memory.as_mut_ptr().cast::<u8>().add(capacity) };
             let mut next = chunk.memory.as_mut_ptr().cast::<u8>();
             for group in (0..table.slots).filter(|slot| !table.is_empty(*slot)).map(|slot| table.pointer(slot)) {

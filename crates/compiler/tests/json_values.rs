@@ -4,6 +4,7 @@ use backend::{Function, Kernel, Pool};
 use compiler::{
     JsonFunction, JsonRecord, TEXT_SLACK, Text, TextFn, TextFunction, TextWork, Type, error_bytes,
     json_values::{Form, Found, InLine, MISSING, MOST_TOGETHER, Step, find_kernel, is_valid, path},
+    lists::{Item, list_of},
     run_text,
 };
 use std::{ffi::c_void, fmt::Debug, ops::Range, ptr::null_mut};
@@ -299,6 +300,12 @@ fn expected(form: Form, node: Option<&Node>) -> Option<Found> {
         }
         Form::Whole => some(is_number || text == "true" || text == "false", text.parse().unwrap_or((text == "true") as i64)),
         Form::Length => Found::Number(if let Values::Array(values) = values { values.len() as i64 } else { 0 }),
+        Form::IsArray if first == b'n' => Found::Nothing,
+        Form::IsArray if first == b'[' => Found::Number(1),
+        Form::Values => match values {
+            Values::Array(values) => Found::Text(list_of(Type::Json, &values.iter().map(|value| Some(Item::Bytes(value.text.as_bytes()))).collect::<Vec<_>>())),
+            _ => Found::Nothing,
+        },
         Form::Kind => Found::Text(match first {
             b'n' => "NULL",
             b't' | b'f' => "BOOLEAN",
@@ -325,13 +332,13 @@ fn values_at_paths() {
         let casts = [
             Type::Boolean, Type::Int32, Type::Int64, Type::Float32, Type::Float64, Type::Date, Type::Timestamp, Type::TimestampNs, Type::Decimal { digits: 9, scale: 2 }, Type::Decimal { digits: 18, scale: 4 }, Type::Decimal { digits: 4, scale: 0 },
         ].map(Form::Cast);
-        let others = [Form::Whole, Form::Length, Form::Kind];
+        let others = [Form::Whole, Form::Length, Form::Kind, Form::IsArray, Form::Values];
         for form in [Form::Json, Form::Text, random.pick(&others), random.pick(&casts)] {
             let function = JsonFunction { path: steps.clone().into(), form };
             let compiled = Compiled::new(TextFunction::Json(function.clone()));
             let (results, left_out) = compiled.found(&strings, round % 5 == 0, &mut random);
             // Only these can be written in several ways that nobody expects, apart from numbers.
-            let is_text = !matches!(form, Form::Cast(_) | Form::Whole | Form::Kind);
+            let is_text = !matches!(form, Form::Cast(_) | Form::Whole | Form::Kind | Form::IsArray);
             let has_slash = steps.iter().any(|step| matches!(step, Step::Key(key) if key.contains('/')));
             assert!(left_out == 0 || !is_text || has_slash || strings.iter().any(|string| string.windows(2).any(|pair| pair == b"\\u")), "{function:?}");
             for ((root, string), result) in nodes.iter().zip(&strings).zip(&results) {
@@ -530,7 +537,7 @@ fn values_in_lines() {
             }
             let Some(result) = result else {
                 // The same reasons as for whole texts.
-                let is_unusual = |function: &JsonFunction| matches!(function.form, Form::Cast(_) | Form::Whole | Form::Kind) || function.path.iter().any(|step| matches!(step, Step::Key(key) if key.contains('/')));
+                let is_unusual = |function: &JsonFunction| matches!(function.form, Form::Cast(_) | Form::Whole | Form::Kind | Form::IsArray) || function.path.iter().any(|step| matches!(step, Step::Key(key) if key.contains('/')));
                 let shown = String::from_utf8_lossy(line);
                 assert!(shown.contains("\\u") || functions.iter().any(is_unusual), "{functions:?} of {shown}");
                 left_out += 1;
@@ -597,9 +604,9 @@ fn damage(text: &[u8], random: &mut Random) -> Vec<u8> {
     text
 }
 
-const FORMS: [Form; 10] = [
+const FORMS: [Form; 12] = [
     Form::Json, Form::Text, Form::Whole, Form::Cast(Type::Float64), Form::Cast(Type::Int32), Form::Cast(Type::Boolean), Form::Cast(Type::Timestamp),
-    Form::Cast(Type::Decimal { digits: 18, scale: 3 }), Form::Length, Form::Kind,
+    Form::Cast(Type::Decimal { digits: 18, scale: 3 }), Form::Length, Form::Kind, Form::IsArray, Form::Values,
 ];
 
 /// Texts that aren't valid. What comes out doesn't matter, but nothing else can be read or written.

@@ -78,7 +78,7 @@ fn resolved(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
 }
 
 /// Whether [`value`] is for this kind of expression.
-fn is_about_subquery(expr: &ast::Expr) -> bool {
+pub fn is_about_subquery(expr: &ast::Expr) -> bool {
     match expr {
         ast::Expr::Subquery(_) | ast::Expr::Exists { .. } | ast::Expr::In { target: InTarget::Subquery(_), .. } => true,
         ast::Expr::AnyOp { right, .. } | ast::Expr::AllOp { right, .. } => subquery(right).is_some(),
@@ -124,7 +124,7 @@ fn subquery(expr: &ast::Expr) -> Option<&ast::Query> {
     }
 }
 
-fn comparison(op: &ast::BinaryOperator) -> Option<Comparison> {
+pub fn comparison(op: &ast::BinaryOperator) -> Option<Comparison> {
     match op {
         ast::BinaryOperator::Eq => Some(Comparison::Eq),
         ast::BinaryOperator::NotEq => Some(Comparison::Ne),
@@ -301,7 +301,7 @@ impl Joining<'_, '_> {
     /// Whether its tables can become a part of the join.
     fn can_merge(&self, asked: &Asked) -> bool {
         let Clauses { select, limit, offset, .. } = self.clauses;
-        let is_about_rows = !self.clauses.is_grouped() && !self.clauses.has_windows() && limit.is_none() && offset.is_none();
+        let is_about_rows = !self.clauses.is_grouped() && !self.clauses.has_windows() && !self.clauses.has_unnests() && limit.is_none() && offset.is_none();
         // If it's the same row twice, that only matters for a value.
         let is_possible = is_about_rows && (select.distinct.is_none() || !matches!(asked, Asked::Value));
         is_possible && self.look.outer.iter().all(|used| !used.elsewhere)
@@ -398,6 +398,9 @@ impl Joining<'_, '_> {
     fn only_group(&self, needs_columns: bool, scope: &mut dyn Scope) -> Result<(Vec<Output>, Option<Expr>)> {
         if self.clauses.has_windows() {
             return unsupported("window functions over the only group of a subquery that depends on the query around it");
+        }
+        if self.clauses.has_unnests() {
+            return unsupported("`unnest` of the only group of a subquery that depends on the query around it");
         }
         let (aggregates, inputs, tree, on) = self.table(true, scope)?;
         self.level.join(JoinKind::Left, inputs, tree, on);

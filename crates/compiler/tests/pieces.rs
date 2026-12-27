@@ -3,7 +3,7 @@
 use backend::{Kernel, Pool};
 use compiler::{
     Field, FieldType, Layout, Merge, TEXT_SLACK, Text, constants,
-    pieces::{COPIES_AHEAD, Copy, CopyFn, FinishTexts, FinishTextsFn, Part, copy_pieces, joined, simple_piece},
+    pieces::{COPIES_AHEAD, Copy, CopyFn, FinishTexts, FinishTextsFn, Part, Texts, copy_pieces, joined, simple_piece},
 };
 use std::{ops::Range, ptr::null};
 
@@ -56,19 +56,24 @@ fn complete_groups() {
                 memory.last().unwrap().as_ptr() as u64
             };
             let first = piece(null(), random);
-            let (part, text) = match random.below(5) {
-                0 => ([0; 2], None),
-                1 => ([0, piece(first as *const _, random)], None),
+            let (part, text) = match random.below(6) {
+                0 => ([0; 3], None),
+                1 => ([0, piece(first as *const _, random), 0], None),
                 2 => {
                     memory.push(vec![0, first, 0, 0].into());
-                    ([memory.last().unwrap().as_ptr() as u64, 0], None)
+                    ([memory.last().unwrap().as_ptr() as u64, 0, 0], None)
                 }
-                _ => ([0, first], unsafe { joined(Part { merged: null(), piece: first as *const _ }, &separator) }),
+                3 => {
+                    let bytes = random.bytes(12);
+                    let text = Text::new(&bytes);
+                    ([text.first, text.rest, 1 + random.next() / 2], Some(bytes))
+                }
+                _ => ([0, first, 0], unsafe { joined(Texts { part: Part { merged: null(), piece: first as *const _ }, only: 0 }, &separator) }),
             };
             // Slots without a group can have anything in them.
             let marker = if random.below(5) == 0 { 0 } else { 1 + number as u64 };
-            slots.push([marker, part[0], part[1], 0]);
-            expected.push((marker != 0 && part != [0; 2]).then_some(text));
+            slots.push([marker, part[0], part[1], part[2]]);
+            expected.push((marker != 0 && part != [0; 3]).then_some(text));
         }
         let before = slots.clone();
         let function = FinishTexts::new(&layout, 1, separator.len()).generate().allocate(if random.below(2) == 0 { Pool::ALL } else { Pool::first(10) });

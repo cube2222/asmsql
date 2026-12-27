@@ -1,6 +1,6 @@
 //! JSON in SQL: getting values out of it, such as with `n->'x'`, `n->>'$.x.y'`, `n.x` and `n['x']`, comparing them, and functions.
 
-use super::{expression::{Scope, constant_text, expression, integer, one_of_constants, string}, types, unsupported};
+use super::{expression::{Scope, constant_text, expression, integer, one_of_constants, string}, lists, types, unsupported};
 use crate::{
     Comparison, Error, Expr, ExprKind, JsonFunction, Result, Type,
     json_values::{Form, Step, path, position},
@@ -47,6 +47,14 @@ pub fn fields(expr: &ast::Expr, root: &ast::Expr, chain: &[AccessExpr], scope: &
         ast::Expr::CompoundIdentifier(names) => (named(names), &chain[first.len()..]),
         root => (root.clone(), chain),
     };
+    // The first ones can look into a list, whose values can be JSON.
+    let (mut value, mut chain) = (expression(&root, scope)?, chain);
+    while let (Type::List(_), Some((AccessExpr::Subscript(part), rest))) = (value.ty, chain.split_first()) {
+        (value, chain) = (lists::part(expr, value, part, scope)?, rest);
+    }
+    if chain.is_empty() {
+        return Ok(value);
+    }
     let step = |part: &AccessExpr| match part {
         AccessExpr::Dot(ast::Expr::Identifier(name)) => Some(key(name)),
         AccessExpr::Subscript(Subscript::Index { index }) => match constant_text(index) {
@@ -56,8 +64,7 @@ pub fn fields(expr: &ast::Expr, root: &ast::Expr, chain: &[AccessExpr], scope: &
         _ => None,
     };
     let Some(path) = chain.iter().map(step).collect() else { return unsupported(expr) };
-    let value = expression(&root, scope)?;
-    if value.ty == Type::Json { find(value, path, Form::Json) } else { unsupported(format!("`{expr}`, because `{root}` isn't JSON")) }
+    if value.ty == Type::Json { find(value, path, Form::Json) } else { unsupported(format!("`{expr}`, because `{root}` is {} and neither a list nor JSON", value.ty)) }
 }
 
 fn place(number: i128) -> Step {

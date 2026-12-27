@@ -1,0 +1,195 @@
+//! `unnest`, which makes a row for each value of a list. In `FROM`, it can use the tables before it. In `SELECT`, it comes last, after grouping and window functions,
+//! and several of them take turns: the first row has the first value of each, and so on.
+//!
+//! ```text
+//! SELECT id, unnest(a) FROM t            the rows of t, one for each value of a, with a column for the value
+//! SELECT t.id, u.x FROM t, unnest(t.a) AS u (x)
+//! ```
+
+use super::{
+    Clauses,
+    expression::{Scope, expression},
+    level::Level,
+    lists,
+    subqueries::Context,
+    tables::Inputs,
+    unsupported,
+    walk::walk,
+};
+use crate::{Column, Constants, Expr, ExprKind, Facts, JoinTree, Origin, Result, Schema, Type, lists::List};
+use sqlparser::ast::{self, FunctionArg, FunctionArgExpr, FunctionArguments, TableFactor, Visitor};
+use std::{ops::ControlFlow, sync::Arc};
+
+/// Gives all ways to write it in `FROM` the same form.
+pub fn in_one_form(table: &mut TableFactor) {
+    let is_it = |name: &ast::ObjectName| name.to_string().eq_ignore_ascii_case("unnest");
+    let (args, alias, with_ordinality) = match table {
+        TableFactor::Table { name, alias, args: Some(ast::TableFunctionArgs { args, settings: None }), with_ordinality, .. } if is_it(name) => (args, alias, with_ordinality),
+        TableFactor::Function { name, args, alias, with_ordinality, .. } if is_it(name) => (args, alias, with_ordinality),
+        _ => return,
+    };
+    let argument = |arg: &FunctionArg| if let FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) = arg { Some(expr.clone()) } else { None };
+    let Some(array_exprs) = args.iter().map(argument).collect::<Option<Vec<ast::Expr>>>().filter(|args| !args.is_empty()) else { return };
+    *table = TableFactor::UNNEST { alias: alias.take(), array_exprs, with_offset: false, with_offset_alias: None, with_ordinality: *with_ordinality };
+}
+
+fn is_unnest(expr: &ast::Expr) -> bool {
+    matches!(expr, ast::Expr::Function(function) if function.over.is_none() && function.name.to_string().eq_ignore_ascii_case("unnest"))
+}
+
+/// The value of one in `SELECT`, which is a column of the rows by now.
+pub fn value(expr: &ast::Expr, scope: &dyn Scope) -> Result<Expr> {
+    let known = scope.around().level.and_then(|level| level.known(expr));
+    known.map_or_else(|| unsupported(format!("`{expr}` here, because `unnest` can only be in `SELECT`, `ORDER BY` and `FROM`, and not within each other")), Ok)
+}
+
+/// Those of a query, each of them once, but not those in its subqueries.
+#[derive(Default)]
+struct FindUnnests {
+    /// How many subqueries and others of these it's in.
+    within: usize,
+    found: Vec<ast::Expr>,
+}
+
+impl Visitor for FindUnnests {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, _: &ast::Query) -> ControlFlow<()> {
+        self.within += 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _: &ast::Query) -> ControlFlow<()> {
+        self.within -= 1;
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &ast::Expr) -> ControlFlow<()> {
+        if is_unnest(expr) {
+            if self.within == 0 && !self.found.contains(expr) {
+                self.found.push(expr.clone());
+            }
+            self.within += 1;
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_expr(&mut self, expr: &ast::Expr) -> ControlFlow<()> {
+        self.within -= is_unnest(expr) as usize;
+        ControlFlow::Continue(())
+    }
+}
+
+impl Clauses<'_> {
+    fn unnests(&self) -> Vec<ast::Expr> {
+        let mut unnests = FindUnnests::default();
+        _ = walk(&self.select.projection, &mut unnests);
+        _ = self.order_by.map(|keys| walk(keys, &mut unnests));
+        unnests.found
+    }
+
+    pub(super) fn has_unnests(&self) -> bool {
+        !self.unnests().is_empty()
+    }
+
+    /// Replaces the rows by one for each value of the lists in `SELECT`.
+    pub(super) fn add_unnests(&self, scope: &mut dyn Scope, level: &Level) -> Result<()> {
+        let calls = self.unnests();
+        if calls.is_empty() {
+            return Ok(());
+        }
+        let list = |call: &ast::Expr| match call {
+            ast::Expr::Function(ast::Function { args: FunctionArguments::List(list), .. }) if let [FunctionArg::Unnamed(FunctionArgExpr::Expr(value))] = &list.args[..] && *call.to_string() == format!("{}({value})", name(call)) => {
+                checked(value, expression(value, scope)?)
+            }
+            _ => unsupported(call),
+        };
+        let lists = calls.iter().map(list).collect::<Result<Vec<Expr>>>()?;
+        let context = scope.around().context;
+        let columns = level.unnest(context, &lists, false, false);
+        calls.iter().zip(columns).for_each(|(call, column)| level.remember(call, &column));
+        Ok(())
+    }
+}
+
+/// As it's written.
+fn name(call: &ast::Expr) -> String {
+    if let ast::Expr::Function(function) = call { function.name.to_string() } else { String::new() }
+}
+
+/// Only lists can be. Null is a list without values.
+fn checked(expr: &ast::Expr, value: Expr) -> Result<Expr> {
+    match lists::values_of(value.ty) {
+        Some(_) => Ok(value),
+        None if value.kind == ExprKind::Null => Ok(Expr::list(value.ty, &[])),
+        None => unsupported(format!("`unnest({expr})`, because `{expr}` is {} and not a list", value.ty)),
+    }
+}
+
+/// `unnest` in `FROM`.
+pub struct Unnest<'a> {
+    pub lists: &'a [ast::Expr],
+    /// Whether there's a column at the end with the number of each value, counted from 1.
+    pub has_place: bool,
+}
+
+impl Unnest<'_> {
+    pub fn lists(&self, scope: &mut dyn Scope) -> Result<Vec<Expr>> {
+        self.lists.iter().map(|list| checked(list, expression(list, scope)?)).collect()
+    }
+
+    /// The names of its columns. The first one has the name of the table, if there is one, as in PostgreSQL.
+    pub fn names(&self, table: Option<&str>) -> Vec<String> {
+        let mut names = vec!["unnest".to_string(); self.lists.len()];
+        if let Some(table) = table {
+            names[0] = table.into();
+        }
+        names.extend(self.has_place.then(|| "ordinality".into()));
+        names
+    }
+
+    pub fn types(&self, lists: &[Expr]) -> Vec<Type> {
+        types(lists, self.has_place)
+    }
+
+    /// Without any table before it.
+    pub fn resolve(&self, lists: Vec<Expr>, names: Vec<String>, inputs: &mut Inputs, context: &Context) -> Result<(Vec<Expr>, JoinTree)> {
+        if let Some((origin, facts)) = constants(&lists, self.has_place) {
+            let (columns, tree) = inputs.add_table(origin, Schema::new(names, facts));
+            return Ok((columns.supported.into_iter().map(|column| column.expr).collect(), tree));
+        }
+        if lists.iter().any(|list| !list.columns().is_empty()) {
+            return unsupported("`unnest` in `FROM` of a subquery that uses the query around it here");
+        }
+        let row = Level::new(inputs.after(), JoinTree::default());
+        let columns = row.unnest(context, &lists, false, self.has_place);
+        let (own, tree) = row.into_parts();
+        inputs.append(own);
+        Ok((columns, tree))
+    }
+}
+
+/// Of the columns that lists become.
+pub fn types(lists: &[Expr], has_place: bool) -> Vec<Type> {
+    lists.iter().map(|list| lists::values_of(list.ty).expect("it's a list")).chain(has_place.then_some(Type::Int64)).collect()
+}
+
+/// The values of constant lists, as a table.
+fn constants(lists: &[Expr], has_place: bool) -> Option<(Origin, Facts)> {
+    let known = |list: &Expr| {
+        let (ExprKind::Text(bytes), Type::List(of)) = (&list.kind, list.ty) else { return None };
+        Some((*of, List::new(*of, bytes.bytes()).iter().map(|item| lists::constant_of(item, *of)).collect::<Vec<Expr>>()))
+    };
+    let mut columns = lists.iter().map(known).collect::<Option<Vec<(Type, Vec<Expr>)>>>()?;
+    let rows = columns.iter().map(|(_, values)| values.len()).max().unwrap_or(0);
+    columns.iter_mut().for_each(|(ty, values)| values.resize(rows, Expr::null(*ty)));
+    columns.extend(has_place.then(|| (Type::Int64, (1..=rows as i64).map(|place| Expr::constant(place, Type::Int64)).collect())));
+    let facts = Facts::exact(rows, columns.iter().map(|(ty, _)| Column::any(*ty, true)).collect());
+    Some((Origin::Constants(Arc::new(Constants { rows, columns: columns.into_iter().map(|(_, values)| values).collect() })), facts))
+}
+
+/// Whether it's about some row, so that it isn't the same everywhere.
+pub fn depends_on_rows(list: &Expr) -> bool {
+    !list.find(|part| matches!(part.kind, ExprKind::Column(_) | ExprKind::Unknown)).is_empty()
+}
+

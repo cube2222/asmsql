@@ -27,10 +27,11 @@ mod program;
 mod snappy;
 mod sort;
 mod text;
+pub mod unnest;
 mod windows;
 pub mod zstd;
 
-pub use build::{EarlyStage, CopiedLink, Fetching, LastStage, MOST_WORDS_TO_MOVE, MarkingStage, RunningStage, SampledTable, Series, SideColumn, SideScan, StoredOrder, StoredStage};
+pub use build::{EarlyStage, CopiedLink, Fetching, LastStage, MOST_WORDS_TO_MOVE, MarkingStage, RunningStage, SampledTable, Series, SideColumn, SideScan, StoredOrder, StoredStage, UnnestColumn, UnnestScan};
 pub use calendar::{DAY, DateFunction, civil, days};
 pub use decode::{DECODE_SLACK, DecodeFn, Decoder, DeltaState, LARGEST_GROUP, MAX_CODE_WIDTH, MAX_DECIMAL_BYTES, TimeUnit};
 pub use decode_text::{TEXT_DECODE_SLACK, TextDecodeFn, TextDecoder, TextInput};
@@ -45,7 +46,7 @@ pub use interpret::{NumberedRows, Results, Rows};
 pub use optimizer::joins::{AtOnce, ByRow, ByRows, Choosing, Estimates, Finished, JoinKey, JoinRule, JoinStep, JoinTable, Joins, KeyValues, Left, Link, LinkKind, Progress, Running, Stage, find as find_finished};
 pub use lines::{ConvertFn, Converter, Fields, Guess, LINES_SLACK, NullsFn, csv, ends, json, parse as parse_value};
 pub use pipeline::{
-    BestText, Check, Code, ColumnSource, Field, FieldType, FirstKey, FirstOfGroups, FirstText, GroupTable, Grouped, Grouping, Input, JoinedColumn, JoinedValue, Keeps,
+    BestText, Check, Code, ColumnSource, EachValue, Field, FieldType, FirstKey, FirstOfGroups, FirstText, GroupTable, Grouped, Grouping, Input, JoinedColumn, JoinedValue, Keeps,
     KeyRows, KeyText, Kind, Layout, Lookup, Loop, LeftOfGroup, Made, MadeOf, Merge, Next, Order, Output, OutputColumn, OverTable, Packed, PairFilter, Pipeline, PipelineColumn,
     Pipelines, RangeEnd, RangeFilter, RowFilter, RowsToSort, RunningGroups, Scan, Select, SortedGroups, Step, TextPart, Totals, Value, Ways, Searched, Slid, Windows, merged_spread,
 };
@@ -55,12 +56,12 @@ pub use plan::{
 };
 pub use print::{printed, write_value};
 pub use optimizer::{FrontEnd, Optimization, OptimizerOptions, Outcome, Part, Planner, Source, Stored, SubqueryFilters, Then};
-pub use program::{Compared, Constants, First, FirstOfEach, Known, Named, Origin, Program, Query, Recursion, Rounds, Side, SubqueryId, Wanted};
+pub use program::{Compared, Constants, First, FirstOfEach, Known, Named, Origin, Program, Query, Recursion, Rounds, Side, SubqueryId, Unnested, Wanted};
 pub use snappy::{FIRST_CHUNK, SNAPPY_SLACK, SNAPPY_TAIL, Snappy, SnappyFn, SnappyState, SnappyTables};
 pub use sort::{GroupBounds, KNOWN_TEXTS, KnownText, Place, SortFn, SortState, Sorter, SplitNode, SplitTree, logarithm, string_word};
-pub use text::json as json_values;
+pub use text::{json as json_values, list as lists};
 pub use text::{
-    Case, CompareFn, ConstantText, End, JsonFunction, JsonRecord, Pad, Pattern, Regex, Replace, RowFn, RowFunction, SHORT_TEXT, Substring, TEXT_SLACK, Text, TextFn, TextGroupState, TextGroups, TextGroupsFn, TextFunction, TextList, TextRange, TextVars, TextWork,
+    Case, CompareFn, ConstantText, End, JsonFunction, JsonRecord, ListFunction, Pad, Pattern, Nulls, Regex, Replace, RowFn, RowFunction, SHORT_TEXT, Substring, TEXT_SLACK, Text, TextFn, TextGroupState, TextGroups, TextGroupsFn, TextFunction, TextList, TextRange, TextVars, TextWork,
     Trim, WorkSize, compare_columns, compare_texts, compare_with, error_at, error_bytes, parse_text, run_text, text_of,
 };
 pub use frames::{SEARCHED, SearchFn, SearchState, SlideFn, SlideState, search, slide};

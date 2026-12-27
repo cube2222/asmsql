@@ -33,7 +33,7 @@ use crate::{
         },
         others_before,
     },
-    text::{TextVars, address, length, text_at},
+    text::{TextVars, address, length, new::NewString, text_at},
 };
 use backend::{B16, BitRange, Builder, Cond, D, Function, Label, Mask, P, Val, Var, X};
 use std::{array::from_fn, mem::offset_of, ops::Range, sync::LazyLock};
@@ -326,6 +326,8 @@ impl Texts {
             Form::Json | Form::Text => self.value(form),
             Form::Kind => self.kind(),
             Form::Length => self.count_values(),
+            Form::IsArray => self.is_array(),
+            Form::Values => self.values(),
         };
         self.write(result);
     }
@@ -778,6 +780,14 @@ impl Texts {
 
     /// Both numbers of the value that starts here, as text.
     fn value(&mut self, form: Form) -> [Val<X>; 2] {
+        let [from, to] = self.range(form);
+        let f = &mut self.f;
+        let len = f.distance(to, from);
+        text_at(f, len, from.fixed())
+    }
+
+    /// Where the value that starts here starts and ends.
+    fn range(&mut self, form: Form) -> [Var<P>; 2] {
         let [is_string, write] = from_fn(|_| self.f.label());
         let f = &mut self.f;
         let (from, to): (Var<P>, Var<P>) = (f.variable(self.at.fixed()), f.uninitialized());
@@ -786,10 +796,8 @@ impl Texts {
         self.other_value(byte, form, [from, to], write);
         self.f.place(is_string);
         self.string(form == Form::Json, [from, to]);
-        let f = &mut self.f;
-        f.place(write);
-        let len = f.distance(to, from);
-        text_at(f, len, from.fixed())
+        self.f.place(write);
+        [from, to]
     }
 
     /// Finds the end of a value that isn't a string, given its first byte.
@@ -936,6 +944,64 @@ impl Texts {
         [f.get(count), f.mov_x_imm(0)]
     }
 
+    /// 1 if an array starts here.
+    fn is_array(&mut self) -> [Val<X>; 2] {
+        let (array, f) = (self.f.label(), &mut self.f);
+        let byte = f.ldrb(self.at, 0);
+        f.branch_x_imm(byte, Cond::Eq, b'[' as usize, array);
+        f.branch_x_imm(byte, Cond::Eq, b'n' as usize, self.missing);
+        // The simple version says what's wrong.
+        f.jump(self.unusual);
+        f.place(array);
+        [f.mov_x_imm(1), f.mov_x_imm(0)]
+    }
+
+    /// The values of the array that starts here as a list. First, this counts them, because that's how long the first part of the list is.
+    fn values(&mut self) -> [Val<X>; 2] {
+        let f = &mut self.f;
+        let start = f.variable(self.at.fixed());
+        let byte = f.ldrb(self.at, 0);
+        f.branch_x_imm(byte, Cond::Ne, b'[' as usize, self.missing);
+        let [count, _] = self.count_values();
+        let f = &mut self.f;
+        let (count, inside, zero) = (f.variable(count), f.add_p_imm(start, 1), f.mov_x_imm(0));
+        f.set(self.at, inside);
+        f.str_w(count, self.strings, 0);
+        let new = NewString::new(f, self.strings);
+        let (entry, done) = (f.add_p_imm(self.strings, LIST_START), f.label());
+        let (entry, number) = (f.variable(entry), f.variable(zero));
+        let entries = f.lsl_x(count, LIST_ENTRY.ilog2() as usize);
+        let first = f.add_x_imm(entries, LIST_START);
+        new.skip(f, first);
+        f.branch_zero(count, done);
+
+        let next = f.place_here();
+        self.skip_spaces();
+        let [from, to] = self.range(Form::Json);
+        let f = &mut self.f;
+        let len = f.distance(to, from);
+        new.append(f, from.fixed(), len);
+        let end = f.distance(new.end, self.strings);
+        f.str_w(end, entry, 0);
+        let after = f.add_p_imm(entry, LIST_ENTRY);
+        f.set(entry, after);
+        let more = f.add_x_imm(number, 1);
+        f.set(number, more);
+        f.set(self.at, to.fixed());
+        let last = f.label();
+        f.branch_x(number, Cond::AboveEq, count, last);
+        self.skip_spaces();
+        let f = &mut self.f;
+        // A comma.
+        let after = f.add_p_imm(self.at, 1);
+        f.set(self.at, after);
+        f.jump(next);
+        f.place(last);
+        f.jump(done);
+        f.place(done);
+        new.finish(f)
+    }
+
     /// The name of the kind of value that starts here.
     fn kind(&mut self) -> [Val<X>; 2] {
         let write = self.f.label();
@@ -972,6 +1038,15 @@ impl Texts {
         let (first, rest) = f.ldp_x(name, 0);
         [first, rest]
     }
+}
+
+/// How a [list](crate::lists) starts, and what it has for each value before their bytes.
+const LIST_START: usize = 4;
+const LIST_ENTRY: usize = 4;
+
+/// The most bytes that the values of an array have as a list, from how many the array has. There's a comma or a bracket for each of them.
+pub fn longest_list(len: usize) -> usize {
+    LIST_START + len + len * LIST_ENTRY
 }
 
 /// The kinds of values, by their first byte. They are the numbers of their names in [`KINDS`].

@@ -8,6 +8,7 @@ mod batch;
 mod best;
 mod bound;
 mod broken;
+mod each_value;
 mod extremes;
 mod first;
 mod group_table;
@@ -37,6 +38,7 @@ mod storage;
 mod text;
 mod totals;
 mod union;
+mod unnest;
 mod zstd;
 
 pub use batch::Filtering;
@@ -67,6 +69,7 @@ use schedule::{Budget, BufferPool, Fetched, Stop};
 use sink::Sink;
 use std::{collections::HashMap, io, ops::Range, path::{Path, PathBuf}, sync::{Arc, Mutex}};
 use union::UnionTable;
+use unnest::UnnestTable;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 #[derive(Debug, thiserror::Error)]
@@ -84,8 +87,12 @@ pub enum Error {
     File(String),
     #[error("the query needs more than the limit of {} MB of memory", .0 >> 20)]
     QueryMemory(usize),
-    #[error("the text of a group has more than 4 GB")]
+    #[error("a text has more than 4 GB")]
     TextTooLong,
+    #[error("a list has more than 4 GB")]
+    ListTooLong,
+    #[error("the lists have more than 4 billion values in total, which is too many for `unnest`")]
+    TooManyRows,
     #[error("the query was cancelled")]
     Cancelled,
 }
@@ -99,6 +106,8 @@ pub enum Table {
     /// Only in queries.
     #[doc(hidden)]
     Union(UnionTable),
+    #[doc(hidden)]
+    Unnest(UnnestTable),
 }
 
 impl From<MemoryTable> for Table {
@@ -119,6 +128,12 @@ impl From<UnionTable> for Table {
     }
 }
 
+impl From<UnnestTable> for Table {
+    fn from(table: UnnestTable) -> Self {
+        Table::Unnest(table)
+    }
+}
+
 impl From<LineTable> for Table {
     fn from(table: LineTable) -> Self {
         Table::Lines(table)
@@ -131,7 +146,7 @@ impl Table {
             Table::Memory(table) => table.schema(),
             Table::Parquet(table) => table.schema(),
             Table::Lines(table) => table.schema(),
-            Table::Union(_) => unreachable!("only queries have these"),
+            Table::Union(_) | Table::Unnest(_) => unreachable!("only queries have these"),
         }
     }
 
@@ -141,6 +156,7 @@ impl Table {
             Table::Parquet(table) => table.facts(),
             Table::Lines(table) => table.facts(),
             Table::Union(table) => table.facts(),
+            Table::Unnest(table) => table.facts(),
         }
     }
 
@@ -151,7 +167,8 @@ impl Table {
             Table::Parquet(table) => table.morsels(scan).len() <= 1,
             Table::Lines(table) => table.morsels(table.piece_size(None).0).nth(1).is_none(),
             // Its tables come one after the other.
-            Table::Union(table) => table.scans(scan).all(|(table, side)| table.is_for_one_thread(&side.scan)),
+            Table::Union(table) => table.is_for_one_thread(scan),
+            Table::Unnest(table) => table.below().is_for_one_thread(&table.scan_below(scan).scan),
         }
     }
 
@@ -159,7 +176,8 @@ impl Table {
     fn needed_rows(&self, scan: &Scan) -> usize {
         match self {
             Table::Parquet(table) => table.needed_rows(scan),
-            Table::Union(table) => table.scans(scan).map(|(table, side)| table.needed_rows(&side.scan)).sum(),
+            Table::Union(table) => table.needed_rows(scan),
+            Table::Unnest(table) => table.below().needed_rows(&table.scan_below(scan).scan),
             _ => self.facts().estimated_rows.0,
         }
     }
@@ -169,6 +187,7 @@ impl Table {
         Ok(match self {
             Table::Lines(table) => Some(table.sample().await?.into()),
             Table::Union(table) => table.small_enough().await?.map(Table::Union),
+            Table::Unnest(table) => table.below().small_enough().await?.map(|below| Table::Unnest(table.with_below(below))),
             _ => None,
         })
     }
@@ -180,6 +199,7 @@ impl Table {
             Table::Parquet(table) => table.is_remote(),
             Table::Lines(table) => table.is_remote(),
             Table::Union(table) => table.is_remote(),
+            Table::Unnest(table) => table.below().is_remote(),
         }
     }
 }
@@ -442,7 +462,11 @@ impl Engine {
 
     /// Reads a table with several threads, and returns the sinks that they filled.
     fn scan<S: Sink + Send>(&self, table: &Table, scan: &Scan, part: Part, stop: &Stop, memory: &QueryMemory, start: impl Fn() -> Result<S> + Sync) -> Result<Vec<S>> {
-        if let Table::Union(union) = table { self.scan_union(union, scan, part, stop, memory, start) } else { self.scan_one(table, scan, part, stop, memory, start) }
+        match table {
+            Table::Union(union) => self.scan_union(union, scan, part, stop, memory, start),
+            Table::Unnest(unnest) => self.scan_unnested(unnest, scan, part, stop, memory, start),
+            _ => self.scan_one(table, scan, part, stop, memory, start),
+        }
     }
 
     /// The same for one that isn't made of others.
@@ -513,7 +537,7 @@ impl Engine {
                 let fetch = schedule::fetch_all(morsels, Morsel::Lines, sender, budget, self.read_buffers.clone(), stop.clone());
                 fetching = Some(self.io.spawn(fetch));
             }
-            Table::Union(_) => unreachable!("its tables are read one by one"),
+            Table::Union(_) | Table::Unnest(_) => unreachable!("only what they are made of is read here"),
         }
         let start = || Ok((start()?, self.column_buffers.lock().unwrap().pop().unwrap_or_default()));
         let workers = schedule::run_workers(threads, ready, stop, start, |(sink, buffers), morsel| match (table, morsel) {

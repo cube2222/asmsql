@@ -10,7 +10,7 @@
 //! what was resolved already stays right.
 
 use super::{subqueries::{Context, Values}, tables::{Inputs, inner}, types};
-use crate::{Aggregate, Expr, JoinInput, JoinKind, JoinTree, Origin, Plan, Query, Schema, SortKey, Type, WindowFunction, plan::Numbering};
+use crate::{Aggregate, Expr, Facts, JoinInput, JoinKind, JoinTree, Origin, Plan, Query, Schema, Side, SortKey, Type, Unnested, WindowFunction, plan::Numbering};
 use sqlparser::ast;
 use std::cell::{Cell, RefCell};
 
@@ -130,6 +130,25 @@ impl Level {
         self.tree.replace(tree);
         self.stored.set(Some((query, first.1 + types.len())));
         query
+    }
+
+    /// Replaces the rows by one for each value of these lists. Returns the columns with the values, and one with their places if that's wanted. All others
+    /// keep their numbers. With `keeps_rows`, those without any values stay.
+    pub fn unnest(&self, context: &Context, lists: &[Expr], keeps_rows: bool, has_place: bool) -> Vec<Expr> {
+        let (first, types) = (self.inputs.borrow().first(), self.inputs.borrow().types());
+        let query = context.add(Query::of_all(self.plan(context), &types));
+        let of = Unnested {
+            side: Side::whole(Origin::Query(query), Facts::unknown(types.iter().copied())),
+            lists: lists.iter().map(|list| list.map_columns(&|column| column - first.1)).collect(),
+            keeps_rows,
+            has_place,
+        };
+        let mut inputs = Inputs::starting_at(first);
+        let (columns, tree) = inputs.add_table(Origin::Unnested(of.clone().into()), unknown_rows(of.types().into_iter()));
+        self.inputs.replace(inputs);
+        self.tree.replace(tree);
+        self.stored.set(None);
+        columns.supported.into_iter().skip(types.len()).map(|column| column.expr).collect()
     }
 
     /// Adds the aggregates of each group to its rows, where null is the same as null. Returns the columns that these are. The rows only certainly

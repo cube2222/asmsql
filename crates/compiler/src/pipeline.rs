@@ -658,6 +658,26 @@ pub enum MadeOf {
     },
     /// Its kernel runs after the pipeline.
     Function(RowFunction),
+    /// A list with something calculated for each value of another one, which is what the pipeline returns.
+    Values(Box<EachValue>),
+}
+
+/// How to calculate something for each value of a list. The values of all lists in a batch become the only column of a table for that.
+#[derive(Debug)]
+pub struct EachValue {
+    /// The type of the values, and the one of what's calculated from them.
+    pub from: Type,
+    pub to: Type,
+    pub scan: Scan,
+    /// Makes a text for each value, see [`items`](crate::lists::items). So a new list can be put together as for `array_agg`.
+    pub items: KeyRows,
+}
+
+impl Made {
+    pub fn can_fail(&self) -> bool {
+        let of_values = |of: &EachValue| of.items.pipeline.can_fail() || of.scan.columns.iter().filter_map(|column| column.made.as_ref()).any(|made| made.can_fail());
+        self.pipeline.can_fail() || matches!(&self.how, MadeOf::Values(of) if of_values(of))
+    }
 }
 
 impl PartialEq for Made {
@@ -726,8 +746,8 @@ pub enum Merge {
     /// kept, and its room. That's 0 if there's no text yet, and otherwise 1, or the address of memory that belongs to
     /// this group, for copies of its text.
     Text { largest: bool },
-    /// The first of three fields, which stay together: the two of a [`Part`](crate::pieces::Part) with the texts of a group. Once a group is complete, these become
-    /// the two numbers of a single text, and the last one says whether there is one.
+    /// The first of three fields, which stay together: the [`Texts`](crate::pieces::Texts) of a group. Once a group is complete, the first two are the numbers of a
+    /// single text, and the last one says whether there is one.
     Pieces,
     /// The other two.
     Rest,
@@ -1011,12 +1031,18 @@ pub enum Step {
     MergeSpread { field: usize, count: Value, start: Value, sums: Option<[Value; 2]> },
     /// The same for the three fields of a [`Merge::Text`].
     RaiseText { field: usize, value: [Value; 3], largest: bool },
-    /// Appends a text to those of the group that was found, unless it's null, with the separator after it. The two fields of a [`Merge::Pieces`] start at this one.
-    AppendText { field: usize, text: [Value; 2], separator: ConstantText },
-    /// The same as a part of its own: makes a piece with a single text, or 0 if it's null. The other field of that part is 0.
-    OnlyPiece { out: Value, text: [Value; 2], separator: ConstantText },
-    /// Merges the two fields of a part into those of the group that was found.
-    MergePieces { field: usize, part: [Value; 2] },
+    /// Appends a text to those of the group that was found, unless it's null, with the separator after it. The three fields of a [`Merge::Pieces`] start at this one.
+    ///
+    /// For all three of these: if it's an `item`, that's how `array_agg` collects a text, see [`items`](crate::lists::item). Then a null is a part of that as well.
+    AppendText { field: usize, text: [Value; 2], separator: ConstantText, is_item: bool },
+    /// The second field of a group that only has this text: a part of the text if it's short, the address of a new piece otherwise, or 0 if it's null.
+    OnlyPiece { out: Value, text: [Value; 2], separator: ConstantText, is_item: bool },
+    /// The first field, or the last one. They are 0 if it's long, or null.
+    OnlyShort { out: Value, text: [Value; 2], is_last: bool, is_item: bool },
+    /// The first or the second number of the text that `array_agg` collects for a number of this type. It's never null.
+    Item { out: Value, value: Value, ty: ColumnType, is_second: bool },
+    /// Merges the three fields of a part into those of the group that was found.
+    MergePieces { field: usize, part: [Value; 3], separator: ConstantText },
     /// Without keys, there's only one group, in the first slot.
     OnlyGroup,
     /// Copies a text to where it can stay, if there's room.
@@ -1131,7 +1157,7 @@ impl Step {
             // Their totals are only put together at the end, in `Whole`.
             Step::Sum { .. } | Step::SumLow { .. } | Step::SumHigh { .. } | Step::Add { .. } | Step::Raise { .. } => false,
             Step::RaiseText { .. } | Step::OnlyGroup | Step::CopyText => false,
-            Step::AppendText { .. } | Step::OnlyPiece { .. } | Step::MergePieces { .. } => false,
+            Step::AppendText { .. } | Step::OnlyPiece { .. } | Step::OnlyShort { .. } | Step::Item { .. } | Step::MergePieces { .. } => false,
             Step::Buffer { .. } | Step::Push { .. } | Step::Output { .. } => false,
             Step::OfText { .. } | Step::Concat { .. } | Step::Valid(_) | Step::CompareTexts { .. } => false,
             Step::RowNumber(_) | Step::GroupNumber { .. } | Step::OfGroup { .. } => false,
@@ -1169,6 +1195,8 @@ impl Step {
             | Step::BufferedHash(out)
             | Step::Place(out)
             | Step::OnlyPiece { out, .. }
+            | Step::OnlyShort { out, .. }
+            | Step::Item { out, .. }
             | Step::RowNumber(out)
             | Step::GroupNumber { out, .. }
             | Step::OfGroup { out, .. }
@@ -1220,9 +1248,9 @@ impl Step {
             Step::Assume { value, .. } | Step::OfDate { value, .. } | Step::Not { value, .. } | Step::Raise { value, .. } => vec![*value],
             Step::FloatOrder { value, .. } | Step::FromFloatOrder { value, .. } => vec![*value],
             Step::Present { value, .. } | Step::OrZero { value, .. } => vec![*value],
-            Step::Low { value, .. } | Step::High { value, .. } | Step::Add { value, .. } => vec![*value],
+            Step::Low { value, .. } | Step::High { value, .. } | Step::Add { value, .. } | Step::Item { value, .. } => vec![*value],
             Step::RaiseText { value, .. } => value.to_vec(),
-            Step::AppendText { text, .. } | Step::OnlyPiece { text, .. } => text.to_vec(),
+            Step::AppendText { text, .. } | Step::OnlyPiece { text, .. } | Step::OnlyShort { text, .. } => text.to_vec(),
             Step::MergePieces { part, .. } => part.to_vec(),
             Step::Buffer { hash } => hash.iter().copied().collect(),
             Step::KeepPartition { hash } => vec![*hash],
@@ -1316,6 +1344,10 @@ impl fmt::Display for Check {
     }
 }
 
+fn as_item(is_item: bool) -> &'static str {
+    if is_item { "item " } else { "" }
+}
+
 impl fmt::Display for Step {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let list = |values: &[Value]| values.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(", ");
@@ -1396,9 +1428,11 @@ impl fmt::Display for Step {
             Step::RaiseText { field, value, largest } => {
                 write!(f, "group.{field} = {}(group.{field}, {}) as text", if *largest { "max" } else { "min" }, list(value))
             }
-            Step::AppendText { field, text, separator } => write!(f, "append {} and {separator:?} to pieces in group.{field}", text[0]),
-            Step::OnlyPiece { out, text, separator } => write!(f, "{out} = piece of {} and {separator:?}", text[0]),
-            Step::MergePieces { field, part } => write!(f, "append pieces {} to group.{field}", list(part)),
+            Step::AppendText { field, text, separator, is_item } => write!(f, "append {}{} and {separator:?} to pieces in group.{field}", as_item(*is_item), text[0]),
+            Step::OnlyPiece { out, text, separator, is_item } => write!(f, "{out} = piece of {}{} and {separator:?}", as_item(*is_item), text[0]),
+            Step::OnlyShort { out, text, is_last, is_item } => write!(f, "{out} = {} of {}{} if it's short", if *is_last { "place" } else { "start" }, as_item(*is_item), text[0]),
+            Step::Item { out, value, ty, is_second } => write!(f, "{out} = {} half of {ty:?} item {value}", if *is_second { "second" } else { "first" }),
+            Step::MergePieces { field, part, separator } => write!(f, "append pieces {} and {separator:?} to group.{field}", list(part)),
             Step::OnlyGroup => write!(f, "take the only group"),
             Step::CopyText => write!(f, "copy text"),
             Step::Push { hash, fields } => write!(f, "append {} to partition of {hash}", list(fields)),

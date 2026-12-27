@@ -1,6 +1,7 @@
 //! Simple versions of the kernels in Rust. They go from one value to the next, and everything they see has to be valid.
 
-use super::{super::unreadable, Form, Found, JsonFunction, Step, convert::{converted, whole}};
+use super::{super::{list::{Item, list_of}, unreadable}, Form, Found, JsonFunction, Step, convert::{converted, whole}};
+use crate::Type;
 
 /// Whether a text is a single value in JSON, with nothing but spaces around it.
 ///
@@ -20,12 +21,17 @@ pub fn find(text: &[u8], JsonFunction { path, form }: &JsonFunction) -> Found {
     let (is_null, is_string) = (value == b"null", value[0] == b'"');
     match *form {
         Form::Json => Found::Text(value.to_vec()),
-        Form::Text | Form::Cast(_) if is_null => Found::Nothing,
+        Form::Text | Form::Cast(_) | Form::IsArray if is_null => Found::Nothing,
         Form::Text if is_string => Found::Text(unescaped(&value[1..value.len() - 1])),
         Form::Text => Found::Text(value.to_vec()),
         Form::Whole => number(whole(value)),
         Form::Cast(ty) => converted(value, ty).map_or_else(|| Found::Wrong(unreadable(value, ty)), Found::Number),
         Form::Kind => Found::Text(kind(value).into()),
+        Form::IsArray => if value[0] == b'[' { Found::Number(1) } else { Found::Wrong(unreadable(value, Type::list(Type::Json))) },
+        Form::Values => (Parser { text: value, at: 0 }).values().map_or(Found::Nothing, |values| {
+            let values: Vec<Option<Item>> = values.into_iter().map(|value| Some(Item::Bytes(value))).collect();
+            Found::Text(list_of(Type::Json, &values))
+        }),
         Form::Length => number(if value[0] == b'[' { Parser { text: value, at: 0 }.count_values() } else { Some(0) }),
     }
 }
@@ -69,7 +75,7 @@ struct Parser<'a> {
     at: usize,
 }
 
-impl Parser<'_> {
+impl<'a> Parser<'a> {
     fn peek(&self) -> Option<u8> {
         self.text.get(self.at).copied()
     }
@@ -212,6 +218,25 @@ impl Parser<'_> {
             self.take_after_spaces(b',')?;
         }
         (self.peek()? != b']').then_some(())
+    }
+
+    /// The values of an array.
+    fn values(mut self) -> Option<Vec<&'a [u8]>> {
+        let mut values = vec![];
+        self.take_after_spaces(b'[')?;
+        if self.take_after_spaces(b']').is_some() {
+            return Some(values);
+        }
+        loop {
+            self.skip_spaces();
+            let start = self.at;
+            self.skip_value()?;
+            values.push(&self.text[start..self.at]);
+            if self.take_after_spaces(b']').is_some() {
+                return Some(values);
+            }
+            self.take(b',')?;
+        }
     }
 
     /// How many values an array has.

@@ -24,28 +24,18 @@ const STORED_ROW: usize = 150;
 /// The same for everything else that a part takes, such as generating its code, while most threads have nothing to do.
 const PART: usize = 4_000_000;
 
-/// Filtering a subquery is only worth it if it has at least this many times as many groups as there are rows that filter it. Otherwise, it would have most of its
-/// groups anyway, and looking up each row takes about as long as adding it to a group.
-pub const MORE_GROUPS: usize = 8;
+/// With fewer groups than this, adding a row to one takes hardly longer than looking up whether it's needed. Then only far fewer rows may filter a subquery: one in
+/// this many of its groups. With 10 million rows, it was worth it for up to 7% of 500 groups, 20% of 1,000, and 33% of 2,000 to 16,000.
+const HARDLY_ANY_GROUPS: usize = 2000;
+const FAR_FEWER: usize = 8;
 
 /// How much work a subquery is, going by what's known about its tables.
 pub struct Work {
     /// How many rows it reads, and about how many nanoseconds of a thread each of them takes.
     pub rows: usize,
     each: usize,
-    /// It can't have more groups than this. Without any, these are the rows.
-    pub groups: usize,
-}
-
-impl Work {
-    /// How many rows of a single table may be stored in vain, after filtering this many. It's more likely that few of them are left than for joins, and only some
-    /// columns are stored, so that's a bit more generous.
-    pub fn most_stored(&self, rows: usize) -> usize {
-        const BUDGET: usize = 10;
-        const FILTERED_ROW: usize = 4;
-        const STORED_ROW: usize = 50;
-        (self.rows.saturating_mul(self.each) / BUDGET).saturating_sub(rows.saturating_mul(FILTERED_ROW).saturating_add(PART)) / STORED_ROW
-    }
+    /// How many rows may filter it so that it's worth it. Otherwise, it would have most of its rows or groups anyway.
+    pub most_filtering: usize,
 }
 
 impl Planner<'_> {
@@ -81,7 +71,7 @@ impl Planner<'_> {
         let most = match self.options.filters {
             SubqueryFilters::Always => usize::MAX - 1,
             // As many as there's time for.
-            _ => filtered.iter().map(|work| work.groups / MORE_GROUPS).max().unwrap_or(0).min((others / BUDGET).saturating_sub(own.saturating_mul(OUTER_ROW).saturating_add(PART)) / STORED_ROW),
+            _ => filtered.iter().map(|work| work.most_filtering).max().unwrap_or(0).min((others / BUDGET).saturating_sub(own.saturating_mul(OUTER_ROW).saturating_add(PART)) / STORED_ROW),
         };
         if filtered.is_empty() || most == 0 {
             return false;
@@ -133,30 +123,59 @@ impl Planner<'_> {
         let narrowings = connections.narrowings(&self.are_subqueries(plan)).into_iter().filter_map(|narrowing| {
             let (&Origin::Stored(part), &Origin::Query(query)) = (tables[narrowing.table].0, tables[narrowing.subquery].0) else { return None };
             let (rows, work) = (tables[narrowing.table].1.most_rows, self.work_of(query));
-            let is_small = rows <= (work.groups / MORE_GROUPS).min(work.rows / FEW) || self.options.filters == SubqueryFilters::Always;
+            let is_small = rows <= work.most_filtering || self.options.filters == SubqueryFilters::Always;
             // Joins that run on their own do that because they don't fit together with the others, which may be just this one.
             let is_new = !self.states[query].is_separate && !self.states[query].narrowed_by.contains(&part);
             (is_small && is_new).then_some((query, part, narrowing.keys))
         });
         let narrowings: Vec<_> = narrowings.collect();
-        narrowings.into_iter().fold(false, |is_better, (query, part, keys)| self.narrow(query, part, &keys, false) | is_better)
+        narrowings.into_iter().fold(false, |is_better, (query, part, keys)| {
+            if keys.iter().all(|(outer, own)| self.is_made_from(query, own, part, outer)) {
+                // It only has rows that are needed there, so looking for matches would be in vain.
+                self.states[query].narrowed_by.push(part);
+                return is_better;
+            }
+            self.narrow(query, part, &keys, false) | is_better
+        })
     }
-    /// The times are rough: with 10 million rows of integers, it was 4 ns for 1,000 groups, 9 for 100,000 and 24 for 10 million. Putting texts together took 80
+
+    /// Whether something about the result of a query comes right from a stored result, where it's `outer`. That's the case for subqueries that only calculate what
+    /// the rows of the outer query need, such as with an inequality.
+    fn is_made_from(&self, number: usize, own: &Expr, part: usize, outer: &Expr) -> bool {
+        let Query { plan, outputs, .. } = &self.program.queries[number];
+        let own = own.map_columns(&|column| outputs.binary_search(&column).expect("it's needed"));
+        let Some(own) = plan.before_grouping(own) else { return false };
+        let columns = plan.columns_of_tables();
+        let Some(table) = columns.iter().position(|columns| own.column_numbers().iter().all(|column| columns.contains(column))) else { return false };
+        let own = own.map_columns(&|column| column - columns[table].start);
+        // The same value can come from several tables.
+        let keys = self.states[number].connections.iter().flat_map(|connections| &connections.keys).filter(|key| key.of.get(&table) == Some(&own));
+        let tables = plan.tables();
+        keys.flat_map(|key| &key.of).chain([(&table, &own)]).any(|(table, own)| match tables[*table].0 {
+            Origin::Stored(stored) => *stored == part && own == outer,
+            Origin::Query(inner) => self.is_made_from(*inner, own, part, outer),
+            _ => false,
+        })
+    }
+
+    /// About how much work a query is. The times are rough: with 10 million rows of integers, it was 4 ns for 1,000 groups, 9 for 100,000 and 24 for 10 million. Putting texts together took 80
     /// to 400 ns, depending on how long they are. The others are a guess.
     pub(super) fn work_of(&self, number: usize) -> Work {
         let plan = &self.program.queries[number].plan;
         let rows = self.rows_read(plan);
-        let mut work = Work { rows, each: 4, groups: rows };
+        let mut work = Work { rows, each: 4, most_filtering: rows / FEW };
         let operators = plan.operators();
-        if let Some(Plan::Aggregate { keys, aggregates, .. }) = operators.first() {
+        // There can be a filter between the tables and the groups.
+        if let Some(Plan::Aggregate { input, keys, aggregates, .. }) = operators.iter().find(|operator| matches!(operator, Plan::Aggregate { .. })) {
             let known = self.known_values(plan);
             let values = |key: &Expr| {
-                let Bounds { min, max, .. } = key.bounds(&|number| known[number]);
+                let Bounds { min, max, .. } = input.before_grouping(key.clone()).map_or(key.ty.limits(), |key| key.bounds(&|number| known[number]));
                 if key.ty.is_text() { usize::MAX } else { usize::try_from(max as i128 - min as i128 + 2).unwrap_or(usize::MAX) }
             };
-            work.groups = keys.iter().map(values).fold(1, usize::saturating_mul).min(rows);
+            let groups = keys.iter().map(values).fold(1, usize::saturating_mul).min(rows);
+            work.most_filtering = groups / if groups < HARDLY_ANY_GROUPS { FAR_FEWER } else { FEW };
             let has_texts = |aggregate: &Aggregate| aggregate.needs_all_values() || aggregate.value().is_some_and(|value| value.ty.is_text() && !aggregate.is_count());
-            work.each = match work.groups {
+            work.each = match groups {
                 _ if aggregates.iter().any(|aggregate| matches!(aggregate, Aggregate::Concat(_))) => 100,
                 1_000_000.. => 24,
                 _ if aggregates.iter().any(has_texts) => 20,

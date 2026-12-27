@@ -9,7 +9,7 @@
 //! That's only worth it if few rows of the table are left. To find out, they are collected before anything else runs, but only up to the number
 //! where it's not worth it anymore. The same goes for `INTERSECT` and `EXCEPT`, where one side can filter the other one.
 
-use super::{Optimization, Planner, SubqueryFilters, joins::Connections, outer_first::MORE_GROUPS};
+use super::{Optimization, Planner, SubqueryFilters, joins::Connections};
 use crate::{Compared, Comparison, Expr, Facts, JoinInput, JoinKind, JoinTree, Origin, Plan, Query, Side, Type, plan::Numbering};
 
 /// A table filters a subquery if at most one in this many of its rows are left. If more of the keys are needed, reading them again
@@ -105,13 +105,13 @@ impl Planner<'_> {
             let ((origin @ Origin::Table(_), facts), (Origin::Query(query), _)) = (tables[table], tables[subquery]) else { continue };
             let (rows, conditions, work) = (facts.estimated_rows.0, &connections.tables[table].filter, self.work_of(*query));
             let is_adaptive = self.options.filters == SubqueryFilters::Adaptive;
-            let is_worth_it = !conditions.is_empty() && rows <= work.rows && work.most_stored(rows) > 0;
+            let is_worth_it = !conditions.is_empty() && rows <= work.rows;
             if is_adaptive && !is_worth_it {
                 continue;
             }
             let range = plan.columns_of_tables().swap_remove(table);
             let columns: Vec<usize> = plan.needed_columns().range(range.clone()).map(|column| column - range.start).collect();
-            let most = is_adaptive.then_some((rows / FEW).min(work.groups / MORE_GROUPS).min(work.most_stored(rows)) + 1);
+            let most = is_adaptive.then_some((rows / FEW).min(work.most_filtering) + 1);
             let some_rows = Plan::some_rows(origin.clone(), facts.clone(), conditions, &columns, most);
             if !self.is_large(&some_rows) {
                 let types = facts.columns.iter().map(|column| column.ty).collect();

@@ -74,6 +74,24 @@ fn few_outer_rows_filter_a_subquery() {
     assert_eq!(rows(SubqueryFilters::Adaptive), rows(SubqueryFilters::Never));
 }
 
+/// A filtered table is tried first, also if the subquery isn't large either.
+#[test]
+fn few_rows_of_a_table_filter_a_small_subquery() {
+    let sql = |share: usize| format!("SELECT count(*), sum(few.x) FROM few WHERE few.x < {share} AND few.x < (SELECT 1000 + sum(more.x) FROM more WHERE more.k = few.k)");
+    let (some, _) = parts(&engine(|_| {}), &sql(200));
+    assert!(some.iter().any(|part| part.contains("more semi")), "{some:#?}");
+    let (all, others) = parts(&engine(|_| {}), &sql(2000));
+    assert!(others.contains("too many rows") && all.iter().all(|part| !part.contains("semi")), "{all:#?} {others}");
+}
+
+/// If a subquery only calculates what some outer rows need, these don't have to filter it once more.
+#[test]
+fn subqueries_made_from_outer_rows_are_not_filtered_again() {
+    let sql = "SELECT count(*), sum(t.x) FROM more, LATERAL (SELECT many.x FROM many WHERE many.k = more.k AND many.x < more.x ORDER BY many.x DESC LIMIT 1) AS t WHERE more.x < 200";
+    let (parts, others) = parts(&engine(|_| {}), sql);
+    assert!(parts.iter().any(|part| part.contains("⋈ many")) && parts.iter().all(|part| !part.contains("semi")), "{parts:#?} {others}");
+}
+
 /// A subquery waits for another one that can filter it, even if that one reads more.
 #[test]
 fn subqueries_that_filter_others_come_first() {

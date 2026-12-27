@@ -5,6 +5,7 @@ use crate::{
     Error, Result,
     joins::{Lookup, LookupBuffers},
     kernels::{compile, decode},
+    limit::QueryMemory,
     order::{Order, Shared},
     sink::{BATCH, BatchKernel, NO_STATE},
 };
@@ -53,25 +54,26 @@ pub fn stored_columns(columns: &[PipelineColumn]) -> Vec<(usize, Vec<usize>)> {
     stored
 }
 
-/// The functions of text that a query needs. Each one is only generated once.
+/// The functions of text that a query needs. Each one is only generated once. New strings count towards the memory of the query.
 pub struct TextKernels<'a> {
     pub columns: &'a [PipelineColumn],
+    pub memory: &'a QueryMemory,
     kernels: Vec<OnceLock<Kernel>>,
     /// For strings that those can't do.
     others: Vec<OnceLock<Kernel>>,
 }
 
 impl<'a> TextKernels<'a> {
-    pub fn new(columns: &'a [PipelineColumn]) -> Self {
+    pub fn new(columns: &'a [PipelineColumn], memory: &'a QueryMemory) -> Self {
         let kernels = || columns.iter().map(|_| OnceLock::new()).collect();
-        TextKernels { columns, kernels: kernels(), others: kernels() }
+        TextKernels { columns, memory, kernels: kernels(), others: kernels() }
     }
 
     /// The function that takes the place of a column, if there is one.
     pub fn get(&'a self, column: usize) -> Option<TextKernel<'a>> {
         let function = self.columns[column].function.as_ref()?;
         let kernel = unsafe { self.kernels[column].get_or_init(|| compile(|| function.generate())).function() };
-        Some(TextKernel { function, kernel, other: &self.others[column] })
+        Some(TextKernel { function, kernel, other: &self.others[column], memory: self.memory })
     }
 
     /// Calculates a function of these strings, or of what another function makes of them. If the column has none, that's the strings
@@ -96,6 +98,7 @@ pub struct TextKernel<'a> {
     function: &'a TextFunction,
     kernel: TextFn,
     other: &'a OnceLock<Kernel>,
+    memory: &'a QueryMemory,
 }
 
 /// Memory for functions that need some, see [`TextWork`]. New strings stay there until it's used again.
@@ -107,10 +110,11 @@ pub struct WorkBuffers {
 }
 
 impl WorkBuffers {
-    pub fn reserve(&mut self, size: WorkSize) -> TextWork {
+    pub fn reserve(&mut self, size: WorkSize, memory: &QueryMemory) -> TextWork {
         let WorkBuffers { strings, stack, bitmap } = self;
         // Nothing is ever in there, so this doesn't copy or write anything.
         for (buffer, size) in [(&mut *strings, size.strings), (stack, size.stack), (bitmap, size.bitmap)] {
+            memory.keep(size.saturating_sub(buffer.capacity()));
             buffer.reserve(size);
         }
         TextWork { strings: strings.as_mut_ptr(), stack: stack.as_mut_ptr(), bitmap: bitmap.as_mut_ptr() }
@@ -157,7 +161,7 @@ impl TextKernel<'_> {
     pub unsafe fn run(self, texts: *const Text, count: usize, results: *mut u8, buffers: &mut WorkBuffers) {
         let texts = unsafe { from_raw_parts(texts, count) };
         let size = if self.function.needs_work() { self.function.work_size(texts.iter().map(Text::len)) } else { WorkSize::default() };
-        let mut work = buffers.reserve(size);
+        let mut work = buffers.reserve(size, self.memory);
         let generate = || self.function.generate_other().expect("otherwise, the first one does all of them");
         let other = || unsafe { self.other.get_or_init(|| compile(generate)).function() };
         unsafe { run_text(self.function, self.kernel, other, texts, results, &mut work) };
@@ -268,19 +272,19 @@ impl TextComparison {
 
 impl<'a> Filters<'a> {
     /// `pipelines` are all that go through the table afterwards.
-    pub fn new(scan: &'a Scan, pipelines: impl IntoIterator<Item = &'a OverTable>, filtering: Filtering) -> Self {
+    pub fn new(scan: &'a Scan, pipelines: impl IntoIterator<Item = &'a OverTable>, filtering: Filtering, memory: &'a QueryMemory) -> Self {
         let needed = pipelines.into_iter().flat_map(|pipeline| pipeline.left.reads());
         // Text is so expensive to read that everything else hardly matters.
         let has_text = scan.columns.iter().any(|column| column.function.is_some() || column.ty == ColumnType::Text);
         // These columns are made before a pipeline runs, so only a filter that has run before can keep them from failing.
         let can_fail = scan.columns.iter().filter_map(|column| column.made.as_ref()).any(|made| made.pipeline.can_fail());
         let filtering = if can_fail && filtering == Filtering::Together || has_text && filtering == Filtering::Adaptive { Filtering::First } else { filtering };
-        Filters::with_lookups(scan, vec![], &[], needed, filtering)
+        Filters::with_lookups(scan, vec![], &[], needed, filtering, memory)
     }
 
     /// `needed_after` are the columns that something needs after all filters, and the matches of lookups, which are numbered
     /// after them. With lookups, filtering always comes first.
-    pub fn with_lookups(scan: &'a Scan, lookups: Vec<Lookup<'a>>, joined: &'a [Joined], needed_after: impl IntoIterator<Item = usize>, filtering: Filtering) -> Self {
+    pub fn with_lookups(scan: &'a Scan, lookups: Vec<Lookup<'a>>, joined: &'a [Joined], needed_after: impl IntoIterator<Item = usize>, filtering: Filtering, memory: &'a QueryMemory) -> Self {
         let all_sources = |column: usize| {
             let (mut all, mut next) = (vec![], vec![column]);
             while let Some(column) = next.pop() {
@@ -327,7 +331,7 @@ impl<'a> Filters<'a> {
             order,
             comparisons: comparisons.map(|comparison| comparison.map(TextComparison::new)).collect(),
             made: scan.columns.iter().map(|column| column.made.as_ref().map(|made| MadeKernel { made, kernel: BatchKernel::new(&made.pipeline), function: OnceLock::new() })).collect(),
-            functions: TextKernels::new(&scan.columns),
+            functions: TextKernels::new(&scan.columns, memory),
             sources,
             joined,
             filtering,
@@ -539,8 +543,8 @@ pub struct OfTable<'a, K> {
 
 impl<'a, K> OfTable<'a, K> {
     /// `pipelines` are all that the kernels are for.
-    pub fn new(scan: &'a Scan, kernels: K, pipelines: impl IntoIterator<Item = &'a OverTable>, filtering: Filtering) -> Self {
-        OfTable { kernels, filters: Filters::new(scan, pipelines, filtering), columns: &scan.columns }
+    pub fn new(scan: &'a Scan, kernels: K, pipelines: impl IntoIterator<Item = &'a OverTable>, filtering: Filtering, memory: &'a QueryMemory) -> Self {
+        OfTable { kernels, filters: Filters::new(scan, pipelines, filtering, memory), columns: &scan.columns }
     }
 
     pub fn batch(&'a self) -> Batch<'a> {
@@ -814,8 +818,7 @@ impl<'a> Batch<'a> {
                     (0..count).filter(|row| is_valid(*row)).map(|row| unsafe { &*values.cast::<Text>().add(row) }.len()).sum::<usize>()
                 };
                 let bytes = bytes * count + texts.iter().map(len).sum::<usize>() + CONCAT_SLACK;
-                // Nothing is ever in there, so this doesn't copy or write anything.
-                work.strings.reserve(bytes);
+                work.reserve(WorkSize { strings: bytes, ..WorkSize::default() }, self.filters.functions.memory);
                 (&mut *values, 2)
             }
             MadeOf::Function(function) => {
@@ -837,7 +840,7 @@ impl<'a> Batch<'a> {
             run(count)?;
         }
         if let MadeOf::Function(of_row) = &made.how {
-            let mut work = work.reserve(WorkSize { strings: of_row.work_size(&arguments[..count * width]), ..WorkSize::default() });
+            let mut work = work.reserve(WorkSize { strings: of_row.work_size(&arguments[..count * width]), ..WorkSize::default() }, self.filters.functions.memory);
             let kernel = unsafe { function.get_or_init(|| compile(|| of_row.generate())).function::<RowFn>() };
             unsafe { kernel(arguments.as_ptr(), count, values.as_mut_ptr().cast(), &mut work) };
         }

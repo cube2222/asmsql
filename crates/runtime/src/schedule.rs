@@ -7,7 +7,7 @@
 //! IO tasks only start a read once there's room for it in the memory budget. Workers never wait for
 //! anything but the queue.
 
-use crate::{Error, Result, bound::{Bound, SharedBound, Start}, record::Record, storage::{Bytes, Storage}};
+use crate::{Error, Result, bound::{Bound, SharedBound, Start}, broken::catch, record::Record, storage::{Bytes, Storage}};
 use crossbeam_channel::{Receiver, Sender};
 use std::{
     ops::Range,
@@ -337,13 +337,13 @@ pub fn run_workers<M: Send, S: Send>(
     process: impl Fn(&mut S, M) -> Result<()> + Sync,
 ) -> Result<Vec<S>> {
     let work = || {
-        let mut state = start().inspect_err(|_| stop.cancel.cancel())?;
+        let mut state = catch(&start).inspect_err(|_| stop.cancel.cancel())?;
         // The queue ends when the last sender is dropped, which also happens after stopping.
         for morsel in &ready {
             if stop.is_stopped() {
                 break;
             }
-            morsel.and_then(|morsel| process(&mut state, morsel)).inspect_err(|_| stop.cancel.cancel())?;
+            morsel.and_then(|morsel| catch(|| process(&mut state, morsel))).inspect_err(|_| stop.cancel.cancel())?;
         }
         Ok(state)
     };

@@ -357,7 +357,7 @@ impl<'a> Run<'a> {
         };
         let lookups = scan.lookups.iter().map(lookup).collect::<Result<_>>()?;
         let filtering = if self.engine.options.filtering == Filtering::AnyOrder { Filtering::AnyOrder } else { Filtering::First };
-        Ok(Filters::with_lookups(scan, lookups, &across.columns, needed_after, filtering))
+        Ok(Filters::with_lookups(scan, lookups, &across.columns, needed_after, filtering, self.memory))
     }
 
     /// Reads the table of a stage, from where it's stored if it's read again.
@@ -367,7 +367,7 @@ impl<'a> Run<'a> {
             return Ok(vec![start()?]);
         }
         if !stage.again {
-            return self.engine.scan(&self.tables[stage.table], scan, Part::All, stop, start);
+            return self.engine.scan(&self.tables[stage.table], scan, Part::All, stop, self.memory, start);
         }
         let table = find(&self.stored, stage.table);
         let mut columns = vec![StoredValues::NONE; self.joins.tables[stage.table].facts.columns.len()];
@@ -380,7 +380,7 @@ impl<'a> Run<'a> {
         memory::morsels(table.rows).for_each(|morsel| sender.send(Ok(morsel)).expect("the queue is open"));
         let threads = self.engine.options.threads.min(sender.len().max(1));
         drop(sender);
-        let kernels = &TextKernels::new(&scan.columns);
+        let kernels = &TextKernels::new(&scan.columns, self.memory);
         schedule::run_workers(threads, ready, stop, start, |sink, morsel| memory::run(&columns, morsel, kernels, sink, stop))
     }
 }
@@ -401,18 +401,18 @@ impl LastTable<'_> {
         if self.is_impossible(&self.last.scan) {
             return Ok(vec![start()?]);
         }
-        let functions = TextKernels::new(&self.last.pipelines.scan.columns);
+        let functions = TextKernels::new(&self.last.pipelines.scan.columns, run.memory);
         let copies = Copies::new(self.last, &functions, &run.stored, run.memory)?;
         let across = JoinedColumns::new(&self.last.scan.joined, &run.stored, run.memory)?;
         let filters = run.filters(&self.last.scan, &across, copies.reads())?;
         let ways = [&early.ways.aggregate, &early.ways.partition_rows];
         let early_across = JoinedColumns::new(&early.scan.joined, &run.stored, run.memory)?;
         let early_filters = match &early.scan.lookups[..] {
-            [] => Filters::new(&early.scan, ways, run.engine.options.filtering),
+            [] => Filters::new(&early.scan, ways, run.engine.options.filtering, run.memory),
             _ => run.filters(&early.scan, &early_across, ways.iter().flat_map(|way| way.left.reads()).collect())?,
         };
         // What the groups go through after that.
-        let after_functions = TextKernels::new(&early.last.pipelines.scan.columns);
+        let after_functions = TextKernels::new(&early.last.pipelines.scan.columns, run.memory);
         let (after_copies, after_across, after_filters) = (Lazy::default(), Lazy::default(), Lazy::default());
         let new_after = || {
             let copies: &Copies = after_copies.get(|| Copies::new(&early.last, &after_functions, &run.stored, run.memory))?;
@@ -424,7 +424,7 @@ impl LastTable<'_> {
             let usual = copies::Worker::new(&copies, Batch::new(&filters, &self.last.scan.columns), stop, Some(start()?));
             ways::Worker::new(shared, &early_filters, usual, &new_after)
         };
-        let mut workers = run.engine.scan(&run.tables[self.stage.table], &early.scan, Part::All, stop, new_worker)?;
+        let mut workers = run.engine.scan(&run.tables[self.stage.table], &early.scan, Part::All, stop, run.memory, new_worker)?;
         workers.iter_mut().try_for_each(|worker| worker.finish())?;
         if !workers.iter().any(|worker| worker.has_groups()) {
             return Ok(workers.into_iter().map(ways::Worker::into_rest).collect());
@@ -452,7 +452,7 @@ impl Input for LastTable<'_> {
             return self.read_both_ways(early, shared, stop, start);
         }
         let (run, LastStage { scan, pipelines, rest_of, running, .. }) = (self.run, self.last);
-        let functions = TextKernels::new(&pipelines.scan.columns);
+        let functions = TextKernels::new(&pipelines.scan.columns, run.memory);
         let copies = Copies::new(self.last, &functions, &run.stored, run.memory)?;
         let across = JoinedColumns::new(&scan.joined, &run.stored, run.memory)?;
         let filters = run.filters(scan, &across, copies.reads())?;

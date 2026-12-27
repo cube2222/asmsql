@@ -350,7 +350,7 @@ fn outside_of_bounds(min: i64, max: i64) -> Place {
         "g + 1", "g - 100000", "g + INTERVAL 1 MONTH", "date_trunc('month', g)", "date_trunc('year', h)", "CAST(h AS DATE)", "CAST(g AS TIMESTAMP)", "epoch_ms(b)", "make_timestamp(b)", "h - INTERVAL 5 DAY",
         "year(g) || '-' || month(g) || '-' || day(g)", "hour(h) || ':' || minute(h) || ':' || second(h)", "greatest(a, b)", "CASE WHEN a > 6 THEN b ELSE a END", "coalesce(a, 1)", "CAST(CAST(b AS VARCHAR) AS BIGINT)",
         "lpad(CAST(b AS VARCHAR), 40, 'xy')", "rpad(CAST(d AS VARCHAR), 3)", "repeat(CAST(b AS VARCHAR), 5)", "replace(CAST(b AS VARCHAR), '9', 'nine')", "reverse(CAST(h AS VARCHAR))", "upper(CAST(h AS VARCHAR))",
-        "left(i, a)", "right(i, a)", "substring(i, a)", "substring(i, a, 5)", "substring(i, b, 5)", "substring(i, 2, a)", "split_part(i, ' ', a)", "upper(left(i, b))", "repeat('', a)", "repeat(i, a % 5)", "lpad(i, a % 50, 'x')",
+        "left(i, a)", "right(i, a)", "substring(i, a)", "substring(i, a, 5)", "substring(i, b, 5)", "substring(i, 2, a)", "split_part(i, ' ', a)", "upper(left(i, b))", "repeat('', a)", "repeat(i, a % 5)", "repeat('ab', a)", "lpad(i, a % 50, 'x')", "lpad('', a, 'x')",
     ];
     let mut queries: Vec<String> = texts.iter().map(|text| format!("SELECT CAST({text} AS VARCHAR) FROM t")).collect();
     let others = [

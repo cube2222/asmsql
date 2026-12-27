@@ -5,6 +5,7 @@ use crate::{
     Engine, Part, Result, Table,
     batch::{Batch, Columns, Filtering, Filters, Results, TextKernels},
     joins::KeyKernel,
+    limit::QueryMemory,
     schedule::Stop,
     sink::{BATCH, NO_STATE, Sink},
 };
@@ -50,20 +51,20 @@ impl UnionTable {
 }
 
 impl Engine {
-    pub(crate) fn scan_union<S: Sink + Send>(&self, union: &UnionTable, scan: &Scan, part: Part, stop: &Stop, start: impl Fn() -> Result<S> + Sync) -> Result<Vec<S>> {
+    pub(crate) fn scan_union<S: Sink + Send>(&self, union: &UnionTable, scan: &Scan, part: Part, stop: &Stop, memory: &QueryMemory, start: impl Fn() -> Result<S> + Sync) -> Result<Vec<S>> {
         let sinks = Mutex::new(vec![]);
         for (table, side) in union.scans(scan) {
             if stop.has_enough() {
                 break;
             }
             stop.start_table();
-            let shared = Shared::new(&side, scan);
+            let shared = Shared::new(&side, scan, memory);
             // The threads keep what they have so far when the next table starts.
             let next = || {
                 let before = sinks.lock().unwrap().pop();
                 Ok(SideSink::new(&shared, before.map_or_else(&start, Ok)?))
             };
-            let used = self.scan_one(table, &side.scan, part, stop, next)?;
+            let used = self.scan_one(table, &side.scan, part, stop, memory, next)?;
             sinks.lock().unwrap().extend(used.into_iter().map(|sink| sink.inner));
         }
         let sinks = sinks.into_inner().unwrap();
@@ -89,7 +90,7 @@ enum Column<'a> {
 }
 
 impl<'a> Shared<'a> {
-    fn new(side: &'a SideScan, scan: &'a Scan) -> Self {
+    fn new(side: &'a SideScan, scan: &'a Scan, memory: &'a QueryMemory) -> Self {
         let columns: Vec<Option<Column>> = side.columns.iter().map(|column| column.as_ref().map(|column| match column {
             SideColumn::Scanned(position) => Column::Scanned(*position),
             SideColumn::Calculated(value, ty) => Column::Calculated(KeyKernel::new(value), *ty),
@@ -100,7 +101,7 @@ impl<'a> Shared<'a> {
         }).copied().collect();
         let is_scanned = |column: &Column| matches!(column, Column::Scanned(position) if !side.scan.columns[*position].is_calculated(&side.scan.columns));
         let is_plain = side.scan.filters.is_empty() && columns.iter().flatten().all(is_scanned);
-        Shared { filters: Filters::with_lookups(&side.scan, vec![], &[], needed, Filtering::First), columns, side, functions: TextKernels::new(&scan.columns), is_plain }
+        Shared { filters: Filters::with_lookups(&side.scan, vec![], &[], needed, Filtering::First, memory), columns, side, functions: TextKernels::new(&scan.columns, memory), is_plain }
     }
 }
 

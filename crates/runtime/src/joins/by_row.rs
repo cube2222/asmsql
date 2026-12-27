@@ -53,14 +53,14 @@ struct Groups<'a> {
 impl Input for Groups<'_> {
     fn read<S: Sink + Send>(&self, stop: &Stop, start: impl Fn() -> Result<S> + Sync) -> Result<Vec<S>> {
         let Fetching { scan, pipelines, sources, rows } = self.fetching;
-        let functions = TextKernels::new(&pipelines.scan.columns);
+        let functions = TextKernels::new(&pipelines.scan.columns, self.memory);
         let tables: Vec<usize> = rows.iter().map(|(table, _)| *table).collect();
         let sources = &Sources::new(sources, &functions, scan.columns.len(), &tables, self.stored, self.memory)?;
         let start = || {
             let picked = (0..sources.len()).map(|_| Picked::default()).collect();
             Ok(Worker { rows, sources, combinations: Combinations { rows: vec![vec![]; rows.len()], ..Default::default() }, picked, positions: vec![], inner: start()? })
         };
-        let workers = self.engine.scan(self.table, scan, Part::All, stop, start)?;
+        let workers = self.engine.scan(self.table, scan, Part::All, stop, self.memory, start)?;
         Ok(workers.into_iter().map(|worker| worker.inner).collect())
     }
 }

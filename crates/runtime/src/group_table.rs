@@ -24,9 +24,9 @@ pub struct Reader<'a> {
 
 impl<'a> Reader<'a> {
     /// `pipelines` are all that go through the table.
-    pub fn new<T>(table: &'a GroupTable<T>, pipelines: impl IntoIterator<Item = &'a OverTable>) -> Self {
+    pub fn new<T>(table: &'a GroupTable<T>, pipelines: impl IntoIterator<Item = &'a OverTable>, memory: &'a QueryMemory) -> Self {
         let GroupTable { scan, columns, width, .. } = table;
-        Reader { places: columns, width: *width, functions: TextKernels::new(&scan.columns), filters: Filters::new(scan, pipelines, Filtering::First) }
+        Reader { places: columns, width: *width, functions: TextKernels::new(&scan.columns, memory), filters: Filters::new(scan, pipelines, Filtering::First, memory) }
     }
 
     pub fn batch(&'a self) -> Batch<'a> {
@@ -144,8 +144,8 @@ impl<'a> Ending<'a> {
     pub fn new(table: &'a GroupTable<OverTable>, output: &'a Output, memory: &'a QueryMemory, stop: &'a Stop) -> Self {
         // The strings that are made for a batch don't stay for longer.
         let results = rows::Results::of_groups(output, memory, stop, false);
-        let tables = [OfTable::new(&table.scan, TableKernel::new(&table.then), [&table.then], Filtering::First)];
-        Ending { reader: Reader::new(table, [&table.then]), tables, results }
+        let tables = [OfTable::new(&table.scan, TableKernel::new(&table.then), [&table.then], Filtering::First, memory)];
+        Ending { reader: Reader::new(table, [&table.then], memory), tables, results }
     }
 
     pub fn finish(&self, workers: Vec<Worker>, options: &Options, cancel: &Cancel) -> Result<result::Rows> {

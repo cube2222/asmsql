@@ -41,7 +41,7 @@ impl<'a> EarlyGroups<'a> {
             groups,
             ways: stage.ways.each(TableKernel::new),
             rows: GroupKernel::new(&stage.rows),
-            reader: group_table::Reader::new(&stage.table, []),
+            reader: group_table::Reader::new(&stage.table, [], memory),
             stage,
         }
     }

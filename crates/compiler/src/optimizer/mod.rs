@@ -252,6 +252,8 @@ impl<'a> Planner<'a> {
                 None => self.find(self.program.root, For::Result, Then::Return(self.program.queries[self.program.root].names.clone()), None),
             };
             let Some((part, running)) = found else { return Ok(None) };
+            #[cfg(debug_assertions)]
+            part.plan.check().unwrap_or_else(|reason| panic!("part {} has a plan that nothing expects: {reason:.300}, in {}", part.number, self.describe(&part.plan)));
             self.note(|planner| planner.describe_part(part.number, &part.plan, &running.of, &part.then));
             self.running.insert(part.number, running);
             self.parts += 1;
@@ -406,11 +408,12 @@ impl Planner<'_> {
         self.check();
     }
 
-    /// Every query has to return what the others read. Otherwise, they'd read memory that isn't there.
+    /// Every query has to return what the others read. Otherwise, they'd read memory that isn't there. And its plan needs the form that all rules expect.
     #[cfg(debug_assertions)]
     fn check(&self) {
         for number in self.order() {
             let plan = &self.program.queries[number].plan;
+            plan.check().unwrap_or_else(|reason| panic!("query {number} has a plan that nothing expects: {reason:.300}, in {}", self.describe(plan)));
             for needs::NeedsOfTable { origin, columns, .. } in plan.needs_of_tables(vec![vec![]; plan.tables().len()]) {
                 let there = match origin {
                     Origin::Query(query) => &self.program.queries[*query].outputs,

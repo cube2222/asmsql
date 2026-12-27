@@ -270,7 +270,10 @@ fn condition(of: &str, random: &mut Random, depth: usize) -> String {
         return format!("({} {word} {})", condition(of, random, depth - 1), condition(of, random, depth - 1));
     }
     let number = random.below(9);
-    match random.below(10) {
+    match random.below(12) {
+        // It can fail, as far as anybody knows, so it has to wait for others.
+        10 => format!("{of}k * {of}m {} {number}", random.pick(&["=", "<>", "<"])),
+        11 => format!("{of}n * {of}k <> {number}"),
         0 | 1 => format!("{of}k = {number}"),
         2 => format!("{of}k BETWEEN {} AND {number}", number / 2),
         3 => format!("{of}m {} {}", random.pick(&["<", ">=", "<>", "="]), number / 2),
@@ -290,7 +293,7 @@ fn result(before: usize, random: &mut Random, tables: &[&str]) -> String {
     let [t, u] = [random.pick(tables), random.pick(tables)].map(|table| table.to_string());
     let kind = random.pick(&["a", "b", "c"]).to_string();
     let number = random.below(5);
-    match random.below(if before > 0 { 13 } else { 10 }) {
+    match random.below(if before > 0 { 14 } else { 10 }) {
         0 | 1 => format!("SELECT k, m, {} AS n, max(s) AS s, '{kind}' AS kind FROM {t} GROUP BY k, m", random.pick(&["sum(x)", "count(*)", "min(y)", "count(DISTINCT x)"])),
         2 => format!("SELECT k, max(m) AS m, sum(x) AS n, s, '{kind}' AS kind FROM {t} GROUP BY k, s HAVING k > {number} OR count(*) > 2"),
         3 => format!("SELECT k, m, row_number() OVER (PARTITION BY k ORDER BY id) AS n, s, '{kind}' AS kind FROM {t}"),
@@ -301,11 +304,12 @@ fn result(before: usize, random: &mut Random, tables: &[&str]) -> String {
         }
         7 => format!("SELECT k, m, x AS n, s, 'a' AS kind FROM {t} UNION ALL SELECT m, k, count(*), max(s), 'b' FROM {u} GROUP BY k, m UNION ALL SELECT k, k, x, s, 'c' FROM {u} WHERE x > {number}"),
         8 => format!("SELECT DISTINCT k, m, m + 1 AS n, s, '{kind}' AS kind FROM {t}"),
-        9 => format!("SELECT k, m, x AS n, s, '{kind}' AS kind FROM {t} ORDER BY id LIMIT {}", 10 * number),
+        9 => format!("SELECT k, m, x AS n, s, '{kind}' AS kind FROM {t} ORDER BY id LIMIT {}", random.pick(&[0, 1, 1, 10, 30])),
         rest => {
             let other = format!("t{}", random.below(before));
             match rest {
                 10 => format!("SELECT k, m, n + 1 AS n, s, kind FROM {other} WHERE {}", filter("", random)),
+                13 => format!("SELECT DISTINCT k, m, n, s, kind FROM {other} WHERE {}", filter("", random)),
                 11 => format!("SELECT k, max(m) AS m, count(n) AS n, min(s) AS s, kind FROM {other} GROUP BY k, kind"),
                 _ => format!("SELECT k, m, n, s, kind FROM {other} {} SELECT k, m, x, s, '{kind}' FROM {t}", random.pick(&["UNION", "EXCEPT", "INTERSECT", "UNION ALL"])),
             }

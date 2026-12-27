@@ -4,6 +4,8 @@ mod aggregates;
 mod change;
 mod expr;
 mod facts;
+#[cfg(debug_assertions)]
+mod form;
 mod joins;
 mod nulls;
 mod numbers;
@@ -109,10 +111,11 @@ impl Plan {
         }
     }
 
-    /// The same with a filter.
+    /// The same with a filter. There's never one right after another one or after a join, because rules only look at a single one after the tables.
     pub fn filtered(self, predicate: Option<Expr>) -> Plan {
         match (self, predicate) {
             (Plan::Join { inputs, tree }, Some(predicate)) => Plan::Join { inputs, tree: tree.filtered(predicate) },
+            (Plan::Filter { input, predicate: first }, Some(predicate)) => Plan::Filter { input, predicate: first.and(predicate) },
             (input, Some(predicate)) => Plan::Filter { input: Box::new(input), predicate },
             (input, None) => input,
         }

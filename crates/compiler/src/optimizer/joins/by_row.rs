@@ -14,7 +14,7 @@
 //! match, that's the row that stands for this, which has null everywhere.
 
 use super::{ColumnOf, Finished, Joins, Stage, find, split::plan_over};
-use crate::{Aggregate, Column, Expr, ExprKind, Facts, Plan, Type};
+use crate::{Aggregate, Column, Expr, ExprKind, Facts, Origin, Plan, Type};
 use std::collections::BTreeSet;
 
 /// A query that is grouped like this, in two parts.
@@ -130,7 +130,9 @@ impl Joins {
         let groups = Plan::Aggregate { input: Box::new(self.rest.source().clone()), keys: new_keys.clone(), sets: vec![], aggregates: aggregates.clone() };
         let groups = groups.then(&above[..first], &new);
         let columns = types.iter().enumerate().map(|(number, ty)| Expr::column(number, *ty)).collect();
-        let then = self.rest.source().clone().then(&above[first..], &new);
+        // They get their table later, see `then_over`.
+        let groups_as_table = Plan::Scan { origin: Origin::Joined, facts: Facts::unknown(types.iter().copied().chain(fetched.iter().map(|column| column.ty))) };
+        let then = groups_as_table.then(&above[first..], &new);
         let fetched = fetched.iter().map(|column| owner(column.column_number()).expect("it's from a table")).collect();
         ByRow { tables, groups: Plan::Project { input: Box::new(groups), columns }, then, fetched }
     }

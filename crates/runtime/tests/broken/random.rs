@@ -1,0 +1,117 @@
+//! Random files with everything that the format allows, in which some numbers or bytes are replaced.
+
+use crate::{
+    changes::{Change, Changes, Number, To},
+    common::{Random, TestColumn},
+    parquet_writer::{Contents, write_changed},
+    random_columns::random_column,
+};
+use runtime::{Filtering, Type};
+
+pub struct File {
+    /// What's broken.
+    pub name: String,
+    pub bytes: Vec<u8>,
+    pub queries: Vec<String>,
+    pub filtering: Filtering,
+}
+
+pub fn file(seed: u64) -> File {
+    let mut random = Random(seed);
+    let most = *random.pick(&[10, 300, 3000, 3000, 10_000]);
+    let rows = random.below(most + 1);
+    let mut columns = vec![TestColumn::new("id", Type::Int64, (0..rows as i64).map(Some).collect(), false)];
+    columns.extend((0..1 + random.below(3)).map(|i| random_column(i, rows, &mut random)));
+    let contents = if random.below(2) == 0 { Contents::Mixed } else { Contents::Exotic };
+
+    // Find out first which numbers there are. Kinds that are rare are changed as often as others.
+    let (writer_seed, mut found) = (random.next(), Changes::new(vec![]));
+    write_changed(&columns, 0..rows, contents, &mut Random(writer_seed), &mut found);
+    // Every now and then, nothing is wrong, which has to work twice as well.
+    let count = *random.pick(&[0, 1, 1, 1, 1, 1, 1, 2, 3]);
+    let changes: Vec<Change> = (0..count)
+        .map(|_| {
+            let (number, count) = *random.pick(&found.seen);
+            // The first ones are more often read before everything stops.
+            let nth = if random.below(2) == 0 { random.below(count) } else { random.below(count.min(3)) };
+            Change { number, nth, to: another_value(number, &mut random) }
+        })
+        .collect();
+    let mut file = write_changed(&columns, 0..rows, contents, &mut Random(writer_seed), &mut Changes::new(changes.clone()));
+    let mut name = format!("seed {seed}, {changes:?}");
+    if random.below(4) == 0 {
+        for _ in 0..1 + random.below(3) {
+            let (at, byte) = (random.below(file.bytes.len()), random.next() as u8);
+            file.bytes[at] = byte;
+            name += &format!(", byte {at} is {byte}");
+        }
+    }
+    let types: Vec<Type> = columns.iter().map(|column| column.ty).collect();
+    let names: Vec<String> = columns.into_iter().map(|column| column.name).collect();
+    let mut queries = vec![format!("SELECT {} FROM t", names.join(", "))];
+    let others = queries_for(&names, &types, &mut random);
+    queries.extend((0..3).map(|_| random.pick(&others).clone()));
+    File { name, bytes: file.bytes, queries, filtering: *random.pick(&[Filtering::First, Filtering::Together, Filtering::AnyOrder]) }
+}
+
+fn another_value(number: Number, random: &mut Random) -> To {
+    let limits = [0, 1, -1, 2, 7, 8, i32::MAX as i64, i32::MIN as i64, u32::MAX as i64, i64::MAX, i64::MIN];
+    match (number, random.below(8)) {
+        (Number::Width | Number::DeltaWidth, 0..4) => To::Value(random.below(256) as i64),
+        // Only these can be right.
+        (Number::Encoding, 0..6) => To::Value(random.below(10) as i64),
+        (Number::PageType | Number::PhysicalType | Number::CodecNumber | Number::Repetition, 0..6) => To::Value(random.below(8) as i64),
+        (_, 0) => To::Value(*random.pick(&limits)),
+        (_, 1) => To::Value(random.below(100) as i64),
+        // As many bits as it takes to get anywhere.
+        (_, 2 | 3) => To::Value((random.next() >> random.below(64)) as i64),
+        (_, 4 | 5) => To::Plus(*random.pick(&[-1, 1, -8, 8, 64, 1000, 1 << 16, 1 << 20, 1 << 31, 1 << 32, -1 << 31])),
+        (_, 6) => To::Plus(random.below(2000) as i64 - 1000),
+        _ => To::Times(*random.pick(&[-1, 2, 10, 1000, 1 << 20])),
+    }
+}
+
+/// Queries that do something else with the values of these columns, including everything that relies on what's known about them.
+pub fn queries_for(names: &[String], types: &[Type], random: &mut Random) -> Vec<String> {
+    let mut queries = vec!["SELECT count(*) FROM t".to_string()];
+    for (name, ty) in names.iter().zip(types) {
+        let other = random.pick(names);
+        queries.extend([
+            format!("SELECT CAST({name} AS VARCHAR) || CAST({other} AS VARCHAR) || '.' FROM t"),
+            format!("SELECT {name}, count(*), min({other}), max(CAST({other} AS VARCHAR)) FROM t GROUP BY {name}"),
+            format!("SELECT DISTINCT {name}, {other} FROM t"),
+            format!("SELECT {name}, {other} FROM t ORDER BY {name}, {other} LIMIT 100"),
+            format!("SELECT {name}, {other} FROM t ORDER BY {name} DESC, {other}"),
+            format!("SELECT min({name}), max({name}), count({name}), count(DISTINCT {name}) FROM t"),
+            format!("SELECT min({name}), max({name}), count({name}) FROM t"),
+            format!("SELECT {name}, median(length(CAST({other} AS VARCHAR))) FROM t GROUP BY {name}"),
+            format!("SELECT {name}, row_number() OVER (ORDER BY {name}, {other}), count(*) OVER (PARTITION BY {name} ORDER BY {other} ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) FROM t"),
+            format!("SELECT first_value({other}) OVER (PARTITION BY {name} ORDER BY {other}), lag({name}, 2) OVER (ORDER BY {name}, {other}) FROM t"),
+            format!("SELECT count(*), min(t.{other}), max(other.{other}) FROM t JOIN t AS other ON t.{name} = other.{name}"),
+            format!("SELECT count(*) FROM t WHERE {name} IN (SELECT {name} FROM t WHERE {other} IS NOT NULL)"),
+            format!("SELECT {name} FROM t UNION ALL SELECT {name} FROM t"),
+            format!("SELECT string_agg(CAST({name} AS VARCHAR), ',' ORDER BY {name}) FROM t"),
+        ]);
+        if names.iter().any(|name| name == "id") {
+            let (a, b) = (random.below(3000), random.below(3000));
+            queries.push(format!("SELECT {name}, {other} FROM t WHERE id IN ({a}, {b}, {}) OR id BETWEEN {b} AND {}", a / 2, b + 5));
+        }
+        match ty {
+            Type::Boolean => queries.push(format!("SELECT count(*) FROM t WHERE {name}")),
+            Type::Date | Type::Timestamp | Type::TimestampNs => queries.extend([
+                format!("SELECT year({name}), month({name}), count(*) FROM t GROUP BY 1, 2"),
+                format!("SELECT date_trunc('month', {name}) FROM t"),
+            ]),
+            Type::Text => queries.extend([
+                format!("SELECT upper({name}), length({name}), substring({name}, 2, 5), reverse({name}) FROM t"),
+                format!("SELECT count(*) FROM t WHERE {name} LIKE '%a_b%' OR {name} ILIKE 'ß%'"),
+                format!("SELECT regexp_replace({name}, '(\\w+) ', '\\1-') FROM t"),
+                format!("SELECT {name} FROM t WHERE {name} > 'b' AND {name} <> ''"),
+            ]),
+            Type::Json => queries.extend([format!("SELECT {name}->>'$', {name}->'a', {name}->0 FROM t"), format!("SELECT TRY_CAST({name} AS INTEGER) FROM t")]),
+            Type::Float32 | Type::Float64 => queries.push(format!("SELECT count(*) FROM t WHERE {name} / 2 > 1")),
+            _ => queries.extend([format!("SELECT sum({name}), avg({name}) FROM t"), format!("SELECT {name} + 1, {name} * 2 FROM t WHERE {name} > 5")]),
+        }
+    }
+    queries
+}

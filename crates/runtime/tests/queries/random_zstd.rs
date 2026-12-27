@@ -131,6 +131,11 @@ fn with_random_matches(data: &[u8], below: &mut impl FnMut(usize) -> usize) -> V
 
 /// Exactly these matches. The end of each block has a sequence with only literals.
 pub fn with_matches(data: &[u8], sequences: &[ZSTD_Sequence], below: &mut impl FnMut(usize) -> usize) -> Vec<u8> {
+    with_any_matches(data, sequences, true, below)
+}
+
+/// If they aren't checked, distances can also be wrong.
+pub fn with_any_matches(data: &[u8], sequences: &[ZSTD_Sequence], are_checked: bool, below: &mut impl FnMut(usize) -> usize) -> Vec<u8> {
     let context = unsafe { zstd_safe::zstd_sys::ZSTD_createCCtx() };
     let set = |parameter, value| assert_eq!(unsafe { ZSTD_isError(ZSTD_CCtx_setParameter(context, parameter, value)) }, 0);
     set(ZSTD_cParameter::ZSTD_c_compressionLevel, [1, 3, 12, 19][below(4)]);
@@ -138,9 +143,9 @@ pub fn with_matches(data: &[u8], sequences: &[ZSTD_Sequence], below: &mut impl F
     set(ZSTD_cParameter::ZSTD_c_minMatch, 3);
     set(ZSTD_cParameter::ZSTD_c_checksumFlag, (below(4) == 0) as i32);
     set(ZSTD_cParameter::ZSTD_c_contentSizeFlag, (below(4) > 0) as i32);
-    // Blocks end where the sequences say so, and they are checked.
+    // Blocks end where the sequences say so.
     set(ZSTD_cParameter::ZSTD_c_experimentalParam11, 1);
-    set(ZSTD_cParameter::ZSTD_c_experimentalParam12, 1);
+    set(ZSTD_cParameter::ZSTD_c_experimentalParam12, are_checked as i32);
     // Whether offsets that were just used are written in a shorter way.
     set(ZSTD_cParameter::ZSTD_c_experimentalParam19, 1 + below(2) as i32);
     let mut page = vec![0; zstd_safe::compress_bound(data.len()) + 1000 + 4 * sequences.len()];

@@ -1,5 +1,6 @@
 //! Runs whole queries, and compares the results with DuckDB's.
 
+mod changes;
 mod common;
 mod csv;
 mod expressions;
@@ -16,6 +17,7 @@ mod once;
 mod orders;
 mod parquet;
 mod parquet_writer;
+mod random_columns;
 mod random_files;
 mod random_snappy;
 mod random_zstd;

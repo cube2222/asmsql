@@ -155,17 +155,17 @@ impl Aggregate {
 }
 
 /// The joins of a query, while they change.
-struct Join<'a> {
-    inputs: &'a [JoinInput],
-    tree: &'a JoinTree,
-    numbering: Numbering,
+pub(super) struct Join<'a> {
+    pub(super) inputs: &'a [JoinInput],
+    pub(super) tree: &'a JoinTree,
+    pub(super) numbering: Numbering,
     /// The columns that are needed after the joins.
-    used: BTreeSet<usize>,
+    pub(super) used: BTreeSet<usize>,
 }
 
 impl Join<'_> {
     /// All columns of a part of the tree, including those that say whether there are rows or matches.
-    fn columns_of(&self, tree: &JoinTree) -> BTreeSet<usize> {
+    pub(super) fn columns_of(&self, tree: &JoinTree) -> BTreeSet<usize> {
         tree.needed(self.inputs, &self.numbering).into_iter().flat_map(|input| self.numbering.columns_of(input)).collect()
     }
 }

@@ -38,7 +38,8 @@ impl Planner<'_> {
         is_better
     }
 
-    /// Brings joins into the form that everything else expects: no side without a table, and no [`JoinKind::In`].
+    /// Brings joins into the form that everything else expects: no side without a table, and no [`JoinKind::In`] that can be null. Those that can't be null stay in the
+    /// plan, and [`Split::new`] makes a simpler join of them each time.
     pub(in crate::optimizer) fn prepare_joins(&mut self, number: usize) -> bool {
         if self.states[number].connections.is_some() {
             return false;

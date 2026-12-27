@@ -2,7 +2,7 @@
 
 Kuba asked for this plan on 2026-12-25, and to go beyond what others do instead of only following them.
 
-**Status:** Kuba agreed to the second version on 2026-12-25. Step 0 is done, and step 1 starts on 2026-12-26, after the careful benchmark. So far, there's only an [experiment](#what-its-worth) that isn't merged. The design is from Claude, unless it says something else.
+**Status:** Kuba agreed to the second version on 2026-12-25. Steps 0 to 5 are done since 2026-12-27. What exists is in the [optimizer note](20261223-query-optimizer.md#what-exists), and what it brings in the [results](20261225-benchmark-results.md#after-the-first-half-of-the-optimizer). So far, there's only an [experiment](#what-its-worth) that isn't merged. The design is from Claude, unless it says something else.
 
 ## In short
 

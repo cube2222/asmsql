@@ -1403,7 +1403,8 @@ fn memory_tables() -> [(&'static str, MemoryTable); 2] {
 /// Drops files from Linux's page cache, and reads them from start to end. If that happens in another way, the cache can consist of
 /// more and smaller parts, and mapping these into memory takes longer.
 fn read_again(pattern: &Path) {
-    let script = format!(r#"for f in {}; do dd if="$f" iflag=nocache count=0 status=none && cat "$f" > /dev/null; done"#, pattern.display());
+    // Without `of`, `dd` would also cut off the file that this process prints to.
+    let script = format!(r#"for f in {}; do dd if="$f" of=/dev/null iflag=nocache count=0 status=none && cat "$f" > /dev/null; done"#, pattern.display());
     assert!(Command::new("sh").args(["-c", &script]).status().unwrap().success());
 }
 

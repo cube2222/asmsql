@@ -2,6 +2,15 @@
 
 What happened since 2026-12-25, also while Kuba was away. Newest first, and all times are in UTC. Entries without a date are from 2026-12-25. The [action plan](current_status.md#right-now-the-action-plan) says what comes next.
 
+## 2026-12-27, 03:13: the optimizer plans again, and groups before a join
+
+- **Steps 4 and 5 are on `main`.** The rest of a statement is planned again with what earlier parts have shown. And rows are grouped before a join if that's faster, which threads measure while they run.
+- **On 1,000 random queries of SQLStorm, we're 3.43 times as fast as DuckDB,** and it was 3.09 with steps 1 to 3 on the same night. Only 2% are slower than in DuckDB, and 1% by more than 1.5 times. ([Details](research/20261225-benchmark-results.md#with-all-of-the-optimizers-rules))
+- **TPC-DS's Q22 takes 17 instead of 35 ms.** Many short queries take 0.7 to 1 ms longer, because more is planned.
+- **`sqlasm --record`** prints everything that was decided while a query ran, with its time. That was one of your loose ideas.
+- **What's left:** checking the tests with mistakes on purpose, step 6, and then the optimizer is done.
+- **All 564 tests pass,** and it's pushed.
+
 ## 2026-12-26, 21:22: a crash that SQLStorm found, and all numbers for the first half of the optimizer
 
 - **A crash is fixed** that was on `main` since the first half of the optimizer: `row_number()` with a condition about its result, and another one that makes a new text, such as `upper(name) LIKE 'A%'`. SQLStorm found it. There's a random test now for all functions like that.

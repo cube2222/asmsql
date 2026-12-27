@@ -80,7 +80,7 @@ Steps 4 and 5 plan again with what earlier parts have shown, and group rows befo
 - **On the data of the Join Order Benchmark,** the average went from 5.27 to 6.92x.
 - **On those that nobody has read,** it went from 3.06 to 3.37x, and 2 instead of 4% are slower than in DuckDB.
 - **36 queries only finish in our engine** within 5 s and 4 GB, and none only in DuckDB.
-- **In our own benchmark,** Q22 of TPC-DS takes 17 instead of 35 ms.
+- **In our own benchmark,** Q22 of TPC-DS takes 17 instead of 35 ms. All 99 queries together take 1.84 instead of 1.82 s, because many short ones take 0.7 to 1 ms longer. That was measured in turns, and it's probably the time for planning more.
 
 ## On queries that we've never seen
 

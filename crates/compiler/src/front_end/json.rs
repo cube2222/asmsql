@@ -160,6 +160,15 @@ pub fn compare(op: Comparison, json: Expr, other: Expr) -> Result<Expr> {
     }
 }
 
+/// What a value in JSON is for [`compare`], as far as it matters for whether it's null.
+pub fn compared_with(json: Expr, other: Type) -> Result<Expr> {
+    match other {
+        Type::Text | Type::Json => Ok(json),
+        ty if types::is_number(ty) || ty.is_float() => Ok(as_number(json)),
+        ty => types::cast(json, ty),
+    }
+}
+
 /// `x IN (...)` for a value in JSON. If it's the same as one of the strings, it doesn't have to be a number.
 pub fn one_of(json: Expr, list: &[ast::Expr], scope: &mut dyn Scope) -> Result<Expr> {
     let (mut texts, mut numbers, mut others, mut is_any_wide) = (vec![], vec![], vec![], false);

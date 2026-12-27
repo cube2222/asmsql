@@ -14,7 +14,7 @@
 
 use super::{
     AliasScope, Body, Clauses, Columns, NoColumns, Output,
-    expression::{Scope, expression, not, predicate},
+    expression::{Scope, expression, not, passes, predicate},
     level::Level,
     outside::{is_name, known, name_outside, names, seen_from_outside},
     recursion::{self, Round},
@@ -320,7 +320,7 @@ impl Joining<'_, '_> {
         let around = Around { level: Some(&own), ..around };
         let (mut on, mut filters): (Vec<Expr>, Vec<Expr>) = (vec![], vec![]);
         for condition in clauses.conditions() {
-            if look.uses(condition) { &mut on } else { &mut filters }.push(predicate(condition, &mut tables.scope(around))?);
+            if look.uses(condition) { &mut on } else { &mut filters }.push(passes(condition, &mut tables.scope(around))?);
         }
         let columns = match asked {
             Asked::Exists => vec![],
@@ -987,7 +987,7 @@ impl<'a> Context<'a> {
         let (level, outer) = values.rows();
         let mut scope = NoColumns(Around { context: self, named, outer: Some(&outer), level: Some(&level), filters: &[] });
         for condition in conditions {
-            level.filter(predicate(condition, &mut scope)?);
+            level.filter(passes(condition, &mut scope)?);
         }
         Ok(self.add(Query::of_all(level.plan(self), &values.types)))
     }

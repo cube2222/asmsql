@@ -44,6 +44,74 @@ fn too_much_new_text() {
     }
 }
 
+/// `IS DISTINCT FROM` and `IS NOT DISTINCT FROM`, where null is the same as null. Apart from that, they mean the same as `<>` and `=`, and they are
+/// never null.
+#[test]
+fn null_is_the_same_as_null() {
+    let long = "a text with more than 12 bytes";
+    let values = [
+        // The type, a value, the same one in another way, and a different one.
+        ("INTEGER", "1", "1", "2"), ("BIGINT", "5000000000", "5000000000", "5000000001"), ("DECIMAL(5, 2)", "1.50", "1.5", "1.51"),
+        ("DOUBLE", "'NaN'", "'NaN'", "'infinity'"), ("DOUBLE", "'-0'", "0", "1e-300"), ("REAL", "0.5", "0.5", "'NaN'"),
+        ("BOOLEAN", "true", "true", "false"), ("DATE", "'2024-02-29'", "'2024-02-29'", "'2024-03-01'"), ("TIMESTAMP", "'2024-02-29 01:02'", "'2024-02-29 01:02:00'", "'2024-02-29'"),
+        ("VARCHAR", "''", "''", "'a'"), ("VARCHAR", &format!("'{long}'"), &format!("'{long}'"), &format!("'{long}!'")), ("JSON", "'[1]'", "'[1]'", "'[2]'"),
+    ];
+    let engine = engine();
+    let run = |sql: &str| -> Vec<String> {
+        let result = engine.query(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+        result.rows.iter().flat_map(|row| row.map(|value| value.map_or("NULL".into(), |value| value.to_string())).collect::<Vec<_>>()).collect()
+    };
+    for (ty, value, same, other) in values {
+        let cast = |value: &str| if value == "NULL" { value.to_string() } else { format!("CAST({value} AS {ty})") };
+        for (a, b, are_same) in [(value, same, true), (value, other, false), (value, "NULL", false), ("NULL", "NULL", true)] {
+            for (a, b) in [(cast(a), cast(b)), (cast(b), cast(a))] {
+                let expected = [are_same, !are_same, !are_same, are_same].map(|value| value.to_string());
+                let conditions = |a: &str, b: &str| format!("{a} IS NOT DISTINCT FROM {b}, {a} IS DISTINCT FROM {b}, NOT {a} IS NOT DISTINCT FROM {b}, NOT {a} IS DISTINCT FROM {b}");
+                assert_eq!(run(&format!("SELECT {}", conditions(&a, &b))), expected, "{a} and {b}");
+                let typed = |value: &str| if value == "NULL" { format!("CAST(NULL AS {ty})") } else { value.to_string() };
+                let rows = format!("(VALUES ({0}, {1}), ({1}, {0})) AS t(a, b)", typed(&a), typed(&b));
+                for conditions in [conditions("a", "b"), conditions("a", &b), conditions(&a, "b")] {
+                    assert_eq!(run(&format!("SELECT {conditions} FROM {rows} LIMIT 1")), expected, "{conditions} of {a} and {b}");
+                }
+                let count = |condition: &str| run(&format!("SELECT count(*) FROM {rows} WHERE {condition}"));
+                let two_if = |condition: bool| [if condition { "2" } else { "0" }];
+                assert_eq!(count("a IS NOT DISTINCT FROM b"), two_if(are_same), "{a} and {b}");
+                assert_eq!(count("a IS DISTINCT FROM b"), two_if(!are_same), "{a} and {b}");
+                assert_eq!(count("CASE WHEN a IS DISTINCT FROM b THEN 1 ELSE 2 END = 1"), two_if(!are_same), "{a} and {b}");
+                // As the key of a join, with a row for null.
+                let other = format!("(VALUES ({0}), ({0})) AS u(c)", typed(&b));
+                let pairs = run(&format!("SELECT count(*), count(c) FROM {rows} LEFT JOIN {other} ON a IS NOT DISTINCT FROM c AND a IS NOT DISTINCT FROM b"));
+                let matches = if are_same { 4 } else { 2 };
+                assert_eq!(pairs, [matches.to_string(), if are_same && b != "NULL" { "4".into() } else { "0".into() }], "{a} and {b}");
+            }
+        }
+    }
+    // Different types, and constants that the column's type can't have.
+    let t = "(VALUES (1, 1.00, 5000000000), (NULL, NULL, NULL), (2, 2.50, NULL)) AS t(i, m, l)";
+    for (condition, expected) in [
+        ("i IS NOT DISTINCT FROM m", "true;true;false"), ("m IS DISTINCT FROM i", "false;false;true"), ("i IS NOT DISTINCT FROM l", "false;true;false"),
+        ("i IS NOT DISTINCT FROM 5000000000", "false;false;false"), ("i IS DISTINCT FROM 99999999999999999999", "true;true;true"), ("i IS NOT DISTINCT FROM 1.5", "false;false;false"),
+        ("i IS NOT DISTINCT FROM CAST(1 AS DOUBLE)", "true;false;false"), ("i IS DISTINCT FROM NULL", "true;false;true"), ("NULL IS NOT DISTINCT FROM l", "false;true;true"),
+        ("abs(i) IS NOT DISTINCT FROM 2", "false;false;true"), ("(i > 1) IS NOT DISTINCT FROM (m > 2)", "true;true;true"), ("(i IS NOT DISTINCT FROM 1) IS NOT DISTINCT FROM true", "true;false;false"),
+        ("i IS NOT DISTINCT FROM 1 OR i IS NOT DISTINCT FROM NULL", "true;true;false"), ("(i IS DISTINCT FROM 1) IS NULL", "false;false;false"),
+        // Adding 1 isn't necessary for that, so it can't fail.
+        ("i + 2147483646 IS NOT DISTINCT FROM 2147483647", "true;false;false"),
+    ] {
+        assert_eq!(run(&format!("SELECT {condition} FROM {t}")).join(";"), expected, "{condition}");
+        let count = expected.split(';').filter(|value| *value == "true").count().to_string();
+        assert_eq!(run(&format!("SELECT count(*) FROM {t} WHERE {condition}")), [count], "{condition}");
+    }
+    // Nothing in JSON is null as well, if it's compared with something else.
+    let n = r#"(SELECT CAST('{"x": 7, "z": null, "s": "7"}' AS JSON) AS n) AS t"#;
+    for (condition, expected) in [
+        ("n->'x' IS NOT DISTINCT FROM 7", "true"), ("n->'z' IS NOT DISTINCT FROM 7", "false"), ("n->'z' IS DISTINCT FROM 7", "true"), ("n->'no' IS NOT DISTINCT FROM NULL", "true"),
+        ("n->'z' IS NOT DISTINCT FROM CAST(NULLIF(1, 1) AS INTEGER)", "true"), ("n->'no' IS NOT DISTINCT FROM NULLIF(1, 1)", "true"), ("n->'s' IS NOT DISTINCT FROM '\"7\"'", "true"),
+        ("n->>'s' IS NOT DISTINCT FROM '7'", "true"), ("n->>'no' IS DISTINCT FROM '7'", "true"), ("n->'x' IS NOT DISTINCT FROM n->'x'", "true"), ("n->'x' IS NOT DISTINCT FROM n->'no'", "false"),
+    ] {
+        assert_eq!(run(&format!("SELECT {condition} FROM {n}")), [expected], "{condition}");
+    }
+}
+
 /// Floats around the middle between two numbers with fewer digits, where one bit decides.
 #[test]
 fn rounding_floats() {

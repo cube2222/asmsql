@@ -380,7 +380,8 @@ fn random_tree(sizes: &[Size], joins: usize, next: &mut usize, random: &mut Rand
                     let on_right = if random.below(3) > 0 { of_text(&right, b, &mut same) } else { of_text(&right, b, random) };
                     format!("{on_left} = {on_right}")
                 }
-                0 => format!("({left}.{a} = {right}.{b} OR ({left}.{a} IS NULL AND {right}.{b} IS NULL))"),
+                0 if random.below(2) == 0 => format!("({left}.{a} = {right}.{b} OR ({left}.{a} IS NULL AND {right}.{b} IS NULL))"),
+                0 => format!("{left}.{a} IS NOT DISTINCT FROM {right}.{b}"),
                 1 => format!("{right}.{b} = {left}.{a}"),
                 // Null is a value like any other there.
                 2 if KEYS[..2].contains(&of) => format!("ARRAY[{left}.{a}] = ARRAY[{right}.{b}]"),
@@ -408,7 +409,9 @@ fn random_tree(sizes: &[Size], joins: usize, next: &mut usize, random: &mut Rand
             let other = random.pick(&all.names);
             let numbers = [(&left, "i"), (&right, "l")].map(|(name, column)| format!("{name}.{column}"));
             let texts = [(&left, "s"), (&right, "t")].map(|(name, column)| format!("{name}.{column}"));
-            on.push(match random.below(24) {
+            on.push(match random.below(26) {
+                24 => format!("{left}.n IS DISTINCT FROM {right}.n"),
+                25 => format!("({left}.i IS NOT DISTINCT FROM {right}.l) IS NOT TRUE"),
                 0 => format!("{left}.v < {right}.v"),
                 1 => format!("{left}.v % 3 = 0"),
                 2 => format!("{right}.v % 3 > 0"),
@@ -483,7 +486,10 @@ fn query_of_all_kinds(sizes: &[Size], random: &mut Random) -> JoinQuery {
         let (a, b) = (random.pick(&names), random.pick(&names));
         let numbers = [(a, "i"), (b, "m")].map(|(name, column)| format!("{name}.{column}"));
         let texts = [(a, "t"), (b, "s")].map(|(name, column)| format!("{name}.{column}"));
-        filters.push(match random.below(28) {
+        filters.push(match random.below(31) {
+            27 => format!("{a}.i IS NOT DISTINCT FROM {b}.l"),
+            28 => format!("{a}.s IS DISTINCT FROM {b}.s"),
+            29 => format!("{a}.n IS DISTINCT FROM 1"),
             0 => format!("{a}.v < {}", random.below(2000)),
             1 => format!("{a}.i IS NULL"),
             2 => format!("{a}.s IS NOT NULL"),
@@ -1437,6 +1443,37 @@ fn special_joins() {
         tables.iter().for_each(|(name, columns)| engine.add(*name, table(columns)));
         for (sql, expected) in queries.iter().zip(&expected) {
             check(&format!("{sql} -- {name}"), engine.query(sql), expected);
+        }
+    }
+}
+
+/// `IS NOT DISTINCT FROM` finds its matches in a table, like `=`. Comparing all pairs of these rows would take minutes.
+#[test]
+fn null_as_a_key() {
+    const ROWS: i64 = 300_000;
+    let is_null = |row: i64| row % 100_000 == 7;
+    // Each number is there once in `a`, and even ones twice in `b`. Both have three nulls.
+    let numbers = |of: &dyn Fn(i64) -> i64| MemoryColumn::nullable(Type::Int64, &(0..ROWS).map(|row| (!is_null(row)).then(|| of(row))).collect::<Vec<_>>());
+    let texts = |of: &dyn Fn(i64) -> i64| MemoryColumn::text(&(0..ROWS).map(|row| (!is_null(row)).then(|| format!("the key {}", of(row)))).collect::<Vec<_>>());
+    let of_b = |row: i64| row / 2 * 2;
+    let mut engine = engine();
+    engine.add("a", MemoryTable::new(vec![("k".into(), numbers(&|row| row)), ("s".into(), texts(&|row| row))]));
+    engine.add("b", MemoryTable::new(vec![("k".into(), numbers(&of_b)), ("s".into(), texts(&of_b))]));
+    // Rows 7, 100,007 and 200,007 have no number, so three of them are only there once in `b`.
+    let (pairs, keys) = ((ROWS - 3) + 9, ROWS / 2 + 3);
+    for key in ["k", "s"] {
+        for (sql, expected) in [
+            (format!("SELECT count(*) FROM a JOIN b ON a.{key} IS NOT DISTINCT FROM b.{key}"), pairs),
+            (format!("SELECT count(*) FROM a, b WHERE b.{key} IS NOT DISTINCT FROM a.{key}"), pairs),
+            (format!("SELECT count(*) FROM a LEFT JOIN b ON a.{key} IS NOT DISTINCT FROM b.{key}"), pairs + ROWS - keys),
+            (format!("SELECT count(*) FROM b LEFT JOIN a ON (a.{key} IS NOT DISTINCT FROM b.{key}) IS TRUE"), pairs),
+            (format!("SELECT count(*) FROM a FULL JOIN b ON a.{key} IS NOT DISTINCT FROM b.{key}"), pairs + ROWS - keys),
+            (format!("SELECT count(*) FROM a SEMI JOIN b ON a.{key} IS NOT DISTINCT FROM b.{key}"), keys),
+            (format!("SELECT count(*) FROM a ANTI JOIN b ON a.{key} IS NOT DISTINCT FROM b.{key}"), ROWS - keys),
+            (format!("SELECT count(*) FROM a WHERE EXISTS (SELECT * FROM b WHERE a.{key} IS NOT DISTINCT FROM b.{key})"), keys),
+            (format!("SELECT sum((SELECT count(*) FROM b WHERE a.{key} IS NOT DISTINCT FROM b.{key})) FROM a"), pairs),
+        ] {
+            assert_eq!(engine.query(&sql).unwrap_or_else(|error| panic!("{sql}: {error}")).rows.iter().next().unwrap().next().unwrap().unwrap().to_string(), expected.to_string(), "{sql}");
         }
     }
 }

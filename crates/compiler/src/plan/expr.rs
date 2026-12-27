@@ -643,6 +643,8 @@ impl Expr {
             ExprKind::Null => Expr::constant(0, Type::Boolean),
             ExprKind::And(left, right) => left.as_filter().and(right.as_filter()),
             ExprKind::Or(left, right) => left.as_filter().or(right.as_filter()),
+            // Such as `x IS TRUE`.
+            ExprKind::Case { condition, then, otherwise } if [then, otherwise].map(|value| &value.kind) == [&ExprKind::Constant(1), &ExprKind::Constant(0)] => condition.as_filter(),
             ExprKind::Case { condition, then, otherwise } if self.as_json().is_none() => {
                 let (then, otherwise) = (then.as_filter(), otherwise.as_filter());
                 let is_never = |value: &Expr| value.kind == ExprKind::Constant(0);
@@ -688,6 +690,8 @@ impl Expr {
             // What isn't picked can't fail.
             ExprKind::Case { condition, then, .. } if is(condition, 1) => return ((**then).clone(), parts[1]),
             ExprKind::Case { condition, otherwise, .. } if is(condition, 0) || condition.kind == ExprKind::Null => return ((**otherwise).clone(), parts[2]),
+            // Such as `x IS TRUE`, if it can't be null.
+            ExprKind::Case { condition, then, otherwise } if is(then, 1) && is(otherwise, 0) && self.ty == Type::Boolean && !parts[0].nullable => return ((**condition).clone(), parts[0]),
             ExprKind::Parsed { value, error } if is(error, 0) || value.kind == ExprKind::Null => return ((**value).clone(), parts[0]),
             // What was calculated like a column may be a constant by now, or one of several texts.
             ExprKind::Rest(text) if !text.is_like_column() => return with_bounds((**text).clone().rest()),

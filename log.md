@@ -2,6 +2,13 @@
 
 What happened since 2026-12-25, also while Kuba was away. Newest first, and all times are in UTC. Entries without a date are from 2026-12-25. The [action plan](current_status.md#right-now-the-action-plan) says what comes next.
 
+## 2026-12-27, 16:40: the last part of recursion
+
+- **`UNION` in recursions runs on all threads,** which takes 35% less time on a dense graph. Its tests had a gap: nothing in them was large enough to get to that code. The limits are options now, so the random tests get there as well.
+- **Stored tables come in chunks of 128,000 rows.** 50 million rows with two columns take 803 instead of 1,285 MB, and series get 30 to 40% faster.
+- **A recursion that certainly never ends is an error right away,** instead of after half an hour.
+- **All 601 tests pass,** and it's pushed. The comparison with our whole benchmark comes together with lists.
+
 ## 2026-12-27, 15:10: lost rows in joins with many aggregates
 
 - **A query could silently return wrong results,** if rows were grouped before a join and a group had more than 128 bytes. That takes about 24 different aggregates. It was on `main` since this morning, with steps 4 and 5 of the optimizer. We only saw it with `--groups-first always`, but nothing ruled it out for the usual settings.

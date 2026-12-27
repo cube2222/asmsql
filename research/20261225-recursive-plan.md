@@ -75,11 +75,14 @@ rows: [ done │ next ones ]  ──→  filters, lookups, calculations
 - **The code is compiled once,** and the other tables stay there with their hash tables. Nothing but types is known about the rows, so all calculations are checked.
 - **A few rows run on a single thread,** without waking up others. More than about 0.2 ms of work is split between all of them, and the new rows come in the same order as with rounds.
 - **With `UNION`,** a hash table that stays has the numbers of all rows so far, with 8 bytes for each.
+  - From 32,768 new rows on, all threads find out at the same time which of them are known. A single one then adds the others in order.
+- **All rows are stored in chunks of 128K,** as in every other stored table. So they never have to be copied to a larger place, which had taken up to 1.6 times the memory.
+- **All limits are in `RoundOptions`,** so that random tests with small tables also get to the ways for large ones.
 - **Series,** where the second part only filters and calculates, go from one round to the next within generated code.
 - **At the start, rounds are planned one by one,** until they took as long as storing the other tables probably would. Otherwise, few rows over a large table would take up to 7 times as long. The price is up to 1.95 times the time of the better way, in the worst of 14 queries.
 - **Conditions from outside** about a column that every round passes on as it is are checked in the first part already.
 
-**Open: some recursions without an end take very long to reach their memory limit.** If nobody reads the column, nothing is stored, and each row only counts as one byte. So `WITH RECURSIVE r(s) AS (SELECT 'ab' UNION ALL SELECT s || s FROM r) SELECT count(*) FROM r` takes 0.22 s for each MB of its limit (3.61 s with 16 MB, one run on 2026-12-27), and would take about half an hour with 7.8 GB (calculated). An error right away, where it's certain that a recursion never ends, is being built. That's Claude's choice, and Kuba hasn't confirmed it yet.
+**A recursion that certainly never ends is an error right away.** If its second part doesn't use any column of the last round, every row makes the same number of new ones, so there's never a round without any. That's only checked where each row comes from a single one of the last round, and not if something outside could have enough rows, such as a `LIMIT` or `EXISTS`. Before, such a query only ended at the memory limit, after about half an hour with 7.8 GB (calculated), because nothing is stored if nobody reads a column. That's Claude's choice, and Kuba hasn't confirmed it yet. One difference remains: if the recursion is joined with a table that turns out to be empty, DuckDB returns 0, and ours the error.
 
 **Strings count towards the limit since 2026-12-27.** Before, a recursion that doubles a text took 1.6 GB with a limit of 1,000 MB, and 1.1 GB since then (one run each).
 
@@ -94,6 +97,8 @@ Best of 9 runs in ms, alone on a Graviton5 with 4 cores:
 | Paths through a tree | 872 | 153 | 30.3 | 5.1x |
 | `UNION`, everything reachable in a graph | 116 | 23 | 8.5 | 2.7x |
 | `UNION`, many small rings | 437 | fails | 23.2 | 18.8x |
+
+The last changes came after these numbers. Compared with the version before in turns, best of 10 to 40 runs in ms: a series with a million rounds takes 3.8 instead of 5.5, descendants in a random tree 37.6 instead of 44.1, `UNION` in a dense graph 20.8 instead of 32.2, and in rings 19.3 instead of 23.8. Two got 5% slower, both with tens of thousands of rounds that only have a few rows.
 
 Source: `cargo bench -p cli -- "recursion, "`. A chain of 2,000 rounds with a lookup in a million rows took 6.3 ms, and the better one of the others 5,740. The benchmark has a smaller one.
 

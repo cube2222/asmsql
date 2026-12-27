@@ -1059,6 +1059,40 @@ impl Stored {
     }
 }
 
+/// If a page is broken, a string can claim to be longer than what's left of it. Kernels have to notice that before they read anything else.
+#[test]
+fn strings_that_are_too_long() {
+    for decoder in [TextDecoder::Plain, TextDecoder::Lengths] {
+        let code = decoder.generate();
+        for seed in 0..100 {
+            let mut random = Random(seed);
+            let strings = strings(&mut random);
+            let Stored { mut page, addresses, mut lengths, .. } = Stored::new(&strings, decoder, &mut random);
+            let wrong = random.below(strings.len());
+            let more = 1 + (random.next() >> (32 + random.below(32))) as u32;
+            lengths[wrong] = lengths[wrong].saturating_add(more);
+            if decoder == TextDecoder::Plain {
+                let at = u64::from_le_bytes(addresses[wrong * 8..][..8].try_into().unwrap()) as usize - page.as_ptr() as usize - 4;
+                page[at..at + 4].copy_from_slice(&lengths[wrong].to_le_bytes());
+            }
+            let end = page[..page.len() - TEXT_DECODE_SLACK].as_ptr_range().end;
+            let mut texts = vec![Text::default(); strings.len()];
+            let mut input = TextInput { next: page.as_ptr(), end, lengths: lengths.as_ptr(), shared: null(), before: null(), buffer: null_mut() };
+            let range = |start: usize, len: usize| start..start + len;
+            let ranges = [
+                range(&raw const input as usize, size_of::<TextInput>()),
+                range(page.as_ptr() as usize, page.len()),
+                range(lengths.as_ptr() as usize, 4 * lengths.len()),
+                range(texts.as_ptr() as usize, size_of_val(&texts[..])),
+                range(&raw const STATIC as usize - (16 << 20), 32 << 20),
+            ];
+            let result = unsafe { code.interpret(&[&raw mut input as u64, texts.len() as u64, texts.as_mut_ptr() as u64], &ranges) };
+            // Together, they are longer than the page now.
+            assert_eq!(result, 1, "{decoder:?}, seed {seed}");
+        }
+    }
+}
+
 /// The kernels' tables are static, so they are close to this.
 static STATIC: u8 = 0;
 
@@ -1077,7 +1111,7 @@ fn stored_strings() {
                 let len = if decoder == TextDecoder::Shared { strings.iter().map(Vec::len).sum() } else { 0 };
                 let mut buffer = vec![0x55u8; len + TEXT_DECODE_SLACK + 8];
                 let mut texts = vec![Text::default(); strings.len() + 1];
-                let mut input = TextInput { next: start, lengths: null(), shared: null(), before: page.as_ptr(), buffer: buffer.as_mut_ptr() };
+                let mut input = TextInput { next: start, end, lengths: null(), shared: null(), before: page.as_ptr(), buffer: buffer.as_mut_ptr() };
                 let mut done = 0;
                 while done < strings.len() {
                     let count = 1 + random.below(strings.len() - done);
@@ -1095,9 +1129,9 @@ fn stored_strings() {
                             range(out as usize, count * size_of::<Text>()),
                             range(&raw const STATIC as usize - (16 << 20), 32 << 20),
                         ];
-                        unsafe { code.interpret(&[&raw mut input as u64, count as u64, out as u64], &ranges) };
+                        assert_eq!(unsafe { code.interpret(&[&raw mut input as u64, count as u64, out as u64], &ranges) }, 0);
                     } else {
-                        unsafe { kernel.function::<TextDecodeFn>()(&mut input, count, out) };
+                        assert_eq!(unsafe { kernel.function::<TextDecodeFn>()(&mut input, count, out) }, 0);
                     }
                     done += count;
                     input.buffer = buffer.as_mut_ptr().wrapping_add(strings[..done].iter().map(Vec::len).sum());

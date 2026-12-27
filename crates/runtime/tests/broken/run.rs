@@ -40,7 +40,6 @@ pub fn child(job: &str) {
         "place" => {
             let (name, _, make) = PLACES.iter().find(|(name, ..)| *name == rest).unwrap();
             let Place { files, queries, is_mapped } = make();
-            let queries: Vec<String> = queries.into_iter().map(String::from).collect();
             check(name, &files, &queries, is_mapped, Filtering::Together);
         }
         "file" => check(rest, &[std::fs::read(rest).unwrap()], &[], false, Filtering::Together),

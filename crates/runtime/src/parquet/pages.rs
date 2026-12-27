@@ -1,7 +1,7 @@
 //! Goes through the pages of a column, and decompresses some of them ahead of time.
 
 use super::{
-    content::PADDING,
+    content::{PADDING, check_size},
     metadata::{Codec, Page, PageKind},
 };
 use crate::zstd::{self, Task};
@@ -86,6 +86,7 @@ impl<'a> Pages<'a> {
         }
         let mut tasks = Vec::with_capacity(count);
         for (page, buffer) in pages[..count].iter_mut().zip(&mut self.ahead.buffers) {
+            check_size(Codec::Zstd, page.data.len(), page.uncompressed_len);
             let len = page.uncompressed_len + PADDING.max(zstd::SLACK);
             if buffer.len() < len {
                 buffer.resize(len, 0);
@@ -123,7 +124,7 @@ mod tests {
 
     fn page(data: &[u8], uncompressed_len: usize, is_sampled: bool) -> Page<'_> {
         let data = &data[32..data.len() - PADDING];
-        Page { kind: PageKind::V1(Encoding::Plain), values: 100, data, codec: Some(Codec::Zstd), uncompressed_len, is_sampled }
+        Page { kind: PageKind::V1(Encoding::Plain), values: 100, data, before: 32, after: 0, codec: Some(Codec::Zstd), uncompressed_len, is_sampled }
     }
 
     /// How many pages are decompressed when the first one is needed.

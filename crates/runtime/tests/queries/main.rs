@@ -1,5 +1,7 @@
 //! Runs whole queries, and compares the results with DuckDB's.
 
+// The other test program needs more of it.
+#[allow(dead_code)]
 mod changes;
 mod common;
 mod csv;

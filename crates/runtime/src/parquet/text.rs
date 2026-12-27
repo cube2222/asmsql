@@ -2,22 +2,23 @@
 //! the results of functions, which only have to be calculated once for each entry of the dictionary.
 
 use super::{
-    column::{Codes, Encoded, Values, gather},
+    column::{Codes, Encoded, Values, check_codes, code_width, gather},
     content::{Content, PADDING},
-    metadata::{Encoding, Page, PageKind},
+    metadata::{Encoding, Page, PageKind, Physical},
     pages::{Ahead, Pages},
     runs::{Levels, find_present},
     strings::{StringBuffers, Strings},
 };
 use crate::{
     batch::{Results, TextKernel, TextKernels, WorkBuffers},
+    broken::require,
     kernels::decode,
     sink::BATCH,
 };
-use compiler::{ColumnBatch, ColumnType, DECODE_SLACK, Decoder, ROWS_PER_STEP, TEXT_DECODE_SLACK, TEXT_SLACK, Text};
+use compiler::{ColumnBatch, ColumnType, Decoder, ROWS_PER_STEP, TEXT_DECODE_SLACK, TEXT_SLACK, Text};
 use std::ptr::null;
 
-const _: () = assert!(TEXT_SLACK <= PADDING && DECODE_SLACK <= PADDING && TEXT_DECODE_SLACK <= PADDING);
+const _: () = assert!(TEXT_SLACK <= PADDING && TEXT_DECODE_SLACK <= PADDING);
 
 /// Kernels work on this many values at once, so there has to be room for more than a batch. Functions of text can also read
 /// [`TEXT_SLACK`] bytes after the last string.
@@ -80,7 +81,10 @@ pub struct TextReader<'a> {
     /// The pages after `open`.
     pages: Pages<'a>,
     open: Option<OpenPage<'a>>,
+    /// It always has at least one string, because kernels also look up some codes that aren't real.
     dictionary: &'a mut Vec<Text>,
+    /// How many of them are in the file. Codes have to be smaller than that.
+    entries: usize,
     page: &'a mut Vec<u8>,
     strings: &'a mut StringBuffers,
     levels: &'a mut Vec<u8>,
@@ -120,6 +124,9 @@ impl<'a> TextReader<'a> {
         valid.resize(BATCH / 8 + 8, 0);
         all_codes.resize(ROOM, 0);
         output_buffers.resize_with(outputs.len(), Default::default);
+        // Those of another row group or file may not exist anymore.
+        dictionary.clear();
+        dictionary.push(Text::default());
         let mut pages = Pages::new(pages, ahead);
         let output = |(&column, buffers): (&usize, &'a mut OutputBuffers)| {
             let of = kernels.columns[column].of.map(|of| outputs.iter().position(|column| *column == of).expect("it's about the same column"));
@@ -132,6 +139,7 @@ impl<'a> TextReader<'a> {
             pages,
             open: None,
             dictionary,
+            entries: 0,
             page,
             strings,
             levels,
@@ -156,6 +164,7 @@ impl<'a> TextReader<'a> {
         }
         let page = self.pages.next(self.page);
         let (PageKind::V1(encoding) | PageKind::V2(encoding, _)) = page.kind else { unreachable!("only the first page can be a dictionary") };
+        require(encoding.is_for(Physical::Bytes), "a page has an encoding that isn't for text");
         // Long literals can stay where they are. But they are at most 64 KB long, and wherever Snappy found something to
         // compress, it needs about as much of what came before. So that's only faster if this hardly ever happened.
         let is_literal = encoding == Encoding::DeltaLength && page.data.len() + page.data.len() / (32 << 10) >= page.uncompressed_len;
@@ -175,12 +184,13 @@ impl<'a> TextReader<'a> {
 
     fn load_dictionary(&mut self) {
         let (Some(page), Some(buffer)) = (self.dictionary_page.take(), self.dictionary_buffer.take()) else { return };
-        self.dictionary.clear();
-        // Kernels also look up some codes that aren't real.
+        let (_, content) = page.open_whole(false, &mut vec![], buffer);
+        // Each of them has a length.
+        require(page.values <= content.len() / size_of::<u32>(), "a dictionary has fewer values than it says");
+        self.entries = page.values;
         self.dictionary.resize(page.values.max(1), Text::default());
         // Functions of text can read some more.
         self.dictionary.reserve(TEXT_SLACK / size_of::<Text>());
-        let (_, content) = page.open_whole(false, &mut vec![], buffer);
         Strings::new(Encoding::Plain, content).read(&mut self.dictionary[..page.values], self.strings);
     }
 
@@ -250,7 +260,10 @@ impl<'a> TextReader<'a> {
                 // Pages without rows can come before this one, and have other encodings.
                 self.has_codes = matches!(page.values, PageValues::Codes(_));
                 match &mut page.values {
-                    PageValues::Codes(values) => values.pick(count, positions, bytes(self.codes), bytes(self.all_codes), &mut vec![]),
+                    PageValues::Codes(values) => {
+                        values.pick(count, positions, bytes(self.codes), bytes(self.all_codes), &mut vec![]);
+                        check_codes(self.codes[..positions.len()].iter().copied(), self.entries);
+                    }
                     PageValues::Strings(strings) => strings.pick(count, positions, self.texts, self.strings),
                 }
                 self.codes[self.present..][..ROWS_PER_STEP].fill(0);
@@ -260,6 +273,7 @@ impl<'a> TextReader<'a> {
                 PageValues::Codes(values) => {
                     let codes = &mut self.codes[self.present..];
                     values.read(count, bytes(codes), &mut vec![]);
+                    check_codes(codes[..count].iter().copied(), self.entries);
                     codes[count..][..ROWS_PER_STEP].fill(0);
                     if !self.has_codes {
                         let to = self.texts[self.present..].as_mut_ptr().cast();
@@ -416,7 +430,7 @@ where
 /// The codes of a page.
 fn codes(mut content: Content) -> Values {
     // Pages with only nulls can be empty.
-    let width = if content.peek(1).is_empty() { 0 } else { content.read(|r| r.byte()) as usize };
+    let width = if content.peek(1).is_empty() { 0 } else { code_width(&mut content) };
     Values::new(ColumnType::Int32, Encoded::Dictionary(Codes::new(width, None)), content)
 }
 
@@ -431,7 +445,7 @@ mod tests {
     /// A page without compression, and with something after it. The second part of its kind are the levels.
     fn page<'a>(kind: PageKind<'a>, values: usize, data: &'a [u8]) -> Page<'a> {
         let data = &data[..data.len() - PADDING];
-        Page { kind, values, data, uncompressed_len: data.len(), codec: None, is_sampled: false }
+        Page { kind, values, data, before: 0, after: 0, uncompressed_len: data.len(), codec: None, is_sampled: false }
     }
 
     /// How many rows it has, which of them to read if it isn't all, and what's there. Nulls are `None`.

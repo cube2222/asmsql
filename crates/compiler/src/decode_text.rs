@@ -25,6 +25,8 @@ pub enum TextDecoder {
 pub struct TextInput {
     /// The next string, or its length if that comes first, or its address. Kernels move it past what they've read.
     pub next: *const u8,
+    /// Where the last string has to end at most. Only [`TextDecoder::Plain`] and [`TextDecoder::Lengths`] look at this.
+    pub end: *const u8,
     /// The lengths of the strings, without the bytes that are left out. [`TextDecoder::Plain`] doesn't need them, and the
     /// others here are only for [`TextDecoder::Shared`].
     pub lengths: *const u32,
@@ -36,7 +38,8 @@ pub struct TextInput {
     pub buffer: *mut u8,
 }
 
-/// Takes the input, how many strings to read (at least one), and where to write them. Always returns 0.
+/// Takes the input, how many strings to read (at least one), and where to write them. Returns 0, or 1 if a string would end after the end of
+/// the input. Then nothing of what was written can be used.
 ///
 /// May read up to [`TEXT_DECODE_SLACK`] bytes after the end of any string, and write as many after the last one in the
 /// buffer.
@@ -55,7 +58,7 @@ impl TextDecoder {
             let pointer = f.ldr_p(input, field);
             f.variable(pointer)
         };
-        let next = pointer(offset_of!(TextInput, next));
+        let (next, end) = (pointer(offset_of!(TextInput, next)), pointer(offset_of!(TextInput, end)));
         let [lengths, shared, before, buffer] =
             [offset_of!(TextInput, lengths), offset_of!(TextInput, shared), offset_of!(TextInput, before), offset_of!(TextInput, buffer)].map(pointer);
 
@@ -65,6 +68,12 @@ impl TextDecoder {
             let bytes = f.ldr_q(before, 0);
             f.variable::<B16>(bytes.cast())
         });
+        // Checking this after each string hardly takes any time, because the CPU is waiting for the next length anyway.
+        let too_long = f.label();
+        let go_on = |f: &mut Builder, after: Val<P>| {
+            f.set(next, after);
+            f.branch_p(next, Cond::Above, end, too_long);
+        };
         let start = f.place_here();
         match self {
             TextDecoder::Plain => {
@@ -74,13 +83,13 @@ impl TextDecoder {
                 let (first, rest) = f.ldp_x(next, 0);
                 write(&mut f, len, first, rest, address, out);
                 let after = f.add_p(address, len);
-                f.set(next, after);
+                go_on(&mut f, after);
             }
             TextDecoder::Lengths => {
                 let len = load_next(&mut f, lengths);
                 write_from(&mut f, len, next.fixed(), out);
                 let after = f.add_p(next, len);
-                f.set(next, after);
+                go_on(&mut f, after);
             }
             TextDecoder::Addresses => {
                 let len = load_next(&mut f, lengths);
@@ -128,6 +137,9 @@ impl TextDecoder {
         f.str_p(next, input, offset_of!(TextInput, next));
         let ok = f.mov_x_imm(0);
         f.ret(ok);
+        f.place(too_long);
+        let failed = f.mov_x_imm(1);
+        f.ret(failed);
         f.finish()
     }
 }

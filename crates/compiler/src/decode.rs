@@ -52,6 +52,9 @@ pub type DecodeFn = unsafe extern "C" fn(*const u8, usize, *mut u8, *mut u8) -> 
 
 pub const DECODE_SLACK: usize = 16;
 
+/// The most bytes that 8 stored values have, which are old timestamps. Of the last group, maybe only the first one is needed, but all are read.
+pub const LARGEST_GROUP: usize = 8 * 12;
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DeltaState {
@@ -146,7 +149,7 @@ impl Decoder {
             Decoder::Timestamps(unit) => {
                 repeat(&mut f, groups, |f| {
                     timestamps(f, unit, input, out);
-                    advance(f, input, 8 * if unit == TimeUnit::Julian { 12 } else { 8 });
+                    advance(f, input, if unit == TimeUnit::Julian { LARGEST_GROUP } else { 64 });
                     advance(f, out, 64);
                 });
             }

@@ -1,6 +1,7 @@
 //! The mix of runs and bit-packed groups that's used for dictionary codes and definition levels.
 
 use super::thrift::Reader;
+use crate::broken::{broken, require};
 use std::ops::Range;
 
 #[derive(Clone, Copy, Debug)]
@@ -33,9 +34,10 @@ impl<'a> Iterator for Runs<'a> {
             let value = self.reader.bytes(self.width.div_ceil(8)).iter().rev().fold(0, |v, b| v << 8 | *b as usize);
             Run::Repeated { value, count: header >> 1 }
         } else {
-            let groups = header >> 1;
-            // Some writers cut the last group short.
-            let len = (groups * self.width).min(self.reader.data.len() - self.reader.pos);
+            let (groups, left) = (header >> 1, self.reader.data.len() - self.reader.pos);
+            // Some writers cut the last group short, but it always has something.
+            require(groups <= left, "a run is longer than what's there");
+            let len = (groups * self.width).min(left);
             Run::Packed { data: self.reader.bytes(len), count: groups * 8 }
         })
     }
@@ -80,14 +82,14 @@ impl<'a> Levels<'a> {
                 Run::Repeated { count, .. } | Run::Packed { count, .. } => count,
             };
             if self.read == count {
-                self.run = self.runs.next().expect("there are levels for all rows");
+                self.run = self.runs.next().unwrap_or_else(|| broken("there are fewer levels than rows"));
                 self.read = 0;
                 continue;
             }
             // This many bits always fit in a word, wherever they start within a byte.
             let n = (end - at).min(count - self.read).min(56);
             let bits = match self.run {
-                Run::Repeated { value, .. } => (value as u64).wrapping_neg(),
+                Run::Repeated { value, .. } => if value == 0 { 0 } else { u64::MAX },
                 Run::Packed { data, .. } => bits_at(data, self.read),
             } & ((1 << n) - 1);
             let word: &mut [u8; 8] = bitmap[at / 8..].first_chunk_mut().unwrap();

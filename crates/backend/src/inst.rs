@@ -475,6 +475,11 @@ instructions! { cpu;
     add_p_imm(p: P, imm: U12) -> (d: P) "add x{d}, x{p}, #{imm}" [0x91000000 | imm << 10 | p << 5 | d] { p + imm }
     sub_p_imm(p: P, imm: U12) -> (d: P) "sub x{d}, x{p}, #{imm}" [0xd1000000 | imm << 10 | p << 5 | d] { p.wrapping_sub(imm) }
     sub_p(p: P, i: Index) -> (d: P) "sub x{d}, x{p}, x{i}" [0xcb000000 | i << 16 | p << 5 | d] { p.wrapping_sub(i) }
+    /// Jumps if the comparison holds.
+    branch_p(a: P, cond: Cond, b: P, to: Label) -> ()
+        "cmp x{a}, x{b}\nb.{cond} {to}"
+        [0xeb00001f | b << 16 | a << 5, 0x54000000 | near(to.wrapping_sub(1)) | cond]
+        { if cond.holds(a, b) { cpu.jump(to) } }
     /// The distance between two pointers.
     distance(n: P, m: P) -> (d: X) "sub x{d}, x{n}, x{m}" [0xcb000000 | m << 16 | n << 5 | d] { n.wrapping_sub(m) }
     /// Adds an index that counts elements of 1, 2, 4, 8 or 16 bytes.

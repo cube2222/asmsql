@@ -1,7 +1,7 @@
 //! Decompresses Snappy with generated kernels, and handles what they leave over. See
 //! `research/20261223-snappy-experiments.md` for how this compares to other implementations.
 
-use crate::{kernels, parquet::{content::Piece, thrift::Reader}};
+use crate::{broken::require, kernels, parquet::{content::Piece, thrift::Reader}};
 use compiler::{FIRST_CHUNK, Snappy, SnappyState};
 use std::{mem::MaybeUninit, ops::Range, slice::from_raw_parts};
 
@@ -19,8 +19,8 @@ const HISTORY: usize = 64 << 10;
 ///
 /// # Safety
 /// The same as for [`Pieces::new`].
-pub unsafe fn decompress(data: &[u8], out: *mut u8) {
-    let mut state = start(data, out);
+pub unsafe fn decompress(data: &[u8], out: *mut u8, len: usize) {
+    let mut state = start(data, out, len);
     unsafe { run(&mut state, out, usize::MAX, |_| false) };
     assert_eq!(state.output, state.output_end, "corrupt Snappy data");
 }
@@ -42,12 +42,11 @@ pub struct Pieces<'a> {
 
 impl<'a> Pieces<'a> {
     /// # Safety
-    /// It must be possible to read 64 bytes after `page`, and to write `len + SLACK` bytes to `out`,
-    /// where `len` is the length that the page claims to have. The offsets in it must be valid.
+    /// It must be possible to read 64 bytes after `page`, and to write `len + SLACK` bytes to `out`. The offsets in it must be valid.
     ///
     /// `first_step` is about how much to decompress at first, see [`FIRST_STEP`](crate::parquet::content::FIRST_STEP).
-    pub unsafe fn new(page: &'a [u8], out: *mut u8, first_step: usize) -> Self {
-        let state = start(page, out);
+    pub unsafe fn new(page: &'a [u8], out: *mut u8, len: usize, first_step: usize) -> Self {
+        let state = start(page, out, len);
         Pieces { page, next: offset(page, &state), done: 0, state, out, first_step }
     }
 }
@@ -70,7 +69,7 @@ impl<'a> Iterator for Pieces<'a> {
             let from = self.out.add(self.done);
             if has_long_offset(rest) {
                 // It may need output that isn't in the buffer.
-                decompress(self.page, self.out);
+                decompress(self.page, self.out, self.state.output_end.offset_from_unsigned(self.out));
                 (self.state.input, self.state.output) = (self.state.input_end, self.state.output_end);
             } else {
                 self.catch_up();
@@ -105,9 +104,9 @@ impl Pieces<'_> {
     }
 }
 
-fn start(page: &[u8], output: *mut u8) -> SnappyState {
+fn start(page: &[u8], output: *mut u8, len: usize) -> SnappyState {
     let mut reader = Reader::new(page);
-    let len = reader.varint() as usize;
+    require(reader.varint() == len as u64, "the header of a page and its data in Snappy have different sizes");
     let input = page[reader.pos..].as_ptr_range();
     SnappyState { input: input.start, input_end: input.end, output, output_end: output.wrapping_add(len), chunk: FIRST_CHUNK }
 }
@@ -367,13 +366,13 @@ pub mod tests {
         let (_guard, page) = Guarded::at_end(page, 64);
         let out = Guarded::new(expected.len() + SLACK);
         unsafe {
-            decompress(page, out.start());
+            decompress(page, out.start(), expected.len());
             assert!(from_raw_parts(out.start(), expected.len()) == expected, "{name}");
         }
         let in_pieces = |first_step: usize| {
             let out = Guarded::new(expected.len() + SLACK);
             let (mut all, mut in_place) = (Vec::<u8>::new(), 0);
-            for piece in unsafe { Pieces::new(page, out.start(), first_step) } {
+            for piece in unsafe { Pieces::new(page, out.start(), expected.len(), first_step) } {
                 match piece {
                     Piece::InPlace(bytes) => {
                         in_place += bytes.len();
@@ -409,7 +408,7 @@ pub mod tests {
         for i in [0, 2, 3, 4, 6] {
             let page = snap::raw::Encoder::new().compress_vec(&samples(LEN)[i]).unwrap();
             let ((_guard, page), out) = (Guarded::at_end(&page, 64), Guarded::new(LEN + SLACK));
-            let sizes: Vec<usize> = unsafe { Pieces::new(page, out.start(), FIRST_STEP) }.map(|piece| match piece {
+            let sizes: Vec<usize> = unsafe { Pieces::new(page, out.start(), LEN, FIRST_STEP) }.map(|piece| match piece {
                 Piece::InPlace(bytes) | Piece::Buffered(bytes) => bytes.len(),
             }).collect();
             assert!(sizes[0] <= FIRST_STEP + SLACK && sizes.len() <= 7, "sample {i}: {sizes:?}");

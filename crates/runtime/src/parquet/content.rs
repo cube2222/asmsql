@@ -1,12 +1,14 @@
 //! The values of a page as a stream of bytes, whether they are compressed or not.
 
 use super::{metadata::Codec, thrift::Reader};
-use crate::{snappy, zstd};
+use crate::{broken::require, snappy, zstd};
+use compiler::{DECODE_SLACK, LARGEST_GROUP, ROWS_PER_STEP};
 use std::slice::from_raw_parts;
 
-/// Bytes that must be readable after a page. The pipeline reads up to the end of a step, and so does
-/// Snappy, by 64 bytes.
-pub const PADDING: usize = 64;
+/// Bytes that must be readable after a page. The pipeline reads up to the end of a step, and kernels that decode values always take 8 of
+/// them. Snappy and zstd need 64 bytes.
+pub const PADDING: usize = 128;
+const _: () = assert!(LARGEST_GROUP + DECODE_SLACK <= PADDING && ROWS_PER_STEP * 8 <= PADDING);
 
 /// The most bytes that can be asked for at once. That's enough for all headers, and for 8 packed values.
 pub const MOST: usize = 64;
@@ -48,6 +50,8 @@ impl<'a> Iterator for Pieces<'a> {
 }
 
 pub struct Content<'a> {
+    /// How many bytes it has, including those that were read already.
+    len: usize,
     /// What's left of the current piece.
     at: *const u8,
     left: usize,
@@ -61,7 +65,12 @@ pub struct Content<'a> {
 
 impl<'a> Content<'a> {
     pub fn uncompressed(data: &'a [u8]) -> Self {
-        Content { at: data.as_ptr(), left: data.len(), literal: &[], pieces: None, joint: std::ptr::null_mut() }
+        Content { len: data.len(), at: data.as_ptr(), left: data.len(), literal: &[], pieces: None, joint: std::ptr::null_mut() }
+    }
+
+    /// How many bytes it has, including those that were read already. Nothing in it can be larger than that.
+    pub fn len(&self) -> usize {
+        self.len
     }
 
     /// `first_step` is about how much to decompress at first, see [`FIRST_STEP`].
@@ -70,15 +79,16 @@ impl<'a> Content<'a> {
     /// The buffer must not be used for anything else while the content is.
     pub unsafe fn in_steps(codec: Option<Codec>, data: &'a [u8], uncompressed_len: usize, first_step: usize, buffer: &mut Vec<u8>) -> Self {
         let Some(codec) = codec else { return Self::uncompressed(data) };
+        check_size(codec, data.len(), uncompressed_len);
         let joint = at_least(buffer, JOINT + uncompressed_len + SLACK);
         let pieces = unsafe {
             let out = joint.add(JOINT);
             match codec {
-                Codec::Snappy => Pieces::Snappy(snappy::Pieces::new(data, out, first_step)),
+                Codec::Snappy => Pieces::Snappy(snappy::Pieces::new(data, out, uncompressed_len, first_step)),
                 Codec::Zstd => Pieces::Zstd(zstd::Pieces::new(data, out, uncompressed_len, first_step)),
             }
         };
-        Content { at: joint, left: 0, literal: &[], pieces: Some(pieces), joint }
+        Content { len: uncompressed_len, at: joint, left: 0, literal: &[], pieces: Some(pieces), joint }
     }
 
     /// The same, but in one piece.
@@ -86,13 +96,24 @@ impl<'a> Content<'a> {
     /// # Safety
     /// The same as for [`Self::in_steps`].
     pub unsafe fn whole(codec: Option<Codec>, data: &'a [u8], uncompressed_len: usize, buffer: &mut Vec<u8>) -> Self {
+        unsafe { Self::with_room(codec, data, uncompressed_len, 0, buffer) }
+    }
+
+    /// The same, but the buffer has some more bytes after the content.
+    ///
+    /// # Safety
+    /// The same as for [`Self::in_steps`].
+    pub unsafe fn with_room(codec: Option<Codec>, data: &'a [u8], uncompressed_len: usize, room: usize, buffer: &mut Vec<u8>) -> Self {
         let Some(codec) = codec else { return Self::uncompressed(data) };
-        let out = at_least(buffer, uncompressed_len + PADDING.max(SLACK));
+        check_size(codec, data.len(), uncompressed_len);
+        let out = at_least(buffer, uncompressed_len + room.max(PADDING).max(SLACK));
         unsafe {
             match codec {
-                Codec::Snappy => snappy::decompress(data, out),
+                Codec::Snappy => snappy::decompress(data, out, uncompressed_len),
                 Codec::Zstd => zstd::decompress(data, out, uncompressed_len),
             }
+            // Kernels have written something there, and may not find anything that isn't from this page.
+            out.add(uncompressed_len).write_bytes(0, PADDING);
             Self::uncompressed(from_raw_parts(out, uncompressed_len))
         }
     }
@@ -106,16 +127,18 @@ impl<'a> Content<'a> {
     }
 
     /// Moves on by `n` bytes, which have to be in what `peek` returned.
+    #[inline(always)]
     pub fn skip(&mut self, n: usize) {
+        require(n <= self.left, TOO_SHORT);
         self.left -= n;
         self.at = self.at.wrapping_add(n);
     }
 
-    /// Moves on by `n` bytes, which must exist, in as many pieces as it takes.
+    /// Moves on by `n` bytes, in as many pieces as it takes.
     pub fn skip_far(&mut self, mut n: usize) {
         while n > 0 {
             let now = self.peek(1).len().min(n);
-            debug_assert!(now > 0, "the content ends too early");
+            require(now > 0, TOO_SHORT);
             self.skip(now);
             n -= now;
         }
@@ -201,11 +224,11 @@ impl<'a> Content<'a> {
         value
     }
 
-    /// Copies the next bytes, which must exist.
+    /// Copies the next bytes.
     pub fn copy_to(&mut self, mut out: &mut [u8]) {
         while !out.is_empty() {
             let bytes = self.peek(1);
-            debug_assert!(!bytes.is_empty(), "the content ends too early");
+            require(!bytes.is_empty(), TOO_SHORT);
             let n = bytes.len().min(out.len());
             let (now, later) = out.split_at_mut(n);
             now.copy_from_slice(&bytes[..n]);
@@ -214,6 +237,18 @@ impl<'a> Content<'a> {
         }
     }
 }
+
+/// How much memory a page needs is up to its header, so that has to be possible with what's there. Copies in Snappy have up to 64 bytes and take 3,
+/// and blocks in zstd have up to 128 KB and take 4.
+pub fn check_size(codec: Codec, compressed: usize, uncompressed: usize) {
+    let most = match codec {
+        Codec::Snappy => compressed * 64 / 3,
+        Codec::Zstd => (compressed / 4) << 17,
+    };
+    require(uncompressed <= most, "a page is larger than it can be");
+}
+
+const TOO_SHORT: &str = "a page has less in it than it should";
 
 /// The start of a buffer that has at least this many bytes.
 fn at_least(buffer: &mut Vec<u8>, len: usize) -> *mut u8 {

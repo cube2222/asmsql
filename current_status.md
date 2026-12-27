@@ -835,6 +835,8 @@ While several agents work at once (Kuba, 2026-12-23):
 
 **Adding an instruction** takes one entry in `crates/backend/src/inst.rs`. The tests against `clang` and with random programs then cover it automatically.
 
+**Limits that decide between two ways** are options, such as those in `GroupOptions`, so that random tests with small tables get to both. (Claude) Without that, two mistakes got past all tests on 2026-12-27.
+
 **Checking the tests with mistakes on purpose.** Break the code in a scratch copy of the repository, one place at a time, and see whether a test fails. All mistakes can be in a single build, each behind a number that's set from outside. This takes a lot of time, and only about one in ten has shown a gap in the tests so far, so there are limits. (Agreed with Kuba, 2026-12-26)
 
 - **15 to 20 mistakes for a piece of work,** where a wrong result would come silently. None that only make something slower. If the tests miss more than two of them, do more in the same area.

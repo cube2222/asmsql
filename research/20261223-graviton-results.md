@@ -152,6 +152,7 @@ Kuba asked how much of this comes from large pages, and how much from keeping me
 
 - **For a process with a single query,** the setting makes no difference, but the state does: in the bad one, sorting with 8 columns takes 382 instead of 96 ms, `string_agg` 269 instead of 53, and the window 129 instead of 79.
 - **What speaks against the setting:** a process with ten different queries, three times each, kept 3,115 instead of 2,462 MB, and still grew in the third round. And the best run of sorting 2 columns got 4% slower, though not the median.
+- **The same query again also adds up.** One of SQLStorm (job/34828), with a limit of 2 GB, takes 1.6 GB of real memory if it runs once in a process, 2.0 if it runs twice, 2.7 for 3 times, 3.75 for 5, and 4.1 for 8. The query itself stays below its limit. Why freed memory isn't used again better, nobody has looked at. (An agent measured this on 2026-12-27)
 - **How to see the state:** `thp_fault_fallback` and `compact_stall` in `/proc/vmstat` say how often Linux had no large page, and how often a program had to wait for one. During the measurement, they grew by 1 and 15 in the good state, and by 35,446 and 107,202 in the bad one. The careful benchmark records them for each part.
 
 ### How much memory it takes

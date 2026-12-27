@@ -70,6 +70,11 @@ impl Page {
     /// The same content, in Snappy without any copies.
     pub fn in_snappy(self) -> Page {
         let data = snappy(self.data.len() as u64, literals(&self.data));
+        self.compressed(data)
+    }
+
+    /// The same content, given what it is when it's compressed.
+    pub fn compressed(self, data: Vec<u8>) -> Page {
         Page { uncompressed_len: self.data.len() as i64, len: data.len() as i64, data, ..self }
     }
 

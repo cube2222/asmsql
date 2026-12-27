@@ -39,15 +39,18 @@ pub fn child(job: &str) {
     match kind {
         "place" => {
             let (name, _, make) = PLACES.iter().find(|(name, ..)| *name == rest).unwrap();
-            let Place { files, queries, is_mapped } = make();
-            check(name, &files, &queries, is_mapped, Filtering::Together);
+            let Place { files, before, queries, is_mapped } = make();
+            // Both ways to filter read columns in different ways.
+            for filtering in [Filtering::Together, Filtering::First] {
+                check(name, &files, &before, &queries, is_mapped, filtering);
+            }
         }
-        "file" => check(rest, &[std::fs::read(rest).unwrap()], &[], false, Filtering::Together),
+        "file" => check(rest, &[std::fs::read(rest).unwrap()], &[], &[], false, Filtering::Together),
         "random" => {
             let (start, end) = rest.split_once(' ').unwrap();
             for seed in start.parse::<u64>().unwrap()..end.parse().unwrap() {
                 let random::File { name, bytes, queries, filtering } = random::file(seed);
-                check(&name, &[bytes], &queries, false, filtering);
+                check(&name, &[bytes], &[], &queries, false, filtering);
             }
         }
         _ => unreachable!(),
@@ -67,19 +70,20 @@ const TRIES: usize = 20;
 type Results = Vec<(String, Option<Vec<Row>>)>;
 
 /// Runs all queries twice. If something is wrong, the process ends.
-fn check(name: &str, files: &[Vec<u8>], queries: &[String], is_mapped: bool, filtering: Filtering) {
+fn check(name: &str, files: &[Vec<u8>], before: &[String], queries: &[String], is_mapped: bool, filtering: Filtering) {
     println!("{MARK}file {name}");
     let paths: Vec<PathBuf> = (0..files.len()).map(|i| PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{}-{i}.parquet", std::process::id()))).collect();
-    if is_mapped {
-        files.iter().zip(&paths).for_each(|(bytes, path)| std::fs::write(path, bytes).unwrap());
-    }
-    let files: Vec<Arc<Vec<u8>>> = files.iter().cloned().map(Arc::new).collect();
     let run_all = |(side, pattern): (Side, u8)| {
+        let files: Vec<Vec<u8>> = files.iter().map(|file| if side == Side::Before { with_other_secret(file) } else { file.clone() }).collect();
+        if is_mapped {
+            files.iter().zip(&paths).for_each(|(bytes, path)| std::fs::write(path, bytes).unwrap());
+        }
+        let files: Vec<Arc<Vec<u8>>> = files.into_iter().map(Arc::new).collect();
         unsafe { libc::alarm(TIME_LIMIT) };
         // Panics are fine here, and only go into the report.
         set_hook(Box::new(|info| *PANIC.lock().unwrap() = info.to_string()));
         guard::protect(side, pattern);
-        let run = if is_mapped { run_mapped(&paths, queries) } else { run(&files, queries, filtering) };
+        let run = if is_mapped { run_mapped(&paths, queries) } else { run(&files, before, queries, filtering) };
         guard::stop_protecting();
         _ = take_hook();
         unsafe { libc::alarm(0) };
@@ -95,10 +99,7 @@ fn check(name: &str, files: &[Vec<u8>], queries: &[String], is_mapped: bool, fil
         println!("{MARK}query {query} -- {}", text.replace('\n', " "));
     }
     let first = runs.map(results);
-    let problem = difference(&first, || KINDS_OF_MEMORY.map(run_all).map(results)).or_else(|| {
-        let secret = SECRET.to_string();
-        format!("{:?}", first[0]).contains(&secret).then(|| "something from another file".into())
-    });
+    let problem = difference(&first, || KINDS_OF_MEMORY.map(run_all).map(results));
     if is_mapped {
         paths.iter().for_each(|path| std::fs::remove_file(path).unwrap());
     }
@@ -106,6 +107,16 @@ fn check(name: &str, files: &[Vec<u8>], queries: &[String], is_mapped: bool, fil
         println!("{MARK}problem {problem}");
         std::process::exit(0);
     }
+}
+
+fn with_other_secret(file: &[u8]) -> Vec<u8> {
+    let mut file = file.to_vec();
+    let mut at = 0;
+    while let Some(next) = file[at..].windows(8).position(|bytes| bytes == SECRET.to_le_bytes()) {
+        file[at + next..][..8].fill(b'_');
+        at += next + 8;
+    }
+    file
 }
 
 fn results(run: Vec<(String, Outcome)>) -> Results {
@@ -138,21 +149,24 @@ fn outcome<T>(run: impl FnOnce() -> Result<T, Error>) -> Result<T, Outcome> {
     }
 }
 
-fn run(files: &[Arc<Vec<u8>>], queries: &[String], filtering: Filtering) -> Vec<(String, Outcome)> {
+fn run(files: &[Arc<Vec<u8>>], before: &[String], queries: &[String], filtering: Filtering) -> Vec<(String, Outcome)> {
     // With a single thread, the results mostly don't depend on time.
     let mut engine = Engine::new(Options { threads: 1, query_memory: 512 << 20, enough_known: 0, filtering, ..Default::default() });
     let mut queries = queries.to_vec();
-    for (file, name) in files.iter().zip(["t", "u"]) {
+    for (number, file) in files.iter().enumerate() {
         match outcome(|| engine.open_storage(vec![Arc::new(InMemory(file.clone()))])) {
             Ok(table) => {
                 if queries.is_empty() {
                     let schema = table.schema();
                     queries = random::queries_for(&schema.names, &schema.facts.columns.iter().map(|column| column.ty).collect::<Vec<_>>(), &mut crate::common::Random(1));
                 }
-                engine.add(name, table)
+                engine.add(if number == 0 { "t".into() } else { format!("t{number}") }, table)
             }
             Err(outcome) => return vec![("opening it".into(), outcome)],
         }
+    }
+    for query in before {
+        engine.query(query).unwrap_or_else(|error| guard::end(&format!("{query}: {error}")));
     }
     run_queries(&engine, queries)
 }
@@ -225,6 +239,11 @@ impl Report {
             None if outcome.ends_with(" rows") => "rows",
             None => outcome,
         })
+    }
+
+    /// Whether all queries failed. Those that only count rows may not even notice that a column is broken.
+    pub fn only_fails(&self) -> bool {
+        self.queries.iter().all(|query| query.starts_with("SELECT count(*) FROM t -- ") || query.contains(" -- error: ") || query.contains(" -- panic: "))
     }
 
     /// Whether any query failed, which is fine if the file is broken.

@@ -9,12 +9,16 @@ use crate::{
     random_zstd::{sequence, with_any_matches},
 };
 
-/// A number and a text that no result may have. They are only where a broken file could reach them by mistake.
-pub const SECRET: i64 = 0x5ec2_e75e_c2e7;
+/// A number that's only where a broken file could reach it by mistake. It's another one in the second run, so everything that it leads to is
+/// different then.
+pub const SECRET: i64 = i64::from_le_bytes([b'^'; 8]);
 
+#[derive(Default)]
 pub struct Place {
-    /// The files of the tables `t`, `u` and so on.
+    /// The files of the tables `t`, `t1` and so on.
     pub files: Vec<Vec<u8>>,
+    /// Queries that have to work, and make sure that there's something in our memory.
+    pub before: Vec<String>,
     pub queries: Vec<String>,
     /// Whether files are mapped from a directory, and not read into buffers.
     pub is_mapped: bool,
@@ -25,6 +29,8 @@ pub struct Place {
 pub enum Expected {
     /// The query can return anything or fail.
     Safe,
+    /// Everything that reads its columns has to fail.
+    Error,
     /// The file is valid.
     Works,
 }
@@ -33,30 +39,30 @@ use Expected::*;
 /// All places, by their names.
 pub const PLACES: &[(&str, Expected, fn() -> Place)] = &[
     // Writes outside of a buffer.
-    ("snappy with more output than the header says", Safe, || of(vec![Chunk { codec: SNAPPY, ..chunk(INT64, vec![too_long().claiming(800)]) }], 100)),
-    ("text in snappy with more output than the header says", Safe, || {
+    ("snappy with more output than the header says", Error, || of(vec![Chunk { codec: SNAPPY, ..chunk(INT64, vec![too_long().claiming(800)]) }], 100)),
+    ("text in snappy with more output than the header says", Error, || {
         let page = data_page(1, PLAIN, snappy(1 << 20, literals(&vec![b'a'; 1 << 20]))).claiming(100);
         of(vec![Chunk { codec: SNAPPY, ..chunk(BYTE_ARRAY, vec![page]) }], 1)
     }),
-    ("negative size with snappy", Safe, || of(vec![Chunk { codec: SNAPPY, ..chunk(INT64, vec![too_long().claiming(1000 - ROOM)]) }], 100)),
-    ("negative size with zstd", Safe, || {
+    ("negative size with snappy", Error, || of(vec![Chunk { codec: SNAPPY, ..chunk(INT64, vec![too_long().claiming(1000 - ROOM)]) }], 100)),
+    ("negative size with zstd", Error, || {
         // The same byte many times.
         let page = data_page(100, PLAIN, zstd(&[(1, 100_000, vec![7])])).claiming(1000 - ROOM);
         of(vec![Chunk { codec: ZSTD, ..chunk(INT64, vec![page]) }], 100)
     }),
-    ("levels that are longer than the page", Safe, || {
+    ("levels that are longer than the page", Error, || {
         let levels = [varint(100 << 1), vec![1], vec![0; 50_000]].concat();
         let len = levels.len() as i64;
         let page = data_page_v2(100, PLAIN, levels, snappy(100_000, literals(&vec![0; 100_000]))).claiming(len + 1000 - ROOM);
         of(vec![Chunk { codec: SNAPPY, optional: true, ..chunk(INT64, vec![page]) }], 100)
     }),
-    ("shared lengths of more than 4 GB", Safe, || {
+    ("shared lengths of more than 4 GB", Error, || {
         // Each of them is fine, but the sum doesn't fit in 32 bits.
         let len = (1 << 32) / 2047 + 1;
         let (shared, lengths) = ([vec![0], vec![len; 2047]].concat(), [vec![len], vec![0; 2047]].concat());
         of(vec![chunk(BYTE_ARRAY, vec![data_page(2048, DELTA_BYTE_ARRAY, [delta(&shared), delta(&lengths), vec![b'a'; len as usize]].concat())])], 2048)
     }),
-    ("four zstd streams for one literal", Safe, || {
+    ("four zstd streams for one literal", Error, || {
         let (text, page) = coded_literals(100_000);
         let mut blocks = blocks(&page);
         // The same codes as before, four streams, one literal, 10 bytes, the lengths of three streams, a byte for each, and no sequences.
@@ -68,76 +74,104 @@ pub const PLACES: &[(&str, Expected, fn() -> Place)] = &[
         let runs = [varint(3000 << 1), vec![200]].concat();
         booleans(data_page(3000, RLE, [&(runs.len() as u32).to_le_bytes()[..], &runs].concat()))
     }),
-    ("true and false as differences", Safe, || booleans(data_page(3000, DELTA_BINARY_PACKED, delta(&[-1_000_000; 3000])))),
-    ("dictionary with 2^61 values", Safe, || {
+    ("true and false as differences", Error, || booleans(data_page(3000, DELTA_BINARY_PACKED, delta(&[-1_000_000; 3000])))),
+    ("dictionary with 2^61 values", Error, || {
         let pages = vec![dictionary((1 << 61) + 1000, numbers(0..1000)), data_page(8, RLE_DICTIONARY, codes(&[1; 8], 10))];
         of(vec![Chunk { type_len: 8, meaning: Some(5), digits: (18, 2), ..chunk(FIXED_LEN_BYTE_ARRAY, pages) }], 8)
     }),
-    ("codes with 110 bits", Safe, || {
-        let pages = vec![dictionary(4, numbers([1 << 45, 1, 2, 3])), data_page(16, RLE_DICTIONARY, [vec![110], varint(2 << 1 | 1), vec![0; 220]].concat())];
-        after_split(chunk(INT64, pages), 16)
+    ("codes for numbers with too many bits", Error, || {
+        too_many_bits(33, INT64, |width| vec![dictionary(4, numbers([1 << 45, 1, 2, 3])), data_page(16, RLE_DICTIONARY, [vec![width], varint(2 << 1 | 1), vec![0; 2 * width as usize]].concat())])
     }),
-    ("differences with 77 bits", Safe, || {
-        let page = data_page(100, DELTA_BINARY_PACKED, [varint(128), varint(1), varint(100), zigzag(1 << 45), vec![0, 77], vec![0; 77 * 16]].concat());
-        after_split(chunk(INT64, vec![page]), 100)
+    ("codes for text with too many bits", Error, || {
+        let entry = || dictionary(1, texts([(5, &b"hello"[..])]));
+        too_many_bits(33, BYTE_ARRAY, |width| vec![entry(), data_page(16, RLE_DICTIONARY, [vec![width], varint(2 << 1 | 1), vec![0; 2 * width as usize]].concat())])
     }),
-    ("miniblocks with 4 values", Safe, || {
+    ("differences with too many bits", Error, || {
+        too_many_bits(65, INT64, |width| vec![data_page(100, DELTA_BINARY_PACKED, [varint(128), varint(1), varint(100), zigzag(1 << 45), vec![0, width], vec![0; width as usize * 16]].concat())])
+    }),
+    ("miniblocks with 4 values", Error, || {
         let page = data_page(100, DELTA_BINARY_PACKED, [varint(128), varint(32), varint(100), zigzag(5), vec![0], vec![8; 32], vec![1; 128]].concat());
         of(vec![chunk(INT64, vec![page])], 100)
     }),
     // Reads that can end up in a result.
-    ("codes far beyond a dictionary with numbers", Safe, || {
+    ("codes far beyond a dictionary with numbers", Error, || {
         let pages = vec![dictionary(100, numbers(0..100)), data_page(16, RLE_DICTIONARY, codes(&[1, 50_000_000, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15], 32))];
         of(vec![chunk(INT64, pages)], 16)
     }),
-    ("repeated code beyond a dictionary with numbers", Safe, || {
+    ("repeated code beyond a dictionary with numbers", Error, || {
         let pages = vec![dictionary(100, numbers(0..100)), data_page(16, RLE_DICTIONARY, repeated(50_000_000, 16, 32))];
         of(vec![chunk(INT64, pages)], 16)
     }),
-    ("codes beyond a dictionary with text", Safe, || {
+    ("codes beyond a dictionary with text", Error, || {
         let pages = vec![dictionary(1, texts([(5, &b"hello"[..])])), data_page(16, RLE_DICTIONARY, codes(&[0, 1, 2, 3, 4, 100, 200, 255, 0, 0, 0, 0, 0, 0, 0, 0], 8))];
         of(vec![chunk(BYTE_ARRAY, pages)], 16)
     }),
-    ("codes far beyond a dictionary with text", Safe, || {
+    ("codes far beyond a dictionary with text", Error, || {
         let pages = vec![dictionary(1, texts([(5, &b"hello"[..])])), data_page(16, RLE_DICTIONARY, repeated(0x7fff_ffff, 16, 32))];
         of(vec![chunk(BYTE_ARRAY, pages)], 16)
     }),
+    ("codes beyond a dictionary with text, in a few rows", Error, || {
+        let mut all = vec![0; 2048];
+        all[5] = 50_000_000;
+        let pages = vec![dictionary(1, texts([(5, &b"hello"[..])])), data_page(2048, RLE_DICTIONARY, codes(&all, 32))];
+        let chunks = vec![chunk(BYTE_ARRAY, pages), chunk(INT64, vec![data_page(2048, PLAIN, numbers(0..2048))])];
+        Place { queries: strings(&["SELECT a FROM t WHERE b = 5", "SELECT upper(a) FROM t WHERE b BETWEEN 3 AND 7"]), ..of(chunks, 2048) }
+    }),
+    ("codes just beyond a dictionary with numbers", Safe, || {
+        // Another dictionary with more values was in the same buffer before.
+        let with = |entries: Vec<i64>, all: &[u64], width| {
+            let pages = vec![dictionary(entries.len() as i64, numbers(entries)).in_snappy(), data_page(all.len() as i64, RLE_DICTIONARY, codes(all, width)).in_snappy()];
+            file(vec![(all.len() as i64, vec![Chunk { codec: SNAPPY, ..chunk(INT64, pages) }])])
+        };
+        after_secret(with(vec![SECRET; 100], &[1; 8], 7), with(vec![3; 33], &(0..64).collect::<Vec<_>>(), 6))
+    }),
     ("codes without a dictionary", Safe, || {
         // Those of the table before are still in a buffer.
-        let secret = format!("a text with the number {SECRET}");
-        let entries = texts([(secret.len() as u32, secret.as_bytes()); 16]);
+        let secret = numbers([SECRET; 4]);
+        let entries = texts([(secret.len() as u32, &secret[..]); 16]);
         let page = data_page(8, RLE_DICTIONARY, codes(&[5; 8], 4)).in_snappy();
         let of = |pages| file(vec![(8, vec![Chunk { codec: SNAPPY, ..chunk(BYTE_ARRAY, pages) }])]);
-        Place { files: vec![of(vec![dictionary(16, entries).in_snappy(), page.clone()]), of(vec![page])], queries: strings(&["SELECT count(DISTINCT a) FROM t", "SELECT a FROM u"]), is_mapped: false }
+        Place { files: vec![of(vec![dictionary(16, entries).in_snappy(), page.clone()]), of(vec![page])], before: strings(&["SELECT count(DISTINCT a) FROM t"]), queries: strings(&["SELECT a FROM t1"]), is_mapped: false }
     }),
-    ("plain text beyond the page", Safe, || of(vec![chunk(BYTE_ARRAY, vec![data_page(2, PLAIN, texts([(5, &b"hello"[..]), (100_000, b"")]))])], 2)),
-    ("fewer plain texts than rows", Safe, || of(vec![chunk(BYTE_ARRAY, vec![data_page(2000, PLAIN, texts([(5, &b"hello"[..])]))])], 2000)),
-    ("no plain texts in a page", Safe, || of(vec![Chunk { codec: SNAPPY, ..chunk(BYTE_ARRAY, vec![data_page_v2(2000, PLAIN, vec![], vec![])]) }], 2000)),
-    ("no texts after their lengths", Safe, || of(vec![chunk(BYTE_ARRAY, vec![data_page(10, DELTA_LENGTH_BYTE_ARRAY, vec![])])], 10)),
-    ("lengths of text beyond the page", Safe, || of(vec![chunk(BYTE_ARRAY, vec![data_page(2, DELTA_LENGTH_BYTE_ARRAY, [delta(&[5, 100_000]), b"hello".to_vec()].concat())])], 2)),
-    ("lengths of text beyond the page, in pieces", Safe, || {
+    ("plain text beyond the page", Error, || of(vec![chunk(BYTE_ARRAY, vec![data_page(2, PLAIN, texts([(5, &b"hello"[..]), (100_000, b"")]))])], 2)),
+    ("fewer plain texts than rows", Error, || of(vec![chunk(BYTE_ARRAY, vec![data_page(2000, PLAIN, texts([(5, &b"hello"[..])]))])], 2000)),
+    ("no plain texts in a page", Error, || of(vec![Chunk { codec: SNAPPY, ..chunk(BYTE_ARRAY, vec![data_page_v2(2000, PLAIN, vec![], vec![])]) }], 2000)),
+    ("no texts after their lengths", Error, || of(vec![chunk(BYTE_ARRAY, vec![data_page(10, DELTA_LENGTH_BYTE_ARRAY, vec![])])], 10)),
+    ("lengths of text beyond the page", Error, || of(vec![chunk(BYTE_ARRAY, vec![data_page(2, DELTA_LENGTH_BYTE_ARRAY, [delta(&[5, 100_000]), b"hello".to_vec()].concat())])], 2)),
+    ("lengths of text beyond the page, in pieces", Error, || {
         // Long literals stay where they are, so this has two pieces.
         let mut random = Random(1);
         let content = [delta(&[60_000, 60_000, 60_000, 60_000]), (0..130_000).map(|_| random.next() as u8).collect()].concat();
         let page = data_page(4, DELTA_LENGTH_BYTE_ARRAY, snap::raw::Encoder::new().compress_vec(&content).unwrap()).claiming(content.len() as i64);
         of(vec![Chunk { codec: SNAPPY, ..chunk(BYTE_ARRAY, vec![page]) }], 4)
     }),
-    ("shared bytes before the first text", Safe, || {
+    ("shared bytes before the first text", Error, || {
         of(vec![chunk(BYTE_ARRAY, vec![data_page(2, DELTA_BYTE_ARRAY, [delta(&[100_000, 0]), delta(&[0, 5]), b"hello".to_vec()].concat())])], 2)
     }),
-    ("shared bytes after a short text", Safe, || {
+    ("shared bytes after a short text", Error, || {
         let pages = vec![data_page(3000, DELTA_BYTE_ARRAY, [delta(&vec![100_000; 3000]), delta(&vec![0; 3000])].concat())];
         of(vec![chunk(BYTE_ARRAY, pages)], 3000)
     }),
     // All texts together have enough for these.
-    ("a few shared bytes before the first text", Safe, || shared_by_one_of(0)),
-    ("a few shared bytes after a short text", Safe, || shared_by_one_of(199)),
-    ("snappy offset before the page", Safe, || {
+    ("a few shared bytes before the first text", Error, || shared_by_one_of(0, 1500)),
+    ("a few shared bytes after a short text", Error, || shared_by_one_of(199, 1500)),
+    ("nearly 4 GB of shared bytes", Error, || shared_by_one_of(100, u32::MAX as i64)),
+    ("snappy offset before the page", Error, || {
         let elements = [literals(&[1; 48]), copy(60_000, 64).repeat(100)].concat();
         of(vec![Chunk { codec: SNAPPY, ..chunk(INT64, vec![data_page(800, PLAIN, snappy(6448, elements)).claiming(6448)]) }], 800)
     }),
-    ("zstd distance before the page", Safe, || far_matches(&[(48, 1_000_000, 2000), (0, 900_000, 4000)])),
-    ("zstd distance below zero", Safe, || {
+    ("zstd distance before the page", Error, || far_matches(&[(48, 1_000_000, 2000), (0, 900_000, 4000)])),
+    // Kernels for short matches are chosen by the ones that come first.
+    ("short zstd distance before the page", Error, || far_matches(&[vec![(48, 20, 10)], vec![(0, 20, 10); 200], vec![(3, 900_000, 11)]].concat())),
+    ("longer zstd distance before the page", Error, || far_matches(&[vec![(48, 20, 20)], vec![(0, 20, 20); 200], vec![(4, 900_000, 20)]].concat())),
+    ("zstd distance before the page after sorted numbers", Error, || far_matches(&[vec![(48, 8, 8)], vec![(1, 8, 7); 200], vec![(1, 900_000, 7)]].concat())),
+    ("zstd distance of zero", Error, || {
+        // It would copy what's in the buffer already. There are no literals, the offset stands for the last distance minus 1, and 34 bytes.
+        let sequences = [0, 1, 0b0101_0100, 0, 1, 31, 0b11];
+        let zero = data_page(10, PLAIN, zstd(&[(0, 46, vec![7; 46]), (COMPRESSED, sequences.len(), sequences.to_vec())])).claiming(80);
+        after_secret(secret_numbers(), file(vec![(10, vec![Chunk { codec: ZSTD, ..chunk(INT64, vec![zero]) }])]))
+    }),
+    ("zstd distance below zero", Error, || {
         // The last distance minus 1, which is 0 at first, and then as large as it can be. There are no literals, and all sequences have the
         // same symbols: 0 literals, 3 as the offset, for which one more bit is needed, and 34 bytes.
         const COUNT: usize = 1000;
@@ -156,8 +190,29 @@ pub const PLACES: &[(&str, Expected, fn() -> Place)] = &[
         let block = [&(kind | 3 << 2 | 100_000 << 4 | size << 22).to_le_bytes()[..5], &block[3..]].concat();
         of(vec![Chunk { codec: ZSTD, ..chunk(INT64, vec![data_page(12_500, PLAIN, zstd(&[(COMPRESSED, block.len(), block)])).claiming(100_000)]) }], 12_500)
     }),
-    ("split bytes of too few values", Safe, || of(vec![chunk(INT64, vec![data_page(2000, BYTE_STREAM_SPLIT, vec![1; 80])])], 2000)),
-    ("chunk before the file", Safe, || {
+    ("split bytes of too few values", Error, || of(vec![chunk(INT64, vec![data_page(2000, BYTE_STREAM_SPLIT, vec![1; 80])])], 2000)),
+    // The last group doesn't have to be complete, so what's missing comes from after the page.
+    ("differences that are cut short, in snappy", Safe, || {
+        // With copies, or the numbers would be used right where they are.
+        let in_snappy = |page: Page| {
+            let data = snap::raw::Encoder::new().compress_vec(&page.data).unwrap();
+            Chunk { codec: SNAPPY, ..chunk(INT64, vec![page.compressed(data)]) }
+        };
+        after_secret(secret_numbers(), file(vec![(17, vec![in_snappy(cut_short())])]))
+    }),
+    ("differences that are cut short, in zstd", Safe, || cut_short_in_zstd(1)),
+    ("differences that are cut short, in several pages with zstd", Safe, || cut_short_in_zstd(8)),
+    ("differences that end after a whole group", Works, || {
+        // The value after them is only written with the next group, which some writers leave out.
+        let page = data_page(9, DELTA_BINARY_PACKED, [varint(128), varint(1), varint(9), zigzag(1 << 40), vec![2, 64], numbers([5; 8])].concat());
+        of(vec![chunk(INT64, vec![page])], 9)
+    }),
+    ("fewer numbers with differences than rows", Error, || of(vec![chunk(INT64, vec![data_page(1000, DELTA_BINARY_PACKED, delta(&[5; 10]))])], 1000)),
+    ("a run of levels that's longer than what's there", Error, || {
+        let page = data_page_v2(800, PLAIN, [varint(100 << 1 | 1), vec![0; 10]].concat(), vec![]);
+        of(vec![Chunk { optional: true, ..chunk(INT64, vec![page]) }], 800)
+    }),
+    ("chunk before the file", Error, || {
         // The other file ends with a page that has the secret. It's mapped right before the first one, and that's where the chunk is.
         let page = file(vec![(8, vec![chunk(INT64, vec![data_page(8, PLAIN, numbers([SECRET; 8]))])])]);
         let page = &page[4..4 + page[4..].windows(8).rposition(|bytes| bytes == SECRET.to_le_bytes()).unwrap() + 8];
@@ -166,12 +221,12 @@ pub const PLACES: &[(&str, Expected, fn() -> Place)] = &[
         let place = Chunk { range: Some((-((page.len() + after) as i64), page.len() as i64)), ..chunk(INT64, vec![]) };
         // Both have the same size, or there could be other places for one of them.
         let more = chunk(INT64, vec![data_page(8, PLAIN, vec![0; 60_000])]);
-        Place { files: vec![file(vec![(8, vec![place, more])]), secret], queries: strings(&["SELECT a FROM t"]), is_mapped: true }
+        Place { files: vec![file(vec![(8, vec![place, more])]), secret], before: vec![], queries: strings(&["SELECT a FROM t"]), is_mapped: true }
     }),
-    ("chunk after the file", Safe, || of(vec![Chunk { range: Some((1 << 40, 100)), ..chunk(INT64, vec![]) }], 10)),
-    ("chunk with a negative size", Safe, || of(vec![Chunk { range: Some((4, -4)), ..chunk(INT64, vec![]) }], 10)),
+    ("chunk after the file", Error, || of(vec![Chunk { range: Some((1 << 40, 100)), ..chunk(INT64, vec![]) }], 10)),
+    ("chunk with a negative size", Error, || of(vec![Chunk { range: Some((4, -4)), ..chunk(INT64, vec![]) }], 10)),
     // Reads that can only crash.
-    ("too many zstd sequences", Safe, || {
+    ("too many zstd sequences", Error, || {
         let mut random = Random(2);
         let mut data: Vec<u8> = (0..500).map(|_| random.next() as u8).collect();
         let mut sequences = vec![];
@@ -187,81 +242,94 @@ pub const PLACES: &[(&str, Expected, fn() -> Place)] = &[
         block[at..at + 2].fill(254);
         of(vec![Chunk { codec: ZSTD, ..chunk(INT64, vec![data_page(100, PLAIN, zstd(&[(COMPRESSED, block.len(), block)])).claiming(data.len() as i64)]) }], 100)
     }),
-    ("fewer zstd literals than sequences need", Safe, || {
-        let data = vec![7; 130_000];
-        let page = with_any_matches(&data, &[sequence(1, 60_000, 5000), sequence(1, 60_000, 5000), sequence(0, 0, 0)], true, &mut |_| 0);
-        let block = blocks(&page).into_iter().find(|block| block.0 == COMPRESSED).expect("it's compressed").2;
+    ("fewer zstd literals than sequences need", Error, || {
+        let block = many_literals();
         // Only 4000 literals, which are all the same, and the same sequences.
         let block = [&(1 | 1 << 2 | 4000_u16 << 4).to_le_bytes()[..], &[7], &block[crate::changes::literals_len(&block)..]].concat();
-        let page = data_page(100, PLAIN, zstd(&[(COMPRESSED, block.len(), block)])).claiming(data.len() as i64);
-        of(vec![Chunk { codec: ZSTD, ..chunk(INT64, vec![page]) }], 100)
+        of(vec![Chunk { codec: ZSTD, ..chunk(INT64, vec![data_page(100, PLAIN, zstd(&[(COMPRESSED, block.len(), block)])).claiming(130_000)]) }], 100)
+    }),
+    ("fewer zstd literals than sequences need, at the end of a file", Error, || {
+        let block = many_literals();
+        // These aren't compressed, so they are used where they are.
+        let block = [&[20 << 3][..], &[7; 20], &block[crate::changes::literals_len(&block)..]].concat();
+        // Only larger buffers are protected, so there's another page in the same column.
+        let pages = vec![data_page(100, PLAIN, zstd(&[(0, 800, vec![0; 800])])).claiming(800), data_page(100, PLAIN, zstd(&[(COMPRESSED, block.len(), block)])).claiming(130_000)];
+        of(vec![Chunk { codec: ZSTD, ..chunk(INT64, pages) }], 200)
     }),
     ("old timestamps at the end of a file", Works, || {
         let timestamps: Vec<u8> = (0..1001).flat_map(|i| [&(i * 1000_i64).to_le_bytes()[..], &2_440_588_i32.to_le_bytes()].concat()).collect();
         of(vec![chunk(INT96, vec![data_page(1001, PLAIN, timestamps)])], 1001)
     }),
     // No end, or too much memory.
-    ("fewer numbers than rows", Safe, || of(vec![chunk(INT64, vec![data_page(1000, PLAIN, numbers(0..10))])], 1000)),
-    ("fewer narrow decimals than rows", Safe, || {
+    ("fewer numbers than rows", Error, || of(vec![chunk(INT64, vec![data_page(1000, PLAIN, numbers(0..10))])], 1000)),
+    ("fewer narrow decimals than rows", Error, || {
         of(vec![Chunk { type_len: 5, meaning: Some(5), digits: (10, 2), ..chunk(FIXED_LEN_BYTE_ARRAY, vec![data_page(1000, PLAIN, vec![0; 50])]) }], 1000)
     }),
-    ("levels that are longer than what's there", Safe, || {
+    ("levels that are longer than what's there", Error, || {
         let content = [&[0xff; 4][..], &varint(10 << 1), &[1], &numbers(0..10)].concat();
         of(vec![Chunk { optional: true, ..chunk(INT64, vec![data_page(10, PLAIN, content)]) }], 10)
     }),
-    ("miniblocks without values", Safe, || {
+    ("miniblocks without values", Error, || {
         let page = data_page(100, DELTA_BINARY_PACKED, [varint(1), varint(2), varint(100), zigzag(5), vec![0; 100]].concat());
         of(vec![chunk(INT64, vec![page])], 100)
     }),
-    ("2^40 miniblocks", Safe, || {
+    ("2^40 miniblocks", Error, || {
         let page = data_page(100, DELTA_BINARY_PACKED, [varint(1 << 47), varint(1 << 40), varint(100), zigzag(5), vec![0; 100]].concat());
         of(vec![chunk(INT64, vec![page])], 100)
     }),
-    ("2^40 lengths", Safe, || {
+    ("2^40 lengths", Error, || {
         let lengths = [varint(1 << 47), varint(1), varint(1 << 40), zigzag(5), vec![0; 100]].concat();
         let page = data_page(100, DELTA_LENGTH_BYTE_ARRAY, lengths);
         of(vec![Chunk { meaning: Some(5), digits: (10, 2), ..chunk(BYTE_ARRAY, vec![page]) }], 100)
     }),
-    ("dictionary with 2^40 texts", Safe, || {
+    ("dictionary with 2^40 texts", Error, || {
         let pages = vec![dictionary(1 << 40, texts([(5, &b"hello"[..])])), data_page(8, RLE_DICTIONARY, codes(&[0; 8], 1))];
         of(vec![chunk(BYTE_ARRAY, pages)], 8)
     }),
-    ("pages that claim to have 2 GB", Safe, || {
+    ("dictionary with 2^31 numbers", Error, || {
+        let pages = vec![dictionary(i32::MAX as i64, numbers([5])), data_page(8, RLE_DICTIONARY, codes(&[0; 8], 1))];
+        of(vec![chunk(INT64, pages)], 8)
+    }),
+    ("dictionary with 2^31 texts", Error, || {
+        let pages = vec![dictionary(i32::MAX as i64, texts([(5, &b"hello"[..])])), data_page(8, RLE_DICTIONARY, codes(&[0; 8], 1))];
+        of(vec![chunk(BYTE_ARRAY, pages)], 8)
+    }),
+    ("pages that claim to have 2 GB", Error, || {
         let page = || data_page(10, PLAIN, snappy(i32::MAX as u64, literals(&numbers(0..10)))).claiming(i32::MAX as i64);
         let chunks = (0..3).map(|_| Chunk { codec: SNAPPY, ..chunk(INT64, vec![page()]) }).collect();
         Place { queries: strings(&["SELECT a, b, c FROM t"]), ..of(chunks, 10) }
     }),
-    ("negative number of values in a page", Safe, || of(vec![chunk(INT64, vec![data_page(-1, PLAIN, numbers(0..10))])], 10)),
-    ("skipping a field backwards", Safe, || {
+    ("negative number of values in a page", Error, || of(vec![chunk(INT64, vec![data_page(-1, PLAIN, numbers(0..10))])], 10)),
+    ("skipping a field backwards", Error, || {
         // The field 100 with bytes, whose length wraps around to its own start.
         let field = [vec![0x08], zigzag(100), varint(-13_i64 as u64)].concat();
-        Place { files: vec![with_footer(b"PAR1".to_vec(), &field)], queries: strings(&ALL), is_mapped: false }
+        Place { files: vec![with_footer(b"PAR1".to_vec(), &field)], queries: strings(&ALL), ..Default::default() }
     }),
-    ("list with 2^60 numbers", Safe, || {
+    ("list with 2^60 numbers", Error, || {
         let field = [vec![0x19, 0xf3], varint(1 << 60)].concat();
-        Place { files: vec![with_footer(b"PAR1".to_vec(), &field)], queries: strings(&ALL), is_mapped: false }
+        Place { files: vec![with_footer(b"PAR1".to_vec(), &field)], queries: strings(&ALL), ..Default::default() }
     }),
-    ("list with 2^40 row groups", Safe, || {
+    ("list with 2^40 row groups", Error, || {
         let field = [vec![0x49, 0xfc], varint(1 << 40)].concat();
-        Place { files: vec![with_footer(b"PAR1".to_vec(), &field)], queries: strings(&ALL), is_mapped: false }
+        Place { files: vec![with_footer(b"PAR1".to_vec(), &field)], queries: strings(&ALL), ..Default::default() }
     }),
-    ("a million nested structs", Safe, || Place { files: vec![with_footer(b"PAR1".to_vec(), &[0x1c; 1_000_000])], queries: strings(&ALL), is_mapped: false }),
-    ("a million nested columns", Safe, || {
+    ("a million nested structs", Error, || Place { files: vec![with_footer(b"PAR1".to_vec(), &[0x1c; 1_000_000])], queries: strings(&ALL), ..Default::default() }),
+    ("a million nested columns", Error, || {
         let nested = (0..1_000_000).map(|_| Struct::new().i32(3, 1).binary(4, b"a").i32(5, 1)).collect();
         let footer = Struct::new().structs(2, nested).end();
-        Place { files: vec![with_footer(b"PAR1".to_vec(), &footer)], queries: strings(&ALL), is_mapped: false }
+        Place { files: vec![with_footer(b"PAR1".to_vec(), &footer)], queries: strings(&ALL), ..Default::default() }
     }),
-    ("2^60 rows without pages", Safe, || of(vec![chunk(INT64, vec![data_page(10, PLAIN, numbers(0..10))])], 1 << 60)),
-    ("2^60 rows with a single run", Safe, || of(vec![chunk(INT64, vec![dictionary(1, numbers([5])), data_page(1 << 60, RLE_DICTIONARY, repeated(0, 1 << 60, 1))])], 1 << 60)),
-    ("more nulls than rows", Safe, || {
+    ("2^60 rows without pages", Error, || of(vec![chunk(INT64, vec![data_page(10, PLAIN, numbers(0..10))])], 1 << 60)),
+    ("2^60 rows with a single run", Error, || of(vec![chunk(INT64, vec![dictionary(1, numbers([5])), data_page(1 << 60, RLE_DICTIONARY, repeated(0, 1 << 60, 1))])], 1 << 60)),
+    ("more nulls than rows", Error, || {
         let page = data_page(10, PLAIN, [&(varint(10 << 1).len() as u32 + 1).to_le_bytes()[..], &varint(10 << 1), &[1], &numbers(0..10)].concat());
         of(vec![Chunk { optional: true, nulls: Some(1000), ..chunk(INT64, vec![page]) }], 10)
     }),
     // Types that don't make sense, or don't fit.
-    ("decimals with 200 digits after the point", Safe, || of(vec![Chunk { meaning: Some(5), digits: (5, 200), ..chunk(INT64, vec![data_page(10, PLAIN, numbers(0..10))]) }], 10)),
+    ("decimals with 200 digits after the point", Error, || of(vec![Chunk { meaning: Some(5), digits: (5, 200), ..chunk(INT64, vec![data_page(10, PLAIN, numbers(0..10))]) }], 10)),
     ("decimals with more digits than they claim", Safe, || of(vec![Chunk { meaning: Some(5), digits: (3, 2), ..chunk(INT64, vec![data_page(10, PLAIN, numbers([i64::MIN; 10]))]) }], 10)),
-    ("decimals without bytes", Safe, || of(vec![Chunk { meaning: Some(5), digits: (3, 2), ..chunk(FIXED_LEN_BYTE_ARRAY, vec![data_page(10, PLAIN, vec![])]) }], 10)),
-    ("decimals with a negative size", Safe, || of(vec![Chunk { type_len: -8, meaning: Some(5), digits: (3, 2), ..chunk(FIXED_LEN_BYTE_ARRAY, vec![data_page(10, PLAIN, vec![0; 100])]) }], 10)),
+    ("decimals without bytes", Error, || of(vec![Chunk { meaning: Some(5), digits: (3, 2), ..chunk(FIXED_LEN_BYTE_ARRAY, vec![data_page(10, PLAIN, vec![])]) }], 10)),
+    ("decimals with a negative size", Error, || of(vec![Chunk { type_len: -8, meaning: Some(5), digits: (3, 2), ..chunk(FIXED_LEN_BYTE_ARRAY, vec![data_page(10, PLAIN, vec![0; 100])]) }], 10)),
     ("bounds that are wrong", Safe, || {
         let values = (0..3000_i64).map(|i| i.wrapping_mul(0x1234_5678_9abc_def1).rotate_left(i as u32));
         of(vec![with_wrong_bounds(chunk(INT64, vec![data_page(3000, PLAIN, numbers(values))]))], 3000)
@@ -308,7 +376,7 @@ fn strings(queries: &[&str]) -> Vec<String> {
 
 /// A single row group.
 fn of(chunks: Vec<Chunk>, rows: i64) -> Place {
-    Place { files: vec![file(vec![(rows, chunks)])], queries: strings(&ALL), is_mapped: false }
+    Place { files: vec![file(vec![(rows, chunks)])], queries: strings(&ALL), ..Default::default() }
 }
 
 /// A page with 1 MB of numbers in Snappy.
@@ -376,16 +444,65 @@ fn booleans(page: Page) -> Place {
     Place { queries, ..of(vec![chunk(BOOLEAN, vec![page]), chunk(BYTE_ARRAY, vec![text])], 3000) }
 }
 
-/// Another column makes sure that the kernel exists which a width that's too large would select.
-fn after_split(chunk_with_width: Chunk, rows: i64) -> Place {
-    let split = chunk(INT64, vec![data_page(rows, BYTE_STREAM_SPLIT, vec![0; rows as usize * 8])]);
-    Place { queries: strings(&["SELECT a FROM t", "SELECT b FROM t", "SELECT sum(b) FROM t"]), ..of(vec![split, chunk_with_width], rows) }
+/// A column in a file of its own for each number of bits from this one on. They would select a kernel for something else, so the first file makes sure
+/// that most of these exist.
+fn too_many_bits(from: u8, physical: i64, pages: impl Fn(u8) -> Vec<Page>) -> Place {
+    // All numbers of bits that differences can have, each for 8 values.
+    let widths: Vec<u8> = (0..=64).collect();
+    let deltas = [varint(65 * 8), varint(65), varint(65 * 8 + 1), zigzag(1), vec![0], widths.clone(), vec![0; widths.iter().map(|width| *width as usize).sum()]].concat();
+    const ROWS: usize = 65 * 8 + 1;
+    let levels = [varint((ROWS as u64) << 1), vec![1]].concat();
+    let some = || codes(&(0..ROWS as u64).map(|i| i % 2).collect::<Vec<_>>(), 1);
+    let chunks = vec![
+        chunk(INT64, vec![data_page(ROWS as i64, DELTA_BINARY_PACKED, deltas.clone())]),
+        chunk(INT32, vec![data_page(ROWS as i64, DELTA_BINARY_PACKED, deltas)]),
+        chunk(INT64, vec![data_page(ROWS as i64, BYTE_STREAM_SPLIT, vec![0; ROWS * 8])]),
+        chunk(BYTE_ARRAY, vec![dictionary(2, texts([(2, &b"ab"[..]), (20, &[b'c'; 20])])), data_page(ROWS as i64, RLE_DICTIONARY, some())]),
+        Chunk { type_len: 5, meaning: Some(5), digits: (10, 2), ..chunk(FIXED_LEN_BYTE_ARRAY, vec![data_page(ROWS as i64, PLAIN, vec![0; ROWS * 5])]) },
+        Chunk { optional: true, ..chunk(INT64, vec![data_page_v2(ROWS as i64, DELTA_BINARY_PACKED, levels, delta(&[7; ROWS]))]) },
+    ];
+    let broken = (from..=255).map(|width| file(vec![(16, vec![chunk(physical, pages(width))])]));
+    let files: Vec<Vec<u8>> = [file(vec![(ROWS as i64, chunks)])].into_iter().chain(broken).collect();
+    let queries = (1..files.len()).map(|number| format!("SELECT a FROM t{number}")).collect();
+    Place { before: strings(&["SELECT a, b, c, d, e, f FROM t", "SELECT max(d || a), sum(f) FROM t", "SELECT d FROM t WHERE a = 1"]), files, queries, is_mapped: false }
 }
 
-/// 200 texts with 10 bytes, where one of them claims to share 1500 more with the one before it.
-fn shared_by_one_of(which: usize) -> Place {
+/// A file that's read after another one, which leaves the secret in our memory.
+fn after_secret(secret: Vec<u8>, broken: Vec<u8>) -> Place {
+    Place { files: vec![secret, broken], before: strings(&["SELECT count(a) FROM t WHERE a <> 5", "SELECT min(a) FROM t WHERE a <> 5"]), queries: strings(&["SELECT a FROM t1", "SELECT a, a AS b FROM t1 ORDER BY a"]), is_mapped: false }
+}
+
+/// 16 differences with 64 bits that are all 0, but only the first 9 of them are there.
+fn cut_short() -> Page {
+    data_page(17, DELTA_BINARY_PACKED, [varint(128), varint(1), varint(17), zigzag(0), vec![0, 64], vec![0; 72]].concat())
+}
+
+fn cut_short_in_zstd(pages: usize) -> Place {
+    // After the first 8 bytes, both only have the same byte again and again. Pages that aren't compressed would be used right where they are.
+    let in_zstd = |page: Page| {
+        let data = with_any_matches(&page.data, &[sequence(1, 8, page.data.len() - 8), sequence(0, 0, 0)], true, &mut |_| 0);
+        file(vec![(page.values * pages as i64, vec![Chunk { codec: ZSTD, ..chunk(INT64, vec![page.compressed(data); pages]) }])])
+    };
+    after_secret(in_zstd(data_page(1000, PLAIN, numbers([SECRET; 1000]))), in_zstd(cut_short()))
+}
+
+/// Numbers in Snappy, which are only the secret. They come from copies, so they aren't used right where they are.
+fn secret_numbers() -> Vec<u8> {
+    let page = data_page(998, PLAIN, numbers([SECRET; 998]));
+    let data = snappy(998 * 8, [literals(&numbers([SECRET; 6])), copy(48, 64).repeat(124)].concat());
+    file(vec![(998, vec![Chunk { codec: SNAPPY, ..chunk(INT64, vec![page.compressed(data)]) }])])
+}
+
+/// A block in zstd with 120,000 literals and 130,000 bytes.
+fn many_literals() -> Vec<u8> {
+    let page = with_any_matches(&[7; 130_000], &[sequence(1, 60_000, 5000), sequence(1, 60_000, 5000), sequence(0, 0, 0)], true, &mut |_| 0);
+    blocks(&page).into_iter().find(|block| block.0 == COMPRESSED).expect("it's compressed").2
+}
+
+/// 200 texts with 10 bytes, where one of them claims to share this many more with the one before it.
+fn shared_by_one_of(which: usize, bytes: i64) -> Place {
     let mut shared = vec![0; 200];
-    shared[which] = 1500;
+    shared[which] = bytes;
     let page = data_page(200, DELTA_BYTE_ARRAY, [delta(&shared), delta(&[10; 200]), vec![b'a'; 2000]].concat());
     of(vec![chunk(BYTE_ARRAY, vec![page])], 200)
 }

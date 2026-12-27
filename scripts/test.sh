@@ -21,14 +21,17 @@ broken=$(programs --release --test broken)
 programs=$(programs | grep -v " broken ")
 [ -n "$programs" ] && [ -n "$broken" ] || exit 1
 run() {
+  log=$logs/$1.txt; shift
   while read -r folder name program; do
-    (cd "$folder" && "$program") >> "$logs/$1.txt" 2>&1 || touch "$logs/failed"
+    (cd "$folder" && "$program" "$@") >> "$log" 2>&1 || touch "$logs/failed"
   done
 }
-grep " queries " <<< "$programs" | run queries &
+grep " queries " <<< "$programs" | run queries --skip by_hand:: &
 grep "/runtime runtime " <<< "$programs" | run lib &
 (grep -v " queries \|/runtime runtime " <<< "$programs"; echo "$broken") | run small &
 wait
+# Together with DuckDB, these take almost 5 GB, so they run alone.
+grep " queries " <<< "$programs" | run by_hand by_hand::
 grep -h "^test result: " "$logs"/*.txt | grep -v " 0 passed"
 [ ! -e "$logs/failed" ] && exit
 grep -h -A12 "^---- " "$logs"/*.txt | cut -c1-900

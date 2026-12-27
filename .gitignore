@@ -2,3 +2,4 @@ local/
 target/
 .history
 __pycache__/
+.tmp/

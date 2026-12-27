@@ -6,6 +6,7 @@ mod grouping;
 mod json;
 mod level;
 mod outside;
+mod recursion;
 mod sets;
 mod statement;
 mod subqueries;
@@ -22,6 +23,7 @@ pub use statement::Statement;
 use std::ops::ControlFlow;
 use grouping::{GroupBy, Keys};
 use level::Level;
+use recursion::Named;
 use sets::Body;
 use std::{
     cell::RefCell,
@@ -42,7 +44,7 @@ struct Clauses<'a> {
     from: FromClause<'a>,
     group_by: GroupBy<'a>,
     /// The subqueries from `WITH` that it can use.
-    named: Vec<&'a ast::Cte>,
+    named: Vec<Named<'a>>,
     order_by: Option<&'a ast::OrderByKind>,
     limit: Option<&'a ast::Expr>,
     offset: Option<&'a ast::Expr>,
@@ -64,7 +66,7 @@ struct Columns {
 
 impl<'a> Clauses<'a> {
     /// Checks that the query has no other parts. `named` are the subqueries from `WITH` around it.
-    fn new(query: &'a ast::Query, named: &[&'a ast::Cte]) -> Result<Clauses<'a>> {
+    fn new(query: &'a ast::Query, named: &[Named<'a>]) -> Result<Clauses<'a>> {
         let text = query.to_string();
         let ast::Query { with, body, order_by, limit_clause, fetch, .. } = query;
         let SetExpr::Select(select) = &**body else { return unsupported(text) };
@@ -87,7 +89,6 @@ impl<'a> Clauses<'a> {
         let from = list(select.from.iter().map(|f| f.to_string()).collect());
         let filter = select.selection.as_ref().map_or(String::new(), |s| format!(" WHERE {s}"));
         let with = list(own.iter().map(|query| format!("{} AS ({})", query.alias, query.query)).collect());
-        // Whether any of them uses itself was checked before.
         let is_recursive = query.with.as_ref().is_some_and(|with| with.recursive);
         let with = if own.is_empty() { with } else { format!("WITH {}{with} ", if is_recursive { "RECURSIVE " } else { "" }) };
         let group_by = GroupBy::new(select)?;
@@ -112,8 +113,17 @@ impl<'a> Clauses<'a> {
         if let Some(twice) = own.iter().enumerate().find(|(i, query)| own[..*i].iter().any(|other| name(other) == name(query))) {
             return unsupported(format!("two subqueries with the name `{}`", twice.1.alias.name));
         }
-        let named = [named, &own].concat();
-        Ok(Clauses { select, from: FromClause::new(&select.from, &named)?, group_by, named, order_by, limit, offset })
+        let mut named = named.to_vec();
+        named.extend(own.into_iter().map(|subquery| Named::new(subquery, is_recursive)));
+        let clauses = Clauses { select, from: FromClause::new(&select.from, &named)?, group_by, named, order_by, limit, offset };
+        // With an aggregate, there can always be a next round. And it's rarely what somebody wants, because all rounds before the last one are missing.
+        if let Some(round) = clauses.from.last_rounds().first()
+            && clauses.is_grouped()
+            && (clauses.group_by.has_total() || !clauses.aggregates().is_empty())
+        {
+            return round.unsupported("an aggregate over");
+        }
+        Ok(clauses)
     }
 
     /// Whether it can be merged into the query around it, because it only chooses, calculates and filters rows. Everything else needs

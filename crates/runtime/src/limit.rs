@@ -37,6 +37,19 @@ impl QueryMemory {
 }
 
 impl<'a> Reservation<'a> {
+    /// The same for some more bytes.
+    pub fn add(&mut self, bytes: usize) -> Result<()> {
+        self.bytes += self.memory.reserve(bytes)?.keep();
+        Ok(())
+    }
+
+    /// Doesn't give it back on drop.
+    fn keep(self) -> usize {
+        let bytes = self.bytes;
+        std::mem::forget(self);
+        bytes
+    }
+
     /// Leaves memory that this is about until someone [takes](QueryMemory::take_left) it. It still counts.
     pub fn leave(self, memory: Vec<u8>) {
         self.memory.left.lock().unwrap().push(memory);

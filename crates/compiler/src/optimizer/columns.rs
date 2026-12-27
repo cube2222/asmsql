@@ -1,24 +1,16 @@
 //! Removes the columns and aggregates that nobody needs, so that they are neither read nor calculated.
 
 use super::Planner;
-use crate::{Aggregate, Expr, ExprKind, FirstOfEach, Origin, Plan, Type, WindowFunction, plan::columns_of_keys};
+use crate::{Aggregate, Expr, ExprKind, FirstOfEach, Origin, Plan, Query, Type, WindowFunction, plan::columns_of_keys};
 use std::collections::BTreeSet;
 
 impl Planner<'_> {
     pub(super) fn remove_columns(&mut self, number: usize) -> bool {
-        let mut wanted = self.states[number].needs.columns.clone();
         let query = &mut self.program.queries[number];
-        if let Some(FirstOfEach { columns, .. }) = query.first_of_each {
-            wanted.extend(query.names.len() - columns..query.names.len());
-        }
-        if query.is_repeated {
-            wanted.insert(query.names.len() - 1);
-        }
         let before = (query.outputs.len(), query.plan.count_values());
-        // Its plan only has some of them by now.
-        let kept = (0..query.outputs.len()).filter(|position| wanted.contains(&query.outputs[*position])).collect();
+        let kept = query.positions_of(&self.states[number].needs.columns);
         let needed = query.plan.keep_columns(&kept);
-        query.outputs.retain(|column| wanted.contains(column));
+        query.outputs = kept.into_iter().map(|position| query.outputs[position]).collect();
         let mut is_better = (query.outputs.len(), query.plan.count_values()) != before;
         for (columns, (origin, _)) in query.plan.columns_of_tables().into_iter().zip(query.plan.tables_mut()) {
             let Origin::Union { sides, .. } = origin else { continue };
@@ -31,6 +23,16 @@ impl Planner<'_> {
             self.states[number].connections = None;
         }
         is_better
+    }
+}
+
+impl Query {
+    /// Where the columns are that have to be there if some of them are needed. Its plan only makes some of them by now.
+    pub(super) fn positions_of(&self, needed: &BTreeSet<usize>) -> BTreeSet<usize> {
+        let count = self.names.len();
+        let first_carried = self.first_of_each.map_or(count, |FirstOfEach { columns, .. }| count - columns);
+        let is_needed = |column: usize| needed.contains(&column) || column >= first_carried || self.is_repeated && column == count - 1;
+        (0..self.outputs.len()).filter(|position| is_needed(self.outputs[*position])).collect()
     }
 }
 
@@ -77,7 +79,7 @@ impl Plan {
 
     /// Removes the columns of the result that aren't among these, and all aggregates that aren't needed anymore. Returns which columns
     /// of the tables still are.
-    fn keep_columns(&mut self, outputs: &BTreeSet<usize>) -> BTreeSet<usize> {
+    pub(super) fn keep_columns(&mut self, outputs: &BTreeSet<usize>) -> BTreeSet<usize> {
         let Plan::Project { input, columns } = self else { unreachable!("the front end picks columns at the end") };
         let mut number = 0;
         columns.retain(|_| {

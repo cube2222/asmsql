@@ -1,9 +1,12 @@
 //! Test data, and DuckDB to compare with.
 
 use compiler::DAY;
-use runtime::{ColumnType, Engine, Filtering, GroupOptions, MergeEarly, Options, SortOptions, Strategy, Type, Value};
+use runtime::{Cancel, ColumnType, Engine, Filtering, GroupOptions, MergeEarly, Options, SortOptions, Strategy, Type, Value};
 use std::{
     io::Write,
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
+    sync::mpsc::{RecvTimeoutError, channel},
+    time::Duration,
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -11,6 +14,25 @@ use std::{
 /// An engine with few threads, because many tests run at once.
 pub fn engine() -> Engine {
     Engine::new(Options { threads: 3, ..Default::default() })
+}
+
+pub const TOO_LONG: &str = "this takes too long";
+
+/// Runs a query that may have no end because of a mistake. After this many seconds, it's cancelled, and the test fails with it.
+pub fn query_in_time(engine: &Engine, sql: &str, seconds: u64) -> runtime::Result<runtime::QueryResult> {
+    let limit = Duration::from_secs(seconds);
+    let (cancel, (done, wait)) = (Cancel::new(), channel::<()>());
+    let to_cancel = cancel.clone();
+    std::thread::scope(|scope| {
+        let watcher = scope.spawn(move || {
+            let is_late = wait.recv_timeout(limit) == Err(RecvTimeoutError::Timeout);
+            is_late.then(|| to_cancel.cancel()).is_some()
+        });
+        let result = catch_unwind(AssertUnwindSafe(|| engine.query_with(sql, &cancel)));
+        drop(done);
+        assert!(!watcher.join().unwrap(), "{TOO_LONG}: {sql}");
+        result.unwrap_or_else(|panic| resume_unwind(panic))
+    })
 }
 
 /// Engines that filter in different ways. Queries can take turns with them.

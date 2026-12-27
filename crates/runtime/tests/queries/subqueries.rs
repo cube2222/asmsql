@@ -436,7 +436,7 @@ fn without_each(seed: u64, tables: &[Vec<TestColumn>]) -> Ways {
 impl Ways {
     /// The tables of the last one can only be read once.
     fn new(options: Vec<(String, OptimizerOptions, JoinOptions)>, seed: u64, tables: &[Vec<TestColumn>]) -> Ways {
-        let engine = |(i, (name, optimizer, joins))| (name, Engine::new(Options { threads: 1 + i % 3, optimizer, joins, ..Default::default() }));
+        let engine = |(i, (name, optimizer, joins))| (name, Engine::new(Options { threads: 1 + i % 3, query_memory: 1 << 30, optimizer, joins, ..Default::default() }));
         let mut engines: Vec<(String, Engine)> = options.into_iter().enumerate().map(engine).collect();
         let (last, others) = engines.split_last_mut().unwrap();
         for (_, engine) in others {
@@ -481,15 +481,19 @@ fn message(error: Box<dyn std::any::Any + Send>) -> String {
 }
 
 /// Runs queries on all engines, and compares them with DuckDB.
-fn compare(ways: &Ways, queries: &[String], expected: Vec<Result<Vec<Row>, String>>, outcome: &mut Outcome) {
+fn compare(ways: &Ways, seed: u64, queries: &[String], expected: Vec<Result<Vec<Row>, String>>, outcome: &mut Outcome) {
     for (query, expected) in queries.iter().zip(expected) {
         for (way, engine) in &ways.engines {
-            let named = format!("{query} -- {way}");
+            let named = format!("{query} -- {way}, seed {seed}");
             ways.files.iter().for_each(|file| file.start());
-            let ours = match catch_unwind(AssertUnwindSafe(|| engine.query(query))) {
+            // Large ones take up to 10 seconds without any optimization, and longer next to other tests.
+            let ours = match catch_unwind(AssertUnwindSafe(|| query_in_time(engine, query, 60))) {
                 Ok(ours) => ours,
                 Err(error) => {
-                    outcome.wrong.add(message(error), &named);
+                    let error = message(error);
+                    // Others would probably take as long.
+                    assert!(!error.contains(TOO_LONG), "{named}: {error}");
+                    outcome.wrong.add(error, &named);
                     continue;
                 }
             };
@@ -568,7 +572,7 @@ fn compare_random(name: &str, ways: fn(u64, &[Vec<TestColumn>]) -> Ways, queries
         let ways = ways(seed, &tables);
         let queries = queries(&mut random);
         println!("seed {seed}");
-        compare(&ways, &queries, results(&setup, &queries), &mut outcome);
+        compare(&ways, seed, &queries, results(&setup, &queries), &mut outcome);
     }
     outcome
 }
@@ -599,7 +603,7 @@ pub fn compare_rewritten(name: &str, queries: &[(&str, &str)]) {
         let directory = Directory::new(&format!("subqueries-{name}-{seed}"));
         let setup: String = TABLES.iter().zip(&tables).map(|(name, columns)| create_named_table(name, columns, &directory.0)).collect();
         let ways = all_ways(seed, &tables);
-        compare(&ways, &queries, results(&setup, &others), &mut outcome);
+        compare(&ways, seed, &queries, results(&setup, &others), &mut outcome);
     }
     let Outcome { unsupported, only_fails_in_duckdb, has_several_rows, wrong, .. } = outcome;
     assert!(wrong.0.is_empty(), "these are wrong: {wrong:#?}");
@@ -607,8 +611,8 @@ pub fn compare_rewritten(name: &str, queries: &[(&str, &str)]) {
     assert_eq!([only_fails_in_duckdb, has_several_rows], [0; 2]);
 }
 
-/// Everything that DuckDB can do with subqueries, apart from window functions, `WITH RECURSIVE` and arrays, which we don't have
-/// yet: what connects them with the query around them, what they are used as, what's in them, and where they are.
+/// Everything that DuckDB can do with subqueries, apart from arrays, which we don't have yet, and window functions and `WITH RECURSIVE`, which have
+/// tests of their own: what connects them with the query around them, what they are used as, what's in them, and where they are.
 #[test]
 fn all_kinds() {
     compare_fixed("kinds", &[

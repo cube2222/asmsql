@@ -350,12 +350,10 @@ fn recursive_without_recursion() {
     assert_eq!(list("WITH RECURSIVE a AS (WITH a AS (SELECT n FROM t) SELECT n * 5 AS n FROM a) SELECT n FROM a").unwrap(), "5|10");
     // Without the word, it's the table.
     assert_eq!(list("WITH t AS (SELECT n * 5 AS n FROM t) SELECT n FROM t").unwrap(), "5|10");
-    for sql in [
-        "WITH RECURSIVE a AS (SELECT 1 AS x UNION ALL SELECT x + 1 FROM a WHERE x < 5) SELECT x FROM a", "WITH RECURSIVE t AS (SELECT n FROM t) SELECT n FROM t",
-        "WITH RECURSIVE a AS (SELECT n FROM t WHERE n IN (SELECT n FROM a)) SELECT n FROM a",
-    ] {
+    // With it, it's the query itself, which then has to be a `UNION`.
+    for sql in ["WITH RECURSIVE t AS (SELECT n FROM t) SELECT n FROM t", "WITH RECURSIVE a AS (SELECT n FROM t WHERE n IN (SELECT n FROM a)) SELECT n FROM a"] {
         let result = list(sql);
-        assert!(matches!(&result, Err(Error::Compiler(compiler::Error::Unsupported(error))) if error.contains("uses itself")), "{sql}: {result:?}");
+        assert!(matches!(&result, Err(Error::Compiler(compiler::Error::Unsupported(error))) if error.contains("within itself")), "{sql}: {result:?}");
     }
 }
 

@@ -79,8 +79,31 @@ pub enum Origin {
     Union { sides: Vec<Side>, compared: Option<Compared> },
     /// Rows that are a part of the statement.
     Constants(Arc<Constants>),
+    /// All rounds of a subquery that uses itself.
+    Recursion(Recursion),
+    /// Within such a one, the rows of the round before. A copy of the query for each round reads the stored ones instead.
+    LastRound(SubqueryId),
     /// The rows that a join returns, for what comes after it. They only exist while it runs.
     Joined,
+}
+
+/// A subquery from `WITH RECURSIVE`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Recursion {
+    pub id: SubqueryId,
+    /// The query for its second part. It never runs itself, because there's a copy for each round. So it only says what's true for all of them.
+    pub next: usize,
+    /// Whether rows are left out that came in an earlier round, or in the same one.
+    pub is_distinct: bool,
+    pub rounds: Rounds,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Rounds {
+    /// This query is its first part.
+    First(usize),
+    /// The parts that have all rows so far, and those of the last round. Once it's there, the query for the next round.
+    SoFar { all: usize, last: usize, next: Option<usize> },
 }
 
 /// One of the tables whose rows come one after the other.
@@ -169,6 +192,10 @@ impl Origin {
         match self {
             Origin::Query(number) => vec![*number],
             Origin::Union { sides, .. } => sides.iter().flat_map(|side| side.origin.queries()).collect(),
+            Origin::Recursion(Recursion { next, rounds, .. }) => match rounds {
+                Rounds::First(first) => vec![*first, *next],
+                Rounds::SoFar { next: round, .. } => [*next].into_iter().chain(*round).collect(),
+            },
             _ => vec![],
         }
     }
@@ -178,6 +205,7 @@ impl Origin {
         match self {
             Origin::Stored(number) => vec![*number],
             Origin::Union { sides, .. } => sides.iter().flat_map(|side| side.origin.stored()).collect(),
+            Origin::Recursion(Recursion { rounds: Rounds::SoFar { all, last, .. }, .. }) => vec![*all, *last],
             _ => vec![],
         }
     }

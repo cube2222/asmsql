@@ -16,6 +16,7 @@ use super::{
     expression::{Scope, is_aggregate, is_grouping, predicate},
     level::Level,
     outside::{self, is_name, names},
+    recursion::{self, Named, NamedRows, Recursion, RoundOf},
     subqueries::{self, Around, EarlyFilter, Further, Outer},
     types, unsupported, walk::walk_mut,
     values::Rows,
@@ -73,13 +74,15 @@ enum SourceKind<'a> {
         /// Whether it's one from `WITH`.
         is_named: bool,
     },
+    /// Within a recursion.
+    LastRound(RoundOf<'a>),
     Rows(Rows<'a>),
     Joined(Box<Joined<'a>>),
 }
 
 impl<'a> FromClause<'a> {
     /// `named` are the subqueries that can be used by their names.
-    pub fn new(from: &'a [ast::TableWithJoins], named: &[&'a ast::Cte]) -> Result<Self> {
+    pub fn new(from: &'a [ast::TableWithJoins], named: &[Named<'a>]) -> Result<Self> {
         Ok(FromClause { parts: from.iter().map(|part| Joined::new(part, named)).collect::<Result<_>>()? })
     }
 
@@ -114,6 +117,11 @@ impl<'a> FromClause<'a> {
         self.parts.len() > 1 || self.parts.iter().any(|part| !part.joins.is_empty() || of(&part.first))
     }
 
+    /// See [`Body::last_rounds`].
+    pub fn last_rounds(&self) -> Vec<RoundOf<'a>> {
+        self.parts.iter().flat_map(Joined::last_rounds).collect()
+    }
+
     /// Whether nothing in it keeps rows without a match.
     pub fn is_inner(&self) -> bool {
         self.parts.iter().all(|part| part.is_inner())
@@ -121,9 +129,28 @@ impl<'a> FromClause<'a> {
 }
 
 impl<'a> Joined<'a> {
-    fn new(ast::TableWithJoins { relation, joins }: &'a ast::TableWithJoins, named: &[&'a ast::Cte]) -> Result<Self> {
+    fn new(ast::TableWithJoins { relation, joins }: &'a ast::TableWithJoins, named: &[Named<'a>]) -> Result<Self> {
         let joins = joins.iter().map(|join| Join::new(join, named)).collect::<Result<_>>()?;
-        Ok(Joined { first: Source::new(relation, named)?, joins })
+        let joined = Joined { first: Source::new(relation, named)?, joins };
+        for (number, join) in joined.joins.iter().enumerate() {
+            let right = join.table.last_rounds();
+            let left = || joined.first.last_rounds().into_iter().chain(joined.joins[..number].iter().flat_map(|join| join.table.last_rounds()));
+            // The side where no row can come from alone.
+            let inner: Vec<RoundOf> = match join.kind {
+                None => vec![],
+                Some(JoinKind::Full) => left().chain(right).collect(),
+                _ if join.is_swapped => left().collect(),
+                _ => right,
+            };
+            if let Some(round) = inner.first() {
+                return round.unsupported("an outer join that also keeps rows without a match in");
+            }
+        }
+        Ok(joined)
+    }
+
+    fn last_rounds(&self) -> impl Iterator<Item = RoundOf<'a>> {
+        self.first.last_rounds().into_iter().chain(self.joins.iter().flat_map(|join| join.table.last_rounds()))
     }
 
     fn has_table(&self, name: &str) -> bool {
@@ -174,7 +201,7 @@ impl<'a> Joined<'a> {
 }
 
 impl<'a> Join<'a> {
-    fn new(join: &'a ast::Join, named: &[&'a ast::Cte]) -> Result<Self> {
+    fn new(join: &'a ast::Join, named: &[Named<'a>]) -> Result<Self> {
         let (kind, is_swapped, condition) = match &join.join_operator {
             JoinOperator::Join(on) | JoinOperator::Inner(on) | JoinOperator::CrossJoin(on) => (None, false, on),
             JoinOperator::Left(on) | JoinOperator::LeftOuter(on) => (Some(JoinKind::Left), false, on),
@@ -513,7 +540,7 @@ fn exchanged(expr: &Expr, columns: &[Expr], others: &[Expr]) -> Expr {
 }
 
 impl<'a> Source<'a> {
-    fn new(table: &'a TableFactor, named: &[&'a ast::Cte]) -> Result<Source<'a>> {
+    fn new(table: &'a TableFactor, named: &[Named<'a>]) -> Result<Source<'a>> {
         let (text, alias) = match table {
             TableFactor::Table { name, alias, .. } => (name.to_string(), alias),
             // It can use the tables before it in any case.
@@ -537,13 +564,18 @@ impl<'a> Source<'a> {
             TableFactor::NestedJoin { table_with_joins, .. } => (SourceKind::Joined(Box::new(Joined::new(table_with_joins, named)?)), TableName::None),
             TableFactor::Table { name, .. } => {
                 let [ObjectNamePart::Identifier(own)] = &name.0[..] else { return unsupported(name) };
-                match named.iter().rposition(|query| query.alias.name.value.eq_ignore_ascii_case(&own.value)) {
+                match named.iter().rposition(|named| named.is(&own.value)) {
                     Some(number) => {
-                        let ast::Cte { alias, query, .. } = named[number];
+                        let Named { subquery: subquery @ ast::Cte { alias, query, .. }, rows } = named[number];
                         columns.extend(column_names(alias)?.into_iter().skip(columns.len()));
-                        // It can use the ones before it, but not itself.
-                        let body = Body::new(query, &named[..number])?;
-                        (SourceKind::Subquery { query, body, is_named: true }, TableName::Alias(alias.name.value.clone()))
+                        // It can use the ones before it.
+                        let before = &named[..number];
+                        let of = match rows {
+                            NamedRows::All => SourceKind::Subquery { query, body: Body::new(query, before)?, is_named: true },
+                            NamedRows::OfRecursion => SourceKind::Subquery { query, body: Body::Recursion(Recursion::new(subquery, before)?), is_named: true },
+                            NamedRows::OfLastRound => SourceKind::LastRound(RoundOf(subquery)),
+                        };
+                        (of, TableName::Alias(alias.name.value.clone()))
                     }
                     None => (SourceKind::Table(&own.value), TableName::Table(own.value.clone())),
                 }
@@ -552,6 +584,16 @@ impl<'a> Source<'a> {
         };
         let name = alias.as_ref().map_or(name, |alias| TableName::Alias(alias.name.value.clone()));
         Ok(Source { of, name, columns })
+    }
+
+    /// See [`Body::last_rounds`].
+    fn last_rounds(&self) -> Vec<RoundOf<'a>> {
+        match &self.of {
+            SourceKind::Table(_) | SourceKind::Rows(_) => vec![],
+            SourceKind::Subquery { body, .. } => body.last_rounds(),
+            SourceKind::LastRound(round) => vec![*round],
+            SourceKind::Joined(joined) => joined.last_rounds().collect(),
+        }
     }
 
     fn resolve(&self, inputs: &mut Inputs, around: Around, is_inner: bool) -> Result<Tables> {
@@ -584,6 +626,7 @@ impl<'a> Source<'a> {
                 let (origin, schema) = context.table_of(query, body, *is_named, outer)?;
                 Ok(inputs.add_table(origin, schema))
             })?,
+            SourceKind::LastRound(round) => recursion::last_round(*round, context, inputs, outer)?,
             SourceKind::Rows(rows) => rows.resolve(inputs, around)?,
             SourceKind::Joined(joined) => {
                 // An outer join around the brackets can add rows without these tables.

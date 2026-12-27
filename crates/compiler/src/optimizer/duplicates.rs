@@ -83,6 +83,7 @@ impl Planner<'_> {
             _ if facts.most_rows <= 1 => vec![Unique::new()],
             Origin::Query(query) => self.unique_columns(*query),
             Origin::Stored(part) => self.results[part].unique.clone(),
+            Origin::Recursion(recursion) if recursion.is_distinct => vec![(0..facts.columns.len()).collect()],
             _ => vec![],
         }
     }

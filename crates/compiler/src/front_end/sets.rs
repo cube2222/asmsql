@@ -10,7 +10,7 @@
 //! a EXCEPT ALL b      as often as the first side has it more than the second one
 //! ```
 
-use super::{Clauses, subqueries::{Carried, Context, Outer}, types, unsupported};
+use super::{Clauses, recursion::{Named, Recursion, RoundOf}, subqueries::{Carried, Context, Outer}, types, unsupported};
 use crate::{Aggregate, Arithmetic, Compared, Comparison, Error, Expr, Facts, Origin, Plan, Query, Result, Type};
 use sqlparser::ast::{self, SetExpr, SetOperator, SetQuantifier};
 
@@ -18,6 +18,7 @@ use sqlparser::ast::{self, SetExpr, SetOperator, SetQuantifier};
 pub enum Body<'a> {
     Select(Clauses<'a>),
     Set(SetOperation<'a>),
+    Recursion(Recursion<'a>),
 }
 
 pub struct SetOperation<'a> {
@@ -37,7 +38,7 @@ pub struct Side<'a> {
 
 impl<'a> Body<'a> {
     /// `named` are the subqueries from `WITH` around it.
-    pub fn new(query: &'a ast::Query, named: &[&'a ast::Cte]) -> Result<Self> {
+    pub fn new(query: &'a ast::Query, named: &[Named<'a>]) -> Result<Self> {
         // There can be thousands of them after each other, each one within the next one.
         stacker::maybe_grow(256 << 10, 4 << 20, || match &*query.body {
             SetExpr::SetOperation { op, set_quantifier, left, right } => Ok(Body::Set(SetOperation::new(*op, *set_quantifier, [left, right], named)?)),
@@ -58,12 +59,22 @@ impl<'a> Body<'a> {
         match self {
             Body::Select(clauses) => clauses.resolve(context, outer, &Carried::default()),
             Body::Set(operation) => operation.resolve(context, 0, &mut |side| side.body.resolve(context, outer)),
+            Body::Recursion(recursion) => recursion.resolve(context, None, &mut |side| side.body.resolve(context, outer)),
+        }
+    }
+
+    /// The recursions around it whose last round it reads. If it's one itself, that doesn't count.
+    pub fn last_rounds(&self) -> Vec<RoundOf<'a>> {
+        match self {
+            Body::Select(clauses) => clauses.from.last_rounds(),
+            Body::Set(operation) => operation.last_rounds(),
+            Body::Recursion(recursion) => recursion.last_rounds(),
         }
     }
 }
 
 impl<'a> SetOperation<'a> {
-    fn new(op: SetOperator, quantifier: SetQuantifier, sides: [&'a SetExpr; 2], named: &[&'a ast::Cte]) -> Result<Self> {
+    fn new(op: SetOperator, quantifier: SetQuantifier, sides: [&'a SetExpr; 2], named: &[Named<'a>]) -> Result<Self> {
         let [mut rest, last] = sides;
         let mut exprs = vec![last];
         while let SetExpr::SetOperation { left, right, .. } = rest {
@@ -75,27 +86,55 @@ impl<'a> SetOperation<'a> {
             let SetExpr::Query(query) = side else { unreachable!("all others were turned into queries") };
             Ok(Side { query, body: Body::new(query, named)? })
         };
-        Ok(SetOperation {
+        let operation = SetOperation {
             op: if op == SetOperator::Minus { SetOperator::Except } else { op },
             is_all: matches!(quantifier, SetQuantifier::All | SetQuantifier::AllByName),
             is_by_name: matches!(quantifier, SetQuantifier::ByName | SetQuantifier::AllByName | SetQuantifier::DistinctByName),
             sides: exprs.into_iter().rev().map(side).collect::<Result<_>>()?,
-        })
+        };
+        if operation.op == SetOperator::Except && let Some(round) = operation.sides[1].body.last_rounds().first() {
+            return round.unsupported("a right side of `EXCEPT` that reads");
+        }
+        Ok(operation)
+    }
+
+    /// If it's a `UNION`, the same with only some of its sides, and then with all others.
+    pub fn split(self, is_first: impl Fn(&Side<'a>) -> bool) -> Option<[Self; 2]> {
+        let SetOperation { op: op @ SetOperator::Union, is_all, is_by_name, sides } = self else { return None };
+        let (first, others) = sides.into_iter().partition(is_first);
+        Some([first, others].map(|sides| SetOperation { op, is_all, is_by_name, sides }))
+    }
+
+    /// Whether it has no sides.
+    pub fn is_empty(&self) -> bool {
+        self.sides.is_empty()
+    }
+
+    pub fn is_all(&self) -> bool {
+        self.is_all
+    }
+
+    /// See [`Body::last_rounds`].
+    pub fn last_rounds(&self) -> Vec<RoundOf<'a>> {
+        self.sides.iter().flat_map(|side| side.body.last_rounds()).collect()
     }
 
     /// `resolve` makes the query for a side. The last columns, which are as many as `carried`, are the same on all of them.
     pub fn resolve(&self, context: &Context, carried: usize, resolve: &mut dyn FnMut(&Side<'a>) -> Result<Query>) -> Result<Query> {
-        stacker::maybe_grow(256 << 10, 4 << 20, || {
-            let mut sides = self.sides.iter().map(resolve).collect::<Result<Vec<Query>>>()?;
-            if self.is_by_name {
-                match_names(&mut sides, carried)?;
-            }
-            with_same_types(&mut sides, carried)?;
-            Ok(self.combined(context, sides))
-        })
+        stacker::maybe_grow(256 << 10, 4 << 20, || Ok(self.combined(context, self.sides(carried, resolve)?)))
     }
 
-    fn combined(&self, context: &Context, mut sides: Vec<Query>) -> Query {
+    /// The query for each side. All of them have the same types.
+    pub fn sides(&self, carried: usize, resolve: &mut dyn FnMut(&Side<'a>) -> Result<Query>) -> Result<Vec<Query>> {
+        let mut sides = self.sides.iter().map(resolve).collect::<Result<Vec<Query>>>()?;
+        if self.is_by_name {
+            match_names(&mut sides, carried)?;
+        }
+        with_same_types(&mut sides, carried)?;
+        Ok(sides)
+    }
+
+    pub fn combined(&self, context: &Context, mut sides: Vec<Query>) -> Query {
         let is_union = self.op == SetOperator::Union;
         if !is_union {
             // At the start, because the ones that are carried have to be the last ones.

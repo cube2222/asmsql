@@ -1,0 +1,195 @@
+//! `WITH RECURSIVE`, for subqueries that use themselves:
+//!
+//! ```text
+//! WITH RECURSIVE r (id, level) AS (
+//!     SELECT id, 1 FROM parts WHERE parent IS NULL                                    the first part
+//!     UNION ALL SELECT p.id, level + 1 FROM parts AS p JOIN r ON p.parent = r.id      the second part
+//! ) SELECT level, count(*) FROM r GROUP BY level
+//! ```
+//!
+//! The first part runs once. The second one runs again and again, and each time, the name stands for the rows of the round before. All rounds together
+//! are the result, and the last one is the first that has no rows. With `UNION` instead of `UNION ALL`, rows that came before are left out.
+//!
+//! Here, both parts only become queries. How they run is up to the [`Planner`](crate::Planner).
+
+use super::{Body, sets::{SetOperation, Side}, statement::uses_itself, subqueries::{Context, Outer, Values, id}, tables::Inputs, types, unsupported};
+use crate::{Error, Expr, Facts, JoinTree, Origin, Plan, Query, Recursion as AllRounds, Result, Rounds, Schema, SubqueryId, Type};
+use sqlparser::ast;
+
+/// A name from `WITH`, and what it stands for.
+#[derive(Clone, Copy)]
+pub struct Named<'a> {
+    pub subquery: &'a ast::Cte,
+    pub rows: NamedRows,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NamedRows {
+    All,
+    /// The same if it uses itself.
+    OfRecursion,
+    /// Within such a one, those of the round before.
+    OfLastRound,
+}
+
+impl<'a> Named<'a> {
+    /// `is_recursive` says whether it's from `WITH RECURSIVE`.
+    pub fn new(subquery: &'a ast::Cte, is_recursive: bool) -> Self {
+        Named { subquery, rows: if is_recursive && uses_itself(subquery) { NamedRows::OfRecursion } else { NamedRows::All } }
+    }
+
+    pub fn is(&self, name: &str) -> bool {
+        self.subquery.alias.name.value.eq_ignore_ascii_case(name)
+    }
+}
+
+/// The rows of the last round, wherever the second part reads them.
+#[derive(Clone, Copy)]
+pub struct RoundOf<'a>(pub &'a ast::Cte);
+
+impl RoundOf<'_> {
+    pub fn id(&self) -> SubqueryId {
+        id(&self.0.query)
+    }
+
+    /// For what would only see the last round, although it sounds like all of them. PostgreSQL has an error there as well.
+    pub fn unsupported<T>(&self, what: &str) -> Result<T> {
+        let name = &self.0.alias.name;
+        unsupported(format!("{what} `{name}` within `{name}` itself, where it only has the rows of the round before"))
+    }
+}
+
+/// What the rows of a round are like while the second part is resolved.
+pub struct Round {
+    schema: Schema,
+    /// If the recursion runs for all different values that some outer rows have, the names of these, and which columns they are, counted from the end of the
+    /// others.
+    pub values: Vec<(ast::Expr, usize)>,
+}
+
+/// A subquery that uses itself.
+pub struct Recursion<'a> {
+    of: RoundOf<'a>,
+    /// Everything that doesn't use it, and everything that does.
+    first: SetOperation<'a>,
+    next: SetOperation<'a>,
+}
+
+impl<'a> Recursion<'a> {
+    /// `named` are the subqueries that it can use apart from itself.
+    pub fn new(subquery: &'a ast::Cte, named: &[Named<'a>]) -> Result<Self> {
+        let of = RoundOf(subquery);
+        let name = &subquery.alias.name;
+        let named = [named, &[Named { subquery, rows: NamedRows::OfLastRound }]].concat();
+        let is_first = |side: &Side| side.body.last_rounds().iter().all(|round| round.id() != of.id());
+        let parts = if let Body::Set(operation) = Body::new(&subquery.query, &named)? { operation.split(is_first) } else { None };
+        let Some([first, next]) = parts else {
+            return unsupported(format!("`{name}` within itself, unless it's a `UNION` of a first part and one that uses `{name}`. `ORDER BY` and `LIMIT` have to be in the query around it"));
+        };
+        if first.is_empty() {
+            return unsupported(format!("`{name}` without a first part that doesn't use `{name}` itself"));
+        }
+        if next.is_empty() {
+            return of.unsupported("a subquery in an expression that reads");
+        }
+        Ok(Recursion { of, first, next })
+    }
+
+    /// See [`Body::last_rounds`].
+    pub fn last_rounds(&self) -> Vec<RoundOf<'a>> {
+        let own = self.of.id();
+        [&self.first, &self.next].into_iter().flat_map(|part| part.last_rounds()).filter(|round| round.id() != own).collect()
+    }
+
+    /// `resolve` makes the query for one side of the `UNION`. With `values`, the last columns are these, and each row belongs to some of them.
+    pub fn resolve(&self, context: &Context, values: Option<&Values>, resolve: &mut dyn FnMut(&Side<'a>) -> Result<Query>) -> Result<Query> {
+        let (id, carried) = (self.of.id(), values.map_or(0, |values| values.types.len()));
+        let mut first = self.first.sides(carried, resolve)?;
+        let (names, mut types) = (first[0].names.clone(), first[0].types());
+        let count = types.len() - carried;
+        // If all that's there is null, the second part decides about the type.
+        let mut is_open: Vec<bool> = (0..count).map(|column| first.iter().all(|side| types::is_null(&side.columns()[column]))).collect();
+        let mut next = loop {
+            let values = values.map_or(vec![], |values| values.names.clone());
+            context.set_round(id, Round { schema: Schema::unknown(names.iter().cloned().zip(types.iter().copied())), values });
+            let before = context.so_far();
+            let next = self.next.sides(carried, resolve)?;
+            if next[0].columns().len() != types.len() {
+                return Err(Error::DifferentColumns(count, next[0].columns().len() - carried));
+            }
+            let mut is_done = true;
+            for column in 0..count {
+                let Some(ty) = next.iter().map(|side| &side.columns()[column]).find(|value| !types::is_null(value)).map(|value| value.ty) else { continue };
+                let same = same_type(types[column], ty).or((is_open[column] && ty != types[column]).then_some(ty));
+                let Some(same) = same else { return Err(self.other_type(column, &names[column], types[column], ty)) };
+                is_open[column] = false;
+                is_done &= same == types[column];
+                types[column] = same;
+            }
+            if is_done {
+                break next;
+            }
+            // The second part has to be resolved again, because the types of its own results depend on them.
+            context.only_so_far(before);
+            context.look_again();
+        };
+        for side in first.iter_mut().chain(&mut next) {
+            let columns = side.columns().iter().zip(&types).map(|(value, ty)| types::cast(value.clone(), *ty)).collect::<Result<_>>()?;
+            side.set_columns(columns, side.names.clone());
+        }
+        let is_all = self.first.is_all();
+        let only = |part: &SetOperation, mut sides: Vec<Query>| if is_all && sides.len() == 1 { sides.remove(0) } else { part.combined(context, sides) };
+        let first = context.add(only(&self.first, first));
+        let next = context.add(only(&self.next, next));
+        let recursion = AllRounds { id, next, is_distinct: !is_all, rounds: Rounds::First(first) };
+        let plan = Plan::Scan { origin: Origin::Recursion(recursion), facts: Facts::unknown(types.iter().copied()) };
+        let columns = types.iter().enumerate().map(|(number, ty)| Expr::column(number, *ty)).collect();
+        Ok(Query::new(Plan::Project { input: Box::new(plan), columns }, names))
+    }
+
+    fn other_type(&self, number: usize, column: &str, first: Type, next: Type) -> Error {
+        let alias = &self.of.0.alias;
+        let column = alias.columns.get(number).map_or(column, |column| &column.name.value);
+        Error::DifferentRounds(format!("`{column}` of `{}` is {first} in the first part, and {next} in the one that uses `{0}` itself. A `CAST` in one of them can make both the same", alias.name))
+    }
+}
+
+/// The type for a column that has these ones in the first and in the second part. `None` if they are too different.
+///
+/// The more often a decimal is added up, the more digits it has. That doesn't make it another type, as long as there are as many after the point.
+fn same_type(first: Type, next: Type) -> Option<Type> {
+    match (first, next) {
+        _ if first == next => Some(first),
+        (Type::Decimal { digits, scale }, Type::Decimal { digits: other, scale: other_scale }) if scale == other_scale => {
+            Some(if other <= digits { first } else { Type::Decimal { digits: digits.max(MOST_DIGITS), scale } })
+        }
+        _ => None,
+    }
+}
+
+/// The most that a column can have.
+const MOST_DIGITS: u8 = 18;
+
+/// The table with the rows of the last round. If each of them belongs to some values of the outer rows, it's only joined with these.
+pub fn last_round(round: RoundOf, context: &Context, inputs: &mut Inputs, outer: Option<&dyn Outer>) -> Result<(super::Columns, JoinTree)> {
+    let Round { schema, values } = &*context.round(round.id());
+    let (mut columns, tree) = inputs.add_table(Origin::LastRound(round.id()), schema.clone());
+    let Some(count) = values.iter().map(|(_, number)| number + 1).max() else { return Ok((columns, tree)) };
+    let own = columns.supported.split_off(columns.supported.len() - count);
+    if context.is_looking() {
+        return Ok((columns, tree));
+    }
+    let Some(outer) = outer.filter(|outer| outer.values().is_some()) else {
+        return round.unsupported("a subquery that uses the tables before it, and reads");
+    };
+    let (known, exprs) = outer.values().expect("there are some");
+    let mut links: Vec<Expr> = vec![];
+    for (number, own) in own.into_iter().enumerate() {
+        let mut same = values.iter().filter(|(_, other)| *other == number);
+        let found = same.find_map(|(name, _)| known.names.iter().find(|(other, _)| other == name));
+        let (_, value) = found.ok_or_else(|| Error::UnknownColumn(values[0].0.to_string()))?;
+        links.push(types::same_or_null(exprs[*value].clone(), own.expr));
+    }
+    links.into_iter().reduce(types::and).into_iter().for_each(|link| outer.link(link));
+    Ok((columns, tree))
+}

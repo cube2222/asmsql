@@ -55,7 +55,7 @@ pub use plan::{
 };
 pub use print::{printed, write_value};
 pub use optimizer::{FrontEnd, Optimization, OptimizerOptions, Outcome, Part, Planner, Source, Stored, SubqueryFilters, Then};
-pub use program::{Compared, Constants, First, FirstOfEach, Known, Named, Origin, Program, Query, Side, SubqueryId, Wanted};
+pub use program::{Compared, Constants, First, FirstOfEach, Known, Named, Origin, Program, Query, Recursion, Rounds, Side, SubqueryId, Wanted};
 pub use snappy::{FIRST_CHUNK, SNAPPY_SLACK, SNAPPY_TAIL, Snappy, SnappyFn, SnappyState, SnappyTables};
 pub use sort::{GroupBounds, KNOWN_TEXTS, KnownText, Place, SortFn, SortState, Sorter, SplitNode, SplitTree, logarithm, string_word};
 pub use text::json as json_values;
@@ -83,6 +83,8 @@ pub enum Error {
     UnknownWindow(String),
     #[error("one side of `UNION`, `INTERSECT` or `EXCEPT` has {0} columns, and the other one {1}")]
     DifferentColumns(usize, usize),
+    #[error("{0}")]
+    DifferentRounds(String),
     #[error("a subquery that's used as a value has more than one row")]
     SeveralRows,
     #[error("the result of a sum doesn't fit in 64 bits")]

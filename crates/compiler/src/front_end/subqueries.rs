@@ -17,6 +17,7 @@ use super::{
     expression::{Scope, expression, not, predicate},
     level::Level,
     outside::{is_name, known, name_outside, names, seen_from_outside},
+    recursion::{self, Round},
     tables::Inputs,
     outputs_of, types, unsupported, walk::walk,
 };
@@ -158,6 +159,9 @@ fn of(query: &ast::Query, asked: Asked, scope: &mut dyn Scope) -> Result<Expr> {
     // Whatever it uses is used by a subquery of this query, and not by the query itself.
     outer.inspect(|outer| outer.nest(true));
     let body = Body::new(query, scope.around().named)?;
+    if let Some(round) = body.last_rounds().first() {
+        return round.unsupported("a subquery in an expression that reads");
+    }
     let look = context.look(query, &body, scope);
     outer.inspect(|outer| outer.nest(false));
     let look = look?;
@@ -452,7 +456,7 @@ fn is_count(aggregate: &ast::Expr) -> bool {
 struct OnlyGroup<'s, 'a, 'b> {
     aggregates: HashMap<ast::Expr, Expr>,
     outer: &'s mut dyn Scope<'a>,
-    named: &'b [&'b ast::Cte],
+    named: &'b [recursion::Named<'b>],
 }
 
 impl<'b, 'a: 'b> Scope<'b> for OnlyGroup<'_, 'a, 'b> {
@@ -703,10 +707,19 @@ struct State {
     /// The queries for names from `WITH`.
     named: HashMap<SubqueryId, usize>,
     looks: HashMap<SubqueryId, Rc<Look>>,
+    /// What a round is like, for the recursions around what's resolved right now.
+    rounds: HashMap<SubqueryId, Rc<Round>>,
     /// Whether a subquery is just looked at, so that everything that's made for it goes away again.
     is_looking: bool,
     /// The place of an aggregate that belongs to a query further out than it says so far.
     outside: Option<Location>,
+}
+
+/// How many queries there are.
+#[derive(Clone, Copy)]
+pub struct SoFar {
+    queries: usize,
+    first: usize,
 }
 
 /// Goes by the place of a `SELECT`, which stays the same if a part of the statement is copied. For `UNION` and so on, it's the one after
@@ -736,7 +749,7 @@ pub fn id(query: &ast::Query) -> SubqueryId {
 pub struct Around<'a> {
     pub context: &'a Context<'a>,
     /// The subqueries from `WITH`.
-    pub named: &'a [&'a ast::Cte],
+    pub named: &'a [recursion::Named<'a>],
     pub outer: Option<&'a dyn Outer>,
     /// The rows that an expression is about, if subqueries can be joined with them.
     pub level: Option<&'a Level>,
@@ -810,14 +823,33 @@ impl<'a> Context<'a> {
         if around.outer.is_none_or(|outer| outer.table().is_none()) {
             return Ok(false);
         }
-        Ok(!self.look(query, body, &mut NoColumns(around))?.outer.is_empty())
+        Ok(!self.outer_names(query, body, around)?.is_empty())
+    }
+
+    /// The names that such a subquery uses from the outer rows. Each row of a round belongs to some of their values, so it uses these as well.
+    fn outer_names(&self, query: &ast::Query, body: &Body, around: Around) -> Result<Vec<ast::Expr>> {
+        let mut names: Vec<ast::Expr> = self.look(query, body, &mut NoColumns(around))?.outer.iter().map(|used| used.name.clone()).collect();
+        for name in body.last_rounds().iter().flat_map(|round| self.round(round.id()).values.clone()) {
+            if !names.contains(&name.0) {
+                names.push(name.0);
+            }
+        }
+        Ok(names)
+    }
+
+    /// From now on, this is what a round of a recursion is like.
+    pub fn set_round(&self, recursion: SubqueryId, round: Round) {
+        self.state.borrow_mut().rounds.insert(recursion, Rc::new(round));
+    }
+
+    pub fn round(&self, recursion: SubqueryId) -> Rc<Round> {
+        self.state.borrow().rounds[&recursion].clone()
     }
 
     /// Such a subquery runs for all of these values as well, and is joined with them.
     pub fn dependent_table(&self, query: &ast::Query, body: &Body, inputs: &mut Inputs, around: Around) -> Result<(Columns, JoinTree)> {
         let outer = around.outer.expect("it depends on something");
-        let look = self.look(query, body, &mut NoColumns(around))?;
-        let names = look.outer.iter().map(|used| Ok((used.name.clone(), outer.column(&seen_from_outside(&used.name))?))).collect::<Result<Vec<_>>>()?;
+        let names = self.outer_names(query, body, around)?.into_iter().map(|name| Ok((name.clone(), outer.column(&seen_from_outside(&name))?))).collect::<Result<Vec<_>>>()?;
         let (values, exprs) = outer.some_values(self, names);
         let (columns, tree, on) = self.joined_with(query, body, values, exprs, inputs)?;
         outer.link(on);
@@ -880,6 +912,7 @@ impl<'a> Context<'a> {
             Body::Select(clauses) if clauses.has_only_total() => self.only_row(query, body, clauses, values),
             Body::Select(clauses) => clauses.resolve(self, None, &Carried { outer: Some(values.clone()), ..Carried::default() }),
             Body::Set(operation) => operation.resolve(self, values.types.len(), &mut |side| self.for_values(side.query, &side.body, values)),
+            Body::Recursion(recursion) => recursion.resolve(self, Some(values), &mut |side| self.for_values(side.query, &side.body, values)),
         }
     }
 
@@ -911,18 +944,32 @@ impl<'a> Context<'a> {
 
     /// Resolves something just to see which names it uses. Everything that's made for it goes away again.
     fn names_used<T>(&self, scope: &mut dyn Scope, resolve: impl FnOnce(&Recorder) -> Result<T>) -> Result<(Vec<Used>, T)> {
-        let (was_looking, queries, first) = {
-            let state = &mut *self.state.borrow_mut();
-            (std::mem::replace(&mut state.is_looking, true), state.queries.len(), state.first.len())
-        };
+        let so_far = self.so_far();
+        let was_looking = std::mem::replace(&mut self.state.borrow_mut().is_looking, true);
         let recorder = Recorder { scope: RefCell::new(scope), used: RefCell::default(), part: Cell::new(Part::Tables), nested: Cell::new(0) };
         let resolved = resolve(&recorder);
+        self.state.borrow_mut().is_looking = was_looking;
+        self.only_so_far(so_far);
+        Ok((recorder.used.into_inner(), resolved?))
+    }
+
+    /// How much there is right now, for [`Self::only_so_far`].
+    pub fn so_far(&self) -> SoFar {
+        let state = self.state.borrow();
+        SoFar { queries: state.queries.len(), first: state.first.len() }
+    }
+
+    /// Forgets all queries that were made since then.
+    pub fn only_so_far(&self, SoFar { queries, first }: SoFar) {
         let state = &mut *self.state.borrow_mut();
-        state.is_looking = was_looking;
         state.queries.truncate(queries);
         state.first.truncate(first);
         state.named.retain(|_, number| *number < queries);
-        Ok((recorder.used.into_inner(), resolved?))
+    }
+
+    /// Forgets what subqueries are like, because something that they read has other types now.
+    pub fn look_again(&self) {
+        self.state.borrow_mut().looks.clear();
     }
 
     /// The names in an expression, also those that its subqueries use from the query that it's in.
@@ -933,7 +980,7 @@ impl<'a> Context<'a> {
     }
 
     /// Adds a query for those of some values for which all of these conditions are true.
-    pub fn passing(&self, values: &Values, conditions: &[&ast::Expr], named: &[&ast::Cte]) -> Result<usize> {
+    pub fn passing(&self, values: &Values, conditions: &[&ast::Expr], named: &[recursion::Named]) -> Result<usize> {
         let (level, outer) = values.rows();
         let mut scope = NoColumns(Around { context: self, named, outer: Some(&outer), level: Some(&level), filters: &[] });
         for condition in conditions {
@@ -964,7 +1011,7 @@ impl<'a> Context<'a> {
 
     /// Whether reading the same rows again is faster than storing them. These can be stored already.
     pub fn is_cheap(&self, origin: &Origin) -> bool {
-        if let Origin::Table(number) = origin { !self.known.slow_tables.contains(number) } else { matches!(origin, Origin::Query(_) | Origin::Constants(_)) }
+        if let Origin::Table(number) = origin { !self.known.slow_tables.contains(number) } else { matches!(origin, Origin::Query(_) | Origin::Constants(_) | Origin::LastRound(_)) }
     }
 
     pub fn schema_of(&self, query: usize) -> Schema {

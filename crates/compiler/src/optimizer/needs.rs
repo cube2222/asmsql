@@ -83,6 +83,9 @@ pub struct NeedsOfTable<'a> {
 impl Planner<'_> {
     /// What a query needs of others, by their numbers.
     pub(super) fn needs_of_inputs(&self, number: usize) -> Vec<(usize, BTreeSet<usize>, Vec<Expr>, bool)> {
+        if let Some(recursion) = self.recursion(number) {
+            return self.needs_of_rounds(number, recursion);
+        }
         let plan = &self.program.queries[number].plan;
         if plan.queries().is_empty() {
             return vec![];

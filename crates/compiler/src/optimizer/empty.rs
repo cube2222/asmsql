@@ -1,7 +1,7 @@
 //! If a table or a result has no rows, nothing has to run that would only be joined with it.
 
 use super::Planner;
-use crate::{Bounds, Constants, Expr, ExprKind, JoinInput, JoinKind, JoinTree, Origin, Plan, Type, plan::{Kept, Numbering}};
+use crate::{Bounds, Constants, Expr, ExprKind, JoinInput, JoinKind, JoinTree, Origin, Plan, Recursion, Rounds, Type, plan::{Kept, Numbering}};
 use std::cell::LazyCell;
 
 impl Planner<'_> {
@@ -43,7 +43,12 @@ impl Planner<'_> {
 
     /// `false` only if that's certain, also before a query has run.
     fn can_have_rows(&self, origin: &Origin) -> bool {
-        let Origin::Query(number) = origin else { return true };
+        let number = match origin {
+            Origin::Query(number) => number,
+            // Without any in its first part, there can't be others.
+            Origin::Recursion(Recursion { rounds: Rounds::First(first), .. }) => first,
+            _ => return true,
+        };
         let plan = &self.program.queries[*number].plan;
         // Without keys, there's a group even if there are no rows.
         let has_row = |operator: &&Plan| matches!(operator, Plan::Aggregate { keys, sets, .. } if keys.is_empty() || sets.iter().any(|set| set.is_empty()));

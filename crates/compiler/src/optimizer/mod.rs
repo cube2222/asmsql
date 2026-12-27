@@ -31,6 +31,7 @@ mod needs;
 mod outer_first;
 mod pairs;
 mod record;
+mod recursion;
 mod rules;
 mod sides;
 mod single;
@@ -82,6 +83,8 @@ pub struct Part {
     /// See [`Query`].
     pub first_of_each: Option<FirstOfEach>,
     pub is_repeated: bool,
+    /// If it only reads some of the rows that a table will have. With fewer rows than this, the result isn't complete, and it has to run again with more of them.
+    pub enough: Option<usize>,
     pub then: Then,
 }
 
@@ -91,8 +94,8 @@ pub enum Then {
     /// They are the result of the statement. These are the names of the columns.
     Return(Vec<String>),
     /// They become a table with columns of these types. The plan only makes some of them, which have these numbers. If there are as many rows as
-    /// in `unless`, nobody needs it.
-    Store { types: Vec<Type>, columns: Vec<usize>, unless: Option<usize> },
+    /// in `unless`, nobody needs it. With `adds_to`, they are also added at the end of the result of another part, which has the same columns.
+    Store { types: Vec<Type>, columns: Vec<usize>, unless: Option<usize>, adds_to: Option<usize> },
     /// They say what a subquery stands for.
     /// The type is that of its value.
     Constant(Wanted, Type),
@@ -104,6 +107,8 @@ pub enum Outcome {
     Stored(Stored),
     /// There were too many rows.
     TooMany,
+    /// There weren't [enough](Part::enough).
+    TooFew,
     Constant(Expr),
 }
 
@@ -113,6 +118,8 @@ pub struct Stored {
     pub facts: Facts,
     /// If it's a single row, its values. Only if these can be used as constants.
     pub row: Option<Vec<Expr>>,
+    /// If its rows were added to those of another part, what's known about all of them.
+    pub all: Option<Facts>,
 }
 
 pub struct Planner<'a> {
@@ -135,6 +142,8 @@ pub struct Planner<'a> {
     named: HashMap<Named, Reusable>,
     /// What turned out to have too many rows to filter anything with them.
     large: Vec<(Plan, usize)>,
+    /// Why a recursion can't go on. That only matters if something needs more than the rounds before that.
+    failure: Option<Error>,
     notes: Vec<String>,
 }
 
@@ -158,11 +167,13 @@ struct State {
     most: Option<usize>,
     /// Whether the tables around its subqueries have a query of their own already, or don't need one.
     has_tried_outer: bool,
+    /// With how many rows of recursions it has been tried in vain.
+    tried: usize,
 }
 
 impl State {
     fn new(before: Option<usize>) -> Self {
-        State { needs: Needs::default(), connections: None, passed: Rows::all(), is_as_early_as_possible: vec![], narrowed_by: vec![], before, is_separate: false, most: None, has_tried_outer: false }
+        State { needs: Needs::default(), connections: None, passed: Rows::all(), is_as_early_as_possible: vec![], narrowed_by: vec![], before, is_separate: false, most: None, has_tried_outer: false, tried: 0 }
     }
 }
 
@@ -188,6 +199,8 @@ struct Running {
     columns: Vec<usize>,
     /// The subquery that has to run in another way if this fails.
     can_fail: Option<SubqueryId>,
+    /// How many rows of recursions it reads if these aren't finished yet.
+    rows: usize,
 }
 
 /// Why a part runs.
@@ -222,6 +235,7 @@ impl<'a> Planner<'a> {
             results: HashMap::new(),
             named: HashMap::new(),
             large: vec![],
+            failure: None,
             notes: vec![],
         };
         planner.start()?;
@@ -230,7 +244,7 @@ impl<'a> Planner<'a> {
 
     /// Makes a new program with everything that's known by now.
     fn start(&mut self) -> Result<()> {
-        self.is_outdated = false;
+        (self.is_outdated, self.failure) = (false, None);
         self.program = (self.front_end)(&self.known)?;
         self.states = self.program.queries.iter().map(|query| State::new(query.named.and_then(|named| self.named.get(&named)).map(|result| result.part))).collect();
         self.store_unrepeatable();
@@ -251,7 +265,7 @@ impl<'a> Planner<'a> {
                 None if self.is_outdated => None,
                 None => self.find(self.program.root, For::Result, Then::Return(self.program.queries[self.program.root].names.clone()), None),
             };
-            let Some((part, running)) = found else { return Ok(None) };
+            let Some((part, running)) = found else { return self.take_failure().map(|()| None) };
             #[cfg(debug_assertions)]
             part.plan.check().unwrap_or_else(|reason| panic!("part {} has a plan that nothing expects: {reason:.300}, in {}", part.number, self.describe(&part.plan)));
             self.note(|planner| planner.describe_part(part.number, &part.plan, &running.of, &part.then));
@@ -270,6 +284,9 @@ impl<'a> Planner<'a> {
         if self.is_waiting(number) {
             return None;
         }
+        if self.recursion(number).is_some() {
+            return self.find_round(number, can_fail);
+        }
         let inner = |inner: usize| self.find(inner, For::Query(inner), self.store(inner), can_fail);
         if let Some(outer) = self.outer_first(number) {
             return inner(outer);
@@ -277,15 +294,22 @@ impl<'a> Planner<'a> {
         match self.attempt(number) {
             Some(narrow::First::Attempt(attempt)) => {
                 let Attempt { plan, columns, types, most, .. } = &attempt;
-                let then = Then::Store { types: types.clone(), columns: columns.clone(), unless: *most };
-                let part = Part { number: self.parts, plan: plan.clone(), first_of_each: None, is_repeated: false, then };
-                return Some((part, Running { columns: columns.clone(), of: For::Attempt(attempt), can_fail }));
+                let then = Then::Store { types: types.clone(), columns: columns.clone(), unless: *most, adds_to: None };
+                let part = Part { number: self.parts, plan: plan.clone(), first_of_each: None, is_repeated: false, enough: None, then };
+                return Some((part, Running { columns: columns.clone(), of: For::Attempt(attempt), can_fail, rows: 0 }));
             }
             Some(narrow::First::Query(query)) => return inner(query),
             None => {}
         }
         let mut before = query.plan.queries();
         if !before.is_empty() {
+            if let Some(early) = self.early(number) {
+                // A recursion may never end, so everything else comes first.
+                before.retain(|inner| self.recursion(*inner).is_none());
+                if before.is_empty() {
+                    return self.find_early(number, early, of, then, can_fail);
+                }
+            }
             before.sort_by_key(|inner| (self.can_be_filtered(number, *inner), self.likely_rows(*inner)));
             return before.into_iter().find_map(inner);
         }
@@ -293,48 +317,56 @@ impl<'a> Planner<'a> {
         if let Then::Store { unless: Some(most), .. } = then {
             plan = plan.with_at_most(most);
         }
-        Some((Part { number: self.parts, plan, first_of_each, is_repeated, then }, Running { of, columns, can_fail }))
+        Some((Part { number: self.parts, plan, first_of_each, is_repeated, enough: None, then }, Running { of, columns, can_fail, rows: 0 }))
     }
 
     /// Whether something that runs right now has to be finished before anything else can be done for a query.
     fn is_waiting(&self, number: usize) -> bool {
-        self.running.values().any(|running| match &running.of {
-            For::Query(query) => *query == number,
-            For::Attempt(attempt) => attempt.reader == number,
-            For::Constant(subquery) => self.program.first.iter().any(|first| first.subquery == *subquery && first.query == number),
-            For::Result => self.program.root == number,
-        })
+        self.running.values().any(|running| self.query_of(&running.of) == Some(number))
     }
 
-    /// Whether a query has to stay as it is: because it runs already, because a later program could need all of its rows, or because there may be a result
-    /// for it.
+    /// The query that something runs for. `None` if there's a new program since then.
+    fn query_of(&self, of: &For) -> Option<usize> {
+        match of {
+            For::Query(query) => Some(*query),
+            For::Attempt(attempt) => Some(attempt.reader),
+            For::Constant(subquery) => self.program.first.iter().find(|first| first.subquery == *subquery).map(|first| first.query),
+            For::Result => Some(self.program.root),
+        }
+    }
+
+    /// Whether a query has to stay as it is: because it runs already, because a later program could need all of its rows, because there may be a result
+    /// for it, or because it's a recursion.
     fn is_fixed(&self, number: usize) -> bool {
-        matches!(self.program.queries[number].named, Some(Named::Table(_))) || self.states[number].before.is_some() || self.is_waiting(number)
+        self.recursion(number).is_some() || matches!(self.program.queries[number].named, Some(Named::Table(_))) || self.states[number].before.is_some() || self.is_waiting(number)
     }
 
     fn store(&self, number: usize) -> Then {
         let query = &self.program.queries[number];
         let unless = self.states[number].most.map(|most| most.saturating_add(1));
-        Then::Store { types: query.all_columns().iter().map(|column| column.ty).collect(), columns: query.outputs.clone(), unless }
+        Then::Store { types: query.all_columns().iter().map(|column| column.ty).collect(), columns: query.outputs.clone(), unless, adds_to: None }
     }
 
     /// Has to be told for every part that is done.
     pub fn finished(&mut self, part: usize, outcome: Outcome) {
-        let Running { of, columns, .. } = self.running.remove(&part).expect("it was running");
+        let Running { of, columns, rows, .. } = self.running.remove(&part).expect("it was running");
         match (of, outcome) {
+            (of, Outcome::TooFew) => {
+                self.note(|_| format!("part {part} needs more rounds than those with {rows} rows"));
+                if let Some(query) = self.query_of(&of) {
+                    self.states[query].tried = rows;
+                }
+            }
             (For::Constant(subquery), Outcome::Constant(value)) => {
                 self.known.values.insert(subquery, value);
                 self.program.first.retain(|first| first.subquery != subquery);
                 self.is_outdated = true;
             }
-            (For::Query(query), Outcome::Stored(stored)) => {
+            (For::Query(query), Outcome::Stored(mut stored)) => {
+                let all = stored.all.take();
                 self.results.insert(part, Finished { stored, columns, unique: self.unique_columns(query) });
-                let (state, is_shared) = (&self.states[query], self.uses(query) > 1);
-                let is_worth_it = |named: &Named| matches!(named, Named::Table(_)) || is_shared && state.narrowed_by.is_empty();
-                if let Some(named) = self.program.queries[query].named.filter(is_worth_it) {
-                    self.named.insert(named, Reusable { part, rows: state.passed.clone() });
-                }
-                self.replace(query, part);
+                self.finish_query(query, part);
+                self.finish_round(query, part, all);
             }
             (For::Attempt(attempt), Outcome::Stored(stored)) => {
                 self.results.insert(part, Finished { stored, columns, unique: vec![] });
@@ -352,17 +384,34 @@ impl<'a> Planner<'a> {
         }
     }
 
-    /// The same for one that has failed. Returns whether there's another way. If not, the statement fails as well.
-    pub fn failed(&mut self, part: usize, error: &Error) -> bool {
-        let Running { can_fail, .. } = self.running.remove(&part).expect("it was running");
+    /// The result of a query takes its place.
+    fn finish_query(&mut self, query: usize, part: usize) {
+        let (state, is_shared) = (&self.states[query], self.uses(query) > 1);
+        let is_worth_it = |named: &Named| matches!(named, Named::Table(_)) || is_shared && state.narrowed_by.is_empty();
+        if let Some(named) = self.program.queries[query].named.filter(is_worth_it) {
+            self.named.insert(named, Reusable { part, rows: state.passed.clone() });
+        }
+        self.replace(query, part);
+    }
+
+    /// The same for one that has failed. If there's no other way, the statement fails as well.
+    pub fn failed(&mut self, part: usize, error: Error) -> Result<()> {
+        let Running { of, can_fail, .. } = self.running.remove(&part).expect("it was running");
         let is_about_values = error.is_about_row() || matches!(error, Error::SeveralRows | Error::SumOverflow);
-        let Some(subquery) = can_fail.filter(|_| is_about_values) else { return false };
+        let Some(subquery) = can_fail.filter(|_| is_about_values) else {
+            if self.query_of(&of).is_none_or(|query| !self.is_of_round(query)) {
+                return Err(error);
+            }
+            self.note(|_| format!("part {part} failed: {error}. That doesn't matter if the rounds before are enough"));
+            self.failure = Some(error);
+            return Ok(());
+        };
         // Then it only runs for what the query around it needs.
         self.note(|_| format!("part {part} failed: {error}. The subquery runs again for fewer rows"));
         self.known.failed.insert(subquery);
         self.program.first.clear();
         self.is_outdated = true;
-        true
+        Ok(())
     }
 
     /// Whether anything that's left can read the result of a part.
@@ -380,6 +429,8 @@ impl<'a> Planner<'a> {
         let mut needed: HashSet<usize> = queries.flat_map(|plan| plan.tables()).flat_map(|(origin, _)| origin.stored()).collect();
         needed.extend(self.named.values().map(|result| result.part));
         self.results.retain(|part, _| needed.contains(part));
+        let is_there = |plan: &Plan| plan.tables().iter().flat_map(|(origin, _)| origin.stored()).all(|part| self.results.contains_key(&part));
+        self.large.retain(|(plan, _)| is_there(plan));
     }
 
     /// Whether everything is known for a query, and for all others that it needs.
@@ -461,7 +512,7 @@ impl Planner<'_> {
     fn go_up(&mut self) -> bool {
         let mut is_better = false;
         for number in self.order() {
-            is_better |= self.apply(rules::UP, number);
+            is_better |= self.apply(rules::UP, number) || self.start_round(number);
         }
         is_better
     }
@@ -577,7 +628,7 @@ pub(crate) mod tests {
                 Then::Store { unless: Some(_), .. } => Outcome::TooMany,
                 Then::Store { types, .. } => {
                     let facts = Facts::exact(10, types.iter().map(|ty| Column::any(*ty, true)).collect());
-                    Outcome::Stored(Stored { facts, row: None })
+                    Outcome::Stored(Stored { facts, row: None, all: None })
                 }
             };
             planner.finished(number, outcome);

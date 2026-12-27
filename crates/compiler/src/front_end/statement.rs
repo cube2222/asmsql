@@ -24,7 +24,7 @@ impl Statement {
         let (Some(ast::Statement::Query(mut query)), None) = (statements.pop(), statements.pop()) else { return unsupported("anything but a single query") };
         _ = walk_mut(&mut query, &mut OnlySelects::default());
         windows::without_names(&mut query)?;
-        let tables = TableNames::of(&query)?;
+        let tables = TableNames::of(&query);
         let now = SystemTime::now().duration_since(UNIX_EPOCH).expect("it's after 1970").as_micros() as i64;
         Ok(Statement { query, tables, now })
     }
@@ -303,8 +303,6 @@ struct TableNames {
     named: Vec<Vec<(String, SubqueryId)>>,
     /// The same for the subqueries in `WITH`, which can only use those before them.
     in_with: HashMap<SubqueryId, Vec<(String, SubqueryId)>>,
-    /// The name of a subquery in `WITH RECURSIVE` that uses itself, if there is one.
-    recursive: Option<String>,
 }
 
 #[derive(Clone)]
@@ -315,12 +313,9 @@ enum Used {
 
 impl TableNames {
     /// Each of them once.
-    fn of(query: &ast::Query) -> Result<Vec<String>> {
+    fn of(query: &ast::Query) -> Vec<String> {
         let mut names = TableNames::default();
         _ = walk(query, &mut names);
-        if let Some(name) = names.recursive {
-            return unsupported(format!("`WITH RECURSIVE` where `{name}` uses itself. It only works for subqueries that don't"));
-        }
         let (mut found, mut next) = (vec![], vec![id(query)]);
         while let Some(subquery) = next.pop() {
             // A subquery can be used several times.
@@ -332,8 +327,16 @@ impl TableNames {
                 }
             }
         }
-        Ok(found)
+        found
     }
+}
+
+/// Whether a subquery from `WITH RECURSIVE` uses its own name.
+pub fn uses_itself(subquery: &ast::Cte) -> bool {
+    let own = id(&subquery.query);
+    let mut names = TableNames { named: vec![vec![(subquery.alias.name.value.to_lowercase(), own)]], ..TableNames::default() };
+    _ = walk(&*subquery.query, &mut names);
+    names.used.values().flatten().any(|used| matches!(used, Used::Subquery(subquery) if *subquery == own))
 }
 
 impl Visitor for TableNames {
@@ -368,12 +371,7 @@ impl Visitor for TableNames {
         if let ([ObjectNamePart::Identifier(name)], Some(around)) = (&name.0[..], self.around.last()) {
             let mut named = self.named.last().into_iter().flatten().rev();
             let used = match named.find(|(other, _)| *other == name.value.to_lowercase()) {
-                Some((_, subquery)) => {
-                    if self.around.contains(subquery) {
-                        self.recursive = Some(name.value.clone());
-                    }
-                    Used::Subquery(*subquery)
-                }
+                Some((_, subquery)) => Used::Subquery(*subquery),
                 None => Used::Table(name.value.clone()),
             };
             self.used.entry(*around).or_default().push(used);

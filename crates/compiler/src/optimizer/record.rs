@@ -58,6 +58,8 @@ impl Planner<'_> {
             Origin::Union { sides, .. } => format!("({})", sides.iter().map(|side| self.name_of(&side.origin)).collect::<Vec<_>>().join(" ∪ ")),
             Origin::Constants(rows) => format!("{} constant rows", rows.rows),
             Origin::Joined => "joined rows".into(),
+            Origin::Recursion(recursion) => format!("all rounds of query {}", recursion.next),
+            Origin::LastRound(_) => "the last round".into(),
         }
     }
 }

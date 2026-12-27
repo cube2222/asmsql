@@ -44,7 +44,8 @@ impl<'a> Execution<'a> {
             self.stored.retain(|part, _| planner.is_needed(*part));
             let rows = match self.rows_of(&part, &own_cancel) {
                 Ok(rows) => rows,
-                Err(crate::Error::Compiler(error)) if planner.failed(part.number, &error) => {
+                Err(crate::Error::Compiler(error)) => {
+                    planner.failed(part.number, error)?;
                     own_cancel = cancel.inner();
                     continue;
                 }
@@ -52,10 +53,15 @@ impl<'a> Execution<'a> {
             };
             cancel.note(|| format!("part {} has {} rows", part.number, rows.len()));
             let outcome = match part.then {
+                _ if part.enough.is_some_and(|enough| rows.len() < enough) => Outcome::TooFew,
                 Then::Return(names) => return Ok((rows, names)),
                 Then::Constant(wanted, ty) => Outcome::Constant(value(&rows, wanted, ty)?),
                 Then::Store { unless: Some(many), .. } if rows.len() >= many => Outcome::TooMany,
-                Then::Store { types, columns, .. } => Outcome::Stored(self.store(part.number, rows, &columns, &types)?),
+                Then::Store { types, columns, adds_to, .. } => {
+                    let mut stored = self.store(part.number, rows, &columns, &types)?;
+                    stored.all = adds_to.map(|all| self.add(part.number, all)).transpose()?;
+                    Outcome::Stored(stored)
+                }
             };
             planner.finished(part.number, outcome);
         }
@@ -134,18 +140,27 @@ impl<'a> Execution<'a> {
                 let sides: Vec<(Arc<Table>, Side)> = sides.iter().map(|side| (self.table(&side.origin, &side.facts), side.clone())).collect();
                 Arc::new(UnionTable::new(sides, facts).into())
             }
-            Origin::Query(_) | Origin::Joined => unreachable!("a part only reads what's there"),
+            Origin::Query(_) | Origin::Joined | Origin::Recursion(_) | Origin::LastRound(_) => unreachable!("a part only reads what's there"),
         }
     }
 
     /// Stores a result as a table. It has some of the columns with these types.
     fn store(&mut self, part: usize, rows: Rows, columns: &[usize], types: &[Type]) -> Result<Stored> {
-        let width = columns.iter().map(|number| types[*number].stored().width() + 1).sum::<usize>();
-        let reservation = self.memory.reserve(rows.len() * width)?;
+        let reservation = self.memory.reserve(rows.len() * MemoryTable::width_of(columns, types))?;
         let table = MemoryTable::of_result(rows, columns, types, self.engine.options.threads);
-        let stored = Stored { facts: table.facts(), row: table.only_row() };
+        let stored = Stored { facts: table.facts(), row: table.only_row(), all: None };
         self.stored.insert(part, (Arc::new(table.into()), reservation));
         Ok(stored)
+    }
+
+    /// Adds the rows of a result at the end of another one, which has the same columns. Returns what's known about all of them.
+    fn add(&mut self, part: usize, to: usize) -> Result<Facts> {
+        let more = self.stored[&part].0.clone();
+        let (all, reservation) = self.stored.get_mut(&to).expect("it's still needed");
+        let (Some(Table::Memory(all)), Table::Memory(more)) = (Arc::get_mut(all), &*more) else { unreachable!("results are in memory, and nothing reads them right now") };
+        reservation.add(more.size())?;
+        all.append(more);
+        Ok(all.facts())
     }
 }
 

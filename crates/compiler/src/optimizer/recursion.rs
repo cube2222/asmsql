@@ -1,0 +1,407 @@
+//! Runs a subquery that uses itself, one round after the other:
+//!
+//! ```text
+//! query 0: SELECT id, 1 FROM parts WHERE parent IS NULL                                 the first part
+//! query 1: SELECT p.id, level + 1 FROM parts AS p JOIN <last round> ON p.parent = id     what every round does
+//! query 2: <all rounds>
+//!
+//! query 0 runs, and is stored as part 0, which has all rows so far
+//! query 3: the same as query 1, but it reads part 0. It's stored as part 1, and its rows are also added to part 0
+//! query 3: the same again, but it reads part 1. And so on, until there are no rows
+//! part 0 takes the place of query 2
+//! ```
+//!
+//! Query 1 never runs itself. Nothing but types is known about the last round there, so all that rules do with it is true for every round. Whatever it
+//! needs that doesn't depend on the last round only runs once. The copy for a round knows all about the rows of the last one, and rules can change it again.
+//!
+//! With `UNION`, a round only has the rows that aren't there yet:
+//!
+//! ```text
+//! SELECT ... FROM <query 3> EXCEPT SELECT ... FROM <part 0>
+//! ```
+//!
+//! Queries that have enough with a few rows are tried with those that are there whenever there are twice as many. So `LIMIT` also ends a recursion that would
+//! go on forever.
+
+use super::{Finished, For, Part, Planner, Running, State, Then, needs::NeedsOfTable};
+use crate::{Aggregate, Compared, Comparison, Error, Expr, Facts, JoinKind, JoinTree, Origin, Plan, Rounds, Query, Recursion, Side, Stored, SubqueryId, Type};
+use std::{collections::{BTreeSet, HashMap}, ops::Range};
+
+/// A query that may not need all rounds of the recursions that it reads.
+pub(super) struct Early {
+    /// The queries for these recursions, each of them once.
+    recursions: Vec<usize>,
+    /// How many rows its result can have at most. With as many, it has all of them.
+    enough: usize,
+    /// How many rows the recursions have to have before that's possible.
+    least: usize,
+}
+
+impl Planner<'_> {
+    /// If a query stands for all rounds of a recursion.
+    pub(super) fn recursion(&self, number: usize) -> Option<Recursion> {
+        if let Plan::Scan { origin: Origin::Recursion(recursion), .. } = self.program.queries[number].plan.source() { Some(*recursion) } else { None }
+    }
+
+    fn set_rounds(&mut self, number: usize, new: Rounds) {
+        let Plan::Scan { origin: Origin::Recursion(recursion), .. } = self.program.queries[number].plan.source_mut() else { unreachable!("it's a recursion") };
+        recursion.rounds = new;
+    }
+
+    // ---- What a round consists of ----
+
+    /// The recursions around a query whose last round it needs, also for what it reads.
+    fn last_rounds(&self, number: usize) -> BTreeSet<SubqueryId> {
+        let mut found = BTreeSet::new();
+        for origin in self.program.queries[number].plan.tables().into_iter().flat_map(|(origin, _)| origin.parts()) {
+            match origin {
+                Origin::LastRound(recursion) => _ = found.insert(*recursion),
+                Origin::Recursion(Recursion { id, .. }) => found.extend(origin.queries().into_iter().flat_map(|inner| self.last_rounds(inner)).filter(|other| other != id)),
+                Origin::Query(inner) => found.extend(self.last_rounds(*inner)),
+                _ => {}
+            }
+        }
+        found
+    }
+
+    /// The queries that have to run in each round. Each one comes after those that it reads, so the last one is the round itself.
+    fn queries_of_round(&self, next: usize) -> Vec<usize> {
+        fn add(planner: &Planner, number: usize, all: &mut Vec<usize>) {
+            // Another recursion that depends on this one starts again in each round.
+            let is_recursion = planner.recursion(number).is_some();
+            for inner in planner.program.queries[number].plan.queries() {
+                if !all.contains(&inner) && (is_recursion || !planner.last_rounds(inner).is_empty()) {
+                    add(planner, inner, all);
+                }
+            }
+            all.push(number);
+        }
+        let mut all = vec![];
+        add(self, next, &mut all);
+        all
+    }
+
+    /// Those that all rounds need, and that didn't run yet.
+    fn queries_for_all_rounds(&self, next: usize) -> Vec<usize> {
+        let of_round = self.queries_of_round(next);
+        let read: BTreeSet<usize> = of_round.iter().flat_map(|query| self.program.queries[*query].plan.queries()).collect();
+        read.into_iter().filter(|query| !of_round.contains(query)).collect()
+    }
+
+    /// Makes the query for the next round, if everything else is there. Returns whether there's a new one.
+    pub(super) fn start_round(&mut self, number: usize) -> bool {
+        let Some(Recursion { id, next, is_distinct, rounds: Rounds::SoFar { all, last, next: None } }) = self.recursion(number) else { return false };
+        if !self.queries_for_all_rounds(next).is_empty() {
+            return false;
+        }
+        // There can be millions of rounds, so those of the last one have to go.
+        let end = self.order().into_iter().max().map_or(0, |last| last + 1);
+        self.program.queries.truncate(end);
+        self.states.truncate(end);
+
+        let mut copies: HashMap<usize, usize> = HashMap::new();
+        for original in self.queries_of_round(next) {
+            // A later program must not take the result of a round for the one of all rounds.
+            let mut query = Query { named: None, ..self.program.queries[original].clone() };
+            for (origin, facts) in query.plan.tables_mut() {
+                origin.for_each(facts, &mut |origin, facts| match origin {
+                    Origin::Query(inner) => *inner = copies.get(inner).copied().unwrap_or(*inner),
+                    Origin::LastRound(recursion) if *recursion == id => {
+                        let Finished { stored, columns, .. } = &self.results[&last];
+                        *origin = Origin::Stored(last);
+                        facts.become_exact(&stored.facts, &columns);
+                    }
+                    Origin::Recursion(Recursion { next, rounds: Rounds::First(first), .. }) => (*next, *first) = (copies[next], copies[first]),
+                    _ => {}
+                });
+            }
+            let state = self.states[original].of_copy();
+            let copy = self.add(query);
+            self.states[copy] = state;
+            copies.insert(original, copy);
+        }
+        let mut round = copies[&next];
+        if is_distinct {
+            let known = &self.results[&all].stored.facts;
+            let names = self.program.queries[number].names.clone();
+            round = self.add(Query::new(Plan::without_known(round, (Origin::Stored(all), known.clone())), names));
+        }
+        self.set_rounds(number, Rounds::SoFar { all, last, next: Some(round) });
+        true
+    }
+
+    // ---- Running it ----
+
+    /// The next part of a recursion that can run.
+    pub(super) fn find_round(&self, number: usize, can_fail: Option<SubqueryId>) -> Option<(Part, Running)> {
+        let Recursion { next, rounds, .. } = self.recursion(number).expect("it's a recursion");
+        let find = |query: usize| self.find(query, For::Query(query), self.store(query), can_fail);
+        match rounds {
+            Rounds::First(first) => find(first),
+            _ if self.failure.is_some() => None,
+            Rounds::SoFar { next: None, .. } => {
+                let mut queries = self.queries_for_all_rounds(next);
+                queries.sort_by_key(|query| self.likely_rows(*query));
+                queries.into_iter().find_map(find)
+            }
+            Rounds::SoFar { all, next: Some(round), .. } => {
+                let Then::Store { types, columns, .. } = self.store(round) else { unreachable!("its result is stored") };
+                self.find(round, For::Query(round), Then::Store { types, columns, unless: None, adds_to: Some(all) }, can_fail)
+            }
+        }
+    }
+
+    /// If this query was the first part or the next round of a recursion, that's one round further now. `all` is what's known about all rows together, unless
+    /// these are the first ones.
+    pub(super) fn finish_round(&mut self, query: usize, part: usize, all: Option<Facts>) {
+        let is_it = |rounds: Rounds| matches!(rounds, Rounds::First(first) if first == query) || matches!(rounds, Rounds::SoFar { next: Some(round), .. } if round == query);
+        let Some((number, Recursion { is_distinct, rounds, .. })) = (0..self.program.queries.len()).find_map(|number| Some((number, self.recursion(number).filter(|recursion| is_it(recursion.rounds))?))) else { return };
+        let is_last = self.results[&part].stored.facts.most_rows == 0;
+        let first = match rounds {
+            Rounds::First(_) => part,
+            Rounds::SoFar { all: first, .. } => {
+                if let Some(facts) = all.filter(|_| !is_last) {
+                    let rows = self.results.get_mut(&first).expect("it's still needed");
+                    rows.stored = Stored { facts, row: None, all: None };
+                    if !is_distinct {
+                        rows.unique.clear();
+                    }
+                }
+                first
+            }
+        };
+        self.set_rounds(number, Rounds::SoFar { all: first, last: part, next: None });
+        if is_last {
+            self.finish_query(number, first);
+        }
+    }
+
+    /// Whether a query is a part of the next round of a recursion.
+    pub(super) fn is_of_round(&self, query: usize) -> bool {
+        let is_within = |number: usize| {
+            let Some(Recursion { rounds: Rounds::SoFar { next: Some(round), .. }, .. }) = self.recursion(number) else { return false };
+            let mut left = vec![round];
+            while let Some(next) = left.pop() {
+                if next == query {
+                    return true;
+                }
+                left.extend(self.program.queries[next].plan.queries());
+            }
+            false
+        };
+        self.order().into_iter().any(is_within)
+    }
+
+    // ---- What's needed of a round ----
+
+    /// The same as [`Self::needs_of_inputs`] for a recursion.
+    pub(super) fn needs_of_rounds(&self, number: usize, recursion: Recursion) -> Vec<(usize, BTreeSet<usize>, Vec<Expr>, bool)> {
+        let columns: BTreeSet<usize> = match recursion.rounds {
+            Rounds::First(_) => self.columns_of_rounds(recursion, &self.states[number].needs.columns),
+            // The others have to fit to these.
+            Rounds::SoFar { all, .. } => self.results[&all].columns.iter().copied().collect(),
+        };
+        // What rows there are is up to the readers, because one that they don't need can lead to others that they do. And how often a row comes only doesn't
+        // matter before those that are known are left out.
+        let needs = |query: usize| (query, columns.clone(), vec![], !recursion.is_distinct || query != recursion.next);
+        Origin::Recursion(recursion).queries().into_iter().map(needs).collect()
+    }
+
+    /// The columns that every round has to have so that these ones are there in the end.
+    fn columns_of_rounds(&self, Recursion { id, next, is_distinct, .. }: Recursion, needed: &BTreeSet<usize>) -> BTreeSet<usize> {
+        if is_distinct {
+            // All of them decide about which rows are the same.
+            return (0..self.program.queries[next].names.len()).collect();
+        }
+        // An error can be the only thing that ends a recursion, so what can fail isn't left out.
+        let mut all: BTreeSet<usize> = needed.iter().copied().chain((0..self.program.queries[next].names.len()).filter(|column| self.can_fail(next, *column))).collect();
+        loop {
+            let before = all.len();
+            self.add_columns_of_round(next, &all.clone(), id, &mut all);
+            if all.len() == before {
+                return all;
+            }
+        }
+    }
+
+    /// Whether calculating a column of a query can fail, also in the queries that it reads.
+    fn can_fail(&self, number: usize, column: usize) -> bool {
+        let query = &self.program.queries[number];
+        let Ok(position) = query.outputs.binary_search(&column) else { return false };
+        // Aggregates and window functions only have values of the round itself, so they don't end anything.
+        let Some(expr) = query.plan.before_grouping(Expr::column(position, query.columns()[position].ty)) else { return false };
+        let of_table = |((origin, _), columns): ((&Origin, &Facts), Range<usize>)| expr.column_numbers().range(columns.clone()).any(|column| self.origin_can_fail(origin, column - columns.start));
+        expr.is_fallible() || query.plan.tables().into_iter().zip(query.plan.columns_of_tables()).any(of_table)
+    }
+
+    fn origin_can_fail(&self, origin: &Origin, column: usize) -> bool {
+        match origin {
+            Origin::Query(query) => self.can_fail(*query, column),
+            Origin::Union { sides, .. } => sides.iter().any(|side| {
+                let expr = &side.columns[column];
+                expr.is_fallible() || expr.column_numbers().into_iter().any(|column| self.origin_can_fail(&side.origin, column))
+            }),
+            _ => false,
+        }
+    }
+
+    /// Adds the columns of the last round that a query needs for some columns of its result.
+    fn add_columns_of_round(&self, number: usize, needed: &BTreeSet<usize>, id: SubqueryId, all: &mut BTreeSet<usize>) {
+        if let Some(recursion) = self.recursion(number) {
+            let needed = self.columns_of_rounds(recursion, needed);
+            return Origin::Recursion(recursion).queries().into_iter().for_each(|inner| self.add_columns_of_round(inner, &needed, id, all));
+        }
+        let query = &self.program.queries[number];
+        let mut plan = query.plan.clone();
+        plan.keep_columns(&query.positions_of(needed));
+        for NeedsOfTable { origin, columns, .. } in plan.needs_of_tables(vec![vec![]; plan.tables().len()]) {
+            match origin {
+                Origin::LastRound(recursion) if *recursion == id => all.extend(columns),
+                Origin::Query(inner) => self.add_columns_of_round(*inner, &columns, id, all),
+                _ => {}
+            }
+        }
+    }
+
+    // ---- Stopping early ----
+
+    /// Whether a query may have enough with some of the rounds that it reads.
+    pub(super) fn early(&self, number: usize) -> Option<Early> {
+        let (query, state) = (&self.program.queries[number], &self.states[number]);
+        let mut recursions: Vec<usize> = query.plan.queries().into_iter().filter(|inner| self.recursion(*inner).is_some()).collect();
+        recursions.sort();
+        recursions.dedup();
+        if recursions.is_empty() || query.first_of_each.is_some() || query.is_repeated || state.most.is_some() {
+            return None;
+        }
+        let (offset, enough) = query.plan.rows_that_stay(&|origin| self.is_growing(origin))?;
+        // Joins can have more rows than what they read.
+        let least = if let Plan::Join { .. } = query.plan.source() { 0 } else { offset.saturating_add(enough) };
+        Some(Early { recursions, enough, least })
+    }
+
+    /// Whether more rows can come at the end of a table.
+    fn is_growing(&self, origin: &Origin) -> bool {
+        origin.queries().into_iter().any(|inner| self.recursion(inner).is_some())
+    }
+
+    fn rows_so_far(&self, recursion: usize) -> usize {
+        if let Some(Recursion { rounds: Rounds::SoFar { all, .. }, .. }) = self.recursion(recursion) { self.results[&all].stored.facts.most_rows } else { 0 }
+    }
+
+    /// What runs next for such a query, once everything else that it reads is there.
+    pub(super) fn find_early(&self, number: usize, Early { recursions, enough, least }: Early, of: For, then: Then, can_fail: Option<SubqueryId>) -> Option<(Part, Running)> {
+        let is_there = recursions.iter().all(|recursion| matches!(self.recursion(*recursion), Some(Recursion { rounds: Rounds::SoFar { .. }, .. })));
+        let (rows, tried) = (recursions.iter().map(|recursion| self.rows_so_far(*recursion)).sum::<usize>(), self.states[number].tried);
+        let is_worth_it = rows >= least && rows >= 2 * tried || self.failure.is_some();
+        if !(is_there && is_worth_it && rows > tried) {
+            // The one with the fewest rows, so that all of them go on.
+            let next = recursions.into_iter().min_by_key(|recursion| self.rows_so_far(*recursion)).expect("there's at least one");
+            return self.find_round(next, can_fail);
+        }
+        let mut plan = self.program.queries[number].plan.clone();
+        plan.tables_mut().into_iter().for_each(|(origin, facts)| self.stop_here(origin, facts));
+        let columns = self.program.queries[number].outputs.clone();
+        let part = Part { number: self.parts, plan, first_of_each: None, is_repeated: false, enough: Some(enough), then };
+        Some((part, Running { of, columns, can_fail, rows }))
+    }
+
+    /// Only reads the rows that are there so far. Those that come after them would come later in any case.
+    fn stop_here(&self, origin: &mut Origin, facts: &mut Facts) {
+        match origin {
+            Origin::Query(inner) if let Some(Recursion { rounds: Rounds::SoFar { all, .. }, .. }) = self.recursion(*inner) => {
+                let Finished { stored, columns, .. } = &self.results[&all];
+                *origin = Origin::Stored(all);
+                facts.become_exact(&stored.facts, &columns);
+            }
+            Origin::Union { sides, .. } => {
+                if let Some(growing) = sides.iter().position(|side| self.is_growing(&side.origin)) {
+                    sides.truncate(growing + 1);
+                    let Side { origin, facts, .. } = &mut sides[growing];
+                    self.stop_here(origin, facts);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// An error in a round only counts if the rows before it weren't enough for everything. Returns it if there's nothing that could still have enough.
+    pub(super) fn take_failure(&mut self) -> Result<(), Error> {
+        if self.running.is_empty() { self.failure.take().map_or(Ok(()), Err) } else { Ok(()) }
+    }
+}
+
+impl State {
+    /// For a copy of a query. Whatever goes by what's known about its tables is found out again.
+    fn of_copy(&self) -> State {
+        State {
+            passed: self.passed.clone(),
+            is_as_early_as_possible: self.is_as_early_as_possible.clone(),
+            narrowed_by: self.narrowed_by.clone(),
+            is_separate: self.is_separate,
+            has_tried_outer: self.has_tried_outer,
+            ..State::new(None)
+        }
+    }
+}
+
+impl Origin {
+    /// Itself, or the tables that it's made of.
+    fn parts(&self) -> Vec<&Origin> {
+        match self {
+            Origin::Union { sides, .. } => sides.iter().flat_map(|side| side.origin.parts()).collect(),
+            origin => vec![origin],
+        }
+    }
+}
+
+impl Plan {
+    /// The different rows of a query that a table doesn't have yet. Both have the same columns.
+    fn without_known(query: usize, (known, facts): (Origin, Facts)) -> Plan {
+        let types: Vec<Type> = facts.columns.iter().map(|column| column.ty).collect();
+        let columns = |first: usize| types.iter().enumerate().map(move |(number, ty)| Expr::column(first + number, *ty));
+        let side = |number: i64, origin: Origin, facts: Facts| {
+            Side { origin, facts, filter: None, columns: [Expr::constant(number, Type::Int32)].into_iter().chain(columns(0)).collect() }
+        };
+        let sides = vec![side(0, Origin::Query(query), Facts::unknown(types.iter().copied())), side(1, known, facts)];
+        let of_both = Facts::unknown([Type::Int32].into_iter().chain(types.iter().copied()));
+        let rows = Plan::Scan { origin: Origin::Union { sides, compared: Some(Compared::WithFirst) }, facts: of_both };
+        let groups = Plan::Aggregate { input: Box::new(rows), keys: columns(1).collect(), sets: vec![], aggregates: vec![Aggregate::Max(Expr::column(0, Type::Int32))] };
+        let is_new = Expr::compare(Comparison::Eq, Expr::column(types.len(), Type::Int32), Expr::constant(0, Type::Int32));
+        Plan::Project { input: Box::new(groups.filtered(Some(is_new))), columns: columns(0).collect() }
+    }
+
+    /// If there's a limit, how many rows it skips, and how many it returns at most. Only if rows that are there once can't go away when a table gets more of them.
+    fn rows_that_stay(&self, is_growing: &dyn Fn(&Origin) -> bool) -> Option<(usize, usize)> {
+        let operators = self.operators();
+        let [below @ .., Plan::Limit { offset, rows: Some(rows), .. }, Plan::Project { .. }] = &operators[..] else { return None };
+        let only_adds = |operator: &&Plan| match operator {
+            Plan::Filter { .. } => true,
+            // Different rows stay different.
+            Plan::Aggregate { keys, sets, aggregates, .. } => !keys.is_empty() && sets.is_empty() && aggregates.is_empty(),
+            _ => false,
+        };
+        let is_possible = below.iter().all(only_adds) && match self.source() {
+            Plan::Join { tree, .. } => {
+                let (tables, numbers) = (self.tables(), self.numbers_of_tables());
+                tree.only_adds(&|input| numbers.iter().position(|number| *number == input).is_some_and(|table| is_growing(tables[table].0)))
+            }
+            _ => true,
+        };
+        is_possible.then_some((*offset, *rows))
+    }
+}
+
+impl JoinTree {
+    /// Whether more rows in some tables can't take away any that these joins had before.
+    fn only_adds(&self, is_growing: &dyn Fn(usize) -> bool) -> bool {
+        let grows = |tree: &JoinTree| tree.tables().into_iter().any(is_growing);
+        match self {
+            JoinTree::Table(_) => true,
+            JoinTree::Inner { parts, .. } => parts.iter().all(|part| part.only_adds(is_growing)),
+            JoinTree::Other { kind: JoinKind::Semi, left, right, .. } => left.only_adds(is_growing) && right.only_adds(is_growing),
+            JoinTree::Other { kind: JoinKind::Full, .. } => !grows(self),
+            JoinTree::Other { left, right, .. } => left.only_adds(is_growing) && !grows(right),
+        }
+    }
+}

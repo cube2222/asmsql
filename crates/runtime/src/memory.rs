@@ -24,7 +24,7 @@ pub struct MemoryColumn {
     min: i64,
     max: i64,
     /// What the values point to, if they are strings.
-    _texts: Arc<dyn Any + Send + Sync>,
+    _texts: Vec<Arc<dyn Any + Send + Sync>>,
 }
 
 impl MemoryColumn {
@@ -38,7 +38,7 @@ impl MemoryColumn {
         let (min, max) = present.fold((i64::MAX, i64::MIN), range);
         // Without any values, all bounds are right.
         let (min, max) = if min > max { (0, 0) } else { (min, max) };
-        MemoryColumn { ty, rows, values, valid: None, min, max, _texts: Arc::new(()) }
+        MemoryColumn { ty, rows, values, valid: None, min, max, _texts: vec![] }
     }
 
     pub fn int32(values: &[i32]) -> Self {
@@ -83,7 +83,7 @@ impl MemoryColumn {
         let mut column = Self::new(ty, values.len(), numbers, std::iter::empty());
         (column.min, column.max) = Column::widest(ty);
         column.set_valid(values.iter().map(|v| v.is_some()));
-        column._texts = Arc::new(bytes);
+        column._texts = vec![Arc::new(bytes)];
         column
     }
 
@@ -94,6 +94,25 @@ impl MemoryColumn {
             has_nulls |= !is_valid;
         }
         self.valid = has_nulls.then_some(bits);
+    }
+
+    /// Adds the rows of another column at the end, which has the same type.
+    fn append(&mut self, more: &MemoryColumn) {
+        let (width, before) = (self.ty.stored().width(), self.rows);
+        self.rows += more.rows;
+        self.values.truncate(before * width);
+        self.values.extend_from_slice(&more.values[..more.rows * width]);
+        self.values.resize(self.rows.next_multiple_of(ROWS_PER_STEP) * width + TEXT_SLACK, 0);
+        if self.valid.is_some() || more.valid.is_some() {
+            let valid = self.valid.get_or_insert_with(|| ones(before));
+            valid.resize(self.rows.div_ceil(64) * 8, 0);
+            for row in 0..more.rows {
+                let is_valid = more.valid.as_ref().is_none_or(|valid| valid[row / 8] >> (row % 8) & 1 == 1);
+                valid[(before + row) / 8] |= (is_valid as u8) << ((before + row) % 8);
+            }
+        }
+        (self.min, self.max) = (self.min.min(more.min), self.max.max(more.max));
+        self._texts.extend(more._texts.iter().cloned());
     }
 
     /// The value in the first row as a constant.
@@ -114,6 +133,16 @@ impl MemoryColumn {
         let values = ColumnBatch { values: self.values.as_ptr(), valid: self.valid.as_ref().map_or(null(), |valid| valid.as_ptr()) };
         StoredValues { values, width: self.ty.stored().width() }
     }
+}
+
+/// A bit for each of these rows, in whole groups of 64. All others are 0.
+fn ones(rows: usize) -> Vec<u8> {
+    let mut bits = vec![0; rows.div_ceil(64) * 8];
+    bits[..rows / 8].fill(u8::MAX);
+    if rows % 8 > 0 {
+        bits[rows / 8] = (1 << (rows % 8)) - 1;
+    }
+    bits
 }
 
 /// The values of a column in all rows of a table, which are next to each other.
@@ -264,9 +293,32 @@ impl MemoryTable {
                 values.set_len(size(&ty));
                 valid.set_len(if all.has_nulls { count.div_ceil(64) * 8 } else { 0 });
             }
-            table.columns[number] = Some(MemoryColumn { ty, rows: count, values, valid: all.has_nulls.then_some(valid), min, max, _texts: texts.clone() });
+            table.columns[number] = Some(MemoryColumn { ty, rows: count, values, valid: all.has_nulls.then_some(valid), min, max, _texts: vec![texts.clone()] });
         }
         table
+    }
+
+    /// How many bytes a row takes in the result of a query with some of these columns. Never none, so that there's always an end to how many rows can be stored.
+    pub(crate) fn width_of(columns: &[usize], types: &[Type]) -> usize {
+        columns.iter().map(|number| types[*number].stored().width() + 1).sum::<usize>().max(1)
+    }
+
+    /// About how much memory its rows take.
+    pub(crate) fn size(&self) -> usize {
+        let columns: Vec<usize> = (0..self.columns.len()).filter(|number| self.columns[*number].is_some()).collect();
+        self.rows * MemoryTable::width_of(&columns, &self.types)
+    }
+
+    /// Adds the rows of another one at the end, which has the same columns.
+    pub(crate) fn append(&mut self, more: &MemoryTable) {
+        self.rows += more.rows;
+        for (column, more) in self.columns.iter_mut().zip(&more.columns) {
+            match (column, more) {
+                (Some(column), Some(more)) => column.append(more),
+                (None, None) => {}
+                _ => unreachable!("both have the same columns"),
+            }
+        }
     }
 
     pub fn new(columns: Vec<(String, MemoryColumn)>) -> Self {

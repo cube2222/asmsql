@@ -6,7 +6,7 @@ use crate::{
     Aggregate, Arithmetic, Bounds, Column, Comparison, ConstantText, Exact, Expr, ExprKind, Facts, FirstOfGroups, FirstOfKeys, FloatFunction, GroupTable, Input, KeyEnd, Layout, LeftOfGroup, Order, Output, OutputColumn, OverTable,
     Pipeline, RowsToSort, Select, SortKey, SortedGroups, Spread, Step, TextOfRows, Type, Value, Ways,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// For queries that aren't about groups. Goes straight from batches of the table to rows.
 pub fn of_rows(ending: &Ending, table: &mut Table) -> Select {
@@ -197,11 +197,11 @@ pub fn of_groups(complete: Complete, ending: &Ending) -> (Pipeline, Option<Box<G
 fn of_passing_groups(complete: Complete, ending: &Ending) -> (Pipeline, Output, Option<Packing>) {
     let mut steps = Steps::default();
     let mut groups = Groups::new(&mut steps, complete);
-    let bounds = |number: usize| complete.bounds(number);
+    let facts = complete.facts();
+    let bounds = |number: usize| facts.of(number);
     // A single row doesn't have to be sorted.
     let having_can_fail = complete.having().is_some_and(|having| having.can_fail(&bounds));
     let is_sorted = !complete.is_single() || ending.windows.is_some();
-    let facts = complete.facts();
     let packing = if is_sorted { Packing::new(ending, ending.needed(&facts), facts.estimated_rows, having_can_fail, &bounds) } else { None };
     // Before filtering, because a sum that doesn't fit is an error for every group. If nothing is filtered, most
     // aggregates can wait until they're needed, so that not all of them need a register at the same time.
@@ -394,8 +394,8 @@ impl<'a> Groups<'a> {
 
     /// An expression over the columns.
     pub fn expression(&mut self, steps: &mut Steps, expr: &Expr) -> Value {
-        let of = self.of;
-        steps.expression(&expr.simplified(&|number| of.bounds(number)), &mut |steps, input| self.input(steps, input))
+        let known: BTreeMap<usize, Bounds> = expr.column_numbers().into_iter().map(|number| (number, self.of.bounds(number))).collect();
+        steps.expression(&expr.simplified(&|number| known[&number]), &mut |steps, input| self.input(steps, input))
     }
 
     fn input(&mut self, steps: &mut Steps, input: &Expr) -> Value {
@@ -455,7 +455,8 @@ fn keys(steps: &mut Steps, facts: &Facts, stored: &Stored) -> Vec<[Value; 2]> {
         let first = read(key.field);
         values.push([first, if key.expr.ty.is_text() { read(key.field + 1) } else { first }]);
     }
-    let bounds = |number: usize| facts.bounds(&stored.keys[number].expr);
+    let known: Vec<Bounds> = stored.keys.iter().map(|key| facts.bounds(&key.expr)).collect();
+    let bounds = |number: usize| known[number];
     let mut key = |key: &Expr| {
         let mut input = |steps: &mut Steps, input: &Expr| steps.of_group(input, &mut |_, input| match &input.kind {
             ExprKind::Rest(text) => values[text.column_number()][1],

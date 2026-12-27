@@ -100,9 +100,10 @@ impl Joins {
             Some(LastStage { scan: table.scan(), pipelines, sources, matches, links, rest_of: None, running: None, once: false, most_rows: direct.most_rows })
         };
         // Some tables only say which rows are needed. They do that before the rows are grouped, so that the groups don't have to be by their keys as well.
-        let only_filters = self.only_filters(stage, finished, &after(stage)?);
+        let last = after(&Stage { filters: vec![], ..stage.clone() })?;
+        let only_filters = self.only_filters(stage, finished, &last);
         let left = |table: &&usize| !only_filters.contains(table);
-        let last = after(&Stage { lookups: stage.lookups.iter().filter(left).copied().collect(), filters: vec![], ..stage.clone() })?;
+        let last = if only_filters.is_empty() { last } else { after(&Stage { lookups: stage.lookups.iter().filter(left).copied().collect(), filters: vec![], ..stage.clone() })? };
         // If hardly any rows have a match in another one, it's also better to know that before.
         let is_selective = |table: &&usize| only_filters.contains(table) || self.needs_match(stage.table, **table) == Some(true) && self.share_with_match(stage, **table, finished) < MANY_LEFT;
         for table in stage.lookups.iter().filter(is_selective) {

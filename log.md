@@ -2,6 +2,14 @@
 
 What happened since 2026-12-25, also while Kuba was away. Newest first, and all times are in UTC. Entries without a date are from 2026-12-25. The [action plan](current_status.md#right-now-the-action-plan) says what comes next.
 
+## 2026-12-27, 22:04: lists in Parquet files
+
+- **Lists in Parquet files can be read,** also lists in lists, and those of older programs. On 27 queries, we're 1.3 to 5.6 times as fast as the better one of DuckDB and DataFusion. ([How](research/20261225-lists-plan.md#lists-in-parquet-files))
+- **Values are only put together into lists if a query needs that.** `unnest` takes them as they are in the file, and `cardinality(a)` doesn't read them at all.
+- **Broken files are safe here as well,** with 6,300 random ones so far.
+- **66 more queries are in the suite** over realistic data, 308 in total.
+- **All 632 tests pass,** and it's pushed. Structs and maps still can't be read.
+
 ## 2026-12-27, 20:11: an error instead of a crash
 
 - **`SELECT (SELECT n FROM s)` crashed** if `s` is a recursion with more than one row. Now it's the error that the subquery has more than one row, as everywhere else. That was on `main` since this afternoon, and only for queries that are an error in any case.

@@ -2,7 +2,7 @@
 
 Kuba asked for this plan on 2026-12-25.
 
-**Status:** Kuba agreed to it on 2026-12-25, with his [choices](#choices). Steps 1, 2 and 4 are [built](#as-built) since 2026-12-27, and step 3, lists in Parquet files, is in progress. The design is from Claude.
+**Status:** Kuba agreed to it on 2026-12-25, with his [choices](#choices). All four steps are [built](#as-built) since 2026-12-27. The design is from Claude.
 
 ## What for
 
@@ -121,6 +121,22 @@ Best runs in ms, on a Graviton5 with 4 cores, measured by the agent that built i
 | `unnest`, small lists | 98 | 75 | 52 |
 | `unnest`, large lists | 141 | 166 | 73 |
 | `unnest`, texts | 140 | 83 | 63 |
+
+### Lists in Parquet files
+
+**A file only has the values,** one after the other, and two numbers for each: whether a new list starts there, and whether the value, the list or the whole row is null or empty. The values are read like any other column, up to 2,048 at once, and a kernel makes lists of them. For lists in lists, that happens once for each level.
+
+- **Nothing is put together that nobody needs.** `unnest` takes the values as they are. `cardinality(a)` only looks at the levels, `a[1]` only gets the first value, and `= ANY(a)` only whether there's a match.
+- **Statistics aren't used** for columns with lists, because they're about the single values. Whether a list can be null comes from the levels.
+- **What can be read:** lists of everything that can be read as a column, also in other lists, and in the older ways to declare them. Structs and maps can't, also not within lists. A batch of 2,048 rows can have at most 4 GB of lists.
+- **Several files:** a list that's missing in one of them, or has another type there, can't be used, as for other columns.
+- **Tested with** about 4,800 random tables, 6,300 random broken files, 4 files from DuckDB and 7 from PyArrow. There's no file from Java's library, only our own ones in its older formats.
+
+**Speed:** 1.3 to 5.6 times as fast as the better one of DuckDB and DataFusion on all 27 queries of its benchmark, over a million rows. The smallest lead is `= ANY(a)` over large lists. (`cargo bench -p cli -- "lists in files, "`, from the evening of 2026-12-27, before the last improvements)
+
+**Queries without lists** take 0.3 to 0.6% longer, over 53 queries, where the same version differs by up to 0.3%. The shortest ones take about 0.03 ms longer, in reading the footer. Two functions there have the same instructions as before and still take 20% longer, so it may only be about where the code is in memory. (The agent's guess, not checked)
+
+**Loose idea** (Claude): skip row groups for `5 = ANY(a)`, because the smallest and largest value of a column do help there.
 
 **What Kuba decided on 2026-12-27:** `a[-1]` is the last value, and `array_length(a, 1)` is the same as `array_length(a)`, so 0 for an empty list.
 

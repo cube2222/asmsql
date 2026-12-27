@@ -34,3 +34,9 @@ SELECT count(*), count(DISTINCT Title), max(length(Title)), sum(length(trim(Titl
 SELECT t.UserID, t.visits, t.first FROM (SELECT UserID, count(*) AS visits, min(EventTime) AS first FROM hits GROUP BY UserID) AS t WHERE t.visits > 10 * (SELECT avg(n) FROM (SELECT count(*) AS n FROM hits GROUP BY UserID) AS all_users) AND t.first % 7 = 0
 ;
 SELECT AdvEngineID, RegionID, count(*), sum(count(*)) OVER (PARTITION BY AdvEngineID), max(count(*)) OVER () FROM hits WHERE AdvEngineID > 0 GROUP BY AdvEngineID, RegionID
+;
+SELECT n, count(*), max(words) FROM (SELECT array_length(string_to_array(SearchPhrase, ' ')) AS n, string_to_array(SearchPhrase, ' ') AS words FROM hits WHERE SearchPhrase <> '') AS t GROUP BY n
+;
+SELECT UserID, array_length(a), a[1:5], a[-1] FROM (SELECT UserID, array_agg(URL ORDER BY EventTime, WatchID) AS a FROM hits GROUP BY UserID) AS t WHERE array_length(a) > 200
+;
+SELECT v, count(*), count(DISTINCT UserID) FROM (SELECT UserID, array_agg(DISTINCT CounterID) AS a FROM hits GROUP BY UserID) AS t, unnest(a) AS u(v) GROUP BY v HAVING count(*) > 100

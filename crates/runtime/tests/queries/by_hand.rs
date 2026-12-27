@@ -4,15 +4,16 @@
 //! To add one, write it into one of the files, or into a new one. Between two queries, there's a line with only a `;`.
 //!
 //! - The tables are those of TPC-H. `-- Tables: job` at the top of a file is for the films of the Join Order Benchmark, and `-- Tables: hits` for the visits of ClickBench.
+//!   `-- Tables: lists` is for Parquet files with lists, see [`tables_with_lists`]. TPC-H is there as well.
 //! - If we differ from DuckDB on purpose, a line before the query says how to write the same for DuckDB: `-- DuckDB: btrim(x, '-') → trim(x, '-')`. If that's not possible,
 //!   the query belongs into one of the other tests, with the result that we expect.
 
-use super::common::{check_any_order, results};
+use super::common::{Directory, check_any_order, duckdb, results};
 use runtime::{Engine, Options};
 use std::{
     collections::HashMap,
     panic::{AssertUnwindSafe, catch_unwind},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 /// Splits a query from the lines before it, and returns it for us and for DuckDB.
@@ -28,15 +29,56 @@ fn for_both(text: &str) -> [String; 2] {
     [ours, theirs]
 }
 
-/// Makes these tables ready for us, and returns how to do that in DuckDB.
-fn open(tables: &str) -> (Engine, String) {
+/// Files with lists. DuckDB makes them from the tables of TPC-H and the films.
+fn tables_with_lists(data: &Path, folder: &Path) -> Vec<PathBuf> {
+    let table = |name: &str| format!("read_parquet('{}/{name}.parquet')", data.display());
+    let (orders, lines, customer, nation) = (table("tpch/tables/orders"), table("tpch/tables/lineitem"), table("tpch/tables/customer"), table("tpch/tables/nation"));
+    let (title, movie_keyword, keyword, movie_companies) = (table("job/title"), table("job/movie_keyword"), table("job/keyword"), table("job/movie_companies"));
+    let tables = [
+        // Short lists, one of them with nulls.
+        ("orders_with_lines", 1, format!(
+            "SELECT o_orderkey, o_custkey, o_orderdate, parts, prices, modes, returned FROM {orders} JOIN (
+                SELECT l_orderkey, list(l_partkey ORDER BY l_linenumber) AS parts, list(l_extendedprice ORDER BY l_linenumber) AS prices, list(l_shipmode ORDER BY l_linenumber) AS modes,
+                    list(CASE WHEN l_returnflag = 'R' THEN l_receiptdate END ORDER BY l_linenumber) AS returned
+                FROM {lines} WHERE l_orderkey < 600000 GROUP BY l_orderkey
+            ) ON l_orderkey = o_orderkey ORDER BY o_orderkey"
+        )),
+        // Most of these lists are null.
+        ("films", 2, format!(
+            "SELECT id, title, production_year, keywords, companies, string_split(title, ' ') AS words FROM {title}
+            LEFT JOIN (SELECT movie_id, list(k.keyword ORDER BY k.keyword) AS keywords FROM {movie_keyword} AS m JOIN {keyword} AS k ON k.id = m.keyword_id GROUP BY movie_id) AS k ON k.movie_id = id
+            LEFT JOIN (SELECT movie_id, list(company_id ORDER BY company_id) AS companies FROM {movie_companies} GROUP BY movie_id) AS c ON c.movie_id = id
+            WHERE id % 8 = 0 ORDER BY id"
+        )),
+        // Lists in lists, and a third of them are empty.
+        ("customers", 1, format!(
+            "SELECT c_custkey, c_nationkey, coalesce(orders, []) AS orders FROM {customer} LEFT JOIN (
+                SELECT o_custkey, list(parts ORDER BY o_orderkey) AS orders
+                FROM {orders} JOIN (SELECT l_orderkey, list(l_partkey ORDER BY l_linenumber) AS parts FROM {lines} GROUP BY l_orderkey) ON l_orderkey = o_orderkey WHERE o_custkey < 30000 GROUP BY o_custkey
+            ) ON o_custkey = c_custkey WHERE c_custkey < 30000 ORDER BY c_custkey"
+        )),
+        // Lists that are longer than a batch.
+        ("nations", 2, format!(
+            "SELECT n_name, keys, comments FROM {nation} JOIN (
+                SELECT c_nationkey, list(c_custkey ORDER BY c_custkey) AS keys, list(c_comment ORDER BY c_custkey) AS comments FROM {customer} GROUP BY c_nationkey
+            ) ON c_nationkey = n_nationkey ORDER BY n_name"
+        )),
+    ];
+    let files = tables.each_ref().map(|(name, _, _)| folder.join(format!("{name}.parquet")));
+    let script = tables.iter().zip(&files).map(|((_, version, query), file)| format!("COPY ({query}) TO '{}' (PARQUET_VERSION V{version});\n", file.display()));
+    duckdb(&script.collect::<String>());
+    files.to_vec()
+}
+
+/// Makes these tables ready for us, and returns how to do that in DuckDB. New files go into the folder.
+fn open(tables: &str, made: &Path) -> (Engine, String) {
     let data = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../local/data").canonicalize().unwrap();
+    let all_in = |folder: &str| std::fs::read_dir(data.join(folder)).unwrap().map(|file| file.unwrap().path()).filter(|file| file.extension().is_some_and(|extension| extension == "parquet"));
     let files: Vec<PathBuf> = match tables {
         "hits" => vec![data.join("hits/hits_0.parquet")],
-        _ => {
-            let folder = data.join(if tables == "tpch" { "tpch/tables" } else { tables });
-            std::fs::read_dir(folder).unwrap().map(|file| file.unwrap().path()).filter(|file| file.extension().is_some_and(|extension| extension == "parquet")).collect()
-        }
+        "lists" => all_in("tpch/tables").chain(tables_with_lists(&data, made)).collect(),
+        "tpch" => all_in("tpch/tables").collect(),
+        _ => all_in(tables).collect(),
     };
     let mut engine = Engine::new(Options { threads: 3, ..Default::default() });
     let mut setup = String::new();
@@ -58,11 +100,12 @@ fn by_hand() {
     files.retain(|file| only.as_ref().is_none_or(|only| file.file_stem().unwrap() == &only[..]));
     files.sort();
     assert!(!files.is_empty(), "there's no such file");
+    let made = Directory::new("by_hand");
     let (mut wrong, mut all) = (vec![], HashMap::new());
     for file in files {
         let text = std::fs::read_to_string(&file).unwrap();
         let tables = text.lines().find_map(|line| line.strip_prefix("-- Tables: ")).unwrap_or("tpch");
-        let (engine, setup) = &*all.entry(tables.to_string()).or_insert_with(|| open(tables));
+        let (engine, setup) = &*all.entry(tables.to_string()).or_insert_with(|| open(tables, &made.0));
         let queries: Vec<[String; 2]> = text.split("\n;\n").map(for_both).collect();
         let theirs: Vec<String> = queries.iter().map(|[_, theirs]| theirs.clone()).collect();
         for ([query, _], expected) in queries.iter().zip(results(setup, &theirs)) {

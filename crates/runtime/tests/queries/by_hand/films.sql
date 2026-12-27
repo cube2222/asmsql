@@ -64,3 +64,11 @@ SELECT t.id, t.title, c.name FROM title AS t, LATERAL (SELECT cn.name FROM movie
 SELECT coalesce(gender, '?') AS g, imdb_index, count(*), string_agg(DISTINCT left(name, 1), '' ORDER BY left(name, 1)) FROM name WHERE imdb_index IN ('I', 'II', 'XX') GROUP BY g, imdb_index
 ;
 SELECT a, count(*) FROM (SELECT person_id, array_agg(DISTINCT role_id ORDER BY role_id) AS a FROM cast_info WHERE movie_id % 10 = 0 GROUP BY person_id) AS t WHERE array_length(a) > 2 GROUP BY a
+;
+SELECT n, count(*) FROM (SELECT mk.movie_id, array_length(array_agg(mk.keyword_id)) AS n FROM movie_keyword AS mk GROUP BY mk.movie_id) AS t GROUP BY n
+;
+SELECT w, count(*), min(t) FROM (SELECT title AS t, unnest(string_to_array(title, ' ')) AS w FROM title WHERE production_year = 1999) AS t GROUP BY w HAVING count(*) > 50
+;
+SELECT keywords, count(*) FROM (SELECT mk.movie_id, array_agg(k.keyword ORDER BY k.keyword) AS keywords FROM movie_keyword AS mk JOIN keyword AS k ON k.id = mk.keyword_id GROUP BY mk.movie_id) AS t WHERE array_length(keywords) > 1 GROUP BY keywords HAVING count(*) > 20
+;
+SELECT t.title, c.countries FROM title AS t JOIN (SELECT mc.movie_id, array_agg(DISTINCT n.country_code ORDER BY n.country_code) AS countries FROM movie_companies AS mc JOIN company_name AS n ON n.id = mc.company_id GROUP BY mc.movie_id) AS c ON c.movie_id = t.id WHERE '[fr]' = ANY(c.countries) AND array_length(c.countries) > 5

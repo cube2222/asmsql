@@ -19,3 +19,21 @@ SELECT c_nationkey, (SELECT string_agg(o_clerk, ',' ORDER BY o_orderkey) FROM or
 SELECT k, string_agg(v, '-' ORDER BY v) FROM (SELECT o_orderdate AS v, o_custkey % 5000 AS k FROM orders WHERE o_orderstatus = 'P') AS t GROUP BY k ORDER BY k LIMIT 500
 ;
 SELECT string_agg(x, ','), string_agg(DISTINCT x, ',' ORDER BY length(x)) FROM (VALUES ('a')) AS t(x) WHERE x = 'b'
+;
+-- DuckDB: string_agg(substring('abcdefghijklmnopqrstuvwxyz', (o_custkey % 26)::INT + 1, 1), '|') → string_agg(substring('abcdefghijklmnopqrstuvwxyz', (o_custkey % 26)::INT + 1, 1), '|' ORDER BY o_orderkey)
+SELECT string_agg(substring('abcdefghijklmnopqrstuvwxyz', (o_custkey % 26)::INT + 1, 1), '|') FROM orders
+;
+-- DuckDB: string_agg(o_custkey, '|') → string_agg(o_custkey, '|' ORDER BY o_orderkey)
+SELECT o_custkey % 7 AS k, string_agg(o_custkey, '|') FROM orders GROUP BY k
+;
+-- DuckDB: string_agg(CASE WHEN o_custkey % 9 = 0 THEN o_comment ELSE o_orderstatus END, '|') → string_agg(CASE WHEN o_custkey % 9 = 0 THEN o_comment ELSE o_orderstatus END, '|' ORDER BY o_orderkey)
+SELECT o_custkey AS k, string_agg(CASE WHEN o_custkey % 9 = 0 THEN o_comment ELSE o_orderstatus END, '|') FROM orders GROUP BY k
+;
+-- DuckDB: string_agg(o_comment, '|') → string_agg(o_comment, '|' ORDER BY o_orderkey)
+SELECT k, length(s), left(s, 100), right(s, 100) FROM (SELECT o_custkey % 3000 AS k, string_agg(o_comment, '|') AS s FROM orders GROUP BY k) AS g
+;
+-- DuckDB: string_agg(CASE WHEN o_custkey % 2 = 0 THEN '' ELSE 'ab' END, '|') → string_agg(CASE WHEN o_custkey % 2 = 0 THEN '' ELSE 'ab' END, '|' ORDER BY o_orderkey)
+SELECT o_custkey % 3000 AS k, string_agg(CASE WHEN o_custkey % 2 = 0 THEN '' ELSE 'ab' END, '|') FROM orders GROUP BY k
+;
+-- DuckDB: string_agg(CASE WHEN o_custkey % 3 > 0 THEN o_clerk END, '|') → string_agg(CASE WHEN o_custkey % 3 > 0 THEN o_clerk END, '|' ORDER BY o_orderkey)
+SELECT k % 1000 AS m, count(*), count(s), min(s), max(s) FROM (SELECT o_orderkey AS k, string_agg(CASE WHEN o_custkey % 3 > 0 THEN o_clerk END, '|') AS s FROM orders GROUP BY k) AS g GROUP BY m

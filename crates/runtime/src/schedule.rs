@@ -356,6 +356,9 @@ pub fn run_workers<M: Send, S: Send>(
 }
 
 /// Runs a function for each task on several threads, and returns what each thread has at the end.
+///
+/// Debug builds start with the last task. Many tasks write to neighboring parts of the same memory. So if one of them writes a bit more than its own part, that
+/// replaces something that's there already, and the tests notice it.
 pub fn in_parallel<T: Send, S: Send>(
     threads: usize,
     tasks: impl Iterator<Item = T>,
@@ -364,7 +367,8 @@ pub fn in_parallel<T: Send, S: Send>(
     run: impl Fn(&mut S, T) -> Result<()> + Sync,
 ) -> Result<Vec<S>> {
     let (sender, ready) = crossbeam_channel::unbounded();
-    tasks.for_each(|task| sender.send(Ok(task)).expect("the queue is open"));
+    let send = |task| sender.send(Ok(task)).expect("the queue is open");
+    if cfg!(debug_assertions) { tasks.collect::<Vec<T>>().into_iter().rev().for_each(send) } else { tasks.for_each(send) }
     drop(sender);
     run_workers(threads, ready, &Stop::new(cancel), start, run)
 }

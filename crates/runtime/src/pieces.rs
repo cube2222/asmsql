@@ -3,7 +3,7 @@
 use crate::{Result, kernels::compile, limit::QueryMemory, text::Texts};
 use backend::Kernel;
 use compiler::{
-    ConstantText, GroupState, Layout, Text,
+    ConstantText, GroupState, Layout, TEXT_SLACK, Text,
     pieces::{COPIES_AHEAD, Copy, CopyFn, Far, FinishTexts, FinishTextsFn, Merged, Part, Piece, copy_pieces, least_room},
 };
 use std::{arch::asm, ops::Range, ptr::{null, null_mut}};
@@ -182,31 +182,54 @@ impl<'a> Finisher<'a> {
         }
         let (count, bytes) = (copies.len(), new.iter().map(|(_, len)| len).sum::<usize>());
         copies.extend([Copy::NONE; COPIES_AHEAD]);
-        let (copy, copies) = (unsafe { self.copy.function::<CopyFn>() }, copies.as_ptr().addr());
-        let run = |range: Range<usize>| {
-            // The kernel writes a bit more than each piece has. The next one replaces that, but after the last one comes what another thread copies.
-            let copies = copies as *const Copy;
-            let Some(count) = range.len().checked_sub(1) else { return };
-            unsafe {
-                if count > 0 {
-                    copy(copies.add(range.start), count);
-                }
-                let Copy { from, to, len } = *copies.add(range.start + count);
-                to.copy_from_nonoverlapping(from, len);
-            }
-        };
+        let (copy, copies) = (unsafe { self.copy.function::<CopyFn>() }, &Copies(copies));
         let threads = (bytes / LARGE + 1).min(self.threads);
         if threads > 1 {
-            let size = count.div_ceil(threads);
-            std::thread::scope(|scope| (0..threads).for_each(|thread| _ = scope.spawn(move || run((thread * size).min(count)..((thread + 1) * size).min(count)))));
-        } else {
-            run(0..count);
+            std::thread::scope(|scope| parts(count, threads).for_each(|part| _ = scope.spawn(move || unsafe { copies.copy(copy, part) })));
+        } else if count > 0 {
+            unsafe { copy(copies.0.as_ptr(), count) };
         }
         for (slot, (start, len)) in slots.iter().zip(new) {
             let text = Text::new(unsafe { std::slice::from_raw_parts(start, len) });
             unsafe { slot.add(self.at).cast::<[u64; 3]>().write([text.first, text.rest, 1]) };
         }
         Ok(())
+    }
+}
+
+/// All that has to be copied, followed by [`COPIES_AHEAD`] more. Those of a group are next to each other where they go.
+struct Copies<'a>(&'a [Copy]);
+
+// Each thread copies other ones.
+unsafe impl Sync for Copies<'_> {}
+
+/// Splits this many copies between threads.
+fn parts(count: usize, threads: usize) -> impl Iterator<Item = Range<usize>> {
+    let size = count.div_ceil(threads).max(1);
+    (0..count).step_by(size).map(move |first| first..count.min(first + size))
+}
+
+impl Copies<'_> {
+    /// Copies some of them, while other threads may do that with the ones before and after them.
+    ///
+    /// The kernel writes up to [`TEXT_SLACK`] bytes after each piece. What comes next replaces that, but after the last one, that's up to another thread, which may be
+    /// done already. So all pieces that end close to there are copied exactly, however many these are.
+    ///
+    /// # Safety
+    /// Everything has to be there, and nobody else copies the same ones.
+    unsafe fn copy(&self, kernel: CopyFn, part: Range<usize>) {
+        let copies = &self.0[part.clone()];
+        let end_of = |piece: &Copy| piece.to.addr() + piece.len;
+        let Some(end) = copies.last().map(end_of) else { return };
+        // Another group can be anywhere else in memory, and has room of its own after it.
+        let are_close = copies.iter().rev().take_while(|piece| end.wrapping_sub(end_of(piece)) < TEXT_SLACK).count();
+        let (others, close) = copies.split_at(copies.len() - are_close);
+        unsafe {
+            if !others.is_empty() {
+                kernel(others.as_ptr(), others.len());
+            }
+            close.iter().for_each(|Copy { from, to, len }| to.copy_from_nonoverlapping(*from, *len));
+        }
     }
 }
 
@@ -240,5 +263,39 @@ impl Pieces {
         let Some(merged) = self.merged.pop() else { return false };
         unsafe { (*merged).0 }.into_iter().for_each(|part| self.add(part));
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The parts of threads one after the other, starting with the last one. So everything that a part writes after its end replaces what's right.
+    #[test]
+    fn parts_never_change_the_ones_after_them() {
+        let kernel = compile(copy_pieces);
+        let mut seed = 1u64;
+        let mut below = |n: usize| {
+            seed = seed.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+            (seed >> 33) as usize % n
+        };
+        for _ in 0..2000 {
+            let most = [3, 12, 40, 200][below(4)];
+            let pieces: Vec<Vec<u8>> = (0..below(60)).map(|_| (0..1 + below(most)).map(|_| 1 + below(255) as u8).chain([0; TEXT_SLACK]).collect()).collect();
+            let len = |piece: &Vec<u8>| piece.len() - TEXT_SLACK;
+            let expected: Vec<u8> = pieces.iter().flat_map(|piece| &piece[..len(piece)]).copied().collect();
+            let mut found = vec![0u8; expected.len() + TEXT_SLACK];
+            let mut at = 0;
+            let mut copies: Vec<Copy> = pieces.iter().map(|piece| {
+                at += len(piece);
+                Copy { from: piece.as_ptr(), to: found[at - len(piece)..].as_mut_ptr(), len: len(piece) }
+            }).collect();
+            let count = copies.len();
+            copies.extend([Copy::NONE; COPIES_AHEAD]);
+            let parts: Vec<Range<usize>> = parts(count, 1 + below(5)).collect();
+            assert_eq!(parts.iter().cloned().flatten().collect::<Vec<_>>(), (0..count).collect::<Vec<_>>());
+            parts.into_iter().rev().for_each(|part| unsafe { Copies(&copies).copy(kernel.function(), part) });
+            assert_eq!(found[..expected.len()], expected);
+        }
     }
 }

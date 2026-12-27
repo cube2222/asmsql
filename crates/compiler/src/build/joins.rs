@@ -142,15 +142,29 @@ impl Joins {
             let range = links.iter().find(|link| link.table == running.table)?.condition.as_ref()?.range.as_ref()?;
             (range.from.is_some() != range.to.is_some()).then(|| (running, RunningStage { table: running.table, descending: range.to.is_some() }))
         });
+        let build_over = |facts: Facts| match running {
+            Some((running, RunningStage { descending, .. })) => {
+                let facts = self.facts_of_running(running, facts, finished);
+                Pipelines::with_running(&plan_over(&running.rest, facts, std::iter::empty()), hash_mask, Some(RunningKey { key: running.key, descending }))
+            }
+            None => Pipelines::new(&plan_over(by_row.map_or(&self.rest, |by_row| &by_row.groups), facts, left_for_the_end.iter().cloned()), hash_mask),
+        };
+        let is_there = |column: &PipelineColumn, columns: &[PipelineColumn]| match self.columns.get(column.number) {
+            Some(ColumnOf::Table(of)) if (*of != stage.table || stage.again) && !column.is_calculated(columns) => {
+                find(*of, finished).columns.iter().any(|(number, _)| self.tables[*of].first + number == column.number)
+            }
+            _ => true,
+        };
         let build = |most_rows: usize| {
             let facts = self.joined_facts(stage, finished, &table, most_rows, true);
-            match running {
-                Some((running, RunningStage { descending, .. })) => {
-                    let facts = self.facts_of_running(running, facts, finished);
-                    Pipelines::with_running(&plan_over(&running.rest, facts, std::iter::empty()), hash_mask, Some(RunningKey { key: running.key, descending }))
-                }
-                None => Pipelines::new(&plan_over(by_row.map_or(&self.rest, |by_row| &by_row.groups), facts, left_for_the_end.iter().cloned()), hash_mask),
+            let pipelines = build_over(facts.clone())?;
+            let columns = &pipelines.scan.columns;
+            if columns.iter().all(|column| is_there(column, columns)) {
+                return Ok(pipelines);
             }
+            // Knowing more can also mean that more is needed: once a condition is false for all rows, nothing else follows from it. But what was known at first decided
+            // what to store, so that doesn't need anything else.
+            build_over(Facts { columns: self.facts(true).columns, ..facts })
         };
         let possible = match running {
             Some((running, _)) => {

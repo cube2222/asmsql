@@ -209,7 +209,7 @@ impl<'a> StoredTable<'a> {
 
     pub fn column(&self, number: usize) -> &StoredColumn {
         let column = self.columns.iter().find(|(other, _)| *other == number);
-        &column.expect("knowing more about the columns never makes the query need others").1
+        &column.expect("the last stage only needs columns that are stored").1
     }
 }
 

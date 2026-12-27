@@ -478,7 +478,8 @@ struct Outcome {
     only_fails_in_duckdb: usize,
     /// A subquery had several rows for a value. It's up to us what happens if no row of the outer query needs that.
     has_several_rows: usize,
-    needs_memory: usize,
+    /// Some take too long, or too much memory, in ways that nobody would choose for them.
+    needs_too_much: usize,
     wrong: Reasons,
 }
 
@@ -504,7 +505,7 @@ fn message(error: Box<dyn std::any::Any + Send>) -> String {
 /// Runs queries on all engines, and compares them with DuckDB.
 fn compare(ways: &Ways, seed: u64, queries: &[String], expected: Vec<Result<Vec<Row>, String>>, outcome: &mut Outcome) {
     for (query, expected) in queries.iter().zip(expected) {
-        for (way, engine) in &ways.engines {
+        for (number, (way, engine)) in ways.engines.iter().enumerate() {
             let named = format!("{query} -- {way}, seed {seed}");
             ways.files.iter().for_each(|file| file.start());
             // Large ones take up to 10 seconds without any optimization, and longer next to other tests.
@@ -512,9 +513,13 @@ fn compare(ways: &Ways, seed: u64, queries: &[String], expected: Vec<Result<Vec<
                 Ok(ours) => ours,
                 Err(error) => {
                     let error = message(error);
-                    // Others would probably take as long.
-                    assert!(!error.contains(TOO_LONG), "{named}: {error}");
-                    outcome.wrong.add(error, &named);
+                    if error.contains(TOO_LONG) {
+                        // The first way is the usual one. If that takes too long, all others probably do as well.
+                        assert!(number > 0, "{named}: {error}");
+                        outcome.needs_too_much += 1;
+                    } else {
+                        outcome.wrong.add(error, &named);
+                    }
                     continue;
                 }
             };
@@ -524,7 +529,7 @@ fn compare(ways: &Ways, seed: u64, queries: &[String], expected: Vec<Result<Vec<
                 }
                 (Ok(_), Err(runtime::Error::Compiler(compiler::Error::SeveralRows))) => outcome.has_several_rows += 1,
                 // Without some of the optimizations, a few have billions of rows on the way.
-                (Ok(_), Err(runtime::Error::QueryMemory(_))) => outcome.needs_memory += 1,
+                (Ok(_), Err(runtime::Error::QueryMemory(_))) => outcome.needs_too_much += 1,
                 (Ok(rows), ours) => match catch_unwind(AssertUnwindSafe(|| check(&named, ours, rows))) {
                     Ok(()) => outcome.same += 1,
                     Err(error) => {
@@ -567,20 +572,21 @@ fn try_queries() {
 /// Random queries over tables with these names, with and without each of the optimizations. For longer hunts, there are `SUBQUERY_SEED` and `SUBQUERY_SETS`.
 pub fn compare_without_each(name: &str, query: impl Fn(&mut Random, &[&str]) -> String) {
     let outcome = compare_random(name, without_each, |random| (0..100).map(|_| query(random, &TABLES)).collect());
-    let Outcome { same, unsupported, only_fails_in_duckdb, wrong, .. } = outcome;
+    let Outcome { same, unsupported, only_fails_in_duckdb, needs_too_much, wrong, .. } = outcome;
     println!("{same} are the same, and {only_fails_in_duckdb} only fail in DuckDB");
     assert!(wrong.0.is_empty(), "these are wrong: {wrong:#?}");
     assert!(unsupported.0.is_empty(), "{unsupported:#?}");
+    assert!(same > 100 * needs_too_much, "{needs_too_much} of them need too much memory or time");
 }
 
 fn random_subqueries(correlated: Correlated) {
     let queries = |random: &mut Random| (0..100).map(|i| Generator { random, correlated, aliases: 0 }.statement(i % 6)).collect();
-    let Outcome { same, unsupported, only_fails_in_duckdb, has_several_rows, needs_memory, wrong } = compare_random(&format!("{correlated:?}"), all_ways, queries);
+    let Outcome { same, unsupported, only_fails_in_duckdb, has_several_rows, needs_too_much, wrong } = compare_random(&format!("{correlated:?}"), all_ways, queries);
     println!("{same} are the same, {only_fails_in_duckdb} only fail in DuckDB, and these aren't supported: {unsupported:#?}");
     assert!(wrong.0.is_empty(), "these are wrong: {wrong:#?}");
     assert!(same > 10 * only_fails_in_duckdb, "too many of them fail in DuckDB");
     assert!(same > 100 * has_several_rows, "{has_several_rows} of them fail because of several rows");
-    assert!(same > 100 * needs_memory, "{needs_memory} of them need too much memory");
+    assert!(same > 100 * needs_too_much, "{needs_too_much} of them need too much memory or time");
 }
 
 /// `SUBQUERY_SEED` and `SUBQUERY_SETS` are for longer hunts.

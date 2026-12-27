@@ -166,17 +166,10 @@ impl Plan {
         }
     }
 
-    /// The strings in the query that can be part of its result.
+    /// The strings in the query, which can all be a part of its result: if one is in several places, generated code may take it from any of them.
     pub fn constant_texts(&self) -> Vec<ConstantText> {
-        let exprs = match self {
-            // Keys that are the same in all groups aren't copied.
-            Plan::Aggregate { keys, .. } => keys.iter().collect(),
-            Plan::Project { .. } | Plan::Window { .. } => self.own_exprs(),
-            _ => vec![],
-        };
-        let texts = exprs.into_iter().flat_map(|expr| expr.find(|part| matches!(part.kind, ExprKind::Text(_))));
-        let texts = texts.filter_map(|text| if let ExprKind::Text(text) = &text.kind { Some(text.clone()) } else { None });
-        texts.chain(self.input().map_or(vec![], Plan::constant_texts)).collect()
+        let texts = self.exprs().into_iter().flat_map(|expr| expr.find(|part| matches!(part.kind, ExprKind::Text(_))));
+        texts.filter_map(|text| if let ExprKind::Text(text) = &text.kind { Some(text.clone()) } else { None }).collect()
     }
 }
 

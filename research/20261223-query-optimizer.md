@@ -47,6 +47,7 @@ Since 2026-12-26, all of it is in `crates/compiler/src/optimizer/`. How it works
 - **Each thread changes between both ways,** and measures them. It goes on with the faster one, and tries the other for 8 of its batches now and then. That may take a twentieth of the time.
 - **It's only tried** if the query is expected to take at least 80 ms of CPU time, and the table has 400,000 rows or more. For shorter ones, trying costs more than it gains.
 - **It's not possible if a value can fail,** because a row without a match must not cause an error, and not if a key is text.
+- **Corrected on 2026-12-27:** at first, threads could lose groups here if one had more than 128 bytes, so results were wrong without an error. The tests have large tables and full hash tables for this now.
 - **How good the choice is:** over 24 kinds of keys, at most 8% slower than never grouping first, and up to 14% faster. For TPC-DS's Q22, it's half the time.
 
 ### Looking at decisions

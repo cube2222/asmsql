@@ -1,9 +1,10 @@
 //! Which rows a recursion with `UNION` has already. That's a hash table with the numbers of the rows, whose values are in the table that has all of them.
 
 use crate::{
-    Result,
+    Options, Result,
     limit::{QueryMemory, Reservation},
     memory::{MemoryTable, Value, number_of},
+    schedule::{Cancel, in_parallel},
 };
 use compiler::{OutputColumn, Text};
 
@@ -12,9 +13,13 @@ const TOGETHER: usize = 64;
 
 const FIRST_SLOTS: usize = 1 << 10;
 
+/// A row with its hash.
+type Hashed<'r> = (&'r [i64], u64);
+
 pub struct Seen<'a> {
     /// Each one has 32 bits of the hash of a row, and then its number plus one. 0 if it's empty.
     slots: Vec<u64>,
+    /// How many rows there are, also those that aren't in the table yet.
     used: usize,
     /// Where the columns are in a row.
     places: Vec<OutputColumn>,
@@ -64,6 +69,7 @@ impl<'a> Seen<'a> {
     }
 
     /// The same for null as for null, and for all floats that are equal.
+    #[inline(always)]
     fn hash(&self, values: impl Iterator<Item = Value>) -> u64 {
         let hash = self.places.iter().zip(values).fold(0x2545_f491_4f6c_dd1d, |hash, (OutputColumn { ty, .. }, value)| {
             let Some(value) = value else { return mixed(hash, 0x5851_f42d_4c95_7f2d) };
@@ -117,51 +123,87 @@ impl<'a> Seen<'a> {
         Ok(())
     }
 
-    /// Those of these rows that aren't in the table yet, each of them once. They have to be added to it right after this, in the same order.
-    pub fn add<'r>(&mut self, pieces: &[&'r [i64]], all: &MemoryTable) -> Result<Vec<&'r [i64]>> {
-        let first = all.len();
-        let mut new: Vec<&'r [i64]> = vec![];
-        let width = self.width;
-        for rows in pieces.iter().flat_map(|piece| piece.chunks(TOGETHER * width)) {
-            let count = rows.len() / width;
-            self.make_room(count)?;
-            let mut hashes = [0; TOGETHER];
-            for (hash, row) in hashes.iter_mut().zip(rows.chunks_exact(width)) {
-                *hash = self.hash(self.values(row));
+    /// Returns those of these rows that aren't in the table yet, each of them once. They have to be added to it right after this, in the same order.
+    pub fn add<'r>(&mut self, pieces: &[&'r [i64]], all: &MemoryTable, options: &Options, cancel: &Cancel) -> Result<Vec<i64>> {
+        let (width, mut new) = (self.width, vec![]);
+        let Options { threads, rounds, .. } = options;
+        if *threads == 1 || pieces.iter().map(|piece| piece.len() / width).sum::<usize>() < rounds.for_all_threads {
+            let mut hashed = Vec::with_capacity(TOGETHER);
+            for rows in pieces.iter().flat_map(|piece| piece.chunks(TOGETHER * width)) {
+                self.hash_all(rows, &mut hashed);
+                self.insert(&hashed, all, &mut new)?;
             }
-            // By the time that they are needed, most of them are in the cache.
-            let mut candidates = [0; TOGETHER];
-            for (candidate, hash) in candidates.iter_mut().zip(&hashes[..count]) {
-                *candidate = self.slots[self.first_slot(*hash)];
+            return Ok(new);
+        }
+        // Most rows are often known from earlier rounds, and finding these doesn't change anything. So all threads can do that, and only the others are added one by one.
+        let parts = pieces.iter().flat_map(|piece| piece.chunks(rounds.part * width)).enumerate();
+        let look_up = |left: &mut Vec<(usize, Vec<Hashed<'r>>)>, (number, part): (usize, &'r [i64])| {
+            let (mut hashed, mut new) = (Vec::with_capacity(TOGETHER), vec![]);
+            for rows in part.chunks(TOGETHER * width) {
+                self.hash_all(rows, &mut hashed);
+                new.extend(hashed.iter().filter(|(row, hash)| self.find(row, *hash, all, &[]).is_err()));
             }
-            std::hint::black_box(candidates);
-            for (row, hash) in rows.chunks_exact(width).zip(hashes) {
-                let mut slot = self.first_slot(hash);
-                let is_there = loop {
-                    let found = self.slots[slot];
-                    if found == 0 {
-                        break false;
-                    }
-                    if found >> 32 == hash >> 32 {
-                        let number = (found as u32 - 1) as usize;
-                        let is_same = match number.checked_sub(first) {
-                            Some(number) => self.is_same(self.values(new[number]), self.values(row)),
-                            None => self.is_same(all.row(number), self.values(row)),
-                        };
-                        if is_same {
-                            break true;
-                        }
-                    }
-                    slot = (slot + 1) & (self.slots.len() - 1);
-                };
-                if !is_there {
-                    self.slots[slot] = full_slot(hash, first + new.len())?;
-                    self.used += 1;
-                    new.push(row);
-                }
-            }
+            left.push((number, new));
+            Ok(())
+        };
+        let mut left = in_parallel(*threads, parts, cancel, || Ok(vec![]), look_up)?.concat();
+        left.sort_by_key(|(number, _)| *number);
+        for rows in left.iter().flat_map(|(_, rows)| rows.chunks(TOGETHER)) {
+            self.look_at(rows);
+            self.insert(rows, all, &mut new)?;
         }
         Ok(new)
+    }
+
+    /// Calculates the hashes of a few rows, and looks at their slots.
+    #[inline(always)]
+    fn hash_all<'r>(&self, rows: &'r [i64], to: &mut Vec<Hashed<'r>>) {
+        to.clear();
+        to.extend(rows.chunks_exact(self.width).map(|row| (row, self.hash(self.values(row)))));
+        self.look_at(to);
+    }
+
+    /// By the time that the slots of a few rows are needed, most of them are in the cache then.
+    #[inline(always)]
+    fn look_at(&self, rows: &[Hashed]) {
+        std::hint::black_box(rows.iter().fold(0, |all, (_, hash)| all ^ self.slots[self.first_slot(*hash)]));
+    }
+
+    /// Adds a few rows, unless they are known. `new` has those that are new since the table was changed.
+    #[inline(always)]
+    fn insert(&mut self, rows: &[Hashed], all: &MemoryTable, new: &mut Vec<i64>) -> Result<()> {
+        self.make_room(rows.len())?;
+        for (row, hash) in rows {
+            if let Err(slot) = self.find(row, *hash, all, new) {
+                self.slots[slot] = full_slot(*hash, self.used)?;
+                self.used += 1;
+                new.extend_from_slice(row);
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a row is known. If it isn't, the error is the empty slot for it.
+    #[inline(always)]
+    fn find(&self, row: &[i64], hash: u64, all: &MemoryTable, new: &[i64]) -> std::result::Result<(), usize> {
+        let mut slot = self.first_slot(hash);
+        loop {
+            let found = self.slots[slot];
+            if found == 0 {
+                return Err(slot);
+            }
+            if found >> 32 == hash >> 32 {
+                let number = (found as u32 - 1) as usize;
+                let is_same = match number.checked_sub(all.len()) {
+                    Some(number) => self.is_same(self.values(&new[number * self.width..][..self.width]), self.values(row)),
+                    None => self.is_same(all.row(number), self.values(row)),
+                };
+                if is_same {
+                    return Ok(());
+                }
+            }
+            slot = (slot + 1) & (self.slots.len() - 1);
+        }
     }
 }
 

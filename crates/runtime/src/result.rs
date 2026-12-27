@@ -144,7 +144,7 @@ impl Rows {
         self.pieces.iter().map(|piece| &self.parts[piece.part][piece.numbers.clone()])
     }
 
-    /// How much memory the strings of the rows take.
+    /// How much memory these take.
     pub(crate) fn size_of_texts(&self) -> usize {
         self._texts.iter().map(Vec::capacity).sum()
     }

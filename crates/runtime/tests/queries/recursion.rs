@@ -421,7 +421,7 @@ fn large_tables() -> Vec<(&'static str, Vec<TestColumn>)> {
     ]
 }
 
-const LARGE: [&str; 17] = [
+const LARGE: [&str; 20] = [
     // Many rounds with a single row.
     "WITH RECURSIVE r (id, n) AS (SELECT 0, 0 UNION ALL SELECT c.next, n + 1 FROM r JOIN chain AS c ON c.id = r.id) SELECT count(*), sum(n), max(id) FROM r",
     "WITH RECURSIVE r (id, last) AS (SELECT 4000, 'start' UNION ALL SELECT c.next, c.name FROM r JOIN chain AS c ON c.id = r.id) SELECT * FROM r",
@@ -442,6 +442,10 @@ const LARGE: [&str; 17] = [
     "WITH RECURSIVE r (id) AS (SELECT 5 UNION SELECT g.b FROM r JOIN graph AS g ON g.a = r.id) SELECT count(*), count(id), sum(id) FROM r",
     "WITH RECURSIVE r (start, id) AS (SELECT a, a FROM loops UNION SELECT start, l.b FROM r JOIN loops AS l ON l.a = r.id) SELECT count(*), sum(start), sum(id) FROM r",
     "WITH RECURSIVE r (id, name) AS (SELECT a, name FROM graph WHERE a < 20 UNION SELECT g.b, r.name FROM r JOIN graph AS g ON g.a = r.id WHERE g.a % 5 > 0) SELECT count(*), count(name), sum(id), max(name) FROM r",
+    // Up to 600,000 rows in a round, few of which are new. That's enough for several threads.
+    "WITH RECURSIVE r (id) AS (SELECT 1 UNION SELECT (r.id * 10 + v.x) % 60007 FROM r, (VALUES (0), (1), (2), (3), (4), (5), (6), (7), (8), (9)) AS v (x)) SELECT count(*), sum(id), min(id), max(id) FROM r",
+    "WITH RECURSIVE r (id, x) AS (SELECT 1, 1 UNION SELECT nullif((r.id * 10 + v.x) % 60007, 77), nullif(v.x % 2, 0) FROM r, (VALUES (0), (1), (2), (3), (4), (5), (6), (7), (8), (9)) AS v (x)) SELECT count(*), count(id), count(x), sum(id), sum(x) FROM r",
+    "WITH RECURSIVE r (id, name) AS (SELECT 1, 'a' UNION SELECT (r.id * 10 + v.x) % 40009, 'the number has a remainder of ' || (r.id * 10 + v.x) % 40009 % 7 FROM r, (VALUES (0), (1), (2), (3), (4), (5), (6), (7), (8), (9)) AS v (x)) SELECT count(*), sum(id), min(name), max(name), count(DISTINCT name) FROM r",
     // Only calculations, from one row and from many.
     "WITH RECURSIVE r (n, x) AS (SELECT 0, 7::BIGINT UNION ALL SELECT n + 1, (x * 31 + n) % 1000003 FROM r WHERE n < 40000) SELECT count(*), sum(n), sum(x), max(x) FROM r",
     "WITH RECURSIVE r (id, n) AS (SELECT id, 0 FROM tree UNION ALL SELECT id // 2, n + 1 FROM r WHERE id > 1) SELECT n, count(*), sum(id) FROM r GROUP BY n",
@@ -484,27 +488,85 @@ fn rounds_are_in_order() {
     }
 }
 
+/// Without any column that's needed, nothing is stored for a row. So it would take billions of rounds to reach the limit.
+#[test]
+fn rounds_without_columns() {
+    let engine = engine();
+    for r in ["SELECT 1 UNION ALL SELECT n FROM r", "SELECT 'ab' UNION ALL SELECT n || n FROM r", "SELECT 1 UNION ALL SELECT r.n FROM r, (VALUES (1), (2)) AS t (x)"] {
+        let count = |select: &str| run(&engine, &format!("WITH RECURSIVE r (n) AS ({r}) {select}"));
+        assert!(matches!(count("SELECT count(*) FROM r"), Err(runtime::Error::Compiler(Error::Endless))), "{r}");
+        // It's fine if only some of them are needed.
+        assert_eq!(rows(&count("SELECT count(*) FROM (SELECT 1 FROM r LIMIT 1000) AS t").unwrap()), [[Some(1000)]], "{r}");
+    }
+    // These use no column either, but they end. In the last ones, how many rows there are depends on the whole round.
+    let count = |next: &str| rows(&run(&engine, &format!("WITH RECURSIVE r (n) AS (SELECT * FROM (VALUES (1), (2), (3), (4), (5)) {next}) SELECT count(*) FROM r")).unwrap());
+    for (next, expected) in [
+        ("UNION ALL SELECT n FROM r WHERE false", 5),
+        ("UNION ALL SELECT r.n FROM r, (SELECT 1 WHERE 1 > 2) AS t", 5),
+        // Nobody knows before it runs that this table is empty.
+        ("UNION ALL SELECT r.n FROM r, (SELECT x FROM (VALUES (1), (2)) AS v (x) WHERE x > 10) AS t", 5),
+        ("UNION ALL SELECT r.n FROM r JOIN (VALUES (1), (2)) AS v (x) ON x > 10", 5),
+        ("UNION ALL SELECT r.n FROM r WHERE EXISTS (SELECT * FROM (VALUES (1), (2)) AS v (x) WHERE x > 10)", 5),
+        // None of them is empty here, but nothing matches.
+        ("UNION ALL SELECT r.n FROM r, (VALUES (1), (2)) AS v (x), (VALUES (3), (4)) AS w (y) WHERE x > y + 1", 5),
+        ("UNION ALL SELECT r.n FROM r JOIN (VALUES (1), (2)) AS v (x) ON true JOIN (VALUES (1, 5), (2, 6)) AS w (y, z) ON w.y = v.x AND w.z < v.x", 5),
+        ("UNION SELECT 1 FROM r", 5),
+        ("UNION SELECT 6 FROM r", 6),
+        ("UNION ALL SELECT 1 FROM r QUALIFY row_number() OVER () > 2", 5 + 3 + 1),
+        ("UNION ALL SELECT 1 FROM (SELECT row_number() OVER () AS k FROM r) AS t WHERE k > 2", 5 + 3 + 1),
+        ("UNION ALL (SELECT 1 FROM r OFFSET 1)", 5 + 4 + 3 + 2 + 1),
+    ] {
+        assert_eq!(count(next), [[Some(expected)]], "{next}");
+    }
+    // Without an end, but some rows are enough, or nobody needs any.
+    let five = "(VALUES (1), (2), (3), (4), (5)) AS v (x)";
+    for (select, expected) in [
+        ("SELECT count(*) FROM {five} WHERE EXISTS (SELECT * FROM r)", 5),
+        ("SELECT count(*) FROM {five} WHERE NOT EXISTS (SELECT * FROM r)", 0),
+        ("SELECT count(*) FROM (SELECT x FROM r, {five} LIMIT 7) AS q", 7),
+        ("SELECT count(*) FROM (SELECT x FROM r JOIN {five} ON x > 3 LIMIT 7) AS q", 7),
+        ("SELECT count(*) FROM (SELECT DISTINCT n FROM r LIMIT 1) AS q", 1),
+        ("SELECT count(*) FROM {five}", 5),
+        ("SELECT count(*) FROM r, (SELECT 1 WHERE 1 > 2) AS t", 0),
+    ] {
+        let sql = format!("WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT 1 FROM r) {}", select.replace("{five}", five));
+        assert_eq!(rows(&run(&engine, &sql).unwrap_or_else(|error| panic!("{sql}: {error}"))), [[Some(expected)]], "{sql}");
+    }
+    // A column that fails at some point is always calculated, also if nobody needs it.
+    for r in ["SELECT 1, 1 UNION ALL SELECT 1, m * 2 FROM r", "SELECT 1, 3 UNION ALL SELECT 1, CASE WHEN 60 // m > 1000 THEN 0 ELSE m - 1 END FROM r"] {
+        let result = run(&engine, &format!("WITH RECURSIVE r (n, m) AS ({r}) SELECT count(*) FROM r"));
+        assert!(matches!(result, Err(runtime::Error::Compiler(Error::OutOfRange | Error::DivisionByZero))), "{r}");
+    }
+}
+
 /// Strings of stored results count as well, for as long as these are there.
 #[test]
 fn memory_of_strings() {
+    let numbers: Vec<i64> = (0..100_000).collect();
     let fits = |megabytes: usize, sql: &str| {
         let mut engine = Engine::new(Options { threads: 2, query_memory: megabytes << 20, ..Default::default() });
-        engine.add("numbers", MemoryTable::new(vec![("n".into(), MemoryColumn::int64(&(0..200).collect::<Vec<_>>()))]));
+        engine.add("numbers", MemoryTable::new(vec![("n".into(), MemoryColumn::int64(&numbers))]));
         match run(&engine, sql) {
             Ok(_) => true,
             Err(runtime::Error::QueryMemory(_)) => false,
             Err(error) => panic!("{sql}: {error}"),
         }
     };
-    // Each of these takes 20 MB. Both are read twice, so they are stored.
-    let long = |start: &str| format!("SELECT n, lpad('{start}' || n, 100000, 'x') AS s FROM numbers");
-    let two = format!("WITH a AS ({}), b AS ({}) SELECT (SELECT max(s) FROM a), (SELECT min(s) FROM a), (SELECT max(s) FROM b), (SELECT min(s) FROM b)", long("a"), long("b"));
-    assert!(fits(200, &two));
-    assert!(!fits(35, &two));
-    // 100 rounds with 1 MB for each of them.
-    let rounds = "WITH RECURSIVE r (n, s) AS (SELECT 0, lpad('a', 1000000, 'x') UNION ALL SELECT n + 1, lpad(n || 'b', 1000000, 'x') FROM r WHERE n < 100) SELECT max(length(s)) FROM r";
-    assert!(fits(300, rounds));
-    assert!(!fits(80, rounds));
+    // 20 MB of strings, in batches that don't need much themselves. The limit is never reached, but a query with one is always stored.
+    let long = |start: &str| format!("(SELECT n, lpad('{start}' || n, 200, 'x') AS s FROM numbers LIMIT 1000000)");
+    let one = format!("SELECT max(s) FROM {} AS a", long("a"));
+    let two = |a: &str, b: &str| format!("SELECT max(a.s), max(b.s), count(*) FROM {a} AS a JOIN {b} AS b ON a.n = b.n");
+    // The join needs both of them at the same time.
+    assert!(fits(50, &one));
+    assert!(fits(200, &two(&long("a"), &long("b"))));
+    assert!(!fits(50, &two(&long("a"), &long("b"))));
+    // The same in 100 rounds with 1,000 rows each.
+    let r = "WITH RECURSIVE r (n, s) AS (SELECT n, lpad('a' || n, 200, 'x') FROM numbers WHERE n < 1000 UNION ALL SELECT n + 1000, lpad(n || 'b', 200, 'x') FROM r WHERE n < 99000)";
+    assert!(fits(100, &format!("{r} SELECT max(s) FROM r")));
+    assert!(!fits(15, &format!("{r} SELECT max(s) FROM r")));
+    // The recursion and the other one need about 80 MB together, and 60 if the strings of the recursion weren't counted.
+    assert!(!fits(70, &format!("{r} {}", two("r", &long("b")))));
+    assert!(fits(200, &format!("{r} {}", two("r", &long("b")))));
 }
 
 /// With `UNION`, rows are only the same if all of their values are, and not only their hashes. Here, there are just four of these.
@@ -544,9 +606,12 @@ fn threads_keep_the_order() {
     let (one, several) = (engine(1), engine(4));
     let up = "WITH RECURSIVE r (start, id, name) AS (SELECT id, parent, name FROM tree UNION ALL SELECT start, t.parent, t.name FROM r JOIN tree AS t ON t.id = r.id)";
     let around = "WITH RECURSIVE r (start, id) AS (SELECT a, a FROM loops UNION SELECT start, l.b FROM r JOIN loops AS l ON l.a = r.id)";
+    // Many new rows and many known ones in the same round.
+    let digits = "WITH RECURSIVE r (id) AS (SELECT 1 UNION SELECT (r.id * 10 + v.x) % 60007 FROM r, (VALUES (0), (1), (2), (3), (4), (5), (6), (7), (8), (9)) AS v (x))";
     let queries = [
         format!("{up} SELECT start, id, name FROM r"), format!("{up} SELECT start, id FROM r LIMIT 100000"), format!("{up} SELECT start, id FROM r WHERE id % 7 = 3 LIMIT 12345"),
         format!("{around} SELECT start, id FROM r"), format!("{around} SELECT start, id FROM r LIMIT 50000"),
+        format!("{digits} SELECT id FROM r"), format!("{digits} SELECT id FROM r LIMIT 40000"),
     ];
     for query in &queries {
         let expected = cells(&run(&one, query).unwrap());

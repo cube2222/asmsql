@@ -2,7 +2,7 @@
 //! can be.
 
 use crate::{common::*, joins::{compare_real, tpch_query}, memory::table, once::{OnceFile, add_once}, orders::random_rule};
-use runtime::{Engine, GroupsFirst, JoinOptions, JoinRule, MemoryColumn, MemoryTable, Optimization, OptimizerOptions, Options, SubqueryFilters, Type};
+use runtime::{Engine, GroupOptions, GroupsFirst, JoinOptions, JoinRule, MemoryColumn, MemoryTable, Optimization, OptimizerOptions, Options, RoundOptions, SubqueryFilters, Type};
 use std::{
     collections::BTreeMap,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -437,7 +437,13 @@ fn without_each(seed: u64, tables: &[Vec<TestColumn>]) -> Ways {
 impl Ways {
     /// The tables of the last one can only be read once.
     fn new(options: Vec<(String, OptimizerOptions, JoinOptions)>, seed: u64, tables: &[Vec<TestColumn>]) -> Ways {
-        let engine = |(i, (name, optimizer, joins))| (name, Engine::new(Options { threads: 1 + i % 3, query_memory: 1 << 30, optimizer, joins, ..Default::default() }));
+        // Every second one runs the rounds of recursions in tiny batches on several threads, although the tables are small. Some also have many rows with the same hash.
+        let tiny = RoundOptions { batch: 100, for_one_thread: 0.0, per_morsel: 0.0, series: 5, for_all_threads: 1, part: 3, few: 0 };
+        let engine = |(i, (name, optimizer, joins))| {
+            let rounds = if i % 2 == 1 { tiny.clone() } else { RoundOptions::default() };
+            let groups = GroupOptions { hash_mask: if i % 4 == 3 { 3 << 4 } else { u32::MAX }, ..Default::default() };
+            (name, Engine::new(Options { threads: 1 + i % 3, query_memory: 1 << 30, optimizer, joins, rounds, groups, ..Default::default() }))
+        };
         let mut engines: Vec<(String, Engine)> = options.into_iter().enumerate().map(engine).collect();
         let (last, others) = engines.split_last_mut().unwrap();
         for (_, engine) in others {

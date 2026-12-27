@@ -115,10 +115,10 @@ impl<'a> Execution<'a> {
 
     /// Adds rows at the end of a result. See [`MemoryTable::add_rows`].
     pub fn add_rows(&mut self, to: usize, pieces: &[&[i64]], width: usize, places: &[OutputColumn]) -> Result<()> {
-        let threads = self.engine.options.threads;
+        let options = &self.engine.options;
         let Some((all, reservation)) = self.stored.get_mut(&to) else { return Ok(()) };
         let Some(Table::Memory(all)) = Arc::get_mut(all) else { unreachable!("results are in memory, and nothing reads them right now") };
-        all.add_rows(pieces, width, places, threads);
+        all.add_rows(pieces, width, places, options.rounds.few, options.threads);
         reservation.grow_to(all.bytes())
     }
 
@@ -225,7 +225,7 @@ impl<'a> Execution<'a> {
         }
         // With `LIMIT 0`, a query doesn't even run, so it has no columns.
         let mut table = MemoryTable::without_rows(if rows.columns().is_empty() { &[] } else { columns }, types);
-        table.add_rows(&rows.pieces().collect::<Vec<_>>(), rows.width(), rows.columns(), self.engine.options.threads);
+        table.add_rows(&rows.pieces().collect::<Vec<_>>(), rows.width(), rows.columns(), self.engine.options.rounds.few, self.engine.options.threads);
         let texts = rows.into_texts();
         table.keep(texts.clone(), own);
         let mut all = None;

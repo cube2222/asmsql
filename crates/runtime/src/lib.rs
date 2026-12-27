@@ -42,6 +42,7 @@ mod zstd;
 pub use batch::Filtering;
 pub use compiler::{AtOnce, Bounds, ByRows, Column, ColumnType, Estimate, Estimates, Facts, Optimization, OptimizerOptions, SubqueryFilters, Finished, JoinRule, Joins, Left, Link, LinkKind, Progress, Schema, Stage, Type};
 pub use groups::{GroupOptions, MergeEarly, Strategy};
+pub use recursion::RoundOptions;
 pub use joins::{GroupsFirst, JoinOptions, JoinedRows, KeyFilters, Tables};
 pub use kernels::Compiled;
 pub use lines::{LineFormat, LineOptions, LineTable};
@@ -234,6 +235,7 @@ pub struct Options {
     pub groups: GroupOptions,
     pub sort: SortOptions,
     pub joins: JoinOptions,
+    pub rounds: RoundOptions,
     pub optimizer: OptimizerOptions,
     /// Whether results say what was decided while the query ran.
     pub record: bool,
@@ -254,6 +256,7 @@ impl Default for Options {
             groups: GroupOptions::default(),
             sort: SortOptions::default(),
             joins: JoinOptions::default(),
+            rounds: RoundOptions::default(),
             optimizer: OptimizerOptions::default(),
             record: false,
             s3: S3Options::default(),

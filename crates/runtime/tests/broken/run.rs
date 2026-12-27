@@ -63,6 +63,9 @@ static PANIC: Mutex<String> = Mutex::new(String::new());
 /// What's next to the buffers, and what's in new memory.
 const KINDS_OF_MEMORY: [(Side, u8); 2] = [(Side::After, 0xc9), (Side::Before, 0x9c)];
 
+/// With more rows than this, only queries with a limit run, because all others can take long.
+const MANY_ROWS: usize = 1_000_000;
+
 /// How often to try again if they lead to different results.
 const TRIES: usize = 20;
 
@@ -158,9 +161,13 @@ fn run(files: &[Arc<Vec<u8>>], before: &[String], queries: &[String], filtering:
     for (number, file) in files.iter().enumerate() {
         match outcome(|| engine.open_storage(vec![Arc::new(InMemory(file.clone()))])) {
             Ok(table) => {
+                let schema = table.schema();
                 if queries.is_empty() {
-                    let schema = table.schema();
                     queries = random::queries_for(&schema.names, &schema.facts.columns.iter().map(|column| column.ty).collect::<Vec<_>>(), &mut crate::common::Random(1));
+                }
+                // A small file can have any number of rows, also a valid one, if a column has the same value in all of them.
+                if schema.facts.most_rows > MANY_ROWS {
+                    queries.retain(|query| query.contains("LIMIT"));
                 }
                 engine.add(if number == 0 { "t".into() } else { format!("t{number}") }, table)
             }
@@ -189,7 +196,10 @@ fn run_mapped(paths: &[PathBuf], queries: &[String]) -> Vec<(String, Outcome)> {
 }
 
 fn run_queries(engine: &Engine, queries: Vec<String>) -> Vec<(String, Outcome)> {
-    let run = |query: &String| outcome(|| engine.query(query)).and_then(|result| outcome(|| Ok(cells(&result)))).map_or_else(|outcome| outcome, Outcome::Rows);
+    let run = |query: &String| {
+        println!("{MARK}start {query}");
+        outcome(|| engine.query(query)).and_then(|result| outcome(|| Ok(cells(&result)))).map_or_else(|outcome| outcome, Outcome::Rows)
+    };
     queries.into_iter().map(|query| (query.clone(), run(&query))).collect()
 }
 
@@ -266,19 +276,25 @@ pub fn parent(job: &str) -> Vec<Report> {
     command.args(["child", "--exact", "--nocapture"]).env("BROKEN_JOB", job).stdin(Stdio::null());
     let output = command.output().unwrap();
     let mut reports: Vec<Report> = vec![];
+    // The query that ran last.
+    let mut last = String::new();
     for line in String::from_utf8_lossy(&output.stdout).lines().filter_map(|line| line.strip_prefix(MARK)) {
         let (kind, text) = line.split_once(' ').unwrap();
         match kind {
-            "file" => reports.push(Report { name: text.into(), ..Default::default() }),
+            "file" => {
+                reports.push(Report { name: text.into(), ..Default::default() });
+                last = "opening it".into();
+            }
+            "start" => last = text.to_string(),
             "query" => reports.last_mut().unwrap().queries.push(text.into()),
             _ => reports.last_mut().unwrap().problem = Some(text.into()),
         }
     }
     let errors = String::from_utf8_lossy(&output.stderr);
     let problem = match (output.status.signal(), output.status.code()) {
-        (Some(libc::SIGALRM), _) => Some("it doesn't end".to_string()),
-        (Some(signal), _) => Some(format!("signal {signal}. {}", errors.trim())),
-        (_, Some(TOO_MUCH_MEMORY)) => Some("it needs too much memory".into()),
+        (Some(libc::SIGALRM), _) => Some(format!("it doesn't end: {last}")),
+        (Some(signal), _) => Some(format!("signal {signal}: {last}. {}", errors.trim())),
+        (_, Some(TOO_MUCH_MEMORY)) => Some(format!("it needs too much memory: {last}")),
         (_, Some(0)) => None,
         (_, code) => Some(format!("it ends with {code:?}. {}", errors.trim())),
     };

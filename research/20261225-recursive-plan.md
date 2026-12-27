@@ -49,14 +49,49 @@ Tried on 2026-12-25 with PostgreSQL 18.7, DuckDB 2.0.1 and DataFusion 56.0.0:
 
 ## As built
 
-**The first step works** since 2026-12-27: right results, with each round as a query of its own.
+**Everything in the plan works** since 2026-12-27. First, each round was a query of its own, and since the same day, most recursions run as a queue.
+
+### Rounds that are planned
+
+That's for recursions that need whole rounds, such as those with `DISTINCT`, a window function, or their own name twice in the second part. It's also how the others start, see below.
 
 - **The second part is a template.** Nothing but types is known about the last round there. For each round, the planner makes a copy that reads the stored last round with its exact numbers, and rules can change it again. What doesn't depend on the last round runs once, and stays stored.
-- **With `UNION`,** a round only has the rows that aren't there yet. That still reads all rows in each round, so many rounds are slow.
+- **With `UNION`,** a round only has the rows that aren't there yet. That reads all rows in each round, so many rounds are slow here.
 - **A `LIMIT` outside stops an endless recursion,** also with a filter, a join, `DISTINCT` or `EXISTS` in between. It's tried whenever there are twice as many rows as the last time. An error in a later round only counts if the rows before it weren't enough.
 - **A calculation that can fail is always done,** also if nobody needs its result. Otherwise, `SELECT count(*)` over a recursion that only ends with an overflow would never end. That's an exception to the [rule about errors](../clarifications.md#code-generation).
 - **What Claude chose:** the name within a subquery in an expression, such as in `NOT IN`, and on the right side of `EXCEPT`, is an error as in PostgreSQL. `DISTINCT` and window functions in the second part are about a single round. A decimal gets 18 digits right away, and a plain `NULL` in the first part takes its type from the second one.
 - **Tested with** random trees and graphs, and with 209 open recursive queries of SQLStorm: 169 ran, 147 return the same as DuckDB, and none returns something else. For the other 22, there was nothing to compare with.
+
+### All rounds as a queue
+
+**If each new row only needs a single one of the last round, it makes no difference where a round ends.** That's the case if the second part reads the recursion once, and only filters, calculates and looks up other tables. So all rows are a queue:
+
+```text
+                     ┌──────── new rows ─────────┐
+                     ↓                           │
+rows: [ done │ next ones ]  ──→  filters, lookups, calculations
+```
+
+- **The code is compiled once,** and the other tables stay there with their hash tables. Nothing but types is known about the rows, so all calculations are checked.
+- **A few rows run on a single thread,** without waking up others. More than about 0.2 ms of work is split between all of them, and the new rows come in the same order as with rounds.
+- **With `UNION`,** a hash table that stays has the numbers of all rows so far, with 8 bytes for each.
+- **Series,** where the second part only filters and calculates, go from one round to the next within generated code.
+- **At the start, rounds are planned one by one,** until they took as long as storing the other tables probably would. Otherwise, few rows over a large table would take up to 7 times as long. The price is up to 1.95 times the time of the better way, in the worst of 14 queries.
+- **Conditions from outside** about a column that every round passes on as it is are checked in the first part already.
+
+Best of 9 runs in ms, alone on a Graviton5 with 4 cores:
+
+| | DuckDB | DataFusion | Ours | Speedup |
+|---|---|---|---|---|
+| A series, 100,000 rounds | 286 | 3,392 | 0.7 | 425x |
+| Many series at once | 36 | 17 | 10.0 | 1.7x |
+| All descendants | 789 | 103 | 47.8 | 2.2x |
+| Descendants of one | 406 | 32 | 7.4 | 4.3x |
+| Paths through a tree | 872 | 153 | 30.3 | 5.1x |
+| `UNION`, everything reachable in a graph | 116 | 23 | 8.5 | 2.7x |
+| `UNION`, many small rings | 437 | fails | 23.2 | 18.8x |
+
+Source: `cargo bench -p cli -- "recursion, "`. A chain of 2,000 rounds with a lookup in a million rows took 6.3 ms, and the better one of the others 5,740. The benchmark has a smaller one.
 
 ## Steps
 

@@ -18,7 +18,7 @@ This is for whoever continues this session, also after a compaction. Kuba leaves
 8. **[The optimizer](research/20261225-optimizer-plan.md):** done since 05:10 on 2026-12-27, and the agent is finished. [How it works](research/20261223-query-optimizer.md#what-exists), and [what it brings](research/20261225-benchmark-results.md#with-all-of-the-optimizers-rules). The workspace `order` is free.
 9. **Three agents at the same time,** since 05:32 on 2026-12-27. Kuba agreed to all three plans. Their shared rules are in `local/agents.md`:
    - **[A Parquet reader that's safe](research/20261226-safe-parquet-plan.md#as-built)** with files that nobody trusts (workspace `distinct`): on `main` since 10:07. The agent looks at columns that are almost entirely null, makes the memory of functions such as `repeat` count towards the limit of a query, tries mistakes on purpose, and hunts with random files in between.
-   - **[`WITH RECURSIVE`](research/20261225-recursive-plan.md#as-built)** (workspace `order`): the first step, right results, is on `main` since 10:07. Next is the second one, cheap rounds.
+   - **[`WITH RECURSIVE`](research/20261225-recursive-plan.md#as-built)** (workspace `order`): right results, and all rounds as a fast queue, are on `main` since 12:00. What's left is `UNION` on several threads, stored rows in chunks, a query that takes more memory than its limit, and the last report.
    - **[Lists](research/20261225-lists-plan.md) with `array_agg` and `unnest`** (workspace `json-type`). The first two steps work, and get faster before they're merged. The third one, lists in Parquet files, can start since 10:07, because the checks of the safe reader are on `main`.
 10. **[Two experiments with stored results](research/20261226-stored-results.md#plan-two-experiments),** after that: passing them on without storing them, and possibly kernels that work directly on rows. (Kuba, 2026-12-26)
 
@@ -363,6 +363,7 @@ crates/compiler/            SQL → functions for the backend
   src/build/windows.rs          window functions over sorted rows, as calculations with the numbers of rows
   src/build/sides.rs            pipelines over several tables, for `UNION ALL`. `one_side.rs` is how to read one of them, if a join reads all of them as a single table
   src/build/made.rs             columns that are made from several others, such as text that's put together
+  src/build/series.rs           recursions where generated code can go from round to round
   src/build/early.rs            pipelines that group rows before they are looked up in other tables
   src/build/output.rs           the last pipelines, which make the rows of the result, from the table or from complete groups
   src/build/order.rs            how rows are packed into numbers for sorting
@@ -405,6 +406,7 @@ crates/runtime/             everything around generated code: files, threads, me
   src/parquet/                metadata (footers, pages, statistics), row groups, the content of pages as a stream, and reading columns in batches: `column.rs` for numbers, `text.rs` for text, and `strings.rs` for the strings of a page
   src/lines/                  tables in JSON and CSV files: the sample that gives the columns, splitting files, finding fields in lines, and converting them. `marks.rs` has the marks for CSV
   src/memory.rs               tables in memory
+  src/recursion.rs            runs all rounds of a recursion from a queue. `seen.rs` knows which rows are there already, for `UNION`
   src/union.rs                the rows of several tables as one that isn't stored, for joins
   src/extremes.rs             answers queries from footers, as far as they can
   src/storage.rs              where bytes come from: local files, which are used in place if they are cached, or small ones in memory

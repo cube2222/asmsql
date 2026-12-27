@@ -2,6 +2,13 @@
 
 What happened since 2026-12-25, also while Kuba was away. Newest first, and all times are in UTC. Entries without a date are from 2026-12-25. The [action plan](current_status.md#right-now-the-action-plan) says what comes next.
 
+## 2026-12-27, 12:00: fast recursion
+
+- **Most recursions run as a queue now,** without planning any rounds: if each new row only needs a single one of the last round, it doesn't matter where a round ends. A round with one row and a lookup takes about 0.35 µs, and about 5 in DuckDB.
+- **A series of 100,000 numbers takes 0.7 ms,** and 286 in DuckDB. On trees and graphs, we're 2 to 5 times as fast as the better one of DuckDB and DataFusion. ([Numbers](research/20261225-recursive-plan.md#as-built))
+- **Next:** `UNION` on several threads, and a query that needs more memory than its limit.
+- **All 593 tests pass,** and it's pushed.
+
 ## 2026-12-27, 10:07: safe Parquet files, and `WITH RECURSIVE`
 
 - **Bad Parquet files can't make us read or write memory that isn't ours anymore,** as far as we know. That's true for 67 files with a known problem, 8,000 random broken ones, and 65 that DuckDB and Arrow have collected. Before, about one in ten random ones went wrong. An error now says which file and which column is broken. ([As built](research/20261226-safe-parquet-plan.md#as-built))

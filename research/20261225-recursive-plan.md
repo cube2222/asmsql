@@ -86,21 +86,32 @@ rows: [ done │ next ones ]  ──→  filters, lookups, calculations
 
 **Strings count towards the limit since 2026-12-27.** Before, a recursion that doubles a text took 1.6 GB with a limit of 1,000 MB, and 1.1 GB since then (one run each).
 
-Best of 9 runs in ms, alone on a Graviton5 with 4 cores:
+Best of 9 runs in ms on a Graviton5 with 4 cores, from 2026-12-27:
 
 | | DuckDB | DataFusion | Ours | Speedup |
 |---|---|---|---|---|
-| A series, 100,000 rounds | 286 | 3,392 | 0.7 | 425x |
-| Many series at once | 36 | 17 | 10.0 | 1.7x |
-| All descendants | 789 | 103 | 47.8 | 2.2x |
-| Descendants of one | 406 | 32 | 7.4 | 4.3x |
-| Paths through a tree | 872 | 153 | 30.3 | 5.1x |
-| `UNION`, everything reachable in a graph | 116 | 23 | 8.5 | 2.7x |
-| `UNION`, many small rings | 437 | fails | 23.2 | 18.8x |
+| A series, 100,000 rounds | 286 | 3,392 | 0.5 | over 500x |
+| A chain, 5,000 rounds over 20,000 rows | 1,446 | 989 | 2.5 | about 400x |
+| Many series at once | 36 | 17 | 5.2 | 3.3x |
+| All descendants | 789 | 103 | 41.9 | 2.5x |
+| Descendants of one | 406 | 32 | 7.0 | 4.6x |
+| Paths through a tree | 872 | 153 | 29.9 | 5.1x |
+| `UNION`, everything reachable in a graph | 116 | 23 | 8.4 | 2.7x |
+| `UNION`, many small rings | 437 | fails | 19.1 | 23x |
 
-The last changes came after these numbers. Compared with the version before in turns, best of 10 to 40 runs in ms: a series with a million rounds takes 3.8 instead of 5.5, descendants in a random tree 37.6 instead of 44.1, `UNION` in a dense graph 20.8 instead of 32.2, and in rings 19.3 instead of 23.8. Two got 5% slower, both with tens of thousands of rounds that only have a few rows.
+**Only the chain was measured in all three at the same time.** The other times of DuckDB and DataFusion are older, and DuckDB took 0.79 times as long when a few of its queries ran again. So our lead may be about a fifth smaller there.
 
-Source: `cargo bench -p cli -- "recursion, "`. A chain of 2,000 rounds with a lookup in a million rows took 6.3 ms, and the better one of the others 5,740. The benchmark has a smaller one.
+Source: `cargo bench -p cli -- "recursion, "`
+
+### What isn't covered
+
+From the last report of the agent that built it:
+
+- **The order of rows can change from run to run,** if the recursion looks up rows in large tables. How many rounds are planned one by one at the start depends on measured time, and those return the rows of a join in another order. 12 runs of one query gave two different orders. So a `LIMIT` without `ORDER BY` can return other rows each time. We don't [promise an order](../clarifications.md#order-of-rows) for joins.
+- **Recursions with the name twice,** or with `DISTINCT`, a window function or a `LIMIT` inside, are still planned round by round. What a round costs there wasn't measured.
+- **The limits come from this machine,** such as 3 ns for storing a row. Nothing was tried on the M4 or macOS.
+
+**On SQLStorm's open recursive queries,** none of the results differs from DuckDB's: 165 are the same, and for 59, there's nothing to compare with, mostly because DuckDB runs out of memory on the data of the Join Order Benchmark. We're slower than DuckDB in three of them: tpch/30216, tpch/34176, and job/34468 (3.2 against 0.8 s). Another one, tpcds/24335, doesn't finish within 60 s, because of a `LEFT JOIN` and not of its recursion.
 
 ## Steps
 

@@ -41,7 +41,7 @@ use super::{
     states::{Extreme, Kept, Key, State, Stored, states},
     steps::Steps,
 };
-use crate::{Aggregate, Arithmetic, Bounds, Column, ColumnType, Error, Expr, Facts, FieldType, Grouped, Grouping, Input, KeySet, Loop, Merge, Next, Output, OutputColumn, OverTable, Pipeline, Result, RowsToSort, RunningGroups, SortKey, SortedGroups, Step, TextFunction, TextOfRows, Type, Value, Ways, plan::with_sorted_texts};
+use crate::{Aggregate, Arithmetic, Bounds, Column, ColumnType, Error, Expr, ExprKind, Facts, FieldType, Grouped, Grouping, Input, KeySet, Loop, Merge, Next, Output, OutputColumn, OverTable, Pipeline, Result, RowFunction, RowsToSort, RunningGroups, SortKey, SortedGroups, Step, TextFunction, TextOfRows, Type, Value, Ways, lists::ListRow, plan::with_sorted_texts};
 use std::{iter::repeat_n, ops::Range};
 
 /// Takes the groupings of the plan, starting with the one that reads the table.
@@ -507,7 +507,7 @@ impl Level {
     /// Whether that can only be done with a table.
     fn needs_table(&self) -> bool {
         let keys = self.stored.keys.iter().map(|key| &key.expr);
-        keys.chain(self.stored.states.iter().flat_map(|kept| kept.state.values())).any(|expr| expr.needs_table())
+        keys.chain(self.stored.states.iter().flat_map(|kept| kept.state.values()).map(|value| collected(value).0)).any(|expr| expr.needs_table())
     }
 
     fn ways<P>(&self, mut pipeline: impl FnMut(Way) -> P) -> Ways<P> {
@@ -624,6 +624,14 @@ enum Way {
     Aggregate,
     AggregateNew,
     Partition,
+}
+
+/// The value itself, if a text is what `array_agg` collects for one. Then it never has to be made on its own.
+fn collected(text: &Expr) -> (&Expr, bool) {
+    match &text.kind {
+        ExprKind::OfRow { function: RowFunction::List { kind: ListRow::Item, .. }, values } => (&values[0], true),
+        _ => (text, false),
+    }
 }
 
 /// Where the rows come from that are grouped.
@@ -758,8 +766,8 @@ impl<S: Source> Builder<'_, S> {
         for kept in &self.stored.states {
             if let State::Texts { value, separator } = &kept.state && let Origin::Values = self.source.origin(&kept.state) {
                 // That doesn't have to become a part of its own first.
-                let text = self.numbers_of_row(steps, value).try_into().expect("text has two numbers");
-                steps.push(Step::AppendText { field: kept.fields.start, text, separator: separator.clone() });
+                let (text, is_item) = self.text_of_row(steps, value);
+                steps.push(Step::AppendText { field: kept.fields.start, text, separator: separator.clone(), is_item });
             } else if let Some(values) = self.state_of_row(steps, &kept.state) {
                 self.stored.merge_state(steps, kept, values);
             }
@@ -785,6 +793,17 @@ impl<S: Source> Builder<'_, S> {
     /// The number of an expression in the current row, or both of them if it's text.
     fn numbers_of_row(&mut self, steps: &mut Steps, expr: &Expr) -> Vec<Value> {
         numbers(self.source.own(expr)).iter().map(|number| self.source.expression(steps, number)).collect()
+    }
+
+    /// Both numbers of the text that a row adds to a group, and whether it still has to become an item for `array_agg`. Those of numbers are short texts, so they are
+    /// calculated right away.
+    fn text_of_row(&mut self, steps: &mut Steps, text: &Expr) -> ([Value; 2], bool) {
+        let (value, is_item) = collected(text);
+        if is_item && !value.ty.is_text() {
+            let (ty, value) = (value.ty.stored(), self.value(steps, value));
+            return ([false, true].map(|is_second| steps.add(|out| Step::Item { out, value, ty, is_second })), false);
+        }
+        (self.numbers_of_row(steps, value).try_into().expect("text has two numbers"), is_item)
     }
 
     /// All numbers of the states of a group that only has the current row.
@@ -853,9 +872,9 @@ impl<S: Source> Builder<'_, S> {
                 return Some(text_and_present(steps, text, nullable).to_vec());
             }
             State::Texts { value: expr, separator } => {
-                let text = self.numbers_of_row(steps, expr).try_into().expect("text has two numbers");
-                let zero = steps.constant(0, Type::Int64);
-                return Some(vec![zero, steps.add(|out| Step::OnlyPiece { out, text, separator: separator.clone() }), zero]);
+                let (text, is_item) = self.text_of_row(steps, expr);
+                let [first, last] = [false, true].map(|is_last| steps.add(|out| Step::OnlyShort { out, text, is_last, is_item }));
+                return Some(vec![first, steps.add(|out| Step::OnlyPiece { out, text, separator: separator.clone(), is_item }), last]);
             }
         };
         Some(vec![value])
@@ -881,8 +900,9 @@ impl Stored {
             let value = values.try_into().expect("they have three fields");
             return steps.push(Step::RaiseText { field: kept.fields.start, value, largest });
         }
-        if let Merge::Pieces = self.layout.fields[kept.fields.start].merge {
-            return steps.push(Step::MergePieces { field: kept.fields.start, part: [values[0], values[1]] });
+        if let State::Texts { separator, .. } = &kept.state {
+            let part = values.try_into().expect("they have three fields");
+            return steps.push(Step::MergePieces { field: kept.fields.start, part, separator: separator.clone() });
         }
         if let Merge::Spread = self.layout.fields[kept.fields.start].merge {
             let [count, start, sum, squares] = values.try_into().expect("they have four fields");

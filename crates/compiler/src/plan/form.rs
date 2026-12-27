@@ -1,7 +1,7 @@
 //! What everything that works with plans relies on. A rule that breaks it would cause a wrong result somewhere else.
 
 use super::{JoinInput, Plan, Type, type_of_missing_keys};
-use crate::{Expr, ExprKind, Facts, Origin};
+use crate::{Expr, ExprKind, Facts, Origin, Side};
 
 impl Plan {
     /// Checks that its operators come in the usual order, over its tables:
@@ -75,18 +75,31 @@ fn check_columns(expr: &Expr, types: &[Type]) -> Result<(), String> {
     }
 }
 
-/// All tables that are read as a single one have the same columns.
+/// All tables that are read as a single one have the same columns, and the values of lists come after those of the rows below.
 fn check_sides(origin: &Origin, facts: &Facts) -> Result<(), String> {
-    let Origin::Union { sides, .. } = origin else { return Ok(()) };
-    for side in sides {
-        let (own, all) = (types_of(&side.facts), types_of(facts));
-        side.columns.iter().chain(&side.filter).try_for_each(|expr| check_columns(expr, &own))?;
-        // Those that nobody needs are null, of any type.
-        let fits = |(column, ty): (&Expr, &Type)| column.kind == ExprKind::Null || column.ty.stored() == ty.stored();
-        if side.columns.len() != all.len() || !side.columns.iter().zip(&all).all(fits) {
-            return Err(format!("a side has {:?}, and not {all:?}", side.columns.iter().map(|column| column.ty).collect::<Vec<_>>()));
+    let all = types_of(facts);
+    match origin {
+        Origin::Union { sides, .. } => sides.iter().try_for_each(|side| check_side(side, &all)),
+        Origin::Unnested(of) => {
+            let (types, rows) = (of.types(), of.side.columns.len());
+            let is_same = |(a, b): (&Type, &Type)| a.stored() == b.stored();
+            if types.len() != all.len() || !types[rows..].iter().zip(&all[rows..]).all(is_same) {
+                return Err(format!("the values of lists are {:?}, and not {all:?}", &types[rows..]));
+            }
+            of.lists.iter().try_for_each(|list| check_columns(list, &types_of(&of.side.facts)))?;
+            check_side(&of.side, &all[..rows])
         }
-        check_sides(&side.origin, &side.facts)?;
+        _ => Ok(()),
     }
-    Ok(())
+}
+
+fn check_side(side: &Side, all: &[Type]) -> Result<(), String> {
+    let own = types_of(&side.facts);
+    side.columns.iter().chain(&side.filter).try_for_each(|expr| check_columns(expr, &own))?;
+    // Those that nobody needs are null, of any type.
+    let fits = |(column, ty): (&Expr, &Type)| column.kind == ExprKind::Null || column.ty.stored() == ty.stored();
+    if side.columns.len() != all.len() || !side.columns.iter().zip(all).all(fits) {
+        return Err(format!("a side has {:?}, and not {all:?}", side.columns.iter().map(|column| column.ty).collect::<Vec<_>>()));
+    }
+    check_sides(&side.origin, &side.facts)
 }

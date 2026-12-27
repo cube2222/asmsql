@@ -13,11 +13,13 @@ mod rows;
 mod texts;
 
 pub use batch::active_lanes;
+pub use pack::float_order;
+pub use rows::Scalar;
 pub use concat::{CONCAT_SLACK, TextWriter};
 pub use texts::{branch_if_any, branch_if_different, first_bytes};
 
-use crate::{Input, Pipeline, PipelineColumn, Step, TEXT_SLACK, Text, WindowState, math, pieces::Piece};
-use backend::{Builder, Function, Label, P, Val, Var, X};
+use crate::{Comparison, Input, Pipeline, PipelineColumn, Step, TEXT_SLACK, Text, WindowState, math, pieces::Piece};
+use backend::{Builder, Cond, Function, Label, P, Val, Var, X};
 use std::{mem::offset_of, ops::Range};
 
 /// The memory that generated code reads apart from what it gets as arguments.
@@ -99,6 +101,9 @@ pub struct GroupState {
     pub pieces: *mut u8,
     pub pieces_end: *mut u8,
     pub far_pieces: *mut Piece,
+    /// Two rows can be in the same piece if their places are the same after shifting them by this: `PLACES_IN_MORSEL`, or 63 if everything that's added comes
+    /// after what's there already.
+    pub piece_shift: u64,
     /// For [`Input::Numbered`].
     pub windows: *const WindowState,
 }
@@ -214,4 +219,16 @@ fn column_pointers(f: &mut Builder, columns: Var<P>, number: usize, column: &Pip
     };
     let values = pointer(offset_of!(ColumnBatch, values));
     (values, (nulls && column.nullable).then(|| pointer(offset_of!(ColumnBatch, valid))))
+}
+
+/// The same comparison for numbers with a sign.
+pub fn condition(op: Comparison) -> Cond {
+    match op {
+        Comparison::Eq => Cond::Eq,
+        Comparison::Ne => Cond::Ne,
+        Comparison::Lt => Cond::Lt,
+        Comparison::Le => Cond::Le,
+        Comparison::Gt => Cond::Gt,
+        Comparison::Ge => Cond::Ge,
+    }
 }

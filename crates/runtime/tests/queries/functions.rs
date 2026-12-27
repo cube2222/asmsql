@@ -32,7 +32,10 @@ fn too_much_new_text() {
         "SELECT few, max(repeat(s, {})) FROM t GROUP BY few",
         "SELECT count(*) FROM t JOIN t AS other ON repeat(t.s, t.{}) = other.s",
     ];
-    for query in queries {
+    // The text itself fits, but not a list that has it many times.
+    let texts = ["repeat('ab', least({}, 2000))"; 40].join(", ");
+    let of_lists = [format!("SELECT count(DISTINCT ARRAY[{texts}]) FROM t"), format!("SELECT max(length(array_to_string(ARRAY[{texts}], '-'))) FROM t")];
+    for query in queries.map(String::from).iter().chain(&of_lists) {
         engine.query(&query.replace("{}", "few")).unwrap_or_else(|error| panic!("{query}: {error}"));
         let result = engine.query(&query.replace("{}", "many"));
         assert!(matches!(result, Err(Error::QueryMemory(_))), "{query}: {:?}", result.err());

@@ -132,7 +132,7 @@ const SEPARATOR: &[u8] = b"\x01";
 /// All texts of a part of a group, with a separator after each of them. In the tests, their places aren't different, so they are sorted. `None` if there are none.
 fn sorted_texts(part: &[i64]) -> Option<Vec<u8>> {
     let mut texts: Vec<u8> = vec![];
-    texts.extend(unsafe { pieces::joined(pieces::Part { merged: part[0] as *const _, piece: part[1] as *const _ }, SEPARATOR) }?);
+    texts.extend(unsafe { pieces::joined(part.as_ptr().cast::<pieces::Texts>().read(), SEPARATOR) }?);
     let mut texts: Vec<&[u8]> = texts.split(|byte| *byte == SEPARATOR[0]).collect();
     texts.sort();
     Some(texts.into_iter().flat_map(|text| [text, SEPARATOR]).flatten().copied().collect())
@@ -155,7 +155,7 @@ fn with_found(mut group: Vec<i64>, layout: &Layout) -> Vec<i64> {
             let bytes: Vec<u8> = piece.iter().flat_map(|word| word.to_le_bytes()).collect();
             OTHERS.of(&bytes, bytes.len()).as_ptr() as i64
         });
-        group[at..at + 2].copy_from_slice(&[0, piece.unwrap_or(0)]);
+        group[at..at + 3].copy_from_slice(&[0, piece.unwrap_or(0), 0]);
     }
     for &at in &layout.texts {
         let text = found(&group[at..]);
@@ -500,7 +500,12 @@ impl Expressions<'_> {
     /// Sometimes only of distinct values.
     fn any_aggregate(&mut self) -> Aggregate {
         if !self.texts.is_empty() && self.random.chance(20) {
-            return Aggregate::Concat(Box::new(TextOfRows { text: self.text(1), separator: ConstantText::new(SEPARATOR), is_distinct: false, order: vec![] }));
+            let mut text = if self.random.chance(20) { self.number(1) } else { self.text(1) };
+            // What `array_agg` collects.
+            if !text.ty.is_text() || self.random.chance(30) {
+                text = Expr::of_row(RowFunction::List { of: text.ty, kind: lists::ListRow::Item }, vec![text]);
+            }
+            return Aggregate::Concat(Box::new(TextOfRows { text, separator: ConstantText::new(SEPARATOR), is_distinct: false, order: vec![] }));
         }
         let aggregate = self.aggregate();
         let can_be_distinct = matches!(aggregate, Aggregate::Count(_) | Aggregate::Sum(_) | Aggregate::Average(_) | Aggregate::Spread { .. });
@@ -1973,6 +1978,7 @@ impl Memory {
             pieces: null_mut(),
             pieces_end: null_mut(),
             far_pieces: null_mut(),
+            piece_shift: PLACES_IN_MORSEL as u64,
             windows: null_mut(),
         });
         memory
@@ -2153,6 +2159,10 @@ fn groups() {
         let mask = random.pick(&[u32::MAX, u32::MAX, 0x8010_0000, 0]);
         let plan = plan(random, &schema, true);
         let Ok((pipelines, schema)) = pipelines(random, &plan, &schema, mask) else { continue };
+        // If items are sorted, they have to be made first, which is up to the runtime.
+        if pipelines.scan.columns.iter().any(|column| column.made.is_some()) {
+            continue;
+        }
         tested += 1;
         let Kind::Groups(grouped) = &pipelines.kind else { panic!() };
         let Grouped { scan, groupings, output, .. } = &**grouped;

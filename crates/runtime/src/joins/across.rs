@@ -59,7 +59,7 @@ fn calculate<'a>(
         let size = size_of_values(table.rows, function.stored());
         reservations.push(memory.reserve(size)?);
         let (mut result, mut work) = (vec![0; size], WorkBuffers::default());
-        unsafe { kernels.get(i).expect("it's a function").run(values.values.cast(), table.rows, result.as_mut_ptr(), &mut work) };
+        unsafe { kernels.get(i).expect("it's a function").run(values.values.cast(), table.rows, result.as_mut_ptr(), &mut work)? };
         values.values = result.as_ptr();
         results.push((result, work));
     }

@@ -382,12 +382,14 @@ fn random_tree(sizes: &[Size], joins: usize, next: &mut usize, random: &mut Rand
                 }
                 0 => format!("({left}.{a} = {right}.{b} OR ({left}.{a} IS NULL AND {right}.{b} IS NULL))"),
                 1 => format!("{right}.{b} = {left}.{a}"),
+                // Null is a value like any other there.
+                2 if KEYS[..2].contains(&of) => format!("ARRAY[{left}.{a}] = ARRAY[{right}.{b}]"),
                 _ => format!("{left}.{a} = {right}.{b}"),
             });
         }
         if random.below(5) == 0 && all.rows * other.rows < 1e6 {
             let (a, b) = (random.pick(&["i", "l", "m", "v"]), random.pick(&["i", "l", "m", "v"]));
-            on = vec![match random.below(10) {
+            on = vec![match random.below(12) {
                 0 => format!("{left}.{a} BETWEEN {right}.{b} AND {right}.v + 5"),
                 1 => format!("{right}.{b} BETWEEN {left}.{a} - 2 AND {left}.{a} + 2"),
                 2 => format!("({left}.{a} = {right}.{b} OR {left}.s = {right}.t)"),
@@ -397,12 +399,16 @@ fn random_tree(sizes: &[Size], joins: usize, next: &mut usize, random: &mut Rand
                 5 => "true".into(),
                 8 | 9 => format!("{right}.v < {}", random.below(2000)),
                 6 => format!("{left}.f >= {right}.g AND {left}.f <= {right}.f"),
+                10 => format!("greatest({left}.{a}, 1) = greatest({right}.{b}, 1)"),
+                11 => is_nullable(&format!("{left}.{a}"), &format!("{right}.{b}"), random),
                 _ => format!("{left}.{a} {} {right}.{b}", random.pick(&["<", "<=", ">", ">="])),
             }];
         }
         if random.below(2) == 0 {
             let other = random.pick(&all.names);
-            on.push(match random.below(20) {
+            let numbers = [(&left, "i"), (&right, "l")].map(|(name, column)| format!("{name}.{column}"));
+            let texts = [(&left, "s"), (&right, "t")].map(|(name, column)| format!("{name}.{column}"));
+            on.push(match random.below(24) {
                 0 => format!("{left}.v < {right}.v"),
                 1 => format!("{left}.v % 3 = 0"),
                 2 => format!("{right}.v % 3 > 0"),
@@ -423,6 +429,10 @@ fn random_tree(sizes: &[Size], joins: usize, next: &mut usize, random: &mut Rand
                 16 => format!("CASE WHEN {left}.v % 2 = 0 THEN {left}.s ELSE 'key 3' END <= {right}.t || '!'"),
                 17 => format!("CASE WHEN {left}.s = CASE WHEN {left}.v > 5 THEN {left}.t ELSE 'key 1' END THEN {left}.v END < {right}.v"),
                 18 => format!("{left}.v > CASE WHEN {right}.s <> {right}.t THEN {right}.v ELSE {right}.l END"),
+                19 => format!("{} > 2", of_nullable(&numbers[0], &numbers[1], false, random)),
+                20 => format!("{} <> 'key 3'", of_nullable(&texts[1], &texts[0], true, random)),
+                21 => is_nullable(&numbers[1], &numbers[0], random),
+                22 => is_nullable(&texts[0], &texts[1], random),
                 _ => format!("{left}.n IS NOT NULL"),
             });
         }
@@ -471,7 +481,9 @@ fn query_of_all_kinds(sizes: &[Size], random: &mut Random) -> JoinQuery {
     let mut filters = vec![];
     for _ in 0..random.below(5) / 2 {
         let (a, b) = (random.pick(&names), random.pick(&names));
-        filters.push(match random.below(20) {
+        let numbers = [(a, "i"), (b, "m")].map(|(name, column)| format!("{name}.{column}"));
+        let texts = [(a, "t"), (b, "s")].map(|(name, column)| format!("{name}.{column}"));
+        filters.push(match random.below(28) {
             0 => format!("{a}.v < {}", random.below(2000)),
             1 => format!("{a}.i IS NULL"),
             2 => format!("{a}.s IS NOT NULL"),
@@ -490,11 +502,21 @@ fn query_of_all_kinds(sizes: &[Size], random: &mut Random) -> JoinQuery {
             14 => format!("CASE WHEN {a}.s = {a}.t THEN {a}.v ELSE 7 END < {b}.v"),
             15 => format!("upper({a}.t) >= {b}.s || 'x'"),
             16..19 => random_in(a, sizes, 0, random),
+            19 | 20 => format!("{} < 9", of_nullable(&numbers[0], &numbers[1], false, random)),
+            21 | 22 => format!("{} >= 'key 3'", of_nullable(&texts[0], &texts[1], true, random)),
+            23..25 => is_nullable(&numbers[0], &numbers[1], random),
+            25..27 => is_nullable(&texts[0], &texts[1], random),
             _ => format!("CASE WHEN {a}.v IS NULL THEN {b}.i > 2 ELSE {a}.i < 9 END"),
         });
     }
     let from = if filters.is_empty() { sql } else { format!("{sql} WHERE {}", filters.join(" AND ")) };
-    let functions = names.iter().flat_map(|name| [format!("substring({name}.s, 2, 20)"), format!("coalesce({name}.t, 'no text')"), format!("{name}.v IS NULL")]);
+    let functions = names.iter().flat_map(|name| {
+        let other = random.pick(&names);
+        [
+            format!("substring({name}.s, 2, 20)"), format!("coalesce({name}.t, 'no text')"), format!("{name}.v IS NULL"),
+            of_nullable(&format!("{name}.i"), &format!("{other}.l"), false, random), of_nullable(&format!("{name}.s"), &format!("{other}.t"), true, random),
+        ]
+    });
     let functions: Vec<String> = functions.collect();
     let of = |columns: &[&str]| names.iter().flat_map(|name| columns.iter().map(move |column| format!("{name}.{column}"))).collect::<Vec<String>>();
     let columns = [of(&["i", "l", "s", "t", "day", "time", "money", "n", "v"]), functions].concat();

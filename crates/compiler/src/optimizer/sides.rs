@@ -10,7 +10,7 @@
 //! That's possible for queries that only filter a table and calculate something. A join can also read all of them as a single table.
 
 use super::Planner;
-use crate::{Constants, Expr, ExprKind, Origin, Plan, Side};
+use crate::{Constants, Expr, ExprKind, Origin, Plan, Side, Unnested};
 
 impl Planner<'_> {
     pub(super) fn read_in_place(&mut self, number: usize) -> bool {
@@ -22,6 +22,13 @@ impl Planner<'_> {
                 let stay_two = compared.is_some() && self.can_narrow();
                 let sides = self.with_sides_in_place(sides, can_fail, stay_two)?;
                 Some(Origin::Union { sides, compared: *compared })
+            }
+            Origin::Unnested(of) => {
+                // Nothing that can fail moves here, because then it would also be calculated for rows that aren't needed.
+                let [side] = &self.with_sides_in_place(&[of.below()], false, true)?[..] else { unreachable!("it stays a single one") };
+                let (columns, lists) = side.columns.split_at(of.side.columns.len());
+                let unnested = Unnested { side: Side { columns: columns.to_vec(), ..side.clone() }, lists: lists.to_vec(), ..(**of).clone() };
+                Some(Origin::Unnested(unnested.into()))
             }
             Origin::Query(query) if !can_fail && self.is_union(*query) => {
                 let sides = self.with_sides_in_place(&[Side::whole(origin.clone(), facts.clone())], can_fail, false)?;
@@ -88,7 +95,8 @@ impl Planner<'_> {
     pub(super) fn as_side(&self, number: usize) -> Option<Side> {
         let query = &self.program.queries[number];
         let Plan::Scan { origin, facts } = query.plan.source() else { return None };
-        if query.first_of_each.is_some() || query.is_repeated || !query.plan.is_about_table() || self.is_fixed(number) {
+        // Values of lists would need another batch for each one that they get, which only the outermost ones do.
+        if matches!(origin, Origin::Unnested(_)) || query.first_of_each.is_some() || query.is_repeated || !query.plan.is_about_table() || self.is_fixed(number) {
             return None;
         }
         Some(Side { origin: origin.clone(), facts: facts.clone(), filter: query.plan.table_filter().cloned(), columns: query.all_columns() })

@@ -4,7 +4,7 @@ use crate::{Result, kernels::compile, limit::QueryMemory, text::Texts};
 use backend::Kernel;
 use compiler::{
     ConstantText, GroupState, Layout, TEXT_SLACK, Text,
-    pieces::{COPIES_AHEAD, Copy, CopyFn, Far, FinishTexts, FinishTextsFn, Merged, Part, Piece, copy_pieces, least_room},
+    pieces::{self, COPIES_AHEAD, Copy, CopyFn, Far, FinishTexts, FinishTextsFn, Merged, Part, Piece, copy_pieces, least_room},
 };
 use std::{arch::asm, ops::Range, ptr::{null, null_mut}};
 
@@ -58,21 +58,26 @@ impl<'a> PieceRoom<'a> {
     /// # Safety
     /// There has to be such a group, and its pieces.
     pub unsafe fn copy_again(&mut self, fields: *mut u8, separator: &ConstantText) -> Result<()> {
-        let part = fields.cast::<Part>();
+        let pieces::Texts { part, only } = unsafe { &mut *fields.cast() };
+        if *only != 0 {
+            return Ok(());
+        }
         let mut before = null();
-        for piece in unsafe { compiler::pieces::pieces_of(*part) } {
-            let [bytes, rest] = unsafe { Piece::bytes(piece, separator.bytes()) };
-            let len = bytes.len() + rest.len();
+        for piece in unsafe { pieces::pieces_of(*part) } {
+            let parts = unsafe { Piece::bytes(piece, separator.bytes()) };
+            let len = parts.iter().map(|part| part.len()).sum::<usize>();
             let new = self.texts.allocate((size_of::<Piece>() + len).next_multiple_of(8))?.cast::<Piece>();
             unsafe {
                 new.write(Piece { before, place: (*piece).place, len: len as u32, room: len.max(1) as u32 });
-                let to = new.add(1).cast::<u8>();
-                to.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
-                to.add(bytes.len()).copy_from_nonoverlapping(rest.as_ptr(), rest.len());
+                let mut to = new.add(1).cast::<u8>();
+                for part in parts {
+                    to.copy_from_nonoverlapping(part.as_ptr(), part.len());
+                    to = to.add(part.len());
+                }
             }
             before = new;
         }
-        unsafe { *part = Part { merged: null(), piece: before } };
+        *part = Part { merged: null(), piece: before };
         Ok(())
     }
 
@@ -167,9 +172,8 @@ impl<'a> Finisher<'a> {
         for Pieces { found, .. } in &mut groups[..slots.len()] {
             // The last one was found first, unless several threads had some.
             found.reverse();
-            if !found.is_sorted_by_key(|(place, _)| *place) {
-                found.sort_unstable_by_key(|(place, _)| *place);
-            }
+            // Those of each thread are in order, and this makes use of that.
+            found.sort_by_key(|(place, _)| *place);
             let bytes = found.iter().map(|(_, piece)| unsafe { Piece::bytes(*piece, self.separator) });
             let len = bytes.clone().flatten().map(<[u8]>::len).sum::<usize>();
             u32::try_from(len).map_err(|_| crate::Error::TextTooLong)?;

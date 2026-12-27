@@ -5,6 +5,7 @@ mod expression;
 mod grouping;
 mod json;
 mod level;
+mod lists;
 mod outside;
 mod recursion;
 mod sets;
@@ -12,6 +13,7 @@ mod statement;
 mod subqueries;
 mod tables;
 mod types;
+mod unnest;
 mod values;
 mod walk;
 mod windows;
@@ -129,7 +131,7 @@ impl<'a> Clauses<'a> {
     /// Whether it can be merged into the query around it, because it only chooses, calculates and filters rows. Everything else needs
     /// a query of its own.
     fn is_only_about_rows(&self) -> bool {
-        !self.is_grouped() && !self.has_windows() && self.select.distinct.is_none() && self.order_by.is_none() && self.limit.is_none() && self.offset.is_none()
+        !self.is_grouped() && !self.has_windows() && !self.has_unnests() && self.select.distinct.is_none() && self.order_by.is_none() && self.limit.is_none() && self.offset.is_none()
     }
 
     /// Whether there's a subquery in `SELECT` or `WHERE`. To join it, the rows here may have to be stored. That isn't possible anymore if
@@ -265,6 +267,7 @@ impl<'a> Clauses<'a> {
         } else {
             start(Part::Results);
             self.add_windows(&mut table, &level, &own)?;
+            self.add_unnests(&mut table, &level)?;
             let (outputs, sort) = self.outputs(&mut table)?;
             self.qualify(&mut table, &level, &outputs)?;
             (level.plan(context), outputs, sort, own)
@@ -313,6 +316,7 @@ impl<'a> Clauses<'a> {
             keep(level, &others, &mut AliasScope { input: groups, outputs: &outputs, alias_first: false })?;
         }
         self.add_windows(groups, level, own)?;
+        self.add_unnests(groups, level)?;
         let (outputs, sort) = self.outputs(groups)?;
         self.qualify(groups, level, &outputs)?;
         Ok((outputs, sort))
@@ -489,7 +493,7 @@ fn sort_key(expr: Expr, options: &ast::OrderByOptions) -> Result<SortKey> {
         Some(ast::OrderBySort::Desc) => true,
         Some(ast::OrderBySort::Using(_)) => return unsupported(format!("`ORDER BY ...{options}`")),
     };
-    Ok(SortKey { expr, descending, nulls_first: options.nulls_first.unwrap_or(false) })
+    Ok(SortKey { expr: lists::in_order(expr), descending, nulls_first: options.nulls_first.unwrap_or(false) })
 }
 
 fn output(item: &SelectItem, scope: &mut dyn Scope) -> Result<Columns> {

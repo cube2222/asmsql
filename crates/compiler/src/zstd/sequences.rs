@@ -85,7 +85,7 @@ impl Entry {
     }
 }
 
-/// Decodes `count` sequences of each lane, but stops before one that takes more than [`MOST_BITS`]. Lanes that come before it are one
+/// Decodes `count` sequences of each lane, but stops before one that takes more than [`MOST_BITS`], or more than are left. Lanes that come before it are one
 /// ahead then. The last sequence of a block isn't followed by the bits for the next entries, so that's up to the caller.
 pub type SequencesFn = unsafe extern "C" fn(states: *const Entry, lanes: *mut Lane, count: usize) -> u64;
 
@@ -149,6 +149,7 @@ fn one(f: &mut Builder, tables: Var<P>, lane: &Registers, ones: Val<X>, stuck: b
     let sum = f.add_x(sum, offset);
     let total = f.ubfx_x(sum, TOTAL);
     f.branch_x_imm(total, Cond::Above, MOST_BITS, stuck);
+    f.branch_x(total, Cond::Above, lane.left, stuck);
 
     // The byte with the next bit is the highest one. In it, `left % 8` bits are left.
     let byte = f.lsr_x(lane.left, 3);

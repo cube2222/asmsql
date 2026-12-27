@@ -1,30 +1,34 @@
 //! Reads a column with numbers in batches: decompresses its pages, and runs the generated kernels on them.
 
 use super::{
-    content::{Content, FIRST_STEP, MOST, PADDING},
+    content::{Content, FIRST_STEP, MOST, PADDING, PageBuffer},
     metadata::{Encoding, Page, PageKind, Physical, big_endian},
     pages::{Ahead, Pages},
     runs::{Levels, bits_at, find_present},
     strings::{StringBuffers, Strings},
     thrift::Reader,
 };
-use crate::{ColumnType, kernels::decode, sink::BATCH};
-use compiler::{ColumnBatch, DECODE_SLACK, Decoder, DeltaState, MAX_DECIMAL_BYTES, ROWS_PER_STEP, Text, TimeUnit};
-use std::{array::from_fn, ptr::null_mut, slice::from_raw_parts};
-
-const _: () = {
-    let step = ROWS_PER_STEP * 8;
-    assert!(step <= PADDING && DECODE_SLACK <= PADDING);
+use crate::{
+    ColumnType,
+    broken::require,
+    kernels::decode,
+    sink::BATCH,
+};
+use compiler::{ColumnBatch, Decoder, DeltaState, MAX_CODE_WIDTH, MAX_DECIMAL_BYTES, ROWS_PER_STEP, Text, TimeUnit};
+use std::{
+    array::from_fn,
+    ptr::{null, null_mut},
+    slice::from_raw_parts,
 };
 
 /// Buffers for reading one column, which are reused for all morsels.
 #[derive(Default)]
 pub struct Buffers {
     /// The dictionary as it's stored, and its values.
-    dictionary_page: Vec<u8>,
+    dictionary_page: PageBuffer,
     dictionary: Vec<u8>,
     levels: Vec<u8>,
-    page: Vec<u8>,
+    page: PageBuffer,
     ahead: Ahead,
     /// A page whose values have their bytes in different places, if it wasn't all in one piece.
     split: Vec<u8>,
@@ -51,7 +55,7 @@ pub struct ColumnReader<'a> {
     open: Option<OpenPage<'a>>,
     dictionary: Dictionary<'a>,
     levels: &'a mut Vec<u8>,
-    page: &'a mut Vec<u8>,
+    page: &'a mut PageBuffer,
     split: &'a mut Vec<u8>,
     stored: &'a mut Vec<u8>,
     values: &'a mut [u8],
@@ -69,10 +73,76 @@ fn aligned(buffer: &mut Vec<u8>, len: usize) -> &mut [u8] {
     &mut buffer[start..start + len]
 }
 
-/// It's only read if a page needs it.
-enum Dictionary<'a> {
-    Page(Page<'a>, &'a mut Vec<u8>, &'a mut Vec<u8>),
-    Values(&'a [u8]),
+/// The values that codes stand for. It's only read if a page needs it.
+struct Dictionary<'a> {
+    page: Option<Page<'a>>,
+    page_buffer: &'a mut PageBuffer,
+    buffer: &'a mut Vec<u8>,
+    /// Where the values are, and how many.
+    start: *const u8,
+    count: usize,
+    /// For how many codes there's something at their place, and for how many there's room. What comes after the values are zeros, or
+    /// something else from the file.
+    readable: usize,
+    room: usize,
+}
+
+/// Where to look up codes.
+#[derive(Clone, Copy)]
+enum Entries {
+    /// Every code with the width of the page has its place.
+    All(*const u8),
+    /// Codes have to be compared with their number first.
+    Some(*const u8, usize),
+}
+
+/// How many times more codes than values there can be before it's better to compare all of them with the number of values.
+const MANY_CODES: usize = 4;
+/// A dictionary can always be as large as this.
+const SMALL_DICTIONARY: usize = 4 << 10;
+
+impl Dictionary<'_> {
+    fn load(&mut self, ty: ColumnType, physical: Physical, stored: &mut Vec<u8>) {
+        let Some(page) = self.page.take() else { return };
+        let (width, encoded) = (ty.width(), Encoded::plain(ty, physical));
+        // There's room for as much again, because the codes can usually be up to the next power of two.
+        let content = unsafe { Content::with_room(&page, page.uncompressed_len, self.page_buffer) };
+        self.count = page.values;
+        require(self.count <= content.len() / encoded.least_size(ty), "a dictionary has fewer values than it says");
+        let mut values = Values::new(ty, encoded, content);
+        if let Some(start) = values.in_place(self.count) {
+            self.start = start;
+            (self.readable, self.room) = match page.codec {
+                // Behind it, there are other pages of the same column.
+                None => (self.count + page.after / width, 0),
+                Some(_) => (self.count, (self.page_buffer.end().addr() - start.addr()) / width),
+            };
+        } else {
+            self.buffer.clear();
+            self.buffer.resize((2 * self.count + 7) * width, 0);
+            values.read(self.count, self.buffer, stored);
+            (self.start, self.readable, self.room) = (self.buffer.as_ptr(), self.count, self.buffer.len() / width);
+        }
+    }
+
+    /// Makes sure that all codes with this width can be looked up, if that doesn't take much memory. So nobody has to compare them with the
+    /// number of values, which is usually more than half of that.
+    fn entries(&mut self, ty: ColumnType, code_width: usize) -> Entries {
+        let (codes, width) = (1 << code_width, ty.width());
+        if self.count == 0 || codes > (self.count * MANY_CODES).max(SMALL_DICTIONARY) {
+            return Entries::Some(self.start, self.count);
+        }
+        if codes > self.readable && codes > self.room {
+            let values = unsafe { from_raw_parts(self.start, self.count * width) }.to_vec();
+            *self.buffer = values;
+            self.buffer.resize(codes * width, 0);
+            (self.start, self.readable, self.room) = (self.buffer.as_ptr(), codes, codes);
+        } else if codes > self.readable {
+            unsafe { self.start.cast_mut().add(self.count * width).write_bytes(0, (codes - self.count) * width) };
+            self.readable = codes;
+        }
+        Entries::All(self.start)
+    }
 }
 
 /// A page that is being read.
@@ -92,7 +162,7 @@ impl<'a> ColumnReader<'a> {
         let picked = aligned(picked, (BATCH + 8) * 8 + PADDING);
 
         let mut pages = Pages::new(pages, ahead);
-        let dictionary = pages.dictionary().map_or(Dictionary::Values(&[]), |page| Dictionary::Page(page, dictionary_page, dictionary));
+        let dictionary = Dictionary { page: pages.dictionary(), page_buffer: dictionary_page, buffer: dictionary, start: null(), count: 0, readable: 0, room: 0 };
         ColumnReader {
             ty,
             physical,
@@ -115,30 +185,11 @@ impl<'a> ColumnReader<'a> {
         }
     }
 
-    fn dictionary(&mut self) -> &'a [u8] {
-        let entries = match std::mem::replace(&mut self.dictionary, Dictionary::Values(&[])) {
-            Dictionary::Values(entries) => entries,
-            Dictionary::Page(page, buffer, dictionary) => {
-                let len = page.values * self.ty.width();
-                let (_, content) = page.open(false, &mut vec![], buffer);
-                let mut values = Values::new(self.ty, Encoded::plain(self.ty, self.physical), content);
-                if let Some(start) = values.in_place(page.values) {
-                    unsafe { from_raw_parts(start, len) }
-                } else {
-                    dictionary.resize(len + 7 * self.ty.width(), 0);
-                    values.read(page.values, dictionary, self.stored);
-                    &dictionary[..len]
-                }
-            }
-        };
-        self.dictionary = Dictionary::Values(entries);
-        entries
-    }
-
     /// Opens the next page. Nothing of the one before can be used anymore, as its buffers are reused.
     fn next_page(&mut self) -> OpenPage<'a> {
         let page = self.pages.next(self.page);
         let (PageKind::V1(encoding) | PageKind::V2(encoding, _)) = page.kind else { unreachable!("only the first page can be a dictionary") };
+        require(encoding.is_for(self.physical), "a page has an encoding that isn't for its type");
         let open = if encoding == Encoding::DeltaBytes { Page::open_whole } else { Page::open };
         let (levels, mut content) = open(&page, self.optional, self.levels, self.page);
         let encoded = match encoding {
@@ -147,12 +198,19 @@ impl<'a> ColumnReader<'a> {
             // Pages with only nulls can be empty.
             _ if content.peek(1).is_empty() => Encoded::Plain,
             Encoding::Dictionary => {
-                let width = content.read(|r| r.byte()) as usize;
-                Encoded::Dictionary(Codes::new(width, Some(self.dictionary())))
+                let width = code_width(&mut content);
+                self.dictionary.load(self.ty, self.physical, self.stored);
+                match self.dictionary.entries(self.ty, width) {
+                    Entries::All(values) => Encoded::Dictionary(Codes::new(width, Some(values))),
+                    Entries::Some(values, count) => {
+                        let codes = Values::new(ColumnType::Int32, Encoded::Dictionary(Codes::new(width, None)), std::mem::replace(&mut content, Content::uncompressed(&[])));
+                        Encoded::Checked { codes: Box::new(codes), buffer: vec![], values, count }
+                    }
+                }
             }
             Encoding::Runs => {
                 // They come after their size, which nobody needs.
-                content.copy_to(&mut [0; 4]);
+                content.skip_far(4);
                 Encoded::Dictionary(Codes::new(1, None))
             }
             Encoding::Delta => Encoded::Delta(content.read(Delta::new)),
@@ -167,7 +225,7 @@ impl<'a> ColumnReader<'a> {
                 }
             }
             Encoding::DeltaLength | Encoding::DeltaBytes => {
-                content = make_plain(content, encoding, self.physical, self.split);
+                content = make_plain(content, encoding, page.values, self.physical, self.split);
                 Encoded::plain(self.ty, self.physical)
             }
         };
@@ -254,7 +312,7 @@ impl<'a> ColumnReader<'a> {
             self.open = Some(self.next_page());
         }
         let is_faster = match self.open.as_ref().unwrap().values.encoded {
-            Encoded::Dictionary(_) => true,
+            Encoded::Dictionary(_) | Encoded::Checked { .. } => true,
             Encoded::Plain => wanted.len() * FEW_PLAIN <= rows,
             // All of them have to be decoded anyway.
             Encoded::Converted(_) | Encoded::Delta(_) | Encoded::Split { .. } => false,
@@ -334,6 +392,13 @@ pub unsafe fn gather(ty: ColumnType, from: *const u8, positions: *const u32, cou
     }
 }
 
+/// The width of the codes of a page, which comes first.
+pub fn code_width(content: &mut Content) -> usize {
+    let width = content.read(|r| r.byte()) as usize;
+    require(width <= MAX_CODE_WIDTH, "codes have too many bits");
+    width
+}
+
 /// Puts the bytes of each value together, for decimals that are stored in some other way than in memory. That's rare, so
 /// there's no kernel for it. The bytes can be in the buffer, which has the result afterwards.
 fn join<'a>(bytes: &[u8], physical: Physical, buffer: &mut Vec<u8>) -> Content<'a> {
@@ -350,17 +415,26 @@ fn join<'a>(bytes: &[u8], physical: Physical, buffer: &mut Vec<u8>) -> Content<'
 }
 
 /// Turns a page of decimals with an encoding for strings into a plain one.
-fn make_plain<'a>(content: Content, encoding: Encoding, physical: Physical, plain: &mut Vec<u8>) -> Content<'a> {
+fn make_plain<'a>(content: Content, encoding: Encoding, most: usize, physical: Physical, plain: &mut Vec<u8>) -> Content<'a> {
+    /// Real decimals have up to 18 digits.
+    const LONGEST: usize = 1 << 10;
     let mut strings = Strings::new(encoding, content);
-    let mut values = vec![Text::default(); strings.count()];
-    let mut buffers = StringBuffers::default();
-    strings.read(&mut values, &mut buffers);
+    let mut left = strings.count();
+    require(left <= most, "a page has more values than rows");
+    let (mut values, mut buffers) = (vec![Text::default(); left.min(BATCH)], StringBuffers::default());
     plain.clear();
-    for value in &values {
-        if physical == Physical::Bytes {
-            plain.extend((value.len() as u32).to_le_bytes());
+    while left > 0 {
+        let values = &mut values[..left.min(BATCH)];
+        left -= values.len();
+        buffers.start_batch();
+        strings.read(values, &mut buffers);
+        for value in values {
+            require(value.len() <= LONGEST, "a decimal is too long");
+            if physical == Physical::Bytes {
+                plain.extend((value.len() as u32).to_le_bytes());
+            }
+            plain.extend_from_slice(unsafe { value.bytes() });
         }
-        plain.extend_from_slice(unsafe { value.bytes() });
     }
     let len = plain.len();
     plain.resize(len + PADDING, 0);
@@ -384,18 +458,20 @@ pub enum Encoded<'a> {
     Plain,
     /// Plain as well, but not stored in the way that the type needs.
     Converted(Physical),
-    Dictionary(Codes<'a>),
+    Dictionary(Codes),
+    /// The same if there may be codes without a value. They are unpacked first, and then compared with the number of values.
+    Checked { codes: Box<Values<'a>>, buffer: Vec<u8>, values: *const u8, count: usize },
     Delta(Delta),
     /// The first bytes of all values, then all second ones, and so on. `at` is the number of the next value.
     Split { bytes: &'a [u8], count: usize, at: usize },
 }
 
 /// Dictionary codes, which are a mix of runs and bit-packed groups.
-pub struct Codes<'a> {
+pub struct Codes {
     /// Can be larger than necessary.
     width: usize,
-    /// If there is none, the values are the codes themselves, with 32 bits.
-    dictionary: Option<&'a [u8]>,
+    /// Something for every code with this width. If there is none, the values are the codes themselves, with 32 bits.
+    dictionary: Option<*const u8>,
     run: Run,
 }
 
@@ -413,8 +489,8 @@ enum Run {
     Packed { count: usize },
 }
 
-impl<'a> Codes<'a> {
-    pub fn new(width: usize, dictionary: Option<&'a [u8]>) -> Self {
+impl Codes {
+    pub fn new(width: usize, dictionary: Option<*const u8>) -> Self {
         Codes { width, dictionary, run: Run::Packed { count: 0 } }
     }
 
@@ -423,11 +499,11 @@ impl<'a> Codes<'a> {
         Codes { width: 1, dictionary: None, run: Run::Packed { count: usize::MAX / 8 * 8 } }
     }
 
-    /// The value for a code, which has to be real.
+    /// The value for a code.
     fn entry<T: Copy>(&self, code: usize) -> T {
         // Not a choice between two addresses, because then the code would have to be in memory.
         match self.dictionary {
-            Some(dictionary) => unsafe { dictionary.as_ptr().cast::<T>().add(code).read_unaligned() },
+            Some(dictionary) => unsafe { dictionary.cast::<T>().add(code).read_unaligned() },
             None => unsafe { (&raw const code).cast::<T>().read_unaligned() },
         }
     }
@@ -484,9 +560,9 @@ impl<'a> Codes<'a> {
 
     /// Writes up to `count` values, as many as there are in this piece, and returns how many it was. `out`
     /// needs room for 7 more.
-    fn read<T: Copy + Default>(&mut self, ty: ColumnType, reader: &mut Reader, count: usize, out: *mut T) -> usize {
+    fn read<T: Copy>(&mut self, ty: ColumnType, reader: &mut Reader, count: usize, out: *mut T) -> usize {
         let kernel = decode(if self.dictionary.is_some() { Decoder::Dictionary { ty, width: self.width } } else { Decoder::Codes { width: self.width } });
-        let dictionary = self.dictionary.map_or(null_mut(), |dictionary| dictionary.as_ptr().cast_mut());
+        let dictionary = self.dictionary.map_or(null_mut(), |dictionary| dictionary.cast_mut());
         // Many columns have very short runs, so everything that changes stays in local variables.
         let mut codes = Reader { data: reader.data, pos: reader.pos };
         let last = codes.data.len().saturating_sub(MOST);
@@ -511,13 +587,13 @@ impl<'a> Codes<'a> {
                 }
                 Run::Packed { count: left } => {
                     let data = &codes.data[codes.pos..];
-                    // The group at the end of the data may have codes that aren't real, which can be larger than
-                    // the dictionary.
+                    // The group at the end of the data can be cut short.
                     let before_last = data.len().saturating_sub(1).checked_div(self.width).unwrap_or(usize::MAX);
                     let mut groups = (count - done).div_ceil(8).min(*left / 8).min(before_last);
                     if groups > 0 {
                         unsafe { kernel(data.as_ptr(), groups, dictionary, to.cast()) };
                     } else {
+                        require(!data.is_empty() || self.width == 0, "a page has fewer codes than values");
                         groups = 1;
                         unsafe { to.cast::<[T; 8]>().write_unaligned(self.last_group(data)) };
                     }
@@ -535,13 +611,9 @@ impl<'a> Codes<'a> {
         done
     }
 
-    /// The values for 8 codes. Those that aren't in the dictionary become 0.
-    fn last_group<T: Copy + Default>(&self, data: &[u8]) -> [T; 8] {
-        from_fn(|i| {
-            let code = (bits_at(data, i * self.width) & ((1 << self.width) - 1)) as usize;
-            let is_real = self.dictionary.is_none_or(|dictionary| (code + 1) * size_of::<T>() <= dictionary.len());
-            if is_real { self.entry(code) } else { T::default() }
-        })
+    /// The values for 8 codes, some of which can be missing.
+    fn last_group<T: Copy>(&self, data: &[u8]) -> [T; 8] {
+        from_fn(|i| self.entry((bits_at(data, i * self.width) & ((1 << self.width) - 1)) as usize))
     }
 }
 
@@ -554,22 +626,23 @@ impl Run {
             return Run::Packed { count: header >> 1 << 3 };
         }
         let value = reader.bytes(width.div_ceil(8)).iter().rev().fold(0, |v, b| v << 8 | *b as usize);
-        Run::Repeated { value, count: header >> 1 }
+        // The bytes can have more bits than a code.
+        Run::Repeated { value: value & ((1 << width) - 1), count: header >> 1 }
     }
 }
 
 impl<'a> Page<'a> {
     /// The definition levels, if the column is optional, and the content after them. The buffers must not be used for
     /// anything else while these are.
-    pub fn open(&self, optional: bool, levels: &mut Vec<u8>, buffer: &mut Vec<u8>) -> (Option<&'a [u8]>, Content<'a>) {
+    pub fn open(&self, optional: bool, levels: &mut Vec<u8>, buffer: &mut PageBuffer) -> (Option<&'a [u8]>, Content<'a>) {
         let first_step = if self.is_sampled { FIRST_STEP } else { usize::MAX };
-        let content = unsafe { Content::in_steps(self.codec, self.data, self.uncompressed_len, first_step, buffer) };
+        let content = unsafe { Content::in_steps(self, first_step, buffer) };
         self.split(optional, levels, content)
     }
 
     /// The same, but the content is in one piece.
-    pub fn open_whole(&self, optional: bool, levels: &mut Vec<u8>, buffer: &mut Vec<u8>) -> (Option<&'a [u8]>, Content<'a>) {
-        let content = unsafe { Content::whole(self.codec, self.data, self.uncompressed_len, buffer) };
+    pub fn open_whole(&self, optional: bool, levels: &mut Vec<u8>, buffer: &mut PageBuffer) -> (Option<&'a [u8]>, Content<'a>) {
+        let content = unsafe { Content::whole(self, buffer) };
         self.split(optional, levels, content)
     }
 
@@ -578,7 +651,9 @@ impl<'a> Page<'a> {
             PageKind::V1(_) if optional => {
                 let mut len = [0; 4];
                 content.copy_to(&mut len);
-                levels.resize(u32::from_le_bytes(len) as usize, 0);
+                let len = u32::from_le_bytes(len) as usize;
+                require(len <= content.len(), "the levels are longer than their page");
+                levels.resize(len, 0);
                 content.copy_to(levels);
                 (Some(unsafe { from_raw_parts(levels.as_ptr(), levels.len()) }), content)
             }
@@ -593,6 +668,17 @@ impl Encoded<'_> {
         match (ty, physical) {
             (ColumnType::Int32, Physical::Int32) | (ColumnType::Int64, Physical::Int64) => Encoded::Plain,
             _ => Encoded::Converted(physical),
+        }
+    }
+
+    /// How many bytes each value has at least, if they are plain.
+    fn least_size(&self, ty: ColumnType) -> usize {
+        match self {
+            Encoded::Converted(Physical::Int64) => 8,
+            Encoded::Converted(Physical::Int96) => 12,
+            Encoded::Converted(Physical::FixedBytes(size)) => *size,
+            Encoded::Converted(Physical::Bytes) => 4,
+            _ => ty.width(),
         }
     }
 }
@@ -623,6 +709,11 @@ impl<'a> Values<'a> {
         {
             return self.pick_codes(count, positions, out, values, stored);
         }
+        if let Encoded::Checked { codes, buffer, values: entries, count: known } = &mut self.encoded {
+            buffer.resize((BATCH + 2 * ROWS_PER_STEP) * 4, 0);
+            codes.pick(count, positions, buffer, values, stored);
+            return look_up(self.ty, buffer, positions.len(), *entries, *known, out);
+        }
         let from = self.in_place(count).unwrap_or_else(|| {
             self.read(count, values, stored);
             values.as_ptr()
@@ -646,7 +737,7 @@ impl<'a> Values<'a> {
                 codes[picked * 4..][..32].fill(0);
                 let out = &mut out[found * width..];
                 match encoded.dictionary {
-                    Some(dictionary) => unsafe { gather(self.ty, dictionary.as_ptr(), codes.as_ptr().cast(), picked, out.as_mut_ptr()) },
+                    Some(dictionary) => unsafe { gather(self.ty, dictionary, codes.as_ptr().cast(), picked, out.as_mut_ptr()) },
                     None => out[..picked * 4].copy_from_slice(&codes[..picked * 4]),
                 }
                 (done, found) = (done + moved, found + picked);
@@ -672,10 +763,8 @@ impl<'a> Values<'a> {
         count -= extra;
         let size = match self.encoded {
             Encoded::Split { ref mut at, .. } => return *at += count,
-            Encoded::Plain => width,
-            Encoded::Converted(Physical::Int64) => 8,
-            Encoded::Converted(Physical::Int96) => 12,
-            Encoded::Converted(Physical::FixedBytes(size)) => size,
+            Encoded::Checked { ref mut codes, .. } => return codes.skip(count, values, stored),
+            Encoded::Plain | Encoded::Converted(Physical::Int64 | Physical::Int96 | Physical::FixedBytes(_)) => self.encoded.least_size(self.ty),
             Encoded::Dictionary(_) => return self.pick_codes(count, &[], &mut [], values, stored),
             _ => return self.read(count, values, stored),
         };
@@ -704,10 +793,16 @@ impl<'a> Values<'a> {
                 }
                 Encoded::Converted(physical) => return convert(*physical, &mut self.content, self.ty, count, out, stored),
                 Encoded::Split { bytes, count: distance, at } => {
+                    require(count <= distance.saturating_sub(*at), "a page has fewer values than it says");
                     let (from, distance) = (bytes[*at..].as_ptr(), &raw mut *distance);
                     unsafe { decode(Decoder::Split { ty: self.ty })(from, count.div_ceil(8), distance.cast(), out.as_mut_ptr()) };
                     *at += count;
                     return;
+                }
+                Encoded::Checked { codes, buffer, values, count: known } => {
+                    buffer.resize((count + 2 * ROWS_PER_STEP) * 4, 0);
+                    codes.read(count, buffer, stored);
+                    return look_up(self.ty, buffer, count, *values, *known, out);
                 }
                 Encoded::Dictionary(codes) => {
                     let count = (end - at) / width;
@@ -725,6 +820,22 @@ impl<'a> Values<'a> {
         let extra = &out[end..at];
         self.extra[..extra.len()].copy_from_slice(extra);
         (self.extra_start, self.extra_end) = (0, extra.len());
+    }
+}
+
+/// Writes the values of some codes, of which there have to be enough. After the codes, there's room for 7 more, and `out` needs that as well.
+fn look_up(ty: ColumnType, codes: &mut [u8], count: usize, values: *const u8, known: usize, out: &mut [u8]) {
+    let codes = &mut codes.as_chunks_mut::<4>().0[..count + ROWS_PER_STEP];
+    codes[count..].fill([0; 4]);
+    check_codes(codes[..count].iter().map(|code| u32::from_le_bytes(*code)), known);
+    assert!(out.len() >= count.next_multiple_of(ROWS_PER_STEP) * ty.width());
+    unsafe { gather(ty, values, codes.as_ptr().cast(), count, out.as_mut_ptr()) };
+}
+
+/// All codes have to be smaller than the number of values that there are. It takes far less time to only compare the largest one.
+pub fn check_codes(codes: impl ExactSizeIterator<Item = u32>, known: usize) {
+    if codes.len() > 0 {
+        require((codes.fold(0, u32::max) as usize) < known, if known == 0 { "a page needs a dictionary, but there is none" } else { "a code isn't in the dictionary" });
     }
 }
 
@@ -748,6 +859,7 @@ fn convert(physical: Physical, content: &mut Content, ty: ColumnType, count: usi
         }
     };
     let len = count * size;
+    require(len <= content.len(), "a page has fewer values than it says");
     let mut start = content.peek(1).as_ptr();
     if content.peek(1).len() >= len && size <= MAX_DECIMAL_BYTES {
         content.skip(len);
@@ -791,21 +903,33 @@ pub struct Delta {
     started: usize,
     /// How many differences are left in the current miniblock.
     left: usize,
+    /// Whether the last value was read, which isn't followed by a difference.
+    is_done: bool,
 }
+
+/// Real files have at most a few dozen in each block.
+const MOST_MINIBLOCKS: usize = 1 << 12;
+
+const MOST_DELTA_BITS: u8 = 64;
 
 impl Delta {
     /// Only reads the header.
     pub fn new(reader: &mut Reader) -> Self {
         let [block_len, miniblocks, values] = [(); 3].map(|()| reader.varint() as usize);
+        require((1..=MOST_MINIBLOCKS).contains(&miniblocks) && block_len <= i32::MAX as usize && values <= i32::MAX as usize, "differences have an impossible size");
+        // They should have a multiple of 32 values, but every multiple of 8 works.
+        let miniblock_len = block_len / miniblocks;
+        require(miniblock_len > 0 && miniblock_len.is_multiple_of(ROWS_PER_STEP), "miniblocks have an impossible size");
         let state = DeltaState { next: reader.zigzag(), min_delta: 0 };
         Delta {
             count: values,
             state,
-            miniblock_len: block_len / miniblocks,
+            miniblock_len,
             differences: values.saturating_sub(1),
             widths: vec![0; miniblocks],
             started: miniblocks,
             left: 0,
+            is_done: values == 0,
         }
     }
 
@@ -820,7 +944,10 @@ impl Delta {
             blocks.resize(start + widths + self.widths.len(), 0);
             content.copy_to(&mut blocks[start..]);
             let miniblocks = left.div_ceil(self.miniblock_len).min(self.widths.len());
-            let len: usize = blocks[start + widths..][..miniblocks].iter().map(|width| *width as usize * self.miniblock_len / 8).sum();
+            let widths = &blocks[start + widths..][..miniblocks];
+            require(widths.iter().all(|width| *width <= MOST_DELTA_BITS), "differences have too many bits");
+            let len: usize = widths.iter().map(|width| *width as usize * self.miniblock_len / 8).sum();
+            require(len <= content.len(), "a page has fewer values than it says");
             let end = blocks.len();
             blocks.resize(end + len, 0);
             content.copy_to(&mut blocks[end..]);
@@ -836,6 +963,7 @@ impl Delta {
     fn read(&mut self, content: &mut Content, ty: ColumnType, groups: usize, out: *mut u8) -> usize {
         if self.left == 0 {
             if self.differences == 0 {
+                require(!std::mem::replace(&mut self.is_done, true), "a page has fewer values than it says");
                 // Nothing comes after the last value, so it isn't followed by a difference.
                 unsafe { out.copy_from_nonoverlapping(self.state.next.to_le_bytes().as_ptr(), ty.width()) };
                 return 1;
@@ -845,6 +973,7 @@ impl Delta {
                 content.copy_to(&mut self.widths);
                 self.started = 0;
             }
+            require(self.widths[self.started] <= MOST_DELTA_BITS, "differences have too many bits");
             self.started += 1;
             self.left = self.miniblock_len;
             self.differences = self.differences.saturating_sub(self.miniblock_len);
@@ -881,7 +1010,7 @@ mod tests {
         for batch in [1, 3, 8, 28] {
             let pages = pages.iter().map(|(kind, values, data)| {
                 let data = &data[..data.len() - PADDING];
-                Page { kind: *kind, values: *values, data, uncompressed_len: data.len(), codec: None, is_sampled: false }
+                Page { kind: *kind, values: *values, data, before: 0, after: 0, uncompressed_len: data.len(), codec: None, is_sampled: false }
             });
             let mut buffers = Buffers::default();
             let mut reader = ColumnReader::new(ColumnType::Int32, Physical::Int32, None, true, pages.collect(), &mut buffers);
@@ -912,7 +1041,7 @@ mod tests {
             let runs = [&((header.len() + bits.len()) as u32).to_le_bytes()[..], &header, &bits].concat();
             for (encoding, data) in [(Encoding::Plain, &bits), (Encoding::Runs, &runs)] {
                 let padded = [&data[..], &[0xff; PADDING]].concat();
-                let page = || Page { kind: PageKind::V1(encoding), values: values.len(), data: &padded[..data.len()], uncompressed_len: data.len(), codec: None, is_sampled: false };
+                let page = || Page { kind: PageKind::V1(encoding), values: values.len(), data: &padded[..data.len()], before: 0, after: 0, uncompressed_len: data.len(), codec: None, is_sampled: false };
                 let mut buffers = Buffers::default();
                 let mut reader = ColumnReader::new(ColumnType::Int32, Physical::Bit, None, false, vec![page(), page()], &mut buffers);
                 let mut read = vec![];

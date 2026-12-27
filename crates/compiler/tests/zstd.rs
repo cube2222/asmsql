@@ -127,6 +127,7 @@ fn copying() {
                 let mut state = CopyState {
                     sequence: sequences.as_ptr(),
                     literals: input.as_ptr(),
+                    output_start: first,
                     output: first.wrapping_add(start.len()),
                     output_end: first.wrapping_add(room),
                     recent: [1, 4, 8],
@@ -152,21 +153,37 @@ fn copying() {
     }
 }
 
-/// Corrupt data can have a distance of 0, which is the last one minus 1. The output doesn't matter then, but kernels have to stop, and stay
-/// within their memory.
+/// Broken data can have any distance, and also one of 0, which is the last one minus 1. Kernels have to notice that before they read anything from
+/// there.
 #[test]
 fn copying_from_nowhere() {
+    /// How much output there is already.
+    const BEFORE: usize = 40;
+    let sequence = |literals, len, offset| Sequence { literals, len, offset };
+    let far = |distance: usize| distance as u32 + 3;
+    let broken = [
+        // The last one minus 1, twice, which is 2 and then 1, and then 0.
+        vec![sequence(0, 5, far(3)), sequence(0, 5, 3), sequence(0, 5, 3), sequence(0, 5, 3)],
+        vec![sequence(0, 5, 3)],
+        // One byte too far, with few and many bytes, and the largest ones.
+        vec![sequence(0, 5, far(BEFORE + 1))],
+        vec![sequence(3, 5, far(BEFORE)), sequence(4, 5, far(BEFORE + 3 + 5 + 4 + 1))],
+        vec![sequence(0, 100, far(BEFORE + 1))],
+        vec![sequence(20, 100, far(BEFORE + 21))],
+        vec![sequence(0, 5, u32::MAX)],
+        vec![sequence(0, 100, 1 << 29)],
+    ];
     for copier in Copier::ALL {
         let function = copier.generate();
-        let sequences = [Sequence { literals: 0, len: 100, offset: 3 }, Sequence { literals: 0, len: 5, offset: 3 }];
-        let (literals, mut output) = ([0_u8; 32], [0_u8; 8 + 105 + COPY_SLACK]);
-        let start = output.as_mut_ptr().wrapping_add(8);
-        let mut state = CopyState { sequence: sequences.as_ptr(), literals: literals.as_ptr(), output: start, output_end: start.wrapping_add(105), recent: [1, 4, 8] };
-        let own = &raw const state as usize..(&raw const state).wrapping_add(1) as usize;
-        let memory = [range(&sequences), range(&literals), range(&output), own, statics()];
-        // The distance after 0 would be -1, so that's too far away.
-        assert_eq!(unsafe { function.interpret(&[&raw mut state as u64, 1], &memory) }, 0);
-        assert_eq!((state.output, state.recent[0]), (start.wrapping_add(100), 0), "{copier:?}");
+        for sequences in &broken {
+            let (literals, mut output) = ([0_u8; 64], [0_u8; BEFORE + 200 + COPY_SLACK]);
+            let output_start = output.as_mut_ptr();
+            let (output_now, output_end) = (output_start.wrapping_add(BEFORE), output_start.wrapping_add(BEFORE + 200));
+            let mut state = CopyState { sequence: sequences.as_ptr(), literals: literals.as_ptr(), output_start, output: output_now, output_end, recent: [1, 4, 8] };
+            let own = &raw const state as usize..(&raw const state).wrapping_add(1) as usize;
+            let memory = [range(sequences), range(&literals), range(&output), own, statics()];
+            assert_eq!(unsafe { function.interpret(&[&raw mut state as u64, sequences.len() as u64], &memory) }, 1, "{copier:?} with {sequences:?}");
+        }
     }
 }
 
@@ -208,6 +225,8 @@ fn decoding_sequences() {
                 let table: Vec<Entry> = entries.iter().map(|(entry, _)| *entry).collect();
 
                 let count = 1 + random.below(30);
+                // Broken data can have too few bits.
+                let is_broken = random.below(3) == 0;
                 let (mut state, mut streams, mut expected) = (vec![], vec![], vec![]);
                 for _ in 0..lanes {
                     let first: [usize; 3] = from_fn(|_| random.below(table.len()));
@@ -226,8 +245,13 @@ fn decoding_sequences() {
                         states = [literals_next, len_next, offset_next];
                         steps.push((Sequence { literals: literals_value, len: len_value, offset: offset_value }, states, total));
                     }
-                    let (bytes, place) = backwards(random, &numbers);
-                    let bits: usize = numbers.iter().map(|(_, bits)| bits).sum();
+                    let (bytes, mut place) = backwards(random, &numbers);
+                    let mut bits: usize = numbers.iter().map(|(_, bits)| bits).sum();
+                    if is_broken {
+                        let missing = random.below(bits / 8 + 1);
+                        place.start += missing;
+                        bits -= missing * 8;
+                    }
                     streams.push((bytes, place));
                     expected.push(steps);
                     state.push((first, bits));
@@ -246,13 +270,18 @@ fn decoding_sequences() {
                     Run::Machine(kernel) => _ = unsafe { kernel.function::<SequencesFn>()(table.as_ptr(), all.as_mut_ptr(), count) },
                     Run::Interpreter(function) => {
                         let mut memory = vec![range(&table), range(&all), range(&output)];
-                        memory.extend(streams.iter().map(|(bytes, _)| range(bytes)));
+                        // They need something before the start, but not more.
+                        memory.extend(streams.iter().map(|(bytes, place)| range(&bytes[place.start - 7..])));
                         unsafe { function.interpret(&[table.as_ptr() as u64, all.as_mut_ptr() as u64, count as u64], &memory) };
                     }
                 }
 
                 // The first one with too many bits, in the order in which they are decoded.
-                let stop = (0..count).flat_map(|step| (0..lanes).map(move |lane| (step, lane))).find(|(step, lane)| expected[*lane][*step].2 > 56);
+                let left = |step: usize, lane: usize| state[lane].1 as isize - expected[lane][..step].iter().map(|(_, _, total)| *total as isize).sum::<isize>();
+                let stop = (0..count).flat_map(|step| (0..lanes).map(move |lane| (step, lane))).find(|(step, lane)| {
+                    let total = expected[*lane][*step].2;
+                    total > 56 || total as isize > left(*step, *lane)
+                });
                 for (i, (lane, steps)) in all.iter().zip(&expected).enumerate() {
                     let done = stop.map_or(count, |(step, lane)| step + (i < lane) as usize);
                     let name = format!("lane {i} of {lanes}, seed {seed}");

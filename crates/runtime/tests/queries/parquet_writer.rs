@@ -5,6 +5,7 @@
 //! writers deviate from it and we have to read their files anyway, a comment says so.
 
 use crate::{
+    changes::{Changes, Number, in_snappy, in_zstd},
     common::{Random, TestColumn, limits},
     random_snappy, random_zstd,
 };
@@ -31,14 +32,22 @@ pub enum Contents {
 
 /// Writes some rows of a table.
 pub fn write(columns: &[TestColumn], rows: Range<usize>, contents: Contents, random: &mut Random) -> RandomFile {
+    write_changed(columns, rows, contents, random, &mut Changes::default())
+}
+
+/// The same, but some of the numbers in the file are replaced. Until the first of them, the random choices are the same.
+pub fn write_changed(columns: &[TestColumn], rows: Range<usize>, contents: Contents, random: &mut Random, changes: &mut Changes) -> RandomFile {
     let old_statistics = random.below(4) == 0;
-    let mut writer = Writer { random, is_mixed: contents != Contents::Same, exotic: contents == Contents::Exotic, old_statistics, bytes: b"PAR1".to_vec(), layout: format!("file with rows {rows:?}\n") };
+    let (is_mixed, exotic) = (contents != Contents::Same, contents == Contents::Exotic);
+    let mut writer = Writer { random, changes, is_mixed, exotic, old_statistics, bytes: b"PAR1".to_vec(), layout: format!("file with rows {rows:?}\n") };
     writer.file(columns, rows);
     RandomFile { bytes: writer.bytes, layout: writer.layout }
 }
 
 struct Writer<'a> {
     random: &'a mut Random,
+    /// Every number goes through these.
+    changes: &'a mut Changes,
     is_mixed: bool,
     exotic: bool,
     /// Whether the bounds in statistics are only in the fields that older writers used.
@@ -107,32 +116,32 @@ enum Physical<'a> {
 }
 
 // Numbers in `parquet.thrift`.
-const BOOLEAN: i64 = 0;
-const INT32: i64 = 1;
-const INT64: i64 = 2;
-const INT96: i64 = 3;
-const DOUBLE: i64 = 5;
-const BYTE_ARRAY: i64 = 6;
-const FIXED_LEN_BYTE_ARRAY: i64 = 7;
+pub const BOOLEAN: i64 = 0;
+pub const INT32: i64 = 1;
+pub const INT64: i64 = 2;
+pub const INT96: i64 = 3;
+pub const DOUBLE: i64 = 5;
+pub const BYTE_ARRAY: i64 = 6;
+pub const FIXED_LEN_BYTE_ARRAY: i64 = 7;
 
 const REQUIRED: i64 = 0;
 const OPTIONAL: i64 = 1;
 const REPEATED: i64 = 2;
 
-const PLAIN: i64 = 0;
+pub const PLAIN: i64 = 0;
 const PLAIN_DICTIONARY: i64 = 2;
-const RLE: i64 = 3;
+pub const RLE: i64 = 3;
 const BIT_PACKED: i64 = 4;
-const DELTA_BINARY_PACKED: i64 = 5;
-const DELTA_LENGTH_BYTE_ARRAY: i64 = 6;
-const DELTA_BYTE_ARRAY: i64 = 7;
-const RLE_DICTIONARY: i64 = 8;
-const BYTE_STREAM_SPLIT: i64 = 9;
+pub const DELTA_BINARY_PACKED: i64 = 5;
+pub const DELTA_LENGTH_BYTE_ARRAY: i64 = 6;
+pub const DELTA_BYTE_ARRAY: i64 = 7;
+pub const RLE_DICTIONARY: i64 = 8;
+pub const BYTE_STREAM_SPLIT: i64 = 9;
 
-const DATA_PAGE: i64 = 0;
+pub const DATA_PAGE: i64 = 0;
 const INDEX_PAGE: i64 = 1;
-const DICTIONARY_PAGE: i64 = 2;
-const DATA_PAGE_V2: i64 = 3;
+pub const DICTIONARY_PAGE: i64 = 2;
+pub const DATA_PAGE_V2: i64 = 3;
 
 impl fmt::Debug for Physical<'_> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -232,7 +241,8 @@ impl Writer<'_> {
         let fields = self.fields(columns, &rows);
         let groups = self.split(rows.clone(), 12).into_iter().map(|rows| self.row_group(&fields, rows)).collect();
 
-        let mut schema = vec![Struct::new().binary(4, b"schema").i32(5, fields.len() as i64)];
+        let children = self.changes.apply(Number::Children, fields.len() as i64);
+        let mut schema = vec![Struct::new().binary(4, b"schema").i32(5, children)];
         let mut leaf_count = 0;
         for field in fields {
             match field {
@@ -246,7 +256,8 @@ impl Writer<'_> {
                 }
             }
         }
-        let mut footer = Struct::new().i32(1, 1 + self.random.below(2) as i64).structs(2, schema).i64(3, rows.len() as i64).structs(4, groups);
+        let (schema, groups) = (self.structs(Number::SchemaLen, schema), self.structs(Number::RowGroups, groups));
+        let mut footer = Struct::new().i32(1, 1 + self.random.below(2) as i64).field(2, LIST, &schema).i64(3, rows.len() as i64).field(4, LIST, &groups);
         if self.chance(2) {
             footer = footer.structs(5, vec![Struct::new().binary(1, b"key").binary(2, b"value")]);
         }
@@ -257,8 +268,15 @@ impl Writer<'_> {
         footer = footer.structs(7, (0..leaf_count).map(|_| Struct::new().structure(1, Struct::new())).collect());
         let footer = self.extended(footer).end();
         self.bytes.extend(&footer);
-        self.bytes.extend((footer.len() as u32).to_le_bytes());
+        let len = self.changes.apply(Number::FooterLen, footer.len() as i64);
+        self.bytes.extend((len as u32).to_le_bytes());
         self.bytes.extend(b"PAR1");
+    }
+
+    /// A list of structs, without its type.
+    fn structs(&mut self, number: Number, items: Vec<Struct>) -> Vec<u8> {
+        let len = self.changes.apply(number, items.len() as i64);
+        list(len as usize, STRUCT, items.into_iter().map(Struct::end).collect())
     }
 
     /// All columns, and others in between.
@@ -309,11 +327,11 @@ impl Writer<'_> {
     }
 
     fn schema_element(&mut self, column: &TestColumn, optional: bool, physical: Physical) -> Struct {
-        let mut element = Struct::new().i32(1, physical.number());
+        let mut element = Struct::new().i32(1, self.changes.apply(Number::PhysicalType, physical.number()));
         if let Physical::FixedBytes(len) = physical {
-            element = element.i32(2, len as i64);
+            element = element.i32(2, self.changes.apply(Number::TypeLen, len as i64));
         }
-        element = element.i32(3, if optional { OPTIONAL } else { REQUIRED }).binary(4, column.name.as_bytes());
+        element = element.i32(3, self.changes.apply(Number::Repetition, if optional { OPTIONAL } else { REQUIRED })).binary(4, column.name.as_bytes());
         // The older number for what the values mean, and the newer struct, which is a field of another one.
         let meaning = match column.ty {
             Type::Date => Some((6, 6, Struct::new())),
@@ -333,7 +351,10 @@ impl Writer<'_> {
                 }
                 converted.map(|converted| (converted, 8, detail))
             }
-            Type::Decimal { digits, scale } => Some((5, 5, Struct::new().i32(1, scale as i64).i32(2, digits as i64))),
+            Type::Decimal { digits, scale } => {
+                let (scale, digits) = (self.changes.apply(Number::Scale, scale as i64), self.changes.apply(Number::Digits, digits as i64));
+                Some((5, 5, Struct::new().i32(1, scale).i32(2, digits)))
+            }
             // It can also be an enumeration. Some files don't say anything.
             Type::Text => self.random.pick(&[None, Some((0, 1)), Some((4, 4))]).map(|(older, newer)| (older, newer, Struct::new())),
             Type::Json => Some((19, 12, Struct::new())),
@@ -344,13 +365,13 @@ impl Writer<'_> {
             // The older one should always be there, and DuckDB ignores the other one without it.
             let (has_converted, has_logical) = (!self.exotic || self.chance(2), self.chance(2));
             if has_converted {
-                element = element.i32(6, converted);
+                element = element.i32(6, self.changes.apply(Number::Meaning, converted));
                 if let Type::Decimal { digits, scale } = column.ty {
                     // It's optional if it's 0, but not for DuckDB.
                     if scale > 0 || !self.exotic || self.chance(2) {
-                        element = element.i32(7, scale as i64);
+                        element = element.i32(7, self.changes.apply(Number::Scale, scale as i64));
                     }
-                    element = element.i32(8, digits as i64);
+                    element = element.i32(8, self.changes.apply(Number::Digits, digits as i64));
                 }
             }
             if has_logical || !has_converted {
@@ -432,7 +453,9 @@ impl Writer<'_> {
             }
         }
         let size = (self.bytes.len() - start) as i64;
-        let group = Struct::new().structs(1, chunks).i64(2, size).i64(3, rows.len() as i64);
+        let chunks = self.structs(Number::Chunks, chunks);
+        let rows = self.changes.apply(Number::RowGroupRows, rows.len() as i64);
+        let group = Struct::new().field(1, LIST, &chunks).i64(2, size).i64(3, rows);
         self.extended(group)
     }
 }
@@ -532,14 +555,15 @@ impl Writer<'_> {
         let encodings = [PLAIN, RLE, RLE_DICTIONARY, DELTA_BINARY_PACKED, DELTA_LENGTH_BYTE_ARRAY, DELTA_BYTE_ARRAY].map(zigzag).to_vec();
         let path = chunk.path.iter().map(|name| binary(name.as_bytes())).collect();
         let size = (self.bytes.len() - chunk.start) as i64;
-        let mut metadata = Struct::new().i32(1, chunk.ty).list(2, I32, encodings).list(3, BINARY, path).i32(4, chunk.codec);
-        metadata = metadata.i64(5, chunk.rows as i64).i64(6, size).i64(7, size);
+        let (ty, codec) = (self.changes.apply(Number::PhysicalType, chunk.ty), self.changes.apply(Number::CodecNumber, chunk.codec));
+        let mut metadata = Struct::new().i32(1, ty).list(2, I32, encodings).list(3, BINARY, path).i32(4, codec);
+        metadata = metadata.i64(5, chunk.rows as i64).i64(6, size).i64(7, self.changes.apply(Number::ChunkSize, size));
         if self.chance(4) {
             metadata = metadata.structs(8, (0..20).map(|_| Struct::new().binary(1, b"key")).collect());
         }
-        metadata = metadata.i64(9, chunk.first_page as i64);
+        metadata = metadata.i64(9, self.changes.apply(Number::FirstPage, chunk.first_page as i64));
         if let Some(offset) = chunk.dictionary {
-            metadata = metadata.i64(11, offset as i64);
+            metadata = metadata.i64(11, self.changes.apply(Number::DictionaryPage, offset as i64));
         }
         if let Some(statistics) = chunk.statistics {
             metadata = metadata.structure(12, statistics);
@@ -557,8 +581,12 @@ impl Writer<'_> {
         let (all, old) = (self.chance(2), self.old_statistics);
         let [has_nulls, has_max, has_min] = [(); 3].map(|()| all || self.chance(2));
         let [has_old, has_max, has_min] = [old || self.chance(2), has_max && !old, has_min && !old];
-        let nulls = values.iter().filter(|v| v.is_none()).count();
-        let bounds = physical.bounds(values);
+        let nulls = self.changes.apply(Number::Nulls, values.iter().filter(|v| v.is_none()).count() as i64);
+        let mut bound = |bound| {
+            let bound = self.changes.apply(Number::Bound, bound);
+            if let Physical::Text(texts) = physical { bound.rem_euclid(texts.len() as i64) } else { bound }
+        };
+        let bounds = physical.bounds(values).map(|(min, max)| (bound(min), bound(max)));
         let encode = |value: i64| physical.encode(value);
 
         let mut statistics = Struct::new();
@@ -572,7 +600,7 @@ impl Writer<'_> {
         }
         if has_nulls {
             write!(noted, " {nulls} nulls").unwrap();
-            statistics = statistics.i64(3, nulls as i64);
+            statistics = statistics.i64(3, nulls);
         }
         if let Some((min, max)) = bounds {
             let is_loose = self.chance(3);
@@ -639,9 +667,10 @@ impl Writer<'_> {
 impl Writer<'_> {
     fn dictionary_page(&mut self, dictionary: &Dictionary, chunk: &Chunk) {
         note!(self, "      dictionary with {} values", dictionary.entries.len());
-        let content = chunk.physical.plain(&dictionary.entries);
+        let content = self.plain(chunk.physical, &dictionary.entries);
         let data = self.compress(&content, chunk.codec);
-        let mut header = Struct::new().i32(1, dictionary.entries.len() as i64).i32(2, *self.random.pick(&[PLAIN, PLAIN_DICTIONARY]));
+        let count = self.changes.apply(Number::DictionaryValues, dictionary.entries.len() as i64);
+        let mut header = Struct::new().i32(1, count).i32(2, *self.random.pick(&[PLAIN, PLAIN_DICTIONARY]));
         if self.chance(2) {
             header = header.bool(3, dictionary.entries.is_sorted());
         }
@@ -675,7 +704,7 @@ impl Writer<'_> {
         let content = match (encoding, codes) {
             // Strictly, these encodings start with something even if there are no values, which DuckDB insists on.
             _ if present.is_empty() && self.exotic && self.chance(2) => vec![],
-            (PLAIN, _) => chunk.physical.plain(&present),
+            (PLAIN, _) => self.plain(chunk.physical, &present),
             (BYTE_STREAM_SPLIT, _) => {
                 let plain = chunk.physical.plain(&present);
                 let size = plain.len() / present.len().max(1);
@@ -684,7 +713,8 @@ impl Writer<'_> {
             (RLE_DICTIONARY, Some(codes)) => self.codes(&codes, chunk.dictionary.as_ref().unwrap().entries.len(), &mut detail),
             (RLE, _) => {
                 let runs = self.hybrid(&present.iter().map(|value| *value as u64).collect::<Vec<_>>(), 1);
-                [(runs.len() as u32).to_le_bytes().to_vec(), runs].concat()
+                let len = self.changes.apply(Number::RunsLen, runs.len() as i64);
+                [(len as u32).to_le_bytes().to_vec(), runs].concat()
             }
             (DELTA_BINARY_PACKED, _) => {
                 let stored: Vec<i64> = present.iter().map(|value| chunk.physical.stored(*value)).collect();
@@ -703,15 +733,20 @@ impl Writer<'_> {
         }
 
         let version = *self.random.pick(chunk.versions);
-        let rows = values.len() as i64;
+        let (rows, encoding) = (self.changes.apply(Number::Values, values.len() as i64), self.changes.apply(Number::Encoding, encoding));
         if version == DATA_PAGE {
             note!(self, "      v1 page with {rows} rows, {nulls} nulls, encoding {encoding}{detail}");
-            let len = (levels.len() as u32).to_le_bytes();
-            let content = if chunk.optional { [&len[..], &levels, &content].concat() } else { content };
+            let content = if chunk.optional {
+                let len = self.changes.apply(Number::LevelsLen, levels.len() as i64) as u32;
+                [&len.to_le_bytes()[..], &levels, &content].concat()
+            } else {
+                content
+            };
             let data = self.compress(&content, chunk.codec);
             // parquet-java writes the old encoding if there are no levels.
             let unused = *self.random.pick(&[RLE, BIT_PACKED]);
-            let mut header = Struct::new().i32(1, rows).i32(2, encoding).i32(3, if chunk.optional { RLE } else { unused }).i32(4, unused);
+            let level_encoding = self.changes.apply(Number::LevelEncoding, if chunk.optional { RLE } else { unused });
+            let mut header = Struct::new().i32(1, rows).i32(2, encoding).i32(3, level_encoding).i32(4, unused);
             if self.chance(4) {
                 header = header.structure(5, Struct::new().i64(3, nulls as i64));
             }
@@ -722,10 +757,11 @@ impl Writer<'_> {
             // parquet-java doesn't write anything in this case, although an empty page also takes some bytes with all codecs.
             let is_left_out = content.is_empty() && self.chance(2);
             let data = self.compress(&content, if compressed && !is_left_out { chunk.codec } else { Codec::None });
-            let mut header = Struct::new().i32(1, rows).i32(2, nulls as i64).i32(3, rows).i32(4, encoding).i32(5, levels.len() as i64).i32(6, 0);
+            let levels_len = self.changes.apply(Number::LevelsLen, levels.len() as i64);
+            let mut header = Struct::new().i32(1, rows).i32(2, nulls as i64).i32(3, rows).i32(4, encoding).i32(5, levels_len).i32(6, 0);
             // Pages are compressed unless they say otherwise. That means nothing in chunks without a codec.
             if compressed != (chunk.codec != Codec::None) || self.chance(2) {
-                header = header.bool(7, compressed);
+                header = header.bool(7, self.changes.apply(Number::IsCompressed, compressed as i64) != 0);
             }
             if self.chance(4) {
                 header = header.structure(8, Struct::new().i64(3, nulls as i64));
@@ -736,7 +772,9 @@ impl Writer<'_> {
 
     /// `field` is where the part of the header goes that only this type of page has.
     fn page(&mut self, ty: i64, field: i64, header: Struct, uncompressed_len: usize, data: &[u8]) {
-        let page = Struct::new().i32(1, ty).i32(2, uncompressed_len as i64).i32(3, data.len() as i64).structure(field, header);
+        let ty = self.changes.apply(Number::PageType, ty);
+        let (uncompressed_len, len) = (self.changes.apply(Number::UncompressedLen, uncompressed_len as i64), self.changes.apply(Number::CompressedLen, data.len() as i64));
+        let page = Struct::new().i32(1, ty).i32(2, uncompressed_len).i32(3, len).structure(field, header);
         let page = self.extended(page).end();
         self.bytes.extend(page);
         self.bytes.extend(data);
@@ -744,11 +782,31 @@ impl Writer<'_> {
 
     fn compress(&mut self, data: &[u8], codec: Codec) -> Vec<u8> {
         let below = &mut |n| self.random.below(n);
-        match codec {
-            Codec::None => data.to_vec(),
+        let mut data = match codec {
+            Codec::None => return data.to_vec(),
             Codec::Snappy => random_snappy::compress(data, below),
             Codec::Zstd => random_zstd::compress(data, below),
+        };
+        if self.changes.is_active {
+            let fields = if codec == Codec::Snappy { in_snappy(&data) } else { in_zstd(&data) };
+            self.changes.apply_to(fields, &mut data);
         }
+        data
+    }
+
+    /// Values of a page or a dictionary, one after the other.
+    fn plain(&mut self, physical: Physical, values: &[i64]) -> Vec<u8> {
+        let mut bytes = physical.plain(values);
+        if physical.number() == BYTE_ARRAY && self.changes.is_active {
+            let mut at = 0;
+            for value in values {
+                let len = physical.encode(*value).len();
+                let new = self.changes.apply(Number::TextLen, len as i64) as u32;
+                bytes[at..at + 4].copy_from_slice(&new.to_le_bytes());
+                at += 4 + len;
+            }
+        }
+        bytes
     }
 }
 
@@ -760,7 +818,7 @@ fn bits(number: u64) -> usize {
 }
 
 /// Packs numbers without gaps, starting at the lowest bit of the first byte.
-fn pack(values: &[u64], width: usize) -> Vec<u8> {
+pub fn pack(values: &[u64], width: usize) -> Vec<u8> {
     let mut bytes = vec![];
     let (mut buffer, mut used) = (0u128, 0);
     for value in values {
@@ -777,7 +835,11 @@ fn pack(values: &[u64], width: usize) -> Vec<u8> {
 }
 
 fn rle_run(value: u64, count: usize, width: usize) -> Vec<u8> {
-    [&varint((count as u64) << 1), &value.to_le_bytes()[..width.div_ceil(8)]].concat()
+    run((count as u64) << 1, value, width)
+}
+
+fn run(header: u64, value: u64, width: usize) -> Vec<u8> {
+    [&varint(header), &value.to_le_bytes()[..width.div_ceil(8)]].concat()
 }
 
 impl Writer<'_> {
@@ -791,7 +853,9 @@ impl Writer<'_> {
             _ => needed + self.random.below(33 - needed),
         };
         write!(detail, ", {width} bits").unwrap();
-        [vec![width as u8], self.hybrid(codes, width)].concat()
+        let most = if width == 0 { 0 } else { u64::MAX >> (64 - width) };
+        let codes: Vec<u64> = codes.iter().map(|code| self.changes.apply(Number::Code, *code as i64) as u64 & most).collect();
+        [vec![self.changes.apply(Number::Width, width as i64) as u8], self.hybrid(&codes, width)].concat()
     }
 
     /// A mix of runs and bit-packed groups.
@@ -803,7 +867,8 @@ impl Writer<'_> {
             if self.random.below(4) < repeated {
                 let same = values.iter().take_while(|v| **v == values[0]).count();
                 let count = same.min(wanted);
-                bytes.extend(rle_run(values[0], count, width));
+                let (header, value) = (self.changes.apply(Number::Run, (count as i64) << 1), self.changes.apply(Number::RunValue, values[0] as i64));
+                bytes.extend(run(header as u64, value as u64, width));
                 values = &values[count..];
             } else {
                 let groups = wanted.min(values.len()).div_ceil(8);
@@ -813,7 +878,7 @@ impl Writer<'_> {
                     // Some writers leave out what isn't needed of the last group, although they shouldn't.
                     packed.truncate((now.len() * width).div_ceil(8));
                 }
-                bytes.extend(varint((groups as u64) << 1 | 1));
+                bytes.extend(varint(self.changes.apply(Number::Run, (groups as i64) << 1 | 1) as u64));
                 bytes.extend(packed);
                 values = later;
             }
@@ -830,8 +895,9 @@ impl Writer<'_> {
         let widest = if wraps { 32 } else { 64 };
         write!(detail, ", blocks of {block} values in {miniblocks}{}", if wraps { ", wrapping" } else { "" }).unwrap();
 
-        let mut bytes = [block, miniblocks, values.len()].iter().flat_map(|n| varint(*n as u64)).collect::<Vec<_>>();
-        bytes.extend(zigzag(values.first().copied().unwrap_or(0)));
+        let header = [(Number::BlockLen, block), (Number::Miniblocks, miniblocks), (Number::DeltaCount, values.len())];
+        let mut bytes: Vec<u8> = header.iter().flat_map(|(number, value)| varint(self.changes.apply(*number, *value as i64) as u64)).collect();
+        bytes.extend(zigzag(self.changes.apply(Number::First, values.first().copied().unwrap_or(0))));
         let difference = |w: &[i64]| if wraps { (w[1] as i32).wrapping_sub(w[0] as i32) as i64 } else { w[1].wrapping_sub(w[0]) };
         let differences: Vec<i64> = values.windows(2).map(difference).collect();
         for differences in differences.chunks(block) {
@@ -841,11 +907,12 @@ impl Writer<'_> {
                 let miniblock: Vec<u64> = miniblock.iter().map(|d| d.wrapping_sub(min) as u64).collect();
                 let needed = bits(*miniblock.iter().max().unwrap());
                 let width = if self.chance(4) { needed + self.random.below(widest + 1 - needed) } else { needed };
-                widths.push(width as u8);
+                widths.push(self.changes.apply(Number::DeltaWidth, width as i64) as u8);
                 data.extend(pack(&self.padded(&miniblock, block / miniblocks, width), width));
             }
             // The widths of miniblocks that aren't there can be anything.
             widths.resize_with(miniblocks, || self.random.next() as u8);
+            let min = self.changes.apply(Number::LeastDelta, min);
             bytes.extend([zigzag(min), widths, data].concat());
         }
         bytes
@@ -853,7 +920,7 @@ impl Writer<'_> {
 
     /// All lengths, and then the bytes.
     fn delta_length(&mut self, values: &[&[u8]], detail: &mut String) -> Vec<u8> {
-        let lengths: Vec<i64> = values.iter().map(|value| value.len() as i64).collect();
+        let lengths: Vec<i64> = values.iter().map(|value| self.changes.apply(Number::TextLen, value.len() as i64)).collect();
         [self.delta(&lengths, true, detail), values.concat()].concat()
     }
 
@@ -868,7 +935,7 @@ impl Writer<'_> {
             common.iter_mut().for_each(|len| *len = self.random.below(*len + 1));
         }
         let rest: Vec<&[u8]> = values.iter().zip(&common).map(|(value, common)| &value[*common..]).collect();
-        let common: Vec<i64> = common.iter().map(|len| *len as i64).collect();
+        let common: Vec<i64> = common.iter().map(|len| self.changes.apply(Number::SharedLen, *len as i64)).collect();
         [self.delta(&common, true, detail), self.delta_length(&rest, detail)].concat()
     }
 
@@ -928,7 +995,7 @@ const BINARY: u8 = 8;
 const LIST: u8 = 9;
 const STRUCT: u8 = 12;
 
-fn varint(mut value: u64) -> Vec<u8> {
+pub fn varint(mut value: u64) -> Vec<u8> {
     let mut bytes = vec![];
     while value >= 0x80 {
         bytes.push(value as u8 | 0x80);
@@ -938,7 +1005,7 @@ fn varint(mut value: u64) -> Vec<u8> {
     bytes
 }
 
-fn zigzag(value: i64) -> Vec<u8> {
+pub fn zigzag(value: i64) -> Vec<u8> {
     varint((value << 1 ^ value >> 63) as u64)
 }
 
@@ -946,18 +1013,23 @@ fn binary(bytes: &[u8]) -> Vec<u8> {
     [varint(bytes.len() as u64), bytes.to_vec()].concat()
 }
 
+fn list(len: usize, kind: u8, items: Vec<Vec<u8>>) -> Vec<u8> {
+    let header = if len < 15 { vec![(len as u8) << 4 | kind] } else { [vec![0xf0 | kind], varint(len as u64)].concat() };
+    [header, items.concat()].concat()
+}
+
 /// A struct whose fields are added in the order of their numbers.
-struct Struct {
+pub struct Struct {
     bytes: Vec<u8>,
     last: i64,
 }
 
 impl Struct {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Struct { bytes: vec![], last: 0 }
     }
 
-    fn field(mut self, id: i64, kind: u8, value: &[u8]) -> Self {
+    pub fn field(mut self, id: i64, kind: u8, value: &[u8]) -> Self {
         let step = id - self.last;
         if step < 16 {
             self.bytes.push((step as u8) << 4 | kind);
@@ -970,42 +1042,40 @@ impl Struct {
         self
     }
 
-    fn i32(self, id: i64, value: i64) -> Self {
+    pub fn i32(self, id: i64, value: i64) -> Self {
         self.field(id, I32, &zigzag(value))
     }
 
-    fn i64(self, id: i64, value: i64) -> Self {
+    pub fn i64(self, id: i64, value: i64) -> Self {
         self.field(id, I64, &zigzag(value))
     }
 
-    fn byte(self, id: i64, value: u8) -> Self {
+    pub fn byte(self, id: i64, value: u8) -> Self {
         self.field(id, BYTE, &[value])
     }
 
     /// Its value is part of the type.
-    fn bool(self, id: i64, value: bool) -> Self {
+    pub fn bool(self, id: i64, value: bool) -> Self {
         self.field(id, if value { 1 } else { 2 }, &[])
     }
 
-    fn binary(self, id: i64, bytes: &[u8]) -> Self {
+    pub fn binary(self, id: i64, bytes: &[u8]) -> Self {
         self.field(id, BINARY, &binary(bytes))
     }
 
-    fn structure(self, id: i64, fields: Struct) -> Self {
+    pub fn structure(self, id: i64, fields: Struct) -> Self {
         self.field(id, STRUCT, &fields.end())
     }
 
-    fn structs(self, id: i64, items: Vec<Struct>) -> Self {
+    pub fn structs(self, id: i64, items: Vec<Struct>) -> Self {
         self.list(id, STRUCT, items.into_iter().map(Struct::end).collect())
     }
 
-    fn list(self, id: i64, kind: u8, items: Vec<Vec<u8>>) -> Self {
-        let len = items.len();
-        let header = if len < 15 { vec![(len as u8) << 4 | kind] } else { [vec![0xf0 | kind], varint(len as u64)].concat() };
-        self.field(id, LIST, &[header, items.concat()].concat())
+    pub fn list(self, id: i64, kind: u8, items: Vec<Vec<u8>>) -> Self {
+        self.field(id, LIST, &list(items.len(), kind, items))
     }
 
-    fn end(mut self) -> Vec<u8> {
+    pub fn end(mut self) -> Vec<u8> {
         self.bytes.push(0);
         self.bytes
     }

@@ -10,6 +10,12 @@ edition = "2024"
 [profile.release]
 debug = 1
 
+# Files say how large everything in them is, and that can be wrong. All of it is checked (`crates/runtime/src/broken.rs`), but if something was
+# forgotten, a panic is better than a buffer that's too small because its size has wrapped around. Hot loops are in generated code, which has
+# checks of its own.
+[profile.release.package.runtime]
+overflow-checks = true
+
 # Tests decompress a lot of data. Debug assertions stay on.
 [profile.dev]
 # Without the rest of the debug info, and with fewer parts for each crate, builds take about half of the CPU time. Many of them run at the

@@ -6,15 +6,20 @@
 cd "$(dirname "$0")/.."
 logs=$PWD/target/test-logs
 rm -rf "$logs"; mkdir -p "$logs"
-# Each line is the folder of a crate, the name of a test program, and its path.
-programs=$(cargo test --workspace --no-run --quiet --message-format=json-render-diagnostics | python3 -c '
+# Each line is the folder of a crate, the name of a test program, and its path. The arguments are for cargo.
+programs() {
+  cargo test --workspace --no-run --quiet --message-format=json-render-diagnostics "$@" | python3 -c '
 import json, os, sys
 for line in sys.stdin:
     message = json.loads(line)
     if message.get("executable") and message["profile"]["test"]:
         print(os.path.dirname(message["manifest_path"]), message["target"]["name"], message["executable"])
-')
-[ -n "$programs" ] || exit 1
+'
+}
+# Broken files are read without debug assertions and checks for overflow, because these would hide the worst mistakes.
+broken=$(programs --release --test broken)
+programs=$(programs | grep -v " broken ")
+[ -n "$programs" ] && [ -n "$broken" ] || exit 1
 run() {
   while read -r folder name program; do
     (cd "$folder" && "$program") >> "$logs/$1.txt" 2>&1 || touch "$logs/failed"
@@ -22,7 +27,7 @@ run() {
 }
 grep " queries " <<< "$programs" | run queries &
 grep "/runtime runtime " <<< "$programs" | run lib &
-grep -v " queries \|/runtime runtime " <<< "$programs" | run small &
+(grep -v " queries \|/runtime runtime " <<< "$programs"; echo "$broken") | run small &
 wait
 grep -h "^test result: " "$logs"/*.txt | grep -v " 0 passed"
 [ ! -e "$logs/failed" ] && exit

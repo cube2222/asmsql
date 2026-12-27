@@ -25,18 +25,22 @@ pub enum TextDecoder {
 pub struct TextInput {
     /// The next string, or its length if that comes first, or its address. Kernels move it past what they've read.
     pub next: *const u8,
+    /// Where the last string has to end at most. Only [`TextDecoder::Plain`] and [`TextDecoder::Lengths`] look at this.
+    pub end: *const u8,
     /// The lengths of the strings, without the bytes that are left out. [`TextDecoder::Plain`] doesn't need them, and the
     /// others here are only for [`TextDecoder::Shared`].
     pub lengths: *const u32,
     /// How many bytes are left out of each string.
     pub shared: *const u32,
-    /// The string before the first one.
+    /// The string before the first one, and its length.
     pub before: *const u8,
+    pub before_len: usize,
     /// Where to put the strings, one right after the other.
     pub buffer: *mut u8,
 }
 
-/// Takes the input, how many strings to read (at least one), and where to write them. Always returns 0.
+/// Takes the input, how many strings to read (at least one), and where to write them. Returns 0, or 1 if a string would end after the end of
+/// the input, or leaves out more bytes than the one before it has. Then nothing of what was written can be used.
 ///
 /// May read up to [`TEXT_DECODE_SLACK`] bytes after the end of any string, and write as many after the last one in the
 /// buffer.
@@ -55,16 +59,22 @@ impl TextDecoder {
             let pointer = f.ldr_p(input, field);
             f.variable(pointer)
         };
-        let next = pointer(offset_of!(TextInput, next));
+        let (next, end) = (pointer(offset_of!(TextInput, next)), pointer(offset_of!(TextInput, end)));
         let [lengths, shared, before, buffer] =
             [offset_of!(TextInput, lengths), offset_of!(TextInput, shared), offset_of!(TextInput, before), offset_of!(TextInput, buffer)].map(pointer);
 
-        // The first bytes of the string before. They stay in a register, because loading what was just written in several
+        // The first bytes of the string before, and its length. They stay in registers, because loading what was just written in several
         // parts takes long.
-        let starts_with = (self == TextDecoder::Shared).then(|| {
-            let bytes = f.ldr_q(before, 0);
-            f.variable::<B16>(bytes.cast())
+        let last = (self == TextDecoder::Shared).then(|| {
+            let (bytes, len) = (f.ldr_q(before, 0), f.ldr_x(input, offset_of!(TextInput, before_len)));
+            (f.variable::<B16>(bytes.cast()), f.variable(len))
         });
+        // Checking this for each string hardly takes any time, because the CPU is waiting for something else anyway.
+        let too_long = f.label();
+        let go_on = |f: &mut Builder, after: Val<P>| {
+            f.set(next, after);
+            f.branch_p(next, Cond::Above, end, too_long);
+        };
         let start = f.place_here();
         match self {
             TextDecoder::Plain => {
@@ -74,13 +84,13 @@ impl TextDecoder {
                 let (first, rest) = f.ldp_x(next, 0);
                 write(&mut f, len, first, rest, address, out);
                 let after = f.add_p(address, len);
-                f.set(next, after);
+                go_on(&mut f, after);
             }
             TextDecoder::Lengths => {
                 let len = load_next(&mut f, lengths);
                 write_from(&mut f, len, next.fixed(), out);
                 let after = f.add_p(next, len);
-                f.set(next, after);
+                go_on(&mut f, after);
             }
             TextDecoder::Addresses => {
                 let len = load_next(&mut f, lengths);
@@ -93,12 +103,13 @@ impl TextDecoder {
                     let len = load_next(&mut f, lengths);
                     f.variable(len)
                 });
-                let len = f.add_x(same, more);
-                let len = f.variable(len);
+                let (bytes, len) = last.unwrap();
+                f.branch_x(same, Cond::Above, len, too_long);
+                let both = f.add_x(same, more);
+                f.set(len, both);
                 let (table, most) = (f.constant::<P>(AFTER.as_ptr() as u64), f.constant::<X>(16));
                 let row = f.select_x(same, Cond::Above, most, most, same);
                 let (new, places) = (f.ldr_q(next, 0), f.ldr_q_at(table, row));
-                let bytes = starts_with.unwrap();
                 let joined = f.tbx_16b(bytes, new.cast(), places.cast());
                 f.set(bytes, joined);
                 let (low, high) = (f.fmov_x_d(joined.cast()), f.ext_16b(joined, joined, 4));
@@ -128,6 +139,9 @@ impl TextDecoder {
         f.str_p(next, input, offset_of!(TextInput, next));
         let ok = f.mov_x_imm(0);
         f.ret(ok);
+        f.place(too_long);
+        let failed = f.mov_x_imm(1);
+        f.ret(failed);
         f.finish()
     }
 }

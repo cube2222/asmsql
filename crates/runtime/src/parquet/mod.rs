@@ -13,6 +13,7 @@ use crate::{
     Bounds, Column, Error, Facts, Result, Schema, Type,
     batch::{Columns, TextKernels, stored_columns},
     bound::{Bound, Start, TextBound},
+    broken::{reading, require},
     extremes::Extremes,
     sample,
     schedule::{Fetch, Fetched, Stop},
@@ -26,6 +27,7 @@ use metadata::{Metadata, Physical, RowGroup, TAIL, footer_len};
 use std::{
     cmp::Reverse,
     collections::{BTreeSet, HashSet},
+    fmt,
     ops::Range,
     sync::{
         Arc,
@@ -100,7 +102,13 @@ impl ParquetFile {
             end = storage.read_end(footer_len + TAIL).await.map_err(error)?;
         }
         let End { size, bytes } = end;
-        let metadata = Metadata::parse(&bytes[bytes.len() - footer_len - TAIL..bytes.len() - TAIL]);
+        let metadata = reading(
+            || storage.name(),
+            || {
+                require(bytes.len() >= footer_len + TAIL, "the footer is longer than the file");
+                Ok(Metadata::parse(&bytes[bytes.len() - footer_len - TAIL..bytes.len() - TAIL], size))
+            },
+        )?;
         if keep && bytes.len() as u64 == size {
             storage = Arc::new(InMemory::new(storage.name(), bytes, PADDING));
         } else if keep {
@@ -346,7 +354,8 @@ impl ParquetTable {
         for ((number, outputs), (bytes, buffers)) in wanted.iter().zip(data.ranges.iter().zip(buffers)) {
             let column = &self.columns[*number];
             let in_file = &column.files[morsel.file];
-            let mut pages = row_group.pages(in_file.leaf, in_file.optional, bytes)?;
+            let place = Place { file, column };
+            let mut pages = reading(|| place.to_string(), || row_group.pages(in_file.leaf, in_file.optional, bytes))?;
             pages.iter_mut().for_each(|page| page.is_sampled = morsel.places.is_some());
             let kind = if column.ty.is_text() {
                 ReaderKind::Text(Box::new(TextReader::new(in_file.optional, pages, &mut buffers.text, columns, outputs)))
@@ -354,7 +363,7 @@ impl ParquetTable {
                 let InFile { physical, unit, optional, .. } = *in_file;
                 ReaderKind::Numbers(Box::new(ColumnReader::new(column.ty.stored(), physical, unit, optional, pages, &mut buffers.numbers)))
             };
-            readers.push(Reader { kind, next: 0 });
+            readers.push(Reader { kind, next: 0, place });
         }
         let find = |column: usize| wanted.iter().enumerate().find_map(|(i, (_, outputs))| Some((i, outputs.iter().position(|output| *output == column)?)));
         // Nothing asks for those that are calculated from others.
@@ -385,6 +394,20 @@ struct Reader<'a> {
     kind: ReaderKind<'a>,
     /// The first row that it hasn't looked at.
     next: usize,
+    place: Place<'a>,
+}
+
+/// Where a reader is, for error messages.
+#[derive(Clone, Copy)]
+struct Place<'a> {
+    file: &'a ParquetFile,
+    column: &'a TableColumn,
+}
+
+impl fmt::Display for Place<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{}, column `{}`", self.file.storage.name(), self.column.name)
+    }
 }
 
 enum ReaderKind<'a> {
@@ -409,9 +432,15 @@ impl RowGroupBatch<'_> {
     }
 
     /// `are_last` is whether nothing will need other rows of the batch, if there are some.
-    fn read(&mut self, column: usize, rows: Option<&[u32]>, are_last: bool) -> Option<ColumnBatch> {
+    fn read(&mut self, column: usize, rows: Option<&[u32]>, are_last: bool) -> Result<Option<ColumnBatch>> {
+        let place = self.readers[self.places[column].0].place;
+        reading(|| place.to_string(), || Ok(self.read_trusted(column, rows, are_last)))
+    }
+
+    /// Panics if the file is broken.
+    fn read_trusted(&mut self, column: usize, rows: Option<&[u32]>, are_last: bool) -> Option<ColumnBatch> {
         let (reader, output) = self.places[column];
-        let Reader { kind, next } = &mut self.readers[reader];
+        let Reader { kind, next, .. } = &mut self.readers[reader];
         let end = self.start + self.rows;
         match kind {
             ReaderKind::Numbers(reader) => {
@@ -440,10 +469,10 @@ impl RowGroupBatch<'_> {
 
 impl Columns for RowGroupBatch<'_> {
     fn all(&mut self, column: usize) -> Result<ColumnBatch> {
-        Ok(self.read(column, None, false).expect("all rows can always be read"))
+        Ok(self.read(column, None, false)?.expect("all rows can always be read"))
     }
 
     fn some(&mut self, column: usize, rows: &[u32], are_last: bool) -> Result<Option<ColumnBatch>> {
-        Ok(self.read(column, Some(rows), are_last))
+        self.read(column, Some(rows), are_last)
     }
 }

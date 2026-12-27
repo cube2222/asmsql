@@ -316,7 +316,11 @@ impl Fetch {
         let missing = missing.map(|(range, _)| (range.clone(), pool.take(len(range) + padding))).collect();
         let mut buffers = file.read(missing).await.map_err(|source| Error::Io { name: file.name(), source })?.into_iter();
         for (range, bytes) in ranges.iter().zip(&mut fetched).filter(|(_, bytes)| bytes.is_none()) {
-            *bytes = buffers.next().map(|buffer| Bytes::Buffer(buffer, len(range)));
+            *bytes = buffers.next().map(|mut buffer| {
+                // If a file is broken, some of the padding can end up in a result. That may not be what another file left there.
+                buffer[len(range)..].fill(0);
+                Bytes::Buffer(buffer, len(range))
+            });
         }
         let ranges = fetched.into_iter().map(|bytes| bytes.expect("all ranges were read")).collect();
         Ok(Fetched { ranges, pool, _reservation: reservation })

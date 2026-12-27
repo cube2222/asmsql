@@ -7,6 +7,7 @@ extern crate self as runtime;
 mod batch;
 mod best;
 mod bound;
+mod broken;
 mod extremes;
 mod first;
 mod group_table;

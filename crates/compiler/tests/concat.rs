@@ -31,17 +31,20 @@ struct Data {
     values: Vec<Option<i64>>,
     /// If it's text, the values are positions in here.
     texts: Vec<Vec<u8>>,
+    /// What's said about the values, if that's not true.
+    wrong_bounds: Option<Bounds>,
 }
 
 impl Data {
     fn numbers(name: &str, ty: Type, values: Vec<Option<i64>>) -> Data {
-        Data { name: name.into(), ty, values, texts: vec![] }
+        Data { name: name.into(), ty, values, texts: vec![], wrong_bounds: None }
     }
 
     fn column(&self) -> Column {
         let order = |value: &i64| if self.ty.is_float() { float_order(*value, self.ty.stored()) } else { *value };
         let present = || self.values.iter().flatten().map(order);
         let nullable = self.values.contains(&None);
+        if let Some(bounds) = self.wrong_bounds { return Column::new(self.ty, bounds) }
         if self.ty == Type::Text { return Column::any(self.ty, nullable) }
         Column::new(self.ty, Bounds { min: present().min().unwrap_or(0), max: present().max().unwrap_or(0), nullable })
     }
@@ -235,6 +238,27 @@ fn all_dates() {
     check("x::VARCHAR", &data, &|row| data[0].text(row), &mut Random(3));
 }
 
+/// The bounds of values come from files, which can be wrong. Then the text is too, but it must not need more memory than there is for it. `run` checks
+/// that.
+#[test]
+fn values_outside_of_their_bounds() {
+    let mut random = Random(5);
+    for ty in TYPES.into_iter().filter(|ty| *ty != Type::Boolean) {
+        for i in 0..200 {
+            let rows = random.pick(&[1, 64, 99]);
+            // Mostly the same one, because all rows together have to need too much.
+            let same = number(ty, &mut random);
+            let values: Vec<Option<i64>> = (0..rows).map(|_| Some(if random.below(4) == 0 { number(ty, &mut random) } else { same })).collect();
+            let (a, b) = (number(ty, &mut random), number(ty, &mut random));
+            let bounds = Bounds::new(a.min(b), if a == b { a.max(b).saturating_add(1) } else { a.max(b) });
+            let data = [Data { wrong_bounds: Some(bounds), ..Data::numbers("x", ty, values) }];
+            for expr in ["x::VARCHAR", "x || ' and ' || x"] {
+                run(expr, &data, Pool::ALL, i % 2 == 0);
+            }
+        }
+    }
+}
+
 #[test]
 fn several_parts() {
     let mut random = Random(4);
@@ -248,7 +272,7 @@ fn several_parts() {
             let texts: Vec<Vec<u8>> = (0..1 + random.below(50)).map(|_| text(&mut random)).collect();
             let nulls = random.pick(&[0, 0, 20]);
             let values = (0..rows).map(|_| (random.below(100) >= nulls).then_some(random.below(texts.len()) as i64)).collect();
-            data.push(Data { name: format!("s{i}"), ty: Type::Text, values, texts });
+            data.push(Data { name: format!("s{i}"), ty: Type::Text, values, texts, wrong_bounds: None });
         }
         // The columns or constants that it's made from.
         let parts: Vec<Result<usize, Vec<u8>>> = (0..2 + random.below(5)).map(|_| if random.below(3) == 0 { Err(text(&mut random)) } else { Ok(random.below(data.len())) }).collect();

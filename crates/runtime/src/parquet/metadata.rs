@@ -1,7 +1,11 @@
 //! Footers and page headers.
 
 use super::thrift::{Field, Reader};
-use crate::{ColumnType, Error, Result, Type};
+use crate::{
+    ColumnType, Error, Result, Type,
+    broken::{broken, require},
+    zstd::Around,
+};
 use compiler::{Column, Condition, KeyCondition, TextCondition, TimeUnit, float_order};
 use std::ops::Range;
 
@@ -86,7 +90,7 @@ impl Statistics {
                 1 | 2 => &mut older[field.id as usize - 1],
                 5 | 6 => &mut newer[field.id as usize - 5],
                 3 => {
-                    nulls = Some(r.zigzag() as usize);
+                    nulls = Some(r.large_size() as usize);
                     continue;
                 }
                 // A boolean is a part of the field itself.
@@ -146,8 +150,12 @@ pub fn footer_len(tail: &[u8]) -> Result<usize> {
     }
 }
 
+/// The most rows of a table. No number of rows or bytes gets anywhere near 64 bits then.
+const MOST_ROWS: usize = 1 << 48;
+
 impl Metadata {
-    pub fn parse(footer: &[u8]) -> Self {
+    /// `size` is the size of the file.
+    pub fn parse(footer: &[u8], size: u64) -> Self {
         let mut r = Reader::new(footer);
         let (mut elements, mut row_groups) = (vec![], vec![]);
         let mut field = Field::default();
@@ -160,11 +168,14 @@ impl Metadata {
         }
         // Some writers write row groups without rows, whose offsets don't mean anything.
         row_groups.retain(|group| group.rows > 0);
+        require(row_groups.iter().try_fold(0, |all: usize, group| all.checked_add(group.rows)).is_some_and(|all| all <= MOST_ROWS), "it has too many rows");
+        let ranges = row_groups.iter().flat_map(|group| &group.chunks).map(|chunk| &chunk.range);
+        ranges.for_each(|range| require(range.end <= size, "a column isn't inside of the file"));
 
         let mut columns = vec![];
         let (mut at, mut leaf) = (1, 0);
-        for _ in 0..elements[0].children {
-            let element = &elements[at];
+        for _ in 0..elements.first().map_or(0, |root| root.children) {
+            let element = element_at(&elements, at);
             columns.push(FileColumn {
                 name: element.name.clone(),
                 ty: element.column_type(),
@@ -174,10 +185,15 @@ impl Metadata {
                 leaf,
             });
             if let Some(unit) = element.unit() {
-                row_groups.iter_mut().for_each(|group: &mut RowGroup| group.chunks[leaf].statistics.in_microseconds(unit));
+                row_groups.iter_mut().for_each(|group: &mut RowGroup| group.chunk_mut(leaf).statistics.in_microseconds(unit));
+            }
+            if element.column_type().is_ok() {
+                let has_more_nulls = |group: &mut RowGroup| group.chunk_mut(leaf).statistics.nulls.is_some_and(|nulls| nulls > group.rows);
+                require(!row_groups.iter_mut().any(has_more_nulls), "a column has more nulls than rows");
             }
             leaf += skip_element(&elements, &mut at);
         }
+        require(row_groups.iter().all(|group| group.chunks.len() >= leaf), "a row group doesn't have all columns");
         Metadata { columns, row_groups, footer: footer.to_vec() }
     }
 
@@ -207,7 +223,7 @@ struct SchemaElement {
     /// Only for decimals, together with the older way to declare them.
     decimal: Decimal,
     repetition: Option<i64>,
-    children: i64,
+    children: usize,
 }
 
 /// What a stored number stands for.
@@ -329,7 +345,7 @@ impl SchemaElement {
                 2 => element.len = r.zigzag(),
                 3 => element.repetition = Some(r.zigzag()),
                 4 => element.name = r.string(),
-                5 => element.children = r.zigzag(),
+                5 => element.children = r.size(),
                 6 => element.converted = Some(r.zigzag()),
                 7 => element.decimal.scale = r.zigzag(),
                 8 => element.decimal.digits = r.zigzag(),
@@ -378,6 +394,8 @@ impl SchemaElement {
             (INT64, Meaning::Timestamp(_)) | (INT96, Meaning::Itself) => Ok(Type::Timestamp),
             (INT64, Meaning::Nanoseconds) => Ok(Type::TimestampNs),
             (_, Meaning::Decimal(Decimal { digits: 19.., .. })) => Err("a decimal with more than 18 digits"),
+            (_, Meaning::Decimal(Decimal { digits, scale })) if digits < 1 || !(0..=digits).contains(&scale) => Err("a decimal with an impossible number of digits"),
+            (FIXED_LEN_BYTE_ARRAY, Meaning::Decimal(_)) if !(1..=i32::MAX as i64).contains(&self.len) => Err("a decimal with an impossible size"),
             // The specification rules this out.
             (INT32, Meaning::Decimal(Decimal { digits: 10.., .. })) => Err("a decimal with more digits than 32 bits can have"),
             (INT32 | INT64 | BYTE_ARRAY | FIXED_LEN_BYTE_ARRAY, Meaning::Decimal(Decimal { digits, scale })) => {
@@ -412,9 +430,19 @@ const FIXED_LEN_BYTE_ARRAY: i64 = 7;
 
 /// Moves past an element with everything nested in it, and returns how many columns that was.
 fn skip_element(elements: &[SchemaElement], at: &mut usize) -> usize {
-    let children = elements[*at].children;
-    *at += 1;
-    if children == 0 { 1 } else { (0..children).map(|_| skip_element(elements, at)).sum() }
+    let (mut left, mut columns) = (1, 0);
+    while left > 0 {
+        let children = element_at(elements, *at).children;
+        *at += 1;
+        left += children;
+        left -= 1;
+        columns += (children == 0) as usize;
+    }
+    columns
+}
+
+fn element_at(elements: &[SchemaElement], at: usize) -> &SchemaElement {
+    elements.get(at).unwrap_or_else(|| broken("the schema has fewer columns than it says"))
 }
 
 impl Chunk {
@@ -438,15 +466,16 @@ impl Chunk {
             match field.id {
                 1 => ty = r.zigzag(),
                 4 => codec = r.zigzag(),
-                7 => len = r.zigzag() as u64,
-                9 => data = r.zigzag() as u64,
-                11 => dictionary = r.zigzag() as u64,
+                7 => len = r.large_size(),
+                9 => data = r.large_size(),
+                11 => dictionary = r.zigzag(),
                 12 => statistics = Statistics::parse(r, ty),
                 _ => r.skip(field.kind),
             }
         }
         // Some writers set the dictionary's offset to 0 if there is none.
-        let start = if dictionary > 0 { dictionary.min(data) } else { data };
+        let start = if dictionary > 0 { data.min(dictionary as u64) } else { data };
+        // Both have less than 64 bits, so this can't wrap around.
         Chunk { codec, range: start..start + len, statistics }
     }
 }
@@ -458,7 +487,7 @@ impl RowGroup {
         while r.next(&mut field) {
             match field.id {
                 1 => group.chunks = r.list(Chunk::parse),
-                3 => group.rows = r.zigzag() as usize,
+                3 => group.rows = r.large_size() as usize,
                 _ => r.skip(field.kind),
             }
         }
@@ -467,6 +496,10 @@ impl RowGroup {
 }
 
 impl RowGroup {
+    fn chunk_mut(&mut self, leaf: usize) -> &mut Chunk {
+        self.chunks.get_mut(leaf).unwrap_or_else(|| broken("a row group doesn't have all columns"))
+    }
+
     /// Whether the condition can be true for any row, where `leaf` is its column. It never is for nulls.
     ///
     /// Some writers don't mention NaN, which is larger than everything else. DuckDB and DataFusion then skip it as well.
@@ -529,10 +562,16 @@ impl RowGroup {
             codec => return Err(Error::File(format!("compression codec {codec} is not supported"))),
         };
         let mut reader = Reader::new(data);
-        let mut pages = vec![];
+        let mut pages: Vec<Page> = vec![];
+        let mut rows = 0;
         while !reader.is_empty() {
-            pages.extend(Page::parse(&mut reader, optional, codec)?);
+            let Some(page) = Page::parse(&mut reader, optional, codec)? else { continue };
+            let is_dictionary = matches!(page.kind, PageKind::Dictionary);
+            require(!is_dictionary || pages.is_empty(), "there's a dictionary after other pages");
+            rows += if is_dictionary { 0 } else { page.values };
+            pages.push(page);
         }
+        require(rows >= self.rows, "the pages have fewer rows than the row group");
         Ok(pages)
     }
 }
@@ -553,6 +592,20 @@ pub enum Encoding {
     Split,
 }
 
+impl Encoding {
+    /// Not all of them make sense for all values.
+    pub fn is_for(self, physical: Physical) -> bool {
+        match physical {
+            // Anything else could have other values than true and false.
+            Physical::Bit => matches!(self, Encoding::Plain | Encoding::Runs),
+            Physical::Int32 | Physical::Int64 => matches!(self, Encoding::Plain | Encoding::Dictionary | Encoding::Delta | Encoding::Split),
+            Physical::Int96 => matches!(self, Encoding::Plain | Encoding::Dictionary),
+            Physical::FixedBytes(_) => matches!(self, Encoding::Plain | Encoding::Dictionary | Encoding::DeltaBytes | Encoding::Split),
+            Physical::Bytes => matches!(self, Encoding::Plain | Encoding::Dictionary | Encoding::DeltaLength | Encoding::DeltaBytes),
+        }
+    }
+}
+
 /// How a page is compressed.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Codec {
@@ -566,6 +619,9 @@ pub struct Page<'a> {
     pub values: usize,
     /// What's left after `kind`.
     pub data: &'a [u8],
+    /// How many bytes of the column come before and after the data.
+    pub before: usize,
+    pub after: usize,
     pub codec: Option<Codec>,
     pub uncompressed_len: usize,
     /// Whether probably only the start of it is needed.
@@ -584,10 +640,10 @@ pub enum PageKind<'a> {
 /// The part of a page header that depends on the kind of page.
 #[derive(Default)]
 struct PageBody {
-    values: i64,
+    values: usize,
     encoding: i64,
     level_encoding: i64,
-    levels_len: i64,
+    levels_len: usize,
     is_compressed: bool,
 }
 
@@ -600,10 +656,10 @@ impl PageBody {
         let mut field = Field::default();
         while r.next(&mut field) {
             match (kind, field.id) {
-                (_, 1) => body.values = r.zigzag(),
+                (_, 1) => body.values = r.size(),
                 (V1, 2) | (V2, 4) => body.encoding = r.zigzag(),
                 (V1, 3) => body.level_encoding = r.zigzag(),
-                (V2, 5) => body.levels_len = r.zigzag(),
+                (V2, 5) => body.levels_len = r.size(),
                 (V2, 7) => body.is_compressed = field.kind.is_true(),
                 _ => r.skip(field.kind),
             }
@@ -621,27 +677,32 @@ impl<'a> Page<'a> {
         while reader.next(&mut field) {
             match field.id {
                 1 => kind = reader.zigzag(),
-                2 => uncompressed_len = reader.zigzag() as usize,
-                3 => len = reader.zigzag() as usize,
+                2 => uncompressed_len = reader.size(),
+                3 => len = reader.size(),
                 5 | 7 | 8 => body = PageBody::parse(reader, field.id),
                 _ => reader.skip(field.kind),
             }
         }
+        let before = reader.pos;
         let data = reader.bytes(len);
-        let values = body.values as usize;
+        let after = reader.data.len() - reader.pos;
+        let values = body.values;
         Ok(Some(match kind {
             // Required columns have no levels, but parquet-java still says that they have this encoding.
             0 if optional && body.level_encoding != 3 => {
                 return Err(Error::File("the old encoding of definition levels is not supported".into()));
             }
-            0 => Page { kind: PageKind::V1(encoding(body.encoding)?), values, data, codec, uncompressed_len, is_sampled: false },
-            2 => Page { kind: PageKind::Dictionary, values, data, codec, uncompressed_len, is_sampled: false },
+            0 => Page { kind: PageKind::V1(encoding(body.encoding)?), values, data, before, after, codec, uncompressed_len, is_sampled: false },
+            2 => Page { kind: PageKind::Dictionary, values, data, before, after, codec, uncompressed_len, is_sampled: false },
             3 => {
-                let (levels, data) = data.split_at(body.levels_len as usize);
+                require(body.levels_len <= len.min(uncompressed_len), "the levels are longer than their page");
+                let (levels, data) = data.split_at(body.levels_len);
                 Page {
                     kind: PageKind::V2(encoding(body.encoding)?, levels),
                     values,
                     data,
+                    before: before + levels.len(),
+                    after,
                     // parquet-java doesn't compress pages without values, but doesn't say so.
                     codec: codec.filter(|_| body.is_compressed && !data.is_empty()),
                     uncompressed_len: uncompressed_len - levels.len(),
@@ -650,6 +711,13 @@ impl<'a> Page<'a> {
             }
             _ => return Ok(None),
         }))
+    }
+}
+
+impl<'a> Page<'a> {
+    /// What the zstd decoder needs to know.
+    pub fn around(&self) -> Around<'a> {
+        Around { data: self.data, before: self.before, after: self.after }
     }
 }
 

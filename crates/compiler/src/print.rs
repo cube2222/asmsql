@@ -42,16 +42,20 @@ pub fn printed(number: i64, ty: Type) -> String {
     text
 }
 
-/// The most bytes that a value of this type can have as text. Not for text.
+/// The most bytes that generated code writes for a value of this type. Not for text.
+///
+/// The bounds of a value may come from a broken file, so it can be any number with 64 bits. Its digits can be wrong then, but there has to be room
+/// for all of them.
 pub fn longest(ty: Type) -> usize {
     match ty {
         Type::Boolean => 5,
-        Type::Int32 => 11,
+        // A sign and 16 digits, although real ones have at most 10.
+        Type::Int32 => 17,
         Type::Int64 => 20,
         // A sign, a digit before the point, and the point.
         Type::Decimal { scale, .. } => 20.max(scale as usize + 2) + 1,
-        // Up to 7 digits for the year, and `(BC)` after it.
-        Type::Date => 18,
+        // Up to 8 digits for the year, of which real ones have 7, and `(BC)` after it.
+        Type::Date => 19,
         Type::Timestamp => 34,
         Type::TimestampNs => 37,
         // Up to 17 digits, or an exponent.

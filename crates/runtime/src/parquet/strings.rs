@@ -2,10 +2,13 @@
 
 use super::{
     column::{Delta, Encoded, Values, gather},
-    content::Content,
+    content::{Content, PageBuffer},
     metadata::Encoding,
 };
-use crate::kernels::decode_text;
+use crate::{
+    broken::{broken, require},
+    kernels::decode_text,
+};
 use compiler::{ColumnType, ROWS_PER_STEP, TEXT_DECODE_SLACK, TEXT_SLACK, Text, TextDecoder, TextInput};
 use std::{
     ptr::{null, null_mut},
@@ -16,6 +19,9 @@ use std::{
 #[derive(Default)]
 pub struct StringBuffers {
     memory: BatchMemory,
+    /// Pages with strings of the batch, and buffers for others.
+    pages: Vec<PageBuffer>,
+    unused_pages: Vec<PageBuffer>,
     lengths: Vec<u32>,
     shared: Vec<u32>,
     addresses: Vec<*const u8>,
@@ -43,6 +49,7 @@ impl BatchMemory {
 
     /// Where the next string is. It's only copied if it isn't in one piece.
     fn next_string(&mut self, content: &mut Content, len: usize) -> *const u8 {
+        require(len <= content.len(), TOO_LONG);
         if len <= content.in_one_piece() {
             return content.take(len).as_ptr();
         }
@@ -56,22 +63,27 @@ impl StringBuffers {
     pub fn start_batch(&mut self) {
         let BatchMemory { used, unused } = &mut self.memory;
         unused.append(used);
+        self.unused_pages.append(&mut self.pages);
     }
 
-    /// Keeps what's in a buffer until the next batch. The buffer can then be used for something else.
-    pub fn keep(&mut self, buffer: &mut Vec<u8>) {
-        let BatchMemory { used, unused } = &mut self.memory;
-        used.push(std::mem::replace(buffer, unused.pop().unwrap_or_default()));
+    /// Keeps a page until the next batch. Its buffer can then be used for another one.
+    pub fn keep(&mut self, page: &mut PageBuffer) {
+        self.pages.push(std::mem::replace(page, self.unused_pages.pop().unwrap_or_default()));
     }
 }
+
+const TOO_LONG: &str = "a string is longer than what's there";
+
+/// All strings of a batch have to fit into this, if they are put together.
+const MOST_IN_BATCH: usize = 4 << 30;
 
 /// If at most one in this many strings is needed, only these are read, and the lengths of the others are added up.
 const FEW: usize = 16;
 
 /// The strings that haven't been read yet.
 pub enum Strings<'a> {
-    /// Each one comes after its length. This is where the next one starts.
-    Plain(*const u8),
+    /// Each one comes after its length. This is where the next one starts, and the end of the last one.
+    Plain(*const u8, *const u8),
     /// One comes right after the other.
     Lengths { bytes: Content<'a>, lengths: Box<Lengths> },
     /// The same, but if a string starts like the one before, some of these bytes are left out. How many that is comes first,
@@ -103,9 +115,10 @@ impl Lengths {
     }
 }
 
-/// A page has less than 2 GB.
+/// Together, they can be far longer than their page. But there are never enough of them for more than 64 bits, and with a check for that, the CPU
+/// couldn't add up several at once.
 fn sum(lengths: &[u32]) -> usize {
-    lengths.iter().sum::<u32>() as usize
+    lengths.iter().fold(0, |sum: usize, len| sum.wrapping_add(*len as usize))
 }
 
 /// How many of the strings are in the first `room` bytes.
@@ -127,19 +140,24 @@ fn count_within(lengths: &[u32], room: usize) -> usize {
 }
 
 fn run(decoder: TextDecoder, mut input: TextInput, to: &mut [Text]) -> *const u8 {
-    unsafe { decode_text(decoder)(&mut input, to.len(), to.as_mut_ptr()) };
+    let result = unsafe { decode_text(decoder)(&mut input, to.len(), to.as_mut_ptr()) };
+    require(result == 0, TOO_LONG);
     input.next
 }
 
-const NO_INPUT: TextInput = TextInput { next: null(), lengths: null(), shared: null(), before: null(), buffer: null_mut() };
+const NO_INPUT: TextInput = TextInput { next: null(), end: null(), lengths: null(), shared: null(), before: null(), before_len: 0, buffer: null_mut() };
 
 impl<'a> Strings<'a> {
     /// Unless only their lengths come first, they have to be in one piece.
     pub fn new(encoding: Encoding, mut bytes: Content<'a>) -> Self {
         match encoding {
-            Encoding::Plain => Strings::Plain(bytes.start()),
+            Encoding::Plain => {
+                assert!(bytes.is_last_piece());
+                let bytes = bytes.peek(1).as_ptr_range();
+                Strings::Plain(bytes.start, bytes.end)
+            }
             // Pages with only nulls can be empty.
-            _ if bytes.peek(1).is_empty() => Strings::Plain(null()),
+            _ if bytes.peek(1).is_empty() => Strings::Plain(null(), null()),
             Encoding::DeltaLength => {
                 let lengths = Box::new(Lengths::new(&mut bytes));
                 Strings::Lengths { bytes, lengths }
@@ -149,14 +167,14 @@ impl<'a> Strings<'a> {
                 let [shared, lengths] = [(); 2].map(|()| Box::new(Lengths::new(&mut bytes)));
                 Strings::Shared { shared, bytes, lengths, before: vec![0; TEXT_DECODE_SLACK] }
             }
-            _ => unreachable!("these are only for numbers"),
+            _ => broken("strings have an encoding for numbers"),
         }
     }
 
     /// How many there are in the page, unless they are plain.
     pub fn count(&self) -> usize {
         match self {
-            Strings::Plain(_) => 0,
+            Strings::Plain(..) => 0,
             Strings::Lengths { lengths, .. } | Strings::Shared { lengths, .. } => lengths.count,
         }
     }
@@ -167,7 +185,10 @@ impl<'a> Strings<'a> {
             return;
         }
         match self {
-            Strings::Plain(next) => *next = run(TextDecoder::Plain, TextInput { next: *next, ..NO_INPUT }, to),
+            Strings::Plain(next, end) => {
+                require(next < end, "a page has fewer strings than it says");
+                *next = run(TextDecoder::Plain, TextInput { next: *next, end: *end, ..NO_INPUT }, to);
+            }
             Strings::Lengths { bytes, lengths } => {
                 let mut lengths = lengths.read(to.len(), &mut buffers.lengths);
                 let mut to = to;
@@ -176,7 +197,9 @@ impl<'a> Strings<'a> {
                     let count = if bytes.is_last_piece() { to.len() } else { count_within(lengths, room) };
                     let (now, later) = to.split_at_mut(count.max(1));
                     let next = if count > 0 { bytes.start() } else { buffers.memory.next_string(bytes, lengths[0] as usize) };
-                    let end = run(TextDecoder::Lengths, TextInput { next, lengths: lengths.as_ptr(), ..NO_INPUT }, now);
+                    // A single string is copied if it isn't in one piece.
+                    let end = next.wrapping_add(if count > 0 { room } else { lengths[0] as usize });
+                    let end = run(TextDecoder::Lengths, TextInput { next, end, lengths: lengths.as_ptr(), ..NO_INPUT }, now);
                     if count > 0 {
                         bytes.skip(end.addr() - next.addr());
                     }
@@ -186,9 +209,12 @@ impl<'a> Strings<'a> {
             Strings::Shared { shared, bytes, lengths, before } => {
                 let (shared, lengths) = (shared.read(to.len(), &mut buffers.shared), lengths.read(to.len(), &mut buffers.lengths));
                 // The bytes that are left out can add up to more than there is in a page.
-                let left_out: usize = shared.iter().map(|len| *len as usize).sum();
-                let (next, buffer) = (bytes.start(), buffers.memory.take(left_out + sum(lengths)));
-                let input = TextInput { next, lengths: lengths.as_ptr(), shared: shared.as_ptr(), before: before.as_ptr(), buffer };
+                let (left_out, rest) = (sum(shared), sum(lengths));
+                require(rest <= bytes.in_one_piece(), TOO_LONG);
+                require(left_out <= MOST_IN_BATCH, "the strings of a page need too much memory");
+                let (next, buffer) = (bytes.start(), buffers.memory.take(left_out + rest));
+                let before_len = before.len() - TEXT_DECODE_SLACK;
+                let input = TextInput { next, lengths: lengths.as_ptr(), shared: shared.as_ptr(), before: before.as_ptr(), before_len, buffer, ..NO_INPUT };
                 let end = run(TextDecoder::Shared, input, to);
                 bytes.skip(end.addr() - next.addr());
                 // The memory may be gone when the next string needs this one.
@@ -246,7 +272,10 @@ impl<'a> Strings<'a> {
 mod tests {
     use super::*;
     use crate::{
-        parquet::{content::PADDING, metadata::Codec},
+        parquet::{
+            content::PADDING,
+            metadata::{Codec, Page, PageKind},
+        },
         snappy::tests::Random,
     };
 
@@ -289,8 +318,9 @@ mod tests {
             let mut page = snap::raw::Encoder::new().compress_vec(&data).unwrap();
             let len = page.len();
             page.resize(len + PADDING, 0xff);
-            let mut buffer = vec![];
-            let content = unsafe { Content::in_steps(Some(Codec::Snappy), &page[..len], data.len(), usize::MAX, &mut buffer) };
+            let mut buffer = PageBuffer::default();
+            let page = Page { kind: PageKind::V1(Encoding::DeltaLength), values: 0, data: &page[..len], before: 0, after: 0, codec: Some(Codec::Snappy), uncompressed_len: data.len(), is_sampled: false };
+            let content = unsafe { Content::in_steps(&page, usize::MAX, &mut buffer) };
             let (mut read, mut buffers) = (Strings::new(Encoding::DeltaLength, content), StringBuffers::default());
             assert_eq!(read.count(), strings.len());
 

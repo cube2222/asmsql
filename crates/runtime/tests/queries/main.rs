@@ -23,6 +23,7 @@ mod parquet;
 mod parquet_writer;
 mod random_columns;
 mod random_files;
+mod random_lists;
 mod random_snappy;
 mod random_zstd;
 mod real_files;

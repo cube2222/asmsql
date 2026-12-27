@@ -278,12 +278,12 @@ impl State {
             return State::Rows;
         }
         if !expr.is_strict() {
-            return State::Values(vec![without_constants(expr).clone()]);
+            return State::Values(vec![without_constants(expr).for_presence()]);
         }
         // Several expressions over the same columns can share it, and it can't fail.
         let mut nullable: Vec<Expr> = expr.columns().into_iter().filter(|column| facts.bounds(column).nullable).cloned().collect();
         nullable.sort_by_key(Expr::column_numbers);
-        State::Values(nullable)
+        State::Values(nullable.iter().map(Expr::for_presence).collect())
     }
 }
 

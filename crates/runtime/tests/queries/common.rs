@@ -204,7 +204,7 @@ fn random_float(kind: &str, row: usize, ty: Type, random: &mut Random) -> i64 {
 }
 
 /// A constant in SQL, from the number that is stored for it. Not for text.
-fn constant(number: i64, ty: Type) -> String {
+pub fn constant(number: i64, ty: Type) -> String {
     let value = Value::new(number, ty);
     match ty {
         Type::Date => format!("DATE '{value}'"),

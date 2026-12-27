@@ -5,7 +5,8 @@ mod kernels;
 use backend::{Kernel, Pool};
 use compiler::{
     Comparison, ConstantText, ListFunction, RowFunction, TextFunction, Type, float_order,
-    lists::{ConstantItem, Item, Joined, List, ListKind, ListRow, SplitItems, item, list_of, same_float, write_list},
+    Text,
+    lists::{ConstantItem, Item, count_of, Joined, List, ListKind, ListRow, RANGES_SLACK, RangesFn, RangesKind, RangesState, SameFn, SplitItems, item, list_of, ranges, ranges_size, same, same_float, write_list},
     unnest::{UNNEST_SLACK, UnnestFn, UnnestState, unnest},
 };
 use kernels::{Random, Row, Views, applied, check, check_rows, range, text};
@@ -339,6 +340,114 @@ fn values_as_rows() {
                     values.into_iter().map(move |value| (row as u32, value))
                 });
                 assert_eq!(found, expected.collect::<Vec<_>>(), "{of}, padded: {padded}, interpreted: {interpreted}");
+            }
+        }
+    }
+}
+
+#[test]
+fn numbers_that_are_the_same() {
+    let mut random = Random(9);
+    for of in types().into_iter().filter(|of| !of.is_text()) {
+        let code = same(of);
+        let kernel = Kernel::new(&code.allocate(Pool::ALL));
+        let width = of.stored().width();
+        for _ in 0..60 {
+            let count = 1 + random.below(40);
+            let number = |random: &mut Random| if let Value::Number(number) = value(of, random) { number } else { unreachable!("it's a number") };
+            let numbers: Vec<i64> = (0..count.next_multiple_of(8)).map(|_| number(&mut random)).collect();
+            let wanted = number(&mut random);
+            // Zeros can have a sign in a column.
+            let float = |number: i64| if width == 4 { f32::from_bits(number as u32) as f64 } else { f64::from_bits(number as u64) };
+            let bytes: Vec<u8> = numbers.iter().flat_map(|number| {
+                let sign = if of.is_float() && float(*number) == 0.0 { (random.below(2) as i64) << (width * 8 - 1) } else { 0 };
+                (number | sign).to_le_bytes()[..width].to_vec()
+            }).collect();
+            let is_same = |number: &i64| if of.is_float() { float(*number) == float(wanted) } else { *number == wanted };
+            let expected: Vec<bool> = numbers.iter().map(is_same).collect();
+            let mut bits = vec![0x55u8; numbers.len() / 8 + 1];
+            unsafe { kernel.function::<SameFn>()(bytes.as_ptr(), count, wanted as u64, bits.as_mut_ptr()) };
+            let found = |bits: &[u8]| (0..numbers.len()).map(|i| bits[i / 8] >> (i % 8) & 1 == 1).collect::<Vec<_>>();
+            assert_eq!((found(&bits), bits[numbers.len() / 8]), (expected.clone(), 0x55), "{of}");
+            unsafe { code.interpret(&[bytes.as_ptr() as u64, count as u64, wanted as u64, bits.as_mut_ptr() as u64], &[range(&bytes), range(&bits)]) };
+            assert_eq!(found(&bits), expected, "{of}, interpreted");
+        }
+    }
+}
+
+/// Lists whose values are in a column, one list after the other. Null and empty ones have a place there as well.
+#[test]
+fn values_of_a_column() {
+    let mut random = Random(8);
+    for round in 0..80 {
+        for of in types() {
+            // The levels: 0 for a list that's null, 1 for an empty one, 2 for a value that's null, and 3 for all others.
+            let (mut column, mut levels, mut all) = (vec![], vec![], vec![]);
+            let nulls = [0, 1, 5][random.below(3)];
+            for _ in 0..1 + random.below(12) {
+                let start = levels.len() as u32;
+                let items = values(of, [1, 4, 20, 150][random.below(4)], &mut random).into_iter().map(|value| if nulls == 0 { Some(value.unwrap_or_else(|| self::value(of, &mut random))) } else { value });
+                let items: Vec<Option<Value>> = items.collect();
+                let is_null = items.is_empty() && random.below(2) == 0;
+                levels.extend(items.iter().map(|value| 2 + value.is_some() as u8));
+                column.extend(items.iter().cloned());
+                if items.is_empty() {
+                    levels.push(!is_null as u8);
+                    column.push(None);
+                }
+                all.push(([start, levels.len() as u32], (!is_null).then_some(items)));
+            }
+            // Maybe only some of them are needed.
+            if random.below(3) == 0 {
+                all.retain(|_| random.below(2) == 0);
+            }
+            let can_have_nulls = nulls > 0 || random.below(3) == 0;
+            let texts: Vec<Vec<u8>> = column.iter().map(|value| if let Some(Value::Bytes(bytes)) = value { bytes.clone() } else { vec![] }).collect();
+            let views = Views::new(&texts, &mut random);
+            let mut numbers: Vec<u8> = column.iter().flat_map(|value| {
+                let number = if let Some(Value::Number(number)) = value { *number } else { 0 };
+                // Columns can have any zero and any NaN.
+                let float = if of == Type::Float32 { f32::from_bits(number as u32) as f64 } else { f64::from_bits(number as u64) };
+                let sign = if of.is_float() && (float == 0.0 || float.is_nan()) && value.is_some() { (random.below(2) as i64) << (of.stored().width() * 8 - 1) } else { 0 };
+                (number | sign).to_le_bytes()[..of.stored().width().min(8)].to_vec()
+            }).collect();
+            numbers.extend((0..RANGES_SLACK).map(|_| random.next() as u8));
+            let mut valid: Vec<u8> = column.chunks(8).map(|values| values.iter().rev().fold(0, |byte, value| byte << 1 | value.is_some() as u8)).collect();
+            valid.extend((0..8).map(|_| random.next() as u8));
+            let (from, to): (Vec<u32>, Vec<u32>) = all.iter().map(|([from, to], _)| (*from, *to)).unzip();
+            let expected: Vec<Vec<u8>> = all.iter().filter_map(|(_, items)| Some(list_of(of, &items.as_ref()?.iter().map(|value| value.as_ref().map(Value::item)).collect::<Vec<_>>()))).collect();
+
+            let kind = if random.below(8) == 0 { RangesKind::Counts } else { RangesKind::Lists { of, can_have_nulls } };
+            let code = ranges(kind);
+            let kernel = Kernel::new(&code.allocate(Pool::ALL));
+            for interpreted in [false, true].into_iter().take(1 + (round % 4 == 0) as usize) {
+                let count = |list: &([u32; 2], _)| (list.0[1] - list.0[0]) as usize;
+                let size = ranges_size(of, all.len(), all.iter().map(count).sum(), texts.iter().map(Vec::len).sum());
+                let (mut strings, mut lists, mut list_levels) = (vec![0xa5u8; size], vec![Text::default(); all.len() + 1], vec![0x55u8; all.len() + 1]);
+                let values = if of.is_text() { views.views.as_ptr().cast() } else { numbers.as_ptr() };
+                let mut state = [RangesState {
+                    values, valid: valid.as_ptr(), levels: levels.as_ptr(), from: from.as_ptr(), to: to.as_ptr(), count: all.len(), present: 1, filled: 2,
+                    lists: lists.as_mut_ptr(), list_levels: list_levels.as_mut_ptr(), strings: strings.as_mut_ptr(),
+                }];
+                let written = if interpreted {
+                    let (place, of_lists) = (state.as_ptr_range(), lists.as_ptr_range());
+                    let ranges = [place.start as usize..place.end as usize, of_lists.start as usize..of_lists.end as usize, bytes_of(&from), bytes_of(&to), compiler::unnest::memory()];
+                    let ranges = [views.ranges(), ranges.to_vec(), [&numbers, &valid, &levels, &strings, &list_levels].map(|bytes| range(bytes)).to_vec()].concat();
+                    unsafe { code.interpret(&[state.as_mut_ptr() as u64], &ranges) as usize }
+                } else {
+                    unsafe { kernel.function::<RangesFn>()(state.as_mut_ptr()) }
+                };
+                assert_eq!(written, expected.len(), "{of}");
+                for (list, expected) in lists.iter().zip(&expected) {
+                    if kind == RangesKind::Counts {
+                        assert_eq!(count_of(list) as usize, List::new(of, expected).len());
+                        continue;
+                    }
+                    assert_eq!(unsafe { list.bytes() }, expected, "{of}, interpreted: {interpreted}");
+                    assert!(list.has_address() || *list == Text::new(expected));
+                }
+                assert!(from.iter().zip(&list_levels).all(|(from, level)| levels[*from as usize] == *level));
+                assert_eq!(list_levels[all.len()], 0x55);
             }
         }
     }

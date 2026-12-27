@@ -1,7 +1,114 @@
 //! Columns with random values, for random files.
 
 use crate::common::{Random, TestColumn, limits};
+use compiler::lists::{Item, list_of};
 use runtime::Type;
+use std::ops::Range;
+
+/// A column with lists.
+#[derive(Clone)]
+pub struct ListColumn {
+    /// The values of all lists, one after the other. A list without values has one here as well, which is null.
+    pub values: TestColumn,
+    /// How many lists are around each value.
+    pub depth: usize,
+    /// For each value which list goes on, or 0 for a new row, as in the repetition levels of files. And how much there is around it: 0 if the outermost list is null,
+    /// 1 if it's empty, 2 if the one inside of it is null, and so on. The last two are for a value that's null, and one that isn't.
+    pub places: Vec<(u64, u64)>,
+    /// Where each row starts, and the end.
+    pub starts: Vec<usize>,
+}
+
+impl ListColumn {
+    pub fn ty(&self) -> Type {
+        (0..self.depth).fold(self.values.ty, |ty, _| Type::list(ty))
+    }
+
+    /// The values of some rows.
+    pub fn entries(&self, rows: &Range<usize>) -> Range<usize> {
+        self.starts[rows.start]..self.starts[rows.end]
+    }
+
+    /// The list of a row, as our engine stores it.
+    pub fn list(&self, row: usize) -> Option<Vec<u8>> {
+        self.list_at(0, self.entries(&(row..row + 1)))
+    }
+
+    /// `outside` is how many lists are around this one.
+    fn list_at(&self, outside: usize, entries: Range<usize>) -> Option<Vec<u8>> {
+        let of = (outside + 1..self.depth).fold(self.values.ty, |ty, _| Type::list(ty));
+        let (null, empty) = (2 * outside as u64, 2 * outside as u64 + 1);
+        match self.places[entries.start].1 {
+            place if place == null => return None,
+            place if place == empty => return Some(list_of(of, &[])),
+            _ => {}
+        }
+        let starts = |entry: &usize| *entry == entries.start || self.places[*entry].0 <= outside as u64 + 1;
+        let starts: Vec<usize> = entries.clone().filter(starts).chain([entries.end]).collect();
+        let lists: Vec<Option<Vec<u8>>> = starts.windows(2).map(|ends| {
+            if outside + 1 < self.depth {
+                return self.list_at(outside + 1, ends[0]..ends[1]);
+            }
+            let value = self.values.values[ends[0]]?;
+            Some(if of.is_text() { self.values.texts[value as usize].as_bytes().to_vec() } else { value.to_le_bytes().to_vec() })
+        }).collect();
+        let item = |bytes: &'_ Vec<u8>| if of.is_text() { None } else { Some(i64::from_le_bytes(bytes[..].try_into().unwrap())) };
+        let items: Vec<Option<Item>> = lists.iter().map(|bytes| bytes.as_ref().map(|bytes| item(bytes).map_or(Item::Bytes(bytes), Item::Number))).collect();
+        Some(list_of(of, &items))
+    }
+}
+
+/// Lists whose lengths change along the way, and that can be in other lists.
+pub fn random_lists(number: usize, rows: usize, random: &mut Random) -> ListColumn {
+    let depth = *random.pick(&[1, 1, 1, 2, 2, 3]);
+    let (mut places, mut starts) = (vec![], vec![]);
+    while starts.len() < rows {
+        // Files should stay small.
+        let has_enough = places.len() > 50_000;
+        let most = if has_enough { 2 } else { *random.pick(&[1, 2, 4, 10, 10, 50, 7000]) };
+        let (nulls, empty, fixed) = (*random.pick(&[0, 0, 1, 9]), *random.pick(&[0, 0, 1, 9]), random.below(4) == 0);
+        for _ in 0..1 + random.below(if most > 1000 { 3 } else { 3000 }) {
+            if starts.len() < rows && (has_enough || places.len() <= 50_000) {
+                starts.push(places.len());
+                add_list(0, 0, depth, &|random| match random.below(10) {
+                    number if number < nulls => None,
+                    number if number < nulls + empty => Some(0),
+                    _ if fixed => Some(most),
+                    _ => Some(random.below(most) + 1),
+                }, random, &mut places);
+            }
+        }
+    }
+    starts.push(places.len());
+    let mut values = random_column(number, places.len(), random);
+    let value = 2 * depth as u64;
+    for (place, value_there) in places.iter_mut().zip(&mut values.values) {
+        if place.1 == value {
+            place.1 += value_there.is_some() as u64;
+        } else {
+            *value_there = None;
+        }
+    }
+    values.name = format!("list{number}");
+    ListColumn { values, depth, places, starts }
+}
+
+/// `goes_on` is which list the first value belongs to, and `len` chooses how many there are, or `None` for null.
+fn add_list(outside: usize, goes_on: u64, depth: usize, len: &dyn Fn(&mut Random) -> Option<usize>, random: &mut Random, places: &mut Vec<(u64, u64)>) {
+    let null = 2 * outside as u64;
+    match len(random) {
+        None => places.push((goes_on, null)),
+        Some(0) => places.push((goes_on, null + 1)),
+        Some(count) => {
+            // Those inside of others would have far too many values.
+            let count = if outside > 0 { count.min(20) } else if depth > 1 { count.min(300) } else { count };
+            for number in 0..count {
+                let goes_on = if number == 0 { goes_on } else { outside as u64 + 1 };
+                if outside + 1 == depth { places.push((goes_on, null + 2)) } else { add_list(outside + 1, goes_on, depth, len, random, places) }
+            }
+        }
+    }
+}
 
 /// A column whose values and nulls change their character along the way.
 pub fn random_column(number: usize, rows: usize, random: &mut Random) -> TestColumn {

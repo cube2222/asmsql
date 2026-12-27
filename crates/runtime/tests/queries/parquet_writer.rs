@@ -7,11 +7,12 @@
 use crate::{
     changes::{Changes, Number, in_snappy, in_zstd},
     common::{Random, TestColumn, limits},
+    random_columns::ListColumn,
     random_snappy, random_zstd,
 };
 use compiler::DAY;
 use runtime::Type;
-use std::{collections::HashMap, fmt, fmt::Write, ops::Range};
+use std::{collections::HashMap, fmt, fmt::Write, ops::Range, slice};
 
 pub struct RandomFile {
     pub bytes: Vec<u8>,
@@ -37,10 +38,15 @@ pub fn write(columns: &[TestColumn], rows: Range<usize>, contents: Contents, ran
 
 /// The same, but some of the numbers in the file are replaced. Until the first of them, the random choices are the same.
 pub fn write_changed(columns: &[TestColumn], rows: Range<usize>, contents: Contents, random: &mut Random, changes: &mut Changes) -> RandomFile {
+    write_lists(columns, &[], rows, contents, random, changes)
+}
+
+/// The same with some columns that have lists, which come after the others.
+pub fn write_lists(columns: &[TestColumn], lists: &[ListColumn], rows: Range<usize>, contents: Contents, random: &mut Random, changes: &mut Changes) -> RandomFile {
     let old_statistics = random.below(4) == 0;
     let (is_mixed, exotic) = (contents != Contents::Same, contents == Contents::Exotic);
     let mut writer = Writer { random, changes, is_mixed, exotic, old_statistics, bytes: b"PAR1".to_vec(), layout: format!("file with rows {rows:?}\n") };
-    writer.file(columns, rows);
+    writer.file(columns, lists, rows);
     RandomFile { bytes: writer.bytes, layout: writer.layout }
 }
 
@@ -65,8 +71,34 @@ macro_rules! note {
 /// A field of the schema.
 enum Field<'a> {
     Column { column: &'a TestColumn, optional: bool, physical: Physical<'a> },
+    Lists { column: &'a ListColumn, nesting: Nesting, physical: Physical<'a>, schema: Vec<Struct>, path: Vec<String> },
     /// Something that isn't part of the table, and that's missing in every row.
     Other { schema: Vec<Struct>, leaves: Vec<Leaf> },
+}
+
+/// What a column with lists declares as optional: each list, the outermost first, and their values.
+struct Nesting {
+    lists: Vec<bool>,
+    value: bool,
+}
+
+impl Nesting {
+    /// The definition level for a [place](ListColumn::places).
+    fn definition(&self, place: u64) -> u64 {
+        let lists = self.lists.iter().zip((1..).step_by(2)).map(|(optional, present)| (*optional && place >= present) as u64 + (place > present) as u64).sum::<u64>();
+        lists + (self.value && place == self.value_place()) as u64
+    }
+
+    /// Of a value that isn't null.
+    fn value_place(&self) -> u64 {
+        2 * self.lists.len() as u64 + 1
+    }
+}
+
+/// The repetition and definition levels of some values, and the largest ones that are possible.
+struct Levels {
+    levels: [Vec<u64>; 2],
+    most: [u64; 2],
 }
 
 /// A column with values in a field that isn't part of the table.
@@ -83,7 +115,8 @@ struct Metadata<'a> {
     ty: i64,
     path: &'a [String],
     codec: i64,
-    rows: usize,
+    /// How many values it has, which includes nulls.
+    values: usize,
     start: usize,
     first_page: usize,
     dictionary: Option<usize>,
@@ -237,8 +270,8 @@ fn needed_bytes(value: i64) -> usize {
 // ---- The file and its schema ----
 
 impl Writer<'_> {
-    fn file(&mut self, columns: &[TestColumn], rows: Range<usize>) {
-        let fields = self.fields(columns, &rows);
+    fn file(&mut self, columns: &[TestColumn], lists: &[ListColumn], rows: Range<usize>) {
+        let fields = self.fields(columns, lists, &rows);
         let groups = self.split(rows.clone(), 12).into_iter().map(|rows| self.row_group(&fields, rows)).collect();
 
         let children = self.changes.apply(Number::Children, fields.len() as i64);
@@ -247,7 +280,11 @@ impl Writer<'_> {
         for field in fields {
             match field {
                 Field::Column { column, optional, physical } => {
-                    schema.push(self.schema_element(column, optional, physical));
+                    schema.push(self.schema_element(&column.name, column, if optional { OPTIONAL } else { REQUIRED }, physical));
+                    leaf_count += 1;
+                }
+                Field::Lists { schema: elements, .. } => {
+                    schema.extend(elements);
                     leaf_count += 1;
                 }
                 Field::Other { schema: elements, leaves } => {
@@ -280,12 +317,17 @@ impl Writer<'_> {
     }
 
     /// All columns, and others in between.
-    fn fields<'a>(&mut self, columns: &'a [TestColumn], rows: &Range<usize>) -> Vec<Field<'a>> {
+    fn fields<'a>(&mut self, columns: &'a [TestColumn], lists: &'a [ListColumn], rows: &Range<usize>) -> Vec<Field<'a>> {
         let mut fields = vec![];
         for column in columns {
             // Whether a column is required can differ between files.
             let has_nulls = column.values[rows.clone()].contains(&None);
             let field = Field::Column { column, optional: has_nulls || self.chance(2), physical: self.physical(column) };
+            let place = if self.is_mixed { self.random.below(fields.len() + 1) } else { fields.len() };
+            fields.insert(place, field);
+        }
+        for column in lists {
+            let field = self.lists(column, rows);
             let place = if self.is_mixed { self.random.below(fields.len() + 1) } else { fields.len() };
             fields.insert(place, field);
         }
@@ -297,6 +339,55 @@ impl Writer<'_> {
             fields.insert(self.random.below(fields.len() + 1), other);
         }
         fields
+    }
+
+    /// A column with lists, in one of the ways that writers declare them.
+    fn lists<'a>(&mut self, column: &'a ListColumn, rows: &Range<usize>) -> Field<'a> {
+        let places = &column.places[column.entries(rows)];
+        let mut is_optional = |null: usize| places.iter().any(|(_, place)| *place == null as u64) || self.random.below(2) == 0;
+        let nesting = Nesting { lists: (0..column.depth).map(|list| is_optional(2 * list)).collect(), value: is_optional(2 * column.depth) };
+        let physical = self.physical(&column.values);
+        let name = &column.values.name[..];
+        let mut path = vec![name.to_string()];
+        let mut schema = vec![];
+        if column.depth == 1 && !nesting.lists[0] && !nesting.value && self.chance(3) {
+            // Without any declaration.
+            schema.push(self.schema_element(name, &column.values, REPEATED, physical));
+            return Field::Lists { column, nesting, physical, schema, path };
+        }
+        let group = |name: &str, repetition| Struct::new().i32(3, repetition).binary(4, name.as_bytes()).i32(5, 1);
+        // Whether the element of the list around it is the list itself.
+        let (mut name, mut is_element) = (name, false);
+        for (list, optional) in nesting.lists.iter().enumerate() {
+            let repetition = self.changes.apply(Number::Repetition, if is_element { REPEATED } else if *optional { OPTIONAL } else { REQUIRED });
+            let mut element = group(name, repetition);
+            // As for other types, there are an older and a newer way.
+            let has_older = !self.exotic || self.chance(2);
+            if has_older {
+                element = element.i32(6, self.changes.apply(Number::Meaning, 3));
+            }
+            if !has_older || self.chance(2) {
+                element = element.structure(10, Struct::new().structure(3, Struct::new()));
+            }
+            let element = self.extended(element);
+            schema.push(element);
+            let is_last = list + 1 == column.depth;
+            let is_required = !if is_last { nesting.value } else { nesting.lists[list + 1] };
+            is_element = is_required && self.chance(3);
+            if is_element {
+                // Older writers left out a level where values can't be null.
+                name = "array";
+            } else {
+                let between = *self.random.pick(&["list", "bag"]);
+                schema.push(group(between, REPEATED));
+                path.push(between.into());
+                name = *self.random.pick(&["element", "item", "array_element"]);
+            }
+            path.push(name.into());
+        }
+        let repetition = if is_element { REPEATED } else if nesting.value { OPTIONAL } else { REQUIRED };
+        schema.push(self.schema_element(name, &column.values, repetition, physical));
+        Field::Lists { column, nesting, physical, schema, path }
     }
 
     /// Only decimals and timestamps have a choice.
@@ -326,12 +417,12 @@ impl Writer<'_> {
         }
     }
 
-    fn schema_element(&mut self, column: &TestColumn, optional: bool, physical: Physical) -> Struct {
+    fn schema_element(&mut self, name: &str, column: &TestColumn, repetition: i64, physical: Physical) -> Struct {
         let mut element = Struct::new().i32(1, self.changes.apply(Number::PhysicalType, physical.number()));
         if let Physical::FixedBytes(len) = physical {
             element = element.i32(2, self.changes.apply(Number::TypeLen, len as i64));
         }
-        element = element.i32(3, self.changes.apply(Number::Repetition, if optional { OPTIONAL } else { REQUIRED })).binary(4, column.name.as_bytes());
+        element = element.i32(3, self.changes.apply(Number::Repetition, repetition)).binary(4, name.as_bytes());
         // The older number for what the values mean, and the newer struct, which is a field of another one.
         let meaning = match column.ty {
             Type::Date => Some((6, 6, Struct::new())),
@@ -443,7 +534,16 @@ impl Writer<'_> {
         let mut chunks = vec![];
         for field in fields {
             match field {
-                Field::Column { column, optional, physical } => chunks.push(self.chunk(column, *optional, *physical, rows.clone())),
+                Field::Column { column, optional, physical } => {
+                    let levels = if *optional { [vec![], column.values.iter().map(|value| value.is_some() as u64).collect()] } else { [vec![], vec![]] };
+                    let levels = Levels { levels, most: [0, *optional as u64] };
+                    chunks.push(self.chunk(column, slice::from_ref(&column.name), levels, *physical, rows.clone(), &|row| row));
+                }
+                Field::Lists { column, nesting, physical, path, .. } => {
+                    let levels = column.places.iter().map(|(list, place)| (*list, nesting.definition(*place))).unzip();
+                    let most = [column.depth as u64, nesting.definition(nesting.value_place())];
+                    chunks.push(self.chunk(&column.values, path, Levels { levels: levels.into(), most }, *physical, rows.clone(), &|row| column.starts[row]));
+                }
                 Field::Other { leaves, .. } => chunks.extend(leaves.iter().map(|leaf| self.other_chunk(leaf, rows.len()))),
             }
             // Bloom filters and indexes can be in between.
@@ -464,7 +564,7 @@ impl Writer<'_> {
 
 struct Chunk<'a> {
     physical: Physical<'a>,
-    optional: bool,
+    levels: Levels,
     codec: Codec,
     dictionary: Option<Dictionary>,
     /// What each page is chosen from.
@@ -478,7 +578,8 @@ struct Dictionary {
 }
 
 impl Writer<'_> {
-    fn chunk(&mut self, column: &TestColumn, optional: bool, physical: Physical, rows: Range<usize>) -> Struct {
+    /// `start_of` is where the values of a row start.
+    fn chunk(&mut self, column: &TestColumn, path: &[String], levels: Levels, physical: Physical, rows: Range<usize>, start_of: &dyn Fn(usize) -> usize) -> Struct {
         const VERSIONS: [&[i64]; 3] = [&[DATA_PAGE], &[DATA_PAGE_V2], &[DATA_PAGE, DATA_PAGE_V2]];
         let codec = *self.random.pick(&[Codec::None, Codec::Snappy, Codec::Zstd]);
         let others = physical.encodings(self.exotic);
@@ -491,17 +592,23 @@ impl Writer<'_> {
             _ => vec![*self.random.pick(others)],
         };
         let versions = *self.random.pick(&VERSIONS);
-        let pages = self.split(rows.clone(), 100);
+        let entries = start_of(rows.start)..start_of(rows.end);
+        // Only older pages can end within a row.
+        let pages = if levels.most[0] > 0 && versions == [DATA_PAGE] && self.chance(2) {
+            self.split(entries.clone(), 100)
+        } else {
+            self.split(rows, 100).into_iter().map(|rows| start_of(rows.start)..start_of(rows.end)).collect()
+        };
         let dictionary = encodings.contains(&RLE_DICTIONARY).then(|| {
             // The writer can give up on it after some pages.
-            let end = if !pages.is_empty() && self.chance(3) { self.random.pick(&pages).end } else { rows.end };
-            self.dictionary(&column.values[rows.start..end], column)
+            let end = if !pages.is_empty() && self.chance(3) { self.random.pick(&pages).end } else { entries.end };
+            self.dictionary(&column.values[entries.start..end], column)
         });
-        let declared = if optional { "optional" } else { "required" };
         note!(
             self,
-            "    {}: {declared} {:?} as {physical:?}{}",
+            "    {}: levels up to {:?}, {:?} as {physical:?}{}",
             column.name,
+            levels.most,
             column.ty,
             match codec {
                 Codec::None => "",
@@ -510,7 +617,7 @@ impl Writer<'_> {
             }
         );
 
-        let chunk = Chunk { physical, optional, codec, dictionary, encodings, versions };
+        let chunk = Chunk { physical, levels, codec, dictionary, encodings, versions };
         let start = self.bytes.len();
         if let Some(dictionary) = &chunk.dictionary {
             self.dictionary_page(dictionary, &chunk);
@@ -521,7 +628,7 @@ impl Writer<'_> {
             if i == 0 {
                 first_page = self.bytes.len();
             }
-            self.data_page(&column.values[page.clone()], &chunk);
+            self.data_page(&column.values[page.clone()], page.clone(), &chunk);
             // Not before the first page, because that's where readers start.
             if self.chance(20) {
                 self.skipped_page();
@@ -532,9 +639,8 @@ impl Writer<'_> {
             // Some writers do this, although it's optional.
             None => self.chance(4).then_some(0),
         };
-        let statistics = self.statistics(&column.values[rows.clone()], column.ty, physical);
-        let path = std::slice::from_ref(&column.name);
-        self.metadata(Metadata { ty: physical.number(), path, codec: codec as i64, rows: rows.len(), start, first_page, dictionary, statistics })
+        let statistics = self.statistics(&column.values[entries.clone()], column.ty, physical);
+        self.metadata(Metadata { ty: physical.number(), path, codec: codec as i64, values: entries.len(), start, first_page, dictionary, statistics })
     }
 
     fn other_chunk(&mut self, leaf: &Leaf, rows: usize) -> Struct {
@@ -548,7 +654,7 @@ impl Writer<'_> {
         }
         let header = Struct::new().i32(1, rows as i64).i32(2, PLAIN).i32(3, RLE).i32(4, RLE);
         self.page(DATA_PAGE, 5, header, levels.len(), &levels);
-        self.metadata(Metadata { ty: leaf.ty, path: &leaf.path, codec: 0, rows, start, first_page: start, dictionary: None, statistics: None })
+        self.metadata(Metadata { ty: leaf.ty, path: &leaf.path, codec: 0, values: rows, start, first_page: start, dictionary: None, statistics: None })
     }
 
     fn metadata(&mut self, chunk: Metadata) -> Struct {
@@ -557,7 +663,7 @@ impl Writer<'_> {
         let size = (self.bytes.len() - chunk.start) as i64;
         let (ty, codec) = (self.changes.apply(Number::PhysicalType, chunk.ty), self.changes.apply(Number::CodecNumber, chunk.codec));
         let mut metadata = Struct::new().i32(1, ty).list(2, I32, encodings).list(3, BINARY, path).i32(4, codec);
-        metadata = metadata.i64(5, chunk.rows as i64).i64(6, size).i64(7, self.changes.apply(Number::ChunkSize, size));
+        metadata = metadata.i64(5, chunk.values as i64).i64(6, size).i64(7, self.changes.apply(Number::ChunkSize, size));
         if self.chance(4) {
             metadata = metadata.structs(8, (0..20).map(|_| Struct::new().binary(1, b"key")).collect());
         }
@@ -687,7 +793,7 @@ impl Writer<'_> {
         self.page(ty, 6, Struct::new(), content.len(), &content);
     }
 
-    fn data_page(&mut self, values: &[Option<i64>], chunk: &Chunk) {
+    fn data_page(&mut self, values: &[Option<i64>], entries: Range<usize>, chunk: &Chunk) {
         let present: Vec<i64> = values.iter().flatten().copied().collect();
         let nulls = values.len() - present.len();
         let codes = chunk.dictionary.as_ref().and_then(|d| present.iter().map(|v| d.codes.get(v).copied()).collect::<Option<Vec<_>>>());
@@ -726,39 +832,50 @@ impl Writer<'_> {
                 if encoding == DELTA_BYTE_ARRAY { self.delta_bytes(&values, &mut detail) } else { self.delta_length(&values, &mut detail) }
             }
         };
-        let levels: Vec<u64> = values.iter().map(|v| v.is_some() as u64).collect();
-        let levels = if chunk.optional { self.hybrid(&levels, 1) } else { vec![] };
+        let Levels { levels, most } = &chunk.levels;
+        let is_nested = most[0] > 0;
+        let rows = if is_nested { levels[0][entries.clone()].iter().filter(|level| **level == 0).count() } else { values.len() };
+        // Of each kind, unless there are none.
+        let levels: Vec<Vec<u8>> = levels.iter().zip(most).filter(|(_, most)| **most > 0).map(|(levels, most)| {
+            let mut levels = levels[entries.clone()].to_vec();
+            if is_nested {
+                levels.iter_mut().for_each(|level| *level = self.changes.apply(Number::Level, *level as i64) as u64 & ((1 << bits(*most)) - 1));
+            }
+            self.hybrid(&levels, bits(*most))
+        }).collect();
         if encoding == RLE_DICTIONARY && self.chance(2) {
             encoding = PLAIN_DICTIONARY;
         }
 
         let version = *self.random.pick(chunk.versions);
-        let (rows, encoding) = (self.changes.apply(Number::Values, values.len() as i64), self.changes.apply(Number::Encoding, encoding));
+        let (count, encoding) = (self.changes.apply(Number::Values, values.len() as i64), self.changes.apply(Number::Encoding, encoding));
         if version == DATA_PAGE {
-            note!(self, "      v1 page with {rows} rows, {nulls} nulls, encoding {encoding}{detail}");
-            let content = if chunk.optional {
+            note!(self, "      v1 page with {count} values, {nulls} nulls, encoding {encoding}{detail}");
+            let mut with_levels = vec![];
+            for levels in &levels {
                 let len = self.changes.apply(Number::LevelsLen, levels.len() as i64) as u32;
-                [&len.to_le_bytes()[..], &levels, &content].concat()
-            } else {
-                content
-            };
+                with_levels.extend(len.to_le_bytes());
+                with_levels.extend(levels);
+            }
+            let content = [with_levels, content].concat();
             let data = self.compress(&content, chunk.codec);
             // parquet-java writes the old encoding if there are no levels.
             let unused = *self.random.pick(&[RLE, BIT_PACKED]);
-            let level_encoding = self.changes.apply(Number::LevelEncoding, if chunk.optional { RLE } else { unused });
-            let mut header = Struct::new().i32(1, rows).i32(2, encoding).i32(3, level_encoding).i32(4, unused);
+            let [repetition, definition] = most.map(|most| self.changes.apply(Number::LevelEncoding, if most > 0 { RLE } else { unused }));
+            let mut header = Struct::new().i32(1, count).i32(2, encoding).i32(3, definition).i32(4, repetition);
             if self.chance(4) {
                 header = header.structure(5, Struct::new().i64(3, nulls as i64));
             }
             self.page(DATA_PAGE, 5, header, content.len(), &data);
         } else {
             let compressed = chunk.codec != Codec::None && self.random.below(4) > 0;
-            note!(self, "      v2 page with {rows} rows, {nulls} nulls, encoding {encoding}{detail}{}", if compressed { ", compressed" } else { "" });
+            note!(self, "      v2 page with {count} values, {nulls} nulls, encoding {encoding}{detail}{}", if compressed { ", compressed" } else { "" });
             // parquet-java doesn't write anything in this case, although an empty page also takes some bytes with all codecs.
             let is_left_out = content.is_empty() && self.chance(2);
             let data = self.compress(&content, if compressed && !is_left_out { chunk.codec } else { Codec::None });
-            let levels_len = self.changes.apply(Number::LevelsLen, levels.len() as i64);
-            let mut header = Struct::new().i32(1, rows).i32(2, nulls as i64).i32(3, rows).i32(4, encoding).i32(5, levels_len).i32(6, 0);
+            let mut len = |levels: Option<&Vec<u8>>| levels.map_or(0, |levels| self.changes.apply(Number::LevelsLen, levels.len() as i64));
+            let (repetition, definition) = (len(levels.first().filter(|_| is_nested)), len(levels.last()));
+            let mut header = Struct::new().i32(1, count).i32(2, nulls as i64).i32(3, rows as i64).i32(4, encoding).i32(5, definition).i32(6, repetition);
             // Pages are compressed unless they say otherwise. That means nothing in chunks without a codec.
             if compressed != (chunk.codec != Codec::None) || self.chance(2) {
                 header = header.bool(7, self.changes.apply(Number::IsCompressed, compressed as i64) != 0);
@@ -766,6 +883,7 @@ impl Writer<'_> {
             if self.chance(4) {
                 header = header.structure(8, Struct::new().i64(3, nulls as i64));
             }
+            let levels = levels.concat();
             self.page(DATA_PAGE_V2, 8, header, levels.len() + content.len(), &[levels, data].concat());
         }
     }

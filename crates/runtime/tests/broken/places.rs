@@ -330,6 +330,42 @@ pub const PLACES: &[(&str, Expected, fn() -> Place)] = &[
     ("decimals with more digits than they claim", Safe, || of(vec![Chunk { meaning: Some(5), digits: (3, 2), ..chunk(INT64, vec![data_page(10, PLAIN, numbers([i64::MIN; 10]))]) }], 10)),
     ("decimals without bytes", Error, || of(vec![Chunk { meaning: Some(5), digits: (3, 2), ..chunk(FIXED_LEN_BYTE_ARRAY, vec![data_page(10, PLAIN, vec![])]) }], 10)),
     ("decimals with a negative size", Error, || of(vec![Chunk { type_len: -8, meaning: Some(5), digits: (3, 2), ..chunk(FIXED_LEN_BYTE_ARRAY, vec![data_page(10, PLAIN, vec![0; 100])]) }], 10)),
+    // Lists.
+    ("lists that are fine", Works, || {
+        let repetition = [levels(0, 1), levels(1, 9), levels(0, 90)].concat();
+        lists(data_of_lists(100, [repetition, [levels(3, 50), levels(2, 10), levels(1, 20), levels(0, 20)].concat()], 50), 91)
+    }),
+    ("a column with lists that starts within a row", Error, || lists(data_of_lists(100, [levels(1, 100), levels(3, 100)], 100), 1)),
+    ("fewer repetition levels than values", Error, || lists(data_of_lists(100, [levels(0, 50), levels(3, 100)], 100), 100)),
+    ("fewer definition levels than values", Error, || lists(data_of_lists(100, [levels(0, 100), levels(3, 50)], 100), 100)),
+    ("fewer values than levels", Error, || {
+        let Place { queries, files, .. } = lists(data_of_lists(10_000, [levels(0, 10_000), levels(3, 10_000)], 50), 10_000);
+        // The lengths of lists don't depend on their values, so nothing looks at these.
+        Place { queries: queries.into_iter().filter(|query| !query.contains("cardinality")).collect(), files, ..Default::default() }
+    }),
+    ("fewer rows in lists than in the row group", Error, || lists(data_of_lists(100, [[levels(0, 50), levels(1, 50)].concat(), levels(3, 100)], 100), 100)),
+    ("more rows in lists than in the row group", Safe, || lists(data_of_lists(10_000, [levels(0, 10_000), levels(3, 10_000)], 10_000), 100)),
+    ("null lists that go on", Safe, || lists(data_of_lists(6000, [[levels(0, 1), levels(1, 2999)].concat().repeat(2), [levels(0, 3000), levels(1, 3000)].concat()], 0), 2)),
+    ("lists that have values after they were null", Safe, || lists(data_of_lists(6000, [[levels(0, 1), levels(1, 2999)].concat().repeat(2), [levels(0, 1), levels(3, 5999)].concat()], 5999), 2)),
+    ("levels that are far too large", Safe, || lists(data_of_lists(6000, [[levels(0, 3000), levels(255, 3000)].concat(), levels(255, 6000)], 6000), 3000)),
+    ("packed levels that are cut short", Error, || {
+        let packed = |groups: u64| [varint(groups << 1 | 1), vec![0xff; 100]].concat();
+        lists(data_of_lists(8000, [levels(0, 8000), packed(1000)], 8000), 8000)
+    }),
+    ("repetition levels that are longer than the page", Error, || {
+        let page = data_page(100, PLAIN, [&u32::MAX.to_le_bytes()[..], &levels(0, 100), &numbers(0..100)].concat());
+        lists(page, 100)
+    }),
+    ("a list with 2^30 values", Safe, || {
+        let count = 1 << 30;
+        let page = list_page(count, RLE_DICTIONARY, [[levels(0, 1), levels(1, count as u64 - 1)].concat(), levels(3, count as u64)], repeated(0, count as u64, 1));
+        let queries = strings(&["SELECT a FROM t", "SELECT CAST(a AS VARCHAR) FROM t", "SELECT cardinality(a) FROM t"]);
+        Place { queries, ..of(vec![Chunk { in_lists: true, ..chunk(INT64, vec![dictionary(1, numbers([5])), page]) }], 1) }
+    }),
+    ("lists of texts beyond their dictionary", Error, || {
+        let page = list_page(16, RLE_DICTIONARY, [levels(0, 16), levels(3, 16)], repeated(77, 16, 8));
+        of(vec![Chunk { in_lists: true, ..chunk(BYTE_ARRAY, vec![dictionary(1, texts([(5, &b"hello"[..])])), page]) }], 16)
+    }),
     ("bounds that are wrong", Safe, || {
         let values = (0..3000_i64).map(|i| i.wrapping_mul(0x1234_5678_9abc_def1).rotate_left(i as u32));
         of(vec![with_wrong_bounds(chunk(INT64, vec![data_page(3000, PLAIN, numbers(values))]))], 3000)
@@ -435,6 +471,17 @@ fn outside_of_bounds(min: i64, max: i64) -> Place {
     ];
     queries.extend(others.map(String::from));
     Place { queries, ..of(chunks, ROWS as i64) }
+}
+
+/// A page of a column with lists, and with this many numbers.
+fn data_of_lists(values: i64, levels: [Vec<u8>; 2], count: i64) -> Page {
+    list_page(values, PLAIN, levels, numbers(0..count))
+}
+
+/// They are read as they are, for some rows, only for their lengths, and without the lists around their values.
+fn lists(page: Page, rows: i64) -> Place {
+    let queries = strings(&["SELECT a FROM t", "SELECT a[2], a FROM t WHERE a[1] = 7", "SELECT cardinality(a) FROM t", "SELECT unnest(a) FROM t", "SELECT a, count(*) FROM t GROUP BY a"]);
+    Place { queries, ..of(vec![Chunk { in_lists: true, ..chunk(INT64, vec![page]) }], rows) }
 }
 
 /// They are put together with some text, which would be written far away.

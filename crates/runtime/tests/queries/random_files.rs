@@ -69,7 +69,7 @@ impl RandomTable {
 }
 
 /// A file that isn't mapped. What comes after the bytes that were asked for is garbage.
-struct InMemory(Arc<Vec<u8>>);
+pub struct InMemory(pub Arc<Vec<u8>>);
 
 impl Storage for InMemory {
     fn name(&self) -> String {

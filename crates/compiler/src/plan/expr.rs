@@ -2,9 +2,9 @@
 
 use super::{Arithmetic, Bounds, Column, Comparison, Exact, Type, conversion_can_fail, float_order};
 use crate::{
-    ConstantText, End, FloatFunction, JsonFunction, Nulls, RowFunction, TextFunction, TextRange,
+    ConstantText, End, FloatFunction, JsonFunction, ListFunction, Nulls, RowFunction, TextFunction, TextRange,
     calendar::{self, DateFunction},
-    json_values::{self, Found}, lists::{Item, list_of}, parse_text,
+    json_values::{self, Found}, lists::{Item, ListKind, list_of}, parse_text,
     print::printed,
     text::unreadable,
 };
@@ -450,6 +450,14 @@ impl Expr {
             _ => {}
         }
         Expr::boolean(ExprKind::IsNull(Box::new(self)))
+    }
+
+    /// Something that's null for the same rows, if that takes less to read: lists in files don't have to be put together to find that out.
+    pub fn for_presence(&self) -> Expr {
+        match (&self.kind, self.ty) {
+            (ExprKind::Column(_), Type::List(of)) => Expr::of_text(TextFunction::List(ListFunction { of: *of, kind: ListKind::Length }), self.clone()),
+            _ => self.clone(),
+        }
     }
 
     /// The expressions that it's made of, one level down.

@@ -230,7 +230,7 @@ impl Steps {
                 self.boolean(&[value], |out| Step::Not { out, value })
             }
             ExprKind::IsNull(value) => {
-                let value = self.expression(value, column);
+                let value = self.expression(&value.for_presence(), column);
                 let present = self.boolean(&[], |out| Step::Present { out, value });
                 self.boolean(&[], |out| Step::Not { out, value: present })
             }

@@ -208,6 +208,29 @@ fn texts() -> PathBuf {
     output
 }
 
+/// Columns with lists. `n` is the number of a value.
+const LISTS: [(&str, &str); 8] = [
+    ("small", "list_transform(range((hash(i, 1) % 11)::BIGINT), lambda n: (hash(i, n) % 100000)::INTEGER)"),
+    ("large", "list_transform(range((hash(i, 2) % 61)::BIGINT), lambda n: (hash(i, n) % 1000000000)::BIGINT)"),
+    ("vectors", "list_transform(range(16), lambda n: ((hash(i, n) % 2000000) / 1000000.0 - 1)::FLOAT)"),
+    ("some_nulls", "CASE WHEN hash(i, 3) % 10 > 0 THEN list_transform(range((hash(i, 1) % 11)::BIGINT), lambda n: CASE WHEN hash(i, n) % 10 > 0 THEN (hash(i, n) % 100000)::INTEGER END) END"),
+    ("tags", "list_transform(range((hash(i, 4) % 7)::BIGINT), lambda n: 'category ' || hash(i, n) % 100)"),
+    ("urls", "list_transform(range((hash(i, 5) % 4)::BIGINT), lambda n: 'https://www.example.com/products/category-' || n || '/item-' || hash(i, n) % 100000000)"),
+    ("nested", "list_transform(range((hash(i, 6) % 5)::BIGINT), lambda n: list_transform(range((hash(i, n) % 5)::BIGINT), lambda m: (hash(i, n, m) % 100000)::INTEGER))"),
+    ("mostly_empty", "list_transform(range(greatest(0, (hash(i, 7) % 20)::INTEGER - 17)), lambda n: (hash(i, n) % 100000)::INTEGER)"),
+];
+
+/// Writes these columns to a file, unless it exists.
+fn lists(version: &str) -> PathBuf {
+    let output = data().join(format!("bench/lists_{version}.parquet"));
+    if !output.exists() {
+        let columns: Vec<String> = LISTS.iter().map(|(name, sql)| format!("{sql} AS {name}")).collect();
+        let select = format!("SELECT i AS id, {} FROM range(1000000) t(i)", columns.join(", "));
+        duckdb(None, &format!("COPY ({select}) TO '{}' (FORMAT parquet, PARQUET_VERSION {version});\n", output.display()));
+    }
+    output
+}
+
 /// Columns with floats, and some others to go with them. `x` has random digits, `price` two digits after the point, and
 /// `f` is like what a sensor would measure.
 const FLOATS: [(&str, Type, &str); 10] = [
@@ -481,6 +504,7 @@ fn queries() -> Vec<Query> {
     distinct_queries(&mut queries);
     text_of_groups_queries(&mut queries);
     list_queries(&mut queries);
+    list_file_queries(&mut queries);
     rollup_queries(&mut queries);
     sorting_queries(&mut queries);
     expression_queries(&mut queries);
@@ -1182,6 +1206,29 @@ fn list_queries(queries: &mut Vec<Query>) {
         ("unnest, texts", "l_orderkey", "l_shipmode", lineitem()),
     ] {
         add(name, format!("SELECT count(k), max(v) FROM (SELECT k, unnest(l) AS v FROM (SELECT {key} AS k, array_agg({value}) AS l FROM {{}} GROUP BY {key}) AS g) AS u"), source);
+    }
+}
+
+/// Lists in Parquet files.
+fn list_file_queries(queries: &mut Vec<Query>) {
+    let mut add = |name: &str, sql: String, version| queries.push(Query { name: format!("lists in files, {name}"), sql, source: Source::Files(lists(version)) });
+    for (column, _) in LISTS {
+        add(&format!("unnest, {column}"), format!("SELECT count(v), max(v) FROM (SELECT unnest({column}) AS v FROM {{}}) AS u"), "v1");
+    }
+    for column in ["small", "large", "vectors", "some_nulls", "tags", "urls"] {
+        add(&format!("one value, {column}"), format!("SELECT max({column}[2]), count(*) FROM {{}}"), "v1");
+    }
+    for (name, sql) in [
+        ("length", "SELECT sum(cardinality(large)), max(cardinality(small)) FROM {}"),
+        ("any, small", "SELECT count(*) FROM {} WHERE array_has(small, 77)"),
+        ("any, large", "SELECT count(*) FROM {} WHERE array_has(large, 77)"),
+        ("any, texts", "SELECT count(*) FROM {} WHERE array_has(tags, 'category 77')"),
+        ("few rows", "SELECT max(large[3]), max(urls[1]), count(*) FROM {} WHERE id % 1000 = 7"),
+        ("group by values", "SELECT v, count(*) AS n FROM (SELECT unnest(tags) AS v FROM {}) AS u GROUP BY v ORDER BY n DESC, v LIMIT 10"),
+        ("group by lists", "SELECT count(*), max(n) FROM (SELECT mostly_empty, count(*) AS n FROM {} GROUP BY mostly_empty) AS g"),
+    ] {
+        add(name, sql.into(), "v1");
+        add(&format!("{name}, v2"), sql.into(), "v2");
     }
 }
 

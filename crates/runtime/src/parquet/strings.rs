@@ -31,17 +31,26 @@ pub struct StringBuffers {
 // Nobody follows the addresses after a call.
 unsafe impl Send for StringBuffers {}
 
+/// Memory that's used again for the next batch.
 #[derive(Default)]
-struct BatchMemory {
+pub struct BatchMemory {
     used: Vec<Vec<u8>>,
     unused: Vec<Vec<u8>>,
+    /// How many bytes of it are new, until somebody counts them.
+    pub grown: usize,
 }
 
 impl BatchMemory {
+    pub fn start_batch(&mut self) {
+        self.unused.append(&mut self.used);
+    }
+
     /// Memory for strings, with something after them.
-    fn take(&mut self, len: usize) -> *mut u8 {
+    pub fn take(&mut self, len: usize) -> *mut u8 {
         let mut buffer = self.unused.pop().unwrap_or_default();
-        buffer.resize(buffer.len().max(len + TEXT_SLACK.max(TEXT_DECODE_SLACK)), 0);
+        let before = buffer.len();
+        buffer.resize(before.max(len + TEXT_SLACK.max(TEXT_DECODE_SLACK)), 0);
+        self.grown += buffer.len() - before;
         let start = buffer.as_mut_ptr();
         self.used.push(buffer);
         start
@@ -61,8 +70,7 @@ impl BatchMemory {
 
 impl StringBuffers {
     pub fn start_batch(&mut self) {
-        let BatchMemory { used, unused } = &mut self.memory;
-        unused.append(used);
+        self.memory.start_batch();
         self.unused_pages.append(&mut self.pages);
     }
 
@@ -75,7 +83,7 @@ impl StringBuffers {
 const TOO_LONG: &str = "a string is longer than what's there";
 
 /// All strings of a batch have to fit into this, if they are put together.
-const MOST_IN_BATCH: usize = 4 << 30;
+pub const MOST_IN_BATCH: usize = 4 << 30;
 
 /// If at most one in this many strings is needed, only these are read, and the lengths of the others are added up.
 const FEW: usize = 16;
@@ -321,7 +329,7 @@ mod tests {
             let len = page.len();
             page.resize(len + PADDING, 0xff);
             let mut buffer = PageBuffer::default();
-            let page = Page { kind: PageKind::V1(Encoding::DeltaLength), values: 0, data: &page[..len], before: 0, after: 0, codec: Some(Codec::Snappy), uncompressed_len: data.len(), is_sampled: false };
+            let page = Page { kind: PageKind::V1(Encoding::DeltaLength), repetition: &[], values: 0, data: &page[..len], before: 0, after: 0, codec: Some(Codec::Snappy), uncompressed_len: data.len(), is_sampled: false };
             let content = unsafe { Content::in_steps(&page, usize::MAX, &mut buffer) };
             let (mut read, mut buffers) = (Strings::new(Encoding::DeltaLength, content), StringBuffers::default());
             assert_eq!(read.count(), strings.len());

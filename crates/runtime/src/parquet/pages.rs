@@ -40,6 +40,10 @@ impl<'a> Pages<'a> {
 
     /// The next page. If it's already decompressed, its content is in `buffer` from now on.
     pub fn next(&mut self, buffer: &mut PageBuffer) -> Page<'a> {
+        self.next_if_any(buffer).expect("the pages have as many rows as the row group")
+    }
+
+    pub fn next_if_any(&mut self, buffer: &mut PageBuffer) -> Option<Page<'a>> {
         if self.ahead.next == self.ahead.end {
             self.look_ahead();
         }
@@ -47,7 +51,7 @@ impl<'a> Pages<'a> {
             swap(buffer, &mut self.ahead.buffers[self.ahead.next]);
             self.ahead.next += 1;
         }
-        self.pages.next().expect("the pages have as many rows as the row group")
+        self.pages.next()
     }
 
     /// Skips the next pages, as long as they don't have more than this many rows. Returns how many rows are left to skip.
@@ -124,7 +128,7 @@ mod tests {
 
     fn page(data: &[u8], uncompressed_len: usize, is_sampled: bool) -> Page<'_> {
         let data = &data[32..data.len() - PADDING];
-        Page { kind: PageKind::V1(Encoding::Plain), values: 100, data, before: 32, after: 0, codec: Some(Codec::Zstd), uncompressed_len, is_sampled }
+        Page { kind: PageKind::V1(Encoding::Plain), repetition: &[], values: 100, data, before: 32, after: 0, codec: Some(Codec::Zstd), uncompressed_len, is_sampled }
     }
 
     /// How many pages are decompressed when the first one is needed.

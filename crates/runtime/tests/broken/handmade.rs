@@ -11,6 +11,8 @@ pub struct Chunk {
     /// The digits of decimals, and how many of them come after the point.
     pub digits: (i64, i64),
     pub optional: bool,
+    /// Its values are in lists. Both the lists and the values can be null, so the definition levels go up to 3.
+    pub in_lists: bool,
     pub codec: i64,
     pub pages: Vec<Page>,
     /// The smallest and largest value, and how many nulls there are.
@@ -26,7 +28,7 @@ pub const ZSTD: i64 = 6;
 
 /// Columns without compression and nulls.
 pub fn chunk(physical: i64, pages: Vec<Page>) -> Chunk {
-    Chunk { physical, type_len: 0, meaning: None, digits: (0, 0), optional: false, codec: NONE, pages, bounds: None, nulls: None, range: None }
+    Chunk { physical, type_len: 0, meaning: None, digits: (0, 0), optional: false, in_lists: false, codec: NONE, pages, bounds: None, nulls: None, range: None }
 }
 
 #[derive(Clone)]
@@ -54,6 +56,12 @@ pub fn dictionary(values: i64, data: Vec<u8>) -> Page {
 
 pub fn data_page(values: i64, encoding: i64, data: Vec<u8>) -> Page {
     page(DATA_PAGE, values, encoding, data)
+}
+
+/// A page of a column with lists, given its repetition and definition levels.
+pub fn list_page(values: i64, encoding: i64, levels: [Vec<u8>; 2], data: Vec<u8>) -> Page {
+    let levels = levels.into_iter().flat_map(|levels| [(levels.len() as u32).to_le_bytes().to_vec(), levels].concat());
+    data_page(values, encoding, levels.chain(data).collect())
 }
 
 pub fn data_page_v2(values: i64, encoding: i64, levels: Vec<u8>, data: Vec<u8>) -> Page {
@@ -94,7 +102,13 @@ pub fn file(row_groups: Vec<(i64, Vec<Chunk>)>) -> Vec<u8> {
     let mut bytes = b"PAR1".to_vec();
     let mut schema = vec![Struct::new().binary(4, b"schema").i32(5, row_groups[0].1.len() as i64)];
     for (i, chunk) in row_groups[0].1.iter().enumerate() {
-        let element = Struct::new().i32(1, chunk.physical).i32(2, chunk.type_len).i32(3, chunk.optional as i64).binary(4, &[b'a' + i as u8]);
+        let name = [b'a' + i as u8];
+        if chunk.in_lists {
+            schema.push(Struct::new().i32(3, 1).binary(4, &name).i32(5, 1).i32(6, 3));
+            schema.push(Struct::new().i32(3, 2).binary(4, b"list").i32(5, 1));
+        }
+        let (name, optional) = if chunk.in_lists { (&b"element"[..], true) } else { (&name[..], chunk.optional) };
+        let element = Struct::new().i32(1, chunk.physical).i32(2, chunk.type_len).i32(3, optional as i64).binary(4, name);
         schema.push(match chunk.meaning {
             Some(meaning) => element.i32(6, meaning).i32(7, chunk.digits.1).i32(8, chunk.digits.0),
             None => element,
@@ -150,6 +164,11 @@ pub fn numbers(values: impl IntoIterator<Item = i64>) -> Vec<u8> {
 /// Strings, each after what it claims to be its length.
 pub fn texts<'a>(texts: impl IntoIterator<Item = (u32, &'a [u8])>) -> Vec<u8> {
     texts.into_iter().flat_map(|(len, text)| [&len.to_le_bytes()[..], text].concat()).collect()
+}
+
+/// A run with the same level.
+pub fn levels(level: u8, count: u64) -> Vec<u8> {
+    [varint(count << 1), vec![level]].concat()
 }
 
 /// Codes in a single packed run, after their width.

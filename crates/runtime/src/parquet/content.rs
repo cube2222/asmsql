@@ -347,7 +347,7 @@ mod tests {
             for (codec, page) in [(Some(Codec::Snappy), page), (Some(Codec::Zstd), zstd)] {
                 let (_guard, page) = Guarded::at_end(&page, PADDING);
                 let first_step = [100, 5000, usize::MAX][random.below(3)];
-                let page = Page { kind: PageKind::V1(Encoding::Plain), values: 0, data: page, before: 0, after: 0, codec, uncompressed_len: output.len(), is_sampled: false };
+                let page = Page { kind: PageKind::V1(Encoding::Plain), repetition: &[], values: 0, data: page, before: 0, after: 0, codec, uncompressed_len: output.len(), is_sampled: false };
                 check(unsafe { Content::in_steps(&page, first_step, &mut buffer) }, &output, &mut random);
                 check(unsafe { Content::whole(&page, &mut buffer) }, &output, &mut random);
             }

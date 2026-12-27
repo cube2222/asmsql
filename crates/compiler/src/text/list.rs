@@ -24,12 +24,14 @@ mod items;
 mod look;
 mod make;
 mod order;
+mod ranges;
 
 use super::{ConstantText, NEW_TEXT_SLACK, Text, TextVars, WorkSize};
 pub use concat::{Joined, SplitItems};
 pub use items::{item, kernel as item_kernel};
 pub use look::{ListVars, add_entries, bit};
 pub use make::kernel as make_kernel;
+pub use ranges::{RANGES_SLACK, RangesFn, RangesKind, RangesState, SameFn, ranges, ranges_size, same};
 use crate::{Bounds, ColumnType, Comparison, Type, float_order, from_float_order, write_value};
 use backend::{Builder, P, Val, Var, X};
 use std::{fmt, ops::Range};
@@ -256,7 +258,51 @@ pub enum ListKind {
     SplitItems(SplitItems),
 }
 
+/// What some functions need to know about a list. Another list where that's the same is just as good for them, and can have far fewer values.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Needs {
+    All,
+    /// Only how many values there are.
+    Count,
+    /// So many values from the start, or from the end.
+    First(usize),
+    Last(usize),
+    /// Whether it has a value, and with `or_null` also whether it has nulls if it doesn't.
+    Found { wanted: ConstantItem, or_null: bool },
+    HasNulls,
+}
+
+impl Needs {
+    /// For functions that need either of both.
+    pub fn and(self, other: Needs) -> Needs {
+        match (self, other) {
+            (a, b) if a == b => a,
+            (Needs::First(a), Needs::First(b)) => Needs::First(a.max(b)),
+            (Needs::Last(a), Needs::Last(b)) => Needs::Last(a.max(b)),
+            (Needs::Found { wanted, .. }, Needs::HasNulls) | (Needs::HasNulls, Needs::Found { wanted, .. }) => Needs::Found { wanted, or_null: true },
+            (Needs::Found { wanted: a, .. }, Needs::Found { wanted: b, .. }) if a == b => Needs::Found { wanted: a, or_null: true },
+            _ => Needs::All,
+        }
+    }
+}
+
 impl ListFunction {
+    pub fn needs(&self) -> Needs {
+        // No list has more values than that.
+        let most = |place: u64| place.min(i32::MAX as u64) as usize;
+        let is_nan = |wanted: &ConstantItem| matches!(wanted, ConstantItem::Number(number) if self.of.is_float() && float_order(*number, self.of.stored()) > self.of.stored().infinity());
+        match &self.kind {
+            ListKind::Length => Needs::Count,
+            ListKind::HasNulls => Needs::HasNulls,
+            ListKind::Has(place) | ListKind::Get(place) if *place < 0 => Needs::Last(most(place.unsigned_abs())),
+            ListKind::Has(place) | ListKind::Get(place) => Needs::First(most(*place as u64)),
+            ListKind::Slice(1.., to @ 0..) => Needs::First(most(*to as u64)),
+            // The CPU doesn't think that NaN is the same as itself.
+            ListKind::Any(Comparison::Eq, wanted) if !is_nan(wanted) => Needs::Found { wanted: wanted.clone(), or_null: false },
+            _ => Needs::All,
+        }
+    }
+
     pub fn ty(&self) -> Type {
         match self.kind {
             ListKind::HasNulls | ListKind::Has(_) | ListKind::Any(..) => Type::Boolean,

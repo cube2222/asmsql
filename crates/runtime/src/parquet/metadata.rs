@@ -25,9 +25,31 @@ pub struct FileColumn {
     /// If it has timestamps that aren't microseconds.
     pub unit: Option<TimeUnit>,
     pub optional: bool,
+    /// If it has lists.
+    pub nesting: Option<Nesting>,
     /// Its number among all columns with values, which includes nested ones.
     pub leaf: usize,
 }
+
+/// What the levels of a column with lists mean. Each value has two: the repetition level is 0 at the start of a row, 1 if the outermost list goes on, 2 if that's the
+/// one inside of it, and so on. The definition level says how much of what's around the value is there.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Nesting {
+    /// The definition level of a value that isn't null.
+    pub value: u8,
+    /// For each list, the outermost first.
+    pub lists: Vec<ListLevels>,
+}
+
+/// From which definition level a list isn't null, and from which it isn't empty.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ListLevels {
+    pub present: u8,
+    pub filled: u8,
+}
+
+/// The most lists in lists that a column can have. Each of them can add two levels, which have to fit in a byte.
+const MOST_NESTED: usize = 60;
 
 /// How a file stores the values of a column, unless they are delta-packed. If they are bytes and stand for decimals, the
 /// most significant one comes first.
@@ -78,6 +100,24 @@ struct Statistics {
     max_text: Option<(u32, u32)>,
 }
 
+/// The smallest or largest value as a number. This is always inlined, because every query reads the bounds of all columns in all row groups.
+#[inline(always)]
+fn bound(bytes: Option<&[u8]>, ty: i64) -> Option<i64> {
+    let bytes = bytes?;
+    // A bound that is NaN doesn't say anything.
+    let order = |bits: i64, stored: ColumnType| Some(float_order(bits, stored)).filter(|order| *order <= stored.infinity());
+    match ty {
+        BOOLEAN => bytes.first().map(|byte| (*byte != 0) as i64),
+        INT32 => bytes.try_into().map(|b| i32::from_le_bytes(b) as i64).ok(),
+        INT64 => bytes.try_into().map(i64::from_le_bytes).ok(),
+        FLOAT => bytes.try_into().ok().and_then(|b| order(i32::from_le_bytes(b) as i64, ColumnType::Int32)),
+        DOUBLE => bytes.try_into().ok().and_then(|b| order(i64::from_le_bytes(b), ColumnType::Int64)),
+        // Writers don't agree on their order.
+        INT96 => None,
+        _ => Some(big_endian(bytes)),
+    }
+}
+
 impl Statistics {
     /// `ty` is the number of the physical type.
     fn parse(r: &mut Reader, ty: i64) -> Self {
@@ -109,21 +149,9 @@ impl Statistics {
             }
             *bound = Some(r.bytes(len));
         }
-        // A bound that is NaN doesn't say anything.
-        let order = |bits: i64, stored: ColumnType| Some(float_order(bits, stored)).filter(|order| *order <= stored.infinity());
-        let number = |bytes: &[u8]| match ty {
-            BOOLEAN => bytes.first().map(|byte| (*byte != 0) as i64),
-            INT32 => bytes.try_into().map(|b| i32::from_le_bytes(b) as i64).ok(),
-            INT64 => bytes.try_into().map(i64::from_le_bytes).ok(),
-            FLOAT => bytes.try_into().ok().and_then(|b| order(i32::from_le_bytes(b) as i64, ColumnType::Int32)),
-            DOUBLE => bytes.try_into().ok().and_then(|b| order(i64::from_le_bytes(b), ColumnType::Int64)),
-            // Writers don't agree on their order.
-            INT96 => None,
-            _ => Some(big_endian(bytes)),
-        };
         // Older writers only have the older fields. For bytes, they didn't agree on the order.
         let older = if matches!(ty, BOOLEAN | INT32 | INT64) { older } else { [None; 2] };
-        let [max, min] = [0, 1].map(|i| newer[i].or(older[i]).and_then(number));
+        let (max, min) = (bound(newer[0].or(older[0]), ty), bound(newer[1].or(older[1]), ty));
         let [max_text, min_text] = places;
         Statistics { min, max, nulls, are_exact: exact == 2, min_text, max_text }
     }
@@ -176,18 +204,29 @@ impl Metadata {
         let (mut at, mut leaf) = (1, 0);
         for _ in 0..elements.first().map_or(0, |root| root.children) {
             let element = element_at(&elements, at);
+            let mut nesting = Nesting { value: 0, lists: vec![] };
+            let (ty, values) = match nesting.column(&elements, at) {
+                Ok((ty, values)) => (Ok(ty), values),
+                Err(reason) => (Err(reason), element),
+            };
+            let nesting = Some(nesting).filter(|nesting| ty.is_ok() && !nesting.lists.is_empty());
+            let is_nested = nesting.is_some();
             columns.push(FileColumn {
                 name: element.name.clone(),
-                ty: element.column_type(),
-                physical: element.physical_type(),
-                unit: element.unit(),
+                ty,
+                physical: values.physical_type(),
+                unit: values.unit(),
                 optional: element.repetition == Some(1),
+                nesting,
                 leaf,
             });
-            if let Some(unit) = element.unit() {
+            if is_nested {
+                // They are about the values, and not about the lists.
+                row_groups.iter_mut().for_each(|group| group.chunk_mut(leaf).statistics = Statistics::default());
+            } else if let Some(unit) = element.unit() {
                 row_groups.iter_mut().for_each(|group: &mut RowGroup| group.chunk_mut(leaf).statistics.in_microseconds(unit));
             }
-            if element.column_type().is_ok() {
+            if ty.is_ok() {
                 let has_more_nulls = |group: &mut RowGroup| group.chunk_mut(leaf).statistics.nulls.is_some_and(|nulls| nulls > group.rows);
                 require(!row_groups.iter_mut().any(has_more_nulls), "a column has more nulls than rows");
             }
@@ -238,6 +277,8 @@ enum Meaning {
     Timestamp(Option<TimeUnit>),
     Nanoseconds,
     Decimal(Decimal),
+    /// What's in it are the values of a list.
+    List,
     Other,
 }
 
@@ -253,6 +294,7 @@ impl Meaning {
             // Also enumerations.
             0 | 4 => Meaning::Text,
             19 => Meaning::Json,
+            3 => Meaning::List,
             5 => Meaning::Decimal(decimal),
             6 => Meaning::Date,
             9 => Meaning::Timestamp(Some(TimeUnit::Milliseconds)),
@@ -268,8 +310,12 @@ impl Meaning {
         let mut field = Field::default();
         while r.next(&mut field) {
             match field.id {
-                1 | 4 | 12 => {
-                    meaning = if field.id == 12 { Meaning::Json } else { Meaning::Text };
+                1 | 3 | 4 | 12 => {
+                    meaning = match field.id {
+                        3 => Meaning::List,
+                        12 => Meaning::Json,
+                        _ => Meaning::Text,
+                    };
                     r.skip(field.kind);
                 }
                 5 => meaning = Meaning::decimal(r),
@@ -375,10 +421,6 @@ impl SchemaElement {
 
     fn column_type(&self) -> std::result::Result<Type, &'static str> {
         const UNKNOWN: &str = "whose type can't be read yet";
-        let is_repeated = self.repetition == Some(2);
-        if self.children > 0 || is_repeated {
-            return Err("which is nested");
-        }
         let meaning = self.meaning()?;
         match (self.physical.ok_or(UNKNOWN)?, meaning) {
             (BOOLEAN, Meaning::Itself) => Ok(Type::Boolean),
@@ -427,6 +469,59 @@ const FLOAT: i64 = 4;
 const DOUBLE: i64 = 5;
 const BYTE_ARRAY: i64 = 6;
 const FIXED_LEN_BYTE_ARRAY: i64 = 7;
+
+const NESTED: &str = "which is nested";
+
+impl Nesting {
+    /// The type of a column, and the element with its values. Everything in it has to be a list, except for these.
+    fn column<'a>(&mut self, elements: &'a [SchemaElement], at: usize) -> std::result::Result<(Type, &'a SchemaElement), &'static str> {
+        let element = element_at(elements, at);
+        match element.repetition {
+            // Without a declaration, it's still a list, but neither the list nor a value can be null.
+            Some(2) if element.children == 0 => return self.list(|nesting| nesting.values(element)),
+            Some(2) => return Err(NESTED),
+            Some(1) => self.value += 1,
+            _ => {}
+        }
+        self.content(elements, at)
+    }
+
+    /// The same, but it's known already whether the column can be null.
+    fn content<'a>(&mut self, elements: &'a [SchemaElement], at: usize) -> std::result::Result<(Type, &'a SchemaElement), &'static str> {
+        let element = element_at(elements, at);
+        if element.children == 0 {
+            return self.values(element);
+        }
+        if element.children != 1 || element.meaning()? != Meaning::List {
+            return Err(NESTED);
+        }
+        let repeated = element_at(elements, at + 1);
+        match (repeated.repetition, repeated.children) {
+            (Some(2), 0) => self.list(|nesting| nesting.values(repeated)),
+            // In files from Avro, the values can be lists right away.
+            (Some(2), 1) if repeated.meaning()? == Meaning::List => self.list(|nesting| nesting.content(elements, at + 1)),
+            // Older writers had structs with these names, and a single field.
+            (Some(2), 1) if repeated.name != "array" && repeated.name != format!("{}_tuple", element.name) => {
+                self.list(|nesting| if element_at(elements, at + 2).repetition == Some(2) { Err(NESTED) } else { nesting.column(elements, at + 2) })
+            }
+            _ => Err(NESTED),
+        }
+    }
+
+    fn list<'a>(&mut self, values: impl FnOnce(&mut Self) -> std::result::Result<(Type, &'a SchemaElement), &'static str>) -> std::result::Result<(Type, &'a SchemaElement), &'static str> {
+        if self.lists.len() == MOST_NESTED {
+            return Err("which has too many lists in lists");
+        }
+        self.lists.push(ListLevels { present: self.value, filled: self.value + 1 });
+        self.value += 1;
+        let (of, element) = values(self)?;
+        Ok((Type::list(of), element))
+    }
+
+    fn values<'a>(&self, element: &'a SchemaElement) -> std::result::Result<(Type, &'a SchemaElement), &'static str> {
+        Ok((element.column_type()?, element))
+    }
+}
 
 /// Moves past an element with everything nested in it, and returns how many columns that was.
 fn skip_element(elements: &[SchemaElement], at: &mut usize) -> usize {
@@ -554,7 +649,7 @@ impl RowGroup {
     }
 
     /// The pages of a column, given the bytes in its range.
-    pub fn pages<'a>(&self, leaf: usize, optional: bool, data: &'a [u8]) -> Result<Vec<Page<'a>>> {
+    pub fn pages<'a>(&self, leaf: usize, levels: HasLevels, data: &'a [u8]) -> Result<Vec<Page<'a>>> {
         let codec = match self.chunks[leaf].codec {
             0 => None,
             1 => Some(Codec::Snappy),
@@ -565,7 +660,7 @@ impl RowGroup {
         let mut pages: Vec<Page> = vec![];
         let mut rows = 0;
         while !reader.is_empty() {
-            let Some(page) = Page::parse(&mut reader, optional, codec)? else { continue };
+            let Some(page) = Page::parse(&mut reader, levels, codec)? else { continue };
             let is_dictionary = matches!(page.kind, PageKind::Dictionary);
             require(!is_dictionary || pages.is_empty(), "there's a dictionary after other pages");
             rows += if is_dictionary { 0 } else { page.values };
@@ -615,7 +710,10 @@ pub enum Codec {
 
 pub struct Page<'a> {
     pub kind: PageKind<'a>,
-    /// The number of values in a dictionary, or rows including nulls in a data page.
+    /// The repetition levels, unless they are at the start of the data. Only columns with lists have them.
+    pub repetition: &'a [u8],
+    /// The number of values in a dictionary, or rows including nulls in a data page. In a column with lists, it's the number of
+    /// their values, and one for each list that's null or empty.
     pub values: usize,
     /// What's left after `kind`.
     pub data: &'a [u8],
@@ -637,13 +735,22 @@ pub enum PageKind<'a> {
     V2(Encoding, &'a [u8]),
 }
 
+/// Which kinds of levels a column has.
+#[derive(Clone, Copy, Default)]
+pub struct HasLevels {
+    pub repetition: bool,
+    pub definition: bool,
+}
+
 /// The part of a page header that depends on the kind of page.
 #[derive(Default)]
 struct PageBody {
     values: usize,
     encoding: i64,
-    level_encoding: i64,
-    levels_len: usize,
+    /// For both kinds of levels, whether they have the encoding that everybody uses today.
+    are_usual: HasLevels,
+    definition_len: usize,
+    repetition_len: usize,
     is_compressed: bool,
 }
 
@@ -652,14 +759,16 @@ impl PageBody {
     fn parse(r: &mut Reader, kind: i64) -> Self {
         const V1: i64 = 5;
         const V2: i64 = 8;
-        let mut body = PageBody { is_compressed: true, level_encoding: 3, ..Default::default() };
+        let mut body = PageBody { is_compressed: true, are_usual: HasLevels { repetition: true, definition: true }, ..Default::default() };
         let mut field = Field::default();
         while r.next(&mut field) {
             match (kind, field.id) {
                 (_, 1) => body.values = r.size(),
                 (V1, 2) | (V2, 4) => body.encoding = r.zigzag(),
-                (V1, 3) => body.level_encoding = r.zigzag(),
-                (V2, 5) => body.levels_len = r.size(),
+                (V1, 3) => body.are_usual.definition = r.zigzag() == 3,
+                (V1, 4) => body.are_usual.repetition = r.zigzag() == 3,
+                (V2, 5) => body.definition_len = r.size(),
+                (V2, 6) => body.repetition_len = r.size(),
                 (V2, 7) => body.is_compressed = field.kind.is_true(),
                 _ => r.skip(field.kind),
             }
@@ -670,7 +779,7 @@ impl PageBody {
 
 impl<'a> Page<'a> {
     /// Reads the next page. Returns `None` for kinds that readers may ignore.
-    fn parse(reader: &mut Reader<'a>, optional: bool, codec: Option<Codec>) -> Result<Option<Self>> {
+    fn parse(reader: &mut Reader<'a>, levels: HasLevels, codec: Option<Codec>) -> Result<Option<Self>> {
         let (mut kind, mut uncompressed_len, mut len) = (0, 0, 0);
         let mut body = PageBody::default();
         let mut field = Field::default();
@@ -688,24 +797,28 @@ impl<'a> Page<'a> {
         let after = reader.data.len() - reader.pos;
         let values = body.values;
         Ok(Some(match kind {
-            // Required columns have no levels, but parquet-java still says that they have this encoding.
-            0 if optional && body.level_encoding != 3 => {
-                return Err(Error::File("the old encoding of definition levels is not supported".into()));
+            // Columns without these levels don't have them, but parquet-java still says that they have this encoding.
+            0 if levels.definition && !body.are_usual.definition || levels.repetition && !body.are_usual.repetition => {
+                return Err(Error::File("the old encoding of levels is not supported".into()));
             }
-            0 => Page { kind: PageKind::V1(encoding(body.encoding)?), values, data, before, after, codec, uncompressed_len, is_sampled: false },
-            2 => Page { kind: PageKind::Dictionary, values, data, before, after, codec, uncompressed_len, is_sampled: false },
+            0 => Page { kind: PageKind::V1(encoding(body.encoding)?), repetition: &[], values, data, before, after, codec, uncompressed_len, is_sampled: false },
+            2 => Page { kind: PageKind::Dictionary, repetition: &[], values, data, before, after, codec, uncompressed_len, is_sampled: false },
             3 => {
-                require(body.levels_len <= len.min(uncompressed_len), "the levels are longer than their page");
-                let (levels, data) = data.split_at(body.levels_len);
+                // None of these numbers has more than 31 bits.
+                let levels_len = body.repetition_len + body.definition_len;
+                require(levels_len <= len.min(uncompressed_len), "the levels are longer than their page");
+                let (levels, data) = data.split_at(levels_len);
+                let (repetition, definition) = levels.split_at(body.repetition_len);
                 Page {
-                    kind: PageKind::V2(encoding(body.encoding)?, levels),
+                    kind: PageKind::V2(encoding(body.encoding)?, definition),
+                    repetition,
                     values,
                     data,
-                    before: before + levels.len(),
+                    before: before + levels_len,
                     after,
                     // parquet-java doesn't compress pages without values, but doesn't say so.
                     codec: codec.filter(|_| body.is_compressed && !data.is_empty()),
-                    uncompressed_len: uncompressed_len - levels.len(),
+                    uncompressed_len: uncompressed_len - levels_len,
                     is_sampled: false,
                 }
             }
@@ -803,7 +916,7 @@ mod tests {
         // The type of page, its length twice, and then the values, the encoding, and the encoding of both
         // kinds of levels.
         let page = [0x15, 0, 0x15, 8, 0x15, 8, 0x2c, 0x15, 2, 0x15, 0, 0x15, 8, 0x15, 8, 0, 0, 7, 0, 0, 0];
-        let read = |optional| Page::parse(&mut Reader::new(&page), optional, None);
+        let read = |definition| Page::parse(&mut Reader::new(&page), HasLevels { repetition: false, definition }, None);
         assert_eq!(read(false).unwrap().unwrap().data, [7, 0, 0, 0]);
         assert!(read(true).is_err());
     }
@@ -815,7 +928,7 @@ mod tests {
         // The type of page, its length twice, and then the rows, the nulls, the rows again, the encoding, the
         // length of both kinds of levels, and that it's compressed.
         let page = [0x15, 6, 0x15, 4, 0x15, 4, 0x5c, 0x15, 10, 0x15, 10, 0x15, 10, 0x15, 0, 0x15, 4, 0x15, 0, 0x11, 0, 0, 10, 0];
-        let page = Page::parse(&mut Reader::new(&page), true, Some(Codec::Snappy)).unwrap().unwrap();
+        let page = Page::parse(&mut Reader::new(&page), HasLevels { repetition: false, definition: true }, Some(Codec::Snappy)).unwrap().unwrap();
         assert!(matches!(page.kind, PageKind::V2(Encoding::Plain, [10, 0])));
         assert!(page.data.is_empty() && page.codec.is_none());
     }

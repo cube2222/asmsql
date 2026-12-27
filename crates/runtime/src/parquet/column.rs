@@ -14,7 +14,7 @@ use crate::{
     kernels::decode,
     sink::BATCH,
 };
-use compiler::{ColumnBatch, Decoder, DeltaState, MAX_CODE_WIDTH, MAX_DECIMAL_BYTES, ROWS_PER_STEP, Text, TimeUnit};
+use compiler::{ColumnBatch, Decoder, DeltaState, MAX_CODE_WIDTH, MAX_DECIMAL_BYTES, ROWS_PER_STEP, Text, TimeUnit, levels::PACKED_SLACK};
 use std::{
     array::from_fn,
     ptr::{null, null_mut},
@@ -188,10 +188,27 @@ impl<'a> ColumnReader<'a> {
     /// Opens the next page. Nothing of the one before can be used anymore, as its buffers are reused.
     fn next_page(&mut self) -> OpenPage<'a> {
         let page = self.pages.next(self.page);
-        let (PageKind::V1(encoding) | PageKind::V2(encoding, _)) = page.kind else { unreachable!("only the first page can be a dictionary") };
-        require(encoding.is_for(self.physical), "a page has an encoding that isn't for its type");
-        let open = if encoding == Encoding::DeltaBytes { Page::open_whole } else { Page::open };
-        let (levels, mut content) = open(&page, self.optional, self.levels, self.page);
+        let (levels, content) = page.open(self.optional, self.levels, self.how(&page), self.page);
+        OpenPage { rows: page.values, levels: levels.map(Levels::new), values: self.values_of(&page, content) }
+    }
+
+    /// Opens the next page of a column with lists, and returns its levels. After that, this only reads values that aren't null. With `only_levels`, there are no
+    /// values to read.
+    pub fn next_nested(&mut self, levels: &mut [Vec<u8>; 2], only_levels: bool) -> Option<NestedPage<'a>> {
+        let page = self.pages.next_if_any(self.page)?;
+        let how = if only_levels { Opening::InSteps } else { self.how(&page) };
+        let (levels, content) = page.open_nested(levels, how, self.page);
+        self.open = (!only_levels).then(|| OpenPage { rows: page.values, levels: None, values: self.values_of(&page, content) });
+        Some(NestedPage { values: page.values, levels })
+    }
+
+    fn how(&self, page: &Page) -> Opening {
+        require(page.encoding().is_for(self.physical), "a page has an encoding that isn't for its type");
+        if page.encoding() == Encoding::DeltaBytes { Opening::Whole } else { Opening::InSteps }
+    }
+
+    fn values_of(&mut self, page: &Page<'a>, mut content: Content<'a>) -> Values<'a> {
+        let encoding = page.encoding();
         let encoded = match encoding {
             Encoding::Plain if self.physical == Physical::Bit => Encoded::Dictionary(Codes::bits()),
             Encoding::Plain => Encoded::plain(self.ty, self.physical),
@@ -229,7 +246,7 @@ impl<'a> ColumnReader<'a> {
                 Encoded::plain(self.ty, self.physical)
             }
         };
-        OpenPage { rows: page.values, levels: levels.map(Levels::new), values: Values::new(self.ty, encoded, content) }
+        Values::new(self.ty, encoded, content)
     }
 
     /// Moves on without looking at these rows. What was read before isn't valid anymore.
@@ -631,36 +648,70 @@ impl Run {
     }
 }
 
+/// How to open a page.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Opening {
+    /// It's decompressed in several steps if it's part of a sample, and long literals stay where they are.
+    InSteps,
+    /// The content is in one piece.
+    Whole,
+}
+
+/// A page of a column with lists.
+pub struct NestedPage<'a> {
+    /// How many values it has, which includes null and empty lists.
+    pub values: usize,
+    /// The repetition levels, and the definition levels. There are [`PACKED_SLACK`] more bytes after each of them.
+    pub levels: [&'a [u8]; 2],
+}
+
+const _: () = assert!(PACKED_SLACK <= PADDING);
+
 impl<'a> Page<'a> {
+    pub fn encoding(&self) -> Encoding {
+        let (PageKind::V1(encoding) | PageKind::V2(encoding, _)) = self.kind else { unreachable!("only the first page can be a dictionary") };
+        encoding
+    }
+
     /// The definition levels, if the column is optional, and the content after them. The buffers must not be used for
     /// anything else while these are.
-    pub fn open(&self, optional: bool, levels: &mut Vec<u8>, buffer: &mut PageBuffer) -> (Option<&'a [u8]>, Content<'a>) {
+    pub fn open(&self, optional: bool, levels: &mut Vec<u8>, how: Opening, buffer: &mut PageBuffer) -> (Option<&'a [u8]>, Content<'a>) {
+        let mut content = self.content(how, buffer);
+        let levels = match self.kind {
+            PageKind::V1(_) if optional => Some(read_levels(&mut content, levels)),
+            PageKind::V2(_, levels) if optional => Some(levels),
+            _ => None,
+        };
+        (levels, content)
+    }
+
+    /// The same with both kinds of levels, which every column with lists has.
+    pub fn open_nested(&self, levels: &mut [Vec<u8>; 2], how: Opening, buffer: &mut PageBuffer) -> ([&'a [u8]; 2], Content<'a>) {
+        let mut content = self.content(how, buffer);
+        let levels = match self.kind {
+            PageKind::V2(_, definition) => [self.repetition, definition],
+            _ => levels.each_mut().map(|levels| read_levels(&mut content, levels)),
+        };
+        (levels, content)
+    }
+
+    fn content(&self, how: Opening, buffer: &mut PageBuffer) -> Content<'a> {
         let first_step = if self.is_sampled { FIRST_STEP } else { usize::MAX };
-        let content = unsafe { Content::in_steps(self, first_step, buffer) };
-        self.split(optional, levels, content)
+        unsafe { if how == Opening::Whole { Content::whole(self, buffer) } else { Content::in_steps(self, first_step, buffer) } }
     }
+}
 
-    /// The same, but the content is in one piece.
-    pub fn open_whole(&self, optional: bool, levels: &mut Vec<u8>, buffer: &mut PageBuffer) -> (Option<&'a [u8]>, Content<'a>) {
-        let content = unsafe { Content::whole(self, buffer) };
-        self.split(optional, levels, content)
-    }
-
-    fn split(&self, optional: bool, levels: &mut Vec<u8>, mut content: Content<'a>) -> (Option<&'a [u8]>, Content<'a>) {
-        match self.kind {
-            PageKind::V1(_) if optional => {
-                let mut len = [0; 4];
-                content.copy_to(&mut len);
-                let len = u32::from_le_bytes(len) as usize;
-                require(len <= content.len(), "the levels are longer than their page");
-                levels.resize(len, 0);
-                content.copy_to(levels);
-                (Some(unsafe { from_raw_parts(levels.as_ptr(), levels.len()) }), content)
-            }
-            PageKind::V2(_, levels) if optional => (Some(levels), content),
-            _ => (None, content),
-        }
-    }
+/// Copies levels that come after their length.
+fn read_levels<'a>(content: &mut Content, levels: &mut Vec<u8>) -> &'a [u8] {
+    let mut len = [0; 4];
+    content.copy_to(&mut len);
+    let len = u32::from_le_bytes(len) as usize;
+    require(len <= content.len(), "the levels are longer than their page");
+    levels.resize(len + PACKED_SLACK, 0);
+    let (used, slack) = levels.split_at_mut(len);
+    content.copy_to(used);
+    slack.fill(0);
+    unsafe { from_raw_parts(levels.as_ptr(), len) }
 }
 
 impl Encoded<'_> {
@@ -1010,7 +1061,7 @@ mod tests {
         for batch in [1, 3, 8, 28] {
             let pages = pages.iter().map(|(kind, values, data)| {
                 let data = &data[..data.len() - PADDING];
-                Page { kind: *kind, values: *values, data, before: 0, after: 0, uncompressed_len: data.len(), codec: None, is_sampled: false }
+                Page { kind: *kind, repetition: &[], values: *values, data, before: 0, after: 0, uncompressed_len: data.len(), codec: None, is_sampled: false }
             });
             let mut buffers = Buffers::default();
             let mut reader = ColumnReader::new(ColumnType::Int32, Physical::Int32, None, true, pages.collect(), &mut buffers);
@@ -1041,7 +1092,7 @@ mod tests {
             let runs = [&((header.len() + bits.len()) as u32).to_le_bytes()[..], &header, &bits].concat();
             for (encoding, data) in [(Encoding::Plain, &bits), (Encoding::Runs, &runs)] {
                 let padded = [&data[..], &[0xff; PADDING]].concat();
-                let page = || Page { kind: PageKind::V1(encoding), values: values.len(), data: &padded[..data.len()], before: 0, after: 0, uncompressed_len: data.len(), codec: None, is_sampled: false };
+                let page = || Page { kind: PageKind::V1(encoding), repetition: &[], values: values.len(), data: &padded[..data.len()], before: 0, after: 0, uncompressed_len: data.len(), codec: None, is_sampled: false };
                 let mut buffers = Buffers::default();
                 let mut reader = ColumnReader::new(ColumnType::Int32, Physical::Bit, None, false, vec![page(), page()], &mut buffers);
                 let mut read = vec![];

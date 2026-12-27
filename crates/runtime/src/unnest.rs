@@ -69,6 +69,8 @@ struct Shared<'a> {
     types: Vec<ColumnType>,
     lists: Vec<List>,
     keeps_rows: bool,
+    /// Whether it matters which row a value is from.
+    needs_rows: bool,
     /// Functions of the values. Those of the rows are calculated below.
     functions: TextKernels<'a>,
     /// How many rows all threads have made so far.
@@ -91,11 +93,21 @@ impl<'a> Shared<'a> {
             let of = lists::values_of(list.ty).expect("it's a list");
             List { column: *column, ty: of.stored(), kernel: compile(|| unnest(of, padded)) }
         });
-        Shared { columns: &below.columns, types: below.scan.columns.iter().map(|column| column.ty).collect(), lists: lists.collect(), keeps_rows: of.keeps_rows, functions: TextKernels::new(&scan.columns, memory), rows: AtomicUsize::new(0) }
+        let needs_rows = below.columns.iter().flatten().any(|column| !matches!(column, UnnestColumn::Item(_)));
+        Shared { columns: &below.columns, types: below.scan.columns.iter().map(|column| column.ty).collect(), lists: lists.collect(), keeps_rows: of.keeps_rows, needs_rows, functions: TextKernels::new(&scan.columns, memory), rows: AtomicUsize::new(0) }
     }
 
     fn is_padded(&self) -> bool {
         self.lists.len() > 1 || self.keeps_rows
+    }
+
+    /// Passes on some values. `before` is which row the first one belongs to, and how many of the values of its list came before.
+    fn pass_on(&self, buffers: &mut Buffers, columns: &mut dyn Columns, before: (usize, usize), count: usize, inner: &mut impl Sink) -> Result<()> {
+        if self.rows.fetch_add(count, Relaxed) + count > Unnested::MOST_ROWS {
+            return Err(Error::TooManyRows);
+        }
+        buffers.results.iter_mut().for_each(Results::start_batch);
+        unsafe { inner.batch(&mut UnnestBatch { shared: self, buffers, columns, before, count }, count) }
     }
 }
 
@@ -127,7 +139,8 @@ struct Values {
     values: Vec<u8>,
     present: Vec<u8>,
     valid: Vec<u8>,
-    has_nulls: bool,
+    /// Where they are now.
+    all: Option<ColumnBatch>,
 }
 
 // The pointers are only used by the thread that has them.
@@ -162,6 +175,20 @@ impl<S: Sink> Sink for UnnestSink<'_, S> {
     unsafe fn batch(&mut self, columns: &mut dyn Columns, rows: usize) -> Result<()> {
         let UnnestSink { shared, buffers, inner } = self;
         buffers.rows.fill(None);
+        if !shared.is_padded() && let Some(mut next) = columns.list_values(shared.lists[0].column, shared.needs_rows.then_some(&mut buffers.parents[..]))? {
+            let mut before = (0, 0);
+            while next.count > 0 {
+                buffers.values[0].all = Some(next.values);
+                shared.pass_on(buffers, columns, before, next.count, inner)?;
+                if shared.needs_rows {
+                    let last = buffers.parents[next.count - 1];
+                    let same = buffers.parents[..next.count].iter().rev().take_while(|row| **row == last).count();
+                    before = (last as usize, same + if same == next.count && before.0 == last as usize { before.1 } else { 0 });
+                }
+                next = columns.list_values(shared.lists[0].column, shared.needs_rows.then_some(&mut buffers.parents[..]))?.expect("the first ones were there");
+            }
+            return Ok(());
+        }
         let mut states = vec![];
         for (list, texts) in shared.lists.iter().zip(&mut buffers.texts) {
             let all = columns.all(list.column)?;
@@ -191,19 +218,17 @@ impl<S: Sink> Sink for UnnestSink<'_, S> {
             for ((state, list), values) in states.iter_mut().zip(&shared.lists).zip(&mut buffers.values) {
                 (state.counts, state.parents, state.values, state.present) = (buffers.counts.as_ptr(), buffers.parents.as_mut_ptr(), values.values.as_mut_ptr(), values.present.as_mut_ptr());
                 count = unsafe { list.kernel.function::<UnnestFn>()(state) };
-                values.has_nulls = state.has_nulls != 0;
-                if values.has_nulls {
+                let mut all = ColumnBatch { values: values.values.as_ptr(), valid: null() };
+                if state.has_nulls != 0 {
                     values.valid.clear();
                     values.valid.extend(values.present[..count].chunks(8).map(|bits| bits.iter().rev().fold(0, |byte, bit| byte << 1 | bit)));
                     values.valid.resize(count.div_ceil(64) * 8, 0);
+                    all.valid = values.valid.as_ptr();
                 }
-            }
-            if shared.rows.fetch_add(count, Relaxed) + count > Unnested::MOST_ROWS {
-                return Err(Error::TooManyRows);
+                values.all = Some(all);
             }
             if count > 0 {
-                buffers.results.iter_mut().for_each(Results::start_batch);
-                unsafe { inner.batch(&mut UnnestBatch { shared, buffers, columns, before, count }, count)? };
+                shared.pass_on(buffers, columns, before, count, inner)?;
             }
             if count < BATCH {
                 return Ok(());
@@ -251,8 +276,7 @@ impl UnnestBatch<'_, '_> {
                 }
             }
             UnnestColumn::Item(list) => {
-                let of = &buffers.values[*list];
-                let mut all = ColumnBatch { values: of.values.as_ptr(), valid: if of.has_nulls { of.valid.as_ptr() } else { null() } };
+                let mut all = buffers.values[*list].all.expect("they were read already");
                 if let Some(positions) = positions {
                     all = buffers.picked[column].pick(all, shared.lists[*list].ty, positions);
                 }

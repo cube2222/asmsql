@@ -12,9 +12,9 @@ use crate::{
 };
 use backend::Kernel;
 use compiler::{
-    CONCAT_SLACK, ColumnBatch, ColumnType, CompareFn, Comparison, Decoder, GroupState, Made, MadeOf, OverTable, PipelineColumn, ROWS_PER_STEP, RowFn, Scan, TEXT_SLACK, Text, TextFn, TextFunction,
+    CONCAT_SLACK, ColumnBatch, ColumnType, CompareFn, Comparison, ConstantText, Decoder, GroupState, Made, MadeOf, OverTable, PipelineColumn, ROWS_PER_STEP, RowFn, Scan, TEXT_SLACK, Text, TextFn, TextFunction,
     TextWork, WorkSize, run_text,
-    compare_columns,
+    compare_columns, lists::Needs,
 };
 use std::{
     ops::Range,
@@ -41,6 +41,18 @@ pub trait Columns {
     /// them. After the numbers of the rows come 7 more that are 0. If they are the last ones, no other column of the batch is
     /// needed in more rows. Rows that weren't among those of an earlier call for the same batch never come back.
     fn some(&mut self, column: usize, rows: &[u32], are_last: bool) -> Result<Option<ColumnBatch>>;
+
+    /// The values of the lists in a column, without the lists around them. Each call returns the next ones of the batch, up to 2,048, and writes the row of each if
+    /// that's needed. There has to be room for one more. After the last one, there are none. `None` if the lists have to be read, which is clear after the first call.
+    fn list_values(&mut self, _column: usize, _rows: Option<&mut [u32]>) -> Result<Option<ListValues>> {
+        Ok(None)
+    }
+}
+
+/// See [`Columns::list_values`].
+pub struct ListValues {
+    pub values: ColumnBatch,
+    pub count: usize,
 }
 
 /// The columns of the table that a query reads, by number, with the columns of the query that need each of them. There can
@@ -63,12 +75,38 @@ pub struct TextKernels<'a> {
     kernels: Vec<OnceLock<Kernel>>,
     /// For strings that those can't do.
     others: Vec<OnceLock<Kernel>>,
+    /// For columns with lists of which only one text matters: whether a text is that one.
+    of_values: Vec<OnceLock<ValueKernel>>,
+}
+
+struct ValueKernel {
+    function: TextFunction,
+    kernel: Kernel,
+    other: OnceLock<Kernel>,
 }
 
 impl<'a> TextKernels<'a> {
     pub fn new(columns: &'a [PipelineColumn], memory: &'a QueryMemory) -> Self {
         let kernels = || columns.iter().map(|_| OnceLock::new()).collect();
-        TextKernels { columns, memory, kernels: kernels(), others: kernels() }
+        TextKernels { columns, memory, kernels: kernels(), others: kernels(), of_values: columns.iter().map(|_| OnceLock::new()).collect() }
+    }
+
+    /// Whether a value of a list in this column is the same as a text. It has to be the same one every time.
+    pub fn is_same(&'a self, column: usize, text: &ConstantText) -> TextKernel<'a> {
+        let ValueKernel { function, kernel, other } = self.of_values[column].get_or_init(|| {
+            let function = TextFunction::Equals(text.bytes().into());
+            ValueKernel { kernel: compile(|| function.generate()), function, other: OnceLock::new() }
+        });
+        TextKernel::new(function, kernel, other, self.memory)
+    }
+
+    /// What some functions need to know about the lists in a column, given the columns with their results.
+    pub fn needs(&self, columns: &[usize]) -> Needs {
+        let needs = columns.iter().map(|column| match &self.columns[*column] {
+            PipelineColumn { function: Some(TextFunction::List(function)), of: None, .. } => function.needs(),
+            _ => Needs::All,
+        });
+        needs.reduce(Needs::and).expect("something reads the column")
     }
 
     /// The function that takes the place of a column, if there is one.

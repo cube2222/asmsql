@@ -2,7 +2,7 @@
 
 use backend::{Function, Kernel, Pool};
 use compiler::{
-    JsonFunction, JsonRecord, TEXT_SLACK, Text, TextFn, TextFunction, TextWork, Type, error_bytes,
+    JsonFunction, JsonRecord, TEXT_SLACK, Text, TextFn, TextFunction, TextWork, Type, Zone, error_bytes,
     json_values::{Form, Found, InLine, MISSING, MOST_TOGETHER, Step, find_kernel, is_valid, path},
     lists::{Item, list_of},
     run_text,
@@ -326,6 +326,7 @@ fn values_at_paths() {
         let strings: Vec<Vec<u8>> = nodes.iter().map(|node| format!("{}{}{}", space(&mut random), node.text, space(&mut random)).into_bytes()).collect();
         let steps = some_path(&nodes, &mut random);
         let casts = [
+            Type::TimestampTz(Zone::named("Europe/Warsaw").unwrap()), Type::TimestampTzNs(Zone::named("Asia/Kathmandu").unwrap()),
             Type::Boolean, Type::Int32, Type::Int64, Type::Float32, Type::Float64, Type::Date, Type::Timestamp, Type::TimestampNs, Type::Decimal { digits: 9, scale: 2 }, Type::Decimal { digits: 18, scale: 4 }, Type::Decimal { digits: 4, scale: 0 },
         ].map(Form::Cast);
         let others = [Form::Whole, Form::Length, Form::Kind, Form::IsArray, Form::Values];

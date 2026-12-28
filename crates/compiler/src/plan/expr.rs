@@ -2,11 +2,12 @@
 
 use super::{Arithmetic, Bounds, Column, Comparison, Exact, Type, conversion_can_fail, converted, float_order};
 use crate::{
-    ConstantText, End, FloatFunction, JsonFunction, ListFunction, Nulls, RowFunction, TextFunction, TextRange,
+    ConstantText, End, FloatFunction, JsonFunction, ListFunction, Nulls, RowFunction, TextFunction, TextRange, ZoneFunction, ZoneKind,
     calendar::{self, DateFunction},
     json_values::{self, Found}, lists::{Item, ListKind, list_of}, parse_text,
     print::{padded, printed},
     text::unreadable,
+    zones::printed_offset,
 };
 use std::{collections::BTreeSet, sync::Arc};
 
@@ -62,6 +63,8 @@ pub enum ExprKind {
     Cast(Box<Expr>),
     /// Of a date. Fails if the result is one that doesn't exist.
     OfDate { function: DateFunction, value: Box<Expr> },
+    /// Of a timestamp, together with a time zone. Fails if the type can't have the result.
+    InZone { function: ZoneFunction, value: Box<Expr> },
     /// A number without its sign. Fails if the type can't have it, which is only possible for the smallest integer.
     Abs(Box<Expr>),
     /// Of two floats that have its type.
@@ -311,10 +314,30 @@ impl Expr {
         Expr::second_of_text(TextFunction::Parse { ty, explains }, text)
     }
 
+    /// How far local time is ahead of UTC at a moment, as `+02`.
+    pub fn offset_text(self) -> Expr {
+        let zone = self.ty.zone().expect("it has one");
+        let units = if self.ty.has_nanos() { 1000 } else { 1 };
+        let mut offsets = zone.offsets().into_iter().map(|offset| (offset * units, Expr::text(printed_offset(offset).as_bytes())));
+        let (_, first) = offsets.next().expect("there's at least one");
+        if zone.only_offset().is_some() {
+            return first;
+        }
+        let offset = Expr::in_zone(ZoneFunction { zone, kind: ZoneKind::Offset, units }, self, Type::Int64);
+        offsets.fold(first, |others, (known, text)| Expr::case(Expr::compare(Comparison::Eq, offset.clone(), Expr::constant(known, Type::Int64)), text, others))
+    }
+
+    /// A moment is printed as its local time, and how far that's ahead of UTC.
+    fn printed_parts(self) -> Vec<Expr> {
+        let Some(zone) = self.ty.zone().filter(|_| !matches!(self.kind, ExprKind::Null | ExprKind::Constant(_))) else { return vec![self] };
+        let (units, ty) = (if self.ty.has_nanos() { 1000 } else { 1 }, self.ty.without_zone());
+        vec![Expr::in_zone(ZoneFunction { zone, kind: ZoneKind::ToLocal, units }, self.clone(), ty), self.offset_text()]
+    }
+
     /// Puts constants next to each other together, and leaves out what makes no difference.
     pub fn concat(parts: Vec<Expr>) -> Expr {
         let mut all: Vec<Expr> = vec![];
-        for part in parts {
+        for part in parts.into_iter().flat_map(Expr::printed_parts) {
             let part = match part.kind {
                 ExprKind::Null => return Expr::null(Type::Text),
                 ExprKind::Constant(number) if !part.ty.is_text() => Expr::text(printed(number, part.ty).as_bytes()),
@@ -446,6 +469,10 @@ impl Expr {
         Expr { ty, kind: ExprKind::OfDate { function, value: Box::new(value) } }
     }
 
+    pub fn in_zone(function: ZoneFunction, value: Expr, ty: Type) -> Expr {
+        Expr { ty, kind: ExprKind::InZone { function, value: Box::new(value) } }
+    }
+
     pub fn float_arithmetic(op: Arithmetic, left: Expr, right: Expr) -> Expr {
         Expr { ty: left.ty, kind: ExprKind::FloatArithmetic { op, left: Box::new(left), right: Box::new(right) } }
     }
@@ -502,7 +529,7 @@ impl Expr {
             ExprKind::Arithmetic { left, right, .. } | ExprKind::Compare { left, right, .. } | ExprKind::Extreme { left, right, .. } => vec![left, right],
             ExprKind::Parsed { value, error } => vec![value, error],
             ExprKind::FloatArithmetic { left, right, .. } => vec![left, right],
-            ExprKind::Convert(value) | ExprKind::OfDate { value, .. } | ExprKind::Abs(value) | ExprKind::OfFloat { value, .. } => vec![value],
+            ExprKind::Convert(value) | ExprKind::OfDate { value, .. } | ExprKind::InZone { value, .. } | ExprKind::Abs(value) | ExprKind::OfFloat { value, .. } => vec![value],
             ExprKind::Cast(value) | ExprKind::FloatOrder(value) | ExprKind::Not(value) | ExprKind::IsNull(value) => vec![value],
             ExprKind::In { value, .. } | ExprKind::FromFloatOrder(value) | ExprKind::Rest(value) | ExprKind::OfText { value, .. } | ExprKind::Padded { value, .. } => vec![value],
             ExprKind::EachValue { list, .. } => vec![list],
@@ -536,6 +563,7 @@ impl Expr {
             ExprKind::Convert(value) => ExprKind::Convert(change(value)),
             ExprKind::Abs(value) => ExprKind::Abs(change(value)),
             ExprKind::OfDate { function, value } => ExprKind::OfDate { function: *function, value: change(value) },
+            ExprKind::InZone { function, value } => ExprKind::InZone { function: *function, value: change(value) },
             ExprKind::FloatOrder(value) => ExprKind::FloatOrder(change(value)),
             ExprKind::FromFloatOrder(value) => ExprKind::FromFloatOrder(change(value)),
             ExprKind::Rest(value) => ExprKind::Rest(change(value)),
@@ -593,6 +621,7 @@ impl Expr {
             ExprKind::Abs(_) => Bounds { nullable, ..Exact::from(bounds[0]).abs().within(self.ty.limits()) },
             ExprKind::Cast(_) => Bounds { nullable, ..Exact::from(bounds[0]).within(self.ty.limits()) },
             ExprKind::OfDate { function, .. } => Bounds { nullable, ..Exact::from(function.bounds(bounds[0])).within(self.ty.limits()) },
+            ExprKind::InZone { function, .. } => Bounds { nullable, ..function.bounds(bounds[0]).within(self.ty.limits()) },
             ExprKind::FloatOrder(value) => {
                 let (min, max) = Column::widest(value.ty);
                 let known = if let ExprKind::Column(number) = value.kind { input(number) } else { Bounds::ANY };
@@ -630,6 +659,7 @@ impl Expr {
             ExprKind::Convert(value) => conversion_can_fail(value.ty, self.ty) && !value.is_between(&|end| converted(end, value.ty, self.ty).is_some()),
             ExprKind::Parsed { .. } => true,
             ExprKind::OfDate { function, value } => !Exact::from(function.bounds(value.bounds(input))).fits(self.ty.limits()),
+            ExprKind::InZone { function, value } => !function.bounds(value.bounds(input)).fits(self.ty.limits()),
             ExprKind::EachValue { value, .. } => value.is_fallible(),
             ExprKind::OfRow { function, .. } => function.can_fail(),
             _ => false,
@@ -665,13 +695,13 @@ impl Expr {
             return function.can_fail();
         }
         // Finding the columns of all others would take most of the time for large expressions.
-        if !matches!(self.kind, ExprKind::Arithmetic { .. } | ExprKind::Cast(_) | ExprKind::Abs(_) | ExprKind::Convert(_) | ExprKind::Parsed { .. } | ExprKind::OfDate { .. } | ExprKind::EachValue { .. }) {
+        if !matches!(self.kind, ExprKind::Arithmetic { .. } | ExprKind::Cast(_) | ExprKind::Abs(_) | ExprKind::Convert(_) | ExprKind::Parsed { .. } | ExprKind::OfDate { .. } | ExprKind::InZone { .. } | ExprKind::EachValue { .. }) {
             return false;
         }
         let columns = self.columns();
         self.can_fail_itself(&|number| {
             let column = columns.iter().find(|column| column.kind == ExprKind::Column(number));
-            match (column.map(|column| column.ty), self.ty) {
+            match (column.map(|column| column.ty.without_zone()), self.ty.without_zone()) {
                 (Some(Type::Date), Type::Date | Type::Timestamp) => Bounds::new(-DAYS, DAYS),
                 (Some(Type::Timestamp), Type::Date | Type::Timestamp) => Bounds::new(-DAYS * calendar::DAY, DAYS * calendar::DAY),
                 (ty, _) => ty.map_or(Bounds::ANY, |ty| ty.limits()),
@@ -728,6 +758,8 @@ impl Expr {
             // What isn't picked can't fail.
             ExprKind::Case { condition, then, .. } if is(condition, 1) => return ((**then).clone(), parts[1]),
             ExprKind::Case { condition, otherwise, .. } if is(condition, 0) || condition.kind == ExprKind::Null => return ((**otherwise).clone(), parts[2]),
+            // It's either false or null.
+            ExprKind::Case { condition, otherwise, .. } if parts.len() == 3 && parts[0].max == 0 && !condition.can_fail(input) => return ((**otherwise).clone(), parts[2]),
             // Such as `x IS TRUE`, if it can't be null.
             ExprKind::Case { condition, then, otherwise } if is(then, 1) && is(otherwise, 0) && self.ty == Type::Boolean && !parts[0].nullable => return ((**condition).clone(), parts[0]),
             ExprKind::Parsed { value, error } if is(error, 0) || value.kind == ExprKind::Null => return ((**value).clone(), parts[0]),

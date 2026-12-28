@@ -65,7 +65,7 @@ pub unsafe fn error_at(address: u64) -> Error {
 /// The value of a string. `None` if it can't be converted.
 ///
 /// As in DuckDB, spaces around it don't matter, and numbers are rounded if they have more digits than the type, where half of the last one
-/// goes away from 0. A time zone changes a timestamp to UTC. If it becomes a date, that's the one that is written there.
+/// goes away from 0. A time zone changes a timestamp to UTC, and without one, it's in the zone of the type. If it becomes a date, that's the one that is written there.
 pub fn parse(text: &[u8], ty: Type) -> Option<i64> {
     let text = text.trim_ascii();
     let readable = || str::from_utf8(text).ok();
@@ -75,12 +75,11 @@ pub fn parse(text: &[u8], ty: Type) -> Option<i64> {
         Type::Decimal { scale, .. } => whole_number(text, scale, false),
         Type::Float32 => return Some(readable()?.parse::<f32>().ok()?.to_bits() as i32 as i64),
         Type::Float64 => return Some(readable()?.parse::<f64>().ok()?.to_bits() as i64),
-        Type::Timestamp => moment(readable()?, dates::timestamp, 1),
-        Type::TimestampNs => moment(readable()?, dates::timestamp_ns, 1000),
+        Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_) => moment(readable()?, ty),
         Type::Date => {
             let text = readable()?;
             // If there's a time, that has to exist as well.
-            dates::date(text).or_else(|| moment(text, dates::timestamp, 1).and_then(|_| dates::date(text.split([' ', 'T']).next()?)))
+            dates::date(text).or_else(|| moment(text, Type::Timestamp).and_then(|_| dates::date(text.split([' ', 'T']).next()?)))
         }
         // The text itself is the value.
         Type::Json => return json::is_valid(text).then_some(0),
@@ -128,7 +127,7 @@ pub fn kernel(ty: Type) -> Function {
             numbers::decimal(&mut texts, at, digits, scale);
             texts.into_function()
         }
-        Type::Date | Type::Timestamp | Type::TimestampNs => dates_and_times(ty),
+        Type::Date | Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_) => dates_and_times(ty),
         Type::Boolean => booleans(),
         Type::Json => json::check_kernel(),
         Type::Text | Type::Interval | Type::List(_) => unreachable!("it's text already, or never read"),

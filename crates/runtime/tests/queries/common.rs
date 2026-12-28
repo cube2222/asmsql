@@ -1,7 +1,7 @@
 //! Test data, and DuckDB to compare with.
 
 use compiler::DAY;
-use runtime::{Cancel, ColumnType, Engine, Filtering, GroupOptions, MergeEarly, Options, SortOptions, Strategy, Type, Value};
+use runtime::{Cancel, ColumnType, Engine, Filtering, GroupOptions, MergeEarly, Options, SortOptions, Strategy, Type, Value, Zone};
 use std::{
     io::Write,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
@@ -11,9 +11,13 @@ use std::{
     process::{Command, Stdio},
 };
 
-/// An engine with few threads, because many tests run at once.
+/// For engines in tests: few threads, because many tests run at once, and the time zone that DuckDB has there as well.
+pub fn options() -> Options {
+    Options { threads: 3, time_zone: Zone::utc(), ..Default::default() }
+}
+
 pub fn engine() -> Engine {
-    Engine::new(Options { threads: 3, ..Default::default() })
+    Engine::new(options())
 }
 
 pub const TOO_LONG: &str = "this takes too long";
@@ -44,7 +48,7 @@ pub fn query_in_time(engine: &Engine, sql: &str, seconds: u64) -> runtime::Resul
 
 /// Engines that filter in different ways. Queries can take turns with them.
 pub fn filtering_engines() -> [Engine; 4] {
-    [Filtering::First, Filtering::Together, Filtering::Adaptive, Filtering::AnyOrder].map(|filtering| Engine::new(Options { threads: 3, filtering, ..Default::default() }))
+    [Filtering::First, Filtering::Together, Filtering::Adaptive, Filtering::AnyOrder].map(|filtering| Engine::new(Options { filtering, ..options() }))
 }
 
 /// Engines that group in different ways, which are chosen so that rare cases happen all the time.
@@ -65,7 +69,7 @@ pub fn grouping_engines() -> Vec<(&'static str, Engine)> {
         ("tiny tables, merges early", GroupOptions { merge_early: MergeEarly::Always, ..groups(Strategy::Adaptive, large, all) }),
         ("always direct, merges early", GroupOptions { merge_early: MergeEarly::Always, ..groups(Strategy::Partition, 1, all) }),
     ];
-    let engine = |groups, filtering| Engine::new(Options { threads: 3, groups, filtering, ..Default::default() });
+    let engine = |groups, filtering| Engine::new(Options { groups, filtering, ..self::options() });
     let filtering = [Filtering::Adaptive, Filtering::First, Filtering::Together].into_iter().cycle();
     options.into_iter().zip(filtering).map(|((name, options), filtering)| (name, engine(options, filtering))).collect()
 }
@@ -77,7 +81,7 @@ pub fn sorting_engines() -> Vec<(&'static str, Engine)> {
         ("tiny parts, filters first", SortOptions { part_size: 100, large_texts: 20, ..Default::default() }, Filtering::First),
         ("small digits, all of them", SortOptions { part_size: 1 << 12, digit_bits: 4, moves: 0, ..Default::default() }, Filtering::Together),
     ];
-    let engine = |sort, filtering| Engine::new(Options { threads: 3, sort, filtering, ..Default::default() });
+    let engine = |sort, filtering| Engine::new(Options { sort, filtering, ..self::options() });
     options.into_iter().map(|(name, options, filtering)| (name, engine(options, filtering))).collect()
 }
 
@@ -110,7 +114,7 @@ pub struct TestColumn {
 
 /// The smallest and largest value that a column of this type can have in our tests.
 pub fn limits(ty: Type) -> (i64, i64) {
-    match ty {
+    match ty.without_zone() {
         Type::Boolean => (0, 1),
         // DuckDB can't read its own output for years before 1 or after 9999.
         Type::Date => (-719_162, 2_932_896),
@@ -213,8 +217,16 @@ pub fn constant(number: i64, ty: Type) -> String {
         Type::Date => format!("DATE '{value}'"),
         Type::Timestamp => format!("TIMESTAMP '{value}'"),
         Type::TimestampNs => format!("TIMESTAMP_NS '{value}'"),
+        Type::TimestampTz(_) => format!("TIMESTAMPTZ '{value}'"),
+        Type::TimestampTzNs(_) => format!("TIMESTAMPTZ_NS '{value}'"),
         _ => value.to_string(),
     }
+}
+
+/// A moment as a file can have it, given how we print it in a session in UTC: with an offset, or as local time.
+pub fn written_moment(text: &str, keeps_zone: bool, random: &mut Random) -> String {
+    let local = text.strip_suffix("+00").expect("it's in UTC");
+    local.to_string() + random.pick(if keeps_zone { &["+00", "Z"][..] } else { &["+00", "Z", "Z", "+00:00", ""] })
 }
 
 impl TestColumn {
@@ -256,7 +268,7 @@ impl TestColumn {
     /// Something to calculate with the column, and its type.
     pub fn aggregate(&self, random: &mut Random) -> (String, Type) {
         let name = &self.name;
-        let can_add = !(self.ty.is_float() && name.starts_with("extreme") || matches!(self.ty, Type::Text | Type::Date | Type::Timestamp | Type::TimestampNs));
+        let can_add = !(self.ty.is_float() && name.starts_with("extreme") || matches!(self.ty.without_zone(), Type::Text | Type::Date | Type::Timestamp | Type::TimestampNs));
         match random.below(14) {
             10 if can_add && self.ty != Type::Boolean => (format!("avg(DISTINCT {name})"), Type::Float64),
             11 if can_add => (format!("sum(DISTINCT {name})"), self.sum_type()),
@@ -266,7 +278,7 @@ impl TestColumn {
             2..6 if self.ty.is_float() && !name.starts_with("extreme") => (format!("{}({name})", random.pick(&["sum", "avg"])), Type::Float64),
             _ if self.ty.is_float() || self.ty == Type::Text => (format!("count({name})"), Type::Int64),
             2 => (format!("count({name})"), Type::Int64),
-            _ if matches!(self.ty, Type::Date | Type::Timestamp | Type::TimestampNs) => (format!("max({name})"), self.ty),
+            _ if matches!(self.ty.without_zone(), Type::Date | Type::Timestamp | Type::TimestampNs) => (format!("max({name})"), self.ty),
             3 if self.ty != Type::Boolean => (format!("avg({name})"), Type::Float64),
             _ => (format!("sum({name})"), self.sum_type()),
         }
@@ -656,7 +668,7 @@ fn duckdb_with_errors(script: &str) -> (String, String) {
         .unwrap();
     let mut input = child.stdin.take().unwrap();
     // Several tests run at the same time, and each of them can start this. A random query can also be so large that it would fill the disk.
-    let script = &format!("SET threads = 1;\nSET memory_limit = '2GB';\nSET max_temp_directory_size = '1GB';\n{script}");
+    let script = &format!("SET TimeZone = 'UTC';\nSET threads = 1;\nSET memory_limit = '2GB';\nSET max_temp_directory_size = '1GB';\n{script}");
     // Both sides would wait for each other if nobody reads the output meanwhile.
     let output = std::thread::scope(|scope| {
         scope.spawn(move || input.write_all(script.as_bytes()).unwrap());
@@ -673,6 +685,8 @@ pub fn sql_type(ty: Type) -> String {
         Type::Date => "DATE".into(),
         Type::Timestamp => "TIMESTAMP".into(),
         Type::TimestampNs => "TIMESTAMP_NS".into(),
+        Type::TimestampTz(_) => "TIMESTAMPTZ".into(),
+        Type::TimestampTzNs(_) => "TIMESTAMPTZ_NS".into(),
         Type::Interval => "INTERVAL".into(),
         Type::Decimal { digits, scale } => format!("DECIMAL({digits}, {scale})"),
         Type::Float32 => "FLOAT".into(),

@@ -28,6 +28,12 @@ Bugs that we came across in other engines and libraries while testing ours.
 | [Sums of floats in sliding frames](#sums-of-floats-in-sliding-frames-lose-rows) | DataFusion | Wrong sums | [Related](https://github.com/apache/datafusion/issues/26222), open |
 | [`ROLLUP (1)`](#a-position-in-rollup-isnt-understood) | DataFusion | Wrong value, or an error | None found |
 | [`date_trunc` of nanoseconds](#date_trunc-can-return-a-later-time) | DuckDB | A time that's too late | [Open](https://github.com/duckdb/duckdb/issues/29569) |
+| [`date_trunc` of an hour that comes twice](#date_trunc-of-an-hour-thats-there-twice) | DuckDB | A time that's too late | [Open](https://github.com/duckdb/duckdb/issues/30325) |
+| [Moments `IN` local times](#a-moment-in-a-subquery-with-local-times-ignores-the-time-zone) | DuckDB | Wrong matches | None found |
+| [Moments with nanoseconds next to dates](#moments-with-nanoseconds-ignore-the-time-zone-next-to-dates) | DuckDB | Wrong rows | [Open](https://github.com/duckdb/duckdb/issues/30323) |
+| [`date_diff` from a day without a midnight](#date_diff-is-one-too-small-if-a-day-had-no-midnight) | DuckDB | One too few | None found |
+| [`date_sub` of moments](#date_sub-of-moments-ignores-microseconds) | DuckDB | Off by one | None found |
+| [`to_timestamp` with a time zone](#to_timestamp-of-a-whole-number-is-off-by-the-time-zone) | DataFusion | Hours too early | None found |
 | [`date_diff` of weeks](#date_diff-doesnt-count-the-starts-of-weeks) | DuckDB | One week too few | [Fixed](https://github.com/duckdb/duckdb/issues/4635) in 2022, but it's back |
 | [`round` of a large float](#round-changes-a-number-thats-already-rounded) | Both | Last digit wrong | [Related](https://github.com/duckdb/duckdb/issues/29811), open |
 | [`round` with negative digits](#round-with-a-negative-number-of-digits-is-wrong-for-large-floats) | Both | Last digit wrong | None found |
@@ -39,6 +45,7 @@ Bugs that we came across in other engines and libraries while testing ours.
 | [Subquery within an aggregate](#a-subquery-within-an-aggregate-doesnt-find-the-table-around-it) | DuckDB | Error | None found |
 | [Windows close to the largest number](#windows-fail-close-to-the-largest-bigint) | DuckDB | Error | None found |
 | [Nanoseconds and a date that's far away](#comparing-nanoseconds-with-a-date-thats-far-away-fails) | Both | Error | None found for DuckDB, [related](https://github.com/apache/datafusion/issues/27995) for DataFusion |
+| [Adding a day around a change of the clocks](#adding-a-day-fails-if-that-time-is-skipped-or-comes-twice) | DataFusion | Error | None found |
 
 ## Wrong results
 
@@ -183,6 +190,96 @@ SELECT date_trunc('second', TIMESTAMP_NS '1969-12-31 23:59:59.999999999');
 - **When:** less than half a microsecond is missing to the next second. The timestamp is rounded to microseconds first.
 - **Found:** 2026-12-24.
 - **Issue:** [#29569](https://github.com/duckdb/duckdb/issues/29569), open, with an open [pull request](https://github.com/duckdb/duckdb/pull/30928).
+
+### `date_trunc` of an hour that's there twice
+
+DuckDB:
+
+```sql
+SET TimeZone = 'Europe/Warsaw';
+SELECT date_trunc('hour', TIMESTAMPTZ '2024-10-27 02:30:00+02');
+-- 2024-10-27 02:00:00+01, but should be 2024-10-27 02:00:00+02
+```
+
+- **Right:** the start of an hour can't come after it. PostgreSQL and DataFusion return that.
+- **When:** clocks were set back, so an hour is there twice, and the moment is in the first one. `date_trunc('minute', ...)` and `time_bucket(INTERVAL '1 hour', ...)` are right. `date_diff('hour', ...)` counts such starts, so it's wrong as well.
+- **Found:** 2026-12-28, while writing our own.
+- **Issue:** [#30325](https://github.com/duckdb/duckdb/issues/30325), open since 2026-12-14.
+
+### A moment `IN` a subquery with local times ignores the time zone
+
+DuckDB:
+
+```sql
+SET TimeZone = 'Europe/Warsaw';
+SELECT count(*) FROM (VALUES (TIMESTAMPTZ '2024-07-01 12:00:00+02')) a(t)
+WHERE t IN (SELECT l FROM (VALUES (TIMESTAMP '2024-07-01 12:00:00')) b(l));
+-- 0, but should be 1
+```
+
+- **Right:** `t = l` is true for these two in DuckDB as well, and PostgreSQL returns 1.
+- **When:** the subquery has a `TIMESTAMP`, which is taken for one in UTC. A join with `t = l` is right, and so is `IN (SELECT l::TIMESTAMPTZ ...)`.
+- **Found:** 2026-12-28, by our tests of time zones.
+- **Issue:** none found, on 2026-12-28.
+
+### Moments with nanoseconds ignore the time zone next to dates
+
+DuckDB:
+
+```sql
+SET TimeZone = 'Europe/Warsaw';
+SELECT TIMESTAMPTZ_NS '2024-04-01 00:00:00+02' = DATE '2024-04-01';
+-- false, but should be true
+```
+
+- **Right:** it's true for a `TIMESTAMPTZ`, which goes by the local time.
+- **When:** a `TIMESTAMPTZ_NS` is compared with a date or a `TIMESTAMP`. These are taken for ones in UTC, as in a cast. So filters over files from pandas, which writes nanoseconds, return rows of other hours.
+- **Found:** 2026-12-28, by our tests of time zones.
+- **Issue:** [#30323](https://github.com/duckdb/duckdb/issues/30323), open since 2026-12-14. It's about the casts.
+
+### `date_diff` is one too small if a day had no midnight
+
+DuckDB:
+
+```sql
+SET TimeZone = 'America/Havana';
+SELECT date_diff('quarter', TIMESTAMPTZ '1990-04-02 05:00', TIMESTAMPTZ '1990-07-01 05:00');
+-- 0, but should be 1
+```
+
+- **Right:** a new quarter started on July 1st. Without time zones, it returns 1.
+- **When:** the first year, quarter or month starts on a day when clocks went from 0:00 to 1:00. Then it starts an hour later than the last one, and as the starts are compared, the last part doesn't seem to be over. That's also possible in `America/Sao_Paulo`, `Africa/Casablanca` and some others.
+- **Found:** 2026-12-28, by our tests of time zones.
+- **Issue:** none found, on 2026-12-28.
+
+### `date_sub` of moments ignores microseconds
+
+DuckDB:
+
+```sql
+SELECT date_sub('hour', TIMESTAMPTZ '2024-01-01 02:15:00.000001', TIMESTAMPTZ '2024-01-01 05:15:00');
+-- 3, but should be 2
+```
+
+- **Right:** a microsecond is missing for three hours. It's 2 with `TIMESTAMP`.
+- **When:** less than a millisecond is missing. Without a time zone, it's right.
+- **Found:** 2026-12-28, by our tests of time zones.
+- **Issue:** none found, on 2026-12-28.
+
+### `to_timestamp` of a whole number is off by the time zone
+
+DataFusion:
+
+```sql
+SET datafusion.execution.time_zone = 'Europe/Warsaw';
+SELECT to_timestamp(1719835200), to_timestamp(1719835200.0);
+-- 2024-07-01T12:00:00+02:00, but should be 2024-07-01T14:00:00+02:00 like the second one
+```
+
+- **Right:** the number counts the seconds since 1970 in UTC. PostgreSQL and DuckDB return the same for both.
+- **When:** the argument is a whole number, and the session has a time zone. The time in UTC is taken for a local one.
+- **Found:** 2026-12-28, while comparing engines for time zones.
+- **Issue:** none found, on 2026-12-28.
 
 ### `date_diff` doesn't count the starts of weeks
 
@@ -347,6 +444,21 @@ SELECT TIMESTAMP '2024-01-01' < DATE '3000-01-01';
 - **When:** the other side is before 1677 or after 2262, which is all that 64 bits of nanoseconds have room for.
 - **Found:** 2026-12-24.
 - **Issue:** none found for DuckDB (2026-12-28). [#27995](https://github.com/apache/datafusion/issues/27995) in DataFusion is related, and open: there, the column has microseconds, but what it's compared with is still converted to nanoseconds.
+
+### Adding a day fails if that time is skipped or comes twice
+
+DataFusion:
+
+```sql
+SET datafusion.execution.time_zone = 'Europe/Warsaw';
+SELECT TIMESTAMPTZ '2024-10-26 02:30:00' + INTERVAL '1 day';
+-- Error: Timestamp out of range
+```
+
+- **Right:** `2024-10-27 02:30:00+01` in PostgreSQL, and `+02` in DuckDB. Both are fine, as 02:30 comes twice on that day.
+- **When:** the local time after adding days or months is there twice, or not at all. So a single such row makes a query fail.
+- **Found:** 2026-12-28, while comparing engines for time zones.
+- **Issue:** none found, on 2026-12-28. The same causes an [error in `date_bin`](https://github.com/apache/datafusion/issues/10308), which is open.
 
 ## Libraries that write Parquet files
 

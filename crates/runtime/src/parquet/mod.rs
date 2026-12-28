@@ -11,7 +11,7 @@ mod text;
 pub mod thrift;
 
 use crate::{
-    Bounds, Column, Error, Facts, Result, Schema, Type,
+    Bounds, Column, Error, Facts, Result, Schema, Type, Zone,
     batch::{Columns, ListValues, TextKernels, stored_columns},
     bound::{Bound, Start, TextBound},
     broken::{reading, require},
@@ -142,8 +142,8 @@ impl ParquetFile {
 
 impl ParquetTable {
     /// Opens files while others are still being searched for. Small files may take the given number of
-    /// bytes in memory. The table has the rows in the order in which the files were found, or in the order of their names.
-    pub(crate) async fn open(mut found: UnboundedReceiver<Arc<dyn Storage>>, by_name: bool, memory: usize) -> Result<Self> {
+    /// bytes in memory. The table has the rows in the order in which the files were found, or in the order of their names. Its moments are shown in this zone.
+    pub(crate) async fn open(mut found: UnboundedReceiver<Arc<dyn Storage>>, by_name: bool, memory: usize, zone: Zone) -> Result<Self> {
         let left = Arc::new(AtomicUsize::new(memory));
         // Dropping this stops opening the others, if one fails.
         let mut opening = JoinSet::new();
@@ -177,7 +177,7 @@ impl ParquetTable {
             };
             let name = column.name.clone();
             match (column.ty, files.iter().map(in_file).collect()) {
-                (Ok(ty), Some(files)) => columns.push(TableColumn { name, ty, files }),
+                (Ok(ty), Some(files)) => columns.push(TableColumn { name, ty: ty.with_other_zone(zone), files }),
                 (Ok(_), None) => unsupported.push(UnsupportedColumn { name, reason: "which isn't the same in all files".into() }),
                 (Err(reason), _) => unsupported.push(UnsupportedColumn { name, reason: reason.into() }),
             }

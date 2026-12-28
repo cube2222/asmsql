@@ -2,7 +2,7 @@
 
 use super::{InLines, OfValues, Source, nibbles};
 use crate::{
-    Type,
+    Type, Zone,
     calendar::{DAY, MINUTE},
 };
 use backend::{B16, BitRange, Builder, Cond, D2, Function, H8, Mask, P, S4, Val, X};
@@ -52,9 +52,9 @@ pub fn date(source: &mut impl Source, at: Val<P>, ty: Type) {
     let (digits, has_form) = digits(f, bytes.cast(), form);
     let (days, exists) = days(f, digits);
     let mut exists = f.and_x(exists, has_form);
-    if ty == Type::TimestampNs {
-        // Those that are too far away are left to others.
-        const FURTHEST: u64 = (i64::MAX / (DAY * 1000)) as u64;
+    if ty.has_nanos() {
+        // Those that are too far away are left to others. A time zone can move them by a day.
+        const FURTHEST: u64 = (i64::MAX / (DAY * 1000)) as u64 - 1;
         let (furthest, all) = (f.constant::<X>(FURTHEST), f.constant::<X>(2 * FURTHEST));
         let distance = f.add_x(days, furthest);
         let is_near = f.compare_x(distance, Cond::BelowEq, all);
@@ -63,8 +63,16 @@ pub fn date(source: &mut impl Source, at: Val<P>, ty: Type) {
     let value = match ty {
         Type::Date => days,
         _ => {
-            let day = f.constant::<X>(if ty == Type::Timestamp { DAY } else { DAY * 1000 } as u64);
-            f.mul_x(days, day)
+            let day = f.constant::<X>(DAY as u64);
+            let mut time = f.mul_x(days, day);
+            if let Some(zone) = ty.zone() {
+                time = utc(f, time, zone);
+            }
+            if ty.has_nanos() {
+                let thousand = f.constant::<X>(1000);
+                time = f.mul_x(time, thousand);
+            }
+            time
         }
     };
     let end = f.add_p_imm(at, form.len());
@@ -82,7 +90,7 @@ pub fn timestamps(ty: Type) -> Function {
 /// The next value if it's a date and a time, as a timestamp of this type, or only the date.
 ///
 /// There's a space or a `T` before the time. After the seconds, there can be a point with up to 9 digits, and then a `Z`. Without
-/// nanoseconds, only the first 6 digits count.
+/// nanoseconds, only the first 6 digits count. If the type has a zone, one without a `Z` is a local time.
 pub fn timestamp(source: &mut impl Source, at: Val<P>, ty: Type) {
     let f = source.f();
     let (start, rest) = f.ldp_q(at, 0);
@@ -143,10 +151,19 @@ pub fn timestamp(source: &mut impl Source, at: Val<P>, ty: Type) {
     let time = f.madd_x(minutes, one_minute, micros);
     let one_day = f.constant::<X>(DAY as u64);
     let mut timestamp = f.madd_x(days, one_day, time);
+    let end = f.add_p(at, size);
+    let mark = f.ldrb(end, 19);
+    let is_utc = f.compare_x_imm(mark, Cond::Eq, b'Z' as usize);
+    let end = f.add_p(end, is_utc);
+    let end = f.add_p_imm(end, 19);
+    if let Some(zone) = ty.zone().filter(|zone| zone.only_offset() != Some(0)) {
+        let moment = utc(f, timestamp, zone);
+        timestamp = f.select_x(is_utc, Cond::Ne, zero, timestamp, moment);
+    }
 
     let checks = [has_start, has_seconds, is_between, is_date, is_hour, is_minute, is_second, has_digits, is_short];
     let mut exists = checks.into_iter().reduce(|all, check| f.and_x(all, check)).unwrap();
-    if ty == Type::TimestampNs {
+    if ty.has_nanos() {
         // Those at the very end of what's possible are left to others as well.
         const FURTHEST: i64 = i64::MAX / 1000 - 1;
         let furthest = f.constant::<X>(FURTHEST as u64);
@@ -158,14 +175,18 @@ pub fn timestamp(source: &mut impl Source, at: Val<P>, ty: Type) {
         let thousand = f.constant::<X>(1000);
         timestamp = f.madd_x(timestamp, thousand, nanos);
     }
-    let end = f.add_p(at, size);
-    let zone = f.ldrb(end, 19);
-    let is_utc = f.compare_x_imm(zone, Cond::Eq, b'Z' as usize);
-    let end = f.add_p(end, is_utc);
-    let end = f.add_p_imm(end, 19);
     let ends = source.ends_at(end);
     let is_usual = source.f().and_x(ends, exists);
     source.finish(if ty == Type::Date { days } else { timestamp }, is_usual, ty);
+}
+
+/// The moment of a local time, in microseconds.
+fn utc(f: &mut Builder, local: Val<X>, zone: Zone) -> Val<X> {
+    let offset = match zone.only_offset() {
+        Some(offset) => f.constant::<X>(offset as u64),
+        None => zone.local_offsets().found(f, local),
+    };
+    f.sub_x(local, offset)
 }
 
 /// Subtracts what a character has to be at least, and says whether all of them are right. In the form, `0` stands for any digit, and

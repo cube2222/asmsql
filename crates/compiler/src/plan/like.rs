@@ -32,7 +32,7 @@ impl Expr {
             ExprKind::Concat(parts) => Expr::concat(parts.into_iter().map(Expr::lowercase).collect()),
             ExprKind::Padded { .. } => self,
             // They are printed like that. A year before the first one has a `(BC)` after it.
-            _ if !self.ty.is_text() && !matches!(self.ty, Type::Date | Type::Timestamp | Type::TimestampNs) => self,
+            _ if !self.ty.is_text() && !matches!(self.ty.without_zone(), Type::Date | Type::Timestamp | Type::TimestampNs) => self,
             _ => Expr::of_text(TextFunction::Case(Case::Lower), Expr::concat(vec![self])),
         }
     }

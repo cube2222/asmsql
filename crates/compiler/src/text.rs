@@ -21,7 +21,7 @@ mod search;
 mod substring;
 mod trim;
 
-use crate::{Bounds, ColumnType, Type, hash, lines::Converter};
+use crate::{Bounds, ColumnType, Type, Zone, hash, lines::Converter};
 use backend::{B16, BitRange, Builder, Cond, D2, Function, Mask, P, Val, Var, X};
 pub use calculated_like::{CalculatedLike, MOST_PIECES, Wildcards};
 pub use case::Case;
@@ -513,7 +513,7 @@ impl TextFunction {
             TextFunction::Position(text) | TextFunction::Split { delimiter: text, .. } => constants_of(text),
             TextFunction::Replace(replace) => replace.memory().to_vec(),
             TextFunction::Pad(pad) => pad.memory(),
-            TextFunction::Parse { .. } => Converter::memory(),
+            TextFunction::Parse { ty, .. } => [Converter::memory(), ty.zone().map_or(vec![], Zone::memory)].concat(),
             TextFunction::Json(function) => function.memory(),
             TextFunction::JsonRecord(record) => record.memory(),
             TextFunction::List(function) => function.memory(),

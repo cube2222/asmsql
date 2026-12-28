@@ -122,7 +122,8 @@ impl JsonFunction {
 
     /// The memory that the kernel reads apart from its input.
     pub fn memory(&self) -> Vec<Range<usize>> {
-        [&crate::lines::json::memory()[..], &Converter::memory(), &convert::memory(), &find::memory()].concat()
+        let of_zone = if let Form::Cast(ty) = self.form && let Some(zone) = ty.zone() { zone.memory() } else { vec![] };
+        [&crate::lines::json::memory()[..], &Converter::memory(), &convert::memory(), &find::memory(), &of_zone].concat()
     }
 
     /// Writes the result for a text that the kernel leaves out.

@@ -681,8 +681,13 @@ fn limit(key: &SortKey, offset: &ast::Expr, is_before: bool, has_current_row: bo
     let mut is_next = false;
     let (value, limit) = if let Timed::Interval(interval) = intervals::timed(offset, scope)? {
         let is_positive = interval.known().is_some_and(|known| known.months >= 0 && known.days >= 0 && known.micros >= 0);
-        if !is_positive || !types::is_day(value.ty) {
+        if !is_positive || !types::is_moment(value.ty) {
             return Ok(None);
+        }
+        // Around a change of the offset, a day before a moment can be later than a day before the next one. So the frame would have to move back.
+        let has_days = interval.known().is_some_and(|known| known.months != 0 || known.days != 0);
+        if has_days && value.ty.zone().is_some_and(|zone| zone.only_offset().is_none()) {
+            return unsupported(format!("a frame with `{offset}` for timestamps with a time zone, because not all days have the same length. A number of hours works, and so does casting them to TIMESTAMP"));
         }
         let limit = days::moved(value.clone(), if op == Arithmetic::Subtract { interval.negated() } else { interval });
         // A date becomes a timestamp if the interval has a time.

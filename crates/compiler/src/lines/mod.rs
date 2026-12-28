@@ -19,7 +19,7 @@ pub use parse::{Guess, parse};
 pub(crate) use parse::{moment, whole_number};
 
 use crate::{
-    TEXT_SLACK, Text, Type,
+    TEXT_SLACK, Text, Type, Zone,
     text::{constants, text_at},
 };
 use backend::{B16, BitRange, Builder, Cond, Function, Label, Mask, P, Val, Var, X};
@@ -38,6 +38,9 @@ pub enum Converter {
     Timestamp,
     /// In nanoseconds. What's too far away for that is unusual.
     TimestampNs,
+    /// The same as moments in UTC. Without a `Z`, it's local time in this zone.
+    TimestampTz(Zone),
+    TimestampTzNs(Zone),
     /// A string in JSON, without its quotes. Anything that isn't a string is unusual, and so are escaped characters.
     JsonText,
     /// The same if [`Fields::string_ends`] is known.
@@ -108,6 +111,8 @@ impl Converter {
             Type::Date => Some(Converter::Date),
             Type::Timestamp => Some(Converter::Timestamp),
             Type::TimestampNs => Some(Converter::TimestampNs),
+            Type::TimestampTz(zone) => Some(Converter::TimestampTz(zone)),
+            Type::TimestampTzNs(zone) => Some(Converter::TimestampTzNs(zone)),
             _ => None,
         }
     }
@@ -120,6 +125,8 @@ impl Converter {
             Converter::Date => Type::Date,
             Converter::Timestamp => Type::Timestamp,
             Converter::TimestampNs => Type::TimestampNs,
+            Converter::TimestampTz(zone) => Type::TimestampTz(zone),
+            Converter::TimestampTzNs(zone) => Type::TimestampTzNs(zone),
             Converter::JsonText | Converter::JsonLongText | Converter::JsonRaw | Converter::CsvText => Type::Text,
         }
     }
@@ -130,7 +137,7 @@ impl Converter {
             Converter::Float => numbers::floats::<InLines>(Type::Float64),
             Converter::Boolean => booleans(),
             Converter::Date => dates::dates(),
-            Converter::Timestamp | Converter::TimestampNs => dates::timestamps(self.ty()),
+            Converter::Timestamp | Converter::TimestampNs | Converter::TimestampTz(_) | Converter::TimestampTzNs(_) => dates::timestamps(self.ty()),
             Converter::JsonText => json::texts(false),
             Converter::JsonLongText => json::texts(true),
             Converter::JsonRaw => json::raw_values(),
@@ -138,7 +145,7 @@ impl Converter {
         }
     }
 
-    /// The memory that the kernels read apart from what they get as arguments.
+    /// The memory that the kernels read apart from what they get as arguments, and from the tables of [zones](Zone::memory).
     pub fn memory() -> Vec<Range<usize>> {
         [&numbers::memory()[..], &[dates::memory(), constants()]].concat()
     }

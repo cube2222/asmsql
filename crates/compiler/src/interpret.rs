@@ -209,6 +209,7 @@ impl Row<'_> {
                     (out, get(left).zip(get(right)).map(|(left, right)| op.holds(left, right) as i64))
                 }
                 Step::Lookup { out, value, of } => (out, of.result(get(value))),
+                Step::ZoneOffset { out, value, of } => (out, get(value).map(|time| of.offset(time))),
                 Step::OneOf { out, value, of } => (out, get(value).map(|value| of.contains(value) as i64)),
                 Step::And { out, left, right } => {
                     let sides = [get(left), get(right)];

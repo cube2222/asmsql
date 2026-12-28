@@ -11,13 +11,14 @@
 //! 2024-10-27 01:00 UTC to +1 → 02:30 is there twice, and is after 02:00  → +1, so 01:30 UTC
 //! ```
 
-use crate::{Bounds, calendar::{BLOCK, DAY, SECOND, civil, days, days_in}};
+use crate::{Bounds, Exact, OffsetTable, calendar::{BLOCK, DAY, SECOND, civil, days, days_in}};
 use std::{
     collections::{BTreeSet, HashMap},
     fmt,
     hash::{Hash, Hasher},
     path::{Path, PathBuf},
-    sync::{LazyLock, Mutex},
+    ops::Range,
+    sync::{LazyLock, Mutex, OnceLock},
 };
 
 /// After this time, dates have the same weekdays again, so rules repeat.
@@ -28,15 +29,19 @@ pub const CYCLE: i64 = BLOCK * DAY;
 pub struct Zone(&'static Changes);
 
 /// What's known about a zone. All times are in microseconds.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default)]
 pub struct Changes {
     name: String,
+    /// Whether the name is a rule of POSIX.
+    is_rule: bool,
     /// Before all changes.
     first: i64,
     /// Moments in UTC, and the offsets from then on. In local time, they are in the same order.
     changes: Vec<(i64, i64)>,
     /// From here on, everything repeats after a [`CYCLE`], and that's how far the changes reach.
     repeats_from: Option<i64>,
+    /// See [`Zone::local_offsets`].
+    local_offsets: OnceLock<OffsetTable>,
 }
 
 impl PartialEq for Zone {
@@ -62,11 +67,18 @@ impl fmt::Debug for Zone {
 const FOLDER: &str = "/usr/share/zoneinfo";
 
 impl Zone {
-    /// By its name, such as `Europe/Warsaw`, whose letters can have any case. A rule such as `CET-1CEST` works as well.
+    /// By its name, such as `Europe/Warsaw`, whose letters can have any case.
+    ///
+    /// Offsets such as `+02:00` or `UTC+2` aren't names, because nobody agrees on what they mean: these are west of UTC in PostgreSQL, as in POSIX, and east of it in DuckDB.
     pub fn named(name: &str) -> Result<Zone, String> {
+        Zone::find(name, false)
+    }
+
+    /// The same, but it can also be a rule of POSIX, such as `CET-1CEST`.
+    fn find(name: &str, or_rule: bool) -> Result<Zone, String> {
         static KNOWN: LazyLock<Mutex<HashMap<String, Zone>>> = LazyLock::new(Mutex::default);
         let mut known = KNOWN.lock().unwrap();
-        if let Some(zone) = known.get(name) {
+        if let Some(zone) = known.get(name).filter(|zone| or_rule || !zone.0.is_rule) {
             return Ok(*zone);
         }
         let changes = match find(name) {
@@ -74,7 +86,7 @@ impl Zone {
                 let bytes = std::fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
                 Changes::read(name, &bytes).ok_or_else(|| format!("{} is broken", path.display()))?
             }
-            None => Changes::of_rule(name).ok_or_else(|| format!("there's no time zone `{name}`"))?,
+            None => Some(name).filter(|_| or_rule).and_then(Changes::of_rule).ok_or_else(|| format!("there's no time zone `{name}`"))?,
         };
         // Other names of the same one are the same zone.
         let same = known.values().find(|zone| zone.0.name == changes.name).copied();
@@ -84,14 +96,14 @@ impl Zone {
     }
 
     pub fn utc() -> Zone {
-        Zone::named("UTC").or_else(|_| Zone::named("UTC0")).expect("it's a rule")
+        Zone::named("UTC").or_else(|_| Zone::find("UTC0", true)).expect("it's a rule")
     }
 
     /// The one of the machine: from the variable `TZ`, or what the system is set to. UTC if nothing says so.
     pub fn local() -> Result<Zone, String> {
         // Some programs put a colon before a name.
         if let Some(name) = std::env::var("TZ").ok().map(|name| name.trim_start_matches(':').to_string()).filter(|name| !name.is_empty()) {
-            return Zone::named(name.strip_prefix(FOLDER).map_or(&name[..], |name| name.trim_start_matches('/')));
+            return Zone::find(name.strip_prefix(FOLDER).map_or(&name[..], |name| name.trim_start_matches('/')), true);
         }
         // It's a link to the file. On macOS, that folder has another name.
         let link = std::fs::canonicalize("/etc/localtime").ok();
@@ -106,6 +118,20 @@ impl Zone {
     /// If it never changes, how far ahead of UTC it always is.
     pub fn only_offset(self) -> Option<i64> {
         self.0.changes.is_empty().then_some(self.0.first)
+    }
+
+    /// A table for kernels that read local times, which can be any. Only for zones whose offset changes.
+    pub fn local_offsets(self) -> &'static OffsetTable {
+        let Changes { first, changes, repeats_from, local_offsets, .. } = self.0;
+        local_offsets.get_or_init(|| {
+            let changes: Vec<(i64, i64)> = changes.iter().map(|change| (start(change, true), change.1)).collect();
+            OffsetTable::new(*first, &changes, repeats_from.map(|from| (from, CYCLE)))
+        })
+    }
+
+    /// The memory that these kernels read.
+    pub fn memory(self) -> Vec<Range<usize>> {
+        if self.only_offset().is_some() { vec![] } else { self.local_offsets().memory().into() }
     }
 
     /// All offsets that it ever has, each of them once.
@@ -144,6 +170,133 @@ impl Zone {
         let end = self.0.repeats_from.map_or(i64::MAX, |from| from + CYCLE - 1);
         let (first, changes, _) = self.within(Bounds::new(known - NEAR, (known + NEAR).min(end)), is_local);
         [(known - NEAR, first)].into_iter().chain(changes).map(|(start, offset)| (start as i128 + (near - known) as i128, offset)).collect()
+    }
+}
+
+/// Something about a time that depends on a zone. Times can be in microseconds or nanoseconds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ZoneFunction {
+    pub zone: Zone,
+    pub kind: ZoneKind,
+    /// How many of its units are in a microsecond.
+    pub units: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ZoneKind {
+    /// From UTC to local time.
+    ToLocal,
+    /// The other way around.
+    ToUtc,
+    /// How far local time is ahead of UTC at a moment.
+    Offset,
+    /// The last moment in UTC that isn't after this one, and where the local time is a multiple of this. That's never in an earlier stretch with another offset, so it's only for an
+    /// hour and less.
+    StartOf(i64),
+}
+
+/// Some numbers: those from the first of these on, but not from the second one on, and so on.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stretches(pub Vec<i128>);
+
+impl ZoneFunction {
+    pub fn is_local(self) -> bool {
+        self.kind == ZoneKind::ToUtc
+    }
+
+    /// The offset that counts for a time, in its unit.
+    pub fn offset(self, time: i64) -> i64 {
+        self.zone.offset(time.div_euclid(self.units), self.is_local()) * self.units
+    }
+
+    pub fn apply(self, time: i64) -> i128 {
+        self.with_offset(time as i128, self.offset(time) as i128)
+    }
+
+    fn with_offset(self, time: i128, offset: i128) -> i128 {
+        match self.kind {
+            ZoneKind::ToLocal => time + offset,
+            ZoneKind::ToUtc => time - offset,
+            ZoneKind::Offset => offset,
+            ZoneKind::StartOf(unit) => time - (time + offset).rem_euclid(unit as i128),
+        }
+    }
+
+    /// See [`Zone::within`], but in the unit of the times.
+    pub fn changes(self, times: Bounds) -> (i64, Vec<(i64, i64)>, Option<(i64, i64)>) {
+        let times = Bounds::new(times.min.div_euclid(self.units), times.max.div_euclid(self.units));
+        let (first, changes, repeats_from) = self.zone.within(times, self.is_local());
+        let changes = changes.into_iter().map(|(time, offset)| (time * self.units, offset * self.units)).collect();
+        (first * self.units, changes, repeats_from.map(|from| (from * self.units, CYCLE * self.units)))
+    }
+
+    /// The smallest and the largest result for these times.
+    pub fn bounds(self, times: Bounds) -> Exact {
+        let (min, max) = (times.min as i128, times.max as i128);
+        let (first, changes, repeats) = self.changes(times);
+        let offsets = [first].into_iter().chain(changes.iter().map(|(_, offset)| *offset)).map(i128::from);
+        if repeats.is_some() {
+            let results = offsets.flat_map(|offset| [self.with_offset(min, offset), self.with_offset(max, offset)]);
+            return results.fold(Exact { min: i128::MAX, max: i128::MIN }, |all, result| Exact { min: all.min.min(result), max: all.max.max(result) });
+        }
+        // Within each stretch, a later time never has a smaller result.
+        let starts = [min].into_iter().chain(changes.iter().map(|(time, _)| *time as i128));
+        let ends = changes.iter().map(|(time, _)| *time as i128 - 1).chain([max]);
+        let results = starts.zip(ends).zip(offsets).flat_map(|((start, end), offset)| [self.with_offset(start, offset), self.with_offset(end, offset)]);
+        results.fold(Exact { min: i128::MAX, max: i128::MIN }, |all, result| Exact { min: all.min.min(result), max: all.max.max(result) })
+    }
+
+    /// All times whose result is at least this. Not for offsets.
+    ///
+    /// Usually, these are all from some time on. But close to a change, local times can come twice, and then it can also be some before the change, and others after it.
+    pub fn reaching(self, least: i128) -> Stretches {
+        let units = self.units as i128;
+        let around = self.zone.around(least.div_euclid(units), self.is_local());
+        let starts = around.iter().map(|(start, _)| start * units);
+        let mut bounds: Vec<i128> = vec![];
+        for (number, ((_, offset), start)) in around.iter().zip(starts.clone()).enumerate() {
+            let offset = (offset * self.units) as i128;
+            let first = match self.kind {
+                ZoneKind::ToLocal => least - offset,
+                ZoneKind::ToUtc => least + offset,
+                ZoneKind::StartOf(unit) => -(-(least + offset)).div_euclid(unit as i128) * unit as i128 - offset,
+                ZoneKind::Offset => unreachable!("offsets don't grow with the time"),
+            };
+            // Nothing before the first one is close enough.
+            let first = if number == 0 { first } else { first.max(start) };
+            let end = starts.clone().nth(number + 1);
+            if end.is_some_and(|end| first >= end) {
+                continue;
+            }
+            if bounds.last() == Some(&first) { _ = bounds.pop() } else { bounds.push(first) }
+            bounds.extend(end);
+        }
+        Stretches(bounds)
+    }
+}
+
+impl Stretches {
+    /// Those that only one of the two has.
+    pub fn without(&self, other: &Stretches) -> Stretches {
+        let mut all = [&self.0[..], &other.0].concat();
+        all.sort();
+        // Where both have the same, nothing changes.
+        Stretches(all.chunk_by(|a, b| a == b).filter(|same| same.len() % 2 == 1).map(|same| same[0]).collect())
+    }
+
+    pub fn contains(&self, number: i128) -> bool {
+        self.0.partition_point(|bound| *bound <= number) % 2 == 1
+    }
+}
+
+/// `+02`, or `-04:56:02` for the times before clocks went by zones.
+pub fn printed_offset(offset: i64) -> String {
+    let (sign, seconds) = (if offset < 0 { '-' } else { '+' }, offset.unsigned_abs() / SECOND as u64);
+    let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    match (minutes, seconds) {
+        (0, 0) => format!("{sign}{hours:02}"),
+        (_, 0) => format!("{sign}{hours:02}:{minutes:02}"),
+        _ => format!("{sign}{hours:02}:{minutes:02}:{seconds:02}"),
     }
 }
 
@@ -234,7 +387,7 @@ impl Changes {
         let known: Vec<(Option<i64>, i64)> = known.collect::<Option<_>>()?;
         let started = known.iter().take_while(|(time, _)| time.is_none()).last().map(|(_, offset)| *offset);
         let changes = known.into_iter().filter_map(|(time, offset)| Some((time?, offset))).collect();
-        let mut zone = Changes { name, first: started.or(offsets.first().copied())?, changes, repeats_from: None };
+        let mut zone = Changes { name, is_rule: false, first: started.or(offsets.first().copied())?, changes, repeats_from: None, local_offsets: OnceLock::new() };
         if !rule.is_empty() {
             zone.go_on(&Rule::parse(rule)?);
         }
@@ -246,7 +399,7 @@ impl Changes {
     /// One that only has a rule.
     fn of_rule(rule: &str) -> Option<Changes> {
         let parsed = Rule::parse(rule)?;
-        let mut zone = Changes { name: rule.into(), first: parsed.standard, changes: vec![], repeats_from: None };
+        let mut zone = Changes { name: rule.into(), is_rule: true, first: parsed.standard, changes: vec![], repeats_from: None, local_offsets: OnceLock::new() };
         zone.go_on(&parsed);
         zone.remove_same();
         Some(zone)
@@ -399,6 +552,44 @@ fn yearly(text: &str) -> Option<Yearly> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// For times around changes, what's said about ranges is the same as for each of them.
+    #[test]
+    fn functions_around_changes() {
+        const MINUTE: i64 = 60 * SECOND;
+        for name in ["Europe/Warsaw", "Pacific/Apia", "Asia/Manila", "Australia/Lord_Howe", "America/New_York", "Antarctica/Troll", "Asia/Kathmandu"] {
+            let zone = Zone::named(name).unwrap();
+            // The last one goes by the rule, and is after everything has repeated.
+            let later = zone.0.repeats_from.map(|from| from + CYCLE + 100 * DAY).into_iter().chain([0]);
+            let changes: Vec<i64> = zone.0.changes.iter().map(|(time, _)| *time).filter(|time| *time > at(1970, 1, 1, 0, 0) && *time < at(2030, 1, 1, 0, 0) || *time < at(1905, 1, 1, 0, 0)).chain(later).collect();
+            for (change, units) in changes.iter().flat_map(|change| [(change, 1), (change, 1000)]) {
+                if units == 1000 && i64::try_from(*change as i128 * 1000).is_err() {
+                    continue;
+                }
+                for kind in [ZoneKind::ToLocal, ZoneKind::ToUtc, ZoneKind::StartOf(HOUR * units), ZoneKind::StartOf(15 * MINUTE * units)] {
+                    let function = ZoneFunction { zone, kind, units };
+                    let times: Vec<i64> = (-200..200).map(|i| (change + i * 17 * MINUTE + i % 3) * units).collect();
+                    let results: Vec<i128> = times.iter().map(|time| function.apply(*time)).collect();
+                    let bounds = function.bounds(Bounds::new(times[0], times[times.len() - 1]));
+                    assert!(results.iter().all(|result| (bounds.min..=bounds.max).contains(result)), "{function:?} around {change}");
+                    for least in results.iter().step_by(7).flat_map(|result| [*result, result + 1, result - 1]) {
+                        let reaching = function.reaching(least);
+                        let same = reaching.without(&function.reaching(least + 1));
+                        for (time, result) in times.iter().zip(&results) {
+                            assert_eq!([reaching.contains(*time as i128), same.contains(*time as i128)], [*result >= least, *result == least], "{function:?} of {time} is {result}, compared with {least}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn printing() {
+        for (seconds, text) in [(0, "+00"), (7200, "+02"), (-3600 * 4, "-04"), (20_700, "+05:45"), (-17_762, "-04:56:02"), (45, "+00:00:45")] {
+            assert_eq!(printed_offset(seconds * SECOND), text);
+        }
+    }
 
     const HOUR: i64 = 3600 * SECOND;
 

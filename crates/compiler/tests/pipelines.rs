@@ -319,6 +319,9 @@ impl Expressions<'_> {
             return self.of_date(depth - 1);
         }
         if self.random.chance(10) {
+            return self.in_zone(depth - 1);
+        }
+        if self.random.chance(10) {
             // It has the type of the number, unless that's larger than the type can have.
             let value = self.number(depth - 1);
             return if value.ty == Type::Boolean { value } else { value.abs() };
@@ -343,6 +346,21 @@ impl Expressions<'_> {
             Expr::case(is_this, results[i as usize].clone(), rest)
         });
         Expr { ty, ..case }
+    }
+
+    fn in_zone(&mut self, depth: usize) -> Expr {
+        const HOUR: i64 = DAY / 24;
+        let zone = Zone::named(self.random.pick(&["Europe/Warsaw", "America/New_York", "Asia/Kathmandu", "Africa/Casablanca", "Pacific/Apia", "UTC"])).unwrap();
+        let units = self.random.pick(&[1, 1, 1000]);
+        let kind = self.random.pick(&[ZoneKind::ToLocal, ZoneKind::ToUtc, ZoneKind::Offset, ZoneKind::StartOf(HOUR * units), ZoneKind::StartOf(HOUR / 60 * units)]);
+        // Mostly around now, where there are some changes, or none.
+        let mut time = self.number(depth);
+        if self.random.chance(60) {
+            let days = self.random.pick(&[1, 100, 1000, 20_000]);
+            time = Expr::arithmetic(Arithmetic::Modulo, time, Expr::constant(days * DAY * units, Type::Int64), Type::Int64);
+            time = Expr::arithmetic(Arithmetic::Add, time, Expr::constant(self.random.below(20_000) as i64 * DAY * units, Type::Int64), Type::Int64);
+        }
+        Expr::in_zone(ZoneFunction { zone, kind, units }, time, self.random.pick(&[Type::Timestamp, Type::Int64]))
     }
 
     fn of_date(&mut self, depth: usize) -> Expr {
@@ -899,6 +917,7 @@ fn run<I, S>(pipeline: &Pipeline, nulls: bool, input: &[I], rows: usize, state: 
                 Step::OfText { function, .. } => memory.extend(function.memory()),
                 Step::OneOf { of, .. } => memory.extend(of.memory()),
                 Step::Lookup { of, .. } => memory.push(of.memory()),
+                Step::ZoneOffset { of, .. } => memory.extend(of.memory()),
                 _ => {}
             }
         }

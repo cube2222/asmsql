@@ -1,7 +1,7 @@
 //! What values mean, and how they are stored.
 
 use super::Bounds;
-use crate::calendar;
+use crate::{Zone, calendar};
 use backend::floats::{narrowed, widened};
 use std::{fmt, sync::Mutex};
 
@@ -62,6 +62,10 @@ pub enum Type {
     Timestamp,
     /// The number of nanoseconds, which is only possible from 1677 to 2262.
     TimestampNs,
+    /// A moment in UTC, as the number of microseconds. It's shown as the local time in this zone, which is the one of the session. Functions of dates go by that, too.
+    TimestampTz(Zone),
+    /// The same in nanoseconds.
+    TimestampTzNs(Zone),
     /// The number of microseconds between two moments. One with months has no such number, because they have different lengths. So it's only known while planning.
     Interval,
     /// The number without its point, which has `scale` digits after it. Columns have at most 18 digits
@@ -82,7 +86,7 @@ impl Type {
         match self {
             Type::Boolean | Type::Int32 | Type::Date | Type::Float32 => ColumnType::Int32,
             Type::Decimal { digits, .. } if digits <= 9 => ColumnType::Int32,
-            Type::Int64 | Type::Timestamp | Type::TimestampNs | Type::Interval | Type::Decimal { .. } | Type::Float64 => ColumnType::Int64,
+            Type::Int64 | Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_) | Type::Interval | Type::Decimal { .. } | Type::Float64 => ColumnType::Int64,
             Type::Text | Type::Json | Type::List(_) => ColumnType::Text,
         }
     }
@@ -97,6 +101,42 @@ impl Type {
             known.last().expect("it was just added")
         });
         Type::List(of)
+    }
+
+    /// The time zone of a timestamp that has one.
+    pub fn zone(self) -> Option<Zone> {
+        if let Type::TimestampTz(zone) | Type::TimestampTzNs(zone) = self { Some(zone) } else { None }
+    }
+
+    /// A timestamp with the same unit, but without a zone. All others stay as they are.
+    pub fn without_zone(self) -> Type {
+        match self {
+            Type::TimestampTz(_) => Type::Timestamp,
+            Type::TimestampTzNs(_) => Type::TimestampNs,
+            other => other,
+        }
+    }
+
+    /// The other way around, also if it has another zone.
+    pub fn in_zone(self, zone: Zone) -> Type {
+        match self.without_zone() {
+            Type::Timestamp => Type::TimestampTz(zone),
+            Type::TimestampNs => Type::TimestampTzNs(zone),
+            other => other,
+        }
+    }
+
+    /// With this zone for all timestamps that have one, also in lists.
+    pub fn with_other_zone(self, zone: Zone) -> Type {
+        match self {
+            Type::List(of) => Type::list(of.with_other_zone(zone)),
+            _ if self.zone().is_some() => self.in_zone(zone),
+            _ => self,
+        }
+    }
+
+    pub fn has_nanos(self) -> bool {
+        matches!(self, Type::TimestampNs | Type::TimestampTzNs(_))
     }
 
     /// Whether it's text that functions of text are for. Lists are only stored like it.
@@ -131,8 +171,8 @@ impl Type {
             // The two around it stand for infinity in DuckDB.
             Type::Date => symmetric(i32::MAX as i64 - 1),
             // The same goes for these. The smallest one is at midnight, so cutting off the time of day is always possible.
-            Type::Timestamp => Bounds::new(-(i64::MAX / calendar::DAY) * calendar::DAY, i64::MAX - 1),
-            Type::TimestampNs => symmetric(i64::MAX - 1),
+            Type::Timestamp | Type::TimestampTz(_) => Bounds::new(-(i64::MAX / calendar::DAY) * calendar::DAY, i64::MAX - 1),
+            Type::TimestampNs | Type::TimestampTzNs(_) => symmetric(i64::MAX - 1),
             Type::Interval => symmetric(i64::MAX),
             Type::Decimal { digits: digits @ ..=18, .. } => symmetric(10i64.pow(digits as u32) - 1),
             _ => Bounds::new(self.stored().min(), self.stored().max()),
@@ -150,6 +190,8 @@ impl fmt::Display for Type {
             Type::Date => write!(f, "DATE"),
             Type::Timestamp => write!(f, "TIMESTAMP"),
             Type::TimestampNs => write!(f, "TIMESTAMP_NS"),
+            Type::TimestampTz(_) => write!(f, "TIMESTAMPTZ"),
+            Type::TimestampTzNs(_) => write!(f, "TIMESTAMPTZ_NS"),
             Type::Interval => write!(f, "INTERVAL"),
             Type::Decimal { digits, scale } => write!(f, "DECIMAL({digits}, {scale})"),
             Type::Float32 => write!(f, "FLOAT"),

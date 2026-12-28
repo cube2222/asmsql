@@ -413,6 +413,23 @@ CASES = [
     ("days: time_bucket of a date with hours", "SELECT time_bucket(INTERVAL '5 hours', DATE '2024-01-10')"),
     ("days: date_bin", "SELECT date_bin(INTERVAL '15 minutes', TIMESTAMP '2024-01-01 10:20:30', TIMESTAMP '2001-01-01 00:05:00')"),
     ("days: date_bin without a start", "SELECT date_bin(INTERVAL '15 minutes', TIMESTAMP '2024-01-01 10:20:30')"),
+    ("zones: next to a timestamp, a date and text", "SELECT TIMESTAMPTZ '2024-07-01 12:00:00+00' = TIMESTAMP '2024-07-01 14:00:00', TIMESTAMPTZ '2024-07-01 00:00:00+02' = DATE '2024-07-01', TIMESTAMPTZ '2024-07-01 12:00:00+00' = '2024-07-01 14:00:00'"),
+    ("zones: a time that comes twice, and one that doesn't exist", "SELECT TIMESTAMPTZ '2024-10-27 02:30:00', TIMESTAMPTZ '2024-03-31 02:30:00'"),
+    ("zones: date_trunc hour of the first one", "SELECT date_trunc('hour', TIMESTAMPTZ '2024-10-27 02:30:00+02')"),
+    ("zones: difference over a change", "SELECT TIMESTAMPTZ '2024-10-27 12:00:00' - TIMESTAMPTZ '2024-10-26 12:00:00'"),
+    ("zones: plus a day and 24 hours", "SELECT TIMESTAMPTZ '2024-10-26 12:00:00' + INTERVAL '1 day', TIMESTAMPTZ '2024-10-26 12:00:00' + INTERVAL '24 hours', TIMESTAMPTZ '2024-10-26 02:30:00' + INTERVAL '1 day'"),
+    ("zones: date_diff over a change", "SELECT date_diff('hour', TIMESTAMPTZ '2024-10-26 12:00:00', TIMESTAMPTZ '2024-10-27 12:00:00')"),
+    ("zones: time_bucket of a day", "SELECT time_bucket(INTERVAL '1 day', TIMESTAMPTZ '2024-07-01 12:00:00')", "SELECT date_bin(INTERVAL '1 day', TIMESTAMPTZ '2024-07-01 12:00:00', TIMESTAMPTZ '2000-01-01')"),
+    ("zones: AT TIME ZONE", "SELECT TIMESTAMP '2024-07-01 12:00:00' AT TIME ZONE 'America/New_York', TIMESTAMPTZ '2024-07-01 12:00:00' AT TIME ZONE 'America/New_York'"),
+    ("zones: AT TIME ZONE of a date", "SELECT DATE '2024-07-01' AT TIME ZONE 'America/New_York'"),
+    ("zones: AT TIME ZONE of a string", "SELECT '2024-07-01 12:00:00' AT TIME ZONE 'America/New_York'"),
+    ("zones: AT TIME ZONE '+02:00'", "SELECT TIMESTAMPTZ '2024-07-01 12:00:00+00' AT TIME ZONE '+02:00'"),
+    ("zones: AT TIME ZONE 'UTC+2'", "SELECT TIMESTAMPTZ '2024-07-01 12:00:00+00' AT TIME ZONE 'UTC+2'"),
+    ("zones: AT TIME ZONE from a column", "SELECT TIMESTAMPTZ '2024-07-01 12:00:00+00' AT TIME ZONE z FROM (VALUES ('UTC'), ('Asia/Tokyo')) t(z)"),
+    ("zones: a zone in the text", "SELECT CAST('2024-07-01 12:00:00 America/New_York' AS TIMESTAMPTZ), CAST('2024-07-01 12:00:00+02' AS TIMESTAMP)"),
+    ("zones: formats", "SELECT strftime(TIMESTAMPTZ '2024-07-01 12:00:00', '%H:%M %z %Z')", "SELECT to_char(TIMESTAMPTZ '2024-07-01 12:00:00', 'HH24:MI OF TZ')"),
+    ("zones: to_timestamp", "SELECT to_timestamp(1719835200), to_timestamp(1719835200.5)"),
+    ("zones: in a subquery", "SELECT count(*) FROM (VALUES (TIMESTAMPTZ '2024-07-01 12:00:00+02')) a(t) WHERE t IN (SELECT l FROM (VALUES (TIMESTAMP '2024-07-01 12:00:00')) b(l))"),
     ("intervals: difference of timestamps", "SELECT TIMESTAMP '2024-01-02 03:00:00' - TIMESTAMP '2024-01-01 00:00:00', TIMESTAMP '2024-01-01 00:00:00' - TIMESTAMP '2024-01-02 03:00:00.5'"),
     ("intervals: 26 hours", "SELECT INTERVAL '26 hours', extract(hour FROM INTERVAL '26 hours'), INTERVAL '26 hours' = INTERVAL '1 day 2 hours'"),
     ("intervals: a day minus two hours", "SELECT INTERVAL '1 day' - INTERVAL '2 hours'"),
@@ -505,8 +522,12 @@ CASES = [
 ]
 
 
+# The time zone of the session. Clocks were set back there on 2024-10-27, at 3:00.
+ZONE = {name: "Europe/Warsaw" for name in ["TZ", "PGTZ", "DATAFUSION_EXECUTION_TIME_ZONE"]}
+
+
 def run(command, sql):
-    result = subprocess.run([*command, sql], capture_output=True, text=True, timeout=60)
+    result = subprocess.run([*command, sql], capture_output=True, text=True, timeout=60, env={**os.environ, **ZONE})
     return result.stdout, " ".join(result.stderr.split())
 
 

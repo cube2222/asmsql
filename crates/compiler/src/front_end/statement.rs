@@ -1,7 +1,7 @@
 //! Parses SQL, and finds out what's in there before anything is known about the tables.
 
 use super::{Clauses, depth::{self, Balance, DEEPEST, DEEPEST_FOR_PARSER}, outside, star, subqueries::{Carried, Change, Context, id}, unnest, unsupported, walk::{walk, walk_mut}, windows};
-use crate::{Error, Known, Program, Result, Schema, SubqueryId};
+use crate::{Error, Known, Program, Result, Schema, SubqueryId, Zone};
 use sqlparser::{
     ast::{self, LimitClause, ObjectNamePart, SetExpr, SetOperator, SetQuantifier, Visitor, VisitorMut},
     dialect::{Dialect, DuckDbDialect, Precedence},
@@ -19,17 +19,19 @@ pub struct Statement {
     tables: Vec<String>,
     /// When it started, as a [`Type::Timestamp`](crate::Type::Timestamp) in UTC. That's what `now()` returns everywhere in it.
     now: i64,
+    /// The time zone that timestamps with one are shown in.
+    zone: Zone,
     levels: usize,
 }
 
 impl Statement {
-    pub fn new(sql: &str) -> Result<Statement> {
+    pub fn new(sql: &str, zone: Zone) -> Result<Statement> {
         let tokens = tokens(sql)?;
         let (nodes, brackets) = (depth::most_nodes(&tokens), depth::most_brackets(&tokens));
-        depth::while_parsing(nodes, || Statement::parse(tokens, brackets))
+        depth::while_parsing(nodes, || Statement::parse(tokens, brackets, zone))
     }
 
-    fn parse(tokens: Vec<TokenWithSpan>, brackets: usize) -> Result<Statement> {
+    fn parse(tokens: Vec<TokenWithSpan>, brackets: usize, zone: Zone) -> Result<Statement> {
         // Within some expressions, the parser then tries something else, and has another error in the end.
         let is_too_deep = |error: &ParserError| *error == ParserError::RecursionLimitExceeded || brackets > DEEPEST;
         let mut statements = parser(tokens).parse_statements().map_err(|error| if is_too_deep(&error) { Error::TooDeep } else { error.into() })?;
@@ -40,7 +42,7 @@ impl Statement {
         windows::without_names(&mut query)?;
         let tables = TableNames::of(&query);
         let now = SystemTime::now().duration_since(UNIX_EPOCH).expect("it's after 1970").as_micros() as i64;
-        Ok(Statement { has_columns: Cell::new(star::is_in(&query)), query: RefCell::new(query), tables, now, levels })
+        Ok(Statement { has_columns: Cell::new(star::is_in(&query)), query: RefCell::new(query), tables, now, zone, levels })
     }
 
     /// Whoever turns it into a program and runs that needs a stack that's large enough for this, see [`with_levels`](depth::with_levels).
@@ -56,7 +58,7 @@ impl Statement {
     /// Everything that has to run. The schemas are in the order of the tables.
     pub fn program(&self, schemas: &[Schema], known: &Known) -> Result<Program> {
         loop {
-            let context = Context::new(&self.tables, schemas, known, self.now, self.has_columns.get());
+            let context = Context::new(&self.tables, schemas, known, (self.now, self.zone), self.has_columns.get());
             let root = Clauses::new(&self.query.borrow(), &[]).and_then(|clauses| clauses.resolve(&context, None, &Carried::default()));
             if let Some(change) = context.change() {
                 let mut query = self.query.borrow_mut();
@@ -185,13 +187,17 @@ impl Dialect for QueryDialect {
 
 fn tokens(sql: &str) -> std::result::Result<Vec<TokenWithSpan>, ParserError> {
     let tokens = Tokenizer::new(&QueryDialect, sql).tokenize_with_location()?;
-    // The parser doesn't know this type in front of a string, but it knows another name for it.
-    let is_name = |token: &Token| matches!(token, Token::Word(word) if word.quote_style.is_none() && word.value.eq_ignore_ascii_case("timestamp_ns"));
+    // The parser doesn't know these types in front of a string, but it knows other names for them.
+    const NAMES: [(&str, &str); 2] = [("timestamp_ns", "TIMESTAMP"), ("timestamptz_ns", "TIMESTAMPTZ")];
+    let other_name = |token: &Token| match token {
+        Token::Word(word) if word.quote_style.is_none() => NAMES.iter().find(|(name, _)| word.value.eq_ignore_ascii_case(name)).map(|(_, other)| *other),
+        _ => None,
+    };
     let mut result = vec![];
     for (i, token) in tokens.iter().enumerate() {
         let next = tokens[i + 1..].iter().find(|token| !matches!(token.token, Token::Whitespace(_)));
-        if is_name(&token.token) && next.is_some_and(|next| matches!(next.token, Token::SingleQuotedString(_))) {
-            let words = [Token::make_keyword("TIMESTAMP"), Token::LParen, Token::Number("9".into(), false), Token::RParen];
+        if let Some(name) = other_name(&token.token) && next.is_some_and(|next| matches!(next.token, Token::SingleQuotedString(_))) {
+            let words = [Token::make_keyword(name), Token::LParen, Token::Number("9".into(), false), Token::RParen];
             result.extend(words.map(|word| TokenWithSpan::new(word, token.span)));
         } else if let Token::Number(digits, false) = &token.token {
             result.push(TokenWithSpan::new(Token::Number(in_decimal(digits), false), token.span));

@@ -4,20 +4,21 @@
 //! sqlasm "SELECT sum(v), count(*) FROM 'ints.parquet' WHERE a < 500000"
 //! ```
 
-use runtime::{Engine, GroupsFirst, Optimization, Options, QueryResult, allow_many_files, use_large_regions};
+use runtime::{Engine, GroupsFirst, Optimization, Options, QueryResult, Zone, allow_many_files, use_large_regions};
 use std::{
     io::{self, BufWriter, Write},
     process::ExitCode,
     time::Instant,
 };
 
-const USAGE: &str = "usage: sqlasm [--timing] [--record] [--without <optimization>] [--groups-first <always or never>] [--query-memory <megabytes>] [--sample <rows>] <query>
+const USAGE: &str = "usage: sqlasm [--timing] [--record] [--without <optimization>] [--groups-first <always or never>] [--query-memory <megabytes>] [--sample <rows>] [--time-zone <name>] <query>
 
 Tables are paths of files, such as 'hits.parquet', 'hits_*.parquet' or 's3://bucket/hits/*.parquet'. For S3,
 it uses the same settings as AWS's own tools. Besides Parquet, it reads JSON with an object in each line
 ('.json', '.jsonl', '.ndjson'), and values with commas, semicolons, bars or tabs in between ('.csv', '.tsv').
 The first 1000 rows of these say which columns there are, and what their types are, unless there's another number.
 Groups, sorting, joins and the result may take half of the machine's memory, unless there's another limit.
+Timestamps with a time zone are shown in the one of the machine, or in another one such as Europe/Warsaw.
 With --record, it says what it decided while the query ran. To see what a decision is worth, --without leaves out an
 optimization as it's called there, and --groups-first says whether rows are grouped before a join.";
 
@@ -33,6 +34,13 @@ fn main() -> ExitCode {
     if let Some(rows) = take_number(&mut args, "--sample") {
         options.lines.sample = rows;
     }
+    options.time_zone = match take_value(&mut args, "--time-zone").map_or_else(Zone::local, |name| Zone::named(&name)) {
+        Ok(zone) => zone,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return ExitCode::from(2);
+        }
+    };
     options.record = args.iter().position(|a| a == "--record").map(|i| args.remove(i)).is_some();
     while let Some(name) = take_value(&mut args, "--without") {
         let Some(optimization) = Optimization::ALL.into_iter().find(|optimization| optimization.to_string() == name) else {

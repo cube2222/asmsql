@@ -1,9 +1,9 @@
 //! The types of results, and conversions between types. Mostly as in DuckDB, except that we don't have integers
 //! with less than 32 or more than 64 bits.
 
-use super::{json, lists, unsupported};
+use super::{json, lists, unsupported, zones};
 use crate::{
-    Arithmetic, Bounds, Column, Comparison, Error, Exact, Expr, ExprKind, FloatFunction, JsonFunction, Pad, Result, RowFunction, Substring, TextFunction, TextList, Trim, Type,
+    Arithmetic, Bounds, Column, Comparison, Error, Exact, Expr, ExprKind, FloatFunction, JsonFunction, Pad, Result, RowFunction, Stretches, Substring, TextFunction, TextList, Trim, Type, ZoneFunction, ZoneKind,
     calendar::DAY, converted as closest, float_order, floats::MOST_DIGITS,
     from_float_order, json_values::Form, parse_text, plan::power_of_ten, text::{LONGEST_REPEATED, MOST_PADDED, cannot_convert, no_result},
 };
@@ -17,7 +17,7 @@ fn digits(ty: Type) -> Option<(u8, u8)> {
         Type::Int32 => Some((10, 0)),
         Type::Int64 => Some((19, 0)),
         Type::Decimal { digits, scale } => Some((digits, scale)),
-        Type::Boolean | Type::Date | Type::Timestamp | Type::TimestampNs | Type::Interval | Type::Float32 | Type::Float64 | Type::Text | Type::Json | Type::List(_) => None,
+        Type::Boolean | Type::Date | Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_) | Type::Interval | Type::Float32 | Type::Float64 | Type::Text | Type::Json | Type::List(_) => None,
     }
 }
 
@@ -167,6 +167,9 @@ pub fn quotient(left: Expr, right: Expr) -> Result<Expr> {
 
 /// `//` isn't for floats and decimals, but `%` is.
 pub fn arithmetic(op: Arithmetic, left: Expr, right: Expr) -> Result<Expr> {
+    if left.ty.zone().or(right.ty.zone()).is_some() {
+        return zones::arithmetic(op, left, right);
+    }
     // A date with a null isn't about two dates.
     let [left, right] = if is_day(left.ty) || is_day(right.ty) { [left, right] } else { with_same_type([left, right]) };
     if let Some(ty) = common_float(left.ty, right.ty).filter(|_| op != Arithmetic::Divide) {
@@ -322,7 +325,7 @@ pub fn cast(value: Expr, ty: Type) -> Result<Expr> {
         (from @ (Boolean | Int32 | Int64 | Decimal { .. }), Int32 | Int64 | Decimal { .. }) if scale(from) == scale(ty) => Ok(converted(value, ty)),
         // The largest power of 10 that fits in 64 bits.
         (Decimal { scale: from, .. }, Int32 | Int64 | Decimal { .. }) if from - scale(ty) <= 18 => Ok(converted(without_digits(value, from - scale(ty)), ty)),
-        (from, to) if is_day(from) && is_day(to) => Ok(moment(value, to)),
+        (from, to) if is_moment(from) && is_moment(to) => Ok(moment_or_date(value, to)),
         (List(_), List(to)) => lists::cast(value, *to, false),
         (List(_), Text) => lists::as_text(value),
         (Json, List(to)) => lists::of_json(value, *to, false),
@@ -418,7 +421,7 @@ pub fn concat(parts: Vec<Expr>) -> Result<Expr> {
 
 /// Whether there can be something between two values of this type.
 pub fn has_middle(ty: Type) -> bool {
-    is_number(ty) || ty.is_float() || is_day(ty) || ty == Type::Interval
+    is_number(ty) || ty.is_float() || is_moment(ty) || ty == Type::Interval
 }
 
 /// The median, given the two values in the middle, of which the first one isn't larger. They are the same if there's only one.
@@ -437,7 +440,7 @@ pub fn median(lower: Expr, upper: Expr) -> Expr {
             let sum = if ty == Type::Int32 { sum } else { sum.cast(Type::Decimal { digits: 19, scale: scale(ty) }) };
             Expr::float_arithmetic(Arithmetic::Divide, sum.convert(Type::Float64), Expr::constant(2f64.to_bits() as i64, Type::Float64))
         }
-        Type::Date | Type::Timestamp | Type::TimestampNs | Type::Interval => {
+        Type::Date | Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_) | Type::Interval => {
             // Always rounded down. The sum of two timestamps may not fit, but that of their halves does.
             let to = if ty == Type::Date { Type::Timestamp } else { ty };
             let moments = both().map(|day| if ty == Type::Date { moment(day, to) } else { day }).map(whole);
@@ -496,7 +499,7 @@ pub fn between_rounded(lower: Expr, upper: Expr, distance: Expr) -> Expr {
 
 // ---- Dates and timestamps ----
 
-/// A day in the unit of a type. `None` if it's not about days.
+/// A day in the unit of a type. `None` if it's not about days, and also with a time zone, where they don't all have the same length.
 pub(super) fn length_of_day(ty: Type) -> Option<i64> {
     match ty {
         Type::Date => Some(1),
@@ -510,9 +513,14 @@ pub fn is_day(ty: Type) -> bool {
     length_of_day(ty).is_some()
 }
 
+/// The same, but it can also have a time zone.
+pub fn is_moment(ty: Type) -> bool {
+    is_day(ty.without_zone())
+}
+
 /// The same, or an interval. Strings next to these are of their type.
 pub fn is_time(ty: Type) -> bool {
-    is_day(ty) || ty == Type::Interval
+    is_moment(ty) || ty == Type::Interval
 }
 
 /// How many units of the second type are in one of the first.
@@ -538,8 +546,13 @@ pub fn from_units(count: Expr, unit: i64, ty: Type) -> Expr {
     with_constant(Arithmetic::Multiply, count, unit, ty)
 }
 
-/// The same moment with another type, or the last one before it that the type has. A date is midnight at its start.
-fn moment(value: Expr, ty: Type) -> Expr {
+/// The same moment with another type. Without a time zone, it's a local time.
+pub(super) fn moment_or_date(value: Expr, ty: Type) -> Expr {
+    if value.ty.zone().or(ty.zone()).is_some() { zones::cast(value, ty) } else { moment(value, ty) }
+}
+
+/// The same moment with another type, or the last one before it that the type has. A date is midnight at its start. None of them has a time zone.
+pub(super) fn moment(value: Expr, ty: Type) -> Expr {
     match length_of_day(value.ty).cmp(&length_of_day(ty)) {
         Ordering::Less => { let unit = ratio(value.ty, ty); from_units(value, unit, ty) }
         Ordering::Equal => value,
@@ -636,6 +649,12 @@ pub fn compare(op: Comparison, left: Expr, right: Expr) -> Result<Expr> {
             }
         });
     }
+    if is_moment(left.ty) && is_moment(right.ty) && left.ty.zone().or(right.ty.zone()).is_some() {
+        let [left, right] = zones::alike([left, right]);
+        let has_constant = constant(&left).or(constant(&right)).is_some();
+        let [left, right] = if left.ty == right.ty && !has_constant { [left, right] } else { [left, right].map(zones::utc) };
+        return if has_constant || left.ty != right.ty { compare(op, left, right) } else { Ok(Expr::compare(op, left, right)) };
+    }
     let (left_day, right_day) = (length_of_day(left.ty), length_of_day(right.ty));
     match (constant(&left), constant(&right)) {
         (_, Some(number)) if left_day.is_some() && right_day.is_some() => {
@@ -689,11 +708,54 @@ fn compared(op: Comparison, value: Expr, number: i128) -> Expr {
     if let ExprKind::Abs(inner) = value.kind {
         return size_compared(op, *inner, number);
     }
+    if let ExprKind::InZone { function, value } = &value.kind && function.kind != ZoneKind::Offset {
+        return in_zone_compared(op, value, *function, number);
+    }
     if let Some((value, start, end)) = without_rounding(&value, number) {
         return within(op, value, start, end);
     }
     let ((op, number), ty) = (fit(op, number, value.ty), value.ty);
     Expr::compare(op, value, Expr::constant(number, ty))
+}
+
+/// Compares what a time is in another zone. Local times aren't always in order, so this is about all times for which it's true, which can be some before a change of the offset, and
+/// others after it.
+fn in_zone_compared(op: Comparison, time: &Expr, function: ZoneFunction, number: i128) -> Expr {
+    let number = number.clamp(-HUGE, HUGE);
+    let (reaching, above) = (|| function.reaching(number), || function.reaching(number + 1));
+    match op {
+        Comparison::Ge => within_any(time, &reaching()),
+        Comparison::Lt => outside_all(time, &reaching()),
+        Comparison::Gt => within_any(time, &above()),
+        Comparison::Le => outside_all(time, &above()),
+        Comparison::Eq => within_any(time, &reaching().without(&above())),
+        Comparison::Ne => outside_all(time, &reaching().without(&above())),
+    }
+}
+
+/// Whether a number is in one of these stretches. The first conditions are about all of them together, because these can also be answered by statistics.
+fn within_any(value: &Expr, Stretches(bounds): &Stretches) -> Expr {
+    let against = |op, limit: i128| compared(op, value.clone(), limit);
+    let [first, others @ ..] = &bounds[..] else { return against(NEVER.0, NEVER.1) };
+    let (gaps, end) = others.as_chunks::<2>();
+    let start = match end {
+        [end] if end - first == 1 => return against(Comparison::Eq, *first),
+        [end] => against(Comparison::Ge, *first).and(against(Comparison::Lt, *end)),
+        _ => against(Comparison::Ge, *first),
+    };
+    gaps.iter().fold(start, |all, [end, next]| all.and(against(Comparison::Lt, *end).or(against(Comparison::Ge, *next))))
+}
+
+fn outside_all(value: &Expr, Stretches(bounds): &Stretches) -> Expr {
+    let against = |op, limit: i128| compared(op, value.clone(), limit);
+    let [first, others @ ..] = &bounds[..] else { return against(ALWAYS.0, ALWAYS.1) };
+    let (gaps, end) = others.as_chunks::<2>();
+    let start = match end {
+        [end] if end - first == 1 => return against(Comparison::Ne, *first),
+        [end] => against(Comparison::Lt, *first).or(against(Comparison::Ge, *end)),
+        _ => against(Comparison::Lt, *first),
+    };
+    gaps.iter().fold(start, |all, [end, next]| all.or(against(Comparison::Ge, *end).and(against(Comparison::Lt, *next))))
 }
 
 /// Compares the number without its sign. This doesn't have to calculate it, so it can't fail either.
@@ -1015,6 +1077,9 @@ pub fn common(left: Type, right: Type) -> Result<Type> {
         return Ok(float);
     }
     match (left, right) {
+        _ if is_moment(left) && is_moment(right) && let Some(zone) = left.zone().or(right.zone()) => {
+            Ok(if left.has_nanos() || right.has_nanos() { Type::TimestampTzNs(zone) } else { Type::TimestampTz(zone) })
+        }
         _ if is_day(left) && is_day(right) => Ok(if length_of_day(left) > length_of_day(right) { left } else { right }),
         (Type::Int32, Type::Int64) | (Type::Int64, Type::Int32) => Ok(Type::Int64),
         // Any text can stay what it is, but not all of it is JSON.

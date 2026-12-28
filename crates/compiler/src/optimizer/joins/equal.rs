@@ -194,6 +194,7 @@ pub fn as_key(side: &Expr) -> Expr {
 
 /// Whether the same value is another number in the other type.
 fn has_other_unit(from: Type, to: Type) -> bool {
+    let (from, to) = (from.without_zone(), to.without_zone());
     let is_day = |ty: Type| matches!(ty, Type::Date | Type::Timestamp | Type::TimestampNs);
     from.scale() < to.scale() || is_day(from) && is_day(to) && from != to
 }

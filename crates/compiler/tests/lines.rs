@@ -1,7 +1,7 @@
 //! Compares the kernels that convert the fields of JSON and CSV files with simple versions.
 
 use backend::{Kernel, Pool};
-use compiler::{ConvertFn, Converter, Fields, LINES_SLACK, Text, Type, ends, parse_value};
+use compiler::{ConvertFn, Converter, Fields, LINES_SLACK, Text, Type, Zone, ends, parse_value};
 use std::{ops::Range, ptr::null};
 
 struct Random(u64);
@@ -61,6 +61,7 @@ fn run(converter: Converter, lines: &Lines, interpreted: bool) -> (Vec<u8>, Vec<
         let start = lines.bytes.as_ptr();
         let fields = Fields { start, places: lines.places.as_ptr(), ends: &ENDS, separators: null(), quotes: null(), string_ends: null(), unusual: unusual.as_mut_ptr() };
         let mut memory = Converter::memory();
+        memory.extend(converter.ty().zone().map_or(vec![], Zone::memory));
         memory.extend([range(&lines.bytes), range(&lines.places), range(&ENDS), range(&values), range(&unusual), range(std::slice::from_ref(&fields))]);
         let left = run(&fields, values.as_mut_ptr(), memory) as usize;
         unusual.truncate(left);
@@ -226,11 +227,16 @@ fn timestamps() {
             fields.push(other);
         }
         let fields: Vec<_> = fields.into_iter().map(|field| quoted(field, random)).map(|(field, after)| (field, if after == b" " { &b","[..] } else { after })).collect();
-        let unusual = check(Converter::Timestamp, &fields, random, round < 40);
-        assert!(!unusual.iter().any(|text| is_usual_timestamp(text)), "{unusual:?}");
-        let unusual = check(Converter::TimestampNs, &fields, random, round < 40);
-        let is_near = |text: &str| (1678..2262).contains(&text.trim_matches('"')[..4].parse::<i32>().unwrap());
-        assert!(!unusual.iter().any(|text| is_usual_timestamp(text) && is_near(text)), "{unusual:?}");
+        let zone = Zone::named(random.pick(&["UTC", "Europe/Warsaw", "Asia/Kathmandu", "Africa/Casablanca", "Pacific/Apia"])).unwrap();
+        for converter in [Converter::Timestamp, Converter::TimestampTz(zone)] {
+            let unusual = check(converter, &fields, random, round < 40);
+            assert!(!unusual.iter().any(|text| is_usual_timestamp(text)), "{unusual:?}");
+        }
+        for converter in [Converter::TimestampNs, Converter::TimestampTzNs(zone)] {
+            let unusual = check(converter, &fields, random, round < 40);
+            let is_near = |text: &str| (1678..2262).contains(&text.trim_matches('"')[..4].parse::<i32>().unwrap());
+            assert!(!unusual.iter().any(|text| is_usual_timestamp(text) && is_near(text)), "{unusual:?}");
+        }
     }
 }
 
@@ -251,7 +257,8 @@ fn anything_else() {
     let random = &mut Random(5);
     for round in 0..400 {
         let fields: Vec<_> = (0..100).map(|_| quoted(garbage(random), random)).collect();
-        for converter in [Converter::Integer, Converter::Float, Converter::Boolean, Converter::Date, Converter::Timestamp, Converter::TimestampNs] {
+        let zone = Zone::named("Europe/Warsaw").unwrap();
+        for converter in [Converter::Integer, Converter::Float, Converter::Boolean, Converter::Date, Converter::Timestamp, Converter::TimestampNs, Converter::TimestampTz(zone), Converter::TimestampTzNs(zone)] {
             // Fields end at the first comma or space here.
             let ends = |byte: &u8| ENDS[*byte as usize] & 1 == 1;
             let fields: Vec<_> = fields.iter().map(|(field, after)| (field[..field.iter().position(ends).unwrap_or(field.len())].to_vec(), *after)).collect();

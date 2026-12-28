@@ -1,7 +1,7 @@
 //! What values look like as text, in results and after casting them to text. As in DuckDB, but decimals always have a digit before
 //! the point. Generated code does the same, in `generate/concat.rs`.
 
-use crate::{Type, calendar::{DAY, civil}};
+use crate::{Type, calendar::{DAY, civil}, zones::printed_offset};
 use std::fmt::{self, Write};
 
 /// Writes a value, given the number that stands for it. Not for text.
@@ -12,6 +12,7 @@ pub fn write_value(f: &mut dyn Write, number: i64, ty: Type) -> fmt::Result {
         Type::Date => write_date(f, number),
         Type::Timestamp => write_timestamp(f, number, 6),
         Type::TimestampNs => write_timestamp(f, number, 9),
+        Type::TimestampTz(_) | Type::TimestampTzNs(_) => write_moment(f, number, ty),
         Type::Interval => write_interval(f, number),
         Type::Decimal { scale, .. } => {
             let (sign, one, width) = (if number < 0 { "-" } else { "" }, 10u128.pow(scale as u32), scale as usize);
@@ -59,6 +60,9 @@ pub fn longest(ty: Type) -> usize {
         Type::Date => 19,
         Type::Timestamp => 34,
         Type::TimestampNs => 37,
+        // With an offset such as `+01:24:00`.
+        Type::TimestampTz(_) => 43,
+        Type::TimestampTzNs(_) => 46,
         // Up to 16 digits for the days, of which real ones have 9, a sign before the days and the time, and `days` in between.
         Type::Interval => 39,
         // Up to 17 digits, or an exponent.
@@ -107,6 +111,15 @@ fn write_timestamp(f: &mut dyn Write, number: i64, digits: usize) -> fmt::Result
     let time = seconds.rem_euclid(86_400);
     write!(f, " {:02}:{:02}:{:02}", time / 3600, time / 60 % 60, time % 60)?;
     if rest > 0 { write!(f, ".{}", format!("{rest:0digits$}").trim_end_matches('0')) } else { Ok(()) }
+}
+
+/// The local time in the zone of the type, and how far that is from UTC, as `2024-07-01 12:00:00+02`.
+fn write_moment(f: &mut dyn Write, number: i64, ty: Type) -> fmt::Result {
+    let (zone, units, digits) = (ty.zone().expect("it has one"), if ty.has_nanos() { 1000 } else { 1 }, if ty.has_nanos() { 9 } else { 6 });
+    let offset = zone.offset(number.div_euclid(units), false);
+    // Only for moments that are hundreds of thousands of years away, or centuries for nanoseconds, the local time doesn't fit.
+    write_timestamp(f, number.saturating_add(offset * units), digits)?;
+    f.write_str(&printed_offset(offset))
 }
 
 /// A number of microseconds, as `1 day 02:03:04.5`. What's 0 is left out, unless all of it is. In a negative one, both parts have a sign.

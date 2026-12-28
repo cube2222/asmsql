@@ -20,7 +20,7 @@ mod search;
 mod split;
 
 use crate::{
-    Column, Error, Estimate, Facts, Result, Schema,
+    Column, Error, Estimate, Facts, Result, Schema, Zone,
     batch::{TextKernels, stored_columns},
     limit::{Counted, ReadMemory},
     schedule::{Fetch, Fetched, Stop},
@@ -321,7 +321,7 @@ fn first_morsels(files: &[LineFile], piece: usize) -> Vec<usize> {
 impl LineTable {
     /// Opens files while others are still being searched for. They are sorted by their names, or stay in the order in which
     /// they were found.
-    pub(crate) async fn open(mut found: UnboundedReceiver<Arc<dyn Storage>>, by_name: bool, format: LineFormat, options: &LineOptions) -> Result<Self> {
+    pub(crate) async fn open(mut found: UnboundedReceiver<Arc<dyn Storage>>, by_name: bool, format: LineFormat, options: &LineOptions, zone: Zone) -> Result<Self> {
         let mut opening = JoinSet::new();
         while let Some(file) = found.recv().await {
             let number = opening.len();
@@ -341,11 +341,11 @@ impl LineTable {
         let sample = sample::read(&mut files, options.sample).await?;
         let (format, columns, shortest): (Arc<dyn Format>, _, _) = match format {
             LineFormat::Json => {
-                let (json, columns) = json::Json::new(&sample)?;
+                let (json, columns) = json::Json::new(&sample, zone)?;
                 (Arc::new(json), columns, json::SHORTEST_LINE)
             }
             LineFormat::Csv { delimiter } => {
-                let (csv, columns) = csv::Csv::new(&sample, files.len(), delimiter)?;
+                let (csv, columns) = csv::Csv::new(&sample, files.len(), delimiter, zone)?;
                 (Arc::new(csv), columns, csv::SHORTEST_LINE)
             }
         };

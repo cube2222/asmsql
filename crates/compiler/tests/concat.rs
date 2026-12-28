@@ -107,7 +107,11 @@ fn run(expr: &str, data: &[Data], pool: Pool, interprets: bool) -> Option<Vec<Op
         memory.extend([range(&batches), range(&strings), range(&output), range(&valid), range(std::slice::from_ref(&state))]);
         memory.extend(constants());
         memory.extend(constants_of(&made.expr));
-        memory.extend(made.pipeline.loops.iter().flat_map(|l| &l.steps).filter_map(|step| if let Step::Lookup { of, .. } = step { Some(of.memory()) } else { None }));
+        memory.extend(made.pipeline.loops.iter().flat_map(|l| &l.steps).flat_map(|step| match step {
+            Step::Lookup { of, .. } => vec![of.memory()],
+            Step::ZoneOffset { of, .. } => of.memory().into(),
+            _ => vec![],
+        }));
         unsafe { function.interpret(&arguments, &memory) }
     } else {
         unsafe { Kernel::new(&function).function::<PipelineFn>()(batches.as_ptr().cast(), rows, (&raw mut state).cast()) }
@@ -144,9 +148,20 @@ const TYPES: [Type; 17] = [
     Type::Decimal { digits: 18, scale: 15 }, Type::Decimal { digits: 18, scale: 16 }, Type::Decimal { digits: 18, scale: 18 }, Type::Decimal { digits: 38, scale: 9 },
 ];
 
+/// The same, and some with a time zone.
+fn types() -> Vec<Type> {
+    let zone = |name| Zone::named(name).unwrap();
+    [&TYPES[..], &[Type::TimestampTz(Zone::utc()), Type::TimestampTz(zone("Europe/Warsaw")), Type::TimestampTzNs(zone("Asia/Kathmandu")), Type::TimestampTzNs(zone("Africa/Casablanca"))]].concat()
+}
+
 /// Any number of digits, and those around powers of ten and at the ends of what's possible.
 fn number(ty: Type, random: &mut Random) -> i64 {
-    let limits = ty.limits();
+    let mut limits = ty.limits();
+    if ty.zone().is_some() {
+        // At the very end, the local time doesn't fit anymore.
+        let day = if ty.has_nanos() { DAY * 1000 } else { DAY };
+        limits = Bounds::new(limits.min + day, limits.max - day);
+    }
     let power = 10i64.pow(random.below(19) as u32);
     let number = match random.below(4) {
         0 => random.next() as i64 >> random.below(64),
@@ -155,7 +170,7 @@ fn number(ty: Type, random: &mut Random) -> i64 {
         _ => random.pick(&[limits.min, limits.min + 1, limits.max, limits.max - 1, 0, 1, -1]),
     };
     // Dates and timestamps around now.
-    let number = match ty {
+    let number = match ty.without_zone() {
         Type::Date if random.below(2) == 0 => random.below(40_000) as i64 - 10_000,
         Type::Timestamp if random.below(2) == 0 => (random.below(40_000) as i64 - 10_000) * DAY + (random.next() % DAY as u64) as i64 / power * power,
         Type::TimestampNs if random.below(2) == 0 => (random.below(40_000) as i64 - 10_000) * DAY * 1000 + (random.next() % (DAY as u64 * 1000)) as i64 / power * power,
@@ -215,7 +230,7 @@ fn values(ty: Type, rows: usize, random: &mut Random) -> Vec<Option<i64>> {
 #[test]
 fn single_values() {
     let mut random = Random(1);
-    for ty in TYPES {
+    for ty in types() {
         for rows in [1, 7, 63, 64, 65, 2000, 2000, 2000, 50_000] {
             let data = [Data::numbers("x", ty, values(ty, rows, &mut random))];
             check("x::VARCHAR", &data, &|row| data[0].text(row), &mut random);
@@ -250,7 +265,7 @@ fn all_dates() {
 #[test]
 fn values_outside_of_their_bounds() {
     let mut random = Random(5);
-    for ty in TYPES.into_iter().filter(|ty| *ty != Type::Boolean) {
+    for ty in types().into_iter().filter(|ty| *ty != Type::Boolean) {
         for i in 0..200 {
             let rows = random.pick(&[1, 64, 99]);
             // Mostly the same one, because all rows together have to need too much.
@@ -259,7 +274,7 @@ fn values_outside_of_their_bounds() {
             let (a, b) = (number(ty, &mut random), number(ty, &mut random));
             let bounds = Bounds::new(a.min(b), if a == b { a.max(b).saturating_add(1) } else { a.max(b) });
             let data = [Data { wrong_bounds: Some(bounds), ..Data::numbers("x", ty, values) }];
-            let is_day = matches!(ty, Type::Date | Type::Timestamp | Type::TimestampNs);
+            let is_day = matches!(ty.without_zone(), Type::Date | Type::Timestamp | Type::TimestampNs);
             let formats = ["strftime(x, '%Y')", "strftime(x, '%Y%m%d at %H:%M:%S.%n')", "strftime(x, '%-d of %B')"].into_iter().filter(|_| is_day);
             for expr in ["x::VARCHAR", "x || ' and ' || x"].into_iter().chain(formats) {
                 run(expr, &data, Pool::ALL, i % 2 == 0);
@@ -370,7 +385,7 @@ fn several_parts() {
     for _ in 0..600 {
         let rows = random.pick(&[1, 10, 64, 99, 500]);
         let mut data: Vec<Data> = (0..1 + random.below(3)).map(|i| {
-            let ty = random.pick(&TYPES);
+            let ty = random.pick(&types());
             Data::numbers(&format!("n{i}"), ty, values(ty, rows, &mut random))
         }).collect();
         for i in 0..1 + random.below(3) {
@@ -392,6 +407,10 @@ fn several_parts() {
         let text_of = |part: &Result<usize, Vec<u8>>, row: usize| part.as_ref().map_or_else(|text| Some(text.clone()), |column| data[*column].text(row));
         let of = |row: usize| parts.iter().map(|part| text_of(part, row)).collect::<Vec<Option<Vec<u8>>>>();
         check(&names.join(" || "), &data, &|row| of(row).into_iter().collect::<Option<Vec<_>>>().map(|parts| parts.concat()), &mut random);
+        // A moment has two parts, which are put together on their own there. `run` only looks at the last text.
+        if data.iter().any(|data| data.ty.zone().is_some()) {
+            continue;
+        }
         check(&format!("concat({})", names.join(", ")), &data, &|row| Some(of(row).into_iter().flatten().collect::<Vec<_>>().concat()), &mut random);
         // One of several texts. `run` checks that there's only room for the longest one.
         let is_text = |part: &&Result<usize, Vec<u8>>| part.as_ref().map_or(true, |column| data[*column].ty == Type::Text);

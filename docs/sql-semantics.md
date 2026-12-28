@@ -200,6 +200,33 @@ We follow RE2, as DuckDB does, with two exceptions: letters are about Unicode, a
 - **Centuries start with 1901 and 2001,** as in PostgreSQL. DuckDB agrees in `extract`, but not in `date_trunc` and `date_diff`.
 - **The year before 1 is 0,** so calculating with years works. PostgreSQL goes from -1 to 1.
 
+## Time zones
+
+A `TIMESTAMPTZ` is a moment, and shown as the local time in the zone of the session. That's the one of the machine, unless `--time-zone` says something else. All rows below are about a session in `Europe/Warsaw`, where clocks were set back at 3:00 on 2024-10-27.
+
+| | PostgreSQL | DuckDB | DataFusion | Ours |
+|---|---|---|---|---|
+| Next to a `TIMESTAMP`, a `DATE` or text without a zone | Local time | Local time | Local time | Local time |
+| 02:30 on 2024-10-27, which was there twice | The second one | The second one | Error | The second one |
+| 02:30 on the day before, plus a day | The second one | The first one | [Error](other_engine_bugs.md#adding-a-day-fails-if-that-time-is-skipped-or-comes-twice) | The second one |
+| `date_trunc('hour', ...)` of the first 02:30 | The first 02:00 | [The second one](other_engine_bugs.md#date_trunc-of-an-hour-thats-there-twice) | The first one | The first one |
+| From 12:00 on the day before to 12:00 on that day | `1 day 01:00:00` | **`1 day`** | 25 hours | `1 day 01:00:00` |
+| `date_diff('hour', ...)` of the same | - | 25 | - | 25 |
+| `time_bucket(INTERVAL '1 day', ...)`, `date_bin` | Any start | **Days in UTC** | Days in UTC | Local days |
+| `DATE '2024-07-01' AT TIME ZONE 'America/New_York'` | 18:00 on the day before, without a zone | Midnight there | Midnight there | Midnight there |
+| `'2024-07-01 12:00' AT TIME ZONE ...`, a string | A moment | Error | A local time | Error |
+| `AT TIME ZONE '+02:00'` | **West of UTC** | Error | East of UTC | Error |
+| `AT TIME ZONE` with a column | Works | Works | Error | Error |
+| `%Z` in a format | `CEST` | `Europe/Warsaw` | - | `Europe/Warsaw` |
+| Parquet columns that say they are in UTC | - | `TIMESTAMPTZ` | In the zone of the file | `TIMESTAMPTZ` |
+| Older ones that only have a converted type, or 96 bits | - | `TIMESTAMP` | Not tried | `TIMESTAMP` |
+
+- **Everything about days goes by local time:** casts to a date, `extract`, `date_trunc`, `strftime`, and adding days or months. Hours and everything shorter is time that really passes, so a day can have 23 or 25 of them.
+- **`time_bucket` and `date_bin` with days** agree with `date_trunc` for us. In DuckDB, a day starts at 02:00 in summer there. Parts of a day such as 6 hours start at local midnight as well, but never after the moment itself.
+- **A frame such as `RANGE INTERVAL '7 days' PRECEDING`** over moments is an error, unless the zone always has the same offset. Around a change, the start of the frame would have to move back. `INTERVAL '168 hours'` works.
+- **Offsets aren't names of zones,** because `'UTC+2'` is west of UTC in PostgreSQL, as in POSIX, and east of it in DuckDB.
+- **For years after the last entry in the files of the system,** the rule at their end counts, as for everybody else.
+
 ## Intervals
 
 | | PostgreSQL | DuckDB | DataFusion | Ours |
@@ -320,7 +347,8 @@ DataFusion has no JSON type.
 | CSV, a line with fewer or more values, later | Error | Error | Null, or the others are ignored |
 | CSV, delimiters that are found out | Several | Only `,` | `,` `\|` `;` and tab |
 | CSV, first line `1.5,a`, then `2,b` | Names | Names | A row |
-| CSV, timestamps with `Z` or `+02:00` | Keep a time zone | In UTC | In UTC |
+| CSV, timestamps with `Z` or `+02:00` | `TIMESTAMPTZ`, also if only some have it | In UTC | `TIMESTAMPTZ`, also if only some have it |
+| JSON, the same | `TIMESTAMPTZ`, but text if only some have it | Text | `TIMESTAMPTZ`, also if only some have it |
 | CSV, nanoseconds | Cut to microseconds | Kept | Kept |
 | CSV files with their columns in another order | By name | By position | By name |
 | CSV files with names in upper and lower case | Error | Error | They match |

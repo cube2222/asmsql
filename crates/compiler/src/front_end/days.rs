@@ -5,8 +5,8 @@ use super::{
     expression::{Scope, constant_text, expression, literal_of, string},
     formats::{self, Word},
     intervals::{self, Interval, Timed, is_zero, product, sum},
-    types::{self, calculation, constant, date, is_day, length_of_day, long, timestamp, with_constant},
-    unsupported,
+    types::{self, calculation, constant, date, is_moment, length_of_day, long, timestamp, with_constant},
+    unsupported, zones,
 };
 use crate::{
     Arithmetic, Comparison, Expr, Result, Type,
@@ -16,7 +16,8 @@ use sqlparser::ast;
 
 /// When the statement started.
 pub fn now(scope: &dyn Scope) -> Expr {
-    Expr::constant(scope.around().context.now, Type::Timestamp)
+    let context = scope.around().context;
+    Expr::constant(context.now, Type::TimestampTz(context.zone))
 }
 
 /// A date or a timestamp, which can also be a string.
@@ -27,7 +28,7 @@ pub fn day(expr: &ast::Expr, value: &ast::Expr, scope: &mut dyn Scope) -> Result
     };
     match value.ty {
         _ if types::is_null(&value) => Ok(Expr::null(Type::Timestamp)),
-        ty if is_day(ty) => Ok(value),
+        ty if is_moment(ty) => Ok(value),
         ty => unsupported(format!("`{expr}` with {ty}, because it's about dates and timestamps")),
     }
 }
@@ -45,7 +46,8 @@ fn day_or_interval(expr: &ast::Expr, value: &ast::Expr, scope: &mut dyn Scope) -
 pub fn function(expr: &ast::Expr, name: &str, arguments: &[ast::Expr], scope: &mut dyn Scope) -> Result<Expr> {
     let is_whole = |value: &Expr| matches!(value.ty, Type::Int32 | Type::Int64);
     match (name, arguments) {
-        ("now" | "current_timestamp" | "localtimestamp", []) => Ok(now(scope)),
+        ("now" | "current_timestamp", []) => Ok(now(scope)),
+        ("localtimestamp", []) => Ok(zones::local(now(scope))),
         ("current_date" | "today", []) => types::cast(now(scope), Type::Date),
         ("date", [value]) => types::cast(expression(value, scope)?, Type::Date),
         ("date_part" | "datepart", [name, value]) if let Some(name) = constant_text(name) => extract(expr, &name, value, scope),
@@ -54,6 +56,11 @@ pub fn function(expr: &ast::Expr, name: &str, arguments: &[ast::Expr], scope: &m
             Timed::Interval(interval) => interval.start_of(&name),
             Timed::Value(value) => start_of(&name, value),
         },
+        ("date_trunc" | "datetrunc", [name, value, zone]) if let (Some(name), Some(zone)) = (constant_text(name), constant_text(zone)) => {
+            zones::in_other_zone(zones::named(&zone)?, day(expr, value, scope)?, scope.around().context.zone, |value| start_of(&name, value))
+        }
+        ("timezone", [zone, value]) if let Some(zone) = constant_text(zone) => zones::at_time_zone(expr, &zone, value, scope),
+        ("timezone" | "timezone_hour" | "timezone_minute", [value]) => extract(expr, name, value, scope),
         ("date_diff" | "datediff" | "date_sub" | "datesub", [name_of_part, start, end]) if let Some(part) = constant_text(name_of_part) => {
             let (start, end) = (day(expr, start, scope)?, day(expr, end, scope)?);
             if name.ends_with("diff") { boundaries_between(&part, start, end) } else { units_between(&part, start, end) }
@@ -63,9 +70,9 @@ pub fn function(expr: &ast::Expr, name: &str, arguments: &[ast::Expr], scope: &m
             (value, Timed::Value(interval)) if interval.ty == Type::Interval => types::arithmetic(Arithmetic::Add, value, interval),
             _ => unsupported(expr),
         },
-        ("last_day", [value]) => Ok(last_of_month(date(day(expr, value, scope)?))),
-        ("dayname", [value]) => formats::word_of(Word::Weekday, false, day(expr, value, scope)?),
-        ("monthname", [value]) => formats::word_of(Word::Month, false, day(expr, value, scope)?),
+        ("last_day", [value]) => Ok(last_of_month(date(zones::local(day(expr, value, scope)?)))),
+        ("dayname", [value]) => formats::word_of(Word::Weekday, false, zones::local(day(expr, value, scope)?)),
+        ("monthname", [value]) => formats::word_of(Word::Month, false, zones::local(day(expr, value, scope)?)),
         ("strftime", [first, second]) => {
             // The format can come first as well.
             let is_format = |value: &ast::Expr| constant_text(value).is_some_and(|text| text.contains('%'));
@@ -86,6 +93,19 @@ pub fn function(expr: &ast::Expr, name: &str, arguments: &[ast::Expr], scope: &m
             let [year, month, day] = numbers;
             let parts = [year?, month?, day?];
             if parts.iter().all(is_whole) { from_parts(parts) } else { unsupported(expr) }
+        }
+        ("make_timestamptz", [parts @ .., zone]) if parts.len() == 6 && let Some(zone) = constant_text(zone) => {
+            Ok(zones::moment_in(zones::named(&zone)?, function(expr, "make_timestamp", parts, scope)?, scope.around().context.zone))
+        }
+        ("make_timestamptz", [_, _, _, _, _, _]) => types::cast(function(expr, "make_timestamp", arguments, scope)?, Type::TimestampTz(scope.around().context.zone)),
+        ("to_timestamp", [seconds]) => {
+            let (seconds, ty) = (expression(seconds, scope)?, Type::TimestampTz(scope.around().context.zone));
+            match seconds.ty {
+                _ if types::is_null(&seconds) => Ok(Expr::null(ty)),
+                Type::Int32 | Type::Int64 => Ok(types::from_units(seconds, SECOND, ty)),
+                other if types::is_number(other) || other.is_float() => Ok(types::converted(micros_of(seconds)?, ty)),
+                _ => unsupported(expr),
+            }
         }
         ("make_timestamp", [year, month, day, hour, minute, second]) => {
             let [year, month, day, hour, minute] = [year, month, day, hour, minute].map(|part| expression(part, scope));
@@ -118,6 +138,10 @@ pub fn function(expr: &ast::Expr, name: &str, arguments: &[ast::Expr], scope: &m
             };
             let Some(width) = width else { return unsupported(format!("`{expr}`, because the width isn't a constant")) };
             let value = day(expr, value, scope)?;
+            // Instead of a start, it can also have a time zone.
+            if let [zone] = origin && let Some(zone) = constant_text(zone).and_then(|name| zones::named(&name).ok()) {
+                return zones::in_other_zone(zone, value, scope.around().context.zone, |value| bucket(expr, width, value, None, name == "date_bin"));
+            }
             let origin = origin.first().map(|origin| day_or_interval(expr, origin, scope)).transpose()?;
             bucket(expr, width, value, origin, name == "date_bin")
         }
@@ -171,8 +195,12 @@ pub fn part(name: &str, value: Expr) -> Result<Expr> {
     if types::is_null(&value) {
         return Ok(Expr::null(if part_name(name) == "epoch" { Type::Float64 } else { Type::Int64 }));
     }
-    if !is_day(value.ty) {
+    if !is_moment(value.ty) {
         return unsupported(format!("the {name} of {}", value.ty));
+    }
+    if value.ty.zone().is_some() {
+        let name = part_name(name);
+        return zones::part_of_offset(&name, &value).map_or_else(|| part(&name, if name == "epoch" { zones::utc(value) } else { zones::local(value) }), Ok);
     }
     let calculate = |op, value: Expr, constant: i64| with_constant(op, value, constant, Type::Int64);
     let of_day = |unit: i64, count: i64, value: Expr| calculate(Arithmetic::Modulo, calculate(Arithmetic::Floor, timestamp(value), unit), count);
@@ -227,8 +255,8 @@ fn units_since_1970(expr: &ast::Expr, value: Timed, unit: i64) -> Result<Expr> {
     let value = match value {
         Timed::Interval(interval) if interval.has_months() => return unsupported(format!("`{expr}`, because months have different lengths")),
         Timed::Interval(interval) => interval.length(),
-        Timed::Value(value) if value.ty == Type::TimestampNs => return Ok(with_constant(Arithmetic::Floor, value, unit, Type::Int64)),
-        Timed::Value(value) if is_day(value.ty) => timestamp(value),
+        Timed::Value(value) if value.ty.has_nanos() => return Ok(with_constant(Arithmetic::Floor, zones::utc(value), unit, Type::Int64)),
+        Timed::Value(value) if is_moment(value.ty) => timestamp(zones::utc(value)),
         Timed::Value(_) => return unsupported(expr),
     };
     Ok(if unit < 1000 { with_constant(Arithmetic::Multiply, value, 1000, Type::Int64) } else { with_constant(Arithmetic::Floor, value, unit / 1000, Type::Int64) })
@@ -240,8 +268,14 @@ fn start_of(name: &str, value: Expr) -> Result<Expr> {
     if types::is_null(&value) {
         return Ok(Expr::null(Type::Timestamp));
     }
-    if !is_day(value.ty) {
+    if !is_moment(value.ty) {
         return unsupported(format!("the start of the {name} of {}", value.ty));
+    }
+    if value.ty.zone().is_some() {
+        return match zones::part_of_day(name) {
+            Some(unit) => Ok(zones::start_of(value, unit)),
+            None => zones::start_of_bucket(value, None, |value| start_of(name, value)),
+        };
     }
     let of_day = |unit: i64, value: Expr| types::from_units(with_constant(Arithmetic::Floor, timestamp(value), unit, Type::Int64), unit, Type::Timestamp);
     // The first one starts this many months after the year 0.
@@ -293,6 +327,10 @@ fn day_in_month(date: Expr, month: Expr) -> Expr {
 pub fn moved(value: Expr, Interval { months, days, micros }: Interval) -> Expr {
     if types::is_null(&value) {
         return value;
+    }
+    if value.ty.zone().is_some() {
+        let later = Interval { months, days, micros: Expr::constant(0, Type::Interval) };
+        return zones::moved(value, later, micros);
     }
     let value = if !is_zero(&micros) && value.ty == Type::Date { timestamp(value) } else { value };
     let (ty, day) = (value.ty, length_of_day(value.ty).expect("it's a date or a timestamp"));
@@ -352,6 +390,12 @@ fn time_of_day(value: Expr) -> Expr {
 
 /// `date_diff`: how often a new year, month, hour and so on starts between the two. If the second one is earlier, it's negative.
 fn boundaries_between(name: &str, start: Expr, end: Expr) -> Result<Expr> {
+    if start.ty.zone().or(end.ty.zone()).is_some() {
+        let [start, end] = zones::alike([start, end]);
+        let Some(unit) = zones::part_of_day(name) else { return boundaries_between(name, zones::local(start), zones::local(end)) };
+        let [start, end] = [start, end].map(|value| zones::utc(zones::start_of(value, unit)));
+        return Ok(with_constant(Arithmetic::Divide, calculation(Arithmetic::Subtract, end, start, Type::Int64), unit, Type::Int64));
+    }
     let [start, end] = with_same_unit(start, end);
     // A number that grows by 1 whenever another one starts.
     let count: Box<dyn Fn(Expr) -> Expr> = match &part_name(name)[..] {
@@ -377,6 +421,11 @@ fn boundaries_between(name: &str, start: Expr, end: Expr) -> Result<Expr> {
 
 /// `date_sub`: how many whole years, months, hours and so on there are between the two.
 fn units_between(name: &str, start: Expr, end: Expr) -> Result<Expr> {
+    if start.ty.zone().or(end.ty.zone()).is_some() {
+        let time = if zones::part_of_day(name).is_some() { zones::utc } else { zones::local };
+        let [start, end] = zones::alike([start, end]).map(time);
+        return units_between(name, start, end);
+    }
     let [start, end] = with_same_unit(start, end);
     let Some(unit) = dates::Interval::unit(name) else { return unsupported(format!("the difference in `{name}` of two dates")) };
     if unit.months == 0 {
@@ -403,7 +452,7 @@ fn units_between(name: &str, start: Expr, end: Expr) -> Result<Expr> {
 /// `age`: whole months, and what's left of the time between the two. As in PostgreSQL and DuckDB, that's counted from the earlier one, whose month says how many days a
 /// month has.
 pub fn age(end: Expr, start: Expr) -> Interval {
-    let [start, end] = with_same_unit(start, end);
+    let [start, end] = with_same_unit(zones::local(start), zones::local(end));
     let (is_forward, [first, last]) = in_order(start, end).expect("both have the same type");
     let of = |function: DateFunction, value: &Expr| of_date(function, date(value.clone()));
     let difference = |function: DateFunction| calculation(Arithmetic::Subtract, of(function, &last), of(function, &first), Type::Int64);
@@ -436,6 +485,11 @@ fn from_parts([year, month, day]: [Expr; 3]) -> Result<Expr> {
     types::unless(is_wrong, "there's no such date", date)
 }
 
+/// A number of seconds in microseconds, rounded to the closest one.
+fn micros_of(seconds: Expr) -> Result<Expr> {
+    types::cast(types::arithmetic(Arithmetic::Multiply, seconds, Expr::constant(SECOND, Type::Int32))?, Type::Int64)
+}
+
 /// With a time, where the seconds can have digits after the point. As in PostgreSQL and DuckDB, there can be 60 of them, and 24:00 is the start of the next day.
 fn with_time(date: Expr, [hour, minute]: [Expr; 2], second: Expr) -> Result<Expr> {
     if [&date, &hour, &minute, &second].into_iter().any(types::is_null) {
@@ -443,8 +497,7 @@ fn with_time(date: Expr, [hour, minute]: [Expr; 2], second: Expr) -> Result<Expr
     }
     let micros = match second.ty {
         Type::Int32 | Type::Int64 => with_constant(Arithmetic::Multiply, second, SECOND, Type::Int64),
-        // Rounded to the closest one.
-        _ => types::cast(types::arithmetic(Arithmetic::Multiply, second, Expr::constant(SECOND, Type::Int32))?, Type::Int64)?,
+        _ => micros_of(second)?,
     };
     let is_outside = |value: &Expr, last: i64| -> Result<Expr> { Ok(types::against(Comparison::Lt, value.clone(), 0, 0)?.or(types::against(Comparison::Gt, value.clone(), last as i128, 0)?)) };
     let time = [(&hour, HOUR), (&minute, MINUTE)].into_iter().fold(micros.clone(), |time, (part, unit)| {
@@ -457,7 +510,7 @@ fn with_time(date: Expr, [hour, minute]: [Expr; 2], second: Expr) -> Result<Expr
 // ---- Buckets ----
 
 /// The last start that isn't after the value, if there's one at `origin`, and one after each `width`.
-fn rounded_down(value: Expr, width: i64, origin: Expr, ty: Type) -> Expr {
+pub fn rounded_down(value: Expr, width: i64, origin: Expr, ty: Type) -> Expr {
     // The first one after 0 does as well if it's known, and with that, nothing overflows.
     let origin = constant(&origin).map_or(origin, |origin| long(origin.rem_euclid(width)));
     if is_zero(&origin) {
@@ -473,7 +526,17 @@ fn bucket(expr: &ast::Expr, width: dates::Interval, value: Expr, origin: Option<
     /// A Monday, for `time_bucket`. `date_bin` starts with 1970.
     const FIRST_MONDAY: i64 = 10_959;
     const FIRST_MONTH: i64 = 2000 * 12;
+    let origin = origin.map(|origin| if let Timed::Value(origin) = origin { Timed::Value(zones::local(origin)) } else { origin });
     let (default, default_month) = if is_bin { (0, 1970 * 12) } else { (FIRST_MONDAY, FIRST_MONTH) };
+    if value.ty.zone().is_some() {
+        let short = width.length().filter(|length| length % DAY != 0);
+        // Most of them start with 1970 as well, and then it's like `date_trunc`, also for filters.
+        let as_unit = short.filter(|length| (1..=HOUR).contains(length) && default * DAY % length == 0 && origin.is_none());
+        return match as_unit {
+            Some(unit) => Ok(zones::start_of(value, unit)),
+            None => zones::start_of_bucket(value, short, |value| bucket(expr, width, value, origin, is_bin)),
+        };
+    }
     if width.months != 0 {
         let origin = match origin {
             Some(Timed::Value(origin)) if !is_bin => of_date(DateFunction::Months, date(origin)),

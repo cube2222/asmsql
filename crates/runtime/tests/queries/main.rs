@@ -53,6 +53,7 @@ mod subqueries;
 mod text;
 mod tpcds;
 mod windows;
+mod zones;
 
 use std::alloc::{GlobalAlloc, Layout, System};
 

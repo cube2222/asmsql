@@ -5,7 +5,7 @@ mod kernels;
 use backend::{Builder, Kernel, P, Pool};
 use compiler::{
     CalculatedRegex, Case, ColumnType, CompareFn, Comparison, ConstantText, End, Error, Nulls, Pad, Pattern, Regex, RegexBuffers, Replace, RowFunction, Substring, TEXT_DECODE_SLACK, TEXT_SLACK, Text, TextDecodeFn, TextDecoder, TextFn,
-    TextFunction, TextInput, TextList, TextRange, TextWork, Trim, Type, WorkSize, compare_columns, compare_texts, error_at, parse_text, run_text,
+    TextFunction, TextInput, TextList, TextRange, TextWork, Trim, Type, WorkSize, Zone, compare_columns, compare_texts, error_at, parse_text, run_text,
 };
 use kernels::{Random, Row, Views, applied, check, check_rows, text};
 use std::{ops::Range, ptr::{null, null_mut}};
@@ -591,7 +591,7 @@ fn written(ty: Type, usual: bool, random: &mut Random) -> String {
             format!("{}{whole}{after}", sign(random))
         }
         Type::Boolean => ["true", "false", "TRUE", "False", "t", "F", "1", "0", "yes", "No", "y", "n"][random.below(12)].to_string(),
-        Type::Date | Type::Timestamp | Type::TimestampNs => {
+        Type::Date | Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_) => {
             let (year, month, day) = (1700 + random.below(500), 1 + random.below(12), 1 + random.below(28));
             let time = format!("{}{:02}:{:02}:{:02}", ["T", " "][random.below(2)], random.below(24), random.below(60), random.below(60));
             let after = if random.below(2) == 0 { format!(".{}", digits(random, 9)) } else { String::new() };
@@ -607,7 +607,7 @@ fn written(ty: Type, usual: bool, random: &mut Random) -> String {
     for _ in 0..random.below(3) {
         let characters: Vec<char> = text.chars().collect();
         let at = random.below(characters.len() + 1);
-        let other = *[".", "-", "+", "e", "E5", "e-3", "0", "9", "00000000", " ", "\t", "a", "é", ":", "Z", "+02", "-05:30", "12345678901234567890", "/", "_", "\0"].iter().nth(random.below(21)).unwrap();
+        let other = *[".", "-", "+", "e", "E5", "e-3", "0", "9", "00000000", " ", "\t", "a", "é", ":", "Z", "+02", "-05:30", " Asia/Tokyo", "12345678901234567890", "/", "_", "\0"].iter().nth(random.below(22)).unwrap();
         let (before, after) = (characters[..at].iter().collect::<String>(), characters[at..].iter().skip(random.below(2)).collect::<String>());
         text = before + other + &after;
     }
@@ -625,7 +625,9 @@ fn written(ty: Type, usual: bool, random: &mut Random) -> String {
 #[test]
 fn casts() {
     let decimal = |digits, scale| Type::Decimal { digits, scale };
+    let zone = |name| Zone::named(name).unwrap();
     let types = [
+        Type::TimestampTz(Zone::utc()), Type::TimestampTz(zone("Europe/Warsaw")), Type::TimestampTz(zone("Africa/Casablanca")), Type::TimestampTzNs(zone("Asia/Kolkata")), Type::TimestampTzNs(zone("Australia/Lord_Howe")),
         Type::Int32, Type::Int64, Type::Float32, Type::Float64, Type::Boolean, Type::Date, Type::Timestamp, Type::TimestampNs, decimal(9, 2), decimal(18, 4), decimal(4, 4), decimal(18, 18), decimal(5, 0), decimal(38, 3),
     ];
     let mut random = Random(13);
@@ -682,7 +684,7 @@ fn casts() {
             // Floats with 32 bits can seem to be exactly between two of them, and what comes after the end can look like a part of the time.
             let is_unusual = |number: usize| match ty {
                 Type::Decimal { .. } => strings[number].len() > 15,
-                Type::Date | Type::Timestamp | Type::TimestampNs => b".Z".contains(&views.memory[number][strings[number].len()]),
+                Type::Date | Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_) => b".Z".contains(&views.memory[number][strings[number].len()]),
                 _ => ty == Type::Float32,
             };
             assert!(!usual || left == 0 || is_unusual(start + done), "{:?} to {ty} is unusual", String::from_utf8_lossy(&strings[start + done]));

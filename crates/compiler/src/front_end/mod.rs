@@ -26,6 +26,7 @@ mod unnest;
 mod values;
 mod walk;
 mod windows;
+mod zones;
 
 use crate::{Comparison, Error, Expr, ExprKind, FirstOfEach, FirstOfKeys, JoinTree, Origin, Plan, Query, Result, Schema, SortKey, Type, UnsupportedColumn, WindowFunction, WindowValue};
 use expression::{AliasScope, GroupScope, NoColumns, Scope, expression, integer, passes, with_results};
@@ -588,7 +589,7 @@ fn output(item: &SelectItem, scope: &mut dyn Scope) -> Result<Columns> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Aggregate, Arithmetic, Column, ColumnType, Comparison, DAY, ExprKind, Facts, Known, Schema, TextFunction, Type, UnsupportedColumn, float_order, parse};
+    use crate::{Aggregate, Arithmetic, Column, ColumnType, Comparison, DAY, ExprKind, Facts, Known, Schema, TextFunction, Type, UnsupportedColumn, Zone, float_order, parse};
 
     fn plan(sql: &str) -> Result<Query> {
         plan_with(sql, vec![UnsupportedColumn { name: "url".into(), reason: "which is text".into() }])
@@ -980,6 +981,43 @@ mod tests {
     }
 
     /// Constants move to the other side of a comparison. Then they are given the scale of the column.
+    /// What's known about local times becomes conditions about the moments themselves. Only close to where clocks change, there can be several stretches.
+    #[test]
+    fn comparisons_with_moments() {
+        use Comparison::*;
+        let ty = Type::TimestampTz(Zone::named("Europe/Warsaw").unwrap());
+        let schema = Schema::new(["m", "t"], Facts::exact(10, vec![Column::any(ty, false), Column::any(Type::Timestamp, false)]));
+        // The times are in UTC.
+        let is = |column: usize, op: Comparison, time: &str| compare(op, Expr::column(column, [ty, Type::Timestamp][column]), dates::timestamp(time).unwrap()).unwrap();
+        let day = |start: &str, end: &str| is(0, Ge, start).and(is(0, Lt, end));
+        for (sql, expected) in [
+            ("m >= '2024-07-01'", is(0, Ge, "2024-06-30 22:00")),
+            ("m < timestamp '2024-01-01 12:00'", is(0, Lt, "2024-01-01 11:00")),
+            ("m::timestamp > '2024-01-01 12:00'", is(0, Ge, "2024-01-01 11:00:00.000001")),
+            ("m::date = '2024-07-01'", day("2024-06-30 22:00", "2024-07-01 22:00")),
+            // 25 and 23 hours.
+            ("m::date = '2024-10-27'", day("2024-10-26 22:00", "2024-10-27 23:00")),
+            ("date_trunc('day', m) = '2024-03-31'", day("2024-03-30 23:00", "2024-03-31 22:00")),
+            ("date_trunc('month', m) = '2024-03-01'", day("2024-02-29 23:00", "2024-03-31 22:00")),
+            ("date_trunc('hour', m) = '2024-07-01 12:00'", day("2024-07-01 10:00", "2024-07-01 11:00")),
+            ("extract(year from m) < 2024", is(0, Lt, "2023-12-31 23:00")),
+            ("m + interval '1 day' >= '2024-10-27 12:00'", is(0, Ge, "2024-10-26 10:00")),
+            ("m at time zone 'America/New_York' < '2024-07-01 12:00'", is(0, Lt, "2024-07-01 16:00")),
+            ("t at time zone 'Europe/Warsaw' <= timestamptz '2024-07-01 12:00+00'", is(1, Lt, "2024-07-01 14:00:00.000001")),
+            // It's skipped, so it's the same as three o'clock.
+            ("m::timestamp >= '2024-03-31 02:30'", is(0, Ge, "2024-03-31 01:00")),
+            // It comes twice.
+            ("m::timestamp >= '2024-10-27 02:30'", is(0, Ge, "2024-10-27 00:30").and(is(0, Lt, "2024-10-27 01:00").or(is(0, Ge, "2024-10-27 01:30")))),
+            ("m::timestamp < '2024-10-27 02:30'", is(0, Lt, "2024-10-27 00:30").or(is(0, Ge, "2024-10-27 01:00").and(is(0, Lt, "2024-10-27 01:30")))),
+        ] {
+            let query = parse(&format!("SELECT count(*) FROM ints WHERE {sql}"), |_| Ok::<_, Error>(schema.clone())).unwrap();
+            let Plan::Project { input, .. } = query.plan else { panic!("{sql}") };
+            let Plan::Aggregate { input, .. } = *input else { panic!("{sql}") };
+            let Plan::Filter { predicate, .. } = *input else { panic!("{sql}") };
+            assert_eq!(predicate, expected, "{sql}");
+        }
+    }
+
     #[test]
     fn comparisons_with_constants() {
         use Comparison::*;
@@ -1163,7 +1201,7 @@ mod tests {
     /// The same for any expressions as the result. The tables are `a` with `k` and `x`, `b` with `k`, `x` and `y`, and `dir/c.parquet` with
     /// `k` and `z`.
     fn joined_values(sql: &str) -> Result<(Vec<Expr>, Vec<String>, JoinTree)> {
-        let statement = Statement::new(sql)?;
+        let statement = Statement::new(sql, Zone::utc())?;
         let schema = |table: &String| {
             let columns: &[&str] = match &table[..] {
                 "a" => &["k", "x"],
@@ -1415,7 +1453,7 @@ mod tests {
             "select sum(t) from ints",
             "select max(cast(a as timestamp)) from ints",
             "select max(cast(t as bigint)) from ints",
-            "select max(cast(t as timestamp with time zone)) from ints",
+            "select max(cast(t as timestamp(3) with time zone)) from ints",
             "select sum(a) from ints where t < 5",
             "select max(extract(timezone from d)) from ints",
             "select max(extract(year from a)) from ints",

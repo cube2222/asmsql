@@ -395,11 +395,13 @@ impl Writer<'_> {
         let digits = match column.ty {
             Type::Decimal { digits, .. } => digits,
             Type::Boolean => return Physical::Bit,
-            Type::Int64 | Type::TimestampNs => return Physical::Int64,
+            Type::Int64 | Type::TimestampNs | Type::TimestampTzNs(_) => return Physical::Int64,
             Type::Text | Type::Json => return Physical::Text(&column.texts),
-            Type::Timestamp => {
+            Type::Timestamp | Type::TimestampTz(_) => {
                 let all = |is_possible: fn(i64) -> bool| column.values.iter().flatten().all(|value| is_possible(*value));
-                let mut possible = vec![Physical::Int64, Physical::Int96];
+                let mut possible = vec![Physical::Int64];
+                // The old ones don't say whether they have a zone, so for DuckDB and us, they don't.
+                possible.extend(column.ty.zone().is_none().then_some(Physical::Int96));
                 possible.extend(all(|value| value % 1000 == 0).then_some(Physical::Milliseconds));
                 return *self.random.pick(&possible);
             }
@@ -427,15 +429,13 @@ impl Writer<'_> {
         let meaning = match column.ty {
             Type::Date => Some((6, 6, Struct::new())),
             Type::Timestamp if physical == Physical::Int96 => None,
-            Type::Timestamp | Type::TimestampNs => {
+            Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_) => {
                 let (converted, unit) = match physical {
-                    _ if column.ty == Type::TimestampNs => (None, 3),
+                    _ if column.ty.has_nanos() => (None, 3),
                     Physical::Milliseconds => (Some(9), 1),
                     _ => (Some(10), 2),
                 };
-                // DuckDB prints those in UTC in another time zone.
-                let is_utc = self.exotic && self.chance(2);
-                let detail = Struct::new().bool(1, is_utc).structure(2, Struct::new().structure(unit, Struct::new()));
+                let detail = Struct::new().bool(1, column.ty.zone().is_some()).structure(2, Struct::new().structure(unit, Struct::new()));
                 if converted.is_none() {
                     element = element.structure(10, Struct::new().structure(8, detail));
                     return self.extended(element);
@@ -454,7 +454,7 @@ impl Writer<'_> {
         };
         if let Some((converted, logical, detail)) = meaning {
             // The older one should always be there, and DuckDB ignores the other one without it.
-            let (has_converted, has_logical) = (!self.exotic || self.chance(2), self.chance(2));
+            let (has_converted, has_logical) = (!self.exotic || self.chance(2), column.ty.zone().is_some() || self.chance(2));
             if has_converted {
                 element = element.i32(6, self.changes.apply(Number::Meaning, converted));
                 if let Type::Decimal { digits, scale } = column.ty {

@@ -44,7 +44,7 @@
 //! With joins, each table has a [`Scan`] of its own, whose lookups are filters as well. See [`Joins`](crate::Joins).
 
 use crate::{
-    AddedUp, Arithmetic, BestOfGroups, Bounds, ColumnType, Comparison, Condition, ConstantText, DateFunction, Expr, FloatFunction, KeyCondition, KeyEnd, NumberSet, NumberTable, Rank, RowFunction, TextCondition, TextFunction,
+    AddedUp, Arithmetic, BestOfGroups, Bounds, ColumnType, Comparison, Condition, ConstantText, DateFunction, Expr, FloatFunction, KeyCondition, KeyEnd, NumberSet, NumberTable, OffsetTable, Rank, RowFunction, TextCondition, TextFunction,
     Type,
     conversion_can_fail,
 };
@@ -1052,6 +1052,8 @@ pub enum Step {
     Compare { out: Value, op: Comparison, left: Value, right: Value },
     /// Whether the value is one of these. Null if it's null.
     OneOf { out: Value, value: Value, of: Arc<NumberSet> },
+    /// How far the local time of a zone is from UTC, at a time in its unit. Null if that is.
+    ZoneOffset { out: Value, value: Value, of: Arc<OffsetTable> },
     /// One of several constants, which the number picks. Null if that is, unless there's one for all other numbers.
     Lookup { out: Value, value: Value, of: Arc<NumberTable> },
     /// The same as comparing the [order](Step::FloatOrder) of two floats that are stored like this. If the right one is
@@ -1299,7 +1301,7 @@ impl Step {
             Step::Abs { .. } | Step::OfFloat { .. } | Step::Slot { .. } | Step::Spread { .. } | Step::MergeSpread { .. } => false,
             Step::Column { .. } | Step::Constant { .. } | Step::BufferedHash(_) | Step::Place { .. } | Step::Field { .. } | Step::Unpack { .. } => false,
             Step::Text { .. } | Step::Null { .. } | Step::Select { .. } => false,
-            Step::Assume { .. } | Step::OfDate { .. } | Step::Compare { .. } | Step::OneOf { .. } | Step::Lookup { .. } | Step::And { .. } | Step::Or { .. } | Step::Not { .. } => false,
+            Step::Assume { .. } | Step::OfDate { .. } | Step::Compare { .. } | Step::OneOf { .. } | Step::ZoneOffset { .. } | Step::Lookup { .. } | Step::And { .. } | Step::Or { .. } | Step::Not { .. } => false,
             Step::Hash { .. } | Step::FloatOrder { .. } | Step::FromFloatOrder { .. } | Step::Pack { .. } | Step::Average { .. } => false,
             Step::Present { .. } | Step::OrZero { .. } | Step::Low { .. } | Step::High { .. } => false,
             Step::Tag { .. } | Step::Untag { .. } | Step::NullIfNone { .. } => false,
@@ -1340,6 +1342,7 @@ impl Step {
             | Step::Compare { out, .. }
             | Step::OneOf { out, .. }
             | Step::Lookup { out, .. }
+            | Step::ZoneOffset { out, .. }
             | Step::And { out, .. }
             | Step::Or { out, .. }
             | Step::Not { out, .. }
@@ -1399,7 +1402,7 @@ impl Step {
             Step::Keep(value) | Step::Valid(value) | Step::Sum { value, .. } | Step::SumLow { value, .. } | Step::SumHigh { value, .. } => vec![*value],
             Step::CountValues { values, .. } => values.clone(),
             Step::Extreme { value, .. } | Step::Abs { value, .. } | Step::OfFloat { value, .. } => vec![*value],
-            Step::Assume { value, .. } | Step::OneOf { value, .. } | Step::Lookup { value, .. } | Step::OfDate { value, .. } | Step::Not { value, .. } | Step::Raise { value, .. } => vec![*value],
+            Step::Assume { value, .. } | Step::OneOf { value, .. } | Step::Lookup { value, .. } | Step::ZoneOffset { value, .. } | Step::OfDate { value, .. } | Step::Not { value, .. } | Step::Raise { value, .. } => vec![*value],
             Step::FloatOrder { value, .. } | Step::FromFloatOrder { value, .. } => vec![*value],
             Step::Present { value, .. } | Step::OrZero { value, .. } => vec![*value],
             Step::Low { value, .. } | Step::High { value, .. } | Step::Add { value, .. } | Step::Item { value, .. } => vec![*value],
@@ -1618,6 +1621,7 @@ impl fmt::Display for Step {
             Step::Compare { out, op, left, right } => write!(f, "{out} = {left} {op:?} {right}"),
             Step::OneOf { out, value, of } => write!(f, "{out} = {value} is one of {of:?}"),
             Step::Lookup { out, value, of } => write!(f, "{out} = {value} in {of:?}"),
+            Step::ZoneOffset { out, value, of } => write!(f, "{out} = offset at {value} in {of:?}"),
             Step::And { out, left, right } => write!(f, "{out} = {left} and {right}"),
             Step::Or { out, left, right } => write!(f, "{out} = {left} or {right}"),
             Step::Not { out, value } => write!(f, "{out} = not {value}"),

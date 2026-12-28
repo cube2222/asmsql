@@ -69,7 +69,7 @@ pub use frames::{SEARCHED, SearchFn, SearchState, SlideFn, SlideState, search, s
 pub use best::{BestFn, BestOfGroups, BestState, Ties};
 pub use windows::{AddedUp, KeyEnd, MOST_LEVELS, WindowFn, WindowKernel, WindowState, add_records, group_size};
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 pub enum Error {
     #[error(transparent)]
     Syntax(#[from] sqlparser::parser::ParserError),

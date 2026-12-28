@@ -53,7 +53,7 @@ pub struct Query {
 /// What stays the same in all programs of a statement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Named {
-    /// A subquery from `WITH`.
+    /// A subquery in `FROM`.
     Subquery(SubqueryId),
     /// All rows of a table that can't be read again, by its number in the statement.
     Table(usize),

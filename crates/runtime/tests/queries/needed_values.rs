@@ -1053,3 +1053,18 @@ fn lists_in_conditions() {
     assert_eq!(texts, ["1-21", "x32", "4-5", "y"]);
     assert!(start.elapsed() < Duration::from_secs(5), "that takes {:?}", start.elapsed());
 }
+
+/// The sides of a `UNION ALL` take over the conditions of the queries around it. Text in one of them still only has to be there where those before it are true.
+#[test]
+fn conditions_over_a_union() {
+    let mut engine = engine();
+    engine.add("t", MemoryTable::new(vec![("x".into(), MemoryColumn::int64(&(0..1000).collect::<Vec<_>>()))]));
+    // Too large from 10 on.
+    let union = format!("(SELECT x, 'n' || (x * {}) AS s FROM t UNION ALL SELECT x, 'n' || (x * 2) FROM t)", i64::MAX / 9);
+    let run = |from: &str| engine.query(&format!("SELECT count(*) FROM {from}")).map(|result| cells(&result));
+    let expected = run("t WHERE x < 9").unwrap();
+    for from in [format!("{union} WHERE x < 5 AND s <> 'n4'"), format!("(SELECT * FROM {union} WHERE x < 5) WHERE s <> 'n4'"), format!("(SELECT * FROM {union} WHERE x < 5) WHERE x < 5 AND s <> 'n4'")] {
+        assert_eq!(run(&from).unwrap(), expected, "{from}");
+    }
+    assert!(run(&format!("{union} WHERE s <> 'n4'")).is_err());
+}

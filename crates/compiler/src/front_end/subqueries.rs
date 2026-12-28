@@ -635,6 +635,19 @@ impl Outer for Direct<'_, '_> {
     }
 }
 
+/// What a subquery in `FROM` can use, if all that it's asked for are names from outside. An aggregate can still need another mark, which only the outer query knows.
+struct OnlyOuter<'a>(Around<'a>);
+
+impl<'a> Scope<'a> for OnlyOuter<'a> {
+    fn around(&self) -> Around<'a> {
+        self.0
+    }
+
+    fn column(&mut self, name: &ast::Expr) -> Result<Option<Expr>> {
+        if let Some(outer) = self.0.outer { outer.column(name).map(Some) } else { NoColumns(self.0).column(name) }
+    }
+}
+
 /// For a subquery in `FROM`, whose names from outside can only be about the query around the one that it's in.
 pub struct Further<'a> {
     pub outer: &'a dyn Outer,
@@ -852,20 +865,15 @@ impl<'a> Context<'a> {
         Plan::Scan { origin: Origin::Query(self.add(query)), facts }
     }
 
-    /// A subquery in `FROM` that needs a query of its own. If it has a name from `WITH`, there's only one for all places where it's
-    /// used.
-    pub fn table_of(&self, query: &ast::Query, body: &Body, is_named: bool, outer: Option<&dyn Outer>) -> Result<(Origin, Schema)> {
+    /// A subquery in `FROM` that needs a query of its own. There's only one for all places where it's used. Those are several ones if it has a name from `WITH`, or
+    /// if it's within such a subquery that becomes a part of the queries that use it.
+    pub fn table_of(&self, query: &ast::Query, body: &Body, outer: Option<&dyn Outer>) -> Result<(Origin, Schema)> {
         let id = id(query);
         let before = self.state.borrow().named.get(&id).copied();
-        let number = match before {
-            Some(number) => number,
-            None if is_named => {
-                let query = Query { named: Some(Named::Subquery(id)), ..body.resolve(self, outer)? };
-                let number = self.add(query);
-                self.state.borrow_mut().named.insert(id, number);
-                number
-            }
-            None => self.add(body.resolve(self, outer)?),
+        let number = if let Some(number) = before { number } else {
+            let number = self.add(Query { named: Some(Named::Subquery(id)), ..body.resolve(self, outer)? });
+            self.state.borrow_mut().named.insert(id, number);
+            number
         };
         Ok((Origin::Query(number), self.state.borrow().queries[number].schema()))
     }
@@ -923,6 +931,16 @@ impl<'a> Context<'a> {
             names.iter().try_for_each(|name| scope.column(name).map(|_| ()))?;
         }
         Ok(names)
+    }
+
+    /// The columns of a subquery in `FROM`, for looking at the query that it's in. This doesn't make anything again that somebody has looked at before, because names
+    /// can lead to the same subquery in very many ways.
+    pub fn schema_from(&self, query: &ast::Query, body: &Body, around: Around) -> Result<Schema> {
+        let mut scope = OnlyOuter(around);
+        // The query around it uses the same names from outside.
+        self.names_from(query, body, &mut scope)?;
+        let look = self.look(query, body, &mut scope)?;
+        Ok(Schema::unknown(look.names.iter().cloned().zip(look.types.iter().copied())))
     }
 
     /// A subquery in `FROM` that uses the tables before it. The scope is theirs, and the level has their rows. If all joins are inner

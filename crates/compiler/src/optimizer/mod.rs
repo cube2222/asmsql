@@ -50,7 +50,7 @@ use joins::Connections;
 use narrow::Attempt;
 use duplicates::Unique;
 use needs::{Needs, Rows};
-use std::{collections::{BTreeSet, HashMap, HashSet}, time::{Duration, Instant}};
+use std::{cell::RefCell, collections::{BTreeSet, HashMap, HashSet}, time::{Duration, Instant}};
 
 /// Makes a program, given what's known about the subqueries of a statement.
 pub type FrontEnd<'a> = dyn Fn(&Known) -> Result<Program> + 'a;
@@ -165,6 +165,8 @@ pub struct Planner<'a> {
     program: Program,
     /// For each query.
     states: Vec<State>,
+    /// How many tables all `UNION ALL`s of the program had at first.
+    sides: usize,
     /// The parts that aren't done yet.
     running: HashMap<usize, Running>,
     /// How many parts there were so far.
@@ -283,6 +285,7 @@ impl<'a> Planner<'a> {
             is_outdated: false,
             program,
             states: vec![],
+            sides: 0,
             running: HashMap::new(),
             parts: 0,
             results: HashMap::new(),
@@ -302,6 +305,7 @@ impl<'a> Planner<'a> {
         (self.is_outdated, self.failure) = (false, None);
         self.program = (self.front_end)(&self.known).map_err(|error| self.reason(error))?;
         self.states = self.program.queries.iter().map(|query| State::new(query.named.and_then(|named| self.named.get(&named)).map(|result| result.part))).collect();
+        self.sides = self.count_sides();
         self.store_unrepeatable();
         Ok(())
     }
@@ -317,9 +321,9 @@ impl<'a> Planner<'a> {
             }
             let found = match ready.peek() {
                 _ if let Some(check) = &self.check => self.find_check(check),
-                Some(_) => ready.find_map(|First { query, subquery, wanted }| self.find(query, For::Constant(subquery), Then::Constant(wanted, self.program.queries[query].types()[0]), None)),
+                Some(_) => ready.find_map(|First { query, subquery, wanted }| self.find(query, For::Constant(subquery), Then::Constant(wanted, self.program.queries[query].types()[0]), None, &RefCell::default())),
                 None if self.is_outdated => None,
-                None => self.find(self.program.root, For::Result, Then::Return(self.program.queries[self.program.root].names.clone()), None),
+                None => self.find(self.program.root, For::Result, Then::Return(self.program.queries[self.program.root].names.clone()), None, &RefCell::default()),
             };
             let Some((part, running)) = found else {
                 self.take_failure()?;
@@ -341,8 +345,12 @@ impl<'a> Planner<'a> {
         }
     }
 
-    /// Finds something that can run, so that this query can run later. If nothing else has to run before, that's the query itself.
-    fn find(&self, number: usize, of: For, then: Then, can_fail: Option<SubqueryId>) -> Option<(Part, Running)> {
+    /// Finds something that can run, so that this query can run later. If nothing else has to run before, that's the query itself. `seen` has the queries that this was
+    /// tried for already, in vain. Many can read the same one, and trying it again for each of them would take far too long if that happens on several levels.
+    fn find(&self, number: usize, of: For, then: Then, can_fail: Option<SubqueryId>, seen: &RefCell<HashSet<usize>>) -> Option<(Part, Running)> {
+        if !seen.borrow_mut().insert(number) {
+            return None;
+        }
         let query = &self.program.queries[number];
         // If this one fails, that can be because something within it did, which may have another way to run.
         let can_fail = query.can_fail_without_reason.or(can_fail);
@@ -350,9 +358,9 @@ impl<'a> Planner<'a> {
             return None;
         }
         if self.recursion(number).is_some() {
-            return self.find_round(number, can_fail);
+            return self.find_round(number, can_fail, seen);
         }
-        let inner = |inner: usize| self.find(inner, For::Query(inner), self.store(inner), can_fail);
+        let inner = |inner: usize| self.find(inner, For::Query(inner), self.store(inner), can_fail, seen);
         if let Some(outer) = self.outer_first(number) {
             return inner(outer);
         }
@@ -372,7 +380,7 @@ impl<'a> Planner<'a> {
                 // A recursion may never end, so everything else comes first.
                 before.retain(|inner| self.recursion(*inner).is_none());
                 if before.is_empty() {
-                    return self.find_early(number, early, of, then, can_fail);
+                    return self.find_early(number, early, of, then, can_fail, seen);
                 }
             }
             before.sort_by_key(|inner| (self.can_be_filtered(number, *inner), self.likely_rows(*inner)));
@@ -618,6 +626,11 @@ impl Planner<'_> {
 
     /// The numbers of all queries that something needs, each one after those that it reads.
     fn order(&self) -> Vec<usize> {
+        self.order_of(self.targets())
+    }
+
+    /// The same for those that one of these queries needs, including itself.
+    fn order_of(&self, targets: impl IntoIterator<Item = usize>) -> Vec<usize> {
         fn add(program: &Program, number: usize, all: &mut Vec<usize>, seen: &mut [bool]) {
             if !std::mem::replace(&mut seen[number], true) {
                 program.queries[number].plan.queries().into_iter().for_each(|inner| add(program, inner, all, seen));
@@ -625,7 +638,7 @@ impl Planner<'_> {
             }
         }
         let (mut all, mut seen) = (vec![], vec![false; self.program.queries.len()]);
-        self.targets().for_each(|number| add(&self.program, number, &mut all, &mut seen));
+        targets.into_iter().for_each(|number| add(&self.program, number, &mut all, &mut seen));
         all
     }
 

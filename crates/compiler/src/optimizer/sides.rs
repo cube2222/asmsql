@@ -12,6 +12,13 @@
 use super::Planner;
 use crate::{Constants, Expr, ExprKind, Origin, Plan, Side, Unnested};
 
+/// If several queries read the same `UNION ALL`, each of them gets its own copy of the tables. Otherwise, there would have to be memory for all of its rows. But
+/// with names from `WITH` that use each other, each level could double how many there are. So there can be at most this many times as many as in the statement...
+const MOST_COPIES: usize = 4;
+
+/// ... and always this many.
+const MOST_SIDES: usize = 100;
+
 impl Planner<'_> {
     pub(super) fn read_in_place(&mut self, number: usize) -> bool {
         let plan = &self.program.queries[number].plan;
@@ -83,12 +90,31 @@ impl Planner<'_> {
 
     /// `None` if all of them stay the same. With `stay_two`, none of them becomes several ones, because they are still compared.
     fn with_sides_in_place(&self, sides: &[Side], can_fail: bool, stay_two: bool) -> Option<Vec<Side>> {
-        let new = sides.iter().map(|side| self.in_place_of(side, can_fail).filter(|new| !stay_two || new.len() == 1));
+        // How many more there can be.
+        let mut left = None;
+        let new = sides.iter().map(|side| {
+            if let Origin::Query(number) = side.origin
+                && let inner = &self.program.queries[number].plan
+                && let Plan::Scan { origin: Origin::Union { sides, .. }, .. } = inner.source()
+                && inner.is_about_table()
+                && self.uses(number) > 1
+            {
+                let left = left.get_or_insert_with(|| MOST_SIDES.max(MOST_COPIES * self.sides).saturating_sub(self.count_sides()));
+                *left = left.checked_sub(sides.len())?;
+            }
+            self.in_place_of(side, can_fail).filter(|new| !stay_two || new.len() == 1)
+        });
         let new: Vec<Option<Vec<Side>>> = new.collect();
         if new.iter().all(Option::is_none) {
             return None;
         }
         Some(new.into_iter().zip(sides).flat_map(|(new, side)| new.unwrap_or_else(|| vec![side.clone()])).collect())
+    }
+
+    /// How many tables there are in all `UNION ALL`s that are left.
+    pub(super) fn count_sides(&self) -> usize {
+        let of = |origin: &Origin| if let Origin::Union { sides, .. } = origin { sides.len() } else { 0 };
+        self.order().into_iter().flat_map(|number| self.program.queries[number].plan.tables()).map(|(origin, _)| of(origin)).sum()
     }
 
     /// The table that a query reads, if it only filters that and calculates something.
@@ -119,7 +145,16 @@ impl Side {
     /// The same rows, if what this one reads are the rows of another one.
     pub(super) fn over(&self, inner: &Side) -> Side {
         let of_inner = |expr: &Expr| expr.with_columns(&|number| inner.columns[number].clone());
-        let filter = inner.filter.iter().cloned().chain(self.filter.as_ref().map(of_inner)).reduce(Expr::and);
+        let mut conditions: Vec<Expr> = inner.filter.iter().flat_map(Expr::conjuncts).cloned().collect();
+        // All at once, because text in one of them may only fail where those before it are true.
+        let own = self.filter.as_ref().map(of_inner);
+        for condition in own.iter().flat_map(Expr::conjuncts) {
+            // On several levels, it can be the same one again and again.
+            if !conditions.contains(condition) {
+                conditions.push(condition.clone());
+            }
+        }
+        let filter = conditions.into_iter().reduce(Expr::and);
         Side { origin: inner.origin.clone(), facts: inner.facts.clone(), filter, columns: self.columns.iter().map(of_inner).collect() }
     }
 

@@ -19,7 +19,7 @@ use crate::{
     ColumnType, Constants, Error, Expr, ExprKind, First, JoinInput, JoinKind, JoinTree, Origin, Plan, Query, Recursion, Result, Rounds, Type, Wanted,
     plan::{Kept, Numbering, conditions_of},
 };
-use std::collections::BTreeSet;
+use std::{cell::RefCell, collections::BTreeSet};
 
 /// Looks for rows of the tables that are joined with something that can't run.
 #[derive(Debug)]
@@ -82,7 +82,7 @@ impl Planner<'_> {
     }
 
     pub(super) fn find_check(&self, Check { query, .. }: &Check) -> Option<(Part, Running)> {
-        self.find(*query, For::Check, Then::Store { types: vec![Type::Int32], columns: vec![0], unless: None, adds_to: None }, None)
+        self.find(*query, For::Check, Then::Store { types: vec![Type::Int32], columns: vec![0], unless: None, adds_to: None }, None, &RefCell::default())
     }
 
     /// Without any rows, the others don't have to run.

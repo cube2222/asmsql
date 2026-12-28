@@ -124,7 +124,10 @@ impl<'a> Clauses<'a> {
             return unsupported(format!("two subqueries with the name `{}`", twice.1.alias.name));
         }
         let mut named = named.to_vec();
-        named.extend(own.into_iter().map(|subquery| Named::new(subquery, is_recursive)));
+        for subquery in own {
+            let own = Named::new(subquery, is_recursive, &named);
+            named.push(own);
+        }
         let clauses = Clauses { select, from: FromClause::new(&select.from, &named)?, group_by, named, order_by, limit, offset };
         // With an aggregate, there can always be a next round. And it's rarely what somebody wants, because all rounds before the last one are missing.
         if let Some(round) = clauses.from.last_rounds().first()

@@ -127,6 +127,47 @@ fn many_arguments() {
     assert!(matches!(engine.query(&query(100, &|i| format!("nullif('a' || (x * {i}), 'a0')"))), Err(runtime::Error::Compiler(Error::TooLarge))));
 }
 
+/// Each name from `WITH` uses the one before it several times. If anything goes through all ways to get to the first one, that never ends.
+#[test]
+fn names_that_use_others_several_times() {
+    const LEVELS: usize = 40;
+    let engine = with_table();
+    // They all return the rows that they get.
+    let steps = [
+        "SELECT p.k, q.v FROM {} p JOIN {} q ON p.k = q.k",
+        "SELECT p.k, q.v FROM {} p LEFT JOIN {} q ON p.k = q.k AND q.v >= 0",
+        "SELECT coalesce(p.k, q.k) AS k, p.v FROM {} p FULL JOIN {} q ON p.k = q.k",
+        "SELECT p.k, q.v FROM {} p JOIN (SELECT k, max(v) AS v FROM {} GROUP BY k) q ON p.k = q.k",
+        "SELECT p.k, p.v FROM {} p JOIN (SELECT k, row_number() OVER (ORDER BY k) AS number FROM {}) q ON p.k = q.k WHERE number > 0",
+        "SELECT p.k, l.v FROM {} p, LATERAL (SELECT max(q.v) AS v FROM {} q WHERE q.k = p.k) l",
+        "SELECT k, max(v) AS v FROM (SELECT * FROM {} UNION ALL SELECT * FROM {}) GROUP BY k",
+        "SELECT * FROM (SELECT * FROM {} WHERE k < 50 UNION ALL SELECT * FROM {} WHERE k >= 50)",
+        "SELECT * FROM {} INTERSECT SELECT * FROM {}",
+        "SELECT k, v + (SELECT min(k) FROM {}) AS v FROM {}",
+        "SELECT k, (SELECT max(q.v) FROM {} q WHERE q.k = p.k) AS v FROM {} p",
+        "SELECT * FROM {} p WHERE EXISTS (SELECT 1 FROM {} q WHERE q.k = p.k AND q.v = p.v)",
+        "SELECT * FROM {} WHERE k IN (SELECT k FROM {} WHERE v >= 0)",
+        "SELECT * FROM {} WHERE k NOT IN (SELECT k + 1000 FROM {})",
+        "SELECT p.k, p.v FROM {} p LEFT JOIN {} q ON p.k = q.k AND EXISTS (SELECT 1 FROM {} r WHERE r.k = p.k AND r.v = q.v)",
+        "WITH own AS (SELECT * FROM {}) SELECT a.k, b.v FROM own a JOIN own b ON a.k = b.k",
+        "WITH RECURSIVE own AS (SELECT * FROM {} UNION SELECT own.k, other.v FROM own JOIN {} other ON own.k = other.k) SELECT * FROM own",
+    ];
+    let names = |step: &str| chain(LEVELS, "", |level| format!(", t{} AS ({})", level + 1, step.replace("{}", &format!("t{level}"))));
+    for step in steps {
+        let sql = format!("WITH t0 AS (SELECT x AS k, x % 7 AS v FROM t WHERE x < 100){} SELECT count(*) * 1000 + sum(v) FROM t{LEVELS}", names(step));
+        assert_eq!(number(&engine, &sql), Ok(100_295), "{step}");
+    }
+    // The same within a recursion, where the first one has the rows of the last round.
+    for step in [steps[0], "SELECT p.k, coalesce(p.v, q.v) AS v FROM {} p JOIN {} q ON p.k = q.k"] {
+        // No column can fail, so that all of them are looked at.
+        let round = format!("WITH t0 AS (SELECT r.k, t.x AS v FROM r JOIN t ON t.x = r.v + 1 WHERE r.v < 3){} SELECT k, v FROM t{LEVELS}", names(step));
+        assert_eq!(number(&engine, &format!("WITH RECURSIVE r(k, v) AS (SELECT x, 0 FROM t WHERE x < 100 UNION ALL ({round})) SELECT count(*) * 1000 + sum(v) FROM r")), Ok(400_600), "{step}");
+    }
+    // Nothing can run here, whichever way leads to the recursion.
+    let endless = format!("WITH RECURSIVE t0 AS (SELECT 1 AS k, 1 AS v UNION ALL SELECT k, v FROM t0){} SELECT count(*) FROM t{LEVELS}", names(steps[0]));
+    assert!(matches!(engine.query(&endless), Err(runtime::Error::Compiler(Error::Endless))));
+}
+
 /// A mistake at the end of a long statement, when the parser has all of it already.
 #[test]
 fn long_statements_with_mistakes() {

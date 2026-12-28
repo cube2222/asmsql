@@ -17,7 +17,7 @@ use super::{
     level::Level,
     numbers::{Unnests, values_of},
     outside::{self, is_name, names},
-    recursion::{self, Named, NamedRows, Recursion, RoundOf},
+    recursion::{self, Named, NamedRows, RoundOf},
     subqueries::{self, Around, EarlyFilter, Further, Outer},
     types, unnest::{self, Unnest}, unsupported, walk::walk_mut,
     values::Rows,
@@ -27,6 +27,7 @@ use sqlparser::ast::{self, Ident, JoinConstraint, JoinOperator, ObjectNamePart, 
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::{ControlFlow, Range},
+    rc::Rc,
     sync::Arc,
 };
 
@@ -42,6 +43,8 @@ struct Lateral {
 pub struct FromClause<'a> {
     /// What's separated by commas.
     parts: Vec<Joined<'a>>,
+    /// See [`Body::last_rounds`]. Names can lead to the same subquery in many ways, so nobody should go through all of them.
+    last_rounds: Vec<RoundOf<'a>>,
 }
 
 /// A table with others that are joined with it, one after the other.
@@ -71,7 +74,7 @@ enum SourceKind<'a> {
     Table(&'a str),
     Subquery {
         query: &'a ast::Query,
-        body: Body<'a>,
+        body: Rc<Body<'a>>,
         /// Whether it's one from `WITH`.
         is_named: bool,
     },
@@ -85,7 +88,14 @@ enum SourceKind<'a> {
 impl<'a> FromClause<'a> {
     /// `named` are the subqueries that can be used by their names.
     pub fn new(from: &'a [ast::TableWithJoins], named: &[Named<'a>]) -> Result<Self> {
-        Ok(FromClause { parts: from.iter().map(|part| Joined::new(part, named)).collect::<Result<_>>()? })
+        let parts = from.iter().map(|part| Joined::new(part, named)).collect::<Result<Vec<Joined>>>()?;
+        let mut last_rounds: Vec<RoundOf> = vec![];
+        for round in parts.iter().flat_map(Joined::last_rounds) {
+            if last_rounds.iter().all(|other| other.id() != round.id()) {
+                last_rounds.push(round);
+            }
+        }
+        Ok(FromClause { parts, last_rounds })
     }
 
     /// Adds the tables to the inputs. `before` are others that these are combined with.
@@ -125,8 +135,8 @@ impl<'a> FromClause<'a> {
     }
 
     /// See [`Body::last_rounds`].
-    pub fn last_rounds(&self) -> Vec<RoundOf<'a>> {
-        self.parts.iter().flat_map(Joined::last_rounds).collect()
+    pub fn last_rounds(&self) -> &[RoundOf<'a>] {
+        &self.last_rounds
     }
 
     /// Whether nothing in it keeps rows without a match.
@@ -579,22 +589,19 @@ impl<'a> Source<'a> {
             TableFactor::Derived { subquery, .. } => {
                 let of = match &*subquery.body {
                     SetExpr::Values(values) if subquery.to_string() == values.to_string() => SourceKind::Rows(Rows::new(values)?),
-                    _ => SourceKind::Subquery { query: subquery, body: Body::new(subquery, named)?, is_named: false },
+                    _ => SourceKind::Subquery { query: subquery, body: Rc::new(Body::new(subquery, named)?), is_named: false },
                 };
                 (of, TableName::None)
             }
             TableFactor::NestedJoin { table_with_joins, .. } => (SourceKind::Joined(Box::new(Joined::new(table_with_joins, named)?)), TableName::None),
             TableFactor::Table { name, .. } => {
                 let [ObjectNamePart::Identifier(own)] = &name.0[..] else { return unsupported(name) };
-                match named.iter().rposition(|named| named.is(&own.value)) {
-                    Some(number) => {
-                        let Named { subquery: subquery @ ast::Cte { alias, query, .. }, rows } = named[number];
+                match named.iter().rfind(|named| named.is(&own.value)) {
+                    Some(Named { subquery, rows }) => {
+                        let ast::Cte { alias, query, .. } = subquery;
                         columns.extend(column_names(alias)?.into_iter().skip(columns.len()));
-                        // It can use the ones before it.
-                        let before = &named[..number];
                         let of = match rows {
-                            NamedRows::All => SourceKind::Subquery { query, body: Body::new(query, before)?, is_named: true },
-                            NamedRows::OfRecursion => SourceKind::Subquery { query, body: Body::Recursion(Recursion::new(subquery, before)?), is_named: true },
+                            NamedRows::All(body) => SourceKind::Subquery { query, body: body.clone()?, is_named: true },
                             NamedRows::OfLastRound => SourceKind::LastRound(RoundOf(subquery)),
                         };
                         (of, TableName::Alias(alias.name.value.clone()))
@@ -644,10 +651,13 @@ impl<'a> Source<'a> {
             }
             // Whether a join runs for each use of a name depends on what these uses need.
             SourceKind::Subquery { query, body, is_named } if let Some(clauses) = body.about_rows() && (!*is_named || !clauses.has_joins() || context.depends(query, body, around)?) => nested(&mut || clauses.columns_of_rows(inputs, context, outer))?,
-            SourceKind::Subquery { query, body, is_named } => nested(&mut || {
+            SourceKind::Subquery { query, body, .. } => nested(&mut || {
+                if context.is_looking() {
+                    return Ok(inputs.add_table(Origin::Joined, context.schema_from(query, body, around)?));
+                }
                 // It doesn't use any of the outer values, or it would depend on them.
-                let outer = outer.filter(|outer| outer.table().is_none() || context.is_looking());
-                let (origin, schema) = context.table_of(query, body, *is_named, outer)?;
+                let outer = outer.filter(|outer| outer.table().is_none());
+                let (origin, schema) = context.table_of(query, body, outer)?;
                 Ok(inputs.add_table(origin, schema))
             })?,
             SourceKind::LastRound(round) => recursion::last_round(*round, context, inputs, outer)?,

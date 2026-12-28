@@ -15,27 +15,29 @@
 use super::{Body, sets::{SetOperation, Side}, statement::uses_itself, subqueries::{Context, Outer, Values, id}, tables::Inputs, types, unsupported};
 use crate::{Error, Expr, Facts, JoinTree, Origin, Plan, Query, Recursion as AllRounds, Result, Rounds, Schema, SubqueryId, Type};
 use sqlparser::ast;
+use std::rc::Rc;
 
 /// A name from `WITH`, and what it stands for.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct Named<'a> {
     pub subquery: &'a ast::Cte,
-    pub rows: NamedRows,
+    pub rows: NamedRows<'a>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum NamedRows {
-    All,
-    /// The same if it uses itself.
-    OfRecursion,
-    /// Within such a one, those of the round before.
+#[derive(Clone)]
+pub enum NamedRows<'a> {
+    /// All places that use the name share this. If each of them made it again, and it uses another name twice as well, that would double on each level. An error only
+    /// matters if something uses the name.
+    All(Result<Rc<Body<'a>>>),
+    /// Within a subquery that uses itself, those of the round before.
     OfLastRound,
 }
 
 impl<'a> Named<'a> {
-    /// `is_recursive` says whether it's from `WITH RECURSIVE`.
-    pub fn new(subquery: &'a ast::Cte, is_recursive: bool) -> Self {
-        Named { subquery, rows: if is_recursive && uses_itself(subquery) { NamedRows::OfRecursion } else { NamedRows::All } }
+    /// `is_recursive` says whether it's from `WITH RECURSIVE`, and `before` are the subqueries that it can use.
+    pub fn new(subquery: &'a ast::Cte, is_recursive: bool, before: &[Named<'a>]) -> Self {
+        let body = if is_recursive && uses_itself(subquery) { Recursion::new(subquery, before).map(Body::Recursion) } else { Body::new(&subquery.query, before) };
+        Named { subquery, rows: NamedRows::All(body.map(Rc::new)) }
     }
 
     pub fn is(&self, name: &str) -> bool {

@@ -65,7 +65,7 @@ impl<'a> Body<'a> {
     /// The recursions around it whose last round it reads. If it's one itself, that doesn't count.
     pub fn last_rounds(&self) -> Vec<RoundOf<'a>> {
         match self {
-            Body::Select(clauses) => clauses.from.last_rounds(),
+            Body::Select(clauses) => clauses.from.last_rounds().to_vec(),
             Body::Set(operation) => operation.last_rounds(),
             Body::Recursion(recursion) => recursion.last_rounds(),
         }

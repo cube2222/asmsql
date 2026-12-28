@@ -92,6 +92,14 @@ fn subqueries_made_from_outer_rows_are_not_filtered_again() {
     assert!(parts.iter().any(|part| part.contains("⋈ many")) && parts.iter().all(|part| !part.contains("semi")), "{parts:#?} {others}");
 }
 
+/// The same goes for the values of lists from the outer rows. Looking for a match would hash the whole list for each of its values.
+#[test]
+fn values_of_outer_lists_are_not_filtered() {
+    let sql = "SELECT g.y, (SELECT max(v) FROM unnest(g.l) AS u(v)) FROM (SELECT k % 5 AS y, array_agg(x) AS l FROM few GROUP BY y) AS g";
+    let (parts, others) = parts(&engine(|_| {}), sql);
+    assert!(parts.iter().any(|part| part.contains("values of lists")) && parts.iter().all(|part| !part.contains("semi")), "{parts:#?} {others}");
+}
+
 /// A subquery waits for another one that can filter it, even if that one reads more.
 #[test]
 fn subqueries_that_filter_others_come_first() {

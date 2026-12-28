@@ -151,11 +151,20 @@ impl Planner<'_> {
         // The same value can come from several tables.
         let keys = self.states[number].connections.iter().flat_map(|connections| &connections.keys).filter(|key| key.of.get(&table) == Some(&own));
         let tables = plan.tables();
-        keys.flat_map(|key| &key.of).chain([(&table, &own)]).any(|(table, own)| match tables[*table].0 {
+        keys.flat_map(|key| &key.of).chain([(&table, &own)]).any(|(table, own)| self.is_read_from(tables[*table].0, own, part, outer))
+    }
+
+    /// The same for something about a table that a query reads.
+    fn is_read_from(&self, origin: &Origin, own: &Expr, part: usize, outer: &Expr) -> bool {
+        match origin {
             Origin::Stored(stored) => *stored == part && own == outer,
             Origin::Query(inner) => self.is_made_from(*inner, own, part, outer),
+            Origin::Unnested(of) => {
+                let is_of_rows = own.column_numbers().iter().all(|column| *column < of.side.columns.len());
+                is_of_rows && self.is_read_from(&of.side.origin, &own.with_columns(&|column| of.side.columns[column].clone()), part, outer)
+            }
             _ => false,
-        })
+        }
     }
 
     /// About how much work a query is. The times are rough: with 10 million rows of integers, it was 4 ns for 1,000 groups, 9 for 100,000 and 24 for 10 million. Putting texts together took 80

@@ -159,8 +159,11 @@ impl Simplifier<'_> {
                 JoinTree::Inner { parts: parts.into_iter().map(|part| self.with_constants(part, except)).collect(), on: on.map(|on| change(on, except)) }
             }
             JoinTree::Other { kind, left, right, on } => {
-                // To find out that nothing matches, it still has to look at the right side.
-                let within = &self.columns(&right) | except;
+                // If it was decided that this join has no matches, its right side is null for everything else. But to find that out, it still has to look at
+                // what's in there.
+                let own = self.columns(&right);
+                let has_no_match = own.iter().all(|column| self.known.get(column) == Some(&Known::Null));
+                let within = if has_no_match { &own | except } else { except.clone() };
                 let kind = if let JoinKind::In(input, value) = kind { JoinKind::In(input, change(value, &within)) } else { kind };
                 let right = Box::new(self.with_constants(*right, &within));
                 JoinTree::Other { kind, left: Box::new(self.with_constants(*left, except)), right, on: on.map(|on| change(on, &within)) }

@@ -1335,6 +1335,11 @@ fn special_joins() {
         "SELECT c.z, one, one IS NULL FROM c LEFT JOIN (a LEFT JOIN (SELECT i, 1 AS one FROM b) AS s ON a.i = s.i JOIN c AS d ON coalesce(s.i, 3) = d.i) ON c.i = a.i",
         "SELECT c.z FROM c LEFT JOIN (a LEFT JOIN (SELECT i, 1 AS one FROM b) AS s ON a.i = s.i JOIN c AS d ON coalesce(s.i, 3) = d.i) ON c.i = a.i WHERE one IS NULL",
         "SELECT c.z, a.l, one IS NULL FROM (a LEFT JOIN (SELECT i, 1 AS one FROM b) AS s ON a.i = s.i AND a.l > 10) FULL JOIN c ON c.i = a.i",
+        // Only rows without a match are left on the right side of another join, and more conditions are about what's null in there.
+        "SELECT a.l FROM a WHERE a.i IN (SELECT b.k FROM b LEFT JOIN c ON b.i = c.i WHERE c.i IS NULL AND coalesce(c.z, 5) < 7)",
+        "SELECT a.l FROM a WHERE a.i > 1 OR NOT EXISTS (SELECT * FROM b LEFT JOIN c ON b.i = c.i WHERE a.i = b.k AND c.i IS NULL AND c.z > 7)",
+        "SELECT a.l, s.k, s.z FROM a LEFT JOIN (SELECT b.k, c.z FROM b LEFT JOIN c ON b.i = c.i WHERE c.i IS NULL AND c.z IS NULL) AS s ON a.i = s.k",
+        "SELECT a.l, s.k, s.z FROM a LEFT JOIN (SELECT b.k, c.z FROM b LEFT JOIN c ON b.i = c.i WHERE c.i IS NULL AND c.z > 7) AS s ON a.i = s.k",
         // Two tables on the left have the key, but the other condition is only about one of them.
         "SELECT a.l, b.k, z FROM a JOIN b ON a.i = b.i LEFT JOIN c ON b.i = c.i AND b.k + 5 < c.z",
         "SELECT a.l, b.k, z FROM a JOIN b ON a.i = b.i LEFT JOIN c ON b.i = c.i AND a.l < c.z",

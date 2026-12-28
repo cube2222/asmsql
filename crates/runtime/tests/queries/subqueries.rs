@@ -91,6 +91,12 @@ struct Generator<'r> {
 /// What an expression can use: its own query first, and then those around it.
 type Scopes<'s> = &'s [Vec<Named>];
 
+/// The same for a query with these names within others. If a value of an outer row fails, the error says so.
+fn within(own: Vec<Named>, around: Scopes) -> Vec<Vec<Named>> {
+    let outside = |scope: &Vec<Named>| scope.iter().map(|(name, kind)| (name.replace("'no'", "'outside'"), *kind)).collect();
+    [own].into_iter().chain(around.iter().map(outside)).collect()
+}
+
 impl Generator<'_> {
     fn below(&mut self, n: usize) -> usize {
         self.random.below(n)
@@ -132,6 +138,33 @@ impl Generator<'_> {
     /// A column or a constant. With other values in too many places, some queries would never end.
     fn simple(&mut self, kind: Kind, scopes: Scopes) -> String {
         self.column(kind, scopes).unwrap_or_else(|| self.constant(kind))
+    }
+
+    /// A number for a condition between two tables or two queries. In half of them, it's also there for null. Rules that only think of plain columns get that wrong.
+    fn side(&mut self, name: &str) -> String {
+        let constant = self.below(6);
+        match self.below(8) {
+            0 | 1 => format!("coalesce({name}, {constant})"),
+            2 => format!("CASE WHEN {name} IS NULL THEN {constant} ELSE {name} END"),
+            3 => format!("concat({name}, '{constant}')::BIGINT"),
+            _ => name.into(),
+        }
+    }
+
+    /// Whether two numbers are the same, in a query and in the one around it.
+    fn same(&mut self, own: &str, outer: &str) -> String {
+        let (own, outer) = (self.side(own), self.side(outer));
+        match self.below(16) {
+            0 | 1 => format!("{own} IS NOT DISTINCT FROM {outer}"),
+            2 => format!("coalesce({own} = {outer}, {})", self.pick(&["true", "false"])),
+            _ => format!("{own} = {outer}"),
+        }
+    }
+
+    /// A value that's looked up. For many of them, null is something else.
+    fn looked_up(&mut self, kind: Kind, scopes: Scopes, depth: usize) -> String {
+        let value = self.value(kind, scopes, depth);
+        if self.below(3) == 0 { format!("coalesce({value}, {})", self.constant(kind)) } else { value }
     }
 
     fn value(&mut self, kind: Kind, scopes: Scopes, depth: usize) -> String {
@@ -187,7 +220,7 @@ impl Generator<'_> {
         if self.below(6) == 0 {
             let kind = self.kind();
             let set = self.set(&[kind], scopes, depth);
-            return if self.below(3) == 0 { format!("{not}EXISTS ({set})") } else { format!("{} {not}IN ({set})", self.value(kind, scopes, 0)) };
+            return if self.below(3) == 0 { format!("{not}EXISTS ({set})") } else { format!("{} {not}IN ({set})", self.looked_up(kind, scopes, 0)) };
         }
         if self.below(2) == 0 {
             let list = self.random.pick(&["*", "1", "5 + 5"]);
@@ -195,16 +228,16 @@ impl Generator<'_> {
             return format!("{not}EXISTS (SELECT {list} FROM {}{})", from.sql, self.filter(&from, scopes, depth));
         }
         let kind = self.kind();
-        let value = self.value(kind, scopes, depth / 2);
+        let value = self.looked_up(kind, scopes, depth / 2);
         let from = self.from(scopes, depth);
         let filter = self.filter(&from, scopes, depth);
-        let inner = [&[from.names.clone()], scopes].concat();
+        let inner = within(from.names.clone(), scopes);
         if self.below(6) == 0 {
             // The groups that a key has.
             let key = from.names[0].0.clone();
-            return format!("{} {not}IN (SELECT {key} FROM {}{filter} GROUP BY {key} HAVING count(*) > {})", self.value(Kind::Number, scopes, 0), from.sql, self.below(4));
+            return format!("{} {not}IN (SELECT {key} FROM {}{filter} GROUP BY {key} HAVING count(*) > {})", self.looked_up(Kind::Number, scopes, 0), from.sql, self.below(4));
         }
-        let column = self.value(kind, &inner, depth / 2);
+        let column = self.looked_up(kind, &inner, depth / 2);
         let subquery = format!("(SELECT {}{column} FROM {}{filter})", self.pick(&["", "", "DISTINCT "]), from.sql);
         match self.below(6) {
             0 => format!("{value} {} {} {subquery}", self.pick(&["=", "<>", "<", ">="]), self.pick(&["ANY", "ALL"])),
@@ -220,6 +253,8 @@ impl Generator<'_> {
     fn scalar(&mut self, kind: Kind, scopes: Scopes, depth: usize) -> String {
         if self.correlated == Correlated::Always && !scopes.is_empty() && self.below(10) == 0 {
             // Without a table.
+            let scopes = within(vec![], scopes);
+            let scopes = &scopes[1..];
             let filter = if self.below(2) == 0 { format!(" WHERE {}", self.condition(scopes, depth / 2)) } else { String::new() };
             return format!("(SELECT {}{filter})", self.value(kind, scopes, depth / 2));
         }
@@ -229,7 +264,7 @@ impl Generator<'_> {
         }
         let from = self.from(scopes, depth);
         let filter = self.filter(&from, scopes, depth);
-        let inner = [&[from.names.clone()], scopes].concat();
+        let inner = within(from.names.clone(), scopes);
         if self.below(40) == 0 {
             return format!("(SELECT {} FROM {}{filter})", self.value(kind, &inner, depth), from.sql);
         }
@@ -286,18 +321,23 @@ impl Generator<'_> {
     /// The same tables, joined with another one.
     fn join(&mut self, first: From, scopes: Scopes, depth: usize) -> From {
         let other = self.table(depth / 2);
-        let numbers = |from: &From| from.names.iter().filter(|(_, kind)| *kind == Kind::Number).map(|(name, _)| name.clone()).collect::<Vec<_>>();
-        let (left, right) = (numbers(&first), numbers(&other));
+        // In a key, a value that fails is always an error, also if nothing would match it.
+        let in_key = |from: &From| from.names.iter().map(|(name, kind)| (name.replace("'no'", "'a key'"), *kind)).collect::<Vec<Named>>();
+        let numbers = |names: &[Named]| names.iter().filter(|(_, kind)| *kind == Kind::Number).map(|(name, _)| name.clone()).collect::<Vec<_>>();
+        let both = [in_key(&first), in_key(&other)];
+        let (left, right) = (numbers(&both[0]), numbers(&both[1]));
         // There's always a number. The first one often has the same values in both.
-        let mut on = format!("{} = {}", left[0], right[0]);
+        let mut on = format!("{} = {}", self.side(&left[0]), self.side(&right[0]));
         let id = other.names.iter().map(|(name, _)| name).find(|name| name.ends_with(".id"));
         // Only a number that's there once leaves no doubt which match is the best one.
         if let Some(id) = id && self.below(12) == 0 {
             let (kind, value, op) = (self.pick(&["", "LEFT "]), self.random.pick(&left).clone(), self.pick(&["<", "<=", ">", ">="]));
-            let sql = format!("{} ASOF {kind}JOIN {} ON {on} AND {value} {op} {id}", first.sql, other.sql);
+            let (mark, direction) = (self.alias(), if op.starts_with('>') { "DESC" } else { "" });
+            let sql = format!("{} /*{mark} asof {id} {direction}*/ ASOF {kind}JOIN {} /*{mark}*/ ON {on} AND {value} {op} {id} /*{mark}*/", first.sql, other.sql);
             return From { sql, names: [first.names, other.names].concat(), guards: [first.guards, other.guards].concat() };
         }
         let (own, others) = (self.random.pick(&left).clone(), self.random.pick(&right).clone());
+        let (own, others) = (self.side(&own), self.side(&others));
         match self.below(12) {
             0 | 1 => on = format!("{own} = {others}"),
             2 => on += &format!(" AND {own} = {others}"),
@@ -312,14 +352,17 @@ impl Generator<'_> {
         };
         if self.below(5) == 0 {
             // If something from outside or a subquery is in the condition of an outer join, DuckDB can't run it, or gets it wrong. See docs/other_engine_bugs.md.
-            let both = [first.names.clone(), other.names.clone()];
             let side = self.below(2);
-            let condition = if kind == "JOIN" { self.condition(&[&[both.concat()], scopes].concat(), depth / 2) } else { self.condition(&both[side..][..1], 0) };
+            let condition = if kind == "JOIN" { self.condition(&within(both.concat(), scopes), depth / 2) } else { self.condition(&both[side..][..1], 0) };
             on += &format!(" AND {condition}");
         }
         let has_both = !["SEMI JOIN", "ANTI JOIN"].contains(&kind);
         let (names, guards) = if has_both { ([first.names, other.names].concat(), [first.guards, other.guards].concat()) } else { (first.names, first.guards) };
-        From { sql: format!("{} {kind} {} ON {on}", first.sql, other.sql), names, guards }
+        let sql = if has_both { format!("{} {kind} {} ON {on}", first.sql, other.sql) } else {
+            let mark = self.alias();
+            format!("{} /*{mark} {}*/ {kind} {} /*{mark}*/ ON {on} /*{mark}*/", first.sql, kind.to_lowercase(), other.sql)
+        };
+        From { sql, names, guards }
     }
 
     /// The values of a list from a query around this one, or the words of a text.
@@ -374,16 +417,16 @@ impl Generator<'_> {
     }
 
     fn filter(&mut self, from: &From, scopes: Scopes, depth: usize) -> String {
-        let inner = [&[from.names.clone()], scopes].concat();
+        let inner = within(from.names.clone(), scopes);
         let mut conditions = if self.below(4) > 0 { from.guards.clone() } else { vec![] };
         // Most subqueries have the same key as the query around them.
-        if let Some(outer) = scopes.first()
+        if let Some(outer) = inner.get(1)
             && self.correlated != Correlated::Never
             && self.below(4) > 0
         {
             let key = |of: &[Named], random: &mut Random| of.iter().filter(|(_, kind)| *kind == Kind::Number).map(|(name, _)| name.clone()).take(1 + random.below(2)).last();
             if let (Some(own), Some(outer)) = (key(&from.names, self.random), key(outer, self.random)) {
-                conditions.push(format!("{own} = {outer}"));
+                conditions.push(self.same(&own, &outer));
             }
         }
         if self.below(3) > 0 {
@@ -423,7 +466,7 @@ impl Generator<'_> {
     fn select(&mut self, kinds: &[Kind], scopes: Scopes, depth: usize) -> String {
         let from = self.from(scopes, depth);
         let filter = self.filter(&from, scopes, depth);
-        let inner = [&[from.names.clone()], scopes].concat();
+        let inner = within(from.names.clone(), scopes);
         let (list, rest) = match self.below(4) {
             0 => {
                 let mut keys: Vec<Named> = kinds.iter().take(1 + self.below(2)).map(|kind| (self.value(*kind, &inner, depth / 2), *kind)).collect();
@@ -448,7 +491,7 @@ impl Generator<'_> {
                     }
                     _ => keys.join(", "),
                 };
-                let groups = [&[of_groups], scopes].concat();
+                let groups = within(of_groups, scopes);
                 let list: Vec<String> = kinds.iter().map(|kind| self.of_groups(*kind, &groups, depth)).collect();
                 let having = if self.below(3) == 0 { format!(" HAVING {}", self.condition_of_groups(&groups, depth)) } else { String::new() };
                 (list, format!(" GROUP BY {group_by}{having}"))
@@ -553,11 +596,12 @@ fn without_each(seed: u64, tables: &[Vec<TestColumn>]) -> Ways {
 impl Ways {
     /// The tables of the last one can only be read once.
     fn new(options: Vec<(String, OptimizerOptions, JoinOptions)>, seed: u64, tables: &[Vec<TestColumn>]) -> Ways {
-        // Every second one runs the rounds of recursions in tiny batches on several threads, although the tables are small. Some also have many rows with the same hash.
+        // Every second one runs the rounds of recursions in tiny batches on several threads, although the tables are small. Some also have several keys with the same hash.
+        // But there have to be enough different ones, because a few of the queries have very many groups.
         let tiny = RoundOptions { batch: 100, for_one_thread: 0.0, per_morsel: 0.0, series: 5, for_all_threads: 1, part: 3, few: 0 };
         let engine = |(i, (name, optimizer, joins))| {
             let rounds = if i % 2 == 1 { tiny.clone() } else { RoundOptions::default() };
-            let groups = GroupOptions { hash_mask: if i % 4 == 3 { 3 << 4 } else { u32::MAX }, ..Default::default() };
+            let groups = GroupOptions { hash_mask: if i % 4 == 3 { 0xffff_0000 } else { u32::MAX }, ..Default::default() };
             (name, Engine::new(Options { threads: 1 + i % 3, query_memory: 1 << 30, optimizer, joins, rounds, groups, ..Default::default() }))
         };
         let mut engines: Vec<(String, Engine)> = options.into_iter().enumerate().map(engine).collect();
@@ -585,6 +629,8 @@ struct Outcome {
     not_grouped: usize,
     /// They only work in DuckDB because nothing needs the value that fails.
     fails_as_written: usize,
+    /// These fail in a subquery for a row of a query around it, which may not need that row, or in the condition of a join. It's fine to fail there or not.
+    may_fail: usize,
     /// Some take too long, or too much memory, in ways that nobody would choose for them.
     needs_too_much: usize,
     wrong: Reasons,
@@ -626,6 +672,35 @@ fn in_duckdb(setup: &str, queries: &[String]) -> Vec<Expected> {
     all.into_iter().map(|rows| Expected { without_errors: if is_about_row(&rows) { again.next().expect("it's one of these").ok() } else { None }, rows }).collect()
 }
 
+/// A random query as PostgreSQL takes it. Comments say where the parts of joins are that it doesn't have.
+fn for_postgres(query: &str) -> String {
+    // There, nulls come first with `DESC`.
+    let query = query.replace(" DESC NULLS", " DESCENDING NULLS").replace(" DESC", " DESC NULLS LAST").replace(" DESCENDING NULLS", " DESC NULLS");
+    let mut query = query.replace("len(", "cardinality(").replace(" , (", " , LATERAL (");
+    while let Some(start) = query.find("/*") {
+        let (head, rest) = query[start + 2..].split_once("*/").expect("it ends");
+        let (mark, kind) = head.split_once(' ').expect("the first one says what it is");
+        let mark = format!("/*{mark}*/");
+        let mut parts = rest.splitn(3, &mark);
+        let (join, on, after) = (parts.next().unwrap(), parts.next().expect("it has a condition"), parts.next().expect("it ends"));
+        let (join, table) = join.split_once("JOIN ").expect("it's a join");
+        let on = on.trim().strip_prefix("ON ").expect("it has a condition");
+        let new = match kind.split(' ').collect::<Vec<_>>()[..] {
+            ["asof", id, ref direction @ ..] => {
+                let (is_left, name) = (if join.contains("LEFT") { "LEFT " } else { "" }, id.trim_end_matches(".id"));
+                format!("{is_left}JOIN LATERAL (SELECT * FROM {table} WHERE {on} ORDER BY {id} {} LIMIT 1) AS {name} ON true", direction.join(" "))
+            }
+            [is_there, ..] => {
+                let not = if is_there == "anti" { "NOT " } else { "" };
+                format!("JOIN LATERAL (SELECT 1 WHERE {not}EXISTS (SELECT 1 FROM {table} WHERE {on})) AS {} ON true", mark.trim_matches(['/', '*']))
+            }
+            [] => unreachable!("splitting always gives something"),
+        };
+        query = format!("{}{new}{after}", &query[..start]);
+    }
+    query
+}
+
 /// What PostgreSQL returns, or its error. That's only for machines where it's there, see `local/tools/postgres/run.sh`.
 fn in_postgres(tables: &[Vec<TestColumn>], query: &str) -> Result<Vec<Row>, String> {
     static IS_THERE: LazyLock<bool> = LazyLock::new(|| ask_postgres("SELECT 1;\n").is_ok());
@@ -640,10 +715,7 @@ fn in_postgres(tables: &[Vec<TestColumn>], query: &str) -> Result<Vec<Row>, Stri
         format!("CREATE TEMP TABLE {name} ({});\n{insert}", declared.join(", "))
     };
     let setup: String = TABLES.iter().zip(tables).map(table).collect();
-    // There, nulls come first with `DESC`.
-    let query = query.replace(" DESC NULLS", " DESCENDING NULLS").replace(" DESC", " DESC NULLS LAST").replace(" DESCENDING NULLS", " DESC NULLS");
-    let query = query.replace("len(", "cardinality(").replace(" , (", " , LATERAL (");
-    let output = ask_postgres(&format!("{setup}{query};\n"))?;
+    let output = ask_postgres(&format!("{setup}{};\n", for_postgres(query)))?;
     // The names of the columns come first.
     Ok(rows_of(&output).split_off(1))
 }
@@ -667,6 +739,11 @@ fn fails_as_written(tables: &[Vec<TestColumn>], setup: &str, query: &str) -> boo
     results(&format!("{setup}PRAGMA disable_optimizer;\n"), &[query.into()])[0].is_err() || in_postgres(tables, query).as_ref().is_err_and(is_about_row)
 }
 
+/// Whether each table with values that fail also has the condition that rules them out. Then its query never fails, for any row of the query around it.
+fn is_ruled_out(query: &str) -> bool {
+    query.split("CAST(CASE WHEN ").skip(1).all(|rest| rest.split_once(" THEN ").is_some_and(|(fails, _)| query.contains(&fails.replace('>', "<="))))
+}
+
 /// Whether a random query sorts its result by all columns, so that there's only one right order.
 fn is_sorted(query: &str) -> bool {
     query.rsplit(')').next().is_some_and(|end| end.contains(" ORDER BY 1"))
@@ -676,6 +753,11 @@ fn is_sorted(query: &str) -> bool {
 fn compare(ways: &Ways, tables: &[Vec<TestColumn>], setup: &str, seed: u64, queries: &[String], expected: Vec<Expected>, outcome: &mut Outcome) {
     let engines = random::some_of(seed, ways.engines.iter().collect());
     for (query, expected) in queries.iter().zip(expected) {
+        if is_too_slow(&expected.rows) {
+            println!("{query}\n-- takes DuckDB too long");
+            outcome.needs_too_much += 1;
+            continue;
+        }
         for (number, (way, engine)) in engines.iter().enumerate() {
             let named = format!("{query} -- {way}, seed {seed}");
             // To find a query that crashes, or never ends.
@@ -713,6 +795,12 @@ fn compare(ways: &Ways, tables: &[Vec<TestColumn>], setup: &str, seed: u64, quer
                 }
                 // DuckDB leaves out other errors than we do. But we mustn't add any.
                 (Ok(_), Err(runtime::Error::Compiler(compiler::Error::SeveralRows | compiler::Error::NotConverted(_)))) if fails_as_written(tables, setup, query) => outcome.fails_as_written += 1,
+                (Ok(_), Err(runtime::Error::Compiler(compiler::Error::NotConverted(message)))) if !is_ruled_out(query) || message.contains("outside") || message.contains("a key") => outcome.may_fail += 1,
+                // The error doesn't say for which row. So look at some of these by hand.
+                (Ok(_), Err(runtime::Error::Compiler(compiler::Error::SeveralRows))) => {
+                    println!("{named}\n-- a value has several rows, maybe for an outer row that isn't needed");
+                    outcome.may_fail += 1;
+                }
                 // An aggregate that's only about a query further out belongs there, so that one is grouped. DuckDB doesn't always notice, but PostgreSQL does.
                 (Ok(_), Err(runtime::Error::Compiler(compiler::Error::NotGrouped(_)))) if in_postgres(tables, query).is_err() => outcome.not_grouped += 1,
                 // Without some of the optimizations, a few have billions of rows on the way. And random conditions can be so deep within each other that nobody plans them.
@@ -732,11 +820,16 @@ fn compare(ways: &Ways, tables: &[Vec<TestColumn>], setup: &str, seed: u64, quer
                 (Err(_), Err(_)) => outcome.same += 1,
                 (Err(theirs), ours) => {
                     // The other ways only have to do the same as the usual one.
-                    let rows = if number == 0 { in_postgres(tables, query).ok() } else { None };
-                    let Some(rows) = rows else {
-                        println!("{query}\n-- only fails in DuckDB: {theirs}");
-                        outcome.only_fails_in_duckdb += 1;
+                    if number > 0 {
                         continue;
+                    }
+                    let rows = match in_postgres(tables, query) {
+                        Ok(rows) => rows,
+                        Err(error) => {
+                            println!("{query}\n-- only fails in DuckDB: {theirs}\n-- in PostgreSQL: {error}");
+                            outcome.only_fails_in_duckdb += 1;
+                            continue;
+                        }
                     };
                     match catch_unwind(AssertUnwindSafe(|| check(&named, ours, &rows))) {
                         Ok(()) => outcome.same_as_postgres += 1,
@@ -772,10 +865,11 @@ fn try_queries() {
 /// Random queries over tables with these names, with and without each of the optimizations. For longer hunts, there are `SUBQUERY_SEED` and `SUBQUERY_SETS`.
 pub fn compare_without_each(name: &str, query: impl Fn(&mut Random, &[&str]) -> String) {
     let outcome = compare_random(name, without_each, |random| (0..100).map(|_| query(random, &TABLES)).collect());
-    let Outcome { same, unsupported, only_fails_in_duckdb, needs_too_much, wrong, .. } = outcome;
+    let Outcome { same, unsupported, only_fails_in_duckdb, may_fail, needs_too_much, wrong, .. } = outcome;
     println!("{same} are the same, and {only_fails_in_duckdb} only fail in DuckDB");
     assert!(wrong.0.is_empty(), "these are wrong: {wrong:#?}");
     assert!(unsupported.0.is_empty(), "{unsupported:#?}");
+    assert_eq!(may_fail, 0);
     assert!(same > 100 * needs_too_much, "{needs_too_much} of them need too much memory or time");
 }
 
@@ -783,12 +877,13 @@ fn random_subqueries(correlated: Correlated, has_lists: bool) {
     // Those with lists have more tables, so there are fewer of them, and they are nested less.
     let (count, depths) = if has_lists { (50, 5) } else { (100, 6) };
     let queries = |random: &mut Random| (0..count).map(|i| Generator { random, correlated, has_lists, aliases: 0 }.statement(i % depths)).collect();
-    let Outcome { same, unsupported, only_fails_in_duckdb, same_as_postgres, not_grouped, fails_as_written, needs_too_much, wrong } = compare_random(&format!("{correlated:?}-{has_lists}"), all_ways, queries);
-    println!("{same} are the same, {same_as_postgres} are the same as in PostgreSQL, {only_fails_in_duckdb} only fail in DuckDB, {fails_as_written} only don't fail there because nothing needs a value, and these aren't supported: {unsupported:#?}");
+    let Outcome { same, unsupported, only_fails_in_duckdb, same_as_postgres, not_grouped, fails_as_written, may_fail, needs_too_much, wrong } = compare_random(&format!("{correlated:?}-{has_lists}"), all_ways, queries);
+    println!("{same} are the same, {same_as_postgres} are the same as in PostgreSQL, {only_fails_in_duckdb} only fail in DuckDB, {fails_as_written} only don't fail there because nothing needs a value, {may_fail} fail where that's fine, and these aren't supported: {unsupported:#?}");
     assert!(wrong.0.is_empty(), "these are wrong: {wrong:#?}");
     assert!(same > 10 * only_fails_in_duckdb, "too many of them fail in DuckDB");
     assert!(same > 200 * not_grouped, "{not_grouped} of them have a column that isn't grouped");
     assert!(same > 50 * fails_as_written, "{fails_as_written} of them fail although nothing needs a value");
+    assert!(same > 200 * may_fail, "{may_fail} of them fail where that's fine, but that should be rare");
     assert!(same > 100 * needs_too_much, "{needs_too_much} of them need too much memory or time");
 }
 
@@ -851,10 +946,10 @@ fn compare_in(name: &str, sets: u64, all_ways: fn(u64, &[Vec<TestColumn>]) -> Wa
         let ways = all_ways(seed, &tables);
         compare(&ways, &tables, &setup, seed, &queries, in_duckdb(&setup, &others), &mut outcome);
     }
-    let Outcome { unsupported, only_fails_in_duckdb, fails_as_written, needs_too_much, wrong, .. } = outcome;
+    let Outcome { unsupported, only_fails_in_duckdb, fails_as_written, may_fail, needs_too_much, wrong, .. } = outcome;
     assert!(wrong.0.is_empty(), "these are wrong: {wrong:#?}");
     assert!(unsupported.0.is_empty(), "{unsupported:#?}");
-    assert_eq!([only_fails_in_duckdb, fails_as_written, needs_too_much], [0; 3]);
+    assert_eq!([only_fails_in_duckdb, fails_as_written, may_fail, needs_too_much], [0; 4]);
 }
 
 /// Subqueries over a list or the words of a text from the query around them. Lists can be null or empty, and several rows have the same one.

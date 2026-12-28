@@ -256,3 +256,24 @@ fn between_tables() {
         println!("{} rows from {} queries", expected.iter().map(Vec::len).sum::<usize>(), queries.len());
     }
 }
+
+/// Patterns with very many parts, some of which are calculated.
+#[test]
+fn many_parts() {
+    let mut random = Random(4);
+    let columns = columns(100, 0, &mut random);
+    let mut engine = engine();
+    engine.add("t", table(&columns));
+    for count in [30, 31, 32, 33, 34, 300] {
+        for part in ["(n % 10)", "left(a, 1)"] {
+            let parts = |separator: &str| (0..count).map(|number| if number % 3 == 0 { part.to_string() } else { format!("'{}'", number % 10) }).collect::<Vec<_>>().join(&format!(" || '{separator}' || "));
+            // The text has something in between.
+            let sql = |separator: &str| format!("SELECT count(*) FILTER (WHERE ({}) || 'x' LIKE ({}) || '%'), count(*) FILTER (WHERE ({}) || 'x' LIKE ({})) FROM t WHERE left(a, 1) NOT IN ('%', '_', '\\', '', 'x')", parts("ab"), parts(separator), parts("ab"), parts(separator));
+            let count = |separator: &str| rows(&engine.query(&sql(separator)).unwrap())[0].clone();
+            let all = rows(&engine.query("SELECT count(*) FROM t WHERE left(a, 1) NOT IN ('%', '_', '\\', '', 'x')").unwrap())[0][0];
+            assert_eq!(count("%"), [all, Some(0)]);
+            assert_eq!(count("%b"), [all, Some(0)]);
+            assert_eq!(count("%c"), [Some(0), Some(0)]);
+        }
+    }
+}

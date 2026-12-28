@@ -50,6 +50,9 @@ pub enum Wildcards {
     Special { escape: Option<char> },
 }
 
+/// With more of them, the whole pattern is a single text. That's for patterns that nobody writes by hand, whose kernel would be very long.
+pub const MOST_PIECES: usize = 32;
+
 impl CalculatedLike {
     /// Whether a text has another one somewhere, or right at the start or the end.
     pub fn containing(at_start: bool, at_end: bool) -> CalculatedLike {
@@ -400,17 +403,25 @@ fn matches(text: &[u8], pattern: &[u8], escape: Option<u8>) -> bool {
                 }
             }
             Some(b'%') if !is_escape(b'%') => {
-                part += 1;
+                // A character for each `_` right after it can just as well come before it.
+                while let Some(&byte @ (b'%' | b'_')) = pattern.get(part) && !is_escape(byte) {
+                    if byte == b'_' {
+                        if at == text.len() {
+                            return false;
+                        }
+                        at = next_character(text, at);
+                    }
+                    part += 1;
+                }
                 let Some(&next) = pattern.get(part) else { return true };
-                first = (!is_escape(next) && next != b'%' && next != b'_').then_some(next);
+                first = (!is_escape(next)).then_some(next);
                 (start, after) = (skipped(text, at, first), part);
                 at = start;
                 continue;
             }
             Some(b'_') if !is_escape(b'_') => {
                 if at < text.len() {
-                    at = (at + 1..text.len()).find(|at| !is_continuation(text[*at])).unwrap_or(text.len());
-                    part += 1;
+                    (at, part) = (next_character(text, at), part + 1);
                     continue;
                 }
             }
@@ -427,6 +438,10 @@ fn matches(text: &[u8], pattern: &[u8], escape: Option<u8>) -> bool {
         start = skipped(text, start + 1, first);
         (at, part) = (start, after);
     }
+}
+
+fn next_character(text: &[u8], at: usize) -> usize {
+    (at + 1..text.len()).find(|at| !is_continuation(text[*at])).unwrap_or(text.len())
 }
 
 /// The first place from this one on that has the right byte.

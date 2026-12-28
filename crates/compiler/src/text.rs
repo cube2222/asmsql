@@ -22,7 +22,7 @@ mod trim;
 
 use crate::{Bounds, ColumnType, Type, hash, lines::Converter};
 use backend::{B16, BitRange, Builder, Cond, D2, Function, Mask, P, Val, Var, X};
-pub use calculated_like::{CalculatedLike, Wildcards};
+pub use calculated_like::{CalculatedLike, MOST_PIECES, Wildcards};
 pub use case::Case;
 pub use json::{JsonFunction, JsonRecord};
 pub use find::Replace;

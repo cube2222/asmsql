@@ -3,7 +3,7 @@
 use super::{Expr, ExprKind, Type};
 use crate::{
     CalculatedLike, Case, Pattern, RowFunction, TextFunction, Wildcards,
-    text::has_cases,
+    text::{MOST_PIECES, has_cases},
 };
 use std::slice::from_ref;
 
@@ -103,6 +103,9 @@ fn pieces(pattern: &Expr, escape: Option<char>) -> Option<(CalculatedLike, Vec<E
     pieces.retain(|piece| !is_empty(piece));
     // Several `%` in a row are the same as one, unless the value before them ends with the escape character. Then the first one stands for itself.
     if !is_certain && count > pieces.len() + !at_start as usize + !at_end as usize {
+        return None;
+    }
+    if pieces.len() > MOST_PIECES {
         return None;
     }
     let wildcards = if is_certain { Wildcards::Themselves } else { Wildcards::Special { escape } };

@@ -23,11 +23,25 @@ The machine has 8 cores and 32 GB since 2026-12-28.
 - **TPC-H Q21 took over 120 s,** which is fixed. Joins copied a list with a number for each stored key, again for each batch of rows.
 - **TPC-H Q1 fails, and Q11 from scale factor 5 on,** if it's written with `0.0001000000`. Decimals only have 64 bits. They get [up to 38 digits](workdocs/large-decimals.md), as in the others. Being built, and [JSON](workdocs/json-arrays.md) waits for that.
 - **`scripts/growth.py`** compares scale factor 1 and 5, and finds nothing else in TPC-H and TPC-DS that fails or gets far too slow.
-- **TPC-DS Q95 takes 6.2 s, and 0.55 in DuckDB.** Q87 takes 1.6 instead of 0.5, and Q76 and Q59 are slower, too. Nothing fails in TPC-DS and the Join Order Benchmark. All times are in [benchmarks-large.md](benchmarks-large.md).
+- **TPC-DS Q95 took 6.2 s,** and 0.55 in DuckDB. That was the same mistake as in Q21. What's left on a single thread is being fixed.
+- **Slower than the fastest other engine, on 32 cores,** in ms:
+
+  | | DuckDB | DataFusion | ClickHouse | Ours |
+  |---|---|---|---|---|
+  | ClickBench Q18, groups with a `LIMIT` and no order | 210 | 298 | 15 | 81 |
+  | TPC-DS Q87, two `EXCEPT`s | 502 | 515 | 745 | 1,600 |
+  | TPC-DS Q76, `UNION ALL` over joins | 503 | 431 | 303 | 554 |
+  | ClickBench Q5, `count(DISTINCT x)` | 82 | 119 | 27 | 40 |
+  | TPC-DS Q59, a join with few different rows | 537 | 1,291 | 503 | 637 |
+  | ClickBench Q40 | 96 | 106 | 31 | 39 |
+  | ClickBench Q16, the best of many groups | 107 | 139 | 38 | 41 |
+
+  On 8 cores and at scale factor 5, the three of TPC-DS take less CPU time than in DuckDB. So something doesn't use all 32 cores. `scripts/scaling.py` shows what, but only on Kuba's machine.
+- **Nothing fails in TPC-DS and the Join Order Benchmark.** All times are in [benchmarks-large.md](benchmarks-large.md).
 
 **Next, in this order:**
 
-1. **The whole suite** passed at `a9ee34ff`, with 849 tests, on 2026-12-28. It runs again every few merges, with `ALONE=1 scripts/heavy.sh scripts/test.sh`.
+1. **The whole suite** passed at `0193cdaf`, with 851 tests, on 2026-12-28. It runs again every few merges, with `ALONE=1 scripts/heavy.sh scripts/test.sh`.
 2. **The three open pieces** are done: subqueries over long lists, `LEFT JOIN`s with a condition about one side, and `CASE` with many `WHEN`s.
 3. **[Small fixes](workdocs/small-fixes.md):** the twelve confirmed ones are done. What's left is rare, or needs a design first.
 4. **Long runs of all random tests** with new seeds, for 45 minutes each: `scripts/heavy.sh scripts/random_tests.py 45`. There were three so far. Random subqueries now also have all kinds of joins, errors, `WITH`, window functions and `VALUES`, and the last 50,000 of them found nothing. What's left: one more long run with all of that, and a change so that conditions about the outer row no longer wait in a list that all parts of `FROM` share, because a wrong result and two crashes came from who took them first.

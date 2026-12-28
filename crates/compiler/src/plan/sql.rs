@@ -4,7 +4,7 @@
 use super::{Aggregate, Arithmetic, Comparison, Expr, ExprKind, OfPairs, Rank, SortKey, Spread, Type, WindowFunction, WindowPlace, WindowValue, aggregates::collected};
 use crate::{
     Case, FloatFunction, RowFunction, TextFunction, ZoneKind,
-    calendar::DateFunction,
+    calendar::DateFunction, from_float_order,
     lists::{ListKind, ListRow, write_list},
     printed,
 };
@@ -103,11 +103,11 @@ impl Expr {
                 }
             },
             ExprKind::Convert(value) => format!("{}::{}", value.within(column), self.ty.name()),
-            ExprKind::Compare { op, left, right } => format!("{} {} {}", left.within(column), sign(*op), right.within(column)),
-            ExprKind::In { value, list } => {
-                let ty = if let ExprKind::FloatOrder(_) = value.kind { Type::Int64 } else { value.ty };
-                format!("{} IN ({})", value.within(column), some(list.iter().map(|number| constant(*number, ty)), list.len()))
+            ExprKind::Compare { op, left, right } => {
+                let side = |side: &Expr, other: &Expr| if let ExprKind::Constant(number) = side.kind { constant_next_to(number, other) } else { side.within(column) };
+                format!("{} {} {}", side(left, right), sign(*op), side(right, left))
             }
+            ExprKind::In { value, list } => format!("{} IN ({})", value.within(column), some(list.iter().map(|number| constant_next_to(*number, value)), list.len())),
             ExprKind::And(parts) => conjunction(parts, column),
             ExprKind::Or(parts) => parts.iter().map(|part| part.within(column)).collect::<Vec<_>>().join(" OR "),
             ExprKind::Not(inner) => match &inner.kind {
@@ -279,7 +279,15 @@ fn sign(op: Comparison) -> &'static str {
 
 fn constant(number: i64, ty: Type) -> String {
     let text = printed(number, ty);
-    if matches!(ty.without_zone(), Type::Date | Type::Timestamp | Type::TimestampNs | Type::Interval) { format!("'{text}'") } else { text }
+    if matches!(ty.without_zone(), Type::Date | Type::Timestamp | Type::TimestampNs | Type::Time | Type::Interval) { format!("'{text}'") } else { text }
+}
+
+/// One that's compared with a value. For floats, it stands for their order.
+fn constant_next_to(number: i64, value: &Expr) -> String {
+    match &value.kind {
+        ExprKind::FloatOrder(float) => constant(from_float_order(number, float.ty.stored()), float.ty),
+        _ => constant(number, value.ty),
+    }
 }
 
 fn quoted(text: &[u8]) -> String {

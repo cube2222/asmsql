@@ -121,8 +121,8 @@ fn types() {
     check("DESCRIBE FROM t SELECT s", "s VARCHAR");
     check("CREATE VIEW v AS SELECT a AS x FROM t; DESCRIBE v", "x BIGINT");
     check(
-        "DESCRIBE SELECT 1 AS a, 1.5 AS b, 'x' AS c, [1] AS d, DATE '2024-01-01' AS e, now() AS f, 1::DOUBLE AS h, INTERVAL '1 day' AS i, true AS j, 5000000000 AS k, [[1.25]] AS l, now()::TIMESTAMP AS m",
-        "a INTEGER, b DECIMAL(2,1), c VARCHAR, d INTEGER[], e DATE, f TIMESTAMP WITH TIME ZONE, h DOUBLE, i INTERVAL, j BOOLEAN, k BIGINT, l DECIMAL(3,2)[][], m TIMESTAMP",
+        "DESCRIBE SELECT 1 AS a, 1.5 AS b, 'x' AS c, [1] AS d, DATE '2024-01-01' AS e, now() AS f, 1::DOUBLE AS h, INTERVAL '1 day' AS i, true AS j, 5000000000 AS k, [[1.25]] AS l, now()::TIMESTAMP AS m, TIME '10:00' AS n",
+        "a INTEGER, b DECIMAL(2,1), c VARCHAR, d INTEGER[], e DATE, f TIMESTAMP WITH TIME ZONE, h DOUBLE, i INTERVAL, j BOOLEAN, k BIGINT, l DECIMAL(3,2)[][], m TIMESTAMP, n TIME",
     );
     // Nothing runs for that.
     check("DESCRIBE SELECT 1 // 0 AS a, (SELECT a FROM t) AS b", "a INTEGER, b BIGINT");
@@ -175,6 +175,11 @@ first 1 row
             the rows of the round before
               where i < 100
         read t: 3 rows, 1 of 2 columns
+");
+    check("SELECT max(trunc(a / 2)), sum(ln(a / 2)) FROM t WHERE log10(a) < 5 AND a / 2 IN (0.5, 1.5) AND make_timestamp(a)::TIME > '10:00'", "
+total: max(trunc(a::DOUBLE * 0.5)), sum(ln(a::DOUBLE * 0.5))
+  read t: 3 rows, 1 of 2 columns
+    where log10(a::DOUBLE) < 5.0 AND (a::DOUBLE * 0.5) IN (0.5, 1.5) AND ((a * 1) % 86400000000) > '10:00:00'
 ");
     let ran = plan(&engine, "EXPLAIN ANALYZE SELECT t.a, sum(b) FROM t JOIN u ON t.a = u.a WHERE b > (SELECT avg(a) FROM t) GROUP BY t.a");
     for expected in ["ms in total, and 2 rows. ", "part 0, a constant:", "    total: avg(a)", "part 0 has 1 row, after ", "part 1, the result:", "join on t.a = u.a", "part 1 has 2 rows, after "] {

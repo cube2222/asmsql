@@ -13,7 +13,7 @@ use crate::{
 };
 use backend::Kernel;
 use compiler::{
-    ColumnBatch, ColumnType, Fields, PipelineColumn, ROWS_PER_STEP, Text, TextFunction, TextWork, Type,
+    ColumnBatch, ColumnType, Fields, PipelineColumn, ROWS_PER_STEP, Text, TextFunction, TextWork, Type, Zone, has_zone,
     json_values::{InLine, find_kernel, find_unusual},
     parse_value,
 };
@@ -460,7 +460,11 @@ impl Origin<'_, '_> {
     /// The error for a value that's different from those in the sample.
     fn misfit(&self, column: usize, place: usize, value: &[u8]) -> Error {
         let LineTable { facts, names, .. } = self.scan.table;
-        let kind = match facts.columns[column].ty {
+        let ty = facts.columns[column].ty;
+        // Otherwise, it would be the time that's written there, which can be hours away from the right one.
+        let loses_zone = matches!(ty, Type::Timestamp | Type::TimestampNs) && parse_value(value, ty.in_zone(Zone::utc())).is_some() && has_zone(value);
+        let kind = match ty {
+            _ if loses_zone => "timestamps without a time zone",
             Type::Int64 => "whole numbers",
             Type::Float64 => "numbers",
             Type::Boolean => "true or false",
@@ -470,7 +474,7 @@ impl Origin<'_, '_> {
             _ => "strings",
         };
         let value: String = String::from_utf8_lossy(value).chars().take(50).collect();
-        let what = format!("column `{}` only has {kind} in the first rows, but this is `{value}`", names[column]);
+        let what = format!("column `{}` only has {kind} in the first rows, but this is `{value}`{}", names[column], if loses_zone { ". With a larger sample, the whole column could get a time zone" } else { "" });
         self.scan.error(self.file, self.start + place as u64, what)
     }
 

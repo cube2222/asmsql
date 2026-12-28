@@ -152,7 +152,7 @@ On the remote machine with 8 cores, next to other jobs, on 2026-12-28. The first
 - **`to_date` and `to_timestamp` take the formats of PostgreSQL or of C,** depending on whether there's a `%`, which is what DataFusion has. The same goes for `to_char`.
 - **A text has to fit as a whole.** PostgreSQL's `to_date('2024-03-05 extra', 'YYYY-MM-DD')` ignores the rest, and a day that's missing is the first one.
 - **`YYYY-MM-DDTHH24:MI` is what it looks like.** PostgreSQL reads `DDTH` as the day with an ending, and prints `2024-03-05THH24:06`.
-- **An offset in a text is ignored if the type has no time zone,** also in columns of CSV and JSON files that are read as `TIMESTAMP`. `'2024-07-01 12:00+02'::TIMESTAMP` is 12:00 now, as in PostgreSQL and DuckDB. Until now, it was 10:00.
+- **An offset in a text is ignored if the type has no time zone.** So `'2024-07-01 12:00+02'::TIMESTAMP` is 12:00 now, as in PostgreSQL and DuckDB. Until now, it was 10:00. Only in CSV and JSON files, it's an error, because it would get lost without anybody noticing if there was none in the sample.
 - **Left out:** formats that aren't constants, abbreviations such as `CEST` (`TZ`), Roman numerals (`RM`), `BC` and `AD`, `Y,YYY`, `IDDD`, `FX` and `TM`, and `to_char` for intervals and numbers. All of them are errors.
 
 **Tests:** 600 random formats with random moments, written in several ways and with mistakes in them. The kernel, the same code in an interpreter and the simple version have to agree, and return what was written. Whole queries are compared with DuckDB. That found one [bug there](../other_engine_bugs.md#strptime-ignores-the-weekday-next-to-a-week).

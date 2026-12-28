@@ -83,15 +83,15 @@ pub fn date(source: &mut impl Source, at: Val<P>, ty: Type) {
 
 pub fn timestamps(ty: Type) -> Function {
     let (mut source, at) = InLines::new();
-    timestamp(&mut source, at, ty);
+    timestamp(&mut source, at, ty, ty.zone().is_some());
     source.into_function()
 }
 
 /// The next value if it's a date and a time, as a timestamp of this type, or only the date.
 ///
-/// There's a space or a `T` before the time. After the seconds, there can be a point with up to 9 digits, and then a `Z`. Without
-/// nanoseconds, only the first 6 digits count. If the type has a zone, one without a `Z` is a local time.
-pub fn timestamp(source: &mut impl Source, at: Val<P>, ty: Type) {
+/// There's a space or a `T` before the time. After the seconds, there can be a point with up to 9 digits, and then a `Z`, if that `can_be_utc`.
+/// Without nanoseconds, only the first 6 digits count. If the type has a zone, one without a `Z` is a local time.
+pub fn timestamp(source: &mut impl Source, at: Val<P>, ty: Type, can_be_utc: bool) {
     let f = source.f();
     let (start, rest) = f.ldp_q(at, 0);
     let (start, has_start) = digits(f, start.cast(), b"0000-00-00?00:00");
@@ -152,13 +152,15 @@ pub fn timestamp(source: &mut impl Source, at: Val<P>, ty: Type) {
     let one_day = f.constant::<X>(DAY as u64);
     let mut timestamp = f.madd_x(days, one_day, time);
     let end = f.add_p(at, size);
-    let mark = f.ldrb(end, 19);
-    let is_utc = f.compare_x_imm(mark, Cond::Eq, b'Z' as usize);
-    let end = f.add_p(end, is_utc);
-    let end = f.add_p_imm(end, 19);
-    if let Some(zone) = ty.zone().filter(|zone| zone.only_offset() != Some(0)) {
-        let moment = utc(f, timestamp, zone);
-        timestamp = f.select_x(is_utc, Cond::Ne, zero, timestamp, moment);
+    let mut end = f.add_p_imm(end, 19);
+    if can_be_utc {
+        let mark = f.ldrb(end, 0);
+        let is_utc = f.compare_x_imm(mark, Cond::Eq, b'Z' as usize);
+        end = f.add_p(end, is_utc);
+        if let Some(zone) = ty.zone().filter(|zone| zone.only_offset() != Some(0)) {
+            let moment = utc(f, timestamp, zone);
+            timestamp = f.select_x(is_utc, Cond::Ne, zero, timestamp, moment);
+        }
     }
 
     let checks = [has_start, has_seconds, is_between, is_date, is_hour, is_minute, is_second, has_digits, is_short];

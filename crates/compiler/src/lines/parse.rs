@@ -16,6 +16,8 @@ pub fn parse(text: &[u8], ty: Type) -> Option<i64> {
         Type::Boolean if text.eq_ignore_ascii_case(b"true") => Some(1),
         Type::Boolean if text.eq_ignore_ascii_case(b"false") => Some(0),
         Type::Date => dates::date(str::from_utf8(text).ok()?),
+        // It would lose what it says about its time zone.
+        Type::Timestamp | Type::TimestampNs if has_zone(text) => None,
         _ if matches!(ty.without_zone(), Type::Timestamp | Type::TimestampNs) => moment(str::from_utf8(text).ok()?, ty),
         _ => None,
     }
@@ -110,8 +112,8 @@ pub(crate) fn whole_number(text: &[u8], scale: u8, to_even: bool) -> Option<i64>
 }
 
 /// Whether a timestamp says how far it is from UTC.
-fn has_zone(text: &[u8]) -> bool {
-    text.ends_with(b"Z") || text[10..].iter().any(|byte| b"+-".contains(byte))
+pub fn has_zone(text: &[u8]) -> bool {
+    text.ends_with(b"Z") || text.iter().skip("0000-00-00".len()).any(|byte| b"+-".contains(byte))
 }
 
 /// Whether a timestamp has more than 6 digits after the point.
@@ -140,7 +142,7 @@ impl Guess {
             b'0'..=b'9' if text.len() >= 10 && text[4] == b'-' && text[7] == b'-' => match text.get(10) {
                 None if is(Type::Date) => Type::Date,
                 // Even if it's too far away for nanoseconds. Then it can't be read, instead of losing some digits.
-                Some(b' ' | b'T') if text.last() != Some(&b' ') && is(Type::Timestamp) => {
+                Some(b' ' | b'T') if text.last() != Some(&b' ') && str::from_utf8(text).is_ok_and(|text| moment(text, Type::Timestamp).is_some()) => {
                     let ty = if has_nanos(text) { Type::TimestampNs } else { Type::Timestamp };
                     if has_zone(text) { ty.in_zone(zone) } else { ty }
                 }
@@ -244,24 +246,25 @@ mod tests {
     #[test]
     fn timestamps() {
         let utc = |text: &str| dates::timestamp(text);
-        for (text, expected) in [
-            ("2020-01-31 10:20:30", utc("2020-01-31 10:20:30")), ("2020-01-31T10:20:30.5Z", utc("2020-01-31 10:20:30.5")), ("2020-01-31 10:20Z", utc("2020-01-31 10:20:00")),
-            ("2020-01-31 10:20:30.123456789", utc("2020-01-31 10:20:30.123456")), ("2020-01-31 10:20:30+02", utc("2020-01-31 10:20:30")), ("2020-01-31 10:20:30.5-0530", utc("2020-01-31 10:20:30.5")),
-            ("2020-01-01T00:30:00+01:00", utc("2020-01-01 00:30:00")), ("2020-01-31", utc("2020-01-31 00:00:00")),
-        ] {
-            assert!(expected.is_some());
-            assert_eq!(parse(text.as_bytes(), Type::Timestamp), expected, "{text}");
-        }
-        for text in ["", "Z", "10:20:30", "2020-01-31 10:20:30+", "2020-01-31 10:20:30+2", "2020-01-31 10:20:30+02:60", "2020-01-31 10:20:30-24:00", "2020-01-31 10:20:30+x1", "2020-01-31 10:20:30 CET", "2020-01-31+02", "2020-01-31 +02:00"] {
-            assert_eq!(parse(text.as_bytes(), Type::Timestamp), None, "{text}");
-            assert_eq!(parse(text.as_bytes(), Type::TimestampNs), None, "{text}");
-        }
         let nanos = |text: &str| dates::timestamp_ns(text);
         for (text, expected) in [
-            ("2020-01-31 10:20:30.123456789+02:00", nanos("2020-01-31 10:20:30.123456789")), ("2020-01-31T10:20:30.5Z", nanos("2020-01-31 10:20:30.5")), ("2020-01-31", nanos("2020-01-31 00:00:00")),
+            ("2020-01-31 10:20:30", "2020-01-31 10:20:30"), ("2020-01-31T10:20:30.5", "2020-01-31 10:20:30.5"), ("2020-01-31 10:20", "2020-01-31 10:20:00"), ("2020-01-31 10:20:30.123456789", "2020-01-31 10:20:30.123456789"),
+            ("2020-01-31", "2020-01-31 00:00:00"),
         ] {
-            assert!(expected.is_some());
-            assert_eq!(parse(text.as_bytes(), Type::TimestampNs), expected, "{text}");
+            assert!(utc(expected).is_some());
+            assert_eq!((parse(text.as_bytes(), Type::Timestamp), parse(text.as_bytes(), Type::TimestampNs)), (utc(expected), nanos(expected)), "{text}");
+        }
+        // Without a time zone in the type, casts ignore an offset, but in files, it's an error.
+        for (text, expected) in [
+            ("2020-01-31T10:20:30.5Z", "2020-01-31 10:20:30.5"), ("2020-01-31 10:20Z", "2020-01-31 10:20:00"), ("2020-01-31 10:20:30+02", "2020-01-31 10:20:30"), ("2020-01-31 10:20:30.5-0530", "2020-01-31 10:20:30.5"),
+            ("2020-01-01T00:30:00+01:00", "2020-01-01 00:30:00"), ("2020-01-31 10:20:30.123456789+02:00", "2020-01-31 10:20:30.123456789"),
+        ] {
+            assert_eq!((moment(text, Type::Timestamp), moment(text, Type::TimestampNs)), (utc(expected), nanos(expected)), "{text}");
+            assert_eq!((parse(text.as_bytes(), Type::Timestamp), parse(text.as_bytes(), Type::TimestampNs)), (None, None), "{text}");
+        }
+        for text in ["", "Z", "10:20:30", "2020-01-31 10:20:30+", "2020-01-31 10:20:30+2", "2020-01-31 10:20:30+02:60", "2020-01-31 10:20:30-24:00", "2020-01-31 10:20:30+x1", "2020-01-31 10:20:30 CET", "2020-01-31+02", "2020-01-31 +02:00"] {
+            assert_eq!((moment(text, Type::Timestamp), moment(text, Type::TimestampNs)), (None, None), "{text}");
+            assert_eq!(parse(text.as_bytes(), Type::Timestamp), None, "{text}");
         }
         // Local times, once in summer and once in winter, and two that are there twice or not at all.
         let warsaw = Type::TimestampTz(Zone::named("Europe/Warsaw").unwrap());

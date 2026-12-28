@@ -47,7 +47,7 @@ pub use generate::{
 };
 pub use interpret::{NumberedRows, Results, Rows};
 pub use optimizer::joins::{AtOnce, ByRow, ByRows, Choosing, Estimates, Finished, JoinKey, JoinRule, JoinStep, JoinTable, Joins, KeyValues, Left, Link, LinkKind, Progress, Running, Stage, find as find_finished};
-pub use lines::{ConvertFn, Converter, Fields, Guess, LINES_SLACK, NullsFn, csv, ends, json, parse as parse_value};
+pub use lines::{ConvertFn, Converter, Fields, Guess, LINES_SLACK, NullsFn, csv, ends, has_zone, json, parse as parse_value};
 pub use pipeline::{
     Best, BestFirst, BestText, Check, Code, ColumnSource, EachValue, ExtremeOfColumn, Field, FieldType, FirstKey, FirstOfGroups, FirstText, GroupTable, Grouped, Grouping, Input, JoinedColumn, JoinedValue, Keeps,
     KeyRows, KeyText, Kind, Layout, Lookup, Loop, LeftOfGroup, Made, MadeOf, Merge, Next, Order, Output, OutputColumn, OverTable, Packed, PairFilter, Pipeline, PipelineColumn,

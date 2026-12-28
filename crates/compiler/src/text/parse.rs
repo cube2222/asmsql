@@ -279,7 +279,7 @@ fn dates_and_times(ty: Type) -> Function {
     f.branch_x_imm(texts.len, Cond::Ne, b"0000-00-00".len(), has_time);
     date(&mut texts, at.fixed(), ty);
     texts.f.place(has_time);
-    timestamp(&mut texts, at.fixed(), ty);
+    timestamp(&mut texts, at.fixed(), ty, true);
     texts.into_function()
 }
 

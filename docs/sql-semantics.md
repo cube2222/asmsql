@@ -407,6 +407,7 @@ DataFusion has no JSON type.
 | CSV, first line `1.5,a`, then `2,b` | Names | Names | A row |
 | CSV, timestamps with `Z` or `+02:00` | `TIMESTAMPTZ`, also if only some have it | In UTC | `TIMESTAMPTZ`, also if only some have it |
 | JSON, the same | `TIMESTAMPTZ`, but text if only some have it | Text | `TIMESTAMPTZ`, also if only some have it |
+| The same in a `TIMESTAMP` column, later | CSV: ignores the offset. JSON: error | CSV: in UTC. JSON: text | Error |
 | CSV, nanoseconds | Cut to microseconds | Kept | Kept |
 | CSV files with their columns in another order | By name | By position | By name |
 | CSV files with names in upper and lower case | Error | Error | They match |

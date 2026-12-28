@@ -15,7 +15,7 @@ pub(crate) mod numbers;
 mod parse;
 
 pub use nulls::NullsFn;
-pub use parse::{Guess, parse};
+pub use parse::{Guess, has_zone, parse};
 pub(crate) use parse::{moment, whole_number};
 
 use crate::{

@@ -140,7 +140,7 @@ pub fn convert(texts: &mut Texts, ty: Type) {
             source.f().branch_x_imm(after, Cond::Ne, b'"' as usize, has_time);
             date(&mut source, at.fixed(), ty);
             source.f().place(has_time);
-            timestamp(&mut source, at.fixed(), ty);
+            timestamp(&mut source, at.fixed(), ty, true);
         }
         Type::Text | Type::Json | Type::Interval | Type::List(_) => unreachable!("these are strings, or never read"),
     }

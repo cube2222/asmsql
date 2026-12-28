@@ -472,7 +472,7 @@ fn time_of_the_statement() {
     let before = micros();
     let now = list("SELECT now() FROM t WHERE n = 1");
     let after = micros();
-    let now = compiler::parse_value(now.as_bytes(), Type::Timestamp).unwrap();
+    let now = compiler::parse_value(now.as_bytes(), Type::TimestampTz(compiler::Zone::utc())).unwrap();
     assert!((before..=after).contains(&now), "{before} {now} {after}");
     for sql in [
         "now() = current_timestamp", "current_date = now()::DATE", "current_date = today()", "now() = localtimestamp", "now() = (SELECT max(now()) FROM t)", "now() - INTERVAL '1' DAY < now()", "current_date > DATE '2024-01-01'",

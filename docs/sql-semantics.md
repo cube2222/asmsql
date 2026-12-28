@@ -76,7 +76,8 @@ What PostgreSQL, DuckDB, DataFusion and we do where SQL leaves room, or where en
 | `log(1, 8)`, `log(0, 8)` | Error | Infinity, 0 | Infinity, 0 | Infinity, 0 |
 | The root or logarithm of -1 | Error | `NaN` | Error, `NaN` | Error |
 | `ln(0)`, `power(0, -1)` | Error | -Infinity, infinity | -Infinity, error | -Infinity, infinity |
-| `floor(9007199254740993)` | Float, ends in 2 | The same | The same | Whole number, exact |
+| `floor(9007199254740993)` | Float, ends in 2 | The same | The same | The same |
+| `trunc(9007199254740993)` | Float, ends in 2 | Whole number, exact | Float | Whole number, exact |
 | `median` of the decimals 1.5, 2.5, 4.0 and 9.0 | 3.25, with `percentile_cont` | 3.2, a decimal | 3.25 | 3.25, a float |
 | `percentile_disc(0.07)` of 1 to 100 | 8, because of rounding | 7 | - | 7 |
 | `percentile_cont(0.9)` of 1, 2, 4 and 10 | 8.200000000000001 | The same | - | 8.2 |

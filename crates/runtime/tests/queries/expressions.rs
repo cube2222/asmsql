@@ -459,12 +459,8 @@ impl Expressions<'_> {
         let ((digits, scale), is_decimal) = (value.digits(), matches!(value.ty, Type::Decimal { .. }));
         let whole = if is_decimal { Type::Decimal { digits, scale: 0 } } else { value.ty };
         match self.random.below(4) {
-            // It returns floats for whole numbers, and we return them as they are.
-            0 | 1 => {
-                let pattern = self.pattern(&["floor({})", "ceil({})", "ceiling({})"]);
-                let sql = Sql::of(pattern, &[&value], whole);
-                if is_decimal { sql } else { Sql { ours: sql.ours, ..value } }
-            }
+            0 | 1 if is_decimal => Sql::of(self.pattern(&["floor({})", "ceil({})", "ceiling({})", "trunc({})"]), &[&value], whole),
+            0 | 1 => Sql::of("trunc({})", &[&value], whole),
             2 if !is_decimal => Sql { ours: format!("round({})", value.ours), ..value },
             2 => Sql::of("round({})", &[&value], whole),
             _ => {
@@ -513,9 +509,16 @@ impl Expressions<'_> {
         }
         let boolean = |sql: &Sql| sql.ty == Type::Boolean;
         match self.random.below(14) {
+            10 if self.chance(30) => {
+                let number = self.number(depth - 1);
+                if number.is_constant || number.huge || !matches!(number.ty, Type::Int32 | Type::Int64) {
+                    return self.float(depth - 1);
+                }
+                Sql::of(self.pattern(&["floor({})", "ceil({})"]), &[&number], Type::Float64)
+            }
             10 => {
                 let value = self.float(depth - 1);
-                Sql::of(self.pattern(&["abs({})", "floor({})", "ceil({})", "round({})"]), &[&value], value.ty)
+                Sql::of(self.pattern(&["abs({})", "floor({})", "ceil({})", "trunc({})", "round({})"]), &[&value], value.ty)
             }
             12 | 13 => {
                 let [left, right] = [self.float(depth - 1), self.float(depth - 1)];

@@ -90,8 +90,17 @@ impl Expr {
             ExprKind::Hash(values) => function("hash", values),
             ExprKind::OfFloat { function, value } => match function {
                 FloatFunction::Round(digits) => format!("round({}, {digits})", of(value)),
-                FloatFunction::SquareRoot => format!("sqrt({})", of(value)),
-                function => format!("{}({})", name_of(function), of(value)),
+                function => {
+                    let name = match function {
+                        FloatFunction::SquareRoot => "sqrt".into(),
+                        FloatFunction::Exponential => "exp".into(),
+                        FloatFunction::Logarithm => "ln".into(),
+                        FloatFunction::Logarithm10 => "log10".into(),
+                        FloatFunction::Truncate => "trunc".into(),
+                        function => name_of(function),
+                    };
+                    format!("{name}({})", of(value))
+                }
             },
             ExprKind::Convert(value) => format!("{}::{}", value.within(column), self.ty.name()),
             ExprKind::Compare { op, left, right } => format!("{} {} {}", left.within(column), sign(*op), right.within(column)),

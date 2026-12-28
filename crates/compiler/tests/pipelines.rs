@@ -406,7 +406,7 @@ impl Expressions<'_> {
             }
             7 if depth > 0 => {
                 let functions = [
-                    FloatFunction::Abs, FloatFunction::Floor, FloatFunction::Ceil, FloatFunction::Round(0), FloatFunction::Round(2), FloatFunction::Round(-1), FloatFunction::Round(30), FloatFunction::SquareRoot,
+                    FloatFunction::Abs, FloatFunction::Floor, FloatFunction::Ceil, FloatFunction::Truncate, FloatFunction::Round(0), FloatFunction::Round(2), FloatFunction::Round(-1), FloatFunction::Round(30), FloatFunction::SquareRoot,
                     FloatFunction::Exponential, FloatFunction::Logarithm, FloatFunction::Logarithm10,
                 ];
                 Expr::of_float(self.random.pick(&functions), self.float_of(ty, depth - 1))

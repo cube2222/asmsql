@@ -80,6 +80,8 @@ CASES = [
     ("numbers: round of floats", "SELECT round(CAST(2.5 AS DOUBLE PRECISION)), round(CAST(-2.5 AS DOUBLE PRECISION))"),
     ("numbers: round(2.345, 2), round(1234.5, -2)", "SELECT round(2.345, 2), round(1234.5, -2)"),
     ("numbers: floor of a decimal", "SELECT floor(2.5), ceil(2.5)"),
+    ("numbers: floor of a whole number", "SELECT floor(9007199254740993), ceil(-7)"),
+    ("numbers: trunc", "SELECT trunc(9007199254740993), trunc(-7), trunc(-7.89), trunc(7.89, 1), trunc(1299, -2)"),
     ("numbers: abs of the smallest", "SELECT abs(x) FROM (SELECT CAST(-2147483648 AS INTEGER) AS x) t"),
     ("numbers: aggregates of no rows", f"SELECT sum(x), min(x), avg(x), count(x) FROM {INTS} WHERE x > 5"),
     ("numbers: stddev of one value", "SELECT stddev(x), stddev_pop(x) FROM (VALUES (5)) t(x)"),

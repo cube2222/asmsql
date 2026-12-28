@@ -316,12 +316,13 @@ pub fn rounded(value: Expr, places: i32) -> Result<Expr> {
     }
 }
 
-/// `floor`, or `ceil` if it's `up`. Whole numbers stay as they are.
+/// `floor`, or `ceil` if it's `up`. Whole numbers become floats, as in PostgreSQL, DuckDB and DataFusion.
 pub fn whole(value: Expr, up: bool) -> Result<Expr> {
     if value.ty.is_float() {
         return Ok(of_float(if up { FloatFunction::Ceil } else { FloatFunction::Floor }, value));
     }
     match digits(value.ty) {
+        _ if matches!(value.ty, Type::Int32 | Type::Int64) => Ok(converted_float(value, Type::Float64)),
         Some((_, 0)) => Ok(value),
         // The largest power of 10 that fits in 64 bits.
         Some((digits, scale @ ..=18)) => {
@@ -330,6 +331,26 @@ pub fn whole(value: Expr, up: bool) -> Result<Expr> {
             Ok(if up { negative(floor(negative(value)?))? } else { floor(value) })
         }
         _ => unsupported(format!("rounding {}", value.ty)),
+    }
+}
+
+/// `trunc`, which leaves out all but this many digits after the point.
+pub fn truncated(value: Expr, places: i32) -> Result<Expr> {
+    let ty = value.ty;
+    if ty.is_float() && places == 0 {
+        return Ok(of_float(FloatFunction::Truncate, value));
+    }
+    let Some((total, scale)) = digits(ty) else { return unsupported(format!("`trunc` of {ty}{}", if ty.is_float() { " to some digits" } else { "" })) };
+    let kept = places.max(0) as u8;
+    match scale as i32 - places {
+        ..=0 => Ok(value),
+        removed if removed > total as i32 => Ok(Expr::case(value.clone().is_present(), Expr::constant(0, ty), Expr::null(ty))),
+        removed if removed <= 18 => {
+            let ty = if let Type::Decimal { digits, .. } = ty { Type::Decimal { digits, scale: kept } } else { ty };
+            let units = with_constant(Arithmetic::Divide, value, 10i64.pow(removed as u32), ty);
+            Ok(if places < 0 { with_constant(Arithmetic::Multiply, units, 10i64.pow(places.unsigned_abs()), ty) } else { units })
+        }
+        _ => unsupported(format!("rounding {ty} to {places} digits")),
     }
 }
 

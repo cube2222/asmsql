@@ -6,7 +6,8 @@ What Kuba agrees to moves to [clarifications.md](../clarifications.md), and this
 
 ## Chosen
 
-Nothing yet.
+- **An error in a condition of a `CASE` can disappear if its results are the same.** For example, in `CASE WHEN x + 1 > 5 THEN 'a' ELSE 'a' END`, nobody needs `x + 1`. That follows from the decision that errors may disappear because of an optimization. The other way would be to always calculate the condition.
+- **`concat(s || (n + 1), '!')` fails if `n + 1` is too large, also where `s` is null.** Before, it didn't fail there. DuckDB fails, too.
 
 ## Waiting for Kuba
 

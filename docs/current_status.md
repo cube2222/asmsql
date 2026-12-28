@@ -16,22 +16,22 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 The machine has 8 cores and 32 GB since 2026-12-28.
 
-**Running now:** the three pieces of step 2, and the first small fixes of step 3 (1, 2, 3 and 7).
+**Running now:** the two pieces of step 2, and all small fixes of step 3: one agent has 1, 2, 3 and 7, and another one has 4, 5, 6 and 8.
 
 **Next, in this order:**
 
 1. **The whole suite** is done: all 650 tests passed at `20a70d99`, on 2026-12-28. Since then, only documents and comments have changed.
-2. **Finish three pieces,** each with its workdoc:
+2. **Finish two pieces,** each with its workdoc:
    - [Subqueries over long lists](workdocs/subqueries-over-long-lists.md) take far too much memory. Not started.
    - [`LEFT JOIN`s with a condition about one side](workdocs/left-join-about-one-side.md) are slow. The code is written.
-   - [`CASE` with many `WHEN`s](workdocs/case-with-many-whens.md) takes long to plan. Nearly finished.
 3. **[Small fixes](workdocs/small-fixes.md):** eight that are clear, such as a panic with a broken Parquet file, and endless recursions that aren't noticed. And some that somebody has to check first.
 4. **A long run of all random tests** with new seeds, about 45 minutes. First find out why `random_different_values` needs up to 3 GB for a table with 1,000 rows.
 5. **Rename `Text` to `Bytes`,** the 16 bytes for a string, a list or JSON. And add tests for three older fixes that have none: `498fd9c4` (constants in registers), `426fc2cc` (casting text to decimals) and `903423c6` (conditions with text functions over several tables).
-6. **A full benchmark.** On the new machine, DuckDB and DataFusion have to be measured again first, which takes over an hour. Three questions are left for it:
+6. **A full benchmark.** On the new machine, DuckDB and DataFusion have to be measured again first, which takes over an hour. Four questions are left for it:
    - How fast is `array_agg(DISTINCT x)`? The queries are in `local/experiments/lists/distinct.sql`.
    - Does counting the reader's memory cost speed? Compare with `45a22871`, mainly for texts, many columns, very short queries, zstd and lists.
    - Did joins or `CASE` get slower because of step 2?
+   - Should every `CASE` between texts that are put together become a single text? In [eight queries](research/20261228-generating-code.md#other-functions), that took 4 to 72% less time. Today it's only done if something in the text can fail. It's one condition in `Expr::choice` in `plan/choice.rs`.
 7. **SQLStorm** with 1,000 random queries, 30 to 40 minutes. In the last run, only we had a result for 37 of them, and we don't know why for 35. The script prints DuckDB's reasons as totals now.
 8. **[Two experiments with stored results](workdocs/stored-results.md):** passing them on without storing them, and possibly kernels that work directly on rows. `UNION ALL` over joins, `INTERSECT` and `EXCEPT` are the test cases, because we're slower than DuckDB there.
 9. **[Calculated patterns for `LIKE`, and `~` and `!~`](workdocs/calculated-patterns.md).**
@@ -63,7 +63,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
 - On the M4: run `scripts/duckdb.sh` once, then the full benchmark, and measure the [limits for joins and groups](research/20261228-joins-and-subqueries.md#limits-to-measure-on-the-m4) that come from Graviton5 or are guesses. Also the best size of the parts when sorting.
 - PostgreSQL as a source, and possibly an architecture for plugins. Whether we want one is open, and depends on how large the binary gets. (Kuba)
 
-**Parked commits,** which nobody may abandon: `open-left-join` and `open-case` (bookmarks, for step 2), `6e4ed402` (reading stored results in batches, for step 8), `54e91c44` (moving conditions into queries that are used several times), and `58fa53db` ([larger tables for groups](research/20261228-grouping-and-sorting.md#larger-tables-if-all-groups-fit), which made our benchmark slower).
+**Parked commits,** which nobody may abandon: `open-left-join` (a bookmark, for step 2), `6e4ed402` (reading stored results in batches, for step 8), `54e91c44` (moving conditions into queries that are used several times), and `58fa53db` ([larger tables for groups](research/20261228-grouping-and-sorting.md#larger-tables-if-all-groups-fit), which made our benchmark slower).
 
 ## Layout
 

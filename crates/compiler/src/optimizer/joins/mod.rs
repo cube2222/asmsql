@@ -607,6 +607,23 @@ mod tests {
         }
     }
 
+    /// Both `a` and `e` can look up `c`. If `e` is stored for that, and `a` does it instead because it's read again for `b`, then `e` has the wrong key for the
+    /// full join, where nothing can be compared later.
+    #[test]
+    fn tables_that_were_stored_for_a_join_of_another_one() {
+        let from = "a LEFT JOIN b ON a.y = b.y LEFT JOIN c ON a.x = c.y ANTI JOIN d ON a.x = d.x AND a.z < d.z JOIN e ON a.x = e.y FULL JOIN f ON a.x = f.y";
+        let joins = joins(from, &[("a", 1), ("b", 1000), ("c", 40), ("d", 300), ("e", 5), ("f", 100)]);
+        let mut state = 1u64;
+        let mut below = |n: usize| {
+            state = state.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+            (state >> 33) as usize % n
+        };
+        for _ in 0..200 {
+            let last = (below(3) == 0).then(|| below(6));
+            all_stages(&joins, last, &mut below, from);
+        }
+    }
+
     /// The condition of the semi join isn't about any table on its left, so all of these get the same constant as a key. But that must not be the
     /// only key for tables that have a real one in common with others, or the query goes through all pairs of their rows.
     #[test]

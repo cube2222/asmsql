@@ -114,6 +114,12 @@ impl Progress<'_> {
         };
         (0..joins.links.len()).filter(|link| !self.done.contains(link)).filter(is_own).collect()
     }
+
+    /// Whether a table was stored for a link, but another one with the same keys has done that since then. Nothing on its own side can look it up like that,
+    /// so it has to be stored again.
+    fn is_left_over(&self, table: usize) -> bool {
+        self.can_be_read_again(table) && !self.is_compared_later(table) && !self.is_root(table) && self.stored(table).is_some_and(|stage| !self.shared(table).is_subset(&stage.keys))
+    }
 }
 
 impl Joins {
@@ -202,7 +208,7 @@ impl Joins {
     /// several ways to do that.
     fn candidates(&self, progress: &Progress, last: Option<usize>) -> (Vec<Candidate>, Vec<Candidate>) {
         // Stored tables have to be read again if they have marks, or if only they can do some link.
-        let again = progress.waiting.iter().copied().filter(|table| progress.is_marked(*table) || !progress.own_links(self, *table).is_empty());
+        let again = progress.waiting.iter().copied().filter(|table| progress.is_marked(*table) || !progress.own_links(self, *table).is_empty() || progress.is_left_over(*table));
         let left: Vec<usize> = progress.left.iter().copied().chain(again).collect::<BTreeSet<_>>().into_iter().collect();
         let (mut ready, mut with_less) = (vec![], vec![]);
         // Rows that only one side of a full join has don't have these keys, so nothing can be compared later.

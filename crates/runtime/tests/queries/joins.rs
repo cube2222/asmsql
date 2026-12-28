@@ -1348,6 +1348,8 @@ fn special_joins() {
         "SELECT s.l, z FROM c FULL JOIN (SELECT * FROM a WHERE l - i > 8) AS s ON c.i = s.i",
         "SELECT a.l, b.k, z FROM a JOIN b ON a.i = b.i AND a.l - b.i > 5 FULL JOIN c ON c.i = a.i",
         "SELECT a.l, b.k, c.z, d.z FROM a LEFT JOIN b ON a.i = b.i JOIN c ON coalesce(b.i, 3) = c.i FULL JOIN c AS d ON a.i = d.i",
+        // A table that was stored for one of the joins has to be stored again for the last one.
+        "SELECT a.l, b.k, c.z, g.k FROM a LEFT JOIN b ON a.l = b.k LEFT JOIN c ON a.i = c.i ANTI JOIN empty ON a.i = empty.i AND a.l < e JOIN c AS d ON a.i = d.i FULL JOIN b AS g ON a.i = g.i",
         // Several joins with the same key. What some of them are sorted by is null in rows that others still have to find.
         "SELECT a.l FROM a ANTI JOIN b ON a.i = b.i AND a.l < b.k ANTI JOIN c ON a.i = c.i",
         "SELECT a.l, z FROM a ANTI JOIN b ON a.i = b.i AND a.l < b.k LEFT JOIN c ON a.i = c.i",

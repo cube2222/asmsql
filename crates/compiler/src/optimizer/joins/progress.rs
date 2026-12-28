@@ -79,16 +79,23 @@ impl<'a> Progress<'a> {
         self.joins.without_constants(&self.joins.keys_of(table) & &of_others)
     }
 
+    /// Whether keys that are left out can be compared at the end. That's not possible on the right side of a link, and on both sides of a full join.
+    pub(super) fn is_compared_later(&self, table: usize) -> bool {
+        self.joins.tables[table].side.is_none() && !self.joins.links.iter().any(|link| link.kind == LinkKind::Full)
+    }
+
+    /// Whether a table has the keys of the link that it's on the right side of, so that it's the last one there.
+    pub(super) fn is_root(&self, table: usize) -> bool {
+        self.joins.tables[table].side.is_some_and(|link| self.joins.links[link].right == table)
+    }
+
     /// If a stage of this table can look up a stored one, this returns the link for that. Within a side, it's an inner join, which has
     /// none.
     pub fn lookup(&self, table: usize, other: usize) -> Option<Option<usize>> {
         let Joins { tables, links, .. } = self.joins;
         let keys = &self.stored(other).filter(|_| self.waiting.contains(&other) && !self.marked.contains(&other))?.keys;
         if tables[table].side == tables[other].side {
-            // On the right side of a link and on both sides of a full join, nothing is compared later.
-            let is_compared_later = tables[other].side.is_none() && !links.iter().any(|link| link.kind == LinkKind::Full);
-            let is_root = tables[other].side.is_some_and(|link| links[link].right == other);
-            let has_all = is_compared_later || !is_root && self.shared(other).is_subset(keys);
+            let has_all = self.is_compared_later(other) || !self.is_root(other) && self.shared(other).is_subset(keys);
             return (keys.is_subset(&self.joins.keys_of(table)) && has_all && !self.is_needed_for_link(other, table)).then_some(None);
         }
         let link = self.joins.link_between(table, other)?;

@@ -34,7 +34,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
    - Should every `CASE` between texts that are put together become a single text? In [eight queries](research/20261228-generating-code.md#other-functions), that took 4 to 72% less time. Today it's only done if something in the text can fail. It's one condition in `Expr::choice` in `plan/choice.rs`.
 7. **SQLStorm** with 1,000 random queries, 30 to 40 minutes. In the last run, only we had a result for 37 of them, and we don't know why for 35. The script prints DuckDB's reasons as totals now.
 8. **[Two experiments with stored results](workdocs/stored-results.md):** passing them on without storing them, and possibly kernels that work directly on rows. `UNION ALL` over joins, `INTERSECT` and `EXCEPT` are the test cases, because we're slower than DuckDB there.
-9. **[Calculated patterns for `LIKE`, and `~` and `!~`](workdocs/calculated-patterns.md).**
+9. **[Calculated patterns for `LIKE`, and `~` and `!~`](workdocs/calculated-patterns.md).** Designed on 2026-12-28, in four steps.
 
 **After that, breadth comes first.** (Kuba, 2026-12-28) Of 33 common features that Claude tried, 32 don't work yet. Each step gets a design first.
 

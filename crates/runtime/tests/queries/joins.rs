@@ -2042,7 +2042,7 @@ fn conditions_about_one_side_that_fail() {
     for bad in [None, Some(0), Some(ROWS - 1)] {
         for (name, engine) in joining_with(&with_a_bad_row(bad)) {
             for (condition, value) in [
-                ("x * 3 - 5 > 30", "k * 3 - 5 > 30"), ("s::BIGINT >= 10 AND row % 3 > 0", "k >= 10 AND row % 3 > 0"),
+                ("x * x - 5 > 30", "k * k - 5 > 30"), ("s::BIGINT >= 10 AND row % 3 > 0", "k >= 10 AND row % 3 > 0"),
                 // We can't tell for which rows the first part fails.
                 ("x * (a.few + 3) > 30 AND s::BIGINT > 50", "k * (a.few + 3) > 30 AND k > 50"),
             ] {

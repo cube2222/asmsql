@@ -51,7 +51,7 @@ What PostgreSQL, DuckDB, DataFusion and we do where SQL leaves room, or where en
 
 - **`/` and `avg` return floats,** because `1 / 3` has no exact decimal form. So there's infinity, too. The sum below an average stays exact until the end.
 - **`1.5` is a decimal,** so `BETWEEN 0.05 AND 0.07` includes the right rows. That's also cheap: our decimals are 32 or 64-bit integers, the constant is converted once, and sums can be split between threads.
-- **In a comparison, constants move to the other side.** So `x + 1 < 5` becomes `x < 4`, and can't overflow.
+- **In a comparison, constants move to the other side.** So `x + 1 < 5` becomes `x < 4`, and `x * 8 < 10` becomes `x <= 1`. Neither can overflow. That's only for whole numbers.
 
 ## Floats
 
@@ -140,7 +140,7 @@ We follow RE2, as DuckDB does, with two exceptions: letters are about Unicode, a
 
 | | PostgreSQL | DuckDB | DataFusion | Ours |
 |---|---|---|---|---|
-| A calculation fails in a row that another condition rules out | Sometimes an error | Sometimes an error | Sometimes an error | Never an error |
+| A calculation fails in a row that another condition rules out | Sometimes an error | Sometimes an error | Sometimes an error | Only an error if that one could fail as well, and comes later |
 | A cast in `WHERE` fails for a row without a match in a join | Error | Error for some data | Error | Never an error |
 | A calculation in `SELECT` fails in a row that `ORDER BY` with `LIMIT` removes | Error | Error | Sometimes an error | Works |
 | The same in a side of a `UNION ALL` | Error | Error | Error | Works |

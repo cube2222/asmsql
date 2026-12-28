@@ -1638,6 +1638,8 @@ fn only_rows_that_pass_can_fail() {
         "SELECT max(i) + 1 FROM t",
         "SELECT max(x) FROM (SELECT i + 1 AS x FROM t)",
         "SELECT count(*) FROM (SELECT k, i * i AS x FROM t WHERE k > 1) WHERE x > 0",
+        // If several conditions could fail, they run in the order that they're written in. The text could be too long.
+        "SELECT count(*) FROM t WHERE i * i > 0 AND repeat(k || '', k) <> '22'",
     ] {
         let error = run(sql).unwrap_err();
         assert!(matches!(error, Compiler(OutOfRange)), "{sql}: {error}");
@@ -1664,6 +1666,13 @@ fn only_rows_that_pass_can_fail() {
         // Also if the first key is calculated from the second one.
         ("SELECT count(*) FROM t GROUP BY (i * i) IS NULL, i HAVING max(k) = 2", "1"),
         ("SELECT count(*) FROM t WHERE i + 1 < 10", "2"),
+        ("SELECT count(*) FROM t WHERE i * 8 < 10", "1"),
+        ("SELECT count(*) FROM t WHERE 10 < i * -8 + 20", "1"),
+        ("SELECT count(*) FROM t WHERE i * 8 IS DISTINCT FROM 10", "3"),
+        // Neither can these conditions, so they rule out the row before that.
+        ("SELECT count(*) FROM t WHERE i * i > 0 AND split_part(k || ',b', ',', 1) <> '2'", "2"),
+        ("SELECT count(*) FROM t WHERE i * i > 0 AND substring(k || 'b', k, 2) <> 'b'", "2"),
+        ("SELECT count(*) FROM t WHERE repeat(k || '', k) <> '22' AND i * i > 0", "2"),
         // The sum is exact.
         ("SELECT sum(i + 1) FROM t", "2147483656"),
         ("SELECT sum(i - 7) - 1 FROM t", "2147483631"),

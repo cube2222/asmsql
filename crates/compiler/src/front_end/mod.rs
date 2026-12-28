@@ -966,7 +966,13 @@ mod tests {
             // It's the same for all values, or the constant isn't moved.
             ("a * 2 = 11", (Lt, i32::MIN as i64)),
             ("a * 2 <> 11", (Ge, i32::MIN as i64)),
-            ("a * 2 < 11", (Lt, 11)),
+            // If there's no such whole number, it's rounded down.
+            ("a * 2 < 11", (Le, 5)),
+            ("a * 2 >= 11", (Gt, 5)),
+            ("a * 2 > -11", (Gt, -6)),
+            ("a * -2 <= 11", (Gt, -6)),
+            ("a * -2 > 11", (Le, -6)),
+            ("7 - a * 2 < 0", (Gt, 3)),
             ("a * 0 = 0", (Eq, 0)),
             ("a - 1 < 2147483647", (Le, i32::MAX as i64)),
             ("a < 1.5", (Le, 1)),

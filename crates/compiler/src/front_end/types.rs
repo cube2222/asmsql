@@ -862,13 +862,17 @@ fn is_negative(number: &Expr) -> Expr {
 /// The value, unless there's none because the condition is true. As for a cast, a constant without a result is an error right away. Where the value is null
 /// anyway, there's no error.
 fn unless(mut condition: Expr, error: &str, value: Expr) -> Result<Expr> {
+    let is_known = |condition: &Expr| condition.find(|part| matches!(part.kind, ExprKind::Column(_) | ExprKind::Unknown)).is_empty();
+    let result = |condition: &Expr| constant(&condition.simplified(&|_| unreachable!("there are no columns")));
+    // Such as for `split_part(x, ',', 1)`, whatever `x` is.
+    if is_known(&condition) && result(&condition) == Some(0) {
+        return Ok(value);
+    }
     if !value.strict_columns().is_subset(&condition.strict_columns()) {
         condition = condition.and(value.clone().is_present());
     }
-    let is_known = condition.find(|part| matches!(part.kind, ExprKind::Column(_) | ExprKind::Unknown)).is_empty();
-    if is_known {
-        let has_none = constant(&condition.simplified(&|_| unreachable!("there are no columns"))) == Some(1);
-        return if has_none { Err(Error::NoResult(error.into())) } else { Ok(value) };
+    if is_known(&condition) {
+        return if result(&condition) == Some(1) { Err(Error::NoResult(error.into())) } else { Ok(value) };
     }
     let error = Expr::text(&no_result(error)).rest();
     let error = Expr::case(condition, error, long(0));
@@ -1154,16 +1158,7 @@ fn to_scale(op: Comparison, number: i128, from: u8, to: u8) -> (Comparison, i128
     if from <= to {
         return (op, number.saturating_mul(10i128.pow((to - from) as u32)).clamp(-HUGE, HUGE));
     }
-    let factor = 10i128.pow((from - to) as u32);
-    let below = number.div_euclid(factor);
-    match op {
-        _ if number.rem_euclid(factor) == 0 => (op, below),
-        // It's between this number and the next one.
-        Comparison::Lt | Comparison::Le => (Comparison::Le, below),
-        Comparison::Gt | Comparison::Ge => (Comparison::Gt, below),
-        Comparison::Eq => NEVER,
-        Comparison::Ne => ALWAYS,
-    }
+    divided(op, number, 10i128.pow((from - to) as u32))
 }
 
 /// Further away than any number, also after moving some constants.
@@ -1186,8 +1181,14 @@ fn without_constants(op: Comparison, value: Expr, number: i128) -> (Comparison, 
         (Arithmetic::Subtract, _, Some(constant)) => Some((op, left, number + constant as i128)),
         (Arithmetic::Subtract, Some(constant), _) => Some((op.swapped(), right, constant as i128 - number)),
         (Arithmetic::Multiply, Some(0), _) | (Arithmetic::Multiply, _, Some(0)) => None,
-        (Arithmetic::Multiply, _, Some(constant)) => divided(op, number, constant as i128).map(|(op, number)| (op, left, number)),
-        (Arithmetic::Multiply, Some(constant), _) => divided(op, number, constant as i128).map(|(op, number)| (op, right, number)),
+        (Arithmetic::Multiply, _, Some(constant)) => {
+            let (op, number) = divided(op, number, constant as i128);
+            Some((op, left, number))
+        }
+        (Arithmetic::Multiply, Some(constant), _) => {
+            let (op, number) = divided(op, number, constant as i128);
+            Some((op, right, number))
+        }
         _ => None,
     };
     match moved {
@@ -1196,15 +1197,18 @@ fn without_constants(op: Comparison, value: Expr, number: i128) -> (Comparison, 
     }
 }
 
-/// `x op number / factor`, from `x * factor op number`. `None` if that can't be said with an integer.
-fn divided(op: Comparison, number: i128, factor: i128) -> Option<(Comparison, i128)> {
-    if number % factor == 0 {
-        return Some((if factor < 0 { op.swapped() } else { op }, number / factor));
-    }
+/// `x op number / factor`, from `x * factor op number`.
+fn divided(op: Comparison, number: i128, factor: i128) -> (Comparison, i128) {
+    // With a positive factor.
+    let (op, number, factor) = if factor < 0 { (op.swapped(), -number, -factor) } else { (op, number, factor) };
+    let below = number.div_euclid(factor);
     match op {
-        Comparison::Eq => Some(NEVER),
-        Comparison::Ne => Some(ALWAYS),
-        _ => None,
+        _ if number.rem_euclid(factor) == 0 => (op, below),
+        // It's between this number and the next one.
+        Comparison::Lt | Comparison::Le => (Comparison::Le, below),
+        Comparison::Gt | Comparison::Ge => (Comparison::Gt, below),
+        Comparison::Eq => NEVER,
+        Comparison::Ne => ALWAYS,
     }
 }
 

@@ -2,204 +2,354 @@
 
 Bugs that we came across in other engines and libraries while testing ours.
 
-- **What belongs here:** wrong results, crashes, and errors where a valid query should work. Each one with the shortest query that shows it, and the version.
+- **What belongs here:** wrong results, crashes, and errors where a valid query should work.
 - **What doesn't:** where engines simply made another choice. That's in the [note on semantics](sql-semantics.md).
-- **None of them are reported yet,** and we haven't searched whether others did.
+- **Versions:** DuckDB 2.0.1 and DataFusion 56.0.0, unless an entry says something else. All examples were run again on 2026-12-28, and all of them still go wrong. What PostgreSQL returns is from version 18.7.
+- **We haven't reported any of them.** The issues below are from others, with their state on 2026-12-28.
 
-All were found with DuckDB 2.0.1 and DataFusion 56.0.0, on 2026-12-24 or the day that's noted.
+**A new entry** gets a line in the overview, and a section with these parts:
 
-## DuckDB
+- **The example:** as short as possible, and complete, so that it can be pasted into a new shell. Comments say what it returns, and what would be right.
+- **Right:** why that's the right result, if it isn't obvious, and what others return.
+- **When:** what it takes, what avoids it, and what probably causes it.
+- **Found:** the date, how, and the version if it's another one than above.
+- **Issue:** a link, whether it's open, and which version has the fix. Search by the error message, the function and the symptom, also in closed issues. If there's nothing, write "none found", with the date.
+
+## Overview
+
+| Bug | Engine | What happens | Issue |
+|---|---|---|---|
+| [`date_trunc` of a date in a comparison](#comparing-a-date-with-date_trunc-leaves-out-rows) | DuckDB | Rows are missing | [Fixed](https://github.com/duckdb/duckdb/issues/28527), after 2.0.1 |
+| [`extract` from nanoseconds in a condition](#comparing-the-year-of-a-timestamp-with-nanoseconds-is-always-true) | DuckDB | Too many rows, or none | [Fixed](https://github.com/duckdb/duckdb/pull/29079), after 2.0.1 |
+| [Subquery in the condition of an outer join](#a-subquery-in-the-condition-of-an-outer-join-breaks-the-next-join) | DuckDB | Wrong values, or an internal error | [Fixed](https://github.com/duckdb/duckdb/issues/27717), after 2.0.1 |
+| [`NaN` in Parquet files from PyArrow](#nan-in-parquet-files-from-pyarrow) | Both | Wrong rows, wrong `max` | Open: [DuckDB](https://github.com/duckdb/duckdb/issues/25521), [DataFusion](https://github.com/apache/datafusion/issues/15812) |
+| [`LIMIT` with the same grouping twice](#limit-is-ignored-if-there-are-more-groups-than-rows) | DuckDB | Too many rows | None found |
+| [`INTERSECT ALL` and `EXCEPT ALL`](#intersect-all-and-except-all-ignore-how-often-a-row-occurs) | DataFusion | Too many or too few rows | Open: [1](https://github.com/apache/datafusion/issues/12955), [2](https://github.com/apache/datafusion/issues/12956) |
+| [Sums of floats in sliding frames](#sums-of-floats-in-sliding-frames-lose-rows) | DataFusion | Wrong sums | [Related](https://github.com/apache/datafusion/issues/26222), open |
+| [`ROLLUP (1)`](#a-position-in-rollup-isnt-understood) | DataFusion | Wrong value, or an error | None found |
+| [`date_trunc` of nanoseconds](#date_trunc-can-return-a-later-time) | DuckDB | A time that's too late | [Open](https://github.com/duckdb/duckdb/issues/29569) |
+| [`round` of a large float](#round-changes-a-number-thats-already-rounded) | Both | Last digit wrong | [Related](https://github.com/duckdb/duckdb/issues/29811), open |
+| [`round` with negative digits](#round-with-a-negative-number-of-digits-is-wrong-for-large-floats) | Both | Last digit wrong | None found |
+| [Very long conditions](#very-long-conditions-end-the-process) | DataFusion | The process ends | [Open](https://github.com/apache/datafusion/issues/22936) |
+| [Aggregate that isn't used](#an-aggregate-that-isnt-used-can-cause-an-internal-error) | DuckDB | Internal error | None found |
+| [`\B` in regular expressions](#b-in-regular-expressions-causes-an-internal-error) | DuckDB | Internal error | [In RE2](https://github.com/google/re2/issues/677), open |
+| [`= ANY(list)`](#-anylist-needs-memory-for-the-square-of-the-length) | DuckDB | Runs out of memory | None found |
+| [Parquet files with wide differences](#parquet-files-with-differences-that-are-too-wide) | DuckDB | Others can't read the file | [Fixed](https://github.com/duckdb/duckdb/issues/27454), after 2.0.1 |
+| [Subquery within an aggregate](#a-subquery-within-an-aggregate-doesnt-find-the-table-around-it) | DuckDB | Error | None found |
+| [Windows close to the largest number](#windows-fail-close-to-the-largest-bigint) | DuckDB | Error | None found |
+| [Nanoseconds and a date that's far away](#comparing-nanoseconds-with-a-date-thats-far-away-fails) | Both | Error | None found for DuckDB, [related](https://github.com/apache/datafusion/issues/27995) for DataFusion |
+| [Errors that no row needs](#errors-that-no-row-needs) | Both | Error, but probably no bug | None found |
+
+## Wrong results
 
 ### Comparing a date with `date_trunc` leaves out rows
 
-```sql
-SELECT count(*) FROM (SELECT DATE '1994-02-03' + i::INTEGER AS d FROM range(3) t(i))
-WHERE DATE '1994-02-03' >= date_trunc('hour', d);  -- 0, but the first of the three should count
-```
-
-- **When:** the first argument is `hour` or shorter, and `d` is a date. With `day` and longer ones, it's right.
-- **Why:** `EXPLAIN` shows that the condition became `d < DATE '1994-02-03'`, and with `PRAGMA disable_optimizer`, the result is right. Our guess is that it's rewritten to `d < DATE '1994-02-03' + 1 hour`, and that the hour is then lost, because the comparison is about dates.
-- **Found by** a random query in our tests.
-
-### `date_trunc` can return a later time
+DuckDB:
 
 ```sql
-SELECT date_trunc('second', TIMESTAMP_NS '1969-12-31 23:59:59.999999999');  -- 1970-01-01 00:00:00
+SELECT count(*) FROM (VALUES (DATE '1994-02-03')) t(d) WHERE date_trunc('hour', d) <= DATE '1994-02-03';
+-- 0, but should be 1
 ```
 
-The start of a second can't come after it. Timestamps with nanoseconds are rounded to the closest microsecond first. DataFusion returns `1969-12-31 23:59:59`.
-
-### `\B` in regular expressions causes an internal error
-
-```sql
-SELECT regexp_replace('aéb', '\B', '-');
--- INTERNAL Error: ... Regular expression result is not valid UTF-8 - \C matched part of
-```
-
-`\B` is any place that isn't the start or end of a word. RE2 also finds one between the two bytes of `é`, and DuckDB then notices that the result isn't valid text. DataFusion returns `a-é-b`.
-
-### `NaN` in Parquet files from PyArrow
-
-A file from PyArrow with the values 1, 2, 3 and `NaN`. The footer says that the largest value is 3, and [doesn't mention](research/20261228-file-formats.md#floats-in-the-footer) the `NaN`:
-
-| | DuckDB | DataFusion | Without using the footer |
-|---|---|---|---|
-| `count(*)` with `x > 100` | 0 | 0 | 1, as `NaN` is larger than all other values in both |
-| `count(*)` with `x < 100` | **4** | 3 | 3 |
-| `max(x)` | 3 | 3 | `NaN` |
-
-Parquet's specification says that readers shouldn't rely on these bounds when they look for `NaN`. We do the same as the others for filters, [on purpose](sql-semantics.md#floats), but not for `max`.
-
-### Comparing nanoseconds with a date that's far away fails
-
-```sql
-SELECT count(*) FROM (SELECT TIMESTAMP_NS '2024-01-01 00:00:00' AS t) WHERE t < TIMESTAMP '3000-01-01 00:00:00';
--- Conversion Error: Could not convert Timestamp to higher precision
-```
-
-The answer is clear without converting anything. DataFusion fails as well.
-
-### Errors that no row needs
-
-```sql
-WITH i(k, y) AS (VALUES (1, 10), (99, 0)), o(k) AS (VALUES (1), (2))
-SELECT k, (SELECT sum(100 // y) FROM i WHERE i.k = o.k) AS s FROM o;  -- Division by zero
-```
-
-No row of `o` has 99, so nothing has to be divided by 0. With `WHERE k < 50` at the end, which changes nothing, it works. DataFusion fails with both (with `/`, as it has no `//`). It's debatable whether that's a bug, but at least the condition shouldn't matter. (Found on 2026-12-25)
-
-### Parquet files with differences that are too wide
-
-For 32-bit columns, `DELTA_BINARY_PACKED` should store differences with at most 32 bits, and let them wrap around. DuckDB writes up to 33. Readers that follow the specification strictly can't read such files. ([More](research/20261228-file-formats.md#delta-packed-integers), found on 2026-12-23)
-
-### An aggregate that isn't used can cause an internal error
-
-```sql
--- a(k, x) with (1, 10), (2, 20), and b(k, x) with (1, 5), (1, 7)
-SELECT (SELECT max(x) FROM (SELECT max(x) AS x, count(*) AS n FROM b WHERE b.k = a.k) AS s) FROM a;
--- INTERNAL Error: Attempted to access index 0 within vector of size 0
-```
-
-It needs the unused `count(*)`, and depends on the data. PostgreSQL 18.7 returns 7 and null. Found by a random query in our tests, on 2026-12-25.
-
-### `round` changes a number that's already rounded
-
-```sql
-SELECT round(98731019816893.97::DOUBLE, 2);  -- 98731019816893.95
-```
-
-The number has two digits after the point already, so it should stay as it is, and it does in Python. DataFusion 56.0.0 has the same mistake. Found while comparing our `round`, on 2026-12-25.
-
-### `IN` in the condition of an outer join can cause an internal error
-
-```sql
-CREATE TABLE t AS SELECT i AS x FROM range(3) r(i);
-SELECT count(*) FROM t a LEFT JOIN t b ON a.x IN (SELECT x FROM t) JOIN t c ON a.x > c.x;
--- INTERNAL Error: Attempted to access index 2 within vector of size 2
-```
-
-- **When:** another join with an inequality comes after it. With `a.x = c.x`, or with that join first, it works. With more columns, the message is about vectors of different types.
-- **It also happens** with `NOT IN`, `FULL JOIN` and `PRAGMA disable_optimizer`. After that, the whole database has to be opened again.
-- **Found by** our random joins on 2026-12-28. Now they only have such a condition in the last join.
-
-### A subquery within an aggregate doesn't find the table around it
-
-```sql
-SELECT (SELECT max(a.x + (SELECT max(c.k) FROM c WHERE c.k = b.k)) FROM b) FROM a;
--- Binder Error: Referenced table "b" not found!
-```
-
-Apart from its subquery, the argument of `max` is only about `a`. So our guess is that DuckDB takes it for an aggregate of the outer query, where `b` doesn't exist. PostgreSQL 18.7 runs it. Found by the agent that built our subqueries, on 2026-12-25.
-
-### Windows fail close to the largest `BIGINT`
-
-```sql
-SELECT x, count(*) OVER (ORDER BY x RANGE BETWEEN 1 FOLLOWING AND 5 FOLLOWING)
-FROM (VALUES (9223372036854775807), (9223372036854775806)) AS t(x);
--- Out of Range Error: Overflow in addition of INT64 (9223372036854775807 + 1)!
-```
-
-Nothing can be further than the largest number, so its frame is just empty. PostgreSQL returns 0 and 1. (2026-12-26)
-
-### `= ANY(list)` needs memory for the square of the length
-
-```sql
-SELECT count(*) FROM (SELECT i, 5 = ANY(a) AS f FROM (SELECT i, range(i, i + 8000) AS a FROM range(7) AS r(i))) WHERE f;
-```
-
-- **This takes 3.6 GB,** for 7 lists with 0.4 MB of numbers in total. With 4,000 values in each it's 1 GB, and with 16,000, it fails with a limit of 6 GB. The result is right if there's enough memory.
-- **`list_contains(a, 5)`** returns the same, and takes no more memory than an empty query.
-- **When:** it seems to need lists that are different from each other. With the same list in every row, the memory only grew evenly.
-- **Found by** the agent that built lists, on 2026-12-27, in version 2.0.1.
-
-### `LIMIT` is ignored if there are more groups than rows
-
-```sql
-CREATE TABLE t AS SELECT i AS x FROM range(5) r(i);
-SELECT x FROM t GROUP BY x, ROLLUP (x) LIMIT 7;  -- 10 rows
-```
-
-It probably thinks that groups can't be more than the 5 rows of the table, so that the limit makes no difference. With `SET disabled_optimizers = 'statistics_propagation'`, there are 7. (Found by the random tests on 2026-12-28, in version 2.0.1)
+- **When:** the first argument is `hour` or shorter, and `d` is a date. With `day` and longer ones, it's right. The condition is rewritten to one about `d` alone, and the hour in it is lost, because it's cast to a date.
+- **Found:** 2026-12-24, by a random query in our tests.
+- **Issue:** [#28527](https://github.com/duckdb/duckdb/issues/28527), closed. The [fix](https://github.com/duckdb/duckdb/pull/29078) is from 2026-11-19 and marked for 2.0, but 2.0.1 doesn't have it yet.
 
 ### Comparing the year of a timestamp with nanoseconds is always true
 
-```sql
-CREATE TABLE t (n TIMESTAMP_NS);
-INSERT INTO t VALUES ('1994-09-23'), ('2019-05-16'), ('2043-12-04');
-SELECT count(*) FROM t WHERE extract(year FROM n) > 2100;  -- 3, but should be 0
-```
-
-`date_part('year', n)` does the same, but `year(n)` is right, and so is `extract(year FROM n)` in a result. So it's probably about the statistics: as microseconds, these numbers would be about 25,000 years later. (Found by the random tests on 2026-12-28, in version 2.0.1)
-
-### `round` with a negative number of digits is wrong for large floats
+DuckDB:
 
 ```sql
-SELECT round(1964181474154481488::DOUBLE, -3);  -- 1.964181474154482e+18, but should be 1.964181474154481e+18
+CREATE TABLE t AS SELECT * FROM (VALUES (TIMESTAMP_NS '2019-05-16'), (TIMESTAMP_NS '2020-05-16')) v(n);
+SELECT count(*) FROM t WHERE extract(year FROM n) > 2100;  -- 2, but should be 0
+SELECT count(*) FROM t WHERE extract(year FROM n) = 2020;  -- 0, but should be 1
 ```
 
-It divides by 1,000 first, and the closest float to that ends in .5. The same with `HUGEINT` is right. We look at what was cut off as well. (Found by the random tests on 2026-12-28, in version 2.0.1)
+- **When:** the values come from a table, and there are at least two different ones. `date_part('year', n)` does the same. `year(n)` is right, and so is `extract` in a result. The smallest and largest value of the column are read as microseconds, so they seem to be tens of thousands of years later.
+- **Found:** 2026-12-28, by the random tests.
+- **Issue:** none of its own, but [#29079](https://github.com/duckdb/duckdb/pull/29079) describes and fixes it. It was merged on 2026-11-19 and is marked for 2.0, but 2.0.1 doesn't have it yet.
 
-## DataFusion
+### A subquery in the condition of an outer join breaks the next join
 
-### Sums of floats in sliding frames lose rows
+DuckDB:
 
 ```sql
-SELECT i, sum(x) OVER (ORDER BY i ROWS 1 PRECEDING) AS s
-FROM (VALUES (1, 1e16::DOUBLE), (2, 1::DOUBLE), (3, 1::DOUBLE), (4, 1::DOUBLE)) AS t(i, x);
--- the last two are 0, but 1 + 1 is 2
+CREATE TABLE t AS SELECT i::INTEGER AS x FROM range(5) r(i);
+SELECT b.x, c.x FROM t a RIGHT JOIN t b ON a.x = (SELECT 3) JOIN t c ON b.x < c.x;
+-- 10 rows, but c.x is 3 in all of them. Should be (0, 1), (0, 2), (0, 3), (0, 4), (1, 2) and so on
+
+SELECT count(*) FROM t a LEFT JOIN t b ON a.x IN (SELECT x FROM t) JOIN t c ON a.x > c.x;
+-- INTERNAL Error: Vector::Reference used on vector of different type. Should be 50
 ```
 
-It seems to subtract the values that leave the frame, and 1e16 + 1 has no room for the 1. After that, all later rows are wrong. DuckDB returns 2. (2026-12-26)
+- **When:** another join with an inequality comes after it. With `a.x = c.x`, it works. It also happens with `NOT IN`, `FULL JOIN` and `PRAGMA disable_optimizer`. The result of the subquery is one more column that the next join doesn't expect, so it reads the wrong ones. If the types are the same, the message is about an index instead.
+- **After the error,** the database has to be opened again.
+- **Found:** 2026-12-28, by our random joins. They only have such a condition in the last join now.
+- **Issue:** [#27717](https://github.com/duckdb/duckdb/issues/27717), closed. The fixes are from [2026-11-09](https://github.com/duckdb/duckdb/pull/28260) and [2026-11-19](https://github.com/duckdb/duckdb/pull/29067) and marked for 2.0, but 2.0.1 still has the bug.
+
+### `NaN` in Parquet files from PyArrow
+
+DuckDB and DataFusion:
+
+```bash
+uv run --with pyarrow python -c "
+import pyarrow as pa, pyarrow.parquet as pq
+pq.write_table(pa.table({'x': [1.0, 2.0, 3.0, float('nan')]}), 'nan.parquet')"
+for query in "count(*) FROM 'nan.parquet' WHERE x > 100" "count(*) FROM 'nan.parquet' WHERE x < 100" "max(x) FROM 'nan.parquet'"; do
+    duckdb -c "SELECT $query"
+    datafusion-cli -c "SELECT $query"
+done
+```
+
+| | DuckDB | DataFusion | Right |
+|---|---|---|---|
+| `count(*)` with `x > 100` | **0** | **0** | 1, as `NaN` is larger than all other values in both |
+| `count(*)` with `x < 100` | **4** | 3 | 3 |
+| `max(x)` | **3** | **3** | `NaN` |
+
+- **Right:** what both return once the rows are in a table. Parquet's specification says that readers must expect `NaN` if the file doesn't say how many there are.
+- **When:** the footer says that the largest value is 3, and [doesn't mention](research/20261228-file-formats.md#floats-in-the-footer) the `NaN`. PyArrow 27.0.0 writes that.
+- **In DuckDB, it's a known choice:** with `SET parquet_can_have_nan = true`, it's right. That's off by default.
+- **Ours** does the same for filters, [on purpose](sql-semantics.md#floats), but not for `max`.
+- **Found:** 2026-12-24.
+- **Issue:** [#25521](https://github.com/duckdb/duckdb/issues/25521) for DuckDB and [#15812](https://github.com/apache/datafusion/issues/15812) for DataFusion, both open.
+
+### `LIMIT` is ignored if there are more groups than rows
+
+DuckDB:
+
+```sql
+SELECT x FROM range(3) t(x) GROUP BY GROUPING SETS ((x), (x)) LIMIT 4;  -- 6 rows, but should be 4
+```
+
+- **When:** the same grouping is there twice, also as `GROUP BY x, ROLLUP (x)`, and the limit is higher than the number of rows in the table. It probably thinks that there can't be more groups than rows, so that the limit makes no difference. With `SET disabled_optimizers = 'statistics_propagation'`, it's right.
+- **Found:** 2026-12-28, by the random tests.
+- **Issue:** none found (2026-12-28).
 
 ### `INTERSECT ALL` and `EXCEPT ALL` ignore how often a row occurs
+
+DataFusion:
 
 ```sql
 SELECT * FROM (VALUES (1), (1)) INTERSECT ALL SELECT * FROM (VALUES (1));  -- 1 twice, but should be once
 SELECT * FROM (VALUES (1), (1)) EXCEPT ALL SELECT * FROM (VALUES (1));     -- nothing, but should be 1 once
 ```
 
-In standard SQL, a row that's in the first query twice and in the second one once is once in both results. DuckDB returns that. (Found on 2026-12-25)
+- **Right:** in standard SQL, a row that's in the first query twice and in the second one once is once in both results. PostgreSQL and DuckDB return that.
+- **Found:** 2026-12-25.
+- **Issue:** [#12955](https://github.com/apache/datafusion/issues/12955) and [#12956](https://github.com/apache/datafusion/issues/12956), both open since 2024. There's an open [pull request](https://github.com/apache/datafusion/pull/28432).
 
-### `ROLLUP` over a constant in the result returns it for the total as well
+### Sums of floats in sliding frames lose rows
+
+DataFusion:
 
 ```sql
-SELECT 'x' AS a, count(*) AS n FROM (VALUES (1), (2)) AS t(k) GROUP BY ROLLUP (1)
+SELECT i, sum(x) OVER (ORDER BY i ROWS 1 PRECEDING) AS s
+FROM (VALUES (1, 1e16::DOUBLE), (2, 1::DOUBLE), (3, 1::DOUBLE), (4, 1::DOUBLE)) AS t(i, x);
+-- the last two are 0, but should be 2
 ```
 
-Both rows have `x`. In the one for the total, it should be null, as in PostgreSQL 18.7 and DuckDB. Tried on 2026-12-25 with DataFusion 56.0.0.
+- **Right:** 1 + 1 is 2, also in PostgreSQL and DuckDB.
+- **When:** a large value was in the frame before. Values that leave the frame are subtracted, and 1e16 + 1 has no room for the 1. After that, all later rows are wrong.
+- **Found:** 2026-12-26.
+- **Issue:** none found for this (2026-12-28). [#26222](https://github.com/apache/datafusion/issues/26222) is related, and open: it has the same cause, but is about infinity, after which all sums are `NaN`.
+
+### A position in `ROLLUP` isn't understood
+
+DataFusion:
+
+```sql
+SELECT 'x' AS a, count(*) AS n FROM (VALUES (1), (2)) AS t(k) GROUP BY ROLLUP (1);
+-- x in both rows, but should be null in the one for the total
+SELECT k, count(*) AS n FROM (VALUES (1), (2)) AS t(k) GROUP BY ROLLUP (1);
+-- Error: Column in SELECT must be in GROUP BY. Should be 1, 2 and null
+```
+
+- **Right:** the 1 means the first column of the result, as in `GROUP BY 1`. PostgreSQL and DuckDB do that.
+- **When:** also with `CUBE` and `GROUPING SETS`. `EXPLAIN` shows that it groups by the number 1. `GROUP BY 1` works, and so does `ROLLUP (a)`.
+- **Found:** 2026-12-25.
+- **Issue:** none found (2026-12-28).
+
+### `date_trunc` can return a later time
+
+DuckDB:
+
+```sql
+SELECT date_trunc('second', TIMESTAMP_NS '1969-12-31 23:59:59.999999999');
+-- 1970-01-01 00:00:00, but should be 1969-12-31 23:59:59
+```
+
+- **Right:** the start of a second can't come after it. DataFusion returns that.
+- **When:** less than half a microsecond is missing to the next second. The timestamp is rounded to microseconds first.
+- **Found:** 2026-12-24.
+- **Issue:** [#29569](https://github.com/duckdb/duckdb/issues/29569), open, with an open [pull request](https://github.com/duckdb/duckdb/pull/30928).
+
+### `round` changes a number that's already rounded
+
+DuckDB and DataFusion:
+
+```sql
+SELECT round(98731019816893.97::DOUBLE, 2);  -- 98731019816893.95, but should be 98731019816893.97
+```
+
+- **Right:** the number has two digits after the point already, so it should stay as it is. It does in Python.
+- **When:** the number times 100 is larger than 2^53, so a float has no room for all of its digits.
+- **Found:** 2026-12-25, while comparing our `round`.
+- **Issue:** none found for this (2026-12-28). [#29811](https://github.com/duckdb/duckdb/issues/29811) in DuckDB is related, and open: the same calculation is wrong for numbers that are exactly in the middle. Its [pull request](https://github.com/duckdb/duckdb/pull/29843) only covers products below 2^53, so it probably won't fix this one.
+
+### `round` with a negative number of digits is wrong for large floats
+
+DuckDB and DataFusion:
+
+```sql
+SELECT round(1964181474154481488::DOUBLE, -3);  -- 1.964181474154482e+18, but should be 1.964181474154481e+18
+```
+
+- **Right:** Python returns that, and so does DuckDB for `HUGEINT`.
+- **When:** it divides by 1,000 first, and the closest float to that ends in .5. Ours looks at what was cut off as well.
+- **Found:** 2026-12-28, by the random tests.
+- **Issue:** none found (2026-12-28).
+
+## Crashes and errors
 
 ### Very long conditions end the process
 
-```sql
-SELECT count(*) FROM (VALUES (1), (2)) AS t(x) WHERE x = 0 OR x = 2 OR x = 4 ...;  -- and so on, up to 19998
+DataFusion:
+
+```bash
+datafusion-cli -c "SELECT count(*) FROM (VALUES (1), (2)) AS t(x) WHERE $(seq -s ' OR ' -f 'x = %.0f' 1 10000)"
+# fatal runtime error: stack overflow. Should be 2
 ```
 
-- **What happens:** `fatal runtime error: stack overflow`. 3,000 conditions work, and 10,000 don't. It's the same for `x + x + x ...`. (2026-12-28)
-- **Others:** PostgreSQL and DuckDB run this one, and have an error for a sum that's too long.
+- **Right:** PostgreSQL and DuckDB run this one.
+- **When:** 7,000 conditions work, and 10,000 don't. `x + x + x ...` with 10,000 also ends the process. PostgreSQL and DuckDB have an error for that.
+- **Found:** 2026-12-28.
+- **Issue:** [#22936](https://github.com/apache/datafusion/issues/22936) for conditions and [#22229](https://github.com/apache/datafusion/issues/22229) for calculations, both open. [#16788](https://github.com/apache/datafusion/issues/16788) collects all of them.
 
-### The same as in DuckDB
+### An aggregate that isn't used can cause an internal error
 
-- **`NaN` in files from PyArrow,** **nanoseconds compared with the year 3000,** and **errors that no row needs,** all as above.
+DuckDB:
+
+```sql
+SELECT (SELECT max(x) FROM (SELECT max(x) AS x, count(*) AS n FROM (VALUES (1, 5)) b(k, x) WHERE b.k = a.k))
+FROM (VALUES (1), (2)) a(k);
+-- INTERNAL Error: Attempted to access index 0 within vector of size 0. Should be 5 and null
+```
+
+- **Right:** PostgreSQL returns that, and DuckDB with `PRAGMA disable_optimizer`.
+- **When:** it needs the `count(*)` that nobody reads, and the second `max`. Without one of them, it works.
+- **Found:** 2026-12-25, by a random query in our tests.
+- **Issue:** none found (2026-12-28). Others with the same message have other causes.
+
+### `\B` in regular expressions causes an internal error
+
+DuckDB:
+
+```sql
+SELECT regexp_replace('aéb', '\B', '-');
+-- INTERNAL Error: ... Regular expression result is not valid UTF-8 - \C matched part of a character. Should be a-éb
+```
+
+- **Right:** DataFusion returns that. `\B` is any place that isn't the start or end of a word.
+- **When:** RE2 only counts ASCII letters as parts of words, so it finds such a place between the two bytes of `é`. DuckDB then notices that the result isn't valid text.
+- **Found:** 2026-12-24.
+- **Issue:** none found for DuckDB (2026-12-28). The cause is [#677](https://github.com/google/re2/issues/677) in RE2, which is open.
+
+### `= ANY(list)` needs memory for the square of the length
+
+DuckDB:
+
+```sql
+SET memory_limit = '2GB';
+SELECT count(*) FROM (SELECT range(i, i + 8000) AS a FROM range(7) r(i)) WHERE 5 = ANY(a);
+-- Out of Memory Error. Should be 6
+```
+
+- **Right:** it returns 6 if there's enough memory. `list_contains(a, 5)` returns the same, and takes no more memory than an empty query.
+- **How much:** 3.7 GB for these 7 lists, which only have 0.4 MB of numbers. With 4,000 values in each, it's 1 GB.
+- **When:** `EXPLAIN` shows a join with the values of all lists, where each value has its whole list next to it. That's 8,000 times 8,000 numbers for each list that's different from the others.
+- **Found:** 2026-12-27, while building lists.
+- **Issue:** none found (2026-12-28).
+
+### Parquet files with differences that are too wide
+
+DuckDB:
+
+```bash
+duckdb -c "COPY (SELECT unnest([2147483647, -2147483648, 2147483647]::INTEGER[]) AS x)
+           TO 'wide.parquet' (PARQUET_VERSION v2, DICTIONARY_SIZE_LIMIT 1)"
+uv run --with pyarrow python -c "import pyarrow.parquet as pq; print(pq.read_table('wide.parquet')['x'])"
+# OSError: Unexpected end of stream: InitBlock EOF
+datafusion-cli -c "SELECT * FROM 'wide.parquet'"
+# Parquet error: 'min_delta' too large
+```
+
+- **Right:** for 32-bit columns, `DELTA_BINARY_PACKED` should store differences with at most 32 bits, and let them wrap around. DuckDB writes up to 33. ([More](research/20261228-file-formats.md#delta-packed-integers))
+- **When:** two neighbors are more than 2^31 apart, in version 2 of the format, which isn't the default. DuckDB and Polars can read the file.
+- **Found:** 2026-12-23.
+- **Issue:** [#27454](https://github.com/duckdb/duckdb/issues/27454), closed. The [fix](https://github.com/duckdb/duckdb/pull/30106) is from 2026-12-10, after 2.0.1.
+
+### A subquery within an aggregate doesn't find the table around it
+
+DuckDB:
+
+```sql
+SELECT (SELECT max(a.x + (SELECT b.k)) FROM (VALUES (1)) b(k)) FROM (VALUES (10)) a(x);
+-- Binder Error: Referenced table "b" not found! Should be 11
+```
+
+- **Right:** PostgreSQL returns that. DataFusion doesn't support such queries.
+- **When:** apart from its subquery, the argument of `max` is only about `a`. So DuckDB probably takes it for an aggregate of the outer query, where `b` doesn't exist. With `a.x + b.k * 0 + ...`, it works.
+- **Found:** 2026-12-25, while building our subqueries.
+- **Issue:** none found (2026-12-28).
+
+### Windows fail close to the largest `BIGINT`
+
+DuckDB:
+
+```sql
+SELECT count(*) OVER (ORDER BY x RANGE BETWEEN 1 FOLLOWING AND 5 FOLLOWING) FROM (VALUES (9223372036854775807)) t(x);
+-- Out of Range Error: Overflow in addition of INT64 (9223372036854775807 + 1)! Should be 0
+```
+
+- **Right:** no number can be larger, so the frame is just empty. PostgreSQL and DataFusion return 0.
+- **When:** also for the smallest number with `PRECEDING`, and for smaller types, such as -128 as a `TINYINT`.
+- **Found:** 2026-12-26.
+- **Issue:** none found (2026-12-28).
+
+### Comparing nanoseconds with a date that's far away fails
+
+```sql
+-- DuckDB
+SELECT TIMESTAMP_NS '2024-01-01' < TIMESTAMP '3000-01-01';
+-- Conversion Error: Could not convert Timestamp to higher precision. Should be true
+
+-- DataFusion, where TIMESTAMP has nanoseconds
+SELECT TIMESTAMP '2024-01-01' < DATE '3000-01-01';
+-- Cannot cast Date32 value 376200 to Timestamp(ns): converted value exceeds the representable i64 range. Should be true
+```
+
+- **Right:** the answer is clear without converting anything.
+- **When:** the other side is before 1677 or after 2262, which is all that 64 bits of nanoseconds have room for.
+- **Found:** 2026-12-24.
+- **Issue:** none found for DuckDB (2026-12-28). [#27995](https://github.com/apache/datafusion/issues/27995) in DataFusion is related, and open: there, the column has microseconds, but what it's compared with is still converted to nanoseconds.
+
+## Probably no bugs
+
+### Errors that no row needs
+
+DuckDB, and DataFusion with `/` instead of `//`:
+
+```sql
+WITH i(k, y) AS (VALUES (1, 10), (99, 0)), o(k) AS (VALUES (1), (2))
+SELECT k, (SELECT sum(100 // y) FROM i WHERE i.k = o.k) AS s FROM o;
+-- Division by zero. PostgreSQL returns 10 and null
+```
+
+- **Why it could be one:** no row of `o` has 99, so nothing has to be divided by 0. With `WHERE k < 50` at the end, which changes nothing, it works in DuckDB, but not in DataFusion.
+- **Why it probably isn't:** SQL doesn't say in which order things are calculated, and engines differ in [similar cases](sql-semantics.md#errors).
+- **Found:** 2026-12-25.
+- **Issue:** none found (2026-12-28).
 
 ## Libraries that write Parquet files
 

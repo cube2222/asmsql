@@ -165,7 +165,8 @@ impl Map {
         /// The lowest bit, on both macOS and Linux.
         const RESIDENT: i32 = 1;
         let page = page_size();
-        range.clone().step_by(DISTANCE).chain([range.end - 1]).all(|at| {
+        // The last byte as well, unless there's none.
+        range.clone().step_by(DISTANCE).chain(range.clone().next_back()).all(|at| {
             let mut state = 0;
             let result = unsafe { libc::mincore(self.start.add(at / page * page), 1, &mut state) };
             result == 0 && state as i32 & RESIDENT != 0
@@ -288,6 +289,11 @@ mod tests {
         let end = bytes.len() as u64;
         assert!(file.cached(end - 100..end, 1).is_none());
         assert_eq!(*file.cached(end - 100..end, 0).unwrap(), bytes[bytes.len() - 100..]);
+
+        // Without any bytes, there's nothing to wait for.
+        for at in [0, 10, end] {
+            assert!(file.cached(at..at, 0).unwrap().is_empty());
+        }
         std::fs::remove_file(path).unwrap();
     }
 }

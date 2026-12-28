@@ -224,6 +224,12 @@ pub const PLACES: &[(&str, Expected, fn() -> Place)] = &[
         Place { files: vec![file(vec![(8, vec![place, more])]), secret], before: vec![], queries: strings(&["SELECT a FROM t"]), is_mapped: true }
     }),
     ("chunk after the file", Error, || of(vec![Chunk { range: Some((1 << 40, 100)), ..chunk(INT64, vec![]) }], 10)),
+    ("chunk without any bytes", Error, || {
+        let nothing = |range| Chunk { range: Some(range), ..chunk(INT64, vec![]) };
+        let there = chunk(INT64, vec![data_page(10, PLAIN, numbers(0..10))]);
+        // Mapped files look at their bytes before anything reads them.
+        Place { files: vec![file(vec![(10, vec![nothing((4, 0)), nothing((0, 0)), there])])], queries: strings(&["SELECT a FROM t", "SELECT b FROM t", "SELECT c FROM t WHERE a = 1", "SELECT sum(b), sum(c) FROM t"]), is_mapped: true, ..Default::default() }
+    }),
     ("chunk with a negative size", Error, || of(vec![Chunk { range: Some((4, -4)), ..chunk(INT64, vec![]) }], 10)),
     // Reads that can only crash.
     ("too many zstd sequences", Error, || {

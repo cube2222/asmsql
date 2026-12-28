@@ -85,7 +85,7 @@ fn check(name: &str, files: &[Vec<u8>], before: &[String], queries: &[String], i
         }
         let files: Vec<Arc<Vec<u8>>> = files.into_iter().map(Arc::new).collect();
         unsafe { libc::alarm(TIME_LIMIT) };
-        // Panics are fine here, and only go into the report.
+        // They only go into the report.
         set_hook(Box::new(|info| *PANIC.lock().unwrap() = info.to_string()));
         guard::protect(side, pattern);
         let run = if is_mapped { run_mapped(&paths, queries) } else { run(&files, before, queries, filtering) };
@@ -261,6 +261,11 @@ impl Report {
     /// Whether any query failed, which is fine if the file is broken.
     pub fn fails(&self) -> bool {
         self.queries.iter().any(|query| query.contains(" -- error: ") || query.contains(" -- panic: "))
+    }
+
+    /// Whether any query ended with a panic, which would end the whole process of somebody who doesn't expect it.
+    pub fn panics(&self) -> bool {
+        self.queries.iter().any(|query| query.contains(" -- panic: "))
     }
 }
 

@@ -98,6 +98,7 @@ fn places() {
         }
         let problem = |report: &Report| match (expected, report.problem()) {
             (_, Some(problem)) => Some(problem),
+            (_, None) if report.panics() => Some("it should be an error, and not a panic".into()),
             (Expected::Works, None) if report.fails() => Some("it's a valid file".into()),
             (Expected::Error, None) if !report.only_fails() => Some("it should be an error".into()),
             (_, None) => None,

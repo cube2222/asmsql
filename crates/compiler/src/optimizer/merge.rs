@@ -15,6 +15,10 @@ impl Planner<'_> {
             return false;
         }
         let Some(plan) = self.program.queries[number].plan.over(&other.plan, &other.all_columns()) else { return false };
+        // Conditions of this one are repeated within text of the other one.
+        if plan.exprs().iter().any(|expr| expr.is_too_large()) {
+            return false;
+        }
         let can_fail = other.can_fail_without_reason;
         self.set_plan(number, plan);
         let query = &mut self.program.queries[number];

@@ -717,7 +717,8 @@ impl Expressions<'_> {
     /// Compares two moments. If only one of them has nanoseconds, DuckDB fails if the other one is too far away.
     fn compared_moments(op: &str, left: &Sql, right: &Sql) -> Sql {
         let pattern = format!("({{}} {op} {{}})");
-        let sql = Sql { huge: false, ..Sql::of(&pattern, &[left, right], Type::Boolean) };
+        let sql = Sql::of(&pattern, &[left, right], Type::Boolean);
+        let sql = Sql { huge: false, columns: sql.columns.clone().filter(|_| !op.contains("DISTINCT")), ..sql };
         if left.ty == right.ty || ![left.ty, right.ty].contains(&Type::TimestampNs) {
             return sql;
         }
@@ -860,8 +861,12 @@ impl Expressions<'_> {
     }
 
     fn any_condition(&mut self, depth: usize) -> Sql {
-        let boolean = |pattern: &str, parts: &[&Sql]| Sql { huge: false, ..Sql::of(pattern, parts, Type::Boolean) };
-        let op = *self.random.pick(&["=", "<>", "<", "<=", ">", ">="]);
+        let op = *self.random.pick(&["=", "<>", "<", "<=", ">", ">=", "IS DISTINCT FROM", "IS NOT DISTINCT FROM"]);
+        let boolean = |pattern: &str, parts: &[&Sql]| {
+            let sql = Sql::of(pattern, parts, Type::Boolean);
+            // Some are never null.
+            Sql { huge: false, columns: sql.columns.clone().filter(|_| !pattern.contains("DISTINCT")), ..sql }
+        };
         match self.random.below(if depth == 0 { 10 } else { 16 }) {
             _ if !self.has_others() => boolean("({} > '2')", &[&self.text(0)]),
             _ if self.chance(8) => {

@@ -115,7 +115,7 @@ fn condition(columns: &[TestColumn], random: &mut Random) -> String {
         let most = *random.pick(&[3, 11, 1000, 1000]);
         text.chars().take(most).collect::<String>()
     };
-    let op = *random.pick(&["=", "<>", "<", "<=", ">", ">="]);
+    let op = *random.pick(&["=", "<>", "<", "<=", ">", ">=", "IS DISTINCT FROM", "IS NOT DISTINCT FROM"]);
     let not = *random.pick(&["", "", "NOT "]);
     match random.below(13) {
         0 | 1 => format!("{name} {op} {}", quoted(&sample(random))),

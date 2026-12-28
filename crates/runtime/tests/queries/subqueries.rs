@@ -156,7 +156,10 @@ impl Generator<'_> {
                 let (a, b) = (self.value(kind, scopes, depth), self.simple(kind, scopes));
                 is_nullable(&a, &b, self.random)
             }
-            _ => format!("{} {} {}", self.value(kind, scopes, depth), self.pick(&["=", "<>", "<", "<=", ">", ">="]), self.value(kind, scopes, depth)),
+            _ => {
+                let op = self.pick(&["=", "<>", "<", "<=", ">", ">=", "IS DISTINCT FROM", "IS NOT DISTINCT FROM"]);
+                format!("{} {op} {}", self.value(kind, scopes, depth), self.value(kind, scopes, depth))
+            }
         }
     }
 
@@ -635,10 +638,10 @@ pub fn compare_rewritten(name: &str, queries: &[(&str, &str)]) {
         let ways = all_ways(seed, &tables);
         compare(&ways, seed, &queries, results(&setup, &others), &mut outcome);
     }
-    let Outcome { unsupported, only_fails_in_duckdb, has_several_rows, wrong, .. } = outcome;
+    let Outcome { unsupported, only_fails_in_duckdb, has_several_rows, needs_too_much, wrong, .. } = outcome;
     assert!(wrong.0.is_empty(), "these are wrong: {wrong:#?}");
     assert!(unsupported.0.is_empty(), "{unsupported:#?}");
-    assert_eq!([only_fails_in_duckdb, has_several_rows], [0; 2]);
+    assert_eq!([only_fails_in_duckdb, has_several_rows, needs_too_much], [0; 3]);
 }
 
 /// Everything that DuckDB can do with subqueries, apart from arrays, which we don't have yet, and window functions and `WITH RECURSIVE`, which have

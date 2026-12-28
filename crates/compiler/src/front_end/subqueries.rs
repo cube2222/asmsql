@@ -14,7 +14,7 @@
 
 use super::{
     AliasScope, Body, Clauses, Columns, NoColumns, Output,
-    expression::{Scope, expression, not, predicate},
+    expression::{Scope, expression, not, passes, predicate},
     level::Level,
     outside::{is_name, known, name_outside, names, seen_from_outside},
     recursion::{self, Round},
@@ -320,7 +320,7 @@ impl Joining<'_, '_> {
         let around = Around { level: Some(&own), ..around };
         let (mut on, mut filters): (Vec<Expr>, Vec<Expr>) = (vec![], vec![]);
         for condition in clauses.conditions() {
-            if look.uses(condition) { &mut on } else { &mut filters }.push(predicate(condition, &mut tables.scope(around))?);
+            if look.uses(condition) { &mut on } else { &mut filters }.push(passes(condition, &mut tables.scope(around))?);
         }
         let columns = match asked {
             Asked::Exists => vec![],
@@ -346,7 +346,7 @@ impl Joining<'_, '_> {
                 // Without a match, it's null, whatever it's calculated from.
                 if value.is_null_without(&|column| own.contains(&column)) { value } else {
                     let ty = value.ty;
-                    types::case(level.presence(&tree), value, Expr::null(ty))
+                    Expr::case_if_needed(level.presence(&tree), value, Expr::null(ty))
                 }
             }
         })
@@ -433,7 +433,7 @@ fn only_row(asked: Asked, columns: Vec<Expr>, exists: Option<Expr>) -> Result<Ex
         }
     };
     Ok(match exists {
-        Some(exists) => types::case(exists, value, otherwise),
+        Some(exists) => Expr::case_if_needed(exists, value, otherwise),
         None => value,
     })
 }
@@ -987,7 +987,7 @@ impl<'a> Context<'a> {
         let (level, outer) = values.rows();
         let mut scope = NoColumns(Around { context: self, named, outer: Some(&outer), level: Some(&level), filters: &[] });
         for condition in conditions {
-            level.filter(predicate(condition, &mut scope)?);
+            level.filter(passes(condition, &mut scope)?);
         }
         Ok(self.add(Query::of_all(level.plan(self), &values.types)))
     }

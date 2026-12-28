@@ -157,6 +157,17 @@ impl<'a> Scope<'a> for NoColumns<'a> {
 }
 
 pub fn expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
+    let value = any_expression(expr, scope)?;
+    // Only these get copies of their conditions.
+    let can_grow = matches!(value.kind, ExprKind::Case { .. } | ExprKind::And(..) | ExprKind::Or(..));
+    if can_grow { checked_size(value) } else { Ok(value) }
+}
+
+fn checked_size(value: Expr) -> Result<Expr> {
+    if value.is_too_large() { Err(Error::TooLarge) } else { Ok(value) }
+}
+
+fn any_expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
     if let Some(column) = json::column(expr, scope)? {
         return Ok(column);
     }
@@ -204,7 +215,7 @@ pub fn expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
                     Some(operand) => comparison(operand, Comparison::Eq, &case.condition, scope)?,
                     None => predicate(&case.condition, scope)?,
                 };
-                result = types::case(condition, value, result);
+                result = checked_size(Expr::case_if_needed(condition, value, result))?;
             }
             Ok(result)
         }
@@ -247,6 +258,8 @@ pub fn expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
         ast::Expr::IsNotTrue(value) => Ok(not(certain(predicate(value, scope)?))),
         ast::Expr::IsFalse(value) => Ok(certain(not(predicate(value, scope)?))),
         ast::Expr::IsNotFalse(value) => Ok(not(certain(not(predicate(value, scope)?)))),
+        ast::Expr::IsNotDistinctFrom(left, right) => distinct(left, Comparison::Eq, right, scope),
+        ast::Expr::IsDistinctFrom(left, right) => distinct(left, Comparison::Ne, right, scope),
         ast::Expr::Cast { kind: CastKind::Cast | CastKind::DoubleColon, expr: value, data_type, format: None } => {
             let ty = sql_type(data_type)?;
             match string(value) {
@@ -277,7 +290,7 @@ fn binary(expr: &ast::Expr, left: &ast::Expr, op: &BinaryOperator, right: &ast::
         BinaryOperator::BitwiseXor => return types::power(expression(left, scope)?, expression(right, scope)?),
         BinaryOperator::Divide => return types::quotient(expression(left, scope)?, expression(right, scope)?),
         BinaryOperator::And => return Ok(types::and(predicate(left, scope)?, predicate(right, scope)?)),
-        BinaryOperator::Or => return Ok(types::or(predicate(left, scope)?, predicate(right, scope)?)),
+        BinaryOperator::Or => return Ok(predicate(left, scope)?.or_if_needed(predicate(right, scope)?)),
         BinaryOperator::StringConcat => {
             let sides = [expression(left, scope)?, expression(right, scope)?];
             let is_list = sides.iter().any(|side| lists::values_of(side.ty).is_some());
@@ -428,7 +441,7 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
         }
         ("nullif", [value, other]) => {
             let (condition, value) = (comparison(value, Comparison::Eq, other, scope)?, expression(value, scope)?);
-            Ok(types::case(condition, Expr::null(value.ty), value))
+            Ok(Expr::case_if_needed(condition, Expr::null(value.ty), value))
         }
         ("regexp_matches" | "regexp_like", [text, others @ ..]) if let Some([pattern, options]) = strings(others) => {
             let is_plain = |char: char| !r"\.+*?()|[]{}^$".contains(char);
@@ -572,7 +585,8 @@ fn from_units(expr: &ast::Expr, count: &ast::Expr, unit: i64, ty: Type, scope: &
 
 /// A condition that's false instead of null.
 fn certain(condition: Expr) -> Expr {
-    condition.clone().and(condition.is_null().negated())
+    let [no, yes] = [0, 1].map(|value| Expr::constant(value, Type::Boolean));
+    Expr::case(condition, yes, no)
 }
 
 /// An expression that is true or false.
@@ -582,6 +596,11 @@ pub fn predicate(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
         return Ok(Expr::null(Type::Boolean));
     }
     if predicate.ty == Type::Boolean { Ok(predicate) } else { unsupported(format!("`{expr}` as a condition")) }
+}
+
+/// The same for a row that's only kept if it's true, so whether it's false or null makes no difference.
+pub fn passes(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
+    predicate(expr, scope).map(|condition| condition.as_filter())
 }
 
 pub fn not(predicate: Expr) -> Expr {
@@ -613,7 +632,41 @@ fn side<'a>(expr: &'a ast::Expr, scope: &mut dyn Scope) -> Result<Side<'a>> {
 }
 
 fn comparison(left: &ast::Expr, op: Comparison, right: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
-    match (side(left, scope)?, side(right, scope)?) {
+    let sides = (side(left, scope)?, side(right, scope)?);
+    compared(left, op, right, sides)
+}
+
+/// `IS NOT DISTINCT FROM`, or `IS DISTINCT FROM`, if it's about `<>`. Null is the same as null there, so the result is never null.
+fn distinct(left: &ast::Expr, op: Comparison, right: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
+    let (first, second) = (side(left, scope)?, side(right, scope)?);
+    let is_null = |side: &Side, other: &Side| match (side, other) {
+        // Only what it's compared as matters, and nothing in JSON is a value as well.
+        (Side::Value(value), Side::Value(other)) if value.ty == Type::Json && !types::is_null(other) => json::compared_with(value.clone(), other.ty).map(Expr::is_null),
+        (Side::Value(value), Side::Huge(_)) => Ok(json::as_number(value.clone()).is_null()),
+        (Side::Value(value), _) => Ok(value.clone().is_null()),
+        _ => Ok(Expr::constant(0, Type::Boolean)),
+    };
+    let nulls = [is_null(&first, &second)?, is_null(&second, &first)?];
+    let compared = compared(left, op, right, (first, second))?;
+    let [is_first, is_second] = nulls;
+    let [first, second] = [&is_first, &is_second].map(types::constant);
+    Ok(match op {
+        // One of them is the constant null, so it's only about the other one.
+        _ if first == Some(1) || second == Some(1) => {
+            let other = if first == Some(1) { is_second } else { is_first };
+            if op == Comparison::Eq { other } else { not(other) }
+        }
+        Comparison::Eq if first == Some(0) || second == Some(0) => certain(compared),
+        Comparison::Eq => certain(compared.or(is_first.and(is_second))),
+        // If one side can't be null, this is always true or false.
+        _ if first == Some(0) => compared.or(is_second),
+        _ if second == Some(0) => compared.or(is_first),
+        _ => certain(compared.or(Expr::compare(Comparison::Ne, is_first, is_second))),
+    })
+}
+
+fn compared(left: &ast::Expr, op: Comparison, right: &ast::Expr, sides: (Side, Side)) -> Result<Expr> {
+    match sides {
         (Side::Value(left_value), Side::Value(right_value)) => types::compare(op, left_value, right_value).or_else(|error| if is_text_of_json(left) || is_text_of_json(right) {
             unsupported(format!("comparing `{left}` with `{right}`, because `->>` returns text. With `->`, it's converted first, and a cast works as well"))
         } else {
@@ -904,7 +957,7 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Sc
         return unsupported(expr);
     }
     let name = name.to_lowercase();
-    let filter = function.filter.as_ref().map(|filter| predicate(filter, scope)).transpose()?;
+    let filter = function.filter.as_ref().map(|filter| passes(filter, scope)).transpose()?;
     let filtered = |value: Expr| only_if(filter.as_ref(), value);
     let value = match argument {
         FunctionArgExpr::Wildcard if name == "count" && !is_distinct => {
@@ -954,7 +1007,7 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Sc
 fn only_if(filter: Option<&Expr>, value: Expr) -> Expr {
     let ty = value.ty;
     match filter {
-        Some(filter) => types::case(filter.clone(), value, Expr::null(ty)),
+        Some(filter) => Expr::case_if_needed(filter.clone(), value, Expr::null(ty)),
         None => value,
     }
 }
@@ -989,7 +1042,7 @@ fn text_of_rows(expr: &ast::Expr, function: &ast::Function, list: &ast::Function
         _ => return unsupported(format!("`{expr}`, because the separator isn't a constant")),
     };
     let value = expression(value, scope)?;
-    let filter = function.filter.as_ref().map(|filter| predicate(filter, scope)).transpose()?;
+    let filter = function.filter.as_ref().map(|filter| passes(filter, scope)).transpose()?;
     let (text, result) = if is_list { (lists::as_collected(value.clone()), ResultOf::Items(value.ty)) } else { (types::cast(value.clone(), Type::Text)?, ResultOf::Itself) };
     let text = only_if(filter.as_ref(), text);
     let value = lists::in_order(value);

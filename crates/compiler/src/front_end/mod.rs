@@ -19,7 +19,7 @@ mod walk;
 mod windows;
 
 use crate::{Error, Expr, ExprKind, FirstOfEach, FirstOfKeys, JoinTree, Origin, Plan, Query, Result, Schema, SortKey, Type, UnsupportedColumn};
-use expression::{AliasScope, GroupScope, NoColumns, Scope, expression, integer, predicate};
+use expression::{AliasScope, GroupScope, NoColumns, Scope, expression, integer, passes};
 use sqlparser::ast::{self, SelectItem, SetExpr, Visit, Visitor};
 pub use statement::Statement;
 use std::ops::ControlFlow;
@@ -305,7 +305,7 @@ impl<'a> Clauses<'a> {
                 others.push(condition);
                 continue;
             }
-            match predicate(condition, groups) {
+            match passes(condition, groups) {
                 Err(Error::UnknownColumn(_)) => others.push(condition),
                 passes => level.filter(passes?),
             }
@@ -405,7 +405,7 @@ fn conjuncts(condition: &ast::Expr) -> Vec<&ast::Expr> {
 /// Only the rows for which all of these are true.
 fn keep(level: &Level, conditions: &[&ast::Expr], scope: &mut dyn Scope) -> Result<()> {
     conditions.iter().try_for_each(|condition| {
-        level.filter(predicate(condition, scope)?);
+        level.filter(passes(condition, scope)?);
         Ok(())
     })
 }
@@ -736,6 +736,18 @@ mod tests {
         assert_eq!(comparison("a <> -3000000000"), (Comparison::Ge, i32::MIN as i64));
         assert_eq!(comparison("v >= -9223372036854775808"), (Comparison::Ge, i64::MIN));
         assert_eq!(comparison("v > 9223372036854775808"), (Comparison::Gt, i64::MAX));
+    }
+
+    /// In a filter, some conditions are the same as simpler ones, whose statistics can tell that no row passes.
+    #[test]
+    fn conditions_that_are_never_null() {
+        assert_eq!(comparison("a is not distinct from 5"), (Comparison::Eq, 5));
+        assert_eq!(comparison("(5 is not distinct from a) is true"), (Comparison::Eq, 5));
+        assert_eq!(comparison("((a < 5) is true) is true"), (Comparison::Lt, 5));
+        let filter = |sql: &str| parts(&format!("SELECT count(*) FROM ints WHERE {sql}")).filter.unwrap();
+        assert_eq!(filter("a is distinct from 5"), Expr::compare(Comparison::Ne, int(0), Expr::constant(5, Type::Int32)).or(int(0).is_null()));
+        assert_eq!(filter("a is not distinct from null"), int(0).is_null());
+        assert_eq!(filter("null is distinct from a"), int(0).is_present());
     }
 
     /// The type of an expression over the table's columns.
@@ -1290,7 +1302,6 @@ mod tests {
             "select max(epoch_ms(t)) from ints",
             "select sum(a) from ints where (a > 1) = 1",
             "select sum(a) from ints where a is true",
-            "select sum(a) from ints where a is distinct from 1",
             "select sum(price // 2) from ints",
             "select sum(large // 2) from ints",
             "select sum(a // 0.5) from ints",

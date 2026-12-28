@@ -13,7 +13,7 @@
 
 use super::{
     Body, Columns, Output, conjuncts, has_subquery,
-    expression::{NoColumns, Scope, is_aggregate, is_grouping, predicate},
+    expression::{NoColumns, Scope, is_aggregate, is_grouping, passes},
     level::Level,
     outside::{self, is_name, names},
     recursion::{self, Named, NamedRows, Recursion, RoundOf},
@@ -258,7 +258,7 @@ impl<'a> Join<'a> {
                 on = self.on_with_subqueries(condition, before, [&mut left, &mut right], inputs, around)?;
             }
             JoinConstraint::On(condition) => {
-                let resolve = |left: &Tables, right: &Tables| predicate(condition, &mut left.clone().with(right.clone()).scope(around));
+                let resolve = |left: &Tables, right: &Tables| passes(condition, &mut left.clone().with(right.clone()).scope(around));
                 on = Some(match resolve(&left, &right) {
                     // It's also possible to use the tables before that, as in DuckDB. This makes no difference for the rows, unless
                     // all of the right side stay.
@@ -358,7 +358,7 @@ impl Join<'_> {
         if self.kind.is_none() {
             let both = left.clone().with(right.clone());
             let level = Level::of_part(inputs, both.tree.clone());
-            let on = predicate(condition, &mut both.scope(Around { level: Some(&level), ..around }))?;
+            let on = passes(condition, &mut both.scope(Around { level: Some(&level), ..around }))?;
             (*inputs, left.tree) = level.into_parts();
             right.tree = JoinTree::default();
             return Ok(Some(on));
@@ -381,7 +381,7 @@ impl Join<'_> {
         let (known_conditions, others): (Vec<&ast::Expr>, Vec<&ast::Expr>) = conditions.iter().partition(is_known);
         let both = left.clone().with(right.clone());
         let level = Level::of_known(known);
-        let mut on = known_conditions.into_iter().map(|condition| predicate(condition, &mut both.scope(Around { level: Some(&level), ..around }))).collect::<Result<Vec<Expr>>>()?;
+        let mut on = known_conditions.into_iter().map(|condition| passes(condition, &mut both.scope(Around { level: Some(&level), ..around }))).collect::<Result<Vec<Expr>>>()?;
         if others.is_empty() {
             return Ok(on.into_iter().reduce(types::and));
         }
@@ -452,7 +452,7 @@ impl Join<'_> {
         let (has_left, has_right) = (inputs.presence(&left.tree), inputs.presence(&other_right.tree));
         first.can_be_missing(inputs);
         for (expr, other) in own_right.exprs_mut().zip(other_right.exprs_mut()) {
-            *expr = types::case(is_part(2), other.clone(), expr.clone());
+            *expr = Expr::case_if_needed(is_part(2), other.clone(), expr.clone());
         }
         let join = |tree: JoinTree, right: JoinTree, number: i64| JoinTree::Other { kind: JoinKind::Left, left: Box::new(tree), right: Box::new(right), on: Some(is_part(number)) };
         let tree = join(join(tree, first.tree, 1), second.tree, 2);
@@ -530,7 +530,7 @@ impl Join<'_> {
             let mut own = copies[0][number].clone();
             if let (Some(other), Some(presence)) = (copies.get(1), &presence) {
                 on.push(types::same_or_null(own.clone(), other[number].clone()));
-                own = types::case(presence.clone(), own, other[number].clone());
+                own = Expr::case_if_needed(presence.clone(), own, other[number].clone());
             }
             outer.link(types::same_or_null(column.clone(), own));
         }
@@ -1011,7 +1011,7 @@ impl Tables {
         };
         let of_query = around.filters.iter().filter(|EarlyFilter { condition, outer }| is_own(condition, outer)).map(|filter| filter.condition);
         let own = of_query.chain(filters.iter().copied().filter(|condition| is_own(condition, &[])));
-        let own = own.map(|condition| predicate(condition, &mut self.scope(around)));
+        let own = own.map(|condition| passes(condition, &mut self.scope(around)));
         Ok(own.collect::<Result<Vec<Expr>>>()?.into_iter().filter(|condition| !condition.is_fallible()).reduce(types::and))
     }
 

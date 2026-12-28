@@ -135,7 +135,7 @@ fn by_number(json: Expr, is_wide: bool, condition: &mut dyn FnMut(Expr) -> Resul
         return Ok(float);
     }
     let whole = in_form(json, Form::Whole);
-    Ok(types::case(whole.clone().is_present(), condition(whole)?, float))
+    Ok(Expr::case_if_needed(whole.clone().is_present(), condition(whole)?, float))
 }
 
 /// Whether a value in JSON is the same number as a whole one. It's either an equality of two whole numbers, or never true, so it can also
@@ -143,8 +143,8 @@ fn by_number(json: Expr, is_wide: bool, condition: &mut dyn FnMut(Expr) -> Resul
 fn is_whole(json: Expr, other: Expr) -> Result<Expr> {
     let whole = in_form(json.clone(), Form::Whole);
     let are_numbers = as_number(json).is_present().and(other.clone().is_present());
-    let is_other = types::case(are_numbers, Expr::constant(0, Type::Boolean), Expr::null(Type::Boolean));
-    Ok(types::case(whole.clone().is_present(), types::compare(Comparison::Eq, whole, other)?, is_other))
+    let is_other = Expr::case_if_needed(are_numbers, Expr::constant(0, Type::Boolean), Expr::null(Type::Boolean));
+    Ok(Expr::case_if_needed(whole.clone().is_present(), types::compare(Comparison::Eq, whole, other)?, is_other))
 }
 
 /// Compares a value in JSON with something of another type, which is the same as casting it first. So it fails for values that can't be
@@ -157,6 +157,15 @@ pub fn compare(op: Comparison, json: Expr, other: Expr) -> Result<Expr> {
         Type::Int64 if op == Comparison::Eq && is_wide(&other) => is_whole(json, other),
         ty if types::is_number(ty) || ty.is_float() => by_number(json, is_wide(&other), &mut |number| types::compare(op, number, other.clone())),
         ty => types::compare(op, types::cast(json, ty)?, other),
+    }
+}
+
+/// What a value in JSON is for [`compare`], as far as it matters for whether it's null.
+pub fn compared_with(json: Expr, other: Type) -> Result<Expr> {
+    match other {
+        Type::Text | Type::Json => Ok(json),
+        ty if types::is_number(ty) || ty.is_float() => Ok(as_number(json)),
+        ty => types::cast(json, ty),
     }
 }
 
@@ -183,13 +192,13 @@ pub fn one_of(json: Expr, list: &[ast::Expr], scope: &mut dyn Scope) -> Result<E
     let texts = (!texts.is_empty()).then(|| types::one_of_texts(json.clone(), texts));
     let numbers = if numbers.is_empty() { None } else { Some(by_number(json.clone(), is_any_wide, &mut |number| one_of_constants(number, &numbers, scope))?) };
     let mut parts = match (texts, numbers) {
-        (Some(texts), Some(numbers)) => vec![types::case(texts, Expr::constant(1, Type::Boolean), numbers)],
+        (Some(texts), Some(numbers)) => vec![Expr::case_if_needed(texts, Expr::constant(1, Type::Boolean), numbers)],
         (texts, numbers) => texts.into_iter().chain(numbers).collect(),
     };
     for other in others {
         parts.push(types::compare(Comparison::Eq, json.clone(), other)?);
     }
-    Ok(parts.into_iter().reduce(types::or).expect("the list isn't empty"))
+    Ok(parts.into_iter().reduce(Expr::or_if_needed).expect("the list isn't empty"))
 }
 
 // ---- Functions ----
@@ -210,7 +219,7 @@ pub fn function(expr: &ast::Expr, form: Form, arguments: &[ast::Expr], scope: &m
 pub fn exists(expr: &ast::Expr, value: &ast::Expr, path: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
     let found = access(expr, value, path, Form::Json, scope)?;
     let is_null = expression(value, scope)?.is_null();
-    Ok(types::case(is_null, Expr::null(Type::Boolean), found.is_present()))
+    Ok(Expr::case_if_needed(is_null, Expr::null(Type::Boolean), found.is_present()))
 }
 
 /// Whether a text is JSON.

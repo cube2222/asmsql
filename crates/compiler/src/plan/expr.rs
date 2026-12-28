@@ -187,7 +187,7 @@ impl Expr {
 
     /// The second number of what a function makes of a text, if it isn't text itself. It says whether something is wrong, see [`TextFunction::Parse`]
     /// and [`TextFunction::Json`].
-    fn second_of_text(function: TextFunction, text: Expr) -> Expr {
+    pub(super) fn second_of_text(function: TextFunction, text: Expr) -> Expr {
         let number = |number: u64| Expr::constant(number as i64, Type::Int64);
         text.for_each_case(&|text| match (&text.kind, &function) {
             (ExprKind::Null, _) => Expr::null(Type::Int64),
@@ -252,7 +252,7 @@ impl Expr {
     }
 
     /// If that made it: the function, and what it's about.
-    fn as_json(&self) -> Option<(&JsonFunction, &Expr)> {
+    pub(super) fn as_json(&self) -> Option<(&JsonFunction, &Expr)> {
         let ExprKind::Case { condition, then, otherwise } = &self.kind else { return None };
         let ExprKind::OfText { function: TextFunction::Json(function), value } = &then.kind else { return None };
         let is_there = matches!(&condition.kind, ExprKind::Compare { op: Comparison::Ne, left, .. } if matches!(&left.kind, ExprKind::Rest(found) if found == then));
@@ -260,7 +260,7 @@ impl Expr {
     }
 
     /// If that made it: the function, and what it's about.
-    fn as_second_of_text(&self) -> Option<(&TextFunction, &Expr)> {
+    pub(super) fn as_second_of_text(&self) -> Option<(&TextFunction, &Expr)> {
         let ExprKind::Rest(of) = &self.kind else { return None };
         match &of.kind {
             ExprKind::OfText { function: function @ (TextFunction::Parse { .. } | TextFunction::Json(_)), value } => Some((function, value)),
@@ -523,23 +523,6 @@ impl Expr {
         }
     }
 
-    /// The same expression where columns are replaced by others, which may be about something else.
-    pub fn with_columns(&self, columns: &dyn Fn(usize) -> Expr) -> Expr {
-        let part = |part: &Expr| part.with_columns(columns);
-        match &self.kind {
-            ExprKind::Column(number) => columns(*number),
-            _ if let Some((function, value)) = self.as_json() => Expr::json(function.clone(), part(value)),
-            // These have a simpler form for constants and for what a `CASE` picks.
-            _ if let Some((function, text)) = self.as_second_of_text() => Expr::second_of_text(function.clone(), part(text)),
-            ExprKind::Rest(value) => part(value).rest(),
-            ExprKind::OfText { function, value } => Expr::of_text(function.clone(), part(value)),
-            ExprKind::Compare { op, left, right } if left.ty.is_text() => Expr::compare_texts(*op, part(left), part(right)),
-            ExprKind::FloatOrder(value) => part(value).float_order(),
-            ExprKind::IsNull(value) => part(value).is_null(),
-            _ => self.map_parts(part),
-        }
-    }
-
     /// What's known about the numbers that stand for its values, given the columns of its input. For columns with
     /// floats, `input` is about their order, so it only says something about [`ExprKind::FloatOrder`].
     pub fn bounds(&self, input: &dyn Fn(usize) -> Bounds) -> Bounds {
@@ -623,18 +606,29 @@ impl Expr {
     /// This decides what runs first, and then rules out rows for everything else. Dates and timestamps that are calculated from
     /// others should be among that, so it doesn't count that this fails if they are hundreds of thousands of years away.
     pub fn is_fallible(&self) -> bool {
+        match &self.kind {
+            // This can be said without calculating the value. See `simplified`.
+            ExprKind::IsNull(value) if value.is_strict() => false,
+            _ => self.can_fail_for_any() || self.parts().iter().any(|part| part.is_fallible()),
+        }
+    }
+
+    /// The same without what it's made of.
+    pub fn can_fail_for_any(&self) -> bool {
         const DAYS: i64 = 200_000 * 365;
+        // Finding the columns of all others would take most of the time for large expressions.
+        if !matches!(self.kind, ExprKind::Arithmetic { .. } | ExprKind::Cast(_) | ExprKind::Abs(_) | ExprKind::Convert(_) | ExprKind::Parsed { .. } | ExprKind::OfDate { .. } | ExprKind::EachValue { .. }) {
+            return false;
+        }
         let columns = self.columns();
-        let any = |number: usize| {
+        self.can_fail_itself(&|number| {
             let column = columns.iter().find(|column| column.kind == ExprKind::Column(number));
             match (column.map(|column| column.ty), self.ty) {
                 (Some(Type::Date), Type::Date | Type::Timestamp) => Bounds::new(-DAYS, DAYS),
                 (Some(Type::Timestamp), Type::Date | Type::Timestamp) => Bounds::new(-DAYS * calendar::DAY, DAYS * calendar::DAY),
                 (ty, _) => ty.map_or(Bounds::ANY, |ty| ty.limits()),
             }
-        };
-        let is_known = matches!(&self.kind, ExprKind::IsNull(value) if value.is_strict());
-        !is_known && (self.can_fail_itself(&any) || self.parts().iter().any(|part| part.is_fallible()))
+        })
     }
 
     /// A condition where only what makes it true matters, so that a null is the same as false.
@@ -643,6 +637,8 @@ impl Expr {
             ExprKind::Null => Expr::constant(0, Type::Boolean),
             ExprKind::And(left, right) => left.as_filter().and(right.as_filter()),
             ExprKind::Or(left, right) => left.as_filter().or(right.as_filter()),
+            // Such as `x IS TRUE`.
+            ExprKind::Case { condition, then, otherwise } if [then, otherwise].map(|value| &value.kind) == [&ExprKind::Constant(1), &ExprKind::Constant(0)] => condition.as_filter(),
             ExprKind::Case { condition, then, otherwise } if self.as_json().is_none() => {
                 let (then, otherwise) = (then.as_filter(), otherwise.as_filter());
                 let is_never = |value: &Expr| value.kind == ExprKind::Constant(0);
@@ -688,6 +684,8 @@ impl Expr {
             // What isn't picked can't fail.
             ExprKind::Case { condition, then, .. } if is(condition, 1) => return ((**then).clone(), parts[1]),
             ExprKind::Case { condition, otherwise, .. } if is(condition, 0) || condition.kind == ExprKind::Null => return ((**otherwise).clone(), parts[2]),
+            // Such as `x IS TRUE`, if it can't be null.
+            ExprKind::Case { condition, then, otherwise } if is(then, 1) && is(otherwise, 0) && self.ty == Type::Boolean && !parts[0].nullable => return ((**condition).clone(), parts[0]),
             ExprKind::Parsed { value, error } if is(error, 0) || value.kind == ExprKind::Null => return ((**value).clone(), parts[0]),
             // What was calculated like a column may be a constant by now, or one of several texts.
             ExprKind::Rest(text) if !text.is_like_column() => return with_bounds((**text).clone().rest()),

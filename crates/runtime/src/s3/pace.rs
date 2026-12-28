@@ -1,5 +1,5 @@
 //! How many requests to send at once, and when to stop waiting for one. The numbers are measured in
-//! `docs/research/20261223-files-on-s3.md`.
+//! `docs/old/20261223-files-on-s3.md`.
 
 use futures_util::future::select_ok;
 use std::{

@@ -185,7 +185,7 @@ fn page_size() -> usize {
 
 /// What's in the page cache is used in place, which is faster than copying it. Everything else is
 /// read by an IO thread, so that workers don't wait for the disk in a page fault. See
-/// `docs/research/20261223-execution-and-io.md`.
+/// `docs/old/20261223-execution-and-io.md`.
 ///
 /// The process crashes if a file gets shorter while it's being read.
 pub struct LocalFile {

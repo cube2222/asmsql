@@ -7,7 +7,7 @@
 /// buffer separately and gives it back right after. Large regions can also use large pages. Queries with
 /// many groups take about half as long this way. If the free memory is in many small pieces, Linux first
 /// has to make large pages, which can take longer than the whole query, so none of them are given back.
-/// On macOS it isn't needed. See `docs/research/20261223-graviton-results.md`.
+/// On macOS it isn't needed. See `docs/old/20261223-graviton-results.md`.
 pub fn use_large_regions() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     // The second one is from which size on buffers are separate. The last one is how much can be free at

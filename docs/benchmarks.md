@@ -70,7 +70,7 @@ On 1,000 random queries of [SQLStorm](https://github.com/SQL-Storm/SQLStorm), wh
 - **"The latest one before"** makes all pairs of a row with earlier ones, although only the last one is needed. It needs an [as-of join](ideas.md).
 - **Q87 and Q38 of TPC-DS** store all rows before `EXCEPT` and `INTERSECT` compare them.
 - **Q95** makes all pairs of a table with itself, although only their existence matters.
-- **ClickBench's Q7** is `min` and `max` of a column, which DataFusion takes from the footers. We read the column, because these files [don't say that the bounds are exact](research/20261223-file-formats.md#smallest-and-largest-values-are-only-bounds).
+- **ClickBench's Q7** is `min` and `max` of a column, which DataFusion takes from the footers. We read the column, because these files [don't say that the bounds are exact](old/20261223-file-formats.md#smallest-and-largest-values-are-only-bounds).
 
 ## On the M4, and with 8 cores
 
@@ -84,7 +84,7 @@ The M4 is our primary target, but was last measured on 2026-12-23 and 24, before
 | Sorting all rows, 22 queries | 3.0 to 17.9x | 2.6 to 11.5x |
 | The best rows, limits, and plain `SELECT`s, 17 queries | 0.6 to 11.5x | 0.9 to 9.0x |
 
-Files on S3 were [1.1 to 4.1x faster](research/20261223-files-on-s3.md) than with the best of DuckDB, DataFusion and downloading them first.
+Files on S3 were [1.1 to 4.1x faster](old/20261223-files-on-s3.md) than with the best of DuckDB, DataFusion and downloading them first.
 
 ## ClickBench
 

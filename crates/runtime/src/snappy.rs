@@ -1,5 +1,5 @@
 //! Decompresses Snappy with generated kernels, and handles what they leave over. See
-//! `docs/research/20261223-snappy-experiments.md` for how this compares to other implementations.
+//! `docs/old/20261223-snappy-experiments.md` for how this compares to other implementations.
 
 use crate::{broken::require, kernels, parquet::{content::{PADDING, Piece}, thrift::Reader}};
 use compiler::{FIRST_CHUNK, Snappy, SnappyState};

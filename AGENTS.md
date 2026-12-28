@@ -33,6 +33,7 @@ Agents only edit this section. A new rule replaces an old one where possible.
 - `docs/workdocs/`: one document for each piece of work, from its design until it's merged.
 - `docs/architecture/`: how the most important parts work, up to date and concise. New pages are rare.
 - `docs/research/`: what we found out, as facts with their sources.
+- `docs/old/`: notes and plans from before 2026-12-28. Much in there is outdated, so check it against the code. What's still useful moves to `research` or `architecture`, and the rest gets deleted.
 - Kept up to date: `docs/sql-semantics.md` (where SQL engines disagree, and what we do), `docs/benchmarks.md` (only the newest results), `docs/other_engine_bugs.md`, `docs/references.md` and `docs/rearchitectures.md`.
 - `docs/ideas.md`: loose ideas, one line each. New ones go to Kuba in chat first.
 - `docs/development.md`: commands, measuring, data and machines.

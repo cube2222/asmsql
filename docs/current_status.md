@@ -22,19 +22,19 @@ Only the action plan, and where things are in the code. The main agent keeps bot
    - Does counting the reader's memory cost speed? Compare with `45a22871`, mainly for texts, many columns, very short queries, zstd and lists.
    - Did joins or `CASE` get slower because of step 2?
 6. **SQLStorm** with 1,000 random queries, 30 to 40 minutes. In the last run, only we had a result for 37 of them, and we don't know why for 35. The script prints DuckDB's reasons as totals now.
-7. **[Two experiments with stored results](research/20261226-stored-results.md#plan-two-experiments):** passing them on without storing them, and possibly kernels that work directly on rows.
+7. **[Two experiments with stored results](old/20261226-stored-results.md#plan-two-experiments):** passing them on without storing them, and possibly kernels that work directly on rows.
 8. **Calculated patterns for `LIKE`, and `~` and `!~`.**
 
-**Also open: the rest of the cleanup of the documents,** which are the research notes and the architecture pages. Kuba says when.
+**Also open: the rest of the cleanup of the documents,** which are the old notes and the architecture pages. Kuba says when.
 
 **Later, without an order:**
 
 - Find out why we're faster than DuckDB and DataFusion, by profiling two or three queries in all three engines.
 - Spilling to disk, behind a flag.
 - Benchmarks on something larger, such as the New York taxi dataset.
-- On the M4: run `scripts/duckdb.sh` once, then the full benchmark, and measure the [limits for joins and groups](research/20261224-joins-plan.md#whats-left) that come from Graviton5 or are guesses.
+- On the M4: run `scripts/duckdb.sh` once, then the full benchmark, and measure the [limits for joins and groups](old/20261224-joins-plan.md#whats-left) that come from Graviton5 or are guesses.
 
-**Parked commits,** which nobody may abandon: `open-left-join` and `open-case` (bookmarks, for step 2), `6e4ed402` (reading stored results in batches, for step 7), `54e91c44` (moving conditions into queries that are used several times), and `58fa53db` ([larger tables for groups](research/20261223-grouping-results.md#tried-larger-tables-if-all-groups-fit), which made our benchmark slower).
+**Parked commits,** which nobody may abandon: `open-left-join` and `open-case` (bookmarks, for step 2), `6e4ed402` (reading stored results in batches, for step 7), `54e91c44` (moving conditions into queries that are used several times), and `58fa53db` ([larger tables for groups](old/20261223-grouping-results.md#tried-larger-tables-if-all-groups-fit), which made our benchmark slower).
 
 ## Layout
 

@@ -40,7 +40,7 @@ SELECT regexp_replace('aéb', '\B', '-');
 
 ### `NaN` in Parquet files from PyArrow
 
-A file from PyArrow with the values 1, 2, 3 and `NaN`. The footer says that the largest value is 3, and [doesn't mention](research/20261223-file-formats.md#floats-in-the-footer) the `NaN`:
+A file from PyArrow with the values 1, 2, 3 and `NaN`. The footer says that the largest value is 3, and [doesn't mention](old/20261223-file-formats.md#floats-in-the-footer) the `NaN`:
 
 | | DuckDB | DataFusion | Without using the footer |
 |---|---|---|---|
@@ -70,7 +70,7 @@ No row of `o` has 99, so nothing has to be divided by 0. With `WHERE k < 50` at 
 
 ### Parquet files with differences that are too wide
 
-For 32-bit columns, `DELTA_BINARY_PACKED` should store differences with at most 32 bits, and let them wrap around. DuckDB writes up to 33. Readers that follow the specification strictly can't read such files. ([More](research/20261223-file-formats.md#delta-packed-integers), found on 2026-12-23)
+For 32-bit columns, `DELTA_BINARY_PACKED` should store differences with at most 32 bits, and let them wrap around. DuckDB writes up to 33. Readers that follow the specification strictly can't read such files. ([More](old/20261223-file-formats.md#delta-packed-integers), found on 2026-12-23)
 
 ### An aggregate that isn't used can cause an internal error
 
@@ -155,4 +155,4 @@ Both rows have `x`. In the one for the total, it should be null, as in PostgreSQ
 
 ## Libraries that write Parquet files
 
-What Java's `parquet-java` gets wrong is in the [note on file formats](research/20261223-file-formats.md#what-writers-and-readers-get-wrong). We only know that from its source code, and from comments in Arrow's.
+What Java's `parquet-java` gets wrong is in the [note on file formats](old/20261223-file-formats.md#what-writers-and-readers-get-wrong). We only know that from its source code, and from comments in Arrow's.

@@ -10,7 +10,7 @@ What we learned from papers about generating code for queries, what we plan for 
 
 - **It's mostly a win for compile time, not for the speed of the code.** Umbra's direct x86 backend, Flying Start, compiled TPC-H queries 108x faster than LLVM -O3, and its code ran 1.2x slower. ([Kersten et al. 2021](https://doi.org/10.1007/s00778-020-00643-4), table 3)
 - **Register allocation matters most.** Of Flying Start's optimizations it had the biggest effect, cutting execution time by 32%. Replacing its simple heuristic with linear scan gained only 1% more, for 14% more compile time. (same paper, section 5.5)
-- **It works on ARM too.** FireARM, Umbra's ARM backend, usually compiles a query in 1-5 ms. On an M1, its code was as fast as that of Umbra's quick LLVM mode: 0.09 s on average for TPC-H at scale factor 5, against 0.36 s for the DuckDB of that time. ([Gruber et al. 2023](papers/bringing-compiling-databases-to-risc-architectures.pdf), section 5)
+- **It works on ARM too.** FireARM, Umbra's ARM backend, usually compiles a query in 1-5 ms. On an M1, its code was as fast as that of Umbra's quick LLVM mode: 0.09 s on average for TPC-H at scale factor 5, against 0.36 s for the DuckDB of that time. ([Gruber et al. 2023](../research/papers/bringing-compiling-databases-to-risc-architectures.pdf), section 5)
 - **A simple allocator is enough for queries, but not for all code.** TPDE is a newer back-end from the same university. It allocates registers, picks instructions and encodes them in a single pass. For all TPC-DS queries together, it compiled Umbra's code on an M1 in 0.067 s, against 7.3 s for optimizing LLVM, and the queries only ran 13% longer (1.06 instead of 0.94 s). For ordinary C and C++ programs, its code took 1.8x as long as optimized code, mostly because of register allocation and instruction selection. ([Schwarz et al. 2025](https://arxiv.org/abs/2505.22610), sections 5.2.3 and 7.2)
 - **Efficiency cores compile slowly.** FireARM took about 2.1x as long on the M1's efficiency cores. (Gruber et al. 2023, section 5.2)
 
@@ -25,7 +25,7 @@ All from the FireARM paper, section 4.2:
 
 ### Structuring the compiler
 
-- LB2 writes the engine like an interpreter whose operations emit code instead of running it. Operators pass each other callbacks, and code comes out in a single pass. ([Tahboub et al. 2018](papers/how-to-architect-a-query-compiler-revisited.pdf), sections 2 and 3)
+- LB2 writes the engine like an interpreter whose operations emit code instead of running it. Operators pass each other callbacks, and code comes out in a single pass. ([Tahboub et al. 2018](../research/papers/how-to-architect-a-query-compiler-revisited.pdf), sections 2 and 3)
 - LB2 emits C and leaves register allocation and instruction selection to the C compiler. The authors see no point in database developers writing those themselves. So the paper doesn't cover the part that we'd write by hand.
 - Umbra took over the callback structure, but emits its own IR. Its authors report generating code over 1000x faster than LB2, which needs 299 ms per TPC-H query on average, before the C compiler even runs. ([Kersten et al. 2021](https://doi.org/10.1007/s00778-020-00643-4), section 1)
 - High-level optimizations are much easier on the query plan than on a low-level IR. The FireARM authors give removing a join as an example. (section 4.1)

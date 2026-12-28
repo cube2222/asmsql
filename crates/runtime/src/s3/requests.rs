@@ -1,7 +1,7 @@
 //! Which requests to make for a set of ranges.
 //!
 //! Large ranges are split, because a single connection only gets about 100 MB/s from S3. Ranges that are
-//! close together share a request. The sizes are measured in `docs/research/20261223-files-on-s3.md`.
+//! close together share a request. The sizes are measured in `docs/old/20261223-files-on-s3.md`.
 
 use super::http::Connection;
 use std::{collections::VecDeque, io, ops::Range};

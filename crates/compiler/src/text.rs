@@ -318,6 +318,8 @@ impl TextFunction {
             TextFunction::Repeat(count) => pad::simple_repeat(text, *count as i64),
             TextFunction::Regex(regex) => regex.apply_text(text),
             TextFunction::List(function) => function.apply_text(text),
+            // It stays as it is, and the second number says whether it's valid.
+            TextFunction::Parse { ty: Type::Json, .. } => text.to_vec(),
             TextFunction::Json(_) => unreachable!("there may be no result"),
             _ => unreachable!("the result is a number"),
         }

@@ -557,6 +557,21 @@ fn sorting_large_numbers() {
     }
 }
 
+/// One side of a `UNION ALL` can have a constant where the other one has a column.
+#[test]
+fn json_from_constants() {
+    let mut engine = engine();
+    engine.add("t", MemoryTable::new(vec![("a".into(), MemoryColumn::int64(&[1, 2, 3])), ("s".into(), MemoryColumn::text(&[Some("x"), Some("y"), None]))]));
+    let run = |expr: &str| engine.query(&format!("SELECT {expr} FROM (SELECT a, s AS u FROM t UNION ALL SELECT a + 5, 'both' FROM t) AS q ORDER BY a"));
+    let column = |result: Result<QueryResult>| result.unwrap().rows.iter().map(|mut row| row.next().unwrap().map(|value| value.to_string())).collect::<Vec<_>>();
+    let texts = |values: [Option<&str>; 6]| values.map(|value| value.map(String::from)).to_vec();
+    let json = "('[1, \"' || u || '\"]')::JSON";
+    let whole = r#"[1, "both"]"#;
+    assert_eq!(column(run(json)), texts([Some(r#"[1, "x"]"#), Some(r#"[1, "y"]"#), None, Some(whole), Some(whole), Some(whole)]));
+    assert_eq!(column(run(&format!("{json}->>1"))), texts([Some("x"), Some("y"), None, Some("both"), Some("both"), Some("both")]));
+    assert!(matches!(run("('[' || u)::JSON").unwrap_err(), Error::Compiler(compiler::Error::NotConverted(_))));
+}
+
 /// Where we differ from DuckDB, and other single values.
 #[test]
 fn comparing_values() {

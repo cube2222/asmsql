@@ -8,7 +8,7 @@ use std::{
 };
 
 /// How much memory a query takes for its groups, for rows that are sorted, for tables that are joined, for text that functions make, for reading
-/// Parquet files, and for its result, over all threads.
+/// files, and for its result, over all threads.
 pub struct QueryMemory {
     used: AtomicUsize,
     limit: usize,
@@ -42,6 +42,11 @@ impl QueryMemory {
         let reservation = Reservation { memory: self, bytes };
         let used = self.used.fetch_add(bytes, Relaxed) + bytes;
         if used > self.limit { Err(Error::QueryMemory(self.limit)) } else { Ok(reservation) }
+    }
+
+    /// For something that isn't there yet.
+    pub fn nothing(&self) -> Reservation<'_> {
+        Reservation { memory: self, bytes: 0 }
     }
 
     /// For memory that stays for as long as the query runs, because it's used again for every batch. If that's too much, the query fails, but this
@@ -105,7 +110,7 @@ impl<'a> ReadMemory<'a> {
         ReadMemory { memory, bytes: Cell::new(0), decoder: Cell::new(0), number: NEXT.fetch_add(1, Relaxed) }
     }
 
-    fn add(&self, bytes: usize) {
+    pub fn add(&self, bytes: usize) {
         self.bytes.set(self.bytes.get() + bytes);
         self.memory.keep(bytes);
     }

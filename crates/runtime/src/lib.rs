@@ -499,6 +499,14 @@ impl Engine {
         let mut fetching = None;
         let kernels = &TextKernels::new(columns, memory);
         let (mut lines, mut threads) = (None, self.options.threads);
+        // With many columns, all threads together can need more than a small limit allows. Half of it is for the rest of the query.
+        let fitting = |threads: usize, each: usize| {
+            let fitting = threads.min((memory.left() / 2 / each.max(1)).max(1));
+            if fitting < threads {
+                stop.note(|| format!("only {fitting} of {threads} threads read, because each one needs about {} MB", each.div_ceil(1 << 20)));
+            }
+            fitting
+        };
         match table {
             Table::Memory(table) => {
                 let mut add = |morsel| sender.send(Ok(Morsel::Memory(morsel))).expect("the queue is open");
@@ -517,13 +525,7 @@ impl Engine {
                     bounds.into_iter().enumerate().for_each(|(key, bound)| stop.tighten(key, Some(bound)));
                 }
                 threads = threads.min(morsels.len().max(1));
-                // With many columns, that can be more than a small limit allows. Half of it is for the rest of the query.
-                let each = table.usual_memory(scan, &morsels);
-                let fitting = threads.min((memory.left() / 2 / each.max(1)).max(1));
-                if fitting < threads {
-                    stop.note(|| format!("only {fitting} of {threads} threads read, because each one needs about {} MB", each.div_ceil(1 << 20)));
-                    threads = fitting;
-                }
+                threads = fitting(threads, table.usual_memory(scan, &morsels));
                 let first = |count: usize| morsels.iter().take(count).map(|(_, fetch)| fetch.bytes()).sum::<usize>();
                 // The network should be busy right away.
                 let most = if table.is_remote() { self.options.memory } else { START_MEMORY.max(first(2 * self.options.threads)) };
@@ -543,6 +545,7 @@ impl Engine {
             }
             Table::Lines(table) => {
                 let (piece, in_order) = table.piece_size(*enough);
+                threads = fitting(threads, table.usual_memory(columns, piece));
                 lines = Some(lines::Scan::new(table, piece, scan, kernels));
                 let morsels = table.morsels(piece);
                 let first = |count: usize| table.morsels(piece).take(count).map(|(_, fetch)| fetch.bytes()).sum::<usize>();
@@ -570,7 +573,7 @@ impl Engine {
             (Table::Parquet(table), Morsel::Parquet(morsel, data)) => table.run(morsel, &data, kernels, &mut buffers.parquet, memory, sink, stop),
             (Table::Lines(_), Morsel::Lines(morsel, data)) => {
                 let lines = lines.as_ref().expect("the scan has started");
-                lines.run(morsel, data, &mut buffers.lines, sink, stop)
+                lines.run(morsel, data, &mut buffers.lines, memory, sink, stop)
             }
             _ => unreachable!("morsels belong to their table"),
         });

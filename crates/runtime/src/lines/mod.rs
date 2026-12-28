@@ -21,14 +21,15 @@ mod split;
 
 use crate::{
     Column, Error, Estimate, Facts, Result, Schema,
-    batch::TextKernels,
+    batch::{TextKernels, stored_columns},
+    limit::{Counted, ReadMemory},
     schedule::{Fetch, Fetched, Stop},
     sink::Sink,
     storage::Storage,
 };
 pub use batch::Buffers;
 use batch::{Batch, Finders};
-use compiler::{Converter, LINES_SLACK, NullsFn, Text};
+use compiler::{Converter, LINES_SLACK, NullsFn, PipelineColumn, Text};
 use marks::Marks;
 use sample::Density;
 use split::{Joined, Piece, STATES, Split, State};
@@ -173,6 +174,7 @@ pub trait Finder: Send + Sync {
 /// Memory for strings that aren't in the file the way they should be. They stay where they are until the next batch.
 #[derive(Default)]
 pub struct Unescaped {
+    counted: Counted,
     /// Most batches don't need any, so this only gets its size once there's a string.
     bytes: Vec<u8>,
     used: usize,
@@ -183,6 +185,13 @@ impl Unescaped {
     /// Starts a new batch. All of its strings together have at most this many bytes.
     fn start(&mut self, most: usize) {
         (self.used, self.most) = (0, most);
+    }
+
+    /// Has to be called after a batch. It can take as much as the lines that it's from, and long ones count themselves already.
+    fn count(&mut self, memory: &ReadMemory) {
+        if self.used > 0 {
+            self.counted.grow_to(self.bytes.capacity(), memory);
+        }
     }
 
     /// Adds any number of strings. `write` gets the free memory, with [`LINES_SLACK`] more bytes, and returns how many it used.
@@ -334,6 +343,11 @@ impl LineTable {
         few.map_or((self.piece, false), |bytes| (bytes.max(SMALLEST_PIECE).min(self.piece), true))
     }
 
+    /// About how much memory a thread needs for these columns, apart from the piece itself.
+    pub(crate) fn usual_memory(&self, columns: &[PipelineColumn], piece: usize) -> usize {
+        stored_columns(columns).len() * batch::FIXED + piece
+    }
+
     /// Makes the pieces one at a time, because a large file can have many small ones, and often the first ones are enough.
     pub(crate) fn morsels(&self, piece: usize) -> impl Iterator<Item = (Morsel, Fetch)> + Send + use<> {
         let files: Vec<LineFile> = self.files.iter().map(|file| LineFile { storage: file.storage.clone(), size: file.size }).collect();
@@ -353,7 +367,7 @@ impl LineTable {
 pub struct Scan<'a> {
     table: &'a LineTable,
     plan: batch::ScanPlan<'a>,
-    files: Vec<FileScan>,
+    files: Vec<FileScan<'a>>,
     /// Pieces that nobody works on yet, but that were in the queue already.
     ready: Mutex<Vec<(Piece, Option<State>)>>,
     /// Memory for the marks of the next pieces.
@@ -362,8 +376,8 @@ pub struct Scan<'a> {
     adapted: Mutex<HashMap<Vec<u8>, Arc<Finders>>>,
 }
 
-struct FileScan {
-    split: Split,
+struct FileScan<'a> {
+    split: Split<'a>,
     /// The number of its first morsel.
     first: usize,
     /// If the file has its own format, what finds the fields there. This is set before anything else of the file is processed, but
@@ -374,23 +388,23 @@ struct FileScan {
 impl<'a> Scan<'a> {
     pub fn new(table: &'a LineTable, piece: usize, scan: &compiler::Scan, kernels: &'a TextKernels<'a>) -> Self {
         let first = first_morsels(&table.files, piece).into_iter();
-        let files = table.files.iter().zip(first).map(|(file, first)| FileScan { split: Split::new(file.pieces(piece)), first, finders: OnceLock::new() }).collect();
+        let files = table.files.iter().zip(first).map(|(file, first)| FileScan { split: Split::new(file.pieces(piece), kernels.memory), first, finders: OnceLock::new() }).collect();
         Scan { table, plan: batch::ScanPlan::new(table, scan, kernels), files, ready: Mutex::default(), spare: Mutex::default(), adapted: Mutex::default() }
     }
 
     /// Processes a piece, unless it has to wait for those before it. The thread that processes the last one of these also
     /// takes care of it, or any other one that isn't busy.
-    pub fn run(&self, Morsel { file, piece, start }: Morsel, data: Fetched, buffers: &mut Buffers, sink: &mut impl Sink, stop: &Stop) -> Result<()> {
+    pub fn run(&self, Morsel { file, piece, start }: Morsel, data: Fetched, buffers: &mut Buffers, memory: &ReadMemory, sink: &mut impl Sink, stop: &Stop) -> Result<()> {
         let piece = Piece { file, number: piece, start, data, marks: self.spare_marks() };
         let split = &self.files[file].split;
-        let mut done = split.arrange(piece, &*self.table.format, &self.plan.columns, |line| self.see_first_line(file, line)).into_iter();
+        let mut done = split.arrange(piece, &*self.table.format, &self.plan.columns, memory, |line| self.see_first_line(file, line))?.into_iter();
         let mut next = done.next();
         self.ready.lock().unwrap().extend(done.rev());
         while let Some((mut piece, state)) = next.take().or_else(|| self.ready.lock().unwrap().pop()) {
             if stop.is_stopped() {
                 break;
             }
-            self.run_piece(&mut piece, state, buffers, sink, stop)?;
+            self.run_piece(&mut piece, state, buffers, memory, sink, stop)?;
             self.spare.lock().unwrap().push(piece.marks);
         }
         Ok(())
@@ -420,7 +434,7 @@ impl<'a> Scan<'a> {
         }
     }
 
-    fn run_piece(&self, piece: &mut Piece, state: Option<State>, buffers: &mut Buffers, sink: &mut impl Sink, stop: &Stop) -> Result<()> {
+    fn run_piece(&self, piece: &mut Piece, state: Option<State>, buffers: &mut Buffers, memory: &ReadMemory, sink: &mut impl Sink, stop: &Stop) -> Result<()> {
         let FileScan { split, first, .. } = &self.files[piece.file];
         let number = first + 2 * piece.number;
         // Later lines need it even less.
@@ -428,8 +442,8 @@ impl<'a> Scan<'a> {
             return Ok(());
         }
         let lines = self.table.format.lines(&piece.data.ranges[0], state.unwrap_or_default(), &mut piece.marks);
-        for joined in split.join(piece, &lines) {
-            self.run_joined(piece.file, &joined, buffers, sink, stop)?;
+        for joined in split.join(piece, &lines)? {
+            self.run_joined(piece.file, &joined, buffers, memory, sink, stop)?;
         }
         if lines.is_none() {
             // Everyone has to know that no line ends here.
@@ -440,11 +454,11 @@ impl<'a> Scan<'a> {
         // Marks count from the start of the piece. Without them, there's no need for what comes before the first line.
         let from = if state.is_some() { 0 } else { range.start };
         let lines = Lines { bytes: &piece[from..range.end], start: range.start - from, marks: &piece.marks };
-        self.run_lines(number + 1, piece.file, Ok(lines), piece.start + from as u64, buffers, sink, stop)
+        self.run_lines(number + 1, piece.file, Ok(lines), piece.start + from as u64, buffers, memory, sink, stop)
     }
 
     /// Processes a joined line, without the part that isn't a row.
-    fn run_joined(&self, file: usize, joined: &Joined, buffers: &mut Buffers, sink: &mut impl Sink, stop: &Stop) -> Result<()> {
+    fn run_joined(&self, file: usize, joined: &Joined, buffers: &mut Buffers, memory: &ReadMemory, sink: &mut impl Sink, stop: &Stop) -> Result<()> {
         let format = &*self.table.format;
         let mut marks = self.spare_marks();
         let mut start = joined.start;
@@ -459,23 +473,25 @@ impl<'a> Scan<'a> {
                 start = (joined.bytes().len() - bytes.len()) as u64;
             }
             if !bytes.is_empty() {
+                let before = marks.size();
                 format.explore(bytes, &self.plan.columns, &mut marks);
                 format.lines(bytes, State::default(), &mut marks);
+                memory.add(marks.size() - before);
             }
             Ok(bytes)
         };
         let row = find_row().map(|bytes| Lines { bytes, start: 0, marks: &marks });
-        self.run_lines(self.files[file].first + 2 * joined.ends_in, file, row, start, buffers, sink, stop)?;
+        self.run_lines(self.files[file].first + 2 * joined.ends_in, file, row, start, buffers, memory, sink, stop)?;
         self.spare.lock().unwrap().push(marks);
         Ok(())
     }
 
     /// Passes the rows in some lines to the sink, or the reason why there are none. `number` is the one of their morsel, and
     /// `start` the place of their bytes in the file.
-    fn run_lines(&self, number: usize, file: usize, lines: Result<Lines>, start: u64, buffers: &mut Buffers, sink: &mut impl Sink, stop: &Stop) -> Result<()> {
+    fn run_lines(&self, number: usize, file: usize, lines: Result<Lines>, start: u64, buffers: &mut Buffers, memory: &ReadMemory, sink: &mut impl Sink, stop: &Stop) -> Result<()> {
         sink.start_morsel(number);
         let result = lines.and_then(|lines| {
-            let mut batch = Batch::new(self, file, self.finders(file)?, lines, start, buffers);
+            let mut batch = Batch::new(self, file, self.finders(file)?, lines, start, buffers, memory);
             while !stop.is_stopped()
                 && stop.needs(number)
                 && let Some(rows) = batch.next()?

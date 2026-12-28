@@ -1,4 +1,4 @@
-//! What reading Parquet files takes counts towards the memory limit of a query.
+//! What reading files takes counts towards the memory limit of a query.
 
 use crate::{
     common::*,
@@ -118,4 +118,54 @@ fn many_columns_with_a_small_limit() {
 
 fn texts_of(result: &runtime::QueryResult) -> Vec<String> {
     result.rows.iter().flat_map(|row| row.map(|value| value.map_or("NULL".into(), |value| value.to_string())).collect::<Vec<_>>()).collect()
+}
+
+/// A line in a JSON or CSV file can be as long as the file. Then it's copied, because it's in several pieces.
+#[test]
+fn long_lines() {
+    const LIMIT: usize = 64 << 20;
+    let directory = Directory::new("reader-memory-lines");
+    // One of them has something to unescape, so there's another copy.
+    let long = "x".repeat(35 << 20);
+    let files = [
+        ("t.json", format!("{{\"a\": 1, \"s\": \"short\"}}\n{{\"a\": 2, \"s\": \"\\n{long}\"}}\n{{\"a\": 3, \"s\": \"\"}}\n")),
+        ("t.csv", format!("a,s\n1,short\n2,\"\"\"{long}\"\n3,\"\"\n")),
+        // The names of its columns are the only line that's this long.
+        ("names.csv", format!("a,{long}{long},s\n1,2,b\n4,5,c\n")),
+    ];
+    for (name, content) in files {
+        let path = directory.0.join(name);
+        std::fs::write(&path, content).unwrap();
+        let run = |query_memory: usize| {
+            let engine = Engine::new(Options { threads: 2, query_memory, ..Default::default() });
+            let sql = format!("SELECT sum(a), count(*) FROM '{}' WHERE s <> 'y'", path.display());
+            (0..3).map(|_| engine.query(&sql).map(|result| rows(&result))).collect::<Result<Vec<_>, _>>()
+        };
+        let result = run(LIMIT);
+        assert!(matches!(result, Err(Error::QueryMemory(LIMIT))), "{name}: {result:?}");
+        let expected = if name == "names.csv" { [Some(5), Some(2)] } else { [Some(3), Some(2)] };
+        let expected = if name == "t.json" { [Some(6), Some(3)] } else { expected };
+        assert_eq!(run(1 << 30).unwrap(), vec![vec![expected.to_vec()]; 3], "{name}");
+    }
+}
+
+/// With many fields, fewer threads read if there isn't room for the buffers of all.
+#[test]
+fn many_fields_with_a_small_limit() {
+    let directory = Directory::new("reader-memory-fields");
+    let names: Vec<String> = (0..150).map(|number| format!("c{number}")).collect();
+    let row = |row: usize| (0..names.len()).map(|column| (row * column % 1000).to_string()).collect::<Vec<_>>().join(",");
+    let path = directory.0.join("t.csv");
+    std::fs::write(&path, [names.join(",")].into_iter().chain((0..20_000).map(row)).collect::<Vec<_>>().join("\n")).unwrap();
+    let sql = format!("SELECT {} FROM", names.iter().map(|name| format!("sum({name})")).collect::<Vec<_>>().join(", "));
+    let run = |megabytes: usize, sql: &str| {
+        let engine = Engine::new(Options { threads: 4, query_memory: megabytes << 20, record: true, ..Default::default() });
+        let result = engine.query(&format!("{sql} '{}'", path.display())).unwrap();
+        (rows(&result), result.record.iter().filter(|note| note.text.contains("threads read")).count())
+    };
+    let (expected, notes) = run(1000, &sql);
+    assert_eq!(notes, 0);
+    assert_eq!(run(50, &sql), (expected, 1));
+    // That's enough for a few fields with all threads.
+    assert_eq!(run(50, "SELECT sum(c3), sum(c8) FROM").1, 0);
 }

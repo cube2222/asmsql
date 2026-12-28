@@ -88,7 +88,7 @@ A **kernel** is a generated function that's ready to run:
 ## Errors, memory and cancelling
 
 - **Overflow** is [an error](../clarifications.md#numbers). If bounds can't rule it out, SIMD loops let the CPU set a flag, which is read once at the end. Rows that a filter removed calculate with 0, so they never fail.
-- **The memory limit** is half of the machine's memory by default. It covers groups, sorted rows, stored tables, new text, reading Parquet files, and the result. Above that, the query fails. Fetched bytes have their own budget, and reading waits for room.
+- **The memory limit** is half of the machine's memory by default. It covers groups, sorted rows, stored tables, new text, reading files, and the result. Above that, the query fails. Fetched bytes have their own budget, and reading waits for room.
 - **Cancelling** is a signal that also stops reads. Threads look at it before each batch. Errors set it, and a `LIMIT` has a similar one.
 
 ## What must never break

@@ -43,6 +43,12 @@ pub struct Marks {
 }
 
 impl Marks {
+    /// How many bytes it takes.
+    pub fn size(&self) -> usize {
+        let all = [&self.separators, &self.breaks, &self.quotes].into_iter().chain(self.firsts.iter().flatten());
+        all.map(|marks| marks.capacity() * size_of::<u64>()).sum()
+    }
+
     /// Marks some bytes (at least one). [`LINES_SLACK`](compiler::LINES_SLACK) more bytes must be readable. Returns the state after
     /// them for each one in which they could start. The marks can only be used after [`Marks::start_in`].
     pub fn mark(&mut self, bytes: &[u8], kind: Marker) -> [State; STATES] {

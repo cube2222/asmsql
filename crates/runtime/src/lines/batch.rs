@@ -8,7 +8,7 @@ use crate::{
     Error, Result,
     batch::{Columns, Picked, Results, TextKernels, WorkBuffers, stored_columns},
     kernels::{compile, converter},
-    limit::QueryMemory,
+    limit::{Counted, QueryMemory, ReadMemory},
     sink::BATCH,
 };
 use backend::Kernel;
@@ -95,6 +95,9 @@ impl<'a> ScanPlan<'a> {
     }
 }
 
+/// About how much a thread keeps for a field, whatever is in the file: its places, and the values of a batch in all forms that they have on the way.
+pub const FIXED: usize = 100 << 10;
+
 /// What a thread keeps between batches, and between queries.
 #[derive(Default)]
 pub struct Buffers {
@@ -102,6 +105,7 @@ pub struct Buffers {
     fields: Vec<FieldBuffers>,
     /// Whether to find all fields at once in the next batch.
     together: bool,
+    fixed: Counted,
 }
 
 #[derive(Default)]
@@ -151,10 +155,10 @@ const SMALL: usize = 64;
 
 /// What the outputs of a field are calculated from.
 #[derive(Clone, Copy)]
-enum Source<'a> {
+enum Source<'q, 'a> {
     Texts(*const Text),
     /// The text of the field hasn't been looked at yet.
-    InLines { from: *const InLine, paths: &'a [OnceLock<Kernel>], lines: Lines<'a>, origin: Origin<'a> },
+    InLines { from: *const InLine, paths: &'a [OnceLock<Kernel>], lines: Lines<'a>, origin: Origin<'q, 'a> },
 }
 
 /// Calculates an output of a field: a function of its strings, or of what another function makes of them. `columns` has the
@@ -209,17 +213,18 @@ unsafe fn find_in_lines(function: &TextFunction, kernel: &OnceLock<Kernel>, text
 
 /// Where some lines come from.
 #[derive(Clone, Copy)]
-struct Origin<'a> {
-    scan: &'a Scan<'a>,
+struct Origin<'q, 'a> {
+    scan: &'a Scan<'q>,
     file: usize,
     /// Where their bytes are in the file.
     start: u64,
 }
 
-pub struct Batch<'a, 'b> {
-    scan: &'a Scan<'a>,
+/// Some rows of the lines that a thread has at the moment. The query lives for longer.
+pub struct Batch<'q, 'a, 'b> {
+    scan: &'a Scan<'q>,
     finders: &'a Finders,
-    origin: Origin<'a>,
+    origin: Origin<'q, 'a>,
     lines: Lines<'a>,
     /// Where the current batch starts, and the next line after it.
     begin: usize,
@@ -233,17 +238,19 @@ pub struct Batch<'a, 'b> {
     /// How many rows were left when something needed the other fields.
     left: usize,
     buffers: &'b mut Buffers,
+    memory: &'b ReadMemory<'b>,
 }
 
-impl<'a, 'b> Batch<'a, 'b> {
-    pub fn new(scan: &'a Scan<'a>, file: usize, finders: &'a Finders, lines: Lines<'a>, start: u64, buffers: &'b mut Buffers) -> Self {
+impl<'q, 'a, 'b> Batch<'q, 'a, 'b> {
+    pub fn new(scan: &'a Scan<'q>, file: usize, finders: &'a Finders, lines: Lines<'a>, start: u64, buffers: &'b mut Buffers, memory: &'b ReadMemory<'b>) -> Self {
         let fields = scan.plan.fields.len();
+        buffers.fixed.grow_to(fields * FIXED, memory);
         buffers.fields.resize_with(fields, Default::default);
         buffers.found.places.resize_with(fields, Default::default);
         buffers.found.places.iter_mut().for_each(|places| places.resize(ROOM, 0));
         buffers.found.string_ends.resize_with(fields, Default::default);
         buffers.found.string_ends.iter_mut().for_each(|ends| ends.resize(ROOM, 0));
-        Batch { scan, finders, origin: Origin { scan, file, start }, lines, begin: 0, at: lines.start, rows: 0, failed: None, careful_until: 0, others: Others::Nowhere, left: 0, buffers }
+        Batch { scan, finders, origin: Origin { scan, file, start }, lines, begin: 0, at: lines.start, rows: 0, failed: None, careful_until: 0, others: Others::Nowhere, left: 0, buffers, memory }
     }
 
     /// Goes to the next batch, and returns how many rows it has. `None` if there are no more lines. If a line is broken, that's
@@ -443,12 +450,13 @@ impl<'a, 'b> Batch<'a, 'b> {
                 return Err(origin.misfit(column, place, value));
             }
         }
+        unescaped.count(self.memory);
         self.buffers.fields[number].converted = Some(Converted { rows: count, has_all: rows.is_none(), has_nulls });
         Ok(())
     }
 }
 
-impl Origin<'_> {
+impl Origin<'_, '_> {
     /// The error for a value that's different from those in the sample.
     fn misfit(&self, column: usize, place: usize, value: &[u8]) -> Error {
         let LineTable { facts, names, .. } = self.scan.table;
@@ -471,7 +479,7 @@ impl Origin<'_> {
     }
 }
 
-impl Columns for Batch<'_, '_> {
+impl Columns for Batch<'_, '_, '_> {
     fn all(&mut self, column: usize) -> Result<ColumnBatch> {
         self.read(column, None, false)
     }
@@ -490,6 +498,7 @@ mod tests {
     use super::*;
     use crate::{
         Engine, LineFormat, Options,
+        limit::unlimited,
         lines::{Marks, State},
         storage::InMemory,
     };
@@ -517,7 +526,7 @@ mod tests {
             table.format.explore(bytes, &scan.plan.columns, &mut marks);
             table.format.lines(bytes, State::default(), &mut marks);
             let mut buffers = Buffers::default();
-            let mut batch = Batch::new(&scan, 0, &scan.plan.finders, Lines { bytes, start, marks: &marks }, 0, &mut buffers);
+            let mut batch = Batch::new(&scan, 0, &scan.plan.finders, Lines { bytes, start, marks: &marks }, 0, &mut buffers, unlimited());
             let mut row = 0;
             while let Some(rows) = batch.next().unwrap() {
                 let [numbers, texts] = [0, 1].map(|column| batch.all(column).unwrap());

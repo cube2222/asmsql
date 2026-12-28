@@ -826,7 +826,8 @@ fn random_values() {
         };
         if count < 10 {
             println!("seed {seed}, {rows} rows: {sql}");
-            println!("{NUMBERS:?} {:?}, {TEXTS:?} {:?}", numbers.each_ref().map(|values| &values[..rows.min(5)]), texts.each_ref().map(|values| &values[..rows.min(5)]));
+            println!("{NUMBERS:?}, {TEXTS:?}");
+            (0..rows.min(40)).for_each(|row| println!("{row}: {:?} {:?}", numbers.each_ref().map(|values| values[row]), texts.each_ref().map(|values| values[row].as_deref())));
         }
         let _running = Running(format!("seed {seed}: {sql}"));
         let value = if form == Form::Subquery { Text::Case(Box::new(guard), Box::new(value), Box::new(Text::Column("t"))) } else { value };
@@ -922,6 +923,8 @@ fn rows_that_a_limit_leaves_out() {
         ("SELECT 'n' || (x + 1), y FROM t ORDER BY y LIMIT 2", &["n6 1", "n7 2"][..]),
         ("SELECT y, 'n' || (x + 1), upper('n' || (x + 1)), s || '!', 5 FROM t ORDER BY y DESC LIMIT 1 OFFSET 3", &["3 n8 N8 3! 5"]),
         ("SELECT CAST(s AS INTEGER) || 'x' FROM t WHERE y < 9 ORDER BY y LIMIT 3", &["1x", "2x", "3x"]),
+        // Nothing is sorted here, because all rows have the same key.
+        ("SELECT x + 1 FROM t WHERE k = 1 ORDER BY k LIMIT 1 OFFSET 1", &["6"]),
         // The text of a key is there already.
         ("SELECT s || k AS a, s || k || (x + 1) FROM t ORDER BY a LIMIT 1", &["11 116"]),
         // Groups.

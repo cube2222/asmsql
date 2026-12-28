@@ -10,7 +10,7 @@
 //! An error in a row that isn't in the result doesn't count. Numbers are calculated after sorting in any case, but there are three things that can fail before that:
 //!
 //! - **Text that's [made](Expr::is_made)** is like a column of the table. Here, it gets a query of its own, over the rows that are left.
-//! - **Rows that `OFFSET` skips** are made like all others if nothing is sorted. So whatever can fail gets a query of its own as well.
+//! - **Rows that `OFFSET` skips** are made like all others if nothing is sorted, or if all rows have the same key. So whatever can fail gets a query of its own as well.
 //! - **What a side of a `UNION ALL` calculates** is like a column for the query. Here, the sides return the columns for that and their number instead:
 //!
 //! ```text
@@ -23,7 +23,7 @@
 //! That happens right before a query runs. Then all rules had their chance to change it, and it's known which calculations can fail.
 
 use super::Planner;
-use crate::{Aggregate, Bounds, Column, Comparison, Expr, ExprKind, Facts, Origin, Plan, Query, Side, Type, plan::type_of_missing_keys};
+use crate::{Aggregate, Bounds, Column, Comparison, Expr, ExprKind, Facts, Origin, Plan, Query, Side, SortKey, Type, build::filter, plan::type_of_missing_keys};
 use std::collections::BTreeSet;
 
 impl Planner<'_> {
@@ -142,9 +142,11 @@ impl Plan {
         let (_, bounds) = input.known();
         let (offset, below) = if let Plan::Limit { input: below, offset, .. } = &**input { (*offset, &**below) } else { (0, &**input) };
         let is_over_table = |plan: &Plan| !plan.operators().iter().any(|operator| operator.has_own_columns());
+        let is_constant = |key: &SortKey| matches!(key.expr.simplified(&|number| bounds[number]).kind, ExprKind::Constant(_) | ExprKind::Text(_) | ExprKind::Null);
         let is_over_window = |plan: &Plan| matches!(plan.operators()[..], [.., Plan::Window { .. }] | [.., Plan::Window { .. }, Plan::Filter { .. }]);
         match below {
-            Plan::Sort { keys, .. } => {
+            // If all rows have the same keys, nothing is sorted.
+            Plan::Sort { keys, .. } if offset == 0 || !is_over_table(below) || !keys.iter().all(is_constant) => {
                 let keys: Vec<&Expr> = keys.iter().map(|key| &key.expr).collect();
                 input.split_columns(columns, carried.unwrap_or(0), &keys, &|column| column.fails_early(&keys, &bounds))
             }
@@ -234,7 +236,12 @@ impl Plan {
                 let (rows, below) = input.known();
                 (rows, kept.iter().map(|expr| of(&below, expr)).chain(functions.iter().map(|function| any(function.ty()))).collect())
             }
-            Plan::Filter { input, .. } | Plan::Sort { input, .. } | Plan::Limit { input, .. } => input.known(),
+            Plan::Filter { input, predicate } => {
+                let (rows, below) = input.known();
+                let conditions = filter::conjuncts(predicate, &|number| below[number]).concat();
+                (rows, filter::narrow(&conditions, below))
+            }
+            Plan::Sort { input, .. } | Plan::Limit { input, .. } => input.known(),
             Plan::Project { .. } => unreachable!("nothing comes after it"),
         }
     }
@@ -265,6 +272,8 @@ mod tests {
         // `OFFSET` skips rows that are made like all others.
         assert_eq!(parts("SELECT x + 1 FROM a LIMIT 10 OFFSET 5"), ["Scan Limit Project", "Stored Project"]);
         assert_eq!(parts("SELECT x + 1 FROM a WHERE k > 5 OFFSET 5"), ["Scan Filter Limit Project", "Stored Project"]);
+        assert_eq!(parts("SELECT x + 1 FROM a WHERE k = 5 ORDER BY k LIMIT 10 OFFSET 5"), ["Scan Filter Sort Limit Project", "Stored Project"]);
+        assert_eq!(parts("SELECT x + 1 FROM a ORDER BY k LIMIT 10 OFFSET 5"), ["Scan Sort Limit Project"]);
         assert_eq!(parts("SELECT x FROM a LIMIT 10 OFFSET 5"), ["Scan Limit Project"]);
         assert_eq!(parts("SELECT x + 1 FROM a LIMIT 10"), ["Scan Limit Project"]);
         // All rows need them.

@@ -70,7 +70,7 @@ Each rule is a function that looks at one query. `rules.rs` has two lists: `UP` 
 
 Two more rules prepare joins, and always run.
 
-**Not in these lists:** the [order of joins](joins-and-subqueries.md), `min`, `max` and `count` from footers (`extremes.rs`), and recursions without an end (`endless.rs`).
+**Not in these lists:** the [order of joins](joins-and-subqueries.md), `min`, `max` and `count` from footers (`extremes.rs`), and recursions without an end (`endless_after` in `recursion.rs`, and `endless.rs`).
 
 **Every plan has the same form,** and rules rely on that:
 

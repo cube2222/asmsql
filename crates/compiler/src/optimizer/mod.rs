@@ -102,8 +102,9 @@ pub enum Then {
     Store { types: Vec<Type>, columns: Vec<usize>, unless: Option<usize>, adds_to: Option<usize> },
     /// The plan is what every round of a recursion does, and reads the [last one](Origin::LastRound). It runs again and again, and its rows are added to the
     /// result `all`, which has the ones so far. The first `done` of these aren't from the last round. With `is_distinct`, only rows that aren't there yet are
-    /// added. Once there are as many as in `look_at`, something may have enough of them, see [`Planner::grew`].
-    Repeat { all: usize, done: usize, is_distinct: bool, look_at: Option<usize> },
+    /// added. Once there are as many as in `look_at`, something may have enough of them, see [`Planner::grew`]. If it gets as many new ones as in `endless_after`,
+    /// it never ends, and that's an error.
+    Repeat { all: usize, done: usize, is_distinct: bool, look_at: Option<usize>, endless_after: Option<usize> },
     /// They say what a subquery stands for.
     /// The type is that of its value.
     Constant(Wanted, Type),

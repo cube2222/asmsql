@@ -80,8 +80,8 @@ impl<'a> Execution<'a> {
 
     /// Runs all rounds that are left of a recursion, see [`Queue`].
     fn repeat(&mut self, part: &Part, planner: &mut Planner, cancel: &Cancel) -> Result<Option<(Rows, Vec<String>)>> {
-        let Then::Repeat { all, done, is_distinct, look_at } = part.then else { unreachable!("it's a recursion") };
-        let mut queue = Queue { execution: self, planner, cancel, part: part.number, all, done, is_distinct, look_at, has_started: false, is_unneeded: false, result: None };
+        let Then::Repeat { all, done, is_distinct, look_at, endless_after } = part.then else { unreachable!("it's a recursion") };
+        let mut queue = Queue { execution: self, planner, cancel, part: part.number, all, done, is_distinct, look_at, endless_after, new_rows: 0, has_started: false, is_unneeded: false, result: None };
         let outcome = match catch(|| queue.run_plan(&part.plan)) {
             Ok(is_possible) => {
                 if queue.result.is_some() {

@@ -5,17 +5,18 @@
 //! SELECT CASE WHEN x > 5 THEN (SELECT count(*) FROM r) END FROM t             only rows where `x` is larger than 5 need them
 //! ```
 //!
-//! At first, only the recursion can't run. Once that goes for everything else that's left, there are two ways around it, and both are certain:
+//! At first, only the recursion can't run. Once that goes for everything else that's left, there are three ways around it, and all of them are certain:
 //!
+//! - **Any row:** `x IN (SELECT 6 FROM r)` only asks whether `r` has any rows, so the ones that are there by now are enough.
 //! - **No match:** if the tables that are joined with it have no row that could get a match, [`Planner::drop_empty_sides`] leaves it out.
 //! - **Only a value:** an aggregate without keys always has a single row. So that's there without the recursion, and only its values fail, for every row that needs them.
 //!   Other subqueries run again for only these rows, as after any other error.
 //!
 //! None of this happens before a recursion has turned out to be endless, so it costs nothing for all others.
 
-use super::{For, Part, Planner, Running, Then, duplicates::Join};
+use super::{Finished, For, Part, Planner, Running, Then, duplicates::Join, joins::simplified};
 use crate::{
-    ColumnType, Constants, Error, Expr, ExprKind, First, JoinInput, JoinKind, JoinTree, Origin, Plan, Query, Result, Type, Wanted,
+    ColumnType, Constants, Error, Expr, ExprKind, First, JoinInput, JoinKind, JoinTree, Origin, Plan, Query, Recursion, Result, Rounds, Type, Wanted,
     plan::{Kept, Numbering, conditions_of},
 };
 use std::collections::BTreeSet;
@@ -53,6 +54,11 @@ impl Planner<'_> {
             }
         }
         let complete = || blocked.iter().copied().filter(|number| self.is_complete(*number));
+        if let Some((number, plan)) = complete().find_map(|number| Some((number, self.with_any_rows(number)?))) {
+            self.note(|_| format!("query {number} only asks whether a recursion that never ends has any rows"));
+            self.set_plan(number, plan);
+            return Ok(true);
+        }
         if let Some((reader, (rows, unneeded))) = complete().find_map(|number| Some((number, self.unchecked(number)?))) {
             self.states[reader].checked.push(rows.clone());
             let query = self.add(Query::new(rows, vec!["1".into()]));
@@ -103,16 +109,45 @@ impl Planner<'_> {
         (self.is_outdated, self.has_endless) = (true, true);
     }
 
+    /// The same query with the rows so far of recursions that have no end, wherever all that matters is whether there are any.
+    fn with_any_rows(&self, number: usize) -> Option<Plan> {
+        let mut plan = self.program.queries[number].plan.clone();
+        let Plan::Join { inputs, tree } = plan.source_mut() else { return None };
+        let numbering = Numbering::new(inputs);
+        let used: BTreeSet<usize> = tree.exprs().into_iter().flat_map(Expr::column_numbers).collect();
+        let mut is_changed = false;
+        for input in tree.only_there() {
+            let JoinInput::Table { origin, facts, .. } = &mut inputs[input] else { continue };
+            let Origin::Query(query) = *origin else { continue };
+            let Some(Recursion { rounds: Rounds::SoFar { all, .. }, .. }) = self.recursion(query).filter(|_| self.states[query].is_endless) else { continue };
+            let Finished { stored, columns, .. } = &self.results[&all];
+            if stored.facts.most_rows > 0 && used.range(numbering.columns_of(input)).next().is_none() {
+                *origin = Origin::Stored(all);
+                facts.become_exact(&stored.facts, columns);
+                is_changed = true;
+            }
+        }
+        is_changed.then_some(plan)
+    }
+
     /// Rows that weren't looked for yet, and what's unneeded if there are none.
     fn unchecked(&self, number: usize) -> Option<(Plan, Vec<usize>)> {
         let plan = &self.program.queries[number].plan;
         let Plan::Join { inputs, tree } = plan.source() else { return None };
+        // With `v.x > 5` as a condition, `r LEFT JOIN v` has no rows without a match. That can also be a condition for groups.
+        let tree = plan.conditions_for_keys().into_iter().fold(tree.clone(), JoinTree::filtered);
+        let tree = &simplified(&tree, inputs).tree;
         // All others need something that can't run, or are different in each round.
         let is_there = |origin: &Origin| matches!(origin, Origin::Table(_) | Origin::Stored(_) | Origin::Constants(_));
         let is_free = |input: usize| matches!(&inputs[input], JoinInput::Table { origin, .. } if origin.parts().into_iter().all(is_there));
         let (join, mut found) = (Join { inputs, tree, numbering: Numbering::new(inputs), used: BTreeSet::new() }, vec![]);
         tree.find_rows(&is_free, &join, &mut found);
         let on_its_own = |(tree, unneeded): (JoinTree, Vec<usize>)| {
+            if tree.tables().is_empty() {
+                let (origin, facts) = Constants::row();
+                let rows = Plan::Scan { origin, facts }.filtered(tree.into_condition());
+                return (Plan::Project { input: Box::new(rows), columns: vec![Expr::constant(1, Type::Int32)] }.with_at_most(1), unneeded);
+            }
             let own = tree.needed(inputs, &join.numbering);
             let mut kept = Kept::new(inputs, join.numbering.clone(), |input| own.contains(&input));
             let tree = tree.renumbered(&|input| kept.input(input).expect("it's one of these"), &|column| kept.column(column).expect("it's from one of these"));
@@ -137,6 +172,15 @@ impl Expr {
 }
 
 impl Plan {
+    /// What has to be true for a row of its tables, or its group is left out.
+    fn conditions_for_keys(&self) -> Vec<Expr> {
+        let before = |operator: &Plan| {
+            let Plan::Filter { input, predicate } = operator else { return vec![] };
+            predicate.conjuncts().into_iter().filter_map(|condition| input.before_grouping(condition.clone())).collect()
+        };
+        self.operators().into_iter().flat_map(before).collect()
+    }
+
     /// The same with [failing](Expr::failing) values for the first aggregates, if they are about all rows. So it doesn't need any table.
     fn without_aggregating(&self) -> Option<Plan> {
         let above = self.operators();
@@ -149,6 +193,24 @@ impl Plan {
 }
 
 impl JoinTree {
+    /// The tables that only decide whether something else has a match. How often they do that makes no difference, and nothing outside of the join sees their columns.
+    fn only_there(&self) -> Vec<usize> {
+        fn matched(tree: &JoinTree) -> Vec<usize> {
+            match tree {
+                JoinTree::Table(input) => vec![*input],
+                JoinTree::Inner { parts, .. } => parts.iter().flat_map(matched).collect(),
+                JoinTree::Other { kind: JoinKind::Full, .. } => vec![],
+                JoinTree::Other { left, .. } => [matched(left), tree.only_there()].concat(),
+            }
+        }
+        match self {
+            JoinTree::Table(_) => vec![],
+            JoinTree::Inner { parts, .. } => parts.iter().flat_map(JoinTree::only_there).collect(),
+            JoinTree::Other { kind: JoinKind::Semi | JoinKind::Anti | JoinKind::Mark(_) | JoinKind::In(..), left, right, .. } => [left.only_there(), matched(right)].concat(),
+            JoinTree::Other { left, right, .. } => [left.only_there(), right.only_there()].concat(),
+        }
+    }
+
     /// What's left of it without the tables that can't run. Every row of the whole tree is in here as well, apart from the columns that are missing. So if there's none, that has none either.
     fn reduced(&self, can_run: &dyn Fn(usize) -> bool, join: &Join) -> Option<JoinTree> {
         let is_complete = |tree: &JoinTree| tree.tables().into_iter().all(can_run);
@@ -160,15 +222,20 @@ impl JoinTree {
             _ if is_complete(self) => Some(self.clone()),
             JoinTree::Table(_) | JoinTree::Other { kind: JoinKind::Full, .. } => None,
             JoinTree::Inner { parts, on } => {
-                let parts: Vec<JoinTree> = parts.iter().filter_map(|part| part.reduced(can_run, join)).collect();
+                let (parts, constants): (Vec<JoinTree>, Vec<JoinTree>) = parts.iter().filter_map(|part| part.reduced(can_run, join)).partition(|part| !part.tables().is_empty());
                 let on = conditions_of(on);
-                let on = are_about(&on, &parts).into_iter().zip(on).filter_map(|(is_kept, condition)| is_kept.then_some(condition)).reduce(Expr::and);
-                (!parts.is_empty()).then_some(JoinTree::Inner { parts, on })
+                let on = are_about(&on, &parts).into_iter().zip(on).filter_map(|(is_kept, condition)| is_kept.then_some(condition));
+                let on = on.chain(constants.into_iter().filter_map(JoinTree::into_condition)).reduce(Expr::and);
+                // Without any tables, something like `10 = 11` can be left.
+                (!parts.is_empty() || on.is_some()).then_some(JoinTree::Inner { parts, on })
             }
             JoinTree::Other { kind: JoinKind::Semi, left, right, on } => JoinTree::pairs(left, right, on).reduced(can_run, join),
             // Without all of the right side, it isn't known which rows have a match. But no row comes from there alone.
             JoinTree::Other { kind, left, right, on } => {
                 let left = left.reduced(can_run, join)?;
+                if left.tables().is_empty() {
+                    return Some(left);
+                }
                 let mut conditions = conditions_of(on);
                 conditions.extend(if let JoinKind::In(_, value) = kind { Some(value.clone()) } else { None });
                 let is_kept = is_complete(right) && !are_about(&conditions, &[left.clone(), (**right).clone()]).contains(&false);

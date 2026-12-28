@@ -116,7 +116,7 @@ impl JoinTree {
     }
 
     /// All conditions of a single table.
-    fn into_condition(self) -> Option<Expr> {
+    pub(super) fn into_condition(self) -> Option<Expr> {
         match self {
             JoinTree::Table(_) => None,
             JoinTree::Inner { parts, on } => parts.into_iter().filter_map(JoinTree::into_condition).chain(on).reduce(Expr::and),

@@ -90,6 +90,9 @@ pub struct Queue<'q, 'a, 'p> {
     pub is_distinct: bool,
     /// With how many rows something could have enough of them.
     pub look_at: Option<usize>,
+    /// With how many new rows it certainly never ends.
+    pub endless_after: Option<usize>,
+    pub new_rows: usize,
     /// Whether everything else is there, so that rows can be added.
     pub has_started: bool,
     /// Whether nobody needs more rows.
@@ -161,12 +164,19 @@ impl Queue<'_, '_, '_> {
             let end = unsafe { state.output.offset_from(first) } as usize / width;
             self.execution.add_rows(self.all, &[&rows[written * width..end * width]], width, &series.columns)?;
             result?;
+            self.count(end - written)?;
             (read, written) = (unsafe { state.slots.cast::<i64>().offset_from(first) } as usize / width, end);
             if self.is_time_to_look() && !self.look()? {
                 break;
             }
         }
         Ok(())
+    }
+
+    /// Fails if it never ends.
+    fn count(&mut self, new_rows: usize) -> Result<()> {
+        self.new_rows += new_rows;
+        if self.endless_after.is_some_and(|rows| self.new_rows >= rows) { Err(compiler::Error::Endless.into()) } else { Ok(()) }
     }
 
     /// Whether something could have enough rows by now.
@@ -230,7 +240,6 @@ impl Queue<'_, '_, '_> {
             _ => None,
         };
         self.has_started = true;
-        let has_no_columns = self.execution.result(self.all).is_some_and(|all| all.numbers().is_empty());
         let (mut next, mut per_row) = (self.done, FIRST_GUESS);
         while let Some(rows) = self.execution.result(self.all).map(|all| all.len()).filter(|rows| next < *rows) {
             if stop.is_stopped() {
@@ -270,11 +279,7 @@ impl Queue<'_, '_, '_> {
             }
             next += count;
             self.add(workers, output, &mut seen)?;
-            // If no column is stored, the second part doesn't use any. Here, each row comes from a single one of the last round, without aggregates, window functions
-            // or a limit in between. So all of them make as many rows as this one did, and there's never a round without any. With `UNION`, all columns are stored.
-            if has_no_columns && self.look_at.is_none() && self.execution.result(self.all).is_some_and(|all| all.len() > rows) {
-                return Err(compiler::Error::Endless.into());
-            }
+            self.count(self.execution.result(self.all).map_or(0, |all| all.len() - rows))?;
             if self.is_time_to_look() && !self.look()? {
                 break;
             }

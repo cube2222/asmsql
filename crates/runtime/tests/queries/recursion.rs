@@ -331,7 +331,7 @@ fn memory_and_cancelling() {
     assert!(matches!(run(&engine, grows), Err(runtime::Error::QueryMemory(_))));
     // Generated code goes from round to round in the first one, and all rounds run at once in the second one. Each round of the last one is planned.
     let engine = Engine::new(Options { threads: 2, query_memory: 4 << 30, ..Default::default() });
-    for stays in ["SELECT 1 UNION ALL SELECT 1 - n FROM r", "SELECT 'a' UNION ALL SELECT reverse(n) FROM r", "SELECT 1 UNION ALL SELECT max(n) OVER () FROM r"] {
+    for stays in ["SELECT 1 UNION ALL SELECT 1 - n FROM r WHERE n < 5", "SELECT 'a' UNION ALL SELECT reverse(n) FROM r WHERE n < 'b'", "SELECT 1 UNION ALL SELECT max(n) OVER () FROM r"] {
         let cancel = Cancel::new();
         let start = Instant::now();
         let result = std::thread::scope(|scope| {
@@ -570,6 +570,83 @@ fn rounds_without_columns() {
     }
 }
 
+/// Ways to run rounds: all at once, some or all of them one by one.
+fn ways_to_run_rounds(query_memory: usize) -> Vec<Engine> {
+    let ways = [(None, false), (Some(1), false), (Some(3), false), (None, true)];
+    let engine = |(first_rounds, is_planned): (Option<usize>, bool)| {
+        let without = is_planned.then_some(Optimization::RoundsAtOnce).into_iter().collect();
+        Engine::new(Options { threads: 2, query_memory, optimizer: OptimizerOptions { first_rounds, without, ..Default::default() }, ..Default::default() })
+    };
+    ways.into_iter().map(engine).collect()
+}
+
+/// What's in a row makes no difference for how many come from it, so there's never an end. That's an error before the memory is full, also if all columns are needed.
+#[test]
+fn rounds_that_always_go_on() {
+    let v = "v (x) AS (VALUES (1), (2))";
+    let recursions = [
+        "SELECT 3, m FROM r",
+        "SELECT n, m FROM r",
+        "SELECT m, n FROM r",
+        // They fail after billions of rounds.
+        "SELECT n + 1, m FROM r",
+        "SELECT n, m + x FROM r, v",
+        "SELECT n, x FROM r JOIN v ON x > 1",
+        "SELECT n, x FROM r LEFT JOIN v ON x > 10",
+        // It's a condition about a column that stays the same.
+        "SELECT n, m + 1 FROM r WHERE n < 5",
+        "SELECT n, m + 1 FROM r JOIN v ON x = n",
+        "SELECT n, m FROM r WHERE n NOT IN (SELECT x + 5 FROM v) AND EXISTS (SELECT * FROM v WHERE x > 1)",
+        "SELECT a.n, b.m FROM r AS a, r AS b",
+        "SELECT a.n, b.m + 1 FROM r AS a JOIN r AS b ON true WHERE EXISTS (SELECT * FROM v WHERE x > 1)",
+    ];
+    for engine in ways_to_run_rounds(50 << 20) {
+        for next in recursions {
+            let run = |select: &str| run(&engine, &format!("WITH RECURSIVE {v}, r (n, m) AS (SELECT 1, 2 UNION ALL {next}) {select}"));
+            for select in ["SELECT count(*) FROM r", "SELECT n FROM r", "SELECT n, m FROM r ORDER BY m", "SELECT sum(n) FROM r", "SELECT m, count(*) FROM r GROUP BY m", "SELECT max(n + m + x) FROM r, v"] {
+                let result = run(select);
+                assert!(matches!(result, Err(runtime::Error::Compiler(Error::Endless))), "{select} with {next}: {:?}", result.map(|result| result.rows.len()));
+            }
+            assert_eq!(rows(&run("SELECT count(*), min(n) FROM (SELECT n, m FROM r LIMIT 100) AS t").unwrap())[0][0], Some(100), "{next}");
+            assert_eq!(rows(&run("SELECT count(*) FROM v WHERE EXISTS (SELECT * FROM r WHERE m > 0)").unwrap()), [[Some(2)]], "{next}");
+        }
+    }
+    // Enough rows for something that needs many of them.
+    let numbers = "WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r)";
+    assert_eq!(rows(&run(&engine(), &format!("{numbers} SELECT count(*), max(n) FROM (SELECT n FROM r LIMIT 1000000) AS t")).unwrap()), [[Some(1_000_000); 2]]);
+}
+
+/// These look similar, but they end.
+#[test]
+fn rounds_that_do_not_go_on() {
+    let v = "v (x) AS (VALUES (1), (2))";
+    let recursions = [
+        ("UNION SELECT 3, m FROM r", 2),
+        ("UNION SELECT n % 3 + 1, m FROM r", 3),
+        ("UNION SELECT n, x FROM r, v", 2),
+        // The columns change places, so what's true for a row may not be true for the next one.
+        ("UNION ALL SELECT m, n FROM r WHERE n < 2", 2),
+        ("UNION ALL SELECT m, n FROM r JOIN v ON x = n AND x < m", 2),
+        ("UNION ALL SELECT n, m FROM r WHERE n > m", 1),
+        ("UNION ALL SELECT n, m + 1 FROM r WHERE n < 5 AND m < 10", 9),
+        ("UNION ALL SELECT n + 1, m FROM r WHERE m < 5 AND n < 4", 4),
+        ("UNION ALL SELECT x, n FROM r JOIN v ON x = n + 1", 2),
+        ("UNION ALL SELECT n, m FROM r, v WHERE x > 10", 1),
+        ("UNION ALL SELECT n, m FROM r WHERE NOT EXISTS (SELECT * FROM v WHERE x > 1)", 1),
+        ("UNION ALL SELECT n, m FROM r WHERE n NOT IN (SELECT x FROM v)", 1),
+        ("UNION ALL SELECT a.n + 1, b.m FROM r AS a, r AS b WHERE a.n < 4", 4),
+        ("UNION ALL SELECT a.n, b.n FROM r AS a JOIN r AS b ON a.n < b.m", 2),
+    ];
+    for engine in ways_to_run_rounds(50 << 20) {
+        for (next, expected) in &recursions {
+            for select in ["SELECT count(*) FROM r", "SELECT count(n + m) FROM r"] {
+                let result = run(&engine, &format!("WITH RECURSIVE {v}, r (n, m) AS (SELECT 1, 2 {next}) {select}"));
+                assert_eq!(rows(&result.unwrap_or_else(|error| panic!("{next}: {error}"))), [[Some(*expected)]], "{next}");
+            }
+        }
+    }
+}
+
 /// Strings of stored results count as well, for as long as these are there.
 #[test]
 fn memory_of_strings() {
@@ -672,7 +749,7 @@ fn tables_that_are_too_large_to_store() {
 const ENDLESS: &str = "WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT 1 FROM r), s (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 3), v (x) AS (VALUES (1), (2))";
 
 /// These have a result in PostgreSQL, which is the second value, with all rows in order. Something else shows that they don't need all rows of `r`, but often only once it has run.
-const NOT_NEEDED: [(&str, &str); 63] = [
+const NOT_NEEDED: [(&str, &str); 87] = [
     // Another table has no rows, or none that could have a match.
     ("SELECT count(*) FROM r, (SELECT x FROM v WHERE x > 10) AS e", "0"),
     ("SELECT count(*) FROM (SELECT x FROM v WHERE x > 10) AS e LEFT JOIN r ON true", "0"),
@@ -725,7 +802,33 @@ const NOT_NEEDED: [(&str, &str); 63] = [
     ("SELECT x FROM v WHERE x > (SELECT count(*) FROM (SELECT x FROM r, v WHERE x > 10) AS q)", "1|2"),
     ("SELECT * FROM (SELECT x, (SELECT count(*) FROM (SELECT CASE WHEN x > 5 THEN (SELECT count(*) FROM r) END AS c FROM v AS w) AS q) AS c FROM v) AS p", "1,2|2,2"),
     ("SELECT x FROM v WHERE EXISTS (SELECT * FROM v AS w WHERE w.x > v.x AND (w.x < 5 OR w.x < (SELECT count(*) FROM r)))", "1"),
+    // Any row of `r` is enough.
+    ("SELECT x FROM v WHERE x IN (SELECT 6 FROM r)", ""),
+    ("SELECT x FROM v WHERE x IN (SELECT 2 FROM r)", "2"),
+    ("SELECT x FROM v WHERE x = ANY (SELECT 2 FROM r)", "2"),
+    ("SELECT x FROM v WHERE (x, 2) IN (SELECT 2, 2 FROM r)", "2"),
+    ("SELECT (SELECT count(*) FROM v WHERE x IN (SELECT 2 FROM r))", "1"),
+    ("SELECT x, EXISTS (SELECT * FROM r WHERE x > 1) FROM v", "1,false|2,true"),
+    ("SELECT x FROM v WHERE EXISTS (SELECT * FROM r WHERE x > 1)", "2"),
+    ("SELECT x, (SELECT count(*) FROM v AS w WHERE w.x > v.x AND EXISTS (SELECT * FROM r WHERE w.x > 1)) FROM v", "1,1|2,0"),
+    ("SELECT count(*) FROM (SELECT 10 AS x FROM r) AS p WHERE x IN (SELECT 11 FROM r)", "0"),
+    // A condition rules out all rows without a match, so there are none if `v` has none that fit.
+    ("SELECT y FROM (SELECT v.x AS y FROM r LEFT JOIN v ON v.x > 5) AS p GROUP BY y HAVING y > 0", ""),
+    ("SELECT count(*) FROM (SELECT v.x AS y FROM r LEFT JOIN v ON v.x > 5) AS p WHERE y > 0", "0"),
+    ("SELECT y FROM (SELECT v.x AS y FROM (SELECT 3 AS z FROM r) AS q LEFT JOIN v ON v.x = z) AS p GROUP BY y HAVING y < (SELECT count(*) FROM v)", ""),
+    ("SELECT y FROM (SELECT v.x AS y FROM v FULL JOIN (SELECT 8 AS z FROM r) AS q ON z = v.x) AS p WHERE y > 10", ""),
+    ("SELECT y FROM (SELECT z AS y FROM v RIGHT JOIN (SELECT 8 AS z FROM r) AS q ON true) AS p GROUP BY y HAVING y < (SELECT count(*) FROM v)", ""),
+    ("SELECT y FROM (SELECT v.x AS y FROM r LEFT JOIN v ON v.x > 5) AS p GROUP BY y HAVING y < (SELECT count(*) FROM r)", ""),
+    ("SELECT y FROM (SELECT z AS y FROM r LEFT JOIN (SELECT 9 AS z FROM r) AS q ON z > 9) AS p WHERE y < 5", ""),
     // These don't finish in PostgreSQL, but nothing needs `r` here either.
+    ("SELECT x FROM v WHERE x NOT IN (SELECT 6 FROM r)", "1|2"),
+    ("SELECT x FROM v WHERE x NOT IN (SELECT 2 FROM r)", "1"),
+    ("SELECT x FROM v WHERE x NOT IN (SELECT NULL::INTEGER FROM r)", ""),
+    ("SELECT x, x IN (SELECT 2 FROM r), x IN (SELECT NULL::INTEGER FROM r) FROM v", "1,false,NULL|2,true,NULL"),
+    ("SELECT x FROM v WHERE NOT EXISTS (SELECT * FROM r WHERE x > 1)", "1"),
+    ("SELECT x FROM v WHERE EXISTS (SELECT * FROM r, v AS w WHERE w.x = v.x + 1)", "1"),
+    ("SELECT x FROM v WHERE x IN (SELECT w.x + 1 FROM r LEFT JOIN v AS w ON true)", "2"),
+    ("SELECT v.x, z FROM v FULL JOIN (SELECT 8 AS z FROM r) AS q ON z = v.x WHERE v.x > 1", "2,NULL"),
     ("SELECT count(*) FROM r, v WHERE EXISTS (SELECT * FROM v AS w WHERE w.x = v.x + 5)", "0"),
     ("SELECT count(*) FROM r, (SELECT x FROM v EXCEPT SELECT x FROM v) AS e", "0"),
     ("SELECT count(*) FROM v LEFT JOIN r ON x > 10", "2"),
@@ -749,7 +852,7 @@ const NOT_NEEDED: [(&str, &str); 63] = [
 ];
 
 /// These need every row, or are an error although they could do without some.
-const NEEDED: [&str; 24] = [
+const NEEDED: [&str; 29] = [
     "SELECT count(*) FROM r",
     "SELECT count(*) FROM r, v",
     "SELECT x, (SELECT count(*) FROM r) FROM v",
@@ -775,6 +878,12 @@ const NEEDED: [&str; 24] = [
     "SELECT count(*) FROM v WHERE x NOT IN (SELECT count(*) FROM r)",
     // Only the later rounds need `r`.
     "SELECT count(*) FROM (WITH RECURSIVE q (n) AS (SELECT 1 UNION ALL SELECT q.n + 1 FROM q LEFT JOIN r ON q.n > 3 WHERE q.n < 6) SELECT n FROM q) AS t",
+    // Not every value has a match, or a row without one stays.
+    "SELECT x FROM v WHERE x IN (SELECT n FROM r)",
+    "SELECT count(*) FROM (SELECT v.x AS y FROM r LEFT JOIN v ON v.x > 1) AS p WHERE y > 0",
+    "SELECT count(*) FROM (SELECT v.x AS y FROM r LEFT JOIN v ON v.x > 5) AS p WHERE y > 0 OR y IS NULL",
+    "SELECT count(*) FROM r WHERE n IN (SELECT 1 FROM r)",
+    "SELECT max(x) FROM v, r",
     // There could be a result for these, but it wouldn't be the one of a single row.
     "SELECT count(*) FROM (SELECT count(*) AS c FROM r, v GROUP BY x) AS q",
     "SELECT count(*) FROM (SELECT count(*) AS c FROM r GROUP BY GROUPING SETS ((), ())) AS q",

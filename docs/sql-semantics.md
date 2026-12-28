@@ -246,5 +246,5 @@ Everybody reads an empty field in CSV as null, and also `""`.
 - With an `ORDER BY`, a window's frame ends at the last row with the same key by default. So `last_value` isn't the last one of the partition.
 - Lists start at 1, a place outside is null, and `a[2:3]` includes both ends. `[1, NULL] = [1, NULL]` is true. Several `unnest` in `SELECT` go side by side.
 - `INTERSECT` comes before `UNION` and `EXCEPT`.
-- A recursion without an end stops if a `LIMIT` around it has enough.
+- A recursion without an end stops if a `LIMIT` around it has enough. Otherwise, the others run until the memory or the disk is full, or until somebody stops them. We return an error right away if a row leads to the same number of new ones whatever is in it.
 - Any number of conditions can have `AND` or `OR` in between. Other expressions can only be so deep: 1,000 levels with DuckDB and us, and somewhere between 3,000 and 10,000 in PostgreSQL. DataFusion [crashes](other_engine_bugs.md#very-long-conditions-end-the-process).

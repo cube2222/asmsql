@@ -37,6 +37,12 @@ const STORING_ROW: Duration = Duration::from_nanos(3);
 /// Tables that take less than this are always stored, because planning a round takes about as long.
 const STORING_FEW: Duration = Duration::from_micros(500);
 
+/// If a recursion has no end, but something in it can fail, it gets this many rows to do that. That's a matter of milliseconds.
+const ROWS_TO_FAIL: usize = 1 << 17;
+
+/// The same if each round has to be planned.
+const ROUNDS_TO_FAIL: usize = 100;
+
 /// A query that may not need all rounds of the recursions that it reads.
 pub(super) struct Early {
     /// The queries for these recursions, each of them once.
@@ -101,7 +107,7 @@ impl Planner<'_> {
     /// Makes the query for the next round, if everything else is there. Returns whether there's a new one.
     pub(super) fn start_round(&mut self, number: usize) -> bool {
         let Some(Recursion { id, next, is_distinct, rounds: Rounds::SoFar { all, last, next: None } }) = self.recursion(number) else { return false };
-        if self.run_at_once(number) || !self.queries_for_all_rounds(next).is_empty() {
+        if self.states[number].is_endless || self.run_at_once(number) || !self.queries_for_all_rounds(next).is_empty() {
             return false;
         }
         // There can be millions of rounds, so those of the last one have to go.
@@ -231,7 +237,7 @@ impl Planner<'_> {
                     let rows = |part: usize| self.results[&part].stored.facts.most_rows;
                     let mut plan = self.program.queries[next].plan.clone();
                     plan.last_round_comes_last();
-                    let part = Part { number: self.parts, plan, first_of_each: None, is_repeated: false, enough: None, then: Then::Repeat { all, done: rows(all) - rows(last), is_distinct, look_at: self.first_look(number) } };
+                    let part = Part { number: self.parts, plan, first_of_each: None, is_repeated: false, enough: None, then: Then::Repeat { all, done: rows(all) - rows(last), is_distinct, look_at: self.first_look(number), endless_after: self.endless_after(number) } };
                     return Some((part, Running { of: For::Rounds(number), columns: vec![], can_fail, rows: 0 }));
                 }
                 queries.sort_by_key(|query| self.likely_rows(*query));
@@ -275,6 +281,8 @@ impl Planner<'_> {
         self.set_rounds(number, Rounds::SoFar { all: first, last: part, next: None });
         if is_last {
             self.finish_query(number, first);
+        } else if let (Rounds::SoFar { .. }, Some(rows)) = (rounds, self.endless_after(number)) {
+            self.states[number].is_endless = rows == 1 || self.results[&first].stored.facts.most_rows >= rows || self.states[number].rounds.0 >= ROUNDS_TO_FAIL;
         }
     }
 
@@ -292,6 +300,51 @@ impl Planner<'_> {
             false
         };
         self.order().into_iter().any(is_within)
+    }
+
+    // ---- Without an end ----
+
+    /// After how many new rows a recursion certainly has no end, and has to be stopped, because something needs all of its rows. `None` if it could have one.
+    ///
+    /// It has none if a row makes the same number of new ones whatever is in it. Then each round has rows if the one before has some, also with other tables,
+    /// because these are the same in all rounds. The columns that decide about it may also stay the same from round to round:
+    ///
+    /// ```text
+    /// SELECT n + 1 FROM r                         one new row for each
+    /// SELECT n + 1 FROM r, t WHERE t.x > 5        as many as there are in `t`. If the first round has any, so do all others
+    /// SELECT n, x + 1 FROM r WHERE n < 5          if this is true for a row, it's also true for the one that comes from it
+    /// ```
+    ///
+    /// With `UNION`, there may be no other rows at some point. And if a calculation fails, that ends it as well. There's no result either way, but if that happens
+    /// soon, it says more about what's wrong.
+    fn endless_after(&self, number: usize) -> Option<usize> {
+        let Recursion { id, next, is_distinct, .. } = self.recursion(number)?;
+        let Query { plan, outputs, .. } = &self.program.queries[next];
+        if is_distinct || self.first_look(number).is_some() || self.queries_of_round(next) != [next] || !plan.is_about_rows() {
+            return None;
+        }
+        let (tables, inputs, columns) = (plan.tables(), plan.numbers_of_tables(), plan.columns_of_tables());
+        let last: Vec<usize> = (0..tables.len()).filter(|table| tables[*table].0.parts().contains(&&Origin::LastRound(id))).collect();
+        if last.iter().any(|table| *tables[*table].0 != Origin::LastRound(id)) {
+            return None;
+        }
+        let stays = |column: usize| {
+            // With the name twice, a new row comes from two others.
+            let [only] = last[..] else { return false };
+            let same = outputs.binary_search(&(column - columns[only].start));
+            same.is_ok_and(|position| self.program.queries[next].columns()[position].kind == ExprKind::Column(column))
+        };
+        let makes_no_difference = |column: &usize| !last.iter().any(|table| columns[*table].contains(column)) || stays(*column);
+        let (is_only_about_matches, on) = match plan.source() {
+            Plan::Join { tree, .. } => (tree.always_goes_on(&|input| last.iter().any(|table| inputs[*table] == input)), tree.exprs()),
+            _ => (true, vec![]),
+        };
+        let filters = plan.operators().into_iter().filter_map(|operator| if let Plan::Filter { predicate, .. } = operator { Some(predicate) } else { None });
+        if !is_only_about_matches || !filters.chain(on).all(|condition| condition.column_numbers().iter().all(makes_no_difference)) {
+            return None;
+        }
+        let can_fail = (0..self.program.queries[next].names.len()).any(|column| self.can_fail(next, column));
+        Some(if can_fail { ROWS_TO_FAIL } else { 1 })
     }
 
     // ---- What's needed of a round ----
@@ -534,6 +587,16 @@ impl Plan {
 }
 
 impl JoinTree {
+    /// Whether these joins have rows for any number of rows in some tables if they have some for one of them, as long as no condition is about these.
+    fn always_goes_on(&self, is_growing: &dyn Fn(usize) -> bool) -> bool {
+        let grows = |tree: &JoinTree| tree.tables().into_iter().any(is_growing);
+        match self {
+            JoinTree::Table(_) => true,
+            JoinTree::Inner { parts, .. } => parts.iter().all(|part| part.always_goes_on(is_growing)),
+            JoinTree::Other { kind, left, right, .. } => left.always_goes_on(is_growing) && (!grows(right) || *kind == JoinKind::Semi && right.always_goes_on(is_growing)) && (*kind != JoinKind::Full || !grows(left)),
+        }
+    }
+
     /// Whether more rows in some tables can't take away any that these joins had before.
     fn only_adds(&self, is_growing: &dyn Fn(usize) -> bool) -> bool {
         let grows = |tree: &JoinTree| tree.tables().into_iter().any(is_growing);

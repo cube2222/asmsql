@@ -51,6 +51,7 @@ pub(crate) use equal::without_failing;
 pub(super) use equal::equal_sides;
 pub(super) use implied::{for_some_tables, without_common};
 pub(super) use split::is_possible;
+pub(super) use tree::simplified;
 pub(crate) use split::plan_over;
 
 use crate::{Bounds, Expr, Facts, Pipelines, Plan, StoredOrder, TextRange};

@@ -85,7 +85,50 @@ We're behind if the rows are in the order of time, which is common for events: t
 
 - **`any_value`, `first` and `last` take an `ORDER BY`,** as in DuckDB: `first(a ORDER BY b)`. `last` is `first` in the opposite order, so if rows have the same key, it's the last one in the table.
 - **In a window with an order or a frame,** `first(a)` is the same as `first_value(a)`.
-- **Without groups,** these aggregates still go through the code for groups, with a single one.
-- **No grouping before joins** for now, because the texts and places of rows would have to survive that.
+- **No grouping before joins** for these, because the texts and places of rows would have to survive that.
+- **Large rows are read again only right before a query runs** (`read_best_rows_later`). Before that, it's still a window, so that other tables can filter its rows first, as for any window.
+- **128 bits of other values** is where that starts. From 20 to 350 bits, both ways differ by at most 10 ms with 10M rows: with many groups, keeping the values is better, and with few, reading them again.
+- **Rows of a join are sorted from 1,024 bits on.** With 10 columns, groups take 8 to 27% less time than sorting. But with 47 columns and 4.3M groups, they needed more than the limit of 16 GB, and sorting didn't. No optimization may make a query fail.
+- **Without groups, `arg_max(y, x)` first looks for the largest `x`,** and then for its row. That skips most of the file twice.
+- **`DISTINCT ON (a) ... ORDER BY b` works,** as in DuckDB. PostgreSQL and DataFusion want `a` first in the order. The result is the same where they allow it.
+- **`count_if` is 0 without any rows.** It's null in DuckDB.
 
-**State:** the names and `arg_max`, `first` and so on work. (2026-12-28)
+## Measurements
+
+10M rows, 8 cores, best of several runs, in ms. "Before" is our `main`, which sorts. The queries are in `local/experiments/best_row`.
+
+| `row_number() = 1`, groups | Order in the file | Columns | DuckDB | Before | Now |
+|---|---|---|---|---|---|
+| 100 | Random | 2 | 18 | 7.3 | 6.1 |
+| | | 10 | 84 | 36 | 22 |
+| | | 50 | 516 | 269 | 155 |
+| 100,000 | Random | 2 | 41 | 25 | 14 |
+| | | 10 | 156 | 114 | 44 |
+| | | 50 | 645 | 803 | 298 |
+| 4.3M | Random | 2 | 86 | 43 | 31 |
+| | | 10 | 351 | 112 | 76 |
+| | | 50 | 1133 | 761 | 416 |
+| 100 | By time | 2 | 24 | 15 | 13 |
+| | | 10 | 57 | 123 | 14 |
+| 100,000 | By time | 2 | 47 | 35 | 21 |
+| | | 10 | 130 | 131 | 28 |
+| 4.3M | By time | 2 | 103 | 52 | 38 |
+| | | 10 | 371 | 122 | 85 |
+
+| | Groups | DuckDB | Ours |
+|---|---|---|---|
+| `DISTINCT ON`, 10 columns | 100 | 188 | 21 |
+| | 100,000 | 457 | 45 |
+| | 4.3M | 1045 | 154, before the last improvement |
+| `arg_max(a, t)` | None | 22 | 1.7 |
+| | 100 | 28 | 11 |
+| | 100,000 | 59 | 20 |
+| | 4.3M | 106 | 38 |
+| Four of them, two with text | None | 88 | 3.9 |
+| | 100 | 97 | 44 |
+| | 100,000 | 201 | 82 |
+| | 4.3M | 408 | 107 |
+
+**`GROUP BY` with `max`, `count` and `sum`** takes as long as before: 10.3 ms instead of 11.6 with 100 groups, and 20.0 with 100,000 in both.
+
+**State:** steps 1 to 3 work. (2026-12-28)

@@ -494,10 +494,10 @@ impl MemoryTable {
         Facts::exact(self.rows, self.types.iter().zip(&self.columns).map(column).collect())
     }
 
-    /// All values of a column with 64-bit numbers that are never null.
-    pub(crate) fn whole_numbers(&self, column: usize) -> impl Iterator<Item = u64> {
-        let chunks = self.columns[column].iter().flat_map(|column| &column.chunks).enumerate();
-        chunks.flat_map(|(number, chunk)| chunk.values.as_chunks().0[..MORSEL.min(self.rows - number * MORSEL)].iter().map(|bytes| u64::from_le_bytes(*bytes)))
+    /// The bytes of all values of a column with 64-bit numbers that are never null, in several pieces.
+    pub(crate) fn whole_numbers(&self, column: usize) -> Vec<&[[u8; 8]]> {
+        let chunks = self.columns[column].iter().flat_map(|column| &column.chunks);
+        chunks.zip(self.morsels(None)).map(|(chunk, rows)| &chunk.values.as_chunks().0[..rows.len()]).collect()
     }
 
     /// Leaves out the last ones if fewer rows are enough.

@@ -4,7 +4,7 @@
 use crate::{
     Cancel, Engine, MemoryColumn, MemoryTable, Result, Rows, Table, Type,
     broken::catch,
-    chosen::{ChosenRows, ChosenTable},
+    chosen::ChosenTable,
     limit::{QueryMemory, Reservation},
     recursion::Queue,
     union::UnionTable,
@@ -238,7 +238,7 @@ impl<'a> Execution<'a> {
             }
             Origin::Chosen(chosen) => {
                 let Table::Memory(places) = &*self.table(&chosen.by, &chosen.places) else { unreachable!("results are in memory") };
-                Arc::new(Table::Chosen(ChosenTable { table: self.table(&chosen.of, facts), rows: ChosenRows::new(places.whole_numbers(0)) }))
+                Arc::new(Table::Chosen(ChosenTable::new(self.table(&chosen.of, facts), &places.whole_numbers(0), self.engine.options.threads)))
             }
             // Its rows come from somewhere else, so it only has columns.
             Origin::LastRound(_) => Arc::new(MemoryTable::without_rows(&[], &facts.columns.iter().map(|column| column.ty).collect::<Vec<_>>()).into()),

@@ -7,7 +7,7 @@ use crate::{
     sink::{BATCH, Sink},
 };
 use compiler::{ColumnBatch, ColumnType, Facts, PLACES_IN_MORSEL, PipelineColumn, ROWS_PER_STEP};
-use std::{collections::HashMap, ops::Range, sync::Arc};
+use std::{ops::Range, sync::{Arc, atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed}}};
 
 pub struct ChosenTable {
     /// Where the rows are from. It isn't made of others.
@@ -16,6 +16,16 @@ pub struct ChosenTable {
 }
 
 impl ChosenTable {
+    /// See [`ChosenRows::new`].
+    pub fn new(table: Arc<Table>, places: &[&[[u8; 8]]], threads: usize) -> Self {
+        let rows = match &*table {
+            Table::Memory(table) => ChosenRows::new(places, table.morsels(None).map(|rows| rows.len()), threads),
+            Table::Parquet(table) => ChosenRows::new(places, table.sizes(), threads),
+            _ => unreachable!("only these can be read again fast enough"),
+        };
+        ChosenTable { table, rows }
+    }
+
     pub fn facts(&self) -> Facts {
         let facts = self.table.facts();
         Facts { most_rows: self.rows.count.min(facts.most_rows), estimated_rows: compiler::Estimate(self.rows.count), ..facts }
@@ -25,44 +35,54 @@ impl ChosenTable {
 /// The rows of a table that are needed.
 pub struct ChosenRows {
     count: usize,
-    /// For each morsel that has some, a bit for each of its rows, up to the last one that's needed.
-    morsels: HashMap<usize, Vec<u64>>,
+    /// A bit for each row of the table. Those of a morsel start at one of these words, and after the last one, there's the end.
+    bits: Vec<AtomicU64>,
+    starts: Vec<usize>,
 }
 
+/// With fewer rows, other threads would take longer to start than what they save.
+const MANY: usize = 100_000;
+
 impl ChosenRows {
-    /// Takes the [places](compiler::ExprKind::Place) of different rows, in any order.
-    pub fn new(places: impl Iterator<Item = u64>) -> Self {
-        let mut rows = ChosenRows { count: 0, morsels: HashMap::new() };
-        for place in places {
-            let (morsel, row) = ((place >> PLACES_IN_MORSEL) as usize, (place & ((1 << PLACES_IN_MORSEL) - 1)) as usize);
-            let bits = rows.morsels.entry(morsel).or_default();
-            if bits.len() <= row / 64 {
-                bits.resize((row / 64 + 1).next_power_of_two(), 0);
+    /// `places` are the [places](compiler::ExprKind::Place) of different rows in several pieces, in any order. `morsels` says how many rows each morsel has.
+    pub fn new(places: &[&[[u8; 8]]], morsels: impl Iterator<Item = usize>, threads: usize) -> Self {
+        let mut starts = vec![0];
+        morsels.for_each(|rows| starts.push(starts[starts.len() - 1] + rows.div_ceil(64)));
+        let bits: Vec<AtomicU64> = (0..starts[starts.len() - 1]).map(|_| AtomicU64::new(0)).collect();
+        let count = places.iter().map(|places| places.len()).sum();
+        let next = AtomicUsize::new(0);
+        let set = || while let Some(places) = places.get(next.fetch_add(1, Relaxed)) {
+            for place in places.iter().map(|place| u64::from_le_bytes(*place)) {
+                let (morsel, row) = ((place >> PLACES_IN_MORSEL) as usize, (place & ((1 << PLACES_IN_MORSEL) - 1)) as usize);
+                bits[starts[morsel] + row / 64].fetch_or(1 << (row % 64), Relaxed);
             }
-            bits[row / 64] |= 1 << (row % 64);
-            rows.count += 1;
-        }
-        rows
+        };
+        std::thread::scope(|scope| {
+            let others = if count < MANY { 0 } else { threads.min(places.len()) - 1 };
+            (0..others).for_each(|_| _ = scope.spawn(set));
+            set();
+        });
+        ChosenRows { count, bits, starts }
     }
 
-    pub fn count(&self) -> usize {
-        self.count
+    fn bits(&self, morsel: usize) -> &[AtomicU64] {
+        &self.bits[self.starts[morsel]..self.starts[morsel + 1]]
     }
 
     /// Whether anything of a morsel is needed.
     pub fn has_any(&self, morsel: usize) -> bool {
-        self.morsels.contains_key(&morsel)
+        self.bits(morsel).iter().any(|word| word.load(Relaxed) != 0)
     }
 
     /// `columns` are those of the scan.
     pub fn of_morsel<'a>(&'a self, morsel: usize, columns: &'a [PipelineColumn]) -> OfMorsel<'a> {
-        OfMorsel { bits: self.morsels.get(&morsel).map_or(&[], |bits| bits), rows: vec![], columns, picked: columns.iter().map(|_| Picked::default()).collect() }
+        OfMorsel { bits: self.bits(morsel), rows: vec![], columns, picked: columns.iter().map(|_| Picked::default()).collect() }
     }
 }
 
 /// Those of a single morsel, while it's read.
 pub struct OfMorsel<'a> {
-    bits: &'a [u64],
+    bits: &'a [AtomicU64],
     /// Their numbers in the current batch, followed by some zeros.
     rows: Vec<u32>,
     columns: &'a [PipelineColumn],
@@ -79,7 +99,7 @@ impl OfMorsel<'_> {
         self.rows.clear();
         let words = self.bits.iter().enumerate().take(place.end.div_ceil(64)).skip(place.start / 64);
         for (number, word) in words {
-            let (first, mut word) = (number * 64 - place.start, *word);
+            let (first, mut word) = (number * 64 - place.start, word.load(Relaxed));
             while word != 0 {
                 self.rows.push((first + word.trailing_zeros() as usize) as u32);
                 word &= word - 1;

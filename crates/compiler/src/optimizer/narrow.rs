@@ -104,7 +104,11 @@ impl Planner<'_> {
         let (plan, connections) = (&self.program.queries[number].plan, self.states[number].connections.as_ref()?);
         let tables = plan.tables();
         for Narrowing { table, subquery, .. } in connections.narrowings(&self.are_subqueries(plan)) {
-            let ((origin @ Origin::Table(_), facts), (Origin::Query(query), _)) = (tables[table], tables[subquery]) else { continue };
+            let ((origin @ Origin::Table(_), facts), (Origin::Query(query), of_subquery)) = (tables[table], tables[subquery]) else { continue };
+            // Nothing can be filtered before a single group.
+            if of_subquery.most_rows <= 1 {
+                continue;
+            }
             let (rows, conditions, work) = (facts.estimated_rows.0, &connections.tables[table].filter, self.work_of(*query));
             let is_adaptive = self.options.filters == SubqueryFilters::Adaptive;
             let is_worth_it = !conditions.is_empty() && rows <= work.rows;

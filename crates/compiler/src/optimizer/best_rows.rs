@@ -10,14 +10,26 @@
 //! ```
 //!
 //! In the second way, everything but `k` and `x` is only read for the rows of the result. That needs a table where they can be found again. If the rows are from a
-//! join, there's only the first way.
+//! join, there's only the first way, and sorting if they are large.
+//!
+//! Without groups, it's enough to look for the best key first. `min` and `max` can skip most of a file that says how large its values are, and so can the condition:
+//!
+//! ```text
+//! SELECT arg_max(y, x) FROM t
+//!
+//! query 1: SELECT max(x) FROM t WHERE y IS NOT NULL AND x IS NOT NULL
+//! query 0: SELECT arg_max(y, x) FROM t WHERE x = 5.5
+//! ```
 
-use super::Planner;
-use crate::{Aggregate, BestRow, Bounds, Chosen, Expr, ExprKind, Facts, Origin, Plan, Query, SortKey, Type, WindowFunction, WindowValue, build::filter::ranges};
+use super::{Optimization, Planner};
+use crate::{Aggregate, BestRow, Bounds, Chosen, Column, Comparison, Expr, ExprKind, Facts, JoinInput, JoinTree, Origin, Plan, Query, SortKey, Type, WindowFunction, WindowValue, build::filter::ranges};
 
 /// How many bits of other values groups keep at most, if they could also be read later. Every value costs something for each row that's better than those before,
 /// and when groups are merged. But reading a column again has to go through all of its pages, if most of them have a row that's needed.
 const MOST_KEPT: usize = 128;
+
+/// The same if they can't. With larger rows, sorting takes about as long, but less memory: with many groups, every row can be one of its own until they are merged.
+const MOST_KEPT_OTHERWISE: usize = 1024;
 
 /// What a text counts as. Its bytes are copied for every row that's better than those before.
 const BITS_OF_TEXT: usize = 256;
@@ -25,27 +37,88 @@ const BITS_OF_TEXT: usize = 256;
 impl Planner<'_> {
     pub(super) fn find_best_rows(&mut self, number: usize) -> bool {
         let query = &self.program.queries[number];
-        let Some(best) = BestOfPartitions::of(&query.plan).filter(|_| query.first_of_each.is_none()) else { return false };
-        let can_read_again = match best.input.source() {
-            // There may only be filters in between.
-            Plan::Scan { origin, .. } if best.input.is_about_table() => match origin {
-                Origin::Table(table) => !self.sources[*table].is_slow && self.sources[*table].is_repeatable,
-                Origin::Stored(_) => true,
-                // It's better to wait for its result.
-                Origin::Query(_) => return false,
-                _ => false,
-            },
+        let Some(best) = BestOfPartitions::of(&query.plan).filter(|_| query.first_of_each.is_none()) else { return self.find_best_key(number) };
+        // It's better to wait for the result of a query, because that can be read again.
+        let is_of_query = matches!(best.input.source(), Plan::Scan { origin: Origin::Query(_), .. }) && best.input.is_about_table();
+        if is_of_query || self.is_too_large(&best) {
+            return false;
+        }
+        let plan = best.kept_by_groups();
+        self.set_plan(number, plan);
+        true
+    }
+
+    /// The second way, for a query that would run next. Before that, other rules can still filter its table by what it's joined with.
+    pub(super) fn read_best_rows_later(&mut self, number: usize) -> bool {
+        let query = &self.program.queries[number];
+        if self.options.without.contains(&Optimization::BestRows) || !query.plan.queries().is_empty() {
+            return false;
+        }
+        let Some(best) = BestOfPartitions::of(&query.plan).filter(|best| query.first_of_each.is_none() && self.can_read_again(best.input) && self.is_too_large(best)) else { return false };
+        let places = Query::new(best.places(), vec!["place".into()]);
+        let rows = best.at_places(self.program.queries.len());
+        let places = self.add(places);
+        self.set_plan(number, rows);
+        self.note(|_| format!("query {number} only reads the best rows, at the places that query {places} finds"));
+        true
+    }
+
+    /// Whether it's probably better if groups don't keep all of the best rows.
+    fn is_too_large(&self, best: &BestOfPartitions) -> bool {
+        best.bits() > self.options.most_kept.unwrap_or(if self.can_read_again(best.input) { MOST_KEPT } else { MOST_KEPT_OTHERWISE })
+    }
+}
+
+impl Planner<'_> {
+    /// Whether some rows of a table can be read once more, and there are only filters above it.
+    fn can_read_again(&self, plan: &Plan) -> bool {
+        match plan.source() {
+            Plan::Scan { origin: Origin::Table(table), .. } => plan.is_about_table() && !self.sources[*table].is_slow && self.sources[*table].is_repeatable,
+            Plan::Scan { origin: Origin::Stored(_), .. } => plan.is_about_table(),
+            _ => false,
+        }
+    }
+
+    /// If there's a single group, and all that it needs is one row.
+    fn find_best_key(&mut self, number: usize) -> bool {
+        let operators = self.program.queries[number].plan.operators();
+        let Some((position, Plan::Aggregate { input, keys, sets, aggregates })) = operators.iter().enumerate().find(|(_, operator)| matches!(operator, Plan::Aggregate { .. })) else { return false };
+        let rows: Vec<&BestRow> = aggregates.iter().filter_map(|aggregate| if let Aggregate::Best(best) = aggregate { Some(&**best) } else { None }).collect();
+        let (Plan::Scan { origin, facts }, [BestRow { order, .. }, ..]) = (input.source(), &rows[..]) else { return false };
+        // Without nulls, more of them are about the same row.
+        let when = |row: &BestRow| row.when.as_ref().map(|when| when.simplified(&|number| facts.of(number))).filter(|when| when.kind != ExprKind::Constant(1));
+        let is_same = rows.len() == aggregates.len() && rows.iter().all(|row| row.order == *order && when(row) == when(rows[0]));
+        let (first, when) = (&order[0], when(rows[0]));
+        // Null would be the best key if there's nothing else.
+        let is_present = !facts.bounds(&first.expr).nullable || when.iter().flat_map(|when| when.conjuncts()).any(|condition| *condition == first.expr.clone().is_present());
+        let is_simple = |expr: &Expr| expr.inputs().iter().all(|input| matches!(input.kind, ExprKind::Column(_)));
+        let filter = input.table_filter();
+        if !keys.is_empty() || !sets.is_empty() || !is_same || !is_present || !self.can_read_again(input) || !is_simple(&first.expr) || !filter.is_none_or(is_simple) {
+            return false;
+        }
+        let compared = |other: Expr| {
+            let compare = if first.expr.ty.is_text() { Expr::compare_texts } else { Expr::compare };
+            compare(Comparison::Eq, first.expr.clone().ordered(), other.ordered())
+        };
+        // Whether that's what it does already.
+        let is_known = |condition: &&Expr| match (&condition.kind, compared(Expr::null(first.expr.ty)).kind) {
+            (ExprKind::Compare { op: Comparison::Eq, left, right }, ExprKind::Compare { left: key, .. }) => *left == key && right.columns().is_empty(),
             _ => false,
         };
-        if !can_read_again || best.bits() <= self.options.most_kept.unwrap_or(MOST_KEPT) {
-            let plan = best.kept_by_groups();
-            self.set_plan(number, plan);
-            return true;
+        if filter.is_some_and(|filter| filter.conjuncts().iter().any(is_known)) {
+            return false;
         }
-        let places = Query::new(best.places(), vec!["place".into()]);
-        let columns = best.at_places(self.program.queries.len());
-        self.add(places);
-        self.set_plan(number, columns);
+        let best = if first.descending { Aggregate::Max(first.expr.clone()) } else { Aggregate::Min(first.expr.clone()) };
+        let (ty, count) = (best.ty(), facts.columns.len());
+        let best = Plan::Aggregate { input: Box::new((**input).clone().filtered(when.clone())), keys: vec![], sets: vec![], aggregates: vec![best] };
+        let best = Query::new(Plan::Project { input: Box::new(best), columns: vec![Expr::column(0, ty)] }, vec!["best".into()]);
+        let inputs = [(origin.clone(), facts.clone()), (Origin::Query(self.program.queries.len()), Facts::exact(1, vec![Column::any(ty, true)]))];
+        let inputs = inputs.map(|(origin, facts)| JoinInput::Table { origin, facts, keeps_order: false });
+        let conditions = filter.into_iter().cloned().chain(when).chain([compared(Expr::column(count, ty))]);
+        let rows = Plan::Join { inputs: inputs.into(), tree: JoinTree::Inner { parts: vec![JoinTree::Table(0), JoinTree::Table(1)], on: conditions.reduce(Expr::and) } };
+        let plan = rows.then(&operators[position..], &Expr::clone);
+        self.add(best);
+        self.set_plan(number, plan);
         true
     }
 }

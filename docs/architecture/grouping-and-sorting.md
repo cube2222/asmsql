@@ -42,6 +42,23 @@ That's with 4 threads and [TPC-H](../development.md#data-and-tools) at scale fac
 - **`count(DISTINCT x)`** groups by the keys and `x`, and then these groups by the keys.
 - **`ROLLUP`** groups the rows once, by all keys. Smaller sets of keys merge the groups of a larger one.
 - **`string_agg` and `array_agg`** collect pieces in each thread, which are put together in the order of the table. With `ORDER BY` inside, rows are sorted.
+- **`arg_max`, `first` and similar ones** keep the [best row](#the-best-row-of-each-group) of each group.
+
+## The best row of each group
+
+```sql
+SELECT * FROM orders QUALIFY row_number() OVER (PARTITION BY o_custkey ORDER BY o_orderdate DESC) = 1
+```
+
+**That's a grouping, and nothing is sorted.** The same goes for `DISTINCT ON`, and for `arg_max`, `first`, `last` and `any_value`, also with an `ORDER BY` inside. (`optimizer/best_rows.rs`)
+
+1. **A group keeps one row,** packed like the ones [that are sorted](#how-sorting-runs): the keys, then the place in the table, then the other values. Only the bits are turned around, so that larger rows are better, and a group without any row has zeros.
+2. **A row is compared with that one,** usually by a single word. Only if it's better, its other values are calculated and stored. Expressions over them wait until the group is complete.
+3. **Large rows aren't kept at all.** From 128 bits on, a group only has the key and the place. Then the table is read again for the rows at these places, with a bit for each row. So parts of a file without any of them are never touched. (`chosen.rs`) That needs a table that isn't slow, or a stored result. Rows of a join are always kept.
+
+**Without groups,** `SELECT arg_max(y, x)` first looks for the largest `x` as `max(x)` does, and then for the rows that have it. Both skip most row groups, thanks to the footers.
+
+**If several rows have the same key,** the first one in the table wins, because the place is a part of the key. Rows of groups have no place, so there it can be any.
 
 ## How sorting runs
 
@@ -65,13 +82,13 @@ That's with 4 threads and [TPC-H](../development.md#data-and-tools) at scale fac
 - **Row groups with the best values come first,** going by the [footers](reading-files.md), and those that can't beat the bound aren't read. That needs a column as the first key, and nothing that can fail.
 - **`min` and `max` do the same** if a query without groups asks for nothing else. Each of them has a bound of its own, and a row group is only skipped if none of them needs it.
 - **`LIMIT` alone** returns the [first rows](../clarifications.md#order-of-rows). A morsel stops once it has enough together with those before it. For groups, any are right.
-- **`row_number() = 1`** only keeps the best row for each `PARTITION BY` key.
+- **`rank() <= 3`** and similar conditions only keep the best rows for each `PARTITION BY` key. For just the first one, there's [a faster way](#the-best-row-of-each-group).
 
 ## What's decided while the query runs, and from what
 
 - **Own table, or straight to the partitions:** groups per 100 rows, and whether one partition gets over a third of the rows
 - **Merging partitions early:** whether over half of the memory limit is used
-- **Early filtering for `row_number() = 1`:** how many rows it removes
+- **Early filtering for `rank() <= 3`:** how many rows it removes
 
 ## What's compiled at runtime
 
@@ -111,6 +128,7 @@ Mistakes here silently give wrong results, or worse:
 - **Bounds are certain.** They decide how many bits a value gets. A larger one would run into its neighbor.
 - **An empty slot is all zeros.** So every group has a number that's never 0.
 - **Generated code doesn't check for room** in tables and partitions. The runtime makes sure that any batch fits.
+- **Places are exact,** also after filtering. Otherwise, other rows would be read for the best ones.
 - **Both versions of the hash agree,** with and without SIMD. Otherwise, a group ends up in two partitions.
 - **Equal keys have equal bits,** also `NaN`s, and 0 and -0.
 - **Sorting is stable,** for window functions.
@@ -123,7 +141,7 @@ Mistakes here silently give wrong results, or worse:
 
 ## Where things are
 
-- `crates/compiler/src/build/`: `groups.rs`, `states.rs`, `order.rs`, `windows.rs`
+- `crates/compiler/src/build/`: `groups.rs`, `states.rs`, `best.rs`, `order.rs`, `windows.rs`
 - `crates/compiler/src/`: `sort.rs`, `windows.rs`, `best.rs`, `pieces.rs`
 - `crates/runtime/src/`: `groups.rs`, `sort/`, `totals.rs`, `rows.rs` (`LIMIT`)
-- `crates/runtime/tests/queries/`: `grouping_sets.rs`, `windows.rs`, `string_agg.rs`, `slow_storage.rs`
+- `crates/runtime/tests/queries/`: `grouping_sets.rs`, `windows.rs`, `string_agg.rs`, `best_rows.rs`, `slow_storage.rs`

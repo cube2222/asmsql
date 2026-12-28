@@ -66,7 +66,7 @@ pub struct OptimizerOptions {
     pub without: BTreeSet<Optimization>,
     /// How many rounds of a recursion are planned one by one, before all others [run at once](Then::Repeat). `None` decides that by how long they take.
     pub first_rounds: Option<usize>,
-    /// How many bits groups keep at most of a [best row](Optimization::BestRows) if it could also be read again. `None` is a good number.
+    /// How many bits groups keep at most of a [best row](Optimization::BestRows). If it's larger, it's read again, or the rows are sorted. `None` is a good number.
     pub most_kept: Option<usize>,
     /// Whether to say what it decided, see [`Planner::take_notes`].
     pub takes_notes: bool,
@@ -313,7 +313,7 @@ impl<'a> Planner<'a> {
                 }
                 return Ok(None);
             };
-            if let For::Result | For::Query(_) | For::Constant(_) = running.of && self.query_of(&running.of).is_some_and(|query| self.calculate_late(query)) {
+            if let For::Result | For::Query(_) | For::Constant(_) = running.of && self.query_of(&running.of).is_some_and(|query| self.calculate_late(query) || self.read_best_rows_later(query)) {
                 continue;
             }
             #[cfg(debug_assertions)]

@@ -332,6 +332,9 @@ impl<'a> Clauses<'a> {
     /// [`Self::add_windows`].
     fn keep_first_rows(&self, scope: &mut dyn Scope, level: &Level, outputs: &[Output], sort: &[SortKey], own: &[Expr]) -> Result<()> {
         let Some(ast::Distinct::On(keys)) = &self.select.distinct else { return Ok(()) };
+        if keys.is_empty() {
+            return unsupported("`DISTINCT ON ()` without any key");
+        }
         let context = scope.around().context;
         let mut partition = own.to_vec();
         for key in keys {
@@ -1268,7 +1271,7 @@ mod tests {
             "select *, a from ints",
             "select * exclude (url) from ints",
             "select ints.* from ints",
-            "select distinct on (a) a, v from ints",
+            "select distinct on () a from ints",
             "select distinct a from ints order by v",
             "select distinct a + 1 from ints order by a",
             "select distinct count(*) from ints order by sum(a)",

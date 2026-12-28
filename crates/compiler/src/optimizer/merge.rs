@@ -1,7 +1,7 @@
 //! Runs a query together with the one whose result it reads, so that nothing has to be stored in between.
 
 use super::Planner;
-use crate::{Aggregate, Expr, ExprKind, Origin, Plan, plan::with_sorted_texts};
+use crate::{Aggregate, Bounds, Expr, ExprKind, Origin, Plan, plan::with_sorted_texts};
 
 impl Planner<'_> {
     pub(super) fn merge(&mut self, number: usize) -> bool {
@@ -62,7 +62,10 @@ impl Plan {
         }
         let mut plan = below;
         if let Some(Plan::Filter { predicate, .. }) = above.first() {
-            plan = plan.with_condition(of_inner(predicate));
+            // Some of its columns can be constants, which may decide it.
+            let any = Bounds { nullable: true, ..Bounds::ANY };
+            let condition = of_inner(predicate).as_filter().simplified(&|_| any);
+            plan = if condition.kind == ExprKind::Constant(1) { plan } else { plan.with_condition(condition) };
             above.remove(0);
         }
         if let Some(keys) = sort {

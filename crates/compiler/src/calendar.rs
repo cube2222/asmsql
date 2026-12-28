@@ -54,8 +54,10 @@ impl DateFunction {
         !matches!(self, DateFunction::Year | DateFunction::Month | DateFunction::Day | DateFunction::DayOfYear)
     }
 
-    /// The results for dates within these bounds.
+    /// The results for dates within these bounds. If nothing is known about them, that's still more than any date can be.
     pub fn bounds(self, dates: Bounds) -> Bounds {
+        const FAR: i64 = 1 << 40;
+        let dates = Bounds { min: dates.min.clamp(-FAR, FAR), max: dates.max.clamp(-FAR, FAR), ..dates };
         let is_same = |function: DateFunction| function.apply(dates.min) == function.apply(dates.max);
         match self {
             DateFunction::Month if !is_same(DateFunction::Year) => Bounds::new(1, 12),
@@ -127,6 +129,18 @@ mod tests {
                     let Bounds { min, max, .. } = function.bounds(Bounds::new(min, min + len));
                     assert!(all.into_iter().all(|result| (min..=max).contains(&result)), "{function:?}");
                 }
+            }
+        }
+    }
+
+    /// All dates have a result within the bounds, also if nothing is known about them.
+    #[test]
+    fn bounds_of_any_date() {
+        use DateFunction::*;
+        for function in [Year, Month, Day, DayOfYear, StartOfYear, StartOfQuarter, StartOfMonth, AddMonths(-5), AddMonths(i32::MAX)] {
+            let Bounds { min, max, .. } = function.bounds(Bounds::ANY);
+            for date in [i32::MIN as i64, -1, 0, 19_000, i32::MAX as i64] {
+                assert!((min..=max).contains(&function.apply(date)), "{function:?} of {date}");
             }
         }
     }

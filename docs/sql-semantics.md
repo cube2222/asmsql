@@ -210,6 +210,12 @@ DataFusion has no JSON type.
 | A running sum that's too large in between | Works | Works | Wraps around | Error |
 | `lag(x, 1, 1.5)` for whole numbers | Decimal | 2 | 1 | Decimal |
 | `nth_value(x, 0)` | Error | Null | Null | Error |
+| `arg_max(a, b)`, `max_by` | Error | Leaves out rows where either is null | Error | Like DuckDB |
+| `first(a)`, `last(a)` | Error | Of the row, also null | Only as `first_value` | Like DuckDB, both names |
+| Which row `arg_max` and `row_number() = 1` take if several have the same key | Any | Any, changes between runs | Any | The first one in the table |
+| `count_if` of no rows, or only nulls | - | **Null** | - | 0 |
+| `DISTINCT ON (a)` with `ORDER BY b` | Error | Works | Error | Works |
+| `DISTINCT ON (a)` without an order | Any row | The first one | Any row | The first one in the table |
 
 ## JSON and CSV files
 

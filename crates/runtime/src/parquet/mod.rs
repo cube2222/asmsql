@@ -278,6 +278,11 @@ impl ParquetTable {
         morsels
     }
 
+    /// How many rows each row group of the table has.
+    pub(crate) fn sizes(&self) -> impl Iterator<Item = usize> {
+        self.files.iter().flat_map(|file| &file.metadata.row_groups).map(|group| group.rows)
+    }
+
     /// The row groups for that, each with the number of its file.
     fn needed(&self, scan: &Scan) -> impl Iterator<Item = (usize, usize)> {
         self.needed_for(scan, scan.enough).map(|(_, file, group)| (file, group))

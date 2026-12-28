@@ -68,6 +68,7 @@ Each rule is a function that looks at one query. `rules.rs` has two lists: `UP` 
 | `using a single row as constants` | For tables and results with one row |
 | `reading a union in place` | Doesn't store the sides of a `UNION ALL` first |
 | `leaving out sides` | Those without any row that's needed |
+| `grouping for the best rows` | Finds `row_number() = 1` and `DISTINCT ON` [without sorting](grouping-and-sorting.md#the-best-row-of-each-group) |
 | `running all rounds at once` | Doesn't plan each round of a recursion (`recursion.rs`) |
 
 Two more rules prepare joins, and always run.

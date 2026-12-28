@@ -133,6 +133,37 @@ So neither says much about frames, and tests and benchmarks for them have to be 
 
 **The largest of 1,000 rows** took us 69 ms, DataFusion 4,384, and DuckDB 6,462, though over a sorted column, which helps us. (Graviton5 with 4 cores, 2026-12-26)
 
+### The first row of each partition
+
+**DuckDB groups for `row_number() = 1`,** if there's one key in `ORDER BY`, with nulls last, and the partition only has columns ([source](https://github.com/duckdb/duckdb/blob/main/src/optimizer/topn_window_elimination.cpp), read in version 2.0.1):
+
+- **With up to two columns** besides the partition, it uses `max` or `arg_max`.
+- **With more,** the grouping only finds the file and the number of the best row. A semi join then reads the table again. With calculated columns or tables that can't be read again, all columns become a single `STRUCT` instead.
+- **With two keys or `NULLS FIRST`,** it's a window that sorts.
+- **`DISTINCT ON`** has an aggregate for each column, each with its own copy of the key as text.
+- **Equal keys:** any row wins, and it's another one in each run.
+
+**We group as well since 2026-12-28.** Before that, threads only kept the best rows of each partition, and sorted those. That was faster than DuckDB for random times, but not if rows come in the order of time, as events do, because every row is better than all before. 10M rows on a Graviton5 with 8 cores, in ms:
+
+| Groups | Order in the file | Columns | DuckDB | Sorting | Grouping |
+|---|---|---|---|---|---|
+| 100 | Random | 10 | 84 | 36 | 22 |
+| | | 50 | 516 | 269 | 155 |
+| | By time | 10 | 57 | 123 | 14 |
+| 100,000 | Random | 10 | 156 | 114 | 44 |
+| | | 50 | 645 | 803 | 298 |
+| | By time | 10 | 130 | 131 | 28 |
+| 4.3M | Random | 10 | 351 | 112 | 76 |
+| | | 50 | 1133 | 761 | 416 |
+| | By time | 10 | 371 | 122 | 85 |
+
+- **Reading large rows again** is only worth it from about 100 bits of other values on. Below that, groups keep them. Around that size, it hardly matters.
+- **A bit for each row** says what to read. With a hash map from row groups to bits, and on one thread, setting 4.3M of them took about 50 ms, more than the grouping itself. A flat bitmap that all threads fill takes hardly any time.
+- **Rows of a join** can't be read again. With 10 columns, grouping still takes 8 to 27% less time than sorting. With 47 columns and 4.3M groups, it needed more than 16 GB, because every row is copied before the groups of all threads are merged. Sorting needed less.
+- **`arg_max(y, x)` without groups** took 10 ms in a single pass, and 1.7 by first looking for `max(x)` and then for its row, because both skip most row groups. DuckDB takes 22.
+
+**An idea for later:** if all groups are known, row groups where no key is better than the worst one so far can be skipped. For events in the order of time, that would be nearly all.
+
 ### Rows with the same key
 
 **In DuckDB and DataFusion, `row_number()` gave another result in each of five runs** if rows had the same key. (3M rows in 1,000 partitions, 2026-12-25)

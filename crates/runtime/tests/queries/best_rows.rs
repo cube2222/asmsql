@@ -3,9 +3,10 @@
 //! There, any of several rows with the same key can win. So it gets them with an order instead, which ends with the number of the row. And `count_if` is null there if
 //! all values are.
 
-use crate::{common::*, memory::table, subqueries::compare_rewritten};
+use crate::{common::*, memory::table, parquet_writer::{Contents, write}, random_files::InMemory, subqueries::compare_rewritten};
 use compiler::Error;
-use runtime::{Engine, Filtering, GroupOptions, Optimization, OptimizerOptions, Options, Strategy, Type};
+use runtime::{Engine, Filtering, GroupOptions, Optimization, OptimizerOptions, Options, Storage, Strategy, Type};
+use std::sync::Arc;
 
 /// A call, and what's the same in DuckDB.
 fn random_call(columns: &[TestColumn], random: &mut Random) -> (String, String) {
@@ -199,21 +200,47 @@ fn first_row_of_each(columns: &[TestColumn], random: &mut Random) -> String {
         2 => format!("SELECT id, {kept}, {number} AS n FROM t{filter} QUALIFY {first}"),
         3 => format!("SELECT * FROM (SELECT *, {number} AS n FROM t{filter}) AS w WHERE {first}"),
         4 => format!("SELECT count(*), max(id), sum(n) FROM (SELECT id, small32_some, {number} AS n FROM t{filter}) AS w WHERE {first}"),
+        // Any of them can be left.
+        5 if random.below(2) == 0 => format!("SELECT count(*), count(a + 1) FROM (SELECT small32_none AS a, {} FROM t{filter} QUALIFY {} LIMIT {}) AS w", list(3, random), first.replace("n ", &format!("{number} ")), 1 + random.below(30)),
         5 => format!("SELECT w.*, u.id FROM (SELECT id AS i, small32_some, {number} AS n FROM t{filter}) AS w JOIN t AS u ON w.i = u.id + 1 WHERE {}", first.replace("id %", "u.id %").replace("small32_some >", "w.small32_some >")),
         6 => format!("SELECT id, {kept} FROM t{filter} QUALIFY {} ORDER BY id DESC LIMIT 7", first.replace("n ", &format!("{number} "))),
         _ => format!("SELECT DISTINCT ON ({partition}) id, {} FROM t{filter}{order}", list(3, random)),
     }
 }
 
+/// Without groups, the best key is found first. Everything else may only be read for the rows that have it.
+fn best_of_all(columns: &[TestColumn], random: &mut Random) -> String {
+    let name = |random: &mut Random| random.pick(columns).name.clone();
+    let by = if random.below(4) == 0 { "small32_some + 1".to_string() } else { name(random) };
+    let function = random.pick(&["arg_max", "arg_min"]);
+    let value = name(random);
+    let filter = random.pick(&["", "", " FILTER (WHERE id % 5 > 1)"]);
+    let calls = match random.below(4) {
+        0 => format!("{function}({value}, {by}){filter}, {function}(coalesce({value}, {value}), {by}){filter}"),
+        1 => format!("{function}({value}, {by}){filter}, count(*)"),
+        2 => format!("first({value} ORDER BY {by} DESC, {}){filter}", name(random)),
+        _ => format!("{function}({value}, {by}){filter}"),
+    };
+    let condition = random.pick(&["", "", " WHERE id % 5 <> 1", " WHERE small32_some > 20", " WHERE id < 0", " WHERE randomvarchar_never > 'b'", " WHERE small32_some = 7"]);
+    if random.below(5) == 0 { format!("SELECT * FROM (SELECT {calls} FROM t{condition}) AS w JOIN t AS u ON u.id < 3") } else { format!("SELECT {calls} FROM t{condition}") }
+}
+
 /// Everything about a result, also which kind of zero a float is. The order of the rows doesn't count.
 fn exact_rows(engine: &Engine, sql: &str) -> Vec<String> {
     let result = engine.query(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
-    let mut rows: Vec<String> = result.rows.iter().map(|row| row.map(|value| format!("{value:?}")).collect::<Vec<_>>().join("|")).collect();
+    let mut rows: Vec<String> = result.rows.iter().map(|row| row.zip(&result.names).map(|(value, name)| format!("{name} {value:?}")).collect::<Vec<_>>().join("|")).collect();
     rows.sort();
     rows
 }
 
-/// Groups find the same rows as the window function, which sorts, whether they keep all of a row or only its place.
+/// The columns of a row that are different in two results.
+fn differences(row: Option<&String>, expected: Option<&String>) -> String {
+    let columns = |row: Option<&String>| row.map_or(vec![], |row| row.split('|').map(String::from).collect::<Vec<_>>());
+    let (row, expected) = (columns(row), columns(expected));
+    (0..row.len().max(expected.len())).filter(|at| row.get(*at) != expected.get(*at)).map(|at| format!("{:?} instead of {:?}", row.get(at), expected.get(at))).collect::<Vec<_>>().join(", ")
+}
+
+/// Groups find the same rows as the window function, which sorts, whether they keep all of a row or only its place. In memory, and in files.
 #[test]
 fn groups_find_the_same_rows_as_sorting() {
     let seed = std::env::var("BEST_SEED").map_or(1, |seed| seed.parse().unwrap());
@@ -226,9 +253,19 @@ fn groups_find_the_same_rows_as_sorting() {
         let rows = *random.pick(&[1, 2, 300, 3000, 9000]);
         let mut columns = columns(rows, seed);
         columns.push(TestColumn::new("id", Type::Int64, (0..rows as i64).map(Some).collect(), false));
+        // Files have small row groups and pages, and most of them say how large their values are. There are no floats in these.
+        let columns: Vec<TestColumn> = columns.into_iter().filter(|column| seed % 2 == 0 || !column.ty.is_float()).collect();
+        let mut ends: Vec<usize> = (0..random.below(3)).map(|_| random.below(rows + 1)).chain([0, rows]).collect();
+        ends.sort();
+        let files: Vec<Arc<Vec<u8>>> = ends.windows(2).map(|ends| Arc::new(write(&columns, ends[0]..ends[1], Contents::Same, &mut random).bytes)).collect();
         let engine = |optimizer, groups, filtering| {
             let mut engine = Engine::new(Options { threads: 3, optimizer, groups, filtering, ..Default::default() });
-            engine.add("t", table(&columns));
+            if seed % 2 == 0 {
+                engine.add("t", table(&columns));
+            } else {
+                let files = engine.open_storage(files.iter().map(|file| Arc::new(InMemory(file.clone())) as Arc<dyn Storage>).collect()).unwrap();
+                engine.add("t", files);
+            }
             engine
         };
         let sorts = engine(optimizer(&[Optimization::BestRows], 0), GroupOptions::default(), Filtering::Adaptive);
@@ -240,15 +277,48 @@ fn groups_find_the_same_rows_as_sorting() {
             ("keeps places, tiny tables, filters together", engine(optimizer(&[], 0), groups(u32::MAX, Strategy::Aggregate), Filtering::Together)),
         ];
         for _ in 0..60 {
-            let query = first_row_of_each(&columns, &mut random);
+            let query = if random.below(4) == 0 { best_of_all(&columns, &mut random) } else { first_row_of_each(&columns, &mut random) };
             let expected = exact_rows(&sorts, &query);
             for (name, engine) in &others {
                 let rows = exact_rows(engine, &query);
                 let differs = rows.iter().zip(&expected).position(|(own, expected)| own != expected).unwrap_or(rows.len().min(expected.len()));
-                assert!(rows == expected, "{name}, seed {seed}: {query}: {} rows instead of {}, and row {differs} is {:?} instead of {:?}", rows.len(), expected.len(), rows.get(differs), expected.get(differs));
+                assert!(rows == expected, "{name}, seed {seed}: {query}: {} rows instead of {}, and row {differs} has {:.2000}", rows.len(), expected.len(), differences(rows.get(differs), expected.get(differs)));
                 compared += 1;
             }
         }
     }
     println!("compared {compared} results");
+}
+
+/// What a statement says about it, and that this is the right decision: small rows stay in the groups, and large ones are read again, unless they are from a join.
+#[test]
+fn how_best_rows_are_found() {
+    use runtime::{MemoryColumn, MemoryTable};
+    const ROWS: i64 = 10_000;
+    let column = |name: &str, value: &dyn Fn(i64) -> i64| (name.to_string(), MemoryColumn::typed(Type::Int64, &(0..ROWS).map(value).collect::<Vec<_>>()));
+    let mut engine = Engine::new(Options { record: true, ..Options::default() });
+    let others = ["a", "b", "c", "d", "e"].map(|name| column(name, &|row| (row as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) as i64));
+    engine.add("t", MemoryTable::new([vec![column("k", &|row| row % 100), column("x", &|row| row * 7919 % ROWS)], others.into()].concat()));
+    engine.add("u", MemoryTable::new(vec![column("k", &|row| row), column("y", &|row| row * 31 % ROWS)]));
+    let parts = |sql: &str| {
+        let texts: Vec<String> = engine.query(sql).unwrap().record.iter().map(|note| note.text.clone()).collect();
+        let is_part = |text: &&String| text.starts_with("part ") && text.contains(": ");
+        texts.iter().filter(is_part).map(|text| text.split_once(": ").unwrap().1.to_string()).collect::<Vec<_>>()
+    };
+    let first = "row_number() OVER (PARTITION BY t.k ORDER BY x DESC) = 1";
+    assert_eq!(parts(&format!("SELECT k, x, a FROM t QUALIFY {first}")), ["t → group by 1"]);
+    assert_eq!(parts(&format!("SELECT * FROM t QUALIFY {first}")), ["t → group by 1", "the rows of t at the places in part 0"]);
+    assert_eq!(parts("SELECT DISTINCT ON (k) * FROM t WHERE a > 0 ORDER BY k, x DESC"), ["t → filter → group by 1", "the rows of t at the places in part 0 → sort"]);
+    // The rows aren't stored in between.
+    assert_eq!(parts(&format!("SELECT count(*), max(a + b % 5 + c % 5 + d % 5 + e % 5) FROM (SELECT * FROM t QUALIFY {first}) AS l")), ["t → group by 1", "the rows of t at the places in part 0 → total"]);
+    assert_eq!(parts(&format!("SELECT t.*, u.k FROM t JOIN u ON t.k = u.k QUALIFY {first}")), ["(t ⋈ u) → group by 1"]);
+    // Everything else still needs a window, and so do large rows of a join.
+    let texts = ["a", "b", "c", "d", "e"].map(|name| format!("{name}::VARCHAR")).join(", ");
+    assert_eq!(parts(&format!("SELECT {texts}, u.k FROM t JOIN u ON t.k = u.k QUALIFY {first}")), ["(t ⋈ u) → 1 window functions → filter"]);
+    assert_eq!(parts(&format!("SELECT * FROM t QUALIFY {}", first.replace("= 1", "<= 2"))), ["t → 1 window functions → filter"]);
+    // Without groups, there's a value to look for.
+    assert_eq!(parts("SELECT arg_max(a, x), arg_max(b, x) FROM t WHERE k > 5"), ["t → filter → total", "t → filter → total"]);
+    // Other tables can still filter the rows before they are grouped.
+    let parts = parts(&format!("SELECT * FROM u JOIN (SELECT * FROM t QUALIFY {first}) AS l ON l.k = u.k WHERE u.y < 100"));
+    assert!(parts.iter().any(|part| part.contains("semi") && part.contains("group by")), "{parts:#?}");
 }

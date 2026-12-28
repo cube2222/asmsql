@@ -47,7 +47,7 @@ pub fn random_tables(random: &mut Random) -> Vec<Vec<TestColumn>> {
 /// The same tables in DuckDB. Without what it finds out from statistics, because then it can take a `LIMIT` for one that makes no difference.
 fn setup(tables: &[Vec<TestColumn>], directory: &Directory) -> String {
     let tables = TABLES.iter().zip(tables).map(|(name, columns)| create_named_table(name, columns, &directory.0));
-    ["SET disabled_optimizers = 'statistics_propagation';\n".to_string()].into_iter().chain(tables).collect()
+    ["SET disabled_optimizers = 'statistics_propagation';\nSET order_by_non_integer_literal = true;\n".to_string()].into_iter().chain(tables).collect()
 }
 
 /// What a value is, as far as the queries care.
@@ -569,6 +569,11 @@ fn in_duckdb(setup: &str, queries: &[String]) -> Vec<Expected> {
     all.into_iter().map(|rows| Expected { with_any_row: if has_several(&rows) { with_any.next().expect("it's one of these").ok() } else { None }, rows }).collect()
 }
 
+/// Whether a random query sorts its result by all columns, so that there's only one right order.
+fn is_sorted(query: &str) -> bool {
+    query.rsplit(')').next().is_some_and(|end| end.contains(" ORDER BY 1"))
+}
+
 /// Runs queries on all engines, and compares them with DuckDB.
 fn compare(ways: &Ways, seed: u64, queries: &[String], expected: Vec<Expected>, outcome: &mut Outcome) {
     let engines = random::some_of(seed, ways.engines.iter().collect());
@@ -607,7 +612,11 @@ fn compare(ways: &Ways, seed: u64, queries: &[String], expected: Vec<Expected>, 
                 (Ok(_), Err(runtime::Error::Compiler(compiler::Error::SeveralRows))) => outcome.has_several_rows += 1,
                 // Without some of the optimizations, a few have billions of rows on the way. And random conditions can be so deep within each other that nobody plans them.
                 (Ok(_), Err(runtime::Error::QueryMemory(_) | runtime::Error::Compiler(compiler::Error::TooLarge))) => outcome.needs_too_much += 1,
-                (Ok(rows), ours) => match catch_unwind(AssertUnwindSafe(|| check(&named, ours, rows))) {
+                (Ok(rows), ours) => match catch_unwind(AssertUnwindSafe(|| {
+                    let sorted = if is_sorted(query) { ours.as_ref().ok().map(cells) } else { None };
+                    check(&named, ours, rows);
+                    assert!(sorted.is_none_or(|ours| ours == *rows), "{named}: the rows have another order");
+                })) {
                     Ok(()) => outcome.same += 1,
                     Err(error) => {
                         let error = message(error);

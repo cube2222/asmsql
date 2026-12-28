@@ -27,6 +27,7 @@ This is for whoever continues this session, also after a compaction. Kuba leaves
    - **After the pause, two pieces that somebody has to finish.** (Kuba moved both, 2026-12-28) Both are commits that aren't on `main`, and nobody may abandon them. The scripts for them are in `local/experiments/needed_values` and `local/experiments/one_side`.
      - **A `CASE` with many `WHEN`s,** `e95d3528`. If its text can fail, it takes long to plan, about 11 s for 100 of them. The solution is a single text with a `CASE` for each of its parts (`plan/choice.rs`), which takes 30 ms. Still open: one of 2,000 random queries fails, probably because the test is too strict (`NEEDED_SEED=38 NEEDED_QUERIES=1`), it should only be used where something in the text can fail, and its speed while a query runs isn't measured.
      - **A [slow `LEFT JOIN`](research/20261225-optimizer-plan.md#on-queries-that-weve-never-seen)** whose condition is only about one of its sides, `cae11f3f`, without the commit below it. The condition becomes a part of the key. The 34 tests of joins passed on an older base, and two queries take 0.14 and 0.67 s instead of over 60. Still open: moving it to the newest `main`, its 13 queries in `by_hand/joins_about_one_side.sql`, which have never run, and whether the random joins get to keys that are null, such as in `a.k IS NOT DISTINCT FROM b.k AND a.flag`, where a mistake would silently give wrong rows.
+   - **After the pause: a subquery over a long list takes too much memory.** (Kuba agreed to fix it then, 2026-12-28) `(SELECT count(DISTINCT v) FROM unnest(g.l) AS u(v))` takes 228 MB for a list with 5,000 values, and 821 MB for one with 10,000. DuckDB takes 90 MB, also for 40,000. The subquery is joined with its row by the whole list, so the list is copied once for each of its values. The idea is to number the rows instead, and to use that number as the key, which would help with other long texts as well. (Claude) Results are right, and short lists aren't affected.
    - **On hold:** going through `clarifications.md` for details that came from Claude and aren't marked as such. (Kuba stopped it for now, 2026-12-28) Nothing was changed in there.
    - **After the pause:** one long hunt with all random tests on what's merged, with new seeds. Agents only do short ones for their own change since 23:00 on 2026-12-27.
    - **Next to the hunt, with no agent running:** rename `Text`, the 16 bytes for a string, a list or JSON, to `Bytes`. (Kuba, 2026-12-27) And add tests for three older fixes that have none: `498fd9c493cb` (constants in registers), `426fc2cc383c` (casting text to decimals) and `903423c6e655` (conditions with text functions over several tables). Both were moved to after the pause. (Kuba, 2026-12-28)
@@ -72,7 +73,6 @@ This is for whoever continues this session, also after a compaction. Kuba leaves
 - **On queries that we've never seen, we're faster than DuckDB in [98 of 100](research/20261225-benchmark-results.md#with-all-of-the-optimizers-rules),** and 3.4 times as fast on average. That's from 864 random queries of SQLStorm, with the finished optimizer.
 - **Choices for text in a `CASE`, and `IS DISTINCT FROM`,** from Claude: an expression with more than 100,000 parts is an error that says so. `substring` with a very large length means up to the end. And `IS DISTINCT FROM` with JSON compares in the same way as `=`.
 - **An as-of join,** for "the latest one before", is only a loose idea so far. (Claude)
-- **A subquery over a long list takes too much memory,** and somebody should fix that after the pause, if you agree: `(SELECT count(DISTINCT v) FROM unnest(g.l) AS u(v))` takes 228 MB for a list with 5,000 values, and 821 MB for one with 10,000. DuckDB takes 90 MB, also for 40,000. The subquery is joined with its row by the whole list, so the list is copied once for each of its values. The agent for lists suggests to number the rows instead, which would help with other long texts as well. Results are right, and short lists aren't affected.
 - **Ideas for faster recursions,** from its agent, and not agreed: trees with large rounds, where our lead is smallest at 2.5x, adding new rows of `UNION` on several threads, many series on several threads, and keeping tables between rounds if the name is used twice.
 - **Text that can fail, only for the rows that `LIMIT` returns:** `SELECT CAST(s AS INTEGER) || 'x' ... ORDER BY w LIMIT 10` was 39% faster that way in a test, and it would remove the exception for errors below. Also not agreed.
 - **Ideas for more speed,** from the optimizer's agent, and not agreed: an as-of join, starting with groups before a join if statistics already show that it's worth it, and comparing the sides of `INTERSECT` and `EXCEPT` without storing them.
@@ -370,7 +370,7 @@ crates/compiler/            SQL → functions for the backend
   src/front_end/windows.rs      window functions, `QUALIFY` and names from `WINDOW`
   src/front_end/walk.rs         goes through the syntax tree with a visitor, compiled only once
   src/program.rs              a statement as several queries, as the front end returns it. Only data
-  src/plan/                   plans, and everything in them: types, expressions and their bounds (`expr.rs`, `numbers.rs`), aggregates, windows, trees of joins, what's known about rows (`facts.rs`), and the form that every plan has to have, which tests check (`form.rs`). `change.rs` has the tools that every change of a plan uses, and `nulls.rs` what's left of an expression if an outer join found no match
+  src/plan/                   plans, and everything in them: types, expressions and their bounds (`expr.rs`, `numbers.rs`), aggregates, windows, trees of joins, what's known about rows (`facts.rs`), values that nobody needs (`needed.rs`), and the form that every plan has to have, which tests check (`form.rs`). `change.rs` has the tools that every change of a plan uses, and `nulls.rs` what's left of an expression if an outer join found no match
   src/optimizer/mod.rs        the planner: says which part of a statement runs next, and plans the rest again when it's finished
   src/optimizer/rules.rs        the list of all rules, and which ones can be switched off
   src/optimizer/needs.rs        what's needed of the result of a query, by everything that reads it
@@ -464,6 +464,7 @@ crates/runtime/             everything around generated code: files, threads, me
   src/process.rs              settings for the whole process, for programs to call when they start: Linux's memory allocator, and open files
   tests/queries/              whole queries against DuckDB. `common.rs` has the test data and makes random queries
   tests/queries/by_hand/      queries over realistic data, one plain `.sql` file for each topic. `by_hand.rs` compares them with DuckDB, and says how to add one
+  tests/queries/stored.rs     what DuckDB returned for queries over files that don't change
   tests/queries/text.rs       random conditions on strings, and filters in any order
   tests/queries/random_files.rs, random_columns.rs, parquet_writer.rs, random_snappy.rs   random Parquet files, with everything that the format allows. `changes.rs` replaces single numbers in them
   tests/queries/recursion.rs  `WITH RECURSIVE`
@@ -471,6 +472,8 @@ crates/runtime/             everything around generated code: files, threads, me
   tests/queries/lines.rs, json.rs, csv.rs   random JSON and CSV files, also broken ones, in pieces of any size
   tests/queries/joins.rs      random joins in any order, and TPC-H and the Join Order Benchmark. `join_order.rs` and `orders.rs` test the choice of the order
   tests/queries/subqueries.rs   random subqueries within others, and fixed ones. `tpcds.rs` has TPC-DS, and what's missing for the rest of it
+  tests/queries/needed_values.rs   random queries where values can fail that nobody needs
+  tests/queries/reader_memory.rs   small files that take much memory to read
   tests/queries/needed_rows.rs   what the optimizer changes, also with each of its rules switched off
   tests/queries/record.rs     what the optimizer decides
   tests/queries/once.rs       a storage like a remote database could be: slow, and everything can only be read once
@@ -864,7 +867,7 @@ While several agents work at once (Kuba, 2026-12-23):
 
 **Adding an instruction** takes one entry in `crates/backend/src/inst.rs`. The tests against `clang` and with random programs then cover it automatically.
 
-**Queries that somebody tries by hand** go into `tests/queries/by_hand/`, as plain `.sql` files. (Kuba, 2026-12-27) `BY_HAND=lists cargo test --workspace --test queries -- by_hand` runs a single one of them.
+**Queries that somebody tries by hand** go into `tests/queries/by_hand/`, as plain `.sql` files. (Kuba, 2026-12-27) `BY_HAND=lists cargo test --workspace --test queries -- by_hand` runs a single one of them. What DuckDB returns is stored in `/tmp/sqlasm-duckdb-results`, which all workspaces share, so it only runs for new queries. (Kuba, 2026-12-28) That takes 29 instead of 92 s for all 338 queries. If the query, a file or DuckDB's version changes, it runs again. To run all of them again, delete that folder.
 
 **Limits that decide between two ways** are options, such as those in `GroupOptions`, so that random tests with small tables get to both. (Claude) Without that, two mistakes got past all tests on 2026-12-27.
 

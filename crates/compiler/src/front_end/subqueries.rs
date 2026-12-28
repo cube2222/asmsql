@@ -22,7 +22,7 @@ use super::{
     outside::{is_name, known, name_outside, names, seen_from_outside},
     recursion::{self, Round},
     star::Expanded,
-    tables::{Inputs, inner},
+    tables::{Found, Inputs, inner},
     outputs_of, types, unnest, unsupported, walk::walk,
 };
 use crate::{BestMatch, Comparison, Error, Expr, ExprKind, Facts, First, JoinKind, JoinTree, Known, Named, Origin, Plan, Query, Result, Schema, SortKey, SubqueryId, Type, Wanted, Zone};
@@ -246,7 +246,7 @@ impl Values {
         let mut inputs = Inputs::default();
         let (columns, tree) = inputs.add_table(Origin::Query(self.query), self.schema());
         let columns = columns.supported.into_iter().map(|column| column.expr).collect();
-        let outer = FromValues { values: self, columns, table: 0, links: RefCell::default() };
+        let outer = FromValues { values: self, columns, table: 0 };
         (Level::new(inputs, tree).with_numbers_of(Some(&outer)), outer)
     }
 
@@ -704,19 +704,9 @@ pub trait Outer {
         None
     }
 
-    /// Adds a condition about that table, for when it's joined.
-    fn link(&self, _: Expr) {
-        unreachable!("there's no table");
-    }
-
-    /// Takes all of these conditions.
-    fn links(&self) -> Option<Expr> {
-        None
-    }
-
     /// The different values of that table for some names, given the columns that these are. See [`values_of`] for `unnests`. Also returns a table if one was
-    /// added to the inputs, which says which of the values belong to which ones of these.
-    fn some_values(&self, _: &Context, _: Vec<(ast::Expr, Expr)>, _unnests: Unnests, _: &mut Inputs) -> (Values, Vec<Expr>, Option<JoinTree>) {
+    /// added to the inputs, which says which of the values belong to which ones of these, and how it's joined with that table.
+    fn some_values(&self, _: &Context, _: Vec<(ast::Expr, Expr)>, _unnests: Unnests, _: &mut Inputs) -> (Values, Vec<Expr>, Option<(JoinTree, Vec<Expr>)>) {
         unreachable!("there's no table");
     }
 }
@@ -807,15 +797,7 @@ impl Outer for Further<'_> {
         self.outer.values()
     }
 
-    fn link(&self, condition: Expr) {
-        self.outer.link(condition);
-    }
-
-    fn links(&self) -> Option<Expr> {
-        self.outer.links()
-    }
-
-    fn some_values(&self, context: &Context, names: Vec<(ast::Expr, Expr)>, unnests: Unnests, inputs: &mut Inputs) -> (Values, Vec<Expr>, Option<JoinTree>) {
+    fn some_values(&self, context: &Context, names: Vec<(ast::Expr, Expr)>, unnests: Unnests, inputs: &mut Inputs) -> (Values, Vec<Expr>, Option<(JoinTree, Vec<Expr>)>) {
         self.outer.some_values(context, names, unnests, inputs)
     }
 }
@@ -826,7 +808,6 @@ pub struct FromValues<'a> {
     pub columns: Vec<Expr>,
     /// The number of the input that has them.
     pub table: usize,
-    pub links: RefCell<Vec<Expr>>,
 }
 
 impl FromValues<'_> {
@@ -849,15 +830,7 @@ impl Outer for FromValues<'_> {
         Some((self.values, &self.columns))
     }
 
-    fn link(&self, condition: Expr) {
-        self.links.borrow_mut().push(condition);
-    }
-
-    fn links(&self) -> Option<Expr> {
-        self.links.take().into_iter().reduce(types::and)
-    }
-
-    fn some_values(&self, context: &Context, names: Vec<(ast::Expr, Expr)>, unnests: Unnests, inputs: &mut Inputs) -> (Values, Vec<Expr>, Option<JoinTree>) {
+    fn some_values(&self, context: &Context, names: Vec<(ast::Expr, Expr)>, unnests: Unnests, inputs: &mut Inputs) -> (Values, Vec<Expr>, Option<(JoinTree, Vec<Expr>)>) {
         let FromValues { values, columns, .. } = self;
         let is_number = |column: &Expr| values.numbers_in(columns).iter().any(|number| number.column == *column);
         if columns.iter().all(|column| is_number(column) || names.iter().any(|(_, value)| value == column)) {
@@ -879,8 +852,8 @@ impl Outer for FromValues<'_> {
         let (found, tree) = inputs.add_table(Origin::Query(pairs), context.schema_of(pairs));
         let mut found: Vec<Expr> = found.supported.into_iter().map(|column| column.expr).collect();
         let keys = found.split_off(values.keys);
-        self.keys().iter().zip(found).enumerate().for_each(|(number, (key, other))| self.link(values.is_same(number, key.clone(), other)));
-        (some, keys, Some(tree))
+        let links = self.keys().iter().zip(found).enumerate().map(|(number, (key, other))| values.is_same(number, key.clone(), other)).collect();
+        (some, keys, Some((tree, links)))
     }
 }
 
@@ -1078,20 +1051,17 @@ impl<'a> Context<'a> {
     }
 
     /// Such a subquery runs for all of these values as well, and is joined with them.
-    pub fn dependent_table(&self, query: &ast::Query, body: &Body, inputs: &mut Inputs, around: Around) -> Result<(Columns, JoinTree)> {
+    pub fn dependent_table(&self, query: &ast::Query, body: &Body, inputs: &mut Inputs, around: Around) -> Result<Found> {
         let outer = around.outer.expect("it depends on something");
         let names = self.outer_names(query, body, around)?.into_iter().map(|name| Ok((name.clone(), outer.column(&seen_from_outside(&name))?))).collect::<Result<Vec<_>>>()?;
         let unnests = self.look(query, body, &mut NoColumns(around))?.unnests;
         let (values, exprs, added) = outer.some_values(self, names, unnests, inputs);
         let (columns, tree, on) = self.joined_with(query, body, values, exprs, inputs)?;
-        Ok((columns, match added {
+        Ok(match added {
             // That one is joined with the outer values.
-            Some(added) => inner([added, tree], Some(on)),
-            None => {
-                outer.link(on);
-                tree
-            }
-        }))
+            Some((added, links)) => (columns, inner([added, tree], Some(on)), links),
+            None => (columns, tree, vec![on]),
+        })
     }
 
     /// The names that a subquery in `FROM` uses from the tables before it, or from the query around these.
@@ -1132,7 +1102,7 @@ impl<'a> Context<'a> {
             && !clauses.has_subqueries()
             && clauses.from.is_inner()
         {
-            let (columns, tree) = clauses.columns_of_rows(&mut inputs, self, Some(&Direct(RefCell::new(scope))))?;
+            let (columns, tree, _) = clauses.columns_of_rows(&mut inputs, self, Some(&Direct(RefCell::new(scope))))?;
             return Ok((inputs, columns, tree, None, None));
         }
         if can_be_best

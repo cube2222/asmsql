@@ -223,6 +223,9 @@ fn with_others() {
         "SELECT * FROM a ASOF LEFT JOIN b USING (k, id)",
         "WITH RECURSIVE r (id, n) AS (SELECT id, 0 FROM a WHERE id < 10 UNION ALL SELECT b.id, n + 1 FROM r ASOF JOIN b ON b.id > r.id AND b.x > n WHERE n < 5) SELECT * FROM r",
         "WITH RECURSIVE r (id, n) AS (SELECT id, 0 FROM a WHERE id < 10 UNION ALL SELECT b.id, n + 1 FROM r, LATERAL (SELECT * FROM b WHERE b.k = r.id % 8 AND b.id > r.id ORDER BY b.id LIMIT 1) AS b) SELECT * FROM r",
+        // The right side is stored by another key first, to find out which of its rows have a match in `c`.
+        "SELECT t.x FROM c AS d, LATERAL (SELECT d.id FROM a ASOF JOIN b ON a.k = b.k AND a.k > b.id LEFT JOIN c ON b.m = c.id) AS t (x)",
+        "SELECT t.x, t.s FROM c AS d, LATERAL (SELECT d.id, b.s FROM a ASOF LEFT JOIN b ON a.k = b.k AND a.id > b.id LEFT JOIN c ON b.m = c.id) AS t (x, s)",
         // It can also be several conditions in one.
         "SELECT a.id, b.id FROM a ASOF JOIN b ON a.k = b.k AND a.id BETWEEN b.id AND 20",
         "SELECT a.id, b.id FROM a ASOF JOIN b ON (a.k = b.k AND (a.id >= b.id))",

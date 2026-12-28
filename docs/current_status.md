@@ -37,7 +37,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
 **After that, breadth comes first.** (Kuba, 2026-12-28) Of 33 common features that Claude tried, 32 don't work yet. Each step gets a design first.
 
 10. **The gaps for everyday queries:**
-    - [Dates and times](workdocs/dates-and-times.md): functions such as `date_diff` and `time_bucket`, intervals, time zones, and reading and writing formats with `strptime` and `to_char` work. `TIME` is being built.
+    - [Dates and times](workdocs/dates-and-times.md): functions such as `date_diff` and `time_bucket`, intervals, time zones, and reading and writing formats with `strptime` and `to_char` work. `TIME` is being built. After that, intervals keep their months, days and hours separately, as in the other engines, so that 26 hours stay 26 hours. (Kuba)
     - Aggregates are done: `arg_max`, `first`, `bool_and`, quantiles, `mode`, `corr`, bits and approximate counts, and "the latest row for each customer" with `row_number() = 1` or `DISTINCT ON` is a grouping now. Rare ones are left, such as `histogram`, `skewness`, `approx_top_k`, and quantiles in sliding frames.
     - [Conveniences](workdocs/conveniences.md): names from the same `SELECT`, `SELECT * EXCLUDE`, `COLUMNS`, `GROUP BY ALL`, `FROM` first, and `generate_series` work. `filename`, several statements, views, `EXPLAIN` and `DESCRIBE` are being built.
     - [Joins by time](workdocs/joins-by-time.md): as-of joins work, also written with `LATERAL` or a subquery, take about a fifth of DuckDB's time, and need little memory if the left table is small. Joins with two inequalities, such as events that overlap with a period, are being built, and totals over them without making pairs.
@@ -48,7 +48,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
     - Compressed CSV and JSON, folders such as `year=2024/`, and JSON files with one large array.
     - Planning queries over many S3 files with only a few of them, so that a `LIMIT` starts right away.
 13. **Faster and larger:**
-    - First profile a few queries in DuckDB, DataFusion and ours, to know where our lead comes from and what's left.
+    - First profile a few queries in DuckDB, DataFusion and ours, to know where our lead comes from and what's left. One of them is how many sessions are active in each minute, where DuckDB took 2,305 ms and we 267, before joins with two inequalities got faster. It's in `local/experiments/asof/queries.sql`. (Kuba)
     - Run independent parts of a statement at the same time. The planner can already hand out several, but `run_program` in `runtime/src/program.rs` runs one after the other. First measure how often threads have nothing to do because of that.
     - Use the approach of the [FNV project](research/20261228-generating-code.md#lessons-from-the-fnv-project) on a kernel that waits for its own results, once profiling shows which one.
     - Read a table only once for several subqueries.

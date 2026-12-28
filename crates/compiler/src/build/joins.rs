@@ -103,7 +103,7 @@ impl Joins {
     /// The pipelines for a stage whose rows are stored.
     pub fn stored_stage(&self, stage: &Stage, finished: &[Finished]) -> StoredStage {
         let facts = self.stage_facts(stage, finished);
-        let (best, keeps_all) = (self.best_of(stage.table), self.keeps_all(stage, finished));
+        let (best, keeps_all) = (self.best_of_stage(stage), self.keeps_all(stage, finished));
         let necessary = best.as_ref().map(|(order, _)| order.clone()).or_else(|| self.order_to_find_best(stage, finished));
         let is_sorted = necessary.is_some();
         let order = necessary.or_else(|| self.useful_order(stage, finished));

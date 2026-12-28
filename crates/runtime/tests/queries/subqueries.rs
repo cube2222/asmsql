@@ -1217,6 +1217,17 @@ fn conditions_of_joins() {
             format!("SELECT d.id, (SELECT count(b.id) FROM a LEFT JOIN b ON a.k = b.k AND b.m = d.m AND {condition} WHERE a.id = d.id) FROM d"),
         ]);
     }
+    // Names from outside in a join whose rows can be missing after another one. Rows of the last table stay for each row of the query around it.
+    for join in ["RIGHT JOIN", "FULL JOIN"] {
+        queries.extend([
+            format!("SELECT id, (SELECT count(*) FROM d JOIN b ON d.k = b.k AND a.s IS NULL {join} c ON d.k = c.k) FROM a"),
+            format!("SELECT id, (SELECT count(*) + count(b.x) FROM d LEFT JOIN b ON d.k = b.k AND b.x < a.x {join} c ON d.k = c.k) FROM a"),
+            format!("SELECT id, (SELECT count(*) + count(d.x) FROM e, d JOIN b ON d.k = b.k AND d.x < a.x {join} c ON d.k = c.k WHERE e.id < 3) FROM a"),
+            format!("SELECT id, (SELECT count(*) + count(t.k) FROM (SELECT k FROM d WHERE d.x > a.x) AS t {join} c ON c.k = t.k) FROM a"),
+            format!("SELECT id, (SELECT count(*) FROM d JOIN b ON d.k = b.k AND a.x > 5 {join} c ON d.k = c.k AND c.x < a.x JOIN e ON e.id = c.id) FROM a"),
+            format!("SELECT id FROM a WHERE NOT EXISTS (SELECT * FROM d SEMI JOIN b ON d.k = b.k AND a.x > 5 {join} c ON d.k = c.k WHERE c.x > 25)"),
+        ]);
+    }
     compare_fixed("conditions of joins", &queries.iter().map(String::as_str).collect::<Vec<_>>());
 }
 
@@ -1461,6 +1472,13 @@ fn conditions_that_no_row_passes() {
 fn tables_from_subqueries() {
     compare_fixed("tables", &[
         "SELECT k, n FROM (SELECT k, count(*) AS n FROM a GROUP BY k) WHERE n > 1 AND k < 7",
+        // Whether there's a match is never null, but there may be no row at all.
+        "WITH t AS (SELECT id, EXISTS (SELECT * FROM c WHERE c.k = b.k) AS f FROM b WHERE x > 5) SELECT a.id, t.f FROM a LEFT JOIN t ON t.id = a.id",
+        "WITH t AS (SELECT id, k IN (SELECT m FROM c) AS f FROM b WHERE x > 5) SELECT a.id, t.id, t.f, t.f IS NULL FROM a FULL JOIN t ON t.id = a.x",
+        "SELECT id, (SELECT a.k IN (SELECT m FROM c) WHERE a.x > 5) FROM a",
+        "SELECT id, (SELECT a.k IN (SELECT m FROM c) FROM b WHERE b.id = a.x) FROM a",
+        // Once the subquery has run, it's known that the list is the same for all rows, so none of its columns is needed for that.
+        "SELECT [q.k % 3][q.m:] FROM (SELECT DISTINCT c.s, c.x, a.k, a.m FROM c JOIN a ON c.k = a.k WHERE a.id = 0) AS q LEFT JOIN b ON b.id = q.x",
         "SELECT n, count(*), sum(k) FROM (SELECT k, count(*) AS n, sum(x) FROM a GROUP BY k) GROUP BY n",
         "SELECT avg(n), max(s) FROM (SELECT m, count(DISTINCT k) AS n, max(s) AS s FROM a GROUP BY m HAVING count(*) > 1)",
         "SELECT n FROM (SELECT count(*) AS n FROM a) WHERE n > 2",

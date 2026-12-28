@@ -110,9 +110,12 @@ impl Plan {
         let before = Numbering::new(inputs);
         let removed = before.columns_of(input);
         let (first_input, first_column) = (inputs.len() - 1, before.end().1 - removed.len());
-        let own_end = Numbering::new(&own_inputs).end().1;
+        let own = Numbering::new(&own_inputs);
+        let own_end = own.end().1;
         let is_optional = tree.can_miss(input);
-        let needs_presence = |value: &Expr| is_optional && !value.is_null_without(&|_| true);
+        // The column that says whether something has a match is never null.
+        let of_tables: Vec<bool> = (0..own_end).map(|column| matches!(own_inputs[own.owner(column)], JoinInput::Table { .. })).collect();
+        let needs_presence = |value: &Expr| is_optional && !value.is_null_without(&|column| of_tables[column]);
         let presence = columns.iter().any(needs_presence).then(|| {
             own_inputs.push(JoinInput::Present(always));
             Expr::column(first_column + own_end, Type::Boolean)

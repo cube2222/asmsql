@@ -91,6 +91,7 @@ Where SQL leaves room, we check PostgreSQL, DuckDB and DataFusion. PostgreSQL is
 - Timestamps with nanoseconds have a type of their own, `TIMESTAMP_NS`, and aren't cut.
 - Whole numbers can be cast to dates.
 - Timestamps with a time zone are shown in the time zone of the machine.
+- Intervals keep what they were written with, as in PostgreSQL, DuckDB and DataFusion: `INTERVAL '26 hours'` is 26 hours, and not a day and 2 hours. So `extract(hour ...)` of it is 26.
 
 ### Lists
 

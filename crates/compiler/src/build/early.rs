@@ -112,8 +112,7 @@ impl Joins {
         self.add_lookups(&mut rows, &Stage { lookups: vec![], ..stage.clone() }, finished);
 
         // Whatever it reads of the rows is what they are grouped by.
-        let keys: BTreeSet<usize> = last.scan.columns.iter().map(|column| column.number).filter(|number| *number < columns).collect();
-        let keys: Vec<usize> = keys.into_iter().collect();
+        let keys: Vec<usize> = last.scan.reads().into_iter().filter(|number| *number < columns).collect();
         if keys.is_empty() || keys.len() > MOST_KEYS || keys.iter().any(|key| facts.columns[*key].ty.is_text()) {
             return None;
         }

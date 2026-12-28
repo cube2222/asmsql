@@ -269,6 +269,20 @@ A `TIMESTAMPTZ` is a moment, and shown as the local time in the zone of the sess
 | `UNION ALL BY NAME` | Error | Works | Works | Works |
 | A date, a boolean or JSON next to a number in `UNION` | Error | Error for dates | Works for dates | Error |
 
+**In `ASOF JOIN`,** which PostgreSQL and DataFusion don't have:
+
+| | DuckDB | Snowflake | Ours |
+|---|---|---|---|
+| `ASOF JOIN ... ON` with the inequality in there, or as the last column of `USING` | Works | Error | Works |
+| `MATCH_CONDITION (a.t >= b.t)` | Error | Works | Works |
+| A row on the left without a match | Left out, or null with `LEFT` | Null | The same as in each of them |
+| Several rows with the same time | Any of them | Any of them | The first one in the table |
+| Other conditions in `ON`, such as `a.x <> b.x` | Decide what can be a match | Error | The same as DuckDB |
+| A second inequality between both tables | Error | Error | Error |
+| By text | Works | Error | Error |
+
+A match never has null as its time, on either side.
+
 **In the second part of `WITH RECURSIVE`:**
 
 | | PostgreSQL | DuckDB | DataFusion | Ours |

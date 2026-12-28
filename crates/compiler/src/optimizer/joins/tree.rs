@@ -4,7 +4,7 @@
 //! - If a condition asks whether there's a match, it's a semi or an anti join. `a LEFT JOIN b ON a.x = b.x WHERE b.x IS NULL` is another
 //!   way to write the latter.
 
-use crate::{Bounds, Expr, ExprKind, JoinInput, JoinKind, JoinTree, plan::{Numbering, conditions_of}};
+use crate::{BestMatch, Bounds, Expr, ExprKind, JoinInput, JoinKind, JoinTree, plan::{Numbering, conditions_of}};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A simpler tree that gives the same rows.
@@ -61,9 +61,10 @@ impl Simplifier<'_> {
         match tree {
             JoinTree::Table(_) => BTreeSet::new(),
             JoinTree::Inner { parts, .. } => parts.iter().flat_map(|part| self.columns_without_match(part)).collect(),
-            JoinTree::Other { kind: JoinKind::Full, .. } => self.columns(tree),
-            JoinTree::Other { kind: JoinKind::Left | JoinKind::Single, left, right, .. } => &self.columns_without_match(left) | &self.columns(right),
-            JoinTree::Other { left, right, .. } => &self.columns_without_match(left) | &self.columns_without_match(right),
+            JoinTree::Other { kind, left, right, .. } => {
+                let of = |side: &JoinTree, can_be_missing: bool| if can_be_missing { self.columns(side) } else { self.columns_without_match(side) };
+                &of(left, kind.keeps_right()) | &of(right, kind.can_miss_right())
+            }
         }
     }
 
@@ -100,10 +101,18 @@ impl Simplifier<'_> {
             JoinTree::Other { kind: JoinKind::Full, left, right, on } if self.is_needed(&left, conditions) => {
                 self.simplify(JoinTree::Other { kind: JoinKind::Left, left, right, on }, conditions)
             }
+            // It's still only the best match.
+            JoinTree::Other { kind: JoinKind::Best(best), left, right, on } if best.keeps_left && self.is_needed(&right, conditions) => {
+                self.simplify(JoinTree::Other { kind: JoinKind::Best(Box::new(BestMatch { keeps_left: false, ..*best })), left, right, on }, conditions)
+            }
+            JoinTree::Other { kind: JoinKind::Best(best), left, right, on } if best.keeps_right && self.is_needed(&left, conditions) => {
+                self.simplify(JoinTree::Other { kind: JoinKind::Best(Box::new(BestMatch { keeps_right: false, ..*best })), left, right, on }, conditions)
+            }
             JoinTree::Other { kind, left, right, on } => {
-                let (for_left, for_right) = match kind {
-                    JoinKind::Full => (vec![], vec![]),
+                let (for_left, for_right) = match &kind {
+                    kind if kind.keeps_right() => (vec![], vec![]),
                     JoinKind::Semi => (with(&on), conditions_of(&on)),
+                    JoinKind::Best(best) if !best.keeps_left => (with(&on), conditions_of(&on)),
                     _ => (conditions.to_vec(), conditions_of(&on)),
                 };
                 let (left, right) = (self.simplify(*left, &for_left), self.simplify(*right, &for_right));
@@ -164,7 +173,7 @@ impl Simplifier<'_> {
                 let own = self.columns(&right);
                 let has_no_match = own.iter().all(|column| self.known.get(column) == Some(&Known::Null));
                 let within = if has_no_match { &own | except } else { except.clone() };
-                let kind = if let JoinKind::In(input, value) = kind { JoinKind::In(input, change(value, &within)) } else { kind };
+                let kind = kind.changed(&|input| input, &|value| change(value.clone(), &within));
                 let right = Box::new(self.with_constants(*right, &within));
                 JoinTree::Other { kind, left: Box::new(self.with_constants(*left, except)), right, on: on.map(|on| change(on, &within)) }
             }

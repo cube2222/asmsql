@@ -23,6 +23,7 @@ Bugs that we came across in other engines and libraries while testing ours.
 | [`extract` from nanoseconds in a condition](#comparing-the-year-of-a-timestamp-with-nanoseconds-is-always-true) | DuckDB | Too many rows, or none | [Fixed](https://github.com/duckdb/duckdb/pull/29079), after 2.0.1 |
 | [Subquery in the condition of an outer join](#a-subquery-in-the-condition-of-an-outer-join-breaks-the-next-join) | DuckDB | Wrong values, or an internal error | [Fixed](https://github.com/duckdb/duckdb/issues/27717), after 2.0.1 |
 | [`NaN` in Parquet files from PyArrow](#nan-in-parquet-files-from-pyarrow) | Both | Wrong rows, wrong `max` | Open: [DuckDB](https://github.com/duckdb/duckdb/issues/25521), [DataFusion](https://github.com/apache/datafusion/issues/15812) |
+| [`ASOF RIGHT JOIN` and `ASOF FULL JOIN`](#asof-right-join-loses-rows-or-never-ends) | DuckDB | Rows are missing, or it never ends | [Fixed](https://github.com/duckdb/duckdb/pull/29769), after 2.0.1 |
 | [`LIMIT` with the same grouping twice](#limit-is-ignored-if-there-are-more-groups-than-rows) | DuckDB | Too many rows | None found |
 | [`INTERSECT ALL` and `EXCEPT ALL`](#intersect-all-and-except-all-ignore-how-often-a-row-occurs) | DataFusion | Too many or too few rows | Open: [1](https://github.com/apache/datafusion/issues/12955), [2](https://github.com/apache/datafusion/issues/12956) |
 | [Sums of floats in sliding frames](#sums-of-floats-in-sliding-frames-lose-rows) | DataFusion | Wrong sums | [Related](https://github.com/apache/datafusion/issues/26222), open |
@@ -120,6 +121,23 @@ done
 - **Ours** does the same for filters, [on purpose](sql-semantics.md#floats), but not for `max`.
 - **Found:** 2026-12-24.
 - **Issue:** [#25521](https://github.com/duckdb/duckdb/issues/25521) for DuckDB and [#15812](https://github.com/apache/datafusion/issues/15812) for DataFusion, both open.
+
+### `ASOF RIGHT JOIN` loses rows, or never ends
+
+DuckDB:
+
+```sql
+SET threads = 1;
+SELECT b.k FROM (VALUES (1, 5)) a(k, t) ASOF RIGHT JOIN (VALUES (2, 1), (3, 1)) b(k, t) ON a.k = b.k AND a.t >= b.t;
+-- 3, but should be 2 and 3
+SELECT b.k FROM (VALUES (90, 81327)) a(k, t) ASOF RIGHT JOIN (VALUES (463, 2)) b(k, t) ON a.k = b.k AND a.t <= b.t;
+-- never ends, but should be 463
+```
+
+- **Right:** a `RIGHT JOIN` returns every row of the right side at least once.
+- **When:** also with `ASOF FULL JOIN`, if some rows on the right have a key that no row on the left has. It depends on the number of threads: with 8, both of these are right. Rows without a match are left out if there's nothing to do for the left side in the same part of the data.
+- **Found:** 2026-12-28, by random queries in our tests, which run DuckDB with a single thread.
+- **Issue:** none found, but there's a [fix](https://github.com/duckdb/duckdb/pull/29769) with the same description, `fe9ee98`. It was merged into `main` on 2026-12-04.
 
 ### `LIMIT` is ignored if there are more groups than rows
 

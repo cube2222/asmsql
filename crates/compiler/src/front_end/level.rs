@@ -114,6 +114,17 @@ impl Level {
         self.tree.replace(JoinTree::Other { kind, left, right: Box::new(right), on });
     }
 
+    /// The same if at most one row matches. Returns something that is calculated from that row, or null without a match.
+    pub fn joined_value(&self, kind: JoinKind, inputs: Inputs, right: JoinTree, on: Option<Expr>, value: Expr) -> Expr {
+        let own = inputs.columns_of(&right.tables());
+        self.join(kind, inputs, right.clone(), on);
+        if value.is_null_without(&|column| own.contains(&column)) {
+            return value;
+        }
+        let ty = value.ty;
+        Expr::case_if_needed(self.presence(&right), value, Expr::null(ty))
+    }
+
     /// Whether reading the rows again is faster than storing them.
     pub fn is_cheap(&self, context: &Context) -> bool {
         self.groups.borrow().is_none() && self.inputs.borrow().only_origin().is_some_and(|origin| context.is_cheap(origin))

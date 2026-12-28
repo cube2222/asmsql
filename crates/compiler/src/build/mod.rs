@@ -24,6 +24,7 @@ mod windows;
 use crate::{Aggregate, BestRow, Bounds, Column, ColumnType, Comparison, Condition, Error, Expr, ExprKind, Facts, FirstOfKeys, Input, JoinedColumn, JsonFunction, JsonRecord, KeyCondition, KeySet, Kind, Layout, Lookup, Loop, OverTable, Pipeline, PipelineColumn, Pipelines, Plan, Result, Scan, SortKey, Step, TextCondition, TextFunction, Value, json_values::MOST_TOGETHER};
 pub use early::EarlyStage;
 pub use joins::{Fetching, LastStage, MarkingStage, RunningStage, SampledTable, StoredStage};
+pub(crate) use links::without_offset;
 pub use links::{CopiedLink, StoredOrder};
 pub use one_side::{SideColumn, SideScan};
 pub use output::MOST_WORDS_TO_MOVE;

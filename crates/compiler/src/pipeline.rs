@@ -138,6 +138,15 @@ pub struct Lookup {
     pub keeps: Keeps,
     /// What else a row and one with the same key have to pass, so that they match.
     pub condition: Option<PairFilter>,
+    /// If only one of the matches is needed, which one. Then what it finds is the number of that row, and not the one of a key.
+    pub best: Option<Best>,
+}
+
+/// Which one of the rows with the same key is needed, in the order that a stored table has them in.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Best {
+    First,
+    Last,
 }
 
 /// Conditions about a row of the table that is scanned, and one of a table that was stored. At least one of the two is there.

@@ -47,6 +47,9 @@ What Kuba agrees to moves to [clarifications.md](../clarifications.md), and this
 - **`'+02:00'` can't be used as a time zone,** because it means the opposite in PostgreSQL and DataFusion. Only names such as `Europe/Warsaw` work.
 - **`'...'::TIMESTAMP` ignores an offset in the text,** as in PostgreSQL and DuckDB. So `'2024-07-01 12:00+02'::TIMESTAMP` is 12:00. That's being changed, and until then, it's 10:00.
 - **A window over days with a time zone is an error if the zone changes its clocks,** such as `RANGE BETWEEN INTERVAL '7 days' PRECEDING AND CURRENT ROW`. Hours work, and so does casting to `TIMESTAMP` first.
+- **`ASOF JOIN` with `MATCH_CONDITION` keeps rows without a match,** as in Snowflake, where that syntax is from. With DuckDB's `ASOF JOIN ... ON`, they're left out, as in DuckDB.
+- **If several rows are equally good in an `ASOF JOIN`, it's the first one in the table.** In DuckDB and Snowflake, it can be any of them.
+- **`ASOF JOIN` by text is an error.** DuckDB allows it, but it's hardly ever needed.
 
 ## Waiting for Kuba
 

@@ -12,7 +12,7 @@ use crate::{
     limit::QueryMemory,
     sink::{BATCH, NO_STATE},
 };
-use compiler::{ColumnBatch, PairFilter, PipelineColumn, ROWS_PER_STEP, RangeEnd, Scan};
+use compiler::{Best, ColumnBatch, PairFilter, PipelineColumn, ROWS_PER_STEP, RangeEnd, Scan};
 
 /// What all threads share.
 pub struct Check<'a> {
@@ -127,6 +127,11 @@ impl<'a> Checker<'a> {
         Checker { check, filter, positions: vec![], every: (0..BATCH as u32).collect(), pairs, matches: Matches::default(), has_match: vec![], ends }
     }
 
+    /// See [`Check::has_filter`].
+    pub fn has_filter(&self) -> bool {
+        self.check.has_filter()
+    }
+
     /// Returns which of these rows pass, by their positions. If they are sorted, they already have to be in the right range.
     pub fn run(&mut self, scan: &mut dyn FnMut(usize) -> Result<ColumnBatch>, rows: &Combinations) -> Result<&[u32]> {
         let Checker { filter, positions, every, .. } = self;
@@ -137,18 +142,56 @@ impl<'a> Checker<'a> {
         if left == rows.count { Ok(&every[..left]) } else { Ok(batch.left_rows().map_or(&[], |rows| &rows[..left])) }
     }
 
-    /// Finds the rows of the stored table that can match some others, given the numbers of their keys. If these are sorted, this returns
-    /// other keys and other starts, which only have the rows in the right range.
-    pub fn candidates<'k>(&'k mut self, scan: &mut dyn FnMut(usize) -> Result<ColumnBatch>, rows: &Combinations, keys: &'k [u32]) -> Result<(&'k [u32], Option<&'k [u32]>)> {
-        let Check { table, range: Some(Range { ends, sources, from, to, null }), .. } = self.check else { return Ok((keys, self.check.table.starts())) };
-        let (starts, order) = table.starts().zip(table.order()).expect("it's sorted");
-        let Ends { picked, numbers, rows: with_ends, starts: found, keys: positions } = &mut self.ends;
+    /// If the ranges only have the end that isn't the best row, this returns for each row the last number that comes before that end or, if the best row is the first one, before the
+    /// start of its range. `none` gets the rows without a range, and `all_after` those where every number comes after that. Returns `None` for any other kind of range.
+    pub fn last_numbers(&mut self, scan: &mut dyn FnMut(usize) -> Result<ColumnBatch>, rows: &Combinations, best: Best, none: &mut Vec<u32>, all_after: &mut Vec<u32>) -> Result<Option<&[i64]>> {
+        let Check { range: Some(range), .. } = self.check else { return Ok(None) };
+        // How much smaller than the end it is.
+        let less = match (best, range) {
+            (Best::Last, Range { from: None, to: Some(to), null: None, .. }) => to.offset as i128 + !to.is_included as i128,
+            (Best::First, Range { from: Some(from), to: None, null: None, .. }) => from.offset as i128 + from.is_included as i128,
+            _ => return Ok(None),
+        };
+        self.make_ends(range, scan, rows)?;
+        let Ends { numbers, rows: with_ends, .. } = &mut self.ends;
+        if numbers.len() < rows.count {
+            let mut next = with_ends[..numbers.len()].iter().copied().peekable();
+            none.extend((0..rows.count as u32).filter(|row| next.next_if_eq(row).is_none()));
+            // All others move to their places, from the last one on, so that none of them is overwritten before.
+            let present = numbers.len();
+            numbers.resize(rows.count, 0);
+            (0..present).rev().for_each(|i| numbers[with_ends[i] as usize] = numbers[i]);
+        }
+        if less != 0 {
+            for (row, number) in numbers.iter_mut().enumerate() {
+                let last = *number as i128 - less;
+                *number = last.clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+                if last < i64::MIN as i128 {
+                    all_after.push(row as u32);
+                }
+            }
+        }
+        Ok(Some(numbers))
+    }
+
+    /// Makes the ends of the range for each row, or for some of them if they can be null.
+    fn make_ends(&mut self, Range { ends, sources, .. }: &Range, scan: &mut dyn FnMut(usize) -> Result<ColumnBatch>, rows: &Combinations) -> Result<()> {
+        let Ends { picked, numbers, rows: with_ends, .. } = &mut self.ends;
         let mut joined = JoinedBatch { sources, scan, rows, picked, positions: &mut self.positions };
         let mut columns = vec![ColumnBatch { values: std::ptr::null(), valid: std::ptr::null() }; sources.len()];
         for column in ends.reads() {
             columns[*column] = crate::batch::Columns::all(&mut joined, *column)?;
         }
-        unsafe { ends.run(&mut columns, rows.count, with_ends, numbers)? };
+        unsafe { ends.run(&mut columns, rows.count, with_ends, numbers) }
+    }
+
+    /// Finds the rows of the stored table that can match some others, given the numbers of their keys. If these are sorted, this returns
+    /// other keys and other starts, which only have the rows in the right range.
+    pub fn candidates<'k>(&'k mut self, scan: &mut dyn FnMut(usize) -> Result<ColumnBatch>, rows: &Combinations, keys: &'k [u32]) -> Result<(&'k [u32], Option<&'k [u32]>)> {
+        let Check { table, range: Some(range @ Range { ends, from, to, null, .. }), .. } = self.check else { return Ok((keys, self.check.table.starts())) };
+        let (starts, order) = table.sorted().expect("it's sorted");
+        self.make_ends(range, scan, rows)?;
+        let Ends { numbers, rows: with_ends, starts: found, keys: positions, .. } = &mut self.ends;
         found.clear();
         found.resize(2 * rows.count, 0);
         for (i, ends_of_row) in numbers.chunks_exact(ends.rows.width).enumerate() {

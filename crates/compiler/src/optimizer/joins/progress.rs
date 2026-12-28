@@ -81,7 +81,7 @@ impl<'a> Progress<'a> {
 
     /// Whether keys that are left out can be compared at the end. That's not possible on the right side of a link, and on both sides of a full join.
     pub(super) fn is_compared_later(&self, table: usize) -> bool {
-        self.joins.tables[table].side.is_none() && !self.joins.links.iter().any(|link| link.kind == LinkKind::Full)
+        self.joins.tables[table].side.is_none() && !self.joins.links.iter().any(|link| link.kind.keeps_right())
     }
 
     /// Whether a table has the keys of the link that it's on the right side of, so that it's the last one there.
@@ -243,6 +243,7 @@ impl Joins {
     /// Whether some rows still have to be added once a stage of this table has looked up a link: those of a stored table that had no
     /// match.
     pub(crate) fn has_rest_of_rows(&self, link: usize, table: usize) -> bool {
-        self.links[link].kind == LinkKind::Full || self.links[link].kind == LinkKind::Left && self.links[link].right == table
+        let Link { kind, right, .. } = self.links[link];
+        kind.keeps_right() || kind == LinkKind::Left && right == table
     }
 }

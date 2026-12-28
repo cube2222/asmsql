@@ -7,6 +7,7 @@
 //!
 //! After that, each thread measures now and then whether its lookups are faster with the filter or without.
 
+use super::choice::Choice;
 use crate::limit::{QueryMemory, Reservation};
 use compiler::filter_bits;
 use std::{
@@ -14,7 +15,7 @@ use std::{
         OnceLock,
         atomic::{AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}},
     },
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 /// When to use filters. Anything but the default is only for tests and experiments.
@@ -52,21 +53,17 @@ pub struct KeyFilter<'a> {
     finished: AtomicUsize,
 }
 
-/// What a thread knows.
-#[derive(Default)]
-pub struct Choice {
-    uses_filter: bool,
-    batches: usize,
-    /// The number of keys and the time without and with the filter.
-    measured: [(usize, Duration); 2],
-}
-
 impl<'a> KeyFilter<'a> {
     pub fn new(keys: usize, when: KeyFilters, memory: &'a QueryMemory) -> Self {
         let is_possible = when == KeyFilters::Always || when == KeyFilters::Adaptive && keys >= ENOUGH_KEYS;
         let reservation = if is_possible { memory.reserve(words_for(keys) * 8).ok() } else { None };
         let none = || AtomicUsize::new(0);
         KeyFilter { reservation, keys, when, looked_up: none(), found: none(), words: OnceLock::new(), next: none(), finished: none() }
+    }
+
+    /// For a thread, whether to use the filter.
+    pub fn choice() -> Choice {
+        Choice::new(TRIAL, INTERVAL)
     }
 
     /// The words of the filter, if it's there and should be used for the next batch. Before that, this may add a part of the keys to
@@ -94,7 +91,7 @@ impl<'a> KeyFilter<'a> {
                 return None;
             }
         }
-        (self.when == KeyFilters::Always || choice.uses_filter()).then_some(words)
+        (self.when == KeyFilters::Always || choice.uses_second()).then_some(words)
     }
 
     fn is_ready(&self) -> bool {
@@ -121,45 +118,4 @@ impl<'a> KeyFilter<'a> {
 
 fn words_for(keys: usize) -> usize {
     (keys / KEYS_PER_WORD).next_power_of_two()
-}
-
-impl Choice {
-    /// Each interval starts with the way that was slower the last time.
-    fn uses_filter(&self) -> bool {
-        self.uses_filter != (self.batches < TRIAL)
-    }
-
-    fn measure(&mut self, count: usize, time: Duration) {
-        if self.batches < 2 * TRIAL {
-            let (all, sum) = &mut self.measured[self.uses_filter() as usize];
-            *all += count;
-            *sum += time;
-        }
-        self.batches += 1;
-        if self.batches == 2 * TRIAL {
-            let [without, with] = std::mem::take(&mut self.measured).map(|(count, time)| time.as_secs_f64() / count.max(1) as f64);
-            self.uses_filter = with < without;
-        }
-        self.batches %= INTERVAL;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn threads_use_what_is_faster() {
-        let mut choice = Choice::default();
-        let mut run = |batches: usize, times: [u64; 2]| {
-            let used = (0..batches).filter(|_| {
-                let uses_filter = choice.uses_filter();
-                choice.measure(2000, Duration::from_micros(times[uses_filter as usize]));
-                uses_filter
-            });
-            used.count()
-        };
-        assert_eq!(run(10 * INTERVAL, [10, 5]), 10 * INTERVAL - 10 * TRIAL);
-        assert_eq!(run(10 * INTERVAL, [10, 15]), 10 * TRIAL);
-    }
 }

@@ -320,7 +320,7 @@ impl JoinTree {
                 }
                 (JoinTree::Inner { parts, on }).with_join(join)
             }
-            JoinTree::Other { kind, left, right, on } if kind != JoinKind::Full && needed.is_subset(&left.columns(numbering)) => {
+            JoinTree::Other { kind, left, right, on } if !kind.keeps_right() && needed.is_subset(&left.columns(numbering)) => {
                 let all = left.tables();
                 let (early, tables) = (*left).clone().joined_early(needed, join, numbering);
                 // Rows that it removes don't have to be compared at all.
@@ -350,7 +350,7 @@ impl JoinTree {
                 if let [JoinTree::Other { kind, left, right, on: own }] = &parts[..] {
                     // What's only about the left side can be checked before the join.
                     let columns = left.columns(numbering);
-                    let is_before = |condition: &Expr| *kind != JoinKind::Full && is_filter(condition, numbering) && condition.column_numbers().is_subset(&columns);
+                    let is_before = |condition: &Expr| !kind.keeps_right() && is_filter(condition, numbering) && condition.column_numbers().is_subset(&columns);
                     let (before, after): (Vec<Expr>, Vec<Expr>) = conditions_of(on).into_iter().partition(is_before);
                     let left = before.into_iter().fold((**left).clone(), JoinTree::filtered);
                     let (left, tables) = left.with_filtered_part(numbering)?;

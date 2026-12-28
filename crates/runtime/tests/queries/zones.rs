@@ -251,6 +251,11 @@ fn with_and_without_a_zone() {
         "SELECT count(*) FROM t WHERE t IN (SELECT l FROM t WHERE n > 0)",
         "SELECT count(*) FROM t AS x WHERE NOT EXISTS (SELECT * FROM t AS y WHERE y.l = x.t)",
         "SELECT count(*) FROM t AS x JOIN t AS y ON x.t BETWEEN y.l AND y.l + INTERVAL '1 hour' WHERE x.n = 1 AND y.n = 2",
+        // Several local times can be the same moment, so this only asks for that.
+        "SELECT x.t, y.l::TIMESTAMPTZ FROM t AS x ASOF JOIN t AS y ON x.t >= y.l",
+        "SELECT x.t, y.l::TIMESTAMPTZ FROM t AS x ASOF LEFT JOIN t AS y ON x.n = y.n AND x.t < y.l",
+        "SELECT x.l, y.t FROM t AS x ASOF JOIN t AS y ON x.n = y.n AND x.l > y.t",
+        "SELECT x.t, (SELECT max(y.l::TIMESTAMPTZ) FROM t AS y WHERE y.n = x.n AND y.l <= x.t) FROM t AS x",
         "SELECT t FROM t UNION SELECT l FROM t",
         "SELECT l FROM t UNION SELECT t FROM t",
         "SELECT t FROM t UNION ALL SELECT d FROM t",

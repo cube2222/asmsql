@@ -233,7 +233,7 @@ impl Joins {
         let left: Vec<usize> = progress.left.iter().copied().chain(again).collect::<BTreeSet<_>>().into_iter().collect();
         let (mut ready, mut with_less) = (vec![], vec![]);
         // Rows that only one side of a full join has don't have these keys, so nothing can be compared later.
-        let has_full = self.links.iter().any(|link| link.kind == LinkKind::Full);
+        let has_full = self.links.iter().any(|link| link.kind.keeps_right());
         let candidate = |table: usize, keys: BTreeSet<usize>| self.candidate(table, keys, None, &left, progress);
         for &table in &left {
             let side = self.tables[table].side;
@@ -252,7 +252,7 @@ impl Joins {
                 }
                 let shared = self.shared(table, others.iter().copied());
                 // The table with the keys of a side is the last one there, and the same goes for the only one that can do a full join.
-                let is_full = |link: &usize| self.links[*link].kind == LinkKind::Full;
+                let is_full = |link: &usize| self.links[*link].kind.keeps_right();
                 if root.is_some() || own_links.iter().any(is_full) {
                     continue;
                 } else if others.iter().any(|other| shared.is_subset(&self.keys_of(*other))) {
@@ -272,7 +272,7 @@ impl Joins {
             for link in own.into_iter().filter(|link| !has_stored || is_stored(*link)) {
                 let super::Link { right, kind, ref keys, .. } = self.links[link];
                 // A full join also has to be the end.
-                let is_full = |other: &usize| *other != link && !progress.done.contains(other) && self.links[*other].kind == LinkKind::Full;
+                let is_full = |other: &usize| *other != link && !progress.done.contains(other) && self.links[*other].kind.keeps_right();
                 let has_others = left.len() > 2 || (0..self.links.len()).any(|other| is_full(&other));
                 if left.iter().any(|other| *other != right && self.links_around(self.tables[*other].side).any(|around| around == link)) {
                     continue;

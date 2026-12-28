@@ -1,6 +1,6 @@
 //! Parses SQL, and finds out what's in there before anything is known about the tables.
 
-use super::{Clauses, depth::{self, Balance, DEEPEST, DEEPEST_FOR_PARSER}, outside, star, subqueries::{Carried, Change, Context, id}, unnest, unsupported, walk::{walk, walk_mut}, windows};
+use super::{Clauses, as_of, depth::{self, Balance, DEEPEST, DEEPEST_FOR_PARSER}, outside, star, subqueries::{Carried, Change, Context, id}, unnest, unsupported, walk::{walk, walk_mut}, windows};
 use crate::{Error, Known, Program, Result, Schema, SubqueryId, Zone};
 use sqlparser::{
     ast::{self, LimitClause, ObjectNamePart, SetExpr, SetOperator, SetQuantifier, Visitor, VisitorMut},
@@ -205,7 +205,7 @@ fn tokens(sql: &str) -> std::result::Result<Vec<TokenWithSpan>, ParserError> {
             result.push(token.clone());
         }
     }
-    Ok(star::with_marked_patterns(windows::with_marked_exclusions(with_brackets_around_keys(with_select_first(result)))))
+    as_of::with_marks(star::with_marked_patterns(windows::with_marked_exclusions(with_brackets_around_keys(with_select_first(result)))))
 }
 
 /// A number such as `1_000` or `0x1F` as others are written.

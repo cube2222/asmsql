@@ -14,8 +14,9 @@ use std::slice::{from_raw_parts, from_raw_parts_mut};
 /// What all threads share.
 pub struct Shared<'a> {
     key: KeyKernel<'a>,
-    /// Whether the last number of each key is what the rows with the same key are sorted by.
+    /// Whether each key is followed by what the rows with the same key are sorted by, and how many more numbers come after that.
     has_order: bool,
+    equal: usize,
     /// What to store, and its position in the scan.
     pub columns: Vec<(usize, Kept)>,
 }
@@ -42,7 +43,7 @@ impl<'a> Shared<'a> {
         // For the others, it's enough that there was a match.
         let matches = plan.matches.iter().filter(|(table, _)| find(stored, *table).is_needed).map(|(table, source)| (position(&plan.scan, *source), Kept::Match(*table)));
         let marks = plan.marks.iter().map(|(link, source)| (position(&plan.scan, *source), Kept::Mark(*link)));
-        Shared { key: KeyKernel::new(&plan.key), has_order: plan.order.is_some(), columns: columns.chain(matches).chain(marks).collect() }
+        Shared { key: KeyKernel::new(&plan.key), has_order: plan.order.is_some(), equal: plan.equal, columns: columns.chain(matches).chain(marks).collect() }
     }
 
     /// What is needed after all filters, by its position in the scan.
@@ -56,9 +57,11 @@ impl<'a> Shared<'a> {
 const LARGEST_CHUNK: usize = 1 << 16;
 const FIRST_CHUNK: usize = 2 * BATCH;
 
-/// Some rows of a thread.
+/// Some rows of a thread. If they are sorted later, they are all from one morsel, so that there's an order for the chunks of all threads.
 pub struct Chunk<'a> {
     pub rows: usize,
+    /// The number of the morsel, in the order of the table.
+    pub morsel: usize,
     room: usize,
     /// The numbers of each key, one row after the other.
     pub keys: Vec<i64>,
@@ -66,6 +69,8 @@ pub struct Chunk<'a> {
     pub ranges: Vec<(i64, i64)>,
     /// What the rows with the same key are sorted by, if they are.
     pub order: Vec<i64>,
+    /// How rows are sorted that have the same there, with the same number of these for each row. See [`StoredStage::equal`].
+    pub of_equal: Vec<i64>,
     pub columns: Vec<Values>,
     _reservation: Reservation<'a>,
 }
@@ -90,11 +95,29 @@ pub struct Rows<'a> {
 impl<'a> Chunk<'a> {
     fn new(room: usize, shared: &Shared, memory: &'a QueryMemory) -> Result<Self> {
         // This may include the number to sort by.
-        let width = shared.key.rows.width - shared.has_order as usize;
+        let width = shared.key.rows.width - shared.has_order as usize - shared.equal;
         let size = |kept: &Kept| kept.stored().width() + 1;
         let reservation = memory.reserve(room * (shared.key.rows.width * 8 + shared.columns.iter().map(|(_, kept)| size(kept)).sum::<usize>()))?;
         let columns = shared.columns.iter().map(|(_, kept)| Values { kept: *kept, values: Vec::with_capacity(room * kept.stored().width()), present: vec![] });
-        Ok(Chunk { rows: 0, room, keys: Vec::with_capacity(room * width), ranges: vec![(i64::MAX, i64::MIN); width], order: Vec::with_capacity(if shared.has_order { room } else { 0 }), columns: columns.collect(), _reservation: reservation })
+        Ok(Chunk { rows: 0, morsel: 0, room, keys: Vec::with_capacity(room * width), ranges: vec![(i64::MAX, i64::MIN); width], order: Vec::with_capacity(if shared.has_order { room } else { 0 }), of_equal: Vec::with_capacity(room * shared.equal), columns: columns.collect(), _reservation: reservation })
+    }
+
+    /// Gives back the room that nothing needs anymore, if that's most of it. Otherwise, very many small morsels would take far more memory than their rows.
+    fn finish(&mut self) {
+        if self.rows * 4 > self.room {
+            return;
+        }
+        self.keys.shrink_to_fit();
+        self.order.shrink_to_fit();
+        self.of_equal.shrink_to_fit();
+        let mut bytes = [&self.keys, &self.order, &self.of_equal].map(|numbers| size_of_val(&numbers[..])).iter().sum::<usize>();
+        for Values { values, present, .. } in &mut self.columns {
+            values.shrink_to_fit();
+            present.shrink_to_fit();
+            bytes += values.len() + present.len();
+        }
+        self.room = self.rows;
+        self._reservation.shrink_to(bytes);
     }
 }
 
@@ -104,7 +127,7 @@ impl<'a> Chunk<'a> {
         let range = |at: usize| keys.iter().skip(at).step_by(width).fold((i64::MAX, i64::MIN), |(min, max), key| (min.min(*key), max.max(*key)));
         let (rows, ranges) = (keys.len() / width, (0..width).map(range).collect());
         let _reservation = memory.reserve(size_of_val(&keys[..]))?;
-        Ok(Chunk { rows, room: rows, keys, ranges, order: vec![], columns: vec![], _reservation })
+        Ok(Chunk { rows, morsel: 0, room: rows, keys, ranges, order: vec![], of_equal: vec![], columns: vec![], _reservation })
     }
 }
 
@@ -196,6 +219,7 @@ pub struct Worker<'a, 'm> {
     numbers: Vec<u32>,
     /// For rows that are split, because some have no key.
     picked: Vec<Picked>,
+    morsel: usize,
 }
 
 impl<'a, 'm> Worker<'a, 'm> {
@@ -203,19 +227,23 @@ impl<'a, 'm> Worker<'a, 'm> {
         let rows = Rows { chunks: vec![], without_key: vec![], texts: Texts::new(memory) };
         let copied = shared.columns.iter().map(|(_, kept)| (kept.stored() == ColumnType::Text).then(|| Box::new(Copied::new()))).collect();
         let picked = shared.columns.iter().map(|_| Picked::default()).collect();
-        Worker { shared, batch, memory, rows, copied, keys: vec![], numbers: vec![0; BATCH + ROWS_PER_STEP], picked }
+        Worker { shared, batch, memory, rows, copied, keys: vec![], numbers: vec![0; BATCH + ROWS_PER_STEP], picked, morsel: 0 }
     }
 
     fn add(&mut self, source: &mut dyn Columns, count: usize) -> Result<()> {
-        let Worker { shared, batch, memory, rows: Rows { chunks, without_key, texts }, copied, keys, numbers, picked } = self;
+        let Worker { shared, batch, memory, rows: Rows { chunks, without_key, texts }, copied, keys, numbers, picked, morsel } = self;
         let columns = shared.columns.iter().map(|(position, _)| batch.column(source, *position)).collect::<Result<Vec<ColumnBatch>>>()?;
         batch.with_columns(source, shared.key.reads(), |columns| unsafe { shared.key.run(columns, count, numbers, keys) })?;
         let width = shared.key.rows.width;
         shared.key.rows.texts.iter().try_for_each(|at| unsafe { texts.keep_all(keys, width, *at) })?;
         let mut add = |chunks: &mut Vec<Chunk<'m>>, columns: &[ColumnBatch], count: usize| {
-            if chunks.last().is_none_or(|chunk| chunk.room - chunk.rows < count) {
-                let room = chunks.last().map_or(FIRST_CHUNK, |chunk| (2 * chunk.room).min(LARGEST_CHUNK));
-                chunks.push(Chunk::new(room, shared, memory)?);
+            let last = chunks.last_mut().filter(|chunk| !shared.has_order || chunk.morsel == *morsel);
+            if last.as_ref().is_none_or(|chunk| chunk.room - chunk.rows < count) {
+                let room = last.map_or(FIRST_CHUNK, |chunk| (2 * chunk.room).min(LARGEST_CHUNK));
+                if let Some(before) = chunks.last_mut().filter(|before| before.morsel != *morsel) {
+                    before.finish();
+                }
+                chunks.push(Chunk { morsel: *morsel, ..Chunk::new(room, shared, memory)? });
             }
             let Chunk { rows, room, columns: values, .. } = chunks.last_mut().expect("it was just added");
             for ((column, values), copied) in columns.iter().zip(values).zip(copied.iter_mut()) {
@@ -239,16 +267,19 @@ impl<'a, 'm> Worker<'a, 'm> {
                 }
             }
         }
-        let Some(Chunk { keys: stored, ranges, order, .. }) = chunks.last_mut() else { return Ok(()) };
+        let Some(Chunk { keys: stored, ranges, order, of_equal, .. }) = chunks.last_mut() else { return Ok(()) };
         let mut width = width;
         if shared.has_order {
-            order.extend(keys.iter().skip(width - 1).step_by(width));
-            let mut at = 0;
-            keys.retain(|_| {
-                at += 1;
-                at % width != 0
-            });
-            width -= 1;
+            let all = width;
+            width -= 1 + shared.equal;
+            order.extend(keys.iter().skip(width).step_by(all));
+            if shared.equal > 0 {
+                keys.chunks_exact(all).for_each(|numbers| of_equal.extend_from_slice(&numbers[width + 1..]));
+            }
+            // Each key moves to an earlier place, or stays where it is.
+            let count = keys.len() / all;
+            (1..count).for_each(|row| keys.copy_within(row * all..row * all + width, row * width));
+            keys.truncate(count * width);
         }
         for (at, range) in ranges.iter_mut().enumerate() {
             let widen = |(min, max): (i64, i64), number: &i64| (min.min(*number), max.max(*number));
@@ -260,6 +291,10 @@ impl<'a, 'm> Worker<'a, 'm> {
 }
 
 impl Sink for Worker<'_, '_> {
+    fn start_morsel(&mut self, number: usize) {
+        self.morsel = number;
+    }
+
     unsafe fn batch(&mut self, columns: &mut dyn Columns, rows: usize) -> Result<()> {
         let left = unsafe { self.batch.start(columns, rows, &NO_STATE)? };
         if left > 0 {

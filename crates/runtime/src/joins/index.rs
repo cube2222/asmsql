@@ -11,7 +11,8 @@
 use super::{
     JoinOptions,
     building::{Building, List, prefix_sums},
-    filter::{Choice, KeyFilter},
+    choice::Choice,
+    filter::KeyFilter,
     parts::Part,
     places::Places,
 };
@@ -71,7 +72,6 @@ unsafe impl Send for Index<'_> {}
 unsafe impl Sync for Index<'_> {}
 
 /// Memory for a batch of keys, for each thread.
-#[derive(Default)]
 pub struct Found {
     hashes: Vec<u64>,
     /// The number in the table for each key that was found. Others have any number.
@@ -81,6 +81,12 @@ pub struct Found {
     choice: Choice,
     /// Of each key, the part that is looked up.
     parts: Vec<i64>,
+}
+
+impl Default for Found {
+    fn default() -> Self {
+        Found { hashes: vec![], matches: vec![], keys: vec![], choice: KeyFilter::choice(), parts: vec![] }
+    }
 }
 
 pub(super) const NO_KEYS: KeyState = KeyState {

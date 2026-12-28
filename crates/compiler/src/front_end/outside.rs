@@ -8,7 +8,7 @@
 //! the whole statement is resolved again. There's one mark for each query that it's further out. For the subquery, it's then a name like
 //! the one of a column.
 
-use super::{expression::{is_aggregate, is_grouping}, subqueries::Context, unsupported, walk::{walk, walk_mut}};
+use super::{as_of, expression::{is_aggregate, is_grouping}, subqueries::Context, unsupported, walk::{walk, walk_mut}};
 use crate::{Error, Result};
 use sqlparser::{
     ast::{self, Ident, ObjectNamePart, SetExpr, Visitor, VisitorMut},
@@ -93,7 +93,7 @@ pub fn mark(query: &mut ast::Query, at: Location) {
 
 /// For texts that people see.
 pub fn without_marks(text: String) -> String {
-    text.replace(&format!("{MARK}."), "")
+    as_of::without_marks(text.replace(&format!("{MARK}."), ""))
 }
 
 /// The queries on both sides of a `UNION` are as far in as all of it.

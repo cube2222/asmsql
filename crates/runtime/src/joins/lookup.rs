@@ -1,8 +1,9 @@
 //! Looks up the rows of a batch in a stored table.
 
-use super::{LOOKED_UP, check::{Check, Checker}, index::Found, table::StoredTable};
+use super::{JoinOptions, LOOKED_UP, best::{BestFinder, BestMatches}, check::{Check, Checker}, index::Found, table::StoredTable};
 use crate::{
     Result,
+    limit::QueryMemory,
     sink::{BATCH, BatchKernel, NO_STATE},
 };
 use compiler::{ColumnBatch, GroupState, Keeps, KeyRows, ROWS_PER_STEP};
@@ -50,6 +51,7 @@ pub struct Lookup<'a> {
     keeps: Keeps,
     /// What a match has to pass, apart from having the same key.
     check: Option<Check<'a>>,
+    best: Option<BestMatches<'a>>,
     /// The columns that it needs.
     reads: Vec<usize>,
 }
@@ -59,9 +61,10 @@ pub struct LookupBuffers<'a> {
     keys: Vec<i64>,
     found: Found,
     /// For each row of the batch, the number of its key in the stored table, or something else, see [`Keeps`]. If only rows with a match
-    /// are kept, others have any number.
+    /// are kept, others have any number. If only the best match is needed, it's the number of its row.
     pub matches: Vec<u32>,
     checker: Option<Checker<'a>>,
+    finder: Option<BestFinder<'a>>,
     /// The rows that were found, among those that are left, and the numbers of their keys.
     rows: Vec<u32>,
     of_keys: Vec<u32>,
@@ -70,18 +73,20 @@ pub struct LookupBuffers<'a> {
 
 impl<'a> LookupBuffers<'a> {
     pub fn new(lookup: &'a Lookup<'a>) -> Self {
+        let finder = lookup.best.as_ref().map(BestFinder::new);
         let checker = lookup.check.as_ref().map(Checker::new);
-        LookupBuffers { keys: vec![], found: Found::default(), matches: vec![], checker, rows: vec![], of_keys: vec![], has_match: vec![] }
+        LookupBuffers { keys: vec![], found: Found::default(), matches: vec![], checker, finder, rows: vec![], of_keys: vec![], has_match: vec![] }
     }
 }
 
 impl<'a> Lookup<'a> {
-    pub fn new(plan: &'a compiler::Lookup, table: &'a StoredTable<'a>, check: Option<Check<'a>>) -> Self {
+    pub fn new(plan: &'a compiler::Lookup, table: &'a StoredTable<'a>, check: Option<Check<'a>>, options: &JoinOptions, memory: &'a QueryMemory) -> Self {
         let key = KeyKernel::new(&plan.key);
+        let best = plan.best.map(|best| BestMatches::new(table, best, options, memory));
         let mut reads: Vec<usize> = key.reads().iter().copied().chain(check.iter().flat_map(|check| check.reads())).collect();
         reads.sort_unstable();
         reads.dedup();
-        Lookup { key, table, keeps: plan.keeps, check, reads }
+        Lookup { key, table, keeps: plan.keeps, check, best, reads }
     }
 
     pub fn reads(&self) -> &[usize] {
@@ -110,7 +115,7 @@ impl<'a> Lookup<'a> {
         unsafe { self.key.run(columns, count, numbers, keys)? };
         let kept = unsafe { self.table.index.find(keys, keys.len() / self.key.rows.width, found) };
         matches.resize(BATCH + ROWS_PER_STEP, 0);
-        if self.keeps != Keeps::Matched || self.check.is_some() {
+        if self.keeps != Keeps::Matched || self.check.is_some() || self.best.is_some() {
             return self.keep(columns, count, left, numbers, kept, buffers);
         }
         if !self.key.rows.can_be_null && left.is_none() {
@@ -134,13 +139,15 @@ impl<'a> Lookup<'a> {
 
     /// The same for anything but rows that only need the same key.
     fn keep(&self, columns: &[ColumnBatch], count: usize, left: Option<&[u32]>, numbers: &mut [u32], kept: usize, buffers: &mut LookupBuffers) -> Result<usize> {
-        let LookupBuffers { found, matches, checker, rows, of_keys, has_match, .. } = buffers;
+        let LookupBuffers { found, matches, checker, finder, rows, of_keys, has_match, .. } = buffers;
         let found_keys = &found.keys[..kept];
         rows.clear();
         rows.extend(found_keys.iter().map(|key| if self.key.rows.can_be_null { numbers[*key as usize] } else { *key }));
         of_keys.clear();
         of_keys.extend(found_keys.iter().map(|key| found.matches[*key as usize]));
-        if let Some(checker) = checker
+        if let Some(finder) = finder {
+            finder.run(checker.as_mut(), &mut |position| Ok(columns[position]), rows, of_keys)?;
+        } else if let Some(checker) = checker
             && !rows.is_empty()
         {
             let passed = checker.any(&mut |position| Ok(columns[position]), rows, of_keys)?;

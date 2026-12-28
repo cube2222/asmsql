@@ -1,6 +1,7 @@
 //! Parses SQL and resolves names and types.
 
 pub(crate) mod dates;
+mod as_of;
 mod best_rows;
 mod days;
 mod depth;
@@ -269,6 +270,8 @@ impl<'a> Clauses<'a> {
             Some(values) => values.keys().to_vec(),
             None => carried.own.iter().map(|own| expression(own, &mut table)).collect::<Result<_>>()?,
         };
+        // With `LIMIT 1`, only the first one of all rows with the same of these is needed. Finding that takes less time than sorting them.
+        let has_one_row = !own.is_empty() && !self.is_grouped() && self.select.distinct.is_none() && self.offset.is_none() && self.limit.is_some() && self.numbers_of_rows(around)? == (0, Some(1));
         let (input, mut outputs, sort, own) = if self.is_grouped() {
             start(Part::Groups);
             let mut stars = vec![];
@@ -304,12 +307,12 @@ impl<'a> Clauses<'a> {
             self.add_unnests(&mut table, &level)?;
             let (outputs, sort) = self.outputs(&mut table)?;
             self.qualify(&mut table, &level, &outputs)?;
-            self.keep_first_rows(&mut table, &level, &outputs, &sort, &own)?;
+            self.keep_first_rows(&mut table, &level, &outputs, &sort, &own, has_one_row)?;
             (level.plan(context), outputs, sort, own)
         };
         let count = own.len();
         outputs.extend(own.into_iter().map(|expr| Output { expr, name: String::new() }));
-        let has_limit = !carried.only_aggregates && (self.limit.is_some() || self.offset.is_some());
+        let has_limit = !carried.only_aggregates && !has_one_row && (self.limit.is_some() || self.offset.is_some());
         let sort = match (count, has_limit) {
             (0, _) => sort,
             // The order of a table that others join with makes no difference.
@@ -359,18 +362,22 @@ impl<'a> Clauses<'a> {
         self.add_unnests(groups, level)?;
         let (outputs, sort) = self.outputs(groups)?;
         self.qualify(groups, level, &outputs)?;
-        self.keep_first_rows(groups, level, &outputs, &sort, own)?;
+        self.keep_first_rows(groups, level, &outputs, &sort, own, false)?;
         Ok((outputs, sort))
     }
 
     /// `DISTINCT ON (a, b)`: only keeps the first row by `ORDER BY` for all that have the same values of these, or the first one in the table. That's the same as with
     /// `QUALIFY row_number() OVER (PARTITION BY a, b ORDER BY ...) = 1`. As in DuckDB, `ORDER BY` can also start with something else. For `own`, see
     /// [`Self::add_windows`].
-    fn keep_first_rows(&self, scope: &mut dyn Scope, level: &Level, outputs: &[Output], sort: &[SortKey], own: &[Expr]) -> Result<()> {
-        let Some(ast::Distinct::On(keys)) = &self.select.distinct else { return Ok(()) };
-        if keys.is_empty() {
-            return unsupported("`DISTINCT ON ()` without any key");
-        }
+    ///
+    /// With `has_one_row`, that's only the first one for all that have the same of `own`.
+    fn keep_first_rows(&self, scope: &mut dyn Scope, level: &Level, outputs: &[Output], sort: &[SortKey], own: &[Expr], has_one_row: bool) -> Result<()> {
+        let keys = match &self.select.distinct {
+            Some(ast::Distinct::On(keys)) if keys.is_empty() => return unsupported("`DISTINCT ON ()` without any key"),
+            Some(ast::Distinct::On(keys)) => &keys[..],
+            _ if has_one_row => &[],
+            _ => return Ok(()),
+        };
         let context = scope.around().context;
         let mut partition = own.to_vec();
         for key in keys {

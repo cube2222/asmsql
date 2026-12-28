@@ -135,7 +135,7 @@ impl Joins {
         };
         // Keys that a table isn't stored by are compared by this stage.
         let checks = self.checks(stage, finished);
-        let conditions = self.others.iter().chain(&checks).chain(self.links.iter().filter(|link| link.kind.adds_right()).flat_map(|link| &link.rest));
+        let conditions = self.others.iter().chain(&checks).chain(self.links.iter().filter(|link| link.kind.adds_all()).flat_map(|link| &link.rest));
         let mut needed: BTreeSet<usize> = last.sources.iter().filter_map(of_source).chain(conditions.flat_map(|condition| self.tables_of(condition))).collect();
         // Their rows are found by those of the tables that have looked them up, which come later.
         for table in finished {

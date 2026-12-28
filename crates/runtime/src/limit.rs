@@ -80,6 +80,13 @@ impl<'a> Reservation<'a> {
         Ok(())
     }
 
+    /// Gives back a part of it, if it's more than this.
+    pub fn shrink_to(&mut self, bytes: usize) {
+        let less = self.bytes.saturating_sub(bytes);
+        self.memory.used.fetch_sub(less, Relaxed);
+        self.bytes -= less;
+    }
+
     /// Doesn't give it back on drop.
     fn keep(self) -> usize {
         let bytes = self.bytes;

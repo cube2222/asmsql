@@ -18,13 +18,15 @@
 //!    that no lookup can check.
 //!
 //! For joins that aren't inner ones, a lookup can also keep the rows without a match, and there can be conditions about a row and its
-//! match (`check.rs`). Tables can also be read to mark the rows of a stored one that have a match (`marks.rs`). Then the stored one is
-//! read again.
+//! match (`check.rs`). If only the best match is needed, the lookup finds that right away (`best.rs`). Tables can also be read to mark the
+//! rows of a stored one that have a match (`marks.rs`). Then the stored one is read again.
 
 mod across;
+mod best;
 mod building;
 mod by_row;
 mod check;
+mod choice;
 mod copies;
 mod estimates;
 mod filter;
@@ -35,12 +37,14 @@ mod lookup;
 mod marks;
 mod parts;
 mod places;
+mod pyramid;
 mod store;
 mod table;
 mod ways;
 #[cfg(test)]
 mod tests;
 
+pub use best::BestSearch;
 pub use filter::KeyFilters;
 pub use index::Tables;
 pub use lookup::{KeyKernel, Lookup, LookupBuffers};
@@ -82,6 +86,11 @@ pub struct JoinOptions {
     pub filters: KeyFilters,
     /// Whether to sort rows with the same key if a condition is about a range, even if there are few of them.
     pub always_sorts: bool,
+    /// How many rows with the same key a single thread sorts at most. See [`Building::most_for_thread`](building::Building::most_for_thread).
+    pub most_for_thread: usize,
+    pub best_search: BestSearch,
+    /// How many sorted rows a table needs, so that searching for the best one may use a pyramid.
+    pub enough_for_pyramid: usize,
     /// Whether aggregates over all pairs in a range may do without the pairs. See [`Running`](compiler::Running).
     pub running: bool,
     /// Whether to first try it with [all conditions of single tables](compiler::Joins::filters_early) before the joins, even if they can fail.
@@ -101,6 +110,9 @@ impl Default for JoinOptions {
             tables: Tables::Adaptive,
             filters: KeyFilters::Adaptive,
             always_sorts: false,
+            most_for_thread: 1 << 16,
+            best_search: BestSearch::default(),
+            enough_for_pyramid: 1 << 14,
             running: true,
             filters_early: true,
             at_once: AtOnce::default(),
@@ -358,10 +370,10 @@ impl<'a> Run<'a> {
 
         let without_match = |kept: Kept| if let Kept::Match(table) = kept { find(&self.stored, table).no_match() } else { 0 };
         let columns = shared.columns.iter().map(|(_, kept)| (*kept, without_match(*kept))).collect();
-        let width = plan.key.width - plan.order.is_some() as usize;
+        let width = plan.key.width - plan.order.is_some() as usize - plan.equal;
         // For aggregates over ranges, each row of one table also comes on its own, without any of the others.
         let comes_alone = joins.running.as_ref().is_some_and(|running| running.table != stage.table);
-        let layout = Layout { width, texts: &plan.key.texts, columns, can_be_missing: joins.can_be_missing(stage.table) || comes_alone, only_keys: plan.only_keys };
+        let layout = Layout { width, texts: &plan.key.texts, columns, can_be_missing: joins.can_be_missing(stage.table) || comes_alone, only_keys: plan.only_keys, best: plan.best };
         let mut table = StoredTable::new(rows, &layout, &engine.options, memory, cancel)?;
         table.is_needed |= joins.needs_presence(stage.table);
         let columns = table.columns.iter().map(|(number, column)| (*number, column.bounds)).collect();
@@ -377,7 +389,7 @@ impl<'a> Run<'a> {
             stage: stage.clone(),
             rows: table.rows,
             most_matches: table.most_matches,
-            order: plan.order.clone().filter(|_| table.order().is_some()).map(|order| StoredOrder { has_ties: table.has_ties, ..order }),
+            order: plan.order.clone().filter(|_| table.sorted().is_some()).map(|order| StoredOrder { has_ties: table.has_ties, ..order }),
             lookup_time: table.index.guess(),
             key_values,
             columns,
@@ -422,7 +434,7 @@ impl<'a> Run<'a> {
     fn filters<'s>(&'s self, scan: &'s Scan, across: &'s JoinedColumns, needed_after: Vec<usize>) -> Result<Filters<'s>> {
         let lookup = |lookup: &'s compiler::Lookup| {
             let check = lookup.condition.as_ref().map(|condition| Check::new(condition, find(&self.stored, lookup.table), scan, &[lookup.table], &self.stored, self.memory)).transpose()?;
-            Ok(Lookup::new(lookup, find(&self.stored, lookup.table), check))
+            Ok(Lookup::new(lookup, find(&self.stored, lookup.table), check, &self.engine.options.joins, self.memory))
         };
         let lookups = scan.lookups.iter().map(lookup).collect::<Result<_>>()?;
         let filtering = if self.engine.options.filtering == Filtering::AnyOrder { Filtering::AnyOrder } else { Filtering::First };

@@ -199,14 +199,14 @@ impl JoinTree {
                 split.or_else(|| is_changed.then(|| JoinTree::Inner { parts, on: on.clone() }))
             }
             JoinTree::Other { kind, left, right, on } => {
-                let value = if let JoinKind::In(_, value) = kind { Some(value) } else { None };
-                let of_condition = columns_in(on.iter().chain(value));
+                let of_condition = columns_in(on.iter().chain(kind.values()));
                 let used_here = used | &of_condition;
                 let new_left = left.first_matches(join, &used_here, of_all);
                 let new_right = match kind {
                     // Several rows are an error.
                     JoinKind::Single => None,
-                    JoinKind::Left | JoinKind::Full => right.first_matches(join, &used_here, true),
+                    // For the best match, it makes no difference how often it comes, unless rows of the right side stay without one.
+                    JoinKind::Left | JoinKind::Full | JoinKind::Best(_) => right.first_matches(join, &used_here, true),
                     _ => right.first_matches(join, &of_condition, true),
                 };
                 if new_left.is_none() && new_right.is_none() {
@@ -233,14 +233,14 @@ impl JoinTree {
                 let is_unused = match kind {
                     JoinKind::Left => !is_used(right) && is_single(right, &conditions_of(on)),
                     JoinKind::Single => !is_used(right),
+                    JoinKind::Best(best) => best.keeps_left && !best.keeps_right && !is_used(right),
                     JoinKind::Mark(mark) | JoinKind::In(mark, _) => !used.contains(&join.numbering.columns_of(*mark).start),
                     _ => false,
                 };
                 if is_unused {
                     return Some(left.without_unused(join, used, is_single).unwrap_or_else(|| (**left).clone()));
                 }
-                let value = if let JoinKind::In(_, value) = kind { Some(value) } else { None };
-                let used = used | &columns_in(on.iter().chain(value));
+                let used = used | &columns_in(on.iter().chain(kind.values()));
                 let [new_left, new_right] = [left, right].map(|side| side.without_unused(join, &used, is_single));
                 if new_left.is_none() && new_right.is_none() {
                     return None;

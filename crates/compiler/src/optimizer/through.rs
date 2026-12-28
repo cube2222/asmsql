@@ -50,11 +50,10 @@ impl JoinTree {
                 {
                     return Some(JoinTree::Other { kind, left: Box::new(left), right: Box::new(right), on });
                 }
-                let value = if let JoinKind::In(_, value) = kind { Some(value) } else { None };
-                let used = used | &columns_in(on.iter().chain(value));
+                let used = used | &columns_in(on.iter().chain(kind.values()));
                 // Some rows only have the right side.
                 let nothing = BTreeSet::new();
-                let wanted = if *kind == JoinKind::Full { &nothing } else { wanted };
+                let wanted = if kind.keeps_right() { &nothing } else { wanted };
                 let [new_left, new_right] = [(left, wanted), (right, &nothing)].map(|(side, wanted)| side.through_keys(join, &used, wanted, is_single));
                 if new_left.is_none() && new_right.is_none() {
                     return None;
@@ -81,11 +80,10 @@ impl JoinTree {
                 (!keys.is_empty() && is_single(right, &keys)).then(|| ((**left).clone(), keys))
             }
             // Some rows only have the right side.
-            JoinTree::Other { kind: JoinKind::Full, .. } => None,
+            JoinTree::Other { kind, .. } if kind.keeps_right() => None,
             JoinTree::Other { kind, left, right, on } => {
-                let value = if let JoinKind::In(_, value) = kind { Some(value) } else { None };
                 let (left, keys) = left.without_looked_up(table, columns, is_single)?;
-                is_free(&columns_in(on.iter().chain(value))).then(|| (JoinTree::Other { kind: kind.clone(), left: Box::new(left), right: right.clone(), on: on.clone() }, keys))
+                is_free(&columns_in(on.iter().chain(kind.values()))).then(|| (JoinTree::Other { kind: kind.clone(), left: Box::new(left), right: right.clone(), on: on.clone() }, keys))
             }
         }
     }

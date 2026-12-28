@@ -54,9 +54,11 @@ SELECT * FROM orders QUALIFY row_number() OVER (PARTITION BY o_custkey ORDER BY 
 
 1. **A group keeps one row,** packed like the ones [that are sorted](#how-sorting-runs): the keys, then the place in the table, then the other values. Only the bits are turned around, so that larger rows are better, and a group without any row has zeros.
 2. **A row is compared with that one,** usually by a single word. Only if it's better, its other values are calculated and stored. Expressions over them wait until the group is complete.
-3. **Large rows aren't kept at all.** From 128 bits on, a group only has the key and the place. Then the table is read again for the rows at these places, with a bit for each row. So parts of a file without any of them are never touched. (`chosen.rs`) That needs a table that isn't slow, or a stored result. Rows of a join are always kept.
+3. **Large rows aren't kept at all.** From 128 bits of other values on, a group only has the key and the place. Then the table is read again for the rows at these places, with a bit for each row. So parts of a file without any of them are never touched. (`chosen.rs`)
 
-**Without groups,** `SELECT arg_max(y, x)` first looks for the largest `x` as `max(x)` does, and then for the rows that have it. Both skip most row groups, thanks to the footers.
+**Rows of a join, or from a slow source, can't be read again.** Groups keep up to 1,024 bits of them. Larger ones are sorted, as for other window functions, because that needs less memory.
+
+**Without groups,** `SELECT arg_max(y, x)` first looks for the largest `x` as `max(x)` does, and then for the rows that have it. Both skip most row groups, going by the footers.
 
 **If several rows have the same key,** the first one in the table wins, because the place is a part of the key. Rows of groups have no place, so there it can be any.
 

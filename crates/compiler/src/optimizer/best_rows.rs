@@ -67,9 +67,7 @@ impl Planner<'_> {
     fn is_too_large(&self, best: &BestOfPartitions) -> bool {
         best.bits() > self.options.most_kept.unwrap_or(if self.can_read_again(best.input) { MOST_KEPT } else { MOST_KEPT_OTHERWISE })
     }
-}
 
-impl Planner<'_> {
     /// Whether some rows of a table can be read once more, and there are only filters above it.
     fn can_read_again(&self, plan: &Plan) -> bool {
         match plan.source() {

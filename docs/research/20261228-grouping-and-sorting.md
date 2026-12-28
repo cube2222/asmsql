@@ -135,7 +135,7 @@ So neither says much about frames, and tests and benchmarks for them have to be 
 
 ### The first row of each partition
 
-**DuckDB groups for `row_number() = 1`,** if there's one key in `ORDER BY`, with nulls last, and the partition only has columns ([source](https://github.com/duckdb/duckdb/blob/main/src/optimizer/topn_window_elimination.cpp), read in version 2.0.1):
+**DuckDB groups for `row_number() = 1`,** if there's one key in `ORDER BY`, with nulls last, and the partition only has columns ([source](https://github.com/duckdb/duckdb/blob/v2.0.1/src/optimizer/topn_window_elimination.cpp) of version 2.0.1):
 
 - **With up to two columns** besides the partition, it uses `max` or `arg_max`.
 - **With more,** the grouping only finds the file and the number of the best row. A semi join then reads the table again. With calculated columns or tables that can't be read again, all columns become a single `STRUCT` instead.

@@ -702,7 +702,8 @@ pub fn create_named_table(name: &str, columns: &[TestColumn], directory: &Path) 
     let not_null = |c: &TestColumn| if c.nullable { "" } else { " NOT NULL" };
     let declared: Vec<String> = columns.iter().map(|c| format!("{} {}{}", c.name, sql_type(c.ty), not_null(c))).collect();
     let types: Vec<String> = columns.iter().map(|c| format!("'{}': '{}'", c.name, sql_type(c.ty))).collect();
-    let options = format!("auto_detect = false, delim = ',', header = false, nullstr = 'N', columns = {{{}}}", types.join(", "));
+    // Otherwise, a text that's just an N would be null as well, although it's in quotes.
+    let options = format!("auto_detect = false, delim = ',', header = false, nullstr = 'N', allow_quoted_nulls = false, columns = {{{}}}", types.join(", "));
     format!("CREATE TABLE {name} ({});\nINSERT INTO {name} SELECT * FROM read_csv('{}', {options});\n", declared.join(", "), path.display())
 }
 

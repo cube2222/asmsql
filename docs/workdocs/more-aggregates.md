@@ -117,9 +117,9 @@ We're behind if the rows are in the order of time, which is common for events: t
 
 | | Groups | DuckDB | Ours |
 |---|---|---|---|
-| `DISTINCT ON`, 10 columns | 100 | 188 | 21 |
-| | 100,000 | 457 | 45 |
-| | 4.3M | 1045 | 154, before the last improvement |
+| `DISTINCT ON`, 10 columns | 100 | 188 | 20 |
+| | 100,000 | 457 | 40 |
+| | 4.3M | 1045 | 97 |
 | `arg_max(a, t)` | None | 22 | 1.7 |
 | | 100 | 28 | 11 |
 | | 100,000 | 59 | 20 |
@@ -129,6 +129,8 @@ We're behind if the rows are in the order of time, which is common for events: t
 | | 100,000 | 201 | 82 |
 | | 4.3M | 408 | 107 |
 
-**`GROUP BY` with `max`, `count` and `sum`** takes as long as before: 10.3 ms instead of 11.6 with 100 groups, and 20.0 with 100,000 in both.
+**`GROUP BY` with `max`, `count` and `sum`** takes as long as before: 10.3 ms instead of 11.6 with 100 groups, and 20.0 with 100,000 in both. 25 queries of `scripts/compare`, and similar ones with groups, sorting and texts, took between 0.81 and 1.08 times as long as on `main`. Two other jobs were running during that, so the differences are probably noise.
 
-**State:** steps 1 to 3 work. (2026-12-28)
+**Not measured:** what it costs that the place of a row always decides between equal keys.
+
+**State:** steps 1 to 3 work, and the [architecture page](../architecture/grouping-and-sorting.md#the-best-row-of-each-group) says how. Steps 4 and 5 are open. (2026-12-28)

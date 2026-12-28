@@ -469,7 +469,10 @@ fn unusual_patterns() {
     // A null in a list only matters if nothing else is the same.
     assert_eq!(matching("x IN ('ab', NULL, 's')"), ["ab", "s"]);
     assert_eq!(matching("x NOT IN ('ab', NULL)"), [""; 0]);
-    for filter in ["x LIKE 'a!' ESCAPE '!'", "x LIKE 'a' ESCAPE 'ab'", "x LIKE x", "x LIKE NULL", "x IN (1)", "length(1) = 1"] {
+    // A null never matches, and a text as its own pattern only if there's no wildcard before a backslash in it.
+    assert_eq!(matching("x LIKE NULL OR x NOT LIKE NULL OR x LIKE 'a%' ESCAPE NULL"), [""; 0]);
+    assert_eq!(matching("x NOT LIKE x"), ["a\\b"]);
+    for filter in ["x LIKE 'a!' ESCAPE '!'", "x LIKE 'a' ESCAPE 'ab'", "x LIKE 1", "x IN (1)", "length(1) = 1"] {
         assert!(matches!(engine.query(&format!("SELECT x FROM t WHERE {filter}")), Err(runtime::Error::Compiler(_))), "{filter}");
     }
 }

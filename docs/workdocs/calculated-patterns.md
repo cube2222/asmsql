@@ -54,6 +54,19 @@ Each one is useful by itself, and gets measured against DuckDB before the next o
 
 **Tests:** random patterns and texts, with many `%`, `_`, backslashes, empty pieces and characters of several bytes. The same pattern once as a constant and once calculated has to give the same result, and `LIKE` is also compared with DuckDB.
 
+## Results of steps 1 and 2 (2026-12-28)
+
+**Choices**
+
+- **All shapes are one kernel,** also a single piece in the middle, instead of `strpos(...) > 0`: that would count the characters before it for nothing.
+- **`ILIKE` compares both sides in lowercase.** Every character has exactly one lowercase, so it's the same as comparing without the case, and all of the rest works as for `LIKE`.
+- **A value with a `%` in it** is taken apart in the kernel as well, while it runs. In plain Rust, it took 125 ns per text, and DuckDB 10.
+- **Only `_` and backslashes** in values, and patterns with a `_` in a constant, go to plain Rust.
+
+**Per text and pattern, on one core,** without reading the columns. In brackets: all of the query in ms, on one core and on all 8. Best of several runs, on the Graviton5 while nothing else ran.
+
+| Texts of 15 bytes, unless it says more | Ours | DuckDB |
+|---|---|---|
 ## Open
 
 - Does it pay off to put each piece together first? Comparing its parts directly saves a copy, but needs a kernel of its own.

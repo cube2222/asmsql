@@ -50,3 +50,6 @@ SELECT max(URL) FROM hits WHERE CounterID = 62 AND URL < 'http://m'
 SELECT 'visit ' || (CAST(substring(EventTime::VARCHAR, 1, 4) AS INTEGER) + 1) || ': ' || URL FROM hits WHERE URL <> '' ORDER BY EventTime, WatchID LIMIT 20
 ;
 SELECT UserID, 'at ' || (CAST(substring(EventTime::VARCHAR, 9, 2) AS INTEGER) * 2) || ' ' || Title FROM hits WHERE RegionID = 229 QUALIFY row_number() OVER (PARTITION BY UserID ORDER BY EventTime DESC, WatchID) = 1
+;
+-- What people searched for, and whether it's in the title or the address of the page.
+SELECT count(*), count(*) FILTER (WHERE "Title" ILIKE '%' || "SearchPhrase" || '%' ESCAPE '\'), count(*) FILTER (WHERE "URL" LIKE '%' || "SearchPhrase" || '%' ESCAPE '\'), count(*) FILTER (WHERE "Title" ILIKE left("SearchPhrase", 5) || '%' ESCAPE '\') FROM hits WHERE "SearchPhrase" <> ''

@@ -11,3 +11,5 @@ SELECT count(*), sum(length(t)), min(t), max(t) FROM (SELECT o_custkey, string_a
 SELECT k, string_agg(o_orderkey, '+'), string_agg(o_clerk, ''), max(o_totalprice), avg(o_custkey) FROM (SELECT o_custkey % 1000 AS k, * FROM orders WHERE o_orderkey % 50 < 8) AS t GROUP BY k
 ;
 SELECT string_agg(o_orderkey, ',') FROM orders WHERE o_custkey < 3000
+;
+SELECT s_suppkey, s_name LIKE '%5' = true, true = s_name LIKE '%5', NOT s_name LIKE '%5' = false, s_name ~ '5' || '$' = (s_name LIKE '%5'), s_name LIKE '%5' IS NULL, s_name || 'x' ~ '5x' FROM supplier WHERE s_suppkey < 20

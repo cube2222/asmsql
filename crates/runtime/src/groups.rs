@@ -156,7 +156,7 @@ impl<'a> Groups<'a> {
         let sorted = |plan: &'a compiler::SortedGroups| SortedGroups {
             plan,
             results: match &plan.rows {
-                RowsToSort::OfTable(_) => Results::new(&plan.output, memory, stop),
+                RowsToSort::OfTable(_) => Results::new(&plan.output, memory, stop, None),
                 RowsToSort::OfGroups { .. } => Results::of_groups(&plan.output, memory, stop, true),
             },
             groups: if let RowsToSort::OfGroups { from, rows } = &plan.rows { Some((*from, GroupKernel::new(rows))) } else { None },

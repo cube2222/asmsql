@@ -96,6 +96,10 @@ pub enum Error {
     TooManyRows,
     #[error("the query was cancelled")]
     Cancelled,
+    /// Nobody needs the result, because there are too many rows. That never gets to whoever runs a statement.
+    #[doc(hidden)]
+    #[error("there are too many rows")]
+    TooMany,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -422,7 +426,7 @@ impl Engine {
                     OfTable::new(scan, TableKernel::new(&select.rows), [&select.rows], *filtering, memory)
                 });
                 let tables: Vec<OfTable<_>> = of_tables.collect();
-                let shared = rows::Results::new(&select.output, memory, &stop);
+                let shared = rows::Results::new(&select.output, memory, &stop, input.rows_if_few());
                 let workers = input.read(&stop, || Ok(rows::Worker::new(&shared, &tables)))?;
                 rows::finish(&shared, workers, &self.options, cancel)
             }
@@ -590,6 +594,11 @@ trait Input {
     fn running(&self) -> &[u32] {
         &[]
     }
+
+    /// If the result is [only needed if it has few rows](Scan::only_if_few): about how many rows there are before the filter.
+    fn rows_if_few(&self) -> Option<usize> {
+        None
+    }
 }
 
 /// A query over a single table.
@@ -603,6 +612,10 @@ struct WholeTable<'a> {
 impl Input for WholeTable<'_> {
     fn read<S: Sink + Send>(&self, stop: &Stop, start: impl Fn() -> Result<S> + Sync) -> Result<Vec<S>> {
         self.engine.scan(self.table, self.scan, Part::All, stop, self.memory, start)
+    }
+
+    fn rows_if_few(&self) -> Option<usize> {
+        self.scan.only_if_few.then(|| self.table.needed_rows(self.scan))
     }
 }
 

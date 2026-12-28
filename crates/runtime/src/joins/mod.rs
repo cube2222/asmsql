@@ -283,7 +283,7 @@ impl Run<'_> {
         let across = JoinedColumns::new(&last.scan.joined, &self.stored, self.memory)?;
         let filters = self.filters(&last.scan, &across, copies.reads())?;
         let stop = Stop::new(self.cancel);
-        let results = rows::Results::new(&select.output, self.memory, &stop);
+        let results = rows::Results::new(&select.output, self.memory, &stop, None);
         let tables = [OfTable::new(scan, TableKernel::new(&select.rows), [&select.rows], options.filtering, self.memory)];
         rows.feed(&last.scan, &select.output, &stop, &|| Ok(copies::Worker::new(&copies, Batch::new(&filters, &last.scan.columns), &stop, rows::Worker::new(&results, &tables))))?;
         Ok(true)

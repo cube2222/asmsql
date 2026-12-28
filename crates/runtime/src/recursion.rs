@@ -125,7 +125,7 @@ impl Queue<'_, '_, '_> {
         let pipelines = Pipelines::new(plan, hash_mask)?;
         let Kind::Rows(select) = &pipelines.kind else { unreachable!("it has no aggregates") };
         let stop = Stop::new(self.cancel);
-        let results = rows::Results::new(&select.output, memory, &stop);
+        let results = rows::Results::new(&select.output, memory, &stop, None);
         let tables = [OfTable::new(&pipelines.scan, TableKernel::new(&select.rows), [&select.rows], engine.options.filtering, memory)];
         self.feed(&pipelines.scan, &select.output, &stop, &|| Ok(rows::Worker::new(&results, &tables)))?;
         Ok(true)

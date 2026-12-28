@@ -56,7 +56,7 @@ mod tests {
                 let query = Output { can_fail: false, order: None, offset: 0, limit: None, columns: vec![], width: 1 };
                 let (memory, cancel) = (QueryMemory::new(1 << 30), Cancel::new());
                 let stop = Stop::new(&cancel);
-                let shared = Results::new(&query, &memory, &stop);
+                let shared = Results::new(&query, &memory, &stop, None);
                 // Numbers of up to 128 bits, with the first word on top. One group has most rows.
                 let mut row = |_| -> Vec<i64> {
                     let group = if random(3) > 0 { 0 } else { random(groups).min((1u64 << bits.min(20)) - 1) } as u128;

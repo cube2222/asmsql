@@ -2,15 +2,32 @@
 //!
 //! Threads work on several morsels at once, so there can be enough rows long before it's known which ones come first. A
 //! row is only certain to be in the result once all morsels before its own are done.
+//!
+//! Some results are only needed if they have fewer rows than the limit. If the first part of the table shows that there will be more, it's over right away.
 
 use crate::{Error, schedule::Stop};
-use std::sync::Mutex;
+use std::sync::{Mutex, atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed}};
+
+/// It takes one part in this many of a table to know about how many of its rows pass, and at least so many that do.
+const LOOKED_AT: usize = 20;
+const PASSING: usize = 500;
+
+/// Rows of a table where only few should pass the filter.
+struct Few {
+    /// About how many there are, how many were filtered so far, and how many of these are left.
+    all: usize,
+    seen: AtomicUsize,
+    left: AtomicUsize,
+    are_too_many: AtomicBool,
+}
 
 pub struct FirstRows<'a> {
     /// How many rows the query needs.
     needed: usize,
     stop: &'a Stop,
     progress: Mutex<Progress>,
+    /// If that's what the result is needed for.
+    few: Option<Few>,
 }
 
 struct Progress {
@@ -32,9 +49,28 @@ struct Found {
 }
 
 impl<'a> FirstRows<'a> {
-    pub fn new(needed: usize, stop: &'a Stop) -> Self {
+    /// If the result is only needed if it has fewer rows than that, `only_if_few` is about how many the table has.
+    pub fn new(needed: usize, stop: &'a Stop, only_if_few: Option<usize>) -> Self {
         let progress = Progress { morsels: vec![], done: 0, before: 0, end: usize::MAX, failed: None };
-        FirstRows { needed, stop, progress: Mutex::new(progress) }
+        let few = only_if_few.map(|all| Few { all, seen: AtomicUsize::new(0), left: AtomicUsize::new(0), are_too_many: AtomicBool::new(false) });
+        FirstRows { needed, stop, progress: Mutex::new(progress), few }
+    }
+
+    /// Has to know how many rows of each batch are left after filtering.
+    pub fn filtered(&self, rows: usize, left: usize) {
+        let Some(few) = &self.few else { return };
+        let (seen, left) = (few.seen.fetch_add(rows, Relaxed) + rows, few.left.fetch_add(left, Relaxed) + left);
+        // If it's close, it goes on.
+        let are_too_many = || left as u128 * few.all as u128 > self.needed as u128 * seen as u128 * 5 / 4;
+        if seen >= few.all / LOOKED_AT && left >= PASSING && are_too_many() {
+            few.are_too_many.store(true, Relaxed);
+            self.stop.enough();
+        }
+    }
+
+    /// Whether nobody needs the result, although it doesn't have as many rows yet.
+    pub fn are_too_many(&self) -> bool {
+        self.few.as_ref().is_some_and(|few| few.are_too_many.load(Relaxed))
     }
 
     /// Adds the next rows of a morsel.
@@ -99,7 +135,7 @@ mod tests {
     #[test]
     fn rows_count_once_everything_before_them_is_done() {
         let stop = Stop::new(&Cancel::new());
-        let first = FirstRows::new(10, &stop);
+        let first = FirstRows::new(10, &stop, None);
         first.add(2, 10);
         assert!(stop.needs(1) && !stop.needs(2) && !stop.is_stopped());
         first.add(1, 4);
@@ -113,7 +149,7 @@ mod tests {
     #[test]
     fn the_next_table_goes_on_with_the_numbers() {
         let stop = Stop::new(&Cancel::new());
-        let first = FirstRows::new(10, &stop);
+        let first = FirstRows::new(10, &stop, None);
         for number in [stop.start_morsel(0), stop.start_morsel(1)] {
             first.add(number, 1);
             first.end_morsel(number);
@@ -130,7 +166,7 @@ mod tests {
     #[test]
     fn a_morsel_can_be_enough_before_it_is_done() {
         let stop = Stop::new(&Cancel::new());
-        let first = FirstRows::new(10, &stop);
+        let first = FirstRows::new(10, &stop, None);
         first.add(1, 5);
         first.add(0, 4);
         assert!(stop.needs(1));
@@ -139,10 +175,32 @@ mod tests {
     }
 
     #[test]
+    fn too_many_rows_are_noticed_early() {
+        // How many batches it takes, of 100 rows each.
+        let batches = |needed: usize, left: usize, all: usize| {
+            let stop = Stop::new(&Cancel::new());
+            let first = FirstRows::new(needed, &stop, Some(all));
+            let needed = (1..=all / 100).find(|_| {
+                first.filtered(100, left);
+                stop.is_stopped()
+            });
+            assert_eq!(first.are_too_many(), needed.is_some());
+            needed
+        };
+        assert_eq!(batches(10_000, 100, 100_000), Some(50));
+        assert_eq!(batches(10_000, 20, 100_000), Some(50));
+        // They may still be few.
+        assert_eq!(batches(10_000, 12, 100_000), None);
+        assert_eq!(batches(10_000, 1, 100_000), None);
+        // The first ones that pass could be a coincidence.
+        assert_eq!(batches(100, 1, 100_000), Some(500));
+    }
+
+    #[test]
     fn errors_count_if_their_row_is_needed() {
         let run = |needed: usize, before: usize, order: [usize; 2]| {
             let stop = Stop::new(&Cancel::new());
-            let first = FirstRows::new(needed, &stop);
+            let first = FirstRows::new(needed, &stop, None);
             for morsel in order {
                 let (rows, error) = if morsel == 1 { (2, compiler::Error::OutOfRange.into()) } else { (100, Error::Cancelled) };
                 first.add(morsel, rows);

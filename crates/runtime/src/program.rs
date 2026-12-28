@@ -58,6 +58,10 @@ impl<'a> Execution<'a> {
         }
         let rows = match self.rows_of(&part, &own_cancel) {
             Ok(rows) => rows,
+            Err(crate::Error::TooMany) => {
+                planner.finished(part.number, Outcome::TooMany);
+                return Ok(None);
+            }
             Err(crate::Error::Compiler(error)) => return planner.failed(part.number, error).map(|()| None).map_err(Into::into),
             Err(error) => return Err(error),
         };
@@ -135,8 +139,8 @@ impl<'a> Execution<'a> {
         reservation.grow_to(all.bytes())
     }
 
-    fn rows_of(&self, Part { plan, first_of_each, is_repeated, .. }: &Part, cancel: &Cancel) -> Result<Rows> {
-        let rows = self.rows(plan, cancel)?;
+    fn rows_of(&self, Part { plan, first_of_each, is_repeated, then, .. }: &Part, cancel: &Cancel) -> Result<Rows> {
+        let rows = self.rows(plan, matches!(then, Then::Store { unless: Some(_), .. }), cancel)?;
         Ok(match *first_of_each {
             Some(FirstOfEach { columns, offset, rows: most }) => rows.first_of_each(columns, offset, most),
             None if *is_repeated => rows.repeated(),
@@ -144,8 +148,9 @@ impl<'a> Execution<'a> {
         })
     }
 
-    /// Runs a plan that only reads tables and stored results.
-    pub fn rows(&self, plan: &Plan, cancel: &Cancel) -> Result<Rows> {
+    /// Runs a plan that only reads tables and stored results. With `only_if_few`, nobody needs the rows if there are as many as its limit allows. If that's clear
+    /// before, this returns [`Error::TooMany`](crate::Error::TooMany).
+    pub fn rows(&self, plan: &Plan, only_if_few: bool, cancel: &Cancel) -> Result<Rows> {
         let (engine, memory, hash_mask) = (self.engine, self.memory, self.engine.options.groups.hash_mask);
         Ok(match plan.source() {
             Plan::Scan { origin: Origin::Union { sides, .. }, .. } => {
@@ -162,7 +167,11 @@ impl<'a> Execution<'a> {
                 let table = self.table(origin, facts);
                 match engine.run_over_extremes(&table, plan, hash_mask, memory, cancel)? {
                     Some(rows) => rows,
-                    None => engine.run_table(&table, &Pipelines::new(plan, hash_mask)?, memory, cancel)?,
+                    None => {
+                        let mut pipelines = Pipelines::new(plan, hash_mask)?;
+                        pipelines.scan.only_if_few = only_if_few;
+                        engine.run_table(&table, &pipelines, memory, cancel)?
+                    }
                 }
             }
             _ => self.joined_rows(plan, cancel)?,

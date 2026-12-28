@@ -60,11 +60,11 @@ pub struct Results<'a> {
 }
 
 impl<'a> Results<'a> {
-    /// For rows of a table.
-    pub fn new(query: &'a Output, memory: &'a QueryMemory, stop: &'a Stop) -> Self {
+    /// For rows of a table. See [`FirstRows::new`] for `only_if_few`.
+    pub fn new(query: &'a Output, memory: &'a QueryMemory, stop: &'a Stop, only_if_few: Option<usize>) -> Self {
         let is_first = query.order.is_none() && query.limit.is_some();
         let results = Results::with(query, memory, stop, false);
-        Results { first: is_first.then(|| FirstRows::new(results.needed, stop)), ..results }
+        Results { first: is_first.then(|| FirstRows::new(results.needed, stop, only_if_few)), ..results }
     }
 
     /// For groups. `strings_stay` says whether their strings do until there's a result.
@@ -537,6 +537,9 @@ impl Sink for Worker<'_> {
         };
         let result = run();
         self.batch.end(needed);
+        if let Some(first) = &self.writer.shared.first {
+            first.filtered(rows, needed);
+        }
         if let (Some(first), Some(error)) = (&self.writer.shared.first, self.batch.take_error()) {
             first.fail(self.writer.morsel, error);
         }
@@ -590,8 +593,13 @@ pub fn collect(shared: &Results, writers: Vec<Writer>, options: &Options, cancel
     {
         return Err(error);
     }
-    if let Some(error) = shared.first.as_ref().and_then(FirstRows::error) {
-        return Err(error);
+    if let Some(first) = &shared.first {
+        if first.are_too_many() {
+            return Err(Error::TooMany);
+        }
+        if let Some(error) = first.error() {
+            return Err(error);
+        }
     }
     let (mut chunks, mut pieces, mut texts) = (vec![], vec![], vec![]);
     for writer in writers {
@@ -648,7 +656,7 @@ mod tests {
         let Kind::Rows(select) = &pipelines.kind else { panic!() };
         let (memory, cancel) = (QueryMemory::new(1 << 30), Cancel::new());
         let stop = Stop::new(&cancel);
-        let shared = Results::new(&select.output, &memory, &stop);
+        let shared = Results::new(&select.output, &memory, &stop, None);
         let tables = [OfTable::new(&pipelines.scan, TableKernel::new(&select.rows), [&select.rows], Filtering::Adaptive, &memory)];
         let mut worker = Worker::new(&shared, &tables);
         for (number, value) in batches.iter().enumerate() {

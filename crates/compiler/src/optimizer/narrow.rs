@@ -7,7 +7,8 @@
 //! ```
 //!
 //! That's only worth it if few rows of the table are left. To find out, they are collected before anything else runs, but only up to the number
-//! where it's not worth it anymore. The same goes for `INTERSECT` and `EXCEPT`, where one side can filter the other one.
+//! where it's not worth it anymore. If the first ones show that there will be too many, it stops even earlier, because then the table has to be read again. The same
+//! goes for `INTERSECT` and `EXCEPT`, where one side can filter the other one.
 
 use super::{Optimization, Planner, SubqueryFilters, joins::Connections};
 use crate::{Compared, Comparison, Expr, Facts, JoinInput, JoinKind, JoinTree, Origin, Plan, Query, Side, Type, plan::Numbering};

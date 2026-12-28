@@ -86,6 +86,8 @@ pub struct Scan {
     pub can_end_early: bool,
     /// If only the best rows of the table matter. Not if something can fail, because then all rows have to be looked at.
     pub best_first: Option<BestFirst>,
+    /// Whether nobody needs the result if it has as many rows as the limit allows. Whoever runs the query sets this.
+    pub only_if_few: bool,
 }
 
 /// Which rows are the best ones: as many as are needed by any of these keys.

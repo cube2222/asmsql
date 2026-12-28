@@ -218,6 +218,28 @@ fn subqueries_only_read_what_they_need() {
     assert_eq!(read("SELECT v FROM t WHERE NOT EXISTS (SELECT 1)"), 0);
 }
 
+/// A table is read before a subquery to see whether few of its rows are left, which can filter that. If there are too many, it's read a second time later.
+#[test]
+fn tables_with_too_many_rows_are_noticed_early() {
+    let rows = format!("SELECT i::INTEGER i, (hash(i) % 1000)::INTEGER a FROM range({ROWS}) t(i)");
+    let (mut engine, slow) = setup_with(&rows, Duration::from_millis(2), Fails::Never, 1 << 30);
+    add_file(&mut engine, "u", &rows, Duration::ZERO, Fails::Never);
+    // How many row groups are read, for two columns.
+    let run = |most: usize| {
+        let sql = format!("SELECT count(*) FROM t WHERE a < {most} AND a <= (SELECT max(a) FROM u WHERE u.i = t.i)");
+        let before = slow.0.started.load(SeqCst);
+        let result = engine.query(&sql).unwrap();
+        wait_until("dropping the reads", || slow.0.reads.load(SeqCst) == 0);
+        check(&sql, Ok(result), &expected(&format!("CREATE TABLE t AS {rows};\n"), &[format!("SELECT count(*) FROM t WHERE a < {most}")])[0]);
+        (slow.0.started.load(SeqCst) - before) / 2
+    };
+    let all = ROWS.div_ceil(2048);
+    assert_eq!(run(50), all);
+    // A third of the rows would be too many, and those are in 37 row groups.
+    let read = run(900);
+    assert!(read > all && read < all + 25, "{read} row groups");
+}
+
 #[test]
 fn a_limit_stops_reading() {
     let (engine, slow) = setup(Duration::from_millis(5), Fails::Never, 1 << 30);

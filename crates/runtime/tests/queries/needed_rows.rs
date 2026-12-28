@@ -1,6 +1,6 @@
 //! What the optimizer changes, compared with DuckDB, and with engines that go without some of it.
 
-use crate::{common::*, subqueries::{compare_fixed, compare_rewritten, compare_without_each}};
+use crate::{common::*, subqueries::{compare_fixed, compare_fixed_without_each, compare_rewritten, compare_without_each}};
 
 /// Each reader of a result needs other rows. These are all that's calculated.
 #[test]
@@ -71,6 +71,11 @@ fn conditions_about_keys() {
         "SELECT count(*) FROM (SELECT s AS n, row_number() OVER (PARTITION BY k % 3 ORDER BY sum(x) DESC, k, s) AS r FROM a GROUP BY k, s) AS t WHERE r <= 5 AND upper(n) LIKE 'O%'",
         "SELECT count(*) FROM (SELECT s AS n, row_number() OVER (PARTITION BY k % 3 ORDER BY id) AS r FROM a) AS t WHERE r <= 5 AND replace(n, 'o', 'x') || r LIKE 'x%'",
         "SELECT count(*) FROM (SELECT s AS n, row_number() OVER (PARTITION BY s ORDER BY id) AS r FROM a) AS t WHERE r <= 5 AND upper(n) LIKE 'O%'",
+    ]);
+    // Putting texts together can fail, so these can't be checked before. If the queries aren't merged, there's no table anymore after the window functions.
+    compare_fixed_without_each("made-keys", &[
+        "SELECT s, row_number() OVER (PARTITION BY concat(s, ' ', length(s)) ORDER BY id) FROM (SELECT id, s FROM a) AS t QUALIFY concat(s, ' ', length(s)) LIKE '%o%'",
+        "SELECT s, row_number() OVER (PARTITION BY concat(s, ' ', length(s)) ORDER BY id) FROM (SELECT id, s FROM a) AS t QUALIFY concat(s, ' ', length(s)) IN ('one 3', 'x 1')",
     ]);
 }
 

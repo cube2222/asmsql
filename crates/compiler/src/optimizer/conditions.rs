@@ -49,9 +49,9 @@ impl Plan {
     /// Whether a condition about its columns can be checked before the end. After window functions, there's no table anymore that some functions of text need.
     fn can_check(&self, condition: &Expr) -> bool {
         match self {
-            Plan::Project { input, columns } => input.can_check(&condition.with_columns(&|number| columns[number].clone())),
+            Plan::Project { input, columns } => input.can_check(&condition.about_input(columns)),
             Plan::Filter { input, .. } | Plan::Sort { input, .. } => input.can_check(condition),
-            Plan::Window { .. } => !condition.needs_table() || self.about_partitions(condition).is_some(),
+            Plan::Window { .. } => !condition.needs_table() || self.is_about_partitions(condition),
             _ => true,
         }
     }
@@ -81,9 +81,7 @@ impl Plan {
             Plan::Limit { .. } => unreachable!("a limit comes first"),
             Plan::Sort { input, keys, first_of_each } => Plan::Sort { input: Box::new(input.with_condition(condition)), keys, first_of_each },
             Plan::Project { input, columns } => {
-                // Some of the columns can be constants, which may decide it. Nothing is known about the others.
-                let any = Bounds { nullable: true, ..Bounds::ANY };
-                let condition = condition.with_columns(&|number| columns[number].clone()).as_filter().simplified(&|_| any);
+                let condition = condition.about_input(&columns);
                 let input = if condition.kind == ExprKind::Constant(1) { input } else { Box::new(input.with_condition(condition)) };
                 Plan::Project { input, columns }
             }
@@ -110,10 +108,9 @@ impl Plan {
             }
             Plan::Window { .. } => {
                 // Whole partitions can go away before.
-                let is_about_partitions = |part: &Expr| !part.is_fallible() && (part.columns().is_empty() || self.about_partitions(part).is_some());
                 let all = condition.conjuncts();
-                let before = all.iter().filter_map(|part| for_some_tables(part, &is_about_partitions)).reduce(Expr::and);
-                let after = all.into_iter().filter(|part| !is_about_partitions(part)).cloned().reduce(Expr::and);
+                let before = all.iter().filter_map(|part| for_some_tables(part, &|part| self.is_about_partitions(part))).reduce(Expr::and);
+                let after = all.into_iter().filter(|part| !self.is_about_partitions(part)).cloned().reduce(Expr::and);
                 let Plan::Window { input, kept, keys, functions } = self else { unreachable!("it's a window") };
                 let input = match before.map(|before| before.with_columns(&|number| kept[number].clone())) {
                     Some(before) => Box::new(input.with_condition(before)),
@@ -129,6 +126,11 @@ impl Plan {
         }
     }
 
+    /// Whether a condition about the columns of window functions can be checked before them.
+    fn is_about_partitions(&self, condition: &Expr) -> bool {
+        !condition.is_fallible() && (condition.columns().is_empty() || self.about_partitions(condition).is_some())
+    }
+
     /// An expression about the columns of window functions, in terms of their input. `None` unless it has the same value in all rows of each
     /// partition.
     pub(crate) fn about_partitions(&self, expr: &Expr) -> Option<Expr> {
@@ -141,6 +143,13 @@ impl Plan {
 }
 
 impl Expr {
+    /// A condition about these columns, in terms of what they are calculated from. Some of them can be constants, which may decide it. Nothing is known about the
+    /// others.
+    fn about_input(&self, columns: &[Expr]) -> Expr {
+        let any = Bounds { nullable: true, ..Bounds::ANY };
+        self.with_columns(&|number| columns[number].clone()).as_filter().simplified(&|_| any)
+    }
+
     /// What a condition says in addition to one that's true already.
     fn without(&self, known: &Expr) -> Option<Expr> {
         let known = known.conjuncts();

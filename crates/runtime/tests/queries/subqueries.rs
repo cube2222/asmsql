@@ -683,11 +683,20 @@ pub fn compare_fixed(name: &str, queries: &[&str]) {
     compare_rewritten(name, &queries.iter().map(|query| (*query, *query)).collect::<Vec<_>>());
 }
 
-/// The same with another query for DuckDB, if it can't run the first one.
+/// The same with and without each of the optimizations.
+pub fn compare_fixed_without_each(name: &str, queries: &[&str]) {
+    compare_in(name, 2, without_each, &queries.iter().map(|query| (*query, *query)).collect::<Vec<_>>());
+}
+
+/// The same as [`compare_fixed`] with another query for DuckDB, if it can't run the first one.
 pub fn compare_rewritten(name: &str, queries: &[(&str, &str)]) {
+    compare_in(name, 6, all_ways, queries);
+}
+
+fn compare_in(name: &str, sets: u64, all_ways: fn(u64, &[Vec<TestColumn>]) -> Ways, queries: &[(&str, &str)]) {
     let (queries, others): (Vec<String>, Vec<String>) = queries.iter().map(|(query, other)| (query.to_string(), other.to_string())).unzip();
     let mut outcome = Outcome::default();
-    for seed in random::seeds("SUBQUERY_SEED", "SUBQUERY_SETS", 6) {
+    for seed in random::seeds("SUBQUERY_SEED", "SUBQUERY_SETS", sets) {
         let tables = random_tables(&mut Random(seed));
         let directory = Directory::new(&format!("subqueries-{name}-{seed}"));
         let setup = setup(&tables, &directory);

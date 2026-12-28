@@ -412,6 +412,14 @@ impl LineTable {
         file_name::needed_files(self.files.iter().map(|file| &*file.storage), scan, self.file_name)
     }
 
+    /// For the record of a statement: how much of it a scan reads, unless it ends early.
+    pub(crate) fn reading(&self, scan: &compiler::Scan) -> String {
+        let needed = self.needed_files(scan);
+        let bytes: u64 = self.files.iter().zip(&needed).filter(|(_, needed)| **needed).map(|(file, _)| file.size).sum();
+        let count = needed.iter().filter(|needed| **needed).count();
+        format!("  reading {}{}: {count} of {} files, {:.1} MB", self.files[0].storage.name(), if self.files.len() > 1 { " and others" } else { "" }, self.files.len(), bytes as f64 / 1e6)
+    }
+
     /// Makes the pieces one at a time, because a large file can have many small ones, and often the first ones are enough.
     pub(crate) fn morsels(&self, scan: &compiler::Scan, piece: usize) -> impl Iterator<Item = (Morsel, Fetch)> + Send + use<> {
         let files: Vec<LineFile> = self.files.iter().map(|file| LineFile { storage: file.storage.clone(), size: file.size }).collect();

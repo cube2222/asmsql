@@ -1,4 +1,4 @@
-//! Several statements in one call, views, `DESCRIBE` and `typeof`.
+//! Several statements in one call, views, and statements about others: `DESCRIBE`, `typeof`, `EXPLAIN` and `EXPLAIN ANALYZE`.
 
 use crate::conveniences::{check_errors, rows};
 use runtime::{Cancel, Engine, MemoryColumn, MemoryTable, Options};
@@ -64,6 +64,7 @@ fn views() {
         ("CREATE VIEW v AS SELECT a FROM t UNION ALL SELECT a FROM u; SELECT a, count(*) FROM v GROUP BY a HAVING count(*) > 1 ORDER BY a", "2 2, 3 2"),
         ("CREATE VIEW v AS SELECT a, row_number() OVER (ORDER BY a DESC) AS n FROM t; SELECT a FROM v WHERE n = (SELECT max(n) FROM v)", "1"),
         ("CREATE VIEW v AS SELECT COLUMNS('a|b') FROM u; SELECT a, (SELECT sum(b) FROM v WHERE v.a >= t.a) FROM t ORDER BY a", "1 90, 2 90, 3 70"),
+        ("CREATE VIEW v AS SELECT 1 AS a; EXPLAIN SELECT * FROM v WHERE false", "Each line gets its rows from the lines below it that are further to the right., , 0 rows from the statement itself,   where false"),
     ] {
         match rows(&engine, sql) {
             Ok((_, rows)) => assert_eq!(rows.join(", "), expected, "{sql}"),
@@ -103,4 +104,56 @@ fn types() {
     check("DESCRIBE SELECT 1 // 0 AS a, (SELECT a FROM t) AS b", "a INTEGER, b BIGINT");
     let (_, rows) = rows(&engine, "SELECT typeof(a), typeof(s), typeof(a / 2), typeof(NULL), typeof(1.25 * 2.5), typeof([s]) FROM t LIMIT 1").unwrap();
     assert_eq!(rows, ["BIGINT VARCHAR DOUBLE \"NULL\" DECIMAL(5,3) VARCHAR[]"]);
+}
+
+/// All lines of a plan, or of what happened.
+fn plan(engine: &Engine, sql: &str) -> String {
+    let (names, rows) = rows(engine, sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+    assert_eq!(names, "plan");
+    rows.join("\n")
+}
+
+#[test]
+fn explaining() {
+    let engine = engine();
+    let check = |sql: &str, expected: &str| {
+        let plan = plan(&engine, &format!("EXPLAIN {sql}"));
+        let lines = plan.strip_prefix("Each line gets its rows from the lines below it that are further to the right.\n\n").unwrap();
+        assert_eq!(lines, expected.trim_end().trim_start_matches('\n'), "{sql}");
+    };
+    check("SELECT s, sum(a * 2) AS total FROM t WHERE a > 1 AND s LIKE 'x%' GROUP BY s HAVING count(*) > 1 ORDER BY total DESC LIMIT 5", "
+first 5 rows by sum(a * 2) DESC
+  only where count(*) > 1
+    group by s: sum(a * 2), count(*)
+      read t: 3 rows, 2 of 2 columns
+        where a > 1 AND s LIKE 'x%'
+");
+    check("SELECT t.a, b FROM t JOIN u ON t.a = u.a WHERE b > (SELECT avg(a) FROM t) AND coalesce(s, 'none') <> 'y'", "
+join on t.a = u.a
+  read t: 3 rows, 2 of 2 columns
+    where CASE WHEN s IS NOT NULL THEN s <> 'y' ELSE true END
+  read u: 3 rows, 2 of 2 columns
+    where b::DOUBLE > (a subquery)
+
+Before that, a subquery whose value is needed:
+  total: avg(a)
+    read t: 3 rows, 1 of 2 columns
+");
+    check("WITH RECURSIVE r AS (SELECT 1 AS i UNION ALL SELECT i * 2 FROM r WHERE i < 100) SELECT i FROM r EXCEPT SELECT a FROM t LIMIT 1", "
+first 1 row
+  only where max((which side it's from)) = 0
+    group by i: max((which side it's from))
+      all rows of 2 sides, one after the other
+        repeat until there are no more rows
+          first:
+            a single row
+          then, in each round:
+            the rows of the round before
+              where i < 100
+        read t: 3 rows, 1 of 2 columns
+");
+    let ran = plan(&engine, "EXPLAIN ANALYZE SELECT t.a, sum(b) FROM t JOIN u ON t.a = u.a WHERE b > (SELECT avg(a) FROM t) GROUP BY t.a");
+    for expected in ["ms in total, and 2 rows. ", "part 0, a constant:", "    total: avg(a)", "part 0 has 1 row, after ", "part 1, the result:", "join on t.a = u.a", "part 1 has 2 rows, after "] {
+        assert!(ran.contains(expected), "`{expected}` isn't in {ran}");
+    }
 }

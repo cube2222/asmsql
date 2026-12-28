@@ -405,6 +405,12 @@ fn char_at(text: &[u8], at: usize) -> (u32, usize) {
     char.map_or((char::REPLACEMENT_CHARACTER as u32, 1), |char| (char as u32, len))
 }
 
+impl Regex {
+    pub fn pattern(&self) -> &str {
+        &self.pattern
+    }
+}
+
 impl fmt::Debug for Regex {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match &self.goal {

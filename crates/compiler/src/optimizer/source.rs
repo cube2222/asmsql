@@ -1,7 +1,7 @@
 //! What tables can do, and what that costs.
 
 use super::{Planner, needs::NeedsOfTable};
-use crate::{Expr, Named, Origin, Plan, Query, Type};
+use crate::{Expr, Named, Origin, Plan, Query, Schema, Type};
 use std::collections::BTreeSet;
 
 /// A table of the statement. What's known about its rows are [`Facts`](crate::Facts).
@@ -9,6 +9,9 @@ use std::collections::BTreeSet;
 pub struct Source {
     /// For the record of a statement.
     pub name: String,
+    /// What its columns are called, and how many of these aren't a part of `*`. Only for [`explain`](super::explain).
+    pub columns: Vec<String>,
+    pub hidden: usize,
     /// Whether it's faster to store some of its rows than to read them again.
     pub is_slow: bool,
     /// Whether it can be read several times, and returns the same rows each time.
@@ -17,9 +20,16 @@ pub struct Source {
     pub row: Option<Vec<Expr>>,
 }
 
+impl Source {
+    /// With what its columns are called.
+    pub fn with_columns(self, schema: &Schema) -> Source {
+        Source { columns: [&schema.names[..], &schema.hidden].concat(), hidden: schema.hidden.len(), ..self }
+    }
+}
+
 impl Default for Source {
     fn default() -> Self {
-        Source { name: String::new(), is_slow: false, is_repeatable: true, row: None }
+        Source { name: String::new(), columns: vec![], hidden: 0, is_slow: false, is_repeatable: true, row: None }
     }
 }
 

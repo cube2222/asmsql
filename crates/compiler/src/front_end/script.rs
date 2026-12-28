@@ -24,12 +24,14 @@ pub enum Command {
     Query(Statement),
     /// `DESCRIBE`, about the columns of the result.
     Describe(Statement),
+    /// `EXPLAIN`, or with `runs`, `EXPLAIN ANALYZE`.
+    Explain { statement: Statement, runs: bool },
 }
 
 impl Command {
     pub fn statement(&self) -> &Statement {
         match self {
-            Command::Query(statement) | Command::Describe(statement) => statement,
+            Command::Query(statement) | Command::Describe(statement) | Command::Explain { statement, .. } => statement,
         }
     }
 }
@@ -76,11 +78,14 @@ pub fn commands(sql: &str, zone: Zone) -> Result<Vec<Command>> {
             views.drop(tokens)?;
         } else if tokens.take("describe") || tokens.take("desc") {
             commands.push(Command::Describe(views.statement(tokens.of_table_or_query(), zone)?));
+        } else if tokens.take("explain") {
+            let runs = tokens.take("analyze") || tokens.take("analyse");
+            commands.push(Command::Explain { statement: views.statement(tokens.0.to_vec(), zone)?, runs });
         } else if ["select", "from", "with", "values"].iter().any(|word| tokens.is_next(word)) || tokens.peek().is_some_and(|token| token.token == Token::LParen) {
             commands.push(Command::Query(views.statement(first.to_vec(), zone)?));
         } else {
             let word = tokens.peek().expect("it isn't empty").token.to_string();
-            return unsupported(format!("a statement that starts with `{word}`. There are queries, `CREATE VIEW`, `DROP VIEW` and `DESCRIBE`"));
+            return unsupported(format!("a statement that starts with `{word}`. There are queries, `CREATE VIEW`, `DROP VIEW`, `DESCRIBE` and `EXPLAIN`"));
         }
     }
     Ok(commands)

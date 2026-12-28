@@ -59,6 +59,15 @@ impl Pattern {
         self.parts.len() > 1 && self.parts.iter().all(|part| part.is_empty())
     }
 
+    /// About how it's written, without escaping anything. If upper and lower case are the same, it's in lower case.
+    pub fn to_text(&self) -> String {
+        let symbol = |symbol: &Symbol| match symbol {
+            Symbol::Any => "_".into(),
+            Symbol::One(cases) => String::from_utf8_lossy(&cases[0]).into_owned(),
+        };
+        self.parts.iter().map(|part| part.iter().map(symbol).collect::<String>()).collect::<Vec<_>>().join("%")
+    }
+
     /// A simple version, for tests.
     pub fn matches(&self, text: &[u8]) -> bool {
         // All places where the rest of the pattern could start.

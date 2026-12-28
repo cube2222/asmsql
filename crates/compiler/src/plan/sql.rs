@@ -1,0 +1,291 @@
+//! Writes expressions as SQL again, for people who want to know how a query runs. It isn't always what was in the statement, because it's what became of that. A function
+//! that SQL doesn't have, or that hardly matters there, only gets a name.
+
+use super::{Aggregate, Arithmetic, Comparison, Expr, ExprKind, OfPairs, Rank, SortKey, Spread, Type, WindowFunction, WindowPlace, WindowValue, aggregates::collected};
+use crate::{
+    Case, FloatFunction, RowFunction, TextFunction, ZoneKind,
+    calendar::DateFunction,
+    lists::{ListKind, ListRow, write_list},
+    printed,
+};
+
+/// What the columns are called.
+type Names<'a> = &'a dyn Fn(usize) -> String;
+
+/// Longer ones are cut.
+const LONGEST: usize = 160;
+
+/// A list has at most this many of its values.
+const MOST_VALUES: usize = 5;
+
+impl Expr {
+    pub fn to_sql(&self, column: Names) -> String {
+        shortened(self.sql(column))
+    }
+
+    fn sql(&self, column: Names) -> String {
+        let of = |expr: &Expr| expr.sql(column);
+        let function = |name: &str, values: &[Expr]| format!("{name}({})", values.iter().map(of).collect::<Vec<_>>().join(", "));
+        match &self.kind {
+            ExprKind::Column(number) => column(*number),
+            ExprKind::Rest(value) | ExprKind::Parsed { value, .. } | ExprKind::Padded { value, .. } | ExprKind::Cast(value) | ExprKind::FloatOrder(value) | ExprKind::FromFloatOrder(value) => of(value),
+            ExprKind::OfText { function, value } => of_text(function, value, column),
+            ExprKind::Constant(number) => constant(*number, self.ty),
+            ExprKind::Text(text) => match self.ty {
+                Type::List(of) => {
+                    let mut list = String::new();
+                    write_list(&mut list, crate::lists::List::new(*of, text.bytes())).expect("there's always room");
+                    list
+                }
+                _ => quoted(text.bytes()),
+            },
+            ExprKind::Concat(parts) => parts.iter().map(|part| part.within(column)).collect::<Vec<_>>().join(" || "),
+            ExprKind::OfRow { function: RowFunction::List { kind, .. }, values } => match (kind, &values[..]) {
+                (ListRow::Make(_), _) => format!("[{}]", values.iter().map(of).collect::<Vec<_>>().join(", ")),
+                (ListRow::Item, [value]) => of(value),
+                (ListRow::Concat, _) => values.iter().map(|value| value.within(column)).collect::<Vec<_>>().join(" || "),
+                (ListRow::Get, [list, place]) => format!("{}[{}]", list.within(column), of(place)),
+                (ListRow::Any(op), [list, value]) => format!("{} {} ANY({})", value.within(column), sign(*op), of(list)),
+                (kind, values) => function(&name_of(kind), values),
+            },
+            ExprKind::OfRow { function: RowFunction::Extreme { largest }, values } => function(if *largest { "greatest" } else { "least" }, values),
+            ExprKind::OfRow { function: RowFunction::Like(_), values } => format!("{} LIKE {}", values[0].within(column), values[1..].iter().map(|value| value.within(column)).collect::<Vec<_>>().join(" || ")),
+            ExprKind::OfRow { function: of, values } => function(&name_of(of), values),
+            ExprKind::EachValue { list, value } => format!("[{} for x in {}]", value.sql(&|_| "x".into()), of(list)),
+            ExprKind::Place => "the place in the table".into(),
+            ExprKind::Null => "NULL".into(),
+            ExprKind::Unknown => "(a subquery)".into(),
+            ExprKind::Case { condition, then, otherwise } => match &condition.kind {
+                ExprKind::Not(inner) if matches!(&inner.kind, ExprKind::IsNull(value) if value == then) => format!("coalesce({}, {})", of(then), of(otherwise)),
+                _ if otherwise.kind == ExprKind::Null => format!("CASE WHEN {} THEN {} END", of(condition), of(then)),
+                _ => format!("CASE WHEN {} THEN {} ELSE {} END", of(condition), of(then), of(otherwise)),
+            },
+            ExprKind::Extreme { largest, left, right } => format!("{}({}, {})", if *largest { "greatest" } else { "least" }, of(left), of(right)),
+            ExprKind::Arithmetic { op, left, right } | ExprKind::FloatArithmetic { op, left, right } => {
+                let is_float = matches!(self.kind, ExprKind::FloatArithmetic { .. });
+                let sign = match op {
+                    Arithmetic::Add => "+",
+                    Arithmetic::Subtract => "-",
+                    Arithmetic::Multiply => "*",
+                    Arithmetic::Divide if is_float => "/",
+                    Arithmetic::Divide | Arithmetic::Floor => "//",
+                    Arithmetic::Remainder | Arithmetic::Modulo => "%",
+                    Arithmetic::Power => "^",
+                };
+                format!("{} {sign} {}", left.within(column), right.within(column))
+            }
+            ExprKind::OfDate { function, value } => match function {
+                DateFunction::StartOfMonth => format!("date_trunc('month', {})", of(value)),
+                DateFunction::StartOfQuarter => format!("date_trunc('quarter', {})", of(value)),
+                DateFunction::StartOfYear => format!("date_trunc('year', {})", of(value)),
+                DateFunction::AddMonths(months) => format!("{} + INTERVAL '{months} months'", value.within(column)),
+                function => format!("{}({})", name_of(function), of(value)),
+            },
+            ExprKind::InZone { function, value } => match function.kind {
+                ZoneKind::ToLocal | ZoneKind::ToUtc => format!("{} AT TIME ZONE '{}'", value.within(column), function.zone.name()),
+                ZoneKind::Offset => format!("extract(timezone FROM {})", of(value)),
+                ZoneKind::StartOf(_) => of(value),
+            },
+            ExprKind::Abs(value) => format!("abs({})", of(value)),
+            ExprKind::Hash(values) => function("hash", values),
+            ExprKind::OfFloat { function, value } => match function {
+                FloatFunction::Round(digits) => format!("round({}, {digits})", of(value)),
+                FloatFunction::SquareRoot => format!("sqrt({})", of(value)),
+                function => format!("{}({})", name_of(function), of(value)),
+            },
+            ExprKind::Convert(value) => format!("{}::{}", value.within(column), self.ty.name()),
+            ExprKind::Compare { op, left, right } => format!("{} {} {}", left.within(column), sign(*op), right.within(column)),
+            ExprKind::In { value, list } => {
+                let ty = if let ExprKind::FloatOrder(_) = value.kind { Type::Int64 } else { value.ty };
+                format!("{} IN ({})", value.within(column), some(list.iter().map(|number| constant(*number, ty)), list.len()))
+            }
+            ExprKind::And(parts) => conjunction(parts, column),
+            ExprKind::Or(parts) => parts.iter().map(|part| part.within(column)).collect::<Vec<_>>().join(" OR "),
+            ExprKind::Not(inner) => match &inner.kind {
+                ExprKind::IsNull(value) => format!("{} IS NOT NULL", value.within(column)),
+                ExprKind::Constant(number) => (*number == 0).to_string(),
+                ExprKind::OfText { function: TextFunction::Equals(other), value } => format!("{} <> {}", value.within(column), quoted(other)),
+                ExprKind::OfText { function: TextFunction::Like(pattern), value } => format!("{} NOT LIKE '{}'", value.within(column), pattern.to_text()),
+                _ => format!("NOT {}", inner.within(column)),
+            },
+            ExprKind::IsNull(value) => format!("{} IS NULL", value.within(column)),
+        }
+    }
+
+    /// The same with brackets, if something else is around it.
+    fn within(&self, column: Names) -> String {
+        let text = self.sql(column);
+        let is_single = match &self.kind {
+            ExprKind::Cast(value) | ExprKind::Rest(value) | ExprKind::Parsed { value, .. } | ExprKind::Padded { value, .. } | ExprKind::FloatOrder(value) | ExprKind::FromFloatOrder(value) => return value.within(column),
+            ExprKind::Concat(_) | ExprKind::Arithmetic { .. } | ExprKind::FloatArithmetic { .. } | ExprKind::Compare { .. } | ExprKind::In { .. } | ExprKind::And(_) | ExprKind::Or(_) | ExprKind::Not(_) | ExprKind::IsNull(_) | ExprKind::InZone { .. } => false,
+            ExprKind::OfText { function, .. } => !matches!(function, TextFunction::Equals(_) | TextFunction::Within(_) | TextFunction::In(_) | TextFunction::Like(_) | TextFunction::Regex(_)),
+            ExprKind::OfRow { function, .. } => !matches!(function, RowFunction::Like(_) | RowFunction::List { kind: ListRow::Any(_) | ListRow::Concat, .. }),
+            ExprKind::OfDate { function, .. } => !matches!(function, DateFunction::AddMonths(_)),
+            _ => true,
+        };
+        if is_single { text } else { format!("({text})") }
+    }
+}
+
+impl SortKey {
+    pub fn to_sql(&self, column: Names) -> String {
+        format!("{}{}", self.expr.to_sql(column), if self.descending { " DESC" } else { "" })
+    }
+}
+
+impl Aggregate {
+    pub fn to_sql(&self, column: Names) -> String {
+        let of = |expr: &Expr| expr.to_sql(column);
+        match self {
+            Aggregate::CountRows => "count(*)".into(),
+            Aggregate::Count(value) => format!("count({})", of(value)),
+            Aggregate::ApproximateCount { of: value, .. } => format!("approx_count_distinct({})", of(value)),
+            Aggregate::Sum(value) => format!("sum({})", of(value)),
+            Aggregate::Average(value) => format!("avg({})", of(value)),
+            Aggregate::Min(value) => format!("min({})", of(value)),
+            Aggregate::Max(value) => format!("max({})", of(value)),
+            Aggregate::Spread { of: value, kind: Spread { of_sample, is_root } } => format!("{}_{}({})", if *is_root { "stddev" } else { "var" }, if *of_sample { "samp" } else { "pop" }, of(value)),
+            Aggregate::Pairs { of: pair, kind } => {
+                let name = match kind {
+                    OfPairs::Products(0) => "regr_sxx",
+                    OfPairs::Products(1) => "regr_sxy",
+                    OfPairs::Products(_) => "regr_syy",
+                    OfPairs::Covariance { of_sample: true } => "covar_samp",
+                    OfPairs::Covariance { of_sample: false } => "covar_pop",
+                    OfPairs::Correlation => "corr",
+                    OfPairs::Slope => "regr_slope",
+                    OfPairs::Intercept => "regr_intercept",
+                    OfPairs::Determination => "regr_r2",
+                };
+                format!("{name}({}, {})", of(&pair[1]), of(&pair[0]))
+            }
+            Aggregate::Product(value) => format!("product({})", of(value)),
+            Aggregate::Bits { of: value, is_xor } => format!("{}({})", if *is_xor { "bit_xor" } else { "bit_or" }, of(value)),
+            Aggregate::Ranked { of: value, rank } => {
+                let (Rank::Below(fraction) | Rank::Above(fraction) | Rank::Between(fraction) | Rank::First(fraction) | Rank::Last(fraction)) = rank;
+                format!("quantile({}, {})", of(value), fraction.as_float())
+            }
+            Aggregate::MostOften { of: value, .. } => format!("mode({})", of(value)),
+            Aggregate::Distinct(inner) => inner.to_sql(column).replacen('(', "(DISTINCT ", 1),
+            Aggregate::Concat(all) => {
+                let (value, is_list) = collected(&all.text);
+                let distinct = if all.is_distinct { "DISTINCT " } else { "" };
+                let order = if all.order.is_empty() { String::new() } else { format!(" ORDER BY {}", all.order.iter().map(|key| key.to_sql(column)).collect::<Vec<_>>().join(", ")) };
+                if is_list { format!("array_agg({distinct}{}{order})", of(value)) } else { format!("string_agg({distinct}{}, {}{order})", of(value), quoted(all.separator.bytes())) }
+            }
+            Aggregate::Best(best) => {
+                let order: Vec<String> = best.order.iter().filter(|key| key.expr.kind != ExprKind::Place).map(|key| key.to_sql(column)).collect();
+                let order = if order.is_empty() { String::new() } else { format!(" ORDER BY {}", order.join(", ")) };
+                format!("first({}{order}){}", of(&best.value), best.when.as_ref().map_or(String::new(), |when| format!(" FILTER (WHERE {})", of(when))))
+            }
+        }
+    }
+}
+
+impl WindowFunction {
+    /// Its rows are sorted by these keys.
+    pub fn to_sql(&self, keys: &[SortKey], column: Names) -> String {
+        let of = |expr: &Expr| expr.to_sql(column);
+        let function = match &self.value {
+            WindowValue::RowNumber => "row_number()".into(),
+            WindowValue::Rank => "rank()".into(),
+            WindowValue::DenseRank => "dense_rank()".into(),
+            WindowValue::PercentRank => "percent_rank()".into(),
+            WindowValue::CumeDist => "cume_dist()".into(),
+            WindowValue::Ntile(parts) => format!("ntile({parts})"),
+            WindowValue::Before { value, rows, .. } => match rows.kind {
+                ExprKind::Constant(1) => format!("lag({})", of(value)),
+                ExprKind::Constant(-1) => format!("lead({})", of(value)),
+                ExprKind::Constant(rows) if rows < 0 => format!("lead({}, {})", of(value), -rows),
+                _ => format!("lag({}, {})", of(value), of(rows)),
+            },
+            WindowValue::Of { place, value, .. } => match place {
+                WindowPlace::First => format!("first_value({})", of(value)),
+                WindowPlace::Last => format!("last_value({})", of(value)),
+                WindowPlace::Nth(number) => format!("nth_value({}, {})", of(value), of(number)),
+            },
+            WindowValue::Aggregate(aggregate, _) => aggregate.to_sql(column),
+        };
+        let list = |keys: &[SortKey]| keys.iter().map(|key| key.to_sql(column)).collect::<Vec<_>>().join(", ");
+        let partition = (self.partition > 0).then(|| format!("PARTITION BY {}", keys[..self.partition].iter().map(|key| of(&key.expr)).collect::<Vec<_>>().join(", ")));
+        let order = (self.order > self.partition).then(|| format!("ORDER BY {}", list(&keys[self.partition..self.order])));
+        format!("{function} OVER ({})", partition.into_iter().chain(order).collect::<Vec<_>>().join(" "))
+    }
+}
+
+fn of_text(function: &TextFunction, value: &Expr, column: Names) -> String {
+    let (within, text) = (value.within(column), value.sql(column));
+    match function {
+        TextFunction::Equals(other) => format!("{within} = {}", quoted(other)),
+        TextFunction::Within(range) => {
+            let end = |end: &Option<crate::End>, sign: &str| end.as_ref().map(|end| format!("{within} {sign}{} {}", if end.included { "=" } else { "" }, quoted(&end.text)));
+            end(&range.from, ">").into_iter().chain(end(&range.to, "<")).collect::<Vec<_>>().join(" AND ")
+        }
+        TextFunction::In(list) => format!("{within} IN ({})", some(list.texts().iter().map(|text| quoted(text)), list.texts().len())),
+        TextFunction::Like(pattern) => format!("{within} LIKE '{}'", pattern.to_text()),
+        TextFunction::Length => format!("strlen({text})"),
+        TextFunction::Characters => format!("length({text})"),
+        TextFunction::Case(Case::Upper) => format!("upper({text})"),
+        TextFunction::Case(Case::Lower) => format!("lower({text})"),
+        TextFunction::Trim(_) => format!("trim({text})"),
+        TextFunction::Substring(_) => format!("substring({text})"),
+        TextFunction::Split { delimiter, number } => format!("split_part({text}, {}, {number})", quoted(delimiter.bytes())),
+        TextFunction::Position(needle) => format!("strpos({text}, {})", quoted(needle.bytes())),
+        TextFunction::Regex(regex) if regex.is_condition() => format!("{within} ~ '{}'", regex.pattern()),
+        TextFunction::Regex(regex) => format!("regexp({text}, '{}')", regex.pattern()),
+        TextFunction::Parse { ty, .. } => format!("{within}::{}", ty.name()),
+        TextFunction::Json(function) => format!("{within}{}", function.path_in_sql()),
+        TextFunction::List(function) if function.kind == ListKind::Length => format!("len({text})"),
+        function => format!("{}({text})", name_of(function)),
+    }
+}
+
+fn conjunction<'a>(conditions: impl IntoIterator<Item = &'a Expr>, column: Names) -> String {
+    let text = |condition: &Expr| if let ExprKind::Or(_) = condition.kind { condition.within(column) } else { condition.sql(column) };
+    conditions.into_iter().map(text).collect::<Vec<_>>().join(" AND ")
+}
+
+/// All of these conditions together.
+pub fn all_to_sql<'a>(conditions: impl IntoIterator<Item = &'a Expr>, column: Names) -> String {
+    shortened(conjunction(conditions, column))
+}
+
+/// The name in our code, such as `reverse` for `Reverse`, and `list_length` for `ListLength`.
+fn name_of(function: &impl std::fmt::Debug) -> String {
+    let debug = format!("{function:?}");
+    let name: String = debug.chars().take_while(|char| char.is_alphanumeric()).collect();
+    name.char_indices().flat_map(|(at, char)| (char.is_uppercase() && at > 0).then_some('_').into_iter().chain(char.to_lowercase())).collect()
+}
+
+fn sign(op: Comparison) -> &'static str {
+    match op {
+        Comparison::Eq => "=",
+        Comparison::Ne => "<>",
+        Comparison::Lt => "<",
+        Comparison::Le => "<=",
+        Comparison::Gt => ">",
+        Comparison::Ge => ">=",
+    }
+}
+
+fn constant(number: i64, ty: Type) -> String {
+    let text = printed(number, ty);
+    if matches!(ty.without_zone(), Type::Date | Type::Timestamp | Type::TimestampNs | Type::Interval) { format!("'{text}'") } else { text }
+}
+
+fn quoted(text: &[u8]) -> String {
+    format!("'{}'", String::from_utf8_lossy(text).replace('\'', "''"))
+}
+
+/// The first ones of a list, given how many there are.
+fn some(values: impl Iterator<Item = String>, count: usize) -> String {
+    let more = (count > MOST_VALUES).then(|| format!("and {} more", count - MOST_VALUES));
+    values.take(MOST_VALUES).chain(more).collect::<Vec<_>>().join(", ")
+}
+
+fn shortened(text: String) -> String {
+    match text.char_indices().nth(LONGEST) {
+        Some((end, _)) => format!("{}...", &text[..end]),
+        None => text,
+    }
+}

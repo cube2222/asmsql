@@ -183,6 +183,20 @@ pub fn find_unusual(functions: &[JsonFunction], texts: &[Text], results: *mut u8
     }
 }
 
+impl JsonFunction {
+    /// What comes after the JSON, such as `->'a'->>0`.
+    pub fn path_in_sql(&self) -> String {
+        let step = |(number, step): (usize, &Step)| {
+            let arrow = if number + 1 == self.path.len() && self.form != Form::Json { "->>" } else { "->" };
+            match step {
+                Step::Key(key) => format!("{arrow}'{key}'"),
+                Step::Position(position) => format!("{arrow}{position}"),
+            }
+        };
+        self.path.iter().enumerate().map(step).collect()
+    }
+}
+
 impl fmt::Debug for JsonFunction {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "{:?} at $", self.form)?;

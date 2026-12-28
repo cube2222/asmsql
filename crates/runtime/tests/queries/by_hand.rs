@@ -97,6 +97,22 @@ fn open(tables: &str) -> (Engine, String, Vec<PathBuf>) {
     (engine, setup, files)
 }
 
+/// All of these can be explained, and nothing runs for that.
+#[test]
+fn explained() {
+    let mut all = HashMap::new();
+    for file in std::fs::read_dir(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/queries/by_hand")).unwrap().map(|file| file.unwrap().path()) {
+        let text = std::fs::read_to_string(&file).unwrap();
+        let tables = text.lines().find_map(|line| line.strip_prefix("-- Tables: ")).unwrap_or("tpch");
+        let (engine, _, _) = &*all.entry(tables.to_string()).or_insert_with(|| open(tables));
+        for [query, _] in text.split("\n;\n").map(for_both) {
+            let plan = engine.query(&format!("EXPLAIN {query}")).unwrap_or_else(|error| panic!("{query}: {error}"));
+            let lines: Vec<String> = plan.rows.iter().map(|mut row| row.next().unwrap().unwrap().to_string()).collect();
+            assert!(lines.len() > 2 && lines.iter().all(|line| line.len() < 4000), "{query}: {lines:#?}");
+        }
+    }
+}
+
 /// With `BY_HAND=lists`, only one of the files.
 #[test]
 fn by_hand() {

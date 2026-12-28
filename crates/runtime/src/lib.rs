@@ -71,7 +71,7 @@ use chosen::ChosenTable;
 use compiler::{Command, Kind, Pipelines, Scan, SortedGroups, Statement, with_levels};
 use find::Opened;
 use limit::{QueryMemory, ReadMemory};
-use program::Execution;
+use program::{Execution, Notes};
 use progression::ProgressionTable;
 use record::Record;
 use s3::S3;
@@ -431,19 +431,20 @@ impl Engine {
 
     fn run_command(&self, command: Command, opened: &mut Opened, cancel: &Cancel) -> Result<QueryResult> {
         with_levels(command.statement().levels(), || match command {
-            Command::Query(statement) => self.run_statement(statement, opened, cancel),
+            Command::Query(statement) => self.run_statement(statement, if self.options.record { Notes::Short } else { Notes::None }, opened, cancel),
             Command::Describe(statement) => self.describe(&statement, opened, cancel),
+            Command::Explain { statement, runs } => self.explain(statement, runs, opened, cancel),
         })
     }
 
-    fn run_statement(&self, statement: Statement, opened: &mut Opened, cancel: &Cancel) -> Result<QueryResult> {
+    fn run_statement(&self, statement: Statement, notes: Notes, opened: &mut Opened, cancel: &Cancel) -> Result<QueryResult> {
         let before = (Compiled::so_far(), JoinedRows::so_far());
-        let record = self.options.record.then(|| Arc::new(Record::new()));
+        let record = (notes != Notes::None).then(|| Arc::new(Record::new()));
         let recording = record.clone().map(|record| cancel.recording(record));
         let cancel = recording.as_ref().unwrap_or(cancel);
         let tables = self.tables_of(&statement, opened, cancel)?;
         let memory = QueryMemory::new(self.options.query_memory);
-        let result = catch(|| Execution::new(self, &tables, &memory).run(&statement, cancel));
+        let result = catch(|| Execution::new(self, &tables, &memory, notes).run(&statement, cancel));
         self.keep_memory(memory.most());
         let (rows, names) = result.map_err(|error| if let Error::Line(broken) = error { self.io.block_on(broken.with_number()) } else { error })?;
         // Unmapping files that were opened for this query takes a while, and nobody has to wait for it.
@@ -574,6 +575,9 @@ impl Engine {
                 if let Some(bounds) = best.clone().filter(|_| !scan.is_filtered && chosen.is_none()) {
                     bounds.into_iter().enumerate().for_each(|(key, bound)| stop.tighten(key, Some(bound)));
                 }
+                if part == Part::All {
+                    stop.note(|| table.reading(scan, &morsels));
+                }
                 threads = threads.min(morsels.len().max(1));
                 threads = fitting(threads, table.usual_memory(scan, &morsels));
                 let first = |count: usize| morsels.iter().take(count).map(|(_, fetch)| fetch.bytes()).sum::<usize>();
@@ -595,6 +599,9 @@ impl Engine {
             }
             Table::Lines(table) => {
                 let (piece, in_order) = table.piece_size(*enough);
+                if part == Part::All {
+                    stop.note(|| table.reading(scan));
+                }
                 threads = fitting(threads, table.usual_memory(columns, piece));
                 lines = Some(lines::Scan::new(table, piece, scan, kernels));
                 let morsels = table.morsels(scan, piece);

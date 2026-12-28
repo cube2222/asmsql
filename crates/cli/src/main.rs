@@ -14,7 +14,8 @@ use std::{
 
 const USAGE: &str = "usage: sqlasm [--timing] [--record] [--without <optimization>] [--groups-first <always or never>] [--query-memory <megabytes>] [--sample <rows>] [--time-zone <name>] <statements>
 
-There can be several statements with semicolons in between: queries, CREATE VIEW, DROP VIEW and DESCRIBE. If one of them fails, those after it don't run. Views are gone at the end.
+There can be several statements with semicolons in between: queries, CREATE VIEW, DROP VIEW, DESCRIBE, EXPLAIN and
+EXPLAIN ANALYZE. If one of them fails, those after it don't run. Views are gone at the end.
 
 Tables are paths of files, such as 'hits.parquet', 'hits_*.parquet' or 's3://bucket/hits/*.parquet'. For S3,
 it uses the same settings as AWS's own tools. Besides Parquet, it reads JSON with an object in each line

@@ -117,4 +117,5 @@ fn several_statements() {
     let (code, output, _) = run("SELECT 1 AS a; SELEC 2");
     assert_eq!((code, &output[..]), (Some(1), ""));
     assert_eq!(run("DESCRIBE SELECT 1.5 AS x").1, "column_name\tcolumn_type\nx\tDECIMAL(2,1)\n");
+    assert!(run("EXPLAIN SELECT count(*) FROM range(10)").1.contains("total: count(*)"));
 }

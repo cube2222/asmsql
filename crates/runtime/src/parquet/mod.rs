@@ -287,6 +287,14 @@ impl ParquetTable {
         stored_columns(columns).into_iter().filter(|(number, _)| *number < self.columns.len()).collect()
     }
 
+    /// For the record of a statement: how much of it a scan reads.
+    pub(crate) fn reading(&self, scan: &Scan, morsels: &[(Morsel, Fetch)]) -> String {
+        let bytes: u64 = morsels.iter().flat_map(|(_, fetch)| &fetch.ranges).map(|range| range.end - range.start).sum();
+        let (columns, more) = (self.stored_columns(&scan.columns).len(), self.files.len() - 1);
+        let files = if more > 0 { format!(" and {more} more files") } else { String::new() };
+        format!("  reading {}{files}: {} of {} row groups, {columns} of {} columns, {:.1} MB", self.files[0].storage.name(), morsels.len(), self.sizes().count(), self.columns.len(), bytes as f64 / 1e6)
+    }
+
     /// How many rows each row group of the table has.
     pub(crate) fn sizes(&self) -> impl Iterator<Item = usize> {
         self.files.iter().flat_map(|file| &file.metadata.row_groups).map(|group| group.rows)

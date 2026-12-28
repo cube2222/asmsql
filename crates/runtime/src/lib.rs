@@ -47,7 +47,7 @@ pub use groups::{GroupOptions, MergeEarly, Strategy};
 pub use recursion::RoundOptions;
 pub use joins::{GroupsFirst, JoinOptions, JoinedRows, KeyFilters, Tables};
 pub use kernels::Compiled;
-pub use lines::{LineFormat, LineOptions, LineTable};
+pub use lines::{BrokenLine, LineFormat, LineOptions, LineTable};
 pub use memory::{MemoryColumn, MemoryTable};
 pub use parquet::ParquetTable;
 pub use process::{allow_many_files, give_memory_back, use_large_regions};
@@ -86,6 +86,10 @@ pub enum Error {
     /// Something in a file that we can't read.
     #[error("{0}")]
     File(String),
+    /// The same in a file with lines. Before anybody sees it, it becomes a [`Error::File`] that says which line that is.
+    #[doc(hidden)]
+    #[error("{0}")]
+    Line(Box<BrokenLine>),
     #[error("the query needs more than the limit of {} MB of memory", .0 >> 20)]
     QueryMemory(usize),
     #[error("a text has more than 4 GB")]
@@ -381,7 +385,8 @@ impl Engine {
         let record = self.options.record.then(|| Arc::new(Record::new()));
         let recording = record.clone().map(|record| cancel.recording(record));
         let memory = QueryMemory::new(self.options.query_memory);
-        let (rows, names) = catch(|| Execution::new(self, &tables, &memory).run(&statement, recording.as_ref().unwrap_or(cancel)))?;
+        let result = catch(|| Execution::new(self, &tables, &memory).run(&statement, recording.as_ref().unwrap_or(cancel)));
+        let (rows, names) = result.map_err(|error| if let Error::Line(broken) = error { self.io.block_on(broken.with_number()) } else { error })?;
         // Unmapping files that were opened for this query takes a while, and nobody has to wait for it.
         self.io.spawn_blocking(move || drop(tables));
         Ok(QueryResult { names, rows, compiled: Compiled::so_far().since(before.0), joined: JoinedRows::so_far().since(before.1), record: record.map_or(vec![], |record| record.take()) })

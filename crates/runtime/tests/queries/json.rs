@@ -179,10 +179,10 @@ fn unusual_lines() {
     let mut engine = Engine::new(Options { threads: 1, lines: LineOptions { sample: 1, ..Default::default() }, ..Default::default() });
     engine.add("t", open(&engine, LineFormat::Json, &[&broken], false).unwrap());
     assert_eq!(crate::common::rows(&engine.query("SELECT sum(a), count(*) FROM t").unwrap()), [[Some(8), Some(5)]]);
-    assert_eq!(error_of(engine.query("SELECT sum(b) FROM t")), "file 000, at byte 65: there should be a value");
+    assert_eq!(error_of(engine.query("SELECT sum(b) FROM t")), "file 000, line 4 (byte 65): there should be a value");
     let lines = broken.replace("\"b\": }", "\"b\": 1}");
     engine.add("t", open(&engine, LineFormat::Json, &[&lines], false).unwrap());
-    assert_eq!(error_of(engine.query("SELECT sum(b) FROM t")), "file 000, at byte 77: there should be a key in quotes");
+    assert_eq!(error_of(engine.query("SELECT sum(b) FROM t")), "file 000, line 5 (byte 77): there should be a key in quotes");
 
     engine.add("t", open(&engine, LineFormat::Json, &[&"{\"a\": 1}\n{\"a\": null}\n{\"a\": nullx}\n"], false).unwrap());
     assert!(error_of(engine.query("SELECT sum(a) FROM t")).contains("`nullx`"));
@@ -195,11 +195,12 @@ fn unusual_lines() {
     let lines = "{\"a\": 1, \"b\": 1}\n".repeat(3) + "{\"a\": 2, \"te";
     engine.add("t", open(&engine, LineFormat::Json, &[&lines], false).unwrap());
     assert_eq!(crate::common::rows(&engine.query("SELECT sum(a) FROM t").unwrap()), [[Some(5)]]);
-    assert_eq!(error_of(engine.query("SELECT sum(b) FROM t")), "file 000, at byte 60: this string has no end in the same line");
+    assert_eq!(error_of(engine.query("SELECT sum(b) FROM t")), "file 000, line 4 (byte 60): this string has no end in the same line");
 
     for (file, at) in [("[{\"a\": 1}]", 0), ("{\"a\":\n1}\n", 5), ("{\"a\": 1}\n5\n", 9), ("{\"a\": 1 \"b\": 2}", 8), ("{\"a\" 1}", 5), ("{a: 1}", 1), ("{\"a\": [1}\n", 9), ("{\"a\": 1,}", 8), ("{\"a\": yes}", 6)] {
         let message = error_of(select(file, "SELECT * FROM t"));
-        assert!(message.starts_with(&format!("file 000, at byte {at}: ")), "{file:?}: {message}");
+        let line = file[..at].matches('\n').count() + 1;
+        assert!(message.starts_with(&format!("file 000, line {line} (byte {at}): ")), "{file:?}: {message}");
     }
 }
 
@@ -320,7 +321,7 @@ fn broken_lines() {
             for (name, broken) in cases {
                 let broken = line(broken);
                 let Err(Error::File(error)) = after_good_lines(&good, &(broken.clone() + &good), "SELECT c FROM t") else { panic!("{name} isn't noticed: {broken:?}") };
-                let at: usize = error.strip_prefix("file 000, at byte ").and_then(|rest| rest.split(':').next()?.parse().ok()).unwrap_or_else(|| panic!("{error}"));
+                let at: usize = error.strip_prefix("file 000, line 2 (byte ").and_then(|rest| rest.split(')').next()?.parse().ok()).unwrap_or_else(|| panic!("{error}"));
                 assert!((good.len()..good.len() + broken.len()).contains(&at), "{name}, with spaces {i} and {len} bytes: {error}, in {broken:?} after {} bytes", good.len());
             }
             // The same in a nested object, of which only some values are needed.

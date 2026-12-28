@@ -32,9 +32,11 @@ use batch::{Batch, Finders};
 use compiler::{Converter, LINES_SLACK, NullsFn, PipelineColumn, Text};
 use marks::Marks;
 use sample::Density;
+use search::count;
 use split::{Joined, Piece, STATES, Split, State};
 use std::{
     collections::HashMap,
+    fmt,
     ops::Range,
     sync::{Arc, Mutex, OnceLock},
 };
@@ -100,6 +102,58 @@ pub struct Found {
 pub struct Broken {
     pub at: usize,
     pub what: &'static str,
+}
+
+/// The same as an error. Most of these never get to anybody, for example because no row needs the value. So it's only found out later which line it is.
+pub struct BrokenLine {
+    file: Arc<dyn Storage>,
+    /// Where it is in the file.
+    at: u64,
+    what: String,
+}
+
+impl BrokenLine {
+    /// This has to read everything before it again. That's not worth it for more than this much, which takes about a second.
+    const MOST: u64 = 4 << 30;
+    const MOST_REMOTE: u64 = 64 << 20;
+
+    /// The error that also says which line it is, counted from 1.
+    pub(crate) async fn with_number(self) -> Error {
+        let breaks = self.breaks_before().await;
+        Error::File(breaks.map_or_else(|| self.to_string(), |breaks| in_line(&self.file.name(), breaks, self.at, &self.what)))
+    }
+
+    async fn breaks_before(&self) -> Option<usize> {
+        const STEP: usize = 1 << 20;
+        if !self.file.is_repeatable() || self.at > if self.file.is_remote() { Self::MOST_REMOTE } else { Self::MOST } {
+            return None;
+        }
+        let mut breaks = 0;
+        for start in (0..self.at).step_by(STEP) {
+            let range = start..self.at.min(start + STEP as u64);
+            let len = (range.end - range.start) as usize;
+            let read = self.file.read(vec![(range, vec![0; len])]).await.ok()?;
+            breaks += count(&read[0][..len], b'\n');
+        }
+        Some(breaks)
+    }
+}
+
+/// An error with the number of its line, given how many line breaks come before it. Like in editors, those within a value count as well.
+fn in_line(name: &str, breaks: usize, at: u64, what: impl fmt::Display) -> String {
+    format!("{name}, line {} (byte {at}): {what}", breaks + 1)
+}
+
+impl fmt::Display for BrokenLine {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{}, at byte {}: {}", self.file.name(), self.at, self.what)
+    }
+}
+
+impl fmt::Debug for BrokenLine {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{self}")
+    }
 }
 
 type Read<T> = std::result::Result<T, Broken>;
@@ -500,14 +554,14 @@ impl<'a> Scan<'a> {
                     continue;
                 }
                 match unsafe { sink.batch(&mut batch, rows) } {
-                    Err(Error::File(_)) if rows > 1 && sink.ends_at_errors() => batch.repeat_carefully(),
+                    Err(Error::Line(_)) if rows > 1 && sink.ends_at_errors() => batch.repeat_carefully(),
                     result => result?,
                 }
             }
             Ok(())
         });
         match result {
-            Err(error @ Error::File(_)) => sink.fail(error)?,
+            Err(error @ Error::Line(_)) => sink.fail(error)?,
             result => result?,
         }
         sink.end_morsel();
@@ -515,6 +569,6 @@ impl<'a> Scan<'a> {
     }
 
     fn error(&self, file: usize, at: u64, what: impl std::fmt::Display) -> Error {
-        Error::File(format!("{}, at byte {at}: {what}", self.table.files[file].storage.name()))
+        Error::Line(Box::new(BrokenLine { file: self.table.files[file].storage.clone(), at, what: what.to_string() }))
     }
 }

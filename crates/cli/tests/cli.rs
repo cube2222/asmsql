@@ -100,6 +100,6 @@ fn files_with_lines() {
     let later = format!("SELECT * FROM '{}'", directory.join("later.csv").display());
     assert_eq!(String::from_utf8(sqlasm(&[&later]).stdout).unwrap(), "x\n1\n2\nx\n");
     let message = String::from_utf8(sqlasm(&["--sample", "2", &later]).stderr).unwrap();
-    assert!(message.ends_with("later.csv, at byte 6: column `x` only has whole numbers in the first rows, but this is `x`\n"), "{message}");
+    assert!(message.ends_with("later.csv, line 4 (byte 6): column `x` only has whole numbers in the first rows, but this is `x`\n"), "{message}");
     std::fs::remove_dir_all(directory).unwrap();
 }

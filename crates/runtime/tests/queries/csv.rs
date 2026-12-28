@@ -78,11 +78,11 @@ fn values() {
         }
     }
     let message = error_of(query(10, COMMAS, "a,b\n1,x\n2,\"y\n3,z\n", "SELECT b FROM t"));
-    assert_eq!(message, "file 000, at byte 10: this value starts with a quote, but there's no other one that ends it");
+    assert_eq!(message, "file 000, line 3 (byte 10): this value starts with a quote, but there's no other one that ends it");
     // The same if that's the first value of a file that's larger than the sample.
     let engine = Engine::new(Options { lines: LineOptions { sample: 10, ..Default::default() }, ..Default::default() });
     let file = "\"a,b\n".to_string() + &"1,x\n".repeat(100_000);
-    assert!(error_of(open(&engine, COMMAS, &[file], false).map(|_| ())).contains("at byte 0: this value starts with a quote"));
+    assert!(error_of(open(&engine, COMMAS, &[file], false).map(|_| ())).contains("line 1 (byte 0): this value starts with a quote"));
 }
 
 #[test]

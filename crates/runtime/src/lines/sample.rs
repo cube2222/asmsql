@@ -1,6 +1,6 @@
 //! Reads the first rows of a table, to find out its columns. And some lines from many places, to find out what the rows are like.
 
-use super::{Format, LineFile, Marks, marks, search::count};
+use super::{Format, LineFile, Marks, in_line, marks, search::count};
 use crate::{
     Error, Result,
     sample::{PLACES, pick},
@@ -32,7 +32,7 @@ impl Sample {
     }
 
     pub fn error(&self, at: usize, what: impl std::fmt::Display) -> Error {
-        Error::File(format!("{}, at byte {at}: {what}", self.name))
+        Error::File(in_line(&self.name, count(&self.bytes[..at], b'\n'), at as u64, what))
     }
 }
 

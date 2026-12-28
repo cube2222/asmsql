@@ -52,4 +52,8 @@ Agents only edit this section. A new rule replaces an old one where possible.
 - The main agent works in the main folder. Only subagents have workspaces, from `scripts/add_workspace.sh`.
 - Builds, tests and benchmarks go through `scripts/heavy.sh`. It runs as many at once as fit into memory: two with 16 GB, four with 32.
 - Within one folder, only run one cargo command at a time, and don't change code meanwhile. A second one would only wait for the first.
+- Subagents never change a commit that they've passed on, and never push.
+- A wrong estimate may make a query slower, but never its result wrong. And no optimization may make a query fail that would work as it's written.
+- If code only runs from a certain size on, that size is an option, so that tests with small tables get there.
+- When you try a query by hand, consider adding it to the end-to-end suite.
 - Of SQLStorm, only read the queries in `local/sqlstorm/open`.

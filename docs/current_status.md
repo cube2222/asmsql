@@ -41,7 +41,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
     - Aggregates are done: `arg_max`, `first`, `bool_and`, quantiles, `mode`, `corr`, bits and approximate counts, and "the latest row for each customer" with `row_number() = 1` or `DISTINCT ON` is a grouping now. Rare ones are left, such as `histogram`, `skewness`, `approx_top_k`, and quantiles in sliding frames.
     - [Conveniences](workdocs/conveniences.md): `generate_series`, `SELECT * EXCLUDE`, `GROUP BY ALL`, `filename`, `EXPLAIN`, `DESCRIBE`, views. Designed.
     - [Joins by time](workdocs/joins-by-time.md): as-of joins, which also fix the query where we're furthest behind DuckDB, and joins with two inequalities, such as events that overlap with a period. Being built.
-    - `unnest` for JSON arrays, and JSON paths with wildcards.
+    - [JSON](workdocs/json-arrays.md): `unnest` for arrays, paths with wildcards, and making JSON. Designed.
 11. **The missing types:** `STRUCT` and `MAP`, Parquet columns with decimals of more than 18 digits, large unsigned integers, and functions with functions in them, such as `list_transform`.
 12. **Files in and out:**
     - `COPY TO` for Parquet, CSV and JSON, on all cores and with generated encoders.

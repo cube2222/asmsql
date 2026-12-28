@@ -604,7 +604,6 @@ mod tests {
         assert!(table.facts().columns.iter().all(|column| column.bounds.nullable));
     }
 
-    /// Adds rows in pieces of many sizes, and compares everything with a list of them. Chunks end at 128K rows.
     #[test]
     fn rows_get_numbers() {
         let rows = MORSEL + 3;
@@ -616,6 +615,7 @@ mod tests {
         assert_eq!(table.facts().of(0), Bounds::new(0, rows as i64 - 1));
     }
 
+    /// Adds rows in pieces of many sizes, and compares everything with a list of them. Chunks end at 128K rows.
     #[test]
     fn rows_are_added_to_chunks() {
         let types = [Type::Int32, Type::Int64, Type::Float64, Type::Text, Type::Int32];

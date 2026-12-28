@@ -17,6 +17,7 @@
 - `x IN (...)` can only have 5,000 numbers, and an `AND` or `OR` about 10,000 to 15,000 comparisons with numbers, because the generated code gets too large. Both are clear errors. DuckDB runs `x IN` with 10,000 numbers in 0.1 s, and our code compares each row with all of them. A join with the constants would be faster, and has no limit.
 - `coalesce` with 1,000 arguments needs 0.7 GB for planning, and then has too much code. With 4,000, it's 11 GB.
 - An endless recursion isn't noticed if its second part is a `UNION`, has a window function, or has a part that runs on its own, such as a subquery with a `LIMIT`. Then it still runs until the memory limit.
+- One random subquery over lists doesn't finish within 60 s in two of eight ways to run it: with "only outer values", and with tables that can only be read once. It comes with seed 4 if `random_subqueries_over_lists` runs 100 queries for each seed, and not 50. It was like that before lists got numbers.
 - `LATERAL` with a `LIMIT` needs about 1 GB where DuckDB needs 80 MB.
 - `SELECT count(*), max("URL")` still reads all of the column (42 instead of 18 ms), although the footers have the count. If they have all counts that a query needs, only the smallest and largest values have to be looked for.
 - Two kinds of rows that a `LIMIT` removes can still fail a query: those from a side of a `UNION ALL`, and those that `OFFSET` skips without an `ORDER BY`. That also goes for numbers.

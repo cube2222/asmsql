@@ -208,16 +208,19 @@ fn differences_and_buckets() {
     for (part, unit) in [("hour", HOUR), ("minute", MINUTE)] {
         all.push((format!("date_diff('{part}', t, u)"), format!("(epoch_us({}) - epoch_us({})) // {unit}", start_in_duckdb("u", unit), start_in_duckdb("t", unit))));
     }
-    // There, whole days start at midnight in UTC.
+    // Without a zone, everything is in UTC, whatever the zone of the session is.
+    let widths = ["1 day", "3 days", "2 weeks", "1 month", "1 quarter", "1 year", "15 minutes", "1 minute", "1 hour", "6 hours", "7 hours"];
+    all.extend(widths.map(|width| format!("time_bucket(INTERVAL '{width}', t)")).map(|expr| (expr.clone(), expr)));
+    for origin in ["TIMESTAMPTZ '2009-03-04 05:06:07'", "TIMESTAMPTZ '2012-07-01 00:00:00+00'"] {
+        all.extend(["1 day", "1 week", "5 hours", "2 months"].map(|width| format!("time_bucket(INTERVAL '{width}', t, {origin})")).map(|expr| (expr.clone(), expr)));
+    }
+    all.push(("time_bucket(INTERVAL '1 day', t, INTERVAL '6 hours')".into(), "time_bucket(INTERVAL '1 day', t, INTERVAL '6 hours')".into()));
+    all.push(("date_bin(INTERVAL '1 day', t)".into(), "time_bucket(INTERVAL '1 day', t, TIMESTAMPTZ '1970-01-01 00:00:00+00')".into()));
+    // With a zone, by its local time.
+    all.extend(["1 day", "2 weeks", "1 month"].map(|width| format!("time_bucket(INTERVAL '{width}', t, 'Asia/Kolkata')")).map(|expr| (expr.clone(), expr)));
     for width in ["1 day", "3 days", "2 weeks", "1 month", "1 quarter", "1 year"] {
-        all.push((format!("time_bucket(INTERVAL '{width}', t)"), format!("time_bucket(INTERVAL '{width}', t::TIMESTAMP)::TIMESTAMPTZ")));
+        all.push((format!("time_bucket(INTERVAL '{width}', t, 'America/New_York')"), format!("time_bucket(INTERVAL '{width}', t AT TIME ZONE 'America/New_York') AT TIME ZONE 'America/New_York'")));
     }
-    all.extend(["1 day", "1 month"].map(|width| format!("time_bucket(INTERVAL '{width}', t, 'Asia/Kolkata')")).map(|expr| (expr.clone(), expr)));
-    for (width, unit) in [("15 minutes", 15 * MINUTE), ("1 minute", MINUTE), ("1 hour", HOUR)] {
-        all.push((format!("time_bucket(INTERVAL '{width}', t)"), start_in_duckdb("t", unit)));
-    }
-    let start = "time_bucket(INTERVAL '6 hours', t::TIMESTAMP)";
-    all.push(("time_bucket(INTERVAL '6 hours', t)".into(), format!("CASE WHEN {start}::TIMESTAMPTZ <= t THEN {start}::TIMESTAMPTZ ELSE t - (t::TIMESTAMP - {start}) END")));
     compare(&all, 4);
 }
 
@@ -437,7 +440,7 @@ fn single_values() {
         ("NULL::TIMESTAMPTZ, NULL::TIMESTAMPTZ AT TIME ZONE 'UTC', NULL AT TIME ZONE 'UTC', extract(timezone FROM NULL::TIMESTAMPTZ), TIMESTAMPTZ '2024-07-01' > NULL", "NULL|NULL|NULL|NULL|NULL"),
         ("('{\"t\": \"2024-07-01T12:00:00Z\"}'::JSON->>'t')::TIMESTAMPTZ, ('{\"t\": \"2024-07-01 12:00\"}'::JSON->'t')::TIMESTAMPTZ, '{\"t\": \"2024-07-01 12:00\"}'::JSON->'t' = TIMESTAMPTZ '2024-07-01 10:00+00'", "2024-07-01 14:00:00+02|2024-07-01 12:00:00+02|true"),
         ("t FROM (SELECT TIMESTAMPTZ '2024-07-01 12:00' AS t UNION ALL SELECT DATE '2024-07-02') AS x ORDER BY t", "2024-07-01 12:00:00+02; 2024-07-02 00:00:00+02"),
-        ("time_bucket(INTERVAL '1 day', TIMESTAMPTZ '2024-07-01 01:00'), time_bucket(INTERVAL '4 hours', TIMESTAMPTZ '2024-10-27 02:30+02'), date_bin(INTERVAL '1 day', TIMESTAMPTZ '2024-07-01 01:00')", "2024-07-01 00:00:00+02|2024-10-27 00:00:00+02|2024-07-01 00:00:00+02"),
+        ("time_bucket(INTERVAL '1 day', TIMESTAMPTZ '2024-07-01 01:00'), time_bucket(INTERVAL '4 hours', TIMESTAMPTZ '2024-10-27 02:30+02'), date_bin(INTERVAL '1 day', TIMESTAMPTZ '2024-07-01 01:00')", "2024-06-30 02:00:00+02|2024-10-27 02:00:00+02|2024-06-30 02:00:00+02"),
         ("time_bucket(INTERVAL '1 day', TIMESTAMPTZ '2024-07-01 12:00', 'America/New_York'), time_bucket(INTERVAL '1 day', TIMESTAMPTZ '2024-07-01 12:00', '2024-06-01 06:00')", "2024-07-01 06:00:00+02|2024-07-01 06:00:00+02"),
     ] {
         assert_eq!(values(&engine, &format!("SELECT {sql}")).unwrap_or_else(|error| panic!("{sql}: {error}")), expected, "{sql}");

@@ -193,7 +193,12 @@ pub fn function(expr: &ast::Expr, name: &str, arguments: &[ast::Expr], scope: &m
                 return zones::in_other_zone(zone, value, scope.around().context.zone, |value| bucket(expr, width, value, None, name == "date_bin"));
             }
             let origin = origin.first().map(|origin| day_or_interval(expr, origin, scope)).transpose()?;
-            bucket(expr, width, value, origin, name == "date_bin")
+            let Some(zone) = value.ty.zone() else { return bucket(expr, width, value, origin, name == "date_bin") };
+            // As in all others, everything is in UTC then, also days and months.
+            let ty = Type::TimestampTz(zone);
+            let utc = |value: Expr| types::cast(value, ty).map(zones::utc);
+            let origin = origin.map(|origin| if let Timed::Value(origin) = origin { utc(origin).map(Timed::Value) } else { Ok(origin) }).transpose()?;
+            Ok(types::converted(bucket(expr, width, utc(value)?, origin, name == "date_bin")?, ty))
         }
         _ => unsupported(expr),
     }
@@ -605,12 +610,13 @@ fn bucket(expr: &ast::Expr, width: dates::Interval, value: Expr, origin: Option<
     let origin = origin.map(|origin| if let Timed::Value(origin) = origin { Timed::Value(zones::local(origin)) } else { origin });
     let (default, default_month) = if is_bin { (0, 1970 * 12) } else { (FIRST_MONDAY, FIRST_MONTH) };
     if value.ty.zone().is_some() {
+        // By the local time in the zone that's asked for.
         let short = width.length().filter(|length| length % DAY != 0);
         // Most of them start with 1970 as well, and then it's like `date_trunc`, also for filters.
-        let as_unit = short.filter(|length| (1..=HOUR).contains(length) && default * DAY % length == 0 && origin.is_none());
+        let as_unit = short.filter(|length| (1..=HOUR).contains(length) && default * DAY % length == 0);
         return match as_unit {
             Some(unit) => Ok(zones::start_of(value, unit)),
-            None => zones::start_of_bucket(value, short, |value| bucket(expr, width, value, origin, is_bin)),
+            None => zones::start_of_bucket(value, short, |value| bucket(expr, width, value, None, is_bin)),
         };
     }
     if width.months != 0 {

@@ -16,7 +16,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 The machine has 8 cores and 32 GB since 2026-12-28.
 
-**Running now:** what the long run of the random tests has found, and a second run (step 4), the [conveniences](workdocs/conveniences.md), and time zones, as a part of [dates and times](workdocs/dates-and-times.md) (all step 10).
+**Running now:** what the long run of the random tests has found, and a second run (step 4), the [conveniences](workdocs/conveniences.md), [joins by time](workdocs/joins-by-time.md), and time zones, as a part of [dates and times](workdocs/dates-and-times.md) (all step 10).
 
 **Next, in this order:**
 
@@ -40,7 +40,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
     - [Dates and times](workdocs/dates-and-times.md): `date_diff`, `strftime`, `time_bucket` and similar functions work, and so do intervals as values. Time zones are being built, and after them `strptime`, `to_char` and `TIME`.
     - Aggregates are done: `arg_max`, `first`, `bool_and`, quantiles, `mode`, `corr`, bits and approximate counts, and "the latest row for each customer" with `row_number() = 1` or `DISTINCT ON` is a grouping now. Rare ones are left, such as `histogram`, `skewness`, `approx_top_k`, and quantiles in sliding frames.
     - [Conveniences](workdocs/conveniences.md): `generate_series`, `SELECT * EXCLUDE`, `GROUP BY ALL`, `filename`, `EXPLAIN`, `DESCRIBE`, views. Designed.
-    - An as-of join, which also fixes the query where we're furthest behind DuckDB. Designed together with a join for two inequalities, such as events that overlap with a period.
+    - [Joins by time](workdocs/joins-by-time.md): as-of joins, which also fix the query where we're furthest behind DuckDB, and joins with two inequalities, such as events that overlap with a period. Being built.
     - `unnest` for JSON arrays, and JSON paths with wildcards.
 11. **The missing types:** `STRUCT` and `MAP`, Parquet columns with decimals of more than 18 digits, large unsigned integers, and functions with functions in them, such as `list_transform`.
 12. **Files in and out:**

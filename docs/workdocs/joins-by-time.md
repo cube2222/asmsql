@@ -1,0 +1,94 @@
+# As-of joins, and joins with two inequalities
+
+**Goal:** joins that go by time, without making pairs that nobody needs. That's a part of step 10 of the [action plan](../current_status.md).
+
+- **"The latest price before each trade":** an as-of join. We don't have its syntax yet, and written with `LATERAL`, it's the query where we're [furthest behind DuckDB](../benchmarks.md#where-were-slower).
+- **"The rate that was valid then"** and **"sessions that overlap":** two inequalities. Today, we go through everything that fits one of them.
+- **"How many sessions were active in each minute":** the same, but only totals are needed, and no pairs at all.
+
+## What others do
+
+- **DuckDB** splits both tables by the other keys, sorts both by time, and then goes through them together. If the left table has at most 64 rows, it compares all pairs instead, and keeps the best one with `arg_max`. Otherwise it has to sort the right table, however few rows the left one has: 48 GB for a billion rows. ([Planning AsOf Joins](https://duckdb.org/2025/02/19/asof-plans))
+- **DuckDB with two inequalities** sorts both tables by one of them, and goes through them in the order of the other one, with a bitmap of the rows so far. That's 20 to 100 times as fast as all pairs. ([IEJoin](https://duckdb.org/2022/05/27/iejoin))
+- **ClickHouse** has as-of joins with hash tables, or by sorting both. ([Documentation](https://clickhouse.com/docs/en/sql-reference/statements/select/join))
+- **DataFusion** has none, only a parser for Snowflake's syntax.
+- **Papers about intervals** sort both tables by their start, and look ahead from each row for as long as others start before it ends. Splitting the time into parts first makes most comparisons unnecessary. ([Bouros et al.](https://www.cs.uoi.gr/~nikos/TKDEsteroids.pdf)) An index like HINT stores an interval in several places. In two datasets with long intervals, that was 5 to 6 times on average. ([HINT](https://ar5iv.labs.arxiv.org/html/2104.10939))
+
+**None of these pages** mentions deciding from the real number of rows which table to sort, or avoiding pairs if only totals are needed.
+
+## Baseline
+
+On the Graviton5 with 8 cores, in ms, with the whole process and next to other jobs, so only roughly. The data and queries are in `local/experiments/asof/`.
+
+| | DuckDB | Ours |
+|---|---|---|
+| 10M trades, the latest of 10M prices | 584 | - |
+| 1,000 trades, the same prices | 299 | - |
+| The same with `LATERAL` and `LIMIT 1` | 117 | 83 |
+| 10M trades, the valid one of 240,000 rates | 1,789 | 494 |
+| 5M sessions, active ones for 43,200 minutes | 2,305 | 267 |
+| 5M sessions that overlap for the same user | 1,218 | 444 |
+
+## Design
+
+### 1. As-of joins as a lookup
+
+We already store a table by its other keys, and can sort the rows of each key by a second value. A lookup then finds one row: the last one that isn't later. For everything after it, that's like a lookup with a unique key.
+
+- **Syntax:** DuckDB's `ASOF JOIN ... ON`, also with `USING`, and Snowflake's `MATCH_CONDITION`. With `LEFT`, `RIGHT`, `FULL`, `SEMI` and `ANTI`, as in DuckDB.
+- **Written in other ways,** it has to become the same: `LATERAL (... ORDER BY t DESC LIMIT 1)`, the same as a subquery in `SELECT`, and `(SELECT max(b.t) ... WHERE b.t <= a.t)`.
+- **Which row:** if several have the same time, the first one in the table, as for `row_number() = 1`. In DuckDB, it's any of them. Conditions about only the right table apply before the match, as there. Null never matches.
+- **A second inequality between both tables is an error,** as in DuckDB. It isn't clear whether it should apply before or after the match.
+
+**Where we can go further:**
+
+- **Don't sort what's in order.** Files are often written in the order of time, and splitting rows by key keeps that. So check while storing.
+- **Search from where the last row was.** If the left table is in the order of time as well, the next match is close. Otherwise, search for many rows of a batch at the same time, so that they don't wait for memory one by one. Measure which is faster while the query runs.
+- **Skip what's too late.** Rows after the latest one on the left never match, so whole row groups can be skipped.
+
+### 2. The other way around, if the left table is smaller
+
+Store the left table, sorted by time. For each row on the right, find the first one on the left that isn't earlier, and only keep the best row there. At the end, a row without one of its own takes the one before it.
+
+So 1,000 trades and a billion prices need memory for 1,000 rows, and nothing on the right is sorted. We already do that [for sums](../../crates/compiler/src/optimizer/joins/running.rs), and have aggregates that keep a best row. Which way is used is decided from the exact number of rows, once one of the tables is stored.
+
+### 3. Two inequalities
+
+For `r.valid_from <= t.t AND t.t < r.valid_to`, the stored table is sorted by one of the two. The rows that pass the first condition are then the first ones, up to some place. What's missing is which of these pass the second one.
+
+**A pyramid of maxima finds exactly these.** For every 8 or 16 neighboring rows, it stores the largest `valid_to`, for every 8 or 16 of those numbers again the largest one, and so on. The search only goes down where something passes, and compares 8 or 16 numbers at once with SIMD.
+
+- **Hardly any work is wasted.** Each match costs a few steps at most, also with a few very long intervals, which are the hard case for simple approaches.
+- **It takes about an eighth of the memory** of the column, and nothing is stored twice.
+- **It works for any two inequalities,** such as `a.salary > b.salary AND a.tax < b.tax`, and not only for intervals.
+- **If periods never overlap,** which is common for prices and rates, that's seen while storing. Then it's an as-of lookup with one more comparison.
+
+The larger table is never sorted or stored. That should beat sorting both, unless both are huge.
+
+### 4. Totals without pairs
+
+If only `count`, or `sum` and `avg` of whole numbers and decimals are needed, no pairs have to be made. The active sessions of a minute are those that have started, minus those that have ended. So each session adds its value at the first minute after its start, and subtracts it at the first one after its end. One pass over the minutes at the end adds everything up.
+
+- **Sessions that end before they start** never match, so they are filtered first.
+- **Floats** keep the way with pairs, because subtracting them would leave rounding errors. So do `min` and `max`.
+
+### 5. Measure
+
+- The queries above, and "the latest one before" from the benchmark.
+- With few and many keys, sorted and shuffled files, one very long interval, and all rows overlapping.
+- The usual joins must not get slower.
+
+## Tests
+
+- Random tables and conditions, compared with DuckDB, and with a simple version that compares all pairs. All ways have to be forced with an option, since tests are small.
+- Equal times, nulls, `NaN`, infinite timestamps, empty tables, and the smallest and largest numbers of a type.
+- Queries on realistic data for the end-to-end suite.
+
+## Steps
+
+1. As-of lookups with their syntax, and the other ways to write them
+2. The other way around, and the choice between the two
+3. The pyramid for two inequalities
+4. Totals without pairs
+
+After each step: measure, write down the result here, and report, so that it can be merged.

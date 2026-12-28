@@ -183,6 +183,18 @@ impl Type {
     }
 }
 
+impl Type {
+    /// What DuckDB calls it.
+    pub fn name(self) -> String {
+        match self {
+            Type::Decimal { digits, scale } => format!("DECIMAL({digits},{scale})"),
+            Type::TimestampTz(_) => "TIMESTAMP WITH TIME ZONE".into(),
+            Type::List(of) => format!("{}[]", of.name()),
+            _ => self.to_string(),
+        }
+    }
+}
+
 /// As in SQL.
 impl fmt::Display for Type {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {

@@ -10,6 +10,7 @@ mod bound;
 mod broken;
 mod chosen;
 mod each_value;
+mod describe;
 mod extremes;
 mod file_name;
 mod find;
@@ -67,7 +68,8 @@ use batch::{OfTable, TableKernel, TextKernels};
 use bound::Start;
 use broken::catch;
 use chosen::ChosenTable;
-use compiler::{Kind, Pipelines, Scan, SortedGroups, Statement, with_levels};
+use compiler::{Command, Kind, Pipelines, Scan, SortedGroups, Statement, with_levels};
+use find::Opened;
 use limit::{QueryMemory, ReadMemory};
 use program::Execution;
 use progression::ProgressionTable;
@@ -107,6 +109,8 @@ pub enum Error {
     TooManyRows,
     #[error("a series has more than 280 trillion values, which would take too long")]
     SeriesTooLong,
+    #[error("there has to be exactly one query")]
+    NotASingleQuery,
     #[error("the query was cancelled")]
     Cancelled,
     /// Nobody needs the result, because there are too many rows. That never gets to whoever runs a statement.
@@ -404,22 +408,40 @@ impl Engine {
         self.options.memory / 8 * 7
     }
 
+    /// Runs a single query. There can be statements before it that return nothing, such as `CREATE VIEW`.
     pub fn query(&self, sql: &str) -> Result<QueryResult> {
         self.query_with(sql, &Cancel::new())
     }
 
     /// Runs a query that can be cancelled from another thread.
     pub fn query_with(&self, sql: &str, cancel: &Cancel) -> Result<QueryResult> {
-        let before = (Compiled::so_far(), JoinedRows::so_far());
-        let statement = Statement::new(sql, self.options.time_zone)?;
-        with_levels(statement.levels(), || self.run_statement(statement, cancel, before))
+        let mut commands = compiler::commands(sql, self.options.time_zone)?;
+        match (commands.pop(), &commands[..]) {
+            (Some(command), []) => self.run_command(command, &mut Opened::new(), cancel),
+            _ => Err(Error::NotASingleQuery),
+        }
     }
 
-    fn run_statement(&self, statement: Statement, cancel: &Cancel, before: (Compiled, JoinedRows)) -> Result<QueryResult> {
+    /// Runs any number of statements, one after the other, until one of them fails. Each result is passed on before the next statement starts. Mistakes in the syntax are
+    /// found before the first one starts.
+    pub fn run_all(&self, sql: &str, cancel: &Cancel, mut pass_on: impl FnMut(QueryResult)) -> Result<()> {
+        let mut opened = Opened::new();
+        compiler::commands(sql, self.options.time_zone)?.into_iter().try_for_each(|command| self.run_command(command, &mut opened, cancel).map(&mut pass_on))
+    }
+
+    fn run_command(&self, command: Command, opened: &mut Opened, cancel: &Cancel) -> Result<QueryResult> {
+        with_levels(command.statement().levels(), || match command {
+            Command::Query(statement) => self.run_statement(statement, opened, cancel),
+            Command::Describe(statement) => self.describe(&statement, opened, cancel),
+        })
+    }
+
+    fn run_statement(&self, statement: Statement, opened: &mut Opened, cancel: &Cancel) -> Result<QueryResult> {
+        let before = (Compiled::so_far(), JoinedRows::so_far());
         let record = self.options.record.then(|| Arc::new(Record::new()));
         let recording = record.clone().map(|record| cancel.recording(record));
         let cancel = recording.as_ref().unwrap_or(cancel);
-        let tables = self.tables_of(&statement, cancel)?;
+        let tables = self.tables_of(&statement, opened, cancel)?;
         let memory = QueryMemory::new(self.options.query_memory);
         let result = catch(|| Execution::new(self, &tables, &memory).run(&statement, cancel));
         self.keep_memory(memory.most());

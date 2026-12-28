@@ -8,8 +8,11 @@ use crate::{
     storage::{self, Storage},
 };
 use compiler::{Expr, Facts, Known, Schema, Statement, filters_of_names};
-use std::{path::PathBuf, sync::Arc};
+use std::{collections::HashMap, path::PathBuf, sync::Arc};
 use tokio::sync::mpsc::unbounded_channel;
+
+/// The tables that earlier statements of the same call have opened, by their names. So files don't have to be found and opened again.
+pub type Opened = HashMap<String, Arc<Table>>;
 
 enum Found {
     Table(Arc<Table>),
@@ -34,12 +37,12 @@ impl File {
 
 impl Engine {
     /// Opens the tables of a statement, in its order.
-    pub(crate) fn tables_of(&self, statement: &Statement, cancel: &Cancel) -> Result<Vec<Arc<Table>>> {
+    pub(crate) fn tables_of(&self, statement: &Statement, opened: &mut Opened, cancel: &Cancel) -> Result<Vec<Arc<Table>>> {
         let names = statement.tables();
         if !statement.has_filters_of_names() {
-            return names.iter().map(|name| self.table(name, cancel)).collect();
+            return names.iter().map(|name| self.table(name, opened, cancel)).collect();
         }
-        let found = names.iter().map(|name| self.find(name, cancel)).collect::<Result<Vec<_>>>()?;
+        let found = names.iter().map(|name| self.find(name, opened, cancel)).collect::<Result<Vec<_>>>()?;
         let open = |found: &Found, most: usize| match found {
             Found::Table(table) => Ok(table.clone()),
             Found::Files { format, files } => self.open_files(*format, &files[..files.len().min(most)], cancel),
@@ -55,7 +58,7 @@ impl Engine {
             };
             let mut needed: Vec<File> = files.iter().filter(is_needed).cloned().collect();
             if needed.len() < files.len() {
-                cancel.note(|| format!("only {} of {} files of {name} are needed, going by their names", needed.len(), files.len()));
+                cancel.note(|| format!("only {} of {} files of {name} are needed, going by their names. The others aren't opened", needed.len(), files.len()));
             }
             // Even without any rows, it has columns.
             if needed.is_empty() {
@@ -85,8 +88,8 @@ impl Engine {
         Ok(filters_of_names(&|known: &Known| statement.program(&schemas, known), &columns, &self.options.optimizer)?)
     }
 
-    fn find(&self, name: &str, cancel: &Cancel) -> Result<Found> {
-        if let Some(table) = self.tables.get(name) {
+    fn find(&self, name: &str, opened: &Opened, cancel: &Cancel) -> Result<Found> {
+        if let Some(table) = self.tables.get(name).or_else(|| opened.get(name)) {
             return Ok(Found::Table(table.clone()));
         }
         let unknown = || Error::UnknownTable(name.into());
@@ -106,15 +109,17 @@ impl Engine {
     }
 
     /// Opens all files that a path matches, while others are still being searched for.
-    pub(crate) fn table(&self, name: &str, cancel: &Cancel) -> Result<Arc<Table>> {
-        if name.starts_with("s3://") && !self.tables.contains_key(name) {
-            let table = self.open_s3(name, cancel).map_err(|error| if matches!(error, Error::NoFiles) { Error::UnknownTable(name.into()) } else { error });
-            return Ok(Arc::new(table?));
-        }
-        match self.find(name, cancel)? {
-            Found::Table(table) => Ok(table),
-            Found::Files { format, files } => self.open_files(format, &files, cancel),
-        }
+    fn table(&self, name: &str, opened: &mut Opened, cancel: &Cancel) -> Result<Arc<Table>> {
+        let table = if name.starts_with("s3://") && !self.tables.contains_key(name) && !opened.contains_key(name) {
+            Arc::new(self.open_s3(name, cancel).map_err(|error| if matches!(error, Error::NoFiles) { Error::UnknownTable(name.into()) } else { error })?)
+        } else {
+            match self.find(name, opened, cancel)? {
+                Found::Table(table) => return Ok(table),
+                Found::Files { format, files } => self.open_files(format, &files, cancel)?,
+            }
+        };
+        opened.insert(name.into(), table.clone());
+        Ok(table)
     }
 
     /// Opens files as a single table, with their rows in this order.

@@ -1,6 +1,6 @@
 //! Parses SQL, and finds out what's in there before anything is known about the tables.
 
-use super::{Clauses, as_of, depth::{self, Balance, DEEPEST, DEEPEST_FOR_PARSER}, outside, star, subqueries::{Carried, Change, Context, id}, unnest, unsupported, walk::{walk, walk_mut}, windows};
+use super::{Clauses, as_of, depth::{self, Balance, DEEPEST, DEEPEST_FOR_PARSER}, outside, script::{Command, commands}, star, subqueries::{Carried, Change, Context, id}, unnest, unsupported, walk::{walk, walk_mut}, windows};
 use crate::{Error, Known, Program, Result, Schema, SubqueryId, Zone};
 use sqlparser::{
     ast::{self, LimitClause, ObjectNamePart, SetExpr, SetOperator, SetQuantifier, Visitor, VisitorMut},
@@ -27,19 +27,17 @@ pub struct Statement {
 }
 
 impl Statement {
+    /// For a script that is a single query.
     pub fn new(sql: &str, zone: Zone) -> Result<Statement> {
-        let tokens = tokens(sql)?;
-        let (nodes, brackets) = (depth::most_nodes(&tokens), depth::most_brackets(&tokens));
-        depth::while_parsing(nodes, || Statement::parse(tokens, brackets, zone))
+        let mut commands = commands(sql, zone)?;
+        match (commands.pop(), &commands[..]) {
+            (Some(Command::Query(statement)), []) => Ok(statement),
+            _ => unsupported("anything but a single query here"),
+        }
     }
 
-    fn parse(tokens: Vec<TokenWithSpan>, brackets: usize, zone: Zone) -> Result<Statement> {
-        let has_word = |words: &[&str]| tokens.iter().any(|token| matches!(&token.token, Token::Word(word) if words.iter().any(|other| word.value.eq_ignore_ascii_case(other))));
-        let has_filters_of_names = has_word(&["filename"]) && has_word(&["where", "on", "using", "qualify", "having"]);
-        // Within some expressions, the parser then tries something else, and has another error in the end.
-        let is_too_deep = |error: &ParserError| *error == ParserError::RecursionLimitExceeded || brackets > DEEPEST;
-        let mut statements = parser(tokens).parse_statements().map_err(|error| if is_too_deep(&error) { Error::TooDeep } else { error.into() })?;
-        let (Some(ast::Statement::Query(mut query)), None) = (statements.pop(), statements.pop()) else { return unsupported("anything but a single query") };
+    /// If there may be [filters about the names of files](Self::has_filters_of_names), the text has to say so.
+    pub(super) fn of(mut query: Box<ast::Query>, zone: Zone, has_filters_of_names: bool) -> Result<Statement> {
         _ = walk_mut(&mut query, &mut Balance);
         let levels = depth::depth(&query)?;
         _ = walk_mut(&mut query, &mut OnlySelects::default());
@@ -194,8 +192,9 @@ impl Dialect for QueryDialect {
     }
 }
 
-fn tokens(sql: &str) -> std::result::Result<Vec<TokenWithSpan>, ParserError> {
-    let tokens = Tokenizer::new(&QueryDialect, sql).tokenize_with_location()?;
+/// All tokens of a script. Each of them has another place, also in different statements.
+pub(super) fn tokenized(sql: &str) -> Result<Vec<TokenWithSpan>> {
+    let tokens = Tokenizer::new(&QueryDialect, sql).tokenize_with_location().map_err(ParserError::from)?;
     // The parser doesn't know these types in front of a string, but it knows other names for them.
     const NAMES: [(&str, &str); 2] = [("timestamp_ns", "TIMESTAMP"), ("timestamptz_ns", "TIMESTAMPTZ")];
     let other_name = |token: &Token| match token {
@@ -214,7 +213,18 @@ fn tokens(sql: &str) -> std::result::Result<Vec<TokenWithSpan>, ParserError> {
             result.push(token.clone());
         }
     }
-    as_of::with_marks(star::with_marked_patterns(windows::with_marked_exclusions(with_brackets_around_keys(with_select_first(result)))))
+    Ok(result)
+}
+
+/// Parses a query.
+pub(super) fn with_syntax(tokens: Vec<TokenWithSpan>) -> Result<Box<ast::Query>> {
+    let tokens = as_of::with_marks(star::with_marked_patterns(windows::with_marked_exclusions(with_brackets_around_keys(with_select_first(tokens)))))?;
+    let (nodes, brackets) = (depth::most_nodes(&tokens), depth::most_brackets(&tokens));
+    // Within some expressions, the parser then tries something else, and has another error in the end.
+    let is_too_deep = |error: &ParserError| *error == ParserError::RecursionLimitExceeded || brackets > DEEPEST;
+    let mut statements = depth::while_parsing(nodes, || parser(tokens).parse_statements()).map_err(|error| if is_too_deep(&error) { Error::TooDeep } else { error.into() })?;
+    let (Some(ast::Statement::Query(query)), None) = (statements.pop(), statements.pop()) else { return unsupported("anything but a query here") };
+    Ok(query)
 }
 
 /// A number such as `1_000` or `0x1F` as others are written.
@@ -358,9 +368,8 @@ struct OnlySelects {
 }
 
 /// A query that is known to be valid.
-fn parsed(sql: &str) -> Box<ast::Query> {
-    let Some(ast::Statement::Query(query)) = parser(tokens(sql).expect("it's valid")).parse_statements().expect("it's valid").pop() else { unreachable!("it's a query") };
-    query
+pub(super) fn parsed(sql: &str) -> Box<ast::Query> {
+    tokenized(sql).and_then(with_syntax).expect("it's valid")
 }
 
 fn address(query: &ast::Query) -> usize {
@@ -450,7 +459,7 @@ impl VisitorMut for OnlySelects {
 
 /// Finds the tables that a query reads, also in its subqueries. What's in `WITH` only counts if something uses it.
 #[derive(Default)]
-struct TableNames {
+pub(super) struct TableNames {
     /// What's used by each subquery in `WITH`, and by the whole query, including the subqueries in it that have no name.
     used: HashMap<SubqueryId, Vec<Used>>,
     /// Those around the current place.
@@ -469,7 +478,7 @@ enum Used {
 
 impl TableNames {
     /// Each of them once.
-    fn of(query: &ast::Query) -> Vec<String> {
+    pub(super) fn of(query: &ast::Query) -> Vec<String> {
         let mut names = TableNames::default();
         _ = walk(query, &mut names);
         let (mut found, mut next) = (vec![], vec![id(query)]);

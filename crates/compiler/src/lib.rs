@@ -41,7 +41,7 @@ pub use decode_text::{TEXT_DECODE_SLACK, TextDecodeFn, TextDecoder, TextInput};
 pub use optimizer::extremes::{ExtremeColumn, OverExtremes};
 pub use finder::{BUCKET, CopyFn, CopyState, KEYS_IN_BUCKET, KeyBucket, KeyFindFn, KeyFinder, KeyShape, KeyState, copy_matches, filter_bits, hash_key};
 pub use floats::FloatFunction;
-pub use front_end::{Statement, with_levels};
+pub use front_end::{Command, Statement, commands, with_levels};
 pub use generate::{
     CONCAT_SLACK, ColumnBatch, DIVISION_BY_ZERO, DONE, GroupState, NewText, NumberSet, NumberTable, OUT_OF_RANGE, OffsetTable, PipelineFn, ROWS_PER_STEP, SUM_OVERFLOW, TextRoom, constants,
 };
@@ -79,6 +79,8 @@ pub enum Error {
     Syntax(#[from] sqlparser::parser::ParserError),
     #[error("not supported: {0}")]
     Unsupported(String),
+    #[error("there is no view `{0}`")]
+    UnknownView(String),
     #[error("there is no column `{0}`")]
     UnknownColumn(String),
     #[error("the name `{0}` is ambiguous, because several tables or columns have it")]

@@ -46,6 +46,7 @@ mod record;
 mod recursion;
 mod s3;
 mod s3_server;
+mod scripts;
 mod series;
 mod sets;
 mod sketches;

@@ -21,7 +21,7 @@ use std::{
 /// What tells subqueries apart: where they are in the statement, as a line and a column.
 pub type SubqueryId = (usize, usize);
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Program {
     /// They can read the results of each other, but never in a circle. Nobody may need some of them.
     pub queries: Vec<Query>,
@@ -29,6 +29,18 @@ pub struct Program {
     pub root: usize,
     /// What has to run before the root can be compiled. Once their results are known, there's a new program.
     pub first: Vec<First>,
+}
+
+impl Program {
+    /// Returns rows of text that are known already.
+    pub fn of_texts(names: &[&str], rows: &[Vec<String>]) -> Program {
+        let columns = (0..names.len()).map(|column| rows.iter().map(|row| Expr::text(row[column].as_bytes())).collect()).collect();
+        let origin = Origin::Constants(Arc::new(Constants { rows: rows.len(), columns }));
+        let facts = Facts::exact(rows.len(), vec![Column::any(Type::Text, false); names.len()]);
+        let columns = (0..names.len()).map(|column| Expr::column(column, Type::Text)).collect();
+        let plan = Plan::Project { input: Box::new(Plan::Scan { origin, facts }), columns };
+        Program { queries: vec![Query::new(plan, names.iter().map(|name| name.to_string()).collect())], root: 0, first: vec![] }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

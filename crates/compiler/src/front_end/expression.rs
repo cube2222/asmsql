@@ -472,6 +472,10 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
         ("reverse", [text]) => of_text(expr, TextFunction::Reverse, text, scope),
         ("md5", [text]) => of_text(expr, TextFunction::Md5, text, scope),
         ("generate_series" | "range", _) => Series::new(expr, scope)?.list(),
+        ("typeof", [value]) => {
+            let value = expression(value, scope)?;
+            Ok(Expr::text(if types::is_null(&value) { "\"NULL\"".into() } else { value.ty.name() }.as_bytes()))
+        }
         ("hash", [_, ..]) => types::hash(arguments.iter().map(|value| expression(value, scope)).collect::<Result<_>>()?),
         ("strpos" | "instr", [text, needle]) => {
             let texts = [text, needle].map(|value| self::text(expr, value, scope));

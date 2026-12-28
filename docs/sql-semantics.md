@@ -396,6 +396,20 @@ DataFusion has no JSON type.
 - With months, each value is the one before plus the step, in all of them. So from 2024-01-31 on, it's 02-29, 03-29 and 04-29.
 - There are no rows if a part is null, or if the end comes before the start.
 
+## Several statements, views and files
+
+| | PostgreSQL | DuckDB | DataFusion | Ours |
+|---|---|---|---|---|
+| `filename` for the name of the file, in Parquet, JSON and CSV | - | Yes, but not in `*` | - | Like DuckDB |
+| The files have a column `filename` | - | It comes first | - | Like DuckDB |
+| `JOIN ... USING (filename)` | - | Yes | - | No. `ON a.filename = b.filename` works |
+| A mistake in the syntax of the second statement | Nothing runs | The first one runs | Nothing runs | Nothing runs |
+| A view that uses a table that isn't there | An error right away | An error right away | An error right away | An error once something uses the view |
+| `CREATE OR REPLACE VIEW v` after a view that uses `v` | That one uses the new `v` | The new one | The old one | The new one |
+| `CREATE OR REPLACE VIEW v AS SELECT a + 1 AS a FROM v` | Error | Error | Uses the old `v` | Error once something uses the view |
+| `typeof(NULL)` | `pg_typeof` says `unknown` | `"NULL"`, with the quotes | `arrow_typeof` says `Null` | Like DuckDB |
+| `DESCRIBE` | - | Six columns, such as `null`, `key` and `default` | Three columns | `column_name` and `column_type` |
+
 ## Windows and groups
 
 | | PostgreSQL | DuckDB | DataFusion | Ours |

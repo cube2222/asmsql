@@ -17,6 +17,7 @@ mod outside;
 mod pairs;
 mod quantiles;
 mod recursion;
+mod script;
 mod series;
 mod sets;
 mod star;
@@ -34,6 +35,7 @@ use crate::{Comparison, Error, Expr, ExprKind, FirstOfEach, FirstOfKeys, JoinTre
 use expression::{AliasScope, GroupScope, NoColumns, Scope, expression, integer, passes, with_results};
 use sqlparser::ast::{self, SelectItem, SetExpr, Visit, Visitor};
 pub use depth::{DEEPEST, with_levels};
+pub use script::{Command, commands};
 pub use statement::Statement;
 use std::ops::ControlFlow;
 use grouping::{GroupBy, Keys, number_of_name};

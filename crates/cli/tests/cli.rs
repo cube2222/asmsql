@@ -103,3 +103,18 @@ fn files_with_lines() {
     assert!(message.ends_with("later.csv, line 4 (byte 6): column `x` only has whole numbers in the first rows, but this is `x`\n"), "{message}");
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+/// Each query prints its result, up to the first error.
+#[test]
+fn several_statements() {
+    let run = |sql: &str| {
+        let output = sqlasm(&[sql]);
+        (output.status.code(), String::from_utf8(output.stdout).unwrap(), String::from_utf8(output.stderr).unwrap())
+    };
+    assert_eq!(run("CREATE VIEW v AS SELECT * FROM range(3) t(x); SELECT max(x) AS m FROM v; SELECT x + 1 AS y FROM v WHERE x > 0;"), (Some(0), "m\n2\n\ny\n2\n3\n".into(), "".into()));
+    let (code, output, error) = run("SELECT 1 AS a; SELECT * FROM nothing; SELECT 2 AS b");
+    assert_eq!((code, &output[..], &error[..]), (Some(1), "a\n1\n", "error: there is no table `nothing`\n"));
+    let (code, output, _) = run("SELECT 1 AS a; SELEC 2");
+    assert_eq!((code, &output[..]), (Some(1), ""));
+    assert_eq!(run("DESCRIBE SELECT 1.5 AS x").1, "column_name\tcolumn_type\nx\tDECIMAL(2,1)\n");
+}

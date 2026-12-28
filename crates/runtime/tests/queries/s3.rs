@@ -130,6 +130,15 @@ fn filters_about_file_names() {
     assert_eq!(read, [0].into_iter().chain(50..60).map(|i| format!("small/part-{i:03}.parquet")).collect::<Vec<_>>());
 }
 
+/// The files are only listed and opened once for all statements of a call.
+#[test]
+fn several_statements_open_files_once() {
+    let (engine, server) = setup();
+    let mut results = 0;
+    engine.run_all(&format!("{SMALL}; SELECT count(*) FROM 's3://bucket/small/*.parquet'; {SMALL}"), &Cancel::new(), |_| results += 1).unwrap();
+    assert_eq!((results, server.ranges().len()), (3, FILES));
+}
+
 #[test]
 fn failures_are_tried_again() {
     let (engine, server) = setup_with(1 << 30, IMPATIENT);

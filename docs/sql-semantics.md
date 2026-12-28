@@ -76,6 +76,10 @@ What PostgreSQL, DuckDB, DataFusion and we do where SQL leaves room, or where en
 | | PostgreSQL | DuckDB | DataFusion | Ours |
 |---|---|---|---|---|
 | `'a%b' LIKE 'a\%b'` | True | False | True | True |
+| `'a\' LIKE 'a\'`, a pattern that ends with a backslash | Error | True | True | True |
+| The same with the character from `ESCAPE` | Error, if the text matches up to there | The same | No `ESCAPE` | Error |
+| `'ab' ~ 'a' \|\| 'b'` | **`trueb`** | True | True | True |
+| `s LIKE 'a%' = true` | Works | Works | Error | Works |
 | `'İ' ILIKE 'i'` | True | True | False | True |
 | `'ς' ILIKE 'Σ'`, `'ſ' ILIKE 's'` | False | False | True | False |
 | `upper('ß')` | **`ß`** | `ẞ` | `SS` | `ẞ` |
@@ -97,6 +101,8 @@ What PostgreSQL, DuckDB, DataFusion and we do where SQL leaves room, or where en
 | `string_agg` with a column as the separator | Works | Error | Error | Error |
 
 - **`ILIKE`:** two characters match if they have the same lowercase.
+- **Patterns that are calculated** mean the same as constants. In all of them, a value in a pattern can have wildcards in it, so for `'%' || x || '%'` with `x = '50%'`, `500` matches. `contains(s, x)` takes `x` as it is.
+- **`~` and `LIKE` are equally strong** for us, and come before `=` but after `||`. For PostgreSQL, `~` comes before `||`.
 - **Text that isn't valid UTF-8** can give any result, as long as it's safe.
 
 ## Regular expressions

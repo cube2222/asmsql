@@ -7,8 +7,13 @@
 //! s LIKE 'a' || x || '%,' || y || ',%'    →    s starts with 'a' || x, and ',' || y || ',' comes somewhere after that
 //! ```
 //!
-//! That's only right if `x` and `y` have no wildcard in them. Numbers never do. For other values, the kernel looks at each piece before it uses it. If
-//! there's one, plain Rust [does that row](matches). The same goes for all rows if the constants don't say enough.
+//! That's only right if `x` and `y` have no wildcard in them. Numbers never do. For other values, the kernel looks at each piece before it uses it:
+//!
+//! - **Nothing special:** it goes on as above.
+//! - **Another `%`:** the same kernel [splits the pattern](CalculatedLike::split_row) of this row there as well.
+//! - **A `_` or a backslash:** plain Rust [does this row](matches).
+//!
+//! If the constants don't say enough, the whole pattern is a single text, and all rows start with the second step.
 
 use super::{
     Pattern, TextVars,
@@ -17,7 +22,7 @@ use super::{
 };
 use crate::generate::{branch_if_any, first_bytes};
 use backend::{B16, Builder, Cond, Function, Label, P, Q, Val, Var, X};
-use std::{borrow::Cow, iter::repeat_n};
+use std::iter::repeat_n;
 
 /// How the pattern of a row is put together from the texts after the first one, which is the text to compare.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -85,26 +90,30 @@ impl CalculatedLike {
         all
     }
 
-    /// The pattern of a row, which means the same with [these options](Self::options).
-    pub fn pattern<'a>(self, pieces: &[&'a [u8]]) -> Cow<'a, [u8]> {
-        if let (CalculatedLike::Whole { .. }, [only]) = (self, pieces) {
-            return Cow::Borrowed(only);
-        }
-        let pieces = pieces.iter().map(|piece| if self.is_exact() { escaped(piece) } else { piece.to_vec() });
-        Cow::Owned(self.joined(b"%".to_vec(), pieces).concat())
-    }
-
     /// The same as a constant.
     pub fn constant(self, pieces: &[&[u8]]) -> Pattern {
         let (escape, ignores_case) = self.options();
-        Pattern::new(&String::from_utf8_lossy(&self.pattern(pieces)), escape, ignores_case)
+        let pieces = pieces.iter().map(|piece| if self.is_exact() { escaped(piece) } else { piece.to_vec() });
+        Pattern::new(&String::from_utf8_lossy(&self.joined(b"%".to_vec(), pieces).concat()), escape, ignores_case)
     }
 
-    /// Whether the text of a row matches.
-    pub fn matches(self, text: &[u8], pieces: &[&[u8]]) -> bool {
+    /// Whether the text of a row matches, if there can be wildcards in the values. `buffer` is for the pattern, so that not every row has to ask for memory.
+    pub fn matches<'a>(self, text: &[u8], mut pieces: impl Iterator<Item = &'a [u8]>, buffer: &mut Vec<u8>) -> bool {
+        let pattern: &[u8] = match self {
+            CalculatedLike::Pieces { count: 1, at_start: true, at_end: true, .. } | CalculatedLike::Whole { .. } => pieces.next().expect("there's one"),
+            CalculatedLike::Pieces { at_start, at_end, .. } => {
+                buffer.clear();
+                for (number, piece) in pieces.enumerate() {
+                    buffer.extend((number > 0 || !at_start).then_some(b'%'));
+                    buffer.extend_from_slice(piece);
+                }
+                buffer.extend((!at_end).then_some(b'%'));
+                buffer
+            }
+        };
         match self.options() {
-            (escape, false) => matches(text, &self.pattern(pieces), escape),
-            _ => self.constant(pieces).matches(text),
+            (escape, false) if escape.is_none_or(|escape| escape.is_ascii()) => matches(text, pattern, escape.map(|escape| escape as u8)),
+            (escape, ignores_case) => Pattern::new(&String::from_utf8_lossy(pattern), escape, ignores_case).matches(text),
         }
     }
 
@@ -114,48 +123,142 @@ impl CalculatedLike {
         let f = &mut builder;
         let (values, left, out, _) = (f.parameter::<P>(), f.parameter::<X>(), f.parameter::<P>(), f.parameter::<P>());
         let end = f.label();
-        if let CalculatedLike::Pieces { count, at_start, at_end, wildcards } = self {
-            f.branch_zero(left, end);
-            let next = f.place_here();
-            let fails = f.label();
-            let no = f.mov_x_imm(0);
-            let result = f.variable(no);
-            let text = Rest::new(f, values, 0);
-            // The one at the end comes before those in between, because they can't go further than that.
-            let is_whole = count == 1 && at_start && at_end;
-            let first = at_start.then_some(0);
-            let last = (at_end && !is_whole).then_some(count - 1);
-            let middle = first.map_or(0, |_| 1)..last.unwrap_or(count);
-            for number in first.into_iter().chain(last).chain(middle) {
-                let piece = Rest::new(f, values, number + 1);
-                if let Wildcards::Special { escape } = wildcards {
-                    piece.branch_if_special(f, escape, end);
-                }
-                if first == Some(number) {
-                    text.skip_start(f, piece, is_whole, fails);
-                } else if last == Some(number) {
-                    text.skip_end(f, piece, fails);
-                } else {
-                    text.skip_to(f, piece, fails);
-                }
+        f.branch_zero(left, end);
+        let next = f.place_here();
+        let (matches, done) = (f.label(), f.label());
+        let no = f.mov_x_imm(0);
+        let result = f.variable(no);
+        let (escape, ignores_case) = self.options();
+        if self.is_exact() {
+            self.whole_pieces(f, values, None, done);
+        } else if ignores_case || escape == Some('%') {
+            // There's nothing to split.
+            f.jump(end);
+        } else {
+            if let CalculatedLike::Pieces { .. } = self {
+                let split = f.label();
+                self.whole_pieces(f, values, Some(split), done);
+                f.jump(matches);
+                f.place(split);
             }
-            let yes = f.mov_x_imm(1);
-            f.set(result, yes);
-            f.place(fails);
-            f.str_w(result, out, 0);
-            for (pointer, by) in [(values, (1 + count) * size_of::<super::Text>()), (out, size_of::<i32>())] {
-                let after = f.add_p_imm(pointer, by);
-                f.set(pointer, after);
-            }
-            let fewer = f.sub_x_imm(left, 1);
-            f.set(left, fewer);
-            f.branch_not_zero(left, next);
+            self.split_row(f, values, [matches, done, end]);
         }
+        f.place(matches);
+        let yes = f.mov_x_imm(1);
+        f.set(result, yes);
+        f.place(done);
+        f.str_w(result, out, 0);
+        for (pointer, by) in [(values, (1 + self.pieces()) * size_of::<super::Text>()), (out, size_of::<i32>())] {
+            let after = f.add_p_imm(pointer, by);
+            f.set(pointer, after);
+        }
+        let fewer = f.sub_x_imm(left, 1);
+        f.set(left, fewer);
+        f.branch_not_zero(left, next);
         f.place(end);
         let left = f.get(left);
         f.ret(left);
         builder.finish()
     }
+
+    /// Compares a row, where each piece stands for itself. If one doesn't, this goes to `special`. The code goes on here if the row matches.
+    fn whole_pieces(self, f: &mut Builder, values: Var<P>, special: Option<Label>, fails: Label) {
+        let CalculatedLike::Pieces { count, at_start, at_end, .. } = self else { unreachable!("it has only one piece") };
+        let text = Rest::new(f, values, 0);
+        let is_whole = count == 1 && at_start && at_end;
+        let first = at_start.then_some(0);
+        let last = (at_end && !is_whole).then_some(count - 1);
+        // The one at the end comes before those in between, because they can't go further than that.
+        let middle = first.map_or(0, |_| 1)..last.unwrap_or(count);
+        for number in first.into_iter().chain(last).chain(middle) {
+            let piece = Rest::new(f, values, number + 1);
+            if let Some(special) = special {
+                piece.branch_if_any(f, &[b"%_", &escape_byte(self.options().0)[..]].concat(), special);
+            }
+            if first == Some(number) {
+                text.skip_start(f, piece, is_whole, fails);
+            } else if last == Some(number) {
+                text.skip_end(f, piece, fails);
+            } else {
+                text.skip_to(f, piece, fails);
+            }
+        }
+    }
+
+    /// Compares a row, where each piece can have more `%` in it. So this is a loop over the parts between these, and only while it runs, it's known how many
+    /// there are.
+    ///
+    /// ```text
+    /// next piece → does it have a `_`? → plain Rust
+    ///     ↑            ↓ no
+    ///     │        next part → is it the first or the last one? → at the start or the end of the text, or somewhere
+    ///     └────────────┴───────────────────────────────────────────────┘
+    /// ```
+    fn split_row(self, f: &mut Builder, values: Var<P>, [matches, fails, others]: [Label; 3]) {
+        let (at_start, at_end) = if let CalculatedLike::Pieces { at_start, at_end, .. } = self { (at_start, at_end) } else { (true, true) };
+        let text = Rest::new(f, values, 0);
+        let (place, pieces, is_first) = (f.add_p_imm(values, size_of::<super::Text>()), f.mov_x_imm(self.pieces()), f.mov_x_imm(at_start as usize));
+        let (place, pieces, is_first) = (f.variable(place), f.variable(pieces), f.variable(is_first));
+
+        let next_piece = f.place_here();
+        let piece = Rest::new(f, place, 0);
+        piece.branch_if_any(f, &[b"_", &escape_byte(self.options().0)[..]].concat(), others);
+
+        let next_part = f.place_here();
+        let (somewhere, compared) = (f.label(), f.label());
+        let size = piece.bytes_before(f, b'%');
+        let part = Rest { start: piece.start, len: size };
+        let last = at_end.then(|| {
+            let (is_other, last) = (f.label(), f.label());
+            f.branch_x(size, Cond::Ne, piece.len, is_other);
+            f.branch_x_imm(pieces, Cond::Eq, 1, last);
+            f.place(is_other);
+            last
+        });
+        if at_start {
+            f.branch_zero(is_first, somewhere);
+            let no = f.mov_x_imm(0);
+            f.set(is_first, no);
+            // As in `%text%`.
+            f.branch_zero(size, compared);
+            text.skip_start(f, part, false, fails);
+            f.jump(compared);
+        }
+        f.place(somewhere);
+        text.skip_to(f, part, fails);
+        f.place(compared);
+        let piece_done = f.label();
+        f.branch_x(size, Cond::Eq, piece.len, piece_done);
+        let after = f.add_x_imm(size, 1);
+        piece.skip(f, after);
+        f.jump(next_part);
+
+        f.place(piece_done);
+        let after = f.add_p_imm(place, size_of::<super::Text>());
+        f.set(place, after);
+        let fewer = f.sub_x_imm(pieces, 1);
+        f.set(pieces, fewer);
+        f.branch_not_zero(pieces, next_piece);
+        f.jump(matches);
+
+        if let Some(last) = last {
+            f.place(last);
+            if at_start {
+                let is_later = f.label();
+                f.branch_zero(is_first, is_later);
+                text.skip_start(f, part, true, fails);
+                f.jump(matches);
+                f.place(is_later);
+            }
+            f.branch_zero(size, matches);
+            text.skip_end(f, part, fails);
+        }
+    }
+}
+
+/// The first byte of the escape character, if there is one. Others can start with the same one, but that hardly ever happens.
+fn escape_byte(escape: Option<char>) -> Vec<u8> {
+    escape.map(|escape| escape.to_string().as_bytes()[0]).into_iter().collect()
 }
 
 /// The bytes of a text that nothing was compared with so far.
@@ -175,30 +278,22 @@ impl Rest {
         Rest { start: f.variable(start), len: f.variable(len) }
     }
 
-    /// Jumps if one of the bytes can have a meaning of its own in a pattern.
-    fn branch_if_special(self, f: &mut Builder, escape: Option<char>, to: Label) {
-        let mut buffer = [0; 4];
-        // If it has several bytes, others can start with the same one, but that hardly ever happens.
-        let escape = escape.map(|escape| escape.encode_utf8(&mut buffer).as_bytes()[0]);
-        let special: Vec<u8> = [b'%', b'_'].into_iter().chain(escape).collect();
+    /// Jumps if it has one of these bytes.
+    fn branch_if_any(self, f: &mut Builder, bytes: &[u8], to: Label) {
         let (at, left) = (f.get(self.start), f.get(self.len));
         let (at, left) = (f.variable(at), f.variable(left));
-        let find = |f: &mut Builder| -> Val<Q> {
-            let bytes = f.ldr_q(at, 0).cast::<B16>();
-            let found = special.iter().map(|byte| {
-                let byte = f.constant::<B16>([*byte; 16]);
-                f.cmeq_16b(bytes, byte)
-            });
-            let found: Vec<Val<B16>> = found.collect();
-            found.into_iter().reduce(|a, b| f.orr(a, b)).expect("there are at least two").cast()
-        };
-        let (next, last) = (f.label(), f.label());
-        f.place(next);
-        let found = find(f);
+        let next = f.place_here();
+        let last = f.label();
+        let found = f.ldr_q(at, 0).cast::<B16>();
+        let found: Vec<Val<B16>> = bytes.iter().map(|byte| {
+            let byte = f.constant::<B16>([*byte; 16]);
+            f.cmeq_16b(found, byte)
+        }).collect();
+        let found = found.into_iter().reduce(|a, b| f.orr(a, b)).expect("there's at least one");
         let found = f.variable(found);
         f.branch_x_imm(left, Cond::BelowEq, 16, last);
         let all = f.get(found);
-        branch_if_any(f, all, to);
+        branch_if_any(f, all.cast::<Q>(), to);
         let after = f.add_p_imm(at, 16);
         f.set(at, after);
         let fewer = f.sub_x_imm(left, 16);
@@ -206,8 +301,36 @@ impl Rest {
         f.jump(next);
         f.place(last);
         let [inside] = first_bytes(f, left);
-        let found = f.and::<Q>(found, inside);
+        let found = f.and::<Q>(found.fixed().cast::<Q>(), inside);
         branch_if_any(f, found, to);
+    }
+
+    /// How many bytes there are before the first one of these, or all of them.
+    fn bytes_before(self, f: &mut Builder, byte: u8) -> Var<X> {
+        let zero = f.mov_x_imm(0);
+        let at = f.variable(zero);
+        let next = f.place_here();
+        let (found, done) = (f.label(), f.label());
+        let from = f.add_p(self.start, at);
+        let (bytes, byte) = (f.ldr_q(from, 0), f.constant::<B16>([byte; 16]));
+        let hits = f.cmeq_16b(bytes.cast(), byte);
+        // Four bits for each of them.
+        let hits = f.nibbles_16b(hits);
+        let hits = f.fmov_x_d(hits);
+        let hits = f.variable(hits);
+        f.branch_not_zero(hits, found);
+        let after = f.add_x_imm(at, 16);
+        f.set(at, after);
+        f.branch_x(at, Cond::Below, self.len, next);
+        f.jump(done);
+        f.place(found);
+        let number = f.trailing_zeros_x(hits);
+        let number = f.lsr_x(number, 2);
+        let place = f.add_x(at, number);
+        f.set(at, place);
+        f.place(done);
+        let place = f.select_x(at, Cond::Below, self.len, at, self.len);
+        f.variable(place)
     }
 
     /// Goes on after a piece at the start, which has to be all of it if `is_whole`.
@@ -259,46 +382,55 @@ fn escaped(text: &[u8]) -> Vec<u8> {
 /// Whether a text matches a pattern that comes once, so that finding out more about it first wouldn't pay off.
 ///
 /// After a `%`, the rest of the pattern is compared at one place after the other. Once it gets to another `%`, nothing before that has to be tried again.
-fn matches(text: &[u8], pattern: &[u8], escape: Option<char>) -> bool {
-    let mut buffer = [0; 4];
-    let escape = escape.map(|escape| &*escape.encode_utf8(&mut buffer)).unwrap_or("").as_bytes();
-    // Where the text and the pattern go on, and where they do if that fails.
+fn matches(text: &[u8], pattern: &[u8], escape: Option<u8>) -> bool {
+    let is_escape = |byte: u8| Some(byte) == escape;
+    // Where the text and the pattern go on.
     let (mut at, mut part) = (0, 0);
-    let mut again: Option<(usize, usize)> = None;
+    // The last place that was tried after a `%`, what comes after that in the pattern, and with which byte it has to start, if that's certain.
+    let (mut start, mut after, mut first) = (0, 0, None);
     loop {
-        // At the end of the pattern, it stands for itself.
-        let is_escaped = !escape.is_empty() && pattern[part..].starts_with(escape);
-        let next = part + if is_escaped && part + escape.len() < pattern.len() { escape.len() } else { 0 };
-        let fits = match pattern.get(next) {
+        match pattern.get(part) {
             None if at == text.len() => return true,
-            None => false,
-            Some(b'%') if !is_escaped => {
-                part = next + 1;
-                if part == pattern.len() {
-                    return true;
+            None => {}
+            // At the end of the pattern, it stands for itself.
+            Some(&byte) if is_escape(byte) && part + 1 < pattern.len() => {
+                if text.get(at) == Some(&pattern[part + 1]) {
+                    (at, part) = (at + 1, part + 2);
+                    continue;
                 }
-                again = Some((at, part));
+            }
+            Some(b'%') if !is_escape(b'%') => {
+                part += 1;
+                let Some(&next) = pattern.get(part) else { return true };
+                first = (!is_escape(next) && next != b'%' && next != b'_').then_some(next);
+                (start, after) = (skipped(text, at, first), part);
+                at = start;
                 continue;
             }
-            Some(b'_') if !is_escaped && at < text.len() => {
-                at = (at + 1..text.len()).find(|at| !is_continuation(text[*at])).unwrap_or(text.len());
-                true
+            Some(b'_') if !is_escape(b'_') => {
+                if at < text.len() {
+                    at = (at + 1..text.len()).find(|at| !is_continuation(text[*at])).unwrap_or(text.len());
+                    part += 1;
+                    continue;
+                }
             }
-            Some(byte) if text.get(at) == Some(byte) => {
-                at += 1;
-                true
+            Some(byte) => {
+                if text.get(at) == Some(byte) {
+                    (at, part) = (at + 1, part + 1);
+                    continue;
+                }
             }
-            Some(_) => false,
-        };
-        if fits {
-            part = next + 1;
-            continue;
         }
-        let Some((start, after)) = &mut again else { return false };
-        if *start >= text.len() {
+        if after == 0 || start >= text.len() {
             return false;
         }
-        *start += 1;
-        (at, part) = (*start, *after);
+        start = skipped(text, start + 1, first);
+        (at, part) = (start, after);
     }
+}
+
+/// The first place from this one on that has the right byte.
+fn skipped(text: &[u8], from: usize, byte: Option<u8>) -> usize {
+    let Some(byte) = byte else { return from };
+    text[from..].iter().position(|other| *other == byte).map_or(text.len(), |place| from + place)
 }

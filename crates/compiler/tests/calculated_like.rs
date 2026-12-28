@@ -88,7 +88,7 @@ const ESCAPES: [Option<char>; 6] = [Some('\\'), Some('\\'), None, Some('a'), Som
 #[test]
 fn rows() {
     let mut random = Random(1);
-    let (mut matching, mut all) = (0, 0);
+    let (mut matching, mut all, mut buffer) = (0, 0, vec![]);
     let rounds = std::env::var("LIKE_ROUNDS").map_or(4000, |rounds| rounds.parse().unwrap());
     for round in 0..rounds {
         let like = random_like(&mut random);
@@ -104,6 +104,11 @@ fn rows() {
         matching += rows.iter().map(|row| expected(row)).sum::<i32>();
         all += rows.len();
         check_rows(RowFunction::Like(like), &rows, round % 4 == 0, &mut random, &|row| Some(expected(row).to_le_bytes().to_vec()));
+        // The kernel only leaves some of them to plain Rust, but that has to be right for all.
+        for row in rows.iter().filter(|_| !like.is_exact()) {
+            let texts: Vec<_> = row.texts.iter().map(|text| String::from_utf8_lossy(text)).collect();
+            assert_eq!(like.matches(&row.texts[0], row.texts[1..].iter().map(|piece| &piece[..]), &mut buffer) as i32, expected(row), "{like:?} of {texts:?}");
+        }
     }
     println!("{matching} of {all} match");
     assert!(matching as usize > all / 4 && (matching as usize) < all * 3 / 4);

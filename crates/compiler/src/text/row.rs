@@ -61,15 +61,19 @@ pub unsafe fn run_rows(function: RowFunction, kernel: RowFn, values: &[u64], row
     let (width, size) = (function.width(), function.stored().width());
     let mut run = |start: usize| unsafe { kernel(values[start * width..].as_ptr(), rows - start, results.add(start * size), work) };
     let mut left = run(0);
+    if left == 0 {
+        return;
+    }
+    let RowFunction::Like(like) = function else { unreachable!("all others do every row") };
+    let mut buffer = vec![];
     // As in `run_text`.
     let mut most = 1;
     while left > 0 {
         let (now, start) = (most.min(left), rows - left);
         for (row, values) in values[start * width..].chunks_exact(width).take(now).enumerate() {
-            let RowFunction::Like(like) = function else { unreachable!("all others do every row") };
-            let texts: Vec<Text> = values.chunks_exact(2).map(|text| Text { first: text[0], rest: text[1] }).collect();
-            let texts: Vec<&[u8]> = texts.iter().map(|text| unsafe { text.bytes() }).collect();
-            unsafe { results.cast::<i32>().add(start + row).write(like.matches(texts[0], &texts[1..]) as i32) };
+            let text = |number: usize| unsafe { (*values[2 * number..].as_ptr().cast::<Text>()).bytes() };
+            let matches = like.matches(text(0), (1..function.texts()).map(text), &mut buffer);
+            unsafe { results.cast::<i32>().add(start + row).write(matches as i32) };
         }
         let before = left - now;
         left = if before > 0 { run(rows - before) } else { 0 };

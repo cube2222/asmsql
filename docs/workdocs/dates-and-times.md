@@ -208,6 +208,55 @@ On the remote machine with 8 cores, next to other jobs, on 2026-12-28. The first
 
 **Dates after 9999 and before the year 1** can be read now as we print them, such as `10000-02-29` and `0044-03-15 (BC)`, up to the ends of what fits. PostgreSQL's `BC` works for dates as well.
 
+## Intervals with parts
+
+**Goal:** an interval keeps what it was written with, as in all others. `INTERVAL '26 hours'` is 26 hours, `INTERVAL '1 month'` can be a column, and `age(a, b)` as well. (Kuba, 2026-12-28)
+
+**What others do:** PostgreSQL and DuckDB store 16 bytes for each interval: months, days and microseconds. Comparing, grouping and sorting go by the length, where a month has 30 days and a day 24 hours. Everything else goes by the parts, so `INTERVAL '1 day 20:00' * 2` is `2 days 40:00:00`. DataFusion has the same three parts, but compares them one after the other.
+
+**Where we go further:** most intervals need only a single number, so they get only that. While planning, all three parts are expressions already, and parts that are always 0 take nothing. That says which of three kinds a value has:
+
+| Kind | Stored as | Examples |
+|---|---|---|
+| **Days** | One number, the length. Whole days in it are days, and the rest is time | `t - u`, `n * INTERVAL '1 day'`, `INTERVAL '1 day 02:00'` |
+| **Time** | One number, and all of it is time | `n * INTERVAL '1 hour'`, `INTERVAL '26 hours'`, `t::TIME::INTERVAL` |
+| **Parts** | 16 bytes, like a short text | `age(a, b)`, `INTERVAL '1 month'`, `t - u + INTERVAL '26 hours'` |
+
+- **Differences between timestamps stay as fast as they are.** Nothing changes for their sums, averages, groups and sorts, because their number is their length.
+- **The kind is a part of the type,** so it's always known while planning, and nothing looks at it while a query runs.
+- **If kinds meet,** as in `CASE`, `UNION`, lists or recursion, the result has parts. A constant takes the kind of the others if it fits there.
+
+**How parts are stored:** like a text, in the order of their length:
+
+```text
+8 bytes: the length in microseconds, with the most significant byte first and the sign flipped
+2 bytes: days, 2 bytes: months                       12 bytes, which fit into a text without other memory
+4 bytes: days, 4 bytes: months                       16 bytes, only if 2 aren't enough for one of them
+```
+
+- **The microseconds are what's left:** the length minus the days and months.
+- **Comparing the bytes compares the length,** so `max`, `greatest`, windows and quantiles work as for text.
+- **The length alone is a single load,** which is what groups, joins, `DISTINCT` and `ORDER BY` use.
+
+**Why like a text, and not as hidden columns:** a value goes through joins, sorts, windows, lists, unions, recursion and results. All of these already know texts, and none of them has to change. With three hidden columns, each of these places in the front end would have to know that one column is several, although hardly any query stores such intervals. It's no first step for `STRUCT`, but it doesn't get in its way either: a struct can have any number of fields of any type, also texts and lists, so it needs its own design. What it can reuse from here is that expressions are only put together where a value is stored.
+
+**What goes by the length, and what by the parts:**
+
+- **By the length:** all comparisons, `IN`, joins, `GROUP BY`, `DISTINCT`, `UNION`, `PARTITION BY`, `ORDER BY`, `count(DISTINCT ...)`. If a group has several that look different, it shows the first one.
+- **By the parts:** printing, `extract`, `date_trunc`, `+`, `-`, `*`, `/`, `sum` and `avg`. Multiplying and dividing with a fraction moves what's left of a month to its days, and what's left of a day to its time, with PostgreSQL's rounding.
+- **`t + i`** adds months, then days, then time. With a time zone, months and days are local ones, also if `i` is a column. For a number of kind **Time**, it's a plain sum.
+
+**What we do differently:** `sum(t - u)` stays a single number, so it's `3 days 06:00:00`, and `2 days 30:00:00` in PostgreSQL. DuckDB has no sum of intervals. The two are equal, and with parts, each row would take two divisions.
+
+**Steps:**
+
+1. The kinds, and printing them. The kernels that put parts together and take them apart, with random tests.
+2. Comparing, sorting, groups, `DISTINCT` and sets.
+3. Calculating, aggregates, `t + i`.
+4. Parquet's own `INTERVAL`, which DuckDB reads as well, if it's little work.
+
+**Tests:** every operation above against DuckDB with random intervals, as constants, as columns of a subquery that's stored, and through `CASE`, `UNION`, joins, windows, lists and recursion. `sum` against a simple version, because only PostgreSQL has it. The speed of differences before and after.
+
 ## Draft of the research note
 
 This becomes `docs/research/20261228-dates-and-times.md` in the clean-up. What it says about intervals changes until then.

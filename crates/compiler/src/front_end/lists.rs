@@ -110,7 +110,7 @@ pub fn as_text(list: Expr) -> Result<Expr> {
     let texts = each_value(list, Type::Text, &|value| {
         let text = types::cast(value, Type::Text)?;
         // Colons need quotes, and nothing else that isn't text has any of the other characters.
-        Ok(if matches!(of.without_zone(), Type::Text | Type::Timestamp | Type::TimestampNs | Type::Interval) { Expr::of_text(TextFunction::Quote, text) } else { text })
+        Ok(if matches!(of.without_zone(), Type::Text | Type::Timestamp | Type::TimestampNs | Type::Time | Type::Interval) { Expr::of_text(TextFunction::Quote, text) } else { text })
     })?;
     Ok(joined(texts, Joined { separator: ConstantText::new(b", "), null: Some(ConstantText::new(b"NULL")), in_brackets: true }))
 }

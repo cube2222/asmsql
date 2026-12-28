@@ -305,6 +305,47 @@ fn value(engine: &Engine, sql: &str) -> Result<String, Error> {
 }
 
 /// What DuckDB does in another way, or can't print. These are the same as in PostgreSQL, if it has them.
+/// The times of a day. They come from timestamps, and don't know the day anymore.
+#[test]
+fn times() {
+    let mut all = same([
+        "t::TIME", "t::TIME + INTERVAL '90 minutes'", "u::TIME - INTERVAL '25 hours'", "t::TIME + n * INTERVAL '1 hour'", "t::TIME + n * INTERVAL '1 day'", "u::TIME - n * INTERVAL '1 month 7 minutes'", "t::TIME + (u - t)", "a + u::TIME", "u::TIME + b", "t::TIME < u::TIME",
+        "t::TIME BETWEEN '09:30' AND TIME '17:00'", "extract(hour FROM t::TIME)", "extract(minute FROM t::TIME)", "extract(epoch FROM u::TIME)", "extract(microsecond FROM u::TIME)", "make_time(abs(n)::BIGINT % 24, 59, 1.5)", "date_diff('minute', t::TIME, u::TIME)",
+        "date_diff('second', TIME '12:00:00', u::TIME)", "date_sub('hour', t::TIME, u::TIME)", "t::TIME::VARCHAR", "'at ' || u::TIME", "coalesce(t::TIME, TIME '00:00')", "CASE WHEN n > 0 THEN t::TIME ELSE u::TIME END", "greatest(t::TIME, u::TIME)", "strftime(t, '%H:%M:%S.%f')::TIME",
+        "time_bucket(INTERVAL '15 minutes', t::TIME)", "(t::VARCHAR)::TIME", "t::TIME = '12:00'", "t::TIME IN ('00:00', '12:00:00', '23:59:59.999999')", "nullif(t::TIME, '00:00')",
+    ].map(String::from));
+    all.extend([
+        ("t::TIME - u::TIME", "to_microseconds(epoch_us(t::TIMESTAMP) % 86400000000 - epoch_us(u::TIMESTAMP) % 86400000000 + CASE WHEN epoch_us(t) % 86400000000 < 0 THEN 86400000000 ELSE 0 END - CASE WHEN epoch_us(u) % 86400000000 < 0 THEN 86400000000 ELSE 0 END)"),
+        ("date_trunc('hour', t::TIME)", "date_trunc('hour', t)::TIME"), ("date_trunc('minute', t::TIME)", "date_trunc('minute', t)::TIME"),
+        ("strftime(t::TIME, '%H:%M %p, %f')", "strftime(t, '%H:%M %p, %f')"), ("to_char(t::TIME, 'HH12:MI:SS.MS am')", "strftime(t, '%I:%M:%S.%g ') || lower(strftime(t, '%p'))"),
+        ("t + u::TIME", "t + (u - date_trunc('day', u))"), ("t - u::TIME", "t - (u - date_trunc('day', u))"), ("t::TIME::INTERVAL", "t - date_trunc('day', t)"),
+        ("(u - t)::TIME", "(TIMESTAMP '2000-01-01' + (u - t))::TIME"), ("extract(second FROM t::TIME)", "extract(second FROM t)"),
+    ].map(|(ours, theirs)| (ours.to_string(), theirs.to_string())));
+    compare(&all, 10);
+}
+
+/// Groups, sorting, joins and lists of them.
+#[test]
+fn queries_with_times() {
+    let columns = columns(3000, 11);
+    let directory = Directory::new("queries-with-times");
+    let setup = create_table(&columns, &directory.0);
+    let mut engine = engine();
+    engine.add("t", table(&columns));
+    let queries = [
+        "SELECT min(t::TIME), max(u::TIME), count(DISTINCT t::TIME) FROM t",
+        "SELECT t::TIME AS time, count(*), min(u::TIME) FROM t GROUP BY time HAVING count(*) > 1",
+        "SELECT n, min(t::TIME), avg(t::TIME) FROM t WHERE t::TIME >= '06:00' GROUP BY n",
+        "SELECT x.n, y.n, x.t::TIME FROM t x JOIN t y ON x.t::TIME = y.u::TIME WHERE x.t::TIME <> '00:00'",
+        "SELECT count(*) FROM t WHERE t::TIME IN (SELECT u::TIME FROM t)",
+        "SELECT t, u, n, a, b, max(t::TIME) OVER (ORDER BY t, u, n, a, b ROWS 3 PRECEDING), lag(u::TIME) OVER (PARTITION BY n ORDER BY u::TIME, t, a, b) FROM t",
+        "SELECT n, array_agg(t::TIME ORDER BY t, u, a, b) FROM t WHERE n > 20 GROUP BY n",
+    ].map(String::from);
+    for (query, expected) in queries.iter().zip(expected(&setup, &queries)) {
+        check_any_order(query, &engine.query(query).unwrap_or_else(|error| panic!("{query}: {error}")), &expected);
+    }
+}
+
 #[test]
 fn single_values() {
     let engine = engine();
@@ -337,6 +378,10 @@ fn single_values() {
         // These are what PostgreSQL returns, apart from `DDTHH24`.
         ("to_char(TIMESTAMP '2024-03-05 16:06:07.089123', 'YYYY-MM-DD HH24:MI:SS.MS US YYY YY Y IYYY IY'), to_char(TIMESTAMP '2024-03-05 16:06:07', 'D ID DDD WW W IW Q CC J')", "2024-03-05 16:06:07.089 089123 024 24 4 2024 24|3 2 065 10 1 10 1 21 2460375"),
         ("to_char(TIMESTAMP '2024-03-05 16:06:07.089123', '\"T\"YYYY \"a\\\"b\" x'), to_char(DATE '2024-03-05', 'Quarter Q'), to_char(DATE '2024-03-05', 'YYYY-MM-DDTHH24:MI'), to_char(DATE '2024-03-05', '')", "T2024 a\"b x|1uarter 1|2024-03-05T00:00|"),
+        ("TIME '10:20:30.5', '9:05'::TIME, TIME '24:00:00', TIME '23:59:59.9999999', '2024-03-05 10:20:30'::TIME, TRY_CAST('25:00' AS TIME), TRY_CAST('24:00:01' AS TIME), NULL::TIME", "10:20:30.5|09:05:00|24:00:00|23:59:59.999999|10:20:30|NULL|NULL|NULL"),
+        ("TIME '23:00' + INTERVAL '2 hours', TIME '01:00' - INTERVAL '2 hours', TIME '23:00' + INTERVAL '1 month 1 day', TIME '10:00' - TIME '08:30', TIME '08:30' - TIME '10:00', INTERVAL '1 hour' + TIME '10:00'", "01:00:00|23:00:00|23:00:00|01:30:00|-01:30:00|11:00:00"),
+        ("DATE '2024-03-05' + TIME '10:00', TIMESTAMP '2024-03-05 01:00' + TIME '10:00', TIME '24:00' = TIME '00:00', extract(hour FROM TIME '24:00'), TIME '24:00' + INTERVAL '1 hour', INTERVAL '26 hours'::TIME", "2024-03-05 10:00:00|2024-03-05 11:00:00|false|24|01:00:00|02:00:00"),
+        ("localtime = now()::TIMESTAMP::TIME, current_time <= TIME '24:00', ARRAY[TIME '10:20', NULL], TIME '10:20' = '10:20', '09:00' < TIME '10:20'", "true|true|['10:20:00', NULL]|true|true"),
         ("ARRAY[INTERVAL '1 day', INTERVAL '1 day 02:03:04']", "[1 day, '1 day 02:03:04']"),
         ("sum(x), avg(x) FROM (VALUES (INTERVAL '1 day'), (INTERVAL '2 hours')) t(x)", "1 day 02:00:00|13:00:00"),
         ("current_date - INTERVAL '1 year' < now(), age(current_date) < INTERVAL '1 day', age(DATE '2000-01-01') > INTERVAL '20 years'", "true|true|true"),
@@ -381,6 +426,7 @@ fn what_is_an_error() {
         "INTERVAL '1 day'::BIGINT", "date_diff('fortnight', d, d) FROM t", "date_diff('day', i, i) FROM t", "extract(dow FROM INTERVAL '1 day')", "strftime(d, '%Q') FROM t", "strftime(d, 'x%') FROM t", "strftime(d, i::VARCHAR) FROM t",
         "strftime(i, '%Y') FROM t", "time_bucket(INTERVAL '0 days', d) FROM t", "time_bucket(INTERVAL '1 month 1 day', d) FROM t", "time_bucket(i * INTERVAL '1 day', d) FROM t", "date_bin(INTERVAL '1 month', d, DATE '2024-01-01') FROM t", "make_date(1.5, 1, 1)",
         "INTERVAL 'x' DAY", "strptime(i::VARCHAR, i::VARCHAR) FROM t", "strptime('1', '%Q')", "strptime('1', '%s')", "strptime(i, '%Y') FROM t", "strptime('1', [])", "to_char(d, 'Y,YYY') FROM t", "to_char(t, 'TZ') FROM t", "to_char(i, '999') FROM t", "to_date('1', 'Q')", "to_date('x')",
+        "TIME '10:20' + 5", "sum(TIME '10:20') FROM t", "TIME '10:20'::TIMESTAMP", "37230::TIME", "DATE '2024-01-01' = TIME '10:20'", "extract(day FROM TIME '10:20')", "date_diff('month', TIME '10:20', TIME '10:30')", "strftime(TIME '10:20', '%Y')", "date_trunc('day', TIME '10:20')", "TIMETZ '10:20+02'", "'10:20'::TIME WITH TIME ZONE", "TIME(3) '10:20'",
         "to_char(INTERVAL '1 day', 'HH24')", "to_char(d, i::VARCHAR) FROM t",
     ] {
         let result = run(sql);

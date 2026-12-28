@@ -139,6 +139,9 @@ enum Physical<'a> {
     Int64,
     /// Timestamps that aren't in microseconds.
     Milliseconds,
+    /// The same for the time of a day, with 32 bits, or with some more digits.
+    MillisecondsOfDay,
+    NanosecondsOfDay,
     /// Timestamps in an old format, see [`TimeUnit`](compiler::TimeUnit).
     Int96,
     FixedBytes(usize),
@@ -183,6 +186,8 @@ impl fmt::Debug for Physical<'_> {
             Physical::Int32 => write!(f, "Int32"),
             Physical::Int64 => write!(f, "Int64"),
             Physical::Milliseconds => write!(f, "Milliseconds"),
+            Physical::MillisecondsOfDay => write!(f, "MillisecondsOfDay"),
+            Physical::NanosecondsOfDay => write!(f, "NanosecondsOfDay"),
             Physical::Int96 => write!(f, "Int96"),
             Physical::FixedBytes(len) => write!(f, "FixedBytes({len})"),
             Physical::Bytes { more } => write!(f, "Bytes with {more} more"),
@@ -195,8 +200,8 @@ impl Physical<'_> {
     fn number(self) -> i64 {
         match self {
             Physical::Bit => BOOLEAN,
-            Physical::Int32 => INT32,
-            Physical::Int64 | Physical::Milliseconds => INT64,
+            Physical::Int32 | Physical::MillisecondsOfDay => INT32,
+            Physical::Int64 | Physical::Milliseconds | Physical::NanosecondsOfDay => INT64,
             Physical::Int96 => INT96,
             Physical::FixedBytes(_) => FIXED_LEN_BYTE_ARRAY,
             Physical::Bytes { .. } | Physical::Text(_) => BYTE_ARRAY,
@@ -210,7 +215,9 @@ impl Physical<'_> {
     /// The number that is stored for a value, if it's stored as one.
     fn stored(self, value: i64) -> i64 {
         match self {
-            Physical::Milliseconds => value.div_euclid(1000),
+            Physical::Milliseconds | Physical::MillisecondsOfDay => value.div_euclid(1000),
+            // Those that are too small for us are cut off.
+            Physical::NanosecondsOfDay => value * 1000 + value % 1000,
             _ => value,
         }
     }
@@ -218,8 +225,8 @@ impl Physical<'_> {
     fn encode(self, value: i64) -> Vec<u8> {
         let len = match self {
             Physical::Bit => return vec![value as u8],
-            Physical::Int32 => return (value as i32).to_le_bytes().to_vec(),
-            Physical::Int64 | Physical::Milliseconds => return self.stored(value).to_le_bytes().to_vec(),
+            Physical::Int32 | Physical::MillisecondsOfDay => return (self.stored(value) as i32).to_le_bytes().to_vec(),
+            Physical::Int64 | Physical::Milliseconds | Physical::NanosecondsOfDay => return self.stored(value).to_le_bytes().to_vec(),
             Physical::Int96 => {
                 let (day, time) = (value.div_euclid(DAY) + 2_440_588, value.rem_euclid(DAY) * 1000);
                 return [&time.to_le_bytes()[..], &(day as i32).to_le_bytes()].concat();
@@ -405,6 +412,14 @@ impl Writer<'_> {
                 possible.extend(all(|value| value % 1000 == 0).then_some(Physical::Milliseconds));
                 return *self.random.pick(&possible);
             }
+            Type::Time => {
+                let are_whole = column.values.iter().flatten().all(|value| value % 1000 == 0);
+                let mut possible = vec![Physical::Int64];
+                possible.extend(are_whole.then_some(Physical::MillisecondsOfDay));
+                // DuckDB has another type for these.
+                possible.extend(self.exotic.then_some(Physical::NanosecondsOfDay));
+                return *self.random.pick(&possible);
+            }
             _ => return Physical::Int32,
         };
         let needed = needed_bytes(limits(column.ty).1);
@@ -428,6 +443,21 @@ impl Writer<'_> {
         // The older number for what the values mean, and the newer struct, which is a field of another one.
         let meaning = match column.ty {
             Type::Date => Some((6, 6, Struct::new())),
+            Type::Time => {
+                let (converted, unit) = match physical {
+                    Physical::MillisecondsOfDay => (Some(7), 1),
+                    Physical::NanosecondsOfDay => (None, 3),
+                    _ => (Some(8), 2),
+                };
+                // Without a date, nobody can say what that means, but DuckDB has another type for it as well.
+                let is_utc = self.exotic && self.chance(2);
+                let detail = Struct::new().bool(1, is_utc).structure(2, Struct::new().structure(unit, Struct::new()));
+                if converted.is_none() {
+                    element = element.structure(10, Struct::new().structure(7, detail));
+                    return self.extended(element);
+                }
+                converted.map(|converted| (converted, 7, detail))
+            }
             Type::Timestamp if physical == Physical::Int96 => None,
             Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_) => {
                 let (converted, unit) = match physical {

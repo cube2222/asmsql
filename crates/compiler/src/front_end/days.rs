@@ -22,13 +22,22 @@ pub fn now(scope: &dyn Scope) -> Expr {
 
 /// A date or a timestamp, which can also be a string.
 pub fn day(expr: &ast::Expr, value: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
+    let value = day_or_time(expr, value, scope)?;
+    if value.ty == Type::Time {
+        return unsupported(format!("`{expr}` with TIME, because it's about dates and timestamps"));
+    }
+    Ok(value)
+}
+
+/// The same, or the time of a day.
+fn day_or_time(expr: &ast::Expr, value: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
     let value = match string(value) {
         Some(text) => literal_of(text, Type::Timestamp)?,
         None => expression(value, scope)?,
     };
     match value.ty {
+        ty if is_moment(ty) || ty == Type::Time => Ok(value),
         _ if types::is_null(&value) => Ok(Expr::null(Type::Timestamp)),
-        ty if is_moment(ty) => Ok(value),
         ty => unsupported(format!("`{expr}` with {ty}, because it's about dates and timestamps")),
     }
 }
@@ -48,6 +57,7 @@ pub fn function(expr: &ast::Expr, name: &str, arguments: &[ast::Expr], scope: &m
     match (name, arguments) {
         ("now" | "current_timestamp", []) => Ok(now(scope)),
         ("localtimestamp", []) => Ok(zones::local(now(scope))),
+        ("localtime" | "current_time", []) => types::cast(now(scope), Type::Time),
         ("current_date" | "today", []) => types::cast(now(scope), Type::Date),
         ("date", [value]) => types::cast(expression(value, scope)?, Type::Date),
         ("date_part" | "datepart", [name, value]) if let Some(name) = constant_text(name) => extract(expr, &name, value, scope),
@@ -62,7 +72,11 @@ pub fn function(expr: &ast::Expr, name: &str, arguments: &[ast::Expr], scope: &m
         ("timezone", [zone, value]) if let Some(zone) = constant_text(zone) => zones::at_time_zone(expr, &zone, value, scope),
         ("timezone" | "timezone_hour" | "timezone_minute", [value]) => extract(expr, name, value, scope),
         ("date_diff" | "datediff" | "date_sub" | "datesub", [name_of_part, start, end]) if let Some(part) = constant_text(name_of_part) => {
-            let (start, end) = (day(expr, start, scope)?, day(expr, end, scope)?);
+            let (start, end) = (day_or_time(expr, start, scope)?, day_or_time(expr, end, scope)?);
+            if [start.ty, end.ty].contains(&Type::Time) && (zones::part_of_day(&part).is_none() || start.ty != end.ty && !types::is_null(&start) && !types::is_null(&end)) {
+                return unsupported(format!("`{expr}` with {} and {}", start.ty, end.ty));
+            }
+            let (start, end) = (on_first_day(start), on_first_day(end));
             if name.ends_with("diff") { boundaries_between(&part, start, end) } else { units_between(&part, start, end) }
         }
         ("date_add", [value, interval]) => match (day(expr, value, scope)?, intervals::timed(interval, scope)?) {
@@ -73,11 +87,19 @@ pub fn function(expr: &ast::Expr, name: &str, arguments: &[ast::Expr], scope: &m
         ("last_day", [value]) => Ok(last_of_month(date(zones::local(day(expr, value, scope)?)))),
         ("dayname", [value]) => formats::word_of(Word::Weekday, Shape::default(), zones::local(day(expr, value, scope)?)),
         ("monthname", [value]) => formats::word_of(Word::Month, Shape::default(), zones::local(day(expr, value, scope)?)),
+        ("make_time", [hour, minute, second]) => {
+            let (hour, minute, second) = (expression(hour, scope)?, expression(minute, scope)?, expression(second, scope)?);
+            if !is_whole(&hour) || !is_whole(&minute) || !types::is_number(second.ty) && !second.ty.is_float() {
+                return unsupported(expr);
+            }
+            // Of the first day, where 24:00 is the start of the next one.
+            Ok(types::converted(with_time(Expr::constant(0, Type::Date), [hour, minute], second)?, Type::Time))
+        }
         ("strftime", [first, second]) => {
             // The format can come first as well.
             let is_format = |value: &ast::Expr| constant_text(value).is_some_and(|text| text.contains('%'));
             let (value, format) = if is_format(first) && !is_format(second) { (second, first) } else { (first, second) };
-            let value = day(expr, value, scope)?;
+            let value = day_or_time(expr, value, scope)?;
             match constant_text(format) {
                 Some(format) => formats::formatted(value, &formats::pieces(&format)?),
                 None if super::expression::is_null(format) => Ok(Expr::null(Type::Text)),
@@ -85,7 +107,7 @@ pub fn function(expr: &ast::Expr, name: &str, arguments: &[ast::Expr], scope: &m
             }
         }
         ("to_char", [value, format]) => {
-            let value = day(expr, value, scope)?;
+            let value = day_or_time(expr, value, scope)?;
             match constant_text(format) {
                 Some(format) => formats::to_char(value, &format),
                 None if super::expression::is_null(format) => Ok(Expr::null(Type::Text)),
@@ -161,7 +183,11 @@ pub fn function(expr: &ast::Expr, name: &str, arguments: &[ast::Expr], scope: &m
                 Timed::Value(width) => Interval::of(width).known(),
             };
             let Some(width) = width else { return unsupported(format!("`{expr}`, because the width isn't a constant")) };
-            let value = day(expr, value, scope)?;
+            let value = day_or_time(expr, value, scope)?;
+            if value.ty == Type::Time {
+                let Some(length) = width.length().filter(|length| width.months == 0 && *length > 0 && origin.is_empty()) else { return unsupported(expr) };
+                return Ok(rounded_down(value, length, long(0), Type::Time));
+            }
             // Instead of a start, it can also have a time zone.
             if let [zone] = origin && let Some(zone) = constant_text(zone).and_then(|name| zones::named(&name).ok()) {
                 return zones::in_other_zone(zone, value, scope.around().context.zone, |value| bucket(expr, width, value, None, name == "date_bin"));
@@ -214,10 +240,23 @@ pub fn extract(expr: &ast::Expr, name: &str, value: &ast::Expr, scope: &mut dyn 
     }
 }
 
-/// The same for a date or a timestamp.
+/// The time of a day as if it was on 1970-01-01. Others stay as they are.
+fn on_first_day(value: Expr) -> Expr {
+    if value.ty == Type::Time { types::converted(value, Type::Timestamp) } else { value }
+}
+
+/// The same for a date, a timestamp, or the time of a day.
 pub fn part(name: &str, value: Expr) -> Result<Expr> {
     if types::is_null(&value) {
         return Ok(Expr::null(if part_name(name) == "epoch" { Type::Float64 } else { Type::Int64 }));
+    }
+    if value.ty == Type::Time {
+        // 24:00 has an hour of its own.
+        return match &part_name(name)[..] {
+            "hour" => Ok(with_constant(Arithmetic::Floor, value, HOUR, Type::Int64)),
+            "minute" | "second" | "millisecond" | "microsecond" | "epoch" => part(name, on_first_day(value)),
+            _ => unsupported(format!("the {name} of {}", value.ty)),
+        };
     }
     if !is_moment(value.ty) {
         return unsupported(format!("the {name} of {}", value.ty));
@@ -290,7 +329,10 @@ fn units_since_1970(expr: &ast::Expr, value: Timed, unit: i64) -> Result<Expr> {
 /// enough for all of them, and in nanoseconds, the first day would start before the first timestamp.
 fn start_of(name: &str, value: Expr) -> Result<Expr> {
     if types::is_null(&value) {
-        return Ok(Expr::null(Type::Timestamp));
+        return Ok(Expr::null(if value.ty == Type::Time { value.ty } else { Type::Timestamp }));
+    }
+    if value.ty == Type::Time && let Some(unit) = zones::part_of_day(name) {
+        return Ok(types::from_units(with_constant(Arithmetic::Floor, value, unit, Type::Int64), unit, Type::Time));
     }
     if !is_moment(value.ty) {
         return unsupported(format!("the start of the {name} of {}", value.ty));
@@ -351,6 +393,12 @@ fn day_in_month(date: Expr, month: Expr) -> Expr {
 pub fn moved(value: Expr, Interval { months, days, micros }: Interval) -> Expr {
     if types::is_null(&value) {
         return value;
+    }
+    if value.ty == Type::Time {
+        // Days and months make no difference, unless nobody knows how many there are.
+        let later = types::arithmetic(Arithmetic::Add, value, types::converted(micros, Type::Interval)).expect("they fit together");
+        let is_unknown = [months, days].into_iter().filter(|count| constant(count).is_none()).map(Expr::is_null).reduce(Expr::or);
+        return is_unknown.map_or(later.clone(), |is_unknown| types::either(is_unknown, Expr::null(Type::Time), later));
     }
     if value.ty.zone().is_some() {
         let later = Interval { months, days, micros: Expr::constant(0, Type::Interval) };

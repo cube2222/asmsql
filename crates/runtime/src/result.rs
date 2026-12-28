@@ -206,6 +206,8 @@ pub enum Value<'a> {
     /// The same in UTC. It's printed as the local time in this zone.
     TimestampTz(i64, Zone),
     TimestampTzNs(i64, Zone),
+    /// Microseconds since midnight.
+    Time(i64),
     /// Microseconds.
     Interval(i64),
     /// The number without its point, and how many digits come after it.
@@ -229,6 +231,7 @@ impl Value<'_> {
             Type::TimestampTz(zone) => Value::TimestampTz(number, zone),
             Type::TimestampTzNs(zone) => Value::TimestampTzNs(number, zone),
             Type::Interval => Value::Interval(number),
+            Type::Time => Value::Time(number),
             Type::Decimal { scale, .. } => Value::Decimal(number, scale),
             Type::Float32 => Value::Float32(f32::from_bits(number as u32)),
             Type::Float64 => Value::Float64(f64::from_bits(number as u64)),
@@ -248,6 +251,7 @@ impl fmt::Display for Value<'_> {
             Value::TimestampTz(micros, zone) => (micros, Type::TimestampTz(zone)),
             Value::TimestampTzNs(nanos, zone) => (nanos, Type::TimestampTzNs(zone)),
             Value::Interval(micros) => (micros, Type::Interval),
+            Value::Time(micros) => (micros, Type::Time),
             Value::Decimal(value, scale) => (value, Type::Decimal { digits: 38, scale }),
             Value::Float32(value) => (value.to_bits() as i64, Type::Float32),
             Value::Float64(value) => (value.to_bits() as i64, Type::Float64),
@@ -326,6 +330,9 @@ mod tests {
             (i64::MAX, "106751991 days 04:00:54.775807"),
         ] {
             assert_eq!(Value::Interval(micros).to_string(), text);
+        }
+        for (micros, text) in [(0, "00:00:00"), (37_230_500_000, "10:20:30.5"), (24 * HOUR, "24:00:00"), (24 * HOUR - 1, "23:59:59.999999")] {
+            assert_eq!(Value::Time(micros).to_string(), text);
         }
         for (value, scale, text) in [(1234, 2, "12.34"), (-5, 2, "-0.05"), (0, 3, "0.000"), (i64::MIN, 18, "-9.223372036854775808"), (7, 0, "7")] {
             assert_eq!(Value::Decimal(value, scale).to_string(), text);

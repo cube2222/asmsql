@@ -240,6 +240,36 @@ fn timestamps() {
     }
 }
 
+/// The same for the times of a day.
+#[test]
+fn times() {
+    let random = &mut Random(11);
+    let is_usual = |text: &str| {
+        let text = text.trim_matches('"');
+        let (time, fraction) = text.split_once('.').map_or((text, None), |(time, fraction)| (time, Some(fraction)));
+        let parts: Vec<&str> = time.split(':').collect();
+        let fits = |(part, most): (&&str, u32)| part.len() == 2 && part.parse::<u32>().is_ok_and(|number| number < most) && !part.contains('+');
+        parts.len() == 3 && parts.iter().zip([24, 60, 60]).all(fits) && fraction.is_none_or(|digits| (1..=9).contains(&digits.len()) && digits.bytes().all(|digit| digit.is_ascii_digit()))
+    };
+    for round in 0..200 {
+        let mut fields = vec![];
+        for _ in 0..100 {
+            let (hours, others) = if random.below(10) == 0 { (30, 70) } else { (24, 60) };
+            let digits = random.pick(&[0, 0, 1, 3, 6, 9, 10, 14]);
+            let fraction: String = (0..digits).map(|_| char::from(b'0' + random.below(10) as u8)).collect();
+            let mut text = format!("{:02}:{:02}:{:02}{}{fraction}", random.below(hours), random.below(others), random.below(others), if digits > 0 { "." } else { "" });
+            if random.below(3) == 0 {
+                let at = random.below(text.len());
+                text.replace_range(at..at + 1, random.pick(&["0", "9", "/", ":", ".", "-", "x", ""]));
+            }
+            fields.push(text);
+        }
+        let fields: Vec<_> = fields.into_iter().map(|field| quoted(field, random)).map(|(field, after)| (field, if after == b" " { &b","[..] } else { after })).collect();
+        let unusual = check(Converter::Time, &fields, random, round < 40);
+        assert!(!unusual.iter().any(|text| is_usual(text)), "{unusual:?}");
+    }
+}
+
 /// Whether all digits are where they usually are, with 1 to 9 of them after the point. Year 0 is unusual, as for dates.
 fn is_usual_timestamp(text: &str) -> bool {
     let text = text.trim_matches('"');
@@ -258,7 +288,7 @@ fn anything_else() {
     for round in 0..400 {
         let fields: Vec<_> = (0..100).map(|_| quoted(garbage(random), random)).collect();
         let zone = Zone::named("Europe/Warsaw").unwrap();
-        for converter in [Converter::Integer, Converter::Float, Converter::Boolean, Converter::Date, Converter::Timestamp, Converter::TimestampNs, Converter::TimestampTz(zone), Converter::TimestampTzNs(zone)] {
+        for converter in [Converter::Integer, Converter::Float, Converter::Boolean, Converter::Date, Converter::Time, Converter::Timestamp, Converter::TimestampNs, Converter::TimestampTz(zone), Converter::TimestampTzNs(zone)] {
             // Fields end at the first comma or space here.
             let ends = |byte: &u8| ENDS[*byte as usize] & 1 == 1;
             let fields: Vec<_> = fields.iter().map(|(field, after)| (field[..field.iter().position(ends).unwrap_or(field.len())].to_vec(), *after)).collect();

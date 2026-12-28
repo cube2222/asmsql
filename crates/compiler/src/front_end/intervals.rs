@@ -259,8 +259,8 @@ pub fn calculated(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Timed> {
                 (Timed::Value(left), Timed::Value(right)) => types::arithmetic(op, left, right).map(Timed::Value),
                 (Timed::Interval(interval), Timed::Value(count)) | (Timed::Value(count), Timed::Interval(interval)) if op == Arithmetic::Multiply => interval.times(count, false).map(Timed::Interval),
                 (Timed::Interval(left), Timed::Interval(right)) if op != Arithmetic::Multiply => Ok(Timed::Interval(left.plus(signed(right)))),
-                (Timed::Value(value), Timed::Interval(interval)) if types::is_moment(value.ty) => Ok(Timed::Value(days::moved(value, signed(interval)))),
-                (Timed::Interval(interval), Timed::Value(value)) if types::is_moment(value.ty) && op == Arithmetic::Add => Ok(Timed::Value(days::moved(value, interval))),
+                (Timed::Value(value), Timed::Interval(interval)) if types::is_moment(value.ty) || value.ty == Type::Time => Ok(Timed::Value(days::moved(value, signed(interval)))),
+                (Timed::Interval(interval), Timed::Value(value)) if (types::is_moment(value.ty) || value.ty == Type::Time) && op == Arithmetic::Add => Ok(Timed::Value(days::moved(value, interval))),
                 (Timed::Value(value), Timed::Interval(interval)) if value.ty == Type::Interval => Ok(Timed::Interval(Interval::of(value).plus(signed(interval)))),
                 (Timed::Interval(interval), Timed::Value(value)) if value.ty == Type::Interval => Ok(Timed::Interval(interval.plus(signed(Interval::of(value))))),
                 // Nothing says whether it's a date or an interval.

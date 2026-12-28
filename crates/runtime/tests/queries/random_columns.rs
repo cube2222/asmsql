@@ -114,7 +114,7 @@ fn add_list(outside: usize, goes_on: u64, depth: usize, len: &dyn Fn(&mut Random
 pub fn random_column(number: usize, rows: usize, random: &mut Random) -> TestColumn {
     let digits = 1 + random.below(18) as u8;
     let decimal = Type::Decimal { digits, scale: random.below(digits as usize + 1) as u8 };
-    let ty = *random.pick(&[Type::Boolean, Type::Int32, Type::Int64, Type::Date, Type::Timestamp, Type::Timestamp, Type::TimestampNs, Type::TimestampTz(Zone::utc()), Type::TimestampTzNs(Zone::utc()), decimal, decimal, Type::Text, Type::Text, Type::Json]);
+    let ty = *random.pick(&[Type::Boolean, Type::Int32, Type::Int64, Type::Date, Type::Timestamp, Type::Timestamp, Type::TimestampNs, Type::TimestampTz(Zone::utc()), Type::TimestampTzNs(Zone::utc()), Type::Time, decimal, decimal, Type::Text, Type::Text, Type::Json]);
     let mut texts = if ty.is_text() { random_texts(rows, random) } else { vec![] };
     if ty == Type::Json {
         texts.iter_mut().for_each(|text| *text = format!("\"{}\"", text.replace('"', "\\\"")));
@@ -124,7 +124,7 @@ pub fn random_column(number: usize, rows: usize, random: &mut Random) -> TestCol
     let limits = [min, min + 1, -1, 0, 1, max - 1, max].map(|limit| limit.clamp(min, max));
     let has_limits = random.below(4) == 0;
     // So that timestamps can also be stored in milliseconds.
-    let step_size = if ty.without_zone() == Type::Timestamp && random.below(2) == 0 { 1000 } else { 1 };
+    let step_size = if matches!(ty.without_zone(), Type::Timestamp | Type::Time) && random.below(2) == 0 { 1000 } else { 1 };
     let mut values = vec![];
     while values.len() < rows {
         let bits = 1 + random.below(most_bits);

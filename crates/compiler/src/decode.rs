@@ -22,6 +22,8 @@ pub enum Decoder {
     BigEndian { ty: ColumnType, bytes: usize },
     /// The low halves of 64-bit integers. `extra` isn't used.
     Narrow,
+    /// Integers with 32 bits as ones with 64. `extra` isn't used.
+    Widen,
     /// Turns timestamps with other units into microseconds since 1970. `extra` isn't used.
     Timestamps(TimeUnit),
     /// Moves values to the rows that aren't null, and writes 0 for the others. `extra` is a bitmap
@@ -34,13 +36,15 @@ pub enum Decoder {
     Split { ty: ColumnType },
 }
 
-/// How timestamps are stored, if it's not as a number of microseconds.
+/// How timestamps and times of a day are stored, if it's not as a number of microseconds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TimeUnit {
     Milliseconds,
     /// In 96 bits: first the nanoseconds since midnight, and then the number of the day in the Julian calendar. Only old
     /// files have this. Whatever doesn't fit into microseconds is cut off.
     Julian,
+    /// Only for the time of a day, because timestamps keep them. What doesn't fit into microseconds is cut off.
+    Nanoseconds,
 }
 
 /// The number that 1970-01-01 has there.
@@ -78,6 +82,7 @@ impl Decoder {
             Decoder::Codes { width } => (ColumnType::Text, MAX_CODE_WIDTH + 1 + width),
             Decoder::BigEndian { ty, bytes } => (ty, MAX_CODE_WIDTH + 66 + bytes),
             Decoder::Narrow => (ColumnType::Int32, Self::OTHERS),
+            Decoder::Widen => (ColumnType::Int64, Self::OTHERS),
             Decoder::Expand { ty } => (ty, Self::OTHERS + 1),
             Decoder::Gather { ty } => (ty, Self::OTHERS + 2),
             Decoder::Split { ty } => (ty, Self::OTHERS + 3),
@@ -144,6 +149,16 @@ impl Decoder {
                     f.stp_q(values[0], values[1], out, 0);
                     advance(f, input, 64);
                     advance(f, out, 32);
+                });
+            }
+            Decoder::Widen => {
+                repeat(&mut f, groups, |f| {
+                    let (a, b) = f.ldp_q(input, 0);
+                    let [a, b] = [a.cast(), b.cast()].map(|values| [f.sxtl_2d(values), f.sxtl2_2d(values)]);
+                    f.stp_q(a[0], a[1], out, 0);
+                    f.stp_q(b[0], b[1], out, 32);
+                    advance(f, input, 32);
+                    advance(f, out, 64);
                 });
             }
             Decoder::Timestamps(unit) => {
@@ -401,6 +416,14 @@ fn timestamps(f: &mut Builder, unit: TimeUnit, input: Var<P>, out: Var<P>) {
                 f.sub_2d(result, smaller)
             });
             f.stp_q(a, b, out, offset);
+        }
+        return;
+    }
+    if unit == TimeUnit::Nanoseconds {
+        for i in 0..8 {
+            let nanos = f.ldr_x(input, i * 8);
+            let micros = rounded_down(f, Arithmetic::Floor, nanos, 1000);
+            f.str_x(micros, out, i * 8);
         }
         return;
     }

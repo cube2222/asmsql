@@ -164,6 +164,7 @@ impl Statistics {
         for bound in [&mut self.min, &mut self.max] {
             *bound = bound.and_then(|value| match unit {
                 TimeUnit::Milliseconds => value.checked_mul(1000),
+                TimeUnit::Nanoseconds => Some(value.div_euclid(1000)),
                 TimeUnit::Julian => None,
             });
         }
@@ -279,6 +280,8 @@ enum Meaning {
     /// Microseconds, unless there's another unit. They are either moments in UTC, or local times that don't say where.
     Timestamp { unit: Option<TimeUnit>, is_utc: bool },
     Nanoseconds { is_utc: bool },
+    /// The time of a day, in microseconds unless there's another unit. Whether it's in UTC doesn't matter, because nobody can change that without a date.
+    Time { unit: Option<TimeUnit> },
     Decimal(Decimal),
     /// What's in it are the values of a list.
     List,
@@ -303,6 +306,8 @@ impl Meaning {
             // These should be in UTC. But older programs also wrote local times like that, so nobody can tell, and as in DuckDB, they don't have a zone.
             9 => Meaning::Timestamp { unit: Some(TimeUnit::Milliseconds), is_utc: false },
             10 => Meaning::Timestamp { unit: None, is_utc: false },
+            7 => Meaning::Time { unit: Some(TimeUnit::Milliseconds) },
+            8 => Meaning::Time { unit: None },
             11 | 12 | 15..=18 => Meaning::Itself,
             _ => Meaning::Other,
         }
@@ -326,6 +331,14 @@ impl Meaning {
                 6 => {
                     meaning = Meaning::Date;
                     r.skip(field.kind);
+                }
+                // Both have the same fields.
+                7 => {
+                    meaning = match Meaning::timestamp(r) {
+                        Meaning::Timestamp { unit, .. } => Meaning::Time { unit },
+                        Meaning::Nanoseconds { .. } => Meaning::Time { unit: Some(TimeUnit::Nanoseconds) },
+                        other => other,
+                    }
                 }
                 8 => meaning = Meaning::timestamp(r),
                 10 => meaning = Meaning::integer(r),
@@ -430,7 +443,7 @@ impl SchemaElement {
     fn unit(&self) -> Option<TimeUnit> {
         match (self.physical, self.meaning()) {
             (Some(INT96), _) => Some(TimeUnit::Julian),
-            (_, Ok(Meaning::Timestamp { unit, .. })) => unit,
+            (_, Ok(Meaning::Timestamp { unit, .. } | Meaning::Time { unit })) => unit,
             _ => None,
         }
     }
@@ -448,6 +461,7 @@ impl SchemaElement {
             (BYTE_ARRAY, Meaning::Text | Meaning::Itself) => Ok(Type::Text),
             (BYTE_ARRAY, Meaning::Json) => Ok(Type::Json),
             (INT32, Meaning::Date) => Ok(Type::Date),
+            (INT32, Meaning::Time { unit: Some(TimeUnit::Milliseconds) }) | (INT64, Meaning::Time { unit: None | Some(TimeUnit::Nanoseconds) }) => Ok(Type::Time),
             // Nothing else was ever stored like the latter.
             (INT64, Meaning::Timestamp { is_utc: false, .. }) | (INT96, Meaning::Itself) => Ok(Type::Timestamp),
             (INT64, Meaning::Nanoseconds { is_utc: false }) => Ok(Type::TimestampNs),
@@ -906,6 +920,12 @@ mod tests {
         assert_eq!(ty(INT64, None, none, Some(Meaning::Nanoseconds { is_utc: true })), Ok(Type::TimestampTzNs(Zone::utc())));
         assert_eq!(ty(INT64, Some(10), none, None), Ok(Type::Timestamp));
         assert_eq!(ty(INT96, None, none, None), Ok(Type::Timestamp));
+
+        let time = |unit| Some(Meaning::Time { unit });
+        assert_eq!((ty(INT32, Some(7), none, time(Some(TimeUnit::Milliseconds))), ty(INT64, None, none, time(Some(TimeUnit::Nanoseconds)))), (Ok(Type::Time), Ok(Type::Time)));
+        assert_eq!((ty(INT64, Some(8), none, None), ty(INT64, Some(8), none, time(None))), (Ok(Type::Time), Ok(Type::Time)));
+        // Milliseconds always have 32 bits, and the others 64.
+        assert_eq!((ty(INT64, Some(7), none, None), ty(INT32, Some(8), none, None)), (Err("whose type can't be read yet"), Err("whose type can't be read yet")));
 
         let contradiction = Err("whose type is declared in two ways that contradict each other");
         assert_eq!(ty(INT32, Some(17), none, Some(Meaning::Date)), contradiction);

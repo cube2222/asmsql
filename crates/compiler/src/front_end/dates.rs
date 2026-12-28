@@ -35,6 +35,12 @@ pub fn timestamp_ns(text: &str) -> Option<i64> {
 pub fn moment(text: &str) -> Option<(i64, i64)> {
     let text = text.trim();
     let Some((date, time)) = text.split_once([' ', 'T']) else { return Some((self::date(text)? * DAY / SECOND, 0)) };
+    let (seconds, nanos) = time_of_day(time)?;
+    Some((self::date(date)? * DAY / SECOND + seconds, nanos))
+}
+
+/// Reads `10:20:30.5` as the seconds since midnight, and the nanoseconds after that. The seconds can be left out.
+fn time_of_day(time: &str) -> Option<(i64, i64)> {
     let (time, fraction) = time.split_once('.').map_or((time, None), |(time, fraction)| (time, Some(fraction)));
     let mut parts = time.split(':').map(|part| number(part, 2));
     let (hour, minute, second) = (parts.next()??, parts.next()??, parts.next());
@@ -44,7 +50,17 @@ pub fn moment(text: &str) -> Option<(i64, i64)> {
     let is_number = !fraction.is_empty() && fraction.bytes().all(|byte| byte.is_ascii_digit());
     let nanos = fraction.bytes().chain([b'0'; 9]).take(9).fold(0, |number, digit| number * 10 + digit as i64 - b'0' as i64);
     let time = hour * HOUR + minute * MINUTE + second * SECOND;
-    (exists && second < 60 && is_number).then_some(((self::date(date)? * DAY + time) / SECOND, nanos))
+    (exists && second < 60 && is_number).then_some((time / SECOND, nanos))
+}
+
+/// The same as a [`Type::Time`](crate::Type::Time), without anything smaller than microseconds. 24:00 is the end of the day.
+pub fn time(text: &str) -> Option<i64> {
+    let text = text.trim();
+    if let Some((seconds, nanos)) = time_of_day(text) {
+        return Some(seconds * SECOND + nanos / 1000);
+    }
+    let after_hour = text.strip_prefix("24")?;
+    (time_of_day(&format!("00{after_hour}"))? == (0, 0)).then_some(DAY)
 }
 
 /// A constant interval. Its parts are added in this order.

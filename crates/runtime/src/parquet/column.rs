@@ -177,7 +177,7 @@ impl<'a> ColumnReader<'a> {
         ColumnReader {
             ty,
             physical,
-            // The other one is always converted right away.
+            // This one is always converted right away.
             unit: unit.filter(|unit| *unit != TimeUnit::Julian),
             optional,
             pages,
@@ -429,13 +429,14 @@ pub fn code_width(content: &mut Content) -> usize {
     width
 }
 
-/// Puts the bytes of each value together, for decimals that are stored in some other way than in memory. That's rare, so
+/// Puts the bytes of each value together, for decimals and times that are stored in some other way than in memory. That's rare, so
 /// there's no kernel for it. The bytes can be in the buffer, which has the result afterwards.
 fn join<'a>(bytes: &[u8], physical: Physical, buffer: &mut Buffer<u8>, memory: &ReadMemory) -> Content<'a> {
     let width = match physical {
+        Physical::Int32 => 4,
         Physical::Int64 => 8,
         Physical::FixedBytes(size) => size,
-        Physical::Bit | Physical::Int32 | Physical::Int96 | Physical::Bytes => unreachable!("these are never split and converted"),
+        Physical::Bit | Physical::Int96 | Physical::Bytes => unreachable!("these are never split and converted"),
     };
     let count = bytes.len() / width;
     let size = count * width + PADDING;
@@ -744,6 +745,7 @@ impl Encoded<'_> {
     /// How many bytes each value has at least, if they are plain.
     fn least_size(&self, ty: ColumnType) -> usize {
         match self {
+            Encoded::Converted(Physical::Int32) => 4,
             Encoded::Converted(Physical::Int64) => 8,
             Encoded::Converted(Physical::Int96) => 12,
             Encoded::Converted(Physical::FixedBytes(size)) => *size,
@@ -834,7 +836,7 @@ impl<'a> Values<'a> {
         let size = match self.encoded {
             Encoded::Split { ref mut at, .. } => return *at += count,
             Encoded::Checked { ref mut codes, .. } => return codes.skip(count, values, stored),
-            Encoded::Plain | Encoded::Converted(Physical::Int64 | Physical::Int96 | Physical::FixedBytes(_)) => self.encoded.least_size(self.ty),
+            Encoded::Plain | Encoded::Converted(Physical::Int32 | Physical::Int64 | Physical::Int96 | Physical::FixedBytes(_)) => self.encoded.least_size(self.ty),
             Encoded::Dictionary(_) => return self.pick_codes(count, &[], &mut [], values, stored),
             _ => return self.read(count, values, stored),
         };
@@ -913,7 +915,7 @@ pub fn check_codes(codes: impl ExactSizeIterator<Item = u32>, known: usize) {
 fn convert(physical: Physical, content: &mut Content, ty: ColumnType, count: usize, out: &mut [u8], stored: &mut Vec<u8>) {
     let (kernel, size) = match physical {
         Physical::Bit => unreachable!("these are packed runs"),
-        Physical::Int32 => unreachable!("there's no type that needs more"),
+        Physical::Int32 => (Decoder::Widen, 4),
         Physical::Int64 => (Decoder::Narrow, 8),
         Physical::Int96 => (Decoder::Timestamps(TimeUnit::Julian), 12),
         Physical::FixedBytes(size) => (Decoder::BigEndian { ty, bytes: size.min(MAX_DECIMAL_BYTES) }, size),

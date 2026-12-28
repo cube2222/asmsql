@@ -172,6 +172,9 @@ pub fn formatted(value: Expr, pieces: &[Piece]) -> Result<Expr> {
     if types::is_null(&value) {
         return Ok(Expr::null(Type::Text));
     }
+    if value.ty == Type::Time && !pieces.iter().all(is_about_time) {
+        return unsupported("a format with parts of a date for a TIME");
+    }
     let (moment, value) = (value.clone(), zones::local(value));
     let part = |piece: &Piece| match piece {
         // Without a time zone, it's the one of UTC, which has no name.
@@ -190,13 +193,26 @@ pub fn formatted(value: Expr, pieces: &[Piece]) -> Result<Expr> {
     if value.columns().is_empty() || !text.columns().is_empty() { Ok(text) } else { Ok(Expr::case(value.is_present(), text, Expr::null(Type::Text))) }
 }
 
+/// Whether it doesn't need a date.
+fn is_about_time(piece: &Piece) -> bool {
+    match piece {
+        Piece::Text(_) | Piece::Word(Word::HalfOfDay | Word::HalfOfDayWithPoints, _) => true,
+        Piece::Number(number, _) | Piece::Ending(number, _) => matches!(number, Number::Hour | Number::HalfHour | Number::Minute | Number::Second | Number::SecondOfDay | Number::Fraction(_)),
+        _ => false,
+    }
+}
+
 fn number_of(number: Number, value: Expr) -> Result<Expr> {
     let calculate = |op, value: Expr, constant: i64| types::with_constant(op, value, constant, Type::Int64);
     let part = |name: &str| days::part(name, value.clone());
     // The days before the first Sunday or Monday belong to week 0.
     let week = |weekday: Expr| Ok(calculate(Arithmetic::Floor, types::calculation(Arithmetic::Subtract, calculate(Arithmetic::Add, part("doy")?, 6), weekday, Type::Int64), 7));
     // Within the day, there's nothing negative anymore. A date is always at midnight, and may be too far away for a timestamp.
-    let time = || if value.ty == Type::Date { types::long(0) } else { types::with_constant(Arithmetic::Modulo, types::timestamp(value.clone()), DAY, Type::Int64) };
+    let time = || match value.ty {
+        Type::Date => types::long(0),
+        Type::Time => types::converted(value.clone(), Type::Int64),
+        _ => types::with_constant(Arithmetic::Modulo, types::timestamp(value.clone()), DAY, Type::Int64),
+    };
     let of_time = |unit: i64, count: i64| {
         let units = calculate(Arithmetic::Floor, time(), unit);
         if unit * count == DAY { units } else { calculate(Arithmetic::Modulo, units, count) }

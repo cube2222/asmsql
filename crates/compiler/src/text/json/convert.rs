@@ -7,7 +7,7 @@
 use super::{find::Texts, parse::unescaped};
 use crate::{
     Type, float_order,
-    lines::{Source, dates::{date, timestamp}, ends, numbers, others_before, whole_number},
+    lines::{Source, dates::{date, time, timestamp}, ends, numbers, others_before, whole_number},
     parse_text,
 };
 use backend::{B16, BitRange, Builder, Cond, Mask, P, Val, Var, X};
@@ -20,7 +20,7 @@ use std::ops::Range;
 pub fn converted(value: &[u8], ty: Type) -> Option<i64> {
     let number = match (value[0], ty) {
         (b'"', _) => return parse_text(&unescaped(&value[1..value.len() - 1]), ty),
-        (_, Type::Date | Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_)) => return None,
+        (_, Type::Date | Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_) | Type::Time) => return None,
         (b't' | b'f', _) => return parse_text(if value[0] == b't' { b"1" } else { b"0" }, ty),
         (b'-' | b'0'..=b'9', Type::Boolean) => return Some((float_order(parse_text(value, Type::Float64)?, Type::Float64.stored()) != 0) as i64),
         (b'-' | b'0'..=b'9', Type::Int32 | Type::Int64) => whole_number(value, 0, true)?,
@@ -133,6 +133,7 @@ pub fn convert(texts: &mut Texts, ty: Type) {
         Type::Float32 | Type::Float64 => numbers::float(&mut source, at.fixed(), ty),
         Type::Decimal { digits, scale } => numbers::decimal(&mut source, at.fixed(), digits, scale),
         Type::Boolean => words(&mut source, at),
+        Type::Time => time(&mut source, at.fixed()),
         Type::Date | Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_) => {
             // A date alone is usual for timestamps, and the other way around.
             let has_time = source.f().label();

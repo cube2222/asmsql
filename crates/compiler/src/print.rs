@@ -14,6 +14,7 @@ pub fn write_value(f: &mut dyn Write, number: i64, ty: Type) -> fmt::Result {
         Type::TimestampNs => write_timestamp(f, number, 9),
         Type::TimestampTz(_) | Type::TimestampTzNs(_) => write_moment(f, number, ty),
         Type::Interval => write_interval(f, number),
+        Type::Time => write_time(f, number),
         Type::Decimal { scale, .. } => {
             let (sign, one, width) = (if number < 0 { "-" } else { "" }, 10u128.pow(scale as u32), scale as usize);
             let number = number.unsigned_abs() as u128;
@@ -60,6 +61,7 @@ pub fn longest(ty: Type) -> usize {
         Type::Date => 19,
         Type::Timestamp => 34,
         Type::TimestampNs => 37,
+        Type::Time => 15,
         // With an offset such as `+01:24:00`.
         Type::TimestampTz(_) => 43,
         Type::TimestampTzNs(_) => 46,
@@ -134,6 +136,13 @@ fn write_interval(f: &mut dyn Write, number: i64) -> fmt::Result {
     }
     let (seconds, rest) = (time / 1_000_000, time % 1_000_000);
     write!(f, "{sign}{:02}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60)?;
+    if rest > 0 { write!(f, ".{}", format!("{rest:06}").trim_end_matches('0')) } else { Ok(()) }
+}
+
+/// The time of a day, as `02:03:04.5`.
+fn write_time(f: &mut dyn Write, number: i64) -> fmt::Result {
+    let (seconds, rest) = (number.div_euclid(1_000_000), number.rem_euclid(1_000_000));
+    write!(f, "{:02}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60)?;
     if rest > 0 { write!(f, ".{}", format!("{rest:06}").trim_end_matches('0')) } else { Ok(()) }
 }
 

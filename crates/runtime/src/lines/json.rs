@@ -58,7 +58,7 @@ enum Kind {
     Nothing,
     /// Numbers, or `true` and `false`.
     Plain(Type),
-    /// Strings. If all of them are dates or timestamps, that's what the column has, and otherwise what the strings stand for.
+    /// Strings. If all of them are dates, timestamps or times of a day, that's what the column has, and otherwise what the strings stand for.
     Strings(Type),
     /// Objects, lists, or a mix of several kinds. The column has the text of each value exactly as it is in the file, so
     /// strings keep their quotes.
@@ -76,7 +76,7 @@ impl Kind {
                 let mut memory = Unescaped::default();
                 memory.start(string_end(bytes, place + 1)?.0 - place);
                 match Guess::new(string(bytes, place, &mut memory)?, zone) {
-                    Guess::Is(ty @ (Type::Date | Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_))) => Kind::Strings(ty),
+                    Guess::Is(ty @ (Type::Date | Type::Time | Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_))) => Kind::Strings(ty),
                     _ => Kind::Strings(Type::Text),
                 }
             }

@@ -102,20 +102,70 @@ pub fn timestamp(source: &mut impl Source, at: Val<P>, ty: Type, can_be_utc: boo
     let is_between = f.orr_x(is_space, is_letter);
 
     let (days, is_date) = days(f, start);
-    let time = pairs(f, start, [11, 12, 14, 15]);
-    let time = f.fmov_x_d(time.cast());
+    let start = pairs(f, start, [11, 12, 14, 15]);
+    let Clock { micros: time, both, size, exists: is_time } = clock(source, at, start, rest, 16);
+    let f = source.f();
+    let zero = f.constant::<X>(0);
+    let one_day = f.constant::<X>(DAY as u64);
+    let mut timestamp = f.madd_x(days, one_day, time);
+    let end = f.add_p(at, size);
+    let mut end = f.add_p_imm(end, 19);
+    if can_be_utc {
+        let mark = f.ldrb(end, 0);
+        let is_utc = f.compare_x_imm(mark, Cond::Eq, b'Z' as usize);
+        end = f.add_p(end, is_utc);
+        if let Some(zone) = ty.zone().filter(|zone| zone.only_offset() != Some(0)) {
+            let moment = utc(f, timestamp, zone);
+            timestamp = f.select_x(is_utc, Cond::Ne, zero, timestamp, moment);
+        }
+    }
+
+    let checks = [has_start, has_seconds, is_between, is_date, is_time];
+    let mut exists = checks.into_iter().reduce(|all, check| f.and_x(all, check)).unwrap();
+    if ty.has_nanos() {
+        // Those at the very end of what's possible are left to others as well.
+        const FURTHEST: i64 = i64::MAX / 1000 - 1;
+        let furthest = f.constant::<X>(FURTHEST as u64);
+        let distance = f.add_x(timestamp, furthest);
+        let all = f.constant::<X>(2 * FURTHEST as u64);
+        let is_near = f.compare_x(distance, Cond::BelowEq, all);
+        exists = f.and_x(exists, is_near);
+        let nanos = f.umov_x_high(both);
+        let thousand = f.constant::<X>(1000);
+        timestamp = f.madd_x(timestamp, thousand, nanos);
+    }
+    let ends = source.ends_at(end);
+    let is_usual = source.f().and_x(ends, exists);
+    source.finish(if ty == Type::Date { days } else { timestamp }, is_usual, ty);
+}
+
+/// The time of a day in a text.
+struct Clock {
+    /// Since midnight. The nanoseconds after that are in the second lane of `both`.
+    micros: Val<X>,
+    both: Val<D2>,
+    /// How many bytes the point after the seconds takes, together with its digits.
+    size: Val<X>,
+    /// Whether there is such a time.
+    exists: Val<X>,
+}
+
+/// The rest of a time, given the hour and the minute in two lanes. The colon before the seconds comes `seconds_at` bytes after `at`, and `rest` are the digits from there on.
+fn clock(source: &mut impl Source, at: Val<P>, start: Val<H8>, rest: Val<B16>, seconds_at: usize) -> Clock {
+    let f = source.f();
+    let time = f.fmov_x_d(start.cast());
     let (hour, minute) = (f.ubfx_x(time, bits(0, 16)), f.ubfx_x(time, bits(16, 16)));
     let is_hour = f.compare_x_imm(hour, Cond::Below, 24);
     let is_minute = f.compare_x_imm(minute, Cond::Below, 60);
 
     // How many bytes the point and the digits after it take. Without a point, that's none.
-    let others = source.others(rest, at, 16);
+    let others = source.others(rest, at, seconds_at);
     let f = source.f();
     let others = f.lsr_x(others, 4 * 4);
     let count = f.trailing_zeros_x(others);
     let count = f.lsr_x(count, 2);
     let with_point = f.add_x_imm(count, 1);
-    let point = f.ldrb(at, 19);
+    let point = f.ldrb(at, seconds_at + 3);
     let zero = f.constant::<X>(0);
     let has_point = f.compare_x_imm(point, Cond::Eq, b'.' as usize);
     let size = f.select_x(has_point, Cond::Ne, zero, with_point, zero);
@@ -149,37 +199,32 @@ pub fn timestamp(source: &mut impl Source, at: Val<P>, ty: Type, can_be_utc: boo
     let sixty = f.constant::<X>(60);
     let minutes = f.madd_x(hour, sixty, minute);
     let time = f.madd_x(minutes, one_minute, micros);
-    let one_day = f.constant::<X>(DAY as u64);
-    let mut timestamp = f.madd_x(days, one_day, time);
-    let end = f.add_p(at, size);
-    let mut end = f.add_p_imm(end, 19);
-    if can_be_utc {
-        let mark = f.ldrb(end, 0);
-        let is_utc = f.compare_x_imm(mark, Cond::Eq, b'Z' as usize);
-        end = f.add_p(end, is_utc);
-        if let Some(zone) = ty.zone().filter(|zone| zone.only_offset() != Some(0)) {
-            let moment = utc(f, timestamp, zone);
-            timestamp = f.select_x(is_utc, Cond::Ne, zero, timestamp, moment);
-        }
-    }
+    let exists = [is_hour, is_minute, is_second, has_digits, is_short].into_iter().reduce(|all, check| f.and_x(all, check)).unwrap();
+    Clock { micros: time, both, size, exists }
+}
 
-    let checks = [has_start, has_seconds, is_between, is_date, is_hour, is_minute, is_second, has_digits, is_short];
-    let mut exists = checks.into_iter().reduce(|all, check| f.and_x(all, check)).unwrap();
-    if ty.has_nanos() {
-        // Those at the very end of what's possible are left to others as well.
-        const FURTHEST: i64 = i64::MAX / 1000 - 1;
-        let furthest = f.constant::<X>(FURTHEST as u64);
-        let distance = f.add_x(timestamp, furthest);
-        let all = f.constant::<X>(2 * FURTHEST as u64);
-        let is_near = f.compare_x(distance, Cond::BelowEq, all);
-        exists = f.and_x(exists, is_near);
-        let nanos = f.umov_x_high(both);
-        let thousand = f.constant::<X>(1000);
-        timestamp = f.madd_x(timestamp, thousand, nanos);
-    }
+pub fn times() -> Function {
+    let (mut source, at) = InLines::new();
+    time(&mut source, at);
+    source.into_function()
+}
+
+/// The next value if it's the time of a day, such as `10:20:30.5`, with up to 9 digits after the point.
+pub fn time(source: &mut impl Source, at: Val<P>) {
+    let f = source.f();
+    let (start, rest) = (f.ldur_q(at, 0), f.ldur_q(at, 5));
+    let (start, has_start) = digits(f, start.cast(), b"00:00");
+    let (rest, has_seconds) = digits(f, rest.cast(), b":00");
+    let start = pairs(f, start, [0, 1, 3, 4]);
+    let Clock { micros, size, exists, .. } = clock(source, at, start, rest, 5);
+    let f = source.f();
+    let end = f.add_p(at, size);
+    let end = f.add_p_imm(end, 8);
+    let has_form = f.and_x(has_start, has_seconds);
+    let exists = f.and_x(exists, has_form);
     let ends = source.ends_at(end);
     let is_usual = source.f().and_x(ends, exists);
-    source.finish(if ty == Type::Date { days } else { timestamp }, is_usual, ty);
+    source.finish(micros, is_usual, Type::Time);
 }
 
 /// The moment of a local time, in microseconds.

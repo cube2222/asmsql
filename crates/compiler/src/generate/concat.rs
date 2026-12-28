@@ -199,6 +199,7 @@ impl<'a> TextWriter<'a> {
             Type::Timestamp => self.timestamp(number, 6),
             Type::TimestampNs => self.timestamp(number, 9),
             Type::Interval => self.interval(number),
+            Type::Time => self.time_of_day(number),
             Type::TimestampTz(_) | Type::TimestampTzNs(_) => unreachable!("they are put together from a local time and its offset"),
             Type::Float32 | Type::Float64 => self.float(number, ty),
             Type::Text | Type::Json | Type::List(_) => unreachable!("text has two numbers"),
@@ -443,6 +444,34 @@ impl<'a> TextWriter<'a> {
         let len = f.constant::<X>(9);
         self.write(time, len);
         self.write(after, count);
+    }
+
+    /// The microseconds since midnight. Broken files can have any number, whose digits are wrong then.
+    fn time_of_day(&mut self, number: Var<X>) {
+        const SECOND: u64 = POWERS[6];
+        let f = &mut *self.f;
+        // Whatever it is, there's only room for this many digits.
+        let (all, most) = (f.constant::<X>(POWERS[12] - 1), f.constant::<X>(DAY as u64));
+        let number = f.select_x(number, Cond::BelowEq, most, number.fixed(), all);
+        let mut split = |number: Val<X>, by: u64| {
+            let quotient = divide(f, number, by);
+            let one = f.constant::<X>(by);
+            (quotient, f.msub_x(quotient, one, number))
+        };
+        let (seconds, fraction) = split(number, SECOND);
+        let (hours, rest) = split(seconds, 3600);
+        let (minutes, seconds) = split(rest, 60);
+        let (hundred, one_second) = (f.constant::<X>(100), f.constant::<X>(SECOND));
+        let minutes = f.madd_x(hours, hundred, minutes);
+        let low = f.madd_x(seconds, one_second, fraction);
+        let digits = digits(f, Some(minutes), low);
+        let bytes = in_form(f, digits, b"00:00:00.000000", 0);
+        // Not all of the zeros at the end count.
+        let zeros = zeros_after(f, digits);
+        let (with_all, places, without) = (f.constant::<X>(15), f.constant::<X>(6), f.constant::<X>(8));
+        let count = f.sub_x(with_all, zeros);
+        let count = f.select_x(zeros, Cond::AboveEq, places, without, count);
+        self.write(bytes, count);
     }
 
     /// A number of microseconds, such as `-1 day -02:03:04.5`. What's 0 is left out, unless all of it is.

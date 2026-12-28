@@ -7,8 +7,9 @@
 use super::{Text, TextWork, WorkSize, address, json, length};
 use crate::{
     Error, Type,
+    calendar::DAY,
     front_end::dates,
-    lines::{OfValues, Source, dates::{date, timestamp}, moment, numbers, others_before, whole_number},
+    lines::{OfValues, Source, dates::{date, time, timestamp}, moment, numbers, others_before, whole_number},
 };
 use backend::{B16, Builder, Cond, Function, Label, P, Val, Var, X};
 
@@ -70,6 +71,12 @@ pub fn parse(text: &[u8], ty: Type) -> Option<i64> {
     let text = text.trim_ascii();
     let readable = || str::from_utf8(text).ok();
     let value = match ty {
+        Type::Time => {
+            // It can also come from a timestamp, and whether there's an offset doesn't matter.
+            let of_moment = |text: &str| moment(text, Type::Timestamp).map(|micros| micros.rem_euclid(DAY));
+            let text = readable().filter(|text| text.contains(':'))?;
+            dates::time(text).or_else(|| of_moment(text)).or_else(|| of_moment(&format!("1970-01-01 {text}")))
+        }
         Type::Boolean => return ["false", "true", "f", "t", "0", "1", "no", "yes", "n", "y"].iter().position(|word| text.eq_ignore_ascii_case(word.as_bytes())).map(|word| word as i64 % 2),
         Type::Int32 | Type::Int64 => whole_number(text, 0, false),
         Type::Decimal { scale, .. } => whole_number(text, scale, false),
@@ -134,6 +141,11 @@ pub fn kernel(ty: Type) -> Function {
             texts.into_function()
         }
         Type::Date | Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_) => dates_and_times(ty),
+        Type::Time => {
+            let (mut texts, at) = InTexts::new();
+            time(&mut texts, at);
+            texts.into_function()
+        }
         Type::Boolean => booleans(),
         Type::Json => json::check_kernel(),
         Type::Text | Type::Interval | Type::List(_) => unreachable!("it's text already, or never read"),

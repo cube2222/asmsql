@@ -266,6 +266,7 @@ fn any_expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
             Ok(exact) if matches!(ty.without_zone(), Type::Timestamp) && types::constant(&exact).is_some_and(|number| number % 1000 != 0) => Ok(exact),
             _ => literal_of(&string.value.value, ty),
         },
+        ast::Expr::TypedString(string) if let DataType::Time(..) = string.data_type => literal_of(&string.value.value, sql_type(&string.data_type, scope)?),
         _ if intervals::can_be_interval(expr) => intervals::calculated(expr, scope)?.value(expr),
         ast::Expr::UnaryOp { op, expr: inner } => match op {
             UnaryOperator::Plus => expression(inner, scope),
@@ -972,6 +973,8 @@ fn sql_type(ty: &DataType, scope: &dyn Scope) -> Result<Type> {
         DataType::Text | DataType::String(_) => Ok(Type::Text),
         DataType::JSON => Ok(Type::Json),
         DataType::Interval { fields: None, precision: None } => Ok(Type::Interval),
+        DataType::Time(None | Some(6), TimezoneInfo::None | TimezoneInfo::WithoutTimeZone) => Ok(Type::Time),
+        DataType::Time(_, TimezoneInfo::Tz | TimezoneInfo::WithTimeZone) => unsupported(format!("{ty}, because without a date, an offset doesn't say what the local time is elsewhere. There's `TIME` without one")),
         DataType::Float(ExactNumberInfo::None) | DataType::Real | DataType::Float4 => Ok(Type::Float32),
         DataType::Double(ExactNumberInfo::None) | DataType::DoublePrecision | DataType::Float8 => Ok(Type::Float64),
         _ if let Some(day) = day_type(ty, scope) => Ok(day),
@@ -1022,8 +1025,8 @@ pub struct Aggregates {
 /// How to get from the columns of the parts to the value.
 enum ResultOf {
     Itself,
-    /// It's the number of microseconds in an interval, as a float.
-    Interval,
+    /// It's a float, but stands for a value of this type.
+    AverageOf(Type),
     Quantiles(Quantiles),
     Correlation,
     /// It's `-1 - value`, which has the opposite bits.
@@ -1047,7 +1050,7 @@ impl Aggregates {
         let value = columns.next().expect("there is one");
         match self.result {
             ResultOf::Itself | ResultOf::Quantiles(_) => value,
-            ResultOf::Interval => types::converted_float(value, Type::Interval),
+            ResultOf::AverageOf(ty) => types::converted_float(value, ty),
             ResultOf::Correlation => pairs::limited(value),
             ResultOf::OppositeBits => opposite_bits(value),
             ResultOf::SortKey(of) => lists::of_sort_key(value, of),
@@ -1118,7 +1121,7 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Sc
         } else if is_possible { Ok(aggregate(value)) } else { unsupported(format!("`{expr}`, because it's of {}", value.ty)) }
     };
     // The average is a float at first.
-    let mut is_interval = false;
+    let mut average_of = None;
     let aggregate = match &name[..] {
         "count" => Aggregate::Count(value?),
         "approx_count_distinct" | "approx_distinct" => return Ok(Aggregates::new(vec![Aggregate::ApproximateCount { of: value?, is_sketch: false }])),
@@ -1138,8 +1141,8 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Sc
         "sum" => of_numbers(&Aggregate::Sum, value?, &[Type::Boolean, Type::Interval])?,
         "avg" => {
             let value = value?;
-            is_interval = value.ty == Type::Interval;
-            of_numbers(&Aggregate::Average, value, &[Type::Interval])?
+            average_of = Some(value.ty).filter(|ty| matches!(ty, Type::Time | Type::Interval));
+            of_numbers(&Aggregate::Average, value, &[Type::Time, Type::Interval])?
         }
         name if let Some(kind) = spread(name) => of_numbers(&|of| Aggregate::Spread { of, kind }, value?, &[])?,
         // Which values come more than once doesn't matter for these.
@@ -1154,7 +1157,10 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Sc
         _ => return unsupported(expr),
     };
     let aggregates = Aggregates::new(vec![if is_distinct { Aggregate::Distinct(Box::new(aggregate)) } else { aggregate }]);
-    Ok(if is_interval { Aggregates { result: ResultOf::Interval, ..aggregates } } else { aggregates })
+    Ok(match average_of {
+        Some(ty) => Aggregates { result: ResultOf::AverageOf(ty), ..aggregates },
+        None => aggregates,
+    })
 }
 
 /// `-1 - value`, which always fits.

@@ -4,7 +4,7 @@
 use super::{json, lists, unsupported, zones};
 use crate::{
     Arithmetic, Bounds, Column, Comparison, Error, Exact, Expr, ExprKind, FloatFunction, JsonFunction, Pad, Result, RowFunction, Stretches, Substring, TextFunction, TextList, Trim, Type, ZoneFunction, ZoneKind,
-    converted as closest, float_order, floats::MOST_DIGITS,
+    calendar::DAY, converted as closest, float_order, floats::MOST_DIGITS,
     from_float_order, json_values::Form, parse_text, plan::power_of_ten, text::{LONGEST_REPEATED, MOST_PADDED, cannot_convert, no_result},
 };
 use std::{cmp::Ordering, sync::Arc};
@@ -17,7 +17,7 @@ fn digits(ty: Type) -> Option<(u8, u8)> {
         Type::Int32 => Some((10, 0)),
         Type::Int64 => Some((19, 0)),
         Type::Decimal { digits, scale } => Some((digits, scale)),
-        Type::Boolean | Type::Date | Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_) | Type::Interval | Type::Float32 | Type::Float64 | Type::Text | Type::Json | Type::List(_) => None,
+        Type::Boolean | Type::Date | Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_) | Type::Time | Type::Interval | Type::Float32 | Type::Float64 | Type::Text | Type::Json | Type::List(_) => None,
     }
 }
 
@@ -167,6 +167,9 @@ pub fn quotient(left: Expr, right: Expr) -> Result<Expr> {
 
 /// `//` isn't for floats and decimals, but `%` is.
 pub fn arithmetic(op: Arithmetic, left: Expr, right: Expr) -> Result<Expr> {
+    if [left.ty, right.ty].contains(&Type::Time) {
+        return with_time_of_day(op, left, right);
+    }
     if left.ty.zone().or(right.ty.zone()).is_some() {
         return zones::arithmetic(op, left, right);
     }
@@ -212,6 +215,25 @@ fn with_interval(op: Arithmetic, left: Expr, right: Expr) -> Result<Expr> {
             let [left, right] = [left, right].map(|side| converted_float(side, Type::Float64));
             Ok(converted_float(float_calculation(op, left, right), Type::Interval))
         }
+        (l, _, r) => unsupported(format!("calculating with {l} and {r}")),
+    }
+}
+
+/// The same if one side is the time of a day. With an interval, it goes on after midnight. Next to a date or a timestamp, it's an interval itself.
+fn with_time_of_day(op: Arithmetic, left: Expr, right: Expr) -> Result<Expr> {
+    match (left.ty, op, right.ty) {
+        (Type::Time, Arithmetic::Subtract, Type::Time) => Ok(calculation(op, left, right, Type::Interval)),
+        (Type::Time, Arithmetic::Add | Arithmetic::Subtract, Type::Interval) => {
+            // Without the days, it can't be too large.
+            let rest = with_constant(Arithmetic::Modulo, right, DAY, Type::Int64);
+            Ok(with_constant(Arithmetic::Modulo, calculation(op, left, rest, Type::Int64), DAY, Type::Time))
+        }
+        (Type::Interval, Arithmetic::Add, Type::Time) => with_time_of_day(op, right, left),
+        (ty, Arithmetic::Add | Arithmetic::Subtract, Type::Time) if is_moment(ty) => {
+            let left = if ty == Type::Date { timestamp(left) } else { left };
+            arithmetic(op, left, converted(right, Type::Interval))
+        }
+        (Type::Time, Arithmetic::Add, ty) if is_moment(ty) => with_time_of_day(op, right, left),
         (l, _, r) => unsupported(format!("calculating with {l} and {r}")),
     }
 }
@@ -326,6 +348,10 @@ pub fn cast(value: Expr, ty: Type) -> Result<Expr> {
         // The largest power of 10 that fits in 64 bits.
         (Decimal { scale: from, .. }, Int32 | Int64 | Decimal { .. }) if from - scale(ty) <= 18 => Ok(converted(without_digits(value, from - scale(ty)), ty)),
         (from, to) if is_moment(from) && is_moment(to) => Ok(moment_or_date(value, to)),
+        // The local one.
+        (from, Time) if is_moment(from) && from != Date => Ok(with_constant(Arithmetic::Modulo, moment_or_date(value, Timestamp), DAY, Time)),
+        (Interval, Time) => Ok(with_constant(Arithmetic::Modulo, value, DAY, Time)),
+        (Time, Interval) => Ok(converted(value, ty)),
         (List(_), List(to)) => lists::cast(value, *to, false),
         (List(_), Text) => lists::as_text(value),
         (Json, List(to)) => lists::of_json(value, *to, false),
@@ -421,7 +447,7 @@ pub fn concat(parts: Vec<Expr>) -> Result<Expr> {
 
 /// Whether there can be something between two values of this type.
 pub fn has_middle(ty: Type) -> bool {
-    is_number(ty) || ty.is_float() || is_moment(ty) || ty == Type::Interval
+    is_number(ty) || ty.is_float() || is_time(ty)
 }
 
 /// The median, given the two values in the middle, of which the first one isn't larger. They are the same if there's only one.
@@ -440,7 +466,7 @@ pub fn median(lower: Expr, upper: Expr) -> Expr {
             let sum = if ty == Type::Int32 { sum } else { sum.cast(Type::Decimal { digits: 19, scale: scale(ty) }) };
             Expr::float_arithmetic(Arithmetic::Divide, sum.convert(Type::Float64), Expr::constant(2f64.to_bits() as i64, Type::Float64))
         }
-        Type::Date | Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_) | Type::Interval => {
+        Type::Date | Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_) | Type::Time | Type::Interval => {
             // Always rounded down. The sum of two timestamps may not fit, but that of their halves does.
             let to = if ty == Type::Date { Type::Timestamp } else { ty };
             let moments = both().map(|day| if ty == Type::Date { moment(day, to) } else { day }).map(whole);
@@ -510,9 +536,9 @@ pub fn is_moment(ty: Type) -> bool {
     is_day(ty.without_zone())
 }
 
-/// The same, or an interval. Strings next to these are of their type.
+/// The same, or the time of a day or an interval. Strings next to these are of their type.
 pub fn is_time(ty: Type) -> bool {
-    is_moment(ty) || ty == Type::Interval
+    is_moment(ty) || matches!(ty, Type::Time | Type::Interval)
 }
 
 /// How many units of the second type are in one of the first.
@@ -664,7 +690,7 @@ pub fn compare(op: Comparison, left: Expr, right: Expr) -> Result<Expr> {
             let [left, right] = [left, right].map(timestamp);
             Ok(Expr::compare(op, left, right))
         }
-        (_, Some(number)) if left.ty == Type::Interval && right.ty == Type::Interval => Ok(compared(op, left, number as i128)),
+        (_, Some(number)) if left.ty == right.ty && matches!(left.ty, Type::Time | Type::Interval) => Ok(compared(op, left, number as i128)),
         (_, Some(number)) if is_number(left.ty) && is_number(right.ty) => against(op, left, number as i128, scale(right.ty)),
         (Some(number), _) if is_number(right.ty) && is_number(left.ty) => against(op.swapped(), right, number as i128, scale(left.ty)),
         _ if is_number(left.ty) && is_number(right.ty) => {

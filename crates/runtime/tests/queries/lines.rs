@@ -114,6 +114,7 @@ fn some_columns(rows: usize, seed: u64) -> Vec<TestColumn> {
     columns.push(column("nanoseconds", Type::TimestampNs, &mut || (first as i128 + (random.next() as i128 % (last as i128 - first as i128))) as i64));
     columns.push(column("moments", Type::TimestampTz(Zone::utc()), &mut || 1_700_000_000_000_000 + (random.next() >> 20) as i64));
     columns.push(column("exact_moments", Type::TimestampTzNs(Zone::utc()), &mut || 1_700_000_000_000_000_001 + random.below(1000) as i64 * 1_000_000));
+    columns.push(column("times_of_day", Type::Time, &mut || random.below(compiler::DAY as usize) as i64));
     // As many digits as it takes, so usually 16 or 17.
     columns.push(column("long_floats", Type::Float64, &mut || ((random.next() >> 11) as f64 / (1u64 << 53) as f64 * 1000.0).to_bits() as i64));
     columns.push(column("prices", Type::Float64, &mut || (random.below(1_000_000) as f64 / 100.0).to_bits() as i64));
@@ -431,6 +432,7 @@ fn values_that_come_later() {
         (json, "1.5", "12", Some("12.0")), (csv, "1.5", "nan", Some("nan")), (json, "1.5", "1.5E2", Some("150.0")), (csv, "1.5", "\"-2.25\"", Some("-2.25")),
         (json, "\"2020-01-31\"", "\"2020-2-1\"", Some("2020-02-01")), (csv, "2020-01-31", "\"2020-02-01\"", Some("2020-02-01")), (csv, "true", "FALSE", Some("false")),
         (json, "\"2020-01-31 10:20:30\"", "\"2020-02-01\"", Some("2020-02-01 00:00:00")), (json, "\"2020-01-31T10:20:30Z\"", "\"2020-01-31 10:20:30\\u002e25\"", Some("2020-01-31 10:20:30.25+00")),
+        (json, "\"10:20:30\"", "\"9:05\"", Some("09:05:00")), (csv, "10:20:30", "23:59:59.1234567", Some("23:59:59.123456")), (csv, "10:20:30", "24:00:00", Some("24:00:00")), (csv, "10:20:30", "\"00:00:00.5\"", Some("00:00:00.5")),
         // Text that looks like something else.
         (csv, "x", "5", Some("5")), (json, "\"x\"", "\"5\"", Some("5")),
         // A mix keeps the values as they are, and so do objects and lists. Everything fits there.
@@ -443,6 +445,7 @@ fn values_that_come_later() {
         (json, "\"x\"", "5"), (json, "\"x\"", "{}"), (json, "\"2020-01-31\"", "\"2020-02-30\""), (json, "\"2020-01-31\"", "20200131"), (json, "\"2020-01-31\"", "\"\""),
         (json, "\"2020-01-31 10:20:30\"", "\"2020-01-31 25:20:30\""), (json, "\"2020-01-31 10:20:30\"", "\"x\""), (json, "\"2020-01-31 10:20:30\"", "5"),
         (json, "\"2020-01-31 10:20:30\"", "\"2020-01-31T10:20:30Z\""), (json, "\"2020-01-31 10:20:30\"", "\"2020-01-31 10:20:30+02:00\""), (csv, "2020-01-31 10:20:30", "2020-01-31 10:20:30.5Z"), (csv, "2020-01-31 10:20:30", "2020-01-31 10:20:30-05"),
+        (json, "\"10:20:30\"", "\"2020-01-31 10:20:30\""), (json, "\"10:20:30\"", "5"), (csv, "10:20:30", "24:00:01"), (csv, "10:20:30", "10:20:30Z"), (csv, "10:20:30", "10:20:60"), (csv, "10:20:30", "75:10"), (csv, "2020-01-31", "10:20:30"),
         (csv, "5", "x"), (csv, "5", "99999999999999999999"), (csv, "1.5", "1.5.5"), (csv, "true", "1"), (csv, "2020-01-31", "2020-02-30"), (csv, "2020-01-31", "1"),
     ] {
         let message = error_of(run(format, first, later));

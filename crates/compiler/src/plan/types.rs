@@ -66,6 +66,8 @@ pub enum Type {
     TimestampTz(Zone),
     /// The same in nanoseconds.
     TimestampTzNs(Zone),
+    /// The time of a day, as the number of microseconds since midnight. As in PostgreSQL and DuckDB, 24:00 is one as well, and comes after all others.
+    Time,
     /// The number of microseconds between two moments. One with months has no such number, because they have different lengths. So it's only known while planning.
     Interval,
     /// The number without its point, which has `scale` digits after it. Columns have at most 18 digits
@@ -86,7 +88,7 @@ impl Type {
         match self {
             Type::Boolean | Type::Int32 | Type::Date | Type::Float32 => ColumnType::Int32,
             Type::Decimal { digits, .. } if digits <= 9 => ColumnType::Int32,
-            Type::Int64 | Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_) | Type::Interval | Type::Decimal { .. } | Type::Float64 => ColumnType::Int64,
+            Type::Int64 | Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_) | Type::Time | Type::Interval | Type::Decimal { .. } | Type::Float64 => ColumnType::Int64,
             Type::Text | Type::Json | Type::List(_) => ColumnType::Text,
         }
     }
@@ -173,6 +175,7 @@ impl Type {
             // The same goes for these. The smallest one is at midnight, so cutting off the time of day is always possible.
             Type::Timestamp | Type::TimestampTz(_) => Bounds::new(-(i64::MAX / calendar::DAY) * calendar::DAY, i64::MAX - 1),
             Type::TimestampNs | Type::TimestampTzNs(_) => symmetric(i64::MAX - 1),
+            Type::Time => Bounds::new(0, calendar::DAY),
             Type::Interval => symmetric(i64::MAX),
             Type::Decimal { digits: digits @ ..=18, .. } => symmetric(10i64.pow(digits as u32) - 1),
             _ => Bounds::new(self.stored().min(), self.stored().max()),
@@ -190,6 +193,7 @@ impl fmt::Display for Type {
             Type::Date => write!(f, "DATE"),
             Type::Timestamp => write!(f, "TIMESTAMP"),
             Type::TimestampNs => write!(f, "TIMESTAMP_NS"),
+            Type::Time => write!(f, "TIME"),
             Type::TimestampTz(_) => write!(f, "TIMESTAMPTZ"),
             Type::TimestampTzNs(_) => write!(f, "TIMESTAMPTZ_NS"),
             Type::Interval => write!(f, "INTERVAL"),

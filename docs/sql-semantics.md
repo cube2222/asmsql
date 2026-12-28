@@ -194,6 +194,7 @@ We follow RE2, as DuckDB does, with two exceptions: letters are about Unicode, a
 | The year for `16:06` with `%H:%M` or `HH24:MI` | 1 BC | 1900 | Error | 1900, or 1 BC |
 | `69` as `%y` or `YY` | 2069 | 1969 | 2069 | 1969 as `%y`, 2069 as `YY` |
 | `Z` for `%z` | - | Error | Error | Works |
+| `to_char(DATE ..., 'OF')` | **In the zone of the session** | - | - | `+00` |
 
 - **A format with a `%` is one as in C, and all others are as in PostgreSQL.** So `to_char`, `to_date` and `to_timestamp` take both.
 - **A text has to fit as a whole.** PostgreSQL ignores what's missing at the end, and what comes after it, which hides mistakes. `try_strptime` returns null for texts that don't fit.
@@ -263,6 +264,34 @@ A `TIMESTAMPTZ` is a moment, and shown as the local time in the zone of the sess
 
 - **An interval is a single number of microseconds,** so a day is always 24 hours. PostgreSQL and DuckDB store months, days and microseconds. That only makes a difference if there are more than 24 hours next to no days, or if one part is negative and another one isn't.
 - **Months have no fixed length,** so an interval with months can't be a value. But it can be added to dates, also `n * INTERVAL '1 month'`, compared, and taken apart: `extract(year FROM age(a, b))`.
+
+## Times of a day
+
+| | PostgreSQL | DuckDB | DataFusion | Ours |
+|---|---|---|---|---|
+| `TIME '24:00:00'` | Works, after all others | The same | **Error** | Works, after all others |
+| `TIME '23:00' + INTERVAL '2 hours'` | `01:00:00` | `01:00:00` | `01:00:00` | `01:00:00` |
+| `TIME '24:00' + INTERVAL '0 hours'` | `00:00:00` | `00:00:00` | Error | `00:00:00` |
+| `TIME '08:30' - TIME '10:00'` | `-01:30:00` | **Error** | `-1 hours -30 mins` | `-01:30:00` |
+| `DATE '2024-03-05' + TIME '10:00'` | A timestamp | The same | The same | The same |
+| `TIMESTAMP ... + TIME '10:00'` | Works | Error | Error | Works |
+| `'2024-03-05 10:20'::TIME` | `10:20:00` | `10:20:00` | Error | `10:20:00` |
+| `'10:20+02'::TIME` | `10:20:00` | Error | Error | `10:20:00` |
+| `'10:20 pm'::TIME` | `22:20:00` | Error | `22:20:00` | Error |
+| More than 6 digits after the point | Rounded | Cut off | Kept | Cut off |
+| A `TIMESTAMPTZ` as `TIME` | In the zone of the session | Error | In the zone of the session | In the zone of the session |
+| `date_trunc('hour', TIME ...)` | An interval | Error | A time | A time |
+| `strftime`, `to_char` | Works | Error | - | Works |
+| `avg` | An interval | A time | Error | A time |
+| `current_time` | With a time zone | With a time zone | Without | Without |
+| `TIMETZ` | Works | Works | Error | Error |
+| `10:20:30` in a CSV or JSON file | - | `TIME` | Text | `TIME` |
+| `10:20` in one of them | - | `TIME` | Text | Text |
+
+- **`TIME` is the number of microseconds since midnight.** With an interval, it goes around midnight, and days and months make no difference. Next to a date or a timestamp, it's an interval itself.
+- **24:00 is the end of a day,** as in PostgreSQL and DuckDB, which is useful for opening hours and similar things. Its hour is 24, and a date plus 24:00 is the next day.
+- **`10:20` in files stays text,** because it could also be minutes and seconds, or the result of a game. `x::TIME` reads it.
+- **In Parquet files, nanoseconds are cut off,** and it doesn't matter whether a column says that it's in UTC. Without a date, nobody can turn that into local time.
 
 ## Errors
 

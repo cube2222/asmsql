@@ -10,6 +10,7 @@ What Kuba agrees to moves to [clarifications.md](../clarifications.md), and this
 - **`concat(s || (n + 1), '!')` fails if `n + 1` is too large, also where `s` is null.** Before, it didn't fail there. DuckDB fails, too.
 - **A recursion such as `SELECT n + 1 FROM r` without a condition counts as endless,** although it would fail after billions of rounds, once `n` gets too large. There's no result either way. If something can fail, it first gets about 131,000 rows for that, so `n * 2` still says "out of range".
 - **Expressions can only be 1,000 levels deep,** as in DuckDB. PostgreSQL still runs `x + x + ...` with 3,000. Conditions with `AND` and `OR` don't count, so there can be thousands of them.
+- **A condition of an outer join that can't be calculated is only an error for rows that have a match.** So `a LEFT JOIN b ON a.k = b.k AND a.s::BIGINT > 5` works if the rows with a bad text have no match. PostgreSQL, DuckDB and DataFusion do the same.
 
 ## Waiting for Kuba
 

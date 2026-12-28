@@ -16,14 +16,12 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 The machine has 8 cores and 32 GB since 2026-12-28.
 
-**Running now:** the two pieces of step 2, the small fixes 4, 5, 6 and 8 of step 3, and getting the random tests ready for step 4.
+**Running now:** step 2, the small fixes 4, 5, 6 and 8 of step 3, getting the random tests ready for step 4, and the first two steps of [calculated patterns](workdocs/calculated-patterns.md) (step 9).
 
 **Next, in this order:**
 
 1. **The whole suite** is done: all 650 tests passed at `20a70d99`, on 2026-12-28. Since then, only documents and comments have changed.
-2. **Finish two pieces,** each with its workdoc:
-   - [Subqueries over long lists](workdocs/subqueries-over-long-lists.md) take far too much memory. Not started.
-   - [`LEFT JOIN`s with a condition about one side](workdocs/left-join-about-one-side.md) are slow. The code is written.
+2. **[Subqueries over long lists](workdocs/subqueries-over-long-lists.md)** take far too much memory. Being built. The other two pieces of this step are done: `LEFT JOIN`s with a condition about one side, and `CASE` with many `WHEN`s.
 3. **[Small fixes](workdocs/small-fixes.md):** four are done, and four are being built. After that, somebody has to go through the others in there, which are less clear. The most useful one is probably `x IN (...)` with more than 5,000 numbers.
 4. **A long run of all random tests** with new seeds, about 45 minutes. First, the tests need three fixes: `random_different_values` takes up to 3 GB for a table with 1,000 rows, `expressions::` fails with some seeds although the engine is right, and `sets::` takes more than 7 GB as a group.
 5. **Rename `Text` to `Bytes`,** the 16 bytes for a string, a list or JSON. That touches nearly everything, so nothing else should run meanwhile. The tests for three older fixes are a part of step 4 now: `498fd9c4` (constants in registers), `426fc2cc` (casting text to decimals) and `903423c6` (conditions with text functions over several tables).
@@ -63,7 +61,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
 - On the M4: run `scripts/duckdb.sh` once, then the full benchmark, and measure the [limits for joins and groups](research/20261228-joins-and-subqueries.md#limits-to-measure-on-the-m4) that come from Graviton5 or are guesses. Also the best size of the parts when sorting.
 - PostgreSQL as a source, and possibly an architecture for plugins. Whether we want one is open, and depends on how large the binary gets. (Kuba)
 
-**Parked commits,** which nobody may abandon: `open-left-join` (a bookmark, for step 2), `6e4ed402` (reading stored results in batches, for step 8), `54e91c44` (moving conditions into queries that are used several times), and `58fa53db` ([larger tables for groups](research/20261228-grouping-and-sorting.md#larger-tables-if-all-groups-fit), which made our benchmark slower).
+**Parked commits,** which nobody may abandon: `6e4ed402` (reading stored results in batches, for step 8), `54e91c44` (moving conditions into queries that are used several times), and `58fa53db` ([larger tables for groups](research/20261228-grouping-and-sorting.md#larger-tables-if-all-groups-fit), which made our benchmark slower).
 
 ## Layout
 

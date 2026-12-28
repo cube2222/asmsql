@@ -267,7 +267,8 @@ fn only_there(join: &Join, parts: &[JoinTree], conditions: &[Expr], used: &BTree
     let mut others: Vec<(BTreeSet<usize>, &Expr)> = vec![];
     for condition in conditions {
         let sides = match &equal_sides(condition)[..] {
-            [[a, b]] if !condition.is_fallible() => [a, b].map(|side| Some((*parts_of(side).first()?, side.clone())).filter(|_| parts_of(side).len() == 1)),
+            // `x = x` only says that it isn't null, and with nothing else to compare it with, that would get lost.
+            [[a, b]] if a != b && !condition.is_fallible() => [a, b].map(|side| Some((*parts_of(side).first()?, side.clone())).filter(|_| parts_of(side).len() == 1)),
             _ => [None, None],
         };
         let [Some(a), Some(b)] = sides else {

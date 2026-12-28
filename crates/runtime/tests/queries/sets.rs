@@ -62,6 +62,9 @@ fn within_others() {
         "SELECT k, count(*), sum(x) FROM (SELECT k, x FROM a WHERE x > 5 UNION ALL SELECT m, y * 2 FROM b) AS t GROUP BY k",
         "SELECT count(*) FROM (SELECT k FROM a UNION SELECT k FROM b) AS t",
         "SELECT count(*) FROM (SELECT k, s FROM a UNION ALL SELECT k, s FROM b) AS t",
+        // Here, a table only has to have a match, and the condition still says that something isn't null.
+        "SELECT b.s FROM a JOIN b ON a.k = b.k WHERE b.s = b.s UNION SELECT 'x' FROM c",
+        "SELECT DISTINCT b.x, b.s FROM a JOIN b ON a.x < b.x WHERE b.s = b.s AND length(b.s) = length(b.s)",
         "SELECT s FROM (SELECT k, s, id FROM a UNION ALL SELECT k, s, id FROM b) AS t (key, s, n) WHERE key > 3 AND n < 50",
         "SELECT c.id, t.x FROM c JOIN (SELECT k, x FROM a UNION ALL SELECT m, x FROM b) AS t ON t.k = c.k WHERE t.x > 3",
         "SELECT c.id, t.x FROM c LEFT JOIN (SELECT k, x FROM a EXCEPT SELECT m, x FROM b) AS t ON t.k = c.k",

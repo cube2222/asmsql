@@ -1,0 +1,156 @@
+# What makes reading files fast
+
+What we measured while building the reader, and what we tried and dropped. How it works now is on the page about [reading files](../architecture/reading-files.md). What's in the files is in the note on [file formats](20261228-file-formats.md), and S3 has [its own](20261228-s3.md).
+
+Two machines come up: Kuba's MacBook Air with an M4 (10 cores), and a Graviton5 with 4 cores on AWS (`m9g.xlarge`). The scripts weren't kept, unless there's a link.
+
+## Local files: mapped or read
+
+This is about files that are in the page cache already.
+
+**On its own, reading is faster.** Going through 344 MB in pieces of 1 MB, on the M4 (2026-12-23):
+
+| | 1 thread | 4 threads | 10 threads |
+|---|---|---|---|
+| Mapped (`mmap`) | 5.4 GB/s | 18.7 GB/s | 28.5 GB/s |
+| Read into buffers that are used again | 19.8 GB/s | 44.6 GB/s | 49.4 GB/s |
+
+**Within a query, mapping is faster.** Median in ms:
+
+| | Mapped | Read into buffers |
+|---|---|---|
+| M4, a filter over plain integers | 14.7 | 17.1 |
+| M4, delta-packed | 7.7 | 9.7 |
+| Graviton5, plain integers | 18.1 | 19.9 |
+| Graviton5, delta-packed | 7.1 | 8.5 |
+| Graviton5, `count(*)` of 1 GB of JSON | 18.3 | 33.5 |
+| Graviton5, `count(*)` of 0.8 GB of CSV | 24.4 | 35.7 |
+
+Our guess is that copying takes memory bandwidth that the query needs as well, while a page fault mostly costs CPU time.
+
+- **So cached files are mapped, and all others are read by an IO thread.** `mincore` says which is the case. It takes about 0.6 µs per page, so we only ask for one in every 256 KB. A wrong answer only means a slow page fault.
+- **On Linux, `mincore` always says yes for files that the user can't write to.** They're always mapped, so threads may have to wait for the disk.
+- **Reading far ahead makes local queries up to 10% slower,** so they start with two row groups per thread, or 32 MB. For [files on S3](20261228-s3.md#what-made-it-faster), it's the other way around.
+
+### How a file got into the page cache
+
+**On Linux, it can make a query 2.5 times slower,** also in other engines, but less. `count(*)` on 1 GB of JSON, on the Graviton5 (2026-12-24), after the file was dropped from the page cache and then read by:
+
+| | Repeated queries afterwards |
+|---|---|
+| `cat` | 16 ms |
+| Written as a new file by `cp` | 20 ms |
+| DuckDB | 23 ms |
+| Our engine | 27 to 30 ms |
+| Whatever happened on that day before | 41 ms |
+
+- **Our guess:** Linux keeps a file in larger parts if it's read from start to end, and these are faster to map. We read pieces of 1 MB with several threads.
+- **What didn't help:** opening the file again for each piece, so that Linux sees each one as a separate reader.
+- **For measuring,** read files from start to end before. [Our benchmark](../../crates/cli/benches/engines.rs) does that.
+
+## Snappy
+
+### Why it's slow
+
+Snappy data is a list of elements, which are either new bytes or a copy of earlier output. Where the next one starts is only known after reading this one. **So the time isn't spent moving bytes, but waiting for the next element.** In cycles per element, on one core of the M4 (2026-12-23):
+
+| | Cycles |
+|---|---|
+| [Google's C++](https://github.com/google/snappy/blob/main/snappy.cc), everything | 8.5 to 10 |
+| Only the copying, from a prepared list | 2 to 4.5, but 7.5 for sorted numbers |
+| Only going from element to element, as Google does | 7 |
+| **Ours, everything** | 4 to 7, and 8.9 for one column |
+
+### What helped
+
+1. **Jumping two elements at a time.** For 2 KB of input, SIMD calculates how large an element would be if one started at each byte. That's mostly wasted, but only takes 0.65 cycles per element. Then a single load is enough to skip two elements.
+2. **Four variants,** for short, medium and long elements, and for sorted numbers. About 130 elements from the middle of a page decide which one runs, and that was within 6% of the best one for all columns.
+3. **For sorted numbers, the last 16 bytes stay in a register.** They repeat bytes from just before, and loading these has to wait until they've been stored.
+4. **Using long literals in place** made queries on data that doesn't compress 5 to 14% faster on the M4. Anything between 2 and 16 KB as the shortest one was the same.
+
+The first three together made whole queries 15% faster on average, and none slower. The exception is `l_orderkey` from DuckDB, where a third of the elements are copies from close by, and many of them longer than 16 bytes.
+
+### What didn't help
+
+- **Several pages at once on one core.** It made our first version faster than Google's, but with the new loop, two are hardly faster, and three are slower.
+- **Decompressing in pieces that fit into the cache.** Pieces of 32 KB made queries 5% slower, and from 128 KB on, they were as fast as whole pages. It would still save memory: about 350 KB instead of several MB for each column and thread in ClickBench.
+- **Reordering instructions.** Thousands of random orders gained 3%.
+- **Copying literals of more than 1 KB ourselves.** The system's `memcpy` was 5 to 8% faster in whole queries.
+- **Long literals of plain strings in place.** There are still a few copies between them, and each of those needs up to 64 KB of earlier output. For hexadecimal digits, that made queries 5 to 18% slower.
+
+## zstd
+
+**The C library mostly waits as well.** It takes 25 to 30 cycles for a sequence, which is some new bytes and a copy. Its three numbers are decoded with tables, where each step depends on the one before. Ours takes about 20 with a single block, and 12 to 13 with four at once. (Graviton5, 2026-12-25)
+
+**What helped:** whole queries take 1.34 times less CPU time than with the library, from 1.05 to 1.92 times, and that's about the same for levels 1, 3 and 19.
+
+- **Up to four blocks at once on one core,** also from different pages, because many pages only have one. Whole queries were 1.06 times as fast as with the library with one block at a time, 1.26 with two, 1.27 with three, and 1.32 with four.
+- **Decoding and copying in separate loops.**
+- **For sorted numbers, the last 8 bytes stay in a register.** Copying went from 17 to 9 cycles.
+- **Two literals with one lookup,** where that pays off.
+
+**What didn't help:** fetching the input ahead of time, one kernel for both kinds of tables, storing to eight streams in turns, and keeping the last distances in a vector register.
+
+**Limits:**
+
+- **Pages under about 1 KB** take up to 1.4 times as long as with the library, because building the tables takes 5,000 to 12,000 cycles per block. It didn't show in whole queries.
+- **Not supported:** pages with a zstd dictionary of their own, or with more than 512 MB.
+
+## Decoding
+
+- **Short runs of dictionary codes** took almost half of the time of a simple query on ClickBench, where they have about 35 values. The CPU can't predict how many are left at the end of each. Now we always write 8 at once, which made such columns 15% faster.
+- **Small functions can stop being inlined** once they're used in one more place. That happened twice, to the choice of a kernel and to the header of a run, which made columns with short runs 6 to 12% slower. It's easy to find by sampling which functions run, and hard to see in the code.
+- **Plain strings gain nothing if few rows are left,** because finding one means going through all lengths before it.
+- **A hash with the CPU's AES instructions** takes 2.4 ns for a string of 13 to 64 bytes, instead of 3.8 for our first one.
+- **Sharing the copies of equal strings** in a result halved the memory for ClickBench's `Title` (230 instead of 458 MB for 1M rows), but took 23% more CPU time. So we don't.
+
+## Fields that a query doesn't use, in JSON and CSV
+
+Hand-written code on one core of the Graviton5, in ms (2026-12-24). The JSON file has 852,000 [book reviews](https://snap.stanford.edu/data/amazon/productGraph/categoryFiles/reviews_Books_5.json.gz) with 1.2 KB each, and the CSV file is TPC-H's `lineitem` with 6M rows:
+
+| | JSON, 1st field | JSON, 6th, after a long text | CSV, 1st of 16 | CSV, 6th |
+|---|---|---|---|---|
+| Convert everything | 439 | 439 | 760 | 760 |
+| Look at all fields, but convert only one | 174 | 174 | 717 | 719 |
+| Go to the next line after that one | 48 | 134 | 145 | 342 |
+| Only find the lines | 35 | 35 | 111 | 111 |
+
+- **Going to the next line early matters most,** in both formats.
+- **In CSV, converting hardly costs anything here.** Finding the commas does, because the CPU can't predict where short fields end. So a kernel now marks all of them with a bit, and counts these. The last of 16 columns went from 1,005 to 232 ms of CPU time.
+- **In our engine,** the first column takes 21% of the CPU time of all 16 in CSV. In JSON with short lines, it's 36% of all 8 fields, and was 30% before the [check for broken lines](#broken-lines-in-json).
+
+**What didn't help in CSV:** prefetching values, mapping the file in larger steps, and loading the marks again every few columns. **In JSON:** looking for any quote before comparing keys, and learning a new order of keys while reading. Pieces from 256 KB to 4 MB were equally fast, and 128 KB took up to 20% more CPU time.
+
+### Broken lines in JSON
+
+**Checking that commas, colons and values are where they should be isn't free.** It takes about 80 instead of 40 SIMD instructions for 64 bytes. CPU time on a busy Graviton5 (2026-12-25):
+
+| | Slower by |
+|---|---|
+| Short lines, one field | 31 to 70% |
+| 200 fields, only the last one | 45% |
+| A field after a long text | 30% |
+| Nested values | 22% |
+| All or nearly all fields | 3 to 11% |
+| `count(*)` | Nothing |
+
+Kuba agreed to that, because broken lines should be noticed. **Still missed:** wrong words such as `tru` in fields that aren't needed. And within nested values, brackets of the wrong kind, a colon in a list, and a comma in place of a colon.
+
+## When memory runs out: other engines
+
+For spilling to disk later. DuckDB 2.0.1 and DataFusion 56.0.0 had 300 MB of memory for 20M rows with two columns:
+
+| | DuckDB | DataFusion |
+|---|---|---|
+| Group by 20M different keys | Works, 538 MB on disk | Works, about 235 MB on disk |
+| Sort by two columns | Works, 103 MB on disk | Only with `--mem-pool-type fair`, which isn't the default |
+| Hash join with itself | Works, 643 MB on disk | Fails. A sort-merge join works, but has to be turned on |
+
+DuckDB has a limit of 80% of the machine's memory by default, so it spills without any settings. DataFusion's command line tool has none.
+
+## Open questions
+
+- How fast are our kernels for zstd, JSON and CSV on the M4? They were only measured on Graviton5.
+- How fast are they on the M4's efficiency cores? At about 1.1 GHz, our Snappy beat C++ by less there, and lost with copies of 64 bytes.
+- Could a variant for columns like `l_orderkey` make Snappy faster there?
+- Can zstd's tables be built faster? And can the second half of a stream be decoded early, because Huffman codes get back in step by themselves?

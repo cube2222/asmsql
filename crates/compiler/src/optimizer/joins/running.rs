@@ -78,11 +78,16 @@ impl Joins {
     /// The same query with a group for each row.
     fn over_rows(&self, table: usize, keys: &[Expr], aggregates: &[Aggregate], above: &[&Plan]) -> Running {
         let [row, pair] = [Expr::column(self.columns.len(), Type::Int32), Expr::column(self.columns.len() + 1, Type::Boolean)];
-        let pairs = Aggregate::Count(Expr::case(pair, Expr::constant(1, Type::Int32), Expr::null(Type::Int32)));
+        let pairs = Aggregate::Count(Expr::case(pair.clone(), Expr::constant(1, Type::Int32), Expr::null(Type::Int32)));
         let key = keys.len();
         let count = Expr::column(key + 1 + aggregates.len(), Type::Int64);
         let has_pairs = Expr::compare(Comparison::Gt, count, Expr::constant(0, Type::Int64));
-        let of_pairs = |aggregate: &Aggregate| if *aggregate == Aggregate::CountRows { pairs.clone() } else { aggregate.clone() };
+        // A row on its own has no value for any aggregate. Columns of the other tables are null for it, but `CASE`, `coalesce` or a constant could still make something of that.
+        let only_of_pairs = |value: &Expr| {
+            let is_null_without = !value.column_numbers().is_empty() && value.is_strict();
+            if is_null_without { value.clone() } else { Expr::case(pair.clone(), value.clone(), Expr::null(value.ty)) }
+        };
+        let of_pairs = |aggregate: &Aggregate| if *aggregate == Aggregate::CountRows { pairs.clone() } else { aggregate.map(&only_of_pairs) };
         let groups = Plan::Aggregate {
             input: Box::new(self.rest.source().clone()),
             keys: keys.iter().cloned().chain([row]).collect(),

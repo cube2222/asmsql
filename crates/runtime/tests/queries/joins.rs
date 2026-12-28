@@ -1093,7 +1093,10 @@ fn aggregates_over_ranges() {
                 2 => conditions.push(format!("t.v > {}", random.below(3000))),
                 _ => {}
             }
-            let aggregates = ["sum(t.v)", "count(*)", "count(t.l)", "min(t.l)", "max(t.s)", "min(t.t)", "avg(t.m)", "sum(t.l)", "max(t.day)", "stddev(t.v)", "min(t.v) + count(*)", "sum(t.f)"];
+            let aggregates = ["sum(t.v)", "count(*)", "count(t.l)", "min(t.l)", "max(t.s)", "min(t.t)", "avg(t.m)", "sum(t.l)", "max(t.day)", "stddev(t.v)", "min(t.v) + count(*)", "sum(t.f)",
+                // Not null for an outer row on its own, although all columns of the others are.
+                "sum(3)", "sum(CASE WHEN t.v % 2 = 0 THEN 2 ELSE 1 END)", "max(coalesce(t.l, 100000))", "count(t.v IS NULL)", "min(coalesce(t.s, ''))",
+            ];
             // If they also need the outer row, there's no way around the pairs.
             let of_both = [format!("sum(t.v + o.{own})"), format!("max(t.v - o.{own})"), format!("count(t.l > o.{own})")];
             // Each row of the first table also comes once on its own, and then all others have to be null.

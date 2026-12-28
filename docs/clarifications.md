@@ -33,6 +33,7 @@ Circumstances may change, so it's ok to challenge an old decision from here and 
 - How many rows there can be at most, and how many we expect, are two separate things.
 - Only the fields that a query uses are read, in every source. The optimizer has to make sure of that for all queries.
 - A `LIMIT` stops the work below it.
+- One call of `sqlasm` can have several statements, such as `CREATE VIEW ...; SELECT ...`. Views only exist within that call, and nothing is stored between calls.
 - Later, there may be sources such as a remote PostgreSQL. So decisions must not assume that reading a table again is cheap, or returns the same. If such a table is too large to read, looking up single rows should be possible.
 - Groups, sorts and joins have to fit in memory for now, or the query fails. Spilling to disk comes later, behind a flag that's off by default.
 - The memory that reading a Parquet file takes counts towards the limit of a query.
@@ -88,6 +89,7 @@ Where SQL leaves room, we check PostgreSQL, DuckDB and DataFusion. PostgreSQL is
 - `string_agg` also takes numbers. A missing separator is an error.
 - Timestamps with nanoseconds have a type of their own, `TIMESTAMP_NS`, and aren't cut.
 - Whole numbers can be cast to dates.
+- Timestamps with a time zone are shown in the time zone of the machine.
 
 ### Lists
 
@@ -104,6 +106,10 @@ Where SQL leaves room, we check PostgreSQL, DuckDB and DataFusion. PostgreSQL is
 - `->` and `->>` come before all other operators, also before `::`.
 
 ## Files
+
+### Writing files
+
+- If the file of a `COPY TO` already exists, it's replaced, but only once the new one is complete. So a query that fails doesn't destroy the old one.
 
 ### Parquet
 

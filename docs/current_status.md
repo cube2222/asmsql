@@ -4,7 +4,19 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 ## Action plan
 
-**Nothing is running, and the next step waits until Kuba says so.** The machine has 8 cores and 32 GB since 2026-12-28.
+**Everything up to and including step 13 can go ahead without waiting for Kuba,** who agreed to that on 2026-12-28 and is away for a while. That also holds after a compaction, and in a new session:
+
+- **Steps 10 to 13 need a design each,** as always. The main agent writes it as a workdoc and then goes ahead, without waiting for an approval.
+- **Where engines disagree,** check PostgreSQL, DuckDB and DataFusion, and pick the most reasonable.
+- **Every choice that Kuba would normally have been asked about** goes to [choices to review](workdocs/choices-to-review.md), for when Kuba is back.
+- **What goes against one of Kuba's [decisions](clarifications.md) waits,** and is listed there, too.
+- **Experiments without a clear gain stay out of `main`,** as a parked commit.
+- **Finished work is merged and pushed to `main`** along the way, as in the lifecycle in [AGENTS.md](../AGENTS.md).
+- **Not possible from here:** measuring real S3, because there are no AWS credentials, and anything on the M4. Build it, test it against the fake S3 server, and note what's left to measure.
+
+The machine has 8 cores and 32 GB since 2026-12-28.
+
+**Running now:** the three pieces of step 2, and the first small fixes of step 3 (1, 2, 3 and 7).
 
 **Next, in this order:**
 

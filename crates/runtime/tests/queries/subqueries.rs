@@ -939,6 +939,8 @@ fn values_in_all_places() {
         "SELECT count(DISTINCT a.k) FROM a JOIN (SELECT CASE WHEN id IN (SELECT id FROM c) THEN x + x ELSE x END AS n FROM b) AS t ON a.k = t.n",
         "SELECT DISTINCT a.k FROM a JOIN (SELECT CASE WHEN id IN (SELECT id FROM c) THEN x + 5 ELSE x END AS n FROM b) AS t ON a.k < t.n",
         "SELECT a.id, u.n FROM a, LATERAL (SELECT a.y AS n FROM (SELECT CASE WHEN concat(s, s) <= s THEN id ELSE 13 END AS n FROM b) AS t JOIN d ON t.n = d.k WHERE t.n NOT IN (SELECT 1 FROM c) GROUP BY d.s) AS u",
+        // Lists that are only made of aggregates once there are groups.
+        "SELECT x FROM a GROUP BY x HAVING ARRAY[2, 3] < ARRAY[sum(x), 1]",
     ]);
 }
 

@@ -8,7 +8,7 @@
 //! ```
 
 use super::{
-    CalculatedLike, ConstantText, NEW_TEXT_SLACK, Replace, Substring, Text, TextFunction, TextVars, TextWork, compare_texts, constants,
+    CalculatedLike, CalculatedRegex, ConstantText, NEW_TEXT_SLACK, Replace, Substring, Text, TextFunction, TextVars, TextWork, compare_texts, constants,
     find::{self, Needle, PartNumber, longest_replaced},
     length, list::{self, ListRow}, pad,
     substring::{branch_if_not_ascii, part, walk},
@@ -33,6 +33,9 @@ pub enum RowFunction {
     Extreme { largest: bool },
     /// Whether the first text matches a pattern that's made from all others.
     Like(CalculatedLike),
+    /// What a regular expression finds in the first text. The others are the pattern, and maybe a replacement. There's no kernel for that, because each pattern gets its own
+    /// if it comes often enough. If one is broken, the row has no result.
+    Regex(CalculatedRegex),
     /// Of a list, or of values that become one. `of` is the type of its values.
     List { of: Type, kind: ListRow },
 }
@@ -91,6 +94,7 @@ impl RowFunction {
             RowFunction::Position | RowFunction::Split | RowFunction::Extreme { .. } => 2,
             RowFunction::Replace => 3,
             RowFunction::Like(like) => 1 + like.pieces(),
+            RowFunction::Regex(regex) => regex.texts(),
             RowFunction::List { of, kind } => kind.texts(of),
         }
     }
@@ -100,7 +104,7 @@ impl RowFunction {
         match self {
             RowFunction::Substring => 2,
             RowFunction::Repeat | RowFunction::Split => 1,
-            RowFunction::Position | RowFunction::Replace | RowFunction::Extreme { .. } | RowFunction::Like(_) => 0,
+            RowFunction::Position | RowFunction::Replace | RowFunction::Extreme { .. } | RowFunction::Like(_) | RowFunction::Regex(_) => 0,
             RowFunction::List { of, kind } => kind.numbers(of),
         }
     }
@@ -123,6 +127,7 @@ impl RowFunction {
         match self {
             RowFunction::Position => Type::Int64,
             RowFunction::Like(_) => Type::Boolean,
+            RowFunction::Regex(regex) => regex.ty(),
             RowFunction::List { of, kind } => kind.ty(of),
             _ => Type::Text,
         }
@@ -157,6 +162,11 @@ impl RowFunction {
         if let RowFunction::List { of, kind } = self { values.chunks_exact(self.width()).any(|row| kind.is_too_long(of, row)) } else { false }
     }
 
+    /// Whether a row can have no result, which is an error.
+    pub fn can_fail(self) -> bool {
+        matches!(self, RowFunction::Regex(_))
+    }
+
     /// The memory of the function itself that its code reads.
     pub fn memory(self) -> Range<usize> {
         constants()
@@ -167,6 +177,7 @@ impl RowFunction {
         match self {
             RowFunction::Position => find::simple_position(texts[1], texts[0]) as i64,
             RowFunction::Like(like) => like.constant(&texts[1..]).matches(texts[0]) as i64,
+            RowFunction::Regex(regex) => regex.regex(&texts[1..]).expect("it isn't broken").apply(texts[0]),
             RowFunction::List { of, kind } => kind.with_constants(of, &texts[1..].iter().map(|text| Some(*text)).collect::<Vec<_>>(), numbers).expect("the others are constants").apply(texts[0]),
             _ => unreachable!("the result is a string"),
         }
@@ -189,11 +200,12 @@ impl RowFunction {
                 let function = kind.with_constants(of, &texts[1..].iter().map(|text| Some(*text)).collect::<Vec<_>>(), numbers);
                 function.expect("the others are constants").apply_text(texts[0])
             }
+            RowFunction::Regex(regex) => TextFunction::Regex(regex.regex(&texts[1..]).expect("it isn't broken").into()).apply_text(texts[0]),
             RowFunction::Position | RowFunction::Like(_) => unreachable!("the result is a number"),
         }
     }
 
-    /// The same as a function of only the first text, if there are constants for all others.
+    /// The same as a function of only the first text, if there are constants for all others. `None` as well if they are broken.
     pub fn with_constants(self, texts: &[Option<&[u8]>], numbers: &[i64]) -> Option<TextFunction> {
         Some(match self {
             RowFunction::Substring => TextFunction::Substring(Substring::between(numbers[0], (numbers[1] != RowFunction::NO_END).then_some(numbers[1]))),
@@ -203,6 +215,7 @@ impl RowFunction {
             RowFunction::Split => TextFunction::Split { delimiter: ConstantText::new(texts[0]?), number: numbers[0] },
             RowFunction::Extreme { .. } => return None,
             RowFunction::Like(like) => TextFunction::like(like.constant(&texts.iter().copied().collect::<Option<Vec<_>>>()?)),
+            RowFunction::Regex(regex) => TextFunction::Regex(regex.regex(&texts.iter().copied().collect::<Option<Vec<_>>>()?).ok()?.into()),
             RowFunction::List { of, kind } => TextFunction::List(kind.with_constants(of, texts, numbers)?),
         })
     }
@@ -282,7 +295,7 @@ impl RowFunction {
                 from_fn(|half| f.select_x(is_left, Cond::Ne, zero, left[half], right[half]))
             }
             RowFunction::List { of, kind } => kind.emit_text(f, of, texts, numbers, strings),
-            RowFunction::Position | RowFunction::Like(_) => unreachable!("the result is a number, or it has a kernel of its own"),
+            RowFunction::Position | RowFunction::Like(_) | RowFunction::Regex(_) => unreachable!("the result is a number, or it has a kernel of its own, or none"),
         }
     }
 }

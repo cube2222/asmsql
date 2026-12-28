@@ -1049,6 +1049,10 @@ mod tests {
         same("s ~ '^a%'", "s LIKE 'a\\%%'");
         same("s !~ 'a_$'", "s NOT LIKE '%a\\_'");
         same("s ~ '^a$'", "s = 'a'");
+        // A pattern that turns out to be a constant is one.
+        same("s ~ lower('A+')", "regexp_matches(s, 'a+')");
+        same("s ~* t", "regexp_matches(s, t, 'i')");
+        same("regexp_extract(s, lower('A(B)'), 1) = 'b'", "regexp_extract(s, 'a(b)', 1) = 'b'");
         same("starts_with(s, 'a_')", "s LIKE 'a\\_%'");
         same("suffix(s, 'a%')", "s LIKE '%a\\%'");
         same("contains(s, t || 'a')", "contains(s, t || upper('') || 'a')");
@@ -1072,7 +1076,7 @@ mod tests {
         same("s = 'a' || upper('b') || 1.50 || true", "s = 'aB1.50true'");
         same("s || ('' || t) || 'a' || 1 = t", "(s || t || 'a1') = t");
         for sql in [
-            "a LIKE '1%'", "s LIKE a", "s LIKE t ESCAPE t", "s LIKE 'a' ESCAPE 'bc'", "s ~ t", "s ~ '('", "s < 5", "s < a", "s IN (1)",
+            "a LIKE '1%'", "s LIKE a", "s LIKE t ESCAPE t", "s LIKE 'a' ESCAPE 'bc'", "s ~ a", "s ~ '('", "regexp_replace(s, 'a', '\\1') = 'b'", "regexp_matches(s, t, t)", "s < 5", "s < a", "s IN (1)",
             "length(a) = 1", "length(s, t) = 1", "length(DISTINCT s) = 1", "upper(a) = 'A'", "s + 1 = 2",
         ] {
             assert!(matches!(filter(sql), Err(Error::Unsupported(_))), "{sql}: {:?}", filter(sql));
@@ -1385,7 +1389,7 @@ mod tests {
             "select max(nullif(a)) from ints",
             "select max(substring(a, 1, 2)) from ints",
             "select max(substring('text', price)) from ints",
-            "select count(regexp_extract(name, name)) from ints",
+            "select count(regexp_extract(name, 'a', a)) from ints",
             "select count(regexp_extract(name, 'a', 1)) from ints",
             "select count(regexp_extract(name, 'a', a)) from ints",
             "select count(regexp_extract(name, 'a', 0, 'g')) from ints",
@@ -1399,7 +1403,7 @@ mod tests {
             "select count(*) from ints where regexp_matches(name, '(((a{100}){100}){100})')",
             "select count(*) from ints where regexp_matches(name, 'a', 'x')",
             "select count(*) from ints where regexp_matches(name)",
-            "select count(*) from ints where regexp_matches(name, name)",
+            "select count(*) from ints where regexp_matches(name, 'a', name)",
             "select sum(a) from ints; select sum(a) from ints",
             "select sum(url) from ints",
         ];

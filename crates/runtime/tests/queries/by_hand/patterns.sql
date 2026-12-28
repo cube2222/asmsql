@@ -59,3 +59,12 @@ SELECT count(*) FILTER (WHERE p_name ~ '^(red|blue) '), count(*) FILTER (WHERE p
 SELECT p_brand, count(*) FROM part WHERE p_name ~ 'lace' = (p_size > 25) AND p_type LIKE '%TIN' = false GROUP BY p_brand
 ;
 SELECT count(*) FILTER (WHERE contains(p_name, lower(left(p_type, 1)))), count(*) FILTER (WHERE starts_with(p_name, lower(left(p_type, 1)))), count(*) FILTER (WHERE ends_with(p_name, right(p_comment, 1))), count(*) FILTER (WHERE prefix(p_type, 'SMALL')), count(*) FILTER (WHERE suffix(p_type, 'TIN')), count(*) FILTER (WHERE contains(p_brand, p_size || '')) FROM part
+;
+-- Regular expressions that are calculated.
+SELECT count(*) FILTER (WHERE p_name ~ ('^' || lower(left(p_type, 1)) || '.* ' || lower(right(p_type, 1)))), count(*) FILTER (WHERE p_type !~* split_part(p_name, ' ', 1)), count(*) FILTER (WHERE p_comment ~ ('(^| )' || left(p_name, 2) || '[a-z]+' || right(p_name, 1) || '( |$)')) FROM part
+;
+SELECT pattern, count(p_partkey), min(p_name), max(regexp_extract(p_name, pattern)), max(regexp_replace(p_name, pattern, '<\0>', 'g')) FROM (VALUES ('^(red|blue) '), ('l[ae]ce'), ('[^a-y ]'), ('a.*b.*c.*d'), (' .{3,4} '), (NULL)) AS patterns(pattern) LEFT JOIN part ON p_name ~ pattern GROUP BY pattern
+;
+SELECT n_name, count(*), max(regexp_replace(s_address, '[' || lower(n_name) || ']+', '-', 'g')) FROM supplier JOIN nation ON s_nationkey = n_nationkey WHERE regexp_matches(s_address, '^[' || n_name || ']', 'i') GROUP BY n_name
+;
+SELECT o_orderpriority, count(*) FROM orders WHERE o_clerk ~ (o_custkey % 1000 || '$') AND o_comment ~ (SELECT string_agg(lower(left(r_name, 3)), '|' ORDER BY r_name) FROM region) GROUP BY o_orderpriority

@@ -116,6 +116,7 @@ We follow RE2, as DuckDB does, with two exceptions: letters are about Unicode, a
 | The same, a group that matched nothing | - | `''` | Not tested | `''` |
 
 - **With ASCII, replacing `\w+` in `Müller` by `#` gives `#ü#`,** which is hardly ever what somebody wants. `[[:alpha:]]` is still ASCII, as everywhere.
+- **A broken pattern is an error right away if it's a constant.** If it's calculated, it's only one for rows that need it, like any other calculation.
 - **ASCII:** [RE2](https://github.com/google/re2/blob/main/doc/syntax.txt), which [ClickHouse](https://clickhouse.com/docs/sql-reference/functions/string-search-functions) uses as well, and [Go](https://github.com/golang/go/blob/master/src/regexp/syntax/doc.go). **Unicode:** [Rust](https://docs.rs/regex/latest/regex/) and Python 3. [PostgreSQL](https://www.postgresql.org/docs/current/functions-matching.html) goes by the locale.
 
 ## Dates and timestamps

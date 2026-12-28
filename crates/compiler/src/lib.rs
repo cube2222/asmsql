@@ -62,7 +62,7 @@ pub use snappy::{FIRST_CHUNK, SNAPPY_SLACK, SNAPPY_TAIL, Snappy, SnappyFn, Snapp
 pub use sort::{GroupBounds, KNOWN_TEXTS, KnownText, Place, SortFn, SortState, Sorter, SplitNode, SplitTree, logarithm, string_word};
 pub use text::{json as json_values, list as lists};
 pub use text::{
-    CalculatedLike, Case, CompareFn, ConstantText, End, JsonFunction, JsonRecord, ListFunction, Pad, Pattern, Nulls, Regex, Replace, RowFn, RowFunction, SHORT_TEXT, Substring, TEXT_SLACK, Text, TextFn, TextGroupState, TextGroups, TextGroupsFn, TextFunction, TextList, TextRange, TextVars, TextWork,
+    CalculatedLike, CalculatedRegex, Case, CompareFn, ConstantText, End, Interpreter, JsonFunction, JsonRecord, ListFunction, Pad, Pattern, Nulls, Regex, RegexBuffers, Replace, RowFn, RowFunction, SHORT_TEXT, Substring, TEXT_SLACK, Text, TextFn, TextGroupState, TextGroups, TextGroupsFn, TextFunction, TextList, TextRange, TextVars, TextWork,
     Trim, Wildcards, WorkSize, compare_columns, compare_texts, compare_with, error_at, error_bytes, parse_text, run_rows, run_text, text_of,
 };
 pub use frames::{SEARCHED, SearchFn, SearchState, SlideFn, SlideState, search, slide};

@@ -2,7 +2,7 @@
 
 use super::{Columns, Output, best_rows::{self, Which}, dates, grouping::Keys, json, level::Level, lists, outside::is_name, sort_key, subqueries::{self, Around}, tables::TableScope, types, unnest, unsupported, windows};
 use crate::{
-    Aggregate, Arithmetic, CalculatedLike, Case, Comparison, ConstantText, Error, Expr, ExprKind, FloatFunction, Regex, Result, RowFunction, SortKey, Spread, TextFunction, TextOfRows, Trim, Type, json_values::Form, parse_text,
+    Aggregate, Arithmetic, CalculatedLike, CalculatedRegex, Case, Comparison, ConstantText, Error, Expr, ExprKind, FloatFunction, Regex, Result, RowFunction, SortKey, Spread, TextFunction, TextOfRows, Trim, Type, json_values::Form, parse_text,
     text::cannot_convert,
 };
 use sqlparser::ast::{
@@ -367,12 +367,23 @@ fn matches_regex(expr: &ast::Expr, value: &ast::Expr, pattern: &str, options: &s
     Ok(Expr::of_text(TextFunction::Regex(regex.into()), value))
 }
 
-/// The operator `~`. Unlike a function, it gets by without a type if the pattern is null.
+/// The same, or something that's made from the matches, with a pattern that may be calculated. `others` are the pattern, and maybe what takes the place of a match.
+fn of_regex(expr: &ast::Expr, value: &ast::Expr, others: &[&ast::Expr], calculated: std::result::Result<CalculatedRegex, String>, scope: &mut dyn Scope) -> Result<Expr> {
+    let texts: Vec<Expr> = [value].into_iter().chain(others.iter().copied()).map(|value| text(expr, value, scope)).collect::<Result<_>>()?;
+    let calculated = calculated.map_err(|reason| Error::Unsupported(format!("`{expr}`: {reason}")))?;
+    if let Some(constants) = others.iter().map(|other| constant_text(other)).collect::<Option<Vec<String>>>() {
+        // Then nobody has to wait for a row to find out that it's broken. The value of a subquery is different, because there may be no row that needs it.
+        let bytes: Vec<&[u8]> = constants.iter().map(|text| text.as_bytes()).collect();
+        calculated.regex(&bytes).or_else(|reason| invalid(&constants[0], reason))?;
+    }
+    Ok(Expr::of_row(RowFunction::Regex(calculated), texts))
+}
+
+/// Whether a text matches a regular expression.
 fn regex_operator(expr: &ast::Expr, value: &ast::Expr, pattern: &ast::Expr, options: &str, scope: &mut dyn Scope) -> Result<Expr> {
     match constant_text(pattern) {
         Some(pattern) => matches_regex(expr, value, &pattern, options, scope),
-        None if is_null(pattern) => Ok(Expr::null(Type::Boolean)),
-        None => unsupported(format!("`{expr}`, because the regular expression isn't a constant")),
+        None => of_regex(expr, value, &[pattern], CalculatedRegex::matches(options), scope),
     }
 }
 
@@ -494,18 +505,13 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
             let (condition, value) = (comparison(value, Comparison::Eq, other, scope)?, expression(value, scope)?);
             Ok(Expr::case_if_needed(condition, Expr::null(value.ty), value))
         }
-        ("regexp_matches" | "regexp_like", [value, others @ ..]) if let Some([pattern, options]) = strings(others) => matches_regex(expr, value, &pattern, &options, scope),
-        ("regexp_replace", [text, others @ ..]) if let Some([pattern, with, options]) = strings(others) => {
-            let regex = Regex::replace(&pattern, &with, &options).or_else(|reason| invalid(&pattern, reason))?;
-            of_text(expr, TextFunction::Regex(regex.into()), text, scope)
-        }
-        ("regexp_extract", [text, pattern, others @ ..]) => {
+        ("regexp_matches" | "regexp_like", [value, pattern, options @ ..]) if let Some([options]) = strings(options) => regex_operator(expr, value, pattern, &options, scope),
+        ("regexp_replace", [value, pattern, with, options @ ..]) if let Some([options]) = strings(options) => of_regex(expr, value, &[pattern, with], CalculatedRegex::replace(&options), scope),
+        ("regexp_extract", [value, pattern, others @ ..]) => {
             // The group comes before the options.
             let (group, options) = others.split_first().map_or((Some(0), others), |(group, options)| (integer(group), options));
-            let group = group.and_then(|group| usize::try_from(group).ok());
-            let (Some(group), Some([pattern]), Some([options])) = (group, strings(std::slice::from_ref(pattern)), strings(options)) else { return unsupported(expr) };
-            let regex = Regex::extract(&pattern, group, &options).or_else(|reason| invalid(&pattern, reason))?;
-            of_text(expr, TextFunction::Regex(regex.into()), text, scope)
+            let (Some(group), Some([options])) = (group.and_then(|group| usize::try_from(group).ok()), strings(options)) else { return unsupported(expr) };
+            of_regex(expr, value, &[pattern], CalculatedRegex::extract(group, &options), scope)
         }
         ("json_type", _) => json::function(expr, Form::Kind, &arguments, scope),
         ("json_array_length", _) => json::function(expr, Form::Length, &arguments, scope),

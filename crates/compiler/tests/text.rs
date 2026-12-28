@@ -4,7 +4,7 @@ mod kernels;
 
 use backend::{Builder, Kernel, P, Pool};
 use compiler::{
-    Case, ColumnType, CompareFn, Comparison, ConstantText, End, Error, Nulls, Pad, Pattern, Regex, Replace, RowFunction, Substring, TEXT_DECODE_SLACK, TEXT_SLACK, Text, TextDecodeFn, TextDecoder, TextFn,
+    CalculatedRegex, Case, ColumnType, CompareFn, Comparison, ConstantText, End, Error, Nulls, Pad, Pattern, Regex, RegexBuffers, Replace, RowFunction, Substring, TEXT_DECODE_SLACK, TEXT_SLACK, Text, TextDecodeFn, TextDecoder, TextFn,
     TextFunction, TextInput, TextList, TextRange, TextWork, Trim, Type, WorkSize, compare_columns, compare_texts, error_at, parse_text, run_text,
 };
 use kernels::{Random, Row, Views, applied, check, check_rows, text};
@@ -102,6 +102,41 @@ fn regex(random: &mut Random, depth: usize, parts: &[&str]) -> String {
     }
 }
 
+/// Running the pattern as it is, for all that can be done with it.
+fn check_interpreter(pattern: &str, group: usize, with: &str, options: &str, strings: &[Vec<u8>]) {
+    let plain = options.replace('g', "");
+    let all = [
+        (CalculatedRegex::matches(&plain), Regex::matches(pattern, &plain)),
+        (CalculatedRegex::extract(group, &plain), Regex::extract(pattern, group, &plain)),
+        (CalculatedRegex::replace(options), Regex::replace(pattern, with, options)),
+    ];
+    let mut buffers = RegexBuffers::default();
+    for (calculated, regex) in all {
+        let others = [pattern.as_bytes(), with.as_bytes()];
+        let calculated = calculated.unwrap();
+        let interpreter = calculated.interpreter(&others[..calculated.texts() - 1]);
+        let regex = match (regex, &interpreter) {
+            (Ok(regex), Ok(_)) => regex,
+            (Err(reason), Err(other)) => {
+                assert_eq!(reason, *other, "{pattern}");
+                continue;
+            }
+            (regex, _) => panic!("{pattern}: {:?} and {:?}", regex.err(), interpreter.err()),
+        };
+        let interpreter = interpreter.unwrap();
+        for text in strings.iter().filter(|text| str::from_utf8(text).is_ok()) {
+            let context = || format!("{regex:?} of {:?}", String::from_utf8_lossy(text));
+            if regex.is_condition() {
+                assert_eq!(interpreter.matches(text, &mut buffers) as i64, regex.apply(text), "{}", context());
+            } else {
+                let mut result = vec![];
+                interpreter.text(text, &mut buffers, &mut result);
+                assert_eq!(String::from_utf8_lossy(&result), String::from_utf8_lossy(&regex.apply_text(text)), "{}", context());
+            }
+        }
+    }
+}
+
 #[test]
 fn regular_expressions() {
     let (mut with_bitmap, mut tested) = (0, 0);
@@ -120,6 +155,7 @@ fn regular_expressions() {
         let group = random.below(3);
         let with = ["", "<\\0>", "\\1", "x", "\\1-\\2", "a longer replacement for it, \\0\\0"][random.below(6)];
         let options = ["", "g", "i", "gs", "g"][random.below(5)];
+        check_interpreter(&pattern, group, with, options, &strings);
         let all = [Regex::matches(&pattern, &options.replace('g', "")), Regex::extract(&pattern, group, &options.replace('g', "")), Regex::replace(&pattern, with, options)];
         for regex in all.into_iter().flatten() {
             tested += 1;
@@ -204,6 +240,7 @@ fn matches_next_to_each_other() {
             0 => "(?:c|)(?:ab)*?|ab".into(),
             _ => regex(&mut random, 2 + seed as usize % 3, &["a", "b", "c", "[ab]", "", "", "$", "ab"]),
         };
+        check_interpreter(&pattern, 1, "<\\0>", "g", &strings);
         let Ok(regex) = Regex::replace(&pattern, "<\\0>", "g") else { continue };
         tested += 1;
         with_bitmap += regex.has_bitmap() as usize;
@@ -247,6 +284,7 @@ fn few_characters_that_are_not_ascii() {
         let strings: Vec<_> = strings.collect();
         let views = Views::new(&strings, &mut random);
         let pattern: String = (0..1 + random.below(3)).map(|_| regex(&mut random, seed as usize % 3, &PARTS)).collect();
+        check_interpreter(&pattern, 0, "<\\0>", "g", &strings);
         for regex in [Regex::matches(&pattern, ""), Regex::extract(&pattern, 0, ""), Regex::replace(&pattern, "<\\0>", "g")] {
             let function = TextFunction::Regex(regex.unwrap().into());
             has_other += function.generate_other().is_some() as u64;
@@ -267,6 +305,9 @@ fn text_that_is_not_valid() {
         let strings: Vec<Vec<u8>> = (0..30).map(|_| (0..random.below(40)).map(|_| byte(&mut random)).collect()).collect();
         let views = Views::new(&strings, &mut random);
         let pattern = regex(&mut random, 1 + seed as usize % 3, &PARTS);
+        // It only has to come to an end.
+        let interpreter = CalculatedRegex::replace("g").unwrap().interpreter(&[pattern.as_bytes(), b"<\\0>"]).unwrap();
+        strings.iter().for_each(|text| interpreter.text(text, &mut RegexBuffers::default(), &mut vec![]));
         for regex in [Regex::matches(&pattern, ""), Regex::extract(&pattern, 0, ""), Regex::replace(&pattern, "<\\0>", "g")] {
             check(&TextFunction::Regex(regex.unwrap().into()), &strings, &views, true, |_| false);
         }

@@ -374,7 +374,7 @@ const KIND: Mask = Mask(BitRange { start: 0, len: KIND_BITS as u32 });
 impl<'a> Matcher<'a> {
     fn new(f: &'a mut Builder, regex: &'a Regex, version: &'a Version, stop: Option<Label>, [start, stack, bitmap]: [Var<P>; 3], len: Var<X>, from: Var<X>) -> Self {
         let shape = Shape::new(&version.program, version.has_bitmap);
-        let slots = (0..regex.slot_count()).map(|_| f.uninitialized()).collect();
+        let slots = (0..regex.goal.slot_count()).map(|_| f.uninitialized()).collect();
         let (at, top, row_size, fail) = (f.uninitialized(), f.uninitialized(), f.uninitialized(), f.label());
         let count = version.program.insts.len();
         let (targets, is_placed) = (vec![None; count], vec![false; count]);

@@ -10,14 +10,18 @@
 //! The code tries one way to match after the other, in the order that the pattern gives, and goes back if one fails. For
 //! patterns where that could take too long, it also remembers what has failed before. `check.rs` finds these.
 
+mod calculated;
 mod check;
 mod generate;
 mod parse;
 mod program;
+mod run;
 mod table;
 
 use super::ConstantText;
+pub use calculated::CalculatedRegex;
 pub(super) use generate::members;
+pub use run::{Buffers as RegexBuffers, Interpreter};
 use backend::Function;
 use check::needs_bitmap;
 use parse::{Flags, Node, Place, Set, WORD};
@@ -83,7 +87,7 @@ impl Version {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Goal {
     /// Whether there's one.
     Matches,
@@ -109,6 +113,73 @@ impl Goal {
             Goal::Replace { with, .. } => with.iter().filter_map(|part| if let Part::Group(group) = part { Some(*group) } else { None }).collect(),
         }
     }
+
+    /// Two for each group up to the last one that's needed.
+    fn slot_count(&self) -> usize {
+        2 * self.groups().into_iter().max().unwrap_or(0) + 2
+    }
+}
+
+/// How to read a pattern, and which of its matches count.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+struct Options {
+    flags: Flags,
+    /// Whether the pattern only stands for itself.
+    is_literal: bool,
+    /// Whether all matches are replaced, and not only the first one.
+    all: bool,
+}
+
+impl Options {
+    /// Each one is a letter. `g` is only for replacing.
+    fn new(options: &str, replaces: bool) -> Result<Options, String> {
+        let mut all = Options::default();
+        for option in options.chars() {
+            match option {
+                'i' => all.flags.ignores_case = true,
+                'c' => all.flags.ignores_case = false,
+                's' => all.flags.dot_is_any = true,
+                // As in DuckDB, all of these mean that `.` doesn't stand for the end of a line.
+                'm' | 'n' | 'p' => all.flags.dot_is_any = false,
+                'l' => all.is_literal = true,
+                'g' if replaces => all.all = true,
+                ' ' | '\t' | '\n' => {}
+                _ => return Err(format!("`{option}` isn't one of the options")),
+            }
+        }
+        Ok(all)
+    }
+}
+
+/// The tree of a pattern, and how many groups it has.
+fn parse(pattern: &str, options: Options) -> Result<(Node, usize), String> {
+    if options.is_literal { Ok((parse::literal(pattern, options.flags), 0)) } else { parse::parse(pattern, options.flags) }
+}
+
+/// What takes the place of a match. In it, `\1` stands for the first group and `\0` for all of the match.
+fn parts(with: &str, groups: usize) -> Result<Vec<Part>, String> {
+    let (mut parts, mut text, mut chars) = (vec![], String::new(), with.chars());
+    while let Some(char) = chars.next() {
+        let group = match char {
+            '\\' => match chars.next() {
+                Some('\\') => None,
+                Some(digit) if digit.is_ascii_digit() => Some(digit as usize - '0' as usize),
+                _ => return Err("in the replacement, a `\\` needs a digit or another `\\` after it".into()),
+            },
+            _ => None,
+        };
+        let Some(group) = group else {
+            text.push(char);
+            continue;
+        };
+        if group > groups {
+            return Err(format!("the replacement needs {group} groups, and there are {groups}"));
+        }
+        parts.extend((!text.is_empty()).then(|| Part::Text(ConstantText::new(replace(&mut text, String::new()).as_bytes()))));
+        parts.push(Part::Group(group));
+    }
+    parts.extend((!text.is_empty()).then(|| Part::Text(ConstantText::new(text.as_bytes()))));
+    Ok(parts)
 }
 
 /// Where the match and its groups start and end, by slot. `None` for groups that aren't part of it.
@@ -117,44 +188,24 @@ type Slots = Vec<Option<usize>>;
 impl Regex {
     /// `regexp_matches`
     pub fn matches(pattern: &str, options: &str) -> Result<Regex, String> {
-        let (node, _) = parse(pattern, options, false)?;
+        let (node, _) = parse(pattern, Options::new(options, false)?)?;
         Regex::new(pattern, &without_ends(node), Goal::Matches)
     }
 
     /// `regexp_extract`
     pub fn extract(pattern: &str, group: usize, options: &str) -> Result<Regex, String> {
-        let (node, groups) = parse(pattern, options, false)?;
+        let (node, groups) = parse(pattern, Options::new(options, false)?)?;
         if group > groups {
             return Err(format!("it doesn't have {group} groups"));
         }
         Regex::new(pattern, &node, Goal::Extract { group })
     }
 
-    /// `regexp_replace`. In the replacement, `\1` stands for the first group and `\0` for all of the match.
+    /// `regexp_replace`
     pub fn replace(pattern: &str, with: &str, options: &str) -> Result<Regex, String> {
-        let (node, groups) = parse(pattern, options, true)?;
-        let (mut parts, mut text, mut chars) = (vec![], String::new(), with.chars());
-        while let Some(char) = chars.next() {
-            let group = match char {
-                '\\' => match chars.next() {
-                    Some('\\') => None,
-                    Some(digit) if digit.is_ascii_digit() => Some(digit as usize - '0' as usize),
-                    _ => return Err("in the replacement, a `\\` needs a digit or another `\\` after it".into()),
-                },
-                _ => None,
-            };
-            let Some(group) = group else {
-                text.push(char);
-                continue;
-            };
-            if group > groups {
-                return Err(format!("the replacement needs {group} groups, and there are {groups}"));
-            }
-            parts.extend((!text.is_empty()).then(|| Part::Text(ConstantText::new(replace(&mut text, String::new()).as_bytes()))));
-            parts.push(Part::Group(group));
-        }
-        parts.extend((!text.is_empty()).then(|| Part::Text(ConstantText::new(text.as_bytes()))));
-        Regex::new(pattern, &node, Goal::Replace { with: parts, all: options.contains('g') })
+        let options = Options::new(options, true)?;
+        let (node, groups) = parse(pattern, options)?;
+        Regex::new(pattern, &node, Goal::Replace { with: parts(with, groups)?, all: options.all })
     }
 
     fn new(pattern: &str, node: &Node, goal: Goal) -> Result<Regex, String> {
@@ -168,11 +219,6 @@ impl Regex {
             ascii = Version::new(&node, &groups, false).map(|version| Version { reduced, starts_with_others, ..version });
         }
         Ok(Regex { pattern: pattern.into(), goal, all, ascii })
-    }
-
-    /// Two for each group up to the last one that's needed.
-    fn slot_count(&self) -> usize {
-        2 * self.goal.groups().into_iter().max().unwrap_or(0) + 2
     }
 
     pub fn is_condition(&self) -> bool {
@@ -223,34 +269,8 @@ impl Regex {
     }
 
     pub fn apply_text(&self, text: &[u8]) -> Vec<u8> {
-        let of_group = |slots: &Slots, group: usize| slots[2 * group].zip(slots[2 * group + 1]).map_or(&[][..], |(start, end)| &text[start..end]);
-        let (with, all) = match &self.goal {
-            Goal::Matches => unreachable!("the result is a number"),
-            Goal::Extract { group } => return self.find(text, 0).map_or(vec![], |slots| of_group(&slots, *group).to_vec()),
-            Goal::Replace { with, all } => (with, *all),
-        };
-        let (mut result, mut at, mut last_end) = (vec![], 0, None);
-        while let Some(slots) = self.find(text, at).filter(|_| all || last_end.is_none()) {
-            let (start, end) = (slots[0].unwrap(), slots[1].unwrap());
-            result.extend(&text[at..start]);
-            if start == end && last_end == Some(end) {
-                // An empty match right after another one doesn't count.
-                if end == text.len() {
-                    return result;
-                }
-                at = end + char_at(text, end).1;
-                result.extend(&text[end..at]);
-                continue;
-            }
-            for part in with {
-                result.extend(match part {
-                    Part::Text(text) => text.bytes(),
-                    Part::Group(group) => of_group(&slots, *group),
-                });
-            }
-            (at, last_end) = (end, Some(end));
-        }
-        result.extend(&text[at..]);
+        let mut result = vec![];
+        self.goal.apply(text, &mut |from| self.find(text, from), &mut result);
         result
     }
 
@@ -273,7 +293,7 @@ impl Regex {
     /// place again, it gives up on that way, even if nothing has failed there yet. That's how RE2 ends loops that don't get
     /// any further.
     fn find_at(&self, text: &[u8], start: usize, failed: &mut HashSet<(At, usize, usize)>) -> Option<Slots> {
-        let mut slots = vec![None; self.slot_count()];
+        let mut slots = vec![None; self.goal.slot_count()];
         slots[0] = Some(start);
         let mut left = vec![(self.all.program.start, start, 0, slots)];
         while let Some((at, pos, count, mut slots)) = left.pop() {
@@ -309,23 +329,7 @@ impl Regex {
                     slots[*slot] = Some(pos);
                     left.push((*next, pos, 0, slots));
                 }
-                Inst::At { place, next } => {
-                    let is_word = |at: usize| at < text.len() && WORD.contains(char_at(text, at).0);
-                    // Where the character before it starts.
-                    let before = (0..pos).rev().find(|at| text[*at] & 0xc0 != 0x80);
-                    let is_word_end = before.is_some_and(is_word) != is_word(pos);
-                    let is_there = match place {
-                        Place::Start => pos == 0,
-                        Place::End => pos == text.len(),
-                        Place::LineStart => pos == 0 || text[pos - 1] == b'\n',
-                        Place::LineEnd => pos == text.len() || text[pos] == b'\n',
-                        Place::WordEnd => is_word_end,
-                        Place::NotWordEnd => !is_word_end,
-                    };
-                    if is_there {
-                        left.push((*next, pos, 0, slots));
-                    }
-                }
+                Inst::At { place, next } => left.extend(run::is_at(text, pos, *place).then_some((*next, pos, 0, slots))),
             }
         }
         None
@@ -338,25 +342,6 @@ pub struct WorkSize {
     pub strings: usize,
     pub stack: usize,
     pub bitmap: usize,
-}
-
-/// The options are letters. `g` is only for replacing.
-fn parse(pattern: &str, options: &str, replaces: bool) -> Result<(Node, usize), String> {
-    let (mut flags, mut is_literal) = (Flags::default(), false);
-    for option in options.chars() {
-        match option {
-            'i' => flags.ignores_case = true,
-            'c' => flags.ignores_case = false,
-            's' => flags.dot_is_any = true,
-            // As in DuckDB, all of these mean that `.` doesn't stand for the end of a line.
-            'm' | 'n' | 'p' => flags.dot_is_any = false,
-            'l' => is_literal = true,
-            'g' if replaces => {}
-            ' ' | '\t' | '\n' => {}
-            _ => return Err(format!("`{option}` isn't one of the options")),
-        }
-    }
-    if is_literal { Ok((parse::literal(pattern, flags), 0)) } else { parse::parse(pattern, flags) }
 }
 
 /// Leaves out what makes no difference for whether there's a match: groups, and repeating what comes first or last more

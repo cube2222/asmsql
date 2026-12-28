@@ -3,6 +3,7 @@
 mod best_rows;
 mod by_hand;
 mod calculated_like;
+mod calculated_regex;
 // The other test program needs more of it.
 #[allow(dead_code)]
 mod changes;

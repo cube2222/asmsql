@@ -82,6 +82,7 @@ impl Expr {
             return self.clone();
         }
         match self.kind {
+            ExprKind::OfRow { function, .. } if function.can_fail() => self.null_elsewhere(needed),
             ExprKind::Concat(_) | ExprKind::OfRow { .. } => self.map_parts(|part| part.null_elsewhere(needed)),
             ExprKind::EachValue { .. } => self.null_elsewhere(needed),
             _ => self.map_parts(|part| part.only_needed(needed)),
@@ -98,6 +99,13 @@ impl Expr {
             && value.is_fallible()
         {
             return Expr::each_value(needed(list.null_elsewhere(needed)), (**value).clone());
+        }
+        // The same goes for a regular expression without a pattern.
+        if let ExprKind::OfRow { function, values } = &self.kind
+            && function.can_fail()
+        {
+            let values = values.iter().map(|value| value.null_elsewhere(needed)).enumerate();
+            return Expr::of_row(*function, values.map(|(number, value)| if number == 1 { needed(value) } else { value }).collect());
         }
         if !self.has_made() {
             return needed(self.clone());

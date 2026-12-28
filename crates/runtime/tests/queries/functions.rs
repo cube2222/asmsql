@@ -523,7 +523,7 @@ fn constants_put_together() {
     ] {
         assert_eq!(column(&columns, &format!("SELECT {sql} FROM t")).unwrap(), [expected], "{sql}");
     }
-    for sql in ["regexp_matches(s, 'a' || k)", "s ~ ('a' || k)", "s LIKE k ESCAPE k"] {
+    for sql in ["regexp_matches(s, 'a', k)", "s LIKE k ESCAPE k", "btrim(s, k)"] {
         assert!(matches!(column(&columns, &format!("SELECT {sql} FROM t")), Err(Error::Compiler(compiler::Error::Unsupported(_)))), "{sql}");
     }
 }

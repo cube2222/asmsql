@@ -32,7 +32,7 @@ pub use like::{Pattern, has_cases};
 pub use order::{CompareFn, End, TextList, TextRange, compare_columns, compare_with};
 pub use pad::{LONGEST_REPEATED, MOST_PADDED, Pad};
 pub use parse::{description as cannot_convert, error as unreadable, error_at, error_bytes, no_result, parse as parse_text};
-pub use regex::{Regex, WorkSize};
+pub use regex::{CalculatedRegex, Interpreter, Regex, RegexBuffers, WorkSize};
 pub use row::{Nulls, RowFn, RowFunction, run_rows};
 pub use substring::Substring;
 pub use trim::Trim;

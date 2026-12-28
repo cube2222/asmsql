@@ -352,6 +352,10 @@ impl Expr {
         let texts: Vec<Option<&[u8]>> = texts.iter().map(|value| if let ExprKind::Text(text) = &value.kind { Some(text.bytes()) } else { None }).collect();
         let numbers: Option<Vec<i64>> = numbers.iter().map(|value| if let ExprKind::Constant(number) = value.kind { Some(number) } else { None }).collect();
         if let (Some(texts), Some(numbers)) = (texts.iter().copied().collect::<Option<Vec<&[u8]>>>(), &numbers) {
+            // It may turn out that nothing needs it.
+            if function.can_fail() && function.with_constants(&texts[1..].iter().map(|text| Some(*text)).collect::<Vec<_>>(), numbers).is_none() {
+                return Expr { ty, kind: ExprKind::OfRow { function, values } };
+            }
             return if ty.is_text() { Expr { ty, ..Expr::text(&function.apply_text(&texts, numbers)) } } else { Expr::constant(function.apply(&texts, numbers), ty) };
         }
         match numbers.and_then(|numbers| function.with_constants(&texts[1..], &numbers)) {
@@ -604,6 +608,7 @@ impl Expr {
             ExprKind::Parsed { .. } => true,
             ExprKind::OfDate { function, value } => !Exact::from(function.bounds(value.bounds(input))).fits(self.ty.limits()),
             ExprKind::EachValue { value, .. } => value.is_fallible(),
+            ExprKind::OfRow { function, .. } => function.can_fail(),
             _ => false,
         }
     }
@@ -633,6 +638,9 @@ impl Expr {
     /// The same without what it's made of.
     pub fn can_fail_for_any(&self) -> bool {
         const DAYS: i64 = 200_000 * 365;
+        if let ExprKind::OfRow { function, .. } = &self.kind {
+            return function.can_fail();
+        }
         // Finding the columns of all others would take most of the time for large expressions.
         if !matches!(self.kind, ExprKind::Arithmetic { .. } | ExprKind::Cast(_) | ExprKind::Abs(_) | ExprKind::Convert(_) | ExprKind::Parsed { .. } | ExprKind::OfDate { .. } | ExprKind::EachValue { .. }) {
             return false;

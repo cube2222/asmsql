@@ -8,11 +8,12 @@ use crate::{
     kernels::{compile, decode},
     limit::QueryMemory,
     order::{Order, Shared},
+    patterns::{PatternBuffers, Patterns},
     sink::{BATCH, BatchKernel, NO_STATE},
 };
 use backend::Kernel;
 use compiler::{
-    CONCAT_SLACK, ColumnBatch, ColumnType, CompareFn, Comparison, ConstantText, Decoder, GroupState, Made, MadeOf, OverTable, PipelineColumn, ROWS_PER_STEP, RowFn, Scan, TEXT_SLACK, Text, TextFn, TextFunction,
+    CONCAT_SLACK, ColumnBatch, ColumnType, CompareFn, Comparison, ConstantText, Decoder, GroupState, Made, MadeOf, OverTable, PipelineColumn, ROWS_PER_STEP, RowFn, RowFunction, Scan, TEXT_SLACK, Text, TextFn, TextFunction,
     TextWork, WorkSize, run_rows, run_text,
     compare_columns, lists::Needs,
 };
@@ -318,6 +319,8 @@ struct MadeKernel<'a> {
     kernel: BatchKernel<'a>,
     /// If it's a function.
     function: OnceLock<Kernel>,
+    /// If that's one of patterns, which have kernels of their own.
+    patterns: Option<Patterns>,
     /// If it's something for each value of a list.
     each_value: Option<Box<EachValueKernels<'a>>>,
 }
@@ -325,7 +328,8 @@ struct MadeKernel<'a> {
 impl<'a> MadeKernel<'a> {
     fn new(made: &'a Made, memory: &'a QueryMemory) -> Self {
         let each_value = if let MadeOf::Values(of) = &made.how { Some(Box::new(EachValueKernels::new(of, memory))) } else { None };
-        MadeKernel { made, kernel: BatchKernel::new(&made.pipeline), function: OnceLock::new(), each_value }
+        let patterns = if let MadeOf::Function(function) = made.how { Patterns::new(function) } else { None };
+        MadeKernel { made, kernel: BatchKernel::new(&made.pipeline), function: OnceLock::new(), patterns, each_value }
     }
 }
 
@@ -426,7 +430,7 @@ impl<'a> Filters<'a> {
 /// Roughly how many nanoseconds it takes to read a value, only for the first few batches.
 fn guess(column: &PipelineColumn) -> f64 {
     match (&column.function, column.comparison) {
-        _ if column.made.is_some() => 10.0,
+        _ if let Some(made) = &column.made => if matches!(made.how, MadeOf::Function(RowFunction::Regex(_))) { 100.0 } else { 10.0 },
         (Some(TextFunction::Like(_)), _) => 10.0,
         (Some(TextFunction::Regex(_)), _) => 30.0,
         (Some(_), _) | (_, Some(_)) => 4.0,
@@ -544,6 +548,8 @@ struct Calculated {
     valid: Vec<u64>,
     /// New strings are in there.
     work: WorkBuffers,
+    /// Or here, if it's a function of patterns.
+    patterns: Option<Box<PatternBuffers>>,
 }
 
 /// A thread's current batch.
@@ -872,9 +878,9 @@ impl<'a> Batch<'a> {
     }
 
     /// Makes a column from others, for the rows that are left. These are there already.
-    fn make(&mut self, MadeKernel { made, kernel, function, each_value }: &'a MadeKernel<'a>, column: usize) -> Result<()> {
+    fn make(&mut self, MadeKernel { made, kernel, function, patterns, each_value }: &'a MadeKernel<'a>, column: usize) -> Result<()> {
         let (count, columns) = (self.count(), &mut self.columns);
-        let Calculated { arguments, values, valid, work } = &mut self.calculated[column];
+        let Calculated { arguments, values, valid, work, patterns: pattern_buffers } = &mut self.calculated[column];
         values.resize((BATCH + ROWS_PER_STEP) * 2, 0);
         valid.clear();
         valid.resize(count.div_ceil(64), u64::MAX);
@@ -926,7 +932,22 @@ impl<'a> Batch<'a> {
         } else {
             run(count)?;
         }
-        if let MadeOf::Function(of_row) = &made.how {
+        if let Some(patterns) = patterns {
+            let buffers = pattern_buffers.get_or_insert_with(|| Box::new(PatternBuffers::new()));
+            let mut works = count.min(self.works);
+            let failed = unsafe { patterns.run(&arguments[..works * width], works, valid, values.as_mut_ptr().cast(), buffers, self.filters.functions.memory) };
+            if let Some((row, error)) = failed {
+                if !self.ends_at_errors {
+                    return Err(error);
+                }
+                works = row;
+                (self.works, self.failed) = (row, Some(error));
+            }
+            if made.expr.ty.is_text() {
+                // As above.
+                values[2 * works..2 * count].fill(0);
+            }
+        } else if let MadeOf::Function(of_row) = &made.how {
             let strings = of_row.work_size(&arguments[..count * width]);
             if strings > LONGEST_TEXT && of_row.is_too_long(&arguments[..count * width]) {
                 return Err(Error::ListTooLong);

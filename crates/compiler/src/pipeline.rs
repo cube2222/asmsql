@@ -718,7 +718,12 @@ pub struct EachValue {
 impl Made {
     pub fn can_fail(&self) -> bool {
         let of_values = |of: &EachValue| of.items.pipeline.can_fail() || of.scan.columns.iter().filter_map(|column| column.made.as_ref()).any(|made| made.can_fail());
-        self.pipeline.can_fail() || matches!(&self.how, MadeOf::Values(of) if of_values(of))
+        let of_function = match &self.how {
+            MadeOf::Values(of) => of_values(of),
+            MadeOf::Function(function) => function.can_fail(),
+            MadeOf::Parts { .. } => false,
+        };
+        self.pipeline.can_fail() || of_function
     }
 }
 

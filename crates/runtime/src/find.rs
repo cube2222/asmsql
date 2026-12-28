@@ -7,7 +7,7 @@ use crate::{
     Cancel, Engine, Error, FileFormat, LineTable, ParquetTable, Result, Table, found,
     storage::{self, Storage},
 };
-use compiler::{Expr, Facts, Known, Schema, Statement, filters_of_names};
+use compiler::{Expr, Facts, Known, Schema, Statement, filters_of_names, grouped};
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
 use tokio::sync::mpsc::unbounded_channel;
 
@@ -58,7 +58,7 @@ impl Engine {
             };
             let mut needed: Vec<File> = files.iter().filter(is_needed).cloned().collect();
             if needed.len() < files.len() {
-                cancel.note(|| format!("only {} of {} files of {name} are needed, going by their names. The others aren't opened", needed.len(), files.len()));
+                cancel.note(|| format!("only {} of {} files of {name} are needed, going by their names. The others aren't opened", grouped(needed.len()), grouped(files.len())));
             }
             // Even without any rows, it has columns.
             if needed.is_empty() {

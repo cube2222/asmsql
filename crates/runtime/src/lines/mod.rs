@@ -30,7 +30,7 @@ use crate::{
 };
 pub use batch::Buffers;
 use batch::{Batch, Finders};
-use compiler::{Converter, LINES_SLACK, NullsFn, PipelineColumn, Text};
+use compiler::{Converter, LINES_SLACK, NullsFn, PipelineColumn, Text, grouped};
 use marks::Marks;
 use sample::Density;
 use search::count;
@@ -417,7 +417,7 @@ impl LineTable {
         let needed = self.needed_files(scan);
         let bytes: u64 = self.files.iter().zip(&needed).filter(|(_, needed)| **needed).map(|(file, _)| file.size).sum();
         let count = needed.iter().filter(|needed| **needed).count();
-        format!("  reading {}{}: {count} of {} files, {:.1} MB", self.files[0].storage.name(), if self.files.len() > 1 { " and others" } else { "" }, self.files.len(), bytes as f64 / 1e6)
+        format!("  reading {}{}: {} of {} files, {:.1} MB", self.files[0].storage.name(), if self.files.len() > 1 { " and others" } else { "" }, grouped(count), grouped(self.files.len()), bytes as f64 / 1e6)
     }
 
     /// Makes the pieces one at a time, because a large file can have many small ones, and often the first ones are enough.

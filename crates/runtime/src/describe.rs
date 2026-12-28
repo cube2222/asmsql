@@ -4,17 +4,13 @@ use crate::{
     Cancel, Compiled, Engine, JoinedRows, Note, QueryMemory, QueryResult, Result,
     find::Opened,
     program::{Execution, Notes},
-    record::Record,
+    record::{Record, in_ms},
 };
-use compiler::{Known, Program, Statement};
+use compiler::{Known, Program, Statement, grouped};
 use std::{
     sync::Arc,
-    time::{Duration, Instant},
+    time::Instant,
 };
-
-fn in_ms(time: Duration) -> f64 {
-    time.as_secs_f64() * 1000.0
-}
 
 impl Engine {
     pub(crate) fn describe(&self, statement: &Statement, opened: &mut Opened, cancel: &Cancel) -> Result<QueryResult> {
@@ -31,10 +27,10 @@ impl Engine {
             let start = Instant::now();
             let result = self.run_statement(statement, Notes::WithPlans, opened, cancel)?;
             let Compiled { kernels, time } = result.compiled;
-            let total = format!("{:.2} ms in total, and {} row{}. {kernels} kernels were generated in {:.2} ms, added up over all threads.", in_ms(start.elapsed()), result.rows.len(), if result.rows.len() == 1 { "" } else { "s" }, in_ms(time));
+            let total = format!("{} in total, and {} row{}. {} kernels were generated in {}, added up over all threads.", in_ms(start.elapsed()), grouped(result.rows.len()), if result.rows.len() == 1 { "" } else { "s" }, grouped(kernels), in_ms(time));
             let of_note = |note: Note| {
                 // The time is only next to the first line.
-                let times = std::iter::once(format!("{:>9.2} ms  ", in_ms(note.at))).chain(std::iter::repeat(" ".repeat(14)));
+                let times = std::iter::once(format!("{:>12}  ", in_ms(note.at))).chain(std::iter::repeat(" ".repeat(14)));
                 times.zip(note.text.lines()).map(|(time, line)| time + line).collect::<Vec<String>>()
             };
             [total, String::new()].into_iter().chain(result.record.into_iter().flat_map(of_note)).collect()

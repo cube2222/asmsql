@@ -25,7 +25,7 @@ use crate::{
     storage::{End, InMemory, Storage, USUAL_FOOTER},
 };
 use column::{Buffers as ColumnBuffers, ColumnReader};
-use compiler::{BestFirst, ColumnBatch, ColumnType, Condition, ExtremeColumn, FirstKey, PipelineColumn, Scan, TimeUnit, UnsupportedColumn, lists::{ConstantItem, Needs, values_of}};
+use compiler::{BestFirst, ColumnBatch, ColumnType, Condition, ExtremeColumn, FirstKey, PipelineColumn, Scan, TimeUnit, UnsupportedColumn, grouped, lists::{ConstantItem, Needs, values_of}};
 use content::PADDING;
 use lists::{ListBuffers, ListReader, Values};
 use metadata::{HasLevels, Metadata, Nesting, Physical, RowGroup, TAIL, footer_len};
@@ -291,8 +291,8 @@ impl ParquetTable {
     pub(crate) fn reading(&self, scan: &Scan, morsels: &[(Morsel, Fetch)]) -> String {
         let bytes: u64 = morsels.iter().flat_map(|(_, fetch)| &fetch.ranges).map(|range| range.end - range.start).sum();
         let (columns, more) = (self.stored_columns(&scan.columns).len(), self.files.len() - 1);
-        let files = if more > 0 { format!(" and {more} more files") } else { String::new() };
-        format!("  reading {}{files}: {} of {} row groups, {columns} of {} columns, {:.1} MB", self.files[0].storage.name(), morsels.len(), self.sizes().count(), self.columns.len(), bytes as f64 / 1e6)
+        let files = if more > 0 { format!(" and {} more files", grouped(more)) } else { String::new() };
+        format!("  reading {}{files}: {} of {} row groups, {columns} of {} columns, {:.1} MB", self.files[0].storage.name(), grouped(morsels.len()), grouped(self.sizes().count()), self.columns.len(), bytes as f64 / 1e6)
     }
 
     /// How many rows each row group of the table has.

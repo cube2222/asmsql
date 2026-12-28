@@ -13,7 +13,7 @@ use crate::{
     schedule::{Cancel, Stop},
     sink::{BATCH, Sink},
 };
-use compiler::EarlyStage;
+use compiler::{EarlyStage, grouped};
 use std::{
     sync::{Mutex, OnceLock},
     time::Duration,
@@ -245,7 +245,7 @@ impl Choice {
         cancel.note(|| {
             let state = self.state.lock().unwrap();
             let time = |time: Option<f64>| time.map_or("not measured".into(), |time| format!("{:.1} ns for each", time * 1e9));
-            format!("  {} rows were looked up ({}), and {} were grouped first ({})", state.rows[0], time(state.usual.time()), state.rows[1], time(state.early))
+            format!("  {} rows were looked up ({}), and {} were grouped first ({})", grouped(state.rows[0]), time(state.usual.time()), grouped(state.rows[1]), time(state.early))
         });
     }
 }

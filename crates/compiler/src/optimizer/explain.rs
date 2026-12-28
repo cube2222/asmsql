@@ -13,7 +13,7 @@
 //! with what was decided meanwhile.
 
 use super::{For, FrontEnd, OptimizerOptions, Planner, Source, Then};
-use crate::{Added, Aggregate, Constants, Error, Estimate, Expr, ExprKind, Facts, JoinInput, JoinKind, JoinTree, Origin, Plan, Query, Rounds, Side, plan::all_to_sql};
+use crate::{Added, Aggregate, Constants, Error, Estimate, Expr, ExprKind, Facts, JoinInput, JoinKind, JoinTree, Origin, Plan, Query, Rounds, Side, plan::all_to_sql, print::grouped};
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 /// The lines of the plan. The tables have to know what their columns are called.
@@ -390,11 +390,4 @@ impl Join<'_> {
 /// Such as `1 row` or `1,500 rows`.
 fn count_of(number: usize) -> String {
     format!("{} row{}", grouped(number), if number == 1 { "" } else { "s" })
-}
-
-/// Such as 1,500,000.
-fn grouped(number: usize) -> String {
-    let digits = number.to_string();
-    let is_start = |at: usize| at > 0 && (digits.len() - at) % 3 == 0;
-    digits.char_indices().flat_map(|(at, digit)| is_start(at).then_some(',').into_iter().chain([digit])).collect()
 }

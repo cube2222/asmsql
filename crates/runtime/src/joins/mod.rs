@@ -63,7 +63,7 @@ use crate::{
 };
 use across::JoinedColumns;
 use check::Check;
-use compiler::{AtOnce, Best, Bounds, ByRow, ByRows, Choosing, ColumnSource, Finished, JoinRule, JoinStep, Joins, Keeps, Kind, LastStage, EarlyStage, Pipelines, LinkKind, MarkingStage, Scan, Stage, StoredOrder, StoredStage};
+use compiler::{AtOnce, Best, Bounds, ByRow, ByRows, Choosing, ColumnSource, Finished, JoinRule, JoinStep, Joins, Keeps, Kind, LastStage, EarlyStage, Pipelines, LinkKind, MarkingStage, Scan, Stage, StoredOrder, StoredStage, grouped};
 use copies::Copies;
 use estimates::{Asked, Samples};
 use marks::{Marking, Marks};
@@ -190,7 +190,7 @@ impl Engine {
                     let table = stage.marks.expect("it marks its rows");
                     let rows = run.mark(&stage, table)?;
                     let what = if run.finished.last().is_some_and(|finished| finished.is_stored) { "finds the best matches for" } else { "marks" };
-                    cancel.note(|| format!("  {} {what} rows of {}, {rows} are left", run.describe(&stage), names[table]));
+                    cancel.note(|| format!("  {} {what} rows of {}, {} are left", run.describe(&stage), names[table], grouped(rows)));
                     if run.is_enough(table, rows) {
                         return nothing();
                     }
@@ -199,7 +199,7 @@ impl Engine {
                 JoinStep::Store(stages) => for (stage, stored) in stages.iter().zip(run.stored_at_once(&stages)?) {
                     let (finished, table) = stored?;
                     let rows = finished.rows;
-                    cancel.note(|| format!("  {} is stored, {rows} rows with at most {} for a key", run.describe(stage), finished.most_matches));
+                    cancel.note(|| format!("  {} is stored, {} rows with at most {} for a key", run.describe(stage), grouped(rows), grouped(finished.most_matches)));
                     run.add(finished, table);
                     if run.is_enough(stage.table, rows) {
                         return nothing();
@@ -235,7 +235,7 @@ impl Engine {
                     for (stage, stored) in stages.iter().zip(run.stored_at_once(&stages)?) {
                         let (finished, table) = stored?;
                         let left = finished.rows;
-                        cancel.note(|| format!("  {} is stored for all rounds, {left} rows with at most {} for a key", run.describe(stage), finished.most_matches));
+                        cancel.note(|| format!("  {} is stored for all rounds, {} rows with at most {} for a key", run.describe(stage), grouped(left), grouped(finished.most_matches)));
                         run.add(finished, table);
                         if run.is_enough(stage.table, left) {
                             return Ok(true);

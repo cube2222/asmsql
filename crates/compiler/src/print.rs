@@ -38,6 +38,13 @@ pub fn write_value(f: &mut dyn Write, number: i64, ty: Type) -> fmt::Result {
     }
 }
 
+/// A number for people, such as 1,500,000.
+pub fn grouped(number: usize) -> String {
+    let digits = number.to_string();
+    let is_start = |at: usize| at > 0 && (digits.len() - at) % 3 == 0;
+    digits.char_indices().flat_map(|(at, digit)| is_start(at).then_some(',').into_iter().chain([digit])).collect()
+}
+
 /// The same as a string.
 pub fn printed(number: i64, ty: Type) -> String {
     let mut text = String::new();

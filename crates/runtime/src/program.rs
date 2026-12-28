@@ -7,11 +7,12 @@ use crate::{
     chosen::ChosenTable,
     limit::{QueryMemory, Reservation},
     progression::ProgressionTable,
+    record::in_ms,
     recursion::Queue,
     union::UnionTable,
     unnest::UnnestTable,
 };
-use compiler::{Added, Constants, Expr, ExprKind, Facts, FirstOfEach, FrontEnd, Joins, OptimizerOptions, Origin, Outcome, OutputColumn, Part, Pipelines, Plan, Planner, Schema, Side, Source, Statement, Stored, Then, Wanted};
+use compiler::{Added, Constants, Expr, ExprKind, Facts, FirstOfEach, FrontEnd, Joins, OptimizerOptions, Origin, Outcome, OutputColumn, Part, Pipelines, Plan, Planner, Schema, Side, Source, Statement, Stored, Then, Wanted, grouped};
 use std::{any::Any, collections::HashMap, sync::Arc, time::Instant};
 
 /// What's written down while a statement runs.
@@ -85,7 +86,7 @@ impl<'a> Execution<'a> {
             Err(crate::Error::Compiler(error)) => return planner.failed(part.number, error).map(|()| None).map_err(Into::into),
             Err(error) => return Err(error),
         };
-        cancel.note(|| format!("part {} has {} row{}, after {:.2} ms", part.number, rows.len(), if rows.len() == 1 { "" } else { "s" }, start.elapsed().as_secs_f64() * 1000.0));
+        cancel.note(|| format!("part {} has {} row{}, after {}", part.number, grouped(rows.len()), if rows.len() == 1 { "" } else { "s" }, in_ms(start.elapsed())));
         let outcome = match part.then {
             _ if part.enough.is_some_and(|enough| rows.len() < enough) => Outcome::TooFew,
             Then::Return(names) => return Ok(Some((rows, names))),

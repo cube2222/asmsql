@@ -16,7 +16,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 The machine has 8 cores and 32 GB since 2026-12-28.
 
-**Running now:** the rest of the small fixes (step 3), getting the random tests ready for step 4, the first two steps of [calculated patterns](workdocs/calculated-patterns.md) (step 9), and [more aggregates](workdocs/more-aggregates.md) (step 10).
+**Running now:** the rest of the small fixes (step 3), getting the random tests ready for step 4, what's left of the calculated patterns (step 9), and [more aggregates](workdocs/more-aggregates.md) (step 10).
 
 **Next, in this order:**
 
@@ -32,7 +32,10 @@ The machine has 8 cores and 32 GB since 2026-12-28.
    - Should every `CASE` between texts that are put together become a single text? In [eight queries](research/20261228-generating-code.md#other-functions), that took 4 to 72% less time. Today it's only done if something in the text can fail. It's one condition in `Expr::choice` in `plan/choice.rs`.
 7. **SQLStorm** with 1,000 random queries, 30 to 40 minutes. In the last run, only we had a result for 37 of them, and we don't know why for 35. The script prints DuckDB's reasons as totals now.
 8. **[Two experiments with stored results](workdocs/stored-results.md):** passing them on without storing them, and possibly kernels that work directly on rows. `UNION ALL` over joins, `INTERSECT` and `EXCEPT` are the test cases, because we're slower than DuckDB there.
-9. **[Calculated patterns for `LIKE`, and `~` and `!~`](workdocs/calculated-patterns.md).** Designed on 2026-12-28, in four steps.
+9. **[Calculated patterns](workdocs/calculated-patterns.md):** every `LIKE` works, and so does `~` with constants. What's left:
+   - Regular expressions that are calculated.
+   - A `LEFT JOIN` with a condition on calculated text takes forever if a larger table comes after it. `optimizer/pairs.rs` only solves that for inner joins.
+   - Later, maybe: searching for many patterns at the same time, for joins such as `s LIKE '%' || name || '%'` with thousands of names.
 
 **After that, breadth comes first.** (Kuba, 2026-12-28) Of 33 common features that Claude tried, 32 don't work yet. Each step gets a design first.
 

@@ -14,6 +14,9 @@ What Kuba agrees to moves to [clarifications.md](../clarifications.md), and this
 - **A subquery is still filtered by a single table if that's a slow file,** such as CSV, but the attempt gives up after the first 20th of the table if too many rows pass. The plan was to never try it with slow files. That would have made queries slower where few rows pass, such as 22 instead of 15 ms.
 - **Only text that can fail is made after a `LIMIT`.** For all other functions, making them late gained nothing, and cost up to 40% with a large limit.
 - **Subqueries over lists number the different lists, and not the rows,** which was the idea in the workdoc. So equal lists are only calculated once, and the same goes for long texts. Only `EXISTS` and `IN` that just look into a list number the rows. Three cases with 1.5M very short lists got slower because of that, such as 18 instead of 12 ms, and most others much faster, such as 56 instead of 2,100.
+- **`~` comes after `||`, like `LIKE`,** as in DuckDB and DataFusion. In PostgreSQL, `~` comes first, so `'ab' ~ 'a' || 'b'` is `trueb` there. And `LIKE` comes before `=` now, as in PostgreSQL and DuckDB.
+- **A pattern that ends with the character from `ESCAPE` is always an error.** In PostgreSQL and DuckDB, it's only one if the text matches up to there.
+- **No kernel for each pattern that repeats,** which was a part of the direction for calculated patterns. It would be about twice as fast at best, not counting the time for generating it. We're faster than DuckDB already in most cases, and searching for all patterns at once would gain far more.
 
 ## Waiting for Kuba
 

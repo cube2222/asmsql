@@ -33,7 +33,13 @@ fi
 # The official DuckDB is for tests, and this one for benchmarks. It takes several minutes and all cores.
 [ -x local/tools/bin/duckdb ] || scripts/duckdb.sh
 
-scripts/data.sh
+# Only for scripts/standard/run.py. It's the official one, because compiling it takes over an hour.
+if [ ! -x local/tools/bin/clickhouse ]; then
+  mkdir -p /tmp/clickhouse && (cd /tmp/clickhouse && curl -fsSL https://clickhouse.com/ | sh)
+  install /tmp/clickhouse/clickhouse local/tools/bin/clickhouse
+fi
+
+[ "${DATA_FOR:-all}" = none ] || scripts/data.sh
 wait
 duckdb -no-agent --version
 local/tools/bin/datafusion-cli --version

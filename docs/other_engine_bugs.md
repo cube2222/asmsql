@@ -90,6 +90,18 @@ SELECT round(98731019816893.97::DOUBLE, 2);  -- 98731019816893.95
 
 The number has two digits after the point already, so it should stay as it is, and it does in Python. DataFusion 56.0.0 has the same mistake. Found while comparing our `round`, on 2026-12-25.
 
+### `IN` in the condition of an outer join can cause an internal error
+
+```sql
+CREATE TABLE t AS SELECT i AS x FROM range(3) r(i);
+SELECT count(*) FROM t a LEFT JOIN t b ON a.x IN (SELECT x FROM t) JOIN t c ON a.x > c.x;
+-- INTERNAL Error: Attempted to access index 2 within vector of size 2
+```
+
+- **When:** another join with an inequality comes after it. With `a.x = c.x`, or with that join first, it works. With more columns, the message is about vectors of different types.
+- **It also happens** with `NOT IN`, `FULL JOIN` and `PRAGMA disable_optimizer`. After that, the whole database has to be opened again.
+- **Found by** our random joins on 2026-12-28. Now they only have such a condition in the last join.
+
 ### A subquery within an aggregate doesn't find the table around it
 
 ```sql

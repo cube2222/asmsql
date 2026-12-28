@@ -90,6 +90,9 @@ Time for a lookup in ns, on one thread, if all keys match:
 - **Grouping by the row of a stored table** instead of its texts: 4.6 instead of 12.3 s of CPU time for 72 synthetic queries. The hard part is to guess how many rows there are to group. A calendar has 73,000 days, but `inventory` only 1,821 of them. So we go by the range of keys in the last table.
 - **Reading small tables at the same time:** 5 to 15% for most queries of TPC-DS that we looked at.
 
+- **Conditions about one side of an outer join as a part of its key,** such as `a.k < 2` in `a LEFT JOIN b ON a.k < 2`. With 300,000 rows on both sides, that takes 6 ms. DuckDB 2.0.1 takes 21.5 s, because its `EXPLAIN` shows a join that compares all pairs. With `a.three = b.three AND a.k < 6`, where a third of the rows has the same key, it's 7 ms and 18.9 s. If every row only has one match, it saves less: joining `lineitem` with `orders` got 1.3 to 1.5 times as fast. (2026-12-28)
+  - **It doesn't help** if a condition is about both sides, and can overflow, such as `a.k + b.k < 4` with 64 bits. Without an equality, that still compares all pairs.
+
 ## Tried and dropped
 
 - **Splitting both sides into partitions** was never the fastest, with 7.8 to 27.5 ns per row. In Umbra, it clearly won for only one of TPC-H's 59 joins. ([Bandle et al. 2021](https://db.in.tum.de/~bandle/papers/bandle-partitionVsNonPartition.pdf))

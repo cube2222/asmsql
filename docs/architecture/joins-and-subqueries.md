@@ -25,7 +25,7 @@ lineitem: look up l_orderkey          → 588,507 rows → groups
 
 The numbers are from [TPC-H's tables](../development.md#data-and-tools) at scale factor 1. Reading one table is a **stage**.
 
-1. **Splitting the conditions.** Those about a single table filter it. Equalities between tables become **keys**. All others are checked as soon as a row has a single match in each of their tables, or at the end if there can be several.
+1. **Splitting the conditions.** Those about a single table filter it. Equalities between tables become **keys**. All others are checked as soon as a row has a single match in each of their tables, or at the end if there can be several. An outer join also keeps rows for which a condition isn't true, so its conditions about the left side can't filter that. They change the key instead: with `a LEFT JOIN b ON a.k = b.k AND a.x > 5`, it's null if `x` is smaller, and null is never found.
 2. **Choosing the next table.** It's the one with the fewest rows left, after its filter and lookups. So the largest one comes last, and is never stored. Every table is read once in any order, so a wrong choice only means that some rows are stored for nothing. A table can only be stored if a single other one can look up its rows. `orders` has a key for `customer` and one for `lineitem`, so it has to wait until `customer` is done. If the joins form a cycle, a key is left out and compared later.
 3. **Storing it,** with only the columns that something needs later. For `customer`, that's none. If the query returned the customer's name, each order would keep the number of its customer. Rows with the same key are next to each other. They are found by subtracting the smallest key if there are no gaps, with a bitmap if there are few, and otherwise in a hash table.
 4. **Looking up.** Generated functions, called **kernels**, find the keys of up to 2,048 rows at once. That says which rows are left, and the number of each match. Stored tables can also filter others with the same key, and row groups without a possible match are skipped.
@@ -100,7 +100,7 @@ Mistakes here silently give wrong results:
 ## What it can't do well
 
 - **Memory:** stored tables have to fit into the query's limit, or it fails.
-- **Without an equality,** all pairs are compared, or those within a range if the stored rows are sorted by it. That's still too many for ["the latest one before"](../benchmarks.md#where-were-slower).
+- **Without an equality,** all pairs are compared if a condition is about both sides, or those within a range if the stored rows are sorted by it. That's still too many for ["the latest one before"](../benchmarks.md#where-were-slower).
 - **The result of a `FULL JOIN`** is stored before others can be joined with it.
 
 ## Where things are

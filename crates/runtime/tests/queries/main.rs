@@ -54,17 +54,20 @@ use std::alloc::{GlobalAlloc, Layout, System};
 /// Overwrites memory that's freed. If a result still has the address of something in there, it's wrong right away, and not only once somebody else uses the memory.
 struct Overwriting;
 
-/// Larger memory goes back to the system, where nobody can read it anymore.
-const MOST: usize = 64 << 10;
+/// Larger memory goes back to the system, where nobody can read it anymore. All that's smaller is overwritten.
+const MOST: usize = 256 << 10;
 
 /// On Linux, that has to be said. Otherwise, the C library keeps more and more of what's freed, and for each thread on its own. A test with many engines then takes
 /// several GB for a small table.
+///
+/// Both numbers are a trade-off: with 64 KB and memory for two threads, all tests together took twice as long, because threads waited for each other. With 1 MB and memory
+/// for each thread, `sets::` needed more than 7 GB. Nothing in here may ask for memory, or it waits forever.
 fn give_large_memory_back() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
-            for (setting, value) in [(libc::M_MMAP_THRESHOLD, MOST as i32), (libc::M_ARENA_MAX, 2)] {
+            for (setting, value) in [(libc::M_MMAP_THRESHOLD, MOST as i32), (libc::M_ARENA_MAX, 4)] {
                 assert_eq!(unsafe { libc::mallopt(setting, value) }, 1);
             }
         });

@@ -14,6 +14,7 @@ use crate::{
     batch::{Results, TextKernel, TextKernels, WorkBuffers},
     broken::require,
     kernels::decode,
+    limit::{Buffer, ReadMemory},
     sink::BATCH,
 };
 use compiler::{ColumnBatch, ColumnType, Decoder, ROWS_PER_STEP, TEXT_DECODE_SLACK, TEXT_SLACK, Text};
@@ -30,13 +31,13 @@ const _: () = assert!(TEXT_SLACK <= ROWS_PER_STEP * size_of::<Text>());
 #[derive(Default)]
 pub struct TextBuffers {
     dictionary_page: PageBuffer,
-    dictionary: Vec<Text>,
+    dictionary: Buffer<Text>,
     /// The current page, if it was compressed.
     page: PageBuffer,
     ahead: Ahead,
     /// Earlier pages whose strings are still in use, and strings that had to be put together.
     strings: StringBuffers,
-    levels: Vec<u8>,
+    levels: Buffer<u8>,
     /// If only some rows are read: where their values are, and which rows have one. And codes that aren't needed.
     positions: Vec<u32>,
     some_valid: Vec<u8>,
@@ -58,7 +59,7 @@ pub struct LoadedBuffers {
 #[derive(Default)]
 struct OutputBuffers {
     /// The results for all entries of the dictionary, and memory for new strings that are part of them.
-    entries: Vec<u8>,
+    entries: Buffer<u8>,
     entry_work: WorkBuffers,
     /// Which of the batch's values are needed, and what they are.
     positions: Vec<u32>,
@@ -92,7 +93,8 @@ pub struct TextReader<'a> {
     entries: usize,
     page: &'a mut PageBuffer,
     strings: &'a mut StringBuffers,
-    levels: &'a mut Vec<u8>,
+    memory: &'a ReadMemory<'a>,
+    levels: &'a mut Buffer<u8>,
     positions: &'a mut Vec<u32>,
     some_valid: &'a mut Vec<u8>,
     all_codes: &'a mut Vec<u32>,
@@ -102,7 +104,8 @@ pub struct TextReader<'a> {
 /// The rows of the current batch, and what the query needs of them. The values can also be [lists](super::lists), which look like strings.
 pub struct Loaded<'a> {
     /// It always has at least one string, because kernels also look up some codes that aren't real.
-    dictionary: &'a mut Vec<Text>,
+    dictionary: &'a mut Buffer<Text>,
+    memory: &'a ReadMemory<'a>,
     codes: &'a mut Vec<u32>,
     pub texts: &'a mut Vec<Text>,
     pub valid: &'a mut Vec<u8>,
@@ -136,7 +139,7 @@ pub fn outputs_of<'a>(kernels: &'a TextKernels<'a>, outputs: &[usize]) -> Vec<Wa
 }
 
 impl<'a> Loaded<'a> {
-    pub fn new(dictionary: &'a mut Vec<Text>, buffers: &'a mut LoadedBuffers, outputs: Vec<Wanted<'a>>) -> Self {
+    pub fn new(dictionary: &'a mut Buffer<Text>, buffers: &'a mut LoadedBuffers, outputs: Vec<Wanted<'a>>, memory: &'a ReadMemory<'a>) -> Self {
         let LoadedBuffers { codes, texts, valid, outputs: output_buffers } = buffers;
         codes.resize(ROOM, 0);
         texts.resize(ROOM, Text::default());
@@ -147,7 +150,7 @@ impl<'a> Loaded<'a> {
         dictionary.push(Text::default());
         let output = |((function, of, ty), buffers): (Wanted<'a>, &'a mut OutputBuffers)| Output { function, of, ty, has_entries: false, calculated: 0, buffers };
         let outputs = outputs.into_iter().zip(output_buffers).map(output).collect();
-        Loaded { dictionary, codes, texts, valid, rows: 0, has_all: true, present: 0, has_codes: true, outputs }
+        Loaded { dictionary, memory, codes, texts, valid, rows: 0, has_all: true, present: 0, has_codes: true, outputs }
     }
 
     /// For values that aren't codes.
@@ -186,7 +189,7 @@ impl<'a> Loaded<'a> {
             }
         };
         let count = needed.map_or(self.present, |needed| needed.len());
-        let source = Source { dictionary: self.dictionary, codes: self.has_codes.then_some(&self.codes[..]), texts: self.texts, needed, count };
+        let source = Source { dictionary: self.dictionary, codes: self.has_codes.then_some(&self.codes[..]), texts: self.texts, needed, count, memory: self.memory };
         let out = source.calculate(&mut self.outputs, number)?;
 
         let Output { ty, buffers, .. } = &mut self.outputs[number];
@@ -208,10 +211,10 @@ impl<'a> Loaded<'a> {
 }
 
 impl<'a> TextReader<'a> {
-    pub fn new(optional: bool, pages: Vec<Page<'a>>, buffers: &'a mut TextBuffers, outputs: Vec<Wanted<'a>>) -> Self {
+    pub fn new(optional: bool, pages: Vec<Page<'a>>, buffers: &'a mut TextBuffers, outputs: Vec<Wanted<'a>>, memory: &'a ReadMemory<'a>) -> Self {
         let TextBuffers { dictionary_page, dictionary, page, ahead, strings, levels, positions, some_valid, all_codes, loaded } = buffers;
         all_codes.resize(ROOM, 0);
-        let mut pages = Pages::new(pages, ahead);
+        let mut pages = Pages::new(pages, ahead, memory);
         TextReader {
             optional,
             dictionary_page: pages.dictionary(),
@@ -221,29 +224,30 @@ impl<'a> TextReader<'a> {
             entries: 0,
             page,
             strings,
+            memory,
             levels,
             positions,
             some_valid,
             all_codes,
-            loaded: Loaded::new(dictionary, loaded, outputs),
+            loaded: Loaded::new(dictionary, loaded, outputs, memory),
         }
     }
 
     fn next_page(&mut self) -> OpenPage<'a> {
         self.keep_strings();
         let page = self.pages.next(self.page);
-        let (levels, content) = page.open(self.optional, self.levels, how(&page), self.page);
+        let (levels, content) = page.open(self.optional, self.levels, how(&page), self.page, self.memory);
         let values = self.values_of(&page, content);
         OpenPage { rows: page.values, levels: levels.map(Levels::new), values }
     }
 
     /// Opens the next page of a column with lists, and returns its levels. After that, this only reads values that aren't null. With `only_levels`, there are no
     /// values to read.
-    pub fn next_nested(&mut self, levels: &mut [Vec<u8>; 2], only_levels: bool) -> Option<NestedPage<'a>> {
+    pub fn next_nested(&mut self, levels: &mut [Buffer<u8>; 2], only_levels: bool) -> Option<NestedPage<'a>> {
         self.keep_strings();
         let page = self.pages.next_if_any(self.page)?;
         let how = if only_levels { Opening::InSteps } else { how(&page) };
-        let (levels, content) = page.open_nested(levels, how, self.page);
+        let (levels, content) = page.open_nested(levels, how, self.page, self.memory);
         self.open = (!only_levels).then(|| OpenPage { rows: page.values, levels: None, values: self.values_of(&page, content) });
         Some(NestedPage { values: page.values, levels })
     }
@@ -260,20 +264,21 @@ impl<'a> TextReader<'a> {
             self.load_dictionary();
             PageValues::Codes(Box::new(codes(content)))
         } else {
-            PageValues::Strings(Strings::new(page.encoding(), content))
+            PageValues::Strings(Strings::new(page.encoding(), content, self.strings, self.memory))
         }
     }
 
     fn load_dictionary(&mut self) {
         let (Some(page), Some(buffer)) = (self.dictionary_page.take(), self.dictionary_buffer.take()) else { return };
-        let (_, content) = page.open(false, &mut vec![], Opening::Whole, buffer);
+        let (_, content) = page.open(false, &mut Buffer::default(), Opening::Whole, buffer, self.memory);
         // Each of them has a length.
         require(page.values <= content.len() / size_of::<u32>(), "a dictionary has fewer values than it says");
         self.entries = page.values;
-        self.loaded.dictionary.resize(page.values.max(1), Text::default());
+        let count = page.values.max(1);
         // Functions of text can read some more.
-        self.loaded.dictionary.reserve(TEXT_SLACK / size_of::<Text>());
-        Strings::new(Encoding::Plain, content).read(&mut self.loaded.dictionary[..page.values], self.strings);
+        self.loaded.dictionary.make_room(count + TEXT_SLACK / size_of::<Text>(), self.memory);
+        self.loaded.dictionary.resize(count, Text::default());
+        Strings::new(Encoding::Plain, content, self.strings, self.memory).read(&mut self.loaded.dictionary[..page.values], self.strings, self.memory);
     }
 
     /// See [`Loaded::output`].
@@ -302,7 +307,7 @@ impl<'a> TextReader<'a> {
             let count = if are_present { now } else { page.levels.as_mut().map_or(now, |levels| levels.read(self.loaded.valid, 0, now)) };
             match &mut page.values {
                 PageValues::Codes(values) => values.skip(count, bytes(self.loaded.codes), &mut vec![]),
-                PageValues::Strings(strings) => strings.pick(count, &[], &mut [], self.strings),
+                PageValues::Strings(strings) => strings.pick(count, &[], &mut [], self.strings, self.memory),
             }
             page.rows -= now;
             rows -= now;
@@ -351,7 +356,7 @@ impl<'a> TextReader<'a> {
                         values.pick(count, positions, bytes(self.loaded.codes), bytes(self.all_codes), &mut vec![]);
                         check_codes(self.loaded.codes[..positions.len()].iter().copied(), self.entries);
                     }
-                    PageValues::Strings(strings) => strings.pick(count, positions, self.loaded.texts, self.strings),
+                    PageValues::Strings(strings) => strings.pick(count, positions, self.loaded.texts, self.strings, self.memory),
                 }
                 self.loaded.codes[self.loaded.present..][..ROWS_PER_STEP].fill(0);
                 return;
@@ -371,7 +376,7 @@ impl<'a> TextReader<'a> {
                     if std::mem::take(&mut self.loaded.has_codes) {
                         pick(ColumnType::Text, self.loaded.dictionary, &self.loaded.codes[..self.loaded.present], self.loaded.texts);
                     }
-                    strings.read(&mut self.loaded.texts[self.loaded.present..][..count], self.strings);
+                    strings.read(&mut self.loaded.texts[self.loaded.present..][..count], self.strings, self.memory);
                 }
             }
             done += n;
@@ -399,6 +404,7 @@ struct Source<'a> {
     /// The ones that are needed, or `None` for all, and how many that is.
     needed: Option<&'a [u32]>,
     count: usize,
+    memory: &'a ReadMemory<'a>,
 }
 
 impl Source<'_> {
@@ -457,7 +463,9 @@ impl Source<'_> {
         let buffers = &mut **buffers;
         let entries = &mut buffers.entries;
         if !std::mem::replace(has_entries, true) {
-            entries.resize(self.dictionary.len() * ty.width() + TEXT_SLACK, 0);
+            let size = self.dictionary.len() * ty.width() + TEXT_SLACK;
+            entries.make_room(size, self.memory);
+            entries.resize(size, 0);
             unsafe { function.run(texts, self.dictionary.len(), entries.as_mut_ptr(), &mut buffers.entry_work)? };
         }
         Ok(entries.as_ptr())
@@ -497,7 +505,7 @@ fn codes(mut content: Content) -> Values {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Error, Schema, Type, limit::QueryMemory, parquet::metadata::PageKind};
+    use crate::{Error, Schema, Type, limit::{QueryMemory, unlimited}, parquet::metadata::PageKind};
     use compiler::Pipelines;
 
     const TEXT: &str = "a string with an address";
@@ -517,7 +525,7 @@ mod tests {
         let pipelines = Pipelines::new(&query.plan, u32::MAX).unwrap();
         let memory = QueryMemory::new(usize::MAX);
         let (kernels, mut buffers) = (TextKernels::new(&pipelines.scan.columns, &memory), TextBuffers::default());
-        let mut reader = TextReader::new(true, pages, &mut buffers, outputs_of(&kernels, &[0]));
+        let mut reader = TextReader::new(true, pages, &mut buffers, outputs_of(&kernels, &[0]), unlimited());
         for (rows, some, expected) in batches {
             let padded = some.map(|some| [some, &[0; ROWS_PER_STEP]].concat());
             let some = padded.as_ref().map(|rows| &rows[..expected.len()]);

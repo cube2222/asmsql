@@ -9,6 +9,9 @@ mod csv;
 mod expressions;
 mod functions;
 mod grouping_sets;
+#[path = "../broken/handmade.rs"]
+#[allow(dead_code)]
+mod handmade;
 mod join_order;
 mod joins;
 mod json;
@@ -28,6 +31,7 @@ mod random_lists;
 mod random_snappy;
 mod random_zstd;
 mod real_files;
+mod reader_memory;
 mod record;
 mod recursion;
 mod s3;

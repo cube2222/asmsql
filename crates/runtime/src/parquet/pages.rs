@@ -1,10 +1,10 @@
 //! Goes through the pages of a column, and decompresses some of them ahead of time.
 
 use super::{
-    content::{PageBuffer, check_size, finished},
+    content::{PageBuffer, check_size, count_decoder, finished},
     metadata::{Codec, Page, PageKind},
 };
-use crate::zstd::{self, Task};
+use crate::{limit::ReadMemory, zstd::{self, Task}};
 use std::{mem::swap, vec::IntoIter};
 
 /// The most pages to decompress at once, and how many compressed blocks they can have.
@@ -13,6 +13,7 @@ const AT_ONCE: usize = compiler::zstd::LANES;
 pub struct Pages<'a> {
     pages: IntoIter<Page<'a>>,
     ahead: &'a mut Ahead,
+    memory: &'a ReadMemory<'a>,
     /// Whether a page wasn't needed before, so maybe others aren't either.
     was_skipped: bool,
 }
@@ -27,9 +28,9 @@ pub struct Ahead {
 }
 
 impl<'a> Pages<'a> {
-    pub fn new(pages: Vec<Page<'a>>, ahead: &'a mut Ahead) -> Self {
+    pub fn new(pages: Vec<Page<'a>>, ahead: &'a mut Ahead, memory: &'a ReadMemory<'a>) -> Self {
         (ahead.next, ahead.end) = (0, 0);
-        Pages { pages: pages.into_iter(), ahead, was_skipped: false }
+        Pages { pages: pages.into_iter(), ahead, memory, was_skipped: false }
     }
 
     /// The dictionary, if there is one. It can only be the first page.
@@ -91,7 +92,8 @@ impl<'a> Pages<'a> {
         let (mut tasks, mut outputs) = (Vec::with_capacity(count), Vec::with_capacity(count));
         for (page, buffer) in pages[..count].iter_mut().zip(&mut self.ahead.buffers) {
             check_size(Codec::Zstd, page.data.len(), page.uncompressed_len);
-            let out = buffer.reserve(page.uncompressed_len);
+            let out = buffer.reserve(page.uncompressed_len, self.memory);
+            count_decoder(Codec::Zstd, page.uncompressed_len, self.memory);
             tasks.push(Task::new(page.around(), out, page.uncompressed_len));
             outputs.push(out);
         }
@@ -107,7 +109,7 @@ impl<'a> Pages<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::parquet::{content::PADDING, metadata::Encoding};
+    use crate::{limit::unlimited, parquet::{content::PADDING, metadata::Encoding}};
 
     /// Pages with 100 rows each, the content of every one, and the bytes that they are in.
     fn pages(count: usize, len: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
@@ -136,7 +138,7 @@ mod tests {
         let all = pages(count, len);
         let padded = padded(&all);
         let (mut ahead, mut buffer) = (Ahead::default(), PageBuffer::default());
-        let mut pages = Pages::new(padded.iter().map(|data| page(data, len, is_sampled)).collect(), &mut ahead);
+        let mut pages = Pages::new(padded.iter().map(|data| page(data, len, is_sampled)).collect(), &mut ahead, unlimited());
         let first = pages.next(&mut buffer);
         let is_done = |page: &Page| page.codec.is_none();
         assert_eq!(is_done(&first), pages.pages.as_slice().first().is_some_and(is_done));
@@ -165,7 +167,7 @@ mod tests {
             let (mut ahead, mut buffer) = (Ahead::default(), PageBuffer::default());
             // Buffers are used again for the next morsel.
             for _ in 0..2 {
-                let mut pages = Pages::new(padded.iter().map(|data| page(data, 5000, false)).collect(), &mut ahead);
+                let mut pages = Pages::new(padded.iter().map(|data| page(data, 5000, false)).collect(), &mut ahead, unlimited());
                 for (i, (content, data)) in all.iter().enumerate() {
                     if skipped.contains(&i) {
                         assert_eq!(pages.skip(150), if i == 10 { 150 - 100 } else { 50 });
@@ -174,7 +176,7 @@ mod tests {
                     assert_eq!(pages.skip(99), 99);
                     let page = pages.next(&mut buffer);
                     if page.codec.is_none() {
-                        assert!(page.data == content && page.data.as_ptr() == buffer.reserve(0), "page {i} without {skipped:?}");
+                        assert!(page.data == content && page.data.as_ptr() == buffer.reserve(0, unlimited()), "page {i} without {skipped:?}");
                     } else {
                         assert!(page.data == data, "page {i} without {skipped:?}");
                     }

@@ -16,6 +16,7 @@ use crate::{
     bound::{Bound, Start, TextBound},
     broken::{reading, require},
     extremes::Extremes,
+    limit::{Counted, ReadMemory},
     sample,
     schedule::{Fetch, Fetched, Stop},
     sink::{BATCH, Sink},
@@ -45,7 +46,13 @@ pub struct Buffers {
     numbers: ColumnBuffers,
     text: TextBuffers,
     lists: ListBuffers,
+    /// For the headers of its pages, and for everything that doesn't depend on the file.
+    pages: Counted,
+    fixed: Counted,
 }
+
+/// About how much everything takes that a thread keeps for a column, whatever is in the file: the values of a batch in all forms that they have on the way.
+const FIXED: usize = 100 << 10;
 
 /// One or more files. They can have their columns in a different order.
 #[derive(Clone)]
@@ -344,6 +351,7 @@ impl ParquetTable {
         data: &Fetched,
         columns: &TextKernels,
         buffers: &mut Vec<Buffers>,
+        memory: &ReadMemory,
         sink: &mut impl Sink,
         stop: &Stop,
     ) -> Result<()> {
@@ -360,13 +368,14 @@ impl ParquetTable {
             let column = &self.columns[*number];
             let in_file = &column.files[morsel.file];
             let place = Place { file, column };
+            let Buffers { numbers, text, lists, pages: counted, fixed } = buffers;
+            fixed.grow_to(FIXED, memory);
             let levels = HasLevels { repetition: in_file.nesting.is_some(), definition: in_file.optional || in_file.nesting.is_some() };
-            let mut pages = reading(|| place.to_string(), || row_group.pages(in_file.leaf, levels, bytes))?;
+            let mut pages = reading(|| place.to_string(), || row_group.pages(in_file.leaf, levels, bytes, counted, memory))?;
             // How many values a list has is at the start of each page.
             let only_levels = in_file.nesting.is_some() && columns.needs(outputs) == Needs::Count;
             pages.iter_mut().for_each(|page| page.is_sampled = morsel.places.is_some() || only_levels);
             let kind = if let Some(nesting) = &in_file.nesting {
-                let Buffers { numbers, text, lists } = buffers;
                 let of = std::iter::successors(values_of(column.ty), |ty| values_of(*ty)).last().expect("it's a list");
                 let needs = columns.needs(outputs);
                 let values = if of.is_text() {
@@ -374,16 +383,16 @@ impl ParquetTable {
                         Needs::Found { wanted: ConstantItem::Bytes(text), .. } if nesting.lists.len() == 1 => (Some(columns.is_same(outputs[0], text)), None, ColumnType::Int32),
                         _ => (None, None, ColumnType::Text),
                     };
-                    Values::Text(Box::new(TextReader::new(false, pages, text, vec![output])))
+                    Values::Text(Box::new(TextReader::new(false, pages, text, vec![output], memory)))
                 } else {
-                    Values::Numbers(Box::new(ColumnReader::new(of.stored(), in_file.physical, in_file.unit, false, pages, numbers)))
+                    Values::Numbers(Box::new(ColumnReader::new(of.stored(), in_file.physical, in_file.unit, false, pages, numbers, memory)))
                 };
-                ReaderKind::Lists(Box::new(ListReader::new(column.ty, nesting, values, lists, needs, columns, outputs)))
+                ReaderKind::Lists(Box::new(ListReader::new(column.ty, nesting, values, lists, needs, columns, outputs, memory)))
             } else if column.ty.is_text() {
-                ReaderKind::Text(Box::new(TextReader::new(in_file.optional, pages, &mut buffers.text, outputs_of(columns, outputs))))
+                ReaderKind::Text(Box::new(TextReader::new(in_file.optional, pages, text, outputs_of(columns, outputs), memory)))
             } else {
                 let InFile { physical, unit, optional, .. } = *in_file;
-                ReaderKind::Numbers(Box::new(ColumnReader::new(column.ty.stored(), physical, unit, optional, pages, &mut buffers.numbers)))
+                ReaderKind::Numbers(Box::new(ColumnReader::new(column.ty.stored(), physical, unit, optional, pages, numbers, memory)))
             };
             readers.push(Reader { kind, next: 0, place });
         }

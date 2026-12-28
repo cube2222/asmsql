@@ -61,7 +61,7 @@ pub use storage::{BoxFuture, Bytes, End, LocalFile, Storage};
 use batch::{OfTable, TableKernel, TextKernels};
 use broken::catch;
 use compiler::{Kind, Pipelines, Scan, SortedGroups, Statement};
-use limit::QueryMemory;
+use limit::{QueryMemory, ReadMemory};
 use program::Execution;
 use record::Record;
 use s3::S3;
@@ -545,10 +545,10 @@ impl Engine {
             }
             Table::Union(_) | Table::Unnest(_) => unreachable!("only what they are made of is read here"),
         }
-        let start = || Ok((start()?, self.column_buffers.lock().unwrap().pop().unwrap_or_default()));
-        let workers = schedule::run_workers(threads, ready, stop, start, |(sink, buffers), morsel| match (table, morsel) {
+        let start = || Ok((start()?, self.column_buffers.lock().unwrap().pop().unwrap_or_default(), ReadMemory::new(memory)));
+        let workers = schedule::run_workers(threads, ready, stop, start, |(sink, buffers, memory), morsel| match (table, morsel) {
             (Table::Memory(table), Morsel::Memory(rows)) => table.run(rows, kernels, sink, stop),
-            (Table::Parquet(table), Morsel::Parquet(morsel, data)) => table.run(morsel, &data, kernels, &mut buffers.parquet, sink, stop),
+            (Table::Parquet(table), Morsel::Parquet(morsel, data)) => table.run(morsel, &data, kernels, &mut buffers.parquet, memory, sink, stop),
             (Table::Lines(_), Morsel::Lines(morsel, data)) => {
                 let lines = lines.as_ref().expect("the scan has started");
                 lines.run(morsel, data, &mut buffers.lines, sink, stop)
@@ -559,7 +559,7 @@ impl Engine {
             // If it panicked, the queue ended early, and the result would be missing rows.
             self.io.block_on(fetching).unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()));
         }
-        let (sinks, mut buffers): (Vec<S>, Vec<_>) = workers?.into_iter().unzip();
+        let (sinks, mut buffers): (Vec<S>, Vec<_>) = workers?.into_iter().map(|(sink, buffers, _)| (sink, buffers)).unzip();
         self.column_buffers.lock().unwrap().append(&mut buffers);
         Ok(sinks)
     }

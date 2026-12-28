@@ -1,6 +1,6 @@
 # Joins and subqueries
 
-How queries over several tables run, and what subqueries become. `sqlasm --record "<query>"` shows what happens in which order.
+`sqlasm --record "<query>"` shows what happens in which order.
 
 ## The main idea
 
@@ -28,14 +28,14 @@ The numbers are from [TPC-H's tables](../development.md#data-and-tools) at scale
 1. **Splitting the conditions.** Those about a single table filter it. Equalities between tables become **keys**. All others are checked as soon as a row has a single match in each of their tables, or at the end if there can be several.
 2. **Choosing the next table.** It's the one with the fewest rows left, after its filter and lookups. So the largest one comes last, and is never stored. Every table is read once in any order, so a wrong choice only means that some rows are stored for nothing. A table can only be stored if a single other one can look up its rows. `orders` has a key for `customer` and one for `lineitem`, so it has to wait until `customer` is done. If the joins form a cycle, a key is left out and compared later.
 3. **Storing it,** with only the columns that something needs later. For `customer`, that's none. If the query returned the customer's name, each order would keep the number of its customer. Rows with the same key are next to each other. They are found by subtracting the smallest key if there are no gaps, with a bitmap if there are few, and otherwise in a hash table.
-4. **Looking up.** Generated code finds the keys of up to 2,048 rows at once. That says which rows are left, and the number of each match. Stored tables can also filter others with the same key, and row groups without a possible match are skipped.
-5. **Copying.** The rows of the last table are combined with their matches, as lists of row numbers. Columns are fetched once something asks for them. The rest of the query is compiled as if a single table had all columns, so grouping and sorting don't have to know about joins.
+4. **Looking up.** Generated functions, called **kernels**, find the keys of up to 2,048 rows at once. That says which rows are left, and the number of each match. Stored tables can also filter others with the same key, and row groups without a possible match are skipped.
+5. **Copying.** The rows of the last table are combined with their matches, as lists of row numbers. Columns are fetched once something asks for them. The rest of the query sees a single table with all columns, and doesn't have to know about joins.
 
 **How many rows are left** comes from file footers, and from samples of about [16,000 rows](../../crates/runtime/src/sample.rs). The filter really runs on these, and the keys that are left are looked up in stored tables. A sample is only taken if a wrong choice could cost more. Storing the 150,000 customers takes [about as long as a sample](../../crates/runtime/src/joins/mod.rs), so that happens right away.
 
 **Joins that aren't inner ones** are **links**. They connect two groups of tables, and each group can be read in any order. Either side can be stored:
 
-- **The right one:** the left one looks up its rows, and keeps those with a match, those without one, or all.
+- **The right one:** the left one looks up its rows, and keeps those with a match, without one, or all.
 - **The left one:** the right one isn't stored, but marks the rows that it finds. Then the stored rows are read again. For outer joins, the right side can also come last, followed by the rows without a match.
 
 ## How subqueries run
@@ -47,31 +47,50 @@ In expressions, the first of these that's possible is taken:
 3. **A table grouped by its own keys,** if only equalities connect it. `(SELECT max(y) FROM b WHERE b.k = a.k)` becomes a join with `SELECT k, max(y) FROM b GROUP BY k`.
 4. **A table for all different values that the outer rows have.** These rows are stored first, and everything in the subquery is grouped by the values.
 
-Those in `FROM` also become more tables in the join, or one of their own.
+Those in `FROM` also become tables in the join, or one of their own.
 
 **A statement is then several queries** that read each other's results. The planner picks one whose inputs are all there, called a **part**. Its result is stored in memory, and the rest is planned again. If it's a constant, the front end starts over, as if somebody had typed the value.
 
-**Outer tables can filter a subquery.** If one has a condition and shares a key with the subquery, it's read first, but only up to a limit. If few rows are left, their keys filter the subquery's tables before these are grouped.
+**Outer tables can filter a subquery.** If one has a condition and shares a key with the subquery, it's read first, but only up to a limit. If few rows are left, their keys filter the subquery's tables before grouping.
 
 ## What's decided while the query runs, and from what
 
 - **Next table:** stored tables, footers and samples
-- **How keys are found:** range and gaps of the stored keys
+- **Kind of table:** range and gaps of its keys
 - **Order of filters and lookups:** measured time per removed row
 - **Bloom filter before a hash table:** share of keys found, then measured time
 - **Grouping before the lookups:** measured time
 - **Grouping by a stored row instead of its texts:** number of rows left
-- **Reading several small tables at once:** their sizes
-- **Filtering a subquery by an outer table:** its number of rows
+- **Reading small tables at once:** their sizes
+
+## What's compiled at runtime
+
+Planning only makes pipelines, which are lists of loops. The first thread with a batch generates the code, and all others wait. `sqlasm --timing` counts 24 kernels for the example, in about 1 ms.
+
+**Shared by all queries:**
+
+- **Finding keys.** Each kind of table has its own kernels, so they're picked once a stage is finished. For text or several numbers, they are made for the shape of the key: how many numbers, and where texts are. All others get everything as arguments, such as the smallest key.
+- **Checking Bloom filters, listing the rows of keys, and fetching values** by row number.
+
+**For a single stage:**
+
+- **Making keys** to store or look up, with calculations, and without nulls.
+- **Conditions,** also about several tables, with their constants.
+- **The rest of the query,** once all other tables are stored. It's specialized for the exact bounds of their values.
+- **Grouping before the lookups,** once a thread tries it.
+
+There's another version for batches with nulls.
+
+**Plain Rust** fills all tables and Bloom filters, with hashes from a kernel. It also puts rows with the same key together, marks rows, and searches in ranges.
 
 ## What must never break
 
 Mistakes here silently give wrong results:
 
-- **Estimates only decide about speed.** `Facts` keeps them apart from the most rows that are possible and the bounds of values, which are certain. These decide how many bits a sum gets, and which checks are left out.
+- **Estimates only decide about speed.** `Facts` keeps them apart from what's certain: the most rows there can be, and the bounds of values. These decide how many bits a sum gets, and which checks are left out.
 - **A table may only filter another one if rows without a match are never needed.** In `a LEFT JOIN b`, `b` can't filter `a`. That's also true for skipping row groups.
 - **Every condition is checked somewhere,** including keys that were left out. For inner joins, `build/across.rs` decides where.
-- **All lists of stages that `Joins::is_valid` accepts give the same rows.** Random tests try many of them.
+- **All lists of stages that `Joins::is_valid` accepts give the same rows.**
 - **A key is the same number or text in all of its tables.** Null is never found, `NaN` equals `NaN`, and 0 equals -0.
 - **"No match" is a number, too.** It comes after those of all keys, and stands for a row where every column is null.
 - **In subqueries,** `count` of nothing is 0, `NOT IN` is never true with a null in the list, and a null among the outer values matches itself.
@@ -87,9 +106,9 @@ Mistakes here silently give wrong results:
 ## Where things are
 
 - `crates/compiler/src/front_end/`: `subqueries.rs`, `level.rs`, `tables.rs`
-- `crates/compiler/src/optimizer/`: the planner, `narrow.rs`, `outer_first.rs`
+- `crates/compiler/src/optimizer/`: `mod.rs`, `narrow.rs`, `outer_first.rs`
 - `crates/compiler/src/optimizer/joins/`: `split.rs`, `rule.rs`, `progress.rs`
 - `crates/compiler/src/build/`: `joins.rs`, `links.rs`, `across.rs`
-- `crates/compiler/src/finder.rs`: generates the lookups
+- `crates/compiler/src/finder.rs` and `crates/runtime/src/kernels.rs`: shared kernels
 - `crates/runtime/src/program.rs` runs parts, and `crates/runtime/src/joins/` stages
 - `crates/runtime/tests/queries/`: `joins.rs`, `join_order.rs`, `subqueries.rs`

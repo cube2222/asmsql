@@ -1217,6 +1217,17 @@ fn conditions_of_joins() {
             format!("SELECT d.id, (SELECT count(b.id) FROM a LEFT JOIN b ON a.k = b.k AND b.m = d.m AND {condition} WHERE a.id = d.id) FROM d"),
         ]);
     }
+    // Names from outside in a join whose rows can be missing after another one. Rows of the last table stay for each row of the query around it.
+    for join in ["RIGHT JOIN", "FULL JOIN"] {
+        queries.extend([
+            format!("SELECT id, (SELECT count(*) FROM d JOIN b ON d.k = b.k AND a.s IS NULL {join} c ON d.k = c.k) FROM a"),
+            format!("SELECT id, (SELECT count(*) + count(b.x) FROM d LEFT JOIN b ON d.k = b.k AND b.x < a.x {join} c ON d.k = c.k) FROM a"),
+            format!("SELECT id, (SELECT count(*) + count(d.x) FROM e, d JOIN b ON d.k = b.k AND d.x < a.x {join} c ON d.k = c.k WHERE e.id < 3) FROM a"),
+            format!("SELECT id, (SELECT count(*) + count(t.k) FROM (SELECT k FROM d WHERE d.x > a.x) AS t {join} c ON c.k = t.k) FROM a"),
+            format!("SELECT id, (SELECT count(*) FROM d JOIN b ON d.k = b.k AND a.x > 5 {join} c ON d.k = c.k AND c.x < a.x JOIN e ON e.id = c.id) FROM a"),
+            format!("SELECT id FROM a WHERE NOT EXISTS (SELECT * FROM d SEMI JOIN b ON d.k = b.k AND a.x > 5 {join} c ON d.k = c.k WHERE c.x > 25)"),
+        ]);
+    }
     compare_fixed("conditions of joins", &queries.iter().map(String::as_str).collect::<Vec<_>>());
 }
 

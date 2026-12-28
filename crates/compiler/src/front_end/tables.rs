@@ -219,22 +219,31 @@ impl<'a> Joined<'a> {
 
     /// `before` are those before it in `FROM`, which are combined with these. `is_inner` says whether all joins in `FROM` are.
     fn resolve(&self, mut before: Option<Tables>, inputs: &mut Inputs, around: Around, is_inner: bool) -> Result<Tables> {
+        // Where a join keeps rows of its right side without a match, they are combined with each row of the tables before these. So those can't be on its left side.
+        let ends_alone = |number: usize| self.joins[number..].iter().any(|join| join.is_swapped || join.keeps_right());
         let mut all = match &before {
             Some(left) if let Some(lateral) = self.first.lateral(left, &[], inputs, around, [is_inner, true])? => {
+                if ends_alone(0) {
+                    return unsupported("`RIGHT JOIN` or `FULL JOIN` after a subquery that uses the tables before it");
+                }
                 before = None;
                 lateral.joined(false, inputs)
             }
             _ => self.first.resolve(inputs, around, is_inner)?,
         };
         if let (Some(outer), Some(_)) = (around.outer, &before)
+            && !ends_alone(0)
             && let Some(links) = outer.links()
         {
             all = before.take().expect("it was there just now").with(all).filtered(Some(links));
         }
-        for join in &self.joins {
+        let mut all_before = before;
+        for (number, join) in self.joins.iter().enumerate() {
+            let mut none = None;
+            let before = if ends_alone(number + 1) { &mut none } else { &mut all_before };
             let left = before.iter().cloned().chain([all.clone()]).reduce(Tables::with).expect("there's at least one");
             if join.keeps_rows() && let Some(Lateral { left, right, .. }) = join.table.unnested(&left, true, inputs, around)? {
-                before = None;
+                *before = None;
                 all = left.with(right);
                 continue;
             }
@@ -246,23 +255,23 @@ impl<'a> Joined<'a> {
                 Some(_) if join.is_swapped || join.keeps_right() => return unsupported("`RIGHT JOIN` or `FULL JOIN` with a subquery that uses the tables before it"),
                 Some(_) if join.kind.is_some() && matches!(join.table.of, SourceKind::Unnest(_)) => return unsupported("outer joins with `unnest` of the tables before it, unless the condition is `true`"),
                 Some(lateral @ Lateral { best: Some(_), .. }) => {
-                    before = None;
+                    *before = None;
                     let all = lateral.joined(join.keeps_rows(), inputs);
                     // Its own condition is about the row that was found.
                     let on = if let (true, JoinConstraint::On(on)) = (has_own_filter, join.condition) { Some(passes(on, &mut all.scope(around))?) } else { None };
                     all.filtered(on)
                 }
                 Some(Lateral { left, right, on, .. }) => {
-                    before = None;
-                    join.resolve(&mut before, left, right, on, inputs, around)?
+                    *before = None;
+                    join.resolve(before, left, right, on, inputs, around)?
                 }
                 None => {
                     let right = join.table.resolve(inputs, around, is_inner)?;
-                    join.resolve(&mut before, all, right, None, inputs, around)?
+                    join.resolve(before, all, right, None, inputs, around)?
                 }
             };
         }
-        Ok(match before {
+        Ok(match all_before {
             Some(before) => before.with(all),
             None => all,
         })
@@ -573,6 +582,7 @@ impl Join<'_> {
         let has_values = |side: &Tables| side.tree.tables().contains(&table);
         let is_full = self.keeps_right();
         let side = if self.is_swapped { &mut *right } else { &mut *left };
+        let of_side = inputs.columns_of(&side.tree.tables());
         if !is_full
             && !has_values(side)
             && let Some(first) = before.take_if(|before| has_values(before))
@@ -589,8 +599,10 @@ impl Join<'_> {
             (true, _) if is_full => unsupported(format!("`{}` in a subquery, together with names of the query around it", self.condition_text())),
             (false, _) => self.with_copied_values(outer, [left, right], on, links, inputs),
             (true, _) if self.is_swapped => {
-                *side = side.clone().filtered(links);
-                Ok(on)
+                // What the rows of the other side need only decides about matches.
+                let (own, others): (Vec<Expr>, Vec<Expr>) = conditions_of(&links).into_iter().partition(|link| !link.column_numbers().is_disjoint(&of_side));
+                *side = side.clone().filtered(all(own));
+                Ok(all(on.into_iter().chain(others).collect()))
             }
             (true, _) => Ok(all(on.into_iter().chain(links).collect())),
         }

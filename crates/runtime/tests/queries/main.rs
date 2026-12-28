@@ -8,6 +8,7 @@ mod calculated_regex;
 #[allow(dead_code)]
 mod changes;
 mod common;
+mod conveniences;
 mod csv;
 mod dates;
 mod expressions;

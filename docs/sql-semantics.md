@@ -25,6 +25,38 @@ What PostgreSQL, DuckDB, DataFusion and we do where SQL leaves room, or where en
 - **Nulls last, in both directions:** `ORDER BY x DESC LIMIT 10` should return the ten largest values, and not ten nulls.
 - **Rows in the order of the file:** people expect the first 10 lines from `LIMIT 10`, and the same query should always return the same rows.
 
+**Names from the same `SELECT`:**
+
+| | PostgreSQL | DuckDB | DataFusion | Ours |
+|---|---|---|---|---|
+| `SELECT a + 1 AS b, b * 2`, also in `WHERE`, aggregates, window functions and subqueries | Error | Works | Error | Works |
+| The same if a table has a column `b` | The column | The column | The column | The column |
+| The same if only the query around it has one | The column | The new `b` | The column | The column |
+| `SELECT b * 2, a + 1 AS b` | Error | Error | Error | Error |
+| `SELECT (SELECT ...) AS b, b * 2` | Error | Error | Error | Works |
+| `GROUP BY b + 1` | Error | Error | Works | Works |
+| Two items called `b`, in `WHERE b > 5` | Error | The last one | Error | The last one |
+| The same in `HAVING`, `QUALIFY` and `ORDER BY` | Error | The last one | Error | The first one |
+
+- **A column always comes before such a name,** because that's what it means in standard SQL. So a query from PostgreSQL returns the same with us.
+
+**Columns and groups:**
+
+| | PostgreSQL | DuckDB | DataFusion | Ours |
+|---|---|---|---|---|
+| `* EXCLUDE (b)` if several tables have a `b` | - | Leaves out all of them | Error | Like DuckDB |
+| `* REPLACE (0 AS b)` if several tables have a `b` | - | Replaces one, and drops the other | Error | Error |
+| `* REPLACE (0 AS z)` without a column `z` | - | Error | Ignored | Error |
+| `* RENAME (y AS z)` without a column `y` | - | Ignored | No `RENAME` | Error |
+| `* ILIKE 'a%'` | - | Works | Ignored | Works |
+| `HAVING max(COLUMNS(*)) > 0` | - | Error | - | Works, if it's true for all of them |
+| `SELECT a, a + sum(b) ... GROUP BY ALL` | - | Error | Works | Works |
+| `SELECT 5, sum(b) ... GROUP BY ALL` without any rows | - | One row | No rows | No rows |
+| `SELECT 5 ... GROUP BY ALL` | - | A row for each row | One row | One row |
+| `GROUP BY ALL` with a window function | - | Error, unless it has an aggregate | The same | Works |
+
+- **`GROUP BY ALL` is the same as writing down everything that has neither an aggregate nor a window function.** That includes constants.
+
 ## Numbers
 
 | | PostgreSQL | DuckDB | DataFusion | Ours |
@@ -55,9 +87,11 @@ What PostgreSQL, DuckDB, DataFusion and we do where SQL leaves room, or where en
 | `regr_r2`, if only `y` is always the same | 1 | 1 | Null | 1 |
 | `approx_quantile` | - | Approximate | Approximate, with another name | Exact |
 | `approx_count_distinct` | - | Approximate | Approximate, with another name | Exact with groups, or below 8M rows. Otherwise, the usual error is 0.81% |
+| `0x1F`, `0b101` | 31, 5 | 0, with the names `x1F` and `b101` | `1f`, 0 | 31, 5 |
 | `true = 1` | Error | Works | Error | Error |
 | `sum` of true and false | Error | Counts what's true | Error | Counts what's true |
 
+- **`hash(x)`** is a `BIGINT` with 62 bits and never negative, because we have no unsigned integers. DuckDB's has 64 bits and other values. Null has a hash as well, in both.
 - **`/` and `avg` return floats,** because `1 / 3` has no exact decimal form. So there's infinity, too. The sum below an average stays exact until the end.
 - **A quantile goes by the fraction as it's written.** With floats, 0.07 * 100 is a bit more than 7, so PostgreSQL takes the 8th value.
 - **`approx_quantile` has the type of the values,** as in DuckDB. So the one between 2 and 4 is 3, and between 1 and 2 it's 2.
@@ -253,7 +287,7 @@ DataFusion has no JSON type.
 | `IGNORE NULLS` | Error | In the brackets | Both | Both |
 | `count(DISTINCT x) OVER` a partition | Error | Works | Works | Works |
 | The same with an order | Error | Works | Works | Not supported |
-| An alias from `SELECT` in `PARTITION BY` | Error | Works | Error | Error |
+| An alias from `SELECT` in `PARTITION BY` | Error | Works | Error | Works |
 | Frames whose size depends on the row | Error | Works | Error | Not supported |
 | `median` in a sliding frame | Error | Works | Works | Not supported |
 | A running sum that's too large in between | Works | Works | Wraps around | Error |

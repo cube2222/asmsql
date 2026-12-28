@@ -43,4 +43,21 @@ Tried on 2026-12-28 with PostgreSQL 18, DuckDB 2.0.1 and DataFusion 56:
 2. `generate_series` and `range`, measured against DuckDB for a billion rows, and in joins that fill the gaps of a time series.
 3. `filename`, several statements, views, `DESCRIBE` and `EXPLAIN`.
 
-**State:** designed, not started. (2026-12-28)
+## Results
+
+**Step 1 is done** (2026-12-28). Tests are in `conveniences.rs` and `by_hand/conveniences.sql`, and what others do is in [sql-semantics.md](../sql-semantics.md#order-and-names).
+
+- **Names from the same `SELECT`** are looked up in the scope (`Results` in `front_end/expression.rs`), and not replaced in the text. So subqueries, aggregates and window functions can use them, and a name in there can't suddenly mean the column of another table. The order is: a column of the tables, a column of the queries around it, an item of the same `SELECT`, and then one of those further out.
+- **`COLUMNS`** has to become several expressions before anybody looks for aggregates. So it's replaced in the syntax tree once the tables are known, and the statement is resolved again, as for aggregates that belong further out (`front_end/star.rs`). That's kept for when the rest is planned again.
+- **`* LIKE`** and `FROM` first are changed before parsing, because the parser only knows a part of that.
+- **`hash`** is calculated with SIMD in the pipeline, with the hash that groups use. **`md5`** has a kernel of its own. For all lines of TPC-H at scale factor 1, in turns with DuckDB, while others used the machine as well:
+
+  | `max(...)` of | Ours | DuckDB |
+  |---|---|---|
+  | `md5(l_comment)` | 158 ms | 250 ms |
+  | `hash(l_orderkey)` | 9.5 ms | 21 ms |
+  | `hash(l_orderkey, l_partkey, l_suppkey)` | 19 ms | 42 ms |
+  | `hash(l_comment)` | 24 ms | 71 ms |
+- **Not done:** `COLUMNS` with a lambda function, `*COLUMNS(*)` as several arguments, `COLUMNS(t.* EXCLUDE (a))`, `* GLOB` and `* SIMILAR TO`. Clear errors, and rare.
+
+**State:** step 1 is done, and steps 2 and 3 are open.

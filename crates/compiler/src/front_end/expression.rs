@@ -1,6 +1,6 @@
 //! Turns expressions in SQL into typed ones.
 
-use super::{Columns, Output, best_rows::{self, Which}, days, grouping::Keys, intervals, json, level::Level, lists, outside::is_name, pairs, quantiles::{self, Quantiles}, sort_key, subqueries::{self, Around}, tables::TableScope, types, unnest, unsupported, windows};
+use super::{Columns, Output, best_rows::{self, Which}, days, grouping::Keys, intervals, json, level::Level, lists, outside::is_name, pairs, quantiles::{self, Quantiles}, sort_key, star::Star, subqueries::{self, Around}, tables::TableScope, types, unnest, unsupported, windows};
 use crate::{
     Aggregate, Arithmetic, CalculatedLike, CalculatedRegex, Case, Comparison, ConstantText, Error, Expr, ExprKind, FloatFunction, Regex, Result, RowFunction, SortKey, Spread, TextFunction, TextOfRows, Trim, Type, json_values::Form, parse_text,
     text::cannot_convert,
@@ -19,10 +19,50 @@ pub trait Scope<'a> {
     /// The column of the input that has the value of this expression. `None` if it has to be calculated.
     fn column(&mut self, expr: &ast::Expr) -> Result<Option<Expr>>;
 
-    /// What `*` stands for, or the same for a single table.
-    fn all(&self, _table: Option<&Ident>) -> Result<Columns> {
+    /// What `*` stands for. Columns that it replaces are still there.
+    fn all(&self, _star: &Star) -> Result<Columns> {
         unsupported("`*` without a table")
     }
+
+    /// The items of the same `SELECT` whose names it can use.
+    fn results(&mut self) -> Option<&mut Results<'a>> {
+        None
+    }
+}
+
+/// The first items of a `SELECT`. An expression can use their names: `SELECT a + 1 AS b, b * 2`. As in DuckDB, those are the items before it, and all of them for
+/// the rest of the query. A column with that name comes first, also one of the query around this one, because that's what it means in standard SQL.
+#[derive(Clone, Copy, Default)]
+pub struct Results<'a> {
+    pub items: &'a [ast::SelectItem],
+    pub count: usize,
+}
+
+impl<'a> Results<'a> {
+    /// What a name stands for, and the number of the item. If several ones have it, that's the last one.
+    pub fn find(&self, name: &ast::Expr) -> Option<(&'a ast::Expr, usize)> {
+        let ast::Expr::Identifier(name) = name else { return None };
+        self.items[..self.count].iter().enumerate().rev().find_map(|(number, item)| match item {
+            ast::SelectItem::ExprWithAlias { expr, alias } if alias.value.eq_ignore_ascii_case(&name.value) => Some((expr, number)),
+            _ => None,
+        })
+    }
+}
+
+/// Does something while only the first items can be used by their names.
+pub fn with_results<'a, S: Scope<'a> + ?Sized, T>(scope: &mut S, count: usize, run: impl FnOnce(&mut S) -> T) -> T {
+    let before = scope.results().map(|results| std::mem::replace(&mut results.count, count));
+    let result = run(scope);
+    scope.results().into_iter().zip(before).for_each(|(results, before)| results.count = before);
+    result
+}
+
+/// The value of an item of the same `SELECT`, given its name.
+pub fn aliased<'a>(name: &ast::Expr, scope: &mut dyn Scope<'a>) -> Result<Expr> {
+    let found = scope.results().and_then(|results| results.find(name));
+    let Some((expr, number)) = found else { return Err(Error::UnknownColumn(name.to_string())) };
+    // Each use has a copy of it, so a few items that use the one before twice would already be huge.
+    with_results(scope, number, |scope| expression(expr, scope)).and_then(checked_size)
 }
 
 /// The keys and aggregates of each group, which are the columns of `Plan::Aggregate`. Collects the
@@ -74,6 +114,14 @@ impl<'a> Scope<'a> for GroupScope<'a> {
     }
 
     fn column(&mut self, expr: &ast::Expr) -> Result<Option<Expr>> {
+        let context = self.table.around().context;
+        if !context.is_about_columns()
+            && self.table.results().is_some_and(|results| results.find(expr).is_some())
+            && let Err(Error::UnknownColumn(_)) = context.only_columns(|| self.table.column(expr))
+        {
+            // It can have aggregates in it.
+            return aliased(expr, self).map(Some);
+        }
         if let ast::Expr::Function(function) = expr
             && is_aggregate(function)
         {
@@ -87,7 +135,7 @@ impl<'a> Scope<'a> for GroupScope<'a> {
         {
             self.table.check_place(function)?;
             let keys = &self.keys;
-            return keys.grouping(expr, function, |key| Ok(keys.find(key, &expression(key, &mut self.table)?, &self.table))).map(Some);
+            return keys.grouping(expr, function, |key| Ok(keys.find(key, &context.only_columns(|| expression(key, &mut self.table))?, &self.table))).map(Some);
         }
         match expr {
             _ if is_name(expr) && let Some(column) = json::column(expr, &mut self.table)? => {
@@ -107,14 +155,21 @@ impl<'a> Scope<'a> for GroupScope<'a> {
         }
     }
 
-    fn all(&self, table: Option<&Ident>) -> Result<Columns> {
+    fn all(&self, star: &Star) -> Result<Columns> {
         let key = |output: Output| {
+            if star.replacement(&output.name).is_some() {
+                return Ok(output);
+            }
             let name = ast::Expr::Identifier(Ident::new(output.name.clone()));
             let key = self.keys.find(&name, &output.expr, &self.table).ok_or(Error::NotGrouped(output.name))?;
             Ok(Output { expr: key, name: name.to_string() })
         };
-        let Columns { supported, unsupported } = self.table.all(table)?;
+        let Columns { supported, unsupported } = self.table.all(star)?;
         Ok(Columns { supported: supported.into_iter().map(key).collect::<Result<_>>()?, unsupported })
+    }
+
+    fn results(&mut self) -> Option<&mut Results<'a>> {
+        self.table.results()
     }
 }
 
@@ -145,12 +200,16 @@ impl<'a> Scope<'a> for AliasScope<'_, 'a> {
         }
         match alias {
             Some(alias) if self.alias_first => Ok(Some(alias)),
-            Some(alias) => match self.input.column(expr) {
+            Some(alias) => match self.input.around().context.only_columns(|| self.input.column(expr)) {
                 Err(Error::UnknownColumn(_)) => Ok(Some(alias)),
                 column => column,
             },
             None => self.input.column(expr),
         }
+    }
+
+    fn results(&mut self) -> Option<&mut Results<'a>> {
+        self.input.results()
     }
 }
 
@@ -234,11 +293,7 @@ fn any_expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
                 None => predicate(&case.condition, scope),
             };
             let conditions: Vec<Expr> = conditions.iter().map(condition).collect::<Result<_>>()?;
-            let cases: Vec<(Expr, Expr)> = conditions.into_iter().zip(values).collect();
-            if let Some(text) = Expr::choice(&cases, &otherwise) {
-                return Ok(text);
-            }
-            cases.into_iter().rev().try_fold(otherwise, |rest, (condition, value)| checked_size(Expr::case_if_needed(condition, value, rest)))
+            first_true(conditions.into_iter().zip(values).collect(), otherwise)
         }
         ast::Expr::Substring { expr: value, substring_from, substring_for, .. } => {
             let value = text(expr, value, scope)?;
@@ -291,6 +346,14 @@ fn any_expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
         ast::Expr::Cast { kind: CastKind::TryCast | CastKind::SafeCast, expr: value, data_type, format: None } => types::try_cast(expression(value, scope)?, sql_type(data_type)?),
         _ => unsupported(expr),
     }
+}
+
+/// The value of the first condition that's true, or the last one.
+fn first_true(cases: Vec<(Expr, Expr)>, otherwise: Expr) -> Result<Expr> {
+    if let Some(text) = Expr::choice(&cases, &otherwise) {
+        return Ok(text);
+    }
+    cases.into_iter().rev().try_fold(otherwise, |rest, (condition, value)| checked_size(Expr::case_if_needed(condition, value, rest)))
 }
 
 fn binary(expr: &ast::Expr, left: &ast::Expr, op: &BinaryOperator, right: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
@@ -488,6 +551,11 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
             };
             types::concat(arguments.iter().filter(|part| !is_null(part)).collect::<Vec<_>>().iter().map(part).collect::<Result<_>>()?)
         }
+        ("if", [condition, then, otherwise]) => {
+            let mut values = alternatives(&[Some(then), Some(otherwise)], scope)?.into_iter();
+            let (then, otherwise) = (values.next().expect("there are two"), values.next().expect("there are two"));
+            first_true(vec![(predicate(condition, scope)?, then)], otherwise)
+        }
         ("nullif", [value, other]) => {
             let (condition, value) = (comparison(value, Comparison::Eq, other, scope)?, expression(value, scope)?);
             Ok(Expr::case_if_needed(condition, Expr::null(value.ty), value))
@@ -541,7 +609,7 @@ fn strings<const N: usize>(arguments: &[ast::Expr]) -> Option<[String; N]> {
     texts.try_into().ok()
 }
 
-fn invalid<T>(pattern: &str, reason: String) -> Result<T> {
+pub fn invalid<T>(pattern: &str, reason: String) -> Result<T> {
     unsupported(format!("the regular expression `{pattern}`: {reason}"))
 }
 

@@ -14,11 +14,12 @@
 
 use super::{
     AliasScope, Body, Clauses, Columns, NoColumns, Output,
-    expression::{Scope, expression, is_count, not, passes, predicate},
+    expression::{Results, Scope, aliased, expression, is_count, not, passes, predicate},
     level::Level,
     numbers::{Number, Unnests, is_number, rows_of, values_of},
     outside::{is_name, known, name_outside, names, seen_from_outside},
     recursion::{self, Round},
+    star::Expanded,
     tables::{Inputs, inner},
     outputs_of, types, unnest, unsupported, walk::walk,
 };
@@ -340,7 +341,7 @@ impl Joining<'_, '_> {
         let outer = Direct(RefCell::new(scope));
         let around = Around { context, named: &clauses.named, outer: Some(&outer), level: None, filters: &clauses.early_filters() };
         let mut inputs = level.next_inputs();
-        let mut tables = clauses.from.resolve(None, &mut inputs, around)?;
+        let mut tables = clauses.tables(None, &mut inputs, around)?;
         // Without tables, it has a single row.
         let is_row = tables.tree.tables().is_empty();
         tables.with_input(&mut inputs);
@@ -348,11 +349,11 @@ impl Joining<'_, '_> {
         let around = Around { level: Some(&own), ..around };
         let (mut on, mut filters): (Vec<Expr>, Vec<Expr>) = (vec![], vec![]);
         for condition in clauses.conditions() {
-            if look.uses(condition) { &mut on } else { &mut filters }.push(passes(condition, &mut tables.scope(around))?);
+            if look.uses(condition) { &mut on } else { &mut filters }.push(passes(condition, &mut clauses.scope(&tables, around))?);
         }
         let columns = match asked {
             Asked::Exists => vec![],
-            _ => outputs_of(clauses, &mut tables.scope(around))?,
+            _ => outputs_of(clauses, &mut clauses.scope(&tables, around))?,
         };
         if is_row && own.is_only_table() {
             // Nothing has to be joined for that.
@@ -439,7 +440,8 @@ impl Joining<'_, '_> {
             let value = if matches!(&aggregate, ast::Expr::Function(function) if is_count(function)) { types::first_present(vec![value, zero]) } else { value };
             (aggregate, value)
         });
-        let mut scope = OnlyGroup { aggregates: known.collect(), outer: scope, named: &clauses.named };
+        let results = Results { items: &clauses.select.projection, count: 0 };
+        let mut scope = OnlyGroup { aggregates: known.collect(), outer: scope, named: &clauses.named, results };
         let columns = if needs_columns || clauses.select.having.is_some() { clauses.columns(&mut scope)?.supported } else { vec![] };
         let having = clauses.select.having.as_ref().map(|having| predicate(having, &mut AliasScope { input: &mut scope, outputs: &columns, alias_first: false }));
         let (offset, rows) = clauses.numbers_of_rows(scope.around())?;
@@ -476,6 +478,7 @@ struct OnlyGroup<'s, 'a, 'b> {
     aggregates: HashMap<ast::Expr, Expr>,
     outer: &'s mut dyn Scope<'a>,
     named: &'b [recursion::Named<'b>],
+    results: Results<'b>,
 }
 
 impl<'b, 'a: 'b> Scope<'b> for OnlyGroup<'_, 'a, 'b> {
@@ -487,7 +490,10 @@ impl<'b, 'a: 'b> Scope<'b> for OnlyGroup<'_, 'a, 'b> {
         if let Some(value) = self.aggregates.get(expr) {
             return Ok(Some(value.clone()));
         }
+        let context = self.outer.around().context;
+        let is_result = !context.is_about_columns() && self.results.find(expr).is_some();
         match expr {
+            _ if is_result && let Err(Error::UnknownColumn(_)) = context.only_columns(|| self.outer.column(expr)) => aliased(expr, self).map(Some),
             // Its own columns are only there within aggregates.
             _ if is_name(expr) => match self.outer.column(&seen_from_outside(expr)) {
                 Err(Error::UnknownColumn(name)) => Err(Error::NotGrouped(name)),
@@ -495,6 +501,10 @@ impl<'b, 'a: 'b> Scope<'b> for OnlyGroup<'_, 'a, 'b> {
             },
             _ => Ok(None),
         }
+    }
+
+    fn results(&mut self) -> Option<&mut Results<'b>> {
+        Some(&mut self.results)
     }
 }
 
@@ -508,6 +518,8 @@ struct Look {
     types: Vec<Type>,
     names: Vec<String>,
     unnests: Unnests,
+    /// The names of what it has in `SELECT` that need something from outside.
+    results: Vec<String>,
 }
 
 /// A name from outside.
@@ -533,7 +545,21 @@ impl Look {
             _ => None,
         };
         let first = |name: &ast::Expr| if let ast::Expr::CompoundIdentifier(names) = name { Some(ast::Expr::Identifier(names[0].clone())) } else { None };
-        names(expr).iter().any(|name| self.is_outer(name) || column(name).iter().chain(&first(name)).any(|name| self.is_outer(name)))
+        names(expr).iter().any(|name| self.is_outer(name) || column(name).iter().chain(&first(name)).any(|name| self.is_outer(name) || self.is_result(name)) || self.is_result(name))
+    }
+
+    fn is_result(&self, name: &ast::Expr) -> bool {
+        matches!(name, ast::Expr::Identifier(name) if self.results.iter().any(|result| result.eq_ignore_ascii_case(&name.value)))
+    }
+
+    /// Looks for these. An item can use the names of those before it.
+    fn with_results(mut self, clauses: &Clauses) -> Self {
+        for item in &clauses.select.projection {
+            if let ast::SelectItem::ExprWithAlias { expr, alias } = item && !self.outer.is_empty() && self.uses(expr) {
+                self.results.push(alias.value.clone());
+            }
+        }
+        self
     }
 }
 
@@ -758,6 +784,10 @@ pub struct Context<'a> {
     known: &'a Known,
     /// What `now()` returns.
     pub now: i64,
+    /// Whether there's still a `COLUMNS` in it.
+    pub has_columns: bool,
+    /// See [`Self::only_columns`].
+    is_about_columns: Cell<bool>,
     state: RefCell<State>,
 }
 
@@ -772,8 +802,16 @@ struct State {
     rounds: HashMap<SubqueryId, Rc<Round>>,
     /// Whether a subquery is just looked at, so that everything that's made for it goes away again.
     is_looking: bool,
+    /// What has to change in the statement before it's resolved again.
+    change: Option<Change>,
+}
+
+/// Something that's only known once a part of a statement is resolved.
+pub enum Change {
     /// The place of an aggregate that belongs to a query further out than it says so far.
-    outside: Option<Location>,
+    Outside(Location),
+    /// A query without `COLUMNS`.
+    Expanded(Expanded),
 }
 
 /// How many queries there are.
@@ -826,8 +864,8 @@ pub struct EarlyFilter<'a> {
 }
 
 impl<'a> Context<'a> {
-    pub fn new(names: &'a [String], schemas: &'a [Schema], known: &'a Known, now: i64) -> Self {
-        Context { names, schemas, known, now, state: RefCell::default() }
+    pub fn new(names: &'a [String], schemas: &'a [Schema], known: &'a Known, now: i64, has_columns: bool) -> Self {
+        Context { names, schemas, known, now, has_columns, is_about_columns: Cell::new(false), state: RefCell::default() }
     }
 
     /// All queries that were made, and those that have to run first.
@@ -837,11 +875,29 @@ impl<'a> Context<'a> {
     }
 
     pub fn is_outside(&self, aggregate: Location) {
-        self.state.borrow_mut().outside.get_or_insert(aggregate);
+        self.state.borrow_mut().change.get_or_insert(Change::Outside(aggregate));
     }
 
-    pub fn found_outside(&self) -> Option<Location> {
-        self.state.borrow().outside
+    /// Nobody sees the error.
+    pub fn expand(&self, expanded: Expanded) -> Error {
+        self.state.borrow_mut().change.get_or_insert(Change::Expanded(expanded));
+        Error::Unsupported("`COLUMNS` here".into())
+    }
+
+    pub fn change(&self) -> Option<Change> {
+        self.state.borrow_mut().change.take()
+    }
+
+    /// In there, names are only those of columns, and not of [what's in `SELECT`](super::expression::Results), in this query and those around it.
+    pub fn only_columns<T>(&self, run: impl FnOnce() -> T) -> T {
+        let before = self.is_about_columns.replace(true);
+        let result = run();
+        self.is_about_columns.set(before);
+        result
+    }
+
+    pub fn is_about_columns(&self) -> bool {
+        self.is_about_columns.get()
     }
 
     pub fn table(&self, name: &str) -> (Origin, &'a Schema) {
@@ -1010,7 +1066,8 @@ impl<'a> Context<'a> {
             return Ok(look.clone());
         }
         let (outer, resolved) = self.names_used(scope, |recorder| body.resolve(self, Some(recorder)))?;
-        let look = Rc::new(Look { outer, types: resolved.types(), names: resolved.names, unnests: if unnest::is_in(query) { Unnests::Somewhere } else { Unnests::Never } });
+        let look = Look { outer, types: resolved.types(), names: resolved.names, unnests: if unnest::is_in(query) { Unnests::Somewhere } else { Unnests::Never }, results: vec![] };
+        let look = Rc::new(if let Body::Select(clauses) = body { look.with_results(clauses) } else { look });
         self.state.borrow_mut().looks.insert(id(query), look.clone());
         Ok(look)
     }

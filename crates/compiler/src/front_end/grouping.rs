@@ -13,9 +13,12 @@
 
 use super::{
     expression::unnamed_arguments,
+    outside::names,
+    star::{Star, has_aggregate},
     subqueries::{Context, Values, is_constant},
     tables::TableScope,
     types, unsupported,
+    windows::has_window,
 };
 use crate::{
     Aggregate, Arithmetic, Bounds, Comparison, Error, Expr, ExprKind, Facts, JoinInput, JoinKind, JoinTree, KeySet, Origin, Plan, Query, Result, Schema, Side, Type,
@@ -40,15 +43,20 @@ pub struct GroupBy<'a> {
     /// Which of them each set has. Without `GROUP BY`, it's a single one without keys.
     sets: Vec<Vec<usize>>,
     pub is_there: bool,
+    /// Whether it's `GROUP BY ALL`, so that the keys are from the result.
+    pub is_all: bool,
+    /// All columns of these are keys as well.
+    pub stars: Vec<Star<'a>>,
 }
 
 impl<'a> GroupBy<'a> {
     pub fn new(select: &'a ast::Select) -> Result<Self> {
         let items = match &select.group_by {
             ast::GroupByExpr::Expressions(items, modifiers) if modifiers.is_empty() => items,
+            ast::GroupByExpr::All(modifiers) if modifiers.is_empty() => return GroupBy::all(&select.projection),
             other => return unsupported(other),
         };
-        let mut all = GroupBy { keys: vec![], sets: vec![vec![]], is_there: !items.is_empty() };
+        let mut all = GroupBy { keys: vec![], sets: vec![vec![]], is_there: !items.is_empty(), is_all: false, stars: vec![] };
         for item in items {
             let sets = all.sets_of(item)?;
             check_count(all.sets.len() * sets.len())?;
@@ -57,14 +65,36 @@ impl<'a> GroupBy<'a> {
         Ok(all)
     }
 
+    /// `GROUP BY ALL`: everything in the result that has neither an aggregate nor a window function, also constants.
+    fn all(items: &'a [ast::SelectItem]) -> Result<Self> {
+        let (mut keys, mut stars, mut others) = (vec![], vec![], vec![]);
+        for item in items {
+            let (expr, alias) = match item {
+                ast::SelectItem::UnnamedExpr(expr) => (expr, None),
+                ast::SelectItem::ExprWithAlias { expr, alias } => (expr, Some(alias.value.to_lowercase())),
+                item => match Star::of(item)? {
+                    Some(star) => {
+                        stars.push(star);
+                        continue;
+                    }
+                    None => return unsupported(item),
+                },
+            };
+            // It can also use one of these by its name.
+            let is_other = |name: &ast::Expr| matches!(name, ast::Expr::Identifier(name) if others.contains(&name.value.to_lowercase()));
+            if has_aggregate(expr) || has_window(expr) || names(expr).iter().any(is_other) { others.extend(alias) } else { keys.push(expr) }
+        }
+        Ok(GroupBy { sets: vec![(0..keys.len()).collect()], keys, is_there: true, is_all: true, stars })
+    }
+
     /// Whether there's a single group with all rows.
     pub fn is_total(&self) -> bool {
-        matches!(&self.sets[..], [set] if set.is_empty())
+        self.stars.is_empty() && matches!(&self.sets[..], [set] if set.is_empty())
     }
 
     /// Whether one of the sets has a group even if there are no rows.
     pub fn has_total(&self) -> bool {
-        self.sets.iter().any(|set| set.is_empty())
+        self.stars.is_empty() && self.sets.iter().any(|set| set.is_empty())
     }
 
     /// The sets of a single item. All of them are combined with those of the other items.
@@ -167,24 +197,13 @@ pub struct Keys {
 }
 
 impl Keys {
-    /// `resolve` says how a key is written, if that's an alias or a number, and what it stands for.
-    pub fn new(group_by: &GroupBy, mut resolve: impl FnMut(&ast::Expr) -> Result<(ast::Expr, Expr)>) -> Result<Self> {
+    /// `stars` are the columns of those in `GROUP BY ALL`. `resolve` says how a key is written, if that's an alias or a number, and what it stands for.
+    pub fn new(group_by: &GroupBy, stars: Vec<Expr>, mut resolve: impl FnMut(&ast::Expr) -> Result<(ast::Expr, Expr)>) -> Result<Self> {
         let mut keys = Keys { exprs: vec![], written: vec![], names_of_numbers: BTreeMap::new(), names: vec![], sets: vec![], carried: 0 };
         let mut numbers = vec![];
         for key in &group_by.keys {
             let (written, expr) = resolve(key)?;
-            // It can make a difference which one of two columns of a subquery is missing, although both are the same.
-            let is_same = |number: &usize| *keys.value(*number) == expr && (group_by.sets.len() == 1 || keys.written[*number] == written);
-            let known = (0..keys.exprs.len()).find(is_same);
-            let number = known.unwrap_or_else(|| {
-                let number = keys.exprs.len();
-                keys.exprs.push(number_of_name(&expr).unwrap_or(expr.clone()));
-                if keys.exprs[number] != expr {
-                    keys.names_of_numbers.insert(number, expr);
-                }
-                keys.written.push(written);
-                number
-            });
+            let number = keys.add(written, expr, group_by.sets.len() == 1);
             numbers.push(number);
             if let ast::Expr::Identifier(name) = key {
                 keys.names.push((name.value.to_lowercase(), number));
@@ -194,7 +213,27 @@ impl Keys {
             return unsupported(format!("more than {MOST_KEYS} keys in `ROLLUP`, `CUBE` or `GROUPING SETS`"));
         }
         keys.sets = group_by.sets.iter().map(|set| set.iter().map(|key| numbers[*key]).collect()).collect();
+        for column in stars {
+            let number = keys.add(ast::Expr::Tuple(vec![]), column, true);
+            keys.sets[0].insert(number);
+        }
         Ok(keys)
+    }
+
+    /// Returns its number, which is the one of another key if that's the same.
+    fn add(&mut self, written: ast::Expr, expr: Expr, is_only_set: bool) -> usize {
+        // It can make a difference which one of two columns of a subquery is missing, although both are the same.
+        let is_same = |number: &usize| *self.value(*number) == expr && (is_only_set || self.written[*number] == written);
+        if let Some(known) = (0..self.exprs.len()).find(is_same) {
+            return known;
+        }
+        let number = self.exprs.len();
+        self.exprs.push(number_of_name(&expr).unwrap_or(expr.clone()));
+        if self.exprs[number] != expr {
+            self.names_of_numbers.insert(number, expr);
+        }
+        self.written.push(written);
+        number
     }
 
     /// What it is for the query.

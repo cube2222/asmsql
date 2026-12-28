@@ -12,7 +12,7 @@ use sqlparser::{
     ast::{self, BinaryOperator, Visitor, VisitorMut},
     tokenizer::{Token, TokenWithSpan},
 };
-use std::ops::ControlFlow;
+use std::{collections::HashSet, ops::ControlFlow};
 
 /// How deep expressions can be. Brackets alone don't count.
 pub const DEEPEST: usize = 1000;
@@ -112,7 +112,7 @@ fn nothing() -> ast::Expr {
 }
 
 /// The next ones of these conditions, as a single one.
-fn in_halves(count: usize, parts: &mut impl Iterator<Item = ast::Expr>, op: &BinaryOperator) -> ast::Expr {
+pub fn in_halves(count: usize, parts: &mut impl Iterator<Item = ast::Expr>, op: &BinaryOperator) -> ast::Expr {
     if count == 1 {
         return parts.next().expect("there are as many as that");
     }
@@ -150,6 +150,53 @@ fn weight(expr: &ast::Expr) -> usize {
     }
 }
 
+/// How many levels the items of a `SELECT` add to each other, because those with a name can become a part of the others that use it.
+fn levels_of_names(select: &ast::Select) -> usize {
+    #[derive(Default)]
+    struct Names(HashSet<String>);
+    impl Visitor for Names {
+        type Break = ();
+
+        fn pre_visit_expr(&mut self, expr: &ast::Expr) -> ControlFlow<()> {
+            if let ast::Expr::Identifier(name) = expr {
+                self.0.insert(name.value.to_lowercase());
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    #[derive(Default)]
+    struct Weight {
+        here: usize,
+        most: usize,
+    }
+    impl Visitor for Weight {
+        type Break = ();
+
+        fn pre_visit_expr(&mut self, expr: &ast::Expr) -> ControlFlow<()> {
+            self.here += weight(expr);
+            self.most = self.most.max(self.here);
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_expr(&mut self, expr: &ast::Expr) -> ControlFlow<()> {
+            self.here -= weight(expr);
+            ControlFlow::Continue(())
+        }
+    }
+    let named = select.projection.iter().filter_map(|item| if let ast::SelectItem::ExprWithAlias { expr, alias } = item { Some((expr, alias.value.to_lowercase())) } else { None });
+    let named: Vec<(&ast::Expr, String)> = named.collect();
+    if named.is_empty() {
+        return 0;
+    }
+    let mut names = Names::default();
+    _ = walk(select, &mut names);
+    named.into_iter().filter(|(_, name)| names.0.contains(name)).map(|(expr, _)| {
+        let mut weight = Weight::default();
+        _ = walk(expr, &mut weight);
+        weight.most
+    }).sum()
+}
+
 fn own_level(expr: &ast::Expr) -> usize {
     !matches!(expr, ast::Expr::Nested(_)) as usize
 }
@@ -175,6 +222,11 @@ impl Visitor for Levels {
         self.of_queries += self.most.pop().expect("it was visited before");
         self.here -= LEVELS_OF_QUERY;
         self.weight -= LEVELS_OF_QUERY;
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_select(&mut self, select: &ast::Select) -> ControlFlow<()> {
+        self.of_queries += levels_of_names(select);
         ControlFlow::Continue(())
     }
 
@@ -233,7 +285,9 @@ mod tests {
         assert_eq!(levels("SELECT a + b * c, d FROM t").unwrap(), of_query(3));
         // All of these can end up within each other.
         assert_eq!(levels("SELECT coalesce(a, b, c) FROM t").unwrap(), of_query(5));
-        assert_eq!(levels("WITH q AS (SELECT a + 1 AS a FROM t) SELECT a + 1 FROM q").unwrap(), of_query(2) + 2 * LEVELS_OF_QUERY + 2);
+        assert_eq!(levels("WITH q AS (SELECT a + 1 AS b FROM t) SELECT b + 1 FROM q").unwrap(), of_query(2) + 2 * LEVELS_OF_QUERY + 2);
+        // An item can become a part of others that use its name.
+        assert_eq!(levels("SELECT a + 1 AS b, b + 1 AS c, 7 AS d FROM t WHERE c > 5").unwrap(), of_query(2) + 2 * 2);
         // Conditions with `OR` in between are next to each other.
         let long = |count: usize| format!("SELECT a FROM t WHERE {}", vec!["a = 1"; count].join(" OR "));
         assert_eq!(levels(&long(1024)).unwrap(), of_query(12));

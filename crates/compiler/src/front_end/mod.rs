@@ -17,6 +17,7 @@ mod pairs;
 mod quantiles;
 mod recursion;
 mod sets;
+mod star;
 mod statement;
 mod subqueries;
 mod tables;
@@ -27,7 +28,7 @@ mod walk;
 mod windows;
 
 use crate::{Comparison, Error, Expr, ExprKind, FirstOfEach, FirstOfKeys, JoinTree, Origin, Plan, Query, Result, Schema, SortKey, Type, UnsupportedColumn, WindowFunction, WindowValue};
-use expression::{AliasScope, GroupScope, NoColumns, Scope, expression, integer, passes};
+use expression::{AliasScope, GroupScope, NoColumns, Scope, expression, integer, passes, with_results};
 use sqlparser::ast::{self, SelectItem, SetExpr, Visit, Visitor};
 pub use depth::{DEEPEST, with_levels};
 pub use statement::Statement;
@@ -36,6 +37,7 @@ use grouping::{GroupBy, Keys, number_of_name};
 use level::Level;
 use recursion::Named;
 use sets::Body;
+use star::Star;
 use std::{
     cell::RefCell,
     collections::{BTreeSet, HashMap},
@@ -208,18 +210,34 @@ impl<'a> Clauses<'a> {
         let level = around.level.expect("the tables are known");
         let conditions = self.conditions().into_iter().enumerate().filter(|(number, _)| !left_out.contains(number)).map(|(_, condition)| condition);
         let (others, first): (Vec<&ast::Expr>, Vec<&ast::Expr>) = conditions.partition(|condition| has_subquery(*condition));
-        keep(level, &[first, others].concat(), &mut tables.scope(around))
+        keep(level, &[first, others].concat(), &mut self.scope(tables, around))
+    }
+
+    /// The tables in `FROM`. If there's a `COLUMNS` in this query, it's replaced now that they are known, and then the statement is resolved again.
+    fn tables(&self, before: Option<Tables>, inputs: &mut Inputs, around: Around) -> Result<Tables> {
+        let tables = self.from.resolve(before, inputs, around)?;
+        if around.context.has_columns
+            && let Some(expanded) = self.expanded(&tables.scope(around))?
+        {
+            return Err(around.context.expand(expanded));
+        }
+        Ok(tables)
+    }
+
+    /// Once all tables are known, expressions can use their columns, and the names of what's in `SELECT`.
+    fn scope<'t>(&'t self, tables: &'t Tables, around: Around<'t>) -> TableScope<'t> {
+        tables.scope(around).with_results(&self.select.projection)
     }
 
     /// The columns of a subquery that is only about rows, for the query around it, and where its rows come from.
     fn columns_of_rows(&self, inputs: &mut Inputs, context: &Context, outer: Option<&dyn Outer>) -> Result<(Columns, JoinTree)> {
         let around = Around { context, named: &self.named, outer, level: None, filters: &self.early_filters() };
         let mut own = inputs.after();
-        let tables = self.from.resolve(None, &mut own, around)?;
+        let tables = self.tables(None, &mut own, around)?;
         let level = Level::new(own, tables.tree.clone());
         let around = Around { level: Some(&level), ..around };
         self.filter(&tables, around, &BTreeSet::new())?;
-        let columns = self.columns(&mut tables.scope(around))?;
+        let columns = self.columns(&mut self.scope(&tables, around))?;
         let (own, tree) = level.into_parts();
         inputs.append(own);
         Ok((columns, tree))
@@ -239,12 +257,12 @@ impl<'a> Clauses<'a> {
         let around = Around { context, named: &self.named, outer, level: None, filters: &self.early_filters() };
         start(Part::Tables);
         let before = values.as_ref().map(|values| Tables::unnamed(JoinTree::Table(values.table)));
-        let tables = self.from.resolve(before, &mut inputs, around)?.filtered(values.as_ref().and_then(|values| values.links()));
+        let tables = self.tables(before, &mut inputs, around)?.filtered(values.as_ref().and_then(|values| values.links()));
         let level = Level::new(inputs, tables.tree.clone()).with_numbers_of(outer);
         let around = Around { level: Some(&level), ..around };
         self.filter(&tables, around, &carried.left_out)?;
 
-        let mut table = tables.scope(around);
+        let mut table = self.scope(&tables, around);
         // What has to be the same as in the outer rows.
         let own: Vec<Expr> = match &values {
             Some(values) => values.keys().to_vec(),
@@ -252,8 +270,12 @@ impl<'a> Clauses<'a> {
         };
         let (input, mut outputs, sort, own) = if self.is_grouped() {
             start(Part::Groups);
-            let mut keys = Keys::new(&self.group_by, |key| {
-                let key = self.grouped_by(key, &table)?;
+            let mut stars = vec![];
+            for star in &self.group_by.stars {
+                stars.extend(star.keys(&mut table)?);
+            }
+            let mut keys = Keys::new(&self.group_by, stars, |key| {
+                let key = if self.group_by.is_all { key } else { self.grouped_by(key, &table)? };
                 Ok((table.with_places(key), expression(key, &mut table)?))
             })?;
             let own: Vec<Expr> = own.into_iter().map(|key| keys.carry(key)).collect();
@@ -318,14 +340,18 @@ impl<'a> Clauses<'a> {
                 others.push(condition);
                 continue;
             }
-            match passes(condition, groups) {
+            // Of several results with the same name, the first one is meant here.
+            match groups.around().context.only_columns(|| passes(condition, groups)) {
                 Err(Error::UnknownColumn(_)) => others.push(condition),
                 passes => level.filter(passes?),
             }
         }
         if !others.is_empty() {
-            // Window functions only see the groups that are left, so their values aren't known yet.
-            let outputs = self.columns_where(groups, &|item| !has_window(item))?.supported;
+            // Window functions only see the groups that are left, so their values aren't known yet. Neither are those of others that use them by their names.
+            let mut outputs = vec![];
+            for (number, item) in self.select.projection.iter().enumerate().filter(|(_, item)| !has_window(*item)) {
+                outputs.extend(with_results(groups, number, |groups| output(item, groups)).map_or(vec![], |columns| columns.supported));
+            }
             keep(level, &others, &mut AliasScope { input: groups, outputs: &outputs, alias_first: false })?;
         }
         self.add_windows(groups, level, own)?;
@@ -391,18 +417,13 @@ impl<'a> Clauses<'a> {
 
     /// The columns of the result.
     fn columns(&self, scope: &mut dyn Scope) -> Result<Columns> {
-        self.columns_where(scope, &|_| true)
-    }
-
-    /// Only those of some items in `SELECT`.
-    fn columns_where(&self, scope: &mut dyn Scope, is_wanted: &dyn Fn(&SelectItem) -> bool) -> Result<Columns> {
         let mut columns = Columns::default();
-        for item in self.select.projection.iter().filter(|item| is_wanted(item)) {
-            let more = output(item, scope)?;
+        for (number, item) in self.select.projection.iter().enumerate() {
+            let more = with_results(scope, number, |scope| output(item, scope))?;
             columns.supported.extend(more.supported);
             columns.unsupported.extend(more.unsupported);
         }
-        Ok(columns)
+        if columns.supported.is_empty() && columns.unsupported.is_empty() { unsupported("a result without any columns") } else { Ok(columns) }
     }
 
     /// The columns of the result, and what it's sorted by.
@@ -559,12 +580,7 @@ fn output(item: &SelectItem, scope: &mut dyn Scope) -> Result<Columns> {
         SelectItem::UnnamedExpr(expr @ ast::Expr::CompoundIdentifier(names)) => (expr, names.last().expect("it has a name").value.clone()),
         SelectItem::UnnamedExpr(expr) => (expr, outside::without_marks(expr.to_string())),
         SelectItem::ExprWithAlias { expr, alias } => (expr, alias.value.clone()),
-        SelectItem::Wildcard(_) if item.to_string() == "*" => return scope.all(None),
-        SelectItem::QualifiedWildcard(ast::SelectItemQualifiedWildcardKind::ObjectName(name), _) if item.to_string() == format!("{name}.*") => {
-            let [ast::ObjectNamePart::Identifier(table)] = &name.0[..] else { return unsupported(item) };
-            return scope.all(Some(table));
-        }
-        _ => return unsupported(item),
+        item => return if let Some(star) = Star::of(item)? { star.columns(scope) } else { unsupported(item) },
     };
     Ok(Columns { supported: vec![Output { expr: expression(expr, scope)?, name }], unsupported: vec![] })
 }
@@ -1325,7 +1341,6 @@ mod tests {
         let queries = [
             "select * from ints",
             "select *, a from ints",
-            "select * exclude (url) from ints",
             "select ints.* from ints",
             "select distinct on () a from ints",
             "select distinct a from ints order by v",
@@ -1366,7 +1381,6 @@ mod tests {
             "select a from ints group by 0",
             "select sum(a) from ints group by 1.5",
             "select sum(a) from ints group by url",
-            "select sum(a) from ints group by all",
             "select sum(a) from ints group by cube (a, v, d, t, a + 1, a + 2, a + 3), cube (a, v, d, t, a + 1, a + 2)",
             "select grouping(a) from ints",
             "select grouping() from ints group by a",
@@ -1380,7 +1394,6 @@ mod tests {
             "select sum(url) from (select * from ints)",
             "select sum(a) from (select a, url from ints)",
             "select sum(a) from (select a from ints) as t (a, v)",
-            "select sum(a) from (from ints)",
             "with recursive t as (select a from ints union all select a + 1 from t) select sum(a) from t",
             "with t as materialized (select a from ints) select sum(a) from t",
             "with t as (select a from ints), T as (select a from ints) select sum(a) from t",

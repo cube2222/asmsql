@@ -13,11 +13,12 @@
 
 use super::{
     Body, Columns, Output, conjuncts, has_subquery,
-    expression::{NoColumns, Scope, is_aggregate, is_grouping, passes},
+    expression::{NoColumns, Results, Scope, aliased, is_aggregate, is_grouping, passes},
     level::Level,
     numbers::{Unnests, values_of},
     outside::{self, is_name, names},
     recursion::{self, Named, NamedRows, RoundOf},
+    star::{Listed, Star},
     subqueries::{self, Around, EarlyFilter, Further, Outer},
     types, unnest::{self, Unnest}, unsupported, walk::walk_mut,
     values::Rows,
@@ -296,7 +297,7 @@ impl<'a> Join<'a> {
                 }
             }
             JoinConstraint::Natural => {
-                let names: Vec<Ident> = right.scope(around).all(None)?.supported.into_iter().map(|column| Ident::new(column.name)).collect();
+                let names: Vec<Ident> = right.scope(around).all(&Star::default())?.supported.into_iter().map(|column| Ident::new(column.name)).collect();
                 for name in names {
                     let known = left.find(&name, around);
                     if !matches!(known, Err(Error::UnknownColumn(_))) {
@@ -680,7 +681,7 @@ impl<'a> Source<'a> {
                     return Ok(tables);
                 }
                 // With a name for all of them, those that they had aren't there anymore.
-                (tables.scope(around).all(None)?, tables.tree)
+                (tables.scope(around).all(&Star::default())?, tables.tree)
             }
         };
         self.named(columns, tree)
@@ -930,7 +931,7 @@ pub fn inner(parts: impl IntoIterator<Item = JoinTree>, on: Option<Expr>) -> Joi
 
 /// What the columns of a table can be found by, apart from their own names.
 #[derive(Clone)]
-enum TableName {
+pub enum TableName {
     Alias(String),
     /// Of the table itself.
     Table(String),
@@ -939,7 +940,7 @@ enum TableName {
 
 impl TableName {
     /// Without an alias, a file can also be called by its name without folders and the part after the first point, as in DuckDB.
-    fn is(&self, name: &str) -> bool {
+    pub fn is(&self, name: &str) -> bool {
         match self {
             TableName::Alias(alias) => alias.eq_ignore_ascii_case(name),
             TableName::Table(own) => {
@@ -986,6 +987,13 @@ impl Table {
     fn shown(&self, column: usize) -> &Expr {
         self.shown.get(&column).unwrap_or(&self.columns.supported[column].expr)
     }
+
+    /// Those that `*` has if nothing is left out, with what they stand for there.
+    fn shown_columns(&self, star: &Star) -> impl Iterator<Item = (&Output, &Expr)> {
+        let is_only_one = star.table.is_some();
+        let columns = self.columns.supported.iter().enumerate().filter(move |(number, _)| is_only_one || !self.merged.contains(number));
+        columns.map(move |(number, column)| (column, if is_only_one { &column.expr } else { self.shown(number) }))
+    }
 }
 
 impl Tables {
@@ -995,7 +1003,7 @@ impl Tables {
     }
 
     pub fn scope<'a>(&'a self, around: Around<'a>) -> TableScope<'a> {
-        TableScope { tables: &self.tables, around }
+        TableScope { tables: &self.tables, around, results: Results::default() }
     }
 
     /// Makes sure that there's at least one input.
@@ -1065,6 +1073,7 @@ impl Tables {
 pub struct TableScope<'a> {
     tables: &'a [Table],
     around: Around<'a>,
+    results: Results<'a>,
 }
 
 impl<'a> Scope<'a> for TableScope<'a> {
@@ -1087,33 +1096,80 @@ impl<'a> Scope<'a> for TableScope<'a> {
             _ if is_name(expr) => Err(Error::UnknownColumn(expr.to_string())),
             _ => return Ok(None),
         };
-        match (own, self.around.outer) {
-            (Err(Error::UnknownColumn(_)), Some(outer)) => outer.column(expr).map(Some),
-            (own, _) => own.map(Some),
+        let context = self.around.context;
+        let is_result = !context.is_about_columns() && self.results.find(expr).is_some();
+        let known = match (own, self.around.outer) {
+            (Err(Error::UnknownColumn(_)), Some(outer)) if is_result => context.only_columns(|| outer.column(expr)),
+            (Err(Error::UnknownColumn(_)), Some(outer)) => outer.column(expr),
+            (own, _) => own,
+        };
+        match known {
+            Err(Error::UnknownColumn(_)) if is_result => aliased(expr, self).map(Some),
+            known => known.map(Some),
         }
     }
 
-    fn all(&self, table: Option<&Ident>) -> Result<Columns> {
-        let tables = match table {
-            Some(name) => std::slice::from_ref(self.table(name)?.ok_or_else(|| Error::UnknownColumn(format!("{name}.*")))?),
-            None => self.tables,
-        };
-        let mut all = Columns::default();
-        for of in tables {
-            for (number, column) in of.columns.supported.iter().enumerate() {
-                if table.is_some() {
-                    all.supported.push(column.clone());
-                } else if !of.merged.contains(&number) {
-                    all.supported.push(Output { expr: of.shown(number).clone(), name: column.name.clone() });
-                }
-            }
-            all.unsupported.extend(of.columns.unsupported.iter().cloned());
-        }
-        Ok(all)
+    fn all(&self, star: &Star) -> Result<Columns> {
+        let tables = self.tables_of(star)?;
+        let has = |of: &Table, name: &str| star.has(&of.name, name);
+        let supported = tables.iter().flat_map(|of| of.shown_columns(star).map(|(column, expr)| Output { expr: expr.clone(), name: column.name.clone() }).filter(|column| has(of, &column.name)));
+        let unsupported = tables.iter().flat_map(|of| of.columns.unsupported.iter().filter(|column| has(of, &column.name)).cloned());
+        Ok(Columns { supported: supported.collect(), unsupported: unsupported.collect() })
+    }
+
+    fn results(&mut self) -> Option<&mut Results<'a>> {
+        Some(&mut self.results)
     }
 }
 
 impl<'a> TableScope<'a> {
+    /// The same for a query whose `SELECT` has these items, so that their names can be used as well.
+    pub fn with_results(self, items: &'a [ast::SelectItem]) -> Self {
+        TableScope { results: Results { items, count: items.len() }, ..self }
+    }
+
+    /// The tables that `*` is about, which have all columns that are named after it.
+    fn tables_of(&self, star: &Star) -> Result<&'a [Table]> {
+        let tables = match star.table {
+            Some(name) => std::slice::from_ref(self.table(name)?.ok_or_else(|| Error::UnknownColumn(format!("{name}.*")))?),
+            None => self.tables,
+        };
+        let names = tables.iter().flat_map(|of| of.shown_columns(star).map(|(column, _)| &column.name).chain(of.columns.unsupported.iter().map(|column| &column.name)).map(|name| (&of.name, &name[..])));
+        star.check(&names.collect::<Vec<_>>())?;
+        Ok(tables)
+    }
+
+    /// The columns that `*` stands for, as they are called in an expression.
+    pub fn listed(&self, star: &Star) -> Result<Vec<Listed>> {
+        let mut listed = vec![];
+        for of in self.tables_of(star)? {
+            let supported = of.shown_columns(star).map(|(column, expr)| (&column.name, Some(expr)));
+            for (name, expr) in supported.chain(of.columns.unsupported.iter().map(|column| (&column.name, None))).filter(|(name, _)| star.has(&of.name, name)) {
+                if let Some(new) = star.replacement(name) {
+                    listed.push(Listed { expr: ast::Expr::Nested(Box::new(new.expr.clone())), name: new.column_name.value.clone() });
+                    continue;
+                }
+                let is_simple = name.chars().all(|char| char.is_alphanumeric() || char == '_') && !name.starts_with(|char: char| char.is_numeric());
+                let column = if is_simple { Ident::new(name) } else { Ident::with_quote('"', name) };
+                // Those of several tables can have the same name.
+                let is_it = |found: Result<Expr>| found.map_or_else(|error| expr.is_none() && matches!(error, Error::Unsupported(_)), |found| Some(&found) == expr);
+                let table = match &of.name {
+                    TableName::Alias(table) | TableName::Table(table) => Some(Ident::with_quote('"', table)),
+                    TableName::None => None,
+                };
+                let expr = if is_it(self.named(&column)) {
+                    ast::Expr::Identifier(column)
+                } else if let Some(table) = table && self.table(&table)?.and_then(|of| of.named(&column)).is_some_and(is_it) {
+                    ast::Expr::CompoundIdentifier(vec![table, column])
+                } else {
+                    return unsupported(format!("`COLUMNS` of tables or subqueries where several columns are called `{name}`"));
+                };
+                listed.push(Listed { expr, name: star.new_name(name).map_or(name.clone(), |new| new.value.clone()) });
+            }
+        }
+        Ok(listed)
+    }
+
     /// An aggregate that is only about the query around this one belongs there, as in standard SQL. If there's a subquery in it, that one
     /// mustn't need anything from here either.
     pub fn check_place(&self, aggregate: &ast::Function) -> Result<()> {
@@ -1168,7 +1224,8 @@ impl<'a> TableScope<'a> {
 
     /// Whether a name isn't one of these tables' columns, but could be one of the query around this one.
     pub fn is_outer(&self, name: &ast::Expr) -> bool {
-        self.around.outer.is_some() && !self.has(name)
+        let Some(outer) = self.around.outer else { return false };
+        !self.has(name) && (self.results.find(name).is_none() || self.around.context.only_columns(|| outer.column(name)).is_ok())
     }
 
     /// Whether a name is about one of these tables.

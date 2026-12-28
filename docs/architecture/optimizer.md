@@ -127,7 +127,7 @@ Only within a part, measured time chooses between compiled versions, such as for
 - **Facts never decide about positions in memory,** or the size of a buffer. A broken file can lie, and that may only make results wrong.
 - **Readers of a shared result still check their own conditions,** because it can have rows that only others need.
 - **A query makes every column that others read.** Otherwise, they'd read memory that isn't there.
-- **Rules and the front end call themselves for each level of an expression.** There's enough of the stack for that, because `front_end/depth.rs` counts the levels first. Conditions with `AND` or `OR` in between are a list, so they're all on one level.
+- **Rules and the front end call themselves for each level of an expression.** There's enough of the stack for that, because `front_end/depth.rs` counts the levels first. What has a name in `SELECT` counts again if something uses that name. Conditions with `AND` or `OR` in between are a list, so they're all on one level.
 - **Whatever goes from one query to those that it reads remembers which it has seen.** With names from `WITH` that use each other twice, 40 levels already have a trillion ways to the first one. The front end makes each subquery only once for the same reason.
 - **Errors may [disappear](../clarifications.md#errors), but never appear.** So calculations that can fail can't move to where they run for more rows, unless there's another way to run after that.
 

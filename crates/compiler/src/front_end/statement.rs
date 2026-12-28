@@ -1,18 +1,21 @@
 //! Parses SQL, and finds out what's in there before anything is known about the tables.
 
-use super::{Clauses, depth::{self, Balance, DEEPEST, DEEPEST_FOR_PARSER}, outside, subqueries::{Carried, Context, id}, unnest, unsupported, walk::{walk, walk_mut}, windows};
+use super::{Clauses, depth::{self, Balance, DEEPEST, DEEPEST_FOR_PARSER}, outside, star, subqueries::{Carried, Change, Context, id}, unnest, unsupported, walk::{walk, walk_mut}, windows};
 use crate::{Error, Known, Program, Result, Schema, SubqueryId};
 use sqlparser::{
     ast::{self, LimitClause, ObjectNamePart, SetExpr, SetOperator, SetQuantifier, Visitor, VisitorMut},
     dialect::{Dialect, DuckDbDialect, Precedence},
+    keywords::Keyword,
     parser::{Parser, ParserError},
     tokenizer::{Location, Token, TokenWithSpan, Tokenizer},
 };
-use std::{any::TypeId, collections::{BTreeMap, HashMap}, ops::ControlFlow, time::{SystemTime, UNIX_EPOCH}};
+use std::{any::TypeId, cell::{Cell, RefCell}, collections::{BTreeMap, HashMap}, ops::ControlFlow, time::{SystemTime, UNIX_EPOCH}};
 
 /// A statement in SQL. Whenever more is known about its subqueries, it can be turned into a program again.
 pub struct Statement {
-    query: Box<ast::Query>,
+    /// Some of it can change once the tables are known, see [`Change`].
+    query: RefCell<Box<ast::Query>>,
+    has_columns: Cell<bool>,
     tables: Vec<String>,
     /// When it started, as a [`Type::Timestamp`](crate::Type::Timestamp) in UTC. That's what `now()` returns everywhere in it.
     now: i64,
@@ -37,7 +40,7 @@ impl Statement {
         windows::without_names(&mut query)?;
         let tables = TableNames::of(&query);
         let now = SystemTime::now().duration_since(UNIX_EPOCH).expect("it's after 1970").as_micros() as i64;
-        Ok(Statement { query, tables, now, levels })
+        Ok(Statement { has_columns: Cell::new(star::is_in(&query)), query: RefCell::new(query), tables, now, levels })
     }
 
     /// Whoever turns it into a program and runs that needs a stack that's large enough for this, see [`with_levels`](depth::with_levels).
@@ -52,13 +55,18 @@ impl Statement {
 
     /// Everything that has to run. The schemas are in the order of the tables.
     pub fn program(&self, schemas: &[Schema], known: &Known) -> Result<Program> {
-        let mut marked: Option<Box<ast::Query>> = None;
         loop {
-            let context = Context::new(&self.tables, schemas, known, self.now);
-            let query = marked.as_ref().unwrap_or(&self.query);
-            let root = Clauses::new(query, &[]).and_then(|clauses| clauses.resolve(&context, None, &Carried::default()));
-            if let Some(at) = context.found_outside() {
-                outside::mark(marked.get_or_insert_with(|| self.query.clone()), at);
+            let context = Context::new(&self.tables, schemas, known, self.now, self.has_columns.get());
+            let root = Clauses::new(&self.query.borrow(), &[]).and_then(|clauses| clauses.resolve(&context, None, &Carried::default()));
+            if let Some(change) = context.change() {
+                let mut query = self.query.borrow_mut();
+                match change {
+                    Change::Outside(at) => outside::mark(&mut query, at),
+                    Change::Expanded(expanded) => {
+                        expanded.put_into(&mut query);
+                        self.has_columns.set(star::is_in(&query));
+                    }
+                }
                 continue;
             }
             let root = context.add(root?);
@@ -127,6 +135,24 @@ impl Dialect for QueryDialect {
         true
     }
 
+    /// As in PostgreSQL. In DuckDB, `0x1F` is 0 with the name `x1F`.
+    fn supports_non_decimal_integer_literals(&self) -> bool {
+        true
+    }
+
+    fn supports_select_wildcard_except(&self) -> bool {
+        true
+    }
+
+    /// Also for `* LIKE`, see [`star::with_marked_patterns`].
+    fn supports_select_wildcard_ilike(&self) -> bool {
+        true
+    }
+
+    fn supports_select_wildcard_rename(&self) -> bool {
+        true
+    }
+
     fn is_identifier_start(&self, char: char) -> bool {
         DuckDbDialect.is_identifier_start(char)
     }
@@ -167,11 +193,99 @@ fn tokens(sql: &str) -> std::result::Result<Vec<TokenWithSpan>, ParserError> {
         if is_name(&token.token) && next.is_some_and(|next| matches!(next.token, Token::SingleQuotedString(_))) {
             let words = [Token::make_keyword("TIMESTAMP"), Token::LParen, Token::Number("9".into(), false), Token::RParen];
             result.extend(words.map(|word| TokenWithSpan::new(word, token.span)));
+        } else if let Token::Number(digits, false) = &token.token {
+            result.push(TokenWithSpan::new(Token::Number(in_decimal(digits), false), token.span));
         } else {
             result.push(token.clone());
         }
     }
-    Ok(windows::with_marked_exclusions(with_brackets_around_keys(result)))
+    Ok(star::with_marked_patterns(windows::with_marked_exclusions(with_brackets_around_keys(with_select_first(result)))))
+}
+
+/// A number such as `1_000` or `0x1F` as others are written.
+fn in_decimal(number: &str) -> String {
+    let digits = number.replace('_', "");
+    let radix = match digits.get(..2).map(str::to_lowercase).as_deref() {
+        Some("0x") => 16,
+        Some("0o") => 8,
+        Some("0b") => 2,
+        _ => return digits,
+    };
+    // If it's too large, it stays as it is for the error.
+    u128::from_str_radix(&digits[2..], radix).map_or(digits, |number| number.to_string())
+}
+
+/// Puts `SELECT` first everywhere: `FROM t SELECT x WHERE y > 5` becomes `SELECT x FROM t WHERE y > 5`, and `FROM t WHERE y > 5` becomes `SELECT * FROM t WHERE y > 5`.
+/// The parser only knows some of that.
+fn with_select_first(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    /// What's within the same brackets.
+    #[derive(Default)]
+    struct Here {
+        /// Whether a query can start with the next word.
+        starts: bool,
+        /// Whether one starts after something like `WITH a AS (...)`.
+        starts_later: bool,
+        /// If it starts with `FROM`, where that is, and the `SELECT` after it, as long as what's in there goes on.
+        from: Option<(usize, Option<usize>)>,
+    }
+    let new = || Here { starts: true, ..Here::default() };
+    let mut order: Vec<usize> = (0..tokens.len()).collect();
+    let mut without_select = vec![];
+    // What's within a part that moves was moved before that, and still has the same places.
+    let mut finish = |here: &mut Here, end: usize| match here.from.take() {
+        Some((from, Some(select))) => order[from..end].rotate_left(select - from),
+        Some((from, None)) => without_select.push(from),
+        None => {}
+    };
+    let (mut around, mut here, mut last) = (vec![], new(), (Token::EOF, Keyword::NoKeyword));
+    for (number, TokenWithSpan { token, .. }) in tokens.iter().enumerate() {
+        let word = match token {
+            Token::Whitespace(_) => continue,
+            Token::Word(word) => word.keyword,
+            _ => Keyword::NoKeyword,
+        };
+        let starts = std::mem::take(&mut here.starts);
+        match (token, word) {
+            // `trim(FROM x)` is something else.
+            (Token::LParen, _) => around.push(std::mem::replace(&mut here, Here { starts: last.1 != Keyword::TRIM, ..Here::default() })),
+            (Token::RParen, _) => {
+                finish(&mut here, number);
+                here = around.pop().unwrap_or_default();
+            }
+            // These are about the columns of a `*`.
+            (_, Keyword::EXCEPT) if last.0 == Token::Mul => {}
+            (Token::SemiColon, _) | (_, Keyword::UNION | Keyword::EXCEPT | Keyword::INTERSECT) => {
+                finish(&mut here, number);
+                here = new();
+            }
+            // `UNION ALL BY NAME`
+            (_, Keyword::ALL | Keyword::DISTINCT | Keyword::BY | Keyword::NAME) if starts => here.starts = true,
+            (_, Keyword::WITH) if starts => here.starts_later = true,
+            (_, Keyword::FROM) if starts || here.starts_later => (here.from, here.starts_later) = (Some((number, None)), false),
+            (_, Keyword::SELECT) => {
+                here.starts_later = false;
+                here.from = here.from.map(|(from, _)| (from, Some(number)));
+            }
+            (_, Keyword::WHERE | Keyword::GROUP | Keyword::HAVING | Keyword::QUALIFY | Keyword::WINDOW | Keyword::ORDER | Keyword::LIMIT | Keyword::OFFSET | Keyword::FETCH) => finish(&mut here, number),
+            _ => {}
+        }
+        last = (token.clone(), word);
+    }
+    for mut here in [here].into_iter().chain(around) {
+        finish(&mut here, tokens.len());
+    }
+    if without_select.is_empty() && order.is_sorted() {
+        return tokens;
+    }
+    let mut result = Vec::with_capacity(tokens.len() + 2 * without_select.len());
+    for number in order {
+        let token = tokens[number].clone();
+        if without_select.contains(&number) {
+            result.extend([Token::make_keyword("SELECT"), Token::Mul].map(|new| TokenWithSpan::new(new, token.span)));
+        }
+        result.push(token);
+    }
+    result
 }
 
 fn parser(tokens: Vec<TokenWithSpan>) -> Parser<'static> {

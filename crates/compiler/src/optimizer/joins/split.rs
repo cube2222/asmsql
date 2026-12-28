@@ -46,6 +46,11 @@ impl Joins {
         facts(&self.tables, &self.columns, &missing)
     }
 
+    /// Whether a condition can fail for some rows of the tables.
+    pub(crate) fn can_fail(&self, condition: &Expr) -> bool {
+        condition.is_fallible() && condition.can_fail(&|column| known(&self.tables, &self.columns, column))
+    }
+
     /// Whether all tables that one of them is connected with stay connected without it. A constant doesn't count, because all pairs of rows
     /// share it.
     pub(super) fn are_connected_without(&self, table: usize, others: &[usize]) -> bool {
@@ -123,6 +128,11 @@ impl Joins {
         let is_left = self.links.iter().any(|link| link.kind.adds_right() && link.left.contains(&table));
         !self.counts_rows && self.running.is_none() && self.tables[table].side.is_none() && !is_left && !self.needs_presence(table)
     }
+}
+
+/// What's known about a column of a table, whether there's a row of it or not.
+fn known(tables: &[JoinTable], columns: &[ColumnOf], column: usize) -> Bounds {
+    if let ColumnOf::Table(table) = columns[column] { tables[table].facts.of(column - tables[table].first) } else { Bounds::ANY }
 }
 
 fn facts(tables: &[JoinTable], columns: &[ColumnOf], is_missing: &dyn Fn(usize) -> bool) -> Facts {
@@ -472,11 +482,13 @@ impl Split {
             sides.into_iter().for_each(|sides| merge(&mut self.same, sides));
             return Ok(());
         }
+        // If the statistics rule out that it fails, no order of the joins makes it fail.
+        let can_fail = condition.is_fallible() && condition.can_fail(&|column| known(&self.tables, &self.columns, column));
         let of_full = self.side_of_full(side).cloned();
         // Every row of a full join is needed, so any of them may cause an error.
         let is_alone = is_own && of_full.as_ref().is_some_and(|tables| tables.len() == 1);
         if let [table] = tables[..]
-            && condition.is_fallible()
+            && can_fail
             && is_own
             && of_full.is_none()
         {
@@ -485,13 +497,13 @@ impl Split {
                 return Ok(());
             }
         }
-        if (condition.is_fallible() || !is_own) && !is_alone {
+        if (can_fail || !is_own) && !is_alone {
             return match side {
                 _ if let Some(tables) = &of_full => self.separate(tables),
                 // Only rows that have a match everywhere may cause an error.
                 None => {
                     self.late.push(condition.clone());
-                    if self.is_of_tables(condition) && !condition.is_fallible() {
+                    if self.is_of_tables(condition) && !can_fail {
                         self.imply(side, condition, &tables);
                     }
                     Ok(())
@@ -575,7 +587,7 @@ impl Split {
         // checked before the end.
         let needed = pipelines(&late)?.scan.reads();
         let counts_rows = rest.counts_rows() != Some(false);
-        Joins { tables, keys, links, columns, others, late, rest, without_rows, needed, counts_rows, running: None, filters_early }.with_rows().with_best().with_running(hash_mask)
+        Joins { tables, keys, links, columns, others, late, rest, without_rows, needed, counts_rows, running: None, filters_early }.with_open_ends().with_rows().with_best().with_running(hash_mask)
     }
 
     /// Finds the keys of a link, and the tables that have them.

@@ -25,7 +25,7 @@ use crate::{Aggregate, BestRow, Bounds, Column, ColumnType, Comparison, Conditio
 pub use early::EarlyStage;
 pub use joins::{Fetching, LastStage, MarkingStage, RunningStage, SampledTable, StoredStage};
 pub(crate) use links::without_offset;
-pub use links::{CopiedLink, StoredOrder};
+pub use links::{CopiedLink, StoredEnd, StoredOrder};
 pub use one_side::{SideColumn, SideScan};
 pub use output::MOST_WORDS_TO_MOVE;
 pub use series::Series;

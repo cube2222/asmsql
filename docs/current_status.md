@@ -20,15 +20,16 @@ The machine has 8 cores and 32 GB since 2026-12-28.
 
 **Next, in this order:**
 
-1. **The whole suite** passed at `4404e9b7`, with 824 tests, on 2026-12-28. It runs again every few merges, with `ALONE=1 scripts/heavy.sh scripts/test.sh`.
+1. **The whole suite** passed at `9329babc`, with 844 tests, on 2026-12-28. It runs again every few merges, with `ALONE=1 scripts/heavy.sh scripts/test.sh`.
 2. **The three open pieces** are done: subqueries over long lists, `LEFT JOIN`s with a condition about one side, and `CASE` with many `WHEN`s.
 3. **[Small fixes](workdocs/small-fixes.md):** the twelve confirmed ones are done. What's left is rare, or needs a design first.
-4. **Long runs of all random tests** with new seeds, for 45 minutes each: `scripts/heavy.sh scripts/random_tests.py 45`. There were three so far. Together with a closer look at random subqueries, they've found over 20 mistakes in the engine since 2026-12-28, which are fixed. Now the tests learn what they never tried: other joins in subqueries, errors, and `WITH` and window functions in there.
+4. **Long runs of all random tests** with new seeds, for 45 minutes each: `scripts/heavy.sh scripts/random_tests.py 45`. There were three so far. Together with a closer look at random subqueries, they've found over 20 mistakes in the engine since 2026-12-28, which are fixed. Now the tests learn what they never tried: other joins in subqueries, errors, and `WITH` and window functions in there. After that, conditions about the outer row no longer wait in a list that all parts of `FROM` share, because a wrong result and two crashes came from who took them first.
 5. **Rename `Text` to `Bytes`,** the 16 bytes for a string, a list or JSON. That touches nearly everything, so nothing else should run meanwhile. The tests for three older fixes are a part of step 4 now: `498fd9c4` (constants in registers), `426fc2cc` (casting text to decimals) and `903423c6` (conditions with text functions over several tables).
-6. **A full benchmark.** On the new machine, DuckDB and DataFusion have to be measured again first, which takes over an hour. Four questions are left for it:
+6. **A full benchmark.** On the new machine, DuckDB and DataFusion have to be measured again first, which takes over an hour. These points are left for it:
    - How fast is `array_agg(DISTINCT x)`? The queries are in `local/experiments/lists/distinct.sql`.
    - Does counting the reader's memory cost speed? Compare with `45a22871`, mainly for texts, many columns, very short queries, zstd and lists.
    - Did joins or `CASE` get slower because of step 2?
+   - Joins by time aren't in the benchmark yet, and hardly in the public ones either. Add a few from `local/experiments/asof/queries.sql`: as-of joins, periods that overlap, and totals over them.
    - Should every `CASE` between texts that are put together become a single text? In [eight queries](research/20261228-generating-code.md#other-functions), that took 4 to 72% less time. Today it's only done if something in the text can fail. It's one condition in `Expr::choice` in `plan/choice.rs`.
 7. **SQLStorm** with 1,000 random queries, 30 to 40 minutes. In the last run, only we had a result for 37 of them, and we don't know why for 35. The script prints DuckDB's reasons as totals now.
 8. **[Two experiments with stored results](workdocs/stored-results.md):** passing them on without storing them, and possibly kernels that work directly on rows. `UNION ALL` over joins, `INTERSECT` and `EXCEPT` are the test cases, because we're slower than DuckDB there.
@@ -40,9 +41,9 @@ The machine has 8 cores and 32 GB since 2026-12-28.
     - [Dates and times](workdocs/dates-and-times.md): functions, time zones, formats, and the types for intervals and `TIME` work. Being built: intervals keep their months, days and hours separately, so that 26 hours stay 26 hours. (Kuba) After that comes `TIME_NS`, so that nanoseconds from Parquet files aren't cut. (Kuba) Left out are `to_char` for numbers and intervals, some of PostgreSQL's formats (`BC`, `RM`, `TZ`), formats and time zones from a column, and `TIMETZ`.
     - Aggregates are done: `arg_max`, `first`, `bool_and`, quantiles, `mode`, `corr`, bits and approximate counts, and "the latest row for each customer" with `row_number() = 1` or `DISTINCT ON` is a grouping now. Rare ones are left, such as `histogram`, `skewness`, `approx_top_k`, and quantiles in sliding frames.
     - Conveniences are done: names from the same `SELECT`, `SELECT * EXCLUDE`, `COLUMNS`, `GROUP BY ALL`, `generate_series`, `filename`, several statements in one call, views, `DESCRIBE`, and `EXPLAIN` in words.
-    - [Joins by time](workdocs/joins-by-time.md): as-of joins work, also written with `LATERAL` or a subquery, take about a fifth of DuckDB's time, and need little memory if the left table is small. Joins with two inequalities, such as events that overlap with a period, are being built, and totals over them without making pairs.
+    - [Joins by time](workdocs/joins-by-time.md): as-of joins work, also written with `LATERAL` or a subquery, take about a fifth of DuckDB's time, and need little memory if the left table is small. Joins with two inequalities, such as events that overlap with a period, take 1.5 to 640 times less CPU time than before. Totals over them without making pairs are being built.
     - [JSON](workdocs/json-arrays.md): `unnest` for arrays, paths with wildcards, and making JSON. Being built.
-11. **The missing types:** first unsigned integers (Kuba), which `hash` returns in DuckDB as well, then `STRUCT` and `MAP`, Parquet columns with decimals of more than 18 digits, and functions with functions in them, such as `list_transform`.
+11. **The missing types:** first [unsigned integers](workdocs/unsigned-integers.md) (Kuba), which `hash` returns in DuckDB as well, then `STRUCT` and `MAP`, Parquet columns with decimals of more than 18 digits, and functions with functions in them, such as `list_transform`.
 12. **Files in and out:**
     - `COPY TO` for Parquet, CSV and JSON, on all cores and with generated encoders.
     - Compressed CSV and JSON, folders such as `year=2024/`, and JSON files with one large array.

@@ -15,6 +15,15 @@ fn engine(change: impl Fn(&mut Options)) -> Engine {
     engine.add("few", table(100, 100));
     engine.add("more", table(1000, 1000));
     engine.add("many", table(4_000_000, 2_000_000));
+    // 10 keys with 100 periods each, one after the other. Each key also has one without an end. In `too_long`, some of them end after the next one has started.
+    let column = |value: &dyn Fn(i64) -> Option<i64>| MemoryColumn::nullable(Type::Int64, &(0..1000).map(value).collect::<Vec<_>>());
+    let end = |row: i64, longer: i64| (row < 990).then_some(row + 10 - row % 3 + longer);
+    engine.add("periods", MemoryTable::new(vec![
+        ("k".into(), column(&|row| Some(row % 10))),
+        ("valid_from".into(), column(&|row| Some(row))),
+        ("valid_to".into(), column(&|row| end(row, 0))),
+        ("too_long".into(), column(&|row| end(row, row % 2))),
+    ]));
     engine
 }
 
@@ -103,6 +112,24 @@ fn the_smaller_side_of_an_as_of_join_is_stored() {
     assert!(few.contains("many finds the best matches for rows of few") && !few.contains("many is stored"), "{few}");
     let same = said("SELECT count(*), sum(many.x) FROM more ASOF JOIN more AS many ON many.k = more.k AND many.x <= more.x");
     assert!(!same.contains("finds the best matches"), "{same}");
+}
+
+/// With two inequalities, the matches are found by both of them. If periods of the same key never overlap, each row has at most one match.
+#[test]
+fn two_inequalities_and_periods() {
+    let said = |sql: &str| parts(&engine(|_| {}), sql).1;
+    for (end, overlaps) in [("valid_to", false), ("too_long", true)] {
+        // Without an end, they go on forever.
+        for is_before_end in [format!("many.x < p.{end}"), format!("many.x < coalesce(p.{end}, 1000000)"), format!("(p.{end} IS NULL OR many.x < p.{end})"), format!("(p.{end} > many.x OR p.{end} IS NULL)")] {
+            for kind in ["JOIN", "LEFT JOIN"] {
+                let sorted = said(&format!("SELECT count(*), sum(p.valid_from) FROM many {kind} periods AS p ON p.k = many.x % 10 AND p.valid_from <= many.x AND {is_before_end}"));
+                assert!(sorted.contains(if overlaps { "sorted for two inequalities" } else { "sorted for periods that never overlap" }), "{kind}, {is_before_end}: {sorted}");
+            }
+        }
+    }
+    // An addition that can't be too large, going by the statistics, is no reason to compare all pairs.
+    let without_key = said("SELECT count(*) FROM many JOIN more ON many.x < more.x + 10 AND more.k < many.k");
+    assert!(without_key.contains("sorted for two inequalities"), "{without_key}");
 }
 
 /// The same goes for the values of lists from the outer rows. Looking for a match would hash the whole list for each of its values.

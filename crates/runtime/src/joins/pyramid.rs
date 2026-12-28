@@ -14,7 +14,7 @@ use std::arch::aarch64::{vaddvq_u16, vandq_u16, vcleq_s64, vcltq_u16, vcombine_u
 
 /// How many numbers are compared at once.
 pub const WIDTH: usize = 8;
-const BITS: usize = WIDTH.ilog2() as usize;
+pub const BITS: usize = WIDTH.ilog2() as usize;
 
 /// The list needs this many more numbers at its end, which can be anything.
 pub const SLACK: usize = WIDTH;
@@ -22,7 +22,7 @@ pub const SLACK: usize = WIDTH;
 /// Numbers that share a cache line.
 #[repr(align(64))]
 #[derive(Clone, Copy)]
-struct Line([i64; WIDTH]);
+pub struct Line(pub [i64; WIDTH]);
 
 pub struct Pyramid {
     /// From the level right above the list to the highest one, which has a single line.
@@ -32,7 +32,7 @@ pub struct Pyramid {
 }
 
 /// How many numbers there are on each level. For the first one, `len` already has the numbers before the start of the list.
-fn sizes(len: usize) -> Vec<usize> {
+pub fn sizes(len: usize) -> Vec<usize> {
     let mut sizes = vec![len.div_ceil(WIDTH)];
     while sizes[sizes.len() - 1] > WIDTH {
         sizes.push(sizes[sizes.len() - 1].div_ceil(WIDTH));
@@ -41,7 +41,7 @@ fn sizes(len: usize) -> Vec<usize> {
 }
 
 /// Each level has one more line, so that a search can read past the end.
-fn lines(size: usize) -> usize {
+pub fn lines(size: usize) -> usize {
     size.div_ceil(WIDTH) + 1
 }
 

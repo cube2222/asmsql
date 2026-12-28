@@ -10,6 +10,9 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 - **For steps back in time, days come before hours.** So in a series with `INTERVAL '-1 day -7 hours'` and a time zone, the day is subtracted first, as in PostgreSQL. DuckDB subtracts the hours first.
 - **A list of days with a time zone that depends on the row is an error,** such as `SELECT range(m, m + INTERVAL '2 days', INTERVAL '1 day')`. In `FROM` and `unnest`, it works.
 - **The sum of differences between timestamps is a single number,** so two times 1 day and 15 hours are `3 days 06:00:00`. PostgreSQL adds days and hours separately, and returns `2 days 30:00:00`. Both are equally long, and DuckDB can't sum intervals. That keeps such sums as fast as those of numbers. (Being built)
+- **Joins with two inequalities got slower if nearly all pairs match:** 414 instead of 234 ms of CPU time for 250M pairs, where DuckDB takes 2,387. All others that we measured got faster, by 1.5 to 640 times. Avoiding this would cost all of them something.
+- **They also take more memory while the table is built:** 695 instead of 570 MB for 5M sessions.
+- **Small integer types become larger ones,** so `1::UINTEGER - 2::UINTEGER` is -1. In DuckDB it's an error, and in DataFusion 4294967295. `DESCRIBE` shows the larger type. Only `UBIGINT` is a type of its own. ([Design](unsigned-integers.md), not built yet)
 
 ## Waiting for Kuba
 

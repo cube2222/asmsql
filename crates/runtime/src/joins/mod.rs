@@ -28,16 +28,19 @@ mod by_row;
 mod check;
 mod choice;
 mod copies;
+mod ends;
 mod estimates;
 mod filter;
 mod hash_tables;
 mod index;
 mod joined;
+mod largest;
 mod lookup;
 mod marks;
 mod parts;
 mod places;
 mod pyramid;
+mod search;
 mod slots;
 mod store;
 mod table;
@@ -45,7 +48,7 @@ mod ways;
 #[cfg(test)]
 mod tests;
 
-pub use best::BestSearch;
+pub use search::RangeSearch;
 pub use filter::KeyFilters;
 pub use index::Tables;
 pub use lookup::{KeyKernel, Lookup, LookupBuffers};
@@ -63,8 +66,9 @@ use crate::{
 };
 use across::JoinedColumns;
 use check::Check;
-use compiler::{AtOnce, Best, Bounds, ByRow, ByRows, Choosing, ColumnSource, Finished, JoinRule, JoinStep, Joins, Keeps, Kind, LastStage, EarlyStage, Pipelines, LinkKind, MarkingStage, Scan, Stage, StoredOrder, StoredStage, grouped};
+use compiler::{AtOnce, Best, Bounds, ByRow, ByRows, Choosing, ColumnSource, Finished, JoinRule, JoinStep, Joins, Keeps, Kind, LastStage, EarlyStage, Pipelines, LinkKind, MarkingStage, Scan, Stage, StoredEnd, StoredOrder, StoredStage, grouped};
 use copies::Copies;
+use ends::Ends;
 use estimates::{Asked, Samples};
 use marks::{Marking, Marks};
 use std::sync::{
@@ -90,8 +94,8 @@ pub struct JoinOptions {
     pub always_sorts: bool,
     /// How many rows with the same key a single thread sorts at most. See [`Building::most_for_thread`](building::Building::most_for_thread).
     pub most_for_thread: usize,
-    pub best_search: BestSearch,
-    /// How many sorted rows a table needs, so that searching for the best one may use a pyramid.
+    pub range_search: RangeSearch,
+    /// How many sorted rows a table needs, so that searching in them may use a pyramid. If it's 0, that also goes for keys with few rows.
     pub enough_for_pyramid: usize,
     /// Whether aggregates over all pairs in a range may do without the pairs. See [`Running`](compiler::Running).
     pub running: bool,
@@ -113,7 +117,7 @@ impl Default for JoinOptions {
             filters: KeyFilters::Adaptive,
             always_sorts: false,
             most_for_thread: 1 << 16,
-            best_search: BestSearch::default(),
+            range_search: RangeSearch::default(),
             enough_for_pyramid: 1 << 14,
             running: true,
             filters_early: true,
@@ -199,7 +203,11 @@ impl Engine {
                 JoinStep::Store(stages) => for (stage, stored) in stages.iter().zip(run.stored_at_once(&stages)?) {
                     let (finished, table) = stored?;
                     let rows = finished.rows;
-                    cancel.note(|| format!("  {} is stored, {} rows with at most {} for a key", run.describe(stage), grouped(rows), grouped(finished.most_matches)));
+                    let sorted = finished.end.as_ref().map_or("", |end| match end.distance {
+                        Some(0..) => ", sorted for periods that never overlap",
+                        _ => ", sorted for two inequalities",
+                    });
+                    cancel.note(|| format!("  {} is stored, {} rows with at most {} for a key{sorted}", run.describe(stage), grouped(rows), grouped(finished.most_matches)));
                     run.add(finished, table);
                     if run.is_enough(stage.table, rows) {
                         return nothing();
@@ -294,7 +302,7 @@ impl Run<'_> {
         }
         let Pipelines { scan, kind: Kind::Rows(select) } = &last.pipelines else { unreachable!("it has no aggregates") };
         let functions = TextKernels::new(&scan.columns, self.memory);
-        let copies = Copies::new(&last, &functions, &self.stored, self.memory)?;
+        let copies = Copies::new(&last, &functions, &self.stored, &self.engine.options.joins, self.memory)?;
         let across = JoinedColumns::new(&last.scan.joined, &self.stored, self.memory)?;
         let filters = self.filters(&last.scan, &across, copies.reads())?;
         let stop = Stop::new(self.cancel);
@@ -371,10 +379,10 @@ impl<'a> Run<'a> {
         let workers = self.scan(stage, &plan.scan, &Stop::new(cancel), start)?;
         let rows = workers.into_iter().map(|worker| worker.rows).collect();
         let columns = self.with_no_match(shared.columns.iter().map(|(_, kept)| *kept));
-        let width = plan.key.width - plan.order.is_some() as usize - plan.equal;
+        let width = plan.key.width - plan.orders.len() - plan.equal;
         // For aggregates over ranges, each row of one table also comes on its own, without any of the others.
         let comes_alone = joins.running.as_ref().is_some_and(|running| running.table != stage.table);
-        let layout = Layout { width, texts: &plan.key.texts, columns, can_be_missing: joins.can_be_missing(stage.table) || comes_alone, only_keys: plan.only_keys, best: plan.best, is_sorted: plan.is_sorted };
+        let layout = Layout { width, texts: &plan.key.texts, columns, can_be_missing: joins.can_be_missing(stage.table) || comes_alone, only_keys: plan.only_keys, orders: &plan.orders, best: plan.best, is_sorted: plan.is_sorted };
         let mut table = StoredTable::new(rows, &layout, &engine.options, memory, cancel)?;
         table.is_needed |= joins.needs_presence(stage.table);
         Ok((self.finished_with(stage, &plan, &table), table))
@@ -403,7 +411,11 @@ impl<'a> Run<'a> {
             rows: table.rows,
             marked: 0,
             most_matches: table.most_matches,
-            order: plan.order.clone().filter(|_| table.sorted().is_some()).map(|order| StoredOrder { has_ties: table.has_ties, ..order }),
+            order: plan.orders.get(table.order_number).filter(|_| table.sorted().is_some()).map(|order| StoredOrder { has_ties: table.has_ties, ..order.clone() }),
+            end: table.ends.as_ref().map(|Ends { number, distance, .. }| {
+                let StoredOrder { by, null, is_smaller, .. } = &plan.orders[*number];
+                StoredEnd { by: by.clone(), is_smaller: *is_smaller == Some(true), is_nullable: null.is_some(), distance: *distance }
+            }),
             order_range: table.order_range,
             lookup_time: table.index.guess(),
             key_values,
@@ -419,7 +431,7 @@ impl<'a> Run<'a> {
             return self.find_best(stage, stored);
         }
         let (link, marks, rows, reservation) = self.marks(stage, stored)?;
-        let nothing = Finished { stage: stage.clone(), is_stored: false, rows: 0, marked: rows, most_matches: 0, order: None, order_range: None, lookup_time: 0.0, key_values: Default::default(), columns: Default::default(), matches: vec![], marks: vec![] };
+        let nothing = Finished { stage: stage.clone(), is_stored: false, rows: 0, marked: rows, most_matches: 0, order: None, order_range: None, end: None, lookup_time: 0.0, key_values: Default::default(), columns: Default::default(), matches: vec![], marks: vec![] };
         self.finished.push(nothing);
         self.stored.iter_mut().find(|(number, _)| *number == stored).expect("it's stored").1.add_marks(link, marks, reservation);
         Ok(rows)
@@ -439,7 +451,7 @@ impl<'a> Run<'a> {
             slots::best_rows(&slots, workers, engine.options.threads, cancel)?
         };
         let with_own: Vec<i64> = rows.iter().flat_map(|rows| &rows.chunks).flat_map(|chunk| chunk.keys.iter().copied()).collect();
-        let layout = Layout { width: 1, texts: &[], columns: self.with_no_match(slots.columns()), can_be_missing: joins.can_be_missing(stage.table), only_keys: false, best: None, is_sorted: false };
+        let layout = Layout { width: 1, texts: &[], columns: self.with_no_match(slots.columns()), can_be_missing: joins.can_be_missing(stage.table), only_keys: false, orders: &[], best: None, is_sorted: false };
         let mut table = StoredTable::new(rows, &layout, &engine.options, memory, cancel)?;
         table.is_needed |= joins.needs_presence(stage.table);
 
@@ -466,7 +478,7 @@ impl<'a> Run<'a> {
         let Run { joins, memory, cancel, .. } = *self;
         let MarkingStage { scan, link, condition } = &joins.marking_stage(stage, &self.finished);
         let table = find(&self.stored, stored);
-        let check = condition.as_ref().map(|condition| Check::new(condition, table, scan, &[stored], &self.stored, memory)).transpose()?;
+        let check = condition.as_ref().map(|condition| Check::new(condition, table, scan, &[stored], &self.stored, &self.engine.options.joins, memory)?.with_own_ends(memory)).transpose()?;
         let marks = Marks::new(table, check.as_ref(), memory)?;
         {
             let marking = Marking { table, matches: scan.columns.len() + scan.lookups.len() - 1, check, marks: &marks };
@@ -486,7 +498,7 @@ impl<'a> Run<'a> {
     /// The filters of a stage, including its lookups. These always run on their own, before anything else needs the rows.
     fn filters<'s>(&'s self, scan: &'s Scan, across: &'s JoinedColumns, needed_after: Vec<usize>) -> Result<Filters<'s>> {
         let lookup = |lookup: &'s compiler::Lookup| {
-            let check = lookup.condition.as_ref().map(|condition| Check::new(condition, find(&self.stored, lookup.table), scan, &[lookup.table], &self.stored, self.memory)).transpose()?;
+            let check = lookup.condition.as_ref().map(|condition| Check::new(condition, find(&self.stored, lookup.table), scan, &[lookup.table], &self.stored, &self.engine.options.joins, self.memory)).transpose()?;
             Ok(Lookup::new(lookup, find(&self.stored, lookup.table), check, &self.engine.options.joins, self.memory))
         };
         let lookups = scan.lookups.iter().map(lookup).collect::<Result<_>>()?;
@@ -535,7 +547,7 @@ impl LastTable<'_> {
             return Ok(vec![start()?]);
         }
         let functions = TextKernels::new(&self.last.pipelines.scan.columns, run.memory);
-        let copies = Copies::new(self.last, &functions, &run.stored, run.memory)?;
+        let copies = Copies::new(self.last, &functions, &run.stored, &run.engine.options.joins, run.memory)?;
         let across = JoinedColumns::new(&self.last.scan.joined, &run.stored, run.memory)?;
         let filters = run.filters(&self.last.scan, &across, copies.reads())?;
         let ways = [&early.ways.aggregate, &early.ways.partition_rows];
@@ -548,7 +560,7 @@ impl LastTable<'_> {
         let after_functions = TextKernels::new(&early.last.pipelines.scan.columns, run.memory);
         let (after_copies, after_across, after_filters) = (Lazy::default(), Lazy::default(), Lazy::default());
         let new_after = || {
-            let copies: &Copies = after_copies.get(|| Copies::new(&early.last, &after_functions, &run.stored, run.memory))?;
+            let copies: &Copies = after_copies.get(|| Copies::new(&early.last, &after_functions, &run.stored, &run.engine.options.joins, run.memory))?;
             let across: &JoinedColumns = after_across.get(|| JoinedColumns::new(&early.last.scan.joined, &run.stored, run.memory))?;
             let filters: &Filters = after_filters.get(|| run.filters(&early.last.scan, across, copies.reads()))?;
             Ok(copies::Worker::new(copies, Batch::new(filters, &early.last.scan.columns), stop, None))
@@ -581,7 +593,7 @@ impl Input for LastTable<'_> {
         }
         let (run, LastStage { scan, pipelines, rest_of, running, .. }) = (self.run, self.last);
         let functions = TextKernels::new(&pipelines.scan.columns, run.memory);
-        let copies = Copies::new(self.last, &functions, &run.stored, run.memory)?;
+        let copies = Copies::new(self.last, &functions, &run.stored, &run.engine.options.joins, run.memory)?;
         let across = JoinedColumns::new(&scan.joined, &run.stored, run.memory)?;
         let filters = run.filters(scan, &across, copies.reads())?;
         let start = || Ok(copies::Worker::new(&copies, Batch::new(&filters, &scan.columns), stop, start()?));

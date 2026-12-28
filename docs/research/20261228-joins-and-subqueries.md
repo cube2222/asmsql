@@ -168,7 +168,7 @@ So `EXISTS` and `IN` number the rows if they only look into a list, and all othe
 
 **A single one doesn't need pairs.** For `(SELECT sum(t.x) FROM t WHERE t.y < o.y)`, we sort the outer values, add each row of `t` to the first one that it counts for, and at the end each group to the next one. With 1M rows in `t` and 5,000 outer ones, that takes 29 ms. All pairs take 3,174, and DuckDB 15,525. With 2 outer rows per key, pairs are faster (23 against 36 ms).
 
-**For two,** we still go through all pairs within one of the ranges. DuckDB has a [join](https://duckdb.org/2022/05/27/iejoin) that's 20 to 30 times as fast as all pairs.
+**For two,** DuckDB has a [join](https://duckdb.org/2022/05/27/iejoin) that sorts both tables, and goes through one of them with a bitmap of the other one's rows. We only sort the smaller one, and find its matches with a [pyramid of the largest numbers](../architecture/joins-and-subqueries.md#how-a-join-runs). For 5M sessions and 2,000 incidents, that takes 222 ms of CPU time, and DuckDB 4,665. If one more incident lasts all month, it's 286 against 65,051. (Graviton5 with 8 cores, 2026-12-28)
 
 **Filters on text of several tables** have to come before the pairs, also if these tables are within a `WITH`. SQLStorm's `tpch/26230` takes 8 ms like that, and didn't finish within 30 s before.
 

@@ -6,16 +6,16 @@
 
 use crate::{common::*, memory::table, orders::{random_rule, with_last}, subqueries::{compare_fixed, compare_rewritten}};
 use compiler::{DAY, Error};
-use runtime::{BestSearch, Engine, Filtering, GroupsFirst, JoinOptions, KeyFilters, MemoryColumn, MemoryTable, Options, Tables, Type, Zone};
+use runtime::{RangeSearch, Engine, Filtering, GroupsFirst, JoinOptions, KeyFilters, MemoryColumn, MemoryTable, Options, Tables, Type, Zone};
 use std::collections::BTreeMap;
 
 /// Engines that look for matches in different ways.
 fn engines(seed: u64, time_zone: Zone) -> Vec<(String, Engine)> {
     let default = JoinOptions::default();
     let mut options = vec![("default".to_string(), default.clone(), Filtering::Adaptive)];
-    for (i, best_search) in [BestSearch::FromLast, BestSearch::AllAtOnce].into_iter().enumerate() {
-        options.push((format!("{best_search:?}"), JoinOptions { best_search, rule: random_rule(seed + i as u64), enough_for_pyramid: i * 1000, most_for_thread: (1 - i) * 100, ..default.clone() }, Filtering::First));
-        options.push((format!("{best_search:?} with bad hashes"), JoinOptions { best_search, enough_for_pyramid: 0, tables: Tables::Hashes, filters: KeyFilters::Always, hash_mask: 0xc000_0000_0000_001f, ..default.clone() }, Filtering::AnyOrder));
+    for (i, range_search) in [RangeSearch::FromLast, RangeSearch::AllAtOnce].into_iter().enumerate() {
+        options.push((format!("{range_search:?}"), JoinOptions { range_search, rule: random_rule(seed + i as u64), enough_for_pyramid: i * 1000, most_for_thread: (1 - i) * 100, ..default.clone() }, Filtering::First));
+        options.push((format!("{range_search:?} with bad hashes"), JoinOptions { range_search, enough_for_pyramid: 0, tables: Tables::Hashes, filters: KeyFilters::Always, hash_mask: 0xc000_0000_0000_001f, ..default.clone() }, Filtering::AnyOrder));
     }
     options.extend((0..3).map(|last| (format!("table {last} comes last"), JoinOptions { rule: with_last(last), filters_early: last == 0, ..default.clone() }, Filtering::Together)));
     // Any of the two sides can be stored first.

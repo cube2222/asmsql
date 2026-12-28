@@ -34,6 +34,7 @@ mod orders;
 mod pairs;
 mod parquet;
 mod parquet_writer;
+mod periods;
 mod quantiles;
 mod random_columns;
 mod random_files;

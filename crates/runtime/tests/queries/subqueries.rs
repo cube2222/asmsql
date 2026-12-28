@@ -1477,6 +1477,9 @@ fn tables_from_subqueries() {
         "WITH t AS (SELECT id, k IN (SELECT m FROM c) AS f FROM b WHERE x > 5) SELECT a.id, t.id, t.f, t.f IS NULL FROM a FULL JOIN t ON t.id = a.x",
         "SELECT id, (SELECT a.k IN (SELECT m FROM c) WHERE a.x > 5) FROM a",
         "SELECT id, (SELECT a.k IN (SELECT m FROM c) FROM b WHERE b.id = a.x) FROM a",
+        // The condition about `a` is only for the first one of the two.
+        "SELECT id, (SELECT count(*) FROM (SELECT d.k FROM d JOIN b ON d.k = b.k AND b.x > a.x) AS s RIGHT JOIN (SELECT c.k FROM c LEFT JOIN e ON c.m = e.m) AS t ON s.k = t.k) FROM a",
+        "SELECT id, (SELECT count(*) FROM d JOIN b ON d.k = b.k AND a.x > 5 RIGHT JOIN (SELECT c.k FROM c LEFT JOIN e ON c.m = e.m) AS t ON d.k = t.k) FROM a",
         // Here, a row without a match in the first subquery can still have one in the second.
         "SELECT id FROM a WHERE (SELECT count(*) FROM b WHERE b.k = a.k) IN (SELECT m FROM c)",
         "SELECT id FROM a WHERE coalesce((SELECT max(m) FROM b WHERE b.k < a.k), 0) IN (SELECT m FROM c)",

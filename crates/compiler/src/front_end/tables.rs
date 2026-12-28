@@ -730,6 +730,14 @@ impl<'a> Source<'a> {
     }
 
     fn resolve(&self, inputs: &mut Inputs, around: Around, is_inner: bool) -> Result<Tables> {
+        // The tables before it may have left conditions about the outer values, for when they are joined with these. The joins within this one must not take them.
+        let waiting = around.outer.and_then(|outer| Some((outer, outer.links()?)));
+        let tables = self.resolve_alone(inputs, around, is_inner)?;
+        waiting.into_iter().for_each(|(outer, links)| outer.link(links));
+        Ok(tables)
+    }
+
+    fn resolve_alone(&self, inputs: &mut Inputs, around: Around, is_inner: bool) -> Result<Tables> {
         let Around { context, outer, .. } = around;
         let further = outer.map(|outer| Further { outer, context });
         let outer = further.as_ref().map(|outer| outer as &dyn Outer);

@@ -3,7 +3,7 @@
 //! Rows are first split into parts by the number of their key, and then each part is finished by one thread. No other part has rows with
 //! the same keys. This also means that the counts for a part fit in the cache, however many keys there are.
 
-use super::{building::{Building, List, prefix_sums}, pyramid::SLACK};
+use super::{building::{Building, List, prefix_sums}, pyramid::SLACK, store::Chunk};
 use crate::Result;
 use compiler::Best;
 use std::{ops::Range, sync::Mutex};
@@ -200,7 +200,7 @@ impl<'m> Places<'m> {
     /// `is_reversed` is set, the first of them comes last.
     fn sort_keys(&mut self, building: &Building<'_, 'm>, KeysToSort { unsorted, tied, .. }: KeysToSort, is_reversed: bool, equal: usize) -> Result<()> {
         let (rows, places, order) = (building.rows, self.of_rows.as_ref().expect("they have places"), self.order.as_ref().expect("it's sorted"));
-        let of_equal = (equal > 0).then(|| numbers_at(building, equal, places)).transpose()?;
+        let of_equal = (equal > 0).then(|| numbers_of_equal(building, equal, places)).transpose()?;
         // Where each place moves to.
         let moved = building.list::<u32>(rows)?;
         building.each_range(rows, |_, range| unsafe { moved.part(range.clone()) }.iter_mut().zip(range).for_each(|(to, from)| *to = from as u32))?;
@@ -267,7 +267,7 @@ impl<'m> Places<'m> {
         // The number of the key, what it's sorted by, and the number of the row, or its opposite if rows that are the same have to be in reverse.
         type Entry = (u32, i64, u32);
         let row_or_opposite = move |row: u32| if is_reversed { !row } else { row };
-        let entry = |chunk: &super::store::Chunk, first: usize, row: usize| -> Entry { (unsafe { numbers.get(first + row) }, chunk.order[row], row_or_opposite((first + row) as u32)) };
+        let entry = |chunk: &Chunk, first: usize, row: usize| -> Entry { (unsafe { numbers.get(first + row) }, chunk.order[row], row_or_opposite((first + row) as u32)) };
         let parts = rows.div_ceil(PART / 2).min(MOST_PARTS);
         let mut sample: Vec<Entry> = vec![];
         let step = (rows / (parts * SAMPLES)).max(1);
@@ -300,7 +300,7 @@ impl<'m> Places<'m> {
         };
         let sizes: Vec<usize> = (0..parts).map(|part| of_part(part).map(|rows| rows.len()).sum()).collect();
         let (first_of_part, _) = prefix_sums(&sizes);
-        let (places, starts, order) = (building.list::<u32>(rows)?, building.list::<u32>(keys + 3)?, order_list(building)?);
+        let (places, starts, order) = (building.list::<u32>(rows)?, building.list::<u32>(keys + 3)?, number_list(building)?);
         let ends = building.each(rows, parts, |part| {
             let mut entries: Vec<Entry> = Vec::with_capacity(sizes[part]);
             of_part(part).for_each(|rows| entries.extend_from_slice(unsafe { moved.read(rows) }));
@@ -387,14 +387,15 @@ fn end_starts(starts: &List<u32>, building: &Building, keys: usize) {
     [rows, all, all + 1].into_iter().enumerate().for_each(|(i, start)| unsafe { starts.set(keys + i, start as u32) });
 }
 
-fn order_list<'m>(building: &Building<'_, 'm>) -> Result<List<'m, i64>> {
+/// For a number of each row, with a few more at the end, see [`SLACK`].
+fn number_list<'m>(building: &Building<'_, 'm>) -> Result<List<'m, i64>> {
     let order = building.list::<i64>(building.rows + SLACK)?;
     unsafe { order.part(building.rows..building.rows + SLACK) }.fill(0);
     Ok(order)
 }
 
 /// The numbers that say in which order rows are that are sorted by the same number, by their places. Each row has `equal` of them.
-fn numbers_at<'m>(building: &Building<'_, 'm>, equal: usize, places: &List<'m, u32>) -> Result<List<'m, i64>> {
+fn numbers_of_equal<'m>(building: &Building<'_, 'm>, equal: usize, places: &List<'m, u32>) -> Result<List<'m, i64>> {
     let numbers = building.list::<i64>(building.rows * equal)?;
     building.each_chunk(|first, chunk| {
         for (place, own) in unsafe { places.read(first..first + chunk.rows) }.iter().zip(chunk.of_equal.chunks_exact(equal)) {
@@ -406,21 +407,26 @@ fn numbers_at<'m>(building: &Building<'_, 'm>, equal: usize, places: &List<'m, u
 
 /// What the rows are sorted by, by their places.
 fn order_at<'m>(building: &Building<'_, 'm>, places: Option<&List<'m, u32>>) -> Result<List<'m, i64>> {
-    let order = order_list(building)?;
+    numbers_at(building, places, |chunk| &chunk.order, |number| number)
+}
+
+/// A number of each row by its place, after changing it.
+pub fn numbers_at<'m>(building: &Building<'_, 'm>, places: Option<&List<'m, u32>>, of: impl for<'c> Fn(&'c Chunk) -> &'c [i64] + Sync, change: impl Fn(i64) -> i64 + Sync) -> Result<List<'m, i64>> {
+    let numbers = number_list(building)?;
     building.each_chunk(|first, chunk| {
         let rows = first..first + chunk.rows;
         match places {
-            Some(places) => unsafe { places.read(rows) }.iter().zip(&chunk.order).for_each(|(place, value)| unsafe { order.set(*place as usize, *value) }),
-            None => unsafe { order.part(rows) }.copy_from_slice(&chunk.order),
+            Some(places) => unsafe { places.read(rows) }.iter().zip(of(chunk)).for_each(|(place, number)| unsafe { numbers.set(*place as usize, change(*number)) }),
+            None => unsafe { numbers.part(rows) }.iter_mut().zip(of(chunk)).for_each(|(to, number)| *to = change(*number)),
         }
     })?;
-    Ok(order)
+    Ok(numbers)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Cancel, joins::store::Chunk, limit::QueryMemory};
+    use crate::{Cancel, limit::QueryMemory};
 
     /// Rows are sorted in two parts, and nobody else notices if the only two that are the same are in different ones.
     #[test]

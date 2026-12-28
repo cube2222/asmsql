@@ -6,6 +6,7 @@
 
 use super::{
     building::{Building, List},
+    ends::{self, Ends},
     index::{Found, Index},
     places::Places,
     store::{Kept, Rows, Values},
@@ -18,7 +19,7 @@ use crate::{
     sink::BATCH,
     text::Texts,
 };
-use compiler::{Best, Bounds, Column, ColumnBatch, ColumnType, End, KeyValues, ROWS_PER_STEP, TEXT_SLACK, Text, TextRange, float_order};
+use compiler::{Best, Bounds, Column, ColumnBatch, ColumnType, End, KeyValues, ROWS_PER_STEP, StoredOrder, TEXT_SLACK, Text, TextRange, float_order};
 use std::ptr::null;
 
 pub struct StoredTable<'a> {
@@ -43,6 +44,9 @@ pub struct StoredTable<'a> {
     /// See [`Places::starts`] and [`Places::order`].
     starts: Option<Vec<u32>>,
     order: Option<Vec<i64>>,
+    /// Which one of [`Layout::orders`] that is, and the ends if there's another one that's useful.
+    pub order_number: usize,
+    pub ends: Option<Ends<'a>>,
     /// The smallest and largest of the latter, if others are going to find the best matches for its rows.
     pub order_range: Option<(i64, i64)>,
     /// What keys and columns have the addresses of.
@@ -117,6 +121,8 @@ pub struct Layout<'k> {
     /// Whether some rows may have no match in this table, and still be needed.
     pub can_be_missing: bool,
     pub only_keys: bool,
+    /// See [`StoredStage::orders`](compiler::StoredStage::orders).
+    pub orders: &'k [StoredOrder],
     /// See [`Building::best`] and [`Building::is_sorted`].
     pub best: Option<Best>,
     pub is_sorted: bool,
@@ -124,8 +130,9 @@ pub struct Layout<'k> {
 
 impl<'a> StoredTable<'a> {
     /// Puts together what all threads have.
-    pub fn new(parts: Vec<Rows<'a>>, layout: &Layout, options: &Options, memory: &'a QueryMemory, cancel: &Cancel) -> Result<Self> {
-        let Layout { width, texts, only_keys, best, .. } = *layout;
+    pub fn new(mut parts: Vec<Rows<'a>>, layout: &Layout, options: &Options, memory: &'a QueryMemory, cancel: &Cancel) -> Result<Self> {
+        let Layout { width, texts, only_keys, best, orders, .. } = *layout;
+        let (order_number, end_number) = ends::choose(&mut parts, orders);
         // If the rows are sorted, it helps to start in the order of the table. Otherwise, a chunk can have rows of several morsels, and the order makes no difference.
         let mut chunks: Vec<_> = parts.iter().flat_map(|part| &part.chunks).collect();
         chunks.sort_by_key(|chunk| chunk.morsel);
@@ -141,6 +148,8 @@ impl<'a> StoredTable<'a> {
         }
         let key_values = (0..width).map(|at| key_values(&building, layout, at)).collect();
         let (index, Places { of_rows, starts, most_matches, order, has_ties }) = Index::new(&building, width, texts, &options.joins)?;
+        let of_ends = starts.as_ref().zip(order.as_ref()).zip(end_number.filter(|_| building.rows > 0));
+        let ends = of_ends.map(|((starts, order), end)| Ends::new(&building, of_rows.as_ref(), starts, order, orders, (order_number, end))).transpose()?;
         let (columns, mut reservations) = gather(&all, of_rows.as_ref(), layout)?;
         let starts = starts.map(|starts| {
             let (starts, reservation) = unsafe { starts.finish() };
@@ -164,7 +173,7 @@ impl<'a> StoredTable<'a> {
         let is_needed = !only_keys && (!own.is_empty() || !matches.is_empty() || !marks.is_empty() || starts.is_some());
         let texts = parts.into_iter().map(|part| part.texts).collect();
         let most_matches = if best.is_some() { 1 } else { most_matches };
-        Ok(StoredTable { rows, most_matches, has_ties, best, is_needed, columns: own, matches, marks, index, key_values, starts, order, order_range, _texts: texts, same_rows: None, _reservations: reservations })
+        Ok(StoredTable { rows, most_matches, has_ties, best, is_needed, columns: own, matches, marks, index, key_values, starts, order, order_number, order_range, ends, _texts: texts, same_rows: None, _reservations: reservations })
     }
 
     /// Calls `found` with the number of each key that some rows have, and the number of the same key in this table. It's for keys that
@@ -353,7 +362,7 @@ mod tests {
                 let chunk = |number: i64| Chunk::with_keys((0..2000).flat_map(|row| key(number * 1000 + row / 2)).collect(), width, &memory).unwrap();
                 let rows = vec![Rows { chunks: (0..10).map(chunk).collect(), without_key: vec![], texts: Texts::new(&memory) }];
                 let options = Options { joins: JoinOptions { tables, filters: KeyFilters::Always, ..Default::default() }, threads: 4, ..Default::default() };
-                let layout = Layout { width, texts: &[], columns: vec![], can_be_missing: false, only_keys: false, best: None, is_sorted: false };
+                let layout = Layout { width, texts: &[], columns: vec![], can_be_missing: false, only_keys: false, orders: &[], best: None, is_sorted: false };
                 let table = StoredTable::new(rows, &layout, &options, &memory, &Cancel::new()).unwrap();
                 assert_eq!((table.rows, table.index.keys, table.most_matches), (20_000, 10_000, 2));
                 assert!(matches!(table.key_values(width - 1), Some(KeyValues::Numbers { min: 0, max, all: None }) if max == 9999 * spread));

@@ -48,4 +48,8 @@ SELECT count(*) FROM part WHERE p_name LIKE '%' || 'green' || '%' AND p_type NOT
 ;
 SELECT count(*), max(date_trunc('mo' || 'nth', o_orderdate)) FROM orders WHERE regexp_matches(o_clerk, '0' || '7$')
 ;
+SELECT count(TRY_CAST(o_orderkey * 1000 AS INTEGER)), sum(TRY_CAST(o_orderkey * 1000 AS INTEGER)), max(TRY_CAST(o_totalprice AS DECIMAL(6, 1))), count(TRY_CAST(o_totalprice::DOUBLE * 1e5 AS INTEGER)) FROM orders
+;
+SELECT TRY_CAST(l_extendedprice * 10 AS DECIMAL(6, 2)) AS price, count(*), min(l_orderkey) FROM lineitem WHERE TRY_CAST(l_orderkey * 500 AS INTEGER) % 1000 = 0 AND l_quantity < 3 GROUP BY price
+;
 SELECT count(*), sum(o_custkey) FROM orders WHERE o_custkey = 1 OR o_clerk = 'Clerk#000000951' OR o_clerk = 'Clerk#000000007' OR o_clerk = 'Clerk#000000124' OR o_orderkey % 1000 = 5 OR o_comment = 'nothing'

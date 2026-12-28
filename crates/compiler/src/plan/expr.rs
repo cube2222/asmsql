@@ -1,6 +1,6 @@
 //! Expressions with resolved columns and known types.
 
-use super::{Arithmetic, Bounds, Column, Comparison, Exact, Type, conversion_can_fail, float_order};
+use super::{Arithmetic, Bounds, Column, Comparison, Exact, Type, conversion_can_fail, converted, float_order};
 use crate::{
     ConstantText, End, FloatFunction, JsonFunction, ListFunction, Nulls, RowFunction, TextFunction, TextRange,
     calendar::{self, DateFunction},
@@ -594,12 +594,21 @@ impl Expr {
             ExprKind::Arithmetic { op, left, right } => !op.range(left.bounds(input), right.bounds(input)).fits(self.ty.limits()),
             ExprKind::Cast(value) => !Exact::from(value.bounds(input)).fits(self.ty.limits()),
             ExprKind::Abs(value) => !Exact::from(value.bounds(input)).abs().fits(self.ty.limits()),
-            ExprKind::Convert(value) => conversion_can_fail(value.ty, self.ty),
+            ExprKind::Convert(value) => conversion_can_fail(value.ty, self.ty) && !value.is_between(&|end| converted(end, value.ty, self.ty).is_some()),
             ExprKind::Parsed { .. } => true,
             ExprKind::OfDate { function, value } => !Exact::from(function.bounds(value.bounds(input))).fits(self.ty.limits()),
             ExprKind::EachValue { value, .. } => value.is_fallible(),
             _ => false,
         }
+    }
+
+    /// Whether it's moved between two constants, as in `least(greatest(x, 1), 5)`, for which something is true. The [bounds](Self::bounds) don't say that about floats.
+    fn is_between(&self, is_true: &dyn Fn(i64) -> bool) -> bool {
+        let without = |expr: &Expr, limit: bool| match &expr.kind {
+            ExprKind::Extreme { largest, left, right } if *largest == limit && let ExprKind::Constant(end) = right.kind && is_true(end) => Some((**left).clone()),
+            _ => None,
+        };
+        without(self, false).is_some_and(|value| without(&value, true).is_some())
     }
 
     /// Whether calculating it could fail if all columns could have any value. Unlike `can_fail`, this doesn't

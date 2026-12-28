@@ -407,7 +407,7 @@ impl Expressions<'_> {
                 }
                 let types = [("INTEGER", Type::Int32), ("BIGINT", Type::Int64), ("DECIMAL(9, 2)", Type::Decimal { digits: 9, scale: 2 }), ("DECIMAL(18, 0)", Type::Decimal { digits: 18, scale: 0 })];
                 let (name, ty) = *self.random.pick(&types);
-                Sql { can_fail: true, ..Sql::of(&format!("CAST({{}} AS {name})"), &[&value], ty) }
+                Self::maybe_null(Sql { can_fail: true, ..Sql::of(&format!("CAST({{}} AS {name})"), &[&value], ty) }, &value)
             }
             _ => {
                 let op = *self.random.pick(&["+", "-", "*", "*"]);
@@ -507,7 +507,7 @@ impl Expressions<'_> {
             }
             2 => {
                 let value = if self.chance(50) { self.float(depth - 1) } else { self.number_for_floats() };
-                Sql { can_fail: value.can_fail || value.ty == Type::Float64, ..Sql::of("CAST({} AS FLOAT)", &[&value], Type::Float32) }
+                Self::maybe_null(Sql { can_fail: value.can_fail || value.ty == Type::Float64, ..Sql::of("CAST({} AS FLOAT)", &[&value], Type::Float32) }, &value)
             }
             3 => {
                 let [left, right] = [self.number_for_floats(), self.number_for_floats()];
@@ -651,7 +651,16 @@ impl Expressions<'_> {
         }
         let pattern = if self.chance(80) { format!("CAST({{}} AS {name})") } else { format!("({{}}::{name})") };
         let exact = value.exact.clone().filter(|_| value.ty == ty);
-        Sql { can_fail: true, huge: false, exact, ..Sql::of(&pattern, &[&value], ty) }
+        Self::maybe_null(Sql { can_fail: true, huge: false, exact, ..Sql::of(&pattern, &[&value], ty) }, &value)
+    }
+
+    /// Half of the casts are null instead of failing. They can still fail if the value itself does.
+    fn maybe_null(cast: Sql, value: &Sql) -> Sql {
+        if !cast.ours.starts_with("CAST(") || value.is_constant || cast.ours.len() % 2 > 0 {
+            return cast;
+        }
+        let [ours, duckdb] = [&cast.ours, &cast.duckdb].map(|sql| format!("TRY_{sql}"));
+        Sql { ours, duckdb, columns: None, exact: None, ..cast }
     }
 
     /// Something about a date or a timestamp that is a number.
@@ -2059,6 +2068,8 @@ fn casting_floats() {
                 (Err(Compiler(OutOfRange)), None) => {}
                 (result, _) => panic!("{sql} of {}: {result:?}", floats[k]),
             }
+            let sql = sql.replace("CAST", "TRY_CAST");
+            assert_eq!(row(&columns, &sql).unwrap(), [expected.unwrap_or("NULL")], "{sql} of {}", floats[k]);
         }
     }
     // Only the third one doesn't rule out the number that's too large for a FLOAT.
@@ -2072,6 +2083,76 @@ fn casting_floats() {
             (Ok(row), Some(expected)) => assert_eq!(row, [expected], "{condition}"),
             (Err(Compiler(OutOfRange)), None) => {}
             (result, _) => panic!("{condition}: {result:?}"),
+        }
+    }
+}
+
+/// `TRY_CAST` between all numbers and days, around the last values for which it's possible.
+#[test]
+fn casting_or_null() {
+    let decimal = |digits, scale| Type::Decimal { digits, scale };
+    let numbers = [Type::Int32, Type::Int64, decimal(4, 1), decimal(9, 2), decimal(18, 0), decimal(18, 6), Type::Float32, Type::Float64];
+    // DuckDB doesn't have casts between these and numbers.
+    let days = [Type::Date, Type::Timestamp, Type::TimestampNs];
+    let around = |ty: Type| -> Vec<i64> {
+        let powers = (0..63).flat_map(|bits| [1i64 << bits, 3 << bits >> 1]).chain((0..19).flat_map(|digits| [10i64.pow(digits), 5 * 10i64.pow(digits - digits / 18)]));
+        let near: Vec<i64> = powers.flat_map(|number| [number - 1, number, number.saturating_add(1)]).flat_map(|number| [number, -number]).chain([0, i64::MAX, i64::MIN]).collect();
+        match ty {
+            Type::Float32 => near.iter().map(|number| (*number as f32).to_bits() as i32 as i64).chain([1e30f32, f32::MAX, f32::NAN, f32::INFINITY, -0.5, 0.05, -0.0].map(|float| float.to_bits() as i32 as i64)).collect(),
+            Type::Float64 => near.iter().map(|number| *number as f64).chain([1e300, 3.4028235e38, 3.4028236e38, -1e39, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.5, 0.05, 999.95, 1e-300]).map(|float| float.to_bits() as i64).collect(),
+            _ => near.into_iter().filter(|number| (limits(ty).0..=limits(ty).1).contains(number)).collect(),
+        }
+    };
+    for all in [&numbers[..], &days] {
+        // We round nanoseconds in another way, but they always fit.
+        for from in all.iter().filter(|from| **from != Type::TimestampNs) {
+            let mut values: Vec<Option<i64>> = around(*from).into_iter().map(Some).collect();
+            // Some batches without any null, and some with them.
+            values = values.iter().copied().cycle().take(4096).chain(values.iter().copied().flat_map(|value| [value, None])).collect();
+            let column = TestColumn::new("x", *from, values, true);
+            let directory = Directory::new(&format!("casting-or-null-{from}").replace(['(', ')', ',', ' '], "-"));
+            let setup = create_table(std::slice::from_ref(&column), &directory.0);
+            let mut engine = engine();
+            engine.add("t", table(std::slice::from_ref(&column)));
+            // Everything can become a `DOUBLE`, but for decimals with many digits, the last ones aren't the same as in DuckDB.
+            let queries: Vec<String> = all.iter().filter(|to| **to != Type::Float64).flat_map(|to| {
+                let cast = format!("TRY_CAST(x AS {})", sql_type(*to));
+                [
+                    format!("SELECT {cast} AS y, count(*), count({cast}) FROM t GROUP BY y"),
+                    format!("SELECT count({cast}), min({cast}), max({cast}), count(*) FILTER (WHERE {cast} IS NULL) FROM t"),
+                    format!("SELECT x, {cast} FROM t WHERE {cast} IS NOT NULL AND x IS NOT NULL"),
+                    // A cast of a group.
+                    format!("SELECT x, TRY_CAST(max(x) AS {}) FROM t GROUP BY x", sql_type(*to)),
+                ]
+            }).collect();
+            for (query, expected) in queries.iter().zip(expected(&setup, &queries)) {
+                check_any_order(query, &engine.query(query).unwrap_or_else(|error| panic!("{query} from {from}: {error}")), &expected);
+            }
+        }
+    }
+}
+
+/// Only the cast itself can be null. And where it is, nothing fails that uses it.
+#[test]
+fn casts_that_are_null() {
+    let columns = [("k", MemoryColumn::int64(&[1, 2, 3, 4])), ("x", MemoryColumn::int64(&[5, 3_000_000_000, i64::MAX, -7])), ("s", MemoryColumn::text(&[Some("a"), Some("b"), None, Some("d")]))];
+    for (select, expected) in [
+        ("sum(TRY_CAST(x AS INTEGER))", Some("-2")),
+        ("count(*) FILTER (WHERE TRY_CAST(x AS INTEGER) = 5)", Some("1")),
+        ("string_agg('n' || TRY_CAST(x AS INTEGER), ',' ORDER BY k)", Some("n5,n-7")),
+        ("sum(coalesce(TRY_CAST(x AS INTEGER), k))", Some("3")),
+        ("sum(TRY_CAST(TRY_CAST(x AS INTEGER) AS DECIMAL(2, 1)))", Some("-2.0")),
+        ("sum(TRY_CAST(x // 1000 AS INTEGER))", Some("3000000")),
+        ("count(TRY_CAST(x + 1 AS INTEGER))", None),
+        ("count(TRY_CAST(x + 1 AS INTEGER)) FILTER (WHERE k < 3)", Some("1")),
+        ("sum(TRY_CAST(3000000000 AS INTEGER)), sum(TRY_CAST(7::BIGINT AS INTEGER)), sum(TRY_CAST(NULL::BIGINT AS INTEGER))", Some("NULL,28,NULL")),
+        ("(SELECT count(*) FROM t AS u JOIN t ON TRY_CAST(u.x AS INTEGER) = t.k + 1)", Some("1")),
+        ("(SELECT count(*) FROM t AS u LEFT JOIN t ON t.k = TRY_CAST(u.x AS INTEGER) + 11 WHERE t.k IS NULL)", Some("3")),
+    ] {
+        match (row(&columns, &format!("SELECT {select} FROM t")), expected) {
+            (Ok(row), Some(expected)) => assert_eq!(row.join(","), expected, "{select}"),
+            (Err(Compiler(OutOfRange)), None) => {}
+            (result, _) => panic!("{select}: {result:?}"),
         }
     }
 }

@@ -307,12 +307,50 @@ pub fn try_cast(value: Expr, ty: Type) -> Result<Expr> {
         (Type::Json, to) if can_parse(to) && to != Type::Text => Ok(Expr::json_or_null(json_cast(to), value)),
         (Type::Json, Type::List(to)) => lists::of_json(value, *to, true),
         (Type::List(_), Type::List(to)) => lists::cast(value, *to, true),
-        (from, to) => {
-            let is_fallible = value.is_fallible();
-            let cast = cast(value, to)?;
-            if cast.is_fallible() && !is_fallible { unsupported(format!("`TRY_CAST` from {from} to {to}")) } else { Ok(cast) }
-        }
+        // If calculating the value itself fails, that's still an error.
+        (from, to) if cast(Expr::column(0, from), to)?.is_fallible() => cast_if_possible(value, to),
+        (_, to) => cast(value, to),
     }
+}
+
+/// The cast of all values that the type can have, and null for the others. The former are all of those between two values, because a larger one never has a smaller
+/// result. So this moves the others there, where nothing can fail, and only keeps those that are still the same:
+///
+/// ```text
+/// CASE WHEN least(greatest(x, -2147483648), 2147483647) = x THEN CAST(least(greatest(x, -2147483648), 2147483647) AS INTEGER) END
+/// ```
+fn cast_if_possible(value: Expr, ty: Type) -> Result<Expr> {
+    let from = value.ty;
+    if is_null(&value) {
+        return Ok(Expr::null(ty));
+    }
+    let known = |number: i64| Expr::constant(number, from);
+    let possible = |number: i64| cast(known(number), ty).ok().filter(|result| constant(result).is_some());
+    if let Some(number) = constant(&value) {
+        return Ok(possible(number).unwrap_or(Expr::null(ty)));
+    }
+    // Floats go by their order.
+    let number = |number: i64| if from.is_float() { from_float_order(number, from.stored()) } else { number };
+    let limits = if from.is_float() { Bounds::new(1 - from.stored().infinity(), from.stored().infinity() - 1) } else { from.limits() };
+    let last = |end: i64| {
+        let (mut inside, mut outside) = (0_i64, end);
+        if possible(number(end)).is_some() {
+            return end;
+        }
+        while inside.abs_diff(outside) > 1 {
+            let middle = (inside as i128 + outside as i128) / 2;
+            *if possible(number(middle as i64)).is_some() { &mut inside } else { &mut outside } = middle as i64;
+        }
+        inside
+    };
+    let [first, last] = [limits.min, limits.max].map(|end| known(number(last(end))));
+    let near = Expr::extreme(false, Expr::extreme(true, value.clone(), first), last);
+    let result = cast(near.clone(), ty)?;
+    let is_same = |other: Expr| Expr::compare(Comparison::Eq, value.clone().ordered(), other.ordered());
+    // Only another float can be infinite or not a number.
+    let others = if ty == Type::Float32 { [f64::NAN, f64::INFINITY, f64::NEG_INFINITY].map(|other| float(other, from)).to_vec() } else { vec![] };
+    let otherwise = others.into_iter().fold(Expr::null(ty), |otherwise, other| Expr::case(is_same(other.clone()), converted_float(other, ty), otherwise));
+    Ok(Expr::case(is_same(near), result, otherwise))
 }
 
 fn json_cast(ty: Type) -> JsonFunction {

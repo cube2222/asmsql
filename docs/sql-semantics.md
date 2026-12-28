@@ -64,6 +64,7 @@ What PostgreSQL, DuckDB, DataFusion and we do where SQL leaves room, or where en
 | The same from decimals | 3, 2 | 3, 2 | 2, 1 | 3, 2 |
 | A float that gets too large | Error | Infinity | Infinity | Infinity |
 | `CAST(1e300 AS FLOAT)` | Error | Error | Infinity | Error |
+| `TRY_CAST(1e300 AS FLOAT)` | - | Null | Infinity | Null |
 | A group of -0 and 0 | -0, which came first | -0, which came first | 0 | 0 |
 
 - **`NaN` is equal to itself and larger than everything else,** in all of them. In DataFusion, one with a minus sign is smaller than everything else.
@@ -238,6 +239,7 @@ Everybody reads an empty field in CSV as null, and also `""`.
 - A date plus a whole number adds days, and the difference of two dates is a number of days. The last day of January plus a month is the last day of February.
 - Comparing a date with text converts the text.
 - Text is ordered by its bytes, so `é` comes after `z`. An empty text isn't null. `length` counts characters, and `_` in `LIKE` stands for one.
+- `TRY_CAST` is null if the cast itself isn't possible. If calculating the value before that fails, it's still an error.
 - A cast that fails in the key of a join is an error, but whether an engine gets to that row depends on its plan.
 - In a join, null never matches, `NaN` matches `NaN`, and 0 matches -0. For `DISTINCT` and groups, nulls are the same.
 - `GROUP BY` and `ORDER BY` can use an alias, or the position of a column.

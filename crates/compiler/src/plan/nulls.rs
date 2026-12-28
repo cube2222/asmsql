@@ -64,16 +64,16 @@ impl Expr {
                 let value = of(value);
                 Possible { null: value.null, yes: value.no, no: value.yes }
             }
-            ExprKind::And(left, right) => of(left).combine(of(right), |a, b| match (a, b) {
+            ExprKind::And(parts) => parts.iter().map(of).reduce(|a, b| a.combine(b, |a, b| match (a, b) {
                 (Some(false), _) | (_, Some(false)) => Some(false),
                 (Some(true), Some(true)) => Some(true),
                 _ => None,
-            }),
-            ExprKind::Or(left, right) => of(left).combine(of(right), |a, b| match (a, b) {
+            })).expect("there are at least two"),
+            ExprKind::Or(parts) => parts.iter().map(of).reduce(|a, b| a.combine(b, |a, b| match (a, b) {
                 (Some(true), _) | (_, Some(true)) => Some(true),
                 (Some(false), Some(false)) => Some(false),
                 _ => None,
-            }),
+            })).expect("there are at least two"),
             ExprKind::Case { condition, then, otherwise } => {
                 let condition = of(condition);
                 let none = Possible { null: false, yes: false, no: false };

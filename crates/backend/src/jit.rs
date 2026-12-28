@@ -15,8 +15,13 @@ unsafe impl Sync for Kernel {}
 
 impl Kernel {
     pub fn new(function: &Allocated) -> Self {
-        let words = function.code.encode();
-        Kernel { start: unsafe { executable(&words) }, len: size_of_val(&words[..]) }
+        Kernel::try_new(function).expect("the function isn't too long")
+    }
+
+    /// `None` if the function is so long that branches don't reach all of it.
+    pub fn try_new(function: &Allocated) -> Option<Self> {
+        let words = function.code.encode()?;
+        Some(Kernel { start: unsafe { executable(&words) }, len: size_of_val(&words[..]) })
     }
 
     /// The code as a function pointer.

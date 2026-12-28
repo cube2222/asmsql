@@ -1,7 +1,7 @@
 //! Parses SQL, and finds out what's in there before anything is known about the tables.
 
-use super::{Clauses, outside, subqueries::{Carried, Context, id}, unnest, unsupported, walk::{walk, walk_mut}, windows};
-use crate::{Known, Program, Result, Schema, SubqueryId};
+use super::{Clauses, depth::{self, Balance, DEEPEST, DEEPEST_FOR_PARSER}, outside, subqueries::{Carried, Context, id}, unnest, unsupported, walk::{walk, walk_mut}, windows};
+use crate::{Error, Known, Program, Result, Schema, SubqueryId};
 use sqlparser::{
     ast::{self, LimitClause, ObjectNamePart, SetExpr, SetOperator, SetQuantifier, Visitor, VisitorMut},
     dialect::{Dialect, DuckDbDialect, Precedence},
@@ -16,17 +16,33 @@ pub struct Statement {
     tables: Vec<String>,
     /// When it started, as a [`Type::Timestamp`](crate::Type::Timestamp) in UTC. That's what `now()` returns everywhere in it.
     now: i64,
+    levels: usize,
 }
 
 impl Statement {
     pub fn new(sql: &str) -> Result<Statement> {
-        let mut statements = statements(sql)?;
+        let tokens = tokens(sql)?;
+        let (nodes, brackets) = (depth::most_nodes(&tokens), depth::most_brackets(&tokens));
+        depth::while_parsing(nodes, || Statement::parse(tokens, brackets))
+    }
+
+    fn parse(tokens: Vec<TokenWithSpan>, brackets: usize) -> Result<Statement> {
+        // Within some expressions, the parser then tries something else, and has another error in the end.
+        let is_too_deep = |error: &ParserError| *error == ParserError::RecursionLimitExceeded || brackets > DEEPEST;
+        let mut statements = parser(tokens).parse_statements().map_err(|error| if is_too_deep(&error) { Error::TooDeep } else { error.into() })?;
         let (Some(ast::Statement::Query(mut query)), None) = (statements.pop(), statements.pop()) else { return unsupported("anything but a single query") };
+        _ = walk_mut(&mut query, &mut Balance);
+        let levels = depth::depth(&query)?;
         _ = walk_mut(&mut query, &mut OnlySelects::default());
         windows::without_names(&mut query)?;
         let tables = TableNames::of(&query);
         let now = SystemTime::now().duration_since(UNIX_EPOCH).expect("it's after 1970").as_micros() as i64;
-        Ok(Statement { query, tables, now })
+        Ok(Statement { query, tables, now, levels })
+    }
+
+    /// Whoever turns it into a program and runs that needs a stack that's large enough for this, see [`with_levels`](depth::with_levels).
+    pub fn levels(&self) -> usize {
+        self.levels
     }
 
     /// The names of all tables, each of them once.
@@ -131,10 +147,7 @@ impl Dialect for QueryDialect {
     }
 }
 
-/// How deep expressions and subqueries can be. Each subquery takes about three of these.
-const DEEPEST: usize = 500;
-
-fn statements(sql: &str) -> std::result::Result<Vec<ast::Statement>, ParserError> {
+fn tokens(sql: &str) -> std::result::Result<Vec<TokenWithSpan>, ParserError> {
     let tokens = Tokenizer::new(&QueryDialect, sql).tokenize_with_location()?;
     // The parser doesn't know this type in front of a string, but it knows another name for it.
     let is_name = |token: &Token| matches!(token, Token::Word(word) if word.quote_style.is_none() && word.value.eq_ignore_ascii_case("timestamp_ns"));
@@ -148,8 +161,11 @@ fn statements(sql: &str) -> std::result::Result<Vec<ast::Statement>, ParserError
             result.push(token.clone());
         }
     }
-    let tokens = windows::with_marked_exclusions(with_brackets_around_keys(result));
-    Parser::new(&QueryDialect).with_recursion_limit(DEEPEST).with_tokens_with_locations(tokens).parse_statements()
+    Ok(windows::with_marked_exclusions(with_brackets_around_keys(result)))
+}
+
+fn parser(tokens: Vec<TokenWithSpan>) -> Parser<'static> {
+    Parser::new(&QueryDialect).with_recursion_limit(DEEPEST_FOR_PARSER).with_tokens_with_locations(tokens)
 }
 
 /// For the parser, a bracket at the start of a key in `ROLLUP`, `CUBE` and `GROUPING SETS` always has several keys in it, also the first one of
@@ -204,7 +220,7 @@ struct OnlySelects {
 
 /// A query that is known to be valid.
 fn parsed(sql: &str) -> Box<ast::Query> {
-    let Some(ast::Statement::Query(query)) = statements(sql).expect("it's valid").pop() else { unreachable!("it's a query") };
+    let Some(ast::Statement::Query(query)) = parser(tokens(sql).expect("it's valid")).parse_statements().expect("it's valid").pop() else { unreachable!("it's a query") };
     query
 }
 

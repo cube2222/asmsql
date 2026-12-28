@@ -39,11 +39,10 @@ pub struct Side<'a> {
 impl<'a> Body<'a> {
     /// `named` are the subqueries from `WITH` around it.
     pub fn new(query: &'a ast::Query, named: &[Named<'a>]) -> Result<Self> {
-        // There can be thousands of them after each other, each one within the next one.
-        stacker::maybe_grow(256 << 10, 4 << 20, || match &*query.body {
+        match &*query.body {
             SetExpr::SetOperation { op, set_quantifier, left, right } => Ok(Body::Set(SetOperation::new(*op, *set_quantifier, [left, right], named)?)),
             _ => Ok(Body::Select(Clauses::new(query, named)?)),
-        })
+        }
     }
 
     /// If it only chooses, calculates and filters rows, so that it can be merged into the query around it.
@@ -121,7 +120,7 @@ impl<'a> SetOperation<'a> {
 
     /// `resolve` makes the query for a side. The last columns, which are as many as `carried`, are the same on all of them.
     pub fn resolve(&self, context: &Context, carried: usize, resolve: &mut dyn FnMut(&Side<'a>) -> Result<Query>) -> Result<Query> {
-        stacker::maybe_grow(256 << 10, 4 << 20, || Ok(self.combined(context, self.sides(carried, resolve)?)))
+        Ok(self.combined(context, self.sides(carried, resolve)?))
     }
 
     /// The query for each side. All of them have the same types.

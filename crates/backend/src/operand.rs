@@ -5,7 +5,7 @@ use crate::{encode::Layout, interpret::Cpu};
 use std::fmt::{self, Debug, Display};
 
 /// The two register files.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Class {
     General,
     Vector,

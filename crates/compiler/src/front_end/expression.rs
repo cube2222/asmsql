@@ -158,8 +158,12 @@ impl<'a> Scope<'a> for NoColumns<'a> {
 
 pub fn expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
     let value = any_expression(expr, scope)?;
-    // Only these get copies of conditions.
-    let can_grow = matches!(value.kind, ExprKind::Case { .. } | ExprKind::And(..) | ExprKind::Or(..) | ExprKind::Concat(_));
+    // Only these get copies of conditions. Without any, a long list of them is fine.
+    let can_grow = match &value.kind {
+        ExprKind::Case { .. } | ExprKind::Concat(_) => true,
+        ExprKind::And(parts) | ExprKind::Or(parts) => parts.iter().any(Expr::repeats_conditions),
+        _ => false,
+    };
     if can_grow { checked_size(value) } else { Ok(value) }
 }
 
@@ -292,7 +296,7 @@ fn binary(expr: &ast::Expr, left: &ast::Expr, op: &BinaryOperator, right: &ast::
         BinaryOperator::BitwiseXor => return types::power(expression(left, scope)?, expression(right, scope)?),
         BinaryOperator::Divide => return types::quotient(expression(left, scope)?, expression(right, scope)?),
         BinaryOperator::And => return Ok(types::and(predicate(left, scope)?, predicate(right, scope)?)),
-        BinaryOperator::Or => return Ok(predicate(left, scope)?.or_if_needed(predicate(right, scope)?)),
+        BinaryOperator::Or => return Ok(types::or(predicate(left, scope)?, predicate(right, scope)?)),
         BinaryOperator::StringConcat => {
             let sides = [expression(left, scope)?, expression(right, scope)?];
             let is_list = sides.iter().any(|side| lists::values_of(side.ty).is_some());

@@ -205,6 +205,10 @@ impl TextList {
         TextList { texts, slots }
     }
 
+    pub fn texts(&self) -> &[Arc<[u8]>] {
+        &self.texts
+    }
+
     pub fn contains(&self, text: &[u8]) -> bool {
         self.texts.binary_search_by(|other| (**other).cmp(text)).is_ok()
     }

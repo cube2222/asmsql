@@ -61,7 +61,7 @@ fn matches_clang() {
     // AES is optional for this core, but Graviton5 has it.
     let [clang, graviton] = ["apple-m4", "neoverse-v3+aes"].map(|cpu| assemble(&code.to_string(), cpu));
     assert_eq!(clang, graviton);
-    let ours = code.encode();
+    let ours = code.encode().unwrap();
     let mut at = 0;
     for inst in code.blocks.iter().flat_map(|b| &b.insts) {
         let words = at..at + inst.words() as usize;

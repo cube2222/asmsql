@@ -1039,6 +1039,22 @@ pub fn and(left: Expr, right: Expr) -> Expr {
     }
 }
 
+/// Either condition. If they compare the same text with constants, they become a single list, which only takes one lookup.
+pub fn or(left: Expr, right: Expr) -> Expr {
+    let texts = |expr: &Expr| match &expr.kind {
+        ExprKind::OfText { function: TextFunction::Equals(text), .. } => Some(vec![text.clone()]),
+        ExprKind::OfText { function: TextFunction::In(list), .. } => Some(list.texts().to_vec()),
+        _ => None,
+    };
+    if let (ExprKind::OfText { value, .. }, ExprKind::OfText { value: other, .. }) = (&left.kind, &right.kind)
+        && value == other
+        && let (Some(first), Some(second)) = (texts(&left), texts(&right))
+    {
+        return one_of_texts((**value).clone(), [first, second].concat());
+    }
+    left.or_if_needed(right)
+}
+
 pub fn like(value: Expr, pattern: Pattern) -> Expr {
     let function = match pattern.only() {
         Some(text) => TextFunction::Equals(text.into()),

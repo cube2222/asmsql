@@ -124,6 +124,7 @@ Only within a part, measured time chooses between compiled versions, such as for
 - **Facts never decide about positions in memory,** or the size of a buffer. A broken file can lie, and that may only make results wrong.
 - **Readers of a shared result still check their own conditions,** because it can have rows that only others need.
 - **A query makes every column that others read.** Otherwise, they'd read memory that isn't there.
+- **Rules and the front end call themselves for each level of an expression.** There's enough of the stack for that, because `front_end/depth.rs` counts the levels first. Conditions with `AND` or `OR` in between are a list, so they're all on one level.
 - **Errors may [disappear](../clarifications.md#errors), but never appear.** So calculations that can fail can't move to where they run for more rows, unless there's another way to run after that.
 
 ## What it can't do well

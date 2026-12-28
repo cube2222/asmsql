@@ -39,7 +39,7 @@ pub use decode_text::{TEXT_DECODE_SLACK, TextDecodeFn, TextDecoder, TextInput};
 pub use optimizer::extremes::{ExtremeColumn, OverExtremes};
 pub use finder::{BUCKET, CopyFn, CopyState, KEYS_IN_BUCKET, KeyBucket, KeyFindFn, KeyFinder, KeyShape, KeyState, copy_matches, filter_bits, hash_key};
 pub use floats::FloatFunction;
-pub use front_end::Statement;
+pub use front_end::{Statement, with_levels};
 pub use generate::{
     CONCAT_SLACK, ColumnBatch, DIVISION_BY_ZERO, DONE, GroupState, NewText, OUT_OF_RANGE, PipelineFn, ROWS_PER_STEP, SUM_OVERFLOW, TextRoom, constants,
 };
@@ -91,6 +91,8 @@ pub enum Error {
     Endless,
     #[error("a `CASE`, `AND` or `OR` is too large to plan. Its conditions are repeated within each text or list in it that can fail, and there are too many of these within each other")]
     TooLarge,
+    #[error("expressions or subqueries are too deep, because more than {most} of them are within each other. Any number of conditions with `AND` or `OR` in between only counts as one", most = front_end::DEEPEST)]
+    TooDeep,
     #[error("a subquery that's used as a value has more than one row")]
     SeveralRows,
     #[error("the result of a sum doesn't fit in 64 bits")]

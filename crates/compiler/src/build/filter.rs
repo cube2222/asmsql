@@ -61,17 +61,17 @@ fn text_range(expr: &Expr) -> Option<(usize, (TextRange, bool))> {
 /// Like [`ranges`], for text.
 fn text_ranges(expr: &Expr) -> BTreeMap<usize, TextRange> {
     match &expr.kind {
-        ExprKind::And(left, right) => {
-            let mut all = text_ranges(left);
-            for (column, range) in text_ranges(right) {
+        ExprKind::And(parts) => {
+            let mut all: BTreeMap<usize, TextRange> = BTreeMap::new();
+            for (column, range) in parts.iter().flat_map(text_ranges) {
                 let other = all.remove(&column).unwrap_or_default();
                 all.insert(column, range.and(other));
             }
             all
         }
-        ExprKind::Or(left, right) => {
-            let (left, mut right) = (text_ranges(left), text_ranges(right));
-            left.into_iter().filter_map(|(column, range)| Some((column, range.or(right.remove(&column)?)))).collect()
+        ExprKind::Or(parts) => {
+            let either = |left: BTreeMap<usize, TextRange>, mut right: BTreeMap<usize, TextRange>| left.into_iter().filter_map(|(column, range)| Some((column, range.or(right.remove(&column)?)))).collect();
+            parts.iter().map(text_ranges).reduce(either).expect("there are at least two")
         }
         _ => text_range(expr).map(|(column, (range, _))| (column, range)).into_iter().collect(),
     }
@@ -137,18 +137,19 @@ pub fn ranges(expr: &Expr) -> BTreeMap<usize, Range> {
             let range = (list.iter().copied().min().unwrap_or(NONE.0), list.iter().copied().max().unwrap_or(NONE.1));
             column(value).map(|column| (column, range)).into_iter().collect()
         }
-        ExprKind::And(left, right) => {
-            let mut all = ranges(left);
-            for (column, (min, max)) in ranges(right) {
+        ExprKind::And(parts) => {
+            let mut all = BTreeMap::new();
+            for (column, (min, max)) in parts.iter().flat_map(ranges) {
                 let range = all.entry(column).or_insert((i64::MIN, i64::MAX));
                 *range = (range.0.max(min), range.1.min(max));
             }
             all
         }
-        ExprKind::Or(left, right) => {
-            let (left, right) = (ranges(left), ranges(right));
-            let either = |(column, a): (usize, Range)| right.get(&column).map(|b| (column, (a.0.min(b.0), a.1.max(b.1))));
-            left.into_iter().filter_map(either).collect()
+        ExprKind::Or(parts) => {
+            let either = |left: BTreeMap<usize, Range>, right: BTreeMap<usize, Range>| {
+                left.into_iter().filter_map(|(column, a)| right.get(&column).map(|b| (column, (a.0.min(b.0), a.1.max(b.1))))).collect()
+            };
+            parts.iter().map(ranges).reduce(either).expect("there are at least two")
         }
         _ => BTreeMap::new(),
     }
@@ -157,8 +158,8 @@ pub fn ranges(expr: &Expr) -> BTreeMap<usize, Range> {
 /// The columns that can't be null where the condition is true.
 fn not_null(expr: &Expr) -> BTreeSet<usize> {
     match &expr.kind {
-        ExprKind::And(left, right) => &not_null(left) | &not_null(right),
-        ExprKind::Or(left, right) => &not_null(left) & &not_null(right),
+        ExprKind::And(parts) => parts.iter().flat_map(not_null).collect(),
+        ExprKind::Or(parts) => parts.iter().map(not_null).reduce(|a, b| &a & &b).expect("there are at least two"),
         ExprKind::Not(value) => match &value.kind {
             ExprKind::IsNull(value) => value.strict_columns(),
             _ => expr.strict_columns(),

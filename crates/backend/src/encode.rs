@@ -28,7 +28,8 @@ impl Layout {
 }
 
 impl Code<Physical> {
-    pub fn encode(&self) -> Vec<u32> {
+    /// `None` if it's too long.
+    pub fn encode(&self) -> Option<Vec<u32>> {
         let mut layout = Layout { at: 0, labels: vec![0; self.positions.len()], literals: 0 };
         let mut end = 0;
         for block in &self.blocks {
@@ -36,7 +37,9 @@ impl Code<Physical> {
             end += block.insts.iter().map(|i| i.words()).sum::<u32>();
         }
         // Conditional branches and literals reach 2^18 words in both directions.
-        assert!(end + self.literals.len() as u32 * 4 < 1 << 18, "the function is too long");
+        if end + self.literals.len() as u32 * 4 >= 1 << 18 {
+            return None;
+        }
 
         let mut words = Vec::with_capacity(end as usize + 4 + self.literals.len() * 4);
         layout.literals = if self.literals.is_empty() { end } else { end.next_multiple_of(4) };
@@ -48,7 +51,7 @@ impl Code<Physical> {
         for literal in &self.literals {
             words.extend((0..4).map(|i| (literal >> (32 * i)) as u32));
         }
-        words
+        Some(words)
     }
 }
 

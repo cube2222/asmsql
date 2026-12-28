@@ -149,6 +149,15 @@ SELECT 'x' AS a, count(*) AS n FROM (VALUES (1), (2)) AS t(k) GROUP BY ROLLUP (1
 
 Both rows have `x`. In the one for the total, it should be null, as in PostgreSQL 18.7 and DuckDB. Tried on 2026-12-25 with DataFusion 56.0.0.
 
+### Very long conditions end the process
+
+```sql
+SELECT count(*) FROM (VALUES (1), (2)) AS t(x) WHERE x = 0 OR x = 2 OR x = 4 ...;  -- and so on, up to 19998
+```
+
+- **What happens:** `fatal runtime error: stack overflow`. 3,000 conditions work, and 10,000 don't. It's the same for `x + x + x ...`. (2026-12-28)
+- **Others:** PostgreSQL and DuckDB run this one, and have an error for a sum that's too long.
+
 ### The same as in DuckDB
 
 - **`NaN` in files from PyArrow,** **nanoseconds compared with the year 3000,** and **errors that no row needs,** all as above.

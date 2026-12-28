@@ -217,14 +217,8 @@ impl Steps {
                 let value = self.expression(expr, column);
                 self.one_of(value, list, expr.ty)
             }
-            ExprKind::And(left, right) => {
-                let [left, right] = [left, right].map(|side| self.expression(side, column));
-                self.boolean(&[left, right], |out| Step::And { out, left, right })
-            }
-            ExprKind::Or(left, right) => {
-                let [left, right] = [left, right].map(|side| self.expression(side, column));
-                self.boolean(&[left, right], |out| Step::Or { out, left, right })
-            }
+            ExprKind::And(parts) => self.one_by_one(parts, column, |out, left, right| Step::And { out, left, right }),
+            ExprKind::Or(parts) => self.one_by_one(parts, column, |out, left, right| Step::Or { out, left, right }),
             ExprKind::Not(value) => {
                 let value = self.expression(value, column);
                 self.boolean(&[value], |out| Step::Not { out, value })
@@ -283,23 +277,30 @@ impl Steps {
         self.add_bounded(bounds, |out| Step::FromFloatOrder { out, value, ty: ty.stored() })
     }
 
+    /// The value of `AND` or `OR`, given the step for two sides.
+    fn one_by_one(&mut self, parts: &[Expr], column: &mut ColumnStep, step: fn(Value, Value, Value) -> Step) -> Value {
+        let (first, others) = parts.split_first().expect("there are at least two");
+        let first = self.expression(first, column);
+        others.iter().fold(first, |left, part| {
+            let right = self.expression(part, column);
+            self.boolean(&[left, right], |out| step(out, left, right))
+        })
+    }
+
     /// Whether a condition is true, so false where it's null. As in DuckDB, a row that `AND` or `OR` have
     /// decided already can't fail in what comes after that. Anywhere else, all parts are calculated.
     fn condition(&mut self, expr: &Expr, column: &mut ColumnStep) -> Value {
         match &expr.kind {
-            ExprKind::And(left, right) => {
-                let left = self.condition(left, column);
-                self.when.push((left, false));
-                let right = self.condition(right, column);
-                self.when.pop();
-                self.boolean(&[], |out| Step::And { out, left, right })
-            }
-            ExprKind::Or(left, right) => {
-                let left = self.condition(left, column);
-                self.when.push((left, true));
-                let right = self.condition(right, column);
-                self.when.pop();
-                self.boolean(&[], |out| Step::Or { out, left, right })
+            ExprKind::And(parts) | ExprKind::Or(parts) => {
+                let is_or = matches!(expr.kind, ExprKind::Or(_));
+                let (first, others) = parts.split_first().expect("there are at least two");
+                let first = self.condition(first, column);
+                others.iter().fold(first, |left, part| {
+                    self.when.push((left, is_or));
+                    let right = self.condition(part, column);
+                    self.when.pop();
+                    self.boolean(&[], |out| if is_or { Step::Or { out, left, right } } else { Step::And { out, left, right } })
+                })
             }
             _ => {
                 let value = self.expression(expr, column);

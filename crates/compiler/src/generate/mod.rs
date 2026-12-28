@@ -214,7 +214,8 @@ fn advance(f: &mut Builder, pointer: Var<P>, by: usize) {
 /// Loads the pointers to a column's values and, if there can be nulls, to its bitmap.
 fn column_pointers(f: &mut Builder, columns: Var<P>, number: usize, column: &PipelineColumn, nulls: bool) -> (Var<P>, Option<Var<P>>) {
     let mut pointer = |field| {
-        let pointer = f.ldr_p(columns, number * size_of::<ColumnBatch>() + field);
+        let (at, offset) = address(f, columns, number * size_of::<ColumnBatch>() + field);
+        let pointer = f.ldr_p(at, offset);
         f.variable(pointer)
     };
     let values = pointer(offset_of!(ColumnBatch, values));

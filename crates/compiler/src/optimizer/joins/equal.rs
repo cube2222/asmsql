@@ -140,7 +140,7 @@ impl Quiet {
                 if parts.iter().zip(expr.parts()).any(|(quiet, part)| quiet.value.ty != part.ty) {
                     return None;
                 }
-                let is_strict = !matches!(expr.kind, ExprKind::And(..) | ExprKind::Or(..) | ExprKind::IsNull(_)) && !expr.keeps_nulls();
+                let is_strict = !matches!(expr.kind, ExprKind::And(_) | ExprKind::Or(_) | ExprKind::IsNull(_)) && !expr.keeps_nulls();
                 let is_null = is_strict && parts.iter().all(|part| part.is_null);
                 let mut values = parts.iter().map(|part| part.value.clone());
                 let value = expr.map_parts(|_| values.next().expect("it has as many parts"));
@@ -227,9 +227,9 @@ fn factors(by: i128, min: i128, max: i128) -> (i128, i128) {
 
 /// If a condition says that two things are the same, or both null: conditions that say it without any null.
 pub fn null_safe(condition: &Expr, is_nullable: &dyn Fn(usize) -> bool) -> Option<Vec<Expr>> {
-    let ExprKind::Or(first, second) = &condition.kind else { return None };
+    let [first, second] = condition.disjuncts()[..] else { return None };
     let sides = |equality: &Expr, nulls: &Expr| {
-        let ExprKind::And(a, b) = &nulls.kind else { return None };
+        let [a, b] = nulls.conjuncts()[..] else { return None };
         let (ExprKind::IsNull(a), ExprKind::IsNull(b)) = (&a.kind, &b.kind) else { return None };
         let are = |a: &Expr, b: &Expr, [left, right]: &[Expr; 2]| value_of(a) == value_of(left) && value_of(b) == value_of(right);
         equal_sides(equality).into_iter().find(|sides| are(a, b, sides) || are(b, a, sides))
@@ -237,7 +237,7 @@ pub fn null_safe(condition: &Expr, is_nullable: &dyn Fn(usize) -> bool) -> Optio
     let sides = sides(first, second).or_else(|| sides(second, first))?;
     let known = |column: usize| Bounds { nullable: is_nullable(column), ..Bounds::ANY };
     if !sides.iter().any(|side| side.bounds(&known).nullable) {
-        return Some(vec![if first.kind == ExprKind::Null { (**second).clone() } else { equality(sides) }]);
+        return Some(vec![if first.kind == ExprKind::Null { second.clone() } else { equality(sides) }]);
     }
     let same = |change: &dyn Fn(Expr) -> Expr| equality(sides.clone().map(change));
     let ty = sides[0].ty;

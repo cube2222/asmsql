@@ -76,10 +76,11 @@ pub enum ExprKind {
     Compare { op: Comparison, left: Box<Expr>, right: Box<Expr> },
     /// Whether the value is one of these, which are sorted. Null if it's null.
     In { value: Box<Expr>, list: Vec<i64> },
-    /// False if either side is, even if the other one is null.
-    And(Box<Expr>, Box<Expr>),
-    /// True if either side is, even if the other one is null.
-    Or(Box<Expr>, Box<Expr>),
+    /// False if one of these is, even if another one is null. There are at least two, and none of them is an `AND` itself, so that thousands of conditions
+    /// aren't thousands of levels. See [`Expr::and`].
+    And(Vec<Expr>),
+    /// True if one of these is, even if another one is null. The same goes for them.
+    Or(Vec<Expr>),
     /// Null if the value is.
     Not(Box<Expr>),
     IsNull(Box<Expr>),
@@ -432,11 +433,13 @@ impl Expr {
     }
 
     pub fn and(self, other: Expr) -> Expr {
-        Expr::boolean(ExprKind::And(Box::new(self), Box::new(other)))
+        let of = |expr: Expr| if let ExprKind::And(parts) = expr.kind { parts } else { vec![expr] };
+        Expr::boolean(ExprKind::And(joined(of(self), of(other))))
     }
 
     pub fn or(self, other: Expr) -> Expr {
-        Expr::boolean(ExprKind::Or(Box::new(self), Box::new(other)))
+        let of = |expr: Expr| if let ExprKind::Or(parts) = expr.kind { parts } else { vec![expr] };
+        Expr::boolean(ExprKind::Or(joined(of(self), of(other))))
     }
 
     pub fn negated(self) -> Expr {
@@ -464,11 +467,10 @@ impl Expr {
     pub fn parts(&self) -> Vec<&Expr> {
         match &self.kind {
             ExprKind::Column(_) | ExprKind::Constant(_) | ExprKind::Text(_) | ExprKind::Null | ExprKind::Unknown | ExprKind::Place => vec![],
-            ExprKind::Concat(parts) | ExprKind::OfRow { values: parts, .. } => parts.iter().collect(),
+            ExprKind::Concat(parts) | ExprKind::OfRow { values: parts, .. } | ExprKind::And(parts) | ExprKind::Or(parts) => parts.iter().collect(),
             ExprKind::Case { condition, then, otherwise } => vec![condition, then, otherwise],
             ExprKind::Arithmetic { left, right, .. } | ExprKind::Compare { left, right, .. } | ExprKind::Extreme { left, right, .. } => vec![left, right],
             ExprKind::Parsed { value, error } => vec![value, error],
-            ExprKind::And(left, right) | ExprKind::Or(left, right) => vec![left, right],
             ExprKind::FloatArithmetic { left, right, .. } => vec![left, right],
             ExprKind::Convert(value) | ExprKind::OfDate { value, .. } | ExprKind::Abs(value) | ExprKind::OfFloat { value, .. } => vec![value],
             ExprKind::Cast(value) | ExprKind::FloatOrder(value) | ExprKind::Not(value) | ExprKind::IsNull(value) => vec![value],
@@ -482,6 +484,8 @@ impl Expr {
         match &self.kind {
             ExprKind::Concat(parts) => return Expr::concat(parts.iter().map(change).collect()),
             ExprKind::OfRow { function, values } => return Expr { ty: self.ty, ..Expr::of_row(*function, values.iter().map(change).collect()) },
+            ExprKind::And(parts) => return parts.iter().map(change).reduce(Expr::and).expect("there are at least two"),
+            ExprKind::Or(parts) => return parts.iter().map(change).reduce(Expr::or).expect("there are at least two"),
             ExprKind::Extreme { largest, left, right } => return Expr::extreme(*largest, change(left), change(right)),
             ExprKind::EachValue { list, value } => return Expr::each_value(change(list), (**value).clone()),
             _ => {}
@@ -489,14 +493,12 @@ impl Expr {
         let mut change = |part: &Expr| Box::new(change(part));
         let kind = match &self.kind {
             ExprKind::Column(_) | ExprKind::Constant(_) | ExprKind::Text(_) | ExprKind::Null | ExprKind::Unknown | ExprKind::Place => self.kind.clone(),
-            ExprKind::Concat(_) | ExprKind::OfRow { .. } | ExprKind::Extreme { .. } | ExprKind::EachValue { .. } => unreachable!("they are handled above"),
+            ExprKind::Concat(_) | ExprKind::OfRow { .. } | ExprKind::And(_) | ExprKind::Or(_) | ExprKind::Extreme { .. } | ExprKind::EachValue { .. } => unreachable!("they are handled above"),
             ExprKind::Case { condition, then, otherwise } => {
                 ExprKind::Case { condition: change(condition), then: change(then), otherwise: change(otherwise) }
             }
             ExprKind::Arithmetic { op, left, right } => ExprKind::Arithmetic { op: *op, left: change(left), right: change(right) },
             ExprKind::Compare { op, left, right } => ExprKind::Compare { op: *op, left: change(left), right: change(right) },
-            ExprKind::And(left, right) => ExprKind::And(change(left), change(right)),
-            ExprKind::Or(left, right) => ExprKind::Or(change(left), change(right)),
             ExprKind::Cast(value) => ExprKind::Cast(change(value)),
             ExprKind::FloatArithmetic { op, left, right } => ExprKind::FloatArithmetic { op: *op, left: change(left), right: change(right) },
             ExprKind::OfFloat { function, value } => ExprKind::OfFloat { function: *function, value: change(value) },
@@ -568,10 +570,10 @@ impl Expr {
                 let possible = list.iter().any(|value| bounds[0].contains(*value as i128));
                 Bounds { nullable, ..Bounds::boolean(false, possible) }
             }
-            ExprKind::And(..) => {
+            ExprKind::And(_) => {
                 Bounds { nullable, ..Bounds::boolean(bounds.iter().all(|b| b.min == 1), bounds.iter().all(|b| b.max == 1)) }
             }
-            ExprKind::Or(..) => {
+            ExprKind::Or(_) => {
                 Bounds { nullable, ..Bounds::boolean(bounds.iter().any(|b| b.min == 1), bounds.iter().any(|b| b.max == 1)) }
             }
             ExprKind::Not(_) => Bounds { nullable, ..Bounds::boolean(bounds[0].max == 0, bounds[0].min == 0) },
@@ -635,8 +637,7 @@ impl Expr {
     pub fn as_filter(&self) -> Expr {
         match &self.kind {
             ExprKind::Null => Expr::constant(0, Type::Boolean),
-            ExprKind::And(left, right) => left.as_filter().and(right.as_filter()),
-            ExprKind::Or(left, right) => left.as_filter().or(right.as_filter()),
+            ExprKind::And(_) | ExprKind::Or(_) => self.map_parts(Expr::as_filter),
             // Such as `x IS TRUE`.
             ExprKind::Case { condition, then, otherwise } if [then, otherwise].map(|value| &value.kind) == [&ExprKind::Constant(1), &ExprKind::Constant(0)] => condition.as_filter(),
             ExprKind::Case { condition, then, otherwise } if self.as_json().is_none() => {
@@ -665,6 +666,9 @@ impl Expr {
         if let Some((function, text)) = self.as_second_of_text() {
             return with_bounds(Expr::second_of_text(function.clone(), text.simplified(input)));
         }
+        if let ExprKind::And(conditions) | ExprKind::Or(conditions) = &self.kind {
+            return self.simplified_conditions(conditions, input);
+        }
         let mut parts = vec![];
         let simplify = |part: &Expr| {
             let (part, bounds) = part.simplified_with_bounds(input);
@@ -675,12 +679,6 @@ impl Expr {
         let is = |expr: &Expr, value: i64| expr.kind == ExprKind::Constant(value);
         let constant = |value: i64| (Expr::constant(value, self.ty), Bounds::constant(value));
         match &expr.kind {
-            ExprKind::And(left, right) if (is(left, 0) || is(right, 0)) && !expr.can_fail(input) => return constant(0),
-            ExprKind::Or(left, right) if (is(left, 1) || is(right, 1)) && !expr.can_fail(input) => return constant(1),
-            ExprKind::And(left, right) if is(left, 1) => return ((**right).clone(), parts[1]),
-            ExprKind::And(left, right) if is(right, 1) => return ((**left).clone(), parts[0]),
-            ExprKind::Or(left, right) if is(left, 0) => return ((**right).clone(), parts[1]),
-            ExprKind::Or(left, right) if is(right, 0) => return ((**left).clone(), parts[0]),
             // What isn't picked can't fail.
             ExprKind::Case { condition, then, .. } if is(condition, 1) => return ((**then).clone(), parts[1]),
             ExprKind::Case { condition, otherwise, .. } if is(condition, 0) || condition.kind == ExprKind::Null => return ((**otherwise).clone(), parts[2]),
@@ -703,6 +701,22 @@ impl Expr {
         // These may have other parts by now.
         let has_changed = matches!(self.kind, ExprKind::Concat(_) | ExprKind::OfRow { .. } | ExprKind::EachValue { .. } | ExprKind::Extreme { .. } | ExprKind::Arithmetic { op: Arithmetic::Floor, .. });
         let bounds = if has_changed { expr.bounds(input) } else { expr.bounds_over(&parts, input) };
+        if bounds.min == bounds.max && !bounds.nullable && !expr.can_fail(input) { constant(bounds.min) } else { (expr, bounds) }
+    }
+
+    /// The same for the parts of an `AND`. The ones that are true make no difference, and one that's false decides about all of them. For `OR`, it's the other
+    /// way around.
+    fn simplified_conditions(&self, conditions: &[Expr], input: &dyn Fn(usize) -> Bounds) -> (Expr, Bounds) {
+        let (join, neutral): (fn(Expr, Expr) -> Expr, i64) = if let ExprKind::And(_) = self.kind { (Expr::and, 1) } else { (Expr::or, 0) };
+        let is = |expr: &Expr, value: i64| expr.kind == ExprKind::Constant(value);
+        let constant = |value: i64| (Expr::constant(value, self.ty), Bounds::constant(value));
+        let simplified = conditions.iter().map(|condition| condition.simplified_with_bounds(input));
+        let (conditions, bounds): (Vec<Expr>, Vec<Bounds>) = simplified.filter(|(condition, _)| !is(condition, neutral)).unzip();
+        if conditions.iter().any(|condition| is(condition, 1 - neutral)) && !conditions.iter().any(|condition| condition.can_fail(input)) {
+            return constant(1 - neutral);
+        }
+        let Some(expr) = conditions.into_iter().reduce(join) else { return constant(neutral) };
+        let bounds = if let [only] = bounds[..] { only } else { expr.bounds_over(&bounds, input) };
         if bounds.min == bounds.max && !bounds.nullable && !expr.can_fail(input) { constant(bounds.min) } else { (expr, bounds) }
     }
 
@@ -797,9 +811,10 @@ impl Expr {
     pub fn strict_columns(&self) -> BTreeSet<usize> {
         match &self.kind {
             ExprKind::Column(number) => BTreeSet::from([*number]),
-            ExprKind::And(left, right) | ExprKind::Or(left, right) | ExprKind::Extreme { left, right, .. } => &left.strict_columns() & &right.strict_columns(),
+            ExprKind::Extreme { left, right, .. } => &left.strict_columns() & &right.strict_columns(),
             ExprKind::OfRow { function, .. } if function.nulls() == Nulls::Kept => BTreeSet::new(),
-            ExprKind::OfRow { function, values } if function.nulls() == Nulls::Ignored => values.iter().map(Expr::strict_columns).reduce(|a, b| &a & &b).unwrap_or_default(),
+            ExprKind::And(parts) | ExprKind::Or(parts) => common_columns(parts),
+            ExprKind::OfRow { function, values } if function.nulls() == Nulls::Ignored => common_columns(values),
             // Null is always null.
             ExprKind::Case { then: value, otherwise: null, .. } | ExprKind::Case { then: null, otherwise: value, .. } if null.kind == ExprKind::Null => value.strict_columns(),
             ExprKind::Case { then, otherwise, .. } => &then.strict_columns() & &otherwise.strict_columns(),
@@ -847,19 +862,24 @@ impl Expr {
 
     /// Splits it at every `AND` that isn't inside of something else.
     pub fn conjuncts(&self) -> Vec<&Expr> {
-        match &self.kind {
-            ExprKind::And(left, right) => [left.conjuncts(), right.conjuncts()].concat(),
-            _ => vec![self],
-        }
+        if let ExprKind::And(parts) = &self.kind { parts.iter().collect() } else { vec![self] }
     }
 
     /// The same for `OR`.
     pub fn disjuncts(&self) -> Vec<&Expr> {
-        match &self.kind {
-            ExprKind::Or(left, right) => [left.disjuncts(), right.disjuncts()].concat(),
-            _ => vec![self],
-        }
+        if let ExprKind::Or(parts) = &self.kind { parts.iter().collect() } else { vec![self] }
     }
+}
+
+/// The parts of an `AND` or `OR` over both of these.
+fn joined(mut parts: Vec<Expr>, others: Vec<Expr>) -> Vec<Expr> {
+    parts.extend(others);
+    parts
+}
+
+/// The columns that make all of these null.
+fn common_columns(all: &[Expr]) -> BTreeSet<usize> {
+    all.iter().map(Expr::strict_columns).reduce(|a, b| &a & &b).unwrap_or_default()
 }
 
 /// The largest [`ExprKind::Place`]: the number of the morsel comes before that of the row in there.

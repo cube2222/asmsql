@@ -60,7 +60,7 @@ pub use storage::{BoxFuture, Bytes, End, LocalFile, Storage};
 
 use batch::{OfTable, TableKernel, TextKernels};
 use broken::catch;
-use compiler::{Kind, Pipelines, Scan, SortedGroups, Statement};
+use compiler::{Kind, Pipelines, Scan, SortedGroups, Statement, with_levels};
 use limit::{QueryMemory, ReadMemory};
 use program::Execution;
 use record::Record;
@@ -368,6 +368,10 @@ impl Engine {
     pub fn query_with(&self, sql: &str, cancel: &Cancel) -> Result<QueryResult> {
         let before = (Compiled::so_far(), JoinedRows::so_far());
         let statement = Statement::new(sql)?;
+        with_levels(statement.levels(), || self.run_statement(statement, cancel, before))
+    }
+
+    fn run_statement(&self, statement: Statement, cancel: &Cancel, before: (Compiled, JoinedRows)) -> Result<QueryResult> {
         let tables = statement.tables().iter().map(|name| self.table(name, cancel)).collect::<Result<Vec<_>>>()?;
         let record = self.options.record.then(|| Arc::new(Record::new()));
         let recording = record.clone().map(|record| cancel.recording(record));

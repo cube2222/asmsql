@@ -175,8 +175,8 @@ mod tests {
     fn is_true(condition: &Expr, columns: usize) -> bool {
         match &condition.kind {
             ExprKind::Column(number) => columns >> number & 1 == 1,
-            ExprKind::And(left, right) => is_true(left, columns) && is_true(right, columns),
-            ExprKind::Or(left, right) => is_true(left, columns) || is_true(right, columns),
+            ExprKind::And(parts) => parts.iter().all(|part| is_true(part, columns)),
+            ExprKind::Or(parts) => parts.iter().any(|part| is_true(part, columns)),
             _ => unreachable!("there's nothing else"),
         }
     }

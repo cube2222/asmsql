@@ -16,6 +16,7 @@ mod join_order;
 mod joins;
 mod json;
 mod json_values;
+mod large;
 mod lines;
 mod lists;
 mod memory;

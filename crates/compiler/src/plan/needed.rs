@@ -127,16 +127,14 @@ impl Expr {
                 let otherwise = otherwise.with_columns_if_needed(columns, Some(&|value| around(if_not_true(&condition, value))));
                 Expr { ty: self.ty, ..Expr::case(condition, then, otherwise) }
             }
-            ExprKind::Or(left, right) => {
-                let left = part(left);
+            ExprKind::Or(parts) => parts[1..].iter().fold(part(&parts[0]), |left, right| {
                 let right = right.with_columns_if_needed(columns, Some(&|value| around(if_not_true(&left, value))));
                 left.or(right)
-            }
-            ExprKind::And(left, right) => {
-                let left = part(left);
+            }),
+            ExprKind::And(parts) => parts[1..].iter().fold(part(&parts[0]), |left, right| {
                 let right = right.with_columns_if_needed(columns, Some(&|value| around(if_not_true(&left.clone().negated(), value))));
                 left.and(right)
-            }
+            }),
             _ if let Some((function, value)) = self.as_json() => Expr::json(function.clone(), part(value)),
             // These have a simpler form for constants and for what a `CASE` picks.
             _ if let Some((function, text)) = self.as_second_of_text() => Expr::second_of_text(function.clone(), part(text)),

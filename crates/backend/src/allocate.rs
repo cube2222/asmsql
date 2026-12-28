@@ -584,7 +584,12 @@ fn store(t: Physical, to: Slot, class: Class) -> Inst<Physical> {
 }
 
 impl Function {
-    pub fn allocate(&self, mut pool: Pool) -> Allocated {
+    pub fn allocate(&self, pool: Pool) -> Allocated {
+        self.try_allocate(pool).expect("the stack frame isn't too large")
+    }
+
+    /// `None` if it needs too large a stack frame.
+    pub fn try_allocate(&self, mut pool: Pool) -> Option<Allocated> {
         for number in self.code.blocks.iter().flat_map(|b| &b.insts).flat_map(|inst| inst.scratch()) {
             pool.remove(Pool::one(Physical::new(Class::Vector, number)));
         }
@@ -636,11 +641,13 @@ impl Function {
     }
 
     /// Adds what has to happen when entering and leaving the function.
-    fn finish(&self, mut blocks: Vec<Block<Physical>>, homes: &[Home], analysis: &Analysis, frame: u32, touched: Pool) -> Allocated {
+    fn finish(&self, mut blocks: Vec<Block<Physical>>, homes: &[Home], analysis: &Analysis, frame: u32, touched: Pool) -> Option<Allocated> {
         let class = |r: Physical| if GENERAL.contains(r) { Class::General } else { Class::Vector };
         let saved: Vec<(Physical, Slot)> = touched.and(SAVED).iter().zip((frame..).map(Slot)).collect();
         let frame = Slot(frame + saved.len() as u32);
-        assert!(frame.0 < MAX_SLOTS as u32, "the stack frame is too large");
+        if frame.0 >= MAX_SLOTS as u32 {
+            return None;
+        }
         let leave = |v: Physical| {
             let restore = saved.iter().map(|&(r, slot)| load(r, slot, class(r)));
             restore.chain((frame.0 > 0).then_some(Inst::leave { end: frame })).chain([Inst::ret { v }])
@@ -685,6 +692,6 @@ impl Function {
         let mut positions: Vec<usize> = self.code.positions.iter().map(|p| p + 1).collect();
         blocks.insert(0, Block { label: Label(positions.len() as u32), insts, is_rare: false });
         positions.push(0);
-        Allocated { code: Code { blocks, parameters, literals: self.code.literals.clone(), positions } }
+        Some(Allocated { code: Code { blocks, parameters, literals: self.code.literals.clone(), positions } })
     }
 }

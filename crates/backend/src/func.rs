@@ -7,6 +7,7 @@ use crate::{
     },
 };
 use std::{
+    collections::HashMap,
     fmt,
     hash::{Hash, Hasher},
     marker::PhantomData,
@@ -200,7 +201,9 @@ pub struct Builder {
     positions: Vec<Option<usize>>,
     parameters: Vec<Virtual>,
     literals: Vec<u128>,
-    constants: Vec<(Class, Virtual)>,
+    /// Where each of these is, and the registers that have them. There can be thousands.
+    known: HashMap<u128, Literal>,
+    constants: HashMap<(Class, u128), Virtual>,
     pub(crate) registers: Vec<Info>,
     /// Which block each temporary belongs to.
     homes: Vec<usize>,
@@ -266,16 +269,13 @@ impl Builder {
     /// Constants are loaded once, at the start of the function.
     pub fn constant<T: Type>(&mut self, value: T::Value) -> Val<T> {
         let (bits, class) = (T::pack(value), T::KIND.class());
-        let known = self.literals.iter().position(|&l| l == bits);
-        let literal = known.unwrap_or_else(|| {
-            self.literals.push(bits);
-            self.literals.len() - 1
-        });
-        let lifetime = Lifetime::Constant(Literal(literal as u32));
-        let known = self.constants.iter().find(|(c, r)| *c == class && self.registers[r.index()].lifetime == lifetime);
-        let register = known.map(|k| k.1).unwrap_or_else(|| {
-            let register = self.register(class, lifetime);
-            self.constants.push((class, register));
+        let register = self.constants.get(&(class, bits)).copied().unwrap_or_else(|| {
+            let literal = *self.known.entry(bits).or_insert_with(|| {
+                self.literals.push(bits);
+                Literal(self.literals.len() as u32 - 1)
+            });
+            let register = self.register(class, Lifetime::Constant(literal));
+            self.constants.insert((class, bits), register);
             register
         });
         Val { register, ty: PhantomData }

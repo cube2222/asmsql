@@ -23,8 +23,8 @@ pub fn for_some_tables(condition: &Expr, is_about: &dyn Fn(&Expr) -> bool) -> Op
     let implied = |part: &Expr| for_some_tables(part, is_about);
     match &condition.kind {
         _ if is_about(condition) => Some(condition.clone()),
-        ExprKind::And(left, right) => [implied(left), implied(right)].into_iter().flatten().reduce(Expr::and),
-        ExprKind::Or(left, right) => Some(implied(left)?.or(implied(right)?)),
+        ExprKind::And(parts) => parts.iter().filter_map(implied).reduce(Expr::and),
+        ExprKind::Or(parts) => parts.iter().map(implied).collect::<Option<Vec<Expr>>>()?.into_iter().reduce(Expr::or),
         _ => None,
     }
 }
@@ -33,10 +33,10 @@ pub fn for_some_tables(condition: &Expr, is_about: &dyn Fn(&Expr) -> bool) -> Op
 /// can rule out whole row groups.
 pub fn for_the_same(condition: &Expr, value: &Expr, other: &Expr) -> Option<Expr> {
     let is_value = |expr: &Expr| number(expr) == number(value);
-    let either = |left: &Expr, right: &Expr| Some((for_the_same(left, value, other)?, for_the_same(right, value, other)?));
+    let all = |parts: &[Expr]| parts.iter().map(|part| for_the_same(part, value, other)).collect::<Option<Vec<Expr>>>();
     match &condition.kind {
-        ExprKind::And(left, right) => either(left, right).map(|(left, right)| left.and(right)),
-        ExprKind::Or(left, right) => either(left, right).map(|(left, right)| left.or(right)),
+        ExprKind::And(parts) => all(parts)?.into_iter().reduce(Expr::and),
+        ExprKind::Or(parts) => all(parts)?.into_iter().reduce(Expr::or),
         ExprKind::Compare { op, left, right } if *op != Comparison::Ne && matches!(right.kind, ExprKind::Constant(_)) => {
             is_value(left).then(|| Expr::compare(*op, number(other).clone(), (**right).clone()))
         }

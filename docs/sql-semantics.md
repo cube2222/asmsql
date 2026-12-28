@@ -247,3 +247,4 @@ Everybody reads an empty field in CSV as null, and also `""`.
 - Lists start at 1, a place outside is null, and `a[2:3]` includes both ends. `[1, NULL] = [1, NULL]` is true. Several `unnest` in `SELECT` go side by side.
 - `INTERSECT` comes before `UNION` and `EXCEPT`.
 - A recursion without an end stops if a `LIMIT` around it has enough.
+- Any number of conditions can have `AND` or `OR` in between. Other expressions can only be so deep: 1,000 levels with DuckDB and us, and somewhere between 3,000 and 10,000 in PostgreSQL. DataFusion [crashes](other_engine_bugs.md#very-long-conditions-end-the-process).

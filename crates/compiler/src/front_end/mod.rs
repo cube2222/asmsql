@@ -1,6 +1,7 @@
 //! Parses SQL and resolves names and types.
 
 pub(crate) mod dates;
+mod depth;
 mod expression;
 mod grouping;
 mod json;
@@ -21,6 +22,7 @@ mod windows;
 use crate::{Error, Expr, ExprKind, FirstOfEach, FirstOfKeys, JoinTree, Origin, Plan, Query, Result, Schema, SortKey, Type, UnsupportedColumn};
 use expression::{AliasScope, GroupScope, NoColumns, Scope, expression, integer, passes};
 use sqlparser::ast::{self, SelectItem, SetExpr, Visit, Visitor};
+pub use depth::{DEEPEST, with_levels};
 pub use statement::Statement;
 use std::ops::ControlFlow;
 use grouping::{GroupBy, Keys};
@@ -211,11 +213,6 @@ impl<'a> Clauses<'a> {
 
     /// The query that returns its columns, and after them the ones that it carries.
     fn resolve(&self, context: &Context, outer: Option<&dyn Outer>, carried: &Carried) -> Result<Query> {
-        // Subqueries can be nested deeper than what fits on the stack of a thread.
-        stacker::maybe_grow(256 << 10, 4 << 20, || self.resolve_here(context, outer, carried))
-    }
-
-    fn resolve_here(&self, context: &Context, outer: Option<&dyn Outer>, carried: &Carried) -> Result<Query> {
         let mut inputs = Inputs::default();
         let values = carried.outer.as_ref().map(|values| {
             let names = values.types.iter().enumerate().map(|(number, ty)| (number.to_string(), *ty));

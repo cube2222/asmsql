@@ -47,3 +47,5 @@ SELECT upper(t), count(*) FROM (SELECT p_type AS t, rank() OVER (PARTITION BY p_
 SELECT count(*) FROM part WHERE p_name LIKE '%' || 'green' || '%' AND p_type NOT LIKE ('%' || 'BRASS')
 ;
 SELECT count(*), max(date_trunc('mo' || 'nth', o_orderdate)) FROM orders WHERE regexp_matches(o_clerk, '0' || '7$')
+;
+SELECT count(*), sum(o_custkey) FROM orders WHERE o_custkey = 1 OR o_clerk = 'Clerk#000000951' OR o_clerk = 'Clerk#000000007' OR o_clerk = 'Clerk#000000124' OR o_orderkey % 1000 = 5 OR o_comment = 'nothing'

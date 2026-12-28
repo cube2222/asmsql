@@ -16,7 +16,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 The machine has 8 cores and 32 GB since 2026-12-28.
 
-**Running now:** the rest of the small fixes (step 3), getting the random tests ready for step 4, and the first two steps of [calculated patterns](workdocs/calculated-patterns.md) (step 9).
+**Running now:** the rest of the small fixes (step 3), getting the random tests ready for step 4, the first two steps of [calculated patterns](workdocs/calculated-patterns.md) (step 9), and [more aggregates](workdocs/more-aggregates.md) (step 10).
 
 **Next, in this order:**
 
@@ -37,11 +37,10 @@ The machine has 8 cores and 32 GB since 2026-12-28.
 **After that, breadth comes first.** (Kuba, 2026-12-28) Of 33 common features that Claude tried, 32 don't work yet. Each step gets a design first.
 
 10. **The gaps for everyday queries:**
-    - Dates and times: `date_diff`, `strftime`, differences of timestamps, time zones, `TIME`.
-    - Aggregates: `arg_max`, quantiles, `bool_and`, `corr`, approximate distinct counts.
+    - [Dates and times](workdocs/dates-and-times.md): `date_diff`, `strftime`, differences of timestamps, time zones, `TIME`. Designed.
+    - [Aggregates, and the best row of each group](workdocs/more-aggregates.md): `arg_max`, quantiles, `bool_and`, `corr`, approximate distinct counts, and `row_number() = 1` as a grouping, for "the latest row for each customer". Being built.
     - Convenience: `generate_series`, `SELECT * EXCLUDE`, `filename`, `EXPLAIN`, `DESCRIBE`, views.
     - An as-of join, which also fixes the query where we're furthest behind DuckDB. Designed together with a join for two inequalities, such as events that overlap with a period.
-    - `row_number() = 1` as a grouping that keeps the best row of each group, for "the latest row for each customer". Among window functions, that's where we lead the least.
     - `unnest` for JSON arrays, and JSON paths with wildcards.
 11. **The missing types:** `STRUCT` and `MAP`, Parquet columns with decimals of more than 18 digits, large unsigned integers, and functions with functions in them, such as `list_transform`.
 12. **Files in and out:**

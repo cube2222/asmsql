@@ -71,6 +71,8 @@ struct Shared<'a> {
     keeps_rows: bool,
     /// Whether it matters which row a value is from.
     needs_rows: bool,
+    /// Whether some rows have a value without a place.
+    needs_has_values: bool,
     /// Functions of the values. Those of the rows are calculated below.
     functions: TextKernels<'a>,
     /// How many rows all threads have made so far.
@@ -93,8 +95,9 @@ impl<'a> Shared<'a> {
             let of = lists::values_of(list.ty).expect("it's a list");
             List { column: *column, ty: of.stored(), kernel: compile(|| unnest(of, padded)) }
         });
+        let needs_has_values = of.keeps_rows && below.columns.iter().flatten().any(|column| *column == UnnestColumn::Place);
         let needs_rows = below.columns.iter().flatten().any(|column| !matches!(column, UnnestColumn::Item(_)));
-        Shared { columns: &below.columns, types: below.scan.columns.iter().map(|column| column.ty).collect(), lists: lists.collect(), keeps_rows: of.keeps_rows, needs_rows, functions: TextKernels::new(&scan.columns, memory), rows: AtomicUsize::new(0) }
+        Shared { columns: &below.columns, types: below.scan.columns.iter().map(|column| column.ty).collect(), lists: lists.collect(), keeps_rows: of.keeps_rows, needs_rows, needs_has_values, functions: TextKernels::new(&scan.columns, memory), rows: AtomicUsize::new(0) }
     }
 
     fn is_padded(&self) -> bool {
@@ -123,10 +126,13 @@ struct Buffers {
     /// The lists of all rows, if some of them are null, and how many values they have at most.
     texts: Vec<Vec<Text>>,
     counts: Vec<u32>,
+    /// If rows without values stay, which ones have some. Only if something needs the places of the values.
+    has_values: Vec<bool>,
     /// The row of each value.
     parents: Vec<u32>,
     values: Vec<Values>,
     places: Vec<i64>,
+    valid_places: Vec<u8>,
     /// The columns of all rows, once something needs them.
     rows: Vec<Option<ColumnBatch>>,
     picked: Vec<Picked>,
@@ -152,9 +158,11 @@ impl<'a, S> UnnestSink<'a, S> {
         let buffers = Buffers {
             texts: shared.lists.iter().map(|_| vec![]).collect(),
             counts: vec![],
+            has_values: vec![],
             parents: vec![0; BATCH + UNNEST_SLACK],
             values: shared.lists.iter().map(|list| Values { values: vec![0; (BATCH + UNNEST_SLACK) * list.ty.width()], present: vec![0; BATCH + UNNEST_SLACK], ..Values::default() }).collect(),
             places: vec![],
+            valid_places: vec![],
             rows: vec![None; shared.types.len()],
             picked: (0..columns).map(|_| Picked::default()).collect(),
             results: (0..columns).map(|_| Results::default()).collect(),
@@ -209,6 +217,10 @@ impl<S: Sink> Sink for UnnestSink<'_, S> {
             for state in &states {
                 let lists = unsafe { std::slice::from_raw_parts(state.lists, rows) };
                 buffers.counts.iter_mut().zip(lists).for_each(|(count, list)| *count = (*count).max(lists::count_of(list)));
+            }
+            if shared.needs_has_values {
+                let has_some = |row: usize| states.iter().any(|state| lists::count_of(unsafe { &*state.lists.add(row) }) > 0);
+                buffers.has_values = (0..rows).map(has_some).collect();
             }
         }
         loop {
@@ -292,7 +304,15 @@ impl UnnestBatch<'_, '_> {
                     places.push(place);
                 }
                 places.resize(BATCH + ROWS_PER_STEP, 0);
-                let all = ColumnBatch { values: places.as_ptr().cast(), valid: null() };
+                let mut all = ColumnBatch { values: places.as_ptr().cast(), valid: null() };
+                if shared.needs_has_values {
+                    let has_place = |parents: &[u32]| parents.iter().rev().fold(0, |byte, row| byte << 1 | buffers.has_values[*row as usize] as u8);
+                    let valid = &mut buffers.valid_places;
+                    valid.clear();
+                    valid.extend(buffers.parents[..*count].chunks(8).map(has_place));
+                    valid.resize(count.div_ceil(64) * 8, 0);
+                    all.valid = valid.as_ptr();
+                }
                 positions.map_or(all, |positions| buffers.picked[column].pick(all, ColumnType::Int64, positions))
             }
         })

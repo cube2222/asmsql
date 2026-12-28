@@ -253,6 +253,7 @@ fn lists_from_rows_and_back() {
             "SELECT x, array_agg(id ORDER BY id) FILTER (WHERE id % 7 = 3) FROM t GROUP BY x".into(),
             "SELECT u.x, count(*) FROM unnest([1, 2, 2, NULL]) AS u(x) GROUP BY u.x".into(),
             "SELECT id, v, o FROM t, unnest(a) WITH ORDINALITY AS u(v, o)".into(),
+            "SELECT id, v, o FROM t LEFT JOIN LATERAL unnest(a) WITH ORDINALITY AS u(v, o) ON true".into(),
             "SELECT id, unnest(a), unnest(s) FROM t".into(),
             "SELECT id, unnest(n) FROM t WHERE id % 3 = 1".into(),
             // More values than a batch has.

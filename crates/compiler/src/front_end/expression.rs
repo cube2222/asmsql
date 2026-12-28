@@ -298,7 +298,7 @@ fn any_expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
             let otherwise = values.pop().expect("there is always one more");
             let condition = |case: &ast::CaseWhen| match operand {
                 Some(operand) => comparison(operand, Comparison::Eq, &case.condition, scope),
-                None => predicate(&case.condition, scope),
+                None => decided(&case.condition, true, scope),
             };
             let conditions: Vec<Expr> = conditions.iter().map(condition).collect::<Result<_>>()?;
             first_true(conditions.into_iter().zip(values).collect(), otherwise)
@@ -338,10 +338,10 @@ fn any_expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
         }
         ast::Expr::IsNull(value) => Ok(expression(value, scope)?.is_null()),
         ast::Expr::IsNotNull(value) => Ok(not(expression(value, scope)?.is_null())),
-        ast::Expr::IsTrue(value) => Ok(certain(predicate(value, scope)?)),
-        ast::Expr::IsNotTrue(value) => Ok(not(certain(predicate(value, scope)?))),
-        ast::Expr::IsFalse(value) => Ok(certain(not(predicate(value, scope)?))),
-        ast::Expr::IsNotFalse(value) => Ok(not(certain(not(predicate(value, scope)?)))),
+        ast::Expr::IsTrue(value) => Ok(certain(decided(value, true, scope)?)),
+        ast::Expr::IsNotTrue(value) => Ok(not(certain(decided(value, true, scope)?))),
+        ast::Expr::IsFalse(value) => Ok(certain(not(decided(value, false, scope)?))),
+        ast::Expr::IsNotFalse(value) => Ok(not(certain(not(decided(value, false, scope)?)))),
         ast::Expr::IsNotDistinctFrom(left, right) => distinct(left, Comparison::Eq, right, scope),
         ast::Expr::IsDistinctFrom(left, right) => distinct(left, Comparison::Ne, right, scope),
         ast::Expr::Cast { kind: CastKind::Cast | CastKind::DoubleColon, expr: value, data_type, format: None } => {
@@ -573,7 +573,7 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
         ("if", [condition, then, otherwise]) => {
             let mut values = alternatives(&[Some(then), Some(otherwise)], scope)?.into_iter();
             let (then, otherwise) = (values.next().expect("there are two"), values.next().expect("there are two"));
-            first_true(vec![(predicate(condition, scope)?, then)], otherwise)
+            first_true(vec![(decided(condition, true, scope)?, then)], otherwise)
         }
         ("nullif", [value, other]) => {
             let (condition, value) = (comparison(value, Comparison::Eq, other, scope)?, expression(value, scope)?);
@@ -711,7 +711,34 @@ pub fn predicate(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
 
 /// The same for a row that's only kept if it's true, so whether it's false or null makes no difference.
 pub fn passes(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
-    predicate(expr, scope).map(|condition| condition.as_filter())
+    decided(expr, true, scope).map(|condition| condition.as_filter())
+}
+
+/// The same if all that matters is whether it's true, or whether it's false. Then less of it is needed: in `a AND b`, nobody needs `b` if `a` is null.
+fn decided(expr: &ast::Expr, wanted: bool, scope: &mut dyn Scope) -> Result<Expr> {
+    let is_made_of_others = matches!(
+        expr,
+        ast::Expr::Nested(_) | ast::Expr::UnaryOp { op: UnaryOperator::Not, .. } | ast::Expr::BinaryOp { op: BinaryOperator::And | BinaryOperator::Or, .. }
+    );
+    // All of it can also be a column.
+    if !is_made_of_others || json::column(expr, scope)?.is_some() {
+        return predicate(expr, scope);
+    }
+    match expr {
+        ast::Expr::Nested(inner) => decided(inner, wanted, scope),
+        ast::Expr::UnaryOp { expr: inner, .. } => decided(inner, !wanted, scope).map(not),
+        ast::Expr::BinaryOp { left, op, right } => {
+            let (left, right) = (decided(left, wanted, scope)?, decided(right, wanted, scope)?);
+            let condition = match (op, wanted) {
+                (BinaryOperator::And, true) => types::and_if_true(left, right),
+                (BinaryOperator::And, false) => types::and(left, right),
+                (_, true) => types::or(left, right),
+                (_, false) => types::or_if_false(left, right),
+            };
+            if condition.repeats_conditions() { checked_size(condition) } else { Ok(condition) }
+        }
+        _ => unreachable!("it's one of these"),
+    }
 }
 
 pub fn not(predicate: Expr) -> Expr {

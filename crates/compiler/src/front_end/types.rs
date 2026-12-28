@@ -1196,20 +1196,36 @@ pub fn same_or_null(left: Expr, right: Expr) -> Expr {
 
 /// Both conditions. If they are about the order of the same text, they become a single one.
 pub fn and(left: Expr, right: Expr) -> Expr {
+    and_with(left, right, Expr::and_if_needed)
+}
+
+/// The same for a condition that only matters if it's true.
+pub fn and_if_true(left: Expr, right: Expr) -> Expr {
+    and_with(left, right, Expr::and_if_true)
+}
+
+fn and_with(left: Expr, right: Expr, join: fn(Expr, Expr) -> Expr) -> Expr {
     let range = |expr: &Expr| match &expr.kind {
         ExprKind::OfText { function: TextFunction::Within(range), value } => Some((range.clone(), (**value).clone())),
         _ => None,
     };
     match (range(&left), range(&right)) {
         (Some((a, value)), Some((b, other))) if value == other => Expr::of_text(TextFunction::Within(a.and(b)), value),
-        _ => {
-            left.and_if_needed(right)
-        }
+        _ => join(left, right),
     }
 }
 
 /// Either condition. If they compare the same text or number with constants, they become a single list, which only takes one lookup.
 pub fn or(left: Expr, right: Expr) -> Expr {
+    or_with(left, right, Expr::or_if_needed)
+}
+
+/// The same for a condition that only matters if it's false.
+pub fn or_if_false(left: Expr, right: Expr) -> Expr {
+    or_with(left, right, Expr::or_if_false)
+}
+
+fn or_with(left: Expr, right: Expr, join: fn(Expr, Expr) -> Expr) -> Expr {
     let numbers = |expr: &Expr| match &expr.kind {
         ExprKind::Compare { op: Comparison::Eq, left, right } if let ExprKind::Constant(number) = right.kind => Some(((**left).clone(), vec![number])),
         ExprKind::In { value, list } => Some(((**value).clone(), list.to_vec())),
@@ -1231,7 +1247,7 @@ pub fn or(left: Expr, right: Expr) -> Expr {
     {
         return one_of_texts((**value).clone(), [first, second].concat());
     }
-    left.or_if_needed(right)
+    join(left, right)
 }
 
 /// Fails if a pattern ends with the escape character, where there's nothing that it could be about.

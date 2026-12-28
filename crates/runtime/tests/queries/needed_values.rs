@@ -478,29 +478,31 @@ impl Row<'_> {
 
     /// As a condition, where null is the same as false. As soon as it's decided, nothing else is needed.
     fn is_true(&mut self, condition: &Condition) -> Result<bool, Failed> {
-        match condition {
-            Condition::And(a, b) => {
-                match self.is_true(a) {
-                    Ok(true) => return self.is_true(b),
-                    Ok(false) => {}
-                    Err(Failed) => return self.only_if(b, false),
-                }
-                // Text that's made for all rows only knows whether the left side is false, and nobody needs the right side if it's null either. As in PostgreSQL.
-                self.may_fail |= !matches!(self.of_condition(a), Ok(Some(false))) && self.of_condition(b).is_err() || self.of_condition(a).is_err();
-                Ok(false)
-            }
-            Condition::Or(a, b) => match self.is_true(a) {
-                Err(Failed) => self.only_if(b, true),
-                is_true => Ok(is_true? || self.is_true(b)?),
-            },
-            _ => Ok(self.of_condition(condition)? == Some(true)),
-        }
+        self.is_exactly(true, condition)
     }
 
-    /// The left side can't be calculated. That makes no difference if the right one decides it, for example if statistics already say so.
-    fn only_if(&mut self, right: &Condition, decides: bool) -> Result<bool, Failed> {
-        self.may_fail = true;
-        if self.is_true(right)? == decides { Ok(decides) } else { Err(Failed) }
+    /// Whether it's true, or whether it's false. It's neither if it's null.
+    fn is_exactly(&mut self, wanted: bool, condition: &Condition) -> Result<bool, Failed> {
+        match condition {
+            Condition::And(a, b) | Condition::Or(a, b) => {
+                // One side is enough for `OR` to be true, and for `AND` to be false.
+                let decides = matches!(condition, Condition::Or(..)) == wanted;
+                match self.is_exactly(wanted, a) {
+                    // This makes no difference if the right side decides it, for example if statistics already say so.
+                    Err(Failed) => {
+                        self.may_fail = true;
+                        if self.is_exactly(wanted, b)? == decides { Ok(decides) } else { Err(Failed) }
+                    }
+                    Ok(is_it) if is_it == decides => {
+                        self.may_fail |= self.of_condition(a).is_err();
+                        Ok(decides)
+                    }
+                    Ok(_) => self.is_exactly(wanted, b),
+                }
+            }
+            Condition::Not(value) => self.is_exactly(!wanted, value),
+            _ => Ok(self.of_condition(condition)? == Some(wanted)),
+        }
     }
 
     /// If its value matters, everything may be calculated, but it's only necessary as long as no side decides it.
@@ -970,6 +972,29 @@ fn conditions_within_conditions() {
         let result = engine.query(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
         assert_eq!(result.rows.iter().next().unwrap().next().unwrap().unwrap().to_string(), "", "{sql}");
     }
+}
+
+/// In a filter, null is as good as false, so nobody needs what comes after it.
+#[test]
+fn conditions_after_null() {
+    let mut engine = engine();
+    engine.add("t", MemoryTable::new(vec![("a".into(), MemoryColumn::nullable(Type::Int32, &[None, Some(3)])), ("b".into(), MemoryColumn::int64(&[i64::MAX, 1]))]));
+    for (condition, count) in [
+        ("a = 3 OR (a = 1 AND (b + 1)::TEXT LIKE '5%')", "1"),
+        ("a = 3 OR (a = 1 AND length('n' || (b + 1)) > 5)", "1"),
+        ("NOT (a = 1 OR (b + 1)::TEXT LIKE '5%')", "1"),
+        ("a = 3 OR NOT (a = 1 OR (b + 1)::TEXT LIKE '5%')", "1"),
+        ("a = 4 OR (a = 1 AND a = 2 AND (b + 1)::TEXT LIKE '5%' AND (b * 2)::TEXT LIKE '4%')", "0"),
+        ("CASE WHEN a = 3 OR (a = 1 AND (b + 1)::TEXT LIKE '5%') THEN b = 1 ELSE a IS NULL END", "2"),
+        ("(a = 1 AND (b + 1)::TEXT LIKE '5%') IS NOT TRUE", "2"),
+        ("(a = 1 OR (b + 1)::TEXT LIKE '5%') IS FALSE", "1"),
+    ] {
+        let sql = format!("SELECT count(*) FROM t WHERE {condition}");
+        let result = engine.query(&sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+        assert_eq!(result.rows.iter().next().unwrap().next().unwrap().unwrap().to_string(), count, "{sql}");
+    }
+    // As a value, it's false if the text doesn't match, so that has to be known.
+    assert!(engine.query("SELECT a = 1 AND (b + 1)::TEXT LIKE '5%' FROM t").is_err());
 }
 
 /// A cast of a list fails if one of its values can't be converted, but only in rows that need the list.

@@ -48,6 +48,18 @@ impl Expr {
         self.and(other)
     }
 
+    /// The same if null is as good as false. Then the other one can't fail either if this one is null.
+    pub fn and_if_true(self, other: Expr) -> Expr {
+        let other = other.only_if_needed(&|value| if_true(&self, value));
+        self.and(other)
+    }
+
+    /// [`Expr::or`] if null is as good as true, so that the other one can only fail if this one is false.
+    pub fn or_if_false(self, other: Expr) -> Expr {
+        let other = other.only_if_needed(&|value| if_true(&self.clone().negated(), value));
+        self.or(other)
+    }
+
     /// `coalesce` for two values, where nothing fails in the second one if there's a first one.
     pub fn or_else(self, other: Expr) -> Expr {
         let is_present = self.clone().is_present();

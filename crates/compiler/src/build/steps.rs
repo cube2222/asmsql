@@ -406,31 +406,42 @@ impl Steps {
     /// Whether a condition is true, so false where it's null. As in DuckDB, a row that `AND` or `OR` have
     /// decided already can't fail in what comes after that. Anywhere else, all parts are calculated.
     fn condition(&mut self, expr: &Expr, column: &mut ColumnStep) -> Value {
+        self.is_exactly(true, expr, column)
+    }
+
+    /// Whether a condition is true, or whether it's false. It's neither where it's null.
+    fn is_exactly(&mut self, wanted: bool, expr: &Expr, column: &mut ColumnStep) -> Value {
         match &expr.kind {
             ExprKind::And(parts) | ExprKind::Or(parts) if self.find_known(key(expr)).is_none() => {
-                let is_or = matches!(expr.kind, ExprKind::Or(_));
+                // `AND` is false if any part is, and `OR` if all are.
+                let any = matches!(expr.kind, ExprKind::Or(_)) == wanted;
                 let (first, others) = parts.split_first().expect("there are at least two");
-                let first = self.condition(first, column);
+                let first = self.is_exactly(wanted, first, column);
                 others.iter().fold(first, |left, part| {
-                    self.guards.enter(left, is_or);
-                    let right = self.condition(part, column);
+                    self.guards.enter(left, any);
+                    let right = self.is_exactly(wanted, part, column);
                     self.guards.leave();
-                    self.boolean(&[], |out| if is_or { Step::Or { out, left, right } } else { Step::And { out, left, right } })
+                    self.boolean(&[], |out| if any { Step::Or { out, left, right } } else { Step::And { out, left, right } })
                 })
             }
-            // One of these can be in there, if it's only needed sometimes.
+            // One of these can be in there, if it's only needed sometimes. It's false if the value that it picks is.
             ExprKind::Case { condition, then, otherwise } if self.find_known(key(expr)).is_none() => {
                 let condition = self.condition(condition, column);
                 let [then, otherwise] = [(then, false), (otherwise, true)].map(|(value, negated)| {
                     self.guards.enter(condition, negated);
-                    let value = self.condition(value, column);
+                    let value = self.is_exactly(wanted, value, column);
                     self.guards.leave();
                     value
                 });
                 self.boolean(&[], |out| Step::Select { out, condition, then, otherwise })
             }
+            // If nothing can fail, it takes fewer steps to negate the result.
+            ExprKind::Not(inner) if (!wanted || inner.is_fallible()) && self.find_known(key(expr)).is_none() => self.is_exactly(!wanted, inner, column),
             _ => {
-                let value = self.expression(expr, column);
+                let mut value = self.expression(expr, column);
+                if !wanted {
+                    value = self.boolean(&[value], |out| Step::Not { out, value });
+                }
                 if self.bounds(value).nullable { self.boolean(&[], |out| Step::OrZero { out, value }) } else { value }
             }
         }

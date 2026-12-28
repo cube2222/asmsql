@@ -1737,6 +1737,14 @@ fn only_rows_that_pass_can_fail() {
         ("SELECT count(*) FROM t WHERE i * i > 0 AND k <> 2", "2"),
         ("SELECT count(*) FROM t WHERE k = 2 OR i * i > 0", "3"),
         ("SELECT count(*) FROM t WHERE (k <> 2 AND i * i > 0) OR k = 2", "3"),
+        // The same goes for what's wrong as soon as one side is, or once both are.
+        ("SELECT count(*) FROM t WHERE NOT (k <> 2 AND i * i > 100)", "3"),
+        ("SELECT count(*) FROM t WHERE NOT (k = 2 OR i * i > 10)", "1"),
+        ("SELECT count(*) FROM t WHERE k > 0 AND NOT (NOT (k = 2 OR i * i > 10))", "2"),
+        ("SELECT count(*) FROM t WHERE NOT (CASE WHEN k = 2 THEN k = 2 OR i * i > 10 ELSE i > 100 END)", "2"),
+        ("SELECT count(*) FROM t WHERE NOT (CASE WHEN k = 2 THEN k <> 2 AND i * i > 10 ELSE i > 4 END)", "2"),
+        // The text is only made for rows that pass the first condition, so it depends on that as well.
+        ("SELECT count(*) FROM t WHERE (k = 2 OR i * i > 100) AND '' || (k * 1000000000) <> 'x'", "1"),
         // In subqueries as well, wherever the filter is, and if nothing uses the column.
         ("SELECT max(x) FROM (SELECT k, i * i AS x FROM t) WHERE k <> 2", "25"),
         ("SELECT max(x) FROM (SELECT i * i AS x FROM t WHERE k <> 2)", "25"),

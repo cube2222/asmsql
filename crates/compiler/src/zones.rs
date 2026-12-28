@@ -11,7 +11,7 @@
 //! 2024-10-27 01:00 UTC to +1 → 02:30 is there twice, and is after 02:00  → +1, so 01:30 UTC
 //! ```
 
-use crate::{Bounds, Exact, OffsetTable, calendar::{BLOCK, DAY, SECOND, civil, days, days_in}};
+use crate::{Bounds, Exact, OffsetTable, calendar::{BLOCK, DAY, HOUR, MINUTE, SECOND, civil, days, days_in}};
 use std::{
     collections::{BTreeSet, HashMap},
     fmt,
@@ -66,17 +66,30 @@ impl fmt::Debug for Zone {
 
 const FOLDER: &str = "/usr/share/zoneinfo";
 
+/// All that were used so far.
+static KNOWN: LazyLock<Mutex<HashMap<String, Zone>>> = LazyLock::new(Mutex::default);
+
 impl Zone {
-    /// By its name, such as `Europe/Warsaw`, whose letters can have any case.
+    /// By its name, such as `Europe/Warsaw`, whose letters can have any case. It can also be an offset, such as `+02:00` or `UTC+2`, where a plus is ahead of UTC.
     ///
-    /// Offsets such as `+02:00` or `UTC+2` aren't names, because nobody agrees on what they mean: these are west of UTC in PostgreSQL, as in POSIX, and east of it in DuckDB.
+    /// That's how DuckDB and DataFusion read offsets. In POSIX, and so in PostgreSQL and in the variable `TZ`, it's the other way around.
     pub fn named(name: &str) -> Result<Zone, String> {
-        Zone::find(name, false)
+        offset_of(name).map_or_else(|| Zone::find(name, false), |offset| Ok(Zone::with_offset(offset)))
     }
 
-    /// The same, but it can also be a rule of POSIX, such as `CET-1CEST`.
+    /// One that's always this far ahead of UTC, in microseconds.
+    fn with_offset(offset: i64) -> Zone {
+        if offset == 0 {
+            return Zone::utc();
+        }
+        let minutes = offset.abs() / MINUTE;
+        let name = format!("{}{:02}:{:02}", if offset < 0 { '-' } else { '+' }, minutes / 60, minutes % 60);
+        let new = |name: &String| Zone(Box::leak(Box::new(Changes { name: name.clone(), first: offset, ..Changes::default() })));
+        *KNOWN.lock().unwrap().entry(name).or_insert_with_key(new)
+    }
+
+    /// By its name, or as a rule of POSIX, such as `CET-1CEST`.
     fn find(name: &str, or_rule: bool) -> Result<Zone, String> {
-        static KNOWN: LazyLock<Mutex<HashMap<String, Zone>>> = LazyLock::new(Mutex::default);
         let mut known = KNOWN.lock().unwrap();
         if let Some(zone) = known.get(name).filter(|zone| or_rule || !zone.0.is_rule) {
             return Ok(*zone);
@@ -306,6 +319,20 @@ fn start((time, offset): &(i64, i64), is_local: bool) -> i64 {
 }
 
 /// The file with this name, and how it's really written.
+/// The offset in `+02`, `+0230`, `-5:30` or `UTC+2`, with up to 23 hours. `None` if it's something else, which can still be a name.
+fn offset_of(name: &str) -> Option<i64> {
+    let is_utc = name.get(..3).is_some_and(|start| ["UTC", "GMT"].iter().any(|name| start.eq_ignore_ascii_case(name)));
+    let offset = &name[if is_utc { 3 } else { 0 }..];
+    let (sign, digits) = offset.strip_prefix('+').map(|digits| (1, digits)).or_else(|| Some((-1, offset.strip_prefix('-')?)))?;
+    if !digits.bytes().all(|byte| byte.is_ascii_digit() || byte == b':') {
+        return None;
+    }
+    let (hours, minutes) = digits.split_once(':').or_else(|| (digits.len() == 4).then(|| digits.split_at(2))).unwrap_or((digits, "00"));
+    let number = |text: &str, most: i64| text.parse::<i64>().ok().filter(|number| *number <= most);
+    let (hours, minutes) = (number(hours, 23).filter(|_| hours.len() <= 2)?, number(minutes, 59).filter(|_| minutes.len() == 2)?);
+    Some(sign * (hours * HOUR + minutes * MINUTE))
+}
+
 fn find(name: &str) -> Option<(String, PathBuf)> {
     let is_usual = |char: char| char.is_ascii_alphanumeric() || "_+-/".contains(char);
     if name.is_empty() || !name.chars().all(is_usual) {
@@ -624,9 +651,22 @@ mod tests {
         assert_eq!(Zone::named("UTC").unwrap().only_offset(), Some(0));
         assert_eq!(Zone::utc().only_offset(), Some(0));
         assert_ne!(Zone::named("Asia/Kathmandu").unwrap(), warsaw);
-        for name in ["", "nowhere", "Europe", "Europe/", "../../etc/passwd", "/etc/passwd", "Europe/../Europe/Warsaw", "zone.tab", "+02:00", "UTC+", "CET-1CEST,M3.5.0", "Europe/Warsaw "] {
+        for name in ["", "nowhere", "Europe", "Europe/", "../../etc/passwd", "/etc/passwd", "Europe/../Europe/Warsaw", "zone.tab", "UTC+", "+", "2", "+24:00", "UTC+2:3", "+02:60", "+02:", "+020", "UTC+123", "UTC +2", "UT+2", "+é", "CET-1CEST,M3.5.0", "Europe/Warsaw "] {
             assert!(Zone::named(name).is_err(), "{name}");
         }
+        for (names, minutes, written) in [
+            (&["+02:00", "+02", "+0200", "+2", "UTC+2", "UTC+02", "UTC+02:00", "utc+2", "GMT+2", "Etc/GMT-2"][..], 120, "+02:00"), (&["-05:30", "-0530", "UTC-5:30", "gmt-05:30"], -330, "-05:30"), (&["+23:59"], 1439, "+23:59"),
+            (&["+00:00", "UTC-0", "GMT+0"], 0, "UTC"),
+        ] {
+            for name in names {
+                let zone = Zone::named(name).unwrap();
+                assert_eq!(zone.only_offset(), Some(minutes * 60 * SECOND), "{name}");
+                assert_eq!(zone.name(), if name.contains('/') { name } else { written });
+            }
+        }
+        // In POSIX, a plus is west of UTC.
+        assert_eq!(Zone::find("UTC+2", true).unwrap().only_offset(), Some(-120 * 60 * SECOND));
+        assert_eq!(Zone::named("UTC+2").unwrap().only_offset(), Some(120 * 60 * SECOND));
     }
 
     #[test]

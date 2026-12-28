@@ -228,7 +228,7 @@ impl MomentFormat {
                 Some(rest)
             }
             Part::Zone => {
-                let end = text.iter().position(|byte| !byte.is_ascii_alphanumeric() && !b"_/+-".contains(byte)).unwrap_or(text.len());
+                let end = text.iter().position(|byte| !byte.is_ascii_alphanumeric() && !b"_/+-:".contains(byte)).unwrap_or(text.len());
                 let (name, rest) = text.split_at(end);
                 found.zone = Some(Zone::named(str::from_utf8(name).ok()?).ok()?);
                 Some(rest)

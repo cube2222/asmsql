@@ -401,6 +401,16 @@ fn values(engine: &Engine, sql: &str) -> Result<String, Error> {
 }
 
 /// Values that DuckDB has in another way, or that are easier to check like this. PostgreSQL returns the same for those that it has.
+/// A session whose zone is an offset, which never changes.
+#[test]
+fn offsets() {
+    for (name, offset) in [("UTC+2", "+02"), ("-05:30", "-05:30"), ("+0545", "+05:45")] {
+        let engine = engine_in(zone(name));
+        let query = "SELECT TIMESTAMPTZ '2024-07-01 12:00:00', strftime(TIMESTAMPTZ '2024-07-01 12:00', '%H:%M %z'), extract(timezone FROM TIMESTAMPTZ '2024-07-01 12:00') = extract(epoch FROM TIMESTAMP '2024-07-01 12:00') - extract(epoch FROM TIMESTAMPTZ '2024-07-01 12:00')";
+        assert_eq!(values(&engine, query).unwrap(), format!("2024-07-01 12:00:00{offset}|12:00 {offset}|true"), "{name}");
+    }
+}
+
 #[test]
 fn single_values() {
     let engine = engine_in(zone("Europe/Warsaw"));
@@ -413,6 +423,9 @@ fn single_values() {
         ("date_trunc('day', TIMESTAMPTZ '2024-07-01 23:30+00', 'America/New_York')", "2024-07-01 06:00:00+02"),
         ("TIMESTAMPTZ '1850-01-01 00:00+00', TIMESTAMPTZ '1900-01-01 00:00+00', TIMESTAMPTZ '2500-07-01 12:00', TIMESTAMPTZ '9999-07-01 12:00', TIMESTAMPTZ '9999-01-01 12:00'", "1850-01-01 01:24:00+01:24|1900-01-01 01:24:00+01:24|2500-07-01 12:00:00+02|9999-07-01 12:00:00+02|9999-01-01 12:00:00+01"),
         ("DATE '2024-07-01' AT TIME ZONE 'America/New_York', TIMESTAMP '2024-07-01 12:00' AT TIME ZONE 'america/new_york', TIMESTAMPTZ '2024-07-01 12:00' AT TIME ZONE 'UTC'", "2024-07-01 06:00:00+02|2024-07-01 18:00:00+02|2024-07-01 10:00:00"),
+        // A plus is ahead of UTC, but it's the other way around in these names.
+        ("TIMESTAMPTZ '2024-07-01 12:00+00' AT TIME ZONE '+02:00', TIMESTAMPTZ '2024-07-01 12:00+00' AT TIME ZONE 'UTC-5', TIMESTAMP '2024-07-01 12:00' AT TIME ZONE 'GMT+05:30', TIMESTAMPTZ '2024-07-01 12:00+00' AT TIME ZONE 'Etc/GMT-2'", "2024-07-01 14:00:00|2024-07-01 07:00:00|2024-07-01 08:30:00+02|2024-07-01 14:00:00"),
+        ("'2024-07-01 12:00 UTC+3'::TIMESTAMPTZ, date_trunc('day', TIMESTAMPTZ '2024-07-01 23:00+00', '+02:00'), strptime('2024-07-01 12:00 UTC+03:00', '%Y-%m-%d %H:%M %Z'), strptime('2024-07-01 12:00 +03:00', '%Y-%m-%d %H:%M %Z')", "2024-07-01 11:00:00+02|2024-07-02 00:00:00+02|2024-07-01 11:00:00+02|2024-07-01 11:00:00+02"),
         ("to_timestamp(1719835200), to_timestamp(1719835200.5), to_timestamp(-0.0000014), to_timestamp(NULL)", "2024-07-01 14:00:00+02|2024-07-01 14:00:00.5+02|1970-01-01 00:59:59.999999+01|NULL"),
         ("make_timestamptz(2024, 7, 1, 12, 30, 1.5), make_timestamptz(2024, 7, 1, 12, 30, 0, 'Asia/Kathmandu')", "2024-07-01 12:30:01.5+02|2024-07-01 08:45:00+02"),
         ("TIMESTAMPTZ_NS '2024-07-01 12:00:00.123456789', TIMESTAMPTZ '2024-07-01 12:00:00.123456789+00', TIMESTAMPTZ_NS '2024-07-01 12:00:00.5'::TIMESTAMP", "2024-07-01 12:00:00.123456789+02|2024-07-01 14:00:00.123456789+02|2024-07-01 12:00:00.5"),
@@ -437,7 +450,7 @@ fn single_values() {
     }
     engine.add("t", MemoryTable::new(vec![("t".into(), MemoryColumn::typed(Type::TimestampTz(zone("Europe/Warsaw")), &[0, 1])), ("s".into(), MemoryColumn::text(&[Some("UTC"), None]))]));
     for sql in [
-        "'2024-07-01 12:00' AT TIME ZONE 'UTC'", "t AT TIME ZONE 'Nowhere/City' FROM t", "t AT TIME ZONE '+02:00' FROM t", "t AT TIME ZONE 'UTC+2' FROM t", "t AT TIME ZONE '../zoneinfo/UTC' FROM t", "t AT TIME ZONE s FROM t", "t + 1 FROM t", "t + t FROM t",
+        "'2024-07-01 12:00' AT TIME ZONE 'UTC'", "t AT TIME ZONE 'Nowhere/City' FROM t", "t AT TIME ZONE '+25:00' FROM t", "t AT TIME ZONE 'UTC+2:3' FROM t", "t AT TIME ZONE '../zoneinfo/UTC' FROM t", "t AT TIME ZONE s FROM t", "t + 1 FROM t", "t + t FROM t",
         "count(*) OVER (ORDER BY t RANGE INTERVAL '1 day' PRECEDING) FROM t", "t = 5 FROM t", "sum(t) FROM t",
     ] {
         let result = values(&engine, &format!("SELECT {sql}"));

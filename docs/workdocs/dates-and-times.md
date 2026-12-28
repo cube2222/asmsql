@@ -106,7 +106,8 @@ On the remote machine with 8 cores, next to other jobs, on 2026-12-28. The first
 - **Columns in CSV and JSON where any value has a `Z` or an offset are `TIMESTAMPTZ` now,** and the others in them are local time. Before, they were timestamps in UTC.
 - **Parquet columns are `TIMESTAMPTZ` only if the newer logical type says that they're in UTC.** The older converted types should mean that as well, but older programs also wrote local times like that. DuckDB does the same, and also leaves the old format with 96 bits without a zone.
 - **A `RANGE` frame of days or months over moments is an error,** unless the zone always has the same offset. Around a change, its start would have to move back, which our loops can't do. A number of hours works.
-- **Left out:** a time zone from a column, and offsets such as `'+02:00'` as a zone, because PostgreSQL reads them as west of UTC, and DataFusion as east.
+- **Offsets such as `'+02:00'` or `'UTC+2'` are zones as well,** with a plus for ahead of UTC, as in DuckDB and DataFusion. (Kuba) PostgreSQL reads them the other way around, as in POSIX.
+- **Left out:** a time zone from a column.
 - **Strings before `AT TIME ZONE` are an error,** as in DuckDB. PostgreSQL takes them as moments, and DataFusion as local times.
 
 **No file of our benchmarks has a column in UTC,** so none of their results change: TPC-H and TPC-DS only have dates, ClickBench has numbers, and the timestamps in `data/bench` are marked as local.
@@ -294,7 +295,7 @@ The numbers are in [Times of a day](#times-of-a-day) above.
 
 - **Intervals with months as values,** so `SELECT age(a, b)` is an error. `extract` from it works.
 - **`to_char` for numbers and intervals,** and in its formats: `TZ` for abbreviations such as `CEST`, `RM` for Roman numerals, `BC` and `AD`, `Y,YYY`, `IDDD`, `IYY`, `FX` and `TM`.
-- **Formats and time zones from a column,** and offsets such as `'+02:00'` as a zone, because PostgreSQL reads them as west of UTC, and DataFusion as east.
+- **Formats and time zones from a column.**
 - **`RANGE` frames of days or months over moments,** unless the zone always has the same offset. Around a change, the start of the frame would have to move back, which our loops can't do. A number of hours works.
 - **`TIMETZ`,** and `TIME` with fewer digits, such as `TIME(3)`.
 - **Not tried:** keeping the date part of `strftime` for rows of the same day. That would only help if rows are in the order of time.

@@ -239,7 +239,8 @@ A `TIMESTAMPTZ` is a moment, and shown as the local time in the zone of the sess
 | `time_bucket(INTERVAL '1 day', ...)`, `date_bin` | Any start | **Days in UTC** | Days in UTC | Local days |
 | `DATE '2024-07-01' AT TIME ZONE 'America/New_York'` | 18:00 on the day before, without a zone | Midnight there | Midnight there | Midnight there |
 | `'2024-07-01 12:00' AT TIME ZONE ...`, a string | A moment | Error | A local time | Error |
-| `AT TIME ZONE '+02:00'` | **West of UTC** | Error | East of UTC | Error |
+| `AT TIME ZONE '+02:00'` | **West of UTC** | Error | East of UTC | East of UTC |
+| `AT TIME ZONE 'UTC+2'`, or `'GMT+2'` | **West of UTC** | East of UTC | Error | East of UTC |
 | `AT TIME ZONE` with a column | Works | Works | Error | Error |
 | `%Z` in a format | `CEST` | `Europe/Warsaw` | - | `Europe/Warsaw` |
 | Parquet columns that say they are in UTC | - | `TIMESTAMPTZ` | In the zone of the file | `TIMESTAMPTZ` |
@@ -248,7 +249,7 @@ A `TIMESTAMPTZ` is a moment, and shown as the local time in the zone of the sess
 - **Everything about days goes by local time:** casts to a date, `extract`, `date_trunc`, `strftime`, and adding days or months. Hours and everything shorter is time that really passes, so a day can have 23 or 25 of them.
 - **`time_bucket` and `date_bin` with days** agree with `date_trunc` for us. In DuckDB, a day starts at 02:00 in summer there. Parts of a day such as 6 hours start at local midnight as well, but never after the moment itself.
 - **A frame such as `RANGE INTERVAL '7 days' PRECEDING`** over moments is an error, unless the zone always has the same offset. Around a change, the start of the frame would have to move back. `INTERVAL '168 hours'` works.
-- **Offsets aren't names of zones,** because `'UTC+2'` is west of UTC in PostgreSQL, as in POSIX, and east of it in DuckDB.
+- **A zone can also be an offset,** such as `'+02:00'`, `'+02'`, `'UTC+2'` or `'GMT-05:30'`, and a plus is ahead of UTC. In PostgreSQL, it's the other way around, as in POSIX. That's also what the variable `TZ` means, and names such as `Etc/GMT-2` are 2 hours ahead for everybody.
 - **For years after the last entry in the files of the system,** the rule at their end counts, as for everybody else.
 
 ## Intervals

@@ -1051,6 +1051,26 @@ pub fn first_present(values: Vec<Expr>) -> Expr {
     values.into_iter().rev().reduce(|rest, value| value.or_else(rest)).unwrap_or(Expr::null(Type::Int32))
 }
 
+/// A number for some values. Those that are the same have the same one, also if one is an integer with 32 bits and the other one with 64, or both kinds of zero for
+/// floats. Null counts as a value.
+pub fn hash(values: Vec<Expr>) -> Result<Expr> {
+    // Nothing has this number, as far as anybody would notice.
+    const NULL: i64 = 0x3c6e_f372_fe94_f82b;
+    let number = |value: Expr| {
+        let number = match value.ty {
+            _ if is_null(&value) => Expr::null(Type::Int64),
+            ty if ty.is_text() => {
+                let text = if lists::values_of(ty).is_some() { cast(value, Type::Text)? } else { value.as_text(Type::Text) };
+                Expr::of_text(TextFunction::LongHash, text)
+            }
+            ty if ty.is_float() => cast(value, Type::Float64)?.ordered(),
+            _ => value.cast(Type::Int64),
+        };
+        Ok(first_present(vec![number, Expr::constant(NULL, Type::Int64)]))
+    };
+    Ok(Expr::hash(values.into_iter().map(number).collect::<Result<_>>()?))
+}
+
 /// Whether two values are the same, where null is the same as null.
 pub fn same_or_null(left: Expr, right: Expr) -> Expr {
     let are_null = left.clone().is_null().and(right.clone().is_null());

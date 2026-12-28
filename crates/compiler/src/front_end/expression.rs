@@ -394,6 +394,8 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
         ("btrim" | "ltrim" | "rtrim", [text, characters @ ..]) if characters.len() <= 1 => trim(expr, text, characters.first(), [name != "rtrim", name != "ltrim"], scope),
         ("initcap", [text]) => of_text(expr, TextFunction::Capitalize, text, scope),
         ("reverse", [text]) => of_text(expr, TextFunction::Reverse, text, scope),
+        ("md5", [text]) => of_text(expr, TextFunction::Md5, text, scope),
+        ("hash", [_, ..]) => types::hash(arguments.iter().map(|value| expression(value, scope)).collect::<Result<_>>()?),
         ("strpos" | "instr", [text, needle]) => {
             let texts = [text, needle].map(|value| self::text(expr, value, scope));
             Ok(Expr::of_row(RowFunction::Position, texts.into_iter().collect::<Result<_>>()?))

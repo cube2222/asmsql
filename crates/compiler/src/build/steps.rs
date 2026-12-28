@@ -1,6 +1,6 @@
 //! Makes the steps of a loop.
 
-use crate::{Arithmetic, Bounds, Check, Comparison, ConstantText, DateFunction, Exact, Expr, ExprKind, Input, Loop, NumberSet, NumberTable, Step, Text, TextFunction, Type, Value, calendar::FAR, conversion_can_fail, from_float_order, plan::{either_bounds, extreme_bounds}};
+use crate::{Arithmetic, Bounds, Check, ColumnType, Comparison, ConstantText, DateFunction, Exact, Expr, ExprKind, Input, Loop, NumberSet, NumberTable, Step, Text, TextFunction, Type, Value, calendar::FAR, conversion_can_fail, from_float_order, plan::{either_bounds, extreme_bounds}};
 use std::{collections::HashMap, hash::{DefaultHasher, Hash, Hasher}, sync::Arc};
 
 #[derive(Default)]
@@ -238,6 +238,18 @@ impl Steps {
                 });
                 let bounds = either_bounds(exprs, [then, otherwise].map(|value| self.bounds(value)));
                 self.add_bounded(bounds, |out| Step::Select { out, condition, then, otherwise })
+            }
+            ExprKind::Hash(values) => {
+                let of: Vec<(Value, ColumnType)> = values.iter().map(|value| (self.expression(value, column), value.ty.stored())).collect();
+                // Two of the usual ones, which start with different numbers.
+                let [high, low] = [1, 2].map(|start| {
+                    let first = (self.constant(start, Type::Int32), ColumnType::Int32);
+                    let of = [first].into_iter().chain(of.iter().copied()).collect();
+                    self.add_bounded(Bounds::new(0, i32::MAX as i64), |out| Step::Hash { out, of, mask: i32::MAX as u32 })
+                });
+                let shift = self.constant(1 << 31, Type::Int64);
+                let high = self.add_bounded(Bounds::new(0, (i32::MAX as i64) << 31), |out| Step::Arithmetic { out, op: Arithmetic::Multiply, left: high, right: shift, check: None });
+                self.add_bounded(Bounds::new(0, (1 << 62) - 1), |out| Step::Arithmetic { out, op: Arithmetic::Add, left: high, right: low, check: None })
             }
             ExprKind::Extreme { largest, left, right } => {
                 let [left, right] = [left, right].map(|side| self.expression(side, column));

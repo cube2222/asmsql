@@ -66,6 +66,8 @@ pub enum ExprKind {
     Abs(Box<Expr>),
     /// Of two floats that have its type.
     FloatArithmetic { op: Arithmetic, left: Box<Expr>, right: Box<Expr> },
+    /// A number that's always the same for the same values, and hardly ever for others. It has 62 bits, and is never negative. None of the values can be null.
+    Hash(Vec<Expr>),
     /// Of one of them.
     OfFloat { function: FloatFunction, value: Box<Expr> },
     /// The closest value of another type, where at least one of the two is a float. See [`converted`].
@@ -187,6 +189,11 @@ impl Expr {
             ExprKind::Text(text) => Expr::constant(function.apply(text.bytes()), ty),
             _ => Expr { ty, kind: ExprKind::OfText { function: function.clone(), value: Box::new(text) } },
         })
+    }
+
+    /// See [`ExprKind::Hash`].
+    pub fn hash(values: Vec<Expr>) -> Expr {
+        Expr { ty: Type::Int64, kind: ExprKind::Hash(values) }
     }
 
     /// The second number of what a function makes of a text, if it isn't text itself. It says whether something is wrong, see [`TextFunction::Parse`]
@@ -490,7 +497,7 @@ impl Expr {
     pub fn parts(&self) -> Vec<&Expr> {
         match &self.kind {
             ExprKind::Column(_) | ExprKind::Constant(_) | ExprKind::Text(_) | ExprKind::Null | ExprKind::Unknown | ExprKind::Place => vec![],
-            ExprKind::Concat(parts) | ExprKind::OfRow { values: parts, .. } | ExprKind::And(parts) | ExprKind::Or(parts) => parts.iter().collect(),
+            ExprKind::Concat(parts) | ExprKind::OfRow { values: parts, .. } | ExprKind::And(parts) | ExprKind::Or(parts) | ExprKind::Hash(parts) => parts.iter().collect(),
             ExprKind::Case { condition, then, otherwise } => vec![condition, then, otherwise],
             ExprKind::Arithmetic { left, right, .. } | ExprKind::Compare { left, right, .. } | ExprKind::Extreme { left, right, .. } => vec![left, right],
             ExprKind::Parsed { value, error } => vec![value, error],
@@ -509,6 +516,7 @@ impl Expr {
             ExprKind::OfRow { function, values } => return Expr { ty: self.ty, ..Expr::of_row(*function, values.iter().map(change).collect()) },
             ExprKind::And(parts) => return parts.iter().map(change).reduce(Expr::and).expect("there are at least two"),
             ExprKind::Or(parts) => return parts.iter().map(change).reduce(Expr::or).expect("there are at least two"),
+            ExprKind::Hash(values) => return Expr::hash(values.iter().map(change).collect()),
             ExprKind::Extreme { largest, left, right } => return Expr::extreme(*largest, change(left), change(right)),
             ExprKind::EachValue { list, value } => return Expr::each_value(change(list), (**value).clone()),
             _ => {}
@@ -516,7 +524,7 @@ impl Expr {
         let mut change = |part: &Expr| Box::new(change(part));
         let kind = match &self.kind {
             ExprKind::Column(_) | ExprKind::Constant(_) | ExprKind::Text(_) | ExprKind::Null | ExprKind::Unknown | ExprKind::Place => self.kind.clone(),
-            ExprKind::Concat(_) | ExprKind::OfRow { .. } | ExprKind::And(_) | ExprKind::Or(_) | ExprKind::Extreme { .. } | ExprKind::EachValue { .. } => unreachable!("they are handled above"),
+            ExprKind::Concat(_) | ExprKind::OfRow { .. } | ExprKind::And(_) | ExprKind::Or(_) | ExprKind::Hash(_) | ExprKind::Extreme { .. } | ExprKind::EachValue { .. } => unreachable!("they are handled above"),
             ExprKind::Case { condition, then, otherwise } => {
                 ExprKind::Case { condition: change(condition), then: change(then), otherwise: change(otherwise) }
             }
@@ -565,6 +573,7 @@ impl Expr {
             ExprKind::Rest(_) | ExprKind::Concat(_) | ExprKind::Padded { .. } | ExprKind::FromFloatOrder(_) | ExprKind::Parsed { .. } => Bounds { nullable, ..self.ty.limits() },
             ExprKind::FloatArithmetic { .. } | ExprKind::OfFloat { .. } | ExprKind::Convert(_) | ExprKind::EachValue { .. } => Bounds { nullable, ..self.ty.limits() },
             ExprKind::OfText { function, .. } => Bounds { nullable, ..function.bounds() },
+            ExprKind::Hash(_) => Bounds::new(0, (1 << 62) - 1),
             ExprKind::OfRow { function, .. } => {
                 let nullable = match function.nulls() {
                     Nulls::Result => nullable,

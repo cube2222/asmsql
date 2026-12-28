@@ -351,6 +351,8 @@ instructions! { cpu;
     lsl_x_by(n: X, by: X) -> (d: X) "lsl x{d}, x{n}, x{by}" [0x9ac02000 | by << 16 | n << 5 | d] { n << (by & 63) }
     /// Moves the bits that are shifted out at the bottom to the top. Only looks at the low 6 bits of `by`.
     ror_x_by(n: X, by: X) -> (d: X) "ror x{d}, x{n}, x{by}" [0x9ac02c00 | by << 16 | n << 5 | d] { n.rotate_right((by & 63) as u32) }
+    /// The same for 32 bits, by a constant.
+    ror_w(n: X, by: Left32) -> (d: X) "ror w{d}, w{n}, #{by}" [0x13800000 | n << 16 | by << 10 | n << 5 | d] { (n as u32).rotate_right(by as u32) as u64 }
     /// Keeps the sign.
     asr_x(n: X, by: Shift64) -> (d: X)
         "asr x{d}, x{n}, #{by}" [0x9340fc00 | by << 16 | n << 5 | d] { (n as i64 >> by) as u64 }

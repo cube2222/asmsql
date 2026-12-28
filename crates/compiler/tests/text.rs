@@ -492,6 +492,7 @@ fn new_strings() {
         let len = random.below(most);
         let functions = [
             TextFunction::Reverse,
+            TextFunction::Md5,
             TextFunction::Capitalize,
             TextFunction::Pad(Pad::new(len, fill, random.below(2) == 0)),
             TextFunction::Repeat(random.below(most_repeated) as u32),
@@ -737,7 +738,7 @@ fn functions() {
         let strings = [strings(&mut random), texts(&mut random)].concat();
         let views = Views::new(&strings, &mut random);
         assert!(views.all().iter().zip(&strings).all(|(view, text)| unsafe { view.bytes() } == *text));
-        let mut functions = vec![TextFunction::Length, TextFunction::Characters, TextFunction::Hash];
+        let mut functions = vec![TextFunction::Length, TextFunction::Characters, TextFunction::Hash, TextFunction::LongHash];
         functions.extend([1, 7, 31, 32, 63, 64].map(TextFunction::Prefix));
         functions.extend(strings.iter().map(|text| TextFunction::Equals(text[..].into())));
         for function in functions {

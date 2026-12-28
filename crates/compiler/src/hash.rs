@@ -46,6 +46,11 @@ fn bytes([low, high]: [u64; 2]) -> [u8; 16] {
 /// So each register goes through two rounds on its own, before they are combined. After a single one, a second change in
 /// another register would too often cancel the first one, for example if two numbers only differ in a few digits.
 pub fn of_text(text: &[u8]) -> i32 {
+    long_of_text(text) as i32
+}
+
+/// The same with 64 bits.
+pub fn long_of_text(text: &[u8]) -> i64 {
     let Text { first, rest } = Text::new(text);
     let mut state = if text.len() <= SHORT_TEXT {
         aes_round(bytes([first, rest]), bytes(KEYS[0]))
@@ -62,7 +67,7 @@ pub fn of_text(text: &[u8]) -> i32 {
     for key in &KEYS[1..3] {
         state = aes_round(state, bytes(*key));
     }
-    i32::from_le_bytes(*state.first_chunk().unwrap())
+    i64::from_le_bytes(*state.first_chunk().unwrap())
 }
 
 /// The kernel for the hashes of many texts, see [`TextFn`](crate::TextFn).
@@ -94,6 +99,17 @@ pub fn of_texts() -> Function {
 
 /// Emits the hash of a single text, given its two numbers.
 pub fn emit_text(f: &mut Builder, first: Var<X>, rest: Var<X>) -> Val<X> {
+    let result = emit_long(f, first, rest);
+    f.smov_x_s(result.cast())
+}
+
+/// The same with 64 bits.
+pub fn emit_long_text(f: &mut Builder, first: Var<X>, rest: Var<X>) -> Val<X> {
+    let result = emit_long(f, first, rest);
+    f.fmov_x_d(result.cast())
+}
+
+fn emit_long(f: &mut Builder, first: Var<X>, rest: Var<X>) -> Val<B16> {
     let hash = TextHash::new(f);
     let (long, finish) = (f.label(), f.label());
     let len = length(f, first);
@@ -111,8 +127,7 @@ pub fn emit_text(f: &mut Builder, first: Var<X>, rest: Var<X>) -> Val<X> {
     hash.start_long(f, first, at, len);
 
     f.place(finish);
-    let result = hash.finish(f);
-    f.smov_x_s(result.cast())
+    hash.finish(f)
 }
 
 /// The hash of a text in generated code. It's either a short one, or one with an address.

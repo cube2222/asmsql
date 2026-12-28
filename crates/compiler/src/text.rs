@@ -7,6 +7,7 @@ mod find;
 mod groups;
 pub mod json;
 mod like;
+mod md5;
 pub mod list;
 mod new;
 mod order;
@@ -142,6 +143,8 @@ pub enum TextFunction {
     Characters,
     /// Any number, but always the same one for the same string.
     Hash,
+    /// The same with 64 bits.
+    LongHash,
     /// This many bits of the first 8 bytes, with zeros after the end, as a number that has the same order.
     Prefix(u32),
     /// A part of it, which is a string again.
@@ -161,6 +164,8 @@ pub enum TextFunction {
     Quote,
     /// The last character comes first.
     Reverse,
+    /// 32 hexadecimal digits.
+    Md5,
     Pad(Pad),
     /// Several times the same, but at most [`LONGEST_REPEATED`] bytes.
     Repeat(u32),
@@ -240,7 +245,7 @@ impl TextFunction {
             TextFunction::List(function) => function.ty(),
             TextFunction::Equals(_) | TextFunction::Within(_) | TextFunction::In(_) | TextFunction::Like(_) => Type::Boolean,
             TextFunction::Hash => Type::Int32,
-            TextFunction::Length | TextFunction::Characters | TextFunction::Prefix(_) | TextFunction::Position(_) => Type::Int64,
+            TextFunction::Length | TextFunction::Characters | TextFunction::Prefix(_) | TextFunction::Position(_) | TextFunction::LongHash => Type::Int64,
             TextFunction::Substring(_) | TextFunction::Trim(_) | TextFunction::Split { .. } => Type::Text,
             TextFunction::JsonRecord(_) | TextFunction::JsonEntry(_) => Type::Text,
             _ if self.makes_text() => Type::Text,
@@ -256,7 +261,7 @@ impl TextFunction {
         if let TextFunction::List(function) = self {
             return function.makes_text();
         }
-        matches!(self, TextFunction::Case(_) | TextFunction::Capitalize | TextFunction::Replace(_) | TextFunction::Quote | TextFunction::Reverse | TextFunction::Pad(_) | TextFunction::Repeat(_))
+        matches!(self, TextFunction::Case(_) | TextFunction::Capitalize | TextFunction::Replace(_) | TextFunction::Quote | TextFunction::Reverse | TextFunction::Md5 | TextFunction::Pad(_) | TextFunction::Repeat(_))
     }
 
     /// How the results are stored.
@@ -293,6 +298,7 @@ impl TextFunction {
             TextFunction::Length => text.len() as i64,
             TextFunction::Characters => text.iter().filter(|byte| !is_continuation(**byte)).count() as i64,
             TextFunction::Hash => hash::of_text(text) as i64,
+            TextFunction::LongHash => hash::long_of_text(text),
             TextFunction::Position(needle) => find::simple_position(needle.bytes(), text) as i64,
             TextFunction::Prefix(64) => (u64::from_be_bytes(word(0)) ^ SIGN) as i64,
             TextFunction::Prefix(bits) => (u64::from_be_bytes(word(0)) >> (64 - bits)) as i64,
@@ -314,6 +320,7 @@ impl TextFunction {
             TextFunction::Replace(replace) => replace.apply(text),
             TextFunction::Quote => quote::simple(text),
             TextFunction::Reverse => reverse::simple(text),
+            TextFunction::Md5 => md5::simple(text),
             TextFunction::Pad(pad) => pad.apply(text),
             TextFunction::Repeat(count) => pad::simple_repeat(text, *count as i64),
             TextFunction::Regex(regex) => regex.apply_text(text),
@@ -411,6 +418,7 @@ impl TextFunction {
             TextFunction::Replace(replace) => WorkSize { strings: lens.map(|len| replace.longest(len)).sum::<usize>() + NEW_TEXT_SLACK, ..WorkSize::default() },
             TextFunction::Quote => WorkSize { strings: lens.map(quote::longest).sum::<usize>() + NEW_TEXT_SLACK, ..WorkSize::default() },
             TextFunction::Reverse => reverse::work_size(lens),
+            TextFunction::Md5 => md5::work_size(lens),
             TextFunction::Pad(pad) => pad.work_size(lens),
             TextFunction::Repeat(count) => WorkSize { strings: lens.map(|len| pad::repeated(len, *count as i64)).sum::<usize>() + NEW_TEXT_SLACK, ..WorkSize::default() },
             TextFunction::Parse { explains, .. } => parse::work_size(lens, *explains),
@@ -433,6 +441,7 @@ impl TextFunction {
             TextFunction::Length => length(f, first),
             TextFunction::Characters => characters(f, first, rest),
             TextFunction::Hash => hash::emit_text(f, first, rest),
+            TextFunction::LongHash => hash::emit_long_text(f, first, rest),
             TextFunction::Prefix(bits) => prefix(f, first, rest, *bits),
             TextFunction::Position(needle) => find::position(f, &Needle::Constant(needle.clone()), text),
             TextFunction::List(function) => function.emit(f, text),
@@ -463,6 +472,7 @@ impl TextFunction {
             TextFunction::Replace(replace) => replace.emit(f, text, strings),
             TextFunction::Quote => quote::emit(f, text, strings),
             TextFunction::Reverse => reverse::emit(f, text, strings),
+            TextFunction::Md5 => md5::emit(f, text, strings),
             TextFunction::Pad(pad) => pad.emit(f, text, strings),
             TextFunction::Repeat(count) => {
                 let count = f.constant(*count as u64);
@@ -786,6 +796,7 @@ impl fmt::Debug for TextFunction {
             TextFunction::Length => write!(f, "Length"),
             TextFunction::Characters => write!(f, "Characters"),
             TextFunction::Hash => write!(f, "Hash"),
+            TextFunction::LongHash => write!(f, "LongHash"),
             TextFunction::Prefix(bits) => write!(f, "Prefix({bits})"),
             TextFunction::Substring(substring) => write!(f, "{substring:?}"),
             TextFunction::Trim(trim) => write!(f, "{trim:?}"),
@@ -796,6 +807,7 @@ impl fmt::Debug for TextFunction {
             TextFunction::Replace(replace) => write!(f, "{replace:?}"),
             TextFunction::Quote => write!(f, "Quote"),
             TextFunction::Reverse => write!(f, "Reverse"),
+            TextFunction::Md5 => write!(f, "Md5"),
             TextFunction::Pad(pad) => write!(f, "{pad:?}"),
             TextFunction::Repeat(count) => write!(f, "Repeat({count})"),
             TextFunction::Parse { ty, .. } => write!(f, "Parse({ty})"),

@@ -24,6 +24,7 @@ What Kuba agrees to moves to [clarifications.md](../clarifications.md), and this
 - **`count_if` of no rows is 0,** like any other count. In DuckDB, it's null.
 - **`DISTINCT ON (a) ... ORDER BY b` works,** as in DuckDB. PostgreSQL and DataFusion only allow it if `a` comes first in the order.
 - **A broken regular expression is an error right away if it's a constant,** even if the table is empty. If it's calculated, it's only one for rows that need it.
+- **If several conditions of a filter could fail, they run in the order in which they're written.** So one of them can still fail for a row that a later one would have ruled out. If only one of them can fail, that never happens. The other engines can also fail there.
 
 ## Waiting for Kuba
 

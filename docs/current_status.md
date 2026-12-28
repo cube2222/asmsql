@@ -16,14 +16,14 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 The machine has 8 cores and 32 GB since 2026-12-28.
 
-**Running now:** the last small fixes (step 3), getting the random tests ready for step 4, [more aggregates](workdocs/more-aggregates.md) and the first steps of [dates and times](workdocs/dates-and-times.md) (step 10).
+**Running now:** the long run of the random tests (step 4), the last small fixes (step 3), [more aggregates](workdocs/more-aggregates.md) and the first steps of [dates and times](workdocs/dates-and-times.md) (step 10).
 
 **Next, in this order:**
 
 1. **The whole suite** passed at `ff98f3aa`, with 710 tests, on 2026-12-28 after eight merges. It runs again every few merges, with `ALONE=1 scripts/heavy.sh scripts/test.sh`.
 2. **The three open pieces** are done: subqueries over long lists, `LEFT JOIN`s with a condition about one side, and `CASE` with many `WHEN`s.
 3. **[Small fixes](workdocs/small-fixes.md):** most are done. Numbers 9 and 10 are being built, and the tests for stored tables of joins. What's left after that is rare, or needs a design first.
-4. **A long run of all random tests** with new seeds, about 45 minutes. First, the tests need three fixes: `random_different_values` takes up to 3 GB for a table with 1,000 rows, `expressions::` fails with some seeds although the engine is right, and `sets::` takes more than 7 GB as a group.
+4. **A long run of all random tests** with new seeds, for 45 minutes: `scripts/heavy.sh scripts/random_tests.py 45`. Getting them ready has turned up 13 mistakes in the engine, 12 of which are fixed. `needed_rows::random_functions_of_results` still fails with most seeds, see number 12 of the [small fixes](workdocs/small-fixes.md).
 5. **Rename `Text` to `Bytes`,** the 16 bytes for a string, a list or JSON. That touches nearly everything, so nothing else should run meanwhile. The tests for three older fixes are a part of step 4 now: `498fd9c4` (constants in registers), `426fc2cc` (casting text to decimals) and `903423c6` (conditions with text functions over several tables).
 6. **A full benchmark.** On the new machine, DuckDB and DataFusion have to be measured again first, which takes over an hour. Four questions are left for it:
    - How fast is `array_agg(DISTINCT x)`? The queries are in `local/experiments/lists/distinct.sql`.
@@ -97,6 +97,7 @@ crates/runtime/        everything around generated code: files, threads, memory
   tests/queries/         whole queries against DuckDB. `by_hand/` is the suite on realistic data, as plain `.sql` files
   tests/broken/          broken Parquet files
 
+crates/random/         random numbers for the tests of all crates, which `RANDOM_SEED` changes
 crates/cli/            the `sqlasm` tool, and the benchmarks in `benches/`
 scripts/               tests, benchmarks, comparing engines and versions, and setting up a machine
 docs/                  see AGENTS.md. How to test, measure and set up a machine is in `development.md`

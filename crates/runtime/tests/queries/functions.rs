@@ -260,6 +260,22 @@ fn joined_text() {
         ("SELECT CASE WHEN n < 5 AND u <> 'n4' THEN 'x' || u END FROM (SELECT n, 'n' || (n * 2) AS u FROM t) AS t", "xn2;NULL;NULL;xn8"),
         ("SELECT CASE WHEN n < 3 THEN 'x' || substring('abcdef', 2, 3 - n) || length('n' || n) * (n + 1) ELSE 'large' END FROM t", "xbc4;xb6;large;large"),
         ("SELECT CASE WHEN n > 4 THEN 'large' ELSE 'x' || length('n' || n) * (n * 4611686018427387904 // 4611686018427387904) END FROM t WHERE n <> 2 AND n <> 4", "x2;large"),
+        // These become a single text, whose parts don't have to fit together.
+        ("SELECT CASE n WHEN 1 THEN 'one ' || (n * 3) WHEN 2 THEN 'two ' || (n + 5) || '!' WHEN 4 THEN s ELSE 'large' END FROM t", "one 3;two 7!;large;ß"),
+        ("SELECT CASE n WHEN 1 THEN 'one ' || (n * 3) WHEN 2 THEN (n * 0.5) || ' and ' || (n * 2) || s WHEN 4 THEN n || s END FROM t", "one 3;NULL;NULL;4ß"),
+        ("SELECT CASE n WHEN 1 THEN n || ' ' || n * 0.5 WHEN 2 THEN n * 0.5 || ' ' || n WHEN 4 THEN (DATE '2020-01-01' + n) || '' ELSE '' || (n > 5) END FROM t", "1 0.5;1.0 2;true;2020-01-05"),
+        ("SELECT CASE WHEN n < 3 THEN n || s WHEN n = 4 THEN '4 ' || nullif(n, 4) ELSE 'x' || s END FROM t", "1a;NULL;xa string with its own address;NULL"),
+        ("SELECT CASE WHEN n < 3 THEN 'n' || n WHEN n = 4 THEN 'm' || n END FROM t", "n1;n2;NULL;m4"),
+        ("SELECT CASE WHEN n = 1 THEN NULL WHEN n < 5 THEN 'n' || n ELSE 'm' || (n - 1) END FROM t", "NULL;n2;m9223372036854775806;n4"),
+        ("SELECT CASE WHEN n < 5 THEN CASE WHEN n > 1 THEN 'n' || (n * 2) ELSE 'm' || (n + 1) END ELSE 'large ' || n END FROM t", "m2;n4;large 9223372036854775807;n8"),
+        ("SELECT CASE WHEN n < 5 THEN 'n' || CASE WHEN n > 1 THEN n * 2 ELSE n * 3 END ELSE 'large ' || CASE WHEN n > 9 THEN 0 ELSE n * 2 END END FROM t", "n3;n4;large 0;n8"),
+        ("SELECT upper(CASE WHEN n < 3 THEN 'a' || (n * 2) WHEN n = 4 THEN 'b' || s ELSE s END) FROM t", "A2;A4;A STRING WITH ITS OWN ADDRESS;Bẞ"),
+        ("SELECT CASE WHEN n < 3 THEN 'a' || (n * 2) WHEN n = 4 THEN 'b' || substring(s, 1, 5 - n) || repeat('c', 5 - n) ELSE 'd' || n % 10 END FROM t", "a2;a4;d7;bßc"),
+        ("SELECT CASE WHEN n < 3 THEN 'a' || (n * 2) ELSE 'b' || n END FROM t WHERE CASE WHEN n < 3 THEN 'a' || (n * 2) ELSE 'b' || n END <> 'a4' ORDER BY 1", "a2;b4;b9223372036854775807"),
+        ("SELECT CASE n WHEN 1 THEN 'a' || (n * 2) WHEN 2 THEN nullif(n, 2) || 'b' WHEN 4 THEN (n * 3) || '' || (n * 0.5) END FROM t", "a2;NULL;NULL;122.0"),
+        ("SELECT CASE n WHEN 1 THEN (n * 2) || '' WHEN 2 THEN NULL WHEN 4 THEN (n * 0.5) || '' END FROM t", "2;NULL;NULL;2.0"),
+        ("SELECT CASE WHEN n > 9 THEN 'large' WHEN n = 1 THEN CASE WHEN s = 'a' THEN 'a' || (n * 2) ELSE 'b' END WHEN n = 2 THEN CASE WHEN s = 'a' THEN 'a' || (n * 2) END ELSE n || CASE WHEN s = 'a' THEN 'a' || (n * 2) ELSE s END END FROM t", "a2;NULL;large;4ß"),
+        ("SELECT CASE WHEN n = 1 THEN 'one' ELSE CASE WHEN n = 2 THEN 'two ' || (n * 2) ELSE CASE WHEN n = 4 THEN 'four ' || (n * 4) || s END END END FROM t", "one;two 4;NULL;four 16ß"),
         // Null, so the other side doesn't matter.
         ("SELECT CASE WHEN CASE WHEN n < 5 THEN n END > 9 AND n * 2 > n THEN 'never' ELSE 'n' || CASE WHEN n < 5 THEN n * 3 ELSE 0 END END FROM t", "n3;n6;n0;n12"),
         // The same text, once where it's needed and once where it may not be.

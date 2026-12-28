@@ -2,6 +2,7 @@
 
 mod aggregates;
 mod change;
+mod choice;
 mod expr;
 mod facts;
 #[cfg(debug_assertions)]

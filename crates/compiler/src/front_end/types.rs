@@ -1016,8 +1016,7 @@ pub fn alternatives(values: Vec<Option<Expr>>) -> Result<Vec<Expr>> {
 
 /// `coalesce`: the first one that isn't null. The others are only calculated if they are needed.
 pub fn first_present(values: Vec<Expr>) -> Expr {
-    let first = |rest: Expr, value: Expr| Expr::case_if_needed(value.clone().is_null().negated(), value, rest);
-    values.into_iter().rev().reduce(first).unwrap_or(Expr::null(Type::Int32))
+    values.into_iter().rev().reduce(|rest, value| value.or_else(rest)).unwrap_or(Expr::null(Type::Int32))
 }
 
 /// Whether two values are the same, where null is the same as null.

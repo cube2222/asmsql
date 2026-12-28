@@ -158,8 +158,8 @@ impl<'a> Scope<'a> for NoColumns<'a> {
 
 pub fn expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
     let value = any_expression(expr, scope)?;
-    // Only these get copies of their conditions.
-    let can_grow = matches!(value.kind, ExprKind::Case { .. } | ExprKind::And(..) | ExprKind::Or(..));
+    // Only these get copies of conditions.
+    let can_grow = matches!(value.kind, ExprKind::Case { .. } | ExprKind::And(..) | ExprKind::Or(..) | ExprKind::Concat(_));
     if can_grow { checked_size(value) } else { Ok(value) }
 }
 
@@ -209,15 +209,17 @@ fn any_expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
             let mut values: Vec<Option<&ast::Expr>> = conditions.iter().map(|case| Some(&case.result)).collect();
             values.push(else_result.as_deref());
             let mut values = alternatives(&values, scope)?;
-            let mut result = values.pop().expect("there is always one more");
-            for (case, value) in conditions.iter().zip(values).rev() {
-                let condition = match operand {
-                    Some(operand) => comparison(operand, Comparison::Eq, &case.condition, scope)?,
-                    None => predicate(&case.condition, scope)?,
-                };
-                result = checked_size(Expr::case_if_needed(condition, value, result))?;
+            let otherwise = values.pop().expect("there is always one more");
+            let condition = |case: &ast::CaseWhen| match operand {
+                Some(operand) => comparison(operand, Comparison::Eq, &case.condition, scope),
+                None => predicate(&case.condition, scope),
+            };
+            let conditions: Vec<Expr> = conditions.iter().map(condition).collect::<Result<_>>()?;
+            let cases: Vec<(Expr, Expr)> = conditions.into_iter().zip(values).collect();
+            if let Some(text) = Expr::choice(&cases, &otherwise) {
+                return Ok(text);
             }
-            Ok(result)
+            cases.into_iter().rev().try_fold(otherwise, |rest, (condition, value)| checked_size(Expr::case_if_needed(condition, value, rest)))
         }
         ast::Expr::Substring { expr: value, substring_from, substring_for, .. } => {
             let value = text(expr, value, scope)?;

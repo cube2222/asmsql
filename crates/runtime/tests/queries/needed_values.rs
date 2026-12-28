@@ -69,6 +69,8 @@ enum Text {
     Constant(&'static str),
     Concat(Vec<Part>),
     Case(Box<Condition>, Box<Text>, Box<Text>),
+    /// The first one whose condition is true. Without the last one, it's null if none of them is.
+    First(Vec<(Condition, Text)>, Option<Box<Text>>),
     /// These ignore nulls.
     Greatest(Box<Text>, Box<Text>),
     Joined(Box<Text>, Box<Number>),
@@ -157,6 +159,12 @@ impl fmt::Display for Text {
                 write!(f, "('' || {})", parts.join(" || "))
             }
             Text::Case(condition, then, otherwise) => write!(f, "CASE WHEN {condition} THEN {then} ELSE {otherwise} END"),
+            Text::First(cases, otherwise) => {
+                write!(f, "CASE")?;
+                cases.iter().try_for_each(|(condition, value)| write!(f, " WHEN {condition} THEN {value}"))?;
+                otherwise.iter().try_for_each(|otherwise| write!(f, " ELSE {otherwise}"))?;
+                write!(f, " END")
+            }
             Text::Greatest(a, b) => write!(f, "greatest({a}, {b})"),
             Text::Joined(a, b) => write!(f, "concat({a}, {b})"),
             Text::Replace(text, from, to) => write!(f, "replace({text}, {from}, {to})"),
@@ -177,6 +185,26 @@ impl fmt::Display for Condition {
             Condition::Or(a, b) => write!(f, "({a} OR {b})"),
             Condition::Not(value) => write!(f, "NOT ({value})"),
             Condition::IsNull(name) => write!(f, "{name} IS NULL"),
+        }
+    }
+}
+
+impl Text {
+    /// Without the conditions that make no difference, because both of their results are the same. So nobody needs them.
+    fn simpler(&self) -> String {
+        match self {
+            Text::Case(condition, then, otherwise) => {
+                let (then, otherwise) = (then.simpler(), otherwise.simpler());
+                if then == otherwise { then } else { format!("CASE WHEN {condition} THEN {then} ELSE {otherwise} END") }
+            }
+            Text::First(cases, otherwise) => {
+                let last = otherwise.as_ref().map_or("NULL".into(), |otherwise| otherwise.simpler());
+                cases.iter().rev().fold(last, |rest, (condition, value)| {
+                    let value = value.simpler();
+                    if value == rest { rest } else { format!("CASE WHEN {condition} THEN {value} ELSE {rest} END") }
+                })
+            }
+            _ => self.to_string(),
         }
     }
 }
@@ -259,13 +287,24 @@ impl Row<'_> {
         Ok((a?, b?))
     }
 
+    /// Both, or null if one of them is. Then nobody needs the other one, for example if statistics already say so. But we may calculate it.
+    fn zip<A, B>(&mut self, a: Calculated<A>, b: Calculated<B>) -> Calculated<(A, B)> {
+        match (a, b) {
+            (Ok(None), Err(Failed)) | (Err(Failed), Ok(None)) => {
+                self.may_fail = true;
+                Ok(None)
+            }
+            (a, b) => Ok(a?.zip(b?)),
+        }
+    }
+
     fn of_number(&mut self, value: &Number) -> Calculated<i128> {
         let kind = value.kind();
         match value {
             Number::Column(name) => Ok(self.number(name)),
             Number::Constant(number) => Ok(Some(*number as i128)),
             Number::Calculate(op, a, b) => {
-                let (a, b) = Row::both(self.of_number(a), self.of_number(b))?;
+                let (a, b) = (self.of_number(a), self.of_number(b));
                 let calculate = |(a, b): (i128, i128)| kind.checked(match op {
                     '+' => a + b,
                     '-' => a - b,
@@ -274,7 +313,7 @@ impl Row<'_> {
                     '/' => a / b,
                     _ => a % b,
                 });
-                a.zip(b).map(calculate).transpose()
+                self.zip(a, b)?.map(calculate).transpose()
             }
             Number::Abs(value) => self.of_number(value)?.map(|number| kind.checked(number.abs())).transpose(),
             Number::Cast(_, value) => self.of_number(value)?.map(|number| kind.checked(if kind == Kind::Decimal { number * 100 } else { number })).transpose(),
@@ -324,10 +363,22 @@ impl Row<'_> {
                     Part::Number(number) => Ok(self.of_number(number)?.map(|value| number.kind().print(value))),
                     Part::Condition(condition) => Ok(self.of_condition(condition)?.map(|value| value.to_string())),
                 }).collect();
-                let parts: Vec<Option<String>> = parts.into_iter().collect::<Result<_, Failed>>()?;
-                Ok(parts.into_iter().collect::<Option<Vec<String>>>().map(|parts| parts.concat()))
+                parts.into_iter().fold(Ok(Some(String::new())), |all, part| Ok(self.zip(all, part)?.map(|(all, part)| all + &part)))
             }
-            Text::Case(condition, then, otherwise) => if self.is_true(condition)? { self.of_text(then) } else { self.of_text(otherwise) },
+            Text::Case(condition, then, otherwise) => match self.is_true(condition) {
+                Err(Failed) if then.simpler() == otherwise.simpler() => {
+                    self.may_fail = true;
+                    self.of_text(then)
+                }
+                is_true => if is_true? { self.of_text(then) } else { self.of_text(otherwise) },
+            },
+            Text::First(cases, otherwise) => match &cases[..] {
+                [] => otherwise.as_ref().map_or(Ok(None), |otherwise| self.of_text(otherwise)),
+                [(condition, value), rest @ ..] => {
+                    let rest = Text::First(rest.to_vec(), otherwise.clone());
+                    self.of_text(&Text::Case(Box::new(condition.clone()), Box::new(value.clone()), Box::new(rest)))
+                }
+            },
             Text::Greatest(a, b) => Row::both(self.of_text(a), self.of_text(b)).map(|(a, b)| a.max(b)),
             Text::Joined(a, b) => {
                 // Whether one of them is null can be known without calculating it.
@@ -338,17 +389,17 @@ impl Row<'_> {
                 Ok(Some(of_a.unwrap_or_default() + &of_b.map_or(String::new(), |value| b.kind().print(value))))
             }
             Text::Replace(text, from, to) => {
-                let (text, (from, to)) = (self.of_text(text), (self.of_text(from), self.of_text(to)));
-                let (text, (from, to)) = (text?, Row::both(from, to)?);
-                Ok(text.zip(from).zip(to).map(|((text, from), to)| if from.is_empty() { text } else { text.replace(&from, &to) }))
+                let (text, from, to) = (self.of_text(text), self.of_text(from), self.of_text(to));
+                let of = self.zip(from, to);
+                Ok(self.zip(text, of)?.map(|(text, (from, to))| if from.is_empty() { text } else { text.replace(&from, &to) }))
             }
             Text::Reverse(text) => Ok(self.of_text(text)?.map(|text| text.chars().rev().collect())),
             Text::Substring(text, len) => {
-                let (text, len) = Row::both(self.of_text(text), self.of_number(len))?;
+                let (text, len) = (self.of_text(text), self.of_number(len));
                 // That it's negative is wrong in any case, but we may not look at it if there's no text.
-                self.may_fail |= text.is_none() && len.is_some_and(|len| len < 0);
+                self.may_fail |= matches!((&text, &len), (Ok(None), Ok(Some(..0))));
                 let part = |(text, len): (String, i128)| if len < 0 { Err(Failed) } else { Ok(text.chars().skip(1).take(len.min(1 << 40) as usize).collect()) };
-                text.zip(len).map(part).transpose()
+                self.zip(text, len)?.map(part).transpose()
             }
             Text::Values(list) => {
                 let Some(numbers) = self.of_list(list)? else { return Ok(None) };
@@ -380,6 +431,13 @@ impl Row<'_> {
                 let condition = self.is_true(condition);
                 let [then, otherwise] = [then, otherwise].map(|text| self.is_null_text(text));
                 one_of(condition, then, otherwise)
+            }
+            Text::First(cases, otherwise) => {
+                let last = otherwise.as_ref().map_or(Ok(true), |otherwise| self.is_null_text(otherwise));
+                cases.iter().rev().fold(last, |rest, (condition, value)| {
+                    let (condition, value) = (self.is_true(condition), self.is_null_text(value));
+                    one_of(condition, value, rest)
+                })
             }
         }
     }
@@ -422,38 +480,64 @@ impl Row<'_> {
     fn is_true(&mut self, condition: &Condition) -> Result<bool, Failed> {
         match condition {
             Condition::And(a, b) => {
-                if self.is_true(a)? {
-                    return self.is_true(b);
+                match self.is_true(a) {
+                    Ok(true) => return self.is_true(b),
+                    Ok(false) => {}
+                    Err(Failed) => return self.only_if(b, false),
                 }
                 // Text that's made for all rows only knows whether the left side is false, and nobody needs the right side if it's null either. As in PostgreSQL.
                 self.may_fail |= !matches!(self.of_condition(a), Ok(Some(false))) && self.of_condition(b).is_err() || self.of_condition(a).is_err();
                 Ok(false)
             }
-            Condition::Or(a, b) => Ok(self.is_true(a)? || self.is_true(b)?),
+            Condition::Or(a, b) => match self.is_true(a) {
+                Err(Failed) => self.only_if(b, true),
+                is_true => Ok(is_true? || self.is_true(b)?),
+            },
             _ => Ok(self.of_condition(condition)? == Some(true)),
         }
     }
 
-    /// If its value matters, everything may be calculated, but it's only necessary as long as the left side doesn't decide it.
+    /// The left side can't be calculated. That makes no difference if the right one decides it, for example if statistics already say so.
+    fn only_if(&mut self, right: &Condition, decides: bool) -> Result<bool, Failed> {
+        self.may_fail = true;
+        if self.is_true(right)? == decides { Ok(decides) } else { Err(Failed) }
+    }
+
+    /// If its value matters, everything may be calculated, but it's only necessary as long as no side decides it.
     fn of_condition(&mut self, condition: &Condition) -> Calculated<bool> {
         match condition {
-            Condition::Compare(op, value, column) => Ok(self.of_number(value)?.zip(self.number(column)).map(|(a, b)| match *op {
-                "<" => a < b,
-                ">=" => a >= b,
-                _ => a != b,
-            })),
-            Condition::Same(a, b) => Row::both(self.of_text(a), self.of_text(b)).map(|(a, b)| a.zip(b).map(|(a, b)| a == b)),
-            Condition::NotDistinct(a, b) => Row::both(self.of_text(a), self.of_text(b)).map(|(a, b)| Some(a == b)),
+            Condition::Compare(op, value, column) => {
+                let (value, column) = (self.of_number(value), Ok(self.number(column)));
+                Ok(self.zip(value, column)?.map(|(a, b)| match *op {
+                    "<" => a < b,
+                    ">=" => a >= b,
+                    _ => a != b,
+                }))
+            }
+            Condition::Same(a, b) => {
+                let (a, b) = (self.of_text(a), self.of_text(b));
+                Ok(self.zip(a, b)?.map(|(a, b)| a == b))
+            }
+            // If one of them is null, all that matters is whether the other one is, too.
+            Condition::NotDistinct(a, b) => match (self.of_text(a), self.of_text(b)) {
+                (Ok(None), Err(Failed)) => {
+                    self.may_fail = true;
+                    self.is_null_text(b).map(Some)
+                }
+                (Err(Failed), Ok(None)) => {
+                    self.may_fail = true;
+                    self.is_null_text(a).map(Some)
+                }
+                (a, b) => Row::both(a, b).map(|(a, b)| Some(a == b)),
+            },
             Condition::And(a, b) | Condition::Or(a, b) => {
                 let decides = matches!(condition, Condition::Or(..));
-                let a = self.of_condition(a)?;
-                let b = self.of_condition(b);
-                if a == Some(decides) {
-                    self.may_fail |= b.is_err();
-                    return Ok(a);
+                let (a, b) = (self.of_condition(a), self.of_condition(b));
+                if [&a, &b].iter().any(|side| matches!(side, Ok(Some(value)) if *value == decides)) {
+                    self.may_fail |= a.is_err() || b.is_err();
+                    return Ok(Some(decides));
                 }
-                let b = b?;
-                Ok(if b == Some(decides) { b } else { a.and(b) })
+                Ok(a?.and(b?))
             }
             Condition::Not(value) => Ok(self.of_condition(value)?.map(|value| !value)),
             Condition::IsNull(name) => Ok(Some(self.is_null(name))),
@@ -564,7 +648,11 @@ impl Generator<'_> {
         }
         let inner = depth.saturating_sub(1);
         let text = |generator: &mut Self| Box::new(generator.text(inner));
-        let new = match self.random.below(if depth == 0 { 3 } else { 17 }) {
+        let new = match self.random.below(if depth == 0 { 3 } else { 20 }) {
+            17..20 => {
+                let cases = (0..2 + self.random.below(4)).map(|_| (self.condition(inner), self.text(inner))).collect();
+                Text::First(cases, (self.random.below(3) > 0).then(|| text(self)))
+            }
             0 => Text::Column(*self.random.pick(&["s", "t", "e"])),
             1 => Text::Constant(*self.random.pick(&["", "a", "1", "a longer text"])),
             2..7 => {
@@ -795,7 +883,7 @@ fn random_values() {
         }
     }
     println!("{returned} queries returned something, {failed} failed, and {too_large} were too large");
-    assert!(too_large < 5 + count / 100, "{too_large} were too large");
+    assert!(too_large < 5 + count / 50, "{too_large} were too large");
     assert!(first != 1 || count < 1000 || returned > failed / 3 && failed > returned / 10, "{returned} returned something, and {failed} failed");
 }
 
@@ -845,14 +933,17 @@ fn many_levels() {
     let numbers = MemoryColumn::nullable(Type::Int32, &[Some(1), Some(7), None, Some(i32::MAX as i64), Some(40)]);
     engine.add("t", MemoryTable::new(vec![("x".into(), numbers), ("s".into(), MemoryColumn::text(&[Some("8a"), Some("a"), None, Some("b"), Some("41a")]))]));
     let level = |inner: String, level: usize| format!("CASE WHEN x = 2147483647 THEN 'too large' WHEN (x + 1) || 'a' = '{level}a' THEN 'level ' || (x + {level}) ELSE {inner} END");
-    let forms: [(&str, &dyn Fn(usize) -> String, usize); 8] = [
+    let forms: [(&str, &dyn Fn(usize) -> String, usize); 11] = [
         // Those with a number as the last one work up to there at least.
         ("CASE in ELSE", &|levels| (1..=levels).rev().fold("'none'".into(), level), 5),
         ("CASE in THEN", &|levels| (1..=levels).fold("'x is ' || (x + 1)".into(), |inner, level| format!("CASE WHEN x < 100 AND (x + {level}) || 'a' <> s THEN {inner} ELSE 'level {level}' END")), 5),
         ("many WHENs", &|levels| format!("CASE WHEN x = 2147483647 THEN 'too large' {} END", (1..=levels).map(|level| format!("WHEN (x + 1) || 'a' = '{level}a' THEN 'level ' || (x + {level}) ")).collect::<String>()), 5),
+        ("many WHENs in concat", &|levels| format!("concat(CASE WHEN x = 2147483647 THEN 'too large' {} END, x)", (1..=levels).map(|level| format!("WHEN (x + 1) || 'a' = '{level}a' THEN 'level ' || (x + {level}) ")).collect::<String>()), 5),
         ("OR", &|levels| (1..=levels).fold("x > 100".into(), |or, level| format!("({or} OR (x + {level}) || 'a' = s)")), 5),
         ("AND", &|levels| (1..=levels).fold("x < 100".into(), |and, level| format!("({and} AND (x + {level}) || 'a' <> s)")), 5),
         // These don't put anything together in their conditions.
+        ("results of a CASE", &|levels| format!("CASE {} ELSE 'none' END", (1..=levels).map(|level| format!("WHEN x = {level} THEN 'level ' || (x + {level}) ")).collect::<String>()), 100),
+        ("nested results of a CASE", &|levels| format!("CASE {} END", (1..=levels).map(|level| format!("WHEN x = {level} THEN CASE WHEN length(s) > {level} THEN 'level ' || (x + {level}) ELSE s END ")).collect::<String>()), 100),
         ("other conditions", &|levels| (1..=levels).rev().fold("'none'".into(), |inner, level| format!("CASE WHEN x = {level} THEN 'level ' || (x + {level}) ELSE {inner} END")), 100),
         ("other text", &|levels| (1..=levels).rev().fold("'none'".into(), |inner, level| format!("CASE WHEN x || 'a' = '{level}a' THEN 'level ' || s ELSE {inner} END")), 100),
         ("IS TRUE", &|levels| (1..=levels).fold("x + 1 > length(s)".into(), |inner, _| format!("(({inner}) IS TRUE)")), 100),

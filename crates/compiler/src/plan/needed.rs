@@ -9,6 +9,7 @@
 //! That copies conditions, and each level around it that has such text in its condition doubles them. See [`Expr::is_too_large`].
 
 use crate::{Expr, ExprKind};
+use std::cell::Cell;
 
 /// What becomes of a value where it isn't needed, which is null. It has to ask for the same as what's around it: in `CASE WHEN a AND b`, nobody needs `b` if `a`
 /// is null, but whether all of it is null depends on both.
@@ -47,14 +48,37 @@ impl Expr {
         self.and(other)
     }
 
+    /// `coalesce` for two values, where nothing fails in the second one if there's a first one.
+    pub fn or_else(self, other: Expr) -> Expr {
+        let is_present = self.clone().is_present();
+        let other = other.only_if_needed(&|value| if_not_true(&is_present, value));
+        Expr::case(is_present, self, other)
+    }
+
+    /// Whether it's text that gets copies of the conditions around it.
+    pub fn repeats_conditions(&self) -> bool {
+        self.has_made() && self.is_fallible()
+    }
+
     /// Usually, there's nothing to do.
     fn only_if_needed(self, needed: Needed) -> Expr {
-        if self.has_made() && self.is_fallible() { self.only_needed(needed) } else { self }
+        if !self.repeats_conditions() {
+            return self;
+        }
+        // If the copies alone are too large, so is the result, and nobody will use it. So there's no need to fill the memory with them.
+        let (size, copied) = (needed(Expr::null(self.ty)).count_parts(MOST_PARTS), Cell::new(0));
+        self.only_needed(&|value| {
+            if copied.get() > MOST_PARTS {
+                return value;
+            }
+            copied.set(copied.get() + size);
+            needed(value)
+        })
     }
 
     /// Text that's made, or something with such text in it, where nothing in the text fails that isn't needed.
     fn only_needed(&self, needed: Needed) -> Expr {
-        if !self.has_made() || !self.is_fallible() {
+        if !self.repeats_conditions() {
             return self.clone();
         }
         match self.kind {
@@ -127,9 +151,36 @@ impl Expr {
 
     /// Whether it has too many parts for a query to be planned in a reasonable time.
     pub fn is_too_large(&self) -> bool {
-        fn count(expr: &Expr, left: usize) -> Option<usize> {
-            expr.parts().into_iter().try_fold(left.checked_sub(1)?, |left, part| count(part, left))
+        self.count_parts(MOST_PARTS + 1) > MOST_PARTS
+    }
+
+    /// How many parts it has at any depth, but not more than `most`.
+    fn count_parts(&self, most: usize) -> usize {
+        fn left_after(expr: &Expr, left: usize) -> Option<usize> {
+            expr.parts().into_iter().try_fold(left.checked_sub(1)?, |left, part| left_after(part, left))
         }
-        count(self, MOST_PARTS).is_none()
+        left_after(self, most).map_or(most, |left| most - left)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Arithmetic, Comparison, Type};
+
+    /// Each of many numbers would get a copy of a large condition, which is millions of parts. It's an error in any case, so they must not take all memory before that.
+    #[test]
+    fn copies_have_a_limit() {
+        let x = || Expr::column(0, Type::Int32);
+        let number = |number: i64| Expr::constant(number, Type::Int32);
+        let plus = |i: i64| Expr::arithmetic(Arithmetic::Add, x(), number(i), Type::Int32);
+        let is_one_of = |count: i64| (0..count).map(|i| Expr::compare(Comparison::Eq, x(), number(i))).reduce(Expr::or).unwrap();
+        let text = |count: i64| Expr::concat((1..=count).flat_map(|i| [plus(i), Expr::text(b", ")]).collect());
+        let small = Expr::case_if_needed(is_one_of(10), text(10), Expr::text(b""));
+        assert!(!small.is_too_large() && small.count_parts(usize::MAX) > 10 * 10);
+        let large = Expr::case_if_needed(is_one_of(1000), text(3000), Expr::text(b""));
+        assert!(large.is_too_large());
+        let parts = large.count_parts(usize::MAX);
+        assert!(parts < 2 * MOST_PARTS, "{parts}");
     }
 }

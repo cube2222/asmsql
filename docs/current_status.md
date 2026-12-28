@@ -4,11 +4,11 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 ## Action plan
 
-**Everything up to and including step 13 can go ahead without waiting for Kuba,** who agreed to that on 2026-12-28 and is away for a while. That also holds after a compaction, and in a new session:
+**Everything up to and including step 13 can go ahead without waiting for Kuba,** who agreed to that on 2026-12-28 and is mostly hands-off for a while. That also holds after a compaction, and in a new session:
 
 - **Steps 10 to 13 need a design each,** as always. The main agent writes it as a workdoc and then goes ahead, without waiting for an approval.
 - **Where engines disagree,** check PostgreSQL, DuckDB and DataFusion, and pick the most reasonable.
-- **Every choice that Kuba would normally have been asked about** goes to [choices to review](workdocs/choices-to-review.md), for when Kuba is back.
+- **Every choice that Kuba would normally have been asked about** goes to [choices to review](workdocs/choices-to-review.md), so that Kuba can look at them at any time.
 - **What goes against one of Kuba's [decisions](clarifications.md) waits,** and is listed there, too.
 - **Experiments without a clear gain stay out of `main`,** as a parked commit.
 - **Finished work is merged and pushed to `main`** along the way, as in the lifecycle in [AGENTS.md](../AGENTS.md).

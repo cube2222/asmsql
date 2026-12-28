@@ -195,8 +195,8 @@ struct Generator<'a> {
     vectors: HashMap<Value, Val<D2>>,
     /// Continues with the next row.
     next: Label,
-    /// Continues after [`Step::EndIf`].
-    after_if: Option<Label>,
+    /// Continues after [`Step::EndIf`], and what's known there: the values from before that.
+    after_if: Option<(Label, HashMap<Value, Scalar>)>,
     failures: Failures,
 }
 
@@ -815,8 +815,11 @@ impl Generator<'_> {
                 return self.set_text(*field, value);
             }
             Step::EndIf => {
+                let (after, values) = self.after_if.take().expect("it has started");
+                // New blocks have moved them to other variables, but only for rows that didn't skip that.
+                self.values = values;
                 self.vectors.clear();
-                return self.f.place(self.after_if.take().expect("it has started"));
+                return self.f.place(after);
             }
             Step::AppendText { field, text, separator, is_item } => return self.append_text(*field, *text, separator, *is_item, &self.steps[number + 1..]),
             Step::OnlyPiece { out, text, separator, is_item } => {
@@ -1336,7 +1339,7 @@ impl Generator<'_> {
         self.keep_values(later);
         let (f, group, fields) = (&mut *self.f, self.table.as_ref().unwrap().group, &self.made.fields);
         let done = f.label();
-        self.after_if = Some(done);
+        self.after_if = Some((done, self.values.clone()));
         if let Some(when) = when {
             f.branch_zero(when, done);
         }

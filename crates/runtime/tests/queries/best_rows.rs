@@ -145,6 +145,31 @@ fn unsupported_calls() {
     }
 }
 
+/// Rows that aren't better skip a part of the loop, but what comes after it still needs their values.
+#[test]
+fn what_comes_after_worse_rows() {
+    use runtime::{MemoryColumn, MemoryTable};
+    let (rows, text) = (0..50, |row: i64| format!("a longer text number {row}"));
+    let numbers = |number: &dyn Fn(i64) -> i64| MemoryColumn::int64(&rows.clone().map(number).collect::<Vec<_>>());
+    let texts: Vec<Option<String>> = rows.clone().map(|row| Some(text(row))).collect();
+    let mut engine = engine();
+    let columns = [("k", numbers(&|row| row % 3)), ("v", numbers(&|row| row * 7 % 50)), ("w", numbers(&|row| row)), ("s", MemoryColumn::text(&texts))];
+    engine.add("t", MemoryTable::new(columns.map(|(name, column)| (name.to_string(), column)).into()));
+    // The functions of text have several blocks of their own.
+    let columns = "k, arg_max(substring(s, 3, 30), v), arg_max(substring(s, 5, 40), w), sum(w), sum(v)";
+    for from in ["t", "(SELECT k, v, w, s, count(*) FROM t GROUP BY k, v, w, s)"] {
+        let result = engine.query(&format!("SELECT {columns} FROM {from} GROUP BY k ORDER BY k")).unwrap();
+        let found: Vec<Vec<String>> = result.rows.iter().map(|row| row.map(|value| value.unwrap().to_string()).collect()).collect();
+        let expected = (0..3).map(|key| {
+            let of_key = || rows.clone().filter(move |row| row % 3 == key);
+            let best = of_key().max_by_key(|row| row * 7 % 50).unwrap();
+            let sums = [of_key().sum::<i64>(), of_key().map(|row| row * 7 % 50).sum()];
+            vec![key.to_string(), text(best)[2..].to_string(), text(of_key().max().unwrap())[4..].to_string(), sums[0].to_string(), sums[1].to_string()]
+        });
+        assert_eq!(found, expected.collect::<Vec<_>>(), "{from}");
+    }
+}
+
 /// A better row can come again and again, and its text has to be copied each time. That must not take more and more memory.
 #[test]
 fn texts_that_are_replaced_all_the_time() {

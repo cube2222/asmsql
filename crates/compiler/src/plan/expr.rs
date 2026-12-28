@@ -5,7 +5,7 @@ use crate::{
     ConstantText, End, FloatFunction, JsonFunction, ListFunction, Nulls, RowFunction, TextFunction, TextRange,
     calendar::{self, DateFunction},
     json_values::{self, Found}, lists::{Item, ListKind, list_of}, parse_text,
-    print::printed,
+    print::{padded, printed},
     text::unreadable,
 };
 use std::{collections::BTreeSet, sync::Arc};
@@ -33,6 +33,9 @@ pub enum ExprKind {
     Text(ConstantText),
     /// The text of all of these, one right after the other. What isn't text looks as it does in a result. Null if one of them is.
     Concat(Vec<Expr>),
+    /// A part of such a text: a whole number with zeros in front until it has this many digits. A negative one doesn't get any. It's always one of dates and times, so it
+    /// has far less than 16 digits.
+    Padded { value: Box<Expr>, digits: u8 },
     /// Of several values, of which the first ones are text and all others whole numbers. If some of them are constants, it can be an `OfText` instead,
     /// see [`Expr::of_row`].
     OfRow { function: RowFunction, values: Vec<Expr> },
@@ -308,6 +311,11 @@ impl Expr {
             let part = match part.kind {
                 ExprKind::Null => return Expr::null(Type::Text),
                 ExprKind::Constant(number) if !part.ty.is_text() => Expr::text(printed(number, part.ty).as_bytes()),
+                ExprKind::Padded { value, digits } => match value.kind {
+                    ExprKind::Null => return Expr::null(Type::Text),
+                    ExprKind::Constant(number) => Expr::text(padded(number, digits).as_bytes()),
+                    _ => Expr { ty: Type::Text, kind: ExprKind::Padded { value, digits } },
+                },
                 _ => part,
             };
             match (part.kind, all.last_mut().map(|last| &mut last.kind)) {
@@ -319,9 +327,14 @@ impl Expr {
         }
         match &all[..] {
             [] => Expr::text(b""),
-            [only] if only.ty.is_text() => only.clone().as_text(Type::Text),
+            [only] if only.ty.is_text() && !matches!(only.kind, ExprKind::Padded { .. }) => only.clone().as_text(Type::Text),
             _ => Expr { ty: Type::Text, kind: ExprKind::Concat(all) },
         }
+    }
+
+    /// See [`ExprKind::Padded`].
+    pub fn padded(value: Expr, digits: u8) -> Expr {
+        Expr::concat(vec![Expr { ty: Type::Text, kind: ExprKind::Padded { value: Box::new(value), digits } }])
     }
 
     /// A function of several values, or a simpler one if only a single text isn't a constant.
@@ -484,7 +497,7 @@ impl Expr {
             ExprKind::FloatArithmetic { left, right, .. } => vec![left, right],
             ExprKind::Convert(value) | ExprKind::OfDate { value, .. } | ExprKind::Abs(value) | ExprKind::OfFloat { value, .. } => vec![value],
             ExprKind::Cast(value) | ExprKind::FloatOrder(value) | ExprKind::Not(value) | ExprKind::IsNull(value) => vec![value],
-            ExprKind::In { value, .. } | ExprKind::FromFloatOrder(value) | ExprKind::Rest(value) | ExprKind::OfText { value, .. } => vec![value],
+            ExprKind::In { value, .. } | ExprKind::FromFloatOrder(value) | ExprKind::Rest(value) | ExprKind::OfText { value, .. } | ExprKind::Padded { value, .. } => vec![value],
             ExprKind::EachValue { list, .. } => vec![list],
         }
     }
@@ -518,6 +531,7 @@ impl Expr {
             ExprKind::FloatOrder(value) => ExprKind::FloatOrder(change(value)),
             ExprKind::FromFloatOrder(value) => ExprKind::FromFloatOrder(change(value)),
             ExprKind::Rest(value) => ExprKind::Rest(change(value)),
+            ExprKind::Padded { value, digits } => ExprKind::Padded { value: change(value), digits: *digits },
             ExprKind::Parsed { value, error } => ExprKind::Parsed { value: change(value), error: change(error) },
             ExprKind::OfText { function, value } => ExprKind::OfText { function: function.clone(), value: change(value) },
             ExprKind::In { value, list } => ExprKind::In { value: change(value), list: list.clone() },
@@ -548,7 +562,7 @@ impl Expr {
         match &self.kind {
             ExprKind::Column(number) if self.ty.has_order() => input(*number),
             ExprKind::Column(number) => Bounds { nullable: input(*number).nullable, ..self.ty.limits() },
-            ExprKind::Rest(_) | ExprKind::Concat(_) | ExprKind::FromFloatOrder(_) | ExprKind::Parsed { .. } => Bounds { nullable, ..self.ty.limits() },
+            ExprKind::Rest(_) | ExprKind::Concat(_) | ExprKind::Padded { .. } | ExprKind::FromFloatOrder(_) | ExprKind::Parsed { .. } => Bounds { nullable, ..self.ty.limits() },
             ExprKind::FloatArithmetic { .. } | ExprKind::OfFloat { .. } | ExprKind::Convert(_) | ExprKind::EachValue { .. } => Bounds { nullable, ..self.ty.limits() },
             ExprKind::OfText { function, .. } => Bounds { nullable, ..function.bounds() },
             ExprKind::OfRow { function, .. } => {

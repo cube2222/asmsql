@@ -1,10 +1,10 @@
 //! The types of results, and conversions between types. Mostly as in DuckDB, except that we don't have integers
 //! with less than 32 or more than 64 bits.
 
-use super::{dates::Interval, json, lists, unsupported};
+use super::{json, lists, unsupported};
 use crate::{
-    Arithmetic, Bounds, Column, Comparison, Error, Expr, ExprKind, FloatFunction, JsonFunction, Pad, Result, RowFunction, Substring, TextFunction, TextList, Trim, Type,
-    calendar::{DAY, DateFunction, HOUR, MINUTE, SECOND}, converted as closest, float_order, floats::MOST_DIGITS,
+    Arithmetic, Bounds, Column, Comparison, Error, Exact, Expr, ExprKind, FloatFunction, JsonFunction, Pad, Result, RowFunction, Substring, TextFunction, TextList, Trim, Type,
+    calendar::DAY, converted as closest, float_order, floats::MOST_DIGITS,
     from_float_order, json_values::Form, parse_text, plan::power_of_ten, text::{LONGEST_REPEATED, MOST_PADDED, cannot_convert, no_result},
 };
 use std::{cmp::Ordering, sync::Arc};
@@ -17,7 +17,7 @@ fn digits(ty: Type) -> Option<(u8, u8)> {
         Type::Int32 => Some((10, 0)),
         Type::Int64 => Some((19, 0)),
         Type::Decimal { digits, scale } => Some((digits, scale)),
-        Type::Boolean | Type::Date | Type::Timestamp | Type::TimestampNs | Type::Float32 | Type::Float64 | Type::Text | Type::Json | Type::List(_) => None,
+        Type::Boolean | Type::Date | Type::Timestamp | Type::TimestampNs | Type::Interval | Type::Float32 | Type::Float64 | Type::Text | Type::Json | Type::List(_) => None,
     }
 }
 
@@ -63,7 +63,7 @@ pub fn limited_sum(op: Arithmetic, value: Expr, offset: i64) -> Expr {
 }
 
 /// Calculates it right away if both sides are constants, unless that fails.
-fn calculation(op: Arithmetic, left: Expr, right: Expr, ty: Type) -> Expr {
+pub(super) fn calculation(op: Arithmetic, left: Expr, right: Expr, ty: Type) -> Expr {
     if is_null(&left) || is_null(&right) {
         return Expr::null(ty);
     }
@@ -89,7 +89,7 @@ fn rescaled(value: Expr, total: u8, to: u8) -> Expr {
 }
 
 /// From a float to another type, or the other way around.
-fn converted_float(value: Expr, ty: Type) -> Expr {
+pub(super) fn converted_float(value: Expr, ty: Type) -> Expr {
     if value.ty == ty {
         return value;
     }
@@ -147,6 +147,10 @@ pub fn quotient(left: Expr, right: Expr) -> Result<Expr> {
         let [left, right] = [left, right].map(|side| converted_float(side, ty));
         return Ok(float_calculation(Arithmetic::Divide, left, right));
     }
+    if left.ty == Type::Interval && (is_number(right.ty) || right.ty.is_float()) {
+        let [left, right] = [left, right].map(|side| converted_float(side, Type::Float64));
+        return Ok(converted_float(float_calculation(Arithmetic::Divide, left, right), Type::Interval));
+    }
     if !is_number(left.ty) || !is_number(right.ty) {
         return unsupported(format!("dividing {} by {}", left.ty, right.ty));
     }
@@ -169,6 +173,9 @@ pub fn arithmetic(op: Arithmetic, left: Expr, right: Expr) -> Result<Expr> {
         let [left, right] = [left, right].map(|side| converted_float(side, ty));
         return Ok(float_calculation(op, left, right));
     }
+    if [left.ty, right.ty].contains(&Type::Interval) || op == Arithmetic::Subtract && is_day(left.ty) && is_day(right.ty) && [left.ty, right.ty] != [Type::Date; 2] {
+        return with_interval(op, left, right);
+    }
     let ty = match (left.ty, op, right.ty) {
         (Type::Int32, _, Type::Int32) => Type::Int32,
         (Type::Int32 | Type::Int64, _, Type::Int32 | Type::Int64) => Type::Int64,
@@ -184,6 +191,26 @@ pub fn arithmetic(op: Arithmetic, left: Expr, right: Expr) -> Result<Expr> {
         }
     };
     Ok(calculation(op, left, right, ty))
+}
+
+/// The same if one side is an interval, or the result is one because it's the difference of two moments.
+fn with_interval(op: Arithmetic, left: Expr, right: Expr) -> Result<Expr> {
+    match (left.ty, op, right.ty) {
+        (l, Arithmetic::Subtract, r) if is_day(l) && is_day(r) => Ok(calculation(op, timestamp(left), timestamp(right), Type::Interval)),
+        (ty, Arithmetic::Add | Arithmetic::Subtract, Type::Interval) if is_day(ty) => {
+            let (value, more) = if ty == Type::TimestampNs { (left, with_constant(Arithmetic::Multiply, right, 1000, Type::Int64)) } else { (timestamp(left), right) };
+            let ty = value.ty;
+            Ok(calculation(op, value, more, ty))
+        }
+        (Type::Interval, Arithmetic::Add, ty) if is_day(ty) => with_interval(op, right, left),
+        (Type::Interval, Arithmetic::Add | Arithmetic::Subtract, Type::Interval) => Ok(calculation(op, left, right, Type::Interval)),
+        (Type::Interval, Arithmetic::Multiply, Type::Int32 | Type::Int64) | (Type::Int32 | Type::Int64, Arithmetic::Multiply, Type::Interval) => Ok(calculation(op, left, right, Type::Interval)),
+        (Type::Interval, Arithmetic::Multiply, ty) | (ty, Arithmetic::Multiply, Type::Interval) if is_number(ty) || ty.is_float() => {
+            let [left, right] = [left, right].map(|side| converted_float(side, Type::Float64));
+            Ok(converted_float(float_calculation(op, left, right), Type::Interval))
+        }
+        (l, _, r) => unsupported(format!("calculating with {l} and {r}")),
+    }
 }
 
 fn decimal(op: Arithmetic, left: Expr, right: Expr, l: (u8, u8), r: (u8, u8)) -> Result<Expr> {
@@ -209,7 +236,7 @@ pub fn negative(value: Expr) -> Result<Expr> {
         let zero = Expr::constant(value.ty.stored().min(), value.ty);
         return Ok(float_calculation(Arithmetic::Subtract, zero, value));
     }
-    if digits(value.ty).is_none() {
+    if digits(value.ty).is_none() && value.ty != Type::Interval {
         return unsupported(format!("the negative of {}", value.ty));
     }
     let ty = value.ty;
@@ -308,6 +335,9 @@ pub fn cast(value: Expr, ty: Type) -> Result<Expr> {
         },
         (_, Text) => concat(vec![value]),
         (Text, to) if can_parse(to) => Ok(Expr::parsed(value, to)),
+        (Text, Interval) if let ExprKind::Text(text) = &value.kind => {
+            parse_text(text.bytes(), ty).map(|micros| Expr::constant(micros, ty)).ok_or_else(|| Error::NotConverted(cannot_convert(text.bytes(), ty)))
+        }
         (from, to) => unsupported(format!("casting {from} to {to}")),
     }
 }
@@ -372,7 +402,7 @@ fn json_cast(ty: Type) -> JsonFunction {
 
 /// Powers of 10 above that don't fit in 64 bits.
 fn can_parse(ty: Type) -> bool {
-    scale(ty) <= 18 && !matches!(ty, Type::List(_))
+    scale(ty) <= 18 && !matches!(ty, Type::List(_) | Type::Interval)
 }
 
 /// `||`: the text of all of them, one right after the other. Null if one of them is.
@@ -388,7 +418,7 @@ pub fn concat(parts: Vec<Expr>) -> Result<Expr> {
 
 /// Whether there can be a median between two values of this type.
 pub fn has_middle(ty: Type) -> bool {
-    is_number(ty) || ty.is_float() || is_day(ty)
+    is_number(ty) || ty.is_float() || is_day(ty) || ty == Type::Interval
 }
 
 /// The median, given the two values in the middle, of which the first one isn't larger. They are the same if there's only one. Of types
@@ -409,9 +439,9 @@ pub fn median(lower: Expr, upper: Option<Expr>) -> Expr {
             let sum = if ty == Type::Int32 { sum } else { sum.cast(Type::Decimal { digits: 19, scale: scale(ty) }) };
             Expr::float_arithmetic(Arithmetic::Divide, sum.convert(Type::Float64), Expr::constant(2f64.to_bits() as i64, Type::Float64))
         }
-        Type::Date | Type::Timestamp | Type::TimestampNs => {
+        Type::Date | Type::Timestamp | Type::TimestampNs | Type::Interval => {
             // Always rounded down. The sum of two timestamps may not fit, but that of their halves does.
-            let to = if ty == Type::TimestampNs { ty } else { Type::Timestamp };
+            let to = if ty == Type::Date { Type::Timestamp } else { ty };
             let moments = both().map(|day| if ty == Type::Date { moment(day, to) } else { day }).map(whole);
             let halves = add(moments.clone().map(|moment| Expr::arithmetic(Arithmetic::Floor, moment, number(2), Type::Int64)));
             let rests = add(moments.map(|moment| Expr::arithmetic(Arithmetic::Modulo, moment, number(2), Type::Int64)));
@@ -432,7 +462,7 @@ pub fn median(lower: Expr, upper: Option<Expr>) -> Expr {
 // ---- Dates and timestamps ----
 
 /// A day in the unit of a type. `None` if it's not about days.
-fn length_of_day(ty: Type) -> Option<i64> {
+pub(super) fn length_of_day(ty: Type) -> Option<i64> {
     match ty {
         Type::Date => Some(1),
         Type::Timestamp => Some(DAY),
@@ -445,13 +475,18 @@ pub fn is_day(ty: Type) -> bool {
     length_of_day(ty).is_some()
 }
 
+/// The same, or an interval. Strings next to these are of their type.
+pub fn is_time(ty: Type) -> bool {
+    is_day(ty) || ty == Type::Interval
+}
+
 /// How many units of the second type are in one of the first.
 fn ratio(coarse: Type, fine: Type) -> i64 {
     length_of_day(fine).zip(length_of_day(coarse)).map(|(fine, coarse)| fine / coarse).expect("both are about days")
 }
 
 /// A whole number of units of time, which is the number for a timestamp if they are microseconds.
-fn with_constant(op: Arithmetic, value: Expr, constant: i64, ty: Type) -> Expr {
+pub(super) fn with_constant(op: Arithmetic, value: Expr, constant: i64, ty: Type) -> Expr {
     match &value.kind {
         // Rounding down twice is the same as once.
         ExprKind::Arithmetic { op: Arithmetic::Floor, left, right } if op == Arithmetic::Floor
@@ -477,12 +512,12 @@ fn moment(value: Expr, ty: Type) -> Expr {
     }
 }
 
-fn timestamp(value: Expr) -> Expr {
+pub(super) fn timestamp(value: Expr) -> Expr {
     moment(value, Type::Timestamp)
 }
 
 /// Without the time of day.
-fn date(value: Expr) -> Expr {
+pub(super) fn date(value: Expr) -> Expr {
     moment(value, Type::Date)
 }
 
@@ -513,126 +548,6 @@ fn compare_units(op: Comparison, fine: Expr, coarse: Expr) -> Expr {
     }
 }
 
-fn of_date(function: DateFunction, date: Expr) -> Expr {
-    match constant(&date).map(|date| function.apply(date)) {
-        Some(result) if Type::Date.limits().contains(result as i128) => Expr::constant(result, Expr::of_date(function, date).ty),
-        _ => Expr::of_date(function, date),
-    }
-}
-
-/// How many days it is after the last Monday.
-fn days_after_monday(date: Expr) -> Expr {
-    // 1970 began on a Thursday.
-    with_constant(Arithmetic::Modulo, with_constant(Arithmetic::Add, date, 3, Type::Int64), 7, Type::Int64)
-}
-
-/// The names of the same thing in SQL. Many have a second one for several of them.
-fn part_name(name: &str) -> String {
-    let name = name.to_lowercase();
-    let short = match &name[..] {
-        "y" | "yr" | "yrs" => "year",
-        "mon" | "mons" => "month",
-        "w" => "week",
-        "d" | "dayofmonth" => "day",
-        "h" | "hr" | "hrs" => "hour",
-        "m" | "min" | "mins" => "minute",
-        "s" | "sec" | "secs" => "second",
-        "weekofyear" => "week",
-        "dayofweek" | "weekday" => "dow",
-        "dayofyear" => "doy",
-        other => other.strip_suffix('s').unwrap_or(other),
-    };
-    short.into()
-}
-
-/// Whether `date_part` has a function of its own with this name.
-pub fn is_part(name: &str) -> bool {
-    ["year", "quarter", "month", "week", "weekofyear", "day", "dayofmonth", "dayofweek", "weekday", "isodow", "dayofyear", "hour", "minute", "second"].contains(&name)
-}
-
-/// `extract`, or `date_part`. The result is a whole number.
-pub fn part(name: &str, value: Expr) -> Result<Expr> {
-    if !is_day(value.ty) {
-        return unsupported(format!("the {name} of {}", value.ty));
-    }
-    let calculate = |op, value: Expr, constant: i64| with_constant(op, value, constant, Type::Int64);
-    let of_day = |unit: i64, count: i64, value: Expr| calculate(Arithmetic::Modulo, calculate(Arithmetic::Floor, timestamp(value), unit), count);
-    Ok(match &part_name(name)[..] {
-        "year" => of_date(DateFunction::Year, date(value)),
-        "quarter" => calculate(Arithmetic::Floor, calculate(Arithmetic::Add, of_date(DateFunction::Month, date(value)), 2), 3),
-        "month" => of_date(DateFunction::Month, date(value)),
-        "day" => of_date(DateFunction::Day, date(value)),
-        "doy" => of_date(DateFunction::DayOfYear, date(value)),
-        // Sunday is 0, or 7.
-        "dow" => calculate(Arithmetic::Modulo, calculate(Arithmetic::Add, date(value), 4), 7),
-        "isodow" => calculate(Arithmetic::Add, days_after_monday(date(value)), 1),
-        // The number of its Thursday in the year, because a week belongs to the year that has most of its days.
-        "week" => {
-            let date = date(value);
-            let monday = calculation(Arithmetic::Subtract, date.clone(), days_after_monday(date), Type::Int64);
-            let days_before = calculate(Arithmetic::Subtract, of_date(DateFunction::DayOfYear, calculate(Arithmetic::Add, monday, 3)), 1);
-            calculate(Arithmetic::Add, calculate(Arithmetic::Floor, days_before, 7), 1)
-        }
-        "hour" => of_day(HOUR, 24, value),
-        "minute" => of_day(MINUTE, 60, value),
-        "second" => of_day(SECOND, 60, value),
-        _ => return unsupported(format!("the `{name}` of a date")),
-    })
-}
-
-/// `date_trunc`: the start of the year, hour and so on. The result is always a timestamp in microseconds, as in DuckDB. That's
-/// enough for all of them, and in nanoseconds, the first day would start before the first timestamp.
-pub fn start_of(name: &str, value: Expr) -> Result<Expr> {
-    if !is_day(value.ty) {
-        return unsupported(format!("the start of the {name} of {}", value.ty));
-    }
-    let of_day = |unit: i64, value: Expr| from_units(with_constant(Arithmetic::Floor, timestamp(value), unit, Type::Int64), unit, Type::Timestamp);
-    Ok(match &part_name(name)[..] {
-        "year" => timestamp(of_date(DateFunction::StartOfYear, date(value))),
-        "quarter" => timestamp(of_date(DateFunction::StartOfQuarter, date(value))),
-        "month" => timestamp(of_date(DateFunction::StartOfMonth, date(value))),
-        "week" => {
-            let date = date(value);
-            timestamp(calculation(Arithmetic::Subtract, date.clone(), days_after_monday(date), Type::Date))
-        }
-        "day" => timestamp(date(value)),
-        "hour" => of_day(HOUR, value),
-        "minute" => of_day(MINUTE, value),
-        "second" => of_day(SECOND, value),
-        "millisecond" => of_day(SECOND / 1000, value),
-        "microsecond" => timestamp(value),
-        _ => return unsupported(format!("`date_trunc` with `{name}`")),
-    })
-}
-
-/// A date or timestamp plus an interval. A date stays one, unless the interval has a time. Only the result has to be in range, and not
-/// what it would be after just the months.
-pub fn moved(value: Expr, interval: Interval) -> Option<Expr> {
-    let value = if interval.micros != 0 && value.ty == Type::Date { timestamp(value) } else { value };
-    let (ty, day) = (value.ty, length_of_day(value.ty)?);
-    let more = |value: Expr, more: i64, ty: Type| if more == 0 { value } else { with_constant(Arithmetic::Add, value, more, ty) };
-    let micros = interval.micros.checked_mul(if ty == Type::TimestampNs { 1000 } else { 1 })?;
-    if interval.months == 0 {
-        return Some(more(value, interval.days.checked_mul(day)?.checked_add(micros)?, ty));
-    }
-    let with_months = of_date(interval.add_months()?, date(value.clone()));
-    if ty == Type::Date {
-        return Some(more(with_months, interval.days, ty));
-    }
-    let (days, rest) = (interval.days + micros.div_euclid(day), micros.rem_euclid(day));
-    let mut date = more(with_months, days, Type::Int64);
-    let mut time = with_constant(Arithmetic::Modulo, value, day, Type::Int64);
-    if rest != 0 {
-        // It can be on the next day.
-        time = more(time, rest, Type::Int64);
-        date = calculation(Arithmetic::Add, date, with_constant(Arithmetic::Floor, time.clone(), day, Type::Int64), Type::Int64);
-        time = with_constant(Arithmetic::Modulo, time, day, Type::Int64);
-    }
-    // Counted from noon, because the first timestamp in nanoseconds is after midnight.
-    let half_days = more(with_constant(Arithmetic::Multiply, date, 2, Type::Int64), 1, Type::Int64);
-    Some(calculation(Arithmetic::Add, from_units(half_days, day / 2, ty), more(time, -day / 2, Type::Int64), ty))
-}
-
 /// The number divided by a power of 10. Rounds to the closest number, or to the one further away from 0 in the middle.
 fn without_digits(value: Expr, digits: u8) -> Expr {
     let number = |number: i64| Expr::constant(number, Type::Int64);
@@ -654,7 +569,7 @@ fn without_digits(value: Expr, digits: u8) -> Expr {
 }
 
 /// The same number as another type.
-fn converted(value: Expr, ty: Type) -> Expr {
+pub(super) fn converted(value: Expr, ty: Type) -> Expr {
     match constant(&value) {
         Some(number) if ty.limits().contains(number as i128) => Expr::constant(number, ty),
         _ if is_null(&value) => Expr::null(ty),
@@ -678,8 +593,11 @@ pub fn compare(op: Comparison, left: Expr, right: Expr) -> Result<Expr> {
             (None, Some(number)) if left.ty != ty && right.ty == ty => against_float(op, left, number, ty),
             (Some(_), None) => return compare(op.swapped(), right, left),
             _ => {
-                let [left, right] = [left, right].map(|side| converted_float(side, ty).float_order());
-                Expr::compare(op, left, right)
+                let [left, right] = [left, right].map(|side| converted_float(side, ty));
+                match constant(&right).and_then(|number| against_scaled(op, &left, number)) {
+                    Some(condition) => condition,
+                    None => Expr::compare(op, left.float_order(), right.float_order()),
+                }
             }
         });
     }
@@ -700,6 +618,7 @@ pub fn compare(op: Comparison, left: Expr, right: Expr) -> Result<Expr> {
             let [left, right] = [left, right].map(timestamp);
             Ok(Expr::compare(op, left, right))
         }
+        (_, Some(number)) if left.ty == Type::Interval && right.ty == Type::Interval => Ok(compared(op, left, number as i128)),
         (_, Some(number)) if is_number(left.ty) && is_number(right.ty) => against(op, left, number as i128, scale(right.ty)),
         (Some(number), _) if is_number(right.ty) && is_number(left.ty) => against(op.swapped(), right, number as i128, scale(left.ty)),
         _ if is_number(left.ty) && is_number(right.ty) => {
@@ -771,15 +690,20 @@ fn without_rounding(value: &Expr, number: i128) -> Option<(Expr, i128, i128)> {
             let unit = constant(right)? as i128;
             Some(((**left).clone(), limited(number.saturating_mul(unit)), limited((number + 1).saturating_mul(unit))))
         }
-        ExprKind::Arithmetic { op: Arithmetic::Multiply, left, right } if matches!(value.ty, Type::Timestamp | Type::TimestampNs) => {
+        ExprKind::Arithmetic { op: Arithmetic::Divide, left, right } if constant(right)? > 0 => {
             let unit = constant(right)? as i128;
-            Some(((**left).clone(), -(-number).div_euclid(unit), number.div_euclid(unit) + 1))
+            // Towards 0, so that has twice as many.
+            let first = |number: i128| if number > 0 { limited(number.saturating_mul(unit)) } else { limited((number - 1).saturating_mul(unit) + 1) };
+            Some(((**left).clone(), first(number), first(number + 1)))
         }
-        ExprKind::OfDate { function: function @ (DateFunction::Year | DateFunction::StartOfYear | DateFunction::StartOfQuarter | DateFunction::StartOfMonth), value } => {
+        ExprKind::OfDate { function, value } if function.is_growing() => {
+            // There are more dates than months.
             let Bounds { min, max, .. } = Type::Date.limits();
             let first = |is_before: &dyn Fn(i128) -> bool| first((min, max), &|date| is_before(function.apply(date) as i128));
             Some(((**value).clone(), first(&|result| result < number), first(&|result| result <= number)))
         }
+        // It's still the same number, unless this could fail.
+        ExprKind::Cast(inner) if Exact::from(inner.ty.limits()).fits(value.ty.limits()) => Some(((**inner).clone(), number, number + 1)),
         _ => None,
     }
 }
@@ -813,11 +737,29 @@ fn within(op: Comparison, value: Expr, start: i128, end: i128) -> Expr {
 /// Compares a value of another type with a constant float, by finding out which of its numbers become a smaller float, and
 /// which ones the same. This way, only whole numbers are compared, which can also be done with statistics.
 fn against_float(op: Comparison, value: Expr, constant: i64, float: Type) -> Expr {
-    let (from, number) = (value.ty, value.ordered());
-    let order = |number: i64| {
+    let from = value.ty;
+    against_growing(op, value.ordered(), constant, float, from, &|number| {
         let value = if from.is_float() { from_float_order(number, from.stored()) } else { number };
-        float_order(closest(value, from, float).expect("every number has a closest float"), float.stored())
-    };
+        closest(value, from, float).expect("every number has a closest float")
+    })
+}
+
+/// The same for such a value that's multiplied with a positive number or divided by one, such as `extract(epoch FROM t) < 1700000000` or `x / 10 > 5`.
+fn against_scaled(op: Comparison, value: &Expr, number: i64) -> Option<Expr> {
+    let ExprKind::FloatArithmetic { op: arithmetic @ (Arithmetic::Multiply | Arithmetic::Divide), left, right } = &value.kind else { return None };
+    let (ExprKind::Convert(inner), &ExprKind::Constant(factor)) = (&left.kind, &right.kind) else { return None };
+    let (from, float) = (inner.ty, value.ty);
+    let one = float_order(closest(1, Type::Int32, float)?, float.stored());
+    // Far away from what could make all results 0 or infinite.
+    let is_usual = factor > 0 && (float_order(factor, float.stored()) - one).unsigned_abs() < one as u64 / 2;
+    (is_usual && !from.is_float()).then(|| {
+        against_growing(op, (**inner).clone(), number, float, from, &|number| arithmetic.apply_to_floats(closest(number, from, float).expect("every number has a closest float"), factor, float.stored()))
+    })
+}
+
+/// The same for anything that makes floats from the numbers of a type, where a larger number never has a smaller float.
+fn against_growing(op: Comparison, number: Expr, constant: i64, float: Type, from: Type, of: &dyn Fn(i64) -> i64) -> Expr {
+    let order = |number: i64| float_order(of(number), float.stored());
     let constant = float_order(constant, float.stored());
     let all = Column::widest(from);
     // The first number that's at least the constant, and the first larger one.
@@ -834,7 +776,7 @@ pub fn float(number: f64, ty: Type) -> Expr {
 
 // ---- Functions of text ----
 
-fn long(number: i64) -> Expr {
+pub(super) fn long(number: i64) -> Expr {
     Expr::constant(number, Type::Int64)
 }
 
@@ -843,7 +785,7 @@ fn characters(text: Expr) -> Expr {
 }
 
 /// One of two whole numbers.
-fn either(condition: Expr, then: Expr, otherwise: Expr) -> Expr {
+pub(super) fn either(condition: Expr, then: Expr, otherwise: Expr) -> Expr {
     match constant(&condition) {
         Some(1) => then,
         Some(_) => otherwise,
@@ -861,7 +803,7 @@ fn is_negative(number: &Expr) -> Expr {
 
 /// The value, unless there's none because the condition is true. As for a cast, a constant without a result is an error right away. Where the value is null
 /// anyway, there's no error.
-fn unless(mut condition: Expr, error: &str, value: Expr) -> Result<Expr> {
+pub(super) fn unless(mut condition: Expr, error: &str, value: Expr) -> Result<Expr> {
     let is_known = |condition: &Expr| condition.find(|part| matches!(part.kind, ExprKind::Column(_) | ExprKind::Unknown)).is_empty();
     let result = |condition: &Expr| constant(&condition.simplified(&|_| unreachable!("there are no columns")));
     // Such as for `split_part(x, ',', 1)`, whatever `x` is.
@@ -1172,7 +1114,7 @@ const ALWAYS: (Comparison, i128) = (Comparison::Ge, -HUGE);
 /// can't fail there anymore.
 fn without_constants(op: Comparison, value: Expr, number: i128) -> (Comparison, Expr, i128) {
     let ExprKind::Arithmetic { op: arithmetic, left, right } = &value.kind else { return (op, value, number) };
-    if !matches!(value.ty, Type::Int32 | Type::Int64) || left.ty == Type::Date || right.ty == Type::Date {
+    if matches!(value.ty, Type::Decimal { .. }) {
         return (op, value, number);
     }
     let moved = match (arithmetic, constant(left), constant(right)) {

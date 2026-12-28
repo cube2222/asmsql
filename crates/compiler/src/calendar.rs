@@ -13,7 +13,10 @@ pub const BLOCK: i64 = 146_097;
 /// From the start of March of year 0 to 1970-01-01.
 pub const START: i64 = 719_468;
 
-/// Something about a date that depends on its month or year. Everything else about dates and timestamps is only division.
+/// Further away than any date, and any month.
+pub const FAR: i64 = 1 << 40;
+
+/// Something about a date, or in one case about a month, that depends on how long months and years are. Everything else about dates and timestamps is only division.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DateFunction {
     Year,
@@ -29,10 +32,17 @@ pub enum DateFunction {
     StartOfMonth,
     /// The date this many months later. If the month is too short for the day, it becomes the last one.
     AddMonths(i32),
+    /// How many months there are between the start of year 0 and that of its month.
+    Months,
+    /// The other way around: the first day of the month with this number.
+    FromMonths,
 }
 
 impl DateFunction {
     pub fn apply(self, date: i64) -> i64 {
+        if self == DateFunction::FromMonths {
+            return days(date.div_euclid(12), date.rem_euclid(12) + 1, 1);
+        }
         let (year, month, day) = civil(date);
         match self {
             DateFunction::Year => year,
@@ -47,23 +57,29 @@ impl DateFunction {
                 let (year, month) = (month.div_euclid(12), month.rem_euclid(12) + 1);
                 days(year, month, day.min(days_in(year, month)))
             }
+            DateFunction::Months => year * 12 + month - 1,
+            DateFunction::FromMonths => unreachable!("that's about a month"),
         }
     }
 
     pub fn is_date(self) -> bool {
-        !matches!(self, DateFunction::Year | DateFunction::Month | DateFunction::Day | DateFunction::DayOfYear)
+        !matches!(self, DateFunction::Year | DateFunction::Month | DateFunction::Day | DateFunction::DayOfYear | DateFunction::Months)
+    }
+
+    /// Whether a later date never has an earlier result.
+    pub fn is_growing(self) -> bool {
+        !matches!(self, DateFunction::Month | DateFunction::Day | DateFunction::DayOfYear)
     }
 
     /// The results for dates within these bounds. If nothing is known about them, that's still more than any date can be.
     pub fn bounds(self, dates: Bounds) -> Bounds {
-        const FAR: i64 = 1 << 40;
         let dates = Bounds { min: dates.min.clamp(-FAR, FAR), max: dates.max.clamp(-FAR, FAR), ..dates };
         let is_same = |function: DateFunction| function.apply(dates.min) == function.apply(dates.max);
         match self {
             DateFunction::Month if !is_same(DateFunction::Year) => Bounds::new(1, 12),
             DateFunction::Day if !is_same(DateFunction::StartOfMonth) => Bounds::new(1, 31),
             DateFunction::DayOfYear if !is_same(DateFunction::Year) => Bounds::new(1, 366),
-            // A later date never has an earlier result.
+            // In all other cases, a later date never has an earlier result.
             _ => Bounds::new(self.apply(dates.min), self.apply(dates.max)),
         }
     }
@@ -113,6 +129,10 @@ mod tests {
             };
         }
         assert_eq!(civil(0), (1970, 1, 1));
+        for month in -30_000..30_000_i64 {
+            let first = DateFunction::FromMonths.apply(month);
+            assert_eq!((civil(first), DateFunction::Months.apply(first)), ((month.div_euclid(12), month.rem_euclid(12) + 1, 1), month));
+        }
         for date in [i32::MIN as i64, i32::MAX as i64] {
             let (year, month, day) = civil(date);
             assert_eq!(days(year, month, day), date);
@@ -122,7 +142,7 @@ mod tests {
     #[test]
     fn bounds_have_all_results() {
         use DateFunction::*;
-        for function in [Year, Month, Day, DayOfYear, StartOfYear, StartOfQuarter, StartOfMonth, AddMonths(1), AddMonths(-13)] {
+        for function in [Year, Month, Day, DayOfYear, StartOfYear, StartOfQuarter, StartOfMonth, AddMonths(1), AddMonths(-13), Months, FromMonths] {
             for min in (10_000..11_000).step_by(7) {
                 for len in [0, 1, 27, 31, 400] {
                     let all = (min..=min + len).map(|date| function.apply(date));
@@ -137,7 +157,7 @@ mod tests {
     #[test]
     fn bounds_of_any_date() {
         use DateFunction::*;
-        for function in [Year, Month, Day, DayOfYear, StartOfYear, StartOfQuarter, StartOfMonth, AddMonths(-5), AddMonths(i32::MAX)] {
+        for function in [Year, Month, Day, DayOfYear, StartOfYear, StartOfQuarter, StartOfMonth, AddMonths(-5), AddMonths(i32::MAX), Months, FromMonths] {
             let Bounds { min, max, .. } = function.bounds(Bounds::ANY);
             for date in [i32::MIN as i64, -1, 0, 19_000, i32::MAX as i64] {
                 assert!((min..=max).contains(&function.apply(date)), "{function:?} of {date}");

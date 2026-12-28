@@ -9,6 +9,7 @@ mod calculated_regex;
 mod changes;
 mod common;
 mod csv;
+mod dates;
 mod expressions;
 mod functions;
 mod grouping_sets;

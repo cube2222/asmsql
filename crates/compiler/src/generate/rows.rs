@@ -3,14 +3,14 @@
 //! All numbers are extended to 64 bits, with their sign unless they don't have one.
 
 use super::{
-    Failures, GroupState, NewText, Parameters, address, advance, calendar, column_pointers, concat::TextWriter, condition, division, floats,
+    Failures, GroupState, NewText, Parameters, address, advance, calendar, column_pointers, concat::{FormPart, TextWriter}, condition, division, floats,
     lanes::{Calculator, Known, Lanes},
     pack,
     texts::{self, NewTexts},
 };
 use crate::{
     Arithmetic, BestText, Bounds, Check, ColumnType, ConstantText, Exact, Field, FieldType, Input, Layout, Loop, Pipeline, Step, Text, TextPart, TextVars, Type, Value, compare_texts,
-    WindowState, compare_with, conversion_can_fail, hash, pieces::{Content, Pieces},
+    WindowState, compare_with, conversion_can_fail, has_only_digits, hash, pieces::{Content, Pieces},
 };
 use backend::{BitRange, Builder, Cond, D, D2, Label, Mask, P, S4, Val, Var, X};
 use std::{collections::{BTreeMap, HashMap}, mem::offset_of};
@@ -941,14 +941,33 @@ impl Generator<'_> {
         let numbers: Vec<Vec<Var<X>>> = parts.iter().map(|part| match part {
             TextPart::Constant(_) => vec![],
             TextPart::Text(text) => text.iter().map(&mut number).collect(),
-            TextPart::Number { value, .. } => vec![number(value)],
+            TextPart::Number { value, .. } | TextPart::Padded { value, .. } => vec![number(value)],
         }).collect();
         let mut writer = TextWriter::new(self.f, self.strings.unwrap());
-        for ((part, numbers), present) in parts.iter().zip(numbers).zip(options) {
-            match part {
-                TextPart::Constant(text) => writer.constant(text),
-                TextPart::Text(_) => writer.text([numbers[0], numbers[1]]),
-                TextPart::Number { value, ty, .. } => writer.value(numbers[0], *ty, self.bounds[value.0], present),
+        let is_fixed = |part: &TextPart| match part {
+            TextPart::Constant(_) => true,
+            TextPart::Padded { value, digits } => has_only_digits(self.bounds[value.0], *digits),
+            _ => false,
+        };
+        let all: Vec<_> = parts.iter().zip(numbers).zip(options).collect();
+        for group in all.chunk_by(|((left, _), _), ((right, _), _)| is_fixed(left) && is_fixed(right)) {
+            let is_form = group.iter().any(|((part, _), _)| is_fixed(part) && matches!(part, TextPart::Padded { .. }));
+            if is_form {
+                let form: Vec<FormPart> = group.iter().map(|((part, numbers), _)| match part {
+                    TextPart::Constant(text) => FormPart::Text(text.bytes()),
+                    TextPart::Padded { digits, .. } => FormPart::Number(numbers[0], *digits as usize),
+                    _ => unreachable!("it isn't fixed"),
+                }).collect();
+                writer.form_of(&form);
+                continue;
+            }
+            for ((part, numbers), present) in group {
+                match part {
+                    TextPart::Constant(text) => writer.constant(text),
+                    TextPart::Text(_) => writer.text([numbers[0], numbers[1]]),
+                    TextPart::Number { value, ty, .. } => writer.value(numbers[0], *ty, self.bounds[value.0], *present),
+                    TextPart::Padded { value, digits } => writer.padded(numbers[0], *digits, self.bounds[value.0]),
+                }
             }
         }
         let [first, rest] = writer.finish(present);

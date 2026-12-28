@@ -4,7 +4,7 @@
 
 use crate::{
     Arithmetic, BestText, Bounds, Check, Code, ColumnType, Error, Input, Layout, Loop, Packed, Pipeline, Result, Step, Text, TextFunction, TextPart, Value, converted,
-    Type, error_at, float_order, from_float_order, hash, lists::{Item, item}, merged_spread, pieces::{Piece, simple_piece}, plan::NO_RESULT, print::printed,
+    Type, error_at, float_order, from_float_order, hash, lists::{Item, item}, merged_spread, pieces::{Piece, simple_piece}, plan::NO_RESULT, print::{padded, printed},
 };
 use std::{cmp::Ordering, collections::{BTreeMap, HashMap}, ptr::null};
 
@@ -462,6 +462,7 @@ impl Row<'_> {
                         TextPart::Constant(text) => Some(text.bytes().to_vec()),
                         TextPart::Text(text) => text_of(text.map(|part| values[&part])).map(|text| text_bytes(&text).to_vec()),
                         TextPart::Number { value, ty, optional } => values[value].map(|number| printed(number, *ty).into_bytes()).or(optional.then(Vec::new)),
+                        TextPart::Padded { value, digits } => values[value].map(|number| padded(number, *digits).into_bytes()),
                     };
                     results.strings.push(parts.iter().map(part).collect::<Option<Vec<_>>>().map(|parts| parts.concat()));
                     continue;

@@ -764,7 +764,15 @@ impl Expressions<'_> {
             _ => {
                 let intervals = ["INTERVAL '1' MONTH", "INTERVAL '13' MONTH", "INTERVAL '1' DAY", "INTERVAL 90 MINUTE", "INTERVAL '1 year -40 days 5 hours'", "INTERVAL '-7' MICROSECOND"];
                 let (interval, op) = (*self.random.pick(&intervals), *self.random.pick(&["+", "-"]));
-                Sql { can_fail: true, ..Sql::of(&format!("({{}} {op} {interval})"), &[&column], Type::TimestampNs) }
+                // Without months, it can move to the other side of a comparison.
+                let nanos = match interval {
+                    "INTERVAL '1' DAY" => Some(DAY * 1000),
+                    "INTERVAL 90 MINUTE" => Some(DAY / 16 * 1000),
+                    "INTERVAL '-7' MICROSECOND" => Some(-7000),
+                    _ => None,
+                };
+                let moved = nanos.map(|nanos| (format!("({} {op} ({nanos}))", Self::exact_nanos(&column)), false));
+                Sql { can_fail: true, moved, ..Sql::of(&format!("({{}} {op} {interval})"), &[&column], Type::TimestampNs) }
             }
         }
     }

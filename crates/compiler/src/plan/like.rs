@@ -30,6 +30,7 @@ impl Expr {
     fn lowercase(self) -> Expr {
         match self.kind {
             ExprKind::Concat(parts) => Expr::concat(parts.into_iter().map(Expr::lowercase).collect()),
+            ExprKind::Padded { .. } => self,
             // They are printed like that. A year before the first one has a `(BC)` after it.
             _ if !self.ty.is_text() && !matches!(self.ty, Type::Date | Type::Timestamp | Type::TimestampNs) => self,
             _ => Expr::of_text(TextFunction::Case(Case::Lower), Expr::concat(vec![self])),
@@ -44,6 +45,7 @@ impl Expr {
         match &self.kind {
             ExprKind::Null => true,
             ExprKind::Text(text) => !String::from_utf8_lossy(text.bytes()).contains(is_special),
+            ExprKind::Padded { .. } => !escape.is_some_and(of_values),
             _ if !self.ty.is_text() => !escape.is_some_and(of_values),
             // Changing the case of another letter could make one.
             _ if escape.is_some_and(|escape| of_values(escape) || has_cases(escape)) => false,

@@ -137,8 +137,8 @@ fn check(expr: &str, data: &[Data], expected: &dyn Fn(usize) -> Option<Vec<u8>>,
     }
 }
 
-const TYPES: [Type; 16] = [
-    Type::Boolean, Type::Int32, Type::Int64, Type::Date, Type::Timestamp, Type::TimestampNs, Type::Float32, Type::Float64,
+const TYPES: [Type; 17] = [
+    Type::Boolean, Type::Int32, Type::Int64, Type::Date, Type::Timestamp, Type::TimestampNs, Type::Interval, Type::Float32, Type::Float64,
     Type::Decimal { digits: 1, scale: 1 }, Type::Decimal { digits: 9, scale: 2 }, Type::Decimal { digits: 18, scale: 0 }, Type::Decimal { digits: 18, scale: 8 },
     Type::Decimal { digits: 18, scale: 15 }, Type::Decimal { digits: 18, scale: 16 }, Type::Decimal { digits: 18, scale: 18 }, Type::Decimal { digits: 38, scale: 9 },
 ];
@@ -158,6 +158,8 @@ fn number(ty: Type, random: &mut Random) -> i64 {
         Type::Date if random.below(2) == 0 => random.below(40_000) as i64 - 10_000,
         Type::Timestamp if random.below(2) == 0 => (random.below(40_000) as i64 - 10_000) * DAY + (random.next() % DAY as u64) as i64 / power * power,
         Type::TimestampNs if random.below(2) == 0 => (random.below(40_000) as i64 - 10_000) * DAY * 1000 + (random.next() % (DAY as u64 * 1000)) as i64 / power * power,
+        // Whole seconds or days, among others.
+        Type::Interval if random.below(2) == 0 => (random.next() % (3 * DAY as u64)) as i64 / power * power - DAY,
         _ => number,
     };
     match ty {
@@ -256,10 +258,93 @@ fn values_outside_of_their_bounds() {
             let (a, b) = (number(ty, &mut random), number(ty, &mut random));
             let bounds = Bounds::new(a.min(b), if a == b { a.max(b).saturating_add(1) } else { a.max(b) });
             let data = [Data { wrong_bounds: Some(bounds), ..Data::numbers("x", ty, values) }];
-            for expr in ["x::VARCHAR", "x || ' and ' || x"] {
+            let is_day = matches!(ty, Type::Date | Type::Timestamp | Type::TimestampNs);
+            let formats = ["strftime(x, '%Y')", "strftime(x, '%Y%m%d at %H:%M:%S.%n')", "strftime(x, '%-d of %B')"].into_iter().filter(|_| is_day);
+            for expr in ["x::VARCHAR", "x || ' and ' || x"].into_iter().chain(formats) {
                 run(expr, &data, Pool::ALL, i % 2 == 0);
             }
         }
+    }
+}
+
+/// What one of the codes in a format stands for. Nanoseconds are only for timestamps that have them.
+fn formatted(code: &str, nanos: i128) -> String {
+    let second = nanos.div_euclid(1_000_000_000) as i64;
+    let (date, second, rest) = (second.div_euclid(86_400), second.rem_euclid(86_400), nanos.rem_euclid(1_000_000_000));
+    let ((year, month, day), hour) = (civil(date), second / 3600);
+    let (day_of_year, weekday) = (date - days(year, 1, 1) + 1, (date + 4).rem_euclid(7));
+    // The one that has the Thursday.
+    let thursday = date - (weekday + 6) % 7 + 3;
+    let iso_year = civil(thursday).0;
+    let (plain, code) = code.strip_prefix('-').map_or((false, code), |code| (true, code));
+    let (number, digits) = match code {
+        "Y" => (year, 4),
+        "G" => (iso_year, 4),
+        "y" => (year.abs() % 100, 2),
+        "m" => (month, 2),
+        "d" => (day, 2),
+        "j" => (day_of_year, 3),
+        "H" => (hour, 2),
+        "I" => ((hour + 11) % 12 + 1, 2),
+        "M" => (second / 60 % 60, 2),
+        "S" => (second % 60, 2),
+        "w" => (weekday, 1),
+        "u" => ((weekday + 6) % 7 + 1, 1),
+        "U" => ((day_of_year + 6 - weekday) / 7, 2),
+        "W" => ((day_of_year + 6 - (weekday + 6) % 7) / 7, 2),
+        "V" => ((thursday - days(iso_year, 1, 1)) / 7 + 1, 2),
+        "g" => (rest as i64 / 1_000_000, 3),
+        "f" => (rest as i64 / 1000, 6),
+        "n" => (rest as i64, 9),
+        "%" => return "%".into(),
+        "p" => return if hour < 12 { "AM" } else { "PM" }.into(),
+        "a" | "A" => {
+            let name = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"][weekday as usize];
+            return if code == "a" { &name[..3] } else { name }.into();
+        }
+        _ => {
+            let name = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"][month as usize - 1];
+            return if code == "B" { name } else { &name[..3] }.into();
+        }
+    };
+    // Negative years don't have zeros in front.
+    if plain || number < 0 { number.to_string() } else { format!("{number:0digits$}") }
+}
+
+#[test]
+fn formats() {
+    const CODES: [&str; 34] = [
+        "Y", "G", "y", "m", "d", "j", "H", "I", "M", "S", "w", "u", "U", "W", "V", "g", "f", "n", "%", "p", "a", "A", "b", "h", "B", "-y", "-m", "-d", "-j", "-H", "-I", "-M", "-S", "Y",
+    ];
+    let mut random = Random(6);
+    for i in 0..600 {
+        let ty = random.pick(&[Type::Date, Type::Timestamp, Type::TimestampNs]);
+        let data = [Data::numbers("x", ty, values(ty, random.pick(&[1, 10, 64, 200]), &mut random))];
+        // Alternates between codes and texts, some of which are digits.
+        let common = ["%Y-%m-%d", "%Y-%m", "%Y%m%d%H%M%S", "%d/%m/%Y %H:%M:%S", "%Y-%m-%dT%H:%M:%S.%f", "%H:%M"];
+        let format = match common.get(i) {
+            Some(format) => format.to_string(),
+            None => (0..1 + random.below(8)).map(|_| match random.below(3) {
+                0 => random.pick(&["", "0", "-", "10:", " of the year ", "a rather long text with 40 letters and so"]).to_string(),
+                _ => format!("%{}", random.pick(&CODES)),
+            }).collect(),
+        };
+        let unit = match ty {
+            Type::Date => 86_400_000_000_000,
+            Type::Timestamp => 1000,
+            _ => 1i128,
+        };
+        let expected = |row: usize| data[0].values[row].map(|value| {
+            let (mut text, mut rest) = (String::new(), &format[..]);
+            while let Some((before, after)) = rest.split_once('%') {
+                let len = if after.starts_with('-') { 2 } else { 1 };
+                text += before;
+                text += &formatted(&after[..len], value as i128 * unit);
+                rest = &after[len..];
+            }
+            (text + rest).into_bytes()
+        });
+        check(&format!("strftime(x, '{format}')"), &data, &expected, &mut random);
     }
 }
 

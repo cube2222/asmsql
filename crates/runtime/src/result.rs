@@ -203,6 +203,8 @@ pub enum Value<'a> {
     /// Microseconds since then.
     Timestamp(i64),
     TimestampNs(i64),
+    /// Microseconds.
+    Interval(i64),
     /// The number without its point, and how many digits come after it.
     Decimal(i64, u8),
     Float32(f32),
@@ -221,6 +223,7 @@ impl Value<'_> {
             Type::Date => Value::Date(number),
             Type::Timestamp => Value::Timestamp(number),
             Type::TimestampNs => Value::TimestampNs(number),
+            Type::Interval => Value::Interval(number),
             Type::Decimal { scale, .. } => Value::Decimal(number, scale),
             Type::Float32 => Value::Float32(f32::from_bits(number as u32)),
             Type::Float64 => Value::Float64(f64::from_bits(number as u64)),
@@ -237,6 +240,7 @@ impl fmt::Display for Value<'_> {
             Value::Date(days) => (days, Type::Date),
             Value::Timestamp(micros) => (micros, Type::Timestamp),
             Value::TimestampNs(nanos) => (nanos, Type::TimestampNs),
+            Value::Interval(micros) => (micros, Type::Interval),
             Value::Decimal(value, scale) => (value, Type::Decimal { digits: 38, scale }),
             Value::Float32(value) => (value.to_bits() as i64, Type::Float32),
             Value::Float64(value) => (value.to_bits() as i64, Type::Float64),
@@ -291,6 +295,18 @@ mod tests {
             (i64::MIN, "1677-09-21 00:12:43.145224192"),
         ] {
             assert_eq!(Value::TimestampNs(nanos).to_string(), text);
+        }
+        const HOUR: i64 = 3_600_000_000;
+        for (micros, text) in [
+            (0, "00:00:00"),
+            (-1, "-00:00:00.000001"),
+            (27 * HOUR, "1 day 03:00:00"),
+            (-27 * HOUR - 500_000, "-1 day -03:00:00.5"),
+            (-48 * HOUR, "-2 days"),
+            (240 * HOUR + 61_020_000, "10 days 00:01:01.02"),
+            (i64::MAX, "106751991 days 04:00:54.775807"),
+        ] {
+            assert_eq!(Value::Interval(micros).to_string(), text);
         }
         for (value, scale, text) in [(1234, 2, "12.34"), (-5, 2, "-0.05"), (0, 3, "0.000"), (i64::MIN, 18, "-9.223372036854775808"), (7, 0, "7")] {
             assert_eq!(Value::Decimal(value, scale).to_string(), text);

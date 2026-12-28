@@ -49,13 +49,13 @@ pub use lines::{ConvertFn, Converter, Fields, Guess, LINES_SLACK, NullsFn, csv, 
 pub use pipeline::{
     BestFirst, BestText, Check, Code, ColumnSource, EachValue, ExtremeOfColumn, Field, FieldType, FirstKey, FirstOfGroups, FirstText, GroupTable, Grouped, Grouping, Input, JoinedColumn, JoinedValue, Keeps,
     KeyRows, KeyText, Kind, Layout, Lookup, Loop, LeftOfGroup, Made, MadeOf, Merge, Next, Order, Output, OutputColumn, OverTable, Packed, PairFilter, Pipeline, PipelineColumn,
-    Pipelines, RangeEnd, RangeFilter, RowFilter, RowsToSort, RunningGroups, Scan, Select, SortedGroups, Step, TextPart, Totals, Value, Ways, Searched, Slid, Windows, merged_spread,
+    Pipelines, RangeEnd, RangeFilter, RowFilter, RowsToSort, RunningGroups, Scan, Select, SortedGroups, Step, TextPart, Totals, Value, Ways, Searched, Slid, Windows, has_only_digits, merged_spread,
 };
 pub use plan::{
     Aggregate, Arithmetic, BestRow, Bounds, Column, ColumnType, Comparison, Condition, Estimate, Exact, Excluded, Expr, ExprKind, Facts, FirstOfKeys, Frame, FrameEnd, FrameLimit, FrameUnits, JoinInput, JoinKind, JoinTree, KeyCondition, KeySet, Plan, PLACES_IN_MORSEL, Schema, SortKey, Spread, TextCondition, TextOfRows, Type, UnsupportedColumn, WindowFunction, WindowPlace, WindowValue,
     conversion_can_fail, converted, float_order, from_float_order,
 };
-pub use print::{printed, write_value};
+pub use print::{padded, printed, write_value};
 pub use optimizer::{ComparingPairs, FrontEnd, Optimization, OptimizerOptions, Outcome, Part, Planner, Source, Stored, SubqueryFilters, Then};
 pub use program::{Chosen, Compared, Constants, First, FirstOfEach, Known, Named, Origin, Program, Query, Recursion, Rounds, Side, SubqueryId, Unnested, Wanted};
 pub use snappy::{FIRST_CHUNK, SNAPPY_SLACK, SNAPPY_TAIL, Snappy, SnappyFn, SnappyState, SnappyTables};

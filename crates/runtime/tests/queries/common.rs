@@ -673,6 +673,7 @@ pub fn sql_type(ty: Type) -> String {
         Type::Date => "DATE".into(),
         Type::Timestamp => "TIMESTAMP".into(),
         Type::TimestampNs => "TIMESTAMP_NS".into(),
+        Type::Interval => "INTERVAL".into(),
         Type::Decimal { digits, scale } => format!("DECIMAL({digits}, {scale})"),
         Type::Float32 => "FLOAT".into(),
         Type::Float64 => "DOUBLE".into(),

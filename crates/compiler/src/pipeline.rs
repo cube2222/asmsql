@@ -1165,13 +1165,20 @@ pub enum TextPart {
     Text([Value; 2]),
     /// Anything else, which looks as it does in a result. If it's `optional`, null is an empty string.
     Number { value: Value, ty: Type, optional: bool },
+    /// See [`ExprKind::Padded`](crate::ExprKind::Padded).
+    Padded { value: Value, digits: u8 },
+}
+
+/// Whether a number has no sign and at most this many digits. Then it always takes the same number of bytes in a text, even if its bounds are wrong.
+pub fn has_only_digits(bounds: Bounds, digits: u8) -> bool {
+    bounds.min >= 0 && bounds.max < 10i64.pow(digits as u32)
 }
 
 impl TextPart {
     /// The value that makes the whole string null if it's null.
     pub fn required(&self) -> Option<Value> {
         match self {
-            TextPart::Text([value, _]) | TextPart::Number { value, optional: false, .. } => Some(*value),
+            TextPart::Text([value, _]) | TextPart::Number { value, optional: false, .. } | TextPart::Padded { value, .. } => Some(*value),
             TextPart::Constant(_) | TextPart::Number { .. } => None,
         }
     }
@@ -1180,7 +1187,7 @@ impl TextPart {
         match self {
             TextPart::Constant(_) => vec![],
             TextPart::Text(text) => text.to_vec(),
-            TextPart::Number { value, .. } => vec![*value],
+            TextPart::Number { value, .. } | TextPart::Padded { value, .. } => vec![*value],
         }
     }
 }
@@ -1614,6 +1621,7 @@ impl fmt::Display for Step {
                     TextPart::Constant(text) => format!("{text:?}"),
                     TextPart::Text(text) => list(text),
                     TextPart::Number { value, ty, optional } => format!("{value} as {ty}{}", if *optional { " or nothing" } else { "" }),
+                    TextPart::Padded { value, digits } => format!("{value} with {digits} digits"),
                 };
                 write!(f, "output text of {}", parts.iter().map(part).collect::<Vec<_>>().join(" || "))
             }

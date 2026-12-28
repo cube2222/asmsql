@@ -37,6 +37,10 @@ enum Blocks {
 
 /// The results have 32 bits. They have to fit.
 pub fn of_dates(calculator: &mut Calculator, function: DateFunction, dates: Lanes, bounds: Bounds) -> Val<S4> {
+    if function == DateFunction::FromMonths {
+        let months = calculator.narrow(dates);
+        return start_of_any_month(calculator.f, months);
+    }
     let civil = civil(calculator, dates, bounds);
     let Civil { days, year, month, day, blocks } = civil;
     let f = &mut *calculator.f;
@@ -79,7 +83,25 @@ pub fn of_dates(calculator: &mut Calculator, function: DateFunction, dates: Lane
             let days = f.smin_4s(same_day, last);
             blocks.add(f, days, BLOCK, more_blocks * BLOCK - START)
         }
+        DateFunction::Months => {
+            let months = civil.months(f);
+            // They are counted from March.
+            blocks.add(f, months, MONTHS_PER_BLOCK, 2)
+        }
+        DateFunction::FromMonths => unreachable!("that's about a month"),
     }
+}
+
+/// The first day of a month that is counted from January of year 0, if there's a date for it. In between, this is about days from so many years ago that they don't
+/// fit in 32 bits. But they are only added up, so the last 32 bits of the result are still right.
+fn start_of_any_month(f: &mut Builder, months: Val<S4>) -> Val<S4> {
+    /// More than there are before year 0.
+    const BLOCKS: i64 = (1 << 31) / BLOCK + 1;
+    let more = all(f, BLOCKS * MONTHS_PER_BLOCK - 2);
+    let later = f.add_4s(months, more);
+    let start = start_of_month(f, later);
+    let less = all(f, BLOCKS * BLOCK + START);
+    f.sub_4s(start, less)
 }
 
 fn all(f: &mut Builder, number: i64) -> Val<S4> {
@@ -224,6 +246,7 @@ fn start_of_earlier_month(f: &mut Builder, months: Val<S4>) -> Val<S4> {
 #[cfg(test)]
 mod tests {
     use super::{super::lanes::Known, *};
+    use DateFunction::{FromMonths, Months};
     use backend::{Kernel, P, Pool};
 
     /// Calculates four results at a time.
@@ -247,7 +270,7 @@ mod tests {
         let limits = crate::Type::Date.limits();
         let ends = (limits.min..limits.min + 200_000).chain(limits.max - 200_000..=limits.max);
         let any: Vec<i64> = ends.chain((limits.min..limits.max).step_by(16_381)).collect();
-        for function in [Year, Month, Day, DayOfYear, StartOfYear, StartOfQuarter, StartOfMonth, AddMonths(0), AddMonths(1), AddMonths(-13), AddMonths(100_000)] {
+        for function in [Year, Month, Day, DayOfYear, StartOfYear, StartOfQuarter, StartOfMonth, AddMonths(0), AddMonths(1), AddMonths(-13), AddMonths(100_000), Months] {
             for (dates, bounds) in [(&usual, USUAL), (&usual, limits), (&any, limits)] {
                 let kernel = kernel(function, bounds);
                 for dates in dates.as_chunks::<4>().0 {
@@ -260,6 +283,21 @@ mod tests {
                     assert!(results.into_iter().zip(expected).all(is_same), "{function:?} of {dates:?} is {results:?} instead of {expected:?}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn all_months() {
+        let limits = crate::Type::Date.limits();
+        // Only those whose first day is a date.
+        let months = Bounds::new(Months.apply(limits.min) + 1, Months.apply(limits.max));
+        let near = (months.min..months.min + 100_000).chain(-100_000..100_000).chain(months.max - 100_000..=months.max);
+        let all: Vec<i64> = near.chain((months.min..months.max).step_by(101)).collect();
+        let kernel = kernel(FromMonths, months);
+        for months in all.as_chunks::<4>().0 {
+            let (input, mut results) = (months.map(|month| month as i32), [0i32; 4]);
+            unsafe { kernel.function::<unsafe extern "C" fn(*const i32, *mut i32) -> u64>()(input.as_ptr(), results.as_mut_ptr()) };
+            assert_eq!(results.map(i64::from), months.map(|month| FromMonths.apply(month)), "{months:?}");
         }
     }
 }

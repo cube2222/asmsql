@@ -335,7 +335,7 @@ impl Expressions<'_> {
         }
         let any = self.random.next() as i32 >> self.random.below(32);
         let months = AddMonths(self.random.pick(&[0, 1, -1, 12, -13, 4799, 4800, any]));
-        Expr::of_date(self.random.pick(&[Year, Month, Day, DayOfYear, StartOfYear, StartOfQuarter, StartOfMonth, months, months]), value)
+        Expr::of_date(self.random.pick(&[Year, Month, Day, DayOfYear, StartOfYear, StartOfQuarter, StartOfMonth, Months, FromMonths, months, months]), value)
     }
 
     fn float(&mut self, depth: usize) -> Expr {

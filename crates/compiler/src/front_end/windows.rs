@@ -16,7 +16,9 @@
 use super::{
     Clauses,
     best_rows::Which,
-    expression::{self, Aggregates, Scope, aggregates, alternatives, expression, is_aggregate, unnamed_arguments},
+    days,
+    expression::{Aggregates, Scope, aggregates, alternatives, expression, is_aggregate, unnamed_arguments},
+    intervals::{self, Timed},
     level::Level,
     sort_key,
     subqueries::Context,
@@ -677,12 +679,12 @@ fn limit(key: &SortKey, offset: &ast::Expr, is_before: bool, has_current_row: bo
     let op = if is_before != key.descending { Arithmetic::Subtract } else { Arithmetic::Add };
     let number = |value: Expr| if value.ty == Type::Int64 { value } else { value.cast(Type::Int64) };
     let mut is_next = false;
-    let (value, limit) = if let ast::Expr::Interval(interval) = offset {
-        let interval = expression::interval(interval)?;
-        if interval.months < 0 || interval.days < 0 || interval.micros < 0 || !types::is_day(value.ty) {
+    let (value, limit) = if let Timed::Interval(interval) = intervals::timed(offset, scope)? {
+        let is_positive = interval.known().is_some_and(|known| known.months >= 0 && known.days >= 0 && known.micros >= 0);
+        if !is_positive || !types::is_day(value.ty) {
             return Ok(None);
         }
-        let Some(limit) = types::moved(value.clone(), if op == Arithmetic::Subtract { interval.negated() } else { interval }) else { return Ok(None) };
+        let limit = days::moved(value.clone(), if op == Arithmetic::Subtract { interval.negated() } else { interval });
         // A date becomes a timestamp if the interval has a time.
         (number(types::cast(value, limit.ty)?), number(limit))
     } else {

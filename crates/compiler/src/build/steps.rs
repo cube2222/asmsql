@@ -1,6 +1,6 @@
 //! Makes the steps of a loop.
 
-use crate::{Arithmetic, Bounds, Check, Comparison, ConstantText, DateFunction, Exact, Expr, ExprKind, Input, Loop, NumberSet, Step, TextFunction, Type, Value, conversion_can_fail, from_float_order, plan::{either_bounds, extreme_bounds}};
+use crate::{Arithmetic, Bounds, Check, Comparison, ConstantText, DateFunction, Exact, Expr, ExprKind, Input, Loop, NumberSet, Step, TextFunction, Type, Value, calendar::FAR, conversion_can_fail, from_float_order, plan::{either_bounds, extreme_bounds}};
 use std::{collections::HashMap, hash::{DefaultHasher, Hash, Hasher}, sync::Arc};
 
 #[derive(Default)]
@@ -214,6 +214,7 @@ impl Steps {
             ExprKind::Text(text) => self.text(text, false),
             ExprKind::Null => self.add_bounded(Bounds::NULL, |out| Step::Null { out }),
             ExprKind::Unknown => unreachable!("it would have to run first"),
+            ExprKind::Padded { .. } => unreachable!("it's a part of a text"),
             ExprKind::Case { condition, then, otherwise } => {
                 let condition = self.condition(condition, column);
                 let exprs = [&**then, otherwise];
@@ -498,7 +499,8 @@ impl Steps {
 
 /// The dates within some bounds for which the function has a result that exists. If there are none, it's a date outside of
 /// them, so that all fail. A later date never has an earlier result.
-fn dates_with_result(function: DateFunction, Bounds { min, max, .. }: Bounds, limits: Bounds) -> Bounds {
+fn dates_with_result(function: DateFunction, bounds: Bounds, limits: Bounds) -> Bounds {
+    let (min, max) = (bounds.min.clamp(-FAR, FAR), bounds.max.clamp(-FAR, FAR));
     let first = |is_after: &dyn Fn(i64) -> bool| {
         let (mut low, mut high) = (min, max + 1);
         while low < high {

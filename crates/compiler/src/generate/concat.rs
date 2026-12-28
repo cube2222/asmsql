@@ -56,6 +56,12 @@ const fn lane(number: u32) -> u64 {
     0xf << (4 * number)
 }
 
+/// A part of a [form](TextWriter::form_of): a fixed text, or a number that has at most this many digits.
+pub enum FormPart<'a> {
+    Text(&'a [u8]),
+    Number(Var<X>, usize),
+}
+
 /// Writes a text for each row, one after the other.
 pub struct TextWriter<'a> {
     pub f: &'a mut Builder,
@@ -192,6 +198,7 @@ impl<'a> TextWriter<'a> {
             Type::Date => self.date(number, bounds),
             Type::Timestamp => self.timestamp(number, 6),
             Type::TimestampNs => self.timestamp(number, 9),
+            Type::Interval => self.interval(number),
             Type::Float32 | Type::Float64 => self.float(number, ty),
             Type::Text | Type::Json | Type::List(_) => unreachable!("text has two numbers"),
         }
@@ -264,6 +271,77 @@ impl<'a> TextWriter<'a> {
         let rest = self.f.msub_x(first, one, number);
         self.form(first, POWERS[count - LAST] - 1, &[&b"."[..], &[b'0'; LAST][..count - LAST]].concat());
         self.form(rest, POWERS[LAST] - 1, &[b'0'; LAST]);
+    }
+
+    /// A number with zeros in front until it has this many digits, or more if it needs them. If it's negative, there's a sign instead of the zeros.
+    pub fn padded(&mut self, number: Var<X>, digits: u8, bounds: Bounds) {
+        let (size, most) = self.sign(number, bounds);
+        let f = &mut *self.f;
+        let mut certain = f.constant::<X>(lane(16 - digits as u32));
+        if bounds.min < 0 {
+            let (last, zero) = (f.constant::<X>(lane(15)), f.constant::<X>(0));
+            certain = f.select_x(number, Cond::Lt, zero, last, certain);
+        }
+        let digits = digits_of(f, size.fixed(), most.min(POWERS[16] - 1));
+        self.without_zeros(digits, certain);
+    }
+
+    /// Fixed texts, and numbers with a fixed number of digits in between. All that fit into a vector become digits together, and are written together:
+    ///
+    /// ```text
+    /// 2024 "-" 3 "-" 5 " " 7 ":" 30 → 202403050730 → "2024-03-05 07:30"
+    /// ```
+    pub fn form_of(&mut self, parts: &[FormPart]) {
+        const MOST: usize = 16;
+        let mut rest = parts;
+        while !rest.is_empty() {
+            let mut count = 0;
+            let fits = |part: &&FormPart| {
+                count += if let FormPart::Number(_, digits) = part { *digits } else { 0 };
+                count <= MOST
+            };
+            let (parts, others) = rest.split_at(rest.iter().take_while(fits).count());
+            rest = others;
+            let mut form: Vec<Option<u8>> = vec![];
+            for part in parts {
+                match part {
+                    FormPart::Text(text) => form.extend(text.iter().copied().map(Some)),
+                    FormPart::Number(_, digits) => form.extend(vec![None; *digits]),
+                }
+            }
+            let numbers: Vec<(Var<X>, usize)> = parts.iter().filter_map(|part| if let FormPart::Number(number, digits) = part { Some((*number, *digits)) } else { None }).collect();
+            let digits = self.digits_of_all(&numbers);
+            let mut left_out = numbers.iter().map(|(_, digits)| digits).sum();
+            for form in form.chunks(16) {
+                left_out -= form.iter().filter(|byte| byte.is_none()).count();
+                let bytes = in_places(self.f, digits, form, left_out);
+                let count = self.f.constant::<X>(form.len() as u64);
+                self.write(bytes, count);
+            }
+        }
+    }
+
+    /// The digits of several numbers, one right after the other. The last one is the last digit.
+    fn digits_of_all(&mut self, numbers: &[(Var<X>, usize)]) -> Val<B16> {
+        let f = &mut *self.f;
+        let mut as_one = |numbers: &[(Var<X>, usize)]| {
+            let (first, others) = numbers.split_first()?;
+            Some(others.iter().fold(first.0.fixed(), |before, (number, digits)| {
+                let one = f.constant::<X>(POWERS[*digits]);
+                f.madd_x(before, one, *number)
+            }))
+        };
+        // Without dividing, if there are numbers with exactly 8 digits at the end.
+        let digits_from = |first: usize| numbers[first..].iter().map(|(_, digits)| digits).sum::<usize>();
+        let all = digits_from(0);
+        if all > 8 && let Some(half) = (1..numbers.len()).find(|first| digits_from(*first) == 8) {
+            let [high, low] = [&numbers[..half], &numbers[half..]].map(|part| as_one(part).expect("it isn't empty"));
+            return digits(f, Some(high), low);
+        }
+        match as_one(numbers) {
+            Some(number) => digits_of(f, number, POWERS[all] - 1),
+            None => f.constant::<B16>([0; 16]),
+        }
     }
 
     /// Writes a form where each `0` stands for the next digit of a number. The last one is its last digit.
@@ -367,6 +445,63 @@ impl<'a> TextWriter<'a> {
         let len = f.constant::<X>(9);
         self.write(time, len);
         self.write(after, count);
+    }
+
+    /// A number of microseconds, such as `-1 day -02:03:04.5`. What's 0 is left out, unless all of it is.
+    fn interval(&mut self, number: Var<X>) {
+        const SECOND: u64 = POWERS[6];
+        let around = self.present;
+        let f = &mut *self.f;
+        let zero = f.constant::<X>(0);
+        let (is_negative, size) = (f.lsr_x(number, 63), f.abs_x(number));
+        let day = f.constant::<X>(DAY as u64);
+        let days = divide(f, size, DAY as u64);
+        let time = f.msub_x(days, day, size);
+        let has_days = f.compare_x(days, Cond::Ne, zero);
+        let (is_long, is_whole) = (f.compare_x(time, Cond::Ne, zero), f.compare_x(days, Cond::Eq, zero));
+        let has_time = f.orr_x(is_long, is_whole);
+        let has_both = f.and_x(has_days, is_long);
+        let has_more = f.compare_x_imm(days, Cond::Ne, 1);
+        let [has_days, has_time] = [has_days, has_time].map(|has| {
+            let has = around.map_or(has, |around| f.and_x(has, around));
+            f.variable(has)
+        });
+
+        self.present = Some(has_days);
+        self.minus(is_negative);
+        let (all, last) = (digits_of(self.f, days, POWERS[16] - 1), self.f.constant::<X>(lane(15)));
+        self.without_zeros(all, last);
+        let f = &mut *self.f;
+        // With the last letter only if there are several, and with a space if something comes after it.
+        let (name, len) = (f.constant::<B16>(from_fn(|i| b" days".get(i).copied().unwrap_or(0))), f.constant::<X>(4));
+        let len = f.add_x(len, has_more);
+        self.write(name, len);
+        let space = self.f.constant::<B16>([b' '; 16]);
+        self.write(space, has_both);
+
+        self.present = Some(has_time);
+        self.minus(is_negative);
+        let f = &mut *self.f;
+        let seconds = divide(f, time, SECOND);
+        let one_second = f.constant::<X>(SECOND);
+        let fraction = f.msub_x(seconds, one_second, time);
+        let minutes = divide(f, seconds, 60);
+        let sixty = f.constant::<X>(60);
+        let second = f.msub_x(minutes, sixty, seconds);
+        let hours = divide(f, minutes, 60);
+        let minute = f.msub_x(hours, sixty, minutes);
+        let hundred = f.constant::<X>(100);
+        let high = f.madd_x(hours, hundred, minute);
+        let low = f.madd_x(second, one_second, fraction);
+        let digits = digits(f, Some(high), low);
+        let bytes = in_form(f, digits, b"00:00:00.000000", 0);
+        let zeros = zeros_after(f, digits);
+        let (all, without) = (f.constant::<X>(15), f.constant::<X>(8));
+        let len = f.sub_x(all, zeros);
+        let most = f.constant::<X>(6);
+        let len = f.select_x(zeros, Cond::AboveEq, most, without, len);
+        self.write(bytes, len);
+        self.present = around;
     }
 
     /// With as few digits as it takes to get the same float back, and as close to it as possible. This starts new blocks.
@@ -606,15 +741,21 @@ fn zeros_after(f: &mut Builder, digits: Val<B16>) -> Val<X> {
 
 /// Puts digits in place of the zeros in a form. The last one is the last digit, apart from some that are left out.
 fn in_form(f: &mut Builder, digits: Val<B16>, form: &[u8], left_out: usize) -> Val<B16> {
-    let mut next = 16 - left_out - form.iter().filter(|byte| **byte == b'0').count();
+    let places: Vec<Option<u8>> = form.iter().map(|byte| Some(*byte).filter(|byte| *byte != b'0')).collect();
+    in_places(f, digits, &places, left_out)
+}
+
+/// The same for a form where a digit comes wherever there's nothing else.
+fn in_places(f: &mut Builder, digits: Val<B16>, form: &[Option<u8>], left_out: usize) -> Val<B16> {
+    let mut next = 16 - left_out - form.iter().filter(|byte| byte.is_none()).count();
     let places: [u8; 16] = from_fn(|i| {
-        if form.get(i) != Some(&b'0') {
+        if form.get(i) != Some(&None) {
             return 0xff;
         }
         next += 1;
         next as u8 - 1
     });
-    let (places, form) = (f.constant::<B16>(places), f.constant::<B16>(from_fn(|i| form.get(i).copied().unwrap_or(0))));
+    let (places, form) = (f.constant::<B16>(places), f.constant::<B16>(from_fn(|i| form.get(i).map_or(0, |byte| byte.unwrap_or(b'0')))));
     let digits = f.tbl_16b(digits, places);
     f.orr(digits, form)
 }

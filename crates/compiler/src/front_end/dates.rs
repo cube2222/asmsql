@@ -1,6 +1,6 @@
-//! Dates, timestamps and intervals in constants.
+//! Dates, timestamps and intervals in constants, and the names of their parts.
 
-use crate::calendar::{DAY, DateFunction, HOUR, MINUTE, SECOND, days, days_in};
+use crate::calendar::{DAY, HOUR, MINUTE, SECOND, days, days_in};
 use sqlparser::ast::DateTimeField;
 
 /// Reads `1994-01-31`. The month and the day can also have a single digit.
@@ -45,7 +45,7 @@ fn moment(text: &str) -> Option<(i64, i64)> {
     (exists && second < 60 && is_number).then_some(((self::date(date)? * DAY + time) / SECOND, nanos))
 }
 
-/// The parts of an interval. They are added in this order.
+/// A constant interval. Its parts are added in this order.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Interval {
     pub months: i64,
@@ -53,25 +53,60 @@ pub struct Interval {
     pub micros: i64,
 }
 
+/// As in PostgreSQL and DuckDB, for whatever is left of a month.
+const DAYS_PER_MONTH: i64 = 30;
+
 impl Interval {
-    /// Such as `3` and `MONTH`, or `1 year 2 days` without a unit.
+    /// Such as `3` and `MONTH`, or `1 year -2.5 days 10:20:30` without a unit.
     pub fn new(text: &str, unit: Option<&DateTimeField>) -> Option<Interval> {
         if let Some(unit) = unit {
-            return Interval::times(text.trim().parse().ok()?, &unit.to_string());
+            return Interval::times(text.trim(), &unit.to_string());
         }
-        let words: Vec<&str> = text.split_whitespace().collect();
-        let mut sum = (!words.is_empty() && words.len().is_multiple_of(2)).then_some(Interval::default())?;
-        for pair in words.chunks(2) {
-            let Interval { months, days, micros } = Interval::times(pair[0].parse().ok()?, pair[1])?;
-            sum = Interval { months: sum.months + months, days: sum.days + days, micros: sum.micros + micros };
+        let mut sum = Interval::default();
+        let mut words = words(text).into_iter().peekable();
+        words.peek()?;
+        while let Some(word) = words.next() {
+            let next = match word {
+                time if time.contains(':') => Interval { micros: clock(time)?, ..Default::default() },
+                "ago" if words.peek().is_none() => return sum.times_exactly(-1),
+                // At the end, a number without a unit is one of seconds.
+                number => Interval::times(number, words.next().unwrap_or("second"))?,
+            };
+            sum = sum.plus(next)?;
         }
         Some(sum)
     }
 
-    fn times(count: i32, unit: &str) -> Option<Interval> {
-        let count = count as i64;
-        let (months, days, micros) = match unit.to_lowercase().trim_end_matches('s') {
+    /// This many units, which can have digits after the point.
+    fn times(count: &str, unit: &str) -> Option<Interval> {
+        let one = Interval::unit(unit)?;
+        let (count, digits) = decimal(count)?;
+        if digits == 0 {
+            return one.times_exactly(count);
+        }
+        // What's left of a year are whole months, and what's left of a month or a day becomes a part of the next smaller unit.
+        let split = |count: i128, one: i64| (count * one as i128 / 10i128.pow(digits), count * one as i128 % 10i128.pow(digits));
+        let round = |count: i128| {
+            let half = 10i128.pow(digits) / 2;
+            i64::try_from((count + count.signum() * half) / 10i128.pow(digits)).ok()
+        };
+        if one.months >= 12 {
+            return Some(Interval { months: round(count as i128 * one.months as i128)?, ..Default::default() });
+        }
+        let (months, rest) = split(count as i128, one.months);
+        let (days, rest) = split(count as i128 * one.days as i128 + rest * DAYS_PER_MONTH as i128, 1);
+        let micros = round(count as i128 * one.micros as i128 + rest * DAY as i128)?;
+        Some(Interval { months: months.try_into().ok()?, days: days.try_into().ok()?, micros })
+    }
+
+    /// One of them.
+    pub fn unit(name: &str) -> Option<Interval> {
+        let (months, days, micros) = match &part_name(name)[..] {
+            "millennium" => (12_000, 0, 0),
+            "century" => (1200, 0, 0),
+            "decade" => (120, 0, 0),
             "year" => (12, 0, 0),
+            "quarter" => (3, 0, 0),
             "month" => (1, 0, 0),
             "week" => (0, 7, 0),
             "day" => (0, 1, 0),
@@ -82,17 +117,86 @@ impl Interval {
             "microsecond" => (0, 0, 1),
             _ => return None,
         };
-        Some(Interval { months: count * months, days: count * days, micros: count * micros })
+        Some(Interval { months, days, micros })
     }
 
-    pub fn negated(self) -> Interval {
-        Interval { months: -self.months, days: -self.days, micros: -self.micros }
+    pub fn times_exactly(self, count: i64) -> Option<Interval> {
+        Some(Interval { months: self.months.checked_mul(count)?, days: self.days.checked_mul(count)?, micros: self.micros.checked_mul(count)? })
     }
 
-    /// The function that adds the months. `None` if there are too many.
-    pub fn add_months(self) -> Option<DateFunction> {
-        self.months.try_into().ok().map(DateFunction::AddMonths)
+    /// Rounded to microseconds.
+    pub fn times_real(self, count: f64) -> Option<Interval> {
+        let months = self.months as f64 * count;
+        let days = self.days as f64 * count + months.fract() * DAYS_PER_MONTH as f64;
+        // Without the last digits, which are only there because a float can't have the exact number.
+        let days = (days * 1e9).round() / 1e9;
+        let micros = (self.micros as f64 * count + days.fract() * DAY as f64).round();
+        let whole = |number: f64| (number.abs() < 9e18).then_some(number as i64);
+        Some(Interval { months: whole(months.trunc())?, days: whole(days.trunc())?, micros: whole(micros)? })
     }
+
+    pub fn plus(self, other: Interval) -> Option<Interval> {
+        Some(Interval { months: self.months.checked_add(other.months)?, days: self.days.checked_add(other.days)?, micros: self.micros.checked_add(other.micros)? })
+    }
+
+    /// In microseconds. `None` if there are months in it, because these have different lengths.
+    pub fn length(self) -> Option<i64> {
+        if self.months == 0 { self.days.checked_mul(DAY)?.checked_add(self.micros) } else { None }
+    }
+}
+
+/// The words of a text, where a unit can also come right after its number.
+fn words(text: &str) -> Vec<&str> {
+    let split = |word| {
+        let word: &str = word;
+        let at = word.find(|char: char| char.is_ascii_alphabetic()).filter(|at| *at > 0);
+        at.map_or(vec![word], |at| vec![&word[..at], &word[at..]])
+    };
+    text.split_whitespace().flat_map(split).collect()
+}
+
+/// A number without its point, and how many digits come after it.
+fn decimal(text: &str) -> Option<(i64, u32)> {
+    let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
+    // The first one can have a sign.
+    let is_known = !fraction.contains(['+', '-']) && !(whole.trim_start_matches(['+', '-']).is_empty() && fraction.is_empty());
+    let number = is_known.then(|| format!("{whole}{fraction}").parse().ok())??;
+    Some((number, fraction.len() as u32))
+}
+
+/// Reads `-10:20:30.5`, where the seconds can be left out. In microseconds.
+fn clock(text: &str) -> Option<i64> {
+    let (sign, text) = text.strip_prefix('-').map_or((1, text.trim_start_matches('+')), |text| (-1, text));
+    let mut parts = text.splitn(3, ':');
+    let (hours, minutes, seconds) = (number(parts.next()?, 9)?, number(parts.next()?, 2)?, parts.next().unwrap_or("0"));
+    let (seconds, fraction) = seconds.split_once('.').unwrap_or((seconds, "0"));
+    let (seconds, digits) = (number(seconds, 2)?, fraction.len().min(6));
+    number(fraction, 18)?;
+    let micros = number(&fraction[..digits], 6)? * 10i64.pow(6 - digits as u32);
+    (!text.starts_with(':') && minutes < 60 && seconds < 60).then_some(sign * (hours * HOUR + minutes * MINUTE + seconds * SECOND + micros))
+}
+
+/// The names of the same part of a date or an interval. Many have a second one for several of them.
+pub fn part_name(name: &str) -> String {
+    let name = name.to_lowercase();
+    let short = match &name[..] {
+        "y" | "yr" | "yrs" => "year",
+        "mon" | "mons" => "month",
+        "w" => "week",
+        "d" | "dayofmonth" => "day",
+        "h" | "hr" | "hrs" => "hour",
+        "m" | "min" | "mins" => "minute",
+        "s" | "sec" | "secs" => "second",
+        "ms" | "msec" | "msecs" => "millisecond",
+        "us" | "usec" | "usecs" => "microsecond",
+        "centuries" => "century",
+        "millennia" | "millenia" | "millenium" => "millennium",
+        "weekofyear" => "week",
+        "dayofweek" | "weekday" => "dow",
+        "dayofyear" => "doy",
+        other => other.strip_suffix('s').unwrap_or(other),
+    };
+    short.into()
 }
 
 #[cfg(test)]
@@ -142,18 +246,34 @@ mod tests {
 
     #[test]
     fn intervals() {
-        let add = |start: &str, months: i64| Interval { months, ..Default::default() }.add_months().unwrap().apply(date(start).unwrap());
-        assert_eq!(add("1994-01-01", 12), date("1995-01-01").unwrap());
-        assert_eq!(add("1994-01-31", 1), date("1994-02-28").unwrap());
-        assert_eq!(add("1994-03-31", -1), date("1994-02-28").unwrap());
-        assert_eq!(add("1996-02-29", -12), date("1995-02-28").unwrap());
         let interval = |months, days, micros| Some(Interval { months, days, micros });
+        for (text, expected) in [
+            ("1 year 2 weeks -3 hours", interval(12, 14, -3 * HOUR)),
+            ("1 decade", interval(120, 0, 0)),
+            ("1.5 years", interval(18, 0, 0)),
+            ("1.55 years", interval(19, 0, 0)),
+            ("1.5 months", interval(1, 15, 0)),
+            ("-1.05 months", interval(-1, -1, -12 * HOUR)),
+            ("1.5 weeks", interval(0, 10, 12 * HOUR)),
+            (".5 seconds", interval(0, 0, SECOND / 2)),
+            ("1 day 02:03:04.5", interval(0, 1, 2 * HOUR + 3 * MINUTE + 4 * SECOND + SECOND / 2)),
+            ("-26:30", interval(0, 0, -26 * HOUR - 30 * MINUTE)),
+            ("1h 5min 7us", interval(0, 0, HOUR + 5 * MINUTE + 7)),
+            ("90", interval(0, 0, 90 * SECOND)),
+            ("1 day 2 hours ago", interval(0, -1, -2 * HOUR)),
+            ("00:00:00.1234567", interval(0, 0, 123_456)),
+            ("day", None), ("", None), ("1 day 5x", None), ("1:2:3:4", None), ("10:60", None), ("10:00:60", None), (":10", None), ("1.2.3 days", None), ("1.-5 days", None), ("- days", None), ("ago 1 day", None),
+            ("10:00:00.x", None), ("99999999999999999999 days", None), ("9223372036854775807 years", None),
+        ] {
+            assert_eq!(Interval::new(text, None), expected, "{text}");
+        }
         assert_eq!(Interval::new("90", Some(&DateTimeField::Day)), interval(0, 90, 0));
         assert_eq!(Interval::new("-2", Some(&DateTimeField::Years)), interval(-24, 0, 0));
-        assert_eq!(Interval::new("1 year 2 weeks -3 hours", None), interval(12, 14, -3 * HOUR));
         assert_eq!(Interval::new("5", Some(&DateTimeField::Milliseconds)), interval(0, 0, 5000));
-        for (text, unit) in [("1", Some(DateTimeField::Century)), ("1 decade", None), ("day", None), ("", None), ("1.5", Some(DateTimeField::Day))] {
-            assert_eq!(Interval::new(text, unit.as_ref()), None, "{text}");
-        }
+        assert_eq!(Interval::new("1.5", Some(&DateTimeField::Day)), interval(0, 1, 12 * HOUR));
+        assert_eq!(Interval::new("x", Some(&DateTimeField::Day)), None);
+        let month = interval(1, 0, 0).unwrap();
+        assert_eq!((month.times_real(0.5), month.times_real(1.05), month.times_real(-2.4)), (interval(0, 15, 0), interval(1, 1, 12 * HOUR), interval(-2, -12, 0)));
+        assert_eq!((month.length(), interval(0, 2, -1).unwrap().length()), (None, Some(2 * DAY - 1)));
     }
 }

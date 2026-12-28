@@ -92,7 +92,7 @@ impl Aggregate {
             Aggregate::Concat(_) => Type::Text,
             Aggregate::Best(of) => of.value.ty,
             Aggregate::Sum(Expr { ty: Type::Decimal { scale, .. }, .. }) => Type::Decimal { digits: 38, scale: *scale },
-            Aggregate::Sum(Expr { ty: Type::Float64, .. }) => Type::Float64,
+            Aggregate::Sum(Expr { ty: ty @ (Type::Float64 | Type::Interval), .. }) => *ty,
             Aggregate::CountRows | Aggregate::Count(_) | Aggregate::Sum(_) => Type::Int64,
             Aggregate::Average(_) | Aggregate::Spread { .. } => Type::Float64,
             Aggregate::Min(value) | Aggregate::Max(value) | Aggregate::Middle { of: value, .. } => value.ty,

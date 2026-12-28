@@ -1,6 +1,6 @@
 //! Turns expressions in SQL into typed ones.
 
-use super::{Columns, Output, best_rows::{self, Which}, dates, grouping::Keys, json, level::Level, lists, outside::is_name, sort_key, subqueries::{self, Around}, tables::TableScope, types, unnest, unsupported, windows};
+use super::{Columns, Output, best_rows::{self, Which}, days, grouping::Keys, intervals, json, level::Level, lists, outside::is_name, sort_key, subqueries::{self, Around}, tables::TableScope, types, unnest, unsupported, windows};
 use crate::{
     Aggregate, Arithmetic, CalculatedLike, CalculatedRegex, Case, Comparison, ConstantText, Error, Expr, ExprKind, FloatFunction, Regex, Result, RowFunction, SortKey, Spread, TextFunction, TextOfRows, Trim, Type, json_values::Form, parse_text,
     text::cannot_convert,
@@ -200,9 +200,9 @@ fn any_expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
             Ok(exact) if ty == Type::Timestamp && types::constant(&exact).is_some_and(|number| number % 1000 != 0) => Ok(exact),
             _ => literal_of(&string.value.value, ty),
         },
+        _ if intervals::can_be_interval(expr) => intervals::calculated(expr, scope)?.value(expr),
         ast::Expr::UnaryOp { op, expr: inner } => match op {
             UnaryOperator::Plus => expression(inner, scope),
-            UnaryOperator::Minus => types::negative(expression(inner, scope)?),
             UnaryOperator::Not => Ok(not(predicate(inner, scope)?)),
             _ => unsupported(expr),
         },
@@ -223,7 +223,7 @@ fn any_expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
             let matches = like(expr, value, pattern, escape_char.as_deref(), true, scope)?;
             Ok(if *negated { not(matches) } else { matches })
         }
-        ast::Expr::Extract { field, expr: value, .. } => types::part(&field.to_string(), expression(value, scope)?),
+        ast::Expr::Extract { field, expr: value, .. } => days::extract(expr, &field.to_string(), value, scope),
         ast::Expr::Case { operand, conditions, else_result, .. } => {
             let mut values: Vec<Option<&ast::Expr>> = conditions.iter().map(|case| Some(&case.result)).collect();
             values.push(else_result.as_deref());
@@ -294,22 +294,14 @@ fn any_expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
 }
 
 fn binary(expr: &ast::Expr, left: &ast::Expr, op: &BinaryOperator, right: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
-    let mut arithmetic = |op| match (left, right) {
-        (date, ast::Expr::Interval(interval)) if matches!(op, Arithmetic::Add | Arithmetic::Subtract) => moved(expr, expression(date, scope)?, interval, op),
-        (ast::Expr::Interval(interval), date) if op == Arithmetic::Add => moved(expr, expression(date, scope)?, interval, op),
-        _ => types::arithmetic(op, expression(left, scope)?, expression(right, scope)?),
-    };
+    let mut arithmetic = |op| types::arithmetic(op, expression(left, scope)?, expression(right, scope)?);
     let op = match op {
         BinaryOperator::Arrow => return json::access(expr, left, right, Form::Json, scope),
         BinaryOperator::LongArrow => return json::access(expr, left, right, Form::Text, scope),
-        BinaryOperator::Plus => return arithmetic(Arithmetic::Add),
-        BinaryOperator::Minus => return arithmetic(Arithmetic::Subtract),
-        BinaryOperator::Multiply => return arithmetic(Arithmetic::Multiply),
         BinaryOperator::DuckIntegerDivide => return arithmetic(Arithmetic::Divide),
         BinaryOperator::Modulo => return arithmetic(Arithmetic::Remainder),
         // The parser has another name for `^`.
         BinaryOperator::BitwiseXor => return types::power(expression(left, scope)?, expression(right, scope)?),
-        BinaryOperator::Divide => return types::quotient(expression(left, scope)?, expression(right, scope)?),
         BinaryOperator::And => return Ok(types::and(predicate(left, scope)?, predicate(right, scope)?)),
         BinaryOperator::Or => return Ok(types::or(predicate(left, scope)?, predicate(right, scope)?)),
         BinaryOperator::StringConcat => {
@@ -399,9 +391,6 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
     let is_only_name = matches!(function.args, FunctionArguments::None);
     let arguments: Vec<ast::Expr> = if is_only_name { vec![] } else { unnamed_arguments(expr, function)?.into_iter().cloned().collect() };
     match (&name[..], &arguments[..]) {
-        ("now" | "current_timestamp" | "localtimestamp", []) => Ok(now(scope)),
-        ("current_date" | "today", []) => types::cast(now(scope), Type::Date),
-        ("date", [value]) => types::cast(expression(value, scope)?, Type::Date),
         ("btrim" | "ltrim" | "rtrim", [text, characters @ ..]) if characters.len() <= 1 => trim(expr, text, characters.first(), [name != "rtrim", name != "ltrim"], scope),
         ("initcap", [text]) => of_text(expr, TextFunction::Capitalize, text, scope),
         ("reverse", [text]) => of_text(expr, TextFunction::Reverse, text, scope),
@@ -478,10 +467,6 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
         ("upper" | "ucase", [text]) => of_text(expr, TextFunction::Case(Case::Upper), text, scope),
         ("lower" | "lcase", [text]) => of_text(expr, TextFunction::Case(Case::Lower), text, scope),
         ("strlen", [text]) => of_text(expr, TextFunction::Length, text, scope),
-        ("date_part" | "datepart", [part, value]) if let Some(part) = constant_text(part) => types::part(&part, expression(value, scope)?),
-        ("date_trunc" | "datetrunc", [part, value]) if let Some(part) = constant_text(part) => {
-            types::start_of(&part, expression(value, scope)?)
-        }
         ("coalesce" | "ifnull", [_, ..]) => {
             // Null makes no difference.
             let values: Vec<Option<&ast::Expr>> = arguments.iter().filter(|value| !is_null(value)).map(Some).collect();
@@ -519,15 +504,11 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
         ("json_valid", [value]) => json::is_valid(expr, value, scope),
         ("json_extract" | "json_extract_path", [value, path]) => json::access(expr, value, path, Form::Json, scope),
         ("json_extract_string" | "json_extract_path_text", [value, path]) => json::access(expr, value, path, Form::Text, scope),
-        (part, [value]) if types::is_part(part) => types::part(part, expression(value, scope)?),
         ("abs", [value]) => types::absolute(expression(value, scope)?),
         ("round", [value]) => types::rounded(expression(value, scope)?, 0),
         ("round", [value, digits]) if let Some(digits) = integer(digits).and_then(|digits| i32::try_from(digits).ok()) => types::rounded(expression(value, scope)?, digits),
         ("ceiling", [value]) => types::whole(expression(value, scope)?, true),
-        ("epoch_ms", [count]) => from_units(expr, count, 1000, Type::Timestamp, scope),
-        ("make_timestamp", [count]) => from_units(expr, count, 1, Type::Timestamp, scope),
-        ("make_timestamp_ns", [count]) => from_units(expr, count, 1, Type::TimestampNs, scope),
-        _ => unsupported(expr),
+        _ => days::function(expr, &name, &arguments, scope),
     }
 }
 
@@ -568,7 +549,7 @@ pub fn alternatives(values: &[Option<&ast::Expr>], scope: &mut dyn Scope) -> Res
     for value in values {
         results.push(value.filter(|value| !is_null(value)).map(|value| expression(value, scope)).transpose()?);
     }
-    if let Some(ty) = results.iter().flatten().map(|value| value.ty).find(|ty| types::is_day(*ty)) {
+    if let Some(ty) = results.iter().flatten().map(|value| value.ty).find(|ty| types::is_time(*ty)) {
         for (value, result) in values.iter().zip(&mut results) {
             if let Some(value) = value && let Some(text) = string(value) {
                 *result = Some(day_next_to(text, ty)?);
@@ -622,17 +603,6 @@ fn trim(expr: &ast::Expr, value: &ast::Expr, characters: Option<&ast::Expr>, [st
     }
 }
 
-/// When the statement started.
-fn now(scope: &dyn Scope) -> Expr {
-    Expr::constant(scope.around().context.now, Type::Timestamp)
-}
-
-/// A timestamp from a whole number of units, each of which is this many of the type's.
-fn from_units(expr: &ast::Expr, count: &ast::Expr, unit: i64, ty: Type, scope: &mut dyn Scope) -> Result<Expr> {
-    let count = expression(count, scope)?;
-    if matches!(count.ty, Type::Int32 | Type::Int64) { Ok(types::from_units(count, unit, ty)) } else { unsupported(expr) }
-}
-
 /// A condition that's false instead of null.
 fn certain(condition: Expr) -> Expr {
     let [no, yes] = [0, 1].map(|value| Expr::constant(value, Type::Boolean));
@@ -667,7 +637,7 @@ enum Side<'a> {
     Value(Expr),
     /// An integer with more than 64 bits.
     Huge(i128),
-    /// A string, which becomes a date or a timestamp if it's compared with one.
+    /// A string, which becomes a date, a timestamp or an interval if it's compared with one.
     String(&'a ast::Expr, &'a ast::Value),
 }
 
@@ -678,7 +648,7 @@ fn side<'a>(expr: &'a ast::Expr, scope: &mut dyn Scope) -> Result<Side<'a>> {
     if let Some(number) = integer(expr).filter(|number| i64::try_from(number.abs()).is_err()) {
         return Ok(Side::Huge(number));
     }
-    expression(expr, scope).map(Side::Value)
+    Ok(Side::Value(intervals::timed(expr, scope)?.for_comparison()))
 }
 
 fn comparison(left: &ast::Expr, op: Comparison, right: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
@@ -725,11 +695,11 @@ fn compared(left: &ast::Expr, op: Comparison, right: &ast::Expr, sides: (Side, S
         (Side::Value(null), _) | (_, Side::Value(null)) if types::is_null(&null) => Ok(Expr::null(Type::Boolean)),
         (Side::Value(value), Side::Huge(number)) => types::against(op, json::as_number(value), number, 0),
         (Side::Huge(number), Side::Value(value)) => types::against(op.swapped(), json::as_number(value), number, 0),
-        (Side::Value(value), Side::String(_, text)) if types::is_day(value.ty) => types::compare(op, value.clone(), day_next_to(text, value.ty)?),
+        (Side::Value(value), Side::String(_, text)) if types::is_time(value.ty) => types::compare(op, value.clone(), day_next_to(text, value.ty)?),
         (Side::Value(value), Side::String(expr, text)) if value.ty.is_string() => types::compare(op, value, literal(expr, text)?),
         (Side::String(expr, text), Side::String(other_expr, other)) => types::compare(op, literal(expr, text)?, literal(other_expr, other)?),
         (Side::String(expr, text), Side::Value(value)) if value.ty.is_string() => types::compare(op, literal(expr, text)?, value),
-        (Side::String(_, text), Side::Value(value)) if types::is_day(value.ty) => types::compare(op, day_next_to(text, value.ty)?, value),
+        (Side::String(_, text), Side::Value(value)) if types::is_time(value.ty) => types::compare(op, day_next_to(text, value.ty)?, value),
         (Side::Value(value), Side::String(_, text)) if value.ty.is_float() => types::compare(op, value.clone(), literal_of(text, value.ty)?),
         (Side::String(_, text), Side::Value(value)) if value.ty.is_float() => types::compare(op, literal_of(text, value.ty)?, value),
         _ => unsupported(format!("comparing `{left}` with `{right}`")),
@@ -781,7 +751,7 @@ pub fn one_of_constants(value: Expr, list: &[&ast::Expr], scope: &mut dyn Scope)
         let not_supported = || unsupported(format!("`{expr}` in a list for {}", value.ty));
         let constant = match side(expr, scope)? {
             Side::Huge(number) if types::is_number(value.ty) => return Ok(Some((number, 0))),
-            Side::String(_, text) if types::is_day(value.ty) => day_next_to(text, value.ty)?,
+            Side::String(_, text) if types::is_time(value.ty) => day_next_to(text, value.ty)?,
             Side::Value(constant) => constant,
             _ => return not_supported(),
         };
@@ -883,28 +853,9 @@ fn day_type(ty: &DataType) -> Option<Type> {
     }
 }
 
-/// A date or a timestamp next to something with that type. If it's too far away for nanoseconds, it can still be compared with them.
+/// A date or a timestamp next to something with that type, or an interval. If it's too far away for nanoseconds, it can still be compared with them.
 fn day_next_to(text: &ast::Value, ty: Type) -> Result<Expr> {
     literal_of(text, ty).or_else(|error| if ty == Type::TimestampNs { literal_of(text, Type::Timestamp) } else { Err(error) })
-}
-
-/// A date or a timestamp plus or minus an interval.
-fn moved(expr: &ast::Expr, value: Expr, interval: &ast::Interval, op: Arithmetic) -> Result<Expr> {
-    let interval = self::interval(interval)?;
-    let interval = if op == Arithmetic::Subtract { interval.negated() } else { interval };
-    let moved = if types::is_day(value.ty) { types::moved(value, interval) } else { None };
-    moved.map_or_else(|| unsupported(expr), Ok)
-}
-
-pub fn interval(interval: &ast::Interval) -> Result<dates::Interval> {
-    let text = match &*interval.value {
-        ast::Expr::Nested(inner) => inner.to_string(),
-        ast::Expr::Value(ast::ValueWithSpan { value: ast::Value::SingleQuotedString(text), .. }) => text.clone(),
-        other => other.to_string(),
-    };
-    let is_plain = interval.leading_precision.is_none() && interval.last_field.is_none() && interval.fractional_seconds_precision.is_none();
-    let known = dates::Interval::new(&text, interval.leading_field.as_ref()).filter(|_| is_plain);
-    known.map_or_else(|| unsupported(format!("`{interval}`")), Ok)
 }
 
 fn sql_type(ty: &DataType) -> Result<Type> {
@@ -917,6 +868,7 @@ fn sql_type(ty: &DataType) -> Result<Type> {
         DataType::Varchar(_) | DataType::CharacterVarying(_) | DataType::CharVarying(_) | DataType::Char(_) | DataType::Character(_) => Ok(Type::Text),
         DataType::Text | DataType::String(_) => Ok(Type::Text),
         DataType::JSON => Ok(Type::Json),
+        DataType::Interval { fields: None, precision: None } => Ok(Type::Interval),
         DataType::Float(ExactNumberInfo::None) | DataType::Real | DataType::Float4 => Ok(Type::Float32),
         DataType::Double(ExactNumberInfo::None) | DataType::DoublePrecision | DataType::Float8 => Ok(Type::Float64),
         _ if let Some(day) = day_type(ty) => Ok(day),
@@ -962,6 +914,8 @@ pub struct Aggregates {
 /// How to get from the columns of the parts to the value.
 enum ResultOf {
     Itself,
+    /// It's the number of microseconds in an interval, as a float.
+    Interval,
     Median,
     /// It's a [key](lists::sort_key_with_list) for a list with values of this type.
     SortKey(Type),
@@ -980,6 +934,7 @@ impl Aggregates {
         let first = columns.next().expect("there is at least one");
         match self.result {
             ResultOf::Itself => first,
+            ResultOf::Interval => types::converted_float(first, Type::Interval),
             ResultOf::Median => types::median(first, columns.next()),
             ResultOf::SortKey(of) => lists::of_sort_key(first, of),
             ResultOf::Items(of) => lists::of_items(first, of),
@@ -1051,10 +1006,16 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Sc
         let aggregates = uppers.iter().map(|upper| Aggregate::Middle { of: value.clone(), upper: *upper });
         return Ok(Aggregates::new(aggregates.map(|aggregate| if is_distinct { Aggregate::Distinct(Box::new(aggregate)) } else { aggregate }).collect()));
     }
+    // The average is a float at first.
+    let mut is_interval = false;
     let aggregate = match &name[..] {
         "count" => Aggregate::Count(value?),
-        "sum" => of_numbers(&Aggregate::Sum, value?, &[Type::Boolean])?,
-        "avg" => of_numbers(&Aggregate::Average, value?, &[])?,
+        "sum" => of_numbers(&Aggregate::Sum, value?, &[Type::Boolean, Type::Interval])?,
+        "avg" => {
+            let value = value?;
+            is_interval = value.ty == Type::Interval;
+            of_numbers(&Aggregate::Average, value, &[Type::Interval])?
+        }
         name if let Some(kind) = spread(name) => of_numbers(&|of| Aggregate::Spread { of, kind }, value?, &[])?,
         // Which values come more than once doesn't matter for these.
         "min" | "max" => {
@@ -1067,7 +1028,8 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Sc
         }
         _ => return unsupported(expr),
     };
-    Ok(Aggregates::new(vec![if is_distinct { Aggregate::Distinct(Box::new(aggregate)) } else { aggregate }]))
+    let aggregates = Aggregates::new(vec![if is_distinct { Aggregate::Distinct(Box::new(aggregate)) } else { aggregate }]);
+    Ok(if is_interval { Aggregates { result: ResultOf::Interval, ..aggregates } } else { aggregates })
 }
 
 /// The value of an aggregate if the row passes its filter. No aggregate counts nulls, so these can take the place of what's left out.

@@ -2,9 +2,12 @@
 
 pub(crate) mod dates;
 mod best_rows;
+mod days;
 mod depth;
 mod expression;
+mod formats;
 mod grouping;
+mod intervals;
 mod json;
 mod level;
 mod lists;
@@ -969,6 +972,9 @@ mod tests {
             ("a * 2 = 10", (Eq, 5)),
             ("a * -2 < 10", (Gt, -5)),
             ("a * 2 + 1 <= 11", (Le, 5)),
+            ("a // 10 >= 2", (Ge, 20)),
+            ("a // 10 > -2", (Ge, -19)),
+            ("a // 10 <= 0", (Lt, 10)),
             // It's the same for all values, or the constant isn't moved.
             ("a * 2 = 11", (Lt, i32::MIN as i64)),
             ("a * 2 <> 11", (Ge, i32::MIN as i64)),
@@ -991,12 +997,30 @@ mod tests {
             ("d >= '1994-01-01'", (Ge, 8766)),
             ("'1994-01-01' < d", (Gt, 8766)),
             ("d < date '1994-01-01' + interval '1' year", (Lt, 9131)),
+            ("d + interval '1' day > '1994-01-02'", (Gt, 8766)),
+            ("d - interval '1' month >= '1993-12-01'", (Ge, 8766)),
+            ("date '1994-01-11' - d < 10", (Gt, 8766)),
+            ("date_diff('day', d, '1994-01-11') < 10", (Ge, 8767)),
+            ("date_diff('month', '1994-01-20', d) >= 0", (Ge, 8766)),
+            ("date_trunc('week', d) >= '1994-01-03'", (Ge, 8768)),
+            ("date_trunc('decade', d) < '1990-01-01'", (Lt, 7305)),
+            ("last_day(d) < '1994-01-31'", (Lt, 8766)),
+            ("extract(epoch from t) < 86400", (Lt, DAY)),
+            ("extract(epoch from d) >= 757382400", (Ge, 8766)),
+            ("a / 10 > 5", (Ge, 51)),
+            ("price / 2 <= 2.5", (Lt, 501)),
+            ("a::bigint < 7", (Lt, 7)),
+            ("t - timestamp '1970-01-02' <= interval '1 hour'", (Le, DAY + DAY / 24)),
+            ("t - interval '1 hour' < '1970-01-02'", (Lt, DAY + DAY / 24)),
+            ("timestamp '1970-01-02' - t < interval '1 day'", (Gt, 0)),
+            ("time_bucket(interval '15 minutes', t) >= '1970-01-01 00:10'", (Ge, DAY / 96)),
+            ("time_bucket(interval '1 day', t, interval '1 hour') > '1970-01-01'", (Ge, DAY / 24)),
             ("t >= '1970-01-02'", (Ge, DAY)),
             ("date '1970-01-02' > t", (Lt, DAY)),
             // Neither the units nor what's cut off makes a difference.
-            ("d < timestamp '1970-01-03 10:00'", (Lt, 3)),
-            ("d > timestamp '1970-01-03 10:00'", (Ge, 3)),
-            ("d <= timestamp '1970-01-03'", (Lt, 3)),
+            ("d < timestamp '1970-01-03 10:00'", (Le, 2)),
+            ("d > timestamp '1970-01-03 10:00'", (Gt, 2)),
+            ("d <= timestamp '1970-01-03'", (Le, 2)),
             ("d = timestamp '1970-01-03'", (Eq, 2)),
             ("t::date <= '1970-01-03'", (Lt, 3 * DAY)),
             ("epoch_ms(v * 1000) >= '1970-01-03'", (Ge, 2 * 86_400)),
@@ -1364,22 +1388,25 @@ mod tests {
             "select sum(a) from ints where a and a > 1",
             "select sum(a) from ints where a < '5'",
             "select sum(a) from ints where d < 5",
-            "select sum(a) from ints where d < date '1994-01-01' + interval '1' decade",
+            "select sum(a) from ints where d < date '1994-01-01' + interval '1-2' year to month",
             "select sum(a) from ints where a + interval '1' month > 5",
-            "select max(d + interval '99999999999' month) from ints",
-            "select max(t - t) from ints",
+            "select max(d + interval '9999999999999999999' month) from ints",
+            "select interval '1' month from ints",
+            "select age(d, d) from ints",
+            "select d + a * interval '1 month' * 0.5 from ints",
+            "select max(t + t) from ints",
             "select max(t + 1) from ints",
             "select sum(t) from ints",
             "select max(cast(a as timestamp)) from ints",
             "select max(cast(t as bigint)) from ints",
             "select max(cast(t as timestamp with time zone)) from ints",
             "select sum(a) from ints where t < 5",
-            "select max(extract(century from d)) from ints",
+            "select max(extract(timezone from d)) from ints",
             "select max(extract(year from a)) from ints",
             "select max(date_part(a, d)) from ints",
-            "select max(date_trunc('decade', d)) from ints",
+            "select max(date_trunc('dow', d)) from ints",
             "select max(epoch_ms(price)) from ints",
-            "select max(epoch_ms(t)) from ints",
+            "select max(epoch_ms(price)) from ints",
             "select sum(a) from ints where (a > 1) = 1",
             "select sum(a) from ints where a is true",
             "select sum(price // 2) from ints",

@@ -6,7 +6,7 @@
 use super::{Table, numbers, steps::Steps};
 use crate::{
     Bounds, Column, EachValue, Estimate, Expr, ExprKind, Facts, Input, Made, MadeOf, Nulls, Pipeline, PipelineColumn, RowFunction, Step, TextPart, Type, Value,
-    lists::{ListRow, values_of}, print::longest,
+    has_only_digits, lists::{ListRow, values_of}, print::longest,
 };
 use std::sync::Arc;
 
@@ -53,6 +53,13 @@ impl Table<'_> {
             if let ExprKind::Text(text) = &part.kind {
                 bytes += text.bytes().len();
                 made.push(TextPart::Constant(text.clone()));
+                continue;
+            }
+            if let ExprKind::Padded { value, digits } = &part.kind {
+                let value = self.numbers_of(steps, value, known)[0];
+                // Otherwise, there are at most 16 of them and a sign.
+                bytes += if has_only_digits(steps.bounds(value), *digits) { *digits as usize } else { 17 };
+                made.push(TextPart::Padded { value, digits: *digits });
                 continue;
             }
             let number = optional_number(&part, known);

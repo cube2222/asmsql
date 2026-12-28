@@ -1,7 +1,7 @@
 //! What values look like as text, in results and after casting them to text. As in DuckDB, but decimals always have a digit before
 //! the point. Generated code does the same, in `generate/concat.rs`.
 
-use crate::{Type, calendar::civil};
+use crate::{Type, calendar::{DAY, civil}};
 use std::fmt::{self, Write};
 
 /// Writes a value, given the number that stands for it. Not for text.
@@ -12,6 +12,7 @@ pub fn write_value(f: &mut dyn Write, number: i64, ty: Type) -> fmt::Result {
         Type::Date => write_date(f, number),
         Type::Timestamp => write_timestamp(f, number, 6),
         Type::TimestampNs => write_timestamp(f, number, 9),
+        Type::Interval => write_interval(f, number),
         Type::Decimal { scale, .. } => {
             let (sign, one, width) = (if number < 0 { "-" } else { "" }, 10u128.pow(scale as u32), scale as usize);
             let number = number.unsigned_abs() as u128;
@@ -58,6 +59,8 @@ pub fn longest(ty: Type) -> usize {
         Type::Date => 19,
         Type::Timestamp => 34,
         Type::TimestampNs => 37,
+        // Up to 16 digits for the days, of which real ones have 9, a sign before the days and the time, and `days` in between.
+        Type::Interval => 39,
         // Up to 17 digits, or an exponent.
         Type::Float32 | Type::Float64 => 25,
         Type::Text | Type::Json | Type::List(_) => panic!("text can have any length"),
@@ -104,6 +107,26 @@ fn write_timestamp(f: &mut dyn Write, number: i64, digits: usize) -> fmt::Result
     let time = seconds.rem_euclid(86_400);
     write!(f, " {:02}:{:02}:{:02}", time / 3600, time / 60 % 60, time % 60)?;
     if rest > 0 { write!(f, ".{}", format!("{rest:0digits$}").trim_end_matches('0')) } else { Ok(()) }
+}
+
+/// A number of microseconds, as `1 day 02:03:04.5`. What's 0 is left out, unless all of it is. In a negative one, both parts have a sign.
+fn write_interval(f: &mut dyn Write, number: i64) -> fmt::Result {
+    let (sign, size) = (if number < 0 { "-" } else { "" }, number.unsigned_abs());
+    let (days, time) = (size / DAY as u64, size % DAY as u64);
+    if days > 0 {
+        write!(f, "{sign}{days} day{}{}", if days == 1 { "" } else { "s" }, if time > 0 { " " } else { "" })?;
+        if time == 0 {
+            return Ok(());
+        }
+    }
+    let (seconds, rest) = (time / 1_000_000, time % 1_000_000);
+    write!(f, "{sign}{:02}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60)?;
+    if rest > 0 { write!(f, ".{}", format!("{rest:06}").trim_end_matches('0')) } else { Ok(()) }
+}
+
+/// A whole number with zeros in front until it has this many digits. A negative one doesn't get any, as in DuckDB's `strftime`.
+pub fn padded(number: i64, digits: u8) -> String {
+    if number < 0 { number.to_string() } else { format!("{number:0width$}", width = digits as usize) }
 }
 
 fn write_date(f: &mut dyn Write, days: i64) -> fmt::Result {

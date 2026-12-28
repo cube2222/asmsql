@@ -105,6 +105,7 @@ pub fn queries_for(names: &[String], types: &[Type], random: &mut Random) -> Vec
             Type::Date | Type::Timestamp | Type::TimestampNs => queries.extend([
                 format!("SELECT year({name}), month({name}), count(*) FROM t GROUP BY 1, 2"),
                 format!("SELECT date_trunc('month', {name}) FROM t"),
+                format!("SELECT strftime({name}, '%Y-%m-%d %H:%M:%S.%f, %B'), dayname({name}), CAST({name} - TIMESTAMP '2000-01-01' AS VARCHAR) FROM t"),
             ]),
             Type::Text => queries.extend([
                 format!("SELECT upper({name}), length({name}), substring({name}, 2, 5), reverse({name}) FROM t"),

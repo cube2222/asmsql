@@ -1,0 +1,387 @@
+//! Functions of dates and timestamps, and intervals, compared with DuckDB.
+
+use crate::{common::*, expressions::check_rows_and_batches, memory::table, random_files::InMemory};
+use runtime::{BoxFuture, End, Engine, Error, MemoryColumn, MemoryTable, Storage, Type};
+use std::{
+    io,
+    ops::Range,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+    },
+};
+
+const DAY: i64 = compiler::DAY;
+const HOUR: i64 = DAY / 24;
+/// What a date is made of matters most around these.
+const YEARS: [i64; 16] = [1, 4, 99, 100, 101, 400, 1000, 1582, 1899, 1900, 1969, 1970, 2000, 2023, 2024, 9998];
+
+/// Any day from the year 1 to 9999, but mostly the first and last ones of months, and those around now.
+fn date(random: &mut Random) -> i64 {
+    let year = if random.below(2) == 0 { *random.pick(&YEARS) } else { 1990 + random.below(50) as i64 };
+    let first = compiler::days(year, 1 + random.below(12) as i64, 1);
+    match random.below(5) {
+        0 => random.below(3_652_058) as i64 - 719_162,
+        1 => first + random.below(31) as i64,
+        _ => (first + random.below(4) as i64 - 2).max(-719_162),
+    }
+}
+
+/// Half of them have a time that others have as well, or one next to it.
+fn time(random: &mut Random) -> i64 {
+    match random.below(4) {
+        0 => 0,
+        1 => random.below(24) as i64 * HOUR + random.below(3) as i64 - 1,
+        2 => random.below(86_400) as i64 * 1_000_000,
+        _ => random.below(DAY as usize) as i64,
+    }
+}
+
+/// Two dates and two timestamps, which are often close to each other, and small numbers.
+fn columns(rows: usize, seed: u64) -> Vec<TestColumn> {
+    let mut random = Random(seed);
+    let last = 2_932_896;
+    let near = |date: i64, random: &mut Random| (date + *random.pick(&[0, 0, 1, -1, 28, 29, 30, 31, -31, 59, 60, 365, 366, -366, 1461, 40_000])).clamp(-719_162, last);
+    let (mut a, mut b, mut t, mut u, mut n) = (vec![], vec![], vec![], vec![], vec![]);
+    for _ in 0..rows {
+        let (first, moment) = (date(&mut random), date(&mut random));
+        let other = if random.below(3) == 0 { date(&mut random) } else { near(first, &mut random) };
+        let (start, end) = (time(&mut random), if random.below(3) == 0 { None } else { Some(time(&mut random)) });
+        // The same time on another day is where a month is over.
+        let end = near(moment, &mut random) * DAY + end.unwrap_or(start);
+        let of = |value: i64, random: &mut Random| (random.below(20) > 0).then_some(value);
+        a.push(of(first, &mut random));
+        b.push(of(other, &mut random));
+        t.push(of((moment * DAY + start).max(-719_162 * DAY), &mut random));
+        u.push(of(end.max(-719_162 * DAY), &mut random));
+        n.push(of(random.below(49) as i64 - 24, &mut random));
+    }
+    let column = |name: &str, ty: Type, values: Vec<Option<i64>>| TestColumn::new(name, ty, values, true);
+    vec![column("a", Type::Date, a), column("b", Type::Date, b), column("t", Type::Timestamp, t), column("u", Type::Timestamp, u), column("n", Type::Int32, n)]
+}
+
+/// Compares expressions over all rows, in several ways: as a column, as a group, and as a filter.
+fn compare(expressions: &[(String, String)], seed: u64) {
+    for rows in [3000, 7] {
+        let columns = columns(rows, seed);
+        let directory = Directory::new(&format!("dates-{seed}-{rows}-{}", expressions.len()));
+        let setup = create_table(&columns, &directory.0);
+        let queries: Vec<(String, String)> = expressions.iter().flat_map(|(ours, theirs)| {
+            [
+                format!("SELECT a, b, t, u, n, {} FROM t", "{}"),
+                "SELECT {} AS k, count(*), min(t), max({}) FROM t GROUP BY k".into(),
+                "SELECT count(*), min(a), max(u) FROM t WHERE ({}) IS NOT NULL AND ({}) >= (SELECT min({}) FROM t WHERE n = 3)".into(),
+            ].map(|query: String| (query.replace("{}", ours), query.replace("{}", theirs)))
+        }).collect();
+        let (ours, theirs): (Vec<String>, Vec<String>) = queries.into_iter().unzip();
+        let mut engine = engine();
+        engine.add("t", table(&columns));
+        for (query, expected) in ours.iter().zip(expected(&setup, &theirs)) {
+            check_any_order(query, &engine.query(query).unwrap_or_else(|error| panic!("{query}: {error}")), &expected);
+        }
+    }
+}
+
+fn same(expressions: impl IntoIterator<Item = String>) -> Vec<(String, String)> {
+    expressions.into_iter().map(|expr| (expr.clone(), expr)).collect()
+}
+
+/// `date_diff` counts how often a part starts, and `date_sub` counts whole ones.
+#[test]
+fn differences() {
+    let mut all = vec![];
+    for (start, end) in [("a", "b"), ("t", "u"), ("a", "u"), ("t", "DATE '2024-02-29'"), ("TIMESTAMP '2000-01-31 12:00:00'", "t")] {
+        for part in ["year", "quarter", "month", "day", "decade", "isoyear", "hour", "minute", "second", "millisecond", "microsecond"] {
+            all.push(format!("date_diff('{part}', {start}, {end})"));
+        }
+        for part in ["millennium", "century", "decade", "year", "quarter", "month", "week", "day", "hour", "minute", "second", "millisecond", "microsecond"] {
+            all.push(format!("date_sub('{part}', {start}, {end})"));
+        }
+    }
+    let mut all = same(all);
+    // DuckDB counts whole weeks there, unlike for everything else. And its centuries start one year too early, unlike in `extract`.
+    all.push(("date_diff('week', t, b)".into(), "(date_trunc('week', b)::DATE - date_trunc('week', t)::DATE) // 7".into()));
+    all.push(("date_diff('century', a, u)".into(), "extract(century FROM u) - extract(century FROM a)".into()));
+    all.push(("date_diff('millennium', a, b)".into(), "extract(millennium FROM b) - extract(millennium FROM a)".into()));
+    compare(&all, 1);
+}
+
+#[test]
+fn parts_and_starts() {
+    let mut all = vec![];
+    for part in ["millennium", "century", "decade", "year", "isoyear", "quarter", "month", "week", "day", "dow", "isodow", "doy", "hour", "minute", "second", "millisecond", "microsecond", "epoch"] {
+        all.extend(["a", "t"].map(|column| format!("extract({part} FROM {column})")));
+    }
+    for part in ["decade", "year", "quarter", "month", "week", "day", "hour", "minute", "second", "millisecond", "microsecond"] {
+        all.extend(["a", "t"].map(|column| format!("date_trunc('{part}', {column})")));
+    }
+    all.extend(["last_day(a)", "last_day(t)", "dayname(a)", "monthname(t)", "epoch(t)", "epoch_us(a)", "epoch_ns(greatest(least(t, TIMESTAMP '2200-01-01'), TIMESTAMP '1700-01-01'))", "isoyear(a)", "century(t)", "millisecond(t)"].map(String::from));
+    let mut all = same(all);
+    // DuckDB takes the closest one.
+    all.push(("epoch_ms(t)".into(), "(epoch_us(t) - (epoch_us(t) % 1000 + 1000) % 1000) // 1000".into()));
+    // As in PostgreSQL, they start with 2001, which is also what `extract` says.
+    for part in ["century", "millennium"] {
+        let years = if part == "century" { 100 } else { 1000 };
+        all.push((format!("date_trunc('{part}', t)"), format!("make_timestamp((extract({part} FROM t) - 1) * {years} + 1, 1, 1, 0, 0, 0)")));
+    }
+    compare(&all, 2);
+}
+
+#[test]
+fn moving_dates() {
+    let mut all = vec![];
+    for interval in [
+        "INTERVAL '1 month'", "INTERVAL '-13 months'", "INTERVAL (n) MONTH", "n * INTERVAL '1 month'", "INTERVAL '1 month' * n - INTERVAL '1 day'", "to_months(n)", "to_years(n)", "to_days(n)", "to_hours(n)", "INTERVAL '1 month 2 days 03:04:05' * n",
+        "n * INTERVAL '1.5 hours'", "INTERVAL '1 year' / 5 + n * INTERVAL '1 day'", "INTERVAL '1 day' * 0.5", "INTERVAL (n) WEEK", "to_minutes(n) + to_seconds(n) + to_milliseconds(n) + to_microseconds(n)", "(t - u) / 10",
+    ] {
+        for start in ["a", "t"] {
+            // Not beyond the years that DuckDB can read. A date stays one if nothing in the interval needs a time.
+            let start = if start == "a" { "greatest(least(a, DATE '9900-01-01'), DATE '0100-01-01')" } else { "greatest(least(t, TIMESTAMP '9900-01-01'), TIMESTAMP '0100-01-01')" };
+            all.extend(["+", "-"].map(|op| format!("({start} {op} {interval})::TIMESTAMP")));
+        }
+    }
+    all.push("date_add(least(a, DATE '9900-01-01'), INTERVAL '2 months')::TIMESTAMP".into());
+    compare(&same(all), 3);
+}
+
+#[test]
+fn intervals() {
+    let mut all: Vec<String> = [
+        "t - u", "a - t", "u - b", "-(t - u)",
+        // DuckDB adds up days and times on their own, so these can be written in another way there.
+        "epoch_us((t - u) + INTERVAL '1 hour')", "epoch_us(INTERVAL '1 hour' - (t - u))", "epoch_us((t - u) * 2)", "epoch_us(3 * (t - u))", "epoch_us(-(t - u) + (a - t))", "(t - u)::VARCHAR", "'it took ' || (t - u) || '!'",
+        "t - u > INTERVAL '1 day'", "t - u BETWEEN INTERVAL '-1 month' AND INTERVAL '1 month'", "t - u = '1 day'", "INTERVAL '30 days' >= t - u", "t - u > n * INTERVAL '1 day'", "coalesce(t - u, INTERVAL '0 days')", "greatest(t - u, INTERVAL '1 day')",
+        "CASE WHEN n > 0 THEN t - u END", "extract(epoch FROM t - u)", "epoch(t - u)", "date_trunc('hour', t - u)", "date_trunc('day', t - u)", "t - TIMESTAMP '2000-01-01' < INTERVAL '10 years'", "age(t, u) > INTERVAL '1 month'",
+    ].map(String::from).to_vec();
+    for part in ["day", "hour", "minute", "second", "millisecond", "microsecond"] {
+        all.push(format!("extract({part} FROM t - u)"));
+    }
+    for part in ["century", "decade", "year", "month", "day", "hour", "minute", "second", "microsecond", "epoch"] {
+        all.extend(["age(a, b)", "age(t, u)", "age(a, t)"].map(|age| format!("date_part('{part}', {age})")));
+    }
+    all.push("least(b, DATE '9000-01-01') + age(DATE '2024-03-15', DATE '2020-05-20')".into());
+    all.push("extract(quarter FROM age(greatest(a, b), least(a, b)))".into());
+    compare(&same(all), 4);
+}
+
+/// Aggregates, windows, joins and orders of intervals. DuckDB has no sum of them.
+#[test]
+fn intervals_like_numbers() {
+    let columns = columns(5000, 5);
+    let directory = Directory::new("intervals-like-numbers");
+    let setup = create_table(&columns, &directory.0);
+    // DuckDB would print these without days.
+    let sum = |of: &str| format!("sum(epoch_us({of}))");
+    let same = |sql: &str| (sql.to_string(), sql.to_string());
+    let queries = [
+        ("SELECT n, epoch_us(sum(t - u)), epoch_us(avg(t - u)), min(t - u), max(t - u), count(DISTINCT t - u), epoch_us(median(t - u)) FROM t WHERE abs(date_diff('day', t, u)) < 500 GROUP BY n".to_string(),
+            format!("SELECT n, {}, round_even(avg(epoch_us(t - u)), 0)::BIGINT, min(t - u), max(t - u), count(DISTINCT t - u), floor(median(epoch_us(t - u)::DECIMAL(38, 1)))::BIGINT FROM t WHERE abs(date_diff('day', t, u)) < 500 GROUP BY n", sum("t - u"))),
+        ("SELECT epoch_us(sum(t - u) FILTER (WHERE n > 20)) FROM t".into(), format!("SELECT {} FROM t WHERE n > 20", sum("t - u"))),
+        same("SELECT t, u, t - lag(t) OVER (ORDER BY t, u, a, b, n) AS gap FROM t WHERE t IS NOT NULL"),
+        same("SELECT n, max(gap) FROM (SELECT n, t - lag(t) OVER (PARTITION BY n ORDER BY t) AS gap FROM t WHERE t IS NOT NULL) GROUP BY n HAVING max(gap) > INTERVAL '1 day'"),
+        same("SELECT DISTINCT t - u AS d FROM t WHERE t - u > INTERVAL '0 days' ORDER BY d DESC NULLS LAST LIMIT 20"),
+        same("SELECT count(*) FROM (SELECT DISTINCT t - u AS d FROM t) AS x JOIN (SELECT a - b AS e FROM t WHERE n = 3) AS y ON x.d = to_days(e::INTEGER)"),
+        same("SELECT count(*) FROM t AS x JOIN t AS y ON x.t BETWEEN y.u AND y.u + INTERVAL '3 days' WHERE x.n = 1 AND y.n = 2"),
+        same("SELECT t - u FROM t WHERE n = 1 UNION SELECT INTERVAL '1 day'"),
+    ];
+    let (ours, theirs): (Vec<String>, Vec<String>) = queries.into_iter().unzip();
+    let mut engine = engine();
+    engine.add("t", table(&columns));
+    for (query, expected) in ours.iter().zip(expected(&setup, &theirs)) {
+        check_any_order(query, &engine.query(query).unwrap_or_else(|error| panic!("{query}: {error}")), &expected);
+    }
+}
+
+#[test]
+fn formats() {
+    let formats = [
+        "%Y-%m-%d", "%Y-%m", "%d/%m/%y", "%Y-%m-%d %H:%M:%S.%f", "%-d. %B %Y, %-I:%M %p", "%a, %d %b %Y", "%A", "%G-W%V-%u", "%U %W %w %j %-j %-m %-H %-M %-S %-y", "%g %n", "%c", "%x %X", "%T", "%H%%", "%h", "%z%Z", "Q",
+    ];
+    let mut all: Vec<(String, String)> = same(formats.iter().flat_map(|format| ["a", "t"].map(|column| format!("strftime({column}, '{format}')"))));
+    all.extend(same(["strftime('%m-%Y', t)", "strftime(a, '%Y') || '-' || n", "upper(strftime(t, '%b')) || strftime(t, '%d')", "strftime(t, '%Y') = '2024'", "strftime(date_trunc('week', t), '%m/%d')"].map(String::from)));
+    all.extend([("%F", "%Y-%m-%d"), ("%D %R", "%m/%d/%y %H:%M")].map(|(ours, theirs)| (format!("strftime(t, '{ours}')"), format!("strftime(t, '{theirs}')"))));
+    compare(&all, 6);
+}
+
+#[test]
+fn buckets() {
+    let mut all = vec![];
+    for width in ["15 minutes", "7 minutes", "1 hour", "1 day", "3 days", "2 weeks", "1 month", "5 months", "1 quarter", "1 year", "10 years"] {
+        all.push(format!("time_bucket(INTERVAL '{width}', t)"));
+        all.push(format!("time_bucket('{width}', t, TIMESTAMP '2001-02-03 04:05:06')"));
+        if !width.contains("minute") && !width.contains("hour") {
+            all.push(format!("time_bucket(INTERVAL '{width}', a)"));
+            all.push(format!("time_bucket(INTERVAL '{width}', a, DATE '1999-12-31')"));
+        }
+    }
+    all.extend(["time_bucket(INTERVAL '1 day', t, INTERVAL '6 hours')", "time_bucket(INTERVAL '3 days', a, INTERVAL '1 day')", "time_bucket(INTERVAL '1 hour', t, INTERVAL '-90 seconds')"].map(String::from));
+    let mut all = same(all);
+    // PostgreSQL has these.
+    all.push(("date_bin('15 minutes', t, TIMESTAMP '2001-01-01 00:05:00')".into(), "time_bucket(INTERVAL '15 minutes', t, TIMESTAMP '2001-01-01 00:05:00')".into()));
+    all.push(("date_bin(INTERVAL '3 days', t)".into(), "time_bucket(INTERVAL '3 days', t, TIMESTAMP '1970-01-01')".into()));
+    // The start of the first ones would be in the year before 1, which DuckDB can't read.
+    let not_first = |(ours, theirs): (String, String)| [ours, theirs].map(|expr| format!("CASE WHEN t > TIMESTAMP '0020-01-01' AND a > DATE '0020-01-01' THEN {expr} END"));
+    compare(&all.into_iter().map(not_first).map(|[ours, theirs]| (ours, theirs)).collect::<Vec<_>>(), 7);
+}
+
+/// All dates that exist, and none of the others.
+#[test]
+fn from_parts() {
+    let (mut year, mut month, mut day, mut exists) = (vec![], vec![], vec![], vec![]);
+    for y in [-1, 0, 1, 1900, 2000, 2023, 2024, 9999] {
+        for m in -1..14 {
+            for d in -1..33 {
+                year.push(y);
+                month.push(m);
+                day.push(d);
+                exists.push((1..=12).contains(&m) && d >= 1 && d < 1 + compiler::days(y + (m == 12) as i64, m % 12 + 1, 1) - compiler::days(y, m, 1));
+            }
+        }
+    }
+    let column = |values: &[i64]| MemoryColumn::typed(Type::Int32, values);
+    let columns = [("y", column(&year)), ("m", column(&month)), ("d", column(&day)), ("there", MemoryColumn::typed(Type::Boolean, &exists.iter().map(|exists| *exists as i64).collect::<Vec<_>>()))];
+    check_rows_and_batches(&columns, "CASE WHEN there THEN extract(year FROM make_date(y, m, d)) = y AND extract(month FROM make_date(y, m, d)) = m AND extract(day FROM make_date(y, m, d)) = d ELSE true END");
+    check_rows_and_batches(&columns, "CASE WHEN there THEN make_timestamp(y, m, d, 23, 59, 1.5) = make_date(y, m, d) + INTERVAL '23 hours 59 minutes 1.5 seconds' ELSE true END");
+    let mut engine = engine();
+    engine.add("t", MemoryTable::new(columns.iter().map(|(name, column)| (name.to_string(), column.clone())).collect()));
+    for i in (0..year.len()).filter(|i| !exists[*i]).step_by(17) {
+        let (y, m, d) = (year[i], month[i], day[i]);
+        for sql in [format!("SELECT make_date({y}, {m}, {d})"), format!("SELECT max(make_date(y, m, d)) FROM t WHERE y = {y} AND m = {m} AND d = {d}")] {
+            assert!(matches!(engine.query(&sql), Err(Error::Compiler(compiler::Error::NoResult(_)))), "{sql}: {:?}", engine.query(&sql).err());
+        }
+    }
+}
+
+fn value(engine: &Engine, sql: &str) -> Result<String, Error> {
+    let result = engine.query(&format!("SELECT {sql}"))?;
+    let row: Vec<String> = result.rows.iter().next().unwrap().map(|value| value.map_or("NULL".into(), |value| value.to_string())).collect();
+    Ok(row.join("|"))
+}
+
+/// What DuckDB does in another way, or can't print. These are the same as in PostgreSQL, if it has them.
+#[test]
+fn single_values() {
+    let engine = engine();
+    for (sql, expected) in [
+        ("date_diff('week', DATE '2024-01-07', DATE '2024-01-08')", "1"),
+        ("date_diff('week', DATE '1970-01-05', DATE '1970-01-04')", "-1"),
+        ("date_sub('month', TIMESTAMP '2024-02-29 11:00:00', TIMESTAMP '2024-01-31 10:00:00')", "-1"),
+        ("date_diff('hour', TIMESTAMP '1969-12-31 23:59:59', TIMESTAMP '1970-01-01 00:00:00')", "1"),
+        ("date_diff('day', '2024-01-05', '2024-01-07 10:00'), date_part('year', '2024-01-05')", "2|2024"),
+        ("INTERVAL '26 hours', INTERVAL '1 day' - INTERVAL '2 hours', INTERVAL '1.5' DAY, INTERVAL '90' SECOND, '1 day 02:03:04.5'::INTERVAL", "1 day 02:00:00|22:00:00|1 day 12:00:00|00:01:30|1 day 02:03:04.5"),
+        ("extract(year FROM age(DATE '2024-03-15', DATE '2020-05-20')), extract(month FROM INTERVAL '14 months'), extract(epoch FROM INTERVAL '14 months 1 day')", "3|2|36828000.0"),
+        ("INTERVAL '1' MONTH = INTERVAL '30' DAY, INTERVAL '1 year' > INTERVAL '364 days'", "true|false"),
+        ("DATE '2024-01-31' + INTERVAL '1 month', DATE '2024-01-31' + 13 * INTERVAL '1 month', DATE '2024-01-31' + INTERVAL '1 hour'", "2024-02-29|2025-02-28|2024-01-31 01:00:00"),
+        ("DATE '2024-01-01' - INTERVAL '1 day' - INTERVAL '1 month', TIMESTAMP '2024-03-31' - (INTERVAL '1 month' + INTERVAL '1 day')", "2023-11-30|2024-02-28 00:00:00"),
+        ("make_date(-43, 3, 15), make_timestamp(2024, 2, 29, 24, 0, 0), make_timestamp(2024, 2, 29, 10, 20, 60), make_timestamp(2024, 2, 29, 10, 20, 1.2345678)", "0044-03-15 (BC)|2024-03-01 00:00:00|2024-02-29 10:21:00|2024-02-29 10:20:01.234568"),
+        ("strftime(make_date(-43, 3, 15), '%Y|%y|%-y'), strftime(make_date(12024, 3, 15), '%Y|%y|%Y-%m-%d'), strftime(make_date(0, 3, 15), '%Y')", "-43|43|43|12024|24|12024-03-15|0000"),
+        ("extract(century FROM make_date(-43, 1, 1)), extract(century FROM make_date(0, 1, 1)), extract(decade FROM make_date(-43, 1, 1)), extract(isoyear FROM make_date(-43, 1, 1))", "-1|-1|-5|-43"),
+        ("strftime(DATE '2024-01-05', ''), strftime(NULL::DATE, 'x')", "|NULL"),
+        ("strftime('2024-01-05', '%d'), strftime(NULL, '%Y'), strftime(DATE '2024-01-05', NULL), dayname(NULL), last_day(NULL)", "05|NULL|NULL|NULL|NULL"),
+        ("date_diff('month', NULL, DATE '2024-01-01'), date_sub('month', DATE '2024-01-01', NULL), age(NULL, DATE '2024-01-01') > INTERVAL '1 day', DATE '2024-01-01' + NULL * INTERVAL '1 day', NULL + INTERVAL '1 day'", "NULL|NULL|NULL|NULL|NULL"),
+        ("time_bucket(INTERVAL '5 hours', DATE '2024-01-10'), date_bin(INTERVAL '1 day', DATE '2024-01-10', DATE '2024-01-01')", "2024-01-09 22:00:00|2024-01-10 00:00:00"),
+        ("epoch_ms(1700000000123), epoch_ms(DATE '2024-01-01'), epoch_ns(TIMESTAMP_NS '2024-01-01 00:00:00.123456789'), epoch(TIMESTAMP_NS '2024-01-01 00:00:00.5')", "2023-11-14 22:13:20.123|1704067200000|1704067200123456789|1704067200.5"),
+        ("strftime(TIMESTAMP_NS '2024-03-05 04:06:07.089123456', '%H:%M:%S.%n')", "04:06:07.089123456"),
+        ("ARRAY[INTERVAL '1 day', INTERVAL '1 day 02:03:04']", "[1 day, '1 day 02:03:04']"),
+        ("sum(x), avg(x) FROM (VALUES (INTERVAL '1 day'), (INTERVAL '2 hours')) t(x)", "1 day 02:00:00|13:00:00"),
+        ("current_date - INTERVAL '1 year' < now(), age(current_date) < INTERVAL '1 day', age(DATE '2000-01-01') > INTERVAL '20 years'", "true|true|true"),
+        ("make_timestamp(290000, 1, 1, 0, 0, 0) - TIMESTAMP '0001-01-01 00:00:00'", "105919959 days"),
+    ] {
+        assert_eq!(value(&engine, sql).unwrap_or_else(|error| panic!("{sql}: {error}")), expected, "{sql}");
+    }
+}
+
+#[test]
+fn what_is_an_error() {
+    let mut engine = engine();
+    // The last ones are those that are furthest away.
+    let times = [0, Type::Timestamp.limits().max, Type::Timestamp.limits().min];
+    engine.add("t", MemoryTable::new(vec![
+        ("t".into(), MemoryColumn::typed(Type::Timestamp, &times)),
+        ("d".into(), MemoryColumn::typed(Type::Date, &[0, Type::Date.limits().max, Type::Date.limits().min])),
+        ("n".into(), MemoryColumn::int64(&[1, i64::MAX, i64::MIN])),
+        ("i".into(), MemoryColumn::int64(&[1, 2, 3])),
+    ]));
+    let run = |sql: &str| value(&engine, sql);
+    for sql in [
+        "max(date_diff('microsecond', t, TIMESTAMP '2000-01-01')) FROM t", "max(t - TIMESTAMP '2000-01-01') FROM t WHERE i = 3", "max(t + INTERVAL '1 day') FROM t", "max(d + n * INTERVAL '1 month') FROM t", "max(d + i * INTERVAL '1 month') FROM t",
+        "max(n * INTERVAL '1 second') FROM t", "sum(n * INTERVAL '1 microsecond') FROM (SELECT 9223372036854775807 AS n FROM t)", "max(last_day(d)) FROM t WHERE i = 2", "max(date_trunc('century', d)) FROM t WHERE i = 3",
+        "(TIMESTAMP '2024-01-01' - TIMESTAMP '2023-01-01') / 0",
+    ] {
+        let result = run(sql);
+        assert!(matches!(result, Err(Error::Compiler(compiler::Error::OutOfRange | compiler::Error::SumOverflow))), "{sql}: {result:?}");
+    }
+    // What doesn't need the rows that would fail is fine, and so is everything in between.
+    for (sql, expected) in [
+        ("count(*) FROM t WHERE t - TIMESTAMP '2000-01-01' < INTERVAL '1 day'", "2"),
+        ("count(*) FROM t WHERE date_diff('day', DATE '2000-01-01', t) > 5", "1"),
+        ("count(*) FROM t WHERE time_bucket(INTERVAL '1 hour', t) = TIMESTAMP '1970-01-01'", "1"),
+        ("max(date_diff('year', d, DATE '2000-01-01')) FROM t", "5879641"),
+        ("count(CASE WHEN i = 1 THEN d + n * INTERVAL '1 month' END) FROM t", "1"),
+    ] {
+        assert_eq!(run(sql).unwrap_or_else(|error| panic!("{sql}: {error}")), expected, "{sql}");
+    }
+    for sql in [
+        "INTERVAL '1 month'", "age(DATE '2024-01-01', DATE '2020-01-01')", "INTERVAL '1 month' * i / 2 + DATE '2024-01-01' FROM t", "sum(INTERVAL '1 month') FROM t", "INTERVAL '1 day' * INTERVAL '1 day'", "INTERVAL '1 day' - DATE '2024-01-01'",
+        "INTERVAL '1 day'::BIGINT", "date_diff('fortnight', d, d) FROM t", "date_diff('day', i, i) FROM t", "extract(dow FROM INTERVAL '1 day')", "strftime(d, '%Q') FROM t", "strftime(d, 'x%') FROM t", "strftime(d, i::VARCHAR) FROM t",
+        "strftime(i, '%Y') FROM t", "time_bucket(INTERVAL '0 days', d) FROM t", "time_bucket(INTERVAL '1 month 1 day', d) FROM t", "time_bucket(i * INTERVAL '1 day', d) FROM t", "date_bin(INTERVAL '1 month', d, DATE '2024-01-01') FROM t", "make_date(1.5, 1, 1)",
+        "INTERVAL 'x' DAY",
+    ] {
+        let result = run(sql);
+        assert!(matches!(result, Err(Error::Compiler(compiler::Error::Unsupported(_) | compiler::Error::Syntax(_)))), "{sql}: {result:?}");
+    }
+    assert!(matches!(run("'1 dya'::INTERVAL"), Err(Error::Compiler(compiler::Error::NotConverted(_)))));
+}
+
+/// Counts what's read from a file.
+struct Counting {
+    file: InMemory,
+    ranges: Arc<AtomicUsize>,
+}
+
+impl Storage for Counting {
+    fn name(&self) -> String {
+        self.file.name()
+    }
+
+    fn read_end(&self, len: usize) -> BoxFuture<io::Result<End>> {
+        self.file.read_end(len)
+    }
+
+    fn read(&self, ranges: Vec<(Range<u64>, Vec<u8>)>) -> BoxFuture<io::Result<Vec<Vec<u8>>>> {
+        self.ranges.fetch_add(ranges.len(), Relaxed);
+        self.file.read(ranges)
+    }
+}
+
+/// A filter about a part of a date or a difference is one about the column itself, so the statistics of a file rule out row groups.
+#[test]
+fn filters_skip_row_groups() {
+    let directory = Directory::new("filters-of-dates");
+    let path = directory.0.join("t.parquet");
+    // Each row group has about ten days, and the first one starts with 2023.
+    let rows = "SELECT TIMESTAMP '2023-01-01' + to_minutes(7 * range::INTEGER) AS t, t::DATE AS d, range AS v FROM range(40 * 2048)";
+    duckdb(&format!("COPY ({rows}) TO '{}' (FORMAT parquet, ROW_GROUP_SIZE 2048);\n", path.display()));
+    let ranges = Arc::new(AtomicUsize::new(0));
+    let file = InMemory(Arc::new(std::fs::read(&path).unwrap()));
+    let mut engine = engine();
+    engine.add("t", engine.open_storage(vec![Arc::new(Counting { file, ranges: ranges.clone() })]).unwrap());
+    // How many row groups of the 40 may be needed at most.
+    for (filter, most) in [
+        ("date_trunc('month', t) = '2024-01-01'", 5), ("date_trunc('week', d) = '2024-01-01'", 2), ("date_trunc('quarter', t) = '2023-04-01'", 11), ("date_trunc('decade', t) = '2010-01-01'", 0), ("t::DATE = '2023-05-06'", 2), ("extract(year FROM t) = 2024", 5),
+        ("t + INTERVAL '1 day' < '2023-01-10'", 1), ("d - INTERVAL '1 month' >= '2023-12-25'", 1), ("TIMESTAMP '2024-01-30' - t < INTERVAL '5 days'", 2), ("t - TIMESTAMP '2023-01-01' < INTERVAL '1 week'", 1), ("date_diff('day', t, '2024-01-30') <= 7", 2),
+        ("date_diff('month', DATE '2023-01-15', d) = 2", 5), ("date_sub('day', t, TIMESTAMP '2024-01-30') < 7", 2), ("date_diff('week', '2023-01-01', t) = 1", 2), ("time_bucket(INTERVAL '1 day', t) = '2023-02-03'", 2), ("time_bucket(INTERVAL '2 months', d) = '2023-02-01'", 0),
+        ("last_day(t) = '2023-02-28'", 4), ("epoch_ms(t) < epoch_ms(TIMESTAMP '2023-01-05')", 1), ("extract(epoch FROM t) < 1672900000", 1), ("strftime(t, '%Y') = '1999'", 40), ("extract(isoyear FROM t) = 2022", 1),
+    ] {
+        let sql = format!("SELECT sum(v), count(*) FROM t WHERE {filter}");
+        let before = ranges.load(Relaxed);
+        let ours = engine.query(&sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+        // One range for each of the two columns, unless they are next to each other.
+        let read = (ranges.load(Relaxed) - before).div_ceil(2);
+        println!("{filter}: {read}");
+        assert!(read <= most, "{filter} read {read} row groups");
+        let setup = format!("CREATE VIEW t AS SELECT * FROM read_parquet('{}');\n", path.display());
+        let theirs = filter.replace("date_diff('week', '2023-01-01', t) = 1", "date_trunc('week', t) = '2023-01-02'").replace("'2024-01-30')", "TIMESTAMP '2024-01-30')").replace("TIMESTAMP TIMESTAMP", "TIMESTAMP");
+        check_any_order(&sql, &ours, &expected(&setup, &[sql.replace(filter, &theirs)])[0]);
+    }
+}

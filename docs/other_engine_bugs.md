@@ -28,6 +28,7 @@ Bugs that we came across in other engines and libraries while testing ours.
 | [Sums of floats in sliding frames](#sums-of-floats-in-sliding-frames-lose-rows) | DataFusion | Wrong sums | [Related](https://github.com/apache/datafusion/issues/26222), open |
 | [`ROLLUP (1)`](#a-position-in-rollup-isnt-understood) | DataFusion | Wrong value, or an error | None found |
 | [`date_trunc` of nanoseconds](#date_trunc-can-return-a-later-time) | DuckDB | A time that's too late | [Open](https://github.com/duckdb/duckdb/issues/29569) |
+| [`date_diff` of weeks](#date_diff-doesnt-count-the-starts-of-weeks) | DuckDB | One week too few | [Fixed](https://github.com/duckdb/duckdb/issues/4635) in 2022, but it's back |
 | [`round` of a large float](#round-changes-a-number-thats-already-rounded) | Both | Last digit wrong | [Related](https://github.com/duckdb/duckdb/issues/29811), open |
 | [`round` with negative digits](#round-with-a-negative-number-of-digits-is-wrong-for-large-floats) | Both | Last digit wrong | None found |
 | [Very long conditions](#very-long-conditions-end-the-process) | DataFusion | The process ends | [Open](https://github.com/apache/datafusion/issues/22936) |
@@ -182,6 +183,20 @@ SELECT date_trunc('second', TIMESTAMP_NS '1969-12-31 23:59:59.999999999');
 - **When:** less than half a microsecond is missing to the next second. The timestamp is rounded to microseconds first.
 - **Found:** 2026-12-24.
 - **Issue:** [#29569](https://github.com/duckdb/duckdb/issues/29569), open, with an open [pull request](https://github.com/duckdb/duckdb/pull/30928).
+
+### `date_diff` doesn't count the starts of weeks
+
+DuckDB:
+
+```sql
+SELECT date_diff('week', DATE '2024-01-07', DATE '2024-01-08');
+-- 0, but should be 1, because a new week starts on that Monday
+```
+
+- **Right:** the [documentation](https://duckdb.org/docs/2.0/sql/functions/date.html) says that it's "the number of part boundaries between" the two, and that weeks start on Monday. All other parts that we tried work like that, although centuries start with 2000 there, and with 2001 in `extract`.
+- **When:** always, also for timestamps with and without a time zone. It returns how often seven days are over, which is what `date_sub` is for. PostgreSQL and DataFusion don't have the function.
+- **Found:** 2026-12-28, while adding the function.
+- **Issue:** [#4635](https://github.com/duckdb/duckdb/issues/4635), closed. There, DuckDB's developers said that it should count Mondays, and [fixed it](https://github.com/duckdb/duckdb/pull/4648) in 2022. We found no newer issue. (2026-12-28)
 
 ### `round` changes a number that's already rounded
 

@@ -597,7 +597,7 @@ fn written(ty: Type, usual: bool, random: &mut Random) -> String {
             let zone = ["", "", "Z"][random.below(3)];
             format!("{year:04}-{month:02}-{day:02}{}", if random.below(3) == 0 { String::new() } else { format!("{time}{after}{zone}") })
         }
-        Type::Text | Type::Json | Type::List(_) => unreachable!(),
+        Type::Text | Type::Json | Type::Interval | Type::List(_) => unreachable!(),
     };
     if usual {
         return text;

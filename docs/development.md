@@ -13,6 +13,7 @@ ALONE=1 scripts/heavy.sh cargo bench -p cli -- tpch                # queries wit
 ALONE=1 scripts/heavy.sh cargo bench -p cli -- all                 # all queries, about 15 minutes
 scripts/semantics/compare.py                                       # small queries in PostgreSQL, DuckDB, DataFusion and ours
 scripts/growth.py                                                  # which queries of TPC-H and TPC-DS get slower than their data grows, about a minute
+scripts/standard/run.py --scale 100 --hits 100                     # ClickBench, TPC-H, TPC-DS and JOB at any size, also in ClickHouse. See benchmarks-large.md
 scripts/sqlstorm.py                                                # random queries of SQLStorm. Needs 10 GB
 scripts/add_workspace.sh <name>                                    # a copy of the repository for a subagent, in local/workspaces
 ```

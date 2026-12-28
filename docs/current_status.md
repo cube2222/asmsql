@@ -23,7 +23,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
 - **TPC-H Q21 took over 120 s,** which is fixed. Joins copied a list with a number for each stored key, again for each batch of rows.
 - **TPC-H Q1 fails, and Q11 from scale factor 5 on,** if it's written with `0.0001000000`. Decimals only have 64 bits. They get [up to 38 digits](workdocs/large-decimals.md), as in the others. Being built, and [JSON](workdocs/json-arrays.md) waits for that.
 - **`scripts/growth.py`** compares scale factor 1 and 5, and finds nothing else in TPC-H and TPC-DS that fails or gets far too slow.
-- **Whatever else comes up** in TPC-DS and the Join Order Benchmark.
+- **TPC-DS Q95 takes 6.2 s, and 0.55 in DuckDB.** Q87 takes 1.6 instead of 0.5, and Q76 and Q59 are slower, too. Nothing fails in TPC-DS and the Join Order Benchmark. All times are in [benchmarks-large.md](benchmarks-large.md).
 
 **Next, in this order:**
 
@@ -71,7 +71,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
 
 **Later, without an order:**
 
-- On the M4: run `scripts/duckdb.sh` once, then the full benchmark, and measure the [limits for joins and groups](research/20261228-joins-and-subqueries.md#limits-to-measure-on-the-m4) that come from Graviton5 or are guesses. Also the best size of the parts when sorting.
+- On the M4: the groups that [weren't measured on 2026-12-28](benchmarks-m4.md#what-was-measured), and the [limits for joins and groups](research/20261228-joins-and-subqueries.md#limits-to-measure-on-the-m4) that come from Graviton5 or are guesses. Also the best size of the parts when sorting.
 - PostgreSQL as a source, and possibly an architecture for plugins. Whether we want one is open, and depends on how large the binary gets. (Kuba)
 
 **Parked commits,** which nobody may abandon: `6e4ed402` (reading stored results in batches, for step 8), `54e91c44` (moving conditions into queries that are used several times), and `58fa53db` ([larger tables for groups](research/20261228-grouping-and-sorting.md#larger-tables-if-all-groups-fit), which made our benchmark slower).

@@ -226,6 +226,9 @@ fn with_others() {
         // The right side is stored by another key first, to find out which of its rows have a match in `c`.
         "SELECT t.x FROM c AS d, LATERAL (SELECT d.id FROM a ASOF JOIN b ON a.k = b.k AND a.k > b.id LEFT JOIN c ON b.m = c.id) AS t (x)",
         "SELECT t.x, t.s FROM c AS d, LATERAL (SELECT d.id, b.s FROM a ASOF LEFT JOIN b ON a.k = b.k AND a.id > b.id LEFT JOIN c ON b.m = c.id) AS t (x, s)",
+        // A constant on the left side can also be merged by `USING`, or be all that there is.
+        "SELECT t.k, b.id, b.s FROM (SELECT DISTINCT k, 30 AS id FROM a) AS t ASOF LEFT JOIN b USING (k, id)",
+        "SELECT b.id FROM (SELECT 12 AS n) AS t ASOF JOIN b ON b.id > t.n",
         // It can also be several conditions in one.
         "SELECT a.id, b.id FROM a ASOF JOIN b ON a.k = b.k AND a.id BETWEEN b.id AND 20",
         "SELECT a.id, b.id FROM a ASOF JOIN b ON (a.k = b.k AND (a.id >= b.id))",
@@ -292,6 +295,7 @@ fn unsupported_as_of_joins() {
         ("ASOF JOIN b ON a.k = b.k", "without an inequality"),
         ("ASOF JOIN b ON a.k <> b.k", "without an inequality"),
         ("ASOF JOIN b ON a.t > 5", "without an inequality"),
+        ("ASOF JOIN b ON b.t > 5", "without an inequality"),
         ("ASOF JOIN b ON a.k = b.k AND b.t < 5", "without an inequality"),
         ("ASOF JOIN b ON a.t > b.t OR a.k = b.k", "without an inequality"),
         ("ASOF JOIN b ON a.t > b.t + a.k", "without an inequality"),

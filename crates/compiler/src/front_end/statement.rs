@@ -12,6 +12,7 @@ use sqlparser::{
 use std::{any::TypeId, cell::{Cell, RefCell}, collections::{BTreeMap, HashMap}, ops::ControlFlow, time::{SystemTime, UNIX_EPOCH}};
 
 /// A statement in SQL. Whenever more is known about its subqueries, it can be turned into a program again.
+#[derive(Clone)]
 pub struct Statement {
     /// Some of it can change once the tables are known, see [`Change`].
     query: RefCell<Box<ast::Query>>,
@@ -22,6 +23,7 @@ pub struct Statement {
     /// The time zone that timestamps with one are shown in.
     zone: Zone,
     levels: usize,
+    has_filters_of_names: bool,
 }
 
 impl Statement {
@@ -32,6 +34,8 @@ impl Statement {
     }
 
     fn parse(tokens: Vec<TokenWithSpan>, brackets: usize, zone: Zone) -> Result<Statement> {
+        let has_word = |words: &[&str]| tokens.iter().any(|token| matches!(&token.token, Token::Word(word) if words.iter().any(|other| word.value.eq_ignore_ascii_case(other))));
+        let has_filters_of_names = has_word(&["filename"]) && has_word(&["where", "on", "using", "qualify", "having"]);
         // Within some expressions, the parser then tries something else, and has another error in the end.
         let is_too_deep = |error: &ParserError| *error == ParserError::RecursionLimitExceeded || brackets > DEEPEST;
         let mut statements = parser(tokens).parse_statements().map_err(|error| if is_too_deep(&error) { Error::TooDeep } else { error.into() })?;
@@ -42,7 +46,7 @@ impl Statement {
         windows::without_names(&mut query)?;
         let tables = TableNames::of(&query);
         let now = SystemTime::now().duration_since(UNIX_EPOCH).expect("it's after 1970").as_micros() as i64;
-        Ok(Statement { has_columns: Cell::new(star::is_in(&query)), query: RefCell::new(query), tables, now, zone, levels })
+        Ok(Statement { has_columns: Cell::new(star::is_in(&query)), query: RefCell::new(query), tables, now, zone, levels, has_filters_of_names })
     }
 
     /// Whoever turns it into a program and runs that needs a stack that's large enough for this, see [`with_levels`](depth::with_levels).
@@ -53,6 +57,11 @@ impl Statement {
     /// The names of all tables, each of them once.
     pub fn tables(&self) -> &[String] {
         &self.tables
+    }
+
+    /// Whether there may be filters about the names of files, so that some of them aren't needed.
+    pub fn has_filters_of_names(&self) -> bool {
+        self.has_filters_of_names
     }
 
     /// Everything that has to run. The schemas are in the order of the tables.

@@ -13,6 +13,7 @@ mod conveniences;
 mod csv;
 mod dates;
 mod expressions;
+mod file_names;
 mod functions;
 mod grouping_sets;
 #[path = "../broken/handmade.rs"]

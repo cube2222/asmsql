@@ -11,6 +11,8 @@ mod broken;
 mod chosen;
 mod each_value;
 mod extremes;
+mod file_name;
+mod find;
 mod first;
 mod group_table;
 mod groups;
@@ -73,7 +75,7 @@ use record::Record;
 use s3::S3;
 use schedule::{Budget, BufferPool, Fetched, Stop};
 use sink::Sink;
-use std::{collections::HashMap, io, ops::Range, path::{Path, PathBuf}, sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering::Relaxed}}};
+use std::{collections::HashMap, io, ops::Range, path::Path, sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering::Relaxed}}};
 use union::UnionTable;
 use unnest::UnnestTable;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
@@ -187,7 +189,7 @@ impl Table {
         match self {
             Table::Memory(table) => table.morsels(None, scan.per_row).nth(1).is_none(),
             Table::Parquet(table) => table.morsels(scan, None).len() <= 1,
-            Table::Lines(table) => table.morsels(table.piece_size(None).0).nth(1).is_none(),
+            Table::Lines(table) => table.morsels(scan, table.piece_size(None).0).nth(1).is_none(),
             // Its tables come one after the other.
             Table::Union(table) => table.is_for_one_thread(scan),
             Table::Unnest(table) => table.below().is_for_one_thread(&table.scan_below(scan).scan),
@@ -385,9 +387,13 @@ impl Engine {
             }
         };
         let open = async { tokio::try_join!(self.s3.find(url, sender), table) };
+        self.wait_for(open, cancel).map(|((), table)| table)
+    }
+
+    fn wait_for<T>(&self, work: impl Future<Output = Result<T>>, cancel: &Cancel) -> Result<T> {
         self.io.block_on(async {
             tokio::select! {
-                opened = open => opened.map(|((), table)| table),
+                done = work => done,
                 () = cancel.cancelled() => Err(Error::Cancelled),
             }
         })
@@ -410,11 +416,12 @@ impl Engine {
     }
 
     fn run_statement(&self, statement: Statement, cancel: &Cancel, before: (Compiled, JoinedRows)) -> Result<QueryResult> {
-        let tables = statement.tables().iter().map(|name| self.table(name, cancel)).collect::<Result<Vec<_>>>()?;
         let record = self.options.record.then(|| Arc::new(Record::new()));
         let recording = record.clone().map(|record| cancel.recording(record));
+        let cancel = recording.as_ref().unwrap_or(cancel);
+        let tables = self.tables_of(&statement, cancel)?;
         let memory = QueryMemory::new(self.options.query_memory);
-        let result = catch(|| Execution::new(self, &tables, &memory).run(&statement, recording.as_ref().unwrap_or(cancel)));
+        let result = catch(|| Execution::new(self, &tables, &memory).run(&statement, cancel));
         self.keep_memory(memory.most());
         let (rows, names) = result.map_err(|error| if let Error::Line(broken) = error { self.io.block_on(broken.with_number()) } else { error })?;
         // Unmapping files that were opened for this query takes a while, and nobody has to wait for it.
@@ -494,28 +501,6 @@ impl Engine {
         }
     }
 
-    /// A table that was added, or the files that a pattern such as `hits_*.parquet` matches.
-    fn table(&self, name: &str, cancel: &Cancel) -> Result<Arc<Table>> {
-        if let Some(table) = self.tables.get(name) {
-            return Ok(table.clone());
-        }
-        let unknown = || Error::UnknownTable(name.into());
-        if name.starts_with("s3://") {
-            let table = self.open_s3(name, cancel).map_err(|error| if matches!(error, Error::NoFiles) { unknown() } else { error });
-            return Ok(Arc::new(table?));
-        }
-        let format = FileFormat::of(name).ok_or_else(unknown)?;
-        let paths: Vec<PathBuf> = glob::glob(name).map_err(|_| unknown())?.flatten().collect();
-        if paths.is_empty() {
-            return Err(unknown());
-        }
-        let files = storage::local_files(&paths)?;
-        Ok(Arc::new(match format {
-            FileFormat::Parquet => self.open_storage(files)?.into(),
-            FileFormat::Lines(format) => self.open_lines(format, files)?.into(),
-        }))
-    }
-
     /// Reads a table with several threads, and returns the sinks that they filled.
     fn scan<S: Sink + Send>(&self, table: &Table, scan: &Scan, part: Part, stop: &Stop, memory: &QueryMemory, start: impl Fn() -> Result<S> + Sync) -> Result<Vec<S>> {
         match table {
@@ -590,8 +575,8 @@ impl Engine {
                 let (piece, in_order) = table.piece_size(*enough);
                 threads = fitting(threads, table.usual_memory(columns, piece));
                 lines = Some(lines::Scan::new(table, piece, scan, kernels));
-                let morsels = table.morsels(piece);
-                let first = |count: usize| table.morsels(piece).take(count).map(|(_, fetch)| fetch.bytes()).sum::<usize>();
+                let morsels = table.morsels(scan, piece);
+                let first = |count: usize| table.morsels(scan, piece).take(count).map(|(_, fetch)| fetch.bytes()).sum::<usize>();
                 let most = self.options.memory - table.in_memory().min(self.options.memory / 2);
                 let budget = match () {
                     // There's only room for one at a time.

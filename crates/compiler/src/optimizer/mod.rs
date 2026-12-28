@@ -25,6 +25,7 @@ mod duplicates;
 mod empty;
 mod endless;
 pub mod extremes;
+mod file_names;
 pub mod joins;
 mod inline;
 mod late;
@@ -42,6 +43,7 @@ mod sketches;
 mod source;
 mod through;
 
+pub use file_names::filters_of_names;
 pub use rules::Optimization;
 pub use source::Source;
 

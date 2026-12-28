@@ -897,11 +897,13 @@ pub struct Inputs {
 impl Inputs {
     /// Returns its columns, and a tree with nothing else.
     pub fn add_table(&mut self, origin: Origin, schema: Schema) -> (Columns, JoinTree) {
-        let Schema { facts, names, unsupported } = schema;
+        let Schema { facts, names, unsupported, hidden } = schema;
         let types: Vec<Type> = facts.columns.iter().map(|column| column.ty).collect();
         let (input, columns) = self.add(JoinInput::Table { origin, facts, keeps_order: false });
-        let supported = columns.zip(types).zip(names).map(|((number, ty), name)| Output { expr: Expr::column(number, ty), name }).collect();
-        (Columns { supported, unsupported, hidden: vec![] }, JoinTree::Table(input))
+        let count = names.len();
+        let mut supported: Vec<Output> = columns.zip(types).zip(names.into_iter().chain(hidden)).map(|((number, ty), name)| Output { expr: Expr::column(number, ty), name }).collect();
+        let hidden = supported.split_off(count);
+        (Columns { supported, unsupported, hidden }, JoinTree::Table(input))
     }
 
     /// A single row without columns.

@@ -115,6 +115,21 @@ fn only_what_is_needed_is_read() {
     assert_eq!(read("SELECT count(*), sum(v) FROM 's3://bucket/large.parquet' WHERE a < 0").len(), 1);
 }
 
+/// Only the files that a filter about their names needs are requested, and the first one, which says what the columns are.
+#[test]
+fn filters_about_file_names() {
+    let (engine, server) = setup();
+    let sql = "SELECT filename, count(*) FROM 's3://bucket/small/*.parquet' WHERE filename LIKE '%part-05_.parquet' GROUP BY filename";
+    let result = engine.query(sql).unwrap();
+    let mut names: Vec<String> = result.rows.iter().map(|mut row| row.next().unwrap().unwrap().to_string()).collect();
+    names.sort();
+    assert_eq!(names, (50..60).map(|i| format!("s3://bucket/small/part-{i:03}.parquet")).collect::<Vec<_>>());
+    let mut read: Vec<String> = server.ranges().into_iter().map(|(key, _)| key).collect();
+    read.sort();
+    read.dedup();
+    assert_eq!(read, [0].into_iter().chain(50..60).map(|i| format!("small/part-{i:03}.parquet")).collect::<Vec<_>>());
+}
+
 #[test]
 fn failures_are_tried_again() {
     let (engine, server) = setup_with(1 << 30, IMPATIENT);

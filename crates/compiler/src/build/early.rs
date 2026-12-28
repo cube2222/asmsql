@@ -118,8 +118,8 @@ impl Joins {
         }
         let EarlyGroups { ways, grouping, rows: of_rows, columns, width } = groups::early(&mut rows, &facts, &keys, &states, &own, columns, hash_mask).ok()?;
         // Rows without a match can be skipped in both ways.
-        let Scan { conditions, text_conditions, key_conditions, .. } = &direct.scan;
-        let scan = Scan { conditions: conditions.clone(), text_conditions: text_conditions.clone(), key_conditions: key_conditions.clone(), ..rows.scan() };
+        let Scan { conditions, text_conditions, about_texts, key_conditions, .. } = &direct.scan;
+        let scan = Scan { conditions: conditions.clone(), text_conditions: text_conditions.clone(), about_texts: about_texts.clone(), key_conditions: key_conditions.clone(), ..rows.scan() };
         let mut plain = Table::new(&all, None);
         plain.columns.clone_from(&last.scan.columns);
         Some(EarlyStage { scan, ways, grouping, rows: of_rows, table: GroupTable { scan: plain.scan(), columns, width, then: () }, last })

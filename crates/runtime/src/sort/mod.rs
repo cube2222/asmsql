@@ -14,9 +14,10 @@
 //! If some keys are strings, pairs with the same word go on with the next bytes of their strings, see `texts.rs`.
 
 mod firsts;
-mod middles;
+mod groups;
 mod part;
 mod parts;
+mod ranks;
 mod text_groups;
 mod texts;
 mod windows;
@@ -30,7 +31,7 @@ use crate::{
 };
 use compiler::{GroupState, Order, Place, SortState, Sorter};
 pub use firsts::firsts;
-pub use middles::middles;
+pub use ranks::{Quantiles, ranks};
 pub use text_groups::text_groups;
 pub use windows::windows;
 use part::{Sorted, Sorting};
@@ -98,7 +99,7 @@ pub fn sort(shared: &Results, order: &Order, options: &SortOptions, chunks: Vec<
         let threads = threads.min(tasks.len());
         let start = || Ok((Sorting::new(order, options, shared.memory), vec![]));
         let done = in_parallel(threads, tasks.into_iter(), cancel, start, |(sorting, done), task| {
-            sorting.run(task, &wanted, &mut |start, sorted| {
+            sorting.run(task, &|start, rows| overlap(&wanted, start, rows), &mut |start, sorted| {
                 let wanted = wanted.start.saturating_sub(start)..wanted.end - start;
                 done.push((start, output(shared, &kernel, sorted, words, wanted)?));
                 Ok(())

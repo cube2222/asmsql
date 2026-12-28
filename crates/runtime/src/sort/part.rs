@@ -1,6 +1,6 @@
 //! Sorts the rows of a part, which fit in the cache, by the first digits of their keys that differ. Rows with the same key stay in their order.
 
-use super::{Known, NO_SORT_STATE, SortOptions, Task, texts::TextKernels, overlap, parts::split, run, tasks};
+use super::{Known, NO_SORT_STATE, SortOptions, Task, texts::TextKernels, parts::split, run, tasks};
 use crate::{Result, kernels::sorter, limit::QueryMemory, rows::Chunk, schedule::Cancel};
 use compiler::{MOST_WORDS_TO_MOVE, Order, Place, SortFn, SortState, Sorter};
 use std::{ops::Range, ptr::null_mut, slice::from_raw_parts};
@@ -77,11 +77,12 @@ impl<'a> Sorting<'a> {
         Sorting { order, texts, key_bits: order.key_bits, options, memory, pairs, words, kernels, counts, ends, scratch: None }
     }
 
-    /// Sorts the rows of a task, and passes on all that are wanted, in one or more pieces.
-    pub fn run(&mut self, task: Task, wanted: &Range<usize>, done: &mut dyn FnMut(usize, Sorted) -> Result<()>) -> Result<()> {
+    /// Sorts the rows of a task, and passes on all that are wanted, in one or more pieces. `is_wanted` says that for the number of a first row, and how many there are.
+    pub fn run(&mut self, task: Task, is_wanted: &dyn Fn(usize, usize) -> bool, done: &mut dyn FnMut(usize, Sorted) -> Result<()>) -> Result<()> {
         let Task { start, rows, known, place } = task;
         let words = self.order.words;
-        if !overlap(wanted, start, rows.len() / words) {
+        // The part of a tree that has fewer splitters than it could have can be empty.
+        if rows.is_empty() || !is_wanted(start, rows.len() / words) {
             return Ok(());
         }
         if known == Known::Constant && !self.pairs {
@@ -91,7 +92,7 @@ impl<'a> Sorting<'a> {
             let (mut all, parts) = split(&[rows], self.order, place, self.options, self.memory, 1, &Cancel::new())?;
             // Unless they can't be told apart by the words that splitters look at.
             if parts.iter().all(|part| part.size < rows.len()) {
-                return tasks(start, &mut all.numbers, words, parts).try_for_each(|task| self.run(task, wanted, done));
+                return tasks(start, &mut all.numbers, words, parts).try_for_each(|task| self.run(task, is_wanted, done));
             }
         }
 

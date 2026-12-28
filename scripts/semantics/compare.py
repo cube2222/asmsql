@@ -18,6 +18,8 @@ GROUPED = "(VALUES (1, 1, 10), (1, 2, 20), (2, NULL, 30), (NULL, 1, 40)) t(a, b,
 JSON = "(SELECT CAST('{\"x\": 7, \"s\": \"abc\", \"t\": \"7\", \"b\": true, \"z\": null, \"o\": {\"y\": 1}}' AS {json}) AS n) t"
 # Three partitions with ties, and nulls everywhere.
 WINDOWS = "(VALUES (1, 1, 10), (1, 2, 20), (1, 2, NULL), (1, NULL, 40), (2, 5, 50), (2, 5, 60), (NULL, 1, 70), (NULL, 3, 80)) t(p, o, x)"
+FEW = "(VALUES (1), (2), (4), (10), (NULL)) t(x)"
+PAIRS = "(VALUES (CAST(1.0 AS DOUBLE PRECISION), CAST(2.0 AS DOUBLE PRECISION)), (2, 4.5), (3, 5.5), (NULL, 1), (7, NULL)) t(x, y)"
 # The name, the query, and the one for PostgreSQL if it has to be written in another way there.
 CASES = [
     ("order: nulls", f"SELECT x FROM {INTS} ORDER BY x"),
@@ -420,6 +422,35 @@ CASES = [
     ("intervals: parts of a difference", "SELECT extract(epoch FROM a - b), extract(day FROM a - b), extract(hour FROM a - b), extract(second FROM a - b) FROM (VALUES (TIMESTAMP '2024-01-05 03:01:02.5', TIMESTAMP '2024-01-01')) t(a, b)"),
     ("intervals: compared with text", "SELECT a - b > '1 day' FROM (VALUES (TIMESTAMP '2024-01-05', TIMESTAMP '2024-01-01')) t(a, b)"),
     ("intervals: date_trunc", "SELECT date_trunc('hour', INTERVAL '-90 minutes'), date_trunc('day', INTERVAL '50 hours')"),
+    ("quantiles: percentile_cont and percentile_disc", f"SELECT percentile_cont(0.9) WITHIN GROUP (ORDER BY x), percentile_disc(0.3) WITHIN GROUP (ORDER BY x) FROM {FEW}"),
+    ("quantiles: in the opposite order", f"SELECT percentile_cont(0.3) WITHIN GROUP (ORDER BY x DESC), percentile_disc(0.5) WITHIN GROUP (ORDER BY x DESC) FROM {FEW}"),
+    ("quantiles: 0.07 of 100 values", "SELECT percentile_disc(0.07) WITHIN GROUP (ORDER BY x) FROM (SELECT * FROM generate_series(1, 100)) t(x)"),
+    ("quantiles: a list of fractions", f"SELECT quantile_cont(x, [0.5, 1]), quantile_disc(x, [0.5, 1]) FROM {FEW}", f"SELECT percentile_cont(ARRAY[0.5, 1]) WITHIN GROUP (ORDER BY x), percentile_disc(ARRAY[0.5, 1]) WITHIN GROUP (ORDER BY x) FROM {FEW}"),
+    ("quantiles: a list of fractions without rows", f"SELECT quantile_cont(x, [0.5, 1]) FROM {FEW} WHERE x > 100", f"SELECT percentile_cont(ARRAY[0.5, 1]) WITHIN GROUP (ORDER BY x) FROM {FEW} WHERE x > 100"),
+    ("quantiles: of decimals", f"SELECT percentile_cont(0.3) WITHIN GROUP (ORDER BY CAST(x AS DECIMAL(9, 2))) FROM {FEW}"),
+    ("quantiles: of dates", f"SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY DATE '2020-01-01' + x), percentile_cont(0.5) WITHIN GROUP (ORDER BY DATE '2020-01-01' + x) FROM {FEW}"),
+    ("quantiles: of text", f"SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY CAST(x AS VARCHAR)) FROM {FEW}"),
+    ("quantiles: percentile_cont of text", f"SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY CAST(x AS VARCHAR)) FROM {FEW}"),
+    ("quantiles: a fraction above 1", f"SELECT percentile_cont(1.5) WITHIN GROUP (ORDER BY x) FROM {FEW}"),
+    ("quantiles: a negative fraction", f"SELECT quantile_cont(x, -0.25) FROM {FEW}", f"SELECT percentile_cont(-0.25) WITHIN GROUP (ORDER BY x) FROM {FEW}"),
+    ("quantiles: approx_quantile", f"SELECT approx_quantile(x, 0.5), approx_quantile(x, 0.3) FROM {FEW}"),
+    ("quantiles: approx_percentile_cont and approx_median", f"SELECT approx_percentile_cont(0.3) WITHIN GROUP (ORDER BY x), approx_median(x) FROM {FEW}"),
+    ("quantiles: mode of values that come equally often", "SELECT mode() WITHIN GROUP (ORDER BY x), mode() WITHIN GROUP (ORDER BY x DESC) FROM (VALUES (3), (1), (3), (1), (2)) t(x)"),
+    ("quantiles: mode with nulls", "SELECT mode() WITHIN GROUP (ORDER BY x) FROM (VALUES (NULL), (NULL), (7)) t(x)"),
+    ("pairs: corr and covariance", f"SELECT corr(y, x), covar_pop(y, x), covar_samp(y, x) FROM {PAIRS}"),
+    ("pairs: regression", f"SELECT regr_slope(y, x), regr_intercept(y, x), regr_r2(y, x), regr_count(y, x), regr_avgx(y, x), regr_avgy(y, x) FROM {PAIRS}"),
+    ("pairs: sums of squares", f"SELECT regr_sxx(y, x), regr_syy(y, x), regr_sxy(y, x) FROM {PAIRS}"),
+    ("pairs: y is always the same", f"SELECT corr(2, x), covar_pop(2, x), regr_slope(2, x), regr_r2(2, x) FROM {PAIRS}"),
+    ("pairs: x is always the same", f"SELECT corr(y, 2), covar_pop(y, 2), regr_slope(y, 2), regr_intercept(y, 2), regr_r2(y, 2) FROM {PAIRS}"),
+    ("pairs: a single row", f"SELECT corr(y, x), covar_pop(y, x), covar_samp(y, x), regr_slope(y, x), regr_sxx(y, x) FROM {PAIRS} WHERE x < 2"),
+    ("pairs: no rows", f"SELECT corr(y, x), covar_pop(y, x), regr_count(y, x), regr_sxx(y, x) FROM {PAIRS} WHERE x > 100"),
+    ("bits: bit_and, bit_or and bit_xor", "SELECT bit_and(x), bit_or(x), bit_xor(x) FROM (VALUES (6), (3), (NULL), (3)) t(x)"),
+    ("bits: without values", "SELECT bit_and(x), bit_or(x), bit_xor(x) FROM (VALUES (6), (3)) t(x) WHERE x > 10"),
+    ("bits: bit_and of booleans", "SELECT bit_and(x) FROM (VALUES (true), (false)) t(x)"),
+    ("bits: bit_xor of each value once", "SELECT bit_xor(DISTINCT x) FROM (VALUES (6), (3), (3)) t(x)"),
+    ("product: of numbers, and without values", "SELECT product(x), (SELECT product(y) FROM (VALUES (CAST(NULL AS INTEGER))) u(y)) FROM (VALUES (1.5), (2), (NULL)) t(x)"),
+    ("approximate: distinct values", "SELECT approx_count_distinct(x) FROM (VALUES (1), (2), (2), (NULL)) t(x)"),
+    ("approximate: approx_distinct", "SELECT approx_distinct(x) FROM (VALUES (1), (2), (2), (NULL)) t(x)"),
 ]
 
 

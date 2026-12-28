@@ -30,6 +30,7 @@ mod once;
 mod orders;
 mod parquet;
 mod parquet_writer;
+mod quantiles;
 mod random_columns;
 mod random_files;
 mod random_lists;

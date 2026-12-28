@@ -44,11 +44,11 @@
 //! With joins, each table has a [`Scan`] of its own, whose lookups are filters as well. See [`Joins`](crate::Joins).
 
 use crate::{
-    AddedUp, Arithmetic, BestOfGroups, Bounds, ColumnType, Comparison, Condition, ConstantText, DateFunction, Expr, FloatFunction, KeyCondition, KeyEnd, NumberSet, NumberTable, RowFunction, TextCondition, TextFunction,
+    AddedUp, Arithmetic, BestOfGroups, Bounds, ColumnType, Comparison, Condition, ConstantText, DateFunction, Expr, FloatFunction, KeyCondition, KeyEnd, NumberSet, NumberTable, Rank, RowFunction, TextCondition, TextFunction,
     Type,
     conversion_can_fail,
 };
-use std::{collections::BTreeSet, fmt, sync::Arc};
+use std::{collections::BTreeSet, fmt, ops::Range, sync::Arc};
 
 /// All that a query needs to run.
 #[derive(Debug)]
@@ -336,7 +336,7 @@ pub struct ExtremeOfColumn {
 pub struct Grouped {
     /// From batches of the table to each grouping of the first stage, which are the first ones.
     pub scan: Vec<Ways<OverTable>>,
-    /// For medians and `string_agg`: more rows of groupings in later stages.
+    /// For quantiles and `string_agg`: more rows of groupings in later stages.
     pub sorted: Vec<SortedGroups>,
     /// In the order of their stages. Each of them only gets groups from earlier stages.
     pub groupings: Vec<Grouping>,
@@ -347,8 +347,7 @@ pub struct Grouped {
     pub output: Output,
 }
 
-/// Rows that are sorted by the keys of the groups, and then by something else. Only one or two rows of each group are left after that, and these go to
-/// another grouping.
+/// Rows that are sorted by the keys of the groups, and then by something else. Only a single row of each group is left after that, which goes to another grouping.
 #[derive(Debug)]
 pub struct SortedGroups {
     /// Its number. It's not in the first stage.
@@ -380,8 +379,9 @@ pub enum RowsToSort {
 /// What's left of a group.
 #[derive(Clone, Debug)]
 pub enum LeftOfGroup {
-    /// The rows in the middle: one, or two if their number is even. If it's distinct, each value only counts once.
-    Middle { is_distinct: bool },
+    /// The row with the first of these ranks, and after it what the others stand for, one after the other. The first one is always about a value, and these numbers
+    /// of a row are its value. If it's distinct, each value only counts once.
+    Ranks { ranks: Vec<Rank>, is_distinct: bool, value: Range<usize> },
     /// The first row, with the texts of all rows in place of its own. That one is at this word.
     Text { at: usize, separator: ConstantText },
 }

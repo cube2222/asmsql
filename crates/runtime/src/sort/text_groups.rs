@@ -10,7 +10,7 @@
 //!   a   b  └────────┴──────┴─ c   └───┴─ e
 //! ```
 
-use super::{SortOptions, Sorted, Sorting, middles::Groups, output, with_tasks};
+use super::{SortOptions, Sorted, Sorting, groups::Groups, output, with_tasks};
 use crate::{
     Error, Result,
     kernels::compile,
@@ -43,17 +43,17 @@ struct Edge {
 }
 
 /// One row for each group, with its text, as rows of the result in no particular order. Their strings are in the second part.
-pub fn text_groups<'a>(shared: &Results<'a>, order: &Order, sorted: &SortedGroups, options: &SortOptions, chunks: Vec<Chunk>, threads: usize, cancel: &Cancel) -> Result<(Vec<Vec<i64>>, Vec<Texts<'a>>)> {
+pub fn text_groups<'a>(shared: &Results<'a>, order: &Order, sorted: &SortedGroups, options: &SortOptions, chunks: Vec<Chunk>, threads: usize, cancel: &Cancel) -> Result<(Vec<Chunk<'a>>, Vec<Texts<'a>>)> {
     let (joining, large_len) = (&Joining::new(order, sorted), options.large_texts);
     let (mut rows, mut edges, mut texts) = (vec![], vec![], vec![]);
     let found = with_tasks(shared, order, options, chunks, threads, cancel, |tasks| {
         let start = || Ok((Sorting::new(order, options, shared.memory), Worker::new(shared.memory), vec![]));
         let found = in_parallel(threads.min(tasks.len()), tasks.into_iter(), cancel, start, |(sorting, worker, results), task| {
-            sorting.run(task, &(0..usize::MAX), &mut |start, sorted| {
+            sorting.run(task, &|_, _| true, &mut |start, sorted| {
                 let Sorted::Pairs(pairs) = sorted else { unreachable!("rows with a text are too large to be moved") };
                 let groups = worker.join(joining, start, pairs)?;
                 if !groups.is_empty() {
-                    results.push(output(shared, &joining.output, Sorted::Pairs(groups), joining.words, 0..usize::MAX)?.numbers);
+                    results.push(output(shared, &joining.output, Sorted::Pairs(groups), joining.words, 0..usize::MAX)?);
                 }
                 Ok(())
             })
@@ -84,7 +84,7 @@ pub fn text_groups<'a>(shared: &Results<'a>, order: &Order, sorted: &SortedGroup
         *unsafe { text_of(row.as_mut_ptr(), joining.at) } = Text::new(unsafe { std::slice::from_raw_parts(start, len) });
     }
     if !pairs.is_empty() {
-        rows.push(output(shared, &joining.output, Sorted::Pairs(&pairs), joining.words, 0..usize::MAX)?.numbers);
+        rows.push(output(shared, &joining.output, Sorted::Pairs(&pairs), joining.words, 0..usize::MAX)?);
     }
     texts.push(last);
     Ok((rows, texts))

@@ -13,6 +13,7 @@ mod level;
 mod lists;
 mod numbers;
 mod outside;
+mod quantiles;
 mod recursion;
 mod sets;
 mod statement;

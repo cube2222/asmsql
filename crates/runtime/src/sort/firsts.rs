@@ -1,6 +1,6 @@
 //! Leaves out rows that can't be among the first ones of their group, while more of them are still coming.
 
-use super::{SortOptions, Sorting, middles::{Groups, Rows}, with_tasks};
+use super::{SortOptions, Sorting, groups::{Groups, Rows}, with_tasks};
 use crate::{
     Result,
     rows::{Chunk, Results},
@@ -17,7 +17,7 @@ pub fn firsts<'a>(shared: &Results<'a>, order: &Order, of: FirstOfGroups, chunks
     with_tasks(shared, order, options, chunks, 1, &Cancel::new(), |tasks| {
         let mut sorting = Sorting::new(order, options, shared.memory);
         tasks.into_iter().try_for_each(|task| {
-            sorting.run(task, &(0..usize::MAX), &mut |_, sorted| {
+            sorting.run(task, &|_, _| true, &mut |_, sorted| {
                 let rows = Rows::new(&sorted, words);
                 let mut start = 0;
                 while start < rows.len() {

@@ -1,6 +1,6 @@
 //! Turns expressions in SQL into typed ones.
 
-use super::{Columns, Output, best_rows::{self, Which}, days, grouping::Keys, intervals, json, level::Level, lists, outside::is_name, sort_key, subqueries::{self, Around}, tables::TableScope, types, unnest, unsupported, windows};
+use super::{Columns, Output, best_rows::{self, Which}, days, grouping::Keys, intervals, json, level::Level, lists, outside::is_name, quantiles::{self, Quantiles}, sort_key, subqueries::{self, Around}, tables::TableScope, types, unnest, unsupported, windows};
 use crate::{
     Aggregate, Arithmetic, CalculatedLike, CalculatedRegex, Case, Comparison, ConstantText, Error, Expr, ExprKind, FloatFunction, Regex, Result, RowFunction, SortKey, Spread, TextFunction, TextOfRows, Trim, Type, json_values::Form, parse_text,
     text::cannot_convert,
@@ -900,13 +900,13 @@ fn spread(name: &str) -> Option<Spread> {
 /// Not if it's a window function, which has a value for each row.
 pub fn is_aggregate(function: &ast::Function) -> bool {
     let name = function.name.to_string().to_lowercase();
-    let is_known = ["count", "sum", "avg", "min", "max", "median", "string_agg", "array_agg", "list", "bool_and", "every", "bool_or", "count_if", "countif"].contains(&&name[..]);
-    function.over.is_none() && (is_known || spread(&name).is_some() || Which::of(&name).is_some())
+    let is_known = ["count", "sum", "avg", "min", "max", "string_agg", "array_agg", "list", "bool_and", "every", "bool_or", "count_if", "countif"].contains(&&name[..]);
+    function.over.is_none() && (is_known || spread(&name).is_some() || Which::of(&name).is_some() || quantiles::Which::of(&name).is_some())
 }
 
 /// What an aggregate is calculated from.
 pub struct Aggregates {
-    /// Most need a single one, but a median can be between two values.
+    /// Most need a single one, but a quantile can be between two values.
     pub parts: Vec<Aggregate>,
     result: ResultOf,
 }
@@ -916,7 +916,7 @@ enum ResultOf {
     Itself,
     /// It's the number of microseconds in an interval, as a float.
     Interval,
-    Median,
+    Quantiles(Quantiles),
     /// It's a [key](lists::sort_key_with_list) for a list with values of this type.
     SortKey(Type),
     /// The same for what was [collected](lists::as_collected) for a list.
@@ -925,19 +925,20 @@ enum ResultOf {
 
 impl Aggregates {
     fn new(parts: Vec<Aggregate>) -> Aggregates {
-        let result = if parts[0].middle_value().is_some() { ResultOf::Median } else { ResultOf::Itself };
-        Aggregates { parts, result }
+        Aggregates { parts, result: ResultOf::Itself }
     }
 
     /// Its value, given the columns with those of its parts.
     pub fn value(&self, mut columns: impl Iterator<Item = Expr>) -> Expr {
-        let first = columns.next().expect("there is at least one");
+        if let ResultOf::Quantiles(quantiles) = &self.result {
+            return quantiles.value(columns);
+        }
+        let value = columns.next().expect("there is one");
         match self.result {
-            ResultOf::Itself => first,
-            ResultOf::Interval => types::converted_float(first, Type::Interval),
-            ResultOf::Median => types::median(first, columns.next()),
-            ResultOf::SortKey(of) => lists::of_sort_key(first, of),
-            ResultOf::Items(of) => lists::of_items(first, of),
+            ResultOf::Itself | ResultOf::Quantiles(_) => value,
+            ResultOf::Interval => types::converted_float(value, Type::Interval),
+            ResultOf::SortKey(of) => lists::of_sort_key(value, of),
+            ResultOf::Items(of) => lists::of_items(value, of),
         }
     }
 }
@@ -961,6 +962,9 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Sc
     }
     if let Some(which) = Which::of(&name) {
         return best_rows::value(expr, function, list, which, scope).map(|best| Aggregates::new(vec![Aggregate::Best(Box::new(best))]));
+    }
+    if let Some(which) = quantiles::Which::of(&name) {
+        return quantiles::aggregates(expr, function, list, which, scope).map(|(parts, quantiles)| Aggregates { parts, result: ResultOf::Quantiles(quantiles) });
     }
     let [FunctionArg::Unnamed(argument)] = &list.args[..] else { return unsupported(expr) };
     let (name, is_distinct) = (function.name.to_string(), list.duplicate_treatment == Some(ast::DuplicateTreatment::Distinct));
@@ -996,16 +1000,6 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Sc
             types::cast(value, Type::Float64).map(aggregate)
         } else if is_possible { Ok(aggregate(value)) } else { unsupported(format!("`{expr}`, because it's of {}", value.ty)) }
     };
-    if name == "median" {
-        let value = value?;
-        if lists::values_of(value.ty).is_some() {
-            return unsupported(format!("`{expr}`, because it's of {}", value.ty));
-        }
-        // Of others, it's the smaller one.
-        let uppers = if types::has_middle(value.ty) { &[false, true][..] } else { &[false] };
-        let aggregates = uppers.iter().map(|upper| Aggregate::Middle { of: value.clone(), upper: *upper });
-        return Ok(Aggregates::new(aggregates.map(|aggregate| if is_distinct { Aggregate::Distinct(Box::new(aggregate)) } else { aggregate }).collect()));
-    }
     // The average is a float at first.
     let mut is_interval = false;
     let aggregate = match &name[..] {
@@ -1033,7 +1027,7 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Sc
 }
 
 /// The value of an aggregate if the row passes its filter. No aggregate counts nulls, so these can take the place of what's left out.
-fn only_if(filter: Option<&Expr>, value: Expr) -> Expr {
+pub fn only_if(filter: Option<&Expr>, value: Expr) -> Expr {
     let ty = value.ty;
     match filter {
         Some(filter) => Expr::case_if_needed(filter.clone(), value, Expr::null(ty)),

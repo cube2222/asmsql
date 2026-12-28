@@ -1,0 +1,177 @@
+//! Aggregates that return one of the sorted values of a group, or something between two of them:
+//!
+//! ```text
+//! percentile_disc(0.3) WITHIN GROUP (ORDER BY a)     the first value for which 30% of all aren't larger
+//! percentile_cont(0.3) WITHIN GROUP (ORDER BY a)     what's 30% of the way from the first to the last one, if they all have the same distance
+//! quantile_disc(a, 0.3), quantile_cont(a, 0.3)       the same
+//! median(a)                                          quantile_cont(a, 0.5), or quantile_disc if nothing can be between two values
+//! approx_quantile(a, 0.3)                            quantile_cont(a, 0.3), rounded to the type of a
+//! mode(a)                                            the value that comes most often
+//! ```
+//!
+//! With a list of fractions, the result is a list as well.
+
+use super::{expression::{Scope, distinct_and_order, expression, only_if, passes}, lists, sort_key, types, unsupported};
+use crate::{Aggregate, Bounds, Expr, ExprKind, Fraction, Rank, Result, Type};
+use sqlparser::ast::{self, FunctionArg, FunctionArgExpr};
+
+/// Which value it is.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Which {
+    /// One of them.
+    Discrete,
+    /// Between two of them.
+    Continuous,
+    /// The same, but of the same type as the values.
+    Approximate,
+    /// Its fraction is a half.
+    Median { is_approximate: bool },
+    MostOften,
+}
+
+impl Which {
+    /// For an aggregate with this name in lowercase.
+    pub fn of(name: &str) -> Option<Which> {
+        Some(match name {
+            "percentile_disc" | "quantile_disc" | "quantile" => Which::Discrete,
+            "percentile_cont" | "quantile_cont" => Which::Continuous,
+            "approx_quantile" | "approx_percentile" | "approx_percentile_cont" => Which::Approximate,
+            "median" => Which::Median { is_approximate: false },
+            "approx_median" => Which::Median { is_approximate: true },
+            "mode" => Which::MostOften,
+            _ => return None,
+        })
+    }
+}
+
+/// How to get the result from the values with some ranks.
+#[derive(Clone, Copy)]
+enum From {
+    /// It's the only one.
+    Itself,
+    /// It's halfway between two of them.
+    Middle,
+    /// The third number says how far it is from the first to the second one.
+    Between,
+    /// The same with the type of the values.
+    Rounded,
+}
+
+/// What the result is made of.
+pub struct Quantiles {
+    from: Vec<From>,
+    is_list: bool,
+}
+
+impl Quantiles {
+    /// The result, given the columns with those of its parts.
+    pub fn value(&self, mut columns: impl Iterator<Item = Expr>) -> Expr {
+        let mut first = None;
+        let mut next = || {
+            let column = columns.next().expect("all of its parts are there");
+            first.get_or_insert_with(|| column.clone());
+            column
+        };
+        let values = self.from.iter().map(|from| match from {
+            From::Itself => next(),
+            From::Middle => types::median(next(), next()),
+            From::Between => types::between(next(), next(), next()),
+            From::Rounded => types::between_rounded(next(), next(), next()),
+        });
+        let mut values: Vec<Expr> = values.collect();
+        if !self.is_list {
+            return values.remove(0);
+        }
+        // Without any values, there's no list either.
+        let list = lists::make(values).expect("there aren't too many");
+        let ty = list.ty;
+        first.map_or(list.clone(), |first| Expr::case_if_needed(first.is_present(), list, Expr::null(ty)))
+    }
+}
+
+pub fn aggregates(expr: &ast::Expr, function: &ast::Function, list: &ast::FunctionArgumentList, which: Which, scope: &mut dyn Scope) -> Result<(Vec<Aggregate>, Quantiles)> {
+    // Everything else has to be known.
+    let plain = ast::Function { within_group: vec![], ..function.clone() };
+    let (is_distinct, []) = distinct_and_order(&ast::Expr::Function(plain.clone()), &plain, list)? else {
+        return unsupported(format!("`{expr}`, because its order comes after `WITHIN GROUP`"));
+    };
+    let mut arguments = vec![];
+    for argument in &list.args {
+        let FunctionArg::Unnamed(FunctionArgExpr::Expr(argument)) = argument else { return unsupported(expr) };
+        arguments.push(argument);
+    }
+    let (value, options) = match &function.within_group[..] {
+        [] if arguments.is_empty() => return unsupported(format!("`{expr}`, because it needs a value")),
+        [] => (arguments.remove(0), ast::OrderByOptions::default()),
+        [ast::OrderByExpr { expr: value, options, .. }] => (value, options.clone()),
+        _ => return unsupported(format!("`{expr}`, because it can only have one order")),
+    };
+    let value = expression(value, scope)?;
+    if lists::values_of(value.ty).is_some() {
+        return unsupported(format!("`{expr}`, because it's of {}", value.ty));
+    }
+    let key = sort_key(value, &options)?;
+    let descending = key.descending;
+    let filter = function.filter.as_ref().map(|filter| passes(filter, scope)).transpose()?;
+    let value = only_if(filter.as_ref(), key.expr);
+    let ty = value.ty;
+
+    let (fractions, is_list) = match (which, &arguments[..]) {
+        (Which::Median { .. }, []) => (vec![Fraction::HALF], false),
+        (Which::MostOften, []) if !is_distinct => {
+            return Ok((vec![Aggregate::MostOften { of: value, largest: descending }], Quantiles { from: vec![From::Itself], is_list: false }));
+        }
+        (Which::Discrete | Which::Continuous | Which::Approximate, [of]) => match without_parentheses(of) {
+            ast::Expr::Array(ast::Array { elem, .. }) => (elem.iter().map(|of| fraction(expr, of, scope)).collect::<Result<_>>()?, true),
+            of => (vec![fraction(expr, of, scope)?], false),
+        },
+        _ => return unsupported(expr),
+    };
+    let has_middle = types::has_middle(ty);
+    let is_discrete = which == Which::Discrete || which == Which::Median { is_approximate: false } && !has_middle;
+    if !is_discrete && !has_middle {
+        return unsupported(format!("`{expr}`, because there's nothing between two values of {ty}"));
+    }
+    let (mut parts, mut from) = (vec![], vec![]);
+    for fraction in fractions {
+        let ascending = if descending { fraction.rest() } else { fraction };
+        let is_rounded = matches!(which, Which::Approximate | Which::Median { is_approximate: true });
+        let (ranks, how) = if is_discrete {
+            (vec![if descending { Rank::Last(fraction) } else { Rank::First(fraction) }], From::Itself)
+        } else if fraction == Fraction::HALF && !is_rounded {
+            (vec![Rank::Below(fraction), Rank::Above(fraction)], From::Middle)
+        } else {
+            (vec![Rank::Below(ascending), Rank::Above(ascending), Rank::Between(ascending)], if is_rounded { From::Rounded } else { From::Between })
+        };
+        let aggregate = |rank| Aggregate::Ranked { of: value.clone(), rank };
+        parts.extend(ranks.into_iter().map(|rank| if is_distinct { Aggregate::Distinct(Box::new(aggregate(rank))) } else { aggregate(rank) }));
+        from.push(how);
+    }
+    if parts.is_empty() {
+        return unsupported(format!("`{expr}` without any fractions"));
+    }
+    if from.len() > MOST_FRACTIONS {
+        return unsupported(format!("`{expr}` with more than {MOST_FRACTIONS} fractions"));
+    }
+    Ok((parts, Quantiles { from, is_list }))
+}
+
+/// A list can't have more values than that, unless they are constants.
+const MOST_FRACTIONS: usize = crate::lists::MOST_MADE;
+
+fn without_parentheses(expr: &ast::Expr) -> &ast::Expr {
+    if let ast::Expr::Nested(inner) = expr { without_parentheses(inner) } else { expr }
+}
+
+/// A constant from 0 to 1.
+fn fraction(expr: &ast::Expr, of: &ast::Expr, scope: &mut dyn Scope) -> Result<Fraction> {
+    let value = expression(of, scope)?.simplified(&|_| Bounds { nullable: true, ..Bounds::ANY });
+    let fraction = match (&value.kind, value.ty) {
+        (ExprKind::Constant(number), Type::Float64) => Fraction::of_float(f64::from_bits(*number as u64)),
+        (ExprKind::Constant(number), Type::Float32) => Fraction::of_float(f32::from_bits(*number as u32)),
+        (ExprKind::Constant(number), Type::Decimal { scale, .. }) => 10u64.checked_pow(scale as u32).and_then(|of| Fraction::new(u64::try_from(*number).ok()?, of)),
+        (ExprKind::Constant(number), Type::Int32 | Type::Int64) => u64::try_from(*number).ok().and_then(|number| Fraction::new(number, 1)),
+        _ => return unsupported(format!("`{expr}`, because `{of}` isn't a constant number")),
+    };
+    fraction.map_or_else(|| unsupported(format!("`{expr}`, because `{of}` isn't between 0 and 1")), Ok)
+}

@@ -12,6 +12,7 @@ mod like;
 mod needed;
 mod nulls;
 mod numbers;
+mod ranks;
 mod types;
 mod windows;
 
@@ -21,6 +22,7 @@ pub use expr::{Expr, ExprKind, PLACES_IN_MORSEL, either_bounds, extreme_bounds};
 pub use facts::{Column, Estimate, Facts, Schema, UnsupportedColumn};
 pub use joins::{JoinInput, JoinKind, JoinTree, conditions_of};
 pub use numbers::{Arithmetic, Bounds, Comparison, Condition, Exact, KeyCondition, NO_RESULT, TextCondition};
+pub use ranks::{Fraction, Rank};
 pub use types::{ColumnType, Type, conversion_can_fail, converted, float_order, from_float_order, power_of_ten};
 pub use windows::{Excluded, Frame, FrameEnd, FrameLimit, FrameUnits, WindowFunction, WindowPlace, WindowValue};
 

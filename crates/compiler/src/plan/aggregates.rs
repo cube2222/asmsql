@@ -1,6 +1,6 @@
 //! What's calculated for each group.
 
-use super::{Expr, ExprKind, KeySet, SortKey, Type};
+use super::{Expr, ExprKind, KeySet, Rank, SortKey, Type};
 use crate::{ConstantText, RowFunction, lists::ListRow};
 
 /// The variance, or its square root, which is the standard deviation.
@@ -23,10 +23,11 @@ pub enum Aggregate {
     Max(Expr),
     /// How far the values are from their average. That's a float with 64 bits, and null if there are too few values.
     Spread { of: Expr, kind: Spread },
-    /// The smaller or larger one of the two values in the middle of all, for the median. If there's only one, both are the same. In the last
-    /// stages, where the values are only those in the middle, these are the smallest and largest one.
-    Middle { of: Expr, upper: bool },
-    /// A count, a sum, an average, a spread, a middle or a list where each value only counts once. The values of the list are in any order.
+    /// What's at this place if all values are sorted, for medians and other quantiles.
+    Ranked { of: Expr, rank: Rank },
+    /// The value that comes most often. Of several ones, it's the smallest or the largest one.
+    MostOften { of: Expr, largest: bool },
+    /// A count, a sum, an average, a spread, a quantile or a list where each value only counts once. The values of the list are in any order.
     Distinct(Box<Aggregate>),
     /// Puts the text of all rows together, see [`TextOfRows`].
     Concat(Box<TextOfRows>),
@@ -94,8 +95,8 @@ impl Aggregate {
             Aggregate::Sum(Expr { ty: Type::Decimal { scale, .. }, .. }) => Type::Decimal { digits: 38, scale: *scale },
             Aggregate::Sum(Expr { ty: ty @ (Type::Float64 | Type::Interval), .. }) => *ty,
             Aggregate::CountRows | Aggregate::Count(_) | Aggregate::Sum(_) => Type::Int64,
-            Aggregate::Average(_) | Aggregate::Spread { .. } => Type::Float64,
-            Aggregate::Min(value) | Aggregate::Max(value) | Aggregate::Middle { of: value, .. } => value.ty,
+            Aggregate::Average(_) | Aggregate::Spread { .. } | Aggregate::Ranked { rank: Rank::Between(_), .. } => Type::Float64,
+            Aggregate::Min(value) | Aggregate::Max(value) | Aggregate::Ranked { of: value, .. } | Aggregate::MostOften { of: value, .. } => value.ty,
         }
     }
 
@@ -104,7 +105,7 @@ impl Aggregate {
         match self {
             Aggregate::CountRows => None,
             Aggregate::Count(value) | Aggregate::Sum(value) | Aggregate::Average(value) | Aggregate::Min(value) | Aggregate::Max(value) => Some(value),
-            Aggregate::Spread { of, .. } | Aggregate::Middle { of, .. } => Some(of),
+            Aggregate::Spread { of, .. } | Aggregate::Ranked { of, .. } | Aggregate::MostOften { of, .. } => Some(of),
             Aggregate::Distinct(of) => of.value(),
             Aggregate::Concat(of) => Some(&of.text),
             Aggregate::Best(of) => Some(&of.value),
@@ -129,7 +130,8 @@ impl Aggregate {
             Aggregate::Sum(value) => Aggregate::Sum(change(value)),
             Aggregate::Average(value) => Aggregate::Average(change(value)),
             Aggregate::Spread { of, kind } => Aggregate::Spread { of: change(of), kind: *kind },
-            Aggregate::Middle { of, upper } => Aggregate::Middle { of: change(of), upper: *upper },
+            Aggregate::Ranked { of, rank } => Aggregate::Ranked { of: change(of), rank: *rank },
+            Aggregate::MostOften { of, largest } => Aggregate::MostOften { of: change(of), largest: *largest },
             Aggregate::Min(value) => Aggregate::Min(change(value)),
             Aggregate::Max(value) => Aggregate::Max(change(value)),
             Aggregate::Distinct(of) => Aggregate::Distinct(Box::new(of.map(change))),
@@ -152,11 +154,11 @@ impl Aggregate {
         }
     }
 
-    /// The value of which only those in the middle matter, and whether each one only counts once.
-    pub fn middle_value(&self) -> Option<(&Expr, bool)> {
+    /// The value of which only the one with this rank matters, and whether each one only counts once.
+    pub fn ranked(&self) -> Option<(&Expr, Rank, bool)> {
         match self {
-            Aggregate::Middle { of, .. } => Some((of, false)),
-            Aggregate::Distinct(aggregate) => aggregate.middle_value().map(|(of, _)| (of, true)),
+            Aggregate::Ranked { of, rank } => Some((of, *rank, false)),
+            Aggregate::Distinct(aggregate) => aggregate.ranked().map(|(of, rank, _)| (of, rank, true)),
             _ => None,
         }
     }
@@ -164,18 +166,22 @@ impl Aggregate {
     /// Whether it's only possible for groups. That goes for everything that needs all values at once: to sort them, or to find out which ones are the same. And for
     /// what keeps more of a row than a few numbers. For all others, it's enough to go through the rows in any order.
     pub fn needs_groups(&self) -> bool {
-        matches!(self, Aggregate::Middle { .. } | Aggregate::Distinct(_) | Aggregate::Concat(_) | Aggregate::Best(_))
+        matches!(self, Aggregate::Ranked { .. } | Aggregate::MostOften { .. } | Aggregate::Distinct(_) | Aggregate::Concat(_) | Aggregate::Best(_))
     }
 
     /// Whether the values have to be sorted.
     pub fn sorts_values(&self) -> bool {
-        self.middle_value().is_some() || matches!(self, Aggregate::Concat(of) if of.needs_sorting())
+        self.ranked().is_some() || matches!(self, Aggregate::Concat(of) if of.needs_sorting())
     }
 
-    /// The value of which each one only counts once.
+    /// The value of which each one only counts once, because the rows are grouped by it first.
     pub fn distinct_value(&self) -> Option<&Expr> {
-        let Aggregate::Distinct(of) = self else { return None };
+        let of = match self {
+            Aggregate::Distinct(of) => of,
+            Aggregate::MostOften { of, .. } => return Some(of),
+            _ => return None,
+        };
         // Numbers are easier to compare than the texts that they become in a list.
-        of.value().filter(|_| of.middle_value().is_none()).map(|value| if let Aggregate::Concat(_) = **of { collected(value).0 } else { value })
+        of.value().filter(|_| of.ranked().is_none()).map(|value| if let Aggregate::Concat(_) = **of { collected(value).0 } else { value })
     }
 }

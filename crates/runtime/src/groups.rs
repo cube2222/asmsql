@@ -12,7 +12,7 @@
 //!    same way, one stage after the other.
 //!
 //! For medians and `string_agg`, there are also rows that are sorted once all of them are there. The few that are left of each group after that go to
-//! another grouping, see [`sort::middles`] and [`sort::text_groups`].
+//! another grouping, see [`sort::ranks`] and [`sort::text_groups`].
 //!
 //! Generated code does all of the work on rows and groups. This makes sure that it has the memory.
 //!
@@ -30,7 +30,7 @@ use crate::{
     limit::{QueryMemory, Reservation},
     pieces::{Buffers, Finisher, PieceRoom},
     result::Rows,
-    rows::{Results, Writer, collect},
+    rows::{self, Results, Writer, collect},
     schedule::{Cancel, Stop, in_parallel, run_workers},
     sink::{BATCH, GroupKernel, NO_STATE, Sink},
     sort,
@@ -1168,8 +1168,11 @@ impl SortedGroups<'_> {
         let (chunks, mut texts): (Vec<_>, Vec<_>) = writers.into_iter().map(Writer::into_rows).unzip();
         let chunks = chunks.into_iter().flatten().collect();
         let compiler::SortedGroups { output, group, left, .. } = self.plan;
-        let rows: Vec<Vec<i64>> = match (&output.order, left) {
-            (Some(order), LeftOfGroup::Middle { is_distinct }) => sort::middles(&self.results, order, *group, *is_distinct, &options.sort, chunks, options.threads, cancel)?,
+        let rows: Vec<rows::Chunk> = match (&output.order, left) {
+            (Some(order), LeftOfGroup::Ranks { ranks, is_distinct, value }) => {
+                let of = sort::Quantiles { ranks, is_distinct: *is_distinct, value: value.clone(), group: *group };
+                sort::ranks(&self.results, order, &of, &options.sort, chunks, options.threads, cancel)?
+            }
             (Some(order), LeftOfGroup::Text { .. }) => {
                 let (rows, new) = sort::text_groups(&self.results, order, self.plan, &options.sort, chunks, options.threads, cancel)?;
                 // The keys still have the old ones.
@@ -1179,12 +1182,22 @@ impl SortedGroups<'_> {
                 texts.extend(new);
                 rows
             }
-            // All of them are the same.
-            (None, _) => chunks.into_iter().map(|chunk| chunk.numbers).collect(),
+            // All of them are the same, so any row has the values with all ranks.
+            (None, _) => {
+                let mut rows: Vec<rows::Chunk> = chunks;
+                rows.retain(|rows| !rows.numbers.is_empty());
+                rows.truncate(1);
+                for rows::Chunk { numbers, .. } in &mut rows {
+                    numbers.truncate(output.width);
+                    let LeftOfGroup::Ranks { ranks, value, .. } = left else { continue };
+                    ranks[1..].iter().for_each(|rank| if rank.is_value() { numbers.extend_from_within(value.clone()) } else { numbers.push(0) });
+                }
+                rows
+            }
         };
         let waiting = Mutex::new(threads);
         let start = || Ok((next_thread(shared, &waiting, target), self.reader.batch(), group_table::Buffers::default()));
-        let batches = rows.iter().flat_map(|rows| rows.chunks(BATCH * output.width));
+        let batches = rows.iter().flat_map(|rows| rows.numbers.chunks(BATCH * self.plan.table.width));
         let to = self.plan.to;
         let done = in_parallel(options.threads, batches, cancel, start, |(thread, batch, buffers), rows| {
             let mut columns = buffers.of_rows(&self.reader, rows);

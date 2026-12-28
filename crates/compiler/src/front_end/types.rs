@@ -414,19 +414,17 @@ pub fn concat(parts: Vec<Expr>) -> Result<Expr> {
     }
 }
 
-// ---- Medians ----
+// ---- Medians and other quantiles ----
 
-/// Whether there can be a median between two values of this type.
+/// Whether there can be something between two values of this type.
 pub fn has_middle(ty: Type) -> bool {
     is_number(ty) || ty.is_float() || is_day(ty) || ty == Type::Interval
 }
 
-/// The median, given the two values in the middle, of which the first one isn't larger. They are the same if there's only one. Of types
-/// without anything in between, there's only the smaller one.
+/// The median, given the two values in the middle, of which the first one isn't larger. They are the same if there's only one.
 ///
 /// As in DuckDB, the result is a float for whole numbers, and a timestamp for dates. It's also a float for decimals.
-pub fn median(lower: Expr, upper: Option<Expr>) -> Expr {
-    let Some(upper) = upper else { return lower };
+pub fn median(lower: Expr, upper: Expr) -> Expr {
     let ty = lower.ty;
     let both = || [lower.clone(), upper.clone()];
     let whole = |value: Expr| value.cast(Type::Int64);
@@ -457,6 +455,43 @@ pub fn median(lower: Expr, upper: Option<Expr>) -> Expr {
             Expr::case(Expr::compare(Comparison::Eq, both()[0].clone().ordered(), both()[1].clone().ordered()), lower, Expr::float_arithmetic(Arithmetic::Add, left, right))
         }
     }
+}
+
+/// The same for any place between two values. The distance is a float from 0 to 1.
+pub fn between(lower: Expr, upper: Expr, distance: Expr) -> Expr {
+    let ty = lower.ty;
+    if is_time(ty) {
+        let to = if ty == Type::Date { Type::Timestamp } else { ty };
+        return between_rounded(moment(lower, to), moment(upper, to), distance);
+    }
+    let float = |value: Expr| if value.ty == Type::Float64 { value } else { value.convert(Type::Float64) };
+    let of = |op: Arithmetic, left: Expr, right: Expr| Expr::float_arithmetic(op, left, right);
+    let [left, right] = [lower.clone(), upper.clone()].map(float);
+    if !ty.is_float() {
+        return of(Arithmetic::Add, left.clone(), of(Arithmetic::Multiply, of(Arithmetic::Subtract, right, left), distance));
+    }
+    // Also right for values that are infinite, or so large that their distance is.
+    let number = |number: f64| Expr::constant(number.to_bits() as i64, Type::Float64);
+    let is_lower = Expr::compare(Comparison::Eq, lower.clone().ordered(), upper.ordered()).or(Expr::compare(Comparison::Eq, distance.clone().ordered(), number(0.0).ordered()));
+    let rest = of(Arithmetic::Subtract, number(1.0), distance.clone());
+    let sum = of(Arithmetic::Add, of(Arithmetic::Multiply, left, rest), of(Arithmetic::Multiply, right, distance));
+    Expr::case(is_lower, lower, if ty == Type::Float32 { sum.convert(ty) } else { sum })
+}
+
+/// The same, but rounded to the type of the values.
+pub fn between_rounded(lower: Expr, upper: Expr, distance: Expr) -> Expr {
+    let ty = lower.ty;
+    if ty.is_float() {
+        return between(lower, upper, distance);
+    }
+    let [left, right] = [lower, upper].map(|value| value.cast(Type::Int64));
+    if matches!(ty, Type::Int32 | Type::Date | Type::Decimal { digits: ..=15, .. }) {
+        // Floats have all of these numbers exactly, so it's the same as casting the result.
+        return between(left, right, distance).convert(Type::Int64).cast(ty);
+    }
+    let whole = Expr::arithmetic(Arithmetic::Subtract, right, left.clone(), Type::Int64);
+    let part = Expr::float_arithmetic(Arithmetic::Multiply, whole.convert(Type::Float64), distance).convert(Type::Int64);
+    Expr::arithmetic(Arithmetic::Add, left, part, Type::Int64).cast(ty)
 }
 
 // ---- Dates and timestamps ----

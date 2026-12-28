@@ -16,7 +16,7 @@
 //!
 //! Rows with the same place in the order stay in the one that they came in, so the same query always has the same result.
 
-use super::{Known, NO_SORT_STATE, Part, SortOptions, Sorted, Sorting, Task, if_apart, middles::Groups, parts::split, run, tasks};
+use super::{Known, NO_SORT_STATE, Part, SortOptions, Sorted, Sorting, Task, if_apart, groups::Groups, parts::split, run, tasks};
 use crate::{
     Result,
     kernels::compile,
@@ -85,7 +85,7 @@ pub fn windows(shared: &Results, order: &Order, windows: &Windows, options: &Sor
         };
         match task.known {
             Known::Constant | Known::Sorted => done(task.start, Sorted::Rows(task.rows)),
-            Known::Nothing | Known::Reversed => sorting.run(task, &(0..usize::MAX), &mut done),
+            Known::Nothing | Known::Reversed => sorting.run(task, &|_, _| true, &mut done),
         }
     })?;
     drop((small, chunks));

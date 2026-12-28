@@ -4,7 +4,7 @@
 use super::{Ending, Query, Table, columns, numbers, filter::conjuncts, order::Packing, sets::View, states::{self, Centered, Extreme, State, Stored, Sum}, steps::{ColumnStep, Remembered, Steps}, windows::NumberedRows};
 use crate::{
     Aggregate, Arithmetic, BestRow, Bounds, Column, Comparison, ConstantText, Exact, Expr, ExprKind, Facts, FirstOfGroups, FirstOfKeys, FloatFunction, GroupTable, Input, KeyEnd, Layout, LeftOfGroup, Order, Output, OutputColumn, OverTable,
-    Pipeline, RowsToSort, Select, SortKey, SortedGroups, Spread, Step, TextOfRows, Type, Value, Ways,
+    Pipeline, Rank, RowsToSort, Select, SortKey, SortedGroups, Spread, Step, TextOfRows, Type, Value, Ways,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -92,33 +92,52 @@ impl<'a> ToSort<'a> {
         KeyEnd { bits, texts }
     }
 
-    /// The rows that are left of each group, as a table with the keys and the value.
-    fn left(&self, facts: &Facts, output: &Output, then: impl FnOnce(&mut Table) -> Ways<OverTable>) -> GroupTable<Ways<OverTable>> {
+    /// The rows that are left of each group, as a table with the keys and the value. `more` are other columns, and `width` is the size of a row with these.
+    fn left(&self, facts: &Facts, output: &Output, more: Vec<(Column, OutputColumn)>, width: usize, then: impl FnOnce(&mut Table) -> Ways<OverTable>) -> GroupTable<Ways<OverTable>> {
         let column = |expr: &Expr| {
             let known = facts.bounds(expr);
             Column::new(expr.ty, Bounds { nullable: known.nullable && self.text != Some(expr), ..known })
         };
-        let facts = Facts { columns: self.outputs.iter().chain(self.text).map(column).collect(), ..*facts };
+        let facts = Facts { columns: self.outputs.iter().chain(self.text).map(column).chain(more.iter().map(|(column, _)| *column)).collect(), ..*facts };
         let mut left = Table::new(&facts, None);
         let then = then(&mut left);
         let scan = left.scan();
         let needed: BTreeSet<usize> = scan.columns.iter().map(|column| column.number).collect();
-        let columns = output.columns.iter().copied().enumerate().filter(|(number, _)| needed.contains(number)).collect();
-        GroupTable { scan, columns, width: output.width, then }
+        let columns = output.columns.iter().copied().chain(more.into_iter().map(|(_, column)| column)).enumerate().filter(|(number, _)| needed.contains(number)).collect();
+        GroupTable { scan, columns, width, then }
     }
 }
 
-/// Finds the middle of each group, for medians. `then` adds the rows that are left to a grouping, whose columns are the keys and the value.
-pub fn middle(keys: &[Expr], value: &Expr, is_distinct: bool, facts: &Facts, table: &mut Table, then: impl FnOnce(&mut Table) -> Ways<OverTable>) -> SortedGroups {
+/// Finds the values with some ranks in each group, for medians and other quantiles. `then` adds the row that's left of each group to a grouping. Its columns are the
+/// keys, and the numbers with these ranks.
+pub fn ranks(keys: &[Expr], value: &Expr, ranks: &[Rank], is_distinct: bool, facts: &Facts, table: &mut Table, then: impl FnOnce(&mut Table) -> Ways<OverTable>) -> SortedGroups {
     let to_sort = ToSort::by_value(keys, value);
     let present = value.clone().is_present();
     let condition = Some(&present).filter(|_| facts.bounds(value).nullable);
     let (Select { rows, output }, packing) = of_some_rows(&to_sort.ending(), condition, table);
-    let table = to_sort.left(facts, &output, then);
-    SortedGroups { to: 0, rows: RowsToSort::OfTable(rows), output, group: to_sort.group(packing.as_ref()), left: LeftOfGroup::Middle { is_distinct }, table }
+    // The row with the first one is there already. All others come after it.
+    let first = output.columns[keys.len()];
+    let value = first.value..first.value + if value.ty.is_text() { 2 } else { 1 };
+    let mut width = output.width;
+    let mut add = |rank: &Rank| {
+        let start = width;
+        width += if rank.is_value() { value.len() } else { 1 };
+        // Rows without a value aren't sorted.
+        let column = OutputColumn { value: start, present: None, ..first };
+        let known = facts.bounds(&to_sort.outputs[keys.len()]);
+        if rank.is_value() {
+            (Column::new(to_sort.outputs[keys.len()].ty, Bounds { nullable: false, ..known }), column)
+        } else {
+            (Column::new(Type::Int64, Bounds::new(0, 1f64.to_bits() as i64)), OutputColumn { ty: Type::Int64, ..column })
+        }
+    };
+    let more = ranks[1..].iter().map(&mut add).collect();
+    let table = to_sort.left(facts, &output, more, width, then);
+    let left = LeftOfGroup::Ranks { ranks: ranks.into(), is_distinct, value };
+    SortedGroups { to: 0, rows: RowsToSort::OfTable(rows), output, group: to_sort.group(packing.as_ref()), left, table }
 }
 
-/// Puts the texts of all rows of a group together, for `string_agg`. See [`middle`] for `then`.
+/// Puts the texts of all rows of a group together, for `string_agg`. See [`ranks`] for `then`.
 pub fn concat(keys: &[Expr], of: &TextOfRows, facts: &Facts, table: &mut Table, then: impl FnOnce(&mut Table) -> Ways<OverTable>) -> SortedGroups {
     let to_sort = ToSort::with_text(keys, &of.text, of.order.iter().cloned().chain([ascending(&Expr::place())]));
     let present = of.text.clone().is_present();
@@ -126,7 +145,7 @@ pub fn concat(keys: &[Expr], of: &TextOfRows, facts: &Facts, table: &mut Table, 
     let (Select { rows, output }, packing) = of_some_rows(&to_sort.ending(), condition, table);
     let packing = packing.expect("the place is a key");
     let left = LeftOfGroup::Text { at: packing.text.expect("there is one"), separator: of.separator.clone() };
-    let table = to_sort.left(facts, &output, then);
+    let table = to_sort.left(facts, &output, vec![], output.width, then);
     SortedGroups { to: 0, rows: RowsToSort::OfTable(rows), output, group: to_sort.group(Some(&packing)), left, table }
 }
 
@@ -138,7 +157,7 @@ pub fn concat_of_groups(from: usize, complete: Complete, separator: &ConstantTex
     let (rows, output, packing) = of_passing_groups(complete, &to_sort.ending());
     let packing = packing.expect("the place is a key");
     let left = LeftOfGroup::Text { at: packing.text.expect("there is one"), separator: separator.clone() };
-    let table = to_sort.left(&complete.facts(), &output, then);
+    let table = to_sort.left(&complete.facts(), &output, vec![], output.width, then);
     SortedGroups { to: 0, rows: RowsToSort::OfGroups { from, rows }, output, group: to_sort.group(Some(&packing)), left, table }
 }
 
@@ -347,7 +366,7 @@ pub fn bounds(query: &Query, facts: &Facts, number: usize) -> Bounds {
             let bounds = facts.bounds(&best.value.clone().ordered());
             Bounds { nullable: bounds.nullable || query.can_have_no_best(best, facts), ..bounds }
         }
-        Aggregate::Middle { .. } | Aggregate::Distinct(_) => unreachable!("only the first stages have them"),
+        Aggregate::Ranked { .. } | Aggregate::MostOften { .. } | Aggregate::Distinct(_) => unreachable!("only the first stages have them"),
     }
 }
 
@@ -572,7 +591,7 @@ fn aggregated_number(steps: &mut Steps, query: &Query, facts: &Facts, stored: &d
             let result = steps.add_bounded(Bounds { nullable: true, ..bounds }, |out| Step::NullIfNone { out, value: result, count });
             from_order(steps, result)
         }
-        Aggregate::Middle { .. } | Aggregate::Distinct(_) => unreachable!("only the first stages have them"),
+        Aggregate::Ranked { .. } | Aggregate::MostOften { .. } | Aggregate::Distinct(_) => unreachable!("only the first stages have them"),
         Aggregate::Concat(_) | Aggregate::Best(_) => unreachable!("they can be text"),
     }
 }

@@ -351,7 +351,7 @@ fn aggregate_states(query: &Query, facts: &Facts, aggregate: &Aggregate) -> Vec<
         },
         Aggregate::Concat(of) => vec![State::Texts { value: of.text.clone(), separator: of.separator.clone() }],
         Aggregate::Best(best) => vec![State::Best(BestOf::new(best, facts))],
-        Aggregate::Middle { .. } | Aggregate::Distinct(_) => unreachable!("these have become aggregates of values that are different already"),
+        Aggregate::Ranked { .. } | Aggregate::MostOften { .. } | Aggregate::Distinct(_) => unreachable!("these have become aggregates of values that are different already"),
     }
 }
 

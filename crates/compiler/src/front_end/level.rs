@@ -171,7 +171,7 @@ impl Level {
     /// stay in the same order if `keeps_order` is set.
     pub fn join_groups(&self, context: &Context, keys: &[Expr], aggregates: &[Aggregate], keeps_order: bool) -> Vec<Expr> {
         if !self.is_cheap(context) {
-            let needed = keys.iter().chain(aggregates.iter().filter_map(|aggregate| aggregate.value())).flat_map(|expr| expr.column_numbers()).max().unwrap_or(0);
+            let needed = keys.iter().chain(aggregates.iter().flat_map(Aggregate::exprs)).flat_map(|expr| expr.column_numbers()).max().unwrap_or(0);
             self.store(context, needed);
         }
         let (rows, kept) = self.inputs.borrow().only(&self.tree.borrow());

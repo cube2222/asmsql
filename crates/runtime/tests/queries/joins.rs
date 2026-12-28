@@ -1891,6 +1891,10 @@ fn the_same_text_as_two_keys() {
         ("SELECT count(*), sum(row), sum(n.id), sum(o.id) FROM a JOIN n ON KEY = n.name JOIN o ON KEY = o.name JOIN c ON a.few = c.few WHERE MORE", false),
         ("SELECT count(*), sum(row), sum(n.id), sum(o.id) FROM a JOIN n ON KEY = n.name LEFT JOIN o ON KEY = o.name WHERE MORE AND a.few IN (SELECT few FROM c)", false),
         ("SELECT count(*), sum(row) FROM a JOIN n ON KEY = n.name JOIN o ON KEY = o.name JOIN empty ON a.few = empty.few WHERE MORE", false),
+        // The conditions before it are about several tables, or about the same one.
+        ("SELECT count(*), sum(row), sum(n.id), sum(o.id) FROM a JOIN c ON a.few = c.few JOIN n ON KEY = n.name JOIN o ON KEY = o.name WHERE MORE", false),
+        ("SELECT count(*), sum(row), sum(n.id) FROM a JOIN c ON a.few = c.few AND MORE JOIN n ON KEY = n.name", false),
+        ("SELECT count(*), sum(row), sum(n.id) FROM a JOIN c ON MORE JOIN n ON a.few = c.few AND KEY = n.name", false),
     ];
     for bad in [None, Some(0), Some(ROWS - 1)] {
         let mut tables = with_a_bad_row(bad);
@@ -1913,6 +1917,28 @@ fn the_same_text_as_two_keys() {
                 }
             }
         }
+    }
+}
+
+/// Text that can fail is null where the conditions before it aren't true. If that made them a part of it, it couldn't be a key, and this would compare 40 billion pairs.
+#[test]
+fn a_text_as_the_key_after_another_one() {
+    const MANY: i64 = 200_000;
+    let numbers: Vec<i64> = (0..MANY).collect();
+    let names = MemoryColumn::text(&numbers.iter().map(|number| Some(format!("key {number}"))).collect::<Vec<_>>());
+    let mut engine = Engine::new(Options::default());
+    engine.add("a", MemoryTable::new(vec![("k".into(), MemoryColumn::int64(&numbers)), ("x".into(), MemoryColumn::int64(&numbers))]));
+    engine.add("n", MemoryTable::new(vec![("k".into(), MemoryColumn::int64(&numbers))]));
+    engine.add("o", MemoryTable::new(vec![("name".into(), names)]));
+    let run = |from: &str| cells(&engine.query(&format!("SELECT count(*), sum(x) FROM (SELECT a.x FROM {from})")).unwrap());
+    let expected = run(&format!("a WHERE x + 1 < {MANY}"));
+    for from in [
+        "a JOIN n ON a.k = n.k JOIN o ON 'key ' || (a.x + 1) = o.name",
+        "a JOIN n ON a.k = n.k AND a.x >= 0 JOIN o ON concat('key ', a.x + 1) = o.name",
+        "a, n, o WHERE a.k = n.k AND 'key ' || (a.x + 1) = o.name",
+        "a, n, o WHERE a.k = n.k AND o.name = 'key ' || (n.k + 1)",
+    ] {
+        assert_eq!(run(from), expected, "{from}");
     }
 }
 

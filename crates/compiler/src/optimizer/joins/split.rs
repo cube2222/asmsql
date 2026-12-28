@@ -378,8 +378,38 @@ impl Split {
 
     /// Conditions that all have to be true for this one to be true.
     fn parts_of(&self, on: &Option<Expr>) -> Vec<Expr> {
-        let parts = conditions_of(on).iter().flat_map(without_common).collect::<Vec<_>>().into_iter();
+        let all = conditions_of(on);
+        let parts = all.iter().map(|condition| self.as_equality(condition, &all)).collect::<Vec<Expr>>();
+        let parts = parts.iter().flat_map(without_common).collect::<Vec<_>>().into_iter();
         parts.map(|part| if self.tables_of(&part).len() > 1 { with_more_bits(&part) } else { part }).collect()
+    }
+
+    /// Text that can fail repeats the conditions before it, so that it's only made where these are true: with `a.k = b.k AND 'key ' || (a.x + 1) = c.name`, the text is
+    /// null where `a.k = b.k` isn't true. Then it needs two tables, so it couldn't be a key. But rows have to pass that condition as well, and
+    /// [a key may fail for any row](equal), so this leaves out what's about other tables. `all` are the conditions that have to be true.
+    fn as_equality(&self, condition: &Expr, all: &[Expr]) -> Expr {
+        if !condition.repeats_conditions() || self.equality(condition).is_some() {
+            return condition.clone();
+        }
+        let simpler = condition.replaced(&|expr| self.without_known(expr, all));
+        if self.equality(&simpler).is_some() { simpler } else { condition.clone() }
+    }
+
+    /// The same for a value that's null where other conditions aren't true. `None` if that isn't what it is.
+    fn without_known(&self, value: &Expr, all: &[Expr]) -> Option<Expr> {
+        let ExprKind::Case { condition, then, otherwise } = &value.kind else { return None };
+        let ExprKind::Not(known) = &condition.kind else { return None };
+        let own = self.tables_of(otherwise);
+        if then.kind != ExprKind::Null || !known.conjuncts().iter().all(|known| all.contains(known)) {
+            return None;
+        }
+        let otherwise = otherwise.replaced(&|expr| self.without_known(expr, all));
+        // What's about the same table still says for which rows it doesn't have to be there.
+        let left = known.conjuncts().into_iter().filter(|known| self.tables_of(known).iter().all(|table| own.contains(table))).cloned().reduce(Expr::and);
+        Some(match left {
+            Some(left) => Expr::case(left.negated(), Expr::null(otherwise.ty), otherwise),
+            None => otherwise,
+        })
     }
 
     /// If this is one of both sides of a full join, all of its tables. Then nothing can wait until everything is joined, because rows without

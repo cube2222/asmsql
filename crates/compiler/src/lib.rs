@@ -25,6 +25,7 @@ mod pipeline;
 mod plan;
 mod print;
 mod program;
+mod sketch;
 mod snappy;
 mod sort;
 mod text;
@@ -58,6 +59,7 @@ pub use plan::{
 pub use print::{padded, printed, write_value};
 pub use optimizer::{ComparingPairs, FrontEnd, Optimization, OptimizerOptions, Outcome, Part, Planner, Source, Stored, SubqueryFilters, Then};
 pub use program::{Chosen, Compared, Constants, First, FirstOfEach, Known, Named, Origin, Program, Query, Recursion, Rounds, Side, SubqueryId, Unnested, Wanted};
+pub use sketch::{EXACT, Sketch};
 pub use snappy::{FIRST_CHUNK, SNAPPY_SLACK, SNAPPY_TAIL, Snappy, SnappyFn, SnappyState, SnappyTables};
 pub use sort::{GroupBounds, KNOWN_TEXTS, KnownText, Place, SortFn, SortState, Sorter, SplitNode, SplitTree, logarithm, string_word};
 pub use text::{json as json_values, list as lists};

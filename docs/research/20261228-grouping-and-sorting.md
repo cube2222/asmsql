@@ -65,6 +65,35 @@ Rows that go straight to the partitions can fill the memory, although there are 
 
 **What didn't help:** a separate grouping for the query's other aggregates. It saved 7 to 15% with few keys and many values, and cost up to 60% otherwise. (2026-12-24)
 
+**Exact counts were about as fast as DuckDB's approximate ones,** which use HyperLogLog, or much faster. 10M rows on a Graviton5 with 8 cores, in ms (2026-12-28):
+
+| Different values | Groups | DuckDB, approximate | Ours, exact |
+|---|---|---|---|
+| 1,000 numbers | 1 | 9 | 4 |
+| | 1,000 | 20 | 11 |
+| | 1M | 816 | 31 |
+| 1M numbers | 1 | 17 | 15 |
+| | 1,000 | 26 | 26 |
+| | 1M | 851 | 37 |
+| 10M timestamps | 1 | **13** | 17 |
+| | 1,000 | 22 | 24 |
+| | 1M | 855 | 35 |
+| 10M addresses, as text | 1 | 61 | 50 |
+| | 1,000 | 72 | 64 |
+| | 1M | 897 | 76 |
+
+**With more different values, a sketch wins,** if there are no groups. With 100M of them, DuckDB took 58 ms, and our exact count 141. With 1,000 groups, it was 144 and 207. So without groups, we have a sketch as well from 8M rows on. Next to other jobs, but in turns:
+
+| Different values | Rows | DuckDB | Ours, exact | Ours, sketch |
+|---|---|---|---|---|
+| 100M numbers | 100M | 164 | 343 | 70 |
+| 10M timestamps | 10M | 44 | 49 | 10 |
+| 10M addresses, as text | 10M | 158 | 151 | 79 |
+| 5,000 short texts | 10M | 34 | 23 | 10 |
+
+- **The usual error is 0.81%,** with 16,384 registers of a byte. Up to 4,096 different values, the count is exact, because each thread keeps their hashes first.
+- **The result is always the same for the same values,** no matter how threads share them, because the registers have seen all values from the start.
+
 ### `ROLLUP`
 
 - **With few groups, subtotals cost nearly nothing.** If nearly all rows are different, the query takes about twice as long as without them. (Graviton5 with 4 cores, 2026-12-25)
@@ -105,6 +134,32 @@ Random keys took 35.1 ms at first, and then 25.7: about 5 for reading and packin
 
   It doesn't help together with a `count` or `sum`, which need all rows.
 - **Calculating columns after the `LIMIT` isn't faster** if they can't fail. Threads skip rows that aren't among the best ones before they calculate anything, so `regexp_replace` and `upper` took about the same time with a limit of 10 to 100,000 rows. With 100,000, `||` took 14% more, and `length` and `LIKE` 35 to 40%, because the whole texts have to be sorted along. Only with `QUALIFY`, `regexp_replace` was 12% faster. If something can fail, the best row groups can't come first, so there it's worth it: `CAST(s AS INTEGER) || 'x'` took 36% less time.
+
+### Quantiles
+
+**Exact quantiles were faster than DuckDB's approximate ones,** which use a t-digest, as `duckdb_functions()` says. So `approx_quantile` is exact in ours. 10M rows on a Graviton5 with 8 cores, in ms (2026-12-28):
+
+| | Groups | DuckDB | Ours |
+|---|---|---|---|
+| `median` of 1M different numbers | 1 | 96 | 10 |
+| | 1,000 | 110 | 19 |
+| | 1M | 255 | 34 |
+| `quantile_cont` for 0.5, 0.9 and 0.99 | 1 | 116 | 12 |
+| | 1,000 | 137 | 28 |
+| | 1M | 270 | 49 |
+| `quantile_disc` of texts | 1 | 334 | 36 |
+| | 1,000 | 401 | 65 |
+| | 1M | 311 | 78 |
+| `approx_quantile` | 1 | 77 | 10 |
+| | 1,000 | 243 | 19 |
+| | 1M | 441 | 34 |
+| `mode` of 1M different numbers | 1 | 52 | 16 |
+| | 1,000 | 81 | 27 |
+| | 1M | 140 | 42 |
+
+- **A sample does most of it.** With up to about 8,000 groups, it gives two values on both sides of each quantile, and only the rows between them are kept. Each quantile that isn't close to another one goes through all rows once more. Ten of them took 14 ms without groups, and one took 10.
+- **Each group leaves a single row,** with the values at all places. It was one or two for a median before, which took as long.
+- **Fractions are exact.** With floats, 7% of 100 values are 7.000000000000001, so PostgreSQL returns the 8th one.
 
 ## Window functions
 
@@ -160,11 +215,14 @@ So neither says much about frames, and tests and benchmarks for them have to be 
 - **Reading large rows again** is only worth it from about 100 bits of other values on. Below that, groups keep them. Around that size, it hardly matters.
 - **A bit for each row** says what to read. With a hash map from row groups to bits, and on one thread, setting 4.3M of them took about 50 ms, more than the grouping itself. A flat bitmap that all threads fill takes hardly any time.
 - **Rows of a join** can't be read again. With 10 columns, grouping still takes 8 to 27% less time than sorting. With 47 columns and 4.3M groups, it needed more than 16 GB, because every row is copied before the groups of all threads are merged. Sorting needed less.
+- **It makes no difference where the winners are.** In a file in the order of time, the last row of each day is on nearly every page. With 10 columns, reading them again took 46 ms, keeping them 48, and sorting 54. With 50 columns, it was 257, 294 and 312.
 - **`arg_max(y, x)` without groups** took 10 ms in a single pass, and 1.7 by first looking for `max(x)` and then for its row, because both skip most row groups. DuckDB takes 22.
 
 **An idea for later:** if all groups are known, row groups where no key is better than the worst one so far can be skipped. For events in the order of time, that would be nearly all.
 
 ### Rows with the same key
+
+**The first of several best rows wins,** because the place in the table is a part of the key. In `arg_max` over 10M rows, that costs 0 to 3% if many rows have the same key. With timestamps, where hardly any have, the key gets a second word: 8 to 12% with 100 and 1,000 groups, and 0 to 7% with more. Without groups, it costs nothing. (8 cores, 2026-12-28)
 
 **In DuckDB and DataFusion, `row_number()` gave another result in each of five runs** if rows had the same key. (3M rows in 1,000 partitions, 2026-12-25)
 

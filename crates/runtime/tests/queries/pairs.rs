@@ -1,7 +1,7 @@
 //! Correlations and other aggregates about pairs of numbers, `product`, bits, and approximate counts, compared with DuckDB.
 //!
 //! In DuckDB, a correlation is NaN if one side is always the same, and the last digits depend on the order of the rows. So results are rounded here. And its approximate
-//! counts aren't exact.
+//! counts aren't exact, but ours are for so few rows.
 
 use crate::{common::*, memory::table, subqueries::compare_rewritten};
 use compiler::Error;
@@ -38,7 +38,9 @@ fn random_call(columns: &[TestColumn], over: &str, random: &mut Random) -> (Stri
                 // The squares are large, but the result can be small.
                 "covar_pop" | "covar_samp" => if are_small { 6 } else { -2 },
                 "regr_sxx" | "regr_sxy" | "regr_syy" => if are_small { 4 } else { -6 },
-                _ => if are_small { 6 } else { 2 },
+                // It can be far away from all pairs. Then DuckDB is only right for about 9 digits.
+                "regr_intercept" => if are_small { 3 } else { -3 },
+                _ => if are_small { 6 } else { 1 },
             };
             // Hardly any numbers are halfway between two others after that.
             let rounded = format!("round({call} * 0.7310585786300049, {digits})");
@@ -112,9 +114,13 @@ fn within_others() {
         // Counts are 0 without any rows, also in different forms.
         ("SELECT id, (SELECT count_if(b.x > 5) FROM b WHERE b.k = a.k), (SELECT approx_count_distinct(b.x) FROM b WHERE b.k = a.k) FROM a", "SELECT id, (SELECT count(CASE WHEN b.x > 5 THEN 1 END) FROM b WHERE b.k = a.k), (SELECT count(DISTINCT b.x) FROM b WHERE b.k = a.k) FROM a"),
         ("SELECT id, (SELECT count_if(b.x > 5) + regr_count(b.x, b.id) FROM b WHERE b.k < a.k HAVING count(*) < 9) FROM a", "SELECT id, (SELECT count(CASE WHEN b.x > 5 THEN 1 END) + regr_count(b.x, b.id) FROM b WHERE b.k < a.k HAVING count(*) < 9) FROM a"),
+        // Over ranges that grow from one row to the next, so that groups are added up.
+        same("SELECT id, (SELECT bit_xor(b.id) FROM b WHERE b.id <= a.id), (SELECT round(covar_pop(b.id, b.id * b.id), 4) FROM b WHERE b.id < a.id), (SELECT product(CASE WHEN b.id % 2 = 0 THEN 2 ELSE -0.5 END) FROM b WHERE b.id > a.id) FROM a"),
+        same("SELECT a.id, bit_or(b.id), round(regr_sxy(b.id, b.id * 2), 2), product(CASE WHEN b.x > 5 THEN -1 END), count(b.x) FROM a JOIN b ON b.id >= a.id GROUP BY a.id"),
+        ("SELECT a.id, mode(b.m), quantile_disc(b.id, 0.3) FROM a JOIN b ON b.id >= a.id GROUP BY a.id", "SELECT a.id, list_sort(list_transform(map_entries(histogram(b.m)), lambda e: {'n': -(e.value::BIGINT), 'v': e.key}))[1].v, quantile_disc(b.id, 0.3) FROM a JOIN b ON b.id >= a.id GROUP BY a.id"),
         // One side is a subquery, and other windows have stored the rows already.
         ("SELECT id, count(DISTINCT x) OVER (PARTITION BY k), arg_max(id, (SELECT max(b.id) FROM b WHERE b.k = a.k) * 1000 + id) OVER (PARTITION BY m), regr_count(id, (SELECT max(b.x) FROM b WHERE b.k = a.k)) OVER (PARTITION BY m) FROM a",
-            "SELECT id, count(DISTINCT x) OVER (PARTITION BY k), arg_max(id, y * 1000 + id) OVER (PARTITION BY m), regr_count(id, z) OVER (PARTITION BY m) FROM (SELECT *, (SELECT max(b.id) FROM b WHERE b.k = a.k) AS y, (SELECT max(b.x) FROM b WHERE b.k = a.k) AS z FROM a) AS a"),
+            "SELECT id, count(DISTINCT x) OVER (PARTITION BY k), arg_max(id, one * 1000 + id) OVER (PARTITION BY m), regr_count(id, two) OVER (PARTITION BY m) FROM (SELECT *, (SELECT max(b.id) FROM b WHERE b.k = a.k) AS one, (SELECT max(b.x) FROM b WHERE b.k = a.k) AS two FROM a) AS a"),
         same("SELECT a.k, round(covar_pop(b.id, a.id), 6), bit_xor(b.id + a.id), regr_count(b.x, a.x) FROM a JOIN b ON a.k = b.k GROUP BY a.k"),
         same("SELECT a.k, bit_and(b.id), round(regr_sxy(b.id, b.id), 6) FROM a LEFT JOIN b ON a.k = b.k GROUP BY a.k"),
         same("SELECT k, m, bit_xor(id), round(covar_samp(id, id * 2), 6), bit_and(id) FROM a GROUP BY CUBE (k, m)"),

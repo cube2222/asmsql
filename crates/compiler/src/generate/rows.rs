@@ -10,7 +10,7 @@ use super::{
 };
 use crate::{
     Arithmetic, BestText, Bounds, Check, ColumnType, ConstantText, DateFunction, Exact, Field, FieldType, Input, Layout, Loop, Pipeline, Step, Text, TextPart, TextVars, Type, Value, compare_texts,
-    WindowState, compare_with, conversion_can_fail, has_only_digits, hash, pieces::{Content, Pieces}, products_of,
+    WindowState, compare_with, conversion_can_fail, has_only_digits, hash, pieces::{Content, Pieces}, products_of, sketch::emit_add,
 };
 use backend::{BitRange, Builder, Cond, D, D2, Label, Mask, P, S4, Val, Var, X};
 use std::{collections::{BTreeMap, HashMap}, mem::offset_of};
@@ -835,6 +835,13 @@ impl Generator<'_> {
                 let product = f.fmov_x_d(product);
                 let after = f.sub_x(product, one);
                 return store(f, group, field, after);
+            }
+            Step::Sketch { field, hash } => {
+                let hash = f.variable(get(hash).number);
+                self.keep_values(&self.steps[number + 1..]);
+                let (group, offset) = address(self.f, self.table.as_ref().unwrap().group, self.made.fields[*field].offset);
+                let sketch = self.f.ldr_p(group, offset);
+                return emit_add(self.f, sketch, hash.fixed());
             }
             Step::MergeBits { field, value, is_xor } => {
                 let (group, field) = (self.table.as_ref().unwrap().group, self.made.fields[*field]);

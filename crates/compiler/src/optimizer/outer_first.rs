@@ -226,7 +226,7 @@ impl Planner<'_> {
 impl Planner<'_> {
     /// The same as [`Plan::bounds_of_tables`], also for the results of queries that haven't run yet, as far as their columns come from tables. `found` has those of other
     /// queries.
-    fn known_values(&self, number: usize, found: &mut HashMap<usize, Vec<Bounds>>) -> Vec<Bounds> {
+    pub(super) fn known_values(&self, number: usize, found: &mut HashMap<usize, Vec<Bounds>>) -> Vec<Bounds> {
         if let Some(known) = found.get(&number) {
             return known.clone();
         }

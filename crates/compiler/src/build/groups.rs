@@ -444,7 +444,9 @@ impl Level {
     /// Adds the grouping of a query, or one for each of its sets of keys, and what comes before that: groupings for its distinct values. The
     /// values for its medians are up to the caller. The facts are about its rows.
     fn add(query: Query, facts: &Facts, levels: &mut Vec<Level>) -> Result<Added> {
-        let query = Query { aggregates: with_sorted_texts(&query.aggregates, &query.sets), ..query };
+        // Groups can count exactly.
+        let exact: Vec<Aggregate> = query.aggregates.into_iter().map(Aggregate::exact).collect();
+        let query = Query { aggregates: with_sorted_texts(&exact, &query.sets), ..query };
         let known = Values::new(&query.aggregates, facts);
         let values = &known.all;
         // The values are more columns of the input. Even if none of them is null, rows for another one don't have it.
@@ -1013,6 +1015,7 @@ impl<S: Source> Builder<'_, S> {
                 return Some(vec![first, steps.add(|out| Step::OnlyPiece { out, text, separator: separator.clone(), is_item }), last]);
             }
             State::Best(_) => unreachable!("it's calculated from more than one value"),
+            State::Sketch(_) => unreachable!("that's only without groups"),
         };
         Some(vec![value])
     }
@@ -1062,7 +1065,7 @@ impl Stored {
         }
         for (field, value) in kept.fields.clone().zip(values) {
             steps.push(match self.layout.fields[field].merge {
-                Merge::Same | Merge::Text { .. } | Merge::Pieces | Merge::Rest | Merge::Spread { .. } | Merge::OfSpread | Merge::Best | Merge::OfBest | Merge::BestText => unreachable!("keys aren't merged, and the others are handled above"),
+                Merge::Same | Merge::Text { .. } | Merge::Pieces | Merge::Sketch | Merge::Rest | Merge::Spread { .. } | Merge::OfSpread | Merge::Best | Merge::OfBest | Merge::BestText => unreachable!("keys aren't merged, and the others are handled above"),
                 Merge::Add => Step::Add { field, value },
                 Merge::Max => Step::Raise { field, value },
                 Merge::AddFloats => Step::AddFloat { field, value },

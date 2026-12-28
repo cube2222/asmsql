@@ -21,6 +21,7 @@ Papers, articles and documentation that we read and that influenced our thinking
 - [Global Hash Tables Strike Back!](https://www.vldb.org/pvldb/vol19/p523-marcus.pdf) (Xue and Marcus, 2025, most of it). A single shared table with "tickets" can match partitioning in `GROUP BY`. It's a loose idea for us, and the paper's conclusion that no method is always best fits what the prototype showed.
 - [Micro Adaptivity in Vectorwise](https://ir.cwi.nl/pub/21351) (Răducanu et al., 2013, abstract). Keeps several versions of a function and learns which one is fastest. Behind our loose idea of racing compiled variants.
 - [Dynamic Filters](https://datafusion.apache.org/blog/2025/09/10/dynamic-filters/) (DataFusion, 2025, parts). One mechanism lets both top-N and hash joins skip data in the scan. Behind our loose idea of predicates that change at runtime.
+- [HyperLogLog](https://algo.inria.fr/flajolet/Publications/FlFuGaMe07.pdf) (Flajolet et al., 2007, abstract), and [New cardinality estimation algorithms for HyperLogLog sketches](https://arxiv.org/abs/1702.01284) (Ertl, 2017, abstract). How many different values there are, from the largest number of zeros in their hashes, and an estimate without bias. Behind our [approximate counts](research/20261228-grouping-and-sorting.md#distinct-counts-are-two-groupings).
 
 ## Joins
 

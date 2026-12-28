@@ -1018,8 +1018,7 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Sc
     let mut is_interval = false;
     let aggregate = match &name[..] {
         "count" => Aggregate::Count(value?),
-        // The exact number is as good as an approximation can be.
-        "approx_count_distinct" | "approx_distinct" => return Ok(Aggregates::new(vec![Aggregate::Distinct(Box::new(Aggregate::Count(value?)))])),
+        "approx_count_distinct" | "approx_distinct" => return Ok(Aggregates::new(vec![Aggregate::ApproximateCount { of: value?, is_sketch: false }])),
         "product" => of_numbers(&|of| Aggregate::Product(if of.ty.is_float() { of } else { of.convert(Type::Float64) }), value?, &[])?,
         "bit_and" | "bit_or" | "bit_xor" => {
             let value = value?;

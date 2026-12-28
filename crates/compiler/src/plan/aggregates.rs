@@ -32,6 +32,8 @@ pub enum Aggregate {
     CountRows,
     /// How many values aren't null.
     Count(Expr),
+    /// About how many different values there are. If it's a sketch, it's kept by all threads without any groups, see [`Sketch`](crate::Sketch). Otherwise, it's exact.
+    ApproximateCount { of: Expr, is_sketch: bool },
     /// The others are null if there are no values. If this and the average are about floats, they have 64 bits.
     Sum(Expr),
     Average(Expr),
@@ -116,7 +118,7 @@ impl Aggregate {
             Aggregate::Best(of) => of.value.ty,
             Aggregate::Sum(Expr { ty: Type::Decimal { scale, .. }, .. }) => Type::Decimal { digits: 38, scale: *scale },
             Aggregate::Sum(Expr { ty: ty @ (Type::Float64 | Type::Interval), .. }) => *ty,
-            Aggregate::CountRows | Aggregate::Count(_) | Aggregate::Sum(_) => Type::Int64,
+            Aggregate::CountRows | Aggregate::Count(_) | Aggregate::ApproximateCount { .. } | Aggregate::Sum(_) => Type::Int64,
             Aggregate::Average(_) | Aggregate::Spread { .. } | Aggregate::Pairs { .. } | Aggregate::Product(_) | Aggregate::Ranked { rank: Rank::Between(_), .. } => Type::Float64,
             Aggregate::Min(value) | Aggregate::Max(value) | Aggregate::Bits { of: value, .. } | Aggregate::Ranked { of: value, .. } | Aggregate::MostOften { of: value, .. } => value.ty,
         }
@@ -128,7 +130,7 @@ impl Aggregate {
             Aggregate::CountRows => None,
             Aggregate::Count(value) | Aggregate::Sum(value) | Aggregate::Average(value) | Aggregate::Min(value) | Aggregate::Max(value) | Aggregate::Product(value) => Some(value),
             Aggregate::Pairs { of, .. } => Some(&of[0]),
-            Aggregate::Spread { of, .. } | Aggregate::Bits { of, .. } | Aggregate::Ranked { of, .. } | Aggregate::MostOften { of, .. } => Some(of),
+            Aggregate::ApproximateCount { of, .. } | Aggregate::Spread { of, .. } | Aggregate::Bits { of, .. } | Aggregate::Ranked { of, .. } | Aggregate::MostOften { of, .. } => Some(of),
             Aggregate::Distinct(of) => of.value(),
             Aggregate::Concat(of) => Some(&of.text),
             Aggregate::Best(of) => Some(&of.value),
@@ -151,6 +153,7 @@ impl Aggregate {
         match self {
             Aggregate::CountRows => Aggregate::CountRows,
             Aggregate::Count(value) => Aggregate::Count(change(value)),
+            Aggregate::ApproximateCount { of, is_sketch } => Aggregate::ApproximateCount { of: change(of), is_sketch: *is_sketch },
             Aggregate::Sum(value) => Aggregate::Sum(change(value)),
             Aggregate::Average(value) => Aggregate::Average(change(value)),
             Aggregate::Spread { of, kind } => Aggregate::Spread { of: change(of), kind: *kind },
@@ -175,7 +178,7 @@ impl Aggregate {
 
     pub fn is_count(&self) -> bool {
         match self {
-            Aggregate::CountRows | Aggregate::Count(_) => true,
+            Aggregate::CountRows | Aggregate::Count(_) | Aggregate::ApproximateCount { .. } => true,
             Aggregate::Distinct(of) => of.is_count(),
             _ => false,
         }
@@ -190,10 +193,15 @@ impl Aggregate {
         }
     }
 
+    /// The same without anything that's only approximate.
+    pub fn exact(self) -> Aggregate {
+        if let Aggregate::ApproximateCount { of, .. } = self { Aggregate::Distinct(Box::new(Aggregate::Count(of))) } else { self }
+    }
+
     /// Whether it's only possible for groups. That goes for everything that needs all values at once: to sort them, or to find out which ones are the same. And for
     /// what keeps more of a row than a few numbers. For all others, it's enough to go through the rows in any order.
     pub fn needs_groups(&self) -> bool {
-        matches!(self, Aggregate::Ranked { .. } | Aggregate::MostOften { .. } | Aggregate::Distinct(_) | Aggregate::Concat(_) | Aggregate::Best(_))
+        matches!(self, Aggregate::ApproximateCount { is_sketch: false, .. } | Aggregate::Ranked { .. } | Aggregate::MostOften { .. } | Aggregate::Distinct(_) | Aggregate::Concat(_) | Aggregate::Best(_))
     }
 
     /// Whether the values have to be sorted.
@@ -205,7 +213,7 @@ impl Aggregate {
     pub fn distinct_value(&self) -> Option<&Expr> {
         let of = match self {
             Aggregate::Distinct(of) => of,
-            Aggregate::MostOften { of, .. } => return Some(of),
+            Aggregate::MostOften { of, .. } | Aggregate::ApproximateCount { of, is_sketch: false } => return Some(of),
             _ => return None,
         };
         // Numbers are easier to compare than the texts that they become in a list.

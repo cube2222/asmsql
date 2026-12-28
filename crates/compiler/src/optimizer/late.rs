@@ -222,6 +222,8 @@ impl Plan {
                 let (rows, below) = input.known();
                 let aggregate = |aggregate: &Aggregate| match aggregate {
                     Aggregate::Min(value) | Aggregate::Max(value) => of(&below, value),
+                    // It can be a bit more than there are rows.
+                    Aggregate::ApproximateCount { .. } => Bounds::new(0, i64::MAX),
                     count if count.is_count() => Bounds::new(0, rows as i64),
                     other => any(other.ty()),
                 };

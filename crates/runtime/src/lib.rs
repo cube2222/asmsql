@@ -459,10 +459,10 @@ impl Engine {
             Kind::Totals(totals) => {
                 let of_tables = tables.iter().map(|(Pipelines { scan, kind }, filtering)| {
                     let Kind::Totals(totals) = kind else { unreachable!("they are all of the same kind") };
-                    OfTable::new(scan, totals::Kernels::new(totals), totals.aggregates.iter().chain(&totals.texts), *filtering, memory)
+                    OfTable::new(scan, totals::Kernels::new(totals), totals.aggregates.iter().chain(&totals.texts).chain(&totals.sketches), *filtering, memory)
                 });
                 let tables: Vec<OfTable<_>> = of_tables.collect();
-                let workers = input.read(&stop, || Ok(totals::Worker::new(totals, &tables, memory, &stop)))?;
+                let workers = input.read(&stop, || totals::Worker::new(totals, &tables, memory, &stop))?;
                 totals::finish(totals, workers, memory, &self.options, &stop, cancel)
             }
             Kind::Groups(grouped) => {

@@ -360,6 +360,8 @@ pub fn bounds(query: &Query, facts: &Facts, number: usize) -> Bounds {
         Aggregate::Average(expr) => of(expr, Bounds::ANY),
         // A single value isn't enough for a sample.
         Aggregate::Spread { of: expr, kind } => Bounds { nullable: kind.of_sample || query.can_be_empty(expr, facts), ..Bounds::ANY },
+        // It can be a bit more than there are rows.
+        Aggregate::ApproximateCount { .. } => Bounds::new(0, i64::MAX),
         Aggregate::Pairs { .. } => Bounds { nullable: true, ..Bounds::ANY },
         Aggregate::Product(expr) => of(expr, Bounds::ANY),
         Aggregate::Bits { of: expr, .. } => of(expr, bounds_of_bits(facts.bounds(expr))),
@@ -584,6 +586,7 @@ fn aggregated_number(steps: &mut Steps, query: &Query, facts: &Facts, stored: &d
             if query.can_be_empty(expr, facts) { null_if_none(steps, value, count) } else { value }
         }
         Aggregate::Spread { of, kind } => spread(steps, query, facts, stored, of, *kind),
+        Aggregate::ApproximateCount { of, .. } => stored.read(steps, &State::Sketch(of.clone().ordered()), Bounds::new(0, i64::MAX)),
         Aggregate::Pairs { of, kind } => of_pairs(steps, facts, stored, of, *kind),
         Aggregate::Product(of) => {
             // See `Merge::MultiplyFloats`.

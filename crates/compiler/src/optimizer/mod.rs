@@ -38,6 +38,7 @@ mod recursion;
 mod rules;
 mod sides;
 mod single;
+mod sketches;
 mod source;
 mod through;
 
@@ -69,6 +70,8 @@ pub struct OptimizerOptions {
     pub first_rounds: Option<usize>,
     /// How many bits groups keep at most of a [best row](Optimization::BestRows). If it's larger, it's read again, or the rows are sorted. `None` is a good number.
     pub most_kept: Option<usize>,
+    /// How many rows there have to be at least so that [`Sketch`](crate::Sketch) counts their different values, if an approximate count is asked for. `None` is a good number.
+    pub sketch_from: Option<usize>,
     /// Whether to say what it decided, see [`Planner::take_notes`].
     pub takes_notes: bool,
 }
@@ -332,7 +335,7 @@ impl<'a> Planner<'a> {
                 }
                 return Ok(None);
             };
-            if let For::Result | For::Query(_) | For::Constant(_) = running.of && self.query_of(&running.of).is_some_and(|query| self.calculate_late(query) || self.read_best_rows_later(query)) {
+            if let For::Result | For::Query(_) | For::Constant(_) = running.of && self.query_of(&running.of).is_some_and(|query| self.calculate_late(query) || self.read_best_rows_later(query) || self.count_with_sketches(query)) {
                 continue;
             }
             #[cfg(debug_assertions)]

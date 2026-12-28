@@ -46,10 +46,21 @@ What PostgreSQL, DuckDB, DataFusion and we do where SQL leaves room, or where en
 | `ln(0)`, `power(0, -1)` | Error | -Infinity, infinity | -Infinity, error | -Infinity, infinity |
 | `floor(9007199254740993)` | Float, ends in 2 | The same | The same | Whole number, exact |
 | `median` of the decimals 1.5, 2.5, 4.0 and 9.0 | 3.25, with `percentile_cont` | 3.2, a decimal | 3.25 | 3.25, a float |
+| `percentile_disc(0.07)` of 1 to 100 | 8, because of rounding | 7 | - | 7 |
+| `percentile_cont(0.9)` of 1, 2, 4 and 10 | 8.200000000000001 | The same | - | 8.2 |
+| A fraction above 1, or below 0 | Error | Error above 1. -0.3 counts from the end | Error | Error |
+| Several quantiles without any rows, as a list | Null | Null | - | Null |
+| `mode`, two values that come equally often | The first one in its order | Any, without an order | - | The first one in its order |
+| `corr`, if one side is always the same | Null | `NaN` | Null | Null |
+| `regr_r2`, if only `y` is always the same | 1 | 1 | Null | 1 |
+| `approx_quantile` | - | Approximate | Approximate, with another name | Exact |
+| `approx_count_distinct` | - | Approximate | Approximate, with another name | Exact with groups, or below 8M rows. Otherwise, the usual error is 0.81% |
 | `true = 1` | Error | Works | Error | Error |
 | `sum` of true and false | Error | Counts what's true | Error | Counts what's true |
 
 - **`/` and `avg` return floats,** because `1 / 3` has no exact decimal form. So there's infinity, too. The sum below an average stays exact until the end.
+- **A quantile goes by the fraction as it's written.** With floats, 0.07 * 100 is a bit more than 7, so PostgreSQL takes the 8th value.
+- **`approx_quantile` has the type of the values,** as in DuckDB. So the one between 2 and 4 is 3, and between 1 and 2 it's 2.
 - **`1.5` is a decimal,** so `BETWEEN 0.05 AND 0.07` includes the right rows. That's also cheap: our decimals are 32 or 64-bit integers, the constant is converted once, and sums can be split between threads.
 - **In a comparison, constants move to the other side.** So `x + 1 < 5` becomes `x < 4`, and `x * 8 < 10` becomes `x <= 1`. Neither can overflow. That's only for whole numbers.
 

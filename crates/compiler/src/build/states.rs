@@ -15,6 +15,8 @@ pub enum State {
     FloatSum(Expr),
     /// How far floats with 64 bits are from their average, see [`Merge::Spread`]. Of two of them, either both are null or none.
     Spread(Vec<Expr>),
+    /// See [`Sketch`](crate::Sketch).
+    Sketch(Expr),
     /// The product of floats with 64 bits, see [`Merge::MultiplyFloats`].
     Product(Expr),
     /// All values, combined bit by bit.
@@ -247,6 +249,7 @@ impl State {
                 [merge].into_iter().chain(repeat_n(Merge::OfSpread, merge.fields() - 1)).map(|merge| (FieldType::Int64, merge)).collect()
             }
             State::Product(_) => vec![(FieldType::Int64, Merge::MultiplyFloats)],
+            State::Sketch(_) => vec![(FieldType::Int64, Merge::Sketch)],
             State::Bits { is_xor, .. } => vec![(FieldType::Int64, if *is_xor { Merge::Xor } else { Merge::Or })],
             State::Extreme { value, largest } => {
                 let is_small = Extreme::new(facts.bounds(value), *largest).distance <= u32::MAX as u64;
@@ -263,7 +266,7 @@ impl State {
         match self {
             State::Rows => vec![],
             State::Values(exprs) | State::Spread(exprs) => exprs.iter().collect(),
-            State::Sum(value) | State::FloatSum(value) | State::Halves(value) | State::Product(value) => vec![value],
+            State::Sum(value) | State::FloatSum(value) | State::Halves(value) | State::Product(value) | State::Sketch(value) => vec![value],
             State::Bits { value, .. } | State::Extreme { value, .. } | State::ExtremeText { value, .. } | State::Texts { value, .. } => vec![value],
             State::Best(of) => of.exprs(),
         }
@@ -278,6 +281,7 @@ impl State {
             State::FloatSum(value) => State::FloatSum(change(value)),
             State::Spread(values) => State::Spread(values.iter().map(change).collect()),
             State::Product(value) => State::Product(change(value)),
+            State::Sketch(value) => State::Sketch(change(value)),
             State::Bits { value, is_xor } => State::Bits { value: change(value), is_xor: *is_xor },
             State::Halves(value) => State::Halves(change(value)),
             State::Extreme { value, largest } => State::Extreme { value: change(value), largest: *largest },
@@ -361,6 +365,7 @@ fn aggregate_states(query: &Query, facts: &Facts, aggregate: &Aggregate) -> Vec<
             None => vec![State::Spread(vec![as_float(of)])],
         },
         Aggregate::Pairs { of, .. } => vec![State::Spread(of.to_vec())],
+        Aggregate::ApproximateCount { of, .. } => vec![State::Sketch(of.clone().ordered())],
         Aggregate::Product(of) => vec![State::count(of, facts), State::Product(of.clone())],
         Aggregate::Bits { of, is_xor } => {
             let count = query.can_be_empty(of, facts).then(|| State::count(of, facts));

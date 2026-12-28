@@ -123,7 +123,7 @@ pub fn add_records(fields: &[AddedUp], starts_again: impl Fn(usize) -> bool, bef
                 merge_spreads(&mut before[fields.clone()], &record[fields]);
                 field += merge.fields() - 1;
             }
-            Merge::Same | Merge::Pieces | Merge::Rest | Merge::OfSpread | Merge::Best | Merge::BestText | Merge::OfBest => unreachable!("keys and pieces aren't kept, and the others belong to the first one"),
+            Merge::Same | Merge::Pieces | Merge::Sketch | Merge::Rest | Merge::OfSpread | Merge::Best | Merge::BestText | Merge::OfBest => unreachable!("keys and pieces aren't kept, and the others belong to the first one"),
         }
         field += 1;
     }
@@ -291,7 +291,7 @@ impl Sum {
             Merge::MultiplyFloats => Sum::Product(float(f, from, field)),
             Merge::Or | Merge::Xor => Sum::Bits { bits: number(field), is_xor: merge == Merge::Xor },
             Merge::Spread { .. } => Sum::Spread(number(field), (1..merge.fields()).map(|i| float(f, from, field + i)).collect()),
-            Merge::Same | Merge::Pieces | Merge::Rest | Merge::OfSpread | Merge::Best | Merge::BestText | Merge::OfBest => unreachable!("keys and pieces aren't kept, and the others belong to the first one"),
+            Merge::Same | Merge::Pieces | Merge::Sketch | Merge::Rest | Merge::OfSpread | Merge::Best | Merge::BestText | Merge::OfBest => unreachable!("keys and pieces aren't kept, and the others belong to the first one"),
         }
     }
 
@@ -305,7 +305,7 @@ impl Sum {
             Merge::MultiplyFloats => Sum::Product(f.uninitialized()),
             Merge::Or | Merge::Xor => Sum::Bits { bits: f.uninitialized(), is_xor: merge == Merge::Xor },
             Merge::Spread { .. } => Sum::Spread(f.uninitialized(), (1..merge.fields()).map(|_| f.uninitialized()).collect()),
-            Merge::Same | Merge::Pieces | Merge::Rest | Merge::OfSpread | Merge::Best | Merge::BestText | Merge::OfBest => unreachable!("keys and pieces aren't kept, and the others belong to the first one"),
+            Merge::Same | Merge::Pieces | Merge::Sketch | Merge::Rest | Merge::OfSpread | Merge::Best | Merge::BestText | Merge::OfBest => unreachable!("keys and pieces aren't kept, and the others belong to the first one"),
         };
         sum.clear(f);
         sum

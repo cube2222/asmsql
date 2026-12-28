@@ -372,6 +372,7 @@ impl Row<'_> {
                     *field = multiplied(*field, number(value));
                     continue;
                 }
+                Step::Sketch { .. } => unreachable!("that has tests of its own"),
                 Step::MergeBits { field, value, is_xor } => {
                     let field = &mut results.table.get_mut(self.group.as_ref().unwrap()).unwrap()[field - self.layout.keys];
                     *field = if *is_xor { *field ^ number(value) } else { *field | number(value) };

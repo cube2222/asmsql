@@ -44,6 +44,7 @@ mod recursion;
 mod s3;
 mod s3_server;
 mod sets;
+mod sketches;
 mod slow_storage;
 mod stored;
 mod string_agg;

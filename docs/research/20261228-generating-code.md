@@ -163,7 +163,22 @@ Kuba's `go-performance-experiment` is a hash function for Go, built by agents. F
 
 Its weak spot is a huge first value: with 1e15 among values around 0, the error was up to 2e-5.
 
-**`median` sorts by the key and the value.** With few groups, a sample shows which rows are close to the middle, and only these are sorted: 45 instead of 121 ms with 100 groups. The other way is to group by both first, and count. With 8M rows on 4 threads, sorting took 60 to 70 ms of CPU time for whole numbers, and up to 245 for floats. Grouping took 95 before anything was sorted. It only wins with few different pairs, such as 17 ms for 1,000 of them. We don't do that yet. (2026-12-25)
+**`corr` and the like do the same with pairs,** and also add up the products of both distances. 10M rows on a Graviton5 with 8 cores, in ms (2026-12-28):
+
+| | Groups | DuckDB | Ours |
+|---|---|---|---|
+| `corr` of two floats | 1 | 36 | 12 |
+| | 1,000 | 35 | 18 |
+| | 1M | 117 | 51 |
+| Slope, intercept and `regr_r2` | 1 | 62 | 12 |
+| | 1,000 | 46 | 17 |
+| | 1M | 288 | 50 |
+| `stddev` | 1 | 27 | 7 |
+| | 1M | 78 | 27 |
+
+**If all values are the same, there's no correlation,** and that has to be certain. So the number that distances start from is exactly that value then. An average of 0.1 is only close to 0.1, but adding the average distance to it once more gives the value itself.
+
+**`median` sorts by the key and the value.** With few groups, a sample shows which rows are close to the middle, and only these are sorted. (More on [quantiles](20261228-grouping-and-sorting.md#quantiles)) The other way is to group by both first, and count. With 8M rows on 4 threads, sorting took 60 to 70 ms of CPU time for whole numbers, and up to 245 for floats. Grouping took 95 before anything was sorted. It only wins with few different pairs, such as 17 ms for 1,000 of them. We don't do that yet. (2026-12-25)
 
 **A `CASE` between texts that are put together is faster as a single text,** with a `CASE` for each of its parts:
 

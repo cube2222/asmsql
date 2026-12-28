@@ -8,25 +8,27 @@ use crate::{
     batch::{Batch, Columns, OfTable, TableKernel},
     bound::{Bound, TextBound},
     group_table,
-    limit::QueryMemory,
+    limit::{QueryMemory, Reservation},
     result::Rows,
     rows::{Results, Writer, collect},
     schedule::{Cancel, Stop},
     sink::{BATCH, GroupKernel, NO_STATE, Sink},
     text::{self, GroupTexts},
 };
-use compiler::{ExtremeOfColumn, GroupState, Merge, Text, Totals, merge_spreads, multiplied};
-use std::cmp::Ordering;
+use compiler::{ExtremeOfColumn, OverTable, GroupState, Merge, Sketch, Text, Totals, merge_spreads, multiplied};
+use std::{cmp::Ordering, collections::{BTreeMap, btree_map::Entry}};
 
 /// The code of a query, which all threads share.
 pub struct Kernels<'a> {
     aggregates: Vec<TableKernel<'a>>,
     texts: Option<TableKernel<'a>>,
+    sketches: Vec<TableKernel<'a>>,
 }
 
 impl<'a> Kernels<'a> {
     pub fn new(query: &'a Totals) -> Self {
-        Kernels { aggregates: query.aggregates.iter().map(TableKernel::new).collect(), texts: query.texts.as_ref().map(TableKernel::new) }
+        let all = |tables: &'a [OverTable]| tables.iter().map(TableKernel::new).collect();
+        Kernels { aggregates: all(&query.aggregates), texts: query.texts.as_ref().map(TableKernel::new), sketches: all(&query.sketches) }
     }
 }
 
@@ -47,23 +49,32 @@ pub struct Worker<'a> {
     /// The same for all states before. They never overflow. Texts stay in the state.
     totals: Vec<i128>,
     texts: GroupTexts<'a>,
+    /// Whose addresses are in these fields of the state.
+    sketches: Vec<(usize, Box<Sketch>)>,
     /// For each of the extremes, what the others know about it: the distance, or both numbers of the text.
     told: Vec<[i64; 2]>,
     stop: &'a Stop,
-    /// Row numbers, passed from one loop to the next.
+    /// Row numbers and hashes, passed from one loop to the next.
     numbers: Vec<u32>,
+    hashes: Vec<u32>,
+    _reservation: Reservation<'a>,
 }
 
 impl<'a> Worker<'a> {
     /// The query can be the one of any table.
-    pub fn new(query: &'a Totals, tables: &'a [OfTable<'a, Kernels<'a>>], memory: &'a QueryMemory, stop: &'a Stop) -> Self {
+    pub fn new(query: &'a Totals, tables: &'a [OfTable<'a, Kernels<'a>>], memory: &'a QueryMemory, stop: &'a Stop) -> Result<Self> {
         let (kernels, batch) = (&tables[0].kernels, tables[0].batch());
         let layout = &query.rows.layout;
         let fields = layout.fields.len();
-        let numbers = if kernels.texts.is_some() { vec![0; BATCH + 8] } else { vec![] };
+        let buffer = |is_needed: bool| if is_needed { vec![0; BATCH + 8] } else { vec![] };
+        let (numbers, hashes) = (buffer(kernels.texts.is_some() || !kernels.sketches.is_empty()), buffer(!kernels.sketches.is_empty()));
+        let mut sketches: Vec<(usize, Box<Sketch>)> = (0..fields).filter(|field| layout.fields[*field].merge == Merge::Sketch).map(|field| (field, Sketch::new())).collect();
+        let reservation = memory.reserve(sketches.len() * size_of::<Sketch>())?;
+        let mut state = vec![0; fields];
+        sketches.iter_mut().for_each(|(field, sketch)| state[*field] = &raw mut **sketch as i64);
         let without_start = (0..fields).filter(|field| layout.fields[*field].merge.is_spread()).collect();
         let (texts, told) = (GroupTexts::new(layout, memory), vec![[0; 2]; query.extremes.len()]);
-        Worker { query, tables, kernels, batch, state: vec![0; fields], without_start, rows: 0, totals: vec![0; fields], texts, told, stop, numbers }
+        Ok(Worker { query, tables, kernels, batch, state, without_start, rows: 0, totals: vec![0; fields], texts, sketches, told, stop, numbers, hashes, _reservation: reservation })
     }
 
     /// How many rows of the state have passed the filter.
@@ -77,7 +88,7 @@ impl<'a> Worker<'a> {
         let fields = &self.query.rows.layout.fields;
         for (at, field) in fields.iter().enumerate() {
             match field.merge {
-                Merge::Text { .. } | Merge::Pieces | Merge::Rest | Merge::OfSpread => {}
+                Merge::Text { .. } | Merge::Sketch | Merge::Pieces | Merge::Rest | Merge::OfSpread => {}
                 merge @ Merge::Spread { is_of_pairs } => {
                     let part = at..at + merge.fields();
                     merge_spread(&mut self.totals[part.clone()], &self.state[part.clone()].iter().map(|field| *field as i128).collect::<Vec<_>>());
@@ -172,6 +183,10 @@ impl Sink for Worker<'_> {
                     self.texts.finish(&state)?;
                 }
             }
+            for kernel in &self.kernels.sketches {
+                let mut state = GroupState { slots: self.state.as_mut_ptr().cast(), rows: self.numbers.as_mut_ptr(), hashes: self.hashes.as_mut_ptr(), ..NO_STATE };
+                unsafe { self.batch.run(columns, kernel, &raw mut state)? };
+            }
             self.tell_extremes();
         }
         self.batch.end(self.passed().zip(before).map_or(rows, |(after, before)| after - before));
@@ -192,7 +207,7 @@ fn widen(part: i64, how: Merge) -> i128 {
     match how {
         Merge::Same | Merge::Add => part as i128,
         Merge::Max | Merge::AddFloats | Merge::MultiplyFloats | Merge::Or | Merge::Xor => part as u64 as i128,
-        Merge::Text { .. } | Merge::Pieces | Merge::Rest | Merge::Spread { .. } | Merge::OfSpread => unreachable!("these are merged separately"),
+        Merge::Text { .. } | Merge::Sketch | Merge::Pieces | Merge::Rest | Merge::Spread { .. } | Merge::OfSpread => unreachable!("these are merged separately"),
         Merge::Best | Merge::BestText | Merge::OfBest => unreachable!("queries with these have groups"),
     }
 }
@@ -200,7 +215,7 @@ fn widen(part: i64, how: Merge) -> i128 {
 /// The opposite.
 fn narrow(total: i128, how: Merge) -> i64 {
     match how {
-        Merge::Same | Merge::Add | Merge::Spread { .. } | Merge::OfSpread => total.try_into().expect("even the largest sum has a small high half"),
+        Merge::Same | Merge::Add | Merge::Sketch | Merge::Spread { .. } | Merge::OfSpread => total.try_into().expect("even the largest sum has a small high half"),
         Merge::Max | Merge::AddFloats | Merge::MultiplyFloats | Merge::Or | Merge::Xor => total as u64 as i64,
         // They are taken over from the texts.
         Merge::Text { .. } | Merge::Pieces | Merge::Rest => 0,
@@ -210,7 +225,7 @@ fn narrow(total: i128, how: Merge) -> i64 {
 
 fn merge(total: &mut i128, part: i128, how: Merge) {
     match how {
-        Merge::Same | Merge::Text { .. } | Merge::Pieces | Merge::Rest | Merge::Spread { .. } | Merge::OfSpread | Merge::Best | Merge::BestText | Merge::OfBest => {}
+        Merge::Same | Merge::Text { .. } | Merge::Sketch | Merge::Pieces | Merge::Rest | Merge::Spread { .. } | Merge::OfSpread | Merge::Best | Merge::BestText | Merge::OfBest => {}
         Merge::Add => *total += part,
         Merge::Max => *total = part.max(*total),
         Merge::MultiplyFloats => *total = multiplied(*total as u64 as i64, part as u64 as i64) as u64 as i128,
@@ -232,9 +247,16 @@ pub fn finish(query: &Totals, workers: Vec<Worker>, memory: &QueryMemory, option
     let layout = &query.rows.layout;
     let mut totals = vec![0; layout.fields.len()];
     let (mut best_texts, mut texts) = (vec![0; layout.fields.len()], vec![]);
+    let mut sketches: BTreeMap<usize, Box<Sketch>> = BTreeMap::new();
     for worker in workers {
         merge_texts(&mut best_texts, &worker.state, query);
         texts.append(&mut worker.texts.into_chunks());
+        for (at, sketch) in worker.sketches {
+            match sketches.entry(at) {
+                Entry::Occupied(all) => all.into_mut().merge(&sketch),
+                Entry::Vacant(none) => _ = none.insert(sketch),
+            }
+        }
         for (at, field) in layout.fields.iter().enumerate() {
             match field.merge {
                 how @ Merge::Spread { .. } => merge_spread(&mut totals[at..at + how.fields()], &worker.totals[at..at + how.fields()]),
@@ -246,6 +268,7 @@ pub fn finish(query: &Totals, workers: Vec<Worker>, memory: &QueryMemory, option
         let sum = totals[low] + (totals[high] << 32);
         (totals[low], totals[high]) = (sum & u32::MAX as i128, sum >> 32);
     }
+    sketches.into_iter().for_each(|(at, sketch)| totals[at] = sketch.estimate() as i128);
     // Something that says that the group exists.
     totals[layout.marker] = 1;
     let mut group: Vec<i64> = totals.into_iter().zip(&layout.fields).map(|(total, field)| narrow(total, field.merge)).collect();

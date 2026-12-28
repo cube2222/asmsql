@@ -305,6 +305,8 @@ pub struct Totals {
     pub aggregates: Vec<OverTable>,
     /// Finds the largest and smallest texts, if there are any. It gets the state as the only slot of a table.
     pub texts: Option<OverTable>,
+    /// The same for each [`Sketch`](crate::Sketch).
+    pub sketches: Vec<OverTable>,
     /// The field that counts how many rows pass the filter, if there is one.
     pub passed: Option<usize>,
     /// The fields with the low and the high halves of a sum. In the end, whatever doesn't fit in 32 bits
@@ -791,6 +793,8 @@ pub enum Merge {
     AddFloats,
     /// Multiplies them as 64-bit floats. What's stored is how far their bits are from those of 1, so that 0 stands for that.
     MultiplyFloats,
+    /// It's the address of a [`Sketch`](crate::Sketch). Once there's a result, it's the estimate instead.
+    Sketch,
     /// Combines them bit by bit: a bit is set if it is in one of them, or in only one of them.
     Or,
     Xor,
@@ -1156,6 +1160,8 @@ pub enum Step {
     MergeSpread { field: usize, count: Value, starts: Vec<Value>, sums: Vec<Value> },
     /// Multiplies a field, as in [`Merge::MultiplyFloats`]. The value is stored in the same way.
     MultiplyFloat { field: usize, value: Value },
+    /// Adds the hash of a value to a [`Sketch`](crate::Sketch).
+    Sketch { field: usize, hash: Value },
     /// See [`Merge::Or`].
     MergeBits { field: usize, value: Value, is_xor: bool },
     /// The same for the three fields of a [`Merge::Text`].
@@ -1300,7 +1306,7 @@ impl Step {
             Step::Keep(_) | Step::KeepBest { .. } | Step::KeepPartition { .. } => false,
             Step::CountRows { .. } | Step::CountValues { .. } | Step::Extreme { .. } | Step::FindGroup { .. } => false,
             // Their totals are only put together at the end, in `Whole`.
-            Step::Sum { .. } | Step::SumLow { .. } | Step::SumHigh { .. } | Step::CombineBits { .. } | Step::Add { .. } | Step::Raise { .. } | Step::MergeBits { .. } => false,
+            Step::Sum { .. } | Step::SumLow { .. } | Step::SumHigh { .. } | Step::CombineBits { .. } | Step::Add { .. } | Step::Raise { .. } | Step::MergeBits { .. } | Step::Sketch { .. } => false,
             Step::RaiseText { .. } | Step::OnlyGroup | Step::CopyText => false,
             Step::IfBetter { .. } | Step::Set { .. } | Step::SetText { .. } | Step::EndIf => false,
             Step::AppendText { .. } | Step::OnlyPiece { .. } | Step::OnlyShort { .. } | Step::Item { .. } | Step::MergePieces { .. } => false,
@@ -1384,7 +1390,7 @@ impl Step {
             Step::FloatArithmetic { left, right, .. } | Step::CompareFloats { left, right, .. } => vec![*left, *right],
             Step::Convert { value, when, .. } => [*value].into_iter().chain(*when).collect(),
             Step::Parsed { value, error, when, .. } => [*value, *error].into_iter().chain(*when).collect(),
-            Step::SumFloats { value, .. } | Step::MultiplyFloats { value, .. } | Step::CombineBits { value, .. } | Step::AddFloat { value, .. } | Step::MultiplyFloat { value, .. } | Step::MergeBits { value, .. } => vec![*value],
+            Step::SumFloats { value, .. } | Step::MultiplyFloats { value, .. } | Step::CombineBits { value, .. } | Step::AddFloat { value, .. } | Step::MultiplyFloat { value, .. } | Step::MergeBits { value, .. } | Step::Sketch { hash: value, .. } => vec![*value],
             Step::Slot { .. } => vec![],
             Step::Spread { count, sum, squares, .. } => [*count, sum.0, squares.0].into_iter().chain(sum.1).chain(squares.1).collect(),
             Step::MergeSpread { count, starts, sums, .. } => [count].into_iter().chain(starts).chain(sums).copied().collect(),
@@ -1446,7 +1452,7 @@ impl Pipelines {
         let of_kind = match &self.kind {
             Kind::Rows(select) => [select.rows.both().to_vec(), select.output.all()].concat(),
             Kind::Totals(totals) => {
-                let over_table = totals.aggregates.iter().chain(&totals.texts).flat_map(OverTable::both).collect();
+                let over_table = totals.aggregates.iter().chain(&totals.texts).chain(&totals.sketches).flat_map(OverTable::both).collect();
                 let of_table = totals.table.iter().flat_map(|table| [table.scan.all(), table.then.both().to_vec()].concat()).collect();
                 [over_table, vec![&totals.rows], of_table, totals.output.all()].concat()
             }
@@ -1662,6 +1668,7 @@ impl fmt::Display for Step {
             Step::Add { field, value } => write!(f, "group.{field} += {value}"),
             Step::AddFloat { field, value } => write!(f, "group.{field} += {value} as floats"),
             Step::MultiplyFloat { field, value } => write!(f, "group.{field} *= {value} as floats"),
+            Step::Sketch { field, hash } => write!(f, "group.{field} counts {hash}"),
             Step::MergeBits { field, value, is_xor } => write!(f, "group.{field} {}= {value}", if *is_xor { "^" } else { "|" }),
             Step::Raise { field, value } => write!(f, "group.{field} = max(group.{field}, {value})"),
             Step::RaiseText { field, value, largest } => {

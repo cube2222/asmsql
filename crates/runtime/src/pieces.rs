@@ -242,7 +242,7 @@ impl Copies<'_> {
     }
 }
 
-fn prefetch(address: *const u8) {
+pub fn prefetch(address: *const u8) {
     unsafe { asm!("prfm pldl1keep, [{address}]", address = in(reg) address, options(nostack, preserves_flags, readonly)) };
 }
 

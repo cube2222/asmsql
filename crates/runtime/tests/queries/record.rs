@@ -95,6 +95,16 @@ fn subqueries_made_from_outer_rows_are_not_filtered_again() {
     assert!(one.len() == 1 && one[0].contains("(more best many)"), "{one:#?}");
 }
 
+/// The best matches of a few rows are found by reading the other table, and then only these are stored. If there are many, it's the other way around.
+#[test]
+fn the_smaller_side_of_an_as_of_join_is_stored() {
+    let said = |sql: &str| parts(&engine(|_| {}), sql).1;
+    let few = said("SELECT count(*), sum(many.x) FROM few ASOF JOIN many ON many.k = few.k AND many.x <= few.x");
+    assert!(few.contains("many finds the best matches for rows of few") && !few.contains("many is stored"), "{few}");
+    let same = said("SELECT count(*), sum(many.x) FROM more ASOF JOIN more AS many ON many.k = more.k AND many.x <= more.x");
+    assert!(!same.contains("finds the best matches"), "{same}");
+}
+
 /// The same goes for the values of lists from the outer rows. Looking for a match would hash the whole list for each of its values.
 #[test]
 fn values_of_outer_lists_are_not_filtered() {

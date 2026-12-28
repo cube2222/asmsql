@@ -29,8 +29,9 @@
 //!   a match (`SEMI JOIN`), only those without one (`ANTI JOIN`), or all of them.
 //! - The left side is stored, and the right one looks up its rows, and marks those that it finds. After that, the stored rows are read
 //!   again, now with these marks. For outer joins, this has to be the end of the query: the right side is the last table, and all rows
-//!   of the left one without a mark come after it.
+//!   of the left one without a mark come after it. If only the best match of each row counts, it finds that instead (`best.rs`).
 
+mod best;
 mod by_row;
 mod equal;
 mod implied;
@@ -139,6 +140,9 @@ pub struct Link {
     pub(crate) rest: Vec<Expr>,
     /// If a row only gets the best one of its matches, which one that is.
     pub best: Option<BestOfTable>,
+    /// Whether that also works the other way around: with the left side stored, the right one can be read to find the best match for each of its rows. See
+    /// [`Joins::with_best`].
+    pub finds_best: bool,
 }
 
 /// Which row of a table is the best match. See [`BestMatch`](crate::BestMatch).
@@ -225,8 +229,8 @@ pub struct Stage {
     /// The keys by which a later stage finds the rows of this one. If there are none, its rows aren't stored: it marks rows of another
     /// table, or is the last stage.
     pub keys: BTreeSet<usize>,
-    /// The stored table whose rows it marks if they have a match here. That's the left side of a link, and this is the right one. After
-    /// that, the stored table has to be read again.
+    /// The stored table whose rows it marks if they have a match here. That's the left side of a link, and this is the right one. If only the best match counts,
+    /// it finds that for each of these rows, and stores it. After that, the stored table has to be read again.
     pub marks: Option<usize>,
 }
 
@@ -234,12 +238,17 @@ pub struct Stage {
 #[derive(Clone, Debug)]
 pub struct Finished {
     pub stage: Stage,
-    /// How many rows are stored. If it has marked those of another table, how many of these are left.
+    /// Whether its rows are stored. If it has only marked those of another table, they aren't.
+    pub is_stored: bool,
+    /// How many rows are stored.
     pub rows: usize,
+    /// If it has marked the rows of another table, how many of these are left.
+    pub marked: usize,
     /// The most rows that have the same key.
     pub most_matches: usize,
-    /// What the rows with the same key are sorted by, if they are.
+    /// What the rows with the same key are sorted by, if they are. If that's for finding the best matches, also the smallest and largest of these numbers.
     pub order: Option<StoredOrder>,
+    pub order_range: Option<(i64, i64)>,
     /// Roughly how many nanoseconds it takes to look up a key.
     pub lookup_time: f64,
     /// What's known about the values of its keys. See [`Stage::keys`].
@@ -334,8 +343,7 @@ impl Joins {
 
 /// What's known about a table since it was stored the last time.
 pub fn find(table: usize, finished: &[Finished]) -> &Finished {
-    let is_stored = |finished: &&Finished| finished.stage.table == table && !finished.stage.keys.is_empty();
-    finished.iter().rfind(is_stored).expect("it was stored before")
+    finished.iter().rfind(|finished| finished.stage.table == table && finished.is_stored).expect("it was stored before")
 }
 
 #[cfg(test)]
@@ -435,7 +443,7 @@ mod tests {
         let columns = joins.stored_stage(stage, finished).columns.into_iter().map(|(number, _)| (number, Bounds::new(3, 50))).collect();
         let key_values = stage.keys.iter().map(|key| (*key, KeyValues::Numbers { min: 3, max: 50, all: None })).collect();
         let matches = stage.lookups.clone();
-        finished.push(Finished { stage: stage.clone(), rows: 10, most_matches, order: None, lookup_time: 1.0, key_values, columns, matches, marks: vec![] });
+        finished.push(Finished { stage: stage.clone(), is_stored: true, rows: 10, marked: 0, most_matches, order: None, order_range: None, lookup_time: 1.0, key_values, columns, matches, marks: vec![] });
     }
 
     #[test]
@@ -602,10 +610,25 @@ mod tests {
                 return [marks, joins.last_stage(stage, &done, u32::MAX, true, None).unwrap().rest_of.is_some() as usize, again];
             }
             assert!(done.len() < 5 * joins.tables.len(), "{context}: {:?}", done.iter().map(|finished| &finished.stage).collect::<Vec<_>>());
-            if stages[0].marks.is_some() {
+            let finds_best = |stored: usize| joins.link_between(stages[0].table, stored).is_some_and(|link| joins.links[link].finds_best);
+            if let Some(stored) = stages[0].marks.filter(|stored| finds_best(*stored)) {
+                // This is stored as well, and from then on, it's as if the other table had looked up its matches there.
+                let stage = joins.finding_stage(&stages[0], &done);
+                let columns = stage.columns.iter().map(|(number, _)| (*number, Bounds::new(3, 50))).collect();
+                let (matches, own_marks) = (stage.matches.iter().map(|(table, _)| *table).collect(), stage.marks.iter().map(|(link, _)| *link).collect());
+                done.iter_mut().rfind(|finished| finished.stage.table == stored && finished.is_stored).unwrap().matches.push(stages[0].table);
+                done.push(Finished {
+                    is_stored: true, rows: 5, marked: 10, most_matches: 1, order: None, order_range: None, lookup_time: 1.0, key_values: BTreeMap::new(), columns, matches, marks: own_marks,
+                    stage: stages[0].clone(),
+                });
+                marks += 1;
+            } else if stages[0].marks.is_some() {
                 joins.marking_stage(&stages[0], &done);
                 marks += 1;
-                let nothing = Finished { rows: 10, most_matches: 0, order: None, lookup_time: 0.0, key_values: BTreeMap::new(), columns: BTreeMap::new(), matches: vec![], marks: vec![], stage: stages[0].clone() };
+                let nothing = Finished {
+                    is_stored: false, rows: 0, marked: 10, most_matches: 0, order: None, order_range: None, lookup_time: 0.0, key_values: BTreeMap::new(), columns: BTreeMap::new(), matches: vec![], marks: vec![],
+                    stage: stages[0].clone(),
+                };
                 done.push(nothing);
             } else {
                 let stage = joins.stored_stage(&stages[0], &done);
@@ -684,16 +707,24 @@ mod tests {
             // Often a full join at the end, after several inner ones, because more has to be done before that. All others run on their own.
             let ends_with_full = below(3) == 0;
             for (number, name) in names.iter().enumerate().skip(1) {
-                let kind = match below(12) {
+                let kind = match below(14) {
                     _ if ends_with_full && number == count - 1 => "FULL JOIN",
                     0..4 => "JOIN",
                     4..6 => "LEFT JOIN",
                     6 => "RIGHT JOIN",
                     7 => "FULL JOIN",
                     8..10 => "SEMI JOIN",
-                    _ => "ANTI JOIN",
+                    10..12 => "ANTI JOIN",
+                    12 => "ASOF JOIN",
+                    _ => "ASOF LEFT JOIN",
                 };
                 let other = visible[below(visible.len())];
+                if kind.starts_with("ASOF") {
+                    let (key, op) = (["x", "y"][below(2)], [">=", ">", "<", "<="][below(4)]);
+                    from = format!("{from} {kind} {name} ON {other}.{key} = {name}.x AND {other}.z {op} {name}.y");
+                    visible.push(name);
+                    continue;
+                }
                 let more = ["", "", " AND {a}.z < {b}.z", " AND {b}.y > 5", " AND {a}.y = {b}.z"][below(5)].replace("{a}", other).replace("{b}", name);
                 // Without an equality, all tables on the left get a constant as a key.
                 let op = if below(if kind.contains("SEMI") || kind.contains("ANTI") { 2 } else { 6 }) == 0 { "<" } else { "=" };

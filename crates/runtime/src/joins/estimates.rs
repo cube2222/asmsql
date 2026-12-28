@@ -12,7 +12,7 @@ use crate::{
     sink::{BATCH, NO_STATE, Sink},
     text::Texts,
 };
-use compiler::{Estimates, Finished, KeyRows, Left, ROWS_PER_STEP, SampledTable, Text};
+use compiler::{Estimates, Finished, KeyRows, Left, ROWS_PER_STEP, SampledTable, Stage, Text};
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -180,8 +180,11 @@ impl<'a> Asked<'_, 'a> {
 impl<'a> Run<'a> {
     /// How many rows of a table are left, if it's stored already.
     fn rows_of(&self, table: usize) -> Option<usize> {
-        let is_about = |finished: &&Finished| finished.stage.table == table && !finished.stage.keys.is_empty() || finished.stage.marks == Some(table);
-        self.finished.iter().rfind(is_about).map(|finished| finished.rows)
+        self.finished.iter().rev().find_map(|finished| match finished {
+            Finished { stage: Stage { marks: Some(marked), .. }, .. } if *marked == table => Some(finished.marked),
+            Finished { is_stored: true, .. } if finished.stage.table == table => Some(finished.rows),
+            _ => None,
+        })
     }
 
     /// One for each table that this one is made of.

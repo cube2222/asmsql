@@ -355,7 +355,7 @@ impl Split {
                 }
                 // A right side has the number of its link, so this has to come before what's in there.
                 let number = self.links.len();
-                self.links.push(Link { kind, outer: side, left: vec![], right: 0, keys: BTreeSet::new(), rest: vec![], best: None });
+                self.links.push(Link { kind, outer: side, left: vec![], right: 0, keys: BTreeSet::new(), rest: vec![], best: None, finds_best: false });
                 self.on.push(vec![]);
                 self.sides.push([left, right].map(|side| side.tables().into_iter().collect()));
                 self.add(left, side)?;
@@ -575,7 +575,7 @@ impl Split {
         // checked before the end.
         let needed = pipelines(&late)?.scan.columns.iter().map(|column| column.number).collect();
         let counts_rows = rest.counts_rows() != Some(false);
-        Joins { tables, keys, links, columns, others, late, rest, without_rows, needed, counts_rows, running: None, filters_early }.with_rows().with_running(hash_mask)
+        Joins { tables, keys, links, columns, others, late, rest, without_rows, needed, counts_rows, running: None, filters_early }.with_rows().with_best().with_running(hash_mask)
     }
 
     /// Finds the keys of a link, and the tables that have them.

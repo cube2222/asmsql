@@ -141,6 +141,20 @@ impl<'a> Progress<'a> {
         (0..tables.len()).any(is_same_side) || (0..links.len()).any(is_of_link)
     }
 
+    /// If others look for the best match in a table, equally good rows have to stay in the order of the table. That's only the case if it's stored once, for just that. Returns
+    /// whether something would be missing then.
+    fn has_to_be_complete(&self, table: usize, keys: &BTreeSet<usize>) -> bool {
+        let Joins { tables, links, .. } = self.joins;
+        let Some(link) = tables[table].side.map(|link| &links[link]).filter(|link| link.right == table && link.best.is_some()) else { return false };
+        link.keys != *keys || self.has_links(table)
+    }
+
+    /// Whether a table is on the left side of a link that isn't done.
+    pub(super) fn has_links(&self, table: usize) -> bool {
+        let links = &self.joins.links;
+        (0..links.len()).any(|link| links[link].left.contains(&table) && !self.done.contains(&link))
+    }
+
     /// Whether something could still look up each of the tables that are stored. That doesn't have to be possible at the same time.
     pub fn can_go_on(&self) -> bool {
         let unfinished = self.unfinished();
@@ -162,8 +176,8 @@ impl<'a> Progress<'a> {
     /// If a table can mark the rows of a stored one, the link for that.
     pub fn marks(&self, table: usize, other: usize) -> Option<usize> {
         let link = self.joins.link_between(table, other)?;
-        let Link { kind, ref left, right, ref keys, .. } = self.joins.links[link];
-        let is_possible = right == table && left.contains(&other) && !kind.adds_right() && !self.done.contains(&link) && self.is_ready(link);
+        let Link { kind, ref left, right, ref keys, finds_best, .. } = self.joins.links[link];
+        let is_possible = right == table && left.contains(&other) && (!kind.adds_right() || finds_best) && !self.done.contains(&link) && self.is_ready(link);
         (is_possible && self.waiting.contains(&other) && self.stored(other)?.keys == *keys).then_some(link)
     }
 
@@ -196,15 +210,24 @@ impl<'a> Progress<'a> {
         if let Some(other) = marks {
             // It has to be the last thing that happens to this table.
             let Some(link) = self.marks(table, other).filter(|_| keys.is_empty()) else { return false };
+            // Once the best matches are stored, nobody reads this table again to look up something for them.
+            if self.joins.links[link].finds_best && self.has_links(table) {
+                return false;
+            }
             self.done.insert(link);
             self.marked.insert(other);
+            if self.joins.links[link].finds_best {
+                // It's as if the other one had looked up its matches here.
+                self.stored.iter_mut().find(|stage| stage.table == other).expect("it waits").lookups.push(table);
+                self.stored.push(stage.clone());
+            }
             return !has_to_end;
         }
         if keys.is_empty() {
             self.has_ended = true;
             return self.is_done();
         }
-        if !self.are_useful(table, keys) {
+        if !self.are_useful(table, keys) || self.has_to_be_complete(table, keys) {
             return false;
         }
         self.stored.retain(|stage| stage.table != table);
@@ -229,7 +252,7 @@ pub fn independent(stages: &[Stage]) -> usize {
 
 impl Joins {
     /// The link that has one of two tables on its right side, and could be looked up from the other one, or the other way round.
-    pub(crate) fn link_between(&self, a: usize, b: usize) -> Option<usize> {
+    pub fn link_between(&self, a: usize, b: usize) -> Option<usize> {
         self.links.iter().position(|link| link.right == a && link.left.contains(&b) || link.right == b && link.left.contains(&a))
     }
 

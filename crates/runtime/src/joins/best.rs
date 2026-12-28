@@ -7,7 +7,7 @@
 //! - **For all rows of a batch at the same time,** one step of the search after the other. Then a row doesn't have to wait until the memory for another one is there. In large
 //!   tables, a [pyramid](super::pyramid) also makes that fewer steps. It's only built if the first way turns out to be slow.
 
-use super::{JoinOptions, check::Checker, choice::Choice, joined::Combinations, pyramid::Pyramid, table::StoredTable};
+use super::{JoinOptions, check::Checker, choice::Choice, joined::Combinations, pyramid::{Pyramid, WIDTH, search_short}, table::StoredTable};
 use crate::{Result, limit::{QueryMemory, Reservation}, sink::BATCH};
 use compiler::{Best, ColumnBatch};
 use std::{
@@ -39,8 +39,10 @@ pub struct BestMatches<'a> {
     pyramid: OnceLock<Pyramid>,
 }
 
-/// If keys have fewer rows than this on average, a thread doesn't remember where the last ones were. That would take as much memory as the table.
+/// If keys have fewer rows than this on average, a thread doesn't remember where the last ones were. That would take as much memory as the table. With only a few keys, it's in the
+/// cache anyway.
 const ENOUGH_ROWS: f64 = 16.0;
+const FEW_KEYS: usize = 1 << 16;
 
 /// How many batches a thread measures for each of the two ways, and after how many it does that again.
 const TRIAL: usize = 2;
@@ -55,7 +57,8 @@ const MOST_FOR_PYRAMID: usize = u32::MAX as usize - 100;
 impl<'a> BestMatches<'a> {
     pub fn new(table: &'a StoredTable<'a>, best: Best, options: &JoinOptions, memory: &'a QueryMemory) -> Self {
         let has_enough = table.rows as f64 >= ENOUGH_ROWS * table.index.keys as f64;
-        let search = if options.best_search == BestSearch::Adaptive && !has_enough { BestSearch::AllAtOnce } else { options.best_search };
+        let is_possible = has_enough || table.index.keys <= FEW_KEYS;
+        let search = if options.best_search == BestSearch::Adaptive && !is_possible { BestSearch::AllAtOnce } else { options.best_search };
         let rows = table.found_rows();
         let could_help = rows > 0 && (has_enough && rows >= options.enough_for_pyramid || options.enough_for_pyramid == 0) && rows < MOST_FOR_PYRAMID;
         let reservation = if could_help { memory.reserve(Pyramid::size(rows)).ok() } else { None };
@@ -211,12 +214,15 @@ impl<'a> BestFinder<'a> {
         let start = is_measured.then(Instant::now);
         // The keys are there, and the table was built so that they only have rows of it.
         if if is_measured { !is_waiting && self.choice.uses_second() } else { *search == BestSearch::AllAtOnce } {
-            if let Some(pyramid) = self.shared.pyramid() {
-                self.whole.clear();
-                self.whole.extend(keys.iter().map(|key| (starts[*key as usize], starts[*key as usize + 1])));
+            self.whole.clear();
+            self.whole.extend(keys.iter().map(|key| (starts[*key as usize], starts[*key as usize + 1])));
+            let longest = self.whole.iter().map(|(start, end)| end - start).max().unwrap_or(0);
+            if longest <= WIDTH as u32 {
+                unsafe { search_short(order, &self.whole, numbers, &mut self.ends) };
+            } else if let Some(pyramid) = self.shared.pyramid() {
                 unsafe { pyramid.search(order, &self.whole, numbers, &mut self.ends) };
             } else {
-                unsafe { search_at_once(keys, numbers, starts, order, &mut self.ends) };
+                unsafe { search_at_once(&self.whole, numbers, order, &mut self.ends) };
             }
         } else {
             self.last.resize(table.index.keys, 0);
@@ -328,14 +334,12 @@ fn count_until(values: &[i64], number: i64) -> usize {
 /// Searches for all of the numbers at the same time.
 ///
 /// # Safety
-/// The keys have to be in the table, which has at least one row. There may not be more than a batch, and `ends` needs as many places.
-unsafe fn search_at_once(keys: &[u32], numbers: &[i64], starts: &[u32], order: &[i64], ends: &mut [u32]) {
+/// The ranges have to be in the table, which has at least one row. There may not be more than a batch, and `ends` needs as many places.
+unsafe fn search_at_once(ranges: &[(u32, u32)], numbers: &[i64], order: &[i64], ends: &mut [u32]) {
     let (mut left, last_row) = ([0u32; BATCH], order.len() - 1);
     let mut most = 0;
-    for ((key, end), left) in keys.iter().zip(&mut *ends).zip(&mut left) {
-        let start = unsafe { *starts.get_unchecked(*key as usize) };
-        *left = unsafe { *starts.get_unchecked(*key as usize + 1) } - start;
-        *end = start;
+    for (((start, end_of_range), end), left) in ranges.iter().zip(&mut *ends).zip(&mut left) {
+        (*end, *left) = (*start, end_of_range - start);
         most = most.max(*left);
     }
     while most > 0 {
@@ -385,7 +389,8 @@ mod tests {
                 let [mut a, mut b] = [(); 2].map(|_| vec![0; count]);
                 unsafe {
                     search_from_last(&keys, &numbers, &starts, &order, &mut last, &mut a);
-                    search_at_once(&keys, &numbers, &starts, &order, &mut b);
+                    let ranges: Vec<(u32, u32)> = keys.iter().map(|key| (starts[*key as usize], starts[*key as usize + 1])).collect();
+                    search_at_once(&ranges, &numbers, &order, &mut b);
                 }
                 assert_eq!(a, expected);
                 assert_eq!(b, expected);

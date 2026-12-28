@@ -26,6 +26,8 @@ pub struct StoredStage {
     pub key: KeyRows,
     /// If it helps to sort the rows with the same key, the number to sort them by. Then it's also in each key above, after everything else.
     pub order: Option<StoredOrder>,
+    /// Whether they always have to be sorted, because something else relies on that.
+    pub is_sorted: bool,
     /// How many more numbers come after that one, which say in which order rows are that have the same.
     pub equal: usize,
     /// If a row that looks for a match here only gets one of the rows with the same key, which one, in this order.
@@ -102,7 +104,9 @@ impl Joins {
     pub fn stored_stage(&self, stage: &Stage, finished: &[Finished]) -> StoredStage {
         let facts = self.stage_facts(stage, finished);
         let (best, keeps_all) = (self.best_of(stage.table), self.keeps_all(stage, finished));
-        let order = best.as_ref().map(|(order, _)| order.clone()).or_else(|| self.useful_order(stage, finished));
+        let necessary = best.as_ref().map(|(order, _)| order.clone()).or_else(|| self.order_to_find_best(stage, finished));
+        let is_sorted = necessary.is_some();
+        let order = necessary.or_else(|| self.useful_order(stage, finished));
         let mut keys: Vec<Expr> = stage.keys.iter().map(|key| self.keys[*key].of[&stage.table].clone()).collect();
         // Rows without a key never have a match. That only rules them out if they aren't needed without one.
         let conditions = keys.iter().chain(&order).filter(|_| !keeps_all).map(|key| key.clone().is_present()).collect();
@@ -124,7 +128,7 @@ impl Joins {
         let has_nothing = columns.is_empty() && order.is_none() && !is_read_again;
         let is_only_there = !self.is_copied(stage.table) || self.is_only_there(stage.table) && matches.is_empty() && marks.is_empty();
         let only_keys = has_nothing && is_only_there;
-        StoredStage { scan: table.scan(), key, order, equal, best: best.map(|(_, best)| best), columns, matches, marks, only_keys }
+        StoredStage { scan: table.scan(), key, order, is_sorted, equal, best: best.map(|(_, best)| best), columns, matches, marks, only_keys }
     }
 
     /// The pipelines for a stage that marks rows of a stored table.
@@ -136,6 +140,37 @@ impl Joins {
         self.add_lookup(&mut table, stage.table, find(stored, finished), Keeps::Matched, None, None);
         let condition = self.pair_filter(&self.links[link].rest, stored, stage.table, &mut table, finished);
         MarkingStage { scan: table.scan(), link, condition }
+    }
+
+    /// The pipelines for a stage that finds the best match for each row of a stored table. Its last lookup returns which row of that table each of its own ones belongs to: the
+    /// first one that isn't earlier, if the best match is the latest. The numbers of its keys say which one is the best of those that belong to the same row.
+    pub fn finding_stage(&self, stage: &Stage, finished: &[Finished]) -> StoredStage {
+        let stored = stage.marks.expect("it's one that marks rows");
+        let link = &self.links[self.link_between(stage.table, stored).expect("there's a link between them")];
+        let (best, times) = (link.best.as_ref().expect("it looks for the best match"), self.times(link).expect("that's possible"));
+        let facts = self.stage_facts(stage, finished);
+        let mut table = self.scan_with_lookups(&facts, stage, finished, vec![]);
+        let condition = self.pair_filter(&link.rest, stored, stage.table, &mut table, finished);
+        let first = if best.is_largest { Best::First } else { Best::Last };
+        let of_stored = find(stored, finished);
+        self.add_lookup(&mut table, stage.table, of_stored, Keeps::Matched, condition, Some(first));
+        // Now it's known exactly how late the last one is.
+        let limit = of_stored.order_range.and_then(|(min, max)| (if best.is_largest { max } else { min }).checked_sub(times.offset));
+        if let Some(limit) = limit.filter(|_| times.right.find(|expr| matches!(expr.kind, ExprKind::FloatOrder(_))).is_empty()) {
+            let limit = Expr::compare(times.op, times.right.clone(), Expr::constant(limit, times.right.ty));
+            table.conditions.extend(conditions(&[limit], &|number| table.all.of(number)));
+        }
+        let known = table.bounds.clone();
+        let of_equal = self.numbers_of_equal(stage.table);
+        let numbers: Vec<&Expr> = [&times.right].into_iter().chain(&of_equal).collect();
+        let key = table.key_rows(&numbers, &known);
+        let needed = self.needed_later(stage, finished).into_iter();
+        let columns = needed.map(|number| (number, table.column(&Expr::column(number, facts.columns[number].ty)))).collect();
+        let (matches, marks) = self.matches(&mut table, stage, finished);
+        let joined = self.joined_facts(stage, finished, &table, 1, false);
+        self.add_checks(&mut table, stage, finished, &joined);
+        let last = if best.is_largest { Best::Last } else { Best::First };
+        StoredStage { scan: table.scan(), key, order: None, is_sorted: false, equal: of_equal.len(), best: Some(last), columns, matches, marks, only_keys: false }
     }
 
     /// The pipelines for the last stage. All others are finished, so it's known how many rows there can be.

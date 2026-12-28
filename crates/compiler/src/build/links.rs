@@ -52,10 +52,10 @@ pub(crate) struct End {
     condition: Expr,
     /// For the columns of the stored table.
     pub order: Expr,
-    offset: i64,
-    op: Comparison,
+    pub offset: i64,
+    pub op: Comparison,
     /// For the columns of all inputs.
-    value: Expr,
+    pub value: Expr,
 }
 
 /// A number as another one plus a constant. Rows that are sorted by one of them are also sorted by the other.
@@ -84,13 +84,15 @@ impl Joins {
     /// The tables that rows of a stage have been looked up in, also by earlier stages of the same table.
     pub(super) fn children(&self, stage: &Stage, finished: &[Finished]) -> Vec<usize> {
         let before = finished.iter().map(|finished| &finished.stage).filter(|other| other.table == stage.table && *other != stage);
-        before.chain([stage]).flat_map(|stage| stage.lookups.iter().copied()).collect()
+        // Those that have found the best matches for its rows.
+        let found = finished.iter().filter(|other| other.is_stored && other.stage.marks == Some(stage.table)).map(|other| other.stage.table);
+        before.chain([stage]).flat_map(|stage| stage.lookups.iter().copied()).chain(found).collect()
     }
 
     /// The links that something knows about whether a row of a stored table has a match. First what was stored with it, and then what
     /// others have marked since.
     pub(super) fn marks_of(&self, table: usize, finished: &[Finished]) -> Vec<usize> {
-        let at = finished.iter().rposition(|finished| finished.stage.table == table && !finished.stage.keys.is_empty()).expect("it was stored before");
+        let at = finished.iter().rposition(|finished| finished.stage.table == table && finished.is_stored).expect("it was stored before");
         let marking = finished[at + 1..].iter().map(|finished| &finished.stage).filter(|stage| stage.marks == Some(table));
         let marked = marking.map(|stage| self.link_between(stage.table, table).expect("there's a link between them"));
         finished[at].marks.iter().copied().chain(marked).collect()
@@ -102,7 +104,7 @@ impl Joins {
         let condition = |(number, link): (usize, usize)| {
             let is_marked = Expr::column(first + number, Type::Boolean);
             match self.links[link].kind {
-                LinkKind::Semi => Some(is_marked),
+                kind if kind.needs_match() => Some(is_marked),
                 LinkKind::Anti => Some(is_marked.negated()),
                 _ => None,
             }
@@ -152,6 +154,13 @@ impl Joins {
         let order = self.best_of(table).filter(|_| link.right == table).map(|(order, _)| order);
         let is_covered = |condition: &&Expr| order.as_ref().is_some_and(|order| self.ends(&link.rest, table, order).iter().flatten().any(|end| end.condition == **condition && !end.value.inputs().iter().any(|input| input.compares_texts())));
         link.rest.iter().filter(|condition| !is_covered(condition)).flat_map(|condition| condition.column_numbers()).collect()
+    }
+
+    /// What the rows of a stage with the same key have to be sorted by, so that another table can find the best match for each of them.
+    pub(super) fn order_to_find_best(&self, stage: &Stage, finished: &[Finished]) -> Option<Expr> {
+        let is_for_that = |link: &Link| link.finds_best && link.left.contains(&stage.table) && link.keys == stage.keys;
+        let link = self.pending(stage, finished).map(|link| &self.links[link]).find(|link| is_for_that(link))?;
+        Some(self.times(link)?.left)
     }
 
     /// The number by which it's worth sorting the rows of a stage that have the same key, because others are going to look for a range of

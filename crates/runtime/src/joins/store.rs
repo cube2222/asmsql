@@ -13,7 +13,7 @@ use std::slice::{from_raw_parts, from_raw_parts_mut};
 
 /// What all threads share.
 pub struct Shared<'a> {
-    key: KeyKernel<'a>,
+    pub key: KeyKernel<'a>,
     /// Whether each key is followed by what the rows with the same key are sorted by, and how many more numbers come after that.
     has_order: bool,
     equal: usize,
@@ -128,6 +128,14 @@ impl<'a> Chunk<'a> {
         let (rows, ranges) = (keys.len() / width, (0..width).map(range).collect());
         let _reservation = memory.reserve(size_of_val(&keys[..]))?;
         Ok(Chunk { rows, morsel: 0, room: rows, keys, ranges, order: vec![], of_equal: vec![], columns: vec![], _reservation })
+    }
+
+    /// Rows with a key that is a single number, and these columns.
+    pub fn with_columns(keys: Vec<i64>, columns: Vec<Values>, morsel: usize, memory: &'a QueryMemory) -> Result<Self> {
+        let mut chunk = Chunk::with_keys(keys, 1, memory)?;
+        let bytes = size_of_val(&chunk.keys[..]) + columns.iter().map(|column| column.values.len() + column.present.len()).sum::<usize>();
+        chunk._reservation.grow_to(bytes)?;
+        Ok(Chunk { columns, morsel, ..chunk })
     }
 }
 

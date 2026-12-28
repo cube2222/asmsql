@@ -115,7 +115,38 @@ The usual joins take as long as before. Of 11 that we compared, 10 had the same 
 - With `LIMIT 1` but without an inequality, a subquery is grouped now, and not sorted anymore. For the latest of 10M prices for each of 1,000 symbols, that's 98 instead of 208 ms of CPU time, and 168 instead of 555 MB.
 - `ORDER BY time DESC, id DESC LIMIT 1` is an as-of lookup as well. If one of the keys is a text, or can fail, all pairs are still made.
 
-**What's left:** if the key comes from one table and the time from another one, as in `lineitem JOIN orders ... ASOF JOIN prices`, the first two are joined and stored before. A lookup that gets its numbers from several tables would avoid that.
+**What's left after step 1:** if the key comes from one table and the time from another one, as in `lineitem JOIN orders ... ASOF JOIN prices`, the first two are joined and stored before. A lookup that gets its numbers from several tables would avoid that.
+
+### Step 2, on 2026-12-28
+
+**How it runs** is in the [architecture](../architecture/joins-and-subqueries.md#how-a-join-runs), too. 10 million prices, and the latest one for each trade. Measured like step 1, but with more jobs running, so the CPU time in ms says more than the wall time, which was about the same for both ways:
+
+| Trades | DuckDB | Memory | Prices stored (step 1) | Memory | Trades stored | Memory |
+|---|---|---|---|---|---|---|
+| 1,000 | 1,202 | 688 MB | 170 | 552 MB | 163 | 170 MB |
+| 1,000, with `LATERAL` and `LIMIT 1` | 389 | 253 MB | 170 | 552 MB | 165 | 169 MB |
+| 100,000 | 1,280 | 681 MB | 176 | 557 MB | 226 | 191 MB |
+| 100,000, prices shuffled | 1,433 | 668 MB | 338 | 571 MB | 308 | 211 MB |
+| 300,000 | 1,326 | 715 MB | 190 | 557 MB | 250 | 240 MB |
+| 625,000 | 1,381 | 725 MB | 199 | 556 MB | 291 | 317 MB |
+
+Only reading the three columns of the prices already takes 68 ms and 164 MB. So 1,000 trades need about 6 MB on top of that, instead of 390.
+
+**When it's used:** if the prices have at least 32 times as many rows. At 33 times, it takes 1.3 times the CPU time, but 43% of the memory. At 16 times, that's 1.4 times and 57%. From about 100 times on, it's faster if the prices aren't in the order of time. The trades are stored first, so their number is exact. If there turn out to be too many, the prices are stored after all, and the trades are read again from memory. Every file is read only once in any case, which also matters for CSV and S3.
+
+**How it became faster,** in CPU time for 100,000 trades:
+
+- **Prefetching the slots,** with a loop for a single number instead of one for any: 232 instead of 267 ms, and 328 instead of 451 with shuffled prices.
+- **From the last row of a batch to the first one:** the first price for a trade is then often the best one already.
+- **Remembering the last match for each key,** also if keys have only a few rows on the left, as long as there are fewer than 65,536 of them. For 10,000 trades, that was a third of the time.
+
+**Not possible this way,** so the right side is stored as in step 1: `RIGHT` and `FULL`, and further conditions about both sides, such as `a.x <> b.x`. A trade without a price of its own couldn't take the one before it then.
+
+**What the tests found:**
+
+- A trade with null as its time got the price of the trade before it. These rows are left out now.
+- **Two mistakes in step 1:** `ASOF JOIN` said that there's no inequality if the time on the left was a constant, such as `(SELECT DATE '2024-01-01' AS day) AS a`, or was calculated from an outer join, such as `coalesce(x, 5)`. DuckDB can run both, and so can we now. With a literal in the condition itself, it's still an error, as in DuckDB.
+- With `a ASOF LEFT JOIN b ... LEFT JOIN c ON b.x = c.x`, `b` could find the matches for `a` before it had looked up `c`, and then nothing could do that anymore. That was only in step 2, and never on `main`.
 
 ## Tests
 
@@ -126,7 +157,7 @@ The usual joins take as long as before. Of 11 that we compared, 10 had the same 
 ## Steps
 
 1. As-of lookups with their syntax, and the other ways to write them: done
-2. The other way around, and the choice between the two
+2. The other way around, and the choice between the two: done
 3. The pyramid for two inequalities
 4. Totals without pairs
 

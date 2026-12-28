@@ -43,6 +43,8 @@ pub struct StoredTable<'a> {
     /// See [`Places::starts`] and [`Places::order`].
     starts: Option<Vec<u32>>,
     order: Option<Vec<i64>>,
+    /// The smallest and largest of the latter, if others are going to find the best matches for its rows.
+    pub order_range: Option<(i64, i64)>,
     /// What keys and columns have the addresses of.
     _texts: Vec<Texts<'a>>,
     /// If some rows count as the same, the number of one of them for each row.
@@ -115,8 +117,9 @@ pub struct Layout<'k> {
     /// Whether some rows may have no match in this table, and still be needed.
     pub can_be_missing: bool,
     pub only_keys: bool,
-    /// See [`Building::best`].
+    /// See [`Building::best`] and [`Building::is_sorted`].
     pub best: Option<Best>,
+    pub is_sorted: bool,
 }
 
 impl<'a> StoredTable<'a> {
@@ -130,7 +133,9 @@ impl<'a> StoredTable<'a> {
         let chunks = chunks.iter().copied().chain(parts.iter().flat_map(|part| &part.without_key));
         let all = Building::new(chunks, options.threads, memory, cancel);
         (building.without_key, building.only_keys, building.always_sorts, building.best) = (all.rows - building.rows, only_keys, options.joins.always_sorts, best);
-        building.most_for_thread = options.joins.most_for_thread;
+        (building.most_for_thread, building.is_sorted) = (options.joins.most_for_thread, layout.is_sorted);
+        let of_chunks = building.chunks.iter().filter(|_| layout.is_sorted && best.is_none()).filter_map(|(_, chunk)| Some((*chunk.order.iter().min()?, *chunk.order.iter().max()?)));
+        let order_range = of_chunks.reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)));
         if all.rows >= u32::MAX as usize {
             return Err(too_many_rows());
         }
@@ -159,7 +164,7 @@ impl<'a> StoredTable<'a> {
         let is_needed = !only_keys && (!own.is_empty() || !matches.is_empty() || !marks.is_empty() || starts.is_some());
         let texts = parts.into_iter().map(|part| part.texts).collect();
         let most_matches = if best.is_some() { 1 } else { most_matches };
-        Ok(StoredTable { rows, most_matches, has_ties, best, is_needed, columns: own, matches, marks, index, key_values, starts, order, _texts: texts, same_rows: None, _reservations: reservations })
+        Ok(StoredTable { rows, most_matches, has_ties, best, is_needed, columns: own, matches, marks, index, key_values, starts, order, order_range, _texts: texts, same_rows: None, _reservations: reservations })
     }
 
     /// Calls `found` with the number of each key that some rows have, and the number of the same key in this table. It's for keys that
@@ -348,7 +353,7 @@ mod tests {
                 let chunk = |number: i64| Chunk::with_keys((0..2000).flat_map(|row| key(number * 1000 + row / 2)).collect(), width, &memory).unwrap();
                 let rows = vec![Rows { chunks: (0..10).map(chunk).collect(), without_key: vec![], texts: Texts::new(&memory) }];
                 let options = Options { joins: JoinOptions { tables, filters: KeyFilters::Always, ..Default::default() }, threads: 4, ..Default::default() };
-                let layout = Layout { width, texts: &[], columns: vec![], can_be_missing: false, only_keys: false, best: None };
+                let layout = Layout { width, texts: &[], columns: vec![], can_be_missing: false, only_keys: false, best: None, is_sorted: false };
                 let table = StoredTable::new(rows, &layout, &options, &memory, &Cancel::new()).unwrap();
                 assert_eq!((table.rows, table.index.keys, table.most_matches), (20_000, 10_000, 2));
                 assert!(matches!(table.key_values(width - 1), Some(KeyValues::Numbers { min: 0, max, all: None }) if max == 9999 * spread));

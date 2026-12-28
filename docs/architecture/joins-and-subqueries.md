@@ -43,6 +43,7 @@ The numbers are from [TPC-H's tables](../development.md#data-and-tools) at scale
 - **Rows are stored in the order of the table,** also within each key. So sorting them often only takes a look at whether they are in order.
 - **A search starts from where the last one with the same key ended,** because the left side is often in the order of time as well. If that turns out to be slow, a pyramid over the sorted times is faster: it has the last one of every 8, then of every 8 of these, and so on. All rows of a batch go down one level at a time.
 - **If the match also has to pass other conditions,** the lookup goes on to the next best ones until one does.
+- **If the left side is far smaller,** it's stored instead, in the order of time. Each price then belongs to the first trade that isn't earlier, and each thread only keeps the best price for each trade. At the end, a trade without one of its own has the same as the one before it. So 1,000 trades need memory for 1,000 rows, however many prices there are. That's decided from the exact number of rows on the left, and an estimate of the right side. ([`joins/slots.rs`](../../crates/runtime/src/joins/slots.rs))
 
 ## How subqueries run
 

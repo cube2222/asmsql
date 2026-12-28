@@ -44,7 +44,7 @@ impl<'m> Places<'m> {
         let numbers = match numbers {
             _ if building.only_keys => return Ok(Places { of_rows: None, starts: None, most_matches: 1, order: None, has_ties: false }),
             Some(numbers) if keys < rows => numbers,
-            of_rows if building.best.is_some() => {
+            of_rows if building.is_sorted => {
                 let starts = building.list::<u32>(keys + 3)?;
                 building.each_range(keys, |_, keys| unsafe { starts.part(keys.clone()) }.iter_mut().zip(keys).for_each(|(start, key)| *start = key as u32))?;
                 end_starts(&starts, building, keys);
@@ -56,7 +56,7 @@ impl<'m> Places<'m> {
         let has_order = building.chunks.first().is_some_and(|(_, chunk)| !chunk.order.is_empty());
         let (places, starts, most) = if keys * building.chunks.len() <= FEW_COUNTS.min(rows) { Places::by_counts(building, &numbers, keys)? } else { Places::by_parts(building, &numbers, keys)? };
         if has_order {
-            let is_worth_it = building.best.is_some() || building.always_sorts || rows >= ENOUGH_TO_SORT * keys || {
+            let is_worth_it = building.is_sorted || building.always_sorts || rows >= ENOUGH_TO_SORT * keys || {
                 // A few keys can have most of the rows.
                 let pairs = building.each_range(keys, |_, keys| keys.map(|key| unsafe { starts.get(key + 1) - starts.get(key) } as u64).map(|rows| rows * rows).sum::<u64>())?;
                 pairs.into_iter().sum::<u64>() > (ENOUGH_TO_SORT * rows) as u64

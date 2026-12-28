@@ -23,6 +23,8 @@ pub struct Building<'a, 'm> {
     pub always_sorts: bool,
     /// A single thread sorts up to this many rows with the same key. With more, all threads do that together, unless they have enough other keys. If it's 0, they always do.
     pub most_for_thread: usize,
+    /// Whether the rows with the same key have to be sorted, also if all keys are different.
+    pub is_sorted: bool,
     /// If only one of the rows with a key is needed for each lookup, which one. If they are equally good, it has to be the one that comes first in the table.
     pub best: Option<Best>,
     pub threads: usize,
@@ -41,7 +43,7 @@ impl<'a, 'm> Building<'a, 'm> {
             (rows - chunk.rows, chunk)
         };
         let chunks = chunks.map(&mut first).collect();
-        Building { chunks, rows, without_key: 0, only_keys: false, always_sorts: false, most_for_thread: 1 << 16, best: None, threads, memory, cancel }
+        Building { chunks, rows, without_key: 0, only_keys: false, always_sorts: false, most_for_thread: 1 << 16, is_sorted: false, best: None, threads, memory, cancel }
     }
 
     /// The smallest and largest value of a number in the keys.

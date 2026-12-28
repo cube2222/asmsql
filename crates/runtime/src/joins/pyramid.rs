@@ -115,6 +115,16 @@ impl Pyramid {
     }
 }
 
+/// Without a pyramid, for ranges with at most 8 numbers.
+///
+/// # Safety
+/// The ranges have to be in the list, which needs [`SLACK`] more numbers at its end.
+pub unsafe fn search_short(list: &[i64], ranges: &[(u32, u32)], numbers: &[i64], found: &mut [u32]) {
+    for (((start, end), number), found) in ranges.iter().zip(numbers).zip(found) {
+        *found = start + unsafe { count_until(list.as_ptr().add(*start as usize), end - start, *number) };
+    }
+}
+
 /// How many of the next numbers, of which there are at most 8, are at most as large as another one. They are sorted.
 #[inline(always)]
 unsafe fn count_until(values: *const i64, count: u32, number: i64) -> u32 {
@@ -159,6 +169,11 @@ mod tests {
                 let numbers: Vec<i64> = asked.iter().map(|_| match below(20) { 0 => i64::MIN, 1 => i64::MAX, 2 => -1, _ => below(spread + 1) as i64 }).collect();
                 let mut found = vec![0; asked.len()];
                 unsafe { pyramid.search(list, &asked, &numbers, &mut found) };
+                if asked.iter().all(|(start, end)| end - start <= WIDTH as u32) {
+                    let mut others = vec![0; asked.len()];
+                    unsafe { search_short(list, &asked, &numbers, &mut others) };
+                    assert_eq!(found, others);
+                }
                 for (((start, end), number), found) in asked.iter().zip(&numbers).zip(&found) {
                     let expected = start + list[*start as usize..*end as usize].partition_point(|value| value <= number) as u32;
                     assert_eq!(*found, expected, "{number} in {start}..{end} of {len} at {offset}");

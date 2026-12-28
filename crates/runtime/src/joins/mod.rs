@@ -38,6 +38,7 @@ mod marks;
 mod parts;
 mod places;
 mod pyramid;
+mod slots;
 mod store;
 mod table;
 mod ways;
@@ -62,7 +63,7 @@ use crate::{
 };
 use across::JoinedColumns;
 use check::Check;
-use compiler::{AtOnce, ByRow, ByRows, Choosing, ColumnSource, Finished, JoinRule, JoinStep, Joins, Keeps, Kind, LastStage, EarlyStage, Pipelines, LinkKind, MarkingStage, Scan, Stage, StoredOrder};
+use compiler::{AtOnce, Best, Bounds, ByRow, ByRows, Choosing, ColumnSource, Finished, JoinRule, JoinStep, Joins, Keeps, Kind, LastStage, EarlyStage, Pipelines, LinkKind, MarkingStage, Scan, Stage, StoredOrder, StoredStage};
 use copies::Copies;
 use estimates::{Asked, Samples};
 use marks::{Marking, Marks};
@@ -70,6 +71,7 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicUsize, Ordering::Relaxed},
 };
+use slots::Slots;
 use store::Kept;
 use ways::Lazy;
 use table::{Layout, StoredColumn, StoredTable};
@@ -187,7 +189,8 @@ impl Engine {
                 JoinStep::Mark(stage) => {
                     let table = stage.marks.expect("it marks its rows");
                     let rows = run.mark(&stage, table)?;
-                    cancel.note(|| format!("  {} marks rows of {}, {rows} are left", run.describe(&stage), names[table]));
+                    let what = if run.finished.last().is_some_and(|finished| finished.is_stored) { "finds the best matches for" } else { "marks" };
+                    cancel.note(|| format!("  {} {what} rows of {}, {rows} are left", run.describe(&stage), names[table]));
                     if run.is_enough(table, rows) {
                         return nothing();
                     }
@@ -367,15 +370,24 @@ impl<'a> Run<'a> {
         let start = || Ok(store::Worker::new(&shared, Batch::new(&filters, &plan.scan.columns), memory));
         let workers = self.scan(stage, &plan.scan, &Stop::new(cancel), start)?;
         let rows = workers.into_iter().map(|worker| worker.rows).collect();
-
-        let without_match = |kept: Kept| if let Kept::Match(table) = kept { find(&self.stored, table).no_match() } else { 0 };
-        let columns = shared.columns.iter().map(|(_, kept)| (*kept, without_match(*kept))).collect();
+        let columns = self.with_no_match(shared.columns.iter().map(|(_, kept)| *kept));
         let width = plan.key.width - plan.order.is_some() as usize - plan.equal;
         // For aggregates over ranges, each row of one table also comes on its own, without any of the others.
         let comes_alone = joins.running.as_ref().is_some_and(|running| running.table != stage.table);
-        let layout = Layout { width, texts: &plan.key.texts, columns, can_be_missing: joins.can_be_missing(stage.table) || comes_alone, only_keys: plan.only_keys, best: plan.best };
+        let layout = Layout { width, texts: &plan.key.texts, columns, can_be_missing: joins.can_be_missing(stage.table) || comes_alone, only_keys: plan.only_keys, best: plan.best, is_sorted: plan.is_sorted };
         let mut table = StoredTable::new(rows, &layout, &engine.options, memory, cancel)?;
         table.is_needed |= joins.needs_presence(stage.table);
+        Ok((self.finished_with(stage, &plan, &table), table))
+    }
+
+    /// What's stored in each column, with the value for the row that stands for no match.
+    fn with_no_match(&self, columns: impl Iterator<Item = Kept>) -> Vec<(Kept, u32)> {
+        let without_match = |kept: Kept| if let Kept::Match(table) = kept { find(&self.stored, table).no_match() } else { 0 };
+        columns.map(|kept| (kept, without_match(kept))).collect()
+    }
+
+    /// What's known about a stage whose rows are in this table now.
+    fn finished_with(&self, stage: &Stage, plan: &StoredStage, table: &StoredTable) -> Finished {
         let columns = table.columns.iter().map(|(number, column)| (*number, column.bounds)).collect();
         STORED.fetch_add(table.rows, Relaxed);
         // Strings take two numbers.
@@ -385,26 +397,67 @@ impl<'a> Run<'a> {
             Some((*key, at))
         });
         let key_values = places.filter_map(|(key, at)| Some((key, table.key_values(at)?))).collect();
-        let finished = Finished {
+        Finished {
             stage: stage.clone(),
+            is_stored: true,
             rows: table.rows,
+            marked: 0,
             most_matches: table.most_matches,
             order: plan.order.clone().filter(|_| table.sorted().is_some()).map(|order| StoredOrder { has_ties: table.has_ties, ..order }),
+            order_range: table.order_range,
             lookup_time: table.index.guess(),
             key_values,
             columns,
             matches: table.matches.iter().map(|(table, _)| *table).collect(),
             marks: table.marks.iter().map(|(link, _)| *link).collect(),
-        };
-        Ok((finished, table))
+        }
     }
 
     /// Reads a table to mark the rows of a stored one that have a match. Returns how many of the latter are left.
     fn mark(&mut self, stage: &Stage, stored: usize) -> Result<usize> {
+        if self.joins.link_between(stage.table, stored).is_some_and(|link| self.joins.links[link].finds_best) {
+            return self.find_best(stage, stored);
+        }
         let (link, marks, rows, reservation) = self.marks(stage, stored)?;
-        let nothing = Finished { stage: stage.clone(), rows, most_matches: 0, order: None, lookup_time: 0.0, key_values: Default::default(), columns: Default::default(), matches: vec![], marks: vec![] };
+        let nothing = Finished { stage: stage.clone(), is_stored: false, rows: 0, marked: rows, most_matches: 0, order: None, order_range: None, lookup_time: 0.0, key_values: Default::default(), columns: Default::default(), matches: vec![], marks: vec![] };
         self.finished.push(nothing);
         self.stored.iter_mut().find(|(number, _)| *number == stored).expect("it's stored").1.add_marks(link, marks, reservation);
+        Ok(rows)
+    }
+
+    /// Reads a table to find the best match for each row of a stored one, and stores only these. Returns how many rows of the latter are left.
+    fn find_best(&mut self, stage: &Stage, stored: usize) -> Result<usize> {
+        let Run { engine, joins, memory, cancel, .. } = *self;
+        let link = joins.link_between(stage.table, stored).expect("there's a link between them");
+        let plan = joins.finding_stage(stage, &self.finished);
+        let left = find(&self.stored, stored);
+        let slots = Slots::new(&plan, &joins.tables[stage.table], &self.stored, left.rows, memory);
+        let rows = {
+            let across = JoinedColumns::new(&plan.scan.joined, &self.stored, memory)?;
+            let filters = self.filters(&plan.scan, &across, slots.reads())?;
+            let workers = self.scan(stage, &plan.scan, &Stop::new(cancel), || Ok(slots::Worker::new(&slots, Batch::new(&filters, &plan.scan.columns))))?;
+            slots::best_rows(&slots, workers, engine.options.threads, cancel)?
+        };
+        let with_own: Vec<i64> = rows.iter().flat_map(|rows| &rows.chunks).flat_map(|chunk| chunk.keys.iter().copied()).collect();
+        let layout = Layout { width: 1, texts: &[], columns: self.with_no_match(slots.columns()), can_be_missing: joins.can_be_missing(stage.table), only_keys: false, best: None, is_sorted: false };
+        let mut table = StoredTable::new(rows, &layout, &engine.options, memory, cancel)?;
+        table.is_needed |= joins.needs_presence(stage.table);
+
+        let reservation = memory.reserve(2 * left.rows * size_of::<u32>())?;
+        let of_left = self.finished.iter().rfind(|finished| finished.stage.table == stored && finished.is_stored).expect("it was stored before");
+        let null = of_left.order.as_ref().and_then(|order| order.null);
+        let matches = slots::matches(left, null, &table, &with_own, plan.best == Some(Best::Last));
+        let marks: Vec<u32> = matches.iter().map(|row| (*row != table.no_match()) as u32).collect();
+        let rows = if joins.links[link].kind.needs_match() { marks.iter().sum::<u32>() as usize } else { left.rows };
+        let finished = Finished { marked: rows, ..self.finished_with(stage, &plan, &table) };
+        let left = &mut self.stored.iter_mut().find(|(number, _)| *number == stored).expect("it's stored").1;
+        left.add_marks(link, StoredColumn::of_numbers(&marks, Bounds::new(0, 1)), reservation);
+        if table.is_needed {
+            // From now on, it's as if these rows had looked up their matches themselves.
+            left.matches.push((stage.table, StoredColumn::of_numbers(&matches, Bounds::new(0, table.rows as i64))));
+            self.finished.iter_mut().rfind(|finished| finished.stage.table == stored && finished.is_stored).expect("it was stored before").matches.push(stage.table);
+        }
+        self.add(finished, table);
         Ok(rows)
     }
 

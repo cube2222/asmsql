@@ -6,24 +6,27 @@
 
 use crate::{common::*, memory::table, orders::{random_rule, with_last}, subqueries::{compare_fixed, compare_rewritten}};
 use compiler::{DAY, Error};
-use runtime::{BestSearch, Engine, Filtering, GroupsFirst, JoinOptions, KeyFilters, Options, Tables, Type, Zone};
+use runtime::{BestSearch, Engine, Filtering, GroupsFirst, JoinOptions, KeyFilters, MemoryColumn, MemoryTable, Options, Tables, Type, Zone};
+use std::collections::BTreeMap;
 
 /// Engines that look for matches in different ways.
-fn engines(seed: u64) -> Vec<(String, Engine)> {
+fn engines(seed: u64, time_zone: Zone) -> Vec<(String, Engine)> {
     let default = JoinOptions::default();
     let mut options = vec![("default".to_string(), default.clone(), Filtering::Adaptive)];
     for (i, best_search) in [BestSearch::FromLast, BestSearch::AllAtOnce].into_iter().enumerate() {
         options.push((format!("{best_search:?}"), JoinOptions { best_search, rule: random_rule(seed + i as u64), enough_for_pyramid: i * 1000, most_for_thread: (1 - i) * 100, ..default.clone() }, Filtering::First));
         options.push((format!("{best_search:?} with bad hashes"), JoinOptions { best_search, enough_for_pyramid: 0, tables: Tables::Hashes, filters: KeyFilters::Always, hash_mask: 0xc000_0000_0000_001f, ..default.clone() }, Filtering::AnyOrder));
     }
-    options.extend((0..2).map(|last| (format!("table {last} comes last"), JoinOptions { rule: with_last(last), filters_early: last == 0, ..default.clone() }, Filtering::Together)));
+    options.extend((0..3).map(|last| (format!("table {last} comes last"), JoinOptions { rule: with_last(last), filters_early: last == 0, ..default.clone() }, Filtering::Together)));
+    // Any of the two sides can be stored first.
+    options.extend((3..7).map(|i| (format!("random order {i}"), JoinOptions { rule: random_rule(seed + i), ..default.clone() }, Filtering::First)));
     options.push(("bitmaps, and groups first".into(), JoinOptions { tables: Tables::Bitmaps, groups_first: GroupsFirst::Always, sample_price: 0, ..default.clone() }, Filtering::First));
     options.push(("keys, and groups first now and then".into(), JoinOptions { tables: Tables::Keys, groups_first: GroupsFirst::Random(seed), rule: random_rule(seed + 2), ..default }, Filtering::AnyOrder));
-    options.into_iter().map(|(name, joins, filtering)| (name, Engine::new(Options { threads: 3, joins, filtering, ..Default::default() }))).collect()
+    options.into_iter().map(|(name, joins, filtering)| (name, Engine::new(Options { threads: 3, joins, filtering, time_zone, record: true, ..Default::default() }))).collect()
 }
 
 /// The columns that can be compared with each other.
-const TIMES: [&[&str]; 5] = [&["t", "u", "small"], &["time", "day"], &["f", "g", "t"], &["money", "price"], &["extreme", "t"]];
+const TIMES: [&[&str]; 5] = [&["t", "u", "small"], &["time", "day", "moment"], &["f", "g", "t"], &["money", "price"], &["extreme", "t"]];
 
 /// A table with keys, and several columns that stand for a time. `id` is the number of the row.
 fn random_table(rows: usize, keys: usize, random: &mut Random) -> Vec<TestColumn> {
@@ -50,6 +53,7 @@ fn random_table(rows: usize, keys: usize, random: &mut Random) -> Vec<TestColumn
         column("u", Type::Int64, &[], &mut |_, random| random.below(spread) as i64),
         column("small", Type::Int32, &[], &mut |row, _| times[row] as i64),
         column("time", Type::Timestamp, &[], &mut |row, random| (20_000 + times[row] as i64 % 1000) * DAY + random.below(3) as i64 * (DAY / 2)),
+        column("moment", Type::TimestampTz(Zone::utc()), &[], &mut |row, _| (20_000 + times[row] as i64 % 1000) * DAY),
         column("day", Type::Date, &[], &mut |row, _| 20_000 + times[row] as i64 % 1000),
         column("f", Type::Float64, &[], &mut |_, random| float(random.below(40)).to_bits() as i64),
         column("g", Type::Float32, &[], &mut |_, random| (float(random.below(40)) as f32).to_bits() as i32 as i64),
@@ -71,9 +75,10 @@ fn random_queries(random: &mut Random) -> Queries {
     let (op, opposite, direction) = *random.pick(&[(">=", "<=", "DESC"), (">", "<", "DESC"), ("<=", ">=", ""), ("<", ">", "")]);
     let keys = random.pick(&["", "a.k = b.k", "a.k = b.k", "a.s = b.s", "a.m = b.m", "a.k = b.k AND b.s = a.s", "a.k = b.k AND a.m = b.m", "a.k IS NOT DISTINCT FROM b.k", "a.k + 1 = b.k"]);
     // The later time can also be some time after the other one.
+    let has_offset = !matches!(right, "f" | "g" | "day" | "time" | "moment" | "extreme");
     let by = match random.below(6) {
-        0 if !matches!(right, "f" | "g" | "day" | "time" | "extreme") => format!("b.{right} + 3"),
-        1 if !matches!(right, "f" | "g" | "day" | "time" | "extreme") => format!("b.{right} - 2"),
+        0 if has_offset => format!("b.{right} + 3"),
+        1 if has_offset => format!("b.{right} - 2"),
         _ => format!("b.{right}"),
     };
     let inequality = if random.below(2) == 0 { format!("a.{left} {op} {by}") } else { format!("{by} {opposite} a.{left}") };
@@ -85,17 +90,22 @@ fn random_queries(random: &mut Random) -> Queries {
     let on = conditions.join(" AND ");
     let above = random.pick(&["", "", "", " WHERE b.u > 20", " WHERE a.u > b.u", " WHERE b.id IS NULL", " WHERE a.k = 1", " WHERE b.id IS NOT NULL AND a.u < 30", " WHERE a.id < 100 AND b.k = 1"]);
     let only_left = matches!(&kind[..], "SEMI " | "ANTI ");
+    // Now and then, the rows are joined with a third table, which can have several matches for each of them.
+    let others = ["", "", "", " JOIN c ON c.k = a.k", " ASOF LEFT JOIN c ON c.k = a.k AND c.id < a.id", " LEFT JOIN c ON c.k = b.k", " LEFT JOIN c ON c.u = b.u AND c.id % 2 = 0", " ASOF LEFT JOIN c ON c.id < b.id"];
+    let other = others[random.below(if only_left { 5 } else { others.len() })];
     let above = if only_left && above.contains("b.") { "" } else { above };
     let items = match (only_left, random.below(6)) {
         (true, 0) => "count(*), sum(a.id)",
-        (true, _) => "a.id, a.s, a.time",
+        (true, _) if other.is_empty() => "a.id, a.s, a.time",
+        (true, _) => "a.id, a.s, c.id",
         (_, 0) => "count(*), sum(a.id), sum(b.id), max(b.u)",
         (_, 1) => "b.k, count(*), sum(a.id), min(b.id)",
         (_, 2) => "a.k, a.s, count(b.id), sum(b.u)",
-        _ => "a.id, a.t, a.s, b.id, b.s, b.k, b.u, b.time, b.f",
+        _ if other.is_empty() => "a.id, a.t, a.s, b.id, b.s, b.k, b.u, b.time, b.f",
+        _ => "a.id, a.t, a.s, b.id, b.s, b.k, c.id, c.s",
     };
     let group = if items.starts_with("b.k, count") { " GROUP BY b.k" } else if items.starts_with("a.k, a.s, count") { " GROUP BY a.k, a.s" } else { "" };
-    let query = |tables: &str| format!("SELECT {items} FROM {tables}{above}{group}");
+    let query = |tables: &str| format!("SELECT {items} FROM {tables}{other}{above}{group}");
     let sql = query(&format!("a ASOF {kind}JOIN b ON {on}"));
 
     // With the best of all pairs, numbered by what's best.
@@ -142,25 +152,29 @@ fn random_queries(random: &mut Random) -> Queries {
 /// All kinds of these joins, by times of all types, and with other conditions.
 #[test]
 fn random_as_of_joins() {
-    let mut compared = 0;
+    let (mut compared, mut found_for_stored) = (0, 0);
     for seed in random::seeds("AS_OF_SEED", "AS_OF_TABLES", 12) {
         let mut random = Random(seed);
         let keys = *random.pick(&[1, 3, 20, 500]);
         let [a, b] = [(); 2].map(|_| *random.pick(&[0, 1, 7, 60, 300, 2049, 5000])).map(|rows| random_table(if keys < 20 { rows.min(2049) } else { rows }, keys, &mut random));
+        let c = random_table(*random.pick(&[0, 1, 7, 40]), keys, &mut random);
         let directory = Directory::new(&format!("as-of-{seed}"));
-        let setup = create_named_table("a", &a, &directory.0) + &create_named_table("b", &b, &directory.0);
+        let tables = [("a", a), ("b", b), ("c", c)];
+        let setup: String = tables.iter().map(|(name, columns)| create_named_table(name, columns, &directory.0)).collect();
         let (ours, theirs): (Vec<String>, Vec<String>) = (0..60).flat_map(|_| random_queries(&mut random)).unzip();
         let expected = expected(&setup, &theirs);
-        for (name, mut engine) in engines(seed) {
-            engine.add("a", table(&a));
-            engine.add("b", table(&b));
+        for (name, mut engine) in engines(seed, Zone::utc()) {
+            tables.iter().for_each(|(name, columns)| engine.add(*name, table(columns)));
             for (query, expected) in ours.iter().zip(&expected) {
-                check(&format!("{name}, seed {seed}: {query}"), engine.query(query), expected);
+                let result = engine.query(query);
+                found_for_stored += result.iter().flat_map(|result| &result.record).filter(|note| note.text.contains("finds the best matches for")).count();
+                check(&format!("{name}, seed {seed}: {query}"), result, expected);
                 compared += 1;
             }
         }
     }
     println!("compared {compared} results");
+    assert!(found_for_stored > compared / 100, "the left side was only stored {found_for_stored} times");
 }
 
 /// Next to other joins, in subqueries, and with other tables on either side.
@@ -177,6 +191,7 @@ fn with_others() {
         "SELECT a.id, b.id, c.id FROM a ASOF LEFT JOIN b ON a.m = b.m AND a.id > b.id LEFT JOIN c ON b.k = c.k AND c.x > 20",
         "SELECT a.id, b.id, c.id FROM a LEFT JOIN c ON a.k = c.k ASOF LEFT JOIN b ON a.m = b.m AND c.id > b.id",
         "SELECT a.id, b.id FROM a ASOF JOIN b ON a.m = b.m AND a.id > b.id SEMI JOIN c ON b.k = c.k",
+        "SELECT a.id, b.id, c.id, d.id FROM a ASOF LEFT JOIN b ON a.k = b.k AND a.id >= b.id LEFT JOIN c ON b.m = c.m AND b.x < c.x SEMI JOIN c AS e ON a.k = e.k AND a.x < e.x LEFT JOIN b AS d ON c.id = d.id",
         "SELECT a.id, b.id FROM a ASOF JOIN b ON a.m = b.m AND a.id > b.id WHERE EXISTS (SELECT * FROM c WHERE c.k = b.k AND c.x > a.x)",
         // The right side is more than a table.
         "SELECT a.id, t.id, t.x FROM a ASOF JOIN (SELECT b.k, b.id, c.x FROM b JOIN c ON b.id = c.id WHERE c.x > 10) AS t ON a.k = t.k AND a.id >= t.id",
@@ -227,6 +242,9 @@ fn with_others() {
         "SELECT a.id, t.time, b.id FROM a LEFT JOIN (SELECT k, coalesce(x, 5) + 1 AS time FROM c) AS t ON a.k = t.k ASOF JOIN b ON a.m = b.m AND b.id < t.time",
         "SELECT a.id, t.time, b.id FROM a LEFT JOIN (SELECT id, coalesce(x, 5) + 1 AS time FROM c) AS t ON a.id = t.id ASOF LEFT JOIN b ON a.m = b.m AND b.id >= t.time",
         "SELECT a.id, t.time, (SELECT b.id FROM b WHERE a.m = b.m AND b.id < t.time ORDER BY b.id DESC LIMIT 1) FROM a LEFT JOIN (SELECT id, coalesce(x, 5) + 1 AS time FROM c) AS t ON a.id = t.id",
+        // Both constants together don't fit into 64 bits.
+        "SELECT a.id, b.id FROM a ASOF JOIN b ON a.k = b.k AND a.id + 5000000000000000000 >= b.id - 5000000000000000000",
+        "SELECT a.id, b.id FROM a ASOF JOIN b ON a.k = b.k AND a.id - 5000000000000000000 < b.id + 5000000000000000000",
     ]);
     // The best match of each row in `a`.
     let of = |on: &str| format!("(SELECT a.id AS of_a, b.id AS of_b FROM a JOIN b ON {on} QUALIFY row_number() OVER (PARTITION BY a.id ORDER BY b.id DESC) = 1) AS m");
@@ -296,4 +314,111 @@ fn unsupported_as_of_joins() {
     assert_eq!(rows(&engine.query("SELECT count(*) FROM a ASOF JOIN b ON a.n < b.time").unwrap()), [[Some(1)]]);
     // They can still be names.
     assert_eq!(rows(&engine.query("SELECT \"asof\".k FROM a AS \"asof\" JOIN b ON \"asof\".k = b.k").unwrap()), [[Some(1)]]);
+}
+
+/// If several rows are equally good, it's always the first one in the table, also if many threads read it. And if one side is much smaller, only that one takes memory.
+#[test]
+fn few_rows_and_many() {
+    // For each key, every time comes 100 times, spread over all of the table.
+    let (few, many) = (1000, 1_000_000);
+    let time = |row: i64| (row * 7919) % 1000 * 2;
+    let text = |row: i64| format!("the text of row {row}, which has to be copied");
+    let number = |rows: i64, value: &dyn Fn(i64) -> i64| MemoryColumn::int64(&(0..rows).map(value).collect::<Vec<_>>());
+    let texts: Vec<Option<String>> = (0..many).map(|row| Some(text(row))).collect();
+    let few_table = || MemoryTable::new(vec![("id".into(), number(few, &|row| row)), ("k".into(), number(few, &|row| row % 12)), ("t".into(), number(few, &|row| row * 31 % 2100 - 50))]);
+    let many_table = || MemoryTable::new(vec![("id".into(), number(many, &|row| row)), ("k".into(), number(many, &|row| row % 10)), ("t".into(), number(many, &time)), ("s".into(), MemoryColumn::text(&texts))]);
+    // The first row for each key and time, and the later one of two equal ones.
+    let mut first = BTreeMap::<(i64, i64), [i64; 2]>::new();
+    (0..many).for_each(|row| first.entry((row % 10, time(row))).or_insert([row, row])[1] = row);
+    let expected = |is_largest: bool, is_last: bool| -> Vec<Row> {
+        let best = |row: i64| {
+            let (k, t) = (row % 12, row * 31 % 2100 - 50);
+            let of_key = if is_largest { first.range((k, i64::MIN)..=(k, t)).next_back() } else { first.range((k, t)..=(k, i64::MAX)).next() };
+            of_key.map(|(_, rows)| rows[is_last as usize])
+        };
+        (0..few).map(|row| {
+            let best = best(row);
+            vec![Some(Cell::Number(row as i128)), best.map(|best| Cell::Number(best as i128)), best.map(|best| Cell::Text(text(best)))]
+        }).collect()
+    };
+    for (name, rule, megabytes) in [("the usual way", JoinOptions::default().rule, 16), ("the large table is stored", with_last(0), 1000)] {
+        let mut engine = Engine::new(Options { threads: 8, query_memory: megabytes << 20, joins: JoinOptions { rule, ..JoinOptions::default() }, ..Options::default() });
+        engine.add("few", few_table());
+        engine.add("many", many_table());
+        for (on, order, is_largest, is_last) in [
+            ("many.t <= few.t", None, true, false),
+            ("many.t >= few.t", None, false, false),
+            ("many.t <= few.t", Some("many.t DESC, many.id DESC"), true, true),
+            ("many.t >= few.t", Some("many.t, many.id DESC"), false, true),
+        ] {
+            let sql = match order {
+                None => format!("SELECT few.id, many.id, many.s FROM few ASOF LEFT JOIN many ON many.k = few.k AND {on}"),
+                Some(order) => format!("SELECT few.id, m.id, m.s FROM few LEFT JOIN LATERAL (SELECT * FROM many WHERE many.k = few.k AND {on} ORDER BY {order} LIMIT 1) AS m ON true"),
+            };
+            check(&format!("{name}: {sql}"), engine.query(&sql), &expected(is_largest, is_last));
+        }
+    }
+}
+
+/// When the clocks change, two local times can be the same moment, and two moments the same local time.
+#[test]
+fn clocks_that_change() {
+    let zone = Zone::named("America/New_York").unwrap();
+    let mut random = Random(5);
+    // Half an hour apart, around both changes in 2024: 2:00 to 3:00 on March 10 doesn't exist, and 1:00 to 2:00 on November 3 comes twice.
+    let mut table_with = |rows: usize| {
+        let mut times = |name: &str, ty: Type, offset: i64| {
+            let values = (0..rows).map(|_| Some((*random.pick(&[19_792, 20_030]) * 48 + offset + random.below(12) as i64) * (DAY / 48))).collect();
+            TestColumn::new(name, ty, values, false)
+        };
+        let columns = [times("local", Type::Timestamp, 0), times("moment", Type::TimestampTz(zone), 8)];
+        let numbers = |name: &str, value: fn(usize) -> i64| TestColumn::new(name, Type::Int64, (0..rows).map(|row| Some(value(row))).collect(), false);
+        [columns, [numbers("id", |row| row as i64), numbers("k", |row| row as i64 % 3)]].into_iter().flatten().collect::<Vec<_>>()
+    };
+    let tables = [("a", table_with(200)), ("b", table_with(60)), ("c", table_with(4))];
+    for (name, mut engine) in engines(9, zone) {
+        tables.iter().for_each(|(name, columns)| engine.add(*name, table(columns)));
+        for (a, b) in [("a", "b"), ("b", "a"), ("c", "a"), ("a", "c")] {
+            for (x, y) in [("local", "moment"), ("moment", "local"), ("local", "local"), ("moment", "moment")] {
+                for (op, direction) in [(">=", "DESC"), (">", "DESC"), ("<=", "ASC"), ("<", "ASC")] {
+                    let on = format!("a.k = b.k AND a.{x} {op} b.{y}");
+                    let joined = format!("SELECT a.id, b.id, b.{y} FROM {a} AS a ASOF JOIN {b} AS b ON {on}");
+                    let numbered = |by: &str| format!("SELECT a.id, b.id, b.{y} FROM {a} AS a JOIN {b} AS b ON {on} QUALIFY row_number() OVER (PARTITION BY a.id ORDER BY {by} {direction}, b.id) = 1");
+                    // Two local times are compared as they are, and otherwise, it's about the moments.
+                    let by = if x == y { format!("b.{y}") } else { format!("CAST(b.{y} AS TIMESTAMPTZ)") };
+                    check(&format!("{name}: {joined}"), engine.query(&joined), &cells(&engine.query(&numbered(&by)).unwrap()));
+                    let first = format!("SELECT a.id, t.id, t.{y} FROM {a} AS a, LATERAL (SELECT * FROM {b} AS b WHERE {on} ORDER BY b.{y} {direction}, b.id LIMIT 1) AS t");
+                    check(&format!("{name}: {first}"), engine.query(&first), &cells(&engine.query(&numbered(&format!("b.{y}"))).unwrap()));
+                }
+            }
+        }
+    }
+}
+
+/// Files that can't skip anything, and whose number of rows is only a guess at first.
+#[test]
+fn as_of_joins_of_csv_files() {
+    let directory = Directory::new("as-of-csv");
+    let write = |name: &str, rows: usize, spread: usize, random: &mut Random| {
+        let rows: String = (0..rows).map(|row| format!("{},{row},{},text {row}\n", random.below(5), random.below(spread))).collect();
+        std::fs::write(directory.0.join(name), format!("k,id,t,s\n{rows}")).unwrap();
+    };
+    let mut random = Random(7);
+    let sizes = [("few.csv", 50), ("more.csv", 3000), ("many.csv", 60_000)];
+    sizes.iter().for_each(|(name, rows)| write(name, *rows, 100_000, &mut random));
+    let from = |name: &str| format!("'{}'", directory.0.join(name).display());
+    let queries: Vec<String> = [("few.csv", "many.csv"), ("many.csv", "few.csv"), ("more.csv", "many.csv"), ("few.csv", "few.csv")].iter().flat_map(|(a, b)| {
+        let (a, b) = (from(a), from(b));
+        ["b.t <= a.t", "b.t > a.t"].map(|on| {
+            let direction = if on.contains("<=") { "DESC" } else { "ASC" };
+            // Only the times are certain, because several rows can have the same one.
+            [format!("SELECT a.id, b.t FROM {a} AS a ASOF LEFT JOIN {b} AS b ON a.k = b.k AND {on}"), format!("SELECT a.id, b.t, b.s FROM {a} AS a, LATERAL (SELECT * FROM {b} AS b WHERE a.k = b.k AND {on} ORDER BY b.t {direction}, b.id LIMIT 1) AS b")]
+        })
+    }).flatten().collect();
+    let expected = expected("", &queries);
+    for (name, engine) in engines(3, Zone::utc()) {
+        for (query, expected) in queries.iter().zip(&expected) {
+            check(&format!("{name}: {query}"), engine.query(query), expected);
+        }
+    }
 }

@@ -1438,6 +1438,8 @@ fn queries_without_a_table() {
         "SELECT 1 WHERE 3 IN (SELECT id FROM a)",
         "SELECT 1 WHERE -5 NOT IN (SELECT id FROM a)",
         "SELECT 1 WHERE -5 NOT IN (SELECT x FROM a)",
+        // Nothing but that row is left.
+        "SELECT 1 WHERE -5 NOT IN (SELECT x FROM a WHERE false)",
         "SELECT 3 IN (SELECT id FROM a), NULL IN (SELECT id FROM a), 3 NOT IN (SELECT id FROM a WHERE false)",
         "SELECT * FROM (SELECT 7 AS s) t WHERE s IN (SELECT x FROM b)",
         "SELECT * FROM (SELECT 3 AS s) t WHERE s IN (SELECT id FROM a) AND s NOT IN (SELECT id FROM b WHERE id > 100) AND NOT EXISTS (SELECT * FROM a WHERE a.id = -s)",

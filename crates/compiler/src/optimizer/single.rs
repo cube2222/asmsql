@@ -6,7 +6,7 @@
 //! ```
 
 use super::Planner;
-use crate::{Expr, ExprKind, JoinInput, JoinKind, JoinTree, Origin, Plan, Type, plan::{Kept, Numbering, float_order}};
+use crate::{Constants, Expr, ExprKind, JoinInput, JoinKind, JoinTree, Origin, Plan, Type, plan::{Kept, Numbering, float_order}};
 use std::collections::BTreeSet;
 
 impl Planner<'_> {
@@ -43,9 +43,13 @@ fn is_usable(value: &Expr) -> bool {
 }
 
 impl Plan {
-    /// The rows of these joins, which may only have a single table by now.
+    /// The rows of these joins, which may only have a single table by now, or none.
     pub(super) fn joined(inputs: Vec<JoinInput>, tree: JoinTree) -> Plan {
         match (&inputs[..], tree) {
+            ([], tree) => {
+                let (origin, facts) = Constants::row();
+                Plan::Scan { origin, facts }.filtered(tree.into_condition())
+            }
             ([JoinInput::Table { origin, facts, .. }], tree) => Plan::Scan { origin: origin.clone(), facts: facts.clone() }.filtered(tree.into_condition()),
             (_, tree) => Plan::Join { inputs, tree },
         }

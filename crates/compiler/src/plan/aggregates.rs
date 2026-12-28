@@ -30,6 +30,18 @@ pub enum Aggregate {
     Distinct(Box<Aggregate>),
     /// Puts the text of all rows together, see [`TextOfRows`].
     Concat(Box<TextOfRows>),
+    /// Something of the row that comes first in some order.
+    Best(Box<BestRow>),
+}
+
+/// The value of the best row, also if it's null. Null if there's none.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct BestRow {
+    pub value: Expr,
+    /// The first one is the best. The last key is the place in the table, so it's never up to chance which row that is.
+    pub order: Vec<SortKey>,
+    /// If it's set, only rows count for which this is true.
+    pub when: Option<Expr>,
 }
 
 /// The texts of all rows where it isn't null, one after the other. Null if there are none.
@@ -78,6 +90,7 @@ impl Aggregate {
         match self {
             Aggregate::Distinct(of) => of.ty(),
             Aggregate::Concat(_) => Type::Text,
+            Aggregate::Best(of) => of.value.ty,
             Aggregate::Sum(Expr { ty: Type::Decimal { scale, .. }, .. }) => Type::Decimal { digits: 38, scale: *scale },
             Aggregate::Sum(Expr { ty: Type::Float64, .. }) => Type::Float64,
             Aggregate::CountRows | Aggregate::Count(_) | Aggregate::Sum(_) => Type::Int64,
@@ -94,13 +107,18 @@ impl Aggregate {
             Aggregate::Spread { of, .. } | Aggregate::Middle { of, .. } => Some(of),
             Aggregate::Distinct(of) => of.value(),
             Aggregate::Concat(of) => Some(&of.text),
+            Aggregate::Best(of) => Some(&of.value),
         }
     }
 
     /// What it's calculated from.
     pub fn exprs(&self) -> Vec<&Expr> {
-        let order = if let Aggregate::Concat(of) = self { &of.order[..] } else { &[] };
-        self.value().into_iter().chain(order.iter().map(|key| &key.expr)).collect()
+        let (order, when) = match self {
+            Aggregate::Concat(of) => (&of.order[..], None),
+            Aggregate::Best(of) => (&of.order[..], of.when.as_ref()),
+            _ => (&[][..], None),
+        };
+        self.value().into_iter().chain(order.iter().map(|key| &key.expr)).chain(when).collect()
     }
 
     /// The same about something else.
@@ -118,6 +136,10 @@ impl Aggregate {
             Aggregate::Concat(of) => {
                 let order = of.order.iter().map(|key| key.map(change)).collect();
                 Aggregate::Concat(Box::new(TextOfRows { text: change(&of.text), order, ..(**of).clone() }))
+            }
+            Aggregate::Best(of) => {
+                let order = of.order.iter().map(|key| key.map(change)).collect();
+                Aggregate::Best(Box::new(BestRow { value: change(&of.value), order, when: of.when.as_ref().map(change) }))
             }
         }
     }
@@ -139,10 +161,10 @@ impl Aggregate {
         }
     }
 
-    /// Whether it needs all values at once: to sort them, or to find out which ones are the same. For all others, it's enough to go through the
-    /// rows in any order, and to keep a few numbers.
-    pub fn needs_all_values(&self) -> bool {
-        matches!(self, Aggregate::Middle { .. } | Aggregate::Distinct(_) | Aggregate::Concat(_))
+    /// Whether it's only possible for groups. That goes for everything that needs all values at once: to sort them, or to find out which ones are the same. And for
+    /// what keeps more of a row than a few numbers. For all others, it's enough to go through the rows in any order.
+    pub fn needs_groups(&self) -> bool {
+        matches!(self, Aggregate::Middle { .. } | Aggregate::Distinct(_) | Aggregate::Concat(_) | Aggregate::Best(_))
     }
 
     /// Whether the values have to be sorted.

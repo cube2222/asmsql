@@ -201,7 +201,7 @@ impl Planner<'_> {
             };
             let groups = keys.iter().map(values).fold(1, usize::saturating_mul).min(rows);
             work.most_filtering = groups / if groups < HARDLY_ANY_GROUPS { FAR_FEWER } else { FEW };
-            let has_texts = |aggregate: &Aggregate| aggregate.needs_all_values() || aggregate.value().is_some_and(|value| value.ty.is_text() && !aggregate.is_count());
+            let has_texts = |aggregate: &Aggregate| aggregate.needs_groups() || aggregate.value().is_some_and(|value| value.ty.is_text() && !aggregate.is_count());
             work.each = match groups {
                 _ if aggregates.iter().any(|aggregate| matches!(aggregate, Aggregate::Concat(_))) => 100,
                 1_000_000.. => 24,

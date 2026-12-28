@@ -47,7 +47,7 @@ impl Joins {
         let table = owner(*columns.first()?)?;
         let is_own = |column: &usize| owner(*column) == Some(table);
         let needs_pairs = |aggregate: &Aggregate| {
-            aggregate.needs_all_values() || aggregate.value().is_some_and(|value| value.column_numbers().iter().any(is_own))
+            aggregate.needs_groups() || aggregate.value().is_some_and(|value| value.column_numbers().iter().any(is_own))
         };
         if !columns.iter().all(is_own) || aggregates.iter().any(needs_pairs) {
             return None;

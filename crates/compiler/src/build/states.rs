@@ -1,8 +1,8 @@
 //! What is kept for each group while going through its rows.
 
-use super::Query;
+use super::{Query, best::{self, BestOf}, order::Packing};
 use crate::{Aggregate, Arithmetic, Bounds, ConstantText, Error, Exact, Expr, ExprKind, Facts, Field, FieldType, Layout, Merge, Result, Type};
-use std::{collections::BTreeSet, ops::Range};
+use std::{collections::BTreeSet, ops::Range, rc::Rc};
 
 /// Something that is kept for each group. Most of these are a single number.
 #[derive(Clone, Debug, PartialEq)]
@@ -23,6 +23,8 @@ pub enum State {
     ExtremeText { value: Expr, largest: bool },
     /// The texts of all rows, in the order of the table, with this between them. See [`Merge::Pieces`].
     Texts { value: Expr, separator: ConstantText },
+    /// The best row, with everything that aggregates need of it. See [`best`].
+    Best(BestOf),
 }
 
 /// A state, and where it is.
@@ -31,6 +33,8 @@ pub struct Kept {
     pub state: State,
     /// The fields with its numbers.
     pub fields: Range<usize>,
+    /// How that row is packed, if it's the best one.
+    pub packing: Option<Rc<Packing>>,
 }
 
 /// A key that is stored, and its field. Text also has the next one.
@@ -116,7 +120,9 @@ impl Stored {
             types.len() - 1
         });
         let hash = add(stored.iter().any(|key| key.ty.is_text()));
-        let count = states.iter().find(|state| never_zero.contains(state)).cloned();
+        // If all rows count, the first word of the best one isn't 0 either.
+        let has_row = |state: &State| !never_zero.is_empty() && matches!(state, State::Best(of) if of.when.is_none());
+        let count = states.iter().find(|state| never_zero.contains(state) || has_row(state)).cloned();
         let tag = add(nullable > 0 || count.is_none());
         let mut add = |expr: Expr| {
             let field = types.len();
@@ -149,14 +155,20 @@ impl Stored {
     pub fn fields(&self, state: &State) -> Option<Range<usize>> {
         self.states.iter().find(|kept| kept.state == *state).map(|kept| kept.fields.clone())
     }
+
+    /// The state with this row.
+    pub fn best(&self, row: &BestOf) -> Option<&Kept> {
+        self.states.iter().find(|kept| matches!(&kept.state, State::Best(of) if of.is_same_row(row)))
+    }
 }
 
 /// Adds the fields of all states after the ones that are there already.
 fn keep(states: Vec<State>, facts: &Facts, types: &mut Vec<(FieldType, Merge)>) -> Vec<Kept> {
     let add = |state: State| {
         let start = types.len();
-        types.extend(state.fields(facts));
-        Kept { state, fields: start..types.len() }
+        let packing = if let State::Best(of) = &state { Some(Rc::new(of.packing(facts))) } else { None };
+        types.extend(packing.as_ref().map_or_else(|| state.fields(facts), |packing| best::fields(packing)));
+        Kept { state, fields: start..types.len(), packing }
     };
     states.into_iter().map(add).collect()
 }
@@ -164,7 +176,11 @@ fn keep(states: Vec<State>, facts: &Facts, types: &mut Vec<(FieldType, Merge)>) 
 /// Where the first field of each text is.
 fn texts(keys: &[Key], states: &[Kept]) -> Vec<usize> {
     let keys = keys.iter().filter(|key| key.expr.ty.is_text()).map(|key| key.field);
-    let states = states.iter().filter(|kept| matches!(kept.state, State::ExtremeText { .. })).map(|kept| kept.fields.start);
+    let states = states.iter().flat_map(|kept| match (&kept.state, &kept.packing) {
+        (State::ExtremeText { .. }, _) => kept.fields.clone().step_by(3),
+        (_, Some(packing)) => (kept.fields.start + packing.numbers()..kept.fields.end).step_by(3),
+        _ => (0..0).step_by(3),
+    });
     keys.chain(states).collect()
 }
 
@@ -214,16 +230,6 @@ fn derive(keys: &[Expr]) -> (Vec<Expr>, Vec<Expr>) {
 }
 
 impl State {
-    /// What it's calculated from.
-    pub fn exprs(&self) -> &[Expr] {
-        match self {
-            State::Rows => &[],
-            State::Values(values) => values,
-            State::Sum(value) | State::FloatSum(value) | State::Spread(value) | State::Halves(value) => std::slice::from_ref(value),
-            State::Extreme { value, .. } | State::ExtremeText { value, .. } | State::Texts { value, .. } => std::slice::from_ref(value),
-        }
-    }
-
     /// How its numbers are stored, and what happens to them when two parts of a group are merged.
     pub fn fields(&self, facts: &Facts) -> Vec<(FieldType, Merge)> {
         let unsigned = |is_small| if is_small { FieldType::Unsigned32 } else { FieldType::Int64 };
@@ -239,16 +245,18 @@ impl State {
             }
             State::ExtremeText { largest, .. } => [Merge::Text { largest: *largest }, Merge::Rest, Merge::Rest].map(|merge| (FieldType::Int64, merge)).to_vec(),
             State::Texts { .. } => [Merge::Pieces, Merge::Rest, Merge::Rest].map(|merge| (FieldType::Int64, merge)).to_vec(),
+            State::Best(of) => best::fields(&of.packing(facts)),
         }
     }
 
     /// What it's calculated from.
-    pub fn values(&self) -> Vec<&Expr> {
+    pub fn exprs(&self) -> Vec<&Expr> {
         match self {
             State::Rows => vec![],
             State::Values(exprs) => exprs.iter().collect(),
             State::Sum(value) | State::FloatSum(value) | State::Halves(value) | State::Spread(value) => vec![value],
             State::Extreme { value, .. } | State::ExtremeText { value, .. } | State::Texts { value, .. } => vec![value],
+            State::Best(of) => of.exprs(),
         }
     }
 
@@ -264,12 +272,13 @@ impl State {
             State::Extreme { value, largest } => State::Extreme { value: change(value), largest: *largest },
             State::ExtremeText { value, largest } => State::ExtremeText { value: change(value), largest: *largest },
             State::Texts { value, separator } => State::Texts { value: change(value), separator: separator.clone() },
+            State::Best(of) => State::Best(of.map(change)),
         }
     }
 
     /// The columns that it's about.
     pub fn columns(&self) -> BTreeSet<usize> {
-        self.values().into_iter().flat_map(Expr::column_numbers).collect()
+        self.exprs().into_iter().flat_map(Expr::column_numbers).collect()
     }
 
     /// The number of rows where the expression isn't null.
@@ -289,10 +298,14 @@ impl State {
 
 /// The numbers that a query needs for its aggregates.
 pub fn states(query: &Query, facts: &Facts) -> Vec<State> {
-    let mut states = vec![];
+    let mut states: Vec<State> = vec![];
     for aggregate in &query.aggregates {
         for state in aggregate_states(query, facts, aggregate) {
-            if !states.contains(&state) {
+            let is_same_row = |other: &State| matches!((other, &state), (State::Best(other), State::Best(of)) if other.is_same_row(of));
+            if let Some(position) = states.iter().position(is_same_row) {
+                let (State::Best(other), State::Best(of)) = (&mut states[position], state) else { unreachable!("both are about the same row") };
+                other.add(of);
+            } else if !states.contains(&state) {
                 states.push(state);
             }
         }
@@ -337,6 +350,7 @@ fn aggregate_states(query: &Query, facts: &Facts, aggregate: &Aggregate) -> Vec<
             None => vec![State::Spread(as_float(of))],
         },
         Aggregate::Concat(of) => vec![State::Texts { value: of.text.clone(), separator: of.separator.clone() }],
+        Aggregate::Best(best) => vec![State::Best(BestOf::new(best, facts))],
         Aggregate::Middle { .. } | Aggregate::Distinct(_) => unreachable!("these have become aggregates of values that are different already"),
     }
 }

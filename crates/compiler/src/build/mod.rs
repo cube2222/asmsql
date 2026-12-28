@@ -1,6 +1,7 @@
 //! Makes pipelines from a plan.
 
 mod across;
+mod best;
 mod early;
 pub(crate) mod filter;
 mod groups;
@@ -20,7 +21,7 @@ mod totals;
 mod unnest;
 mod windows;
 
-use crate::{Aggregate, Bounds, Column, ColumnType, Comparison, Condition, Error, Expr, ExprKind, Facts, FirstOfKeys, Input, JoinedColumn, JsonFunction, JsonRecord, KeyCondition, KeySet, Kind, Layout, Lookup, Loop, OverTable, Pipeline, PipelineColumn, Pipelines, Plan, Result, Scan, SortKey, Step, TextCondition, TextFunction, Value, json_values::MOST_TOGETHER};
+use crate::{Aggregate, BestRow, Bounds, Column, ColumnType, Comparison, Condition, Error, Expr, ExprKind, Facts, FirstOfKeys, Input, JoinedColumn, JsonFunction, JsonRecord, KeyCondition, KeySet, Kind, Layout, Lookup, Loop, OverTable, Pipeline, PipelineColumn, Pipelines, Plan, Result, Scan, SortKey, Step, TextCondition, TextFunction, Value, json_values::MOST_TOGETHER};
 pub use early::EarlyStage;
 pub use joins::{Fetching, LastStage, MarkingStage, RunningStage, SampledTable, StoredStage};
 pub use links::{CopiedLink, StoredOrder};
@@ -28,6 +29,7 @@ pub use one_side::{SideColumn, SideScan};
 pub use output::MOST_WORDS_TO_MOVE;
 pub use series::Series;
 pub use unnest::{UnnestColumn, UnnestScan};
+use best::BestOf;
 use groups::EarlyStates;
 use sides::OfQuery;
 use std::collections::{BTreeMap, BTreeSet};
@@ -200,9 +202,14 @@ impl Query {
         self.keys.is_empty() || facts.bounds(expr).nullable
     }
 
-    /// Whether some values have to be sorted or grouped before.
+    /// Whether a group can have no row that counts.
+    fn can_have_no_best(&self, best: &BestRow, facts: &Facts) -> bool {
+        self.keys.is_empty() || BestOf::new(best, facts).when.is_some()
+    }
+
+    /// Whether some values have to be sorted or grouped before, or if it needs groups for another reason.
     fn has_values_of_its_own(&self) -> bool {
-        self.aggregates.iter().any(Aggregate::needs_all_values)
+        self.aggregates.iter().any(Aggregate::needs_groups)
     }
 
     /// The value that all aggregates are about, if it only counts once for each of them, and if there are no keys. Lists also have a null, so they need more than that.

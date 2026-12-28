@@ -16,6 +16,7 @@ pub struct Steps {
     checks: usize,
 }
 
+#[derive(Clone)]
 struct Known {
     value: Value,
     /// If it could fail, where it was checked.
@@ -126,6 +127,13 @@ impl Steps {
     /// Forgets what was calculated, because columns have other numbers from here on.
     pub fn change_input(&mut self) {
         self.known.clear();
+    }
+
+    /// What's in there only happens in some rows, so nothing that's calculated for it can be used after that.
+    pub fn only_sometimes(&mut self, add: impl FnOnce(&mut Steps)) {
+        let known = self.known.clone();
+        add(self);
+        self.known = known;
     }
 
     /// Everything in there is about the input of window functions, for the row with this number, or for the current one.

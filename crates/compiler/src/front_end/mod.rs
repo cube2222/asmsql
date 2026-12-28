@@ -1,6 +1,7 @@
 //! Parses SQL and resolves names and types.
 
 pub(crate) mod dates;
+mod best_rows;
 mod depth;
 mod expression;
 mod grouping;

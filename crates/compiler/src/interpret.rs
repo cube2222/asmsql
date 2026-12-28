@@ -128,7 +128,13 @@ impl Row<'_> {
 
     fn run(&mut self, l: &Loop, results: &mut Results) -> Result<()> {
         let mut values = HashMap::new();
+        // Up to the end of an `IfBetter`.
+        let mut skips = false;
         for step in &l.steps {
+            if skips {
+                skips = !matches!(step, Step::EndIf);
+                continue;
+            }
             let get = |value| -> Option<i64> { values[value] };
             let number = |value| get(value).expect("fields are never null");
             let (out, value) = match step {
@@ -369,6 +375,33 @@ impl Row<'_> {
                     }
                     continue;
                 }
+                Step::IfBetter { field, words, texts, when } => {
+                    let group = &results.table[self.group.as_ref().unwrap()];
+                    let start = |field: usize| group.len() + field - self.layout.fields.len();
+                    let words: Vec<u64> = words.iter().map(|word| number(word) as u64).collect();
+                    let strings = texts.iter().flat_map(|(_, best)| &best.text).map(|part| number(part) as u64);
+                    let row: Vec<u64> = words.iter().copied().chain(strings).collect();
+                    let before: Vec<u64> = group[start(*field)..][..words.len()].iter().map(|word| *word as u64).collect();
+                    let texts: Vec<_> = texts.iter().map(|(field, best)| {
+                        let numbers = &group[start(*field)..];
+                        (best.after, Text { first: numbers[0] as u64, rest: numbers[1] as u64 }, best.descending)
+                    }).collect();
+                    skips = when.as_ref().is_some_and(|when| number(when) == 0) || !is_good_enough(&before, &texts, &row);
+                    continue;
+                }
+                Step::Set { field, value } => {
+                    let group = results.table.get_mut(self.group.as_ref().unwrap()).unwrap();
+                    let start = group.len() + field - self.layout.fields.len();
+                    group[start] = number(value);
+                    continue;
+                }
+                Step::SetText { field, value } => {
+                    let group = results.table.get_mut(self.group.as_ref().unwrap()).unwrap();
+                    let start = group.len() + field - self.layout.fields.len();
+                    group[start..start + 3].copy_from_slice(&value.each_ref().map(number));
+                    continue;
+                }
+                Step::EndIf => continue,
                 Step::AppendText { field, text, separator, is_item } => {
                     if let Some(bytes) = added_text(text_of(text.map(|part| values[&part])), *is_item) {
                         let group = results.table.get_mut(self.group.as_ref().unwrap()).unwrap();

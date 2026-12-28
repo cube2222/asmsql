@@ -52,7 +52,7 @@ pub use pipeline::{
     Pipelines, RangeEnd, RangeFilter, RowFilter, RowsToSort, RunningGroups, Scan, Select, SortedGroups, Step, TextPart, Totals, Value, Ways, Searched, Slid, Windows, merged_spread,
 };
 pub use plan::{
-    Aggregate, Arithmetic, Bounds, Column, ColumnType, Comparison, Condition, Estimate, Exact, Excluded, Expr, ExprKind, Facts, FirstOfKeys, Frame, FrameEnd, FrameLimit, FrameUnits, JoinInput, JoinKind, JoinTree, KeyCondition, KeySet, Plan, PLACES_IN_MORSEL, Schema, SortKey, Spread, TextCondition, TextOfRows, Type, UnsupportedColumn, WindowFunction, WindowPlace, WindowValue,
+    Aggregate, Arithmetic, BestRow, Bounds, Column, ColumnType, Comparison, Condition, Estimate, Exact, Excluded, Expr, ExprKind, Facts, FirstOfKeys, Frame, FrameEnd, FrameLimit, FrameUnits, JoinInput, JoinKind, JoinTree, KeyCondition, KeySet, Plan, PLACES_IN_MORSEL, Schema, SortKey, Spread, TextCondition, TextOfRows, Type, UnsupportedColumn, WindowFunction, WindowPlace, WindowValue,
     conversion_can_fail, converted, float_order, from_float_order,
 };
 pub use print::{printed, write_value};

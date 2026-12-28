@@ -3,7 +3,7 @@
 
 use super::{Ending, Query, Table, columns, numbers, filter::conjuncts, order::Packing, sets::View, states::{self, Centered, Extreme, State, Stored, Sum}, steps::{ColumnStep, Steps}, windows::NumberedRows};
 use crate::{
-    Aggregate, Arithmetic, Bounds, Column, Comparison, ConstantText, Exact, Expr, ExprKind, Facts, FirstOfGroups, FirstOfKeys, FloatFunction, GroupTable, Input, KeyEnd, Layout, LeftOfGroup, Order, Output, OutputColumn, OverTable,
+    Aggregate, Arithmetic, BestRow, Bounds, Column, Comparison, ConstantText, Exact, Expr, ExprKind, Facts, FirstOfGroups, FirstOfKeys, FloatFunction, GroupTable, Input, KeyEnd, Layout, LeftOfGroup, Order, Output, OutputColumn, OverTable,
     Pipeline, RowsToSort, Select, SortKey, SortedGroups, Spread, Step, TextOfRows, Type, Value, Ways,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -343,6 +343,10 @@ pub fn bounds(query: &Query, facts: &Facts, number: usize) -> Bounds {
         Aggregate::Spread { of: expr, kind } => Bounds { nullable: kind.of_sample || query.can_be_empty(expr, facts), ..Bounds::ANY },
         Aggregate::Min(expr) | Aggregate::Max(expr) => of(expr, facts.bounds(&expr.clone().ordered())),
         Aggregate::Concat(texts) => of(&texts.text, Bounds::ANY),
+        Aggregate::Best(best) => {
+            let bounds = facts.bounds(&best.value.clone().ordered());
+            Bounds { nullable: bounds.nullable || query.can_have_no_best(best, facts), ..bounds }
+        }
         Aggregate::Middle { .. } | Aggregate::Distinct(_) => unreachable!("only the first stages have them"),
     }
 }
@@ -482,10 +486,18 @@ pub trait Kept {
         assert_eq!(numbers.len(), 1, "{state:?}");
         numbers[0]
     }
+
+    /// Something of the best row, see [`Stored::best_value`].
+    fn best_value(&self, _: &mut Steps, _: &BestRow, _: &Facts, _can_be_empty: bool) -> [Value; 2] {
+        unreachable!("only groups keep these")
+    }
 }
 
 /// The value of an aggregate, or both of its numbers if it's text.
 pub fn aggregated(steps: &mut Steps, query: &Query, facts: &Facts, stored: &dyn Kept, aggregate: &Aggregate) -> [Value; 2] {
+    if let Aggregate::Best(best) = aggregate {
+        return stored.best_value(steps, best, facts, query.can_have_no_best(best, facts));
+    }
     let text = match aggregate {
         Aggregate::Min(value) | Aggregate::Max(value) if value.ty.is_text() => Some((value, State::ExtremeText { value: value.clone(), largest: matches!(aggregate, Aggregate::Max(_)) })),
         Aggregate::Concat(of) => Some((&of.text, State::Texts { value: of.text.clone(), separator: of.separator.clone() })),
@@ -560,7 +572,8 @@ fn aggregated_number(steps: &mut Steps, query: &Query, facts: &Facts, stored: &d
             let result = steps.add_bounded(Bounds { nullable: true, ..bounds }, |out| Step::NullIfNone { out, value: result, count });
             from_order(steps, result)
         }
-        Aggregate::Middle { .. } | Aggregate::Distinct(_) | Aggregate::Concat(_) => unreachable!("only the first stages have them"),
+        Aggregate::Middle { .. } | Aggregate::Distinct(_) => unreachable!("only the first stages have them"),
+        Aggregate::Concat(_) | Aggregate::Best(_) => unreachable!("they can be text"),
     }
 }
 
@@ -656,5 +669,9 @@ impl Kept for Stored {
     fn read_all(&self, steps: &mut Steps, state: &State, bounds: Bounds) -> Vec<Value> {
         let fields = self.fields(state).unwrap_or_else(|| unreachable!("{state:?} is kept"));
         fields.map(|field| steps.add_bounded(bounds, |out| Step::Field { out, field })).collect()
+    }
+
+    fn best_value(&self, steps: &mut Steps, best: &BestRow, facts: &Facts, can_be_empty: bool) -> [Value; 2] {
+        Stored::best_value(self, steps, best, facts, can_be_empty)
     }
 }

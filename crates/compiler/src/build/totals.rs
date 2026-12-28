@@ -65,7 +65,7 @@ fn extreme_texts(table: &mut Table, layout: &Layout, states: &[&Kept]) -> OverTa
         }
         let mut steps = Steps::default();
         steps.push(Step::OnlyGroup);
-        for Kept { state, fields } in states {
+        for Kept { state, fields, .. } in states {
             let State::ExtremeText { value, largest } = state else { unreachable!("the others are numbers") };
             let text = [value.clone(), value.clone().rest()].map(|number| table.expression(&mut steps, &number));
             let value = text_and_present(&mut steps, text, table.bounds(value).nullable);
@@ -80,7 +80,7 @@ fn extreme_texts(table: &mut Table, layout: &Layout, states: &[&Kept]) -> OverTa
 fn aggregate(table: &mut Table, states: &[&Kept]) -> crate::Loop {
     let mut steps = Steps::default();
     table.filter(&mut steps);
-    for Kept { state, fields } in states {
+    for Kept { state, fields, .. } in states {
         let slot = fields.start;
         match state {
             State::Rows => steps.push(Step::CountRows { slot }),
@@ -121,7 +121,7 @@ fn aggregate(table: &mut Table, states: &[&Kept]) -> crate::Loop {
                 steps.push(Step::Extreme { value, slot, start, largest: *largest });
             }
             State::ExtremeText { .. } => unreachable!("text has a loop of its own"),
-            State::Texts { .. } => unreachable!("queries with these have groups"),
+            State::Texts { .. } | State::Best(_) => unreachable!("queries with these have groups"),
         }
     }
     steps.build(Input::Batch)

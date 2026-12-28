@@ -15,6 +15,7 @@
 
 use super::{
     Clauses,
+    best_rows::Which,
     expression::{self, Aggregates, Scope, aggregates, alternatives, expression, is_aggregate, unnamed_arguments},
     level::Level,
     sort_key,
@@ -481,13 +482,13 @@ impl Call {
         // The same without a window, and without what says whether nulls count.
         let mut plain = ast::Function { over: None, ..function.clone() };
         let nulls = take_null_treatment(&mut plain);
-        let of = if is_aggregate(&plain) {
+        let of = if is_aggregate(&plain) && !goes_by_window(&plain, window, &frame) {
             if nulls.is_some() {
                 return unsupported(&expr);
             }
             let aggregates = aggregates(&ast::Expr::Function(plain.clone()), &plain, scope)?;
-            if frame != Frame::WHOLE && aggregates.parts[0].needs_all_values() {
-                return unsupported(format!("`{expr}`, because medians, `string_agg` and different values are only possible for whole partitions"));
+            if frame != Frame::WHOLE && aggregates.parts[0].needs_groups() {
+                return unsupported(format!("`{expr}`, because that's only possible for whole partitions"));
             }
             Of::Aggregates(aggregates, frame)
         } else {
@@ -515,7 +516,7 @@ impl Call {
 
     /// Whether it's not enough to go through the rows once.
     fn needs_groups(&self) -> bool {
-        self.aggregates().iter().any(Aggregate::needs_all_values)
+        self.aggregates().iter().any(Aggregate::needs_groups)
     }
 
     /// Whether it makes a difference in which order rows are that have the same place.
@@ -524,6 +525,17 @@ impl Call {
             Of::Aggregates(_, frame) => frame.units == FrameUnits::Rows || frame.excluded == Excluded::CurrentRow,
             Of::Function(value) => !matches!(value, WindowValue::Rank | WindowValue::DenseRank | WindowValue::PercentRank | WindowValue::CumeDist),
         }
+    }
+}
+
+/// Whether it's about a row that depends on the order of the window, so that `first` is the same as `first_value`. Otherwise, it's an aggregate.
+fn goes_by_window(plain: &ast::Function, window: &WindowSpec, frame: &Frame) -> bool {
+    let name = plain.name.to_string().to_lowercase();
+    let has_own_order = matches!(&plain.args, FunctionArguments::List(list) if !list.clauses.is_empty());
+    match Which::of(&name) {
+        None | Some(Which::Extreme { .. }) => false,
+        Some(_) if ["first_value", "last_value"].contains(&&name[..]) => true,
+        Some(_) => !has_own_order && (!window.order_by.is_empty() || *frame != Frame::WHOLE),
     }
 }
 
@@ -564,14 +576,15 @@ fn value_of(expr: &ast::Expr, plain: ast::Function, nulls: Option<NullTreatment>
     if let Some(simple) = simple {
         return if nulls.is_some() { unsupported(expr) } else { Ok(simple) };
     }
-    let of = |place: WindowPlace, value: &ast::Expr, scope: &mut dyn Scope| Ok(WindowValue::Of { place, value: expression(value, scope)?, frame, ignores_nulls });
+    let of = |place: WindowPlace, value: &ast::Expr, scope: &mut dyn Scope| Ok(WindowValue::Of { place, value: expression(value, scope)?, frame: frame.clone(), ignores_nulls });
     let whole = |number: &ast::Expr, scope: &mut dyn Scope| {
         let number = expression(number, scope)?;
         if types::is_null(&number) || matches!(number.ty, Type::Int32 | Type::Int64) { Ok(number) } else { unsupported(format!("`{expr}`, because it needs a whole number")) }
     };
     match (&name[..], &arguments[..]) {
-        ("first_value", [value]) => of(WindowPlace::First, value, scope),
-        ("last_value", [value]) => of(WindowPlace::Last, value, scope),
+        ("first_value" | "first" | "arbitrary", [value]) => of(WindowPlace::First, value, scope),
+        ("last_value" | "last", [value]) => of(WindowPlace::Last, value, scope),
+        ("any_value", [value]) => Ok(WindowValue::Of { place: WindowPlace::First, value: expression(value, scope)?, frame, ignores_nulls: true }),
         ("nth_value", [value, number]) => {
             let number = whole(number, scope)?;
             if types::constant(&number).is_some_and(|number| number < 1) {

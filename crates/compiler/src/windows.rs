@@ -116,7 +116,7 @@ pub fn add_records(fields: &[AddedUp], starts_again: impl Fn(usize) -> bool, bef
                 before[field..field + 4].copy_from_slice(&merged);
                 field += 3;
             }
-            Merge::Same | Merge::Pieces | Merge::Rest | Merge::OfSpread => unreachable!("keys and pieces aren't kept, and the others belong to the first one"),
+            Merge::Same | Merge::Pieces | Merge::Rest | Merge::OfSpread | Merge::Best | Merge::BestText | Merge::OfBest => unreachable!("keys and pieces aren't kept, and the others belong to the first one"),
         }
         field += 1;
     }
@@ -279,7 +279,7 @@ impl Sum {
             Merge::Text { largest } => Sum::Text { numbers: [0, 1, 2].map(|i| number(field + i)), largest },
             Merge::AddFloats => Sum::Float(float(f, from, field)),
             Merge::Spread => Sum::Spread(number(field), [1, 2, 3].map(|i| float(f, from, field + i))),
-            Merge::Same | Merge::Pieces | Merge::Rest | Merge::OfSpread => unreachable!("keys and pieces aren't kept, and the others belong to the first one"),
+            Merge::Same | Merge::Pieces | Merge::Rest | Merge::OfSpread | Merge::Best | Merge::BestText | Merge::OfBest => unreachable!("keys and pieces aren't kept, and the others belong to the first one"),
         }
     }
 
@@ -291,7 +291,7 @@ impl Sum {
             Merge::Text { largest } => Sum::Text { numbers: [(); 3].map(|()| f.uninitialized()), largest },
             Merge::AddFloats => Sum::Float(f.uninitialized()),
             Merge::Spread => Sum::Spread(f.uninitialized(), [(); 3].map(|()| f.uninitialized())),
-            Merge::Same | Merge::Pieces | Merge::Rest | Merge::OfSpread => unreachable!("keys and pieces aren't kept, and the others belong to the first one"),
+            Merge::Same | Merge::Pieces | Merge::Rest | Merge::OfSpread | Merge::Best | Merge::BestText | Merge::OfBest => unreachable!("keys and pieces aren't kept, and the others belong to the first one"),
         };
         sum.clear(f);
         sum

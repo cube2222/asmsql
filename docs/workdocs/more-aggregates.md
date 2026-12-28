@@ -20,7 +20,33 @@ Tried on 2026-12-28 with PostgreSQL 18, DuckDB 2.0.1 and DataFusion 56:
 | `corr` where one side is always the same, or of a single row | Null | `NaN` | Null | Null |
 | `approx_count_distinct`, `approx_quantile` | - | Yes | As `approx_distinct` | All of these names |
 
-**`row_number() = 1`:** DuckDB 2.0.1 already turns it into a grouping. Its `EXPLAIN` has no window for `SELECT * FROM t QUALIFY row_number() OVER (PARTITION BY k ORDER BY t DESC) = 1`, but the aggregate `arg_max_nulls_last`. We sort, so that's where we have to catch up.
+**`row_number() = 1` in DuckDB 2.0.1** never sorts if there's one key in `ORDER BY`, with nulls last, and if the partition only has columns (`topn_window_elimination.cpp`):
+
+- **Up to two columns** besides the partition: a grouping with `max`, or with `arg_max`.
+- **More of them:** the grouping only finds the number of the best row, and then the table is read again, with a semi join on these numbers. That's also possible over a filter, and over a join if all columns are from one table. Its hash table has a file and a row number for each group.
+- **Something that's calculated,** or a table that can't be read again: all columns go into a single value (`struct_pack`), and are taken out after that.
+- **Two keys, or `NULLS FIRST`:** the whole window, with sorting.
+- **`DISTINCT ON`** has an `arg_min` for each column, and each of them makes its own copy of a sort key as text. That works with any order.
+- **Equal keys:** any row wins, and it changes between runs.
+
+**Our window is already good.** With few groups, threads [only keep the best rows](../architecture/grouping-and-sorting.md) before anything is sorted. So the guess that we have to catch up was mostly wrong. With 10M rows and 8 cores, in ms:
+
+| Groups | Order in the file | Columns | DuckDB | Our window |
+|---|---|---|---|---|
+| 100 | Random | 2 | 18 | 7.3 |
+| | | 10 | 84 | 36 |
+| | | 50 | 516 | 269 |
+| 100,000 | Random | 2 | 41 | 25 |
+| | | 10 | 156 | 114 |
+| | | 50 | **645** | 803 |
+| 4.3M | Random | 2 | 86 | 43 |
+| | | 10 | 351 | 112 |
+| | | 50 | 1133 | 761 |
+| 100 | By time | 10 | **57** | 123 |
+| 100,000 | By time | 10 | 130 | 131 |
+| 4.3M | By time | 10 | 371 | 122 |
+
+We're behind if the rows are in the order of time, which is common for events: then every row is better than all before. And with many columns, because we carry all of them.
 
 ## Design
 
@@ -38,8 +64,9 @@ Tried on 2026-12-28 with PostgreSQL 18, DuckDB 2.0.1 and DataFusion 56:
 
 **Where we go further:**
 
-- **The values stay in the row of the group,** with a layout that's made for the query. DuckDB packs all columns into a single value for this aggregate, and unpacks it after that. (That's a guess from its plan, and should be checked)
-- **Large rows are only read once it's known which ones win,** see above. With 50 columns, that should save most of the work.
+- **The values stay in the row of the group,** packed into as few bits as the statistics allow, like rows that we sort. The key comes first, then the place, and then the values. So a row is better if its numbers are larger, and that's a single comparison for any number of keys. DuckDB has a state for each column, with the key in all of them.
+- **Values are only calculated for rows that are better,** and expressions over them only once a group is complete.
+- **Large rows are only read once it's known which ones win.** DuckDB does that as well, but looks up each row of the table in a hash table. We have a bit for each row, so row groups, pages and batches without any winner are never touched. And it also works with several keys and with `DISTINCT ON`.
 - **Skipping rows early:** if a table is sorted by time, row groups with the newest rows come first, and later ones often can't have a better row for any group. That only works if all groups are known, such as from a join with the customers. It's an idea for later.
 
 **Left out:** `skewness` and `kurtosis` are rare. `histogram` needs `MAP`, which is step 11. `arg_max(a, b, n)` and `max(a, n)` return lists of the best values, and can come after the best row works.
@@ -54,4 +81,11 @@ Tried on 2026-12-28 with PostgreSQL 18, DuckDB 2.0.1 and DataFusion 56:
 
 **Tests:** all of them as groups, without groups, with `FILTER` and `DISTINCT`, as window functions where that makes sense, over joins, with only nulls, and with no rows. `row_number() = 1` gets compared with the window that it replaces, in the random tests for windows.
 
-**State:** designed, not started. (2026-12-28)
+## Choices
+
+- **`any_value`, `first` and `last` take an `ORDER BY`,** as in DuckDB: `first(a ORDER BY b)`. `last` is `first` in the opposite order, so if rows have the same key, it's the last one in the table.
+- **In a window with an order or a frame,** `first(a)` is the same as `first_value(a)`.
+- **Without groups,** these aggregates still go through the code for groups, with a single one.
+- **No grouping before joins** for now, because the texts and places of rows would have to survive that.
+
+**State:** the names and `arg_max`, `first` and so on work. (2026-12-28)

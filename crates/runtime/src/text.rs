@@ -7,7 +7,7 @@ use crate::{
     sink::BATCH,
     sort::NO_SORT_STATE,
 };
-use compiler::{GroupState, Layout, Merge, NewText, SortState, Sorter, TEXT_SLACK, Text, TextRoom, json_values::MISSING};
+use compiler::{GroupState, Layout, NewText, SortState, Sorter, TEXT_SLACK, Text, TextRoom, json_values::MISSING};
 use std::{cmp::Ordering, ptr::null_mut};
 
 /// Copies of strings. They never move.
@@ -214,7 +214,7 @@ impl<'a> GroupTexts<'a> {
         Ok(())
     }
 
-    /// Copies the largest or smallest text of a group to the group's own room, see [`Merge::Text`](compiler::Merge::Text).
+    /// Copies a text of a group that a better one can replace to the group's own room, see [`Merge::Text`](compiler::Merge::Text).
     /// If the values are sorted, every row can have a better one, and copies of all of them would take far too much
     /// memory.
     unsafe fn keep_better(&mut self, fields: *mut [u64; 3]) -> Result<()> {
@@ -269,7 +269,7 @@ impl<'a> GroupTexts<'a> {
         }
         for &field in &layout.texts {
             let text = unsafe { group.add(layout.fields[field].offset).cast::<Text>() };
-            if let Merge::Text { .. } = layout.fields[field].merge {
+            if layout.fields[field].merge.has_room() {
                 let fields = text.cast::<[u64; 3]>();
                 unsafe {
                     // As if it was just found in a batch. Without any text, or if it's a short one, nothing happens.

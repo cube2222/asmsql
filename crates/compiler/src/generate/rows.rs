@@ -9,7 +9,7 @@ use super::{
     texts::{self, NewTexts},
 };
 use crate::{
-    Arithmetic, Bounds, Check, ColumnType, ConstantText, Exact, Field, FieldType, Input, Layout, Loop, Pipeline, Step, Text, TextPart, TextVars, Type, Value, compare_texts,
+    Arithmetic, BestText, Bounds, Check, ColumnType, ConstantText, Exact, Field, FieldType, Input, Layout, Loop, Pipeline, Step, Text, TextPart, TextVars, Type, Value, compare_texts,
     WindowState, compare_with, conversion_can_fail, hash, pieces::{Content, Pieces},
 };
 use backend::{BitRange, Builder, Cond, D, D2, Label, Mask, P, S4, Val, Var, X};
@@ -193,6 +193,8 @@ struct Generator<'a> {
     vectors: HashMap<Value, Val<D2>>,
     /// Continues with the next row.
     next: Label,
+    /// Continues after [`Step::EndIf`].
+    after_if: Option<Label>,
     failures: Failures,
 }
 
@@ -242,7 +244,7 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
         rooms: pointer(f, offset_of!(GroupState, text_rooms)),
         shift: number(f, offset_of!(GroupState, text_shift)),
     });
-    let better_texts = (is_batch && uses(|s| matches!(s, Step::RaiseText { .. }))).then(|| pointer(f, offset_of!(GroupState, better_texts)));
+    let better_texts = (is_batch && uses(|s| matches!(s, Step::RaiseText { .. } | Step::SetText { .. }))).then(|| pointer(f, offset_of!(GroupState, better_texts)));
 
     let buffer = uses(|s| matches!(s, Step::Buffer { .. })).then(|| {
         let none = f.mov_x_imm(0);
@@ -344,7 +346,7 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
     }
     let mut g = Generator {
         f, steps, bounds, layout, made, state, columns, position, numbered, table, search, partitions, partition, new_texts, better_texts, output, buffer, place, pieces, strings, valid, bound, cells, values,
-        vectors: HashMap::new(), next, failures,
+        vectors: HashMap::new(), next, after_if: None, failures,
     };
     let last_filter = steps.iter().rposition(|s| matches!(s, Step::Keep(_) | Step::KeepBest { .. } | Step::KeepPartition { .. }));
     for (i, step) in steps.iter().enumerate() {
@@ -563,8 +565,8 @@ impl Generator<'_> {
                 (out, some(f.ldr_w_at(hashes, index)))
             }
             Step::Place(out) => {
-                let Position::Batch { row, .. } = self.position else { unreachable!("only rows of a table have a place") };
-                (out, some(f.add_x(self.place.unwrap(), row)))
+                let place = self.place_of_row();
+                (out, some(place.fixed()))
             }
             Step::Field { out, field } => {
                 let (Position::Group(group) | Position::Pointer { row: group, .. } | Position::Slot { row: group, .. } | Position::Numbered { row: group, .. }) = self.position else { unreachable!("rows of a batch have no fields") };
@@ -643,8 +645,9 @@ impl Generator<'_> {
             }
             Step::NullIfNone { out, value, count } => {
                 let zero = f.constant::<X>(0);
-                let present = f.compare_x(get(count).number, Cond::Ne, zero);
-                (out, Scalar { present: Some(present), ..get(value) })
+                let any = f.compare_x(get(count).number, Cond::Ne, zero);
+                let Scalar { number, present } = get(value);
+                (out, Scalar { number, present: both(f, present, Some(any)) })
             }
             Step::Whole { out, low, high } => {
                 let (low, high) = (get(low).number, get(high).number);
@@ -796,6 +799,16 @@ impl Generator<'_> {
             Step::RaiseText { field, value, largest } => {
                 let value = value.each_ref().map(|value| get(value).number);
                 return self.raise_text(*field, value, *largest, &self.steps[number + 1..]);
+            }
+            Step::IfBetter { field, words, texts, when } => return self.if_better(*field, words, texts, *when, &self.steps[number + 1..]),
+            Step::Set { field, value } => return store(f, self.table.as_ref().unwrap().group, self.made.fields[*field], get(value).number),
+            Step::SetText { field, value } => {
+                let value = value.each_ref().map(|value| get(value).number);
+                return self.set_text(*field, value);
+            }
+            Step::EndIf => {
+                self.vectors.clear();
+                return self.f.place(self.after_if.take().expect("it has started"));
             }
             Step::AppendText { field, text, separator, is_item } => return self.append_text(*field, *text, separator, *is_item, &self.steps[number + 1..]),
             Step::OnlyPiece { out, text, separator, is_item } => {
@@ -1280,23 +1293,53 @@ impl Generator<'_> {
         let expected = f.constant::<X>(if largest { 1 } else { -1i64 as u64 });
         f.branch_x(order, Cond::Ne, expected, done);
         f.place(better);
+        self.set_text(field, [first.fixed(), rest.fixed(), room.fixed()]);
+        self.f.place(done);
+    }
+
+    /// Sets the three fields of a text that has a room of its own in the current group.
+    fn set_text(&mut self, field: usize, [first, rest, room]: [Val<X>; 3]) {
+        let (f, group) = (&mut *self.f, self.table.as_ref().unwrap().group);
+        let fields: [Field; 3] = self.made.fields[field..][..3].try_into().unwrap();
         let room = match self.better_texts {
             // It's copied to the group's own room later.
             Some(list) => {
+                let before = load(f, group, fields[2]);
                 let (zero, one) = (f.constant::<X>(0), f.constant::<X>(1));
-                let has_address = texts::has_address(f, first.fixed());
+                let has_address = texts::has_address(f, first);
                 let text = f.add_bytes(group, fields[0].offset);
                 f.str_p(text, list, 0);
                 let after = f.add_p_scaled(list, has_address, 3);
                 f.set(list, after);
-                f.select_x(before[2], Cond::Eq, zero, one, before[2].fixed())
+                f.select_x(before, Cond::Eq, zero, one, before)
             }
-            None => room.fixed(),
+            None => room,
         };
-        for (number, field) in [first.fixed(), rest.fixed(), room].into_iter().zip(fields) {
+        for (number, field) in [first, rest, room].into_iter().zip(fields) {
             store(f, group, field, number);
         }
-        f.place(done);
+    }
+
+    /// See [`Step::IfBetter`].
+    fn if_better(&mut self, field: usize, words: &[Value], texts: &[(usize, BestText)], when: Option<Value>, later: &[Step]) {
+        let mut own: Vec<Var<X>> = words.iter().map(|word| self.f.variable(self.values[word].number)).collect();
+        own.extend(texts.iter().flat_map(|(_, best)| self.text(best.text)));
+        let when = when.map(|when| self.f.variable(self.values[&when].number));
+        self.keep_values(later);
+        let (f, group, fields) = (&mut *self.f, self.table.as_ref().unwrap().group, &self.made.fields);
+        let done = f.label();
+        self.after_if = Some(done);
+        if let Some(when) = when {
+            f.branch_zero(when, done);
+        }
+        let mut before = |field: usize| {
+            let number = load(f, group, fields[field]);
+            f.variable(number)
+        };
+        let before_words: Vec<Var<X>> = (0..words.len()).map(|word| before(field + word)).collect();
+        let before_texts: Vec<_> = texts.iter().map(|(field, best)| (best.after, [before(*field), before(field + 1)], best.descending)).collect();
+        // The same as finding out whether the row before is worse than a bound.
+        pack::keep_best(f, &before_words, &before_texts, &own, done);
     }
 
     /// The place of the current row in the table. Groups don't have any, so for these it's always the same.

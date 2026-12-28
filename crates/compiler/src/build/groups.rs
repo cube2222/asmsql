@@ -43,7 +43,7 @@ use super::{
     states::{Extreme, Kept, Key, State, Stored, states},
     steps::Steps,
 };
-use crate::{Aggregate, Arithmetic, Bounds, Column, ColumnType, Error, Expr, Facts, FieldType, Grouped, Grouping, Input, KeySet, Loop, Merge, Next, Output, OutputColumn, OverTable, Pipeline, Result, RowsToSort, RunningGroups, SortKey, SortedGroups, Step, TextFunction, TextOfRows, Type, Value, Ways, plan::{collected, with_sorted_texts}};
+use crate::{Aggregate, Arithmetic, Bounds, Column, ColumnType, Error, Expr, ExprKind, Facts, FieldType, Grouped, Grouping, Input, KeySet, Loop, Merge, Next, Output, OutputColumn, OverTable, Pipeline, Result, RowsToSort, RunningGroups, SortKey, SortedGroups, Step, TextFunction, TextOfRows, Type, Value, Ways, plan::{collected, with_sorted_texts}};
 use std::{iter::repeat_n, ops::Range};
 
 /// Takes the groupings of the plan, starting with the one that reads the table.
@@ -149,7 +149,7 @@ pub fn needed_states(queries: &[Query], facts: &Facts) -> Option<Vec<State>> {
     let mut states: Vec<State> = vec![];
     for state in added.first.iter().flat_map(|number| levels[*number].stored.states.iter()).map(|kept| kept.state.clone()) {
         // The addresses of texts are only right for as long as the batch is there.
-        if matches!(state, State::ExtremeText { .. } | State::Texts { .. }) {
+        if matches!(state, State::ExtremeText { .. } | State::Texts { .. } | State::Best(_)) {
             return None;
         }
         if !states.contains(&state) {
@@ -509,7 +509,7 @@ impl Level {
     /// Whether that can only be done with a table.
     fn needs_table(&self) -> bool {
         let keys = self.stored.keys.iter().map(|key| &key.expr);
-        keys.chain(self.stored.states.iter().flat_map(|kept| kept.state.values()).map(|value| collected(value).0)).any(|expr| expr.needs_table())
+        keys.chain(self.stored.states.iter().flat_map(|kept| kept.state.exprs()).map(|value| collected(value).0)).any(|expr| expr.needs_table())
     }
 
     fn ways<P>(&self, mut pipeline: impl FnMut(Way) -> P) -> Ways<P> {
@@ -707,7 +707,8 @@ impl Source for CompleteGroups<'_> {
     }
 
     fn expression(&mut self, steps: &mut Steps, expr: &Expr) -> Value {
-        self.groups.expression(steps, expr)
+        // It's the same for all of them.
+        if expr.kind == ExprKind::Place { steps.add_bounded(self.level.facts.bounds(expr), Step::Place) } else { self.groups.expression(steps, expr) }
     }
 
     fn origin(&self, state: &State) -> Origin {
@@ -766,6 +767,16 @@ impl<S: Source> Builder<'_, S> {
                 // That doesn't have to become a part of its own first.
                 let (text, is_item) = self.text_of_row(steps, value);
                 steps.push(Step::AppendText { field: kept.fields.start, text, separator: separator.clone(), is_item });
+            } else if let State::Best(of) = &kept.state {
+                match self.source.origin(&kept.state) {
+                    Origin::Values => {
+                        let when = self.condition(steps, of.when.as_ref());
+                        kept.replace_best(steps, when, &mut |steps, input| self.input(steps, input));
+                    }
+                    Origin::Fields(fields) => kept.merge_best(steps, fields),
+                    Origin::None => {}
+                    Origin::Columns(_) | Origin::Value(_) => unreachable!("rows aren't grouped early for that"),
+                }
             } else if let Some(values) = self.state_of_row(steps, &kept.state) {
                 self.stored.merge_state(steps, kept, values);
             }
@@ -808,7 +819,13 @@ impl<S: Source> Builder<'_, S> {
     fn states_of_row(&mut self, steps: &mut Steps) -> Vec<Value> {
         let mut numbers = vec![];
         for kept in &self.stored.states {
-            let state = self.state_of_row(steps, &kept.state);
+            let state = match &kept.state {
+                State::Best(of) if let Origin::Values = self.source.origin(&kept.state) => {
+                    let when = self.condition(steps, of.when.as_ref());
+                    Some(kept.only_best(steps, when, &mut |steps, input| self.input(steps, input)))
+                }
+                state => self.state_of_row(steps, state),
+            };
             numbers.extend(state.unwrap_or_else(|| kept.fields.clone().map(|_| steps.constant(0, Type::Int64)).collect()));
         }
         numbers
@@ -874,8 +891,22 @@ impl<S: Source> Builder<'_, S> {
                 let [first, last] = [false, true].map(|is_last| steps.add(|out| Step::OnlyShort { out, text, is_last, is_item }));
                 return Some(vec![first, steps.add(|out| Step::OnlyPiece { out, text, separator: separator.clone(), is_item }), last]);
             }
+            State::Best(_) => unreachable!("it's calculated from more than one value"),
         };
         Some(vec![value])
+    }
+
+    /// Something that expressions are calculated from.
+    fn input(&mut self, steps: &mut Steps, input: &Expr) -> Value {
+        let input = if input.kind == ExprKind::Place { input.clone() } else { self.source.own(input) };
+        self.source.expression(steps, &input)
+    }
+
+    /// Whether a condition is true, as 1 or 0. `None` if it always is.
+    fn condition(&mut self, steps: &mut Steps, condition: Option<&Expr>) -> Option<Value> {
+        let value = self.input(steps, condition?);
+        let nullable = steps.bounds(value).nullable;
+        Some(or_zero(steps, value, nullable))
     }
 
     /// If it's text, this is only the first of its numbers.
@@ -910,7 +941,7 @@ impl Stored {
         }
         for (field, value) in kept.fields.clone().zip(values) {
             steps.push(match self.layout.fields[field].merge {
-                Merge::Same | Merge::Text { .. } | Merge::Pieces | Merge::Rest | Merge::Spread | Merge::OfSpread => unreachable!("keys aren't merged, and the others are handled above"),
+                Merge::Same | Merge::Text { .. } | Merge::Pieces | Merge::Rest | Merge::Spread | Merge::OfSpread | Merge::Best | Merge::OfBest | Merge::BestText => unreachable!("keys aren't merged, and the others are handled above"),
                 Merge::Add => Step::Add { field, value },
                 Merge::Max => Step::Raise { field, value },
                 Merge::AddFloats => Step::AddFloat { field, value },
@@ -932,21 +963,26 @@ impl Stored {
         let hash = self.hash_of_group(&mut steps, &keys, facts, hash_mask);
         steps.push(Step::KeepPartition { hash });
         steps.push(Step::FindGroup { hash, keys, often_new: false });
-        for kept in &self.states {
-            let values = fields(&mut steps, kept.fields.clone());
-            self.merge_state(&mut steps, kept, values);
-        }
+        self.merge_states(&mut steps);
         steps
+    }
+
+    fn merge_states(&self, steps: &mut Steps) {
+        for kept in &self.states {
+            if let State::Best(_) = kept.state {
+                kept.merge_best(steps, kept.fields.clone());
+                continue;
+            }
+            let values = fields(steps, kept.fields.clone());
+            self.merge_state(steps, kept, values);
+        }
     }
 
     /// Adds the current group to another one, whatever their keys are.
     fn add(&self) -> Steps {
         let mut steps = Steps::default();
         steps.push(Step::OnlyGroup);
-        for kept in &self.states {
-            let values = fields(&mut steps, kept.fields.clone());
-            self.merge_state(&mut steps, kept, values);
-        }
+        self.merge_states(&mut steps);
         steps
     }
 

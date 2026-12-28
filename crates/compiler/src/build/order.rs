@@ -8,6 +8,7 @@ use crate::{
 /// The bits that a value gets. More than one piece if its number and null don't fit into 64 bits.
 type Pieces = Vec<Packed>;
 
+#[derive(Debug)]
 pub struct Packing {
     keys: Vec<Key>,
     pub key_bits: usize,
@@ -27,6 +28,7 @@ pub struct Packing {
     pub text: Option<usize>,
 }
 
+#[derive(Debug)]
 struct Key {
     expr: Expr,
     descending: bool,
@@ -46,7 +48,19 @@ impl Packing {
     /// `None` if there's nothing to sort by, so that any order is right, unless it's for window functions. `rows` is about how many there are,
     /// and `can_fail` says whether something before sorting can fail for some of them. `needed` is what comes after it needs of each row.
     pub fn new(ending: &Ending, needed: Vec<Expr>, rows: Estimate, can_fail: bool, bounds: &dyn Fn(usize) -> Bounds) -> Option<Self> {
-        let mut bits = 0;
+        Packing::starting_at(0, ending, needed, rows, can_fail, bounds)
+    }
+
+    /// For the best row of each group, see [`best`](super::best). Here, the largest one comes first, and every row starts with a 1. The last key has to be the place.
+    pub fn of_best(order: &[SortKey], values: &[Expr], bounds: &dyn Fn(usize) -> Bounds) -> Self {
+        let sort: Vec<SortKey> = order.iter().map(|key| SortKey { descending: !key.descending, nulls_first: !key.nulls_first, ..key.clone() }).collect();
+        let ending = Ending { sort: &sort, first_of_each: None, offset: 0, limit: None, windows: None, outputs: &[], text: None };
+        Packing::starting_at(1, &ending, values.to_vec(), Estimate(0), false, bounds).expect("the place is a key")
+    }
+
+    /// The same, but the first bits stay free.
+    fn starting_at(free: usize, ending: &Ending, needed: Vec<Expr>, rows: Estimate, can_fail: bool, bounds: &dyn Fn(usize) -> Bounds) -> Option<Self> {
+        let mut bits = free;
         let mut keys: Vec<Key> = vec![];
         let mut ends = vec![];
         for (number, &SortKey { ref expr, descending, nulls_first }) in ending.sort.iter().enumerate() {
@@ -80,7 +94,11 @@ impl Packing {
         let strings = keys.iter().filter(|key| key.expr.ty.is_text()).map(|key| (key.expr.clone(), 0)).collect();
         let mut packing = Packing { keys, key_bits, others: vec![], strings, words: 0, ends, keeps_best, best, text: None };
         for number in needed.into_iter().flat_map(|expr| numbers(expr.simplified(bounds))) {
-            if packing.is_key(&number) {
+            if packing.is_packed(&number) {
+                continue;
+            }
+            if free > 0 && is_smaller_than_inputs(&number, bounds) {
+                packing.others.push((number.clone(), pieces(number.bounds(bounds), false, false, &mut bits)));
                 continue;
             }
             for input in number.inputs() {
@@ -105,6 +123,11 @@ impl Packing {
     /// Whether it's exactly what the rows are sorted by, so that it doesn't have to be calculated again. Text isn't a single number.
     pub fn is_key(&self, number: &Expr) -> bool {
         !number.ty.is_text() && self.keys.iter().any(|key| key.expr == *number)
+    }
+
+    /// The same if it's something else that isn't text.
+    pub fn is_packed(&self, number: &Expr) -> bool {
+        !number.ty.is_text() && self.pieces(number).is_some()
     }
 
     /// Makes room for something that the result needs, unless it's there already.
@@ -134,6 +157,16 @@ impl Packing {
     /// Which word has the first number of a string.
     fn string(&self, text: &Expr) -> usize {
         self.strings.iter().find(|(string, _)| string == text).expect("everything that the result needs is packed").1
+    }
+
+    /// The one that starts at a word.
+    pub fn string_at(&self, word: usize) -> &Expr {
+        &self.strings.iter().find(|(_, at)| *at == word).expect("a string starts there").0
+    }
+
+    /// How many words come before the strings.
+    pub fn numbers(&self) -> usize {
+        self.words - 2 * self.strings.len()
     }
 
     /// See [`Order::strings`](crate::Order::strings).
@@ -180,7 +213,7 @@ impl Packing {
     }
 
     /// How many words have bits of keys.
-    fn key_words(&self) -> usize {
+    pub fn key_words(&self) -> usize {
         self.key_bits.div_ceil(64)
     }
 
@@ -234,6 +267,20 @@ impl Packing {
             words.extend(string(steps, text, column));
         }
         steps.push(Step::Output { cells: words });
+    }
+
+    /// Adds the steps for one of the words before the strings, for [`Self::of_best`].
+    pub fn best_word(&self, steps: &mut Steps, word: usize, column: &mut ColumnStep) -> Value {
+        let is_in_word = |pieces: &Pieces| pieces.iter().any(|piece| piece.bits > 0 && piece.words().contains(&word));
+        let mut of = self.key_values(steps, column, |key| is_in_word(&key.pieces));
+        if word == 0 {
+            of.push((steps.constant(1, Type::Int64), Packed { code: Code::Distance { from: 0, descending: false, null: None }, start: 0, bits: 1 }));
+        }
+        for (expr, pieces) in self.others.iter().filter(|(_, pieces)| is_in_word(pieces)) {
+            let value = if expr.ty.is_text() { column(steps, expr) } else { steps.expression(expr, column) };
+            of.extend(pieces.iter().map(|piece| (value, *piece)));
+        }
+        pack(steps, word, &of)
     }
 
     fn key_values(&self, steps: &mut Steps, column: &mut ColumnStep, is_needed: impl Fn(&Key) -> bool) -> Vec<(Value, Packed)> {
@@ -308,12 +355,20 @@ fn text_of(input: &Expr) -> Option<&Expr> {
     }
 }
 
+/// Whether a number should be packed as it is, and not what it's calculated from: if it's calculated from several values, or from one with a second number, such as the
+/// address of an error. Not if it can fail, because that only matters for rows that are left in the end. But there's no other way with an address, which can't stay.
+fn is_smaller_than_inputs(number: &Expr, bounds: &dyn Fn(usize) -> Bounds) -> bool {
+    let inputs = number.inputs();
+    let has_second_number = |input: &&Expr| matches!(&input.kind, ExprKind::OfText { function, .. } if function.has_second_number());
+    !number.ty.is_text() && (inputs.iter().any(has_second_number) || inputs.len() > 1 && !number.can_fail(bounds))
+}
+
 fn has_errors(expr: &Expr) -> bool {
     matches!(&expr.kind, ExprKind::OfText { function, .. } if function.has_errors())
 }
 
 /// Adds the steps for both numbers of a string. Null is an empty one, because whatever is in its place can have an address.
-fn string(steps: &mut Steps, text: &Expr, column: &mut ColumnStep) -> [Value; 2] {
+pub fn string(steps: &mut Steps, text: &Expr, column: &mut ColumnStep) -> [Value; 2] {
     [text.clone(), text.clone().rest()].map(|number| {
         let value = steps.expression(&number, column);
         if steps.bounds(value).nullable { steps.add(|out| Step::OrZero { out, value }) } else { value }

@@ -184,6 +184,7 @@ fn widen(part: i64, how: Merge) -> i128 {
         Merge::Same | Merge::Add => part as i128,
         Merge::Max | Merge::AddFloats => part as u64 as i128,
         Merge::Text { .. } | Merge::Pieces | Merge::Rest | Merge::Spread | Merge::OfSpread => unreachable!("these are merged separately"),
+        Merge::Best | Merge::BestText | Merge::OfBest => unreachable!("queries with these have groups"),
     }
 }
 
@@ -194,12 +195,13 @@ fn narrow(total: i128, how: Merge) -> i64 {
         Merge::Max | Merge::AddFloats => total as u64 as i64,
         // They are taken over from the texts.
         Merge::Text { .. } | Merge::Pieces | Merge::Rest => 0,
+        Merge::Best | Merge::BestText | Merge::OfBest => unreachable!("queries with these have groups"),
     }
 }
 
 fn merge(total: &mut i128, part: i128, how: Merge) {
     match how {
-        Merge::Same | Merge::Text { .. } | Merge::Pieces | Merge::Rest | Merge::Spread | Merge::OfSpread => {}
+        Merge::Same | Merge::Text { .. } | Merge::Pieces | Merge::Rest | Merge::Spread | Merge::OfSpread | Merge::Best | Merge::BestText | Merge::OfBest => {}
         Merge::Add => *total += part,
         Merge::Max => *total = part.max(*total),
         Merge::AddFloats => *total = (f64::from_bits(*total as u64) + f64::from_bits(part as u64)).to_bits() as i128,

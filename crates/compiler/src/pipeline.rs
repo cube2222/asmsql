@@ -797,6 +797,21 @@ pub enum Merge {
     Spread,
     /// The other three.
     OfSpread,
+    /// The first of several fields, which stay together: the words of the best row, see [`IfBetter`](Step::IfBetter). It's 0 if there's none, and nothing else says
+    /// how large it can be.
+    Best,
+    /// The first of the three fields of a text that belongs to that row. They are like those of [`Merge::Text`], only that the row decides. In place of a null,
+    /// there's an empty text.
+    BestText,
+    /// All others.
+    OfBest,
+}
+
+impl Merge {
+    /// Whether it's a text whose group has room for it, which is the third number.
+    pub fn has_room(self) -> bool {
+        matches!(self, Merge::Text { .. } | Merge::BestText)
+    }
 }
 
 /// Puts two parts of a [`Merge::Spread`] together. Distances from different numbers can be converted exactly, up to rounding.
@@ -1041,7 +1056,7 @@ pub enum Step {
 
     /// The hash in the buffer.
     BufferedHash(Value),
-    /// A number for the row that says where it comes in the table, see [`GroupState::place`](crate::GroupState::place).
+    /// A number for the row that says where it comes in the table. Groups don't have any, so it's the same for all of them. See [`GroupState::place`](crate::GroupState::place).
     Place(Value),
     /// A field of the current group in the input.
     Field { out: Value, field: usize },
@@ -1078,6 +1093,15 @@ pub enum Step {
     MergeSpread { field: usize, count: Value, start: Value, sums: Option<[Value; 2]> },
     /// The same for the three fields of a [`Merge::Text`].
     RaiseText { field: usize, value: [Value; 3], largest: bool },
+    /// Only goes on up to [`Step::EndIf`] if a row is better than the best one of the group that was found, whose words start at this field: if its words are larger.
+    /// They are the first ones of the row, which have its keys. Each of these texts decides if the words before it are the same, and has a field as well. With
+    /// `when`, nothing is better if that's 0.
+    IfBetter { field: usize, words: Vec<Value>, texts: Vec<(usize, BestText)>, when: Option<Value> },
+    /// Sets a field with a number. This and the next one are only between these two steps.
+    Set { field: usize, value: Value },
+    /// The same for the three fields of a [`Merge::BestText`].
+    SetText { field: usize, value: [Value; 3] },
+    EndIf,
     /// Appends a text to those of the group that was found, unless it's null, with the separator after it. The three fields of a [`Merge::Pieces`] start at this one.
     ///
     /// For all three of these: if it's an `item`, that's how `array_agg` collects a text, see [`items`](crate::lists::item). Then a null is a part of that as well.
@@ -1204,6 +1228,7 @@ impl Step {
             // Their totals are only put together at the end, in `Whole`.
             Step::Sum { .. } | Step::SumLow { .. } | Step::SumHigh { .. } | Step::Add { .. } | Step::Raise { .. } => false,
             Step::RaiseText { .. } | Step::OnlyGroup | Step::CopyText => false,
+            Step::IfBetter { .. } | Step::Set { .. } | Step::SetText { .. } | Step::EndIf => false,
             Step::AppendText { .. } | Step::OnlyPiece { .. } | Step::OnlyShort { .. } | Step::Item { .. } | Step::MergePieces { .. } => false,
             Step::Buffer { .. } | Step::Push { .. } | Step::Output { .. } => false,
             Step::OfText { .. } | Step::Concat { .. } | Step::Valid(_) | Step::CompareTexts { .. } => false,
@@ -1297,7 +1322,10 @@ impl Step {
             Step::FloatOrder { value, .. } | Step::FromFloatOrder { value, .. } => vec![*value],
             Step::Present { value, .. } | Step::OrZero { value, .. } => vec![*value],
             Step::Low { value, .. } | Step::High { value, .. } | Step::Add { value, .. } | Step::Item { value, .. } => vec![*value],
-            Step::RaiseText { value, .. } => value.to_vec(),
+            Step::RaiseText { value, .. } | Step::SetText { value, .. } => value.to_vec(),
+            Step::IfBetter { words, texts, when, .. } => words.iter().copied().chain(texts.iter().flat_map(|(_, best)| best.text)).chain(*when).collect(),
+            Step::Set { value, .. } => vec![*value],
+            Step::EndIf => vec![],
             Step::AppendText { text, .. } | Step::OnlyPiece { text, .. } | Step::OnlyShort { text, .. } => text.to_vec(),
             Step::MergePieces { part, .. } => part.to_vec(),
             Step::Buffer { hash } => hash.iter().copied().collect(),
@@ -1554,6 +1582,15 @@ impl fmt::Display for Step {
             Step::RaiseText { field, value, largest } => {
                 write!(f, "group.{field} = {}(group.{field}, {}) as text", if *largest { "max" } else { "min" }, list(value))
             }
+            Step::IfBetter { field, words, texts, when } => {
+                write!(f, "if {}{} > group.{field}..", when.map_or(String::new(), |when| format!("{when} and ")), list(words))?;
+                texts.iter().try_for_each(|(field, BestText { after, text, descending })| {
+                    write!(f, ", after {after} words with {} {} group.{field} as text", text[0], if *descending { ">" } else { "<" })
+                })
+            }
+            Step::Set { field, value } => write!(f, "group.{field} = {value}"),
+            Step::SetText { field, value } => write!(f, "group.{field} = {} as text", list(value)),
+            Step::EndIf => write!(f, "end if"),
             Step::AppendText { field, text, separator, is_item } => write!(f, "append {}{} and {separator:?} to pieces in group.{field}", as_item(*is_item), text[0]),
             Step::OnlyPiece { out, text, separator, is_item } => write!(f, "{out} = piece of {}{} and {separator:?}", as_item(*is_item), text[0]),
             Step::OnlyShort { out, text, is_last, is_item } => write!(f, "{out} = {} of {}{} if it's short", if *is_last { "place" } else { "start" }, as_item(*is_item), text[0]),

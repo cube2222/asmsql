@@ -148,6 +148,8 @@ As written, each result is a text of its own that's made for all rows. We only c
 
 The queries with 25 and 100 results read `orders`, and all others `lineitem`. (Graviton5 with 8 cores, 2026-12-28)
 
+**A pattern of `LIKE` that's in a column,** such as `%abc%`, took 125 ns per text of 15 bytes with a simple matcher in Rust that asks for memory for each row. A generated kernel that splits it at each `%` takes 12.6, and DuckDB's matcher in C++ 10. For texts of 48 bytes with a name from another table, it's 7.4 and 36.5 ns, because our search compares 64 places at once. (One core of a Graviton5, 2026-12-28, more in the [workdoc](../workdocs/calculated-patterns.md))
+
 **Searching a whole page at once** for `LIKE '%google%'` was only about 8% faster than text by text. (M4, 2026-12-23)
 
 ## JSON values of another type

@@ -1,75 +1,76 @@
 # Calculated patterns
 
-**Goal:** `LIKE` and `ILIKE` with a pattern that isn't a constant, such as `path NOT LIKE '%,' || id || ',%'`, which recursions often use to avoid cycles. And `~`, `~*`, `!~` and `!~*` for regular expressions, as in PostgreSQL.
+**Goal:** `LIKE` and regular expressions with a pattern that isn't a constant. Kuba agreed to the direction on 2026-12-28: most matches run generated code, patterns that repeat may get their own cached kernels, and a general matcher takes the rest.
 
-**The direction,** which Kuba agreed to on 2026-12-28: most matches run generated code. If only a part of the pattern is calculated, there's one kernel for the shape. Patterns that repeat get their own cached kernels, and a general matcher takes the rest.
+**State:** steps 1 and 2 are done. What's left is calculated regular expressions (step 3), and a decision about patterns that repeat (step 4).
 
-## What people write
+## What works
 
-- **Of the 4,717 SQLStorm queries that we may read, 17 have a calculated `LIKE`.** All of them look for a value of *another table* anywhere in a text, such as `s_name LIKE '%' || n_name || '%'`. So the same pattern comes once for each row of the first table.
-- **None uses `~`.** It's there because PostgreSQL's users know it.
+- **Every `LIKE` and `ILIKE`,** also with `NOT`, `ESCAPE` with a constant, and a pattern from a column. `contains`, `starts_with`, `ends_with`, `prefix` and `suffix` with any texts.
+- **`~`, `~*`, `!~` and `!~*`** with constant patterns.
 
-## What others do
+**How it works:** `crates/compiler/src/text/calculated_like.rs` says it at the top, and `plan/like.rs` takes patterns apart. In short:
 
-| | A calculated `LIKE` | A calculated regular expression |
+- **One kernel for the shape.** Each piece between two `%` is put together as a text first, and then compared or searched.
+- **`ILIKE`** compares both sides in lowercase, so the rest is the same as for `LIKE`.
+- **Values with a `%`** are split by the same kernel, while it runs. Only a `_` or a backslash in a value, or a `_` in a constant, needs plain Rust.
+- **When values become known,** such as from a subquery, the pattern is taken apart again, and can become a constant.
+
+**What was easy to get wrong:** a value can end with a backslash, and then the constant after it means something else, as in `x || '\a'` or `x || '%%'`. The random tests found both.
+
+## How fast it is
+
+Graviton5 while nothing else ran, 2026-12-28. The time per comparison is on one core, without reading the columns. The queries only count what matches.
+
+| Texts of 15 bytes, unless it says more | Per comparison, ours and DuckDB | Whole query on one core, in ms | On 8 cores |
+|---|---|---|---|
+| `'%,' \|\| id \|\| ',%'` | 14.3 and 35.6 ns | 126 and 330 | 21 and 60 |
+| `a \|\| '%'` | 1.2 and 4.4 | 93 and 285 | 16 and 55 |
+| `a \|\| '%,%' \|\| w \|\| '%' \|\| id` | 9.1 and 40.0 | 137 and 471 | 23 and 85 |
+| `'%' \|\| w \|\| '%'`, every tenth value has a `%` | 6.4 and 10.0 | 92 and 215 | 16 and 43 |
+| The same with `_` | 6.6 and 10.2 | 93 and 218 | 16 and 43 |
+| `'%_' \|\| w \|\| '%'`, so all are done by plain Rust | 21.8 and 21.2 | 169 and 271 | 27 and 52 |
+| The whole pattern is in a column, as `%abc%` | **12.6 and 10.0** | 122 and 213 | 20 and 43 |
+| `ILIKE '%' \|\| w \|\| '%'` | 11.1 and 58.0 | 115 and 454 | 24 and 71 |
+| Join of 1M texts with 25 names | 5.2 and 9.2 | 143 and 263 | 23 and 40 |
+| Join of 1.5M texts of 48 bytes with 25 names | 7.4 and 36.5 | 309 and 1,465 | 60 and 249 |
+| Join of 100,000 texts with 1,000 names | 7.0 and 14.4 | 701 and 1,449 | 108 and 209 |
+| The same, every tenth name has a `%` | 8.0 and 14.5 | 800 and 1,459 | 119 and 214 |
+| The same, only the start | 4.4 and 5.8 | 442 and 586 | 69 and 88 |
+
+- **Constant patterns** take the same time as before.
+- **Putting `',' || id || ','` together** takes about 8 of the 14.3 ns. Comparing its parts directly could save some of that, but it's 2.5 times as fast as DuckDB already, so we don't.
+- **After a cheap filter,** a `LIKE` only runs for the rows that are left, as for other functions of text.
+
+**SQLStorm:** of the 17 open queries with a calculated `LIKE`, 15 finish within 10 s. DuckDB returns the same for 12, and is too slow for one. Two differ because rows are equal in what they're sorted by: without its `LIMIT`, `tpch/27899` returns the same, and so does `job/21694` without its rank. The other two are `tpch/31689`, which isn't supported because of its recursion, and `tpch/1713`, see below.
+
+## Step 3: calculated regular expressions
+
+As designed: a table of patterns, each compiled once. Until one repeats, `Regex::apply` runs its program, which is plain Rust. A broken pattern is an error, but only for rows that we get to.
+
+- **What it can build on:** a kernel for rows can stop at one that it can't do, and `run_rows` in `text/row.rs` then calls plain Rust. The result is the same as for `LIKE`, one number for each row.
+- **DuckDB takes about 2,000 ns** for each calculated regular expression of a text of 15 bytes, because it compiles it again.
+
+## Step 4: patterns that repeat
+
+**Recommendation: don't build a kernel for each pattern.** At best, they'd be about twice as fast. That's how long the same patterns take as constants in one query, in ms on one core without reading the texts:
+
+| | The join now | All patterns as constants |
 |---|---|---|
-| [DuckDB](https://github.com/duckdb/duckdb/blob/main/src/function/scalar/string/like.cpp) | A general matcher for each row | [Compiled again for each row](https://github.com/duckdb/duckdb/blob/main/src/function/scalar/string/regexp.cpp) |
-| [PostgreSQL](https://github.com/postgres/postgres/blob/master/src/backend/utils/adt/like_match.c) | A general matcher for each row | [The last 32](https://github.com/postgres/postgres/blob/master/src/backend/utils/adt/regexp.c) are kept |
-| DataFusion, with [arrow-rs](https://github.com/apache/arrow-rs/blob/main/arrow-string/src/like.rs) | Looks at the shape again when the pattern changes, and keeps one | [All of a batch](https://github.com/apache/arrow-rs/blob/main/arrow-string/src/regexp.rs) are kept |
-| [ClickHouse](https://github.com/ClickHouse/ClickHouse/blob/master/src/Functions/MatchImpl.h) | `%text%` is a search, others are regular expressions | [1,000 are kept](https://github.com/ClickHouse/ClickHouse/blob/master/src/Functions/Regexps.h) while a function runs |
+| 25 names, 1.5M texts of 48 bytes | 276 | 141 |
+| 25 names, 1M texts of 15 bytes | 130 | 56 |
+| 100 names, 1M texts of 15 bytes | 690 | 356 |
 
-**In DuckDB, on one core,** in ns per text of about 15 bytes, without reading the columns (Graviton5, 2026-12-28, while other builds ran):
+Generating the kernels comes on top, about 50 µs for each. With 1,000 names and 100,000 texts, that's 50 of 700 ms.
 
-| Constant `LIKE` | Calculated `LIKE` | Calculated, only the start | Constant `~` | Calculated `~` |
-|---|---|---|---|---|
-| 43 | 34 | 26 | 43 | about 2,000 |
+**Searching for all patterns at once** would gain far more, such as with Aho-Corasick: one pass over each text, instead of one for each name. With 1,000 names, a text takes 7 µs now. If one pass took 50 to 100 ns, which is a guess, that would be about 100 times as fast. It needs a join of its own, which finds the names for each text. All 17 queries of SQLStorm have the shape for it. But they take at most 0.8 s, apart from `tpch/1713`, so it isn't urgent.
 
-## Where we go further
+## Found on the way
 
-- **The shape is known while planning,** also if parts are calculated. Nobody else uses that. `'%,' || id || ',%'` is just a search for `',' || id || ','`, which `strpos` can already do.
-- **Often, it's certain that a value has no `%`, `_` or backslash:** numbers, dates and booleans never do. Then nothing has to be checked.
-- **With another table, the pattern stays the same for many rows.** So a kernel for that one pattern pays off, as if it were a constant. Generating one takes about 50 µs, which is worth it from a few thousand texts on.
+**A `LEFT JOIN` with a condition on calculated text can take forever** if a larger table is joined after it. It's the same with `strpos`, also before this work:
 
-## Design
+```sql
+SELECT count(*) FROM nation LEFT JOIN customer ON strpos(c_name, n_name) > 0 LEFT JOIN orders ON o_orderkey < 1200000
+```
 
-1. **`~` and its relatives with a constant** become `regexp_matches`, with the option `i` for `~*`.
-2. **The shape of a `LIKE`:** the pattern is taken apart at each `%` in its constants. Each piece is put together as a text of its own, and has to come after the one before it. The first and the last one may be bound to the start and the end.
-   - A single piece in the middle is `strpos(...) > 0`, and one at the start or end is a comparison. Everything else gets a new `RowFunction` with the shape.
-   - `contains`, `starts_with` and `ends_with` with calculated texts come for free.
-3. **Values that could have a wildcard** are checked in the kernel. If one has `%`, `_` or a backslash, the row goes to the general matcher. So does any shape with `_` in a constant, or with a backslash right before a value.
-4. **The general matcher** is `Pattern::matches`, which is plain Rust and exists already. It only becomes generated code if measurements show that it matters. `ILIKE` starts here as well, because two characters can match although their lengths differ.
-5. **Patterns that repeat:** each thread counts the rows for its latest patterns. Once a pattern had enough text to pay for a kernel, it gets one, which all threads share. The rows of a batch are split by pattern for that. The limit is an option, so that tests with small tables get there.
-6. **Calculated regular expressions** use the same table of patterns. Until one repeats, `Regex::apply` runs its program, which is plain Rust, too. A broken pattern is an error, but only for rows that we get to.
-
-**Null** in the text or the pattern gives null. A backslash at the end of the pattern stands for itself, as with constants and in DuckDB.
-
-## Steps
-
-Each one is useful by itself, and gets measured against DuckDB before the next one starts.
-
-1. `~` with constants, and shapes without wildcards in their values. That's all of the example with `path`.
-2. The check for wildcards, and the general matcher. From here on, every `LIKE` works.
-3. Calculated regular expressions, and the table of patterns.
-4. Kernels for patterns that repeat. Measured with joins like those of SQLStorm, with 25 to 10,000 patterns, and only kept if it's clearly faster than step 2.
-
-**Tests:** random patterns and texts, with many `%`, `_`, backslashes, empty pieces and characters of several bytes. The same pattern once as a constant and once calculated has to give the same result, and `LIKE` is also compared with DuckDB.
-
-## Results of steps 1 and 2 (2026-12-28)
-
-**Choices**
-
-- **All shapes are one kernel,** also a single piece in the middle, instead of `strpos(...) > 0`: that would count the characters before it for nothing.
-- **`ILIKE` compares both sides in lowercase.** Every character has exactly one lowercase, so it's the same as comparing without the case, and all of the rest works as for `LIKE`.
-- **A value with a `%` in it** is taken apart in the kernel as well, while it runs. In plain Rust, it took 125 ns per text, and DuckDB 10.
-- **Only `_` and backslashes** in values, and patterns with a `_` in a constant, go to plain Rust.
-
-**Per text and pattern, on one core,** without reading the columns. In brackets: all of the query in ms, on one core and on all 8. Best of several runs, on the Graviton5 while nothing else ran.
-
-| Texts of 15 bytes, unless it says more | Ours | DuckDB |
-|---|---|---|
-## Open
-
-- Does it pay off to put each piece together first? Comparing its parts directly saves a copy, but needs a kernel of its own.
-- With a join, should all patterns be searched at the same time, such as with Aho-Corasick? That's one pass over each text instead of one for each pattern. It only makes sense after step 4 shows how long these joins take.
-
-**State:** designed, not started. (2026-12-28)
+DuckDB takes 63 ms, and we take more than 10 s. Such conditions are only checked in the last stage of a query (`is_checked` in `build/across.rs`), so every order goes through all pairs of the other two tables. For inner joins, `optimizer/pairs.rs` runs them first as a query of their own. Left joins would need the same. That's why `tpch/1713` doesn't finish.

@@ -4,10 +4,6 @@
 
 **Confirmed:**
 
-9. **Names from `WITH` that are used twice double the time for planning on each level.** With `t1 AS (... FROM t0 AS p JOIN t0 AS q ...)`, `t2` the same over `t1` and so on, 18 levels take 2.9 s, and 20 take 12.6. `Source::new` in `front_end/tables.rs` makes the `Body` of a name again for each use, also for all names within. The planner had the same problem, and `results_that_are_read_twice_on_many_levels` tests that.
-
-10. **A join by text that's made from a calculation compares all pairs, if there's another condition before it.** `FROM a JOIN n ON a.k = n.k JOIN o ON 'key ' || (a.x + 1) = o.name` takes 81 ms for 3,000 rows in `a` and 2,590 in `o`, and 1 ms with `a.x` instead of `a.x + 1`. The text can fail, so `AND` repeats the first condition in it (`and_if_needed`), and then it's about two tables, and can't be a key. (`tables.rs`, where the conditions of inner joins are put together) As a key, it may fail for any row that we get to, so `joins/split.rs` could leave out what another condition of the same join says already.
-
 11. **A row that `OFFSET` skips can fail the query if all rows have the same sort key,** and that's known from the statistics. `SELECT f::INTEGER FROM t ORDER BY k LIMIT 3 OFFSET 2` is an error if `k` is always 1 and `f` is too large in the first two rows. Without the `ORDER BY`, it works. The same goes for a table with a single row. The builder leaves out a sort like that, but `with_late_columns` in `optimizer/late.rs` still relies on it. (`RANDOM_SEED=5000`, `needed_values::random_values`)
 
 12. **Without the optimization `Merging`, a `QUALIFY` about a text that's put together and also in `PARTITION BY` leads to a panic,** "is not a column". Users can't turn it off, so that's only a problem for tests, but `needed_rows::random_functions_of_results` fails with most seeds because of it, such as `RANDOM_SEED=5000`. The condition stays after the window, where no text can be made anymore. To repeat it, run `subqueries::try_queries` with `SUBQUERY_SEED=11000 SUBQUERY_WAY=4`, and this in `SUBQUERY_SQL`:
@@ -18,9 +14,9 @@
 
 **Seen in the code or in old notes, but not checked:**
 
-- Planning takes too long with many joined subqueries: 0.6 ms for 10, and 5.8 for 60.
+- Finding the order of very many joins takes too long: 60 joined subqueries take 330 ms with 10 rows each, and a chain of 100 joins 1.7 s. After each table that's stored, `smallest_first` in `optimizer/joins/rule.rs` decides about all that are left again. It could keep the order from before if the next table is the one that was expected.
 - Slower than in DuckDB, from SQLStorm: `tpcds/34955` (164 against 98 ms), `tpch/30216`, `tpch/34176` and `job/34468`.
-- Planning takes the cube of the time for subqueries within each other: 0.5 s for 100 levels, and 13 s for 300.
+- With a value from a subquery on each of 100 levels, planning takes 3.7 s. Each value that's known makes a new program, and the front end goes through all levels again. Other subqueries within each other are fine: 300 levels take 0.1 to 1.6 s.
 - `x <> 1 AND x <> 2 AND ...` compares each row with all of the numbers, and with more than 10,000 to 15,000, it's a clear error. `x = 1 OR x = 2` is already the same as `x IN (1, 2)`, so this could become `x NOT IN (1, 2)`. But then, row groups that only have one of these values wouldn't be skipped anymore.
 - `coalesce` with 4,000 texts that are put together takes 27 s and 2.4 GB, before it's a clear error. With numbers and columns, it's fine.
 - An endless recursion isn't noticed if its second part is a `UNION`, has a window function, or has a part that runs on its own, such as a subquery with a `LIMIT`. Then it still runs until the memory limit.
@@ -35,7 +31,6 @@
 
 **Gaps in the tests:**
 
-- 26 mistakes on purpose never ran in the code for stored tables of joins: nulls and texts in stored columns, places of rows, the Bloom filter while it's built, copies of matches, and skipping by whole tables. A script with 32 such mistakes is in `local/experiments/stored_joins/mutate.py`, but it never ran.
 - Broken files were never read on macOS.
 
-**State:** the first eight are done. The numbered ones above are confirmed, and the others have to be checked first.
+**State:** the first ten are done. Numbers 11 and 12 are confirmed and open, and the others have to be checked first.

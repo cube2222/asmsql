@@ -20,6 +20,9 @@ What Kuba agrees to moves to [clarifications.md](../clarifications.md), and this
 - **Reading JSON and CSV counts towards the memory limit,** as for Parquet. So a file with very long lines can fail now, where it worked before.
 - **The process keeps at most 1 GB of freed memory, plus twice what the largest query has needed.** Before, it could keep any amount, and grew with every run of some queries. About every third run of such a query takes 20 to 30 ms longer now. Another way would have made many queries about 10% slower.
 - **Decimal constants become the closest float.** Before, one with more than 15 digits could become the float next to it, and then `x = 25240886.583138626` didn't find that number. Decimal columns that are cast to floats still round like before, so the two can differ in the last digit.
+- **`arg_max` and `row_number() = 1` take the first row in the table if several have the same key.** In DuckDB, it's any of them, and changes between runs. What that costs wasn't measured, although the rule is that it may cost up to 10%.
+- **`count_if` of no rows is 0,** like any other count. In DuckDB, it's null.
+- **`DISTINCT ON (a) ... ORDER BY b` works,** as in DuckDB. PostgreSQL and DataFusion only allow it if `a` comes first in the order.
 
 ## Waiting for Kuba
 

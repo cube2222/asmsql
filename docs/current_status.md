@@ -20,7 +20,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
 
 **Next, in this order:**
 
-1. **The whole suite** is done: all 650 tests passed at `20a70d99`, on 2026-12-28. Since then, only documents and comments have changed.
+1. **The whole suite** passed at `ff98f3aa`, with 710 tests, on 2026-12-28 after eight merges. It runs again every few merges, with `ALONE=1 scripts/heavy.sh scripts/test.sh`.
 2. **The three open pieces** are done: subqueries over long lists, `LEFT JOIN`s with a condition about one side, and `CASE` with many `WHEN`s.
 3. **[Small fixes](workdocs/small-fixes.md):** most are done. Numbers 9 and 10 are being built, and the tests for stored tables of joins. What's left after that is rare, or needs a design first.
 4. **A long run of all random tests** with new seeds, about 45 minutes. First, the tests need three fixes: `random_different_values` takes up to 3 GB for a table with 1,000 rows, `expressions::` fails with some seeds although the engine is right, and `sets::` takes more than 7 GB as a group.
@@ -41,7 +41,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
 
 10. **The gaps for everyday queries:**
     - [Dates and times](workdocs/dates-and-times.md): `date_diff`, `strftime`, differences of timestamps, time zones, `TIME`. Designed.
-    - [Aggregates, and the best row of each group](workdocs/more-aggregates.md): `arg_max`, quantiles, `bool_and`, `corr`, approximate distinct counts, and `row_number() = 1` as a grouping, for "the latest row for each customer". Being built.
+    - [Aggregates](workdocs/more-aggregates.md): `arg_max`, `first`, `bool_and` and similar ones work, and "the latest row for each customer" with `row_number() = 1` or `DISTINCT ON` is a grouping now. Quantiles, `corr` and approximate counts are being built.
     - Convenience: `generate_series`, `SELECT * EXCLUDE`, `filename`, `EXPLAIN`, `DESCRIBE`, views.
     - An as-of join, which also fixes the query where we're furthest behind DuckDB. Designed together with a join for two inequalities, such as events that overlap with a period.
     - `unnest` for JSON arrays, and JSON paths with wildcards.

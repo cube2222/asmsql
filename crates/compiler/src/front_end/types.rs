@@ -1059,11 +1059,24 @@ pub fn of_real(function: FloatFunction, value: Expr) -> Result<Expr> {
     }
     let error = match function {
         FloatFunction::SquareRoot => "a negative number has no square root",
-        FloatFunction::Logarithm | FloatFunction::Logarithm10 => "a negative number has no logarithm",
+        FloatFunction::Logarithm | FloatFunction::Logarithm10 => NO_LOGARITHM,
         _ => return Ok(of_float(function, value)),
     };
     let is_negative = against(Comparison::Lt, value.clone(), 0, 0)?;
     unless(is_negative, error, of_float(function, value))
+}
+
+const NO_LOGARITHM: &str = "a negative number has no logarithm";
+
+/// `log(base, value)`. As when dividing by 0, there's infinity for a base of 1.
+pub fn logarithm(base: Expr, value: Expr) -> Result<Expr> {
+    let [base, value] = [real(base)?, real(value)?];
+    if is_null(&base) || is_null(&value) {
+        return Ok(Expr::null(Type::Float64));
+    }
+    let is_negative = against(Comparison::Lt, base.clone(), 0, 0)?.or(against(Comparison::Lt, value.clone(), 0, 0)?);
+    let [base, value] = [base, value].map(|value| of_float(FloatFunction::Logarithm10, value));
+    unless(is_negative, NO_LOGARITHM, float_calculation(Arithmetic::Divide, value, base))
 }
 
 /// `power`. A negative number only has a real one if the exponent is a whole number.

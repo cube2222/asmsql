@@ -72,7 +72,8 @@ What PostgreSQL, DuckDB, DataFusion and we do where SQL leaves room, or where en
 | `INTEGER + 1` | `INTEGER` | `INTEGER` | 64 bits | `INTEGER` |
 | `DECIMAL(15, 2)` times itself | All digits | 18 digits | 31 digits | 18 digits |
 | `2 ^ 3` | 8 | 8 | 1, as it's `XOR` | 8 |
-| `log(2, 8)` | 3 | 3 | 3 | Not supported |
+| `log(2, 8)` | 3 | 3 | 3 | 3 |
+| `log(1, 8)`, `log(0, 8)` | Error | Infinity, 0 | Infinity, 0 | Infinity, 0 |
 | The root or logarithm of -1 | Error | `NaN` | Error, `NaN` | Error |
 | `ln(0)`, `power(0, -1)` | Error | -Infinity, infinity | -Infinity, error | -Infinity, infinity |
 | `floor(9007199254740993)` | Float, ends in 2 | The same | The same | Whole number, exact |

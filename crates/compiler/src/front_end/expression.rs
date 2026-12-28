@@ -514,6 +514,7 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
         ("exp", [value]) => types::of_real(FloatFunction::Exponential, expression(value, scope)?),
         ("ln", [value]) => types::of_real(FloatFunction::Logarithm, expression(value, scope)?),
         ("log10" | "log", [value]) => types::of_real(FloatFunction::Logarithm10, expression(value, scope)?),
+        ("log", [base, value]) => types::logarithm(expression(base, scope)?, expression(value, scope)?),
         ("power" | "pow", [base, exponent]) => types::power(expression(base, scope)?, expression(exponent, scope)?),
         ("cardinality" | "len" | "length" | "array_length" | "list_length" | "array_size", [list, dimension @ ..]) if dimension.len() <= 1 && let Some(list) = list_argument(list, scope)? => {
             match dimension.first().map(integer) {

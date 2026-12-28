@@ -2,7 +2,7 @@
 //! can be.
 
 use crate::{common::*, joins::{compare_real, tpch_query}, memory::table, once::{OnceFile, add_once}, orders::random_rule};
-use runtime::{Engine, GroupOptions, GroupsFirst, JoinOptions, JoinRule, MemoryColumn, MemoryTable, Optimization, OptimizerOptions, Options, RoundOptions, SubqueryFilters, Type};
+use runtime::{Engine, Filtering, GroupOptions, GroupsFirst, JoinOptions, JoinRule, MemoryColumn, MemoryTable, Optimization, OptimizerOptions, Options, RoundOptions, SortOptions, Strategy, SubqueryFilters, Type};
 use std::{
     collections::BTreeMap,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -212,7 +212,8 @@ impl Generator<'_> {
             }
             _ => {
                 let op = self.pick(&["=", "<>", "<", "<=", ">", ">=", "IS DISTINCT FROM", "IS NOT DISTINCT FROM"]);
-                format!("{} {op} {}", self.value(kind, scopes, depth), self.value(kind, scopes, depth))
+                let other = if kind == Kind::Number && self.below(6) == 0 { Kind::Money } else { kind };
+                format!("{} {op} {}", self.value(kind, scopes, depth), self.value(other, scopes, depth))
             }
         }
     }
@@ -647,8 +648,20 @@ impl Ways {
         let tiny = RoundOptions { batch: 100, for_one_thread: 0.0, per_morsel: 0.0, series: 5, for_all_threads: 1, part: 3, few: 0 };
         let engine = |(i, (name, optimizer, joins))| {
             let rounds = if i % 2 == 1 { tiny.clone() } else { RoundOptions::default() };
-            let groups = GroupOptions { hash_mask: if i % 4 == 3 { 0xffff_0000 } else { u32::MAX }, ..Default::default() };
-            (name, Engine::new(Options { threads: 1 + i % 3, query_memory: 1 << 30, optimizer, joins, rounds, groups, ..Default::default() }))
+            let hash_mask = if i % 4 == 3 { 0xffff_0000 } else { u32::MAX };
+            // All but the first one treat the tables as if they were large.
+            let mut random = Random(seed + 1000 * i as u64);
+            let (groups, sort, filtering) = if i == 0 { (GroupOptions::default(), SortOptions::default(), Filtering::Adaptive) } else {
+                let groups = GroupOptions {
+                    strategy: *random.pick(&[Strategy::Adaptive, Strategy::Aggregate, Strategy::Partition]),
+                    merge_size: *random.pick(&[1, 1 << 17, usize::MAX]),
+                    table_size: 0, many_groups: 1, few_rows: 1 << 20, large_texts: 5000, hash_mask,
+                    ..Default::default()
+                };
+                let sort = SortOptions { part_size: *random.pick(&[100, 1 << 12]), large_texts: 20, ..Default::default() };
+                (groups, sort, *random.pick(&[Filtering::First, Filtering::Together, Filtering::Adaptive, Filtering::AnyOrder]))
+            };
+            (name, Engine::new(Options { threads: 1 + i % 3, query_memory: 1 << 30, optimizer, joins, rounds, groups, sort, filtering, ..Default::default() }))
         };
         let mut engines: Vec<(String, Engine)> = options.into_iter().enumerate().map(engine).collect();
         let (last, others) = engines.split_last_mut().unwrap();

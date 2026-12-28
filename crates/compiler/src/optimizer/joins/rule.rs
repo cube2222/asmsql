@@ -126,22 +126,32 @@ impl Joins {
     /// All stages that are left. `last` is a table that has to be the last one, whatever its size is, if that's possible.
     ///
     /// Only the first stage uses estimates, and the others go by the sizes of whole tables. Nobody knows yet how many rows the tables
-    /// before them are going to have, and the rule is asked again then. There should always be a way. If the rule doesn't find one, the
-    /// stages aren't valid.
+    /// before them are going to have, and the rule is asked again then. There should always be a way. If there's none, nothing is returned.
     pub fn smallest_first(&self, finished: &[Finished], last: Option<usize>, estimates: &dyn Estimates) -> Vec<Stage> {
         let last = self.tables.iter().position(|table| table.keeps_order).or(last);
-        let mut progress = Progress::new(self, finished);
-        let mut stages = vec![];
-        while !progress.is_done() {
-            let stage = if stages.is_empty() { self.next(&progress, last, finished, estimates) } else { self.guess(&progress, last) };
-            let is_possible = stages.len() < 5 * self.tables.len() && stage.as_ref().is_some_and(|stage| progress.add(stage));
-            debug_assert!(is_possible, "{stage:?} after {stages:?} and {:?}, for {}", finished.iter().map(|finished| &finished.stage).collect::<Vec<_>>(), self.shape());
-            stages.extend(stage);
-            if !is_possible {
-                break;
-            }
+        let progress = Progress::new(self, finished);
+        if progress.is_done() {
+            return vec![];
         }
-        stages
+        let first = self.next(&progress, last, finished, estimates);
+        let stages = first.and_then(|first| self.with_rest(first, progress.clone(), last)).or_else(|| self.any_stages(&progress));
+        debug_assert!(stages.is_some(), "no way to go on after {:?}, for {}", finished.iter().map(|finished| &finished.stage).collect::<Vec<_>>(), self.shape());
+        stages.unwrap_or_default()
+    }
+
+    /// The first stage and all others after it. `None` if this gets stuck.
+    fn with_rest(&self, first: Stage, mut progress: Progress, last: Option<usize>) -> Option<Vec<Stage>> {
+        let (mut stages, mut next) = (vec![], Some(first));
+        while stages.len() < 5 * self.tables.len() {
+            let stage = next?;
+            let is_possible = progress.add(&stage);
+            stages.push(stage);
+            if !is_possible || progress.is_done() {
+                return is_possible.then_some(stages);
+            }
+            next = self.guess(&progress, last);
+        }
+        None
     }
 
     /// How many of these stages can run at the same time, starting with the first one, without missing that one could have ruled out some rows of

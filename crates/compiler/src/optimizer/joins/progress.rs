@@ -141,6 +141,24 @@ impl<'a> Progress<'a> {
         (0..tables.len()).any(is_same_side) || (0..links.len()).any(is_of_link)
     }
 
+    /// Whether something could still look up each of the tables that are stored. That doesn't have to be possible at the same time.
+    pub fn can_go_on(&self) -> bool {
+        let unfinished = self.unfinished();
+        let mut waiting = self.waiting.iter().filter(|table| !self.can_be_read_again(**table));
+        waiting.all(|table| unfinished.iter().any(|other| other != table && self.could_look_up(*other, *table)))
+    }
+
+    fn could_look_up(&self, table: usize, stored: usize) -> bool {
+        let Joins { tables, links, .. } = self.joins;
+        let keys = &self.stored(stored).expect("it waits").keys;
+        let is_of_link = |link: usize| {
+            let Link { left, right, keys: of_link, .. } = &links[link];
+            of_link == keys && (*right == stored && left.contains(&table) || *right == table && left.contains(&stored))
+        };
+        let is_same_side = tables[table].side == tables[stored].side && keys.is_subset(&self.joins.keys_of(table));
+        is_same_side || (0..links.len()).any(|link| !self.done.contains(&link) && is_of_link(link))
+    }
+
     /// If a table can mark the rows of a stored one, the link for that.
     pub fn marks(&self, table: usize, other: usize) -> Option<usize> {
         let link = self.joins.link_between(table, other)?;

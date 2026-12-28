@@ -38,6 +38,7 @@ mod next;
 mod progress;
 mod rule;
 mod running;
+mod search;
 mod separate;
 mod split;
 mod tree;
@@ -690,6 +691,30 @@ mod tests {
             (marks, rests, again) = (marks + new_marks, rests + new_rests, again + new_again);
         }
         assert!(marks > 100 && rests > 100 && again > 100, "{marks} {rests} {again}");
+    }
+
+    /// With these, the usual rule gets stuck, depending on how many rows the first tables turn out to have. Then any other order has to do.
+    #[test]
+    fn joins_where_the_rule_gets_stuck() {
+        let sizes = [("a", 1000), ("b", 100), ("c", 10_000), ("d", 5), ("e", 300), ("f", 40), ("g", 5000), ("h", 1)];
+        for from in [
+            "e FULL JOIN d ON e.x = d.x LEFT JOIN f ON d.x = f.x AND d.y = f.z LEFT JOIN c ON d.x < c.x FULL JOIN b ON f.y = b.y RIGHT JOIN h ON f.x = h.x AND f.z \
+             < h.z",
+            "d JOIN c ON d.y = c.y AND d.y = c.z JOIN h ON d.x = h.x ANTI JOIN a ON c.y = a.y SEMI JOIN f ON h.x = f.y FULL JOIN g ON d.x = g.x AND g.y > 5 LEFT \
+             JOIN e ON h.y = e.x SEMI JOIN b ON d.x = b.y AND d.y = b.z",
+            "h LEFT JOIN g ON h.x = g.y AND h.z < g.z JOIN f ON h.y = f.x SEMI JOIN b ON f.x < b.x AND f.y = b.z RIGHT JOIN d ON f.y = d.x LEFT JOIN c ON h.y = \
+             c.y AND c.y > 5 RIGHT JOIN a ON f.y = a.y AND a.y > 5",
+            "h FULL JOIN e ON h.y = e.y JOIN d ON h.x = d.x AND h.y = d.z ANTI JOIN a ON d.y = a.y AND d.z < a.z JOIN g ON d.y = g.y AND d.y = g.z FULL JOIN f ON \
+             g.y = f.x JOIN c ON f.y = c.y LEFT JOIN b ON h.y = b.y AND b.y > 5",
+        ] {
+            let mut state = 1u64;
+            let mut below = |n: usize| (random::next(&mut state) % n as u64) as usize;
+            for _ in 0..300 {
+                let joins = joins(from, &sizes);
+                let last = (below(3) == 0).then(|| below(joins.tables.len()));
+                all_stages(&joins, last, &mut below, from);
+            }
+        }
     }
 
     /// The range of a key in each table is known before anything is read, and what they have in common can be skipped by.

@@ -1,0 +1,150 @@
+# Generating code
+
+What papers say about compiling queries, what we measured, and what we tried and dropped. How it all works today is in the [overview](../architecture/overview.md), and how fast it is in [Benchmarks](../benchmarks.md).
+
+"M4" is Kuba's MacBook Air, and "Graviton5" the AWS machine, with 8 or 4 cores. Most scripts weren't kept.
+
+## What papers say
+
+**Generating machine code without LLVM saves compile time, and costs little speed:**
+
+- **Umbra on x86:** its own backend compiled TPC-H's queries 108 times faster than LLVM with `-O3`, and they ran 1.2 times slower. ([Kersten et al. 2021](https://doi.org/10.1007/s00778-020-00643-4), table 3)
+- **Umbra on ARM:** compiling often takes 1 to 5 ms, and 2.1 times as long on the M1's efficiency cores. ([Gruber et al. 2023](papers/bringing-compiling-databases-to-risc-architectures.pdf), section 5)
+- **TPDE,** a newer framework, does everything in a single pass. On ARM, all of TPC-DS took it 0.067 s to compile, and optimizing LLVM 7.3 s. The queries ran 13% longer. ([Schwarz et al. 2025](https://arxiv.org/abs/2505.22610), section 7.2)
+
+**A simple register allocator is enough for queries.** Keeping values in registers was Umbra's most important optimization, with 32% less execution time. A better allocator (linear scan) only gained 1% more. (Kersten et al., section 5.5) That's not true for all code: ordinary programs from TPDE took 1.8 times as long as with LLVM's `-O1`. (Schwarz et al., section 5.2.3)
+
+**What to look out for on ARM** (Gruber et al., section 4.2):
+
+- **A general IR hides useful instructions.** Umbra's has no multiply-add, so its ARM backend has to search for the pattern. Ours consists of ARM64 instructions.
+- **Memory ordering that's too strong is expensive.** With acquire and release for all loads and stores, TPC-H's Q1 took 188 instead of 79 ms on an M1.
+
+**Why we don't use callbacks.** In [LB2](papers/how-to-architect-a-query-compiler-revisited.pdf), operators call each other, and code comes out in a single pass. But that hides the loops of a pipeline in which function calls which. Ours are plain data, so they can be printed, changed, and run by a slow interpreter in tests.
+
+## Where the time goes
+
+**A kernel took 15 to 75 µs to generate,** and up to 300 if it was the first one in a process. Register allocation is most of it: 9 of 15 µs for a filter with two sums. Building the instructions took 2, and encoding them and getting memory the rest. (M4, 2026-12-23)
+
+**For Parquet files, our pipelines are the small part.** For a filter with two sums over 20M rows, all threads together needed 93 ms for decompressing, 2.5 for decoding and 12 for the pipeline. With delta-packed numbers, it was 13, 16 and 4. (M4, 2026-12-23, before Snappy got faster)
+
+## The shape of loops
+
+On the M4, on 2026-12-23, with queries written by hand before there was a compiler. (`jj file show -r 45a22871 poc/README.md`)
+
+- **Rows per step hardly matter.** 4, 8 and 16 were within 3% with two sums. With five, 16 was 5% slower, because it ran out of registers.
+- **The size of a batch hardly matters either.** Between 256 and 4,096 rows, it was about 5%. With 16,384, it was up to 9% slower than the best.
+- **A simple filter is limited by memory.** It read 110 GB/s with all cores, and a single one already got 73.
+- **A second loop only for the rows that pass** pays off if few do, or if much comes after the filter. With two sums, that was up to between 10 and 30% of the rows, and with five, up to between 50 and 90%. If only 1% pass, five sums took 10.6 instead of 34.7 ns per 100 rows.
+- **Prefetching only helps with large hash tables.** From 16 MB on, the size of the L2 cache, a group took 3.3 instead of 4.3 ns, and with 64 MB 5.0 instead of 7.4. With 8 MB or less, it was no faster. If all cores share the cache, the limit is probably lower.
+
+**What didn't help** (Graviton5, 2026-12-24):
+
+- **Leaving a step early after every condition,** instead of only after the first and the last one.
+- **Always using the code that leaves early.** Where 10% of the rows passed, it was 18% slower, because the CPU can't predict it. So it's only used if fewer than 1 in 64 did in the batch before.
+
+### Ways to group
+
+From the same prototype, with 20M rows in memory and 10 threads, in ms. "Adaptive" is close to what the engine does today:
+
+| Keys | Partition all rows | Own table first | Adaptive | One shared table |
+|---|---|---|---|---|
+| 1,000 groups | 16 | 4.5 | 4.7 | 110 |
+| 2M groups | 22 | 47 | 29 | 38 |
+| Half of the rows in one group | 38 | 34 | 34 | 802 |
+| All different | 45 | 71 | 53 | 71 |
+
+**The shared table** had its sums inside, changed with atomic instructions, so all threads fight over a common group. The [paper on shared tables](https://www.vldb.org/pvldb/vol19/p523-marcus.pdf) avoids that with "tickets", which we haven't tried.
+
+## What overflow checks cost
+
+- **Sums are free.** The low and high halves of the values are added up separately, so nothing can overflow on the way. That was as fast as adding them up without any check. (M4, 2026-12-23)
+- **Products are not.** `sum(p * (1 - q))` took 203 ns per 1,000 rows if the statistics prove that everything fits, and 1,489 if not. SIMD has no instruction for the product of two 64-bit numbers. (One core of a Graviton5, 2026-12-24)
+
+**Open:** JSON and CSV files have no statistics, so nearly everything needs a check. Would it help to try 32 bits first, and to fall back if that fails?
+
+## Lessons from the FNV project
+
+Kuba's `go-performance-experiment` is a hash function for Go, built by agents. FNV-1a goes byte by byte, and each one needs the result of the one before. The numbers are from its `log.md`, for 1 MiB on the M4, and we haven't measured them again.
+
+| Version | GB/s |
+|---|---|
+| Plain Go, and also assembly written by hand | 1.1 |
+| Bit-sliced, which is a new algorithm | 1.05 |
+| Two stages interleaved, for two pieces of the input | 2.1 |
+| Four stages, with `EOR3` and `PMULL` | 5.0 |
+| Its core split into two stages | 7.3 |
+| Tuned automatically | 8.2 |
+
+- **Better instructions alone gained nothing,** because each byte still waited 4 cycles for the last one. What helped was other math, where most of the work doesn't wait.
+- **Then, overlap mattered most.** The CPU can only look ahead so far, so work from several rounds was interleaved by hand.
+- **Special instructions only mattered after that.** Without `PMULL`, it was 40% slower, and without `EOR3` 7%.
+- **The order of instructions** changed the speed by up to 15%. A program tried 294 variants.
+- **Leaving out a part to see what it costs** was often misleading. Making it artificially independent of the others gave the right answer.
+
+**This only helps where the CPU waits for earlier results, and not for memory.** So Snappy was a good case for us, and a simple filter isn't one.
+
+**Measured on the M4,** in cycles: 1 for simple calculations with whole numbers, 3 for `MUL`, 1 for `MADD` through the number that it adds to, 2 for most of SIMD, and 4 to 5 for a load from the L1 cache. Per cycle, it does about 7.5 simple calculations, or 3.5 to 3.7 with SIMD. The L1 cache has 128 KB on performance cores and 64 on the others, and the L2 cache 16 and 4 MB.
+
+## Regular expressions
+
+**What others use:**
+
+- **DuckDB and ClickHouse use [RE2](https://github.com/google/re2).** Its automaton follows all ways to match at once. So it never takes exponential time, but can't say what a group matched. For that, RE2 has [other ways](https://github.com/google/re2/blob/main/re2/re2.cc), such as [trying one after the other](https://github.com/google/re2/blob/main/re2/bitstate.cc) with a bitmap of what has failed.
+- **DataFusion uses [Rust's `regex`](https://github.com/rust-lang/regex),** which works in a similar way. PostgreSQL has its own engine, and [warns](https://www.postgresql.org/docs/current/functions-matching.html) that some patterns can take very long.
+
+**Ours tries one way after the other,** in code that's made for the pattern. Only patterns that could take very long, such as `(a+)+$`, get a bitmap. Compared with RE2 on one core of a busy Graviton5, in ns per text (2026-12-24, `scripts/regex/compare.py`):
+
+| Texts | Pattern | RE2 | Ours |
+|---|---|---|---|
+| ClickBench's `Referer`, 86 bytes | ClickBench's, replace | 585 | 15 |
+| Lines of a log, 50 bytes | `[0-9]{4}-[0-9]{2}` | 49 | 3.6 |
+| | `(\w+)@\w+\.com`, extract | 167 | 42 |
+| Book reviews, 2 KB | `character.*plot.*ending` | 1,919 | 1,356 |
+| **Where RE2 is faster** | | | |
+| Book reviews, 2 KB | `^(\w+\W+)+zebra` | 3,654 | 7,893 |
+| | `[a-q][^u-z]{13}x` | 4,040 | 24,105 |
+| | `^(.*?,){11}P` | 3,869 | 65,871 |
+| | `(\w+) (\w+) (\w+)\W*$`, extract | 143 | 8,504 |
+
+- **We were faster on all 28 patterns that we chose first,** by 1.4 to 39 times. The slow ones come from a search for patterns that are hard for us.
+- **An automaton would help with all slow ones but the `extract`,** because they only ask whether there's a match. But it goes character by character, while our code can skip 16 at once in parts like `[^/]+`. For the `extract`, RE2 can start at the end of the text.
+- **Clearing the bitmap after every match was quadratic.** Replacing all matches of `(a+b)+` took 1,621 ns per byte in a text of 300 KB. Whatever has failed after the end of a match would fail again, so nearly all of it can stay. Now it's 5.8 for 3 MB, against 30 in RE2. For `a.*x|b`, RE2 is quadratic itself, and ours isn't.
+- **Unicode costs ASCII texts 4% on average** in patterns such as `\w+`. They have a version of the code that only knows ASCII, and leaves all other texts to a second one.
+
+**Tried and dropped:** a faster way for Russian, Chinese and Korean, which didn't help French, Greek, Arabic or Hindi. ClickBench's titles are mostly Russian, so that would have been tuning for a benchmark.
+
+## Other functions
+
+**`stddev` of floats adds up distances from a number close to the values,** and their squares. The usual way updates the average with each value. In a small test with a million floats, ours was as fast or faster (2026-12-25). The errors:
+
+| | The usual way | Ours |
+|---|---|---|
+| Normal values around a billion | 5e-8 | 3e-13 |
+| Growing values | 9e-5 | 4e-14 |
+
+Its weak spot is a huge first value: with 1e15 among values around 0, the error was up to 2e-5.
+
+**`median` sorts by the key and the value.** With few groups, a sample shows which rows are close to the middle, and only these are sorted: 45 instead of 121 ms with 100 groups. The other way is to group by both first, and count. With 8M rows on 4 threads, sorting took 60 to 70 ms of CPU time for whole numbers, and up to 245 for floats. Grouping took 95 before anything was sorted. It only wins with few different pairs, such as 17 ms for 1,000 of them. We don't do that yet. (2026-12-25)
+
+**Searching a whole page at once** for `LIKE '%google%'` was only about 8% faster than text by text. (M4, 2026-12-23)
+
+## JSON values of another type
+
+What if a query compares a field with a number, but a row has something else in it? Tried or read on 2026-12-25, and what we do is in the [clarifications](../clarifications.md#json):
+
+- **DuckDB 2.0.1** casts the value, and fails if it can't be a number.
+- **DataFusion 56** has no type for JSON. It can't even read a file where a field has objects in some lines and numbers in others.
+- **PostgreSQL** has two ways. In its path language, comparing `"foo"` with 0 is `unknown`, so that value is [left out](https://www.postgresql.org/docs/current/functions-json.html). With `jsonb` on both sides, all types have an [order](https://www.postgresql.org/docs/current/datatype-json.html): objects are the largest, then arrays, booleans, numbers, strings, and null.
+
+**Never measured:** how much memory queries over JSON values take, and such values in files on S3.
+
+## Faster builds
+
+**What helped,** in CPU time for the `compiler` library (2026-12-25): compiling the walk over the syntax tree only once took it from 139 to 109 s. Before, each of our visitors had its own copy, together 63% of the machine code. Less debug info and only 4 parts for each crate took it to 65 s.
+
+**Would splitting the `compiler` crate help?** After changing a constant in `joins/`, building it takes 44 s of CPU time with incremental builds, and all tests 60 s. Without them, it's 70 and 378 s. (Quiet Graviton5 with 4 cores, 2026-12-26)
+
+- **Incremental builds gain most,** but need several GB more for each workspace.
+- **Splitting off the kernels isn't enough.** They were nearly half of the lines, but only 10% of the machine code.
+- **A split that helps needs six crates instead of four:** plans and kernels at the bottom, the front end and the optimizer side by side above them, and the runtime on top.
+- **It's an open question for Kuba,** but not an urgent one.

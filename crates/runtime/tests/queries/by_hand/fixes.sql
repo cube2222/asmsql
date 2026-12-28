@@ -33,3 +33,5 @@ WITH offers AS (SELECT p_partkey, ps_supplycost, concat(p_name, ' (', s_name, ')
 SELECT count(*), count(n_name), max(t) FROM (SELECT s_acctbal AS x, s_nationkey AS k, s_name || '/' || coalesce(c_name, '-') AS t FROM supplier LEFT JOIN customer ON c_custkey = s_suppkey AND c_acctbal > 0) AS a JOIN region ON x > 1000 * r_regionkey LEFT JOIN nation ON n_nationkey = k AND n_regionkey = r_regionkey WHERE t LIKE '%7/%9'
 ;
 SELECT count(*), max(t), count(r_name) FROM (SELECT s_acctbal AS x, s_name || '/' || n_name AS t FROM supplier JOIN nation ON s_nationkey = n_nationkey) AS a JOIN customer ON x > c_acctbal + 10000 FULL JOIN region ON r_regionkey = c_nationkey WHERE t LIKE '%7/%A' OR r_regionkey = 3
+;
+WITH t(d) AS (SELECT CAST(x AS DOUBLE) FROM (VALUES ('-25240886.583138626'), ('33898.85657903711'), ('0.12345678901234567')) v(x)) SELECT d, d = -25240886.583138626, d IN (33898.85657903711, -25240886.583138626), d >= 0.12345678901234567 AND d <= 0.12345678901234567 FROM t ORDER BY d

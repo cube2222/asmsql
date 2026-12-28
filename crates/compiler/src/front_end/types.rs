@@ -96,9 +96,22 @@ fn converted_float(value: Expr, ty: Type) -> Expr {
     if is_null(&value) {
         return Expr::null(ty);
     }
-    match constant(&value).and_then(|number| closest(number, value.ty, ty)) {
+    match constant(&value).and_then(|number| exactly_converted(number, value.ty, ty)) {
         Some(number) => Expr::constant(number, ty),
         None => value.convert(ty),
+    }
+}
+
+/// The same as [`closest`] for a constant. With more than about 15 digits, dividing the digits of a decimal rounds twice, so the result can be the float next to
+/// the closest one. Then `x = 25240886.583138626` wouldn't find the float that's printed like this.
+fn exactly_converted(number: i64, from: Type, to: Type) -> Option<i64> {
+    const EXACT: u64 = 1 << f64::MANTISSA_DIGITS;
+    match from {
+        Type::Decimal { scale, .. } if to.is_float() && number.unsigned_abs() > EXACT => {
+            let float: f64 = format!("{number}e-{scale}").parse().expect("it's a number");
+            closest(float.to_bits() as i64, Type::Float64, to)
+        }
+        _ => closest(number, from, to),
     }
 }
 

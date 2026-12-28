@@ -69,6 +69,7 @@ CASES = [
     ("numbers: the same from floats", "SELECT CAST(CAST(2.5 AS DOUBLE PRECISION) AS INTEGER), CAST(CAST(1.5 AS DOUBLE PRECISION) AS INTEGER), CAST(CAST(-2.5 AS DOUBLE PRECISION) AS INTEGER)"),
     ("numbers: 1e300 to FLOAT", "SELECT CAST(CAST(1e300 AS DOUBLE PRECISION) AS REAL)"),
     ("numbers: FLOAT = 0.1", "SELECT f = 0.1 FROM (SELECT CAST(0.1 AS REAL) AS f) t"),
+    ("numbers: a float = the decimal that it's printed as", "SELECT x = 25240886.583138626 FROM (SELECT CAST('25240886.583138626' AS DOUBLE PRECISION) AS x) t"),
     ("numbers: float overflow", "SELECT x * x FROM (SELECT CAST(1e200 AS DOUBLE PRECISION) AS x) t"),
     ("numbers: true = 1", "SELECT b = 1 FROM (SELECT true AS b) t"),
     ("numbers: sum of true", "SELECT sum(b) FROM (VALUES (true), (false), (true)) t(b)"),

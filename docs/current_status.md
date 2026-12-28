@@ -4,17 +4,19 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 ## Action plan
 
-**We're in a pause since 2026-12-28, and nothing is running.** Kuba says when it goes on. A larger machine comes first, with 8 cores and 32 GB.
+**Development is paused since 2026-12-28,** and Kuba says when it goes on. A larger machine comes first, with 8 cores and 32 GB.
 
-**What's where:** the newest state is checked out in the main folder. It has four pieces that aren't on `main` yet, because the whole test suite never ran on them together: the memory of the Parquet reader, fewer threads if memory is scarce, `array_agg(DISTINCT x)` in any order, and the stored results of DuckDB.
+**Running now:** a subagent writes the architecture page on joins and subqueries, in the workspace `joins`.
+
+**The state of `main`:** it has everything that's finished. But the whole test suite last passed at `0bed351b`. Since then, only the affected tests ran on each merge, and nothing ran on the last four pieces together: the memory of the Parquet reader, fewer threads if memory is scarce, `array_agg(DISTINCT x)` in any order, and the stored results of DuckDB.
 
 **Next, in this order:**
 
-1. **Run the whole suite,** and push to `main` if it passes: `scripts/heavy.sh scripts/test.sh`. The last commit that passed all of it is `0bed351b`. If something fails, fix it on top.
+1. **Run the whole suite:** `scripts/heavy.sh scripts/test.sh`. If something fails, fix it on top.
 2. **Finish three pieces,** each with its workdoc:
-   - Subqueries over long lists take far too much memory. Not started.
-   - `LEFT JOIN`s with a condition about one side are slow. The code is written.
-   - `CASE` with many `WHEN`s takes long to plan. Nearly finished.
+   - [Subqueries over long lists](workdocs/subqueries-over-long-lists.md) take far too much memory. Not started.
+   - [`LEFT JOIN`s with a condition about one side](workdocs/left-join-about-one-side.md) are slow. The code is written.
+   - [`CASE` with many `WHEN`s](workdocs/case-with-many-whens.md) takes long to plan. Nearly finished.
 3. **A long run of all random tests** with new seeds, about 45 minutes. First find out why `random_different_values` needs up to 3 GB for a table with 1,000 rows.
 4. **Rename `Text` to `Bytes`,** the 16 bytes for a string, a list or JSON. And add tests for three older fixes that have none: `498fd9c4` (constants in registers), `426fc2cc` (casting text to decimals) and `903423c6` (conditions with text functions over several tables).
 5. **A full benchmark.** On the new machine, DuckDB and DataFusion have to be measured again first, which takes over an hour. Three questions are left for it:
@@ -23,9 +25,9 @@ Only the action plan, and where things are in the code. The main agent keeps bot
    - Did joins or `CASE` get slower because of step 2?
 6. **SQLStorm** with 1,000 random queries, 30 to 40 minutes. In the last run, only we had a result for 37 of them, and we don't know why for 35. The script prints DuckDB's reasons as totals now.
 7. **[Two experiments with stored results](old/20261226-stored-results.md#plan-two-experiments):** passing them on without storing them, and possibly kernels that work directly on rows.
-8. **Calculated patterns for `LIKE`, and `~` and `!~`.**
+8. **[Calculated patterns for `LIKE`, and `~` and `!~`](workdocs/calculated-patterns.md).**
 
-**Also open: the rest of the cleanup of the documents,** which are the old notes and the architecture pages. Kuba says when.
+**Next to that: the [rest of the cleanup](workdocs/docs-cleanup.md) of the documents.** The page on joins and subqueries is a sample. If Kuba likes it, the others follow, and then `docs/old` gets emptied.
 
 **Later, without an order:**
 

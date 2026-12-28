@@ -1877,6 +1877,46 @@ fn conditions_that_fail() {
     }
 }
 
+/// Conditions about just one side that fail. They become a part of the key, and still only matter if the row has a match otherwise.
+#[test]
+fn conditions_about_one_side_that_fail() {
+    for bad in [None, Some(0), Some(ROWS - 1)] {
+        for (name, engine) in joining_with(&with_a_bad_row(bad)) {
+            for (condition, value) in [
+                ("x * 3 - 5 > 30", "k * 3 - 5 > 30"), ("s::BIGINT >= 10 AND row % 3 > 0", "k >= 10 AND row % 3 > 0"),
+                // We can't tell for which rows the first part fails.
+                ("x * (a.few + 3) > 30 AND s::BIGINT > 50", "k * (a.few + 3) > 30 AND k > 50"),
+            ] {
+                for sql in [
+                    "SELECT count(*), sum(row), sum(o.few) FROM a LEFT JOIN OTHER o ON ON_KEY AND CONDITION", "SELECT count(*), sum(row), sum(o.few) FROM OTHER o RIGHT JOIN a ON ON_KEY AND CONDITION",
+                    "SELECT count(*), sum(row), sum(o.few) FROM a FULL JOIN OTHER o ON ON_KEY AND CONDITION", "SELECT count(*), sum(row), sum(o.few) FROM OTHER o FULL JOIN a ON ON_KEY AND CONDITION",
+                    "SELECT count(*), sum(row) FROM a ANTI JOIN OTHER o ON ON_KEY AND CONDITION", "SELECT count(*), sum(row) FROM a SEMI JOIN OTHER o ON ON_KEY AND CONDITION",
+                    "SELECT count(*), sum(row) FROM a WHERE row = 77 OR EXISTS (SELECT * FROM OTHER o WHERE ON_KEY AND CONDITION)",
+                ] {
+                    // The last one has no equality, so everything is a match.
+                    for (key, is_equality) in [("a.few = o.few", true), ("nullif(a.few, 3) IS NOT DISTINCT FROM nullif(o.few, 0)", true), ("o.few < 100", false)] {
+                        for (other, has_bad) in [("c", false), ("empty", false), ("bad_too", true)] {
+                            let run = |condition: &str| engine.query(&sql.replace("OTHER", other).replace("ON_KEY", key).replace("CONDITION", condition)).map(|result| rows(&result));
+                            let context = || format!("{sql} with {key}, {condition} and {other}, {name}, and {bad:?} is bad");
+                            let fails = bad.is_some() && if is_equality { has_bad } else { other != "empty" };
+                            // Another part of the condition can rule out the row before that.
+                            let can_be_fine = condition.contains("row %") && bad == Some(0);
+                            match run(condition) {
+                                Ok(result) => {
+                                    assert!(!fails || can_be_fine, "{} should fail", context());
+                                    assert_eq!(result, run(value).unwrap(), "{}", context());
+                                }
+                                Err(Error::Compiler(error)) if error.is_about_row() => assert!(fails, "{}: {error}", context()),
+                                Err(error) => panic!("{}: {error}", context()),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Both at once: a condition rules out a row whose key can't be calculated, and fails for another row, which has no match.
 #[test]
 fn keys_and_conditions_that_fail() {

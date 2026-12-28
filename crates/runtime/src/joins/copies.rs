@@ -266,12 +266,12 @@ impl<'a, S: Sink> Worker<'a, S> {
                 // Keys have the numbers of their rows.
                 let [before, after] = &mut self.steps[number..number + 2] else { unreachable!("there's a step after each branch") };
                 if is_checked {
-                    after.count = before.count;
-                    after.scanned.clone_from(&before.scanned);
-                    after.without_scanned = before.without_scanned;
-                    after.rows[..number].clone_from_slice(&before.rows[..number]);
-                    after.rows[number].clone_from(&self.branches[number].keys);
-                    self.check(source, number, None)?;
+                    let BranchBuffers { keys, matches, .. } = &mut self.branches[number];
+                    matches.of_rows(keys);
+                    matches.leave_out(table.rows as u32);
+                    after.pick(before, &matches.copies, 0..number);
+                    std::mem::swap(&mut after.rows[number], &mut matches.rows);
+                    self.check(source, number)?;
                 } else {
                     std::mem::swap(before, after);
                     std::mem::swap(&mut after.rows[number], &mut self.branches[number].keys);
@@ -300,11 +300,14 @@ impl<'a, S: Sink> Worker<'a, S> {
                     if !matches.next(keys, starts) {
                         break;
                     }
+                    if has_filter {
+                        matches.leave_out(table.rows as u32);
+                    }
                     let [before, after] = &mut self.steps[number..number + 2] else { unreachable!("there's a step after each branch") };
                     after.pick(before, &matches.copies, 0..number);
                     std::mem::swap(&mut after.rows[number], &mut matches.rows);
                     if has_filter {
-                        self.check(source, number, Some(()))?;
+                        self.check(source, number)?;
                     }
                     if self.steps[number + 1].count > 0 {
                         self.copy(source, number + 1)?;
@@ -327,34 +330,26 @@ impl<'a, S: Sink> Worker<'a, S> {
         Ok(())
     }
 
-    /// Only keeps the matches of a branch that pass its condition. `are_copies` tells whether a combination can have several.
-    fn check(&mut self, source: &mut dyn Columns, number: usize, are_copies: Option<()>) -> Result<()> {
-        let Branch { table, is_single, .. } = &self.shared.branches[number];
+    /// Only keeps the matches of a branch that pass its condition.
+    fn check(&mut self, source: &mut dyn Columns, number: usize) -> Result<()> {
+        let is_single = self.shared.branches[number].is_single;
         let BranchBuffers { matches, checker, passed, unused, .. } = &mut self.branches[number];
         let after = &mut self.steps[number + 1];
         let (batch, checker) = (&mut self.batch, checker.as_mut().expect("there's a condition"));
         let rows = checker.run(&mut |position| batch.column(source, position), after)?;
         let marks = self.shared.marks.as_ref().filter(|_| number == 0);
         for row in rows {
-            let of_table = after.rows[number][*row as usize];
-            // If nothing has the same key, there's nothing to check.
-            if of_table == table.rows as u32 {
-                continue;
-            }
-            let copy = are_copies.map_or(*row, |()| matches.copies[*row as usize]) as usize;
+            let copy = matches.copies[*row as usize] as usize;
             passed[copy] = (passed[copy] + 1).min(2);
-            if *is_single && passed[copy] > 1 {
+            if is_single && passed[copy] > 1 {
                 return Err(compiler::Error::SeveralRows.into());
             }
             if let Some(marks) = marks {
-                marks.add_row(of_table);
+                marks.add_row(after.rows[number][*row as usize]);
             }
         }
-        if rows.len() < after.count || after.rows[number].contains(&(table.rows as u32)) {
-            // Those without any match are added later.
-            let is_match = |row: &&u32| after.rows[number][**row as usize] != table.rows as u32;
-            let rows: Vec<u32> = rows.iter().filter(is_match).copied().collect();
-            after.keep(&rows, 0..number + 1, unused);
+        if rows.len() < after.count {
+            after.keep(rows, 0..number + 1, unused);
         }
         Ok(())
     }

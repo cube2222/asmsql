@@ -86,6 +86,30 @@ impl Matches {
         self.row = keys.first().map_or(0, |key| starts[*key as usize] as u64);
     }
 
+    /// All of them at once, for keys that have the numbers of their rows.
+    pub fn of_rows(&mut self, keys: &[u32]) {
+        self.copies.clear();
+        self.copies.extend(0..keys.len() as u32);
+        self.rows.clear();
+        self.rows.extend_from_slice(keys);
+    }
+
+    /// Leaves out the row that stands for no match. A condition about pairs could fail for it.
+    pub fn leave_out(&mut self, no_row: u32) {
+        if !self.rows.contains(&no_row) {
+            return;
+        }
+        // The CPU couldn't predict which of them these are.
+        let mut len = 0;
+        for i in 0..self.rows.len() {
+            (self.copies[len], self.rows[len]) = (self.copies[i], self.rows[i]);
+            len += (self.rows[i] != no_row) as usize;
+        }
+        for list in [&mut self.copies, &mut self.rows] {
+            list.truncate(len);
+        }
+    }
+
     /// Finds the next rows, but not more than a batch. Returns false if there are none left.
     pub fn next(&mut self, keys: &[u32], starts: &[u32]) -> bool {
         if self.at as usize >= keys.len() {

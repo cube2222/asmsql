@@ -130,7 +130,7 @@ impl<'a> Checker<'a> {
     /// Returns which of these rows pass, by their positions. If they are sorted, they already have to be in the right range.
     pub fn run(&mut self, scan: &mut dyn FnMut(usize) -> Result<ColumnBatch>, rows: &Combinations) -> Result<&[u32]> {
         let Checker { filter, positions, every, .. } = self;
-        let Some((filter, batch, picked)) = filter else { return Ok(&every[..rows.count]) };
+        let Some((filter, batch, picked)) = filter.as_mut().filter(|_| rows.count > 0) else { return Ok(&every[..rows.count]) };
         let mut joined = JoinedBatch { sources: &filter.sources, scan, rows, picked, positions };
         let left = unsafe { batch.start(&mut joined, rows.count, &NO_STATE)? };
         batch.end(left);
@@ -176,6 +176,8 @@ impl<'a> Checker<'a> {
     /// Finds out which rows have a match that passes. Each one has a position in the scan, and the number of the key that it matches.
     pub fn any(&mut self, scan: &mut dyn FnMut(usize) -> Result<ColumnBatch>, rows: &[u32], keys: &[u32]) -> Result<&[bool]> {
         let (mut pairs, mut matches, mut has_match) = (std::mem::take(&mut self.pairs), std::mem::take(&mut self.matches), std::mem::take(&mut self.has_match));
+        // After an error, a thread may still go on with other rows, and then nobody has put this back.
+        pairs.rows.resize(self.check.tables, vec![]);
         has_match.clear();
         has_match.resize(rows.len(), false);
         pairs.count = rows.len();

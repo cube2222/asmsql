@@ -9,7 +9,7 @@ use super::{
     pack,
 };
 use crate::{Bounds, Check, ColumnType, Loop, Pipeline, Step, Value, hash};
-use backend::{BitRange, Builder, Cond, D2, Label, P, Q, S4, Val, Var, X};
+use backend::{BitRange, Builder, Cond, D, D2, Label, P, Q, S4, Val, Var, X};
 use std::{
     array::from_fn,
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -42,6 +42,8 @@ enum Total {
     Count { parts: Vec<Var<S4>>, slots: Vec<usize> },
     Sum { parts: Vec<Var<D2>>, slot: usize },
     FloatSum { parts: Vec<Var<D2>>, slot: usize },
+    FloatProduct { parts: Vec<Var<D2>>, slot: usize },
+    Bits { parts: Vec<Var<D2>>, slot: usize, is_xor: bool },
     Extreme { best: Best, slot: usize, start: i64, largest: bool },
 }
 
@@ -258,10 +260,10 @@ impl Generator<'_> {
         // For each result, how many vectors are added to it per step. With as many parts, none of them has to
         // wait for another one.
         let useful = |step: &Step| match step {
-            Step::Sum { .. } | Step::SumLow { .. } | Step::SumHigh { .. } => GROUPS,
+            Step::Sum { .. } | Step::SumLow { .. } | Step::SumHigh { .. } | Step::CombineBits { .. } => GROUPS,
             Step::Extreme { value, .. } => if self.bounds(*value).is_narrow() { GROUPS } else { 2 * GROUPS },
             // Each addition waits for the one before it for several cycles.
-            Step::SumFloats { .. } => 2 * GROUPS,
+            Step::SumFloats { .. } | Step::MultiplyFloats { .. } => 2 * GROUPS,
             _ => 0,
         };
         let useful: Vec<usize> = self.body.steps.iter().map(useful).chain(counts.iter().map(|_| GROUPS)).collect();
@@ -277,6 +279,15 @@ impl Generator<'_> {
                 Step::SumFloats { slot, .. } => {
                     let parts = (0..most).map(|_| self.f.variable(zero)).collect();
                     self.totals.push(Total::FloatSum { parts, slot });
+                }
+                Step::MultiplyFloats { slot, .. } => {
+                    let one = self.f.constant::<D2>([1f64.to_bits(); 2]);
+                    let parts = (0..most).map(|_| self.f.variable(one)).collect();
+                    self.totals.push(Total::FloatProduct { parts, slot });
+                }
+                Step::CombineBits { slot, is_xor, .. } => {
+                    let parts = (0..most.min(GROUPS)).map(|_| self.f.variable(zero)).collect();
+                    self.totals.push(Total::Bits { parts, slot, is_xor });
                 }
                 Step::Extreme { value, slot, start, largest } => {
                     let best = if self.bounds(value).is_narrow() {
@@ -553,6 +564,13 @@ impl Generator<'_> {
                     }
                     continue;
                 }
+                Step::MultiplyFloats { value, slot } | Step::CombineBits { value, slot, .. } => {
+                    for (g, group) in values[value].into_iter().enumerate() {
+                        let active = self.calculator().both(active[g], group.valid);
+                        self.combine(g, group.lanes, active, *slot);
+                    }
+                    continue;
+                }
                 Step::Slot { out, slot } => {
                     let lanes = Lanes::Wide([self.slots[slot].fixed(); 2]);
                     (out, [Group { lanes, valid: None }; GROUPS])
@@ -792,6 +810,32 @@ impl Generator<'_> {
         }
     }
 
+    /// The same for products of floats, and for bits.
+    fn combine(&mut self, group: usize, lanes: Lanes, active: Active, slot: usize) {
+        let total = self.totals.iter().find_map(|t| match t {
+            Total::FloatProduct { parts, slot: s } if *s == slot => Some((parts.clone(), None)),
+            Total::Bits { parts, slot: s, is_xor } if *s == slot => Some((parts.clone(), Some(*is_xor))),
+            _ => None,
+        });
+        let (parts, of_bits) = total.expect("there is one for each step");
+        let mut calculator = self.calculator();
+        let lanes = calculator.wide(lanes);
+        let lanes = match (of_bits, active) {
+            (Some(_), _) => calculator.wide_or_zero(lanes, active),
+            (None, None) => lanes,
+            (None, Some(active)) => {
+                let masks = calculator.wide_mask(active);
+                let one = calculator.f.constant::<D2>([1f64.to_bits(); 2]);
+                from_fn(|i| calculator.f.select(masks[i], lanes[i], one))
+            }
+        };
+        for (i, lanes) in lanes.into_iter().enumerate() {
+            let part = parts[(group * 2 + i) % parts.len()];
+            let next = combined(self.f, part.fixed(), lanes, of_bits);
+            self.f.set(part, next);
+        }
+    }
+
     fn sum_halves(&mut self, group: usize, lanes: Lanes, active: Active, slot: usize, high: bool) {
         let sum = self.part_of_sum(group, slot);
         let mut calculator = self.calculator();
@@ -858,6 +902,28 @@ impl Generator<'_> {
                     f.str_d(after, state, offset);
                     continue;
                 }
+                Total::FloatProduct { parts, slot } => {
+                    let all = combined_parts(f, &parts, None);
+                    let (state, offset) = address(f, state, slot * 8);
+                    // See `Merge::MultiplyFloats`.
+                    let (before, one) = (f.ldr_x(state, offset), f.constant::<X>(1f64.to_bits()));
+                    let before = f.add_x(before, one);
+                    let before = f.fmov_d_x(before).cast::<D2>();
+                    let after = f.fmul_2d(before, all).cast::<D>();
+                    let after = f.fmov_x_d(after);
+                    let after = f.sub_x(after, one);
+                    f.str_x(after, state, offset);
+                    continue;
+                }
+                Total::Bits { parts, slot, is_xor } => {
+                    let all = combined_parts(f, &parts, Some(is_xor)).cast::<D>();
+                    let all = f.fmov_x_d(all);
+                    let (state, offset) = address(f, state, slot * 8);
+                    let before = f.ldr_x(state, offset);
+                    let after = if is_xor { f.eor_x(before, all) } else { f.orr_x(before, all) };
+                    f.str_x(after, state, offset);
+                    continue;
+                }
                 Total::Extreme { best, slot, start, largest } => {
                     let best = best.finish(f, largest);
                     let start = f.constant::<X>(start as u64);
@@ -878,6 +944,23 @@ impl Generator<'_> {
             }
         }
     }
+}
+
+/// Multiplies floats, or combines numbers bit by bit if it says whether that's with an exclusive or.
+fn combined(f: &mut Builder, a: Val<D2>, b: Val<D2>, of_bits: Option<bool>) -> Val<D2> {
+    match of_bits {
+        None => f.fmul_2d(a, b),
+        Some(true) => f.eor(a, b),
+        Some(false) => f.orr(a, b),
+    }
+}
+
+/// The same for both lanes of all parts. The result is in the first lane.
+fn combined_parts(f: &mut Builder, parts: &[Var<D2>], of_bits: Option<bool>) -> Val<D2> {
+    let first = f.get(parts[0]);
+    let all = parts[1..].iter().fold(first, |all, part| combined(f, all, part.fixed(), of_bits));
+    let moved = f.ext_16b(all.cast(), all.cast(), 8);
+    combined(f, all, moved.cast(), of_bits)
 }
 
 impl Best {

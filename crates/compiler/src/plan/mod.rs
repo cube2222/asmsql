@@ -16,7 +16,7 @@ mod ranks;
 mod types;
 mod windows;
 
-pub use aggregates::{Aggregate, BestRow, Spread, TextOfRows, collected, with_sorted_texts};
+pub use aggregates::{Aggregate, BestRow, OfPairs, Spread, TextOfRows, collected, with_sorted_texts};
 pub use change::{Copied, Kept, Numbering};
 pub use expr::{Expr, ExprKind, PLACES_IN_MORSEL, either_bounds, extreme_bounds};
 pub use facts::{Column, Estimate, Facts, Schema, UnsupportedColumn};

@@ -1,6 +1,6 @@
 //! Turns expressions in SQL into typed ones.
 
-use super::{Columns, Output, best_rows::{self, Which}, days, grouping::Keys, intervals, json, level::Level, lists, outside::is_name, quantiles::{self, Quantiles}, sort_key, subqueries::{self, Around}, tables::TableScope, types, unnest, unsupported, windows};
+use super::{Columns, Output, best_rows::{self, Which}, days, grouping::Keys, intervals, json, level::Level, lists, outside::is_name, pairs, quantiles::{self, Quantiles}, sort_key, subqueries::{self, Around}, tables::TableScope, types, unnest, unsupported, windows};
 use crate::{
     Aggregate, Arithmetic, CalculatedLike, CalculatedRegex, Case, Comparison, ConstantText, Error, Expr, ExprKind, FloatFunction, Regex, Result, RowFunction, SortKey, Spread, TextFunction, TextOfRows, Trim, Type, json_values::Form, parse_text,
     text::cannot_convert,
@@ -897,11 +897,16 @@ fn spread(name: &str) -> Option<Spread> {
     Some(Spread { of_sample, is_root })
 }
 
+/// Whether an aggregate is 0 and not null if there are no values.
+pub fn is_count(function: &ast::Function) -> bool {
+    ["count", "count_if", "countif", "regr_count", "approx_count_distinct", "approx_distinct"].contains(&&function.name.to_string().to_lowercase()[..])
+}
+
 /// Not if it's a window function, which has a value for each row.
 pub fn is_aggregate(function: &ast::Function) -> bool {
     let name = function.name.to_string().to_lowercase();
-    let is_known = ["count", "sum", "avg", "min", "max", "string_agg", "array_agg", "list", "bool_and", "every", "bool_or", "count_if", "countif"].contains(&&name[..]);
-    function.over.is_none() && (is_known || spread(&name).is_some() || Which::of(&name).is_some() || quantiles::Which::of(&name).is_some())
+    let is_known = ["sum", "avg", "min", "max", "string_agg", "array_agg", "list", "bool_and", "every", "bool_or", "bit_and", "bit_or", "bit_xor", "product"].contains(&&name[..]);
+    function.over.is_none() && (is_known || is_count(function) || spread(&name).is_some() || Which::of(&name).is_some() || quantiles::Which::of(&name).is_some() || pairs::Which::of(&name).is_some())
 }
 
 /// What an aggregate is calculated from.
@@ -917,6 +922,9 @@ enum ResultOf {
     /// It's the number of microseconds in an interval, as a float.
     Interval,
     Quantiles(Quantiles),
+    Correlation,
+    /// It's `-1 - value`, which has the opposite bits.
+    OppositeBits,
     /// It's a [key](lists::sort_key_with_list) for a list with values of this type.
     SortKey(Type),
     /// The same for what was [collected](lists::as_collected) for a list.
@@ -937,6 +945,8 @@ impl Aggregates {
         match self.result {
             ResultOf::Itself | ResultOf::Quantiles(_) => value,
             ResultOf::Interval => types::converted_float(value, Type::Interval),
+            ResultOf::Correlation => pairs::limited(value),
+            ResultOf::OppositeBits => opposite_bits(value),
             ResultOf::SortKey(of) => lists::of_sort_key(value, of),
             ResultOf::Items(of) => lists::of_items(value, of),
         }
@@ -965,6 +975,10 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Sc
     }
     if let Some(which) = quantiles::Which::of(&name) {
         return quantiles::aggregates(expr, function, list, which, scope).map(|(parts, quantiles)| Aggregates { parts, result: ResultOf::Quantiles(quantiles) });
+    }
+    if let Some(which) = pairs::Which::of(&name) {
+        let result = if which.is_correlation() { ResultOf::Correlation } else { ResultOf::Itself };
+        return pairs::aggregate(expr, function, list, which, scope).map(|aggregate| Aggregates { parts: vec![aggregate], result });
     }
     let [FunctionArg::Unnamed(argument)] = &list.args[..] else { return unsupported(expr) };
     let (name, is_distinct) = (function.name.to_string(), list.duplicate_treatment == Some(ast::DuplicateTreatment::Distinct));
@@ -1004,6 +1018,21 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Sc
     let mut is_interval = false;
     let aggregate = match &name[..] {
         "count" => Aggregate::Count(value?),
+        // The exact number is as good as an approximation can be.
+        "approx_count_distinct" | "approx_distinct" => return Ok(Aggregates::new(vec![Aggregate::Distinct(Box::new(Aggregate::Count(value?)))])),
+        "product" => of_numbers(&|of| Aggregate::Product(if of.ty.is_float() { of } else { of.convert(Type::Float64) }), value?, &[])?,
+        "bit_and" | "bit_or" | "bit_xor" => {
+            let value = value?;
+            if !matches!(value.ty, Type::Int32 | Type::Int64) {
+                return unsupported(format!("`{expr}`, because it's of {}", value.ty));
+            }
+            // A bit is in all of them if none has the opposite one.
+            let (value, result) = if name == "bit_and" { (opposite_bits(value), ResultOf::OppositeBits) } else { (value, ResultOf::Itself) };
+            let aggregate = Aggregate::Bits { of: value, is_xor: name == "bit_xor" };
+            // For the others, it makes no difference how often a value comes.
+            let parts = vec![if is_distinct && name == "bit_xor" { Aggregate::Distinct(Box::new(aggregate)) } else { aggregate }];
+            return Ok(Aggregates { parts, result });
+        }
         "sum" => of_numbers(&Aggregate::Sum, value?, &[Type::Boolean, Type::Interval])?,
         "avg" => {
             let value = value?;
@@ -1024,6 +1053,12 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Sc
     };
     let aggregates = Aggregates::new(vec![if is_distinct { Aggregate::Distinct(Box::new(aggregate)) } else { aggregate }]);
     Ok(if is_interval { Aggregates { result: ResultOf::Interval, ..aggregates } } else { aggregates })
+}
+
+/// `-1 - value`, which always fits.
+fn opposite_bits(value: Expr) -> Expr {
+    let ty = value.ty;
+    Expr::arithmetic(Arithmetic::Subtract, Expr::constant(-1, ty), value, ty)
 }
 
 /// The value of an aggregate if the row passes its filter. No aggregate counts nulls, so these can take the place of what's left out.

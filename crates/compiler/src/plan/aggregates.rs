@@ -11,6 +11,22 @@ pub struct Spread {
     pub is_root: bool,
 }
 
+/// What's asked about pairs of numbers, `x` and `y`. All of these are floats with 64 bits, and null without any pairs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum OfPairs {
+    /// The sum of the products of their distances from the averages: of `x` with itself, of both, or of `y` with itself.
+    Products(usize),
+    /// The second one of these for each pair. If they are only some of those that it should be about, it's a bit larger, and there have to be two of them.
+    Covariance { of_sample: bool },
+    /// From -1 to 1. Null if one of them is always the same.
+    Correlation,
+    /// The line that's closest to all pairs, in the direction of `y`: how steep it is, and where `x` is 0. Null if `x` is always the same.
+    Slope,
+    Intercept,
+    /// The square of the correlation. It's 1 if only `y` is always the same.
+    Determination,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Aggregate {
     CountRows,
@@ -23,6 +39,12 @@ pub enum Aggregate {
     Max(Expr),
     /// How far the values are from their average. That's a float with 64 bits, and null if there are too few values.
     Spread { of: Expr, kind: Spread },
+    /// Something about `x` and `y`, which are floats with 64 bits. Either both of them are null or none.
+    Pairs { of: Box<[Expr; 2]>, kind: OfPairs },
+    /// The product of floats with 64 bits, and null if there are no values.
+    Product(Expr),
+    /// All numbers, combined bit by bit: a bit is set if it is in any of them, or in an odd number of them. Null if there are none.
+    Bits { of: Expr, is_xor: bool },
     /// What's at this place if all values are sorted, for medians and other quantiles.
     Ranked { of: Expr, rank: Rank },
     /// The value that comes most often. Of several ones, it's the smallest or the largest one.
@@ -95,17 +117,18 @@ impl Aggregate {
             Aggregate::Sum(Expr { ty: Type::Decimal { scale, .. }, .. }) => Type::Decimal { digits: 38, scale: *scale },
             Aggregate::Sum(Expr { ty: ty @ (Type::Float64 | Type::Interval), .. }) => *ty,
             Aggregate::CountRows | Aggregate::Count(_) | Aggregate::Sum(_) => Type::Int64,
-            Aggregate::Average(_) | Aggregate::Spread { .. } | Aggregate::Ranked { rank: Rank::Between(_), .. } => Type::Float64,
-            Aggregate::Min(value) | Aggregate::Max(value) | Aggregate::Ranked { of: value, .. } | Aggregate::MostOften { of: value, .. } => value.ty,
+            Aggregate::Average(_) | Aggregate::Spread { .. } | Aggregate::Pairs { .. } | Aggregate::Product(_) | Aggregate::Ranked { rank: Rank::Between(_), .. } => Type::Float64,
+            Aggregate::Min(value) | Aggregate::Max(value) | Aggregate::Bits { of: value, .. } | Aggregate::Ranked { of: value, .. } | Aggregate::MostOften { of: value, .. } => value.ty,
         }
     }
 
-    /// What it's about, unless it only counts rows.
+    /// What it's about, unless it only counts rows. If it's about pairs, that's the first one of them.
     pub fn value(&self) -> Option<&Expr> {
         match self {
             Aggregate::CountRows => None,
-            Aggregate::Count(value) | Aggregate::Sum(value) | Aggregate::Average(value) | Aggregate::Min(value) | Aggregate::Max(value) => Some(value),
-            Aggregate::Spread { of, .. } | Aggregate::Ranked { of, .. } | Aggregate::MostOften { of, .. } => Some(of),
+            Aggregate::Count(value) | Aggregate::Sum(value) | Aggregate::Average(value) | Aggregate::Min(value) | Aggregate::Max(value) | Aggregate::Product(value) => Some(value),
+            Aggregate::Pairs { of, .. } => Some(&of[0]),
+            Aggregate::Spread { of, .. } | Aggregate::Bits { of, .. } | Aggregate::Ranked { of, .. } | Aggregate::MostOften { of, .. } => Some(of),
             Aggregate::Distinct(of) => of.value(),
             Aggregate::Concat(of) => Some(&of.text),
             Aggregate::Best(of) => Some(&of.value),
@@ -119,7 +142,8 @@ impl Aggregate {
             Aggregate::Best(of) => (&of.order[..], of.when.as_ref()),
             _ => (&[][..], None),
         };
-        self.value().into_iter().chain(order.iter().map(|key| &key.expr)).chain(when).collect()
+        let second = if let Aggregate::Pairs { of, .. } = self { Some(&of[1]) } else { None };
+        self.value().into_iter().chain(second).chain(order.iter().map(|key| &key.expr)).chain(when).collect()
     }
 
     /// The same about something else.
@@ -130,6 +154,9 @@ impl Aggregate {
             Aggregate::Sum(value) => Aggregate::Sum(change(value)),
             Aggregate::Average(value) => Aggregate::Average(change(value)),
             Aggregate::Spread { of, kind } => Aggregate::Spread { of: change(of), kind: *kind },
+            Aggregate::Pairs { of, kind } => Aggregate::Pairs { of: Box::new([change(&of[0]), change(&of[1])]), kind: *kind },
+            Aggregate::Product(value) => Aggregate::Product(change(value)),
+            Aggregate::Bits { of, is_xor } => Aggregate::Bits { of: change(of), is_xor: *is_xor },
             Aggregate::Ranked { of, rank } => Aggregate::Ranked { of: change(of), rank: *rank },
             Aggregate::MostOften { of, largest } => Aggregate::MostOften { of: change(of), largest: *largest },
             Aggregate::Min(value) => Aggregate::Min(change(value)),

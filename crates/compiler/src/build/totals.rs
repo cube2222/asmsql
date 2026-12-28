@@ -1,7 +1,7 @@
 //! Pipelines for queries without groups.
 
 use super::{Ending, Query, Table, groups::text_and_present, order::Packing, output::{self, Complete}, states::{Extreme, Kept, State, Stored}, steps::Steps};
-use crate::{Aggregate, Arithmetic, Bounds, ExtremeOfColumn, Facts, Input, Layout, OverTable, SortKey, Step, Totals, Type};
+use crate::{Aggregate, Arithmetic, Bounds, ExtremeOfColumn, Facts, Input, Layout, OverTable, SortKey, Step, Totals, Type, Value, products_of};
 
 /// How many numbers a loop keeps at most, so that all of them stay in registers. More of them get another
 /// loop, although each one filters the rows again. With 60 sums, everything from 8 to 20 is about equally fast,
@@ -96,14 +96,28 @@ fn aggregate(table: &mut Table, states: &[&Kept]) -> crate::Loop {
                 let value = table.expression(&mut steps, expr);
                 steps.push(Step::SumFloats { value, slot });
             }
-            State::Spread(expr) => {
+            State::Spread(exprs) => {
+                let values: Vec<Value> = exprs.iter().map(|expr| table.expression(&mut steps, expr)).collect();
+                steps.push(Step::CountValues { values: values.clone(), slot });
+                let mut distances = vec![];
+                for (number, value) in values.iter().enumerate() {
+                    let start = steps.add(|out| Step::Slot { out, slot: slot + 1 + number });
+                    let distance = steps.float_arithmetic(Arithmetic::Subtract, *value, start, Type::Float64);
+                    steps.push(Step::SumFloats { value: distance, slot: slot + 1 + values.len() + number });
+                    distances.push(distance);
+                }
+                for (number, (a, b)) in products_of(values.len() > 1).iter().enumerate() {
+                    let product = steps.float_arithmetic(Arithmetic::Multiply, distances[*a], distances[*b], Type::Float64);
+                    steps.push(Step::SumFloats { value: product, slot: slot + 1 + 2 * values.len() + number });
+                }
+            }
+            State::Product(expr) => {
                 let value = table.expression(&mut steps, expr);
-                steps.push(Step::CountValues { values: vec![value], slot });
-                let start = steps.add(|out| Step::Slot { out, slot: slot + 1 });
-                let distance = steps.float_arithmetic(Arithmetic::Subtract, value, start, Type::Float64);
-                let square = steps.float_arithmetic(Arithmetic::Multiply, distance, distance, Type::Float64);
-                steps.push(Step::SumFloats { value: distance, slot: slot + 2 });
-                steps.push(Step::SumFloats { value: square, slot: slot + 3 });
+                steps.push(Step::MultiplyFloats { value, slot });
+            }
+            State::Bits { value, is_xor } => {
+                let value = table.expression(&mut steps, value);
+                steps.push(Step::CombineBits { value, slot, is_xor: *is_xor });
             }
             State::Halves(expr) => {
                 let value = table.expression(&mut steps, expr);

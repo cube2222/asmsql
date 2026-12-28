@@ -15,7 +15,7 @@ use crate::{
     sink::{BATCH, GroupKernel, NO_STATE, Sink},
     text::{self, GroupTexts},
 };
-use compiler::{ExtremeOfColumn, GroupState, Merge, Text, Totals, merged_spread};
+use compiler::{ExtremeOfColumn, GroupState, Merge, Text, Totals, merge_spreads, multiplied};
 use std::cmp::Ordering;
 
 /// The code of a query, which all threads share.
@@ -61,7 +61,7 @@ impl<'a> Worker<'a> {
         let layout = &query.rows.layout;
         let fields = layout.fields.len();
         let numbers = if kernels.texts.is_some() { vec![0; BATCH + 8] } else { vec![] };
-        let without_start = (0..fields).filter(|field| layout.fields[*field].merge == Merge::Spread).collect();
+        let without_start = (0..fields).filter(|field| layout.fields[*field].merge.is_spread()).collect();
         let (texts, told) = (GroupTexts::new(layout, memory), vec![[0; 2]; query.extremes.len()]);
         Worker { query, tables, kernels, batch, state: vec![0; fields], without_start, rows: 0, totals: vec![0; fields], texts, told, stop, numbers }
     }
@@ -78,10 +78,12 @@ impl<'a> Worker<'a> {
         for (at, field) in fields.iter().enumerate() {
             match field.merge {
                 Merge::Text { .. } | Merge::Pieces | Merge::Rest | Merge::OfSpread => {}
-                Merge::Spread => {
-                    merge_spread(&mut self.totals[at..at + 4], &self.state[at..at + 4].iter().map(|field| *field as i128).collect::<Vec<_>>());
-                    // The next values are measured from the same number.
-                    [0, 2, 3].iter().for_each(|field| self.state[at + field] = 0);
+                merge @ Merge::Spread { is_of_pairs } => {
+                    let part = at..at + merge.fields();
+                    merge_spread(&mut self.totals[part.clone()], &self.state[part.clone()].iter().map(|field| *field as i128).collect::<Vec<_>>());
+                    // The next values are measured from the same numbers.
+                    self.state[at] = 0;
+                    self.state[at + 2 + is_of_pairs as usize..part.end].fill(0);
                 }
                 how => merge(&mut self.totals[at], widen(std::mem::take(&mut self.state[at]), how), how),
             }
@@ -122,7 +124,7 @@ impl<'a> Worker<'a> {
     }
 
     /// The same for the first batches. Once there are values, their average is a good number to measure all others from, but these have to
-    /// be measured again.
+    /// be measured again. That happens twice, so that it's exactly the value if all of them are the same. Then all distances are 0.
     ///
     /// # Safety
     /// See [`Sink::batch`].
@@ -134,11 +136,18 @@ impl<'a> Worker<'a> {
         if starts.is_empty() {
             return Ok(());
         }
-        for at in starts {
-            before[at + 1] = (f64::from_bits(self.state[at + 2] as u64) / self.state[at] as f64).to_bits() as i64;
+        for _ in 0..2 {
+            for &at in &starts {
+                let values = if let Merge::Spread { is_of_pairs: true } = self.query.rows.layout.fields[at].merge { 2 } else { 1 };
+                for start in at + 1..at + 1 + values {
+                    let float = |field: usize| f64::from_bits(self.state[field] as u64);
+                    before[start] = (float(start) + float(start + values) / self.state[at] as f64).to_bits() as i64;
+                }
+            }
+            self.state = before.clone();
+            unsafe { self.aggregate(columns)? };
         }
-        self.state = before;
-        unsafe { self.aggregate(columns) }
+        Ok(())
     }
 }
 
@@ -182,8 +191,8 @@ impl Sink for Worker<'_> {
 fn widen(part: i64, how: Merge) -> i128 {
     match how {
         Merge::Same | Merge::Add => part as i128,
-        Merge::Max | Merge::AddFloats => part as u64 as i128,
-        Merge::Text { .. } | Merge::Pieces | Merge::Rest | Merge::Spread | Merge::OfSpread => unreachable!("these are merged separately"),
+        Merge::Max | Merge::AddFloats | Merge::MultiplyFloats | Merge::Or | Merge::Xor => part as u64 as i128,
+        Merge::Text { .. } | Merge::Pieces | Merge::Rest | Merge::Spread { .. } | Merge::OfSpread => unreachable!("these are merged separately"),
         Merge::Best | Merge::BestText | Merge::OfBest => unreachable!("queries with these have groups"),
     }
 }
@@ -191,8 +200,8 @@ fn widen(part: i64, how: Merge) -> i128 {
 /// The opposite.
 fn narrow(total: i128, how: Merge) -> i64 {
     match how {
-        Merge::Same | Merge::Add | Merge::Spread | Merge::OfSpread => total.try_into().expect("even the largest sum has a small high half"),
-        Merge::Max | Merge::AddFloats => total as u64 as i64,
+        Merge::Same | Merge::Add | Merge::Spread { .. } | Merge::OfSpread => total.try_into().expect("even the largest sum has a small high half"),
+        Merge::Max | Merge::AddFloats | Merge::MultiplyFloats | Merge::Or | Merge::Xor => total as u64 as i64,
         // They are taken over from the texts.
         Merge::Text { .. } | Merge::Pieces | Merge::Rest => 0,
         Merge::Best | Merge::BestText | Merge::OfBest => unreachable!("queries with these have groups"),
@@ -201,17 +210,21 @@ fn narrow(total: i128, how: Merge) -> i64 {
 
 fn merge(total: &mut i128, part: i128, how: Merge) {
     match how {
-        Merge::Same | Merge::Text { .. } | Merge::Pieces | Merge::Rest | Merge::Spread | Merge::OfSpread | Merge::Best | Merge::BestText | Merge::OfBest => {}
+        Merge::Same | Merge::Text { .. } | Merge::Pieces | Merge::Rest | Merge::Spread { .. } | Merge::OfSpread | Merge::Best | Merge::BestText | Merge::OfBest => {}
         Merge::Add => *total += part,
         Merge::Max => *total = part.max(*total),
+        Merge::MultiplyFloats => *total = multiplied(*total as u64 as i64, part as u64 as i64) as u64 as i128,
+        Merge::Or => *total |= part,
+        Merge::Xor => *total ^= part,
         Merge::AddFloats => *total = (f64::from_bits(*total as u64) + f64::from_bits(part as u64)).to_bits() as i128,
     }
 }
 
-/// Merges the four numbers of a [`Merge::Spread`].
+/// Merges the numbers of a [`Merge::Spread`].
 fn merge_spread(totals: &mut [i128], more: &[i128]) {
-    let [fields, more] = [&*totals, more].map(|fields| std::array::from_fn(|i| fields[i] as i64));
-    totals.copy_from_slice(&merged_spread(fields, more).map(i128::from));
+    let [mut fields, more] = [&*totals, more].map(|fields| fields.iter().map(|field| *field as i64).collect::<Vec<_>>());
+    merge_spreads(&mut fields, &more);
+    totals.iter_mut().zip(fields).for_each(|(total, field)| *total = field as i128);
 }
 
 /// The query's only row, or none if a filter or `OFFSET` removes it.
@@ -224,7 +237,7 @@ pub fn finish(query: &Totals, workers: Vec<Worker>, memory: &QueryMemory, option
         texts.append(&mut worker.texts.into_chunks());
         for (at, field) in layout.fields.iter().enumerate() {
             match field.merge {
-                Merge::Spread => merge_spread(&mut totals[at..at + 4], &worker.totals[at..at + 4]),
+                how @ Merge::Spread { .. } => merge_spread(&mut totals[at..at + how.fields()], &worker.totals[at..at + how.fields()]),
                 how => merge(&mut totals[at], worker.totals[at], how),
             }
         }

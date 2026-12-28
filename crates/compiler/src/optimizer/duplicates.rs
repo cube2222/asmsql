@@ -147,7 +147,7 @@ impl Plan {
 impl Aggregate {
     fn counts_rows(&self) -> bool {
         match self {
-            Aggregate::Min(_) | Aggregate::Max(_) | Aggregate::Distinct(_) => false,
+            Aggregate::Min(_) | Aggregate::Max(_) | Aggregate::Bits { is_xor: false, .. } | Aggregate::Distinct(_) => false,
             Aggregate::Concat(texts) => !texts.is_distinct,
             _ => true,
         }

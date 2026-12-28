@@ -18,7 +18,7 @@ pub use batch::active_lanes;
 pub use number_set::NumberSet;
 pub use number_table::NumberTable;
 pub use pack::float_order;
-pub use rows::Scalar;
+pub use rows::{Scalar, change_of_product};
 pub use concat::{CONCAT_SLACK, TextWriter};
 pub use texts::{branch_if_any, branch_if_different, first_bytes};
 

@@ -4,7 +4,7 @@
 
 use crate::{
     Arithmetic, BestText, Bounds, Check, Code, ColumnType, Error, Input, Layout, Loop, Packed, Pipeline, Result, Step, Text, TextFunction, TextPart, Value, converted,
-    Type, error_at, float_order, from_float_order, hash, lists::{Item, item}, merged_spread, pieces::{Piece, simple_piece}, plan::NO_RESULT, print::{padded, printed},
+    Type, error_at, float_order, from_float_order, hash, lists::{Item, item}, merge_spreads, multiplied, pieces::{Piece, simple_piece}, plan::NO_RESULT, print::{padded, printed},
 };
 use std::{cmp::Ordering, collections::{BTreeMap, HashMap}, ptr::null};
 
@@ -284,6 +284,16 @@ impl Row<'_> {
                     results.slots[*slot] = added(results.slots[*slot], get(value).unwrap_or(0));
                     continue;
                 }
+                Step::MultiplyFloats { value, slot } => {
+                    let one = 1f64.to_bits() as i64;
+                    results.slots[*slot] = multiplied(results.slots[*slot], get(value).map_or(0, |value| value.wrapping_sub(one)));
+                    continue;
+                }
+                Step::CombineBits { value, slot, is_xor } => {
+                    let (before, value) = (results.slots[*slot], get(value).unwrap_or(0));
+                    results.slots[*slot] = if *is_xor { before ^ value } else { before | value };
+                    continue;
+                }
                 Step::Slot { out, slot } => (out, Some(results.slots[*slot])),
                 Step::SumLow { value, slot } => {
                     results.slots[*slot] += get(value).unwrap_or(0) as u32 as i64;
@@ -349,11 +359,22 @@ impl Row<'_> {
                     *field = added(*field, number(value));
                     continue;
                 }
-                Step::MergeSpread { field, count, start, sums } => {
+                Step::MergeSpread { field, count, starts, sums } => {
                     let group = results.table.get_mut(self.group.as_ref().unwrap()).unwrap();
-                    let fields: &mut [i64; 4] = (&mut group[field - self.layout.keys..][..4]).try_into().unwrap();
-                    let [sum, squares] = sums.as_ref().map_or([0; 2], |sums| sums.each_ref().map(number));
-                    *fields = merged_spread(*fields, [number(count), number(start), sum, squares]);
+                    let fields = &mut group[field - self.layout.keys..][..self.layout.fields[*field].merge.fields()];
+                    let mut more: Vec<i64> = [count].into_iter().chain(starts).chain(sums).map(number).collect();
+                    more.resize(fields.len(), 0);
+                    merge_spreads(fields, &more);
+                    continue;
+                }
+                Step::MultiplyFloat { field, value } => {
+                    let field = &mut results.table.get_mut(self.group.as_ref().unwrap()).unwrap()[field - self.layout.keys];
+                    *field = multiplied(*field, number(value));
+                    continue;
+                }
+                Step::MergeBits { field, value, is_xor } => {
+                    let field = &mut results.table.get_mut(self.group.as_ref().unwrap()).unwrap()[field - self.layout.keys];
+                    *field = if *is_xor { *field ^ number(value) } else { *field | number(value) };
                     continue;
                 }
                 Step::Raise { field, value } => {

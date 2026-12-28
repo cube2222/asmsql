@@ -14,7 +14,7 @@
 
 use super::{
     AliasScope, Body, Clauses, Columns, NoColumns, Output,
-    expression::{Scope, expression, not, passes, predicate},
+    expression::{Scope, expression, is_count, not, passes, predicate},
     level::Level,
     numbers::{Number, Unnests, is_number, rows_of, values_of},
     outside::{is_name, known, name_outside, names, seen_from_outside},
@@ -436,7 +436,7 @@ impl Joining<'_, '_> {
         let known = clauses.aggregates().into_iter().zip(aggregates).map(|(aggregate, value)| {
             // The count of nothing is 0, and all others are null.
             let zero = Expr::constant(0, value.ty);
-            let value = if is_count(&aggregate) { types::first_present(vec![value, zero]) } else { value };
+            let value = if matches!(&aggregate, ast::Expr::Function(function) if is_count(function)) { types::first_present(vec![value, zero]) } else { value };
             (aggregate, value)
         });
         let mut scope = OnlyGroup { aggregates: known.collect(), outer: scope, named: &clauses.named };
@@ -469,10 +469,6 @@ fn only_row(asked: Asked, columns: Vec<Expr>, exists: Option<Expr>) -> Result<Ex
 fn compare_all(values: Vec<Expr>, op: Comparison, columns: Vec<Expr>) -> Result<Expr> {
     let all = values.into_iter().zip(columns).map(|(value, column)| types::compare(op, value, column)).collect::<Result<Vec<Expr>>>()?;
     Ok(all.into_iter().reduce(types::and).expect("there's at least one"))
-}
-
-fn is_count(aggregate: &ast::Expr) -> bool {
-    matches!(aggregate, ast::Expr::Function(function) if function.name.to_string().eq_ignore_ascii_case("count"))
 }
 
 /// What comes after the aggregates of a subquery with a single group, in the query around it.

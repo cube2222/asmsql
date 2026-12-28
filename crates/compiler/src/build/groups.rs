@@ -717,6 +717,8 @@ impl Aggregate {
             Aggregate::Sum(_) => Aggregate::Sum(value),
             Aggregate::Average(_) => Aggregate::Average(value),
             Aggregate::Spread { kind, .. } => Aggregate::Spread { of: value, kind: *kind },
+            Aggregate::Product(_) => Aggregate::Product(value),
+            Aggregate::Bits { is_xor, .. } => Aggregate::Bits { of: value, is_xor: *is_xor },
             // There's only one left.
             Aggregate::Ranked { .. } | Aggregate::Concat(_) => Aggregate::Max(value),
             _ => unreachable!("it makes no difference for the others"),
@@ -960,13 +962,25 @@ impl<S: Source> Builder<'_, S> {
                 all.expect("something can be null")
             }
             State::Sum(expr) | State::FloatSum(expr) => self.value_or_zero(steps, expr),
-            State::Spread(expr) => {
-                let value = self.value(steps, expr);
-                let nullable = self.facts.bounds(expr).nullable;
-                let count = if nullable { steps.add_bounded(Type::Boolean.limits(), |out| Step::Present { out, value }) } else { steps.constant(1, Type::Int64) };
+            State::Spread(exprs) => {
+                let nullable = self.facts.bounds(&exprs[0]).nullable;
+                let values: Vec<Value> = exprs.iter().map(|expr| self.value(steps, expr)).collect();
+                let count = if nullable { steps.add_bounded(Type::Boolean.limits(), |out| Step::Present { out, value: values[0] }) } else { steps.constant(1, Type::Int64) };
+                let mut fields = vec![count];
+                fields.extend(values.into_iter().zip(exprs).map(|(value, expr)| or_zero(steps, value, self.facts.bounds(expr).nullable)));
                 let zero = steps.constant(0, Type::Int64);
-                return Some(vec![count, or_zero(steps, value, nullable), zero, zero]);
+                fields.resize(state.fields(self.facts).len(), zero);
+                return Some(fields);
             }
+            State::Product(expr) => {
+                let value = self.value(steps, expr);
+                // Without a value, it's 1. That's what 0 stands for.
+                let one = steps.constant(1f64.to_bits() as i64, Type::Int64);
+                let nullable = self.facts.bounds(expr).nullable;
+                let stored = steps.add_bounded(Bounds { nullable, ..Bounds::ANY }, |out| Step::Arithmetic { out, op: Arithmetic::Subtract, left: value, right: one, check: None });
+                or_zero(steps, stored, nullable)
+            }
+            State::Bits { value, .. } => self.value_or_zero(steps, value),
             State::Halves(expr) => {
                 let value = self.value_or_zero(steps, expr);
                 return Some(vec![steps.add(|out| Step::Low { out, value }), steps.add(|out| Step::High { out, value })]);
@@ -1040,18 +1054,20 @@ impl Stored {
             let part = values.try_into().expect("they have three fields");
             return steps.push(Step::MergePieces { field: kept.fields.start, part, separator: separator.clone() });
         }
-        if let Merge::Spread = self.layout.fields[kept.fields.start].merge {
-            let [count, start, sum, squares] = values.try_into().expect("they have four fields");
+        if let Merge::Spread { is_of_pairs } = self.layout.fields[kept.fields.start].merge {
+            let (starts, sums) = values[1..].split_at(1 + is_of_pairs as usize);
             // Those of a single row have no distance from where they start.
-            let is_row = [sum, squares].iter().all(|value| steps.bounds(*value) == Bounds::constant(0));
-            return steps.push(Step::MergeSpread { field: kept.fields.start, count, start, sums: (!is_row).then_some([sum, squares]) });
+            let is_row = sums.iter().all(|value| steps.bounds(*value) == Bounds::constant(0));
+            return steps.push(Step::MergeSpread { field: kept.fields.start, count: values[0], starts: starts.into(), sums: if is_row { vec![] } else { sums.into() } });
         }
         for (field, value) in kept.fields.clone().zip(values) {
             steps.push(match self.layout.fields[field].merge {
-                Merge::Same | Merge::Text { .. } | Merge::Pieces | Merge::Rest | Merge::Spread | Merge::OfSpread | Merge::Best | Merge::OfBest | Merge::BestText => unreachable!("keys aren't merged, and the others are handled above"),
+                Merge::Same | Merge::Text { .. } | Merge::Pieces | Merge::Rest | Merge::Spread { .. } | Merge::OfSpread | Merge::Best | Merge::OfBest | Merge::BestText => unreachable!("keys aren't merged, and the others are handled above"),
                 Merge::Add => Step::Add { field, value },
                 Merge::Max => Step::Raise { field, value },
                 Merge::AddFloats => Step::AddFloat { field, value },
+                Merge::MultiplyFloats => Step::MultiplyFloat { field, value },
+                merge @ (Merge::Or | Merge::Xor) => Step::MergeBits { field, value, is_xor: merge == Merge::Xor },
             });
         }
     }

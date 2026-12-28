@@ -2,7 +2,7 @@
 
 use super::{Query, best::{self, BestOf}, order::Packing};
 use crate::{Aggregate, Arithmetic, Bounds, ConstantText, Error, Exact, Expr, ExprKind, Facts, Field, FieldType, Layout, Merge, Result, Type};
-use std::{collections::BTreeSet, ops::Range, rc::Rc};
+use std::{collections::BTreeSet, iter::repeat_n, ops::Range, rc::Rc};
 
 /// Something that is kept for each group. Most of these are a single number.
 #[derive(Clone, Debug, PartialEq)]
@@ -13,8 +13,12 @@ pub enum State {
     Sum(Expr),
     /// The sum of floats with 64 bits. The last digits depend on the order in which they are added.
     FloatSum(Expr),
-    /// How far floats with 64 bits are from their average, see [`Merge::Spread`].
-    Spread(Expr),
+    /// How far floats with 64 bits are from their average, see [`Merge::Spread`]. Of two of them, either both are null or none.
+    Spread(Vec<Expr>),
+    /// The product of floats with 64 bits, see [`Merge::MultiplyFloats`].
+    Product(Expr),
+    /// All values, combined bit by bit.
+    Bits { value: Expr, is_xor: bool },
     /// The sum of the low halves of the values and the one of the high halves, for a sum that might not fit in 64 bits.
     Halves(Expr),
     /// The largest or smallest value, as its distance from [`Extreme::start`]. For floats, that's about their order.
@@ -238,7 +242,12 @@ impl State {
             State::Sum(_) => vec![(FieldType::Int64, Merge::Add)],
             State::FloatSum(_) => vec![(FieldType::Int64, Merge::AddFloats)],
             State::Halves(_) => vec![(FieldType::Int64, Merge::Add); 2],
-            State::Spread(_) => [Merge::Spread, Merge::OfSpread, Merge::OfSpread, Merge::OfSpread].map(|merge| (FieldType::Int64, merge)).to_vec(),
+            State::Spread(values) => {
+                let merge = Merge::Spread { is_of_pairs: values.len() > 1 };
+                [merge].into_iter().chain(repeat_n(Merge::OfSpread, merge.fields() - 1)).map(|merge| (FieldType::Int64, merge)).collect()
+            }
+            State::Product(_) => vec![(FieldType::Int64, Merge::MultiplyFloats)],
+            State::Bits { is_xor, .. } => vec![(FieldType::Int64, if *is_xor { Merge::Xor } else { Merge::Or })],
             State::Extreme { value, largest } => {
                 let is_small = Extreme::new(facts.bounds(value), *largest).distance <= u32::MAX as u64;
                 vec![(unsigned(is_small), Merge::Max)]
@@ -253,9 +262,9 @@ impl State {
     pub fn exprs(&self) -> Vec<&Expr> {
         match self {
             State::Rows => vec![],
-            State::Values(exprs) => exprs.iter().collect(),
-            State::Sum(value) | State::FloatSum(value) | State::Halves(value) | State::Spread(value) => vec![value],
-            State::Extreme { value, .. } | State::ExtremeText { value, .. } | State::Texts { value, .. } => vec![value],
+            State::Values(exprs) | State::Spread(exprs) => exprs.iter().collect(),
+            State::Sum(value) | State::FloatSum(value) | State::Halves(value) | State::Product(value) => vec![value],
+            State::Bits { value, .. } | State::Extreme { value, .. } | State::ExtremeText { value, .. } | State::Texts { value, .. } => vec![value],
             State::Best(of) => of.exprs(),
         }
     }
@@ -267,7 +276,9 @@ impl State {
             State::Values(values) => State::Values(values.iter().map(change).collect()),
             State::Sum(value) => State::Sum(change(value)),
             State::FloatSum(value) => State::FloatSum(change(value)),
-            State::Spread(value) => State::Spread(change(value)),
+            State::Spread(values) => State::Spread(values.iter().map(change).collect()),
+            State::Product(value) => State::Product(change(value)),
+            State::Bits { value, is_xor } => State::Bits { value: change(value), is_xor: *is_xor },
             State::Halves(value) => State::Halves(change(value)),
             State::Extreme { value, largest } => State::Extreme { value: change(value), largest: *largest },
             State::ExtremeText { value, largest } => State::ExtremeText { value: change(value), largest: *largest },
@@ -347,8 +358,14 @@ fn aggregate_states(query: &Query, facts: &Facts, aggregate: &Aggregate) -> Vec<
                 let sums = [value, square].into_iter().filter_map(|value| Sum::of(&value, facts).state(facts));
                 [State::count(of, facts)].into_iter().chain(sums).collect()
             }
-            None => vec![State::Spread(as_float(of))],
+            None => vec![State::Spread(vec![as_float(of)])],
         },
+        Aggregate::Pairs { of, .. } => vec![State::Spread(of.to_vec())],
+        Aggregate::Product(of) => vec![State::count(of, facts), State::Product(of.clone())],
+        Aggregate::Bits { of, is_xor } => {
+            let count = query.can_be_empty(of, facts).then(|| State::count(of, facts));
+            count.into_iter().chain([State::Bits { value: of.clone(), is_xor: *is_xor }]).collect()
+        }
         Aggregate::Concat(of) => vec![State::Texts { value: of.text.clone(), separator: of.separator.clone() }],
         Aggregate::Best(best) => vec![State::Best(BestOf::new(best, facts))],
         Aggregate::Ranked { .. } | Aggregate::MostOften { .. } | Aggregate::Distinct(_) => unreachable!("these have become aggregates of values that are different already"),

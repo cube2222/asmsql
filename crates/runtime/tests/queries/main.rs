@@ -28,6 +28,7 @@ mod needed_rows;
 mod needed_values;
 mod once;
 mod orders;
+mod pairs;
 mod parquet;
 mod parquet_writer;
 mod quantiles;

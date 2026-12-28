@@ -789,6 +789,11 @@ pub enum Merge {
     Max,
     /// Adds them as 64-bit floats.
     AddFloats,
+    /// Multiplies them as 64-bit floats. What's stored is how far their bits are from those of 1, so that 0 stands for that.
+    MultiplyFloats,
+    /// Combines them bit by bit: a bit is set if it is in one of them, or in only one of them.
+    Or,
+    Xor,
     /// The first of three fields, which stay together: the two numbers of a text, of which the largest or smallest one is
     /// kept, and its room. That's 0 if there's no text yet, and otherwise 1, or the address of memory that belongs to
     /// this group, for copies of its text.
@@ -800,9 +805,12 @@ pub enum Merge {
     Rest,
     /// The first of four fields, which stay together: how many values there are, and for the sake of exact results, any number that is close
     /// to them, the sum of their distances from it, and the sum of the squares of these. The last three are 64-bit floats. See
-    /// [`merged_spread`].
-    Spread,
-    /// The other three.
+    /// [`merge_spreads`].
+    ///
+    /// For pairs of values, there are eight of them: how many pairs there are, then two such numbers, two sums, and three sums of products: of the first distance with
+    /// itself, of both, and of the second one with itself.
+    Spread { is_of_pairs: bool },
+    /// The other ones.
     OfSpread,
     /// The first of several fields, which stay together: the words of the best row, see [`IfBetter`](Step::IfBetter). It's 0 if there's none, and nothing else says
     /// how large it can be.
@@ -815,20 +823,61 @@ pub enum Merge {
 }
 
 impl Merge {
+    pub fn is_spread(self) -> bool {
+        matches!(self, Merge::Spread { .. })
+    }
+
+    /// How many fields stay together, starting with this one.
+    pub fn fields(self) -> usize {
+        match self {
+            Merge::Text { .. } | Merge::Pieces | Merge::BestText => 3,
+            Merge::Spread { is_of_pairs: false } => 4,
+            Merge::Spread { is_of_pairs: true } => 8,
+            _ => 1,
+        }
+    }
+
     /// Whether it's a text whose group has room for it, which is the third number.
     pub fn has_room(self) -> bool {
         matches!(self, Merge::Text { .. } | Merge::BestText)
     }
 }
 
-/// Puts two parts of a [`Merge::Spread`] together. Distances from different numbers can be converted exactly, up to rounding.
-pub fn merged_spread(fields: [i64; 4], more: [i64; 4]) -> [i64; 4] {
-    let [[start, sum, squares], [other, more_sum, more_squares]] = [fields, more].map(|[_, a, b, c]| [a, b, c].map(|bits| f64::from_bits(bits as u64)));
-    let start = if fields[0] == 0 { other } else { start };
-    let distance = if more[0] == 0 { start - start } else { other - start };
-    let moved = more[0] as f64 * distance;
-    let sums = [sum + more_sum + moved, squares + more_squares + (more_sum + more_sum + moved) * distance];
-    [fields[0] + more[0], start.to_bits() as i64, sums[0].to_bits() as i64, sums[1].to_bits() as i64]
+/// The pairs of values whose products are in the last fields of a [`Merge::Spread`].
+pub fn products_of(is_of_pairs: bool) -> &'static [(usize, usize)] {
+    if is_of_pairs { &[(0, 0), (0, 1), (1, 1)] } else { &[(0, 0)] }
+}
+
+/// Adds the second part of a [`Merge::Spread`] to the first one. Distances from different numbers can be converted exactly, up to rounding.
+pub fn merge_spreads(fields: &mut [i64], more: &[i64]) {
+    let is_of_pairs = fields.len() == Merge::Spread { is_of_pairs: true }.fields();
+    let values = 1 + is_of_pairs as usize;
+    let float = |numbers: &[i64], field: usize| f64::from_bits(numbers[field] as u64);
+    let (mut distances, mut moved) = ([0.0; 2], [0.0; 2]);
+    for value in 0..values {
+        let start = if fields[0] == 0 { float(more, 1 + value) } else { float(fields, 1 + value) };
+        distances[value] = if more[0] == 0 { start - start } else { float(more, 1 + value) - start };
+        moved[value] = more[0] as f64 * distances[value];
+        fields[1 + value] = start.to_bits() as i64;
+    }
+    for (number, &(a, b)) in products_of(is_of_pairs).iter().enumerate() {
+        let field = 1 + 2 * values + number;
+        let [sum, other] = [a, b].map(|value| float(more, 1 + values + value));
+        let change = if a == b { (sum + sum + moved[a]) * distances[a] } else { sum * distances[b] + (other + moved[b]) * distances[a] };
+        fields[field] = (float(fields, field) + float(more, field) + change).to_bits() as i64;
+    }
+    for value in 0..values {
+        let field = 1 + values + value;
+        fields[field] = (float(fields, field) + float(more, field) + moved[value]).to_bits() as i64;
+    }
+    fields[0] += more[0];
+}
+
+/// See [`Merge::MultiplyFloats`].
+pub fn multiplied(product: i64, other: i64) -> i64 {
+    let one = 1f64.to_bits() as i64;
+    let [product, other] = [product, other].map(|bits| f64::from_bits(bits.wrapping_add(one) as u64));
+    ((product * other).to_bits() as i64).wrapping_sub(one)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1037,6 +1086,10 @@ pub enum Step {
     Sum { value: Value, slot: usize },
     /// The same for the bits of floats with 64 bits.
     SumFloats { value: Value, slot: usize },
+    /// Multiplies floats with 64 bits, see [`Merge::MultiplyFloats`].
+    MultiplyFloats { value: Value, slot: usize },
+    /// Combines numbers bit by bit, see [`Merge::Or`].
+    CombineBits { value: Value, slot: usize, is_xor: bool },
     /// What's in a slot before the batch.
     Slot { out: Value, slot: usize },
     /// The same for their low 32 bits, without a sign.
@@ -1099,8 +1152,12 @@ pub enum Step {
     AddFloat { field: usize, value: Value },
     /// Makes such a field at least this large, as unsigned numbers.
     Raise { field: usize, value: Value },
-    /// Merges the four fields of a [`Merge::Spread`]. Without the last two, it's about a single value, or none.
-    MergeSpread { field: usize, count: Value, start: Value, sums: Option<[Value; 2]> },
+    /// Merges the fields of a [`Merge::Spread`]. Without any sums, it's about a single value or pair, or none.
+    MergeSpread { field: usize, count: Value, starts: Vec<Value>, sums: Vec<Value> },
+    /// Multiplies a field, as in [`Merge::MultiplyFloats`]. The value is stored in the same way.
+    MultiplyFloat { field: usize, value: Value },
+    /// See [`Merge::Or`].
+    MergeBits { field: usize, value: Value, is_xor: bool },
     /// The same for the three fields of a [`Merge::Text`].
     RaiseText { field: usize, value: [Value; 3], largest: bool },
     /// Only goes on up to [`Step::EndIf`] if a row is better than the best one of the group that was found, whose words start at this field: if its words are larger.
@@ -1232,7 +1289,7 @@ impl Step {
             Step::Arithmetic { check, .. } => check.is_some(),
             Step::Convert { from, to, .. } => conversion_can_fail(*from, *to),
             Step::Parsed { .. } => true,
-            Step::FloatArithmetic { .. } | Step::CompareFloats { .. } | Step::SumFloats { .. } | Step::AddFloat { .. } => false,
+            Step::FloatArithmetic { .. } | Step::CompareFloats { .. } | Step::SumFloats { .. } | Step::MultiplyFloats { .. } | Step::AddFloat { .. } | Step::MultiplyFloat { .. } => false,
             Step::Abs { .. } | Step::OfFloat { .. } | Step::Slot { .. } | Step::Spread { .. } | Step::MergeSpread { .. } => false,
             Step::Column { .. } | Step::Constant { .. } | Step::BufferedHash(_) | Step::Place { .. } | Step::Field { .. } | Step::Unpack { .. } => false,
             Step::Text { .. } | Step::Null { .. } | Step::Select { .. } => false,
@@ -1243,7 +1300,7 @@ impl Step {
             Step::Keep(_) | Step::KeepBest { .. } | Step::KeepPartition { .. } => false,
             Step::CountRows { .. } | Step::CountValues { .. } | Step::Extreme { .. } | Step::FindGroup { .. } => false,
             // Their totals are only put together at the end, in `Whole`.
-            Step::Sum { .. } | Step::SumLow { .. } | Step::SumHigh { .. } | Step::Add { .. } | Step::Raise { .. } => false,
+            Step::Sum { .. } | Step::SumLow { .. } | Step::SumHigh { .. } | Step::CombineBits { .. } | Step::Add { .. } | Step::Raise { .. } | Step::MergeBits { .. } => false,
             Step::RaiseText { .. } | Step::OnlyGroup | Step::CopyText => false,
             Step::IfBetter { .. } | Step::Set { .. } | Step::SetText { .. } | Step::EndIf => false,
             Step::AppendText { .. } | Step::OnlyPiece { .. } | Step::OnlyShort { .. } | Step::Item { .. } | Step::MergePieces { .. } => false,
@@ -1327,10 +1384,10 @@ impl Step {
             Step::FloatArithmetic { left, right, .. } | Step::CompareFloats { left, right, .. } => vec![*left, *right],
             Step::Convert { value, when, .. } => [*value].into_iter().chain(*when).collect(),
             Step::Parsed { value, error, when, .. } => [*value, *error].into_iter().chain(*when).collect(),
-            Step::SumFloats { value, .. } | Step::AddFloat { value, .. } => vec![*value],
+            Step::SumFloats { value, .. } | Step::MultiplyFloats { value, .. } | Step::CombineBits { value, .. } | Step::AddFloat { value, .. } | Step::MultiplyFloat { value, .. } | Step::MergeBits { value, .. } => vec![*value],
             Step::Slot { .. } => vec![],
             Step::Spread { count, sum, squares, .. } => [*count, sum.0, squares.0].into_iter().chain(sum.1).chain(squares.1).collect(),
-            Step::MergeSpread { count, start, sums, .. } => [*count, *start].into_iter().chain(sums.iter().flatten().copied()).collect(),
+            Step::MergeSpread { count, starts, sums, .. } => [count].into_iter().chain(starts).chain(sums).copied().collect(),
             Step::Compare { left, right, .. } | Step::And { left, right, .. } | Step::Or { left, right, .. } => vec![*left, *right],
             Step::Hash { of, .. } => of.iter().map(|(value, _)| *value).collect(),
             Step::Keep(value) | Step::Valid(value) | Step::Sum { value, .. } | Step::SumLow { value, .. } | Step::SumHigh { value, .. } => vec![*value],
@@ -1564,9 +1621,11 @@ impl fmt::Display for Step {
             Step::CountValues { values, slot } => write!(f, "slot {slot} += 1 if not null: {}", list(values)),
             Step::Sum { value, slot } => write!(f, "slot {slot} += {value}"),
             Step::SumFloats { value, slot } => write!(f, "slot {slot} += {value} as floats"),
+            Step::MultiplyFloats { value, slot } => write!(f, "slot {slot} *= {value} as floats"),
+            Step::CombineBits { value, slot, is_xor } => write!(f, "slot {slot} {}= {value}", if *is_xor { "^" } else { "|" }),
             Step::Slot { out, slot } => write!(f, "{out} = slot {slot}"),
             Step::Spread { out, count, sum, squares } => write!(f, "{out} = {count} * {squares:?} - {sum:?}^2"),
-            Step::MergeSpread { field, count, start, sums } => write!(f, "group.{field} merges {count} values close to {start} with {sums:?}"),
+            Step::MergeSpread { field, count, starts, sums } => write!(f, "group.{field} merges {count} values close to {starts:?} with {sums:?}"),
             Step::SumLow { value, slot } => write!(f, "slot {slot} += low half of {value}"),
             Step::SumHigh { value, slot } => write!(f, "slot {slot} += high half of {value}"),
             Step::Extreme { value, slot, start, largest: true } => write!(f, "slot {slot} = largest {value}, from {start}"),
@@ -1602,6 +1661,8 @@ impl fmt::Display for Step {
             }
             Step::Add { field, value } => write!(f, "group.{field} += {value}"),
             Step::AddFloat { field, value } => write!(f, "group.{field} += {value} as floats"),
+            Step::MultiplyFloat { field, value } => write!(f, "group.{field} *= {value} as floats"),
+            Step::MergeBits { field, value, is_xor } => write!(f, "group.{field} {}= {value}", if *is_xor { "^" } else { "|" }),
             Step::Raise { field, value } => write!(f, "group.{field} = max(group.{field}, {value})"),
             Step::RaiseText { field, value, largest } => {
                 write!(f, "group.{field} = {}(group.{field}, {}) as text", if *largest { "max" } else { "min" }, list(value))

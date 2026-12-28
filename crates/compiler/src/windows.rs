@@ -13,7 +13,7 @@
 //!
 //! The end of a group is where the next one starts. So there's one more at the end, which these kernels don't know about.
 
-use crate::{Merge, Text, compare_texts, generate::branch_if_different, merged_spread};
+use crate::{Merge, Text, compare_texts, generate::{branch_if_different, change_of_product}, merge_spreads, multiplied, products_of};
 use backend::{BitRange, Builder, Cond, D, D2, Function, Label, Mask, P, Val, Var, X};
 use std::{cmp::Ordering, mem::offset_of};
 
@@ -95,7 +95,8 @@ pub fn add_records(fields: &[AddedUp], starts_again: impl Fn(usize) -> bool, bef
             // Nothing was added yet. The others don't matter then.
             let cleared: &[usize] = match fields[field].merge {
                 Merge::Text { .. } => &[2],
-                Merge::Spread => &[0, 2, 3],
+                Merge::Spread { is_of_pairs: false } => &[0, 2, 3],
+                Merge::Spread { is_of_pairs: true } => &[0, 3, 4, 5, 6, 7],
                 _ => &[0],
             };
             cleared.iter().for_each(|other| before[field + other] = 0);
@@ -106,6 +107,9 @@ pub fn add_records(fields: &[AddedUp], starts_again: impl Fn(usize) -> bool, bef
             Merge::Add => before[field] = before[field].wrapping_add(record[field]),
             Merge::Max => before[field] = (before[field] as u64).max(record[field] as u64) as i64,
             Merge::AddFloats => before[field] = (float(before[field]) + float(record[field])).to_bits() as i64,
+            Merge::MultiplyFloats => before[field] = multiplied(before[field], record[field]),
+            Merge::Or => before[field] |= record[field],
+            Merge::Xor => before[field] ^= record[field],
             Merge::Text { largest } => {
                 let order = unsafe { text(record).bytes().cmp(text(before).bytes()) };
                 let is_better = before[field + 2] == 0 || order == if largest { Ordering::Greater } else { Ordering::Less };
@@ -114,11 +118,10 @@ pub fn add_records(fields: &[AddedUp], starts_again: impl Fn(usize) -> bool, bef
                 }
                 field += 2;
             }
-            Merge::Spread => {
-                let part = |numbers: &[i64]| -> [i64; 4] { numbers[field..field + 4].try_into().expect("they have four fields") };
-                let merged = merged_spread(part(before), part(record));
-                before[field..field + 4].copy_from_slice(&merged);
-                field += 3;
+            merge @ Merge::Spread { .. } => {
+                let fields = field..field + merge.fields();
+                merge_spreads(&mut before[fields.clone()], &record[fields]);
+                field += merge.fields() - 1;
             }
             Merge::Same | Merge::Pieces | Merge::Rest | Merge::OfSpread | Merge::Best | Merge::BestText | Merge::OfBest => unreachable!("keys and pieces aren't kept, and the others belong to the first one"),
         }
@@ -269,9 +272,12 @@ pub enum Sum {
     Number(Var<X>),
     Largest(Var<X>),
     Float(Var<D2>),
+    /// See [`Merge::MultiplyFloats`].
+    Product(Var<D2>),
+    Bits { bits: Var<X>, is_xor: bool },
     Text { numbers: [Var<X>; 3], largest: bool },
-    /// The count, where distances start, their sum, and the sum of their squares.
-    Spread(Var<X>, [Var<D2>; 3]),
+    /// The count, and the floats after it, see [`Merge::Spread`].
+    Spread(Var<X>, Vec<Var<D2>>),
 }
 
 impl Sum {
@@ -282,7 +288,9 @@ impl Sum {
             Merge::Max => Sum::Largest(number(field)),
             Merge::Text { largest } => Sum::Text { numbers: [0, 1, 2].map(|i| number(field + i)), largest },
             Merge::AddFloats => Sum::Float(float(f, from, field)),
-            Merge::Spread => Sum::Spread(number(field), [1, 2, 3].map(|i| float(f, from, field + i))),
+            Merge::MultiplyFloats => Sum::Product(float(f, from, field)),
+            Merge::Or | Merge::Xor => Sum::Bits { bits: number(field), is_xor: merge == Merge::Xor },
+            Merge::Spread { .. } => Sum::Spread(number(field), (1..merge.fields()).map(|i| float(f, from, field + i)).collect()),
             Merge::Same | Merge::Pieces | Merge::Rest | Merge::OfSpread | Merge::Best | Merge::BestText | Merge::OfBest => unreachable!("keys and pieces aren't kept, and the others belong to the first one"),
         }
     }
@@ -294,7 +302,9 @@ impl Sum {
             Merge::Max => Sum::Largest(f.uninitialized()),
             Merge::Text { largest } => Sum::Text { numbers: [(); 3].map(|()| f.uninitialized()), largest },
             Merge::AddFloats => Sum::Float(f.uninitialized()),
-            Merge::Spread => Sum::Spread(f.uninitialized(), [(); 3].map(|()| f.uninitialized())),
+            Merge::MultiplyFloats => Sum::Product(f.uninitialized()),
+            Merge::Or | Merge::Xor => Sum::Bits { bits: f.uninitialized(), is_xor: merge == Merge::Xor },
+            Merge::Spread { .. } => Sum::Spread(f.uninitialized(), (1..merge.fields()).map(|_| f.uninitialized()).collect()),
             Merge::Same | Merge::Pieces | Merge::Rest | Merge::OfSpread | Merge::Best | Merge::BestText | Merge::OfBest => unreachable!("keys and pieces aren't kept, and the others belong to the first one"),
         };
         sum.clear(f);
@@ -325,15 +335,17 @@ impl Sum {
             Sum::Number(sum) => Sum::Number(number(f, sum)),
             Sum::Largest(sum) => Sum::Largest(number(f, sum)),
             Sum::Float(sum) => Sum::Float(float(f, sum)),
+            Sum::Product(product) => Sum::Product(float(f, product)),
+            Sum::Bits { bits, is_xor } => Sum::Bits { bits: number(f, bits), is_xor: *is_xor },
             Sum::Text { numbers, largest } => Sum::Text { numbers: numbers.each_ref().map(|sum| number(f, sum)), largest: *largest },
-            Sum::Spread(count, floats) => Sum::Spread(number(f, count), floats.each_ref().map(|sum| float(f, sum))),
+            Sum::Spread(count, floats) => Sum::Spread(number(f, count), floats.iter().map(|sum| float(f, sum)).collect()),
         }
     }
 
     fn variables(&self) -> (Vec<Var<X>>, Vec<Var<D2>>) {
         match self {
-            Sum::Number(number) | Sum::Largest(number) => (vec![*number], vec![]),
-            Sum::Float(number) => (vec![], vec![*number]),
+            Sum::Number(number) | Sum::Largest(number) | Sum::Bits { bits: number, .. } => (vec![*number], vec![]),
+            Sum::Float(number) | Sum::Product(number) => (vec![], vec![*number]),
             Sum::Text { numbers, .. } => (numbers.to_vec(), vec![]),
             Sum::Spread(count, floats) => (vec![*count], floats.to_vec()),
         }
@@ -341,8 +353,8 @@ impl Sum {
 
     pub fn store(&self, f: &mut Builder, to: Var<P>, field: usize) {
         match self {
-            Sum::Number(number) | Sum::Largest(number) => f.str_x(number.fixed(), to, field * 8),
-            Sum::Float(number) => f.str_d(number.fixed().cast::<D>(), to, field * 8),
+            Sum::Number(number) | Sum::Largest(number) | Sum::Bits { bits: number, .. } => f.str_x(number.fixed(), to, field * 8),
+            Sum::Float(number) | Sum::Product(number) => f.str_d(number.fixed().cast::<D>(), to, field * 8),
             Sum::Text { numbers, .. } => numbers.iter().enumerate().for_each(|(i, number)| f.str_x(number.fixed(), to, (field + i) * 8)),
             Sum::Spread(count, floats) => {
                 f.str_x(count.fixed(), to, field * 8);
@@ -360,18 +372,19 @@ impl Sum {
             f.fmov_d_x(mask).cast::<D2>()
         };
         match self {
-            Sum::Number(number) | Sum::Largest(number) | Sum::Text { numbers: [_, _, number], .. } => {
+            Sum::Number(number) | Sum::Largest(number) | Sum::Bits { bits: number, .. } | Sum::Text { numbers: [_, _, number], .. } => {
                 let kept = f.select_x(is_new, Cond::Eq, zero, number.fixed(), zero);
                 f.set(*number, kept);
             }
-            Sum::Float(number) => {
+            Sum::Float(number) | Sum::Product(number) => {
                 let mask = mask(f);
                 let kept = f.and(*number, mask);
                 f.set(*number, kept);
             }
-            Sum::Spread(count, [_, sum, squares]) => {
+            Sum::Spread(count, floats) => {
                 let mask = mask(f);
-                for number in [sum, squares] {
+                // Without any values, it doesn't matter where distances start.
+                for number in &floats[if floats.len() > 3 { 2 } else { 1 }..] {
                     let kept = f.and(*number, mask);
                     f.set(*number, kept);
                 }
@@ -400,6 +413,19 @@ impl Sum {
                 let sum = f.fadd_2d(*number, more);
                 f.set(*number, sum);
             }
+            Sum::Product(number) => {
+                let (more, one) = (load(f, 0), f.constant::<X>(1f64.to_bits()));
+                let one = f.fmov_d_x(one).cast::<D2>();
+                let (before, more) = (f.add_2d(*number, one), f.add_2d(more, one));
+                let product = f.fmul_2d(before, more);
+                let product = f.sub_2d(product, one);
+                f.set(*number, product);
+            }
+            Sum::Bits { bits, is_xor } => {
+                let more = f.ldr_x(record, field * 8);
+                let both = if *is_xor { f.eor_x(*bits, more) } else { f.orr_x(*bits, more) };
+                f.set(*bits, both);
+            }
             Sum::Text { numbers, largest } => {
                 let other = [0, 1, 2].map(|i| load_x(f, record, (field + i) * 8));
                 let (better, done) = (f.label(), f.label());
@@ -412,31 +438,40 @@ impl Sum {
                 numbers.iter().zip(other).for_each(|(number, other)| f.set(*number, other.fixed()));
                 f.place(done);
             }
-            Sum::Spread(count, [start, sum, squares]) => {
+            Sum::Spread(count, floats) => {
+                let values = if floats.len() > 3 { 2 } else { 1 };
+                let ((starts, sums), products) = (floats[..2 * values].split_at(values), &floats[2 * values..]);
                 let (more, zero) = (f.ldr_x(record, field * 8), f.constant::<X>(0));
-                // As in `merged_spread`, but with masks instead of conditions.
+                // As in `merge_spreads`, but with masks instead of conditions.
                 let [is_first, is_empty] = [count.fixed(), more].map(|count| {
                     let is_zero = f.compare_x(count, Cond::Eq, zero);
                     let mask = f.sub_x(zero, is_zero);
                     f.fmov_d_x(mask).cast::<D2>()
                 });
-                let (other, other_sum, other_squares) = (load(f, 1), load(f, 2), load(f, 3));
-                let from = f.select(is_first, other, start.fixed());
-                let other = f.select(is_empty, from, other);
-                let distance = f.fsub_2d(other, from);
                 let weight = f.scvtf_d(more).cast::<D2>();
-                let moved = f.fmul_2d(weight, distance);
-                let new_sum = f.fadd_2d(*sum, other_sum);
-                let new_sum = f.fadd_2d(new_sum, moved);
-                let twice = f.fadd_2d(other_sum, other_sum);
-                let factor = f.fadd_2d(twice, moved);
-                let product = f.fmul_2d(factor, distance);
-                let new_squares = f.fadd_2d(*squares, other_squares);
-                let new_squares = f.fadd_2d(new_squares, product);
+                let (mut other_sums, mut distances, mut moved) = (vec![], vec![], vec![]);
+                for (value, start) in starts.iter().enumerate() {
+                    let other = load(f, 1 + value);
+                    let from = f.select(is_first, other, start.fixed());
+                    let other = f.select(is_empty, from, other);
+                    distances.push(f.fsub_2d(other, from));
+                    moved.push(f.fmul_2d(weight, distances[value]));
+                    other_sums.push(load(f, 1 + values + value));
+                    f.set(*start, from);
+                }
+                for ((sum, other), moved) in sums.iter().zip(&other_sums).zip(&moved) {
+                    let new = f.fadd_2d(*sum, *other);
+                    let new = f.fadd_2d(new, *moved);
+                    f.set(*sum, new);
+                }
+                for ((number, product), &(a, b)) in products.iter().enumerate().zip(products_of(values > 1)) {
+                    let change = change_of_product(f, [other_sums[a], other_sums[b]], [moved[a], moved[b]], [distances[a], distances[b]], a == b);
+                    let other = load(f, 1 + 2 * values + number);
+                    let new = f.fadd_2d(*product, other);
+                    let new = f.fadd_2d(new, change);
+                    f.set(*product, new);
+                }
                 let new_count = f.add_x(*count, more);
-                f.set(*start, from);
-                f.set(*sum, new_sum);
-                f.set(*squares, new_squares);
                 f.set(*count, new_count);
             }
         }

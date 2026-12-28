@@ -10,7 +10,7 @@ use super::{
 };
 use crate::{
     Arithmetic, BestText, Bounds, Check, ColumnType, ConstantText, DateFunction, Exact, Field, FieldType, Input, Layout, Loop, Pipeline, Step, Text, TextPart, TextVars, Type, Value, compare_texts,
-    WindowState, compare_with, conversion_can_fail, has_only_digits, hash, pieces::{Content, Pieces},
+    WindowState, compare_with, conversion_can_fail, has_only_digits, hash, pieces::{Content, Pieces}, products_of,
 };
 use backend::{BitRange, Builder, Cond, D, D2, Label, Mask, P, S4, Val, Var, X};
 use std::{collections::{BTreeMap, HashMap}, mem::offset_of};
@@ -774,39 +774,73 @@ impl Generator<'_> {
                 let after = self.f.fadd_d(before, value);
                 return self.f.str_d(after, group, offset);
             }
-            Step::MergeSpread { field, count, start, sums } => {
+            Step::MergeSpread { field, count, starts, sums } => {
                 let group = self.table.as_ref().unwrap().group;
                 let (group, offset) = address(f, group, self.made.fields[*field].offset);
-                let (more, other) = (get(count).number, get(start).number);
-                let sums = sums.as_ref().map(|sums| sums.each_ref().map(|sum| get(sum).number));
-                // See `merged_spread`.
-                let (before, start) = (f.ldr_x(group, offset), f.ldr_x(group, offset + 8));
-                let zero = f.constant::<X>(0);
-                let start = f.select_x(before, Cond::Eq, zero, other, start);
-                // Without any more values, the distance is 0.
-                let is_certain = self.bounds[count.0].min > 0;
-                let other = if is_certain { other } else { f.select_x(more, Cond::Eq, zero, start, other) };
-                let count = f.add_x(before, more);
-                f.str_x(count, group, offset);
-                f.str_x(start, group, offset + 8);
+                let more = get(count).number;
+                let starts: Vec<Val<X>> = starts.iter().map(|start| get(start).number).collect();
+                let sums: Vec<Val<X>> = sums.iter().map(|sum| get(sum).number).collect();
+                // See `merge_spreads`.
+                let values = starts.len();
+                let at = |field: usize| offset + field * 8;
+                let (before, zero) = (f.ldr_x(group, at(0)), f.constant::<X>(0));
                 let float = |f: &mut Builder, bits: Val<X>| f.fmov_d_x(bits).cast::<D2>();
-                let (start, other) = (float(f, start), float(f, other));
-                let distance = f.fsub_2d(other, start);
-                let [mut sum, mut squares] = [16, 24].map(|field| f.ldr_d(group, offset + field).cast::<D2>());
-                let (mut moved, mut factor) = (distance, distance);
-                if let Some(sums) = sums {
-                    let [more_sum, more_squares] = sums.map(|bits| float(f, bits));
-                    let more = f.scvtf_d(more);
-                    moved = f.fmul_2d(more.cast(), distance);
-                    let twice = f.fadd_2d(more_sum, more_sum);
-                    factor = f.fadd_2d(twice, moved);
-                    sum = f.fadd_2d(sum, more_sum);
-                    squares = f.fadd_2d(squares, more_squares);
+                let mut distances = vec![];
+                for (value, other) in starts.into_iter().enumerate() {
+                    let start = f.ldr_x(group, at(1 + value));
+                    let start = f.select_x(before, Cond::Eq, zero, other, start);
+                    // Without any more values, the distance is 0.
+                    let is_certain = self.bounds[count.0].min > 0;
+                    let other = if is_certain { other } else { f.select_x(more, Cond::Eq, zero, start, other) };
+                    f.str_x(start, group, at(1 + value));
+                    let (start, other) = (float(f, start), float(f, other));
+                    distances.push(f.fsub_2d(other, start));
                 }
-                let product = f.fmul_2d(factor, distance);
-                let results = [f.fadd_2d(sum, moved), f.fadd_2d(squares, product)];
-                f.str_d(results[0].cast::<D>(), group, offset + 16);
-                return f.str_d(results[1].cast::<D>(), group, offset + 24);
+                let count = f.add_x(before, more);
+                f.str_x(count, group, at(0));
+                let sums: Vec<Val<D2>> = sums.into_iter().map(|bits| float(f, bits)).collect();
+                let mut moved = distances.clone();
+                if !sums.is_empty() {
+                    let more = f.scvtf_d(more).cast();
+                    moved = distances.iter().map(|distance| f.fmul_2d(more, *distance)).collect();
+                }
+                for value in 0..values {
+                    let mut sum = f.ldr_d(group, at(1 + values + value)).cast::<D2>();
+                    if let Some(more) = sums.get(value) {
+                        sum = f.fadd_2d(sum, *more);
+                    }
+                    let sum = f.fadd_2d(sum, moved[value]);
+                    f.str_d(sum.cast::<D>(), group, at(1 + values + value));
+                }
+                for (number, &(a, b)) in products_of(values > 1).iter().enumerate() {
+                    let field = at(1 + 2 * values + number);
+                    let mut product = f.ldr_d(group, field).cast::<D2>();
+                    let change = if sums.is_empty() { f.fmul_2d(distances[a], distances[b]) } else {
+                        product = f.fadd_2d(product, sums[values + number]);
+                        change_of_product(f, [sums[a], sums[b]], [moved[a], moved[b]], [distances[a], distances[b]], a == b)
+                    };
+                    let product = f.fadd_2d(product, change);
+                    f.str_d(product.cast::<D>(), group, field);
+                }
+                return;
+            }
+            Step::MultiplyFloat { field, value } => {
+                let (group, field) = (self.table.as_ref().unwrap().group, self.made.fields[*field]);
+                let (before, value, one) = (load(f, group, field), get(value).number, f.constant::<X>(1f64.to_bits()));
+                let [before, value] = [before, value].map(|bits| {
+                    let bits = f.add_x(bits, one);
+                    f.fmov_d_x(bits).cast::<D2>()
+                });
+                let product = f.fmul_2d(before, value).cast::<D>();
+                let product = f.fmov_x_d(product);
+                let after = f.sub_x(product, one);
+                return store(f, group, field, after);
+            }
+            Step::MergeBits { field, value, is_xor } => {
+                let (group, field) = (self.table.as_ref().unwrap().group, self.made.fields[*field]);
+                let (before, value) = (load(f, group, field), get(value).number);
+                let after = if *is_xor { f.eor_x(before, value) } else { f.orr_x(before, value) };
+                return store(f, group, field, after);
             }
             Step::Raise { field, value } => {
                 let (group, field) = (self.table.as_ref().unwrap().group, self.made.fields[*field]);
@@ -927,6 +961,8 @@ impl Generator<'_> {
             | Step::CountValues { .. }
             | Step::Sum { .. }
             | Step::SumFloats { .. }
+            | Step::MultiplyFloats { .. }
+            | Step::CombineBits { .. }
             | Step::Slot { .. }
             | Step::SumLow { .. }
             | Step::SumHigh { .. }
@@ -1475,4 +1511,17 @@ impl Generator<'_> {
             self.f.str_x(count, self.state, offset_of!(GroupState, passed));
         }
     }
+}
+
+/// What has to be added to a sum of products of distances if these are from other numbers than before, see [`merge_spreads`](crate::merge_spreads).
+pub fn change_of_product(f: &mut Builder, sums: [Val<D2>; 2], moved: [Val<D2>; 2], distances: [Val<D2>; 2], is_square: bool) -> Val<D2> {
+    if is_square {
+        let twice = f.fadd_2d(sums[0], sums[0]);
+        let factor = f.fadd_2d(twice, moved[0]);
+        return f.fmul_2d(factor, distances[0]);
+    }
+    let one = f.fmul_2d(sums[0], distances[1]);
+    let factor = f.fadd_2d(sums[1], moved[1]);
+    let other = f.fmul_2d(factor, distances[0]);
+    f.fadd_2d(one, other)
 }

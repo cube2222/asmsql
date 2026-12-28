@@ -4,7 +4,7 @@
 use super::{Ending, Query, Table, columns, numbers, filter::conjuncts, order::Packing, sets::View, states::{self, Centered, Extreme, State, Stored, Sum}, steps::{ColumnStep, Remembered, Steps}, windows::NumberedRows};
 use crate::{
     Aggregate, Arithmetic, BestRow, Bounds, Column, Comparison, ConstantText, Exact, Expr, ExprKind, Facts, FirstOfGroups, FirstOfKeys, FloatFunction, GroupTable, Input, KeyEnd, Layout, LeftOfGroup, Order, Output, OutputColumn, OverTable,
-    Pipeline, Rank, RowsToSort, Select, SortKey, SortedGroups, Spread, Step, TextOfRows, Type, Value, Ways,
+    OfPairs, Pipeline, Rank, RowsToSort, Select, SortKey, SortedGroups, Spread, Step, TextOfRows, Type, Value, Ways, products_of,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -360,6 +360,9 @@ pub fn bounds(query: &Query, facts: &Facts, number: usize) -> Bounds {
         Aggregate::Average(expr) => of(expr, Bounds::ANY),
         // A single value isn't enough for a sample.
         Aggregate::Spread { of: expr, kind } => Bounds { nullable: kind.of_sample || query.can_be_empty(expr, facts), ..Bounds::ANY },
+        Aggregate::Pairs { .. } => Bounds { nullable: true, ..Bounds::ANY },
+        Aggregate::Product(expr) => of(expr, Bounds::ANY),
+        Aggregate::Bits { of: expr, .. } => of(expr, bounds_of_bits(facts.bounds(expr))),
         Aggregate::Min(expr) | Aggregate::Max(expr) => of(expr, facts.bounds(&expr.clone().ordered())),
         Aggregate::Concat(texts) => of(&texts.text, Bounds::ANY),
         Aggregate::Best(best) => {
@@ -368,6 +371,14 @@ pub fn bounds(query: &Query, facts: &Facts, number: usize) -> Bounds {
         }
         Aggregate::Ranked { .. } | Aggregate::MostOften { .. } | Aggregate::Distinct(_) => unreachable!("only the first stages have them"),
     }
+}
+
+/// What numbers within these bounds can become if they are combined bit by bit.
+fn bounds_of_bits(Bounds { min, max, .. }: Bounds) -> Bounds {
+    // All bits before these are the same as the sign.
+    let bits = [min, max].map(|number| 64 - (number ^ number >> 63).leading_zeros()).into_iter().max().expect("there are two");
+    let largest = ((1u64 << bits.min(63)) - 1) as i64;
+    Bounds::new(if min < 0 { -1 - largest } else { 0 }, largest)
 }
 
 /// The same for all of them, as the input of another grouping.
@@ -573,6 +584,22 @@ fn aggregated_number(steps: &mut Steps, query: &Query, facts: &Facts, stored: &d
             if query.can_be_empty(expr, facts) { null_if_none(steps, value, count) } else { value }
         }
         Aggregate::Spread { of, kind } => spread(steps, query, facts, stored, of, *kind),
+        Aggregate::Pairs { of, kind } => of_pairs(steps, facts, stored, of, *kind),
+        Aggregate::Product(of) => {
+            // See `Merge::MultiplyFloats`.
+            let (stored_product, one) = (stored.read(steps, &State::Product(of.clone()), Bounds::ANY), steps.constant(1f64.to_bits() as i64, Type::Int64));
+            let value = steps.add(|out| Step::Arithmetic { out, op: Arithmetic::Add, left: stored_product, right: one, check: None });
+            let count = count(steps, of);
+            if query.can_be_empty(of, facts) { null_if_none(steps, value, count) } else { value }
+        }
+        Aggregate::Bits { of, is_xor } => {
+            let value = stored.read(steps, &State::Bits { value: of.clone(), is_xor: *is_xor }, bounds_of_bits(facts.bounds(of)));
+            if !query.can_be_empty(of, facts) {
+                return value;
+            }
+            let count = count(steps, of);
+            null_if_none(steps, value, count)
+        }
         Aggregate::Min(value) | Aggregate::Max(value) => {
             let expr = &value.clone().ordered();
             let (largest, bounds) = (matches!(aggregate, Aggregate::Max(_)), facts.bounds(expr));
@@ -611,7 +638,7 @@ fn spread(steps: &mut Steps, query: &Query, facts: &Facts, stored: &dyn Kept, of
             divisor = steps.float_arithmetic(Arithmetic::Multiply, divisor, one, float);
         }
     } else {
-        let fields = stored.read_all(steps, &State::Spread(states::as_float(of)), Bounds::ANY);
+        let fields = stored.read_all(steps, &State::Spread(vec![states::as_float(of)]), Bounds::ANY);
         count = steps.add_bounded(facts.count_bounds(), |out| Step::Assume { out, value: fields[0] });
         let divisor_here = as_float(steps, count);
         // The average is this far from where the distances start.
@@ -635,6 +662,71 @@ fn spread(steps: &mut Steps, query: &Query, facts: &Facts, stored: &dyn Kept, of
     let least = steps.constant(if kind.of_sample { 2 } else { 1 }, Type::Int64);
     let is_enough = steps.compare(Comparison::Ge, count, least);
     steps.add_bounded(Bounds { nullable: true, ..Bounds::ANY }, |out| Step::NullIfNone { out, value: result, count: is_enough })
+}
+
+/// Something about how two values change together, given the fields of a [`Merge::Spread`](crate::Merge::Spread) of `x` and `y`.
+fn of_pairs(steps: &mut Steps, facts: &Facts, stored: &dyn Kept, of: &[Expr; 2], kind: OfPairs) -> Value {
+    let float = Type::Float64;
+    let fields = stored.read_all(steps, &State::Spread(of.to_vec()), Bounds::ANY);
+    let count = steps.add_bounded(facts.count_bounds(), |out| Step::Assume { out, value: fields[0] });
+    let rows = steps.convert(count, Type::Int64, float);
+    let calculate = |steps: &mut Steps, op, left, right| steps.float_arithmetic(op, left, right, float);
+    // How far the averages are from where the distances start.
+    let averages = [0, 1].map(|value| calculate(steps, Arithmetic::Divide, fields[3 + value], rows));
+    // The sum of the products of the distances from the averages.
+    let products = |steps: &mut Steps, number: usize| {
+        let (a, b) = products_of(true)[number];
+        let moved = calculate(steps, Arithmetic::Multiply, averages[a], fields[3 + b]);
+        let sum = calculate(steps, Arithmetic::Subtract, fields[5 + number], moved);
+        // A sum of squares can be a tiny bit below 0 because of rounding.
+        if a == b { steps.add(|out| Step::OfFloat { out, function: FloatFunction::Abs, value: sum, ty: float.stored() }) } else { sum }
+    };
+    let (mut least, mut different) = (1, vec![]);
+    let result = match kind {
+        OfPairs::Products(number) => products(steps, number),
+        OfPairs::Covariance { of_sample } => {
+            let sum = products(steps, 1);
+            least += of_sample as i64;
+            let divisor = if of_sample { self::calculate(steps, Arithmetic::Subtract, count, 1) } else { count };
+            let divisor = steps.convert(divisor, Type::Int64, float);
+            calculate(steps, Arithmetic::Divide, sum, divisor)
+        }
+        OfPairs::Correlation => {
+            let [xx, xy, yy] = [0, 1, 2].map(|number| products(steps, number));
+            different.extend([xx, yy]);
+            let square = calculate(steps, Arithmetic::Multiply, xx, yy);
+            let root = steps.add(|out| Step::OfFloat { out, function: FloatFunction::SquareRoot, value: square, ty: float.stored() });
+            calculate(steps, Arithmetic::Divide, xy, root)
+        }
+        OfPairs::Slope | OfPairs::Intercept => {
+            let [xx, xy] = [0, 1].map(|number| products(steps, number));
+            different.push(xx);
+            let slope = calculate(steps, Arithmetic::Divide, xy, xx);
+            if kind == OfPairs::Slope { slope } else {
+                let [x, y] = [0, 1].map(|value| calculate(steps, Arithmetic::Add, fields[1 + value], averages[value]));
+                let moved = calculate(steps, Arithmetic::Multiply, slope, x);
+                calculate(steps, Arithmetic::Subtract, y, moved)
+            }
+        }
+        OfPairs::Determination => {
+            let [xx, xy, yy] = [0, 1, 2].map(|number| products(steps, number));
+            different.push(xx);
+            // If `y` is always the same, the line goes through all of them.
+            let (one, zero) = (steps.constant(1f64.to_bits() as i64, float), steps.constant(0, Type::Int64));
+            let is_line = steps.compare(Comparison::Eq, yy, zero);
+            let [explained, all] = [(xy, xy), (xx, yy)].map(|(left, right)| calculate(steps, Arithmetic::Multiply, left, right));
+            let part = calculate(steps, Arithmetic::Divide, explained, all);
+            steps.add(|out| Step::Select { out, condition: is_line, then: one, otherwise: part })
+        }
+    };
+    // Floats that aren't negative have the same order as their bits.
+    let conditions = [(count, least)].into_iter().chain(different.into_iter().map(|sum| (sum, 1)));
+    let conditions: Vec<Value> = conditions.map(|(value, least)| {
+        let least = steps.constant(least, Type::Int64);
+        steps.compare(Comparison::Ge, value, least)
+    }).collect();
+    let all = conditions.into_iter().reduce(|left, right| steps.add_bounded(Type::Boolean.limits(), |out| Step::And { out, left, right })).expect("there is one");
+    steps.add_bounded(Bounds { nullable: true, ..Bounds::ANY }, |out| Step::NullIfNone { out, value: result, count: all })
 }
 
 /// The sum of an expression. If that may not fit in 64 bits, it has two halves, as in `Step::Whole`.

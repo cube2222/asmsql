@@ -514,7 +514,19 @@ impl Expressions<'_> {
             let text = self.text(2);
             return self.random.pick(&[Aggregate::Min, Aggregate::Max, Aggregate::Count])(text);
         }
-        match self.random.below(9) {
+        match self.random.below(12) {
+            11 => Aggregate::Bits { of: self.number(1), is_xor: self.random.chance(50) },
+            10 => {
+                // The result doesn't depend on the order in which they are multiplied.
+                let [one, other] = [1.0f64, -1.0].map(|number| Expr::constant(number.to_bits() as i64, Type::Float64));
+                Aggregate::Product(Expr::case(self.condition(1), one, if self.random.chance(20) { Expr::null(Type::Float64) } else { other }))
+            }
+            9 => {
+                let [x, y] = [(); 2].map(|()| if !self.exact.is_empty() && self.random.chance(50) { self.exact_float() } else { self.number(1).convert(Type::Float64) });
+                let of = [(&x, &y), (&y, &x)].map(|(value, other)| Expr::case_if_needed(other.clone().is_present(), value.clone(), Expr::null(Type::Float64)));
+                let kinds = [OfPairs::Correlation, OfPairs::Slope, OfPairs::Intercept, OfPairs::Determination, OfPairs::Products(0), OfPairs::Products(1), OfPairs::Covariance { of_sample: false }, OfPairs::Covariance { of_sample: true }];
+                Aggregate::Pairs { of: Box::new(of), kind: self.random.pick(&kinds) }
+            }
             0 | 1 => Aggregate::CountRows,
             2 => Aggregate::Count(self.any(2)),
             _ if !self.exact.is_empty() && self.random.chance(30) => {
@@ -905,19 +917,35 @@ fn same_nan(fields: &[Field], mut group: Vec<i64>) -> Vec<i64> {
             *value = f64::NAN.to_bits() as i64;
         }
     }
+    // With infinite values, there are no distances, and the results of all aggregates are NaN. What the sums of the products are then depends on the order.
+    for at in (0..fields.len()).filter(|at| fields[*at].merge.is_spread()) {
+        if group[at] == 0 {
+            continue;
+        }
+        let values = 1 + (fields[at].merge == Merge::Spread { is_of_pairs: true }) as usize;
+        if group[at + 1..at + 1 + 2 * values].iter().any(|number| !f64::from_bits(*number as u64).is_finite()) {
+            group[at + 1 + values..at + fields[at].merge.fields()].fill(f64::NAN.to_bits() as i64);
+        }
+    }
     group
 }
 
 /// The last digits of the sums in a [`Merge::Spread`] depend on the order as well. Takes them over where they are about the same.
 fn same_spreads(fields: &[Field], state: &mut [i64], others: &[i64]) {
-    for at in (0..fields.len()).filter(|at| fields[*at].merge == Merge::Spread) {
+    for at in (0..fields.len()).filter(|at| fields[*at].merge.is_spread()) {
+        let is_of_pairs = fields[at].merge == Merge::Spread { is_of_pairs: true };
+        let values = 1 + is_of_pairs as usize;
         let float = |numbers: &[i64], field: usize| f64::from_bits(numbers[at + field] as u64);
-        // As far as all distances together could be.
-        let size = (state[at] as f64 * float(state, 3)).sqrt();
+        let products = |number: usize| 1 + 2 * values + number;
+        let squares: Vec<f64> = products_of(is_of_pairs).iter().enumerate().filter(|(_, (a, b))| a == b).map(|(number, _)| float(state, products(number))).collect();
         let same = |field, size: f64| (float(state, field) - float(others, field)).abs() <= 1e-12 * size;
+        // As far as all distances together could be.
+        let sums = squares.iter().enumerate().all(|(value, square)| same(1 + values + value, (state[at] as f64 * square).sqrt()));
+        let sums_of_products = products_of(is_of_pairs).iter().enumerate().all(|(number, (a, b))| same(products(number), (squares[*a] * squares[*b]).sqrt()));
         // If the squares are too large, anything can come out.
-        if !size.is_finite() || same(2, size) && same(3, float(others, 3)) {
-            state[at + 2..at + 4].copy_from_slice(&others[at + 2..at + 4]);
+        if squares.iter().any(|square| !(state[at] as f64 * square).is_finite()) || sums && sums_of_products {
+            let sums = at + 1 + values..at + fields[at].merge.fields();
+            state[sums.clone()].copy_from_slice(&others[sums]);
         }
     }
 }
@@ -946,8 +974,9 @@ fn totals() {
         let nulls = random.chance(50);
         let mut state = vec![0; rows.layout.fields.len()];
         // From where distances are measured.
-        for at in (0..state.len()).filter(|at| rows.layout.fields[*at].merge == Merge::Spread) {
-            state[at + 1] = (random.below(9) as f64 / 2.0).to_bits() as i64;
+        for at in (0..state.len()).filter(|at| rows.layout.fields[*at].merge.is_spread()) {
+            let values = if let Merge::Spread { is_of_pairs: true } = rows.layout.fields[at].merge { 2 } else { 1 };
+            state[at + 1..at + 1 + values].fill_with(|| (random.below(9) as f64 / 2.0).to_bits() as i64);
         }
         let mut expected = Results { slots: state.clone(), ..Default::default() };
         // Texts are in the same places of a state of their own.
@@ -1782,7 +1811,7 @@ fn check_windows(order: &Order, windows: &Windows, width: usize, rows: Vec<Vec<i
             for (row, (own, expected)) in own.chunks_exact(size).zip(&expected).enumerate() {
                 assert_eq!(same_nan(&nan_fields, own.to_vec()), same_nan(&nan_fields, expected.clone()), "{}", context());
                 // In any order, unless it makes a difference.
-                if !fields.iter().any(|merge| matches!(merge, Merge::AddFloats | Merge::Spread)) {
+                if !fields.iter().any(|merge| matches!(merge, Merge::AddFloats | Merge::Spread { .. })) {
                     let mut simple = vec![0; size];
                     (frames_expected[row][0]..frames_expected[row][1]).for_each(|other| add_records(&added, |_| false, &mut simple, &records_expected[other as usize]));
                     assert_eq!(*expected, simple, "{}", context());

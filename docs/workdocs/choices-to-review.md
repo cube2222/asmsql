@@ -6,7 +6,10 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 
 ## New
 
-Nothing since 2026-12-28, 21:10.
+- **`time_bucket(INTERVAL '6 hours', t, 'Europe/Warsaw')` starts at 00:00 and 06:00, also in summer.** In DuckDB, it's 01:00 and 07:00 in summer, because it counts the hours from a day in winter. Without a zone, buckets start in UTC, as in the others, and so does a start that's given, such as `time_bucket(INTERVAL '1 day', t, <start>)`.
+- **For steps back in time, days come before hours.** So in a series with `INTERVAL '-1 day -7 hours'` and a time zone, the day is subtracted first, as in PostgreSQL. DuckDB subtracts the hours first.
+- **A list of days with a time zone that depends on the row is an error,** such as `SELECT range(m, m + INTERVAL '2 days', INTERVAL '1 day')`. In `FROM` and `unnest`, it works.
+- **The sum of differences between timestamps is a single number,** so two times 1 day and 15 hours are `3 days 06:00:00`. PostgreSQL adds days and hours separately, and returns `2 days 30:00:00`. Both are equally long, and DuckDB can't sum intervals. That keeps such sums as fast as those of numbers. (Being built)
 
 ## Waiting for Kuba
 

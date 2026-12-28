@@ -16,7 +16,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 The machine has 8 cores and 32 GB since 2026-12-28.
 
-**Running now:** closing gaps in the random tests (step 4), the functions for [JSON](workdocs/json-arrays.md), [joins by time](workdocs/joins-by-time.md), and what Kuba decided about [dates and times](workdocs/dates-and-times.md) (all step 10).
+**Running now:** closing gaps in the random tests (step 4), the functions for [JSON](workdocs/json-arrays.md), [joins by time](workdocs/joins-by-time.md), and intervals with parts, for [dates and times](workdocs/dates-and-times.md) (all step 10).
 
 **Next, in this order:**
 
@@ -37,7 +37,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
 **After that, breadth comes first.** (Kuba, 2026-12-28) Of 33 common features that Claude tried, 32 don't work yet. Each step gets a design first.
 
 10. **The gaps for everyday queries:**
-    - [Dates and times](workdocs/dates-and-times.md): functions, time zones, formats, and the types for intervals and `TIME` work. Next are five changes that Kuba decided, such as `UTC+2` as a time zone, and then intervals keep their months, days and hours separately, so that 26 hours stay 26 hours. (Kuba) After that comes `TIME_NS`, so that nanoseconds from Parquet files aren't cut. (Kuba) Left out are `to_char` for numbers and intervals, some of PostgreSQL's formats (`BC`, `RM`, `TZ`), formats and time zones from a column, and `TIMETZ`.
+    - [Dates and times](workdocs/dates-and-times.md): functions, time zones, formats, and the types for intervals and `TIME` work. Being built: intervals keep their months, days and hours separately, so that 26 hours stay 26 hours. (Kuba) After that comes `TIME_NS`, so that nanoseconds from Parquet files aren't cut. (Kuba) Left out are `to_char` for numbers and intervals, some of PostgreSQL's formats (`BC`, `RM`, `TZ`), formats and time zones from a column, and `TIMETZ`.
     - Aggregates are done: `arg_max`, `first`, `bool_and`, quantiles, `mode`, `corr`, bits and approximate counts, and "the latest row for each customer" with `row_number() = 1` or `DISTINCT ON` is a grouping now. Rare ones are left, such as `histogram`, `skewness`, `approx_top_k`, and quantiles in sliding frames.
     - [Conveniences](workdocs/conveniences.md): all of them are built. Names from the same `SELECT`, `SELECT * EXCLUDE`, `COLUMNS`, `GROUP BY ALL` and `generate_series` are on `main`. `filename`, several statements in one call, views, `DESCRIBE` and `EXPLAIN` follow once a crash with very deep expressions is fixed.
     - [Joins by time](workdocs/joins-by-time.md): as-of joins work, also written with `LATERAL` or a subquery, take about a fifth of DuckDB's time, and need little memory if the left table is small. Joins with two inequalities, such as events that overlap with a period, are being built, and totals over them without making pairs.

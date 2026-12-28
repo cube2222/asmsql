@@ -101,6 +101,11 @@ fn within_others() {
         "SELECT k, sum((SELECT count(*) FROM b WHERE b.k = a.k)) FROM a GROUP BY ROLLUP (k)",
         "SELECT k, m, (SELECT count(*) FROM b WHERE b.k = a.k) FROM a GROUP BY ROLLUP (k, m)",
         "SELECT k, (SELECT grouping(a.k)), (SELECT max(b.x) + grouping(a.k) FROM b) FROM a GROUP BY ROLLUP (k)",
+        // A key that's a constant in the end.
+        "SELECT (SELECT t.n), count(*) FROM (SELECT k, 5 AS n FROM a) AS t GROUP BY CUBE (1)",
+        "SELECT (SELECT t.n), k, t.n, count(*) FROM (SELECT k, 5 AS n FROM a) AS t GROUP BY ROLLUP (1, 2, 3)",
+        "SELECT (SELECT t.n WHERE 1 IS NULL), count(*) FROM (SELECT 5 AS n FROM a) AS t GROUP BY GROUPING SETS ((1), (1), ())",
+        "SELECT (SELECT t.n WHERE 1 IS NULL), count(*) FROM (SELECT 5 AS n FROM a) AS t GROUP BY 1",
         "SELECT k, sum(x) FROM a GROUP BY ROLLUP (k) HAVING EXISTS (SELECT * FROM b WHERE b.k = a.k AND grouping(a.k) = 0)",
         // For each row of another query. The total has a row even if nothing matches.
         "SELECT id, (SELECT count(*) FROM (SELECT m, count(*) FROM b WHERE b.k = a.k GROUP BY ROLLUP (m)) AS t) FROM a",

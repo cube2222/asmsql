@@ -276,6 +276,7 @@ fn of_text(function: &TextFunction, value: &Expr, column: Names) -> String {
         TextFunction::Characters => format!("length({text})"),
         TextFunction::Case(Case::Upper) => format!("upper({text})"),
         TextFunction::Case(Case::Lower) => format!("lower({text})"),
+        TextFunction::JsonString => format!("to_json({text})"),
         TextFunction::Trim(_) => format!("trim({text})"),
         TextFunction::Substring(_) => format!("substring({text})"),
         TextFunction::Split { delimiter, number } => format!("split_part({text}, {}, {number})", quoted(delimiter.bytes())),

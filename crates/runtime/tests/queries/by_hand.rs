@@ -4,7 +4,7 @@
 //! To add one, write it into one of the files, or into a new one. Between two queries, there's a line with only a `;`.
 //!
 //! - The tables are those of TPC-H. `-- Tables: job` at the top of a file is for the films of the Join Order Benchmark, and `-- Tables: hits` for the visits of ClickBench.
-//!   `-- Tables: lists` is for Parquet files with lists, see [`tables_with_lists`]. TPC-H is there as well.
+//!   `-- Tables: lists` is for Parquet files with lists, see [`tables_with_lists`], and `-- Tables: events` for a JSON file, see [`events`]. TPC-H is there as well.
 //! - If we differ from DuckDB on purpose, a line before the query says how to write the same for DuckDB: `-- DuckDB: btrim(x, '-') → trim(x, '-')`. If that's not possible,
 //!   the query belongs into one of the other tests, with the result that we expect.
 
@@ -12,11 +12,12 @@ use super::{
     common::{check_any_order, options},
     stored::{stored_files, stored_results},
 };
-use runtime::{Engine, Options, Zone};
+use runtime::{Engine, LineFormat, LocalFile, Options, Zone};
 use std::{
     collections::HashMap,
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 /// Splits a query from the lines before it, and returns it for us and for DuckDB.
@@ -73,6 +74,24 @@ fn tables_with_lists(data: &Path) -> Vec<PathBuf> {
     tables.iter().map(|(name, _, _)| file(&folder, name)).collect()
 }
 
+/// A JSON file with one event for each order, which has the customer, the lines of the order, and some tags. DuckDB makes it.
+fn events(data: &Path) -> PathBuf {
+    let table = |name: &str| format!("read_parquet('{}/tpch/tables/{name}.parquet')", data.display());
+    let script = |folder: &Path| format!(
+        "COPY (
+            SELECT o_orderkey AS id, o_orderdate::TIMESTAMP + INTERVAL (o_orderkey * 7919 % 86400) SECOND AS moment,
+                {{'name': c_name, 'nation': n_name, 'segment': c_mktsegment, 'phones': [c_phone]}} AS customer, items,
+                list_filter([lower(split_part(o_orderpriority, '-', 2)), CASE WHEN o_totalprice > 250000 THEN 'large' END, CASE WHEN o_orderkey % 7 = 0 THEN 'say \"hi\"' END], lambda tag: tag IS NOT NULL) AS tags, o_comment AS note
+            FROM {} JOIN {} ON c_custkey = o_custkey JOIN {} ON n_nationkey = c_nationkey LEFT JOIN (
+                SELECT l_orderkey, list({{'part': l_partkey, 'quantity': l_quantity::INTEGER, 'price': l_extendedprice::DOUBLE, 'mode': l_shipmode, 'returned': CASE WHEN l_returnflag = 'R' THEN l_receiptdate END}} ORDER BY l_linenumber) AS items
+                FROM {} WHERE l_orderkey % 32 > 1 GROUP BY l_orderkey
+            ) ON l_orderkey = o_orderkey WHERE o_orderkey < 200000 ORDER BY o_orderkey
+        ) TO '{}/events.json' (FORMAT json);\n",
+        table("orders"), table("customer"), table("nation"), table("lineitem"), folder.display()
+    );
+    stored_files("events", script).join("events.json")
+}
+
 /// Makes these tables ready for us, and returns how to do that in DuckDB, and the files.
 fn open(tables: &str) -> (Engine, String, Vec<PathBuf>) {
     let data = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../local/data").canonicalize().unwrap();
@@ -80,6 +99,7 @@ fn open(tables: &str) -> (Engine, String, Vec<PathBuf>) {
     let mut files: Vec<PathBuf> = match tables {
         "hits" => vec![data.join("hits/hits_0.parquet")],
         "lists" => all_in("tpch/tables").chain(tables_with_lists(&data)).collect(),
+        "events" => all_in("tpch/tables").chain([events(&data)]).collect(),
         "tpch" => all_in("tpch/tables").collect(),
         _ => all_in(tables).collect(),
     };
@@ -90,6 +110,12 @@ fn open(tables: &str) -> (Engine, String, Vec<PathBuf>) {
     let mut setup = format!("SET TimeZone = '{zone}';\n");
     for file in &files {
         let name = if tables == "hits" { "hits" } else { file.file_stem().unwrap().to_str().unwrap() };
+        if name == "events" {
+            engine.add(name, engine.open_lines(LineFormat::Json, vec![Arc::new(LocalFile::open(file).unwrap())]).unwrap());
+            let columns = "id: 'BIGINT', moment: 'TIMESTAMP', customer: 'JSON', items: 'JSON', tags: 'JSON', note: 'VARCHAR'";
+            setup += &format!("CREATE VIEW {name} AS SELECT * FROM read_json('{}', format = 'newline_delimited', columns = {{{columns}}});\n", file.display());
+            continue;
+        }
         engine.add(name, engine.open(&[file]).unwrap());
         // The texts of ClickBench aren't marked as such.
         setup += &format!("CREATE VIEW {name} AS SELECT * FROM read_parquet('{}', binary_as_string = true);\n", file.display());

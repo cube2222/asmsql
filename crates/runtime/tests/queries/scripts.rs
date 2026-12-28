@@ -181,6 +181,12 @@ total: max(trunc(a::DOUBLE * 0.5)), sum(ln(a::DOUBLE * 0.5))
   read t: 3 rows, 1 of 2 columns
     where log10(a::DOUBLE) < 5.0 AND (a::DOUBLE * 0.5) IN (0.5, 1.5) AND ((a * 1) % 86400000000) > '10:00:00'
 ");
+    check("SELECT i->>'sku' AS sku, count(*) FROM (SELECT s::JSON AS j FROM t) t, unnest(j->'items') AS u(i) WHERE (i->>'n')::INT > 3 AND json_contains(j, '\"vip\"') GROUP BY 1", "
+group by (a value of s->'items'->'$[*]')->>'sku': count(*)
+  a row for each value of s->'items'->'$[*]'
+    where (a value of s->'items'->'$[*]')->>'n'::INTEGER > 3 AND json_contains(s, '\"vip\"')
+    read t: 3 rows, 1 of 2 columns
+");
     let ran = plan(&engine, "EXPLAIN ANALYZE SELECT t.a, sum(b) FROM t JOIN u ON t.a = u.a WHERE b > (SELECT avg(a) FROM t) GROUP BY t.a");
     for expected in ["ms in total, and 2 rows. ", "part 0, a constant:", "    total: avg(a)", "part 0 has 1 row, after ", "part 1, the result:", "join on t.a = u.a", "part 1 has 2 rows, after "] {
         assert!(ran.contains(expected), "`{expected}` isn't in {ran}");

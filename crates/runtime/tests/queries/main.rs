@@ -24,6 +24,7 @@ mod intervals;
 mod join_order;
 mod joins;
 mod json;
+mod json_arrays;
 mod json_values;
 mod large;
 mod large_decimals;

@@ -260,6 +260,13 @@ fn of_float(function: FloatFunction, value: Expr) -> Expr {
     }
 }
 
+/// Whether a float is neither infinite nor NaN.
+pub fn is_finite(value: Expr) -> Expr {
+    let infinity = float(f64::INFINITY, value.ty);
+    // NaN comes after all others.
+    Expr::compare(Comparison::Lt, of_float(FloatFunction::Abs, value).float_order(), infinity.float_order())
+}
+
 /// `abs`
 pub fn absolute(value: Expr) -> Result<Expr> {
     let ty = value.ty;

@@ -13,6 +13,22 @@ Arrays in JSON files are fast already, only the queries have to be written in ou
 
 The data and queries are in `local/experiments/json_arrays/`.
 
+## Where it is
+
+**Parked on 2026-12-28,** because large decimals come first. Parts 1 to 3 are done in the two commits before this one, `f4c7a3dc` and `e9f9b9d1` before they moved onto `a9ee34ff`. What's missing:
+
+- **Tests:** `json_arrays::`, `scripts::`, `json_values::errors`, the kernels and the new queries in `by_hand` passed before the move. After it, everything compiles, but nothing has run yet. `large::`, `lists::`, `string_agg::` and the rest of `by_hand` have to run, too.
+- **Part 4,** as described there.
+
+Choices on the way:
+
+- **`json_each` of a number or a string** is an error, as in PostgreSQL. DuckDB returns a row without a key. `null` gives no rows, as for `unnest`.
+- **`json_exists` with a path to several values** says whether there's any, as in PostgreSQL. DuckDB returns a list with `true` for each.
+- **`json_typeof`** has PostgreSQL's names, such as `number`, and `json_type` DuckDB's. `json_value` returns text, as in PostgreSQL.
+- **`json_contains`** only looks for a constant.
+- **JSON within JSON** stays as it's written, also with its spaces, as in PostgreSQL. DuckDB writes it again.
+- **`..name`,** lists of texts with a null in them, and keys that have escapes are done by the simple version in Rust. All other paths are generated.
+
 ## 1. Rows from arrays
 
 - **`unnest(items)`** for JSON, without a cast. An array gives a row for each value, and null or a missing field gives none. Everything else is an error, as in DuckDB. PostgreSQL also fails for a JSON `null`.
@@ -37,7 +53,14 @@ Strings need escapes there, and numbers that JSON doesn't have, such as `NaN`, a
 
 **Read an array only once.** In `SELECT i->>'sku', i->>'n' FROM ..., unnest(items) AS u(i)`, each item is found first, and then searched once for each field. A single kernel could go through the array and return a row with both fields for each item, and skip the rest. The same goes for `items->'$[*].sku'` within `unnest`, which doesn't need a list in between.
 
-First measure how much of the time goes into that. If it's less than a third, it isn't worth it.
+**It's worth it:** over the events above, finding `items` in each line takes 16 ms, 33 ms with a row for each item, and 50 ms with two of its fields. So at most 34 of 50 ms are at stake.
+
+**The plan,** which changes nothing in the front end:
+
+- `Unnested` over the single list of `lists::of_json` becomes one over the JSON itself, with another kind of `Added`. That's decided where the table is made, in `table()` of `runtime/src/program.rs`.
+- A kernel goes through the arrays of a batch of rows, and stops when it has a full batch of items. For each item, it writes the number of the row and a record with all functions of JSON that the scan needs of it, also of the item itself. Nothing is copied, apart from strings with escapes.
+- These records are what `JsonRecord` makes today, so `TextKernels::calculate` finds them as if they had been calculated already.
+- `keys` in `find.rs` has to go on up to the end of an object, because the next item starts there. An item with something unusual goes to the simple version on its own.
 
 ## Left out for now
 

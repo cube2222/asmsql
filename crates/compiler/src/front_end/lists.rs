@@ -120,7 +120,7 @@ pub fn as_text(list: Expr) -> Result<Expr> {
     Ok(joined(texts, Joined { separator: ConstantText::new(b", "), null: Some(ConstantText::new(b"NULL")), in_brackets: true }))
 }
 
-fn joined(texts: Expr, joined: Joined) -> Expr {
+pub fn joined(texts: Expr, joined: Joined) -> Expr {
     of_list(ListKind::Joined(joined), texts)
 }
 

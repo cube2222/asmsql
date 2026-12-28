@@ -170,6 +170,8 @@ pub enum TextFunction {
     Replace(Replace),
     /// With quotes where a printed list needs them, see [`quote`].
     Quote,
+    /// As a string in JSON, with its quotes.
+    JsonString,
     /// An interval with [all of its parts](intervals), as it's printed.
     IntervalText,
     /// The last character comes first.
@@ -280,7 +282,7 @@ impl TextFunction {
         if let TextFunction::List(function) = self {
             return function.makes_text();
         }
-        matches!(self, TextFunction::Case(_) | TextFunction::Capitalize | TextFunction::Replace(_) | TextFunction::Quote | TextFunction::IntervalText | TextFunction::Reverse | TextFunction::Md5 | TextFunction::Pad(_) | TextFunction::Repeat(_))
+        matches!(self, TextFunction::Case(_) | TextFunction::Capitalize | TextFunction::Replace(_) | TextFunction::Quote | TextFunction::IntervalText | TextFunction::JsonString | TextFunction::Reverse | TextFunction::Md5 | TextFunction::Pad(_) | TextFunction::Repeat(_))
     }
 
     /// How the results are stored.
@@ -344,6 +346,7 @@ impl TextFunction {
             TextFunction::Capitalize => capitalize::simple(text),
             TextFunction::Replace(replace) => replace.apply(text),
             TextFunction::Quote => quote::simple(text),
+            TextFunction::JsonString => json::string::simple(text),
             TextFunction::IntervalText => intervals::simple_text(text),
             TextFunction::Reverse => reverse::simple(text),
             TextFunction::Md5 => md5::simple(text),
@@ -446,6 +449,7 @@ impl TextFunction {
             TextFunction::Replace(replace) => WorkSize { strings: lens.map(|len| replace.longest(len)).sum::<usize>() + NEW_TEXT_SLACK, ..WorkSize::default() },
             TextFunction::Quote => WorkSize { strings: lens.map(quote::longest).sum::<usize>() + NEW_TEXT_SLACK, ..WorkSize::default() },
             TextFunction::IntervalText => intervals::text_size(lens.count()),
+            TextFunction::JsonString => WorkSize { strings: lens.map(json::string::longest).sum::<usize>() + NEW_TEXT_SLACK, ..WorkSize::default() },
             TextFunction::Reverse => reverse::work_size(lens),
             TextFunction::Md5 => md5::work_size(lens),
             TextFunction::Pad(pad) => pad.work_size(lens),
@@ -504,6 +508,7 @@ impl TextFunction {
             TextFunction::Replace(replace) => replace.emit(f, text, strings),
             TextFunction::Quote => quote::emit(f, text, strings),
             TextFunction::IntervalText => intervals::print(f, text, strings),
+            TextFunction::JsonString => json::string::emit(f, text, strings),
             TextFunction::Reverse => reverse::emit(f, text, strings),
             TextFunction::Md5 => md5::emit(f, text, strings),
             TextFunction::Pad(pad) => pad.emit(f, text, strings),
@@ -551,6 +556,7 @@ impl TextFunction {
             TextFunction::Parse { ty, .. } => [Converter::memory(), ty.zone().map_or(vec![], Zone::memory)].concat(),
             TextFunction::ParseMoment { format, .. } => format.memory(),
             TextFunction::Json(function) => function.memory(),
+            TextFunction::JsonString => vec![json::string::memory()],
             TextFunction::JsonRecord(record) => record.memory(),
             TextFunction::List(function) => function.memory(),
             _ => vec![],
@@ -844,6 +850,7 @@ impl fmt::Debug for TextFunction {
             TextFunction::Capitalize => write!(f, "Capitalize"),
             TextFunction::Replace(replace) => write!(f, "{replace:?}"),
             TextFunction::Quote => write!(f, "Quote"),
+            TextFunction::JsonString => write!(f, "JsonString"),
             TextFunction::IntervalText => write!(f, "IntervalText"),
             TextFunction::Reverse => write!(f, "Reverse"),
             TextFunction::Md5 => write!(f, "Md5"),

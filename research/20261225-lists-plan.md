@@ -100,6 +100,7 @@ So ClickHouse and DuckDB have two formats and convert between them, and we'd onl
 - **A list looks like this:** how many values there are, an entry for each one, a bit for each one if there are nulls, and then the bytes of texts. An entry is the number itself, or where a text ends.
 - **`array_agg` is `string_agg` with items in place of texts.** Each value is appended to its group in binary, with a byte that says whether it's null. A last pass turns that into a list.
 - **With many groups,** a thread's groups leave its table after each morsel, so all rows of a partition can be merged in their order. And a single short text is kept right in the state of its group. That made `array_agg` with a million groups 6 times faster.
+- **With few groups but much text,** they're also split between threads, by how much text they have. Before, that only depended on the number of groups. On the remote machine with 4 cores, 100 groups with 264 MB of text take 42 instead of 73 ms for `array_agg`, and 34 instead of 40 for `string_agg`. DuckDB takes 51 for the first one. If a single group has 98% of the text, nothing changes. (Measured on 2026-12-27, with `string_agg` and `array_agg` in turns with the version before)
 - **`unnest` is a table over the rows below it,** which isn't stored. The other columns are only copied if something needs them.
 - **Casts of lists** turn all values of a batch into one column, which goes through the usual code for casts.
 - **Rows are never grouped before a join** if a query has `array_agg` or `string_agg`.

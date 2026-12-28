@@ -2,6 +2,14 @@
 
 What happened since 2026-12-25, also while Kuba was away. Newest first, and all times are in UTC. Entries without a date are from 2026-12-25. The [action plan](current_status.md#right-now-the-action-plan) says what comes next.
 
+## 2026-12-28, 00:10: no more garbage in results, and faster lists of long texts
+
+- **The garbage in a result is fixed.** After an `ORDER BY`, a `CASE` with a text of more than 12 bytes could return something else. A result now keeps the constants of all code that ran for it, and not only those of the plan. The random query that had found it was wrong in 5 of 5 runs before, and in none of 5 with the fix.
+- **`array_agg` with few groups and much text is faster:** 42 instead of 73 ms for 100 groups with 264 MB of text, where DuckDB takes 51. ([Details](research/20261225-lists-plan.md#as-built))
+- **Five test runs ended without a result,** because they needed too much memory. The large suite of queries runs on its own now, and `local/heavy.sh` says when something was killed.
+- **`scripts/compare/compare.py` runs every query at least 4 times.** Before, a slow one could have a single run, and the first one is often much slower. That led to a false alarm.
+- **108 affected tests and the suite passed.** The whole test run comes later, for several merges together.
+
 ## 2026-12-27, 23:27: endless recursions
 
 - **A recursion that never ends is only an error if the result really needs its rows.** If it's joined with a table without rows, or in a `CASE` that's never true, there's a result now, as in PostgreSQL. A few rare forms are left. ([Details](research/20261225-recursive-plan.md#all-rounds-as-a-queue))

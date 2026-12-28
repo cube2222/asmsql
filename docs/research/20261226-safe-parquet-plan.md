@@ -6,7 +6,7 @@ Kuba asked for this on 2026-12-26, as one of three things that start after the o
 
 ## In short
 
-- **The rule:** a bad file may return wrong results or crash the query, though a clear error is better. But it must [never make us read or write memory that isn't ours](../../clarifications.md#parquet), or run foreign code.
+- **The rule:** a bad file may return wrong results or crash the query, though a clear error is better. But it must [never make us read or write memory that isn't ours](../clarifications.md#parquet), or run foreign code.
 - **Today, a bad file can do both,** in at least 7 ways for writing and 9 for reading. Nearly all of them come from sizes and counts that nobody compares with each other.
 - **Nearly all of them only need one check for each page or batch,** and none needs a branch for each value. So this should cost hardly any speed.
 - **Wrong statistics are mostly harmless for memory,** but [not everywhere](#whats-harmless), as this plan had claimed at first.
@@ -179,4 +179,4 @@ Kuba decided on 2026-12-26:
 
 - **Files that change while we read them.** If another program shortens a file, the process crashes, which the rule allows. Files from S3 are read into our own memory, so it can't happen there.
 - **Files that only take long, or need much memory.** The limits of a query are for that.
-- **JSON and CSV.** They have [the same rule](../../clarifications.md#json-and-csv) since the beginning, and are tested with broken files.
+- **JSON and CSV.** They have [the same rule](../clarifications.md#json-and-csv) since the beginning, and are tested with broken files.

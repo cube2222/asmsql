@@ -30,11 +30,11 @@ Tried with DuckDB 2.0.1 and DataFusion 56.0.0 on 2026-12-25:
 | `stddev`, `stddev_pop` of one value | Null and 0 | Null and 0 | Null and 0 |
 | `stddev` with infinity | `NaN` | `NaN` | `NaN` |
 
-- **`upper` and `lower` go character by character,** so a string never gets more characters. That fits [`ILIKE`](20261223-sql-semantics.md#floats-and-text), which also goes by the lowercase of each character.
+- **`upper` and `lower` go character by character,** so a string never gets more characters. That fits [`ILIKE`](../sql-semantics.md#floats), which also goes by the lowercase of each character.
 - **`round` for floats** goes away from zero in the middle, unlike casts. Whether a number is in the middle is decided by the exact product with the power of 10, as in DuckDB. Simply multiplying, rounding and dividing gives other results sometimes, because the product is rounded as well. The number of digits has to be a constant.
 - **`floor` and `ceil` of whole numbers** stay whole numbers. In both others, they become floats, so in DuckDB, `floor(9007199254740993)` ends in 2. Decimals stay decimals in all three. (Claude)
 - **`abs(x) < 5`** and similar comparisons become a range of `x`. So they never fail, and can skip row groups.
-- **`median` of decimals is a float,** for the same reasons as [`avg`](20261223-sql-semantics.md#they-differ). DuckDB loses a digit there.
+- **`median` of decimals is a float,** for the same reasons as [`avg`](../sql-semantics.md). DuckDB loses a digit there.
 
 **What's nearly free next to these** comes with them: `concat`, `floor` and `ceil`, `stddev_pop`, `var_samp` (also called `variance`) and `var_pop`, and `DISTINCT` in all of the aggregates.
 

@@ -1,6 +1,6 @@
 # Linux on Graviton5: results
 
-The engine also runs on Linux on ARM64. This is about how fast it is on an AWS Graviton5, and what's different there. Everything was measured on 2026-12-23 on an `m9g.2xlarge` in `eu-north-1`, with Ubuntu 26.04. The M4 stays the [primary target](../../clarifications.md#target).
+The engine also runs on Linux on ARM64. This is about how fast it is on an AWS Graviton5, and what's different there. Everything was measured on 2026-12-23 on an `m9g.2xlarge` in `eu-north-1`, with Ubuntu 26.04. The M4 stays the [primary target](../clarifications.md#target).
 
 ## The machine
 

@@ -179,7 +179,7 @@ What was planned:
 - **Faster comparisons.** With a constant that isn't `NaN`, a single float instruction gives the right result, without calculating the order first.
 - **A kernel for `BYTE_STREAM_SPLIT`,** which is a slow loop in Rust now (`join` in `parquet/column.rs`).
 
-What floats should do in detail, and why, is in the [note on semantics](20261223-sql-semantics.md#floats-and-text).
+What floats should do in detail, and why, is in the [note on semantics](../sql-semantics.md#floats).
 
 ### Where they overlap
 

@@ -1,5 +1,5 @@
 @docs/idea.md
-@clarifications.md
+@docs/clarifications.md
 
 - Use subagents for development when it makes sense.
 - Don't worry about backwards compatibility at any stage of development for now. This is all greenfield with no prod. No defensive programming either. When refactoring stuff, feel empowered to remove what's worth removing.
@@ -29,10 +29,11 @@ Agents only edit this section. A new rule replaces an old one where possible.
 @docs/current_status.md
 
 - `docs/current_status.md`: the action plan and the layout of the code. The main agent keeps it current, so that a new session can continue from there. It should take two minutes to read.
-- `clarifications.md`: all of Kuba's explicit decisions, and nothing else. Approving a design means its direction and what was discussed, not each line of it.
+- `docs/clarifications.md`: all of Kuba's explicit decisions, and nothing else. Approving a design means its direction and what was discussed, not each line of it.
 - `docs/workdocs/`: one document for each piece of work, from its design until it's merged.
 - `docs/architecture/`: how the most important parts work, up to date and concise. New pages are rare.
 - `docs/research/`: what we found out, as facts with their sources. Bugs in other engines go into `other_engine_bugs.md`.
+- `docs/sql-semantics.md`: where SQL engines disagree, and what we do. It's kept up to date.
 - `docs/ideas.md`: loose ideas, one line each. New ones go to Kuba in chat first.
 - `docs/development.md`: commands, measuring, data and machines.
 - `docs/features.md` only changes when Kuba asks for it.
@@ -43,7 +44,7 @@ Agents only edit this section. A new rule replaces an old one where possible.
 2. **Build:** one subagent per workdoc, in its own workspace. It records choices and results in there.
 3. **Test:** the subagent runs its new tests and the closest existing ones, about 5 minutes. Each fix gets a test that fails without it.
 4. **Finish:** the subagent moves its work onto the newest `main`. Findings that are useful elsewhere go to `research`, and an `architecture` page is updated if that's relevant, which is rare. The last commit deletes the workdoc. Then it reports briefly.
-5. **Merge:** the main agent reads the diff, runs the end-to-end suite (`by_hand`, 30 s), and pushes `main`. It doesn't repeat other tests. Kuba's decisions go to `clarifications.md`.
+5. **Merge:** the main agent reads the diff, runs the end-to-end suite (`by_hand`, 30 s), and pushes `main`. It doesn't repeat other tests. Kuba's decisions go to `docs/clarifications.md`.
 6. **Every few merges:** the whole suite, in the background. Failures are fixed on top.
 7. **At milestones, or when Kuba asks:** long runs of the random tests, benchmarks and SQLStorm. Speed is only measured here, unless a change is about speed.
 

@@ -4,7 +4,7 @@ For a part of step 4: the functions that ClickBench and TPC-H use. Distinct coun
 
 **Status:** Kuba agreed to it on 2026-12-24, and all of it was built on the same day. The [results](#results) are from the agent that built it, and there are [careful ones](20261224-strings-to-csv-results.md#functions) as well.
 
-A type for [nanoseconds](20261223-sql-semantics.md#nanoseconds) and [Unicode in regular expressions](20261223-sql-semantics.md#letters-in-regular-expressions) were added after that.
+A type for [nanoseconds](../sql-semantics.md#dates-and-timestamps) and [Unicode in regular expressions](../sql-semantics.md#regular-expressions) were added after that.
 
 ## What the benchmarks need
 

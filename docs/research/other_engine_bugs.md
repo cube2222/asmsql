@@ -3,7 +3,7 @@
 Bugs that we came across in other engines and libraries while testing ours. It's a living list, so it has no date in its name. (Kuba suggested it on 2026-12-24)
 
 - **What belongs here:** wrong results, crashes, and errors where a valid query should work. Each one with the shortest query that shows it, and the version.
-- **What doesn't:** where engines simply made another choice. That's in the [note on semantics](20261223-sql-semantics.md).
+- **What doesn't:** where engines simply made another choice. That's in the [note on semantics](../sql-semantics.md).
 - **None of them are reported yet,** and we haven't searched whether others did.
 
 All were tried again on 2026-12-24, with DuckDB 2.0.1 and DataFusion 56.0.0, unless noted otherwise.
@@ -48,7 +48,7 @@ A file from PyArrow with the values 1, 2, 3 and `NaN`. The footer says that the 
 | `count(*)` with `x < 100` | **4** | 3 | 3 |
 | `max(x)` | 3 | 3 | `NaN` |
 
-Parquet's specification says that readers shouldn't rely on these bounds when they look for `NaN`. We do the same as the others for filters, [on purpose](20261223-sql-semantics.md#floats-and-text), but not for `max`.
+Parquet's specification says that readers shouldn't rely on these bounds when they look for `NaN`. We do the same as the others for filters, [on purpose](../sql-semantics.md#floats), but not for `max`.
 
 ### Comparing nanoseconds with a date that's far away fails
 

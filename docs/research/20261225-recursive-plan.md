@@ -58,7 +58,7 @@ That's for recursions that need whole rounds, such as those with `DISTINCT`, a w
 - **The second part is a template.** Nothing but types is known about the last round there. For each round, the planner makes a copy that reads the stored last round with its exact numbers, and rules can change it again. What doesn't depend on the last round runs once, and stays stored.
 - **With `UNION`,** a round only has the rows that aren't there yet. That reads all rows in each round, so many rounds are slow here.
 - **A `LIMIT` outside stops an endless recursion,** also with a filter, a join, `DISTINCT` or `EXISTS` in between. It's tried whenever there are twice as many rows as the last time. An error in a later round only counts if the rows before it weren't enough.
-- **A calculation that can fail is always done,** also if nobody needs its result. Otherwise, `SELECT count(*)` over a recursion that only ends with an overflow would never end. That's an exception to the [rule about errors](../../clarifications.md#code-generation).
+- **A calculation that can fail is always done,** also if nobody needs its result. Otherwise, `SELECT count(*)` over a recursion that only ends with an overflow would never end. That's an exception to the [rule about errors](../clarifications.md#code-generation).
 - **What Claude chose:** the name within a subquery in an expression, such as in `NOT IN`, and on the right side of `EXCEPT`, is an error as in PostgreSQL. `DISTINCT` and window functions in the second part are about a single round. A decimal gets 18 digits right away, and a plain `NULL` in the first part takes its type from the second one.
 - **Tested with** random trees and graphs, and with 209 open recursive queries of SQLStorm: 169 ran, 147 return the same as DuckDB, and none returns something else. For the other 22, there was nothing to compare with.
 
@@ -114,7 +114,7 @@ Source: `cargo bench -p cli -- "recursion, "`
 
 From the last report of the agent that built it:
 
-- **The order of rows can change from run to run,** if the recursion looks up rows in large tables. How many rounds are planned one by one at the start depends on measured time, and those return the rows of a join in another order. 12 runs of one query gave two different orders. So a `LIMIT` without `ORDER BY` can return other rows each time. We don't [promise an order](../../clarifications.md#order-of-rows) for joins, and Kuba decided on 2026-12-27 that this is fine here as well.
+- **The order of rows can change from run to run,** if the recursion looks up rows in large tables. How many rounds are planned one by one at the start depends on measured time, and those return the rows of a join in another order. 12 runs of one query gave two different orders. So a `LIMIT` without `ORDER BY` can return other rows each time. We don't [promise an order](../clarifications.md#order-of-rows) for joins, and Kuba decided on 2026-12-27 that this is fine here as well.
 - **Recursions with the name twice,** or with `DISTINCT`, a window function or a `LIMIT` inside, are still planned round by round. What a round costs there wasn't measured.
 - **The limits come from this machine,** such as 3 ns for storing a row. Nothing was tried on the M4 or macOS.
 

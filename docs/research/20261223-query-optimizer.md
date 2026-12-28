@@ -2,7 +2,7 @@
 
 What we know so far about the optimizer. There's no separate one yet: [what exists](#what-exists) is spread over several parts of the compiler. The order of joins has its own [plan](20261224-joins-plan.md), and there's a [plan](20261225-optimizer-plan.md) for all the rest, which Kuba agreed to on 2026-12-25.
 
-**How to read this:** *Plan* is what we agreed on, and *Loose ideas* are things we might try, with no commitment. *Facts* have a source. Decisions are in [clarifications.md](../../clarifications.md).
+**How to read this:** *Plan* is what we agreed on, and *Loose ideas* are things we might try, with no commitment. *Facts* have a source. Decisions are in [clarifications.md](../clarifications.md).
 
 ## What exists
 

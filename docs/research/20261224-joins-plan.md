@@ -527,7 +527,7 @@ So it only pays off clearly if most rows pass, but not all of them.
 
 The M4, whose caches are different, and S3. Some limits, such as the 100 numbers per key, are from Graviton5.
 
-**Which rows a `LIMIT` without `ORDER BY` returns** can now differ between two runs of a join. We [never promised](../../clarifications.md#order-of-rows) an order for joins.
+**Which rows a `LIMIT` without `ORDER BY` returns** can now differ between two runs of a join. We [never promised](../clarifications.md#order-of-rows) an order for joins.
 
 ## All kinds of joins, as built
 

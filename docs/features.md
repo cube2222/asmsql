@@ -48,7 +48,7 @@ Expressions work everywhere: in results, filters, aggregates, and as keys for gr
 - **Without `ORDER BY`,** rows come in the order of the file.
 - **Only what's needed is read:** the columns that a query uses, and the parts of a file that can have matching rows. A `LIMIT` stops reading early.
 - **Groups, sorted rows and results have to fit in memory,** but files don't. By default, a query may use half of the machine's memory for them, and `--query-memory` changes that.
-- **Where SQL engines disagree,** we mostly do what DuckDB does. ([Details](research/20261223-sql-semantics.md))
+- **Where SQL engines disagree,** we mostly do what DuckDB does. ([Details](sql-semantics.md))
 
 ## What doesn't work yet
 

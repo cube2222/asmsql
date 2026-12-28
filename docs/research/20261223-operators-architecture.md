@@ -2,13 +2,13 @@
 
 How we currently think each operator should work, collected from conversations between Kuba and Claude on 2026-12-23. So far the engine has scans, filters, calculations, aggregates with or without groups, sorting, limits, all kinds of [joins](20261224-joins-plan.md), and [subqueries](20261225-subqueries-plan.md). See the results of the [first slice](20261223-first-slice-results.md), of [grouping](20261223-grouping-results.md), of [sorting](20261223-sorting-results.md), and of [expressions](20261224-expressions-results.md).
 
-**How to read this:** *Plan* is what we agreed to build, and *Loose idea* is something we might try, with no commitment. *Facts* have a source or a measurement. Most of this note is loose ideas. Decisions live in [clarifications.md](../../clarifications.md).
+**How to read this:** *Plan* is what we agreed to build, and *Loose idea* is something we might try, with no commitment. *Facts* have a source or a measurement. Most of this note is loose ideas. Decisions live in [clarifications.md](../clarifications.md).
 
 Related notes: [prototype results](20261223-prototype-results.md) has the measurements, [file formats](20261223-file-formats.md) covers Parquet, [execution and IO](20261223-execution-and-io.md) covers scheduling and fetching data, and [compiling queries](20261223-compiling-queries.md) covers the IR and code generation.
 
 ## Workloads
 
-Kuba's direction: the engine should be fast on general and diverse workloads. ClickBench and TPC-H are useful as indicators, but it must not be great on those and mediocre elsewhere. Integer workloads in particular matter as well. The rules that follow from this are in the [decisions](../../clarifications.md#goals).
+Kuba's direction: the engine should be fast on general and diverse workloads. ClickBench and TPC-H are useful as indicators, but it must not be great on those and mediocre elsewhere. Integer workloads in particular matter as well. The rules that follow from this are in the [decisions](../clarifications.md#goals).
 
 **Facts.** ClickBench has 43 queries over one table. None has a join, 29 group, 32 have a `LIMIT`, and 7 filter on the same `CounterID = 62`. Its authors describe the dataset as intentionally "dirty", for example with no proper logical types in the Parquet files.
 
@@ -220,7 +220,7 @@ Within a loop, a step whose rows all fail skips straight to the next step.
 
 **Plan, built.** Generated code handles inserting, updating *and* merging, as [idea.md](../idea.md) asks for. The engine has the two for many groups from the list above: pre-aggregation in a small table per thread, and switching to partitioning rows directly. How that works and what we learned is in the [grouping results](20261223-grouping-results.md). The other strategies stay loose ideas. A sum of integers that doesn't fit in 64 bits is an error. Only the final total decides, not the partial sums of threads or SIMD lanes.
 
-**Overflowing sums and averages** work differently in other engines. The [note on semantics](20261223-sql-semantics.md) has the details.
+**Overflowing sums and averages** work differently in other engines. The [note on semantics](../sql-semantics.md) has the details.
 
 **Facts from papers** (Kuba suggested looking at HyPer's approach to merging):
 

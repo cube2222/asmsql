@@ -1,0 +1,186 @@
+# Where SQL engines disagree
+
+What PostgreSQL, DuckDB, DataFusion and we do where SQL leaves room, or where engines ignore the standard.
+
+- **Kuba's decisions** are in [clarifications.md](clarifications.md#what-sql-means). Everything else here is our own choice, and can change.
+- **A cell in bold** means that a query from PostgreSQL runs with us as well, but quietly returns something else.
+- **Tried with** PostgreSQL 18.7 (locale `C.UTF-8`), DuckDB 2.0.1 and DataFusion 56.0.0. `scripts/semantics/compare.py` runs most of it in all four, last on 2026-12-28. What needs special files was tried by hand on 2026-12-24.
+- **Where another engine is simply wrong,** it's in the [list of bugs](research/other_engine_bugs.md).
+
+## Order and names
+
+| | PostgreSQL | DuckDB | DataFusion | Ours |
+|---|---|---|---|---|
+| `ORDER BY x DESC`, nulls | **First** | Last | First | Last |
+| Rows without `ORDER BY` | Not tested | Order of the file | Any | Order of the file |
+| An alias that's also a column, in `ORDER BY x + 1` | Column | Column | Alias | Column |
+| A subquery in `FROM` with `ORDER BY` | Keeps it | Keeps it | Ignores it | Keeps it |
+| `ORDER BY -1` | Error | Error | Ignored | Error |
+| `ORDER BY ALL` | Error | Works | Error | Works |
+| `LIMIT 1.7`, `LIMIT '1'` | Works | Works | Error | Error |
+| `SELECT DISTINCT a ... ORDER BY b` | Error | Picks one of the rows | Error | Error |
+| `SELECT x FROM (SELECT 1 AS x, 2 AS x)` | Error | The first one | Error | The first one |
+| Two columns with the same name in a result | Works | Works | Error | Works |
+
+- **Nulls last, in both directions:** `ORDER BY x DESC LIMIT 10` should return the ten largest values, and not ten nulls.
+- **Rows in the order of the file:** people expect the first 10 lines from `LIMIT 10`, and the same query should always return the same rows.
+
+## Numbers
+
+| | PostgreSQL | DuckDB | DataFusion | Ours |
+|---|---|---|---|---|
+| `5 / 2` | **2** | 2.5 | 2 | 2.5 |
+| `1 / 0` | Error | Infinity | Error | Infinity |
+| `5 // 2`, `1 // 0` | Error | 2, error | Error | 2, error |
+| `INTEGER + INTEGER` that overflows | Error | Error | Wraps around | Error |
+| A sum of integers beyond 64 bits | Works, without a limit | 128 bits | Wraps around | Error |
+| `sum(x + 5)`, if `x + 5` overflows | Error | Exact in some cases | 64 bits | Exact |
+| `avg` of a decimal | Decimal | Float | Decimal with four more digits | Float |
+| A decimal divided by a decimal | Decimal | Float | Decimal | Float |
+| `1.5` | Decimal | Decimal | Float | Decimal |
+| `INTEGER + 1` | `INTEGER` | `INTEGER` | 64 bits | `INTEGER` |
+| `DECIMAL(15, 2)` times itself | All digits | 18 digits | 31 digits | 18 digits |
+| `2 ^ 3` | 8 | 8 | 1, as it's `XOR` | 8 |
+| `log(2, 8)` | 3 | 3 | 3 | Not supported |
+| The root or logarithm of -1 | Error | `NaN` | Error, `NaN` | Error |
+| `true = 1` | Error | Works | Error | Error |
+| `sum` of true and false | Error | Counts what's true | Error | Counts what's true |
+
+- **`/` and `avg` return floats,** because `1 / 3` has no exact decimal form. So there's infinity, too. The sum below an average stays exact until the end.
+- **`1.5` is a decimal,** so `BETWEEN 0.05 AND 0.07` includes the right rows. That's also cheap: our decimals are 32 or 64-bit integers, the constant is converted once, and sums can be split between threads.
+- **In a comparison, constants move to the other side.** So `x + 1 < 5` becomes `x < 4`, and can't overflow.
+
+## Floats
+
+| | PostgreSQL | DuckDB | DataFusion | Ours |
+|---|---|---|---|---|
+| `x = 0.1` for a `FLOAT` | **Never true** | True for 0.1 | Never true | True for 0.1 |
+| `FLOAT + 1.5` | `DOUBLE` | `FLOAT` | `DOUBLE` | `FLOAT` |
+| `round(2.5)` | **2** | 3 | 3 | 3 |
+| Casting 2.5 and 1.5 to whole numbers | 2, 2 | 2, 2 | 2, 1 | 2, 2 |
+| The same from decimals | 3, 2 | 3, 2 | 2, 1 | 3, 2 |
+| A float that gets too large | Error | Infinity | Infinity | Infinity |
+| `CAST(1e300 AS FLOAT)` | Error | Error | Infinity | Error |
+| A group of -0 and 0 | -0, which came first | -0, which came first | 0 | 0 |
+
+- **`NaN` is equal to itself and larger than everything else,** in all of them. In DataFusion, one with a minus sign is smaller than everything else.
+- **`NaN` in files from PyArrow:** it's missing in the footer. So `x > 100` can skip a row group that has one, as in DuckDB and DataFusion. We only trust the footer for filters, so `max` and `ORDER BY` still find it, which the other two can miss.
+- **Sums can change between runs in the last digits,** because threads add up values in another order. In 8 runs, DuckDB returned 8 different sums, and DataFusion 2.
+
+## Text
+
+| | PostgreSQL | DuckDB | DataFusion | Ours |
+|---|---|---|---|---|
+| `'a%b' LIKE 'a\%b'` | True | False | True | True |
+| `'İ' ILIKE 'i'` | True | True | False | True |
+| `'ς' ILIKE 'Σ'`, `'ſ' ILIKE 's'` | False | False | True | False |
+| `upper('ß')` | **`ß`** | `ẞ` | `SS` | `ẞ` |
+| `trim` of a space that prevents a line break | Stays | Removed | Stays | Stays |
+| `substring('hello' FROM -1 FOR 4)` | **`he`** | `o` | `he` | `o` |
+| `substring` with a negative length | Error | What's before the start | Error | Error |
+| `'2.5'::INTEGER` | Error | 3 | Error | 3 |
+| Comparing text with a number | Error | Works | Works | Error |
+| Text next to a number in `UNION` | Error | Both are text | Both are text | Both are text |
+| Text next to a number in `CASE` | Error | Error | Both are text | Error |
+| `split_part('a,,b', '', 1)` | `a,,b` | `a` | `a,,b` | `a,,b` |
+| `string_agg(DISTINCT x, ',')` | **Sorted** | Any order | Any order | In the order they first come |
+| `string_agg` of numbers | Error | Works | Works | Works |
+| `string_agg` without a separator | Error | A comma | Error | Error |
+| `string_agg` with a null as the separator | None | Returns null | None | None |
+
+- **`ILIKE`:** two characters match if they have the same lowercase.
+- **Text that isn't valid UTF-8** can give any result, as long as it's safe.
+
+## Regular expressions
+
+We follow RE2, as DuckDB does, with two exceptions: letters are about Unicode, and `\B` never matches in the middle of a character.
+
+| | PostgreSQL | DuckDB | DataFusion | Ours |
+|---|---|---|---|---|
+| `\w`, `\d`, `\s` and `\b` | Unicode, depends on the locale | ASCII | Unicode | Unicode |
+| `regexp_extract`, a group that the pattern doesn't have | - | `''` | Not tested | Error |
+| The same, a group that matched nothing | - | `''` | Not tested | `''` |
+
+- **With ASCII, replacing `\w+` in `Müller` by `#` gives `#ü#`,** which is hardly ever what somebody wants. `[[:alpha:]]` is still ASCII, as everywhere.
+- **ASCII:** [RE2](https://github.com/google/re2/blob/main/doc/syntax.txt), which [ClickHouse](https://clickhouse.com/docs/sql-reference/functions/string-search-functions) uses as well, and [Go](https://github.com/golang/go/blob/master/src/regexp/syntax/doc.go). **Unicode:** [Rust](https://docs.rs/regex/latest/regex/) and Python 3. [PostgreSQL](https://www.postgresql.org/docs/current/functions-matching.html) goes by the locale.
+
+## Dates and timestamps
+
+| | PostgreSQL | DuckDB | DataFusion | Ours |
+|---|---|---|---|---|
+| `DATE + INTERVAL '1' MONTH` | Timestamp | Timestamp | Date | Date |
+| `DATE + INTERVAL '5' HOUR` | Timestamp | Timestamp | Date, without the time | Timestamp |
+| `CAST(15901 AS DATE)`, a date plus a `BIGINT` | Error | Error | Works | Works |
+| `'2024-01-31 10:00:00+02:00'::TIMESTAMP` | **10:00** | 10:00 | 08:00, in UTC | 08:00, in UTC |
+| `'2024-01-31 24:00:00'` | Works | Works | Error | Error |
+| The difference of two timestamps | Interval | Interval | Interval | Not supported |
+| Nanoseconds in Parquet files | - | Kept | Kept | Kept, as `TIMESTAMP_NS` |
+| Nanoseconds cast to `DATE` or `TIMESTAMP` | - | Closest | Towards zero | Rounded down |
+
+- **A date plus months stays a date,** because nothing in the result needs a time of day.
+- **Nanoseconds are kept,** because cutting them changes groups and comparisons. DuckDB's date functions round to microseconds first, so `date_trunc` of the last nanosecond of 1969 returns 1970 there. The old Parquet format with 96 bits stays in microseconds, as in DuckDB.
+- **Casts round down,** because the last moment of a day still belongs to that day.
+
+## Errors
+
+| | PostgreSQL | DuckDB | DataFusion | Ours |
+|---|---|---|---|---|
+| A calculation fails in a row that another condition rules out | Sometimes an error | Sometimes an error | Sometimes an error | Never an error |
+| A cast in `WHERE` fails for a row without a match in a join | Error | Error for some data | Error | Never an error |
+
+## Joins and subqueries
+
+| | PostgreSQL | DuckDB | DataFusion | Ours |
+|---|---|---|---|---|
+| `FROM a, b JOIN c ON a.k = c.k` | Error | Works | Error | Works |
+| `JOIN b` without `ON` | Error | Error | All combinations | All combinations |
+| The same table twice without other names | Error | Error once its name is used | Error | Error once its name is used |
+| Name of the table `'dir/a.parquet'` | - | `a` | `"dir/a.parquet"` | Both |
+| `FROM t AS s (a, b)` with more columns in `t` | The others keep their names | The same | Error | The same |
+
+## JSON
+
+DataFusion has no JSON type.
+
+| | PostgreSQL | DuckDB | Ours |
+|---|---|---|---|
+| `n->'x' > 5` | Error | Error without brackets, otherwise a cast | A cast |
+| `n->>'x' = 5` | Error | Works | Error, which suggests `->` |
+| `n->>'x'::INTEGER` | Error, because `::` comes first | The same | Casts the field |
+| `n->'x' = 'abc'` | Error, it isn't JSON | The same | The same |
+| 10 < 9, 1 = 1.0 | **False, true** | True, false | True, false, as they're written |
+| `2.5::INTEGER` | **3** | 2 | 2 |
+| `"7"` and `true` as numbers | Error | 7, 1 | 7, 1 |
+| JSON next to text in `CASE` | Error if it isn't JSON | JSON | Text |
+
+## Lists
+
+| | PostgreSQL | DuckDB | Ours |
+|---|---|---|---|
+| `a[-1]` | **Null** | The last value | The last value |
+| `array_length(a, 1)` of an empty list | **Null** | 0 | 0 |
+| `cardinality` of lists in lists | **Counts all inner values** | Counts the outer ones | Counts the outer ones |
+| `array_agg(DISTINCT x)` | **Sorted** | Any order | Any order |
+
+## Windows and groups
+
+| | PostgreSQL | DuckDB | DataFusion | Ours |
+|---|---|---|---|---|
+| `IGNORE NULLS` | Error | In the brackets | Both | Both |
+| `count(DISTINCT x) OVER` a partition | Error | Works | Works | Works |
+| The same with an order | Error | Works | Works | Not supported |
+| A running sum that's too large in between | Works | Works | Wraps around | Error |
+| `lag(x, 1, 1.5)` for whole numbers | Decimal | 2 | 1 | Decimal |
+| `nth_value(x, 0)` | Error | Null | Null | Error |
+
+## They all agree
+
+- `sum`, `min`, `max` and `avg` of no rows are null, and `count` is 0.
+- `-7 % 3` is -1, and `1 % 0` is an error.
+- A date plus a whole number adds days, and the difference of two dates is a number of days. The last day of January plus a month is the last day of February.
+- Comparing a date with text converts the text.
+- Text is ordered by its bytes, so `é` comes after `z`. An empty text isn't null. `length` counts characters, and `_` in `LIKE` stands for one.
+- A cast that fails in the key of a join is an error, but whether an engine gets to that row depends on its plan.
+- In a join, null never matches, `NaN` matches `NaN`, and 0 matches -0. For `DISTINCT` and groups, nulls are the same.
+- `GROUP BY` and `ORDER BY` can use an alias, or the position of a column.
+- `NOT IN` with a null in the list is never true.

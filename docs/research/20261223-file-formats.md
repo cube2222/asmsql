@@ -84,7 +84,7 @@ Source: [metadata definition](https://github.com/apache/parquet-format/blob/mast
 
 ### Floats in the footer
 
-**PyArrow 27 leaves out `NaN`** when it finds the smallest and largest value of a column. So a file with 1, 2, 3 and `NaN` says that the largest value is 3. DuckDB 2.0.1 writes neither of the two if there's a `NaN`. DuckDB and DataFusion [skip rows](20261223-sql-semantics.md#floats-and-text) because of this, and so do we.
+**PyArrow 27 leaves out `NaN`** when it finds the smallest and largest value of a column. So a file with 1, 2, 3 and `NaN` says that the largest value is 3. DuckDB 2.0.1 writes neither of the two if there's a `NaN`. DuckDB and DataFusion [skip rows](../sql-semantics.md#floats) because of this, and so do we.
 
 **The format has a field for the number of `NaN`s,** `nan_count`. If it's missing, readers must assume that there could be some, and they shouldn't use the smallest and largest value when looking for `NaN`. DuckDB 2.0.1 writes it, also if it's 0, and PyArrow 27 doesn't. We don't read it yet.
 

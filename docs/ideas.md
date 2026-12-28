@@ -17,7 +17,7 @@ Things that we might try, without any commitment. One line each. Some more are s
 - [Long columns as a second format for lists](research/20261225-lists-plan.md#how-a-list-is-stored).
 - An option that turns off the [checks for broken lines in JSON](research/20261224-json-and-csv-plan.md#broken-lines).
 - An automaton for [regular expressions](research/20261224-functions-plan.md#loose-idea) without groups.
-- Find every `NaN` in Parquet files, [and still skip row groups](research/20261223-sql-semantics.md#floats-and-text).
+- Find every `NaN` in Parquet files, [and still skip row groups](sql-semantics.md#floats).
 - If a value in JSON or CSV doesn't fit, make the column wider and start the query over.
 - jemalloc with large pages on Linux, [if we ever need to give memory back](research/20261223-graviton-results.md#what-each-setting-does).
 

@@ -1,10 +1,10 @@
 ## Clarifications
 
-Kuba's decisions, on top of [idea.md](docs/idea.md). Where the two disagree, this file wins. Only what Kuba said or explicitly agreed to belongs here, and all of it does.
+Kuba's decisions, on top of [idea.md](idea.md). Where the two disagree, this file wins. Only what Kuba said or explicitly agreed to belongs here, and all of it does.
 
 ## Goals
 
-- The engine should be fast on general and diverse workloads, including ones with many integers. Benchmarks such as ClickBench and TPC-H are only indicators, and we must not overfit to any of them.
+- The engine should be fast on general and diverse workloads. Benchmarks such as ClickBench and TPC-H are only indicators, and we must not overfit to any of them.
 - An optimization needs a pattern that's common in the real world. If it has one, it can be worth it even if something else gets slightly slower.
 - It's an analytical tool. Transactional workloads aren't a focus, and a query of 1 ms may take 2 if longer ones get noticeably faster.
 - That something is a lot of work to build is no argument against it, because the project is agent-first.
@@ -38,7 +38,7 @@ Kuba's decisions, on top of [idea.md](docs/idea.md). Where the two disagree, thi
 
 ## What SQL means
 
-Where SQL leaves room, we check PostgreSQL, DuckDB and DataFusion. PostgreSQL is the gold standard. If all agree, that's a good reason to do the same. If not, we pick the more reasonable one, or something of our own. More details are in the [note on semantics](docs/research/20261223-sql-semantics.md).
+Where SQL leaves room, we check PostgreSQL, DuckDB and DataFusion. PostgreSQL is the gold standard. If all agree, that's a good reason to do the same. If not, we pick the more reasonable one, or something of our own. More details are in the [note on semantics](sql-semantics.md).
 
 ### Numbers
 

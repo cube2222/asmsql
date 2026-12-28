@@ -63,7 +63,7 @@ A value is still the text from the file, and is compared, grouped and returned a
 
 - **No string in between:** a kernel finds the field and converts it right there.
 - **Comparing with a number, a boolean, a date or a timestamp means the same as a cast.** So `n->'x' > 5` fails if the value can't be a number, and the error shows the value and mentions `TRY_CAST`. `"5"` counts as 5, as in DuckDB. Missing fields and JSON's `null` give null. Kuba decided this, so that mistakes don't go unnoticed. At first, other kinds of values gave null.
-- **Comparing with text reads the text as JSON.** So `= '"abc"'` matches the string, `= '7'` only the number 7, and `= 'abc'` is an error that suggests `->>`. Kuba decided this because DuckDB and PostgreSQL do the same, which we [tried](20261223-sql-semantics.md#where-postgresql-quietly-returns-something-else).
+- **Comparing with text reads the text as JSON.** So `= '"abc"'` matches the string, `= '7'` only the number 7, and `= 'abc'` is an error that suggests `->>`. Kuba decided this because DuckDB and PostgreSQL do the same, which we [tried](../sql-semantics.md).
 - **Two JSON values** are compared by how they're written, so 10 is smaller than 9, and spaces matter. DuckDB does that as well, but removes spaces when it reads a file. PostgreSQL compares `jsonb` by value. (Kuba)
 - **We cast to a float, and DuckDB to the type of the other side.** So `7.5 IN (7, 8)` is true there, because 7.5 becomes 8, and comparing 9007199254740993 with 5 is an error. (Claude)
 - **Numbers are compared as floats,** but exactly from 2^53 on.

@@ -266,4 +266,4 @@ And these came with fast CSV, also from Claude:
 | Timestamps without seconds | Timestamp | Text | Timestamp |
 | More than 6 digits for a second | Cut | Nanoseconds | Nanoseconds, see below |
 
-**The last row is different by now:** if the sample has more than 6 digits, the column is a [`TIMESTAMP_NS`](20261223-sql-semantics.md#nanoseconds), as in DataFusion, and as for Parquet. This is the same in JSON. A date that's too far away for that is then an error, also as in DataFusion. (Kuba asked for one of the two behaviors instead of a mix, and left the choice to Claude)
+**The last row is different by now:** if the sample has more than 6 digits, the column is a [`TIMESTAMP_NS`](../sql-semantics.md#dates-and-timestamps), as in DataFusion, and as for Parquet. This is the same in JSON. A date that's too far away for that is then an error, also as in DataFusion. (Kuba asked for one of the two behaviors instead of a mix, and left the choice to Claude)

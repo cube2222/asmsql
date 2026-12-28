@@ -80,7 +80,7 @@ It's similar to a [`median`](20261225-more-functions-plan.md#how-they-work): all
 
 ## The other functions
 
-All of them become [generated code](../../clarifications.md#code-generation), without calls into a library.
+All of them become [generated code](../clarifications.md#code-generation), without calls into a library.
 
 | | What they need |
 |---|---|
@@ -154,7 +154,7 @@ Source: `cargo bench -p cli -- "functions, "`. `sign`, `mod`, `initcap`, `rpad` 
 
 **It works** since 2026-12-26, with `DISTINCT`, `ORDER BY` inside, both, `FILTER`, for numbers and dates, several in one query, with `ROLLUP`, joins, `UNION ALL` and subqueries, and over whole partitions as a window function.
 
-- **Without `DISTINCT` and `ORDER BY`, nothing is sorted.** Each thread appends the texts of a group to pieces of its own. A new piece starts when there's no room left, and with each morsel, and it remembers the place of its first row in the table. Once a group is complete, its pieces are put together in the order of these places. So the result always has the order of the table, which DuckDB doesn't promise with several threads. Over a join, there's no such order, because [joins promise none](../../clarifications.md#order-of-rows). Then the same query can return the texts in another order the next time, even with a single thread, because the join order also depends on measured time. An agent saw that in 1 of 24 runs of an open SQLStorm query. (2026-12-26)
+- **Without `DISTINCT` and `ORDER BY`, nothing is sorted.** Each thread appends the texts of a group to pieces of its own. A new piece starts when there's no room left, and with each morsel, and it remembers the place of its first row in the table. Once a group is complete, its pieces are put together in the order of these places. So the result always has the order of the table, which DuckDB doesn't promise with several threads. Over a join, there's no such order, because [joins promise none](../clarifications.md#order-of-rows). Then the same query can return the texts in another order the next time, even with a single thread, because the join order also depends on measured time. An agent saw that in 1 of 24 runs of an open SQLStorm query. (2026-12-26)
 - **With an `ORDER BY`, all rows are sorted once,** by the keys and then by the order of the texts. Each thread goes right on with the groups in its part: it adds up the lengths, and then copies the texts into memory that has exactly the right size. The first and the last group of a part can go on in others, so these are put together at the end. That's also what happens next to a `ROLLUP`, a median, or something with `DISTINCT`.
 - **With `DISTINCT`,** the rows are first grouped by the keys and the text, with the first place where it comes. Then only these groups are sorted.
 - **What Claude chose:** a separator that's null is an empty one, as in PostgreSQL and DataFusion. In DuckDB, the result is null then. With `DISTINCT`, the order can be any calculation with the text, such as its length, as in DuckDB.

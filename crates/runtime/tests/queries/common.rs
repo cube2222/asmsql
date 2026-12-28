@@ -49,6 +49,10 @@ pub fn filtering_engines() -> [Engine; 4] {
 
 /// Engines that group in different ways, which are chosen so that rare cases happen all the time.
 pub fn grouping_engines() -> Vec<(&'static str, Engine)> {
+    random::some_of(0, all_grouping_engines())
+}
+
+pub fn all_grouping_engines() -> Vec<(&'static str, Engine)> {
     // Otherwise, most tables here would be too small for some of the ways.
     let groups = |strategy, merge_size, hash_mask| GroupOptions { strategy, table_size: 0, merge_size, hash_mask, many_groups: 1, few_rows: 1 << 20, large_texts: 5000, ..Default::default() };
     let (all, large) = (u32::MAX, usize::MAX);
@@ -78,7 +82,7 @@ pub fn sorting_engines() -> Vec<(&'static str, Engine)> {
         ("small digits, all of them", SortOptions { part_size: 1 << 12, digit_bits: 4, moves: 0, ..Default::default() }, Filtering::Together),
     ];
     let engine = |sort, filtering| Engine::new(Options { threads: 3, sort, filtering, ..Default::default() });
-    options.into_iter().map(|(name, options, filtering)| (name, engine(options, filtering))).collect()
+    random::some_of(0, options.into()).into_iter().map(|(name, options, filtering)| (name, engine(options, filtering))).collect()
 }
 
 pub struct Random(pub u64);

@@ -17,7 +17,10 @@ fn number(name: &str, usual: u64) -> u64 {
 /// The next number of SplitMix64. Any state is fine to start with.
 pub fn next(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9e3779b97f4a7c15);
-    let z = state.wrapping_add(SEED.wrapping_mul(0xd1342543de82ef95));
+    mixed(state.wrapping_add(SEED.wrapping_mul(0xd1342543de82ef95)))
+}
+
+fn mixed(z: u64) -> u64 {
     let z = (z ^ z >> 30).wrapping_mul(0xbf58476d1ce4e5b9);
     let z = (z ^ z >> 27).wrapping_mul(0x94d049bb133111eb);
     z ^ z >> 31
@@ -33,4 +36,22 @@ pub fn seeds(first: &str, count: &str, usual: u64) -> Range<u64> {
 /// What has to be set as well to repeat a failure.
 pub fn repeat() -> String {
     if *SEED == 0 { String::new() } else { format!("RANDOM_SEED={} ", *SEED) }
+}
+
+/// Where a test tries everything in several ways: all of them, or with `RANDOM_SEED` only the first one, which is the usual one, and a few others. That leaves time for more
+/// seeds, and each of them has other ways. `seed` is for tests that ask several times, and `RANDOM_WAYS` says how many others there are.
+pub fn some_of<T>(seed: u64, ways: Vec<T>) -> Vec<T> {
+    // A test that only asks for this isn't a random one, so this doesn't print anything.
+    let chosen = number("RANDOM_SEED", 0);
+    if chosen == 0 || ways.len() < 3 {
+        return ways;
+    }
+    let others = number("RANDOM_WAYS", 2 + ways.len() as u64 / 10) as usize;
+    let mut state = (chosen ^ seed.rotate_left(32)).wrapping_mul(0x9e3779b97f4a7c15);
+    let mut picked: Vec<usize> = (1..ways.len()).collect();
+    while picked.len() > others {
+        state = mixed(state.wrapping_add(1));
+        picked.swap_remove((state % picked.len() as u64) as usize);
+    }
+    ways.into_iter().enumerate().filter(|(number, _)| *number == 0 || picked.contains(number)).map(|(_, way)| way).collect()
 }

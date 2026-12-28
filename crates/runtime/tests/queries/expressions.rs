@@ -1648,7 +1648,7 @@ fn sorted_and_limited() {
         let queries: Vec<RowQuery> = (0..count).map(|i| ordered(&mut random, &columns, i % 3)).collect();
         let directory = Directory::new(&format!("expressions-test-sorted-{rows}"));
         let mut engines = sorting_engines();
-        engines.push(grouping_engines().swap_remove(3));
+        engines.push(all_grouping_engines().swap_remove(3));
         engines.iter_mut().for_each(|(_, engine)| engine.add("t", table(&columns)));
         let failed = compare_ordered(&queries, &create_table(&columns, &directory.0), &engines);
         println!("{count} queries over {rows} rows, {failed} of them failed for some row");

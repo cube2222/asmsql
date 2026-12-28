@@ -552,8 +552,9 @@ fn message(error: Box<dyn std::any::Any + Send>) -> String {
 
 /// Runs queries on all engines, and compares them with DuckDB.
 fn compare(ways: &Ways, seed: u64, queries: &[String], expected: Vec<Result<Vec<Row>, String>>, outcome: &mut Outcome) {
+    let engines = random::some_of(seed, ways.engines.iter().collect());
     for (query, expected) in queries.iter().zip(expected) {
-        for (number, (way, engine)) in ways.engines.iter().enumerate() {
+        for (number, (way, engine)) in engines.iter().enumerate() {
             let named = format!("{query} -- {way}, seed {seed}");
             ways.files.iter().for_each(|file| file.start());
             // Large ones take up to 10 seconds without any optimization, and longer next to other tests.

@@ -69,7 +69,7 @@ fn joining_engines(seed: u64) -> Vec<(String, Engine)> {
         let optimizer = OptimizerOptions { pairs: ComparingPairs::UpTo(most), ..Default::default() };
         engines.push((name.into(), Engine::new(Options { threads: 3, joins, optimizer, ..Default::default() })));
     }
-    engines
+    random::some_of(seed, engines)
 }
 
 // ---- Random joins ----

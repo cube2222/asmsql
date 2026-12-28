@@ -7,7 +7,9 @@
 - Each test runs in a process of its own, with another `RANDOM_SEED` each time. All of them run once, and quick ones run more often after that. But they don't get as much
   time in total as those that take long.
 - Tests that never ask for a random number only run once.
+- If a test tries each query in several ways, such as with other options, these runs only take the usual one and a few others. See `some_of` in `crates/random/`.
 - How many run at the same time depends on the memory limit. With `ALONE=1`, that's as many as there are cores.
+- It works with copies of the test programs, so the next build can start while it runs.
 - At the end, `target/random-tests/times.txt` has the runs, time and memory of each test, and the folder has the whole output of each failure.
 """
 
@@ -52,6 +54,7 @@ def find_tests(wanted):
     # Broken files are read without debug assertions, as in `scripts/test.sh`.
     programs = [*(program for program in build() if program[1] != "broken"), *build("--release", "--test", "broken")]
     for folder, target, program in programs:
+        program = shutil.copy2(program, LOGS / "programs")
         listed = lambda *more: re.findall("^(.+): test$", subprocess.run([program, "--list", "--format", "terse", *more], cwd=folder, stdout=subprocess.PIPE, text=True).stdout, re.M)
         ignored = listed("--ignored")
         for name in listed():
@@ -119,6 +122,7 @@ def main():
     options = parser.parse_args()
     shutil.rmtree(LOGS, ignore_errors=True)
     (LOGS / "tmp").mkdir(parents=True)
+    (LOGS / "programs").mkdir()
     tests = list(find_tests(options.tests))
     count, end = places(), time.time() + options.minutes * 60
     print(f"{len(tests)} tests for {options.minutes:g} minutes, {count} at a time, with seeds from {options.seed} on", flush=True)
@@ -146,6 +150,7 @@ def main():
     for run in running:
         os.killpg(run.process.pid, signal.SIGKILL)
     shutil.rmtree(LOGS / "tmp", ignore_errors=True)
+    shutil.rmtree(LOGS / "programs", ignore_errors=True)
 
     tests.sort(key=lambda test: -test.seconds / max(test.runs, 1))
     lines = [f"{test.runs:6} runs, {test.failures:4} failed, {test.seconds / max(test.runs, 1):7.2f} s each, {test.memory:5.2f} GB{'' if test.is_random else ', not random'}: {test.folder.name} {test.name}" for test in tests]

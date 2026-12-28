@@ -263,11 +263,10 @@ impl Generator<'_> {
     /// A table, a subquery, or several of them that are joined.
     fn from(&mut self, scopes: Scopes, depth: usize) -> From {
         let mut first = if self.has_lists && !scopes.is_empty() && self.below(2) == 0 { self.values_of_list(scopes) } else { self.table(depth) };
-        if self.below(4) == 0 {
-            let other = self.table(depth / 2);
-            let key = |from: &From| from.names.iter().find(|(_, kind)| *kind == Kind::Number).expect("there's always a number").0.clone();
-            first.sql = format!("{} JOIN {} ON {} = {}", first.sql, other.sql, key(&first), key(&other));
-            first.names.extend(other.names);
+        for _ in 0..2 {
+            if self.below(3) == 0 {
+                first = self.join(first, scopes, depth);
+            }
         }
         if self.correlated == Correlated::Always && depth > 0 && self.below(6) == 0 {
             let alias = self.alias();
@@ -278,6 +277,44 @@ impl Generator<'_> {
             first.names.extend(kinds.iter().enumerate().map(|(i, kind)| (format!("{alias}.c{i}"), *kind)));
         }
         first
+    }
+
+    /// The same tables, joined with another one.
+    fn join(&mut self, first: From, scopes: Scopes, depth: usize) -> From {
+        let other = self.table(depth / 2);
+        let numbers = |from: &From| from.names.iter().filter(|(_, kind)| *kind == Kind::Number).map(|(name, _)| name.clone()).collect::<Vec<_>>();
+        let (left, right) = (numbers(&first), numbers(&other));
+        // There's always a number. The first one often has the same values in both.
+        let mut on = format!("{} = {}", left[0], right[0]);
+        let id = other.names.iter().map(|(name, _)| name).find(|name| name.ends_with(".id"));
+        // Only a number that's there once leaves no doubt which match is the best one.
+        if let Some(id) = id && self.below(12) == 0 {
+            let (kind, value, op) = (self.pick(&["", "LEFT "]), self.random.pick(&left).clone(), self.pick(&["<", "<=", ">", ">="]));
+            let sql = format!("{} ASOF {kind}JOIN {} ON {on} AND {value} {op} {id}", first.sql, other.sql);
+            return From { sql, names: [first.names, other.names].concat() };
+        }
+        let (own, others) = (self.random.pick(&left).clone(), self.random.pick(&right).clone());
+        match self.below(12) {
+            0 | 1 => on = format!("{own} = {others}"),
+            2 => on += &format!(" AND {own} = {others}"),
+            3 | 4 => on += &format!(" AND {own} {} {others}", self.pick(&["<", "<=", ">", ">=", "<>"])),
+            // Without a key, but not with too many pairs.
+            5 if let Some(id) = id => on = format!("{own} {} {others} AND {id} < 7", self.pick(&["<", ">", "<>"])),
+            _ => {}
+        }
+        // An unnested list is about the queries around this one, which isn't possible on every side.
+        let kind = if first.sql.contains("unnest") { self.pick(&["JOIN", "LEFT JOIN"]) } else {
+            self.pick(&["JOIN", "JOIN", "JOIN", "JOIN", "LEFT JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN", "SEMI JOIN", "ANTI JOIN"])
+        };
+        if self.below(5) == 0 {
+            // If something from outside or a subquery is in the condition of an outer join, DuckDB can't run it, or gets it wrong. See docs/other_engine_bugs.md.
+            let both = [first.names.clone(), other.names.clone()];
+            let side = self.below(2);
+            let condition = if kind == "JOIN" { self.condition(&[&[both.concat()], scopes].concat(), depth / 2) } else { self.condition(&both[side..][..1], 0) };
+            on += &format!(" AND {condition}");
+        }
+        let has_both = !["SEMI JOIN", "ANTI JOIN"].contains(&kind);
+        From { sql: format!("{} {kind} {} ON {on}", first.sql, other.sql), names: if has_both { [first.names, other.names].concat() } else { first.names } }
     }
 
     /// The values of a list from a query around this one, or the words of a text.

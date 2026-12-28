@@ -17,6 +17,7 @@
   SELECT (SELECT count(*) FROM c AS t14 JOIN c AS t15 ON t14.k = t15.k WHERE t14.k = t1.k AND NOT EXISTS (SELECT t16.k FROM c AS t16 WHERE t16.m = t14.k AND (t1.x + t16.m > t15.id OR t14.y + t16.y = 3) INTERSECT ALL SELECT t17.k FROM d AS t17 WHERE t17.m = t14.k)) FROM a AS t1
   ```
 - `LATERAL` with a `LIMIT` needs about 1 GB where DuckDB needs 80 MB.
+- Groups that go to partitions take much more memory than they need. Each thread has 256 of them, and each starts with room for 4,096 groups, because a whole batch could go to a single one. For 40,000 rows in a file of 1 MB, `SELECT max(few), count(DISTINCT short), min(short) FROM t GROUP BY sorted, many` (the table is in `groups_of_texts` in `tests/queries/parquet.rs`) takes 780 MB with 8 threads, and DuckDB 170. It's still faster (0.02 s against 0.05), but it counts towards the limit of a query.
 - Rows that a `LIMIT` removes can still fail a query if they come from a side of a `UNION ALL` that runs on its own, such as one with groups. The sides that are read in place are fine.
 
 **Gaps in the tests:**

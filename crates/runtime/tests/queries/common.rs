@@ -569,8 +569,9 @@ pub fn check_rows(name: &str, query: &RowQuery, ours: runtime::Result<runtime::Q
     let fails = |row: &&Row| row[query.outputs] == Some(Cell::Text("true".into()));
     let range = query.offset.min(rows.len())..query.limit.map_or(rows.len(), |limit| (query.offset + limit).min(rows.len()));
     if !query.sorts && !query.grouped {
-        // Those that `OFFSET` skips count as well.
-        assert_eq!(ours.is_none(), rows[..range.end].iter().any(|row| fails(&row)), "{}: whether it fails", context());
+        // Those that `OFFSET` skips can count as well, but don't have to.
+        let (must_fail, can_fail) = (rows[range.clone()].iter().any(|row| fails(&row)), rows[..range.end].iter().any(|row| fails(&row)));
+        assert!(if ours.is_some() { !must_fail } else { can_fail }, "{}: whether it fails", context());
         let expected: Vec<_> = rows[range].iter().map(|row| &row[..query.outputs]).collect();
         let Some(ours) = &ours else { return };
         let differs = ours.iter().zip(&expected).position(|(ours, theirs)| ours != theirs);

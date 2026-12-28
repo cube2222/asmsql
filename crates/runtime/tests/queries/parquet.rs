@@ -103,8 +103,9 @@ fn groups_of_texts() {
     let copy = |(file, version): (&PathBuf, &str)| format!("COPY t TO '{}' (FORMAT parquet, PARQUET_VERSION {version}, ROW_GROUP_SIZE 4096);\n", file.display());
     duckdb(&(setup.clone() + &files.iter().zip(["v1", "v2, COMPRESSION zstd"]).map(copy).collect::<String>()));
     let expected = expected(&setup, &queries);
-    std::thread::scope(|scope| {
-        for file in &files {
+    // One file after the other, because each query has room for a few hundred MB of groups.
+    for file in &files {
+        std::thread::scope(|scope| {
             for (name, mut engine) in grouping_engines() {
                 let tests = queries.iter().zip(&expected).filter(move |(_, expected)| !name.starts_with("bad") || expected.len() < 5000);
                 scope.spawn(move || {
@@ -112,8 +113,8 @@ fn groups_of_texts() {
                     tests.for_each(|(query, expected)| check(&format!("{query} -- {name}, {}", file.display()), engine.query(query), expected));
                 });
             }
-        }
-    });
+        });
+    }
 }
 
 /// The files of a table don't have to look the same.

@@ -104,11 +104,13 @@ fn tables_are_only_read_once() {
         let (_, bytes) = read(sql);
         assert_eq!(bytes, [0, 1].map(|table| columns[table].chars().map(|column| size(table, column)).sum::<u64>()), "{sql}");
     };
-    same("SELECT sum(k) FROM t WHERE x > 7", ["kx", ""]);
+    // That's true for all rows, but statistics don't say so. Otherwise, row groups with a single row could be skipped, whatever they are filtered by.
+    let any = |column: &str| format!("{column} // 7 * 7 <= {column}");
+    same(&format!("SELECT sum(k) FROM t WHERE {}", any("x")), ["kx", ""]);
     same("SELECT count(*) FROM t WHERE x > (SELECT avg(x) FROM t)", ["x", ""]);
     same("SELECT count(*) FROM t JOIN u ON t.k = u.x", ["k", "x"]);
-    same("SELECT count(*) FROM t AS a JOIN t AS b ON a.k = b.x WHERE a.y > 5", ["kxy", ""]);
-    same("SELECT count(*) FROM (SELECT k FROM t UNION ALL SELECT k FROM t WHERE x > 5 UNION ALL SELECT x FROM u)", ["kx", "x"]);
+    same(&format!("SELECT count(*) FROM t AS a JOIN t AS b ON a.k = b.x WHERE {}", any("a.y")), ["kxy", ""]);
+    same(&format!("SELECT count(*) FROM (SELECT k FROM t UNION ALL SELECT k FROM t WHERE {} UNION ALL SELECT x FROM u)", any("x")), ["kx", "x"]);
     same("SELECT count(*) FROM t, u", ["", ""]);
     // The subquery first runs for all of its keys, and fails. Then it runs again for those that are needed.
     let (count, _) = read("SELECT count(*) FROM t WHERE x > 0 AND k > (SELECT sum(5 // u.k) FROM u WHERE u.k = t.y)");

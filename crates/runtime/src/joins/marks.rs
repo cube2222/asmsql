@@ -46,7 +46,7 @@ impl<'m> Marks<'m> {
     pub fn new(table: &StoredTable, check: Option<&Check>, memory: &'m QueryMemory) -> Result<Self> {
         let kind = match (check, table.starts()) {
             (None, Some(_)) => Kind::Keys,
-            (Some(check), _) if !check.has_filter() => Kind::Ranges,
+            (Some(check), _) if !check.has_gaps() => Kind::Ranges,
             _ => Kind::Rows,
         };
         let count = if kind == Kind::Keys { table.no_match() as usize } else { table.rows };
@@ -167,12 +167,13 @@ pub struct Worker<'a> {
     matches: Matches,
     pairs: Combinations,
     left: Vec<u32>,
+    passed_rows: Vec<u32>,
 }
 
 impl<'a> Worker<'a> {
     pub fn new(shared: &'a Marking<'a>, batch: Batch<'a>) -> Self {
         let pairs = Combinations { rows: vec![vec![]], ..Combinations::default() };
-        Worker { shared, batch, checker: shared.check.as_ref().map(Checker::new), rows: vec![], keys: vec![], matches: Matches::default(), pairs, left: vec![] }
+        Worker { shared, batch, checker: shared.check.as_ref().map(Checker::new), rows: vec![], keys: vec![], matches: Matches::default(), pairs, left: vec![], passed_rows: vec![] }
     }
 
     fn add(&mut self, source: &mut dyn Columns, count: usize) -> Result<()> {
@@ -207,7 +208,7 @@ impl<'a> Worker<'a> {
             }
             Some(starts) => {
                 self.matches.start(&keys, starts);
-                while self.matches.next(&keys, starts) {
+                while self.checker.as_mut().expect("there's something to check").next(&mut self.matches, &keys, starts, |_| false) {
                     let Matches { copies, rows, .. } = &mut self.matches;
                     let own: Vec<u32> = copies.iter().map(|copy| self.rows[*copy as usize]).collect();
                     let rows = std::mem::take(rows);
@@ -221,7 +222,7 @@ impl<'a> Worker<'a> {
 
     /// Marks the rows of all pairs that pass. `rows` are those of the scan, and `stored` those of the table.
     fn check(&mut self, source: &mut dyn Columns, rows: &[u32], stored: &[u32]) -> Result<()> {
-        let Worker { shared: Marking { marks, .. }, batch, checker, pairs, left, .. } = self;
+        let Worker { shared: Marking { marks, .. }, batch, checker, pairs, left, passed_rows, .. } = self;
         left.clear();
         left.extend((0..rows.len() as u32).filter(|i| !marks.has(stored[*i as usize])));
         if left.is_empty() {
@@ -234,9 +235,13 @@ impl<'a> Worker<'a> {
         pairs.rows[0].clear();
         pairs.rows[0].extend(left.iter().map(|i| stored[*i as usize]));
         let checker = checker.as_mut().expect("otherwise, there's nothing to check");
+        passed_rows.clear();
         for passed in checker.run(&mut |position| batch.column(source, position), pairs)? {
-            marks.add_row(pairs.rows[0][*passed as usize]);
+            let row = pairs.rows[0][*passed as usize];
+            marks.add_row(row);
+            passed_rows.push(row);
         }
+        passed_rows.iter().for_each(|row| checker.remove(*row));
         Ok(())
     }
 }

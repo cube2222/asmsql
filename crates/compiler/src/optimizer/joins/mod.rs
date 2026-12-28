@@ -35,6 +35,7 @@ mod best;
 mod by_row;
 mod equal;
 mod implied;
+mod open;
 mod next;
 mod progress;
 mod rule;
@@ -57,7 +58,7 @@ pub(super) use tree::simplified;
 pub(crate) use split::plan_over;
 pub(super) use tree::flat;
 
-use crate::{Bounds, Expr, Facts, Pipelines, Plan, SortKey, StoredOrder, TextRange};
+use crate::{Bounds, Expr, Facts, Pipelines, Plan, SortKey, StoredEnd, StoredOrder, TextRange};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -249,6 +250,8 @@ pub struct Finished {
     /// What the rows with the same key are sorted by, if they are. If that's for finding the best matches, also the smallest and largest of these numbers.
     pub order: Option<StoredOrder>,
     pub order_range: Option<(i64, i64)>,
+    /// If these rows also have a second number for inequalities.
+    pub end: Option<StoredEnd>,
     /// Roughly how many nanoseconds it takes to look up a key.
     pub lookup_time: f64,
     /// What's known about the values of its keys. See [`Stage::keys`].
@@ -443,7 +446,7 @@ mod tests {
         let columns = joins.stored_stage(stage, finished).columns.into_iter().map(|(number, _)| (number, Bounds::new(3, 50))).collect();
         let key_values = stage.keys.iter().map(|key| (*key, KeyValues::Numbers { min: 3, max: 50, all: None })).collect();
         let matches = stage.lookups.clone();
-        finished.push(Finished { stage: stage.clone(), is_stored: true, rows: 10, marked: 0, most_matches, order: None, order_range: None, lookup_time: 1.0, key_values, columns, matches, marks: vec![] });
+        finished.push(Finished { stage: stage.clone(), is_stored: true, rows: 10, marked: 0, most_matches, order: None, order_range: None, end: None, lookup_time: 1.0, key_values, columns, matches, marks: vec![] });
     }
 
     #[test]
@@ -618,7 +621,7 @@ mod tests {
                 let (matches, own_marks) = (stage.matches.iter().map(|(table, _)| *table).collect(), stage.marks.iter().map(|(link, _)| *link).collect());
                 done.iter_mut().rfind(|finished| finished.stage.table == stored && finished.is_stored).unwrap().matches.push(stages[0].table);
                 done.push(Finished {
-                    is_stored: true, rows: 5, marked: 10, most_matches: 1, order: None, order_range: None, lookup_time: 1.0, key_values: BTreeMap::new(), columns, matches, marks: own_marks,
+                    is_stored: true, rows: 5, marked: 10, most_matches: 1, order: None, order_range: None, end: None, lookup_time: 1.0, key_values: BTreeMap::new(), columns, matches, marks: own_marks,
                     stage: stages[0].clone(),
                 });
                 marks += 1;
@@ -626,13 +629,13 @@ mod tests {
                 joins.marking_stage(&stages[0], &done);
                 marks += 1;
                 let nothing = Finished {
-                    is_stored: false, rows: 0, marked: 10, most_matches: 0, order: None, order_range: None, lookup_time: 0.0, key_values: BTreeMap::new(), columns: BTreeMap::new(), matches: vec![], marks: vec![],
+                    is_stored: false, rows: 0, marked: 10, most_matches: 0, order: None, order_range: None, end: None, lookup_time: 0.0, key_values: BTreeMap::new(), columns: BTreeMap::new(), matches: vec![], marks: vec![],
                     stage: stages[0].clone(),
                 };
                 done.push(nothing);
             } else {
                 let stage = joins.stored_stage(&stages[0], &done);
-                let order = stage.order.clone().filter(|_| below(2) == 0);
+                let order = stage.orders.first().cloned().filter(|_| below(2) == 0);
                 let (matches, marks) = (stage.matches.iter().map(|(table, _)| *table).collect(), stage.marks.iter().map(|(link, _)| *link).collect());
                 finish(joins, &stages[0], 1 + below(2), &mut done);
                 let last = done.last_mut().unwrap();

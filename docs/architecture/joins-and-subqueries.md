@@ -41,9 +41,15 @@ The numbers are from [TPC-H's tables](../development.md#data-and-tools) at scale
 **`ASOF JOIN`** is a link where each row only gets its best match, such as the latest price before a trade. The rows of the right side that have the same key are sorted by time while they are stored, and a lookup finds the right one of them. From then on, it's like a key that nothing else has. ([`joins/best.rs`](../../crates/runtime/src/joins/best.rs))
 
 - **Rows are stored in the order of the table,** also within each key. So sorting them often only takes a look at whether they are in order.
-- **A search starts from where the last one with the same key ended,** because the left side is often in the order of time as well. If that turns out to be slow, a pyramid over the sorted times is faster: it has the last one of every 8, then of every 8 of these, and so on. All rows of a batch go down one level at a time.
+- **A search starts from where the last one with the same key ended,** because the left side is often in the order of time as well. If that turns out to be slow, a pyramid over the sorted times is faster: it has the last one of every 8, then of every 8 of these, and so on. All rows of a batch go down one level at a time. ([`joins/search.rs`](../../crates/runtime/src/joins/search.rs))
 - **If the match also has to pass other conditions,** the lookup goes on to the next best ones until one does.
 - **If the left side is far smaller,** it's stored instead, in the order of time. Each price then belongs to the first trade that isn't earlier, and each thread only keeps the best price for each trade. At the end, a trade without one of its own has the same as the one before it. So 1,000 trades need memory for 1,000 rows, however many prices there are. That's decided from the exact number of rows on the left, and an estimate of the right side. ([`joins/slots.rs`](../../crates/runtime/src/joins/slots.rs))
+
+**With two inequalities,** such as `s.started < i.ended AND i.started < s.ended`, the stored rows with the same key are sorted by when they start. Those that pass the first condition are then a range. A pyramid over their ends finds the ones in there that pass the second condition: it has the largest end of every 8 rows, then of every 8 of these, and so on. A search only goes down where something passes. So it takes a few steps for each match, however many rows are in the range, and one very long period doesn't matter for all others. ([`joins/largest.rs`](../../crates/runtime/src/joins/largest.rs))
+
+- **If periods of the same key never overlap,** only the last row of the range can match. That's seen while the table is built, and is common for prices and rates.
+- **With more inequalities,** a sample of the stored rows decides which two of them to use. All others are checked for each pair. ([`joins/ends.rs`](../../crates/runtime/src/joins/ends.rs))
+- **For `EXISTS` with the smaller side stored,** a row is taken out of the pyramid once it has a match.
 
 ## How subqueries run
 
@@ -112,7 +118,7 @@ Mistakes here silently give wrong results:
 ## What it can't do well
 
 - **Memory:** stored tables have to fit into the query's limit, or it fails.
-- **Without an equality,** all pairs are compared if a condition is about both sides, [but only once](../../crates/compiler/src/optimizer/pairs.rs) if other tables would repeat them, or those within a range if the stored rows are sorted by it.
+- **Without an equality,** all pairs are compared if a condition is about both sides, [but only once](../../crates/compiler/src/optimizer/pairs.rs) if other tables would repeat them, or those that pass one or two inequalities.
 - **`ASOF JOIN` with a key and a time from different tables:** if `a.k = b.k` and `c.time >= b.time`, the join of `a` and `c` is stored first.
 - **The result of a `FULL JOIN`** is stored before others can be joined with it.
 
@@ -124,4 +130,4 @@ Mistakes here silently give wrong results:
 - `crates/compiler/src/build/`: `joins.rs`, `links.rs`, `across.rs`
 - `crates/compiler/src/finder.rs` and `crates/runtime/src/kernels.rs`: shared kernels
 - `crates/runtime/src/program.rs` runs parts, and `crates/runtime/src/joins/` stages
-- `crates/runtime/tests/queries/`: `joins.rs`, `as_of.rs`, `join_order.rs`, `subqueries.rs`
+- `crates/runtime/tests/queries/`: `joins.rs`, `as_of.rs`, `periods.rs`, `join_order.rs`, `subqueries.rs`

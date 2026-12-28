@@ -575,7 +575,7 @@ impl Split {
         // checked before the end.
         let needed = pipelines(&late)?.scan.reads();
         let counts_rows = rest.counts_rows() != Some(false);
-        Joins { tables, keys, links, columns, others, late, rest, without_rows, needed, counts_rows, running: None, filters_early }.with_rows().with_best().with_running(hash_mask)
+        Joins { tables, keys, links, columns, others, late, rest, without_rows, needed, counts_rows, running: None, filters_early }.with_open_ends().with_rows().with_best().with_running(hash_mask)
     }
 
     /// Finds the keys of a link, and the tables that have them.

@@ -148,6 +148,35 @@ Only reading the three columns of the prices already takes 68 ms and 164 MB. So 
 - **Two mistakes in step 1:** `ASOF JOIN` said that there's no inequality if the time on the left was a constant, such as `(SELECT DATE '2024-01-01' AS day) AS a`, or was calculated from an outer join, such as `coalesce(x, 5)`. DuckDB can run both, and so can we now. With a literal in the condition itself, it's still an error, as in DuckDB.
 - With `a ASOF LEFT JOIN b ... LEFT JOIN c ON b.x = c.x`, `b` could find the matches for `a` before it had looked up `c`, and then nothing could do that anymore. That was only in step 2, and never on `main`.
 
+### Step 3, on 2026-12-28
+
+**How it runs** is in the [architecture](../architecture/joins-and-subqueries.md#how-a-join-runs). CPU time in ms, next to other jobs, with DuckDB 2.0.1:
+
+| | DuckDB | Before | Now |
+|---|---|---|---|
+| 10M trades, the valid one of 240,000 rates | 7,602 | 1,787 | 221 |
+| The same, and one more rate for each symbol is always valid | 7,836 | 1,801 | 400 |
+| The same, with `valid_to IS NULL OR t < valid_to` | 9,245 | 2,312 | 226 |
+| 5M sessions that overlap for the same user | 4,357 | 1,275 | 753 |
+| 5M sessions during 2,000 incidents, without a key | 4,665 | 4,689 | 222 |
+| The same, and one more incident lasts all month | 65,051 | 4,764 | 286 |
+| `EXISTS` for these sessions | 20,647 | 4,469 | 222 |
+| 300,000 rows with `a.salary > b.salary AND a.tax < b.tax` | 189 | 35,070 | 51 |
+| All rows of a key overlap, 250M pairs | 2,387 | 234 | 414 |
+
+- **The smaller table is stored** for every kind of join, also without a key.
+- **The last one got slower.** If nearly all pairs in a range match, there's nothing to skip, and most of the time goes to the pairs themselves.
+- **Memory** for the sessions grew from 570 to 695 MB, because each row also has its end as a number until the table is built.
+
+**What went further than the design:**
+
+- **With a third inequality,** such as `a.id < b.id`, the choice of two matters. For `b.id > a.id AND b.ended > a.started`, half of all rows pass. So the table collects all of these numbers, and once its rows are there, a sample of 2,048 says which ones grow together. If a start is larger, so is the end, but an id may say nothing about either.
+- **For `EXISTS`,** if the smaller side is stored, each of its rows only has to be found once. So it's taken out of a copy of the pyramid after that. With 50,000 rows that all overlap with each of a million others, that's 22 ms.
+- **`valid_to IS NULL OR t < valid_to`** is a single inequality if null counts as the largest number. That works if another condition already rules out rows without a `t`.
+- **The first inequality is searched like in as-of joins,** from the last match or with the pyramid from step 1. For small tables, one simple search after the other turned out to be the fastest.
+
+**Not done:** a pyramid over the smallest numbers as well, which would find whole blocks that match. And as-of lookups with a second inequality still try one row after the other.
+
 ## Tests
 
 - Random tables and conditions, compared with DuckDB, and with a simple version that compares all pairs. All ways have to be forced with an option, since tests are small.
@@ -158,7 +187,9 @@ Only reading the three columns of the prices already takes 68 ms and 164 MB. So 
 
 1. As-of lookups with their syntax, and the other ways to write them: done
 2. The other way around, and the choice between the two: done
-3. The pyramid for two inequalities
+3. The pyramid for two inequalities: done
 4. Totals without pairs
+5. As-of joins by text, such as dates that are stored as text. DuckDB and DataFusion have both. The first 8 bytes as a number, and the whole text only where these are equal, could be enough. Today, `LATERAL` with `LIMIT 1` works, but makes all pairs.
+6. Any of several equally good rows can be the match (Kuba, 2026-12-28), as long as the same query returns the same rows each time. So find out whether steps 1 and 2 get faster without the first one in the table: the place in each slot, and sorting rows with the same time.
 
 After each step: measure, write down the result here, and report, so that it can be merged.

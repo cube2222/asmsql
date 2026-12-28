@@ -2,7 +2,7 @@
 //! and conditions about a row and its match. See [`Link`](crate::Link).
 
 use super::Table;
-use crate::{Arithmetic, Best, Bounds, Column, ColumnSource, Comparison, Expr, ExprKind, Facts, Finished, Joins, Keeps, LinkKind, PairFilter, RangeEnd, RangeFilter, RowFilter, SortKey, Stage, Type, optimizer::joins::{ColumnOf, JoinTable, Link, find}};
+use crate::{Arithmetic, Best, Bounds, Column, ColumnSource, Comparison, Expr, ExprKind, Facts, Finished, Joins, Keeps, LinkKind, PairFilter, RangeEnd, RangeFilter, RowFilter, SecondEnd, SortKey, Stage, Type, optimizer::joins::{ColumnOf, JoinTable, Link, find}};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// How the matches in a table are copied, if it's not just all of them.
@@ -29,14 +29,33 @@ pub struct StoredOrder {
     pub null: Option<i64>,
     /// Whether several rows with the same key can have the same number. That's only known once they are sorted.
     pub has_ties: bool,
+    /// Whether all inequalities want it to be smaller than something, or all of them want it to be larger. `None` if there are both, or if it can't be a [`StoredEnd`].
+    pub is_smaller: Option<bool>,
+}
+
+/// A second number of a stored table that inequalities are about, such as when a period ends, while the rows are sorted by when it starts. Then the rows in a range that also
+/// pass the second one are found without looking at all of them.
+#[derive(Clone, Debug)]
+pub struct StoredEnd {
+    /// A number of the table.
+    pub by: Expr,
+    /// Whether it has to be smaller than something. Otherwise, it has to be larger.
+    pub is_smaller: bool,
+    /// Whether some rows have null there, and never pass.
+    pub is_nullable: bool,
+    /// How far each row is at least from all before it with the same key: the number that it's sorted by, minus the largest of their ends. If periods never overlap, that's 0 or more.
+    /// `None` if the numbers don't have to be like that.
+    pub distance: Option<i128>,
 }
 
 impl StoredOrder {
     /// `None` if there's no number left for null.
-    pub(super) fn new(by: Expr, keeps_nulls: bool, known: &[Bounds]) -> Option<Self> {
+    pub(super) fn new(by: Expr, is_smaller: Option<bool>, keeps_nulls: bool, known: &[Bounds]) -> Option<Self> {
         let bounds = by.bounds(&|column| known[column]);
         let null = if keeps_nulls && bounds.nullable { Some(bounds.max.checked_add(1)?) } else { None };
-        Some(StoredOrder { by, null, has_ties: true })
+        // As an end, null becomes the smallest number of all.
+        let can_be_end = null.is_none() || bounds.min > i64::MIN;
+        Some(StoredOrder { by, null, has_ties: true, is_smaller: is_smaller.filter(|_| can_be_end) })
     }
 
     pub(super) fn number(&self) -> Expr {
@@ -56,6 +75,21 @@ pub(crate) struct End {
     pub op: Comparison,
     /// For the columns of all inputs.
     pub value: Expr,
+}
+
+/// With more numbers than this, a stored table would take too much memory until it's known which ones are used.
+const MOST_ORDERS: usize = 4;
+
+/// Whether no value can be in the periods of several rows, given both conditions about them, and how far each row is from those before it. See [`StoredEnd::distance`].
+fn never_overlap(start: &End, end: &End, distance: Option<i128>) -> bool {
+    // The first value that is in a period, counted from its start, and the first one after it, counted from its end.
+    let (first, after) = (start.offset as i128 + (start.op == Comparison::Lt) as i128, end.offset as i128 + (end.op == Comparison::Ge) as i128);
+    // With an [open end](crate::optimizer::joins::open), it's compared as a number without its type.
+    let number = |value: &Expr| match &value.kind {
+        ExprKind::Cast(inner) if value.ty == Type::Int64 && matches!(inner.ty, Type::Int32 | Type::Date | Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_)) => (**inner).clone(),
+        _ => value.clone(),
+    };
+    number(&start.value) == number(&end.value) && distance.is_some_and(|distance| distance + first - after >= 0)
 }
 
 /// A number as another one plus a constant. Rows that are sorted by one of them are also sorted by the other.
@@ -173,9 +207,9 @@ impl Joins {
         Some(self.times(link)?.left)
     }
 
-    /// The number by which it's worth sorting the rows of a stage that have the same key, because others are going to look for a range of
-    /// it. If there are several, the one with the most conditions.
-    pub(super) fn useful_order(&self, stage: &Stage, finished: &[Finished]) -> Option<Expr> {
+    /// The numbers by which it can be worth sorting the rows of a stage that have the same key, because others are going to look for a range of them. Also returns whether they have to
+    /// be smaller than something, or larger, if all conditions agree about that. If a number has both a smallest and a largest value, that's better than anything else.
+    pub(super) fn useful_orders(&self, stage: &Stage, finished: &[Finished]) -> Vec<(Expr, Option<bool>)> {
         let mut conditions: Vec<&Expr> = vec![];
         let pending: Vec<usize> = self.pending(stage, finished).collect();
         for link in pending.iter().map(|link| &self.links[*link]) {
@@ -186,9 +220,19 @@ impl Joins {
         if self.tables[stage.table].side.is_none() {
             conditions.extend(self.others.iter().filter(|condition| !self.is_checked(condition, stage, finished)));
         }
-        let orders: Vec<Expr> = conditions.into_iter().filter_map(|condition| self.end(condition, stage.table)).map(|end| end.order).collect();
-        let count = |order: &Expr| orders.iter().filter(|other| *other == order).count();
-        orders.iter().rev().max_by_key(|order| count(order)).cloned()
+        let mut orders: Vec<(Expr, Vec<bool>)> = vec![];
+        for End { order, op, .. } in conditions.into_iter().filter_map(|condition| self.end(condition, stage.table)) {
+            let is_smaller = matches!(op, Comparison::Lt | Comparison::Le);
+            match orders.iter_mut().find(|(other, _)| *other == order) {
+                Some((_, of_order)) => of_order.push(is_smaller),
+                None => orders.push((order, vec![is_smaller])),
+            }
+        }
+        let has_both = |(_, of_order): &&(Expr, Vec<bool>)| of_order.contains(&true) && of_order.contains(&false);
+        match orders.iter().rev().filter(has_both).max_by_key(|(_, of_order)| of_order.len()) {
+            Some((order, _)) => vec![(order.clone(), None)],
+            None => orders.into_iter().take(MOST_ORDERS).map(|(order, of_order)| (order, Some(of_order[0]))).collect(),
+        }
     }
 
     /// If a condition says that a number of a table is larger or smaller than something else, what it says.
@@ -271,25 +315,42 @@ impl Joins {
 
     /// If a stored table is sorted, the part of its rows that can pass the conditions, and those that all of these do.
     fn range_filter(&self, conditions: &[Expr], stored: usize, own: usize, table: &mut Table, finished: &[Finished]) -> Option<(RangeFilter, Vec<Expr>)> {
-        let order = find(stored, finished).order.as_ref()?;
-        let ends = self.ends(conditions, stored, &order.by);
-        let both: Vec<&End> = ends.iter().flatten().collect();
-        if both.is_empty() {
+        let Finished { order: Some(order), end: of_second, .. } = find(stored, finished) else { return None };
+        let [from, to] = self.ends(conditions, stored, &order.by);
+        if from.is_none() && to.is_none() {
             return None;
         }
+        let second = of_second.as_ref().and_then(|end| {
+            let [larger, smaller] = self.ends(conditions, stored, &end.by);
+            Some((end, if end.is_smaller { smaller } else { larger }?))
+        });
         let facts = self.facts_of_pairs(finished);
         let known: Vec<_> = facts.all_bounds();
-        let mut pairs = Table::new(&facts, None);
-        let of_ends = pairs.key_rows(&both.iter().map(|end| &end.value).collect::<Vec<_>>(), &known);
-        // Such as the result of comparing two strings. Only filters can do that for pairs.
-        if pairs.columns.iter().any(|column| column.is_calculated(&pairs.columns)) {
-            return None;
-        }
-        let sources = self.sources(&pairs.columns, own, table, finished, &[]);
-        let [from, to] = &ends;
+        // `None` for something like the result of comparing two strings. Only filters can do that for pairs.
+        let numbers = |ends: &[&End]| {
+            let mut pairs = Table::new(&facts, None);
+            let numbers = pairs.key_rows(&ends.iter().map(|end| &end.value).collect::<Vec<_>>(), &known);
+            (!pairs.columns.iter().any(|column| column.is_calculated(&pairs.columns))).then_some((numbers, pairs.columns))
+        };
+        let mut all: Vec<&End> = from.iter().chain(&to).collect();
+        let with_second = second.as_ref().and_then(|(end, second)| Some((*end, second, numbers(&[&all[..], &[second]].concat())?)));
+        let (second, (ends, columns)) = match with_second {
+            Some((end, second, numbers)) => {
+                all.push(second);
+                (Some((end, second)), numbers)
+            }
+            None => (None, numbers(&all)?),
+        };
+        let sources = self.sources(&columns, own, table, finished, &[]);
         let range_end = |end: &End| RangeEnd { is_included: matches!(end.op, Comparison::Ge | Comparison::Le), offset: end.offset };
-        let covered = both.iter().map(|end| end.condition.clone()).collect();
-        Some((RangeFilter { ends: of_ends, sources, from: from.as_ref().map(range_end), to: to.as_ref().map(range_end), null: order.null }, covered))
+        let second = second.map(|(end, second)| SecondEnd {
+            end: range_end(second),
+            is_smaller: end.is_smaller,
+            is_nullable: end.is_nullable,
+            is_only_last: from.is_none() && to.as_ref().is_some_and(|start| never_overlap(start, second, end.distance)),
+        });
+        let covered = all.iter().map(|end| end.condition.clone()).collect();
+        Some((RangeFilter { ends, sources, from: from.as_ref().map(range_end), to: to.as_ref().map(range_end), null: order.null, second }, covered))
     }
 
     /// Where a scan has the matches in other tables, and what's known about links. All of the scan's own lookups have to be there already.

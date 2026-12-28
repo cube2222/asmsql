@@ -5,7 +5,7 @@
 //! very end, once it's known which ones these are.
 
 use super::{
-    Stored,
+    JoinOptions, Stored,
     check::{Check, Checker},
     find,
     joined::{Combinations, JoinedBatch, Matches, Sources, pick},
@@ -68,7 +68,7 @@ enum First<'a> {
 
 impl<'a> Copies<'a> {
     /// `functions` are those of the query after the joins.
-    pub fn new(plan: &'a LastStage, functions: &TextKernels, stored: &'a Stored, memory: &'a QueryMemory) -> Result<Self> {
+    pub fn new(plan: &'a LastStage, functions: &TextKernels, stored: &'a Stored, options: &JoinOptions, memory: &'a QueryMemory) -> Result<Self> {
         let LastStage { scan, sources, matches, links, rest_of, running, once, most_rows, .. } = plan;
         // The tables that are looked up by those that have a branch.
         let mut next: Vec<(usize, First)> = matches.iter().map(|(table, source)| (*table, First::Scan(position(scan, *source)))).collect();
@@ -93,7 +93,7 @@ impl<'a> Copies<'a> {
         }
         let branch = |(i, (table, first)): (usize, (&usize, First<'a>))| {
             let link = links.iter().find(|link| link.table == *table);
-            let check = link.and_then(|link| link.condition.as_ref()).map(|condition| Check::new(condition, find(stored, *table), scan, &tables[..=i], stored, memory)).transpose()?;
+            let check = link.and_then(|link| link.condition.as_ref()).map(|condition| Check::new(condition, find(stored, *table), scan, &tables[..=i], stored, options, memory)).transpose()?;
             let (keeps_all, is_single) = link.map_or((false, false), |CopiedLink { keeps_all, is_single, .. }| (*keeps_all, *is_single));
             let only_one = running.filter(|running| running.table == *table).map(|running| running.descending);
             Ok(Branch { table: find(stored, *table), first, check, keeps_all, is_single, only_one })
@@ -221,7 +221,8 @@ impl<'a, S: Sink> Worker<'a, S> {
         let marks = self.shared.marks.as_ref().filter(|_| number == 0);
         let is_checked = check.is_some() || *is_single && table.starts().is_some();
         // Without this, it's enough to know how many rows match.
-        let has_filter = check.as_ref().is_some_and(|check| check.has_filter());
+        let has_gaps = check.as_ref().is_some_and(|check| check.has_gaps());
+        let is_counted = check.as_ref().is_some_and(|check| check.has_filter()) || *keeps_all || *is_single || marks.is_some();
         if let Some(marks) = marks.filter(|_| !is_checked) {
             marks.add(&self.branches[number].keys, table.no_match());
         }
@@ -282,7 +283,7 @@ impl<'a, S: Sink> Worker<'a, S> {
             }
             Some(starts) => {
                 let BranchBuffers { keys, matches, passed, .. } = &mut self.branches[number];
-                if is_checked && !has_filter {
+                if is_checked && !has_gaps {
                     for (key, passed) in keys.iter().zip(passed) {
                         let (start, end) = (starts[*key as usize], starts[*key as usize + 1]);
                         *passed = (end - start).min(2) as u8;
@@ -296,17 +297,18 @@ impl<'a, S: Sink> Worker<'a, S> {
                 }
                 matches.start(keys, starts);
                 while !self.is_done() {
-                    let BranchBuffers { keys, matches, .. } = &mut self.branches[number];
-                    if !matches.next(keys, starts) {
+                    let BranchBuffers { keys, matches, checker, .. } = &mut self.branches[number];
+                    let has_more = if let Some(checker) = checker { checker.next(matches, keys, starts, |_| false) } else { matches.next(keys, starts) };
+                    if !has_more {
                         break;
                     }
-                    if has_filter {
+                    if check.as_ref().is_some_and(|check| check.finds_missing()) {
                         matches.leave_out(table.rows as u32);
                     }
                     let [before, after] = &mut self.steps[number..number + 2] else { unreachable!("there's a step after each branch") };
                     after.pick(before, &matches.copies, 0..number);
                     std::mem::swap(&mut after.rows[number], &mut matches.rows);
-                    if has_filter {
+                    if has_gaps && is_counted {
                         self.check(source, number)?;
                     }
                     if self.steps[number + 1].count > 0 {

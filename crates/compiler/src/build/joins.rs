@@ -24,8 +24,9 @@ pub struct StoredStage {
     /// What other tables find its rows by. It gets the rows that are left after all filters. A part of it can only be null if rows without
     /// a match are needed as well.
     pub key: KeyRows,
-    /// If it helps to sort the rows with the same key, the number to sort them by. Then it's also in each key above, after everything else.
-    pub order: Option<StoredOrder>,
+    /// If it helps to sort the rows with the same key, the numbers to sort them by. They are also in each key above, after everything else. If there are several, the rows are only
+    /// sorted by one of them, and another one can be their [`StoredEnd`]. Which ones these are is decided once all rows are there.
+    pub orders: Vec<StoredOrder>,
     /// Whether they always have to be sorted, because something else relies on that.
     pub is_sorted: bool,
     /// How many more numbers come after that one, which say in which order rows are that have the same.
@@ -106,15 +107,16 @@ impl Joins {
         let (best, keeps_all) = (self.best_of_stage(stage), self.keeps_all(stage, finished));
         let necessary = best.as_ref().map(|(order, _)| order.clone()).or_else(|| self.order_to_find_best(stage, finished));
         let is_sorted = necessary.is_some();
-        let order = necessary.or_else(|| self.useful_order(stage, finished));
+        let orders = necessary.map_or_else(|| self.useful_orders(stage, finished), |order| vec![(order, None)]);
         let mut keys: Vec<Expr> = stage.keys.iter().map(|key| self.keys[*key].of[&stage.table].clone()).collect();
         // Rows without a key never have a match. That only rules them out if they aren't needed without one.
-        let conditions = keys.iter().chain(&order).filter(|_| !keeps_all).map(|key| key.clone().is_present()).collect();
+        let conditions = keys.iter().chain(orders.iter().map(|(order, _)| order)).filter(|_| !keeps_all).map(|key| key.clone().is_present()).collect();
         let mut table = self.scan_with_lookups(&facts, stage, finished, conditions);
         let known = table.bounds.clone();
         // Rows without that number never have a match either.
-        let order = if best.is_some() { order.map(|by| StoredOrder { by, null: None, has_ties: true }) } else { order.and_then(|by| StoredOrder::new(by, keeps_all, &known)) };
-        keys.extend(order.as_ref().map(StoredOrder::number));
+        let new_order = |(by, is_smaller)| if best.is_some() { Some(StoredOrder { by, null: None, has_ties: true, is_smaller: None }) } else { StoredOrder::new(by, is_smaller, keeps_all, &known) };
+        let orders: Vec<StoredOrder> = orders.into_iter().filter_map(new_order).collect();
+        keys.extend(orders.iter().map(StoredOrder::number));
         let of_equal = if best.is_some() { self.numbers_of_equal(stage.table) } else { vec![] };
         let equal = of_equal.len();
         keys.extend(of_equal);
@@ -125,10 +127,10 @@ impl Joins {
         let joined = self.joined_facts(stage, finished, &table, 1, false);
         self.add_checks(&mut table, stage, finished, &joined);
         let is_read_again = self.pending(stage, finished).any(|link| self.links[link].left.contains(&stage.table));
-        let has_nothing = columns.is_empty() && order.is_none() && !is_read_again;
+        let has_nothing = columns.is_empty() && orders.is_empty() && !is_read_again;
         let is_only_there = !self.is_copied(stage.table) || self.is_only_there(stage.table) && matches.is_empty() && marks.is_empty();
         let only_keys = has_nothing && is_only_there;
-        StoredStage { scan: table.scan(), key, order, is_sorted, equal, best: best.map(|(_, best)| best), columns, matches, marks, only_keys }
+        StoredStage { scan: table.scan(), key, orders, is_sorted, equal, best: best.map(|(_, best)| best), columns, matches, marks, only_keys }
     }
 
     /// The pipelines for a stage that marks rows of a stored table.
@@ -170,7 +172,7 @@ impl Joins {
         let joined = self.joined_facts(stage, finished, &table, 1, false);
         self.add_checks(&mut table, stage, finished, &joined);
         let last = if best.is_largest { Best::Last } else { Best::First };
-        StoredStage { scan: table.scan(), key, order: None, is_sorted: false, equal: of_equal.len(), best: Some(last), columns, matches, marks, only_keys: false }
+        StoredStage { scan: table.scan(), key, orders: vec![], is_sorted: false, equal: of_equal.len(), best: Some(last), columns, matches, marks, only_keys: false }
     }
 
     /// The pipelines for the last stage. All others are finished, so it's known how many rows there can be.

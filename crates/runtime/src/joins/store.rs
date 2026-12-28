@@ -14,8 +14,8 @@ use std::slice::{from_raw_parts, from_raw_parts_mut};
 /// What all threads share.
 pub struct Shared<'a> {
     pub key: KeyKernel<'a>,
-    /// Whether each key is followed by what the rows with the same key are sorted by, and how many more numbers come after that.
-    has_order: bool,
+    /// How many numbers that the rows with the same key can be sorted by come after each key, and how many more come after that.
+    orders: usize,
     equal: usize,
     /// What to store, and its position in the scan.
     pub columns: Vec<(usize, Kept)>,
@@ -43,7 +43,7 @@ impl<'a> Shared<'a> {
         // For the others, it's enough that there was a match.
         let matches = plan.matches.iter().filter(|(table, _)| find(stored, *table).is_needed).map(|(table, source)| (position(&plan.scan, *source), Kept::Match(*table)));
         let marks = plan.marks.iter().map(|(link, source)| (position(&plan.scan, *source), Kept::Mark(*link)));
-        Shared { key: KeyKernel::new(&plan.key), has_order: plan.order.is_some(), equal: plan.equal, columns: columns.chain(matches).chain(marks).collect() }
+        Shared { key: KeyKernel::new(&plan.key), orders: plan.orders.len(), equal: plan.equal, columns: columns.chain(matches).chain(marks).collect() }
     }
 
     /// What is needed after all filters, by its position in the scan.
@@ -67,8 +67,11 @@ pub struct Chunk<'a> {
     pub keys: Vec<i64>,
     /// The smallest and largest value of each of these numbers.
     pub ranges: Vec<(i64, i64)>,
-    /// What the rows with the same key are sorted by, if they are.
+    /// The numbers that the rows with the same key can be sorted by, each with a value for every row. See [`StoredStage::orders`].
+    pub numbers: Vec<Vec<i64>>,
+    /// The one that they are sorted by, if they are, and their [ends](super::ends). These are only there once it's known [which ones](super::ends::choose) that are.
     pub order: Vec<i64>,
+    pub end: Vec<i64>,
     /// How rows are sorted that have the same there, with the same number of these for each row. See [`StoredStage::equal`].
     pub of_equal: Vec<i64>,
     pub columns: Vec<Values>,
@@ -94,12 +97,12 @@ pub struct Rows<'a> {
 
 impl<'a> Chunk<'a> {
     fn new(room: usize, shared: &Shared, memory: &'a QueryMemory) -> Result<Self> {
-        // This may include the number to sort by.
-        let width = shared.key.rows.width - shared.has_order as usize - shared.equal;
+        // This may include the numbers to sort by.
+        let width = shared.key.rows.width - shared.orders - shared.equal;
         let size = |kept: &Kept| kept.stored().width() + 1;
         let reservation = memory.reserve(room * (shared.key.rows.width * 8 + shared.columns.iter().map(|(_, kept)| size(kept)).sum::<usize>()))?;
         let columns = shared.columns.iter().map(|(_, kept)| Values { kept: *kept, values: Vec::with_capacity(room * kept.stored().width()), present: vec![] });
-        Ok(Chunk { rows: 0, morsel: 0, room, keys: Vec::with_capacity(room * width), ranges: vec![(i64::MAX, i64::MIN); width], order: Vec::with_capacity(if shared.has_order { room } else { 0 }), of_equal: Vec::with_capacity(room * shared.equal), columns: columns.collect(), _reservation: reservation })
+        Ok(Chunk { rows: 0, morsel: 0, room, keys: Vec::with_capacity(room * width), ranges: vec![(i64::MAX, i64::MIN); width], numbers: (0..shared.orders).map(|_| Vec::with_capacity(room)).collect(), order: vec![], end: vec![], of_equal: Vec::with_capacity(room * shared.equal), columns: columns.collect(), _reservation: reservation })
     }
 
     /// Gives back the room that nothing needs anymore, if that's most of it. Otherwise, very many small morsels would take far more memory than their rows.
@@ -108,9 +111,9 @@ impl<'a> Chunk<'a> {
             return;
         }
         self.keys.shrink_to_fit();
-        self.order.shrink_to_fit();
+        self.numbers.iter_mut().for_each(Vec::shrink_to_fit);
         self.of_equal.shrink_to_fit();
-        let mut bytes = [&self.keys, &self.order, &self.of_equal].map(|numbers| size_of_val(&numbers[..])).iter().sum::<usize>();
+        let mut bytes = self.numbers.iter().chain([&self.keys, &self.of_equal]).map(|numbers| size_of_val(&numbers[..])).sum::<usize>();
         for Values { values, present, .. } in &mut self.columns {
             values.shrink_to_fit();
             present.shrink_to_fit();
@@ -127,7 +130,7 @@ impl<'a> Chunk<'a> {
         let range = |at: usize| keys.iter().skip(at).step_by(width).fold((i64::MAX, i64::MIN), |(min, max), key| (min.min(*key), max.max(*key)));
         let (rows, ranges) = (keys.len() / width, (0..width).map(range).collect());
         let _reservation = memory.reserve(size_of_val(&keys[..]))?;
-        Ok(Chunk { rows, morsel: 0, room: rows, keys, ranges, order: vec![], of_equal: vec![], columns: vec![], _reservation })
+        Ok(Chunk { rows, morsel: 0, room: rows, keys, ranges, numbers: vec![], order: vec![], end: vec![], of_equal: vec![], columns: vec![], _reservation })
     }
 
     /// Rows with a key that is a single number, and these columns.
@@ -245,7 +248,7 @@ impl<'a, 'm> Worker<'a, 'm> {
         let width = shared.key.rows.width;
         shared.key.rows.texts.iter().try_for_each(|at| unsafe { texts.keep_all(keys, width, *at) })?;
         let mut add = |chunks: &mut Vec<Chunk<'m>>, columns: &[ColumnBatch], count: usize| {
-            let last = chunks.last_mut().filter(|chunk| !shared.has_order || chunk.morsel == *morsel);
+            let last = chunks.last_mut().filter(|chunk| shared.orders == 0 || chunk.morsel == *morsel);
             if last.as_ref().is_none_or(|chunk| chunk.room - chunk.rows < count) {
                 let room = last.map_or(FIRST_CHUNK, |chunk| (2 * chunk.room).min(LARGEST_CHUNK));
                 if let Some(before) = chunks.last_mut().filter(|before| before.morsel != *morsel) {
@@ -275,14 +278,14 @@ impl<'a, 'm> Worker<'a, 'm> {
                 }
             }
         }
-        let Some(Chunk { keys: stored, ranges, order, of_equal, .. }) = chunks.last_mut() else { return Ok(()) };
+        let Some(Chunk { keys: stored, ranges, numbers: of_rows, of_equal, .. }) = chunks.last_mut() else { return Ok(()) };
         let mut width = width;
-        if shared.has_order {
+        if shared.orders > 0 {
             let all = width;
-            width -= 1 + shared.equal;
-            order.extend(keys.iter().skip(width).step_by(all));
+            width -= shared.orders + shared.equal;
+            of_rows.iter_mut().enumerate().for_each(|(number, of_rows)| of_rows.extend(keys.iter().skip(width + number).step_by(all)));
             if shared.equal > 0 {
-                keys.chunks_exact(all).for_each(|numbers| of_equal.extend_from_slice(&numbers[width + 1..]));
+                keys.chunks_exact(all).for_each(|numbers| of_equal.extend_from_slice(&numbers[width + shared.orders..]));
             }
             // Each key moves to an earlier place, or stays where it is.
             let count = keys.len() / all;

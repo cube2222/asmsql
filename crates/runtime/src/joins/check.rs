@@ -1,8 +1,10 @@
 //! Conditions about a row and its match in another table, apart from their keys. See [`PairFilter`].
 
 use super::{
-    Stored,
+    JoinOptions, Stored,
     joined::{Combinations, JoinedBatch, Matches, Sources},
+    largest::{Largest, Search},
+    search::{Searcher, Searches},
     lookup::KeyKernel,
     table::StoredTable,
 };
@@ -12,12 +14,15 @@ use crate::{
     limit::QueryMemory,
     sink::{BATCH, NO_STATE},
 };
-use compiler::{Best, ColumnBatch, PairFilter, PipelineColumn, ROWS_PER_STEP, RangeEnd, Scan};
+use compiler::{Best, ColumnBatch, PairFilter, PipelineColumn, ROWS_PER_STEP, RangeEnd, Scan, SecondEnd};
 
 /// What all threads share.
 pub struct Check<'a> {
     table: &'a StoredTable<'a>,
     range: Option<Range<'a>>,
+    /// If the range only has one end, how it's found.
+    searches: Option<Searches<'a>>,
+    own_ends: Option<Largest<'a>>,
     filter: Option<Filter<'a>>,
     /// The number of tables that have rows.
     tables: usize,
@@ -31,6 +36,8 @@ struct Range<'a> {
     to: Option<RangeEnd>,
     /// Rows from this number on are never in it.
     null: Option<i64>,
+    /// What their second number has to be.
+    second: Option<SecondEnd>,
 }
 
 struct Filter<'a> {
@@ -41,29 +48,70 @@ struct Filter<'a> {
 
 impl<'a> Check<'a> {
     /// `scan` is the one that the rows are from, and `tables` are those that their matches are from. The last one of them is `table`.
-    pub fn new(pairs: &'a PairFilter, table: &'a StoredTable<'a>, scan: &Scan, tables: &[usize], stored: &Stored, memory: &'a QueryMemory) -> Result<Self> {
+    pub fn new(pairs: &'a PairFilter, table: &'a StoredTable<'a>, scan: &Scan, tables: &[usize], stored: &Stored, options: &JoinOptions, memory: &'a QueryMemory) -> Result<Self> {
         let sources = |sources, columns| Sources::new(sources, &TextKernels::new(columns, memory), scan.columns.len(), tables, stored, memory);
         let range = pairs.range.as_ref().map(|range| {
             let sources = sources(&range.sources, &range.ends.pipeline.columns)?;
-            Ok::<_, crate::Error>(Range { ends: KeyKernel::new(&range.ends), sources, from: range.from, to: range.to, null: range.null })
+            Ok::<_, crate::Error>(Range { ends: KeyKernel::new(&range.ends), sources, from: range.from, to: range.to, null: range.null, second: range.second })
         });
         let filter = pairs.filter.as_ref().map(|filter| {
             let columns = &filter.scan.columns[..];
             let filters = Filters::with_lookups(&filter.scan, vec![], &[], [], Filtering::First, memory);
             Ok::<_, crate::Error>(Filter { filters, columns, sources: sources(&filter.sources, columns)? })
         });
-        Ok(Check { table, range: range.transpose()?, filter: filter.transpose()?, tables: tables.len() })
+        let range = range.transpose()?;
+        // Only the best match of each row has its own way to find it. And if rows with null come after a range, it has two ends.
+        let has_one_end = range.as_ref().is_some_and(|range| range.from.is_none() || range.to.is_none() && range.null.is_none());
+        let searches = (has_one_end && table.starts().is_some() && table.found_rows() > 0).then(|| Searches::new(table, options, memory));
+        Ok(Check { table, range, searches, own_ends: None, filter: filter.transpose()?, tables: tables.len() })
     }
 
-    /// Whether there's something to check for each pair. Otherwise, all rows in the range match.
+    /// Whether there's something to check for each pair. Otherwise, all rows in the range match, or all with the right second number.
     pub fn has_filter(&self) -> bool {
         self.filter.is_some()
+    }
+
+    /// Whether the matches of a row are only some of those in the range that [`Checker::candidates`] returns.
+    pub fn has_gaps(&self) -> bool {
+        self.filter.is_some() || self.is_searched()
+    }
+
+    /// Whether a row can seem to have the row that stands for no match. That doesn't happen in ranges.
+    pub fn finds_missing(&self) -> bool {
+        self.filter.is_some() && self.range.is_none()
+    }
+
+    /// Whether the second number says which of them these are.
+    fn is_searched(&self) -> bool {
+        self.range.as_ref().and_then(|range| range.second).is_some_and(|second| !second.is_only_last)
+    }
+
+    /// The second numbers, if some matches are found by them.
+    fn largest(&self) -> &Largest<'a> {
+        self.own_ends.as_ref().unwrap_or_else(|| &self.table.ends.as_ref().expect("it has a second number").largest)
+    }
+
+    /// The same with a copy of the second numbers, so that some of them can be [taken out](Checker::remove).
+    pub fn with_own_ends(mut self, memory: &'a QueryMemory) -> Result<Self> {
+        self.own_ends = self.is_searched().then(|| self.largest().copied(memory)).transpose()?;
+        Ok(self)
     }
 
     /// What is needed of the scan, by its position.
     pub fn reads(&self) -> impl Iterator<Item = usize> {
         let of_range = self.range.iter().flat_map(|range| range.sources.reads());
         of_range.chain(self.filter.iter().flat_map(|filter| filter.sources.reads()))
+    }
+}
+
+impl Range<'_> {
+    /// If it has only one end, how much smaller than that the last number is that comes before it. That one is in the range if it's the larger end.
+    fn less(&self) -> i128 {
+        match (self.from, self.to) {
+            (_, Some(to)) => to.offset as i128 + !to.is_included as i128,
+            (Some(from), _) => from.offset as i128 + from.is_included as i128,
+            _ => unreachable!("a range has at least one end"),
+        }
     }
 }
 
@@ -80,6 +128,8 @@ pub struct Checker<'a> {
     /// Whether each of these has a match.
     has_match: Vec<bool>,
     ends: Ends,
+    searcher: Option<Searcher<'a>>,
+    search: Search,
 }
 
 /// Where the rows of a range are.
@@ -91,11 +141,31 @@ struct Ends {
     /// The start and the end for each row, and the positions of the former.
     starts: Vec<u32>,
     keys: Vec<u32>,
+    /// How large the second number of a match has to be at least, if there is one.
+    least: Vec<i64>,
+    /// The rows whose range has only one end, with their keys, and the last number before that end.
+    asked: Vec<u32>,
+    keys_of_asked: Vec<u32>,
+    last: Vec<i64>,
 }
 
 /// The smallest number after an end that a row can be sorted by, or the end itself without those that are equal to it.
 fn first_after(RangeEnd { offset, .. }: RangeEnd, end: i64, with_equal: bool) -> i128 {
     end as i128 - offset as i128 + with_equal as i128
+}
+
+/// How large the second number has to be, given what it's compared with. If it has to be smaller, that's about the [changed](super::ends) numbers. `None` if nothing is large enough.
+fn least(SecondEnd { end: RangeEnd { is_included, offset }, is_smaller, is_nullable, .. }: SecondEnd, value: i64) -> Option<i64> {
+    let (end, step) = (value as i128 - offset as i128, !is_included as i128);
+    // Null is the smallest number of all.
+    let smallest = i64::MIN + is_nullable as i64;
+    if is_smaller {
+        let most = end - step;
+        (most >= i64::MIN as i128).then(|| (!(most.min(i64::MAX as i128) as i64)).max(smallest))
+    } else {
+        let least = end + step;
+        (least <= i64::MAX as i128).then(|| least.max(smallest as i128) as i64)
+    }
 }
 
 /// How many of these numbers are smaller than another one. They are sorted. The CPU can't predict where that is between them, so there's only
@@ -124,7 +194,7 @@ impl<'a> Checker<'a> {
         let filter = check.filter.as_ref().map(|filter| (filter, Batch::new(&filter.filters, filter.columns), picked(&filter.sources)));
         let ends = Ends { picked: check.range.as_ref().map_or(vec![], |range| picked(&range.sources)), rows: vec![0; BATCH + ROWS_PER_STEP], ..Ends::default() };
         let pairs = Combinations { rows: vec![vec![]; check.tables], ..Combinations::default() };
-        Checker { check, filter, positions: vec![], every: (0..BATCH as u32).collect(), pairs, matches: Matches::default(), has_match: vec![], ends }
+        Checker { check, filter, positions: vec![], every: (0..BATCH as u32).collect(), pairs, matches: Matches::default(), has_match: vec![], ends, searcher: check.searches.as_ref().map(Searcher::new), search: Search::default() }
     }
 
     /// See [`Check::has_filter`].
@@ -148,8 +218,7 @@ impl<'a> Checker<'a> {
         let Check { range: Some(range), .. } = self.check else { return Ok(None) };
         // How much smaller than the end it is.
         let less = match (best, range) {
-            (Best::Last, Range { from: None, to: Some(to), null: None, .. }) => to.offset as i128 + !to.is_included as i128,
-            (Best::First, Range { from: Some(from), to: None, null: None, .. }) => from.offset as i128 + from.is_included as i128,
+            (Best::Last, Range { from: None, null: None, second: None, .. }) | (Best::First, Range { to: None, null: None, second: None, .. }) => range.less(),
             _ => return Ok(None),
         };
         self.make_ends(range, scan, rows)?;
@@ -188,17 +257,43 @@ impl<'a> Checker<'a> {
     /// Finds the rows of the stored table that can match some others, given the numbers of their keys. If these are sorted, this returns
     /// other keys and other starts, which only have the rows in the right range.
     pub fn candidates<'k>(&'k mut self, scan: &mut dyn FnMut(usize) -> Result<ColumnBatch>, rows: &Combinations, keys: &'k [u32]) -> Result<(&'k [u32], Option<&'k [u32]>)> {
-        let Check { table, range: Some(range @ Range { ends, from, to, null, .. }), .. } = self.check else { return Ok((keys, self.check.table.starts())) };
+        let Check { table, range: Some(range @ Range { ends, from, to, null, second, .. }), .. } = self.check else { return Ok((keys, self.check.table.starts())) };
         let (starts, order) = table.sorted().expect("it's sorted");
         self.make_ends(range, scan, rows)?;
-        let Ends { numbers, rows: with_ends, starts: found, keys: positions, .. } = &mut self.ends;
+        let Ends { numbers, rows: with_ends, starts: found, keys: positions, least: of_rows, asked, keys_of_asked, last, .. } = &mut self.ends;
+        let less = if self.searcher.is_some() { range.less() } else { 0 };
+        asked.clear();
+        keys_of_asked.clear();
+        last.clear();
         found.clear();
         found.resize(2 * rows.count, 0);
+        of_rows.clear();
+        of_rows.resize(rows.count, i64::MAX);
         for (i, ends_of_row) in numbers.chunks_exact(ends.rows.width).enumerate() {
             let row = if ends.rows.can_be_null { with_ends[i] as usize } else { i };
             let key = keys[row] as usize;
             // There's nothing to look at if no key was found.
             if key + 2 >= starts.len() - 1 {
+                continue;
+            }
+            let ends_of_row = if let Some(second) = second {
+                let (value, others) = ends_of_row.split_last().expect("it has one");
+                let Some(least) = least(*second, *value) else { continue };
+                of_rows[row] = least;
+                others
+            } else {
+                ends_of_row
+            };
+            if self.searcher.is_some() {
+                // All later than that are in the range if it has no other end, and none of them otherwise.
+                let before = ends_of_row[0] as i128 - less;
+                if before >= i64::MIN as i128 {
+                    asked.push(row as u32);
+                    keys_of_asked.push(key as u32);
+                    last.push(before.min(null.map_or(i64::MAX as i128, |null| null as i128 - 1)) as i64);
+                } else if from.is_some() {
+                    (found[2 * row], found[2 * row + 1]) = (starts[key], starts[key + 1]);
+                }
                 continue;
             }
             let (first, last) = (starts[key] as usize, starts[key + 1] as usize);
@@ -211,9 +306,42 @@ impl<'a> Checker<'a> {
             let count = end.map_or(values.len(), |end| if from.is_some() && to.is_some() { count_before_near(values, end) } else { count_before(values, end) });
             (found[2 * row], found[2 * row + 1]) = ((first + start) as u32, (first + start + count) as u32);
         }
+        if let Some(searcher) = self.searcher.as_mut().filter(|_| !asked.is_empty()) {
+            searcher.run(keys_of_asked, last);
+            for ((row, key), end) in asked.iter().zip(&*keys_of_asked).zip(&searcher.ends) {
+                let range = if from.is_some() { [*end, starts[*key as usize + 1]] } else { [starts[*key as usize], *end] };
+                found[2 * *row as usize..][..2].copy_from_slice(&range);
+            }
+        }
+        if second.is_some_and(|second| second.is_only_last) {
+            let largest = &table.ends.as_ref().expect("it has a second number").largest;
+            for (range, least) in found.as_chunks_mut::<2>().0.iter_mut().zip(&*of_rows) {
+                range[0] = if range[0] < range[1] && largest.number(range[1] as usize - 1) >= *least { range[1] - 1 } else { range[1] };
+            }
+        }
+        self.search.start();
         positions.clear();
         positions.extend((0..rows.count as u32).map(|row| 2 * row));
         Ok((positions, Some(found)))
+    }
+
+    /// Takes out a match that nobody needs again, so that [`next`](Self::next) doesn't find it anymore. The table has to be [copied](Check::with_own_ends) for that.
+    pub fn remove(&self, row: u32) {
+        if self.check.is_searched() {
+            self.check.largest().remove(row as usize);
+        }
+    }
+
+    /// Finds the next matches of the rows that [`candidates`](Self::candidates) was about, like [`Matches::next`]. These still have to pass the [filter](Self::run), if there is one.
+    /// `is_done` says which of the rows need no more of them.
+    pub fn next(&mut self, matches: &mut Matches, keys: &[u32], starts: &[u32], is_done: impl Fn(usize) -> bool) -> bool {
+        if !self.check.is_searched() {
+            matches.skip(keys, starts, is_done);
+            return matches.next(keys, starts);
+        }
+        let largest = self.check.largest();
+        let range = |row: usize| (starts[keys[row] as usize], starts[keys[row] as usize + 1]);
+        unsafe { self.search.next(largest, &self.ends.least, range, is_done, &mut matches.copies, &mut matches.rows) }
     }
 
     /// Finds out which rows have a match that passes. Each one has a position in the scan, and the number of the key that it matches.
@@ -232,7 +360,13 @@ impl<'a> Checker<'a> {
         if self.filter.is_none() {
             // Then every row in the range matches.
             let starts = starts.expect("it's a range");
-            has_match.iter_mut().zip(&keys).for_each(|(has_match, key)| *has_match = starts[*key as usize] < starts[*key as usize + 1]);
+            let ranges = keys.iter().map(|key| (starts[*key as usize], starts[*key as usize + 1]));
+            if self.check.is_searched() {
+                let largest = self.check.largest();
+                has_match.iter_mut().zip(ranges).zip(&self.ends.least).for_each(|((has_match, (start, end)), least)| *has_match = largest.has_any(start, end, *least));
+            } else {
+                has_match.iter_mut().zip(ranges).for_each(|(has_match, (start, end))| *has_match = start < end);
+            }
             (self.pairs, self.matches, self.has_match) = (pairs, matches, has_match);
             return Ok(&self.has_match);
         }
@@ -252,6 +386,11 @@ impl<'a> Checker<'a> {
             None => {
                 let every: Vec<u32> = (0..rows.len() as u32).collect();
                 check(self, &every, &keys, &mut has_match)?;
+            }
+            Some(starts) if self.check.is_searched() => {
+                while self.next(&mut matches, &keys, starts, |i| has_match[i]) {
+                    check(self, &matches.copies, &matches.rows, &mut has_match)?;
+                }
             }
             Some(starts) => {
                 // Often, the first row with the key already is a match.

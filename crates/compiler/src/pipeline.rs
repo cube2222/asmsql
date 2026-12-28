@@ -177,7 +177,7 @@ pub struct RowFilter {
 /// Between which two numbers the one that a stored table is sorted by has to be. Each end can be missing, but not both.
 #[derive(Debug)]
 pub struct RangeFilter {
-    /// Makes the ends, first the smaller one. Where one of them is null, nothing matches.
+    /// Makes the ends, first the smaller one, and then what the second number is compared with. Where one of them is null, nothing matches.
     pub ends: KeyRows,
     /// Where each column of that comes from.
     pub sources: Vec<ColumnSource>,
@@ -185,6 +185,18 @@ pub struct RangeFilter {
     pub to: Option<RangeEnd>,
     /// Rows with this number or a larger one are never in the range. See [`StoredOrder`](crate::StoredOrder).
     pub null: Option<i64>,
+    pub second: Option<SecondEnd>,
+}
+
+/// What a second number of each row in a range has to be. See [`StoredEnd`](crate::StoredEnd).
+#[derive(Clone, Copy, Debug)]
+pub struct SecondEnd {
+    pub end: RangeEnd,
+    /// Whether it has to be smaller than that. Otherwise, it has to be larger.
+    pub is_smaller: bool,
+    pub is_nullable: bool,
+    /// Whether only the last row of each range can pass, because the periods of others with the same key never overlap with it.
+    pub is_only_last: bool,
 }
 
 /// One end of a range.

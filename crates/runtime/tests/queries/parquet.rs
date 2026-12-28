@@ -298,6 +298,14 @@ fn extremes_from_the_footer() {
             "SELECT max(i) - min(i), count(*) * 2 FROM t",
             "SELECT max(i + 1), count(DISTINCT i) FROM t",
             "SELECT max(i) FROM (SELECT * FROM t LIMIT 0) AS t",
+            // Only the counts are in the footer, and maybe one of the values.
+            "SELECT count(*), max(s) FROM t",
+            "SELECT count(i) - count(*), min(s) || max(i), max(f), count(b), max(even), max(s) FROM t",
+            "SELECT count(*), max(length(s)), min(i + 1) FROM t",
+            "SELECT count(*), min(s) FROM t WHERE n >= 2048",
+            "SELECT count(*), min(s) FROM t WHERE n >= 3000",
+            "SELECT count(*), min(s), count(i) FROM t WHERE n < 0",
+            "SELECT max(s), min(i) FROM t HAVING count(*) > 5000",
             // The footer proves these for all rows of some row groups, and that none passes in others.
             "SELECT min(i), max(i), count(*), count(i) FROM t WHERE n >= 3000",
             "SELECT min(b), count(*) FROM t WHERE n BETWEEN 2048 AND 6143",

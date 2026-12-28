@@ -217,6 +217,12 @@ impl ParquetTable {
         self.columns[column].ty
     }
 
+    /// Whether the footers have the smallest and largest value of a column, at least for some row groups.
+    pub(crate) fn has_extremes(&self, column: usize) -> bool {
+        let of_file = |(file, InFile { leaf, .. }): (&ParquetFile, &InFile)| file.metadata.row_groups.iter().any(|group| group.extremes(*leaf).is_some());
+        self.files.iter().zip(&self.columns[column].files).any(of_file)
+    }
+
     /// What the footers say about some columns, for each row group where these conditions are true for all rows. Then how many rows that are, and
     /// how many have to be read for the others, and the table without the first ones.
     pub(crate) fn extremes(&self, columns: &[ExtremeColumn], conditions: &[Condition]) -> (Vec<Extremes>, [usize; 2], ParquetTable) {

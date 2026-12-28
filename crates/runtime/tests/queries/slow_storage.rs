@@ -480,8 +480,12 @@ fn only_the_row_groups_with_the_smallest_and_largest_values_are_read() {
         // Not all values of one side can be converted, as far as we know.
         ("SELECT max(x), min(x) FROM (SELECT CAST(substring(s, 21) AS INTEGER) AS x, a FROM t UNION ALL SELECT i, a FROM t) AS u WHERE a < 500", 4, all),
         ("SELECT max(x), min(x) FROM (SELECT i AS x, a FROM t UNION ALL SELECT CAST(substring(s, 21) AS INTEGER), a FROM t) AS u WHERE a < 500", 4, all),
+        // The footers have the counts, and the last number.
+        ("SELECT max(s), count(*) FROM t", 1, 1),
+        ("SELECT count(n), max(i), min(n) || count(*) AS x, count(*) FROM t", 1, 1),
+        ("SELECT count(*), max(s) FROM t WHERE i < 4096", 2, 1),
+        ("SELECT count(*), max(s) FROM t WHERE i < 5000", 2, 3),
         // Everything counts for these.
-        ("SELECT max(s), count(*) FROM t", 1, all),
         ("SELECT max(s), sum(a) FROM t", 2, all),
         ("SELECT a % 2, max(s) FROM t GROUP BY 1 ORDER BY 1", 2, all),
     ];

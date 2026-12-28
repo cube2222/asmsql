@@ -25,7 +25,7 @@ filter:  l_orderkey, l_shipmode   → 85,954 of 614,400 rows
 read:    l_extendedprice, only in these rows
 ```
 
-1. **Opening.** All footers are read before planning, even for a `LIMIT`. They have the smallest and largest values, so row groups without a possible match are skipped, also for [joins](joins-and-subqueries.md). `min`, `max` and `count` can even come from the footers alone, if these say that their bounds are exact. If not, `min` and `max` at least [start with the best row groups](grouping-and-sorting.md).
+1. **Opening.** All footers are read before planning, even for a `LIMIT`. They have the smallest and largest values, so row groups without a possible match are skipped, also for [joins](joins-and-subqueries.md). `min`, `max` and `count` can even come from the footers alone, if these say that their bounds are exact. If not, `min` and `max` at least [start with the best row groups](grouping-and-sorting.md), also next to a `count` that the footers do have.
 2. **Fetching.** An IO task gets the needed columns of a row group and puts them into a queue, for [`ORDER BY` with `LIMIT`, `min` and `max`](grouping-and-sorting.md) the best ones first. One thread then processes the whole row group, as a [morsel](overview.md).
 3. **Decompressing.** Each column goes through its pages on its own, and skips those without any needed row. Long stretches that didn't compress can be used where they are.
 4. **Decoding,** for a **batch** of 2,048 rows at a time. Plain numbers can stay in the page. A string becomes 16 bytes, with an address in the page if it's long.

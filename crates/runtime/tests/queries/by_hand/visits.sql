@@ -47,6 +47,8 @@ SELECT min(EventTime), max(URL), min(SearchPhrase) FROM hits WHERE SearchPhrase 
 ;
 SELECT max(URL) FROM hits WHERE CounterID = 62 AND URL < 'http://m'
 ;
+SELECT count(*), max(URL), min(EventTime), count(Title) FROM hits
+;
 SELECT 'visit ' || (CAST(substring(EventTime::VARCHAR, 1, 4) AS INTEGER) + 1) || ': ' || URL FROM hits WHERE URL <> '' ORDER BY EventTime, WatchID LIMIT 20
 ;
 SELECT UserID, 'at ' || (CAST(substring(EventTime::VARCHAR, 9, 2) AS INTEGER) * 2) || ' ' || Title FROM hits WHERE RegionID = 229 QUALIFY row_number() OVER (PARTITION BY UserID ORDER BY EventTime DESC, WatchID) = 1

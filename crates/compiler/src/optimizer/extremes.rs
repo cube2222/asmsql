@@ -9,6 +9,9 @@
 //! For each part of the table where all rows pass the filter, there's a row with the smallest value of every column, and one with the largest. Each
 //! part is only counted in the first one of them. All parts that have to be read are like a single one. Then comes a row with only nulls and zeros,
 //! so that a table without any rows still has a count.
+//!
+//! Files don't say everything, for example where a long text was cut off. If they at least have all counts, a query of its own searches for the values
+//! that they don't have. It can start with the best parts of the table, and then skips most of the others.
 
 use crate::{Aggregate, Bounds, Column, Condition, Expr, ExprKind, Facts, Origin, Plan, Type, build::filter};
 
@@ -22,6 +25,8 @@ pub struct OverExtremes {
     pub conditions: Vec<Condition>,
     /// The same for all parts that have to be read: a row with the smallest and the largest value of each column, or how many there are.
     pub rest: Plan,
+    /// Its row has the smallest and largest values that files don't have, which are the last columns. If it's there, nothing else may have to be read.
+    pub search: Option<Plan>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -37,13 +42,13 @@ impl OverExtremes {
     /// Whether to go by what files say about these rows, although others have to be read as well. That takes a scan of its own for them, so it's
     /// only worth it if at least `enough` don't have to be read, or if every read takes a while.
     pub fn is_worth_it(&self, known: usize, left: usize, enough: usize, is_remote: bool) -> bool {
-        left == 0 || known > 0 && (known >= enough || is_remote)
+        left == 0 || self.search.is_none() && known > 0 && (known >= enough || is_remote)
     }
 }
 
 impl Plan {
-    /// `None` if it needs anything else.
-    pub fn over_extremes(&self) -> Option<OverExtremes> {
+    /// `None` if it needs anything else. `has_extremes` says for which columns of the table files have the smallest and largest values.
+    pub fn over_extremes(&self, has_extremes: &dyn Fn(usize) -> bool) -> Option<OverExtremes> {
         let Plan::Scan { facts, .. } = self.source() else { return None };
         let above = self.operators();
         let (input, keys, sets, aggregates, above) = match &above[..] {
@@ -63,21 +68,38 @@ impl Plan {
             }
             number
         };
+        // The column that has the value in question.
+        let known = |value: &Expr| only_column(value).filter(|number| has_extremes(*number));
+        let is_searched = |aggregate: &&Aggregate| matches!(aggregate, Aggregate::Min(value) | Aggregate::Max(value) if known(value).is_none());
+        let (searched, others): (Vec<&Aggregate>, Vec<&Aggregate>) = aggregates.iter().partition(is_searched);
         let mut over = |aggregate: &Aggregate| Some(match aggregate {
             Aggregate::CountRows => Aggregate::Sum(Expr::column(column(ExtremeColumn::Rows), Type::Int64)),
             Aggregate::Count(Expr { kind: ExprKind::Column(number), .. }) => Aggregate::Sum(Expr::column(column(ExtremeColumn::Present(*number)), Type::Int64)),
             Aggregate::Min(value) | Aggregate::Max(value) => {
-                let number = column(ExtremeColumn::Values(only_column(value)?));
+                let number = column(ExtremeColumn::Values(known(value)?));
                 aggregate.map(&|value| value.map_columns(&|_| number))
             }
             _ => return None,
         });
-        let aggregates = aggregates.iter().map(&mut over).collect::<Option<Vec<Aggregate>>>()?;
+        let mut others = others.into_iter().map(&mut over).collect::<Option<Vec<Aggregate>>>()?.into_iter();
+        // A search on its own is what happens anyway.
+        if columns.is_empty() {
+            return None;
+        }
+        let mut next = columns.len()..;
+        let mut over = |aggregate: &Aggregate| {
+            if !is_searched(&aggregate) {
+                return others.next().expect("there's one for each");
+            }
+            let number = next.next().expect("there are enough numbers");
+            aggregate.map(&|value| Expr::column(number, value.ty))
+        };
+        let aggregates: Vec<Aggregate> = aggregates.iter().map(&mut over).collect();
         let of_column = |column: &ExtremeColumn| match column {
             ExtremeColumn::Values(number) => Column::new(facts.columns[*number].ty, Bounds { nullable: true, ..facts.of(*number) }),
             _ => Column::any(Type::Int64, false),
         };
-        let own = Facts { columns: columns.iter().map(of_column).collect(), ..*facts };
+        let own = Facts { columns: columns.iter().map(of_column).chain(searched.iter().map(|aggregate| Column::any(aggregate.ty(), true))).collect(), ..*facts };
         let over = |input: Plan, aggregates: Vec<Aggregate>| Plan::Aggregate { input: Box::new(input), keys: vec![], sets: vec![], aggregates };
         let groups = over(Plan::Scan { origin: Origin::Joined, facts: own }, aggregates);
         let of_rest = |column: &ExtremeColumn| match *column {
@@ -89,9 +111,12 @@ impl Plan {
             ExtremeColumn::Present(number) => vec![Aggregate::Count(Expr::column(number, facts.columns[number].ty))],
         };
         let of_rest: Vec<Aggregate> = columns.iter().flat_map(of_rest).collect();
-        let outputs = of_rest.iter().enumerate().map(|(number, aggregate)| Expr::column(number, aggregate.ty())).collect();
-        let rest = Plan::Project { input: Box::new(over((**input).clone(), of_rest)), columns: outputs };
-        Some(OverExtremes { plan: groups.then(above, &Expr::clone), columns, conditions, rest })
+        let row_of = |aggregates: Vec<Aggregate>| {
+            let columns = aggregates.iter().enumerate().map(|(number, aggregate)| Expr::column(number, aggregate.ty())).collect();
+            Plan::Project { input: Box::new(over((**input).clone(), aggregates)), columns }
+        };
+        let search = (!searched.is_empty()).then(|| row_of(searched.into_iter().cloned().collect()));
+        Some(OverExtremes { plan: groups.then(above, &Expr::clone), columns, conditions, rest: row_of(of_rest), search })
     }
 }
 

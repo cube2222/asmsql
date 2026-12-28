@@ -37,6 +37,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 **Later, without an order:**
 
 - Find out why we're faster than DuckDB and DataFusion, by profiling two or three queries in all three engines.
+- Run independent parts of a statement at the same time. The planner can already hand out several, but `run_program` in `runtime/src/program.rs` runs one after the other. First measure how often threads have nothing to do because of that. It should matter for many small parts, as in TPC-DS, and for files on S3.
 - Spilling to disk, behind a flag.
 - Benchmarks on something larger, such as the New York taxi dataset.
 - On the M4: run `scripts/duckdb.sh` once, then the full benchmark, and measure the [limits for joins and groups](old/20261224-joins-plan.md#whats-left) that come from Graviton5 or are guesses.

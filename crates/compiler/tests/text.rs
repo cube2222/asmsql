@@ -690,6 +690,25 @@ fn casts() {
     }
 }
 
+/// In a column, the next string often starts right after the end of one. If that's a point after 16 digits, it's no part of the number.
+#[test]
+fn floats_in_front_of_a_point() {
+    let mut random = Random(20);
+    for ty in [Type::Float32, Type::Float64] {
+        let function = TextFunction::Parse { ty, explains: true };
+        let kernel = Kernel::new(&function.generate().allocate(Pool::ALL));
+        for string in ["1234567890123456", "-1234567890123456", "123456789.123456", "123456789012345", "12345678901234567", "1234567"] {
+            let mut views = Views::new(&[string.as_bytes().to_vec()], &mut random);
+            views.memory[0][string.len()..].fill(b'5');
+            views.memory[0][string.len()] = b'.';
+            let mut result = [7u64; 2];
+            let mut work = TextWork { strings: null_mut(), stack: null_mut(), bitmap: null_mut() };
+            unsafe { run_text(&function, kernel.function(), || unreachable!("there's no other kernel"), views.all(), result.as_mut_ptr().cast(), &mut work) };
+            assert_eq!((result[0] as i64, result[1]), (parse_text(string.as_bytes(), ty).unwrap(), 0), "{string} to {ty}");
+        }
+    }
+}
+
 /// The kernel looks for the point among the first 16 characters. If it comes right after them, the kernel leaves the string to the simple version. But until it
 /// knows that, it must not take the number of digits after the point for less than 0, and read what's in front of the table of powers.
 #[test]

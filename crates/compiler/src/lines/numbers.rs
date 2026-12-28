@@ -334,7 +334,10 @@ fn without_point(f: &mut Builder, digits: Val<B16>, at: Var<P>, offset: usize, p
 fn long_float(f: &mut Builder, at: Var<P>, others: Val<X>, [first, has_point]: [Var<X>; 2], value: Var<X>, is_number: Var<X>, end: Var<P>) {
     /// The digits that are converted first. There are at least 15.
     const FIRST: usize = 12;
-    // Without a point, all digits stay where they are. If it comes after the first 16 characters, the value is unusual.
+    // Without a point, all digits stay where they are. If it comes after the first 16 characters, the value is unusual. But it can also be behind the end, and
+    // then it doesn't count.
+    let is_within = f.compare_x_imm(first, Cond::Below, 16);
+    let has_point = f.and_x(has_point, is_within);
     let (zero, nowhere) = (f.constant::<X>(0), f.constant::<X>(64));
     let first = f.select_x(has_point, Cond::Ne, zero, first, nowhere);
     let last = f.trailing_zeros_x(others);

@@ -512,3 +512,23 @@ fn conditions_that_can_fail() {
         }
     }
 }
+
+/// What comes after a string in memory is no part of it: another string, or its length in a file, which is a point for 46 bytes.
+#[test]
+fn floats_in_front_of_other_strings() {
+    let texts = ["1234567890123456", ".5", "-1234567890123456", ".25", "1234567890123456", "0.00000000000000000000000000000000000000001234"];
+    assert_eq!(texts[5].len(), b'.' as usize);
+    let expected = [1234567890123456.0, 0.5, -1234567890123456.0, 0.25, 1234567890123456.0, 1.234e-41];
+    let directory = Directory::new("text-test-floats");
+    let file = directory.0.join("t.parquet");
+    let rows = texts.iter().enumerate().map(|(number, text)| format!("({number}, '{text}')")).collect::<Vec<_>>().join(", ");
+    duckdb(&format!("COPY (SELECT s FROM (VALUES {rows}) AS v (n, s) ORDER BY n) TO '{}' (FORMAT parquet);\n", file.display()));
+    let mut engine = engine();
+    engine.add("memory", runtime::MemoryTable::new(vec![("s".into(), runtime::MemoryColumn::text(&texts.map(Some)))]));
+    engine.add("file", engine.open(&[&file]).unwrap());
+    for table in ["memory", "file"] {
+        let result = engine.query(&format!("SELECT CAST(s AS DOUBLE) FROM {table}")).unwrap();
+        let floats: Vec<f64> = result.rows.iter().map(|mut row| if let Some(Some(runtime::Value::Float64(float))) = row.next() { float } else { panic!("it's a float") }).collect();
+        assert_eq!(floats, expected, "{table}");
+    }
+}

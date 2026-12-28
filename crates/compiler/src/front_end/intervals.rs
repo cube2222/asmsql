@@ -7,7 +7,7 @@
 //!
 //! Anywhere else, an interval is a value with the type [`Type::Interval`], which is a single number. That's only possible without months.
 
-use super::{dates, days, expression::{Scope, expression, unnamed_arguments}, json, types, unsupported};
+use super::{dates, days, expression::{Scope, expression, integer, unnamed_arguments}, json, types, unsupported};
 use crate::{Arithmetic, Error, Expr, Result, Type, calendar::{DAY, SECOND}, text::cannot_convert};
 use sqlparser::ast::{self, BinaryOperator, CastKind, DataType, UnaryOperator};
 
@@ -218,6 +218,8 @@ pub fn timed(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Timed> {
 pub fn calculated(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Timed> {
     match expr {
         ast::Expr::Interval(interval) => of_literal(interval, scope).map(Timed::Interval),
+        // Without its sign, this one doesn't fit.
+        ast::Expr::UnaryOp { .. } if integer(expr) == Some(i64::MIN as i128) => Ok(Timed::Value(Expr::constant(i64::MIN, Type::Int64))),
         ast::Expr::UnaryOp { expr: inner, .. } => Ok(match timed(inner, scope)? {
             Timed::Interval(interval) => Timed::Interval(interval.negated()),
             Timed::Value(value) => Timed::Value(types::negative(value)?),

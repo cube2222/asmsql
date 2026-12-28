@@ -4,7 +4,7 @@ use crate::subqueries::{compare_fixed, compare_rewritten};
 use runtime::{Engine, Error, Options};
 
 /// The names of a result, and its rows.
-fn rows(engine: &Engine, sql: &str) -> Result<(String, Vec<String>), Error> {
+pub fn rows(engine: &Engine, sql: &str) -> Result<(String, Vec<String>), Error> {
     let result = engine.query(sql)?;
     let text = |value: Option<runtime::Value>| value.map_or("NULL".to_string(), |value| value.to_string());
     Ok((result.names.join(" "), result.rows.iter().map(|row| row.map(text).collect::<Vec<_>>().join(" ")).collect()))
@@ -26,7 +26,7 @@ fn check(queries: &[(&str, &str, &str)]) {
 }
 
 /// Checks a part of the errors.
-fn check_errors(queries: &[(&str, &str)]) {
+pub fn check_errors(queries: &[(&str, &str)]) {
     let engine = engine();
     for (sql, expected) in queries {
         match rows(&engine, sql) {
@@ -327,6 +327,7 @@ fn small_functions() {
         // Only what's picked can fail.
         ("SELECT if(a = 0, 'none', 'x' || 10 // a) AS a FROM (VALUES (0)) AS t (a)", "a", "none"),
         ("SELECT 0x1F AS a, 0Xff AS b, 0x7fffffffffffffff AS c, -0x10 AS d, 0b101 AS e, 0o17 AS f", "a b c d e f", "31 255 9223372036854775807 -16 5 15"),
+        ("SELECT -9223372036854775808 AS a, -(-9223372036854775807) AS b", "a b", "-9223372036854775808 9223372036854775807"),
         ("SELECT 1_000 AS a, 1_000.5 AS b, 0xff_ff AS c, 1_0e1 AS d", "a b c d", "1000 1000.5 65535 100.0"),
         ("SELECT a, b, FROM (VALUES (1, 2, ), ) AS t (a, b, ) GROUP BY a, b, ORDER BY a, b,", "a b", "1 2"),
         ("SELECT greatest(1, 2, ) AS a, 1 IN (1, 2, ) AS b, [1, 2, ] AS c", "a b c", "2 true [1, 2]"),

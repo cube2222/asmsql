@@ -12,7 +12,7 @@
 
 use super::{Planner, SubqueryFilters, duplicates::Groups, narrow::FEW};
 use crate::{Aggregate, Bounds, Expr, Facts, JoinInput, JoinKind, JoinTree, Origin, Plan, Query, plan::{Numbering, conditions_of}};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Running the tables around subqueries in vain may take one part in this many of the time that the subqueries take.
 const BUDGET: usize = 20;
@@ -97,12 +97,22 @@ impl Planner<'_> {
     /// For choosing what runs first: about how many rows a query may have to look at. Those that have filters often have few rows, or even none, and then others may
     /// not have to run at all. How much a filter removes is only a guess.
     pub(super) fn likely_rows(&self, number: usize) -> usize {
+        self.likely_rows_with(number, &mut HashMap::new())
+    }
+
+    /// `known` has the ones that were found already, because many queries can read the same one.
+    fn likely_rows_with(&self, number: usize, known: &mut HashMap<usize, usize>) -> usize {
         const LEFT: u32 = 10;
+        if let Some(rows) = known.get(&number) {
+            return *rows;
+        }
         let plan = &self.program.queries[number].plan;
-        let rows = |(origin, facts): (&Origin, &Facts)| origin.queries().into_iter().map(|inner| self.likely_rows(inner)).max().unwrap_or_else(|| self.rows_of(origin, facts));
-        let rows = plan.tables().into_iter().map(rows).max().unwrap_or(0);
+        let mut rows = |(origin, facts): (&Origin, &Facts)| origin.queries().into_iter().map(|inner| self.likely_rows_with(inner, known)).max().unwrap_or_else(|| self.rows_of(origin, facts));
+        let rows = plan.tables().into_iter().map(&mut rows).max().unwrap_or(0);
         let filtered = self.conditions_of_tables(number).iter().filter(|conditions| !conditions.is_empty()).count();
-        rows / LEFT.pow(filtered.min(5) as u32) as usize
+        let rows = rows / LEFT.pow(filtered.min(5) as u32) as usize;
+        known.insert(number, rows);
+        rows
     }
 
     /// Whether the result of another subquery could filter this one, but not the other way around, such as with `LEFT JOIN`. Then this one should wait.
@@ -130,7 +140,7 @@ impl Planner<'_> {
         });
         let narrowings: Vec<_> = narrowings.collect();
         narrowings.into_iter().fold(false, |is_better, (query, part, keys)| {
-            if keys.iter().all(|(outer, own)| self.is_made_from(query, own, part, outer)) {
+            if keys.iter().all(|(outer, own)| self.is_made_from(query, own, part, outer, &mut HashSet::new())) {
                 // It only has rows that are needed there, so looking for matches would be in vain.
                 self.states[query].narrowed_by.push(part);
                 return is_better;
@@ -140,8 +150,11 @@ impl Planner<'_> {
     }
 
     /// Whether something about the result of a query comes right from a stored result, where it's `outer`. That's the case for subqueries that only calculate what
-    /// the rows of the outer query need, such as with an inequality.
-    fn is_made_from(&self, number: usize, own: &Expr, part: usize, outer: &Expr) -> bool {
+    /// the rows of the outer query need, such as with an inequality. `seen` has what was looked at already.
+    fn is_made_from(&self, number: usize, own: &Expr, part: usize, outer: &Expr, seen: &mut HashSet<(usize, Expr)>) -> bool {
+        if !seen.insert((number, own.clone())) {
+            return false;
+        }
         let Query { plan, outputs, .. } = &self.program.queries[number];
         let own = own.map_columns(&|column| outputs.binary_search(&column).expect("it's needed"));
         let Some(own) = plan.before_grouping(own) else { return false };
@@ -151,17 +164,17 @@ impl Planner<'_> {
         // The same value can come from several tables.
         let keys = self.states[number].connections.iter().flat_map(|connections| &connections.keys).filter(|key| key.of.get(&table) == Some(&own));
         let tables = plan.tables();
-        keys.flat_map(|key| &key.of).chain([(&table, &own)]).any(|(table, own)| self.is_read_from(tables[*table].0, own, part, outer))
+        keys.flat_map(|key| &key.of).chain([(&table, &own)]).any(|(table, own)| self.is_read_from(tables[*table].0, own, part, outer, seen))
     }
 
     /// The same for something about a table that a query reads.
-    fn is_read_from(&self, origin: &Origin, own: &Expr, part: usize, outer: &Expr) -> bool {
+    fn is_read_from(&self, origin: &Origin, own: &Expr, part: usize, outer: &Expr, seen: &mut HashSet<(usize, Expr)>) -> bool {
         match origin {
             Origin::Stored(stored) => *stored == part && own == outer,
-            Origin::Query(inner) => self.is_made_from(*inner, own, part, outer),
+            Origin::Query(inner) => self.is_made_from(*inner, own, part, outer, seen),
             Origin::Unnested(of) => {
                 let is_of_rows = own.column_numbers().iter().all(|column| *column < of.side.columns.len());
-                is_of_rows && self.is_read_from(&of.side.origin, &own.with_columns(&|column| of.side.columns[column].clone()), part, outer)
+                is_of_rows && self.is_read_from(&of.side.origin, &own.with_columns(&|column| of.side.columns[column].clone()), part, outer, seen)
             }
             _ => false,
         }
@@ -170,13 +183,18 @@ impl Planner<'_> {
     /// About how much work a query is. The times are rough: with 10 million rows of integers, it was 4 ns for 1,000 groups, 9 for 100,000 and 24 for 10 million. Putting texts together took 80
     /// to 400 ns, depending on how long they are. The others are a guess.
     pub(super) fn work_of(&self, number: usize) -> Work {
+        self.work_of_others(number, &mut HashSet::from([number]), &mut HashMap::new())
+    }
+
+    /// The same without the queries that were seen already. `known` is for [`Self::known_values`].
+    fn work_of_others(&self, number: usize, seen: &mut HashSet<usize>, known: &mut HashMap<usize, Vec<Bounds>>) -> Work {
         let plan = &self.program.queries[number].plan;
         let rows = self.rows_read(plan);
         let mut work = Work { rows, each: 4, most_filtering: rows / FEW };
         let operators = plan.operators();
         // There can be a filter between the tables and the groups.
         if let Some(Plan::Aggregate { input, keys, aggregates, .. }) = operators.iter().find(|operator| matches!(operator, Plan::Aggregate { .. })) {
-            let known = self.known_values(plan);
+            let known = self.known_values(number, known);
             let values = |key: &Expr| {
                 let Bounds { min, max, .. } = input.before_grouping(key.clone()).map_or(key.ty.limits(), |key| key.bounds(&|number| known[number]));
                 if key.ty.is_text() { usize::MAX } else { usize::try_from(max as i128 - min as i128 + 2).unwrap_or(usize::MAX) }
@@ -196,18 +214,28 @@ impl Planner<'_> {
             work.each = work.each.max(50);
         }
         // What it reads can be more work than the query itself.
-        plan.queries().into_iter().map(|inner| self.work_of(inner)).fold(work, |work, inner| Work { each: work.each.max(inner.each), ..work })
+        for inner in plan.queries() {
+            if seen.insert(inner) {
+                work.each = work.each.max(self.work_of_others(inner, seen, known).each);
+            }
+        }
+        work
     }
 }
 
 impl Planner<'_> {
-    /// The same as [`Plan::bounds_of_tables`], also for the results of queries that haven't run yet, as far as their columns come from tables.
-    fn known_values(&self, plan: &Plan) -> Vec<Bounds> {
+    /// The same as [`Plan::bounds_of_tables`], also for the results of queries that haven't run yet, as far as their columns come from tables. `found` has those of other
+    /// queries.
+    fn known_values(&self, number: usize, found: &mut HashMap<usize, Vec<Bounds>>) -> Vec<Bounds> {
+        if let Some(known) = found.get(&number) {
+            return known.clone();
+        }
+        let plan = &self.program.queries[number].plan;
         let mut known = plan.bounds_of_tables();
         for ((origin, _), columns) in plan.tables().into_iter().zip(plan.columns_of_tables()) {
             let Origin::Query(query) = origin else { continue };
             let Query { plan, outputs, .. } = &self.program.queries[*query];
-            let below = self.known_values(plan);
+            let below = self.known_values(*query, found);
             for (position, column) in outputs.iter().enumerate() {
                 let ty = self.program.queries[*query].columns()[position].ty;
                 if let Some(value) = plan.before_grouping(Expr::column(position, ty)) {
@@ -215,6 +243,7 @@ impl Planner<'_> {
                 }
             }
         }
+        found.insert(number, known.clone());
         known
     }
 }

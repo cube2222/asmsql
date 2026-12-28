@@ -12,6 +12,7 @@
 
 use super::{Optimization, Planner, SubqueryFilters, joins::Connections};
 use crate::{Compared, Comparison, Expr, Facts, JoinInput, JoinKind, JoinTree, Origin, Plan, Query, Side, Type, plan::Numbering};
+use std::collections::HashSet;
 
 /// A table filters a subquery if at most one in this many of its rows are left. If more of the keys are needed, reading them again
 /// costs more than it saves.
@@ -276,9 +277,16 @@ impl Planner<'_> {
     }
 
     pub(super) fn rows_of(&self, origin: &Origin, facts: &Facts) -> usize {
+        self.rows_of_others(origin, facts, &mut HashSet::new())
+    }
+
+    /// The same without the queries that were seen already. Many can read the same one, and going through it for each of them would take far too long if that happens on
+    /// several levels.
+    fn rows_of_others(&self, origin: &Origin, facts: &Facts, seen: &mut HashSet<usize>) -> usize {
         match origin {
-            Origin::Query(number) => self.rows_read(&self.program.queries[*number].plan),
-            Origin::Union { sides, .. } => sides.iter().map(|side| self.rows_of(&side.origin, &side.facts)).max().unwrap_or(0),
+            Origin::Query(number) if !seen.insert(*number) => 0,
+            Origin::Query(number) => self.program.queries[*number].plan.tables().into_iter().map(|(origin, facts)| self.rows_of_others(origin, facts, seen)).max().unwrap_or(0),
+            Origin::Union { sides, .. } => sides.iter().map(|side| self.rows_of_others(&side.origin, &side.facts, seen)).max().unwrap_or(0),
             _ => facts.estimated_rows.0,
         }
     }

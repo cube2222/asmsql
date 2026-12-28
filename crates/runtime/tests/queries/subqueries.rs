@@ -621,9 +621,9 @@ pub fn compare_without_each(name: &str, query: impl Fn(&mut Random, &[&str]) -> 
 }
 
 fn random_subqueries(correlated: Correlated, has_lists: bool) {
-    // Those with lists have more tables, so they are nested less.
-    let depths = if has_lists { 5 } else { 6 };
-    let queries = |random: &mut Random| (0..100).map(|i| Generator { random, correlated, has_lists, aliases: 0 }.statement(i % depths)).collect();
+    // Those with lists have more tables, so there are fewer of them, and they are nested less.
+    let (count, depths) = if has_lists { (50, 5) } else { (100, 6) };
+    let queries = |random: &mut Random| (0..count).map(|i| Generator { random, correlated, has_lists, aliases: 0 }.statement(i % depths)).collect();
     let Outcome { same, unsupported, only_fails_in_duckdb, has_several_rows, needs_too_much, wrong } = compare_random(&format!("{correlated:?}-{has_lists}"), all_ways, queries);
     println!("{same} are the same, {only_fails_in_duckdb} only fail in DuckDB, and these aren't supported: {unsupported:#?}");
     assert!(wrong.0.is_empty(), "these are wrong: {wrong:#?}");

@@ -2,7 +2,7 @@
 
 use super::Planner;
 use crate::{Bounds, Constants, Expr, ExprKind, JoinInput, JoinKind, JoinTree, Origin, Plan, Recursion, Rounds, Type, plan::{Kept, Numbering}};
-use std::cell::LazyCell;
+use std::{cell::{LazyCell, RefCell}, collections::HashMap};
 
 impl Planner<'_> {
     /// Doesn't read any table if there won't be any rows.
@@ -43,16 +43,26 @@ impl Planner<'_> {
 
     /// `false` only if that's certain, also before a query has run.
     fn can_have_rows(&self, origin: &Origin) -> bool {
+        self.can_have_rows_with(origin, &RefCell::default())
+    }
+
+    /// `known` says it for the queries that were seen already, because many others can read the same one.
+    fn can_have_rows_with(&self, origin: &Origin, known: &RefCell<HashMap<usize, bool>>) -> bool {
         let number = match origin {
             Origin::Query(number) => number,
             // Without any in its first part, there can't be others.
             Origin::Recursion(Recursion { rounds: Rounds::First(first), .. }) => first,
             _ => return true,
         };
+        if let Some(can_have_rows) = known.borrow().get(number) {
+            return *can_have_rows;
+        }
         let plan = &self.program.queries[*number].plan;
         // Without keys, there's a group even if there are no rows.
         let has_row = |operator: &&Plan| matches!(operator, Plan::Aggregate { keys, sets, .. } if keys.is_empty() || sets.iter().any(|set| set.is_empty()));
-        plan.operators().iter().any(has_row) || plan.can_have_rows(&|origin| self.can_have_rows(origin))
+        let can_have_rows = plan.operators().iter().any(has_row) || plan.can_have_rows(&|origin| self.can_have_rows_with(origin, known));
+        known.borrow_mut().insert(*number, can_have_rows);
+        can_have_rows
     }
 }
 

@@ -518,13 +518,21 @@ impl<'a> Planner<'a> {
 
     /// Whether everything is known for a query, and for all others that it needs.
     fn is_complete(&self, number: usize) -> bool {
+        self.are_complete(number, &mut HashSet::new())
+    }
+
+    /// Queries that were seen already don't have to be checked once more.
+    fn are_complete(&self, number: usize, seen: &mut HashSet<usize>) -> bool {
+        if !seen.insert(number) {
+            return true;
+        }
         let is_known = |expr: &Expr| expr.find(|part| part.kind == ExprKind::Unknown).is_empty();
-        let is_there = |(origin, _): &(&Origin, &Facts)| match origin {
+        let mut is_there = |(origin, _): &(&Origin, &Facts)| match origin {
             Origin::Constants(rows) => rows.columns.iter().flatten().all(is_known),
-            origin => origin.queries().into_iter().all(|query| self.is_complete(query)) && origin.exprs().into_iter().all(is_known),
+            origin => origin.queries().into_iter().all(|query| self.are_complete(query, seen)) && origin.exprs().into_iter().all(is_known),
         };
         let plan = &self.program.queries[number].plan;
-        plan.exprs().into_iter().all(is_known) && plan.tables().iter().all(is_there)
+        plan.exprs().into_iter().all(is_known) && plan.tables().iter().all(&mut is_there)
     }
 }
 
@@ -780,6 +788,34 @@ pub(crate) mod tests {
         assert!(matches!(next.then, Then::Constant(..)) && planner.next().unwrap().is_none());
         planner.finished(next.number, constant());
         assert!(matches!(planner.next().unwrap().unwrap().then, Then::Return(_)));
+    }
+
+    /// Each query reads the one before it twice, so there are 2^40 ways through all of them. Planning has to look at each one only once, or this takes forever.
+    #[test]
+    fn results_that_are_read_twice_on_many_levels() {
+        const LEVELS: usize = 40;
+        let schemas = [Schema::new(["k", "x"], Facts::exact(100, vec![Column::any(Type::Int64, true); 2]))];
+        let query = |sql: &str| {
+            let mut program = Statement::new(sql).unwrap().program(&schemas, &Known::default()).unwrap();
+            program.queries.swap_remove(program.root)
+        };
+        let mut queries = vec![query("SELECT k, max(x) AS x FROM a WHERE x > 5 GROUP BY k")];
+        for level in 1..=LEVELS {
+            let mut next = query("SELECT p.k, max(q.x) AS x FROM a AS p JOIN a AS q ON p.k = q.k WHERE q.x > 5 GROUP BY p.k");
+            next.plan.tables_mut().into_iter().for_each(|(origin, facts)| (*origin, *facts) = (Origin::Query(level - 1), Facts::unknown([Type::Int64; 2])));
+            queries.push(next);
+        }
+        let front_end = |_: &Known| Ok(Program { queries: queries.clone(), root: LEVELS, first: vec![] });
+        let options = OptimizerOptions::default();
+        let mut planner = Planner::new(&front_end, vec![Source::default()], &options).unwrap();
+        for level in 0..=LEVELS {
+            let Part { number, then, .. } = planner.next().unwrap().unwrap();
+            assert_eq!(matches!(then, Then::Return(_)), level == LEVELS);
+            if let Then::Store { types, .. } = then {
+                let facts = Facts::exact(10, types.iter().map(|ty| Column::any(*ty, true)).collect());
+                planner.finished(number, Outcome::Stored(Stored { facts, row: None, all: None }));
+            }
+        }
     }
 
     #[test]

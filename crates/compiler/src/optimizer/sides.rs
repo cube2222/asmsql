@@ -96,7 +96,7 @@ impl Planner<'_> {
         let query = &self.program.queries[number];
         let Plan::Scan { origin, facts } = query.plan.source() else { return None };
         // Values of lists would need another batch for each one that they get, which only the outermost ones do.
-        if matches!(origin, Origin::Unnested(_)) || query.first_of_each.is_some() || query.is_repeated || query.is_numbered || !query.plan.is_about_table() || self.is_fixed(number) {
+        if matches!(origin, Origin::Unnested(_)) || query.first_of_each.is_some() || query.is_repeated || query.numbered.is_some() || !query.plan.is_about_table() || self.is_fixed(number) {
             return None;
         }
         Some(Side { origin: origin.clone(), facts: facts.clone(), filter: query.plan.table_filter().cloned(), columns: query.all_columns() })

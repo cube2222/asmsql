@@ -43,8 +43,8 @@ pub struct Query {
     pub first_of_each: Option<FirstOfEach>,
     /// Whether the last column isn't a part of the result, but says how many times each row comes.
     pub is_repeated: bool,
-    /// Whether the first column of its plan doesn't matter, and is replaced by the number of each row, counted from 0.
-    pub is_numbered: bool,
+    /// A column whose values in the plan don't matter. The stored result has the number of each row there, counted from 0.
+    pub numbered: Option<usize>,
     /// If it calculates more than what's needed, so that it may fail for no reason. Then the subquery has to run in another way, see
     /// [`Known::failed`].
     pub can_fail_without_reason: Option<SubqueryId>,
@@ -289,7 +289,7 @@ impl Origin {
 
 impl Query {
     pub fn new(plan: Plan, names: Vec<String>) -> Self {
-        Query { plan, outputs: (0..names.len()).collect(), names, named: None, first_of_each: None, is_repeated: false, is_numbered: false, can_fail_without_reason: None }
+        Query { plan, outputs: (0..names.len()).collect(), names, named: None, first_of_each: None, is_repeated: false, numbered: None, can_fail_without_reason: None }
     }
 
     /// What its plan returns.

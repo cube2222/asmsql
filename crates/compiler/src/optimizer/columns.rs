@@ -8,7 +8,10 @@ impl Planner<'_> {
     pub(super) fn remove_columns(&mut self, number: usize) -> bool {
         let query = &mut self.program.queries[number];
         let before = (query.outputs.len(), query.plan.count_values());
-        let kept = query.positions_of(&self.states[number].needs.columns);
+        let needed = &self.states[number].needs.columns;
+        // Without a number for each row, more rules can change it.
+        query.numbered = query.numbered.filter(|number| needed.contains(number));
+        let kept = query.positions_of(needed);
         let needed = query.plan.keep_columns(&kept);
         query.outputs = kept.into_iter().map(|position| query.outputs[position]).collect();
         let mut is_better = (query.outputs.len(), query.plan.count_values()) != before;
@@ -35,7 +38,7 @@ impl Query {
     pub(super) fn positions_of(&self, needed: &BTreeSet<usize>) -> BTreeSet<usize> {
         let count = self.names.len();
         let first_carried = self.first_of_each.map_or(count, |FirstOfEach { columns, .. }| count - columns);
-        let is_needed = |column: usize| needed.contains(&column) || column >= first_carried || self.is_repeated && column == count - 1 || self.is_numbered && column == 0;
+        let is_needed = |column: usize| needed.contains(&column) || column >= first_carried || self.is_repeated && column == count - 1;
         (0..self.outputs.len()).filter(|position| is_needed(self.outputs[*position])).collect()
     }
 }

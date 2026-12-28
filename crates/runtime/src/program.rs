@@ -75,7 +75,7 @@ impl<'a> Execution<'a> {
                 Err(error) => return planner.failed(part.number, error).map(|()| None).map_err(Into::into),
             },
             Then::Store { unless: Some(many), .. } if rows.len() >= many => Outcome::TooMany,
-            Then::Store { types, columns, adds_to, .. } => Outcome::Stored(self.store(part.number, rows, &columns, &types, adds_to, part.is_numbered)?),
+            Then::Store { types, columns, adds_to, .. } => Outcome::Stored(self.store(part.number, rows, &columns, &types, adds_to, part.numbered)?),
             Then::Repeat { .. } => unreachable!("it runs in another way"),
         };
         planner.finished(part.number, outcome);
@@ -240,8 +240,9 @@ impl<'a> Execution<'a> {
         }
     }
 
-    /// Stores a result as a table. It has some of the columns with these types. With `adds_to`, its rows are also added to another one.
-    fn store(&mut self, part: usize, rows: Rows, columns: &[usize], types: &[Type], adds_to: Option<usize>, is_numbered: bool) -> Result<Stored> {
+    /// Stores a result as a table. It has some of the columns with these types. With `adds_to`, its rows are also added to another one. See
+    /// [`Query::numbered`](compiler::Query::numbered).
+    fn store(&mut self, part: usize, rows: Rows, columns: &[usize], types: &[Type], adds_to: Option<usize>, numbered: Option<usize>) -> Result<Stored> {
         // Strings that are also added to another one are counted there.
         let size = rows.size_of_texts();
         let own = if adds_to.is_some() { 0 } else { size };
@@ -252,9 +253,7 @@ impl<'a> Execution<'a> {
         // With `LIMIT 0`, a query doesn't even run, so it has no columns.
         let mut table = MemoryTable::without_rows(if rows.columns().is_empty() { &[] } else { columns }, types);
         table.add_rows(&rows.pieces().collect::<Vec<_>>(), rows.width(), rows.columns(), self.engine.options.rounds.few, self.engine.options.threads);
-        if is_numbered {
-            table.set_numbers(0);
-        }
+        numbered.into_iter().for_each(|column| table.set_numbers(column));
         let texts = rows.into_texts();
         table.keep(texts.clone(), own);
         let mut all = None;

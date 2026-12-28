@@ -16,7 +16,7 @@ use super::{
     AliasScope, Body, Clauses, Columns, NoColumns, Output,
     expression::{Scope, expression, not, passes, predicate},
     level::Level,
-    numbers::{Number, is_number, rows_of, values_of},
+    numbers::{Number, Unnests, is_number, rows_of, values_of},
     outside::{is_name, known, name_outside, names, seen_from_outside},
     recursion::{self, Round},
     tables::{Inputs, inner},
@@ -273,7 +273,8 @@ impl Joining<'_, '_> {
             let (columns, exists) = self.only_group(!matches!(asked, Asked::Exists), scope)?;
             return only_row(asked, columns.into_iter().map(|column| column.expr).collect(), exists);
         }
-        let (columns, inputs, tree, on) = self.table(false, scope)?;
+        let unnests = if !matches!(asked, Asked::Value) && self.only_looks() { Unnests::ToLook } else { self.look.unnests };
+        let (columns, inputs, tree, on) = self.table(false, unnests, scope)?;
         Ok(match asked {
             Asked::Value => {
                 self.level.join(JoinKind::Single, inputs, tree, on);
@@ -288,10 +289,10 @@ impl Joining<'_, '_> {
     }
 
     /// Makes a query for it, whose result is a table. Returns its columns, and what has to be true for its rows to match the outer ones.
-    fn table(&self, only_aggregates: bool, scope: &mut dyn Scope) -> Result<(Vec<Expr>, Inputs, JoinTree, Option<Expr>)> {
+    fn table(&self, only_aggregates: bool, unnests: Unnests, scope: &mut dyn Scope) -> Result<(Vec<Expr>, Inputs, JoinTree, Option<Expr>)> {
         let (carried, on) = match self.own_keys(only_aggregates).filter(|_| !self.has_failed()) {
             Some(keys) => self.with_own_keys(keys, scope)?,
-            None => self.with_outer_values(scope)?,
+            None => self.with_outer_values(unnests, scope)?,
         };
         // It runs for all keys, and the outer rows may not have the one that fails.
         let has_own_keys = carried.outer.is_none() && !on.is_empty();
@@ -316,6 +317,13 @@ impl Joining<'_, '_> {
         !self.look.outer.is_empty() && (known.all_failed || known.failed.contains(&self.id))
     }
 
+    /// Whether it only goes through lists. Then finding out which ones are equal takes longer than looking at each of them.
+    fn only_looks(&self) -> bool {
+        let Clauses { from, limit, offset, .. } = self.clauses;
+        let is_about_values = !self.clauses.is_grouped() && !self.clauses.has_windows() && limit.is_none() && offset.is_none();
+        self.look.unnests != Unnests::Never && is_about_values && from.has_only_lists() && !self.clauses.has_subqueries()
+    }
+
     /// Whether its tables can become a part of the join.
     fn can_merge(&self, asked: &Asked) -> bool {
         let Clauses { select, limit, offset, .. } = self.clauses;
@@ -327,6 +335,8 @@ impl Joining<'_, '_> {
 
     fn merged(&self, asked: Asked, scope: &mut dyn Scope) -> Result<Expr> {
         let Joining { context, level, look, clauses, .. } = *self;
+        // Groups get some values of the outer rows only once they're needed. That adds inputs, so it has to happen before this adds its own.
+        look.outer.iter().try_for_each(|used| scope.column(&seen_from_outside(&used.name)).map(|_| ()))?;
         let outer = Direct(RefCell::new(scope));
         let around = Around { context, named: &clauses.named, outer: Some(&outer), level: None, filters: &clauses.early_filters() };
         let mut inputs = level.next_inputs();
@@ -403,11 +413,11 @@ impl Joining<'_, '_> {
     }
 
     /// Stores the outer rows, and finds the different values that they have.
-    fn with_outer_values<'k>(&self, scope: &mut dyn Scope) -> Result<(Carried<'k>, Vec<Expr>)> {
+    fn with_outer_values<'k>(&self, unnests: Unnests, scope: &mut dyn Scope) -> Result<(Carried<'k>, Vec<Expr>)> {
         let value = |used: &Used| known(&used.name, scope.column(&seen_from_outside(&used.name))?);
         let names = self.look.outer.iter().map(value).collect::<Result<Vec<_>>>()?;
         let names = self.look.outer.iter().map(|used| used.name.clone()).zip(names).collect();
-        let (values, exprs) = values_of(self.level, self.context, names, self.look.unnests);
+        let (values, exprs) = values_of(self.level, self.context, names, unnests);
         Ok((Carried { outer: Some(values), ..Carried::default() }, exprs))
     }
 
@@ -420,7 +430,7 @@ impl Joining<'_, '_> {
         if self.clauses.has_unnests() {
             return unsupported("`unnest` of the only group of a subquery that depends on the query around it");
         }
-        let (aggregates, inputs, tree, on) = self.table(true, scope)?;
+        let (aggregates, inputs, tree, on) = self.table(true, self.look.unnests, scope)?;
         self.level.join(JoinKind::Left, inputs, tree, on);
         let clauses = self.clauses;
         let known = clauses.aggregates().into_iter().zip(aggregates).map(|(aggregate, value)| {
@@ -501,8 +511,7 @@ struct Look {
     /// The types of its columns, and their names.
     types: Vec<Type>,
     names: Vec<String>,
-    /// Whether there's an `unnest` somewhere in it.
-    unnests: bool,
+    unnests: Unnests,
 }
 
 /// A name from outside.
@@ -575,7 +584,7 @@ pub trait Outer {
 
     /// The different values of that table for some names, given the columns that these are. See [`values_of`] for `unnests`. Also returns a table if one was
     /// added to the inputs, which says which of the values belong to which ones of these.
-    fn some_values(&self, _: &Context, _: Vec<(ast::Expr, Expr)>, _unnests: bool, _: &mut Inputs) -> (Values, Vec<Expr>, Option<JoinTree>) {
+    fn some_values(&self, _: &Context, _: Vec<(ast::Expr, Expr)>, _unnests: Unnests, _: &mut Inputs) -> (Values, Vec<Expr>, Option<JoinTree>) {
         unreachable!("there's no table");
     }
 }
@@ -661,7 +670,7 @@ impl Outer for Further<'_> {
         self.outer.links()
     }
 
-    fn some_values(&self, context: &Context, names: Vec<(ast::Expr, Expr)>, unnests: bool, inputs: &mut Inputs) -> (Values, Vec<Expr>, Option<JoinTree>) {
+    fn some_values(&self, context: &Context, names: Vec<(ast::Expr, Expr)>, unnests: Unnests, inputs: &mut Inputs) -> (Values, Vec<Expr>, Option<JoinTree>) {
         self.outer.some_values(context, names, unnests, inputs)
     }
 }
@@ -703,7 +712,7 @@ impl Outer for FromValues<'_> {
         self.links.take().into_iter().reduce(types::and)
     }
 
-    fn some_values(&self, context: &Context, names: Vec<(ast::Expr, Expr)>, unnests: bool, inputs: &mut Inputs) -> (Values, Vec<Expr>, Option<JoinTree>) {
+    fn some_values(&self, context: &Context, names: Vec<(ast::Expr, Expr)>, unnests: Unnests, inputs: &mut Inputs) -> (Values, Vec<Expr>, Option<JoinTree>) {
         let FromValues { values, columns, .. } = self;
         let is_number = |column: &Expr| values.numbers_in(columns).iter().any(|number| number.column == *column);
         if columns.iter().all(|column| is_number(column) || names.iter().any(|(_, value)| value == column)) {
@@ -987,7 +996,7 @@ impl<'a> Context<'a> {
             return Ok(look.clone());
         }
         let (outer, resolved) = self.names_used(scope, |recorder| body.resolve(self, Some(recorder)))?;
-        let look = Rc::new(Look { outer, types: resolved.types(), names: resolved.names, unnests: unnest::is_in(query) });
+        let look = Rc::new(Look { outer, types: resolved.types(), names: resolved.names, unnests: if unnest::is_in(query) { Unnests::Somewhere } else { Unnests::Never } });
         self.state.borrow_mut().looks.insert(id(query), look.clone());
         Ok(look)
     }

@@ -11,7 +11,8 @@
 //! g Left values on g.l = values.l Left (SELECT number, max(v) FROM values, unnest(values.l) AS u (v) GROUP BY number) on values.number = number
 //! ```
 //!
-//! That way, each value is only looked up once for each outer row. If a subquery in there uses the same list again, or together with others, there's a number for it
+//! That way, each value is only looked up once for each outer row, and a subquery only runs once for equal ones. If all it does is to look for a value in a list, even that's
+//! not worth it. Then the rows get the numbers. If a subquery in there uses the same list again, or together with others, there's a number for it
 //! already.
 
 use super::{
@@ -31,11 +32,24 @@ pub struct Number {
     pub of: Vec<Expr>,
     /// The query that returns the numbers, and then what each of them stands for.
     pub query: usize,
+    /// Whether each row has a number of its own, also if its values aren't different from others.
+    pub is_of_row: bool,
+}
+
+/// What a subquery does with the values that it uses.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Unnests {
+    /// It takes them as they are.
+    Never,
+    /// There can be many rows for a long one.
+    Somewhere,
+    /// The same, but all that it does is to look for something in them.
+    ToLook,
 }
 
 impl Number {
     pub fn map(&self, change: &dyn Fn(usize) -> usize) -> Number {
-        Number { column: self.column.map_columns(change), of: self.of.iter().map(|value| value.map_columns(change)).collect(), query: self.query }
+        Number { column: self.column.map_columns(change), of: self.of.iter().map(|value| value.map_columns(change)).collect(), ..*self }
     }
 
     /// For values that some rows have.
@@ -43,9 +57,20 @@ impl Number {
         let (stored, position) = rows.stored(context, &of);
         let query = with_number(context, stored, of.iter().map(|value| value.map_columns(&position)).collect());
         let columns = rows.add(context, query, &|new| are_same(&of, &new[1..]));
-        let number = Number { column: columns[0].clone(), of, query };
+        let number = Number { column: columns[0].clone(), of, query, is_of_row: false };
         rows.remember_numbers([number.clone()]);
         number
+    }
+
+    /// A number for each row, which stands for some of its values.
+    fn of_rows(rows: &Level, context: &Context, of: &[Expr]) -> Option<Number> {
+        let column = rows.number_rows(context)?;
+        let columns = [std::slice::from_ref(&column), of].concat();
+        let (stored, position) = rows.stored(context, &columns);
+        let query = context.add(rows_of(context, stored).0.returning(context, columns.iter().map(|value| value.map_columns(&position)).collect()));
+        let number = Number { column, of: of.to_vec(), query, is_of_row: true };
+        rows.remember_numbers([number.clone()]);
+        Some(number)
     }
 
     /// The same for only some of the values that a number stands for. They are looked up once for each of these numbers, and not for each row.
@@ -56,15 +81,14 @@ impl Number {
         let numbers = all.add(context, query, &|new| are_same(&own, &new[1..]));
         let pairs = context.add(all.returning(context, vec![first[0].clone(), numbers[0].clone()]));
         let columns = rows.add(context, pairs, &|new| is_number(&self.column, &new[0]));
-        let number = Number { column: columns[1].clone(), of, query };
+        let number = Number { column: columns[1].clone(), of, query, is_of_row: false };
         rows.remember_numbers([number.clone()]);
         number
     }
 }
 
 /// The different values that some rows have for these names. Also returns the columns that these rows have in place of the ones that the values are told apart by.
-/// `unnests` says whether there can be many rows for a long value.
-pub fn values_of(rows: &Level, context: &Context, names: Vec<(ast::Expr, Expr)>, unnests: bool) -> (Values, Vec<Expr>) {
+pub fn values_of(rows: &Level, context: &Context, names: Vec<(ast::Expr, Expr)>, unnests: Unnests) -> (Values, Vec<Expr>) {
     let mut keys: Vec<Expr> = vec![];
     for (_, value) in &names {
         if !keys.contains(value) {
@@ -77,7 +101,8 @@ pub fn values_of(rows: &Level, context: &Context, names: Vec<(ast::Expr, Expr)>,
         names.iter().map(|(name, value)| (name.clone(), position(value))).collect::<Vec<(ast::Expr, usize)>>()
     };
     let mut numbers: Vec<Number> = vec![];
-    let known = rows.numbers();
+    // Others want to know which values are the same.
+    let known: Vec<Number> = rows.numbers().into_iter().filter(|number| !number.is_of_row || unnests == Unnests::ToLook).collect();
     for is_whole in [true, false] {
         for number in &known {
             let (own, others): (Vec<Expr>, Vec<Expr>) = keys.iter().cloned().partition(|key| number.of.contains(key));
@@ -89,15 +114,16 @@ pub fn values_of(rows: &Level, context: &Context, names: Vec<(ast::Expr, Expr)>,
             numbers.push(number);
         }
     }
-    if unnests && is_long(&keys) {
-        let number = Number::new(rows, context, keys);
+    if unnests != Unnests::Never && is_long(&keys) {
+        let of_rows = if unnests == Unnests::ToLook { Number::of_rows(rows, context, &keys) } else { None };
+        let number = of_rows.unwrap_or_else(|| Number::new(rows, context, keys));
         keys = vec![number.column.clone()];
         numbers.push(number);
     }
 
     // The keys, and then everything that numbers stand for.
     let (mut query, mut columns) = match numbers.last() {
-        Some(Number { column, of, query }) if keys[..] == [column.clone()] => (*query, [column].into_iter().chain(of).cloned().collect()),
+        Some(Number { column, of, query, .. }) if keys[..] == [column.clone()] => (*query, [column].into_iter().chain(of).cloned().collect()),
         _ => {
             let (stored, position) = rows.stored(context, &keys);
             (context.add(different(context, stored, keys.iter().map(|key| key.map_columns(&position)).collect())), keys.clone())
@@ -107,7 +133,7 @@ pub fn values_of(rows: &Level, context: &Context, names: Vec<(ast::Expr, Expr)>,
     let others: Vec<&Number> = numbers.iter().rev().filter(|number| number.query != query).collect();
     if !others.is_empty() {
         let (level, mut own) = rows_of(context, query);
-        for Number { column, of, query } in others {
+        for Number { column, of, query, .. } in others {
             let number = own[columns.iter().position(|other| other == column).expect("it's a key, or another number stands for it")].clone();
             own.extend(level.add(context, *query, &|new| is_number(&number, &new[0])).into_iter().skip(1));
             columns.extend(of.iter().cloned());
@@ -115,7 +141,7 @@ pub fn values_of(rows: &Level, context: &Context, names: Vec<(ast::Expr, Expr)>,
         query = context.add(level.returning(context, own));
     }
     let own = |value: &Expr| Expr::column(columns.iter().position(|other| other == value).expect("it's one of these"), value.ty);
-    let numbers = numbers.iter().map(|Number { column, of, query }| Number { column: own(column), of: of.iter().map(own).collect(), query: *query }).collect();
+    let numbers = numbers.iter().map(|number| Number { column: own(&number.column), of: number.of.iter().map(own).collect(), is_of_row: false, ..*number }).collect();
     (Values { query, types: columns.iter().map(|column| column.ty).collect(), names: named(&columns), keys: keys.len(), numbers }, keys)
 }
 
@@ -138,11 +164,7 @@ fn different(context: &Context, query: usize, values: Vec<Expr>) -> Query {
 
 /// The same with a number for each of them, which comes first.
 fn with_number(context: &Context, query: usize, values: Vec<Expr>) -> usize {
-    let mut query = different(context, query, values);
-    let columns: Vec<Expr> = [Expr::constant(0, Type::Int64)].into_iter().chain(query.columns().iter().cloned()).collect();
-    let names = (0..columns.len()).map(|number| number.to_string()).collect();
-    query.set_columns(columns, names);
-    context.add(Query { is_numbered: true, ..query })
+    context.add(different(context, query, values).with_number(0))
 }
 
 /// The rows that a query returns, and their columns.

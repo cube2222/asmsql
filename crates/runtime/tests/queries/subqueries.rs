@@ -708,6 +708,11 @@ fn over_lists_of_the_outer_query() {
         "SELECT id FROM g WHERE NOT EXISTS (SELECT * FROM unnest(g.l) AS u(v) WHERE v = 3)",
         "SELECT id, x IN (SELECT v FROM unnest(g.l) AS u(v)), 3 NOT IN (SELECT v FROM unnest(g.n) AS u(v)), x > ALL (SELECT v FROM unnest(g.l) AS u(v)) FROM g",
         "SELECT id FROM g WHERE x < (SELECT avg(v) FROM unnest(g.l) AS u(v)) AND (SELECT count(*) FROM unnest(g.l) AS u(v)) > 1",
+        "SELECT id, 3 IN (SELECT unnest(g.l)), x IN (SELECT unnest(g.n)), EXISTS (SELECT unnest(g.l)), k IN (SELECT v FROM unnest(g.l) AS u(v) WHERE v < g.x) FROM g",
+        "SELECT id, (SELECT max(v) FROM unnest(g.l) AS u(v)), (SELECT min(v) FROM unnest(g.l) AS u(v) WHERE v > 0) FROM g WHERE EXISTS (SELECT * FROM unnest(g.l) AS u(v) WHERE v < 5) AND 3 IN (SELECT v FROM unnest(g.n) AS u(v))",
+        "SELECT id FROM g WHERE EXISTS (SELECT * FROM unnest(g.l) AS u(v) JOIN b ON b.k = v WHERE b.x > 5) OR 7 IN (SELECT b.x FROM unnest(g.l) AS u(v) JOIN b ON b.k = v)",
+        "SELECT id FROM g WHERE x NOT IN (SELECT b.x FROM unnest(g.l) AS u(v) JOIN b ON b.k = v) AND NOT EXISTS (SELECT * FROM unnest(g.n) AS u(v), b WHERE b.m = v AND b.x > 25)",
+        "SELECT k, count(*) FROM g WHERE EXISTS (SELECT * FROM unnest(g.l) AS u(v), unnest(g.n) AS o(w) WHERE v = w) GROUP BY k HAVING max(x) IN (SELECT v FROM unnest([25, 26, 27, 28, 29, k]) AS u(v))",
         "SELECT p.id, q.id FROM g AS p LEFT JOIN g AS q ON p.k = q.k AND q.x IN (SELECT v FROM unnest(p.l) AS u(v))",
         "SELECT p.id, q.id FROM g AS p LEFT JOIN g AS q ON p.k = q.k AND (SELECT count(*) FROM unnest(q.l) AS u(v)) > 1",
         // Joined with other tables.
@@ -721,6 +726,9 @@ fn over_lists_of_the_outer_query() {
         "SELECT g.id, t.* FROM g, LATERAL (SELECT v, count(*), grouping(v) FROM unnest(g.l) AS u(v) GROUP BY ROLLUP (v)) AS t",
         "SELECT g.id, t.* FROM g, LATERAL (SELECT DISTINCT v, g.l FROM unnest(g.l) AS u(v)) AS t",
         "SELECT g.id, t.* FROM g, LATERAL (SELECT v, count(*) OVER (PARTITION BY v), rank() OVER (ORDER BY v), len(g.l) FROM unnest(g.l) AS u(v)) AS t",
+        "SELECT g.id, t.* FROM g, LATERAL (SELECT v % 2, count(*) FROM unnest(g.l) AS u(v) GROUP BY v % 2 HAVING EXISTS (SELECT * FROM unnest([1, 5]) AS o(w) WHERE w < g.x)) AS t",
+        // A list that's calculated from a column that isn't the first one of a stored result.
+        "SELECT (SELECT v FROM unnest(q.o) AS u(v)) FROM (SELECT k FROM c) AS p JOIN (SELECT *, [k % 2] AS o FROM e) AS q ON p.k = q.k",
         // Subqueries within each other, over the same list, over several, or over only one of them.
         "SELECT id, (SELECT sum(v - (SELECT min(w) FROM unnest(g.l) AS m(w))) FROM unnest(g.l) AS u(v)) FROM g",
         "SELECT id, (SELECT sum(v - (SELECT min(w) FROM unnest(g.l) AS m(w))) FROM unnest(g.n) AS u(v) WHERE v < g.x) FROM g",
@@ -764,6 +772,9 @@ fn long_lists_of_the_outer_query() {
         ("SELECT max(v - (SELECT min(w) FROM unnest(g.l) AS m(w))) FROM unnest(g.l) AS u(v)", VALUES - 1),
         ("SELECT max(n) FROM (SELECT v % 10, count(*) + (SELECT min(w) FROM unnest(g.l) AS m(w)) AS n FROM unnest(g.l) AS u(v) GROUP BY 1) AS t", VALUES / 10),
         ("SELECT count(*) FROM unnest(g.l) AS u(v) JOIN numbers ON n = v WHERE n % 2 = g.k", VALUES / 2),
+        ("CASE WHEN EXISTS (SELECT * FROM unnest(g.l) AS u(v) WHERE v >= g.k) THEN 1 END", 1),
+        ("CASE WHEN 7 IN (SELECT v FROM unnest(g.l) AS u(v)) THEN 1 END", 1),
+        ("CASE WHEN EXISTS (SELECT * FROM unnest(g.l) AS u(v) JOIN numbers ON n = v) THEN 1 END", 1),
         (&format!("SELECT count(DISTINCT v) FROM {words}"), VALUES),
         (&format!("SELECT length(string_agg(v, ' ' ORDER BY v)) - length(g.t) FROM {words}"), 0),
     ] {

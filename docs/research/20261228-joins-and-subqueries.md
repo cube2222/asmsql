@@ -132,6 +132,36 @@ A subquery that groups 10M rows by 1M keys, in ms, by how many of the keys the o
 - **It pays off up to about a third of the keys,** or [less](../../crates/compiler/src/optimizer/outer_first.rs) with fewer than 2,000 groups.
 - **A wrong choice isn't a disaster,** with a factor of about 2 in both directions.
 
+### Over a list from the outer row
+
+**With the list as the key, time goes with the square of its length.** In `(SELECT max(v) FROM unnest(g.l) AS u(v))`, each value of the list gets a row, and all of them are grouped by the whole list. For one list, in ms and MB:
+
+| Values | Function | By the list | By a number | DuckDB |
+|---|---|---|---|---|
+| 10,000 | `count(DISTINCT v)` | 129, 803 MB | 3.5, 31 MB | 5, 130 MB |
+| 20,000 | `count(DISTINCT v)` | 313, 3,495 MB | | |
+| 80,000 | `count(DISTINCT v)` | Not tried | 5.7, 63 MB | 9, 141 MB |
+| 80,000 | `max(v)` | 3,100, 37 MB | 3.9, 36 MB | 6, 131 MB |
+
+- **DuckDB numbers the outer rows,** but only if one of the values is a list. ([`PerformDuplicateElimination`](https://github.com/duckdb/duckdb/blob/v2.0.1/src/planner/binder/query_node/plan_subquery.cpp)) So a list that's in many rows is calculated again for each.
+- **For long texts, it still has the problem.** `count(DISTINCT w)` over the 40,000 words of a text took 71 s and 5.7 GB. For 10,000, it was 138 ms, and ours takes 4.
+- **We number the different values instead,** so equal ones are only calculated once. That costs looking up each list twice per outer row.
+
+**Which one is better depends on how many are equal.** For 1.5M lists with 3 values each, in ms:
+
+| | By the list | Different values | Rows | DuckDB |
+|---|---|---|---|---|
+| `max(v)`, all different | 2,100 | 55 | | 461 |
+| `max(v)`, 70 different ones | 18 | 11 | | 448 |
+| `EXISTS`, all different | 23 | 25 | 11 | 445 |
+| `EXISTS`, 70 different ones | 10 | 11 | 10 to 12 | |
+| `v % 10 = k % 10` with `IN`, all different | 43 | 47 | 18 | |
+| The same, 70 different ones | 12 | 15 | 18 | |
+
+So `EXISTS` and `IN` number the rows if they only look into a list, and all others the values. For values that are mostly different, numbering rows could also be faster for all others. We haven't tried that, because it would have to be decided from the data.
+
+(Graviton5 with 8 cores, 2026-12-28. The column for DuckDB with `EXISTS` is for a similar condition)
+
 ### With an inequality
 
 **A single one doesn't need pairs.** For `(SELECT sum(t.x) FROM t WHERE t.y < o.y)`, we sort the outer values, add each row of `t` to the first one that it counts for, and at the end each group to the next one. With 1M rows in `t` and 5,000 outer ones, that takes 29 ms. All pairs take 3,174, and DuckDB 15,525. With 2 outer rows per key, pairs are faster (23 against 36 ms).

@@ -22,7 +22,7 @@ impl Planner<'_> {
     /// Whether it matters for the result of a query how often a row of its tables comes.
     pub(super) fn has_duplicates(&self, number: usize) -> bool {
         let query = &self.program.queries[number];
-        query.first_of_each.is_some() || query.plan.counts_rows().unwrap_or(query.is_numbered || self.states[number].needs.duplicates)
+        query.first_of_each.is_some() || query.plan.counts_rows().unwrap_or(query.numbered.is_some() || self.states[number].needs.duplicates)
     }
 
     /// Joins that only look for the first match, because nobody needs the others.
@@ -99,7 +99,7 @@ impl Planner<'_> {
         }
         let columns = query.all_columns();
         let of_result = |unique: Unique| unique.into_iter().map(|own| columns.iter().position(|column| column.kind == crate::ExprKind::Column(own))).collect::<Option<Unique>>();
-        query.plan.input().map_or(vec![], |input| self.unique_in(input)).into_iter().filter_map(of_result).chain(query.is_numbered.then(|| Unique::from([0]))).collect()
+        query.plan.input().map_or(vec![], |input| self.unique_in(input)).into_iter().filter_map(of_result).chain(query.numbered.map(|number| Unique::from([number]))).collect()
     }
 
     /// The same for the rows of a part of a plan.

@@ -15,7 +15,7 @@ use super::{
     Body, Columns, Output, conjuncts, has_subquery,
     expression::{NoColumns, Scope, is_aggregate, is_grouping, passes},
     level::Level,
-    numbers::values_of,
+    numbers::{Unnests, values_of},
     outside::{self, is_name, names},
     recursion::{self, Named, NamedRows, Recursion, RoundOf},
     subqueries::{self, Around, EarlyFilter, Further, Outer},
@@ -117,6 +117,11 @@ impl<'a> FromClause<'a> {
             _ => false,
         };
         self.parts.len() > 1 || self.parts.iter().any(|part| !part.joins.is_empty() || of(&part.first))
+    }
+
+    /// Whether all it has are the values of lists.
+    pub fn has_only_lists(&self) -> bool {
+        self.parts.iter().all(|part| part.joins.is_empty() && matches!(part.first.of, SourceKind::Unnest(_)))
     }
 
     /// See [`Body::last_rounds`].
@@ -392,7 +397,7 @@ impl Join<'_> {
             names.push((name, expr));
         }
         let pairs = Level::of_part(inputs, inner([both.tree.clone()], on.iter().cloned().reduce(types::and)));
-        let (values, exprs) = values_of(&pairs, context, names, false);
+        let (values, exprs) = values_of(&pairs, context, names, Unnests::Never);
         let passing = context.passing(&values, &others, around.named)?;
         let (columns, tree) = inputs.add_table(Origin::Query(passing), values.schema());
         let side = if self.is_swapped { left } else { right };

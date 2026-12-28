@@ -132,13 +132,14 @@ impl Level {
             keys: keys.iter().map(|key| key.map(own)).collect(),
             functions: functions.iter().map(|function| function.map(&own)).collect(),
         };
-        self.replace_with(context, plan, first, &[types.clone(), of_functions.clone()].concat());
+        let all = [types.clone(), of_functions.clone()].concat();
+        self.replace_with(context, Query::of_all(plan, &all), first, &all);
         of_functions.into_iter().zip(first.1 + types.len()..).map(|(ty, number)| Expr::column(number, ty)).collect()
     }
 
-    /// From now on, the rows are the stored ones of a query with this plan. Returns the number of the query.
-    fn replace_with(&self, context: &Context, plan: Plan, first: (usize, usize), types: &[Type]) -> usize {
-        let query = context.add(Query::of_all(plan, types));
+    /// From now on, the rows are the stored ones of a query, whose columns have these types. Returns the number of the query.
+    fn replace_with(&self, context: &Context, query: Query, first: (usize, usize), types: &[Type]) -> usize {
+        let query = context.add(query);
         let mut inputs = Inputs::starting_at(first);
         let (_, tree) = inputs.add_table(Origin::Query(query), unknown_rows(types.iter().copied()));
         self.inputs.replace(inputs);
@@ -269,7 +270,7 @@ impl Level {
             return (query, first.1 + types.len());
         }
         let plan = self.plan(context);
-        (self.replace_with(context, plan, first, &types), first.1 + types.len())
+        (self.replace_with(context, Query::of_all(plan, &types), first, &types), first.1 + types.len())
     }
 }
 
@@ -298,6 +299,18 @@ impl Level {
         (query, Box::new(move |column| column - first))
     }
 
+    /// Stores the rows together with the number of each one, and returns its column. All others keep their numbers. That's not possible for a part of what a query reads.
+    pub fn number_rows(&self, context: &Context) -> Option<Expr> {
+        if self.is_part {
+            return None;
+        }
+        let (first, mut types) = (self.inputs.borrow().first(), self.inputs.borrow().types());
+        let query = Query::of_all(self.plan(context), &types).with_number(types.len());
+        types.push(Type::Int64);
+        self.replace_with(context, query, first, &types);
+        Some(Expr::column(first.1 + types.len() - 1, Type::Int64))
+    }
+
     /// Adds the columns of a query, which has at most one row that fits to each of these. `on` says which one that is, given its columns.
     pub fn add(&self, context: &Context, query: usize, on: &dyn Fn(&[Expr]) -> Expr) -> Vec<Expr> {
         let mut inputs = self.next_inputs();
@@ -310,6 +323,15 @@ impl Level {
 }
 
 impl Query {
+    /// The same with one more column in this place, which has the number of each row.
+    pub fn with_number(mut self, place: usize) -> Query {
+        let mut columns = self.columns().to_vec();
+        columns.insert(place, Expr::constant(0, Type::Int64));
+        let names = (0..columns.len()).map(|number| number.to_string()).collect();
+        self.set_columns(columns, names);
+        Query { numbered: Some(place), ..self }
+    }
+
     /// All columns of a plan that doesn't choose them yet.
     pub fn of_all(input: Plan, types: &[Type]) -> Query {
         let mut columns = input.columns(types);

@@ -115,14 +115,14 @@ SELECT k, (SELECT count(DISTINCT v) FROM unnest(g.a) AS u(v)), (SELECT max(v) FR
 ;
 SELECT k, (SELECT count(DISTINCT v) FROM unnest(g.a) AS u(v)), (SELECT v FROM unnest(g.a) AS u(v) ORDER BY v DESC LIMIT 1 OFFSET 5) FROM (SELECT l_linenumber AS k, array_agg(l_partkey ORDER BY l_orderkey) AS a FROM lineitem WHERE l_orderkey < 1500000 GROUP BY l_linenumber) AS g
 ;
-SELECT k, (SELECT count(*) FROM unnest(g.a) AS u(v) WHERE v > (SELECT avg(w) FROM unnest(g.a) AS m(w))) FROM (SELECT l_linenumber AS k, array_agg(l_partkey ORDER BY l_orderkey) AS a FROM lineitem WHERE l_orderkey < 1500000 GROUP BY l_linenumber) AS g
+SELECT k, (SELECT count(*) FROM unnest(g.a) AS u(v) WHERE v > (SELECT avg(w) FROM unnest(g.a) AS m(w))) FROM (SELECT l_suppkey AS k, array_agg(l_partkey ORDER BY l_orderkey, l_linenumber) AS a, array_agg(l_quantity ORDER BY l_orderkey, l_linenumber) AS q FROM lineitem WHERE l_suppkey < 200 GROUP BY l_suppkey) AS g
 ;
-SELECT g.k, t.v, t.n, t.of FROM (SELECT l_linenumber AS k, array_agg(l_partkey ORDER BY l_orderkey) AS a FROM lineitem WHERE l_orderkey < 1500000 GROUP BY l_linenumber) AS g, LATERAL (SELECT v, count(*) AS n, array_length(g.a) AS of FROM unnest(g.a) AS u(v) GROUP BY v ORDER BY n DESC, v LIMIT 3) AS t
+SELECT g.k, t.v, t.n, t.of FROM (SELECT l_suppkey AS k, array_agg(l_shipmode ORDER BY l_orderkey, l_linenumber) AS a FROM lineitem WHERE l_suppkey < 200 GROUP BY l_suppkey) AS g, LATERAL (SELECT v, count(*) AS n, array_length(g.a) AS of FROM unnest(g.a) AS u(v) GROUP BY v ORDER BY n DESC, v LIMIT 3) AS t
 ;
 SELECT count(*), sum(k) FROM (SELECT l_suppkey AS k, array_agg(l_partkey ORDER BY l_orderkey, l_linenumber) AS a, array_agg(l_quantity ORDER BY l_orderkey, l_linenumber) AS q FROM lineitem GROUP BY l_suppkey) AS g WHERE EXISTS (SELECT * FROM unnest(g.q) WITH ORDINALITY AS u(v, place) WHERE v = 50 AND place < 10) AND k % 100 NOT IN (SELECT v % 100 FROM unnest(g.a[1:40]) AS u(v))
 ;
 SELECT c_custkey, (SELECT count(DISTINCT w) FROM unnest(string_to_array(c_comment, ' ')) AS u(w)), (SELECT string_agg(w, ' ' ORDER BY w) FROM unnest(string_to_array(c_comment, ' ')) AS u(w) WHERE length(w) > 7) FROM customer WHERE c_custkey % 3 = 0
 ;
-SELECT (SELECT count(DISTINCT w) FROM unnest(string_to_array(g.t, ' ')) AS u(w)), (SELECT count(*) FROM unnest(string_to_array(g.t, ' ')) AS u(w) JOIN part ON p_name LIKE w || ' %' WHERE p_partkey < 100) FROM (SELECT string_agg(c_comment, ' ' ORDER BY c_custkey) AS t FROM customer WHERE c_custkey < 20000) AS g
+SELECT (SELECT count(DISTINCT w) FROM unnest(string_to_array(g.t, ' ')) AS u(w)), (SELECT count(*) FROM unnest(string_to_array(g.t, ' ')) AS u(w) JOIN part ON p_name >= w AND p_name < w || '~' WHERE p_partkey < 100) FROM (SELECT string_agg(c_comment, ' ' ORDER BY c_custkey) AS t FROM customer WHERE c_custkey < 500) AS g
 ;
 SELECT o_orderpriority, s, (SELECT count(*) FROM unnest(g.s) AS u(v) WHERE v < 'M') AS n, count(*) FROM (SELECT o_orderpriority, array_agg(DISTINCT l_shipmode ORDER BY l_shipmode) AS s FROM orders JOIN lineitem ON l_orderkey = o_orderkey WHERE o_orderkey < 1000000 GROUP BY o_orderkey, o_orderpriority) AS g GROUP BY 1, 2, 3

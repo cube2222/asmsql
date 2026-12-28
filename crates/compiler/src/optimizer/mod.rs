@@ -89,7 +89,7 @@ pub struct Part {
     /// See [`Query`].
     pub first_of_each: Option<FirstOfEach>,
     pub is_repeated: bool,
-    pub is_numbered: bool,
+    pub numbered: Option<usize>,
     /// If it only reads some of the rows that a table will have. With fewer rows than this, the result isn't complete, and it has to run again with more of them.
     pub enough: Option<usize>,
     pub then: Then,
@@ -342,7 +342,7 @@ impl<'a> Planner<'a> {
             Some(narrow::First::Attempt(attempt)) => {
                 let Attempt { plan, columns, types, most, .. } = &attempt;
                 let then = Then::Store { types: types.clone(), columns: columns.clone(), unless: *most, adds_to: None };
-                let part = Part { number: self.parts, plan: plan.clone(), first_of_each: None, is_repeated: false, is_numbered: false, enough: None, then };
+                let part = Part { number: self.parts, plan: plan.clone(), first_of_each: None, is_repeated: false, numbered: None, enough: None, then };
                 return Some((part, Running { columns: columns.clone(), of: For::Attempt(attempt), can_fail, rows: 0 }));
             }
             Some(narrow::First::Query(query)) => return inner(query),
@@ -360,11 +360,11 @@ impl<'a> Planner<'a> {
             before.sort_by_key(|inner| (self.can_be_filtered(number, *inner), self.likely_rows(*inner)));
             return before.into_iter().find_map(inner);
         }
-        let Query { mut plan, first_of_each, is_repeated, is_numbered, outputs: columns, .. } = query.clone();
+        let Query { mut plan, first_of_each, is_repeated, numbered, outputs: columns, .. } = query.clone();
         if let Then::Store { unless: Some(most), .. } = then {
             plan = plan.with_at_most(most);
         }
-        Some((Part { number: self.parts, plan, first_of_each, is_repeated, is_numbered, enough: None, then }, Running { of, columns, can_fail, rows: 0 }))
+        Some((Part { number: self.parts, plan, first_of_each, is_repeated, numbered, enough: None, then }, Running { of, columns, can_fail, rows: 0 }))
     }
 
     /// Whether something that runs right now has to be finished before anything else can be done for a query.

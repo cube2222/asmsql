@@ -196,7 +196,7 @@ impl Simplifier<'_> {
 }
 
 /// An inner join, which also has the parts of the inner joins in it.
-fn flat(parts: Vec<JoinTree>, mut conditions: Vec<Expr>) -> JoinTree {
+pub fn flat(parts: Vec<JoinTree>, mut conditions: Vec<Expr>) -> JoinTree {
     let mut all = vec![];
     for part in parts {
         match part {

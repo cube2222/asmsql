@@ -27,3 +27,9 @@ WITH a(k) AS (SELECT * FROM (VALUES (1), (5)) v OFFSET 1), b(k) AS (SELECT * FRO
 WITH a(k) AS (SELECT * FROM (VALUES (1), (5)) v OFFSET 1), b(k) AS (SELECT * FROM (VALUES (1), (8), (0)) v OFFSET 1) SELECT count(*), sum(x), min(x) FROM (SELECT CASE WHEN k > 5 THEN (SELECT count(*) + p.k FROM a) ELSE 3 END AS x FROM b AS p WHERE k > 7 AND k < CASE WHEN k > 11 THEN (SELECT count(*) + p.k FROM a) ELSE 3 END) AS q
 ;
 WITH a(k) AS (SELECT * FROM (VALUES (1), (5)) v OFFSET 1), b(k) AS (SELECT * FROM (VALUES (1), (8), (0)) v OFFSET 1) SELECT x, k, count(*) FROM (SELECT k, CASE WHEN k > 5 THEN (SELECT count(*) + p.k FROM a) ELSE 3 END AS x FROM b AS p WHERE k > 7 AND k < CASE WHEN k > 11 THEN (SELECT count(*) + p.k FROM a) ELSE 3 END) AS q GROUP BY x, k ORDER BY x LIMIT 5
+;
+WITH offers AS (SELECT p_partkey, ps_supplycost, concat(p_name, ' (', s_name, ')') AS offer FROM part JOIN partsupp ON p_partkey = ps_partkey JOIN supplier ON ps_suppkey = s_suppkey), sales AS (SELECT o_orderkey, o_totalprice, concat(c_name, ' - ', o_orderkey) AS sale FROM customer JOIN orders ON c_custkey = o_custkey) SELECT count(*), count(DISTINCT p_partkey), min(offer), max(sale) FROM offers JOIN sales ON ps_supplycost > o_totalprice WHERE trim(offer) LIKE '%chocolate%01)'
+;
+SELECT count(*), count(n_name), max(t) FROM (SELECT s_acctbal AS x, s_nationkey AS k, s_name || '/' || coalesce(c_name, '-') AS t FROM supplier LEFT JOIN customer ON c_custkey = s_suppkey AND c_acctbal > 0) AS a JOIN region ON x > 1000 * r_regionkey LEFT JOIN nation ON n_nationkey = k AND n_regionkey = r_regionkey WHERE t LIKE '%7/%9'
+;
+SELECT count(*), max(t), count(r_name) FROM (SELECT s_acctbal AS x, s_name || '/' || n_name AS t FROM supplier JOIN nation ON s_nationkey = n_nationkey) AS a JOIN customer ON x > c_acctbal + 10000 FULL JOIN region ON r_regionkey = c_nationkey WHERE t LIKE '%7/%A' OR r_regionkey = 3

@@ -38,7 +38,6 @@ Bugs that we came across in other engines and libraries while testing ours.
 | [Subquery within an aggregate](#a-subquery-within-an-aggregate-doesnt-find-the-table-around-it) | DuckDB | Error | None found |
 | [Windows close to the largest number](#windows-fail-close-to-the-largest-bigint) | DuckDB | Error | None found |
 | [Nanoseconds and a date that's far away](#comparing-nanoseconds-with-a-date-thats-far-away-fails) | Both | Error | None found for DuckDB, [related](https://github.com/apache/datafusion/issues/27995) for DataFusion |
-| [Errors that no row needs](#errors-that-no-row-needs) | Both | Error, but probably no bug | None found |
 
 ## Wrong results
 
@@ -333,23 +332,6 @@ SELECT TIMESTAMP '2024-01-01' < DATE '3000-01-01';
 - **When:** the other side is before 1677 or after 2262, which is all that 64 bits of nanoseconds have room for.
 - **Found:** 2026-12-24.
 - **Issue:** none found for DuckDB (2026-12-28). [#27995](https://github.com/apache/datafusion/issues/27995) in DataFusion is related, and open: there, the column has microseconds, but what it's compared with is still converted to nanoseconds.
-
-## Probably no bugs
-
-### Errors that no row needs
-
-DuckDB, and DataFusion with `/` instead of `//`:
-
-```sql
-WITH i(k, y) AS (VALUES (1, 10), (99, 0)), o(k) AS (VALUES (1), (2))
-SELECT k, (SELECT sum(100 // y) FROM i WHERE i.k = o.k) AS s FROM o;
--- Division by zero. PostgreSQL returns 10 and null
-```
-
-- **Why it could be one:** no row of `o` has 99, so nothing has to be divided by 0. With `WHERE k < 50` at the end, which changes nothing, it works in DuckDB, but not in DataFusion.
-- **Why it probably isn't:** SQL doesn't say in which order things are calculated, and engines differ in [similar cases](sql-semantics.md#errors).
-- **Found:** 2026-12-25.
-- **Issue:** none found (2026-12-28).
 
 ## Libraries that write Parquet files
 

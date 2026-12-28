@@ -56,6 +56,7 @@ Where SQL leaves room, we check PostgreSQL, DuckDB and DataFusion. PostgreSQL is
 ### Errors
 
 - Errors may disappear because of an optimization, for example in a row, group or column that the result doesn't need. So it can depend on the plan whether a query fails. That leaves the optimizer its freedom.
+- An error in a row that `OFFSET` skips is fine: these rows are calculated, and then left out. It's also fine if there's none.
 - A cast or calculation that fails in the key of a join is an error, and doesn't just mean that there's no match. But that's only for rows that we get to anyway. For no match, there's `TRY_CAST`.
 
 ### Order of rows

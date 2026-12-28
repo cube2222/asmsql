@@ -16,13 +16,13 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 The machine has 8 cores and 32 GB since 2026-12-28.
 
-**Running now:** the long run of the random tests (step 4), the last small fixes (step 3), [more aggregates](workdocs/more-aggregates.md) and the first steps of [dates and times](workdocs/dates-and-times.md) (step 10).
+**Running now:** the long run of the random tests (step 4), numbers 11 and 12 of the small fixes (step 3) and then the [conveniences](workdocs/conveniences.md), more aggregates, and the first steps of [dates and times](workdocs/dates-and-times.md) (all step 10).
 
 **Next, in this order:**
 
-1. **The whole suite** passed at `ff98f3aa`, with 710 tests, on 2026-12-28 after eight merges. It runs again every few merges, with `ALONE=1 scripts/heavy.sh scripts/test.sh`.
+1. **The whole suite** passed at `b38c1f96`, with 737 tests in 13 minutes, on 2026-12-28. It runs again every few merges, with `ALONE=1 scripts/heavy.sh scripts/test.sh`.
 2. **The three open pieces** are done: subqueries over long lists, `LEFT JOIN`s with a condition about one side, and `CASE` with many `WHEN`s.
-3. **[Small fixes](workdocs/small-fixes.md):** most are done. Numbers 9 and 10 are being built, and the tests for stored tables of joins. What's left after that is rare, or needs a design first.
+3. **[Small fixes](workdocs/small-fixes.md):** the first ten are done. Numbers 11 and 12 are next, which only matter for the random tests. What's left after that is rare, or needs a design first.
 4. **A long run of all random tests** with new seeds, for 45 minutes: `scripts/heavy.sh scripts/random_tests.py 45`. Getting them ready has turned up 13 mistakes in the engine, 12 of which are fixed. `needed_rows::random_functions_of_results` still fails with most seeds, see number 12 of the [small fixes](workdocs/small-fixes.md).
 5. **Rename `Text` to `Bytes`,** the 16 bytes for a string, a list or JSON. That touches nearly everything, so nothing else should run meanwhile. The tests for three older fixes are a part of step 4 now: `498fd9c4` (constants in registers), `426fc2cc` (casting text to decimals) and `903423c6` (conditions with text functions over several tables).
 6. **A full benchmark.** On the new machine, DuckDB and DataFusion have to be measured again first, which takes over an hour. Four questions are left for it:
@@ -39,7 +39,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
 10. **The gaps for everyday queries:**
     - [Dates and times](workdocs/dates-and-times.md): `date_diff`, `strftime`, differences of timestamps, time zones, `TIME`. Being built.
     - [Aggregates](workdocs/more-aggregates.md): `arg_max`, `first`, `bool_and` and similar ones work, and "the latest row for each customer" with `row_number() = 1` or `DISTINCT ON` is a grouping now. Quantiles, `corr` and approximate counts are being built.
-    - Convenience: `generate_series`, `SELECT * EXCLUDE`, `filename`, `EXPLAIN`, `DESCRIBE`, views.
+    - [Conveniences](workdocs/conveniences.md): `generate_series`, `SELECT * EXCLUDE`, `GROUP BY ALL`, `filename`, `EXPLAIN`, `DESCRIBE`, views. Designed.
     - An as-of join, which also fixes the query where we're furthest behind DuckDB. Designed together with a join for two inequalities, such as events that overlap with a period.
     - `unnest` for JSON arrays, and JSON paths with wildcards.
 11. **The missing types:** `STRUCT` and `MAP`, Parquet columns with decimals of more than 18 digits, large unsigned integers, and functions with functions in them, such as `list_transform`.

@@ -25,6 +25,8 @@ What Kuba agrees to moves to [clarifications.md](../clarifications.md), and this
 - **`DISTINCT ON (a) ... ORDER BY b` works,** as in DuckDB. PostgreSQL and DataFusion only allow it if `a` comes first in the order.
 - **A broken regular expression is an error right away if it's a constant,** even if the table is empty. If it's calculated, it's only one for rows that need it.
 - **If several conditions of a filter could fail, they run in the order in which they're written.** So one of them can still fail for a row that a later one would have ruled out. If only one of them can fail, that never happens. The other engines can also fail there.
+- **A join key that's a text and can't be calculated can fail the query,** even if an earlier condition about another table rules that row out. Keys that are numbers already work like that, as decided for errors in keys.
+- **A subquery within a name from `WITH` that's used several times is calculated once and stored,** like the name itself. If a `UNION ALL` is used several times, each use reads its tables again, but only up to 100 tables, or four times as many as the statement has. Beyond that, its rows are stored, which takes memory.
 
 ## Waiting for Kuba
 

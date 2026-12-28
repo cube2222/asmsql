@@ -4,7 +4,7 @@
 
 **Confirmed:**
 
-11. **A row that `OFFSET` skips can fail the query if all rows have the same sort key,** and that's known from the statistics. `SELECT f::INTEGER FROM t ORDER BY k LIMIT 3 OFFSET 2` is an error if `k` is always 1 and `f` is too large in the first two rows. Without the `ORDER BY`, it works. The same goes for a table with a single row. The builder leaves out a sort like that, but `with_late_columns` in `optimizer/late.rs` still relies on it. (`RANDOM_SEED=5000`, `needed_values::random_values`)
+11. **A random test expects no error for rows that `OFFSET` skips,** but one is fine there, as Kuba [decided](../clarifications.md#errors). PostgreSQL, DuckDB and DataFusion fail as well if there's an `ORDER BY`. It happens if all rows have the same sort key, and that's known from the statistics: `SELECT f::INTEGER FROM t ORDER BY k LIMIT 3 OFFSET 2`, where `k` is always 1. So the test has to accept it, unless the fix is only a few lines in `with_late_columns` in `optimizer/late.rs`. (`RANDOM_SEED=5000`, `needed_values::random_values`)
 
 12. **Without the optimization `Merging`, a `QUALIFY` about a text that's put together and also in `PARTITION BY` leads to a panic,** "is not a column". Users can't turn it off, so that's only a problem for tests, but `needed_rows::random_functions_of_results` fails with most seeds because of it, such as `RANDOM_SEED=5000`. The condition stays after the window, where no text can be made anymore. To repeat it, run `subqueries::try_queries` with `SUBQUERY_SEED=11000 SUBQUERY_WAY=4`, and this in `SUBQUERY_SQL`:
 

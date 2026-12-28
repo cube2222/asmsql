@@ -145,7 +145,9 @@ We follow RE2, as DuckDB does, with two exceptions: letters are about Unicode, a
 | A calculation in `SELECT` fails in a row that `ORDER BY` with `LIMIT` removes | Error | Error | Sometimes an error | Works |
 | The same in a side of a `UNION ALL` | Error | Error | Error | Works |
 | The same in a row that `OFFSET` skips, without an order | Error | Works | Works | Works |
+| The same with an order | Error | Error | Error | Works, mostly |
 | A value from a subquery with several rows, which no row needs | Not tried | Error | Error | Error |
+| A group in a subquery fails, but no outer row asks for it | Works | Error | Error | Works |
 
 ## Joins and subqueries
 

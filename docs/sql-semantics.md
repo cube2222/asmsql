@@ -236,7 +236,9 @@ A `TIMESTAMPTZ` is a moment, and shown as the local time in the zone of the sess
 | `date_trunc('hour', ...)` of the first 02:30 | The first 02:00 | [The second one](other_engine_bugs.md#date_trunc-of-an-hour-thats-there-twice) | The first one | The first one |
 | From 12:00 on the day before to 12:00 on that day | `1 day 01:00:00` | **`1 day`** | 25 hours | `1 day 01:00:00` |
 | `date_diff('hour', ...)` of the same | - | 25 | - | 25 |
-| `time_bucket(INTERVAL '1 day', ...)`, `date_bin` | Any start | **Days in UTC** | Days in UTC | Local days |
+| `time_bucket(INTERVAL '1 day', ...)`, `date_bin` | 24 hours from any start | Days in UTC | Days in UTC | Days in UTC |
+| The same with a zone as the last argument | - | Local days | - | Local days |
+| `time_bucket(INTERVAL '6 hours', ..., 'Europe/Warsaw')` in summer | - | At 01:00, 07:00 and so on | - | At 00:00, 06:00 and so on |
 | `DATE '2024-07-01' AT TIME ZONE 'America/New_York'` | 18:00 on the day before, without a zone | Midnight there | Midnight there | Midnight there |
 | `'2024-07-01 12:00' AT TIME ZONE ...`, a string | A moment | Error | A local time | Error |
 | `AT TIME ZONE '+02:00'` | **West of UTC** | Error | East of UTC | East of UTC |
@@ -247,7 +249,7 @@ A `TIMESTAMPTZ` is a moment, and shown as the local time in the zone of the sess
 | Older ones that only have a converted type, or 96 bits | - | `TIMESTAMP` | Not tried | `TIMESTAMP` |
 
 - **Everything about days goes by local time:** casts to a date, `extract`, `date_trunc`, `strftime`, and adding days or months. Hours and everything shorter is time that really passes, so a day can have 23 or 25 of them.
-- **`time_bucket` and `date_bin` with days** agree with `date_trunc` for us. In DuckDB, a day starts at 02:00 in summer there. Parts of a day such as 6 hours start at local midnight as well, but never after the moment itself.
+- **`time_bucket` and `date_bin` are the exception,** as in all others: without a zone, everything is in UTC, and so is a start that's given. So a day starts at 02:00 in summer there, unlike in `date_trunc`. With a zone as the last argument, days and months are the local ones, and parts of a day such as 6 hours start at local midnight as well.
 - **A frame such as `RANGE INTERVAL '7 days' PRECEDING`** over moments is an error, unless the zone always has the same offset. Around a change, the start of the frame would have to move back. `INTERVAL '168 hours'` works.
 - **A zone can also be an offset,** such as `'+02:00'`, `'+02'`, `'UTC+2'` or `'GMT-05:30'`, and a plus is ahead of UTC. In PostgreSQL, it's the other way around, as in POSIX. That's also what the variable `TZ` means, and names such as `Etc/GMT-2` are 2 hours ahead for everybody.
 - **For years after the last entry in the files of the system,** the rule at their end counts, as for everybody else.
@@ -390,11 +392,12 @@ DataFusion has no JSON type.
 | A step of 0, or of `INTERVAL '0 days'` | Error | Error, but an empty list in `SELECT` | Error | Error |
 | `INTERVAL '1 month -31 days'` as the step | No rows from January to May | Error | Error | Error |
 | `INTERVAL '3 days -36 hours'` as the step | Works | Error | Error | Works |
-| Each day at 2:30 with a time zone, but one day doesn't have that time | 3:30 from that day on | 3:30 from that day on | Ends before that day | **3:30 only on that day** |
+| Each day at 2:30 with a time zone, but one day doesn't have that time | 3:30 from that day on | 3:30 from that day on | **Ends before that day** | 3:30 from that day on |
+| `INTERVAL '1 day 12 hours'` as the step with a time zone | Works | Works | **Only the first value** | Works |
 | All numbers with 64 bits, `LIMIT 3` | Writes all of them to the disk first, so it never ends | No rows | Works | Works |
 
 - With a time zone, all of them count hours in UTC, and days and months by the local time.
-- With months, each value is the one before plus the step, in all of them. So from 2024-01-31 on, it's 02-29, 03-29 and 04-29.
+- Each value is the one before plus the step, in all of them. So with months, from 2024-01-31 on, it's 02-29, 03-29 and 04-29. And once a time of day has moved because the clocks changed, it stays like that. In São Paulo, a series of days over 2017-10-15 is at 1:00 from that day on, so the last day can be missing.
 - There are no rows if a part is null, or if the end comes before the start.
 
 ## Windows and groups

@@ -102,7 +102,8 @@ On the remote machine with 8 cores, next to other jobs, on 2026-12-28. The first
 
 **What was decided on the way:**
 
-- **`time_bucket` and `date_bin` with days** go by local time, unlike in DuckDB. Its developers [say that UTC is on purpose](https://github.com/duckdb/duckdb/issues/17554), because TimescaleDB does the same. Both take a time zone as the last argument, and we do, too.
+- **`time_bucket` and `date_bin` count in UTC** if there's no time zone, as in all others. DuckDB's developers [say that it's on purpose](https://github.com/duckdb/duckdb/issues/17554), because TimescaleDB does the same. At first, ours went by local time. Both take a time zone as the last argument, which makes them local.
+- **`generate_series` with days or months in a time zone** adds each step to the value before, as in PostgreSQL and DuckDB. So once a time of day has moved because the clocks changed, it stays like that.
 - **Columns in CSV and JSON where any value has a `Z` or an offset are `TIMESTAMPTZ` now,** and the others in them are local time. Before, they were timestamps in UTC.
 - **Parquet columns are `TIMESTAMPTZ` only if the newer logical type says that they're in UTC.** The older converted types should mean that as well, but older programs also wrote local times like that. DuckDB does the same, and also leaves the old format with 96 bits without a zone.
 - **A `RANGE` frame of days or months over moments is an error,** unless the zone always has the same offset. Around a change, its start would have to move back, which our loops can't do. A number of hours works.

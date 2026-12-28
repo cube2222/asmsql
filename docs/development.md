@@ -19,6 +19,7 @@ scripts/add_workspace.sh <name>                                    # a copy of t
 - **Always test with `--workspace`.** With `-p`, cargo may choose other features, and compiles nearly everything again.
 - **`cargo bench -p cli -- all --others`** also measures DuckDB and DataFusion again, over an hour. That's only needed if their version, the data or the machine changes. `scripts/duckdb.sh` compiles DuckDB for the local CPU.
 - **DuckDB's answers for the end-to-end suite** are stored in `/tmp/sqlasm-duckdb-results`. If a query, a file or DuckDB's version changes, it runs again.
+- **If `heavy.sh` stops a group for lack of memory,** it prints no result, and a pipe such as `| tail` hides the exit code. So use `set -o pipefail`, or check that each group has its `test result`. `by_hand`, `joins::` and `recursion::` together are too much for one job, but fit as three at the same time.
 - **Random tests** take seeds, such as `SUBQUERY_SEED=7 SUBQUERY_SETS=100`. Each one prints how to repeat a failure.
 - **New instructions** take one entry in `crates/backend/src/inst.rs`. The tests cover them automatically.
 

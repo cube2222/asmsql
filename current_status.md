@@ -32,6 +32,7 @@ This is for whoever continues this session, also after a compaction. Kuba leaves
 11. **`LIKE` with a pattern that's calculated, and `~` and `!~`,** at the end. (Kuba, 2026-12-28)
     - An example is `path NOT LIKE '%,' || id || ',%'`, which recursions often use to avoid cycles. So far, the pattern has to be a constant.
     - Most matches should still run generated code, which is cached for each pattern, possibly only if the pattern repeats a few times. (Kuba, 2026-12-28) Generating a kernel takes about 50 µs on average. (Claude measured that on the remote machine while it was busy, with `sqlasm --timing`)
+    - If only a part of the pattern is calculated, as in the example, nearly every row has another pattern, but all of them have the same shape. So one kernel is generated for the shape while planning, and gets the text to look for as a value. If that text has a `%` or `_` in it, the row goes to a general matcher, and so do patterns that rarely repeat. (Claude's idea, which Kuba agreed to on 2026-12-28)
     - `~` and `!~` match regular expressions, as in PostgreSQL. `regexp_matches` already does the same for constant patterns.
 
 **SQLStorm** (`scripts/sqlstorm.py`) works as a test and benchmark by now. A run needs up to 10 GB of memory, so it needs a quiet machine.

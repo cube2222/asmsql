@@ -4,9 +4,9 @@
 //! months are close to evenly spaced, and a multiplication and a shift find the right one, without any branches or tables.
 //! That's from "Euclidean Affine Functions and Applications to Calendar Algorithms" by Neri and Schneider.
 
-use super::{division::by_constant_lanes, lanes::{Calculator, Lanes}};
+use super::{division::{by_constant_lanes, divide}, lanes::{Calculator, Lanes}};
 use crate::{Arithmetic, Bounds, calendar::{BLOCK, DateFunction, START}};
-use backend::{Builder, S4, Val};
+use backend::{BitRange, Builder, Cond, Mask, S4, Val, X};
 
 /// Dates that are certainly after the first one that we count from, if that's some blocks of 400 years earlier. That's
 /// about 370,000 years in both directions, and includes all timestamps.
@@ -95,12 +95,10 @@ pub fn of_dates(calculator: &mut Calculator, function: DateFunction, dates: Lane
 /// The first day of a month that is counted from January of year 0, if there's a date for it. In between, this is about days from so many years ago that they don't
 /// fit in 32 bits. But they are only added up, so the last 32 bits of the result are still right.
 fn start_of_any_month(f: &mut Builder, months: Val<S4>) -> Val<S4> {
-    /// More than there are before year 0.
-    const BLOCKS: i64 = (1 << 31) / BLOCK + 1;
-    let more = all(f, BLOCKS * MONTHS_PER_BLOCK - 2);
+    let more = all(f, BLOCKS_BEFORE * MONTHS_PER_BLOCK - 2);
     let later = f.add_4s(months, more);
     let start = start_of_month(f, later);
-    let less = all(f, BLOCKS * BLOCK + START);
+    let less = all(f, BLOCKS_BEFORE * BLOCK + START);
     f.sub_4s(start, less)
 }
 
@@ -213,6 +211,82 @@ fn civil(calculator: &mut Calculator, dates: Lanes, bounds: Bounds) -> Civil {
     civil
 }
 
+/// The parts of a single date in general purpose registers. That takes half as many instructions as one lane of a vector, and nothing else in a loop over single rows
+/// has to wait for the SIMD units.
+#[derive(Clone, Copy)]
+pub struct SingleDate {
+    /// Unlike the others, this one is counted from the start of 1970.
+    date: Val<X>,
+    /// Counted from the same March 1st for all dates, [`BLOCKS_BEFORE`] blocks before the one of year 0.
+    year: Val<X>,
+    /// From 3 for March to 14 for February.
+    month: Val<X>,
+    /// Of the month, from 0 on.
+    day: Val<X>,
+}
+
+/// There are fewer in all dates before year 0.
+const BLOCKS_BEFORE: i64 = (1 << 31) / BLOCK + 1;
+
+impl SingleDate {
+    pub fn new(f: &mut Builder, date: Val<X>) -> SingleDate {
+        let (first, three) = (f.constant::<X>((START + BLOCKS_BEFORE * BLOCK) as u64), f.constant::<X>(3));
+        let days = f.add_x(date, first);
+        // As for vectors, all of this is in quarters of a day.
+        let quarters = f.lsl_x(days, 2);
+        let quarters = f.orr_x(quarters, three);
+        let centuries = divide(f, quarters, BLOCK as u64);
+        let size = f.constant::<X>(BLOCK as u64);
+        let left = f.msub_x(centuries, size, quarters);
+        let left = f.orr_x(left, three);
+        // This is `left / 1461`, for up to 100 years.
+        let inverse = f.constant::<X>(2_939_745);
+        let years = f.mul_x(left, inverse);
+        let years = f.lsr_x(years, 32);
+        let size = f.constant::<X>(1461);
+        let before = f.mul_x(years, size);
+        let (before, left) = (f.lsr_x(before, 2), f.lsr_x(left, 2));
+        let day_of_year = f.sub_x(left, before);
+        let hundred = f.constant::<X>(100);
+        let year = f.madd_x(centuries, hundred, years);
+        let (slope, start) = (f.constant::<X>(2141), f.constant::<X>(197_913));
+        let line = f.madd_x(day_of_year, slope, start);
+        let month = f.lsr_x(line, 16);
+        let low = f.and_x_imm(line, Mask(BitRange { start: 0, len: 16 }));
+        let inverse = f.constant::<X>(62_690);
+        let day = f.mul_x(low, inverse);
+        let day = f.lsr_x(day, 27);
+        SingleDate { date, year, month, day }
+    }
+
+    /// `None` if there's only a version for vectors.
+    pub fn apply(self, f: &mut Builder, function: DateFunction) -> Option<Val<X>> {
+        let SingleDate { date, year, month, day } = self;
+        Some(match function {
+            DateFunction::Year => {
+                let is_next = f.compare_x_imm(month, Cond::Above, 12);
+                let year = f.add_x(year, is_next);
+                let before = f.constant::<X>(400 * BLOCKS_BEFORE as u64);
+                f.sub_x(year, before)
+            }
+            DateFunction::Month => {
+                let (twelve, zero) = (f.constant::<X>(12), f.constant::<X>(0));
+                let less = f.select_x(month, Cond::Above, twelve, twelve, zero);
+                f.sub_x(month, less)
+            }
+            DateFunction::Day => f.add_x_imm(day, 1),
+            DateFunction::StartOfMonth => f.sub_x(date, day),
+            DateFunction::Months => {
+                let twelve = f.constant::<X>(12);
+                let months = f.madd_x(year, twelve, month);
+                let before = f.constant::<X>((MONTHS_PER_BLOCK * BLOCKS_BEFORE + 1) as u64);
+                f.sub_x(months, before)
+            }
+            _ => return None,
+        })
+    }
+}
+
 /// The first day of a month. Both are counted from the same first of March.
 fn start_of_month(f: &mut Builder, months: Val<S4>) -> Val<S4> {
     let year = by_constant_lanes(f, months, 12);
@@ -283,6 +357,30 @@ mod tests {
                     assert!(results.into_iter().zip(expected).all(is_same), "{function:?} of {dates:?} is {results:?} instead of {expected:?}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn single_dates() {
+        use DateFunction::*;
+        let functions = [Year, Month, Day, StartOfMonth, Months];
+        let mut f = Builder::new();
+        let (date, results) = (f.parameter::<X>(), f.parameter::<P>());
+        let parts = SingleDate::new(&mut f, date.fixed());
+        for (i, function) in functions.into_iter().enumerate() {
+            let result = parts.apply(&mut f, function).unwrap();
+            f.str_x(result, results, i * 8);
+        }
+        let done = f.mov_x_imm(0);
+        f.ret(done);
+        let kernel = Kernel::new(&f.finish().allocate(Pool::ALL));
+        let run = unsafe { kernel.function::<unsafe extern "C" fn(i64, *mut i64) -> u64>() };
+        let limits = crate::Type::Date.limits();
+        let near = (-800_000..200_000).chain(limits.min..limits.min + 200_000).chain(limits.max - 200_000..=limits.max);
+        for date in near.chain((limits.min..limits.max).step_by(4099)) {
+            let mut results = [0; 5];
+            unsafe { run(date, results.as_mut_ptr()) };
+            assert_eq!(results, functions.map(|function| function.apply(date)), "{date}");
         }
     }
 

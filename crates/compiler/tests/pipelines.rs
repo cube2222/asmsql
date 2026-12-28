@@ -298,6 +298,9 @@ impl Expressions<'_> {
             return Expr { ty, ..Expr::case(condition, value(ty), value(ty)) };
         }
         if self.random.chance(8) {
+            return self.one_of_constants(ty, depth);
+        }
+        if self.random.chance(8) {
             let [left, right] = [self.number(depth - 1), self.number(depth - 1)];
             return Expr { ty, ..Expr::extreme(self.random.chance(50), left, right) };
         }
@@ -323,6 +326,23 @@ impl Expressions<'_> {
         let op = self.random.pick(&[Arithmetic::Add, Arithmetic::Subtract, Arithmetic::Multiply, Arithmetic::Multiply, Arithmetic::Divide, Arithmetic::Remainder]);
         let [left, right] = [self.number(depth - 1), self.number(depth - 1)];
         Expr::arithmetic(op, left, right, ty)
+    }
+
+    /// A `CASE` that only compares a number with constants, which can become a lookup. Some have a case for each number that's possible.
+    fn one_of_constants(&mut self, ty: Type, depth: usize) -> Expr {
+        let count = 1 + self.random.below(9) as i64;
+        let number = self.number(depth - 1);
+        let number = if self.random.chance(60) { Expr::arithmetic(Arithmetic::Modulo, number, Expr::constant(count, Type::Int64), Type::Int64) } else { number };
+        let first = self.random.pick(&[0, 0, 0, 1, -3]);
+        let mut result = || Expr::constant(if self.random.chance(50) { self.random.below(100) as i64 } else { self.random.next() as i32 as i64 }, ty);
+        let results: Vec<Expr> = (0..=count).map(|_| result()).collect();
+        let otherwise = if self.random.chance(50) { Expr::null(ty) } else { results[count as usize].clone() };
+        let step = self.random.pick(&[1, 1, 1, 3, 1000]);
+        let case = (0..count).rev().fold(otherwise, |rest, i| {
+            let is_this = Expr::compare(Comparison::Eq, number.clone(), Expr::constant(first + i * step, number.ty));
+            Expr::case(is_this, results[i as usize].clone(), rest)
+        });
+        Expr { ty, ..case }
     }
 
     fn of_date(&mut self, depth: usize) -> Expr {
@@ -866,6 +886,7 @@ fn run<I, S>(pipeline: &Pipeline, nulls: bool, input: &[I], rows: usize, state: 
                 Step::Text { text, .. } => memory.push(text.memory()),
                 Step::OfText { function, .. } => memory.extend(function.memory()),
                 Step::OneOf { of, .. } => memory.extend(of.memory()),
+                Step::Lookup { of, .. } => memory.push(of.memory()),
                 _ => {}
             }
         }

@@ -128,13 +128,48 @@ We follow RE2, as DuckDB does, with two exceptions: letters are about Unicode, a
 | `CAST(15901 AS DATE)`, a date plus a `BIGINT` | Error | Error | Works | Works |
 | `'2024-01-31 10:00:00+02:00'::TIMESTAMP` | **10:00** | 10:00 | 08:00, in UTC | 08:00, in UTC |
 | `'2024-01-31 24:00:00'` | Works | Works | Error | Error |
-| The difference of two timestamps | Interval | Interval | Interval | Not supported |
 | Nanoseconds in Parquet files | - | Kept | Kept | Kept, as `TIMESTAMP_NS` |
 | Nanoseconds cast to `DATE` or `TIMESTAMP` | - | Closest | Towards zero | Rounded down |
 
 - **A date plus months stays a date,** because nothing in the result needs a time of day.
 - **Nanoseconds are kept,** because cutting them changes groups and comparisons. DuckDB's date functions round to microseconds first, so `date_trunc` of the last nanosecond of 1969 returns 1970 there. The old Parquet format with 96 bits stays in microseconds, as in DuckDB.
 - **Casts round down,** because the last moment of a day still belongs to that day.
+
+**Functions of dates:**
+
+| | PostgreSQL | DuckDB | DataFusion | Ours |
+|---|---|---|---|---|
+| `date_diff('month', '2024-01-31', '2024-02-01')` | Error | 1 | Error | 1 |
+| `date_diff('week', ...)` from a Sunday to the next day | Error | 0 | Error | 1 |
+| `date_diff('century', ...)` from 1999 to 2000 | Error | 1 | Error | 0 |
+| `date_trunc('century', ...)` of 2024 | 2001 | 2000 | Error | 2001 |
+| `make_date(-43, 3, 15)`, `extract(year ...)` of the same | **43 BC, -43** | 44 BC, -43 | -43, -43 | 44 BC, -43 |
+| `extract(second FROM ...)` with half a second | **7.5** | 7 | 7 | 7 |
+| `epoch_ms` of 1.6 ms | Error | 2 | Error | 1 |
+| `time_bucket(INTERVAL '5 hours', DATE ...)` | Error | A date | Error | A timestamp |
+| `date_bin` without a start | Error | Error | Starts with 1970 | Starts with 1970 |
+| `strftime` with `%F`, `%R` or `%D` | Error | Error | Error | Works, as in C |
+| `date_part('year', '2024-01-05')`, a string | Error | Error | Works | Works |
+
+- **`date_diff` counts how often a new part starts,** as [DuckDB's documentation](https://duckdb.org/docs/2.0/sql/functions/date.html) says about it, too. But for weeks, DuckDB [counts how often seven days are over](other_engine_bugs.md#date_diff-doesnt-count-the-starts-of-weeks), which is what `date_sub` is for. We count Mondays, as `date_trunc('week', ...)` does, and as DuckDB's developers [said that it should](https://github.com/duckdb/duckdb/issues/4635).
+- **Centuries start with 1901 and 2001,** as in PostgreSQL. DuckDB agrees in `extract`, but not in `date_trunc` and `date_diff`.
+- **The year before 1 is 0,** so calculating with years works. PostgreSQL goes from -1 to 1.
+
+## Intervals
+
+| | PostgreSQL | DuckDB | DataFusion | Ours |
+|---|---|---|---|---|
+| The difference of two timestamps | `1 day 03:00:00` | The same | `PT97200S` | The same |
+| `INTERVAL '26 hours'` | `26:00:00` | `26:00:00` | `26 hours` | `1 day 02:00:00` |
+| `extract(hour FROM INTERVAL '26 hours')` | **26** | 26 | 26 | 2 |
+| `INTERVAL '1 day' - INTERVAL '2 hours'` | `1 day -02:00:00` | The same | `1 days -2 hours` | `22:00:00` |
+| `SELECT INTERVAL '14 months'`, `SELECT age(...)` | Works | Works | Only the first one | Error |
+| `INTERVAL '1' MONTH = INTERVAL '30' DAY` | True | True | False | True |
+| `sum` of intervals | Works | Error | Works | Works |
+| `INTERVAL '1 day' * 2.5` | Works | Works | Error | Works |
+
+- **An interval is a single number of microseconds,** so a day is always 24 hours. PostgreSQL and DuckDB store months, days and microseconds. That only makes a difference if there are more than 24 hours next to no days, or if one part is negative and another one isn't.
+- **Months have no fixed length,** so an interval with months can't be a value. But it can be added to dates, also `n * INTERVAL '1 month'`, compared, and taken apart: `extract(year FROM age(a, b))`.
 
 ## Errors
 

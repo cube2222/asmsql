@@ -124,7 +124,7 @@ impl NumberSet {
                 c.f.orr(found, other)
             });
         }
-        let distances = self.distances(c, value, bounds);
+        let distances = distances(c, self.first, value, bounds);
         match &self.form {
             Form::Bits(bits) => {
                 // Whether nothing can be further away than this, so that shifts and lookups that only use the last bits of a lane are right.
@@ -140,22 +140,6 @@ impl NumberSet {
             }
             Form::Wide(_) => unreachable!("handled above"),
         }
-    }
-
-    /// The distances of four numbers from the first one, without a sign. If one doesn't fit in 32 bits, it's the largest one that does.
-    fn distances(&self, c: &mut Calculator, value: Lanes, bounds: Bounds) -> Val<S4> {
-        if bounds.is_narrow() {
-            let numbers = c.narrow(value);
-            // Numbers below the first one wrap around, and are then further away than all others.
-            let first = c.f.constant::<S4>([self.first as u32; 4]);
-            return if self.first == 0 { numbers } else { c.f.sub_4s(numbers, first) };
-        }
-        let numbers = c.wide(value);
-        let first = c.f.constant::<D2>([self.first as u64; 2]);
-        let [a, b] = if self.first == 0 { numbers } else { numbers.map(|numbers| c.f.sub_2d(numbers, first)) };
-        let (low, high) = (c.f.uzp1_4s(a.cast(), b.cast()), c.f.uzp2_4s(a.cast(), b.cast()));
-        let too_far = c.f.cmtst_4s(high, high);
-        c.f.orr(low, too_far)
     }
 
     /// The same as [`Self::lanes`] for a single number. The result is 1 or 0.
@@ -219,6 +203,22 @@ impl NumberSet {
     }
 }
 
+/// The distances of four numbers from the first one, without a sign. If one doesn't fit in 32 bits, it's the largest one that does.
+pub(super) fn distances(c: &mut Calculator, start: i64, value: Lanes, bounds: Bounds) -> Val<S4> {
+    if bounds.is_narrow() {
+        let numbers = c.narrow(value);
+        // Numbers below the first one wrap around, and are then further away than all others.
+        let first = c.f.constant::<S4>([start as u32; 4]);
+        return if start == 0 { numbers } else { c.f.sub_4s(numbers, first) };
+    }
+    let numbers = c.wide(value);
+    let first = c.f.constant::<D2>([start as u64; 2]);
+    let [a, b] = if start == 0 { numbers } else { numbers.map(|numbers| c.f.sub_2d(numbers, first)) };
+    let (low, high) = (c.f.uzp1_4s(a.cast(), b.cast()), c.f.uzp2_4s(a.cast(), b.cast()));
+    let too_far = c.f.cmtst_4s(high, high);
+    c.f.orr(low, too_far)
+}
+
 const LOW_HALF: Mask = Mask(BitRange { start: 0, len: 32 });
 
 /// Whether these bits are set. `is_within` says whether none of the distances is larger than some number.
@@ -263,7 +263,7 @@ fn bits_of_lanes(f: &mut Builder, bits: &[u64], distances: Val<S4>, is_within: i
 }
 
 /// Each lane on its own, in a general purpose register.
-fn lanes(f: &mut Builder, vector: Val<S4>) -> [Val<X>; 4] {
+pub(super) fn lanes(f: &mut Builder, vector: Val<S4>) -> [Val<X>; 4] {
     let halves = [f.fmov_x_d(vector.cast()), f.umov_x_high(vector.cast())];
     let [low, high] = halves.map(|half| [f.and_x_imm(half, LOW_HALF), f.lsr_x(half, 32)]);
     [low[0], low[1], high[0], high[1]]

@@ -9,7 +9,17 @@ pub fn divided(f: &mut Builder, op: Arithmetic, number: Val<X>, divisor: Val<X>,
     if op == Arithmetic::Divide { quotient } else { f.msub_x(quotient, divisor, number) }
 }
 
-/// The same for [`Arithmetic::Floor`] and [`Arithmetic::Modulo`], whose divisor is a constant.
+/// Divides a number that is at most 2^63 by a constant that isn't a power of two.
+pub fn divide(f: &mut Builder, number: Val<X>, by: u64) -> Val<X> {
+    let shift = by.ilog2();
+    // Rounding it up makes the result too large by less than `1 / by`.
+    let factor = (1u128 << (64 + shift)).div_ceil(by as u128);
+    let factor = f.constant::<X>(factor as u64);
+    let high = f.umulh_x(number, factor);
+    f.lsr_x(high, shift as usize)
+}
+
+/// The same as [`divided`] for [`Arithmetic::Floor`] and [`Arithmetic::Modulo`], whose divisor is a constant.
 pub fn rounded_down(f: &mut Builder, op: Arithmetic, number: Val<X>, divisor: i64) -> Val<X> {
     // Shifting rounds down.
     let shift = divisor.trailing_zeros() as usize;

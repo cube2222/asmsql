@@ -35,3 +35,11 @@ SELECT o_orderpriority, (o_orderdate + INTERVAL '1 month' * extract(day FROM o_o
 SELECT count(*) FROM lineitem WHERE l_receiptdate::TIMESTAMP - l_shipdate::TIMESTAMP > INTERVAL '29 days' AND l_shipdate - INTERVAL '1 month' < l_commitdate
 ;
 SELECT c_mktsegment, count(*) FILTER (WHERE date_sub('month', o_orderdate, DATE '1998-08-02') < 6), max(date_sub('year', o_orderdate, DATE '1998-08-02')) FROM customer JOIN orders ON o_custkey = c_custkey GROUP BY c_mktsegment
+;
+SELECT DISTINCT dayname(o_orderdate) AS day, monthname(o_orderdate) AS month FROM orders WHERE o_orderdate < '1992-03-01' ORDER BY day, month
+;
+SELECT dayname(o_orderdate) AS day, monthname(o_orderdate) AS month, grouping(dayname(o_orderdate)), count(*), max(o_totalprice) FROM orders WHERE o_orderdate < '1992-06-01' GROUP BY ROLLUP (day, month) HAVING count(*) > 100 ORDER BY day, month
+;
+SELECT upper(dayname(l_shipdate)) || '!' AS day, count(*) FROM lineitem GROUP BY dayname(l_shipdate) HAVING dayname(l_shipdate) <> 'Sunday' ORDER BY dayname(l_shipdate) DESC
+;
+SELECT o_orderdate, dayname(o_orderdate), monthname(o_orderdate) FROM orders WHERE dayname(o_orderdate) = 'Friday' AND monthname(o_orderdate) LIKE 'J%' AND o_orderkey < 20000

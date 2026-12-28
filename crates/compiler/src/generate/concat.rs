@@ -7,7 +7,7 @@
 //! 1234.5 → digits of 1234 without zeros in front: "1234", 4 → "." with the digits of the rest: ".5", 2
 //! ```
 
-use super::{calendar::of_dates, division::rounded_down, lanes::{Calculator, Known, Lanes}};
+use super::{calendar::SingleDate, division::{divide, rounded_down}};
 use crate::{
     Arithmetic, Bounds, ConstantText, DateFunction, SHORT_TEXT, Type,
     calendar::DAY,
@@ -354,11 +354,8 @@ impl<'a> TextWriter<'a> {
 
     fn date(&mut self, days: Var<X>, bounds: Bounds) {
         let f = &mut *self.f;
-        let lanes = f.fmov_d_x(days);
-        let lanes = if bounds.is_narrow() { Lanes::Narrow(lanes.cast()) } else { Lanes::Wide([lanes.cast(); 2]) };
-        let mut calculator = Calculator { f: &mut *f, known: &mut Known::default(), zeros: None };
-        let parts = [DateFunction::Year, DateFunction::Month, DateFunction::Day].map(|function| of_dates(&mut calculator, function, lanes, bounds));
-        let [year, month, day] = parts.map(|part| f.smov_x_s(part));
+        let date = SingleDate::new(f, days.fixed());
+        let [year, month, day] = [DateFunction::Year, DateFunction::Month, DateFunction::Day].map(|function| date.apply(f, function).expect("there's one for these"));
         let hundred = f.constant::<X>(100);
         let day = f.madd_x(month, hundred, day);
         // Years before 1 or after 9999 are rare, and need more bytes.
@@ -758,16 +755,6 @@ fn in_places(f: &mut Builder, digits: Val<B16>, form: &[Option<u8>], left_out: u
     let (places, form) = (f.constant::<B16>(places), f.constant::<B16>(from_fn(|i| form.get(i).map_or(0, |byte| byte.unwrap_or(b'0')))));
     let digits = f.tbl_16b(digits, places);
     f.orr(digits, form)
-}
-
-/// Divides a number that is at most 2^63 by a constant that isn't a power of two.
-fn divide(f: &mut Builder, number: Val<X>, by: u64) -> Val<X> {
-    let shift = by.ilog2();
-    // Rounding it up makes the result too large by less than `1 / by`.
-    let factor = (1u128 << (64 + shift)).div_ceil(by as u128);
-    let factor = f.constant::<X>(factor as u64);
-    let high = f.umulh_x(number, factor);
-    f.lsr_x(high, shift as usize)
 }
 
 /// How many bits a float has for each of its parts.

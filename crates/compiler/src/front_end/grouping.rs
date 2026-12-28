@@ -18,10 +18,11 @@ use super::{
     types, unsupported,
 };
 use crate::{
-    Aggregate, Arithmetic, Error, Expr, Facts, JoinInput, JoinKind, JoinTree, KeySet, Origin, Plan, Query, Result, Schema, Side, Type,
+    Aggregate, Arithmetic, Bounds, Comparison, Error, Expr, ExprKind, Facts, JoinInput, JoinKind, JoinTree, KeySet, Origin, Plan, Query, Result, Schema, Side, Type,
     plan::{missing_keys, type_of_missing_keys},
 };
 use sqlparser::ast;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// How many sets a query can have. That's the limit in PostgreSQL as well.
 const MOST_SETS: usize = 4096;
@@ -129,12 +130,33 @@ fn nested(set: &[ast::Expr]) -> Result<Option<(&'static str, Vec<&[ast::Expr]>)>
     Ok(Some((name, arguments.map(|part| if let ast::Expr::Tuple(keys) = part { &keys[..] } else { std::slice::from_ref(part) }).collect())))
 }
 
+/// If a key is a `CASE` with a different constant for each number that's possible, such as the name of a month, the number. That's the same groups, and names are only needed
+/// for the results.
+pub fn number_of_name(key: &Expr) -> Option<Expr> {
+    let (mut number, mut cases, mut names, mut rest) = (None, BTreeSet::new(), HashSet::new(), key);
+    while let ExprKind::Case { condition, then, otherwise } = &rest.kind {
+        let ExprKind::Compare { op: Comparison::Eq, left, right } = &condition.kind else { return None };
+        let (ExprKind::Constant(case), ExprKind::Constant(_) | ExprKind::Text(_)) = (&right.kind, &then.kind) else { return None };
+        if left.ty.is_text() || number.is_some_and(|number| number != &**left) || !cases.insert(*case) || !names.insert(&**then) {
+            return None;
+        }
+        number = Some(&**left);
+        rest = otherwise;
+    }
+    let number = number.filter(|_| rest.kind == ExprKind::Null)?;
+    // Whatever is in the table.
+    let Bounds { min, max, .. } = number.bounds(&|_| Bounds::ANY);
+    (max as i128 - (min as i128) < cases.len() as i128 && (min..=max).all(|case| cases.contains(&case))).then(|| number.clone())
+}
+
 /// The keys of all sets together.
 pub struct Keys {
     /// They are the first columns of a group.
     pub exprs: Vec<Expr>,
     /// How each of them is written, see [`TableScope::with_places`].
     written: Vec<ast::Expr>,
+    /// Those that are names for the numbers that are grouped instead, see [`number_of_name`].
+    names_of_numbers: BTreeMap<usize, Expr>,
     /// The names after `GROUP BY`, and the keys that these are. They can be aliases of something in the result.
     names: Vec<(String, usize)>,
     /// Which keys each set has.
@@ -147,17 +169,21 @@ pub struct Keys {
 impl Keys {
     /// `resolve` says how a key is written, if that's an alias or a number, and what it stands for.
     pub fn new(group_by: &GroupBy, mut resolve: impl FnMut(&ast::Expr) -> Result<(ast::Expr, Expr)>) -> Result<Self> {
-        let mut keys = Keys { exprs: vec![], written: vec![], names: vec![], sets: vec![], carried: 0 };
+        let mut keys = Keys { exprs: vec![], written: vec![], names_of_numbers: BTreeMap::new(), names: vec![], sets: vec![], carried: 0 };
         let mut numbers = vec![];
         for key in &group_by.keys {
             let (written, expr) = resolve(key)?;
             // It can make a difference which one of two columns of a subquery is missing, although both are the same.
-            let is_same = |number: &usize| keys.exprs[*number] == expr && (group_by.sets.len() == 1 || keys.written[*number] == written);
+            let is_same = |number: &usize| *keys.value(*number) == expr && (group_by.sets.len() == 1 || keys.written[*number] == written);
             let known = (0..keys.exprs.len()).find(is_same);
             let number = known.unwrap_or_else(|| {
-                keys.exprs.push(expr);
+                let number = keys.exprs.len();
+                keys.exprs.push(number_of_name(&expr).unwrap_or(expr.clone()));
+                if keys.exprs[number] != expr {
+                    keys.names_of_numbers.insert(number, expr);
+                }
                 keys.written.push(written);
-                keys.exprs.len() - 1
+                number
             });
             numbers.push(number);
             if let ast::Expr::Identifier(name) = key {
@@ -169,6 +195,17 @@ impl Keys {
         }
         keys.sets = group_by.sets.iter().map(|set| set.iter().map(|key| numbers[*key]).collect()).collect();
         Ok(keys)
+    }
+
+    /// What it is for the query.
+    fn value(&self, key: usize) -> &Expr {
+        self.names_of_numbers.get(&key).unwrap_or(&self.exprs[key])
+    }
+
+    /// The same for a group.
+    fn of_group(&self, key: usize) -> Expr {
+        let of_group = |of: &Expr| (*of == self.exprs[key]).then(|| Expr::column(key, of.ty));
+        self.value(key).replaced(&of_group)
     }
 
     /// Adds a key that a subquery carries, and returns its column.
@@ -205,7 +242,7 @@ impl Keys {
 
     /// The column of the key that an expression is, given its value.
     pub fn find(&self, expr: &ast::Expr, value: &Expr, table: &TableScope) -> Option<Expr> {
-        let is_same = |number: &usize| self.exprs[*number] == *value;
+        let is_same = |number: &usize| self.value(*number) == value;
         let mut same = (0..self.exprs.len()).filter(is_same);
         let first = same.next()?;
         let number = if self.sets.len() == 1 || same.next().is_none() && !is_constant(value) {
@@ -216,7 +253,7 @@ impl Keys {
             // A constant has nothing to do with a key that happens to be the same number.
             found.or((!is_constant(value)).then_some(first))?
         };
-        Some(Expr::column(number, value.ty))
+        Some(self.of_group(number))
     }
 
     /// Whether a key can be missing in some of the groups, so that it's null there.
@@ -231,7 +268,7 @@ impl Keys {
             return unsupported(format!("`grouping` with {} arguments", arguments.len()));
         }
         let number = |argument: &ast::Expr| match (resolve(argument), argument) {
-            (Ok(Some(key)), _) => Ok(key.column_number()),
+            (Ok(Some(key)), _) => Ok(*key.column_numbers().first().expect("it's about a key")),
             (Ok(None), _) => Err(Error::NotGrouped(argument.to_string())),
             (Err(error @ Error::UnknownColumn(_)), ast::Expr::Identifier(name)) => {
                 let known = self.names.iter().find(|(other, _)| name.value.eq_ignore_ascii_case(other));
@@ -350,6 +387,7 @@ mod tests {
         let keys = |sets: &[&[usize]]| Keys {
             exprs: (0..3).map(|number| Expr::column(number, Type::Int64)).collect(),
             written: vec![],
+            names_of_numbers: BTreeMap::new(),
             names: vec![],
             sets: sets.iter().map(|set| set.iter().copied().collect()).collect(),
             carried: 0,

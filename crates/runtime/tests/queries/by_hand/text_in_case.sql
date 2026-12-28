@@ -22,3 +22,13 @@ FROM nation LEFT JOIN customer ON c_nationkey = n_nationkey AND c_custkey < 200 
 -- As a condition, and in a function.
 SELECT count(*), max(upper(CASE WHEN l_linenumber < 3 THEN 'a' || (l_linenumber + 1) WHEN l_linenumber < 5 THEN l_shipmode || (l_linenumber - 1) ELSE l_shipinstruct END)) FROM lineitem
 WHERE CASE WHEN l_linenumber < 3 THEN 'a' || (l_linenumber + 1) WHEN l_linenumber < 5 THEN l_shipmode || (l_linenumber - 1) ELSE l_shipinstruct END IN ('a2', 'RAIL3', 'NONE')
+;
+SELECT CASE l_linenumber WHEN 1 THEN 'first' WHEN 2 THEN 'second' WHEN 3 THEN 'third' WHEN 4 THEN 'fourth' WHEN 5 THEN 'fifth, which has a longer text' END AS place, count(*), sum(l_quantity) FROM lineitem GROUP BY place
+;
+SELECT sum(CASE l_linenumber WHEN 1 THEN 10 WHEN 2 THEN 25 WHEN 3 THEN 5 WHEN 4 THEN 0 ELSE 1 END * l_quantity), max(CASE l_linenumber WHEN 7 THEN 'x' WHEN 6 THEN 'y' WHEN 5 THEN 'z' WHEN 3 THEN 'w' ELSE l_shipmode END) FROM lineitem
+;
+SELECT CASE p_size WHEN 1 THEN 'one' WHEN 2 THEN 'two' WHEN 3 THEN 'three' WHEN 2 THEN 'never' WHEN 50 THEN 'fifty' ELSE 'many' END AS size, count(*), min(p_name) FROM part GROUP BY size
+;
+SELECT CASE nullif(p_size, 7) WHEN 1 THEN 'one' WHEN 2 THEN 'two' WHEN 3 THEN 'three' WHEN 4 THEN 'four' ELSE 'others and null' END || p_brand AS t, count(*) FROM part GROUP BY t
+;
+SELECT count(*) FROM orders WHERE CASE extract(month FROM o_orderdate) WHEN 1 THEN 31 WHEN 2 THEN 28 WHEN 3 THEN 31 WHEN 4 THEN 30 WHEN 5 THEN 31 WHEN 6 THEN 30 WHEN 7 THEN 31 WHEN 8 THEN 31 WHEN 9 THEN 30 WHEN 10 THEN 31 WHEN 11 THEN 30 WHEN 12 THEN 31 END = extract(day FROM o_orderdate)

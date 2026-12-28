@@ -30,7 +30,7 @@ use sqlparser::ast::{self, SelectItem, SetExpr, Visit, Visitor};
 pub use depth::{DEEPEST, with_levels};
 pub use statement::Statement;
 use std::ops::ControlFlow;
-use grouping::{GroupBy, Keys};
+use grouping::{GroupBy, Keys, number_of_name};
 use level::Level;
 use recursion::Named;
 use sets::Body;
@@ -486,8 +486,9 @@ fn has_subquery(part: &impl Visit) -> bool {
 fn distinct(input: Plan, outputs: Vec<Output>, sort: Vec<SortKey>) -> Result<(Plan, Vec<Output>, Vec<SortKey>)> {
     let mut keys: Vec<Expr> = vec![];
     for output in &outputs {
-        if !keys.contains(&output.expr) {
-            keys.push(output.expr.clone());
+        let key = number_of_name(&output.expr).unwrap_or(output.expr.clone());
+        if !keys.contains(&key) {
+            keys.push(key);
         }
     }
     // A list is sorted by something else than itself, which can be a part of each `CASE` in it.

@@ -9,12 +9,14 @@ pub mod division;
 mod floats;
 mod lanes;
 mod number_set;
+mod number_table;
 mod pack;
 mod rows;
 mod texts;
 
 pub use batch::active_lanes;
 pub use number_set::NumberSet;
+pub use number_table::NumberTable;
 pub use pack::float_order;
 pub use rows::Scalar;
 pub use concat::{CONCAT_SLACK, TextWriter};

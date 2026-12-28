@@ -3,13 +3,13 @@
 //! All numbers are extended to 64 bits, with their sign unless they don't have one.
 
 use super::{
-    Failures, GroupState, NewText, Parameters, address, advance, calendar, column_pointers, concat::{FormPart, TextWriter}, condition, division, floats,
+    Failures, GroupState, NewText, Parameters, address, advance, calendar::{self, SingleDate}, column_pointers, concat::{FormPart, TextWriter}, condition, division, floats,
     lanes::{Calculator, Known, Lanes},
     pack,
     texts::{self, NewTexts},
 };
 use crate::{
-    Arithmetic, BestText, Bounds, Check, ColumnType, ConstantText, Exact, Field, FieldType, Input, Layout, Loop, Pipeline, Step, Text, TextPart, TextVars, Type, Value, compare_texts,
+    Arithmetic, BestText, Bounds, Check, ColumnType, ConstantText, DateFunction, Exact, Field, FieldType, Input, Layout, Loop, Pipeline, Step, Text, TextPart, TextVars, Type, Value, compare_texts,
     WindowState, compare_with, conversion_can_fail, has_only_digits, hash, pieces::{Content, Pieces},
 };
 use backend::{BitRange, Builder, Cond, D, D2, Label, Mask, P, S4, Val, Var, X};
@@ -193,6 +193,8 @@ struct Generator<'a> {
     values: HashMap<Value, Scalar>,
     /// Floats that are also in the first lane of a vector, in the current block.
     vectors: HashMap<Value, Val<D2>>,
+    /// The parts of dates, also only within a block.
+    dates: HashMap<Value, SingleDate>,
     /// Continues with the next row.
     next: Label,
     /// Continues after [`Step::EndIf`], and what's known there: the values from before that.
@@ -349,7 +351,7 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
     }
     let mut g = Generator {
         f, steps, bounds, layout, made, state, columns, position, numbered, table, search, partitions, partition, new_texts, better_texts, output, buffer, place, left: rows_left, pieces, strings, valid, bound, cells, values,
-        vectors: HashMap::new(), next, after_if: None, failures,
+        vectors: HashMap::new(), dates: HashMap::new(), next, after_if: None, failures,
     };
     let last_filter = steps.iter().rposition(|s| matches!(s, Step::Keep(_) | Step::KeepBest { .. } | Step::KeepPartition { .. }));
     for (i, step) in steps.iter().enumerate() {
@@ -535,6 +537,13 @@ impl Generator<'_> {
             }
             Step::OfDate { out, function, value } => {
                 let (Scalar { number, present }, bounds) = (get(value), self.bounds[value.0]);
+                if *function != DateFunction::FromMonths {
+                    let date = *self.dates.entry(*value).or_insert_with(|| SingleDate::new(f, number));
+                    if let Some(number) = date.apply(f, *function) {
+                        self.values.insert(*out, Scalar { number, present });
+                        return;
+                    }
+                }
                 let number = f.fmov_d_x(number);
                 let dates = if bounds.is_narrow() { Lanes::Narrow(number.cast()) } else { Lanes::Wide([number.cast(); 2]) };
                 let result = calendar::of_dates(&mut Calculator { f: &mut *f, known: &mut Known::default(), zeros: None }, *function, dates, bounds);
@@ -553,6 +562,7 @@ impl Generator<'_> {
                 (out, Scalar { number, present: both(f, left.present, right.present) })
             }
             Step::OneOf { out, value, of } => (out, of.scalar(f, get(value), self.bounds[value.0])),
+            Step::Lookup { out, value, of } => (out, of.scalar(f, get(value))),
             Step::And { out, left, right } => (out, self.and_or(get(left), get(right), false)),
             Step::Or { out, left, right } => (out, self.and_or(get(left), get(right), true)),
             Step::Not { out, value } => {
@@ -819,6 +829,7 @@ impl Generator<'_> {
                 // New blocks have moved them to other variables, but only for rows that didn't skip that.
                 self.values = values;
                 self.vectors.clear();
+                self.dates.clear();
                 return self.f.place(after);
             }
             Step::AppendText { field, text, separator, is_item } => return self.append_text(*field, *text, separator, *is_item, &self.steps[number + 1..]),
@@ -1299,6 +1310,7 @@ impl Generator<'_> {
     /// Makes sure that the values that later steps need are still there after new blocks have started. Only variables are.
     fn keep_values(&mut self, later: &[Step]) {
         self.vectors.clear();
+        self.dates.clear();
         self.values.retain(|value, _| later.iter().any(|step| step.uses().contains(value)));
         for scalar in self.values.values_mut() {
             scalar.number = self.f.variable(scalar.number).fixed();

@@ -1,6 +1,6 @@
 //! Makes the steps of a loop.
 
-use crate::{Arithmetic, Bounds, Check, Comparison, ConstantText, DateFunction, Exact, Expr, ExprKind, Input, Loop, NumberSet, Step, TextFunction, Type, Value, calendar::FAR, conversion_can_fail, from_float_order, plan::{either_bounds, extreme_bounds}};
+use crate::{Arithmetic, Bounds, Check, Comparison, ConstantText, DateFunction, Exact, Expr, ExprKind, Input, Loop, NumberSet, NumberTable, Step, Text, TextFunction, Type, Value, calendar::FAR, conversion_can_fail, from_float_order, plan::{either_bounds, extreme_bounds}};
 use std::{collections::HashMap, hash::{DefaultHasher, Hash, Hasher}, sync::Arc};
 
 #[derive(Default)]
@@ -14,6 +14,8 @@ pub struct Steps {
     guards: Guards,
     /// How many of the calculations so far could fail.
     checks: usize,
+    /// Set for the rest of a `CASE` that can't become a [table](Step::Lookup), so that nobody tries that again for each of its parts.
+    has_no_table: bool,
 }
 
 #[derive(Clone)]
@@ -206,6 +208,7 @@ impl Steps {
     }
 
     fn calculate(&mut self, expr: &Expr, column: &mut ColumnStep) -> Value {
+        let has_no_table = std::mem::take(&mut self.has_no_table);
         match &expr.kind {
             ExprKind::Rest(text) if let ExprKind::Text(text) = &text.kind => self.text(text, true),
             ExprKind::Column(_) | ExprKind::Rest(_) | ExprKind::OfText { .. } | ExprKind::Concat(_) | ExprKind::OfRow { .. } | ExprKind::EachValue { .. } | ExprKind::Place => column(self, expr),
@@ -216,11 +219,20 @@ impl Steps {
             ExprKind::Unknown => unreachable!("it would have to run first"),
             ExprKind::Padded { .. } => unreachable!("it's a part of a text"),
             ExprKind::Case { condition, then, otherwise } => {
+                if !has_no_table && let Some((number, cases)) = Cases::of(expr) {
+                    let number = self.expression(number, column);
+                    if let Some(table) = cases.table(self.bounds(number)) {
+                        let bounds = Bounds { nullable: self.bounds(number).nullable && !table.has_others(), ..table.bounds() };
+                        return self.add_bounded(bounds, |out| Step::Lookup { out, value: number, of: Arc::new(table) });
+                    }
+                }
                 let condition = self.condition(condition, column);
                 let exprs = [&**then, otherwise];
                 let [then, otherwise] = [(then, false), (otherwise, true)].map(|(value, negated)| {
                     self.guards.enter(condition, negated);
+                    self.has_no_table = negated;
                     let value = self.expression(value, column);
+                    self.has_no_table = false;
                     self.guards.leave();
                     value
                 });
@@ -494,6 +506,68 @@ impl Steps {
 
     pub fn build(self, input: Input) -> Loop {
         Loop { input, steps: self.steps, bounds: self.bounds }
+    }
+}
+
+/// A `CASE` that compares a number with constants, and whose results are constants as well.
+#[derive(Default)]
+struct Cases {
+    /// The numbers, each with its result.
+    known: Vec<(i64, i64)>,
+    /// The result for all others, or `None` for null.
+    others: Option<i64>,
+    texts: Vec<ConstantText>,
+}
+
+/// With fewer cases than this, comparing the number with each of them takes about as long as a lookup. For texts, that would happen for both halves. Measured on Graviton5,
+/// with 6 million rows.
+const FEWEST_CASES: usize = 4;
+const FEWEST_TEXTS: usize = 3;
+
+impl Cases {
+    /// Also returns the number.
+    fn of(expr: &Expr) -> Option<(&Expr, Cases)> {
+        let (mut cases, mut number, mut rest) = (Cases::default(), None, expr);
+        while let ExprKind::Case { condition, then, otherwise } = &rest.kind {
+            let ExprKind::Compare { op: Comparison::Eq, left, right } = &condition.kind else { return None };
+            let ExprKind::Constant(constant) = right.kind else { return None };
+            if left.ty.is_text() || number.is_some_and(|number| number != &**left) {
+                return None;
+            }
+            number = Some(&**left);
+            let result = cases.constant(then)?;
+            cases.known.push((constant, result));
+            rest = otherwise;
+        }
+        if rest.kind != ExprKind::Null {
+            cases.others = Some(cases.constant(rest)?);
+        }
+        (cases.known.len() >= if cases.texts.is_empty() { FEWEST_CASES } else { FEWEST_TEXTS }).then_some((number?, cases))
+    }
+
+    /// The number that stands for a constant, or one of the two numbers of a text.
+    fn constant(&mut self, value: &Expr) -> Option<i64> {
+        let (text, is_rest) = match &value.kind {
+            ExprKind::Constant(number) => return Some(*number),
+            ExprKind::Text(text) => (text, false),
+            ExprKind::Rest(text) if let ExprKind::Text(text) = &text.kind => (text, true),
+            _ => return None,
+        };
+        self.texts.push(text.clone());
+        let Text { first, rest } = text.text();
+        Some(if is_rest { rest } else { first } as i64)
+    }
+
+    /// `None` if they are too far apart, or if one of the numbers has null as its result.
+    fn table(self, bounds: Bounds) -> Option<NumberTable> {
+        let has_all = || {
+            let count = bounds.max as i128 - bounds.min as i128 + 1;
+            count <= self.known.len() as i128 && (bounds.min..=bounds.max).all(|number| self.known.iter().any(|(known, _)| *known == number))
+        };
+        if self.others.is_none() && !has_all() {
+            return None;
+        }
+        NumberTable::new(&self.known, self.others, self.texts)
     }
 }
 

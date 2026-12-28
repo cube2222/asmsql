@@ -107,6 +107,7 @@ fn run(expr: &str, data: &[Data], pool: Pool, interprets: bool) -> Option<Vec<Op
         memory.extend([range(&batches), range(&strings), range(&output), range(&valid), range(std::slice::from_ref(&state))]);
         memory.extend(constants());
         memory.extend(constants_of(&made.expr));
+        memory.extend(made.pipeline.loops.iter().flat_map(|l| &l.steps).filter_map(|step| if let Step::Lookup { of, .. } = step { Some(of.memory()) } else { None }));
         unsafe { function.interpret(&arguments, &memory) }
     } else {
         unsafe { Kernel::new(&function).function::<PipelineFn>()(batches.as_ptr().cast(), rows, (&raw mut state).cast()) }

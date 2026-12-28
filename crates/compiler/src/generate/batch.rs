@@ -488,6 +488,14 @@ impl Generator<'_> {
                     let groups = values[value].map(|group| Group { lanes: Lanes::Mask(of.lanes(&mut self.calculator(), group.lanes, bounds)), ..group });
                     (out, groups)
                 }
+                Step::Lookup { out, value, of } => {
+                    let bounds = self.bounds(*value);
+                    let groups = values[value].map(|group| {
+                        let lanes = of.lanes(&mut self.calculator(), group.lanes, group.valid, bounds);
+                        Group { lanes: Lanes::Wide(lanes), valid: group.valid.filter(|_| !of.has_others()) }
+                    });
+                    (out, groups)
+                }
                 Step::And { out, left, right } => (out, from_fn(|g| self.and_or(values[left][g], values[right][g], false))),
                 Step::Or { out, left, right } => (out, from_fn(|g| self.and_or(values[left][g], values[right][g], true))),
                 Step::Not { out, value } => (out, values[value].map(|group| Group { lanes: self.not(group.lanes), ..group })),

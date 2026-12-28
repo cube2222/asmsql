@@ -11,6 +11,7 @@ Papers, articles and documentation that we read and that influenced our thinking
 - [Procedure call standard for ARM64](https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst) (parts). Which registers generated code has to restore, and that only the low halves of `v8`-`v15` survive a call.
 - [Writing ARM64 code for Apple platforms](https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms) (parts). `x18` is reserved.
 - [Porting just-in-time compilers to Apple silicon](https://developer.apple.com/documentation/apple-silicon/porting-just-in-time-compilers-to-apple-silicon) (parts). How to get executable memory, and that making it writable only affects the current thread.
+- [Euclidean Affine Functions and Applications to Calendar Algorithms](https://arxiv.org/abs/2102.06959) (Neri and Schneider, 2021, only the abstract). How to split a date into year, month and day with a few multiplications and shifts. We use it for [four dates at once, and for single ones](research/20261228-generating-code.md#other-functions).
 
 ## Executing queries
 
@@ -82,6 +83,10 @@ Papers, articles and documentation that we read and that influenced our thinking
 - [zstd's specification](https://datatracker.ietf.org/doc/html/rfc8878) (RFC 8878, sections 3 and 4). What our [decompressor](research/20261228-reading-files.md#zstd) implements. It was written from this, and not from the C source.
 - [Arrow's columnar format](https://arrow.apache.org/docs/format/Columnar.html#variable-size-binary-view-layout) and DuckDB's [`string_t`](https://github.com/duckdb/duckdb/blob/main/src/include/duckdb/common/types/string_type.hpp) (the parts on strings). Both store short strings in place, and the first 4 bytes of longer ones. We'll do the same.
 - How others store lists: ClickHouse's [`ColumnArray`](https://github.com/ClickHouse/ClickHouse/blob/master/src/Columns/ColumnArray.cpp), DuckDB's [types](https://github.com/duckdb/duckdb/blob/v2.0.1/src/include/duckdb/common/types.hpp) and its [code for stored rows](https://github.com/duckdb/duckdb/blob/v2.0.1/src/common/types/row/tuple_data_scatter_gather.cpp), and Arrow's [format for rows](https://docs.rs/arrow-row) (parts). They use long columns, but need gapless blocks for keys and stored rows as well. [We only have the blocks](research/20261228-grouping-and-sorting.md#how-a-list-is-stored).
+
+## Dates and times
+
+- [DuckDB's functions of dates](https://duckdb.org/docs/2.0/sql/functions/date.html) (version 2.0, only `date_diff` and `date_sub`). The first one counts boundaries, and the second one whole parts. That's what ours do, also for weeks, where [DuckDB doesn't](other_engine_bugs.md#date_diff-doesnt-count-the-starts-of-weeks).
 
 ## Text, JSON and regular expressions
 

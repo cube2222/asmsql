@@ -54,4 +54,20 @@ A number of microseconds since midnight, with 64 bits. Adding an interval goes a
 
 **Tests:** each function against DuckDB for random dates from the year 1 to 9999, with the last and first day of months, leap years, and moments before 1970. Time zones for every hour of several years, in zones with odd offsets such as `Asia/Kathmandu`, and with rules that changed.
 
-**State:** designed, not started. (2026-12-28)
+**State:** steps 1 and 2 are built. (2026-12-28) Next is step 3.
+
+## What was changed on the way
+
+- **`date_diff` of weeks counts Mondays,** and DuckDB counts how often seven days are over. That's an exception there, as all other parts count when a new one starts, and `date_sub('week', ...)` has the same result already.
+- **Intervals as values print their days and hours again,** so `INTERVAL '26 hours'` is `1 day 02:00:00`, and has 2 hours for `extract`. All three others keep the 26. That follows from storing a single number. Keeping the parts of constants would be possible, but then the same interval would be different after a subquery.
+- **Everything about months goes through two functions:** from a date to the number of its month, and back to the first day. With these, `date_diff`, `date_sub`, `age`, `make_date`, `last_day` and `date + n * INTERVAL '1 month'` are plain arithmetic, with the usual bounds and checks.
+- **Constants move to the other side of a comparison for dates and intervals, too,** as they did for numbers. So `t - INTERVAL '1 day' > now()` skips row groups, and it can't fail anymore if `t` is far away.
+- **A `CASE` that picks constants by a number is a lookup now.** Names of days and months are such ones. And groups by such a name are groups by its number.
+
+## Step 3, in more detail
+
+- **A zone is a list of moments where its offset changes,** from the file, and for later years from the rule at its end. That repeats every 400 years, because these are exactly 20,871 weeks.
+- **From UTC to local time** adds the offset after the last change before a moment. **The other way around** is the same with other moments: a change at `T` to the offset `o` counts from the local time `T + o` on. That's the first of two times if one is skipped, and the second one if there are two, as in PostgreSQL.
+- **With few changes within the bounds of a value,** the offset is a constant or a `CASE`, which SIMD loops can calculate. **Otherwise, it's a lookup:** the bounds are split into parts that are so short that each has at most one change.
+- **For filters,** each stretch with the same offset has its own condition. Usually they are the same as a single one about the column. If not, which is only possible within hours of a change, both the closest single one and the exact condition stay.
+

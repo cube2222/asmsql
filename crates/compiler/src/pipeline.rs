@@ -44,7 +44,7 @@
 //! With joins, each table has a [`Scan`] of its own, whose lookups are filters as well. See [`Joins`](crate::Joins).
 
 use crate::{
-    AddedUp, Arithmetic, BestOfGroups, Bounds, ColumnType, Comparison, Condition, ConstantText, DateFunction, Expr, FloatFunction, KeyCondition, KeyEnd, NumberSet, RowFunction, TextCondition, TextFunction,
+    AddedUp, Arithmetic, BestOfGroups, Bounds, ColumnType, Comparison, Condition, ConstantText, DateFunction, Expr, FloatFunction, KeyCondition, KeyEnd, NumberSet, NumberTable, RowFunction, TextCondition, TextFunction,
     Type,
     conversion_can_fail,
 };
@@ -999,6 +999,8 @@ pub enum Step {
     Compare { out: Value, op: Comparison, left: Value, right: Value },
     /// Whether the value is one of these. Null if it's null.
     OneOf { out: Value, value: Value, of: Arc<NumberSet> },
+    /// One of several constants, which the number picks. Null if that is, unless there's one for all other numbers.
+    Lookup { out: Value, value: Value, of: Arc<NumberTable> },
     /// The same as comparing the [order](Step::FloatOrder) of two floats that are stored like this. If the right one is
     /// certainly not NaN, that's faster.
     CompareFloats { out: Value, op: Comparison, left: Value, right: Value, ty: ColumnType, right_can_be_nan: bool },
@@ -1234,7 +1236,7 @@ impl Step {
             Step::Abs { .. } | Step::OfFloat { .. } | Step::Slot { .. } | Step::Spread { .. } | Step::MergeSpread { .. } => false,
             Step::Column { .. } | Step::Constant { .. } | Step::BufferedHash(_) | Step::Place { .. } | Step::Field { .. } | Step::Unpack { .. } => false,
             Step::Text { .. } | Step::Null { .. } | Step::Select { .. } => false,
-            Step::Assume { .. } | Step::OfDate { .. } | Step::Compare { .. } | Step::OneOf { .. } | Step::And { .. } | Step::Or { .. } | Step::Not { .. } => false,
+            Step::Assume { .. } | Step::OfDate { .. } | Step::Compare { .. } | Step::OneOf { .. } | Step::Lookup { .. } | Step::And { .. } | Step::Or { .. } | Step::Not { .. } => false,
             Step::Hash { .. } | Step::FloatOrder { .. } | Step::FromFloatOrder { .. } | Step::Pack { .. } | Step::Average { .. } => false,
             Step::Present { .. } | Step::OrZero { .. } | Step::Low { .. } | Step::High { .. } => false,
             Step::Tag { .. } | Step::Untag { .. } | Step::NullIfNone { .. } => false,
@@ -1274,6 +1276,7 @@ impl Step {
             | Step::CompareFloats { out, .. }
             | Step::Compare { out, .. }
             | Step::OneOf { out, .. }
+            | Step::Lookup { out, .. }
             | Step::And { out, .. }
             | Step::Or { out, .. }
             | Step::Not { out, .. }
@@ -1333,7 +1336,7 @@ impl Step {
             Step::Keep(value) | Step::Valid(value) | Step::Sum { value, .. } | Step::SumLow { value, .. } | Step::SumHigh { value, .. } => vec![*value],
             Step::CountValues { values, .. } => values.clone(),
             Step::Extreme { value, .. } | Step::Abs { value, .. } | Step::OfFloat { value, .. } => vec![*value],
-            Step::Assume { value, .. } | Step::OneOf { value, .. } | Step::OfDate { value, .. } | Step::Not { value, .. } | Step::Raise { value, .. } => vec![*value],
+            Step::Assume { value, .. } | Step::OneOf { value, .. } | Step::Lookup { value, .. } | Step::OfDate { value, .. } | Step::Not { value, .. } | Step::Raise { value, .. } => vec![*value],
             Step::FloatOrder { value, .. } | Step::FromFloatOrder { value, .. } => vec![*value],
             Step::Present { value, .. } | Step::OrZero { value, .. } => vec![*value],
             Step::Low { value, .. } | Step::High { value, .. } | Step::Add { value, .. } | Step::Item { value, .. } => vec![*value],
@@ -1373,7 +1376,12 @@ impl Pipelines {
     /// keep them.
     pub fn constant_texts(&self) -> Vec<ConstantText> {
         let steps = self.all().into_iter().flat_map(|pipeline| &pipeline.loops).flat_map(|l| &l.steps);
-        steps.filter_map(|step| if let Step::Text { text, .. } = step { Some(text.clone()) } else { None }).collect()
+        let texts = |step: &'_ Step| match step {
+            Step::Text { text, .. } => vec![text.clone()],
+            Step::Lookup { of, .. } => of.texts().to_vec(),
+            _ => vec![],
+        };
+        steps.flat_map(texts).collect()
     }
 
     /// All that can make a value.
@@ -1546,6 +1554,7 @@ impl fmt::Display for Step {
             Step::CompareFloats { out, op, left, right, ty, .. } => write!(f, "{out} = {left} {op:?} {right} as floats in {ty:?}"),
             Step::Compare { out, op, left, right } => write!(f, "{out} = {left} {op:?} {right}"),
             Step::OneOf { out, value, of } => write!(f, "{out} = {value} is one of {of:?}"),
+            Step::Lookup { out, value, of } => write!(f, "{out} = {value} in {of:?}"),
             Step::And { out, left, right } => write!(f, "{out} = {left} and {right}"),
             Step::Or { out, left, right } => write!(f, "{out} = {left} or {right}"),
             Step::Not { out, value } => write!(f, "{out} = not {value}"),

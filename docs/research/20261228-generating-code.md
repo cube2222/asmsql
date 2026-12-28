@@ -113,6 +113,17 @@ Kuba's `go-performance-experiment` is a hash function for Go, built by agents. F
 - **`x = 1 OR x = 2 OR ...`** becomes the same list.
 - **With 100,000 numbers, nearly all of the time is for reading the statement.** That could still be faster.
 
+**A `CASE` that only picks constants by a number is a lookup,** too, such as `CASE x WHEN 1 THEN 'one' WHEN 2 THEN 'two' ... END`. (`generate/number_table.rs`) Before, the number was compared with each of them, and that happened for both halves of a text. With 6M rows of `lineitem`, in ms of CPU time on a Graviton5:
+
+| Cases | Numbers, compared | Numbers, lookup | Texts, compared | Texts, lookup |
+|---|---|---|---|---|
+| 3 | 11.1 | - | 39.3 | About 34 |
+| 4 | 11.9 | 11.9 | 43.6 | 34.1 |
+| 7 | 13.2 | 12.1 | 52.7 | 34.9 |
+
+- **Names of days and months** are such ones, with 7 and 12 cases. Groups by `dayname(l_shipdate)` took 17.7 ms before, and 7 in DuckDB.
+- **Groups by such a name are groups by its number,** if there's a different name for each number that's possible. The names are only needed for the result. With both, it takes 3.7 ms, and 5 in DuckDB.
+
 ## Regular expressions
 
 **What others use:**
@@ -175,6 +186,8 @@ As written, each result is a text of its own that's made for all rows. We only c
 | 100 results with a text | 226 | 62 |
 
 The queries with 25 and 100 results read `orders`, and all others `lineitem`. (Graviton5 with 8 cores, 2026-12-28)
+
+**The parts of a single date are faster in general purpose registers.** SIMD loops split four dates at once into year, month and day, with an [algorithm by Neri and Schneider](https://doi.org/10.1002/spe.3172) in 45 instructions. Loops over single rows did the same with one lane that counts. With 64 bits, the same algorithm takes 25 instructions, because a product fits without splitting it, and the SIMD units are free for everything else, such as digits. `strftime(time, '%Y-%m-%d')` for 5M timestamps took 117 ms of CPU time before, 59 now, and 207 in DuckDB. A part of that comes from splitting each date only once, and not again for each of its parts. (Graviton5, 2026-12-28)
 
 **Searching a whole page at once** for `LIKE '%google%'` was only about 8% faster than text by text. (M4, 2026-12-23)
 

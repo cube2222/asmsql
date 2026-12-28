@@ -31,7 +31,7 @@ Agents only edit this section. A new rule replaces an old one where possible.
 - `docs/current_status.md`: the action plan and the layout of the code. The main agent keeps it current, so that a new session can continue from there. It should take two minutes to read.
 - `docs/clarifications.md`: all of Kuba's explicit decisions, and nothing else. Approving a design means its direction and what was discussed, not each line of it.
 - `docs/workdocs/`: one document for each piece of work, from its design until it's merged.
-- `docs/architecture/`: how the most important parts work, up to date and concise. New pages are rare.
+- `docs/architecture/`: how the most important parts work, up to date and concise. Each page has a section on what's compiled at runtime. New pages are rare.
 - `docs/research/`: what we found out, as facts with their sources.
 - `docs/old/`: notes and plans from before 2026-12-28. Much in there is outdated, so check it against the code. What's still useful moves to `research` or `architecture`, and the rest gets deleted.
 - Kept up to date: `docs/sql-semantics.md` (where SQL engines disagree, and what we do), `docs/benchmarks.md` (only the newest results), `docs/other_engine_bugs.md`, `docs/references.md` and `docs/rearchitectures.md`.

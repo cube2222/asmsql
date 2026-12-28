@@ -111,7 +111,8 @@ pub fn build(queries: Vec<Query>, ending: &Ending, table: &mut Table, hash_mask:
         passes_on: !ends.contains(&number)
             && levels[number].next.iter().all(|edge| edge.parts.as_ref().is_some_and(|parts| parts.values.is_empty()))
             && through_sorting.iter().all(|(from, _)| *from != number),
-        ..levels[number].grouping(&levels, &place, hash_mask, running)
+        // Groups of these groups are like any others.
+        ..levels[number].grouping(&levels, &place, hash_mask, running.filter(|_| from_table.contains(&number)))
     });
     let groupings = groupings.collect();
     let sorted = sorted.into_iter().map(|(to, sorted)| {

@@ -1608,6 +1608,9 @@ fn tables_from_subqueries() {
         "SELECT id FROM a WHERE (SELECT count(*) FROM b WHERE b.k = a.k) IN (SELECT m FROM c)",
         "SELECT id FROM a WHERE coalesce((SELECT max(m) FROM b WHERE b.k < a.k), 0) IN (SELECT m FROM c)",
         "SELECT a.id FROM a LEFT JOIN (SELECT k, count(*) AS n FROM b GROUP BY k) AS t ON t.k = a.k WHERE EXISTS (SELECT * FROM c WHERE c.m = coalesce(t.n, 0))",
+        // Groups over ranges, and then groups of these.
+        "SELECT DISTINCT m FROM (SELECT a.x, max(d.x) AS m FROM a JOIN d ON d.x < a.x GROUP BY a.x) AS t",
+        "SELECT m % 3, count(*), sum(x) FROM (SELECT a.x, max(d.x) AS m FROM a JOIN d ON d.x < a.x GROUP BY a.x) AS t GROUP BY 1",
         // Once the subquery has run, it's known that the list is the same for all rows, so none of its columns is needed for that.
         "SELECT [q.k % 3][q.m:] FROM (SELECT DISTINCT c.s, c.x, a.k, a.m FROM c JOIN a ON c.k = a.k WHERE a.id = 0) AS q LEFT JOIN b ON b.id = q.x",
         "SELECT n, count(*), sum(k) FROM (SELECT k, count(*) AS n, sum(x) FROM a GROUP BY k) GROUP BY n",

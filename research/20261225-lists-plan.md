@@ -138,6 +138,7 @@ Best runs in ms, on a Graviton5 with 4 cores, measured by the agent that built i
 - **What can be read:** lists of everything that can be read as a column, also in other lists, and in the older ways to declare them. Structs and maps can't, also not within lists. A batch of 2,048 rows can have at most 4 GB of lists.
 - **Several files:** a list that's missing in one of them, or has another type there, can't be used, as for other columns.
 - **Tested with** about 4,800 random tables, 6,300 random broken files, 4 files from DuckDB and 7 from PyArrow. There's no file from Java's library, only our own ones in its older formats.
+- **Not measured again:** the numbers for lists in Parquet files are from before the last improvements.
 
 **Speed:** 1.3 to 5.6 times as fast as the better one of DuckDB and DataFusion on all 27 queries of its benchmark, over a million rows. The smallest lead is `= ANY(a)` over large lists. (`cargo bench -p cli -- "lists in files, "`, from the evening of 2026-12-27, before the last improvements)
 
@@ -157,6 +158,9 @@ Best runs in ms, on a Graviton5 with 4 cores, measured by the agent that built i
 - In arrays from JSON, texts lose their quotes. Something that isn't an array is an error, and `TRY_CAST` works for each value on its own.
 - `-0.0` in a list becomes `0.0`, so that equal lists have the same bytes.
 - `ARRAY[...]` takes up to 1,000 values that aren't constants, and a list has at most 4 GB.
+- `array_agg(DISTINCT x)` can return its values in another order each time, because several threads collect them.
+- A few groups with much text are split between threads from 8 MB on, into at most 8 parts for each thread and 4 for each group. The 8 and the 4 are estimates, and others weren't compared.
+- Lists in lists in Parquet files can have at most 60 levels.
 
 ## Testing
 
@@ -179,7 +183,7 @@ Best runs in ms, on a Graviton5 with 4 cores, measured by the agent that built i
 
 Kuba decided on 2026-12-25:
 
-1. **`array_agg(DISTINCT x)` without an order** returned the values in the order in which they first come at first, as `string_agg` does. On 2026-12-27, Kuba changed that to any order, as in DuckDB, because most of the time went to sorting them. It's not built yet.
+1. **`array_agg(DISTINCT x)` without an order** returned the values in the order in which they first come at first, as `string_agg` does. On 2026-12-27, Kuba changed that to any order, as in DuckDB, because most of the time went to sorting them. That's built since 2026-12-28, as one more distinct aggregate, so it shares its work with `count(DISTINCT x)`. How fast it is gets measured with the next benchmark.
 2. **Lists are printed like in DuckDB,** as `[b, NULL, a]`.
 3. **Lists in Parquet files** are a part of this.
 4. **`STRUCT` and `MAP` can wait.** Parquet files that have them can still be read, but not these columns.

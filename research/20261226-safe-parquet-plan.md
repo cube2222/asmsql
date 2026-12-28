@@ -118,14 +118,20 @@ Measured by the agent that built it, on one thread of a Graviton5, 12 processes 
 
 **Memory of our own isn't enough to be safe.** Buffers are reused, so what's left in them can be from another file. It's cleared wherever a broken file could reach it.
 
+**What it takes in memory:**
+
+- **The memory that the reader itself takes** counts towards the limit of a query since 2026-12-28, as Kuba decided. That's pages, dictionaries, texts that share their beginnings, and lists. A file made for it could ask for up to 2 GB for a page, and 4 GB for a batch of strings that share their beginnings.
+  - **It's fairly exact:** the smallest limit that works is within about 10% of what's really on the heap. For all 105 columns of ClickBench, that's 146 MB with one thread, and 552 with four.
+  - **If memory is scarce, fewer threads read.** Otherwise, a query over all of these columns would fail with a limit of 500 MB, which used to work. How much each one needs is a guess from the footer, which is within a factor of 2 for 12 of 13 files. `sqlasm --record` says when that happens. (Claude)
+  - **Not counted:** footers, the buffers for JSON and CSV, and short-lived copies while dictionaries and some decimals are decoded.
+
 **What isn't covered,** from the last report of the agent that built it (2026-12-27):
 
 - **The M4 and macOS,** where nothing was tested or measured yet.
-- **The memory that the reader itself takes** doesn't count towards the limit of a query. A file made for it can ask for up to 2 GB for a page, and 4 GB for a batch of strings that share their beginnings.
 - **How long a query takes.** The number of rows is only a claim, and a valid file of a few KB can have billions of them. Only cancelling helps.
 - **Several threads and S3,** where no broken file was tried. The reader is the same.
 - **Buffers under 512 bytes** aren't next to protected memory in the tests, so a mistake there only shows if it changes a result.
-- **Nested columns,** which aren't supported yet. Their levels need the same checks.
+- **Structs and maps,** which aren't supported yet. Their levels need the same checks. [Lists](20261225-lists-plan.md#as-built) are supported since 2026-12-27, and were tested with 6,300 random broken files.
 
 **For a longer hunt** after larger changes to the reader: `BROKEN_SEED=... BROKEN_FILES=10000` with the test `random_files` in `tests/broken`. 10,000 files take about 3 minutes.
 

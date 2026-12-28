@@ -2,6 +2,13 @@
 
 What happened since 2026-12-25, also while Kuba was away. Newest first, and all times are in UTC. Entries without a date are from 2026-12-25. The [action plan](current_status.md#right-now-the-action-plan) says what comes next.
 
+## 2026-12-28, 00:36: the pause
+
+- **All three agents are finished,** and nothing is running. What comes next is in the [action plan](current_status.md#right-now-the-action-plan).
+- **Four pieces are merged, but not on `main` yet,** because the whole test run on them was stopped before its first test: the memory of the Parquet reader counts towards the limit of a query, a query uses fewer threads if memory is scarce, `array_agg(DISTINCT x)` returns its values in any order, and the end-to-end suite uses stored results of DuckDB, which takes 29 instead of 92 seconds.
+- **Two pieces wait for somebody to finish them:** a `CASE` with many `WHEN`s, and a slow `LEFT JOIN`.
+- **A weakness that was found on the way:** subqueries over long lists take memory for the square of their length. That gets fixed after the pause.
+
 ## 2026-12-28, 00:27: `IS DISTINCT FROM`, and text that nobody needs
 
 - **`IS [NOT] DISTINCT FROM` works,** also as the key of a join. It's like `=`, but null is a value like any other.

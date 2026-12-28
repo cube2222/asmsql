@@ -58,6 +58,15 @@ fn views() {
         // The name of a view hides a table, and one from `WITH` hides a view.
         ("CREATE VIEW u AS SELECT 7 AS a; SELECT * FROM u", "7"),
         ("CREATE VIEW v AS SELECT 1 AS a; WITH v AS (SELECT 2 AS a) SELECT * FROM v", "2"),
+        // Also if other views need the hidden one.
+        ("CREATE VIEW v AS SELECT 1 AS a; CREATE VIEW w AS SELECT * FROM v; WITH v AS (SELECT 2 AS a) SELECT w.a, v.a FROM w, v", "1 2"),
+        ("CREATE VIEW v AS SELECT 1 AS a; CREATE VIEW w AS SELECT * FROM v; WITH v AS (SELECT a FROM t) SELECT v.a AS x, w.a FROM v, w ORDER BY x DESC LIMIT 2", "3 1, 2 1"),
+        ("CREATE VIEW v AS SELECT 1 AS a; WITH x AS (SELECT * FROM v), V AS (SELECT 7 AS a) SELECT x.a, v.a FROM x, v", "1 7"),
+        ("CREATE VIEW v AS SELECT 1 AS a; WITH v AS (SELECT a + 1 AS a FROM v) SELECT * FROM v", "2"),
+        ("CREATE VIEW v AS SELECT 10 AS a; CREATE VIEW w AS SELECT a + 1 AS b FROM v; WITH RECURSIVE v AS (SELECT 1 AS i UNION ALL SELECT i + 1 FROM v WHERE i < 3) SELECT i, b FROM v, w ORDER BY i", "1 11, 2 11, 3 11"),
+        ("CREATE VIEW v AS SELECT 1 AS a; SELECT (WITH v AS (SELECT 5 AS a) SELECT a FROM v), a FROM v", "5 1"),
+        ("CREATE VIEW v AS SELECT 1 AS a; SELECT x.a, v.a FROM (WITH v AS (SELECT a + 1 AS a FROM v) SELECT a FROM v) x, v", "2 1"),
+        ("CREATE VIEW u AS SELECT 7 AS a; CREATE VIEW w AS SELECT * FROM u; WITH u AS (SELECT 8 AS a) SELECT w.a, u.a, (SELECT max(a) FROM u) FROM w, u", "7 8 8"),
         ("CREATE VIEW v AS SELECT max(a) AS a FROM t; WITH t AS (SELECT 100 AS a) SELECT v.a, t.a FROM v, t", "3 100"),
         ("CREATE VIEW v AS WITH t AS (SELECT 5 AS a) SELECT * FROM t; SELECT v.a + max(t.a) FROM v, t GROUP BY v.a", "8"),
         ("CREATE VIEW v AS SELECT 3 AS n; WITH RECURSIVE r AS (SELECT 1 AS i UNION ALL SELECT i + 1 FROM r, v WHERE i < n) SELECT * FROM r ORDER BY i", "1, 2, 3"),

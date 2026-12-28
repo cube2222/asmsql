@@ -163,6 +163,13 @@ impl Views {
                 named.query = query.clone();
                 named
             }));
+            let has_own = |name: &String| query.with.iter().flat_map(|with| &with.cte_tables).any(|own| own.alias.name.value.eq_ignore_ascii_case(name));
+            if needed.iter().any(has_own) {
+                // Its own names only hide those of views within the query. So these get a `WITH` around it.
+                let mut around = parsed("SELECT 1");
+                *around.body = ast::SetExpr::Query(query);
+                query = around;
+            }
             match &mut query.with {
                 Some(own) => drop(own.cte_tables.splice(0..0, with.cte_tables)),
                 None => query.with = Some(with),

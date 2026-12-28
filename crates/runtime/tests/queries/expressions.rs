@@ -1671,6 +1671,21 @@ fn only_rows_that_pass_can_fail() {
     }
 }
 
+/// Without its sign, the smallest number with 32 bits needs more of them.
+#[test]
+fn the_smallest_number_without_its_sign() {
+    let columns = [("i", MemoryColumn::typed(Type::Int32, &[5, i32::MIN as i64, -5, 0, 7, -7, 1, i32::MAX as i64, i32::MIN as i64]))];
+    for (sql, expected) in [
+        ("SELECT count(*), max(abs(i::BIGINT)) FROM t WHERE abs(i::BIGINT) > i", ["4", "2147483648"]),
+        ("SELECT count(*), sum(abs(i::BIGINT)) FROM t WHERE abs(i::BIGINT) < i::BIGINT + 1", ["5", "2147483660"]),
+        ("SELECT count(*), max(-(i::BIGINT)) FROM t WHERE -(i::BIGINT) > i", ["4", "2147483648"]),
+    ] {
+        assert_eq!(row(&columns, sql).unwrap(), expected, "{sql}");
+    }
+    let error = row(&columns, "SELECT max(abs(i)) FROM t").unwrap_err();
+    assert!(matches!(error, Compiler(OutOfRange)), "{error}");
+}
+
 /// Constants are only added at the end, so the sum can be larger than if each row had the largest number of its type.
 /// If its bounds said otherwise, `HAVING` could be wrong, and sorted rows wouldn't have enough bits for it.
 #[test]

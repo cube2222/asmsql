@@ -417,7 +417,8 @@ impl Generator<'_> {
                     (out, groups)
                 }
                 Step::Abs { out, value } => {
-                    let is_narrow = self.bounds(*value).is_narrow();
+                    // The smallest number with 32 bits needs more of them without its sign.
+                    let is_narrow = self.bounds(*value).is_narrow() && self.bounds(*out).is_narrow();
                     (out, values[value].map(|group| Group { lanes: self.calculator().abs(group.lanes, is_narrow), ..group }))
                 }
                 Step::OfFloat { out, function, value, ty } => {

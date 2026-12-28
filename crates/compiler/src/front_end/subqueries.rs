@@ -346,7 +346,7 @@ impl Context<'_> {
             }
         };
         let (own_inputs, tree) = own.into_parts();
-        let own_columns = own_inputs.columns_of(&tree.tables());
+        let own_columns = own_inputs.columns_in(&tree);
         *inputs = own_inputs;
         // All others are from the query around it.
         let outer_columns: BTreeSet<usize> = on.iter().flat_map(|on| on.column_numbers()).filter(|column| !own_columns.contains(column)).collect();

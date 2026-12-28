@@ -379,9 +379,11 @@ impl<'a> Join<'a> {
         }
         // The last one is the inequality.
         let last = if let Some(AsOf { match_condition: None }) = self.as_of { merged.last() } else { None };
+        let mut of_last = None;
         for pair @ [of_left, of_right] in &merged {
             let op = if Some(pair) == last { Comparison::Ge } else { Comparison::Eq };
             let condition = types::compare(op, left.shown(*of_left), right.shown(*of_right))?;
+            of_last = (Some(pair) == last).then(|| condition.clone());
             on = Some(on.map_or(condition.clone(), |on| types::and(on, condition)));
         }
         if let Some(AsOf { match_condition: Some(condition) }) = self.as_of {
@@ -392,8 +394,12 @@ impl<'a> Join<'a> {
         let mut kind = self.kind.clone();
         // While it's only looked at, nothing is known about values from outside.
         if self.as_of.is_some() && !around.context.is_looking() {
-            let columns = [&left, &right].map(|side| inputs.columns_of(&side.tree.tables()));
-            let (by, is_largest) = as_of::best_by(on.as_ref(), [&columns[0], &columns[1]])?;
+            let columns = [&left, &right].map(|side| inputs.columns_in(&side.tree));
+            let written = if let JoinConstraint::On(condition) = self.condition { Some(condition) } else { None };
+            let written = written.into_iter().chain(self.as_of.as_ref().and_then(|as_of| as_of.match_condition)).flat_map(as_of::between_names);
+            let mut between_names = written.map(|condition| passes(condition, &mut left.clone().with(right.clone()).scope(around))).collect::<Result<Vec<Expr>>>()?;
+            between_names.extend(of_last);
+            let (by, is_largest) = as_of::best_by(on.as_ref(), [&columns[0], &columns[1]], &between_names)?;
             if let Some(JoinKind::Best(best)) = &mut kind {
                 (best.by, best.is_largest) = (by, is_largest);
             }
@@ -968,6 +974,12 @@ impl Inputs {
     pub fn columns_of(&self, tables: &[usize]) -> BTreeSet<usize> {
         let numbering = self.numbering();
         numbering.inputs().filter(|input| tables.contains(input)).flat_map(|input| numbering.columns_of(input)).collect()
+    }
+
+    /// All columns that belong to a tree, also those that say whether there's a row of a table, or a match.
+    pub fn columns_in(&self, tree: &JoinTree) -> BTreeSet<usize> {
+        let numbering = self.numbering();
+        tree.needed(&self.inputs, &numbering).into_iter().flat_map(|input| numbering.columns_of(input)).collect()
     }
 
     /// The condition that a join of these has a row, although an outer join around it may not have found one.

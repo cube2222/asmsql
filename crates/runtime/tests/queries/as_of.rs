@@ -212,6 +212,21 @@ fn with_others() {
         "SELECT a.id, b.id FROM a ASOF JOIN b ON a.k = b.k AND a.id BETWEEN b.id AND 20",
         "SELECT a.id, b.id FROM a ASOF JOIN b ON (a.k = b.k AND (a.id >= b.id))",
         "SELECT p.id, b.id FROM a AS p, a AS q ASOF JOIN b ON p.k = b.k AND q.id >= b.id WHERE p.id = q.id",
+        // The time on the left can be a constant, and so can the key.
+        "SELECT a.id, b.id FROM (SELECT id, k, 20 AS time FROM a) AS a ASOF JOIN b ON a.k = b.k AND b.id <= a.time",
+        "SELECT a.id, b.id FROM (SELECT id, k, 20 AS time FROM a) AS a ASOF LEFT JOIN b ON a.k = b.k AND a.time < b.id AND b.x > 5",
+        "SELECT a.id, b.id FROM a, (SELECT 20 AS time) AS t ASOF JOIN b ON a.k = b.k AND b.id < t.time",
+        "SELECT a.id, b.id FROM (SELECT id, k, 20 AS time FROM a) AS a ASOF ANTI JOIN b ON a.k = b.k AND b.id <= a.time",
+        "SELECT t.k, b.id FROM (SELECT 3 AS k, 20 AS time) AS t ASOF JOIN b ON t.k = b.k AND b.id < t.time",
+        "SELECT t.k, b.id FROM (SELECT 3 AS k, 20 AS time) AS t ASOF LEFT JOIN b ON t.k = b.k AND b.id < t.time - 100",
+        "SELECT t.k, b.id, c.id FROM (SELECT 3 AS k, 20 AS time) AS t ASOF JOIN b ON t.k = b.k AND b.id < t.time JOIN c ON c.k = b.k",
+        "SELECT a.k, b.id FROM (SELECT 3 AS k, 20 AS id, id AS n FROM a) AS a ASOF JOIN b USING (k, id)",
+        "SELECT a.id, t.time, b.id FROM (SELECT 3 AS k, 20 AS time) AS t FULL JOIN a ON a.k = t.k ASOF LEFT JOIN b ON a.k = b.k AND b.id < t.time",
+        "SELECT a.id, t.time, b.id FROM a LEFT JOIN (SELECT 3 AS k, 20 AS time) AS t ON a.k = t.k ASOF JOIN b ON a.m = b.m AND b.id < t.time",
+        // So can a value from a row that may be missing.
+        "SELECT a.id, t.time, b.id FROM a LEFT JOIN (SELECT k, coalesce(x, 5) + 1 AS time FROM c) AS t ON a.k = t.k ASOF JOIN b ON a.m = b.m AND b.id < t.time",
+        "SELECT a.id, t.time, b.id FROM a LEFT JOIN (SELECT id, coalesce(x, 5) + 1 AS time FROM c) AS t ON a.id = t.id ASOF LEFT JOIN b ON a.m = b.m AND b.id >= t.time",
+        "SELECT a.id, t.time, (SELECT b.id FROM b WHERE a.m = b.m AND b.id < t.time ORDER BY b.id DESC LIMIT 1) FROM a LEFT JOIN (SELECT id, coalesce(x, 5) + 1 AS time FROM c) AS t ON a.id = t.id",
     ]);
     // The best match of each row in `a`.
     let of = |on: &str| format!("(SELECT a.id AS of_a, b.id AS of_b FROM a JOIN b ON {on} QUALIFY row_number() OVER (PARTITION BY a.id ORDER BY b.id DESC) = 1) AS m");
@@ -256,6 +271,7 @@ fn unsupported_as_of_joins() {
         ("ASOF JOIN b ON a.k = b.k", "without an inequality"),
         ("ASOF JOIN b ON a.k <> b.k", "without an inequality"),
         ("ASOF JOIN b ON a.t > 5", "without an inequality"),
+        ("ASOF JOIN b ON a.k = b.k AND b.t < 5", "without an inequality"),
         ("ASOF JOIN b ON a.t > b.t OR a.k = b.k", "without an inequality"),
         ("ASOF JOIN b ON a.t > b.t + a.k", "without an inequality"),
         ("ASOF SEMI JOIN b ON a.k = b.k", "without an inequality"),

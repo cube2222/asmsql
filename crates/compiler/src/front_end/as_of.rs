@@ -8,9 +8,10 @@
 //!
 //! The condition has a single inequality between both tables, which says what the best match is. All other conditions have to be true for it, too.
 
-use super::unsupported;
+use super::{conjuncts, outside::names, unsupported};
 use crate::{Arithmetic, BestMatch, Comparison, Expr, ExprKind, JoinKind, Result, Type, build::without_offset};
 use sqlparser::{
+    ast,
     parser::ParserError,
     tokenizer::{Token, TokenWithSpan},
 };
@@ -69,23 +70,33 @@ pub fn kind(keeps_left: bool, keeps_right: bool) -> JoinKind {
     JoinKind::Best(Box::new(BestMatch { by: Expr::unknown(Type::Boolean), is_largest: false, then: vec![], keeps_left, keeps_right }))
 }
 
-/// The inequalities between both sides in a condition: what each is about on the right side, and whether that has to be smaller.
+fn is_of(expr: &Expr, side: &BTreeSet<usize>) -> bool {
+    let columns = expr.column_numbers();
+    !columns.is_empty() && columns.is_subset(side)
+}
+
+/// If a condition is an inequality between something on the left side and a value of the right one, this returns the latter, and whether it has to be smaller.
+fn inequality(condition: &Expr, is_left: impl Fn(&Expr) -> bool, right: &BTreeSet<usize>) -> Option<(Expr, bool)> {
+    let ExprKind::Compare { op, left: a, right: b } = &condition.kind else { return None };
+    let (own, op) = match (op, is_left(a) && is_of(b, right), is_of(a, right) && is_left(b)) {
+        (Comparison::Eq | Comparison::Ne, ..) => return None,
+        (op, true, _) => (b, op.swapped()),
+        (op, _, true) => (a, *op),
+        _ => return None,
+    };
+    Some(((**own).clone(), matches!(op, Comparison::Lt | Comparison::Le)))
+}
+
+/// All of these in the condition of a join, given the columns of both sides.
 fn inequalities(on: Option<&Expr>, [left, right]: [&BTreeSet<usize>; 2]) -> Vec<(Expr, bool)> {
-    let is_of = |expr: &Expr, side: &BTreeSet<usize>| {
-        let columns = expr.column_numbers();
-        !columns.is_empty() && columns.is_subset(side)
-    };
-    let inequality = |condition: &Expr| {
-        let ExprKind::Compare { op, left: a, right: b } = &condition.kind else { return None };
-        let (own, op) = match (op, is_of(a, left) && is_of(b, right), is_of(a, right) && is_of(b, left)) {
-            (Comparison::Eq | Comparison::Ne, ..) => return None,
-            (op, true, _) => (b, op.swapped()),
-            (op, _, true) => (a, *op),
-            _ => return None,
-        };
-        Some(((**own).clone(), matches!(op, Comparison::Lt | Comparison::Le)))
-    };
-    on.map_or(vec![], Expr::conjuncts).into_iter().filter_map(inequality).collect()
+    on.map_or(vec![], Expr::conjuncts).into_iter().filter_map(|condition| inequality(condition, |expr| is_of(expr, left), right)).collect()
+}
+
+/// The parts of a condition that compare one name with another. If a name stands for a constant, such as in `(SELECT DATE '2024-01-01' AS day) AS a`, nothing else shows that it's
+/// about both tables.
+pub fn between_names(condition: &ast::Expr) -> impl Iterator<Item = &ast::Expr> {
+    let is_between_names = |condition: &&ast::Expr| matches!(condition, ast::Expr::BinaryOp { left, right, .. } if [left, right].iter().all(|side| !names(side).is_empty()));
+    conjuncts(condition).into_iter().filter(is_between_names)
 }
 
 /// If one of the inequalities is about this number of the right side, this returns what it compares. That has the same order, and is never null in a row that matches.
@@ -110,9 +121,13 @@ fn simplest(expr: &Expr) -> Expr {
 }
 
 /// Finds the inequality in the condition of a join, given the columns of both sides. Returns the number of the right side by which a match is the best one, and whether that's
-/// the largest.
-pub fn best_by(on: Option<&Expr>, [left, right]: [&BTreeSet<usize>; 2]) -> Result<(Expr, bool)> {
-    let found = inequalities(on, [left, right]);
+/// the largest. `between_names` are the parts of the condition that are [written](between_names) that way.
+pub fn best_by(on: Option<&Expr>, [left, right]: [&BTreeSet<usize>; 2], between_names: &[Expr]) -> Result<(Expr, bool)> {
+    let mut found = inequalities(on, [left, right]);
+    if found.is_empty() {
+        // If the row with the constant can be missing, that's one more condition.
+        found.extend(between_names.iter().flat_map(Expr::conjuncts).filter_map(|condition| inequality(condition, |expr| expr.column_numbers().is_empty(), right)));
+    }
     let [(by, is_largest)] = &found[..] else {
         let count = if found.is_empty() { "without an inequality" } else { "with several inequalities" };
         return unsupported(format!("an `ASOF JOIN` {count} between both tables. It needs exactly one, such as `a.time >= b.time`"));

@@ -396,7 +396,8 @@ fn random_tree(sizes: &[Size], joins: usize, next: &mut usize, random: &mut Rand
                 _ => format!("{left}.{a} = {right}.{b}"),
             });
         }
-        if random.below(5) == 0 && all.rows * other.rows < 1e6 {
+        let is_by_pairs = random.below(5) == 0 && all.rows * other.rows < 1e6;
+        if is_by_pairs {
             let (a, b) = (random.pick(&["i", "l", "m", "v"]), random.pick(&["i", "l", "m", "v"]));
             on = vec![match random.below(if can_have_in { 17 } else { 15 }) {
                 // Only about one of the sides, so it says for each row whether it matches all of the other side or none.
@@ -454,6 +455,11 @@ fn random_tree(sizes: &[Size], joins: usize, next: &mut usize, random: &mut Rand
                 22 => is_nullable(&texts[0], &texts[1], random),
                 _ => format!("{left}.n IS NOT NULL"),
             });
+        }
+        // DuckDB gets these wrong if they have both a range and another condition, but no key. See docs/other_engine_bugs.md.
+        let has_range = on.iter().any(|condition| condition.contains(" AND "));
+        if is_by_pairs && has_range && ["SEMI JOIN", "ANTI JOIN"].contains(kind) {
+            on.truncate(1);
         }
         let is_plain = random.below(6) == 0 && all.names.len() == 1 && other.names.len() == 1;
         let on = if is_plain { "USING (i)".into() } else { format!("ON {}", on.join(" AND ")) };

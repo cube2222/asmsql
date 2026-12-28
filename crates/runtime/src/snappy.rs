@@ -405,8 +405,9 @@ pub mod tests {
             for (i, sample) in samples(len).into_iter().enumerate() {
                 let page = snap::raw::Encoder::new().compress_vec(&sample).unwrap();
                 let in_place = check(&page, &sample, &format!("sample {i} with {len} bytes"));
+                // Even in random bytes, something short can come twice.
                 if i == 1 && len >= 5000 {
-                    assert_eq!(in_place, len);
+                    assert!(in_place > len / 10 * 9, "{in_place} of {len}");
                 }
             }
         }

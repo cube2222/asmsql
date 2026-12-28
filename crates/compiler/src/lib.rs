@@ -89,7 +89,7 @@ pub enum Error {
     DifferentRounds(String),
     #[error("a recursion never ends, because its second part always returns rows, whatever is in the ones before. A `LIMIT` in the query around it can stop it")]
     Endless,
-    #[error("a `CASE`, `AND` or `OR` is too large to plan. Its conditions are repeated within each text or list in it that can fail, and there are too many of these within each other")]
+    #[error("a `CASE`, `coalesce`, `AND` or `OR` is too large to plan. Its conditions are repeated within each text or list in it that can fail, and there are too many of these within each other")]
     TooLarge,
     #[error("expressions or subqueries are too deep, because more than {most} of them are within each other. Any number of conditions with `AND` or `OR` in between only counts as one", most = front_end::DEEPEST)]
     TooDeep,

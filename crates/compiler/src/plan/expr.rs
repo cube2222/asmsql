@@ -757,11 +757,16 @@ impl Expr {
     /// What it needs from its input: columns, the rest of those with text, functions and comparisons of text, and what's [made](Expr::is_made)
     /// from several columns. Each of them once.
     pub fn inputs(&self) -> Vec<&Expr> {
-        self.find(|expr| match &expr.kind {
+        self.find(Expr::is_input)
+    }
+
+    /// Whether it's one of these itself.
+    pub fn is_input(&self) -> bool {
+        match &self.kind {
             ExprKind::Column(_) | ExprKind::OfText { .. } | ExprKind::Concat(_) | ExprKind::OfRow { .. } | ExprKind::EachValue { .. } | ExprKind::Place => true,
             ExprKind::Rest(text) => !matches!(text.kind, ExprKind::Text(_)),
-            _ => expr.compares_texts(),
-        })
+            _ => self.compares_texts(),
+        }
     }
 
     /// Whether text comes from a column, or is calculated like one.

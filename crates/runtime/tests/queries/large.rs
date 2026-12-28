@@ -112,6 +112,21 @@ fn deep_expressions() {
     assert!(is_too_deep(&engine, &(0..400).fold("SELECT x FROM t".into(), |inner, _| format!("SELECT x FROM ({inner}) AS q"))));
 }
 
+/// The arguments of `coalesce` are within each other. Nothing may take memory for the square of how many there are, which would be more than 10 GB here.
+#[test]
+fn many_arguments() {
+    let engine = with_table();
+    let query = |count: usize, argument: &dyn Fn(usize) -> String| format!("SELECT CAST(sum(length(CAST(coalesce({}) AS VARCHAR))) AS BIGINT) FROM t WHERE x < 5", chain(count, ", ", argument));
+    assert_eq!(number(&engine, &query(4000, &|_| "y".into())), Ok(4));
+    assert_eq!(number(&engine, &query(300, &|i| format!("nullif(x, {i})"))), Ok(5));
+    assert_eq!(number(&engine, &query(300, &|i| format!("nullif(10 // (x - {}), -3)", i + 5))), Ok(11));
+    let error = number(&engine, &query(4000, &|i| format!("nullif(y, {i})"))).unwrap_err();
+    assert_eq!(error, "not supported: so many columns, conditions or calculations at once. The code for them would get too large");
+    // Each of these texts can fail, so it repeats all conditions around it, and those have other texts in them.
+    assert_eq!(number(&engine, &query(5, &|i| format!("nullif('a' || (x * {i}), 'a0')"))), Ok(8));
+    assert!(matches!(engine.query(&query(100, &|i| format!("nullif('a' || (x * {i}), 'a0')"))), Err(runtime::Error::Compiler(Error::TooLarge))));
+}
+
 /// A mistake at the end of a long statement, when the parser has all of it already.
 #[test]
 fn long_statements_with_mistakes() {

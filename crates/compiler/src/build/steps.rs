@@ -1,18 +1,17 @@
 //! Makes the steps of a loop.
 
 use crate::{Arithmetic, Bounds, Check, Comparison, ConstantText, DateFunction, Exact, Expr, ExprKind, Input, Loop, NumberSet, Step, TextFunction, Type, Value, conversion_can_fail, from_float_order, plan::{either_bounds, extreme_bounds}};
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, hash::{DefaultHasher, Hash, Hasher}, sync::Arc};
 
 #[derive(Default)]
 pub struct Steps {
     steps: Vec<Step>,
     bounds: Vec<Bounds>,
     /// What has been calculated already.
-    known: HashMap<Expr, Known>,
+    known: HashMap<ExprKey, Known>,
     /// The same about the input of window functions, by the number of the row. The current one doesn't need any.
-    of_input: HashMap<Option<Value>, HashMap<Expr, Known>>,
-    /// Calculations may only fail in rows where all of these are true, or false if the second part is set.
-    when: Vec<(Value, bool)>,
+    of_input: HashMap<Option<Value>, HashMap<ExprKey, Known>>,
+    guards: Guards,
     /// How many of the calculations so far could fail.
     checks: usize,
 }
@@ -20,7 +19,56 @@ pub struct Steps {
 struct Known {
     value: Value,
     /// If it could fail, where it was checked.
-    when: Option<Vec<(Value, bool)>>,
+    guard: Option<Guard>,
+    /// If it comes from the [input](Expr::inputs).
+    input: Option<Expr>,
+}
+
+/// What an expression is known by: two hashes of it. The arguments of `coalesce` are one within the other, and each level is known. So with the expressions
+/// themselves, 4,000 arguments would take several GB.
+type ExprKey = [u64; 2];
+
+fn key(expr: &Expr) -> ExprKey {
+    [0, 1].map(|start| {
+        let mut hasher = DefaultHasher::new();
+        (start, expr).hash(&mut hasher);
+        hasher.finish()
+    })
+}
+
+/// Where calculations may fail: only in rows where all conditions around them are true, or false if they're negated. It's the number of the innermost one in
+/// [`Guards`], and the others come before it. `None` is everywhere.
+type Guard = Option<usize>;
+
+#[derive(Default)]
+struct Guards {
+    all: Vec<GuardStep>,
+    /// The number of each one, so that the same conditions are always the same guard.
+    numbers: HashMap<(Guard, Value, bool), usize>,
+    /// The one that calculations are in at the moment.
+    current: Guard,
+}
+
+struct GuardStep {
+    around: Guard,
+    condition: Value,
+    is_negated: bool,
+    /// Whether it's true, together with all around it. Only if something needed that already.
+    holds: Option<Value>,
+}
+
+impl Guards {
+    fn enter(&mut self, condition: Value, is_negated: bool) {
+        let around = self.current;
+        self.current = Some(*self.numbers.entry((around, condition, is_negated)).or_insert_with(|| {
+            self.all.push(GuardStep { around, condition, is_negated, holds: None });
+            self.all.len() - 1
+        }));
+    }
+
+    fn leave(&mut self) {
+        self.current = self.all[self.current.expect("there's a condition")].around;
+    }
 }
 
 /// Adds the step for something that the input has: a column, the rest of one with text, or a function of one. See
@@ -64,14 +112,13 @@ impl Steps {
 
     /// Tells what's known about the columns, now that some rows were filtered out.
     pub fn assume(&mut self, bounds: &dyn Fn(usize) -> Bounds) {
-        let is_input = |expr: &&Expr| expr.inputs() == [*expr];
-        let mut inputs: Vec<(Value, Expr)> = self.known.iter().filter(|(expr, _)| is_input(expr)).map(|(expr, known)| (known.value, expr.clone())).collect();
+        let mut inputs: Vec<(Value, Expr)> = self.known.values().filter_map(|known| Some((known.value, known.input.clone()?))).collect();
         inputs.sort_by_key(|(value, _)| *value);
         for (value, input) in inputs {
             let bounds = input.bounds(bounds);
             if self.bounds(value) != bounds {
                 let value = self.add_bounded(bounds, |out| Step::Assume { out, value });
-                self.known.insert(input, Known { value, when: None });
+                self.known.insert(key(&input), Known { value, guard: None, input: Some(input) });
             }
         }
     }
@@ -93,24 +140,26 @@ impl Steps {
 
     /// Nothing in there may fail unless this is true.
     pub fn only_if<T>(&mut self, condition: Value, add: impl FnOnce(&mut Steps) -> T) -> T {
-        self.when.push((condition, false));
+        self.guards.enter(condition, false);
         let result = add(self);
-        self.when.pop();
+        self.guards.leave();
         result
     }
 
     /// Adds the steps for an expression, unless it's known.
     pub fn expression(&mut self, expr: &Expr, column: &mut ColumnStep) -> Value {
-        if let Some(Known { value, when }) = self.known.get(expr)
-            && when.as_ref().is_none_or(|when| *when == self.when)
+        let key = key(expr);
+        // Something that couldn't fail is known everywhere.
+        if let Some(Known { value, guard, .. }) = self.known.get(&key)
+            && guard.is_none_or(|guard| guard == self.guards.current)
         {
-            self.checks += when.is_some() as usize;
+            self.checks += guard.is_some() as usize;
             return *value;
         }
         let checks = self.checks;
         let value = self.calculate(expr, column);
-        let when = (self.checks > checks).then(|| self.when.clone());
-        self.known.insert(expr.clone(), Known { value, when });
+        let guard = (self.checks > checks).then_some(self.guards.current);
+        self.known.insert(key, Known { value, guard, input: expr.is_input().then(|| expr.clone()) });
         value
     }
 
@@ -127,9 +176,9 @@ impl Steps {
                 let condition = self.condition(condition, column);
                 let exprs = [&**then, otherwise];
                 let [then, otherwise] = [(then, false), (otherwise, true)].map(|(value, negated)| {
-                    self.when.push((condition, negated));
+                    self.guards.enter(condition, negated);
                     let value = self.expression(value, column);
-                    self.when.pop();
+                    self.guards.leave();
                     value
                 });
                 let bounds = either_bounds(exprs, [then, otherwise].map(|value| self.bounds(value)));
@@ -296,9 +345,9 @@ impl Steps {
                 let (first, others) = parts.split_first().expect("there are at least two");
                 let first = self.condition(first, column);
                 others.iter().fold(first, |left, part| {
-                    self.when.push((left, is_or));
+                    self.guards.enter(left, is_or);
                     let right = self.condition(part, column);
-                    self.when.pop();
+                    self.guards.leave();
                     self.boolean(&[], |out| if is_or { Step::Or { out, left, right } } else { Step::And { out, left, right } })
                 })
             }
@@ -383,12 +432,21 @@ impl Steps {
     /// Whether it matters that a calculation fails. `None` if it always does.
     fn when(&mut self) -> Option<Value> {
         self.checks += 1;
-        let mut when = None;
-        for (value, negated) in self.when.clone() {
-            let value = if negated { self.boolean(&[], |out| Step::Not { out, value }) } else { value };
-            when = Some(when.map_or(value, |left| self.boolean(&[], |out| Step::And { out, left, right: value })));
+        // From the outermost one on, starting with the last one that's known.
+        let mut unknown = vec![];
+        let mut next = self.guards.current;
+        while let Some(guard) = next.filter(|guard| self.guards.all[*guard].holds.is_none()) {
+            unknown.push(guard);
+            next = self.guards.all[guard].around;
         }
-        when
+        let mut holds = next.and_then(|guard| self.guards.all[guard].holds);
+        for guard in unknown.into_iter().rev() {
+            let GuardStep { condition: value, is_negated, .. } = self.guards.all[guard];
+            let value = if is_negated { self.boolean(&[], |out| Step::Not { out, value }) } else { value };
+            holds = Some(holds.map_or(value, |left| self.boolean(&[], |out| Step::And { out, left, right: value })));
+            self.guards.all[guard].holds = holds;
+        }
+        holds
     }
 
     pub fn build(self, input: Input) -> Loop {

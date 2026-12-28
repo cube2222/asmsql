@@ -474,7 +474,13 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
         ("coalesce" | "ifnull", [_, ..]) => {
             // Null makes no difference.
             let values: Vec<Option<&ast::Expr>> = arguments.iter().filter(|value| !is_null(value)).map(Some).collect();
-            Ok(types::first_present(alternatives(&values, scope)?))
+            let mut values = alternatives(&values, scope)?;
+            let Some(last) = values.pop() else { return Ok(types::first_present(vec![])) };
+            let can_grow = values.iter().chain([&last]).any(Expr::repeats_conditions);
+            values.into_iter().rev().try_fold(last, |rest, value| {
+                let value = value.or_else(rest);
+                if can_grow { checked_size(value) } else { Ok(value) }
+            })
         }
         ("concat", [_, ..]) => {
             // Unlike for `||`, null is the same as an empty string.

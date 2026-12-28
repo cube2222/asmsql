@@ -1,7 +1,7 @@
 //! The last pipeline of a query, which makes the rows of the result, and the one before it if they are
 //! sorted.
 
-use super::{Ending, Query, Table, columns, numbers, filter::conjuncts, order::Packing, sets::View, states::{self, Centered, Extreme, State, Stored, Sum}, steps::{ColumnStep, Steps}, windows::NumberedRows};
+use super::{Ending, Query, Table, columns, numbers, filter::conjuncts, order::Packing, sets::View, states::{self, Centered, Extreme, State, Stored, Sum}, steps::{ColumnStep, Remembered, Steps}, windows::NumberedRows};
 use crate::{
     Aggregate, Arithmetic, BestRow, Bounds, Column, Comparison, ConstantText, Exact, Expr, ExprKind, Facts, FirstOfGroups, FirstOfKeys, FloatFunction, GroupTable, Input, KeyEnd, Layout, LeftOfGroup, Order, Output, OutputColumn, OverTable,
     Pipeline, RowsToSort, Select, SortKey, SortedGroups, Spread, Step, TextOfRows, Type, Value, Ways,
@@ -364,15 +364,15 @@ pub struct Groups<'a> {
     of: Complete<'a>,
     /// If they are text, these are both of its numbers.
     keys: Vec<[Value; 2]>,
-    aggregates: Vec<Option<[Value; 2]>>,
+    aggregates: Vec<Option<Remembered<[Value; 2]>>>,
     /// The same for the columns that whatever comes next has, if these are other ones.
-    viewed: Vec<Option<[Value; 2]>>,
+    viewed: Vec<Option<Remembered<[Value; 2]>>>,
 }
 
 impl<'a> Groups<'a> {
     pub fn new(steps: &mut Steps, of: Complete<'a>) -> Self {
-        let viewed = vec![None; of.view.map_or(0, |view| view.columns.len())];
-        Groups { of, keys: keys(steps, of.facts, of.stored), aggregates: vec![None; of.query.aggregates.len()], viewed }
+        let viewed = (0..of.view.map_or(0, |view| view.columns.len())).map(|_| None).collect();
+        Groups { of, keys: keys(steps, of.facts, of.stored), aggregates: of.query.aggregates.iter().map(|_| None).collect(), viewed }
     }
 
     /// Only those that pass the filter. All of their aggregates are calculated, because a sum that doesn't fit is an error for
@@ -408,19 +408,19 @@ impl<'a> Groups<'a> {
 
     pub fn column(&mut self, steps: &mut Steps, number: usize) -> [Value; 2] {
         let Some(view) = self.of.view else { return self.own_column(steps, number) };
-        if let Some(known) = self.viewed[number] {
-            return known;
-        }
-        let column = &view.columns[number];
-        let values = match column.kind {
-            ExprKind::Column(own) => self.own_column(steps, own),
-            ExprKind::Constant(constant) => [steps.constant(constant, column.ty); 2],
-            _ => [steps.add_bounded(Bounds::NULL, |out| Step::Null { out }); 2],
-        };
-        // Whatever comes next has to work for the values of all sets.
-        let bounds = Expr::column(number, column.ty).bounds(&|number| view.facts.of(number));
-        let values = values.map(|value| if steps.bounds(value) == bounds { value } else { steps.add_bounded(bounds, |out| Step::Assume { out, value }) });
-        self.viewed[number] = Some(values);
+        let mut known = self.viewed[number].take();
+        let values = steps.once(&mut known, |steps| {
+            let column = &view.columns[number];
+            let values = match column.kind {
+                ExprKind::Column(own) => self.own_column(steps, own),
+                ExprKind::Constant(constant) => [steps.constant(constant, column.ty); 2],
+                _ => [steps.add_bounded(Bounds::NULL, |out| Step::Null { out }); 2],
+            };
+            // Whatever comes next has to work for the values of all sets.
+            let bounds = Expr::column(number, column.ty).bounds(&|number| view.facts.of(number));
+            values.map(|value| if steps.bounds(value) == bounds { value } else { steps.add_bounded(bounds, |out| Step::Assume { out, value }) })
+        });
+        self.viewed[number] = known;
         values
     }
 
@@ -428,7 +428,7 @@ impl<'a> Groups<'a> {
     fn own_column(&mut self, steps: &mut Steps, number: usize) -> [Value; 2] {
         let Some(number) = number.checked_sub(self.keys.len()) else { return self.keys[number] };
         let Complete { query, facts, stored, .. } = self.of;
-        *self.aggregates[number].get_or_insert_with(|| aggregated(steps, query, facts, stored, &query.aggregates[number]))
+        steps.once(&mut self.aggregates[number], |steps| aggregated(steps, query, facts, stored, &query.aggregates[number]))
     }
 }
 

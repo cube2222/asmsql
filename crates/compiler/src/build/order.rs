@@ -97,11 +97,22 @@ impl Packing {
             if free > 0 && !packing.is_packed(&value) && is_smaller_than_inputs(&value, bounds) {
                 packing.others.push((value.clone(), pieces(value.bounds(bounds), false, false, &mut bits)));
             }
+            // A text can depend on such values as well, as in `CASE WHEN x::INTEGER > 1 THEN ...`.
+            let mut results: Vec<Expr> = vec![];
+            if free > 0 && value.ty.is_text() {
+                let parts = value.find(|part| part.is_input() || !part.ty.is_text() && has_second_number(part));
+                results.extend(parts.into_iter().filter(|part| !part.is_input()).cloned());
+            }
+            for result in &results {
+                if !packing.is_packed(result) {
+                    packing.others.push((result.clone(), pieces(result.bounds(bounds), false, false, &mut bits)));
+                }
+            }
             for number in numbers(value) {
                 if packing.is_packed(&number) {
                     continue;
                 }
-                for input in number.inputs() {
+                for input in number.find(|part| part.is_input() || results.contains(part)).into_iter().filter(|part| part.is_input()) {
                     packing.add(input, bounds, &mut bits);
                 }
             }
@@ -359,9 +370,12 @@ fn text_of(input: &Expr) -> Option<&Expr> {
 /// Whether a value that isn't text should be packed as it is, and not what it's calculated from: if it's calculated from several values, or from one with a second number, such as the
 /// address of an error. Not if it can fail, because that only matters for rows that are left in the end. But there's no other way with an address, which can't stay.
 fn is_smaller_than_inputs(value: &Expr, bounds: &dyn Fn(usize) -> Bounds) -> bool {
-    let inputs = value.inputs();
-    let has_second_number = |input: &&Expr| matches!(&input.kind, ExprKind::OfText { function, .. } if function.has_second_number());
-    !value.ty.is_text() && (inputs.iter().any(has_second_number) || inputs.len() > 1 && !value.can_fail(bounds))
+    !value.ty.is_text() && (has_second_number(value) || value.inputs().len() > 1 && !value.can_fail(bounds))
+}
+
+/// Whether it's calculated from something with a second number.
+fn has_second_number(value: &Expr) -> bool {
+    value.inputs().iter().any(|input| matches!(&input.kind, ExprKind::OfText { function, .. } if function.has_second_number()))
 }
 
 fn has_errors(expr: &Expr) -> bool {

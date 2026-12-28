@@ -182,6 +182,10 @@ impl Stored {
         // That tells the columns of these rows apart from those of other rows.
         steps.about_input(Some(first), |steps| {
             let value = best.value.simplified(&known);
+            for part in value.find(|part| packing.is_packed(part) && !part.is_input()) {
+                let result = packing.input(steps, &mut load, part, part.bounds(&known));
+                steps.set_known(part, result);
+            }
             let numbers = if value.ty.is_text() { vec![value.clone(), value.rest()] } else { vec![value] };
             let values: Vec<Value> = numbers.iter().map(|number| {
                 let mut input = |steps: &mut Steps, input: &Expr| packing.input(steps, &mut load, input, input.bounds(&known));

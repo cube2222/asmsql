@@ -325,12 +325,9 @@ impl<'a> NumberedRows<'a> {
     }
 
     fn function(&mut self, steps: &mut Steps, number: usize) -> [Value; 2] {
-        if let Some(values) = self.functions[number].as_ref().and_then(|known| steps.reused(known)) {
-            return values;
-        }
-        let known = steps.remember(|steps| self.calculate(steps, &self.plan.functions[number]));
-        let values = known.value;
-        self.functions[number] = Some(known);
+        let mut known = self.functions[number].take();
+        let values = steps.once(&mut known, |steps| self.calculate(steps, &self.plan.functions[number]));
+        self.functions[number] = known;
         values
     }
 

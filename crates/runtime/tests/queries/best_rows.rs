@@ -71,7 +71,7 @@ fn random_groups() {
         let rows = *random.pick(&[0, 1, 2, 300, 3000, 9000]);
         let mut columns = columns(rows, seed);
         columns.push(TestColumn::new("id", Type::Int64, (0..rows as i64).map(Some).collect(), false));
-        let directory = Directory::new(&format!("best-rows-{seed}"));
+        let directory = Directory::new(&format!("best-of-groups-{seed}"));
         let setup = create_table(&columns, &directory.0);
         let (queries, others): (Vec<String>, Vec<String>) = (0..60).map(|_| random_query(&columns, &mut random)).unzip();
         let expected = expected(&setup, &others);
@@ -168,6 +168,31 @@ fn what_comes_after_worse_rows() {
         });
         assert_eq!(found, expected.collect::<Vec<_>>(), "{from}");
     }
+}
+
+/// Values that can fail, or that come from parsing a text, for which there's also the address of an error.
+#[test]
+fn values_that_can_fail() {
+    use runtime::{MemoryColumn, MemoryTable};
+    let texts: Vec<Option<String>> = (0..50).map(|row| Some(if row == 13 { "not a number, but long".into() } else { format!("{}", 1_000_000_000_000i64 + row) })).collect();
+    let numbers = |number: &dyn Fn(i64) -> i64| MemoryColumn::int64(&(0..50).map(number).collect::<Vec<_>>());
+    let columns = [("k", numbers(&|row| row % 3)), ("w", numbers(&|row| row)), ("s", MemoryColumn::text(&texts))];
+    let mut engine = engine();
+    engine.add("t", MemoryTable::new(columns.map(|(name, column)| (name.to_string(), column)).into()));
+    let run = |columns: &str, end: &str| -> Result<Vec<Vec<String>>, String> {
+        let result = engine.query(&format!("SELECT {columns} FROM t {end}")).map_err(|error| error.to_string())?;
+        Ok(result.rows.iter().map(|row| row.map(|value| value.map_or("NULL".into(), |value| value.to_string())).collect()).collect())
+    };
+    // The condition is never true, but that isn't known before.
+    let within = "CASE WHEN k * k = 3 AND arg_max(w * 4611686018427387904, w) > 3 THEN 1 END";
+    assert_eq!(run(within, "GROUP BY k").unwrap(), [["NULL"], ["NULL"], ["NULL"]]);
+    let too_large = "the result of a calculation or a cast is out of range for its type";
+    assert_eq!(run(&format!("{within}, arg_max(w * 4611686018427387904, w)"), "GROUP BY k").unwrap_err(), too_large);
+
+    let parsed = "arg_max(CASE WHEN s::BIGINT > 1000000000048 THEN s || '!' ELSE substring(s, 1, 14) END, w)";
+    assert_eq!(run(parsed, "WHERE w <> 13 GROUP BY k ORDER BY k").unwrap(), [["1000000000048"], ["1000000000049!"], ["1000000000047"]]);
+    assert_eq!(run(&format!("arg_max(CASE WHEN TRY_CAST(s AS BIGINT) IS NULL THEN 'none' ELSE s END, w), {parsed}"), "WHERE w <> 13 GROUP BY k ORDER BY k").unwrap()[1], ["1000000000049", "1000000000049!"]);
+    assert!(run(parsed, "WHERE w <= 13 GROUP BY k").unwrap_err().contains("cannot convert 'not a number, but long' to BIGINT"));
 }
 
 /// A better row can come again and again, and its text has to be copied each time. That must not take more and more memory.

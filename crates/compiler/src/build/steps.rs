@@ -79,7 +79,7 @@ impl Guards {
 
 /// Something that was calculated, and is kept outside of [`Steps`].
 pub struct Remembered<T> {
-    pub value: T,
+    value: T,
     /// If it could fail, where it was checked. Anywhere else, it can be wrong.
     guard: Option<Guard>,
 }
@@ -169,12 +169,9 @@ impl Steps {
     /// Adds the steps for an expression, unless it's known.
     pub fn expression(&mut self, expr: &Expr, column: &mut ColumnStep) -> Value {
         let key = key(expr);
-        // Something that couldn't fail is known everywhere.
-        if let Some(Known { value, guard, .. }) = self.known.get(&key)
-            && guard.is_none_or(|guard| guard == self.guards.current)
-        {
-            self.checks += guard.is_some() as usize;
-            return *value;
+        if let Some((value, can_fail)) = self.find_known(key).map(|known| (known.value, known.guard.is_some())) {
+            self.checks += can_fail as usize;
+            return value;
         }
         let checks = self.checks;
         let value = self.calculate(expr, column);
@@ -183,18 +180,29 @@ impl Steps {
         value
     }
 
-    /// Calculates something that's kept outside of this, for [`Steps::reused`].
-    pub fn remember<T>(&mut self, calculate: impl FnOnce(&mut Steps) -> T) -> Remembered<T> {
-        let checks = self.checks;
-        let value = calculate(self);
-        Remembered { value, guard: (self.checks > checks).then_some(self.guards.current) }
+    fn find_known(&self, key: ExprKey) -> Option<&Known> {
+        // Something that couldn't fail is known everywhere.
+        self.known.get(&key).filter(|known| known.guard.is_none_or(|guard| guard == self.guards.current))
     }
 
-    /// `None` if it has to be calculated again, because it was only checked in some of the rows that matter here. If it was checked in more of them, that's fine.
-    pub fn reused<T: Copy>(&mut self, known: &Remembered<T>) -> Option<T> {
-        let is_checked = known.guard.is_none_or(|guard| self.guards.is_within(guard));
-        self.checks += (is_checked && known.guard.is_some()) as usize;
-        is_checked.then_some(known.value)
+    /// For something that was calculated somewhere else.
+    pub fn set_known(&mut self, expr: &Expr, value: Value) {
+        self.known.insert(key(expr), Known { value, guard: None, input: None });
+    }
+
+    /// For something that's kept outside of this: what's there, or the result of `calculate` if there's nothing yet, or if it was only checked in some of the rows that
+    /// matter here. If it was checked in more of them, that's fine.
+    pub fn once<T: Copy>(&mut self, known: &mut Option<Remembered<T>>, calculate: impl FnOnce(&mut Steps) -> T) -> T {
+        if let Some(Remembered { value, guard }) = known
+            && guard.is_none_or(|guard| self.guards.is_within(guard))
+        {
+            self.checks += guard.is_some() as usize;
+            return *value;
+        }
+        let checks = self.checks;
+        let value = calculate(self);
+        *known = Some(Remembered { value, guard: (self.checks > checks).then_some(self.guards.current) });
+        value
     }
 
     fn calculate(&mut self, expr: &Expr, column: &mut ColumnStep) -> Value {
@@ -374,7 +382,7 @@ impl Steps {
     /// decided already can't fail in what comes after that. Anywhere else, all parts are calculated.
     fn condition(&mut self, expr: &Expr, column: &mut ColumnStep) -> Value {
         match &expr.kind {
-            ExprKind::And(parts) | ExprKind::Or(parts) => {
+            ExprKind::And(parts) | ExprKind::Or(parts) if self.find_known(key(expr)).is_none() => {
                 let is_or = matches!(expr.kind, ExprKind::Or(_));
                 let (first, others) = parts.split_first().expect("there are at least two");
                 let first = self.condition(first, column);

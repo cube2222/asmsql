@@ -37,7 +37,7 @@ They're in `local/`, which isn't checked in. `scripts/data.sh` makes the data, a
 
 - `data/tpch`, `data/tpcds`, `data/job`, `data/hits`: the benchmarks. `data/bench` has synthetic columns, and `data/reviews` and `data/csv` are for JSON and CSV.
 - `sqlstorm`: only `open` may be read.
-- `tools`: DataFusion, OctoSQL, PostgreSQL, and a DuckDB for the local CPU. Set `OCTOSQL_NO_TELEMETRY=1`, or OctoSQL sends usage data. Pass `-no-agent` to DuckDB.
+- `tools`: DataFusion, PostgreSQL, and a DuckDB for the local CPU. Pass `-no-agent` to DuckDB.
 
 ## Machines
 

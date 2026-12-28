@@ -25,11 +25,6 @@ if [ ! -x local/tools/bin/s5cmd ]; then
   curl -fsSL "https://github.com/peak/s5cmd/releases/download/v2.3.0/s5cmd_2.3.0_Linux-arm64.tar.gz" | tar -xz -C local/tools/bin s5cmd
 fi
 
-# Only for benchmarks on JSON and CSV. It sends usage data, unless OCTOSQL_NO_TELEMETRY=1 is set.
-if [ ! -x local/tools/bin/octosql ]; then
-  curl -fsSL "https://github.com/cube2222/octosql/releases/download/v0.13.0/octosql_0.13.0_linux_arm64.tar.gz" | tar -xz -C local/tools/bin octosql
-fi
-
 # Takes a few minutes, so the data is made at the same time.
 if [ ! -x local/tools/bin/datafusion-cli ]; then
   RUSTFLAGS="-C target-cpu=native" cargo install --quiet --locked --root local/tools --version "$datafusion_version" datafusion-cli &

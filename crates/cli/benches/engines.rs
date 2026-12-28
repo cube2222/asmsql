@@ -1,4 +1,4 @@
-//! Compares the engine with DuckDB and DataFusion, on different kinds of data. For JSON and CSV, also with OctoSQL:
+//! Compares the engine with DuckDB and DataFusion, on different kinds of data:
 //!
 //! ```sh
 //! cargo bench -p cli            # a few queries of different kinds, takes about 20 seconds
@@ -1377,34 +1377,6 @@ fn run_datafusion(query: &Query, runs: usize) -> Option<Vec<f64>> {
     (times.len() >= runs).then(|| times.split_off(times.len() - runs))
 }
 
-/// Only for JSON and CSV files, and `None` if it can't run the query. That's the time of the whole process, because it doesn't
-/// print any. It never has a file in memory, so it doesn't need to warm up.
-/// The query for OctoSQL, and the file that it reads.
-fn octosql_query(query: &Query) -> Option<(String, &Path)> {
-    let Source::Files(path) = &query.source else { return None };
-    if path.extension()? == "parquet" {
-        return None;
-    }
-    // It has a different name for this function, no quotes for names, and no dates.
-    let sql = query.sql.replace("length(", "len(").replace('"', "").replace("DATE ", "").replace("< 24", "< 24.0");
-    let sql = sql.replace("l_discount BETWEEN 0.05 AND 0.07", "l_discount >= 0.05 AND l_discount <= 0.07");
-    Some((sql.replace("{}", path.file_name()?.to_str()?), path))
-}
-
-fn run_octosql(query: &Query, runs: usize) -> Option<Vec<f64>> {
-    let (sql, path) = octosql_query(query)?;
-    let run = |_| {
-        let mut command = Command::new(data().join("../tools/bin/octosql"));
-        // Tables are files in the current directory. Without this, it sends statistics about its use.
-        command.args([&sql, "-o", "csv"]).current_dir(path.parent()?).env("OCTOSQL_NO_TELEMETRY", "1");
-        let start = Instant::now();
-        let output = command.output().ok()?;
-        output.status.success().then(|| start.elapsed().as_secs_f64() * 1000.0)
-    };
-    (0..runs).map(run).collect()
-}
-
-/// Also returns how many runs were for warming up.
 /// Measures a query again if something else uses the CPU meanwhile. Also returns how often that was.
 fn time_ours(query: &Query, engine: &mut Engine) -> (Times, usize) {
     let sql = query.over_files();
@@ -1602,11 +1574,10 @@ fn main() {
         }
         pause();
         let (datafusion, _) = others.times("datafusion-cli", &query.name, &datafusion_script(query, 1), |runs| run_datafusion(query, runs));
-        let octosql = octosql_query(query).and_then(|text| others.times("octosql", &query.name, &format!("{text:?}"), |runs| run_octosql(query, runs)).0);
-        let best = [Some(duckdb), datafusion, octosql].into_iter().flatten().map(|times| times.best).fold(f64::MAX, f64::min);
+        let best = datafusion.map_or(duckdb.best, |times| times.best.min(duckdb.best));
         let faster = best / ours.best;
-        let [datafusion, octosql] = [datafusion, octosql].map(|times| times.map_or("-".into(), |times| times.to_string()));
-        println!("| {} | {duckdb} | {datafusion} | {octosql} | {ours} | {faster:.1}x | {} |", query.name, compiling(query));
+        let datafusion = datafusion.map_or("-".into(), |times| times.to_string());
+        println!("| {} | {duckdb} | {datafusion} | {ours} | {faster:.1}x | {} |", query.name, compiling(query));
     }
     let (repeated, never_quiet) = (disturbed.iter().filter(|times| **times > 0).count(), disturbed.iter().filter(|times| **times == MOST_REPEATED).count());
     if repeated > 0 {
@@ -1624,7 +1595,7 @@ fn group_of(name: &str) -> &str {
 
 fn print_head() {
     println!("Best (median) of {RUNS} runs, in ms.\n");
-    println!("| Query | DuckDB | DataFusion | OctoSQL | Ours | Faster than the best one | Kernels |\n|---|---|---|---|---|---|---|");
+    println!("| Query | DuckDB | DataFusion | Ours | Faster than the best one | Kernels |\n|---|---|---|---|---|---|");
 }
 
 /// Runs each group of queries in a process of its own. After hundreds of other queries, some of them take up to 12% longer.

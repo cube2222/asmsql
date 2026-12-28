@@ -17,18 +17,21 @@
 //! if `local/data/reviews/books.json` or `local/data/csv/lineitem.csv` is missing. All times are wall-clock
 //! milliseconds: the best and the median run. Files are opened again for every run.
 //!
-//! A MacBook gets slower when it's hot, so there's a pause before each measurement, and the first
-//! query is repeated at the end. If its times differ a lot, the others can't be trusted either. It also
-//! needs a while to reach its full speed after a pause, so all engines first run a query a few times
+//! A MacBook gets slower when it's hot, so there's a pause before each measurement, until macOS doesn't slow it down
+//! anymore. If it still got too hot meanwhile, that's printed. The first query is repeated at the end. If
+//! its times differ a lot, the others can't be trusted either. It also needs a while to reach its full speed after a pause, so all engines first run a query a few times
 //! without measuring it, and more often if it's short.
 //!
 //! On Linux, files are first read again from the disk. How they got into the page cache can make a query 2.5 times slower.
 
+#[path = "engines/heat.rs"]
+mod heat;
 #[path = "engines/others.rs"]
 mod others;
 #[path = "engines/quiet.rs"]
 mod quiet;
 
+use heat::{cool_down, is_hot};
 use others::{Others, measure};
 use quiet::{MOST_REPEATED, Watch};
 use runtime::{Engine, MemoryColumn, MemoryTable, Options, Type, allow_many_files, give_memory_back, use_large_regions};
@@ -37,7 +40,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 const RUNS: usize = 9;
@@ -1413,7 +1416,10 @@ fn compare_with_stored(stored: &[(&Query, Times)]) -> (f64, usize) {
     // Very short ones are too inexact, because it only prints whole milliseconds.
     let candidates: Vec<_> = stored.iter().filter(|(_, times)| (20.0..300.0).contains(&times.best)).collect();
     let chosen: Vec<_> = candidates.iter().step_by(candidates.len().div_ceil(CHECKED).max(1)).collect();
-    let ratio = |(query, before): &&&(&Query, Times)| measure(before.best, |runs| run_duckdb(query, runs)).expect("it ran before").best / before.best;
+    let ratio = |(query, before): &&&(&Query, Times)| {
+        cool_down();
+        measure(before.best, |runs| run_duckdb(query, runs)).expect("it ran before").best / before.best
+    };
     let logarithms = chosen.iter().map(ratio).map(f64::ln).sum::<f64>();
     ((logarithms / chosen.len().max(1) as f64).exp(), chosen.len())
 }
@@ -1557,23 +1563,24 @@ fn main() {
                 }
             }
         }
-        let pause = || {
-            if cfg!(target_os = "macos") {
-                std::thread::sleep(Duration::from_millis(300));
-            }
-        };
-        pause();
+        cool_down();
         let (ours, times) = time_ours(query, &mut engine);
         disturbed.push(times);
+        let mut hot = if is_hot() { vec!["ours"] } else { vec![] };
         give_memory_back();
-        pause();
+        cool_down();
         let (duckdb, is_stored) = others.times("duckdb", &query.name, &format!("{:?}", duckdb_script(query, 1)), |runs| run_duckdb(query, runs));
         let duckdb = duckdb.expect("it can run everything");
         if is_stored {
             stored.push((query, duckdb));
         }
-        pause();
+        hot.extend(is_hot().then_some("DuckDB"));
+        cool_down();
         let (datafusion, _) = others.times("datafusion-cli", &query.name, &datafusion_script(query, 1), |runs| run_datafusion(query, runs));
+        hot.extend(is_hot().then_some("DataFusion"));
+        if !hot.is_empty() {
+            eprintln!("{}: the machine got too hot while measuring {}", query.name, hot.join(", "));
+        }
         let best = datafusion.map_or(duckdb.best, |times| times.best.min(duckdb.best));
         let faster = best / ours.best;
         let datafusion = datafusion.map_or("-".into(), |times| times.to_string());

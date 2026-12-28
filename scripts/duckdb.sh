@@ -40,11 +40,11 @@ if [ "$(uname)" = Linux ]; then
     -DCMAKE_AR="$(command -v "llvm-ar-$llvm")" -DCMAKE_RANLIB="$(command -v "llvm-ranlib-$llvm")")
 fi
 
-# The profile would add -march=armv8-a and -mtune=generic.
+# The `+` is for the bash of macOS, where an empty array counts as unset. The profile would add -march=armv8-a and -mtune=generic.
 jobs=$(getconf _NPROCESSORS_ONLN)
 cmake -S "$here/src" -B "$here/build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
   -DNATIVE_ARCH=1 -DDUCKDB_OPTIMIZATION_PROFILE=NONE -DCMAKE_LTO=thin -DCMAKE_LTO_JOBS="$jobs" -DBUILD_UNITTESTS=0 \
-  -DDUCKDB_EXTENSION_CONFIGS="$here/extensions.cmake" -DOVERRIDE_GIT_DESCRIBE="v$version" "${options[@]}"
+  -DDUCKDB_EXTENSION_CONFIGS="$here/extensions.cmake" -DOVERRIDE_GIT_DESCRIBE="v$version" ${options[@]+"${options[@]}"}
 ninja -C "$here/build" -j "$jobs" shell
 
 install "$here/build/duckdb" "$tools/bin/duckdb"

@@ -63,7 +63,7 @@ job() {
   mkdir -p "$data/job/queries" "$data/job/csv"
   curl -fsSL https://github.com/gregrahn/join-order-benchmark/archive/refs/heads/master.tar.gz | tar -xz -C "$data/job/queries" --strip-components 1
   download https://event.cwi.nl/da/job/imdb.tgz "$data/job/imdb.tgz"
-  tar -xzf "$data/job/imdb.tgz" -C "$data/job/csv" --wildcards '*.csv'
+  tar -xzf "$data/job/imdb.tgz" -C "$data/job/csv"
   # The files have no names of columns, so these come from the schema. Without the keys, it takes less memory.
   {
     sed 's/ PRIMARY KEY//' "$data/job/queries/schema.sql"

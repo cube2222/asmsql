@@ -770,20 +770,27 @@ pub fn expected(setup: &str, queries: &[String]) -> Vec<Vec<Row>> {
 
 /// Runs queries, which may fail, and returns the rows of each.
 pub fn results(setup: &str, queries: &[String]) -> Vec<Result<Vec<Row>, String>> {
+    outputs(setup, queries).into_iter().map(|output| output.map(|output| rows_of(&output))).collect()
+}
+
+/// The rows that DuckDB has printed.
+pub fn rows_of(output: &str) -> Vec<Row> {
+    let cell = |cell: &str| (cell != "NULL").then(|| Cell::parse(cell));
+    records(output).into_iter().map(|record| record.iter().map(|text| cell(text)).collect()).collect()
+}
+
+/// What DuckDB prints for each query, or its error.
+pub fn outputs(setup: &str, queries: &[String]) -> Vec<Result<String, String>> {
     const END: &str = "end of a query";
     // Marks the end of each query in the results as well as in the errors.
     let script: String = queries.iter().map(|q| format!("{q};\nSELECT '{END}';\nSELECT error('{END}');\n")).collect();
     let (output, errors) = duckdb_with_errors(&format!("{setup}{script}"));
-    let cell = |cell: &str| (cell != "NULL").then(|| Cell::parse(cell));
     let (output_end, error_end) = (format!("{END}\n"), format!("Invalid Input Error: {END}\n"));
     let last = errors.lines().last().unwrap_or_default().to_string();
     let (outputs, errors) = (output.split_terminator(&output_end), errors.split_terminator(&error_end));
     let results: Vec<_> = outputs
         .zip(errors)
-        .map(|(output, error)| {
-            let rows = records(output).into_iter().map(|record| record.iter().map(|text| cell(text)).collect()).collect();
-            if error.trim().is_empty() { Ok(rows) } else { Err(error.trim().to_string()) }
-        })
+        .map(|(output, error)| if error.trim().is_empty() { Ok(output.to_string()) } else { Err(error.trim().to_string()) })
         .collect();
     assert_eq!(results.len(), queries.len(), "DuckDB has stopped: {last}");
     results

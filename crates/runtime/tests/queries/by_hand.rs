@@ -1,5 +1,5 @@
 //! Queries over realistic data that somebody wrote to try things out, with one file for each topic in `by_hand/`. All of them return the same as in DuckDB, apart from
-//! the order of the rows.
+//! the order of the rows. What DuckDB returned is [stored](super::stored), so only new queries need it.
 //!
 //! To add one, write it into one of the files, or into a new one. Between two queries, there's a line with only a `;`.
 //!
@@ -8,7 +8,10 @@
 //! - If we differ from DuckDB on purpose, a line before the query says how to write the same for DuckDB: `-- DuckDB: btrim(x, '-') → trim(x, '-')`. If that's not possible,
 //!   the query belongs into one of the other tests, with the result that we expect.
 
-use super::common::{Directory, check_any_order, duckdb, results};
+use super::{
+    common::check_any_order,
+    stored::{stored_files, stored_results},
+};
 use runtime::{Engine, Options};
 use std::{
     collections::HashMap,
@@ -30,7 +33,7 @@ fn for_both(text: &str) -> [String; 2] {
 }
 
 /// Files with lists. DuckDB makes them from the tables of TPC-H and the films.
-fn tables_with_lists(data: &Path, folder: &Path) -> Vec<PathBuf> {
+fn tables_with_lists(data: &Path) -> Vec<PathBuf> {
     let table = |name: &str| format!("read_parquet('{}/{name}.parquet')", data.display());
     let (orders, lines, customer, nation) = (table("tpch/tables/orders"), table("tpch/tables/lineitem"), table("tpch/tables/customer"), table("tpch/tables/nation"));
     let (title, movie_keyword, keyword, movie_companies) = (table("job/title"), table("job/movie_keyword"), table("job/keyword"), table("job/movie_companies"));
@@ -64,31 +67,32 @@ fn tables_with_lists(data: &Path, folder: &Path) -> Vec<PathBuf> {
             ) ON c_nationkey = n_nationkey ORDER BY n_name"
         )),
     ];
-    let files = tables.each_ref().map(|(name, _, _)| folder.join(format!("{name}.parquet")));
-    let script = tables.iter().zip(&files).map(|((_, version, query), file)| format!("COPY ({query}) TO '{}' (PARQUET_VERSION V{version});\n", file.display()));
-    duckdb(&script.collect::<String>());
-    files.to_vec()
+    let file = |folder: &Path, name: &str| folder.join(format!("{name}.parquet"));
+    let script = |folder: &Path| tables.iter().map(|(name, version, query)| format!("COPY ({query}) TO '{}' (PARQUET_VERSION V{version});\n", file(folder, name).display())).collect();
+    let folder = stored_files("lists", script);
+    tables.iter().map(|(name, _, _)| file(&folder, name)).collect()
 }
 
-/// Makes these tables ready for us, and returns how to do that in DuckDB. New files go into the folder.
-fn open(tables: &str, made: &Path) -> (Engine, String) {
+/// Makes these tables ready for us, and returns how to do that in DuckDB, and the files.
+fn open(tables: &str) -> (Engine, String, Vec<PathBuf>) {
     let data = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../local/data").canonicalize().unwrap();
     let all_in = |folder: &str| std::fs::read_dir(data.join(folder)).unwrap().map(|file| file.unwrap().path()).filter(|file| file.extension().is_some_and(|extension| extension == "parquet"));
-    let files: Vec<PathBuf> = match tables {
+    let mut files: Vec<PathBuf> = match tables {
         "hits" => vec![data.join("hits/hits_0.parquet")],
-        "lists" => all_in("tpch/tables").chain(tables_with_lists(&data, made)).collect(),
+        "lists" => all_in("tpch/tables").chain(tables_with_lists(&data)).collect(),
         "tpch" => all_in("tpch/tables").collect(),
         _ => all_in(tables).collect(),
     };
+    files.sort();
     let mut engine = Engine::new(Options { threads: 3, ..Default::default() });
     let mut setup = String::new();
-    for file in files {
+    for file in &files {
         let name = if tables == "hits" { "hits" } else { file.file_stem().unwrap().to_str().unwrap() };
-        engine.add(name, engine.open(&[&file]).unwrap());
+        engine.add(name, engine.open(&[file]).unwrap());
         // The texts of ClickBench aren't marked as such.
         setup += &format!("CREATE VIEW {name} AS SELECT * FROM read_parquet('{}', binary_as_string = true);\n", file.display());
     }
-    (engine, setup)
+    (engine, setup, files)
 }
 
 /// With `BY_HAND=lists`, only one of the files.
@@ -100,15 +104,14 @@ fn by_hand() {
     files.retain(|file| only.as_ref().is_none_or(|only| file.file_stem().unwrap() == &only[..]));
     files.sort();
     assert!(!files.is_empty(), "there's no such file");
-    let made = Directory::new("by_hand");
     let (mut wrong, mut all) = (vec![], HashMap::new());
     for file in files {
         let text = std::fs::read_to_string(&file).unwrap();
         let tables = text.lines().find_map(|line| line.strip_prefix("-- Tables: ")).unwrap_or("tpch");
-        let (engine, setup) = &*all.entry(tables.to_string()).or_insert_with(|| open(tables, &made.0));
+        let (engine, setup, files) = &*all.entry(tables.to_string()).or_insert_with(|| open(tables));
         let queries: Vec<[String; 2]> = text.split("\n;\n").map(for_both).collect();
         let theirs: Vec<String> = queries.iter().map(|[_, theirs]| theirs.clone()).collect();
-        for ([query, _], expected) in queries.iter().zip(results(setup, &theirs)) {
+        for ([query, _], expected) in queries.iter().zip(stored_results(setup, files, &theirs)) {
             let compare = || match (engine.query(query), expected) {
                 (Ok(ours), Ok(expected)) => check_any_order(query, &ours, &expected),
                 (ours, theirs) => panic!("{query}: ours: {:?}, DuckDB: {:?}", ours.err().map(|error| error.to_string()), theirs.err()),

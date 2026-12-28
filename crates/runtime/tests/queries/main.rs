@@ -38,6 +38,7 @@ mod s3;
 mod s3_server;
 mod sets;
 mod slow_storage;
+mod stored;
 mod string_agg;
 mod subqueries;
 mod text;

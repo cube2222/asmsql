@@ -176,6 +176,8 @@ Its weak spot is a huge first value: with 1e15 among values around 0, the error 
 | `stddev` | 1 | 27 | 7 |
 | | 1M | 78 | 27 |
 
+**It's also more exact.** In a simulation, we compared the intercept of 2 to 29 pairs with exact fractions, where the values of `x` were close together and far from 0. The largest error was 2e-12, and 7e-10 with the usual way.
+
 **If all values are the same, there's no correlation,** and that has to be certain. So the number that distances start from is exactly that value then. An average of 0.1 is only close to 0.1, but adding the average distance to it once more gives the value itself.
 
 **`median` sorts by the key and the value.** With few groups, a sample shows which rows are close to the middle, and only these are sorted. (More on [quantiles](20261228-grouping-and-sorting.md#quantiles)) The other way is to group by both first, and count. With 8M rows on 4 threads, sorting took 60 to 70 ms of CPU time for whole numbers, and up to 245 for floats. Grouping took 95 before anything was sorted. It only wins with few different pairs, such as 17 ms for 1,000 of them. We don't do that yet. (2026-12-25)

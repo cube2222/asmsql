@@ -212,6 +212,20 @@ So neither says much about frames, and tests and benchmarks for them have to be 
 | | | 50 | 1133 | 761 | 416 |
 | | By time | 10 | 371 | 122 | 85 |
 
+**Other queries with a best row:**
+
+| | Groups | DuckDB | Ours |
+|---|---|---|---|
+| `DISTINCT ON`, 10 columns | 100 | 188 | 20 |
+| | 100,000 | 457 | 40 |
+| | 4.3M | 1045 | 97 |
+| `arg_max(a, t)` | 100 | 28 | 11 |
+| | 100,000 | 59 | 20 |
+| | 4.3M | 106 | 38 |
+| Four of them, two with text | 100 | 97 | 44 |
+| | 100,000 | 201 | 82 |
+| | 4.3M | 408 | 107 |
+
 - **Reading large rows again** is only worth it from about 100 bits of other values on. Below that, groups keep them. Around that size, it hardly matters.
 - **A bit for each row** says what to read. With a hash map from row groups to bits, and on one thread, setting 4.3M of them took about 50 ms, more than the grouping itself. A flat bitmap that all threads fill takes hardly any time.
 - **Rows of a join** can't be read again. With 10 columns, grouping still takes 8 to 27% less time than sorting. With 47 columns and 4.3M groups, it needed more than 16 GB, because every row is copied before the groups of all threads are merged. Sorting needed less.

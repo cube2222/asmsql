@@ -54,7 +54,7 @@ A number of microseconds since midnight, with 64 bits. Adding an interval goes a
 
 **Tests:** each function against DuckDB for random dates from the year 1 to 9999, with the last and first day of months, leap years, and moments before 1970. Time zones for every hour of several years, in zones with odd offsets such as `Asia/Kathmandu`, and with rules that changed.
 
-**State:** steps 1 to 4 are built. (2026-12-28) Next is step 5.
+**State:** steps 1 to 5 are built. (2026-12-28) Next are intervals that keep the parts they were written with, and then the clean-up.
 
 ## What was changed on the way
 
@@ -176,3 +176,32 @@ On the remote machine with 8 cores, next to other jobs, on 2026-12-28. The first
 - **A format is as fast as a cast now,** or faster, because it doesn't have to find out whether there's a fraction or a `Z`.
 - **DuckDB's lists of formats** are slow if the first one often doesn't fit, probably because it makes an error message each time.
 - **With a dictionary,** which most files have for dates, each text is only read once, and all of these take about 10 ms of CPU time. DuckDB needs 150 to 270.
+
+## Times of a day
+
+**How it works:** `TIME` is a number of microseconds since midnight, with 64 bits, from 0 to 24:00. So comparing, grouping, sorting and joining needed nothing new.
+
+- **From a timestamp,** it's what's left after the days, in local time if there's a zone. **With an interval,** it's a sum that goes around midnight, and days and months only matter if they're null. **Next to a date or a timestamp,** it's an interval itself.
+- **Parquet files** have it with 32 bits and milliseconds, or with 64 bits and microseconds or nanoseconds. The first ones are widened while they're read. The unit is changed at the end, as for timestamps, so that all encodings work the same.
+- **In CSV and JSON files,** the kernel for the time of a timestamp also reads it alone.
+
+**What was decided on the way:**
+
+- **`10:20` without seconds stays text in files,** because it could also be minutes and seconds, or the result of a game. DuckDB makes it a `TIME`.
+- **A value with a date or an offset in a `TIME` column of a file is an error,** for the same reason as an offset in a `TIMESTAMP` column. The cast `'2024-03-05 10:20+02'::TIME` works, and returns 10:20.
+- **`TIME - TIME`, `strftime`, `to_char` and `date_trunc` work,** which DuckDB doesn't have. An average is a `TIME`, as in DuckDB.
+- **`current_time` has no time zone,** because there's no `TIMETZ`.
+
+**Measured** like the formats above, with 5M timestamps in random order, or 2M rows for CSV, in ms:
+
+| | Ours | DuckDB | CPU time, ours | DuckDB |
+|---|---|---|---|---|
+| `max(t::TIME)` | 5.1 | 17 | 11 | 47 |
+| `count(*)` with `t::TIME BETWEEN '09:30' AND '17:00'` | 3.9 | 14 | 12 | 44 |
+| Groups by `extract(hour FROM t::TIME)` | 9.1 | 27 | 27 | 74 |
+| `max(t::TIME + INTERVAL '90 minutes')` | 6.8 | 22 | 15 | 52 |
+| `max(t::TIME::VARCHAR)` | 22.5 | 59 | 62 | 183 |
+| `max(text::TIME)` | 36.1 | 68 | 95 | 233 |
+| `max(time)` from CSV | 15.2 | 54 | 26 | 115 |
+
+**Dates after 9999 and before the year 1** can be read now as we print them, such as `10000-02-29` and `0044-03-15 (BC)`, up to the ends of what fits. PostgreSQL's `BC` works for dates as well.

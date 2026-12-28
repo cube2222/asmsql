@@ -172,6 +172,8 @@ We follow RE2, as DuckDB does, with two exceptions: letters are about Unicode, a
 | `CAST(15901 AS DATE)`, a date plus a `BIGINT` | Error | Error | Works | Works |
 | `'2024-01-31 10:00:00+02:00'::TIMESTAMP` | 10:00 | 10:00 | **08:00, in UTC** | 10:00 |
 | `'2024-01-31 24:00:00'` | Works | Works | Error | Error |
+| `'10000-02-29'::DATE` | Works | Works | **Error** | Works |
+| `'0044-03-15 (BC)'::DATE`, or with `BC` | Both | Only the first one | Error | Both |
 | Nanoseconds in Parquet files | - | Kept | Kept | Kept, as `TIMESTAMP_NS` |
 | Nanoseconds cast to `DATE` or `TIMESTAMP` | - | Closest | Towards zero | Rounded down |
 

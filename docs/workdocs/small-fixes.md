@@ -2,6 +2,10 @@
 
 **Goal:** fix what was found while the documents were cleaned up on 2026-12-28. Each one is small, and gets a test that fails without it.
 
+**Confirmed:**
+
+9. **Names from `WITH` that are used twice double the time for planning on each level.** With `t1 AS (... FROM t0 AS p JOIN t0 AS q ...)`, `t2` the same over `t1` and so on, 18 levels take 2.9 s, and 20 take 12.6. `Source::new` in `front_end/tables.rs` makes the `Body` of a name again for each use, also for all names within. The planner had the same problem, and `results_that_are_read_twice_on_many_levels` tests that.
+
 **Seen in the code or in old notes, but not checked:**
 
 - `shared` in `runtime/src/kernels.rs` holds a lock while it generates a kernel, so threads that need another one wait.

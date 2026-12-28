@@ -45,7 +45,9 @@ In expressions, the first of these that's possible is taken:
 1. **A constant,** for a value or `EXISTS` that doesn't depend on the query around it.
 2. **More tables in the join,** if the subquery only chooses, calculates and filters rows. `EXISTS` becomes a link that says whether there's a match.
 3. **A table grouped by its own keys,** if only equalities connect it. `(SELECT max(y) FROM b WHERE b.k = a.k)` becomes a join with `SELECT k, max(y) FROM b GROUP BY k`.
-4. **A table for all different values that the outer rows have.** These rows are stored first, and everything in the subquery is grouped by the values. If there's an `unnest`, lists and texts get a [number](../../crates/compiler/src/front_end/numbers.rs) first, and everything is grouped by that. Otherwise, a list would be hashed and copied once for each of its own values. If `EXISTS` or `IN` only look for something in a list, each row gets a number, because finding equal lists would take longer.
+4. **A table for all different values that the outer rows have.** These rows are stored first, and everything in the subquery is grouped by the values.
+
+**Subqueries with an `unnest` go by [numbers](../../crates/compiler/src/front_end/numbers.rs),** and not by the lists and texts from the outer rows. Otherwise, a list would be hashed and copied once for each of its own values. Each different list gets a number, so that equal ones are only calculated once. If `EXISTS` or `IN` just look for something in a list, each row gets one instead, because [finding equal lists would take longer](../research/20261228-joins-and-subqueries.md#over-a-list-from-the-outer-row).
 
 Those in `FROM` also become tables in the join, or one of their own.
 

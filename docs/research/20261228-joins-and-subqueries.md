@@ -146,6 +146,8 @@ A subquery that groups 10M rows by 1M keys, in ms, by how many of the keys the o
 - **DuckDB numbers the outer rows,** but only if one of the values is a list. ([`PerformDuplicateElimination`](https://github.com/duckdb/duckdb/blob/v2.0.1/src/planner/binder/query_node/plan_subquery.cpp)) So a list that's in many rows is calculated again for each.
 - **For long texts, it still has the problem.** `count(DISTINCT w)` over the 40,000 words of a text took 71 s and 5.7 GB. For 10,000, it was 138 ms, and ours takes 4.
 - **We number the different values instead,** so equal ones are only calculated once. That costs looking up each list twice per outer row.
+- **Subqueries within each other** can use the same number. Subtracting the smallest value of a list from each of its 10,000 values takes 4 ms and 30 MB, and DuckDB 503 ms and 3 GB.
+- **If one needs all pairs of values,** each of them still gets a copy of the list. With 5,000 values, that's 69 ms and 223 MB, and with 10,000, 2 s and 806 MB. DuckDB needs 0.8 s and 3.9 GB for the latter. We don't know why the time grows that much there.
 
 **Which one is better depends on how many are equal.** For 1.5M lists with 3 values each, in ms:
 

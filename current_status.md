@@ -29,6 +29,7 @@ This is for whoever continues this session, also after a compaction. Kuba leaves
    - **After the pause, before step 10:** SQLStorm with 1,000 random queries, which takes 30 to 40 minutes on a quiet machine.
      - **Open until then:** in the last run, only our engine had a result for 37 of the 1,000 queries, and we [don't know why](research/20261225-benchmark-results.md#with-all-of-the-optimizers-rules) for 35 of them. DuckDB can be too slow, run out of memory, or reject the query. Of the two that we may read, one is a syntax error in DuckDB, and the other one runs out of memory. The script prints the reasons as totals now. Write them into the benchmark results, and don't call it "only finishes in our engine" before that.
 10. **[Two experiments with stored results](research/20261226-stored-results.md#plan-two-experiments),** after the pause: passing them on without storing them, and possibly kernels that work directly on rows. (Kuba, 2026-12-26)
+11. **`LIKE` with a pattern that's calculated,** at the end. (Kuba, 2026-12-28) An example is `path NOT LIKE '%,' || id || ',%'`, which recursions often use to avoid cycles. So far, the pattern has to be a constant.
 
 **SQLStorm** (`scripts/sqlstorm.py`) works as a test and benchmark by now. A run needs up to 10 GB of memory, so it needs a quiet machine.
 

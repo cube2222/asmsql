@@ -661,7 +661,9 @@ impl Ways {
                 let sort = SortOptions { part_size: *random.pick(&[100, 1 << 12]), large_texts: 20, ..Default::default() };
                 (groups, sort, *random.pick(&[Filtering::First, Filtering::Together, Filtering::Adaptive, Filtering::AnyOrder]))
             };
-            (name, Engine::new(Options { threads: 1 + i % 3, query_memory: 1 << 30, optimizer, joins, rounds, groups, sort, filtering, ..Default::default() }))
+            // Each partition reserves room for many groups, most of which it never uses.
+            let query_memory = if i == 0 { 1 << 30 } else { 4 << 30 };
+            (name, Engine::new(Options { threads: 1 + i % 3, query_memory, optimizer, joins, rounds, groups, sort, filtering, ..Default::default() }))
         };
         let mut engines: Vec<(String, Engine)> = options.into_iter().enumerate().map(engine).collect();
         let (last, others) = engines.split_last_mut().unwrap();
@@ -717,18 +719,21 @@ fn message(error: Box<dyn std::any::Any + Send>) -> String {
 /// What DuckDB returns for a query.
 struct Expected {
     rows: Result<Vec<Row>, String>,
-    /// If something can't be converted, or a subquery has several rows for a value, what it would return with null, or with just any of the rows. We can leave out such an
-    /// error where nothing needs the value, but then it doesn't matter either what it is.
-    without_errors: Option<Vec<Row>>,
+    /// If something can't be converted, or a subquery has several rows for a value, what it would return with just any of the rows, and with null or a number for what
+    /// fails. We can leave out such an error where nothing needs the value, but then it doesn't matter either what it is. For example, `count` may count it or not.
+    without_errors: Vec<Vec<Row>>,
 }
 
 fn in_duckdb(setup: &str, queries: &[String]) -> Vec<Expected> {
     let all = results(setup, queries);
     let is_about_row = |rows: &Result<Vec<Row>, String>| rows.as_ref().is_err_and(|error| error.contains("More than one row returned by a subquery") || error.contains("Could not convert"));
-    let without_errors = |query: &String| query.replace(" CAST(CASE", " TRY_CAST(CASE").replace("(CAST(CASE", "(TRY_CAST(CASE");
-    let again: Vec<String> = queries.iter().zip(&all).filter(|(_, rows)| is_about_row(rows)).map(|(query, _)| without_errors(query)).collect();
-    let mut again = results(&format!("{setup}SET scalar_subquery_error_on_multiple_rows = false;\n"), &again).into_iter();
-    all.into_iter().map(|rows| Expected { without_errors: if is_about_row(&rows) { again.next().expect("it's one of these").ok() } else { None }, rows }).collect()
+    let with_null = |query: &String| query.replace(" CAST(CASE", " TRY_CAST(CASE").replace("(CAST(CASE", "(TRY_CAST(CASE");
+    let with_number = |query: &String| ["'no'", "'outside'", "'a key'"].iter().fold(query.clone(), |query, fails| query.replace(fails, "'7'"));
+    let failing = || queries.iter().zip(&all).filter(|(_, rows)| is_about_row(rows)).map(|(query, _)| query);
+    let setup = format!("{setup}SET scalar_subquery_error_on_multiple_rows = false;\n");
+    let mut again = [failing().map(with_null).collect::<Vec<_>>(), failing().map(with_number).collect()].map(|queries| results(&setup, &queries).into_iter());
+    let mut without_errors = |rows: &Result<Vec<Row>, String>| -> Vec<Vec<Row>> { if is_about_row(rows) { again.iter_mut().filter_map(|again| again.next().expect("it's one of these").ok()).collect() } else { vec![] } };
+    all.into_iter().map(|rows| Expected { without_errors: without_errors(&rows), rows }).collect()
 }
 
 /// A random query as PostgreSQL takes it. Comments say where the parts of joins are that it doesn't have.
@@ -844,9 +849,16 @@ fn compare(ways: &Ways, tables: &[Vec<TestColumn>], setup: &str, seed: u64, quer
                     continue;
                 }
             };
-            let expected = match (&expected, &ours) {
-                (Expected { without_errors: Some(rows), .. }, Ok(_)) => &Ok(rows.clone()),
-                (Expected { rows, .. }, _) => rows,
+            let expected = match (&expected.without_errors[..], &ours) {
+                (all @ [first, ..], Ok(ours)) => {
+                    let sorted = |mut rows: Vec<Row>| {
+                        rows.sort();
+                        rows
+                    };
+                    let ours = sorted(cells(ours));
+                    &Ok(all.iter().find(|rows| sorted(rows.to_vec()) == ours).unwrap_or(first).clone())
+                }
+                _ => &expected.rows,
             };
             match (expected, ours) {
                 (Ok(_), Err(runtime::Error::Compiler(compiler::Error::Unsupported(reason)))) => {

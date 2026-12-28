@@ -152,5 +152,27 @@ On the remote machine with 8 cores, next to other jobs, on 2026-12-28. The first
 - **`to_date` and `to_timestamp` take the formats of PostgreSQL or of C,** depending on whether there's a `%`, which is what DataFusion has. The same goes for `to_char`.
 - **A text has to fit as a whole.** PostgreSQL's `to_date('2024-03-05 extra', 'YYYY-MM-DD')` ignores the rest, and a day that's missing is the first one.
 - **`YYYY-MM-DDTHH24:MI` is what it looks like.** PostgreSQL reads `DDTH` as the day with an ending, and prints `2024-03-05THH24:06`.
-- **An offset in a text is ignored if the type has no time zone,** also in columns of CSV and JSON files that are read as `TIMESTAMP`. Until now, `'2024-07-01 12:00+02'::TIMESTAMP` was 10:00. The coordinator decided this one.
+- **An offset in a text is ignored if the type has no time zone,** also in columns of CSV and JSON files that are read as `TIMESTAMP`. `'2024-07-01 12:00+02'::TIMESTAMP` is 12:00 now, as in PostgreSQL and DuckDB. Until now, it was 10:00.
 - **Left out:** formats that aren't constants, abbreviations such as `CEST` (`TZ`), Roman numerals (`RM`), `BC` and `AD`, `Y,YYY`, `IDDD`, `FX` and `TM`, and `to_char` for intervals and numbers. All of them are errors.
+
+**Tests:** 600 random formats with random moments, written in several ways and with mistakes in them. The kernel, the same code in an interpreter and the simple version have to agree, and return what was written. Whole queries are compared with DuckDB. That found one [bug there](../other_engine_bugs.md#strptime-ignores-the-weekday-next-to-a-week).
+
+**Measured** on the remote machine with 8 cores, next to many other jobs, on 2026-12-28. The file has 5M rows and no dictionaries, and each query is the `max` of what's read. The best of several runs, in ms of CPU time, because the time on the clock depended too much on the other jobs. DuckDB is 2.0.1 from its website:
+
+| Texts such as | First version | Now | DuckDB |
+|---|---|---|---|
+| Only `max(length(text))` | 53 | 57 | 140 |
+| `2024-03-05 16:06:07` | 131 | 98 | 320 |
+| The same with `::TIMESTAMP` | 107 | 111 | 274 |
+| `05.03.2024` | 70 | 63 | 237 |
+| `3/5/2024` | 126 | 105 | 265 |
+| `05 Mar 2024` | 69 | 64 | 343 |
+| `05/Mar/2024:16:06:07 +0000` | 167 | 130 | 460 |
+| `20240305` | 58 | 56 | 223 |
+| `3/5/2024 4:06 PM` | 226 | 163 | 387 |
+| `3/5/2024` with two formats, of which the second one fits | 176 | 156 | 2442 |
+
+- **The first version** read one part after the other in both ways, with a load and a comparison for each digit. Vectors and the bits for digits take a third to a half off what's left after reading the texts themselves.
+- **A format is as fast as a cast now,** or faster, because it doesn't have to find out whether there's a fraction or a `Z`.
+- **DuckDB's lists of formats** are slow if the first one often doesn't fit, probably because it makes an error message each time.
+- **With a dictionary,** which most files have for dates, each text is only read once, and all of these take about 10 ms of CPU time. DuckDB needs 150 to 270.

@@ -52,6 +52,7 @@ Agents only edit this section. A new rule replaces an old one where possible.
 
 - The main agent works in the main folder. Only subagents have workspaces, from `scripts/add_workspace.sh`.
 - Builds, tests and benchmarks go through `scripts/heavy.sh`. It runs as many at once as fit into memory: two with 16 GB, four with 32.
+- Up to four subagents that build code work at the same time, one for each job that `scripts/heavy.sh` allows. With more, they mostly wait for each other. Agents that only read and write documents don't count. Agents that would change the same files run one after the other.
 - Within one folder, only run one cargo command at a time, and don't change code meanwhile. A second one would only wait for the first.
 - Subagents never change a commit that they've passed on, and never push.
 - A wrong estimate may make a query slower, but never its result wrong. And no optimization may make a query fail that would work as it's written.

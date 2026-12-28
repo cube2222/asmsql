@@ -247,8 +247,14 @@ impl Joins {
                 table: stored,
                 condition: self.pair_filter(&link.rest, stored, last, table, finished),
                 keeps_all: !is_right_last || link.kind == LinkKind::Full,
-                is_single: link.kind == LinkKind::Single,
+                is_single: self.has_single_row(self.tables[link.right].side),
             });
+        }
+        // If the right side of such a link has several tables, each of them can be the one with several matches.
+        for table in (0..self.tables.len()).filter(|table| *table != last && self.has_single_row(self.tables[*table].side)) {
+            if !copied.iter().any(|link| link.table == table) {
+                copied.push(CopiedLink { table, condition: None, keeps_all: false, is_single: true });
+            }
         }
         // Rows of a table are copied after those of the one that looks it up, and of all others that its range depends on.
         let parents = finished.iter().filter(|finished| finished.stage.table != last).flat_map(|finished| finished.matches.iter().map(|table| (finished.stage.table, *table)));
@@ -268,6 +274,11 @@ impl Joins {
             }
         }
         (copied, covered)
+    }
+
+    /// Whether it's an error if a row has several matches on a side.
+    fn has_single_row(&self, side: Option<usize>) -> bool {
+        self.links_around(side).any(|link| self.links[link].kind == LinkKind::Single)
     }
 
     /// The stored table whose rows without a match have to be added after the last stage.

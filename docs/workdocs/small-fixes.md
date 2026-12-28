@@ -22,7 +22,7 @@
 
 **Gaps in the tests:**
 
-- 26 mistakes on purpose never ran in the code for stored tables of joins: nulls and texts in stored columns, places of rows, the Bloom filter while it's built, copies of matches, and skipping by whole tables.
+- 26 mistakes on purpose never ran in the code for stored tables of joins: nulls and texts in stored columns, places of rows, the Bloom filter while it's built, copies of matches, and skipping by whole tables. A script with 32 such mistakes is in `local/experiments/stored_joins/mutate.py`, but it never ran.
 - Broken files were never read on macOS.
 - `expressions::` fails with some other seeds, also before these fixes, such as `EXPRESSION_SEED=1001`, `3003`, `4004` and `5005`. In those that we looked at, the test was wrong: `x * 8 IS DISTINCT FROM 10` can't fail with us, because the constant moves to the other side, and we check some moments for overflow where DuckDB has more bits.
 - `sets::` alone needs more than the 7 GB that `heavy.sh` allows, because `grouping_sets::many_groups` takes 3 GB and runs next to others.

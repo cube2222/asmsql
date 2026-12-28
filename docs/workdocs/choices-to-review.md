@@ -17,6 +17,9 @@ What Kuba agrees to moves to [clarifications.md](../clarifications.md), and this
 - **`~` comes after `||`, like `LIKE`,** as in DuckDB and DataFusion. In PostgreSQL, `~` comes first, so `'ab' ~ 'a' || 'b'` is `trueb` there. And `LIKE` comes before `=` now, as in PostgreSQL and DuckDB.
 - **A pattern that ends with the character from `ESCAPE` is always an error.** In PostgreSQL and DuckDB, it's only one if the text matches up to there.
 - **No kernel for each pattern that repeats,** which was a part of the direction for calculated patterns. It would be about twice as fast at best, not counting the time for generating it. We're faster than DuckDB already in most cases, and searching for all patterns at once would gain far more.
+- **Reading JSON and CSV counts towards the memory limit,** as for Parquet. So a file with very long lines can fail now, where it worked before.
+- **The process keeps at most 1 GB of freed memory, plus twice what the largest query has needed.** Before, it could keep any amount, and grew with every run of some queries. About every third run of such a query takes 20 to 30 ms longer now. Another way would have made many queries about 10% slower.
+- **Decimal constants become the closest float.** Before, one with more than 15 digits could become the float next to it, and then `x = 25240886.583138626` didn't find that number. Decimal columns that are cast to floats still round like before, so the two can differ in the last digit.
 
 ## Waiting for Kuba
 

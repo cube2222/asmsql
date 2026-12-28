@@ -649,10 +649,15 @@ mod tests {
     }
 
     /// Runs a query that fails for large values over batches with 8 rows each, and returns how many rows there are.
-    fn run(end: &str, batches: &[i64]) -> Result<usize> {
+    fn run(limit: Option<usize>, offset: usize, batches: &[i64]) -> Result<usize> {
         let schema = Schema::new(["x"], Facts::exact(1000, vec![Column::any(Type::Int64, false)]));
-        let query = compiler::parse(&format!("SELECT x * 4294967296 FROM t {end}"), |_| Ok::<_, Error>(schema.clone()))?;
-        let pipelines = Pipelines::new(&query.plan, u32::MAX)?;
+        let limit = limit.map_or(String::new(), |limit| format!("LIMIT {limit}"));
+        let query = compiler::parse(&format!("SELECT x * 4294967296 FROM t {limit}"), |_| Ok::<_, Error>(schema.clone()))?;
+        let mut pipelines = Pipelines::new(&query.plan, u32::MAX)?;
+        // The planner would calculate this later, only for the rows that aren't skipped.
+        if let Kind::Rows(select) = &mut pipelines.kind {
+            select.output.offset = offset;
+        }
         let Kind::Rows(select) = &pipelines.kind else { panic!() };
         let (memory, cancel) = (QueryMemory::new(1 << 30), Cancel::new());
         let stop = Stop::new(&cancel);
@@ -670,15 +675,15 @@ mod tests {
     #[test]
     fn errors_only_count_if_their_row_is_needed() {
         const BAD: i64 = 1 << 40;
-        assert!(run("", &[1, 2, BAD]).is_err());
-        assert!(run("OFFSET 5", &[1, 2, BAD]).is_err());
-        assert_eq!(run("LIMIT 16", &[1, 2, BAD]).unwrap(), 16);
-        assert_eq!(run("LIMIT 6 OFFSET 10", &[1, 2, BAD]).unwrap(), 6);
-        assert!(run("LIMIT 17", &[1, 2, BAD]).is_err());
-        assert!(run("LIMIT 6 OFFSET 11", &[1, 2, BAD]).is_err());
-        assert_eq!(run("LIMIT 8", &[1, BAD, 2]).unwrap(), 8);
-        assert!(run("LIMIT 9", &[1, BAD, 2]).is_err());
-        assert!(run("LIMIT 1", &[BAD, 1, 2]).is_err());
-        assert_eq!(run("LIMIT 17", &[1, 2]).unwrap(), 16);
+        assert!(run(None, 0, &[1, 2, BAD]).is_err());
+        assert!(run(None, 5, &[1, 2, BAD]).is_err());
+        assert_eq!(run(Some(16), 0, &[1, 2, BAD]).unwrap(), 16);
+        assert_eq!(run(Some(6), 10, &[1, 2, BAD]).unwrap(), 6);
+        assert!(run(Some(17), 0, &[1, 2, BAD]).is_err());
+        assert!(run(Some(6), 11, &[1, 2, BAD]).is_err());
+        assert_eq!(run(Some(8), 0, &[1, BAD, 2]).unwrap(), 8);
+        assert!(run(Some(9), 0, &[1, BAD, 2]).is_err());
+        assert!(run(Some(1), 0, &[BAD, 1, 2]).is_err());
+        assert_eq!(run(Some(17), 0, &[1, 2]).unwrap(), 16);
     }
 }

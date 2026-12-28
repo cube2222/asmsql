@@ -1728,8 +1728,16 @@ fn failures_with_limits() {
         ("SELECT i + 1 FROM t LIMIT 1 OFFSET 4998", Some(1)),
         ("SELECT i + 1 FROM t LIMIT 1 OFFSET 4999", None),
         ("SELECT i + 1 FROM t LIMIT 5000", None),
-        // Here, it's the first one.
+        // Here, it's the first two.
         ("SELECT reversed + 1 FROM t LIMIT 1", None),
+        ("SELECT reversed + 1 FROM t LIMIT 1 OFFSET 1", None),
+        ("SELECT reversed + 1 FROM t LIMIT 1 OFFSET 2", Some(1)),
+        ("SELECT reversed + 1 FROM t OFFSET 2", Some(4998)),
+        ("SELECT reversed || (reversed + 1), k FROM t LIMIT 3 OFFSET 2", Some(3)),
+        ("SELECT CAST(CAST(reversed AS VARCHAR) AS INTEGER) FROM t WHERE k % 2 = 0 LIMIT 3 OFFSET 1", Some(3)),
+        ("SELECT sum(x) FROM (SELECT reversed + 1 AS x FROM t LIMIT 3 OFFSET 2) AS q", Some(1)),
+        // Whether these are skipped depends on the filter.
+        ("SELECT k FROM t WHERE reversed + reversed > 0 LIMIT 1 OFFSET 2", None),
         ("SELECT CAST(reversed AS INTEGER) FROM t LIMIT 1", None),
         ("SELECT i + 1 FROM t", None),
         ("SELECT k FROM t WHERE i + i > 0 LIMIT 4999", Some(4999)),
@@ -1762,7 +1770,49 @@ fn failures_with_limits() {
     }
 }
 
-/// Without an order, an error in a filter or a result counts if its row comes before the last one that's needed.
+/// The sides of a `UNION ALL` are often read in place. What they calculate still only has to work for rows of the result.
+#[test]
+fn failures_in_sides_with_limits() {
+    const ROWS: i64 = 3000;
+    let numbers: Vec<i64> = (0..ROWS).collect();
+    let texts: Vec<Option<String>> = numbers.iter().map(|k| Some(if k % 1000 < 2 { "none".into() } else { k.to_string() })).collect();
+    let mut engines = sorting_engines();
+    engines.push(("filters together", Engine::new(Options { threads: 3, filtering: Filtering::Together, ..Default::default() })));
+    let columns = || vec![("k".to_string(), MemoryColumn::typed(Type::Int32, &numbers)), ("s".to_string(), MemoryColumn::text(&texts))];
+    engines.iter_mut().for_each(|(_, engine)| engine.add("t", MemoryTable::new(columns())));
+    // The first one fails where `k` is large, and the second one for two of 1,000 rows. The others do the same, but never fail.
+    let sides = "SELECT 1 AS side, k, 2147483647 - 2000 + k AS x, 'at ' || (2147483647 - 2000 + k) AS y FROM t WHERE k % 3 > 0 UNION ALL SELECT 2, k, CAST(s AS INTEGER), s FROM t UNION ALL SELECT 3, k, 5, NULL FROM t";
+    let safe = sides.replace("2147483647", "CAST(2147483647 AS BIGINT)").replace("CAST(s AS INTEGER)", "TRY_CAST(s AS INTEGER)");
+    let queries = [
+        ("side, x FROM u ORDER BY k, side LIMIT 20 OFFSET 7", true),
+        ("side, x FROM u ORDER BY k, side LIMIT 20 OFFSET 3", false),
+        ("side, y, x FROM u WHERE k > 5 ORDER BY k, side LIMIT 500", true),
+        ("x + side, x || '!', y || x FROM u WHERE k BETWEEN 990 AND 1100 AND side <> 2 ORDER BY k, side LIMIT 50", true),
+        ("x, k FROM u ORDER BY k DESC, side LIMIT 2", false),
+        ("x, k FROM u ORDER BY k DESC, side LIMIT 2 OFFSET 2", false),
+        ("x, k FROM u WHERE side > 1 ORDER BY k DESC, side LIMIT 2", true),
+        ("k, x FROM u WHERE k BETWEEN 900 AND 1500 QUALIFY row_number() OVER (PARTITION BY side ORDER BY k) = 3", true),
+        ("k, y || x FROM u WHERE k BETWEEN 999 AND 1500 QUALIFY row_number() OVER (PARTITION BY side ORDER BY k) = 3", false),
+        ("side, sum(x) OVER (ORDER BY k, side) FROM u ORDER BY k, side LIMIT 2 OFFSET 20", false),
+        ("k, x FROM u WHERE x > 5 ORDER BY k, side LIMIT 5", false),
+        ("k, x FROM u ORDER BY x LIMIT 5", false),
+        ("max(x) FROM u LIMIT 5", false),
+    ];
+    for (query, works) in queries {
+        let sql = |sides: &str| format!("WITH u AS ({sides}) SELECT {query}");
+        for (name, engine) in &engines {
+            let safe = cells(&engine.query(&sql(&safe)).unwrap());
+            match engine.query(&sql(sides)) {
+                Ok(result) if works => assert_eq!(cells(&result), safe, "{query} -- {name}"),
+                Err(Compiler(OutOfRange | NotConverted(_))) if !works => {}
+                result => panic!("{query} -- {name}: {:?}", result.map(|result| cells(&result))),
+            }
+        }
+    }
+}
+
+/// Without an order, an error in a filter counts if its row comes before the last one that's needed. In the result, it only counts for rows that `OFFSET` doesn't
+/// skip.
 #[test]
 fn failures_after_the_first_rows() {
     const ROWS: i64 = 20_000;
@@ -1801,23 +1851,26 @@ fn failures_after_the_first_rows() {
                 ("k * CASE WHEN nullif(k % 2, 1) = 0 THEN 5 ELSE 5 // (1 - bad) END", "TRUE", |k| k % 2 == 1),
                 (&format!("k, CASE WHEN {branch} = 5 THEN {text} END"), &format!("{text} <> 'x'"), |k| k % 2 == 0),
             ] {
-                let before = needed.iter().position(|k| bad.contains(k) && is_taken(*k)).unwrap_or(usize::MAX);
+                let fails = |k: &i64| bad.contains(k) && is_taken(*k);
+                let before = needed.iter().position(fails).unwrap_or(usize::MAX);
                 for needed_rows in [1, before.saturating_sub(1), before, before.saturating_add(1), needed.len()] {
                     let end = needed_rows.min(needed.len());
                     let offset = random.below(end + 1);
                     let sql = format!("SELECT {list} FROM t WHERE {filter} AND {condition} LIMIT {} OFFSET {offset}", end - offset);
+                    let counts = if list.contains("bad") { &needed[offset..end] } else { &needed[..end] };
+                    let should_fail = end > offset && counts.iter().any(fails);
                     for (name, engine) in &engines {
                         let context = format!("{sql} -- {name}, {bad:?} are bad");
                         match engine.query(&sql) {
                             Ok(result) => {
-                                assert!(end <= before || end == offset, "{context}: it should fail");
+                                assert!(!should_fail, "{context}: it should fail");
                                 let factor = if list.starts_with("k *") { 5 } else { 1 };
                                 let number = |k: &i64| Some(Cell::Number((k * factor) as i128));
                                 let text = |k: &i64| list.contains("regexp").then(|| Some(Cell::Text(format!("row {} of the numbers", k % 7))));
                                 let expected: Vec<Vec<_>> = needed[offset..end].iter().map(|k| [number(k)].into_iter().chain(text(k)).collect()).collect();
                                 assert_eq!(cells(&result), expected, "{context}");
                             }
-                            Err(Compiler(DivisionByZero)) => assert!(end > before, "{context}: it should not fail"),
+                            Err(Compiler(DivisionByZero)) => assert!(should_fail, "{context}: it should not fail"),
                             Err(error) => panic!("{context}: {error}"),
                         }
                     }

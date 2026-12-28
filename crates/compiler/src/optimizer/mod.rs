@@ -701,8 +701,17 @@ pub(crate) mod tests {
         parts_of(&[sql], source)
     }
 
+    /// The same as plans.
+    pub fn plans(sql: &str, source: Source) -> Vec<Plan> {
+        plans_of(&[sql], source)
+    }
+
     /// The same if there's another statement from the first constant on. Both have to be over the same tables.
     fn parts_of(statements: &[&str], source: Source) -> Vec<String> {
+        plans_of(statements, source).iter().map(plan_shape).collect()
+    }
+
+    fn plans_of(statements: &[&str], source: Source) -> Vec<Plan> {
         let statements: Vec<Statement> = statements.iter().map(|sql| Statement::new(sql).unwrap()).collect();
         let schema = Schema::new(["k", "x"], Facts::exact(100, vec![Column::any(Type::Int64, true); 2]));
         let schemas = vec![schema; statements[0].tables().len()];
@@ -712,7 +721,7 @@ pub(crate) mod tests {
         let mut all = vec![];
         loop {
             let Part { number, plan, then, .. } = planner.next().unwrap().unwrap();
-            all.push(plan_shape(&plan));
+            all.push(plan);
             let outcome = match then {
                 Then::Return(_) => return all,
                 Then::Constant(_, ty) => Outcome::Constant(Expr::constant(7, ty)),

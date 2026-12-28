@@ -141,7 +141,9 @@ We follow RE2, as DuckDB does, with two exceptions: letters are about Unicode, a
 |---|---|---|---|---|
 | A calculation fails in a row that another condition rules out | Sometimes an error | Sometimes an error | Sometimes an error | Never an error |
 | A cast in `WHERE` fails for a row without a match in a join | Error | Error for some data | Error | Never an error |
-| A calculation in `SELECT` fails in a row that `ORDER BY` with `LIMIT` removes | Not tried | Error | Works | Works |
+| A calculation in `SELECT` fails in a row that `ORDER BY` with `LIMIT` removes | Error | Error | Sometimes an error | Works |
+| The same in a side of a `UNION ALL` | Error | Error | Error | Works |
+| The same in a row that `OFFSET` skips, without an order | Error | Works | Works | Works |
 | A value from a subquery with several rows, which no row needs | Not tried | Error | Error | Error |
 
 ## Joins and subqueries

@@ -33,7 +33,7 @@ The numbers are from [TPC-H's tables](../development.md#data-and-tools) at scale
 4. **The runtime runs it.** A stored result takes the place of its query. After a constant, the front end starts over, as if somebody had typed it.
 5. **The rules run again,** now with exact numbers, until a part returns the result. Here, planning again takes about 0.1 ms each time.
 
-**Text that can fail gets a part of its own** if a `LIMIT` or `QUALIFY` leaves out rows, as in `SELECT 'a' || (x + 1) ... ORDER BY y LIMIT 10`. The first part returns `x` for the ten rows, and the second one makes their text, because [an error in any other row doesn't count](../sql-semantics.md#errors). Numbers don't need that, because they're calculated after sorting. (`late.rs`)
+**Text that can fail gets a part of its own** if a `LIMIT` or `QUALIFY` leaves out rows, as in `SELECT 'a' || (x + 1) ... ORDER BY y LIMIT 10`. The first part returns `x` for the ten rows, and the second one makes their text, because [an error in any other row doesn't count](../sql-semantics.md#errors). Numbers don't need that, because they're calculated after sorting. But rows that `OFFSET` skips without an order are made like all others, so there it's the same for them. And the sides of a `UNION ALL` leave to the query what can fail. (`late.rs`)
 
 **Part 1 is an attempt.** Nobody knows yet how many customers are left, so it stops at 50,001, just over a third of the table. If the first [20th of its rows](../../crates/runtime/src/first.rs) shows that there will be too many, it stops right there. With 291, they filter `orders` before it's grouped, and part 3 uses the same rows again. Too many would be thrown away, and all of `orders` grouped.
 

@@ -139,11 +139,12 @@ impl<'a> Execution<'a> {
         reservation.grow_to(all.bytes())
     }
 
-    fn rows_of(&self, Part { plan, first_of_each, is_repeated, then, .. }: &Part, cancel: &Cancel) -> Result<Rows> {
+    fn rows_of(&self, Part { plan, first_of_each, is_repeated, is_numbered, then, .. }: &Part, cancel: &Cancel) -> Result<Rows> {
         let rows = self.rows(plan, matches!(then, Then::Store { unless: Some(_), .. }), cancel)?;
         Ok(match *first_of_each {
             Some(FirstOfEach { columns, offset, rows: most }) => rows.first_of_each(columns, offset, most),
             None if *is_repeated => rows.repeated(),
+            None if *is_numbered => rows.numbered(),
             None => rows,
         })
     }

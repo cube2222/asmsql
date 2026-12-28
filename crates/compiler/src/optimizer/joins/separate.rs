@@ -57,7 +57,7 @@ impl Planner<'_> {
 
     /// Adds joins that should run on their own, and returns the number of their query. The same ones only have to run once.
     pub(in crate::optimizer) fn add_separate(&mut self, plan: Plan) -> usize {
-        let known = self.program.queries.iter().position(|query| query.plan == plan && query.outputs.len() == query.names.len() && query.first_of_each.is_none() && !query.is_repeated);
+        let known = self.program.queries.iter().position(|query| query.plan == plan && query.outputs.len() == query.names.len() && query.first_of_each.is_none() && !query.is_repeated && !query.is_numbered);
         let part = known.unwrap_or_else(|| {
             let names = (0..Query::new(plan.clone(), vec![]).columns().len()).map(|number| number.to_string()).collect();
             self.add(Query::new(plan, names))

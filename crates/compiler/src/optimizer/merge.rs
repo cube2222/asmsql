@@ -11,7 +11,7 @@ impl Planner<'_> {
             return false;
         }
         let other = &self.program.queries[inner];
-        if other.first_of_each.is_some() || other.is_repeated {
+        if other.first_of_each.is_some() || other.is_repeated || other.is_numbered {
             return false;
         }
         let Some(plan) = self.program.queries[number].plan.over(&other.plan, &other.all_columns()) else { return false };

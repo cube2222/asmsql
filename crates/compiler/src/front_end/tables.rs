@@ -15,6 +15,7 @@ use super::{
     Body, Columns, Output, conjuncts, has_subquery,
     expression::{NoColumns, Scope, is_aggregate, is_grouping, passes},
     level::Level,
+    numbers::values_of,
     outside::{self, is_name, names},
     recursion::{self, Named, NamedRows, Recursion, RoundOf},
     subqueries::{self, Around, EarlyFilter, Further, Outer},
@@ -357,7 +358,7 @@ impl Join<'_> {
         }
         if self.kind.is_none() {
             let both = left.clone().with(right.clone());
-            let level = Level::of_part(inputs, both.tree.clone());
+            let level = Level::of_part(inputs, both.tree.clone()).with_numbers_of(around.outer);
             let on = passes(condition, &mut both.scope(Around { level: Some(&level), ..around }))?;
             (*inputs, left.tree) = level.into_parts();
             right.tree = JoinTree::default();
@@ -371,7 +372,7 @@ impl Join<'_> {
             if !(is_left && is_right) {
                 // Without any of these names, it's only about values of the query around this one, or about none at all.
                 let side = if is_right || !is_left && self.is_swapped { &mut *right } else { &mut *left };
-                let level = Level::of_part(inputs, side.tree.clone());
+                let level = Level::of_part(inputs, side.tree.clone()).with_numbers_of(around.outer);
                 let value = subqueries::value(&subquery, &mut side.scope(Around { level: Some(&level), ..around }))?;
                 (*inputs, side.tree) = level.into_parts();
                 known.push((subquery, value));
@@ -391,7 +392,7 @@ impl Join<'_> {
             names.push((name, expr));
         }
         let pairs = Level::of_part(inputs, inner([both.tree.clone()], on.iter().cloned().reduce(types::and)));
-        let (values, exprs) = pairs.values(context, names);
+        let (values, exprs) = values_of(&pairs, context, names, false);
         let passing = context.passing(&values, &others, around.named)?;
         let (columns, tree) = inputs.add_table(Origin::Query(passing), values.schema());
         let side = if self.is_swapped { left } else { right };
@@ -526,13 +527,13 @@ impl Join<'_> {
             copies.push(copy);
         }
         let mut on: Vec<Expr> = on.iter().map(|on| exchanged(on, columns, &copies[0])).collect();
-        for (number, column) in columns.iter().enumerate() {
+        for (number, column) in columns[..values.keys].iter().enumerate() {
             let mut own = copies[0][number].clone();
             if let (Some(other), Some(presence)) = (copies.get(1), &presence) {
-                on.push(types::same_or_null(own.clone(), other[number].clone()));
+                on.push(values.is_same(number, own.clone(), other[number].clone()));
                 own = Expr::case_if_needed(presence.clone(), own, other[number].clone());
             }
-            outer.link(types::same_or_null(column.clone(), own));
+            outer.link(values.is_same(number, column.clone(), own));
         }
         Ok(on.into_iter().reduce(types::and))
     }
@@ -690,7 +691,7 @@ impl<'a> Source<'a> {
         if is_part && around.outer.is_some_and(|outer| outer.table().is_some()) && !names.iter().all(|name| left.scope(around).has(name)) {
             return unsupported("a subquery within brackets in `FROM` that uses the tables before it, and also the query around it");
         }
-        let level = if is_part { Level::of_part(inputs, left.tree.clone()) } else { Level::new(std::mem::take(inputs), left.tree.clone()) };
+        let level = if is_part { Level::of_part(inputs, left.tree.clone()) } else { Level::new(std::mem::take(inputs), left.tree.clone()) }.with_numbers_of(around.outer);
         let (more, columns, tree, on) = context.lateral(query, body, is_inner, &level, left.early_filter(filters, around)?, &mut left.scope(around))?;
         let (own, left_tree) = level.into_parts();
         *inputs = own;

@@ -50,6 +50,8 @@ enum Kind {
     Money,
     Text,
     Day,
+    /// Of numbers. Only for `unnest` and `len`.
+    List,
 }
 
 const COLUMNS: [(&str, Kind); 8] =
@@ -69,6 +71,8 @@ enum Correlated {
 struct Generator<'r> {
     random: &'r mut Random,
     correlated: Correlated,
+    /// Whether tables have a column with lists, and subqueries go through these and the words of texts.
+    has_lists: bool,
     /// So that all tables have different names.
     aliases: usize,
 }
@@ -110,6 +114,7 @@ impl Generator<'_> {
             Kind::Money => format!("{}.{:02}", self.below(30), self.below(100)),
             Kind::Text => format!("'{}'", self.pick(&["", "x", "two", "a longer text with 2", "zzz"])),
             Kind::Day => format!("DATE '1994-08-{:02}'", 20 + self.below(12)),
+            Kind::List => format!("[{}, 3, {}]", self.below(5), self.below(5)),
         }
     }
 
@@ -121,6 +126,9 @@ impl Generator<'_> {
     fn value(&mut self, kind: Kind, scopes: Scopes, depth: usize) -> String {
         if depth > 0 && self.below(4) == 0 {
             return self.scalar(kind, scopes, depth - 1);
+        }
+        if self.has_lists && kind == Kind::Number && self.below(8) == 0 {
+            return format!("len({})", self.simple(Kind::List, scopes));
         }
         let column = self.column(kind, scopes);
         match self.below(11) {
@@ -244,7 +252,7 @@ impl Generator<'_> {
 
     /// A table, a subquery, or several of them that are joined.
     fn from(&mut self, scopes: Scopes, depth: usize) -> From {
-        let mut first = self.table(depth);
+        let mut first = if self.has_lists && !scopes.is_empty() && self.below(2) == 0 { self.values_of_list(scopes) } else { self.table(depth) };
         if self.below(4) == 0 {
             let other = self.table(depth / 2);
             let key = |from: &From| from.names.iter().find(|(_, kind)| *kind == Kind::Number).expect("there's always a number").0.clone();
@@ -262,7 +270,37 @@ impl Generator<'_> {
         first
     }
 
+    /// The values of a list from a query around this one, or the words of a text.
+    fn values_of_list(&mut self, scopes: Scopes) -> From {
+        let alias = self.alias();
+        let around = 1.min(scopes.len() - 1) * (self.below(4) == 0) as usize;
+        let list = self.simple(Kind::List, &scopes[around..]);
+        let (sql, first) = match self.below(3) {
+            0 => return From { sql: format!("unnest({list}) AS {alias} (c0)"), names: vec![(format!("{alias}.c0"), Kind::Number)] },
+            1 => (format!("unnest({list}) WITH ORDINALITY AS {alias} (c0, c1)"), Kind::Number),
+            _ => (format!("unnest(string_to_array({} || ' w', ' ')) WITH ORDINALITY AS {alias} (c0, c1)", self.simple(Kind::Text, &scopes[around..])), Kind::Text),
+        };
+        // The first one has to be a number.
+        From { sql, names: vec![(format!("{alias}.c1"), Kind::Number), (format!("{alias}.c0"), first)] }
+    }
+
+    /// A table with one more column. Many of its rows have the same list.
+    fn table_with_lists(&mut self) -> From {
+        let (alias, table) = (self.alias(), self.pick(&TABLES));
+        let names = |names: &[(&str, Kind)]| names.iter().map(|(name, kind)| (format!("{alias}.{name}"), *kind)).chain([(format!("{alias}.l"), Kind::List)]).collect();
+        if self.below(3) == 0 {
+            let sql = format!("(SELECT k, m, array_agg(x ORDER BY id) AS l FROM {table} GROUP BY k, m) AS {alias}");
+            return From { sql, names: names(&[("k", Kind::Number), ("m", Kind::Number)]) };
+        }
+        // Without any values if `m` is large, and null if that's null.
+        let list = self.pick(&["[k, x, 3][m:]", "[k % 3, NULL, 2, 2][m:]", "[id, x][m:]", "[k % 2, 5]"]);
+        From { sql: format!("(SELECT *, {list} AS l FROM {table}) AS {alias}"), names: names(&COLUMNS) }
+    }
+
     fn table(&mut self, depth: usize) -> From {
+        if self.has_lists && self.below(3) > 0 {
+            return self.table_with_lists();
+        }
         let alias = self.alias();
         if depth == 0 || self.below(3) > 0 {
             let table = self.pick(&TABLES);
@@ -582,9 +620,11 @@ pub fn compare_without_each(name: &str, query: impl Fn(&mut Random, &[&str]) -> 
     assert!(same > 100 * needs_too_much, "{needs_too_much} of them need too much memory or time");
 }
 
-fn random_subqueries(correlated: Correlated) {
-    let queries = |random: &mut Random| (0..100).map(|i| Generator { random, correlated, aliases: 0 }.statement(i % 6)).collect();
-    let Outcome { same, unsupported, only_fails_in_duckdb, has_several_rows, needs_too_much, wrong } = compare_random(&format!("{correlated:?}"), all_ways, queries);
+fn random_subqueries(correlated: Correlated, has_lists: bool) {
+    // Those with lists have more tables, so they are nested less.
+    let depths = if has_lists { 5 } else { 6 };
+    let queries = |random: &mut Random| (0..100).map(|i| Generator { random, correlated, has_lists, aliases: 0 }.statement(i % depths)).collect();
+    let Outcome { same, unsupported, only_fails_in_duckdb, has_several_rows, needs_too_much, wrong } = compare_random(&format!("{correlated:?}-{has_lists}"), all_ways, queries);
     println!("{same} are the same, {only_fails_in_duckdb} only fail in DuckDB, and these aren't supported: {unsupported:#?}");
     assert!(wrong.0.is_empty(), "these are wrong: {wrong:#?}");
     assert!(same > 10 * only_fails_in_duckdb, "too many of them fail in DuckDB");
@@ -612,12 +652,18 @@ fn compare_random(name: &str, ways: fn(u64, &[Vec<TestColumn>]) -> Ways, queries
 
 #[test]
 fn random_subqueries_on_their_own() {
-    random_subqueries(Correlated::Never);
+    random_subqueries(Correlated::Never, false);
 }
 
 #[test]
 fn random_subqueries_that_depend_on_others() {
-    random_subqueries(Correlated::Always);
+    random_subqueries(Correlated::Always, false);
+}
+
+/// Values of lists and words of texts from the queries around them, which get a number.
+#[test]
+fn random_subqueries_over_lists() {
+    random_subqueries(Correlated::Always, true);
 }
 
 // ---- Fixed queries ----
@@ -642,6 +688,89 @@ pub fn compare_rewritten(name: &str, queries: &[(&str, &str)]) {
     assert!(wrong.0.is_empty(), "these are wrong: {wrong:#?}");
     assert!(unsupported.0.is_empty(), "{unsupported:#?}");
     assert_eq!([only_fails_in_duckdb, has_several_rows, needs_too_much], [0; 3]);
+}
+
+/// Subqueries over a list or the words of a text from the query around them. Lists can be null or empty, and several rows have the same one.
+#[test]
+fn over_lists_of_the_outer_query() {
+    let queries = [
+        // Something about the values.
+        "SELECT id, (SELECT max(v) FROM unnest(g.l) AS u(v)), (SELECT count(DISTINCT v) FROM unnest(g.l) AS u(v)), (SELECT sum(v) FROM unnest(g.n) AS u(v)) FROM g",
+        "SELECT id, (SELECT array_agg(v ORDER BY v DESC) FROM unnest(g.l) AS u(v)), (SELECT string_agg(v, '-' ORDER BY v) FROM unnest(g.l) AS u(v) WHERE v > 1) FROM g",
+        "SELECT id, (SELECT count(*) FROM unnest(g.l) AS u(v)), (SELECT count(*) + len(g.l) FROM unnest(g.l) AS u(v) HAVING count(*) > 1) FROM g",
+        "SELECT id, (SELECT count(DISTINCT w) FROM unnest(string_to_array(g.s || ' w', ' ')) AS u(w)), (SELECT max(length(w)) || g.s FROM unnest(string_to_array(g.s || ' w', ' ')) AS u(w)) FROM g",
+        // A single row, and the first ones in an order.
+        "SELECT id, (SELECT v FROM unnest(g.l) AS u(v) ORDER BY v LIMIT 1), (SELECT v FROM unnest(g.l) AS u(v) ORDER BY v DESC NULLS LAST LIMIT 1 OFFSET 1) FROM g",
+        "SELECT id, (SELECT v + g.x FROM unnest(g.l) WITH ORDINALITY AS u(v, place) WHERE place = 2) FROM g",
+        "SELECT g.id, t.v, t.place FROM g, LATERAL (SELECT v, place FROM unnest(g.l) WITH ORDINALITY AS u(v, place) ORDER BY v, place LIMIT 2) AS t",
+        // Conditions.
+        "SELECT id FROM g WHERE EXISTS (SELECT * FROM unnest(g.l) AS u(v) WHERE v > g.x)",
+        "SELECT id FROM g WHERE NOT EXISTS (SELECT * FROM unnest(g.l) AS u(v) WHERE v = 3)",
+        "SELECT id, x IN (SELECT v FROM unnest(g.l) AS u(v)), 3 NOT IN (SELECT v FROM unnest(g.n) AS u(v)), x > ALL (SELECT v FROM unnest(g.l) AS u(v)) FROM g",
+        "SELECT id FROM g WHERE x < (SELECT avg(v) FROM unnest(g.l) AS u(v)) AND (SELECT count(*) FROM unnest(g.l) AS u(v)) > 1",
+        "SELECT p.id, q.id FROM g AS p LEFT JOIN g AS q ON p.k = q.k AND q.x IN (SELECT v FROM unnest(p.l) AS u(v))",
+        "SELECT p.id, q.id FROM g AS p LEFT JOIN g AS q ON p.k = q.k AND (SELECT count(*) FROM unnest(q.l) AS u(v)) > 1",
+        // Joined with other tables.
+        "SELECT id, (SELECT count(*) FROM unnest(g.l) AS u(v) JOIN b ON b.k = u.v), (SELECT max(b.s) FROM b, unnest(g.l) AS u(v) WHERE b.x < u.v AND b.m = g.m) FROM g",
+        "SELECT id, (SELECT count(b.id) FROM unnest(g.l) AS u(v) LEFT JOIN b ON b.k = u.v AND b.x < g.x) FROM g",
+        "SELECT id, (SELECT count(*) FROM b FULL JOIN (SELECT v FROM unnest(g.l) AS u(v)) AS t ON b.k = t.v AND b.m = g.m) FROM g",
+        // The list itself is needed after grouping.
+        "SELECT g.id, t.* FROM g, LATERAL (SELECT v % 2, count(*), len(g.l), g.s FROM unnest(g.l) AS u(v) GROUP BY v % 2) AS t",
+        "SELECT g.id, t.* FROM g, LATERAL (SELECT v % 2, count(*), g.l FROM unnest(g.l) AS u(v) GROUP BY v % 2 HAVING count(*) < len(g.l)) AS t",
+        "SELECT g.id, t.* FROM g, LATERAL (SELECT v, (SELECT max(w) FROM unnest(g.l) AS m(w) WHERE w <> v) FROM unnest(g.l) AS u(v) GROUP BY v) AS t",
+        "SELECT g.id, t.* FROM g, LATERAL (SELECT v, count(*), grouping(v) FROM unnest(g.l) AS u(v) GROUP BY ROLLUP (v)) AS t",
+        "SELECT g.id, t.* FROM g, LATERAL (SELECT DISTINCT v, g.l FROM unnest(g.l) AS u(v)) AS t",
+        "SELECT g.id, t.* FROM g, LATERAL (SELECT v, count(*) OVER (PARTITION BY v), rank() OVER (ORDER BY v), len(g.l) FROM unnest(g.l) AS u(v)) AS t",
+        // Subqueries within each other, over the same list, over several, or over only one of them.
+        "SELECT id, (SELECT sum(v - (SELECT min(w) FROM unnest(g.l) AS m(w))) FROM unnest(g.l) AS u(v)) FROM g",
+        "SELECT id, (SELECT sum(v - (SELECT min(w) FROM unnest(g.l) AS m(w))) FROM unnest(g.n) AS u(v) WHERE v < g.x) FROM g",
+        "SELECT id, (SELECT sum((SELECT count(*) FROM unnest(g.l) AS m(w) WHERE w < v)) FROM unnest(g.l) AS u(v)) FROM g",
+        "SELECT id, (SELECT max((SELECT count(*) FROM unnest(string_to_array(w || ' ' || g.s, ' ')) AS m(x))) FROM unnest(string_to_array(g.s || ' w', ' ')) AS u(w)) FROM g",
+        "SELECT id, (SELECT max((SELECT sum((SELECT count(*) FROM unnest(g.l) AS o(z) WHERE z < v AND z <> w)) FROM unnest(g.l) AS m(w))) FROM unnest(g.l) AS u(v)) FROM g",
+        "SELECT id, (SELECT count(*) FROM (SELECT DISTINCT v FROM unnest(g.l) AS u(v)) AS t WHERE t.v > g.x) FROM g",
+        "SELECT id, (SELECT count(*) FROM (SELECT v FROM unnest(g.l) AS u(v) ORDER BY v LIMIT 2) AS t JOIN (SELECT v FROM unnest(g.n) AS u(v) ORDER BY v LIMIT 2) AS o ON t.v <> o.v WHERE t.v > g.x) FROM g",
+        "SELECT g.id, t.v, r.n FROM g, LATERAL (SELECT max(v) AS v FROM unnest(g.l) AS u(v)) AS t, LATERAL (SELECT count(*) AS n FROM unnest(g.l) AS u(v) WHERE u.v < t.v) AS r",
+        // Set operations, and a recursion.
+        "SELECT id, (SELECT count(*) FROM (SELECT v FROM unnest(g.l) AS u(v) UNION SELECT v FROM unnest(g.n) AS u(v)) AS t) FROM g",
+        "SELECT id, (SELECT count(*) FROM (SELECT v FROM unnest(g.l) AS u(v) EXCEPT ALL SELECT v FROM unnest(g.n) AS u(v) WHERE v < g.x) AS t) FROM g",
+        "SELECT id, (WITH RECURSIVE r(n) AS (SELECT v FROM unnest(g.l) AS u(v) UNION SELECT n - 7 FROM r WHERE n > 0 AND n < len(g.l) * 10) SELECT count(*) FROM r) FROM g",
+        // Values that come from an outer join can be null because there's no match.
+        "SELECT a.id, (SELECT count(*) FROM unnest(g.l) AS u(v)), (SELECT coalesce(max(v), -1) FROM unnest(g.l) AS u(v)) FROM a LEFT JOIN g ON a.id = g.id + 3",
+        // Groups of the outer query.
+        "SELECT k, (SELECT max(v) - min(v) FROM unnest(t.a) AS u(v)) FROM (SELECT k, array_agg(x ORDER BY id) AS a FROM g GROUP BY k) AS t",
+        "SELECT l, count(*), (SELECT count(DISTINCT v) FROM unnest(l) AS u(v)) FROM g GROUP BY l",
+    ];
+    let with = "WITH g AS (SELECT *, [k % 3, x, k][m:] AS l, CASE WHEN id % 4 < 3 THEN [m::INTEGER, 3, NULL] END AS n FROM a)";
+    let queries: Vec<String> = queries.iter().map(|query| format!("{with} {query}")).collect();
+    compare_fixed("over-lists", &queries.iter().map(|query| &query[..]).collect::<Vec<_>>());
+}
+
+/// Neither memory nor time may go with the square of a length: 80 GB for these lists, and 68 GB for the text.
+#[test]
+fn long_lists_of_the_outer_query() {
+    const VALUES: i64 = 100_000;
+    let mut engine = Engine::new(Options { threads: 2, query_memory: 100 << 20, ..Default::default() });
+    engine.add("numbers", MemoryTable::new(vec![("n".into(), MemoryColumn::int64(&(0..VALUES).collect::<Vec<_>>()))]));
+    let words = "unnest(string_to_array(g.t, ' ')) AS u(v)";
+    for (value, expected) in [
+        ("SELECT count(DISTINCT v) FROM unnest(g.l) AS u(v)", VALUES),
+        ("SELECT max(v) FROM unnest(g.l) AS u(v) WHERE v < g.k + 50", 49),
+        ("SELECT (array_agg(v ORDER BY v DESC))[2] FROM unnest(g.l) AS u(v)", VALUES - 2),
+        ("SELECT v FROM unnest(g.l) AS u(v) ORDER BY v DESC LIMIT 1 OFFSET 2", VALUES - 3),
+        ("SELECT count(*) FROM (SELECT DISTINCT v % 1000 FROM unnest(g.l) AS u(v)) AS t", 1000),
+        ("SELECT max(n) FROM (SELECT v % 1000, count(*) AS n FROM unnest(g.l) AS u(v) GROUP BY 1) AS t", VALUES / 1000),
+        ("SELECT max(n) FROM (SELECT row_number() OVER (ORDER BY v) AS n FROM unnest(g.l) AS u(v)) AS t", VALUES),
+        ("SELECT count(*) FROM (SELECT v FROM unnest(g.l) AS u(v) UNION SELECT v + 1 FROM unnest(g.l) AS u(v)) AS t", VALUES + 1),
+        ("SELECT max(v - (SELECT min(w) FROM unnest(g.l) AS m(w))) FROM unnest(g.l) AS u(v)", VALUES - 1),
+        ("SELECT max(n) FROM (SELECT v % 10, count(*) + (SELECT min(w) FROM unnest(g.l) AS m(w)) AS n FROM unnest(g.l) AS u(v) GROUP BY 1) AS t", VALUES / 10),
+        ("SELECT count(*) FROM unnest(g.l) AS u(v) JOIN numbers ON n = v WHERE n % 2 = g.k", VALUES / 2),
+        (&format!("SELECT count(DISTINCT v) FROM {words}"), VALUES),
+        (&format!("SELECT length(string_agg(v, ' ' ORDER BY v)) - length(g.t) FROM {words}"), 0),
+    ] {
+        let sql = format!("SELECT ({value}) FROM (SELECT n // {VALUES} AS k, array_agg(n) AS l, string_agg(n, ' ') AS t FROM numbers GROUP BY k) AS g");
+        let ours = query_in_time(&engine, &sql, 60).unwrap_or_else(|error| panic!("{sql}: {error}"));
+        assert_eq!(cells(&ours), [[Some(Cell::Number(expected as i128))]], "{sql}");
+    }
 }
 
 /// Everything that DuckDB can do with subqueries, apart from arrays, which we don't have yet, and window functions and `WITH RECURSIVE`, which have

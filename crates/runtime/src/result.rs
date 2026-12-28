@@ -104,6 +104,20 @@ impl Rows {
         self
     }
 
+    /// The same rows, but their first column is the number of each one.
+    pub(crate) fn numbered(mut self) -> Self {
+        // Without any rows, there may be no columns either.
+        let Some(at) = self.columns.first().map(|column| column.value) else { return self };
+        let mut next = 0;
+        for Piece { part, numbers } in &self.pieces {
+            for row in self.parts[*part][numbers.clone()].chunks_exact_mut(self.width) {
+                row[at] = next;
+                next += 1;
+            }
+        }
+        self
+    }
+
     /// The same rows in another order.
     pub(crate) fn in_order(self, pieces: Vec<Piece>) -> Self {
         Rows { pieces, ..self }

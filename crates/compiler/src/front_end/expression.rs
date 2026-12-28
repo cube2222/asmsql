@@ -48,6 +48,20 @@ impl GroupScope<'_> {
         Expr::column(self.keys.types().len() + number, ty)
     }
 
+    /// Something about the values that the outer rows have. Each group belongs to some of them, but only has what tells them apart. The others are fetched once
+    /// something needs them.
+    fn fetched(&self, value: &Expr) -> Option<Expr> {
+        let Around { context, outer, .. } = self.table.around();
+        let (values, columns) = outer?.values()?;
+        let position = |number: usize| columns.iter().position(|column| column.column_number() == number);
+        if value.columns().is_empty() || value.column_numbers().into_iter().any(|number| position(number).is_none()) {
+            return None;
+        }
+        let keys = columns[..values.keys].iter().map(|key| self.keys.carried(key)).collect::<Option<Vec<Expr>>>()?;
+        let fetched = self.level?.fetch(context, values, &keys);
+        Some(value.map_columns(&|number| fetched[position(number).expect("it's one of these")].column_number()))
+    }
+
     /// Of all columns that a group has.
     pub fn types(&self) -> Vec<Type> {
         self.keys.types().into_iter().chain(self.aggregates.iter().map(|aggregate| aggregate.ty())).collect()
@@ -81,7 +95,8 @@ impl<'a> Scope<'a> for GroupScope<'a> {
                     // It's from the query around this one, so it's the same for all rows.
                     return Ok(Some(column));
                 }
-                self.keys.find(expr, &column, &self.table).ok_or_else(|| Error::NotGrouped(expr.to_string())).map(Some)
+                let key = self.keys.find(expr, &column, &self.table).or_else(|| self.fetched(&column));
+                key.ok_or_else(|| Error::NotGrouped(expr.to_string())).map(Some)
             }
             // Contains aggregates if this fails.
             _ => Ok(expression(expr, &mut self.table).ok().and_then(|value| {

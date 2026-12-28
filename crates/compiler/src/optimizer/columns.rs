@@ -35,7 +35,7 @@ impl Query {
     pub(super) fn positions_of(&self, needed: &BTreeSet<usize>) -> BTreeSet<usize> {
         let count = self.names.len();
         let first_carried = self.first_of_each.map_or(count, |FirstOfEach { columns, .. }| count - columns);
-        let is_needed = |column: usize| needed.contains(&column) || column >= first_carried || self.is_repeated && column == count - 1;
+        let is_needed = |column: usize| needed.contains(&column) || column >= first_carried || self.is_repeated && column == count - 1 || self.is_numbered && column == 0;
         (0..self.outputs.len()).filter(|position| is_needed(self.outputs[*position])).collect()
     }
 }

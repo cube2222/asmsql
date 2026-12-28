@@ -62,9 +62,8 @@ impl RoundOf<'_> {
 /// What the rows of a round are like while the second part is resolved.
 pub struct Round {
     schema: Schema,
-    /// If the recursion runs for all different values that some outer rows have, the names of these, and which columns they are, counted from the end of the
-    /// others.
-    pub values: Vec<(ast::Expr, usize)>,
+    /// If the recursion runs for all different values that some outer rows have, these. What tells them apart comes after the other columns.
+    pub values: Option<Values>,
 }
 
 /// A subquery that uses itself.
@@ -103,15 +102,14 @@ impl<'a> Recursion<'a> {
 
     /// `resolve` makes the query for one side of the `UNION`. With `values`, the last columns are these, and each row belongs to some of them.
     pub fn resolve(&self, context: &Context, values: Option<&Values>, resolve: &mut dyn FnMut(&Side<'a>) -> Result<Query>) -> Result<Query> {
-        let (id, carried) = (self.of.id(), values.map_or(0, |values| values.types.len()));
+        let (id, carried) = (self.of.id(), values.map_or(0, |values| values.keys));
         let mut first = self.first.sides(carried, resolve)?;
         let (names, mut types) = (first[0].names.clone(), first[0].types());
         let count = types.len() - carried;
         // If all that's there is null, the second part decides about the type.
         let mut is_open: Vec<bool> = (0..count).map(|column| first.iter().all(|side| types::is_null(&side.columns()[column]))).collect();
         let mut next = loop {
-            let values = values.map_or(vec![], |values| values.names.clone());
-            context.set_round(id, Round { schema: Schema::unknown(names.iter().cloned().zip(types.iter().copied())), values });
+            context.set_round(id, Round { schema: Schema::unknown(names.iter().cloned().zip(types.iter().copied())), values: values.cloned() });
             let before = context.so_far();
             let next = self.next.sides(carried, resolve)?;
             if next[0].columns().len() != types.len() {
@@ -175,22 +173,17 @@ const MOST_DIGITS: u8 = 18;
 pub fn last_round(round: RoundOf, context: &Context, inputs: &mut Inputs, outer: Option<&dyn Outer>) -> Result<(super::Columns, JoinTree)> {
     let Round { schema, values } = &*context.round(round.id());
     let (mut columns, tree) = inputs.add_table(Origin::LastRound(round.id()), schema.clone());
-    let Some(count) = values.iter().map(|(_, number)| number + 1).max() else { return Ok((columns, tree)) };
-    let own = columns.supported.split_off(columns.supported.len() - count);
+    let Some(values) = values else { return Ok((columns, tree)) };
+    let own = columns.supported.split_off(columns.supported.len() - values.keys);
     if context.is_looking() {
         return Ok((columns, tree));
     }
-    let Some(outer) = outer.filter(|outer| outer.values().is_some()) else {
+    // A subquery that reads it uses all of these values, and then it runs for the same ones.
+    let Some((outer, (_, exprs))) = outer.and_then(|outer| Some((outer, outer.values().filter(|(known, _)| known.query == values.query)?))) else {
         return round.unsupported("a subquery that uses the tables before it, and reads");
     };
-    let (known, exprs) = outer.values().expect("there are some");
-    let mut links: Vec<Expr> = vec![];
     for (number, own) in own.into_iter().enumerate() {
-        let mut same = values.iter().filter(|(_, other)| *other == number);
-        let found = same.find_map(|(name, _)| known.names.iter().find(|(other, _)| other == name));
-        let (_, value) = found.ok_or_else(|| Error::UnknownColumn(values[0].0.to_string()))?;
-        links.push(types::same_or_null(exprs[*value].clone(), own.expr));
+        outer.link(values.is_same(number, exprs[number].clone(), own.expr));
     }
-    links.into_iter().reduce(types::and).into_iter().for_each(|link| outer.link(link));
     Ok((columns, tree))
 }

@@ -9,7 +9,7 @@ impl Planner<'_> {
         let (query, state) = (&self.program.queries[number], &mut self.states[number]);
         let needed = &state.needs.rows;
         // If only the first rows count for each value that it carries, all others have to stay until then.
-        if needed.include(&state.passed) || !state.passed.include(needed) || query.first_of_each.is_some() || !query.plan.can_have_conditions() {
+        if needed.include(&state.passed) || !state.passed.include(needed) || query.first_of_each.is_some() || query.is_numbered || !query.plan.can_have_conditions() {
             return false;
         }
         let Some(condition) = needed.condition(&state.passed) else { return false };

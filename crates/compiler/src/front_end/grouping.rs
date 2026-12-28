@@ -187,6 +187,11 @@ impl Keys {
         Expr::column(number, ty)
     }
 
+    /// The column of a key that is carried, given its value.
+    pub fn carried(&self, value: &Expr) -> Option<Expr> {
+        self.exprs.iter().position(|key| key == value).map(|number| Expr::column(number, value.ty))
+    }
+
     /// The types of the columns that come before the aggregates.
     pub fn types(&self) -> Vec<Type> {
         let missing = (self.sets.len() > 1).then(|| self.missing().ty);
@@ -287,14 +292,15 @@ impl Keys {
         let groups = context.add(Query::of_all(groups, &types));
         let input = |query: usize, schema: Schema| JoinInput::Table { origin: Origin::Query(query), facts: schema.facts, keeps_order: false };
         let inputs = vec![input(values.query, values.schema()), input(groups, context.schema_of(groups))];
-        let count = set.len();
-        let same = |(number, ty): (usize, &Type)| types::same_or_null(Expr::column(number, *ty), Expr::column(count + number, *ty));
+        // Some of the values may follow from the others.
+        let (count, first) = (set.len(), values.types.len());
+        let same = |(number, ty): (usize, &Type)| values.is_same(number, Expr::column(number, *ty), Expr::column(first + number, *ty));
         let on = types[..count].iter().enumerate().map(same).reduce(types::and);
         let tree = JoinTree::Other { kind: JoinKind::Left, left: Box::new(JoinTree::Table(0)), right: Box::new(JoinTree::Table(1)), on };
 
         let key = |(number, key): (usize, &Expr)| set.iter().position(|other| *other == number).map_or(Expr::null(key.ty), |position| Expr::column(position, key.ty));
         let aggregates = aggregates.iter().enumerate().map(|(number, aggregate)| {
-            let value = Expr::column(2 * count + number, aggregate.ty());
+            let value = Expr::column(first + count + number, aggregate.ty());
             // The count of nothing is 0, and all others are null.
             if aggregate.is_count() { types::first_present(vec![value, Expr::constant(0, aggregate.ty())]) } else { value }
         });

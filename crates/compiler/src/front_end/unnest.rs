@@ -37,6 +37,23 @@ fn is_unnest(expr: &ast::Expr) -> bool {
     matches!(expr, ast::Expr::Function(function) if function.over.is_none() && function.name.to_string().eq_ignore_ascii_case("unnest"))
 }
 
+/// Whether there's one anywhere in a query, also in its subqueries.
+pub fn is_in(query: &ast::Query) -> bool {
+    struct Find;
+    impl Visitor for Find {
+        type Break = ();
+
+        fn pre_visit_table_factor(&mut self, table: &TableFactor) -> ControlFlow<()> {
+            if matches!(table, TableFactor::UNNEST { .. }) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+        }
+
+        fn pre_visit_expr(&mut self, expr: &ast::Expr) -> ControlFlow<()> {
+            if is_unnest(expr) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+        }
+    }
+    walk(query, &mut Find).is_break()
+}
+
 /// The value of one in `SELECT`, which is a column of the rows by now.
 pub fn value(expr: &ast::Expr, scope: &dyn Scope) -> Result<Expr> {
     let known = scope.around().level.and_then(|level| level.known(expr));

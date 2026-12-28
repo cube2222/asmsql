@@ -7,6 +7,7 @@ mod grouping;
 mod json;
 mod level;
 mod lists;
+mod numbers;
 mod outside;
 mod recursion;
 mod sets;
@@ -226,14 +227,14 @@ impl<'a> Clauses<'a> {
         start(Part::Tables);
         let before = values.as_ref().map(|values| Tables::unnamed(JoinTree::Table(values.table)));
         let tables = self.from.resolve(before, &mut inputs, around)?.filtered(values.as_ref().and_then(|values| values.links()));
-        let level = Level::new(inputs, tables.tree.clone());
+        let level = Level::new(inputs, tables.tree.clone()).with_numbers_of(outer);
         let around = Around { level: Some(&level), ..around };
         self.filter(&tables, around, &carried.left_out)?;
 
         let mut table = tables.scope(around);
         // What has to be the same as in the outer rows.
         let own: Vec<Expr> = match &values {
-            Some(values) => values.columns.clone(),
+            Some(values) => values.keys().to_vec(),
             None => carried.own.iter().map(|own| expression(own, &mut table)).collect::<Result<_>>()?,
         };
         let (input, mut outputs, sort, own) = if self.is_grouped() {

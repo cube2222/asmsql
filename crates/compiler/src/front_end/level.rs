@@ -9,7 +9,7 @@
 //! A subquery adds columns to the rows, such as its value, or whether it has a match. The columns before that keep their numbers, so
 //! what was resolved already stays right.
 
-use super::{subqueries::{Context, Values}, tables::{Inputs, inner}, types};
+use super::{numbers::Number, subqueries::{Context, Outer, Values}, tables::{Inputs, inner}, types};
 use crate::{Aggregate, Expr, Facts, JoinInput, JoinKind, JoinTree, Origin, Plan, Query, Schema, Side, SortKey, Type, Unnested, WindowFunction, plan::Numbering};
 use sqlparser::ast;
 use std::cell::{Cell, RefCell};
@@ -23,6 +23,10 @@ pub struct Level {
     joined: RefCell<Vec<(ast::Expr, Expr)>>,
     /// Whether no others can be joined anymore, because the rows were grouped.
     is_closed: Cell<bool>,
+    /// Columns that stand for others.
+    numbers: RefCell<Vec<Number>>,
+    /// If the rows are groups for the values of an outer query, the columns of these, once they were needed.
+    fetched: RefCell<Option<Vec<Expr>>>,
     /// How many of the first columns are from a query that has stored them.
     stored: Cell<Option<(usize, usize)>>,
     /// Whether there are more inputs than those in the tree, so that these rows can't be replaced by stored ones.
@@ -31,12 +35,23 @@ pub struct Level {
 
 impl Level {
     pub fn new(inputs: Inputs, tree: JoinTree) -> Self {
-        Level { inputs: inputs.into(), tree: tree.into(), groups: RefCell::default(), joined: RefCell::default(), is_closed: Cell::new(false), stored: Cell::new(None), is_part: false }
+        Level { inputs: inputs.into(), tree: tree.into(), groups: RefCell::default(), joined: RefCell::default(), numbers: RefCell::default(), fetched: RefCell::default(), is_closed: Cell::new(false), stored: Cell::new(None), is_part: false }
     }
 
     /// For rows that are only a part of what a query reads.
     pub fn of_part(inputs: &Inputs, tree: JoinTree) -> Self {
         Level { is_part: true, ..Level::new(inputs.clone(), tree) }
+    }
+
+    /// If the values that outer rows have are one of the tables, some of them can have numbers.
+    pub fn with_numbers_of(self, outer: Option<&dyn Outer>) -> Self {
+        if let Some(outer) = outer
+            && let Some((values, columns)) = outer.values()
+            && outer.table().is_some_and(|table| self.tree.borrow().tables().contains(&table))
+        {
+            self.remember_numbers(values.numbers_in(columns));
+        }
+        self
     }
 
     /// Without rows. It only knows what some expressions stand for.
@@ -218,6 +233,26 @@ impl Level {
         inputs.into_plan(tree)
     }
 
+    /// All columns of the values that groups belong to. `keys` are the columns that say which ones these are.
+    pub fn fetch(&self, context: &Context, values: &Values, keys: &[Expr]) -> Vec<Expr> {
+        if let Some(columns) = &*self.fetched.borrow() {
+            return columns.clone();
+        }
+        let same = |columns: &[Expr]| {
+            let all = keys.iter().zip(columns).enumerate().map(|(number, (key, column))| values.is_same(number, key.clone(), column.clone()));
+            all.reduce(types::and).expect("something tells them apart")
+        };
+        let columns = self.add(context, values.query, &same);
+        self.remember_numbers(values.numbers_in(&columns));
+        self.fetched.borrow_mut().insert(columns).clone()
+    }
+
+    /// A query that returns something for each row. Nothing is left here after that.
+    pub fn returning(&self, context: &Context, columns: Vec<Expr>) -> Query {
+        let names = (0..columns.len()).map(|number| number.to_string()).collect();
+        Query::new(Plan::Project { input: Box::new(self.plan(context)), columns }, names)
+    }
+
     /// Makes sure that the rows are stored, so that several queries can read them. Returns the number of the query for them, and how many
     /// columns it has. These keep their numbers.
     fn store(&self, context: &Context, needed: usize) -> (usize, usize) {
@@ -238,19 +273,39 @@ impl Level {
     }
 }
 
+/// For the values that subqueries use, see [`values_of`](super::numbers::values_of).
 impl Level {
-    /// The different values that the rows have for some names. Also returns what the columns of the result are here.
-    pub fn values(&self, context: &Context, names: Vec<(ast::Expr, Expr)>) -> (Values, Vec<Expr>) {
-        let needed = names.iter().flat_map(|(_, expr)| expr.column_numbers()).max().unwrap_or(0);
+    /// The numbers that the rows have already. If one is needed for another one, it comes first.
+    pub fn numbers(&self) -> Vec<Number> {
+        self.numbers.borrow().clone()
+    }
+
+    pub fn remember_numbers(&self, numbers: impl IntoIterator<Item = Number>) {
+        self.numbers.borrow_mut().extend(numbers);
+    }
+
+    /// A query that returns at least these columns of the rows, and where a column is in its result.
+    pub fn stored(&self, context: &Context, columns: &[Expr]) -> (usize, Box<dyn Fn(usize) -> usize>) {
         if self.is_part {
             // This reads them once more.
             let (plan, kept) = self.inputs.borrow().only(&self.tree.borrow());
             let query = context.add(Query::of_all(plan, kept.types()));
-            return context.different_values(query, &|column| kept.column(column).expect("it's a column of these rows"), names);
+            return (query, Box::new(move |column| kept.column(column).expect("it's a column of these rows")));
         }
+        let needed = columns.iter().flat_map(|expr| expr.column_numbers()).max().unwrap_or(0);
         let first = self.inputs.borrow().first().1;
         let (query, _) = self.store(context, needed);
-        context.different_values(query, &|column| column - first, names)
+        (query, Box::new(move |column| column - first))
+    }
+
+    /// Adds the columns of a query, which has at most one row that fits to each of these. `on` says which one that is, given its columns.
+    pub fn add(&self, context: &Context, query: usize, on: &dyn Fn(&[Expr]) -> Expr) -> Vec<Expr> {
+        let mut inputs = self.next_inputs();
+        let (columns, tree) = inputs.add_table(Origin::Query(query), context.schema_of(query));
+        let columns: Vec<Expr> = columns.supported.into_iter().map(|column| column.expr).collect();
+        // If nothing uses these columns in the end, such a join is left out.
+        self.join(JoinKind::Left, inputs, tree, Some(on(&columns)));
+        columns
     }
 }
 

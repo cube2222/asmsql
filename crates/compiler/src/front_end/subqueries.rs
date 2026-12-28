@@ -16,10 +16,11 @@ use super::{
     AliasScope, Body, Clauses, Columns, NoColumns, Output,
     expression::{Scope, expression, not, passes, predicate},
     level::Level,
+    numbers::{Number, is_number, rows_of, values_of},
     outside::{is_name, known, name_outside, names, seen_from_outside},
     recursion::{self, Round},
-    tables::Inputs,
-    outputs_of, types, unsupported, walk::walk,
+    tables::{Inputs, inner},
+    outputs_of, types, unnest, unsupported, walk::walk,
 };
 use crate::{Comparison, Error, Expr, ExprKind, Facts, First, JoinKind, JoinTree, Known, Named, Origin, Plan, Query, Result, Schema, SubqueryId, Type, Wanted};
 use sqlparser::{
@@ -230,6 +231,10 @@ pub struct Values {
     pub types: Vec<Type>,
     /// Which column each of the names is.
     pub names: Vec<(ast::Expr, usize)>,
+    /// How many of the first columns tell them apart. The others follow from these.
+    pub keys: usize,
+    /// Those of the columns that stand for others.
+    pub numbers: Vec<Number>,
 }
 
 impl Values {
@@ -238,11 +243,24 @@ impl Values {
         let mut inputs = Inputs::default();
         let (columns, tree) = inputs.add_table(Origin::Query(self.query), self.schema());
         let columns = columns.supported.into_iter().map(|column| column.expr).collect();
-        (Level::new(inputs, tree), FromValues { values: self, columns, table: 0, links: RefCell::default() })
+        let outer = FromValues { values: self, columns, table: 0, links: RefCell::default() };
+        (Level::new(inputs, tree).with_numbers_of(Some(&outer)), outer)
     }
 
     pub fn schema(&self) -> Schema {
         Schema::unknown(self.types.iter().enumerate().map(|(number, ty)| (number.to_string(), *ty)))
+    }
+
+    /// The numbers where these are the columns.
+    pub fn numbers_in(&self, columns: &[Expr]) -> Vec<Number> {
+        self.numbers.iter().map(|number| number.map(&|column| columns[column].column_number())).collect()
+    }
+
+    /// Whether something is the same as a key.
+    pub fn is_same(&self, key: usize, value: Expr, other: Expr) -> Expr {
+        let is_it = |number: &Number| number.column.column_number() == key;
+        // Null is one of the values that the outer rows have, but its number isn't null.
+        if self.numbers.iter().any(is_it) { is_number(&value, &other) } else { types::same_or_null(value, other) }
     }
 }
 
@@ -277,18 +295,18 @@ impl Joining<'_, '_> {
         };
         // It runs for all keys, and the outer rows may not have the one that fails.
         let has_own_keys = carried.outer.is_none() && !on.is_empty();
-        let query = self.clauses.resolve(self.context, None, &Carried { only_aggregates, ..carried })?;
+        let carried = Carried { only_aggregates, ..carried };
+        let query = self.clauses.resolve(self.context, None, &carried)?;
         let query = Query { can_fail_without_reason: has_own_keys.then_some(self.id), ..query };
         let mut inputs = self.level.next_inputs();
         let schema = query.schema();
         let (Columns { supported: mut columns, .. }, tree) = inputs.add_table(Origin::Query(self.context.add(query)), schema);
         let keys = columns.split_off(columns.len() - on.len());
-        // Null is one of the values that the outer rows have.
-        let same = |(outer, own): (Connection, Output)| match outer {
-            Connection::Equality(outer) => types::compare(Comparison::Eq, outer, own.expr),
-            Connection::Value(outer) => Ok(types::same_or_null(outer, own.expr)),
+        let same = |(number, (outer, own)): (usize, (Expr, Output))| match &carried.outer {
+            Some(values) => Ok(values.is_same(number, outer, own.expr)),
+            None => types::compare(Comparison::Eq, outer, own.expr),
         };
-        let on = on.into_iter().zip(keys).map(same).collect::<Result<Vec<Expr>>>()?.into_iter().reduce(types::and);
+        let on = on.into_iter().zip(keys).enumerate().map(same).collect::<Result<Vec<Expr>>>()?.into_iter().reduce(types::and);
         Ok((columns.into_iter().map(|column| column.expr).collect(), inputs, tree, on))
     }
 
@@ -378,19 +396,19 @@ impl Joining<'_, '_> {
         Some(keys)
     }
 
-    fn with_own_keys<'k>(&self, keys: Vec<(usize, &'k ast::Expr, &'k ast::Expr)>, scope: &mut dyn Scope) -> Result<(Carried<'k>, Vec<Connection>)> {
-        let on = keys.iter().map(|(_, _, outer)| expression(&seen_from_outside(outer), scope).map(Connection::Equality)).collect::<Result<_>>()?;
+    fn with_own_keys<'k>(&self, keys: Vec<(usize, &'k ast::Expr, &'k ast::Expr)>, scope: &mut dyn Scope) -> Result<(Carried<'k>, Vec<Expr>)> {
+        let on = keys.iter().map(|(_, _, outer)| expression(&seen_from_outside(outer), scope)).collect::<Result<_>>()?;
         let carried = Carried { left_out: keys.iter().map(|(number, ..)| *number).collect(), own: keys.iter().map(|(_, own, _)| *own).collect(), ..Carried::default() };
         Ok((carried, on))
     }
 
     /// Stores the outer rows, and finds the different values that they have.
-    fn with_outer_values<'k>(&self, scope: &mut dyn Scope) -> Result<(Carried<'k>, Vec<Connection>)> {
+    fn with_outer_values<'k>(&self, scope: &mut dyn Scope) -> Result<(Carried<'k>, Vec<Expr>)> {
         let value = |used: &Used| known(&used.name, scope.column(&seen_from_outside(&used.name))?);
         let names = self.look.outer.iter().map(value).collect::<Result<Vec<_>>>()?;
         let names = self.look.outer.iter().map(|used| used.name.clone()).zip(names).collect();
-        let (values, exprs) = self.level.values(self.context, names);
-        Ok((Carried { outer: Some(values), ..Carried::default() }, exprs.into_iter().map(Connection::Value).collect()))
+        let (values, exprs) = values_of(self.level, self.context, names, self.look.unnests);
+        Ok((Carried { outer: Some(values), ..Carried::default() }, exprs))
     }
 
     /// Joins the outer rows with its aggregates. The query around it calculates what comes after these, and can use its own columns for
@@ -438,14 +456,6 @@ fn only_row(asked: Asked, columns: Vec<Expr>, exists: Option<Expr>) -> Result<Ex
     })
 }
 
-/// How a column that a subquery carries has to match the outer rows.
-enum Connection {
-    /// It's equal to this.
-    Equality(Expr),
-    /// The same, or both are null.
-    Value(Expr),
-}
-
 fn compare_all(values: Vec<Expr>, op: Comparison, columns: Vec<Expr>) -> Result<Expr> {
     let all = values.into_iter().zip(columns).map(|(value, column)| types::compare(op, value, column)).collect::<Result<Vec<Expr>>>()?;
     Ok(all.into_iter().reduce(types::and).expect("there's at least one"))
@@ -491,6 +501,8 @@ struct Look {
     /// The types of its columns, and their names.
     types: Vec<Type>,
     names: Vec<String>,
+    /// Whether there's an `unnest` somewhere in it.
+    unnests: bool,
 }
 
 /// A name from outside.
@@ -561,8 +573,9 @@ pub trait Outer {
         None
     }
 
-    /// The different values of that table for some names, given the columns that these are.
-    fn some_values(&self, _: &Context, _: Vec<(ast::Expr, Expr)>) -> (Values, Vec<Expr>) {
+    /// The different values of that table for some names, given the columns that these are. See [`values_of`] for `unnests`. Also returns a table if one was
+    /// added to the inputs, which says which of the values belong to which ones of these.
+    fn some_values(&self, _: &Context, _: Vec<(ast::Expr, Expr)>, _unnests: bool, _: &mut Inputs) -> (Values, Vec<Expr>, Option<JoinTree>) {
         unreachable!("there's no table");
     }
 }
@@ -648,8 +661,8 @@ impl Outer for Further<'_> {
         self.outer.links()
     }
 
-    fn some_values(&self, context: &Context, names: Vec<(ast::Expr, Expr)>) -> (Values, Vec<Expr>) {
-        self.outer.some_values(context, names)
+    fn some_values(&self, context: &Context, names: Vec<(ast::Expr, Expr)>, unnests: bool, inputs: &mut Inputs) -> (Values, Vec<Expr>, Option<JoinTree>) {
+        self.outer.some_values(context, names, unnests, inputs)
     }
 }
 
@@ -660,6 +673,12 @@ pub struct FromValues<'a> {
     /// The number of the input that has them.
     pub table: usize,
     pub links: RefCell<Vec<Expr>>,
+}
+
+impl FromValues<'_> {
+    pub fn keys(&self) -> &[Expr] {
+        &self.columns[..self.values.keys]
+    }
 }
 
 impl Outer for FromValues<'_> {
@@ -684,9 +703,30 @@ impl Outer for FromValues<'_> {
         self.links.take().into_iter().reduce(types::and)
     }
 
-    fn some_values(&self, context: &Context, names: Vec<(ast::Expr, Expr)>) -> (Values, Vec<Expr>) {
-        let first = self.columns[0].column_number();
-        context.different_values(self.values.query, &|column| column - first, names)
+    fn some_values(&self, context: &Context, names: Vec<(ast::Expr, Expr)>, unnests: bool, inputs: &mut Inputs) -> (Values, Vec<Expr>, Option<JoinTree>) {
+        let FromValues { values, columns, .. } = self;
+        let is_number = |column: &Expr| values.numbers_in(columns).iter().any(|number| number.column == *column);
+        if columns.iter().all(|column| is_number(column) || names.iter().any(|(_, value)| value == column)) {
+            // It uses all of them.
+            let position = |value: &Expr| columns.iter().position(|column| column == value).expect("it's one of these");
+            let names = names.iter().map(|(name, value)| (name.clone(), position(value))).collect();
+            return (Values { names, ..(*values).clone() }, self.keys().to_vec(), None);
+        }
+        let (rows, own) = rows_of(context, values.query);
+        rows.remember_numbers(values.numbers_in(&own));
+        let (first, end) = (columns[0].column_number(), own.len());
+        let names = names.into_iter().map(|(name, value)| (name, value.map_columns(&|column| column - first))).collect();
+        let (some, keys) = values_of(&rows, context, names, unnests);
+        if keys.iter().flat_map(|key| key.column_numbers()).all(|column| column < end) {
+            return (some, keys.into_iter().map(|key| key.map_columns(&|column| column + first)).collect(), None);
+        }
+        // They got numbers of their own, so these have to be looked up.
+        let pairs = context.add(rows.returning(context, [&own[..values.keys], &keys].concat()));
+        let (found, tree) = inputs.add_table(Origin::Query(pairs), context.schema_of(pairs));
+        let mut found: Vec<Expr> = found.supported.into_iter().map(|column| column.expr).collect();
+        let keys = found.split_off(values.keys);
+        self.keys().iter().zip(found).enumerate().for_each(|(number, (key, other))| self.link(values.is_same(number, key.clone(), other)));
+        (some, keys, Some(tree))
     }
 }
 
@@ -832,9 +872,9 @@ impl<'a> Context<'a> {
     /// The names that such a subquery uses from the outer rows. Each row of a round belongs to some of their values, so it uses these as well.
     fn outer_names(&self, query: &ast::Query, body: &Body, around: Around) -> Result<Vec<ast::Expr>> {
         let mut names: Vec<ast::Expr> = self.look(query, body, &mut NoColumns(around))?.outer.iter().map(|used| used.name.clone()).collect();
-        for name in body.last_rounds().iter().flat_map(|round| self.round(round.id()).values.clone()) {
-            if !names.contains(&name.0) {
-                names.push(name.0);
+        for (name, _) in body.last_rounds().iter().flat_map(|round| self.round(round.id()).values.clone()).flat_map(|values| values.names) {
+            if !names.contains(&name) {
+                names.push(name);
             }
         }
         Ok(names)
@@ -853,10 +893,17 @@ impl<'a> Context<'a> {
     pub fn dependent_table(&self, query: &ast::Query, body: &Body, inputs: &mut Inputs, around: Around) -> Result<(Columns, JoinTree)> {
         let outer = around.outer.expect("it depends on something");
         let names = self.outer_names(query, body, around)?.into_iter().map(|name| Ok((name.clone(), outer.column(&seen_from_outside(&name))?))).collect::<Result<Vec<_>>>()?;
-        let (values, exprs) = outer.some_values(self, names);
+        let unnests = self.look(query, body, &mut NoColumns(around))?.unnests;
+        let (values, exprs, added) = outer.some_values(self, names, unnests, inputs);
         let (columns, tree, on) = self.joined_with(query, body, values, exprs, inputs)?;
-        outer.link(on);
-        Ok((columns, tree))
+        Ok((columns, match added {
+            // That one is joined with the outer values.
+            Some(added) => inner([added, tree], Some(on)),
+            None => {
+                outer.link(on);
+                tree
+            }
+        }))
     }
 
     /// The names that a subquery in `FROM` uses from the tables before it, or from the query around these.
@@ -891,7 +938,7 @@ impl<'a> Context<'a> {
         let names = look.outer.iter().map(|used| Ok((used.name.clone(), known(&used.name, scope.column(&seen_from_outside(&used.name))?)?))).collect::<Result<Vec<_>>>()?;
         // The fewer rows there are, the fewer values it has to run for.
         filter.into_iter().for_each(|filter| level.filter(filter));
-        let (values, exprs) = level.values(self, names);
+        let (values, exprs) = values_of(level, self, names, look.unnests);
         // The rows before it may have been stored just now.
         let mut inputs = level.next_inputs();
         let (columns, tree, on) = self.joined_with(query, body, values, exprs, &mut inputs)?;
@@ -905,7 +952,7 @@ impl<'a> Context<'a> {
         let schema = query.schema();
         let (Columns { supported: mut columns, unsupported }, tree) = inputs.add_table(Origin::Query(self.add(query)), schema);
         let own = columns.split_off(columns.len() - exprs.len());
-        let on = exprs.into_iter().zip(own).map(|(expr, own)| types::same_or_null(expr, own.expr)).reduce(types::and);
+        let on = exprs.into_iter().zip(own).enumerate().map(|(number, (expr, own))| values.is_same(number, expr, own.expr)).reduce(types::and);
         Ok((Columns { supported: columns, unsupported }, tree, on.expect("it depends on something")))
     }
 
@@ -914,7 +961,7 @@ impl<'a> Context<'a> {
         match body {
             Body::Select(clauses) if clauses.has_only_total() => self.only_row(query, body, clauses, values),
             Body::Select(clauses) => clauses.resolve(self, None, &Carried { outer: Some(values.clone()), ..Carried::default() }),
-            Body::Set(operation) => operation.resolve(self, values.types.len(), &mut |side| self.for_values(side.query, &side.body, values)),
+            Body::Set(operation) => operation.resolve(self, values.keys, &mut |side| self.for_values(side.query, &side.body, values)),
             Body::Recursion(recursion) => recursion.resolve(self, Some(values), &mut |side| self.for_values(side.query, &side.body, values)),
         }
     }
@@ -929,7 +976,7 @@ impl<'a> Context<'a> {
         let look = &self.look(query, body, &mut scope)?;
         let (columns, exists) = Joining { context: self, level: &level, look, clauses, id: id(query) }.only_group(true, &mut scope)?;
         exists.into_iter().for_each(|exists| level.filter(exists));
-        let carried = outer.columns.iter().map(|expr| Output { expr: expr.clone(), name: String::new() });
+        let carried = outer.keys().iter().map(|expr| Output { expr: expr.clone(), name: String::new() });
         let (columns, names) = columns.into_iter().chain(carried).map(|column| (column.expr, column.name)).unzip();
         Ok(Query::new(Plan::Project { input: Box::new(level.plan(self)), columns }, names))
     }
@@ -940,7 +987,7 @@ impl<'a> Context<'a> {
             return Ok(look.clone());
         }
         let (outer, resolved) = self.names_used(scope, |recorder| body.resolve(self, Some(recorder)))?;
-        let look = Rc::new(Look { outer, types: resolved.types(), names: resolved.names });
+        let look = Rc::new(Look { outer, types: resolved.types(), names: resolved.names, unnests: unnest::is_in(query) });
         self.state.borrow_mut().looks.insert(id(query), look.clone());
         Ok(look)
     }
@@ -990,22 +1037,6 @@ impl<'a> Context<'a> {
             level.filter(passes(condition, &mut scope)?);
         }
         Ok(self.add(Query::of_all(level.plan(self), &values.types)))
-    }
-
-    /// The different values that the rows of a query have for some names. `position` says where a column is in there. Also returns what
-    /// the columns of the result are.
-    pub fn different_values(&self, query: usize, position: &dyn Fn(usize) -> usize, names: Vec<(ast::Expr, Expr)>) -> (Values, Vec<Expr>) {
-        let mut exprs: Vec<Expr> = vec![];
-        let mut number = |expr: Expr| exprs.iter().position(|other| *other == expr).unwrap_or_else(|| {
-            exprs.push(expr);
-            exprs.len() - 1
-        });
-        let names: Vec<(ast::Expr, usize)> = names.into_iter().map(|(name, expr)| (name, number(expr))).collect();
-        let types: Vec<Type> = exprs.iter().map(|expr| expr.ty).collect();
-        let keys = exprs.iter().map(|expr| expr.map_columns(position)).collect();
-        let rows = Plan::Scan { origin: Origin::Query(query), facts: self.schema_of(query).facts };
-        let query = self.add(Query::of_all(Plan::Aggregate { input: Box::new(rows), keys, sets: vec![], aggregates: vec![] }, &types));
-        (Values { query, types, names }, exprs)
     }
 
     pub fn is_looking(&self) -> bool {

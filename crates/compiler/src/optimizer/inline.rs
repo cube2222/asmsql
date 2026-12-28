@@ -40,7 +40,7 @@ impl Planner<'_> {
         let query = &self.program.queries[number];
         // It isn't certain that a join only calculates the columns of a side for rows that it needs.
         let can_fail = query.plan.tables().iter().any(|(origin, _)| matches!(origin, Origin::Union { sides, .. } if sides.iter().any(Side::can_fail)));
-        !can_fail && query.first_of_each.is_none() && !query.is_repeated && !self.states[number].is_separate && !self.is_fixed(number) && query.plan.is_about_rows()
+        !can_fail && query.first_of_each.is_none() && !query.is_repeated && !query.is_numbered && !self.states[number].is_separate && !self.is_fixed(number) && query.plan.is_about_rows()
     }
 
     /// Puts the tables of a query into the joins of another one, wherever that reads its result.

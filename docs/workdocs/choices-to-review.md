@@ -45,7 +45,7 @@ What Kuba agrees to moves to [clarifications.md](../clarifications.md), and this
 - **Timestamps with `Z` or an offset in CSV and JSON files have a time zone now.** Before, they were read as timestamps in UTC. So `t > '2024-07-01'` means midnight in the zone of the machine now, and they're printed with an offset, such as `+02`. DuckDB does the same. The same goes for Parquet columns that are marked as UTC. On a machine in UTC, only `+00` is new.
 - **A day in `time_bucket(INTERVAL '1 day', t)` starts at local midnight,** like in `date_trunc`. In DuckDB, it starts at midnight in UTC.
 - **`'+02:00'` can't be used as a time zone,** because it means the opposite in PostgreSQL and DataFusion. Only names such as `Europe/Warsaw` work.
-- **`'...'::TIMESTAMP` ignores an offset in the text,** as in PostgreSQL and DuckDB. So `'2024-07-01 12:00+02'::TIMESTAMP` is 12:00. That's being changed, and until then, it's 10:00.
+- **`'...'::TIMESTAMP` ignores an offset in the text,** as in PostgreSQL and DuckDB. So `'2024-07-01 12:00+02'::TIMESTAMP` is 12:00. Before, it was 10:00, in UTC.
 - **A window over days with a time zone is an error if the zone changes its clocks,** such as `RANGE BETWEEN INTERVAL '7 days' PRECEDING AND CURRENT ROW`. Hours work, and so does casting to `TIMESTAMP` first.
 - **`ASOF JOIN` with `MATCH_CONDITION` keeps rows without a match,** as in Snowflake, where that syntax is from. With DuckDB's `ASOF JOIN ... ON`, they're left out, as in DuckDB.
 - **If several rows are equally good in an `ASOF JOIN`, it's the first one in the table.** In DuckDB and Snowflake, it can be any of them.
@@ -55,6 +55,9 @@ What Kuba agrees to moves to [clarifications.md](../clarifications.md), and this
 - **If clocks are set forward at midnight, only that day of a series starts at 1:00.** In PostgreSQL and DuckDB, all days after it do as well.
 - **A series that would make more than 280 trillion values is an error right away,** unless the query may not need all of them.
 - **If two items in `SELECT` have the same name from `AS`, it's always the last one that's meant,** as in DuckDB. Before, `ORDER BY` took the first one. In PostgreSQL, it's an error.
+- **`strptime` and `to_date` need texts that fit the format as a whole.** PostgreSQL ignores what comes after the date, and takes missing parts as the first ones, which hides mistakes. DuckDB does the same as we do.
+- **`to_char`, `to_date` and `to_timestamp` take both kinds of formats:** with a `%`, it's one as in C, such as `%Y-%m-%d`, and otherwise one as in PostgreSQL, such as `YYYY-MM-DD`.
+- **`YYYY-MM-DDTHH24:MI` gives `2024-03-05T16:06`.** PostgreSQL takes the `TH` in there as an ending, as in `5th`, and prints `2024-03-05THH24:06`.
 
 ## Waiting for Kuba
 

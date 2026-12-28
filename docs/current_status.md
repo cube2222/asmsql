@@ -16,14 +16,14 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 The machine has 8 cores and 32 GB since 2026-12-28.
 
-**Running now:** what the long run of the random tests has found, and a second run (step 4), the [conveniences](workdocs/conveniences.md), [joins by time](workdocs/joins-by-time.md), and `strptime` and `to_char`, as a part of [dates and times](workdocs/dates-and-times.md) (all step 10).
+**Running now:** closing gaps in the random tests (step 4), the [conveniences](workdocs/conveniences.md), [joins by time](workdocs/joins-by-time.md), and `TIME`, as a part of [dates and times](workdocs/dates-and-times.md) (all step 10).
 
 **Next, in this order:**
 
 1. **The whole suite** passed at `da5d0499`, with 816 tests, on 2026-12-28. It runs again every few merges, with `ALONE=1 scripts/heavy.sh scripts/test.sh`.
 2. **The three open pieces** are done: subqueries over long lists, `LEFT JOIN`s with a condition about one side, and `CASE` with many `WHEN`s.
 3. **[Small fixes](workdocs/small-fixes.md):** the twelve confirmed ones are done. What's left is rare, or needs a design first.
-4. **A long run of all random tests** with new seeds, for 45 minutes: `scripts/heavy.sh scripts/random_tests.py 45`. The first one had 8 failures in 5,803 runs, which are being looked into, and then there's a second run. Getting the tests ready had turned up 13 mistakes in the engine, which are fixed.
+4. **Long runs of all random tests** with new seeds, for 45 minutes each: `scripts/heavy.sh scripts/random_tests.py 45`. There were three so far. Together with a closer look at random subqueries, they've found over 20 mistakes in the engine since 2026-12-28, which are fixed. Now the tests learn what they never tried: other joins in subqueries, errors, and `WITH` and window functions in there.
 5. **Rename `Text` to `Bytes`,** the 16 bytes for a string, a list or JSON. That touches nearly everything, so nothing else should run meanwhile. The tests for three older fixes are a part of step 4 now: `498fd9c4` (constants in registers), `426fc2cc` (casting text to decimals) and `903423c6` (conditions with text functions over several tables).
 6. **A full benchmark.** On the new machine, DuckDB and DataFusion have to be measured again first, which takes over an hour. Four questions are left for it:
    - How fast is `array_agg(DISTINCT x)`? The queries are in `local/experiments/lists/distinct.sql`.
@@ -37,7 +37,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
 **After that, breadth comes first.** (Kuba, 2026-12-28) Of 33 common features that Claude tried, 32 don't work yet. Each step gets a design first.
 
 10. **The gaps for everyday queries:**
-    - [Dates and times](workdocs/dates-and-times.md): `date_diff`, `strftime`, `time_bucket` and similar functions, intervals as values, and timestamps with a time zone work. `strptime`, `to_char` and `TIME` are next.
+    - [Dates and times](workdocs/dates-and-times.md): functions such as `date_diff` and `time_bucket`, intervals, time zones, and reading and writing formats with `strptime` and `to_char` work. `TIME` is being built.
     - Aggregates are done: `arg_max`, `first`, `bool_and`, quantiles, `mode`, `corr`, bits and approximate counts, and "the latest row for each customer" with `row_number() = 1` or `DISTINCT ON` is a grouping now. Rare ones are left, such as `histogram`, `skewness`, `approx_top_k`, and quantiles in sliding frames.
     - [Conveniences](workdocs/conveniences.md): names from the same `SELECT`, `SELECT * EXCLUDE`, `COLUMNS`, `GROUP BY ALL`, `FROM` first, and `generate_series` work. `filename`, several statements, views, `EXPLAIN` and `DESCRIBE` are being built.
     - [Joins by time](workdocs/joins-by-time.md): as-of joins work, also written with `LATERAL` or a subquery, and take a fifth of DuckDB's time. What's left is the way for a small left table, and joins with two inequalities, such as events that overlap with a period.

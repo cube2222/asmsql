@@ -10,6 +10,7 @@ Circumstances may change, so it's ok to challenge an old decision from here and 
 - An optimization needs a pattern that's common in the real world. If it has one, it can be worth it even if something else gets slightly slower.
 - It's an analytical tool. Transactional workloads aren't a focus, and a query of 1 ms may take 2 if longer ones get noticeably faster.
 - That something is a lot of work to build is no argument against it, because the project is agent-first.
+- For now, breadth comes first: more SQL, more types and more formats. Other sources such as PostgreSQL come later.
 
 ## Target
 

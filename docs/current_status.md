@@ -32,15 +32,30 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 8. **[Two experiments with stored results](old/20261226-stored-results.md#plan-two-experiments):** passing them on without storing them, and possibly kernels that work directly on rows.
 9. **[Calculated patterns for `LIKE`, and `~` and `!~`](workdocs/calculated-patterns.md).**
 
+**After that, breadth comes first.** (Kuba, 2026-12-28) Of 33 common features that Claude tried, 32 don't work yet. Each step gets a design first.
+
+10. **The gaps for everyday queries:**
+    - Dates and times: `date_diff`, `strftime`, differences of timestamps, time zones, `TIME`.
+    - Aggregates: `arg_max`, quantiles, `bool_and`, `corr`, approximate distinct counts.
+    - Convenience: `generate_series`, `SELECT * EXCLUDE`, `filename`, `EXPLAIN`, `DESCRIBE`, views.
+    - An as-of join, which also fixes the query where we're furthest behind DuckDB.
+11. **The missing types:** `STRUCT` and `MAP`, Parquet columns with decimals of more than 18 digits, large unsigned integers, and functions with functions in them, such as `list_transform`.
+12. **Files in and out:**
+    - `COPY TO` for Parquet, CSV and JSON, on all cores and with generated encoders.
+    - Compressed CSV and JSON, folders such as `year=2024/`, and JSON files with one large array.
+    - Planning queries over many S3 files with only a few of them, so that a `LIMIT` starts right away.
+13. **Faster and larger:**
+    - First profile a few queries in DuckDB, DataFusion and ours, to know where our lead comes from and what's left.
+    - Run independent parts of a statement at the same time. The planner can already hand out several, but `run_program` in `runtime/src/program.rs` runs one after the other. First measure how often threads have nothing to do because of that.
+    - Try to merge all filters into one kernel.
+    - Spill to disk behind a flag, and benchmark on data that's larger than memory, such as the New York taxi dataset.
+
 **Next to that: the [rest of the cleanup](workdocs/docs-cleanup.md) of the documents.** The architecture pages are done, so `docs/old` can be emptied now.
 
 **Later, without an order:**
 
-- Find out why we're faster than DuckDB and DataFusion, by profiling two or three queries in all three engines.
-- Run independent parts of a statement at the same time. The planner can already hand out several, but `run_program` in `runtime/src/program.rs` runs one after the other. First measure how often threads have nothing to do because of that. It should matter for many small parts, as in TPC-DS, and for files on S3.
-- Spilling to disk, behind a flag.
-- Benchmarks on something larger, such as the New York taxi dataset.
 - On the M4: run `scripts/duckdb.sh` once, then the full benchmark, and measure the [limits for joins and groups](old/20261224-joins-plan.md#whats-left) that come from Graviton5 or are guesses.
+- PostgreSQL as a source, and possibly an architecture for plugins. Whether we want one is open, and depends on how large the binary gets. (Kuba)
 
 **Parked commits,** which nobody may abandon: `open-left-join` and `open-case` (bookmarks, for step 2), `6e4ed402` (reading stored results in batches, for step 8), `54e91c44` (moving conditions into queries that are used several times), and `58fa53db` ([larger tables for groups](old/20261223-grouping-results.md#tried-larger-tables-if-all-groups-fit), which made our benchmark slower).
 

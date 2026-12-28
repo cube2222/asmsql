@@ -1,10 +1,10 @@
 # Current status
 
-Last updated: 2026-12-27. Keep this file current: update it when the state of the project changes, and remove what no longer applies.
+Last updated: 2026-12-28. Keep this file current: update it when the state of the project changes, and remove what no longer applies.
 
 ## Right now: the action plan
 
-This is for whoever continues this session, also after a compaction. Kuba leaves the main session to it until the pause in step 9, so go on from one step to the next without waiting. **The pause comes before the long hunt and the benchmark.** (Kuba, 2026-12-28) Keep the states up to date, and remove what's done once it's in the notes. All times are in UTC, on 2026-12-25 unless there's another date.
+This is for whoever continues this session, also after a compaction. **We're in the pause since 00:36 on 2026-12-28, and nothing is running.** Don't start anything before Kuba says so. Keep the states up to date, and remove what's done once it's in the notes. All times are in UTC, on 2026-12-25 unless there's another date.
 
 **The order,** as agreed with Kuba at about 12:30:
 
@@ -16,16 +16,20 @@ This is for whoever continues this session, also after a compaction. Kuba leaves
 6. **A careful benchmark on a quiet machine:** done on 2026-12-26. We're [faster in 698 of 714 queries](research/20261225-benchmark-results.md), and slower in 12. On 859 random queries of SQLStorm, we're [3.1 times as fast](research/20261225-benchmark-results.md#on-queries-that-weve-never-seen) as DuckDB, and none of the results is wrong. The [join order](research/20261224-joins-plan.md#is-it-overfitted-to-the-join-order-benchmark) isn't overfitted.
 7. **[`string_agg` and small functions](research/20261225-string-agg-plan.md):** done, and the agent is finished. The workspace `json-type` is free.
 8. **[The optimizer](research/20261225-optimizer-plan.md):** done since 05:10 on 2026-12-27, and the agent is finished. [How it works](research/20261223-query-optimizer.md#what-exists), and [what it brings](research/20261225-benchmark-results.md#with-all-of-the-optimizers-rules). The workspace `order` is free.
-9. **Three agents at the same time,** since 05:32 on 2026-12-27. Kuba agreed to all three plans. Their shared rules are in `local/agents.md`:
+9. **Three agents at the same time,** from 05:32 on 2026-12-27 to 00:35 on 2026-12-28. All of them are finished. Kuba agreed to all three plans. Their shared rules are in `local/agents.md`:
    - **[A Parquet reader that's safe](research/20261226-safe-parquet-plan.md#as-built)** with files that nobody trusts (workspace `distinct`): done since 13:45, with 50,000 more random files. Its agent does the small things below now.
-   - **[`WITH RECURSIVE`](research/20261225-recursive-plan.md#as-built)** is done, also without false errors for endless recursions. Its agent (workspace `order`) now lets the memory of the Parquet reader count towards the limit of a query, which Kuba agreed to.
-   - **[Lists](research/20261225-lists-plan.md#as-built) with `array_agg` and `unnest`** (workspace `json-type`): all four steps are on `main`, also lists in Parquet files. Long texts are split between threads as well. One small thing comes on top: `array_agg(DISTINCT x)` returns its values in any order, which Kuba decided at 23:00 on 2026-12-27. Then comes the last report.
-   - **Small things that came up,** in this order, by the agent of the reader (workspace `distinct`): a `CASE` with many `WHEN`s and text that can fail takes long to plan (1.9 s for 50, and over 20 s for 100), so it becomes a single text with a `CASE` for each of its parts. Then [a slow `LEFT JOIN`](research/20261225-optimizer-plan.md#on-queries-that-weve-never-seen) whose condition is only about its right side, whose code is finished. `IS [NOT] DISTINCT FROM` is done, and so are errors in text that nobody needs.
+   - **[`WITH RECURSIVE`](research/20261225-recursive-plan.md#as-built)** is done, also without false errors for endless recursions. So is the [memory of the Parquet reader](research/20261226-safe-parquet-plan.md#as-built), which counts towards the limit of a query. Their agent is finished, and the workspace `order` is free.
+   - **[Lists](research/20261225-lists-plan.md#as-built) with `array_agg` and `unnest`** (workspace `json-type`): all four steps are on `main`, also lists in Parquet files. Long texts are split between threads as well. `array_agg(DISTINCT x)` returns its values in any order, which Kuba decided on 2026-12-27. Their agent is finished, and the workspace `json-type` is free.
+   - **The small things that came up** are done as far as they were planned before the pause: `IS [NOT] DISTINCT FROM`, and errors in text that nobody needs. Their agent is finished.
    - **Not supported yet, and nobody does it so far:** a column with the name `top`, as in `SELECT top, x`, because the parser takes it for SQL Server's `TOP`. (`LIKE` with a calculated pattern, `~` and `!~` are step 11)
-   - **At the same time:** go through `clarifications.md` for details that came from Claude and aren't marked as such.
-   - **Then the whole suite once,** so that everything has passed.
-   - **Then pause,** and don't start anything below before Kuba says so. (Kuba, 2026-12-28)
-   - **After the pause:** one long hunt with all random tests on what's merged, with new seeds. Agents only do short ones for their own change since 23:00 on 2026-12-27.
+   - **Merged in the workspace `json`, but not on `main`, because the whole suite hasn't run on it:** the memory of the Parquet reader, fewer threads if memory is scarce, `array_agg(DISTINCT x)` in any order, and the stored results of DuckDB. Kuba stopped that run at 00:36 while it was still compiling, before the first test. So the next step is `scripts/test.sh` in that workspace, and then pushing it. The agents have tested their own parts.
+   - **Pause.** Everything below comes after it.
+   - **After the pause, two pieces that somebody has to finish.** (Kuba moved both, 2026-12-28) Both are commits that aren't on `main`, and nobody may abandon them. The scripts for them are in `local/experiments/needed_values` and `local/experiments/one_side`.
+     - **A `CASE` with many `WHEN`s,** `e95d3528`. If its text can fail, it takes long to plan, about 11 s for 100 of them. The solution is a single text with a `CASE` for each of its parts (`plan/choice.rs`), which takes 30 ms. Still open: one of 2,000 random queries fails, probably because the test is too strict (`NEEDED_SEED=38 NEEDED_QUERIES=1`), it should only be used where something in the text can fail, and its speed while a query runs isn't measured.
+     - **A [slow `LEFT JOIN`](research/20261225-optimizer-plan.md#on-queries-that-weve-never-seen)** whose condition is only about one of its sides, `cae11f3f`, without the commit below it. The condition becomes a part of the key. The 34 tests of joins passed on an older base, and two queries take 0.14 and 0.67 s instead of over 60. Still open: moving it to the newest `main`, its 13 queries in `by_hand/joins_about_one_side.sql`, which have never run, and whether the random joins get to keys that are null, such as in `a.k IS NOT DISTINCT FROM b.k AND a.flag`, where a mistake would silently give wrong rows.
+   - **After the pause: a subquery over a long list takes too much memory.** (Kuba agreed to fix it then, 2026-12-28) `(SELECT count(DISTINCT v) FROM unnest(g.l) AS u(v))` takes 228 MB for a list with 5,000 values, and 821 MB for one with 10,000. DuckDB takes 90 MB, also for 40,000. The subquery is joined with its row by the whole list, so the list is copied once for each of its values. The idea is to number the rows instead, and to use that number as the key, which would help with other long texts as well. (Claude) Results are right, and short lists aren't affected.
+   - **On hold:** going through `clarifications.md` for details that came from Claude and aren't marked as such. (Kuba stopped it for now, 2026-12-28) Nothing was changed in there.
+   - **After the pause:** one long hunt with all random tests on what's merged, with new seeds. Agents only do short ones for their own change since 23:00 on 2026-12-27. `random_different_values` needs up to 3 GB for a single table with 1,000 rows, which nobody has explained yet, so it needs a new process for every few tables.
    - **Next to the hunt, with no agent running:** rename `Text`, the 16 bytes for a string, a list or JSON, to `Bytes`. (Kuba, 2026-12-27) And add tests for three older fixes that have none: `498fd9c493cb` (constants in registers), `426fc2cc383c` (casting text to decimals) and `903423c6e655` (conditions with text functions over several tables). Both were moved to after the pause. (Kuba, 2026-12-28)
    - **After the hunt:** a full benchmark, without SQLStorm. It takes about 15 minutes. It also has to answer three questions that were left for it: how fast `array_agg(DISTINCT x)` is now, whether counting the memory of the Parquet reader costs speed, and whether anything with `CASE` got slower.
    - **After the benchmark, before step 10:** SQLStorm with 1,000 random queries, which takes 30 to 40 minutes on a quiet machine.
@@ -42,7 +46,7 @@ This is for whoever continues this session, also after a compaction. Kuba leaves
 **How to work:**
 
 - **Merging:** make a merge commit of the newest state and the agent's commit (`jj new <newest> <commit> -m "Merge ..."`), resolve, compile, `jj new`, and then run all tests: `RUST_TEST_THREADS=3 MAIN=1 /home/ubuntu/sql-asm-compiler/local/heavy.sh scripts/test.sh`, in the background. With several agents at once, set `CARGO_INCREMENTAL=0`, or the disk fills up. With one or two, don't, because a small change then only takes [a sixth of the CPU time](research/20261225-codebase-review.md#splitting-the-compiler-crate). Look for what one side assumes and the other one changes, and try some queries by hand against DuckDB. Then write the notes and the [log](log.md), and move `main`.
-- **Push work through with localized testing, and test batches of it more extensively now and then.** (Kuba, 2026-12-27) Agents pass on what compiles and passes the closest tests, which take about 5 minutes. The main session merges it, runs `by_hand` and doesn't repeat their tests, and pushes. Every few merges, and before the pause, the whole suite runs on everything together, in the background. The long hunt with all random tests and the benchmarks come after the pause. If something comes up, it's fixed on top.
+- **Push work through with localized testing, and test batches of it more extensively now and then.** (Kuba, 2026-12-27) Agents pass on what compiles and passes the closest tests, which take about 5 minutes. The main session merges it, runs `by_hand` and doesn't repeat their tests, and pushes. Every few merges, and before the pause, the whole suite runs on everything together, in the background. The long hunt with all random tests and the benchmarks come after the pause. If something comes up, it's fixed on top. Speed isn't measured for each merge, but in the benchmark at the end, unless a change is about speed. (Kuba, 2026-12-28)
   - **The last commit with the whole suite:** `0bed351b`, on 2026-12-27 at 21:45 (632 tests).
 - **`main` can be pushed** now and then, after merges that pass all tests. It's a private repository that nobody relies on yet, so there's no need to worry too much. (Kuba)
 - **The main folder** should show the newest notes, because Kuba reads them there, and they're loaded from there after a compaction. So after each commit with notes, run `jj -R /home/ubuntu/sql-asm-compiler new <commit>`. No work happens in that folder.
@@ -67,7 +71,9 @@ This is for whoever continues this session, also after a compaction. Kuba leaves
 - **An exception to our rules for errors:** `SELECT 'a' || (x + 1) ... ORDER BY y LIMIT 10` fails if `x + 1` overflows in any row, and not only in the 10 that are returned.
 - **Conditions between tables don't overflow as early as others:** `ON a.x * 2 > b.y` calculates with 64 bits, while `WHERE x * 2 > y` over a single table is an error if it doesn't fit into 32.
 - **On queries that we've never seen, we're faster than DuckDB in [98 of 100](research/20261225-benchmark-results.md#with-all-of-the-optimizers-rules),** and 3.4 times as fast on average. That's from 864 random queries of SQLStorm, with the finished optimizer.
+- **Choices for text in a `CASE`, and `IS DISTINCT FROM`,** from Claude: an expression with more than 100,000 parts is an error that says so. `substring` with a very large length means up to the end. And `IS DISTINCT FROM` with JSON compares in the same way as `=`.
 - **An as-of join,** for "the latest one before", is only a loose idea so far. (Claude)
+- **Ideas for lists,** from its agent, and not agreed: skipping row groups for `5 = ANY(a)` with the statistics of the values, and sorting numbers right next to their keys for `array_agg(x ORDER BY y)`. `string_agg(DISTINCT x, ', ')` could return its texts in any order as well, which would probably be faster. (You decided on the order in which they first come)
 - **Ideas for faster recursions,** from its agent, and not agreed: trees with large rounds, where our lead is smallest at 2.5x, adding new rows of `UNION` on several threads, many series on several threads, and keeping tables between rounds if the name is used twice.
 - **Text that can fail, only for the rows that `LIMIT` returns:** `SELECT CAST(s AS INTEGER) || 'x' ... ORDER BY w LIMIT 10` was 39% faster that way in a test, and it would remove the exception for errors below. Also not agreed.
 - **Ideas for more speed,** from the optimizer's agent, and not agreed: an as-of join, starting with groups before a join if statistics already show that it's worth it, and comparing the sides of `INTERSECT` and `EXCEPT` without storing them.
@@ -365,7 +371,7 @@ crates/compiler/            SQL → functions for the backend
   src/front_end/windows.rs      window functions, `QUALIFY` and names from `WINDOW`
   src/front_end/walk.rs         goes through the syntax tree with a visitor, compiled only once
   src/program.rs              a statement as several queries, as the front end returns it. Only data
-  src/plan/                   plans, and everything in them: types, expressions and their bounds (`expr.rs`, `numbers.rs`), aggregates, windows, trees of joins, what's known about rows (`facts.rs`), and the form that every plan has to have, which tests check (`form.rs`). `change.rs` has the tools that every change of a plan uses, and `nulls.rs` what's left of an expression if an outer join found no match
+  src/plan/                   plans, and everything in them: types, expressions and their bounds (`expr.rs`, `numbers.rs`), aggregates, windows, trees of joins, what's known about rows (`facts.rs`), values that nobody needs (`needed.rs`), and the form that every plan has to have, which tests check (`form.rs`). `change.rs` has the tools that every change of a plan uses, and `nulls.rs` what's left of an expression if an outer join found no match
   src/optimizer/mod.rs        the planner: says which part of a statement runs next, and plans the rest again when it's finished
   src/optimizer/rules.rs        the list of all rules, and which ones can be switched off
   src/optimizer/needs.rs        what's needed of the result of a query, by everything that reads it
@@ -459,6 +465,7 @@ crates/runtime/             everything around generated code: files, threads, me
   src/process.rs              settings for the whole process, for programs to call when they start: Linux's memory allocator, and open files
   tests/queries/              whole queries against DuckDB. `common.rs` has the test data and makes random queries
   tests/queries/by_hand/      queries over realistic data, one plain `.sql` file for each topic. `by_hand.rs` compares them with DuckDB, and says how to add one
+  tests/queries/stored.rs     what DuckDB returned for queries over files that don't change
   tests/queries/text.rs       random conditions on strings, and filters in any order
   tests/queries/random_files.rs, random_columns.rs, parquet_writer.rs, random_snappy.rs   random Parquet files, with everything that the format allows. `changes.rs` replaces single numbers in them
   tests/queries/recursion.rs  `WITH RECURSIVE`
@@ -466,6 +473,8 @@ crates/runtime/             everything around generated code: files, threads, me
   tests/queries/lines.rs, json.rs, csv.rs   random JSON and CSV files, also broken ones, in pieces of any size
   tests/queries/joins.rs      random joins in any order, and TPC-H and the Join Order Benchmark. `join_order.rs` and `orders.rs` test the choice of the order
   tests/queries/subqueries.rs   random subqueries within others, and fixed ones. `tpcds.rs` has TPC-DS, and what's missing for the rest of it
+  tests/queries/needed_values.rs   random queries where values can fail that nobody needs
+  tests/queries/reader_memory.rs   small files that take much memory to read
   tests/queries/needed_rows.rs   what the optimizer changes, also with each of its rules switched off
   tests/queries/record.rs     what the optimizer decides
   tests/queries/once.rs       a storage like a remote database could be: slow, and everything can only be read once
@@ -587,7 +596,7 @@ The tests were checked by breaking the code on purpose, one place at a time, to 
 - **Bad files are safe** since 2026-12-27: a corrupt Parquet file gives an error or wrong results, but [never access to other memory](research/20261226-safe-parquet-plan.md#as-built). But another program that shortens a file while we read it can crash us. If the smallest and largest values in a footer are wrong, so are the results, because sorting and sums rely on them.
 - **Some Parquet columns can't be read yet:** decimals with more than 18 digits, unsigned integers with 32 or 64 bits, times without a date, structs and maps, and bytes of a fixed length that aren't decimals. The error says why.
 - **All files of a table need the same types.** Columns are matched by name. A column that's missing in some file, or has another type there, can't be used.
-- **The memory budget only covers what's read from files,** not the buffers for decompressed pages, which every thread keeps for each column. On Linux, the process also keeps memory that was freed, which no limit covers.
+- **The memory budget only covers what's read from files.** What it takes to read them, such as decompressed pages, counts towards the [limit of the query](research/20261226-safe-parquet-plan.md#as-built) instead. On Linux, the process also keeps memory that was freed, which no limit covers.
 
 ### Not in the slice
 
@@ -859,7 +868,7 @@ While several agents work at once (Kuba, 2026-12-23):
 
 **Adding an instruction** takes one entry in `crates/backend/src/inst.rs`. The tests against `clang` and with random programs then cover it automatically.
 
-**Queries that somebody tries by hand** go into `tests/queries/by_hand/`, as plain `.sql` files. (Kuba, 2026-12-27) `BY_HAND=lists cargo test --workspace --test queries -- by_hand` runs a single one of them.
+**Queries that somebody tries by hand** go into `tests/queries/by_hand/`, as plain `.sql` files. (Kuba, 2026-12-27) `BY_HAND=lists cargo test --workspace --test queries -- by_hand` runs a single one of them. What DuckDB returns is stored in `/tmp/sqlasm-duckdb-results`, which all workspaces share, so it only runs for new queries. (Kuba, 2026-12-28) That takes 29 instead of 92 s for all 338 queries. If the query, a file or DuckDB's version changes, it runs again. To run all of them again, delete that folder.
 
 **Limits that decide between two ways** are options, such as those in `GroupOptions`, so that random tests with small tables get to both. (Claude) Without that, two mistakes got past all tests on 2026-12-27.
 

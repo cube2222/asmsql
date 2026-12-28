@@ -30,9 +30,10 @@ pub(crate) fn moment(text: &str, ty: Type) -> Option<i64> {
     // Given how far a local time is ahead of UTC. Only the moment itself has to fit.
     let read = |text: &str, ahead: &dyn Fn(i64) -> i64| {
         let (seconds, nanos) = dates::moment(text)?;
-        let local = seconds * SECOND + nanos / 1000;
-        let micros = local - ahead(local);
-        if ty.has_nanos() { i64::try_from(micros as i128 * 1000 + nanos as i128 % 1000).ok() } else { Some(micros) }
+        let local = seconds.checked_mul(SECOND)?.checked_add(nanos / 1000)?;
+        let micros = local as i128 - ahead(local) as i128;
+        let number = if ty.has_nanos() { micros * 1000 + nanos as i128 % 1000 } else { micros };
+        ty.limits().contains(number).then_some(number as i64)
     };
     let local = |zone: Zone, text: &str| read(text, &|time| zone.offset(time, true));
     if let Some(utc) = text.strip_suffix('Z') {
@@ -114,7 +115,7 @@ pub(crate) fn whole_number(text: &[u8], scale: u8, to_even: bool) -> Option<i64>
 
 /// Whether a timestamp says how far it is from UTC.
 pub fn has_zone(text: &[u8]) -> bool {
-    text.ends_with(b"Z") || text.iter().skip("0000-00-00".len()).any(|byte| b"+-".contains(byte))
+    text.ends_with(b"Z") || text.iter().skip_while(|byte| !b" T".contains(byte)).any(|byte| b"+-".contains(byte))
 }
 
 /// Whether a timestamp has more than 6 digits after the point.

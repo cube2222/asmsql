@@ -1,14 +1,22 @@
 //! Dates, timestamps and intervals in constants, and the names of their parts.
 
-use crate::calendar::{DAY, HOUR, MINUTE, SECOND, days, days_in};
+use crate::{
+    Type,
+    calendar::{DAY, HOUR, MINUTE, SECOND, days, days_in},
+};
 use sqlparser::ast::DateTimeField;
 
-/// Reads `1994-01-31`. The month and the day can also have a single digit.
+/// Reads `1994-01-31`. The month and the day can also have a single digit, and years after 9999 more than four. The years before the first one are written as `0044-03-15 (BC)`, as
+/// we print them, or without the brackets, as in PostgreSQL.
 pub fn date(text: &str) -> Option<i64> {
-    let mut parts = text.trim().split('-').zip([4, 2, 2, 0]).map(|(part, most)| number(part, most));
+    let text = text.trim();
+    let before = [" (BC)", " BC"].iter().find_map(|era| text.strip_suffix(era));
+    let mut parts = before.unwrap_or(text).split('-').zip([7, 2, 2, 0]).map(|(part, most)| number(part, most));
     let (year, month, day) = (parts.next()??, parts.next()??, parts.next()??);
+    // The year before the first one is 1 BC. There, it's also called 0.
+    let year = if before.is_some() { Some(1 - year).filter(|year| *year < 1)? } else { year };
     let exists = parts.next().is_none() && (1..=12).contains(&month) && (1..=days_in(year, month)).contains(&day);
-    exists.then(|| days(year, month, day))
+    exists.then(|| days(year, month, day)).filter(|days| Type::Date.limits().contains(*days as i128))
 }
 
 /// One with at most this many digits, and nothing else.
@@ -20,7 +28,7 @@ fn number(text: &str, most: usize) -> Option<i64> {
 #[cfg(test)]
 pub fn timestamp(text: &str) -> Option<i64> {
     let (seconds, nanos) = moment(text)?;
-    Some(seconds * SECOND + nanos / 1000)
+    Some(seconds.checked_mul(SECOND)? + nanos / 1000)
 }
 
 /// In nanoseconds. More than 9 digits after the point are cut off. `None` as well if it's too far away.
@@ -33,10 +41,13 @@ pub fn timestamp_ns(text: &str) -> Option<i64> {
 /// Reads `1994-01-31 10:20:30.5`, also with a `T` in between. The seconds, and all of the time, can be left out. Returns the
 /// number of seconds, and the nanoseconds after that.
 pub fn moment(text: &str) -> Option<(i64, i64)> {
+    // As microseconds, a date can be too far away.
+    let start = |date: &str| self::date(date).map(|days| days * (DAY / SECOND));
     let text = text.trim();
-    let Some((date, time)) = text.split_once([' ', 'T']) else { return Some((self::date(text)? * DAY / SECOND, 0)) };
+    // What comes last is the time, because there can be a `(BC)` before it.
+    let Some((date, time)) = text.rsplit_once([' ', 'T']).filter(|(_, time)| time.contains(':')) else { return Some((start(text)?, 0)) };
     let (seconds, nanos) = time_of_day(time)?;
-    Some((self::date(date)? * DAY / SECOND + seconds, nanos))
+    Some((start(date).filter(|_| !date.ends_with(' '))? + seconds, nanos))
 }
 
 /// Reads `10:20:30.5` as the seconds since midnight, and the nanoseconds after that. The seconds can be left out.
@@ -220,14 +231,34 @@ pub fn part_name(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{parse_text, parse_value, printed};
 
     #[test]
     fn dates() {
-        for (text, expected) in [("1970-01-01", 0), ("1969-12-31", -1), ("2000-02-29", 11_016), ("2013-07-15", 15_901), ("0001-01-01", -719_162)] {
+        for (text, expected) in [("1970-01-01", 0), ("1969-12-31", -1), ("2000-02-29", 11_016), ("2013-07-15", 15_901), ("0001-01-01", -719_162), ("01970-1-2", 1), ("10000-01-01", 2_932_897), ("0001-12-31 (BC)", -719_163), ("0001-12-31 BC", -719_163), ("0000-12-31", -719_163)] {
             assert_eq!(date(text), Some(expected), "{text}");
         }
-        for text in ["", "1994", "1994-01", "1994-13-01", "1994-00-01", "1994-02-29", "1994-01-32", "1994-01-01-01", "1994-01-01-", "1994-01-01 10:00", "x-01-01", "+194-01-01", "1994-001-01", "01994-01-01"] {
+        for text in ["", "1994", "1994-01", "1994-13-01", "1994-00-01", "1994-02-29", "1994-01-32", "1994-01-01-01", "1994-01-01-", "1994-01-01 10:00", "x-01-01", "+194-01-01", "1994-001-01", "0000-01-01 (BC)", "0044-03-15(BC)", "0044-03-15 (AD)", "0043-02-29 (BC)", "5881580-07-11", "9999999-01-01", "9999999-01-01 (BC)", "12345678-01-01"] {
             assert_eq!(date(text), None, "{text}");
+        }
+    }
+
+    /// Whatever we print can be read again, up to the ends of what there is.
+    #[test]
+    fn printed_dates() {
+        let mut state = 1;
+        for ty in [Type::Date, Type::Timestamp, Type::TimestampNs] {
+            let limits = ty.limits();
+            for round in 0..2000 {
+                let number = match round {
+                    0 => limits.min,
+                    1 => limits.max,
+                    _ => (random::next(&mut state) as i64 >> (random::next(&mut state) % 40)).clamp(limits.min, limits.max),
+                };
+                let text = printed(number, ty);
+                assert_eq!(parse_text(text.as_bytes(), ty), Some(number), "{text}");
+                assert_eq!(parse_value(text.as_bytes(), ty), Some(number), "{text}");
+            }
         }
     }
 
@@ -240,10 +271,12 @@ mod tests {
             ("1969-12-31 23:59:59.999999", -1),
             (" 1970-01-01 00:00:00.5 ", SECOND / 2),
             ("1970-01-01 00:00:00.0000019", 1),
+            ("10000-01-01 00:00:01", 2_932_897 * DAY + SECOND),
+            ("0001-12-31 (BC) 23:00", -719_162 * DAY - HOUR),
         ] {
             assert_eq!(timestamp(text), Some(expected), "{text}");
         }
-        for text in ["", "10:00", "1970-01-01 10", "1970-01-01 24:00", "1970-01-01 10:60", "1970-01-01 10:00:60", "1970-01-01 10:00.5", "1970-01-01 10:00:00.", "1970-01-01 10:00:00Z", "1970-01-32 10:00", "1970-01-01 10:00:00.x", "1970-01-01 010:00", "1970-01-01 +1:00"] {
+        for text in ["", "10:00", "1970-01-01 10", "1970-01-01 24:00", "1970-01-01 10:60", "1970-01-01 10:00:60", "1970-01-01 10:00.5", "1970-01-01 10:00:00.", "1970-01-01 10:00:00Z", "1970-01-32 10:00", "1970-01-01 10:00:00.x", "1970-01-01 010:00", "1970-01-01 +1:00", "1970-01-01  10:00", "294247-01-10 04:00:55", "5881580-07-10 00:00"] {
             assert_eq!(timestamp(text), None, "{text}");
         }
     }

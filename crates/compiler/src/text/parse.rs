@@ -86,7 +86,7 @@ pub fn parse(text: &[u8], ty: Type) -> Option<i64> {
         Type::Date => {
             let text = readable()?;
             // If there's a time, that has to exist as well.
-            dates::date(text).or_else(|| moment(text, Type::Timestamp).and_then(|_| dates::date(text.split([' ', 'T']).next()?)))
+            dates::date(text).or_else(|| moment(text, Type::Timestamp).map(|micros| micros.div_euclid(DAY)))
         }
         // The text itself is the value.
         Type::Json => return json::is_valid(text).then_some(0),

@@ -382,6 +382,8 @@ fn single_values() {
         ("TIME '23:00' + INTERVAL '2 hours', TIME '01:00' - INTERVAL '2 hours', TIME '23:00' + INTERVAL '1 month 1 day', TIME '10:00' - TIME '08:30', TIME '08:30' - TIME '10:00', INTERVAL '1 hour' + TIME '10:00'", "01:00:00|23:00:00|23:00:00|01:30:00|-01:30:00|11:00:00"),
         ("DATE '2024-03-05' + TIME '10:00', TIMESTAMP '2024-03-05 01:00' + TIME '10:00', TIME '24:00' = TIME '00:00', extract(hour FROM TIME '24:00'), TIME '24:00' + INTERVAL '1 hour', INTERVAL '26 hours'::TIME", "2024-03-05 10:00:00|2024-03-05 11:00:00|false|24|01:00:00|02:00:00"),
         ("localtime = now()::TIMESTAMP::TIME, current_time <= TIME '24:00', ARRAY[TIME '10:20', NULL], TIME '10:20' = '10:20', '09:00' < TIME '10:20'", "true|true|['10:20:00', NULL]|true|true"),
+        ("DATE '10000-02-29' - DATE '9999-12-31', TIMESTAMP '12024-03-05T10:00:00', '0044-03-15 (BC)'::DATE, DATE '0044-03-15 BC', '0044-03-15 (BC) 10:00:00'::TIMESTAMP, '0044-03-15 (BC) 10:00:00'::DATE", "60|12024-03-05 10:00:00|0044-03-15 (BC)|0044-03-15 (BC)|0044-03-15 (BC) 10:00:00|0044-03-15 (BC)"),
+        ("DATE '5881580-07-10', TRY_CAST('5881580-07-11' AS DATE), TIMESTAMP '294247-01-10 04:00:54.7', TRY_CAST('294247-01-10 04:00:55' AS TIMESTAMP), TRY_CAST('10000-01-01' AS TIMESTAMP_NS), '12024-03-05 10:00:00+02'::TIMESTAMPTZ", "5881580-07-10|NULL|294247-01-10 04:00:54.7|NULL|NULL|12024-03-05 08:00:00+00"),
         ("ARRAY[INTERVAL '1 day', INTERVAL '1 day 02:03:04']", "[1 day, '1 day 02:03:04']"),
         ("sum(x), avg(x) FROM (VALUES (INTERVAL '1 day'), (INTERVAL '2 hours')) t(x)", "1 day 02:00:00|13:00:00"),
         ("current_date - INTERVAL '1 year' < now(), age(current_date) < INTERVAL '1 day', age(DATE '2000-01-01') > INTERVAL '20 years'", "true|true|true"),

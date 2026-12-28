@@ -212,7 +212,7 @@ impl Generator<'_> {
         }
     }
 
-    /// A subquery with at most one row.
+    /// A subquery with at most one row, apart from a few where nothing makes sure of that.
     fn scalar(&mut self, kind: Kind, scopes: Scopes, depth: usize) -> String {
         if self.correlated == Correlated::Always && !scopes.is_empty() && self.below(10) == 0 {
             // Without a table.
@@ -226,6 +226,9 @@ impl Generator<'_> {
         let from = self.from(scopes, depth);
         let filter = self.filter(&from, scopes, depth);
         let inner = [&[from.names.clone()], scopes].concat();
+        if self.below(40) == 0 {
+            return format!("(SELECT {} FROM {}{filter})", self.value(kind, &inner, depth), from.sql);
+        }
         if self.below(5) == 0 {
             // The order leaves no doubt which row is the first one.
             let value = self.value(kind, &inner, depth);
@@ -550,8 +553,24 @@ fn message(error: Box<dyn std::any::Any + Send>) -> String {
     error.downcast_ref::<String>().cloned().or(error.downcast_ref::<&str>().map(|error| error.to_string())).unwrap_or_default()
 }
 
+/// What DuckDB returns for a query.
+struct Expected {
+    rows: Result<Vec<Row>, String>,
+    /// If it fails because a subquery has several rows for a value, what it would return with just any of them. We can leave out such an error where nothing needs the
+    /// value, but then it doesn't matter either which row it is.
+    with_any_row: Option<Vec<Row>>,
+}
+
+fn in_duckdb(setup: &str, queries: &[String]) -> Vec<Expected> {
+    let all = results(setup, queries);
+    let has_several = |rows: &Result<Vec<Row>, String>| rows.as_ref().is_err_and(|error| error.contains("More than one row returned by a subquery"));
+    let again: Vec<String> = queries.iter().zip(&all).filter(|(_, rows)| has_several(rows)).map(|(query, _)| query.clone()).collect();
+    let mut with_any = results(&format!("{setup}SET scalar_subquery_error_on_multiple_rows = false;\n"), &again).into_iter();
+    all.into_iter().map(|rows| Expected { with_any_row: if has_several(&rows) { with_any.next().expect("it's one of these").ok() } else { None }, rows }).collect()
+}
+
 /// Runs queries on all engines, and compares them with DuckDB.
-fn compare(ways: &Ways, seed: u64, queries: &[String], expected: Vec<Result<Vec<Row>, String>>, outcome: &mut Outcome) {
+fn compare(ways: &Ways, seed: u64, queries: &[String], expected: Vec<Expected>, outcome: &mut Outcome) {
     let engines = random::some_of(seed, ways.engines.iter().collect());
     for (query, expected) in queries.iter().zip(expected) {
         for (number, (way, engine)) in engines.iter().enumerate() {
@@ -577,7 +596,11 @@ fn compare(ways: &Ways, seed: u64, queries: &[String], expected: Vec<Result<Vec<
                     continue;
                 }
             };
-            match (&expected, ours) {
+            let expected = match (&expected, &ours) {
+                (Expected { with_any_row: Some(rows), .. }, Ok(_)) => &Ok(rows.clone()),
+                (Expected { rows, .. }, _) => rows,
+            };
+            match (expected, ours) {
                 (Ok(_), Err(runtime::Error::Compiler(compiler::Error::Unsupported(reason)))) => {
                     outcome.unsupported.add(reason, query);
                 }
@@ -656,7 +679,7 @@ fn compare_random(name: &str, ways: fn(u64, &[Vec<TestColumn>]) -> Ways, queries
         let ways = ways(seed, &tables);
         let queries = queries(&mut random);
         println!("seed {seed}");
-        compare(&ways, seed, &queries, results(&setup, &queries), &mut outcome);
+        compare(&ways, seed, &queries, in_duckdb(&setup, &queries), &mut outcome);
     }
     outcome
 }
@@ -702,7 +725,7 @@ fn compare_in(name: &str, sets: u64, all_ways: fn(u64, &[Vec<TestColumn>]) -> Wa
         let directory = Directory::new(&format!("subqueries-{name}-{seed}"));
         let setup = setup(&tables, &directory);
         let ways = all_ways(seed, &tables);
-        compare(&ways, seed, &queries, results(&setup, &others), &mut outcome);
+        compare(&ways, seed, &queries, in_duckdb(&setup, &others), &mut outcome);
     }
     let Outcome { unsupported, only_fails_in_duckdb, has_several_rows, needs_too_much, wrong, .. } = outcome;
     assert!(wrong.0.is_empty(), "these are wrong: {wrong:#?}");
@@ -1341,6 +1364,28 @@ fn several_rows_for_a_value() {
     assert_eq!(run("SELECT k, (SELECT x FROM b WHERE b.k = a.k) FROM a").unwrap_err(), several);
     assert_eq!(run("SELECT k, (SELECT x FROM b WHERE b.k = a.k AND x < 31) FROM a").unwrap(), [[Some(1), Some(10)], [Some(2), None], [Some(3), Some(30)]]);
     assert_eq!(run("SELECT k, (SELECT max(x) FROM b WHERE b.k = a.k GROUP BY x) FROM a").unwrap_err(), several);
+
+    // With several tables, any of them can have several matches.
+    engine.add("c", MemoryTable::new(vec![("k".into(), numbers(&[1, 1, 3])), ("y".into(), numbers(&[5, 6, 7]))]));
+    let run = |sql: &str| engine.query(sql).map(|result| rows(&result)).map_err(|error| error.to_string());
+    for from in [
+        "(SELECT x AS n FROM b WHERE b.k = a.k GROUP BY x) AS t",
+        "(SELECT a.k + x AS n FROM b WHERE b.k = a.k) AS t",
+        "(SELECT DISTINCT 1 AS n, x FROM b WHERE b.k = a.k) AS t",
+        "(SELECT y AS n, k FROM c) AS t JOIN b ON b.k = t.k WHERE b.k = a.k AND x < 30",
+        "b, LATERAL (SELECT y AS n FROM c WHERE c.k = b.k GROUP BY y) AS t WHERE b.k = a.k AND x < 30",
+        "b LEFT JOIN (SELECT k, y AS n FROM c) AS t ON t.k = b.k WHERE b.k = a.k AND x < 30",
+    ] {
+        for value in ["n", "a.k", "5"] {
+            let sql = format!("SELECT k, (SELECT {value} FROM {from}) FROM a");
+            assert_eq!(run(&sql).unwrap_err(), several, "{sql}");
+        }
+    }
+    let in_order = |sql: &str| run(&format!("{sql} ORDER BY k")).unwrap();
+    assert_eq!(in_order("SELECT k, (SELECT n FROM (SELECT x AS n FROM b WHERE b.k = a.k AND x < 31 GROUP BY x) AS t) FROM a"), [[Some(1), Some(10)], [Some(2), None], [Some(3), Some(30)]]);
+    assert_eq!(in_order("SELECT k, (SELECT y FROM b JOIN c ON b.k = c.k WHERE b.k = a.k AND x < 31 AND y > 5) FROM a"), [[Some(1), Some(6)], [Some(2), None], [Some(3), Some(7)]]);
+    // Only the first row has several, and the filter leaves it out.
+    assert_eq!(in_order("SELECT k, (SELECT y FROM b JOIN c ON b.k = c.k WHERE b.k = a.k AND x < 31) FROM a WHERE k > 1"), [[Some(2), None], [Some(3), Some(7)]]);
 }
 
 /// A subquery decides whether a condition is true, but nothing is known about it until it has run. That matters in another subquery with several tables, because

@@ -55,7 +55,7 @@ impl Joins {
     }
 
     /// The links that a side is on the right of, from the inside out.
-    pub(super) fn links_around(&self, side: Side) -> impl Iterator<Item = usize> {
+    pub(crate) fn links_around(&self, side: Side) -> impl Iterator<Item = usize> {
         links_around(&self.links, side)
     }
 }

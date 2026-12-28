@@ -163,16 +163,30 @@ pub fn part_of_offset(name: &str, value: &Expr) -> Option<Expr> {
     })
 }
 
-/// A moment some local months and days later, and then some time that really passes. Without any days, it stays the same, also if its local time comes twice.
+/// A moment some local months and days later, and then some time that really passes.
+///
+/// The days come after the months: if there's no such time after these, they go on from the later one, as in PostgreSQL and DuckDB.
 pub fn moved(value: Expr, later: Interval, micros: Expr) -> Expr {
-    let (zone, ty) = (value.ty.zone().expect("it has one"), value.ty);
-    let is_same = [&later.months, &later.days].into_iter().map(|count| types::against(Comparison::Eq, count.clone(), 0, 0).expect("it's a number")).reduce(types::and).expect("there are two");
-    let is_same = is_same.simplified(&|_| Bounds::UNKNOWN);
-    let value = match constant(&is_same) {
-        Some(1) => value,
-        _ => types::either(is_same, value.clone(), moment(zone, days::moved(local(value), later))),
+    let ty = value.ty;
+    let only = |months: Expr, days: Expr| Interval { months, days, micros: Expr::constant(0, Type::Interval) };
+    let has_both = [&later.months, &later.days].into_iter().all(|count| constant(count) != Some(0));
+    let value = if has_both {
+        moved_by(moved_by(value, only(later.months, long(0))), only(long(0), later.days))
+    } else {
+        moved_by(value, later)
     };
     sum(value, product(micros, long(units(ty)), Type::Int64), ty)
+}
+
+/// Some local months or days later. Without any, it stays the same, also if its local time comes twice.
+fn moved_by(value: Expr, later: Interval) -> Expr {
+    let zone = value.ty.zone().expect("it has one");
+    let is_same = [&later.months, &later.days].into_iter().map(|count| types::against(Comparison::Eq, count.clone(), 0, 0).expect("it's a number")).reduce(types::and).expect("there are two");
+    let is_same = is_same.simplified(&|_| Bounds::UNKNOWN);
+    match constant(&is_same) {
+        Some(1) => value,
+        _ => types::either(is_same, value.clone(), moment(zone, days::moved(local(value), later))),
+    }
 }
 
 /// The moment at which a part of time starts that a moment is in, given how to find that for a local time, and how long it is. Of parts that are shorter than a day, none of them

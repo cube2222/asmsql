@@ -163,7 +163,7 @@ fn calculations() {
     let later = |interval: &str| format!("(t::TIMESTAMP + {interval})::TIMESTAMPTZ");
     for (ours, theirs) in [
         ("INTERVAL '1 day' + t", later("INTERVAL '1 day'")), ("t - INTERVAL '1 day'", later("INTERVAL '-1 day'")), ("t + INTERVAL '1 month'", later("INTERVAL '1 month'")), ("date_add(t, INTERVAL '2 days')", later("INTERVAL '2 days'")),
-        ("t + INTERVAL '1 month 2 days 3 hours'", later("INTERVAL '1 month 2 days'") + " + INTERVAL '3 hours'"), ("t - INTERVAL '1 year 1 hour'", later("INTERVAL '-1 year'") + " - INTERVAL '1 hour'"),
+        ("t + INTERVAL '1 month 2 days 3 hours'", format!("(({})::TIMESTAMP + INTERVAL '2 days')::TIMESTAMPTZ + INTERVAL '3 hours'", later("INTERVAL '1 month'"))), ("t - INTERVAL '1 year 1 hour'", later("INTERVAL '-1 year'") + " - INTERVAL '1 hour'"),
         ("t + INTERVAL (n) DAY", format!("CASE WHEN n = 0 THEN t ELSE {} END", later("INTERVAL (n) DAY"))), ("t + INTERVAL (n) MONTH", format!("CASE WHEN n = 0 THEN t ELSE {} END", later("INTERVAL (n) MONTH"))),
         ("t + INTERVAL '1 day' > u", later("INTERVAL '1 day'") + " > u"), ("t - INTERVAL '1 day' < l", later("INTERVAL '-1 day'") + " < l"),
     ] {
@@ -447,6 +447,8 @@ fn single_values() {
         // Once there's no such time, and once it's there twice.
         ("TIMESTAMPTZ '2024-03-31 02:30', TIMESTAMPTZ '2024-10-27 02:30', TIMESTAMPTZ '2024-10-27 02:30+02'", "2024-03-31 03:30:00+02|2024-10-27 02:30:00+01|2024-10-27 02:30:00+02"),
         ("TIMESTAMPTZ '2024-10-26 02:30' + INTERVAL '1 day', TIMESTAMPTZ '2024-10-27 02:30+02' + INTERVAL '0 days', TIMESTAMPTZ '2024-10-27 02:30+02' + 0 * INTERVAL '1 day', TIMESTAMPTZ '2024-10-27 02:30+02' + INTERVAL '1 month'", "2024-10-27 02:30:00+01|2024-10-27 02:30:00+02|2024-10-27 02:30:00+02|2024-11-27 02:30:00+01"),
+        // After the months, there's no such time, so the days go on from 03:30, as in PostgreSQL and DuckDB.
+        ("TIMESTAMPTZ '2023-12-31 02:30' + INTERVAL '3 months 2 days', TIMESTAMPTZ '2024-05-01 02:30' - INTERVAL '1 month 1 day', TIMESTAMPTZ '2024-04-30 02:30' + INTERVAL '-1 month 1 day'", "2024-04-02 03:30:00+02|2024-03-31 03:30:00+02|2024-03-31 03:30:00+02"),
         ("date_trunc('hour', TIMESTAMPTZ '2024-10-27 00:30+00'), date_trunc('hour', TIMESTAMPTZ '2024-10-27 01:30+00'), date_trunc('day', TIMESTAMPTZ '2024-10-27 12:00')", "2024-10-27 02:00:00+02|2024-10-27 02:00:00+01|2024-10-27 00:00:00+02"),
         ("date_trunc('day', TIMESTAMPTZ '2024-07-01 23:30+00', 'America/New_York')", "2024-07-01 06:00:00+02"),
         ("TIMESTAMPTZ '1850-01-01 00:00+00', TIMESTAMPTZ '1900-01-01 00:00+00', TIMESTAMPTZ '2500-07-01 12:00', TIMESTAMPTZ '9999-07-01 12:00', TIMESTAMPTZ '9999-01-01 12:00'", "1850-01-01 01:24:00+01:24|1900-01-01 01:24:00+01:24|2500-07-01 12:00:00+02|9999-07-01 12:00:00+02|9999-01-01 12:00:00+01"),

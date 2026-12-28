@@ -1504,6 +1504,7 @@ fn conditions_of_joins() {
             format!("SELECT id, (SELECT count(*) + count(t.k) FROM (SELECT k FROM d WHERE d.x > a.x) AS t {join} c ON c.k = t.k) FROM a"),
             format!("SELECT id, (SELECT count(*) FROM d JOIN b ON d.k = b.k AND a.x > 5 {join} c ON d.k = c.k AND c.x < a.x JOIN e ON e.id = c.id) FROM a"),
             format!("SELECT id FROM a WHERE NOT EXISTS (SELECT * FROM d SEMI JOIN b ON d.k = b.k AND a.x > 5 {join} c ON d.k = c.k WHERE c.x > 25)"),
+            format!("SELECT id, (SELECT count(*) FROM d JOIN b ON d.k = b.k AND a.x > 5 {join} (SELECT c.k FROM c LEFT JOIN e ON c.m = e.m) AS t ON d.k = t.k) FROM a"),
             // Also in a subquery of the condition.
             format!("SELECT id, (SELECT count(*) FROM d JOIN b ON d.k = b.k AND EXISTS (SELECT * FROM e WHERE e.k = a.k) {join} c ON d.k = c.k) FROM a"),
             format!("SELECT id, (SELECT count(*) + count(b.x) FROM d LEFT JOIN b ON d.k = b.k AND b.x < (SELECT max(x) FROM e WHERE e.k = a.k AND e.m = d.m) {join} c ON d.k = c.k) FROM a"),
@@ -1511,6 +1512,42 @@ fn conditions_of_joins() {
         ]);
     }
     compare_fixed("conditions of joins", &queries.iter().map(String::as_str).collect::<Vec<_>>());
+}
+
+/// The same in a subquery that depends on the query around it. Both sides of the join can need values from there, also within another subquery in `FROM`.
+#[test]
+fn conditions_of_joins_with_outer_values() {
+    // The largest value for the rows of one side, and for rows of the query around it.
+    let largest = |side: &str| format!("(SELECT max(c.x) FROM c WHERE c.x < a.x AND c.k = {side}.k)");
+    let (of_b, of_d) = (largest("b"), largest("d"));
+    let any = "EXISTS (SELECT x FROM e INTERSECT SELECT x FROM c WHERE c.x < a.x)";
+    // DuckDB can't run most of these, so it gets another form of them.
+    let joins = [
+        (format!("b JOIN d ON b.k = d.k AND {any}"), None),
+        (format!("b JOIN d ON b.k = d.k AND d.x < {of_d}"), None),
+        (format!("b LEFT JOIN d ON b.k = d.k AND d.x < {of_d}"), Some(format!("b LEFT JOIN (SELECT * FROM d WHERE d.x < {of_d}) AS d ON b.k = d.k"))),
+        (format!("b LEFT JOIN d ON b.k = d.k AND d.x < {of_b}"), Some(format!("(SELECT *, {of_b} AS largest FROM b) AS b LEFT JOIN d ON b.k = d.k AND d.x < b.largest"))),
+        (format!("b LEFT JOIN d ON b.k = d.k AND {any}"), Some(format!("b LEFT JOIN (SELECT * FROM d WHERE {any}) AS d ON b.k = d.k"))),
+        (format!("b RIGHT JOIN d ON b.k = d.k AND b.x < {of_b}"), Some(format!("(SELECT * FROM b WHERE b.x < {of_b}) AS b RIGHT JOIN d ON b.k = d.k"))),
+        (format!("b RIGHT JOIN d ON b.k = d.k AND b.x < {of_d}"), Some(format!("b RIGHT JOIN (SELECT *, {of_d} AS largest FROM d) AS d ON b.k = d.k AND b.x < d.largest"))),
+        (
+            format!("b JOIN e ON b.id = e.id AND e.x < a.x LEFT JOIN d ON b.k = d.k AND d.x < {of_d}"),
+            Some(format!("b JOIN e ON b.id = e.id AND e.x < a.x LEFT JOIN (SELECT * FROM d WHERE d.x < {of_d}) AS d ON b.k = d.k")),
+        ),
+        (format!("e, b JOIN d ON b.k = d.k AND d.x < {of_d} AND e.id < 3"), Some(format!("e JOIN b ON true JOIN d ON b.k = d.k AND d.x < {of_d} AND e.id < 3"))),
+    ];
+    let mut queries = vec![];
+    for (join, other) in &joins {
+        let other = other.as_ref().unwrap_or(join);
+        for (start, end) in [
+            ("SELECT id, (SELECT count(*) + count(b.id) + 100 * count(d.id) FROM ", ") FROM a"),
+            ("SELECT id, (SELECT count(*) + count(t.i) + 100 * count(t.j) FROM (SELECT b.id, d.id FROM ", ") AS t (i, j)) FROM a"),
+            ("SELECT id, (SELECT count(t.i) + 100 * count(t.j) FROM b AS s JOIN (SELECT b.id, d.id FROM ", ") AS t (i, j) ON t.i = s.id) FROM a"),
+        ] {
+            queries.push([join, other].map(|from| format!("{start}{from}{end}")));
+        }
+    }
+    compare_rewritten("conditions with outer values", &queries.iter().map(|[query, other]| (query.as_str(), other.as_str())).collect::<Vec<_>>());
 }
 
 /// All that connects these with the query around them are equalities.

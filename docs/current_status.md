@@ -22,8 +22,8 @@ The machine has 8 cores and 32 GB since 2026-12-28.
 
 1. **The whole suite** passed at `a8980381`, with 737 tests in 13 minutes, on 2026-12-28. It runs again every few merges, with `ALONE=1 scripts/heavy.sh scripts/test.sh`.
 2. **The three open pieces** are done: subqueries over long lists, `LEFT JOIN`s with a condition about one side, and `CASE` with many `WHEN`s.
-3. **[Small fixes](workdocs/small-fixes.md):** the first ten are done. Numbers 11 and 12 are next, which only matter for the random tests. What's left after that is rare, or needs a design first.
-4. **A long run of all random tests** with new seeds, for 45 minutes: `scripts/heavy.sh scripts/random_tests.py 45`. Getting them ready has turned up 13 mistakes in the engine, 12 of which are fixed. `needed_rows::random_functions_of_results` still fails with most seeds, see number 12 of the [small fixes](workdocs/small-fixes.md).
+3. **[Small fixes](workdocs/small-fixes.md):** the twelve confirmed ones are done. What's left is rare, or needs a design first.
+4. **A long run of all random tests** with new seeds, for 45 minutes: `scripts/heavy.sh scripts/random_tests.py 45`. The first one had 8 failures in 5,803 runs, which are being looked into, and then there's a second run. Getting the tests ready had turned up 13 mistakes in the engine, which are fixed.
 5. **Rename `Text` to `Bytes`,** the 16 bytes for a string, a list or JSON. That touches nearly everything, so nothing else should run meanwhile. The tests for three older fixes are a part of step 4 now: `498fd9c4` (constants in registers), `426fc2cc` (casting text to decimals) and `903423c6` (conditions with text functions over several tables).
 6. **A full benchmark.** On the new machine, DuckDB and DataFusion have to be measured again first, which takes over an hour. Four questions are left for it:
    - How fast is `array_agg(DISTINCT x)`? The queries are in `local/experiments/lists/distinct.sql`.
@@ -39,7 +39,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
 10. **The gaps for everyday queries:**
     - [Dates and times](workdocs/dates-and-times.md): `date_diff`, `strftime`, `time_bucket` and similar functions work, and so do intervals as values. Time zones are being built, and after them `strptime`, `to_char` and `TIME`.
     - Aggregates are done: `arg_max`, `first`, `bool_and`, quantiles, `mode`, `corr`, bits and approximate counts, and "the latest row for each customer" with `row_number() = 1` or `DISTINCT ON` is a grouping now. Rare ones are left, such as `histogram`, `skewness`, `approx_top_k`, and quantiles in sliding frames.
-    - [Conveniences](workdocs/conveniences.md): `generate_series`, `SELECT * EXCLUDE`, `GROUP BY ALL`, `filename`, `EXPLAIN`, `DESCRIBE`, views. Designed.
+    - [Conveniences](workdocs/conveniences.md): names from the same `SELECT`, `SELECT * EXCLUDE`, `COLUMNS`, `GROUP BY ALL` and `FROM` first work. `generate_series`, `filename`, `EXPLAIN`, `DESCRIBE` and views are next.
     - [Joins by time](workdocs/joins-by-time.md): as-of joins, which also fix the query where we're furthest behind DuckDB, and joins with two inequalities, such as events that overlap with a period. Being built.
     - [JSON](workdocs/json-arrays.md): `unnest` for arrays, paths with wildcards, and making JSON. Designed.
 11. **The missing types:** `STRUCT` and `MAP`, Parquet columns with decimals of more than 18 digits, large unsigned integers, and functions with functions in them, such as `list_transform`.

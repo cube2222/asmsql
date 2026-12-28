@@ -38,6 +38,10 @@ What Kuba agrees to moves to [clarifications.md](../clarifications.md), and this
 - **A quantile below 0 is an error.** In DuckDB, `quantile_cont(x, -0.3)` counts from the end.
 - **`mode` takes the first value in its order if several come equally often,** as in PostgreSQL. In DuckDB, it can be any of them.
 - **`corr` is null if one side is always the same,** as in PostgreSQL and DataFusion. In DuckDB, it's `NaN`.
+- **In `SELECT a + 1 AS b, b * 2`, a column called `b` still comes first,** also one of the query around it. So a query from PostgreSQL means the same with us. DuckDB takes the new name instead of a column of the query around it.
+- **Constants are keys in `GROUP BY ALL`,** as in DataFusion. So `SELECT 5, sum(x) FROM t GROUP BY ALL` returns nothing for an empty table, and in DuckDB a row.
+- **`0x1F` is 31,** as in PostgreSQL. DuckDB returns 0, with the name `x1F`.
+- **`hash(x)` returns other numbers than DuckDB,** and 62 bits instead of 64, because we have no unsigned integers yet.
 
 ## Waiting for Kuba
 

@@ -86,6 +86,8 @@ struct Generator<'r> {
     has_lists: bool,
     /// So that all tables have different names.
     aliases: usize,
+    /// The names from `WITH` that can be used right now, with the kinds of their columns.
+    named: Vec<(String, Vec<Kind>)>,
 }
 
 /// What an expression can use: its own query first, and then those around it.
@@ -409,7 +411,16 @@ impl Generator<'_> {
             }
             return from;
         }
-        let (sql, kinds) = self.rows(&[], depth - 1);
+        let (sql, kinds) = match self.below(8) {
+            0 => self.constants(),
+            // Mostly the same name again, so that several places read it.
+            1..5 if !self.named.is_empty() => {
+                let number = self.below(self.named.len());
+                let (name, kinds) = self.named[number].clone();
+                (format!("SELECT * FROM {name}"), kinds)
+            }
+            _ => self.rows(&[], depth - 1),
+        };
         // The first one has to be a number, to join with.
         let names = kinds.iter().enumerate().map(|(i, kind)| (format!("{alias}.c{i}"), *kind)).collect();
         let list = (0..kinds.len()).map(|i| format!("c{i}")).collect::<Vec<_>>().join(", ");
@@ -442,8 +453,30 @@ impl Generator<'_> {
         (self.rows_of(&kinds, scopes, depth), kinds)
     }
 
+    /// `VALUES` with a few rows, some of which have nulls.
+    fn constants(&mut self) -> (String, Vec<Kind>) {
+        let mut kinds = vec![Kind::Number];
+        kinds.extend((0..self.below(3)).map(|_| self.kind()));
+        let rows: Vec<String> = (0..1 + self.below(4)).map(|row| {
+            // Only the first row says for sure what type a column has.
+            let values = kinds.iter().map(|kind| if row > 0 && self.below(5) == 0 { "NULL".into() } else { self.constant(*kind) }).collect::<Vec<_>>();
+            format!("({})", values.join(", "))
+        }).collect();
+        (format!("VALUES {}", rows.join(", ")), kinds)
+    }
+
     /// One whose columns are of these kinds.
     fn rows_of(&mut self, kinds: &[Kind], scopes: Scopes, depth: usize) -> String {
+        if depth > 0 && self.below(8) == 0 {
+            let (rows, own) = self.rows(scopes, depth - 1);
+            let name = format!("w{}", self.alias());
+            let list = (0..own.len()).map(|i| format!("c{i}")).collect::<Vec<_>>().join(", ");
+            self.named.push((name.clone(), own));
+            let sql = self.rows_of(kinds, scopes, depth - 1);
+            self.named.pop();
+            // A second `WITH` would need brackets.
+            return if sql.starts_with("WITH ") { format!("WITH {name} ({list}) AS ({rows}) SELECT * FROM ({sql}) AS {name}_") } else { format!("WITH {name} ({list}) AS ({rows}) {sql}") };
+        }
         let mut sql = if self.below(6) == 0 { self.set(kinds, scopes, depth) } else { self.select(kinds, scopes, depth) };
         if self.below(4) == 0 {
             let keys = (1..=kinds.len()).map(|i| format!("{i}{}", self.pick(&["", " DESC", " NULLS FIRST"]))).collect::<Vec<_>>().join(", ");
@@ -495,6 +528,19 @@ impl Generator<'_> {
                 let list: Vec<String> = kinds.iter().map(|kind| self.of_groups(*kind, &groups, depth)).collect();
                 let having = if self.below(3) == 0 { format!(" HAVING {}", self.condition_of_groups(&groups, depth)) } else { String::new() };
                 (list, format!(" GROUP BY {group_by}{having}"))
+            }
+            1 if self.below(2) == 0 => {
+                // The order leaves no doubt which row comes first, as far as anybody can tell.
+                let all = from.names.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>().join(", ");
+                let (number, key) = (self.value(Kind::Number, &inner, 0), self.random.pick(&from.names).0.clone());
+                let function = self.pick(&["row_number()", "count(*)", "sum({})", "min({})", "max({})", "rank()", "lag({})", "first_value({})", "dense_rank()"]).replace("{}", &number);
+                let partition = if self.below(3) > 0 { format!("PARTITION BY {key} ") } else { String::new() };
+                let window = format!("{function} OVER ({partition}ORDER BY {}{all})", self.pick(&["", &format!("{number}, "), &format!("{number} DESC, ")]));
+                let mut list: Vec<String> = kinds.iter().map(|kind| self.value(*kind, &inner, depth / 2)).collect();
+                if let Some(at) = kinds.iter().rposition(|kind| *kind == Kind::Number) {
+                    list[at] = window;
+                }
+                (list, String::new())
             }
             _ => (kinds.iter().map(|kind| self.value(*kind, &inner, depth)).collect(), String::new()),
         };
@@ -876,7 +922,7 @@ pub fn compare_without_each(name: &str, query: impl Fn(&mut Random, &[&str]) -> 
 fn random_subqueries(correlated: Correlated, has_lists: bool) {
     // Those with lists have more tables, so there are fewer of them, and they are nested less.
     let (count, depths) = if has_lists { (50, 5) } else { (100, 6) };
-    let queries = |random: &mut Random| (0..count).map(|i| Generator { random, correlated, has_lists, aliases: 0 }.statement(i % depths)).collect();
+    let queries = |random: &mut Random| (0..count).map(|i| Generator { random, correlated, has_lists, aliases: 0, named: vec![] }.statement(i % depths)).collect();
     let Outcome { same, unsupported, only_fails_in_duckdb, same_as_postgres, not_grouped, fails_as_written, may_fail, needs_too_much, wrong } = compare_random(&format!("{correlated:?}-{has_lists}"), all_ways, queries);
     println!("{same} are the same, {same_as_postgres} are the same as in PostgreSQL, {only_fails_in_duckdb} only fail in DuckDB, {fails_as_written} only don't fail there because nothing needs a value, {may_fail} fail where that's fine, and these aren't supported: {unsupported:#?}");
     assert!(wrong.0.is_empty(), "these are wrong: {wrong:#?}");

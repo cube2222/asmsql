@@ -20,7 +20,7 @@ What Kuba agrees to moves to [clarifications.md](../clarifications.md), and this
 - **Reading JSON and CSV counts towards the memory limit,** as for Parquet. So a file with very long lines can fail now, where it worked before.
 - **The process keeps at most 1 GB of freed memory, plus twice what the largest query has needed.** Before, it could keep any amount, and grew with every run of some queries. About every third run of such a query takes 20 to 30 ms longer now. Another way would have made many queries about 10% slower.
 - **Decimal constants become the closest float.** Before, one with more than 15 digits could become the float next to it, and then `x = 25240886.583138626` didn't find that number. Decimal columns that are cast to floats still round like before, so the two can differ in the last digit.
-- **`arg_max` and `row_number() = 1` take the first row in the table if several have the same key.** In DuckDB, it's any of them, and changes between runs. What that costs wasn't measured, although the rule is that it may cost up to 10%.
+- **`arg_max` and `row_number() = 1` take the first row in the table if several have the same key.** In DuckDB, it's any of them, and changes between runs. It costs 0 to 3% if many rows have the same key. If hardly any have, it's 8 to 12% with 100 to 1,000 groups, and up to 7% with more. The rule is that it may cost about 10%.
 - **`count_if` of no rows is 0,** like any other count. In DuckDB, it's null.
 - **`DISTINCT ON (a) ... ORDER BY b` works,** as in DuckDB. PostgreSQL and DataFusion only allow it if `a` comes first in the order.
 - **A broken regular expression is an error right away if it's a constant,** even if the table is empty. If it's calculated, it's only one for rows that need it.
@@ -31,6 +31,13 @@ What Kuba agrees to moves to [clarifications.md](../clarifications.md), and this
 - **An interval with months can't be a column of a result,** such as `SELECT age(a, b)`, because months have different lengths. Adding it to a date, comparing it and `extract(year FROM age(a, b))` work.
 - **`date_diff('week', a, b)` counts Mondays.** DuckDB 2.0.1 counts how often seven days are over, but its documentation and its developers say that it should be Mondays.
 - **The 21st century starts with 2001,** as in PostgreSQL. In DuckDB's `date_trunc` and `date_diff`, it's 2000.
+- **`approx_count_distinct` is exact with groups, or below 8M rows.** Otherwise, it's an estimate that's usually off by 0.81%, because that's much faster there: 70 instead of 343 ms for 100M different numbers.
+- **`approx_quantile` is always exact,** because that's faster than the approximate one in DuckDB. As there, the result has the type of the values, so the one between 1 and 2 is 2.
+- **Quantiles go by the fraction as it's written.** So `percentile_disc(0.07)` of 1 to 100 is 7. In PostgreSQL, it's 8, because 0.07 * 100 is a bit more than 7 with floats.
+- **`quantile_cont` of decimals is a float,** like `median` and `avg`. In DuckDB, it's a decimal.
+- **A quantile below 0 is an error.** In DuckDB, `quantile_cont(x, -0.3)` counts from the end.
+- **`mode` takes the first value in its order if several come equally often,** as in PostgreSQL. In DuckDB, it can be any of them.
+- **`corr` is null if one side is always the same,** as in PostgreSQL and DataFusion. In DuckDB, it's `NaN`.
 
 ## Waiting for Kuba
 

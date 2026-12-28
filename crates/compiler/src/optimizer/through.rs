@@ -83,8 +83,9 @@ fn through_key(join: &Join, used: &BTreeSet<usize>, [left, right]: [&JoinTree; 2
     let connecting = &columns_in(&links) - &of_right;
     let table = join.numbering.owner(*connecting.first()?);
     let columns = join.columns_of(&JoinTree::Table(table));
-    // Without a row of that table, there can't be a match.
-    let is_key = |[a, b]: &[Expr; 2]| [(a, b), (b, a)].iter().any(|(own, other)| columns.is_superset(&own.column_numbers()) && !own.columns().is_empty() && of_right.is_superset(&other.column_numbers()));
+    // Without a row of that table, there can't be a match. That's not true for `coalesce(v.n, 0)`.
+    let is_own = |own: &Expr| columns.is_superset(&own.column_numbers()) && own.is_null_without(&|column| columns.contains(&column));
+    let is_key = |[a, b]: &[Expr; 2]| [(a, b), (b, a)].iter().any(|(own, other)| is_own(own) && of_right.is_superset(&other.column_numbers()));
     let has_key = links.iter().flat_map(equal_sides).any(|sides| is_key(&sides));
     if !has_key || !connecting.is_subset(&columns) || !used.is_disjoint(&columns) || !columns_in(&others).is_disjoint(&columns) {
         return None;

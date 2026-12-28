@@ -1477,6 +1477,10 @@ fn tables_from_subqueries() {
         "WITH t AS (SELECT id, k IN (SELECT m FROM c) AS f FROM b WHERE x > 5) SELECT a.id, t.id, t.f, t.f IS NULL FROM a FULL JOIN t ON t.id = a.x",
         "SELECT id, (SELECT a.k IN (SELECT m FROM c) WHERE a.x > 5) FROM a",
         "SELECT id, (SELECT a.k IN (SELECT m FROM c) FROM b WHERE b.id = a.x) FROM a",
+        // Here, a row without a match in the first subquery can still have one in the second.
+        "SELECT id FROM a WHERE (SELECT count(*) FROM b WHERE b.k = a.k) IN (SELECT m FROM c)",
+        "SELECT id FROM a WHERE coalesce((SELECT max(m) FROM b WHERE b.k < a.k), 0) IN (SELECT m FROM c)",
+        "SELECT a.id FROM a LEFT JOIN (SELECT k, count(*) AS n FROM b GROUP BY k) AS t ON t.k = a.k WHERE EXISTS (SELECT * FROM c WHERE c.m = coalesce(t.n, 0))",
         // Once the subquery has run, it's known that the list is the same for all rows, so none of its columns is needed for that.
         "SELECT [q.k % 3][q.m:] FROM (SELECT DISTINCT c.s, c.x, a.k, a.m FROM c JOIN a ON c.k = a.k WHERE a.id = 0) AS q LEFT JOIN b ON b.id = q.x",
         "SELECT n, count(*), sum(k) FROM (SELECT k, count(*) AS n, sum(x) FROM a GROUP BY k) GROUP BY n",

@@ -1,7 +1,7 @@
 //! Finds only the best match of each row, as in `ASOF JOIN`. The rows of the stored table that have the same key are sorted for that, so the best one is at an end of the
 //! range that a row needs. After that, it's as if the row had matched a key that nothing else has.
 
-use super::{JoinOptions, check::Checker, joined::Combinations, search::{Searcher, Searches}, table::StoredTable};
+use super::{JoinOptions, check::{Checker, InRange}, joined::Combinations, search::{Searcher, Searches}, table::StoredTable};
 use crate::{Result, limit::QueryMemory, sink::BATCH};
 use compiler::{Best, ColumnBatch};
 
@@ -124,9 +124,8 @@ impl<'a> BestFinder<'a> {
             self.ranges.extend(ranges);
             self.none.iter().for_each(|row| self.ranges[*row as usize] = Range::default());
         } else {
-            let (positions, starts) = checker.candidates(scan, &self.rows, keys)?;
-            match starts {
-                Some(starts) => self.ranges.extend(positions.iter().map(|at| Range { start: starts[*at as usize], end: starts[*at as usize + 1] })),
+            match checker.candidates(scan, &self.rows, keys)? {
+                Some(InRange { keys: positions, starts }) => self.ranges.extend(positions.iter().map(|at| Range { start: starts[*at as usize], end: starts[*at as usize + 1] })),
                 None => self.ranges.extend(keys.iter().map(whole)),
             }
         }

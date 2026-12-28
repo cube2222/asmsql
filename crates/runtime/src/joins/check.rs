@@ -132,15 +132,19 @@ pub struct Checker<'a> {
     search: Search,
 }
 
+/// The rows of the stored table in the range of each other row, as if each of these had a key of its own.
+pub struct InRange {
+    pub keys: Vec<u32>,
+    /// Where the rows of each key start, and then where they end.
+    pub starts: Vec<u32>,
+}
+
 /// Where the rows of a range are.
 #[derive(Default)]
 struct Ends {
     picked: Vec<Picked>,
     numbers: Vec<i64>,
     rows: Vec<u32>,
-    /// The start and the end for each row, and the positions of the former.
-    starts: Vec<u32>,
-    keys: Vec<u32>,
     /// How large the second number of a match has to be at least, if there is one.
     least: Vec<i64>,
     /// The rows whose range has only one end, with their keys, and the last number before that end.
@@ -254,19 +258,17 @@ impl<'a> Checker<'a> {
         unsafe { ends.run(&mut columns, rows.count, with_ends, numbers) }
     }
 
-    /// Finds the rows of the stored table that can match some others, given the numbers of their keys. If these are sorted, this returns
-    /// other keys and other starts, which only have the rows in the right range.
-    pub fn candidates<'k>(&'k mut self, scan: &mut dyn FnMut(usize) -> Result<ColumnBatch>, rows: &Combinations, keys: &'k [u32]) -> Result<(&'k [u32], Option<&'k [u32]>)> {
-        let Check { table, range: Some(range @ Range { ends, from, to, null, second, .. }), .. } = self.check else { return Ok((keys, self.check.table.starts())) };
+    /// Finds the rows of the stored table that can match some others, given the numbers of their keys. `None` if that's all rows with the same key.
+    pub fn candidates(&mut self, scan: &mut dyn FnMut(usize) -> Result<ColumnBatch>, rows: &Combinations, keys: &[u32]) -> Result<Option<InRange>> {
+        let Check { table, range: Some(range @ Range { ends, from, to, null, second, .. }), .. } = self.check else { return Ok(None) };
         let (starts, order) = table.sorted().expect("it's sorted");
         self.make_ends(range, scan, rows)?;
-        let Ends { numbers, rows: with_ends, starts: found, keys: positions, least: of_rows, asked, keys_of_asked, last, .. } = &mut self.ends;
+        let Ends { numbers, rows: with_ends, least: of_rows, asked, keys_of_asked, last, .. } = &mut self.ends;
         let less = if self.searcher.is_some() { range.less() } else { 0 };
         asked.clear();
         keys_of_asked.clear();
         last.clear();
-        found.clear();
-        found.resize(2 * rows.count, 0);
+        let mut found = vec![0; 2 * rows.count];
         of_rows.clear();
         of_rows.resize(rows.count, i64::MAX);
         for (i, ends_of_row) in numbers.chunks_exact(ends.rows.width).enumerate() {
@@ -320,9 +322,7 @@ impl<'a> Checker<'a> {
             }
         }
         self.search.start();
-        positions.clear();
-        positions.extend((0..rows.count as u32).map(|row| 2 * row));
-        Ok((positions, Some(found)))
+        Ok(Some(InRange { keys: (0..rows.count as u32).map(|row| 2 * row).collect(), starts: found }))
     }
 
     /// Takes out a match that nobody needs again, so that [`next`](Self::next) doesn't find it anymore. The table has to be [copied](Check::with_own_ends) for that.
@@ -355,8 +355,8 @@ impl<'a> Checker<'a> {
         let scanned = pairs.scanned.get_or_insert_default();
         scanned.clear();
         scanned.extend_from_slice(rows);
-        let (keys, starts) = self.candidates(scan, &pairs, keys)?;
-        let (keys, starts) = (keys.to_vec(), starts.map(|starts| starts.to_vec()));
+        let in_range = self.candidates(scan, &pairs, keys)?;
+        let (keys, starts) = in_range.as_ref().map_or((keys, self.check.table.starts()), |found| (&found.keys[..], Some(&found.starts[..])));
         if self.filter.is_none() {
             // Then every row in the range matches.
             let starts = starts.expect("it's a range");
@@ -382,13 +382,13 @@ impl<'a> Checker<'a> {
             }
             Ok::<_, crate::Error>(())
         };
-        match &starts {
+        match starts {
             None => {
                 let every: Vec<u32> = (0..rows.len() as u32).collect();
-                check(self, &every, &keys, &mut has_match)?;
+                check(self, &every, keys, &mut has_match)?;
             }
             Some(starts) if self.check.is_searched() => {
-                while self.next(&mut matches, &keys, starts, |i| has_match[i]) {
+                while self.next(&mut matches, keys, starts, |i| has_match[i]) {
                     check(self, &matches.copies, &matches.rows, &mut has_match)?;
                 }
             }
@@ -397,11 +397,11 @@ impl<'a> Checker<'a> {
                 let some: Vec<u32> = (0..rows.len() as u32).filter(|i| starts[keys[*i as usize] as usize] < starts[keys[*i as usize] as usize + 1]).collect();
                 let first: Vec<u32> = some.iter().map(|i| starts[keys[*i as usize] as usize]).collect();
                 check(self, &some, &first, &mut has_match)?;
-                matches.start(&keys, starts);
-                matches.skip(&keys, starts, |i| has_match[i]);
-                while matches.next(&keys, starts) {
+                matches.start(keys, starts);
+                matches.skip(keys, starts, |i| has_match[i]);
+                while matches.next(keys, starts) {
                     check(self, &matches.copies, &matches.rows, &mut has_match)?;
-                    matches.skip(&keys, starts, |i| has_match[i]);
+                    matches.skip(keys, starts, |i| has_match[i]);
                 }
             }
         }

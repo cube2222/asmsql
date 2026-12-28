@@ -193,22 +193,23 @@ impl<'a> Worker<'a> {
         }
         let mut checker = self.checker.take().expect("there's something to check");
         let mut scanned = Combinations { count: self.rows.len(), scanned: Some(std::mem::take(&mut self.rows)), rows: vec![vec![]], without_scanned: false };
-        let (keys, starts) = checker.candidates(&mut |position| self.batch.column(source, position), &scanned, &self.keys)?;
-        let (keys, starts) = (keys.to_vec(), starts.map(|starts| starts.to_vec()));
+        let own_keys = std::mem::take(&mut self.keys);
+        let in_range = checker.candidates(&mut |position| self.batch.column(source, position), &scanned, &own_keys)?;
+        let (keys, starts) = in_range.as_ref().map_or((&own_keys[..], table.starts()), |found| (&found.keys[..], Some(&found.starts[..])));
         self.checker = Some(checker);
         self.rows = scanned.scanned.take().expect("it was there just now");
-        match &starts {
+        match starts {
             None => {
                 let rows = std::mem::take(&mut self.rows);
-                self.check(source, &rows, &keys)?;
+                self.check(source, &rows, keys)?;
                 self.rows = rows;
             }
             Some(starts) if marks.kind == Kind::Ranges => {
                 keys.iter().for_each(|key| marks.add_range(starts[*key as usize], starts[*key as usize + 1]));
             }
             Some(starts) => {
-                self.matches.start(&keys, starts);
-                while self.checker.as_mut().expect("there's something to check").next(&mut self.matches, &keys, starts, |_| false) {
+                self.matches.start(keys, starts);
+                while self.checker.as_mut().expect("there's something to check").next(&mut self.matches, keys, starts, |_| false) {
                     let Matches { copies, rows, .. } = &mut self.matches;
                     let own: Vec<u32> = copies.iter().map(|copy| self.rows[*copy as usize]).collect();
                     let rows = std::mem::take(rows);
@@ -217,6 +218,7 @@ impl<'a> Worker<'a> {
                 }
             }
         }
+        self.keys = own_keys;
         Ok(())
     }
 

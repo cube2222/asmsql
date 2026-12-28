@@ -236,13 +236,15 @@ impl<'a, S: Sink> Worker<'a, S> {
         let BranchBuffers { keys, checker, .. } = &mut self.branches[number];
         if let Some(checker) = checker {
             let (keys, batch) = (std::mem::take(keys), &mut self.batch);
-            let (new_keys, new_starts) = checker.candidates(&mut |position| batch.column(source, position), &self.steps[number], &keys)?;
-            if new_starts.map(|starts| starts.as_ptr()) != starts.map(|starts| starts.as_ptr()) {
-                (ranges, self.branches[number].keys) = (new_starts.expect("it's sorted").to_vec(), new_keys.to_vec());
-                starts = Some(&ranges);
-            } else {
-                self.branches[number].keys = keys;
-            }
+            let in_range = checker.candidates(&mut |position| batch.column(source, position), &self.steps[number], &keys)?;
+            self.branches[number].keys = match in_range {
+                Some(found) => {
+                    ranges = found.starts;
+                    starts = Some(&ranges);
+                    found.keys
+                }
+                None => keys,
+            };
         }
         if let Some(is_last) = only_one {
             let starts = starts.expect("it's sorted");

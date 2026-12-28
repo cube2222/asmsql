@@ -218,7 +218,7 @@ fn neighbors(f: &mut Builder, digits: Val<B16>) -> Val<H8> {
 }
 
 /// The same for the digits in these lanes.
-fn pairs<const N: usize>(f: &mut Builder, digits: Val<B16>, lanes: [u8; N]) -> Val<H8> {
+pub(crate) fn pairs<const N: usize>(f: &mut Builder, digits: Val<B16>, lanes: [u8; N]) -> Val<H8> {
     let lanes = f.constant::<B16>(places(lanes));
     let digits = f.tbl_16b(digits, lanes);
     neighbors(f, digits)

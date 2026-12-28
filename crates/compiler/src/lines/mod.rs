@@ -343,7 +343,7 @@ fn booleans() -> Function {
 }
 
 /// Four bits for each byte of a comparison.
-fn nibbles(f: &mut Builder, mask: Val<B16>) -> Val<X> {
+pub(crate) fn nibbles(f: &mut Builder, mask: Val<B16>) -> Val<X> {
     let bits = f.shrn_8b(mask.cast(), 4);
     f.fmov_x_d(bits)
 }

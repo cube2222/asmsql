@@ -1,8 +1,8 @@
 //! Reads dates and timestamps in a format that's known while planning, such as `%d.%m.%Y`.
 //!
-//! The kernel is made for exactly this format. First, it assumes that all numbers have all of their digits, so that everything is at a fixed place, and doesn't have to wait
-//! for what comes before it. If that's wrong, it goes through the text again, one part after the other. What's rare, such as several spaces instead of one, and all errors
-//! are left to the simple version in Rust:
+//! The kernel is made for exactly this format. First, it assumes that all numbers have all of their digits, so that everything is at a fixed place, and vectors can check and read
+//! all of it at once. If that's wrong, it goes through the text again, one part after the other. After that happened, it doesn't even try the first way for some texts. What's
+//! rare, such as several spaces instead of one, and all errors are left to the simple version in Rust:
 //!
 //! ```text
 //! 05.03.2024  →  digits at 0, 1, 3, 4 and 6 to 9, points at 2 and 5, and the end at 10
@@ -16,10 +16,10 @@ use super::{
 use crate::{
     Type, Zone,
     calendar::{DAY, HOUR, MINUTE, SECOND, days, days_in},
-    lines::{OfValues, Source, dates::{days_of, utc}},
+    lines::{OfValues, Source, dates::{days_of, pairs, utc}, nibbles},
 };
-use backend::{BitRange, Builder, Cond, Function, P, Val, Var, X};
-use std::{array::from_fn, ops::Range, sync::LazyLock};
+use backend::{B16, BitRange, Builder, Cond, D2, Function, P, Val, Var, X};
+use std::{array::from_fn, collections::VecDeque, ops::Range, sync::LazyLock};
 
 pub const WEEKDAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 pub const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
@@ -324,29 +324,47 @@ impl MomentFormat {
             f.ret(left);
             return f.finish();
         }
-        let (mut texts, at) = InTexts::new();
+        // After a text that didn't have all digits, some others aren't tried like that. If the next try fails, too, it's twice as many.
+        const MOST_SKIPPED: u64 = 128;
+        let (mut texts, at, [skipped, step, next_try]) = InTexts::with_state([0, 1, 0]);
         texts.empty_error = self.empty.as_ptr() as u64;
-        // Texts where that makes no difference have nothing that's written in several ways.
-        if self.parts.iter().any(|part| matches!(part, Part::Number(..) | Part::Fraction(_))) {
-            let (at, one_by_one) = (texts.f().variable(at), texts.f().label());
-            let unusual = texts.set_unusual(one_by_one);
-            self.emit(&mut texts, at.fixed(), true);
-            texts.set_unusual(unusual);
-            texts.f().place(one_by_one);
-            self.emit(&mut texts, at.fixed(), false);
-        } else {
-            self.emit(&mut texts, at, false);
-        }
+        let left = texts.left();
+        let f = texts.f();
+        let (at, again, one_by_one) = (f.variable(at), f.label(), f.label());
+        f.branch_not_zero(skipped, one_by_one);
+        let unusual = texts.set_unusual(again);
+        self.emit(&mut texts, at.fixed(), true);
+        texts.set_unusual(unusual);
+
+        let f = texts.f();
+        f.place(again);
+        let (one, most) = (f.constant::<X>(1), f.constant::<X>(MOST_SKIPPED));
+        let twice = f.lsl_x(step, 1);
+        let twice = f.select_x(twice, Cond::Below, most, twice, most);
+        let after = f.select_x(left, Cond::Eq, next_try, twice, one);
+        f.set(step, after);
+        f.set(skipped, after);
+        let after = f.sub_x(left, after);
+        f.set(next_try, after);
+        f.place(one_by_one);
+        let fewer = f.sub_x_imm(skipped, 1);
+        f.set(skipped, fewer);
+        self.emit(&mut texts, at.fixed(), false);
         texts.into_function()
     }
 
     /// Reads a single text. If all numbers `have_most` digits, the parts after them are at a known place.
     fn emit(&self, texts: &mut InTexts, at: Val<P>, have_most: bool) {
         let end = texts.end();
-        let mut c = Reader { f: texts.f(), at, offset: 0, end, checks: vec![], have_most };
+        let mut c = Reader { f: texts.f(), at, offset: 0, end, checks: vec![], ahead: Ahead::Numbers(VecDeque::new()) };
+        if have_most {
+            c.read_ahead(&self.parts);
+        } else {
+            c.find_digits(self.parts.iter().map(Part::longest).sum());
+        }
         let (mut year, mut month, mut day, mut day_of_year) = (None, None, None, None);
         let (mut hour, mut minute, mut second, mut fraction, mut is_pm, mut ahead) = (None, None, None, None, None, None);
-        for part in &self.parts {
+        for (i, part) in self.parts.iter().enumerate() {
             match part {
                 Part::Text(text) => c.text(text),
                 Part::Spaces => c.text(b" "),
@@ -385,6 +403,9 @@ impl MomentFormat {
                 Part::HalfOfDay => is_pm = Some(c.half_of_day()),
                 Part::Offset => ahead = Some(c.offset()),
                 Part::Zone => unreachable!("there's no kernel for these"),
+            }
+            if have_most && part.expected().is_none() {
+                c.read_ahead(&self.parts[i + 1..]);
             }
         }
         c.check_end();
@@ -467,6 +488,38 @@ impl Part {
     }
 }
 
+/// What a byte has to be.
+#[derive(Clone, Copy, PartialEq)]
+enum Expected {
+    Digit,
+    Exactly(u8),
+    /// Something that's checked later.
+    Any,
+}
+
+impl Part {
+    /// What its bytes have to be if it has all digits. `None` if it still can have several lengths.
+    fn expected(&self) -> Option<Vec<Expected>> {
+        match self {
+            Part::Text(text) => Some(text.iter().copied().map(Expected::Exactly).collect()),
+            Part::Spaces => Some(vec![Expected::Exactly(b' ')]),
+            Part::Separator(byte) => Some(vec![Expected::Exactly(*byte)]),
+            Part::Number(_, digits) | Part::Fraction(digits) => Some(vec![Expected::Digit; *digits as usize]),
+            Part::Month { is_short: true } | Part::Weekday { is_short: true } => Some(vec![Expected::Any; 3]),
+            Part::HalfOfDay => Some(vec![Expected::Any; 2]),
+            Part::Month { .. } | Part::Weekday { .. } | Part::Offset | Part::Zone => None,
+        }
+    }
+}
+
+/// What's known about the bytes after the current place.
+enum Ahead {
+    /// All numbers have all of their digits. These are the next ones, with two digits each.
+    Numbers(VecDeque<Val<X>>),
+    /// There's a bit for each byte after `at`, which is 1 for digits. Bytes after the end aren't digits.
+    Digits(Val<X>),
+}
+
 /// Emits code that goes through a text.
 struct Reader<'a> {
     f: &'a mut Builder,
@@ -476,29 +529,115 @@ struct Reader<'a> {
     end: Var<P>,
     /// All of these have to be 1.
     checks: Vec<Val<X>>,
-    have_most: bool,
+    ahead: Ahead,
 }
 
-/// The same byte 8 times.
-const fn each(byte: u8) -> u64 {
-    u64::from_le_bytes([byte; 8])
-}
 
 impl Reader<'_> {
     fn byte(&mut self, after: usize) -> Val<X> {
         self.f.ldrb(self.at, self.offset + after)
     }
 
-    /// How many bytes are left.
-    fn left(&mut self) -> Val<X> {
-        let left = self.f.distance(self.end, self.at);
-        if self.offset > 0 { self.f.sub_x_imm(left, self.offset) } else { left }
+    /// Checks all of the next parts at once, until one that can have several lengths. Also reads their numbers with two or four digits.
+    fn read_ahead(&mut self, parts: &[Part]) {
+        const SIZE: usize = 16;
+        struct Window {
+            start: usize,
+            bytes: Vec<Expected>,
+            /// Where the first digits of numbers with two of them are.
+            numbers: Vec<u8>,
+        }
+        let mut windows = vec![Window { start: 0, bytes: vec![], numbers: vec![] }];
+        for (part, expected) in parts.iter().map_while(|part| part.expected().map(|expected| (part, expected))) {
+            let has_pairs = matches!(part, Part::Number(_, 2 | 4));
+            for bytes in expected.chunks(if has_pairs { 2 } else { 1 }) {
+                let last = windows.last().expect("there's always one");
+                if last.bytes.len() + bytes.len() > SIZE {
+                    let start = last.start + last.bytes.len();
+                    windows.push(Window { start, bytes: vec![], numbers: vec![] });
+                }
+                let window = windows.last_mut().expect("there's always one");
+                if has_pairs {
+                    window.numbers.push(window.bytes.len() as u8);
+                }
+                window.bytes.extend(bytes);
+            }
+        }
+        let f = &mut *self.f;
+        let (mut numbers, mut wrong) = (VecDeque::new(), None);
+        for Window { start, bytes, numbers: places } in windows {
+            if bytes.iter().all(|byte| *byte == Expected::Any) {
+                continue;
+            }
+            let all = |of: fn(Expected) -> u8| -> [u8; SIZE] { from_fn(|i| of(bytes.get(i).copied().unwrap_or(Expected::Any))) };
+            let least = f.constant::<B16>(all(|byte| match byte {
+                Expected::Exactly(byte) => byte,
+                _ => b'0',
+            }));
+            let most = f.constant::<B16>(all(|byte| match byte {
+                Expected::Digit => 9,
+                Expected::Exactly(_) => 0,
+                Expected::Any => 0xff,
+            }));
+            let actual = f.ldur_q(self.at, start);
+            let digits = f.sub_16b(actual.cast(), least);
+            let others = f.cmhi_16b(digits, most);
+            wrong = Some(wrong.map_or(others, |wrong| f.orr::<B16>(wrong, others)));
+            if places.is_empty() {
+                continue;
+            }
+            let lanes: [u8; SIZE] = from_fn(|i| places.get(i / 2).map_or(0xff, |first| first + i as u8 % 2));
+            let found: Val<D2> = pairs(f, digits, lanes).cast();
+            for (half, count) in [(0, places.len().min(4)), (1, places.len().saturating_sub(4))] {
+                if count > 0 {
+                    let all = if half == 0 { f.fmov_x_d(found.cast()) } else { f.umov_x_high(found) };
+                    numbers.extend((0..count).map(|i| f.ubfx_x(all, BitRange { start: 16 * i as u32, len: 16 })));
+                }
+            }
+        }
+        if let Some(wrong) = wrong {
+            let wrong = nibbles(f, wrong);
+            self.checks.push(f.compare_x_imm(wrong, Cond::Eq, 0));
+        }
+        self.ahead = Ahead::Numbers(numbers);
     }
 
+    /// Finds out which of this many bytes are digits.
+    fn find_digits(&mut self, count: usize) {
+        let f = &mut *self.f;
+        let (zero, ten) = (f.constant::<B16>([b'0'; 16]), f.constant::<B16>([10; 16]));
+        let bits = f.constant::<B16>(from_fn(|i| 1 << (i % 8)));
+        let mut vectors: Vec<Val<B16>> = (0..count.div_ceil(16).next_power_of_two())
+            .map(|i| {
+                let bytes = f.ldur_q(self.at, 16 * i);
+                let digits = f.sub_16b(bytes.cast(), zero);
+                let are_digits = f.cmhi_16b(ten, digits);
+                f.and::<B16>(are_digits, bits)
+            })
+            .collect();
+        // Three times, two neighbors become one byte. With a single vector, the bits after the first 16 mean nothing, but such a text is too long anyway.
+        for _ in 0..3 {
+            vectors = vectors.chunks(2).map(|pair| f.addp_16b(pair[0], pair[pair.len() - 1])).collect();
+        }
+        let all = f.fmov_x_d(vectors[0].cast());
+        let (len, ones) = (f.distance(self.end, self.at), f.constant::<X>(u64::MAX));
+        let after = f.lsl_x_by(ones, len);
+        self.ahead = Ahead::Digits(f.bic_x(all, after));
+    }
+
+    /// Whether this byte is a digit, if there's one bit for each of them.
+    fn is_digit(&mut self, are_digits: Val<X>, after: usize) -> Val<X> {
+        self.f.ubfx_x(are_digits, BitRange { start: (self.offset + after) as u32, len: 1 })
+    }
+
+    /// Goes on this many bytes after the current place.
     fn skip(&mut self, count: Val<X>) {
-        let at = self.f.add_p(self.at, count);
-        self.at = if self.offset > 0 { self.f.add_p_imm(at, self.offset) } else { at };
+        let count = if self.offset > 0 { self.f.add_x_imm(count, self.offset) } else { count };
+        self.at = self.f.add_p(self.at, count);
         self.offset = 0;
+        if let Ahead::Digits(are_digits) = self.ahead {
+            self.ahead = Ahead::Digits(self.f.lsr_x_by(are_digits, count));
+        }
     }
 
     fn check_end(&mut self) {
@@ -512,6 +651,10 @@ impl Reader<'_> {
     }
 
     fn text(&mut self, text: &[u8]) {
+        if let Ahead::Numbers(_) = self.ahead {
+            self.offset += text.len();
+            return;
+        }
         for part in text.chunks(8) {
             if let [byte] = part {
                 let actual = self.byte(0);
@@ -537,60 +680,38 @@ impl Reader<'_> {
 
     /// One digit or two.
     fn two_digits(&mut self) -> Val<X> {
-        let ([first, second], [is_first, is_second]) = { let (a, b) = (self.digit(0), self.digit(1)); ([a.0, b.0], [a.1, b.1]) };
+        let are_digits = match &mut self.ahead {
+            Ahead::Numbers(numbers) => {
+                self.offset += 2;
+                return numbers.pop_front().expect("they were all read before");
+            }
+            Ahead::Digits(are_digits) => *are_digits,
+        };
+        let [is_first, is_second] = [0, 1].map(|after| self.is_digit(are_digits, after));
         self.checks.push(is_first);
-        let ten = self.f.constant::<X>(10);
+        let [first, second] = [0, 1].map(|after| {
+            let byte = self.byte(after);
+            self.f.sub_x_imm(byte, b'0' as usize)
+        });
+        let (zero, ten) = (self.f.constant::<X>(0), self.f.constant::<X>(10));
         let both = self.f.madd_x(first, ten, second);
-        if self.have_most {
-            self.checks.push(is_second);
-            self.offset += 2;
-            return both;
-        }
-        // Whatever comes after the end isn't a part of it.
-        let left = self.left();
-        let is_inside = self.f.compare_x_imm(left, Cond::Gt, 1);
-        let is_second = self.f.and_x(is_second, is_inside);
-        let zero = self.f.constant::<X>(0);
         let number = self.f.select_x(is_second, Cond::Ne, zero, both, first);
         self.offset += 1;
         self.skip(is_second);
         number
     }
 
-    /// Four bits for each of 8 characters, which are 3 for digits.
-    fn kinds(&mut self, bytes: Val<X>) -> Val<X> {
-        let (high, six) = (self.f.constant::<X>(each(0xf0)), self.f.constant::<X>(each(6)));
-        let first = self.f.and_x(bytes, high);
-        // With 6 more, those after the last digit have other high bits.
-        let more = self.f.add_x(bytes, six);
-        let more = self.f.and_x(more, high);
-        let more = self.f.lsr_x(more, 4);
-        self.f.orr_x(first, more)
-    }
-
     /// The last bytes are up to this many digits, and all others are zeros. If they are fewer, they are followed by zeros if `is_fraction`, or have zeros in front.
     fn aligned(&mut self, most: usize, is_fraction: bool) -> Val<X> {
         let bytes = self.f.ldur_x(self.at, self.offset);
-        let digits = if self.have_most {
-            let bytes = if most < 8 { self.f.lsl_x(bytes, 64 - 8 * most) } else { bytes };
-            let kinds = self.kinds(bytes);
-            let expected = self.f.constant::<X>(each(0x33) << (64 - 8 * most));
-            self.checks.push(self.f.compare_x(kinds, Cond::Eq, expected));
-            self.offset += most;
-            bytes
-        } else {
-            let kinds = self.kinds(bytes);
-            let expected = self.f.constant::<X>(each(0x33));
-            let others = self.f.eor_x(kinds, expected);
+        let digits = if let Ahead::Digits(are_digits) = self.ahead {
+            let rest = if self.offset > 0 { self.f.lsr_x(are_digits, self.offset) } else { are_digits };
+            let ones = self.f.constant::<X>(u64::MAX);
+            let others = self.f.eor_x(rest, ones);
             let count = self.f.trailing_zeros_x(others);
-            let mut count = self.f.lsr_x(count, 3);
-            let left = self.left();
-            count = self.f.select_x(left, Cond::Lt, count, left, count);
-            if most < 8 {
-                let most = self.f.constant::<X>(most as u64);
-                count = self.f.select_x(count, Cond::Gt, most, most, count);
-            }
-            self.checks.push(self.f.compare_x_imm(count, Cond::Gt, 0));
+            let most_digits = self.f.constant::<X>(most as u64);
+            let count = self.f.select_x(count, Cond::Below, most_digits, count, most_digits);
+            self.checks.push(self.f.compare_x_imm(count, Cond::Ne, 0));
             let (all, bits) = (self.f.constant::<X>(64), self.f.lsl_x(count, 3));
             let missing = self.f.sub_x(all, bits);
             let digits = self.f.lsl_x_by(bytes, missing);
@@ -601,8 +722,11 @@ impl Reader<'_> {
             } else {
                 digits
             }
+        } else {
+            self.offset += most;
+            if most < 8 { self.f.lsl_x(bytes, 64 - 8 * most) } else { bytes }
         };
-        let low = self.f.constant::<X>(each(0x0f));
+        let low = self.f.constant::<X>(u64::from_le_bytes([0x0f; 8]));
         self.f.and_x(digits, low)
     }
 
@@ -633,6 +757,9 @@ impl Reader<'_> {
 
     /// The century, and the year in it.
     fn year(&mut self) -> [Val<X>; 2] {
+        if let Ahead::Numbers(_) = self.ahead {
+            return [self.two_digits(), self.two_digits()];
+        }
         let digits = self.aligned(4, false);
         let pairs = self.pairs(digits);
         [32, 48].map(|start| self.f.ubfx_x(pairs, BitRange { start, len: 16 }))
@@ -644,27 +771,31 @@ impl Reader<'_> {
             let digits = self.aligned(most, true);
             return self.whole(digits);
         }
-        // The last digit only counts if all others are there.
-        let (last, is_last) = self.digit(8);
-        let left = self.left();
-        let is_inside = self.f.compare_x_imm(left, Cond::Gt, 8);
-        let before = self.at;
-        let start = self.offset;
+        let last = self.byte(8);
+        let last = self.f.sub_x_imm(last, b'0' as usize);
+        // If the first digits are missing, there can't be a last one.
+        let has_last = if let Ahead::Digits(are_digits) = self.ahead {
+            let first = self.f.constant::<X>(0x1ff);
+            let rest = if self.offset > 0 { self.f.lsr_x(are_digits, self.offset) } else { are_digits };
+            let rest = self.f.and_x(rest, first);
+            Some(self.f.compare_x(rest, Cond::Eq, first))
+        } else {
+            None
+        };
         let digits = self.aligned(8, true);
         let number = self.whole(digits);
         let ten = self.f.constant::<X>(10);
-        if self.have_most {
-            self.checks.push(is_last);
-            self.offset += 1;
-            return self.f.madd_x(number, ten, last);
-        }
-        let count = self.f.distance(self.at, before);
-        let has_all = self.f.compare_x_imm(count, Cond::Eq, start + 8);
-        let is_last = self.f.and_x(is_last, is_inside);
-        let is_last = self.f.and_x(is_last, has_all);
-        let zero = self.f.constant::<X>(0);
-        let last = self.f.select_x(is_last, Cond::Ne, zero, last, zero);
-        self.skip(is_last);
+        let last = match has_last {
+            Some(has_last) => {
+                let zero = self.f.constant::<X>(0);
+                self.skip(has_last);
+                self.f.select_x(has_last, Cond::Ne, zero, last, zero)
+            }
+            None => {
+                self.offset += 1;
+                last
+            }
+        };
         self.f.madd_x(number, ten, last)
     }
 
@@ -710,7 +841,8 @@ impl Reader<'_> {
         // 6 and more tens are too many.
         let is_c = self.f.compare_x_imm(c, Cond::Below, 10);
         let is_d = self.f.compare_x_imm(d, Cond::Below, 10);
-        let left = self.left();
+        let left = self.f.distance(self.end, self.at);
+        let left = self.f.sub_x_imm(left, self.offset);
         let len = self.f.add_x_imm(colon, 5);
         let is_inside = self.f.compare_x(left, Cond::Ge, len);
         let has_minutes = self.f.and_x(is_c, is_d);
@@ -733,7 +865,7 @@ impl Reader<'_> {
 
     /// The number of a month or a weekday from 1 on.
     fn name(&mut self, names: &Names, is_short: bool) -> Val<X> {
-        let case = self.f.constant::<X>(each(0x20));
+        let case = self.f.constant::<X>(u64::from_le_bytes([0x20; 8]));
         let bytes = self.f.ldur_x(self.at, self.offset);
         let letters = self.f.orr_x(bytes, case);
         let start = self.f.ubfx_x(letters, BitRange { start: 0, len: 24 });

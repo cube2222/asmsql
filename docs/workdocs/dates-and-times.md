@@ -140,7 +140,9 @@ On the remote machine with 8 cores, next to other jobs, on 2026-12-28. The first
 
 - **Both kinds of formats become the same list of parts** while planning: fixed texts, numbers with their digits, names, and offsets. `YYYY-MM-DD` and `%Y-%m-%d` are the same list, so everything after that exists only once.
 - **Writing** is one text put together from its parts, as for `strftime` before.
-- **Reading is a kernel for exactly this format.** It assumes at first that every number has all of its digits. Then every part is at a known place, and nothing depends on what came before. If a text doesn't fit, the kernel tries it again part by part, with one digit or two. What still doesn't fit goes to a simple version in Rust, which knows all rules and writes the errors.
+- **Reading is a kernel for exactly this format.** It assumes at first that every number has all of its digits. Then every part is at a known place, so that vectors can check up to 16 characters at once and make numbers of their digits, without going from part to part.
+- **If a text doesn't fit, it's read again part by part,** with one digit or two. For that, there's a bit for each character that says whether it's a digit. What still doesn't fit goes to a simple version in Rust, which knows all rules and writes the errors.
+- **The kernel learns which way works.** After a text that needed the second way, one text skips the first one. If the next try fails as well, it's two, then four, and up to 128. So `3/5/2024` only costs one of the two ways, and a single such date among thousands of others changes nothing.
 - **Names of months and days** are found with a single lookup: their first three letters times a constant are the place in a small table, and the other letters are compared with what's there.
 - **Weeks, names of time zones, and formats of more than 40 bytes** have no kernel, and always go to the simple version.
 

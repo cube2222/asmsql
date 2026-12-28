@@ -162,9 +162,41 @@ impl InTexts {
         self.end
     }
 
+    /// How many strings there are from the current one on.
+    pub(super) fn left(&self) -> Var<X> {
+        self.left
+    }
+
     /// Where strings go from now on that aren't usual. Returns where they went before.
     pub(super) fn set_unusual(&mut self, unusual: Label) -> Label {
         std::mem::replace(&mut self.unusual, unusual)
+    }
+
+    /// With variables that stay from one text to the next, and what they are at first.
+    pub(super) fn with_state<const N: usize>(start: [u64; N]) -> (InTexts, Val<P>, [Var<X>; N]) {
+        let mut f = Builder::new();
+        let (input, left, out, _) = (f.parameter::<P>(), f.parameter::<X>(), f.parameter::<P>(), f.parameter::<P>());
+        let (some, empty, unusual) = (f.label(), f.label(), f.label());
+        f.branch_not_zero(left, some);
+        let done = f.mov_x_imm(0);
+        f.ret(done);
+        f.place(some);
+        let state = start.map(|number| {
+            let number = f.constant::<X>(number);
+            f.variable(number)
+        });
+        let next = f.place_here();
+        let (first, rest) = f.ldp_x(input, 0);
+        let (first, rest) = (f.variable(first), f.variable(rest));
+        let len = length(&mut f, first);
+        let len = f.variable(len);
+        f.branch_zero(len, empty);
+        let (inside, outside) = (f.add_p_imm(input, 4), address(&mut f, rest));
+        let most = f.constant::<X>(super::SHORT_TEXT as u64);
+        let at = f.select_p(len, Cond::BelowEq, most, inside, outside);
+        let end = f.add_p(at, len);
+        let end = f.variable(end);
+        (InTexts { f, input, left, out, len, end, next, empty, unusual, empty_error: EMPTY.as_ptr() as u64 }, at, state)
     }
 
     fn advance(&mut self) {
@@ -183,25 +215,8 @@ impl InTexts {
 
 impl OfValues for InTexts {
     fn new() -> (InTexts, Val<P>) {
-        let mut f = Builder::new();
-        let (input, left, out, _) = (f.parameter::<P>(), f.parameter::<X>(), f.parameter::<P>(), f.parameter::<P>());
-        let (some, empty, unusual) = (f.label(), f.label(), f.label());
-        f.branch_not_zero(left, some);
-        let done = f.mov_x_imm(0);
-        f.ret(done);
-        f.place(some);
-        let next = f.place_here();
-        let (first, rest) = f.ldp_x(input, 0);
-        let (first, rest) = (f.variable(first), f.variable(rest));
-        let len = length(&mut f, first);
-        let len = f.variable(len);
-        f.branch_zero(len, empty);
-        let (inside, outside) = (f.add_p_imm(input, 4), address(&mut f, rest));
-        let most = f.constant::<X>(super::SHORT_TEXT as u64);
-        let at = f.select_p(len, Cond::BelowEq, most, inside, outside);
-        let end = f.add_p(at, len);
-        let end = f.variable(end);
-        (InTexts { f, input, left, out, len, end, next, empty, unusual, empty_error: EMPTY.as_ptr() as u64 }, at)
+        let (texts, at, []) = InTexts::with_state([]);
+        (texts, at)
     }
 
     fn into_function(mut self) -> Function {

@@ -23,7 +23,7 @@ use super::{
     types, unnest::{self, Unnest}, unsupported, walk::{walk, walk_mut},
     as_of, values::Rows,
 };
-use crate::{BestMatch, Column, Comparison, Constants, Error, Expr, Facts, JoinInput, JoinKind, JoinTree, Origin, Plan, Result, Schema, Type, plan::{Copied, Kept, Numbering, conditions_of}};
+use crate::{BestMatch, Column, Comparison, Constants, Error, Expr, ExprKind, Facts, JoinInput, JoinKind, JoinTree, Origin, Plan, Result, Schema, Type, plan::{Copied, Kept, Numbering, conditions_of}};
 use sqlparser::ast::{self, Ident, JoinConstraint, JoinOperator, ObjectNamePart, SetExpr, TableFactor, Visitor, VisitorMut};
 use std::{
     cell::RefCell,
@@ -526,8 +526,12 @@ impl<'a> Join<'a> {
         on = on.into_iter().chain(links).reduce(types::and);
         on = self.with_values(before, [&mut left, &mut right], on, inputs, around)?;
         let mut kind = self.kind.clone();
+        let is_never_true = on.iter().flat_map(Expr::conjuncts).any(|condition| matches!(condition.kind, ExprKind::Null | ExprKind::Constant(0)));
         // While it's only looked at, nothing is known about values from outside.
-        if self.as_of.is_some() && !around.context.is_looking() {
+        if self.as_of.is_some() && !around.context.is_looking() && is_never_true && !self.keeps_right() {
+            // Without any match, there's no best one either. A value from a subquery can turn out to be null, for example.
+            kind = kind.filter(JoinKind::can_miss_right).map(|_| JoinKind::Left);
+        } else if self.as_of.is_some() && !around.context.is_looking() {
             let columns = [&left, &right].map(|side| inputs.columns_in(&side.tree));
             let written = if let JoinConstraint::On(condition) = self.condition { Some(condition) } else { None };
             let written = written.into_iter().chain(self.as_of.as_ref().and_then(|as_of| as_of.match_condition)).flat_map(as_of::between_names);

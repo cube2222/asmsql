@@ -31,6 +31,7 @@ mod sort;
 mod text;
 pub mod unnest;
 mod windows;
+mod zones;
 pub mod zstd;
 
 pub use build::{EarlyStage, CopiedLink, Fetching, LastStage, MOST_WORDS_TO_MOVE, MarkingStage, RunningStage, SampledTable, Series, SideColumn, SideScan, StoredOrder, StoredStage, UnnestColumn, UnnestScan};
@@ -57,6 +58,7 @@ pub use plan::{
     conversion_can_fail, converted, float_order, from_float_order,
 };
 pub use print::{padded, printed, write_value};
+pub use zones::Zone;
 pub use optimizer::{ComparingPairs, FrontEnd, Optimization, OptimizerOptions, Outcome, Part, Planner, Source, Stored, SubqueryFilters, Then};
 pub use program::{Chosen, Compared, Constants, First, FirstOfEach, Known, Named, Origin, Program, Query, Recursion, Rounds, Side, SubqueryId, Unnested, Wanted};
 pub use sketch::{EXACT, Sketch};

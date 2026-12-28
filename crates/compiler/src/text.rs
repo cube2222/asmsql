@@ -38,7 +38,7 @@ pub use groups::{TextGroupState, TextGroups, TextGroupsFn, text_of};
 pub use like::{Pattern, has_cases};
 pub use order::{CompareFn, End, TextList, TextRange, compare_columns, compare_with};
 pub use pad::{LONGEST_REPEATED, MOST_PADDED, Pad};
-pub use parse::{description as cannot_convert, error as unreadable, error_at, error_bytes, no_result, parse as parse_text};
+pub use parse::{description as cannot_convert, error as unreadable, error_at, error_bytes, no_result, parse as parse_text, shown};
 pub use regex::{CalculatedRegex, Interpreter, Regex, RegexBuffers, WorkSize};
 pub use row::{Nulls, RowFn, RowFunction, run_rows};
 pub use substring::Substring;
@@ -190,6 +190,8 @@ pub enum TextFunction {
     ParseMoment { format: Arc<MomentFormat>, explains: bool },
     /// A value in JSON. If there's none, the second number of the result is [`json::MISSING`]. See [`Expr::json`](crate::Expr::json).
     Json(JsonFunction),
+    /// Whether a value is anywhere in JSON.
+    JsonContains(Arc<json::Contains>),
     /// Several of these at once. The result is a string with all of their results.
     JsonRecord(JsonRecord),
     /// The one with this number.
@@ -223,6 +225,7 @@ pub unsafe fn run_text(function: &TextFunction, kernel: TextFn, other: impl Fn()
             TextFunction::Parse { ty, explains } => parse::parse_unusual(some, *ty, *explains, to, work),
             TextFunction::ParseMoment { format, explains } => moments::read_unusual(format, some, *explains, to, work),
             TextFunction::Json(function) => json::find_unusual(std::slice::from_ref(function), some, to, work),
+            TextFunction::JsonContains(contains) => some.iter().enumerate().for_each(|(i, text)| unsafe { to.cast::<i32>().add(i).write_unaligned(contains.apply(text.bytes()) as i32) }),
             TextFunction::JsonRecord(record) => json::find_unusual(&record.functions, some, to, work),
             _ => _ = unsafe { other()(some.as_ptr(), now, to, work) },
         }
@@ -258,7 +261,7 @@ impl TextFunction {
     pub fn ty(&self) -> Type {
         match self {
             TextFunction::List(function) => function.ty(),
-            TextFunction::Equals(_) | TextFunction::Within(_) | TextFunction::In(_) | TextFunction::Like(_) => Type::Boolean,
+            TextFunction::Equals(_) | TextFunction::Within(_) | TextFunction::In(_) | TextFunction::Like(_) | TextFunction::JsonContains(_) => Type::Boolean,
             TextFunction::Hash => Type::Int32,
             TextFunction::Length | TextFunction::Characters | TextFunction::Prefix(_) | TextFunction::Number(_) | TextFunction::Position(_) | TextFunction::LongHash | TextFunction::IntervalPart(_) => Type::Int64,
             TextFunction::Substring(_) | TextFunction::Trim(_) | TextFunction::Split { .. } => Type::Text,
@@ -313,6 +316,7 @@ impl TextFunction {
             TextFunction::Within(range) => range.contains(text) as i64,
             TextFunction::In(list) => list.contains(text) as i64,
             TextFunction::Like(pattern) => pattern.matches(text) as i64,
+            TextFunction::JsonContains(contains) => contains.apply(text) as i64,
             TextFunction::Length => text.len() as i64,
             TextFunction::Characters => text.iter().filter(|byte| !is_continuation(**byte)).count() as i64,
             TextFunction::Hash => hash::of_text(text) as i64,
@@ -361,7 +365,7 @@ impl TextFunction {
 
     /// Whether the second number of a result can be the address of an [error](error_at).
     pub fn has_errors(&self) -> bool {
-        matches!(self, TextFunction::Parse { explains: true, .. } | TextFunction::ParseMoment { explains: true, .. } | TextFunction::Json(JsonFunction { form: json::Form::Cast(_) | json::Form::IsArray, .. }))
+        matches!(self, TextFunction::Parse { explains: true, .. } | TextFunction::ParseMoment { explains: true, .. } | TextFunction::Json(JsonFunction { form: json::Form::Cast(_) | json::Form::Is(_), .. }))
     }
 
     /// The kernel for strings that [the first one](Self::generate) can't do, if there are such.
@@ -378,6 +382,7 @@ impl TextFunction {
             TextFunction::Parse { ty, .. } => return parse::kernel(*ty),
             TextFunction::ParseMoment { format, .. } => return format.kernel(),
             TextFunction::Json(function) => return json::find_kernel(std::slice::from_ref(function), false),
+            TextFunction::JsonContains(contains) => return contains.kernel(),
             TextFunction::JsonRecord(record) => return json::find_kernel(&record.functions, false),
             _ => {}
         }
@@ -848,6 +853,7 @@ impl fmt::Debug for TextFunction {
             TextFunction::ParseMoment { format, .. } => write!(f, "ParseMoment({format:?})"),
             TextFunction::Json(function) => write!(f, "{function:?}"),
             TextFunction::JsonRecord(record) => write!(f, "{:?}", record.functions),
+            TextFunction::JsonContains(contains) => write!(f, "JsonContains({contains})"),
             TextFunction::JsonEntry(number) => write!(f, "Entry({number})"),
             TextFunction::Regex(regex) => write!(f, "{regex:?}"),
             TextFunction::List(function) => write!(f, "{function:?}"),

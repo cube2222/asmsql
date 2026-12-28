@@ -6,6 +6,7 @@ use crate::{
     Case, FloatFunction, RowFunction, TextFunction, ZoneKind,
     calendar::DateFunction, from_float_order,
     intervals::{IntervalPart, simple_text},
+    json_values::{Form, Shape},
     large::{self, LargeKind},
     lists::{ListKind, ListRow, write_list},
     printed,
@@ -90,6 +91,7 @@ impl Expr {
             ExprKind::Null => "NULL".into(),
             ExprKind::Unknown => "(a subquery)".into(),
             ExprKind::Case { condition, then, otherwise } => match &condition.kind {
+                _ if otherwise.kind == ExprKind::Null && is_about_json(condition) => of(then),
                 ExprKind::Not(inner) if matches!(&inner.kind, ExprKind::IsNull(value) if value == then) => format!("coalesce({}, {})", of(then), of(otherwise)),
                 _ if otherwise.kind == ExprKind::Null => format!("CASE WHEN {} THEN {} END", of(condition), of(then)),
                 _ => format!("CASE WHEN {} THEN {} ELSE {} END", of(condition), of(then), of(otherwise)),
@@ -248,6 +250,18 @@ impl WindowFunction {
     }
 }
 
+/// Whether a condition only makes sure that something in JSON is there, or that it has the right shape. If not, there's null, or an error, and nobody has to read that.
+fn is_about_json(condition: &Expr) -> bool {
+    let is_shape = |part: &Expr| matches!(&part.kind, ExprKind::OfText { function: TextFunction::Json(function), .. } if matches!(function.form, Form::Is(_)));
+    match &condition.kind {
+        _ if is_shape(condition) => true,
+        ExprKind::Parsed { value, .. } => is_about_json(value),
+        ExprKind::Compare { op: Comparison::Ne, left, .. } => matches!(&left.kind, ExprKind::Rest(found) if matches!(found.kind, ExprKind::OfText { function: TextFunction::Json(_), .. })),
+        ExprKind::Case { condition, then, .. } => is_about_json(condition) && !then.find(is_shape).is_empty(),
+        _ => false,
+    }
+}
+
 fn of_text(function: &TextFunction, value: &Expr, column: Names) -> String {
     let (within, text) = (value.within(column), value.sql(column));
     match function {
@@ -269,11 +283,26 @@ fn of_text(function: &TextFunction, value: &Expr, column: Names) -> String {
         TextFunction::Regex(regex) if regex.is_condition() => format!("{within} ~ '{}'", regex.pattern()),
         TextFunction::Regex(regex) => format!("regexp({text}, '{}')", regex.pattern()),
         TextFunction::Parse { ty, .. } => format!("{within}::{}", ty.name()),
-        TextFunction::Json(function) => format!("{within}{}", function.path_in_sql()),
         TextFunction::IntervalPart(IntervalPart::Months) => format!("months({text})"),
         TextFunction::IntervalPart(IntervalPart::Days) => format!("days({text})"),
         TextFunction::IntervalText => format!("{within}::VARCHAR"),
         TextFunction::Prefix(64) if matches!(value.ty, Type::Interval(_)) => format!("microseconds({text})"),
+        TextFunction::Json(function) => {
+            let value = format!("{within}{}", function.path_in_sql());
+            match function.form {
+                Form::Json | Form::Text | Form::Whole => value,
+                Form::Cast(ty) if function.path.is_empty() => format!("{value}::{}", ty.name()),
+                Form::Cast(ty) => format!("({value})::{}", ty.name()),
+                Form::Kind => format!("json_type({value})"),
+                Form::PlainKind => format!("json_typeof({value})"),
+                Form::Length => format!("json_array_length({value})"),
+                Form::Keys(_) => format!("json_keys({value})"),
+                Form::Is(Shape::Array) => format!("{value} is an array"),
+                Form::Is(Shape::Object) => format!("{value} is an object"),
+                Form::Is(Shape::Either) => format!("{value} is an array or an object"),
+            }
+        }
+        TextFunction::JsonContains(contains) => format!("json_contains({text}, {})", quoted(contains.to_string().as_bytes())),
         TextFunction::List(function) if function.kind == ListKind::Length => format!("len({text})"),
         function => format!("{}({text})", name_of(function)),
     }

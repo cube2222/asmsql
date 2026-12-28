@@ -4,10 +4,10 @@ use crate::{common::*, lines};
 use runtime::{Engine, Error, Filtering, LineFormat, MemoryColumn, MemoryTable, QueryResult, Result, Table, Type};
 use std::fmt::Write;
 
-const KEYS: [&str; 6] = ["a", "b", "c d", "list", "é", "a_long_key_with_many_letters"];
+pub const KEYS: [&str; 6] = ["a", "b", "c d", "list", "é", "a_long_key_with_many_letters"];
 
 /// A value without any spaces, and with numbers the way that DuckDB prints them, because it writes values again.
-fn value(depth: usize, random: &mut Random) -> String {
+pub fn value(depth: usize, random: &mut Random) -> String {
     let texts = ["", "x", "z", "some text", "a longer text with more than 12 bytes", "ünï", "say \\\"hi\\\"", "a\\\\b", "}, {", "\\\"a\\\":", "12", "true"];
     match random.below(if depth == 0 { 7 } else { 12 }) {
         0 => "null".into(),
@@ -50,12 +50,12 @@ fn path(random: &mut Random) -> String {
 }
 
 /// `n` always has objects, and `m` anything.
-struct Data {
+pub struct Data {
     rows: Vec<[Option<String>; 2]>,
 }
 
 impl Data {
-    fn new(rows: usize, random: &mut Random) -> Data {
+    pub fn new(rows: usize, random: &mut Random) -> Data {
         let row = |random: &mut Random| {
             let (n, m) = (object(3, random), value(1, random));
             // A null in a file is one in SQL.
@@ -73,7 +73,7 @@ impl Data {
     }
 
     /// A statement that makes the same table in DuckDB.
-    fn setup(&self, directory: &Directory) -> String {
+    pub fn setup(&self, directory: &Directory) -> String {
         let path = directory.0.join("t.csv");
         let field = |value: &Option<String>| value.as_ref().map_or("N".into(), |value| format!("\"{}\"", value.replace('"', "\"\"")));
         let rows: String = self.rows.iter().enumerate().fold(String::new(), |mut all, (id, [n, m])| {
@@ -86,7 +86,7 @@ impl Data {
     }
 
     /// The table from all kinds of sources, with a name for each.
-    fn tables(&self, directory: &Directory) -> Vec<(&'static str, Box<dyn Fn(&Engine) -> Table>)> {
+    pub fn tables(&self, directory: &Directory) -> Vec<(&'static str, Box<dyn Fn(&Engine) -> Table>)> {
         let file: String = self.rows.iter().enumerate().fold(String::new(), |mut all, (id, [n, m])| {
             let [n, m] = [n, m].map(|value| value.as_deref().unwrap_or("null"));
             writeln!(all, "{{\"id\": {id}, \"n\": {n}, \"m\": {m}}}").unwrap();
@@ -275,7 +275,7 @@ fn errors() {
     assert!(fails("SELECT count(*) FROM t WHERE s->>'a' = '1'").starts_with("cannot convert "));
     assert_eq!(fails("SELECT '[1,]'::JSON"), "cannot convert '[1,]' to JSON. `TRY_CAST` would give null instead");
     for (sql, reason) in [
-        ("n->s", "only constants"), ("n->id", "only constants"), ("n->'$x'", "the path `$x`"), ("n->'$.a[*]'", "several values"), ("id->'a'", "INTEGER and not JSON"), ("s.a", "no column `s.a`"), ("s['a']", "neither a list nor JSON"),
+        ("n->s", "only constants"), ("n->id", "only constants"), ("n->'$x'", "the path `$x`"), ("n->'$[**]'", "the path `$[**]`"), ("id->'a'", "INTEGER and not JSON"), ("s.a", "no column `s.a`"), ("s['a']", "neither a list nor JSON"),
         ("nothing->'a'", "no column `nothing`"), ("nothing.a.b", "no column `nothing.a.b`"), ("n->'a' + 1", "calculating with JSON"), ("sum(n)", "JSON"), ("n[1:2]", "not supported"), ("5::JSON", "casting INTEGER to JSON"),
     ] {
         let error = fails(&format!("SELECT {sql} FROM t"));

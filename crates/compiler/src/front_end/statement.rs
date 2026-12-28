@@ -103,7 +103,7 @@ impl Dialect for QueryDialect {
         TypeId::of::<DuckDbDialect>()
     }
 
-    /// `->` and `->>` come before all other operators, also before `::`. So `n->>'x' = 'a'` compares the field, and `n->'x'::INTEGER` casts
+    /// `->`, `->>`, `#>` and `#>>` come before all other operators, also before `::`. So `n->>'x' = 'a'` compares the field, and `n->'x'::INTEGER` casts
     /// it. In DuckDB, they come last, and in PostgreSQL somewhere in the middle, where both would cast the key.
     ///
     /// `^` is a power, and not an operation on bits. So it comes before `*`, but after a sign, for which the parser uses the same number as for `*`. As in
@@ -111,7 +111,7 @@ impl Dialect for QueryDialect {
     fn get_next_precedence(&self, parser: &Parser) -> Option<std::result::Result<u8, ParserError>> {
         let of_sign = self.prec_value(Precedence::MulDivModOp);
         match parser.peek_token_ref().token {
-            Token::Arrow | Token::LongArrow => Some(Ok(self.prec_value(Precedence::DoubleColon) + 1)),
+            Token::Arrow | Token::LongArrow | Token::HashArrow | Token::HashLongArrow => Some(Ok(self.prec_value(Precedence::DoubleColon) + 1)),
             Token::Caret => Some(Ok(of_sign)),
             Token::Mul | Token::Div | Token::DuckIntDiv | Token::Mod => Some(Ok(of_sign - 1)),
             Token::StringConcat => Some(Ok(self.prec_value(Precedence::PlusMinus) - 1)),

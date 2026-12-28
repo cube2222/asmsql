@@ -2,7 +2,7 @@
 
 use super::{Columns, Output, best_rows::{self, Which}, days, grouping::Keys, intervals, json, level::Level, lists, outside::is_name, pairs, quantiles::{self, Quantiles}, series::Series, sort_key, star::Star, subqueries::{self, Around}, tables::TableScope, types, unnest, unsupported, windows, zones};
 use crate::{
-    Aggregate, Arithmetic, CalculatedLike, CalculatedRegex, Case, Comparison, ConstantText, Error, Expr, ExprKind, FloatFunction, Regex, Result, RowFunction, SortKey, Spread, TextFunction, TextOfRows, Trim, Type, json_values::Form, parse_text,
+    Aggregate, Arithmetic, CalculatedLike, CalculatedRegex, Case, Comparison, ConstantText, Error, Expr, ExprKind, FloatFunction, Regex, Result, RowFunction, SortKey, Spread, TextFunction, TextOfRows, Trim, Type, json_values::{Form, Shape}, parse_text,
     text::cannot_convert,
 };
 use sqlparser::ast::{
@@ -378,6 +378,8 @@ fn binary(expr: &ast::Expr, left: &ast::Expr, op: &BinaryOperator, right: &ast::
     let op = match op {
         BinaryOperator::Arrow => return json::access(expr, left, right, Form::Json, scope),
         BinaryOperator::LongArrow => return json::access(expr, left, right, Form::Text, scope),
+        BinaryOperator::HashArrow => return json::at_keys(expr, left, std::slice::from_ref(right), Form::Json, scope),
+        BinaryOperator::HashLongArrow => return json::at_keys(expr, left, std::slice::from_ref(right), Form::Text, scope),
         BinaryOperator::DuckIntegerDivide => return arithmetic(Arithmetic::Divide),
         BinaryOperator::Modulo => return arithmetic(Arithmetic::Remainder),
         // The parser has another name for `^`.
@@ -464,7 +466,7 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
         return windows::value(expr, scope);
     }
     let name = function.name.to_string().to_lowercase();
-    if name == "unnest" {
+    if unnest::is_unnest(expr) {
         return unnest::value(expr, scope);
     }
     // Some come without brackets.
@@ -593,10 +595,14 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
         }
         ("json_type", _) => json::function(expr, Form::Kind, &arguments, scope),
         ("json_array_length", _) => json::function(expr, Form::Length, &arguments, scope),
+        ("json_keys", _) => json::function(expr, Form::Keys(Shape::Object), &arguments, scope),
         ("json_exists", [value, path]) => json::exists(expr, value, path, scope),
         ("json_valid", [value]) => json::is_valid(expr, value, scope),
-        ("json_extract" | "json_extract_path", [value, path]) => json::access(expr, value, path, Form::Json, scope),
-        ("json_extract_string" | "json_extract_path_text", [value, path]) => json::access(expr, value, path, Form::Text, scope),
+        ("json_contains", [value, wanted]) => json::contains(expr, value, wanted, scope),
+        ("json_value", [value, path]) => json::simple_value(expr, value, path, scope),
+        ("json_extract", [value, path]) => json::access(expr, value, path, Form::Json, scope),
+        ("json_extract_string", [value, path]) => json::access(expr, value, path, Form::Text, scope),
+        _ if let Some(function) = name.strip_prefix("jsonb_").or_else(|| name.strip_prefix("json_")) && let Some(result) = json::of_postgres(expr, function, &arguments, scope) => result,
         ("abs", [value]) => types::absolute(expression(value, scope)?),
         ("round", [value]) => types::rounded(expression(value, scope)?, 0),
         ("round", [value, digits]) if let Some(digits) = integer(digits).and_then(|digits| i32::try_from(digits).ok()) => types::rounded(expression(value, scope)?, digits),

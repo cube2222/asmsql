@@ -3,7 +3,7 @@
 use backend::{Function, Kernel, Pool};
 use compiler::{
     JsonFunction, JsonRecord, TEXT_SLACK, Text, TextFn, TextFunction, TextWork, Type, Zone, error_bytes,
-    json_values::{Form, Found, InLine, MISSING, MOST_TOGETHER, Step, find_kernel, is_valid, path},
+    json_values::{Form, Found, InLine, MISSING, MOST_TOGETHER, Shape, Step, find_kernel, is_valid, path},
     lists::{Item, list_of},
     run_text,
 };
@@ -125,6 +125,42 @@ impl Node {
         }
     }
 
+    /// The values in it if it has this shape, and their keys.
+    fn parts(&self, shape: Shape) -> Vec<(Option<&str>, &Node)> {
+        match &self.values {
+            Values::Array(values) if shape != Shape::Object => values.iter().map(|value| (None, value)).collect(),
+            Values::Object(values) if shape != Shape::Array => values.iter().map(|(key, value)| (Some(&key[..]), value)).collect(),
+            _ => vec![],
+        }
+    }
+
+    /// All values that a path leads to, which can have steps to several ones. `None` if there's a key that comes twice.
+    fn all(&self, path: &[Step]) -> Option<Vec<&Node>> {
+        let mut nodes = vec![self];
+        for step in path {
+            if nodes.iter().any(|node| node.is_ambiguous(step)) {
+                return None;
+            }
+            let mut next: Vec<&Node> = vec![];
+            for node in nodes {
+                match step {
+                    Step::Values(shape) => next.extend(node.parts(*shape).into_iter().map(|(_, value)| value)),
+                    Step::Everything => {
+                        let (mut all, mut done) = (vec![node], 0);
+                        while done < all.len() {
+                            all.extend(all[done].parts(Shape::Either).into_iter().map(|(_, value)| value));
+                            done += 1;
+                        }
+                        next.extend(all);
+                    }
+                    step => next.extend(node.get(step)),
+                }
+            }
+            nodes = next;
+        }
+        Some(nodes)
+    }
+
     /// Whether a key comes twice, in different spellings. Then the usual one counts, and not the first one.
     fn is_ambiguous(&self, step: &Step) -> bool {
         let (Step::Key(key), Values::Object(values)) = (step, &self.values) else { return false };
@@ -192,12 +228,13 @@ impl Compiled {
         let views = Views::new(strings, random);
         let run = |interpreted: bool| {
             // Exactly as much as it says, with something in there from before.
-            let mut memory = vec![0xa5u8; self.function.work_size(strings.iter().map(Vec::len)).strings];
-            let mut work = [TextWork { strings: memory.as_mut_ptr(), stack: null_mut(), bitmap: null_mut() }];
+            let size = self.function.work_size(strings.iter().map(Vec::len));
+            let (mut memory, mut stack) = (vec![0xa5u8; size.strings], vec![0xa5u8; size.stack]);
+            let mut work = [TextWork { strings: memory.as_mut_ptr(), stack: stack.as_mut_ptr(), bitmap: null_mut() }];
             let mut results = vec![Text { first: 7, rest: 7 }; strings.len()];
             let mut left_out = 0;
             if interpreted {
-                let ranges = [views.ranges(), self.function.memory(), vec![range(&results), range(&work), range(&memory)]].concat();
+                let ranges = [views.ranges(), self.function.memory(), vec![range(&results), range(&work), range(&memory), range(&stack)]].concat();
                 let mut start = 0;
                 while start < strings.len() {
                     let arguments = [views.views[start..].as_ptr() as u64, (strings.len() - start) as u64, results[start..].as_mut_ptr() as u64, work.as_mut_ptr() as u64];
@@ -279,6 +316,10 @@ unsafe extern "C" fn leaves_all_out(_: *const Text, count: usize, _: *mut u8, _:
     count
 }
 
+fn list_of_texts(of: Type, items: &[Option<String>]) -> Vec<u8> {
+    list_of(of, &items.iter().map(|item| item.as_ref().map(|item| Item::Bytes(item.as_bytes()))).collect::<Vec<_>>())
+}
+
 /// What a function has to make of a value. `None` for casts, which are compared with the simple version.
 fn expected(form: Form, node: Option<&Node>) -> Option<Found> {
     let Some(Node { text, plain, values }) = node else { return Some(Found::Nothing) };
@@ -296,12 +337,21 @@ fn expected(form: Form, node: Option<&Node>) -> Option<Found> {
         }
         Form::Whole => some(is_number || text == "true" || text == "false", text.parse().unwrap_or((text == "true") as i64)),
         Form::Length => Found::Number(if let Values::Array(values) = values { values.len() as i64 } else { 0 }),
-        Form::IsArray if first == b'n' => Found::Nothing,
-        Form::IsArray if first == b'[' => Found::Number(1),
-        Form::Values => match values {
-            Values::Array(values) => Found::Text(list_of(Type::Json, &values.iter().map(|value| Some(Item::Bytes(value.text.as_bytes()))).collect::<Vec<_>>())),
-            _ => Found::Nothing,
-        },
+        Form::Is(_) if first == b'n' => Found::Nothing,
+        Form::Is(Shape::Array | Shape::Either) if first == b'[' => Found::Number(1),
+        Form::Is(Shape::Object | Shape::Either) if first == b'{' => Found::Number(1),
+        Form::Keys(shape) => {
+            let keys = node?.parts(shape).into_iter().enumerate().map(|(place, (key, _))| Some(key.map_or_else(|| place.to_string(), String::from))).collect::<Vec<_>>();
+            Found::Text(list_of_texts(Type::Text, &keys))
+        }
+        Form::PlainKind => Found::Text(match first {
+            b'n' => "null",
+            b't' | b'f' => "boolean",
+            b'"' => "string",
+            b'[' => "array",
+            b'{' => "object",
+            _ => "number",
+        }.into()),
         Form::Kind => Found::Text(match first {
             b'n' => "NULL",
             b't' | b'f' => "BOOLEAN",
@@ -329,13 +379,13 @@ fn values_at_paths() {
             Type::TimestampTz(Zone::named("Europe/Warsaw").unwrap()), Type::TimestampTzNs(Zone::named("Asia/Kathmandu").unwrap()),
             Type::Boolean, Type::Int32, Type::Int64, Type::Float32, Type::Float64, Type::Date, Type::Time, Type::TimeNs, Type::Timestamp, Type::TimestampNs, Type::Decimal { digits: 9, scale: 2 }, Type::Decimal { digits: 18, scale: 4 }, Type::Decimal { digits: 4, scale: 0 },
         ].map(Form::Cast);
-        let others = [Form::Whole, Form::Length, Form::Kind, Form::IsArray, Form::Values];
+        let others = [Form::Whole, Form::Length, Form::Kind, Form::PlainKind, Form::Is(Shape::Array), Form::Is(Shape::Object), Form::Is(Shape::Either), Form::Keys(Shape::Object), Form::Keys(Shape::Either)];
         for form in [Form::Json, Form::Text, random.pick(&others), random.pick(&casts)] {
             let function = JsonFunction { path: steps.clone().into(), form };
             let compiled = Compiled::new(TextFunction::Json(function.clone()));
             let (results, left_out) = compiled.found(&strings, round % 5 == 0, &mut random);
             // Only these can be written in several ways that nobody expects, apart from numbers.
-            let is_text = !matches!(form, Form::Cast(_) | Form::Whole | Form::Kind | Form::IsArray);
+            let is_text = !is_unusual(form);
             let has_slash = steps.iter().any(|step| matches!(step, Step::Key(key) if key.contains('/')));
             assert!(left_out == 0 || !is_text || has_slash || strings.iter().any(|string| string.windows(2).any(|pair| pair == b"\\u")), "{function:?}");
             for ((root, string), result) in nodes.iter().zip(&strings).zip(&results) {
@@ -358,6 +408,100 @@ fn values_at_paths() {
         }
     }
     assert!(found > 5000 && missing > 5000, "{found} and {missing}");
+}
+
+/// Whether the simple version does some values that nobody would call unusual: numbers and dates that are written in another way, or an error.
+fn is_unusual(form: Form) -> bool {
+    matches!(form, Form::Cast(_) | Form::Whole | Form::Kind | Form::Is(_) | Form::Keys(Shape::Either))
+}
+
+/// A path like [`some_path`], but with steps to several values in between.
+fn several(nodes: &[Node], random: &mut Random) -> Vec<Step> {
+    let mut steps = some_path(nodes, random);
+    steps.truncate(random.pick(&[0, 1, 1, 2, 4]));
+    for _ in 0..random.pick(&[1, 1, 1, 2, 3]) {
+        let step = random.pick(&[Step::Values(Shape::Array), Step::Values(Shape::Array), Step::Values(Shape::Object), Step::Values(Shape::Either)]);
+        steps.insert(random.below(steps.len() + 1), step);
+    }
+    if random.below(12) == 0 {
+        steps.insert(random.below(steps.len() + 1), Step::Everything);
+    }
+    steps
+}
+
+/// The list that a function has to make. `None` if a key comes twice.
+fn expected_list(function: &JsonFunction, node: &Node) -> Option<Found> {
+    let texts: Vec<Option<String>> = node.all(&function.path)?.into_iter().map(|node| if function.form == Form::Text { node.plain.clone() } else { Some(node.text.clone()) }).collect();
+    Some(Found::Text(list_of_texts(if function.form == Form::Text { Type::Text } else { Type::Json }, &texts)))
+}
+
+#[test]
+fn several_values() {
+    let mut random = Random(9);
+    let (mut found, mut left_out) = (0, 0);
+    for round in 0..2000 {
+        let escapes = round % 3 == 0;
+        let nodes: Vec<Node> = (0..1 + random.below(20)).map(|_| node(random.pick(&[1, 2, 3, 5]), escapes, &mut random)).collect();
+        let strings: Vec<Vec<u8>> = nodes.iter().map(|node| format!("{}{}{}", space(&mut random), node.text, space(&mut random)).into_bytes()).collect();
+        let function = JsonFunction { path: several(&nodes, &mut random).into(), form: random.pick(&[Form::Json, Form::Text]) };
+        let (results, unusual) = Compiled::new(TextFunction::Json(function.clone())).found(&strings, round % 4 == 0, &mut random);
+        // Only for nulls in a list of texts, keys that may be written in another way, and `..`.
+        let is_usual = function.form == Form::Json && !escapes && !function.path.iter().any(|step| *step == Step::Everything || matches!(step, Step::Key(key) if key.contains(['/', '\u{1}'])));
+        assert!(unusual == 0 || !is_usual || strings.iter().any(|string| string.windows(2).any(|pair| pair == b"\\u")), "{function:?}");
+        left_out += unusual;
+        for ((node, string), result) in nodes.iter().zip(&strings).zip(&results) {
+            let Some(expected) = expected_list(&function, node) else { continue };
+            let shown = String::from_utf8_lossy(string);
+            assert_eq!(function.apply(string), expected, "{function:?} of {shown}, the simple version");
+            assert_eq!(result[0], expected, "{function:?} of {shown}");
+            found += (expected != Found::Text(vec![0; 4])) as usize;
+        }
+    }
+    assert!(found > 1000 && left_out > 100, "{found} and {left_out}");
+}
+
+/// The same right in the lines of a file, also if these are broken.
+#[test]
+fn several_values_in_lines() {
+    let mut random = Random(10);
+    let (mut found, mut left_out) = (0, 0);
+    for round in 0..2000 {
+        let is_damaged = round % 3 == 0;
+        let nodes: Vec<Node> = (0..1 + random.below(20)).map(|_| node(random.pick(&[1, 2, 3, 5]), round % 4 == 0, &mut random)).collect();
+        let values: Vec<Option<Vec<u8>>> = nodes.iter().map(|node| (random.below(10) > 0).then(|| node.text.replace('\n', " ").into_bytes())).collect();
+        let mut line = |value: &Vec<u8>| {
+            let after = random.pick(&["}", ",\"b\":5}", " , \"a\" : [1, {\"key\": 2}]}", "}  ", "\t}\r", ", \"key\": \"a { \\\" string\"}"]);
+            let line = [value, after.as_bytes()].concat();
+            if is_damaged { damage(&line, &mut random).into_iter().map(|byte| if byte == b'\n' { b' ' } else { byte }).collect() } else { line }
+        };
+        let lines: Vec<Option<Vec<u8>>> = values.iter().map(|value| value.as_ref().map(&mut line)).collect();
+        let function = if random.below(8) == 0 {
+            JsonFunction { path: some_path(&nodes, &mut random).into(), form: Form::Keys(random.pick(&[Shape::Object, Shape::Either])) }
+        } else {
+            JsonFunction { path: several(&nodes, &mut random).into(), form: random.pick(&[Form::Json, Form::Text]) }
+        };
+        let results = InLines::new(&lines, &mut random).find(std::slice::from_ref(&function), round % 5 == 0);
+        for ((node, (value, line)), result) in nodes.iter().zip(values.iter().zip(&lines)).zip(&results) {
+            let (Some(value), Some(line)) = (value, line) else {
+                assert!(*result == Some(vec![Found::Nothing]) || function.path.contains(&Step::Everything));
+                continue;
+            };
+            let Some(result) = result else {
+                left_out += 1;
+                continue;
+            };
+            if is_damaged {
+                assert!(has_end(line) || !matches!(line.first(), Some(b'[' | b'{')), "{function:?} of {}", String::from_utf8_lossy(line));
+                continue;
+            }
+            if node.all(&function.path).is_some() {
+                let simple = function.apply(value);
+                assert_eq!(result[0], simple, "{function:?} of {}", String::from_utf8_lossy(line));
+                found += (simple != Found::Text(vec![0; 4])) as usize;
+            }
+        }
+    }
+    assert!(found > 1000 && left_out > 100, "{found} and {left_out}");
 }
 
 /// Several functions of the same texts, with paths that often start in the same way.
@@ -436,14 +580,15 @@ impl InLines {
 
     /// Runs the kernel for several functions, and also in the interpreter. Returns `None` for each text that they leave out.
     fn find(&self, functions: &[JsonFunction], interpreted: bool) -> Vec<Option<Vec<Found>>> {
-        let function = TextFunction::JsonRecord(JsonRecord { functions: functions.into() });
+        let function = if let [function] = functions { TextFunction::Json(function.clone()) } else { TextFunction::JsonRecord(JsonRecord { functions: functions.into() }) };
         let (code, width) = (find_kernel(functions, true), size_of::<Text>());
         let kernel = Kernel::new(&code.allocate(Pool::ALL));
         let run = |interpreted: bool| {
-            let mut memory = vec![0xa5u8; function.work_size(self.texts.iter().map(|text| text.end as usize - text.start as usize)).strings];
-            let mut work = [TextWork { strings: memory.as_mut_ptr(), stack: null_mut(), bitmap: null_mut() }];
+            let size = function.work_size(self.texts.iter().map(|text| text.end as usize - text.start as usize));
+            let (mut memory, mut stack) = (vec![0xa5u8; size.strings], vec![0xa5u8; size.stack]);
+            let mut work = [TextWork { strings: memory.as_mut_ptr(), stack: stack.as_mut_ptr(), bitmap: null_mut() }];
             let mut results = vec![Text { first: 7, rest: 7 }; self.texts.len()];
-            let ranges = [vec![range(&self.memory), range(&self.texts), range(&results), range(&work), range(&memory)], function.memory()].concat();
+            let ranges = [vec![range(&self.memory), range(&self.texts), range(&results), range(&work), range(&memory), range(&stack)], function.memory()].concat();
             let (mut start, mut left_out) = (0, vec![]);
             while start < self.texts.len() {
                 let arguments = [self.texts[start..].as_ptr() as u64, (self.texts.len() - start) as u64, results[start..].as_mut_ptr() as u64, work.as_mut_ptr() as u64];
@@ -551,7 +696,7 @@ fn values_in_lines() {
             }
             let Some(result) = result else {
                 // The same reasons as for whole texts.
-                let is_unusual = |function: &JsonFunction| matches!(function.form, Form::Cast(_) | Form::Whole | Form::Kind | Form::IsArray) || function.path.iter().any(|step| matches!(step, Step::Key(key) if key.contains('/')));
+                let is_unusual = |function: &JsonFunction| is_unusual(function.form) || function.path.iter().any(|step| matches!(step, Step::Key(key) if key.contains('/')));
                 let shown = String::from_utf8_lossy(line);
                 assert!(shown.contains("\\u") || functions.iter().any(is_unusual), "{functions:?} of {shown}");
                 left_out += 1;
@@ -618,9 +763,9 @@ fn damage(text: &[u8], random: &mut Random) -> Vec<u8> {
     text
 }
 
-const FORMS: [Form; 12] = [
+const FORMS: [Form; 13] = [
     Form::Json, Form::Text, Form::Whole, Form::Cast(Type::Float64), Form::Cast(Type::Int32), Form::Cast(Type::Boolean), Form::Cast(Type::Timestamp),
-    Form::Cast(Type::Decimal { digits: 18, scale: 3 }), Form::Length, Form::Kind, Form::IsArray, Form::Values,
+    Form::Cast(Type::Decimal { digits: 18, scale: 3 }), Form::Length, Form::Kind, Form::PlainKind, Form::Is(Shape::Array), Form::Is(Shape::Either),
 ];
 
 /// Texts that aren't valid. What comes out doesn't matter, but nothing else can be read or written.
@@ -633,6 +778,11 @@ fn broken_texts() {
         let function = JsonFunction { path: some_path(&nodes, &mut random).into(), form: random.pick(&FORMS) };
         Compiled::new(TextFunction::Json(function.clone())).found(&strings, round % 2 == 0, &mut random);
         let other = JsonFunction { path: some_path(&nodes, &mut random).into(), form: random.pick(&FORMS) };
+        let list = JsonFunction { path: several(&nodes, &mut random).into(), form: random.pick(&[Form::Json, Form::Text]) };
+        let keys = JsonFunction { form: Form::Keys(Shape::Object), ..other.clone() };
+        for function in [list, keys] {
+            Compiled::new(TextFunction::Json(function)).found(&strings, round % 2 == 0, &mut random);
+        }
         let last = JsonFunction { path: function.path.iter().take(1).chain(&*other.path).cloned().collect(), form: random.pick(&FORMS) };
         Compiled::new(TextFunction::JsonRecord(JsonRecord { functions: [function, other, last].into() })).found(&strings, round % 2 == 0, &mut random);
     }
@@ -643,7 +793,10 @@ fn broken_texts() {
         let step = |random: &mut Random| if random.below(2) == 0 { Step::Key(random.pick(&["a", "u0", "", "1"]).into()) } else { Step::Position(random.below(5) as i64 - 2) };
         let steps: Vec<Step> = (0..random.below(4)).map(|_| step(&mut random)).collect();
         let function = JsonFunction { path: steps.into(), form: random.pick(&FORMS) };
-        Compiled::new(TextFunction::Json(function)).found(&strings, true, &mut random);
+        let list = JsonFunction { path: [&function.path[..], &[Step::Values(random.pick(&[Shape::Array, Shape::Object, Shape::Either]))]].concat().into(), form: random.pick(&[Form::Json, Form::Text]) };
+        for function in [function, list] {
+            Compiled::new(TextFunction::Json(function)).found(&strings, true, &mut random);
+        }
         Compiled::new(TextFunction::Parse { ty: Type::Json, explains: true }).run(&strings, true, &mut random, |_, result| result.rest == 0);
     }
 }
@@ -667,7 +820,9 @@ fn texts_at_the_end_of_memory() {
         let steps = some_path(std::slice::from_ref(&root), &mut random);
         let functions = FORMS.map(|form| JsonFunction { path: steps.clone().into(), form });
         let record = TextFunction::JsonRecord(JsonRecord { functions: functions.clone().into() });
-        for function in functions.map(TextFunction::Json).into_iter().chain([record, TextFunction::Parse { ty: Type::Json, explains: true }]) {
+        let several = several(std::slice::from_ref(&root), &mut random);
+        let lists = [Form::Json, Form::Text].map(|form| JsonFunction { path: several.clone().into(), form }).into_iter().chain([JsonFunction { path: steps.clone().into(), form: Form::Keys(Shape::Object) }]);
+        for function in functions.into_iter().chain(lists).map(TextFunction::Json).chain([record, TextFunction::Parse { ty: Type::Json, explains: true }]) {
             let compiled = Compiled::new(function);
             for i in 0..20 {
                 let text = if i == 0 { root.text.clone().into_bytes() } else { damage(root.text.as_bytes(), &mut random) };
@@ -677,8 +832,9 @@ fn texts_at_the_end_of_memory() {
                 bytes[PAGE - TEXT_SLACK..].fill(after[0]);
                 // Longer than what's in the view itself, so that it has an address.
                 let views = [Text::new(&bytes[start..][..text.len()]); 5];
-                let mut new = vec![0u8; compiled.function.work_size([text.len()].into_iter()).strings];
-                let mut work = TextWork { strings: new.as_mut_ptr(), stack: null_mut(), bitmap: null_mut() };
+                let size = compiled.function.work_size([text.len()].into_iter());
+                let (mut new, mut stack) = (vec![0u8; size.strings], vec![0u8; size.stack]);
+                let mut work = TextWork { strings: new.as_mut_ptr(), stack: stack.as_mut_ptr(), bitmap: null_mut() };
                 let mut results = [Text::default(); 1];
                 unsafe { run_text(&compiled.function, compiled.kernel.function::<TextFn>(), || unreachable!("there's no other kernel"), &views[..1], results.as_mut_ptr().cast(), &mut work) };
             }

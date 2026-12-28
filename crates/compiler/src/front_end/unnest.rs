@@ -9,22 +9,23 @@
 use super::{
     Clauses,
     expression::{Scope, expression, unnamed_arguments},
+    json,
     level::Level,
     lists,
     series::{self, Series},
     subqueries::Context,
     tables::Inputs,
-    unsupported,
+    types, unsupported,
     walk::walk,
 };
-use crate::{Added, Column, Constants, Expr, ExprKind, Facts, JoinTree, Origin, Result, Schema, Type, lists::List};
+use crate::{Added, Column, Constants, Expr, ExprKind, Facts, JoinTree, JsonFunction, Origin, Result, Schema, Type, json_values::{Form, Shape, Step}, lists::List};
 use sqlparser::ast::{self, FunctionArg, FunctionArgExpr, FunctionArguments, TableFactor, Visitor};
 use std::{ops::ControlFlow, sync::Arc};
 
 /// Gives all ways to write it in `FROM` the same form. `generate_series` and `range` are such as well: `FROM range(5)` becomes `FROM unnest(range(5))`, and a name that
 /// nothing else has says what its column is called.
 pub fn in_one_form(table: &mut TableFactor) {
-    let is_it = |name: &ast::ObjectName| ["unnest", "generate_series", "range"].iter().any(|other| name.to_string().eq_ignore_ascii_case(other));
+    let is_it = |name: &ast::ObjectName| ["unnest", "generate_series", "range"].iter().any(|other| name.to_string().eq_ignore_ascii_case(other)) || PartsOfJson::named(&name.to_string()).is_some();
     let (name, args, alias, with_ordinality) = match table {
         TableFactor::Table { name, alias, args: Some(ast::TableFunctionArgs { args, settings: None }), with_ordinality, .. } if is_it(name) => (name, args, alias, with_ordinality),
         TableFactor::Function { name, args, alias, with_ordinality, .. } if is_it(name) => (name, args, alias, with_ordinality),
@@ -43,8 +44,63 @@ pub fn in_one_form(table: &mut TableFactor) {
     *table = TableFactor::UNNEST { alias: alias.take(), array_exprs, with_offset: false, with_offset_alias: own_name, with_ordinality: *with_ordinality };
 }
 
-fn is_unnest(expr: &ast::Expr) -> bool {
-    matches!(expr, ast::Expr::Function(function) if function.over.is_none() && function.name.to_string().eq_ignore_ascii_case("unnest"))
+/// Also for JSON, where it has other names.
+pub fn is_unnest(expr: &ast::Expr) -> bool {
+    matches!(expr, ast::Expr::Function(function) if function.over.is_none() && (function.name.to_string().eq_ignore_ascii_case("unnest") || PartsOfJson::named(&function.name.to_string()).is_some()))
+}
+
+/// The functions of JSON that make rows, as in PostgreSQL. All of them also start with `jsonb_`.
+#[derive(Clone, Copy, PartialEq)]
+enum PartsOfJson {
+    /// `json_array_elements`, with this type.
+    Values(Type),
+    /// `json_object_keys`
+    Keys,
+    /// `json_each`: the keys, and the values with this type. As in DuckDB, it can also be an array. Then the keys are the places.
+    Both(Type),
+}
+
+impl PartsOfJson {
+    fn named(name: &str) -> Option<PartsOfJson> {
+        let name = name.to_lowercase();
+        Some(match name.strip_prefix("jsonb_").or_else(|| name.strip_prefix("json_"))? {
+            "array_elements" => PartsOfJson::Values(Type::Json),
+            "array_elements_text" => PartsOfJson::Values(Type::Text),
+            "object_keys" => PartsOfJson::Keys,
+            "each" => PartsOfJson::Both(Type::Json),
+            "each_text" => PartsOfJson::Both(Type::Text),
+            _ => return None,
+        })
+    }
+
+    /// If it's a call of one of them.
+    fn of(expr: &ast::Expr) -> Option<PartsOfJson> {
+        if let ast::Expr::Function(function) = expr { PartsOfJson::named(&function.name.to_string()) } else { None }
+    }
+
+    /// What has a row for each value.
+    fn lists(self, json: Expr) -> Result<Vec<Expr>> {
+        let part = |shape: Shape, path: &[Step], form: Form| lists::parts_of_json(json.clone(), shape, JsonFunction { path: path.into(), form }, false);
+        Ok(match self {
+            PartsOfJson::Values(ty) => vec![lists::of_json(json, ty, false)?],
+            PartsOfJson::Keys => vec![part(Shape::Object, &[], Form::Keys(Shape::Object))],
+            PartsOfJson::Both(ty) => {
+                let form = if ty == Type::Text { Form::Text } else { Form::Json };
+                vec![part(Shape::Either, &[], Form::Keys(Shape::Either)), part(Shape::Either, &[Step::Values(Shape::Either)], form)]
+            }
+        })
+    }
+}
+
+/// What the rows are made from, given an argument of `unnest`, or a call of a function of JSON.
+fn lists_of(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Vec<Expr>> {
+    let (Some(parts), ast::Expr::Function(function)) = (PartsOfJson::of(expr), expr) else { return Ok(vec![checked(expr, expression(expr, scope)?)?]) };
+    match (parts, &unnamed_arguments(expr, function)?[..]) {
+        (_, [value]) => parts.lists(types::cast(expression(value, scope)?, Type::Json)?),
+        // As in DuckDB.
+        (PartsOfJson::Both(_), [value, path]) => parts.lists(json::access(expr, value, path, Form::Json, scope)?),
+        _ => unsupported(expr),
+    }
 }
 
 /// Whether there's one anywhere in a query, also in its subqueries.
@@ -132,6 +188,10 @@ impl Clauses<'_> {
             return Ok(());
         }
         let list = |call: &ast::Expr| match call {
+            _ if let Some(parts) = PartsOfJson::of(call) => match <[Expr; 1]>::try_from(lists_of(call, scope)?) {
+                Ok([list]) => Ok(list),
+                Err(_) => unsupported(format!("`{call}` in `SELECT`, because it has {} columns", if let PartsOfJson::Both(_) = parts { 2 } else { 1 })),
+            },
             ast::Expr::Function(ast::Function { args: FunctionArguments::List(list), .. }) if let [FunctionArg::Unnamed(FunctionArgExpr::Expr(value))] = &list.args[..] && *call.to_string() == format!("{}({value})", name(call)) => {
                 checked(value, expression(value, scope)?)
             }
@@ -149,10 +209,11 @@ fn name(call: &ast::Expr) -> String {
     if let ast::Expr::Function(function) = call { function.name.to_string() } else { String::new() }
 }
 
-/// Only lists can be. Null is a list without values.
+/// Only lists and JSON can be. Null is a list without values, and in JSON, everything else that isn't an array is an error.
 fn checked(expr: &ast::Expr, value: Expr) -> Result<Expr> {
     match lists::values_of(value.ty) {
         Some(_) => Ok(value),
+        None if value.ty == Type::Json => lists::of_json(value, Type::Json, false),
         None if value.kind == ExprKind::Null => Ok(Expr::list(value.ty, &[])),
         None => unsupported(format!("`unnest({expr})`, because `{expr}` is {} and not a list", value.ty)),
     }
@@ -208,18 +269,39 @@ impl Unnest<'_> {
     pub fn repeated(&self, scope: &mut dyn Scope) -> Result<Repeated> {
         match self.series(scope)? {
             Some(series) => Repeated::series(series),
-            None => self.lists.iter().map(|list| checked(list, expression(list, scope)?)).collect::<Result<_>>().map(Repeated::lists),
+            None => self.lists.iter().map(|list| lists_of(list, scope)).collect::<Result<Vec<_>>>().map(|lists| Repeated::lists(lists.concat())),
         }
+    }
+
+    fn parts_of_json(&self) -> Option<PartsOfJson> {
+        self.function.and_then(PartsOfJson::named)
     }
 
     /// The names of its columns. The first one has the name of the table, if there is one, as in PostgreSQL.
     pub fn names(&self, table: Option<&str>) -> Vec<String> {
-        let mut names = vec![self.function.unwrap_or("unnest").to_string(); self.lists.len()];
-        if let Some(table) = table {
-            names[0] = table.into();
-        }
+        let mut names = match self.parts_of_json() {
+            Some(PartsOfJson::Values(_)) => vec!["value".into()],
+            Some(PartsOfJson::Both(_)) => vec!["key".into(), "value".into()],
+            _ => {
+                let mut names = vec![self.function.unwrap_or("unnest").to_string(); self.lists.len()];
+                if let Some(table) = table {
+                    names[0] = table.into();
+                }
+                names
+            }
+        };
         names.extend(self.has_place.then(|| "ordinality".into()));
         names
+    }
+
+    /// Other names for the only column, which aren't a part of `*`. As in DuckDB, `range` is a column of `range(5) AS t` as well, and as in PostgreSQL, `value` and `t` are
+    /// both one of `json_array_elements(x) AS t`.
+    pub fn other_names<'n>(&'n self, table: &'n str) -> Vec<&'n str> {
+        match self.parts_of_json() {
+            Some(PartsOfJson::Both(_)) => vec![],
+            Some(PartsOfJson::Values(_)) => self.function.into_iter().chain([table]).collect(),
+            _ => self.function.into_iter().collect(),
+        }
     }
 
     pub fn types(&self, of: &Repeated) -> Vec<Type> {

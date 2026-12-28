@@ -983,9 +983,9 @@ impl<'a> Source<'a> {
 
     /// Gives the columns their names in the query.
     fn named(&self, mut columns: Columns, tree: JoinTree) -> Result<Tables> {
-        // As in DuckDB, `range` is a column of `range(5) AS t` as well.
-        if let SourceKind::Unnest(Unnest { function: Some(function), .. }) = self.of && let Some(first) = columns.supported.first() && first.name != function {
-            columns.hidden.push(Output { name: function.into(), ..first.clone() });
+        if let (SourceKind::Unnest(unnest), TableName::Alias(name)) = (&self.of, &self.name) && let Some(first) = columns.supported.first() {
+            let others = unnest.other_names(name).into_iter().filter(|name| *name != first.name).map(|name| Output { name: name.into(), ..first.clone() });
+            columns.hidden.extend(others);
         }
         if let (Some(name), Some(column)) = (self.columns.first(), columns.unsupported.first()) {
             return unsupported(format!("`{name}` and so on as names for columns, because of `{}`, {}", column.name, column.reason));

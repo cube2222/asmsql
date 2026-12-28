@@ -1755,6 +1755,46 @@ fn keys_that_fail() {
     }
 }
 
+/// The same text as the key for two tables, put together from a number that can't be calculated for one row. It's only made once for both of them, but still only has
+/// to be there for rows that the query gets to.
+#[test]
+fn the_same_text_as_two_keys() {
+    let names = |numbers: &[i64]| vec![("name", MemoryColumn::text(&numbers.iter().map(|number| Some(format!("key {number}"))).collect::<Vec<_>>())), ("id", MemoryColumn::int64(numbers))];
+    let queries = [
+        ("SELECT count(*), sum(row), sum(n.id), sum(o.id) FROM a JOIN n ON KEY = n.name JOIN o ON KEY = o.name WHERE MORE", true),
+        ("SELECT count(*), sum(row), sum(n.id), sum(o.id) FROM a LEFT JOIN n ON n.name = KEY LEFT JOIN o ON KEY = o.name WHERE MORE", true),
+        ("SELECT count(*), sum(row), sum(n.id) FROM a JOIN n ON KEY = n.name WHERE MORE AND KEY NOT IN (SELECT name FROM o)", true),
+        ("SELECT count(*), sum(row), max(KEY), min(KEY || n.name) FROM a JOIN n ON KEY = n.name JOIN o ON KEY = o.name WHERE MORE", true),
+        ("SELECT count(*), sum(row), sum(o.id) FROM n JOIN o ON n.name = o.name JOIN a ON KEY = n.name AND KEY = o.name WHERE MORE", true),
+        // These can rule out the bad row before anybody needs its key.
+        ("SELECT count(*), sum(row), sum(n.id), sum(o.id) FROM a JOIN n ON KEY = n.name JOIN o ON KEY = o.name JOIN c ON a.few = c.few WHERE MORE", false),
+        ("SELECT count(*), sum(row), sum(n.id), sum(o.id) FROM a JOIN n ON KEY = n.name LEFT JOIN o ON KEY = o.name WHERE MORE AND a.few IN (SELECT few FROM c)", false),
+        ("SELECT count(*), sum(row) FROM a JOIN n ON KEY = n.name JOIN o ON KEY = o.name JOIN empty ON a.few = empty.few WHERE MORE", false),
+    ];
+    for bad in [None, Some(0), Some(ROWS - 1)] {
+        let mut tables = with_a_bad_row(bad);
+        tables.extend([("n", names(&(0..70).collect::<Vec<_>>())), ("o", names(&(30..120).chain(500..550).collect::<Vec<_>>()))]);
+        for (name, engine) in joining_with(&tables) {
+            for (key, value) in [("'key ' || (x + 1)", "'key ' || (k + 1)"), ("concat('key ', x * 2, '')", "'key ' || (k * 2)"), ("'key ' || s::BIGINT", "'key ' || k")] {
+                for (sql, is_alone) in queries {
+                    let run = |key: &str, more: &str| engine.query(&sql.replace("KEY", &format!("({key})")).replace("MORE", more)).map(|result| cells(&result));
+                    let context = format!("{sql} with {key}, {name}, and {bad:?} is bad");
+                    match run(key, "row >= 0") {
+                        Err(Error::Compiler(error)) if error.is_about_row() && bad.is_some() => {}
+                        result => {
+                            assert!(bad.is_none() || !is_alone, "{context} should fail");
+                            assert_eq!(result.unwrap(), run(value, "a.few >= 0").unwrap(), "{context}");
+                        }
+                    }
+                    for more in bad.iter().flat_map(|bad| [format!("row <> {bad}"), "a.few >= 0".into()]) {
+                        assert_eq!(run(key, &more).unwrap_or_else(|error| panic!("{context} and {more}: {error}")), run(value, &more).unwrap(), "{context} and {more}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// If one table fails and another one has no rows, the one that comes first in the usual order decides, also if both are read at the same time.
 #[test]
 fn a_table_that_fails_next_to_an_empty_one() {

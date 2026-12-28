@@ -7,7 +7,7 @@ use compiler::{
     Comparison, ConstantText, ListFunction, RowFunction, TextFunction, Type, float_order,
     Text,
     lists::{ConstantItem, Item, count_of, Joined, List, ListKind, ListRow, RANGES_SLACK, RangesFn, RangesKind, RangesState, SameFn, SplitItems, item, list_of, ranges, ranges_size, same, same_float, write_list},
-    unnest::{UNNEST_SLACK, UnnestFn, UnnestState, unnest},
+    unnest::{MonthStep, SeriesFn, SeriesState, UNNEST_SLACK, UnnestFn, UnnestState, months, series, unnest},
 };
 use kernels::{Random, Row, Views, applied, check, check_rows, range, text};
 use std::cmp::Ordering;
@@ -340,6 +340,93 @@ fn values_as_rows() {
                     values.into_iter().map(move |value| (row as u32, value))
                 });
                 assert_eq!(found, expected.collect::<Vec<_>>(), "{of}, padded: {padded}, interpreted: {interpreted}");
+            }
+        }
+    }
+}
+
+/// `generate_series` as a list.
+#[test]
+fn lists_of_series() {
+    let mut random = Random(11);
+    for round in 0..200 {
+        for of in [Type::Int64, Type::Timestamp] {
+            let rows: Vec<Row> = (0..random.below(20)).map(|_| {
+                let count = [0, 1, 2, 3, 4, 5, 9, 300][random.below(if round < 40 { 8 } else { 7 })];
+                Row { texts: vec![], numbers: vec![random.below(1000) as i64 - 500, random.below(40) as i64 - 20, count], present: vec![] }
+            }).collect();
+            let expected = |row: &Row| {
+                let [first, step, count] = row.numbers[..] else { unreachable!("there are three") };
+                Some(list_of(of, &(0..count).map(|number| Some(Item::Number(first + number * step))).collect::<Vec<_>>()))
+            };
+            check_rows(RowFunction::List { of, kind: ListRow::Series }, &rows, round % 10 == 0, &mut random, &expected);
+        }
+    }
+}
+
+/// The rows and values of series, with room for any number at once.
+#[test]
+fn series_as_rows() {
+    let mut random = Random(12);
+    for round in 0..300 {
+        for (of, unit) in [(Type::Int64, 1), (Type::Timestamp, 3_600_000_000), (Type::TimestampNs, 7_200_000_000_000)] {
+            let direction = [1, -1][random.below(2)];
+            let step = MonthStep { months: direction as i32 * [1, 2, 12, 37][random.below(4)], more: direction * unit * [0, 0, 1, 30][random.below(4)] };
+            for with_months in [false, true].into_iter().filter(|with_months| of != Type::Int64 || !with_months) {
+                let mut numbers = [vec![], vec![], vec![]];
+                let mut expected: Vec<(u32, Option<i64>)> = vec![];
+                let padded = random.below(2) == 0;
+                for row in 0..random.below(12) as u32 {
+                    let first = (random.below(40_000) as i64 - 20_000) * unit;
+                    let mut values = vec![];
+                    let other = if with_months {
+                        let hours = [700, 70_000][random.below(2)];
+                        let last = first + direction * unit * random.below(hours) as i64;
+                        let is_there = random.below(5) > 0;
+                        let mut next = Some(first).filter(|_| is_there);
+                        while let Some(value) = next.filter(|value| if direction > 0 { *value <= last } else { *value >= last }) {
+                            values.push(value);
+                            next = step.after(value, of);
+                        }
+                        last
+                    } else {
+                        let step = random.below(20) as i64 - 10;
+                        values.extend((0..[0, 1, 2, 5, 100][random.below(5)]).map(|number| first + number * step));
+                        step
+                    };
+                    let count = if with_months { !values.is_empty() as i64 } else { values.len() as i64 };
+                    numbers.iter_mut().zip([first, other, count]).for_each(|(numbers, number)| numbers.push(number));
+                    expected.extend(values.iter().map(|value| (row, Some(*value))));
+                    expected.extend((padded && values.is_empty()).then_some((row, None)));
+                }
+                let code = if with_months { months(of, step, padded) } else { series(padded) };
+                let kernel = Kernel::new(&code.allocate(Pool::ALL));
+                let most = 1 + random.below(80);
+                for interpreted in [false, true].into_iter().filter(|interpreted| !interpreted || round % 10 == 0) {
+                    let (mut parents, mut values, mut present) = (vec![0u32; most + UNNEST_SLACK / 4], vec![0i64; most + UNNEST_SLACK / 8], vec![0u8; most + UNNEST_SLACK]);
+                    let [firsts, others, counts] = [0, 1, 2].map(|column| numbers[column].as_ptr());
+                    let mut state = [SeriesState {
+                        firsts, others, counts, rows: numbers[0].len(), row: 0, done: 0, value: 0, most,
+                        parents: parents.as_mut_ptr(), values: values.as_mut_ptr().cast(), present: present.as_mut_ptr(), has_nulls: 0,
+                    }];
+                    let place = state.as_ptr_range();
+                    let bytes = |numbers: &Vec<i64>| { let place = numbers.as_ptr_range(); place.start as usize..place.end as usize };
+                    let ranges = [bytes(&numbers[0]), bytes(&numbers[1]), bytes(&numbers[2]), bytes(&values), range(&present), bytes_of(&parents), place.start as usize..place.end as usize];
+                    let mut found = vec![];
+                    loop {
+                        let count = unsafe { if interpreted { code.interpret(&[state.as_mut_ptr() as u64], &ranges) as usize } else { kernel.function::<SeriesFn>()(state.as_mut_ptr()) } };
+                        assert!(count <= most);
+                        found.extend((0..count).map(|i| {
+                            let value = values[i];
+                            assert!(!padded || present[i] == 1 || state[0].has_nulls != 0 && value == 0);
+                            (parents[i], (!padded || present[i] == 1).then_some(value))
+                        }));
+                        if count < most {
+                            break;
+                        }
+                    }
+                    assert_eq!(found, expected, "{of}, {step:?}: {with_months}, padded: {padded}, interpreted: {interpreted}");
+                }
             }
         }
     }

@@ -1,12 +1,22 @@
 //! Calculating with dates, which are numbers of days since 1970-01-01, and with timestamps, which are numbers of
 //! microseconds since then. Generated code does the same with SIMD, in `generate/calendar.rs`.
 
-use crate::Bounds;
+use crate::{Bounds, Type};
 
 pub const SECOND: i64 = 1_000_000;
 pub const MINUTE: i64 = 60 * SECOND;
 pub const HOUR: i64 = 60 * MINUTE;
 pub const DAY: i64 = 24 * HOUR;
+
+/// A day in the unit of a type. `None` if it's not about days, and also with a time zone, where they don't all have the same length.
+pub fn length_of_day(ty: Type) -> Option<i64> {
+    match ty {
+        Type::Date => Some(1),
+        Type::Timestamp => Some(DAY),
+        Type::TimestampNs => Some(DAY * 1000),
+        _ => None,
+    }
+}
 
 /// All blocks of 400 years have this many days.
 pub const BLOCK: i64 = 146_097;

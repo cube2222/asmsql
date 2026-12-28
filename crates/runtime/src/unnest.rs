@@ -1,4 +1,5 @@
-//! The rows of a table with the values of its lists: each row comes once for each value, next to that. For `unnest`.
+//! The rows of a table with the values of its lists: each row comes once for each value, next to that. For `unnest`. In place of lists, there can also be a series of
+//! numbers or dates for each row, for `generate_series`. Then the values are calculated from three numbers.
 //!
 //! As for a [union](crate::union), nothing is stored. Whoever reads this gets batches that are made while the table below is read:
 //!
@@ -19,7 +20,7 @@ use crate::{
     union::UnionTable,
 };
 use backend::Kernel;
-use compiler::{ColumnBatch, ColumnType, Facts, ROWS_PER_STEP, Scan, TEXT_SLACK, Text, UnnestColumn, UnnestScan, Unnested, lists, unnest::{UNNEST_SLACK, UnnestFn, UnnestState, unnest}};
+use compiler::{Added, ColumnBatch, ColumnType, Facts, ROWS_PER_STEP, Scan, TEXT_SLACK, Text, Type, UnnestColumn, UnnestScan, Unnested, lists, unnest::{SeriesFn, SeriesState, UNNEST_SLACK, UnnestFn, UnnestState, months, series, unnest}};
 use std::{ptr::{null, null_mut}, sync::atomic::{AtomicUsize, Ordering::Relaxed}};
 
 pub struct UnnestTable {
@@ -68,6 +69,8 @@ struct Shared<'a> {
     /// The columns of all rows in the scan below, with their types.
     types: Vec<ColumnType>,
     lists: Vec<List>,
+    /// If it's a series in place of lists, where its numbers are in the scan below.
+    numbers: Option<[usize; 3]>,
     keeps_rows: bool,
     /// Whether it matters which row a value is from.
     needs_rows: bool,
@@ -79,6 +82,7 @@ struct Shared<'a> {
     rows: AtomicUsize,
 }
 
+/// Or a series, which has only a single one of these.
 struct List {
     /// Its position in the scan below.
     column: usize,
@@ -90,14 +94,20 @@ struct List {
 impl<'a> Shared<'a> {
     fn new(below: &'a UnnestScan, of: &'a Unnested, scan: &'a Scan, memory: &'a QueryMemory) -> Self {
         // With several lists, the shorter ones are filled up with nulls.
-        let padded = of.lists.len() > 1 || of.keeps_rows;
-        let lists = below.lists.iter().zip(&of.lists).map(|(column, list)| {
-            let of = lists::values_of(list.ty).expect("it's a list");
-            List { column: *column, ty: of.stored(), kernel: compile(|| unnest(of, padded)) }
-        });
+        let padded = of.keeps_rows || of.added == Added::Lists && of.lists.len() > 1;
+        let series = |kernel: Kernel, ty: Type| vec![List { column: below.lists[0], ty: ty.stored(), kernel }];
+        let lists = match of.added {
+            Added::Lists => below.lists.iter().zip(&of.lists).map(|(column, list)| {
+                let of = lists::values_of(list.ty).expect("it's a list");
+                List { column: *column, ty: of.stored(), kernel: compile(|| unnest(of, padded)) }
+            }).collect(),
+            Added::Series(ty) => series(compile(|| self::series(padded)), ty),
+            Added::Months(ty, step) => series(compile(|| months(ty, step, padded)), ty),
+        };
+        let numbers = (of.added != Added::Lists).then(|| below.lists[..].try_into().expect("there are three"));
         let needs_has_values = of.keeps_rows && below.columns.iter().flatten().any(|column| *column == UnnestColumn::Place);
         let needs_rows = below.columns.iter().flatten().any(|column| !matches!(column, UnnestColumn::Item(_)));
-        Shared { columns: &below.columns, types: below.scan.columns.iter().map(|column| column.ty).collect(), lists: lists.collect(), keeps_rows: of.keeps_rows, needs_rows, needs_has_values, functions: TextKernels::new(&scan.columns, memory), rows: AtomicUsize::new(0) }
+        Shared { columns: &below.columns, types: below.scan.columns.iter().map(|column| column.ty).collect(), lists, numbers, keeps_rows: of.keeps_rows, needs_rows, needs_has_values, functions: TextKernels::new(&scan.columns, memory), rows: AtomicUsize::new(0) }
     }
 
     fn is_padded(&self) -> bool {
@@ -183,6 +193,9 @@ impl<S: Sink> Sink for UnnestSink<'_, S> {
     unsafe fn batch(&mut self, columns: &mut dyn Columns, rows: usize) -> Result<()> {
         let UnnestSink { shared, buffers, inner } = self;
         buffers.rows.fill(None);
+        if let Some(numbers) = shared.numbers {
+            return unsafe { buffers.add_series(shared, columns, numbers, rows, inner) };
+        }
         if !shared.is_padded() && let Some(mut next) = columns.list_values(shared.lists[0].column, shared.needs_rows.then_some(&mut buffers.parents[..]))? {
             let mut before = (0, 0);
             while next.count > 0 {
@@ -230,14 +243,7 @@ impl<S: Sink> Sink for UnnestSink<'_, S> {
             for ((state, list), values) in states.iter_mut().zip(&shared.lists).zip(&mut buffers.values) {
                 (state.counts, state.parents, state.values, state.present) = (buffers.counts.as_ptr(), buffers.parents.as_mut_ptr(), values.values.as_mut_ptr(), values.present.as_mut_ptr());
                 count = unsafe { list.kernel.function::<UnnestFn>()(state) };
-                let mut all = ColumnBatch { values: values.values.as_ptr(), valid: null() };
-                if state.has_nulls != 0 {
-                    values.valid.clear();
-                    values.valid.extend(values.present[..count].chunks(8).map(|bits| bits.iter().rev().fold(0, |byte, bit| byte << 1 | bit)));
-                    values.valid.resize(count.div_ceil(64) * 8, 0);
-                    all.valid = values.valid.as_ptr();
-                }
-                values.all = Some(all);
+                values.finish(count, state.has_nulls != 0);
             }
             if count > 0 {
                 shared.pass_on(buffers, columns, before, count, inner)?;
@@ -258,6 +264,48 @@ impl<S: Sink> Sink for UnnestSink<'_, S> {
 
     fn end_morsel(&mut self) {
         self.inner.end_morsel();
+    }
+}
+
+impl Values {
+    fn finish(&mut self, count: usize, has_nulls: bool) {
+        let mut all = ColumnBatch { values: self.values.as_ptr(), valid: null() };
+        if has_nulls {
+            self.valid.clear();
+            self.valid.extend(self.present[..count].chunks(8).map(|bits| bits.iter().rev().fold(0, |byte, bit| byte << 1 | bit)));
+            self.valid.resize(count.div_ceil(64) * 8, 0);
+            all.valid = self.valid.as_ptr();
+        }
+        self.all = Some(all);
+    }
+}
+
+impl Buffers {
+    /// Passes on the values of the series of all rows.
+    ///
+    /// # Safety
+    /// See [`Sink::batch`].
+    unsafe fn add_series(&mut self, shared: &Shared, columns: &mut dyn Columns, numbers: [usize; 3], rows: usize, inner: &mut impl Sink) -> Result<()> {
+        let [firsts, others, counts] = numbers.map(|column| columns.all(column));
+        // Where a part of the series is null, it has no values, and then the other numbers don't matter.
+        let [firsts, others, counts] = [firsts?, others?, counts?].map(|column| column.values.cast::<i64>());
+        if shared.needs_has_values {
+            self.has_values = (0..rows).map(|row| unsafe { *counts.add(row) } > 0).collect();
+        }
+        let mut state = SeriesState { firsts, others, counts, rows, row: 0, done: 0, value: 0, most: BATCH, parents: null_mut(), values: null_mut(), present: null_mut(), has_nulls: 0 };
+        loop {
+            let before = (state.row, state.done);
+            let values = &mut self.values[0];
+            (state.parents, state.values, state.present) = (self.parents.as_mut_ptr(), values.values.as_mut_ptr(), values.present.as_mut_ptr());
+            let count = unsafe { shared.lists[0].kernel.function::<SeriesFn>()(&mut state) };
+            values.finish(count, state.has_nulls != 0);
+            if count > 0 {
+                shared.pass_on(self, columns, before, count, inner)?;
+            }
+            if count < BATCH {
+                return Ok(());
+            }
+        }
     }
 }
 

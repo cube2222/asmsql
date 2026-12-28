@@ -138,7 +138,7 @@ impl Planner<'_> {
         let tree = plan.conditions_for_keys().into_iter().fold(tree.clone(), JoinTree::filtered);
         let tree = &simplified(&tree, inputs).tree;
         // All others need something that can't run, or are different in each round.
-        let is_there = |origin: &Origin| matches!(origin, Origin::Table(_) | Origin::Stored(_) | Origin::Constants(_));
+        let is_there = |origin: &Origin| matches!(origin, Origin::Table(_) | Origin::Stored(_) | Origin::Constants(_) | Origin::Progression(_));
         let is_free = |input: usize| matches!(&inputs[input], JoinInput::Table { origin, .. } if origin.parts().into_iter().all(is_there));
         let (join, mut found) = (Join { inputs, tree, numbering: Numbering::new(inputs), used: BTreeSet::new() }, vec![]);
         tree.find_rows(&is_free, &join, &mut found);

@@ -45,6 +45,7 @@ mod record;
 mod recursion;
 mod s3;
 mod s3_server;
+mod series;
 mod sets;
 mod sketches;
 mod slow_storage;

@@ -79,7 +79,7 @@ pub fn cast(list: Expr, to: Type, or_null: bool) -> Result<Expr> {
 }
 
 /// A list with something calculated from each value of another one, which has this type.
-fn each_value(list: Expr, to: Type, calculate: &dyn Fn(Expr) -> Result<Expr>) -> Result<Expr> {
+pub fn each_value(list: Expr, to: Type, calculate: &dyn Fn(Expr) -> Result<Expr>) -> Result<Expr> {
     let of = values_of(list.ty).expect("it's a list");
     let values: Vec<Expr> = match list.kind {
         ExprKind::Text(bytes) => List::new(of, bytes.bytes()).iter().map(|item| calculate(constant_of(item, of))).collect::<Result<_>>()?,

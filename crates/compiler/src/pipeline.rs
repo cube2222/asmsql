@@ -84,6 +84,8 @@ pub struct Scan {
     pub enough: Option<usize>,
     /// Whether the query probably doesn't need all of the table.
     pub can_end_early: bool,
+    /// About how many rows somebody makes of each one, such as for a list. If there are many, fewer rows are enough work for a thread.
+    pub per_row: usize,
     /// If only the best rows of the table matter. Not if something can fail, because then all rows have to be looked at.
     pub best_first: Option<BestFirst>,
     /// Whether nobody needs the result if it has as many rows as the limit allows. Whoever runs the query sets this.

@@ -8,29 +8,39 @@
 
 use super::{
     Clauses,
-    expression::{Scope, expression},
+    expression::{Scope, expression, unnamed_arguments},
     level::Level,
     lists,
+    series::{self, Series},
     subqueries::Context,
     tables::Inputs,
     unsupported,
     walk::walk,
 };
-use crate::{Column, Constants, Expr, ExprKind, Facts, JoinTree, Origin, Result, Schema, Type, lists::List};
+use crate::{Added, Column, Constants, Expr, ExprKind, Facts, JoinTree, Origin, Result, Schema, Type, lists::List};
 use sqlparser::ast::{self, FunctionArg, FunctionArgExpr, FunctionArguments, TableFactor, Visitor};
 use std::{ops::ControlFlow, sync::Arc};
 
-/// Gives all ways to write it in `FROM` the same form.
+/// Gives all ways to write it in `FROM` the same form. `generate_series` and `range` are such as well: `FROM range(5)` becomes `FROM unnest(range(5))`, and a name that
+/// nothing else has says what its column is called.
 pub fn in_one_form(table: &mut TableFactor) {
-    let is_it = |name: &ast::ObjectName| name.to_string().eq_ignore_ascii_case("unnest");
-    let (args, alias, with_ordinality) = match table {
-        TableFactor::Table { name, alias, args: Some(ast::TableFunctionArgs { args, settings: None }), with_ordinality, .. } if is_it(name) => (args, alias, with_ordinality),
-        TableFactor::Function { name, args, alias, with_ordinality, .. } if is_it(name) => (args, alias, with_ordinality),
+    let is_it = |name: &ast::ObjectName| ["unnest", "generate_series", "range"].iter().any(|other| name.to_string().eq_ignore_ascii_case(other));
+    let (name, args, alias, with_ordinality) = match table {
+        TableFactor::Table { name, alias, args: Some(ast::TableFunctionArgs { args, settings: None }), with_ordinality, .. } if is_it(name) => (name, args, alias, with_ordinality),
+        TableFactor::Function { name, args, alias, with_ordinality, .. } if is_it(name) => (name, args, alias, with_ordinality),
         _ => return,
     };
     let argument = |arg: &FunctionArg| if let FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) = arg { Some(expr.clone()) } else { None };
-    let Some(array_exprs) = args.iter().map(argument).collect::<Option<Vec<ast::Expr>>>().filter(|args| !args.is_empty()) else { return };
-    *table = TableFactor::UNNEST { alias: alias.take(), array_exprs, with_offset: false, with_offset_alias: None, with_ordinality: *with_ordinality };
+    let Some(mut array_exprs) = args.iter().map(argument).collect::<Option<Vec<ast::Expr>>>().filter(|args| !args.is_empty()) else { return };
+    let mut own_name = None;
+    if !name.to_string().eq_ignore_ascii_case("unnest") {
+        let list = ast::FunctionArgumentList { duplicate_treatment: None, args: std::mem::take(args), clauses: vec![] };
+        let args = FunctionArguments::List(list);
+        own_name = Some(ast::Ident::new(name.to_string().to_lowercase()));
+        let function = ast::Function { name: name.clone(), uses_odbc_syntax: false, parameters: FunctionArguments::None, args, within_group: vec![], filter: None, null_treatment: None, over: None };
+        array_exprs = vec![ast::Expr::Function(function)];
+    }
+    *table = TableFactor::UNNEST { alias: alias.take(), array_exprs, with_offset: false, with_offset_alias: own_name, with_ordinality: *with_ordinality };
 }
 
 fn is_unnest(expr: &ast::Expr) -> bool {
@@ -115,6 +125,12 @@ impl Clauses<'_> {
         if calls.is_empty() {
             return Ok(());
         }
+        let context = scope.around().context;
+        if let [call] = &calls[..] && let ast::Expr::Function(function) = call && let [value] = unnamed_arguments(call, function)?[..] && series::name_of(value).is_some() {
+            let columns = level.unnest(context, &Repeated::series(Series::new(value, scope)?)?, false, false);
+            level.remember(call, &columns[0]);
+            return Ok(());
+        }
         let list = |call: &ast::Expr| match call {
             ast::Expr::Function(ast::Function { args: FunctionArguments::List(list), .. }) if let [FunctionArg::Unnamed(FunctionArgExpr::Expr(value))] = &list.args[..] && *call.to_string() == format!("{}({value})", name(call)) => {
                 checked(value, expression(value, scope)?)
@@ -122,8 +138,7 @@ impl Clauses<'_> {
             _ => unsupported(call),
         };
         let lists = calls.iter().map(list).collect::<Result<Vec<Expr>>>()?;
-        let context = scope.around().context;
-        let columns = level.unnest(context, &lists, false, false);
+        let columns = level.unnest(context, &Repeated::lists(lists), false, false);
         calls.iter().zip(columns).for_each(|(call, column)| level.remember(call, &column));
         Ok(())
     }
@@ -143,21 +158,63 @@ fn checked(expr: &ast::Expr, value: Expr) -> Result<Expr> {
     }
 }
 
+/// What each row is repeated for.
+pub struct Repeated {
+    pub added: Added,
+    /// See [`Unnested::lists`](crate::Unnested::lists).
+    pub lists: Vec<Expr>,
+    series: Option<Series>,
+}
+
+impl Repeated {
+    pub fn lists(lists: Vec<Expr>) -> Repeated {
+        Repeated { added: Added::Lists, lists, series: None }
+    }
+
+    pub fn series(series: Series) -> Result<Repeated> {
+        let (added, lists) = series.of_rows()?;
+        Ok(Repeated { added, lists, series: Some(series) })
+    }
+
+    /// The value, given the column that has it, or what it's calculated from.
+    pub fn finished(&self, column: Expr) -> Expr {
+        if let Some(series) = &self.series { series.finished(column) } else { column }
+    }
+
+    fn types(&self, has_place: bool) -> Vec<Type> {
+        match &self.series {
+            Some(series) => [series.finished_type()].into_iter().chain(has_place.then_some(Type::Int64)).collect(),
+            None => types(&self.lists, has_place),
+        }
+    }
+}
+
 /// `unnest` in `FROM`.
 pub struct Unnest<'a> {
     pub lists: &'a [ast::Expr],
+    /// If it's another function that makes the rows, what that's called.
+    pub function: Option<&'a str>,
     /// Whether there's a column at the end with the number of each value, counted from 1.
     pub has_place: bool,
 }
 
 impl Unnest<'_> {
-    pub fn lists(&self, scope: &mut dyn Scope) -> Result<Vec<Expr>> {
-        self.lists.iter().map(|list| checked(list, expression(list, scope)?)).collect()
+    /// If its values are a series, that one.
+    pub fn series(&self, scope: &mut dyn Scope) -> Result<Option<Series>> {
+        let [list] = self.lists else { return Ok(None) };
+        if series::name_of(list).is_some() { Series::new(list, scope).map(Some) } else { Ok(None) }
+    }
+
+    pub fn repeated(&self, scope: &mut dyn Scope) -> Result<Repeated> {
+        match self.series(scope)? {
+            Some(series) => Repeated::series(series),
+            None => self.lists.iter().map(|list| checked(list, expression(list, scope)?)).collect::<Result<_>>().map(Repeated::lists),
+        }
     }
 
     /// The names of its columns. The first one has the name of the table, if there is one, as in PostgreSQL.
     pub fn names(&self, table: Option<&str>) -> Vec<String> {
-        let mut names = vec!["unnest".to_string(); self.lists.len()];
+        let mut names = vec![self.function.unwrap_or("unnest").to_string(); self.lists.len()];
         if let Some(table) = table {
             names[0] = table.into();
         }
@@ -165,21 +222,21 @@ impl Unnest<'_> {
         names
     }
 
-    pub fn types(&self, lists: &[Expr]) -> Vec<Type> {
-        types(lists, self.has_place)
+    pub fn types(&self, of: &Repeated) -> Vec<Type> {
+        of.types(self.has_place)
     }
 
     /// Without any table before it.
-    pub fn resolve(&self, lists: Vec<Expr>, names: Vec<String>, inputs: &mut Inputs, context: &Context) -> Result<(Vec<Expr>, JoinTree)> {
-        if let Some((origin, facts)) = constants(&lists, self.has_place) {
+    pub fn resolve(&self, of: &Repeated, names: Vec<String>, inputs: &mut Inputs, context: &Context) -> Result<(Vec<Expr>, JoinTree)> {
+        if of.added == Added::Lists && let Some((origin, facts)) = constants(&of.lists, self.has_place) {
             let (columns, tree) = inputs.add_table(origin, Schema::new(names, facts));
             return Ok((columns.supported.into_iter().map(|column| column.expr).collect(), tree));
         }
-        if lists.iter().any(|list| !list.columns().is_empty()) {
-            return unsupported("`unnest` in `FROM` of a subquery that uses the query around it here");
+        if of.lists.iter().any(|list| !list.columns().is_empty()) {
+            return unsupported(format!("`{}` in `FROM` of a subquery that uses the query around it here", self.function.unwrap_or("unnest")));
         }
         let row = Level::new(inputs.after(), JoinTree::default());
-        let columns = row.unnest(context, &lists, false, self.has_place);
+        let columns = row.unnest(context, of, false, self.has_place);
         let (own, tree) = row.into_parts();
         inputs.append(own);
         Ok((columns, tree))

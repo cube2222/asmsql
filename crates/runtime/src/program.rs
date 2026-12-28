@@ -6,11 +6,12 @@ use crate::{
     broken::catch,
     chosen::ChosenTable,
     limit::{QueryMemory, Reservation},
+    progression::ProgressionTable,
     recursion::Queue,
     union::UnionTable,
     unnest::UnnestTable,
 };
-use compiler::{Constants, Expr, ExprKind, Facts, FirstOfEach, FrontEnd, Joins, OptimizerOptions, Origin, Outcome, OutputColumn, Part, Pipelines, Plan, Planner, Schema, Side, Source, Statement, Stored, Then, Wanted};
+use compiler::{Added, Constants, Expr, ExprKind, Facts, FirstOfEach, FrontEnd, Joins, OptimizerOptions, Origin, Outcome, OutputColumn, Part, Pipelines, Plan, Planner, Schema, Side, Source, Statement, Stored, Then, Wanted};
 use std::{any::Any, collections::HashMap, sync::Arc};
 
 /// A statement while it runs.
@@ -219,8 +220,10 @@ impl<'a> Execution<'a> {
             Origin::Stored(part) => format!("part {part}"),
             Origin::Union { sides, .. } => sides.iter().map(|side| self.name(&side.origin)).collect::<Vec<_>>().join(" ∪ "),
             Origin::LastRound(_) => "the last round".into(),
-            Origin::Unnested(of) => format!("values of lists in {}", self.name(&of.side.origin)),
+            Origin::Unnested(of) if of.added == Added::Lists => format!("values of lists in {}", self.name(&of.side.origin)),
+            Origin::Unnested(of) => format!("a series for each row of {}", self.name(&of.side.origin)),
             Origin::Chosen(chosen) => format!("some rows of {}", self.name(&chosen.of)),
+            Origin::Progression(_) => "a series".into(),
             _ => "constants".into(),
         }
     }
@@ -230,6 +233,7 @@ impl<'a> Execution<'a> {
             Origin::Table(number) => self.tables[*number].clone(),
             Origin::Stored(part) => self.stored[part].0.clone(),
             Origin::Constants(constants) => Arc::new(constant_table(constants, facts).into()),
+            Origin::Progression(of) => Arc::new(Table::Progression(ProgressionTable::new(of.clone(), facts.clone()))),
             Origin::Union { sides, .. } => {
                 let sides: Vec<(Arc<Table>, Side)> = sides.iter().map(|side| (self.table(&side.origin, &side.facts), side.clone())).collect();
                 Arc::new(UnionTable::new(sides, facts).into())
@@ -286,7 +290,7 @@ impl Table {
             Table::Memory(table) => Source { name, is_slow, is_repeatable: true, row: table.only_row() },
             Table::Parquet(table) => Source { name, is_slow, is_repeatable: table.is_repeatable(), row: None },
             Table::Lines(table) => Source { name, is_slow, is_repeatable: table.is_repeatable(), row: None },
-            Table::Union(_) | Table::Unnest(_) | Table::Chosen(_) => unreachable!("only queries have these"),
+            Table::Union(_) | Table::Unnest(_) | Table::Chosen(_) | Table::Progression(_) => unreachable!("only queries have these"),
         }
     }
 }

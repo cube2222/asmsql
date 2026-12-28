@@ -25,6 +25,7 @@ mod patterns;
 mod pieces;
 mod process;
 mod program;
+mod progression;
 mod record;
 mod recursion;
 mod result;
@@ -67,6 +68,7 @@ use chosen::ChosenTable;
 use compiler::{Kind, Pipelines, Scan, SortedGroups, Statement, with_levels};
 use limit::{QueryMemory, ReadMemory};
 use program::Execution;
+use progression::ProgressionTable;
 use record::Record;
 use s3::S3;
 use schedule::{Budget, BufferPool, Fetched, Stop};
@@ -99,8 +101,10 @@ pub enum Error {
     TextTooLong,
     #[error("a list has more than 4 GB")]
     ListTooLong,
-    #[error("the lists have more than 4 billion values in total, which is too many for `unnest`")]
+    #[error("the lists or series of a table have more than 4 billion values in total, which is too many")]
     TooManyRows,
+    #[error("a series has more than 280 trillion values, which would take too long")]
+    SeriesTooLong,
     #[error("the query was cancelled")]
     Cancelled,
     /// Nobody needs the result, because there are too many rows. That never gets to whoever runs a statement.
@@ -122,6 +126,8 @@ pub enum Table {
     Unnest(UnnestTable),
     #[doc(hidden)]
     Chosen(ChosenTable),
+    #[doc(hidden)]
+    Progression(ProgressionTable),
 }
 
 impl From<MemoryTable> for Table {
@@ -160,7 +166,7 @@ impl Table {
             Table::Memory(table) => table.schema(),
             Table::Parquet(table) => table.schema(),
             Table::Lines(table) => table.schema(),
-            Table::Union(_) | Table::Unnest(_) | Table::Chosen(_) => unreachable!("only queries have these"),
+            Table::Union(_) | Table::Unnest(_) | Table::Chosen(_) | Table::Progression(_) => unreachable!("only queries have these"),
         }
     }
 
@@ -172,19 +178,21 @@ impl Table {
             Table::Union(table) => table.facts(),
             Table::Unnest(table) => table.facts(),
             Table::Chosen(table) => table.facts(),
+            Table::Progression(table) => table.facts(),
         }
     }
 
     /// Whether several threads couldn't share the work of a scan. It only has to say what the scan can skip.
     fn is_for_one_thread(&self, scan: &Scan) -> bool {
         match self {
-            Table::Memory(table) => table.morsels(None).nth(1).is_none(),
+            Table::Memory(table) => table.morsels(None, scan.per_row).nth(1).is_none(),
             Table::Parquet(table) => table.morsels(scan, None).len() <= 1,
             Table::Lines(table) => table.morsels(table.piece_size(None).0).nth(1).is_none(),
             // Its tables come one after the other.
             Table::Union(table) => table.is_for_one_thread(scan),
             Table::Unnest(table) => table.below().is_for_one_thread(&table.scan_below(scan).scan),
             Table::Chosen(table) => table.table.is_for_one_thread(scan),
+            Table::Progression(table) => table.morsels(scan).len() <= 1,
         }
     }
 
@@ -194,6 +202,7 @@ impl Table {
             Table::Parquet(table) => table.needed_rows(scan),
             Table::Union(table) => table.needed_rows(scan),
             Table::Unnest(table) => table.below().needed_rows(&table.scan_below(scan).scan),
+            Table::Progression(table) => table.needed_rows(scan),
             _ => self.facts().estimated_rows.0,
         }
     }
@@ -211,7 +220,7 @@ impl Table {
     /// Whether every read takes a while to start.
     fn is_remote(&self) -> bool {
         match self {
-            Table::Memory(_) => false,
+            Table::Memory(_) | Table::Progression(_) => false,
             Table::Parquet(table) => table.is_remote(),
             Table::Lines(table) => table.is_remote(),
             Table::Union(table) => table.is_remote(),
@@ -223,7 +232,9 @@ impl Table {
 
 /// A piece of a table that a worker processes at once.
 enum Morsel {
-    Memory(Range<usize>),
+    /// With their numbers, because they can have any size.
+    Memory(usize, Range<usize>),
+    Progression(usize, Range<usize>),
     Parquet(parquet::Morsel, Fetched),
     Lines(lines::Morsel, Fetched),
 }
@@ -540,9 +551,9 @@ impl Engine {
         };
         match table {
             Table::Memory(table) => {
-                let mut add = |morsel| sender.send(Ok(Morsel::Memory(morsel))).expect("the queue is open");
+                let mut add = |(number, rows)| sender.send(Ok(Morsel::Memory(number, rows))).expect("the queue is open");
                 // With chosen rows, nobody knows where the first ones are.
-                if part == Part::Sample { table.sample().for_each(&mut add) } else { table.morsels(enough.filter(|_| chosen.is_none())).for_each(&mut add) }
+                if part == Part::Sample { table.sample().for_each(&mut add) } else { table.morsels(enough.filter(|_| chosen.is_none()), scan.per_row).for_each(&mut add) }
                 // A sample is done sooner than other threads could start.
                 threads = if part == Part::Sample { 1 } else { threads.min(sender.len().max(1)) };
                 drop(sender);
@@ -597,11 +608,18 @@ impl Engine {
                 let fetch = schedule::fetch_all(morsels, Morsel::Lines, sender, budget, self.read_buffers.clone(), stop.clone());
                 fetching = Some(self.io.spawn(fetch));
             }
+            Table::Progression(table) => {
+                let morsels = if part == Part::Sample { table.sample(scan).collect() } else { table.morsels(scan) };
+                threads = if part == Part::Sample { 1 } else { threads.min(morsels.len().max(1)) };
+                morsels.into_iter().for_each(|(number, rows)| sender.send(Ok(Morsel::Progression(number, rows))).expect("the queue is open"));
+                drop(sender);
+            }
             Table::Union(_) | Table::Unnest(_) | Table::Chosen(_) => unreachable!("only what they are made of is read here"),
         }
         let start = || Ok((start()?, self.column_buffers.lock().unwrap().pop().unwrap_or_default(), ReadMemory::new(memory)));
         let workers = schedule::run_workers(threads, ready, stop, start, |(sink, buffers, memory), morsel| match (table, morsel) {
-            (Table::Memory(table), Morsel::Memory(rows)) => table.run(rows, chosen, kernels, sink, stop),
+            (Table::Memory(table), Morsel::Memory(number, rows)) => table.run((number, rows), chosen, kernels, sink, stop),
+            (Table::Progression(table), Morsel::Progression(number, rows)) => table.run((number, rows), kernels, sink, stop),
             (Table::Parquet(table), Morsel::Parquet(morsel, data)) => table.run(morsel, chosen, &data, kernels, &mut buffers.parquet, memory, sink, stop),
             (Table::Lines(_), Morsel::Lines(morsel, data)) => {
                 let lines = lines.as_ref().expect("the scan has started");

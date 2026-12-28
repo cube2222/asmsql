@@ -497,30 +497,32 @@ impl MemoryTable {
     /// The bytes of all values of a column with 64-bit numbers that are never null, in several pieces.
     pub(crate) fn whole_numbers(&self, column: usize) -> Vec<&[[u8; 8]]> {
         let chunks = self.columns[column].iter().flat_map(|column| &column.chunks);
-        chunks.zip(self.morsels(None)).map(|(chunk, rows)| &chunk.values.as_chunks().0[..rows.len()]).collect()
+        chunks.zip(self.morsels(None, 1)).map(|(chunk, (_, rows))| &chunk.values.as_chunks().0[..rows.len()]).collect()
     }
 
-    /// Leaves out the last ones if fewer rows are enough.
-    pub(crate) fn morsels(&self, enough: Option<usize>) -> impl Iterator<Item = Range<usize>> {
-        morsels(self.rows.min(enough.unwrap_or(usize::MAX)))
+    /// The parts that threads work on, with their numbers. Leaves out the last ones if fewer rows are enough. They are smaller if somebody makes more rows of each one, see
+    /// [`Scan::per_row`](compiler::Scan::per_row), but never from two chunks.
+    pub(crate) fn morsels(&self, enough: Option<usize>, per_row: usize) -> impl Iterator<Item = (usize, Range<usize>)> {
+        let (rows, size) = (self.rows.min(enough.unwrap_or(usize::MAX)), (MORSEL / per_row.min(MORSEL).next_power_of_two()).max(sample::WORD));
+        (0..rows).step_by(size).map(move |start| start..rows.min(start + size)).enumerate()
     }
 
-    /// Some rows from many places.
-    pub(crate) fn sample(&self) -> impl Iterator<Item = Range<usize>> {
+    /// Some rows from many places, with the numbers of the morsels that they are from.
+    pub(crate) fn sample(&self) -> impl Iterator<Item = (usize, Range<usize>)> {
         let words = (self.rows / sample::PLACES).max(sample::ROWS) / sample::WORD;
         // Patterns in the data often repeat after a power of two, so an odd number is better.
         let words = if words * sample::WORD > 2 * sample::ROWS { words - (words + 1) % 2 } else { words };
-        (0..self.rows).step_by(words * sample::WORD).take(sample::PLACES).map(|start| start..self.rows.min(start + sample::ROWS).min((start / MORSEL + 1) * MORSEL))
+        (0..self.rows).step_by(words * sample::WORD).take(sample::PLACES).map(|start| (start / MORSEL, start..self.rows.min(start + sample::ROWS).min((start / MORSEL + 1) * MORSEL)))
     }
 
     /// Passes on the rows of a morsel, or of a part of one.
-    pub(crate) fn run(&self, morsel: Range<usize>, chosen: Option<&ChosenRows>, columns: &TextKernels, sink: &mut impl Sink, stop: &Stop) -> Result<()> {
+    pub(crate) fn run(&self, (number, morsel): (usize, Range<usize>), chosen: Option<&ChosenRows>, columns: &TextKernels, sink: &mut impl Sink, stop: &Stop) -> Result<()> {
         // Results of queries only have the columns that something needs. Reading another one would be about memory that isn't there.
         let missing = columns.columns.iter().find(|column| !column.is_calculated(columns.columns) && self.columns[column.number].is_none());
         assert!(missing.is_none(), "{missing:?} isn't in this result");
-        let number = morsel.start / MORSEL;
-        let stored: Vec<StoredValues> = self.columns.iter().map(|column| column.as_ref().map_or(StoredValues::NONE, |column| column.stored(number))).collect();
-        run_some(&stored, number, morsel.start % MORSEL..morsel.end - number * MORSEL, chosen, columns, sink, stop)
+        let chunk = morsel.start / MORSEL;
+        let stored: Vec<StoredValues> = self.columns.iter().map(|column| column.as_ref().map_or(StoredValues::NONE, |column| column.stored(chunk))).collect();
+        run_some(&stored, number, morsel.start - chunk * MORSEL..morsel.end - chunk * MORSEL, chosen, columns, sink, stop)
     }
 }
 

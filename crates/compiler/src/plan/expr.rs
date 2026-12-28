@@ -4,7 +4,7 @@ use super::{Arithmetic, Bounds, Column, Comparison, Exact, Type, conversion_can_
 use crate::{
     ConstantText, End, FloatFunction, JsonFunction, ListFunction, Nulls, RowFunction, TextFunction, TextRange, ZoneFunction, ZoneKind,
     calendar::{self, DateFunction},
-    json_values::{self, Found}, lists::{Item, ListKind, list_of}, parse_text,
+    json_values::{self, Found}, lists::{Item, ListKind, ListRow, list_of}, parse_text,
     print::{padded, printed},
     text::unreadable,
     zones::printed_offset,
@@ -93,6 +93,9 @@ pub enum ExprKind {
     Not(Box<Expr>),
     IsNull(Box<Expr>),
 }
+
+/// Longer lists for `generate_series` are made while the query runs, and not while it's planned.
+const MOST_CONSTANT: i64 = 1000;
 
 impl Expr {
     pub fn column(number: usize, ty: Type) -> Expr {
@@ -396,6 +399,9 @@ impl Expr {
         let numbers: Option<Vec<i64>> = numbers.iter().map(|value| if let ExprKind::Constant(number) = value.kind { Some(number) } else { None }).collect();
         if let (Some(texts), Some(numbers)) = (texts.iter().copied().collect::<Option<Vec<&[u8]>>>(), &numbers) {
             // It may turn out that nothing needs it.
+            if matches!(function, RowFunction::List { kind: ListRow::Series, .. }) && numbers[2] > MOST_CONSTANT {
+                return Expr { ty, kind: ExprKind::OfRow { function, values } };
+            }
             if function.can_fail() && function.with_constants(&texts[1..].iter().map(|text| Some(*text)).collect::<Vec<_>>(), numbers).is_none() {
                 return Expr { ty, kind: ExprKind::OfRow { function, values } };
             }

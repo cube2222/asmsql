@@ -3,7 +3,7 @@
 //! texts in groups, `division.rs` divides whole numbers, `number_set.rs` looks them up in a list, `calendar.rs` has functions of dates, and `concat.rs` puts text together.
 
 mod batch;
-mod calendar;
+pub mod calendar;
 mod concat;
 pub mod division;
 mod floats;

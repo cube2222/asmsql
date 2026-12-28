@@ -514,6 +514,31 @@ CASES = [
     ("small: FROM first, with SELECT", f"FROM {THREE} SELECT b WHERE a > 0"),
     ("small: 0x1F, 0b101, 0o17", "SELECT 0x1F, 0b101, 0o17"),
     ("small: 1_000", "SELECT 1_000"),
+    ("series: in SELECT", "SELECT generate_series(1, 3)"),
+    ("series: range", "SELECT * FROM range(1, 10, 3)"),
+    ("series: from 0", "SELECT * FROM generate_series(3)"),
+    ("series: both ends", "SELECT * FROM generate_series(1, 10, 3)"),
+    ("series: backwards", "SELECT * FROM generate_series(10, 1, -4)"),
+    ("series: a step of 0", "SELECT * FROM generate_series(1, 10, 0)"),
+    ("series: a step of 0, in a list", "SELECT generate_series(1, 3, 0)"),
+    ("series: null", "SELECT * FROM generate_series(1, NULL)"),
+    ("series: the name of the table", "SELECT t FROM generate_series(1, 3) AS t"),
+    ("series: the name of the function", "SELECT generate_series FROM generate_series(1, 3) AS t"),
+    ("series: decimals", "SELECT * FROM generate_series(1.5, 4)"),
+    ("series: the last numbers", "SELECT * FROM generate_series(9223372036854775800, 9223372036854775807, 5)"),
+    ("series: all numbers", "SELECT * FROM generate_series(-9223372036854775808, 9223372036854775807) LIMIT 3"),
+    ("series: dates", "SELECT * FROM generate_series(DATE '2024-01-30', DATE '2024-02-01', INTERVAL '1' DAY)"),
+    ("series: dates without a step", "SELECT * FROM generate_series(DATE '2024-01-30', DATE '2024-02-01')"),
+    ("series: months", "SELECT * FROM generate_series(TIMESTAMP '2024-01-31', TIMESTAMP '2024-05-31', INTERVAL '1' MONTH)"),
+    ("series: months backwards", "SELECT * FROM generate_series(TIMESTAMP '2024-05-31', TIMESTAMP '2024-01-31', INTERVAL '-1' MONTH)"),
+    ("series: months in both directions", "SELECT * FROM generate_series(TIMESTAMP '2024-01-31', TIMESTAMP '2024-05-01', INTERVAL '1 month -31 days')"),
+    ("series: days in both directions", "SELECT * FROM generate_series(TIMESTAMP '2024-01-31', TIMESTAMP '2024-02-05', INTERVAL '3 days -36 hours')"),
+    ("series: days in a time zone", "SELECT * FROM generate_series(TIMESTAMPTZ '2024-10-26 12:00:00', TIMESTAMPTZ '2024-10-28 12:00:00', INTERVAL '1 day')"),
+    ("series: hours in a time zone", "SELECT * FROM generate_series(TIMESTAMPTZ '2024-10-26 12:00:00', TIMESTAMPTZ '2024-10-28 12:00:00', INTERVAL '24 hours')"),
+    ("series: a time that one day doesn't have", "SELECT * FROM generate_series(TIMESTAMPTZ '2024-03-30 02:30:00', TIMESTAMPTZ '2024-04-02 12:00:00', INTERVAL '1 day')"),
+    ("series: of each row", "SELECT n, i FROM (VALUES (2), (0), (NULL)) t(n), generate_series(1, n) s(i)"),
+    ("series: of each row, in an outer join", "SELECT n, i FROM (VALUES (2), (0), (NULL)) t(n) LEFT JOIN LATERAL generate_series(1, n) s(i) ON true"),
+    ("series: with numbers", "SELECT * FROM generate_series(5, 7) WITH ORDINALITY"),
     ("small: if", "SELECT if(1 > 0, 1, 2.5), if(NULL, 1, 2)"),
     ("small: md5", "SELECT md5('abc'), md5(NULL)"),
     ("small: md5 of a number", "SELECT md5(5)"),
@@ -525,9 +550,16 @@ CASES = [
 # The time zone of the session. Clocks were set back there on 2024-10-27, at 3:00.
 ZONE = {name: "Europe/Warsaw" for name in ["TZ", "PGTZ", "DATAFUSION_EXECUTION_TIME_ZONE"]}
 
+# Some queries never end in one of the engines, or need more and more memory until then. `run.sh` has limits of its own for PostgreSQL, because its server goes on without us.
+SECONDS, KILOBYTES = 30, 8 << 20
+
 
 def run(command, sql):
-    result = subprocess.run([*command, sql], capture_output=True, text=True, timeout=60, env={**os.environ, **ZONE})
+    limited = ["sh", "-c", f'ulimit -v {KILOBYTES} 2> /dev/null; exec "$@"', "sh", *map(str, command), sql]
+    try:
+        result = subprocess.run(limited, capture_output=True, text=True, timeout=SECONDS, env={**os.environ, **ZONE})
+    except subprocess.TimeoutExpired:
+        return "", f"ERROR: stopped after {SECONDS} s"
     return result.stdout, " ".join(result.stderr.split())
 
 
@@ -542,7 +574,7 @@ def postgres(sql):
 
 
 def duckdb(sql):
-    out, error = run(["duckdb", "-no-agent", "-init", "/dev/null", "-csv", "-nullvalue", "NULL", "-c"], sql.replace("{json}", "JSON"))
+    out, error = run(["duckdb", "-no-agent", "-init", "/dev/null", "-csv", "-nullvalue", "NULL", "-c", "SET memory_limit = '4GB'; SET max_temp_directory_size = '1GB'", "-c"], sql.replace("{json}", "JSON"))
     return error or table(out)
 
 

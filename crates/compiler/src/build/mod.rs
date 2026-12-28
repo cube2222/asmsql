@@ -339,7 +339,7 @@ impl Table<'_> {
         let is_filtered = !self.filter.is_empty() || !lookups.is_empty();
         // Filters over several tables rely on the number of columns.
         let columns = if joined.is_empty() { share_json(columns, filters.iter().chain(lookups.iter().map(|lookup| &lookup.key.pipeline))) } else { columns };
-        Scan { columns, conditions, text_conditions, key_conditions, is_filtered, filters, any_order, lookups, joined, enough: None, can_end_early: false, best_first: None, only_if_few: false, finds_places: false }
+        Scan { columns, conditions, text_conditions, key_conditions, is_filtered, filters, any_order, lookups, joined, enough: None, can_end_early: false, per_row: 1, best_first: None, only_if_few: false, finds_places: false }
     }
 
     /// Whether making a column can fail, which happens before any pipeline that needs it.

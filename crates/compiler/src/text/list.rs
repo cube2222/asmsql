@@ -25,6 +25,7 @@ mod look;
 mod make;
 mod order;
 mod ranges;
+mod series;
 
 use super::{ConstantText, NEW_TEXT_SLACK, Text, TextVars, WorkSize};
 pub use concat::{Joined, SplitItems};
@@ -32,6 +33,7 @@ pub use items::{item, kernel as item_kernel};
 pub use look::{ListVars, add_entries, bit};
 pub use make::kernel as make_kernel;
 pub use ranges::{RANGES_SLACK, RangesFn, RangesKind, RangesState, SameFn, ranges, ranges_size, same};
+pub use series::{simple as simple_series, write as write_series};
 use crate::{Bounds, ColumnType, Comparison, Type, float_order, from_float_order, write_value};
 use backend::{Builder, P, Val, Var, X};
 use std::{fmt, ops::Range};
@@ -452,6 +454,8 @@ pub enum ListRow {
     Item,
     /// The values of both lists.
     Concat,
+    /// `generate_series`, from its first value, the step and how many values there are.
+    Series,
 }
 
 impl ListRow {
@@ -463,6 +467,7 @@ impl ListRow {
             ListRow::Make(count) => if of.is_text() { count } else { 0 },
             ListRow::Item => of.is_text() as usize,
             ListRow::Concat => 2,
+            ListRow::Series => 0,
         }
     }
 
@@ -474,6 +479,7 @@ impl ListRow {
             ListRow::Make(count) => if of.is_text() { 0 } else { count },
             ListRow::Item => !of.is_text() as usize,
             ListRow::Concat => 0,
+            ListRow::Series => 3,
         }
     }
 
@@ -482,7 +488,7 @@ impl ListRow {
             ListRow::Has | ListRow::Any(_) => Type::Boolean,
             ListRow::Get => of,
             ListRow::Position => Type::Int64,
-            ListRow::Slice | ListRow::Make(_) | ListRow::Concat => Type::list(of),
+            ListRow::Slice | ListRow::Make(_) | ListRow::Concat | ListRow::Series => Type::list(of),
             ListRow::Item => Type::Text,
         }
     }
@@ -496,7 +502,7 @@ impl ListRow {
             ListRow::Slice => ListKind::Slice(numbers[0], numbers[1]),
             ListRow::Any(op) => ListKind::Any(op, item()?),
             ListRow::Position => ListKind::Position(item()?),
-            ListRow::Make(_) | ListRow::Item | ListRow::Concat => return None,
+            ListRow::Make(_) | ListRow::Item | ListRow::Concat | ListRow::Series => return None,
         };
         Some(ListFunction { of, kind })
     }
@@ -515,6 +521,7 @@ impl ListRow {
             ListRow::Make(count) => texts() + rows * make::size_without_texts(of, count) + NEW_TEXT_SLACK,
             ListRow::Item if of.is_text() => texts() + rows * END_WIDTH + NEW_TEXT_SLACK,
             ListRow::Concat => values.chunks_exact(width.max(1)).map(|row| concat::longest(self.bytes(of, row))).sum::<usize>() + NEW_TEXT_SLACK,
+            ListRow::Series => values.chunks_exact(width.max(1)).map(|row| series::size(row[2] as i64)).fold(NEW_TEXT_SLACK, usize::saturating_add),
             _ => 0,
         }
     }
@@ -526,6 +533,7 @@ impl ListRow {
             ListRow::Make(count) => bytes + make::size_without_texts(of, count),
             ListRow::Item => bytes + END_WIDTH,
             ListRow::Concat => concat::longest(bytes),
+            ListRow::Series => series::size(row[2] as i64),
             _ => return false,
         };
         u32::try_from(longest).is_err()
@@ -539,7 +547,7 @@ impl ListRow {
             ListRow::Get => look::number(f, of, texts[0], numbers[0].fixed()),
             ListRow::Position => find::position(f, of, texts[0], &wanted()),
             ListRow::Any(op) => find::any(f, of, texts[0], op, &wanted()),
-            ListRow::Slice | ListRow::Make(_) | ListRow::Item | ListRow::Concat => unreachable!("the result is a text"),
+            ListRow::Slice | ListRow::Make(_) | ListRow::Item | ListRow::Concat | ListRow::Series => unreachable!("the result is a text"),
         }
     }
 
@@ -549,6 +557,7 @@ impl ListRow {
             ListRow::Get => look::text(f, texts[0], numbers[0].fixed()),
             ListRow::Slice => make::slice(f, of, texts[0], [numbers[0].fixed(), numbers[1].fixed()], strings),
             ListRow::Concat => concat::concat(f, of, [texts[0], texts[1]], strings),
+            ListRow::Series => series::emit(f, [numbers[0], numbers[1], numbers[2]], strings),
             _ => unreachable!("the result is a number, or it has a kernel of its own"),
         }
     }

@@ -11,7 +11,7 @@
 //! The front end makes a query for each subquery that can't be merged into the one around it. What happens with them after that is up to the
 //! [`Planner`](crate::Planner).
 
-use crate::{Bounds, Column, Estimate, Expr, Facts, Plan, Type, calendar::length_of_day, unnest::MonthStep};
+use crate::{Bounds, Column, Estimate, Expr, Facts, Plan, Type, unnest::MonthStep};
 use std::{
     collections::{HashMap, HashSet},
     ops::Range,
@@ -148,7 +148,7 @@ pub enum Added {
     /// Those of a series with this type, which are never stored. The numbers have 64 bits: the first value, the step, how many values there are, and one that no
     /// value is after.
     Series(Type),
-    /// The same if each value is some months after the one before. The numbers are the first value, one that no value is after, and 1 if there are any, or 0.
+    /// The same if each value is some months after the one before, or some days in a time zone. The numbers are the first value, one that no value is after, and 1 if there are any, or 0.
     Months(Type, MonthStep),
 }
 
@@ -348,10 +348,8 @@ impl Added {
                 Some((numbers[2], along(goes_up, numbers[0], numbers[3])))
             }
             Added::Months(ty, step) => {
-                let values = along(Some(step.months > 0), numbers[0], numbers[1]);
-                // Every month has at least 28 days.
-                let days = (values.max as i128 - values.min as i128) / length_of_day(ty).expect("it's about days") as i128;
-                let most = days / (28 * step.months.unsigned_abs() as i128) + 1;
+                let values = along(Some(step.goes_up()), numbers[0], numbers[1]);
+                let most = (values.max as i128 - values.min as i128) / step.shortest(ty) + 1;
                 Some((Bounds::new(numbers[2].min, i64::try_from(most).unwrap_or(i64::MAX)), values))
             }
         }

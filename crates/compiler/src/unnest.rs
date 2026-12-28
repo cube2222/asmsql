@@ -9,9 +9,10 @@
 //! For `generate_series`, there are no lists. Its values are calculated right here.
 
 use crate::{
-    Arithmetic, Bounds, ColumnType, Text, TextVars, Type,
-    calendar::{DateFunction, length_of_day},
+    Arithmetic, Bounds, ColumnType, Text, TextVars, Type, Zone,
+    calendar::{DAY, DateFunction, length_of_day},
     generate::{calendar::{of_date, start_of_any_month}, division::{divide, rounded_down}},
+    lines::dates::offset,
     lists::{ListVars, add_entries, bit, entry_width, write_series},
     text::text_at,
 };
@@ -251,19 +252,44 @@ pub struct SeriesState {
 /// See [`UnnestFn`].
 pub type SeriesFn = unsafe extern "C" fn(*mut SeriesState) -> usize;
 
-/// From one value to the next one: some months, which aren't 0, and then something that's always the same, in the units of the type. Both go in the same direction.
+/// From one value to the next one: some months, and then something that's always the same, in the units of the type. Both go in the same direction, and at least one of them isn't 0.
+///
+/// With a time zone, the values are moments in UTC, but the months are added to the local time, and then the rest, which are days. If there's no such time on a day, it goes on from
+/// the later one. After that, `hours` are added to the moment.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MonthStep {
     pub months: i32,
     pub more: i64,
+    pub zone: Option<Zone>,
+    pub hours: i64,
 }
 
 impl MonthStep {
     /// The next value. A simple version, which returns `None` if it doesn't fit.
     pub fn after(self, value: i64, ty: Type) -> Option<i64> {
         let day = length_of_day(ty).expect("it's about days");
-        let next = DateFunction::AddMonths(self.months).apply(value.div_euclid(day));
-        next.checked_mul(day)?.checked_add(value.rem_euclid(day))?.checked_add(self.more)
+        let months_later = |time: i64| DateFunction::AddMonths(self.months).apply(time.div_euclid(day)).checked_mul(day)?.checked_add(time.rem_euclid(day));
+        let Some(zone) = self.zone else { return months_later(value)?.checked_add(self.more) };
+        let offset = |time: i64, is_local: bool| zone.offset(time.div_euclid(day / DAY), is_local) * (day / DAY);
+        let by_local_time = |value: i64, later: &dyn Fn(i64) -> Option<i64>| {
+            let time = later(value.checked_add(offset(value, false))?)?;
+            time.checked_sub(offset(time, true))
+        };
+        let value = if self.months == 0 { value } else { by_local_time(value, &months_later)? };
+        let value = if self.more == 0 { value } else { by_local_time(value, &|time| time.checked_add(self.more))? };
+        value.checked_add(self.hours)
+    }
+
+    pub fn goes_up(self) -> bool {
+        self.months > 0 || self.more > 0 || self.hours > 0
+    }
+
+    /// At least this much is between two values. No two offsets of a zone are further apart than a day.
+    pub fn shortest(self, ty: Type) -> i128 {
+        let day = length_of_day(ty).expect("it's about days") as i128;
+        let months = 28 * day * self.months.unsigned_abs() as i128 + self.more.unsigned_abs() as i128;
+        let time = if self.zone.is_some() { (months - day).max(months / 4) } else { months };
+        (time + self.hours.unsigned_abs() as i128).max(1)
     }
 }
 
@@ -383,7 +409,7 @@ pub fn series(padded: bool) -> Function {
     vars.finish(builder)
 }
 
-/// The same if there are months in the step. Each value depends on the one before, but only until its day is one that every month has.
+/// The same if there are months in the step, or days with a time zone. Each value depends on the one before. Without a zone, that's only until its day is one that every month has.
 pub fn months(of: Type, step: MonthStep, padded: bool) -> Function {
     let day = length_of_day(of).expect("it's about days");
     let days = Bounds::new(i64::MIN / day - 1, i64::MAX / day);
@@ -415,10 +441,13 @@ pub fn months(of: Type, step: MonthStep, padded: bool) -> Function {
     }
 
     let (each, store) = (f.place_here(), f.label());
-    let date = rounded_down(f, Arithmetic::Floor, value.fixed(), day);
-    let time = { let day = f.constant::<X>(day as u64); f.msub_x(date, day, value) };
+    let date_and_time = |f: &mut Builder, value: Val<X>| {
+        let (date, unit) = (rounded_down(f, Arithmetic::Floor, value, day), f.constant::<X>(day as u64));
+        (date, f.msub_x(date, unit, value))
+    };
+    let (date, time) = date_and_time(f, value.fixed());
     let (date, time) = (f.variable(date), f.variable(time));
-    if step.more == 0 {
+    if step.more == 0 && step.zone.is_none() {
         // Every month has this day. So the values only differ in their month, and there can be several at once.
         let single = f.label();
         let day_of_month = of_date(f, DateFunction::Day, date.fixed(), days);
@@ -472,12 +501,36 @@ pub fn months(of: Type, step: MonthStep, padded: bool) -> Function {
         f.strb(one, vars.present, 0);
     }
     vars.move_on(f, one);
-    let later = of_date(f, DateFunction::AddMonths(step.months), date.fixed(), days);
-    let (day, more) = (f.constant::<X>(day as u64), f.constant::<X>(step.more as u64));
-    let next = f.madd_x(later, day, time);
-    let next = f.add_x(next, more);
+    let months_later = |f: &mut Builder, date: Val<X>, time: Val<X>| {
+        let (later, unit) = (of_date(f, DateFunction::AddMonths(step.months), date, days), f.constant::<X>(day as u64));
+        f.madd_x(later, unit, time)
+    };
+    let next = match step.zone {
+        None => {
+            let (next, more) = (months_later(f, date.fixed(), time.fixed()), f.constant::<X>(step.more as u64));
+            f.add_x(next, more)
+        }
+        Some(zone) => {
+            let mut next = value.fixed();
+            for (_, is_months) in [(step.months != 0, true), (step.more != 0, false)].into_iter().filter(|(is_needed, _)| *is_needed) {
+                let offset = offset_in(f, next, zone, false, day / DAY);
+                let local = f.add_x(next, offset);
+                let later = if is_months {
+                    let (date, time) = date_and_time(f, local);
+                    months_later(f, date, time)
+                } else {
+                    let more = f.constant::<X>(step.more as u64);
+                    f.add_x(local, more)
+                };
+                let offset = offset_in(f, later, zone, true, day / DAY);
+                next = f.sub_x(later, offset);
+            }
+            let hours = f.constant::<X>(step.hours as u64);
+            f.add_x(next, hours)
+        }
+    };
     let next = f.variable(next);
-    let (past, wrong) = if step.months > 0 { (Cond::Gt, Cond::Le) } else { (Cond::Lt, Cond::Ge) };
+    let (past, wrong) = if step.goes_up() { (Cond::Gt, Cond::Le) } else { (Cond::Lt, Cond::Ge) };
     f.branch_x(next, past, last, row_done);
     // It didn't fit.
     f.branch_x(next, wrong, value, row_done);
@@ -493,6 +546,16 @@ pub fn months(of: Type, step: MonthStep, padded: bool) -> Function {
     f.branch_not_zero(vars.room, start);
     f.place(end);
     vars.finish(builder)
+}
+
+/// How far local time is ahead of UTC, in the units of a timestamp, of which there are this many in a microsecond.
+fn offset_in(f: &mut Builder, time: Val<X>, zone: Zone, is_local: bool, units: i64) -> Val<X> {
+    if units == 1 {
+        return offset(f, time, zone, is_local);
+    }
+    let micros = rounded_down(f, Arithmetic::Floor, time, units);
+    let (offset, units) = (offset(f, micros, zone, is_local), f.constant::<X>(units as u64));
+    f.mul_x(offset, units)
 }
 
 /// Writes timestamps that all have the same day of the month, given the number of the first month, how many days come before that day in each month, the time of day, and how

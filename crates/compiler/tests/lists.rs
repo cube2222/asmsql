@@ -4,7 +4,7 @@ mod kernels;
 
 use backend::{Kernel, Pool};
 use compiler::{
-    Comparison, ConstantText, ListFunction, RowFunction, TextFunction, Type, float_order,
+    Comparison, ConstantText, DAY, ListFunction, RowFunction, TextFunction, Type, Zone, float_order,
     Text,
     lists::{ConstantItem, Item, count_of, Joined, List, ListKind, ListRow, RANGES_SLACK, RangesFn, RangesKind, RangesState, SameFn, SplitItems, item, list_of, ranges, ranges_size, same, same_float, write_list},
     unnest::{MonthStep, SeriesFn, SeriesState, UNNEST_SLACK, UnnestFn, UnnestState, months, series, unnest},
@@ -371,7 +371,16 @@ fn series_as_rows() {
     for round in 0..300 {
         for (of, unit) in [(Type::Int64, 1), (Type::Timestamp, 3_600_000_000), (Type::TimestampNs, 7_200_000_000_000)] {
             let direction = [1, -1][random.below(2)];
-            let step = MonthStep { months: direction as i32 * [1, 2, 12, 37][random.below(4)], more: direction * unit * [0, 0, 1, 30][random.below(4)] };
+            let step = MonthStep { months: direction as i32 * [1, 2, 12, 37][random.below(4)], more: direction * unit * [0, 0, 1, 30][random.below(4)], zone: None, hours: 0 };
+            // The same with days in a time zone, whose clocks change twice a year, or once for a whole day.
+            let step = if of != Type::Int64 && random.below(3) == 0 {
+                let day = if of == Type::Timestamp { DAY } else { DAY * 1000 };
+                let zone = ["America/Sao_Paulo", "Europe/Warsaw", "Pacific/Apia", "Africa/Casablanca", "UTC"][random.below(5)];
+                let (months, days) = [(0, 1), (0, 7), (1, 0), (1, 2), (12, 0)][random.below(5)];
+                MonthStep { months: direction as i32 * months, more: direction * days * day, zone: Some(Zone::named(zone).unwrap()), hours: direction * unit * [0, 0, 5][random.below(3)] }
+            } else {
+                step
+            };
             for with_months in [false, true].into_iter().filter(|with_months| of != Type::Int64 || !with_months) {
                 let mut numbers = [vec![], vec![], vec![]];
                 let mut expected: Vec<(u32, Option<i64>)> = vec![];
@@ -412,6 +421,7 @@ fn series_as_rows() {
                     let place = state.as_ptr_range();
                     let bytes = |numbers: &Vec<i64>| { let place = numbers.as_ptr_range(); place.start as usize..place.end as usize };
                     let ranges = [bytes(&numbers[0]), bytes(&numbers[1]), bytes(&numbers[2]), bytes(&values), range(&present), bytes_of(&parents), place.start as usize..place.end as usize];
+                    let ranges = [ranges.to_vec(), step.zone.map_or(vec![], Zone::memory)].concat();
                     let mut found = vec![];
                     loop {
                         let count = unsafe { if interpreted { code.interpret(&[state.as_mut_ptr() as u64], &ranges) as usize } else { kernel.function::<SeriesFn>()(state.as_mut_ptr()) } };

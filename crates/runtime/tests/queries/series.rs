@@ -108,18 +108,30 @@ fn in_a_time_zone() {
         // By the time that passes.
         ("SELECT * FROM generate_series(TIMESTAMPTZ '2024-10-26 12:00:00', TIMESTAMPTZ '2024-10-28 12:00:00', INTERVAL '24 hours')", "2024-10-26 12:00:00+02, 2024-10-27 11:00:00+01, 2024-10-28 11:00:00+01"),
         ("SELECT * FROM generate_series(TIMESTAMPTZ '2024-10-27 02:00:00+02', TIMESTAMPTZ '2024-10-27 03:00:00', INTERVAL '30 minutes')", "2024-10-27 02:00:00+02, 2024-10-27 02:30:00+02, 2024-10-27 02:00:00+01, 2024-10-27 02:30:00+01, 2024-10-27 03:00:00+01"),
-        // A time that isn't there on one day. In PostgreSQL and DuckDB, it stays an hour later on all days after it.
-        ("SELECT * FROM generate_series(TIMESTAMPTZ '2024-03-30 02:30:00', TIMESTAMPTZ '2024-04-01 12:00:00', INTERVAL '1 day')", "2024-03-30 02:30:00+01, 2024-03-31 03:30:00+02, 2024-04-01 02:30:00+02"),
+        // A time that isn't there on one day. It stays an hour later on all days after it, as in PostgreSQL and DuckDB, because each value comes from the one before.
+        ("SELECT * FROM generate_series(TIMESTAMPTZ '2024-03-30 02:30:00', TIMESTAMPTZ '2024-04-01 12:00:00', INTERVAL '1 day')", "2024-03-30 02:30:00+01, 2024-03-31 03:30:00+02, 2024-04-01 03:30:00+02"),
+        ("SELECT * FROM generate_series(TIMESTAMPTZ '2024-10-26', TIMESTAMPTZ '2024-10-28', INTERVAL '1 day 1 hour')", "2024-10-26 00:00:00+02, 2024-10-27 01:00:00+02"),
         // For each row.
         (&format!("SELECT id, x {of_each_row}, generate_series(m, TIMESTAMPTZ '2024-11-01', INTERVAL '1 month') s(x) ORDER BY id, x"), "1 2024-08-31 00:00:00+02, 1 2024-09-30 00:00:00+02, 1 2024-10-30 00:00:00+01, 3 2024-10-26 12:00:00+02"),
         (&format!("SELECT id, x, n {of_each_row} LEFT JOIN LATERAL generate_series(m, TIMESTAMPTZ '2024-10-27 23:00:00', INTERVAL '15 days') WITH ORDINALITY s(x, n) ON true ORDER BY id, n"),
             "1 2024-08-31 00:00:00+02 1, 1 2024-09-15 00:00:00+02 2, 1 2024-09-30 00:00:00+02 3, 1 2024-10-15 00:00:00+02 4, 2 NULL NULL, 3 2024-10-26 12:00:00+02 1"),
         (&format!("SELECT id, unnest(range(m, m + INTERVAL '3 hours', INTERVAL '1 hour')) {of_each_row} WHERE id > 1"), "3 2024-10-26 12:00:00+02, 3 2024-10-26 13:00:00+02, 3 2024-10-26 14:00:00+02"),
-        (&format!("SELECT range(m, m + INTERVAL '2 days', INTERVAL '1 day') {of_each_row} WHERE id > 1"), "NULL, ['2024-10-26 12:00:00+02', '2024-10-27 12:00:00+01']"),
+        (&format!("SELECT id, unnest(range(m, m + INTERVAL '2 days', INTERVAL '1 day')) {of_each_row} WHERE id > 1"), "3 2024-10-26 12:00:00+02, 3 2024-10-27 12:00:00+01"),
         ("SELECT count(*) FROM generate_series(now() - INTERVAL '7 days', now(), INTERVAL '1 day')", "8"),
         ("SELECT count(*) FROM generate_series(TIMESTAMPTZ '2024-01-01', TIMESTAMPTZ '2025-01-01', INTERVAL '1 hour') t(x) WHERE x < TIMESTAMPTZ '2024-01-03'", "48"),
     ]);
-    check_errors(&[("SELECT * FROM generate_series(TIMESTAMPTZ '2024-10-26', TIMESTAMPTZ '2024-10-28', INTERVAL '1 day 1 hour')", "either days or hours")]);
+    // Going down, the day also comes before the hours, as in PostgreSQL. DuckDB subtracts the hours first, and returns 17:30 on the 13th.
+    let engine_there = Engine::new(Options { threads: 2, time_zone: Zone::named("America/Sao_Paulo").unwrap(), ..Default::default() });
+    check_in(&engine_there, &[
+        ("SELECT * FROM generate_series(TIMESTAMPTZ '2017-10-15 01:30:00-02', TIMESTAMPTZ '2017-10-12', INTERVAL '-1 day -7 hours')", "2017-10-15 01:30:00-02, 2017-10-13 18:30:00-03, 2017-10-12 11:30:00-03"),
+    ]);
+    for (query, expected) in [
+        ("SELECT * FROM generate_series(TIMESTAMPTZ '2024-10-26', TIMESTAMPTZ '2024-10-28', INTERVAL '1 day -1 hour')".to_string(), "in the other direction"),
+        (format!("SELECT range(m, m + INTERVAL '2 days', INTERVAL '1 day') {of_each_row}"), "or of days with a time zone, that depends on the row"),
+    ] {
+        let error = engine.query(&query).unwrap_err().to_string();
+        assert!(error.contains(expected), "{query}: {error}");
+    }
 }
 
 /// Filters and joins only make the rows that they need, or these would take hours.

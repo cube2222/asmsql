@@ -7,11 +7,10 @@
 //! ```
 //!
 //! If all three are constants, that's a table without any memory, see [`Progression`]. Subqueries count as well, because their values are known before that's needed.
-//! Only steps with months have to be added one after the other, because each value depends on the one before. If something depends on a row, that's an
+//! Only steps with months, and with days in a time zone, have to be added one after the other, because each value depends on the one before. If something depends on a row, that's an
 //! [`Unnested`](crate::Unnested) without lists.
 
 use super::{
-    dates,
     expression::{Scope, alternatives, constant_text, expression, is_null, unnamed_arguments},
     intervals::{self, Interval, Timed},
     lists,
@@ -27,12 +26,12 @@ use crate::{
 use sqlparser::ast;
 use std::sync::Arc;
 
-/// With months in the step, a table with constant ends has all of its values in memory. If there are more, they are calculated while the query runs, but then nobody knows
+/// With such a step, a table with constant ends has all of its values in memory. If there are more, they are calculated while the query runs, but then nobody knows
 /// how many there are.
-const MOST_MONTHS: usize = 100_000;
+const MOST_STEPS: usize = 100_000;
 
 pub struct Series {
-    /// Of its values: whole numbers with 64 bits, or timestamps without a time zone.
+    /// Of its values: whole numbers with 64 bits, or timestamps without a time zone. If there is one, they are in UTC.
     ty: Type,
     /// What these become in the end.
     finish: Finish,
@@ -43,20 +42,18 @@ pub struct Series {
     has_stop: bool,
 }
 
-/// With a time zone, hours are counted in UTC, and days and months by the local time. If a day doesn't have that time, only this day has another one.
 #[derive(Clone, Copy)]
 enum Finish {
     Same,
     /// The numbers are moments already, which get this type.
     FromUtc(Type),
-    FromLocal(Type),
 }
 
 enum Step {
     /// In the units of the type.
     Fixed(Expr),
-    /// With months.
-    Calendar(dates::Interval),
+    /// With months, or with days in a time zone. Each value depends on the one before.
+    Calendar(MonthStep),
 }
 
 /// The name of the function, if it's one of these.
@@ -101,7 +98,7 @@ impl Series {
     pub fn finished_type(&self) -> Type {
         match self.finish {
             Finish::Same => self.ty,
-            Finish::FromUtc(ty) | Finish::FromLocal(ty) => ty,
+            Finish::FromUtc(ty) => ty,
         }
     }
 
@@ -110,7 +107,6 @@ impl Series {
         match self.finish {
             Finish::Same => value,
             Finish::FromUtc(ty) => types::converted(value, ty),
-            Finish::FromLocal(ty) => zones::cast(value, ty),
         }
     }
 
@@ -146,7 +142,7 @@ impl Series {
                 None => return Ok(None),
             },
             Step::Calendar(step) => {
-                let Some(values) = self.after_each_other(start, stop, *step)? else { return Ok(None) };
+                let Some(values) = self.after_each_other(start, stop, *step) else { return Ok(None) };
                 let bounds = values.iter().fold((i64::MAX, i64::MIN), |(min, max), value| (min.min(*value), max.max(*value)));
                 let places = has_place.then(|| (1..=values.len() as i64).collect::<Vec<i64>>());
                 let rows = values.len();
@@ -175,10 +171,10 @@ impl Series {
         Ok(match &self.step {
             Step::Fixed(step) => (Added::Series(self.ty), vec![start, step.clone(), self.count(false)?, stop]),
             Step::Calendar(step) => {
-                let goes_up = step.months > 0;
+                let goes_up = step.goes_up();
                 let is_any = self.has_any(&start, &stop, goes_up)?;
                 let last = if self.has_stop { stop } else { limited_sum(if goes_up { Arithmetic::Subtract } else { Arithmetic::Add }, stop, 1) };
-                (Added::Months(self.ty, self.month_step(*step)?), vec![start, last, Expr::case(is_any, long(1), long(0))])
+                (Added::Months(self.ty, *step), vec![start, last, Expr::case(is_any, long(1), long(0))])
             }
         })
     }
@@ -198,9 +194,9 @@ impl Series {
         }
         let Step::Fixed(step) = &self.step else {
             let (Some(start), Some(stop), Step::Calendar(step)) = (types::constant(&self.start), types::constant(&self.stop), &self.step) else {
-                return unsupported("a list of months that depends on the row. In `FROM` or `unnest`, that works");
+                return unsupported("a list of months, or of days with a time zone, that depends on the row. In `FROM` or `unnest`, that works");
             };
-            let Some(values) = self.after_each_other(start, stop, *step)? else { return unsupported(format!("a list of more than {MOST_MONTHS} months")) };
+            let Some(values) = self.after_each_other(start, stop, *step) else { return unsupported(format!("a list of more than {MOST_STEPS} months, or days with a time zone")) };
             return Ok(Expr::list(self.ty, &values.into_iter().map(|value| Some(Item::Number(value))).collect::<Vec<_>>()));
         };
         let numbers = vec![self.start.clone().cast(Type::Int64), step.clone(), self.count(true)?];
@@ -253,39 +249,32 @@ impl Series {
         types::compare(op, start.clone(), stop.clone())
     }
 
-    fn month_step(&self, step: dates::Interval) -> Result<MonthStep> {
-        let more = step.days.checked_mul(DAY).and_then(|days| days.checked_add(step.micros)?.checked_mul(per_micro(self.ty)));
-        let (Ok(months), Some(more)) = (i32::try_from(step.months), more) else { return Err(too_long()) };
-        Ok(MonthStep { months, more })
-    }
-
     /// As in PostgreSQL and DuckDB, each value is the one before plus the step. So once a day has been too late for a month, it stays earlier. `None` if there are
-    /// [too many](MOST_MONTHS).
-    fn after_each_other(&self, start: i64, stop: i64, step: dates::Interval) -> Result<Option<Vec<i64>>> {
-        let step = self.month_step(step)?;
+    /// [too many](MOST_STEPS).
+    fn after_each_other(&self, start: i64, stop: i64, step: MonthStep) -> Option<Vec<i64>> {
         let is_past = |value: i64| {
-            let (value, stop) = if step.months > 0 { (value, stop) } else { (stop, value) };
+            let (value, stop) = if step.goes_up() { (value, stop) } else { (stop, value) };
             value > stop || value == stop && !self.has_stop
         };
         let (mut values, mut next) = (vec![], Some(start));
         // What doesn't fit is past the end.
         while let Some(value) = next.filter(|value| !is_past(*value)) {
-            if values.len() == MOST_MONTHS {
-                return Ok(None);
+            if values.len() == MOST_STEPS {
+                return None;
             }
             values.push(value);
             next = step.after(value, self.ty);
         }
-        Ok(Some(values))
+        Some(values)
     }
 }
 
 /// The type of a series between two dates or timestamps with this type, and its step. As in the others, a date is midnight at its start.
 fn days_between(expr: &ast::Expr, ends: Type, step: &ast::Expr, scope: &mut dyn Scope) -> Result<(Type, Step, Finish)> {
     let ty = if ends == Type::Date { Type::Timestamp } else { ends.without_zone() };
-    let (by_time, by_day) = if ends.zone().is_some() { (Finish::FromUtc(ends), Finish::FromLocal(ends)) } else { (Finish::Same, Finish::Same) };
+    let finish = if ends.zone().is_some() { Finish::FromUtc(ends) } else { Finish::Same };
     if is_null(step) {
-        return Ok((ty, Step::Fixed(Expr::null(Type::Int64)), by_time));
+        return Ok((ty, Step::Fixed(Expr::null(Type::Int64)), finish));
     }
     let interval = match constant_text(step) {
         // As in PostgreSQL.
@@ -301,21 +290,24 @@ fn days_between(expr: &ast::Expr, ends: Type, step: &ast::Expr, scope: &mut dyn 
             return unsupported(format!("`{expr}`, because a number of months has to be a constant here, and also one of days with a time zone"));
         }
         let length = interval.length().cast(Type::Int64);
-        return Ok((ty, Step::Fixed(types::arithmetic(Arithmetic::Multiply, length, long(per_micro(ty)))?), by_time));
+        return Ok((ty, Step::Fixed(types::arithmetic(Arithmetic::Multiply, length, long(per_micro(ty)))?), finish));
     };
-    let has_days = known.months != 0 || known.days != 0;
-    if ends.zone().is_some() && has_days && known.micros != 0 {
-        return unsupported(format!("`{expr}`, because not every day has 24 hours in a time zone, so the step has to have either days or hours"));
+    // Days only have other lengths if the offset of the zone changes.
+    let zone = ends.zone().filter(|zone| known.months != 0 || known.days != 0 && zone.only_offset().is_none());
+    if known.months == 0 && zone.is_none() {
+        let length = known.length().and_then(|length| length.checked_mul(per_micro(ty))).ok_or_else(too_long)?;
+        return Ok((ty, Step::Fixed(long(length)), finish));
     }
-    if known.months != 0 {
-        let signs = [known.months, known.days, known.micros].map(i64::signum);
-        if signs.contains(&1) && signs.contains(&-1) {
-            return unsupported(format!("`{expr}`, because a part of the step goes in the other direction"));
-        }
-        return Ok((ty, Step::Calendar(known), by_day));
+    let signs = [known.months, known.days, known.micros].map(i64::signum);
+    if signs.contains(&1) && signs.contains(&-1) {
+        return unsupported(format!("`{expr}`, because a part of the step goes in the other direction"));
     }
-    let length = known.length().and_then(|length| length.checked_mul(per_micro(ty))).ok_or_else(too_long)?;
-    Ok((ty, Step::Fixed(long(length)), if has_days { by_day } else { by_time }))
+    let units = |micros: Option<i64>| micros.and_then(|micros| micros.checked_mul(per_micro(ty))).ok_or_else(too_long);
+    let (days, micros) = (units(known.days.checked_mul(DAY))?, units(Some(known.micros))?);
+    let months = i32::try_from(known.months).map_err(|_| too_long())?;
+    // Without a zone, all days have the same length.
+    let (more, hours) = if zone.is_some() { (days, micros) } else { (days.checked_add(micros).ok_or_else(too_long)?, 0) };
+    Ok((ty, Step::Calendar(MonthStep { months, more, zone, hours }), finish))
 }
 
 /// How many units of the type a microsecond has.

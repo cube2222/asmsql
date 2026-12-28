@@ -40,8 +40,8 @@ pub struct Changes {
     changes: Vec<(i64, i64)>,
     /// From here on, everything repeats after a [`CYCLE`], and that's how far the changes reach.
     repeats_from: Option<i64>,
-    /// See [`Zone::local_offsets`].
-    local_offsets: OnceLock<OffsetTable>,
+    /// See [`Zone::table`], for UTC and for local times.
+    tables: [OnceLock<OffsetTable>; 2],
 }
 
 impl PartialEq for Zone {
@@ -133,18 +133,18 @@ impl Zone {
         self.0.changes.is_empty().then_some(self.0.first)
     }
 
-    /// A table for kernels that read local times, which can be any. Only for zones whose offset changes.
-    pub fn local_offsets(self) -> &'static OffsetTable {
-        let Changes { first, changes, repeats_from, local_offsets, .. } = self.0;
-        local_offsets.get_or_init(|| {
-            let changes: Vec<(i64, i64)> = changes.iter().map(|change| (start(change, true), change.1)).collect();
+    /// A table for kernels with the offsets at any moment in UTC, or at any local time. Only for zones whose offset changes.
+    pub fn table(self, is_local: bool) -> &'static OffsetTable {
+        let Changes { first, changes, repeats_from, tables, .. } = self.0;
+        tables[is_local as usize].get_or_init(|| {
+            let changes: Vec<(i64, i64)> = changes.iter().map(|change| (start(change, is_local), change.1)).collect();
             OffsetTable::new(*first, &changes, repeats_from.map(|from| (from, CYCLE)))
         })
     }
 
     /// The memory that these kernels read.
     pub fn memory(self) -> Vec<Range<usize>> {
-        if self.only_offset().is_some() { vec![] } else { self.local_offsets().memory().into() }
+        if self.only_offset().is_some() { vec![] } else { [false, true].iter().flat_map(|is_local| self.table(*is_local).memory()).collect() }
     }
 
     /// All offsets that it ever has, each of them once.
@@ -414,7 +414,7 @@ impl Changes {
         let known: Vec<(Option<i64>, i64)> = known.collect::<Option<_>>()?;
         let started = known.iter().take_while(|(time, _)| time.is_none()).last().map(|(_, offset)| *offset);
         let changes = known.into_iter().filter_map(|(time, offset)| Some((time?, offset))).collect();
-        let mut zone = Changes { name, is_rule: false, first: started.or(offsets.first().copied())?, changes, repeats_from: None, local_offsets: OnceLock::new() };
+        let mut zone = Changes { name, is_rule: false, first: started.or(offsets.first().copied())?, changes, repeats_from: None, tables: Default::default() };
         if !rule.is_empty() {
             zone.go_on(&Rule::parse(rule)?);
         }
@@ -426,7 +426,7 @@ impl Changes {
     /// One that only has a rule.
     fn of_rule(rule: &str) -> Option<Changes> {
         let parsed = Rule::parse(rule)?;
-        let mut zone = Changes { name: rule.into(), is_rule: true, first: parsed.standard, changes: vec![], repeats_from: None, local_offsets: OnceLock::new() };
+        let mut zone = Changes { name: rule.into(), is_rule: true, first: parsed.standard, changes: vec![], repeats_from: None, tables: Default::default() };
         zone.go_on(&parsed);
         zone.remove_same();
         Some(zone)

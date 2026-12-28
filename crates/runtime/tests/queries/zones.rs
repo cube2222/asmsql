@@ -404,6 +404,31 @@ fn values(engine: &Engine, sql: &str) -> Result<String, Error> {
 }
 
 /// Values that DuckDB has in another way, or that are easier to check like this. PostgreSQL returns the same for those that it has.
+/// `generate_series` around the days on which clocks change. At midnight in Brazil, and at 2:00 or 3:00 in Poland. Each value comes from the one before.
+#[test]
+fn series() {
+    for (name, starts) in [
+        ("America/Sao_Paulo", ["2017-10-10 00:00", "2017-10-14 00:30", "2018-02-10 12:00", "2017-07-15 00:00", "2017-10-15 01:00"]),
+        ("Europe/Warsaw", ["2024-03-28 02:30", "2024-03-30 12:00", "2024-10-25 00:00", "2023-12-31 02:15", "2024-01-31 02:30"]),
+        ("Asia/Kathmandu", ["1985-12-31 00:00", "1985-12-31 00:10", "1985-11-30 00:05", "2024-01-31 00:00", "1985-12-30 23:59"]),
+    ] {
+        let mut queries = vec![];
+        for start in starts {
+            for step in ["1 day", "2 days", "1 week", "1 month", "1 month 1 day", "1 day 5 hours", "3 months", "36 hours", "-1 day", "-1 month"] {
+                for function in ["generate_series", "range"] {
+                    let (first, last) = (format!("TIMESTAMPTZ '{start}'"), format!("(TIMESTAMPTZ '{start}' + 9 * INTERVAL '{step}')"));
+                    queries.push(format!("SELECT x FROM {function}({first}, {last}, INTERVAL '{step}') AS t(x)"));
+                    queries.push(format!("SELECT unnest({function}(s, s + 9 * INTERVAL '{step}', INTERVAL '{step}')) AS x FROM (SELECT {first} + n * INTERVAL '1 day' AS s FROM (VALUES (0), (1)) AS t(n)) AS t"));
+                }
+            }
+        }
+        let engine = engine_in(zone(name));
+        for (query, expected) in queries.iter().zip(expected(&format!("SET TimeZone = '{name}';\n"), &queries)) {
+            check_any_order(&format!("{query} -- in {name}"), &engine.query(query).unwrap_or_else(|error| panic!("{query} in {name}: {error}")), &expected);
+        }
+    }
+}
+
 /// A session whose zone is an offset, which never changes.
 #[test]
 fn offsets() {

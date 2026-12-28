@@ -229,11 +229,16 @@ pub fn time(source: &mut impl Source, at: Val<P>) {
 
 /// The moment of a local time, in microseconds.
 pub(crate) fn utc(f: &mut Builder, local: Val<X>, zone: Zone) -> Val<X> {
-    let offset = match zone.only_offset() {
-        Some(offset) => f.constant::<X>(offset as u64),
-        None => zone.local_offsets().found(f, local),
-    };
+    let offset = offset(f, local, zone, true);
     f.sub_x(local, offset)
+}
+
+/// How far local time is ahead of UTC, at a moment in UTC or at a local time. All in microseconds.
+pub(crate) fn offset(f: &mut Builder, time: Val<X>, zone: Zone, is_local: bool) -> Val<X> {
+    match zone.only_offset() {
+        Some(offset) => f.constant::<X>(offset as u64),
+        None => zone.table(is_local).found(f, time),
+    }
 }
 
 /// Subtracts what a character has to be at least, and says whether all of them are right. In the form, `0` stands for any digit, and

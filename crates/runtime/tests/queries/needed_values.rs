@@ -738,7 +738,15 @@ enum Form {
     Sorted,
     /// How many rows have the same one.
     Groups,
+    /// Only some of the last rows, from the last one on.
+    Limit,
+    /// The same, but they are found with a window function.
+    Qualify,
 }
+
+/// How many rows these skip, and how many they return.
+const SKIPPED: usize = 2;
+const RETURNED: usize = 5;
 
 /// `NEEDED_SEED` and `NEEDED_QUERIES` are for longer hunts. If it's less than 10 queries, they are printed.
 #[test]
@@ -805,7 +813,7 @@ fn random_values() {
         let second = if generator.random.below(3) == 0 { Text::Concat(vec![Part::Number(generator.any_number(1))]) } else { generator.text(2) };
         let filters: Vec<Condition> = (0..generator.random.below(3)).map(|_| generator.condition(2)).collect();
         let filter = if filters.is_empty() { String::new() } else { format!(" WHERE {}", filters.iter().map(Condition::to_string).collect::<Vec<_>>().join(" AND ")) };
-        let form = *generator.random.pick(&[Form::Rows, Form::Rows, Form::Rows, Form::Subquery, Form::Subquery, Form::Next, Form::Sorted, Form::Groups]);
+        let form = *generator.random.pick(&[Form::Rows, Form::Rows, Form::Rows, Form::Subquery, Form::Subquery, Form::Next, Form::Sorted, Form::Groups, Form::Limit, Form::Limit, Form::Qualify]);
         let guard = generator.condition(1);
         let sql = match form {
             Form::Rows => format!("SELECT row, {value}, {second} FROM t{filter}"),
@@ -813,6 +821,8 @@ fn random_values() {
             Form::Next => format!("SELECT row, lead({value}) OVER (ORDER BY row), {second} FROM t{filter}"),
             Form::Sorted => format!("SELECT row, {value}, {second} FROM t{filter} ORDER BY 2, row"),
             Form::Groups => format!("SELECT count(*), {value} FROM t{filter} GROUP BY 2"),
+            Form::Limit => format!("SELECT row, {value}, {second} FROM t{filter} ORDER BY row DESC LIMIT {RETURNED} OFFSET {SKIPPED}"),
+            Form::Qualify => format!("SELECT row, {value}, {second} FROM t{filter} QUALIFY row_number() OVER (ORDER BY row DESC) BETWEEN {} AND {}", SKIPPED + 1, SKIPPED + RETURNED),
         };
         if count < 10 {
             println!("seed {seed}, {rows} rows: {sql}");
@@ -821,24 +831,32 @@ fn random_values() {
         let _running = Running(format!("seed {seed}: {sql}"));
         let value = if form == Form::Subquery { Text::Case(Box::new(guard), Box::new(value), Box::new(Text::Column("t"))) } else { value };
 
-        let (mut expected, mut fails, mut may_fail): (Vec<(i64, [Option<String>; 2])>, bool, bool) = (vec![], false, false);
+        let has_limit = matches!(form, Form::Limit | Form::Qualify);
+        let (mut passing, mut fails, mut may_fail) = (vec![], false, false);
         for row in 0..rows {
             let mut of = Row { numbers: numbers.each_ref().map(|values| values[row]), texts: texts.each_ref().map(|values| values[row].as_deref()), may_fail: false };
             let passes: Vec<Result<bool, Failed>> = filters.iter().flat_map(Condition::parts).map(|filter| of.is_true(filter)).collect();
             // It's up to us which condition comes first.
-            may_fail |= passes.iter().any(Result::is_err);
+            may_fail |= passes.iter().any(Result::is_err) || std::mem::take(&mut of.may_fail);
             if passes.iter().any(|passes| matches!(passes, Ok(false))) {
-                may_fail |= of.may_fail;
                 continue;
             }
-            fails |= passes.iter().any(Result::is_err);
+            fails |= passes.iter().any(Result::is_err) && !has_limit;
             let values = if form == Form::Groups { (of.of_text(&value), Ok(None)) } else { (of.of_text(&value), of.of_text(&second)) };
-            match Row::both(values.0, values.1) {
-                Ok((value, second)) => expected.push((row as i64, [value, second])),
+            passing.push((row as i64, Row::both(values.0, values.1), of.may_fail));
+        }
+        if has_limit {
+            // What happens in all other rows doesn't matter.
+            passing = passing.into_iter().rev().skip(SKIPPED).take(RETURNED).collect();
+        }
+        let mut expected: Vec<(i64, [Option<String>; 2])> = vec![];
+        for (row, values, row_may_fail) in passing {
+            match values {
+                Ok((value, second)) => expected.push((row, [value, second])),
                 // Nobody needs the one of the first row.
                 Err(Failed) => fails = true,
             }
-            may_fail |= of.may_fail;
+            may_fail |= row_may_fail;
         }
         match form {
             Form::Next => {
@@ -885,6 +903,56 @@ fn random_values() {
     println!("{returned} queries returned something, {failed} failed, and {too_large} were too large");
     assert!(too_large < 5 + count / 50, "{too_large} were too large");
     assert!(first != 1 || count < 1000 || returned > failed / 3 && failed > returned / 10, "{returned} returned something, and {failed} failed");
+}
+
+/// An error only counts in rows of the result, and text is no exception.
+#[test]
+fn rows_that_a_limit_leaves_out() {
+    const LARGEST: i64 = i64::MAX;
+    let mut engine = engine();
+    let columns = [("k", vec![1, 1, 2, 2, 3, 3]), ("x", vec![LARGEST, 5, 6, LARGEST, LARGEST, 7]), ("y", vec![9, 1, 2, 8, 7, 3])];
+    let columns = columns.map(|(name, values)| (name.to_string(), MemoryColumn::int64(&values)));
+    let words = ["a", "1", "2", "b", "c", "3"].map(|word| Some(word.to_string()));
+    engine.add("t", MemoryTable::new(columns.into_iter().chain([("s".to_string(), MemoryColumn::text(&words))]).collect()));
+    let rows = |sql: &str| -> Result<Vec<String>, Error> {
+        let text = |value: Option<runtime::Value>| value.map_or("NULL".to_string(), |value| value.to_string());
+        Ok(engine.query(sql)?.rows.iter().map(|row| row.map(text).collect::<Vec<_>>().join(" ")).collect())
+    };
+    for (sql, expected) in [
+        ("SELECT 'n' || (x + 1), y FROM t ORDER BY y LIMIT 2", &["n6 1", "n7 2"][..]),
+        ("SELECT y, 'n' || (x + 1), upper('n' || (x + 1)), s || '!', 5 FROM t ORDER BY y DESC LIMIT 1 OFFSET 3", &["3 n8 N8 3! 5"]),
+        ("SELECT CAST(s AS INTEGER) || 'x' FROM t WHERE y < 9 ORDER BY y LIMIT 3", &["1x", "2x", "3x"]),
+        // The text of a key is there already.
+        ("SELECT s || k AS a, s || k || (x + 1) FROM t ORDER BY a LIMIT 1", &["11 116"]),
+        // Groups.
+        ("SELECT k, 'n' || (max(x) + 1) FROM t WHERE y < 8 GROUP BY k ORDER BY min(y) LIMIT 2", &["1 n6", "2 n7"]),
+        ("SELECT k, string_agg(s, '') || (sum(x) + 1) FROM t WHERE y < 7 GROUP BY k ORDER BY k LIMIT 2", &["1 16", "2 27"]),
+        // Window functions, which may need the same text.
+        ("SELECT 'n' || (x + 1), y FROM t QUALIFY row_number() OVER (PARTITION BY k ORDER BY y) = 1 ORDER BY y", &["n6 1", "n7 2", "n8 3"]),
+        ("SELECT 'n' || (x + 1), rank() OVER (ORDER BY y) FROM t LIMIT 3", &["n6 1", "n7 2", "n8 3"]),
+        ("SELECT s || k || (x + 1), max(s || k) OVER (), k + rank() OVER (ORDER BY y) AS r FROM t QUALIFY rank() OVER (ORDER BY y) = 2", &["227 c3 4"]),
+        // Subqueries, also those with a limit for each row of the outer query.
+        ("SELECT (SELECT 'n' || (x + 1) FROM t ORDER BY y LIMIT 1)", &["n6"]),
+        ("SELECT count(*), max(a) FROM (SELECT 'n' || (x + 1) AS a FROM t ORDER BY y LIMIT 3) WHERE a <> 'n8'", &["2 n7"]),
+        ("SELECT DISTINCT k, u.a FROM t, LATERAL (SELECT 'n' || (v.x + t.k) AS a FROM t AS v WHERE v.k = t.k ORDER BY v.y LIMIT 1) AS u ORDER BY k", &["1 n6", "2 n8", "3 n10"]),
+        ("SELECT a.k, b.k, a.s || (b.x + 1) FROM t AS a JOIN t AS b ON a.y = b.y + 1 ORDER BY a.y LIMIT 2", &["2 1 26", "3 2 37"]),
+    ] {
+        match rows(sql) {
+            Ok(rows) => assert_eq!(rows, expected, "{sql}"),
+            Err(error) => panic!("{sql}: {error}"),
+        }
+    }
+    // Here, all rows need it.
+    for sql in [
+        "SELECT 'n' || (x + 1) AS a FROM t ORDER BY a LIMIT 1",
+        "SELECT DISTINCT 'n' || (x + 1), k FROM t ORDER BY k LIMIT 1",
+        "SELECT k FROM t WHERE length('n' || (x + 1)) > 0 ORDER BY y LIMIT 1",
+        "SELECT max('n' || (x + 1)) OVER () FROM t LIMIT 1",
+        "SELECT 'n' || (x + 1) FROM t ORDER BY y LIMIT 4",
+    ] {
+        assert!(matches!(rows(sql), Err(Error::Compiler(_))), "{sql} should fail");
+    }
+    assert!(matches!(rows("SELECT 'a' || ((SELECT max(x) FROM t) + 1) ORDER BY 1 LIMIT 1"), Err(Error::Compiler(_))));
 }
 
 /// A cast of a list fails if one of its values can't be converted, but only in rows that need the list.

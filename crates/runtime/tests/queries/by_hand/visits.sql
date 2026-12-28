@@ -40,3 +40,7 @@ SELECT n, count(*), max(words) FROM (SELECT array_length(string_to_array(SearchP
 SELECT UserID, array_length(a), a[1:5], a[-1] FROM (SELECT UserID, array_agg(URL ORDER BY EventTime, WatchID) AS a FROM hits GROUP BY UserID) AS t WHERE array_length(a) > 200
 ;
 SELECT v, count(*), count(DISTINCT UserID) FROM (SELECT UserID, array_agg(DISTINCT CounterID) AS a FROM hits GROUP BY UserID) AS t, unnest(a) AS u(v) GROUP BY v HAVING count(*) > 100
+;
+SELECT 'visit ' || (CAST(substring(EventTime::VARCHAR, 1, 4) AS INTEGER) + 1) || ': ' || URL FROM hits WHERE URL <> '' ORDER BY EventTime, WatchID LIMIT 20
+;
+SELECT UserID, 'at ' || (CAST(substring(EventTime::VARCHAR, 9, 2) AS INTEGER) * 2) || ' ' || Title FROM hits WHERE RegionID = 229 QUALIFY row_number() OVER (PARTITION BY UserID ORDER BY EventTime DESC, WatchID) = 1

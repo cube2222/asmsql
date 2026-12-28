@@ -7,7 +7,7 @@ impl Planner<'_> {
     pub(super) fn merge(&mut self, number: usize) -> bool {
         let Plan::Scan { origin: Origin::Query(inner), .. } = *self.program.queries[number].plan.source() else { return false };
         // What several ones read is only calculated once.
-        if self.uses(inner) > 1 || self.is_fixed(inner) {
+        if self.uses(inner) > 1 || self.is_fixed(inner) || self.states[inner].is_separate {
             return false;
         }
         let other = &self.program.queries[inner];

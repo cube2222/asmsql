@@ -26,6 +26,7 @@ mod endless;
 pub mod extremes;
 pub mod joins;
 mod inline;
+mod late;
 mod merge;
 mod narrow;
 mod needs;
@@ -307,6 +308,9 @@ impl<'a> Planner<'a> {
                 }
                 return Ok(None);
             };
+            if let For::Result | For::Query(_) | For::Constant(_) = running.of && self.query_of(&running.of).is_some_and(|query| self.calculate_late(query)) {
+                continue;
+            }
             #[cfg(debug_assertions)]
             part.plan.check().unwrap_or_else(|reason| panic!("part {} has a plan that nothing expects: {reason:.300}, in {}", part.number, self.describe(&part.plan)));
             self.note(|planner| planner.describe_part(part.number, &part.plan, &running.of, &part.then));

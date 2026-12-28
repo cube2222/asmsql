@@ -1,34 +1,73 @@
 # Loose ideas
 
-Things that we might try, without any commitment. One line each. Some more are still in the [old notes](old).
+Things that we might try, without any commitment. One line each.
 
-**Ideas that Kuba had, or likes:**
+## Ideas that Kuba had, or likes
 
-- Use what worked in the [FNV project](old/20261223-fast-fnv-lessons.md) for more kernels than Snappy: breaking dependency chains, interleaving stages, automatic tuning.
+- Use what worked in the [FNV project](research/20261228-generating-code.md#lessons-from-the-fnv-project) for more kernels than Snappy: breaking dependency chains, interleaving stages, automatic tuning.
 - Race compiled variants on real morsels.
 - Let agents search for the best kernels offline.
+- A pass that improves the finished instructions.
 - Specialize code for a file's statistics, beyond what `GROUP BY` does with them.
-- One table for `GROUP BY` that all threads share, with "tickets".
+- One table for `GROUP BY` that all threads share, with ["tickets"](research/20261228-planning.md#operators-in-general).
 - Print a line whenever a query adapts while it runs, and a summary at the end. `sqlasm --record` does most of it.
-- [Merge all filters into a single kernel](old/20261223-operators-architecture.md#strings), and compile it again for a new order.
-- [Build all tables of a join at the same time](old/20261224-joins-plan.md#loose-ideas), and read the one last that's still running then.
+- Build all tables of a join at the same time, and read the one last that's still running then.
 - Take a sample to decide which of several subqueries runs first.
-- Plan a query over many remote files with only a few of them.
-- [Long columns as a second format for lists](old/20261225-lists-plan.md#how-a-list-is-stored).
-- An option that turns off the [checks for broken lines in JSON](old/20261224-json-and-csv-plan.md#broken-lines).
-- An automaton for [regular expressions](old/20261224-functions-plan.md#loose-idea) without groups.
-- Find every `NaN` in Parquet files, [and still skip row groups](sql-semantics.md#floats).
+- [Long columns as a second format for lists](research/20261228-grouping-and-sorting.md#long-columns-as-a-second-format).
+- An option that turns off the [checks for broken lines in JSON](research/20261228-reading-files.md#broken-lines-in-json).
+- An automaton for [regular expressions](research/20261228-generating-code.md#regular-expressions) without groups.
+- Find every `NaN` in Parquet files, and still skip row groups.
 - If a value in JSON or CSV doesn't fit, make the column wider and start the query over.
-- jemalloc with large pages on Linux, [if we ever need to give memory back](old/20261223-graviton-results.md#what-each-setting-does).
+- jemalloc with large pages on Linux, [if we ever need to give memory back](research/20261228-graviton.md#what-each-setting-does).
 
-**Ideas from Claude, which Kuba hasn't decided on:**
+## Ideas from Claude
 
-- An as-of join, for "the latest one before".
-- With `LIMIT`, calculate text that can fail only for the rows that are returned. That was 39% faster in a test. It would also remove an exception: `SELECT 'a' || (x + 1) ... ORDER BY y LIMIT 10` fails today if `x + 1` overflows in any row.
+Kuba hasn't decided on any of these.
+
+**Joins and subqueries:**
+
+- Filter in the other direction: if the last table needs only a few rows of a large one, collect its keys first.
+- Turn around: if a table gets much larger than expected while it's stored, make it the last one.
+- If the group is the key of the join, keep the sums right in its table.
+- Keep small values inside the hash table, which took 6.9 instead of 8.1 ns per lookup.
+- Read a table once for several subqueries, and use the outer rows for the subquery as well.
+- A join for two inequalities, like DuckDB's IEJoin.
+- `EXISTS` with a single `<` or `<>` only needs the smallest and largest value for each key.
+- Filters that go on through several tables, as in TPC-DS's Q72.
+
+**Planning:**
+
 - Start with groups before a join if statistics already show that it's worth it.
-- Compare the sides of `INTERSECT` and `EXCEPT` without storing them.
-- Skip row groups for `5 = ANY(a)` with the statistics of the values.
-- For `array_agg(x ORDER BY y)`, sort numbers right next to their keys.
+- Compare the sides of `INTERSECT` and `EXCEPT` without storing them, and don't store sides of a `UNION ALL` that are joins.
+- One budget for all decisions of a query, and choosing the next part for what we'd learn from it.
+- `HAVING max(x) > 50` without another aggregate: leave out rows with a smaller `x` before grouping.
+- Several join orders for parts of a table, for values that come very often.
+- Split the `compiler` crate for [faster builds](research/20261228-generating-code.md#faster-builds).
+
+**Grouping, sorting and windows:**
+
+- Group by dictionary codes, or by numbers in a small range without hashing.
+- Larger tables only for groups with several values, which gained the most in [the experiment](research/20261228-grouping-and-sorting.md#larger-tables-if-all-groups-fit).
+- `GROUP BY k LIMIT n`: once all threads agree on n groups, drop the rows of all others.
+- `row_number() = 1` as a grouping that keeps the best row of each group.
+- Several windows: share one sort, choose the order of the sorts, or only sort the key and the place of each row.
+- `median` by grouping first, if there are few different pairs of key and value.
 - `string_agg(DISTINCT x, ', ')` in any order, which is probably faster.
-- Faster recursions: trees with large rounds, `UNION` and series on several threads, and keeping tables between rounds.
-- Split the `compiler` crate for [faster builds](old/20261225-codebase-review.md#splitting-the-compiler-crate).
+- For `array_agg(x ORDER BY y)`, sort numbers right next to their keys.
+- With `LIMIT`, calculate text that can fail only for the rows that are returned. That was 39% faster in a test. It would also remove an exception: `SELECT 'a' || (x + 1) ... ORDER BY y LIMIT 10` fails today if `x + 1` overflows in any row.
+
+**Reading files:**
+
+- Skip row groups for `5 = ANY(a)` with the statistics of the values, and sorted delta-packed blocks by their smallest difference.
+- A long run of the same dictionary code passes or fails a filter as a whole.
+- Without statistics, as in JSON and CSV, calculate with 32 bits first, and fall back if that fails.
+- Decompress pages in pieces, to save memory.
+- Snappy for columns with many long copies from close by, and faster tables for zstd.
+
+**SQL:**
+
+- `unnest` for JSON arrays, paths with wildcards, and distances between vectors.
+
+**Recursion:**
+
+- Trees with large rounds, `UNION` and series on several threads, and keeping tables between rounds.

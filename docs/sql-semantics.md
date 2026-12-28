@@ -43,6 +43,9 @@ What PostgreSQL, DuckDB, DataFusion and we do where SQL leaves room, or where en
 | `2 ^ 3` | 8 | 8 | 1, as it's `XOR` | 8 |
 | `log(2, 8)` | 3 | 3 | 3 | Not supported |
 | The root or logarithm of -1 | Error | `NaN` | Error, `NaN` | Error |
+| `ln(0)`, `power(0, -1)` | Error | -Infinity, infinity | -Infinity, error | -Infinity, infinity |
+| `floor(9007199254740993)` | Float, ends in 2 | The same | The same | Whole number, exact |
+| `median` of the decimals 1.5, 2.5, 4.0 and 9.0 | 3.25, with `percentile_cont` | 3.2, a decimal | 3.25 | 3.25, a float |
 | `true = 1` | Error | Works | Error | Error |
 | `sum` of true and false | Error | Counts what's true | Error | Counts what's true |
 
@@ -82,11 +85,15 @@ What PostgreSQL, DuckDB, DataFusion and we do where SQL leaves room, or where en
 | Comparing text with a number | Error | Works | Works | Error |
 | Text next to a number in `UNION` | Error | Both are text | Both are text | Both are text |
 | Text next to a number in `CASE` | Error | Error | Both are text | Error |
+| `.5` as text | `0.5` | `.5` | `0.5` | `0.5` |
+| `'1_000'::INTEGER` | 1000 | 1000 | Error | Error |
+| `' true '::BOOLEAN` | Works | Error | Works | Works |
 | `split_part('a,,b', '', 1)` | `a,,b` | `a` | `a,,b` | `a,,b` |
 | `string_agg(DISTINCT x, ',')` | **Sorted** | Any order | Any order | In the order they first come |
 | `string_agg` of numbers | Error | Works | Works | Works |
 | `string_agg` without a separator | Error | A comma | Error | Error |
 | `string_agg` with a null as the separator | None | Returns null | None | None |
+| `string_agg` with a column as the separator | Works | Error | Error | Error |
 
 - **`ILIKE`:** two characters match if they have the same lowercase.
 - **Text that isn't valid UTF-8** can give any result, as long as it's safe.
@@ -127,6 +134,8 @@ We follow RE2, as DuckDB does, with two exceptions: letters are about Unicode, a
 |---|---|---|---|---|
 | A calculation fails in a row that another condition rules out | Sometimes an error | Sometimes an error | Sometimes an error | Never an error |
 | A cast in `WHERE` fails for a row without a match in a join | Error | Error for some data | Error | Never an error |
+| A calculation in `SELECT` fails in a row that `ORDER BY` with `LIMIT` removes | Not tried | Error | Works | Works, apart from [text that's put together](ideas.md#ideas-from-claude) |
+| A value from a subquery with several rows, which no row needs | Not tried | Error | Error | Error |
 
 ## Joins and subqueries
 
@@ -137,6 +146,18 @@ We follow RE2, as DuckDB does, with two exceptions: letters are about Unicode, a
 | The same table twice without other names | Error | Error once its name is used | Error | Error once its name is used |
 | Name of the table `'dir/a.parquet'` | - | `a` | `"dir/a.parquet"` | Both |
 | `FROM t AS s (a, b)` with more columns in `t` | The others keep their names | The same | Error | The same |
+| `ORDER BY` after `UNION` with a name of the second side | Error | Works | Error | Error |
+| `UNION ALL BY NAME` | Error | Works | Works | Works |
+| A date, a boolean or JSON next to a number in `UNION` | Error | Error for dates | Works for dates | Error |
+
+**In the second part of `WITH RECURSIVE`:**
+
+| | PostgreSQL | DuckDB | DataFusion | Ours |
+|---|---|---|---|---|
+| `max(n)` over the recursion | Error | Works, but goes on with null forever | The same | Error |
+| Its name twice | Error | Works | Error | Works |
+| On the inner side of an outer join | Error | Works | Works | Error |
+| `n + 0.5` for a whole number | Error | Rounds | Error | Error |
 
 ## JSON
 
@@ -148,6 +169,8 @@ DataFusion has no JSON type.
 | `n->>'x' = 5` | Error | Works | Error, which suggests `->` |
 | `n->>'x'::INTEGER` | Error, because `::` comes first | The same | Casts the field |
 | `n->'x' = 'abc'` | Error, it isn't JSON | The same | The same |
+| `n->'x' IN (7, 8)` for 7.5 | Not tried | True, because it's rounded | False |
+| `n->'x'` if the key is there twice | The last one | The first one | The first one |
 | 10 < 9, 1 = 1.0 | **False, true** | True, false | True, false, as they're written |
 | `2.5::INTEGER` | **3** | 2 | 2 |
 | `"7"` and `true` as numbers | Error | 7, 1 | 7, 1 |
@@ -159,6 +182,9 @@ DataFusion has no JSON type.
 |---|---|---|---|
 | `a[-1]` | **Null** | The last value | The last value |
 | `array_length(a, 1)` of an empty list | **Null** | 0 | 0 |
+| `5 = ANY(a)` if `a` is null | Null | False | Null |
+| `NULL::INTEGER[] \|\| ARRAY[1]` | `[1]` | Null | `[1]` |
+| Length of `string_to_array('', ',')` | 0 | 1 | 0 |
 | `cardinality` of lists in lists | **Counts all inner values** | Counts the outer ones | Counts the outer ones |
 | `array_agg(DISTINCT x)` | **Sorted** | Any order | Any order |
 
@@ -169,9 +195,41 @@ DataFusion has no JSON type.
 | `IGNORE NULLS` | Error | In the brackets | Both | Both |
 | `count(DISTINCT x) OVER` a partition | Error | Works | Works | Works |
 | The same with an order | Error | Works | Works | Not supported |
+| An alias from `SELECT` in `PARTITION BY` | Error | Works | Error | Error |
+| Frames whose size depends on the row | Error | Works | Error | Not supported |
+| `median` in a sliding frame | Error | Works | Works | Not supported |
 | A running sum that's too large in between | Works | Works | Wraps around | Error |
 | `lag(x, 1, 1.5)` for whole numbers | Decimal | 2 | 1 | Decimal |
 | `nth_value(x, 0)` | Error | Null | Null | Error |
+
+## JSON and CSV files
+
+"Later" means after the sample. Tried on 2026-12-28.
+
+| | DuckDB | DataFusion | Ours |
+|---|---|---|---|
+| JSON, the same key twice in a line | Error | The last one | The first one |
+| JSON, broken after the last field that's needed, later | Error | Error | Not noticed |
+| JSON, a missing or a double comma, later | Error | Reads it | Error |
+| JSON, numbers and text in the same field | `JSON` | Error | `JSON` |
+| JSON, whole numbers between 2^63 and 2^64 | Exact | Float | Float |
+| JSON, 1.7 and 2.5 in whole numbers, later | 2, 2 | 1, 2 | 2, 2 |
+| CSV, 2.5 in whole numbers, later | 3 | Error | 2 |
+| Text in whole numbers, later | Error | Error | Error |
+| CSV, `007` | Text | 7 | Text |
+| CSV, only `t` and `f` | True and false | Text | Text |
+| CSV, an empty line in a file with one column | Null | Left out | Null |
+| CSV, a line with fewer or more values, later | Error | Error | Null, or the others are ignored |
+| CSV, delimiters that are found out | Several | Only `,` | `,` `\|` `;` and tab |
+| CSV, first line `1.5,a`, then `2,b` | Names | Names | A row |
+| CSV, timestamps with `Z` or `+02:00` | Keep a time zone | In UTC | In UTC |
+| CSV, nanoseconds | Cut to microseconds | Kept | Kept |
+| CSV files with their columns in another order | By name | By position | By name |
+| CSV files with names in upper and lower case | Error | Error | They match |
+| A CSV file without one of the columns | Error | Error | Only an error if it's needed |
+| Text that isn't valid UTF-8 | Error | Error | Reads it |
+
+Everybody reads an empty field in CSV as null, and also `""`.
 
 ## They all agree
 
@@ -184,3 +242,8 @@ DataFusion has no JSON type.
 - In a join, null never matches, `NaN` matches `NaN`, and 0 matches -0. For `DISTINCT` and groups, nulls are the same.
 - `GROUP BY` and `ORDER BY` can use an alias, or the position of a column.
 - `NOT IN` with a null in the list is never true.
+- `string_agg` leaves out nulls, and is null if nothing is left. `array_agg` keeps them, and is null without any row.
+- With an `ORDER BY`, a window's frame ends at the last row with the same key by default. So `last_value` isn't the last one of the partition.
+- Lists start at 1, a place outside is null, and `a[2:3]` includes both ends. `[1, NULL] = [1, NULL]` is true. Several `unnest` in `SELECT` go side by side.
+- `INTERSECT` comes before `UNION` and `EXCEPT`.
+- A recursion without an end stops if a `LIMIT` around it has enough.

@@ -4,24 +4,16 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 ## Action plan
 
-**The machine has 8 cores and 32 GB since 2026-12-28.** Everything after step 1 waits until Kuba says so.
-
-**Running now:** step 1, the whole suite. And five subagents empty `docs/old`, by the rules in the [workdoc](workdocs/docs-cleanup.md#how-to-empty-docsold), in the workspaces `json`, `json-type`, `distinct`, `joins` and `order`.
-
-**The state of `main`:** it has everything that's finished. But the whole test suite last passed at `0bed351b`. Since then, only the affected tests ran on each merge, and nothing ran on the last four pieces together: the memory of the Parquet reader, fewer threads if memory is scarce, `array_agg(DISTINCT x)` in any order, and the stored results of DuckDB.
+**Nothing is running, and the next step waits until Kuba says so.** The machine has 8 cores and 32 GB since 2026-12-28.
 
 **Next, in this order:**
 
-1. **Run the whole suite:** `scripts/heavy.sh scripts/test.sh`. If something fails, fix it on top.
+1. **The whole suite** is done: all 650 tests passed at `20a70d99`, on 2026-12-28. Since then, only documents and comments have changed.
 2. **Finish three pieces,** each with its workdoc:
    - [Subqueries over long lists](workdocs/subqueries-over-long-lists.md) take far too much memory. Not started.
    - [`LEFT JOIN`s with a condition about one side](workdocs/left-join-about-one-side.md) are slow. The code is written.
    - [`CASE` with many `WHEN`s](workdocs/case-with-many-whens.md) takes long to plan. Nearly finished.
-3. **Small fixes,** found while the architecture pages were written. The first three are confirmed:
-   - A broken Parquet file whose footer says that a column has 0 bytes ends the whole process with a panic, instead of an error (`is_resident` in `runtime/src/storage.rs`).
-   - A `WHERE` with about 4,000 `OR`s or more ends the process with a stack overflow. DuckDB can run it. `stacker` is only used for nested queries and `UNION` so far.
-   - Filtering a subquery by a single table can read a slow file in vain (`small_table` in `optimizer/narrow.rs`, which doesn't look at `is_slow`). A query over a CSV file takes 140 instead of 122 ms because of that.
-   - Only seen in the code so far: `shared` in `runtime/src/kernels.rs` holds a lock while it generates a kernel, so threads that need another one wait. And the buffers for JSON and CSV don't count towards the memory limit.
+3. **[Small fixes](workdocs/small-fixes.md):** seven that are confirmed, such as a panic with a broken Parquet file, and endless recursions that aren't noticed. And some that somebody has to check first.
 4. **A long run of all random tests** with new seeds, about 45 minutes. First find out why `random_different_values` needs up to 3 GB for a table with 1,000 rows.
 5. **Rename `Text` to `Bytes`,** the 16 bytes for a string, a list or JSON. And add tests for three older fixes that have none: `498fd9c4` (constants in registers), `426fc2cc` (casting text to decimals) and `903423c6` (conditions with text functions over several tables).
 6. **A full benchmark.** On the new machine, DuckDB and DataFusion have to be measured again first, which takes over an hour. Three questions are left for it:
@@ -29,7 +21,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
    - Does counting the reader's memory cost speed? Compare with `45a22871`, mainly for texts, many columns, very short queries, zstd and lists.
    - Did joins or `CASE` get slower because of step 2?
 7. **SQLStorm** with 1,000 random queries, 30 to 40 minutes. In the last run, only we had a result for 37 of them, and we don't know why for 35. The script prints DuckDB's reasons as totals now.
-8. **[Two experiments with stored results](old/20261226-stored-results.md#plan-two-experiments):** passing them on without storing them, and possibly kernels that work directly on rows.
+8. **[Two experiments with stored results](workdocs/stored-results.md):** passing them on without storing them, and possibly kernels that work directly on rows.
 9. **[Calculated patterns for `LIKE`, and `~` and `!~`](workdocs/calculated-patterns.md).**
 
 **After that, breadth comes first.** (Kuba, 2026-12-28) Of 33 common features that Claude tried, 32 don't work yet. Each step gets a design first.
@@ -50,14 +42,12 @@ Only the action plan, and where things are in the code. The main agent keeps bot
     - Try to merge all filters into one kernel.
     - Spill to disk behind a flag, and benchmark on data that's larger than memory, such as the New York taxi dataset.
 
-**Next to that: the [rest of the cleanup](workdocs/docs-cleanup.md) of the documents.** The architecture pages are done, so `docs/old` can be emptied now.
-
 **Later, without an order:**
 
-- On the M4: run `scripts/duckdb.sh` once, then the full benchmark, and measure the [limits for joins and groups](old/20261224-joins-plan.md#whats-left) that come from Graviton5 or are guesses.
+- On the M4: run `scripts/duckdb.sh` once, then the full benchmark, and measure the [limits for joins and groups](research/20261228-joins-and-subqueries.md#limits-to-measure-on-the-m4) that come from Graviton5 or are guesses. Also the best size of the parts when sorting.
 - PostgreSQL as a source, and possibly an architecture for plugins. Whether we want one is open, and depends on how large the binary gets. (Kuba)
 
-**Parked commits,** which nobody may abandon: `open-left-join` and `open-case` (bookmarks, for step 2), `6e4ed402` (reading stored results in batches, for step 8), `54e91c44` (moving conditions into queries that are used several times), and `58fa53db` ([larger tables for groups](old/20261223-grouping-results.md#tried-larger-tables-if-all-groups-fit), which made our benchmark slower).
+**Parked commits,** which nobody may abandon: `open-left-join` and `open-case` (bookmarks, for step 2), `6e4ed402` (reading stored results in batches, for step 8), `54e91c44` (moving conditions into queries that are used several times), and `58fa53db` ([larger tables for groups](research/20261228-grouping-and-sorting.md#larger-tables-if-all-groups-fit), which made our benchmark slower).
 
 ## Layout
 

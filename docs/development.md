@@ -5,7 +5,7 @@ How to test, measure and set up a machine. The rules are in [AGENTS.md](../AGENT
 ## Commands
 
 ```sh
-scripts/heavy.sh scripts/test.sh                                   # the whole suite. With ALONE=1, it's faster
+ALONE=1 scripts/heavy.sh scripts/test.sh                           # the whole suite, about 12 minutes
 scripts/heavy.sh cargo test --workspace --test queries -- joins::  # some tests
 BY_HAND=lists cargo test --workspace --test queries -- by_hand     # one file of the end-to-end suite. All of them take 30 s
 scripts/compare/compare.py main                                    # our speed against an earlier version, in turns
@@ -26,7 +26,7 @@ scripts/add_workspace.sh <name>                                    # a copy of t
 
 - Only compare versions in turns, never with numbers from another time. Below about 3%, `compare.py` can't show a difference.
 - Short queries need a warm-up of about 0.1 s, and the first run of a query can take several times as long.
-- On Linux, how a file got into the page cache [matters a lot](old/20261223-execution-and-io.md#how-a-file-got-into-the-page-cache). `cargo bench` takes care of that, other scripts don't.
+- On Linux, how a file got into the page cache [matters a lot](research/20261228-reading-files.md#how-a-file-got-into-the-page-cache). `cargo bench` takes care of that, other scripts don't.
 - The MacBook Air gets up to 40% slower under sustained load.
 - Evenly spaced numbers, such as `i * 7919 % 1000`, compress to almost nothing. DuckDB's `hash(i)` doesn't.
 - `perf` isn't allowed on the remote machine. `local/experiments/optimizer/profile.rs` samples itself instead.

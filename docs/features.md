@@ -97,4 +97,4 @@ Times are in ms. "Best other" is the faster one of DuckDB and DataFusion.
 | ClickBench, all queries that run | – | – | – | – | – | – |
 | 10,000 small files on S3 | | | | – | – | – |
 
-Older measurements are in the [old notes](old).
+Newer ones are in the [benchmarks](benchmarks.md).

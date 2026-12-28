@@ -70,6 +70,18 @@ impl Guards {
     fn leave(&mut self) {
         self.current = self.all[self.current.expect("there's a condition")].around;
     }
+
+    /// Whether we're within this one. Everything is within `None`.
+    fn is_within(&self, guard: Guard) -> bool {
+        std::iter::successors(Some(self.current), |inner| inner.map(|inner| self.all[inner].around)).any(|around| around == guard)
+    }
+}
+
+/// Something that was calculated, and is kept outside of [`Steps`].
+pub struct Remembered<T> {
+    pub value: T,
+    /// If it could fail, where it was checked. Anywhere else, it can be wrong.
+    guard: Option<Guard>,
 }
 
 /// Adds the step for something that the input has: a column, the rest of one with text, or a function of one. See
@@ -169,6 +181,20 @@ impl Steps {
         let guard = (self.checks > checks).then_some(self.guards.current);
         self.known.insert(key, Known { value, guard, input: expr.is_input().then(|| expr.clone()) });
         value
+    }
+
+    /// Calculates something that's kept outside of this, for [`Steps::reused`].
+    pub fn remember<T>(&mut self, calculate: impl FnOnce(&mut Steps) -> T) -> Remembered<T> {
+        let checks = self.checks;
+        let value = calculate(self);
+        Remembered { value, guard: (self.checks > checks).then_some(self.guards.current) }
+    }
+
+    /// `None` if it has to be calculated again, because it was only checked in some of the rows that matter here. If it was checked in more of them, that's fine.
+    pub fn reused<T: Copy>(&mut self, known: &Remembered<T>) -> Option<T> {
+        let is_checked = known.guard.is_none_or(|guard| self.guards.is_within(guard));
+        self.checks += (is_checked && known.guard.is_some()) as usize;
+        is_checked.then_some(known.value)
     }
 
     fn calculate(&mut self, expr: &Expr, column: &mut ColumnStep) -> Value {

@@ -550,6 +550,24 @@ fn running_sums_that_do_not_fit() {
     }
 }
 
+/// A function that's only checked in some rows because of a `CASE` is checked again where all rows need it.
+#[test]
+fn functions_that_fail_in_some_rows() {
+    let mut engine = Engine::new(Options { threads: 2, ..Options::default() });
+    let columns = [("a", [5, 7]), ("b", [0, 2]), ("large", [i64::MAX, 1])];
+    engine.add("t", table(&columns.map(|(name, values)| TestColumn::new(name, Type::Int64, values.map(Some).to_vec(), false))));
+    let run = |columns: &str| engine.query(&format!("SELECT {columns} FROM t"));
+    for (function, error) in [("first_value(a % b) OVER (ORDER BY a)", "a number is divided by 0"), ("lag(large + 1) OVER (ORDER BY a)", "the result of a calculation or a cast is out of range for its type")] {
+        // The condition is never true, but that isn't known before.
+        let within = format!("CASE WHEN a % 3 = 0 THEN {function} END");
+        assert_eq!(rows(&run(&within).unwrap()), [[None], [None]]);
+        assert_eq!(rows(&run(&format!("{within}, CASE WHEN a % 3 = 0 AND b = 1 THEN {function} END")).unwrap()), [[None, None], [None, None]]);
+        for columns in [format!("{within}, {function}"), format!("{function}, {within}"), format!("{within}, CASE WHEN a = 7 THEN {function} END")] {
+            assert!(run(&columns).is_err_and(|found| found.to_string() == error), "{columns}");
+        }
+    }
+}
+
 /// Nothing is further away than the largest number. DuckDB fails there, but PostgreSQL returns the same.
 #[test]
 fn limits_of_the_largest_numbers() {

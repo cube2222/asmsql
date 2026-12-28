@@ -20,7 +20,7 @@ use super::{
     order::Packing,
     output::{Kept, aggregated, bounds},
     states::{State, Stored, states},
-    steps::Steps,
+    steps::{Remembered, Steps},
 };
 use crate::{
     AddedUp, Aggregate, Arithmetic, Bounds, Comparison, Excluded, Expr, ExprKind, Facts, Frame, FrameEnd, FrameLimit, FrameUnits, Input, KeyEnd, Merge, Pipeline, Searched, Slid, Step, Ties, Type, Value, WindowFunction,
@@ -113,7 +113,7 @@ pub struct NumberedRows<'a> {
     /// The words that were loaded, by the row that they are from.
     words: HashMap<(Option<Value>, usize), Value>,
     places: HashMap<Place, Value>,
-    functions: Vec<Option<[Value; 2]>>,
+    functions: Vec<Option<Remembered<[Value; 2]>>>,
 }
 
 /// Limits for the same key.
@@ -207,7 +207,7 @@ impl<'a> NumberedRows<'a> {
         }
         let (states, starts_again) = kept.into_iter().unzip();
         let slides = merged.into_iter().map(|(function, frame, states)| Slide { function, frame, stored: Stored::recorded(states, facts) }).collect();
-        let functions = vec![None; plan.functions.len()];
+        let functions = plan.functions.iter().map(|_| None).collect();
         let (words, places) = (HashMap::new(), HashMap::new());
         NumberedRows { plan, packing, facts, levels, stored: Stored::recorded(states, facts), starts_again, lists, searches, slides, words, places, functions }
     }
@@ -325,11 +325,12 @@ impl<'a> NumberedRows<'a> {
     }
 
     fn function(&mut self, steps: &mut Steps, number: usize) -> [Value; 2] {
-        if let Some(values) = self.functions[number] {
+        if let Some(values) = self.functions[number].as_ref().and_then(|known| steps.reused(known)) {
             return values;
         }
-        let values = self.calculate(steps, &self.plan.functions[number]);
-        self.functions[number] = Some(values);
+        let known = steps.remember(|steps| self.calculate(steps, &self.plan.functions[number]));
+        let values = known.value;
+        self.functions[number] = Some(known);
         values
     }
 

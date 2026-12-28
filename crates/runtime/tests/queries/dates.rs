@@ -91,7 +91,7 @@ fn same(expressions: impl IntoIterator<Item = String>) -> Vec<(String, String)> 
 fn differences() {
     let mut all = vec![];
     for (start, end) in [("a", "b"), ("t", "u"), ("a", "u"), ("t", "DATE '2024-02-29'"), ("TIMESTAMP '2000-01-31 12:00:00'", "t")] {
-        for part in ["year", "quarter", "month", "day", "decade", "isoyear", "hour", "minute", "second", "millisecond", "microsecond"] {
+        for part in ["year", "quarter", "month", "week", "day", "decade", "isoyear", "hour", "minute", "second", "millisecond", "microsecond"] {
             all.push(format!("date_diff('{part}', {start}, {end})"));
         }
         for part in ["millennium", "century", "decade", "year", "quarter", "month", "week", "day", "hour", "minute", "second", "millisecond", "microsecond"] {
@@ -99,8 +99,7 @@ fn differences() {
         }
     }
     let mut all = same(all);
-    // DuckDB counts whole weeks there, unlike for everything else. And its centuries start one year too early, unlike in `extract`.
-    all.push(("date_diff('week', t, b)".into(), "(date_trunc('week', b)::DATE - date_trunc('week', t)::DATE) // 7".into()));
+    // Its centuries start one year too early, unlike in `extract`.
     all.push(("date_diff('century', a, u)".into(), "extract(century FROM u) - extract(century FROM a)".into()));
     all.push(("date_diff('millennium', a, b)".into(), "extract(millennium FROM b) - extract(millennium FROM a)".into()));
     compare(&all, 1);
@@ -350,8 +349,9 @@ fn queries_with_times() {
 fn single_values() {
     let engine = engine();
     for (sql, expected) in [
-        ("date_diff('week', DATE '2024-01-07', DATE '2024-01-08')", "1"),
-        ("date_diff('week', DATE '1970-01-05', DATE '1970-01-04')", "-1"),
+        // Whole weeks between the two days, at any time.
+        ("date_diff('week', DATE '2024-01-07', DATE '2024-01-08'), date_diff('week', DATE '2024-01-10', DATE '2024-01-01')", "0|-1"),
+        ("date_diff('week', TIMESTAMP '2024-01-01 12:00', TIMESTAMP '2024-01-08 06:00'), date_diff('week', TIMESTAMP '2024-01-08 06:00', TIMESTAMP '2024-01-01 12:00')", "1|-1"),
         ("date_sub('month', TIMESTAMP '2024-02-29 11:00:00', TIMESTAMP '2024-01-31 10:00:00')", "-1"),
         ("date_diff('hour', TIMESTAMP '1969-12-31 23:59:59', TIMESTAMP '1970-01-01 00:00:00')", "1"),
         ("date_diff('day', '2024-01-05', '2024-01-07 10:00'), date_part('year', '2024-01-05')", "2|2024"),
@@ -491,7 +491,7 @@ fn filters_skip_row_groups() {
         println!("{filter}: {read}");
         assert!(read <= most, "{filter} read {read} row groups");
         let setup = format!("CREATE VIEW t AS SELECT * FROM read_parquet('{}');\n", path.display());
-        let theirs = filter.replace("date_diff('week', '2023-01-01', t) = 1", "date_trunc('week', t) = '2023-01-02'").replace("'2024-01-30')", "TIMESTAMP '2024-01-30')").replace("TIMESTAMP TIMESTAMP", "TIMESTAMP");
+        let theirs = filter.replace("'2024-01-30')", "TIMESTAMP '2024-01-30')").replace("TIMESTAMP TIMESTAMP", "TIMESTAMP");
         check_any_order(&sql, &ours, &expected(&setup, &[sql.replace(filter, &theirs)])[0]);
     }
 }

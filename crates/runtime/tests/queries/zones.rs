@@ -196,7 +196,7 @@ fn parts() {
 fn differences_and_buckets() {
     let mut all: Vec<(String, String)> = vec![];
     // With a time zone, DuckDB leaves out one of them if the first and the last one start with different offsets, and `date_sub` ignores microseconds.
-    for part in ["year", "quarter", "month", "day"] {
+    for part in ["year", "quarter", "month", "week", "day"] {
         all.push((format!("date_diff('{part}', t, u)"), format!("date_diff('{part}', t::TIMESTAMP, u::TIMESTAMP)")));
         all.push((format!("date_diff('{part}', l, t)"), format!("date_diff('{part}', l::TIMESTAMPTZ::TIMESTAMP, t::TIMESTAMP)")));
         all.push((format!("date_sub('{part}', t, u)"), format!("date_sub('{part}', t::TIMESTAMP, u::TIMESTAMP)")));

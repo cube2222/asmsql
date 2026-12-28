@@ -209,7 +209,7 @@ We follow RE2, as DuckDB does, with two exceptions: letters are about Unicode, a
 | | PostgreSQL | DuckDB | DataFusion | Ours |
 |---|---|---|---|---|
 | `date_diff('month', '2024-01-31', '2024-02-01')` | Error | 1 | Error | 1 |
-| `date_diff('week', ...)` from a Sunday to the next day | Error | 0 | Error | 1 |
+| `date_diff('week', ...)` from a Sunday to the next day | Error | 0 | Error | 0 |
 | `date_diff('century', ...)` from 1999 to 2000 | Error | 1 | Error | 0 |
 | `date_trunc('century', ...)` of 2024 | 2001 | 2000 | Error | 2001 |
 | `make_date(-43, 3, 15)`, `extract(year ...)` of the same | **43 BC, -43** | 44 BC, -43 | -43, -43 | 44 BC, -43 |
@@ -220,7 +220,7 @@ We follow RE2, as DuckDB does, with two exceptions: letters are about Unicode, a
 | `strftime` with `%F`, `%R` or `%D` | Error | Error | Error | Works, as in C |
 | `date_part('year', '2024-01-05')`, a string | Error | Error | Works | Works |
 
-- **`date_diff` counts how often a new part starts,** as [DuckDB's documentation](https://duckdb.org/docs/2.0/sql/functions/date.html) says about it, too. But for weeks, DuckDB [counts how often seven days are over](other_engine_bugs.md#date_diff-doesnt-count-the-starts-of-weeks), which is what `date_sub` is for. We count Mondays, as `date_trunc('week', ...)` does, and as DuckDB's developers [said that it should](https://github.com/duckdb/duckdb/issues/4635).
+- **`date_diff` counts how often a new part starts,** as [DuckDB's documentation](https://duckdb.org/docs/2.0/sql/functions/date.html) says about it, too. Weeks are the exception, as in DuckDB: there, it's whole seven days between the two dates, and it doesn't matter when a week starts, or what time it is. Its documentation [says something else](other_engine_bugs.md#date_diff-doesnt-count-the-starts-of-weeks).
 - **Centuries start with 1901 and 2001,** as in PostgreSQL. DuckDB agrees in `extract`, but not in `date_trunc` and `date_diff`.
 - **The year before 1 is 0,** so calculating with years works. PostgreSQL goes from -1 to 1.
 

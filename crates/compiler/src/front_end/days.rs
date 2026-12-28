@@ -469,6 +469,11 @@ fn boundaries_between(name: &str, start: Expr, end: Expr) -> Result<Expr> {
         return Ok(with_constant(Arithmetic::Divide, calculation(Arithmetic::Subtract, end, start, Type::Int64), unit, Type::Int64));
     }
     let [start, end] = with_same_unit(start, end);
+    if part_name(name) == "week" {
+        // Unlike for all other parts, it doesn't matter where one starts, as in DuckDB: these are whole seven days, and the time of day doesn't count.
+        let days = calculation(Arithmetic::Subtract, date(end), date(start), Type::Int64);
+        return Ok(with_constant(Arithmetic::Divide, days, 7, Type::Int64));
+    }
     // A number that grows by 1 whenever another one starts.
     let count: Box<dyn Fn(Expr) -> Expr> = match &part_name(name)[..] {
         "millennium" => Box::new(|value| centuries(of_date(DateFunction::Year, date(value)), 1000)),
@@ -478,7 +483,6 @@ fn boundaries_between(name: &str, start: Expr, end: Expr) -> Result<Expr> {
         "isoyear" => Box::new(|value| of_date(DateFunction::Year, thursday(date(value)))),
         "quarter" => Box::new(|value| with_constant(Arithmetic::Floor, of_date(DateFunction::Months, date(value)), 3, Type::Int64)),
         "month" => Box::new(|value| of_date(DateFunction::Months, date(value))),
-        "week" => Box::new(|value| weeks(date(value))),
         "day" | "dow" | "isodow" | "doy" => Box::new(date),
         // Each day has the same number of them.
         _ if start.ty == Type::Date => return units_between(name, start, end),

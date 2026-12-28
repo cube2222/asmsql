@@ -311,6 +311,7 @@ SELECT date_diff('week', DATE '2024-01-07', DATE '2024-01-08');
 
 - **Right:** the [documentation](https://duckdb.org/docs/2.0/sql/functions/date.html) says that it's "the number of part boundaries between" the two, and that weeks start on Monday. All other parts that we tried work like that, although centuries start with 2000 there, and with 2001 in `extract`.
 - **When:** always, also for timestamps with and without a time zone. It returns how often seven days are over, which is what `date_sub` is for. PostgreSQL and DataFusion don't have the function.
+- **We do the same,** on purpose: `date_diff('week', ...)` counts whole seven days in ours, too.
 - **Found:** 2026-12-28, while adding the function.
 - **Issue:** [#4635](https://github.com/duckdb/duckdb/issues/4635), closed. There, DuckDB's developers said that it should count Mondays, and [fixed it](https://github.com/duckdb/duckdb/pull/4648) in 2022. We found no newer issue. (2026-12-28)
 

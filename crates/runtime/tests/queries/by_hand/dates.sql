@@ -8,7 +8,6 @@ SELECT dayname(l_shipdate) AS day, monthname(l_shipdate) AS month, count(*), sum
 ;
 SELECT l_shipmode, avg(date_diff('day', l_shipdate, l_receiptdate)), max(date_sub('week', l_commitdate, l_receiptdate)), min(date_diff('quarter', l_receiptdate, l_commitdate)) FROM lineitem GROUP BY l_shipmode
 ;
--- DuckDB: date_diff('week', o_orderdate, l_shipdate) → (date_trunc('week', l_shipdate)::DATE - date_trunc('week', o_orderdate)::DATE) // 7
 SELECT date_diff('week', o_orderdate, l_shipdate) AS weeks, count(*) FROM orders JOIN lineitem ON l_orderkey = o_orderkey WHERE o_orderpriority = '1-URGENT' GROUP BY weeks
 ;
 SELECT count(*), min(l_shipdate), max(l_shipdate) FROM lineitem WHERE date_diff('day', l_shipdate, DATE '1998-12-01') < 30 AND l_shipdate + INTERVAL '3 days' >= l_receiptdate

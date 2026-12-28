@@ -8,6 +8,8 @@ What Kuba agrees to moves to [clarifications.md](../clarifications.md), and this
 
 - **An error in a condition of a `CASE` can disappear if its results are the same.** For example, in `CASE WHEN x + 1 > 5 THEN 'a' ELSE 'a' END`, nobody needs `x + 1`. That follows from the decision that errors may disappear because of an optimization. The other way would be to always calculate the condition.
 - **`concat(s || (n + 1), '!')` fails if `n + 1` is too large, also where `s` is null.** Before, it didn't fail there. DuckDB fails, too.
+- **A recursion such as `SELECT n + 1 FROM r` without a condition counts as endless,** although it would fail after billions of rounds, once `n` gets too large. There's no result either way. If something can fail, it first gets about 131,000 rows for that, so `n * 2` still says "out of range".
+- **Expressions can only be 1,000 levels deep,** as in DuckDB. PostgreSQL still runs `x + x + ...` with 3,000. Conditions with `AND` and `OR` don't count, so there can be thousands of them.
 
 ## Waiting for Kuba
 

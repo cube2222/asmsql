@@ -16,7 +16,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 The machine has 8 cores and 32 GB since 2026-12-28.
 
-**Running now:** the two pieces of step 2, and all small fixes of step 3: one agent has 1, 2, 3 and 7, and another one has 4, 5, 6 and 8.
+**Running now:** the two pieces of step 2, the small fixes 4, 5, 6 and 8 of step 3, and getting the random tests ready for step 4.
 
 **Next, in this order:**
 
@@ -24,9 +24,9 @@ The machine has 8 cores and 32 GB since 2026-12-28.
 2. **Finish two pieces,** each with its workdoc:
    - [Subqueries over long lists](workdocs/subqueries-over-long-lists.md) take far too much memory. Not started.
    - [`LEFT JOIN`s with a condition about one side](workdocs/left-join-about-one-side.md) are slow. The code is written.
-3. **[Small fixes](workdocs/small-fixes.md):** eight that are clear, such as a panic with a broken Parquet file, and endless recursions that aren't noticed. And some that somebody has to check first.
-4. **A long run of all random tests** with new seeds, about 45 minutes. First find out why `random_different_values` needs up to 3 GB for a table with 1,000 rows.
-5. **Rename `Text` to `Bytes`,** the 16 bytes for a string, a list or JSON. And add tests for three older fixes that have none: `498fd9c4` (constants in registers), `426fc2cc` (casting text to decimals) and `903423c6` (conditions with text functions over several tables).
+3. **[Small fixes](workdocs/small-fixes.md):** four are done, and four are being built. After that, somebody has to go through the others in there, which are less clear. The most useful one is probably `x IN (...)` with more than 5,000 numbers.
+4. **A long run of all random tests** with new seeds, about 45 minutes. First, the tests need three fixes: `random_different_values` takes up to 3 GB for a table with 1,000 rows, `expressions::` fails with some seeds although the engine is right, and `sets::` takes more than 7 GB as a group.
+5. **Rename `Text` to `Bytes`,** the 16 bytes for a string, a list or JSON. That touches nearly everything, so nothing else should run meanwhile. The tests for three older fixes are a part of step 4 now: `498fd9c4` (constants in registers), `426fc2cc` (casting text to decimals) and `903423c6` (conditions with text functions over several tables).
 6. **A full benchmark.** On the new machine, DuckDB and DataFusion have to be measured again first, which takes over an hour. Four questions are left for it:
    - How fast is `array_agg(DISTINCT x)`? The queries are in `local/experiments/lists/distinct.sql`.
    - Does counting the reader's memory cost speed? Compare with `45a22871`, mainly for texts, many columns, very short queries, zstd and lists.

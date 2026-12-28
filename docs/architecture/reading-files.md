@@ -1,0 +1,112 @@
+# Reading files
+
+How Parquet, JSON and CSV files are read, also from S3.
+
+## The main idea
+
+- **Generated code [works right on the bytes of a file](../clarifications.md#code-generation).** A **kernel** is a generated function for one task, such as unpacking numbers with 6 bits. Most other engines have readers that are compiled in advance.
+- **A column is only read once something asks for it.** Filters go first, so all others are only needed in the rows that are left.
+- **Threads that process data don't wait for files.** IO tasks fetch it ahead of them.
+
+## How a Parquet file is read
+
+A Parquet file has **row groups**, where every column has its own **pages**. The **footer** at the end says where they are. An example with [TPC-H's tables](../development.md#data-and-tools):
+
+```sql
+SELECT sum(l_extendedprice) FROM 'lineitem.parquet'
+WHERE l_orderkey < 600000 AND l_shipmode = 'MAIL' AND l_comment LIKE '%express%'
+```
+
+```
+footer:  l_orderkey < 600000      → 5 of 49 row groups
+fetch:   4 of 16 columns
+filter:  l_orderkey, l_shipmode   → 85,954 of 614,400 rows
+         l_comment                → 4,045 rows
+read:    l_extendedprice, only in these rows
+```
+
+1. **Opening.** All footers are read before planning, even for a `LIMIT`. They have the smallest and largest values, so row groups without a possible match are skipped, also for [joins](joins-and-subqueries.md). `min`, `max` and `count` can even come from the footers alone.
+2. **Fetching.** An IO task gets the needed columns of a row group and puts them into a queue, for [`ORDER BY` with `LIMIT`](grouping-and-sorting.md) the best ones first. One thread then processes the whole row group, as a [morsel](overview.md).
+3. **Decompressing.** Each column goes through its pages on its own, and skips those without any needed row. Long stretches that didn't compress can be used where they are.
+4. **Decoding,** for a **batch** of 2,048 rows at a time. Plain numbers can stay in the page. A string becomes 16 bytes, with an address in the page if it's long.
+5. **Dictionaries.** If a page only has codes for the entries of a dictionary, a function such as `LIKE` can run once for each entry, and the codes look up its result.
+6. **Nulls** aren't stored among the values. So a kernel moves these to their rows, unless the batch has no nulls.
+7. **Lists** are stored as single values with two **levels** each, small numbers that say where a list starts and what's null. A kernel makes lists of them if they're needed. `cardinality(a)` only looks at the levels.
+
+**Filters run one after the other,** and each one only gets the rows that are left. All conditions on numbers are one filter, and each one on text is its own. If few rows are left at the end, dictionary codes and plain numbers are picked one by one. Delta-packed ones are stored as differences, so all have to be decoded.
+
+## Parquet files that nobody trusts
+
+Whatever is in a file, it must [never make us use memory that isn't ours](../clarifications.md#parquet):
+
+- **When a footer or page is opened,** its sizes, counts, positions, encodings and bit widths are checked. A page can't ask for more memory than its compressed bytes could fill.
+- **For each batch,** there have to be enough values, and codes have to be in the dictionary. For numbers, it's usually filled up with zeros instead, so that every possible code has an entry.
+- **Generated code** checks where each string ends, and how far back zstd copies something. For Snappy, there are 64 KB of zeros before the output instead, which is as far as its kernels can reach.
+
+If a check fails, the query gets an error with the file and the column.
+
+## How JSON and CSV files are read
+
+1. **The sample.** The [first 1,000 rows](../clarifications.md#json-and-csv) give the names and types of the columns, and show which bytes of a key to compare first.
+2. **Splitting.** Each thread finds the lines in its own piece of 1 MB. A line that was cut is put together by whoever gets its last part. A CSV piece could start within quotes, so it waits until all pieces before it have been searched for them.
+3. **Finding fields.** In CSV, a kernel marks all delimiters and line breaks with a bit each, and another one gets to a column by counting them. In JSON, a kernel searches 64 bytes at once for the needed keys, and only checks the commas and colons in between. After the last needed field, both go to the next line.
+4. **Converting** a field, once something asks for it. If a value doesn't fit the type from the sample, the query fails.
+
+Fields that no filter needs are only searched for in the rows that are left, unless these are nearly all.
+
+## IO next to processing
+
+- **Local files** are used in place if they're cached, and otherwise read into a buffer.
+- **A budget** limits how much is fetched but not processed yet, to 1 GB by default. It starts small and then grows, so a query that stops early doesn't read far ahead.
+- **On S3,** it's all there from the start, unless there's a `LIMIT`, to keep the network busy. How many requests run at once [depends on their size](../../crates/runtime/src/s3/pace.rs), because small ones mostly wait. If one takes unusually long, a second one races it.
+
+## What's decided while the query runs, and from what
+
+- **Order of filters:** measured time per removed row
+- **Filtering first, or in one loop with the rest:** rows left in earlier batches. With text, JSON and CSV, it's always first
+- **Picking single values:** encoding, and number of rows left
+- **A function once per dictionary entry or per row:** size of the dictionary, and values needed so far
+- **Variant for Snappy and zstd:** a look at some of the data
+
+## What's compiled at runtime
+
+| Kernels for | One for each |
+|---|---|
+| Dictionary codes, delta-packed numbers | Bit width, and size of the values |
+| Strings | Way to store them, such as lengths first |
+| Nulls, and picking values | Size of the values |
+| Snappy | Short, medium or long pieces, or sorted numbers |
+| zstd | Step, blocks at once, and kind of data |
+| Lists | Bit width of the levels, and type of the values |
+| Keys in JSON | Length, and how to compare them, but not their names |
+| CSV | Delimiter |
+| Values in JSON and CSV | Type |
+
+**The first thread that needs one of these generates it,** because only the page says how many bits a value has. Then all threads and queries share it until the process ends.
+
+**Others belong to one query:** filters, functions such as `LIKE`, finding columns in CSV, and paths within JSON. Filters have versions with and without nulls, and for when few rows pass.
+
+`SELECT sum(l_quantity) FROM 'lineitem.parquet'` needs four, as `sqlasm --timing` shows: for Snappy, codes with 6 bits, the sum, and the result.
+
+**Plain Rust** reads footers, page headers, repeated codes, which rows are null, and unusual values.
+
+## What must never break
+
+- **Kernels may read 128 bytes after the end of a page.** These have to be readable, and must not be from another file.
+- **The smallest and largest values in a footer are only bounds.** Long texts can be cut off, and some writers don't mention `NaN`. Nobody checks them, so wrong ones give wrong results. Sizes of memory must never come from them.
+- **Strings point into pages,** and are only valid until the next batch, unless they're copied.
+- **Nothing is read twice.** Rows that were removed never come back.
+- **The order of filters never decides whether a query fails.** One that fails waits for the others, which may remove that row.
+
+## What it can't do well
+
+- **A file with a single row group** is read by a single thread.
+- **Page indexes and Bloom filters** in Parquet files are ignored.
+- **JSON and CSV have no statistics,** so no part can be skipped.
+- **If another program shortens a local file,** the process crashes.
+
+## Where things are
+
+- `crates/runtime/src/`: `parquet/`, `broken.rs`, `lines/`, `s3/`, `storage.rs`, `schedule.rs`, `batch.rs`, `order.rs`, `kernels.rs`
+- `crates/compiler/src/`: `decode.rs`, `decode_text.rs`, `levels.rs`, `snappy.rs`, `zstd/`, `lines/`
+- `crates/runtime/tests/broken/`: broken files

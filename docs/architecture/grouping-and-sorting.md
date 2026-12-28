@@ -1,0 +1,128 @@
+# Grouping and sorting
+
+How `GROUP BY`, distinct counts, `ORDER BY`, `LIMIT` and window functions run. The [overview](overview.md) explains morsels and batches.
+
+## The main idea
+
+- **Groups and sorted rows are plain numbers,** as narrow as the statistics allow. Generated code makes, compares and merges them.
+- **Each thread groups rows on its own first,** and then partitions are merged, as in [HyPer](https://db.in.tum.de/~leis/papers/morsels.pdf). But threads measure whether the first step is worth it.
+- **Rows are split by key before sorting,** as in [samplesort](https://arxiv.org/abs/1705.02257). DuckDB [sorts first and then merges](https://duckdb.org/2025/09/24/sorting-again).
+
+## How grouping runs
+
+```sql
+SELECT l_partkey, count(*) AS n, sum(l_quantity) AS q FROM lineitem
+WHERE l_shipdate >= DATE '1995-01-01'
+GROUP BY l_partkey ORDER BY q DESC
+```
+
+```
+each thread:     filter, hash    → 3,426,687 rows in total
+                 its own table   → full after about 34,000 rows
+                 256 partitions  → its groups so far, then all other rows
+each partition:  merge           → 200,000 groups in total, packed for sorting
+all threads:     split by q      → 8 parts
+each part:       sort            → rows of the result
+```
+
+That's with 4 threads and [TPC-H](../development.md#data-and-tools) at scale factor 1.
+
+1. **Grouping in a small table.** Each thread has a hash table of up to 1 MB. With few groups, that's all until the last row is read. In a join, rows can be [grouped before the lookups](joins-and-subqueries.md).
+2. **Partitioning.** A full table is emptied into 256 partitions, chosen by the first bits of the hash. If it had at least 40 groups per 100 rows, 32 times as many rows go straight there, each as a group of its own. Then the thread tries its table again.
+3. **Merging.** One thread merges all groups of a partition. Tables are in the order of the hashes, so what's still in them is read in place. A partition that needs more than 512 KB is split again, to stay in the cache.
+4. **Going on.** The same thread applies `HAVING`, and makes rows of the result, rows to sort, or rows for another grouping.
+
+**A group takes 16 bytes here:** 8 for the sum, 4 for the key and 4 for the count. The key has 8 in the file, but the footer says that it's at most 200,000.
+
+- **Sums take 64 bits** if the statistics prove that they fit. Otherwise, the low and the high halves of the values have a sum each, so only the final total [can overflow](../clarifications.md#numbers).
+- **Text keys have a hash next to them,** which is compared first. They're copied when a group is added, and then only their address moves.
+
+**Some queries need more:**
+
+- **`count(DISTINCT x)`** groups by the keys and `x`, and then these groups by the keys.
+- **`ROLLUP`** groups the rows once, by all keys. Smaller sets of keys merge the groups of a larger one.
+- **`string_agg` and `array_agg`** collect pieces in each thread, which are put together in the order of the table. With `ORDER BY` inside, rows are sorted.
+
+## How sorting runs
+
+1. **Packing.** Each row becomes one or more 64-bit words, two here, with the keys first. Then comparing rows is comparing numbers:
+
+   ```
+   largest - q   l_partkey - 1     n        unused
+   ├─ 35 bits ──┼─── 18 bits ───┼─ 23 bits ─┼────┤
+   ```
+
+2. **Splitting.** Keys from a sample cut the rows into parts of about 512 KB, and all threads move rows to their part. A very common key gets its own part, which needs no sorting. If the table is in order already, nothing moves.
+3. **Sorting a part,** by a single thread. It scatters the rows by the first bits that differ, up to 20 of them. The few that are still out of place are moved one by one. If there are more, the next bits follow. For rows of more than two words, only pairs of their first word and address are moved. Then all rows are unpacked.
+
+**Text** fills up a word with its first bytes. If these are the same, the next 7 are compared, starting where the texts differ.
+
+**Window functions** sort by the partition and the order, and then calculate with row numbers. A sum of whole numbers over any frame is the difference of two running sums. Aggregates over whole partitions are usually a grouping that's joined with its own rows.
+
+## How `LIMIT` avoids work
+
+- **With `ORDER BY`,** each thread only keeps the best rows. Once it has twice as many as needed, it drops the worse half. The worst one left is the **bound**, and generated code skips all rows that aren't better. Threads share the first word of it.
+- **Row groups with the best values come first,** going by the [footers](reading-files.md), and those that can't beat the bound aren't read. That needs a column as the first key, and nothing that can fail.
+- **`LIMIT` alone** returns the [first rows](../clarifications.md#order-of-rows). A morsel stops once it has enough together with those before it. For groups, any are right.
+- **`row_number() = 1`** only keeps the best row for each `PARTITION BY` key.
+
+## What's decided while the query runs, and from what
+
+- **Own table, or straight to the partitions:** groups per 100 rows, and whether one partition gets over a third of the rows
+- **Merging partitions early:** whether over half of the memory limit is used
+- **Early filtering for `row_number() = 1`:** how many rows it removes
+
+## What's compiled at runtime
+
+**Pipelines are compiled for one query,** by the first thread that needs them. All threads share them, and they're dropped with the query. With few groups, nothing is compiled for partitioning.
+
+| Pipeline | What it does |
+|---|---|
+| `aggregate` | Adds rows to a thread's table |
+| `aggregate_new` | The same, once a table was full. Always stores the key, as the CPU can't predict if it's new |
+| `partition_rows` | Appends rows to partitions |
+| `partition_groups` | Moves groups to partitions |
+| `merge` | Adds groups to the table of a partition |
+| `next` | Adds complete groups to another grouping |
+| `rows` | Turns them into results, or rows to sort |
+| `output` | Unpacks sorted rows |
+
+- **They're specialized for** the place and width of each field, which keys to compare, how each number is merged, and all constants.
+- **The first three have two loops.** One filters and hashes a batch with SIMD, and the other one goes through the rows that are left. There are versions with and without nulls.
+- **Without keys,** sums stay in registers.
+- **Packing is code for exactly these bits.** By the footers, `q` is at most 50.00 for each of 6,001,215 rows:
+
+  ```
+  word 0 = (30006075000 - q) << 29 | (l_partkey - 1) << 11 | n >> 12
+  word 1 = n << 52
+  ```
+
+**Kernels for sorting only depend on the shape of a row:** how many words it has, and how many are compared. All queries share them, until the process ends.
+
+**Also compiled for each query:** finding where window partitions start, running sums, sliding frames, keeping their best rows, and putting texts together.
+
+**Plain Rust** chooses the splits, and drops the worse half for `LIMIT`.
+
+## What must never break
+
+Mistakes here silently give wrong results, or worse:
+
+- **Bounds are certain.** They decide how many bits a value gets. A larger one would run into its neighbor.
+- **An empty slot is all zeros.** So every group has a number that's never 0.
+- **Generated code doesn't check for room** in tables and partitions. The runtime makes sure that any batch fits.
+- **Both versions of the hash agree,** with and without SIMD. Otherwise, a group ends up in two partitions.
+- **Equal keys have equal bits,** also `NaN`s, and 0 and -0.
+- **Sorting is stable,** for window functions.
+
+## What it can't do well
+
+- **Everything has to fit into the memory limit,** by default half of what the machine has.
+- **Slightly too many groups for a thread's table** fill it again and again.
+- **Windows with different orders** each sort and store all rows.
+
+## Where things are
+
+- `crates/compiler/src/build/`: `groups.rs`, `states.rs`, `order.rs`, `windows.rs`
+- `crates/compiler/src/`: `sort.rs`, `windows.rs`, `best.rs`, `pieces.rs`
+- `crates/runtime/src/`: `groups.rs`, `sort/`, `totals.rs`, `rows.rs` (`LIMIT`)
+- `crates/runtime/tests/queries/`: `grouping_sets.rs`, `windows.rs`, `string_agg.rs`, `slow_storage.rs`

@@ -92,6 +92,19 @@ Random keys took 35.1 ms at first, and then 25.7: about 5 for reading and packin
 
 - **Starting with the best row groups** took `LIMIT 10` from 4.6 to 0.6 ms for a sorted file, and to 1.6 for random numbers, whose smallest values differ a bit between row groups. DataFusion [does it as well](https://datafusion.apache.org/blog/2025/09/10/dynamic-filters/), and was faster before.
 - **The first bound comes from all threads together.** With "the latest 100 entries of one user", a single thread takes long to find so many. That way, at most 30 of 98 row groups were read, instead of 57 to 90.
+- **`min` and `max` can do the same,** if footers don't say that their bounds are exact, or if there's a filter. Several of them also work, because row groups are only skipped if none of them needs these. In ms, over 10 of ClickBench's files (Graviton5 with 8 cores, 2026-12-28):
+
+  | | Reading everything | Best row groups first |
+  |---|---|---|
+  | `max(URL)` | 42 | 18 |
+  | `min(URL)` | 44 | 1.6 |
+  | `min(Title), max(URL), max(Title)` | 76 | 24 |
+  | `min(EventDate), max(EventDate)`, which is Q7 | 1.0 | 0.8 |
+  | `min(EventTime), max(EventTime)` with `URL LIKE '%google%'` | 51 | 14 |
+  | `max(l_comment)`, a join of TPC-H | 16 | 7 |
+
+  It doesn't help together with a `count` or `sum`, which need all rows.
+- **Calculating columns after the `LIMIT` isn't faster** if they can't fail. Threads skip rows that aren't among the best ones before they calculate anything, so `regexp_replace` and `upper` took about the same time with a limit of 10 to 100,000 rows. With 100,000, `||` took 14% more, and `length` and `LIKE` 35 to 40%, because the whole texts have to be sorted along. Only with `QUALIFY`, `regexp_replace` was 12% faster. If something can fail, the best row groups can't come first, so there it's worth it: `CAST(s AS INTEGER) || 'x'` took 36% less time.
 
 ## Window functions
 

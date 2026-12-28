@@ -138,6 +138,8 @@ A subquery that groups 10M rows by 1M keys, in ms, by how many of the keys the o
 
 **For two,** we still go through all pairs within one of the ranges. DuckDB has a [join](https://duckdb.org/2022/05/27/iejoin) that's 20 to 30 times as fast as all pairs.
 
+**Filters on text of several tables** have to come before the pairs, also if these tables are within a `WITH`. SQLStorm's `tpch/26230` takes 8 ms like that, and didn't finish within 30 s before.
+
 **`LATERAL` with a `LIMIT`** also makes all pairs, but drops some once they take 256 MB. Doing that from the start took 50% more CPU time. For 128M pairs, we needed 1.1 s and 1,035 MB, and DuckDB 3.6 s and 80 MB.
 
 ## Recursion

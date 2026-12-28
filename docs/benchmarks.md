@@ -70,7 +70,7 @@ On 1,000 random queries of [SQLStorm](https://github.com/SQL-Storm/SQLStorm), wh
 - **"The latest one before"** makes all pairs of a row with earlier ones, although only the last one is needed. It needs an as-of join, which is planned.
 - **Q87 and Q38 of TPC-DS** store all rows before `EXCEPT` and `INTERSECT` compare them.
 - **Q95** makes all pairs of a table with itself, although only their existence matters.
-- **ClickBench's Q7** is `min` and `max` of a column, which DataFusion takes from the footers. We read the column, because these files [don't say that the bounds are exact](research/20261228-file-formats.md#smallest-and-largest-values-are-only-bounds).
+- **ClickBench's Q7** is `min` and `max` of a column, which DataFusion takes from the footers. We have to read some of the column, because these files [don't say that the bounds are exact](research/20261228-file-formats.md#smallest-and-largest-values-are-only-bounds). Since 2026-12-28, that's only the best row groups, which took 0.8 instead of 1.0 ms.
 
 ## On the M4, and with 8 cores
 

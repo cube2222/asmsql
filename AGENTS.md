@@ -29,7 +29,7 @@ Agents only edit this section. A new rule replaces an old one where possible.
 @docs/current_status.md
 
 - `docs/current_status.md`: the action plan and the layout of the code. The main agent keeps it current, so that a new session can continue from there. It should take two minutes to read.
-- `docs/clarifications.md`: all of Kuba's explicit decisions, and nothing else. Approving a design means its direction and what was discussed, not each line of it.
+- `docs/clarifications.md`: all of Kuba's explicit decisions, and at the end, choices of Claude's that Kuba has seen and doesn't oppose. Approving a design means its direction and what was discussed, not each line of it.
 - `docs/workdocs/`: one document for each piece of work, from its design until it's merged.
 - `docs/architecture/`: how the most important parts work, up to date and concise. Read the page before you change that part. Each one has a section on what's compiled at runtime. New pages are rare.
 - `docs/research/`: what we found out, as facts with their sources.

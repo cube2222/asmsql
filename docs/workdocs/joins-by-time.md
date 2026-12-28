@@ -11,7 +11,7 @@
 - **DuckDB** splits both tables by the other keys, sorts both by time, and then goes through them together. If the left table has at most 64 rows, it compares all pairs instead, and keeps the best one with `arg_max`. Otherwise it has to sort the right table, however few rows the left one has: 48 GB for a billion rows. ([Planning AsOf Joins](https://duckdb.org/2025/02/19/asof-plans))
 - **DuckDB with two inequalities** sorts both tables by one of them, and goes through them in the order of the other one, with a bitmap of the rows so far. That's 20 to 100 times as fast as all pairs. ([IEJoin](https://duckdb.org/2022/05/27/iejoin))
 - **ClickHouse** has as-of joins with hash tables, or by sorting both. ([Documentation](https://clickhouse.com/docs/en/sql-reference/statements/select/join))
-- **DataFusion** has none, only a parser for Snowflake's syntax.
+- **DataFusion** 56 has `ASOF JOIN ... MATCH_CONDITION`, as in Snowflake, and keeps rows without a match. We haven't looked into how it works.
 - **Papers about intervals** sort both tables by their start, and look ahead from each row for as long as others start before it ends. Splitting the time into parts first makes most comparisons unnecessary. ([Bouros et al.](https://www.cs.uoi.gr/~nikos/TKDEsteroids.pdf)) An index like HINT stores an interval in several places. In two datasets with long intervals, that was 5 to 6 times on average. ([HINT](https://ar5iv.labs.arxiv.org/html/2104.10939))
 
 **None of these pages** mentions deciding from the real number of rows which table to sort, or avoiding pairs if only totals are needed.

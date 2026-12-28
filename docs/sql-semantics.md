@@ -81,7 +81,7 @@ What PostgreSQL, DuckDB, DataFusion and we do where SQL leaves room, or where en
 | `percentile_cont(0.9)` of 1, 2, 4 and 10 | 8.200000000000001 | The same | - | 8.2 |
 | A fraction above 1, or below 0 | Error | Error above 1. -0.3 counts from the end | Error | Error |
 | Several quantiles without any rows, as a list | Null | Null | - | Null |
-| `mode`, two values that come equally often | The first one in its order | Any, without an order | - | The first one in its order |
+| `mode`, two values that come equally often | The first one in its order | Any, without an order | - | Any. Today, it's the first one in its order, but that's no promise |
 | `corr`, if one side is always the same | Null | `NaN` | Null | Null |
 | `regr_r2`, if only `y` is always the same | 1 | 1 | Null | 1 |
 | `approx_quantile` | - | Approximate | Approximate, with another name | Exact |
@@ -321,17 +321,17 @@ A `TIMESTAMPTZ` is a moment, and shown as the local time in the zone of the sess
 | `UNION ALL BY NAME` | Error | Works | Works | Works |
 | A date, a boolean or JSON next to a number in `UNION` | Error | Error for dates | Works for dates | Error |
 
-**In `ASOF JOIN`,** which PostgreSQL and DataFusion don't have:
+**In `ASOF JOIN`,** which PostgreSQL doesn't have. There, it's `LATERAL` with `ORDER BY` and `LIMIT 1`:
 
-| | DuckDB | Snowflake | Ours |
-|---|---|---|---|
-| `ASOF JOIN ... ON` with the inequality in there, or as the last column of `USING` | Works | Error | Works |
-| `MATCH_CONDITION (a.t >= b.t)` | Error | Works | Works |
-| A row on the left without a match | Left out, or null with `LEFT` | Null | The same as in each of them |
-| Several rows with the same time | Any of them | Any of them | The first one in the table |
-| Other conditions in `ON`, such as `a.x <> b.x` | Decide what can be a match | Error | The same as DuckDB |
-| A second inequality between both tables | Error | Error | Error |
-| By text | Works | Error | Error |
+| | DuckDB | Snowflake | DataFusion | Ours |
+|---|---|---|---|---|
+| `ASOF JOIN ... ON` with the inequality in there, or as the last column of `USING` | Works | Error | Error | Works |
+| `MATCH_CONDITION (a.t >= b.t)` | Error | Works | Works | Works |
+| A row on the left without a match | Left out, or null with `LEFT` | Null | Null | The same as in each of them |
+| Several rows with the same time | Any of them | Any of them | Any of them | Any of them. Today, it's the first one in the table, but that's no promise |
+| Other conditions in `ON`, such as `a.x <> b.x` | Decide what can be a match | Error | Not checked | The same as DuckDB |
+| A second inequality between both tables | Error | Error | Not checked | Error |
+| By text | Works | Error | Works | Error |
 
 A match never has null as its time, on either side.
 

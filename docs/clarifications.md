@@ -4,6 +4,8 @@ Kuba's decisions, on top of [idea.md](idea.md). Where the two disagree, this fil
 
 Circumstances may change, so it's ok to challenge an old decision from here and bring it up to Kuba again.
 
+The last section is different: it has [choices that Kuba doesn't oppose](#choices-that-kuba-doesnt-oppose).
+
 ## Goals
 
 - The engine should be fast on general and diverse workloads. Benchmarks such as ClickBench and TPC-H are only indicators, and we must not overfit to any of them.
@@ -41,7 +43,7 @@ Circumstances may change, so it's ok to challenge an old decision from here and 
 
 ## What SQL means
 
-Where SQL leaves room, we check PostgreSQL, DuckDB and DataFusion. PostgreSQL is the gold standard. If all agree, that's a good reason to do the same. If not, we pick the more reasonable one, or something of our own. More details are in the [note on semantics](sql-semantics.md).
+Where SQL leaves room, we check PostgreSQL, DuckDB and DataFusion. PostgreSQL is the gold standard. If all three agree, we do the same. If not, we pick the more reasonable one, or something of our own. More details are in the [note on semantics](sql-semantics.md).
 
 ### Numbers
 
@@ -52,6 +54,9 @@ Where SQL leaves room, we check PostgreSQL, DuckDB and DataFusion. PostgreSQL is
 - Sums of floats may differ in the last digits between two runs.
 - `NaN` behaves as in DuckDB and DataFusion for now, also when row groups are skipped.
 - Math without a real result, such as the root of -1, is an error.
+- `floor` and `ceil` of a whole number are floats, as in the others.
+- A quantile goes by the fraction as it's written, so `percentile_disc(0.07)` of 1 to 100 is 7.
+- Constants are keys in `GROUP BY ALL`. So `SELECT 5, sum(x) ... GROUP BY ALL` over an empty table returns no rows.
 
 ### Errors
 
@@ -79,7 +84,8 @@ Where SQL leaves room, we check PostgreSQL, DuckDB and DataFusion. PostgreSQL is
 ### Windows
 
 - All ranking functions, sliding frames with `ROWS`, `RANGE` and `GROUPS`, `QUALIFY` and named windows are supported.
-- If several rows have the same key, `row_number()` goes by their place in the file, unless that costs more than about 10%.
+- If several rows have the same key, we don't promise in which order `row_number()` numbers them, nor which one it is for `mode`, `arg_max`, `arg_min` or an `ASOF JOIN`.
+- `ASOF JOIN ... ON` leaves out rows without a match, as in DuckDB, and `ASOF LEFT JOIN` keeps them. With `MATCH_CONDITION`, they always stay, as in Snowflake and DataFusion.
 
 ### Text and dates
 
@@ -88,10 +94,15 @@ Where SQL leaves room, we check PostgreSQL, DuckDB and DataFusion. PostgreSQL is
 - A group of a regular expression that matched nothing is an empty string. Asking for one that the pattern doesn't have is an error.
 - `substring` with a negative start counts from the end, as in DuckDB.
 - `string_agg` also takes numbers. A missing separator is an error.
-- Timestamps with nanoseconds have a type of their own, `TIMESTAMP_NS`, and aren't cut.
+- Timestamps with nanoseconds have a type of their own, `TIMESTAMP_NS`, and aren't cut. The same goes for the time of a day, as `TIME_NS`.
 - Whole numbers can be cast to dates.
 - Timestamps with a time zone are shown in the time zone of the machine.
 - Intervals keep what they were written with, as in PostgreSQL, DuckDB and DataFusion: `INTERVAL '26 hours'` is 26 hours, and not a day and 2 hours. So `extract(hour ...)` of it is 26.
+- `date_diff('week', a, b)` counts how often seven days are over between the two dates, as in DuckDB.
+- Centuries start with 2001, as in PostgreSQL.
+- `UTC+2` and `+02:00` are time zones two hours ahead of UTC, as in DuckDB and DataFusion, and not behind it, as in PostgreSQL. Names such as `Europe/Warsaw` work as well.
+- A day in `time_bucket` starts at midnight in UTC, as in the others, unless the query says otherwise. In `date_trunc`, it starts at local midnight.
+- A series of days with a time zone adds one step to the value before, as in PostgreSQL and DuckDB. So once clocks have skipped midnight, all later days start at 1:00.
 
 ### Lists
 
@@ -138,3 +149,56 @@ Where SQL leaves room, we check PostgreSQL, DuckDB and DataFusion. PostgreSQL is
 - Of SQLStorm, only the queries in `local/sqlstorm/open` may be read, always the same tenth. This goes for every session and every agent.
 - We compare with the newest DuckDB and DataFusion, both compiled for the CPU that they run on. For regular expressions we compare with RE2.
 - The other engines are only measured once, and their times are stored. What DuckDB returns for the end-to-end suite is stored in `/tmp`.
+
+## Choices that Kuba doesn't oppose
+
+Claude made these, and Kuba has seen them and found that they make sense. They aren't decisions, so change them if there's a good reason, and list the new choice in the [choices to review](workdocs/choices-to-review.md).
+
+**Errors**
+
+- A condition that isn't needed can't fail, as in `CASE WHEN x + 1 > 5 THEN 'a' ELSE 'a' END`.
+- Text that can fail is only made for the rows that are left after a `LIMIT`.
+- A condition of an outer join only fails for rows that have a match.
+- If several conditions of a filter can fail, they run in the order in which they're written.
+- A key of a join that can't be calculated is an error, also for texts, and even if another table rules that row out.
+- `concat(s || (n + 1), '!')` fails if `n + 1` is too large, also where `s` is null.
+- A constant regular expression that's broken is always an error. So is a `LIKE` pattern that ends with its `ESCAPE` character.
+- Expressions can be 1,000 levels deep. `AND` and `OR` don't count.
+- A recursion without a condition counts as endless, and so does a series with more than 280 trillion values.
+
+**Names and operators**
+
+- `~` comes after `||`, and `LIKE` before `=`.
+- In `SELECT a + 1 AS b, b * 2`, a column called `b` comes first, also one of the query around it. If two items have the same name from `AS`, it's the last one.
+- `DISTINCT ON (a) ... ORDER BY b` works.
+- `0x1F` is 31.
+- If any statement in one call of `sqlasm` has a mistake in its syntax, none of them runs.
+- `DESCRIBE` only returns the names and types of columns. `EXPLAIN` describes the plan in words and SQL.
+
+**Aggregates**
+
+- `count_if` of no rows is 0.
+- `approx_count_distinct` is exact with groups, or below 8M rows. `approx_quantile` is always exact.
+- `quantile_cont` of decimals is a float, and a fraction below 0 is an error.
+- `corr` is null if one side is always the same.
+
+**Numbers, dates and series**
+
+- Decimal constants become the closest float.
+- Timestamps with `Z` or an offset in CSV and JSON files, and Parquet columns in UTC, have a time zone. But `'...+02'::TIMESTAMP` ignores the offset.
+- An offset is an error in a CSV or JSON column that has none in the sampled rows.
+- `10:20` without seconds stays text in CSV and JSON files. `'10:20+02'::TIME` is 10:20.
+- A `RANGE` window over days with a time zone is an error if the zone changes its clocks.
+- `strptime`, `to_date` and `to_timestamp` need texts that fit the whole format. Except for `strptime`, they take formats as in C and as in PostgreSQL, like `to_char`.
+- In PostgreSQL's formats, the `T` in `DDTHH24` stands for itself.
+- `generate_series` over dates returns timestamps without a time zone, and in `SELECT`, it's a list.
+
+**Memory and speed**
+
+- Reading JSON and CSV counts towards the memory limit.
+- The process keeps at most 1 GB of freed memory, plus twice what the largest query has needed.
+- An `ASOF JOIN` stores the left table if the right one has at least 32 times as many rows. A constant counts as its time if it has a name.
+- Subqueries over lists number the different lists, and not the rows.
+- A subquery is also filtered by a table in a slow file, but gives up after a 20th of it if too many rows pass.
+- A subquery within a name from `WITH` that's used several times is stored. A `UNION ALL` is read again for each use, up to a limit.
+- `LIKE` patterns that are calculated don't get generated code of their own, even if they repeat.

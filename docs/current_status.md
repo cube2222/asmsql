@@ -16,11 +16,11 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 The machine has 8 cores and 32 GB since 2026-12-28.
 
-**Running now:** closing gaps in the random tests (step 4), the [conveniences](workdocs/conveniences.md), [joins by time](workdocs/joins-by-time.md), and `TIME`, as a part of [dates and times](workdocs/dates-and-times.md) (all step 10).
+**Running now:** closing gaps in the random tests (step 4), the functions for [JSON](workdocs/json-arrays.md), [joins by time](workdocs/joins-by-time.md), and what Kuba decided about [dates and times](workdocs/dates-and-times.md) (all step 10).
 
 **Next, in this order:**
 
-1. **The whole suite** passed at `a786abb3`, with 820 tests, on 2026-12-28. It runs again every few merges, with `ALONE=1 scripts/heavy.sh scripts/test.sh`.
+1. **The whole suite** passed at `4404e9b7`, with 824 tests, on 2026-12-28. It runs again every few merges, with `ALONE=1 scripts/heavy.sh scripts/test.sh`.
 2. **The three open pieces** are done: subqueries over long lists, `LEFT JOIN`s with a condition about one side, and `CASE` with many `WHEN`s.
 3. **[Small fixes](workdocs/small-fixes.md):** the twelve confirmed ones are done. What's left is rare, or needs a design first.
 4. **Long runs of all random tests** with new seeds, for 45 minutes each: `scripts/heavy.sh scripts/random_tests.py 45`. There were three so far. Together with a closer look at random subqueries, they've found over 20 mistakes in the engine since 2026-12-28, which are fixed. Now the tests learn what they never tried: other joins in subqueries, errors, and `WITH` and window functions in there.
@@ -37,12 +37,12 @@ The machine has 8 cores and 32 GB since 2026-12-28.
 **After that, breadth comes first.** (Kuba, 2026-12-28) Of 33 common features that Claude tried, 32 don't work yet. Each step gets a design first.
 
 10. **The gaps for everyday queries:**
-    - [Dates and times](workdocs/dates-and-times.md): functions such as `date_diff` and `time_bucket`, intervals, time zones, and reading and writing formats with `strptime` and `to_char` work. `TIME` is being built. After that, intervals keep their months, days and hours separately, as in the other engines, so that 26 hours stay 26 hours. (Kuba)
+    - [Dates and times](workdocs/dates-and-times.md): functions, time zones, formats, and the types for intervals and `TIME` work. Next are five changes that Kuba decided, such as `UTC+2` as a time zone, and then intervals keep their months, days and hours separately, so that 26 hours stay 26 hours. (Kuba) After that comes `TIME_NS`, so that nanoseconds from Parquet files aren't cut. (Kuba) Left out are `to_char` for numbers and intervals, some of PostgreSQL's formats (`BC`, `RM`, `TZ`), formats and time zones from a column, and `TIMETZ`.
     - Aggregates are done: `arg_max`, `first`, `bool_and`, quantiles, `mode`, `corr`, bits and approximate counts, and "the latest row for each customer" with `row_number() = 1` or `DISTINCT ON` is a grouping now. Rare ones are left, such as `histogram`, `skewness`, `approx_top_k`, and quantiles in sliding frames.
-    - [Conveniences](workdocs/conveniences.md): names from the same `SELECT`, `SELECT * EXCLUDE`, `COLUMNS`, `GROUP BY ALL`, `FROM` first, and `generate_series` work. `filename`, several statements, views, `EXPLAIN` and `DESCRIBE` are being built.
+    - [Conveniences](workdocs/conveniences.md): all of them are built. Names from the same `SELECT`, `SELECT * EXCLUDE`, `COLUMNS`, `GROUP BY ALL` and `generate_series` are on `main`. `filename`, several statements in one call, views, `DESCRIBE` and `EXPLAIN` follow once a crash with very deep expressions is fixed.
     - [Joins by time](workdocs/joins-by-time.md): as-of joins work, also written with `LATERAL` or a subquery, take about a fifth of DuckDB's time, and need little memory if the left table is small. Joins with two inequalities, such as events that overlap with a period, are being built, and totals over them without making pairs.
-    - [JSON](workdocs/json-arrays.md): `unnest` for arrays, paths with wildcards, and making JSON. Designed.
-11. **The missing types:** `STRUCT` and `MAP`, Parquet columns with decimals of more than 18 digits, large unsigned integers, and functions with functions in them, such as `list_transform`.
+    - [JSON](workdocs/json-arrays.md): `unnest` for arrays, paths with wildcards, and making JSON. Being built.
+11. **The missing types:** first unsigned integers (Kuba), which `hash` returns in DuckDB as well, then `STRUCT` and `MAP`, Parquet columns with decimals of more than 18 digits, and functions with functions in them, such as `list_transform`.
 12. **Files in and out:**
     - `COPY TO` for Parquet, CSV and JSON, on all cores and with generated encoders.
     - Compressed CSV and JSON, folders such as `year=2024/`, and JSON files with one large array.

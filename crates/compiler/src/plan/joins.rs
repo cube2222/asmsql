@@ -1,6 +1,6 @@
 //! How the tables of a query are joined.
 
-use super::{Expr, Facts, Numbering, Type};
+use super::{Expr, Facts, Numbering, SortKey, Type};
 use crate::Origin;
 
 /// Something that has columns in a join.
@@ -81,10 +81,12 @@ pub enum JoinKind {
 /// Which match a row gets if there are several, and which rows stay without one.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BestMatch {
-    /// A number of the right side, and whether it's the largest one that's the best. If several matches have the same, it's the one that comes first in the table.
+    /// A number of the right side, and whether it's the largest one that's the best. If they are the same in everything, it's the one that comes first in the table.
     /// Rows where it's null never match.
     pub by: Expr,
     pub is_largest: bool,
+    /// If several matches have the same, the first one in this order is the best one. All of these are numbers of the right side as well.
+    pub then: Vec<SortKey>,
     /// Whether rows of the left side stay without a match, and those of the right side that aren't the best match of any row.
     pub keeps_left: bool,
     pub keeps_right: bool,
@@ -102,11 +104,11 @@ impl JoinKind {
     }
 
     /// What it needs of its sides in addition to its condition.
-    pub fn value(&self) -> Option<&Expr> {
+    pub fn values(&self) -> Vec<&Expr> {
         match self {
-            JoinKind::In(_, value) => Some(value),
-            JoinKind::Best(best) => Some(&best.by),
-            _ => None,
+            JoinKind::In(_, value) => vec![value],
+            JoinKind::Best(best) => [&best.by].into_iter().chain(best.then.iter().map(|key| &key.expr)).collect(),
+            _ => vec![],
         }
     }
 
@@ -115,7 +117,7 @@ impl JoinKind {
         match self {
             JoinKind::Mark(number) => JoinKind::Mark(input(*number)),
             JoinKind::In(number, value) => JoinKind::In(input(*number), expr(value)),
-            JoinKind::Best(best) => JoinKind::Best(Box::new(BestMatch { by: expr(&best.by), ..**best })),
+            JoinKind::Best(best) => JoinKind::Best(Box::new(BestMatch { by: expr(&best.by), then: best.then.iter().map(|key| key.map(expr)).collect(), ..**best })),
             kind => kind.clone(),
         }
     }
@@ -184,7 +186,7 @@ impl JoinTree {
         match self {
             JoinTree::Table(_) => vec![],
             JoinTree::Inner { parts, on } => parts.iter().flat_map(|part| part.exprs()).chain(on).collect(),
-            JoinTree::Other { kind, left, right, on } => [left.exprs(), right.exprs(), on.iter().chain(kind.value()).collect()].concat(),
+            JoinTree::Other { kind, left, right, on } => [left.exprs(), right.exprs(), on.iter().chain(kind.values()).collect()].concat(),
         }
     }
 

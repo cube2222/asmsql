@@ -86,6 +86,8 @@ pub struct JoinOptions {
     pub filters: KeyFilters,
     /// Whether to sort rows with the same key if a condition is about a range, even if there are few of them.
     pub always_sorts: bool,
+    /// How many rows with the same key a single thread sorts at most. See [`Building::most_for_thread`](building::Building::most_for_thread).
+    pub most_for_thread: usize,
     pub best_search: BestSearch,
     /// How many sorted rows a table needs, so that searching for the best one may use a pyramid.
     pub enough_for_pyramid: usize,
@@ -108,6 +110,7 @@ impl Default for JoinOptions {
             tables: Tables::Adaptive,
             filters: KeyFilters::Adaptive,
             always_sorts: false,
+            most_for_thread: 1 << 16,
             best_search: BestSearch::default(),
             enough_for_pyramid: 1 << 14,
             running: true,
@@ -367,7 +370,7 @@ impl<'a> Run<'a> {
 
         let without_match = |kept: Kept| if let Kept::Match(table) = kept { find(&self.stored, table).no_match() } else { 0 };
         let columns = shared.columns.iter().map(|(_, kept)| (*kept, without_match(*kept))).collect();
-        let width = plan.key.width - plan.order.is_some() as usize;
+        let width = plan.key.width - plan.order.is_some() as usize - plan.equal;
         // For aggregates over ranges, each row of one table also comes on its own, without any of the others.
         let comes_alone = joins.running.as_ref().is_some_and(|running| running.table != stage.table);
         let layout = Layout { width, texts: &plan.key.texts, columns, can_be_missing: joins.can_be_missing(stage.table) || comes_alone, only_keys: plan.only_keys, best: plan.best };

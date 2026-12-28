@@ -183,7 +183,7 @@ impl<'a> Joined<'a> {
                 _ => right,
             };
             if let Some(round) = inner.first() {
-                return round.unsupported("an outer join that also keeps rows without a match in");
+                return round.unsupported(if join.as_of.is_some() { "an `ASOF JOIN` that looks for a match in" } else { "an outer join that also keeps rows without a match in" });
             }
         }
         Ok(joined)

@@ -56,7 +56,7 @@ pub(super) use tree::simplified;
 pub(crate) use split::plan_over;
 pub(super) use tree::flat;
 
-use crate::{Bounds, Expr, Facts, Pipelines, Plan, StoredOrder, TextRange};
+use crate::{Bounds, Expr, Facts, Pipelines, Plan, SortKey, StoredOrder, TextRange};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -147,6 +147,7 @@ pub struct BestOfTable {
     /// For the columns of just this table.
     pub by: Expr,
     pub is_largest: bool,
+    pub then: Vec<SortKey>,
 }
 
 /// See [`JoinKind`](crate::JoinKind).

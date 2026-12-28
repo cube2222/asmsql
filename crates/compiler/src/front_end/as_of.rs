@@ -66,7 +66,7 @@ fn has_match_condition(words: &[(usize, String)]) -> bool {
 
 /// Such a join before anything is known about its condition.
 pub fn kind(keeps_left: bool, keeps_right: bool) -> JoinKind {
-    JoinKind::Best(Box::new(BestMatch { by: Expr::unknown(Type::Boolean), is_largest: false, keeps_left, keeps_right }))
+    JoinKind::Best(Box::new(BestMatch { by: Expr::unknown(Type::Boolean), is_largest: false, then: vec![], keeps_left, keeps_right }))
 }
 
 /// The inequalities between both sides in a condition: what each is about on the right side, and whether that has to be smaller.

@@ -24,8 +24,10 @@ pub struct StoredStage {
     /// What other tables find its rows by. It gets the rows that are left after all filters. A part of it can only be null if rows without
     /// a match are needed as well.
     pub key: KeyRows,
-    /// If it helps to sort the rows with the same key, the number to sort them by. Then it's also the last one of each key above.
+    /// If it helps to sort the rows with the same key, the number to sort them by. Then it's also in each key above, after everything else.
     pub order: Option<StoredOrder>,
+    /// How many more numbers come after that one, which say in which order rows are that have the same.
+    pub equal: usize,
     /// If a row that looks for a match here only gets one of the rows with the same key, which one, in this order.
     pub best: Option<Best>,
     /// The columns that are needed later: their numbers in the table, and their positions in the scan.
@@ -109,6 +111,9 @@ impl Joins {
         // Rows without that number never have a match either.
         let order = if best.is_some() { order.map(|by| StoredOrder { by, null: None, has_ties: true }) } else { order.and_then(|by| StoredOrder::new(by, keeps_all, &known)) };
         keys.extend(order.as_ref().map(StoredOrder::number));
+        let of_equal = if best.is_some() { self.numbers_of_equal(stage.table) } else { vec![] };
+        let equal = of_equal.len();
+        keys.extend(of_equal);
         let key = table.key_rows(&keys.iter().collect::<Vec<_>>(), &known);
         let needed = self.needed_later(stage, finished).into_iter();
         let columns: Vec<(usize, usize)> = needed.map(|number| (number, table.column(&Expr::column(number, facts.columns[number].ty)))).collect();
@@ -119,7 +124,7 @@ impl Joins {
         let has_nothing = columns.is_empty() && order.is_none() && !is_read_again;
         let is_only_there = !self.is_copied(stage.table) || self.is_only_there(stage.table) && matches.is_empty() && marks.is_empty();
         let only_keys = has_nothing && is_only_there;
-        StoredStage { scan: table.scan(), key, order, best: best.map(|(_, best)| best), columns, matches, marks, only_keys }
+        StoredStage { scan: table.scan(), key, order, equal, best: best.map(|(_, best)| best), columns, matches, marks, only_keys }
     }
 
     /// The pipelines for a stage that marks rows of a stored table.

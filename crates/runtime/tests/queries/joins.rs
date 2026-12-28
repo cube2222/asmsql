@@ -38,7 +38,7 @@ fn joining_engines(seed: u64) -> Vec<(String, Engine)> {
         options.push((format!("{tables:?} with filters {filters:?}"), joins, Filtering::AnyOrder));
     }
     // Rows with the same key are always sorted if a condition is about a range, or never.
-    let sorting = JoinOptions { rule: random_rule(seed + 20), always_sorts: true, ..default.clone() };
+    let sorting = JoinOptions { rule: random_rule(seed + 20), always_sorts: true, most_for_thread: 0, ..default.clone() };
     options.push(("always sorts".into(), sorting, Filtering::First));
     // Few different buckets, and hardly anything to tell keys apart by.
     for tables in [Tables::Keys, Tables::Hashes] {

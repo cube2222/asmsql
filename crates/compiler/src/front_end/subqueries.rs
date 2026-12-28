@@ -308,7 +308,7 @@ impl<'a> BestBy<'a> {
             return (is_plain && clauses.has_only_total()).then_some(BestBy::Extreme { value, is_largest });
         }
         let is_first = matches!(clauses.limit, Some(limit) if limit.to_string() == "1");
-        let has_key = matches!(clauses.order_by, Some(ast::OrderByKind::Expressions(keys)) if keys.len() == 1);
+        let has_key = matches!(clauses.order_by, Some(ast::OrderByKind::Expressions(keys)) if !keys.is_empty());
         (is_first && has_key).then_some(BestBy::Order)
     }
 }
@@ -334,15 +334,15 @@ impl Context<'_> {
             if look.uses(condition) { on.push(passes) } else { own.filter(passes) }
         }
         let on = on.into_iter().reduce(types::and);
-        let (value, is_largest, columns) = match by {
+        let (value, is_largest, then, columns) = match by {
             BestBy::Order => {
                 let (columns, mut sort) = clauses.outputs(&mut clauses.scope(&tables, around))?;
-                let SortKey { expr, descending, .. } = sort.swap_remove(0);
-                (expr, descending, columns)
+                let SortKey { expr, descending, .. } = sort.remove(0);
+                (expr, descending, sort, columns)
             }
             BestBy::Extreme { value, is_largest } => {
                 let value = expression(value, &mut clauses.scope(&tables, around))?;
-                (value.clone(), is_largest, vec![Output { expr: value, name: String::new() }])
+                (value.clone(), is_largest, vec![], vec![Output { expr: value, name: String::new() }])
             }
         };
         let (own_inputs, tree) = own.into_parts();
@@ -350,13 +350,14 @@ impl Context<'_> {
         *inputs = own_inputs;
         // All others are from the query around it.
         let outer_columns: BTreeSet<usize> = on.iter().flat_map(|on| on.column_numbers()).filter(|column| !own_columns.contains(column)).collect();
-        let is_number = !value.ty.is_text() && value.column_numbers().is_subset(&own_columns);
-        let Some(by) = as_of::in_range(&value.ordered(), on.as_ref(), [&outer_columns, &own_columns]).filter(|_| is_number) else {
+        let is_number = |expr: &Expr| !expr.ty.is_text() && !expr.is_fallible() && expr.column_numbers().is_subset(&own_columns);
+        let is_possible = is_number(&value) && then.iter().all(|key| is_number(&key.expr));
+        let Some(by) = as_of::in_range(&value.ordered(), on.as_ref(), [&outer_columns, &own_columns]).filter(|_| is_possible) else {
             self.only_so_far(so_far);
             *inputs = level.next_inputs();
             return Ok(None);
         };
-        Ok(Some(BestRowOf { tree, on, best: BestMatch { by, is_largest, keeps_left: false, keeps_right: false }, columns }))
+        Ok(Some(BestRowOf { tree, on, best: BestMatch { by, is_largest, then, keeps_left: false, keeps_right: false }, columns }))
     }
 }
 

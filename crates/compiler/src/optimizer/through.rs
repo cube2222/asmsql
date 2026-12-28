@@ -50,7 +50,7 @@ impl JoinTree {
                 {
                     return Some(JoinTree::Other { kind, left: Box::new(left), right: Box::new(right), on });
                 }
-                let used = used | &columns_in(on.iter().chain(kind.value()));
+                let used = used | &columns_in(on.iter().chain(kind.values()));
                 // Some rows only have the right side.
                 let nothing = BTreeSet::new();
                 let wanted = if kind.keeps_right() { &nothing } else { wanted };
@@ -83,7 +83,7 @@ impl JoinTree {
             JoinTree::Other { kind, .. } if kind.keeps_right() => None,
             JoinTree::Other { kind, left, right, on } => {
                 let (left, keys) = left.without_looked_up(table, columns, is_single)?;
-                is_free(&columns_in(on.iter().chain(kind.value()))).then(|| (JoinTree::Other { kind: kind.clone(), left: Box::new(left), right: right.clone(), on: on.clone() }, keys))
+                is_free(&columns_in(on.iter().chain(kind.values()))).then(|| (JoinTree::Other { kind: kind.clone(), left: Box::new(left), right: right.clone(), on: on.clone() }, keys))
             }
         }
     }

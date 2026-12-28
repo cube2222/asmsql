@@ -238,7 +238,7 @@ impl JoinTree {
                     return Some(left);
                 }
                 let mut conditions = conditions_of(on);
-                conditions.extend(kind.value().cloned());
+                conditions.extend(kind.values().into_iter().cloned());
                 let is_kept = is_complete(right) && !are_about(&conditions, &[left.clone(), (**right).clone()]).contains(&false);
                 Some(if is_kept { JoinTree::Other { kind: kind.clone(), left: Box::new(left), right: right.clone(), on: on.clone() } } else { left })
             }

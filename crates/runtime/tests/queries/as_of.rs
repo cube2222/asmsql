@@ -13,7 +13,7 @@ fn engines(seed: u64) -> Vec<(String, Engine)> {
     let default = JoinOptions::default();
     let mut options = vec![("default".to_string(), default.clone(), Filtering::Adaptive)];
     for (i, best_search) in [BestSearch::FromLast, BestSearch::AllAtOnce].into_iter().enumerate() {
-        options.push((format!("{best_search:?}"), JoinOptions { best_search, rule: random_rule(seed + i as u64), enough_for_pyramid: i * 1000, ..default.clone() }, Filtering::First));
+        options.push((format!("{best_search:?}"), JoinOptions { best_search, rule: random_rule(seed + i as u64), enough_for_pyramid: i * 1000, most_for_thread: (1 - i) * 100, ..default.clone() }, Filtering::First));
         options.push((format!("{best_search:?} with bad hashes"), JoinOptions { best_search, enough_for_pyramid: 0, tables: Tables::Hashes, filters: KeyFilters::Always, hash_mask: 0xc000_0000_0000_001f, ..default.clone() }, Filtering::AnyOrder));
     }
     options.extend((0..2).map(|last| (format!("table {last} comes last"), JoinOptions { rule: with_last(last), filters_early: last == 0, ..default.clone() }, Filtering::Together)));
@@ -114,7 +114,10 @@ fn random_queries(random: &mut Random) -> Queries {
         let own = format!("SELECT a.id{} FROM a ASOF {kind}JOIN b ON {on}", if only_left { "".into() } else { format!(", b.{right}") });
         queries.push((own.clone(), own));
     }
-    // Written in other ways.
+    // Written in other ways, also with an order for rows that are equally good.
+    let then = random.pick(&["", "", ", b.u DESC", ", b.id DESC", ", b.f NULLS FIRST, b.k DESC", ", b.day DESC NULLS FIRST, b.id"]);
+    let [found, numbered] = [found, numbered].map(|query| query.replace("NULLS LAST, b.id) = 1", &format!("NULLS LAST{then}, b.id) = 1")));
+    let direction = format!("{direction}{then}");
     let best = format!("SELECT * FROM b WHERE {on} ORDER BY {by} {direction} LIMIT 1");
     let of_best = |what: &str| format!("SELECT a.id, {what} FROM a LEFT JOIN {found} ON a.id = m.of_a LEFT JOIN b ON b.id = m.of_b");
     // It isn't an `ASOF JOIN` if different numbers can be the same as floats. Then it's not certain which one of several equal rows comes first.
@@ -129,7 +132,7 @@ fn random_queries(random: &mut Random) -> Queries {
             (format!("SELECT a.id, (SELECT {value} FROM b WHERE {on} ORDER BY {by} {direction} LIMIT 1) FROM a"), of_best(&format!("CASE WHEN b.id IS NOT NULL THEN {value} END")))
         }
         _ => {
-            let extreme = if direction == "DESC" { "max" } else { "min" };
+            let extreme = if direction.starts_with("DESC") { "max" } else { "min" };
             (format!("SELECT a.id, (SELECT {extreme}({by}) FROM b WHERE {on}) FROM a"), of_best(&by))
         }
     });
@@ -179,6 +182,12 @@ fn with_others() {
         "SELECT a.id, t.id, t.x FROM a ASOF JOIN (SELECT b.k, b.id, c.x FROM b JOIN c ON b.id = c.id WHERE c.x > 10) AS t ON a.k = t.k AND a.id >= t.id",
         "SELECT a.id, t.n, t.last FROM a ASOF LEFT JOIN (SELECT k, count(*) AS n, max(id) AS last FROM b GROUP BY k) AS t ON a.k = t.k AND a.id >= t.last",
         "SELECT a.id, t.id FROM a ASOF JOIN (SELECT * FROM b WHERE x > 10 UNION ALL SELECT * FROM b WHERE x < 5) AS t ON a.k = t.k AND a.id >= t.id",
+        // Both sides can be read right from the sides of a `UNION ALL`, also with functions of texts.
+        "SELECT a.id, t.id, t.n FROM a ASOF JOIN (SELECT k, id * 2 AS id, length(s) AS n FROM b UNION ALL SELECT k, id * 2 + 1, length(s) + 100 FROM c) AS t ON a.k = t.k AND a.id * 2 >= t.id",
+        "SELECT t.id, t.n, b.id FROM (SELECT k, id, length(s) AS n FROM a UNION ALL SELECT k, id + 1000, length(upper(s)) FROM c) AS t ASOF LEFT JOIN b ON b.k = t.k AND t.id >= b.id",
+        "SELECT a.id, t.n FROM a ASOF JOIN (SELECT k, length(s) AS n FROM b UNION ALL SELECT k, length(s) + x FROM c) AS t ON a.k = t.k AND a.x >= t.n",
+        "SELECT t.id, t.n, b.id FROM (SELECT k, id, length(s) AS n FROM a UNION ALL SELECT m, id + 1000, x FROM c) AS t ASOF JOIN b ON b.k = t.k AND t.n <= b.id",
+        "SELECT p.id, p.n, q.id, q.s FROM (SELECT k, id, length(s) AS n FROM a UNION ALL SELECT k, id + 1000, 7 FROM c) AS p, LATERAL (SELECT * FROM (SELECT id * 2 AS id, k, upper(s) AS s FROM b UNION ALL SELECT id * 2 + 1, k, s FROM c) AS u WHERE u.k = p.k AND u.id <= p.n ORDER BY u.id DESC LIMIT 1) AS q",
         "WITH t AS (SELECT * FROM b WHERE x > 10) SELECT p.id, q.id FROM t AS p ASOF JOIN t AS q ON p.k = q.k AND p.id > q.id",
         "SELECT a.id, c.id, t.id FROM a CROSS JOIN (SELECT * FROM c WHERE id < 5) AS c ASOF JOIN b AS t ON a.k = t.k AND a.id > t.id",
         // Conditions after the join don't change which row is the match.
@@ -197,6 +206,8 @@ fn with_others() {
         "SELECT id FROM a WHERE id IN (SELECT b.id FROM c ASOF JOIN b ON c.k = b.k AND c.id >= b.id)",
         "SELECT * FROM a ASOF JOIN b USING (k, id)",
         "SELECT * FROM a ASOF LEFT JOIN b USING (k, id)",
+        "WITH RECURSIVE r (id, n) AS (SELECT id, 0 FROM a WHERE id < 10 UNION ALL SELECT b.id, n + 1 FROM r ASOF JOIN b ON b.id > r.id AND b.x > n WHERE n < 5) SELECT * FROM r",
+        "WITH RECURSIVE r (id, n) AS (SELECT id, 0 FROM a WHERE id < 10 UNION ALL SELECT b.id, n + 1 FROM r, LATERAL (SELECT * FROM b WHERE b.k = r.id % 8 AND b.id > r.id ORDER BY b.id LIMIT 1) AS b) SELECT * FROM r",
         // It can also be several conditions in one.
         "SELECT a.id, b.id FROM a ASOF JOIN b ON a.k = b.k AND a.id BETWEEN b.id AND 20",
         "SELECT a.id, b.id FROM a ASOF JOIN b ON (a.k = b.k AND (a.id >= b.id))",
@@ -261,6 +272,8 @@ fn unsupported_as_of_joins() {
         let error = error(&format!("SELECT count(*) FROM a {join}"));
         assert!(error.contains(reason), "{join}: {error}");
     }
+    let recursion = "WITH RECURSIVE r (k, t) AS (SELECT k, t FROM a UNION ALL SELECT r.k, r.t FROM b ASOF JOIN r ON b.t > r.t) SELECT count(*) FROM r";
+    assert!(error(recursion).contains("an `ASOF JOIN` that looks for a match in `r`"), "{}", error(recursion));
     // The other way around, nothing is lost.
     assert_eq!(rows(&engine.query("SELECT count(*) FROM a ASOF JOIN b ON a.n < b.time").unwrap()), [[Some(1)]]);
     // They can still be names.

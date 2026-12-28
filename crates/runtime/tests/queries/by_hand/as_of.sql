@@ -46,3 +46,8 @@ SELECT c_name, a.o_orderdate, b.o_orderdate FROM customer JOIN orders AS a ON a.
 SELECT count(*) FROM orders AS a ASOF ANTI JOIN orders AS b ON b.o_custkey = a.o_custkey AND b.o_orderdate > a.o_orderdate
 ;
 SELECT count(*), sum(a.o_custkey) FROM orders AS a ASOF SEMI JOIN orders AS b ON b.o_custkey = a.o_custkey AND b.o_orderdate > a.o_orderdate AND b.o_totalprice > 300000
+;
+-- The last order of each customer, and what's the last one before some day, with an order for equal rows.
+SELECT c_custkey, (SELECT o_orderkey FROM orders WHERE o_custkey = c_custkey ORDER BY o_orderdate DESC, o_orderkey LIMIT 1) AS last FROM customer WHERE c_nationkey = 7
+;
+SELECT c_custkey, o.* FROM customer, LATERAL (SELECT o_orderkey, o_orderdate, o_comment FROM orders WHERE o_custkey = c_custkey AND o_orderdate < DATE '1995-01-01' ORDER BY o_totalprice DESC, o_orderkey LIMIT 1) AS o WHERE c_acctbal > 9000

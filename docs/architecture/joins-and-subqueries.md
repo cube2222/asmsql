@@ -38,14 +38,21 @@ The numbers are from [TPC-H's tables](../development.md#data-and-tools) at scale
 - **The right one:** the left one looks up its rows, and keeps those with a match, without one, or all.
 - **The left one:** the right one isn't stored, but marks the rows that it finds. Then the stored rows are read again. For outer joins, the right side can also come last, followed by the rows without a match.
 
+**`ASOF JOIN`** is a link where each row only gets its best match, such as the latest price before a trade. The rows of the right side that have the same key are sorted by time while they are stored, and a lookup finds the right one of them. From then on, it's like a key that nothing else has. ([`joins/best.rs`](../../crates/runtime/src/joins/best.rs))
+
+- **Rows are stored in the order of the table,** also within each key. So sorting them often only takes a look at whether they are in order.
+- **A search starts from where the last one with the same key ended,** because the left side is often in the order of time as well. If that turns out to be slow, a pyramid over the sorted times is faster: it has the last one of every 8, then of every 8 of these, and so on. All rows of a batch go down one level at a time.
+- **If the match also has to pass other conditions,** the lookup goes on to the next best ones until one does.
+
 ## How subqueries run
 
 In expressions, the first of these that's possible is taken:
 
 1. **A constant,** for a value or `EXISTS` that doesn't depend on the query around it.
-2. **More tables in the join,** if the subquery only chooses, calculates and filters rows. `EXISTS` becomes a link that says whether there's a match.
-3. **A table grouped by its own keys,** if only equalities connect it. `(SELECT max(y) FROM b WHERE b.k = a.k)` becomes a join with `SELECT k, max(y) FROM b GROUP BY k`.
-4. **A table for all different values that the outer rows have.** These rows are stored first, and everything in the subquery is grouped by the values.
+2. **A best match,** as in `ASOF JOIN`, if it returns the first row by something that one of its inequalities is about: `(SELECT price FROM p WHERE p.k = t.k AND p.time <= t.time ORDER BY p.time DESC LIMIT 1)`, or `max(p.time)`. The same goes for `LATERAL`.
+3. **More tables in the join,** if the subquery only chooses, calculates and filters rows. `EXISTS` becomes a link that says whether there's a match.
+4. **A table grouped by its own keys,** if only equalities connect it. `(SELECT max(y) FROM b WHERE b.k = a.k)` becomes a join with `SELECT k, max(y) FROM b GROUP BY k`.
+5. **A table for all different values that the outer rows have.** These rows are stored first, and everything in the subquery is grouped by the values.
 
 **Subqueries with an `unnest` go by [numbers](../../crates/compiler/src/front_end/numbers.rs),** and not by the lists and texts from the outer rows. Otherwise, a list would be hashed and copied once for each of its own values. Each different list gets a number, so that equal ones are only calculated once. If `EXISTS` or `IN` just look for something in a list, each row gets one instead, because [finding equal lists would take longer](../research/20261228-joins-and-subqueries.md#over-a-list-from-the-outer-row).
 
@@ -63,6 +70,7 @@ Those in `FROM` also become tables in the join, or one of their own.
 - **Bloom filter before a hash table:** share of keys found, then measured time
 - **Grouping before the lookups:** measured time
 - **Grouping by a stored row instead of its texts:** number of rows left
+- **Where to search for the best match:** measured time
 - **Reading small tables at once:** their sizes
 
 ## What's compiled at runtime
@@ -103,7 +111,8 @@ Mistakes here silently give wrong results:
 ## What it can't do well
 
 - **Memory:** stored tables have to fit into the query's limit, or it fails.
-- **Without an equality,** all pairs are compared if a condition is about both sides, [but only once](../../crates/compiler/src/optimizer/pairs.rs) if other tables would repeat them, or those within a range if the stored rows are sorted by it. That's still too many for ["the latest one before"](../benchmarks.md#where-were-slower).
+- **Without an equality,** all pairs are compared if a condition is about both sides, [but only once](../../crates/compiler/src/optimizer/pairs.rs) if other tables would repeat them, or those within a range if the stored rows are sorted by it.
+- **`ASOF JOIN` with a key and a time from different tables:** if `a.k = b.k` and `c.time >= b.time`, the join of `a` and `c` is stored first.
 - **The result of a `FULL JOIN`** is stored before others can be joined with it.
 
 ## Where things are
@@ -114,4 +123,4 @@ Mistakes here silently give wrong results:
 - `crates/compiler/src/build/`: `joins.rs`, `links.rs`, `across.rs`
 - `crates/compiler/src/finder.rs` and `crates/runtime/src/kernels.rs`: shared kernels
 - `crates/runtime/src/program.rs` runs parts, and `crates/runtime/src/joins/` stages
-- `crates/runtime/tests/queries/`: `joins.rs`, `join_order.rs`, `subqueries.rs`
+- `crates/runtime/tests/queries/`: `joins.rs`, `as_of.rs`, `join_order.rs`, `subqueries.rs`

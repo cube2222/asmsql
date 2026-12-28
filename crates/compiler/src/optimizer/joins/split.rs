@@ -361,7 +361,10 @@ impl Split {
                 self.add(left, side)?;
                 self.add(right, Some(number))?;
                 let of_right: BTreeSet<usize> = right.tables().iter().map(|input| self.numbers[input]).collect();
-                self.links[number].best = best.map(|best| BestOfTable { by: self.within(*of_right.first().expect("it has a table"), &best.by), is_largest: best.is_largest });
+                self.links[number].best = best.map(|best| {
+                    let within = |expr: &Expr| self.within(*of_right.first().expect("it has a table"), expr);
+                    BestOfTable { by: within(&best.by), is_largest: best.is_largest, then: best.then.iter().map(|key| key.map(within)).collect() }
+                });
                 for condition in self.parts_of(on) {
                     let tables = self.tables_of(&condition);
                     // The side whose rows it rules out.

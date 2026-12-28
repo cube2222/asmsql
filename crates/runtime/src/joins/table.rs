@@ -123,13 +123,14 @@ impl<'a> StoredTable<'a> {
     /// Puts together what all threads have.
     pub fn new(parts: Vec<Rows<'a>>, layout: &Layout, options: &Options, memory: &'a QueryMemory, cancel: &Cancel) -> Result<Self> {
         let Layout { width, texts, only_keys, best, .. } = *layout;
-        // If the rows are sorted, it helps to start in the order of the table. Without that, all chunks have the same number.
+        // If the rows are sorted, it helps to start in the order of the table. Otherwise, a chunk can have rows of several morsels, and the order makes no difference.
         let mut chunks: Vec<_> = parts.iter().flat_map(|part| &part.chunks).collect();
         chunks.sort_by_key(|chunk| chunk.morsel);
         let mut building = Building::new(chunks.iter().copied(), options.threads, memory, cancel);
         let chunks = chunks.iter().copied().chain(parts.iter().flat_map(|part| &part.without_key));
         let all = Building::new(chunks, options.threads, memory, cancel);
         (building.without_key, building.only_keys, building.always_sorts, building.best) = (all.rows - building.rows, only_keys, options.joins.always_sorts, best);
+        building.most_for_thread = options.joins.most_for_thread;
         if all.rows >= u32::MAX as usize {
             return Err(too_many_rows());
         }

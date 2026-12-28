@@ -2,7 +2,7 @@
 //! and conditions about a row and its match. See [`Link`](crate::Link).
 
 use super::Table;
-use crate::{Arithmetic, Best, Bounds, Column, ColumnSource, Comparison, Expr, ExprKind, Facts, Finished, Joins, Keeps, LinkKind, PairFilter, RangeEnd, RangeFilter, RowFilter, Stage, Type, optimizer::joins::{ColumnOf, JoinTable, Link, find}};
+use crate::{Arithmetic, Best, Bounds, Column, ColumnSource, Comparison, Expr, ExprKind, Facts, Finished, Joins, Keeps, LinkKind, PairFilter, RangeEnd, RangeFilter, RowFilter, SortKey, Stage, Type, optimizer::joins::{ColumnOf, JoinTable, Link, find}};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// How the matches in a table are copied, if it's not just all of them.
@@ -129,9 +129,22 @@ impl Joins {
     }
 
     /// If a row only gets the best match in a table, by what its rows are sorted for that, and which one it is then.
-    pub(super) fn best_of(&self, table: usize) -> Option<(Expr, Best)> {
+    pub(crate) fn best_of(&self, table: usize) -> Option<(Expr, Best)> {
         let best = self.links.iter().find(|link| link.right == table)?.best.as_ref()?;
         Some((without_offset(&best.by).0.clone(), if best.is_largest { Best::Last } else { Best::First }))
+    }
+
+    /// If several rows have the same number there, the numbers that say which one is the best. It's the first one if these grow, and none of them is ever null.
+    pub(super) fn numbers_of_equal(&self, table: usize) -> Vec<Expr> {
+        let Some(best) = self.links.iter().find(|link| link.right == table).and_then(|link| link.best.as_ref()) else { return vec![] };
+        let numbers = |key: &SortKey| {
+            let number = key.expr.clone().ordered().cast(Type::Int64);
+            // That's never too large.
+            let number = if key.descending { Expr::arithmetic(Arithmetic::Subtract, Expr::constant(-1, Type::Int64), number, Type::Int64) } else { number };
+            let [null, other] = [!key.nulls_first, key.nulls_first].map(|is_last| Expr::constant(is_last as i64, Type::Int64));
+            [Expr::case(key.expr.clone().is_null(), null, other), Expr::case(key.expr.clone().is_null(), Expr::constant(0, Type::Int64), number)]
+        };
+        best.then.iter().flat_map(numbers).collect()
     }
 
     /// The columns that a link needs of its sides apart from its keys. If the right side is sorted, the order says enough about the condition for that.

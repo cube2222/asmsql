@@ -78,6 +78,45 @@ If only `count`, or `sum` and `avg` of whole numbers and decimals are needed, no
 - With few and many keys, sorted and shuffled files, one very long interval, and all rows overlapping.
 - The usual joins must not get slower.
 
+## Results
+
+### Step 1, on 2026-12-28
+
+**How it runs** is in the [architecture](../architecture/joins-and-subqueries.md#how-a-join-runs) now. In ms, the best of 3, with the whole process and next to other jobs. The CPU time of all threads hardly depends on these jobs.
+
+| | DuckDB | CPU time | Ours | CPU time |
+|---|---|---|---|---|
+| 10M trades, the latest of 10M prices | 647 | 2,562 | 111 | 351 |
+| The same, trades shuffled | 675 | 2,718 | 162 | 669 |
+| The same, prices shuffled | 671 | 2,736 | 141 | 549 |
+| The same, both shuffled | 703 | 2,879 | 221 | 895 |
+| Without a key | 353 | 1,247 | 99 | 367 |
+| Without a key, trades shuffled | 550 | 1,782 | 258 | 874 |
+| 3M different keys | 711 | 2,521 | 212 | 711 |
+| 10M trades, the rate of 31,000 days | 449 | 1,405 | 40 | 128 |
+| 1,000 trades, 10M prices | 357 | 1,147 | 70 | 182 |
+| The same with `LATERAL` and `LIMIT 1` | 134 | 376 | 59 | 164 |
+| `max(time)` before each of 10M trades, as a subquery | - | - | 165, before it was 3,200 | - |
+
+The usual joins take as long as before. Of 11 that we compared, 10 had the same CPU time within about 3%, and the sessions that overlap for the same user took 13% less.
+
+**What we tried, in CPU time for all 10M rows:**
+
+- **Not sorting what's in order:** 351 instead of 549 ms, compared with the same prices shuffled. For that, each thread's rows are put back into the order of the table. Finding out that there's nothing to sort takes about as long as reading the numbers once.
+- **Searching from the last match** takes about 6 ns for each row if both are in order.
+- **For all rows of a batch at once,** splitting the range in half each time took 85 ns with 1,000 keys, and 140 without a key. With a pyramid that compares 8 numbers at once, the whole query took 669 instead of 1,294 ms, and 901 instead of 1,781. It's only built if the first way takes more than 15 ns, because it costs about 5% otherwise.
+- **Skipping what's too late** also works for all other joins with inequalities, and in both directions. It goes by what's known before anything is read, and by filters. With `t.time < '2026-01-04'`, a tenth of the trades, the first query takes 44 ms instead of 351. In the queries above, nothing can be skipped.
+
+**Choices:**
+
+- `MATCH_CONDITION` keeps rows without a match, because that's how Snowflake does it.
+- Other conditions in `ON` decide what can be a match, also those about both sides, such as `a.x <> b.x`. That's the same in DuckDB.
+- By text, it's an error. So it is if the right side has nanoseconds and the left one doesn't, because several times could then count as the same one.
+- With `LIMIT 1` but without an inequality, a subquery is grouped now, and not sorted anymore. For the latest of 10M prices for each of 1,000 symbols, that's 98 instead of 208 ms of CPU time, and 168 instead of 555 MB.
+- `ORDER BY time DESC, id DESC LIMIT 1` is an as-of lookup as well. If one of the keys is a text, or can fail, all pairs are still made.
+
+**What's left:** if the key comes from one table and the time from another one, as in `lineitem JOIN orders ... ASOF JOIN prices`, the first two are joined and stored before. A lookup that gets its numbers from several tables would avoid that.
+
 ## Tests
 
 - Random tables and conditions, compared with DuckDB, and with a simple version that compares all pairs. All ways have to be forced with an option, since tests are small.
@@ -86,7 +125,7 @@ If only `count`, or `sum` and `avg` of whole numbers and decimals are needed, no
 
 ## Steps
 
-1. As-of lookups with their syntax, and the other ways to write them
+1. As-of lookups with their syntax, and the other ways to write them: done
 2. The other way around, and the choice between the two
 3. The pyramid for two inequalities
 4. Totals without pairs

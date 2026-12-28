@@ -295,6 +295,12 @@ impl Keys {
         Some(self.of_group(number))
     }
 
+    /// The same for an expression that's written like a key.
+    pub fn find_written(&self, expr: &ast::Expr, table: &TableScope) -> Option<Expr> {
+        let written = table.with_places(expr);
+        self.written.iter().position(|other| *other == written).map(|number| self.of_group(number))
+    }
+
     /// Whether a key can be missing in some of the groups, so that it's null there.
     pub fn can_be_missing(&self) -> bool {
         self.sets.len() > 1

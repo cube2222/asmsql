@@ -65,7 +65,9 @@ impl Query {
     pub fn only(&self, set: &KeySet) -> (Query, Vec<Expr>) {
         let key = |(number, key): (usize, &Expr)| set.iter().position(|other| *other == number).map_or(Expr::null(key.ty), |position| Expr::column(position, key.ty));
         let aggregates = self.aggregates.iter().enumerate().map(|(number, aggregate)| Expr::column(set.len() + number, aggregate.ty()));
-        let columns: Vec<Expr> = self.keys.iter().enumerate().map(key).chain([missing_keys(self.keys.len(), set)]).chain(aggregates).collect();
+        // Without several sets, there's no column for that.
+        let missing = (!self.sets.is_empty()).then(|| missing_keys(self.keys.len(), set));
+        let columns: Vec<Expr> = self.keys.iter().enumerate().map(key).chain(missing).chain(aggregates).collect();
         let query = Query {
             keys: set.iter().map(|number| self.keys[*number].clone()).collect(),
             sets: vec![],

@@ -38,8 +38,7 @@ impl Planner<'_> {
         is_better
     }
 
-    /// Brings joins into the form that everything else expects: no side without a table, and no [`JoinKind::In`] that can be null. Those that can't be null stay in the
-    /// plan, and [`Split::new`] makes a simpler join of them each time.
+    /// Brings joins into the form that everything else expects: no side without a table, and no [`JoinKind::In`].
     pub(in crate::optimizer) fn prepare_joins(&mut self, number: usize) -> bool {
         if self.states[number].connections.is_some() {
             return false;
@@ -49,6 +48,8 @@ impl Planner<'_> {
         if let Some(without) = plan.without_nullable_in() {
             (plan, is_better) = (without, true);
         }
+        // Something may only be known not to be null as long as its table isn't the result of another query. So this can't wait.
+        is_better |= plan.replace_in();
         if is_better {
             self.set_plan(number, plan);
         }
@@ -76,6 +77,13 @@ impl Plan {
         let before = inputs.len();
         tree.add_rows(inputs);
         inputs.len() > before
+    }
+
+    /// If something that's `IN` another table is never null, or if that's as good as false, its value is just one more condition. Returns whether there was one.
+    fn replace_in(&mut self) -> bool {
+        let Plan::Join { tree, .. } = self.source_mut() else { return false };
+        let marks = tree.with_marks();
+        std::mem::replace(tree, marks) != *tree
     }
 
     /// Splits joins that say whether something is `IN` another table, if that can be null: one says whether there's a match, and others
@@ -219,6 +227,19 @@ impl JoinTree {
             JoinTree::Other { left, right, .. } => {
                 left.replace(tables, other);
                 right.replace(tables, other);
+            }
+        }
+    }
+
+    /// The same for a tree where none of them has to be told apart from false. See [`Plan::replace_in`].
+    fn with_marks(&self) -> JoinTree {
+        match self {
+            JoinTree::Table(_) => self.clone(),
+            JoinTree::Inner { parts, on } => JoinTree::Inner { parts: parts.iter().map(|part| part.with_marks()).collect(), on: on.clone() },
+            JoinTree::Other { kind, left, right, on } => {
+                let (left, right) = (Box::new(left.with_marks()), Box::new(right.with_marks()));
+                let (kind, on) = kind.clone().as_mark(on.clone());
+                JoinTree::Other { kind, left, right, on }
             }
         }
     }

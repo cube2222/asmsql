@@ -11,7 +11,7 @@
 //! their [numbers](crate::front_end::numbers).
 
 use super::{Planner, duplicates::{Join, all, columns_in}, joins::equal_sides};
-use crate::{Expr, ExprKind, JoinKind, JoinTree, plan::conditions_of};
+use crate::{Expr, JoinKind, JoinTree, plan::conditions_of};
 use std::collections::BTreeSet;
 
 /// Says whether each row has at most one match in a table.
@@ -19,42 +19,29 @@ type IsSingle<'a> = dyn Fn(&JoinTree, &[Expr]) -> bool + 'a;
 
 impl Planner<'_> {
     pub(super) fn look_through_keys(&mut self, number: usize) -> bool {
-        self.change_tree(number, |planner, join| join.tree.through_keys(join, &join.used, &BTreeSet::new(), &|right, on| planner.has_one_match(join, right, on)))
+        self.change_tree(number, |planner, join| join.tree.through_keys(join, &join.used, &|right, on| planner.has_one_match(join, right, on)))
     }
 }
 
 impl JoinTree {
-    /// `used` are the columns that something further out needs, and those in `wanted` have to be true there. `None` if nothing changes.
-    fn through_keys(&self, join: &Join, used: &BTreeSet<usize>, wanted: &BTreeSet<usize>, is_single: &IsSingle) -> Option<JoinTree> {
+    /// `used` are the columns that something further out needs. `None` if nothing changes.
+    fn through_keys(&self, join: &Join, used: &BTreeSet<usize>, is_single: &IsSingle) -> Option<JoinTree> {
         match self {
             JoinTree::Table(_) => None,
             JoinTree::Inner { parts, on } => {
                 let used = used | &columns_in(on);
-                let columns = conditions_of(on).into_iter().filter_map(|condition| if let ExprKind::Column(column) = condition.kind { Some(column) } else { None });
-                let wanted = wanted | &columns.collect();
-                let new: Vec<Option<JoinTree>> = parts.iter().map(|part| part.through_keys(join, &used, &wanted, is_single)).collect();
+                let new: Vec<Option<JoinTree>> = parts.iter().map(|part| part.through_keys(join, &used, is_single)).collect();
                 let is_changed = new.iter().any(Option::is_some);
                 is_changed.then(|| JoinTree::Inner { parts: new.into_iter().zip(parts).map(|(new, part)| new.unwrap_or_else(|| part.clone())).collect(), on: on.clone() })
             }
             JoinTree::Other { kind, left, right, on } => {
-                let only_matches = match kind {
-                    JoinKind::Semi | JoinKind::Anti | JoinKind::Mark(_) => Some((kind.clone(), on.clone())),
-                    // If it has to be true, null is as good as false. Then the value is one more condition.
-                    JoinKind::In(input, value) if wanted.contains(&join.numbering.columns_of(*input).start) => {
-                        Some((JoinKind::Mark(*input), all(conditions_of(on).into_iter().chain([value.clone()]).collect())))
-                    }
-                    _ => None,
-                };
-                if let Some((kind, on)) = only_matches
-                    && let Some((left, right, on)) = through_key(join, used, [left, right], &on, is_single)
+                if let JoinKind::Semi | JoinKind::Anti | JoinKind::Mark(_) = kind
+                    && let Some((left, right, on)) = through_key(join, used, [left, right], on, is_single)
                 {
-                    return Some(JoinTree::Other { kind, left: Box::new(left), right: Box::new(right), on });
+                    return Some(JoinTree::Other { kind: kind.clone(), left: Box::new(left), right: Box::new(right), on });
                 }
                 let used = used | &columns_in(on.iter().chain(kind.values()));
-                // Some rows only have the right side.
-                let nothing = BTreeSet::new();
-                let wanted = if kind.keeps_right() { &nothing } else { wanted };
-                let [new_left, new_right] = [(left, wanted), (right, &nothing)].map(|(side, wanted)| side.through_keys(join, &used, wanted, is_single));
+                let [new_left, new_right] = [left, right].map(|side| side.through_keys(join, &used, is_single));
                 if new_left.is_none() && new_right.is_none() {
                     return None;
                 }

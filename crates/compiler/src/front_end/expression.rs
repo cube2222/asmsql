@@ -146,12 +146,16 @@ impl<'a> Scope<'a> for GroupScope<'a> {
                 let key = self.keys.find(expr, &column, &self.table).or_else(|| self.fetched(&column));
                 key.ok_or_else(|| Error::NotGrouped(expr.to_string())).map(Some)
             }
-            // Contains aggregates if this fails.
-            _ => Ok(expression(expr, &mut self.table).ok().and_then(|value| {
-                let key = self.keys.find(expr, &value, &self.table)?;
-                // Constants stay constants, also if one is a key.
-                Some(if types::constant(&value).is_some() && !self.keys.can_be_missing() { value } else { key })
-            })),
+            _ => Ok(match expression(expr, &mut self.table) {
+                Ok(value) => self.keys.find(expr, &value, &self.table).map(|key| {
+                    // Constants stay constants, also if one is a key.
+                    if types::constant(&value).is_some() && !self.keys.can_be_missing() { value } else { key }
+                }),
+                // No more subqueries can be joined with the rows by now. The table still knows those in keys, but not if one is a constant in the end.
+                Err(_) if subqueries::is_about_subquery(expr) => self.keys.find_written(expr, &self.table),
+                // It has aggregates.
+                Err(_) => None,
+            }),
         }
     }
 

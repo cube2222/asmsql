@@ -123,6 +123,17 @@ impl JoinKind {
     }
 }
 
+impl JoinKind {
+    /// The same join and its condition, but without a [`JoinKind::In`]. That's possible if its value can't be null, or if null is as good as false: then it's just one
+    /// more condition.
+    pub fn as_mark(self, on: Option<Expr>) -> (JoinKind, Option<Expr>) {
+        match self {
+            JoinKind::In(input, value) => (JoinKind::Mark(input), on.into_iter().chain([value]).reduce(Expr::and)),
+            kind => (kind, on),
+        }
+    }
+}
+
 impl JoinTree {
     /// The inputs that are tables, in the order in which they come.
     pub fn tables(&self) -> Vec<usize> {

@@ -5,9 +5,9 @@
     scripts/heavy.sh scripts/random_tests.py 5 expressions:: joins::   # only tests with one of these in their name
 
 - Each test runs in a process of its own, with another `RANDOM_SEED` each time. All of them run once, and quick ones run more often after that. But they don't get as much
-  time in total as those that take long.
+  time in total as those that take long. Tests that make up whole queries get the most, see `MORE_TIME`.
 - Tests that never ask for a random number only run once.
-- If a test tries each query in several ways, such as with other options, these runs only take the usual one and a few others. See `some_of` in `crates/random/`.
+- If a test tries each query in several ways, such as with other options, these runs only take the usual one and one or two others. See `some_of` in `crates/random/`.
 - How many run at the same time depends on the memory limit. With `ALONE=1`, that's as many as there are cores.
 - It works with copies of the test programs, so the next build can start while it runs.
 - At the end, `target/random-tests/times.txt` has the runs, time and memory of each test, and the folder has the whole output of each failure.
@@ -20,6 +20,12 @@ ROOT = Path(__file__).resolve().parent.parent
 LOGS = ROOT / "target/random-tests"
 # These are about fixed queries on large data, or only for other tests.
 LEFT_OUT = ["by_hand::", "tpcds::", "real_files::", "child"]
+# How many times as many runs as others these get. They make up whole queries, and most wrong results were in subqueries.
+MORE_TIME = {
+    "subqueries::random": 12,
+    **dict.fromkeys(["joins::random", "needed_rows::", "needed_values::random", "expressions::random", "recursion::random", "sets::random", "windows::random"], 4),
+    **dict.fromkeys(["lists::random_lists", "json_values::random", "best_rows::random", "pairs::random"], 4),
+}
 # A test that needs more than this is stopped, and counts as failed. The memory is in GB.
 MOST_SECONDS, MOST_MEMORY = 1200, 3.0
 # Those that still run this long after the end are stopped, and don't count.
@@ -35,6 +41,7 @@ class Test:
         self.command = f"cargo test --workspace {arguments} -- --exact {name}"
         self.runs = self.failures = self.seconds = self.expected = self.memory = 0
         self.is_random = True
+        self.weight = next((weight for part, weight in MORE_TIME.items() if part in name), 1)
 
 
 def build(*arguments):
@@ -136,7 +143,7 @@ def main():
                 run.finish()
             started = lambda test: sum(run.test is test for run in running)
             # Something between the same time for all tests, and the same number of runs.
-            share = lambda test: (test.runs + started(test)) * max(test.seconds / max(test.runs, 1), 0.01) ** 0.5
+            share = lambda test: (test.runs + started(test)) * max(test.seconds / max(test.runs, 1), 0.01) ** 0.5 / test.weight
             possible = [test for test in tests if test.is_random and (test.runs or not started(test))]
             if len(running) < count and possible and time.time() < end:
                 test = min(possible, key=share)

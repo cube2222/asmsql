@@ -935,6 +935,12 @@ fn values_in_all_places() {
         "SELECT x FROM a WHERE NOT EXISTS (SELECT k FROM b GROUP BY k HAVING count(*) > 100)",
         "SELECT EXISTS (SELECT * FROM b LIMIT 0), EXISTS (SELECT count(*) FROM b WHERE false), EXISTS (SELECT x FROM b ORDER BY x OFFSET 3)",
         "SELECT CASE WHEN EXISTS (SELECT 1 FROM b WHERE k = 100) THEN 1 ELSE 0 END, count(*) FROM a",
+        // Whether `id` is `IN` something is never null, also not in a table that only has to have a match, or one that runs on its own.
+        "SELECT count(DISTINCT a.k) FROM a JOIN (SELECT CASE WHEN id IN (SELECT id FROM c) THEN x + x ELSE x END AS n FROM b) AS t ON a.k = t.n",
+        "SELECT DISTINCT a.k FROM a JOIN (SELECT CASE WHEN id IN (SELECT id FROM c) THEN x + 5 ELSE x END AS n FROM b) AS t ON a.k < t.n",
+        "SELECT a.id, u.n FROM a, LATERAL (SELECT a.y AS n FROM (SELECT CASE WHEN concat(s, s) <= s THEN id ELSE 13 END AS n FROM b) AS t JOIN d ON t.n = d.k WHERE t.n NOT IN (SELECT 1 FROM c) GROUP BY d.s) AS u",
+        // Lists that are only made of aggregates once there are groups.
+        "SELECT x FROM a GROUP BY x HAVING ARRAY[2, 3] < ARRAY[sum(x), 1]",
     ]);
 }
 
@@ -1163,6 +1169,10 @@ fn tables_that_use_the_ones_before() {
         "SELECT a.id, s.x, t.y FROM a, LATERAL (SELECT a.x + 1 AS x) AS s, LATERAL (SELECT s.x * 2 AS y) AS t".into(),
         "SELECT a.k, sum(s.n) FROM a, LATERAL (SELECT count(*) AS n FROM b WHERE b.k = a.k) AS s GROUP BY a.k HAVING sum(s.n) > 2".into(),
         "SELECT a.id, s.id FROM a JOIN c ON a.k = c.k, LATERAL (SELECT id FROM b WHERE b.k = c.k AND b.m = a.m) AS s".into(),
+        // The innermost one uses the table before it, and also the outermost query. In between, there's one that could be a part of the query around it.
+        "SELECT id FROM a WHERE EXISTS (SELECT * FROM b, LATERAL (SELECT c.x FROM c, LATERAL (SELECT max(d.x) AS x FROM d WHERE d.m = c.m AND d.x < a.x) AS u WHERE u.x > c.x) AS v WHERE v.x = b.x)".into(),
+        "SELECT id, (SELECT count(*) FROM b, LATERAL (SELECT c.x FROM c, LATERAL (SELECT x FROM d WHERE d.m = c.m AND d.x < a.x ORDER BY x, id LIMIT 1) AS u) AS v WHERE v.x = b.x) FROM a".into(),
+        "SELECT id, (SELECT count(*) FROM b, (SELECT c.x FROM c JOIN LATERAL (SELECT max(d.x) AS x FROM d WHERE d.m = c.m AND d.x < a.x) AS u ON u.x = c.k) AS v WHERE v.x = b.x) FROM a".into(),
     ]);
     compare_fixed("lateral", &queries.iter().map(String::as_str).collect::<Vec<_>>());
 }
@@ -1260,6 +1270,10 @@ fn connected_by_equalities() {
         "SELECT id FROM a WHERE EXISTS (SELECT * FROM b WHERE b.k = a.k AND b.x > (SELECT avg(x) FROM c WHERE c.k = b.k))",
         "SELECT id FROM (SELECT * FROM a WHERE EXISTS (SELECT * FROM b WHERE b.k = a.k)) AS q WHERE x > (SELECT min(x) FROM c WHERE c.k = q.k)",
         "SELECT q.id, c.id FROM (SELECT id, k, (SELECT max(x) FROM b WHERE b.k = a.k) AS most FROM a) AS q JOIN c ON q.k = c.k WHERE most > c.x",
+        // The side with something from outside can also be about the table in there.
+        "SELECT id, (SELECT max(b.x) FROM b WHERE b.k = CASE WHEN EXISTS (SELECT * FROM c WHERE c.x < b.id) THEN a.k ELSE a.m END) FROM a",
+        "SELECT id FROM a WHERE EXISTS (SELECT * FROM b WHERE a.k + (SELECT count(*) FROM c WHERE c.k = b.m) = b.k)",
+        "SELECT id FROM a WHERE EXISTS (SELECT * FROM b WHERE b.k = a.k + (SELECT count(*) FROM c WHERE c.x > 9))",
     ]);
 }
 

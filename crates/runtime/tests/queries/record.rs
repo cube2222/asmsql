@@ -127,7 +127,8 @@ fn two_inequalities_and_periods() {
             }
         }
     }
-    let without_key = said("SELECT count(*) FROM many JOIN more ON many.x < more.x AND more.k < many.k");
+    // An addition that can't be too large, going by the statistics, is no reason to compare all pairs.
+    let without_key = said("SELECT count(*) FROM many JOIN more ON many.x < more.x + 10 AND more.k < many.k");
     assert!(without_key.contains("sorted for two inequalities"), "{without_key}");
 }
 

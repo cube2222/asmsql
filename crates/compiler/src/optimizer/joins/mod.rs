@@ -451,7 +451,7 @@ mod tests {
 
     #[test]
     fn conditions_are_split() {
-        let conditions = "a.x = b.x AND b.x = c.x AND b.y = c.y AND a.y = 5 AND a.y < c.z AND a.z + 1 > a.x AND c.x = c.z AND c.y = b.z AND 1 = 1";
+        let conditions = "a.x = b.x AND b.x = c.x AND b.y = c.y AND a.y = 5 AND a.y < c.z AND a.z + 9223372036854775000 > a.x AND c.x = c.z AND c.y = b.z AND 1 = 1";
         let joins = joins(&format!("a, b, c WHERE {conditions}"), &[("a", 10), ("b", 10), ("c", 10)]);
         let keys: Vec<Vec<(usize, usize)>> = joins.keys.iter().map(|key| key.of.iter().map(|(table, expr)| (*table, expr.column_number())).collect()).collect();
         // `b` has two columns in the second one, so that these also have to be the same.
@@ -515,7 +515,7 @@ mod tests {
     /// They are checked where they meet for the first time.
     #[test]
     fn conditions_about_several_tables() {
-        let from = "a, b, c, d WHERE a.x = b.x AND b.y = c.y AND c.z = d.z AND a.z < b.z AND a.y < d.y AND a.z * d.x * d.z > 7";
+        let from = "a, b, c, d WHERE a.x = b.x AND b.y = c.y AND c.z = d.z AND a.z < b.z AND a.y < d.y AND a.z * d.x * d.z * d.z * d.z * d.z * d.z > 7";
         let joins = joins(from, &[("a", 10), ("b", 20), ("c", 30), ("d", 40)]);
         let stages = joins.smallest_first(&[], None, &Sizes(&joins));
         assert_eq!(stages.iter().map(|stage| stage.table).collect::<Vec<_>>(), [0, 1, 2, 3]);
@@ -531,7 +531,7 @@ mod tests {
         assert_eq!(joins.stored_stage(&stages[2], &done).scan.filters.len(), 0);
         finish(&joins, &stages[2], 1, &mut done);
         let last = joins.last_stage(&stages[3], &done, u32::MAX, true, None).unwrap();
-        // It finds the row of `a` through those of the two between them. The last condition can fail, so it comes at the very end.
+        // It finds the row of `a` through those of the two between them. The last condition can fail, because the product can be too large. So it comes at the very end.
         let matches = last.scan.joined.iter().filter(|column| matches!(column.value, JoinedValue::Match { .. })).count();
         assert_eq!((last.scan.filters.len(), matches, last.scan.joined.len(), last.pipelines.scan.filters.len()), (1, 2, 3, 1));
     }

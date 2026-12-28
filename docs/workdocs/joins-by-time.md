@@ -150,19 +150,19 @@ Only reading the three columns of the prices already takes 68 ms and 164 MB. So 
 
 ### Step 3, on 2026-12-28
 
-**How it runs** is in the [architecture](../architecture/joins-and-subqueries.md#how-a-join-runs). CPU time in ms, next to other jobs, with DuckDB 2.0.1:
+**How it runs** is in the [architecture](../architecture/joins-and-subqueries.md#how-a-join-runs). CPU time in ms, next to other jobs, with DuckDB 2.0.1 and DataFusion 56:
 
-| | DuckDB | Before | Now |
-|---|---|---|---|
-| 10M trades, the valid one of 240,000 rates | 7,602 | 1,787 | 221 |
-| The same, and one more rate for each symbol is always valid | 7,836 | 1,801 | 400 |
-| The same, with `valid_to IS NULL OR t < valid_to` | 9,245 | 2,312 | 226 |
-| 5M sessions that overlap for the same user | 4,357 | 1,275 | 753 |
-| 5M sessions during 2,000 incidents, without a key | 4,665 | 4,689 | 222 |
-| The same, and one more incident lasts all month | 65,051 | 4,764 | 286 |
-| `EXISTS` for these sessions | 20,647 | 4,469 | 222 |
-| 300,000 rows with `a.salary > b.salary AND a.tax < b.tax` | 189 | 35,070 | 51 |
-| All rows of a key overlap, 250M pairs | 2,387 | 234 | 414 |
+| | DuckDB | DataFusion | Before | Now |
+|---|---|---|---|---|
+| 10M trades, the valid one of 240,000 rates | 7,602 | 11,242 | 1,787 | 221 |
+| The same, and one more rate for each symbol is always valid | 7,836 | - | 1,801 | 400 |
+| The same, with `valid_to IS NULL OR t < valid_to` | 9,245 | - | 2,312 | 226 |
+| 5M sessions that overlap for the same user | 4,357 | 18,271 | 1,275 | 753 |
+| 5M sessions during 2,000 incidents, without a key | 4,665 | 7,983 | 4,689 | 222 |
+| The same, and one more incident lasts all month | 65,051 | 7,948 | 4,764 | 286 |
+| `EXISTS` for these sessions | 20,647 | - | 4,469 | 222 |
+| 300,000 rows with `a.salary > b.salary AND a.tax < b.tax` | 189 | more than 34,000 | 35,070 | 51 |
+| All rows of a key overlap, 250M pairs | 2,387 | - | 234 | 414 |
 
 - **The smaller table is stored** for every kind of join, also without a key.
 - **The last one got slower.** If nearly all pairs in a range match, there's nothing to skip, and most of the time goes to the pairs themselves.
@@ -173,6 +173,7 @@ Only reading the three columns of the prices already takes 68 ms and 164 MB. So 
 - **With a third inequality,** such as `a.id < b.id`, the choice of two matters. For `b.id > a.id AND b.ended > a.started`, half of all rows pass. So the table collects all of these numbers, and once its rows are there, a sample of 2,048 says which ones grow together. If a start is larger, so is the end, but an id may say nothing about either.
 - **For `EXISTS`,** if the smaller side is stored, each of its rows only has to be found once. So it's taken out of a copy of the pyramid after that. With 50,000 rows that all overlap with each of a million others, that's 22 ms.
 - **`valid_to IS NULL OR t < valid_to`** is a single inequality if null counts as the largest number. That works if another condition already rules out rows without a `t`.
+- **Numbers of 64 bits with an offset,** such as `a.ts < b.ts + 300` for unix timestamps. An addition like that could be too large, so it was only checked at the end, for all pairs. If the statistics of the file rule that out, no plan can fail, and it's a condition like any other. For sessions during incidents, that's 235 instead of 6,517 ms of CPU time, and DuckDB takes 4,534.
 - **The first inequality is searched like in as-of joins,** from the last match or with the pyramid from step 1. For small tables, one simple search after the other turned out to be the fastest.
 
 **Not done:** a pyramid over the smallest numbers as well, which would find whole blocks that match. And as-of lookups with a second inequality still try one row after the other.

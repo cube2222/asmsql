@@ -238,7 +238,7 @@ impl Joins {
     /// If a condition says that a number of a table is larger or smaller than something else, what it says.
     pub(crate) fn end(&self, condition: &Expr, table: usize) -> Option<End> {
         let ExprKind::Compare { op, left, right } = &condition.kind else { return None };
-        if matches!(op, Comparison::Eq | Comparison::Ne) || left.ty.is_text() || condition.is_fallible() || condition.has_made() {
+        if matches!(op, Comparison::Eq | Comparison::Ne) || left.ty.is_text() || self.can_fail(condition) || condition.has_made() {
             return None;
         }
         let is_own = |expr: &Expr| expr.column_numbers().into_iter().map(|column| self.columns[column] == ColumnOf::Table(table)).collect::<Vec<_>>();

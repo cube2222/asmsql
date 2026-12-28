@@ -9,15 +9,11 @@ use compiler::{
 };
 use std::{ffi::c_void, fmt::Debug, ops::Range, ptr::null_mut};
 
-/// SplitMix64.
 struct Random(u64);
 
 impl Random {
     fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e3779b97f4a7c15);
-        let z = (self.0 ^ self.0 >> 30).wrapping_mul(0xbf58476d1ce4e5b9);
-        let z = (z ^ z >> 27).wrapping_mul(0x94d049bb133111eb);
-        z ^ z >> 31
+        random::next(&mut self.0)
     }
 
     fn below(&mut self, n: usize) -> usize {

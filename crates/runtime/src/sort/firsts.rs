@@ -45,10 +45,7 @@ mod tests {
     #[test]
     fn the_first_rows_of_each_group_stay() {
         let mut state = 1u64;
-        let mut random = |below: u64| {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            (state >> 33) % below
-        };
+        let mut random = |below: u64| random::next(&mut state) % below;
         for (words, bits, key_bits) in [(1, 8, 40), (1, 0, 20), (2, 64, 100), (2, 70, 128), (3, 5, 64), (5, 66, 130)] {
             for (rows, groups, most) in [(0, 1, 1), (1, 1, 5), (3000, 4, 2), (3000, 200, 1), (100_000, 30, 7), (100_000, 3, 40_000)] {
                 let of = FirstOfGroups { bits, texts: 0, rows: most };

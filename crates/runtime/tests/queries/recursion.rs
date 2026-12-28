@@ -1002,10 +1002,8 @@ fn as_values(tables: &[Vec<TestColumn>]) -> String {
 /// but that isn't certain. So this only prints these queries, to try them in PostgreSQL.
 #[test]
 fn random_and_endless() {
-    let number = |name: &str, usual: u64| std::env::var(name).map_or(usual, |value| value.parse().unwrap());
-    let (seed, sets) = (number("SUBQUERY_SEED", 1), number("SUBQUERY_SETS", 4));
     let (mut results, mut errors, mut others, mut suspicious) = (0, 0, 0, vec![]);
-    for seed in seed..seed + sets {
+    for seed in random::seeds("SUBQUERY_SEED", "SUBQUERY_SETS", 4) {
         let mut random = Random(seed);
         let tables = random_tables(&mut random);
         let mut engine = Engine::new(Options { threads: 2, query_memory: 4 << 20, ..Default::default() });

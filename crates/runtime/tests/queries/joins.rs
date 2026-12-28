@@ -918,10 +918,8 @@ fn pairs_that_nobody_needs() {
 
 /// `JOIN_SEED` and `JOIN_SETS` are for longer hunts. With `JOIN_SQL`, it's only this query over the tables of a seed.
 fn check_random(name: &str, sets: u64, query: &dyn Fn(&[Size], &mut Random) -> JoinQuery) {
-    let number = |name: &str, usual: u64| std::env::var(name).map_or(usual, |value| value.parse().unwrap());
-    let (seed, sets) = (number("JOIN_SEED", 1), number("JOIN_SETS", sets));
     let (mut rows, mut empty) = (0, 0);
-    for seed in seed..seed + sets {
+    for seed in random::seeds("JOIN_SEED", "JOIN_SETS", sets) {
         let mut random = Random(seed);
         let different = *random.pick(&[4, 40, 400, 4000]);
         let mut sizes: Vec<Size> = NAMES.iter().map(|_| Size::random(different, &mut random)).collect();
@@ -1060,7 +1058,7 @@ fn few_groups_of_many_pairs() {
 #[test]
 fn aggregates_over_ranges() {
     let mut found = 0;
-    for seed in 1..=12 {
+    for seed in random::seeds("JOIN_SEED", "JOIN_SETS", 12) {
         let mut random = Random(seed);
         let different = *random.pick(&[2, 20, 400]);
         let mut sizes: Vec<Size> = NAMES.iter().map(|_| Size::random(different, &mut random)).collect();

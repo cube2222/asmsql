@@ -156,10 +156,7 @@ mod tests {
     #[test]
     fn the_best_rows_stay() {
         let mut state = 1u64;
-        let mut random = |below: u64| {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            (state >> 33) % below
-        };
+        let mut random = |below: u64| random::next(&mut state) % below;
         let memory = QueryMemory::new(1 << 30);
         for ties in [Ties::InOrder, Ties::Same, Ties::One] {
             for (groups, keys, rows) in [(1, 1000, 1), (1, 1 << 30, 10), (5, 3, 2), (30, 1 << 30, 3), (3000, 100, 7), (200_000, 1000, 1), (200_000, 5, 40)] {

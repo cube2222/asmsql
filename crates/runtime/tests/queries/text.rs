@@ -317,7 +317,7 @@ fn regex(depth: usize, random: &mut Random) -> String {
 #[test]
 fn regular_expressions() {
     let setting = |name: &str, default: usize| std::env::var(name).map_or(default, |value| value.parse().unwrap());
-    let random = &mut Random(setting("REGEX_SEED", 1) as u64);
+    let random = &mut Random(1);
     let words = ["a", "b", "aab", "k", "K", "é", "É", "€", " ", "\n", "_", "7", "42", "www.", "https://", "http://", "/", "example.com", "ab", "aaaaaaaaaaaaaaaaaaaa", "\u{212a}", "λΣ", "Жж", "٣", "字", "×"];
     let mut texts: Vec<String> = (0..60).map(|i| (0..random.below([3, 8, 25][i % 3])).map(|_| *random.pick(&words)).collect()).collect();
     // Some are long, with many places that match.

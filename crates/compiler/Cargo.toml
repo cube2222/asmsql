@@ -13,6 +13,7 @@ stacker = "0.1"
 thiserror = "2.0.21"
 
 [dev-dependencies]
+random = { path = "../random" }
 # To compare with. The engine has its own.
 regex = "1.13"
 

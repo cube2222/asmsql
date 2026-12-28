@@ -597,10 +597,7 @@ mod tests {
         let from = "a JOIN b ON a.x = b.x AND a.y = b.y JOIN c ON b.x = c.x AND b.z = c.z LEFT JOIN d ON b.z = d.z ANTI JOIN e ON c.z = e.z AND c.y = e.y \
                     SEMI JOIN f ON a.z = f.x LEFT JOIN g ON a.y + 1 = g.x ANTI JOIN h ON a.x + 1 = h.x ANTI JOIN i ON b.z + 1 = i.x";
         let mut state = 7u64;
-        let mut below = |n: usize| {
-            state = state.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
-            (state >> 33) as usize % n
-        };
+        let mut below = |n: usize| (random::next(&mut state) % n as u64) as usize;
         for _ in 0..1000 {
             let sizes = ["a", "b", "c", "d", "e", "f", "g", "h", "i"].map(|name| (name, 1 + below(1000)));
             let last = (below(3) == 0).then(|| below(9));
@@ -645,10 +642,7 @@ mod tests {
     fn stages_of_all_kinds_of_joins() {
         let sizes = [("a", 1000), ("b", 100), ("c", 10_000), ("d", 5), ("e", 300), ("f", 40), ("g", 5000), ("h", 1)];
         let mut state = 1u64;
-        let mut below = |n: usize| {
-            state = state.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
-            (state >> 33) as usize % n
-        };
+        let mut below = |n: usize| (random::next(&mut state) % n as u64) as usize;
         let (mut marks, mut rests, mut again) = (0, 0, 0);
         for _ in 0..10_000 {
             // With many tables, several of them can often do the same join, and some stages can be in the way of others.

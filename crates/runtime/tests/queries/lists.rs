@@ -408,9 +408,7 @@ fn query_with_different_values(random: &mut Random) -> String {
 /// `DISTINCT_SEED` and `DISTINCT_TABLES` choose the first table and how many there are.
 #[test]
 fn random_different_values() {
-    let number = |name: &str, usual: u64| std::env::var(name).map_or(usual, |value| value.parse().unwrap());
-    let (first, tables) = (number("DISTINCT_SEED", 1), number("DISTINCT_TABLES", 4));
-    for seed in first..first + tables {
+    for seed in random::seeds("DISTINCT_SEED", "DISTINCT_TABLES", 4) {
         let mut random = Random(seed);
         let directory = Directory::new(&format!("random-different-values-{seed}"));
         // A list can have a value from each row. The subqueries that sort them take memory for the square of how many that are, because the whole list is their key.
@@ -422,7 +420,7 @@ fn random_different_values() {
         for (query, expected) in queries.iter().zip(&expected) {
             for _ in 0..3 {
                 let (kind, engine) = random.pick(&engines);
-                check(&format!("{query}, with {kind}. To repeat this: DISTINCT_SEED={seed} DISTINCT_TABLES=1"), engine.query(query), expected);
+                check(&format!("{query}, with {kind}. To repeat this: {}DISTINCT_SEED={seed} DISTINCT_TABLES=1", random::repeat()), engine.query(query), expected);
             }
         }
     }

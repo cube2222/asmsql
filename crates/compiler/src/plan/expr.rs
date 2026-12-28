@@ -974,8 +974,7 @@ mod tests {
 
     impl Random {
         fn below(&mut self, end: usize) -> usize {
-            self.0 = self.0.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
-            (self.0 >> 33) as usize % end
+            (random::next(&mut self.0) % end as u64) as usize
         }
 
         /// Columns 0 to 3 are numbers, and 4 to 7 are text.

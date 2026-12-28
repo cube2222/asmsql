@@ -269,10 +269,8 @@ fn random_query(columns: &[TestColumn], random: &mut Random) -> String {
 /// Random windows over all kinds of columns. With tiny parts, most partitions go over many of these.
 #[test]
 fn random_windows() {
-    let seed = std::env::var("WINDOW_SEED").map_or(1, |seed| seed.parse().unwrap());
-    let tables: u64 = std::env::var("WINDOW_TABLES").map_or(6, |count| count.parse().unwrap());
     let mut compared = 0;
-    for seed in seed..seed + tables {
+    for seed in random::seeds("WINDOW_SEED", "WINDOW_TABLES", 6) {
         let mut random = Random(seed);
         let rows = *random.pick(&[0, 1, 2, 300, 3000, 9000]);
         let mut columns = columns(rows, seed);
@@ -333,9 +331,7 @@ fn random_best_rows(columns: &[TestColumn], random: &mut Random) -> String {
 
 #[test]
 fn best_rows() {
-    let seed = std::env::var("WINDOW_SEED").map_or(1, |seed| seed.parse().unwrap());
-    let tables: u64 = std::env::var("WINDOW_TABLES").map_or(4, |count| count.parse().unwrap());
-    for seed in seed..seed + tables {
+    for seed in random::seeds("WINDOW_SEED", "WINDOW_TABLES", 4) {
         let mut random = Random(seed ^ 77);
         let rows = *random.pick(&[1, 300, 3000, 9000]);
         let mut columns = columns(rows, seed);
@@ -408,8 +404,7 @@ fn best_of_many_rows() {
 /// Ranks and running totals over the groups of several sets, as in TPC-DS.
 #[test]
 fn over_rollups() {
-    let seed = std::env::var("WINDOW_SEED").map_or(1, |seed| seed.parse().unwrap());
-    for seed in seed..seed + 3 {
+    for seed in random::seeds("WINDOW_SEED", "WINDOW_TABLES", 3) {
         let mut random = Random(seed ^ 1234);
         let rows = *random.pick(&[0, 300, 9000]);
         let columns = columns(rows, seed);

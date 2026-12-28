@@ -751,11 +751,11 @@ const RETURNED: usize = 5;
 /// `NEEDED_SEED` and `NEEDED_QUERIES` are for longer hunts. If it's less than 10 queries, they are printed.
 #[test]
 fn random_values() {
-    let number = |name: &str, usual: u64| std::env::var(name).map_or(usual, |value| value.parse().unwrap());
-    let (first, count) = (number("NEEDED_SEED", 1), number("NEEDED_QUERIES", 2000));
+    let seeds = random::seeds("NEEDED_SEED", "NEEDED_QUERIES", 2000);
+    let count = seeds.clone().count();
     let mut engines = filtering_engines();
     let (mut failed, mut returned, mut too_large) = (0, 0, 0);
-    for seed in first..first + count {
+    for seed in seeds {
         let mut random = Random(seed);
         // Only a few rows have something that fails, so that most queries that don't need it return something.
         let rows = *random.pick(&[1, 5, 40, 3000]);
@@ -902,7 +902,7 @@ fn random_values() {
     }
     println!("{returned} queries returned something, {failed} failed, and {too_large} were too large");
     assert!(too_large < 5 + count / 50, "{too_large} were too large");
-    assert!(first != 1 || count < 1000 || returned > failed / 3 && failed > returned / 10, "{returned} returned something, and {failed} failed");
+    assert!(count < 1000 || returned > failed / 3 && failed > returned / 10, "{returned} returned something, and {failed} failed");
 }
 
 /// An error only counts in rows of the result, and text is no exception.

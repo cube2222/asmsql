@@ -15,8 +15,7 @@ struct Random(u64);
 
 impl Random {
     fn below(&mut self, n: usize) -> usize {
-        self.0 = self.0.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
-        (self.0 >> 33) as usize % n
+        (random::next(&mut self.0) % n as u64) as usize
     }
 
     fn rows(&mut self, has_nulls: bool) -> Vec<Row> {

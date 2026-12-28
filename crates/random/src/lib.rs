@@ -1,0 +1,36 @@
+//! Random numbers for tests. All of them take theirs from here, so that `RANDOM_SEED` gives each of them other ones. That's how `scripts/random_tests.py` looks for
+//! new cases. Without it, they're always the same.
+
+use std::{ops::Range, sync::LazyLock};
+
+static SEED: LazyLock<u64> = LazyLock::new(|| {
+    let seed = number("RANDOM_SEED", 0);
+    // The script finds out from this which tests are random.
+    eprintln!("Random numbers with RANDOM_SEED={seed}");
+    seed
+});
+
+fn number(name: &str, usual: u64) -> u64 {
+    std::env::var(name).map_or(usual, |value| value.parse().unwrap_or_else(|_| panic!("{name} is a number")))
+}
+
+/// The next number of SplitMix64. Any state is fine to start with.
+pub fn next(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e3779b97f4a7c15);
+    let z = state.wrapping_add(SEED.wrapping_mul(0xd1342543de82ef95));
+    let z = (z ^ z >> 30).wrapping_mul(0xbf58476d1ce4e5b9);
+    let z = (z ^ z >> 27).wrapping_mul(0x94d049bb133111eb);
+    z ^ z >> 31
+}
+
+/// The seeds of a test that makes something larger from each of them, such as tables with queries. The variable `first` says where to start, and `count` how many
+/// there are, so that a failure can be repeated without all the others.
+pub fn seeds(first: &str, count: &str, usual: u64) -> Range<u64> {
+    let start = number(first, 1 + *SEED * usual);
+    start..start + number(count, usual)
+}
+
+/// What has to be set as well to repeat a failure.
+pub fn repeat() -> String {
+    if *SEED == 0 { String::new() } else { format!("RANDOM_SEED={} ", *SEED) }
+}

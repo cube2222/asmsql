@@ -9,15 +9,11 @@ const ALL_TYPES: [ColumnType; 3] = [ColumnType::Int32, ColumnType::Int64, Column
 const GROUPS: usize = 9;
 const VALUES: usize = GROUPS * 8;
 
-/// SplitMix64.
 struct Random(u64);
 
 impl Random {
     fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e3779b97f4a7c15);
-        let z = (self.0 ^ self.0 >> 30).wrapping_mul(0xbf58476d1ce4e5b9);
-        let z = (z ^ z >> 27).wrapping_mul(0x94d049bb133111eb);
-        z ^ z >> 31
+        random::next(&mut self.0)
     }
 
     fn bits(&mut self, width: usize) -> u64 {

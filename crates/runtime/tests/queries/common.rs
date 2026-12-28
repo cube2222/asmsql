@@ -74,15 +74,11 @@ pub fn sorting_engines() -> Vec<(&'static str, Engine)> {
     options.into_iter().map(|(name, options, filtering)| (name, engine(options, filtering))).collect()
 }
 
-/// SplitMix64.
 pub struct Random(pub u64);
 
 impl Random {
     pub fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e3779b97f4a7c15);
-        let z = (self.0 ^ self.0 >> 30).wrapping_mul(0xbf58476d1ce4e5b9);
-        let z = (z ^ z >> 27).wrapping_mul(0x94d049bb133111eb);
-        z ^ z >> 31
+        random::next(&mut self.0)
     }
 
     pub fn below(&mut self, n: usize) -> usize {

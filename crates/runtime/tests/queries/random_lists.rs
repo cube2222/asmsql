@@ -35,7 +35,7 @@ impl Drop for RandomTable {
     fn drop(&mut self) {
         if std::thread::panicking() {
             let layouts: String = self.files.iter().map(|f| &f.layout[..]).collect();
-            eprintln!("{layouts}To repeat this: LIST_SEED={} LIST_TABLES=1 cargo test --workspace --test queries -- random_lists", self.seed);
+            eprintln!("{layouts}To repeat this: {}LIST_SEED={} LIST_TABLES=1 cargo test --workspace --test queries -- random_lists", random::repeat(), self.seed);
         }
     }
 }
@@ -172,14 +172,13 @@ fn check_table(seed: u64) {
 
 #[test]
 fn random_lists_in_files() {
-    let setting = |name: &str, default: u64| std::env::var(name).ok().and_then(|value| value.parse().ok()).unwrap_or(default);
-    let first = setting("LIST_SEED", 1);
-    let (next, end) = (AtomicU64::new(first), first + setting("LIST_TABLES", 200));
+    let seeds = random::seeds("LIST_SEED", "LIST_TABLES", 200);
+    let next = AtomicU64::new(seeds.start);
     std::thread::scope(|scope| {
         for _ in 0..8 {
             scope.spawn(|| {
                 while let seed = next.fetch_add(1, Relaxed)
-                    && seed < end
+                    && seed < seeds.end
                 {
                     check_table(seed);
                 }

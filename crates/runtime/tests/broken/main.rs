@@ -42,7 +42,6 @@ use std::{
     collections::BTreeMap,
     env::var,
     path::Path,
-    str::FromStr,
     sync::{
         Mutex,
         atomic::{AtomicUsize, Ordering::Relaxed},
@@ -54,10 +53,6 @@ static ALLOCATOR: guard::Guard = guard::Guard;
 
 /// How many processes run at the same time.
 const PROCESSES: usize = 3;
-
-fn setting<T: FromStr>(name: &str, default: T) -> T {
-    var(name).ok().and_then(|value| value.parse().ok()).unwrap_or(default)
-}
 
 /// Runs a function for each number, several at the same time, and returns everything that it complains about.
 fn for_each(count: usize, check: impl Fn(usize) -> Vec<String> + Sync) -> Vec<String> {
@@ -111,7 +106,9 @@ fn places() {
 #[test]
 fn random_files() {
     const AT_ONCE: usize = 50;
-    let (first, count): (usize, usize) = (setting("BROKEN_SEED", 1), setting("BROKEN_FILES", 300));
+    // The module has the same name as the crate.
+    let seeds = ::random::seeds("BROKEN_SEED", "BROKEN_FILES", 300);
+    let (first, count) = (seeds.start as usize, seeds.count());
     let outcomes = Mutex::new(BTreeMap::<String, usize>::new());
     let problems = for_each(count.div_ceil(AT_ONCE), |i| {
         let start = first + i * AT_ONCE;
@@ -125,7 +122,7 @@ fn random_files() {
             let mut outcomes = outcomes.lock().unwrap();
             reports.iter().flat_map(|report| report.outcomes()).for_each(|outcome| *outcomes.entry(outcome.into()).or_default() += 1);
             if let Some((report, problem)) = reports.last().and_then(|report| Some((report, report.problem()?))) {
-                problems.push(format!("{}: {problem}\n{report}To repeat this: BROKEN_SEED={} BROKEN_FILES=1", report.name, next - 1));
+                problems.push(format!("{}: {problem}\n{report}To repeat this: {}BROKEN_SEED={} BROKEN_FILES=1", report.name, ::random::repeat(), next - 1));
             }
         }
         problems

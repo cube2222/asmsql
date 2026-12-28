@@ -5,3 +5,6 @@ edition.workspace = true
 
 [dependencies]
 libc = "0.2"
+
+[dev-dependencies]
+random = { path = "../random" }

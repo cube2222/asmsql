@@ -225,10 +225,7 @@ mod tests {
     fn all_states() {
         let mut marks = Marks::default();
         let mut seed = 1u64;
-        let mut below = |n: usize| {
-            seed = seed.wrapping_mul(0x5851f42d4c957f2d).wrapping_add(0x14057b7ef767814f);
-            (seed >> 33) as usize % n
-        };
+        let mut below = |n: usize| (random::next(&mut seed) % n as u64) as usize;
         for _ in 0..3000 {
             // Mostly text, with quotes in places where the kernels go from one number to the next.
             let mut bytes = vec![b'a'; 1 + below(700)];

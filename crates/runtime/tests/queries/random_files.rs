@@ -16,7 +16,6 @@ use std::{
     io,
     ops::Range,
     path::PathBuf,
-    str::FromStr,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering::Relaxed},
@@ -36,7 +35,7 @@ impl Drop for RandomTable {
     fn drop(&mut self) {
         if std::thread::panicking() {
             let layouts: String = self.files.iter().map(|f| &f.layout[..]).collect();
-            eprintln!("{layouts}To repeat this: PARQUET_SEED={} PARQUET_TABLES=1 cargo test -p runtime random_files", self.seed);
+            eprintln!("{layouts}To repeat this: {}PARQUET_SEED={} PARQUET_TABLES=1 cargo test --workspace --test queries -- random_files", random::repeat(), self.seed);
         }
     }
 }
@@ -193,17 +192,13 @@ fn check_table(seed: u64) {
 
 #[test]
 fn random_files() {
-    fn setting<T: FromStr>(name: &str, default: T) -> T {
-        std::env::var(name).ok().and_then(|value| value.parse().ok()).unwrap_or(default)
-    }
-    let first = setting("PARQUET_SEED", 1);
-    let next = AtomicU64::new(first);
-    let end = first + setting("PARQUET_TABLES", 200);
+    let seeds = random::seeds("PARQUET_SEED", "PARQUET_TABLES", 200);
+    let next = AtomicU64::new(seeds.start);
     std::thread::scope(|scope| {
         for _ in 0..8 {
             scope.spawn(|| {
                 while let seed = next.fetch_add(1, Relaxed)
-                    && seed < end
+                    && seed < seeds.end
                 {
                     check_table(seed);
                 }

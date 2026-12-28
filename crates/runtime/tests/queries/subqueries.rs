@@ -634,10 +634,8 @@ fn random_subqueries(correlated: Correlated, has_lists: bool) {
 
 /// `SUBQUERY_SEED` and `SUBQUERY_SETS` are for longer hunts.
 fn compare_random(name: &str, ways: fn(u64, &[Vec<TestColumn>]) -> Ways, queries: impl Fn(&mut Random) -> Vec<String>) -> Outcome {
-    let number = |name: &str, usual: u64| std::env::var(name).map_or(usual, |value| value.parse().unwrap());
-    let (seed, sets) = (number("SUBQUERY_SEED", 1), number("SUBQUERY_SETS", 6));
     let mut outcome = Outcome::default();
-    for seed in seed..seed + sets {
+    for seed in random::seeds("SUBQUERY_SEED", "SUBQUERY_SETS", 6) {
         let mut random = Random(seed);
         let tables = random_tables(&mut random);
         let directory = Directory::new(&format!("subqueries-test-{name}-{seed}"));
@@ -677,7 +675,7 @@ pub fn compare_fixed(name: &str, queries: &[&str]) {
 pub fn compare_rewritten(name: &str, queries: &[(&str, &str)]) {
     let (queries, others): (Vec<String>, Vec<String>) = queries.iter().map(|(query, other)| (query.to_string(), other.to_string())).unzip();
     let mut outcome = Outcome::default();
-    for seed in 1..=6 {
+    for seed in random::seeds("SUBQUERY_SEED", "SUBQUERY_SETS", 6) {
         let tables = random_tables(&mut Random(seed));
         let directory = Directory::new(&format!("subqueries-{name}-{seed}"));
         let setup: String = TABLES.iter().zip(&tables).map(|(name, columns)| create_named_table(name, columns, &directory.0)).collect();

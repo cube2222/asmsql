@@ -284,10 +284,7 @@ mod tests {
     fn parts_never_change_the_ones_after_them() {
         let kernel = compile(copy_pieces);
         let mut seed = 1u64;
-        let mut below = |n: usize| {
-            seed = seed.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
-            (seed >> 33) as usize % n
-        };
+        let mut below = |n: usize| (random::next(&mut seed) % n as u64) as usize;
         for _ in 0..2000 {
             let most = [3, 12, 40, 200][below(4)];
             let pieces: Vec<Vec<u8>> = (0..below(60)).map(|_| (0..1 + below(most)).map(|_| 1 + below(255) as u8).chain([0; TEXT_SLACK]).collect()).collect();

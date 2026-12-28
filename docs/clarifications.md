@@ -2,6 +2,8 @@
 
 Kuba's decisions, on top of [idea.md](idea.md). Where the two disagree, this file wins. Only what Kuba said or explicitly agreed to belongs here, and all of it does.
 
+Circumstances may change, so it's ok to challenge an old decision from here and bring it up to Kuba again.
+
 ## Goals
 
 - The engine should be fast on general and diverse workloads. Benchmarks such as ClickBench and TPC-H are only indicators, and we must not overfit to any of them.
@@ -12,7 +14,7 @@ Kuba's decisions, on top of [idea.md](idea.md). Where the two disagree, this fil
 ## Target
 
 - ARM64 only for the foreseeable future. The Apple M4 with macOS is the primary target, and Linux on AWS Graviton5 is the second one.
-- If amd64 comes later, it gets its own lowering. Duplicated work there is fine, and equivalence tests between the two keep them honest.
+- If amd64 comes later, it gets its own lowering. Duplicated work there is fine, and we'll use equivalence tests between the two.
 
 ## Code generation
 
@@ -26,8 +28,8 @@ Kuba's decisions, on top of [idea.md](idea.md). Where the two disagree, this fil
 ## Planning and running queries
 
 - The optimizer is rule-based. E-graphs are deferred.
-- Queries are planned again while they run, from exact numbers and measured performance. Planning should take a reasonable time compared with the query. Even 1 to 2 ms are mostly fine, if it's a good tradeoff.
-- Choices that depend on the data are made while a query runs, from what's measured. For example, in which order filters run.
+- Queries are planned again while they run, from exact numbers and measured performance. Planning should take a reasonable time compared with the query. It's ok to take more time, if it's a good tradeoff.
+- Choices that depend on the data can be made while a query runs, from what's measured. For example, in which order filters run.
 - How many rows there can be at most, and how many we expect, are two separate things.
 - Only the fields that a query uses are read, in every source. The optimizer has to make sure of that for all queries.
 - A `LIMIT` stops the work below it.
@@ -126,5 +128,5 @@ Where SQL leaves room, we check PostgreSQL, DuckDB and DataFusion. PostgreSQL is
 - End-to-end tests against other engines give the most trust. There's a checked-in suite of queries on realistic data that's compared with DuckDB. Where we differ on purpose, the test says so.
 - ClickBench runs on a part of its files. TPC-H, the Join Order Benchmark, TPC-DS and SQLStorm come on top, and so do tables in memory, without any IO.
 - Of SQLStorm, only the queries in `local/sqlstorm/open` may be read, always the same tenth. This goes for every session and every agent.
-- We compare with the newest DuckDB and DataFusion, both compiled for the CPU that they run on. For JSON and CSV, OctoSQL comes on top, and for regular expressions RE2.
+- We compare with the newest DuckDB and DataFusion, both compiled for the CPU that they run on. For regular expressions we compare with RE2.
 - The other engines are only measured once, and their times are stored. What DuckDB returns for the end-to-end suite is stored in `/tmp`.

@@ -153,7 +153,8 @@ impl Sql {
             if scale == 0 { digits } else { format!("{whole}.{fraction}") }
         };
         let [min, max] = [i64::MIN, i64::MAX].map(|limit| with_point(format!("{:0>20}", limit.unsigned_abs())));
-        let duckdb = format!("(CASE WHEN {0} NOT BETWEEN -{min} AND {max} THEN error('more than 64 bits') ELSE {0} END)", self.duckdb);
+        let error = if scale > 0 || matches!(self.ty, Type::Decimal { .. }) { DECIMAL_LIMIT } else { "error('more than 64 bits')" };
+        let duckdb = format!("(CASE WHEN {0} NOT BETWEEN -{min} AND {max} THEN {error} ELSE {0} END)", self.duckdb);
         Sql { duckdb, can_fail: true, ..self }
     }
 
@@ -1588,14 +1589,29 @@ fn for_each<Q: Sync>(queries: &[Q], engines: &[(&str, runtime::Engine)], run: im
     assert!(wrong == 0, "{wrong} of {} queries are wrong", queries.len());
 }
 
+/// What DuckDB runs for a decimal that doesn't fit in 64 bits. We may calculate it with 128 bits, but don't have to yet.
+const DECIMAL_LIMIT: &str = "error('a decimal with more than 64 bits')";
+
+/// The query without that limit, which is right for all results that we return.
+fn without_decimal_limits(duckdb: &str) -> String {
+    duckdb.replace(&format!("THEN {DECIMAL_LIMIT}"), &format!("AND false THEN {DECIMAL_LIMIT}"))
+}
+
 /// Runs queries in several engines, and returns how many failed.
 fn compare(queries: &[Query], setup: &str, engines: &[(&str, runtime::Engine)]) -> usize {
     let theirs: Vec<String> = queries.iter().map(|query| query.duckdb.clone()).collect();
     let (expected, too_large) = (results(setup, &theirs), AtomicUsize::new(0));
+    let is_large = |result: &Result<Vec<Row>, String>| result.as_ref().is_err_and(|error| error.contains("a decimal with"));
+    let again: Vec<String> = queries.iter().zip(&expected).map(|(query, result)| if is_large(result) { without_decimal_limits(&query.duckdb) } else { "SELECT 1".into() }).collect();
+    let without_limits = results(setup, &again);
     for_each(queries, engines, |i, name, engine| {
         let query = format!("{}\n-- in DuckDB: {}\n-- {name}", queries[i].ours, queries[i].duckdb);
-        match (engine.query(&queries[i].ours), &expected[i]) {
+        let ours = engine.query(&queries[i].ours);
+        let is_large = ours.is_ok() && is_large(&expected[i]);
+        match (ours, if is_large { &without_limits[i] } else { &expected[i] }) {
             (Ok(ours), Ok(expected)) => check_any_order(&query, &ours, expected),
+            // Not even DuckDB can calculate that one.
+            (Ok(_), Err(error)) if is_large && !error.contains("more than 64 bits") => {}
             (Err(Compiler(OutOfRange | SumOverflow | DivisionByZero | NotConverted(_))), Err(_)) => {}
             (Err(Compiler(TooLarge)), _) => _ = too_large.fetch_add(1, Relaxed),
             (Err(error), Ok(_)) => panic!("{query}: {error}, but not in DuckDB"),
@@ -1616,9 +1632,12 @@ fn check_too_large(count: AtomicUsize, all: usize) {
 /// Returns how many could fail for some row.
 fn compare_ordered(queries: &[RowQuery], setup: &str, engines: &[(&str, runtime::Engine)]) -> usize {
     let expected = expected_in_order(setup, queries);
+    let again: Vec<RowQuery> = queries.iter().map(|query| RowQuery { all: without_decimal_limits(&query.all), ..query.clone() }).collect();
+    let without_limits = expected_in_order(setup, &again);
     let too_large = AtomicUsize::new(0);
     for_each(queries, engines, |i, name, engine| match engine.query(&queries[i].sql) {
         Err(Compiler(TooLarge)) => _ = too_large.fetch_add(1, Relaxed),
+        Ok(ours) => check_rows(name, &again[i], Ok(ours), &without_limits[i]),
         ours => check_rows(name, &queries[i], ours, &expected[i]),
     });
     check_too_large(too_large, queries.len() * engines.len());
@@ -1715,8 +1734,6 @@ fn only_rows_that_pass_can_fail() {
         "SELECT max(CAST(b AS INTEGER)) FROM t WHERE k = 1",
         // The largest number of days stands for infinity in DuckDB.
         "SELECT max(CAST(i AS DATE)) FROM t",
-        // DuckDB would need 128 bits for this.
-        "SELECT max(CAST(k AS DECIMAL(38, 19))) FROM t",
         "SELECT count(*) FROM t WHERE i * i > 0",
         "SELECT count(*) FROM t WHERE i * i > 0 OR k = 2",
         "SELECT count(*) FROM t WHERE k = 1 OR i * i > 0",
@@ -1736,6 +1753,7 @@ fn only_rows_that_pass_can_fail() {
     }
     for (sql, expected) in [
         ("SELECT max(i * i) FROM t WHERE k <> 2", "25"),
+        ("SELECT max(CAST(k AS DECIMAL(38, 19))) FROM t", "3.0000000000000000000"),
         ("SELECT count(*) FROM t WHERE k <> 2 AND i * i > 0", "2"),
         ("SELECT count(*) FROM t WHERE i * i > 0 AND k <> 2", "2"),
         ("SELECT count(*) FROM t WHERE k = 2 OR i * i > 0", "3"),

@@ -65,6 +65,7 @@ What PostgreSQL, DuckDB, DataFusion and we do where SQL leaves room, or where en
 | `5 // 2`, `1 // 0` | Error | 2, error | Error | 2, error |
 | `INTEGER + INTEGER` that overflows | Error | Error | Wraps around | Error |
 | A sum of integers beyond 64 bits | Works, without a limit | 128 bits | Wraps around | Error |
+| A sum of decimals with more than 38 digits | Works, without a limit | Error | Wraps around | Error |
 | `sum(x + 5)`, if `x + 5` overflows | Error | Exact in some cases | 64 bits | Exact |
 | `avg` of a decimal | Decimal | Float | Decimal with four more digits | Float |
 | A decimal divided by a decimal | Decimal | Float | Decimal | Float |

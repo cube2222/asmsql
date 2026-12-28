@@ -1,7 +1,7 @@
 //! Test data, and DuckDB to compare with.
 
 use compiler::DAY;
-use runtime::{Cancel, ColumnType, Engine, Filtering, GroupOptions, MergeEarly, Options, SortOptions, Strategy, Type, Value, Zone};
+use runtime::{Cancel, ColumnType, Engine, Filtering, GroupOptions, MergeEarly, OptimizerOptions, Options, SortOptions, Strategy, Type, Value, Zone};
 use std::{
     io::Write,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
@@ -75,7 +75,15 @@ pub fn all_grouping_engines() -> Vec<(&'static str, Engine)> {
     ];
     let engine = |groups, filtering| Engine::new(Options { groups, filtering, ..self::options() });
     let filtering = [Filtering::Adaptive, Filtering::First, Filtering::Together].into_iter().cycle();
-    options.into_iter().zip(filtering).map(|((name, options), filtering)| (name, engine(options, filtering))).collect()
+    let mut engines: Vec<_> = options.into_iter().zip(filtering).map(|((name, options), filtering)| (name, engine(options, filtering))).collect();
+    engines.push(("only large decimals", with_large_decimals()));
+    engines
+}
+
+/// One where all decimals with more than 18 digits have 128 bits, also if they're small.
+pub fn with_large_decimals() -> Engine {
+    let optimizer = OptimizerOptions { only_large_decimals: true, ..self::options().optimizer };
+    Engine::new(Options { optimizer, ..self::options() })
 }
 
 /// Engines that sort in different ways, so that rare cases happen all the time.
@@ -721,7 +729,7 @@ pub fn sql_type(ty: Type) -> String {
         Type::TimestampTzNs(_) => "TIMESTAMPTZ_NS".into(),
         Type::Interval => "INTERVAL".into(),
         Type::Time => "TIME".into(),
-        Type::Decimal { digits, scale } => format!("DECIMAL({digits}, {scale})"),
+        Type::Decimal { digits, scale } | Type::LargeDecimal { digits, scale } => format!("DECIMAL({digits}, {scale})"),
         Type::Float32 => "FLOAT".into(),
         Type::Float64 => "DOUBLE".into(),
         Type::Text => "VARCHAR".into(),

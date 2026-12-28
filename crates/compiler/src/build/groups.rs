@@ -718,6 +718,7 @@ impl Aggregate {
         match self {
             Aggregate::Count(_) => Aggregate::Count(value),
             Aggregate::Sum(_) => Aggregate::Sum(value),
+            Aggregate::LargeSum(_) => Aggregate::LargeSum(value),
             Aggregate::Average(_) => Aggregate::Average(value),
             Aggregate::Spread { kind, .. } => Aggregate::Spread { of: value, kind: *kind },
             Aggregate::Product(_) => Aggregate::Product(value),

@@ -79,6 +79,8 @@ pub enum Type {
     Text,
     /// Any value in JSON, as text. It's compared, sorted and grouped as that, so `1` and `1.0` are different.
     Json,
+    /// A decimal that can need more than 64 bits. See [`large`](crate::large) for how it's stored. To the outside, it's the same type as the other one.
+    LargeDecimal { digits: u8, scale: u8 },
     /// Values of another type. See [`text::list`](crate::text::list) for how they are stored. Equal types share the same address.
     List(&'static Type),
 }
@@ -89,7 +91,7 @@ impl Type {
             Type::Boolean | Type::Int32 | Type::Date | Type::Float32 => ColumnType::Int32,
             Type::Decimal { digits, .. } if digits <= 9 => ColumnType::Int32,
             Type::Int64 | Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_) | Type::Time | Type::Interval | Type::Decimal { .. } | Type::Float64 => ColumnType::Int64,
-            Type::Text | Type::Json | Type::List(_) => ColumnType::Text,
+            Type::Text | Type::Json | Type::List(_) | Type::LargeDecimal { .. } => ColumnType::Text,
         }
     }
 
@@ -157,7 +159,7 @@ impl Type {
 
     /// How many digits come after the point.
     pub fn scale(self) -> u8 {
-        if let Type::Decimal { scale, .. } = self { scale } else { 0 }
+        if let Type::Decimal { scale, .. } | Type::LargeDecimal { scale, .. } = self { scale } else { 0 }
     }
 
     /// Whether the numbers of its values are also in the order of the values.
@@ -187,7 +189,7 @@ impl Type {
     /// What DuckDB calls it.
     pub fn name(self) -> String {
         match self {
-            Type::Decimal { digits, scale } => format!("DECIMAL({digits},{scale})"),
+            Type::Decimal { digits, scale } | Type::LargeDecimal { digits, scale } => format!("DECIMAL({digits},{scale})"),
             Type::TimestampTz(_) => "TIMESTAMP WITH TIME ZONE".into(),
             Type::List(of) => format!("{}[]", of.name()),
             _ => self.to_string(),
@@ -209,7 +211,7 @@ impl fmt::Display for Type {
             Type::TimestampTz(_) => write!(f, "TIMESTAMPTZ"),
             Type::TimestampTzNs(_) => write!(f, "TIMESTAMPTZ_NS"),
             Type::Interval => write!(f, "INTERVAL"),
-            Type::Decimal { digits, scale } => write!(f, "DECIMAL({digits}, {scale})"),
+            Type::Decimal { digits, scale } | Type::LargeDecimal { digits, scale } => write!(f, "DECIMAL({digits}, {scale})"),
             Type::Float32 => write!(f, "FLOAT"),
             Type::Float64 => write!(f, "DOUBLE"),
             Type::Text => write!(f, "VARCHAR"),

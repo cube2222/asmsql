@@ -61,7 +61,7 @@ impl Plan {
     }
 
     /// The same operator over another input, and with other expressions.
-    fn again(&self, input: Plan, change: &dyn Fn(&Expr) -> Expr) -> Plan {
+    pub fn again(&self, input: Plan, change: &dyn Fn(&Expr) -> Expr) -> Plan {
         let input = Box::new(input);
         let all = |exprs: &[Expr]| exprs.iter().map(change).collect();
         match self {

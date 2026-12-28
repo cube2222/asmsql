@@ -357,6 +357,7 @@ pub fn bounds(query: &Query, facts: &Facts, number: usize) -> Bounds {
         Aggregate::CountRows | Aggregate::Count(_) => facts.count_bounds(),
         Aggregate::Sum(expr) if expr.ty.is_float() => of(expr, Bounds::ANY),
         Aggregate::Sum(expr) => of(expr, Sum::of(expr, facts).bounds(facts).within(Bounds::ANY)),
+        Aggregate::LargeSum(expr) => of(expr, Bounds::ANY),
         Aggregate::Average(expr) => of(expr, Bounds::ANY),
         // A single value isn't enough for a sample.
         Aggregate::Spread { of: expr, kind } => Bounds { nullable: kind.of_sample || query.can_be_empty(expr, facts), ..Bounds::ANY },
@@ -530,6 +531,15 @@ pub fn aggregated(steps: &mut Steps, query: &Query, facts: &Facts, stored: &dyn 
     if let Aggregate::Best(best) = aggregate {
         return stored.best_value(steps, best, facts, query.can_have_no_best(best, facts));
     }
+    if let Aggregate::LargeSum(expr) = aggregate {
+        let (low, high) = sum(steps, facts, stored, expr);
+        let (low, high) = halves(steps, low, high);
+        let count = query.can_be_empty(expr, facts).then(|| stored.read(steps, &State::count(expr, facts), facts.count_bounds()));
+        return [false, true].map(|is_rest| {
+            let value = steps.add(|out| Step::Large { out, low, high, is_rest });
+            count.map_or(value, |count| steps.add_bounded(Bounds { nullable: true, ..Bounds::ANY }, |out| Step::NullIfNone { out, value, count }))
+        });
+    }
     let text = match aggregate {
         Aggregate::Min(value) | Aggregate::Max(value) if value.ty.is_text() => Some((value, State::ExtremeText { value: value.clone(), largest: matches!(aggregate, Aggregate::Max(_)) })),
         Aggregate::Concat(of) => Some((&of.text, State::Texts { value: of.text.clone(), separator: of.separator.clone() })),
@@ -622,7 +632,7 @@ fn aggregated_number(steps: &mut Steps, query: &Query, facts: &Facts, stored: &d
             from_order(steps, result)
         }
         Aggregate::Ranked { .. } | Aggregate::MostOften { .. } | Aggregate::Distinct(_) => unreachable!("only the first stages have them"),
-        Aggregate::Concat(_) | Aggregate::Best(_) => unreachable!("they can be text"),
+        Aggregate::Concat(_) | Aggregate::Best(_) | Aggregate::LargeSum(_) => unreachable!("they can be text"),
     }
 }
 
@@ -753,14 +763,19 @@ fn sum(steps: &mut Steps, facts: &Facts, stored: &dyn Kept, expr: &Expr) -> (Val
         let offsets = calculate(steps, Arithmetic::Multiply, count, offset);
         return (add(steps, product, offsets), None);
     }
-    let (low, high) = match high {
-        Some(high) => (low, high),
-        None => (steps.add(|out| Step::Low { out, value: low }), steps.add(|out| Step::High { out, value: low })),
-    };
+    let (low, high) = halves(steps, low, high);
     // There are less than 2^31 rows, so both parts of the product fit, and so do the sums.
     let more_low = calculate(steps, Arithmetic::Multiply, count, offset & u32::MAX as i64);
     let more_high = calculate(steps, Arithmetic::Multiply, count, offset >> 32);
     (add(steps, low, more_low), Some(add(steps, high, more_high)))
+}
+
+/// Of a sum that may be a single number.
+fn halves(steps: &mut Steps, low: Value, high: Option<Value>) -> (Value, Value) {
+    match high {
+        Some(high) => (low, high),
+        None => (steps.add(|out| Step::Low { out, value: low }), steps.add(|out| Step::High { out, value: low })),
+    }
 }
 
 fn calculate(steps: &mut Steps, op: Arithmetic, left: Value, constant: i64) -> Value {

@@ -29,6 +29,7 @@ pub mod extremes;
 mod file_names;
 pub mod joins;
 mod inline;
+mod large_decimals;
 mod late;
 mod merge;
 mod narrow;
@@ -52,6 +53,7 @@ pub use source::Source;
 use crate::{Error, Expr, ExprKind, Facts, First, FirstOfEach, Known, Named, Origin, Plan, Program, Query, Result, SubqueryId, Type, Wanted};
 use endless::Check;
 use joins::Connections;
+use large_decimals::Overflowed;
 use narrow::Attempt;
 use duplicates::Unique;
 use needs::{Needs, Rows};
@@ -76,6 +78,8 @@ pub struct OptimizerOptions {
     pub most_kept: Option<usize>,
     /// How many rows there have to be at least so that [`Sketch`](crate::Sketch) counts their different values, if an approximate count is asked for. `None` is a good number.
     pub sketch_from: Option<usize>,
+    /// Whether all decimals with more than 18 digits have [128 bits](crate::large), also if 64 are enough. For tests.
+    pub only_large_decimals: bool,
     /// Whether to say what it decided, see [`Planner::take_notes`].
     pub takes_notes: bool,
     /// Whether these have the whole plan of each part, see [`explain`].
@@ -222,6 +226,8 @@ struct State {
     compares_together: bool,
     /// With how many rows of recursions it has been tried in vain.
     tried: usize,
+    /// Whether a number didn't fit in 64 bits, see [`Planner::enlarge_decimals`].
+    overflowed: Overflowed,
     /// If it's a recursion, whether each round has to be planned.
     has_single_rounds: bool,
     /// How many rounds were planned, how long they took together, and when the last one started.
@@ -235,7 +241,7 @@ struct State {
 
 impl State {
     fn new(before: Option<usize>) -> Self {
-        State { needs: Needs::default(), connections: None, passed: Rows::all(), is_as_early_as_possible: vec![], narrowed_by: vec![], before, is_separate: false, most: None, has_tried_outer: false, compares_pairs: false, compares_together: false, tried: 0, has_single_rounds: false, rounds: (0, Duration::ZERO), round_started: None, is_endless: false, checked: vec![] }
+        State { needs: Needs::default(), connections: None, passed: Rows::all(), is_as_early_as_possible: vec![], narrowed_by: vec![], before, is_separate: false, most: None, has_tried_outer: false, compares_pairs: false, compares_together: false, tried: 0, overflowed: Overflowed::Nothing, has_single_rounds: false, rounds: (0, Duration::ZERO), round_started: None, is_endless: false, checked: vec![] }
     }
 }
 
@@ -344,7 +350,7 @@ impl<'a> Planner<'a> {
                 }
                 return Ok(None);
             };
-            if let For::Result | For::Query(_) | For::Constant(_) = running.of && self.query_of(&running.of).is_some_and(|query| self.calculate_late(query) || self.read_best_rows_later(query) || self.count_with_sketches(query)) {
+            if let For::Result | For::Query(_) | For::Constant(_) = running.of && self.query_of(&running.of).is_some_and(|query| self.calculate_late(query) || self.read_best_rows_later(query) || self.count_with_sketches(query) || self.enlarge_decimals(query)) {
                 continue;
             }
             #[cfg(debug_assertions)]
@@ -450,7 +456,7 @@ impl<'a> Planner<'a> {
                 }
             }
             (For::Constant(subquery), Outcome::Constant(value)) => {
-                self.known.values.insert(subquery, value);
+                self.known.values.insert(subquery, value.as_small_as_possible());
                 self.program.first.retain(|first| first.subquery != subquery);
                 self.is_outdated = true;
             }
@@ -524,6 +530,15 @@ impl<'a> Planner<'a> {
                 return Ok(());
             }
             _ => {}
+        }
+        let overflowed = match error {
+            Error::SumOverflow => Overflowed::Sum,
+            Error::OutOfRange => Overflowed::Value,
+            _ => Overflowed::Nothing,
+        };
+        if overflowed != Overflowed::Nothing && let For::Query(_) | For::Result | For::Constant(_) = &of && let Some(query) = self.query_of(&of) && self.overflowed(query, overflowed) {
+            self.note(|_| format!("part {part} failed: {error}. It runs again with 128 bits"));
+            return Ok(());
         }
         let is_about_values = error.is_about_row() || matches!(error, Error::SeveralRows | Error::SumOverflow);
         if let For::Query(query) = of && self.states[query].most.is_some() && is_about_values {
@@ -633,7 +648,8 @@ impl Planner<'_> {
         for (query, part) in &queries {
             let (needs, columns) = (&self.states[*query].needs, &self.results[part].columns);
             let result = self.named.values().find(|result| result.part == *part).expect("it's from there");
-            if needs.columns.iter().all(|column| columns.contains(column)) && result.rows.include(&needs.rows) {
+            let has_all = needs.columns.iter().all(|column| columns.contains(column)) && result.rows.include(&needs.rows);
+            if has_all && self.take_types_of(*query, *part) {
                 self.note(|_| format!("part {part} has everything for query {query}"));
                 self.replace(*query, *part);
             }

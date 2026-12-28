@@ -24,6 +24,7 @@ mod joins;
 mod json;
 mod json_values;
 mod large;
+mod large_decimals;
 mod lines;
 mod lists;
 mod memory;

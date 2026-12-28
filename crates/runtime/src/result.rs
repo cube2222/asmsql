@@ -1,7 +1,7 @@
 //! Results of queries.
 
 use crate::{JoinedRows, Note, Result, Type, Zone, kernels::Compiled, limit::QueryMemory, text::Texts};
-use compiler::{ColumnType, ConstantText, Expr, OutputColumn, Text, lists::{List, write_list}, write_value};
+use compiler::{ColumnType, ConstantText, Expr, OutputColumn, Text, large, lists::{List, write_list}, write_value};
 use std::{any::Any, fmt, ops::Range, sync::Arc};
 
 #[derive(Debug)]
@@ -184,7 +184,11 @@ impl Rows {
             let value = |column: &OutputColumn| match column.ty {
                 ty if ty.is_text() => {
                     let bytes = unsafe { (*row[column.value..].as_ptr().cast::<Text>()).bytes() };
-                    if let Type::List(of) = ty { Value::List(List::new(*of, bytes)) } else { Value::Text(bytes) }
+                    match ty {
+                        Type::List(of) => Value::List(List::new(*of, bytes)),
+                        Type::LargeDecimal { scale, .. } => Value::LargeDecimal(large::from_bytes(bytes), scale),
+                        _ => Value::Text(bytes),
+                    }
                 }
                 ty => Value::new(row[column.value], ty),
             };
@@ -212,6 +216,8 @@ pub enum Value<'a> {
     Interval(i64),
     /// The number without its point, and how many digits come after it.
     Decimal(i64, u8),
+    /// The same if it can need more than 64 bits.
+    LargeDecimal(i128, u8),
     Float32(f32),
     Float64(f64),
     /// Doesn't have to be valid UTF-8.
@@ -235,7 +241,7 @@ impl Value<'_> {
             Type::Decimal { scale, .. } => Value::Decimal(number, scale),
             Type::Float32 => Value::Float32(f32::from_bits(number as u32)),
             Type::Float64 => Value::Float64(f64::from_bits(number as u64)),
-            Type::Text | Type::Json | Type::List(_) => panic!("text has two numbers"),
+            Type::Text | Type::Json | Type::List(_) | Type::LargeDecimal { .. } => panic!("text has two numbers"),
         }
     }
 }
@@ -257,6 +263,7 @@ impl fmt::Display for Value<'_> {
             Value::Float64(value) => (value.to_bits() as i64, Type::Float64),
             Value::Text(text) => return f.write_str(&String::from_utf8_lossy(text)),
             Value::List(list) => return write_list(f, list),
+            Value::LargeDecimal(number, scale) => return large::write(f, number, scale),
         };
         write_value(f, number, ty)
     }

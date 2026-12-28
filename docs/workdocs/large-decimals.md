@@ -22,7 +22,8 @@ DuckDB and DataFusion then calculate with 128 bits everywhere behind a sum, also
 
 **We only use 128 bits where the numbers can need them.** The planner knows how large the values of an expression can be, from the statistics of the files and the number of rows. For most sums, that rules out that they need more than 64 bits, and then nothing changes. In TPC-H at scale factor 100, only one sum of Q1 needs more.
 
-- **It's decided while planning, so nothing looks at it while a query runs.** An error or a second run would be too late: Q1 would take twice as long.
+- **It's decided right before a query runs, so nothing looks at it while it does** (`optimizer/large_decimals.rs`). By then, everything that the query reads is there, so the largest values and the number of rows are known. The front end and the rules only know small decimals, so it can't depend on which rules ran, or when.
+- **A join can return more rows than each of its tables has,** and then a sum can still be too large. That's rare. The query stops with an error and runs once more, with 128 bits. So there's no need to prove how many rows a join has at most, and no query pays for what's only possible in theory.
 - **A total of totals isn't larger than the total of all rows.** With `sum(sum(x)) OVER (...)`, as in TPC-DS, simply multiplying by the number of rows a second time would make nearly all of them large.
 - **If the exact numbers of an earlier part are known,** they decide, as for everything else.
 
@@ -40,7 +41,7 @@ There are two kinds of decimals, and the kind is a part of the type, as for [int
 **Between pipelines,** it's written like a text, as the new intervals are: the bytes in the order of the numbers, so with the most significant one first and the sign flipped. Then everything that knows texts works as it is: groups, joins, sorting, `max`, windows, lists, recursion and results.
 
 - **12 bytes** fit into a text without any other memory. That's up to about 3.9 × 10^28, and enough for nearly everything.
-- **Larger ones have 16 bytes** in other memory. For the right order, the first byte says whether it's one of those: the smallest and the largest value of that byte are only for them. Each number has only one way to write it, so equal numbers have equal bytes.
+- **Larger ones have 17 bytes** in other memory, because 38 digits need 127 bits, and the first byte is taken. For the right order, the first byte says whether it's one of those: the smallest and the largest value of that byte are only for them. Each number has only one way to write it, so equal numbers have equal bytes.
 
 **The other way** would be a type of its own with 128 bits in every kernel for storing, sorting and comparing. That's more code, and only pays off for queries that spend their time on large decimals. If one turns up, it can still be added.
 
@@ -66,8 +67,16 @@ There are two kinds of decimals, and the kind is a part of the type, as for [int
 - **Q1 with prices that are 100 times as high,** which needs no larger data.
 - **Parquet files** with 19 to 38 digits, from DuckDB and PyArrow, also with broken lengths.
 
+## Results of step 1
+
+- **Works:** sums, also of different values, with `FILTER` and with grouping sets. `+`, `-` and `*` over them, `/` and casts to floats, comparing with small ones and constants, `CASE`, `coalesce`, `IS NULL`, `min`, `max`, `count`, groups, joins and sorting by them, and passing them on to other queries. That's enough for Q1, Q11 and Q14.
+- **An error, as before:** everything else, for example windows over large sums, `round`, `abs`, casts to other types than floats, and values of a single row that need more than 64 bits within a sum. If something in a query isn't possible, its calculations stay small, and if that isn't enough, its sums do as well.
+- **TPC-H and TPC-DS at scale factor 1 and 5:** only Q11 and Q14 of TPC-H have large decimals, each in a single row. In Q14, `100.00 * sum(...)` could be too large in theory. With 100 times as many rows assumed, it's Q1 as well, and no other query. All of them return the same as DuckDB.
+- **Q1 takes the same time** with prices that are 100 times as high.
+- **Calculations are plain Rust so far,** one row at a time. That's fine for the few rows after a grouping.
+
 ## Steps
 
-1. Q1, and everything in the first list. That gets merged right away.
+1. Q1, and everything in the first list. That's done.
 2. The second list.
 3. The third list.

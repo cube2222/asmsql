@@ -674,6 +674,27 @@ impl Generator<'_> {
                 f.branch_x(kept, Cond::Ne, high, self.failures.sum);
                 (out, some(sum))
             }
+            Step::Large { out, low, high, is_rest } => {
+                let (low, high) = (get(low).number, get(high).number);
+                let carry = f.lsr_x(low, 32);
+                let high = f.add_x(high, carry);
+                // 96 bits with the sign flipped. The highest byte says whether 12 bytes are enough, and that's the same for both numbers.
+                let sign = f.constant::<X>(1 << 63);
+                let high = f.eor_x(high, sign);
+                let number = if *is_rest {
+                    let low = f.and_x_imm(low, LOW_HALF);
+                    let rest = f.add_x_lsl(low, high, 32);
+                    f.rev_x(rest)
+                } else {
+                    let first = f.lsr_x(high, 56);
+                    let first = f.sub_x_imm(first, 1);
+                    f.branch_x_imm(first, Cond::AboveEq, 254, self.failures.sum);
+                    let start = f.lsr_x(high, 32);
+                    let start = f.rev_x(start);
+                    f.add_x_imm(start, 12)
+                };
+                (out, some(number))
+            }
             Step::Spread { out, count, sum, squares } => {
                 // With 128 bits, in two halves. The sum of the numbers has at most 64 bits, without its sign.
                 let [sum, squares] = [sum, squares].map(|(low, high)| {

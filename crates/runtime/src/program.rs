@@ -57,9 +57,11 @@ impl<'a> Execution<'a> {
         if let Then::Repeat { .. } = part.then {
             return self.repeat(&part, planner, &own_cancel);
         }
-        let rows = match self.rows_of(&part, &own_cancel) {
+        // Without this one, others may get by with less memory.
+        let is_attempt = matches!(part.then, Then::Store { unless: Some(_), .. });
+        let rows = match if is_attempt { catch(|| self.rows_of(&part, &own_cancel)) } else { self.rows_of(&part, &own_cancel) } {
             Ok(rows) => rows,
-            Err(crate::Error::TooMany) => {
+            Err(error) if matches!(error, crate::Error::TooMany) || is_attempt && matches!(error, crate::Error::QueryMemory(_)) => {
                 planner.finished(part.number, Outcome::TooMany);
                 return Ok(None);
             }
@@ -76,7 +78,10 @@ impl<'a> Execution<'a> {
                 Err(error) => return planner.failed(part.number, error).map(|()| None).map_err(Into::into),
             },
             Then::Store { unless: Some(many), .. } if rows.len() >= many => Outcome::TooMany,
-            Then::Store { types, columns, adds_to, .. } => Outcome::Stored(self.store(part.number, rows, &columns, &types, adds_to, part.numbered)?),
+            Then::Store { types, columns, adds_to, .. } => match self.store(part.number, rows, &columns, &types, adds_to, part.numbered) {
+                Err(crate::Error::QueryMemory(_)) if is_attempt => Outcome::TooMany,
+                stored => Outcome::Stored(stored?),
+            },
             Then::Repeat { .. } => unreachable!("it runs in another way"),
         };
         planner.finished(part.number, outcome);

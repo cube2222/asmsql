@@ -42,7 +42,7 @@ Graviton5 while nothing else ran, 2026-12-28. The time per comparison is on one 
 - **Putting `',' || id || ','` together** takes about 8 of the 14.3 ns. Comparing its parts directly could save some of that, but it's 2.5 times as fast as DuckDB already, so we don't.
 - **After a cheap filter,** a `LIKE` only runs for the rows that are left, as for other functions of text.
 
-**SQLStorm:** of the 17 open queries with a calculated `LIKE`, 15 finish within 10 s. DuckDB returns the same for 12, and is too slow for one. Two differ because rows are equal in what they're sorted by: without its `LIMIT`, `tpch/27899` returns the same, and so does `job/21694` without its rank. The other two are `tpch/31689`, which isn't supported because of its recursion, and `tpch/1713`, see below.
+**SQLStorm:** of the 17 open queries with a calculated `LIKE`, 16 finish. DuckDB returns the same for 13, and is too slow for one. Two differ because rows are equal in what they're sorted by: without its `LIMIT`, `tpch/27899` returns the same, and so does `job/21694` without its rank. The last one is `tpch/31689`, which isn't supported because of its recursion.
 
 ## Step 3: calculated regular expressions
 
@@ -63,14 +63,4 @@ As designed: a table of patterns, each compiled once. Until one repeats, `Regex:
 
 Generating the kernels comes on top, about 50 µs for each. With 1,000 names and 100,000 texts, that's 50 of 700 ms.
 
-**Searching for all patterns at once** would gain far more, such as with Aho-Corasick: one pass over each text, instead of one for each name. With 1,000 names, a text takes 7 µs now. If one pass took 50 to 100 ns, which is a guess, that would be about 100 times as fast. It needs a join of its own, which finds the names for each text. All 17 queries of SQLStorm have the shape for it. But they take at most 0.8 s, apart from `tpch/1713`, so it isn't urgent.
-
-## Found on the way
-
-**A `LEFT JOIN` with a condition on calculated text can take forever** if a larger table is joined after it. It's the same with `strpos`, also before this work:
-
-```sql
-SELECT count(*) FROM nation LEFT JOIN customer ON strpos(c_name, n_name) > 0 LEFT JOIN orders ON o_orderkey < 1200000
-```
-
-DuckDB takes 63 ms, and we take more than 10 s. Such conditions are only checked in the last stage of a query (`is_checked` in `build/across.rs`), so every order goes through all pairs of the other two tables. For inner joins, `optimizer/pairs.rs` runs them first as a query of their own. Left joins would need the same. That's why `tpch/1713` doesn't finish.
+**Searching for all patterns at once** would gain far more, such as with Aho-Corasick: one pass over each text, instead of one for each name. With 1,000 names, a text takes 7 µs now. If one pass took 50 to 100 ns, which is a guess, that would be about 100 times as fast. It needs a join of its own, which finds the names for each text. All 17 queries of SQLStorm have the shape for it. But they take at most 0.8 s, so it isn't urgent.

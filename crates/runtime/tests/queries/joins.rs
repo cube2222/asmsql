@@ -2,7 +2,7 @@
 
 use crate::{common::*, memory::table, orders::{random_rule, with_last}};
 use compiler::DAY;
-use runtime::{AtOnce, ByRows, Cancel, Engine, Error, Filtering, GroupOptions, GroupsFirst, JoinOptions, KeyFilters, MemoryColumn, MemoryTable, MergeEarly, Options, Strategy, Tables, Type};
+use runtime::{AtOnce, ByRows, Cancel, ComparingPairs, Engine, Error, Filtering, GroupOptions, GroupsFirst, JoinOptions, KeyFilters, MemoryColumn, MemoryTable, MergeEarly, OptimizerOptions, Options, Strategy, Tables, Type};
 use std::{
     collections::HashMap,
     path::Path,
@@ -63,6 +63,11 @@ fn joining_engines(seed: u64) -> Vec<(String, Engine)> {
         let joins = JoinOptions { groups_first: GroupsFirst::Always, rule: random_rule(seed + 70), ..default.clone() };
         let groups = GroupOptions { table_size: 0, few_shared, ..Default::default() };
         engines.push((format!("groups first, which {name}"), Engine::new(Options { threads: 3, joins, groups, ..Default::default() })));
+    }
+    // All pairs that a condition is about are compared first, but not all engines can store those that match.
+    for (name, most, joins) in [("pairs first", usize::MAX - 1, default.clone()), ("pairs first in random orders", usize::MAX - 1, JoinOptions { rule: random_rule(seed + 80), ..default.clone() }), ("pairs first, mostly in vain", 20, default)] {
+        let optimizer = OptimizerOptions { pairs: ComparingPairs::UpTo(most), ..Default::default() };
+        engines.push((name.into(), Engine::new(Options { threads: 3, joins, optimizer, ..Default::default() })));
     }
     engines
 }
@@ -622,6 +627,86 @@ fn query_about_one_side(sizes: &[Size], random: &mut Random) -> JoinQuery {
     joined(from, if kind < 6 { [lefts, rights].concat() } else { lefts }, random)
 }
 
+/// Tables with a condition that all of their pairs have to be compared for, and other tables that are joined with these before, after or around it.
+fn query_comparing_pairs(sizes: &[Size], random: &mut Random) -> JoinQuery {
+    let few = |random: &mut Random, most: f64| {
+        let possible: Vec<usize> = (0..sizes.len()).filter(|table| sizes[*table].rows as f64 <= most).collect();
+        if possible.is_empty() { (0..sizes.len()).min_by_key(|table| sizes[*table].rows).unwrap() } else { *random.pick(&possible) }
+    };
+    let (first, second) = (few(random, 300.0), few(random, 300.0));
+    let mut rows = (sizes[first].rows * sizes[second].rows) as f64;
+    let compared = |random: &mut Random| match random.below(12) {
+        0 => "x0.s || x1.t > 'key 2'".into(),
+        1 => "x1.s LIKE '%' || x0.i || '%'".into(),
+        2 => "x0.s NOT LIKE '%' || x1.i || '%'".into(),
+        3 => "x0.l + x1.l <> 7".into(),
+        4 => "(x0.v + x1.v) % 7 = 3".into(),
+        5 => "coalesce(x0.s, 'none') || coalesce(x1.t, 'none') LIKE '%1%n%'".into(),
+        6 => "upper(x0.s) <> upper(x1.t)".into(),
+        7 => "(x0.i = x1.l OR x0.s = x1.t)".into(),
+        // It could fail, but doesn't.
+        8 => "CAST(x0.v || '' || x1.v AS BIGINT) % 3 = 0".into(),
+        9 => "x0.v < x1.v AND x0.s <> x1.s".into(),
+        10 => is_nullable("x0.i", "x1.l", random),
+        _ => "contains(x1.s, x0.s)".to_string(),
+    };
+    let kinds = ["JOIN", "JOIN", "LEFT JOIN", "LEFT JOIN", "LEFT JOIN", "FULL JOIN", "SEMI JOIN", "ANTI JOIN"];
+    let kind = *random.pick(&kinds);
+    let mut on = compared(random);
+    match random.below(8) {
+        0 => on += " AND x0.i = x1.m",
+        1 => on += " AND x0.v % 3 > 0",
+        2 => on += " AND x1.n IS NOT NULL",
+        3 => on = format!("{on} AND {}", compared(random)),
+        _ => {}
+    }
+    let (first_table, second_table) = (format!("{} AS x0", NAMES[first]), format!("{} AS x1", NAMES[second]));
+    let has_second = !["SEMI JOIN", "ANTI JOIN"].contains(&kind);
+    // The other tables, each with how it's joined with one of these.
+    let mut names = vec!["x0".to_string()];
+    let mut join = |number: usize, to: &str, random: &mut Random| -> (String, String, String) {
+        let name = format!("x{number}");
+        let has_key = random.below(4) > 0;
+        let table = few(random, if has_key { 100_000.0 / rows.max(1.0) * sizes[0].different as f64 } else { 50_000.0 / rows.max(1.0) });
+        rows *= if has_key { sizes[table].matches().max(1.0) } else { sizes[table].rows as f64 };
+        let of = random.pick(&KEYS);
+        let on = match random.below(3) {
+            _ if has_key => format!("{to}.{} = {name}.{}", random.pick(of), random.pick(of)),
+            0 => format!("{name}.v % 5 = 1"),
+            1 => format!("{to}.v < {name}.v"),
+            _ => "true".into(),
+        };
+        let on = if random.below(3) == 0 { format!("{on} AND {name}.v % 3 <> 1") } else { on };
+        (random.pick(&["JOIN", "JOIN", "LEFT JOIN", "LEFT JOIN", "SEMI JOIN", "ANTI JOIN"]).to_string(), format!("{} AS {name}", NAMES[table]), on)
+    };
+    let mut sql = first_table;
+    let is_around = random.below(4) == 0;
+    if !is_around && random.below(2) == 0 {
+        let (kind, table, on) = join(2, "x0", random);
+        sql = format!("{sql} {kind} {table} ON {on}");
+        names.extend((!["SEMI JOIN", "ANTI JOIN"].contains(&&kind[..])).then(|| "x2".into()));
+    }
+    sql = format!("{sql} {kind} {second_table} ON {on}");
+    names.extend(has_second.then(|| "x1".into()));
+    if is_around {
+        let (kind, table, on) = join(2, random.pick(&names).clone().as_str(), random);
+        // Its own rows are the ones that stay.
+        let kind = if kind.starts_with("LEFT") { "LEFT JOIN" } else { "JOIN" };
+        sql = format!("{table} {kind} ({sql}) ON {on}");
+        names.push("x2".into());
+    }
+    for number in 3..3 + random.below(3) {
+        let (kind, table, on) = join(number, random.pick(&names).clone().as_str(), random);
+        sql = format!("{sql} {kind} {table} ON {on}");
+        names.extend((!["SEMI JOIN", "ANTI JOIN"].contains(&&kind[..])).then(|| format!("x{number}")));
+    }
+    if random.below(3) == 0 {
+        let name = random.pick(&names).clone();
+        sql += &format!(" WHERE {}", random.pick(&["x0.v % 4 > 0".to_string(), format!("{name}.v IS NULL"), format!("coalesce({name}.v, 1) % 2 = 1")]));
+    }
+    joined(sql, names, random)
+}
+
 /// What to check: all rows in any order, rows in order, or that some rows are among all of them.
 enum Asked {
     AnyOrder(String),
@@ -793,6 +878,42 @@ fn random_joins_of_all_kinds() {
 #[test]
 fn random_conditions_about_one_side() {
     check_random("one-side", 12, &query_about_one_side);
+}
+
+#[test]
+fn random_pairs_that_are_compared() {
+    check_random("pairs", 12, &query_comparing_pairs);
+}
+
+/// A condition can only fail for pairs that are still there at the end, also if they are compared before that.
+#[test]
+fn pairs_that_nobody_needs() {
+    let text = |values: &[&str]| MemoryColumn::text(&values.iter().map(|text| Some(text.to_string())).collect::<Vec<_>>());
+    let ints = |values: &[i64]| MemoryColumn::typed(Type::Int32, values);
+    let options = [ComparingPairs::Adaptive, ComparingPairs::UpTo(usize::MAX - 1), ComparingPairs::UpTo(1)];
+    for pairs in options {
+        let mut engine = Engine::new(Options { threads: 2, optimizer: OptimizerOptions { pairs, ..Default::default() }, ..Default::default() });
+        // The second row of `a` can't be converted, but it has no match in `c`. The third one has two matches in `b`.
+        engine.add("a", MemoryTable::new(vec![("k".into(), ints(&[1, 2, 3])), ("s".into(), text(&["1", "x", "2"]))]));
+        engine.add("b", MemoryTable::new(vec![("s".into(), text(&["1", "2", "22"]))]));
+        engine.add("c", MemoryTable::new(vec![("k".into(), ints(&[1, 1, 4]))]));
+        let run = |sql: &str| engine.query(sql).map(|result| cells(&result).into_iter().map(|row| row.into_iter().map(|cell| cell.map(|cell| cell.number())).collect::<Vec<_>>()).collect::<Vec<_>>());
+        for (sql, expected) in [
+            ("SELECT count(*), count(b.s) FROM a LEFT JOIN b ON CAST(a.s || b.s AS INTEGER) > 12 JOIN c ON c.k = a.k", vec![vec![Some(2), Some(2)]]),
+            ("SELECT count(*), count(b.s) FROM a JOIN c ON c.k = a.k LEFT JOIN b ON CAST(a.s || b.s AS INTEGER) > 200", vec![vec![Some(2), Some(0)]]),
+            ("SELECT count(*) FROM a JOIN b ON CAST(a.s || b.s AS INTEGER) > 11 JOIN c ON c.k = a.k", vec![vec![Some(4)]]),
+            ("SELECT count(*), max(length(v)) FROM (SELECT (SELECT b.s FROM b WHERE b.s LIKE '%' || a.s || '%') AS v FROM a JOIN c ON c.k = a.k)", vec![vec![Some(2), Some(1)]]),
+        ] {
+            assert_eq!(run(sql).unwrap_or_else(|error| panic!("{sql}, {pairs:?}: {error}")), expected, "{sql}, {pairs:?}");
+        }
+        for (sql, error) in [
+            ("SELECT count(*), count(b.s) FROM a LEFT JOIN b ON CAST(a.s || b.s AS INTEGER) > 12 JOIN c ON c.k < a.k", "'x"),
+            ("SELECT max(v) FROM (SELECT (SELECT b.s FROM b WHERE b.s LIKE '%' || a.s || '%') AS v FROM a JOIN c ON c.k < a.k)", "more than one row"),
+        ] {
+            let result = run(sql);
+            assert!(result.as_ref().is_err_and(|other| other.to_string().contains(error)), "{sql}, {pairs:?}: {result:?}");
+        }
+    }
 }
 
 /// `JOIN_SEED` and `JOIN_SETS` are for longer hunts. With `JOIN_SQL`, it's only this query over the tables of a seed.

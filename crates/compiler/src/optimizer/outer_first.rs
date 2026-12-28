@@ -19,10 +19,10 @@ const BUDGET: usize = 20;
 
 /// About how many nanoseconds of a thread each row of these tables takes, and each one that's left and stored. Those can have several texts.
 const OUTER_ROW: usize = 16;
-const STORED_ROW: usize = 150;
+pub(super) const STORED_ROW: usize = 150;
 
 /// The same for everything else that a part takes, such as generating its code, while most threads have nothing to do.
-const PART: usize = 4_000_000;
+pub(super) const PART: usize = 4_000_000;
 
 /// With fewer groups than this, adding a row to one takes hardly longer than looking up whether it's needed. Then only far fewer rows may filter a subquery: one in
 /// this many of its groups. With 10 million rows, it was worth it for up to 7% of 500 groups, 20% of 1,000, and 33% of 2,000 to 16,000.

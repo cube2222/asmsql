@@ -25,6 +25,17 @@ SELECT count(*), sum(p_size) FROM part WHERE EXISTS (SELECT * FROM region WHERE 
 ;
 SELECT n_name, (SELECT count(*) FROM supplier WHERE s_address LIKE left(n_name, 1) || '%' || lower(right(n_name, 1))) FROM nation
 ;
+-- The same if larger tables are joined before or after that, so that each pair would be compared many times.
+SELECT n_name, count(*), count(c_custkey), max(o_totalprice) FROM nation LEFT JOIN customer ON c_comment LIKE '%' || lower(left(n_name, 3)) || '%' LEFT JOIN orders ON o_custkey % 25 = n_nationkey AND o_orderkey < 800000 GROUP BY n_name
+;
+SELECT n_name, count(*), count(c_custkey), sum(o_totalprice) FROM nation JOIN orders ON o_custkey % 25 = n_nationkey LEFT JOIN customer ON c_name || n_name LIKE '%99%99%I%A%' WHERE o_orderkey < 4000 GROUP BY n_name
+;
+SELECT r_name, count(*), min(c_name), max(s_name) FROM region JOIN nation ON n_regionkey = r_regionkey JOIN customer ON c_comment LIKE '%' || lower(left(n_name, 3)) || '%' JOIN supplier ON s_nationkey = n_nationkey GROUP BY r_name
+;
+SELECT count(*), count(n_name), count(c_name) FROM orders LEFT JOIN (SELECT n_nationkey, n_name, c_name FROM nation LEFT JOIN customer ON strpos(c_comment, lower(left(n_name, 3))) > 0) AS t ON o_custkey % 25 = n_nationkey
+;
+SELECT s_name, (SELECT max(c_name) FROM customer WHERE c_comment LIKE '%' || lower(left(n_name, 3)) || '%') FROM supplier JOIN nation ON s_nationkey = n_nationkey WHERE s_suppkey < 100
+;
 -- The value of a subquery.
 SELECT count(*), max(p_name) FROM part WHERE p_name LIKE (SELECT split_part(min(p_name), ' ', 1) FROM part) || '%' OR p_name LIKE '%' || (SELECT split_part(max(p_name), ' ', 2) FROM part WHERE p_size = 7) || '%'
 ;

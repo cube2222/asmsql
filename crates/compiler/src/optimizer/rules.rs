@@ -101,6 +101,7 @@ pub const DOWN: &[Rule] = &[
     Rule { of: Some(Optimization::EarlyConditions), apply: |planner, query| planner.filter_before_pairs(query) },
     // Conditions can make a simpler join of another one.
     Rule { of: None, apply: |planner, query| planner.separate_joins(query) },
+    Rule { of: Some(Optimization::EarlyConditions), apply: |planner, query| planner.compare_pairs_first(query) },
     Rule { of: Some(Optimization::Merging), apply: |planner, query| planner.join_each_time(query) },
     Rule { of: Some(Optimization::Narrowing), apply: |planner, query| planner.narrow_by_results(query) },
     Rule { of: Some(Optimization::Narrowing), apply: |planner, query| planner.try_outer_first(query) },

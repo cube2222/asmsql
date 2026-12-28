@@ -56,7 +56,7 @@ pub use plan::{
     conversion_can_fail, converted, float_order, from_float_order,
 };
 pub use print::{printed, write_value};
-pub use optimizer::{FrontEnd, Optimization, OptimizerOptions, Outcome, Part, Planner, Source, Stored, SubqueryFilters, Then};
+pub use optimizer::{ComparingPairs, FrontEnd, Optimization, OptimizerOptions, Outcome, Part, Planner, Source, Stored, SubqueryFilters, Then};
 pub use program::{Chosen, Compared, Constants, First, FirstOfEach, Known, Named, Origin, Program, Query, Recursion, Rounds, Side, SubqueryId, Unnested, Wanted};
 pub use snappy::{FIRST_CHUNK, SNAPPY_SLACK, SNAPPY_TAIL, Snappy, SnappyFn, SnappyState, SnappyTables};
 pub use sort::{GroupBounds, KNOWN_TEXTS, KnownText, Place, SortFn, SortState, Sorter, SplitNode, SplitTree, logarithm, string_word};

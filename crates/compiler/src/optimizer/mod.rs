@@ -59,6 +59,7 @@ pub type FrontEnd<'a> = dyn Fn(&Known) -> Result<Program> + 'a;
 #[derive(Clone, Debug, Default)]
 pub struct OptimizerOptions {
     pub filters: SubqueryFilters,
+    pub pairs: ComparingPairs,
     /// Whether subqueries that depend on the query around them always run for just the values that the outer rows have, instead of all of their
     /// own keys.
     pub only_outer_values: bool,
@@ -81,6 +82,16 @@ pub enum SubqueryFilters {
     #[default]
     Adaptive,
     Always,
+}
+
+/// When all pairs of rows from some tables are compared before these are joined with others.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum ComparingPairs {
+    /// If they would be compared many times otherwise.
+    #[default]
+    Adaptive,
+    /// Always, but it's in vain if more pairs than this match.
+    UpTo(usize),
 }
 
 /// Something that can run now, because all that it reads is there.
@@ -192,6 +203,10 @@ struct State {
     most: Option<usize>,
     /// Whether the tables around its subqueries have a query of their own already, or don't need one.
     has_tried_outer: bool,
+    /// Whether it only compares pairs for another one, which has to do that itself if there are too many.
+    compares_pairs: bool,
+    /// Whether that was in vain, so that it compares all pairs on its own.
+    compares_together: bool,
     /// With how many rows of recursions it has been tried in vain.
     tried: usize,
     /// If it's a recursion, whether each round has to be planned.
@@ -207,7 +222,7 @@ struct State {
 
 impl State {
     fn new(before: Option<usize>) -> Self {
-        State { needs: Needs::default(), connections: None, passed: Rows::all(), is_as_early_as_possible: vec![], narrowed_by: vec![], before, is_separate: false, most: None, has_tried_outer: false, tried: 0, has_single_rounds: false, rounds: (0, Duration::ZERO), round_started: None, is_endless: false, checked: vec![] }
+        State { needs: Needs::default(), connections: None, passed: Rows::all(), is_as_early_as_possible: vec![], narrowed_by: vec![], before, is_separate: false, most: None, has_tried_outer: false, compares_pairs: false, compares_together: false, tried: 0, has_single_rounds: false, rounds: (0, Duration::ZERO), round_started: None, is_endless: false, checked: vec![] }
     }
 }
 
@@ -433,13 +448,24 @@ impl<'a> Planner<'a> {
             }
             (For::Query(query), Outcome::TooMany) => {
                 self.note(|_| format!("part {part} has too many rows to filter anything, so its tables are joined with the others"));
-                (self.states[query].most, self.states[query].is_separate) = (None, false);
+                self.join_with_others(query);
             }
             (For::Attempt(attempt), Outcome::TooMany) => {
                 self.note(|_| format!("part {part} has too many rows to filter anything"));
                 self.large.extend(attempt.plan.rows_and_limit().map(|(rows, limit)| (rows.clone(), limit)));
             }
             _ => unreachable!("parts say what should happen with their rows"),
+        }
+    }
+
+    /// Gives up a query that has only run on its own as an attempt. Then rules make it a part of the one that reads it again.
+    fn join_with_others(&mut self, query: usize) {
+        let state = &mut self.states[query];
+        (state.most, state.is_separate) = (None, false);
+        if std::mem::take(&mut state.compares_pairs) {
+            for reader in self.order() {
+                self.states[reader].compares_together |= self.program.queries[reader].plan.queries().contains(&query);
+            }
         }
     }
 
@@ -475,6 +501,12 @@ impl<'a> Planner<'a> {
             _ => {}
         }
         let is_about_values = error.is_about_row() || matches!(error, Error::SeveralRows | Error::SumOverflow);
+        if let For::Query(query) = of && self.states[query].most.is_some() && is_about_values {
+            // That could be about a row that nobody needs once it's joined with the others.
+            self.note(|_| format!("part {part} failed: {error}. That may not matter, so its tables are joined with the others"));
+            self.join_with_others(query);
+            return Ok(());
+        }
         let Some(subquery) = can_fail.filter(|_| is_about_values) else {
             if !matches!(of, For::Rounds(_)) && self.query_of(&of).is_none_or(|query| !self.is_of_round(query)) {
                 return Err(error);

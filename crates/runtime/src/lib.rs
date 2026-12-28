@@ -43,7 +43,7 @@ mod unnest;
 mod zstd;
 
 pub use batch::Filtering;
-pub use compiler::{AtOnce, Bounds, ByRows, Column, ColumnType, Estimate, Estimates, Facts, Optimization, OptimizerOptions, SubqueryFilters, Finished, JoinRule, Joins, Left, Link, LinkKind, Progress, Schema, Stage, Type};
+pub use compiler::{AtOnce, Bounds, ByRows, Column, ColumnType, ComparingPairs, Estimate, Estimates, Facts, Optimization, OptimizerOptions, SubqueryFilters, Finished, JoinRule, Joins, Left, Link, LinkKind, Progress, Schema, Stage, Type};
 pub use groups::{GroupOptions, MergeEarly, Strategy};
 pub use recursion::RoundOptions;
 pub use joins::{GroupsFirst, JoinOptions, JoinedRows, KeyFilters, Tables};

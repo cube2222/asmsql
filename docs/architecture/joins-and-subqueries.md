@@ -103,7 +103,7 @@ Mistakes here silently give wrong results:
 ## What it can't do well
 
 - **Memory:** stored tables have to fit into the query's limit, or it fails.
-- **Without an equality,** all pairs are compared if a condition is about both sides, or those within a range if the stored rows are sorted by it. That's still too many for ["the latest one before"](../benchmarks.md#where-were-slower).
+- **Without an equality,** all pairs are compared if a condition is about both sides, [but only once](../../crates/compiler/src/optimizer/pairs.rs) if other tables would repeat them, or those within a range if the stored rows are sorted by it. That's still too many for ["the latest one before"](../benchmarks.md#where-were-slower).
 - **The result of a `FULL JOIN`** is stored before others can be joined with it.
 
 ## Where things are

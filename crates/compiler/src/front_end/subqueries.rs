@@ -7,7 +7,7 @@
 //!    is a join with `b` that only says whether there's a match.
 //! 2. **It's grouped by its own keys,** if all that connects it are equalities: `(SELECT max(y) FROM b WHERE b.k = a.k)` is a join with
 //!    `SELECT k, max(y) FROM b GROUP BY k`.
-//! 3. **It runs for all different values that the outer rows have.** This always works. The outer rows are stored first, the values are
+//! 3. **It runs for all different values that the outer rows have.** This works for all others, apart from a few rare kinds that are an error. The outer rows are stored first, the values are
 //!    one more table of the subquery, and everything in there is grouped by them.
 //!
 //! In the last two, whatever comes after the aggregates is calculated in the query around it.

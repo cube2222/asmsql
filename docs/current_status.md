@@ -6,7 +6,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 **Development is paused since 2026-12-28,** and Kuba says when it goes on. A larger machine comes first, with 8 cores and 32 GB.
 
-**Running now:** a subagent writes the architecture page on joins and subqueries, in the workspace `joins`.
+**Running now:** nothing.
 
 **The state of `main`:** it has everything that's finished. But the whole test suite last passed at `0bed351b`. Since then, only the affected tests ran on each merge, and nothing ran on the last four pieces together: the memory of the Parquet reader, fewer threads if memory is scarce, `array_agg(DISTINCT x)` in any order, and the stored results of DuckDB.
 
@@ -27,7 +27,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 7. **[Two experiments with stored results](old/20261226-stored-results.md#plan-two-experiments):** passing them on without storing them, and possibly kernels that work directly on rows.
 8. **[Calculated patterns for `LIKE`, and `~` and `!~`](workdocs/calculated-patterns.md).**
 
-**Next to that: the [rest of the cleanup](workdocs/docs-cleanup.md) of the documents.** The page on joins and subqueries is a sample. If Kuba likes it, the others follow, and then `docs/old` gets emptied.
+**Next to that: the [rest of the cleanup](workdocs/docs-cleanup.md) of the documents.** The [page on joins and subqueries](architecture/joins-and-subqueries.md) is a sample. If Kuba likes it, the others follow, and then `docs/old` gets emptied.
 
 **Later, without an order:**
 

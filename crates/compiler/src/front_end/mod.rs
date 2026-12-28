@@ -344,8 +344,7 @@ impl<'a> Clauses<'a> {
                 others.push(condition);
                 continue;
             }
-            // Of several results with the same name, the first one is meant here.
-            match groups.around().context.only_columns(|| passes(condition, groups)) {
+            match passes(condition, groups) {
                 Err(Error::UnknownColumn(_)) => others.push(condition),
                 passes => level.filter(passes?),
             }
@@ -408,7 +407,7 @@ impl<'a> Clauses<'a> {
         let items = &self.select.projection;
         let item = match key {
             ast::Expr::Identifier(name) if matches!(table.named(name), Err(Error::UnknownColumn(_))) => {
-                items.iter().find(|item| matches!(item, SelectItem::ExprWithAlias { alias, .. } if alias.value.eq_ignore_ascii_case(&name.value)))
+                items.iter().rfind(|item| matches!(item, SelectItem::ExprWithAlias { alias, .. } if alias.value.eq_ignore_ascii_case(&name.value)))
             }
             _ => match integer(key) {
                 Some(position) => Some(at(position, items)?),

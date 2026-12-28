@@ -189,10 +189,13 @@ impl<'a> Scope<'a> for AliasScope<'_, 'a> {
 
     fn column(&mut self, expr: &ast::Expr) -> Result<Option<Expr>> {
         let ast::Expr::Identifier(name) = expr else { return self.input.column(expr) };
+        if self.input.results().is_some_and(|results| results.find(expr).is_some()) {
+            return if self.alias_first { aliased(expr, &mut *self.input).map(Some) } else { self.input.column(expr) };
+        }
         let is_named = |output: &&Output| output.name.eq_ignore_ascii_case(&name.value);
         let mut named = self.outputs.iter().filter(is_named).map(|output| &output.expr);
         let alias = named.next().cloned();
-        // Such as after `SELECT a.x, b.x`. If these are aliases, the first one is meant, as in DuckDB.
+        // Such as after `SELECT a.x, b.x`.
         if named.any(|other| Some(other) != alias.as_ref())
             && let Err(error @ Error::AmbiguousName(_)) = self.input.column(expr)
         {

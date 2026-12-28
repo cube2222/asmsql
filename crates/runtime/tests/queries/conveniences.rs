@@ -192,6 +192,16 @@ fn names_of_the_same_select() {
         "SELECT x + 1 AS p, p * 2 AS q, q - p FROM a",
         "SELECT x + 1 AS p, P FROM a WHERE p > 5",
         "SELECT x AS p, x + 1 AS p, p FROM a",
+        // Of several items with the same name, it's the last one.
+        "SELECT x AS p, -x AS p FROM a WHERE p > 0 ORDER BY p, id LIMIT 5",
+        "SELECT x AS p, -x AS p FROM a ORDER BY p + 1, id LIMIT 5",
+        "SELECT id AS p, -id AS p FROM a QUALIFY row_number() OVER (ORDER BY p) <= 3 AND p < 0",
+        "SELECT k AS p, sum(x) AS p FROM a GROUP BY k HAVING p > 5 ORDER BY p, k",
+        "SELECT sum(x) AS p, k AS p FROM a GROUP BY p HAVING p > 2",
+        "SELECT DISTINCT ON (p) k % 2 AS p, k AS p FROM a ORDER BY p",
+        // But without `AS`, it isn't a new name, wherever it is.
+        "SELECT -id AS id, id FROM a ORDER BY id LIMIT 5",
+        "SELECT a.id, -b.id AS id FROM a JOIN b ON a.k = b.k ORDER BY id, a.id LIMIT 5",
         // A column of the table comes first.
         "SELECT x + 1 AS m, m, k AS x, x FROM a WHERE m > 2",
         "SELECT x + 1 AS m, count(*) FROM a GROUP BY m, x HAVING m > 2",

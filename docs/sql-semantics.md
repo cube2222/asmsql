@@ -35,8 +35,7 @@ What PostgreSQL, DuckDB, DataFusion and we do where SQL leaves room, or where en
 | `SELECT b * 2, a + 1 AS b` | Error | Error | Error | Error |
 | `SELECT (SELECT ...) AS b, b * 2` | Error | Error | Error | Works |
 | `GROUP BY b + 1` | Error | Error | Works | Works |
-| Two items called `b`, in `WHERE b > 5` | Error | The last one | Error | The last one |
-| The same in `HAVING`, `QUALIFY` and `ORDER BY` | Error | The last one | Error | The first one |
+| `SELECT a AS b, -a AS b`, what `b` is in the rest of the query | Error | The last one | Error | The last one |
 
 - **A column always comes before such a name,** because that's what it means in standard SQL. So a query from PostgreSQL returns the same with us.
 

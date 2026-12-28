@@ -548,7 +548,7 @@ impl Joining<'_, '_> {
             let value = if matches!(&aggregate, ast::Expr::Function(function) if is_count(function)) { types::first_present(vec![value, zero]) } else { value };
             (aggregate, value)
         });
-        let results = Results { items: &clauses.select.projection, count: 0 };
+        let results = Results { items: &clauses.select.projection, count: clauses.select.projection.len() };
         let mut scope = OnlyGroup { aggregates: known.collect(), outer: scope, named: &clauses.named, results };
         let columns = if needs_columns || clauses.select.having.is_some() { clauses.columns(&mut scope)?.supported } else { vec![] };
         let having = clauses.select.having.as_ref().map(|having| predicate(having, &mut AliasScope { input: &mut scope, outputs: &columns, alias_first: false }));

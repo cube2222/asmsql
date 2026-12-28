@@ -502,9 +502,11 @@ impl Joining<'_, '_> {
         for (number, condition) in clauses.conditions().into_iter().enumerate().filter(|(_, condition)| look.uses(condition)) {
             let ast::Expr::BinaryOp { left, op: ast::BinaryOperator::Eq, right } = condition else { return None };
             let sides = [left, right].map(|side| (look.uses(side), names(side).iter().any(|name| !look.is_outer(name))));
+            // A subquery on the outer side can be about its own tables.
+            let is_outside = |side: &ast::Expr| within(side).is_empty();
             keys.push(match sides {
-                [(true, false), (false, true)] => (number, &**right, &**left),
-                [(false, true), (true, false)] => (number, &**left, &**right),
+                [(true, false), (false, true)] if is_outside(left) => (number, &**right, &**left),
+                [(false, true), (true, false)] if is_outside(right) => (number, &**left, &**right),
                 _ => return None,
             });
         }

@@ -1264,6 +1264,10 @@ fn connected_by_equalities() {
         "SELECT id FROM a WHERE EXISTS (SELECT * FROM b WHERE b.k = a.k AND b.x > (SELECT avg(x) FROM c WHERE c.k = b.k))",
         "SELECT id FROM (SELECT * FROM a WHERE EXISTS (SELECT * FROM b WHERE b.k = a.k)) AS q WHERE x > (SELECT min(x) FROM c WHERE c.k = q.k)",
         "SELECT q.id, c.id FROM (SELECT id, k, (SELECT max(x) FROM b WHERE b.k = a.k) AS most FROM a) AS q JOIN c ON q.k = c.k WHERE most > c.x",
+        // The side with something from outside can also be about the table in there.
+        "SELECT id, (SELECT max(b.x) FROM b WHERE b.k = CASE WHEN EXISTS (SELECT * FROM c WHERE c.x < b.id) THEN a.k ELSE a.m END) FROM a",
+        "SELECT id FROM a WHERE EXISTS (SELECT * FROM b WHERE a.k + (SELECT count(*) FROM c WHERE c.k = b.m) = b.k)",
+        "SELECT id FROM a WHERE EXISTS (SELECT * FROM b WHERE b.k = a.k + (SELECT count(*) FROM c WHERE c.x > 9))",
     ]);
 }
 

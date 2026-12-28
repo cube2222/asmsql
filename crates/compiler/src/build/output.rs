@@ -6,7 +6,7 @@ use crate::{
     Aggregate, Arithmetic, BestRow, Bounds, Column, Comparison, ConstantText, Exact, Expr, ExprKind, Facts, FirstOfGroups, FirstOfKeys, FloatFunction, GroupTable, Input, KeyEnd, Layout, LeftOfGroup, Order, Output, OutputColumn, OverTable,
     OfPairs, Pipeline, Rank, RowsToSort, Select, SortKey, SortedGroups, Spread, Step, TextOfRows, Type, Value, Ways, products_of,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 /// For queries that aren't about groups. Goes straight from batches of the table to rows.
 pub fn of_rows(ending: &Ending, table: &mut Table) -> Select {
@@ -102,7 +102,7 @@ impl<'a> ToSort<'a> {
         let mut left = Table::new(&facts, None);
         let then = then(&mut left);
         let scan = left.scan();
-        let needed: BTreeSet<usize> = scan.columns.iter().map(|column| column.number).collect();
+        let needed = scan.reads();
         let columns = output.columns.iter().copied().chain(more.into_iter().map(|(_, column)| column)).enumerate().filter(|(number, _)| needed.contains(number)).collect();
         GroupTable { scan, columns, width, then }
     }
@@ -253,7 +253,7 @@ pub fn group_table<T>(complete: Complete, table: Table, then: T) -> (Pipeline, G
     let scan = table.scan();
     let mut steps = Steps::default();
     let mut groups = Groups::new(&mut steps, complete);
-    let needed: BTreeSet<usize> = scan.columns.iter().map(|column| column.number).collect();
+    let needed = scan.reads();
     let (mut cells, mut columns) = (vec![], vec![]);
     for (number, ty) in complete.types().into_iter().enumerate() {
         // Also those that aren't needed, because a sum that doesn't fit is an error for every group.

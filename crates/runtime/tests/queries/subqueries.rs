@@ -1477,6 +1477,8 @@ fn tables_from_subqueries() {
         "WITH t AS (SELECT id, k IN (SELECT m FROM c) AS f FROM b WHERE x > 5) SELECT a.id, t.id, t.f, t.f IS NULL FROM a FULL JOIN t ON t.id = a.x",
         "SELECT id, (SELECT a.k IN (SELECT m FROM c) WHERE a.x > 5) FROM a",
         "SELECT id, (SELECT a.k IN (SELECT m FROM c) FROM b WHERE b.id = a.x) FROM a",
+        // Once the subquery has run, it's known that the list is the same for all rows, so none of its columns is needed for that.
+        "SELECT [q.k % 3][q.m:] FROM (SELECT DISTINCT c.s, c.x, a.k, a.m FROM c JOIN a ON c.k = a.k WHERE a.id = 0) AS q LEFT JOIN b ON b.id = q.x",
         "SELECT n, count(*), sum(k) FROM (SELECT k, count(*) AS n, sum(x) FROM a GROUP BY k) GROUP BY n",
         "SELECT avg(n), max(s) FROM (SELECT m, count(DISTINCT k) AS n, max(s) AS s FROM a GROUP BY m HAVING count(*) > 1)",
         "SELECT n FROM (SELECT count(*) AS n FROM a) WHERE n > 2",

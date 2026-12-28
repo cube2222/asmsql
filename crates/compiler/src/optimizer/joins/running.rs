@@ -37,7 +37,7 @@ impl Joins {
             let key = RunningKey { key: running.key, descending: false };
             let pipelines = Pipelines::with_running(&plan_over(&running.rest, facts, std::iter::empty()), hash_mask, Some(key))?;
             let is_of_table = |column: &usize| matches!(self.columns.get(*column), Some(ColumnOf::Table(_)));
-            self.needed.extend(pipelines.scan.columns.iter().map(|column| column.number).filter(is_of_table));
+            self.needed.extend(pipelines.scan.reads().into_iter().filter(is_of_table));
             self.running = Some(running);
         }
         Ok(self)

@@ -112,6 +112,11 @@ impl BestFirst {
 }
 
 impl Scan {
+    /// The numbers of the table's columns that it reads. What's only calculated from others has a number as well, but that can be any if it's made from constants.
+    pub fn reads(&self) -> BTreeSet<usize> {
+        self.columns.iter().filter(|column| !column.is_calculated(&self.columns)).map(|column| column.number).collect()
+    }
+
     /// The positions of the columns that filters and lookups need, as far as they are from the table itself.
     pub fn read_by_filters(&self) -> BTreeSet<usize> {
         let pipelines = self.filters.iter().chain(self.lookups.iter().map(|lookup| &lookup.key.pipeline));

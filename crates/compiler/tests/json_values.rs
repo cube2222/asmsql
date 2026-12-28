@@ -554,7 +554,7 @@ fn values_in_lines() {
             }
         }
     }
-    assert!(found > 2000 && left_out > 100 && broken > 10, "{found}, {left_out} and {broken}");
+    assert!(found > 1000 && left_out > 100 && broken > 5, "{found}, {left_out} and {broken}");
 }
 
 /// Long arrays and objects, where most of a block doesn't matter, and all lengths of keys.

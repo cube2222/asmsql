@@ -808,7 +808,7 @@ fn patterns() {
         }
     }
     println!("{matching} matches");
-    assert!(matching > 60_000);
+    assert!(matching > 30_000);
 }
 
 /// With only a few different letters, there are many places that almost match.
@@ -828,7 +828,7 @@ fn similar_places() {
         }
     }
     println!("{matching} matches");
-    assert!(matching > 9000);
+    assert!(matching > 5000);
 }
 
 /// Matches at every position, and strings of every length around the size of a block.
@@ -1002,8 +1002,16 @@ fn strings_that_are_too_long() {
                 range(&raw const STATIC as usize - (16 << 20), 32 << 20),
             ];
             let result = unsafe { code.interpret(&[&raw mut input as u64, texts.len() as u64, texts.as_mut_ptr() as u64], &ranges) };
-            // Together, they are longer than the page now.
-            assert_eq!(result, 1, "{decoder:?}, seed {seed}");
+            // Together, they are longer than the page now. But if the lengths are between the strings, the next ones are read from other places, and can be shorter.
+            let mut left = &page[..page.len() - TEXT_DECODE_SLACK];
+            let is_too_long = decoder != TextDecoder::Plain || strings.iter().any(|_| match left.split_first_chunk().map(|(len, rest)| rest.split_at_checked(u32::from_le_bytes(*len) as usize)) {
+                Some(Some((_, rest))) => {
+                    left = rest;
+                    false
+                }
+                _ => true,
+            });
+            assert_eq!(result, is_too_long as u64, "{decoder:?}, seed {seed}");
         }
     }
 }

@@ -25,8 +25,15 @@ pub fn query_in_time(engine: &Engine, sql: &str, seconds: u64) -> runtime::Resul
     let to_cancel = cancel.clone();
     std::thread::scope(|scope| {
         let watcher = scope.spawn(move || {
-            let is_late = wait.recv_timeout(limit) == Err(RecvTimeoutError::Timeout);
-            is_late.then(|| to_cancel.cancel()).is_some()
+            let has_time = || wait.recv_timeout(limit) != Err(RecvTimeoutError::Timeout);
+            let is_late = !has_time();
+            if is_late {
+                to_cancel.cancel();
+                if !has_time() {
+                    eprintln!("still busy long after it was cancelled: {sql}");
+                }
+            }
+            is_late
         });
         let result = catch_unwind(AssertUnwindSafe(|| engine.query_with(sql, &cancel)));
         drop(done);
@@ -588,7 +595,7 @@ pub fn check_rows(name: &str, query: &RowQuery, ours: runtime::Result<runtime::Q
         possible.sort();
         let mut possible = possible.into_iter();
         for row in found {
-            assert!(possible.any(|p| p == row), "{}: there are too many of {row:?} at {part:?}", context());
+            assert!(possible.any(|p| p == row), "{}: there are too many of {row:?} at {part:?}, where these are possible: {:?}", context(), same.iter().take(5).collect::<Vec<_>>());
         }
     }
     // Whether a batch of the table fails is only known for all of its rows together.

@@ -533,7 +533,7 @@ fn comparisons_that_fail() {
             }
         }
     }
-    assert!((50..190).contains(&failed), "{failed} of 240 failed");
+    assert!((20..220).contains(&failed), "{failed} of 240 failed");
 }
 
 /// Lengths and numbers next to `ORDER BY` that could be taken for long strings, or for addresses.

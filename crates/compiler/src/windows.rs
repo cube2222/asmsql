@@ -92,9 +92,13 @@ pub fn add_records(fields: &[AddedUp], starts_again: impl Fn(usize) -> bool, bef
     let mut field = 0;
     while field < fields.len() {
         if fields[field].level.is_some_and(&starts_again) {
-            before[field] = record[field];
-            field += 1;
-            continue;
+            // Nothing was added yet. The others don't matter then.
+            let cleared: &[usize] = match fields[field].merge {
+                Merge::Text { .. } => &[2],
+                Merge::Spread => &[0, 2, 3],
+                _ => &[0],
+            };
+            cleared.iter().for_each(|other| before[field + other] = 0);
         }
         let float = |bits: i64| f64::from_bits(bits as u64);
         let text = |numbers: &[i64]| Text { first: numbers[field] as u64, rest: numbers[field + 1] as u64 };

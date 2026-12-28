@@ -32,6 +32,10 @@ impl FloatFunction {
     /// Of the bits of a float that is stored like this. The result is as well.
     pub fn apply(self, bits: i64, ty: ColumnType) -> i64 {
         let is_narrow = ty == ColumnType::Int32;
+        if is_narrow && self == FloatFunction::Abs {
+            // Even a signaling NaN stays the same.
+            return bits & i32::MAX as i64;
+        }
         let bits = if is_narrow { widened(bits as u32) } else { bits as u64 };
         let float = f64::from_bits(bits);
         let result = match self {

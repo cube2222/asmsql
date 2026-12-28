@@ -5,10 +5,13 @@
 use crate::{common::*, memory::table};
 use compiler::{
     DAY,
-    Error::{DivisionByZero, NotConverted, OutOfRange, SumOverflow},
+    Error::{DivisionByZero, NotConverted, OutOfRange, SumOverflow, TooLarge},
 };
 use runtime::{Engine, Error::Compiler, Filtering, MemoryColumn, MemoryTable, Options, Type, Value};
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::{
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::atomic::{AtomicUsize, Ordering::Relaxed},
+};
 
 const UNUSUAL: [f64; 16] = [
     0.0, -0.0, 0.1, 0.5, 1.5, 2.5, -2.5, 7.0, 1e30, -1e-30, 3e38, 2147483647.5, f64::INFINITY, f64::NEG_INFINITY, f64::NAN, -f64::NAN,
@@ -87,6 +90,9 @@ struct Sql {
     ty: Type,
     /// Whether calculating it could fail for some values.
     can_fail: bool,
+    /// Whether we check for something that never happens here, such as a text of more than 1 GB. In a filter, that's the same as if it could fail: it comes after
+    /// everything that can't, in the order in which it's written.
+    is_checked: bool,
     /// Has 128 bits in DuckDB, because it's made from a sum.
     huge: bool,
     is_constant: bool,
@@ -94,7 +100,10 @@ struct Sql {
     columns: Option<Vec<String>>,
     /// What it's made of that could fail.
     fallible_parts: Vec<Sql>,
-    /// Compares something that can fail with a constant. We move that to the other side, so it doesn't fail. DuckDB
+    /// What to compare with a constant, if this is made by adding or multiplying other constants. We move these to the other side, so that only the rest can fail, and
+    /// the second part says whether it could. DuckDB does that as well, but not always, so it gets this with 128 bits.
+    moved: Option<(String, bool)>,
+    /// Compares a moment that can fail with a constant. We move that to the other side, so it doesn't fail. DuckDB
     /// often does the same, but not if it only tries to calculate it.
     is_moved: bool,
     /// For conditions in a filter, where a row that `AND` or `OR` have decided can't fail in what comes after
@@ -111,7 +120,7 @@ struct Sql {
 impl Sql {
     fn new(text: impl Into<String>, ty: Type) -> Sql {
         let text = text.into();
-        Sql { ours: text.clone(), duckdb: text, ty, can_fail: false, huge: false, is_constant: false, columns: Some(vec![]), fallible_parts: vec![], is_moved: false, guarded: None, both: None, exact: None, rounded: false }
+        Sql { ours: text.clone(), duckdb: text, ty, can_fail: false, is_checked: false, huge: false, is_constant: false, columns: Some(vec![]), fallible_parts: vec![], moved: None, is_moved: false, guarded: None, both: None, exact: None, rounded: false }
     }
 
     fn column(name: &str, ty: Type) -> Sql {
@@ -127,6 +136,7 @@ impl Sql {
         let fill = |text: fn(&Sql) -> &str| parts.iter().fold(pattern.to_string(), |sql, part| sql.replacen("{}", text(part), 1));
         Sql {
             can_fail: parts.iter().any(|part| part.can_fail),
+            is_checked: parts.iter().any(|part| part.is_checked),
             is_constant: parts.iter().all(|part| part.is_constant),
             huge: parts.iter().any(|part| part.huge),
             rounded: parts.iter().any(|part| part.rounded),
@@ -145,6 +155,29 @@ impl Sql {
         let [min, max] = [i64::MIN, i64::MAX].map(|limit| with_point(format!("{:0>20}", limit.unsigned_abs())));
         let duckdb = format!("(CASE WHEN {0} NOT BETWEEN -{min} AND {max} THEN error('more than 64 bits') ELSE {0} END)", self.duckdb);
         Sql { duckdb, can_fail: true, ..self }
+    }
+
+    /// Where only a comparison with a constant needs it. What isn't [`moved`](Sql::moved) is calculated as it's written, also in DuckDB, because that doesn't look into
+    /// lists.
+    fn next_to_constant(self) -> Sql {
+        match self.moved.clone() {
+            Some((duckdb, can_fail)) => Sql { duckdb, can_fail, ..self },
+            None if self.can_fail => Sql { duckdb: format!("([{}])[1]", self.duckdb), ..self },
+            None => self,
+        }
+    }
+
+    /// See [`Sql::moved`].
+    fn to_compare(&self) -> (String, bool) {
+        self.moved.clone().unwrap_or_else(|| (format!("({})::HUGEINT", self.duckdb), self.can_fail))
+    }
+
+    fn can_fail_or_is_checked(&self) -> bool {
+        self.can_fail || self.is_checked
+    }
+
+    fn is_whole(&self) -> bool {
+        matches!(self.ty, Type::Int32 | Type::Int64)
     }
 
     /// DuckDB prints the first kind of zero that was in a group, and we always the one without a sign.
@@ -171,7 +204,7 @@ impl Sql {
         }
     }
 
-    /// Whether it's null. DuckDB sometimes calculates the value for that, which can fail, and we never do.
+    /// Whether it's null. DuckDB sometimes calculates the value for that, which can fail, and we only do if we check something.
     fn is_null(&self) -> Option<String> {
         let nulls = |columns: &Vec<String>| columns.iter().map(|column| format!("{column} IS NULL OR ")).collect::<String>() + "false";
         self.columns.as_ref().map(nulls)
@@ -209,10 +242,6 @@ impl Sql {
     /// Whether it's just a column of the table.
     fn is_plain(&self) -> bool {
         self.columns.as_ref().is_some_and(|columns| *columns == [self.ours.clone()])
-    }
-
-    fn has_new_text(&self) -> bool {
-        ["||", "concat", "VARCHAR", "TEXT", "repeat", "left(", "right(", "pad(", "replace("].iter().any(|part| self.ours.contains(part))
     }
 
     /// Whether it has a constant in it, or something that looks like one.
@@ -317,7 +346,8 @@ impl Expressions<'_> {
             return Some(Sql { can_fail: true, ..Sql::of(&format!("CAST(({{}}::TEXT) AS {ty})"), &[&column], ty) });
         }
         let after = self.pattern(&["", "0", "x", "7 and more that is no number", ":59"]);
-        Some(Sql { columns: None, ..Sql::of(&format!("TRY_CAST(({{}} || '{after}') AS {ty})"), &[&column], ty) })
+        // We don't know that dates in texts are never too far away to compare them with a timestamp.
+        Some(Sql { columns: None, is_checked: !ty.is_float() && !is_number(ty), ..Sql::of(&format!("TRY_CAST(({{}} || '{after}') AS {ty})"), &[&column], ty) })
     }
 
     fn number(&mut self, depth: usize) -> Sql {
@@ -350,7 +380,11 @@ impl Expressions<'_> {
             }
             19 => {
                 let value = self.number(depth - 1);
-                if value.is_constant || value.huge { value } else { Sql::of("sign({})", &[&value], Type::Int32) }
+                if value.is_constant || value.huge {
+                    return value;
+                }
+                // It's two comparisons with 0.
+                Sql::of("sign({})", &[&value.next_to_constant()], Type::Int32)
             }
             20 => {
                 let [left, right] = [self.number(depth - 1), self.number(depth - 1)];
@@ -365,7 +399,9 @@ impl Expressions<'_> {
                 if value.is_constant {
                     return value;
                 }
-                Sql { can_fail: true, ..Sql::of("abs({})", &[&value], value.ty) }
+                // Comparing it with a constant means two comparisons without it.
+                let (moved, can_fail) = value.to_compare();
+                Sql { can_fail: true, moved: value.is_whole().then(|| (format!("abs({moved})"), can_fail)), ..Sql::of("abs({})", &[&value], value.ty) }
             }
             17 => {
                 let value = self.number(depth - 1);
@@ -374,7 +410,8 @@ impl Expressions<'_> {
             0 => {
                 let value = self.number(depth - 1);
                 let (ty, scale) = (value.ty, value.scale());
-                let result = Sql { can_fail: true, ..Sql::of("(-{})", &[&value], ty) };
+                let (moved, can_fail) = value.to_compare();
+                let result = Sql { can_fail: true, moved: value.is_whole().then(|| (format!("(-{moved})"), can_fail)), ..Sql::of("(-{})", &[&value], ty) };
                 if value.huge || value.digits().0 > 18 && ty != Type::Int64 { result.fits(scale) } else { result }
             }
             1 => self.cast(depth),
@@ -402,7 +439,7 @@ impl Expressions<'_> {
                 }
                 let types = [("INTEGER", Type::Int32), ("BIGINT", Type::Int64), ("DECIMAL(9, 2)", Type::Decimal { digits: 9, scale: 2 }), ("DECIMAL(18, 0)", Type::Decimal { digits: 18, scale: 0 })];
                 let (name, ty) = *self.random.pick(&types);
-                Self::maybe_null(Sql { can_fail: true, ..Sql::of(&format!("CAST({{}} AS {name})"), &[&value], ty) }, &value)
+                self.maybe_null(Sql { can_fail: true, ..Sql::of(&format!("CAST({{}} AS {name})"), &[&value], ty) }, &value)
             }
             _ => {
                 let op = *self.random.pick(&["+", "-", "*", "*"]);
@@ -426,14 +463,17 @@ impl Expressions<'_> {
             0 | 1 => {
                 let pattern = self.pattern(&["floor({})", "ceil({})", "ceiling({})"]);
                 let sql = Sql::of(pattern, &[&value], whole);
-                if is_decimal { sql } else { Sql { duckdb: value.duckdb.clone(), ..sql } }
+                if is_decimal { sql } else { Sql { ours: sql.ours, ..value } }
             }
+            2 if !is_decimal => Sql { ours: format!("round({})", value.ours), ..value },
             2 => Sql::of("round({})", &[&value], whole),
             _ => {
                 let places = self.random.below(6) as i32 - 2;
                 let kept = (places.max(0) as u8).min(scale);
                 let ty = if is_decimal { Type::Decimal { digits: (digits + (scale == 0) as u8).min(38), scale: kept } } else { value.ty };
-                Sql { can_fail: value.can_fail || places < 0, ..Sql::of(&format!("round({{}}, {places})"), &[&value], ty) }
+                // Multiplying by a power of 10 at the end is what can fail.
+                let moved = (!is_decimal).then(|| (format!("round(({})::HUGEINT, {places})", value.duckdb), value.can_fail));
+                Sql { can_fail: value.can_fail || places < 0, moved, ..Sql::of(&format!("round({{}}, {places})"), &[&value], ty) }
             }
         }
     }
@@ -488,9 +528,13 @@ impl Expressions<'_> {
             11 => {
                 let (value, places) = (self.float(depth - 1), self.random.below(9) as i32 - 3);
                 let sql = Sql::of(&format!("round({{}}, {places})"), &[&value], value.ty);
-                // If there's no room for that many digits, it still calculates, and the last digit can be wrong.
-                let has_room = format!("abs({}::DOUBLE) {} 1e{} < 9007199254740992", value.duckdb, if places < 0 { "/" } else { "*" }, places.abs());
-                Sql { duckdb: format!("(CASE WHEN {has_room} THEN {} ELSE {} END)", sql.duckdb, value.duckdb), ..sql }
+                // If there's no room for that many digits, it still calculates, and the last digit can be wrong. That can also happen with numbers that are so large
+                // that all of them are whole.
+                let size = format!("abs({}::DOUBLE)", value.duckdb);
+                let has_room = format!("{size} {} 1e{} < 9007199254740992", if places < 0 { "/" } else { "*" }, places.abs());
+                let exact = format!("WHEN {size} >= 9007199254740992 THEN round({}::HUGEINT, {places})::{}", value.duckdb, value.ty);
+                let duckdb = format!("(CASE WHEN NOT ({has_room}) THEN {} {} ELSE {} END)", value.duckdb, if places < 0 { &exact } else { "" }, sql.duckdb);
+                Sql { duckdb, ..sql }
             }
             0 => {
                 let value = self.float(depth - 1);
@@ -502,7 +546,7 @@ impl Expressions<'_> {
             }
             2 => {
                 let value = if self.chance(50) { self.float(depth - 1) } else { self.number_for_floats() };
-                Self::maybe_null(Sql { can_fail: value.can_fail || value.ty == Type::Float64, ..Sql::of("CAST({} AS FLOAT)", &[&value], Type::Float32) }, &value)
+                self.maybe_null(Sql { can_fail: value.can_fail || value.ty == Type::Float64, ..Sql::of("CAST({} AS FLOAT)", &[&value], Type::Float32) }, &value)
             }
             3 => {
                 let [left, right] = [self.number_for_floats(), self.number_for_floats()];
@@ -611,6 +655,13 @@ impl Expressions<'_> {
         if is_wide || result.huge {
             result = result.clone().fits(result.scale());
         }
+        if is_integer(&result) {
+            result.moved = match (left.is_constant, right.is_constant) {
+                (_, true) => Some(left.to_compare()).map(|(rest, can_fail)| (format!("({rest} {op} {})", right.duckdb), can_fail)),
+                (true, _) => Some(right.to_compare()).map(|(rest, can_fail)| (format!("({} {op} {rest})", left.duckdb), can_fail)),
+                _ => None,
+            };
+        }
         if is_integer(&result) && op != "*" {
             let exact = |sql: &Sql| sql.exact.clone().unwrap_or(format!("{}::HUGEINT", sql.duckdb));
             result.exact = match (left.is_constant, right.is_constant) {
@@ -645,13 +696,14 @@ impl Expressions<'_> {
             return value;
         }
         let pattern = if self.chance(80) { format!("CAST({{}} AS {name})") } else { format!("({{}}::{name})") };
-        let exact = value.exact.clone().filter(|_| value.ty == ty);
-        Self::maybe_null(Sql { can_fail: true, huge: false, exact, ..Sql::of(&pattern, &[&value], ty) }, &value)
+        // Then there's nothing to do.
+        let (exact, moved) = if value.ty == ty { (value.exact.clone(), value.moved.clone()) } else { (None, None) };
+        self.maybe_null(Sql { can_fail: true, huge: false, exact, moved, ..Sql::of(&pattern, &[&value], ty) }, &value)
     }
 
     /// Half of the casts are null instead of failing. They can still fail if the value itself does.
-    fn maybe_null(cast: Sql, value: &Sql) -> Sql {
-        if !cast.ours.starts_with("CAST(") || value.is_constant || cast.ours.len() % 2 > 0 {
+    fn maybe_null(&mut self, cast: Sql, value: &Sql) -> Sql {
+        if !cast.ours.starts_with("CAST(") || value.is_constant || self.chance(50) {
             return cast;
         }
         let [ours, duckdb] = [&cast.ours, &cast.duckdb].map(|sql| format!("TRY_{sql}"));
@@ -660,7 +712,11 @@ impl Expressions<'_> {
 
     /// Something about a date or a timestamp that is a number.
     fn part_of_day(&mut self, depth: usize) -> Sql {
-        let value = self.any_day(depth);
+        let mut value = self.any_day(depth);
+        if value.ty == Type::TimestampNs {
+            // DuckDB takes nanoseconds for microseconds if it compares these parts with something.
+            value = Self::without_nanos(&value);
+        }
         let parts = ["year", "quarter", "month", "week", "day", "dow", "isodow", "doy", "hour", "minute", "second"];
         let part = *self.random.pick(&parts);
         let pattern = if self.chance(50) { format!("extract({part} FROM {{}})") } else { format!("date_part('{part}', {{}})") };
@@ -695,8 +751,10 @@ impl Expressions<'_> {
                 let value = if self.chance(50) { self.day(0) } else { time.unwrap_or(self.day(0)) };
                 let pattern = self.pattern(&["CAST({} AS TIMESTAMP_NS)", "coalesce({}, TIMESTAMP_NS '1996-02-29 00:00:00.000000001')"]);
                 let sql = Sql::of(pattern, &[&value], Type::TimestampNs);
-                // Going by their types, they could be too far away. The second one is never null.
-                Sql { can_fail: true, columns: sql.columns.clone().filter(|_| pattern.starts_with("CAST")), ..sql }
+                // They can be too far away, but not if it's compared with a constant.
+                let moved = pattern.starts_with("CAST").then(|| (Self::exact_nanos(&value), value.can_fail));
+                // The second one is never null.
+                Sql { can_fail: true, columns: sql.columns.clone().filter(|_| moved.is_some()), moved, ..sql }
             }
             5 => {
                 let Some(number) = self.column(|ty| ty == Type::Int64).filter(|c| !c.ours.contains("b_any")) else { return column };
@@ -718,19 +776,27 @@ impl Expressions<'_> {
         Sql { duckdb: format!("make_timestamp((({nanos}::HUGEINT - ({nanos} % 1000 + 1000) % 1000) // 1000)::BIGINT)"), ..sql.clone() }
     }
 
-    /// Compares two moments. If only one of them has nanoseconds, DuckDB fails if the other one is too far away.
+    /// What it is in nanoseconds, as a number with 128 bits.
+    fn exact_nanos(moment: &Sql) -> String {
+        match moment.ty {
+            Type::TimestampNs => format!("epoch_ns({})::HUGEINT", moment.duckdb),
+            _ => format!("epoch_us(({})::TIMESTAMP)::HUGEINT * 1000", moment.duckdb),
+        }
+    }
+
+    /// Compares two moments. If only one of them has nanoseconds, DuckDB fails if the other one is too far away. The same goes for a cast next to a constant.
     fn compared_moments(op: &str, left: &Sql, right: &Sql) -> Sql {
-        let pattern = format!("({{}} {op} {{}})");
-        let sql = Sql::of(&pattern, &[left, right], Type::Boolean);
+        let sides = [(left, right), (right, left)].map(|(side, other)| match &side.moved {
+            Some((exact, can_fail)) if other.is_constant => (Sql { can_fail: *can_fail, ..side.clone() }, exact.clone()),
+            _ => (side.clone(), Self::exact_nanos(side)),
+        });
+        let sql = Sql::of(&format!("({{}} {op} {{}})"), &[&sides[0].0, &sides[1].0], Type::Boolean);
         let sql = Sql { huge: false, columns: sql.columns.clone().filter(|_| !op.contains("DISTINCT")), ..sql };
-        if left.ty == right.ty || ![left.ty, right.ty].contains(&Type::TimestampNs) {
+        let is_moved = left.is_constant && right.moved.is_some() || right.is_constant && left.moved.is_some();
+        if !is_moved && (left.ty == right.ty || ![left.ty, right.ty].contains(&Type::TimestampNs)) {
             return sql;
         }
-        let [left, right] = [left, right].map(|side| match side.ty {
-            Type::TimestampNs => format!("epoch_ns({})::HUGEINT", side.duckdb),
-            _ => format!("epoch_us(({})::TIMESTAMP)::HUGEINT * 1000", side.duckdb),
-        });
-        Sql { duckdb: format!("({left} {op} {right})"), ..sql }
+        Sql { duckdb: format!("({} {op} {})", sides[0].1, sides[1].1), ..sql }
     }
 
     /// A timestamp.
@@ -810,26 +876,13 @@ impl Expressions<'_> {
         }
     }
 
-    /// A value that is compared with a constant. We move constants to the other side, so `x + 1 < 5` can't fail.
-    /// DuckDB does the same, but not always, and rarely for `5 - x`. With products, it only does that in simple cases.
+    /// A value that is compared with a constant.
     fn compared(&mut self) -> Sql {
-        loop {
-            let value = self.number(1);
-            let starts_with_constant = value.ours.starts_with("((-7)") || value.ours[1..].starts_with(|c: char| c.is_ascii_digit());
-            let is_simple = match value.ours.matches('*').count() {
-                0 => value.exact.is_some() || !(starts_with_constant || value.ours.starts_with("(-") && value.duckdb.contains("error(")),
-                1 => value.exact.is_none() && !starts_with_constant && !value.duckdb.contains("error("),
-                _ => false,
-            };
-            // Without its sign, a number doesn't have to be calculated either, but DuckDB always does.
-            if !value.can_fail || is_simple && !value.ours.contains("abs(") {
-                return Sql { duckdb: value.exact.clone().unwrap_or(value.duckdb), ..value };
-            }
-        }
+        self.number(1).next_to_constant()
     }
 
     /// Something to compare the value with. If that could fail, an integer is only compared with one of the same
-    /// type, because DuckDB doesn't move other constants.
+    /// type. All others can be too large for it, and then nothing has to be calculated.
     fn constant_for(&mut self, value: &Sql) -> Sql {
         loop {
             let constant = self.number_constant();
@@ -907,25 +960,29 @@ impl Expressions<'_> {
             }
             1 => {
                 let day = self.any_day(1);
+                if day.moved.is_some() {
+                    return Self::compared_moments(op, &day, &Sql::constant("TIMESTAMP_NS '1995-06-01 10:20:30.123456789'", Type::TimestampNs));
+                }
                 let sql = boolean(self.pattern(&["({} >= '1995-06-01')", "('1996-01-01' > {})", "({} BETWEEN '1993-01-01' AND DATE '1997-01-01')", "({} IN ('1994-02-28', '1994-03-01'))"]), &[&day]);
                 Sql { is_moved: day.can_fail, ..sql }
             }
             2 => self.column(|ty| ty == Type::Boolean).unwrap_or(Sql::constant("true", Type::Boolean)),
             3 => {
                 let value = if self.chance(70) { self.number(1) } else { self.day(1) };
-                let Some(duckdb) = value.is_null() else { return self.condition(0) };
+                let Some(duckdb) = value.is_null().filter(|_| !value.is_checked) else { return self.condition(0) };
                 let not = *self.random.pick(&["", "NOT "]);
                 let sql = boolean(&format!("({{}} IS {not}NULL)"), &[&value]);
                 Sql { duckdb: format!("({not}({duckdb}))"), can_fail: false, fallible_parts: vec![], columns: None, ..sql }
             }
             4 => {
-                let (value, constants) = (self.number(1), [self.number_constant(), self.number_constant()]);
+                // Constants don't move here.
+                let (value, constants) = (Sql { moved: None, ..self.number(1) }.next_to_constant(), [self.number_constant(), self.number_constant()]);
                 boolean(self.pattern(&["({} IN ({}, {}, 7))", "({} NOT IN ({}, {}))"]), &[&value, &constants[0], &constants[1]])
             }
             5 => {
                 let value = self.compared();
                 // We may be able to check one of the two without calculating the value, and then that comes first.
-                if value.can_fail && value.exact.is_none() {
+                if value.can_fail {
                     return self.condition(0);
                 }
                 let [low, high] = self.constants_for(&value);
@@ -947,7 +1004,7 @@ impl Expressions<'_> {
                 let value = self.compared();
                 let constant = self.constant_for(&value);
                 let sides = if self.chance(70) { [&value, &constant] } else { [&constant, &value] };
-                Sql { is_moved: value.can_fail, ..boolean(&format!("({{}} {op} {{}})"), &sides) }
+                boolean(&format!("({{}} {op} {{}})"), &sides)
             }
             10 => {
                 let inner = self.condition_as_value(depth - 1);
@@ -1001,7 +1058,11 @@ impl Expressions<'_> {
         }
         let sql = match self.random.below(4) {
             0 => Sql::of("CASE WHEN {} THEN {} END", &[&condition, &then], then.ty),
-            1 => Sql::of("coalesce({}, {})", &[&then, &otherwise], ty),
+            1 => {
+                // DuckDB can calculate the second one for nothing.
+                let duckdb = format!("CASE WHEN {0} IS NOT NULL THEN {0} ELSE {1} END", then.duckdb, otherwise.duckdb);
+                Sql { duckdb, ..Sql::of("coalesce({}, {})", &[&then, &otherwise], ty) }
+            }
             _ => Sql::of("CASE WHEN {} THEN {} ELSE {} END", &[&condition, &then, &otherwise], ty),
         };
         Sql { columns: None, is_constant: false, ..sql }
@@ -1031,7 +1092,8 @@ impl Expressions<'_> {
                     "upper({})", "lower({})", "trim({})", "ltrim({}, '-1')", "trim(both 'e0-' from {})", "rtrim({}, '0')", "replace({}, '0', 'zero')", "replace({}, '-', '')", "replace({}, '1', 'I')", "left({}, 3)",
                     "left({}, -2)", "right({}, 4)", "right({}, -1)", "lpad({}, 12, 'xy')", "rpad({}, 5, '0')", "repeat({}, 2)", "split_part({}, '-', 2)", "split_part({}, '0', -1)", "substring({}, 2, 5)",
                 ];
-                Sql::of(self.pattern(&patterns), &[&text], Type::Text)
+                let pattern = self.pattern(&patterns);
+                Sql { is_checked: text.is_checked || pattern.contains("repeat("), ..Sql::of(pattern, &[&text], Type::Text) }
             }
             6 | 7 => {
                 let (text, other, number) = (self.text(depth - 1), self.text(depth - 1), self.few());
@@ -1040,12 +1102,14 @@ impl Expressions<'_> {
                     "replace({}, {2}, 'x')", "replace({}, '0', {2})", "split_part({}, {2} || '-', 1)",
                 ];
                 let pattern = self.pattern(&patterns);
+                let is_checked = ["repeat(", "pad(", "abs("].iter().any(|part| pattern.contains(part));
                 let second = if pattern.contains("{2}") { &other } else { &number };
                 let pattern = pattern.replace("{2}", "{}");
-                if let Some(pattern) = pattern.contains("{1}").then(|| pattern.replace("{1}", "{}")) {
-                    return Sql::of(&pattern, &[&number], Type::Text);
-                }
-                Sql::of(&pattern, &[&text, second], Type::Text)
+                let result = match pattern.contains("{1}") {
+                    true => Sql::of(&pattern.replace("{1}", "{}"), &[&number], Type::Text),
+                    false => Sql::of(&pattern, &[&text, second], Type::Text),
+                };
+                Sql { is_checked: is_checked || result.is_checked, ..result }
             }
             8 => {
                 let [left, right] = [self.text(depth - 1), self.text(depth - 1)];
@@ -1088,9 +1152,10 @@ impl Expressions<'_> {
                 _ => self.number(depth),
             };
             // It has more digits than necessary for some floats with 32 bits, and only keeps one kind of NaN in a file.
-            let is_odd = value.ty == Type::Float32 || ["_odd", "nan"].iter().any(|name| value.ours.contains(name));
+            // Dividing by 0 can make one with another sign.
+            let is_odd = value.ty == Type::Float32 || ["_odd", "nan"].iter().any(|name| value.ours.contains(name)) || value.ty == Type::Float64 && value.ours.contains(['/', '%']);
             if !is_odd && !value.is_constant {
-                return Sql { huge: false, exact: None, guarded: None, both: None, is_moved: false, ..value };
+                return Sql { huge: false, exact: None, moved: None, guarded: None, both: None, is_moved: false, ..value };
             }
         }
         self.column(|ty| !ty.is_float()).unwrap_or_else(|| Sql::constant("'x'", Type::Text))
@@ -1117,11 +1182,11 @@ impl Expressions<'_> {
         }
     }
 
-    /// The parts of a filter, of which at most one can fail.
+    /// The parts of a filter, of which at most one can fail or is checked.
     fn conditions(&mut self, most: usize) -> Vec<Sql> {
         let mut parts: Vec<Sql> = (0..self.random.below(most + 1)).flat_map(|_| self.condition(2).conjuncts()).collect();
-        parts.sort_by_key(|part| part.can_fail);
-        while parts.len() > 1 && parts[parts.len() - 2].can_fail {
+        parts.sort_by_key(Sql::can_fail_or_is_checked);
+        while parts.len() > 1 && parts[parts.len() - 2].can_fail_or_is_checked() {
             parts.pop();
         }
         parts
@@ -1135,7 +1200,7 @@ impl Expressions<'_> {
 
     /// DuckDB's version. We calculate the part that can fail last, wherever it is.
     fn guarded(mut parts: Vec<Sql>) -> Option<Sql> {
-        parts.sort_by_key(|part| part.can_fail);
+        parts.sort_by_key(Sql::can_fail_or_is_checked);
         let all = parts.into_iter().reduce(|left, right| Sql::guarded("{} AND {}", [left, right], false))?;
         Some(Sql { duckdb: all.guarded.clone().unwrap_or(all.duckdb), ..all })
     }
@@ -1150,8 +1215,8 @@ impl Expressions<'_> {
     fn input(&mut self) -> Input {
         let (mut with, mut from, mut names, mut conditions) = (vec![], "t".to_string(), vec![], vec![]);
         let mut add = |new: Vec<Sql>| {
-            let can_fail = conditions.iter().any(|part: &Sql| part.can_fail);
-            let new: Vec<Sql> = new.into_iter().filter(|part| !part.can_fail || !can_fail).collect();
+            let has_one = conditions.iter().any(Sql::can_fail_or_is_checked);
+            let new: Vec<Sql> = new.into_iter().filter(|part| !has_one || !part.can_fail_or_is_checked()).collect();
             conditions.extend(new.iter().cloned());
             new
         };
@@ -1219,7 +1284,7 @@ impl Expressions<'_> {
             11 if self.chance(30) => Sql { rounded: true, ..Sql::of("avg(DISTINCT {})", &[&number], Type::Float64) },
             11 => Sql { huge: true, ..Sql::of("sum(DISTINCT {})", &[&number], sum_type(number.ty)) }.fits(number.scale()),
             12 => Sql::of(self.pattern(&["min(DISTINCT {})", "max(DISTINCT {})"]), &[&value], value.ty).without_sign_of_zero(),
-            2 if let Some(is_null) = value.is_null() => {
+            2 if !value.is_checked && let Some(is_null) = value.is_null() => {
                 Sql { duckdb: format!("count(CASE WHEN {is_null} THEN NULL ELSE 1 END)"), can_fail: false, ..Sql::of("count({})", &[&value], Type::Int64) }
             }
             2 if !value.can_fail => Sql::of("count({})", &[&value], Type::Int64),
@@ -1326,8 +1391,7 @@ impl Expressions<'_> {
     fn output(&mut self) -> Sql {
         loop {
             let output = if self.chance(30) { self.column(|_| true).unwrap() } else { self.any(2) };
-            // Text is put together before sorting, so then it can also fail for rows that aren't part of the result.
-            if output.fails().is_some() && !(output.can_fail && output.has_new_text()) {
+            if output.fails().is_some() {
                 return output;
             }
         }
@@ -1373,7 +1437,7 @@ fn query(random: &mut Random, columns: &[TestColumn], keys: usize) -> Query {
         outputs.push(Sql::new("count(*)", Type::Int64));
     }
     let numbers = outputs.iter().filter(is_usable);
-    let numbers = numbers.map(|output| Sql { columns: Some(vec![output.duckdb.clone()]), exact: None, is_constant: false, guarded: None, both: None, ..output.clone() }).collect();
+    let numbers = numbers.map(|output| Sql { columns: Some(vec![output.duckdb.clone()]), exact: None, moved: None, is_constant: false, guarded: None, both: None, ..output.clone() }).collect();
     let mut groups = Expressions { random, columns: numbers, earlier: vec![] };
     // What comes before `HAVING` can fail here for groups that it removes, but not in DuckDB.
     let can_fail = input.can_fail || outputs.iter().any(|sql| sql.can_fail);
@@ -1435,15 +1499,13 @@ fn ordered(random: &mut Random, columns: &[TestColumn], keys: usize) -> RowQuery
         }
         let aggregates = (0..1 + input.random.below(3)).map(|_| input.sortable_aggregate());
         let all: Vec<Sql> = group.iter().cloned().chain(aggregates).collect();
-        let named = all.iter().enumerate().map(|(i, sql)| {
-            let cast = if sql.huge && sql.ty == Type::Int64 { "::BIGINT" } else { "" };
-            format!("{}{cast} AS c{i}", sql.duckdb)
-        });
+        let narrowed = |sql: &Sql| format!("{}{}", sql.duckdb, if sql.huge && sql.ty == Type::Int64 { "::BIGINT" } else { "" });
+        let named = all.iter().enumerate().map(|(i, sql)| format!("{} AS c{i}", narrowed(sql)));
         let list = |all: &mut dyn Iterator<Item = String>| all.collect::<Vec<_>>().join(", ");
         from = format!("(SELECT {} FROM {from} GROUP BY {})", list(&mut { named }), list(&mut group.iter().map(|key| key.duckdb.clone())));
         ours += &format!(" GROUP BY {}", list(&mut group.iter().map(|key| key.ours.clone())));
         let columns = all.iter().enumerate().map(|(i, sql)| Sql { ours: sql.ours.clone(), huge: sql.huge && sql.ty != Type::Int64, can_fail: sql.can_fail, ..Sql::column(&format!("c{i}"), sql.ty) });
-        sums.extend(all[group.len()..].iter().zip(group.len()..).filter(|(sql, _)| sql.can_fail).map(|(sql, i)| (sql.ours.clone(), sql.duckdb.clone(), format!("c{i}"))));
+        sums.extend(all[group.len()..].iter().zip(group.len()..).filter(|(sql, _)| sql.can_fail).map(|(sql, i)| (sql.ours.clone(), narrowed(sql), format!("c{i}"))));
         input = Expressions { random: input.random, columns: columns.collect(), earlier: vec![] };
         // What comes before `HAVING` can fail here for groups that it removes, but not in DuckDB.
         if input.chance(30) && !rows_before.can_fail && !all.iter().any(|sql| sql.can_fail) && let Some(having) = input.filter() {
@@ -1496,43 +1558,59 @@ fn ordered(random: &mut Random, columns: &[TestColumn], keys: usize) -> RowQuery
     RowQuery { sql: rows_before.finish(&ours), all, outputs: outputs.len(), sorts, grouped: keys > 0, offset, limit }
 }
 
-/// Runs something for each query and each engine, on several threads.
+/// Runs something for each query and each engine, on several threads. It goes on after a failure, so that all of them are printed.
 fn for_each<Q: Sync>(queries: &[Q], engines: &[(&str, runtime::Engine)], run: impl Fn(usize, &str, &runtime::Engine) + Sync) {
-    let next = AtomicUsize::new(0);
+    let (next, wrong) = (AtomicUsize::new(0), AtomicUsize::new(0));
     std::thread::scope(|scope| {
         for _ in 0..6 {
             scope.spawn(|| {
                 while let i = next.fetch_add(1, Relaxed)
                     && i < queries.len()
                 {
-                    engines.iter().for_each(|(name, engine)| run(i, name, engine));
+                    let result = catch_unwind(AssertUnwindSafe(|| engines.iter().for_each(|(name, engine)| run(i, name, engine))));
+                    wrong.fetch_add(result.is_err() as usize, Relaxed);
                 }
             });
         }
     });
+    let wrong = wrong.into_inner();
+    assert!(wrong == 0, "{wrong} of {} queries are wrong", queries.len());
 }
 
 /// Runs queries in several engines, and returns how many failed.
 fn compare(queries: &[Query], setup: &str, engines: &[(&str, runtime::Engine)]) -> usize {
     let theirs: Vec<String> = queries.iter().map(|query| query.duckdb.clone()).collect();
-    let expected = results(setup, &theirs);
+    let (expected, too_large) = (results(setup, &theirs), AtomicUsize::new(0));
     for_each(queries, engines, |i, name, engine| {
         let query = format!("{}\n-- in DuckDB: {}\n-- {name}", queries[i].ours, queries[i].duckdb);
         match (engine.query(&queries[i].ours), &expected[i]) {
             (Ok(ours), Ok(expected)) => check_any_order(&query, &ours, expected),
             (Err(Compiler(OutOfRange | SumOverflow | DivisionByZero | NotConverted(_))), Err(_)) => {}
+            (Err(Compiler(TooLarge)), _) => _ = too_large.fetch_add(1, Relaxed),
             (Err(error), Ok(_)) => panic!("{query}: {error}, but not in DuckDB"),
             (Ok(_), Err(error)) => panic!("{query}: should have failed with {error}"),
             (Err(error), Err(expected)) => panic!("{query}: {error} instead of {expected}"),
         }
     });
+    check_too_large(too_large, queries.len() * engines.len());
     expected.iter().filter(|result| result.is_err()).count()
+}
+
+/// Some conditions are too deep within each other to plan them. They must stay rare.
+fn check_too_large(count: AtomicUsize, all: usize) {
+    let count = count.into_inner();
+    assert!(count <= 5 + all / 50, "{count} of {all} are too large");
 }
 
 /// Returns how many could fail for some row.
 fn compare_ordered(queries: &[RowQuery], setup: &str, engines: &[(&str, runtime::Engine)]) -> usize {
     let expected = expected_in_order(setup, queries);
-    for_each(queries, engines, |i, name, engine| check_rows(name, &queries[i], engine.query(&queries[i].sql), &expected[i]));
+    let too_large = AtomicUsize::new(0);
+    for_each(queries, engines, |i, name, engine| match engine.query(&queries[i].sql) {
+        Err(Compiler(TooLarge)) => _ = too_large.fetch_add(1, Relaxed),
+        ours => check_rows(name, &queries[i], ours, &expected[i]),
+    });
+    check_too_large(too_large, queries.len() * engines.len());
     expected.iter().filter(|result| result.is_err()).count()
 }
 
@@ -1978,7 +2056,7 @@ fn names_and_positions_of_keys() {
 /// `x IN (...)` with a few and with many constants of each type, close together and far apart. Some of them are values of the column.
 #[test]
 fn long_lists() {
-    let mut random = Random(first_seed() + 7);
+    let mut random = Random(8);
     // Infinity and NaN have no short name.
     let columns: Vec<TestColumn> = columns(9000, &mut random).into_iter().filter(|c| c.ty != Type::Boolean && !c.name.contains("odd")).collect();
     let mut queries = vec![];

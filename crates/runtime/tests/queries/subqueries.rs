@@ -7,6 +7,7 @@ use std::{
     collections::BTreeMap,
     panic::{AssertUnwindSafe, catch_unwind},
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 // ---- Random queries ----
@@ -41,6 +42,12 @@ pub fn random_tables(random: &mut Random) -> Vec<Vec<TestColumn>> {
         columns
     };
     (0..TABLES.len()).map(&mut table).collect()
+}
+
+/// The same tables in DuckDB. Without what it finds out from statistics, because then it can take a `LIMIT` for one that makes no difference.
+fn setup(tables: &[Vec<TestColumn>], directory: &Directory) -> String {
+    let tables = TABLES.iter().zip(tables).map(|(name, columns)| create_named_table(name, columns, &directory.0));
+    ["SET disabled_optimizers = 'statistics_propagation';\n".to_string()].into_iter().chain(tables).collect()
 }
 
 /// What a value is, as far as the queries care.
@@ -550,7 +557,12 @@ fn compare(ways: &Ways, seed: u64, queries: &[String], expected: Vec<Result<Vec<
             let named = format!("{query} -- {way}, seed {seed}");
             ways.files.iter().for_each(|file| file.start());
             // Large ones take up to 10 seconds without any optimization, and longer next to other tests.
-            let ours = match catch_unwind(AssertUnwindSafe(|| query_in_time(engine, query, 60))) {
+            let start = Instant::now();
+            let ours = catch_unwind(AssertUnwindSafe(|| query_in_time(engine, query, 60)));
+            if start.elapsed() > Duration::from_secs(5) {
+                println!("{:?} for {named}", start.elapsed());
+            }
+            let ours = match ours {
                 Ok(ours) => ours,
                 Err(error) => {
                     let error = message(error);
@@ -569,8 +581,8 @@ fn compare(ways: &Ways, seed: u64, queries: &[String], expected: Vec<Result<Vec<
                     outcome.unsupported.add(reason, query);
                 }
                 (Ok(_), Err(runtime::Error::Compiler(compiler::Error::SeveralRows))) => outcome.has_several_rows += 1,
-                // Without some of the optimizations, a few have billions of rows on the way.
-                (Ok(_), Err(runtime::Error::QueryMemory(_))) => outcome.needs_too_much += 1,
+                // Without some of the optimizations, a few have billions of rows on the way. And random conditions can be so deep within each other that nobody plans them.
+                (Ok(_), Err(runtime::Error::QueryMemory(_) | runtime::Error::Compiler(compiler::Error::TooLarge))) => outcome.needs_too_much += 1,
                 (Ok(rows), ours) => match catch_unwind(AssertUnwindSafe(|| check(&named, ours, rows))) {
                     Ok(()) => outcome.same += 1,
                     Err(error) => {
@@ -598,7 +610,7 @@ fn try_queries() {
     let queries: Vec<String> = std::env::var("SUBQUERY_SQL").unwrap().lines().map(String::from).collect();
     let tables = random_tables(&mut Random(seed));
     let directory = Directory::new("subqueries-try");
-    let setup: String = TABLES.iter().zip(&tables).map(|(name, columns)| create_named_table(name, columns, &directory.0)).collect();
+    let setup = setup(&tables, &directory);
     let ways = all_ways(seed, &tables);
     let (_, engine) = &ways.engines[std::env::var("SUBQUERY_WAY").map_or(0, |way| way.parse().unwrap())];
     for (query, expected) in queries.iter().zip(results(&setup, &queries)) {
@@ -639,7 +651,7 @@ fn compare_random(name: &str, ways: fn(u64, &[Vec<TestColumn>]) -> Ways, queries
         let mut random = Random(seed);
         let tables = random_tables(&mut random);
         let directory = Directory::new(&format!("subqueries-test-{name}-{seed}"));
-        let setup: String = TABLES.iter().zip(&tables).map(|(name, columns)| create_named_table(name, columns, &directory.0)).collect();
+        let setup = setup(&tables, &directory);
         let ways = ways(seed, &tables);
         let queries = queries(&mut random);
         println!("seed {seed}");
@@ -678,7 +690,7 @@ pub fn compare_rewritten(name: &str, queries: &[(&str, &str)]) {
     for seed in random::seeds("SUBQUERY_SEED", "SUBQUERY_SETS", 6) {
         let tables = random_tables(&mut Random(seed));
         let directory = Directory::new(&format!("subqueries-{name}-{seed}"));
-        let setup: String = TABLES.iter().zip(&tables).map(|(name, columns)| create_named_table(name, columns, &directory.0)).collect();
+        let setup = setup(&tables, &directory);
         let ways = all_ways(seed, &tables);
         compare(&ways, seed, &queries, results(&setup, &others), &mut outcome);
     }

@@ -1065,6 +1065,8 @@ fn aggregates_over_ranges() {
         if seed % 4 == 0 {
             sizes[random.below(NAMES.len())].rows = 0;
         }
+        // Otherwise, all of them can be too large for the pairs below.
+        sizes[0].rows = sizes[0].rows.min(1000);
         let tables: Vec<Vec<TestColumn>> = sizes.iter().map(|size| random_table(*size, &mut random)).collect();
         let directory = Directory::new(&format!("ranges-test-{seed}"));
         let setup: String = NAMES.iter().zip(&tables).map(|(name, columns)| create_named_table(name, columns, &directory.0)).collect();

@@ -317,8 +317,10 @@ fn files_with_lines() {
         server.ranges().into_iter().map(|(_, range)| range).collect::<Vec<_>>()
     };
     assert_eq!(first("lines/*.csv").len(), 1);
-    // The first request is for the size.
-    assert_eq!(first("large.json"), [0..1 << 20, size - 1..size]);
+    // One of the requests is for the size. If this machine is busy, the next piece can start before the first one has returned enough rows.
+    let ranges = first("large.json");
+    assert!(ranges.contains(&(0..1 << 20)) && ranges.contains(&(size - 1..size)), "{ranges:?}");
+    assert!(ranges.iter().map(|range| range.len()).sum::<usize>() <= 2 << 20, "{ranges:?} of {size} bytes");
     // No bytes are read twice, apart from those of the sample if a piece only has some of them.
     server.answer(|_| NOW);
     engine.query("SELECT sum(n) FROM 's3://bucket/large.json'").unwrap();

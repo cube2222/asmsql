@@ -368,7 +368,7 @@ impl Checker<'_> {
                     self.at += 1;
                 }
                 b',' if !wants_value => {
-                    wants_value = true;
+                    (wants_value, is_string) = (true, false);
                     self.at += 1;
                 }
                 b':' if is_string => {

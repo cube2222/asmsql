@@ -65,10 +65,8 @@ fn random_query(columns: &[TestColumn], random: &mut Random) -> (String, String)
 /// Of all types, by all types, and next to other aggregates. The keys can have any number of groups.
 #[test]
 fn random_groups() {
-    let seed = std::env::var("BEST_SEED").map_or(1, |seed| seed.parse().unwrap());
-    let tables: u64 = std::env::var("BEST_TABLES").map_or(6, |count| count.parse().unwrap());
     let mut compared = 0;
-    for seed in seed..seed + tables {
+    for seed in random::seeds("BEST_SEED", "BEST_TABLES", 6) {
         let mut random = Random(seed);
         let rows = *random.pick(&[0, 1, 2, 300, 3000, 9000]);
         let mut columns = columns(rows, seed);
@@ -243,12 +241,10 @@ fn differences(row: Option<&String>, expected: Option<&String>) -> String {
 /// Groups find the same rows as the window function, which sorts, whether they keep all of a row or only its place. In memory, and in files.
 #[test]
 fn groups_find_the_same_rows_as_sorting() {
-    let seed = std::env::var("BEST_SEED").map_or(1, |seed| seed.parse().unwrap());
-    let tables: u64 = std::env::var("BEST_TABLES").map_or(6, |count| count.parse().unwrap());
     let optimizer = |without: &[Optimization], most_kept: usize| OptimizerOptions { without: without.iter().copied().collect(), most_kept: Some(most_kept), ..Default::default() };
     let groups = |hash_mask: u32, strategy: Strategy| GroupOptions { hash_mask, strategy, table_size: 0, ..Default::default() };
     let mut compared = 0;
-    for seed in seed..seed + tables {
+    for seed in random::seeds("BEST_SEED", "BEST_TABLES", 6) {
         let mut random = Random(seed ^ 55);
         let rows = *random.pick(&[1, 2, 300, 3000, 9000]);
         let mut columns = columns(rows, seed);

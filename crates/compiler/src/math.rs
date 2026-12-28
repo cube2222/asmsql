@@ -559,7 +559,8 @@ mod tests {
         /// Any float that isn't negative, or one that's close to 1.
         fn float(&mut self) -> f64 {
             match self.next() % 3 {
-                0 => f64::from_bits(self.next() >> 1),
+                // There's only one NaN, because `NaN^0` is 1, but for one that asks for an exception, the C library returns NaN.
+                0 => Some(f64::from_bits(self.next() >> 1)).filter(|float| !float.is_nan()).unwrap_or(f64::NAN),
                 1 => 1.0 + self.part() * 2f64.powi(-((self.next() % 54) as i32)),
                 _ => (self.part() * 20.0).exp(),
             }

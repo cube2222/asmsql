@@ -132,6 +132,33 @@ SELECT count(*) FROM (SELECT i, 5 = ANY(a) AS f FROM (SELECT i, range(i, i + 800
 - **When:** it seems to need lists that are different from each other. With the same list in every row, the memory only grew evenly.
 - **Found by** the agent that built lists, on 2026-12-27, in version 2.0.1.
 
+### `LIMIT` is ignored if there are more groups than rows
+
+```sql
+CREATE TABLE t AS SELECT i AS x FROM range(5) r(i);
+SELECT x FROM t GROUP BY x, ROLLUP (x) LIMIT 7;  -- 10 rows
+```
+
+It probably thinks that groups can't be more than the 5 rows of the table, so that the limit makes no difference. With `SET disabled_optimizers = 'statistics_propagation'`, there are 7. (Found by the random tests on 2026-12-28, in version 2.0.1)
+
+### Comparing the year of a timestamp with nanoseconds is always true
+
+```sql
+CREATE TABLE t (n TIMESTAMP_NS);
+INSERT INTO t VALUES ('1994-09-23'), ('2019-05-16'), ('2043-12-04');
+SELECT count(*) FROM t WHERE extract(year FROM n) > 2100;  -- 3, but should be 0
+```
+
+`date_part('year', n)` does the same, but `year(n)` is right, and so is `extract(year FROM n)` in a result. So it's probably about the statistics: as microseconds, these numbers would be about 25,000 years later. (Found by the random tests on 2026-12-28, in version 2.0.1)
+
+### `round` with a negative number of digits is wrong for large floats
+
+```sql
+SELECT round(1964181474154481488::DOUBLE, -3);  -- 1.964181474154482e+18, but should be 1.964181474154481e+18
+```
+
+It divides by 1,000 first, and the closest float to that ends in .5. The same with `HUGEINT` is right. We look at what was cut off as well. (Found by the random tests on 2026-12-28, in version 2.0.1)
+
 ## DataFusion
 
 ### Sums of floats in sliding frames lose rows

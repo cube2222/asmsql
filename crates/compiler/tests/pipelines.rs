@@ -215,6 +215,14 @@ fn with_types(mut schema: Schema, types: &[Type], random: &mut Random) -> Schema
     schema
 }
 
+/// The type of an aggregate. What `array_agg` returns is text until it's cast.
+fn type_of_result(aggregate: &Aggregate) -> Type {
+    match aggregate {
+        Aggregate::Concat(of) if matches!(of.text.kind, ExprKind::OfRow { .. }) => Type::List(&Type::Int32),
+        _ => aggregate.ty(),
+    }
+}
+
 /// Makes random expressions over some columns.
 struct Expressions<'a> {
     random: &'a mut Random,
@@ -223,6 +231,8 @@ struct Expressions<'a> {
     /// The ones that can be added in any order.
     exact: Vec<Expr>,
     texts: Vec<Expr>,
+    /// These are only stored like text. Functions of text don't get them, because their bytes can be anything.
+    lists: Vec<Expr>,
     /// Whether numbers can come from text. In groups, that would need a table.
     parses: bool,
     /// Numbers that were used before. They are used again, also where a failure matters in other rows.
@@ -234,12 +244,14 @@ struct Expressions<'a> {
 impl Expressions<'_> {
     fn new<'a>(random: &'a mut Random, types: impl Iterator<Item = Type>) -> Expressions<'a> {
         let all = types.enumerate().map(|(number, ty)| Expr::column(number, ty));
-        let (texts, others): (Vec<Expr>, Vec<Expr>) = all.partition(|column| column.ty == Type::Text);
+        let (lists, others): (Vec<Expr>, Vec<Expr>) = all.partition(|column| matches!(column.ty, Type::List(_)));
+        let lists = lists.into_iter().map(|list| Expr { ty: Type::Text, ..list }).collect();
+        let (texts, others): (Vec<Expr>, Vec<Expr>) = others.into_iter().partition(|column| column.ty == Type::Text);
         let (floats, mut columns): (Vec<Expr>, Vec<Expr>) = others.into_iter().partition(|column| column.ty.is_float());
         if columns.is_empty() {
             columns.push(Expr::constant(1, Type::Int32));
         }
-        Expressions { random, columns, floats, exact: vec![], texts, parses: false, earlier: vec![], are_groups: false }
+        Expressions { random, columns, floats, exact: vec![], texts, lists, parses: false, earlier: vec![], are_groups: false }
     }
 
     fn over_table<'a>(random: &'a mut Random, schema: &Schema) -> Expressions<'a> {
@@ -473,7 +485,7 @@ impl Expressions<'_> {
         if !self.texts.is_empty() && self.random.chance(20) {
             return self.text(2);
         }
-        let columns = [&self.columns[..], &self.floats, &self.texts].concat();
+        let columns = [&self.columns[..], &self.floats, &self.texts, &self.lists].concat();
         if self.random.chance(60) { self.random.pick(&columns) } else { self.any(2) }
     }
 
@@ -508,7 +520,7 @@ impl Expressions<'_> {
         let mut order: Vec<SortKey> = (0..keys).map(|_| SortKey { expr: self.output(), descending: self.random.chance(50), nulls_first: self.random.chance(30) }).collect();
         if self.are_groups {
             // All of them have the same place, and they come in any order.
-            order.extend([&self.columns[..], &self.floats, &self.texts].concat().into_iter().map(|expr| SortKey { expr, descending: false, nulls_first: false }));
+            order.extend([&self.columns[..], &self.floats, &self.texts, &self.lists].concat().into_iter().map(|expr| SortKey { expr, descending: false, nulls_first: false }));
         }
         order.push(SortKey { expr: Expr::place(), descending: self.random.chance(30), nulls_first: false });
         let when = if self.random.chance(30) { Some(self.condition(1).as_filter()) } else { None };
@@ -578,7 +590,7 @@ fn plan(random: &mut Random, schema: &Schema, grouped: bool) -> Plan {
     let input = Box::new(scan(&mut table, schema));
     let sets: Vec<KeySet> = if grouped && random.chance(40) { (0..1 + random.below(4)).map(|_| (0..keys.len()).filter(|_| random.chance(50)).collect()).collect() } else { vec![] };
     let missing = (!sets.is_empty()).then_some(Type::Int32);
-    let types: Vec<Type> = keys.iter().map(|k| k.ty).chain(missing).chain(aggregates.iter().map(|a| a.ty())).collect();
+    let types: Vec<Type> = keys.iter().map(|k| k.ty).chain(missing).chain(aggregates.iter().map(type_of_result)).collect();
     let mut plan = Plan::Aggregate { input, keys, sets, aggregates };
     let mut groups = Expressions { are_groups: true, ..Expressions::new(random, types.into_iter()) };
     if groups.random.chance(50) {
@@ -588,7 +600,7 @@ fn plan(random: &mut Random, schema: &Schema, grouped: bool) -> Plan {
     if grouped && groups.random.chance(30) {
         let keys: Vec<Expr> = (0..groups.random.below(3)).map(|_| groups.output()).collect();
         let aggregates: Vec<Aggregate> = (0..groups.random.below(4) + keys.is_empty() as usize).map(|_| groups.any_aggregate()).collect();
-        let types: Vec<Type> = keys.iter().map(|k| k.ty).chain(aggregates.iter().map(|a| a.ty())).collect();
+        let types: Vec<Type> = keys.iter().map(|k| k.ty).chain(aggregates.iter().map(type_of_result)).collect();
         plan = Plan::Aggregate { input: Box::new(plan), keys, sets: vec![], aggregates };
         groups = Expressions::new(groups.random, types.into_iter());
     }
@@ -800,7 +812,8 @@ impl Batch {
                 return Err(status);
             }
             memory.rows.truncate(memory.state[0].buffered as usize);
-            assert!(memory.rows.iter().map(|row| *row as usize).eq(expected.buffer.iter().map(|(row, _)| *row)));
+            let expected: Vec<u32> = expected.buffer.iter().map(|(row, _)| *row as u32).collect();
+            assert_eq!(memory.rows, expected, "rows that pass {filter}\nof {:?}", left.data.iter().map(|data| &data.rows).collect::<Vec<_>>());
             left = left.some(&memory.rows, &pipelines.scan.columns, random);
             numbers = memory.rows.iter().map(|row| numbers[*row as usize]).collect();
         }
@@ -1358,7 +1371,9 @@ fn plain_rows() {
             };
             let ranges = [batch.memory(), memory.ranges()].concat();
             assert_eq!(run(pipeline, nulls, &batch.columns, batch.rows, &mut memory.state, ranges, random), status, "{}", context());
-            find_texts(&mut memory.output, output);
+            // Behind that, there can be parts of rows that weren't kept.
+            let end = memory.written().len();
+            find_texts(&mut memory.output[..end], output);
             let mut rows = expected.output;
             rows.iter_mut().for_each(|row| find_texts(row, output));
             (status == DONE).then_some(rows)
@@ -1460,7 +1475,8 @@ fn window_plan(input: &mut Expressions, plan: Plan) -> Plan {
             let order = input.random.below(partition + order + 1);
             (input.random.below(order + 1), order)
         };
-        input.window(partition, order, growing.as_ref())
+        // The ends of a frame are always in the partition.
+        input.window(partition, order, growing.as_ref().filter(|(_, among)| partition <= *among))
     }).collect();
     let kept: Vec<Expr> = (0..input.random.below(4)).map(|_| input.output()).collect();
     let types: Vec<Type> = kept.iter().map(|expr| expr.ty).chain(functions.iter().map(WindowFunction::ty)).collect();
@@ -1826,6 +1842,17 @@ fn simple_window(function: &WindowFunction, levels: &dyn Fn(usize) -> Vec<usize>
     }
 }
 
+/// Says what it was about if the interpreter finds a mistake, because it doesn't know that.
+struct PrintedIfItFails<'a>(&'a dyn Fn() -> String);
+
+impl Drop for PrintedIfItFails<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!("{}", self.0());
+        }
+    }
+}
+
 #[test]
 fn window_functions() {
     let (mut failed, mut simple, mut wide, mut levels, mut texts, mut searched, mut slid) = (0, 0, 0, 0, 0, 0, 0);
@@ -1842,6 +1869,7 @@ fn window_functions() {
         let windows = order.windows.as_ref().unwrap();
         let printed = |pipelines: &mut dyn Iterator<Item = &Pipeline>| pipelines.map(|pipeline| pipeline.to_string()).collect::<Vec<_>>().join("list or records:\n");
         let context = || format!("seed {seed}\n{pipelines}{:?}\nrecords:\n{}", windows.levels, printed(&mut windows.records.iter().chain(&windows.lists)));
+        let _printed = PrintedIfItFails(&context);
         let batch = Batch::new(&pipelines.scan.columns, &schema, random.chance(50), random);
         let mut results = Results::default();
         if batch.interpret(&rows.all, &mut results) != DONE {
@@ -2212,6 +2240,7 @@ fn groups() {
         with_texts += groupings.iter().any(|grouping| !grouping.merge.layout.texts.is_empty()) as usize;
         by_text += output.order.as_ref().is_some_and(|order| !order.texts.is_empty()) as usize;
         let context = || format!("seed {seed}, {:?}\n{pipelines}", groupings.iter().map(|grouping| &grouping.merge.layout).collect::<Vec<_>>());
+        let _printed = PrintedIfItFails(&context);
 
         // Some batches into the tables, and the same ones into partitions.
         let constants = constant_texts(grouped);

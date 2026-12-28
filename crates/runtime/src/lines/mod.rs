@@ -22,6 +22,7 @@ mod split;
 use crate::{
     Column, Error, Estimate, Facts, Result, Schema, Zone,
     batch::{TextKernels, stored_columns},
+    file_name::{self, FILE_NAME},
     limit::{Counted, ReadMemory},
     schedule::{Fetch, Fetched, Stop},
     sink::Sink,
@@ -29,7 +30,7 @@ use crate::{
 };
 pub use batch::Buffers;
 use batch::{Batch, Finders};
-use compiler::{Converter, LINES_SLACK, NullsFn, PipelineColumn, Text};
+use compiler::{Converter, LINES_SLACK, NullsFn, PipelineColumn, Text, grouped};
 use marks::Marks;
 use sample::Density;
 use search::count;
@@ -290,6 +291,8 @@ pub struct LineTable {
     files: Vec<LineFile>,
     format: Arc<dyn Format>,
     names: Vec<String>,
+    /// The number of the column with the name of the file.
+    file_name: Option<usize>,
     facts: Facts,
     density: Density,
     piece: usize,
@@ -309,13 +312,13 @@ pub struct Morsel {
 }
 
 /// The number of the first morsel of each file, in the order of the table.
-fn first_morsels(files: &[LineFile], piece: usize) -> Vec<usize> {
-    let first = |next: &mut usize, file: &LineFile| {
+fn first_morsels(files: &[LineFile], needed: &[bool], piece: usize) -> Vec<usize> {
+    let first = |next: &mut usize, (file, needed): (&LineFile, &bool)| {
         let first = *next;
-        *next += 2 * file.pieces(piece) + 1;
+        *next += if *needed { 2 * file.pieces(piece) + 1 } else { 0 };
         Some(first)
     };
-    files.iter().scan(0, first).collect()
+    files.iter().zip(needed).scan(0, first).collect()
 }
 
 impl LineTable {
@@ -354,9 +357,11 @@ impl LineTable {
         let density = Density::new(&sample);
         let estimated_rows = Estimate(density.rows(files.iter().map(|file| file.size as usize).sum()).min(most_rows));
         let (names, columns): (Vec<String>, Vec<Column>) = columns.into_iter().map(|(name, ty)| (name, Column::any(ty, true))).unzip();
+        let file_name = file_name::number_among(names.iter().map(|name| &name[..]), &[]);
+        let columns = columns.into_iter().chain(file_name.map(|_| file_name::column())).collect();
         let piece = if is_remote { options.remote_piece } else { options.piece };
         let in_memory = sample.iter().map(|sample| sample.bytes().len()).sum();
-        Ok(LineTable { files, format, names, facts: Facts { most_rows, estimated_rows, columns }, density, piece: piece.clamp(1, 1 << 30), in_memory })
+        Ok(LineTable { files, format, names, file_name, facts: Facts { most_rows, estimated_rows, columns }, density, piece: piece.clamp(1, 1 << 30), in_memory })
     }
 
     /// How much memory the table takes while nothing is read from it.
@@ -373,7 +378,7 @@ impl LineTable {
     }
 
     pub fn schema(&self) -> Schema {
-        Schema::new(&self.names, self.facts())
+        Schema { hidden: self.file_name.map(|_| FILE_NAME.into()).into_iter().collect(), ..Schema::new(&self.names, self.facts()) }
     }
 
     pub(crate) fn facts(&self) -> Facts {
@@ -383,7 +388,7 @@ impl LineTable {
     /// A small table with some lines from many places of this one.
     pub(crate) async fn sample(&self) -> Result<LineTable> {
         let files = sample::lines(&self.files, self.density, &self.format).await?;
-        Ok(LineTable { files, format: self.format.clone(), names: vec![], facts: self.facts.clone(), density: self.density, piece: self.piece, in_memory: 0 })
+        Ok(LineTable { files, format: self.format.clone(), names: vec![], file_name: self.file_name, facts: self.facts.clone(), density: self.density, piece: self.piece, in_memory: 0 })
     }
 
     /// About how much of the files a query needs, given how many rows are enough.
@@ -402,11 +407,25 @@ impl LineTable {
         stored_columns(columns).len() * batch::FIXED + piece
     }
 
+    /// Whether a scan needs each of the files, going by their names.
+    fn needed_files(&self, scan: &compiler::Scan) -> Vec<bool> {
+        file_name::needed_files(self.files.iter().map(|file| &*file.storage), scan, self.file_name)
+    }
+
+    /// For the record of a statement: how much of it a scan reads, unless it ends early.
+    pub(crate) fn reading(&self, scan: &compiler::Scan) -> String {
+        let needed = self.needed_files(scan);
+        let bytes: u64 = self.files.iter().zip(&needed).filter(|(_, needed)| **needed).map(|(file, _)| file.size).sum();
+        let count = needed.iter().filter(|needed| **needed).count();
+        format!("  reading {}{}: {} of {} files, {:.1} MB", self.files[0].storage.name(), if self.files.len() > 1 { " and others" } else { "" }, grouped(count), grouped(self.files.len()), bytes as f64 / 1e6)
+    }
+
     /// Makes the pieces one at a time, because a large file can have many small ones, and often the first ones are enough.
-    pub(crate) fn morsels(&self, piece: usize) -> impl Iterator<Item = (Morsel, Fetch)> + Send + use<> {
+    pub(crate) fn morsels(&self, scan: &compiler::Scan, piece: usize) -> impl Iterator<Item = (Morsel, Fetch)> + Send + use<> {
         let files: Vec<LineFile> = self.files.iter().map(|file| LineFile { storage: file.storage.clone(), size: file.size }).collect();
-        let first = first_morsels(&files, piece);
-        files.into_iter().zip(first).enumerate().flat_map(move |(number, (file, first))| {
+        let needed = self.needed_files(scan);
+        let first = first_morsels(&files, &needed, piece);
+        files.into_iter().zip(first).enumerate().filter(move |(number, _)| needed[*number]).flat_map(move |(number, (file, first))| {
             (0..file.pieces(piece)).map(move |i| {
                 let start = i as u64 * piece as u64;
                 let range = start..file.size.min(start + piece as u64);
@@ -441,7 +460,7 @@ struct FileScan<'a> {
 
 impl<'a> Scan<'a> {
     pub fn new(table: &'a LineTable, piece: usize, scan: &compiler::Scan, kernels: &'a TextKernels<'a>) -> Self {
-        let first = first_morsels(&table.files, piece).into_iter();
+        let first = first_morsels(&table.files, &table.needed_files(scan), piece).into_iter();
         let files = table.files.iter().zip(first).map(|(file, first)| FileScan { split: Split::new(file.pieces(piece), kernels.memory), first, finders: OnceLock::new() }).collect();
         Scan { table, plan: batch::ScanPlan::new(table, scan, kernels), files, ready: Mutex::default(), spare: Mutex::default(), adapted: Mutex::default() }
     }

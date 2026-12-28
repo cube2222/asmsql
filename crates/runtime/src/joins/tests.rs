@@ -4,7 +4,7 @@
 #[path = "../../tests/queries/orders.rs"]
 mod orders;
 
-use crate::{Cancel, Engine, Error, JoinOptions, JoinRule, MemoryColumn, MemoryTable, Options, Table, Type, Value, limit::QueryMemory, program::Execution};
+use crate::{Cancel, Engine, Error, JoinOptions, JoinRule, MemoryColumn, MemoryTable, Options, Table, Type, Value, limit::QueryMemory, program::{Execution, Notes}};
 use compiler::{Comparison, Expr, JoinInput, JoinKind, JoinTree, Known, Plan, Program, Query};
 use std::sync::Arc;
 
@@ -72,7 +72,7 @@ fn run(plan: &Plan, tables: &[&[Row]], seed: u64) -> Result<Vec<Vec<Option<i64>>
         let query = Query::new(plan.clone(), vec![String::new(); count]);
         let front_end = |_: &Known| Ok(Program { queries: vec![query.clone()], root: 0, first: vec![] });
         let memory = QueryMemory::new(1 << 30);
-        let (rows, _) = Execution::new(&engine, &tables, &memory).run_program(&front_end, &Cancel::new()).map_err(|error| error.to_string())?;
+        let (rows, _) = Execution::new(&engine, &tables, &memory, Notes::None).run_program(&front_end, &Cancel::new()).map_err(|error| error.to_string())?;
         let value = |value: Option<Value>| value.map(|value| match value {
             Value::Integer(number) => number,
             Value::Boolean(value) => value as i64,

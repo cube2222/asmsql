@@ -7,12 +7,22 @@ use crate::{
     chosen::ChosenTable,
     limit::{QueryMemory, Reservation},
     progression::ProgressionTable,
+    record::in_ms,
     recursion::Queue,
     union::UnionTable,
     unnest::UnnestTable,
 };
-use compiler::{Added, Constants, Expr, ExprKind, Facts, FirstOfEach, FrontEnd, Joins, OptimizerOptions, Origin, Outcome, OutputColumn, Part, Pipelines, Plan, Planner, Schema, Side, Source, Statement, Stored, Then, Wanted};
-use std::{any::Any, collections::HashMap, sync::Arc};
+use compiler::{Added, Constants, Expr, ExprKind, Facts, FirstOfEach, FrontEnd, Joins, OptimizerOptions, Origin, Outcome, OutputColumn, Part, Pipelines, Plan, Planner, Schema, Side, Source, Statement, Stored, Then, Wanted, grouped};
+use std::{any::Any, collections::HashMap, sync::Arc, time::Instant};
+
+/// What's written down while a statement runs.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Notes {
+    None,
+    Short,
+    /// With the whole plan of each part, for `EXPLAIN ANALYZE`.
+    WithPlans,
+}
 
 /// A statement while it runs.
 pub struct Execution<'a> {
@@ -21,13 +31,15 @@ pub struct Execution<'a> {
     tables: &'a [Arc<Table>],
     names: &'a [String],
     memory: &'a QueryMemory,
+    /// What it says while it runs, see [`Notes`].
+    notes: Notes,
     /// The results that something still needs, by the numbers of their parts.
     stored: HashMap<usize, (Arc<Table>, Reservation<'a>)>,
 }
 
 impl<'a> Execution<'a> {
-    pub fn new(engine: &'a Engine, tables: &'a [Arc<Table>], memory: &'a QueryMemory) -> Self {
-        Execution { engine, tables, names: &[], memory, stored: HashMap::new() }
+    pub fn new(engine: &'a Engine, tables: &'a [Arc<Table>], memory: &'a QueryMemory, notes: Notes) -> Self {
+        Execution { engine, tables, names: &[], memory, notes, stored: HashMap::new() }
     }
 
     /// Returns the rows of the statement, and the names of their columns.
@@ -38,8 +50,12 @@ impl<'a> Execution<'a> {
     }
 
     pub fn run_program(mut self, front_end: &FrontEnd, cancel: &Cancel) -> Result<(Rows, Vec<String>)> {
-        let options = OptimizerOptions { takes_notes: self.engine.options.record, ..self.engine.options.optimizer.clone() };
-        let sources = self.tables.iter().enumerate().map(|(number, table)| table.source(self.names.get(number).cloned().unwrap_or_default())).collect();
+        let options = OptimizerOptions { takes_notes: self.notes != Notes::None, explains: self.notes == Notes::WithPlans, ..self.engine.options.optimizer.clone() };
+        let source = |(number, table): (usize, &Arc<Table>)| {
+            let source = table.source(self.names.get(number).cloned().unwrap_or_default());
+            if options.explains { source.with_columns(&table.schema()) } else { source }
+        };
+        let sources = self.tables.iter().enumerate().map(source).collect();
         let mut planner = Planner::new(front_end, sources, &options)?;
         loop {
             let part = planner.next()?.expect("nothing else is running");
@@ -52,6 +68,7 @@ impl<'a> Execution<'a> {
     /// Returns the result of the statement if that's what this part makes.
     pub fn run_part(&mut self, part: Part, planner: &mut Planner, cancel: &Cancel) -> Result<Option<(Rows, Vec<String>)>> {
         planner.take_notes().into_iter().for_each(|note| cancel.note(|| note));
+        let start = Instant::now();
         self.stored.retain(|part, _| planner.is_needed(*part));
         // A part that fails also stops everything else that has the same one.
         let own_cancel = cancel.inner();
@@ -69,7 +86,7 @@ impl<'a> Execution<'a> {
             Err(crate::Error::Compiler(error)) => return planner.failed(part.number, error).map(|()| None).map_err(Into::into),
             Err(error) => return Err(error),
         };
-        cancel.note(|| format!("part {} has {} rows", part.number, rows.len()));
+        cancel.note(|| format!("part {} has {} row{}, after {}", part.number, grouped(rows.len()), if rows.len() == 1 { "" } else { "s" }, in_ms(start.elapsed())));
         let outcome = match part.then {
             _ if part.enough.is_some_and(|enough| rows.len() < enough) => Outcome::TooFew,
             Then::Return(names) => return Ok(Some((rows, names))),
@@ -284,12 +301,13 @@ impl<'a> Execution<'a> {
 
 impl Table {
     /// What the planner has to know about a table of a statement.
-    fn source(&self, name: String) -> Source {
+    pub(crate) fn source(&self, name: String) -> Source {
         let is_slow = self.is_remote() || matches!(self, Table::Lines(_));
+        let source = Source { name, is_slow, ..Source::default() };
         match self {
-            Table::Memory(table) => Source { name, is_slow, is_repeatable: true, row: table.only_row() },
-            Table::Parquet(table) => Source { name, is_slow, is_repeatable: table.is_repeatable(), row: None },
-            Table::Lines(table) => Source { name, is_slow, is_repeatable: table.is_repeatable(), row: None },
+            Table::Memory(table) => Source { row: table.only_row(), ..source },
+            Table::Parquet(table) => Source { is_repeatable: table.is_repeatable(), ..source },
+            Table::Lines(table) => Source { is_repeatable: table.is_repeatable(), ..source },
             Table::Union(_) | Table::Unnest(_) | Table::Chosen(_) | Table::Progression(_) => unreachable!("only queries have these"),
         }
     }

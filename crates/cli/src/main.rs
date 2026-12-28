@@ -1,17 +1,21 @@
-//! Runs a query over files:
+//! Runs queries over files:
 //!
 //! ```sh
 //! sqlasm "SELECT sum(v), count(*) FROM 'ints.parquet' WHERE a < 500000"
+//! sqlasm "CREATE VIEW few AS SELECT * FROM 'ints.parquet' WHERE a < 500000; SELECT sum(v) FROM few; SELECT max(v) FROM few"
 //! ```
 
-use runtime::{Engine, GroupsFirst, Optimization, Options, QueryResult, Zone, allow_many_files, use_large_regions};
+use runtime::{Cancel, Engine, GroupsFirst, Optimization, Options, QueryResult, Zone, allow_many_files, use_large_regions};
 use std::{
     io::{self, BufWriter, Write},
     process::ExitCode,
     time::Instant,
 };
 
-const USAGE: &str = "usage: sqlasm [--timing] [--record] [--without <optimization>] [--groups-first <always or never>] [--query-memory <megabytes>] [--sample <rows>] [--time-zone <name>] <query>
+const USAGE: &str = "usage: sqlasm [--timing] [--record] [--without <optimization>] [--groups-first <always or never>] [--query-memory <megabytes>] [--sample <rows>] [--time-zone <name>] <statements>
+
+There can be several statements with semicolons in between: queries, CREATE VIEW, DROP VIEW, DESCRIBE, EXPLAIN and
+EXPLAIN ANALYZE. If one of them fails, those after it don't run. Views are gone at the end.
 
 Tables are paths of files, such as 'hits.parquet', 'hits_*.parquet' or 's3://bucket/hits/*.parquet'. For S3,
 it uses the same settings as AWS's own tools. Besides Parquet, it reads JSON with an object in each line
@@ -61,23 +65,23 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
     let engine = Engine::new(options);
-    let start = Instant::now();
-    let result = match engine.query(sql) {
-        Ok(result) => result,
-        Err(error) => {
-            eprintln!("error: {error}");
-            return ExitCode::FAILURE;
+    let (mut start, mut is_first) = (Instant::now(), true);
+    let done = engine.run_all(sql, &Cancel::new(), |result| {
+        let total = start.elapsed();
+        // Whoever reads the output may stop early.
+        let _ = print(&result, is_first);
+        for note in &result.record {
+            eprintln!("{:>8.2} ms  {}", note.at.as_secs_f64() * 1000.0, note.text);
         }
-    };
-    let total = start.elapsed();
-    // Whoever reads the output may stop early.
-    let _ = print(&result);
-    for note in &result.record {
-        eprintln!("{:>8.2} ms  {}", note.at.as_secs_f64() * 1000.0, note.text);
-    }
-    if timing {
-        let compiled = &result.compiled;
-        eprintln!("{total:.1?} in total. Generated {} kernels in {:.1?}, added up over all threads.", compiled.kernels, compiled.time);
+        if timing {
+            let compiled = &result.compiled;
+            eprintln!("{total:.1?} in total. Generated {} kernels in {:.1?}, added up over all threads.", compiled.kernels, compiled.time);
+        }
+        (start, is_first) = (Instant::now(), false);
+    });
+    if let Err(error) = done {
+        eprintln!("error: {error}");
+        return ExitCode::FAILURE;
     }
     // Nobody has to wait for closing connections and files, or for freeing memory.
     std::process::exit(0)
@@ -94,8 +98,12 @@ fn take_value(args: &mut Vec<String>, name: &str) -> Option<String> {
     args.drain(at..at + 2).nth(1)
 }
 
-fn print(result: &QueryResult) -> io::Result<()> {
+/// There's an empty line between two results.
+fn print(result: &QueryResult, is_first: bool) -> io::Result<()> {
     let mut out = BufWriter::new(io::stdout().lock());
+    if !is_first {
+        writeln!(out)?;
+    }
     writeln!(out, "{}", result.names.join("\t"))?;
     for row in result.rows.iter() {
         for (i, value) in row.enumerate() {

@@ -66,6 +66,8 @@ pub struct Scan {
     /// them to skip parts of the table.
     pub conditions: Vec<Condition>,
     pub text_conditions: Vec<TextCondition>,
+    /// The same for everything about a single column with text, by its number. That's for columns that are the same in a whole file, such as its name.
+    pub about_texts: Vec<(usize, Expr)>,
     pub key_conditions: Vec<KeyCondition>,
     /// Whether rows of the table have to pass a filter, or need a match in another table.
     pub is_filtered: bool,

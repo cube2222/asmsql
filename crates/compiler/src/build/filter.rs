@@ -1,7 +1,7 @@
 //! What follows from the filter: which parts of the table can be skipped, and what's known about the
 //! columns of the rows that pass.
 
-use crate::{Bounds, Comparison, Condition, Expr, ExprKind, KeyCondition, TextCondition, TextRange};
+use crate::{Bounds, Comparison, Condition, Expr, ExprKind, Facts, KeyCondition, TextCondition, TextRange, Type};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The conditions that all have to be true, first the simple ones that can't fail, whatever the data is, and then the
@@ -63,6 +63,16 @@ pub fn text_conditions(filter: &[Expr], input: &dyn Fn(usize) -> Bounds) -> Vec<
         conditions.extend(text_ranges(expr).into_iter().map(|(column, range)| TextCondition { column, range, negated: false }));
     }
     conditions
+}
+
+/// See [`Scan::about_texts`](crate::Scan::about_texts).
+pub fn about_texts(filter: &[Expr], facts: &Facts) -> Vec<(usize, Expr)> {
+    let about = |expr: &Expr| {
+        let numbers = expr.column_numbers();
+        let number = numbers.first().filter(|number| numbers.len() == 1 && facts.columns[**number].ty == Type::Text)?;
+        Some((*number, expr.clone()))
+    };
+    filter.iter().take_while(|expr| !expr.can_fail(&|number| facts.of(number))).filter_map(about).collect()
 }
 
 /// The column that a function of text is about, for which strings it can be true, and whether it's true for all of them.

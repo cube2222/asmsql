@@ -27,9 +27,12 @@ fn check(queries: &[(&str, &str, &str)]) {
 
 /// Checks a part of the errors.
 pub fn check_errors(queries: &[(&str, &str)]) {
-    let engine = engine();
+    check_errors_of(&engine(), queries);
+}
+
+pub fn check_errors_of(engine: &Engine, queries: &[(&str, &str)]) {
     for (sql, expected) in queries {
-        match rows(&engine, sql) {
+        match rows(engine, sql) {
             Ok(result) => panic!("{sql} returns {result:?}"),
             Err(error) => assert!(error.to_string().contains(expected), "{sql}: {error}"),
         }

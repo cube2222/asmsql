@@ -13,6 +13,8 @@ pub enum FloatFunction {
     /// The closest whole number that isn't larger, or isn't smaller.
     Floor,
     Ceil,
+    /// Without the digits after the point.
+    Truncate,
     SquareRoot,
     /// `e` to the power of it.
     Exponential,
@@ -43,6 +45,7 @@ impl FloatFunction {
             FloatFunction::Round(digits) => or_nan64(rounded(float, digits), &[bits]),
             FloatFunction::Floor => or_nan64(float.floor(), &[bits]),
             FloatFunction::Ceil => or_nan64(float.ceil(), &[bits]),
+            FloatFunction::Truncate => or_nan64(float.trunc(), &[bits]),
             // As exact as if it was calculated with 32 bits, if it's rounded to that.
             FloatFunction::SquareRoot => or_nan64(float.sqrt(), &[bits]),
             FloatFunction::Exponential => math::exponential(&mut math::Simple, bits),

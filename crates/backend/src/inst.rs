@@ -825,6 +825,8 @@ instructions! { cpu;
         "frinta v{d}.4s, v{n}.4s" [0x6e218800 | n << 5 | d] { n.map(|n| floats::or_nan32(f32::from_bits(n).round(), &[n])) }
     frinta_2d(n: D2) -> (d: D2) "frinta v{d}.2d, v{n}.2d" [0x6e618800 | n << 5 | d] { n.map(|n| floats::or_nan64(float(n).round(), &[n])) }
     /// Without the digits after the point.
+    frintz_4s(n: S4) -> (d: S4)
+        "frintz v{d}.4s, v{n}.4s" [0x4ea19800 | n << 5 | d] { n.map(|n| floats::or_nan32(f32::from_bits(n).trunc(), &[n])) }
     frintz_2d(n: D2) -> (d: D2) "frintz v{d}.2d, v{n}.2d" [0x4ee19800 | n << 5 | d] { n.map(|n| floats::or_nan64(float(n).trunc(), &[n])) }
     /// The closest integer that isn't larger.
     frintm_4s(n: S4) -> (d: S4)

@@ -472,6 +472,10 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
         ("reverse", [text]) => of_text(expr, TextFunction::Reverse, text, scope),
         ("md5", [text]) => of_text(expr, TextFunction::Md5, text, scope),
         ("generate_series" | "range", _) => Series::new(expr, scope)?.list(),
+        ("typeof", [value]) => {
+            let value = expression(value, scope)?;
+            Ok(Expr::text(if types::is_null(&value) { "\"NULL\"".into() } else { value.ty.name() }.as_bytes()))
+        }
         ("hash", [_, ..]) => types::hash(arguments.iter().map(|value| expression(value, scope)).collect::<Result<_>>()?),
         ("strpos" | "instr", [text, needle]) => {
             let texts = [text, needle].map(|value| self::text(expr, value, scope));
@@ -510,6 +514,7 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
         ("exp", [value]) => types::of_real(FloatFunction::Exponential, expression(value, scope)?),
         ("ln", [value]) => types::of_real(FloatFunction::Logarithm, expression(value, scope)?),
         ("log10" | "log", [value]) => types::of_real(FloatFunction::Logarithm10, expression(value, scope)?),
+        ("log", [base, value]) => types::logarithm(expression(base, scope)?, expression(value, scope)?),
         ("power" | "pow", [base, exponent]) => types::power(expression(base, scope)?, expression(exponent, scope)?),
         ("cardinality" | "len" | "length" | "array_length" | "list_length" | "array_size", [list, dimension @ ..]) if dimension.len() <= 1 && let Some(list) = list_argument(list, scope)? => {
             match dimension.first().map(integer) {
@@ -591,6 +596,8 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
         ("abs", [value]) => types::absolute(expression(value, scope)?),
         ("round", [value]) => types::rounded(expression(value, scope)?, 0),
         ("round", [value, digits]) if let Some(digits) = integer(digits).and_then(|digits| i32::try_from(digits).ok()) => types::rounded(expression(value, scope)?, digits),
+        ("trunc", [value]) => types::truncated(expression(value, scope)?, 0),
+        ("trunc", [value, digits]) if let Some(digits) = integer(digits).and_then(|digits| i32::try_from(digits).ok()) => types::truncated(expression(value, scope)?, digits),
         ("ceiling", [value]) => types::whole(expression(value, scope)?, true),
         _ => days::function(expr, &name, &arguments, scope),
     }

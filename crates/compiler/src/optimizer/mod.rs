@@ -24,7 +24,9 @@ mod conditions;
 mod duplicates;
 mod empty;
 mod endless;
+mod explain;
 pub mod extremes;
+mod file_names;
 pub mod joins;
 mod inline;
 mod late;
@@ -42,6 +44,8 @@ mod sketches;
 mod source;
 mod through;
 
+pub use explain::explain;
+pub use file_names::filters_of_names;
 pub use rules::Optimization;
 pub use source::Source;
 
@@ -74,6 +78,8 @@ pub struct OptimizerOptions {
     pub sketch_from: Option<usize>,
     /// Whether to say what it decided, see [`Planner::take_notes`].
     pub takes_notes: bool,
+    /// Whether these have the whole plan of each part, see [`explain`].
+    pub explains: bool,
 }
 
 /// Whether tables of the outer query filter a subquery that has the same key, and one side of `INTERSECT` or `EXCEPT` the other one.
@@ -186,6 +192,8 @@ pub struct Planner<'a> {
     /// Whether there are values that fail because they need one.
     has_endless: bool,
     notes: Vec<String>,
+    /// What the columns of finished parts are called. Only if it explains them.
+    names_of_parts: HashMap<usize, Vec<String>>,
 }
 
 /// What's known about a query, apart from the query itself.
@@ -298,6 +306,7 @@ impl<'a> Planner<'a> {
             check: None,
             has_endless: false,
             notes: vec![],
+            names_of_parts: HashMap::new(),
         };
         planner.start()?;
         Ok(planner)
@@ -340,7 +349,12 @@ impl<'a> Planner<'a> {
             }
             #[cfg(debug_assertions)]
             part.plan.check().unwrap_or_else(|reason| panic!("part {} has a plan that nothing expects: {reason:.300}, in {}", part.number, self.describe(&part.plan)));
-            self.note(|planner| planner.describe_part(part.number, &part.plan, &running.of, &part.then));
+            if self.options.explains {
+                self.remember_names(part.number, &running.of);
+                self.note(|planner| planner.explain_part(part.number, &part.plan, &running.of, &part.then));
+            } else {
+                self.note(|planner| planner.describe_part(part.number, &part.plan, &running.of, &part.then));
+            }
             self.running.insert(part.number, running);
             self.parts += 1;
             self.forget_results();

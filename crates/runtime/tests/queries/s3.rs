@@ -12,6 +12,8 @@ use std::{
 };
 
 const FILES: usize = 120;
+/// How often the server is asked to find all of them, as it only returns a few at a time.
+const LISTS: usize = 35;
 /// Rows in each of the small files, which are larger than a usual footer this way.
 const ROWS: usize = 10_000;
 /// Row groups of about 150 KB in one of the files.
@@ -113,6 +115,43 @@ fn only_what_is_needed_is_read() {
     assert!([0, 1, 3, 4].iter().all(|i| ranges[*i].end == ranges[i + 1].start), "{ranges:?}");
     // The statistics rule out all rows.
     assert_eq!(read("SELECT count(*), sum(v) FROM 's3://bucket/large.parquet' WHERE a < 0").len(), 1);
+}
+
+/// Only the files that a filter about their names needs are requested, and the first one, which says what the columns are.
+#[test]
+fn filters_about_file_names() {
+    let (engine, server) = setup();
+    let sql = "SELECT filename, count(*) FROM 's3://bucket/small/*.parquet' WHERE filename LIKE '%part-05_.parquet' GROUP BY filename";
+    let result = engine.query(sql).unwrap();
+    let mut names: Vec<String> = result.rows.iter().map(|mut row| row.next().unwrap().unwrap().to_string()).collect();
+    names.sort();
+    assert_eq!(names, (50..60).map(|i| format!("s3://bucket/small/part-{i:03}.parquet")).collect::<Vec<_>>());
+    let mut read: Vec<String> = server.ranges().into_iter().map(|(key, _)| key).collect();
+    read.sort();
+    read.dedup();
+    assert_eq!(read, [0].into_iter().chain(50..60).map(|i| format!("small/part-{i:03}.parquet")).collect::<Vec<_>>());
+}
+
+/// The files are only listed and opened once for all statements of a call.
+#[test]
+fn several_statements_open_files_once() {
+    let (engine, server) = setup();
+    let mut results = 0;
+    engine.run_all(&format!("{SMALL}; SELECT count(*) FROM 's3://bucket/small/*.parquet'; {SMALL}"), &Cancel::new(), |_| results += 1).unwrap();
+    assert_eq!((results, server.ranges().len()), (3, FILES));
+    assert!(server.lists.load(SeqCst) < 2 * LISTS);
+}
+
+/// A view that nothing uses only needs one file. Otherwise, its files are opened once, and all of them only if that's needed.
+#[test]
+fn views_open_files_once() {
+    let view = "CREATE VIEW v AS SELECT *, filename AS f FROM 's3://bucket/small/*.parquet'; CREATE VIEW w AS SELECT a, f FROM v";
+    for (then, files) in [("SELECT 1", 1), ("SELECT count(*) FROM w; SELECT max(v) FROM v", FILES), ("SELECT count(*) FROM w WHERE f LIKE '%part-05_.parquet'", 1 + 10)] {
+        let (engine, server) = setup();
+        engine.run_all(&format!("{view}; {then}"), &Cancel::new(), |_| {}).unwrap();
+        assert_eq!(server.ranges().len(), files, "{then}");
+        assert!(server.lists.load(SeqCst) < 2 * LISTS, "{then}");
+    }
 }
 
 #[test]

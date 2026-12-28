@@ -209,7 +209,9 @@ fn several_files() {
                 (Err(Error::File(_)), Err(message)) => assert!(!message.contains("column")),
                 (table, _) => {
                     let table = table.unwrap();
-                    assert_eq!(table.schema().facts.columns.iter().map(|column| column.ty).collect::<Vec<_>>(), [Type::Int64, if other.starts_with("c,a\n") { Type::Int64 } else { Type::Text }, Type::Float64]);
+                    // The last one is the name of the file.
+                    let types: Vec<Type> = table.schema().facts.columns[..3].iter().map(|column| column.ty).collect();
+                    assert_eq!(types, [Type::Int64, if other.starts_with("c,a\n") { Type::Int64 } else { Type::Text }, Type::Float64]);
                     engine.add("t", table);
                     assert_eq!(cells(&engine.query("SELECT a FROM t").unwrap()).len(), 3);
                 }

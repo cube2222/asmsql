@@ -12,7 +12,7 @@ use crate::{
     sink::{BATCH, NO_STATE, Sink},
     text::Texts,
 };
-use compiler::{Estimates, Finished, KeyRows, Left, ROWS_PER_STEP, SampledTable, Stage, Text};
+use compiler::{Estimates, Finished, KeyRows, Left, ROWS_PER_STEP, SampledTable, Stage, Text, grouped};
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -109,7 +109,7 @@ impl Estimates for Asked<'_, '_> {
         };
         let rows: Vec<f64> = left.iter().map(rows).collect();
         self.run.cancel.note(|| {
-            let each = left.iter().zip(&rows).map(|(left, rows)| format!("{} {rows:.0}", self.run.names[left.table])).collect::<Vec<_>>();
+            let each = left.iter().zip(&rows).map(|(left, rows)| format!("{} {}", self.run.names[left.table], grouped(rows.round() as usize))).collect::<Vec<_>>();
             format!("  about how many rows are left: {}", each.join(", "))
         });
         rows

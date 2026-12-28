@@ -13,6 +13,7 @@ mod conveniences;
 mod csv;
 mod dates;
 mod expressions;
+mod file_names;
 mod functions;
 mod grouping_sets;
 #[path = "../broken/handmade.rs"]
@@ -45,6 +46,7 @@ mod record;
 mod recursion;
 mod s3;
 mod s3_server;
+mod scripts;
 mod series;
 mod sets;
 mod sketches;

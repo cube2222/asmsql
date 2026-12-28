@@ -136,6 +136,23 @@ Hand-written code on one core of the Graviton5, in ms (2026-12-24). The JSON fil
 
 Kuba agreed to that, because broken lines should be noticed. **Still missed:** wrong words such as `tru` in fields that aren't needed. And within nested values, brackets of the wrong kind, a colon in a list, and a comma in place of a colon.
 
+## Filters about the names of files
+
+**Finding out which files are needed is worth a separate round of planning.** With a filter about `filename`, we open one file, plan the query with only its names and types, and look at which filters end up next to the table. That also finds a filter outside of a view, where DuckDB opens all files.
+
+2,000 Parquet files with 10,000 rows each, on a local disk with everything cached, on Graviton5 with 8 cores, the best of four in turns, while others used the machine (2026-12-28):
+
+| | DuckDB 2.0.1 | Ours |
+|---|---|---|
+| Sum of a column in all files | 129 ms | 58 ms |
+| `WHERE filename LIKE '%/part=77/%'` | 34 ms | 14 ms |
+| The same from outside of a subquery, about a part of the name | 137 ms | 14 ms |
+| `WHERE filename = (SELECT max(filename) FROM ...)` | 207 ms | 54 ms |
+| `GROUP BY filename` | 177 ms | 104 ms |
+| `GROUP BY` a number in the name | 472 ms | 98 ms |
+
+In the fourth one, all files are opened, but only one is read. On S3, opening the first file before all others costs a round trip more, which wasn't measured.
+
 ## When memory runs out: other engines
 
 For spilling to disk later. DuckDB 2.0.1 and DataFusion 56.0.0 had 300 MB of memory for 20M rows with two columns:

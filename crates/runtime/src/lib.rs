@@ -10,7 +10,10 @@ mod bound;
 mod broken;
 mod chosen;
 mod each_value;
+mod describe;
 mod extremes;
+mod file_name;
+mod find;
 mod first;
 mod group_table;
 mod groups;
@@ -65,15 +68,16 @@ use batch::{OfTable, TableKernel, TextKernels};
 use bound::Start;
 use broken::catch;
 use chosen::ChosenTable;
-use compiler::{Kind, Pipelines, Scan, SortedGroups, Statement, with_levels};
+use compiler::{Command, Kind, Pipelines, Scan, SortedGroups, Statement, with_levels};
+use find::Opened;
 use limit::{QueryMemory, ReadMemory};
-use program::Execution;
+use program::{Execution, Notes};
 use progression::ProgressionTable;
 use record::Record;
 use s3::S3;
 use schedule::{Budget, BufferPool, Fetched, Stop};
 use sink::Sink;
-use std::{collections::HashMap, io, ops::Range, path::{Path, PathBuf}, sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering::Relaxed}}};
+use std::{collections::{HashMap, VecDeque}, io, ops::Range, path::Path, sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering::Relaxed}}};
 use union::UnionTable;
 use unnest::UnnestTable;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
@@ -82,6 +86,8 @@ use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 pub enum Error {
     #[error(transparent)]
     Compiler(#[from] compiler::Error),
+    #[error("in {place}: {error}")]
+    View { place: String, error: compiler::Error },
     #[error("there is no table `{0}`")]
     UnknownTable(String),
     #[error("there are no files")]
@@ -105,6 +111,8 @@ pub enum Error {
     TooManyRows,
     #[error("a series has more than 280 trillion values, which would take too long")]
     SeriesTooLong,
+    #[error("there has to be exactly one query")]
+    NotASingleQuery,
     #[error("the query was cancelled")]
     Cancelled,
     /// Nobody needs the result, because there are too many rows. That never gets to whoever runs a statement.
@@ -187,7 +195,7 @@ impl Table {
         match self {
             Table::Memory(table) => table.morsels(None, scan.per_row).nth(1).is_none(),
             Table::Parquet(table) => table.morsels(scan, None).len() <= 1,
-            Table::Lines(table) => table.morsels(table.piece_size(None).0).nth(1).is_none(),
+            Table::Lines(table) => table.morsels(scan, table.piece_size(None).0).nth(1).is_none(),
             // Its tables come one after the other.
             Table::Union(table) => table.is_for_one_thread(scan),
             Table::Unnest(table) => table.below().is_for_one_thread(&table.scan_below(scan).scan),
@@ -385,9 +393,13 @@ impl Engine {
             }
         };
         let open = async { tokio::try_join!(self.s3.find(url, sender), table) };
+        self.wait_for(open, cancel).map(|((), table)| table)
+    }
+
+    fn wait_for<T>(&self, work: impl Future<Output = Result<T>>, cancel: &Cancel) -> Result<T> {
         self.io.block_on(async {
             tokio::select! {
-                opened = open => opened.map(|((), table)| table),
+                done = work => done,
                 () = cancel.cancelled() => Err(Error::Cancelled),
             }
         })
@@ -398,23 +410,51 @@ impl Engine {
         self.options.memory / 8 * 7
     }
 
+    /// Runs a single query. There can be statements before it that return nothing, such as `CREATE VIEW`.
     pub fn query(&self, sql: &str) -> Result<QueryResult> {
         self.query_with(sql, &Cancel::new())
     }
 
     /// Runs a query that can be cancelled from another thread.
     pub fn query_with(&self, sql: &str, cancel: &Cancel) -> Result<QueryResult> {
-        let before = (Compiled::so_far(), JoinedRows::so_far());
-        let statement = Statement::new(sql, self.options.time_zone)?;
-        with_levels(statement.levels(), || self.run_statement(statement, cancel, before))
+        let commands = compiler::commands(sql, self.options.time_zone)?;
+        if commands.iter().filter(|command| command.returns_rows()).count() != 1 {
+            return Err(Error::NotASingleQuery);
+        }
+        let mut result = None;
+        self.run_commands(commands, cancel, |only| result = Some(only))?;
+        Ok(result.expect("one of them returns something"))
     }
 
-    fn run_statement(&self, statement: Statement, cancel: &Cancel, before: (Compiled, JoinedRows)) -> Result<QueryResult> {
-        let tables = statement.tables().iter().map(|name| self.table(name, cancel)).collect::<Result<Vec<_>>>()?;
-        let record = self.options.record.then(|| Arc::new(Record::new()));
+    /// Runs any number of statements, one after the other, until one of them fails. Each result is passed on before the next statement starts. Mistakes in the syntax are
+    /// found before the first one starts.
+    pub fn run_all(&self, sql: &str, cancel: &Cancel, pass_on: impl FnMut(QueryResult)) -> Result<()> {
+        self.run_commands(compiler::commands(sql, self.options.time_zone)?, cancel, pass_on)
+    }
+
+    fn run_commands(&self, commands: Vec<Command>, cancel: &Cancel, mut pass_on: impl FnMut(QueryResult)) -> Result<()> {
+        let mut opened = Opened::new();
+        let mut commands = VecDeque::from(commands);
+        while let Some(command) = commands.pop_front() {
+            let result = with_levels(command.statement().levels(), || match command {
+                Command::Query(statement) => self.run_statement(statement, if self.options.record { Notes::Short } else { Notes::None }, &mut opened, cancel).map(Some),
+                Command::View { place, statement } => self.check_view(place, &statement, &commands, &mut opened, cancel).map(|()| None),
+                Command::Describe(statement) => self.describe(&statement, &mut opened, cancel).map(Some),
+                Command::Explain { statement, runs } => self.explain(statement, runs, &mut opened, cancel).map(Some),
+            })?;
+            result.into_iter().for_each(&mut pass_on);
+        }
+        Ok(())
+    }
+
+    fn run_statement(&self, statement: Statement, notes: Notes, opened: &mut Opened, cancel: &Cancel) -> Result<QueryResult> {
+        let before = (Compiled::so_far(), JoinedRows::so_far());
+        let record = (notes != Notes::None).then(|| Arc::new(Record::new()));
         let recording = record.clone().map(|record| cancel.recording(record));
+        let cancel = recording.as_ref().unwrap_or(cancel);
+        let tables = self.tables_of(&statement, opened, cancel)?;
         let memory = QueryMemory::new(self.options.query_memory);
-        let result = catch(|| Execution::new(self, &tables, &memory).run(&statement, recording.as_ref().unwrap_or(cancel)));
+        let result = catch(|| Execution::new(self, &tables, &memory, notes).run(&statement, cancel));
         self.keep_memory(memory.most());
         let (rows, names) = result.map_err(|error| if let Error::Line(broken) = error { self.io.block_on(broken.with_number()) } else { error })?;
         // Unmapping files that were opened for this query takes a while, and nobody has to wait for it.
@@ -494,28 +534,6 @@ impl Engine {
         }
     }
 
-    /// A table that was added, or the files that a pattern such as `hits_*.parquet` matches.
-    fn table(&self, name: &str, cancel: &Cancel) -> Result<Arc<Table>> {
-        if let Some(table) = self.tables.get(name) {
-            return Ok(table.clone());
-        }
-        let unknown = || Error::UnknownTable(name.into());
-        if name.starts_with("s3://") {
-            let table = self.open_s3(name, cancel).map_err(|error| if matches!(error, Error::NoFiles) { unknown() } else { error });
-            return Ok(Arc::new(table?));
-        }
-        let format = FileFormat::of(name).ok_or_else(unknown)?;
-        let paths: Vec<PathBuf> = glob::glob(name).map_err(|_| unknown())?.flatten().collect();
-        if paths.is_empty() {
-            return Err(unknown());
-        }
-        let files = storage::local_files(&paths)?;
-        Ok(Arc::new(match format {
-            FileFormat::Parquet => self.open_storage(files)?.into(),
-            FileFormat::Lines(format) => self.open_lines(format, files)?.into(),
-        }))
-    }
-
     /// Reads a table with several threads, and returns the sinks that they filled.
     fn scan<S: Sink + Send>(&self, table: &Table, scan: &Scan, part: Part, stop: &Stop, memory: &QueryMemory, start: impl Fn() -> Result<S> + Sync) -> Result<Vec<S>> {
         match table {
@@ -567,6 +585,9 @@ impl Engine {
                 if let Some(bounds) = best.clone().filter(|_| !scan.is_filtered && chosen.is_none()) {
                     bounds.into_iter().enumerate().for_each(|(key, bound)| stop.tighten(key, Some(bound)));
                 }
+                if part == Part::All {
+                    stop.note(|| table.reading(scan, &morsels));
+                }
                 threads = threads.min(morsels.len().max(1));
                 threads = fitting(threads, table.usual_memory(scan, &morsels));
                 let first = |count: usize| morsels.iter().take(count).map(|(_, fetch)| fetch.bytes()).sum::<usize>();
@@ -588,10 +609,13 @@ impl Engine {
             }
             Table::Lines(table) => {
                 let (piece, in_order) = table.piece_size(*enough);
+                if part == Part::All {
+                    stop.note(|| table.reading(scan));
+                }
                 threads = fitting(threads, table.usual_memory(columns, piece));
                 lines = Some(lines::Scan::new(table, piece, scan, kernels));
-                let morsels = table.morsels(piece);
-                let first = |count: usize| table.morsels(piece).take(count).map(|(_, fetch)| fetch.bytes()).sum::<usize>();
+                let morsels = table.morsels(scan, piece);
+                let first = |count: usize| table.morsels(scan, piece).take(count).map(|(_, fetch)| fetch.bytes()).sum::<usize>();
                 let most = self.options.memory - table.in_memory().min(self.options.memory / 2);
                 let budget = match () {
                     // There's only room for one at a time.

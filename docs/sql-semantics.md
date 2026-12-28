@@ -72,10 +72,12 @@ What PostgreSQL, DuckDB, DataFusion and we do where SQL leaves room, or where en
 | `INTEGER + 1` | `INTEGER` | `INTEGER` | 64 bits | `INTEGER` |
 | `DECIMAL(15, 2)` times itself | All digits | 18 digits | 31 digits | 18 digits |
 | `2 ^ 3` | 8 | 8 | 1, as it's `XOR` | 8 |
-| `log(2, 8)` | 3 | 3 | 3 | Not supported |
+| `log(2, 8)` | 3 | 3 | 3 | 3 |
+| `log(1, 8)`, `log(0, 8)` | Error | Infinity, 0 | Infinity, 0 | Infinity, 0 |
 | The root or logarithm of -1 | Error | `NaN` | Error, `NaN` | Error |
 | `ln(0)`, `power(0, -1)` | Error | -Infinity, infinity | -Infinity, error | -Infinity, infinity |
-| `floor(9007199254740993)` | Float, ends in 2 | The same | The same | Whole number, exact |
+| `floor(9007199254740993)` | Float, ends in 2 | The same | The same | The same |
+| `trunc(9007199254740993)` | Float, ends in 2 | Whole number, exact | Float | Whole number, exact |
 | `median` of the decimals 1.5, 2.5, 4.0 and 9.0 | 3.25, with `percentile_cont` | 3.2, a decimal | 3.25 | 3.25, a float |
 | `percentile_disc(0.07)` of 1 to 100 | 8, because of rounding | 7 | - | 7 |
 | `percentile_cont(0.9)` of 1, 2, 4 and 10 | 8.200000000000001 | The same | - | 8.2 |
@@ -399,6 +401,20 @@ DataFusion has no JSON type.
 - With a time zone, all of them count hours in UTC, and days and months by the local time.
 - Each value is the one before plus the step, in all of them. So with months, from 2024-01-31 on, it's 02-29, 03-29 and 04-29. And once a time of day has moved because the clocks changed, it stays like that. In São Paulo, a series of days over 2017-10-15 is at 1:00 from that day on, so the last day can be missing.
 - There are no rows if a part is null, or if the end comes before the start.
+
+## Several statements, views and files
+
+| | PostgreSQL | DuckDB | DataFusion | Ours |
+|---|---|---|---|---|
+| `filename` for the name of the file, in Parquet, JSON and CSV | - | Yes, but not in `*` | - | Like DuckDB |
+| The files have a column `filename` | - | It comes first | - | Like DuckDB |
+| `JOIN ... USING (filename)` | - | Yes | - | No. `ON a.filename = b.filename` works |
+| A mistake in the syntax of the second statement | Nothing runs | The first one runs | Nothing runs | Nothing runs |
+| A view that uses a table or column that isn't there | An error right away | An error right away | An error right away | An error right away |
+| `CREATE OR REPLACE VIEW v` after a view that uses `v` | That one uses the new `v` | The new one | The old one | The new one |
+| `CREATE OR REPLACE VIEW v AS SELECT a + 1 AS a FROM v` | Error | Error | Uses the old `v` | Error |
+| `typeof(NULL)` | `pg_typeof` says `unknown` | `"NULL"`, with the quotes | `arrow_typeof` says `Null` | Like DuckDB |
+| `DESCRIBE` | - | Six columns, such as `null`, `key` and `default` | Three columns | `column_name` and `column_type` |
 
 ## Windows and groups
 

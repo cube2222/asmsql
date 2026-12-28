@@ -18,7 +18,11 @@ impl Planner<'_> {
 
     /// What a part does, and what for.
     pub(super) fn describe_part(&self, number: usize, plan: &Plan, of: &For, then: &Then) -> String {
-        let purpose = match (of, then) {
+        format!("part {number}, {}: {}", self.purpose(of, then), self.describe(plan))
+    }
+
+    pub(super) fn purpose(&self, of: &For, then: &Then) -> String {
+        match (of, then) {
             (For::Result, _) => "the result".to_string(),
             (For::Constant(_), _) => "a constant".into(),
             (For::Query(query), _) => format!("query {query}"),
@@ -26,8 +30,7 @@ impl Planner<'_> {
             (For::Attempt(attempt), _) => format!("filters for what query {} reads", attempt.reader),
             (For::Rounds(recursion), _) => format!("all rounds of query {recursion}"),
             (For::Check, _) => "whether anything could need a recursion without an end".into(),
-        };
-        format!("part {number}, {purpose}: {}", self.describe(plan))
+        }
     }
 
     pub(super) fn describe(&self, plan: &Plan) -> String {

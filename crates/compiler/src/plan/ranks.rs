@@ -14,6 +14,10 @@ pub struct Fraction {
 }
 
 impl Fraction {
+    pub fn as_float(self) -> f64 {
+        self.part as f64 / self.of as f64
+    }
+
     pub const HALF: Fraction = Fraction { part: 1, of: 2 };
 
     /// `None` if it's larger than 1.

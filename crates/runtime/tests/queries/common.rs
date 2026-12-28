@@ -619,7 +619,8 @@ pub fn check_rows(name: &str, query: &RowQuery, ours: runtime::Result<runtime::Q
     }
     // Whether a batch of the table fails is only known for all of its rows together.
     let is_exact = query.grouped && takes_any;
-    assert!(if ours.is_some() { !must_fail } else { must_fail || can_fail && !is_exact }, "{}: whether it fails", context());
+    let is_right = if ours.is_some() { !must_fail } else { must_fail || can_fail && !is_exact };
+    assert!(is_right, "{}: whether it fails. It {}, and that's {}", context(), if ours.is_some() { "doesn't" } else { "does" }, if must_fail { "certain" } else if can_fail { "possible" } else { "wrong" });
 }
 
 /// A value made from two others of the same type by something that treats null in its own way. So if a table has no match in an outer join, it isn't always null.

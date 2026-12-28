@@ -166,7 +166,9 @@ fn rounding_constants() {
     for (sql, expected) in [
         ("round(2.675e0, 2)", "2.67"), ("round(-2.5e0)", "-3.0"), ("round(2.345, 2)", "2.35"), ("round(-2.345, 2)", "-2.35"), ("round(99.95, 1)", "100.0"), ("round(0.5)", "1"),
         ("round(1234.5, -2)", "1200"), ("round(1250, -2)", "1300"), ("round(15, -1)", "20"), ("round(-15, -1)", "-20"), ("round(15, 3)", "15"), ("round(5, -5)", "0"), ("round(99999, -5)", "100000"),
-        ("round(49.9, -2)", "0"), ("round(50.0, -2)", "100"), ("round(9223372036854775807, -20)", "0"), ("floor(-2.5)", "-3"), ("ceil(-2.5)", "-2"), ("ceiling(2.01)", "3"), ("floor(7)", "7"),
+        ("round(49.9, -2)", "0"), ("round(50.0, -2)", "100"), ("round(9223372036854775807, -20)", "0"), ("floor(-2.5)", "-3"), ("ceil(-2.5)", "-2"), ("ceiling(2.01)", "3"), ("floor(7)", "7.0"), ("ceil(-7)", "-7.0"), ("floor(9007199254740993)", "9007199254740992.0"),
+        ("trunc(7)", "7"), ("trunc(9007199254740993)", "9007199254740993"), ("trunc(7.89)", "7"), ("trunc(-7.89)", "-7"), ("trunc(7.89e0)", "7.0"), ("trunc(-0.5e0)", "-0.0"), ("trunc(7.89, 1)", "7.8"), ("trunc(-7.89, 1)", "-7.8"),
+        ("trunc(7.89, 5)", "7.89"), ("trunc(1299, -2)", "1200"), ("trunc(-1299.5, -2)", "-1200"), ("trunc(7, -5)", "0"), ("trunc(NULL::INTEGER, -20)", "NULL"),
         ("floor(-0.5e0)", "-1.0"), ("ceil(-0.5e0)", "-0.0"), ("abs(-2.50)", "2.50"), ("abs(-7)", "7"), ("abs(-0.0e0)", "0.0"), ("abs(CAST('-inf' AS FLOAT))", "inf"),
     ] {
         assert_eq!(column(&columns, &format!("SELECT {sql} FROM t")).unwrap(), [expected], "{sql}");
@@ -430,7 +432,8 @@ fn functions_of_numbers() {
         ("greatest(NULL, NULL)", "NULL|NULL|NULL|NULL"), ("greatest(f, 1)", "2.5|nan|1.0|inf"), ("least(f, 1)", "1.0|1.0|-0.0|1.0"), ("greatest(day, '1970-01-03')", "1970-01-03|1970-01-03|1970-01-04|1970-01-05"),
         ("least(n > 0, m > 0)", "true|false|false|true"), ("greatest(n, m) + least(n, m)", "4|-14|-2|18"),
         ("sqrt(p)", "0.5|1.0|0.0|10.0"), ("sqrt(abs(n))", "1.0|2.6457513110645907|0.0|3.0"), ("exp(n)", "2.718281828459045|0.0009118819655545162|1.0|8103.083927575384"), ("ln(p + 1)", "0.22314355131420976|0.6931471805599453|0.0|4.61512051684126"),
-        ("ln(n * n)", "0.0|3.8918202981106265|-inf|4.394449154672439"), ("log10(p * 10)", "0.3979400086720376|1.0|-inf|3.0"), ("log(1000)", "3.0|3.0|3.0|3.0"), ("power(n, 2)", "1.0|49.0|0.0|81.0"), ("power(n, 3)", "1.0|-343.0|0.0|729.0"),
+        ("ln(n * n)", "0.0|3.8918202981106265|-inf|4.394449154672439"), ("log10(p * 10)", "0.3979400086720376|1.0|-inf|3.0"), ("log(1000)", "3.0|3.0|3.0|3.0"), ("log(2, 8)", "3.0|3.0|3.0|3.0"), ("log(2, p * 4)", "0.0|2.0|-inf|8.643856189774725"),
+        ("log(n * n, 81)", "inf|1.1291500681071593|-0.0|1.0"), ("log(0.5, m * m)", "-3.169925001442312|NULL|-2.0|-6.339850002884624"), ("log(NULL, n)", "NULL|NULL|NULL|NULL"), ("power(n, 2)", "1.0|49.0|0.0|81.0"), ("power(n, 3)", "1.0|-343.0|0.0|729.0"),
         ("pow(2, n)", "2.0|0.0078125|1.0|512.0"), ("power(p, 0.5)", "0.5|1.0|0.0|10.0"), ("n ^ 2 * 2", "2.0|98.0|0.0|162.0"), ("3 - 2 * -n ^ 2", "1.0|-95.0|3.0|-159.0"), ("2 ^ 3 ^ 2", "64.0|64.0|64.0|64.0"), ("power(n, -1)", "1.0|-0.14285714285714285|inf|0.1111111111111111"), ("power(m, m)", "27.0|NULL|0.25|387420489.0"),
         ("exp(f)", "12.182493960703473|nan|1.0|inf"), ("power(-8, m)", "-512.0|NULL|0.015625|-134217728.0"), ("sqrt(f)", "1.5811388300841898|nan|-0.0|inf"), ("power(0, 0)", "1.0|1.0|1.0|1.0"), ("exp(NULL)", "NULL|NULL|NULL|NULL"), ("exp(1000 * n)", "inf|0.0|1.0|inf"),
     ] {
@@ -452,6 +455,7 @@ fn functions_of_numbers() {
     }
     for (sql, expected) in [
         ("sqrt(n)", "a negative number has no square root"), ("sqrt(-1)", "a negative number has no square root"), ("ln(g)", "a negative number has no logarithm"), ("log10(-5)", "a negative number has no logarithm"),
+        ("log(n, 8)", "a negative number has no logarithm"), ("log(2, n)", "a negative number has no logarithm"), ("log(-2, p)", "a negative number has no logarithm"),
         ("power(n, 0.5)", "a negative number to a power that isn't a whole number has no real result"), ("power(-8, g)", "a negative number to a power that isn't a whole number has no real result"),
     ] {
         let result = list(sql);

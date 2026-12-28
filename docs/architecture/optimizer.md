@@ -1,6 +1,6 @@
 # The optimizer
 
-How a statement becomes several queries, what makes them faster, and which one runs next. `sqlasm --record "<query>"` prints each change, each part, and what came out.
+How a statement becomes several queries, what makes them faster, and which one runs next. `EXPLAIN ANALYZE <query>` shows each part as it ran, with its plan and how long it took, and `EXPLAIN` what's planned before that. `sqlasm --record "<query>"` is shorter, and also has each change of a rule.
 
 ## The main idea
 

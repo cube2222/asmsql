@@ -232,6 +232,7 @@ struct Table<'a> {
     filter: Vec<Expr>,
     conditions: Vec<Condition>,
     text_conditions: Vec<TextCondition>,
+    about_texts: Vec<(usize, Expr)>,
     key_conditions: Vec<KeyCondition>,
     /// What's known about each column in the rows that pass the filter.
     bounds: Vec<Bounds>,
@@ -263,13 +264,14 @@ impl Table<'_> {
         let [safe, others] = filter.map_or_else(Default::default, |filter| filter::conjuncts(filter, &before));
         let filter = [&safe[..], &others].concat();
         let (conditions, text_conditions) = (filter::conditions(&filter, &before), filter::text_conditions(&filter, &before));
-        let key_conditions = filter::key_conditions(&filter, &before);
+        let (key_conditions, about_texts) = (filter::key_conditions(&filter, &before), filter::about_texts(&filter, facts));
         let bounds = filter::narrow(&filter, facts.all_bounds());
         let table = Table {
             all: facts,
             filter,
             conditions,
             text_conditions,
+            about_texts,
             key_conditions,
             bounds,
             columns: vec![],
@@ -334,12 +336,12 @@ impl Table<'_> {
 
     /// What has to be read, once all pipelines are there.
     fn scan(self) -> Scan {
-        let Table { columns, conditions, text_conditions, key_conditions, filters, any_order, lookups, joined, .. } = self;
+        let Table { columns, conditions, text_conditions, about_texts, key_conditions, filters, any_order, lookups, joined, .. } = self;
         // The pipelines can also have one that only keeps the best rows.
         let is_filtered = !self.filter.is_empty() || !lookups.is_empty();
         // Filters over several tables rely on the number of columns.
         let columns = if joined.is_empty() { share_json(columns, filters.iter().chain(lookups.iter().map(|lookup| &lookup.key.pipeline))) } else { columns };
-        Scan { columns, conditions, text_conditions, key_conditions, is_filtered, filters, any_order, lookups, joined, enough: None, can_end_early: false, per_row: 1, best_first: None, only_if_few: false, finds_places: false }
+        Scan { columns, conditions, text_conditions, about_texts, key_conditions, is_filtered, filters, any_order, lookups, joined, enough: None, can_end_early: false, per_row: 1, best_first: None, only_if_few: false, finds_places: false }
     }
 
     /// Whether making a column can fail, which happens before any pipeline that needs it.

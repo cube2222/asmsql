@@ -1,0 +1,313 @@
+//! Several statements, separated by semicolons: any number of queries, with views in between.
+//!
+//! ```text
+//! CREATE VIEW a AS SELECT ...; SELECT ... FROM a        →  WITH a AS (SELECT ...) SELECT ... FROM a
+//! ```
+//!
+//! A view only exists within the script, so it's the same as a name from `WITH` in every query that uses it. That also goes for views that use others. All statements are
+//! parsed before the first one runs. So a mistake in a later one doesn't waste any time.
+
+use super::{
+    depth,
+    statement::{Statement, TableNames, parsed, tokenized, with_syntax},
+    unsupported,
+};
+use crate::{Error, Result, Zone};
+use sqlparser::{
+    ast::{self, Ident},
+    tokenizer::{Token, TokenWithSpan},
+};
+use std::collections::{HashMap, HashSet};
+
+/// A statement that something runs for.
+pub enum Command {
+    Query(Statement),
+    /// `CREATE VIEW`. Nothing is returned, but it's an error if there's a mistake in the view. The statement is a query for all of its columns, so it also finds
+    /// mistakes in the views that this one uses. `place` is what the error says about where it is.
+    View { place: String, statement: Statement },
+    /// `DESCRIBE`, about the columns of the result.
+    Describe(Statement),
+    /// `EXPLAIN`, or with `runs`, `EXPLAIN ANALYZE`.
+    Explain { statement: Statement, runs: bool },
+}
+
+impl Command {
+    pub fn statement(&self) -> &Statement {
+        match self {
+            Command::Query(statement) | Command::View { statement, .. } | Command::Describe(statement) | Command::Explain { statement, .. } => statement,
+        }
+    }
+
+    pub fn returns_rows(&self) -> bool {
+        !matches!(self, Command::View { .. })
+    }
+}
+
+struct View {
+    /// As it was written.
+    name: String,
+    query: Box<ast::Query>,
+    /// The names of all tables and views that it uses, in lowercase.
+    tables: Vec<String>,
+    /// Names for its columns, if they get others.
+    columns: Vec<Ident>,
+    words: Words,
+}
+
+/// What's anywhere in a statement.
+#[derive(Clone, Copy, Default)]
+struct Words {
+    file_name: bool,
+    filter: bool,
+}
+
+impl Words {
+    fn of(tokens: &[TokenWithSpan]) -> Words {
+        let has_word = |words: &[&str]| tokens.iter().any(|token| matches!(&token.token, Token::Word(word) if words.iter().any(|other| word.value.eq_ignore_ascii_case(other))));
+        Words { file_name: has_word(&["filename"]), filter: has_word(&["where", "on", "using", "qualify", "having"]) }
+    }
+
+    fn and(self, other: Words) -> Words {
+        Words { file_name: self.file_name || other.file_name, filter: self.filter || other.filter }
+    }
+}
+
+/// Everything in a script that something has to run for. The time zone is the one of the session.
+pub fn commands(sql: &str, zone: Zone) -> Result<Vec<Command>> {
+    let tokens = tokenized(sql)?;
+    let statements: Vec<&[TokenWithSpan]> = tokens.split(|token| token.token == Token::SemiColon).collect();
+    let nodes = statements.iter().map(|tokens| depth::most_nodes(tokens)).max().unwrap_or(0);
+    // Whatever goes through a syntax tree calls itself, also when it's copied or dropped. Only the ones that this returns can't be too deep.
+    depth::while_parsing(nodes, || {
+        let mut script = Script { views: HashMap::new(), unchecked: vec![], commands: vec![], zone };
+        statements.into_iter().try_for_each(|tokens| script.add(Tokens(tokens)))?;
+        script.check_views()?;
+        Ok(script.commands)
+    })
+}
+
+struct Script {
+    /// By their names, in lowercase.
+    views: HashMap<String, View>,
+    /// The names of the views since the last command. If one of them uses another one, a single command is enough for both. With hundreds of views where each one uses the
+    /// one before, their statements would be very large otherwise.
+    unchecked: Vec<String>,
+    commands: Vec<Command>,
+    zone: Zone,
+}
+
+impl Script {
+    fn add(&mut self, mut tokens: Tokens) -> Result<()> {
+        if tokens.peek().is_none() {
+            return Ok(());
+        }
+        let first = tokens.0;
+        if tokens.take("create") {
+            return self.create(tokens);
+        } else if tokens.take("drop") {
+            return self.drop(tokens);
+        }
+        self.check_views()?;
+        let command = if tokens.take("describe") || tokens.take("desc") {
+            Command::Describe(self.statement(tokens.of_table_or_query())?)
+        } else if tokens.take("explain") {
+            let runs = tokens.take("analyze") || tokens.take("analyse");
+            Command::Explain { statement: self.statement(tokens.0.to_vec())?, runs }
+        } else if ["select", "from", "with", "values"].iter().any(|word| tokens.is_next(word)) || tokens.peek().is_some_and(|token| token.token == Token::LParen) {
+            Command::Query(self.statement(first.to_vec())?)
+        } else {
+            let word = tokens.peek().expect("it isn't empty").token.to_string();
+            return unsupported(format!("a statement that starts with `{word}`. There are queries, `CREATE VIEW`, `DROP VIEW`, `DESCRIBE` and `EXPLAIN`"));
+        };
+        self.commands.push(command);
+        Ok(())
+    }
+
+    /// Adds the commands that look for mistakes in the latest views.
+    fn check_views(&mut self) -> Result<()> {
+        let unchecked = std::mem::take(&mut self.unchecked);
+        let used: HashSet<&String> = unchecked.iter().flat_map(|name| self.views[name].tables.iter().filter(move |table| *table != name)).collect();
+        let unused: Vec<&String> = unchecked.iter().filter(|name| !used.contains(name)).collect();
+        for name in unused {
+            let view = &self.views[name];
+            let uses_others = view.tables.iter().any(|table| self.views.contains_key(table));
+            let place = format!("the view `{}`{}", view.name, if uses_others { " or one that it uses" } else { "" });
+            let statement = self.statement(tokenized(&format!("FROM {}", Ident::with_quote('"', name)))?)?;
+            self.commands.push(Command::View { place, statement });
+        }
+        Ok(())
+    }
+
+    /// Everything after `CREATE`.
+    fn create(&mut self, mut tokens: Tokens) -> Result<()> {
+        let replaces = tokens.take("or") && tokens.expect("replace")?;
+        // All of them are gone after the script.
+        let _ = tokens.take("temporary") || tokens.take("temp");
+        if !tokens.take("view") {
+            return unsupported("`CREATE` of anything but views, because nothing is stored");
+        }
+        let unless_there = tokens.take("if") && tokens.expect("not")? && tokens.expect("exists")?;
+        let name = tokens.name()?;
+        let mut columns = vec![];
+        if tokens.take_token(&Token::LParen) {
+            loop {
+                columns.push(tokens.name()?);
+                if !tokens.take_token(&Token::Comma) {
+                    break;
+                }
+            }
+            if !tokens.take_token(&Token::RParen) {
+                return tokens.unexpected("`)`");
+            }
+        }
+        tokens.expect("as")?;
+        let key = name.value.to_lowercase();
+        let is_there = self.views.contains_key(&key);
+        if is_there && !replaces {
+            return if unless_there { Ok(()) } else { unsupported(format!("a second view called `{name}`. `CREATE OR REPLACE VIEW` replaces the first one")) };
+        }
+        let (words, query) = (Words::of(tokens.0), with_syntax(tokens.0.to_vec())?);
+        // The others are about what had this name before.
+        if is_there || self.unchecked.iter().any(|name| self.views[name].tables.contains(&key)) {
+            self.check_views()?;
+        }
+        let tables = names_of_tables(&query);
+        self.views.insert(key.clone(), View { name: name.value, query, tables, columns, words });
+        self.unchecked.push(key);
+        Ok(())
+    }
+
+    /// Everything after `DROP`.
+    fn drop(&mut self, mut tokens: Tokens) -> Result<()> {
+        if !tokens.take("view") {
+            return unsupported("`DROP` of anything but views");
+        }
+        let if_there = tokens.take("if") && tokens.expect("exists")?;
+        let name = tokens.name()?;
+        if tokens.peek().is_some() {
+            return tokens.unexpected("the end of the statement");
+        }
+        self.check_views()?;
+        if self.views.remove(&name.value.to_lowercase()).is_none() && !if_there {
+            return Err(Error::UnknownView(name.value));
+        }
+        Ok(())
+    }
+
+    /// A query with all views that it needs.
+    fn statement(&self, tokens: Vec<TokenWithSpan>) -> Result<Statement> {
+        let mut words = Words::of(&tokens);
+        let mut query = with_syntax(tokens)?;
+        let needed = self.needed(&names_of_tables(&query))?;
+        if !needed.is_empty() {
+            let mut with = parsed("WITH a AS (SELECT 1) SELECT 1").with.expect("it's there");
+            let named = with.cte_tables.pop().expect("there's one");
+            with.cte_tables.extend(needed.iter().map(|name| {
+                let View { query, columns, words: own, .. } = &self.views[name];
+                words = words.and(*own);
+                let mut named = named.clone();
+                named.alias.name = Ident::with_quote('"', name);
+                named.alias.columns = columns.iter().map(|name| ast::TableAliasColumnDef { name: name.clone(), data_type: None }).collect();
+                named.query = query.clone();
+                named
+            }));
+            let has_own = |name: &String| query.with.iter().flat_map(|with| &with.cte_tables).any(|own| own.alias.name.value.eq_ignore_ascii_case(name));
+            if needed.iter().any(has_own) {
+                // Its own names only hide those of views within the query. So these get a `WITH` around it.
+                let mut around = parsed("SELECT 1");
+                *around.body = ast::SetExpr::Query(query);
+                query = around;
+            }
+            match &mut query.with {
+                Some(own) => drop(own.cte_tables.splice(0..0, with.cte_tables)),
+                None => query.with = Some(with),
+            }
+        }
+        Statement::of(query, self.zone, words.file_name && words.filter)
+    }
+
+    /// The names of all views that something with these tables needs, each of them after those that it uses itself.
+    fn needed(&self, tables: &[String]) -> Result<Vec<String>> {
+        let mut needed = vec![];
+        // What's left of the tables, and before that, the same for the views that they are a part of.
+        let (mut left, mut around) = (tables.iter(), vec![]);
+        loop {
+            match left.next() {
+                Some(name) if let Some(view) = self.views.get(name).filter(|_| !needed.contains(name)) => {
+                    if around.iter().any(|(_, other)| *other == name) {
+                        return unsupported(format!("the view `{name}`, because it uses itself"));
+                    }
+                    around.push((std::mem::replace(&mut left, view.tables.iter()), name));
+                }
+                Some(_) => {}
+                None => match around.pop() {
+                    Some((others, done)) => {
+                        needed.push(done.clone());
+                        left = others;
+                    }
+                    None => return Ok(needed),
+                },
+            }
+        }
+    }
+}
+
+/// In lowercase, as views have the same name whatever the case is.
+fn names_of_tables(query: &ast::Query) -> Vec<String> {
+    TableNames::of(query).into_iter().map(|name| name.to_lowercase()).collect()
+}
+
+/// What's left of a statement.
+struct Tokens<'a>(&'a [TokenWithSpan]);
+
+impl Tokens<'_> {
+    fn peek(&mut self) -> Option<&TokenWithSpan> {
+        while let [TokenWithSpan { token: Token::Whitespace(_), .. }, rest @ ..] = self.0 {
+            self.0 = rest;
+        }
+        self.0.first()
+    }
+
+    fn is_next(&mut self, word: &str) -> bool {
+        self.peek().is_some_and(|token| matches!(&token.token, Token::Word(own) if own.quote_style.is_none() && own.value.eq_ignore_ascii_case(word)))
+    }
+
+    /// Whether this word comes next. Then it goes on after it.
+    fn take(&mut self, word: &str) -> bool {
+        let is_next = self.is_next(word);
+        self.0 = &self.0[is_next as usize..];
+        is_next
+    }
+
+    fn take_token(&mut self, token: &Token) -> bool {
+        let is_next = self.peek().is_some_and(|next| next.token == *token);
+        self.0 = &self.0[is_next as usize..];
+        is_next
+    }
+
+    /// The same if nothing else can come next.
+    fn expect(&mut self, word: &str) -> Result<bool> {
+        if self.take(word) { Ok(true) } else { self.unexpected(&format!("`{}`", word.to_uppercase())) }
+    }
+
+    fn unexpected<T>(&mut self, expected: &str) -> Result<T> {
+        let found = self.peek().map_or("the end".into(), |token| format!("`{}`", token.token));
+        unsupported(format!("{found} in place of {expected}"))
+    }
+
+    fn name(&mut self) -> Result<Ident> {
+        let name = match self.peek().map(|token| &token.token) {
+            Some(Token::Word(word)) => Ident { value: word.value.clone(), quote_style: word.quote_style, span: self.0[0].span },
+            _ => return self.unexpected("a name"),
+        };
+        self.0 = &self.0[1..];
+        if self.take_token(&Token::Period) { unsupported("names with a schema") } else { Ok(name) }
+    }
+
+    /// `DESCRIBE a` is about `FROM a`.
+    fn of_table_or_query(mut self) -> Vec<TokenWithSpan> {
+        let is_query = ["select", "from", "with", "values"].iter().any(|word| self.is_next(word)) || self.peek().is_some_and(|token| token.token == Token::LParen);
+        let from = self.peek().filter(|_| !is_query).map(|first| TokenWithSpan::new(Token::make_keyword("FROM"), first.span));
+        from.into_iter().chain(self.0.iter().cloned()).collect()
+    }
+}

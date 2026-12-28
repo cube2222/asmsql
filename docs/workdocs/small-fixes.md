@@ -6,10 +6,6 @@
 
 - Rows with the same key don't have to stay in the order of the file anymore, for `row_number()` and all other window functions, `DISTINCT ON`, `arg_max` and `arg_min`. For `arg_max`, that took 8 to 12% of the time with 100 to 1,000 groups and few equal keys. Measure each without it, and keep whatever is faster. `ties_are_always_the_same` in `tests/queries/windows.rs` tests the old promise.
 
-**Confirmed, and open:**
-
-- A text in a condition that's put together can fail for a row where the condition before it is null, although that decides it already. `SELECT count(*) FROM (VALUES (NULL::INT, 9223372036854775807), (3, 1)) t(a, b) WHERE a = 3 OR (a = 1 AND (b + 1)::TEXT LIKE '5%')` says "out of range", and should return 1. With `b + 1 > 5` instead of the text, it does. DuckDB and DataFusion return 1, and PostgreSQL fails as well. Found with `RANDOM_SEED=13` in `expressions::sorted_and_limited`.
-
 **Seen in the code or in old notes, but not checked:**
 
 - Finding the order of very many joins takes too long: 60 joined subqueries take 330 ms with 10 rows each, and a chain of 100 joins 1.7 s. After each table that's stored, `smallest_first` in `optimizer/joins/rule.rs` decides about all that are left again. It could keep the order from before if the next table is the one that was expected.
@@ -19,14 +15,24 @@
 - `coalesce` with 4,000 texts that are put together takes 27 s and 2.4 GB, before it's a clear error. With numbers and columns, it's fine.
 - An endless recursion isn't noticed if its second part is a `UNION`, has a window function, or has a part that runs on its own, such as a subquery with a `LIMIT`. Then it still runs until the memory limit.
 - `LATERAL` with a `LIMIT` needs about 1 GB where DuckDB needs 80 MB.
-- Dates after the year 9999 are printed as `10000-02-29`, but can't be read from text. DuckDB and PostgreSQL can: `SELECT ('9999-12-31'::DATE + 60)::VARCHAR::DATE`.
 - Groups that go to partitions take much more memory than they need. Each thread has 256 of them, and each starts with room for 4,096 groups, because a whole batch could go to a single one. For 40,000 rows in a file of 1 MB, `SELECT max(few), count(DISTINCT short), min(short) FROM t GROUP BY sorted, many` (the table is in `groups_of_texts` in `tests/queries/parquet.rs`) takes 780 MB with 8 threads, and DuckDB 170. It's still faster (0.02 s against 0.05), but it counts towards the limit of a query.
 - Names from the same `SELECT` that use the one before twice, as in `a - b AS x, x * x AS y, y * y AS z`, double the time for planning with each name: 10 take 10 ms, 12 take 130 and 14 take 760. Each use is a copy of the whole expression. Instead, an item that's used several times, and that's more than a column, could be a column that's calculated below: `SELECT x, x * x AS y FROM (SELECT *, a - b AS x FROM t)`. `Level` in `front_end/level.rs` already puts a query below the others for window functions. An item that can fail has to stay a copy if it's only used within a `CASE`, because otherwise, it fails for rows that don't need it. It's rare that so many build on each other, so this can wait.
 - A subquery in `SELECT` is also calculated for rows that a subquery in `WHERE` or `HAVING` leaves out, if both need the values of the outer rows from a query of their own. `Level::store` then returns the rows from before the filter, which are stored already. It's allowed that such a row makes the query fail, but it may be faster to store the rows that are left: `SELECT (SELECT b.id + a.x FROM b LIMIT 1) FROM a WHERE (SELECT a.s FROM c LIMIT 1) IS DISTINCT FROM a.s`.
 - Rows that a `LIMIT` removes can still fail a query if they come from a side of a `UNION ALL` that runs on its own, such as one with groups. The sides that are read in place are fine.
 
+**Not supported yet, although DuckDB can run them.** Our random queries come across these, but rarely. The tests print what isn't supported, and don't fail:
+
+- An `ASOF JOIN` where the right side of the inequality is a constant: `SELECT a.id, b.id FROM a ASOF JOIN (SELECT id, k, 5 AS n FROM b) AS b ON a.k = b.k AND a.x >= b.n`. All matches are equally good then.
+- A subquery in `FROM` on the left of a `RIGHT` or `FULL JOIN` that uses the table before it, and also the query around it: `SELECT id, (SELECT count(*) FROM d JOIN LATERAL (SELECT x FROM b WHERE b.k = d.k AND b.x < a.x) AS t ON true FULL JOIN c ON d.k = c.k) FROM a`.
+- A `FULL JOIN` in a subquery that depends on others, if one side is a join whose condition is always false: `SELECT id, (SELECT 3 FROM (SELECT d.m FROM b JOIN d ON b.x = 5 AND false) AS t FULL JOIN (SELECT 6 AS n) AS u ON t.m = 1 WHERE u.n = c.k) FROM c`.
+
 **Gaps in the tests:**
 
+- Random subqueries never have `USING`, `QUALIFY`, frames of windows, `WITH RECURSIVE`, JSON, times, intervals, or newer functions such as `strptime`, `to_char` and `generate_series`.
+- Their tables have at most 200 rows. Options treat them as large ones, but that doesn't reach everything.
+- In random joins without a subquery, no value ever fails. In subqueries, casts do, but never sums that are too large, or a division by zero.
+- If a query fails in DuckDB and in ours, nobody compares why. If a value fails for a row that may not be needed, or in the condition of a join, both results are fine. That's counted, and may only be rare.
+- Six queries in 4,600 aren't compared with anything, because only we can run them. PostgreSQL checks the others that DuckDB can't run, if it's installed in `local/tools/postgres`.
 - Broken files were never read on macOS.
 
 **State:** the twelve confirmed ones are done. The others have to be checked first.

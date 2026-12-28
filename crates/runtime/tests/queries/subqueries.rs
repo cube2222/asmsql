@@ -935,6 +935,10 @@ fn values_in_all_places() {
         "SELECT x FROM a WHERE NOT EXISTS (SELECT k FROM b GROUP BY k HAVING count(*) > 100)",
         "SELECT EXISTS (SELECT * FROM b LIMIT 0), EXISTS (SELECT count(*) FROM b WHERE false), EXISTS (SELECT x FROM b ORDER BY x OFFSET 3)",
         "SELECT CASE WHEN EXISTS (SELECT 1 FROM b WHERE k = 100) THEN 1 ELSE 0 END, count(*) FROM a",
+        // Whether `id` is `IN` something is never null, also not in a table that only has to have a match, or one that runs on its own.
+        "SELECT count(DISTINCT a.k) FROM a JOIN (SELECT CASE WHEN id IN (SELECT id FROM c) THEN x + x ELSE x END AS n FROM b) AS t ON a.k = t.n",
+        "SELECT DISTINCT a.k FROM a JOIN (SELECT CASE WHEN id IN (SELECT id FROM c) THEN x + 5 ELSE x END AS n FROM b) AS t ON a.k < t.n",
+        "SELECT a.id, u.n FROM a, LATERAL (SELECT a.y AS n FROM (SELECT CASE WHEN concat(s, s) <= s THEN id ELSE 13 END AS n FROM b) AS t JOIN d ON t.n = d.k WHERE t.n NOT IN (SELECT 1 FROM c) GROUP BY d.s) AS u",
     ]);
 }
 

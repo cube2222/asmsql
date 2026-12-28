@@ -109,6 +109,7 @@ impl Simplifier<'_> {
                 self.simplify(JoinTree::Other { kind: JoinKind::Best(Box::new(BestMatch { keeps_right: false, ..*best })), left, right, on }, conditions)
             }
             JoinTree::Other { kind, left, right, on } => {
+                let (kind, on) = self.without_in(kind, on, false);
                 let (for_left, for_right) = match &kind {
                     kind if kind.keeps_right() => (vec![], vec![]),
                     JoinKind::Semi => (with(&on), conditions_of(&on)),
@@ -139,17 +140,19 @@ impl Simplifier<'_> {
             _ => None,
         };
         let has_match = conditions.iter().find_map(decides);
-        let (kind, on) = match (kind, has_match) {
-            // Without a value that can be null, or if that's as good as false, it's one more condition.
-            (JoinKind::In(_, value), _) if has_match == Some(true) || !self.can_be_null(&value) => {
-                (JoinKind::Mark(input), Some(conditions_of(&on).into_iter().chain([value]).reduce(Expr::and).expect("there's at least the value")))
-            }
-            (kind, _) => (kind, on),
-        };
+        let (kind, on) = self.without_in(kind, on, has_match == Some(true));
         let (Some(has_match), JoinKind::Mark(_)) = (has_match, &kind) else { return JoinTree::Other { kind, left, right, on } };
         conditions.retain(|condition| decides(condition) != Some(has_match));
         self.known.insert(column, Known::Match(has_match));
         JoinTree::Other { kind: if has_match { JoinKind::Semi } else { JoinKind::Anti }, left, right, on }
+    }
+
+    /// Without a value that can be null, or if that's as good as false, a [`JoinKind::In`] just has one more condition.
+    fn without_in(&self, kind: JoinKind, on: Option<Expr>, null_is_false: bool) -> (JoinKind, Option<Expr>) {
+        match &kind {
+            JoinKind::In(_, value) if !null_is_false && self.can_be_null(value) => (kind, on),
+            _ => kind.as_mark(on),
+        }
     }
 }
 

@@ -101,7 +101,7 @@ impl Joins {
     /// The pipelines for a stage whose rows are stored.
     pub fn stored_stage(&self, stage: &Stage, finished: &[Finished]) -> StoredStage {
         let facts = self.stage_facts(stage, finished);
-        let (best, keeps_all) = (self.best_of(stage.table), self.keeps_all(stage, finished));
+        let (best, keeps_all) = (self.best_of_stage(stage), self.keeps_all(stage, finished));
         let order = best.as_ref().map(|(order, _)| order.clone()).or_else(|| self.useful_order(stage, finished));
         let mut keys: Vec<Expr> = stage.keys.iter().map(|key| self.keys[*key].of[&stage.table].clone()).collect();
         // Rows without a key never have a match. That only rules them out if they aren't needed without one.

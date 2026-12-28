@@ -124,7 +124,7 @@ impl Joins {
         };
         // Outer joins check the rest later, when the matches are copied.
         let condition = link.filter(|link| !link.kind.adds_all()).and_then(|link| self.pair_filter(&link.rest, other, own, table, finished));
-        let best = link.and_then(|_| self.best_of(other)).map(|(_, best)| best);
+        let best = link.filter(|link| link.right == other).and_then(|_| self.best_of(other)).map(|(_, best)| best);
         self.add_lookup(table, own, stored, keeps, condition, best);
     }
 
@@ -132,6 +132,12 @@ impl Joins {
     pub(crate) fn best_of(&self, table: usize) -> Option<(Expr, Best)> {
         let best = self.links.iter().find(|link| link.right == table)?.best.as_ref()?;
         Some((without_offset(&best.by).0.clone(), if best.is_largest { Best::Last } else { Best::First }))
+    }
+
+    /// The same for a stage, if it stores the table for that. It can also be stored by another key before, to see which of its rows have a match somewhere else.
+    pub(super) fn best_of_stage(&self, stage: &Stage) -> Option<(Expr, Best)> {
+        let is_for_that = self.links.iter().any(|link| link.right == stage.table && link.keys == stage.keys);
+        self.best_of(stage.table).filter(|_| is_for_that)
     }
 
     /// If several rows have the same number there, the numbers that say which one is the best. It's the first one if these grow, and none of them is ever null.
@@ -147,11 +153,15 @@ impl Joins {
         best.then.iter().flat_map(numbers).collect()
     }
 
-    /// The columns that a link needs of its sides apart from its keys. If the right side is sorted, the order says enough about the condition for that.
-    pub(super) fn needed_by(&self, link: &Link, table: usize) -> BTreeSet<usize> {
-        let order = self.best_of(table).filter(|_| link.right == table).map(|(order, _)| order);
+    /// The columns that a link needs of its sides after a stage, apart from its keys. If the stage sorts the right side for it, the order says enough about the condition for
+    /// that. But if its rows are read again, a later one still has to sort them.
+    pub(super) fn needed_by(&self, link: &Link, stage: &Stage, is_read_again: bool) -> BTreeSet<usize> {
+        let table = stage.table;
+        let order = self.best_of_stage(stage).filter(|_| link.right == table && !is_read_again).map(|(order, _)| order);
+        let then = link.best.iter().filter(|_| link.right == table && order.is_none()).flat_map(|best| &best.then).flat_map(|key| key.expr.column_numbers());
+        let then: Vec<usize> = then.map(|column| self.tables[table].first + column).collect();
         let is_covered = |condition: &&Expr| order.as_ref().is_some_and(|order| self.ends(&link.rest, table, order).iter().flatten().any(|end| end.condition == **condition && !end.value.inputs().iter().any(|input| input.compares_texts())));
-        link.rest.iter().filter(|condition| !is_covered(condition)).flat_map(|condition| condition.column_numbers()).collect()
+        link.rest.iter().filter(|condition| !is_covered(condition)).flat_map(|condition| condition.column_numbers()).chain(then).collect()
     }
 
     /// The number by which it's worth sorting the rows of a stage that have the same key, because others are going to look for a range of

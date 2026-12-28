@@ -2,7 +2,7 @@
 //! any size. `json.rs` and `csv.rs` write the files, and have the tests that are only about one of the two.
 
 use crate::{common::*, csv, json};
-use runtime::{BoxFuture, End, Engine, Error, Filtering, LineFormat, LineOptions, LineTable, Options, Storage, Type};
+use runtime::{BoxFuture, End, Engine, Error, Filtering, LineFormat, LineOptions, LineTable, Options, Storage, Type, Zone};
 use std::{
     io,
     ops::Range,
@@ -59,7 +59,7 @@ impl Storage for File {
 
 /// An engine that uses pieces of this size.
 pub fn engine_with(piece: usize, filtering: Filtering) -> Engine {
-    Engine::new(Options { threads: 3, filtering, lines: LineOptions { sample: usize::MAX, piece, remote_piece: piece }, ..Default::default() })
+    Engine::new(Options { threads: 3, filtering, lines: LineOptions { sample: usize::MAX, piece, remote_piece: piece }, ..options() })
 }
 
 pub fn open(engine: &Engine, format: LineFormat, files: &[impl AsRef<[u8]>], is_slow: bool) -> runtime::Result<LineTable> {
@@ -112,6 +112,8 @@ fn some_columns(rows: usize, seed: u64) -> Vec<TestColumn> {
     columns.push(column("whole_seconds", Type::Timestamp, &mut || 1_700_000_000_000_000 + random.below(100) as i64 * 1_000_000));
     let (first, last) = limits(Type::TimestampNs);
     columns.push(column("nanoseconds", Type::TimestampNs, &mut || (first as i128 + (random.next() as i128 % (last as i128 - first as i128))) as i64));
+    columns.push(column("moments", Type::TimestampTz(Zone::utc()), &mut || 1_700_000_000_000_000 + (random.next() >> 20) as i64));
+    columns.push(column("exact_moments", Type::TimestampTzNs(Zone::utc()), &mut || 1_700_000_000_000_000_001 + random.below(1000) as i64 * 1_000_000));
     // As many digits as it takes, so usually 16 or 17.
     columns.push(column("long_floats", Type::Float64, &mut || ((random.next() >> 11) as f64 / (1u64 << 53) as f64 * 1000.0).to_bits() as i64));
     columns.push(column("prices", Type::Float64, &mut || (random.below(1_000_000) as f64 / 100.0).to_bits() as i64));
@@ -318,7 +320,7 @@ fn first_rows() {
     let csv = |from| format!("x,i\n{}", numbers(from, &|i| format!("\"{}\n\",{i}\n", "x".repeat(i % 50))));
     for (format, files) in [(LineFormat::Json, [json(0), json(5000)]), (LineFormat::Csv { delimiter: Some(b',') }, [csv(0), csv(5000)])] {
         for is_slow in [false, true] {
-            let mut engine = Engine::new(Options { threads: 3, lines: LineOptions { sample: 100, ..Default::default() }, ..Default::default() });
+            let mut engine = Engine::new(Options { threads: 3, lines: LineOptions { sample: 100, ..Default::default() }, ..options() });
             engine.add("t", open(&engine, format, &files, is_slow).unwrap());
             for limit in [1, 10, 1000, 5001, 7000] {
                 let rows = in_order(&engine.query(&format!("SELECT i FROM t LIMIT {limit}")).unwrap());
@@ -391,7 +393,7 @@ fn errors_after_a_limit() {
         };
         let file = if format == csv { "n,i\n" } else { "" }.to_string() + &(0..10_000).map(line).collect::<String>();
         for (piece, filtering) in [(100, Filtering::First), (5000, Filtering::Together), (1 << 20, Filtering::Adaptive)] {
-            let mut engine = Engine::new(Options { threads: 3, filtering, lines: LineOptions { sample: 100, piece, ..Default::default() }, ..Default::default() });
+            let mut engine = Engine::new(Options { threads: 3, filtering, lines: LineOptions { sample: 100, piece, ..Default::default() }, ..options() });
             engine.add("t", open(&engine, format, &[&file], false).unwrap());
             for (sql, first) in [("SELECT i FROM t", 0), ("SELECT i FROM t WHERE n >= 10", 10), ("SELECT i FROM t WHERE i >= 10", 10)] {
                 for limit in [1, 2048, BAD - 10, BAD - first] {
@@ -415,7 +417,7 @@ fn values_that_come_later() {
         let line = |value: &str| if format == LineFormat::Json { format!("{{\"i\": 1, \"x\": {value}}}\n") } else { format!("1,{value}\n") };
         let start = if format == LineFormat::Json { "" } else { "i,x\n" };
         let file = [start, &line(first).repeat(10), &line(later), &line(first)].concat();
-        let mut engine = Engine::new(Options { threads: 2, lines: small.clone(), ..Default::default() });
+        let mut engine = Engine::new(Options { threads: 2, lines: small.clone(), ..options() });
         engine.add("t", open(&engine, format, &[file], false).unwrap());
         // Fields that aren't needed don't matter.
         assert_eq!(rows(&engine.query("SELECT count(*), sum(i) FROM t").unwrap()), [[Some(12), Some(12)]]);
@@ -428,7 +430,7 @@ fn values_that_come_later() {
         (csv, "5", "1.7", Some("2")), (csv, "5", "2.5", Some("2")), (csv, "5", "\"7\"", Some("7")), (csv, "5", " 7", Some("7")), (csv, "5", "", None), (csv, "5", "\"\"", None),
         (json, "1.5", "12", Some("12.0")), (csv, "1.5", "nan", Some("nan")), (json, "1.5", "1.5E2", Some("150.0")), (csv, "1.5", "\"-2.25\"", Some("-2.25")),
         (json, "\"2020-01-31\"", "\"2020-2-1\"", Some("2020-02-01")), (csv, "2020-01-31", "\"2020-02-01\"", Some("2020-02-01")), (csv, "true", "FALSE", Some("false")),
-        (json, "\"2020-01-31 10:20:30\"", "\"2020-02-01\"", Some("2020-02-01 00:00:00")), (json, "\"2020-01-31T10:20:30Z\"", "\"2020-01-31 10:20:30\\u002e25\"", Some("2020-01-31 10:20:30.25")),
+        (json, "\"2020-01-31 10:20:30\"", "\"2020-02-01\"", Some("2020-02-01 00:00:00")), (json, "\"2020-01-31T10:20:30Z\"", "\"2020-01-31 10:20:30\\u002e25\"", Some("2020-01-31 10:20:30.25+00")),
         // Text that looks like something else.
         (csv, "x", "5", Some("5")), (json, "\"x\"", "\"5\"", Some("5")),
         // A mix keeps the values as they are, and so do objects and lists. Everything fits there.
@@ -476,7 +478,7 @@ fn wrong_estimates() {
         let csv: String = values.iter().enumerate().map(|(row, value)| format!("{value},{row},{}\n", text(row))).collect();
         for (format, file) in [(LineFormat::Json, json), (LineFormat::Csv { delimiter: Some(b',') }, format!("v,row,s\n{csv}"))] {
             let engine = |sample: usize| {
-                let mut engine = Engine::new(Options { threads: 3, lines: LineOptions { sample, piece: 100_000, ..Default::default() }, ..Default::default() });
+                let mut engine = Engine::new(Options { threads: 3, lines: LineOptions { sample, piece: 100_000, ..Default::default() }, ..options() });
                 let table = open(&engine, format, &[&file], false).unwrap();
                 let facts = table.schema().facts;
                 assert!(facts.most_rows >= ROWS && facts.estimated_rows.0 <= facts.most_rows);

@@ -382,13 +382,13 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Statement, optimizer::tests::program};
+    use crate::{Statement, Zone, optimizer::tests::program};
 
     #[test]
     fn tables_that_can_filter_a_subquery() {
         let found = |rest: &str| {
             let sql = format!("SELECT a.x, (SELECT max(x) FROM b WHERE b.k = a.k) {rest}");
-            let (program, names) = (program(&sql), Statement::new(&sql).unwrap().tables().to_vec());
+            let (program, names) = (program(&sql), Statement::new(&sql, Zone::utc()).unwrap().tables().to_vec());
             let plan = &program.queries[program.root].plan;
             let tables = plan.tables();
             let narrowings = Connections::of(plan).narrowings(&|table| matches!(tables[table].0, Origin::Query(_)));

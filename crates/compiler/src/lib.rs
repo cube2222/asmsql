@@ -31,6 +31,7 @@ mod sort;
 mod text;
 pub mod unnest;
 mod windows;
+mod zones;
 pub mod zstd;
 
 pub use build::{EarlyStage, CopiedLink, Fetching, LastStage, MOST_WORDS_TO_MOVE, MarkingStage, RunningStage, SampledTable, Series, SideColumn, SideScan, StoredOrder, StoredStage, UnnestColumn, UnnestScan};
@@ -42,7 +43,7 @@ pub use finder::{BUCKET, CopyFn, CopyState, KEYS_IN_BUCKET, KeyBucket, KeyFindFn
 pub use floats::FloatFunction;
 pub use front_end::{Statement, with_levels};
 pub use generate::{
-    CONCAT_SLACK, ColumnBatch, DIVISION_BY_ZERO, DONE, GroupState, NewText, NumberSet, NumberTable, OUT_OF_RANGE, PipelineFn, ROWS_PER_STEP, SUM_OVERFLOW, TextRoom, constants,
+    CONCAT_SLACK, ColumnBatch, DIVISION_BY_ZERO, DONE, GroupState, NewText, NumberSet, NumberTable, OUT_OF_RANGE, OffsetTable, PipelineFn, ROWS_PER_STEP, SUM_OVERFLOW, TextRoom, constants,
 };
 pub use interpret::{NumberedRows, Results, Rows};
 pub use optimizer::joins::{AtOnce, ByRow, ByRows, Choosing, Estimates, Finished, JoinKey, JoinRule, JoinStep, JoinTable, Joins, KeyValues, Left, Link, LinkKind, Progress, Running, Stage, find as find_finished};
@@ -57,6 +58,7 @@ pub use plan::{
     conversion_can_fail, converted, float_order, from_float_order,
 };
 pub use print::{padded, printed, write_value};
+pub use zones::{Stretches, Zone, ZoneFunction, ZoneKind, printed_offset};
 pub use optimizer::{ComparingPairs, FrontEnd, Optimization, OptimizerOptions, Outcome, Part, Planner, Source, Stored, SubqueryFilters, Then};
 pub use program::{Chosen, Compared, Constants, First, FirstOfEach, Known, Named, Origin, Program, Query, Recursion, Rounds, Side, SubqueryId, Unnested, Wanted};
 pub use sketch::{EXACT, Sketch};
@@ -123,7 +125,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// For a statement that is a single query, also after merging its subqueries. `schema_of` looks up a table by name. It's called once
 /// for each of them.
 pub fn parse<E: From<Error>>(sql: &str, schema_of: impl FnMut(&str) -> std::result::Result<Schema, E>) -> std::result::Result<Query, E> {
-    let statement = Statement::new(sql)?;
+    let statement = Statement::new(sql, Zone::utc())?;
     let schemas = statement.tables().iter().map(|name| &name[..]).map(schema_of).collect::<std::result::Result<Vec<Schema>, E>>()?;
     let options = OptimizerOptions::default();
     let front_end = |known: &Known| statement.program(&schemas, known);

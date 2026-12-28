@@ -54,7 +54,7 @@ A number of microseconds since midnight, with 64 bits. Adding an interval goes a
 
 **Tests:** each function against DuckDB for random dates from the year 1 to 9999, with the last and first day of months, leap years, and moments before 1970. Time zones for every hour of several years, in zones with odd offsets such as `Asia/Kathmandu`, and with rules that changed.
 
-**State:** steps 1 and 2 are built. (2026-12-28) Next is step 3.
+**State:** steps 1 to 3 are built. (2026-12-28) Next is step 4.
 
 ## What was changed on the way
 
@@ -88,30 +88,48 @@ On the remote machine with 8 cores, next to other jobs, on 2026-12-28. The first
 - **Groups by the name of a month** are the closest, because DuckDB does nearly the same work. Most of our time goes into the number of the month.
 - **Not tried:** keeping the date part of `strftime` for rows of the same day. That would only help if rows are in the order of time.
 
-## Step 3, in more detail
+## Time zones
+
+**How it works:**
 
 - **A zone is a list of moments where its offset changes,** from the file, and for later years from the rule at its end. That repeats every 400 years, because these are exactly 20,871 weeks.
 - **From UTC to local time** adds the offset after the last change before a moment. **The other way around** is the same with other moments: a change at `T` to the offset `o` counts from the local time `T + o` on. That's the first of two times if one is skipped, and the second one if there are two, as in PostgreSQL.
-- **With few changes within the bounds of a value,** the offset is a constant or a `CASE`, which SIMD loops can calculate. **Otherwise, it's a lookup:** the bounds are split into parts that are so short that each has at most one change.
-- **For filters,** each stretch with the same offset has its own condition. Usually they are the same as a single one about the column. If not, which is only possible within hours of a change, both the closest single one and the exact condition stay.
+- **The types `TIMESTAMPTZ` and `TIMESTAMPTZ_NS` contain the zone of the session.** So parsing, printing and casts need nothing else, and constants are calculated while planning. The second type is for files from pandas, which writes nanoseconds in UTC by default.
+- **Everything about zones is one expression with four kinds,** `InZone`: to local time, back to UTC, the offset itself, and the last start of an hour or less. All functions are made of these and of what was there for timestamps without a zone: `date_trunc('day', t)` is local time, then the start of the day, and then back to UTC.
+- **With up to four changes within the bounds of a value,** the offset is a constant or a few comparisons and selects, which SIMD loops do for four values at once. **Otherwise, it's a lookup:** the time from the first to the last change is split into at most 8192 parts, and a table says how many changes come before each of them. That leaves one more comparison, or two for zones with changes that are only a month apart, such as `Africa/Casablanca`.
+- **Reading local times** from CSV, JSON and text needs the same lookup, right in the kernel. A `Z` or an offset at the end skips it.
+- **In filters, constants still move to the other side.** Close to a change, local times aren't in order: `t::TIMESTAMP >= '2024-10-27 02:30'` is true for half an hour before the clocks were set back, not for the next half an hour, and then again. So for each constant, we look at the stretches around it, and find out exactly which moments pass. Nearly always, that's a single comparison, and otherwise one for all of them, which row groups can be skipped by, and one for the gap. No row group with a row that passes is left out, and the condition can't fail.
 
+**What was decided on the way:**
 
-**What others do with time zones,** tried on 2026-12-28 with the zone set to `Europe/Warsaw`:
-
-| | PostgreSQL | DuckDB | Ours, as planned |
-|---|---|---|---|
-| Printing one | `2024-07-01 14:00:00+02`, before 1880 with `+01:24` | The same | The same |
-| Without a zone in the text | In the zone of the session | The same | The same |
-| `'2024-07-01 12:00 America/New_York'::TIMESTAMPTZ` | Works | Works | Works |
-| Next to a `TIMESTAMP`, a `DATE` or in `UNION` | Both have a zone | The same | The same |
-| Plus a day over the start of summer time | Same local time | The same | The same |
-| Plus 24 hours, or an interval that was stored | An hour later | The same | The same |
-| `date_diff('day', ...)`, `date_trunc`, `extract` | Local time | Local time | Local time |
-| `time_bucket(INTERVAL '1 day', ...)` | - | Days in UTC | Local time, as for `date_trunc`. To be decided |
-| Names of zones | Any case | Any case | Any case |
-| `'+02:00'`, `'UTC+2'` as a zone | West of UTC | Error, east of UTC | Error |
-| A zone from a column | Works | Works | Error at first |
-| `DATE ... AT TIME ZONE` | Local time of midnight in the zone of the session | UTC time of midnight there | Like DuckDB |
-| `%Z` in `strftime` | `CEST` with `to_char` | `Europe/Warsaw` | Like DuckDB |
+- **`time_bucket` and `date_bin` with days** go by local time, unlike in DuckDB. Its developers [say that UTC is on purpose](https://github.com/duckdb/duckdb/issues/17554), because TimescaleDB does the same. Both take a time zone as the last argument, and we do, too.
+- **Columns in CSV and JSON where any value has a `Z` or an offset are `TIMESTAMPTZ` now,** and the others in them are local time. Before, they were timestamps in UTC.
+- **Parquet columns are `TIMESTAMPTZ` only if the newer logical type says that they're in UTC.** The older converted types should mean that as well, but older programs also wrote local times like that. DuckDB does the same, and also leaves the old format with 96 bits without a zone.
+- **A `RANGE` frame of days or months over moments is an error,** unless the zone always has the same offset. Around a change, its start would have to move back, which our loops can't do. A number of hours works.
+- **Left out:** a time zone from a column, and offsets such as `'+02:00'` as a zone, because PostgreSQL reads them as west of UTC, and DataFusion as east.
+- **Strings before `AT TIME ZONE` are an error,** as in DuckDB. PostgreSQL takes them as moments, and DataFusion as local times.
 
 **No file of our benchmarks has a column in UTC,** so none of their results change: TPC-H and TPC-DS only have dates, ClickBench has numbers, and the timestamps in `data/bench` are marked as local.
+
+**Tests:** the offsets of all zones are the same as in Python for every ninth day from 1850 to 2060, and for each hour of many years in 24 unusual ones. Every function is compared with DuckDB in nine zones, mostly for moments within hours of a change. That found [five of its bugs](../other_engine_bugs.md#overview), and two of ours. 4,500 random filters around changes run over files with small row groups, and what they should return is worked out for each row without a plan.
+
+**Measured** on the remote machine with 8 cores, next to other jobs, on 2026-12-28. Each file has 5M moments in random order: within a month without a change of the offset, within 2024 with two, and from 1990 to 2023 with 68. Both sessions are in `Europe/Warsaw`. The best of 7 runs, in ms, and DuckDB 2.0.1 from its website:
+
+| | A month | DuckDB | A year | DuckDB | 34 years | DuckDB |
+|---|---|---|---|---|---|---|
+| Groups by `t::DATE` | 12.8 | 129 | 15.7 | 160 | 13.5 | 142 |
+| The same without a time zone | 12.7 | 20 | 10.5 | 21 | 13.6 | 33 |
+| Groups by `extract(hour FROM t)` | 15.7 | 107 | 20.7 | 119 | 15.0 | 138 |
+| `sum(v)` for each `date_trunc('month', t)` | 21.1 | 254 | 34.1 | 228 | 42.5 | 248 |
+| `max(date_trunc('hour', t))` | 12.0 | 205 | 7.6 | 257 | 11.6 | 219 |
+| `max(t::VARCHAR)` | 50.9 | 174 | 49.3 | 259 | 56.3 | 209 |
+| `max(strftime(t, '%Y-%m-%d %H:%M'))` | 35.9 | 186 | 35.2 | 234 | 43.2 | 230 |
+| `max(local::TIMESTAMPTZ)` | 7.4 | 177 | 7.8 | 167 | 6.1 | 193 |
+| `max(t AT TIME ZONE 'America/New_York')` | 8.3 | 159 | 6.0 | 138 | 6.0 | 130 |
+| `max(t + INTERVAL '1 day')` | 8.3 | 197 | 6.8 | 192 | 8.7 | 172 |
+| `sum(date_diff('day', t, ...))` | 9.2 | 1304 | 5.9 | 901 | 7.1 | 1078 |
+
+- **A time zone hardly costs anything,** whether there's no change, a few or many. The times go up and down more because of the other jobs than because of the zone.
+- **DuckDB calls a library for each value,** and gets 4 to 8 times slower with a time zone for groups by the day or the hour. That `date_diff` is so slow there [is known](https://github.com/duckdb/duckdb/issues/30567).
+- **Reading from CSV** isn't in the table: 2M local times that have to be converted take 39 ms, the same as a `TIMESTAMP` 34 ms, and ones with a `Z` 38 ms. DuckDB needs 319, 183 and 179 ms.
+- **Printing is the slowest,** because the offset is one of several texts, which has to be looked up and copied.

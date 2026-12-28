@@ -372,6 +372,8 @@ fn filters_skip_row_groups() {
         ("t + INTERVAL '1 day' < '2023-01-10'", 1), ("d - INTERVAL '1 month' >= '2023-12-25'", 1), ("TIMESTAMP '2024-01-30' - t < INTERVAL '5 days'", 2), ("t - TIMESTAMP '2023-01-01' < INTERVAL '1 week'", 1), ("date_diff('day', t, '2024-01-30') <= 7", 2),
         ("date_diff('month', DATE '2023-01-15', d) = 2", 5), ("date_sub('day', t, TIMESTAMP '2024-01-30') < 7", 2), ("date_diff('week', '2023-01-01', t) = 1", 2), ("time_bucket(INTERVAL '1 day', t) = '2023-02-03'", 2), ("time_bucket(INTERVAL '2 months', d) = '2023-02-01'", 0),
         ("last_day(t) = '2023-02-28'", 4), ("epoch_ms(t) < epoch_ms(TIMESTAMP '2023-01-05')", 1), ("extract(epoch FROM t) < 1672900000", 1), ("strftime(t, '%Y') = '1999'", 40), ("extract(isoyear FROM t) = 2022", 1),
+        ("t::TIMESTAMPTZ::DATE = '2023-05-06'", 2), ("t AT TIME ZONE 'America/New_York' < TIMESTAMPTZ '2023-01-05 00:00:00+00'", 1), ("date_trunc('day', t AT TIME ZONE 'Europe/Warsaw') = TIMESTAMPTZ '2023-10-28 22:00:00+00'", 2),
+        ("time_bucket(INTERVAL '15 minutes', t AT TIME ZONE 'UTC') = TIMESTAMPTZ '2023-10-28 22:00:00+00'", 1), ("t::TIMESTAMPTZ - TIMESTAMPTZ '2023-01-01 00:00:00+00' < INTERVAL '1 week'", 1),
     ] {
         let sql = format!("SELECT sum(v), count(*) FROM t WHERE {filter}");
         let before = ranges.load(Relaxed);

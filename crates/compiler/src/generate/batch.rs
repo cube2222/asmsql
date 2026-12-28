@@ -507,6 +507,10 @@ impl Generator<'_> {
                     });
                     (out, groups)
                 }
+                Step::ZoneOffset { out, value, of } => {
+                    let groups = values[value].map(|group| Group { lanes: Lanes::Wide(of.lanes(&mut self.calculator(), group.lanes)), ..group });
+                    (out, groups)
+                }
                 Step::And { out, left, right } => (out, from_fn(|g| self.and_or(values[left][g], values[right][g], false))),
                 Step::Or { out, left, right } => (out, from_fn(|g| self.and_or(values[left][g], values[right][g], true))),
                 Step::Not { out, value } => (out, values[value].map(|group| Group { lanes: self.not(group.lanes), ..group })),

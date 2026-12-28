@@ -2,8 +2,8 @@
 //!
 //! A format becomes a text that's [put together](crate::ExprKind::Concat), so the generated code is made for exactly this one, and writes fixed parts and numbers at once.
 
-use super::{days, types, unsupported};
-use crate::{Arithmetic, Comparison, Expr, Result, Type, calendar::{DAY, HOUR, MINUTE, SECOND}};
+use super::{days, types, unsupported, zones};
+use crate::{Arithmetic, Comparison, Expr, Result, Type, Zone, calendar::{DAY, HOUR, MINUTE, SECOND}};
 
 /// A part of a format.
 #[derive(Clone, Debug, PartialEq)]
@@ -13,6 +13,9 @@ pub enum Piece {
     Number(Number, u8),
     /// One of a few words. If it's short, only its first three letters.
     Word(Word, bool),
+    /// How far local time is ahead of UTC, such as `+02`, and the name of the time zone.
+    Offset,
+    Zone,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,9 +100,8 @@ pub fn pieces(format: &str) -> Result<Vec<Piece>> {
                 add_text(&mut pieces, '%');
                 continue;
             }
-            // Without a time zone, it's the one of UTC, which has no name.
-            Some('z') => Piece::Text("+00".into()),
-            Some('Z') => continue,
+            Some('z') => Piece::Offset,
+            Some('Z') => Piece::Zone,
             Some(code) if let Some(same) = same_as(code) => {
                 pieces.extend(self::pieces(same)?);
                 continue;
@@ -133,7 +135,11 @@ pub fn formatted(value: Expr, pieces: &[Piece]) -> Result<Expr> {
     if types::is_null(&value) {
         return Ok(Expr::null(Type::Text));
     }
+    let (moment, value) = (value.clone(), zones::local(value));
     let part = |piece: &Piece| match piece {
+        // Without a time zone, it's the one of UTC, which has no name.
+        Piece::Offset => Ok(if moment.ty.zone().is_some() { moment.clone().offset_text() } else { Expr::text(b"+00") }),
+        Piece::Zone => Ok(Expr::text(moment.ty.zone().map_or("", Zone::name).as_bytes())),
         Piece::Text(text) => Ok(Expr::text(text.as_bytes())),
         Piece::Number(number, 0) => Ok(number_of(*number, value.clone())?),
         Piece::Number(number, digits) => Ok(Expr::padded(number_of(*number, value.clone())?, *digits)),

@@ -84,7 +84,7 @@ impl Quiet {
         // Where a number is within some range. `None` if it always is.
         let within = |value: &Expr, (min, max): (i128, i128)| {
             let [min, max] = [min, max].map(|end| end.clamp(limits.min as i128, limits.max as i128) as i64);
-            let is_always = !value.is_fallible() && crate::Exact::from(value.bounds(&|_| Bounds::ANY)).fits(Bounds::new(min, max));
+            let is_always = !value.is_fallible() && crate::Exact::from(value.bounds(&|_| Bounds::UNKNOWN)).fits(Bounds::new(min, max));
             (!is_always).then(|| Expr::compare(Comparison::Ge, value.clone(), number(min)).and(Expr::compare(Comparison::Le, value.clone(), number(max))))
         };
         match &expr.kind {
@@ -194,6 +194,7 @@ pub fn as_key(side: &Expr) -> Expr {
 
 /// Whether the same value is another number in the other type.
 fn has_other_unit(from: Type, to: Type) -> bool {
+    let (from, to) = (from.without_zone(), to.without_zone());
     let is_day = |ty: Type| matches!(ty, Type::Date | Type::Timestamp | Type::TimestampNs);
     from.scale() < to.scale() || is_day(from) && is_day(to) && from != to
 }

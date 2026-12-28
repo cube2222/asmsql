@@ -23,7 +23,7 @@ use super::{
     tables::{Inputs, inner},
     outputs_of, types, unnest, unsupported, walk::walk,
 };
-use crate::{Comparison, Error, Expr, ExprKind, Facts, First, JoinKind, JoinTree, Known, Named, Origin, Plan, Query, Result, Schema, SubqueryId, Type, Wanted};
+use crate::{Comparison, Error, Expr, ExprKind, Facts, First, JoinKind, JoinTree, Known, Named, Origin, Plan, Query, Result, Schema, SubqueryId, Type, Wanted, Zone};
 use sqlparser::{
     ast::{self, InTarget, SetExpr, Visitor},
     tokenizer::Location,
@@ -784,6 +784,8 @@ pub struct Context<'a> {
     known: &'a Known,
     /// What `now()` returns.
     pub now: i64,
+    /// The time zone of the session.
+    pub zone: Zone,
     /// Whether there's still a `COLUMNS` in it.
     pub has_columns: bool,
     /// See [`Self::only_columns`].
@@ -864,8 +866,8 @@ pub struct EarlyFilter<'a> {
 }
 
 impl<'a> Context<'a> {
-    pub fn new(names: &'a [String], schemas: &'a [Schema], known: &'a Known, now: i64, has_columns: bool) -> Self {
-        Context { names, schemas, known, now, has_columns, is_about_columns: Cell::new(false), state: RefCell::default() }
+    pub fn new(names: &'a [String], schemas: &'a [Schema], known: &'a Known, (now, zone): (i64, Zone), has_columns: bool) -> Self {
+        Context { names, schemas, known, now, zone, has_columns, is_about_columns: Cell::new(false), state: RefCell::default() }
     }
 
     /// All queries that were made, and those that have to run first.

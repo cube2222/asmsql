@@ -1,6 +1,6 @@
 //! Makes the steps of a loop.
 
-use crate::{Arithmetic, Bounds, Check, ColumnType, Comparison, ConstantText, DateFunction, Exact, Expr, ExprKind, Input, Loop, NumberSet, NumberTable, Step, Text, TextFunction, Type, Value, calendar::FAR, conversion_can_fail, from_float_order, plan::{either_bounds, extreme_bounds}};
+use crate::{Arithmetic, Bounds, Check, ColumnType, Comparison, ConstantText, DateFunction, Exact, Expr, ExprKind, Input, Loop, NumberSet, NumberTable, OffsetTable, Step, Text, TextFunction, Type, Value, ZoneFunction, ZoneKind, calendar::FAR, conversion_can_fail, from_float_order, plan::{either_bounds, extreme_bounds}};
 use std::{collections::HashMap, hash::{DefaultHasher, Hash, Hasher}, sync::Arc};
 
 #[derive(Default)]
@@ -291,6 +291,10 @@ impl Steps {
                 let bounds = Bounds { nullable: bounds.nullable, ..function.bounds(self.bounds(value)) };
                 self.add_bounded(bounds, |out| Step::OfDate { out, function: *function, value })
             }
+            ExprKind::InZone { function, value } => {
+                let value = self.expression(value, column);
+                self.in_zone(*function, value, expr.ty)
+            }
             ExprKind::FloatArithmetic { op, left, right } => {
                 let [left, right] = [left, right].map(|side| self.expression(side, column));
                 self.float_arithmetic(*op, left, right, expr.ty)
@@ -345,6 +349,71 @@ impl Steps {
                 self.boolean(&[], |out| Step::Not { out, value: present })
             }
         }
+    }
+
+    /// A time in another zone, or how far it is from there.
+    fn in_zone(&mut self, function: ZoneFunction, time: Value, ty: Type) -> Value {
+        let times = self.bounds(time);
+        let bounds = |exact: Exact| Bounds { nullable: times.nullable, ..exact.within(ty.limits()) };
+        let result = bounds(function.bounds(times));
+        let offset = self.offset(function, time);
+        let offsets = Bounds { nullable: false, ..self.bounds(offset) };
+        let mut calculate = |op: Arithmetic, left: Value, right: Value, sides: [Bounds; 2], result: Option<Bounds>, ty: Type| {
+            let check = self.check(op.range(sides[0], sides[1]), ty);
+            let bounds = result.unwrap_or(Bounds { nullable: times.nullable, ..op.results(sides[0], sides[1]).within(ty.limits()) });
+            self.add_bounded(bounds, |out| Step::Arithmetic { out, op, left, right, check })
+        };
+        match function.kind {
+            ZoneKind::ToLocal => calculate(Arithmetic::Add, time, offset, [times, offsets], Some(result), ty),
+            ZoneKind::ToUtc => calculate(Arithmetic::Subtract, time, offset, [times, offsets], Some(result), ty),
+            ZoneKind::Offset => {
+                // The offset itself doesn't say where there's no time.
+                let present = if times.nullable { Some(self.boolean(&[], |out| Step::Present { out, value: time })) } else { None };
+                present.map_or(offset, |present| {
+                    let null = self.add_bounded(Bounds::NULL, |out| Step::Null { out });
+                    self.add_bounded(result, |out| Step::Select { out, condition: present, then: offset, otherwise: null })
+                })
+            }
+            ZoneKind::StartOf(unit) => {
+                let unit = self.constant(unit, Type::Int64);
+                let rest_of = |steps: &mut Steps, value: Value| {
+                    let rest = Bounds { nullable: times.nullable, ..Arithmetic::Modulo.results(steps.bounds(value), steps.bounds(unit)).within(Bounds::ANY) };
+                    steps.add_bounded(rest, |out| Step::Arithmetic { out, op: Arithmetic::Modulo, left: value, right: unit, check: None })
+                };
+                // The local time doesn't have to fit.
+                let time_or_rest = if Arithmetic::Add.range(times, offsets).fits(Bounds::ANY) { time } else { rest_of(self, time) };
+                let local = Bounds { nullable: times.nullable, ..Arithmetic::Add.results(self.bounds(time_or_rest), offsets).within(Bounds::ANY) };
+                let local = self.add_bounded(local, |out| Step::Arithmetic { out, op: Arithmetic::Add, left: time_or_rest, right: offset, check: None });
+                let rest = rest_of(self, local);
+                let check = self.check(function.bounds(times), ty);
+                self.add_bounded(result, |out| Step::Arithmetic { out, op: Arithmetic::Subtract, left: time, right: rest, check })
+            }
+        }
+    }
+
+    /// The offset of a zone at a time. Can be anything where that's null.
+    fn offset(&mut self, function: ZoneFunction, time: Value) -> Value {
+        /// With more changes than this, looking them up is faster than comparing the time with each of them.
+        const MOST_COMPARED: usize = 4;
+        let (first, changes, repeats) = function.changes(self.bounds(time));
+        let offsets: Vec<i64> = [first].into_iter().chain(changes.iter().map(|(_, offset)| *offset)).collect();
+        if changes.len() > MOST_COMPARED || repeats.is_some() {
+            let bounds = Bounds { nullable: self.bounds(time).nullable, min: *offsets.iter().min().expect("there's the first one"), max: *offsets.iter().max().expect("there's the first one") };
+            let of = Arc::new(OffsetTable::new(first, &changes, repeats));
+            return self.add_bounded(bounds, |out| Step::ZoneOffset { out, value: time, of });
+        }
+        // Before the first change, it's the first one, otherwise before the second change the second one, and so on.
+        let last = self.constant(offsets[changes.len()], Type::Int64);
+        changes.iter().zip(&offsets).rev().fold(last, |after, ((change, _), offset)| {
+            let (change, offset) = (self.constant(*change, Type::Int64), self.constant(*offset, Type::Int64));
+            let mut condition = self.compare(Comparison::Lt, time, change);
+            if self.bounds(condition).nullable {
+                condition = self.boolean(&[], |out| Step::OrZero { out, value: condition });
+            }
+            let bounds = [self.bounds(offset), self.bounds(after)];
+            let bounds = Bounds::new(bounds[0].min.min(bounds[1].min), bounds[0].max.max(bounds[1].max));
+            self.add_bounded(bounds, |out| Step::Select { out, condition, then: offset, otherwise: after })
+        })
     }
 
     /// Adds the step for a function or a comparison of text that isn't read like a column, because it's about a group. For

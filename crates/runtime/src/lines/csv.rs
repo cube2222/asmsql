@@ -21,7 +21,7 @@ use crate::{
 };
 use backend::Kernel;
 use compiler::{
-    Converter, Guess, NullsFn,
+    Converter, Guess, NullsFn, Zone,
     csv::{ColumnFinder, ColumnSearch, ColumnsFn, LineSearch, MOST_COLUMNS, Marker},
     ends, parse_value,
 };
@@ -52,31 +52,31 @@ pub struct Csv {
 
 impl Csv {
     /// Given the start of the first files, and how many there are. Also returns the names and types of the columns.
-    pub fn new(samples: &[Sample], files: usize, delimiter: Option<u8>) -> Result<(Csv, Vec<(String, Type)>)> {
+    pub fn new(samples: &[Sample], files: usize, delimiter: Option<u8>, zone: Zone) -> Result<(Csv, Vec<(String, Type)>)> {
         let delimiter = delimiter.unwrap_or_else(|| find_delimiter(samples));
         let mut csv = Csv { delimiter, columns: 0, header: None, places: None, has_others: files > 1, ends: ends(&[delimiter, b'\n', b'\r'], true), types: vec![] };
         let mut samples = samples.iter().filter(|sample| !content(sample.bytes()).is_empty());
         let Some(first) = samples.next() else { return Ok((csv, vec![])) };
         let (mut first_row, mut guesses): (Row, _) = (vec![], vec![]);
         csv.each_row(first, |number, row| {
-            if number == 0 { first_row.clone_from(row) } else { add(&mut guesses, row.iter().map(|text| text.as_deref())) }
+            if number == 0 { first_row.clone_from(row) } else { add(&mut guesses, row.iter().map(|text| text.as_deref()), zone) }
             Ok(())
         })?;
         csv.columns = first_row.len();
-        if is_header(&first_row, &guesses) {
+        if is_header(&first_row, &guesses, zone) {
             csv.header = Some(names(&first_row));
         } else {
-            add(&mut guesses, first_row.iter().map(|text| text.as_deref()));
+            add(&mut guesses, first_row.iter().map(|text| text.as_deref()), zone);
         }
         for sample in samples {
             let mut places = None;
             csv.each_row(sample, |number, row| {
                 if csv.header.is_none() {
-                    add(&mut guesses, row.iter().map(|text| text.as_deref()));
+                    add(&mut guesses, row.iter().map(|text| text.as_deref()), zone);
                 } else if number == 0 {
                     places = Some(csv.places(&names(row))?);
                 } else if let Some(places) = &places {
-                    add(&mut guesses, places.iter().map(|place| row.get((*place)?)?.as_deref()));
+                    add(&mut guesses, places.iter().map(|place| row.get((*place)?)?.as_deref()), zone);
                 }
                 Ok(())
             })?;
@@ -178,7 +178,7 @@ fn find_delimiter(samples: &[Sample]) -> u8 {
 
 /// Whether the first row has the names of the columns, given what the others could be. That's the case if one of its values doesn't
 /// fit those of the others, or if all columns are text, because then nothing speaks against it.
-fn is_header(first: &Row, others: &[Guess]) -> bool {
+fn is_header(first: &Row, others: &[Guess], zone: Zone) -> bool {
     let fits = |text: &[u8], ty: Type| match ty {
         Type::Text => true,
         // Whole numbers and others can be in the same column.
@@ -188,7 +188,7 @@ fn is_header(first: &Row, others: &[Guess]) -> bool {
     // A single row only has names if it looks like that.
     let mut guesses = others.to_vec();
     if others.is_empty() {
-        add(&mut guesses, first.iter().map(|text| text.as_deref()));
+        add(&mut guesses, first.iter().map(|text| text.as_deref()), zone);
     }
     guesses.resize(first.len().max(guesses.len()), Guess::Nothing);
     let all_text = guesses.iter().all(|guess| guess.ty() == Type::Text);
@@ -197,14 +197,14 @@ fn is_header(first: &Row, others: &[Guess]) -> bool {
 }
 
 /// Adds a row to what the values of each column could be.
-fn add<'a>(guesses: &mut Vec<Guess>, row: impl Iterator<Item = Option<&'a [u8]>>) {
+fn add<'a>(guesses: &mut Vec<Guess>, row: impl Iterator<Item = Option<&'a [u8]>>, zone: Zone) {
     for (column, text) in row.enumerate() {
         if column == guesses.len() {
             guesses.push(Guess::Nothing);
         }
         // Whatever it is, it can also be text.
         if let Some(text) = text.filter(|_| guesses[column] != Guess::Is(Type::Text)) {
-            guesses[column] = guesses[column].or(Guess::new(text));
+            guesses[column] = guesses[column].or(Guess::new(text, zone));
         }
     }
 }

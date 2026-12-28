@@ -9,10 +9,10 @@
 //!   the query belongs into one of the other tests, with the result that we expect.
 
 use super::{
-    common::check_any_order,
+    common::{check_any_order, options},
     stored::{stored_files, stored_results},
 };
-use runtime::{Engine, Options};
+use runtime::{Engine, Options, Zone};
 use std::{
     collections::HashMap,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -84,8 +84,10 @@ fn open(tables: &str) -> (Engine, String, Vec<PathBuf>) {
         _ => all_in(tables).collect(),
     };
     files.sort();
-    let mut engine = Engine::new(Options { threads: 3, ..Default::default() });
-    let mut setup = String::new();
+    // Far enough from UTC to notice if somebody mixes them up.
+    let zone = "Europe/Warsaw";
+    let mut engine = Engine::new(Options { time_zone: Zone::named(zone).unwrap(), ..options() });
+    let mut setup = format!("SET TimeZone = '{zone}';\n");
     for file in &files {
         let name = if tables == "hits" { "hits" } else { file.file_stem().unwrap().to_str().unwrap() };
         engine.add(name, engine.open(&[file]).unwrap());

@@ -199,6 +199,7 @@ impl<'a> TextWriter<'a> {
             Type::Timestamp => self.timestamp(number, 6),
             Type::TimestampNs => self.timestamp(number, 9),
             Type::Interval => self.interval(number),
+            Type::TimestampTz(_) | Type::TimestampTzNs(_) => unreachable!("they are put together from a local time and its offset"),
             Type::Float32 | Type::Float64 => self.float(number, ty),
             Type::Text | Type::Json | Type::List(_) => unreachable!("text has two numbers"),
         }

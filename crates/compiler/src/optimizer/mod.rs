@@ -730,11 +730,11 @@ impl Planner<'_> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::{Column, Schema, Statement};
+    use crate::{Column, Schema, Statement, Zone};
 
     /// What becomes of a statement before anything has run. `schema_of` looks up a table by name.
     pub fn optimized(sql: &str, schema_of: impl FnMut(&str) -> Schema) -> Program {
-        let statement = Statement::new(sql).unwrap();
+        let statement = Statement::new(sql, Zone::utc()).unwrap();
         let schemas: Vec<Schema> = statement.tables().iter().map(|name| &name[..]).map(schema_of).collect();
         let (front_end, options) = (|known: &Known| statement.program(&schemas, known), OptimizerOptions::default());
         let mut planner = Planner::new(&front_end, vec![Source::default(); schemas.len()], &options).unwrap();
@@ -763,7 +763,7 @@ pub(crate) mod tests {
     }
 
     fn plans_of(statements: &[&str], source: Source) -> Vec<Plan> {
-        let statements: Vec<Statement> = statements.iter().map(|sql| Statement::new(sql).unwrap()).collect();
+        let statements: Vec<Statement> = statements.iter().map(|sql| Statement::new(sql, Zone::utc()).unwrap()).collect();
         let schema = Schema::new(["k", "x"], Facts::exact(100, vec![Column::any(Type::Int64, true); 2]));
         let schemas = vec![schema; statements[0].tables().len()];
         let front_end = |known: &Known| statements[if known.values.is_empty() { 0 } else { statements.len() - 1 }].program(&schemas, known);
@@ -834,7 +834,7 @@ pub(crate) mod tests {
     /// Several parts can run at once, but not before what they need.
     #[test]
     fn parts_wait_for_each_other() {
-        let statement = Statement::new("SELECT k FROM a WHERE x > (SELECT avg(x) FROM b WHERE x > (SELECT avg(x) FROM c)) AND k < (SELECT max(k) FROM d)").unwrap();
+        let statement = Statement::new("SELECT k FROM a WHERE x > (SELECT avg(x) FROM b WHERE x > (SELECT avg(x) FROM c)) AND k < (SELECT max(k) FROM d)", Zone::utc()).unwrap();
         let schemas = vec![Schema::new(["k", "x"], Facts::exact(100, vec![Column::any(Type::Int64, true); 2])); 4];
         let (front_end, options) = (|known: &Known| statement.program(&schemas, known), OptimizerOptions::default());
         let mut planner = Planner::new(&front_end, vec![Source::default(); 4], &options).unwrap();
@@ -856,7 +856,7 @@ pub(crate) mod tests {
         const LEVELS: usize = 40;
         let schemas = [Schema::new(["k", "x"], Facts::exact(100, vec![Column::any(Type::Int64, true); 2]))];
         let query = |sql: &str| {
-            let mut program = Statement::new(sql).unwrap().program(&schemas, &Known::default()).unwrap();
+            let mut program = Statement::new(sql, Zone::utc()).unwrap().program(&schemas, &Known::default()).unwrap();
             program.queries.swap_remove(program.root)
         };
         let mut queries = vec![query("SELECT k, max(x) AS x FROM a WHERE x > 5 GROUP BY k")];

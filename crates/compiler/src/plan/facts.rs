@@ -32,7 +32,7 @@ impl Column {
     pub fn new(ty: Type, known: Bounds) -> Self {
         let range = Exact::from(known);
         // Dates and timestamps can also be infinite.
-        let range = if matches!(ty, Type::Date | Type::Timestamp | Type::TimestampNs) { range.within(Bounds::ANY) } else { range.within(ty.limits()) };
+        let range = if matches!(ty.without_zone(), Type::Date | Type::Timestamp | Type::TimestampNs) { range.within(Bounds::ANY) } else { range.within(ty.limits()) };
         Column { ty, bounds: Bounds { nullable: known.nullable, ..range } }
     }
 

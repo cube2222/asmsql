@@ -11,7 +11,7 @@ use super::{
 };
 use crate::{Result, Type, kernels};
 use compiler::{
-    Converter, Fields, Guess, NullsFn, Text, ends,
+    Converter, Fields, Guess, NullsFn, Text, Zone, ends,
     json::{EscapedTexts, JsonLines, JsonSearch, Key},
     json_values::InLine,
 };
@@ -67,7 +67,7 @@ enum Kind {
 
 impl Kind {
     /// For a field that also has the value at this place.
-    fn with_value(self, bytes: &[u8], place: usize) -> Read<Kind> {
+    fn with_value(self, bytes: &[u8], place: usize, zone: Zone) -> Read<Kind> {
         let kind = match (self, bytes[place]) {
             (Kind::Raw, _) | (_, b'{' | b'[') => Kind::Raw,
             (Kind::Strings(Type::Text), b'"') => self,
@@ -75,14 +75,14 @@ impl Kind {
             (_, b'"') => {
                 let mut memory = Unescaped::default();
                 memory.start(string_end(bytes, place + 1)?.0 - place);
-                match Guess::new(string(bytes, place, &mut memory)?) {
-                    Guess::Is(ty @ (Type::Date | Type::Timestamp | Type::TimestampNs)) => Kind::Strings(ty),
+                match Guess::new(string(bytes, place, &mut memory)?, zone) {
+                    Guess::Is(ty @ (Type::Date | Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_))) => Kind::Strings(ty),
                     _ => Kind::Strings(Type::Text),
                 }
             }
             _ => match raw(bytes, place)? {
                 b"null" => Kind::Nothing,
-                text => match Guess::new(text) {
+                text => match Guess::new(text, zone) {
                     Guess::Is(ty @ (Type::Int64 | Type::Float64 | Type::Boolean)) => Kind::Plain(ty),
                     _ => return Err(Broken { at: place, what: "this isn't a value in JSON" }),
                 },
@@ -117,10 +117,10 @@ const EXCERPT: usize = 4 << 10;
 
 impl Json {
     /// Also returns the names and types of the columns.
-    pub fn new(samples: &[Sample]) -> Result<(Json, Vec<(String, Type)>)> {
+    pub fn new(samples: &[Sample], zone: Zone) -> Result<(Json, Vec<(String, Type)>)> {
         let mut known = Known::default();
         for sample in samples {
-            known.read(sample).map_err(|Broken { at, what }| sample.error(at, what))?;
+            known.read(sample, zone).map_err(|Broken { at, what }| sample.error(at, what))?;
         }
         let order = std::iter::successors(known.first, |number| known.columns[*number].next).collect();
         let bytes = samples[0].bytes();
@@ -153,18 +153,18 @@ struct Known {
 }
 
 impl Known {
-    fn read(&mut self, sample: &Sample) -> Read<()> {
+    fn read(&mut self, sample: &Sample, zone: Zone) -> Read<()> {
         let bytes = without_mark(sample.bytes());
         let skipped = sample.bytes().len() - bytes.len();
         let (mut at, end) = (0, self.lines + sample.lines);
         while at < bytes.len() && self.lines < end {
-            self.read_line(bytes, at).map_err(|broken| Broken { at: broken.at + skipped, ..broken })?;
+            self.read_line(bytes, at, zone).map_err(|broken| Broken { at: broken.at + skipped, ..broken })?;
             at = find_far(bytes, at, b'\n').expect("each line has an end") + 1;
         }
         Ok(())
     }
 
-    fn read_line(&mut self, bytes: &[u8], line: usize) -> Read<()> {
+    fn read_line(&mut self, bytes: &[u8], line: usize, zone: Zone) -> Read<()> {
         let Some(mut object) = Object::start(bytes, line)? else { return Ok(()) };
         self.lines += 1;
         let (mut before, mut last_place): (Option<usize>, _) = (None, 0);
@@ -177,7 +177,7 @@ impl Known {
             let column = &mut self.columns[number];
             // If a key comes twice, the first one counts.
             if std::mem::replace(&mut column.last, self.lines) != self.lines {
-                column.kind = column.kind.with_value(bytes, place)?;
+                column.kind = column.kind.with_value(bytes, place, zone)?;
             }
         }
         if let Some(before) = before {

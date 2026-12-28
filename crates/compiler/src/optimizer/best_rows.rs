@@ -151,7 +151,7 @@ impl<'a> BestOfPartitions<'a> {
     /// The operators after the window function, over a plan that has the best rows. `kept` is what a column that is kept is there.
     fn after(&self, rows: Plan, kept: &dyn Fn(usize) -> Expr) -> Plan {
         let value = |number: usize| if number < self.kept.len() { kept(number) } else { Expr::constant(1, Type::Int64) };
-        let any = Bounds { nullable: true, ..Bounds::ANY };
+        let any = Bounds::UNKNOWN;
         let change = |expr: &Expr| expr.with_columns(&value);
         let [Plan::Filter { predicate, .. }, above @ ..] = &self.above[..] else { unreachable!("there's a filter") };
         // Now it doesn't have to say anything about the number.

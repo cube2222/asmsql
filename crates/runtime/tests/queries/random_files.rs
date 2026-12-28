@@ -118,7 +118,7 @@ fn check_table(seed: u64) {
 
     // With a single thread, the same seed always does the same.
     let filtering = [Filtering::Adaptive, Filtering::First, Filtering::Together][seed as usize % 3];
-    let mut engine = Engine::new(Options { threads: 1, filtering, enough_known: 0, ..Default::default() });
+    let mut engine = Engine::new(Options { threads: 1, filtering, enough_known: 0, ..options() });
     let in_memory = |file: &RandomFile| -> Arc<dyn Storage> { Arc::new(InMemory(Arc::new(file.bytes.clone()))) };
     let opened = if seed.is_multiple_of(2) { engine.open(&paths) } else { engine.open_storage(table.files.iter().map(in_memory).collect()) }.unwrap();
     check_schema(&opened, columns, table.rows());

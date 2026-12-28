@@ -2,7 +2,7 @@
 
 use super::thrift::{Field, Reader};
 use crate::{
-    ColumnType, Error, Result, Type,
+    ColumnType, Error, Result, Type, Zone,
     broken::{broken, require},
     limit::{Counted, ReadMemory},
     zstd::Around,
@@ -276,9 +276,9 @@ enum Meaning {
     Text,
     Json,
     Date,
-    /// Microseconds, unless there's another unit.
-    Timestamp(Option<TimeUnit>),
-    Nanoseconds,
+    /// Microseconds, unless there's another unit. They are either moments in UTC, or local times that don't say where.
+    Timestamp { unit: Option<TimeUnit>, is_utc: bool },
+    Nanoseconds { is_utc: bool },
     Decimal(Decimal),
     /// What's in it are the values of a list.
     List,
@@ -300,8 +300,9 @@ impl Meaning {
             3 => Meaning::List,
             5 => Meaning::Decimal(decimal),
             6 => Meaning::Date,
-            9 => Meaning::Timestamp(Some(TimeUnit::Milliseconds)),
-            10 => Meaning::Timestamp(None),
+            // These should be in UTC. But older programs also wrote local times like that, so nobody can tell, and as in DuckDB, they don't have a zone.
+            9 => Meaning::Timestamp { unit: Some(TimeUnit::Milliseconds), is_utc: false },
+            10 => Meaning::Timestamp { unit: None, is_utc: false },
             11 | 12 | 15..=18 => Meaning::Itself,
             _ => Meaning::Other,
         }
@@ -347,10 +348,13 @@ impl Meaning {
         Meaning::Decimal(decimal)
     }
 
-    /// It can also say that the timestamps are in UTC. We have no time zones, so they are the same.
     fn timestamp(r: &mut Reader) -> Self {
-        let (mut meaning, mut field) = (Meaning::Other, Field::default());
+        let (mut meaning, mut are_utc, mut field) = (Meaning::Other, false, Field::default());
         while r.next(&mut field) {
+            if field.id == 1 {
+                are_utc = field.kind.is_true();
+                continue;
+            }
             if field.id != 2 {
                 r.skip(field.kind);
                 continue;
@@ -359,15 +363,24 @@ impl Meaning {
             let mut unit = Field::default();
             while r.next(&mut unit) {
                 meaning = match unit.id {
-                    1 => Meaning::Timestamp(Some(TimeUnit::Milliseconds)),
-                    2 => Meaning::Timestamp(None),
-                    3 => Meaning::Nanoseconds,
+                    1 => Meaning::Timestamp { unit: Some(TimeUnit::Milliseconds), is_utc: false },
+                    2 => Meaning::Timestamp { unit: None, is_utc: false },
+                    3 => Meaning::Nanoseconds { is_utc: false },
                     _ => Meaning::Other,
                 };
                 r.skip(unit.kind);
             }
         }
-        meaning
+        meaning.with_utc(are_utc)
+    }
+
+    /// The same timestamps in UTC, or as local times.
+    fn with_utc(self, is_utc: bool) -> Self {
+        match self {
+            Meaning::Timestamp { unit, .. } => Meaning::Timestamp { unit, is_utc },
+            Meaning::Nanoseconds { .. } => Meaning::Nanoseconds { is_utc },
+            other => other,
+        }
     }
 
     fn integer(r: &mut Reader) -> Self {
@@ -408,7 +421,7 @@ impl SchemaElement {
     fn meaning(&self) -> std::result::Result<Meaning, &'static str> {
         let converted = self.converted.map(|number| Meaning::converted(number, self.decimal));
         match (converted, self.logical) {
-            (Some(older), Some(newer)) if older != newer => Err("whose type is declared in two ways that contradict each other"),
+            (Some(older), Some(newer)) if older != newer.with_utc(false) => Err("whose type is declared in two ways that contradict each other"),
             (older, newer) => Ok(newer.or(older).unwrap_or(Meaning::Itself)),
         }
     }
@@ -417,7 +430,7 @@ impl SchemaElement {
     fn unit(&self) -> Option<TimeUnit> {
         match (self.physical, self.meaning()) {
             (Some(INT96), _) => Some(TimeUnit::Julian),
-            (_, Ok(Meaning::Timestamp(unit))) => unit,
+            (_, Ok(Meaning::Timestamp { unit, .. })) => unit,
             _ => None,
         }
     }
@@ -436,8 +449,11 @@ impl SchemaElement {
             (BYTE_ARRAY, Meaning::Json) => Ok(Type::Json),
             (INT32, Meaning::Date) => Ok(Type::Date),
             // Nothing else was ever stored like the latter.
-            (INT64, Meaning::Timestamp(_)) | (INT96, Meaning::Itself) => Ok(Type::Timestamp),
-            (INT64, Meaning::Nanoseconds) => Ok(Type::TimestampNs),
+            (INT64, Meaning::Timestamp { is_utc: false, .. }) | (INT96, Meaning::Itself) => Ok(Type::Timestamp),
+            (INT64, Meaning::Nanoseconds { is_utc: false }) => Ok(Type::TimestampNs),
+            // The table has them in the zone of the session.
+            (INT64, Meaning::Timestamp { .. }) => Ok(Type::TimestampTz(Zone::utc())),
+            (INT64, Meaning::Nanoseconds { .. }) => Ok(Type::TimestampTzNs(Zone::utc())),
             (_, Meaning::Decimal(Decimal { digits: 19.., .. })) => Err("a decimal with more than 18 digits"),
             (_, Meaning::Decimal(Decimal { digits, scale })) if digits < 1 || !(0..=digits).contains(&scale) => Err("a decimal with an impossible number of digits"),
             (FIXED_LEN_BYTE_ARRAY, Meaning::Decimal(_)) if !(1..=i32::MAX as i64).contains(&self.len) => Err("a decimal with an impossible size"),
@@ -882,9 +898,13 @@ mod tests {
         // Without a scale, it's 0. Both others insist on one.
         assert_eq!(ty(INT32, Some(5), decimal(9, 0), None), Ok(Type::Decimal { digits: 9, scale: 0 }));
 
-        let timestamp = |unit| Some(Meaning::Timestamp(unit));
+        let timestamp = |unit| Some(Meaning::Timestamp { unit, is_utc: false });
+        let in_utc = |meaning: Option<Meaning>| meaning.map(|meaning| meaning.with_utc(true));
         assert_eq!(ty(INT64, Some(9), none, timestamp(Some(TimeUnit::Milliseconds))), Ok(Type::Timestamp));
-        assert_eq!(ty(INT64, None, none, Some(Meaning::Nanoseconds)), Ok(Type::TimestampNs));
+        assert_eq!(ty(INT64, None, none, Some(Meaning::Nanoseconds { is_utc: false })), Ok(Type::TimestampNs));
+        assert_eq!(ty(INT64, Some(9), none, in_utc(timestamp(Some(TimeUnit::Milliseconds)))), Ok(Type::TimestampTz(Zone::utc())));
+        assert_eq!(ty(INT64, None, none, Some(Meaning::Nanoseconds { is_utc: true })), Ok(Type::TimestampTzNs(Zone::utc())));
+        assert_eq!(ty(INT64, Some(10), none, None), Ok(Type::Timestamp));
         assert_eq!(ty(INT96, None, none, None), Ok(Type::Timestamp));
 
         let contradiction = Err("whose type is declared in two ways that contradict each other");

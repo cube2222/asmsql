@@ -563,6 +563,7 @@ impl Generator<'_> {
             }
             Step::OneOf { out, value, of } => (out, of.scalar(f, get(value), self.bounds[value.0])),
             Step::Lookup { out, value, of } => (out, of.scalar(f, get(value))),
+            Step::ZoneOffset { out, value, of } => (out, of.scalar(f, get(value))),
             Step::And { out, left, right } => (out, self.and_or(get(left), get(right), false)),
             Step::Or { out, left, right } => (out, self.and_or(get(left), get(right), true)),
             Step::Not { out, value } => {

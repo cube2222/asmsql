@@ -44,7 +44,7 @@ mod unnest;
 mod zstd;
 
 pub use batch::Filtering;
-pub use compiler::{AtOnce, Bounds, ByRows, Column, ColumnType, ComparingPairs, Estimate, Estimates, Facts, Optimization, OptimizerOptions, SubqueryFilters, Finished, JoinRule, Joins, Left, Link, LinkKind, Progress, Schema, Stage, Type};
+pub use compiler::{AtOnce, Bounds, ByRows, Column, ColumnType, ComparingPairs, Estimate, Estimates, Facts, Optimization, OptimizerOptions, SubqueryFilters, Finished, JoinRule, Joins, Left, Link, LinkKind, Progress, Schema, Stage, Type, Zone};
 pub use groups::{GroupOptions, MergeEarly, Strategy};
 pub use recursion::RoundOptions;
 pub use joins::{GroupsFirst, JoinOptions, JoinedRows, KeyFilters, Tables};
@@ -281,6 +281,8 @@ pub struct Options {
     pub record: bool,
     pub s3: S3Options,
     pub lines: LineOptions,
+    /// The time zone of all timestamps that have one. Usually, that's the one of the machine.
+    pub time_zone: Zone,
 }
 
 impl Default for Options {
@@ -302,6 +304,8 @@ impl Default for Options {
             record: false,
             s3: S3Options::default(),
             lines: LineOptions::default(),
+            // As for most programs, it's UTC if the machine has one that doesn't exist.
+            time_zone: Zone::local().unwrap_or_else(|_| Zone::utc()),
         }
     }
 }
@@ -351,12 +355,12 @@ impl Engine {
     }
 
     pub fn open_storage(&self, files: Vec<Arc<dyn Storage>>) -> Result<ParquetTable> {
-        self.io.block_on(ParquetTable::open(found(files), false, self.memory_for_files()))
+        self.io.block_on(ParquetTable::open(found(files), false, self.memory_for_files(), self.options.time_zone))
     }
 
     /// Opens files with JSON or CSV as a single table.
     pub fn open_lines(&self, format: LineFormat, files: Vec<Arc<dyn Storage>>) -> Result<LineTable> {
-        self.io.block_on(LineTable::open(found(files), false, format, &self.options.lines))
+        self.io.block_on(LineTable::open(found(files), false, format, &self.options.lines, self.options.time_zone))
     }
 
     /// Opens all files that match a URL such as `s3://bucket/path/*.parquet` as a single table.
@@ -365,8 +369,8 @@ impl Engine {
         let (sender, found) = unbounded_channel();
         let table = async {
             match format {
-                FileFormat::Parquet => ParquetTable::open(found, true, self.memory_for_files()).await.map(Table::from),
-                FileFormat::Lines(format) => LineTable::open(found, true, format, &self.options.lines).await.map(Table::from),
+                FileFormat::Parquet => ParquetTable::open(found, true, self.memory_for_files(), self.options.time_zone).await.map(Table::from),
+                FileFormat::Lines(format) => LineTable::open(found, true, format, &self.options.lines, self.options.time_zone).await.map(Table::from),
             }
         };
         let open = async { tokio::try_join!(self.s3.find(url, sender), table) };
@@ -390,7 +394,7 @@ impl Engine {
     /// Runs a query that can be cancelled from another thread.
     pub fn query_with(&self, sql: &str, cancel: &Cancel) -> Result<QueryResult> {
         let before = (Compiled::so_far(), JoinedRows::so_far());
-        let statement = Statement::new(sql)?;
+        let statement = Statement::new(sql, self.options.time_zone)?;
         with_levels(statement.levels(), || self.run_statement(statement, cancel, before))
     }
 

@@ -1,7 +1,7 @@
 //! JSON files with an object in each line.
 
 use crate::{common::*, lines::*};
-use runtime::{Engine, Error, Filtering, LineFormat, LineOptions, Options, Type, Value};
+use runtime::{Engine, Error, Filtering, LineFormat, LineOptions, Options, Type, Value, Zone};
 
 /// Writes a table in one or more files, with everything that the format allows.
 pub fn write(columns: &[TestColumn], rows: usize, random: &mut Random) -> Vec<String> {
@@ -25,7 +25,12 @@ pub fn write(columns: &[TestColumn], rows: usize, random: &mut Random) -> Vec<St
                 Some(Value::Text(text)) => string(str::from_utf8(text).unwrap(), random),
                 Some(date) if columns[column].ty == Type::Date => string(&date.to_string(), random),
                 Some(time) if matches!(columns[column].ty, Type::Timestamp | Type::TimestampNs) => {
-                    let time = time.to_string().replace(' ', random.pick(&[" ", "T"])) + random.pick(&["", "", "Z"]);
+                    let time = time.to_string().replace(' ', random.pick(&[" ", "T"]));
+                    string(&time, random)
+                }
+                // The first ones say that all of them are moments.
+                Some(time) if columns[column].ty.zone().is_some() => {
+                    let time = written_moment(&time.to_string().replace(' ', random.pick(&[" ", "T"])), row < 10, random);
                     string(&time, random)
                 }
                 Some(Value::Float64(float)) if float.is_nan() => "NaN".into(),
@@ -137,6 +142,7 @@ fn types() {
         let ty = open(&engine, LineFormat::Json, &[&file], false).unwrap().schema().facts.columns[0].ty;
         (ty, select(&file, "SELECT x FROM t").unwrap().into_iter().map(|mut row| row.swap_remove(0).unwrap_or("NULL".into())).collect::<Vec<_>>())
     };
+    let with_zone = Type::TimestampTz(Zone::utc());
     for (values, ty, expected) in [
         (&["1", "null", "-5"][..], Type::Int64, &["1", "NULL", "-5"][..]),
         (&["1", "2.5"], Type::Float64, &["1.0", "2.5"]),
@@ -144,8 +150,8 @@ fn types() {
         (&["true", "false"], Type::Boolean, &["true", "false"]),
         (&["\"2020-01-31\"", "null"], Type::Date, &["2020-01-31", "NULL"]),
         (&["\"2020-01-31\"", "\"x\\n\""], Type::Text, &["2020-01-31", "x\n"]),
-        (&["\"2020-01-31T10:20:30.5Z\"", "null", "\"2020-01-31 10:20\""], Type::Timestamp, &["2020-01-31 10:20:30.5", "NULL", "2020-01-31 10:20:00"]),
-        (&["\"2020-01-31\"", "\"2020\\u002d01-31 01:20:30+02:00\""], Type::Timestamp, &["2020-01-31 00:00:00", "2020-01-30 23:20:30"]),
+        (&["\"2020-01-31T10:20:30.5Z\"", "null", "\"2020-01-31 10:20\""], with_zone, &["2020-01-31 10:20:30.5+00", "NULL", "2020-01-31 10:20:00+00"]),
+        (&["\"2020-01-31\"", "\"2020\\u002d01-31 01:20:30+02:00\""], with_zone, &["2020-01-31 00:00:00+00", "2020-01-30 23:20:30+00"]),
         (&["\"2020-01-31 10:20:30\"", "\"2020-01-31T10:20:30.123456789\""], Type::TimestampNs, &["2020-01-31 10:20:30", "2020-01-31 10:20:30.123456789"]),
         (&["\"2020-01-31 10:20:30\"", "\"10:20:30\""], Type::Text, &["2020-01-31 10:20:30", "10:20:30"]),
         (&["\"2020-01-31 10:20:30\"", "5"], Type::Json, &["\"2020-01-31 10:20:30\"", "5"]),

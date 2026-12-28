@@ -146,8 +146,7 @@ impl Expr {
     /// A condition about these columns, in terms of what they are calculated from. Some of them can be constants, which may decide it. Nothing is known about the
     /// others.
     fn about_input(&self, columns: &[Expr]) -> Expr {
-        let any = Bounds { nullable: true, ..Bounds::ANY };
-        self.with_columns(&|number| columns[number].clone()).as_filter().simplified(&|_| any)
+        self.with_columns(&|number| columns[number].clone()).as_filter().simplified(&|_| Bounds::UNKNOWN)
     }
 
     /// What a condition says in addition to one that's true already.

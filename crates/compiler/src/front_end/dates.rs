@@ -17,12 +17,14 @@ fn number(text: &str, most: usize) -> Option<i64> {
 }
 
 /// In microseconds. More than 6 digits after the point are cut off.
+#[cfg(test)]
 pub fn timestamp(text: &str) -> Option<i64> {
     let (seconds, nanos) = moment(text)?;
     Some(seconds * SECOND + nanos / 1000)
 }
 
 /// In nanoseconds. More than 9 digits after the point are cut off. `None` as well if it's too far away.
+#[cfg(test)]
 pub fn timestamp_ns(text: &str) -> Option<i64> {
     let (seconds, nanos) = moment(text)?;
     i64::try_from(seconds as i128 * SECOND as i128 * 1000 + nanos as i128).ok()
@@ -30,7 +32,7 @@ pub fn timestamp_ns(text: &str) -> Option<i64> {
 
 /// Reads `1994-01-31 10:20:30.5`, also with a `T` in between. The seconds, and all of the time, can be left out. Returns the
 /// number of seconds, and the nanoseconds after that.
-fn moment(text: &str) -> Option<(i64, i64)> {
+pub fn moment(text: &str) -> Option<(i64, i64)> {
     let text = text.trim();
     let Some((date, time)) = text.split_once([' ', 'T']) else { return Some((self::date(text)? * DAY / SECOND, 0)) };
     let (time, fraction) = time.split_once('.').map_or((time, None), |(time, fraction)| (time, Some(fraction)));

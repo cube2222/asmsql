@@ -71,7 +71,7 @@ fn check_table(seed: u64) {
     let paths: Vec<PathBuf> = (0..table.files.len()).map(|i| directory.0.join(format!("{i}.parquet"))).collect();
     table.files.iter().zip(&paths).for_each(|(file, path)| std::fs::write(path, &file.bytes).unwrap());
     let filtering = [Filtering::Adaptive, Filtering::First, Filtering::Together][seed as usize % 3];
-    let mut engine = Engine::new(Options { threads: 1, filtering, enough_known: 0, ..Default::default() });
+    let mut engine = Engine::new(Options { threads: 1, filtering, enough_known: 0, ..options() });
     let in_memory = |file: &RandomFile| -> Arc<dyn Storage> { Arc::new(InMemory(Arc::new(file.bytes.clone()))) };
     let opened = if seed.is_multiple_of(2) { engine.open(&paths) } else { engine.open_storage(table.files.iter().map(in_memory).collect()) }.unwrap();
     engine.add("t", opened);

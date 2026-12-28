@@ -15,7 +15,12 @@ pub fn write(columns: &[TestColumn], rows: usize, random: &mut Random) -> (LineF
     };
     let header = columns.iter().map(|column| value(&column.name)).collect::<Vec<_>>().join(&delimiter.to_string()) + line_break;
     let lines = (0..rows).map(|row| {
-        let values = columns.iter().map(|column| value(&column.value(row).map_or(String::new(), |value| value.to_string())));
+        let text = |column: &TestColumn| match column.value(row).map(|value| value.to_string()) {
+            // The first ones say that all of them are moments.
+            Some(moment) if column.ty.zone().is_some() => written_moment(&moment, row < 10, &mut Random(row as u64)),
+            text => text.unwrap_or_default(),
+        };
+        let values = columns.iter().map(|column| value(&text(column)));
         values.collect::<Vec<_>>().join(&delimiter.to_string())
     });
     let lines: Vec<String> = lines.collect();
@@ -80,7 +85,7 @@ fn values() {
     let message = error_of(query(10, COMMAS, "a,b\n1,x\n2,\"y\n3,z\n", "SELECT b FROM t"));
     assert_eq!(message, "file 000, line 3 (byte 10): this value starts with a quote, but there's no other one that ends it");
     // The same if that's the first value of a file that's larger than the sample.
-    let engine = Engine::new(Options { lines: LineOptions { sample: 10, ..Default::default() }, ..Default::default() });
+    let engine = Engine::new(Options { lines: LineOptions { sample: 10, ..Default::default() }, ..options() });
     let file = "\"a,b\n".to_string() + &"1,x\n".repeat(100_000);
     assert!(error_of(open(&engine, COMMAS, &[file], false).map(|_| ())).contains("line 1 (byte 0): this value starts with a quote"));
 }
@@ -231,7 +236,7 @@ fn types() {
 fn timestamps() {
     let read = |values: &[&str]| {
         let file = "x,n\n".to_string() + &values.iter().zip(0..).map(|(value, i)| format!("{value},{i}\n")).collect::<String>();
-        let mut engine = Engine::new(Options { threads: 2, lines: LineOptions { sample: 2, ..Default::default() }, ..Default::default() });
+        let mut engine = Engine::new(Options { threads: 2, lines: LineOptions { sample: 2, ..Default::default() }, ..options() });
         let table = open(&engine, COMMAS, &[file], false).unwrap();
         let ty = table.schema().facts.columns[0].ty;
         engine.add("t", table);

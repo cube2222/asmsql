@@ -592,6 +592,12 @@ fn types_and_outputs() {
         "SELECT d, small, large, i, count(*) FROM t GROUP BY i, d, small, large, ts",
         "SELECT ts, min(ts), max(ts), count(ts) FROM t GROUP BY ts",
         "SELECT min(ts), max(ts) FROM t WHERE ts < '2013-07-15 10:47:34.00012'",
+        // Names for some of the numbers that a boolean can become. All others are the same group.
+        "SELECT CASE (NOT b)::INTEGER WHEN 0 THEN 'no' END AS x, count(*) FROM t GROUP BY x",
+        "SELECT CASE WHEN (b AND i > 0) = false THEN 'no' END AS x, count(*) FROM t GROUP BY x",
+        "SELECT CASE (b OR i > 1)::INTEGER WHEN 1 THEN 'yes' END AS x, count(*) FROM t GROUP BY x",
+        "SELECT CASE (NOT b)::INTEGER WHEN 0 THEN 'no' WHEN 1 THEN 'yes' END AS x, count(*) FROM t GROUP BY x",
+        "SELECT CASE (small IS NULL)::INTEGER + b::INTEGER * 0 WHEN 0 THEN 'there' END AS x, count(*) FROM t GROUP BY x",
     ];
     let queries = queries.map(String::from);
     let directory = Directory::new("types-test");

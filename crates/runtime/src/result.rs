@@ -1,6 +1,6 @@
 //! Results of queries.
 
-use crate::{JoinedRows, Note, Result, Type, kernels::Compiled, limit::QueryMemory, text::Texts};
+use crate::{JoinedRows, Note, Result, Type, Zone, kernels::Compiled, limit::QueryMemory, text::Texts};
 use compiler::{ColumnType, ConstantText, Expr, OutputColumn, Text, lists::{List, write_list}, write_value};
 use std::{any::Any, fmt, ops::Range, sync::Arc};
 
@@ -203,6 +203,9 @@ pub enum Value<'a> {
     /// Microseconds since then.
     Timestamp(i64),
     TimestampNs(i64),
+    /// The same in UTC. It's printed as the local time in this zone.
+    TimestampTz(i64, Zone),
+    TimestampTzNs(i64, Zone),
     /// Microseconds.
     Interval(i64),
     /// The number without its point, and how many digits come after it.
@@ -223,6 +226,8 @@ impl Value<'_> {
             Type::Date => Value::Date(number),
             Type::Timestamp => Value::Timestamp(number),
             Type::TimestampNs => Value::TimestampNs(number),
+            Type::TimestampTz(zone) => Value::TimestampTz(number, zone),
+            Type::TimestampTzNs(zone) => Value::TimestampTzNs(number, zone),
             Type::Interval => Value::Interval(number),
             Type::Decimal { scale, .. } => Value::Decimal(number, scale),
             Type::Float32 => Value::Float32(f32::from_bits(number as u32)),
@@ -240,6 +245,8 @@ impl fmt::Display for Value<'_> {
             Value::Date(days) => (days, Type::Date),
             Value::Timestamp(micros) => (micros, Type::Timestamp),
             Value::TimestampNs(nanos) => (nanos, Type::TimestampNs),
+            Value::TimestampTz(micros, zone) => (micros, Type::TimestampTz(zone)),
+            Value::TimestampTzNs(nanos, zone) => (nanos, Type::TimestampTzNs(zone)),
             Value::Interval(micros) => (micros, Type::Interval),
             Value::Decimal(value, scale) => (value, Type::Decimal { digits: 38, scale }),
             Value::Float32(value) => (value.to_bits() as i64, Type::Float32),
@@ -296,6 +303,18 @@ mod tests {
         ] {
             assert_eq!(Value::TimestampNs(nanos).to_string(), text);
         }
+        let zone = |name: &str| Zone::named(name).unwrap();
+        for (micros, name, text) in [
+            (0, "UTC", "1970-01-01 00:00:00+00"),
+            (1_719_828_000_500_000, "Europe/Warsaw", "2024-07-01 12:00:00.5+02"),
+            (1_704_106_800_000_000, "Europe/Warsaw", "2024-01-01 12:00:00+01"),
+            (1_704_106_800_000_000, "Asia/Kathmandu", "2024-01-01 16:45:00+05:45"),
+            (1_704_106_800_000_000, "America/New_York", "2024-01-01 06:00:00-05"),
+            (-5_000_000_000_000_000, "America/New_York", "1811-07-23 10:10:38-04:56:02"),
+        ] {
+            assert_eq!(Value::TimestampTz(micros, zone(name)).to_string(), text);
+        }
+        assert_eq!(Value::TimestampTzNs(1_709_287_212_123_456_010, zone("Europe/Warsaw")).to_string(), "2024-03-01 11:00:12.12345601+01");
         const HOUR: i64 = 3_600_000_000;
         for (micros, text) in [
             (0, "00:00:00"),

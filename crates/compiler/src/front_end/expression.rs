@@ -1,6 +1,6 @@
 //! Turns expressions in SQL into typed ones.
 
-use super::{Columns, Output, best_rows::{self, Which}, days, grouping::Keys, intervals, json, level::Level, lists, outside::is_name, pairs, quantiles::{self, Quantiles}, sort_key, star::Star, subqueries::{self, Around}, tables::TableScope, types, unnest, unsupported, windows};
+use super::{Columns, Output, best_rows::{self, Which}, days, grouping::Keys, intervals, json, level::Level, lists, outside::is_name, pairs, quantiles::{self, Quantiles}, sort_key, star::Star, subqueries::{self, Around}, tables::TableScope, types, unnest, unsupported, windows, zones};
 use crate::{
     Aggregate, Arithmetic, CalculatedLike, CalculatedRegex, Case, Comparison, ConstantText, Error, Expr, ExprKind, FloatFunction, Regex, Result, RowFunction, SortKey, Spread, TextFunction, TextOfRows, Trim, Type, json_values::Form, parse_text,
     text::cannot_convert,
@@ -254,9 +254,9 @@ fn any_expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
         ast::Expr::CompoundFieldAccess { root, access_chain } => json::fields(expr, root, access_chain, scope),
         ast::Expr::Nested(inner) => expression(inner, scope),
         ast::Expr::Value(value) => literal(expr, &value.value),
-        ast::Expr::TypedString(string) if let Some(ty) = day_type(&string.data_type) => match literal_of(&string.value.value, Type::TimestampNs) {
+        ast::Expr::TypedString(string) if let Some(ty) = day_type(&string.data_type, scope) => match literal_of(&string.value.value, with_nanos(ty)) {
             // The digits say how exact it has to be, as in standard SQL.
-            Ok(exact) if ty == Type::Timestamp && types::constant(&exact).is_some_and(|number| number % 1000 != 0) => Ok(exact),
+            Ok(exact) if matches!(ty.without_zone(), Type::Timestamp) && types::constant(&exact).is_some_and(|number| number % 1000 != 0) => Ok(exact),
             _ => literal_of(&string.value.value, ty),
         },
         _ if intervals::can_be_interval(expr) => intervals::calculated(expr, scope)?.value(expr),
@@ -337,13 +337,18 @@ fn any_expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
         ast::Expr::IsNotDistinctFrom(left, right) => distinct(left, Comparison::Eq, right, scope),
         ast::Expr::IsDistinctFrom(left, right) => distinct(left, Comparison::Ne, right, scope),
         ast::Expr::Cast { kind: CastKind::Cast | CastKind::DoubleColon, expr: value, data_type, format: None } => {
-            let ty = sql_type(data_type)?;
+            let ty = sql_type(data_type, scope)?;
             match string(value) {
                 Some(text) if !ty.is_text() => literal_of(text, ty),
                 _ => types::cast(expression(value, scope)?, ty),
             }
         }
-        ast::Expr::Cast { kind: CastKind::TryCast | CastKind::SafeCast, expr: value, data_type, format: None } => types::try_cast(expression(value, scope)?, sql_type(data_type)?),
+        ast::Expr::Cast { kind: CastKind::TryCast | CastKind::SafeCast, expr: value, data_type, format: None } => types::try_cast(expression(value, scope)?, sql_type(data_type, scope)?),
+        ast::Expr::AtTimeZone { timestamp, time_zone } => match constant_text(time_zone) {
+            Some(zone) => zones::at_time_zone(expr, &zone, timestamp, scope),
+            None if is_null(time_zone) => Ok(Expr::null(Type::Timestamp)),
+            None => unsupported(format!("`{expr}`, because the time zone isn't a constant")),
+        },
         _ => unsupported(expr),
     }
 }
@@ -791,7 +796,9 @@ fn one_of(value: &ast::Expr, list: &[ast::Expr], scope: &mut dyn Scope) -> Resul
     }
     let (mut constants, mut others) = (vec![], vec![]);
     for expr in list {
-        let is_constant = string(expr).is_some() || integer(expr).is_some() || types::constant(&expression(expr, scope)?).is_some();
+        // Next to a moment, the value would have to become one as well.
+        let is_known = |value: Expr| types::constant(&value).is_some() && (value.ty.zone().is_none() || known.ty.zone().is_some());
+        let is_constant = string(expr).is_some() || integer(expr).is_some() || is_known(expression(expr, scope)?);
         if is_constant { constants.push(expr) } else { others.push(expr) }
     }
     let mut any = if constants.is_empty() { None } else { Some(one_of_constants(known, &constants, scope)?) };
@@ -822,13 +829,18 @@ pub fn one_of_constants(value: Expr, list: &[&ast::Expr], scope: &mut dyn Scope)
         let constant = match side(expr, scope)? {
             Side::Huge(number) if types::is_number(value.ty) => return Ok(Some((number, 0))),
             Side::String(_, text) if types::is_time(value.ty) => day_next_to(text, value.ty)?,
+            // Without a zone, it's a local time.
+            Side::Value(constant) if value.ty.zone().is_some() && types::is_moment(constant.ty) => {
+                let [constant, _] = zones::alike([constant, value.clone()]);
+                constant
+            }
             Side::Value(constant) => constant,
             _ => return not_supported(),
         };
         let comparable = constant.ty == value.ty || types::is_number(constant.ty) && types::is_number(value.ty);
         match types::constant(&constant) {
             // It's left out if no value can be the same.
-            Some(number) if types::is_day(constant.ty) && types::is_day(value.ty) => Ok(types::same_moment(number, constant.ty, value.ty).map(|number| (number, 0))),
+            Some(number) if types::is_moment(constant.ty) && types::is_moment(value.ty) => Ok(types::same_moment(number, constant.ty.without_zone(), value.ty.without_zone()).map(|number| (number, 0))),
             Some(number) if comparable => Ok(Some((number as i128, types::scale(constant.ty)))),
             _ => not_supported(),
         }
@@ -912,9 +924,18 @@ pub fn literal_of(text: &ast::Value, ty: Type) -> Result<Expr> {
     parse_text(text.as_bytes(), ty).map(|value| Expr::constant(value, ty)).ok_or_else(|| Error::NotConverted(cannot_convert(text.as_bytes(), ty)))
 }
 
+/// The type for timestamps with nanoseconds, if it's one for microseconds.
+fn with_nanos(ty: Type) -> Type {
+    ty.zone().map_or(Type::TimestampNs, Type::TimestampTzNs)
+}
+
 /// If the type is about days.
-fn day_type(ty: &DataType) -> Option<Type> {
+fn day_type(ty: &DataType, scope: &dyn Scope) -> Option<Type> {
+    let zone = scope.around().context.zone;
     match ty {
+        DataType::Timestamp(None | Some(6), TimezoneInfo::Tz | TimezoneInfo::WithTimeZone) => Some(Type::TimestampTz(zone)),
+        DataType::Timestamp(Some(9), TimezoneInfo::Tz | TimezoneInfo::WithTimeZone) => Some(Type::TimestampTzNs(zone)),
+        DataType::Custom(name, arguments) if name.to_string().eq_ignore_ascii_case("timestamptz_ns") && arguments.is_empty() => Some(Type::TimestampTzNs(zone)),
         DataType::Date => Some(Type::Date),
         DataType::Timestamp(None | Some(6), TimezoneInfo::None | TimezoneInfo::WithoutTimeZone) | DataType::Datetime(None) => Some(Type::Timestamp),
         DataType::Timestamp(Some(9), TimezoneInfo::None | TimezoneInfo::WithoutTimeZone) => Some(Type::TimestampNs),
@@ -925,10 +946,14 @@ fn day_type(ty: &DataType) -> Option<Type> {
 
 /// A date or a timestamp next to something with that type, or an interval. If it's too far away for nanoseconds, it can still be compared with them.
 fn day_next_to(text: &ast::Value, ty: Type) -> Result<Expr> {
-    literal_of(text, ty).or_else(|error| if ty == Type::TimestampNs { literal_of(text, Type::Timestamp) } else { Err(error) })
+    literal_of(text, ty).or_else(|error| match ty {
+        Type::TimestampNs => literal_of(text, Type::Timestamp),
+        Type::TimestampTzNs(zone) => literal_of(text, Type::TimestampTz(zone)),
+        _ => Err(error),
+    })
 }
 
-fn sql_type(ty: &DataType) -> Result<Type> {
+fn sql_type(ty: &DataType, scope: &dyn Scope) -> Result<Type> {
     let decimal = |digits, scale| Type::Decimal { digits, scale };
     match ty {
         DataType::Int(None) | DataType::Integer(None) | DataType::Int4(None) => Ok(Type::Int32),
@@ -941,8 +966,8 @@ fn sql_type(ty: &DataType) -> Result<Type> {
         DataType::Interval { fields: None, precision: None } => Ok(Type::Interval),
         DataType::Float(ExactNumberInfo::None) | DataType::Real | DataType::Float4 => Ok(Type::Float32),
         DataType::Double(ExactNumberInfo::None) | DataType::DoublePrecision | DataType::Float8 => Ok(Type::Float64),
-        _ if let Some(day) = day_type(ty) => Ok(day),
-        DataType::Array(ast::ArrayElemTypeDef::SquareBracket(of, None) | ast::ArrayElemTypeDef::Qualified(of, None)) => sql_type(of).map(Type::list),
+        _ if let Some(day) = day_type(ty, scope) => Ok(day),
+        DataType::Array(ast::ArrayElemTypeDef::SquareBracket(of, None) | ast::ArrayElemTypeDef::Qualified(of, None)) => sql_type(of, scope).map(Type::list),
         DataType::Decimal(info) | DataType::Numeric(info) => match *info {
             ExactNumberInfo::None => Ok(decimal(18, 3)),
             ExactNumberInfo::Precision(digits @ 1..=38) => Ok(decimal(digits as u8, 0)),

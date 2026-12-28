@@ -42,6 +42,11 @@ What Kuba agrees to moves to [clarifications.md](../clarifications.md), and this
 - **Constants are keys in `GROUP BY ALL`,** as in DataFusion. So `SELECT 5, sum(x) FROM t GROUP BY ALL` returns nothing for an empty table, and in DuckDB a row.
 - **`0x1F` is 31,** as in PostgreSQL. DuckDB returns 0, with the name `x1F`.
 - **`hash(x)` returns other numbers than DuckDB,** and 62 bits instead of 64, because we have no unsigned integers yet.
+- **Timestamps with `Z` or an offset in CSV and JSON files have a time zone now.** Before, they were read as timestamps in UTC. So `t > '2024-07-01'` means midnight in the zone of the machine now, and they're printed with an offset, such as `+02`. DuckDB does the same. The same goes for Parquet columns that are marked as UTC. On a machine in UTC, only `+00` is new.
+- **A day in `time_bucket(INTERVAL '1 day', t)` starts at local midnight,** like in `date_trunc`. In DuckDB, it starts at midnight in UTC.
+- **`'+02:00'` can't be used as a time zone,** because it means the opposite in PostgreSQL and DataFusion. Only names such as `Europe/Warsaw` work.
+- **`'...'::TIMESTAMP` ignores an offset in the text,** as in PostgreSQL and DuckDB. So `'2024-07-01 12:00+02'::TIMESTAMP` is 12:00. That's being changed, and until then, it's 10:00.
+- **A window over days with a time zone is an error if the zone changes its clocks,** such as `RANGE BETWEEN INTERVAL '7 days' PRECEDING AND CURRENT ROW`. Hours work, and so does casting to `TIMESTAMP` first.
 
 ## Waiting for Kuba
 

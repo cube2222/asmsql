@@ -484,7 +484,10 @@ fn distinct(input: Plan, outputs: Vec<Output>, sort: Vec<SortKey>) -> Result<(Pl
             keys.push(output.expr.clone());
         }
     }
-    let of_keys = |expr: Expr| expr.in_terms_of(&keys);
+    // A list is sorted by something else than itself, which can be a part of each `CASE` in it.
+    let is_order_of = |expr: &Expr, key: &Expr| lists::values_of(key.ty).is_some() && lists::in_order(key.clone()) == *expr;
+    let of_list = |expr: &Expr| keys.iter().position(|key| is_order_of(expr, key)).map(|number| lists::in_order(Expr::column(number, keys[number].ty)));
+    let of_keys = |expr: Expr| expr.in_terms_of(&keys).or_else(|| of_list(&expr));
     let sort = sort.into_iter().map(|key| match of_keys(key.expr) {
         Some(expr) => Ok(SortKey { expr, ..key }),
         // Several rows with other values can become the same one.

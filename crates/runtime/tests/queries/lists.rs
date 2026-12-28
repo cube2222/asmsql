@@ -215,7 +215,7 @@ fn sorted_by_lists() {
     let mut random = Random(7);
     let directory = Directory::new("sorted-lists");
     let data = Data::new(2500, &mut random);
-    let mut queries = vec![];
+    let mut queries = vec!["SELECT DISTINCT n[1] FROM t ORDER BY 1".to_string(), "SELECT DISTINCT n[1], x FROM t ORDER BY x DESC, n[1] LIMIT 30".into()];
     for kind in &KINDS {
         for _ in 0..6 {
             let (l, r) = (*random.pick(kind.lists), *random.pick(kind.lists));

@@ -54,15 +54,31 @@ use std::alloc::{GlobalAlloc, Layout, System};
 /// Overwrites memory that's freed. If a result still has the address of something in there, it's wrong right away, and not only once somebody else uses the memory.
 struct Overwriting;
 
-/// Larger memory usually goes back to the system, where nobody can read it anymore.
+/// Larger memory goes back to the system, where nobody can read it anymore.
 const MOST: usize = 64 << 10;
+
+/// On Linux, that has to be said. Otherwise, the C library keeps more and more of what's freed, and for each thread on its own. A test with many engines then takes
+/// several GB for a small table.
+fn give_large_memory_back() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            for (setting, value) in [(libc::M_MMAP_THRESHOLD, MOST as i32), (libc::M_ARENA_MAX, 2)] {
+                assert_eq!(unsafe { libc::mallopt(setting, value) }, 1);
+            }
+        });
+    }
+}
 
 unsafe impl GlobalAlloc for Overwriting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        give_large_memory_back();
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        give_large_memory_back();
         unsafe { System.alloc_zeroed(layout) }
     }
 

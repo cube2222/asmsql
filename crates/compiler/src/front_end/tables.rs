@@ -16,16 +16,17 @@ use super::{
     expression::{NoColumns, Results, Scope, aliased, is_aggregate, is_grouping, passes},
     level::Level,
     numbers::{Unnests, values_of},
-    outside::{self, is_name, names},
+    outside::{self, is_name, names, seen_from_outside},
     recursion::{self, Named, NamedRows, RoundOf},
     star::{Listed, Star},
-    subqueries::{self, Around, Context, EarlyFilter, Further, Outer},
-    types, unnest::{self, Unnest}, unsupported, walk::walk_mut,
+    subqueries::{self, Around, Context, EarlyFilter, FromValues, Further, Outer},
+    types, unnest::{self, Unnest}, unsupported, walk::{walk, walk_mut},
     as_of, values::Rows,
 };
 use crate::{BestMatch, Column, Comparison, Constants, Error, Expr, Facts, JoinInput, JoinKind, JoinTree, Origin, Plan, Result, Schema, Type, plan::{Copied, Kept, Numbering, conditions_of}};
-use sqlparser::ast::{self, Ident, JoinConstraint, JoinOperator, ObjectNamePart, SetExpr, TableFactor, VisitorMut};
+use sqlparser::ast::{self, Ident, JoinConstraint, JoinOperator, ObjectNamePart, SetExpr, TableFactor, Visitor, VisitorMut};
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     ops::{ControlFlow, Range},
     rc::Rc,
@@ -66,6 +67,7 @@ pub struct FromClause<'a> {
 
 /// A table with others that are joined with it, one after the other.
 struct Joined<'a> {
+    parsed: &'a ast::TableWithJoins,
     first: Source<'a>,
     joins: Vec<Join<'a>>,
 }
@@ -137,11 +139,6 @@ impl<'a> FromClause<'a> {
         self.parts.iter().any(|part| part.has_table(name))
     }
 
-    /// Whether each row has all tables that come before the first outer join, because no later one adds rows without them.
-    pub fn always_has_first_tables(&self) -> bool {
-        self.parts.iter().flat_map(|part| &part.joins).all(|join| !join.is_swapped && !join.keeps_right())
-    }
-
     /// Whether it reads several tables. Those of subqueries with a name count as one, because they have a query of their own.
     pub fn has_joins(&self) -> bool {
         let of = |source: &Source| match &source.of {
@@ -174,9 +171,10 @@ impl<'a> FromClause<'a> {
 }
 
 impl<'a> Joined<'a> {
-    fn new(ast::TableWithJoins { relation, joins }: &'a ast::TableWithJoins, named: &[Named<'a>]) -> Result<Self> {
+    fn new(parsed: &'a ast::TableWithJoins, named: &[Named<'a>]) -> Result<Self> {
+        let ast::TableWithJoins { relation, joins } = parsed;
         let joins = joins.iter().map(|join| Join::new(join, named)).collect::<Result<_>>()?;
-        let joined = Joined { first: Source::new(relation, named)?, joins };
+        let joined = Joined { parsed, first: Source::new(relation, named)?, joins };
         for (number, join) in joined.joins.iter().enumerate() {
             let right = join.table.last_rounds();
             let left = || joined.first.last_rounds().into_iter().chain(joined.joins[..number].iter().flat_map(|join| join.table.last_rounds()));
@@ -218,63 +216,75 @@ impl<'a> Joined<'a> {
     }
 
     /// `before` are those before it in `FROM`, which are combined with these. `is_inner` says whether all joins in `FROM` are.
-    fn resolve(&self, mut before: Option<Tables>, inputs: &mut Inputs, around: Around, is_inner: bool) -> Result<Tables> {
-        // Where a join keeps rows of its right side without a match, they are combined with each row of the tables before these. So those can't be on its left side.
-        let ends_alone = |number: usize| self.joins[number..].iter().any(|join| join.is_swapped || join.keeps_right());
-        let mut all = match &before {
-            Some(left) if let Some(lateral) = self.first.lateral(left, &[], inputs, around, [is_inner, true])? => {
-                if ends_alone(0) {
-                    return unsupported("`RIGHT JOIN` or `FULL JOIN` after a subquery that uses the tables before it");
-                }
+    fn resolve(&self, before: Option<Tables>, inputs: &mut Inputs, around: Around, is_inner: bool) -> Result<Tables> {
+        self.resolve_first(self.joins.len(), before, inputs, around, is_inner)
+    }
+
+    /// The same for just the first ones of the joins.
+    fn resolve_first(&self, count: usize, mut before: Option<Tables>, inputs: &mut Inputs, around: Around, is_inner: bool) -> Result<Tables> {
+        // The rows that such a join keeps from its right side are combined with each row of the tables before these. So those can't be on its left side.
+        let last_right = self.joins[..count].iter().rposition(|join| join.is_swapped || join.keeps_right());
+        let mut all = match (last_right, &before) {
+            (Some(number), _) => self.on_their_own(number, inputs, around, is_inner).map_err(|error| match error {
+                Error::UnknownColumn(_) if before.is_some() => Error::Unsupported("`RIGHT JOIN` or `FULL JOIN` after something that uses the tables before it".into()),
+                error => error,
+            })?,
+            (None, Some(left)) if let Some(lateral) = self.first.lateral(left, &[], inputs, around, [is_inner, true])? => {
                 before = None;
                 lateral.joined(false, inputs)
             }
             _ => self.first.resolve(inputs, around, is_inner)?,
         };
-        if let (Some(outer), Some(_)) = (around.outer, &before)
-            && !ends_alone(0)
+        if let (Some(outer), Some(_), None) = (around.outer, &before, last_right)
             && let Some(links) = outer.links()
         {
             all = before.take().expect("it was there just now").with(all).filtered(Some(links));
         }
-        let mut all_before = before;
-        for (number, join) in self.joins.iter().enumerate() {
-            let mut none = None;
-            let before = if ends_alone(number + 1) { &mut none } else { &mut all_before };
-            let left = before.iter().cloned().chain([all.clone()]).reduce(Tables::with).expect("there's at least one");
-            if join.keeps_rows() && let Some(Lateral { left, right, .. }) = join.table.unnested(&left, true, inputs, around)? {
-                *before = None;
-                all = left.with(right);
-                continue;
-            }
-            // The rows of an inner join have to pass its own condition as well.
-            let filters = if let (None, JoinConstraint::On(on)) = (&join.kind, join.condition) { conjuncts(on) } else { vec![] };
-            let has_own_filter = matches!(join.condition, JoinConstraint::On(on) if join.kind.is_none() && subqueries::within(on).is_empty());
-            let can_be_best = join.keeps_rows() || has_own_filter || join.kind.is_none() && matches!(join.condition, JoinConstraint::None);
-            all = match join.table.lateral(&left, &filters, inputs, around, [is_inner, can_be_best])? {
-                Some(_) if join.is_swapped || join.keeps_right() => return unsupported("`RIGHT JOIN` or `FULL JOIN` with a subquery that uses the tables before it"),
-                Some(_) if join.kind.is_some() && matches!(join.table.of, SourceKind::Unnest(_)) => return unsupported("outer joins with `unnest` of the tables before it, unless the condition is `true`"),
-                Some(lateral @ Lateral { best: Some(_), .. }) => {
-                    *before = None;
-                    let all = lateral.joined(join.keeps_rows(), inputs);
-                    // Its own condition is about the row that was found.
-                    let on = if let (true, JoinConstraint::On(on)) = (has_own_filter, join.condition) { Some(passes(on, &mut all.scope(around))?) } else { None };
-                    all.filtered(on)
-                }
-                Some(Lateral { left, right, on, .. }) => {
-                    *before = None;
-                    join.resolve(before, left, right, on, inputs, around)?
-                }
-                None => {
-                    let right = join.table.resolve(inputs, around, is_inner)?;
-                    join.resolve(before, all, right, None, inputs, around)?
-                }
-            };
+        for join in &self.joins[last_right.unwrap_or(0)..count] {
+            all = join.with_tables(&mut before, all, inputs, around, is_inner)?;
         }
-        Ok(match all_before {
+        Ok(match before {
             Some(before) => before.with(all),
             None => all,
         })
+    }
+
+    /// The first ones of the joins as the left side of one that keeps the rows of its right side. If this is in a subquery, and they use the values of the outer rows, they
+    /// get them as a table of their own:
+    ///
+    /// ```text
+    /// (SELECT count(*) FROM b JOIN c ON b.k = c.k AND a.x > 5 RIGHT JOIN d ON d.k = c.k)
+    /// (d, values AS v) LEFT JOIN (values AS w, b JOIN c ON b.k = c.k AND w.x > 5) ON d.k = c.k AND v.x = w.x
+    /// ```
+    fn on_their_own(&self, count: usize, inputs: &mut Inputs, around: Around, is_inner: bool) -> Result<Tables> {
+        let around = Around { filters: &[], ..around };
+        let Some((outer, (values, columns))) = around.outer.and_then(|outer| Some((outer, outer.values()?))).filter(|(_, (values, _))| self.uses_any(count, &values.names)) else {
+            return self.resolve_first(count, None, inputs, around, is_inner);
+        };
+        let (copy, table) = inputs.add_table(Origin::Query(values.query), values.schema());
+        let JoinTree::Table(number) = table else { unreachable!("it's one table") };
+        let own = FromValues { values, columns: copy.supported.into_iter().map(|column| column.expr).collect(), table: number, links: RefCell::default() };
+        let tables = self.resolve_first(count, Some(Tables::unnamed(JoinTree::Table(number))), inputs, Around { outer: Some(&own), ..around }, is_inner)?;
+        for (number, (column, copy)) in columns.iter().zip(own.keys()).enumerate() {
+            outer.link(values.is_same(number, column.clone(), copy.clone()));
+        }
+        Ok(tables.filtered(own.links()))
+    }
+
+    /// Whether the first ones of the joins could use any of these names from outside. If a column of their own has the same name, that only takes more time.
+    fn uses_any(&self, count: usize, names: &[(ast::Expr, usize)]) -> bool {
+        struct Uses<'n>(&'n [(ast::Expr, usize)]);
+        impl Visitor for Uses<'_> {
+            type Break = ();
+
+            fn pre_visit_expr(&mut self, expr: &ast::Expr) -> ControlFlow<()> {
+                let is_it = |name: &ast::Expr| name == expr || seen_from_outside(expr) == *name;
+                if self.0.iter().any(|(name, _)| is_it(name)) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+            }
+        }
+        let mut uses = Uses(names);
+        let ast::TableWithJoins { relation, joins } = self.parsed;
+        walk(relation, &mut uses).is_break() || joins[..count].iter().any(|join| walk(join, &mut uses).is_break())
     }
 }
 
@@ -324,6 +334,38 @@ impl<'a> Join<'a> {
     /// Whether all rows of the left side stay, and all pairs are matches.
     fn keeps_rows(&self) -> bool {
         self.kind == Some(JoinKind::Left) && !self.is_swapped && matches!(self.condition, JoinConstraint::On(on) if on.to_string() == "true")
+    }
+
+    /// Joins its table with those before it. `before` are the ones before these in `FROM`, which it can take as well.
+    fn with_tables(&self, before: &mut Option<Tables>, all: Tables, inputs: &mut Inputs, around: Around, is_inner: bool) -> Result<Tables> {
+        let left = before.iter().cloned().chain([all.clone()]).reduce(Tables::with).expect("there's at least one");
+        if self.keeps_rows() && let Some(Lateral { left, right, .. }) = self.table.unnested(&left, true, inputs, around)? {
+            *before = None;
+            return Ok(left.with(right));
+        }
+        // The rows of an inner join have to pass its own condition as well.
+        let filters = if let (None, JoinConstraint::On(on)) = (&self.kind, self.condition) { conjuncts(on) } else { vec![] };
+        let has_own_filter = matches!(self.condition, JoinConstraint::On(on) if self.kind.is_none() && subqueries::within(on).is_empty());
+        let can_be_best = self.keeps_rows() || has_own_filter || self.kind.is_none() && matches!(self.condition, JoinConstraint::None);
+        match self.table.lateral(&left, &filters, inputs, around, [is_inner, can_be_best])? {
+            Some(_) if self.is_swapped || self.keeps_right() => unsupported("`RIGHT JOIN` or `FULL JOIN` with a subquery that uses the tables before it"),
+            Some(_) if self.kind.is_some() && matches!(self.table.of, SourceKind::Unnest(_)) => unsupported("outer joins with `unnest` of the tables before it, unless the condition is `true`"),
+            Some(lateral @ Lateral { best: Some(_), .. }) => {
+                *before = None;
+                let all = lateral.joined(self.keeps_rows(), inputs);
+                // Its own condition is about the row that was found.
+                let on = if let (true, JoinConstraint::On(on)) = (has_own_filter, self.condition) { Some(passes(on, &mut all.scope(around))?) } else { None };
+                Ok(all.filtered(on))
+            }
+            Some(Lateral { left, right, on, .. }) => {
+                *before = None;
+                self.resolve(before, left, right, on, inputs, around)
+            }
+            None => {
+                let right = self.table.resolve(inputs, around, is_inner)?;
+                self.resolve(before, all, right, None, inputs, around)
+            }
+        }
     }
 
     /// `links` is a condition that comes in addition to the join's own.

@@ -1350,6 +1350,10 @@ fn conditions_of_joins() {
             format!("SELECT id, (SELECT count(*) + count(t.k) FROM (SELECT k FROM d WHERE d.x > a.x) AS t {join} c ON c.k = t.k) FROM a"),
             format!("SELECT id, (SELECT count(*) FROM d JOIN b ON d.k = b.k AND a.x > 5 {join} c ON d.k = c.k AND c.x < a.x JOIN e ON e.id = c.id) FROM a"),
             format!("SELECT id FROM a WHERE NOT EXISTS (SELECT * FROM d SEMI JOIN b ON d.k = b.k AND a.x > 5 {join} c ON d.k = c.k WHERE c.x > 25)"),
+            // Also in a subquery of the condition.
+            format!("SELECT id, (SELECT count(*) FROM d JOIN b ON d.k = b.k AND EXISTS (SELECT * FROM e WHERE e.k = a.k) {join} c ON d.k = c.k) FROM a"),
+            format!("SELECT id, (SELECT count(*) + count(b.x) FROM d LEFT JOIN b ON d.k = b.k AND b.x < (SELECT max(x) FROM e WHERE e.k = a.k AND e.m = d.m) {join} c ON d.k = c.k) FROM a"),
+            format!("SELECT id, (SELECT count(*) FROM d {join} b ON d.k = b.k AND d.x > a.x JOIN e ON e.id = b.id {join} c ON e.k = c.k) FROM a"),
         ]);
     }
     compare_fixed("conditions of joins", &queries.iter().map(String::as_str).collect::<Vec<_>>());
@@ -1772,6 +1776,7 @@ fn outer_rows_are_filtered_first() {
     assert_eq!(count(&format!("SELECT count(*) FROM t JOIN LATERAL {first_two} ON t.id < 200 AND s.v >= 0")), 397);
     assert_eq!(count(&format!("SELECT count(*) FROM t LEFT JOIN LATERAL {first_two} ON true WHERE t.id < 200")), 398);
     assert_eq!(count(&format!("SELECT count(*) FROM t JOIN t AS u ON t.id = u.id LEFT JOIN LATERAL {first_two} ON true WHERE u.v < 200 AND s.v IS NOT NULL")), 397);
+    assert_eq!(count(&format!("SELECT count(*) FROM t AS u RIGHT JOIN t ON t.id = u.id LEFT JOIN LATERAL {first_two} ON true WHERE t.id < 200")), 398);
     assert_eq!(count("SELECT count((SELECT s.v FROM t AS s WHERE s.id < t.id ORDER BY s.id DESC LIMIT 1)) FROM t WHERE t.id < 200"), 199);
     assert_eq!(count("SELECT count(*) FROM t WHERE (SELECT s.v FROM t AS s WHERE s.id < t.id ORDER BY s.id DESC LIMIT 1) >= 0 AND t.id < 200"), 199);
     assert_eq!(count("SELECT count(*) FROM t LEFT JOIN t AS u ON t.id = u.id AND u.v > (SELECT s.v FROM t AS s WHERE s.id < t.id AND s.v < u.v ORDER BY s.id DESC LIMIT 1) WHERE t.id < 200"), 200);

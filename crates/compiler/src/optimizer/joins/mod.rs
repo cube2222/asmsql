@@ -275,7 +275,7 @@ impl Joins {
     /// Whether a query has no rows if there are none of this table.
     pub fn is_essential(&self, table: usize) -> bool {
         let is_full = self.links.iter().any(|link| link.kind == LinkKind::Full);
-        !is_full && self.links_around(self.tables[table].side).iter().all(|link| self.links[*link].kind == LinkKind::Semi)
+        !is_full && self.links_around(self.tables[table].side).all(|link| self.links[link].kind == LinkKind::Semi)
     }
 
     /// Whether rows of a table that are looked up in another one need a match there, or mustn't have one. `None` if this doesn't say

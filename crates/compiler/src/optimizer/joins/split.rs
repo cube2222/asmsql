@@ -55,23 +55,23 @@ impl Joins {
     }
 
     /// The links that a side is on the right of, from the inside out.
-    pub(super) fn links_around(&self, side: Side) -> Vec<usize> {
+    pub(super) fn links_around(&self, side: Side) -> impl Iterator<Item = usize> {
         links_around(&self.links, side)
     }
 }
 
-fn links_around(links: &[Link], side: Side) -> Vec<usize> {
-    std::iter::successors(side, |link| links[*link].outer).collect()
+fn links_around(links: &[Link], side: Side) -> impl Iterator<Item = usize> {
+    std::iter::successors(side, |link| links[*link].outer)
 }
 
 /// Whether there can be rows without one of a table on this side.
 fn can_be_missing(links: &[Link], side: Side) -> bool {
-    links.iter().any(|link| link.kind == LinkKind::Full) || links_around(links, side).iter().any(|link| links[*link].kind.adds_right())
+    links.iter().any(|link| link.kind == LinkKind::Full) || links_around(links, side).any(|link| links[link].kind.adds_right())
 }
 
 /// Whether rows of a table that have no match in another one, by a key that both have, are never needed.
 fn can_filter(links: &[Link], by: Side, other: Side) -> bool {
-    let (by, other) = (links_around(links, by), links_around(links, other));
+    let [by, other] = [by, other].map(|side| links_around(links, side).collect::<Vec<_>>());
     // Everything that one of them is on the right of, but the other one isn't.
     let mut only_by = by.iter().filter(|link| !other.contains(link));
     let mut only_other = other.iter().filter(|link| !by.contains(link));
@@ -107,7 +107,7 @@ impl Joins {
 
     /// Whether the rows of a table become a part of the result, and not only whether there are some that match.
     pub(crate) fn is_copied(&self, table: usize) -> bool {
-        self.links_around(self.tables[table].side).iter().all(|link| self.links[*link].kind.adds_right())
+        self.links_around(self.tables[table].side).all(|link| self.links[link].kind.adds_right())
     }
 
     /// The same for a table that's stored already. If nothing is needed of its rows anymore, and it makes no difference how often a row comes, it's enough
@@ -500,7 +500,7 @@ impl Split {
     fn is_nullable(&self, column: usize) -> bool {
         match self.columns[column] {
             ColumnOf::Table(table) => {
-                let is_missing = links_around(&self.links, self.tables[table].side).iter().any(|link| self.links[*link].kind.adds_right());
+                let is_missing = links_around(&self.links, self.tables[table].side).any(|link| self.links[link].kind.adds_right());
                 is_missing || self.tables[table].facts.of(column - self.tables[table].first).nullable
             }
             _ => false,
@@ -539,7 +539,7 @@ impl Split {
     /// Finds the keys of a link, and the tables that have them.
     fn connect(&mut self, number: usize) -> Splitting<()> {
         let (kind, outer) = (self.links[number].kind, self.links[number].outer);
-        let is_right = |split: &Split, table: usize| links_around(&split.links, split.tables[table].side).contains(&number);
+        let is_right = |split: &Split, table: usize| links_around(&split.links, split.tables[table].side).any(|link| link == number);
         // Each one with what it says about two things that are the same.
         let mut conditions: Vec<(Expr, Option<[(usize, Expr); 2]>)> = vec![];
         for condition in std::mem::take(&mut self.on[number]) {
@@ -553,7 +553,7 @@ impl Split {
             let is_on_right = match self.columns[column] {
                 ColumnOf::Table(_) => continue,
                 ColumnOf::Present(table) => is_right(self, table),
-                ColumnOf::Mark(link) => links_around(&self.links, self.links[link].outer).contains(&number),
+                ColumnOf::Mark(link) => links_around(&self.links, self.links[link].outer).any(|link| link == number),
                 _ => false,
             };
             return self.separate(&self.sides[number][is_on_right as usize]);
@@ -588,7 +588,7 @@ impl Split {
         for right in own {
             for left in (0..self.tables.len()).filter(|table| !is_right(self, *table)) {
                 // Other sides are only possible if they are below this one, and if rows without a match stay.
-                let around = links_around(&self.links, self.tables[left].side);
+                let around: Vec<usize> = links_around(&self.links, self.tables[left].side).collect();
                 let is_below = around.iter().take_while(|link| Some(**link) != outer).all(|link| self.links[*link].kind.adds_right());
                 let is_possible = self.tables[left].side == outer || matches!(kind, LinkKind::Left | LinkKind::Single) && is_below && (outer.is_none() || around.contains(&outer.unwrap()));
                 // Without a row there, nothing is looked up, so that must never be a match.

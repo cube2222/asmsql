@@ -66,8 +66,8 @@ impl<'a> Progress<'a> {
     pub fn is_ready(&self, link: usize) -> bool {
         let Joins { tables, links, .. } = self.joins;
         let others = self.unfinished().into_iter().filter(|table| tables[*table].side == Some(link));
-        let within = (0..links.len()).filter(|other| self.joins.links_around(links[*other].outer).contains(&link));
-        others.into_iter().all(|table| table == links[link].right) && within.into_iter().all(|other| self.done.contains(&other))
+        let mut left = (0..links.len()).filter(|other| !self.done.contains(other));
+        others.into_iter().all(|table| table == links[link].right) && !left.any(|other| self.joins.links_around(links[other].outer).any(|around| around == link))
     }
 
     /// The keys that a table has in common with those on the same side that aren't looked up from it.

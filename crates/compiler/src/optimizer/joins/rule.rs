@@ -21,7 +21,7 @@
 //! time than finding out more, the rule doesn't ask.
 
 use super::{Finished, Joins, LinkKind, Progress, Stage, independent};
-use std::{cmp::Reverse, collections::BTreeSet};
+use std::{cmp::Reverse, collections::{BTreeMap, BTreeSet}};
 
 /// The rows of a table that are left after its filter, and after looking them up in some finished tables. If the table is stored
 /// already, it's about these rows.
@@ -73,7 +73,7 @@ const READ: f64 = 1.0;
 
 /// A table that could be read next.
 struct Candidate {
-    /// Its filters are those that could also remove some rows.
+    /// Its filters are those that could also remove some rows, once somebody has [looked for them](Joins::find_filters).
     stage: Stage,
     /// Other filters, but one of those before removes all of these rows as well. Each with that one.
     covered: Vec<(usize, usize)>,
@@ -103,16 +103,25 @@ impl Progress<'_> {
         false
     }
 
-    /// The links that aren't done yet, and that only this table can do, because all others with their keys are looked up already. If several
-    /// could, but all of them are stored, one has to be read again for that. That's the one that was stored last.
-    fn own_links(&self, joins: &Joins, table: usize) -> Vec<usize> {
+    /// The links that aren't done yet and that only a single table can do, because all others with their keys are looked up already. For each of these tables. If
+    /// several could, but all of them are stored, one has to be read again for that. That's the one that was stored last.
+    fn own_links(&self, joins: &Joins) -> BTreeMap<usize, Vec<usize>> {
         let unfinished = self.unfinished();
-        let is_own = |link: &usize| {
-            let possible: Vec<usize> = joins.links[*link].left.iter().copied().filter(|left| unfinished.contains(left)).collect();
-            let are_stored = possible.iter().all(|table| self.waiting.contains(table));
-            possible == [table] || are_stored && self.waiting.iter().rfind(|table| possible.contains(table)) == Some(&table)
+        let owner = |link: usize| {
+            let possible: Vec<usize> = joins.links[link].left.iter().copied().filter(|left| unfinished.contains(left)).collect();
+            match possible[..] {
+                [only] => Some(only),
+                _ if possible.iter().all(|table| self.waiting.contains(table)) => self.waiting.iter().copied().rfind(|table| possible.contains(table)),
+                _ => None,
+            }
         };
-        (0..joins.links.len()).filter(|link| !self.done.contains(link)).filter(is_own).collect()
+        let mut own = BTreeMap::<usize, Vec<usize>>::new();
+        for link in (0..joins.links.len()).filter(|link| !self.done.contains(link)) {
+            if let Some(table) = owner(link) {
+                own.entry(table).or_default().push(link);
+            }
+        }
+        own
     }
 
     /// Whether a table was stored for a link, but another one with the same keys has done that since then. Nothing on its own side can look it up like that,
@@ -169,7 +178,8 @@ impl Joins {
 
     /// The candidate with the fewest rows left.
     fn next(&self, progress: &Progress, last: Option<usize>, finished: &[Finished], estimates: &dyn Estimates) -> Option<Stage> {
-        let (mut candidates, others) = self.candidates(progress, last);
+        let (mut candidates, mut others) = self.candidates(progress, last);
+        candidates.iter_mut().chain(&mut others).for_each(|candidate| self.find_filters(candidate, progress));
         let mut best = self.without_reading(&candidates, estimates);
         if best.is_none() {
             candidates.extend(few_per_key(others, candidates.is_empty(), estimates));
@@ -210,7 +220,7 @@ impl Joins {
         let candidates = if ready.is_empty() { others } else { ready };
         let rows = |candidate: &Candidate| self.tables[candidate.stage.table].facts.estimated_rows;
         let best = candidates.into_iter().min_by_key(|candidate| (candidate.then.is_some(), rows(candidate), Reverse(candidate.stage.keys.len())));
-        Some(Stage { filters: vec![], ..best?.stage })
+        Some(best?.stage)
     }
 
     /// The tables that can come next. First those whose keys are all in a single other table, so that its rows can be looked up from
@@ -218,7 +228,8 @@ impl Joins {
     /// several ways to do that.
     fn candidates(&self, progress: &Progress, last: Option<usize>) -> (Vec<Candidate>, Vec<Candidate>) {
         // Stored tables have to be read again if they have marks, or if only they can do some link.
-        let again = progress.waiting.iter().copied().filter(|table| progress.is_marked(*table) || !progress.own_links(self, *table).is_empty() || progress.is_left_over(*table));
+        let own_links = progress.own_links(self);
+        let again = progress.waiting.iter().copied().filter(|table| progress.is_marked(*table) || own_links.contains_key(table) || progress.is_left_over(*table));
         let left: Vec<usize> = progress.left.iter().copied().chain(again).collect::<BTreeSet<_>>().into_iter().collect();
         let (mut ready, mut with_less) = (vec![], vec![]);
         // Rows that only one side of a full join has don't have these keys, so nothing can be compared later.
@@ -226,7 +237,8 @@ impl Joins {
         let candidate = |table: usize, keys: BTreeSet<usize>| self.candidate(table, keys, None, &left, progress);
         for &table in &left {
             let side = self.tables[table].side;
-            let own: Vec<usize> = progress.own_links(self, table).into_iter().filter(|link| left.contains(&self.links[*link].right)).collect();
+            let own_links = own_links.get(&table).map_or(&[][..], |links| links);
+            let own: Vec<usize> = own_links.iter().copied().filter(|link| left.contains(&self.links[*link].right)).collect();
             if own.is_empty() {
                 let others: Vec<usize> = left.iter().copied().filter(|other| *other != table && self.tables[*other].side == side).collect();
                 let root = side.filter(|link| self.links[*link].right == table);
@@ -240,8 +252,8 @@ impl Joins {
                 }
                 let shared = self.shared(table, others.iter().copied());
                 // The table with the keys of a side is the last one there, and the same goes for the only one that can do a full join.
-                let is_full = |link: usize| self.links[link].kind == LinkKind::Full;
-                if root.is_some() || progress.own_links(self, table).into_iter().any(is_full) {
+                let is_full = |link: &usize| self.links[*link].kind == LinkKind::Full;
+                if root.is_some() || own_links.iter().any(is_full) {
                     continue;
                 } else if others.iter().any(|other| shared.is_subset(&self.keys_of(*other))) {
                     ready.push(candidate(table, shared));
@@ -262,7 +274,7 @@ impl Joins {
                 // A full join also has to be the end.
                 let is_full = |other: &usize| *other != link && !progress.done.contains(other) && self.links[*other].kind == LinkKind::Full;
                 let has_others = left.len() > 2 || (0..self.links.len()).any(|other| is_full(&other));
-                if left.iter().any(|other| *other != right && self.links_around(self.tables[*other].side).contains(&link)) {
+                if left.iter().any(|other| *other != right && self.links_around(self.tables[*other].side).any(|around| around == link)) {
                     continue;
                 }
                 match (is_stored(link), kind) {
@@ -304,15 +316,19 @@ impl Joins {
             let is_ready = Some(other) != marks && (!left.contains(&other) || is_end);
             is_ready && (is_end || !link.is_some_and(|link| self.has_rest_of_rows(link, table)))
         });
-        let (mut filters, mut covered) = (vec![], vec![]);
+        Candidate { stage: Stage { table, again, lookups, filters: vec![], keys, marks }, covered: vec![], then: None }
+    }
+
+    /// The stored tables that could filter a candidate. With many tables, that takes long, so it's only for the next stage.
+    fn find_filters(&self, Candidate { stage, covered, .. }: &mut Candidate, progress: &Progress) {
+        let Stage { table, again, lookups, filters, .. } = stage;
         // Later ones have often been filtered by earlier ones.
-        for stage in progress.all_stored().iter().rev().filter(|stage| !again && !lookups.contains(&stage.table) && progress.can_filter(table, stage)) {
-            match lookups.iter().chain(&filters).find(|table| progress.covers(**table, stage)) {
-                Some(by) => covered.push((stage.table, *by)),
-                None => filters.push(stage.table),
+        for stored in progress.all_stored().iter().rev().filter(|stored| !*again && !lookups.contains(&stored.table) && progress.can_filter(*table, stored)) {
+            match lookups.iter().chain(&*filters).find(|table| progress.covers(**table, stored)) {
+                Some(by) => covered.push((stored.table, *by)),
+                None => filters.push(stored.table),
             }
         }
-        Candidate { stage: Stage { table, again, lookups, filters, keys, marks }, covered, then: None }
     }
 
     /// The filters that remove enough rows, or that make it faster to remove them.

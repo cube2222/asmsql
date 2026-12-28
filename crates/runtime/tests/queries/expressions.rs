@@ -1759,6 +1759,19 @@ fn only_rows_that_pass_can_fail() {
     }
 }
 
+/// If no date of the table is late enough for a result, that's only an error if a row needs it. The first date after these is the number 0.
+#[test]
+fn dates_that_are_all_too_early() {
+    let columns = [("k", MemoryColumn::typed(Type::Int32, &[1, 2, 3])), ("d", MemoryColumn::typed(Type::Date, &[-3, -2, -1]))];
+    let earlier = "(d - INTERVAL '187788083 months')";
+    // No row passes this, but that isn't known before.
+    assert_eq!(row(&columns, &format!("SELECT count(*), max({earlier}) FROM t WHERE k * k = 3")).unwrap(), ["0", "NULL"]);
+    assert_eq!(row(&columns, &format!("SELECT max(CASE WHEN k * k = 3 THEN {earlier} END) FROM t")).unwrap(), ["NULL"]);
+    for k in 1..=3 {
+        assert!(matches!(row(&columns, &format!("SELECT max({earlier}) FROM t WHERE k * k = {}", k * k)), Err(Compiler(OutOfRange))));
+    }
+}
+
 /// Without its sign, the smallest number with 32 bits needs more of them.
 #[test]
 fn the_smallest_number_without_its_sign() {

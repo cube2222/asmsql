@@ -446,8 +446,8 @@ impl Calculator<'_> {
     /// result could be, if nothing was cut off.
     pub fn limit(&mut self, lanes: Lanes, exact: Exact, check: Check, active: Active) -> Lanes {
         let limits = Bounds::new(check.min, check.max);
-        if !limits.contains(0) {
-            // Everything below relies on 0 being fine.
+        if limits.min >= 0 || limits.max < 0 {
+            // Everything below relies on 0 being fine, and on a lower limit that's negative, because its distance from the smallest number has no room otherwise.
             let is_narrow = exact.fits(NARROW);
             for (op, limit) in [(Comparison::Lt, limits.min), (Comparison::Gt, limits.max)] {
                 let wrong = self.compare(op, [lanes, Lanes::Constant(limit)], is_narrow);

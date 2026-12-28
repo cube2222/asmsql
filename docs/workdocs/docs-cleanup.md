@@ -5,7 +5,7 @@
 **What's left,** in two steps, so that agents don't edit the same files (agreed with Kuba on 2026-12-28):
 
 1. **Architecture pages:** done, all five of them.
-2. **Empty [docs/old](../old),** once all pages are done. Each old note has exactly one agent, which compares it with the finished pages. Findings that are useful elsewhere go to a new file in `research`, with their sources. Loose ideas go to the main agent, for [ideas.md](../ideas.md). Then the note is deleted.
+2. **Empty [docs/old](../old).** Each old note has exactly one agent, by the rules [below](#how-to-empty-docsold).
 
 ## How to write a page
 
@@ -39,6 +39,36 @@ The sample is the page on [joins and subqueries](../architecture/joins-and-subqu
 - Link to [clarifications.md](../clarifications.md) for decisions, and to other pages for their topics, instead of repeating them. No links to `docs/old`, because it will be gone.
 
 **Sources for the architecture pages:** the old status described the first three slices, how a morsel is processed, how nulls work, and known limits. It's still in the history: `jj file show -r 014ea129 current_status.md`. The log is there as well: `jj file show -r 014ea129 log.md`.
+
+## How to empty docs/old
+
+Each agent has the notes of one topic, and writes only the new files in its row. Their names are fixed, so that others can link to them. If there's not enough for a file, it isn't written.
+
+| Topic | Workspace | Old notes | New files |
+|---|---|---|---|
+| Generating code | `json` | `20261223-compiling-queries`, `20261223-fast-fnv-lessons`, `20261223-first-slice-results`, `20261223-prototype-results`, `20261223-2025-asm-compiler-prototype`, `20261224-expressions-results`, `20261224-functions-plan`, `20261225-more-functions-plan`, `20261225-json-type-plan`, `20261225-codebase-review` | `research/20261228-generating-code.md` |
+| Reading files | `json-type` | `20261223-execution-and-io`, `20261223-file-formats`, `20261223-files-on-s3`, `20261223-snappy-experiments`, `20261224-json-and-csv-plan`, `20261224-strings-and-floats-plan`, `20261224-strings-to-csv-results`, `20261225-zstd-plan`, `20261226-safe-parquet-plan` | `research/20261228-file-formats.md`, `research/20261228-reading-files.md` (with decompressing), `research/20261228-s3.md` |
+| Grouping and sorting | `distinct` | `20261223-grouping-results`, `20261223-sorting-results`, `20261223-graviton-results`, `20261224-distinct-plan`, `20261225-windows-and-rollup-plan`, `20261225-string-agg-plan`, `20261225-lists-plan` | `research/20261228-grouping-and-sorting.md`, `research/20261228-graviton.md` (with the memory allocator) |
+| Joins and subqueries | `joins` | `20261224-joins-plan`, `20261225-subqueries-plan`, `20261225-recursive-plan` | `research/20261228-joins-and-subqueries.md` |
+| Planning | `order` | `20261223-query-optimizer`, `20261223-operators-architecture`, `20261225-optimizer-plan`, `20261225-union-plan`, `20261226-stored-results` | `research/20261228-planning.md`, `workdocs/stored-results.md` |
+
+**What to keep,** in the new files:
+
+- **Facts about the world:** what papers, specifications and other engines say, how files, S3 and CPUs behave, always with the link to the source.
+- **Measurements that explain a choice** that somebody may question again, with the date and the machine.
+- **What was tried and dropped,** with the reason and the numbers, so that nobody tries it again without knowing.
+- **Open questions.**
+
+**What goes:** how something was built, plans that are done, how far something was, benchmark results that newer ones have replaced, and everything that's already in the [architecture pages](../architecture), [clarifications.md](../clarifications.md), [sql-semantics.md](../sql-semantics.md), [benchmarks.md](../benchmarks.md), [references.md](../references.md) or [other_engine_bugs.md](../other_engine_bugs.md). When in doubt, leave it out: the old notes stay in the history.
+
+**How:**
+
+1. Read each note as a whole, and the architecture page on its topic. The lists [below](#what-to-keep-from-the-old-notes) are a start, but not complete.
+2. Write the new files, sorted by topic and not by note. At most about 2,000 words each. Simple, natural English. Say what was measured and what's a guess. Old notes can be wrong about our code, so check that before you repeat it, or leave it out.
+3. Links go to sources, or to files that stay. Never to `docs/old`.
+4. Delete the old notes of this topic, and only these.
+
+**Files that several agents would have to change stay as they are.** The main agent changes them afterwards, from the reports: loose ideas for `ideas.md`, facts for `sql-semantics.md`, open work for the action plan, and links to old notes that have to point somewhere else, also in comments in the code.
 
 ## What to keep from the old notes
 

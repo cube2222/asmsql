@@ -6,7 +6,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 **The machine has 8 cores and 32 GB since 2026-12-28.** Everything after step 1 waits until Kuba says so.
 
-**Running now:** step 1, the whole suite.
+**Running now:** step 1, the whole suite. And five subagents empty `docs/old`, by the rules in the [workdoc](workdocs/docs-cleanup.md#how-to-empty-docsold), in the workspaces `json`, `json-type`, `distinct`, `joins` and `order`.
 
 **The state of `main`:** it has everything that's finished. But the whole test suite last passed at `0bed351b`. Since then, only the affected tests ran on each merge, and nothing ran on the last four pieces together: the memory of the Parquet reader, fewer threads if memory is scarce, `array_agg(DISTINCT x)` in any order, and the stored results of DuckDB.
 

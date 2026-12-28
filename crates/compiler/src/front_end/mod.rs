@@ -194,12 +194,9 @@ impl<'a> Clauses<'a> {
         self.select.selection.iter().flat_map(conjuncts).collect()
     }
 
-    /// The conditions that joins can already use for the tables that they have so far. With some outer joins, rows can also come without
-    /// these tables, so that all conditions have to wait.
+    /// The conditions that joins can already use for the tables that they have so far. Those on the left of a `RIGHT` or `FULL JOIN` don't get them, because rows can also
+    /// come without these tables.
     fn early_filters(&self) -> Vec<EarlyFilter<'a>> {
-        if !self.from.always_has_first_tables() {
-            return vec![];
-        }
         // A name without a table could also be a column of a table that comes later.
         let is_outer = |name: &ast::Expr| match name {
             ast::Expr::Identifier(_) => false,

@@ -22,6 +22,7 @@ Bugs that we came across in other engines and libraries while testing ours.
 | [`date_trunc` of a date in a comparison](#comparing-a-date-with-date_trunc-leaves-out-rows) | DuckDB | Rows are missing | [Fixed](https://github.com/duckdb/duckdb/issues/28527), after 2.0.1 |
 | [`extract` from nanoseconds in a condition](#comparing-the-year-of-a-timestamp-with-nanoseconds-is-always-true) | DuckDB | Too many rows, or none | [Fixed](https://github.com/duckdb/duckdb/pull/29079), after 2.0.1 |
 | [Subquery in the condition of an outer join](#a-subquery-in-the-condition-of-an-outer-join-breaks-the-next-join) | DuckDB | Wrong values, or an internal error | [Fixed](https://github.com/duckdb/duckdb/issues/27717), after 2.0.1 |
+| [`SEMI JOIN` by a range](#nulls-get-lost-in-a-semi-join-by-a-range) | DuckDB | Other values where something is null | [Fixed](https://github.com/duckdb/duckdb/pull/29769), after 2.0.1 |
 | [`NaN` in Parquet files from PyArrow](#nan-in-parquet-files-from-pyarrow) | Both | Wrong rows, wrong `max` | Open: [DuckDB](https://github.com/duckdb/duckdb/issues/25521), [DataFusion](https://github.com/apache/datafusion/issues/15812) |
 | [`ASOF RIGHT JOIN` and `ASOF FULL JOIN`](#asof-right-join-loses-rows-or-never-ends) | DuckDB | Rows are missing, or it never ends | [Fixed](https://github.com/duckdb/duckdb/pull/29769), after 2.0.1 |
 | [`LIMIT` with the same grouping twice](#limit-is-ignored-if-there-are-more-groups-than-rows) | DuckDB | Too many rows | None found |
@@ -95,6 +96,21 @@ SELECT count(*) FROM t a LEFT JOIN t b ON a.x IN (SELECT x FROM t) JOIN t c ON a
 - **After the error,** the database has to be opened again.
 - **Found:** 2026-12-28, by our random joins. They only have such a condition in the last join now.
 - **Issue:** [#27717](https://github.com/duckdb/duckdb/issues/27717), closed. The fixes are from [2026-11-09](https://github.com/duckdb/duckdb/pull/28260) and [2026-11-19](https://github.com/duckdb/duckdb/pull/29067) and marked for 2.0, but 2.0.1 still has the bug.
+
+### Nulls get lost in a `SEMI JOIN` by a range
+
+DuckDB:
+
+```sql
+CREATE TABLE a AS SELECT i AS x FROM range(5) r(i);
+CREATE TABLE b AS SELECT i AS x, NULL::INTEGER AS y FROM range(9) r(i);
+SELECT b.* FROM b SEMI JOIN a ON b.x BETWEEN a.x AND a.x + 1 AND a.x + b.x <> 3;
+-- (5, -2147483648), (4, -2147483648) and so on. All of y should be null
+```
+
+- **When:** the condition has two inequalities between the tables, and another part that isn't a comparison of one side with the other. A null in a text can print as a byte that isn't valid UTF-8. `EXISTS`, `ANTI JOIN` and `JOIN` are right.
+- **Found:** 2026-12-28, by our random joins. They don't have such a condition for `SEMI JOIN` and `ANTI JOIN` anymore, because the same version can also [lose or add rows](https://github.com/h4nsmuller/duckdb/pull/26) there.
+- **Issue:** none, but there's a [description](https://github.com/h4nsmuller/duckdb/pull/25) with the cause. The fix is a part of [#29769](https://github.com/duckdb/duckdb/pull/29769), from 2026-12-04.
 
 ### `NaN` in Parquet files from PyArrow
 

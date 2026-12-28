@@ -396,7 +396,8 @@ fn random_tree(sizes: &[Size], joins: usize, next: &mut usize, random: &mut Rand
                 _ => format!("{left}.{a} = {right}.{b}"),
             });
         }
-        if random.below(5) == 0 && all.rows * other.rows < 1e6 {
+        let is_by_pairs = random.below(5) == 0 && all.rows * other.rows < 1e6;
+        if is_by_pairs {
             let (a, b) = (random.pick(&["i", "l", "m", "v"]), random.pick(&["i", "l", "m", "v"]));
             on = vec![match random.below(if can_have_in { 17 } else { 15 }) {
                 // Only about one of the sides, so it says for each row whether it matches all of the other side or none.
@@ -454,6 +455,11 @@ fn random_tree(sizes: &[Size], joins: usize, next: &mut usize, random: &mut Rand
                 22 => is_nullable(&texts[0], &texts[1], random),
                 _ => format!("{left}.n IS NOT NULL"),
             });
+        }
+        // DuckDB gets these wrong if they have both a range and another condition, but no key. See docs/other_engine_bugs.md.
+        let has_range = on.iter().any(|condition| condition.contains(" AND "));
+        if is_by_pairs && has_range && ["SEMI JOIN", "ANTI JOIN"].contains(kind) {
+            on.truncate(1);
         }
         let is_plain = random.below(6) == 0 && all.names.len() == 1 && other.names.len() == 1;
         let on = if is_plain { "USING (i)".into() } else { format!("ON {}", on.join(" AND ")) };
@@ -829,7 +835,8 @@ fn query_in_time(name: &str, engine: &Engine, sql: &str) -> Option<runtime::Resu
 
 /// Those with at most 100,000 rows. The others take too long, and all of their rows would be in memory several times.
 fn with_few_rows(asked: Vec<Asked>, setup: &str) -> Vec<Asked> {
-    let counts = expected(setup, &asked.iter().map(|asked| format!("SELECT count(*) FROM ({})", asked.all())).collect::<Vec<_>>());
+    let counts = results(setup, &asked.iter().map(|asked| format!("SELECT count(*) FROM ({})", asked.all())).collect::<Vec<_>>());
+    let (asked, counts) = that_duckdb_can_run(asked, counts, |asked| asked.all());
     let is_small = |count: &[Row]| matches!(count[0][0], Some(Cell::Number(..=100_000)));
     asked.into_iter().zip(&counts).filter(|(_, count)| is_small(count)).map(|(asked, _)| asked).collect()
 }
@@ -936,7 +943,7 @@ fn check_random(name: &str, sets: u64, query: &dyn Fn(&[Size], &mut Random) -> J
         let asked = std::env::var("JOIN_SQL").map_or(asked, |sql| vec![Asked::AnyOrder(sql)]);
         let asked = with_few_rows(asked, &setup);
         let results = results(&setup, &asked.iter().map(|asked| asked.all().clone()).collect::<Vec<_>>());
-        let expected: Vec<Vec<Row>> = results.into_iter().zip(&asked).map(|(rows, asked)| rows.unwrap_or_else(|error| panic!("{}: {error}", asked.all()))).collect();
+        let (asked, expected) = that_duckdb_can_run(asked, results, |asked| asked.all());
         rows += expected.iter().map(|rows| rows.len()).sum::<usize>();
         empty += expected.iter().filter(|rows| rows.is_empty()).count();
         let mut engines = joining_engines(seed);
@@ -1132,7 +1139,9 @@ fn aggregates_over_ranges() {
                 }
             }
         }).collect();
-        let expected = expected(&setup, &queries);
+        let results = results(&setup, &queries);
+        let (queries, mut expected) = that_duckdb_can_run(queries, results, |query| query);
+        expected.iter_mut().for_each(|rows| rows.sort());
         found += expected.iter().map(|rows| rows.len()).sum::<usize>();
         let default = JoinOptions::default();
         let options = [
@@ -1275,7 +1284,7 @@ fn joins_over_all_sources() {
     let asked = with_few_rows(asked, &setup);
     assert!(asked.len() > 10, "only {} queries", asked.len());
     let results = results(&setup, &asked.iter().map(|asked| asked.all().clone()).collect::<Vec<_>>());
-    let expected: Vec<Vec<Row>> = results.into_iter().map(|rows| rows.unwrap()).collect();
+    let (asked, expected) = that_duckdb_can_run(asked, results, |asked| asked.all());
     for round in 0..6 {
         let mut engines = joining_engines(round);
         for (_, engine) in &mut engines {

@@ -665,6 +665,30 @@ pub fn duckdb(script: &str) -> String {
     output
 }
 
+/// How many seconds DuckDB may take for a query. Most take a few milliseconds, but a random one can have billions of pairs.
+const MOST_SECONDS: usize = 30;
+
+/// Whether it has given up because of that.
+pub fn is_too_slow(rows: &Result<Vec<Row>, String>) -> bool {
+    rows.as_ref().is_err_and(|error| error.contains("Query exceeded maximum execution time"))
+}
+
+/// The queries that DuckDB can run, with their rows. The ones that are too slow or stop it are left out, but there may only be a few of them. All others have to work.
+pub fn that_duckdb_can_run<T>(queries: Vec<T>, results: Vec<Result<Vec<Row>, String>>, sql: impl Fn(&T) -> &str) -> (Vec<T>, Vec<Vec<Row>>) {
+    let count = queries.len();
+    let left = queries.into_iter().zip(results).filter(|(_, rows)| !is_too_slow(rows) && !rows.as_ref().is_err_and(|error| error.starts_with(STOPPED)));
+    let (queries, rows): (Vec<T>, Vec<Vec<Row>>) = left.map(|(query, rows)| {
+        let rows = rows.unwrap_or_else(|error| panic!("{}: {error}", sql(&query)));
+        (query, rows)
+    }).unzip();
+    let left_out = count - queries.len();
+    if left_out > 0 {
+        println!("{left_out} of {count} queries are left out, because they take DuckDB more than {MOST_SECONDS} seconds or stop it");
+    }
+    assert!(left_out <= 1 + count / 20, "{left_out} of {count} queries take DuckDB too long or stop it");
+    (queries, rows)
+}
+
 /// Returns the errors as well, and goes on after them.
 fn duckdb_with_errors(script: &str) -> (String, String) {
     let mut child = Command::new("duckdb")
@@ -676,7 +700,7 @@ fn duckdb_with_errors(script: &str) -> (String, String) {
         .unwrap();
     let mut input = child.stdin.take().unwrap();
     // Several tests run at the same time, and each of them can start this. A random query can also be so large that it would fill the disk.
-    let script = &format!("SET TimeZone = 'UTC';\nSET threads = 1;\nSET memory_limit = '2GB';\nSET max_temp_directory_size = '1GB';\n{script}");
+    let script = &format!("SET TimeZone = 'UTC';\nSET threads = 1;\nSET memory_limit = '2GB';\nSET max_temp_directory_size = '1GB';\nSET max_execution_time = {MOST_SECONDS}000;\n{script}");
     // Both sides would wait for each other if nobody reads the output meanwhile.
     let output = std::thread::scope(|scope| {
         scope.spawn(move || input.write_all(script.as_bytes()).unwrap());
@@ -826,20 +850,38 @@ pub fn rows_of(output: &str) -> Vec<Row> {
     records(output).into_iter().map(|record| record.iter().map(|text| cell(text)).collect()).collect()
 }
 
+/// How the error of a query starts after which DuckDB can't go on.
+const STOPPED: &str = "DuckDB has stopped: ";
+
 /// What DuckDB prints for each query, or its error.
 pub fn outputs(setup: &str, queries: &[String]) -> Vec<Result<String, String>> {
+    let mut results = vec![];
+    while results.len() < queries.len() {
+        results.extend(outputs_until_stopped(setup, &queries[results.len()..]));
+    }
+    results
+}
+
+/// The same, but a query that stops it is the last one: after some of its internal errors, a database can't be used anymore.
+fn outputs_until_stopped(setup: &str, queries: &[String]) -> Vec<Result<String, String>> {
     const END: &str = "end of a query";
     // Marks the end of each query in the results as well as in the errors.
     let script: String = queries.iter().map(|q| format!("{q};\nSELECT '{END}';\nSELECT error('{END}');\n")).collect();
     let (output, errors) = duckdb_with_errors(&format!("{setup}{script}"));
     let (output_end, error_end) = (format!("{END}\n"), format!("Invalid Input Error: {END}\n"));
     let last = errors.lines().last().unwrap_or_default().to_string();
+    let is_unusable = errors.contains("database has been invalidated");
+    let complete = output.matches(&output_end).count().min(errors.matches(&error_end).count());
     let (outputs, errors) = (output.split_terminator(&output_end), errors.split_terminator(&error_end));
-    let results: Vec<_> = outputs
+    let mut results: Vec<_> = outputs
         .zip(errors)
+        .take(complete)
         .map(|(output, error)| if error.trim().is_empty() { Ok(output.to_string()) } else { Err(error.trim().to_string()) })
         .collect();
-    assert_eq!(results.len(), queries.len(), "DuckDB has stopped: {last}");
+    if complete < queries.len() {
+        assert!(is_unusable, "{STOPPED}{last}");
+        results.push(Err(format!("{STOPPED}{last}")));
+    }
     results
 }
 

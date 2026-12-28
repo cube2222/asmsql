@@ -58,6 +58,8 @@ What Kuba agrees to moves to [clarifications.md](../clarifications.md), and this
 - **`strptime` and `to_date` need texts that fit the format as a whole.** PostgreSQL ignores what comes after the date, and takes missing parts as the first ones, which hides mistakes. DuckDB does the same as we do.
 - **`to_char`, `to_date` and `to_timestamp` take both kinds of formats:** with a `%`, it's one as in C, such as `%Y-%m-%d`, and otherwise one as in PostgreSQL, such as `YYYY-MM-DD`.
 - **`YYYY-MM-DDTHH24:MI` gives `2024-03-05T16:06`.** PostgreSQL takes the `TH` in there as an ending, as in `5th`, and prints `2024-03-05THH24:06`.
+- **An `ASOF JOIN` stores the left table if the right one has at least 32 times as many rows.** That takes far less memory, such as 170 instead of 554 MB for 1,000 trades and 10M prices. Close to that limit, it takes about 1.3 times the CPU time, for less than half of the memory.
+- **A constant counts as the time in an `ASOF JOIN` if it has a name,** such as `p.day <= a.cutoff` where `cutoff` is the same for all rows. `p.day <= DATE '2024-01-01'` stays an error, as in DuckDB.
 
 ## Waiting for Kuba
 

@@ -208,6 +208,31 @@ The queries with 25 and 100 results read `orders`, and all others `lineitem`. (G
 
 **Searching a whole page at once** for `LIKE '%google%'` was only about 8% faster than text by text. (M4, 2026-12-23)
 
+### Series
+
+**`generate_series` between two constants never needs memory.** Its rows are `start + number * step`, so a filter or a join turns into a range of row numbers, and all others are never made. With ends that depend on a row, it's like `unnest`, but the values are calculated from three numbers and not stored.
+
+**With months, each value depends on the one before:** 2024-01-31, 02-29, 03-29. But once the day is at most the 28th, every month has it, and then only the number of the month changes. So four values can be made at once, and how many there are is known. One value after the other took 43 ns each. For 6.8 million of them, that and sharing few rows among more threads made it five times as fast (270 to 51 ms).
+
+Graviton5 with 8 cores, TPC-H at scale factor 1, the best of five in turns with DuckDB 2.0.1, while others used the machine (2026-12-28):
+
+| | DuckDB | Ours |
+|---|---|---|
+| `sum(i)` of a billion values | 996 ms | 85 ms |
+| `WHERE i % 7 = 3`, a billion values | 4,585 ms | 177 ms |
+| `GROUP BY i % 1000`, a billion values | 9,139 ms | 399 ms |
+| `WHERE i BETWEEN 5000 AND 5010`, of a billion | 1,267 ms | 1.0 ms |
+| Joined with 25 numbers, of a billion | 1,777 ms | 1.5 ms |
+| Which of 6 million numbers aren't in `orders` | 115 ms | 11.5 ms |
+| `orders` for each day in 40 years | 34 ms | 18 ms |
+| Lines on the way on each day, 99 million values | 510 ms | 90 ms |
+| All months between the first and last order of each customer | 114 ms | 51 ms |
+| `generate_series(1, l_linenumber)` for 6 million rows | 76 ms | 24 ms |
+
+### Hashes
+
+`hash` runs with SIMD in the pipeline, with the hash that groups use, and `md5` has a kernel of its own. For all lines of TPC-H, measured in the same way: `max(md5(l_comment))` takes 158 ms, and 250 in DuckDB. `max(hash(...))` takes 9.5 against 21 ms for a number, 19 against 42 for three of them, and 24 against 71 for `l_comment`.
+
 ## Patterns that are calculated
 
 Such as `path NOT LIKE '%,' || id || ',%'`, or `s ~ p` with a pattern from another table. Of the 4,717 SQLStorm queries that we may read, 17 have such a `LIKE`. All of them look for a value of another table anywhere in a text. None uses `~`. We finish 16 of the 17, and the last one isn't supported because of its recursion.

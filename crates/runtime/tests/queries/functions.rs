@@ -293,10 +293,12 @@ fn joined_text() {
         ("SELECT DISTINCT 'the same' FROM t GROUP BY n HAVING ('h' || n) <> 'h1'", "the same"),
         ("SELECT count(DISTINCT 'n' || (n // 2)) FROM t", "4"),
         ("SELECT 'n' || sum(n) FROM t WHERE n < 0", "NULL"),
+        // Only the rows of the result count.
+        ("SELECT 'n' || (n * 2) FROM t ORDER BY n LIMIT 1", "n2"),
     ] {
         assert_eq!(list(sql).unwrap(), expected, "{sql}");
     }
-    for sql in ["SELECT 'n' || (n * 2) FROM t", "SELECT CASE WHEN n < 5 THEN 'n' || (n * 2) ELSE '' END, n * 2 FROM t", "SELECT n * 2, CASE WHEN n < 5 THEN 'n' || (n * 2) ELSE '' END FROM t", "SELECT count(*) FROM t WHERE ('n' || (n * 2)) = 'n2'", "SELECT 'n' || (max(n) + 1) FROM t", "SELECT 'n' || (n * 2) FROM t ORDER BY n LIMIT 1"] {
+    for sql in ["SELECT 'n' || (n * 2) FROM t", "SELECT CASE WHEN n < 5 THEN 'n' || (n * 2) ELSE '' END, n * 2 FROM t", "SELECT n * 2, CASE WHEN n < 5 THEN 'n' || (n * 2) ELSE '' END FROM t", "SELECT count(*) FROM t WHERE ('n' || (n * 2)) = 'n2'", "SELECT 'n' || (max(n) + 1) FROM t", "SELECT 'n' || (n * 2) AS s FROM t ORDER BY s LIMIT 1"] {
         assert!(matches!(list(sql), Err(Error::Compiler(compiler::Error::OutOfRange))), "{sql}");
     }
 }

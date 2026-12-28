@@ -1,6 +1,6 @@
 # Strings, floats, functions, JSON and CSV: results
 
-**There are [newer results](20261225-benchmark-results.md) for all of this,** with joins, subqueries and more. This note is still the place for how JSON, CSV and strings got faster.
+**There are [newer results](../benchmarks.md) for all of this,** with joins, subqueries and more. This note is still the place for how JSON, CSV and strings got faster.
 
 How fast everything is that was built on 2026-12-24, and whether older queries got slower. All of it was measured on the evening of that day on a Graviton5 with 4 cores and 16 GB of memory (`m9g.xlarge`), with nothing else running. **The M4 and the Graviton5 with 8 cores are still missing,** so these numbers can't be compared with those in other notes.
 

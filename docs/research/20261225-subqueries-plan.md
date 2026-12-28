@@ -249,7 +249,7 @@ Steps 3 and 4 only have to know the smallest and largest supplier of each order,
   - **Only errors count that an outer row needs,** as for [conditions](20261224-expressions-results.md#rules-for-errors). Otherwise, it would depend on our choices for speed whether a query fails.
   - **How:** if a subquery fails, it runs again with the general method, so only for values that outer rows really have. Only if that fails as well, the query does. So queries that don't fail pay nothing for this.
   - **Speed comes first.** (Kuba) This rule fits that, because it allows every filter, and never needs a check for each row. If it ever stands in the way of something faster, the rule goes.
-  - **The other two aren't consistent here.** DuckDB fails, but not if there's also a condition such as `k < 50`, which it can move into the subquery. ([Bugs](other_engine_bugs.md#errors-that-no-row-needs))
+  - **The other two aren't consistent here.** DuckDB fails, but not if there's also a condition such as `k < 50`, which it can move into the subquery. ([Bugs](../other_engine_bugs.md#errors-that-no-row-needs))
 - **A single value with several rows** is an error. If it doesn't depend on the outer query, that's always the case, even if no row needs the value. Both other engines do the same.
 
 ### What the other two do

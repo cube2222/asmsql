@@ -5,7 +5,7 @@ What PostgreSQL, DuckDB, DataFusion and we do where SQL leaves room, or where en
 - **Kuba's decisions** are in [clarifications.md](clarifications.md#what-sql-means). Everything else here is our own choice, and can change.
 - **A cell in bold** means that a query from PostgreSQL runs with us as well, but quietly returns something else.
 - **Tried with** PostgreSQL 18.7 (locale `C.UTF-8`), DuckDB 2.0.1 and DataFusion 56.0.0. `scripts/semantics/compare.py` runs most of it in all four, last on 2026-12-28. What needs special files was tried by hand on 2026-12-24.
-- **Where another engine is simply wrong,** it's in the [list of bugs](research/other_engine_bugs.md).
+- **Where another engine is simply wrong,** it's in the [list of bugs](other_engine_bugs.md).
 
 ## Order and names
 

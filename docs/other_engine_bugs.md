@@ -1,12 +1,12 @@
 # Bugs in other engines
 
-Bugs that we came across in other engines and libraries while testing ours. It's a living list, so it has no date in its name. (Kuba suggested it on 2026-12-24)
+Bugs that we came across in other engines and libraries while testing ours.
 
 - **What belongs here:** wrong results, crashes, and errors where a valid query should work. Each one with the shortest query that shows it, and the version.
-- **What doesn't:** where engines simply made another choice. That's in the [note on semantics](../sql-semantics.md).
+- **What doesn't:** where engines simply made another choice. That's in the [note on semantics](sql-semantics.md).
 - **None of them are reported yet,** and we haven't searched whether others did.
 
-All were tried again on 2026-12-24, with DuckDB 2.0.1 and DataFusion 56.0.0, unless noted otherwise.
+All were found with DuckDB 2.0.1 and DataFusion 56.0.0, on 2026-12-24 or the day that's noted.
 
 ## DuckDB
 
@@ -40,7 +40,7 @@ SELECT regexp_replace('aéb', '\B', '-');
 
 ### `NaN` in Parquet files from PyArrow
 
-A file from PyArrow with the values 1, 2, 3 and `NaN`. The footer says that the largest value is 3, and [doesn't mention](20261223-file-formats.md#floats-in-the-footer) the `NaN`:
+A file from PyArrow with the values 1, 2, 3 and `NaN`. The footer says that the largest value is 3, and [doesn't mention](research/20261223-file-formats.md#floats-in-the-footer) the `NaN`:
 
 | | DuckDB | DataFusion | Without using the footer |
 |---|---|---|---|
@@ -48,7 +48,7 @@ A file from PyArrow with the values 1, 2, 3 and `NaN`. The footer says that the 
 | `count(*)` with `x < 100` | **4** | 3 | 3 |
 | `max(x)` | 3 | 3 | `NaN` |
 
-Parquet's specification says that readers shouldn't rely on these bounds when they look for `NaN`. We do the same as the others for filters, [on purpose](../sql-semantics.md#floats), but not for `max`.
+Parquet's specification says that readers shouldn't rely on these bounds when they look for `NaN`. We do the same as the others for filters, [on purpose](sql-semantics.md#floats), but not for `max`.
 
 ### Comparing nanoseconds with a date that's far away fails
 
@@ -70,7 +70,7 @@ No row of `o` has 99, so nothing has to be divided by 0. With `WHERE k < 50` at 
 
 ### Parquet files with differences that are too wide
 
-For 32-bit columns, `DELTA_BINARY_PACKED` should store differences with at most 32 bits, and let them wrap around. DuckDB writes up to 33. Readers that follow the specification strictly can't read such files. ([More](20261223-file-formats.md#delta-packed-integers), found on 2026-12-23)
+For 32-bit columns, `DELTA_BINARY_PACKED` should store differences with at most 32 bits, and let them wrap around. DuckDB writes up to 33. Readers that follow the specification strictly can't read such files. ([More](research/20261223-file-formats.md#delta-packed-integers), found on 2026-12-23)
 
 ### An aggregate that isn't used can cause an internal error
 
@@ -155,4 +155,4 @@ Both rows have `x`. In the one for the total, it should be null, as in PostgreSQ
 
 ## Libraries that write Parquet files
 
-What Java's `parquet-java` gets wrong is in the [note on file formats](20261223-file-formats.md#what-writers-and-readers-get-wrong). We only know that from its source code, and from comments in Arrow's.
+What Java's `parquet-java` gets wrong is in the [note on file formats](research/20261223-file-formats.md#what-writers-and-readers-get-wrong). We only know that from its source code, and from comments in Arrow's.

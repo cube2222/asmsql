@@ -10,9 +10,9 @@ Whenever I ask you to write down research notes, make sure to make them human-re
 
 Be very proactive about correcting misconceptions or mistakes you discover in our research notes. Make sure every file you put into ./docs/research/ is prefixed with the creation date, like ./docs/research/20261223-file-name.md
 
-Whenever you read a paper, article or piece of documentation and it influences our reasoning at all, add it to ./docs/research/references.md: a link with its title, and a short note on the takeaway or what we used it for. Also say so if you only read the abstract or parts of it. This file is a living list, so it has no date prefix.
+Whenever you read a paper, article or piece of documentation and it influences our reasoning at all, add it to ./docs/references.md: a link with its title, and a short note on the takeaway or what we used it for. Also say so if you only read the abstract or parts of it. This file is a living list, so it has no date prefix.
 
-Whenever you do a major rearchitecture of the codebase (layout, code architecture, etc.), add it to ./docs/research/rearchitectures.md: the date, and one or two sentences on what changed and why. Only major ones, and check the list when evaluating a new one. This file has no date prefix either.
+Whenever you do a major rearchitecture of the codebase (layout, code architecture, etc.), add it to ./docs/rearchitectures.md: the date, and one or two sentences on what changed and why. Only major ones, and check the list when evaluating a new one. This file has no date prefix either.
 
 Our goal is to surpass the state of the art, not just to research it and adhere to it. So for everything we design, first find out what the best engines and papers do, and why. Then look for what we can do better. This should include (though not be limited to) considering adaptive approaches: decide while a query runs from live statistics, try alternatives on a small part of the data, and change course if something else is faster. But don't stay limited to that and try other ways to surpass the sota too. We also compile code for exactly what a query needs, and can afford much more implementation work than others. Plans should say where we go further than others, and measurements should show whether it worked.
 
@@ -32,8 +32,8 @@ Agents only edit this section. A new rule replaces an old one where possible.
 - `docs/clarifications.md`: all of Kuba's explicit decisions, and nothing else. Approving a design means its direction and what was discussed, not each line of it.
 - `docs/workdocs/`: one document for each piece of work, from its design until it's merged.
 - `docs/architecture/`: how the most important parts work, up to date and concise. New pages are rare.
-- `docs/research/`: what we found out, as facts with their sources. Bugs in other engines go into `other_engine_bugs.md`.
-- `docs/sql-semantics.md`: where SQL engines disagree, and what we do. It's kept up to date.
+- `docs/research/`: what we found out, as facts with their sources.
+- Kept up to date: `docs/sql-semantics.md` (where SQL engines disagree, and what we do), `docs/benchmarks.md` (only the newest results), `docs/other_engine_bugs.md`, `docs/references.md` and `docs/rearchitectures.md`.
 - `docs/ideas.md`: loose ideas, one line each. New ones go to Kuba in chat first.
 - `docs/development.md`: commands, measuring, data and machines.
 - `docs/features.md` only changes when Kuba asks for it.

@@ -2,7 +2,7 @@
 
 Kuba asked for this plan on 2026-12-25, and to go beyond what others do instead of only following them.
 
-**Status:** Kuba agreed to the second version on 2026-12-25. It's done since 2026-12-27. Step 6 needed nothing more: a part of it came with step 4, and [larger samples](20261223-query-optimizer.md#tried-larger-samples) don't pay off. What exists is in the [optimizer note](20261223-query-optimizer.md#what-exists), and what it brings in the [results](20261225-benchmark-results.md#after-the-first-half-of-the-optimizer). So far, there's only an [experiment](#what-its-worth) that isn't merged. The design is from Claude, unless it says something else.
+**Status:** Kuba agreed to the second version on 2026-12-25. It's done since 2026-12-27. Step 6 needed nothing more: a part of it came with step 4, and [larger samples](20261223-query-optimizer.md#tried-larger-samples) don't pay off. What exists is in the [optimizer note](20261223-query-optimizer.md#what-exists), and what it brings in the [results](../benchmarks.md). So far, there's only an [experiment](#what-its-worth) that isn't merged. The design is from Claude, unless it says something else.
 
 ## In short
 
@@ -11,7 +11,7 @@ Kuba asked for this plan on 2026-12-25, and to go beyond what others do instead 
 - **A wrong decision must stay cheap.** Trying something may cost a few percent, and never more.
 - **How long planning may take depends on the query.** Up to 1 or 2 ms are mostly fine if the query gains more than that (Kuba), and a query of 10 s can get much more.
 - **Sources say what they can do.** Files are cheap to read twice, but a remote PostgreSQL isn't. So no decision may rely on that without asking.
-- **It's tested on 44,000 queries that we didn't write,** from [SQLStorm](#how-we-dont-overfit), most of which we never look at. A first sample on a busy machine looked bad, with 27 of 108 queries slower than in DuckDB. On a quiet one, with windows and `string_agg`, it's [5% of 859](20261225-benchmark-results.md#on-queries-that-weve-never-seen), and 3% are more than 1.5x slower. So what's left are a few large gaps, of up to 80x.
+- **It's tested on 44,000 queries that we didn't write,** from [SQLStorm](#how-we-dont-overfit), most of which we never look at. A first sample on a busy machine looked bad, with 27 of 108 queries slower than in DuckDB. On a quiet one, with windows and `string_agg`, it's [5% of 859](../benchmarks.md#on-queries-that-weve-never-seen), and 3% are more than 1.5x slower. So what's left are a few large gaps, of up to 80x.
 
 ## Why now
 
@@ -31,7 +31,7 @@ We tried 304 random queries from SQLStorm on 2026-12-25, over the data of TPC-H,
 
 **A second sample,** later on the same day, with the script and 400 other queries: 175 run, and 166 were compared, now with all values. 153 return the same. The other 13 have a `LIMIT`, where both can be right if several rows are equal, so that has to be checked again. We were slower in 14% of them. But DuckDB had little memory in that run, so this isn't better proof than the first one.
 
-**Four open queries where DuckDB is much faster.** Three are from 317 with `string_agg` or new functions that an agent ran on 2026-12-26. 18 of them took us too long, but in the other 15, DuckDB was slower, or failed as well. The last one is from the [careful benchmark](20261225-benchmark-results.md#on-queries-that-weve-never-seen):
+**Four open queries where DuckDB is much faster.** Three are from 317 with `string_agg` or new functions that an agent ran on 2026-12-26. 18 of them took us too long, but in the other 15, DuckDB was slower, or failed as well. The last one is from the [careful benchmark](../benchmarks.md#on-queries-that-weve-never-seen):
 
 | | DuckDB | Ours | Why, from reading the query |
 |---|---|---|---|
@@ -51,7 +51,7 @@ LEFT JOIN (SELECT k, sum(...) FROM a JOIN b ... GROUP BY k) AS t ON t.k IN (SELE
 
 The condition of the `LEFT JOIN` is only about its right side. So it could filter `t` before the join, which makes no difference for the result. Where the time goes, nobody has looked at yet.
 
-**A third sample, on a quiet machine,** shows a better picture: on 2026-12-26, we were slower in only 5% of 859 queries, and 3.1 times as fast [on average](20261225-benchmark-results.md#on-queries-that-weve-never-seen). So the optimizer is less urgent than it looked, but the few large gaps are still there.
+**A third sample, on a quiet machine,** shows a better picture: on 2026-12-26, we were slower in only 5% of 859 queries, and 3.1 times as fast [on average](../benchmarks.md#on-queries-that-weve-never-seen). So the optimizer is less urgent than it looked, but the few large gaps are still there.
 
 **What was missing on 2026-12-25,** counted in the 4,713 [open queries](#how-we-dont-overfit), where one can miss several:
 

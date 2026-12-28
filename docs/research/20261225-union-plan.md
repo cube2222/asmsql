@@ -9,7 +9,7 @@ Kuba asked for `UNION` on 2026-12-25, and agreed that `INTERSECT` and `EXCEPT` c
 DuckDB 2.0.1 and DataFusion 56.0.0 agree on nearly all of this (tried on 2026-12-25), so we do the same:
 
 - **`UNION ALL`** returns the rows of all queries one after the other. **`UNION`** returns each different row once, where null is equal to null, 0 to -0, and `NaN` to itself.
-- **`INTERSECT` and `EXCEPT`** also return each different row once. With **`ALL`**, it counts how often a row is in both. If it's in the first query 3 times and in the second one twice, `INTERSECT ALL` returns it 2 times, and `EXCEPT ALL` once. DataFusion [gets this wrong](other_engine_bugs.md#datafusion).
+- **`INTERSECT` and `EXCEPT`** also return each different row once. With **`ALL`**, it counts how often a row is in both. If it's in the first query 3 times and in the second one twice, `INTERSECT ALL` returns it 2 times, and `EXCEPT ALL` once. DataFusion [gets this wrong](../other_engine_bugs.md#datafusion).
 - **`INTERSECT` comes before the others,** which go from left to right. Brackets change that, and queries in brackets can have their own `ORDER BY` and `LIMIT`.
 - **`ORDER BY` and `LIMIT` at the end** are for the whole result, and use the names of the first query.
 - **Types** are combined for each column: `INTEGER` with `BIGINT`, whole numbers with decimals and floats, and dates with timestamps. A null fits everything. A different number of columns is an error.

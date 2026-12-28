@@ -653,8 +653,8 @@ pub enum MadeOf {
     Parts {
         /// The most bytes that a row can have, not counting those that come from other text.
         bytes: usize,
-        /// The positions of the columns with that, each of them as often as it can be a part of it.
-        texts: Vec<usize>,
+        /// For each part that comes from other text, the positions of the columns that it can be. It's only one of them in each row.
+        texts: Vec<Vec<usize>>,
     },
     /// Its kernel runs after the pipeline.
     Function(RowFunction),

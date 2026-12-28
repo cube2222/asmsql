@@ -62,14 +62,18 @@ impl Table<'_> {
                 made.push(TextPart::Number { value: values[0], ty: number.ty, optional: *number != part });
                 continue;
             }
-            // For constants, it's simpler to count all of them.
+            let (mut longest, mut columns) = (0, vec![]);
             for text in alternatives(&part) {
                 match &text.kind {
-                    ExprKind::Text(text) => bytes += text.bytes().len(),
+                    ExprKind::Text(text) => longest = longest.max(text.bytes().len()),
                     ExprKind::Null => {}
-                    _ => texts.push(self.column(text)),
+                    _ => columns.push(self.column(text)),
                 }
             }
+            columns.sort();
+            columns.dedup();
+            texts.extend((!columns.is_empty()).then_some(columns));
+            bytes += longest;
             made.push(TextPart::Text([values[0], values[1]]));
         }
         steps.push(Step::Concat { parts: made });

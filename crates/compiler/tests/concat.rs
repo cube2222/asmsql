@@ -59,6 +59,12 @@ fn range<T>(slice: &[T]) -> Range<usize> {
     range.start as usize..range.end as usize
 }
 
+/// Where the constants of an expression are.
+fn constants_of(expr: &Expr) -> Vec<Range<usize>> {
+    let own = if let ExprKind::Text(text) = &expr.kind { Some(text.memory()) } else { None };
+    own.into_iter().chain(expr.parts().into_iter().flat_map(constants_of)).collect()
+}
+
 /// Runs a query with a single column of text, and returns that in all rows.
 fn run(expr: &str, data: &[Data], pool: Pool, interprets: bool) -> Option<Vec<Option<Vec<u8>>>> {
     let rows = data[0].values.len();
@@ -90,7 +96,8 @@ fn run(expr: &str, data: &[Data], pool: Pool, interprets: bool) -> Option<Vec<Op
     let nulls = data.iter().any(|data| data.values.contains(&None));
     let batches: Vec<ColumnBatch> = inputs.iter().map(|(values, valid, _)| ColumnBatch { values: values.as_ptr(), valid: if nulls { valid.as_ptr() } else { null() } }).collect();
 
-    let longest = |column: &usize| (0..rows).map(|row| data[columns[*column].number].text(row).map_or(0, |text| text.len())).sum::<usize>();
+    let len = |column: &usize, row: usize| data[columns[*column].number].text(row).map_or(0, |text| text.len());
+    let longest = |part: &Vec<usize>| (0..rows).map(|row| part.iter().map(|column| len(column, row)).max().unwrap()).sum::<usize>();
     let size = bytes * rows + texts.iter().map(longest).sum::<usize>() + CONCAT_SLACK;
     let (mut strings, mut output, mut valid) = (vec![0xee; size], vec![[0u64; 2]; rows], vec![u64::MAX; rows.div_ceil(64)]);
     let (strings_at, output_at) = (strings.as_mut_ptr(), output.as_mut_ptr());
@@ -103,6 +110,7 @@ fn run(expr: &str, data: &[Data], pool: Pool, interprets: bool) -> Option<Vec<Op
         let mut memory: Vec<Range<usize>> = inputs.iter().flat_map(|(values, valid, strings)| [range(values), range(valid), range(strings)]).collect();
         memory.extend([range(&batches), range(&strings), range(&output), range(&valid), range(std::slice::from_ref(&state))]);
         memory.extend(constants());
+        memory.extend(constants_of(&made.expr));
         unsafe { function.interpret(&arguments, &memory) }
     } else {
         unsafe { Kernel::new(&function).function::<PipelineFn>()(batches.as_ptr().cast(), rows, (&raw mut state).cast()) }
@@ -259,6 +267,21 @@ fn values_outside_of_their_bounds() {
     }
 }
 
+/// A `CASE` within the text needs room for the longest of its values, and not for all of them together.
+#[test]
+fn room_for_one_of_several_texts() {
+    let columns = [Column::any(Type::Int32, true), Column::any(Type::Text, true), Column::any(Type::Text, true)];
+    let schema = Schema::new(["n", "s", "t"].map(String::from).iter(), Facts::exact(10, columns.to_vec()));
+    let sql = "SELECT CASE n WHEN 1 THEN s WHEN 2 THEN t WHEN 3 THEN 'abc' WHEN 4 THEN 'a longer text' WHEN 5 THEN s END || '!' || s FROM t";
+    let query = parse(sql, |_| Ok::<_, Error>(schema.clone())).unwrap();
+    let pipelines = Pipelines::new(&query.plan, u32::MAX).unwrap();
+    let columns = &pipelines.scan.columns;
+    let made = columns.iter().find_map(|column| column.made.as_ref()).unwrap();
+    let MadeOf::Parts { bytes, texts } = &made.how else { unreachable!("it's put together") };
+    let texts: Vec<Vec<usize>> = texts.iter().map(|part| part.iter().map(|column| columns[*column].number).collect()).collect();
+    assert_eq!((*bytes, texts), ("a longer text!".len(), vec![vec![1, 2], vec![1]]));
+}
+
 #[test]
 fn several_parts() {
     let mut random = Random(4);
@@ -288,5 +311,13 @@ fn several_parts() {
         let of = |row: usize| parts.iter().map(|part| text_of(part, row)).collect::<Vec<Option<Vec<u8>>>>();
         check(&names.join(" || "), &data, &|row| of(row).into_iter().collect::<Option<Vec<_>>>().map(|parts| parts.concat()), &mut random);
         check(&format!("concat({})", names.join(", ")), &data, &|row| Some(of(row).into_iter().flatten().collect::<Vec<_>>().concat()), &mut random);
+        // One of several texts. `run` checks that there's only room for the longest one.
+        let is_text = |part: &&Result<usize, Vec<u8>>| part.as_ref().map_or(true, |column| data[*column].ty == Type::Text);
+        let last = Ok(data.len() - 1);
+        let texts: Vec<_> = parts.iter().filter(is_text).chain([&last]).collect();
+        let [first, second] = [(); 2].map(|_| random.pick(&texts));
+        let picked = |row: usize| if data[0].values[row].is_none() { first } else { second };
+        let expr = format!("CASE WHEN n0 IS NULL THEN {} ELSE {} END || '-' || (n0 IS NULL)", part(first), part(second));
+        check(&expr, &data, &|row| text_of(picked(row), row).map(|text| [&text[..], b"-", data[0].values[row].is_none().to_string().as_bytes()].concat()), &mut random);
     }
 }

@@ -881,12 +881,16 @@ impl<'a> Batch<'a> {
         let results = values.as_mut_ptr();
         let (output, width) = match &made.how {
             MadeOf::Parts { bytes, texts } => {
-                let len = |of: &usize, rows: Range<usize>| {
-                    let ColumnBatch { values, valid } = columns[*of];
-                    let is_valid = |row: usize| valid.is_null() || unsafe { *valid.add(row / 8) } >> (row % 8) & 1 == 1;
-                    rows.filter(|row| is_valid(*row)).map(|row| unsafe { &*values.cast::<Text>().add(row) }.len()).sum::<usize>()
+                let len = |of: usize, row: usize| {
+                    let ColumnBatch { values, valid } = columns[of];
+                    let is_valid = valid.is_null() || unsafe { *valid.add(row / 8) } >> (row % 8) & 1 == 1;
+                    if is_valid { unsafe { &*values.cast::<Text>().add(row) }.len() } else { 0 }
                 };
-                let all = |rows: Range<usize>| bytes * rows.len() + texts.iter().map(|of| len(of, rows.clone())).sum::<usize>();
+                let part = |of: &Vec<usize>, rows: Range<usize>| match of[..] {
+                    [only] => rows.map(|row| len(only, row)).sum::<usize>(),
+                    _ => rows.map(|row| of.iter().map(|of| len(*of, row)).max().unwrap_or(0)).sum(),
+                };
+                let all = |rows: Range<usize>| bytes * rows.len() + texts.iter().map(|of| part(of, rows.clone())).sum::<usize>();
                 let bytes = all(0..count);
                 if bytes > LONGEST_TEXT && (0..count).any(|row| all(row..row + 1) > LONGEST_TEXT) {
                     return Err(Error::TextTooLong);

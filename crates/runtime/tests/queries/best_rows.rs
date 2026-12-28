@@ -5,7 +5,7 @@
 
 use crate::{common::*, memory::table, subqueries::compare_rewritten};
 use compiler::Error;
-use runtime::{Engine, Type};
+use runtime::{Engine, Filtering, GroupOptions, Optimization, OptimizerOptions, Options, Strategy, Type};
 
 /// A call, and what's the same in DuckDB.
 fn random_call(columns: &[TestColumn], random: &mut Random) -> (String, String) {
@@ -149,7 +149,7 @@ fn unsupported_calls() {
 /// A better row can come again and again, and its text has to be copied each time. That must not take more and more memory.
 #[test]
 fn texts_that_are_replaced_all_the_time() {
-    use runtime::{MemoryColumn, MemoryTable, Options};
+    use runtime::{MemoryColumn, MemoryTable};
     const ROWS: usize = 300_000;
     let texts: Vec<Option<String>> = (0..ROWS).map(|row| Some(format!("{row} is the number of this row, {}", "and so on ".repeat(row % 10)))).collect();
     let numbers = |number: &dyn Fn(usize) -> i64| MemoryColumn::nullable(Type::Int64, &(0..ROWS).map(|row| Some(number(row))).collect::<Vec<_>>());
@@ -165,4 +165,90 @@ fn texts_that_are_replaced_all_the_time() {
         assert_eq!(row[..], [key.to_string(), text.clone(), text + "!"]);
     }
     assert_eq!(rows.len(), 5);
+}
+
+// ---- The first row of each partition ----
+
+/// `row_number() = 1` in all kinds of ways, or the same with `DISTINCT ON`. The second one is only for tables, because the window function goes by the place in there.
+fn first_row_of_each(columns: &[TestColumn], random: &mut Random) -> String {
+    let name = |random: &mut Random| random.pick(columns).name.clone();
+    let list = |count: usize, random: &mut Random| (0..count).map(|_| name(random)).collect::<Vec<_>>().join(", ");
+    let partition = match random.below(6) {
+        0 => random.pick(&["id % 700", "id // 3", "id", "small32_some + 1", "upper(randomvarchar_never)"]).to_string(),
+        count => list(1 + count % 2, random),
+    };
+    let order: Vec<String> = (0..random.below(4)).map(|_| {
+        let key = match random.below(5) {
+            0 => "small32_none % 10".to_string(),
+            1 => "length(randomvarchar_never)".into(),
+            _ => name(random),
+        };
+        format!("{key}{}{}", random.pick(&["", " DESC"]), random.pick(&["", " NULLS FIRST", " NULLS LAST"]))
+    }).collect();
+    let order = if order.is_empty() { String::new() } else { format!(" ORDER BY {}", order.join(", ")) };
+    let kept = match random.below(6) {
+        0 => format!("{}, small32_none + 1 AS e, coalesce(extremevarchar_some, '-') || '!' AS f, {partition}", list(2, random)),
+        1 => "*".into(),
+        count => list(count * count, random),
+    };
+    let filter = random.pick(&["", "", " WHERE id % 5 <> 1", " WHERE small32_some > 20", " WHERE id < 0", " WHERE randomvarchar_never > 'b' AND id > 7"]);
+    let number = format!("row_number() OVER (PARTITION BY {partition}{order})");
+    let first = random.pick(&["n = 1", "n <= 1", "n < 2", "n = 1 AND id % 3 > 0", "n = 1 AND (small32_some > 0 OR n > 5)"]);
+    match random.below(8) {
+        0 | 1 => format!("SELECT {kept} FROM t{filter} QUALIFY {}", first.replace("n ", &format!("{number} "))),
+        2 => format!("SELECT id, {kept}, {number} AS n FROM t{filter} QUALIFY {first}"),
+        3 => format!("SELECT * FROM (SELECT *, {number} AS n FROM t{filter}) AS w WHERE {first}"),
+        4 => format!("SELECT count(*), max(id), sum(n) FROM (SELECT id, small32_some, {number} AS n FROM t{filter}) AS w WHERE {first}"),
+        5 => format!("SELECT w.*, u.id FROM (SELECT id AS i, small32_some, {number} AS n FROM t{filter}) AS w JOIN t AS u ON w.i = u.id + 1 WHERE {}", first.replace("id %", "u.id %").replace("small32_some >", "w.small32_some >")),
+        6 => format!("SELECT id, {kept} FROM t{filter} QUALIFY {} ORDER BY id DESC LIMIT 7", first.replace("n ", &format!("{number} "))),
+        _ => format!("SELECT DISTINCT ON ({partition}) id, {} FROM t{filter}{order}", list(3, random)),
+    }
+}
+
+/// Everything about a result, also which kind of zero a float is. The order of the rows doesn't count.
+fn exact_rows(engine: &Engine, sql: &str) -> Vec<String> {
+    let result = engine.query(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+    let mut rows: Vec<String> = result.rows.iter().map(|row| row.map(|value| format!("{value:?}")).collect::<Vec<_>>().join("|")).collect();
+    rows.sort();
+    rows
+}
+
+/// Groups find the same rows as the window function, which sorts, whether they keep all of a row or only its place.
+#[test]
+fn groups_find_the_same_rows_as_sorting() {
+    let seed = std::env::var("BEST_SEED").map_or(1, |seed| seed.parse().unwrap());
+    let tables: u64 = std::env::var("BEST_TABLES").map_or(6, |count| count.parse().unwrap());
+    let optimizer = |without: &[Optimization], most_kept: usize| OptimizerOptions { without: without.iter().copied().collect(), most_kept: Some(most_kept), ..Default::default() };
+    let groups = |hash_mask: u32, strategy: Strategy| GroupOptions { hash_mask, strategy, table_size: 0, ..Default::default() };
+    let mut compared = 0;
+    for seed in seed..seed + tables {
+        let mut random = Random(seed ^ 55);
+        let rows = *random.pick(&[1, 2, 300, 3000, 9000]);
+        let mut columns = columns(rows, seed);
+        columns.push(TestColumn::new("id", Type::Int64, (0..rows as i64).map(Some).collect(), false));
+        let engine = |optimizer, groups, filtering| {
+            let mut engine = Engine::new(Options { threads: 3, optimizer, groups, filtering, ..Default::default() });
+            engine.add("t", table(&columns));
+            engine
+        };
+        let sorts = engine(optimizer(&[Optimization::BestRows], 0), GroupOptions::default(), Filtering::Adaptive);
+        let others = [
+            ("keeps rows", engine(optimizer(&[], usize::MAX), GroupOptions::default(), Filtering::Adaptive)),
+            ("keeps places", engine(optimizer(&[], 0), GroupOptions::default(), Filtering::Adaptive)),
+            ("keeps rows, tiny tables, filters first", engine(optimizer(&[], usize::MAX), groups(u32::MAX, Strategy::Adaptive), Filtering::First)),
+            ("keeps places, always direct, filters first", engine(optimizer(&[], 0), groups(0xc0fc_0000, Strategy::Partition), Filtering::First)),
+            ("keeps places, tiny tables, filters together", engine(optimizer(&[], 0), groups(u32::MAX, Strategy::Aggregate), Filtering::Together)),
+        ];
+        for _ in 0..60 {
+            let query = first_row_of_each(&columns, &mut random);
+            let expected = exact_rows(&sorts, &query);
+            for (name, engine) in &others {
+                let rows = exact_rows(engine, &query);
+                let differs = rows.iter().zip(&expected).position(|(own, expected)| own != expected).unwrap_or(rows.len().min(expected.len()));
+                assert!(rows == expected, "{name}, seed {seed}: {query}: {} rows instead of {}, and row {differs} is {:?} instead of {:?}", rows.len(), expected.len(), rows.get(differs), expected.get(differs));
+                compared += 1;
+            }
+        }
+    }
+    println!("compared {compared} results");
 }

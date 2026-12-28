@@ -112,6 +112,10 @@ impl Planner<'_> {
 fn add<'a>(origin: &'a Origin, facts: &'a Facts, columns: BTreeSet<usize>, conditions: Vec<Expr>, only_matched: bool, all: &mut Vec<NeedsOfTable<'a>>) {
     let sides = match origin {
         Origin::Union { sides, .. } => sides,
+        Origin::Chosen(chosen) => {
+            add(&chosen.by, &chosen.places, BTreeSet::from([0]), vec![], false, all);
+            return add(&chosen.of, facts, columns, conditions, only_matched, all);
+        }
         Origin::Unnested(of) => {
             // Conditions about the values say nothing about the rows. But all lists are needed, because they decide how often each row comes.
             let rows = of.side.columns.len();

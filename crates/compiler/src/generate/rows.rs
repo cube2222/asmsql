@@ -178,6 +178,8 @@ struct Generator<'a> {
     buffer: Option<(Var<P>, Var<X>)>,
     /// Of the first row in the table.
     place: Option<Var<X>>,
+    /// The numbers of the rows that are left.
+    left: Option<Var<P>>,
     /// For the texts of groups.
     pieces: Option<Pieces>,
     /// Where new strings go.
@@ -257,7 +259,8 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
         far: pointer(f, offset_of!(GroupState, far_pieces)),
         shift: number(f, offset_of!(GroupState, piece_shift)),
     });
-    let place = uses(|s| matches!(s, Step::Place(_) | Step::AppendText { .. } | Step::OnlyPiece { .. } | Step::OnlyShort { .. })).then(|| number(f, offset_of!(GroupState, place)));
+    let place = uses(|s| matches!(s, Step::Place { .. } | Step::AppendText { .. } | Step::OnlyPiece { .. } | Step::OnlyShort { .. })).then(|| number(f, offset_of!(GroupState, place)));
+    let rows_left = uses(|s| matches!(s, Step::Place { is_left: true, .. })).then(|| pointer(f, offset_of!(GroupState, left)));
     let strings = uses(|s| matches!(s, Step::Concat { .. })).then(|| pointer(f, offset_of!(GroupState, strings)));
     let valid = uses(|s| matches!(s, Step::Concat { .. } | Step::Valid(_))).then(|| {
         let none = f.mov_x_imm(0);
@@ -345,7 +348,7 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
         }
     }
     let mut g = Generator {
-        f, steps, bounds, layout, made, state, columns, position, numbered, table, search, partitions, partition, new_texts, better_texts, output, buffer, place, pieces, strings, valid, bound, cells, values,
+        f, steps, bounds, layout, made, state, columns, position, numbered, table, search, partitions, partition, new_texts, better_texts, output, buffer, place, left: rows_left, pieces, strings, valid, bound, cells, values,
         vectors: HashMap::new(), next, after_if: None, failures,
     };
     let last_filter = steps.iter().rposition(|s| matches!(s, Step::Keep(_) | Step::KeepBest { .. } | Step::KeepPartition { .. }));
@@ -564,9 +567,14 @@ impl Generator<'_> {
                 let Position::Batch { index, hashes: Some(hashes), .. } = self.position else { unreachable!("only rows have a buffered hash") };
                 (out, some(f.ldr_w_at(hashes, index)))
             }
-            Step::Place(out) => {
+            Step::Place { out, is_left: false } => {
                 let place = self.place_of_row();
                 (out, some(place.fixed()))
+            }
+            Step::Place { out, is_left: true } => {
+                let (Position::Batch { row, .. }, Some(left)) = (&self.position, self.left) else { unreachable!("only rows of a table can be left") };
+                let row = f.ldr_w_at(left, *row);
+                (out, some(f.add_x(self.place.expect("it's needed"), row)))
             }
             Step::Field { out, field } => {
                 let (Position::Group(group) | Position::Pointer { row: group, .. } | Position::Slot { row: group, .. } | Position::Numbered { row: group, .. }) = self.position else { unreachable!("rows of a batch have no fields") };

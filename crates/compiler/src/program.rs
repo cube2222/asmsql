@@ -81,6 +81,8 @@ pub enum Origin {
     Union { sides: Vec<Side>, compared: Option<Compared> },
     /// The rows of a table, once for each value of a list.
     Unnested(Box<Unnested>),
+    /// Only some rows of a table.
+    Chosen(Box<Chosen>),
     /// Rows that are a part of the statement.
     Constants(Arc<Constants>),
     /// All rounds of a subquery that uses itself.
@@ -132,6 +134,17 @@ pub struct Unnested {
     pub keeps_rows: bool,
     /// Counted from 1.
     pub has_place: bool,
+}
+
+/// Rows of a table for which another query has found out that they are the only ones that are needed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Chosen {
+    /// A table of the statement, or a stored result, so that it's the same each time.
+    pub of: Origin,
+    /// The first column of this has the [places](crate::ExprKind::Place) of the rows, each of them once.
+    pub by: Origin,
+    /// What's known about that.
+    pub places: Facts,
 }
 
 /// Which rows of two sides make a difference, for `INTERSECT` and `EXCEPT`. Going by all of their columns but the first one, which only says
@@ -252,6 +265,7 @@ impl Origin {
                 Rounds::SoFar { next: round, .. } => [*next].into_iter().chain(*round).collect(),
             },
             Origin::Unnested(of) => of.side.origin.queries(),
+            Origin::Chosen(chosen) => [chosen.of.queries(), chosen.by.queries()].concat(),
             _ => vec![],
         }
     }
@@ -263,6 +277,7 @@ impl Origin {
             Origin::Union { sides, .. } => sides.iter().flat_map(|side| side.origin.stored()).collect(),
             Origin::Recursion(Recursion { rounds: Rounds::SoFar { all, last, .. }, .. }) => vec![*all, *last],
             Origin::Unnested(of) => of.side.origin.stored(),
+            Origin::Chosen(chosen) => [chosen.of.stored(), chosen.by.stored()].concat(),
             _ => vec![],
         }
     }
@@ -281,6 +296,12 @@ impl Origin {
         match self {
             Origin::Union { sides, .. } => sides.iter_mut().for_each(|side| side.origin.for_each(&mut side.facts, change)),
             Origin::Unnested(of) => of.side.origin.for_each(&mut of.side.facts, change),
+            Origin::Chosen(chosen) => {
+                chosen.of.for_each(facts, change);
+                chosen.by.for_each(&mut chosen.places, change);
+                facts.most_rows = facts.most_rows.min(chosen.places.most_rows);
+                facts.estimated_rows = facts.estimated_rows.min(chosen.places.estimated_rows);
+            }
             _ => {}
         }
         change(self, facts);

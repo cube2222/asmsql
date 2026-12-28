@@ -231,6 +231,8 @@ struct Expressions<'a> {
     parses: bool,
     /// Numbers that were used before. They are used again, also where a failure matters in other rows.
     earlier: Vec<Expr>,
+    /// Whether these are about groups.
+    are_groups: bool,
 }
 
 impl Expressions<'_> {
@@ -241,7 +243,7 @@ impl Expressions<'_> {
         if columns.is_empty() {
             columns.push(Expr::constant(1, Type::Int32));
         }
-        Expressions { random, columns, floats, exact: vec![], texts, parses: false, earlier: vec![] }
+        Expressions { random, columns, floats, exact: vec![], texts, parses: false, earlier: vec![], are_groups: false }
     }
 
     fn over_table<'a>(random: &'a mut Random, schema: &Schema) -> Expressions<'a> {
@@ -502,6 +504,21 @@ impl Expressions<'_> {
         }
     }
 
+    /// Several of these can be about the same row.
+    fn best_row(&mut self) -> Aggregate {
+        let value = self.output();
+        let is_simple = self.random.chance(40);
+        let keys = if is_simple { 0 } else { 1 + self.random.below(2) };
+        let mut order: Vec<SortKey> = (0..keys).map(|_| SortKey { expr: self.output(), descending: self.random.chance(50), nulls_first: self.random.chance(30) }).collect();
+        if self.are_groups {
+            // All of them have the same place, and they come in any order.
+            order.extend([&self.columns[..], &self.floats, &self.texts].concat().into_iter().map(|expr| SortKey { expr, descending: false, nulls_first: false }));
+        }
+        order.push(SortKey { expr: Expr::place(), descending: self.random.chance(30), nulls_first: false });
+        let when = if self.random.chance(30) { Some(self.condition(1).as_filter()) } else { None };
+        Aggregate::Best(Box::new(BestRow { value, order, when }))
+    }
+
     /// Sometimes only of distinct values.
     fn any_aggregate(&mut self) -> Aggregate {
         if !self.texts.is_empty() && self.random.chance(20) {
@@ -511,6 +528,9 @@ impl Expressions<'_> {
                 text = Expr::of_row(RowFunction::List { of: text.ty, kind: lists::ListRow::Item }, vec![text]);
             }
             return Aggregate::Concat(Box::new(TextOfRows { text, separator: ConstantText::new(SEPARATOR), is_distinct: false, order: vec![] }));
+        }
+        if self.random.chance(15) {
+            return self.best_row();
         }
         let aggregate = self.aggregate();
         let can_be_distinct = matches!(aggregate, Aggregate::Count(_) | Aggregate::Sum(_) | Aggregate::Average(_) | Aggregate::Spread { .. });
@@ -564,7 +584,7 @@ fn plan(random: &mut Random, schema: &Schema, grouped: bool) -> Plan {
     let missing = (!sets.is_empty()).then_some(Type::Int32);
     let types: Vec<Type> = keys.iter().map(|k| k.ty).chain(missing).chain(aggregates.iter().map(|a| a.ty())).collect();
     let mut plan = Plan::Aggregate { input, keys, sets, aggregates };
-    let mut groups = Expressions::new(random, types.into_iter());
+    let mut groups = Expressions { are_groups: true, ..Expressions::new(random, types.into_iter()) };
     if groups.random.chance(50) {
         plan = Plan::Filter { input: Box::new(plan), predicate: groups.condition(2) };
     }
@@ -700,6 +720,8 @@ struct Batch {
     data: Vec<Data>,
     columns: Vec<ColumnBatch>,
     rows: usize,
+    /// If rows were filtered out before, the numbers that the others had.
+    left: Vec<u32>,
 }
 
 impl Batch {
@@ -754,7 +776,7 @@ impl Batch {
 
     fn of(data: Vec<Data>, rows: usize) -> Batch {
         let columns = data.iter().map(|d| ColumnBatch { values: d.values[1..].as_ptr(), valid: d.valid.as_ptr() }).collect();
-        Batch { data, columns, rows }
+        Batch { data, columns, rows, left: vec![] }
     }
 
     /// Only these rows.
@@ -765,7 +787,8 @@ impl Batch {
 
     /// Runs the filters on their own. Returns the rows that are left, or what went wrong.
     fn filtered(&self, pipelines: &Pipelines, nulls: bool, bound: &[u64], random: &mut Random) -> std::result::Result<Batch, u64> {
-        let mut left = self.some(&(0..self.rows as u32).collect::<Vec<_>>(), &pipelines.scan.columns, random);
+        let mut numbers: Vec<u32> = (0..self.rows as u32).collect();
+        let mut left = self.some(&numbers, &pipelines.scan.columns, random);
         // The first ones can run in any order.
         let mut order: Vec<usize> = (0..pipelines.scan.filters.len()).collect();
         (1..pipelines.scan.any_order).for_each(|i| order.swap(i, random.below(i + 1)));
@@ -783,7 +806,9 @@ impl Batch {
             memory.rows.truncate(memory.state[0].buffered as usize);
             assert!(memory.rows.iter().map(|row| *row as usize).eq(expected.buffer.iter().map(|(row, _)| *row)));
             left = left.some(&memory.rows, &pipelines.scan.columns, random);
+            numbers = memory.rows.iter().map(|row| numbers[*row as usize]).collect();
         }
+        left.left = numbers;
         Ok(left)
     }
 
@@ -1905,6 +1930,16 @@ fn find_texts(rows: &mut [i64], output: &Output) {
     }
 }
 
+/// The numbers of the rows in a batch where none were filtered out.
+static ALL_ROWS: [u32; 40] = {
+    let (mut rows, mut row) = ([0; _], 0);
+    while row < 40 {
+        rows[row] = row as u32;
+        row += 1;
+    }
+    rows
+};
+
 /// Everything that a `GroupState` points to.
 struct Memory {
     layout: Layout,
@@ -1981,6 +2016,7 @@ impl Memory {
             strings: null_mut(),
             valid: null_mut(),
             place: 7 << PLACES_IN_MORSEL | 1000,
+            left: ALL_ROWS.as_ptr(),
             pieces: null_mut(),
             pieces_end: null_mut(),
             far_pieces: null_mut(),
@@ -2026,7 +2062,7 @@ impl Memory {
     fn ranges(&self) -> Vec<Range<usize>> {
         let all = [
             range(&self.table), range(&self.ends), range(&self.hashes), range(&self.rows), range(&self.output), range(&self.bound),
-            range(&self.new_texts), range(&self.better_texts), range(&self.text_rooms),
+            range(&self.new_texts), range(&self.better_texts), range(&self.text_rooms), range(&ALL_ROWS),
         ];
         let others = self.partitions.iter().chain(&self.copies).chain(&self.more_copies);
         all.into_iter().chain(others.map(|memory| range(memory))).chain(self.pieces.iter().map(|memory| range(memory))).collect()
@@ -2155,7 +2191,7 @@ fn constant_texts(grouped: &Grouped) -> Vec<Range<usize>> {
 
 #[test]
 fn groups() {
-    let (mut tested, mut with_stages, mut with_sets, mut with_texts, mut with_pieces, mut by_text, mut failed, mut failed_between, mut failed_later) = (0, 0, 0, 0, 0, 0, 0, 0, 0);
+    let (mut tested, mut with_stages, mut with_sets, mut with_texts, mut with_pieces, mut with_best, mut by_text, mut failed, mut failed_between, mut failed_later) = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
     'queries: for seed in 0..6000 {
         let mut random = Random(seed);
         let random = &mut random;
@@ -2175,6 +2211,7 @@ fn groups() {
         let stages = groupings.last().unwrap().stage + 1;
         with_stages += (stages > 1) as usize;
         with_sets += (groupings.iter().map(|grouping| grouping.rows.len()).sum::<usize>() > 1) as usize;
+        with_best += groupings.iter().any(|grouping| grouping.merge.layout.fields.iter().any(|field| field.merge == Merge::Best)) as usize;
         with_pieces += groupings.iter().any(|grouping| !grouping.texts.is_empty()) as usize;
         with_texts += groupings.iter().any(|grouping| !grouping.merge.layout.texts.is_empty()) as usize;
         by_text += output.order.as_ref().is_some_and(|order| !order.texts.is_empty()) as usize;
@@ -2198,7 +2235,8 @@ fn groups() {
                             run(&pipeline.all, nulls, &batch.columns, batch.rows, &mut memory.state, ranges, random)
                         }
                         Some(Ok(left)) => {
-                            let ranges = [left.memory(), memory.ranges()].concat();
+                            memory.state[0].left = left.left.as_ptr();
+                            let ranges = [left.memory(), vec![range(&left.left)], memory.ranges()].concat();
                             run(&pipeline.left, nulls, &left.columns, left.rows, &mut memory.state, ranges, random)
                         }
                         Some(Err(status)) => *status,
@@ -2210,6 +2248,8 @@ fn groups() {
                     }
                     memory.keep_texts();
                 }
+                // The next batch comes after this one in the table.
+                (memory.state[0].place, expected.place) = (memory.state[0].place + 40, expected.place + 40);
             }
         }
 
@@ -2259,10 +2299,10 @@ fn groups() {
         }
     }
     println!(
-        "{tested} queries, {with_stages} with several stages, {with_sets} with several sets of keys, {with_texts} with texts, {with_pieces} that put them together, {by_text} that sort by them, {failed} that failed, {failed_between} \
+        "{tested} queries, {with_stages} with several stages, {with_sets} with several sets of keys, {with_texts} with texts, {with_pieces} that put them together, {with_best} with a best row, {by_text} that sort by them, {failed} that failed, {failed_between} \
          between two stages, and {failed_later} at the end"
     );
-    assert!(tested > 3000 && with_stages > 1000 && with_sets > 500 && with_texts > 500 && with_pieces > 200 && by_text > 200 && (400..3000).contains(&failed) && failed_between > 50 && failed_later > 100);
+    assert!(tested > 3000 && with_stages > 1000 && with_sets > 500 && with_texts > 500 && with_pieces > 200 && with_best > 500 && by_text > 200 && (400..3000).contains(&failed) && failed_between > 50 && failed_later > 100);
 }
 
 /// Values and counts only take 32 bits, and sums a single number, if the table's statistics prove that it's enough.

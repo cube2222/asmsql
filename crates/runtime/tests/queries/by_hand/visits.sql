@@ -55,3 +55,10 @@ SELECT UserID, 'at ' || (CAST(substring(EventTime::VARCHAR, 9, 2) AS INTEGER) * 
 ;
 -- What people searched for, and whether it's in the title or the address of the page.
 SELECT count(*), count(*) FILTER (WHERE "Title" ILIKE '%' || "SearchPhrase" || '%' ESCAPE '\'), count(*) FILTER (WHERE "URL" LIKE '%' || "SearchPhrase" || '%' ESCAPE '\'), count(*) FILTER (WHERE "Title" ILIKE left("SearchPhrase", 5) || '%' ESCAPE '\') FROM hits WHERE "SearchPhrase" <> ''
+;
+-- The last visit of each user, with all of its columns that are text
+SELECT UserID, EventTime, WatchID, URL, Title, Referer, SearchPhrase, MobilePhoneModel, RegionID, ResolutionWidth FROM hits QUALIFY row_number() OVER (PARTITION BY UserID ORDER BY EventTime DESC, WatchID) = 1
+;
+SELECT CounterID, first(URL ORDER BY length(URL) DESC, WatchID), arg_min(SearchPhrase, WatchID) FILTER (WHERE SearchPhrase <> ''), count(*) FROM hits GROUP BY CounterID
+;
+SELECT DISTINCT ON (RegionID, OS) RegionID, OS, UserID, Title FROM hits WHERE Title <> '' ORDER BY RegionID, OS, length(Title) DESC, WatchID

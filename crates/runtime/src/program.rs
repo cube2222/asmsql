@@ -4,6 +4,7 @@
 use crate::{
     Cancel, Engine, MemoryColumn, MemoryTable, Result, Rows, Table, Type,
     broken::catch,
+    chosen::{ChosenRows, ChosenTable},
     limit::{QueryMemory, Reservation},
     recursion::Queue,
     union::UnionTable,
@@ -214,6 +215,7 @@ impl<'a> Execution<'a> {
             Origin::Union { sides, .. } => sides.iter().map(|side| self.name(&side.origin)).collect::<Vec<_>>().join(" ∪ "),
             Origin::LastRound(_) => "the last round".into(),
             Origin::Unnested(of) => format!("values of lists in {}", self.name(&of.side.origin)),
+            Origin::Chosen(chosen) => format!("some rows of {}", self.name(&chosen.of)),
             _ => "constants".into(),
         }
     }
@@ -233,6 +235,10 @@ impl<'a> Execution<'a> {
                 let below = UnionTable::new(vec![(self.table(&below.origin, &below.facts), below)], &types);
                 let facts = of.facts(&below.facts());
                 Arc::new(UnnestTable::new(below, (**of).clone(), facts).into())
+            }
+            Origin::Chosen(chosen) => {
+                let Table::Memory(places) = &*self.table(&chosen.by, &chosen.places) else { unreachable!("results are in memory") };
+                Arc::new(Table::Chosen(ChosenTable { table: self.table(&chosen.of, facts), rows: ChosenRows::new(places.whole_numbers(0)) }))
             }
             // Its rows come from somewhere else, so it only has columns.
             Origin::LastRound(_) => Arc::new(MemoryTable::without_rows(&[], &facts.columns.iter().map(|column| column.ty).collect::<Vec<_>>()).into()),
@@ -275,7 +281,7 @@ impl Table {
             Table::Memory(table) => Source { name, is_slow, is_repeatable: true, row: table.only_row() },
             Table::Parquet(table) => Source { name, is_slow, is_repeatable: table.is_repeatable(), row: None },
             Table::Lines(table) => Source { name, is_slow, is_repeatable: table.is_repeatable(), row: None },
-            Table::Union(_) | Table::Unnest(_) => unreachable!("only queries have these"),
+            Table::Union(_) | Table::Unnest(_) | Table::Chosen(_) => unreachable!("only queries have these"),
         }
     }
 }

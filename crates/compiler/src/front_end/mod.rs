@@ -21,7 +21,7 @@ mod values;
 mod walk;
 mod windows;
 
-use crate::{Error, Expr, ExprKind, FirstOfEach, FirstOfKeys, JoinTree, Origin, Plan, Query, Result, Schema, SortKey, Type, UnsupportedColumn};
+use crate::{Comparison, Error, Expr, ExprKind, FirstOfEach, FirstOfKeys, JoinTree, Origin, Plan, Query, Result, Schema, SortKey, Type, UnsupportedColumn, WindowFunction, WindowValue};
 use expression::{AliasScope, GroupScope, NoColumns, Scope, expression, integer, passes};
 use sqlparser::ast::{self, SelectItem, SetExpr, Visit, Visitor};
 pub use depth::{DEEPEST, with_levels};
@@ -108,7 +108,11 @@ impl<'a> Clauses<'a> {
             Some(ast::OrderByKind::All(options)) => format!(" ORDER BY ALL{options}"),
             None => String::new(),
         };
-        let distinct = if let Some(ast::Distinct::Distinct) = select.distinct { "DISTINCT " } else { "" };
+        let distinct = match &select.distinct {
+            Some(ast::Distinct::Distinct) => "DISTINCT ".to_string(),
+            Some(ast::Distinct::On(keys)) => format!("DISTINCT ON ({}) ", list(keys.iter().map(|key| key.to_string()).collect())),
+            _ => String::new(),
+        };
         let first = limit.as_ref().map_or(String::new(), |limit| format!(" LIMIT {limit}"));
         let skip = offset.as_ref().map_or(String::new(), |offset| format!(" OFFSET {offset}"));
         let from = if from.is_empty() { from } else { format!(" FROM {from}") };
@@ -269,6 +273,7 @@ impl<'a> Clauses<'a> {
             self.add_unnests(&mut table, &level)?;
             let (outputs, sort) = self.outputs(&mut table)?;
             self.qualify(&mut table, &level, &outputs)?;
+            self.keep_first_rows(&mut table, &level, &outputs, &sort, &own)?;
             (level.plan(context), outputs, sort, own)
         };
         let count = own.len();
@@ -284,7 +289,7 @@ impl<'a> Clauses<'a> {
                 same.chain(sort).collect()
             }
         };
-        let is_distinct = self.select.distinct.is_some() && !carried.only_aggregates;
+        let is_distinct = matches!(self.select.distinct, Some(ast::Distinct::Distinct)) && !carried.only_aggregates;
         let (input, outputs, sort) = if is_distinct { distinct(input, outputs, sort)? } else { (input, outputs, sort) };
         let (offset, rows) = if has_limit { self.numbers_of_rows(around)? } else { (0, None) };
         let first_rows = rows.filter(|_| count > 0).map(|rows| FirstOfKeys { keys: count, rows: rows.saturating_add(offset) });
@@ -318,7 +323,32 @@ impl<'a> Clauses<'a> {
         self.add_unnests(groups, level)?;
         let (outputs, sort) = self.outputs(groups)?;
         self.qualify(groups, level, &outputs)?;
+        self.keep_first_rows(groups, level, &outputs, &sort, own)?;
         Ok((outputs, sort))
+    }
+
+    /// `DISTINCT ON (a, b)`: only keeps the first row by `ORDER BY` for all that have the same values of these, or the first one in the table. That's the same as with
+    /// `QUALIFY row_number() OVER (PARTITION BY a, b ORDER BY ...) = 1`. As in DuckDB, `ORDER BY` can also start with something else. For `own`, see
+    /// [`Self::add_windows`].
+    fn keep_first_rows(&self, scope: &mut dyn Scope, level: &Level, outputs: &[Output], sort: &[SortKey], own: &[Expr]) -> Result<()> {
+        let Some(ast::Distinct::On(keys)) = &self.select.distinct else { return Ok(()) };
+        let context = scope.around().context;
+        let mut partition = own.to_vec();
+        for key in keys {
+            // These can be names and positions as well.
+            let key = sorted_by(key, &mut AliasScope { input: scope, outputs, alias_first: is_only_a_name(key) })?;
+            if !key.columns().is_empty() && !partition.contains(&key) {
+                partition.push(key);
+            }
+        }
+        let count = partition.len();
+        let order = sort.iter().filter(|key| !partition.contains(&key.expr)).cloned();
+        let keys: Vec<SortKey> = partition.iter().map(|expr| SortKey { expr: expr.clone(), descending: false, nulls_first: false }).chain(order).collect();
+        let number = WindowFunction { partition: count, order: keys.len(), value: WindowValue::RowNumber };
+        for number in level.sort_for(context, keys, vec![number]) {
+            level.filter(Expr::compare(Comparison::Eq, number, Expr::constant(1, Type::Int64)));
+        }
+        Ok(())
     }
 
     /// Only keeps the rows that pass `QUALIFY`, which is a filter on window functions.

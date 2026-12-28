@@ -59,6 +59,7 @@ impl Planner<'_> {
             Origin::Stored(part) => format!("part {part}"),
             Origin::Union { sides, .. } => format!("({})", sides.iter().map(|side| self.name_of(&side.origin)).collect::<Vec<_>>().join(" ∪ ")),
             Origin::Unnested(of) => format!("values of lists in {}", self.name_of(&of.side.origin)),
+            Origin::Chosen(chosen) => format!("the rows of {} at the places in {}", self.name_of(&chosen.of), self.name_of(&chosen.by)),
             Origin::Constants(rows) => format!("{} constant rows", rows.rows),
             Origin::Joined => "joined rows".into(),
             Origin::Recursion(recursion) => format!("all rounds of query {}", recursion.next),

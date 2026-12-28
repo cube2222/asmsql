@@ -116,6 +116,8 @@ impl<'a> Parts<'a> {
         let is_total = self.is_total();
         let Parts { queries, ending, .. } = self;
         let limit = ending.limit;
+        let is_place = |aggregate: &Aggregate| aggregate.value().is_some_and(|value| value.kind == ExprKind::Place);
+        let finds_places = queries.iter().flat_map(|query| &query.aggregates).any(is_place);
         let kind = match &queries[..] {
             [] => Kind::Rows(Box::new(output::of_rows(&ending, &mut table))),
             [query] if is_total => Kind::Totals(Box::new(totals::build(query, &ending, &mut table))),
@@ -129,7 +131,7 @@ impl<'a> Parts<'a> {
             Kind::Rows(_) if table.filter.is_empty() && output.order.is_none() => limit.map(|limit| limit.saturating_add(ending.offset)),
             _ => None,
         };
-        Ok(Pipelines { scan: Scan { enough, can_end_early: kind.can_end_early(), best_first: kind.best_first(), ..table.scan() }, kind })
+        Ok(Pipelines { scan: Scan { enough, can_end_early: kind.can_end_early(), best_first: kind.best_first(), finds_places, ..table.scan() }, kind })
     }
 }
 
@@ -336,7 +338,7 @@ impl Table<'_> {
         let is_filtered = !self.filter.is_empty() || !lookups.is_empty();
         // Filters over several tables rely on the number of columns.
         let columns = if joined.is_empty() { share_json(columns, filters.iter().chain(lookups.iter().map(|lookup| &lookup.key.pipeline))) } else { columns };
-        Scan { columns, conditions, text_conditions, key_conditions, is_filtered, filters, any_order, lookups, joined, enough: None, can_end_early: false, best_first: None, only_if_few: false }
+        Scan { columns, conditions, text_conditions, key_conditions, is_filtered, filters, any_order, lookups, joined, enough: None, can_end_early: false, best_first: None, only_if_few: false, finds_places: false }
     }
 
     /// Whether making a column can fail, which happens before any pipeline that needs it.
@@ -379,7 +381,7 @@ impl Table<'_> {
 
     fn input(&mut self, steps: &mut Steps, input: &Expr, bounds: Bounds) -> Value {
         let (column, rest) = match &input.kind {
-            ExprKind::Place => return steps.add_bounded(bounds, Step::Place),
+            ExprKind::Place => return steps.add_bounded(bounds, |out| Step::Place { out, is_left: self.after_filters }),
             ExprKind::Rest(text) => (self.column(text), true),
             ExprKind::Compare { op, left, right } => (self.comparison(*op, left, right), false),
             _ => (self.column(input), false),

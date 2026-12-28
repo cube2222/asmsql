@@ -810,10 +810,11 @@ where
     'a: 'b,
 {
     let left = unsafe { batch.start(columns, rows, &NO_STATE)? };
+    let left_rows = batch.left_rows().map_or(NO_STATE.left, |rows| rows.as_ptr());
     let mut needed = 0;
     for (collector, ways) in groupings.filter(|_| left > 0) {
         collector.add(left, ways, |kernel, state| {
-            (state.hashes, state.rows, state.place) = (hashes.as_mut_ptr(), numbers.as_mut_ptr(), place);
+            (state.hashes, state.rows, state.place, state.left) = (hashes.as_mut_ptr(), numbers.as_mut_ptr(), place, left_rows);
             unsafe { batch.run(columns, kernel, &raw mut *state)? };
             // It's the same for all of them.
             needed = state.buffered as usize;
@@ -822,7 +823,7 @@ where
     }
     for (writer, kernel) in rows_to_sort.filter(|_| left > 0) {
         // If nothing is filtered, generated code doesn't count the rows.
-        let mut state = GroupState { rows: numbers.as_mut_ptr(), buffered: left as u64, place, ..writer.state(left)? };
+        let mut state = GroupState { rows: numbers.as_mut_ptr(), buffered: left as u64, place, left: left_rows, ..writer.state(left)? };
         unsafe { batch.run(columns, kernel, &raw mut state)? };
         needed = state.buffered as usize;
         writer.add(&state)?;

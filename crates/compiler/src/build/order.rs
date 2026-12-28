@@ -93,16 +93,17 @@ impl Packing {
         let keeps_best = ending.windows.is_none() && ending.limit.is_some_and(|limit| limit.saturating_add(ending.offset) < rows.0 / 2);
         let strings = keys.iter().filter(|key| key.expr.ty.is_text()).map(|key| (key.expr.clone(), 0)).collect();
         let mut packing = Packing { keys, key_bits, others: vec![], strings, words: 0, ends, keeps_best, best, text: None };
-        for number in needed.into_iter().flat_map(|expr| numbers(expr.simplified(bounds))) {
-            if packing.is_packed(&number) {
-                continue;
+        for value in needed.into_iter().map(|value| value.simplified(bounds)) {
+            if free > 0 && !packing.is_packed(&value) && is_smaller_than_inputs(&value, bounds) {
+                packing.others.push((value.clone(), pieces(value.bounds(bounds), false, false, &mut bits)));
             }
-            if free > 0 && is_smaller_than_inputs(&number, bounds) {
-                packing.others.push((number.clone(), pieces(number.bounds(bounds), false, false, &mut bits)));
-                continue;
-            }
-            for input in number.inputs() {
-                packing.add(input, bounds, &mut bits);
+            for number in numbers(value) {
+                if packing.is_packed(&number) {
+                    continue;
+                }
+                for input in number.inputs() {
+                    packing.add(input, bounds, &mut bits);
+                }
             }
         }
         packing.words = bits.div_ceil(64);
@@ -355,12 +356,12 @@ fn text_of(input: &Expr) -> Option<&Expr> {
     }
 }
 
-/// Whether a number should be packed as it is, and not what it's calculated from: if it's calculated from several values, or from one with a second number, such as the
+/// Whether a value that isn't text should be packed as it is, and not what it's calculated from: if it's calculated from several values, or from one with a second number, such as the
 /// address of an error. Not if it can fail, because that only matters for rows that are left in the end. But there's no other way with an address, which can't stay.
-fn is_smaller_than_inputs(number: &Expr, bounds: &dyn Fn(usize) -> Bounds) -> bool {
-    let inputs = number.inputs();
+fn is_smaller_than_inputs(value: &Expr, bounds: &dyn Fn(usize) -> Bounds) -> bool {
+    let inputs = value.inputs();
     let has_second_number = |input: &&Expr| matches!(&input.kind, ExprKind::OfText { function, .. } if function.has_second_number());
-    !number.ty.is_text() && (inputs.iter().any(has_second_number) || inputs.len() > 1 && !number.can_fail(bounds))
+    !value.ty.is_text() && (inputs.iter().any(has_second_number) || inputs.len() > 1 && !value.can_fail(bounds))
 }
 
 fn has_errors(expr: &Expr) -> bool {

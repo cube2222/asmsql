@@ -708,7 +708,7 @@ impl Source for CompleteGroups<'_> {
 
     fn expression(&mut self, steps: &mut Steps, expr: &Expr) -> Value {
         // It's the same for all of them.
-        if expr.kind == ExprKind::Place { steps.add_bounded(self.level.facts.bounds(expr), Step::Place) } else { self.groups.expression(steps, expr) }
+        if expr.kind == ExprKind::Place { steps.add_bounded(self.level.facts.bounds(expr), |out| Step::Place { out, is_left: false }) } else { self.groups.expression(steps, expr) }
     }
 
     fn origin(&self, state: &State) -> Origin {

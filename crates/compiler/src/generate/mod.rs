@@ -98,6 +98,8 @@ pub struct GroupState {
     pub valid: *mut u64,
     /// For [`Step::Place`](crate::Step::Place): the number of the first row. Later rows of the table always have larger ones.
     pub place: u64,
+    /// The numbers of the rows in their batch, if a pipeline only gets those that are [left](crate::OverTable::left). It can also be all of them.
+    pub left: *const u32,
     /// Where the next [`Piece`](crate::pieces::Piece) goes. There must be [enough](crate::pieces::least_room) for one with each row or group after the end, and before that,
     /// they can have more room than they need. Then the list of those whose text has to be copied, starting with null.
     pub pieces: *mut u8,

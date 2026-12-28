@@ -2,7 +2,7 @@
 
 use crate::{Result, batch::Columns, kernels::compile};
 use backend::Kernel;
-use compiler::{ColumnBatch, DIVISION_BY_ZERO, DONE, Error, GroupState, OUT_OF_RANGE, PLACES_IN_MORSEL, Pipeline, PipelineFn, SUM_OVERFLOW, error_at};
+use compiler::{ColumnBatch, DIVISION_BY_ZERO, DONE, Error, GroupState, OUT_OF_RANGE, PLACES_IN_MORSEL, Pipeline, PipelineFn, ROWS_PER_STEP, SUM_OVERFLOW, error_at};
 use std::{ptr::{null, null_mut}, sync::OnceLock};
 
 /// How many rows the generated code gets at once. A multiple of 64, so that batches start at whole
@@ -49,6 +49,16 @@ pub struct BatchKernel<'a> {
 
 /// The bitmap for columns without nulls in batches where others have some.
 static ALL_VALID: [u8; BATCH / 8] = [0xff; BATCH / 8];
+
+/// The numbers of all rows in a batch.
+static ALL_ROWS: [u32; BATCH + ROWS_PER_STEP] = {
+    let (mut rows, mut row) = ([0; _], 0);
+    while row < BATCH {
+        rows[row] = row as u32;
+        row += 1;
+    }
+    rows
+};
 
 impl<'a> BatchKernel<'a> {
     pub fn new(pipeline: &'a Pipeline) -> Self {
@@ -114,6 +124,7 @@ pub const NO_STATE: GroupState = GroupState {
     strings: null_mut(),
     valid: null_mut(),
     place: 0,
+    left: ALL_ROWS.as_ptr(),
     pieces: null_mut(),
     pieces_end: null_mut(),
     far_pieces: null_mut(),

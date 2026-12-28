@@ -27,10 +27,12 @@ pub enum Optimization {
     Narrowing,
     /// All rounds of a recursion that run one after the other, without planning each of them.
     RoundsAtOnce,
+    /// The best row of each partition, which groups can find without sorting.
+    BestRows,
 }
 
 impl Optimization {
-    pub const ALL: [Optimization; 11] = [
+    pub const ALL: [Optimization; 12] = [
         Optimization::Merging,
         Optimization::SingleRows,
         Optimization::ReadingInPlace,
@@ -42,6 +44,7 @@ impl Optimization {
         Optimization::EarlyConditions,
         Optimization::Narrowing,
         Optimization::RoundsAtOnce,
+        Optimization::BestRows,
     ];
 }
 
@@ -60,6 +63,7 @@ impl std::fmt::Display for Optimization {
             Optimization::EarlyConditions => "moving conditions",
             Optimization::Narrowing => "filtering by a small table",
             Optimization::RoundsAtOnce => "running all rounds at once",
+            Optimization::BestRows => "grouping for the best rows",
         })
     }
 }
@@ -89,6 +93,7 @@ pub const UP: &[Rule] = &[
 pub const DOWN: &[Rule] = &[
     Rule { of: Some(Optimization::UnusedColumns), apply: |planner, query| planner.remove_columns(query) },
     Rule { of: Some(Optimization::EarlyConditions), apply: |planner, query| planner.move_conditions(query) },
+    Rule { of: Some(Optimization::BestRows), apply: |planner, query| planner.find_best_rows(query) },
     Rule { of: None, apply: |planner, query| planner.prepare_joins(query) },
     Rule { of: Some(Optimization::UnneededJoins), apply: |planner, query| planner.drop_joins(query) },
     Rule { of: Some(Optimization::FirstMatches), apply: |planner, query| planner.find_first_matches(query) },

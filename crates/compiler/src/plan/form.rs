@@ -89,6 +89,7 @@ fn check_sides(origin: &Origin, facts: &Facts) -> Result<(), String> {
             of.lists.iter().try_for_each(|list| check_columns(list, &types_of(&of.side.facts)))?;
             check_side(&of.side, &all[..rows])
         }
+        Origin::Chosen(chosen) => check_sides(&chosen.of, facts),
         _ => Ok(()),
     }
 }

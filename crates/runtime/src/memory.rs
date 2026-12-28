@@ -3,6 +3,7 @@
 use crate::{
     Bounds, Column, Facts, Result, Rows, Schema, Type,
     batch::{Columns, Results, TextKernels},
+    chosen::ChosenRows,
     sample,
     schedule::Stop,
     sink::{BATCH, Sink},
@@ -493,6 +494,12 @@ impl MemoryTable {
         Facts::exact(self.rows, self.types.iter().zip(&self.columns).map(column).collect())
     }
 
+    /// All values of a column with 64-bit numbers that are never null.
+    pub(crate) fn whole_numbers(&self, column: usize) -> impl Iterator<Item = u64> {
+        let chunks = self.columns[column].iter().flat_map(|column| &column.chunks).enumerate();
+        chunks.flat_map(|(number, chunk)| chunk.values.as_chunks().0[..MORSEL.min(self.rows - number * MORSEL)].iter().map(|bytes| u64::from_le_bytes(*bytes)))
+    }
+
     /// Leaves out the last ones if fewer rows are enough.
     pub(crate) fn morsels(&self, enough: Option<usize>) -> impl Iterator<Item = Range<usize>> {
         morsels(self.rows.min(enough.unwrap_or(usize::MAX)))
@@ -507,13 +514,13 @@ impl MemoryTable {
     }
 
     /// Passes on the rows of a morsel, or of a part of one.
-    pub(crate) fn run(&self, morsel: Range<usize>, columns: &TextKernels, sink: &mut impl Sink, stop: &Stop) -> Result<()> {
+    pub(crate) fn run(&self, morsel: Range<usize>, chosen: Option<&ChosenRows>, columns: &TextKernels, sink: &mut impl Sink, stop: &Stop) -> Result<()> {
         // Results of queries only have the columns that something needs. Reading another one would be about memory that isn't there.
         let missing = columns.columns.iter().find(|column| !column.is_calculated(columns.columns) && self.columns[column.number].is_none());
         assert!(missing.is_none(), "{missing:?} isn't in this result");
         let number = morsel.start / MORSEL;
         let stored: Vec<StoredValues> = self.columns.iter().map(|column| column.as_ref().map_or(StoredValues::NONE, |column| column.stored(number))).collect();
-        run_morsel(&stored, number, morsel.start % MORSEL..morsel.end - number * MORSEL, columns, sink, stop)
+        run_some(&stored, number, morsel.start % MORSEL..morsel.end - number * MORSEL, chosen, columns, sink, stop)
     }
 }
 
@@ -529,6 +536,12 @@ pub fn run(stored: &[StoredValues], morsel: Range<usize>, columns: &TextKernels,
 
 /// The same for a morsel of any size, with its number. It has to start at a multiple of 64 rows.
 pub fn run_morsel(stored: &[StoredValues], number: usize, morsel: Range<usize>, columns: &TextKernels, sink: &mut impl Sink, stop: &Stop) -> Result<()> {
+    run_some(stored, number, morsel, None, columns, sink, stop)
+}
+
+/// The same for only some of the rows.
+fn run_some(stored: &[StoredValues], number: usize, morsel: Range<usize>, chosen: Option<&ChosenRows>, columns: &TextKernels, sink: &mut impl Sink, stop: &Stop) -> Result<()> {
+    let mut chosen = chosen.map(|chosen| chosen.of_morsel(number, columns.columns));
     let mut batch = MemoryBatch { stored, start: 0, rows: 0, functions: columns, results: columns.columns.iter().map(|_| Results::default()).collect() };
     sink.start_morsel(number);
     for start in morsel.clone().step_by(BATCH) {
@@ -538,7 +551,10 @@ pub fn run_morsel(stored: &[StoredValues], number: usize, morsel: Range<usize>, 
         let rows = BATCH.min(morsel.end - start);
         (batch.start, batch.rows) = (start, rows);
         batch.results.iter_mut().for_each(Results::start_batch);
-        unsafe { sink.batch(&mut batch, rows)? };
+        match &mut chosen {
+            Some(chosen) => unsafe { chosen.batch(start..start + rows, &mut batch, sink)? },
+            None => unsafe { sink.batch(&mut batch, rows)? },
+        }
     }
     sink.end_morsel();
     Ok(())

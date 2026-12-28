@@ -88,6 +88,8 @@ pub struct Scan {
     pub best_first: Option<BestFirst>,
     /// Whether nobody needs the result if it has as many rows as the limit allows. Whoever runs the query sets this.
     pub only_if_few: bool,
+    /// Whether somebody looks for the rows again by their [place](Step::Place). Then the parts of the table that are skipped have a number as well.
+    pub finds_places: bool,
 }
 
 /// Which rows are the best ones: as many as are needed by any of these keys.
@@ -1056,8 +1058,9 @@ pub enum Step {
 
     /// The hash in the buffer.
     BufferedHash(Value),
-    /// A number for the row that says where it comes in the table. Groups don't have any, so it's the same for all of them. See [`GroupState::place`](crate::GroupState::place).
-    Place(Value),
+    /// A number for the row that says where it comes in the table. Groups don't have any, so it's the same for all of them. See [`GroupState::place`](crate::GroupState::place). With `is_left`, it only gets
+    /// some rows of the batch, see [`GroupState::left`](crate::GroupState::left).
+    Place { out: Value, is_left: bool },
     /// A field of the current group in the input.
     Field { out: Value, field: usize },
     /// The low 32 bits without a sign.
@@ -1217,7 +1220,7 @@ impl Step {
             Step::Parsed { .. } => true,
             Step::FloatArithmetic { .. } | Step::CompareFloats { .. } | Step::SumFloats { .. } | Step::AddFloat { .. } => false,
             Step::Abs { .. } | Step::OfFloat { .. } | Step::Slot { .. } | Step::Spread { .. } | Step::MergeSpread { .. } => false,
-            Step::Column { .. } | Step::Constant { .. } | Step::BufferedHash(_) | Step::Place(_) | Step::Field { .. } | Step::Unpack { .. } => false,
+            Step::Column { .. } | Step::Constant { .. } | Step::BufferedHash(_) | Step::Place { .. } | Step::Field { .. } | Step::Unpack { .. } => false,
             Step::Text { .. } | Step::Null { .. } | Step::Select { .. } => false,
             Step::Assume { .. } | Step::OfDate { .. } | Step::Compare { .. } | Step::OneOf { .. } | Step::And { .. } | Step::Or { .. } | Step::Not { .. } => false,
             Step::Hash { .. } | Step::FloatOrder { .. } | Step::FromFloatOrder { .. } | Step::Pack { .. } | Step::Average { .. } => false,
@@ -1266,7 +1269,7 @@ impl Step {
             | Step::OrZero { out, .. }
             | Step::Hash { out, .. }
             | Step::BufferedHash(out)
-            | Step::Place(out)
+            | Step::Place { out, .. }
             | Step::OnlyPiece { out, .. }
             | Step::OnlyShort { out, .. }
             | Step::Item { out, .. }
@@ -1301,7 +1304,7 @@ impl Step {
     /// The values that it reads.
     pub fn uses(&self) -> Vec<Value> {
         match self {
-            Step::Column { .. } | Step::Constant { .. } | Step::CountRows { .. } | Step::BufferedHash(_) | Step::Place(_) | Step::Field { .. } => vec![],
+            Step::Column { .. } | Step::Constant { .. } | Step::CountRows { .. } | Step::BufferedHash(_) | Step::Place { .. } | Step::Field { .. } => vec![],
             Step::OnlyGroup | Step::CopyText | Step::Text { .. } | Step::Null { .. } => vec![],
             Step::Select { condition, then, otherwise, .. } => vec![*condition, *then, *otherwise],
             Step::Arithmetic { left, right, check, .. } => [*left, *right].into_iter().chain(check.and_then(|c| c.when)).collect(),
@@ -1556,7 +1559,7 @@ impl fmt::Display for Step {
             Step::KeepBest { .. } => write!(f, "keep if {} is within bound", list(&self.uses())),
             Step::Unpack { out, words, packed } => write!(f, "{out} = {packed} of {}", list(words)),
             Step::BufferedHash(out) => write!(f, "{out} = buffered hash"),
-            Step::Place(out) => write!(f, "{out} = place in the table"),
+            Step::Place { out, .. } => write!(f, "{out} = place in the table"),
             Step::Field { out, field } => write!(f, "{out} = field {field}"),
             Step::Present { out, value } => write!(f, "{out} = 1 if {value} is not null, else 0"),
             Step::OrZero { out, value } => write!(f, "{out} = {value}, or 0 if null"),

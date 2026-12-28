@@ -15,6 +15,7 @@ use crate::{
     batch::{Columns, ListValues, TextKernels, stored_columns},
     bound::{Bound, Start, TextBound},
     broken::{reading, require},
+    chosen::ChosenRows,
     extremes::Extremes,
     limit::{Counted, ReadMemory},
     sample,
@@ -100,6 +101,8 @@ struct ParquetFile {
 pub struct Morsel {
     /// See [`Fetch::number`].
     number: usize,
+    /// The number that its row group has among all of the table, also those that are skipped.
+    place: usize,
     file: usize,
     row_group: usize,
     /// If it's part of a sample, only these rows are read.
@@ -261,21 +264,29 @@ impl ParquetTable {
     /// Splits the table into morsels, with the range of each column that they need. Leaves out row
     /// groups where no row can pass the filter, according to the footer, and the last ones if the others
     /// have enough rows.
-    pub(crate) fn morsels(&self, scan: &Scan) -> Vec<(Morsel, Fetch)> {
+    pub(crate) fn morsels(&self, scan: &Scan, chosen: Option<&ChosenRows>) -> Vec<(Morsel, Fetch)> {
         let (mut morsels, stored) = (vec![], stored_columns(&scan.columns));
-        for (file, row_group) in self.needed(scan) {
+        // Nobody knows where the first of these rows are.
+        let enough = scan.enough.filter(|_| chosen.is_none());
+        for (place, file, row_group) in self.needed_for(scan, enough).filter(|(place, ..)| chosen.is_none_or(|chosen| chosen.has_any(*place))) {
             let ParquetFile { storage, metadata } = &self.files[file];
             let ranges = stored.iter().map(|(number, _)| metadata.row_groups[row_group].range(self.columns[*number].files[file].leaf)).collect();
-            let number = morsels.len();
+            let number = if scan.finds_places { place } else { morsels.len() };
             let fetch = Fetch { number, file: storage.clone(), ranges, padding: PADDING, least: vec![] };
-            morsels.push((Morsel { number, file, row_group, places: None, least: vec![] }, fetch));
+            morsels.push((Morsel { number, place, file, row_group, places: None, least: vec![] }, fetch));
         }
         morsels
     }
 
     /// The row groups for that, each with the number of its file.
-    fn needed(&self, Scan { conditions, text_conditions, key_conditions, enough, .. }: &Scan) -> impl Iterator<Item = (usize, usize)> {
+    fn needed(&self, scan: &Scan) -> impl Iterator<Item = (usize, usize)> {
+        self.needed_for(scan, scan.enough).map(|(_, file, group)| (file, group))
+    }
+
+    /// The same if this many rows are enough. The first number is the one that a row group has among those of all files.
+    fn needed_for(&self, Scan { conditions, text_conditions, key_conditions, .. }: &Scan, enough: Option<usize>) -> impl Iterator<Item = (usize, usize, usize)> {
         let groups = self.files.iter().enumerate().flat_map(|(i, file)| file.metadata.row_groups.iter().enumerate().map(move |(number, group)| (i, number, group)));
+        let groups = groups.enumerate();
         let mut rows = 0;
         let has_enough = move |group: &RowGroup| {
             let has_enough = enough.is_some_and(|enough| rows >= enough);
@@ -290,7 +301,7 @@ impl ParquetTable {
         };
         let mut has_enough = has_enough;
         let is_known = |file: usize, number: usize| self.known.contains(&(file, number));
-        groups.take_while(move |(_, _, group)| !has_enough(group)).filter(move |(file, number, group)| can_match(*file, group) && !is_known(*file, *number)).map(|(file, number, _)| (file, number))
+        groups.take_while(move |(_, (_, _, group))| !has_enough(group)).filter(move |(_, (file, number, group))| can_match(*file, group) && !is_known(*file, *number)).map(|(place, (file, number, _))| (place, file, number))
     }
 
     /// About how much memory a thread needs for its columns while it reads these row groups. That's only a guess, so it doesn't look at all of them.
@@ -386,6 +397,7 @@ impl ParquetTable {
     pub(crate) fn run(
         &self,
         morsel: Morsel,
+        chosen: Option<&ChosenRows>,
         data: &Fetched,
         columns: &TextKernels,
         buffers: &mut Vec<Buffers>,
@@ -438,6 +450,7 @@ impl ParquetTable {
         // Nothing asks for those that are calculated from others.
         let places = (0..columns.columns.len()).map(|column| find(column).unwrap_or_default()).collect();
         let mut batch = RowGroupBatch { readers, places, start: 0, rows: 0 };
+        let mut chosen = chosen.map(|chosen| chosen.of_morsel(morsel.place, columns.columns));
         sink.start_morsel(morsel.number);
         let mut run = |place: Range<usize>| -> Result<()> {
             for start in place.clone().step_by(BATCH) {
@@ -446,7 +459,10 @@ impl ParquetTable {
                 }
                 let rows = BATCH.min(place.end - start);
                 batch.start(start, rows);
-                unsafe { sink.batch(&mut batch, rows)? };
+                match &mut chosen {
+                    Some(chosen) => unsafe { chosen.batch(start..start + rows, &mut batch, sink)? },
+                    None => unsafe { sink.batch(&mut batch, rows)? },
+                }
             }
             Ok(())
         };

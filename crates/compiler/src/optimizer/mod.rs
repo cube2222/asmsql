@@ -18,6 +18,7 @@
 //! What to change is up to [rules](rules), one for each kind of change. The order of joins has a [rule of its own](joins), because it's asked
 //! again within a part.
 
+mod best_rows;
 mod columns;
 mod conditions;
 mod duplicates;
@@ -65,6 +66,8 @@ pub struct OptimizerOptions {
     pub without: BTreeSet<Optimization>,
     /// How many rounds of a recursion are planned one by one, before all others [run at once](Then::Repeat). `None` decides that by how long they take.
     pub first_rounds: Option<usize>,
+    /// How many bits groups keep at most of a [best row](Optimization::BestRows) if it could also be read again. `None` is a good number.
+    pub most_kept: Option<usize>,
     /// Whether to say what it decided, see [`Planner::take_notes`].
     pub takes_notes: bool,
 }

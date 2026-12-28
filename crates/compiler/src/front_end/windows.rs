@@ -365,7 +365,7 @@ impl Clauses<'_> {
 
     /// Whether some of what it returns depends on other rows, although it has no groups.
     pub(super) fn has_windows(&self) -> bool {
-        self.select.qualify.is_some() || !self.windows().is_empty()
+        self.select.qualify.is_some() || matches!(self.select.distinct, Some(ast::Distinct::On(_))) || !self.windows().is_empty()
     }
 }
 

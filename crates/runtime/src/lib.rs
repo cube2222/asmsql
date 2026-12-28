@@ -8,6 +8,7 @@ mod batch;
 mod best;
 mod bound;
 mod broken;
+mod chosen;
 mod each_value;
 mod extremes;
 mod first;
@@ -61,6 +62,7 @@ pub use storage::{BoxFuture, Bytes, End, LocalFile, Storage};
 use batch::{OfTable, TableKernel, TextKernels};
 use bound::Start;
 use broken::catch;
+use chosen::ChosenTable;
 use compiler::{Kind, Pipelines, Scan, SortedGroups, Statement, with_levels};
 use limit::{QueryMemory, ReadMemory};
 use program::Execution;
@@ -117,6 +119,8 @@ pub enum Table {
     Union(UnionTable),
     #[doc(hidden)]
     Unnest(UnnestTable),
+    #[doc(hidden)]
+    Chosen(ChosenTable),
 }
 
 impl From<MemoryTable> for Table {
@@ -155,7 +159,7 @@ impl Table {
             Table::Memory(table) => table.schema(),
             Table::Parquet(table) => table.schema(),
             Table::Lines(table) => table.schema(),
-            Table::Union(_) | Table::Unnest(_) => unreachable!("only queries have these"),
+            Table::Union(_) | Table::Unnest(_) | Table::Chosen(_) => unreachable!("only queries have these"),
         }
     }
 
@@ -166,6 +170,7 @@ impl Table {
             Table::Lines(table) => table.facts(),
             Table::Union(table) => table.facts(),
             Table::Unnest(table) => table.facts(),
+            Table::Chosen(table) => table.facts(),
         }
     }
 
@@ -173,11 +178,12 @@ impl Table {
     fn is_for_one_thread(&self, scan: &Scan) -> bool {
         match self {
             Table::Memory(table) => table.morsels(None).nth(1).is_none(),
-            Table::Parquet(table) => table.morsels(scan).len() <= 1,
+            Table::Parquet(table) => table.morsels(scan, None).len() <= 1,
             Table::Lines(table) => table.morsels(table.piece_size(None).0).nth(1).is_none(),
             // Its tables come one after the other.
             Table::Union(table) => table.is_for_one_thread(scan),
             Table::Unnest(table) => table.below().is_for_one_thread(&table.scan_below(scan).scan),
+            Table::Chosen(table) => table.table.is_for_one_thread(scan),
         }
     }
 
@@ -209,6 +215,7 @@ impl Table {
             Table::Lines(table) => table.is_remote(),
             Table::Union(table) => table.is_remote(),
             Table::Unnest(table) => table.below().is_remote(),
+            Table::Chosen(table) => table.table.is_remote(),
         }
     }
 }
@@ -512,6 +519,7 @@ impl Engine {
         memory: &QueryMemory,
         start: impl Fn() -> Result<S> + Sync,
     ) -> Result<Vec<S>> {
+        let (table, chosen) = if let Table::Chosen(ChosenTable { table, rows }) = table { (&**table, Some(rows)) } else { (table, None) };
         let Scan { columns, enough, .. } = scan;
         let (sender, ready) = crossbeam_channel::unbounded();
         let mut fetching = None;
@@ -528,18 +536,19 @@ impl Engine {
         match table {
             Table::Memory(table) => {
                 let mut add = |morsel| sender.send(Ok(Morsel::Memory(morsel))).expect("the queue is open");
-                if part == Part::Sample { table.sample().for_each(&mut add) } else { table.morsels(*enough).for_each(&mut add) }
+                // With chosen rows, nobody knows where the first ones are.
+                if part == Part::Sample { table.sample().for_each(&mut add) } else { table.morsels(enough.filter(|_| chosen.is_none())).for_each(&mut add) }
                 // A sample is done sooner than other threads could start.
                 threads = if part == Part::Sample { 1 } else { threads.min(sender.len().max(1)) };
                 drop(sender);
             }
             Table::Parquet(table) => {
-                let (mut morsels, pool) = (table.morsels(scan), self.read_buffers.clone());
+                let (mut morsels, pool) = (table.morsels(scan, chosen), self.read_buffers.clone());
                 if part == Part::Sample {
                     table.sample(scan, &mut morsels);
                 }
                 let best = scan.best_first.as_ref().map(|best| table.best_first(&mut morsels, best));
-                if let Some(bounds) = best.clone().filter(|_| !scan.is_filtered) {
+                if let Some(bounds) = best.clone().filter(|_| !scan.is_filtered && chosen.is_none()) {
                     bounds.into_iter().enumerate().for_each(|(key, bound)| stop.tighten(key, Some(bound)));
                 }
                 threads = threads.min(morsels.len().max(1));
@@ -583,12 +592,12 @@ impl Engine {
                 let fetch = schedule::fetch_all(morsels, Morsel::Lines, sender, budget, self.read_buffers.clone(), stop.clone());
                 fetching = Some(self.io.spawn(fetch));
             }
-            Table::Union(_) | Table::Unnest(_) => unreachable!("only what they are made of is read here"),
+            Table::Union(_) | Table::Unnest(_) | Table::Chosen(_) => unreachable!("only what they are made of is read here"),
         }
         let start = || Ok((start()?, self.column_buffers.lock().unwrap().pop().unwrap_or_default(), ReadMemory::new(memory)));
         let workers = schedule::run_workers(threads, ready, stop, start, |(sink, buffers, memory), morsel| match (table, morsel) {
-            (Table::Memory(table), Morsel::Memory(rows)) => table.run(rows, kernels, sink, stop),
-            (Table::Parquet(table), Morsel::Parquet(morsel, data)) => table.run(morsel, &data, kernels, &mut buffers.parquet, memory, sink, stop),
+            (Table::Memory(table), Morsel::Memory(rows)) => table.run(rows, chosen, kernels, sink, stop),
+            (Table::Parquet(table), Morsel::Parquet(morsel, data)) => table.run(morsel, chosen, &data, kernels, &mut buffers.parquet, memory, sink, stop),
             (Table::Lines(_), Morsel::Lines(morsel, data)) => {
                 let lines = lines.as_ref().expect("the scan has started");
                 lines.run(morsel, data, &mut buffers.lines, memory, sink, stop)

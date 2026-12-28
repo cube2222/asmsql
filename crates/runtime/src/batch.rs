@@ -13,7 +13,7 @@ use crate::{
 use backend::Kernel;
 use compiler::{
     CONCAT_SLACK, ColumnBatch, ColumnType, CompareFn, Comparison, ConstantText, Decoder, GroupState, Made, MadeOf, OverTable, PipelineColumn, ROWS_PER_STEP, RowFn, Scan, TEXT_SLACK, Text, TextFn, TextFunction,
-    TextWork, WorkSize, run_text,
+    TextWork, WorkSize, run_rows, run_text,
     compare_columns, lists::Needs,
 };
 use std::{
@@ -933,7 +933,7 @@ impl<'a> Batch<'a> {
             }
             let mut work = work.reserve(WorkSize { strings, ..WorkSize::default() }, self.filters.functions.memory);
             let kernel = unsafe { function.get_or_init(|| compile(|| of_row.generate())).function::<RowFn>() };
-            unsafe { kernel(arguments.as_ptr(), count, values.as_mut_ptr().cast(), &mut work) };
+            unsafe { run_rows(*of_row, kernel, &arguments[..count * width], count, values.as_mut_ptr().cast(), &mut work) };
         }
         let is_all = |(i, bits): (usize, &u64)| bits | u64::MAX.checked_shl((count - i * 64) as u32).unwrap_or(0) == u64::MAX;
         let has_nulls = !valid.iter().enumerate().all(is_all);

@@ -8,7 +8,7 @@
 //! ```
 
 use super::{
-    ConstantText, NEW_TEXT_SLACK, Replace, Substring, Text, TextFunction, TextVars, TextWork, compare_texts, constants,
+    CalculatedLike, ConstantText, NEW_TEXT_SLACK, Replace, Substring, Text, TextFunction, TextVars, TextWork, compare_texts, constants,
     find::{self, Needle, PartNumber, longest_replaced},
     length, list::{self, ListRow}, pad,
     substring::{branch_if_not_ascii, part, walk},
@@ -31,6 +31,8 @@ pub enum RowFunction {
     Split,
     /// The larger or the smaller one of two texts. Unlike for all others, null doesn't count.
     Extreme { largest: bool },
+    /// Whether the first text matches a pattern that's made from all others.
+    Like(CalculatedLike),
     /// Of a list, or of values that become one. `of` is the type of its values.
     List { of: Type, kind: ListRow },
 }
@@ -47,8 +49,33 @@ pub enum Nulls {
 }
 
 /// Takes the values of each row, how many rows there are, and where to write the results. It must be possible to read
-/// [`TEXT_SLACK`](super::TEXT_SLACK) bytes after the last value. The memory for new strings has to be as large as [`RowFunction::work_size`] says.
-pub type RowFn = unsafe extern "C" fn(*const u64, usize, *mut u8, *mut TextWork);
+/// [`TEXT_SLACK`](super::TEXT_SLACK) bytes after the last value. The memory for new strings has to be as large as [`RowFunction::work_size`] says. Returns how
+/// many rows are left, which is more than 0 if it can't do the next one. See [`run_rows`].
+pub type RowFn = unsafe extern "C" fn(*const u64, usize, *mut u8, *mut TextWork) -> usize;
+
+/// Calculates a function for this many rows, given their values and the kernel. Plain Rust does those for which that one stops.
+///
+/// # Safety
+/// See [`RowFn`].
+pub unsafe fn run_rows(function: RowFunction, kernel: RowFn, values: &[u64], rows: usize, results: *mut u8, work: &mut TextWork) {
+    let (width, size) = (function.width(), function.stored().width());
+    let mut run = |start: usize| unsafe { kernel(values[start * width..].as_ptr(), rows - start, results.add(start * size), work) };
+    let mut left = run(0);
+    // As in `run_text`.
+    let mut most = 1;
+    while left > 0 {
+        let (now, start) = (most.min(left), rows - left);
+        for (row, values) in values[start * width..].chunks_exact(width).take(now).enumerate() {
+            let RowFunction::Like(like) = function else { unreachable!("all others do every row") };
+            let texts: Vec<Text> = values.chunks_exact(2).map(|text| Text { first: text[0], rest: text[1] }).collect();
+            let texts: Vec<&[u8]> = texts.iter().map(|text| unsafe { text.bytes() }).collect();
+            unsafe { results.cast::<i32>().add(start + row).write(like.matches(texts[0], &texts[1..]) as i32) };
+        }
+        let before = left - now;
+        left = if before > 0 { run(rows - before) } else { 0 };
+        most = if left == before { most * 2 } else { 1 };
+    }
+}
 
 impl RowFunction {
     pub const NO_END: i64 = i64::MAX;
@@ -59,6 +86,7 @@ impl RowFunction {
             RowFunction::Substring | RowFunction::Repeat => 1,
             RowFunction::Position | RowFunction::Split | RowFunction::Extreme { .. } => 2,
             RowFunction::Replace => 3,
+            RowFunction::Like(like) => 1 + like.pieces(),
             RowFunction::List { of, kind } => kind.texts(of),
         }
     }
@@ -68,7 +96,7 @@ impl RowFunction {
         match self {
             RowFunction::Substring => 2,
             RowFunction::Repeat | RowFunction::Split => 1,
-            RowFunction::Position | RowFunction::Replace | RowFunction::Extreme { .. } => 0,
+            RowFunction::Position | RowFunction::Replace | RowFunction::Extreme { .. } | RowFunction::Like(_) => 0,
             RowFunction::List { of, kind } => kind.numbers(of),
         }
     }
@@ -90,6 +118,7 @@ impl RowFunction {
     pub fn ty(self) -> Type {
         match self {
             RowFunction::Position => Type::Int64,
+            RowFunction::Like(_) => Type::Boolean,
             RowFunction::List { of, kind } => kind.ty(of),
             _ => Type::Text,
         }
@@ -133,6 +162,7 @@ impl RowFunction {
     pub fn apply(self, texts: &[&[u8]], numbers: &[i64]) -> i64 {
         match self {
             RowFunction::Position => find::simple_position(texts[1], texts[0]) as i64,
+            RowFunction::Like(like) => like.constant(&texts[1..]).matches(texts[0]) as i64,
             RowFunction::List { of, kind } => kind.with_constants(of, &texts[1..].iter().map(|text| Some(*text)).collect::<Vec<_>>(), numbers).expect("the others are constants").apply(texts[0]),
             _ => unreachable!("the result is a string"),
         }
@@ -155,7 +185,7 @@ impl RowFunction {
                 let function = kind.with_constants(of, &texts[1..].iter().map(|text| Some(*text)).collect::<Vec<_>>(), numbers);
                 function.expect("the others are constants").apply_text(texts[0])
             }
-            RowFunction::Position => unreachable!("the result is a number"),
+            RowFunction::Position | RowFunction::Like(_) => unreachable!("the result is a number"),
         }
     }
 
@@ -168,6 +198,7 @@ impl RowFunction {
             RowFunction::Replace => TextFunction::Replace(Replace::new(texts[0]?, texts[1]?)),
             RowFunction::Split => TextFunction::Split { delimiter: ConstantText::new(texts[0]?), number: numbers[0] },
             RowFunction::Extreme { .. } => return None,
+            RowFunction::Like(like) => TextFunction::like(like.constant(&texts.iter().copied().collect::<Option<Vec<_>>>()?)),
             RowFunction::List { of, kind } => TextFunction::List(kind.with_constants(of, texts, numbers)?),
         })
     }
@@ -179,6 +210,9 @@ impl RowFunction {
         }
         if let RowFunction::List { of, kind: ListRow::Item } = self {
             return list::item_kernel(of);
+        }
+        if let RowFunction::Like(like) = self {
+            return like.kernel();
         }
         let mut builder = Builder::new();
         let f = &mut builder;
@@ -244,7 +278,7 @@ impl RowFunction {
                 from_fn(|half| f.select_x(is_left, Cond::Ne, zero, left[half], right[half]))
             }
             RowFunction::List { of, kind } => kind.emit_text(f, of, texts, numbers, strings),
-            RowFunction::Position => unreachable!("the result is a number"),
+            RowFunction::Position | RowFunction::Like(_) => unreachable!("the result is a number, or it has a kernel of its own"),
         }
     }
 }

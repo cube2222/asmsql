@@ -3,7 +3,7 @@
 
 use super::{dates::Interval, json, lists, unsupported};
 use crate::{
-    Arithmetic, Bounds, Column, Comparison, Error, Expr, ExprKind, FloatFunction, JsonFunction, Pad, Pattern, Result, RowFunction, Substring, TextFunction, TextList, Type,
+    Arithmetic, Bounds, Column, Comparison, Error, Expr, ExprKind, FloatFunction, JsonFunction, Pad, Result, RowFunction, Substring, TextFunction, TextList, Trim, Type,
     calendar::{DAY, DateFunction, HOUR, MINUTE, SECOND}, converted as closest, float_order, floats::MOST_DIGITS,
     from_float_order, json_values::Form, parse_text, plan::power_of_ten, text::{LONGEST_REPEATED, MOST_PADDED, cannot_convert, no_result},
 };
@@ -1093,18 +1093,28 @@ pub fn or(left: Expr, right: Expr) -> Expr {
     left.or_if_needed(right)
 }
 
-pub fn like(value: Expr, pattern: Pattern) -> Expr {
-    let function = match pattern.only() {
-        Some(text) => TextFunction::Equals(text.into()),
-        None => TextFunction::Like(Arc::new(pattern)),
-    };
-    Expr::of_text(function, value)
-}
-
-/// Whether a text has this somewhere.
-pub fn containing(text: &str) -> TextFunction {
-    let escaped = text.chars().flat_map(|char| ['%', '_', '\\'].contains(&char).then_some('\\').into_iter().chain([char]));
-    TextFunction::Like(Arc::new(Pattern::new(&format!("%{}%", escaped.collect::<String>()), Some('\\'), false)))
+/// Fails if a pattern ends with the escape character, where there's nothing that it could be about.
+pub fn unless_escaped_end(pattern: &Expr, escape: char, matches: Expr) -> Result<Expr> {
+    let mut last = pattern;
+    if let ExprKind::Concat(parts) = &pattern.kind {
+        let end = &parts[parts.len() - 1];
+        // Numbers are never empty, unlike other values.
+        if !end.ty.is_text() && end.has_no_wildcards(Some(escape)) {
+            return Ok(matches);
+        }
+        if matches!(&end.kind, ExprKind::Text(text) if String::from_utf8_lossy(text.bytes()).chars().any(|char| char != escape)) {
+            last = end;
+        }
+    }
+    // After an even number of them, each one is about the next one.
+    let before = Trim::new(&escape.to_string(), false, true).map_or(last.clone(), |trim| Expr::of_text(TextFunction::Trim(trim), last.clone()));
+    let count = calculation(Arithmetic::Subtract, characters(last.clone()), characters(before), Type::Int64);
+    const ERROR: &str = "a pattern can't end with its escape character";
+    match constant(&count) {
+        Some(count) if count % 2 == 1 => Err(Error::NoResult(ERROR.into())),
+        Some(_) => Ok(matches),
+        None => unless(Expr::compare(Comparison::Eq, calculation(Arithmetic::Remainder, count, long(2), Type::Int64), long(1)), ERROR, matches),
+    }
 }
 
 /// Whether the value is one of several texts.

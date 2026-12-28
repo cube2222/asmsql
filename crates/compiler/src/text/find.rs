@@ -52,32 +52,40 @@ impl Needle {
             }
             Needle::Text { start, len } => {
                 let same = f.label();
-                let (at, start, left) = (f.variable(at), f.get(*start), f.get(*len));
-                let (start, left) = (f.variable(start), f.variable(left));
-                f.branch_x_imm(left, Cond::BelowEq, 2, same);
-                let (next, last) = (f.label(), f.label());
-                f.place(next);
-                let sides = [at, start].map(|side| f.ldr_q(side, 0));
-                let different = f.eor::<Q>(sides[0], sides[1]);
-                f.branch_x_imm(left, Cond::BelowEq, 16, last);
-                branch_if_any(f, different, to);
-                for side in [at, start] {
-                    let after = f.add_p_imm(side, 16);
-                    f.set(side, after);
-                }
-                let fewer = f.sub_x_imm(left, 16);
-                f.set(left, fewer);
-                f.jump(next);
-                f.place(last);
-                let sides = [at, start].map(|side| f.ldr_q(side, 0));
-                let different = f.eor::<Q>(sides[0], sides[1]);
-                let [inside] = first_bytes(f, left);
-                let different = f.and::<Q>(different, inside);
-                branch_if_any(f, different, to);
+                let at = f.variable(at);
+                f.branch_x_imm(*len, Cond::BelowEq, 2, same);
+                compare_bytes(f, at.fixed(), *start, *len, to);
                 f.place(same);
             }
         }
     }
+}
+
+/// Jumps if the bytes at two places aren't the same. This starts new blocks.
+pub fn compare_bytes(f: &mut Builder, at: Val<P>, other: Var<P>, len: Var<X>, to: Label) {
+    let (at, other, left) = (f.variable(at), f.get(other), f.get(len));
+    let (other, left) = (f.variable(other), f.variable(left));
+    let different = |f: &mut Builder| {
+        let sides = [at, other].map(|side| f.ldr_q(side, 0));
+        f.eor::<Q>(sides[0], sides[1])
+    };
+    let (next, last) = (f.label(), f.label());
+    f.place(next);
+    let bits = different(f);
+    f.branch_x_imm(left, Cond::BelowEq, 16, last);
+    branch_if_any(f, bits, to);
+    for side in [at, other] {
+        let after = f.add_p_imm(side, 16);
+        f.set(side, after);
+    }
+    let fewer = f.sub_x_imm(left, 16);
+    f.set(left, fewer);
+    f.jump(next);
+    f.place(last);
+    let bits = different(f);
+    let [inside] = first_bytes(f, left);
+    let bits = f.and::<Q>(bits, inside);
+    branch_if_any(f, bits, to);
 }
 
 /// Which two bytes of a string to look for: those that should be the rarest ones.

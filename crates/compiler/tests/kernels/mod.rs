@@ -3,7 +3,7 @@
 #![allow(dead_code)] // Not every test needs all of it.
 
 use backend::{Function, Kernel, Pool};
-use compiler::{RowFn, RowFunction, TEXT_SLACK, Text, TextFn, TextFunction, TextWork, WorkSize, run_text};
+use compiler::{RowFunction, TEXT_SLACK, Text, TextFn, TextFunction, TextWork, WorkSize, run_rows, run_text};
 use std::{ops::Range, ptr::null_mut};
 
 /// SplitMix64.
@@ -151,6 +151,11 @@ pub fn applied(function: RowFunction, row: &Row) -> Vec<u8> {
     if function.ty().is_text() { function.apply_text(&texts, &row.numbers) } else { function.apply(&texts, &row.numbers).to_le_bytes()[..function.stored().width()].to_vec() }
 }
 
+/// A kernel that leaves all rows to plain Rust.
+unsafe extern "C" fn none(_: *const u64, rows: usize, _: *mut u8, _: *mut TextWork) -> usize {
+    rows
+}
+
 /// Runs the kernel, and the interpreter as well if `interpreted`. `expected` can return `None` if the result doesn't matter.
 pub fn check_rows(function: RowFunction, rows: &[Row], interpreted: bool, random: &mut Random, expected: &dyn Fn(&Row) -> Option<Vec<u8>>) {
     let views = Views::new(&rows.iter().flat_map(|row| row.texts.clone()).collect::<Vec<_>>(), random);
@@ -171,15 +176,25 @@ pub fn check_rows(function: RowFunction, rows: &[Row], interpreted: bool, random
     let width = function.stored().width();
     for interpreted in [false, true].into_iter().filter(|other| interpreted || !other) {
         let (mut results, mut memory) = (vec![0x55u8; rows.len() * width], vec![0xa5u8; size]);
-        let work = [TextWork { strings: memory.as_mut_ptr(), stack: null_mut(), bitmap: null_mut() }];
+        let mut work = [TextWork { strings: memory.as_mut_ptr(), stack: null_mut(), bitmap: null_mut() }];
         if interpreted {
             let place = work.as_ptr_range();
             let numbers = values.as_ptr_range();
             let ranges = [views.ranges(), vec![range(&results), range(&memory), function.memory(), place.start as usize..place.end as usize, numbers.start as usize..numbers.end as usize]].concat();
-            assert_eq!(unsafe { code.interpret(&[values.as_ptr() as u64, rows.len() as u64, results.as_mut_ptr() as u64, work.as_ptr() as u64], &ranges) }, 0);
+            let mut left = rows.len();
+            while left > 0 {
+                let start = rows.len() - left;
+                let arguments = [values[start * function.width()..].as_ptr() as u64, left as u64, results[start * width..].as_mut_ptr() as u64, work.as_ptr() as u64];
+                left = unsafe { code.interpret(&arguments, &ranges) as usize };
+                if left > 0 {
+                    let start = rows.len() - left;
+                    unsafe { run_rows(function, none, &values[start * function.width()..], 1, results[start * width..].as_mut_ptr(), &mut work[0]) };
+                    left -= 1;
+                }
+            }
         } else {
             let kernel = Kernel::new(&code.allocate(Pool::ALL));
-            unsafe { kernel.function::<RowFn>()(values.as_ptr(), rows.len(), results.as_mut_ptr(), work.as_ptr().cast_mut()) };
+            unsafe { run_rows(function, kernel.function(), &values, rows.len(), results.as_mut_ptr(), &mut work[0]) };
         }
         for (row, result) in rows.iter().zip(results.chunks(width)) {
             let Some(expected) = expected(row) else { continue };

@@ -1008,6 +1008,21 @@ mod tests {
         same("s NOT LIKE 'a!_' ESCAPE '!'", "s <> 'a_'");
         same("s LIKE 'a%%_'", "s ~~ 'a%_'");
         same("s ILIKE 'ab%'", "s ~~* 'Ab%'");
+        same("s LIKE 'a%' = (a > 1)", "(s LIKE 'a%') = (a > 1)");
+        same("s ~ 'a' || '+'", "regexp_matches(s, 'a+')");
+        same("s !~* 'a+'", "NOT regexp_matches(s, 'a+', 'i')");
+        same("s ~ '^a%'", "s LIKE 'a\\%%'");
+        same("s !~ 'a_$'", "s NOT LIKE '%a\\_'");
+        same("s ~ '^a$'", "s = 'a'");
+        same("starts_with(s, 'a_')", "s LIKE 'a\\_%'");
+        same("suffix(s, 'a%')", "s LIKE '%a\\%'");
+        same("contains(s, t || 'a')", "contains(s, t || upper('') || 'a')");
+        // Numbers have no wildcards, so nothing has to be checked.
+        same("s LIKE '%\\_' || a || '%'", "contains(s, '_' || a)");
+        same("s LIKE a || '%'", "starts_with(s, a || '')");
+        same("s ILIKE '%A' || a", "ends_with(lower(s), 'a' || a)");
+        same("s LIKE a || ''", "s LIKE '' || a || '' ESCAPE '$'");
+        same("s LIKE NULL", "NULL LIKE s");
         same("s IN ('b', 'a', 'b')", "s IN ('a', 'b')");
         same("s IN ('a')", "s = 'a'");
         same("NOT s < t", "s >= t");
@@ -1022,10 +1037,13 @@ mod tests {
         same("s = 'a' || upper('b') || 1.50 || true", "s = 'aB1.50true'");
         same("s || ('' || t) || 'a' || 1 = t", "(s || t || 'a1') = t");
         for sql in [
-            "a LIKE '1%'", "s LIKE t", "s LIKE 'a' ESCAPE 'bc'", "s LIKE 'ab' ESCAPE 'b'", "s < 5", "s < a", "s IN (1)",
+            "a LIKE '1%'", "s LIKE a", "s LIKE t ESCAPE t", "s LIKE 'a' ESCAPE 'bc'", "s ~ t", "s ~ '('", "s < 5", "s < a", "s IN (1)",
             "length(a) = 1", "length(s, t) = 1", "length(DISTINCT s) = 1", "upper(a) = 'A'", "s + 1 = 2",
         ] {
             assert!(matches!(filter(sql), Err(Error::Unsupported(_))), "{sql}: {:?}", filter(sql));
+        }
+        for sql in ["s LIKE 'ab' ESCAPE 'b'", "s LIKE t || 'b' ESCAPE 'b' AND s LIKE 'bbb' ESCAPE 'b'"] {
+            assert!(matches!(filter(sql), Err(Error::NoResult(_))), "{sql}: {:?}", filter(sql));
         }
     }
 
@@ -1205,7 +1223,7 @@ mod tests {
     #[test]
     fn regular_expressions_of_a_word_are_patterns() {
         let filter = |sql: &str| format!("{:?}", plan(sql).unwrap());
-        for (regex, like) in [("'google'", "'%google%'"), ("'a_b'", "'%a\\_b%' escape '\\'")] {
+        for (regex, like) in [("'google'", "'%google%'"), ("'a_b'", "'%a\\_b%' escape '\\'"), ("'^http'", "'http%'")] {
             assert_eq!(filter(&format!("select count(*) from ints where regexp_matches(name, {regex})")), filter(&format!("select count(*) from ints where name like {like}")));
         }
     }

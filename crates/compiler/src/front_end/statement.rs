@@ -90,7 +90,7 @@ impl Dialect for QueryDialect {
     /// it. In DuckDB, they come last, and in PostgreSQL somewhere in the middle, where both would cast the key.
     ///
     /// `^` is a power, and not an operation on bits. So it comes before `*`, but after a sign, for which the parser uses the same number as for `*`. As in
-    /// PostgreSQL and DuckDB, `||` comes after `+`, so `'a' || 1 + 2` is `a3`.
+    /// PostgreSQL and DuckDB, `||` comes after `+`, so `'a' || 1 + 2` is `a3`. `~` and its relatives are the same as `LIKE`.
     fn get_next_precedence(&self, parser: &Parser) -> Option<std::result::Result<u8, ParserError>> {
         let of_sign = self.prec_value(Precedence::MulDivModOp);
         match parser.peek_token_ref().token {
@@ -98,7 +98,17 @@ impl Dialect for QueryDialect {
             Token::Caret => Some(Ok(of_sign)),
             Token::Mul | Token::Div | Token::DuckIntDiv | Token::Mod => Some(Ok(of_sign - 1)),
             Token::StringConcat => Some(Ok(self.prec_value(Precedence::PlusMinus) - 1)),
+            Token::Tilde | Token::TildeAsterisk | Token::ExclamationMarkTilde | Token::ExclamationMarkTildeAsterisk
+            | Token::DoubleTilde | Token::DoubleTildeAsterisk | Token::ExclamationMarkDoubleTilde | Token::ExclamationMarkDoubleTildeAsterisk => Some(Ok(self.prec_value(Precedence::Like))),
             _ => None,
+        }
+    }
+
+    /// As in PostgreSQL and DuckDB, `LIKE` comes before `=`, so `s LIKE 'a%' = true` is about whether it matches.
+    fn prec_value(&self, precedence: Precedence) -> u8 {
+        match precedence {
+            Precedence::Like => DuckDbDialect.prec_value(Precedence::Eq) + 1,
+            _ => DuckDbDialect.prec_value(precedence),
         }
     }
 

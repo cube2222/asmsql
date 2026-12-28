@@ -8,6 +8,7 @@ mod facts;
 #[cfg(debug_assertions)]
 mod form;
 mod joins;
+mod like;
 mod needed;
 mod nulls;
 mod numbers;

@@ -31,6 +31,11 @@ impl Pad {
         Pad { len, at_start, fill: ConstantText::new(fill.as_bytes()) }
     }
 
+    /// What it adds comes from this.
+    pub fn fill(&self) -> &[u8] {
+        self.fill.bytes()
+    }
+
     fn cut(&self) -> Substring {
         Substring::new(1, Some(self.len as u64))
     }

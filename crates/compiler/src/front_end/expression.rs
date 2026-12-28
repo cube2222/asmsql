@@ -2,7 +2,7 @@
 
 use super::{Columns, Output, dates, grouping::Keys, json, level::Level, lists, outside::is_name, sort_key, subqueries::{self, Around}, tables::TableScope, types, unnest, unsupported, windows};
 use crate::{
-    Aggregate, Arithmetic, Case, Comparison, ConstantText, Error, Expr, ExprKind, FloatFunction, Pattern, Regex, Result, RowFunction, SortKey, Spread, TextFunction, TextOfRows, Trim, Type, json_values::Form, parse_text,
+    Aggregate, Arithmetic, CalculatedLike, Case, Comparison, ConstantText, Error, Expr, ExprKind, FloatFunction, Regex, Result, RowFunction, SortKey, Spread, TextFunction, TextOfRows, Trim, Type, json_values::Form, parse_text,
     text::cannot_convert,
 };
 use sqlparser::ast::{
@@ -333,29 +333,47 @@ fn binary(expr: &ast::Expr, left: &ast::Expr, op: &BinaryOperator, right: &ast::
         BinaryOperator::PGILikeMatch => return like(expr, left, right, None, true, scope),
         BinaryOperator::PGNotLikeMatch => return like(expr, left, right, None, false, scope).map(not),
         BinaryOperator::PGNotILikeMatch => return like(expr, left, right, None, true, scope).map(not),
+        BinaryOperator::PGRegexMatch => return regex_operator(expr, left, right, "", scope),
+        BinaryOperator::PGRegexIMatch => return regex_operator(expr, left, right, "i", scope),
+        BinaryOperator::PGRegexNotMatch => return regex_operator(expr, left, right, "", scope).map(not),
+        BinaryOperator::PGRegexNotIMatch => return regex_operator(expr, left, right, "i", scope).map(not),
         _ => return unsupported(expr),
     };
     comparison(left, op, right, scope)
 }
 
 fn like(expr: &ast::Expr, value: &ast::Expr, pattern: &ast::Expr, escape: Option<&ast::Expr>, ignores_case: bool, scope: &mut dyn Scope) -> Result<Expr> {
-    let value = expression(value, scope)?;
-    let Some(pattern) = constant_text(pattern).filter(|_| value.ty.is_string()) else { return unsupported(expr) };
-    let escape = match escape {
-        None => Some('\\'),
-        Some(escape) => {
-            let Some(escape) = constant_text(escape) else { return unsupported(expr) };
-            let mut chars = escape.chars();
-            let first = chars.next();
-            let before = pattern.chars().rev().take_while(|char| Some(*char) == first).count();
-            // At the end of the pattern, there's nothing that it could be about.
-            if chars.next().is_some() || before % 2 == 1 {
-                return unsupported(expr);
-            }
-            first
-        }
-    };
-    Ok(types::like(value, Pattern::new(&pattern, escape, ignores_case)))
+    let (value, pattern) = (text(expr, value, scope)?, text(expr, pattern, scope)?);
+    let Some(escape) = escape else { return Ok(Expr::like(value, pattern, Some('\\'), ignores_case)) };
+    if is_null(escape) {
+        return Ok(Expr::null(Type::Boolean));
+    }
+    let Some(escape) = constant_text(escape) else { return unsupported(format!("`{expr}`, because the escape character isn't a constant")) };
+    let mut chars = escape.chars();
+    let (first, None) = (chars.next(), chars.next()) else { return unsupported(format!("`{expr}`, because there can only be one escape character")) };
+    let matches = Expr::like(value, pattern.clone(), first, ignores_case);
+    first.map_or(Ok(matches.clone()), |escape| types::unless_escaped_end(&pattern, escape, matches))
+}
+
+/// Whether a text matches a regular expression.
+fn matches_regex(expr: &ast::Expr, value: &ast::Expr, pattern: &str, options: &str, scope: &mut dyn Scope) -> Result<Expr> {
+    let value = text(expr, value, scope)?;
+    let (at_start, rest) = pattern.strip_prefix('^').map_or((false, pattern), |rest| (true, rest));
+    let (at_end, rest) = rest.strip_suffix('$').map_or((false, rest), |rest| (true, rest));
+    if options.is_empty() && !rest.contains(|char| r"\.+*?()|[]{}^$".contains(char)) {
+        return Ok(Expr::of_row(RowFunction::Like(CalculatedLike::containing(at_start, at_end)), vec![value, Expr::text(rest.as_bytes())]));
+    }
+    let regex = Regex::matches(pattern, options).or_else(|reason| invalid(pattern, reason))?;
+    Ok(Expr::of_text(TextFunction::Regex(regex.into()), value))
+}
+
+/// The operator `~`. Unlike a function, it gets by without a type if the pattern is null.
+fn regex_operator(expr: &ast::Expr, value: &ast::Expr, pattern: &ast::Expr, options: &str, scope: &mut dyn Scope) -> Result<Expr> {
+    match constant_text(pattern) {
+        Some(pattern) => matches_regex(expr, value, &pattern, options, scope),
+        None if is_null(pattern) => Ok(Expr::null(Type::Boolean)),
+        None => unsupported(format!("`{expr}`, because the regular expression isn't a constant")),
+    }
 }
 
 fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -> Result<Expr> {
@@ -422,6 +440,12 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
             }
         }
         ("array_contains" | "list_contains" | "array_has" | "list_has", [list, value]) if let Some(list) = list_argument(list, scope)? => lists::contains(list, value, scope),
+        ("contains", [list, value]) if let Some(list) = list_argument(list, scope)? => lists::contains(list, value, scope),
+        ("contains" | "starts_with" | "ends_with" | "prefix" | "suffix", [value, part]) => {
+            let texts = [value, part].map(|value| text(expr, value, scope)).into_iter().collect::<Result<_>>()?;
+            let like = CalculatedLike::containing(["starts_with", "prefix"].contains(&&name[..]), ["ends_with", "suffix"].contains(&&name[..]));
+            Ok(Expr::of_row(RowFunction::Like(like), texts))
+        }
         ("array_position" | "list_position" | "array_indexof" | "list_indexof", [list, value]) if let Some(list) = list_argument(list, scope)? => lists::position(list, value, scope),
         ("array_append" | "list_append" | "array_push_back", [list, value]) => lists::with_value(expression(list, scope)?, expression(value, scope)?, false),
         ("array_prepend" | "list_prepend", [value, list]) => lists::with_value(expression(list, scope)?, expression(value, scope)?, true),
@@ -464,14 +488,7 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
             let (condition, value) = (comparison(value, Comparison::Eq, other, scope)?, expression(value, scope)?);
             Ok(Expr::case_if_needed(condition, Expr::null(value.ty), value))
         }
-        ("regexp_matches" | "regexp_like", [text, others @ ..]) if let Some([pattern, options]) = strings(others) => {
-            let is_plain = |char: char| !r"\.+*?()|[]{}^$".contains(char);
-            if options.is_empty() && pattern.chars().all(is_plain) {
-                return of_text(expr, types::containing(&pattern), text, scope);
-            }
-            let regex = Regex::matches(&pattern, &options).or_else(|reason| invalid(&pattern, reason))?;
-            of_text(expr, TextFunction::Regex(regex.into()), text, scope)
-        }
+        ("regexp_matches" | "regexp_like", [value, others @ ..]) if let Some([pattern, options]) = strings(others) => matches_regex(expr, value, &pattern, &options, scope),
         ("regexp_replace", [text, others @ ..]) if let Some([pattern, with, options]) = strings(others) => {
             let regex = Regex::replace(&pattern, &with, &options).or_else(|reason| invalid(&pattern, reason))?;
             of_text(expr, TextFunction::Regex(regex.into()), text, scope)

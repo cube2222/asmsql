@@ -1,5 +1,6 @@
 //! Strings, and functions of them. While a column is read, a kernel calculates a function for many strings at once.
 
+mod calculated_like;
 mod capitalize;
 mod case;
 mod find;
@@ -21,17 +22,18 @@ mod trim;
 
 use crate::{Bounds, ColumnType, Type, hash, lines::Converter};
 use backend::{B16, BitRange, Builder, Cond, D2, Function, Mask, P, Val, Var, X};
+pub use calculated_like::{CalculatedLike, Wildcards};
 pub use case::Case;
 pub use json::{JsonFunction, JsonRecord};
 pub use find::Replace;
 pub use list::ListFunction;
 pub use groups::{TextGroupState, TextGroups, TextGroupsFn, text_of};
-pub use like::Pattern;
+pub use like::{Pattern, has_cases};
 pub use order::{CompareFn, End, TextList, TextRange, compare_columns, compare_with};
 pub use pad::{LONGEST_REPEATED, MOST_PADDED, Pad};
 pub use parse::{description as cannot_convert, error as unreadable, error_at, error_bytes, no_result, parse as parse_text};
 pub use regex::{Regex, WorkSize};
-pub use row::{Nulls, RowFn, RowFunction};
+pub use row::{Nulls, RowFn, RowFunction, run_rows};
 pub use substring::Substring;
 pub use trim::Trim;
 use find::{Needle, PartNumber};
@@ -225,6 +227,14 @@ pub struct TextWork {
 const SIGN: u64 = 1 << 63;
 
 impl TextFunction {
+    /// Whether it matches a pattern.
+    pub fn like(pattern: Pattern) -> TextFunction {
+        match pattern.only() {
+            Some(text) => TextFunction::Equals(text.into()),
+            None => TextFunction::Like(Arc::new(pattern)),
+        }
+    }
+
     pub fn ty(&self) -> Type {
         match self {
             TextFunction::List(function) => function.ty(),

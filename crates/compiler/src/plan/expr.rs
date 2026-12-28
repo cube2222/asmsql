@@ -327,6 +327,12 @@ impl Expr {
     /// A function of several values, or a simpler one if only a single text isn't a constant.
     pub fn of_row(function: RowFunction, mut values: Vec<Expr>) -> Expr {
         let ty = function.ty();
+        if let RowFunction::Like(like) = function && !like.is_exact() {
+            // What's in the pattern may be known better by now.
+            let text = values.remove(0);
+            let (escape, ignores_case) = like.options();
+            return Expr::like(text, Expr::concat(like.joined(Expr::text(b"%"), values)), escape, ignores_case);
+        }
         match function.nulls() {
             // One that's collected for `array_agg` is never a constant.
             Nulls::Kept if ty != Type::Text && let Some(items) = values.iter().map(constant_item).collect::<Option<Vec<_>>>() => return Expr::list(values[0].ty, &items),

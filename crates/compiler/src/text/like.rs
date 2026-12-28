@@ -102,6 +102,11 @@ impl Symbol {
     }
 }
 
+/// Whether others only differ from it in their case.
+pub fn has_cases(char: char) -> bool {
+    cases(char).len() > 1
+}
+
 /// As in DuckDB, characters only differ in their case if they have the same lowercase character.
 fn cases(char: char) -> Vec<char> {
     let lower = lower(char);

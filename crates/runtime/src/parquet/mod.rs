@@ -54,6 +54,13 @@ pub struct Buffers {
 /// About how much everything takes that a thread keeps for a column, whatever is in the file: the values of a batch in all forms that they have on the way.
 const FIXED: usize = 100 << 10;
 
+/// The same for a column with almost nothing in it. Buffers for pages have some room that nothing is ever written to, see [`PageBuffer`](content::PageBuffer).
+const LEAST: usize = 512 << 10;
+
+/// How much a thread has at the same time of a column that's larger than that. Most writers start a new page after 1 MB, there's usually a dictionary, and texts keep
+/// their pages until the end of a batch.
+const MOST_AT_ONCE: usize = 3 << 20;
+
 /// One or more files. They can have their columns in a different order.
 #[derive(Clone)]
 pub struct ParquetTable {
@@ -278,6 +285,16 @@ impl ParquetTable {
         let mut has_enough = has_enough;
         let is_known = |file: usize, number: usize| self.known.contains(&(file, number));
         groups.take_while(move |(_, _, group)| !has_enough(group)).filter(move |(file, number, group)| can_match(*file, group) && !is_known(*file, *number)).map(|(file, number, _)| (file, number))
+    }
+
+    /// About how much memory a thread needs for its columns while it reads these row groups. That's only a guess, so it doesn't look at all of them.
+    pub(crate) fn usual_memory(&self, scan: &Scan, morsels: &[(Morsel, Fetch)]) -> usize {
+        let of_column = |number: usize| {
+            let len = |morsel: &Morsel| self.files[morsel.file].metadata.row_groups[morsel.row_group].uncompressed_len(self.columns[number].files[morsel.file].leaf).unwrap_or(MOST_AT_ONCE);
+            // Buffers can have twice as much room as they need.
+            LEAST + 2 * morsels.iter().take(100).map(|(morsel, _)| len(morsel)).max().unwrap_or(0).min(MOST_AT_ONCE)
+        };
+        stored_columns(&scan.columns).iter().map(|(number, _)| of_column(*number)).sum()
     }
 
     /// How many rows there are in the row groups that a scan can't leave out.

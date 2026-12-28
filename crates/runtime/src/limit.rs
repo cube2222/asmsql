@@ -21,6 +21,11 @@ impl QueryMemory {
         QueryMemory { used: AtomicUsize::new(0), limit, left: Mutex::default() }
     }
 
+    /// How much nobody has taken yet.
+    pub fn left(&self) -> usize {
+        self.limit.saturating_sub(self.used.load(Relaxed))
+    }
+
     /// Whether more than half of it is in use.
     pub fn is_scarce(&self) -> bool {
         self.used.load(Relaxed) > self.limit / 2

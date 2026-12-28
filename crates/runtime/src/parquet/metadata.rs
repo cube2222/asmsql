@@ -83,6 +83,8 @@ pub struct RowGroup {
 struct Chunk {
     codec: i64,
     range: Range<u64>,
+    /// How many bytes its pages have in total after decompressing them, or 0 if the file doesn't say so. Nothing relies on that.
+    uncompressed_len: u64,
     statistics: Statistics,
 }
 
@@ -543,7 +545,7 @@ fn element_at(elements: &[SchemaElement], at: usize) -> &SchemaElement {
 
 impl Chunk {
     fn parse(r: &mut Reader) -> Self {
-        let mut chunk = Chunk { codec: 0, range: 0..0, statistics: Statistics::default() };
+        let mut chunk = Chunk { codec: 0, range: 0..0, uncompressed_len: 0, statistics: Statistics::default() };
         let mut field = Field::default();
         while r.next(&mut field) {
             match field.id {
@@ -555,13 +557,14 @@ impl Chunk {
     }
 
     fn parse_metadata(r: &mut Reader) -> Self {
-        let (mut ty, mut codec, mut len, mut data, mut dictionary) = (0, 0, 0, 0, 0);
+        let (mut ty, mut codec, mut uncompressed_len, mut len, mut data, mut dictionary) = (0, 0, 0, 0, 0, 0);
         let mut statistics = Statistics::default();
         let mut field = Field::default();
         while r.next(&mut field) {
             match field.id {
                 1 => ty = r.zigzag(),
                 4 => codec = r.zigzag(),
+                6 => uncompressed_len = r.zigzag().max(0) as u64,
                 7 => len = r.large_size(),
                 9 => data = r.large_size(),
                 11 => dictionary = r.zigzag(),
@@ -572,7 +575,7 @@ impl Chunk {
         // Some writers set the dictionary's offset to 0 if there is none.
         let start = if dictionary > 0 { data.min(dictionary as u64) } else { data };
         // Both have less than 64 bits, so this can't wrap around.
-        Chunk { codec, range: start..start + len, statistics }
+        Chunk { codec, range: start..start + len, uncompressed_len, statistics }
     }
 }
 
@@ -647,6 +650,11 @@ impl RowGroup {
     /// Where the pages of a column are in the file.
     pub fn range(&self, leaf: usize) -> Range<u64> {
         self.chunks[leaf].range.clone()
+    }
+
+    /// How large the pages of a column are in total, if the footer says so.
+    pub fn uncompressed_len(&self, leaf: usize) -> Option<usize> {
+        Some(self.chunks[leaf].uncompressed_len as usize).filter(|len| *len > 0)
     }
 
     /// The pages of a column, given the bytes in its range.

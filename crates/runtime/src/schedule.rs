@@ -111,6 +111,11 @@ impl Stop {
         Stop { cancel: cancel.clone(), enough: Cancel::new(), bound: Arc::new(SharedBound::new()), end, first: Arc::default(), started: Arc::default() }
     }
 
+    /// See [`Cancel::note`].
+    pub(crate) fn note(&self, text: impl FnOnce() -> String) {
+        self.cancel.note(text);
+    }
+
     /// Rows after this aren't good enough anymore.
     pub fn tighten(&self, bound: Bound) {
         self.bound.tighten(bound);

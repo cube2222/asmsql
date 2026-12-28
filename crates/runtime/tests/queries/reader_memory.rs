@@ -92,3 +92,30 @@ fn buffers_of_other_queries() {
     }
 }
 
+/// With all 105 columns of ClickBench, four threads need more than this limit.
+#[test]
+fn many_columns_with_a_small_limit() {
+    let file = |number: usize| format!("{}/../../local/data/hits/hits_{}.parquet", env!("CARGO_MANIFEST_DIR"), number * 10);
+    let files: Vec<String> = (0..4).map(file).collect();
+    let run = |megabytes: usize, columns: Option<&str>| {
+        let mut engine = Engine::new(Options { threads: 4, query_memory: megabytes << 20, record: true, ..Default::default() });
+        let table = engine.open(&files.iter().map(|file| &file[..]).collect::<Vec<_>>()).unwrap();
+        let of_all = table.schema().names.iter().map(|name| format!("min(\"{name}\"), count(\"{name}\")")).collect::<Vec<_>>().join(", ");
+        engine.add("t", table);
+        let result = engine.query(&format!("SELECT {} FROM t", columns.unwrap_or(&of_all))).unwrap();
+        let notes: Vec<String> = result.record.iter().map(|note| note.text.clone()).filter(|text| text.contains("threads read")).collect();
+        (texts_of(&result), notes)
+    };
+    let (expected, notes) = run(4000, None);
+    assert_eq!(notes, [""; 0]);
+    let (found, notes) = run(400, None);
+    assert!(found == expected);
+    assert!(notes.len() == 1 && notes[0].starts_with("only 1 of 4 threads"), "{notes:?}");
+    // That's enough for a few columns with all threads.
+    let (_, notes) = run(400, Some("max(\"UserID\"), max(\"URL\")"));
+    assert_eq!(notes, [""; 0]);
+}
+
+fn texts_of(result: &runtime::QueryResult) -> Vec<String> {
+    result.rows.iter().flat_map(|row| row.map(|value| value.map_or("NULL".into(), |value| value.to_string())).collect::<Vec<_>>()).collect()
+}

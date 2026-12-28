@@ -1461,6 +1461,11 @@ fn conditions_that_no_row_passes() {
 fn tables_from_subqueries() {
     compare_fixed("tables", &[
         "SELECT k, n FROM (SELECT k, count(*) AS n FROM a GROUP BY k) WHERE n > 1 AND k < 7",
+        // Whether there's a match is never null, but there may be no row at all.
+        "WITH t AS (SELECT id, EXISTS (SELECT * FROM c WHERE c.k = b.k) AS f FROM b WHERE x > 5) SELECT a.id, t.f FROM a LEFT JOIN t ON t.id = a.id",
+        "WITH t AS (SELECT id, k IN (SELECT m FROM c) AS f FROM b WHERE x > 5) SELECT a.id, t.id, t.f, t.f IS NULL FROM a FULL JOIN t ON t.id = a.x",
+        "SELECT id, (SELECT a.k IN (SELECT m FROM c) WHERE a.x > 5) FROM a",
+        "SELECT id, (SELECT a.k IN (SELECT m FROM c) FROM b WHERE b.id = a.x) FROM a",
         "SELECT n, count(*), sum(k) FROM (SELECT k, count(*) AS n, sum(x) FROM a GROUP BY k) GROUP BY n",
         "SELECT avg(n), max(s) FROM (SELECT m, count(DISTINCT k) AS n, max(s) AS s FROM a GROUP BY m HAVING count(*) > 1)",
         "SELECT n FROM (SELECT count(*) AS n FROM a) WHERE n > 2",

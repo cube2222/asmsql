@@ -2,6 +2,15 @@
 
 What happened since 2026-12-25, also while Kuba was away. Newest first, and all times are in UTC. Entries without a date are from 2026-12-25. The [action plan](current_status.md#right-now-the-action-plan) says what comes next.
 
+## 2026-12-28, 00:27: `IS DISTINCT FROM`, and text that nobody needs
+
+- **`IS [NOT] DISTINCT FROM` works,** also as the key of a join. It's like `=`, but null is a value like any other.
+- **Text that nobody needs doesn't cause errors anymore.** In `CASE WHEN n < 5 THEN 'n' || (n * 2) END`, the calculation could fail for rows that the `CASE` rules out. Conditions around text are handled in a single place now, `plan/needed.rs`, also for `AND`, `OR` and subqueries.
+- **A `CASE`, `AND` or `OR` with too many parts is an error** that says so. Before, planning some of them never ended. About 5 in 10,000 random queries are like that.
+- **No other result has the address of freed memory.** All tests of queries ran once with an allocator that overwrites it.
+- **The pause comes earlier,** before the long hunt and the benchmark. (Kuba) And tests for a single piece only take about 5 minutes now, because they took nearly all of the machine's time.
+- **148 affected tests, the unit tests and the suite passed.**
+
 ## 2026-12-28, 00:10: no more garbage in results, and faster lists of long texts
 
 - **The garbage in a result is fixed.** After an `ORDER BY`, a `CASE` with a text of more than 12 bytes could return something else. A result now keeps the constants of all code that ran for it, and not only those of the plan. The random query that had found it was wrong in 5 of 5 runs before, and in none of 5 with the fix.

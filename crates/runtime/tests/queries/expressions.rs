@@ -1342,6 +1342,7 @@ fn independent(keys: Vec<Sql>) -> Vec<Sql> {
 }
 
 /// A query for both engines.
+#[derive(Clone)]
 struct Query {
     ours: String,
     duckdb: String,
@@ -1949,7 +1950,16 @@ fn names_and_positions_of_keys() {
         "SELECT 7, count(*) FROM t WHERE i_tiny > 5 GROUP BY 1",
         "SELECT max(i_tiny) + 1 AS largest FROM t HAVING largest > 0",
     ];
-    let queries = queries.map(|sql| Query { ours: sql.into(), duckdb: sql.into() });
+    let mut queries = queries.map(|sql| Query { ours: sql.into(), duckdb: sql.into() }).to_vec();
+    // DuckDB doesn't find these keys in a larger condition.
+    for (key, having, theirs) in [
+        ("i_tiny > 0 AND flag", "(i_tiny > 0 AND flag) AND count(*) > 5", "k AND n > 5"),
+        ("i_tiny > 0 AND flag", "(i_tiny > 0 AND flag) OR count(*) < 0", "k OR n < 0"),
+        ("i_tiny_n > 0 AND flag_n", "((i_tiny_n > 0 AND flag_n)) IS NOT NULL AND NOT (i_tiny_n > 0 AND flag_n)", "NOT k"),
+        ("i_tiny > 0 OR flag", "(i_tiny > 0 OR flag) AND count(*) > 5", "k AND n > 5"),
+    ] {
+        queries.push(Query { ours: format!("SELECT {key}, count(*) FROM t GROUP BY {key} HAVING {having}"), duckdb: format!("SELECT * FROM (SELECT {key} AS k, count(*) AS n FROM t GROUP BY 1) WHERE {theirs}") });
+    }
     let directory = Directory::new("expressions-test-names");
     let mut engine = engine();
     engine.add("t", table(&columns));

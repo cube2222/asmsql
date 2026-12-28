@@ -304,7 +304,8 @@ impl<'a> Clauses<'a> {
     fn results_of_groups(&self, groups: &mut GroupScope, level: &Level, own: &[Expr]) -> Result<(Vec<Output>, Vec<SortKey>)> {
         // As for `WHERE`, but a name can also be one of the result, and those aren't known yet.
         let mut others = vec![];
-        for condition in self.select.having.iter().flat_map(conjuncts) {
+        let conditions = self.select.having.as_ref().map_or(vec![], |having| conjuncts_of_groups(having, groups));
+        for condition in conditions {
             if has_subquery(condition) {
                 others.push(condition);
                 continue;
@@ -430,6 +431,18 @@ fn conjuncts(condition: &ast::Expr) -> Vec<&ast::Expr> {
     match condition {
         ast::Expr::BinaryOp { left, op: ast::BinaryOperator::And, right } => [conjuncts(left), conjuncts(right)].concat(),
         ast::Expr::Nested(inner) => conjuncts(inner),
+        _ => vec![condition],
+    }
+}
+
+/// The same for `HAVING`. A key can be several conditions with `AND` in between, and then nothing is known about each of them alone.
+fn conjuncts_of_groups<'a>(condition: &'a ast::Expr, groups: &mut GroupScope) -> Vec<&'a ast::Expr> {
+    if !groups.keys.exprs.iter().any(|key| matches!(key.kind, ExprKind::And(_))) {
+        return conjuncts(condition);
+    }
+    match condition {
+        ast::Expr::Nested(inner) => conjuncts_of_groups(inner, groups),
+        ast::Expr::BinaryOp { left, op: ast::BinaryOperator::And, right } if !matches!(groups.column(condition), Ok(Some(_))) => [left, right].map(|side| conjuncts_of_groups(side, groups)).concat(),
         _ => vec![condition],
     }
 }

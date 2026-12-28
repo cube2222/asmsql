@@ -54,7 +54,7 @@ A number of microseconds since midnight, with 64 bits. Adding an interval goes a
 
 **Tests:** each function against DuckDB for random dates from the year 1 to 9999, with the last and first day of months, leap years, and moments before 1970. Time zones for every hour of several years, in zones with odd offsets such as `Asia/Kathmandu`, and with rules that changed.
 
-**State:** steps 1 to 3 are built. (2026-12-28) Next is step 4.
+**State:** steps 1 to 4 are built. (2026-12-28) Next is step 5.
 
 ## What was changed on the way
 
@@ -133,3 +133,22 @@ On the remote machine with 8 cores, next to other jobs, on 2026-12-28. The first
 - **DuckDB calls a library for each value,** and gets 4 to 8 times slower with a time zone for groups by the day or the hour. That `date_diff` is so slow there [is known](https://github.com/duckdb/duckdb/issues/30567).
 - **Reading from CSV** isn't in the table: 2M local times that have to be converted take 39 ms, the same as a `TIMESTAMP` 34 ms, and ones with a `Z` 38 ms. DuckDB needs 319, 183 and 179 ms.
 - **Printing is the slowest,** because the offset is one of several texts, which has to be looked up and copied.
+
+## Reading and writing formats
+
+**How it works:**
+
+- **Both kinds of formats become the same list of parts** while planning: fixed texts, numbers with their digits, names, and offsets. `YYYY-MM-DD` and `%Y-%m-%d` are the same list, so everything after that exists only once.
+- **Writing** is one text put together from its parts, as for `strftime` before.
+- **Reading is a kernel for exactly this format.** It assumes at first that every number has all of its digits. Then every part is at a known place, and nothing depends on what came before. If a text doesn't fit, the kernel tries it again part by part, with one digit or two. What still doesn't fit goes to a simple version in Rust, which knows all rules and writes the errors.
+- **Names of months and days** are found with a single lookup: their first three letters times a constant are the place in a small table, and the other letters are compared with what's there.
+- **Weeks, names of time zones, and formats of more than 40 bytes** have no kernel, and always go to the simple version.
+
+**What was decided on the way:**
+
+- **`strptime` is the one of DuckDB,** with its defaults, `try_strptime`, and lists of formats, of which the first one that fits counts. On top of that, it reads `Z` as an offset, and `%F`, `%D` and `%R`.
+- **`to_date` and `to_timestamp` take the formats of PostgreSQL or of C,** depending on whether there's a `%`, which is what DataFusion has. The same goes for `to_char`.
+- **A text has to fit as a whole.** PostgreSQL's `to_date('2024-03-05 extra', 'YYYY-MM-DD')` ignores the rest, and a day that's missing is the first one.
+- **`YYYY-MM-DDTHH24:MI` is what it looks like.** PostgreSQL reads `DDTH` as the day with an ending, and prints `2024-03-05THH24:06`.
+- **An offset in a text is ignored if the type has no time zone,** also in columns of CSV and JSON files that are read as `TIMESTAMP`. Until now, `'2024-07-01 12:00+02'::TIMESTAMP` was 10:00. The coordinator decided this one.
+- **Left out:** formats that aren't constants, abbreviations such as `CEST` (`TZ`), Roman numerals (`RM`), `BC` and `AD`, `Y,YYY`, `IDDD`, `FX` and `TM`, and `to_char` for intervals and numbers. All of them are errors.

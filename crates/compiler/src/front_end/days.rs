@@ -2,8 +2,8 @@
 
 use super::{
     dates::{self, part_name},
-    expression::{Scope, constant_text, expression, literal_of, string},
-    formats::{self, Word},
+    expression::{Scope, constant_text, expression, literal_of, string, text},
+    formats::{self, Shape, Word},
     intervals::{self, Interval, Timed, is_zero, product, sum},
     types::{self, calculation, constant, date, is_moment, length_of_day, long, timestamp, with_constant},
     unsupported, zones,
@@ -71,8 +71,8 @@ pub fn function(expr: &ast::Expr, name: &str, arguments: &[ast::Expr], scope: &m
             _ => unsupported(expr),
         },
         ("last_day", [value]) => Ok(last_of_month(date(zones::local(day(expr, value, scope)?)))),
-        ("dayname", [value]) => formats::word_of(Word::Weekday, false, zones::local(day(expr, value, scope)?)),
-        ("monthname", [value]) => formats::word_of(Word::Month, false, zones::local(day(expr, value, scope)?)),
+        ("dayname", [value]) => formats::word_of(Word::Weekday, Shape::default(), zones::local(day(expr, value, scope)?)),
+        ("monthname", [value]) => formats::word_of(Word::Month, Shape::default(), zones::local(day(expr, value, scope)?)),
         ("strftime", [first, second]) => {
             // The format can come first as well.
             let is_format = |value: &ast::Expr| constant_text(value).is_some_and(|text| text.contains('%'));
@@ -82,6 +82,30 @@ pub fn function(expr: &ast::Expr, name: &str, arguments: &[ast::Expr], scope: &m
                 Some(format) => formats::formatted(value, &formats::pieces(&format)?),
                 None if super::expression::is_null(format) => Ok(Expr::null(Type::Text)),
                 None => unsupported(format!("`{expr}`, because the format isn't a constant")),
+            }
+        }
+        ("to_char", [value, format]) => {
+            let value = day(expr, value, scope)?;
+            match constant_text(format) {
+                Some(format) => formats::to_char(value, &format),
+                None if super::expression::is_null(format) => Ok(Expr::null(Type::Text)),
+                None => unsupported(format!("`{expr}`, because the format isn't a constant")),
+            }
+        }
+        ("strptime" | "try_strptime" | "to_date" | "to_timestamp", [value, format]) => {
+            let (value, session) = (text(expr, value, scope)?, scope.around().context.zone);
+            let formats = match format {
+                ast::Expr::Array(formats) if name.ends_with("strptime") => formats.elem.iter().map(constant_text).collect(),
+                _ => constant_text(format).map(|format| vec![format]),
+            };
+            match (formats, name) {
+                (None, "strptime" | "try_strptime") if super::expression::is_null(format) => Ok(Expr::null(Type::Timestamp)),
+                (None, "to_date") if super::expression::is_null(format) => Ok(Expr::null(Type::Date)),
+                (None, _) if super::expression::is_null(format) => Ok(Expr::null(Type::TimestampTz(session))),
+                (None, _) => unsupported(format!("`{expr}`, because the format isn't a constant")),
+                (Some(formats), "to_date") => formats::read_as(value, &formats[0], Type::Date),
+                (Some(formats), "to_timestamp") => formats::read_as(value, &formats[0], Type::TimestampTz(session)),
+                (Some(formats), _) => formats::parsed(value, &formats, name == "try_strptime", session),
             }
         }
         ("make_date", [days]) => match expression(days, scope)? {

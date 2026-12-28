@@ -2,7 +2,7 @@
 
 use super::{Arithmetic, Bounds, Column, Comparison, Exact, Type, conversion_can_fail, converted, float_order};
 use crate::{
-    ConstantText, End, FloatFunction, JsonFunction, ListFunction, Nulls, RowFunction, TextFunction, TextRange, ZoneFunction, ZoneKind,
+    ConstantText, End, FloatFunction, JsonFunction, ListFunction, MomentFormat, Nulls, RowFunction, TextFunction, TextRange, ZoneFunction, ZoneKind,
     calendar::{self, DateFunction},
     json_values::{self, Found}, lists::{Item, ListKind, ListRow, list_of}, parse_text,
     print::{padded, printed},
@@ -220,6 +220,11 @@ impl Expr {
                 // This is always long enough to have an address.
                 None => Expr::text(&unreadable(text.bytes(), *ty)).rest(),
             },
+            (ExprKind::Text(text), TextFunction::ParseMoment { format, explains }) => match format.read(text.bytes()) {
+                Some(_) => number(0),
+                None if !explains => number(1),
+                None => Expr::text(&format.error(text.bytes())).rest(),
+            },
             _ => Expr::of_text(function.clone(), text).rest(),
         })
     }
@@ -280,7 +285,7 @@ impl Expr {
     pub(super) fn as_second_of_text(&self) -> Option<(&TextFunction, &Expr)> {
         let ExprKind::Rest(of) = &self.kind else { return None };
         match &of.kind {
-            ExprKind::OfText { function: function @ (TextFunction::Parse { .. } | TextFunction::Json(_)), value } => Some((function, value)),
+            ExprKind::OfText { function, value } if function.has_second_number() => Some((function, value)),
             _ => None,
         }
     }
@@ -302,7 +307,21 @@ impl Expr {
         if ty == Type::Json { text.as_text(ty) } else { Expr::of_text(TextFunction::Parse { ty, explains }, text) }
     }
 
+    /// The date or timestamp that a text stands for in a format. Fails if it doesn't have that.
+    pub fn moment(text: Expr, format: Arc<MomentFormat>) -> Expr {
+        let (ty, function) = (format.ty, TextFunction::ParseMoment { format, explains: true });
+        let error = Expr::second_of_text(function.clone(), text.clone());
+        Expr { ty, kind: ExprKind::Parsed { value: Box::new(Expr::of_text(function, text)), error: Box::new(error) } }
+    }
+
     /// The same, but null instead of a failure.
+    pub fn moment_or_null(text: Expr, format: Arc<MomentFormat>) -> Expr {
+        let (ty, function) = (format.ty, TextFunction::ParseMoment { format, explains: false });
+        let has_format = Expr::compare(Comparison::Eq, Expr::second_of_text(function.clone(), text.clone()), Expr::constant(0, Type::Int64));
+        Expr::case(has_format, Expr::of_text(function, text), Expr::null(ty))
+    }
+
+    /// The same as [`parsed`](Self::parsed), but null instead of a failure.
     pub fn parsed_or_null(text: Expr, ty: Type) -> Expr {
         Expr::case(Expr::can_be_parsed(text.clone(), ty), Expr::parsed_value(text, ty, false), Expr::null(ty))
     }

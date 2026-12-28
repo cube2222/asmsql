@@ -13,10 +13,10 @@ use crate::{
 use backend::{B16, Builder, Cond, Function, Label, P, Val, Var, X};
 
 /// More bytes of a string aren't part of the error.
-const MOST_SHOWN: usize = 100;
+pub(super) const MOST_SHOWN: usize = 100;
 
 /// The most that an error has apart from the string. Bytes that aren't valid become up to three of them.
-const AROUND: usize = 64;
+pub const AROUND: usize = 64;
 
 /// The error for empty strings. They are common, and nulls look like them.
 static EMPTY: [u8; 4 + 15] = *b"\x0f\0\0\0an empty string";
@@ -92,14 +92,19 @@ pub fn parse(text: &[u8], ty: Type) -> Option<i64> {
 
 /// What the kernel leaves out. `explains` says whether errors have a text. Otherwise, they only aren't 0.
 pub fn parse_unusual(texts: &[Text], ty: Type, explains: bool, results: *mut u8, work: &mut TextWork) {
+    write_unusual(texts, explains, results, work, &|text| parse(text, ty), &|text| error(text, ty));
+}
+
+/// The same for anything that reads a text, or has an error if that isn't possible.
+pub(super) fn write_unusual(texts: &[Text], explains: bool, results: *mut u8, work: &mut TextWork, read: &dyn Fn(&[u8]) -> Option<i64>, error: &dyn Fn(&[u8]) -> Vec<u8>) {
     for (number, text) in texts.iter().enumerate() {
         let text = unsafe { text.bytes() };
-        let result = parse(text, ty).map_or_else(
+        let result = read(text).map_or_else(
             || {
                 if !explains {
                     return [0, 1];
                 }
-                let error = error(text, ty);
+                let error = error(text);
                 let place = work.strings;
                 unsafe {
                     place.copy_from_nonoverlapping(error.as_ptr(), error.len());
@@ -113,8 +118,9 @@ pub fn parse_unusual(texts: &[Text], ty: Type, explains: bool, results: *mut u8,
     }
 }
 
-pub fn work_size(lens: impl Iterator<Item = usize>, explains: bool) -> WorkSize {
-    WorkSize { strings: if explains { lens.map(|len| 3 * len.min(MOST_SHOWN) + AROUND).sum() } else { 0 }, ..WorkSize::default() }
+/// `around` is the most that an error has apart from the string.
+pub fn work_size(lens: impl Iterator<Item = usize>, explains: bool, around: usize) -> WorkSize {
+    WorkSize { strings: if explains { lens.map(|len| 3 * len.min(MOST_SHOWN) + around).sum() } else { 0 }, ..WorkSize::default() }
 }
 
 /// See [`TextFn`](super::TextFn). Stops at the first string that isn't written in the usual way.
@@ -135,7 +141,7 @@ pub fn kernel(ty: Type) -> Function {
 }
 
 /// Whole strings.
-struct InTexts {
+pub(super) struct InTexts {
     f: Builder,
     input: Var<P>,
     left: Var<X>,
@@ -146,9 +152,21 @@ struct InTexts {
     next: Label,
     empty: Label,
     unusual: Label,
+    /// The address of the error for empty strings.
+    pub(super) empty_error: u64,
 }
 
 impl InTexts {
+    /// Of the current string.
+    pub(super) fn end(&self) -> Var<P> {
+        self.end
+    }
+
+    /// Where strings go from now on that aren't usual. Returns where they went before.
+    pub(super) fn set_unusual(&mut self, unusual: Label) -> Label {
+        std::mem::replace(&mut self.unusual, unusual)
+    }
+
     fn advance(&mut self) {
         let f = &mut self.f;
         for pointer in [self.input, self.out] {
@@ -183,13 +201,13 @@ impl OfValues for InTexts {
         let at = f.select_p(len, Cond::BelowEq, most, inside, outside);
         let end = f.add_p(at, len);
         let end = f.variable(end);
-        (InTexts { f, input, left, out, len, end, next, empty, unusual }, at)
+        (InTexts { f, input, left, out, len, end, next, empty, unusual, empty_error: EMPTY.as_ptr() as u64 }, at)
     }
 
     fn into_function(mut self) -> Function {
         let f = &mut self.f;
         f.place(self.empty);
-        let (zero, error) = (f.constant::<X>(0), f.constant::<X>(EMPTY.as_ptr() as u64));
+        let (zero, error) = (f.constant::<X>(0), f.constant::<X>(self.empty_error));
         f.stp_x(zero, error, self.out, 0);
         self.advance();
         let mut f = self.f;
@@ -228,9 +246,9 @@ fn integers(ty: Type) -> Function {
     let (mut texts, at) = InTexts::new();
     let f = &mut texts.f;
     let (at, with_point) = (f.variable(at), f.label());
-    let unusual = std::mem::replace(&mut texts.unusual, with_point);
+    let unusual = texts.set_unusual(with_point);
     numbers::integer(&mut texts, at.fixed(), ty);
-    texts.unusual = unusual;
+    texts.set_unusual(unusual);
     texts.f.place(with_point);
     // With 10 digits, a number may not fit in 32 bits.
     numbers::decimal(&mut texts, at.fixed(), if ty == Type::Int32 { 9 } else { 18 }, 0);

@@ -584,9 +584,9 @@ fn casting_text() {
     }
     let list = |sql: &str| column(&columns, sql).map(|values| values.join(";"));
     for (sql, expected) in [
-        // Time zones change it to UTC, unlike in DuckDB, but not the date.
-        ("SELECT TRY_CAST(s || '+02:00' AS TIMESTAMP) FROM t WHERE s = '1994-01-31 10:20:30' LIMIT 1", "1994-01-31 08:20:30"),
-        ("SELECT CAST(s || ':00-05' AS DATE) || CAST('1994-01-31 23:00:00-05' AS TIMESTAMP) FROM t WHERE s = '1994-01-31 10:20' LIMIT 1", "1994-01-311994-02-01 04:00:00"),
+        // Without a time zone in the type, it's the time that is written there, as in DuckDB.
+        ("SELECT TRY_CAST(s || '+02:00' AS TIMESTAMP) FROM t WHERE s = '1994-01-31 10:20:30' LIMIT 1", "1994-01-31 10:20:30"),
+        ("SELECT CAST(s || ':00-05' AS DATE) || CAST('1994-01-31 23:00:00-05' AS TIMESTAMP) FROM t WHERE s = '1994-01-31 10:20' LIMIT 1", "1994-01-311994-01-31 23:00:00"),
         // Rows that don't matter never fail.
         ("SELECT sum(CAST(s AS INT)) FROM t WHERE s IN ('12', '00012')", "48"),
         ("SELECT sum(CASE WHEN s = '12' THEN CAST(s AS INT) ELSE 1 END) FROM t WHERE n < 9", "31"),

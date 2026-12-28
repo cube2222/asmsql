@@ -655,7 +655,7 @@ fn of_text(expr: &ast::Expr, function: TextFunction, text: &ast::Expr, scope: &m
 }
 
 /// A text, or null.
-fn text(expr: &ast::Expr, value: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
+pub fn text(expr: &ast::Expr, value: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
     let value = expression(value, scope)?;
     if types::is_null(&value) {
         return Ok(Expr::null(Type::Text));

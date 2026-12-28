@@ -59,6 +59,8 @@ pub(crate) fn moment(text: &str, ty: Type) -> Option<i64> {
     let ahead = number(hours).filter(|hours| *hours < 24)? * HOUR + number(minutes).filter(is_part)? * MINUTE + number(seconds).filter(is_part)? * SECOND;
     // There has to be a time.
     let local = text[..at].contains(':').then_some(&text[..at])?;
+    // Without a zone in the type, it's the time that's written there, as in PostgreSQL and DuckDB.
+    let ahead = if ty.zone().is_none() { 0 } else { ahead };
     read(local, &|_| if text.as_bytes()[at] == b'+' { ahead } else { -ahead })
 }
 
@@ -244,8 +246,8 @@ mod tests {
         let utc = |text: &str| dates::timestamp(text);
         for (text, expected) in [
             ("2020-01-31 10:20:30", utc("2020-01-31 10:20:30")), ("2020-01-31T10:20:30.5Z", utc("2020-01-31 10:20:30.5")), ("2020-01-31 10:20Z", utc("2020-01-31 10:20:00")),
-            ("2020-01-31 10:20:30.123456789", utc("2020-01-31 10:20:30.123456")), ("2020-01-31 10:20:30+02", utc("2020-01-31 08:20:30")), ("2020-01-31 10:20:30.5-0530", utc("2020-01-31 15:50:30.5")),
-            ("2020-01-01T00:30:00+01:00", utc("2019-12-31 23:30:00")), ("2020-01-31", utc("2020-01-31 00:00:00")),
+            ("2020-01-31 10:20:30.123456789", utc("2020-01-31 10:20:30.123456")), ("2020-01-31 10:20:30+02", utc("2020-01-31 10:20:30")), ("2020-01-31 10:20:30.5-0530", utc("2020-01-31 10:20:30.5")),
+            ("2020-01-01T00:30:00+01:00", utc("2020-01-01 00:30:00")), ("2020-01-31", utc("2020-01-31 00:00:00")),
         ] {
             assert!(expected.is_some());
             assert_eq!(parse(text.as_bytes(), Type::Timestamp), expected, "{text}");
@@ -256,7 +258,7 @@ mod tests {
         }
         let nanos = |text: &str| dates::timestamp_ns(text);
         for (text, expected) in [
-            ("2020-01-31 10:20:30.123456789+02:00", nanos("2020-01-31 08:20:30.123456789")), ("2020-01-31T10:20:30.5Z", nanos("2020-01-31 10:20:30.5")), ("2020-01-31", nanos("2020-01-31 00:00:00")),
+            ("2020-01-31 10:20:30.123456789+02:00", nanos("2020-01-31 10:20:30.123456789")), ("2020-01-31T10:20:30.5Z", nanos("2020-01-31 10:20:30.5")), ("2020-01-31", nanos("2020-01-31 00:00:00")),
         ] {
             assert!(expected.is_some());
             assert_eq!(parse(text.as_bytes(), Type::TimestampNs), expected, "{text}");
@@ -274,11 +276,11 @@ mod tests {
             assert_eq!(parse(text.as_bytes(), warsaw), None, "{text}");
         }
         // The local time wouldn't fit here.
-        assert_eq!(parse(b"2262-04-12 07:02:47.9434521+14:00", Type::TimestampNs), nanos("2262-04-11 17:02:47.9434521"));
+        assert_eq!(parse(b"2262-04-12 07:02:47.9434521+14:00", Type::TimestampTzNs(Zone::utc())), nanos("2262-04-11 17:02:47.9434521"));
         assert_eq!(parse(b"2262-04-12 07:02:47.9434521", Type::TimestampTzNs(Zone::named("Pacific/Apia").unwrap())), nanos("2262-04-11 18:02:47.9434521"));
         // Only without the time zone, there would be room for these.
         for text in ["3020-01-31 10:20:30", "2262-04-11 23:47:16.854775807-00:01", "1677-09-21 00:12:43.145224192+00:01"] {
-            assert_eq!(parse(text.as_bytes(), Type::TimestampNs), None, "{text}");
+            assert_eq!(parse(text.as_bytes(), Type::TimestampTzNs(Zone::utc())), None, "{text}");
         }
     }
 }

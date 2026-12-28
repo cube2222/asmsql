@@ -203,6 +203,52 @@ fn formats() {
     compare(&all, 6);
 }
 
+/// PostgreSQL's formats, next to the same ones in DuckDB.
+#[test]
+fn formats_as_in_postgres() {
+    let formats = [
+        ("YYYY-MM-DD", "%Y-%m-%d"), ("YYYY-MM-DD HH24:MI:SS", "%Y-%m-%d %H:%M:%S"), ("DD.MM.YY", "%d.%m.%y"), ("HH12:MI AM", "%I:%M %p"), ("FMDD. FMMonth YYYY", "%-d. %B %Y"), ("Dy, DD Mon YYYY", "%a, %d %b %Y"), ("yyyymmdd", "%Y%m%d"),
+        ("IYYY-\"W\"IW-ID", "%G-W%V-%u"), ("DDD", "%j"), ("FMDDD FMHH24", "%-j %-H"), ("HH24:MI:SS.US", "%H:%M:%S.%f"), ("\"on\" FMDay", "on %A"), ("YYYY-MM-DD\"T\"HH24", "%Y-%m-%dT%H"), ("YYYY-MM-DDTHH24", "%Y-%m-%dT%H"), ("FF3 FF6", "%g %f"), ("[MM]", "[%m]"),
+    ];
+    let mut all: Vec<(String, String)> = formats.iter().flat_map(|(ours, theirs)| ["a", "t"].map(|column| (format!("to_char({column}, '{ours}')"), format!("strftime({column}, '{theirs}')")))).collect();
+    all.extend([
+        ("HH:MI:SS.MS pm", "lower(strftime(t, '%I:%M:%S.%g %p'))"), ("MONTH|month|Mon|MON", "rpad(upper(monthname(t)), 9, ' ') || '|' || rpad(lower(monthname(t)), 9, ' ') || strftime(t, '|%b|') || upper(strftime(t, '%b'))"), ("Day!", "rpad(dayname(t), 9, ' ') || '!'"),
+        ("Q", "quarter(t)::VARCHAR"), ("CC", "printf('%02d', century(t))"), ("J", "(t::DATE - DATE '1970-01-01' + 2440588)::VARCHAR"), ("D", "(dayofweek(t) + 1)::VARCHAR"), ("WW W", "lpad(((dayofyear(t) + 6) // 7)::VARCHAR, 2, '0') || ' ' || (day(t) + 6) // 7"),
+        ("YYY-Y-IY", "right(strftime(t, '%Y'), 3) || '-' || right(strftime(t, '%Y'), 1) || '-' || right(strftime(t, '%G'), 2)"), ("SSSSS", "(epoch_us(t - date_trunc('day', t)) // 1000000)::VARCHAR"), ("FF1 FF2", "left(strftime(t, '%f'), 1) || ' ' || left(strftime(t, '%f'), 2)"),
+        ("FMDDth DDTH", "day(t) || CASE WHEN day(t) IN (1, 21, 31) THEN 'st' WHEN day(t) IN (2, 22) THEN 'nd' WHEN day(t) IN (3, 23) THEN 'rd' ELSE 'th' END || strftime(t, ' %d') || CASE WHEN day(t) IN (1, 21, 31) THEN 'ST' WHEN day(t) IN (2, 22) THEN 'ND' WHEN day(t) IN (3, 23) THEN 'RD' ELSE 'TH' END"),
+        ("OF TZH:TZM", "CASE WHEN t IS NOT NULL THEN '+00 +00:00' END"), ("A.M.", "CASE WHEN hour(t) < 12 THEN 'A.M.' ELSE 'P.M.' END || right(t::VARCHAR, 0)"),
+    ].map(|(ours, theirs)| (format!("to_char(t, '{ours}')"), theirs.to_string())));
+    all.push(("to_char(t, '%d/%m')".into(), "strftime(t, '%d/%m')".into()));
+    compare(&all, 8);
+}
+
+/// Texts in many formats, which are made from a column and read again. DuckDB reads the same texts.
+#[test]
+fn reading_formats() {
+    let mut all = vec![];
+    for format in [
+        "%Y-%m-%d", "%Y-%m-%d %H:%M:%S", "%d.%m.%Y", "%-d.%-m.%Y", "%-m/%-d/%Y %-I:%M %p", "%d %b %Y", "%A, %d. %B %Y %H:%M", "%Y%m%d%H%M%S", "%Y%m%d", "%Y-%j", "%G-W%V-%u", "%Y-%m-%dT%H:%M:%S.%f", "%H:%M %d/%m/%Y", "%Y-%m", "%Y", "%x %X", "%c", "%Y-%m-%d %H:%M:%S.%g", "%b %-d %Y",
+        "%Y %U %w", "%d of %B, %Y at %H o'clock",
+    ] {
+        let format = format.replace('\'', "''");
+        all.extend(["a", "t"].map(|column| format!("strptime(strftime({column}, '{format}'), '{format}')")));
+        // Some of them have another format, and some none at all.
+        all.push(format!("try_strptime(CASE n % 3 WHEN 0 THEN strftime(t, '{format}') WHEN 1 THEN strftime(t, '%d-%m-%Y') ELSE strftime(t, '{format}') || n END, '{format}')"));
+    }
+    all.extend(["strptime(CASE WHEN n > 0 THEN strftime(t, '%Y-%m-%d') ELSE strftime(t, '%d.%m.%Y %H:%M') END, ['%Y-%m-%d', '%d.%m.%Y %H:%M'])", "try_strptime(strftime(t, '%d/%m/%Y'), ['%m/%d/%Y', '%Y'])", "strftime(strptime(strftime(a, '%Y%m%d'), '%Y%m%d'), '%d.%m.%Y')"].map(String::from));
+    let mut all = same(all);
+    let short = "greatest(least(t, TIMESTAMP '2068-01-01'), TIMESTAMP '1969-01-01')";
+    all.push((format!("strptime(strftime({short}, '%y-%m-%d'), '%y-%m-%d')"), format!("strptime(strftime({short}, '%y-%m-%d'), '%y-%m-%d')")));
+    for (ours, theirs) in [
+        ("to_date(strftime(t, '%Y-%m-%d'), 'YYYY-MM-DD')", "t::DATE"), ("to_date(strftime(t, '%d/%m/%Y'), 'DD-MM-YYYY')", "t::DATE"), ("to_date(strftime(t, '%d %b %Y'), 'DD Mon YYYY')", "t::DATE"), ("to_date(strftime(a, '%Y%m%d'), 'YYYYMMDD')", "a"), ("to_date(strftime(a, '%Y-%m-%d'), '%Y-%m-%d')", "a"),
+        ("to_timestamp(strftime(t, '%Y-%m-%d %H:%M:%S'), 'YYYY-MM-DD HH24:MI:SS')", "date_trunc('second', t)::TIMESTAMPTZ"), ("to_timestamp(strftime(t, '%Y-%m-%d %I:%M %p'), 'YYYY-MM-DD HH:MI AM')::TIMESTAMP", "date_trunc('minute', t)"),
+        ("to_timestamp(strftime(t, '%Y-%m-%dT%H:%M:%S.%f'), 'YYYY-MM-DD\"T\"HH24:MI:SS.US')::TIMESTAMP", "t"),
+    ] {
+        all.push((ours.into(), theirs.into()));
+    }
+    compare(&all, 9);
+}
+
 #[test]
 fn buckets() {
     let mut all = vec![];
@@ -282,6 +328,15 @@ fn single_values() {
         ("time_bucket(INTERVAL '5 hours', DATE '2024-01-10'), date_bin(INTERVAL '1 day', DATE '2024-01-10', DATE '2024-01-01')", "2024-01-09 22:00:00|2024-01-10 00:00:00"),
         ("epoch_ms(1700000000123), epoch_ms(DATE '2024-01-01'), epoch_ns(TIMESTAMP_NS '2024-01-01 00:00:00.123456789'), epoch(TIMESTAMP_NS '2024-01-01 00:00:00.5')", "2023-11-14 22:13:20.123|1704067200000|1704067200123456789|1704067200.5"),
         ("strftime(TIMESTAMP_NS '2024-03-05 04:06:07.089123456', '%H:%M:%S.%n')", "04:06:07.089123456"),
+        ("'2024-07-01 12:00:00+02'::TIMESTAMP, TIMESTAMP '2024-07-01 12:00:00-05:30', '2024-07-01 23:00:00-05'::DATE", "2024-07-01 12:00:00|2024-07-01 12:00:00|2024-07-01"),
+        ("strptime('  5.3.2024 ', '%d.%m.%Y'), strptime('2024   3', '%Y %m'), strptime('16:06', '%H:%M'), strptime('12:30 am', '%I:%M %p'), strptime('2024-03-05 10 Z', '%Y-%m-%d %H %z')", "2024-03-05 00:00:00|2024-03-01 00:00:00|1900-01-01 16:06:00|1900-01-01 00:30:00|2024-03-05 10:00:00+00"),
+        ("strptime('2024-03-05 10:00 America/New_York', '%Y-%m-%d %H:%M %Z'), strptime('0.123456789', '%S.%n'), strptime('2024 10 2', '%Y %W %u'), strptime('2020 53 5', '%G %V %u'), strptime('2024 366', '%Y %j')", "2024-03-05 15:00:00+00|1900-01-01 00:00:00.123456789|2024-03-05 00:00:00|2021-01-01 00:00:00|2024-12-31 00:00:00"),
+        ("strptime(NULL, '%Y'), strptime('2024', NULL), try_strptime('x', '%Y'), try_strptime('', '%Y'), try_strptime('2024-02-30', '%Y-%m-%d'), try_strptime('2023 366', '%Y %j'), try_strptime('2024 53', '%G %V'), to_char(NULL::DATE, 'YYYY'), to_char(DATE '2024-01-01', NULL)", "NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL"),
+        ("to_date('2024/03/05', 'YYYY-MM-DD'), to_date('5 march 2024', 'DD Month YYYY'), to_date('69-01-02', 'YY-MM-DD'), to_date('70-01-02', 'YY-MM-DD'), to_date('2024-065', 'YYYY-DDD'), to_date('2024-W10-2', 'IYYY-\"W\"IW-ID')", "2024-03-05|2024-03-05|2069-01-02|1970-01-02|2024-03-05|2024-03-05"),
+        ("to_timestamp('2024-03-05 04:06 PM', 'YYYY-MM-DD HH:MI AM'), to_timestamp('2024-03-05 10 +0230', 'YYYY-MM-DD HH24 TZHTZM'), to_timestamp('2024-03-05 12.3', 'YYYY-MM-DD SS.MS'), to_timestamp('2024-03-05', '%Y-%m-%d')", "2024-03-05 16:06:00+00|2024-03-05 07:30:00+00|2024-03-05 00:00:12.3+00|2024-03-05 00:00:00+00"),
+        // These are what PostgreSQL returns, apart from `DDTHH24`.
+        ("to_char(TIMESTAMP '2024-03-05 16:06:07.089123', 'YYYY-MM-DD HH24:MI:SS.MS US YYY YY Y IYYY IY'), to_char(TIMESTAMP '2024-03-05 16:06:07', 'D ID DDD WW W IW Q CC J')", "2024-03-05 16:06:07.089 089123 024 24 4 2024 24|3 2 065 10 1 10 1 21 2460375"),
+        ("to_char(TIMESTAMP '2024-03-05 16:06:07.089123', '\"T\"YYYY \"a\\\"b\" x'), to_char(DATE '2024-03-05', 'Quarter Q'), to_char(DATE '2024-03-05', 'YYYY-MM-DDTHH24:MI'), to_char(DATE '2024-03-05', '')", "T2024 a\"b x|1uarter 1|2024-03-05T00:00|"),
         ("ARRAY[INTERVAL '1 day', INTERVAL '1 day 02:03:04']", "[1 day, '1 day 02:03:04']"),
         ("sum(x), avg(x) FROM (VALUES (INTERVAL '1 day'), (INTERVAL '2 hours')) t(x)", "1 day 02:00:00|13:00:00"),
         ("current_date - INTERVAL '1 year' < now(), age(current_date) < INTERVAL '1 day', age(DATE '2000-01-01') > INTERVAL '20 years'", "true|true|true"),
@@ -325,10 +380,15 @@ fn what_is_an_error() {
         "INTERVAL '1 month'", "age(DATE '2024-01-01', DATE '2020-01-01')", "INTERVAL '1 month' * i / 2 + DATE '2024-01-01' FROM t", "sum(INTERVAL '1 month') FROM t", "INTERVAL '1 day' * INTERVAL '1 day'", "INTERVAL '1 day' - DATE '2024-01-01'",
         "INTERVAL '1 day'::BIGINT", "date_diff('fortnight', d, d) FROM t", "date_diff('day', i, i) FROM t", "extract(dow FROM INTERVAL '1 day')", "strftime(d, '%Q') FROM t", "strftime(d, 'x%') FROM t", "strftime(d, i::VARCHAR) FROM t",
         "strftime(i, '%Y') FROM t", "time_bucket(INTERVAL '0 days', d) FROM t", "time_bucket(INTERVAL '1 month 1 day', d) FROM t", "time_bucket(i * INTERVAL '1 day', d) FROM t", "date_bin(INTERVAL '1 month', d, DATE '2024-01-01') FROM t", "make_date(1.5, 1, 1)",
-        "INTERVAL 'x' DAY",
+        "INTERVAL 'x' DAY", "strptime(i::VARCHAR, i::VARCHAR) FROM t", "strptime('1', '%Q')", "strptime('1', '%s')", "strptime(i, '%Y') FROM t", "strptime('1', [])", "to_char(d, 'Y,YYY') FROM t", "to_char(t, 'TZ') FROM t", "to_char(i, '999') FROM t", "to_date('1', 'Q')", "to_date('x')",
+        "to_char(INTERVAL '1 day', 'HH24')", "to_char(d, i::VARCHAR) FROM t",
     ] {
         let result = run(sql);
         assert!(matches!(result, Err(Error::Compiler(compiler::Error::Unsupported(_) | compiler::Error::Syntax(_)))), "{sql}: {result:?}");
+    }
+    for sql in ["strptime('2024-02-30', '%Y-%m-%d')", "strptime('2024-03-05 extra', '%Y-%m-%d')", "strptime('', '%Y')", "max(strptime(i::VARCHAR || '.13.2024', '%d.%m.%Y')) FROM t", "to_date('2024-03', 'YYYY-MM-DD')", "to_timestamp('13:00 PM', 'HH:MI AM')", "strptime('x', ['%Y', '%m'])"] {
+        let result = run(sql);
+        assert!(matches!(&result, Err(Error::Compiler(compiler::Error::NoResult(error))) if error.contains("the format `")), "{sql}: {result:?}");
     }
     assert!(matches!(run("'1 dya'::INTERVAL"), Err(Error::Compiler(compiler::Error::NotConverted(_)))));
 }

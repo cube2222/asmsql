@@ -113,7 +113,7 @@ impl JsonFunction {
 
     pub fn work_size(&self, lens: impl Iterator<Item = usize>) -> WorkSize {
         match self.form {
-            Form::Cast(_) | Form::IsArray => super::parse::work_size(lens, true),
+            Form::Cast(_) | Form::IsArray => super::parse::work_size(lens, true, super::parse::AROUND),
             Form::Values => WorkSize { strings: lens.map(find::longest_list).sum::<usize>() + SLACK, ..WorkSize::default() },
             // What an escaped character stands for never takes more bytes, but there are names that take more than a number.
             _ => WorkSize { strings: lens.map(|len| len.max(LONGEST_NAME)).sum::<usize>() + SLACK, ..WorkSize::default() },

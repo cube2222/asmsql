@@ -9,6 +9,7 @@ pub mod json;
 mod like;
 mod md5;
 pub mod list;
+pub mod moments;
 mod new;
 mod order;
 mod pad;
@@ -28,6 +29,7 @@ pub use case::Case;
 pub use json::{JsonFunction, JsonRecord};
 pub use find::Replace;
 pub use list::ListFunction;
+pub use moments::MomentFormat;
 pub use groups::{TextGroupState, TextGroups, TextGroupsFn, text_of};
 pub use like::{Pattern, has_cases};
 pub use order::{CompareFn, End, TextList, TextRange, compare_columns, compare_with};
@@ -174,6 +176,8 @@ pub enum TextFunction {
     /// The value that it stands for. This gives two numbers, like a string: the second one isn't 0 if it doesn't stand for one. If
     /// `explains`, that's the address of an error. See [`Expr::parsed`](crate::Expr::parsed).
     Parse { ty: Type, explains: bool },
+    /// The same for a date or a timestamp in a format.
+    ParseMoment { format: Arc<MomentFormat>, explains: bool },
     /// A value in JSON. If there's none, the second number of the result is [`json::MISSING`]. See [`Expr::json`](crate::Expr::json).
     Json(JsonFunction),
     /// Several of these at once. The result is a string with all of their results.
@@ -207,6 +211,7 @@ pub unsafe fn run_text(function: &TextFunction, kernel: TextFn, other: impl Fn()
         let (some, to) = (&texts[start..start + now], results.wrapping_add(start * width));
         match function {
             TextFunction::Parse { ty, explains } => parse::parse_unusual(some, *ty, *explains, to, work),
+            TextFunction::ParseMoment { format, explains } => moments::read_unusual(format, some, *explains, to, work),
             TextFunction::Json(function) => json::find_unusual(std::slice::from_ref(function), some, to, work),
             TextFunction::JsonRecord(record) => json::find_unusual(&record.functions, some, to, work),
             _ => _ = unsafe { other()(some.as_ptr(), now, to, work) },
@@ -251,6 +256,7 @@ impl TextFunction {
             _ if self.makes_text() => Type::Text,
             TextFunction::Regex(regex) => if regex.is_condition() { Type::Boolean } else { Type::Text },
             TextFunction::Parse { ty, .. } => *ty,
+            TextFunction::ParseMoment { format, .. } => format.ty,
             TextFunction::Json(function) => function.ty(),
             _ => unreachable!("these make text"),
         }
@@ -267,7 +273,7 @@ impl TextFunction {
     /// How the results are stored.
     pub fn stored(&self) -> ColumnType {
         match self.ty() {
-            _ if let TextFunction::Parse { .. } | TextFunction::Json(_) = self => ColumnType::Text,
+            _ if self.has_second_number() => ColumnType::Text,
             ty if ty.is_text() => ColumnType::Text,
             _ if self.bounds().is_narrow() => ColumnType::Int32,
             _ => ColumnType::Int64,
@@ -305,6 +311,7 @@ impl TextFunction {
             TextFunction::Regex(regex) => regex.apply(text),
             TextFunction::List(function) => function.apply(text),
             TextFunction::Parse { ty, .. } => parse_text(text, *ty).unwrap_or(0),
+            TextFunction::ParseMoment { format, .. } => format.read(text).unwrap_or(0),
             _ => unreachable!("the result is a string"),
         }
     }
@@ -334,12 +341,12 @@ impl TextFunction {
 
     /// Whether there's a second number that matters, although the result isn't text: the address of an error, or whether there's a value.
     pub fn has_second_number(&self) -> bool {
-        matches!(self, TextFunction::Parse { .. } | TextFunction::Json(_))
+        matches!(self, TextFunction::Parse { .. } | TextFunction::ParseMoment { .. } | TextFunction::Json(_))
     }
 
     /// Whether the second number of a result can be the address of an [error](error_at).
     pub fn has_errors(&self) -> bool {
-        matches!(self, TextFunction::Parse { explains: true, .. } | TextFunction::Json(JsonFunction { form: json::Form::Cast(_) | json::Form::IsArray, .. }))
+        matches!(self, TextFunction::Parse { explains: true, .. } | TextFunction::ParseMoment { explains: true, .. } | TextFunction::Json(JsonFunction { form: json::Form::Cast(_) | json::Form::IsArray, .. }))
     }
 
     /// The kernel for strings that [the first one](Self::generate) can't do, if there are such.
@@ -354,6 +361,7 @@ impl TextFunction {
             TextFunction::Regex(regex) => return regex.generate(),
             TextFunction::Case(case) => return case::kernel(*case),
             TextFunction::Parse { ty, .. } => return parse::kernel(*ty),
+            TextFunction::ParseMoment { format, .. } => return format.kernel(),
             TextFunction::Json(function) => return json::find_kernel(std::slice::from_ref(function), false),
             TextFunction::JsonRecord(record) => return json::find_kernel(&record.functions, false),
             _ => {}
@@ -405,7 +413,7 @@ impl TextFunction {
 
     /// Whether its kernel gets a [`TextWork`].
     pub fn needs_work(&self) -> bool {
-        self.makes_text() || matches!(self, TextFunction::Regex(_) | TextFunction::Parse { .. } | TextFunction::Json(_) | TextFunction::JsonRecord(_))
+        self.makes_text() || self.has_second_number() || matches!(self, TextFunction::Regex(_) | TextFunction::JsonRecord(_))
     }
 
     /// How much memory that needs for strings with these lengths.
@@ -421,7 +429,8 @@ impl TextFunction {
             TextFunction::Md5 => md5::work_size(lens),
             TextFunction::Pad(pad) => pad.work_size(lens),
             TextFunction::Repeat(count) => WorkSize { strings: lens.map(|len| pad::repeated(len, *count as i64)).sum::<usize>() + NEW_TEXT_SLACK, ..WorkSize::default() },
-            TextFunction::Parse { explains, .. } => parse::work_size(lens, *explains),
+            TextFunction::Parse { explains, .. } => parse::work_size(lens, *explains, parse::AROUND),
+            TextFunction::ParseMoment { format, explains } => parse::work_size(lens, *explains, format.around()),
             TextFunction::Json(function) => function.work_size(lens),
             TextFunction::JsonRecord(record) => record.work_size(lens),
             TextFunction::List(function) => function.work_size(lens),
@@ -514,6 +523,7 @@ impl TextFunction {
             TextFunction::Replace(replace) => replace.memory().to_vec(),
             TextFunction::Pad(pad) => pad.memory(),
             TextFunction::Parse { ty, .. } => [Converter::memory(), ty.zone().map_or(vec![], Zone::memory)].concat(),
+            TextFunction::ParseMoment { format, .. } => format.memory(),
             TextFunction::Json(function) => function.memory(),
             TextFunction::JsonRecord(record) => record.memory(),
             TextFunction::List(function) => function.memory(),
@@ -811,6 +821,7 @@ impl fmt::Debug for TextFunction {
             TextFunction::Pad(pad) => write!(f, "{pad:?}"),
             TextFunction::Repeat(count) => write!(f, "Repeat({count})"),
             TextFunction::Parse { ty, .. } => write!(f, "Parse({ty})"),
+            TextFunction::ParseMoment { format, .. } => write!(f, "ParseMoment({format:?})"),
             TextFunction::Json(function) => write!(f, "{function:?}"),
             TextFunction::JsonRecord(record) => write!(f, "{:?}", record.functions),
             TextFunction::JsonEntry(number) => write!(f, "Entry({number})"),

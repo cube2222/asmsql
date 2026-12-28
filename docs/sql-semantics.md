@@ -170,7 +170,7 @@ We follow RE2, as DuckDB does, with two exceptions: letters are about Unicode, a
 | `DATE + INTERVAL '1' MONTH` | Timestamp | Timestamp | Date | Date |
 | `DATE + INTERVAL '5' HOUR` | Timestamp | Timestamp | Date, without the time | Timestamp |
 | `CAST(15901 AS DATE)`, a date plus a `BIGINT` | Error | Error | Works | Works |
-| `'2024-01-31 10:00:00+02:00'::TIMESTAMP` | **10:00** | 10:00 | 08:00, in UTC | 08:00, in UTC |
+| `'2024-01-31 10:00:00+02:00'::TIMESTAMP` | 10:00 | 10:00 | **08:00, in UTC** | 10:00 |
 | `'2024-01-31 24:00:00'` | Works | Works | Error | Error |
 | Nanoseconds in Parquet files | - | Kept | Kept | Kept, as `TIMESTAMP_NS` |
 | Nanoseconds cast to `DATE` or `TIMESTAMP` | - | Closest | Towards zero | Rounded down |
@@ -178,6 +178,28 @@ We follow RE2, as DuckDB does, with two exceptions: letters are about Unicode, a
 - **A date plus months stays a date,** because nothing in the result needs a time of day.
 - **Nanoseconds are kept,** because cutting them changes groups and comparisons. DuckDB's date functions round to microseconds first, so `date_trunc` of the last nanosecond of 1969 returns 1970 there. The old Parquet format with 96 bits stays in microseconds, as in DuckDB.
 - **Casts round down,** because the last moment of a day still belongs to that day.
+
+**Formats:**
+
+| | PostgreSQL | DuckDB | DataFusion | Ours |
+|---|---|---|---|---|
+| Writing with `%Y-%m-%d` | - | `strftime` | `to_char` | Both |
+| Writing with `YYYY-MM-DD` | `to_char` | - | - | `to_char` |
+| Reading with `%Y-%m-%d` | - | `strptime` | `to_date`, `to_timestamp` | All three |
+| Reading with `YYYY-MM-DD` | `to_date`, `to_timestamp` | - | - | The same two |
+| `2024-03-05 extra` with only the date in the format | **Works** | Error | Error | Error |
+| `2024-03` with a day in the format | **March 1st** | Error | Error | Error |
+| `to_char(..., 'YYYY-MM-DDTHH24:MI')` | **`2024-03-05THH24:06`** | - | - | `2024-03-05T16:06` |
+| `to_char(..., 'TZ')` | `CEST` | - | - | Error, but `OF` works |
+| The year for `16:06` with `%H:%M` or `HH24:MI` | 1 BC | 1900 | Error | 1900, or 1 BC |
+| `69` as `%y` or `YY` | 2069 | 1969 | 2069 | 1969 as `%y`, 2069 as `YY` |
+| `Z` for `%z` | - | Error | Error | Works |
+
+- **A format with a `%` is one as in C, and all others are as in PostgreSQL.** So `to_char`, `to_date` and `to_timestamp` take both.
+- **A text has to fit as a whole.** PostgreSQL ignores what's missing at the end, and what comes after it, which hides mistakes. `try_strptime` returns null for texts that don't fit.
+- **In PostgreSQL's formats, a separator stands for any other one,** so `2024/03/05` fits `YYYY-MM-DD`. Spaces stand for one or more in all formats. Names of months and days can have any case.
+- **`TH` after a number is an ending such as `5th`,** also for us. Only in `DDTHH24`, we take the `T` as itself, because nobody wants the other thing.
+- **`strptime` returns a `TIMESTAMPTZ` if the format has `%z` or `%Z`,** and a `TIMESTAMP_NS` with `%n`, as in DuckDB. `to_timestamp` always returns a `TIMESTAMPTZ`.
 
 **Functions of dates:**
 

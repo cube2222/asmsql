@@ -181,7 +181,7 @@ pub fn timestamp(source: &mut impl Source, at: Val<P>, ty: Type) {
 }
 
 /// The moment of a local time, in microseconds.
-fn utc(f: &mut Builder, local: Val<X>, zone: Zone) -> Val<X> {
+pub(crate) fn utc(f: &mut Builder, local: Val<X>, zone: Zone) -> Val<X> {
     let offset = match zone.only_offset() {
         Some(offset) => f.constant::<X>(offset as u64),
         None => zone.local_offsets().found(f, local),
@@ -228,8 +228,12 @@ fn pairs<const N: usize>(f: &mut Builder, digits: Val<B16>, lanes: [u8; N]) -> V
 fn days(f: &mut Builder, digits: Val<B16>) -> (Val<X>, Val<X>) {
     let pairs = pairs(f, digits, [0, 1, 2, 3, 5, 6, 8, 9]);
     let pairs = f.fmov_x_d(pairs.cast());
-    let [century, year, month, day] = [0, 16, 32, 48].map(|start| f.ubfx_x(pairs, bits(start, 16)));
+    let parts = [0, 16, 32, 48].map(|start| f.ubfx_x(pairs, bits(start, 16)));
+    days_of(f, parts)
+}
 
+/// The same for a date that's given by its century, the year in it, the month and the day.
+pub(crate) fn days_of(f: &mut Builder, [century, year, month, day]: [Val<X>; 4]) -> (Val<X>, Val<X>) {
     // Only every fourth century has a year with 366 days at its start.
     let zero = f.constant::<X>(0);
     let decides = f.select_x(year, Cond::Eq, zero, century, year);

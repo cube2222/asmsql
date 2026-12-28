@@ -36,6 +36,7 @@ Bugs that we came across in other engines and libraries while testing ours.
 | [`date_sub` of moments](#date_sub-of-moments-ignores-microseconds) | DuckDB | Off by one | None found |
 | [`to_timestamp` with a time zone](#to_timestamp-of-a-whole-number-is-off-by-the-time-zone) | DataFusion | Hours too early | None found |
 | [`date_diff` of weeks](#date_diff-doesnt-count-the-starts-of-weeks) | DuckDB | One week too few | [Fixed](https://github.com/duckdb/duckdb/issues/4635) in 2022, but it's back |
+| [Weekdays next to a week in `strptime`](#strptime-ignores-the-weekday-next-to-a-week) | DuckDB | Another day of the week | None found |
 | [`round` of a large float](#round-changes-a-number-thats-already-rounded) | Both | Last digit wrong | [Related](https://github.com/duckdb/duckdb/issues/29811), open |
 | [`round` with negative digits](#round-with-a-negative-number-of-digits-is-wrong-for-large-floats) | Both | Last digit wrong | None found |
 | [Very long conditions](#very-long-conditions-end-the-process) | DataFusion | The process ends | [Open](https://github.com/apache/datafusion/issues/22936) |
@@ -312,6 +313,20 @@ SELECT date_diff('week', DATE '2024-01-07', DATE '2024-01-08');
 - **When:** always, also for timestamps with and without a time zone. It returns how often seven days are over, which is what `date_sub` is for. PostgreSQL and DataFusion don't have the function.
 - **Found:** 2026-12-28, while adding the function.
 - **Issue:** [#4635](https://github.com/duckdb/duckdb/issues/4635), closed. There, DuckDB's developers said that it should count Mondays, and [fixed it](https://github.com/duckdb/duckdb/pull/4648) in 2022. We found no newer issue. (2026-12-28)
+
+### `strptime` ignores the weekday next to a week
+
+DuckDB:
+
+```sql
+SELECT strptime('2024 10 2', '%Y %W %u');
+-- 2024-03-04, but should be 2024-03-05, the Tuesday of that week
+```
+
+- **Right:** Python returns the 5th, and so does DuckDB with `%w` instead of `%u`. The other way around, `strftime(DATE '2024-03-05', '%Y %W %u')` is `2024 10 2`.
+- **When:** the week is `%W` or `%U`, and the weekday is `%u`, or a name with `%a`. The day is then the first one of the week. For ISO weeks, `%G %V %u` works.
+- **Found:** 2026-12-28, while adding the function.
+- **Issue:** none found (2026-12-28). [#9869](https://github.com/duckdb/duckdb/issues/9869) is related, and closed: it's about `%W` without any weekday, which means Monday since then.
 
 ### `round` changes a number that's already rounded
 

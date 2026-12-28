@@ -1,6 +1,6 @@
 # Hand-written prototype: results
 
-Before building a compiler, we wrote a few queries by hand in Rust and NEON, to see how fast generated code could be. The code and setup steps are in [poc/](../../poc/README.md). Everything here was measured on 2026-12-23 on Kuba's MacBook Air, and all prototype results were checked against DuckDB.
+Before building a compiler, we wrote a few queries by hand in Rust and NEON, to see how fast generated code could be. The code was in `poc/`, and is still in the history, such as with `jj file show -r 45a22871 poc/README.md`. Everything here was measured on 2026-12-23 on Kuba's MacBook Air, and all prototype results were checked against DuckDB.
 
 ## Against DuckDB and DataFusion
 

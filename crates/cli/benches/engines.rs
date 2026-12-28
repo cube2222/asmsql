@@ -12,8 +12,8 @@
 //! If data changes, that needs `--others`. At the end, some queries run in DuckDB again. If their times differ from the stored ones, the machine isn't in the same
 //! state, and nothing can be compared. If something else uses the CPU while one of our queries is measured, it's measured again. Only Linux says that.
 //!
-//! It needs the data and tools described in `poc/README.md`, with DuckDB and DataFusion compiled for this
-//! CPU, and makes its own synthetic files the first time. The queries over JSON and CSV files are left out
+//! It needs the data from `scripts/data.sh`, and DuckDB and DataFusion from `scripts/linux_setup.sh`, compiled for this
+//! CPU. It makes its own synthetic files the first time. The queries over JSON and CSV files are left out
 //! if `local/data/reviews/books.json` or `local/data/csv/lineitem.csv` is missing. All times are wall-clock
 //! milliseconds: the best and the median run. Files are opened again for every run.
 //!
@@ -118,7 +118,7 @@ impl Query {
 }
 
 fn data() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/data").canonicalize().expect("see poc/README.md")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/data").canonicalize().expect("see scripts/data.sh")
 }
 
 /// Columns of synthetic tables, by what's special about them.
@@ -1511,7 +1511,7 @@ fn memory_tables() -> [(&'static str, MemoryTable); 2] {
     let [a, b, v, k] = columns;
     let int32 = |name: &str, values: &[i64]| (name.to_string(), MemoryColumn::int32(&values.iter().map(|v| *v as i32).collect::<Vec<_>>()));
     let values = || ("v".to_string(), MemoryColumn::int64(&v));
-    // The same as in `poc/gen_data.sh`.
+    // The same as in `scripts/data.sh`.
     let low: Vec<i64> = k.iter().map(|k| k % 1000).collect();
     let hot: Vec<i64> = k.iter().zip(&v).map(|(k, v)| if v % 2 == 0 { 7 } else { *k }).collect();
     let uniq: Vec<i64> = (0..k.len()).map(|i| (i * 48271 % k.len()) as i64).collect();

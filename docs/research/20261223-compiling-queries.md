@@ -2,7 +2,7 @@
 
 What we learned from papers about generating code for queries, what we plan for our own compiler, and some looser ideas. Most of the plan is built, for [simple aggregates](20261223-first-slice-results.md) and for [grouping](20261223-grouping-results.md).
 
-**How to read this:** the *Plan* section is what we agreed to build. The *Loose ideas* section is things we might try, with no commitment. Decisions are in [clarifications.md](../../clarifications.md).
+**How to read this:** the *Plan* section is what we agreed to build. The *Loose ideas* section is things we might try, with no commitment. Decisions are in [clarifications.md](../clarifications.md).
 
 ## What the papers say
 
@@ -65,7 +65,7 @@ Then each loop is emitted from top to bottom. Every step takes the current rows 
 - **Loop bodies have no branches,** except for skipping the rest of a step when no row is active. So a value loaded in one place is valid everywhere after it, and instructions can be reordered freely. Looking up a group is the other exception, as the slots of a hash table have to be searched one by one. This only happens in loops that handle one row at a time.
 - **Testing:** lists can be printed, and run by a slow interpreter.
 
-We tried this with an interpreter in the [prototype](../../poc/src/loops.rs), and checked it against DuckDB. It handled a string filter with `GROUP BY`, a join with several matches per row, a `CASE` with a division that can fail, mixed column widths, and a `LIMIT`. This is what it took beyond plain loops:
+We tried this with an interpreter in the [prototype](20261223-prototype-results.md), and checked it against DuckDB. It handled a string filter with `GROUP BY`, a join with several matches per row, a `CASE` with a division that can fail, mixed column widths, and a `LIMIT`. This is what it took beyond plain loops:
 
 - **Repeating loops until a buffer is empty.** A join follows each chain by one entry per round, so that a round never produces more than a batch.
 - **Actions between loops,** once per batch: claiming rows of a `LIMIT`, and growing a hash table before it could fill up.

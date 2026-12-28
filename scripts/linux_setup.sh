@@ -8,7 +8,7 @@ datafusion_version=56.0.0
 
 sudo apt-get update -qq
 sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential clang lld llvm curl rsync linux-tools-common
-mkdir -p ~/.local/bin local/tools local/data/hits local/data/tpch
+mkdir -p ~/.local/bin local/tools local/data
 export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 
 command -v cargo || curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile default
@@ -38,17 +38,7 @@ fi
 # The official DuckDB is for tests, and this one for benchmarks. It takes several minutes and all cores.
 [ -x local/tools/bin/duckdb ] || scripts/duckdb.sh
 
-[ -f local/data/keys.parquet ] || ./poc/gen_data.sh local/data 20000000
-for i in 0 10 20 30 40 50 60 70 80 90; do
-  file=local/data/hits/hits_$i.parquet
-  [ -f "$file" ] || { curl -fsS -o "$file.part" "https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_$i.parquet"; mv "$file.part" "$file"; }
-done
-if [ ! -f local/data/tpch/orders_pyarrow.parquet ]; then
-  duckdb -no-agent -c "INSTALL tpch; LOAD tpch; CALL dbgen(sf = 1);
-    COPY lineitem TO 'local/data/tpch/lineitem_duckdb.parquet' (FORMAT parquet, COMPRESSION snappy);
-    COPY orders TO 'local/data/tpch/orders_duckdb.parquet' (FORMAT parquet, COMPRESSION snappy)"
-  uv run --no-project --with pyarrow python poc/pyarrow_tpch.py local/data/tpch
-fi
+scripts/data.sh
 wait
 duckdb -no-agent --version
 local/tools/bin/datafusion-cli --version

@@ -1,4 +1,4 @@
-//! Columns of ClickBench and TPC-H files. See `poc/README.md` for how to get them.
+//! Columns of ClickBench and TPC-H files. `scripts/data.sh` gets them.
 
 use crate::common::*;
 use runtime::{Column, Schema, Type};

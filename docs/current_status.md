@@ -74,6 +74,5 @@ crates/runtime/        everything around generated code: files, threads, memory
 crates/cli/            the `sqlasm` tool, and the benchmarks in `benches/`
 scripts/               tests, benchmarks, comparing engines and versions, and setting up a machine
 docs/                  see AGENTS.md. How to test, measure and set up a machine is in `development.md`
-poc/                   the prototype from before the compiler, a separate workspace
 local/                 data, tools and experiments, not checked in
 ```

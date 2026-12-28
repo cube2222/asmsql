@@ -39,7 +39,7 @@ struct Query {
 }
 
 fn data() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/data").canonicalize().expect("see poc/README.md")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/data").canonicalize().expect("see scripts/data.sh")
 }
 
 /// Replaces each `{table}` by its file.

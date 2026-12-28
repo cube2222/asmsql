@@ -33,7 +33,7 @@ scripts/add_workspace.sh <name>                                    # a copy of t
 
 ## Data and tools
 
-They're in `local/`, which isn't checked in. How to make them again is in [poc/README.md](../poc/README.md) and `scripts/linux_setup.sh`.
+They're in `local/`, which isn't checked in. `scripts/data.sh` makes the data, and `scripts/linux_setup.sh` prepares a whole Ubuntu machine.
 
 - `data/tpch`, `data/tpcds`, `data/job`, `data/hits`: the benchmarks. `data/bench` has synthetic columns, and `data/reviews` and `data/csv` are for JSON and CSV.
 - `sqlstorm`: only `open` may be read.

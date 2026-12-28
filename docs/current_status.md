@@ -20,7 +20,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
 
 **Next, in this order:**
 
-1. **The whole suite** passed at `b38c1f96`, with 737 tests in 13 minutes, on 2026-12-28. It runs again every few merges, with `ALONE=1 scripts/heavy.sh scripts/test.sh`.
+1. **The whole suite** passed at `a8980381`, with 737 tests in 13 minutes, on 2026-12-28. It runs again every few merges, with `ALONE=1 scripts/heavy.sh scripts/test.sh`.
 2. **The three open pieces** are done: subqueries over long lists, `LEFT JOIN`s with a condition about one side, and `CASE` with many `WHEN`s.
 3. **[Small fixes](workdocs/small-fixes.md):** the first ten are done. Numbers 11 and 12 are next, which only matter for the random tests. What's left after that is rare, or needs a design first.
 4. **A long run of all random tests** with new seeds, for 45 minutes: `scripts/heavy.sh scripts/random_tests.py 45`. Getting them ready has turned up 13 mistakes in the engine, 12 of which are fixed. `needed_rows::random_functions_of_results` still fails with most seeds, see number 12 of the [small fixes](workdocs/small-fixes.md).

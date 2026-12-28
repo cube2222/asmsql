@@ -87,9 +87,12 @@ fn few_rows_of_a_table_filter_a_small_subquery() {
 /// If a subquery only calculates what some outer rows need, these don't have to filter it once more.
 #[test]
 fn subqueries_made_from_outer_rows_are_not_filtered_again() {
-    let sql = "SELECT count(*), sum(t.x) FROM more, LATERAL (SELECT many.x FROM many WHERE many.k = more.k AND many.x < more.x ORDER BY many.x DESC LIMIT 1) AS t WHERE more.x < 200";
-    let (parts, others) = parts(&engine(|_| {}), sql);
-    assert!(parts.iter().any(|part| part.contains("⋈ many")) && parts.iter().all(|part| !part.contains("semi")), "{parts:#?} {others}");
+    let sql = |rows: usize| format!("SELECT count(*), sum(t.x) FROM more, LATERAL (SELECT many.x FROM many WHERE many.k = more.k AND many.x < more.x ORDER BY many.x DESC LIMIT {rows}) AS t WHERE more.x < 200");
+    let (two, others) = parts(&engine(|_| {}), &sql(2));
+    assert!(two.iter().any(|part| part.contains("⋈ many")) && two.iter().all(|part| !part.contains("semi")), "{two:#?} {others}");
+    // Only a single one is an as-of join.
+    let (one, _) = parts(&engine(|_| {}), &sql(1));
+    assert!(one.len() == 1 && one[0].contains("(more best many)"), "{one:#?}");
 }
 
 /// The same goes for the values of lists from the outer rows. Looking for a match would hash the whole list for each of its values.

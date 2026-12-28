@@ -11,9 +11,11 @@
 //!    one more table of the subquery, and everything in there is grouped by them.
 //!
 //! In the last two, whatever comes after the aggregates is calculated in the query around it.
+//!
+//! If it only returns its best row by an order that's also in one of its conditions, its tables become a part of the join as well, see [`BestRowOf`].
 
 use super::{
-    AliasScope, Body, Clauses, Columns, NoColumns, Output,
+    AliasScope, Body, Clauses, Columns, NoColumns, Output, as_of,
     expression::{Results, Scope, aliased, expression, is_count, not, passes, predicate},
     level::Level,
     numbers::{Number, Unnests, is_number, rows_of, values_of},
@@ -23,7 +25,7 @@ use super::{
     tables::{Inputs, inner},
     outputs_of, types, unnest, unsupported, walk::walk,
 };
-use crate::{Comparison, Error, Expr, ExprKind, Facts, First, JoinKind, JoinTree, Known, Named, Origin, Plan, Query, Result, Schema, SubqueryId, Type, Wanted};
+use crate::{BestMatch, Comparison, Error, Expr, ExprKind, Facts, First, JoinKind, JoinTree, Known, Named, Origin, Plan, Query, Result, Schema, SortKey, SubqueryId, Type, Wanted};
 use sqlparser::{
     ast::{self, InTarget, SetExpr, Visitor},
     tokenizer::Location,
@@ -265,10 +267,106 @@ impl Values {
     }
 }
 
+/// A subquery of which only the best row is needed:
+///
+/// ```text
+/// (SELECT price FROM prices WHERE symbol = t.symbol AND time <= t.time ORDER BY time DESC LIMIT 1)     the price in the best match of `t ASOF JOIN prices`
+/// (SELECT max(time) FROM prices WHERE symbol = t.symbol AND time <= t.time)                            the time in there
+/// ```
+pub struct BestRowOf {
+    /// The best row of these is the one that's joined.
+    tree: JoinTree,
+    pub on: Option<Expr>,
+    pub best: BestMatch,
+    columns: Vec<Output>,
+}
+
+/// Which row is the best one.
+#[derive(Clone, Copy)]
+enum BestBy<'a> {
+    Order,
+    Extreme { value: &'a ast::Expr, is_largest: bool },
+}
+
+impl<'a> BestBy<'a> {
+    /// `None` if it needs more than one row, or if there's no order.
+    fn of(clauses: &Clauses<'a>, aggregates: &'a [ast::Expr]) -> Option<Self> {
+        if !clauses.from.last_rounds().is_empty() || clauses.has_windows() || clauses.has_unnests() || clauses.select.distinct.is_some() || clauses.offset.is_some() {
+            return None;
+        }
+        if clauses.is_grouped() {
+            let [ast::Expr::Function(function)] = aggregates else { return None };
+            let is_largest = match &function.name.to_string().to_lowercase()[..] {
+                "max" => true,
+                "min" => false,
+                _ => return None,
+            };
+            let ast::FunctionArguments::List(list) = &function.args else { return None };
+            let [ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(value))] = &list.args[..] else { return None };
+            // Without a filter or anything else.
+            let is_plain = function.to_string().eq_ignore_ascii_case(&format!("{}({value})", function.name));
+            return (is_plain && clauses.has_only_total()).then_some(BestBy::Extreme { value, is_largest });
+        }
+        let is_first = matches!(clauses.limit, Some(limit) if limit.to_string() == "1");
+        let has_key = matches!(clauses.order_by, Some(ast::OrderByKind::Expressions(keys)) if keys.len() == 1);
+        (is_first && has_key).then_some(BestBy::Order)
+    }
+}
+
+impl Context<'_> {
+    /// `None` if a subquery isn't like that. Its tables become new inputs, and the conditions that use the query around it say what a match is.
+    fn best_row(&self, clauses: &Clauses, by: BestBy, look: &Look, level: &Level, inputs: &mut Inputs, scope: &mut dyn Scope) -> Result<Option<BestRowOf>> {
+        if look.outer.iter().any(|used| used.elsewhere) {
+            return Ok(None);
+        }
+        let so_far = self.so_far();
+        let outer = Direct(RefCell::new(scope));
+        let around = Around { context: self, named: &clauses.named, outer: Some(&outer), level: None, filters: &clauses.early_filters() };
+        let tables = clauses.tables(None, inputs, around)?;
+        if tables.tree.tables().is_empty() {
+            return Ok(None);
+        }
+        let own = Level::new(std::mem::replace(inputs, inputs.after()), tables.tree.clone());
+        let around = Around { level: Some(&own), ..around };
+        let mut on = vec![];
+        for condition in clauses.conditions() {
+            let passes = passes(condition, &mut clauses.scope(&tables, around))?;
+            if look.uses(condition) { on.push(passes) } else { own.filter(passes) }
+        }
+        let on = on.into_iter().reduce(types::and);
+        let (value, is_largest, columns) = match by {
+            BestBy::Order => {
+                let (columns, mut sort) = clauses.outputs(&mut clauses.scope(&tables, around))?;
+                let SortKey { expr, descending, .. } = sort.swap_remove(0);
+                (expr, descending, columns)
+            }
+            BestBy::Extreme { value, is_largest } => {
+                let value = expression(value, &mut clauses.scope(&tables, around))?;
+                (value.clone(), is_largest, vec![Output { expr: value, name: String::new() }])
+            }
+        };
+        let (own_inputs, tree) = own.into_parts();
+        let own_columns = own_inputs.columns_of(&tree.tables());
+        *inputs = own_inputs;
+        // All others are from the query around it.
+        let outer_columns: BTreeSet<usize> = on.iter().flat_map(|on| on.column_numbers()).filter(|column| !own_columns.contains(column)).collect();
+        let is_number = !value.ty.is_text() && value.column_numbers().is_subset(&own_columns);
+        let Some(by) = as_of::in_range(&value.ordered(), on.as_ref(), [&outer_columns, &own_columns]).filter(|_| is_number) else {
+            self.only_so_far(so_far);
+            *inputs = level.next_inputs();
+            return Ok(None);
+        };
+        Ok(Some(BestRowOf { tree, on, best: BestMatch { by, is_largest, keeps_left: false, keeps_right: false }, columns }))
+    }
+}
+
 impl Joining<'_, '_> {
     fn join(&self, asked: Asked, scope: &mut dyn Scope) -> Result<Expr> {
         if self.can_merge(&asked) {
             return self.merged(asked, scope);
+        }
+        if matches!(asked, Asked::Value) && !self.clauses.is_grouped() && let Some(value) = self.best_value(&[], scope)? {
+            return Ok(value);
         }
         if self.clauses.has_only_total() && !self.look.outer.is_empty() {
             let (columns, exists) = self.only_group(!matches!(asked, Asked::Exists), scope)?;
@@ -287,6 +385,18 @@ impl Joining<'_, '_> {
                 self.level.mark(|input| JoinKind::In(input, holds), inputs, tree, on)
             }
         })
+    }
+
+    /// The only column of its best row, if that's all it returns. Then it's joined with that.
+    fn best_value(&self, aggregates: &[ast::Expr], scope: &mut dyn Scope) -> Result<Option<Expr>> {
+        let Joining { context, level, look, clauses, .. } = *self;
+        let Some(by) = BestBy::of(clauses, aggregates).filter(|_| !look.outer.is_empty()) else { return Ok(None) };
+        // That can add inputs, so it has to happen first.
+        look.outer.iter().try_for_each(|used| scope.column(&seen_from_outside(&used.name)).map(|_| ()))?;
+        let mut inputs = level.next_inputs();
+        let Some(BestRowOf { tree, on, best, columns }) = context.best_row(clauses, by, look, level, &mut inputs, scope)? else { return Ok(None) };
+        let value = columns.into_iter().next().expect("it has a column").expr;
+        Ok(Some(level.joined_value(JoinKind::Best(Box::new(BestMatch { keeps_left: true, ..best })), inputs, tree, on, value)))
     }
 
     /// Makes a query for it, whose result is a table. Returns its columns, and what has to be true for its rows to match the outer ones.
@@ -369,14 +479,7 @@ impl Joining<'_, '_> {
                 level.mark(|input| JoinKind::In(input, holds), inputs, tree, on)
             }
             Asked::Value => {
-                let value = columns.into_iter().next().expect("it has a column");
-                let own = inputs.columns_of(&tree.tables());
-                level.join(JoinKind::Single, inputs, tree.clone(), on);
-                // Without a match, it's null, whatever it's calculated from.
-                if value.is_null_without(&|column| own.contains(&column)) { value } else {
-                    let ty = value.ty;
-                    Expr::case_if_needed(level.presence(&tree), value, Expr::null(ty))
-                }
+                level.joined_value(JoinKind::Single, inputs, tree, on, columns.into_iter().next().expect("it has a column"))
             }
         })
     }
@@ -431,10 +534,14 @@ impl Joining<'_, '_> {
         if self.clauses.has_unnests() {
             return unsupported("`unnest` of the only group of a subquery that depends on the query around it");
         }
-        let (aggregates, inputs, tree, on) = self.table(true, self.look.unnests, scope)?;
-        self.level.join(JoinKind::Left, inputs, tree, on);
         let clauses = self.clauses;
-        let known = clauses.aggregates().into_iter().zip(aggregates).map(|(aggregate, value)| {
+        let of_clauses = clauses.aggregates();
+        let aggregates = if let Some(value) = self.best_value(&of_clauses, scope)? { vec![value] } else {
+            let (aggregates, inputs, tree, on) = self.table(true, self.look.unnests, scope)?;
+            self.level.join(JoinKind::Left, inputs, tree, on);
+            aggregates
+        };
+        let known = of_clauses.into_iter().zip(aggregates).map(|(aggregate, value)| {
             // The count of nothing is 0, and all others are null.
             let zero = Expr::constant(0, value.ty);
             let value = if matches!(&aggregate, ast::Expr::Function(function) if is_count(function)) { types::first_present(vec![value, zero]) } else { value };
@@ -997,13 +1104,15 @@ impl<'a> Context<'a> {
 
     /// A subquery in `FROM` that uses the tables before it. The scope is theirs, and the level has their rows. If all joins are inner
     /// ones, `can_merge` is set. The filter is for the rows before it. Also returns what has to be true for its rows to match.
-    pub fn lateral(&self, query: &ast::Query, body: &Body, can_merge: bool, level: &Level, filter: Option<Expr>, scope: &mut dyn Scope) -> Result<(Inputs, Columns, JoinTree, Option<Expr>)> {
+    ///
+    /// If `can_be_best` is set, it can also be one whose best row is the only match.
+    pub fn lateral(&self, query: &ast::Query, body: &Body, [can_merge, can_be_best]: [bool; 2], level: &Level, filter: Option<Expr>, scope: &mut dyn Scope) -> Result<(Inputs, Columns, JoinTree, Option<Expr>, Option<BestMatch>)> {
         let look = self.look(query, body, scope)?;
         let mut inputs = level.next_inputs();
         if self.is_looking() {
             let schema = Schema::unknown(look.names.iter().cloned().zip(look.types.iter().copied()));
             let (columns, tree) = inputs.add_table(Origin::Joined, schema);
-            return Ok((inputs, columns, tree, None));
+            return Ok((inputs, columns, tree, None, None));
         }
         if can_merge
             && look.outer.iter().all(|used| !used.elsewhere)
@@ -1012,7 +1121,14 @@ impl<'a> Context<'a> {
             && clauses.from.is_inner()
         {
             let (columns, tree) = clauses.columns_of_rows(&mut inputs, self, Some(&Direct(RefCell::new(scope))))?;
-            return Ok((inputs, columns, tree, None));
+            return Ok((inputs, columns, tree, None, None));
+        }
+        if can_be_best
+            && let Body::Select(clauses) = body
+            && let Some(by) = BestBy::of(clauses, &[]).filter(|_| !clauses.is_grouped())
+            && let Some(BestRowOf { tree, on, best, columns }) = self.best_row(clauses, by, &look, level, &mut inputs, scope)?
+        {
+            return Ok((inputs, Columns { supported: columns, unsupported: vec![] }, tree, on, Some(best)));
         }
         let names = look.outer.iter().map(|used| Ok((used.name.clone(), known(&used.name, scope.column(&seen_from_outside(&used.name))?)?))).collect::<Result<Vec<_>>>()?;
         // The fewer rows there are, the fewer values it has to run for.
@@ -1021,7 +1137,7 @@ impl<'a> Context<'a> {
         // The rows before it may have been stored just now.
         let mut inputs = level.next_inputs();
         let (columns, tree, on) = self.joined_with(query, body, values, exprs, &mut inputs)?;
-        Ok((inputs, columns, tree, Some(on)))
+        Ok((inputs, columns, tree, Some(on), None))
     }
 
     /// Adds the result of a subquery for some values. Also returns the condition that these are the same as the ones of the outer rows,

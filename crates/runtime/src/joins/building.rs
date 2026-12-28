@@ -7,6 +7,7 @@ use crate::{
     limit::{QueryMemory, Reservation},
     schedule::{Cancel, in_parallel},
 };
+use compiler::Best;
 use std::{ops::Range, sync::Mutex};
 
 /// The rows of a table while it's built.
@@ -20,6 +21,8 @@ pub struct Building<'a, 'm> {
     pub only_keys: bool,
     /// Whether to sort rows with the same key if possible, however few they are.
     pub always_sorts: bool,
+    /// If only one of the rows with a key is needed for each lookup, which one. If they are equally good, it has to be the one that comes first in the table.
+    pub best: Option<Best>,
     pub threads: usize,
     pub memory: &'m QueryMemory,
     pub cancel: &'a Cancel,
@@ -36,7 +39,7 @@ impl<'a, 'm> Building<'a, 'm> {
             (rows - chunk.rows, chunk)
         };
         let chunks = chunks.map(&mut first).collect();
-        Building { chunks, rows, without_key: 0, only_keys: false, always_sorts: false, threads, memory, cancel }
+        Building { chunks, rows, without_key: 0, only_keys: false, always_sorts: false, best: None, threads, memory, cancel }
     }
 
     /// The smallest and largest value of a number in the keys.

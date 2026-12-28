@@ -74,6 +74,51 @@ pub enum JoinKind {
     /// The same for `x IN (SELECT y ...)`, with `x = y` as the value. The column is true if that's true for a match, and otherwise null
     /// if it's null for one. If there's no match, it's false.
     In(usize, Expr),
+    /// Each row with only the best one of its matches, as in `ASOF JOIN`.
+    Best(Box<BestMatch>),
+}
+
+/// Which match a row gets if there are several, and which rows stay without one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BestMatch {
+    /// A number of the right side, and whether it's the largest one that's the best. If several matches have the same, it's the one that comes first in the table.
+    /// Rows where it's null never match.
+    pub by: Expr,
+    pub is_largest: bool,
+    /// Whether rows of the left side stay without a match, and those of the right side that aren't the best match of any row.
+    pub keeps_left: bool,
+    pub keeps_right: bool,
+}
+
+impl JoinKind {
+    /// Whether rows of the right side stay without one of the left side.
+    pub fn keeps_right(&self) -> bool {
+        matches!(self, JoinKind::Full) || matches!(self, JoinKind::Best(best) if best.keeps_right)
+    }
+
+    /// Whether the result has the columns of the right side, but some rows may have none there.
+    pub fn can_miss_right(&self) -> bool {
+        matches!(self, JoinKind::Left | JoinKind::Full | JoinKind::Single) || matches!(self, JoinKind::Best(best) if best.keeps_left)
+    }
+
+    /// What it needs of its sides in addition to its condition.
+    pub fn value(&self) -> Option<&Expr> {
+        match self {
+            JoinKind::In(_, value) => Some(value),
+            JoinKind::Best(best) => Some(&best.by),
+            _ => None,
+        }
+    }
+
+    /// The same with another input for its column, and another value.
+    pub fn changed(&self, input: &dyn Fn(usize) -> usize, expr: &dyn Fn(&Expr) -> Expr) -> JoinKind {
+        match self {
+            JoinKind::Mark(number) => JoinKind::Mark(input(*number)),
+            JoinKind::In(number, value) => JoinKind::In(input(*number), expr(value)),
+            JoinKind::Best(best) => JoinKind::Best(Box::new(BestMatch { by: expr(&best.by), ..**best })),
+            kind => kind.clone(),
+        }
+    }
 }
 
 impl JoinTree {
@@ -103,7 +148,7 @@ impl JoinTree {
         match self {
             JoinTree::Table(_) => vec![],
             JoinTree::Inner { parts, .. } => parts.iter().flat_map(|part| part.only_matched()).collect(),
-            JoinTree::Other { kind: JoinKind::Left | JoinKind::Full | JoinKind::Single, left, right, .. } => [left.only_matched(), right.only_matched()].concat(),
+            JoinTree::Other { kind: JoinKind::Left | JoinKind::Full | JoinKind::Single | JoinKind::Best(_), left, right, .. } => [left.only_matched(), right.only_matched()].concat(),
             JoinTree::Other { left, right, .. } => [left.only_matched(), right.tables(), right.marks()].concat(),
         }
     }
@@ -125,14 +170,7 @@ impl JoinTree {
         match self {
             JoinTree::Table(number) => JoinTree::Table(input(*number)),
             JoinTree::Inner { parts, on } => JoinTree::Inner { parts: parts.iter().map(part).collect(), on: on.as_ref().map(expr) },
-            JoinTree::Other { kind, left, right, on } => {
-                let kind = match kind {
-                    JoinKind::Mark(number) => JoinKind::Mark(input(*number)),
-                    JoinKind::In(number, value) => JoinKind::In(input(*number), expr(value)),
-                    kind => kind.clone(),
-                };
-                JoinTree::Other { kind, left: Box::new(part(left)), right: Box::new(part(right)), on: on.as_ref().map(expr) }
-            }
+            JoinTree::Other { kind, left, right, on } => JoinTree::Other { kind: kind.changed(input, expr), left: Box::new(part(left)), right: Box::new(part(right)), on: on.as_ref().map(expr) },
         }
     }
 
@@ -141,15 +179,12 @@ impl JoinTree {
         self.changed(input, &|expr| expr.map_columns(column))
     }
 
-    /// The conditions of all joins, and the values of `IN`.
+    /// The conditions of all joins, and what else they need.
     pub fn exprs(&self) -> Vec<&Expr> {
         match self {
             JoinTree::Table(_) => vec![],
             JoinTree::Inner { parts, on } => parts.iter().flat_map(|part| part.exprs()).chain(on).collect(),
-            JoinTree::Other { kind, left, right, on } => {
-                let value = if let JoinKind::In(_, value) = kind { Some(value) } else { None };
-                [left.exprs(), right.exprs(), on.iter().chain(value).collect()].concat()
-            }
+            JoinTree::Other { kind, left, right, on } => [left.exprs(), right.exprs(), on.iter().chain(kind.value()).collect()].concat(),
         }
     }
 

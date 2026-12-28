@@ -613,7 +613,7 @@ impl JoinTree {
         match self {
             JoinTree::Table(_) => true,
             JoinTree::Inner { parts, .. } => parts.iter().all(|part| part.always_goes_on(is_growing)),
-            JoinTree::Other { kind, left, right, .. } => left.always_goes_on(is_growing) && (!grows(right) || *kind == JoinKind::Semi && right.always_goes_on(is_growing)) && (*kind != JoinKind::Full || !grows(left)),
+            JoinTree::Other { kind, left, right, .. } => left.always_goes_on(is_growing) && (!grows(right) || *kind == JoinKind::Semi && right.always_goes_on(is_growing)) && (!kind.keeps_right() || !grows(left)),
         }
     }
 
@@ -624,7 +624,7 @@ impl JoinTree {
             JoinTree::Table(_) => true,
             JoinTree::Inner { parts, .. } => parts.iter().all(|part| part.only_adds(is_growing)),
             JoinTree::Other { kind: JoinKind::Semi, left, right, .. } => left.only_adds(is_growing) && right.only_adds(is_growing),
-            JoinTree::Other { kind: JoinKind::Full, .. } => !grows(self),
+            JoinTree::Other { kind, .. } if kind.keeps_right() => !grows(self),
             JoinTree::Other { left, right, .. } => left.only_adds(is_growing) && !grows(right),
         }
     }

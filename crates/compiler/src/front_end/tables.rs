@@ -21,9 +21,9 @@ use super::{
     star::{Listed, Star},
     subqueries::{self, Around, EarlyFilter, Further, Outer},
     types, unnest::{self, Unnest}, unsupported, walk::walk_mut,
-    values::Rows,
+    as_of, values::Rows,
 };
-use crate::{Column, Comparison, Constants, Error, Expr, Facts, JoinInput, JoinKind, JoinTree, Origin, Plan, Result, Schema, Type, plan::{Copied, Kept, Numbering, conditions_of}};
+use crate::{BestMatch, Column, Comparison, Constants, Error, Expr, Facts, JoinInput, JoinKind, JoinTree, Origin, Plan, Result, Schema, Type, plan::{Copied, Kept, Numbering, conditions_of}};
 use sqlparser::ast::{self, Ident, JoinConstraint, JoinOperator, ObjectNamePart, SetExpr, TableFactor, VisitorMut};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -38,6 +38,22 @@ struct Lateral {
     right: Tables,
     /// What has to be true for two rows to match.
     on: Option<Expr>,
+    /// If only the best match counts, which one that is.
+    best: Option<BestMatch>,
+}
+
+impl Lateral {
+    /// The rows of the left side with their matches. If only the best one counts, the others can stay without one.
+    fn joined(self, keeps_left: bool, inputs: &mut Inputs) -> Tables {
+        let Lateral { left, mut right, on, best } = self;
+        let Some(best) = best else { return left.with(right).filtered(on) };
+        if keeps_left {
+            right.can_be_missing(inputs);
+        }
+        let kind = JoinKind::Best(Box::new(BestMatch { keeps_left, ..best }));
+        let tree = JoinTree::Other { kind, left: Box::new(left.tree.clone()), right: Box::new(right.tree.clone()), on };
+        Tables { tree, ..left.with(right) }
+    }
 }
 
 /// What `FROM` says, before anything is known about the tables.
@@ -61,6 +77,12 @@ struct Join<'a> {
     is_swapped: bool,
     table: Source<'a>,
     condition: &'a JoinConstraint,
+    as_of: Option<AsOf<'a>>,
+}
+
+/// What's special about an `ASOF JOIN`. Its kind can still be [`JoinKind::Semi`] or [`JoinKind::Anti`], because it makes no difference then which match is the best one.
+struct AsOf<'a> {
+    match_condition: Option<&'a ast::Expr>,
 }
 
 /// A table, a subquery, or other joins in brackets.
@@ -117,7 +139,7 @@ impl<'a> FromClause<'a> {
 
     /// Whether each row has all tables that come before the first outer join, because no later one adds rows without them.
     pub fn always_has_first_tables(&self) -> bool {
-        self.parts.iter().flat_map(|part| &part.joins).all(|join| !join.is_swapped && join.kind != Some(JoinKind::Full))
+        self.parts.iter().flat_map(|part| &part.joins).all(|join| !join.is_swapped && !join.keeps_right())
     }
 
     /// Whether it reads several tables. Those of subqueries with a name count as one, because they have a query of their own.
@@ -156,7 +178,7 @@ impl<'a> Joined<'a> {
             // The side where no row can come from alone.
             let inner: Vec<RoundOf> = match join.kind {
                 None => vec![],
-                Some(JoinKind::Full) => left().chain(right).collect(),
+                _ if join.keeps_right() => left().chain(right).collect(),
                 _ if join.is_swapped => left().collect(),
                 _ => right,
             };
@@ -184,9 +206,9 @@ impl<'a> Joined<'a> {
     /// `before` are those before it in `FROM`, which are combined with these. `is_inner` says whether all joins in `FROM` are.
     fn resolve(&self, mut before: Option<Tables>, inputs: &mut Inputs, around: Around, is_inner: bool) -> Result<Tables> {
         let mut all = match &before {
-            Some(left) if let Some(Lateral { left, right, on }) = self.first.lateral(left, &[], inputs, around, is_inner)? => {
+            Some(left) if let Some(lateral) = self.first.lateral(left, &[], inputs, around, [is_inner, true])? => {
                 before = None;
-                left.with(right).filtered(on)
+                lateral.joined(false, inputs)
             }
             _ => self.first.resolve(inputs, around, is_inner)?,
         };
@@ -204,10 +226,19 @@ impl<'a> Joined<'a> {
             }
             // The rows of an inner join have to pass its own condition as well.
             let filters = if let (None, JoinConstraint::On(on)) = (&join.kind, join.condition) { conjuncts(on) } else { vec![] };
-            all = match join.table.lateral(&left, &filters, inputs, around, is_inner)? {
-                Some(_) if join.is_swapped || join.kind == Some(JoinKind::Full) => return unsupported("`RIGHT JOIN` or `FULL JOIN` with a subquery that uses the tables before it"),
+            let has_own_filter = matches!(join.condition, JoinConstraint::On(on) if join.kind.is_none() && subqueries::within(on).is_empty());
+            let can_be_best = join.keeps_rows() || has_own_filter || join.kind.is_none() && matches!(join.condition, JoinConstraint::None);
+            all = match join.table.lateral(&left, &filters, inputs, around, [is_inner, can_be_best])? {
+                Some(_) if join.is_swapped || join.keeps_right() => return unsupported("`RIGHT JOIN` or `FULL JOIN` with a subquery that uses the tables before it"),
                 Some(_) if join.kind.is_some() && matches!(join.table.of, SourceKind::Unnest(_)) => return unsupported("outer joins with `unnest` of the tables before it, unless the condition is `true`"),
-                Some(Lateral { left, right, on }) => {
+                Some(lateral @ Lateral { best: Some(_), .. }) => {
+                    before = None;
+                    let all = lateral.joined(join.keeps_rows(), inputs);
+                    // Its own condition is about the row that was found.
+                    let on = if let (true, JoinConstraint::On(on)) = (has_own_filter, join.condition) { Some(passes(on, &mut all.scope(around))?) } else { None };
+                    all.filtered(on)
+                }
+                Some(Lateral { left, right, on, .. }) => {
                     before = None;
                     join.resolve(&mut before, left, right, on, inputs, around)?
                 }
@@ -235,17 +266,36 @@ impl<'a> Join<'a> {
             JoinOperator::RightSemi(on) => (Some(JoinKind::Semi), true, on),
             JoinOperator::Anti(on) | JoinOperator::LeftAnti(on) => (Some(JoinKind::Anti), false, on),
             JoinOperator::RightAnti(on) => (Some(JoinKind::Anti), true, on),
+            JoinOperator::AsOf { constraint, .. } => (Some(as_of::kind(true, false)), false, constraint),
             _ => return unsupported(join),
         };
+        // Before anything else, this stands for `ASOF`.
+        let (kind, is_swapped, as_of) = match (&join.join_operator, kind) {
+            (JoinOperator::AsOf { match_condition, .. }, kind) => (kind, false, Some(AsOf { match_condition: Some(match_condition) })),
+            (_, kind) if !join.global => (kind, is_swapped, None),
+            (_, Some(JoinKind::Semi | JoinKind::Anti)) if is_swapped => return unsupported("`ASOF RIGHT SEMI JOIN` and `ASOF RIGHT ANTI JOIN`"),
+            (_, kind @ Some(JoinKind::Semi | JoinKind::Anti)) => (kind, false, Some(AsOf { match_condition: None })),
+            (_, kind) => {
+                let is_full = kind == Some(JoinKind::Full);
+                let kind = as_of::kind(is_full || kind.is_some() && !is_swapped, is_full || is_swapped);
+                (Some(kind), false, Some(AsOf { match_condition: None }))
+            }
+        };
         let is_known = match condition {
+            JoinConstraint::Natural if as_of.is_some() => false,
             JoinConstraint::On(_) | JoinConstraint::Using(_) | JoinConstraint::Natural => true,
-            JoinConstraint::None => kind.is_none(),
+            JoinConstraint::None => kind.is_none() || as_of.as_ref().is_some_and(|as_of| as_of.match_condition.is_some()),
             JoinConstraint::UsingAlias(..) => false,
         };
-        if join.global || !is_known {
-            return unsupported(join);
+        if !is_known {
+            return if as_of.is_some() { unsupported("an `ASOF JOIN` without a condition") } else { unsupported(join) };
         }
-        Ok(Join { kind, is_swapped, table: Source::new(&join.relation, named)?, condition })
+        Ok(Join { kind, is_swapped, table: Source::new(&join.relation, named)?, condition, as_of })
+    }
+
+    /// Whether rows of both sides stay without a match, or those of the right side of an `ASOF JOIN`.
+    fn keeps_right(&self) -> bool {
+        self.kind.as_ref().is_some_and(JoinKind::keeps_right)
     }
 
     /// Whether all rows of the left side stay, and all pairs are matches.
@@ -261,10 +311,13 @@ impl<'a> Join<'a> {
             }
         }
         if let JoinConstraint::On(condition) = self.condition
-            && self.kind == Some(JoinKind::Full)
+            && self.keeps_right()
             && !around.context.is_looking()
             && self.has_subquery_about_both(condition, [&left, &right], around)?
         {
+            if self.as_of.is_some() {
+                return unsupported("a subquery about both sides of an `ASOF JOIN` that keeps the rows of the right side");
+            }
             return self.full_with_subqueries(condition, [left, right], inputs, around);
         }
         // The pairs of columns that `USING` merges.
@@ -279,7 +332,7 @@ impl<'a> Join<'a> {
                 on = Some(match resolve(&left, &right) {
                     // It's also possible to use the tables before that, as in DuckDB. This makes no difference for the rows, unless
                     // all of the right side stay.
-                    Err(Error::UnknownColumn(_)) if before.is_some() && !self.is_swapped && self.kind != Some(JoinKind::Full) => {
+                    Err(Error::UnknownColumn(_)) if before.is_some() && !self.is_swapped && !self.keeps_right() => {
                         left = before.take().expect("it was there just now").with(left);
                         resolve(&left, &right)?
                     }
@@ -310,31 +363,46 @@ impl<'a> Join<'a> {
             }
             _ => {}
         }
-        for [of_left, of_right] in &merged {
-            let equality = types::compare(Comparison::Eq, left.shown(*of_left), right.shown(*of_right))?;
-            on = Some(on.map_or(equality.clone(), |on| types::and(on, equality)));
+        // The last one is the inequality.
+        let last = if let Some(AsOf { match_condition: None }) = self.as_of { merged.last() } else { None };
+        for pair @ [of_left, of_right] in &merged {
+            let op = if Some(pair) == last { Comparison::Ge } else { Comparison::Eq };
+            let condition = types::compare(op, left.shown(*of_left), right.shown(*of_right))?;
+            on = Some(on.map_or(condition.clone(), |on| types::and(on, condition)));
+        }
+        if let Some(AsOf { match_condition: Some(condition) }) = self.as_of {
+            on = on.into_iter().chain([passes(condition, &mut left.clone().with(right.clone()).scope(around))?]).reduce(types::and);
         }
         on = on.into_iter().chain(links).reduce(types::and);
         on = self.with_values(before, [&mut left, &mut right], on, inputs, around)?;
-        let is_full = self.kind == Some(JoinKind::Full);
-        let has_both = !matches!(self.kind, Some(JoinKind::Semi | JoinKind::Anti));
-        if is_full || self.kind == Some(JoinKind::Left) {
-            for side in [&mut left, &mut right].into_iter().skip(!(is_full || self.is_swapped) as usize).take(1 + is_full as usize) {
-                side.can_be_missing(inputs);
+        let mut kind = self.kind.clone();
+        // While it's only looked at, nothing is known about values from outside.
+        if self.as_of.is_some() && !around.context.is_looking() {
+            let columns = [&left, &right].map(|side| inputs.columns_of(&side.tree.tables()));
+            let (by, is_largest) = as_of::best_by(on.as_ref(), [&columns[0], &columns[1]])?;
+            if let Some(JoinKind::Best(best)) = &mut kind {
+                (best.by, best.is_largest) = (by, is_largest);
             }
+        }
+        let has_both = !matches!(self.kind, Some(JoinKind::Semi | JoinKind::Anti));
+        // Which sides some rows of the result may not have.
+        let can_miss = kind.as_ref().is_some_and(JoinKind::can_miss_right);
+        let can_miss = [self.keeps_right() || can_miss && self.is_swapped, can_miss && !self.is_swapped];
+        for (side, _) in [&mut left, &mut right].into_iter().zip(can_miss).filter(|(_, can_miss)| *can_miss) {
+            side.can_be_missing(inputs);
         }
         for [of_left, of_right] in merged {
             let (own, other) = (left.shown(of_left), right.shown(of_right));
-            if is_full {
+            if can_miss == [true, true] {
                 left.tables[of_left.0].shown.insert(of_left.1, types::first_present(types::alternatives(vec![Some(own), Some(other)])?));
-            } else if self.is_swapped {
+            } else if can_miss == [true, false] {
                 left.tables[of_left.0].shown.insert(of_left.1, other);
             }
             if has_both {
                 right.tables[of_right.0].merged.insert(of_right.1);
             }
         }
-        let Some(kind) = self.kind.clone() else { return Ok(left.with(right).filtered(on)) };
+        let Some(kind) = kind else { return Ok(left.with(right).filtered(on)) };
         let tree = |left: &Tables, right: &Tables| JoinTree::Other { kind, left: Box::new(left.tree.clone()), right: Box::new(right.tree.clone()), on };
         let tree = if self.is_swapped { tree(&right, &left) } else { tree(&left, &right) };
         Ok(match (has_both, self.is_swapped) {
@@ -363,7 +431,7 @@ impl Join<'_> {
     /// ```
     fn on_with_subqueries(&self, condition: &ast::Expr, before: &mut Option<Tables>, [left, right]: [&mut Tables; 2], inputs: &mut Inputs, around: Around) -> Result<Option<Expr>> {
         let context = around.context;
-        if let Some(first) = before.take_if(|_| self.kind != Some(JoinKind::Full)) {
+        if let Some(first) = before.take_if(|_| !self.keeps_right()) {
             // The condition can use these as well.
             let side = if self.is_swapped { &mut *right } else { &mut *left };
             *side = first.with(side.clone());
@@ -452,7 +520,7 @@ impl Join<'_> {
             side.exprs_mut().for_each(|expr| *expr = expr.map_columns(&|column| copied.column(column)));
         }
         let part = |kind: JoinKind, mut left: Tables, mut right: Tables, inputs: &mut Inputs| -> Result<Tables> {
-            let join = Join { kind: Some(kind.clone()), is_swapped: false, table: Source { of: SourceKind::Table(""), name: TableName::None, columns: vec![] }, condition: self.condition };
+            let join = Join { kind: Some(kind.clone()), is_swapped: false, table: Source { of: SourceKind::Table(""), name: TableName::None, columns: vec![] }, condition: self.condition, as_of: None };
             let on = join.on_with_subqueries(condition, &mut None, [&mut left, &mut right], inputs, around)?;
             Ok(Tables { tree: JoinTree::Other { kind, left: Box::new(left.tree.clone()), right: Box::new(right.tree), on }, tables: left.tables })
         };
@@ -489,7 +557,7 @@ impl Join<'_> {
             return Ok(on);
         }
         let has_values = |side: &Tables| side.tree.tables().contains(&table);
-        let is_full = self.kind == Some(JoinKind::Full);
+        let is_full = self.keeps_right();
         let side = if self.is_swapped { &mut *right } else { &mut *left };
         if !is_full
             && !has_values(side)
@@ -523,7 +591,7 @@ impl Join<'_> {
     /// ```
     fn with_copied_values(&self, outer: &dyn Outer, sides: [&mut Tables; 2], on: Option<Expr>, links: Option<Expr>, inputs: &mut Inputs) -> Result<Option<Expr>> {
         let (values, columns) = outer.values().expect("there's a table");
-        let is_full = self.kind == Some(JoinKind::Full);
+        let is_full = self.keeps_right();
         let of_right = inputs.columns_of(&sides[1].tree.tables());
         let (links_of_right, links_of_left): (Vec<Expr>, Vec<Expr>) = conditions_of(&links).into_iter().partition(|link| !link.column_numbers().is_disjoint(&of_right));
         // The rows of the other side can only be matched, so what they need is a part of the condition.
@@ -688,8 +756,8 @@ impl<'a> Source<'a> {
     }
 
     /// A subquery can use the tables before it, which are these. Then it's joined with them right here. Otherwise, nothing happens.
-    /// `filters` are conditions that rows have to pass, in addition to those of the whole query.
-    fn lateral(&self, left: &Tables, filters: &[&ast::Expr], inputs: &mut Inputs, around: Around, is_inner: bool) -> Result<Option<Lateral>> {
+    /// `filters` are conditions that rows have to pass, in addition to those of the whole query. See [`Context::lateral`](subqueries::Context::lateral) for the others.
+    fn lateral(&self, left: &Tables, filters: &[&ast::Expr], inputs: &mut Inputs, around: Around, [can_merge, can_be_best]: [bool; 2]) -> Result<Option<Lateral>> {
         if let SourceKind::Unnest(_) = self.of {
             return self.unnested(left, false, inputs, around);
         }
@@ -708,11 +776,12 @@ impl<'a> Source<'a> {
             return unsupported("a subquery within brackets in `FROM` that uses the tables before it, and also the query around it");
         }
         let level = if is_part { Level::of_part(inputs, left.tree.clone()) } else { Level::new(std::mem::take(inputs), left.tree.clone()) }.with_numbers_of(around.outer);
-        let (more, columns, tree, on) = context.lateral(query, body, is_inner, &level, left.early_filter(filters, around)?, &mut left.scope(around))?;
+        let can_be_best = can_be_best && names.iter().all(|name| left.scope(around).has(name));
+        let (more, columns, tree, on, best) = context.lateral(query, body, [can_merge, can_be_best], &level, left.early_filter(filters, around)?, &mut left.scope(around))?;
         let (own, left_tree) = level.into_parts();
         *inputs = own;
         inputs.append(more);
-        Ok(Some(Lateral { left: Tables { tree: left_tree, ..left.clone() }, right: self.named(columns, tree)?, on }))
+        Ok(Some(Lateral { left: Tables { tree: left_tree, ..left.clone() }, right: self.named(columns, tree)?, on, best }))
     }
 
     /// The same for `unnest`, which replaces the rows of these tables.
@@ -725,7 +794,7 @@ impl<'a> Source<'a> {
         let names = self.names_of(unnest);
         if context.is_looking() {
             let (columns, _) = inputs.add_table(Origin::Joined, Schema::unknown(names.into_iter().zip(unnest.types(&lists))));
-            return Ok(Some(Lateral { left: left.clone(), right: self.named(columns, JoinTree::default())?, on: None }));
+            return Ok(Some(Lateral { left: left.clone(), right: self.named(columns, JoinTree::default())?, on: None, best: None }));
         }
         if left.tree.tables().len() < inputs.count_tables() {
             return unsupported("`unnest` of the tables before it within brackets in `FROM`");
@@ -734,7 +803,7 @@ impl<'a> Source<'a> {
         let columns = level.unnest(context, &lists, keeps_rows, unnest.has_place);
         let (own, tree) = level.into_parts();
         *inputs = own;
-        Ok(Some(Lateral { left: Tables { tree, ..left.clone() }, right: self.named(columns_with(names, columns), JoinTree::default())?, on: None }))
+        Ok(Some(Lateral { left: Tables { tree, ..left.clone() }, right: self.named(columns_with(names, columns), JoinTree::default())?, on: None, best: None }))
     }
 
     fn names_of(&self, unnest: &Unnest) -> Vec<String> {
@@ -873,7 +942,7 @@ impl Inputs {
         match tree {
             JoinTree::Table(input) => Expr::column(self.add(JoinInput::Present(*input)).1.start, Type::Boolean),
             JoinTree::Inner { parts, .. } => self.presence(&parts[0]),
-            JoinTree::Other { kind: JoinKind::Full, left, right, .. } => self.presence(left).or(self.presence(right)),
+            JoinTree::Other { kind, left, right, .. } if kind.keeps_right() => self.presence(left).or(self.presence(right)),
             JoinTree::Other { left, .. } => self.presence(left),
         }
     }

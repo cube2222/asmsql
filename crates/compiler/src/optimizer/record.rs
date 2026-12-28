@@ -83,6 +83,7 @@ fn describe_tree(tree: &JoinTree, name: &dyn Fn(usize) -> String) -> String {
                 JoinKind::Semi => "semi",
                 JoinKind::Anti => "anti",
                 JoinKind::Mark(_) | JoinKind::In(..) => "mark",
+                JoinKind::Best(_) => "best",
             };
             format!("({} {word} {})", describe_tree(left, name), describe_tree(right, name))
         }

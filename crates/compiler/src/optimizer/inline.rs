@@ -11,7 +11,7 @@
 //! has to be weighed against calculating it only once.
 
 use super::Planner;
-use crate::{Expr, JoinInput, JoinKind, JoinTree, Origin, Plan, Side, Type, plan::Numbering};
+use crate::{Expr, JoinInput, JoinTree, Origin, Plan, Side, Type, plan::Numbering};
 use std::collections::BTreeSet;
 
 /// Joins with more tables than this don't take in others that are used several times. Otherwise, each level of nested subqueries could double how many there
@@ -145,7 +145,7 @@ impl JoinTree {
         match self {
             JoinTree::Table(input) => Some(*input),
             JoinTree::Inner { parts, .. } => parts.iter().find_map(JoinTree::table_of_all_rows),
-            JoinTree::Other { kind: JoinKind::Full, .. } => None,
+            JoinTree::Other { kind, .. } if kind.keeps_right() => None,
             JoinTree::Other { left, .. } => left.table_of_all_rows(),
         }
     }
@@ -177,7 +177,7 @@ impl JoinTree {
             JoinTree::Inner { parts, .. } => parts.iter().any(|part| part.can_miss(table)),
             JoinTree::Other { kind, left, right, .. } => {
                 let is_right = right.tables().contains(&table);
-                let is_added = matches!(kind, JoinKind::Left | JoinKind::Single | JoinKind::Full) && is_right || *kind == JoinKind::Full;
+                let is_added = kind.can_miss_right() && is_right || kind.keeps_right() && !is_right;
                 is_added && (is_right || left.tables().contains(&table)) || left.can_miss(table) || right.can_miss(table)
             }
         }

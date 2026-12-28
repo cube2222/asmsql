@@ -116,13 +116,14 @@ impl JoinTree {
             }
             JoinTree::Other { kind, left, right, on } => {
                 let [new_left, new_right] = [left, right].map(|side| side.without_empty(known));
-                let has_matches = right.can_have_rows(known) && (*kind == JoinKind::Full || !on.as_ref().is_some_and(known.is_never_true));
-                match kind {
-                    // Then there are no rows at all.
-                    JoinKind::Semi => {}
-                    _ if !has_matches => return Some(new_left.unwrap_or_else(|| (**left).clone())),
-                    JoinKind::Full if !left.can_have_rows(known) => return Some(new_right.unwrap_or_else(|| (**right).clone())),
-                    _ => {}
+                let has_matches = right.can_have_rows(known) && (kind.keeps_right() || !on.as_ref().is_some_and(known.is_never_true));
+                let keeps_left = !matches!(kind, JoinKind::Semi) && !matches!(kind, JoinKind::Best(best) if !best.keeps_left);
+                // If neither side stays, there are no rows at all.
+                if !has_matches && keeps_left {
+                    return Some(new_left.unwrap_or_else(|| (**left).clone()));
+                }
+                if kind.keeps_right() && !left.can_have_rows(known) {
+                    return Some(new_right.unwrap_or_else(|| (**right).clone()));
                 }
                 if new_left.is_none() && new_right.is_none() {
                     return None;
@@ -138,6 +139,10 @@ impl JoinTree {
         match self {
             JoinTree::Table(input) => (known.is_there)(*input),
             JoinTree::Inner { parts, on } => is_possible(on) && parts.iter().all(|part| part.can_have_rows(known)),
+            JoinTree::Other { kind: JoinKind::Best(best), left, right, on } => {
+                let (left, right) = (left.can_have_rows(known), right.can_have_rows(known));
+                best.keeps_left && left || best.keeps_right && right || is_possible(on) && left && right
+            }
             JoinTree::Other { kind: JoinKind::Full, left, right, .. } => left.can_have_rows(known) || right.can_have_rows(known),
             JoinTree::Other { kind: JoinKind::Semi, left, right, on } => is_possible(on) && left.can_have_rows(known) && right.can_have_rows(known),
             JoinTree::Other { left, .. } => left.can_have_rows(known),

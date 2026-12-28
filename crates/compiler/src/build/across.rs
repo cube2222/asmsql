@@ -101,8 +101,8 @@ impl Joins {
         }
         // Outer joins only check them at the end, and others when they look up the right side.
         let pending: Vec<usize> = self.pending(stage, finished).collect();
-        for link in self.links.iter().enumerate().filter(|(number, link)| link.kind.adds_right() || pending.contains(number)).map(|(_, link)| link) {
-            link.rest.iter().for_each(|condition| needed.append(&mut condition.column_numbers()));
+        for link in self.links.iter().enumerate().filter(|(number, link)| link.kind.adds_all() || pending.contains(number)).map(|(_, link)| link) {
+            needed.append(&mut self.needed_by(link, stage.table));
         }
         let mut needed: BTreeSet<usize> = needed.into_iter().filter(|column| own.contains(column)).map(|column| column - first).collect();
         // Then it's read again, and can be looked up by any other key after that.

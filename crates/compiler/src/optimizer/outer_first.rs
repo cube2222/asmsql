@@ -11,7 +11,7 @@
 //! many rows. Then everything runs as before.
 
 use super::{Planner, SubqueryFilters, duplicates::Groups, narrow::FEW};
-use crate::{Aggregate, Bounds, Expr, Facts, JoinInput, JoinKind, JoinTree, Origin, Plan, Query, plan::{Numbering, conditions_of}};
+use crate::{Aggregate, Bounds, Expr, Facts, JoinInput, JoinTree, Origin, Plan, Query, plan::{Numbering, conditions_of}};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Running the tables around subqueries in vain may take one part in this many of the time that the subqueries take.
@@ -279,7 +279,7 @@ impl JoinTree {
                 let JoinTree::Inner { parts, .. } = &tree else { unreachable!("it's an inner join") };
                 (core.len() > 1 && parts[0].is_connected(numbering)).then_some((tree, core))
             }
-            JoinTree::Other { kind: JoinKind::Full, .. } => None,
+            JoinTree::Other { kind, .. } if kind.keeps_right() => None,
             JoinTree::Other { kind, left, right, on } => {
                 let (left, core) = if is_free(left) {
                     let core: BTreeSet<usize> = left.tables().into_iter().collect();

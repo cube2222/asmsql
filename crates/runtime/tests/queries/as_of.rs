@@ -1,0 +1,268 @@
+//! `ASOF JOIN`, where each row only gets the best one of its matches, compared with DuckDB.
+//!
+//! If several rows are equally good there, any of them can be the match. So the random queries are compared twice: with DuckDB's own join, but only as far as the result is
+//! certain, and with a version that numbers all pairs. That one also knows which row comes first in the table. `ASOF RIGHT JOIN` and `ASOF FULL JOIN` are only compared with the
+//! latter, because DuckDB 2.0.1 [loses some rows](../../../../docs/other_engine_bugs.md) there.
+
+use crate::{common::*, memory::table, orders::{random_rule, with_last}, subqueries::{compare_fixed, compare_rewritten}};
+use compiler::{DAY, Error};
+use runtime::{BestSearch, Engine, Filtering, GroupsFirst, JoinOptions, KeyFilters, Options, Tables, Type};
+
+/// Engines that look for matches in different ways.
+fn engines(seed: u64) -> Vec<(String, Engine)> {
+    let default = JoinOptions::default();
+    let mut options = vec![("default".to_string(), default.clone(), Filtering::Adaptive)];
+    for (i, best_search) in [BestSearch::FromLast, BestSearch::AllAtOnce].into_iter().enumerate() {
+        options.push((format!("{best_search:?}"), JoinOptions { best_search, rule: random_rule(seed + i as u64), enough_for_pyramid: i * 1000, ..default.clone() }, Filtering::First));
+        options.push((format!("{best_search:?} with bad hashes"), JoinOptions { best_search, enough_for_pyramid: 0, tables: Tables::Hashes, filters: KeyFilters::Always, hash_mask: 0xc000_0000_0000_001f, ..default.clone() }, Filtering::AnyOrder));
+    }
+    options.extend((0..2).map(|last| (format!("table {last} comes last"), JoinOptions { rule: with_last(last), filters_early: last == 0, ..default.clone() }, Filtering::Together)));
+    options.push(("bitmaps, and groups first".into(), JoinOptions { tables: Tables::Bitmaps, groups_first: GroupsFirst::Always, sample_price: 0, ..default.clone() }, Filtering::First));
+    options.push(("keys, and groups first now and then".into(), JoinOptions { tables: Tables::Keys, groups_first: GroupsFirst::Random(seed), rule: random_rule(seed + 2), ..default }, Filtering::AnyOrder));
+    options.into_iter().map(|(name, joins, filtering)| (name, Engine::new(Options { threads: 3, joins, filtering, ..Default::default() }))).collect()
+}
+
+/// The columns that can be compared with each other.
+const TIMES: [&[&str]; 5] = [&["t", "u", "small"], &["time", "day"], &["f", "g", "t"], &["money", "price"], &["extreme", "t"]];
+
+/// A table with keys, and several columns that stand for a time. `id` is the number of the row.
+fn random_table(rows: usize, keys: usize, random: &mut Random) -> Vec<TestColumn> {
+    let has_nulls = random.below(3) > 0;
+    // Files are often in the order of time, or nearly.
+    let (is_sorted, spread) = (random.below(2) == 0, *random.pick(&[3, 50, 100_000]));
+    let mut times: Vec<usize> = (0..rows).map(|_| random.below(spread)).collect();
+    if is_sorted {
+        times.sort_unstable();
+        (0..random.below(3)).for_each(|_| if rows > 0 { times[random.below(rows)] = random.below(spread) });
+    }
+    let texts: Vec<String> = (0..keys).map(|key| if key % 2 == 0 { format!("k{key}") } else { format!("a key that doesn't fit into 16 bytes {key}") }).collect();
+    let float = |i: usize| [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -0.0].get(i).copied().unwrap_or(i as f64 / 2.0);
+    let mut column = |name: &str, ty: Type, texts: &[String], value: &mut dyn FnMut(usize, &mut Random) -> i64| {
+        let values = (0..rows).map(|row| (!has_nulls || random.below(9) > 0).then(|| value(row, random))).collect();
+        TestColumn { name: name.into(), ty, values, texts: texts.to_vec(), nullable: has_nulls }
+    };
+    let mut columns = vec![
+        column("k", Type::Int32, &[], &mut |_, random| random.below(keys) as i64),
+        // Mostly one of them, so that a single key has most of the rows.
+        column("m", Type::Int64, &[], &mut |_, random| if random.below(4) > 0 { 7 } else { random.below(keys) as i64 * 1_000_003 }),
+        column("s", Type::Text, &texts, &mut |_, random| random.below(keys) as i64),
+        column("t", Type::Int64, &[], &mut |row, _| times[row] as i64 - 5),
+        column("u", Type::Int64, &[], &mut |_, random| random.below(spread) as i64),
+        column("small", Type::Int32, &[], &mut |row, _| times[row] as i64),
+        column("time", Type::Timestamp, &[], &mut |row, random| (20_000 + times[row] as i64 % 1000) * DAY + random.below(3) as i64 * (DAY / 2)),
+        column("day", Type::Date, &[], &mut |row, _| 20_000 + times[row] as i64 % 1000),
+        column("f", Type::Float64, &[], &mut |_, random| float(random.below(40)).to_bits() as i64),
+        column("g", Type::Float32, &[], &mut |_, random| (float(random.below(40)) as f32).to_bits() as i32 as i64),
+        column("money", Type::Decimal { digits: 9, scale: 2 }, &[], &mut |row, _| times[row] as i64 * 50),
+        column("price", Type::Decimal { digits: 15, scale: 2 }, &[], &mut |row, _| times[row] as i64 * 25),
+        column("extreme", Type::Int64, &[], &mut |_, random| *random.pick(&[i64::MIN, i64::MAX, i64::MIN + 1, i64::MAX - 1, 0, 5, 20])),
+    ];
+    columns.push(TestColumn::new("id", Type::Int64, (0..rows as i64).map(Some).collect(), false));
+    columns
+}
+
+/// Queries for us, and what's the same in DuckDB.
+type Queries = Vec<(String, String)>;
+
+fn random_queries(random: &mut Random) -> Queries {
+    let kind = random.pick(&["", "INNER ", "LEFT ", "LEFT ", "RIGHT ", "FULL ", "SEMI ", "ANTI "]).to_string();
+    let times = random.pick(&TIMES);
+    let (left, right) = (*random.pick(times), *random.pick(times));
+    let (op, opposite, direction) = *random.pick(&[(">=", "<=", "DESC"), (">", "<", "DESC"), ("<=", ">=", ""), ("<", ">", "")]);
+    let keys = random.pick(&["", "a.k = b.k", "a.k = b.k", "a.s = b.s", "a.m = b.m", "a.k = b.k AND b.s = a.s", "a.k = b.k AND a.m = b.m", "a.k IS NOT DISTINCT FROM b.k", "a.k + 1 = b.k"]);
+    // The later time can also be some time after the other one.
+    let by = match random.below(6) {
+        0 if !matches!(right, "f" | "g" | "day" | "time" | "extreme") => format!("b.{right} + 3"),
+        1 if !matches!(right, "f" | "g" | "day" | "time" | "extreme") => format!("b.{right} - 2"),
+        _ => format!("b.{right}"),
+    };
+    let inequality = if random.below(2) == 0 { format!("a.{left} {op} {by}") } else { format!("{by} {opposite} a.{left}") };
+    let of_one_side = random.pick(&["", "", "", "", "b.u > 20", "b.id % 3 = 1", "a.u > 20", "a.id % 3 = 1 AND b.id % 3 = 1", "b.k = 1", "a.k < 2", "b.id < 0"]);
+    let of_both = random.pick(&["", "", "", "", "", "a.id <> b.id", "a.u + b.u <> 25", "a.s <> b.s", "(a.k = 1 OR b.u > 20)", "a.id % 4 <> b.id % 4"]);
+    let mut conditions: Vec<&str> = [&inequality[..], keys, of_one_side, of_both].into_iter().filter(|condition| !condition.is_empty()).collect();
+    let first = random.below(conditions.len());
+    conditions.rotate_left(first);
+    let on = conditions.join(" AND ");
+    let above = random.pick(&["", "", "", " WHERE b.u > 20", " WHERE a.u > b.u", " WHERE b.id IS NULL", " WHERE a.k = 1", " WHERE b.id IS NOT NULL AND a.u < 30", " WHERE a.id < 100 AND b.k = 1"]);
+    let only_left = matches!(&kind[..], "SEMI " | "ANTI ");
+    let above = if only_left && above.contains("b.") { "" } else { above };
+    let items = match (only_left, random.below(6)) {
+        (true, 0) => "count(*), sum(a.id)",
+        (true, _) => "a.id, a.s, a.time",
+        (_, 0) => "count(*), sum(a.id), sum(b.id), max(b.u)",
+        (_, 1) => "b.k, count(*), sum(a.id), min(b.id)",
+        (_, 2) => "a.k, a.s, count(b.id), sum(b.u)",
+        _ => "a.id, a.t, a.s, b.id, b.s, b.k, b.u, b.time, b.f",
+    };
+    let group = if items.starts_with("b.k, count") { " GROUP BY b.k" } else if items.starts_with("a.k, a.s, count") { " GROUP BY a.k, a.s" } else { "" };
+    let query = |tables: &str| format!("SELECT {items} FROM {tables}{above}{group}");
+    let sql = query(&format!("a ASOF {kind}JOIN b ON {on}"));
+
+    // With the best of all pairs, numbered by what's best.
+    let found = format!("(SELECT a.id AS of_a, b.id AS of_b FROM a JOIN b ON {on} QUALIFY row_number() OVER (PARTITION BY a.id ORDER BY {by} {direction} NULLS LAST, b.id) = 1) AS m");
+    let numbered = match &kind[..] {
+        "LEFT " => query(&format!("a LEFT JOIN {found} ON a.id = m.of_a LEFT JOIN b ON b.id = m.of_b")),
+        "RIGHT " => query(&format!("a JOIN {found} ON a.id = m.of_a RIGHT JOIN b ON b.id = m.of_b")),
+        "FULL " => query(&format!("a LEFT JOIN {found} ON a.id = m.of_a FULL JOIN b ON b.id = m.of_b")),
+        "SEMI " | "ANTI " => query(&format!("a {kind}JOIN {found} ON a.id = m.of_a")),
+        _ => query(&format!("a JOIN {found} ON a.id = m.of_a JOIN b ON b.id = m.of_b")),
+    };
+
+    // It may choose any of several equal rows.
+    let mut queries = vec![(sql, numbered.clone())];
+    if above.is_empty() && !matches!(&kind[..], "RIGHT " | "FULL ") {
+        let own = format!("SELECT a.id{} FROM a ASOF {kind}JOIN b ON {on}", if only_left { "".into() } else { format!(", b.{right}") });
+        queries.push((own.clone(), own));
+    }
+    // Written in other ways.
+    let best = format!("SELECT * FROM b WHERE {on} ORDER BY {by} {direction} LIMIT 1");
+    let of_best = |what: &str| format!("SELECT a.id, {what} FROM a LEFT JOIN {found} ON a.id = m.of_a LEFT JOIN b ON b.id = m.of_b");
+    // It isn't an `ASOF JOIN` if different numbers can be the same as floats. Then it's not certain which one of several equal rows comes first.
+    let is_exact = (right != "t" || !matches!(left, "f" | "g")) && (left != "g" || !matches!(right, "f" | "small"));
+    queries.push(match (&kind[..], random.below(3)) {
+        _ if !is_exact => (format!("SELECT a.id, (SELECT b.{right} FROM b WHERE {on} ORDER BY {by} {direction} LIMIT 1) FROM a"), of_best(&format!("b.{right}"))),
+        ("" | "INNER ", 0) => (query(&format!("a, LATERAL ({best}) AS b")), numbered),
+        ("" | "INNER ", _) => (query(&format!("a JOIN LATERAL ({best}) AS b ON {}", if random.below(2) == 0 { "true" } else { "b.id >= 0" })), numbered),
+        ("LEFT ", 0) => (query(&format!("a LEFT JOIN LATERAL ({best}) AS b ON true")), numbered),
+        (_, 1) => {
+            let value = random.pick(&["b.id", "b.s", "b.u + a.id", "coalesce(b.s, 'none')", "7"]);
+            (format!("SELECT a.id, (SELECT {value} FROM b WHERE {on} ORDER BY {by} {direction} LIMIT 1) FROM a"), of_best(&format!("CASE WHEN b.id IS NOT NULL THEN {value} END")))
+        }
+        _ => {
+            let extreme = if direction == "DESC" { "max" } else { "min" };
+            (format!("SELECT a.id, (SELECT {extreme}({by}) FROM b WHERE {on}) FROM a"), of_best(&by))
+        }
+    });
+    queries
+}
+
+/// All kinds of these joins, by times of all types, and with other conditions.
+#[test]
+fn random_as_of_joins() {
+    let mut compared = 0;
+    for seed in random::seeds("AS_OF_SEED", "AS_OF_TABLES", 12) {
+        let mut random = Random(seed);
+        let keys = *random.pick(&[1, 3, 20, 500]);
+        let [a, b] = [(); 2].map(|_| *random.pick(&[0, 1, 7, 60, 300, 2049, 5000])).map(|rows| random_table(if keys < 20 { rows.min(2049) } else { rows }, keys, &mut random));
+        let directory = Directory::new(&format!("as-of-{seed}"));
+        let setup = create_named_table("a", &a, &directory.0) + &create_named_table("b", &b, &directory.0);
+        let (ours, theirs): (Vec<String>, Vec<String>) = (0..60).flat_map(|_| random_queries(&mut random)).unzip();
+        let expected = expected(&setup, &theirs);
+        for (name, mut engine) in engines(seed) {
+            engine.add("a", table(&a));
+            engine.add("b", table(&b));
+            for (query, expected) in ours.iter().zip(&expected) {
+                check(&format!("{name}, seed {seed}: {query}"), engine.query(query), expected);
+                compared += 1;
+            }
+        }
+    }
+    println!("compared {compared} results");
+}
+
+/// Next to other joins, in subqueries, and with other tables on either side.
+#[test]
+fn with_others() {
+    compare_fixed("as-of", &[
+        // The numbers of the rows are the time, so there are no equal ones.
+        "SELECT a.id, b.id, b.s FROM a ASOF JOIN b ON a.k = b.k AND a.id >= b.id",
+        "SELECT a.id, b.id, c.id FROM a ASOF JOIN b ON a.k = b.k AND a.id >= b.id ASOF LEFT JOIN c ON c.m = a.m AND a.id < c.id",
+        "SELECT a.id, b.id, c.id FROM a ASOF JOIN b ON a.k = b.k AND a.id >= b.id ASOF LEFT JOIN c ON c.m = b.m AND b.id > c.id",
+        "SELECT a.id, b.id, c.id FROM a JOIN c ON a.k = c.k ASOF JOIN b ON a.m = b.m AND a.id > b.id",
+        "SELECT a.id, b.id, c.id FROM a JOIN c ON a.k = c.k ASOF JOIN b ON c.m = b.m AND a.id > b.id",
+        "SELECT a.id, b.id, c.id FROM a ASOF JOIN b ON a.m = b.m AND a.id > b.id JOIN c ON b.k = c.k",
+        "SELECT a.id, b.id, c.id FROM a ASOF LEFT JOIN b ON a.m = b.m AND a.id > b.id LEFT JOIN c ON b.k = c.k AND c.x > 20",
+        "SELECT a.id, b.id, c.id FROM a LEFT JOIN c ON a.k = c.k ASOF LEFT JOIN b ON a.m = b.m AND c.id > b.id",
+        "SELECT a.id, b.id FROM a ASOF JOIN b ON a.m = b.m AND a.id > b.id SEMI JOIN c ON b.k = c.k",
+        "SELECT a.id, b.id FROM a ASOF JOIN b ON a.m = b.m AND a.id > b.id WHERE EXISTS (SELECT * FROM c WHERE c.k = b.k AND c.x > a.x)",
+        // The right side is more than a table.
+        "SELECT a.id, t.id, t.x FROM a ASOF JOIN (SELECT b.k, b.id, c.x FROM b JOIN c ON b.id = c.id WHERE c.x > 10) AS t ON a.k = t.k AND a.id >= t.id",
+        "SELECT a.id, t.n, t.last FROM a ASOF LEFT JOIN (SELECT k, count(*) AS n, max(id) AS last FROM b GROUP BY k) AS t ON a.k = t.k AND a.id >= t.last",
+        "SELECT a.id, t.id FROM a ASOF JOIN (SELECT * FROM b WHERE x > 10 UNION ALL SELECT * FROM b WHERE x < 5) AS t ON a.k = t.k AND a.id >= t.id",
+        "WITH t AS (SELECT * FROM b WHERE x > 10) SELECT p.id, q.id FROM t AS p ASOF JOIN t AS q ON p.k = q.k AND p.id > q.id",
+        "SELECT a.id, c.id, t.id FROM a CROSS JOIN (SELECT * FROM c WHERE id < 5) AS c ASOF JOIN b AS t ON a.k = t.k AND a.id > t.id",
+        // Conditions after the join don't change which row is the match.
+        "SELECT a.id, b.id FROM a ASOF JOIN b ON a.k = b.k AND a.id >= b.id WHERE b.x > 20",
+        "SELECT a.id, b.id FROM a ASOF LEFT JOIN b ON a.k = b.k AND a.id >= b.id WHERE b.x IS NULL OR b.x > a.x",
+        "SELECT * FROM (SELECT a.id AS p, b.id AS q, b.x FROM a ASOF JOIN b ON a.k = b.k AND a.id >= b.id) AS t WHERE x > 20 AND p > 5",
+        "SELECT a.id, b.id FROM a ASOF JOIN b ON a.k = b.k AND a.id >= b.id AND b.x > 20 WHERE b.x < 30",
+        // Groups, orders and limits.
+        "SELECT b.id, count(*), sum(a.x) FROM a ASOF JOIN b ON a.k = b.k AND a.id >= b.id GROUP BY b.id",
+        "SELECT b.s, count(*) FROM a ASOF LEFT JOIN b ON a.k = b.k AND a.id >= b.id GROUP BY b.s",
+        "SELECT DISTINCT b.k FROM a ASOF JOIN b ON a.k = b.k AND a.id >= b.id",
+        "SELECT count(*) FROM a ASOF LEFT JOIN b ON a.k = b.k AND a.id >= b.id",
+        "SELECT count(*) FROM a ASOF JOIN b ON a.k = b.k AND a.id >= b.id",
+        "SELECT a.id, b.id FROM a ASOF JOIN b ON a.k = b.k AND a.id >= b.id ORDER BY a.id DESC LIMIT 5",
+        "SELECT a.id, b.id, row_number() OVER (PARTITION BY b.id ORDER BY a.id) FROM a ASOF JOIN b ON a.k = b.k AND a.id >= b.id",
+        "SELECT id FROM a WHERE id IN (SELECT b.id FROM c ASOF JOIN b ON c.k = b.k AND c.id >= b.id)",
+        "SELECT * FROM a ASOF JOIN b USING (k, id)",
+        "SELECT * FROM a ASOF LEFT JOIN b USING (k, id)",
+        // It can also be several conditions in one.
+        "SELECT a.id, b.id FROM a ASOF JOIN b ON a.k = b.k AND a.id BETWEEN b.id AND 20",
+        "SELECT a.id, b.id FROM a ASOF JOIN b ON (a.k = b.k AND (a.id >= b.id))",
+        "SELECT p.id, b.id FROM a AS p, a AS q ASOF JOIN b ON p.k = b.k AND q.id >= b.id WHERE p.id = q.id",
+    ]);
+    // The best match of each row in `a`.
+    let of = |on: &str| format!("(SELECT a.id AS of_a, b.id AS of_b FROM a JOIN b ON {on} QUALIFY row_number() OVER (PARTITION BY a.id ORDER BY b.id DESC) = 1) AS m");
+    let (by_k, by_m, by_id) = (of("a.k = b.k AND a.id >= b.id"), of("a.m = b.m AND a.id > b.id"), of("a.id >= b.id"));
+    let of_c = format!("SELECT a.id, b.id, c.id FROM a LEFT JOIN {by_m} ON a.id = m.of_a FULL JOIN b ON b.id = m.of_b JOIN c ON coalesce(a.k, b.k) = c.k");
+    let right = format!("SELECT a.id, b.id, c.id FROM c JOIN a ON a.k = c.k JOIN {by_m} ON a.id = m.of_a RIGHT JOIN b ON b.id = m.of_b");
+    let right_using = format!("SELECT b.k, b.id, a.m, a.x, a.s, b.m, b.x, b.s FROM a JOIN {by_k} ON a.id = m.of_a RIGHT JOIN b ON b.id = m.of_b");
+    let full_using = format!("SELECT coalesce(a.k, b.k), coalesce(a.id, b.id), a.m, a.x, a.s, b.m, b.x, b.s FROM a LEFT JOIN {by_k} ON a.id = m.of_a FULL JOIN b ON b.id = m.of_b");
+    let full_by_id = format!("SELECT coalesce(a.id, b.id), a.id, b.id FROM a LEFT JOIN {by_id} ON a.id = m.of_a FULL JOIN b ON b.id = m.of_b");
+    compare_rewritten("as-of", &[
+        ("SELECT a.id, b.id, c.id FROM a ASOF FULL JOIN b ON a.m = b.m AND a.id > b.id JOIN c ON coalesce(a.k, b.k) = c.k", &of_c),
+        ("SELECT a.id, b.id, c.id FROM c JOIN a ON a.k = c.k ASOF RIGHT JOIN b ON a.m = b.m AND a.id > b.id", &right),
+        ("SELECT k, id, a.m, a.x, a.s, b.m, b.x, b.s FROM a ASOF RIGHT JOIN b USING (k, id)", &right_using),
+        ("SELECT k, id, a.m, a.x, a.s, b.m, b.x, b.s FROM a ASOF FULL JOIN b USING (k, id)", &full_using),
+        ("SELECT id, a.id, b.id FROM a ASOF FULL JOIN b USING (id)", &full_by_id),
+        // As in Snowflake, rows without a match stay.
+        ("SELECT a.id, b.id FROM a ASOF JOIN b MATCH_CONDITION (a.id >= b.id) ON a.k = b.k", "SELECT a.id, b.id FROM a ASOF LEFT JOIN b ON a.k = b.k AND a.id >= b.id"),
+        ("SELECT a.id, b.id FROM a ASOF JOIN b MATCH_CONDITION (a.id < b.id) USING (k)", "SELECT a.id, b.id FROM a ASOF LEFT JOIN b ON a.k = b.k AND a.id < b.id"),
+        ("SELECT a.id, b.id FROM a ASOF JOIN b MATCH_CONDITION (a.id >= b.id)", "SELECT a.id, b.id FROM a ASOF LEFT JOIN b ON a.id >= b.id"),
+        ("SELECT a.id, b.id FROM a ASOF JOIN (SELECT * FROM b WHERE x > 5) AS b MATCH_CONDITION (a.id >= b.id) ON a.k = b.k", "SELECT a.id, b.id FROM a ASOF LEFT JOIN (SELECT * FROM b WHERE x > 5) AS b ON a.k = b.k AND a.id >= b.id"),
+        // With subqueries that depend on the query around them.
+        ("SELECT id, (SELECT count(*) FROM b ASOF JOIN c ON b.k = c.k AND b.id > c.id WHERE b.m = a.m) FROM a", "SELECT id, (SELECT count(*) FROM (SELECT b.m, b.id FROM b ASOF JOIN c ON b.k = c.k AND b.id > c.id) AS t WHERE t.m = a.m) FROM a"),
+        ("SELECT id, (SELECT sum(c.id) FROM b ASOF JOIN c ON b.k = c.k AND c.id < b.id AND c.m = a.m) FROM a", "SELECT id, (SELECT sum(best) FROM (SELECT max(c.id) AS best FROM b JOIN c ON b.k = c.k AND c.id < b.id AND c.m = a.m GROUP BY b.id) AS t) FROM a"),
+        ("SELECT a.id, b.id FROM a ASOF JOIN b ON a.k = b.k AND a.id >= b.id AND b.x > (SELECT avg(x) FROM c WHERE c.k = b.k)", "SELECT a.id, t.id FROM a ASOF JOIN (SELECT * FROM b WHERE b.x > (SELECT avg(x) FROM c WHERE c.k = b.k)) AS t ON a.k = t.k AND a.id >= t.id"),
+        ("SELECT a.id, b.id FROM a ASOF LEFT JOIN b ON a.k = b.k AND a.id >= b.id AND a.x > (SELECT avg(x) FROM c WHERE c.k = a.k)", "SELECT a.id, CASE WHEN a.x > (SELECT avg(x) FROM c WHERE c.k = a.k) THEN b.id END FROM a ASOF LEFT JOIN b ON a.k = b.k AND a.id >= b.id"),
+    ]);
+}
+
+#[test]
+fn unsupported_as_of_joins() {
+    let mut engine = engine();
+    let column = |name: &str, ty: Type| TestColumn::new(name, ty, vec![Some(1)], false);
+    for name in ["a", "b"] {
+        engine.add(name, table(&[column("k", Type::Int64), column("t", Type::Int64), column("n", Type::TimestampNs), column("time", Type::Timestamp), TestColumn { texts: vec!["".into(), "x".into()], ..column("s", Type::Text) }]));
+    }
+    let error = |sql: &str| match engine.query(sql) {
+        Err(runtime::Error::Compiler(Error::Unsupported(reason))) => reason,
+        Err(other) => other.to_string(),
+        Ok(_) => panic!("{sql} works"),
+    };
+    for (join, reason) in [
+        ("ASOF JOIN b ON a.k = b.k", "without an inequality"),
+        ("ASOF JOIN b ON a.k <> b.k", "without an inequality"),
+        ("ASOF JOIN b ON a.t > 5", "without an inequality"),
+        ("ASOF JOIN b ON a.t > b.t OR a.k = b.k", "without an inequality"),
+        ("ASOF JOIN b ON a.t > b.t + a.k", "without an inequality"),
+        ("ASOF SEMI JOIN b ON a.k = b.k", "without an inequality"),
+        ("ASOF JOIN b", "without a condition"),
+        ("ASOF JOIN b ON a.t > b.t AND a.k < b.k", "several inequalities"),
+        ("ASOF ANTI JOIN b ON a.t > b.t AND a.k < b.k", "several inequalities"),
+        ("ASOF JOIN b ON a.t BETWEEN b.t AND b.k", "several inequalities"),
+        ("ASOF JOIN b MATCH_CONDITION (a.t > b.t) ON a.k < b.k", "several inequalities"),
+        ("ASOF JOIN b ON a.s > b.s", "by text"),
+        ("ASOF JOIN b ON a.time > b.n", "nanoseconds"),
+        ("ASOF RIGHT SEMI JOIN b ON a.t > b.t", "RIGHT SEMI"),
+        ("GLOBAL JOIN b ON a.t = b.t", "GLOBAL"),
+    ] {
+        let error = error(&format!("SELECT count(*) FROM a {join}"));
+        assert!(error.contains(reason), "{join}: {error}");
+    }
+    // The other way around, nothing is lost.
+    assert_eq!(rows(&engine.query("SELECT count(*) FROM a ASOF JOIN b ON a.n < b.time").unwrap()), [[Some(1)]]);
+    // They can still be names.
+    assert_eq!(rows(&engine.query("SELECT \"asof\".k FROM a AS \"asof\" JOIN b ON \"asof\".k = b.k").unwrap()), [[Some(1)]]);
+}

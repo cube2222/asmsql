@@ -18,7 +18,7 @@ use crate::{
     sink::BATCH,
     text::Texts,
 };
-use compiler::{Bounds, Column, ColumnBatch, ColumnType, End, KeyValues, ROWS_PER_STEP, TEXT_SLACK, Text, TextRange, float_order};
+use compiler::{Best, Bounds, Column, ColumnBatch, ColumnType, End, KeyValues, ROWS_PER_STEP, TEXT_SLACK, Text, TextRange, float_order};
 use std::ptr::null;
 
 pub struct StoredTable<'a> {
@@ -30,6 +30,8 @@ pub struct StoredTable<'a> {
     pub is_needed: bool,
     /// See [`Places::has_ties`].
     pub has_ties: bool,
+    /// See [`Building::best`]. Then whoever looks something up gets the number of a row, and not the one of a key.
+    best: Option<Best>,
     /// The columns that are needed later, by their number in the table, the keys of matches in other tables, and whether links have a
     /// match.
     pub columns: Vec<(usize, StoredColumn)>,
@@ -113,16 +115,21 @@ pub struct Layout<'k> {
     /// Whether some rows may have no match in this table, and still be needed.
     pub can_be_missing: bool,
     pub only_keys: bool,
+    /// See [`Building::best`].
+    pub best: Option<Best>,
 }
 
 impl<'a> StoredTable<'a> {
     /// Puts together what all threads have.
     pub fn new(parts: Vec<Rows<'a>>, layout: &Layout, options: &Options, memory: &'a QueryMemory, cancel: &Cancel) -> Result<Self> {
-        let Layout { width, texts, only_keys, .. } = *layout;
-        let mut building = Building::new(parts.iter().flat_map(|part| &part.chunks), options.threads, memory, cancel);
-        let chunks = parts.iter().flat_map(|part| &part.chunks).chain(parts.iter().flat_map(|part| &part.without_key));
+        let Layout { width, texts, only_keys, best, .. } = *layout;
+        // If the rows are sorted, it helps to start in the order of the table. Without that, all chunks have the same number.
+        let mut chunks: Vec<_> = parts.iter().flat_map(|part| &part.chunks).collect();
+        chunks.sort_by_key(|chunk| chunk.morsel);
+        let mut building = Building::new(chunks.iter().copied(), options.threads, memory, cancel);
+        let chunks = chunks.iter().copied().chain(parts.iter().flat_map(|part| &part.without_key));
         let all = Building::new(chunks, options.threads, memory, cancel);
-        (building.without_key, building.only_keys, building.always_sorts) = (all.rows - building.rows, only_keys, options.joins.always_sorts);
+        (building.without_key, building.only_keys, building.always_sorts, building.best) = (all.rows - building.rows, only_keys, options.joins.always_sorts, best);
         if all.rows >= u32::MAX as usize {
             return Err(too_many_rows());
         }
@@ -150,7 +157,8 @@ impl<'a> StoredTable<'a> {
         let rows = if only_keys { index.keys } else { all.rows };
         let is_needed = !only_keys && (!own.is_empty() || !matches.is_empty() || !marks.is_empty() || starts.is_some());
         let texts = parts.into_iter().map(|part| part.texts).collect();
-        Ok(StoredTable { rows, most_matches, has_ties, is_needed, columns: own, matches, marks, index, key_values, starts, order, _texts: texts, same_rows: None, _reservations: reservations })
+        let most_matches = if best.is_some() { 1 } else { most_matches };
+        Ok(StoredTable { rows, most_matches, has_ties, best, is_needed, columns: own, matches, marks, index, key_values, starts, order, _texts: texts, same_rows: None, _reservations: reservations })
     }
 
     /// Calls `found` with the number of each key that some rows have, and the number of the same key in this table. It's for keys that
@@ -187,24 +195,30 @@ impl<'a> StoredTable<'a> {
         self._reservations.push(reservation);
     }
 
-    /// See [`Places::starts`].
+    /// See [`Places::starts`]. `None` as well if lookups find a row instead of a key.
     pub fn starts(&self) -> Option<&[u32]> {
-        self.starts.as_deref()
+        self.starts.as_deref().filter(|_| self.best.is_none())
     }
 
-    /// What the rows with the same key are sorted by, by the number of the row, if they are.
-    pub fn order(&self) -> Option<&[i64]> {
-        self.order.as_deref()
+    /// If the rows with the same key are sorted, where those of each key start, and what they are sorted by, by the number of the row. After them come a few more numbers, see
+    /// [`SLACK`](super::pyramid::SLACK).
+    pub fn sorted(&self) -> Option<(&[u32], &[i64])> {
+        self.starts.as_deref().zip(self.order.as_deref())
+    }
+
+    /// How many of its rows can be found, because they have a key.
+    pub fn found_rows(&self) -> usize {
+        self.starts.as_ref().map_or(self.rows, |starts| starts[starts.len() - 3] as usize)
     }
 
     /// In place of the number of a key if there's no match.
     pub fn no_match(&self) -> u32 {
-        self.starts.as_ref().map_or(self.rows, |starts| starts.len() - 2) as u32
+        self.starts().map_or(self.rows, |starts| starts.len() - 2) as u32
     }
 
     /// How many rows a key has on average.
     pub fn matches_per_key(&self) -> f64 {
-        self.rows as f64 / self.index.keys.max(1) as f64
+        if self.best.is_some() { 1.0 } else { self.rows as f64 / self.index.keys.max(1) as f64 }
     }
 
     pub fn column(&self, number: usize) -> &StoredColumn {
@@ -333,7 +347,7 @@ mod tests {
                 let chunk = |number: i64| Chunk::with_keys((0..2000).flat_map(|row| key(number * 1000 + row / 2)).collect(), width, &memory).unwrap();
                 let rows = vec![Rows { chunks: (0..10).map(chunk).collect(), without_key: vec![], texts: Texts::new(&memory) }];
                 let options = Options { joins: JoinOptions { tables, filters: KeyFilters::Always, ..Default::default() }, threads: 4, ..Default::default() };
-                let layout = Layout { width, texts: &[], columns: vec![], can_be_missing: false, only_keys: false };
+                let layout = Layout { width, texts: &[], columns: vec![], can_be_missing: false, only_keys: false, best: None };
                 let table = StoredTable::new(rows, &layout, &options, &memory, &Cancel::new()).unwrap();
                 assert_eq!((table.rows, table.index.keys, table.most_matches), (20_000, 10_000, 2));
                 assert!(matches!(table.key_values(width - 1), Some(KeyValues::Numbers { min: 0, max, all: None }) if max == 9999 * spread));

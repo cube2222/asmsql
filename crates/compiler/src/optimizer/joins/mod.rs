@@ -137,6 +137,16 @@ pub struct Link {
     /// The rest of its condition, for the columns of all inputs. It's about the table on the right, and one on the left if that's only a
     /// single one. If the right side is added to the rows, it can also be about any other table on the left.
     pub(crate) rest: Vec<Expr>,
+    /// If a row only gets the best one of its matches, which one that is.
+    pub best: Option<BestOfTable>,
+}
+
+/// Which row of a table is the best match. See [`BestMatch`](crate::BestMatch).
+#[derive(Clone, Debug)]
+pub struct BestOfTable {
+    /// For the columns of just this table.
+    pub by: Expr,
+    pub is_largest: bool,
 }
 
 /// See [`JoinKind`](crate::JoinKind).
@@ -148,12 +158,28 @@ pub enum LinkKind {
     Semi,
     Anti,
     Mark,
+    Best { keeps_left: bool, keeps_right: bool },
 }
 
 impl LinkKind {
     /// Whether the rows of the right side become a part of the result.
     pub fn adds_right(self) -> bool {
+        matches!(self, LinkKind::Left | LinkKind::Full | LinkKind::Single | LinkKind::Best { .. })
+    }
+
+    /// Whether all matches of a row are combined with it, or just one if there's an error otherwise. The rest of the condition can then wait until that happens.
+    pub fn adds_all(self) -> bool {
         matches!(self, LinkKind::Left | LinkKind::Full | LinkKind::Single)
+    }
+
+    /// Whether rows of the right side stay without one of the left side.
+    pub fn keeps_right(self) -> bool {
+        matches!(self, LinkKind::Full | LinkKind::Best { keeps_right: true, .. })
+    }
+
+    /// Whether only rows of the left side are needed that have a match.
+    pub fn needs_match(self) -> bool {
+        matches!(self, LinkKind::Semi | LinkKind::Best { keeps_left: false, .. })
     }
 }
 
@@ -274,8 +300,8 @@ impl Joins {
 
     /// Whether a query has no rows if there are none of this table.
     pub fn is_essential(&self, table: usize) -> bool {
-        let is_full = self.links.iter().any(|link| link.kind == LinkKind::Full);
-        !is_full && self.links_around(self.tables[table].side).all(|link| self.links[link].kind == LinkKind::Semi)
+        let keeps_right = self.links.iter().any(|link| link.kind.keeps_right());
+        !keeps_right && self.links_around(self.tables[table].side).all(|link| self.links[link].kind.needs_match())
     }
 
     /// Whether rows of a table that are looked up in another one need a match there, or mustn't have one. `None` if this doesn't say
@@ -286,8 +312,8 @@ impl Joins {
         }
         let Some(link) = self.link_between(table, other) else { return Some(true) };
         match self.links[link].kind {
-            _ if self.links[link].right == table => (self.links[link].kind != LinkKind::Full).then_some(true),
-            LinkKind::Semi => Some(true),
+            kind if self.links[link].right == table => (!kind.keeps_right()).then_some(true),
+            kind if kind.needs_match() => Some(true),
             LinkKind::Anti if self.links[link].rest.is_empty() => Some(false),
             _ => None,
         }

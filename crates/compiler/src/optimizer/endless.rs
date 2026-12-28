@@ -199,7 +199,7 @@ impl JoinTree {
             match tree {
                 JoinTree::Table(input) => vec![*input],
                 JoinTree::Inner { parts, .. } => parts.iter().flat_map(matched).collect(),
-                JoinTree::Other { kind: JoinKind::Full, .. } => vec![],
+                JoinTree::Other { kind, .. } if kind.keeps_right() => vec![],
                 JoinTree::Other { left, .. } => [matched(left), tree.only_there()].concat(),
             }
         }
@@ -220,7 +220,8 @@ impl JoinTree {
         };
         match self {
             _ if is_complete(self) => Some(self.clone()),
-            JoinTree::Table(_) | JoinTree::Other { kind: JoinKind::Full, .. } => None,
+            JoinTree::Table(_) => None,
+            JoinTree::Other { kind, .. } if kind.keeps_right() => None,
             JoinTree::Inner { parts, on } => {
                 let (parts, constants): (Vec<JoinTree>, Vec<JoinTree>) = parts.iter().filter_map(|part| part.reduced(can_run, join)).partition(|part| !part.tables().is_empty());
                 let on = conditions_of(on);
@@ -237,7 +238,7 @@ impl JoinTree {
                     return Some(left);
                 }
                 let mut conditions = conditions_of(on);
-                conditions.extend(if let JoinKind::In(_, value) = kind { Some(value.clone()) } else { None });
+                conditions.extend(kind.value().cloned());
                 let is_kept = is_complete(right) && !are_about(&conditions, &[left.clone(), (**right).clone()]).contains(&false);
                 Some(if is_kept { JoinTree::Other { kind: kind.clone(), left: Box::new(left), right: right.clone(), on: on.clone() } } else { left })
             }
@@ -261,7 +262,7 @@ impl JoinTree {
             JoinTree::Inner { parts, .. } => parts.iter().for_each(|part| part.find_rows(can_run, join, found)),
             JoinTree::Other { kind, left, right, on } => {
                 // A full join also returns the rows of the right side that have no match.
-                if *kind != JoinKind::Full {
+                if !kind.keeps_right() {
                     add(&JoinTree::pairs(left, right, on), right);
                 }
                 [left, right].into_iter().for_each(|side| side.find_rows(can_run, join, found));

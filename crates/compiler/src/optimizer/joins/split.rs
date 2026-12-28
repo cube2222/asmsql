@@ -2,7 +2,7 @@
 //! of them, and what's left.
 
 use super::{
-    ColumnOf, Connections, Finished, JoinKey, JoinTable, Joins, Link, LinkKind,
+    BestOfTable, ColumnOf, Connections, Finished, JoinKey, JoinTable, Joins, Link, LinkKind,
     equal::{as_key, equal_sides, null_safe, true_or_failing, with_more_bits},
     implied::{for_some_tables, for_the_same, is_same_number, without_common},
     tree::{Known, Simplified, simplified},
@@ -66,7 +66,8 @@ fn links_around(links: &[Link], side: Side) -> impl Iterator<Item = usize> {
 
 /// Whether there can be rows without one of a table on this side.
 fn can_be_missing(links: &[Link], side: Side) -> bool {
-    links.iter().any(|link| link.kind == LinkKind::Full) || links_around(links, side).any(|link| links[link].kind.adds_right())
+    let is_optional = |kind: LinkKind| kind.adds_right() && !kind.needs_match();
+    links.iter().any(|link| link.kind.keeps_right()) || links_around(links, side).any(|link| is_optional(links[link].kind))
 }
 
 /// Whether rows of a table that have no match in another one, by a key that both have, are never needed.
@@ -75,7 +76,7 @@ fn can_filter(links: &[Link], by: Side, other: Side) -> bool {
     // Everything that one of them is on the right of, but the other one isn't.
     let mut only_by = by.iter().filter(|link| !other.contains(link));
     let mut only_other = other.iter().filter(|link| !by.contains(link));
-    only_by.all(|link| links[*link].kind == LinkKind::Semi) && only_other.all(|link| links[*link].kind != LinkKind::Full)
+    only_by.all(|link| links[*link].kind.needs_match()) && only_other.all(|link| !links[*link].kind.keeps_right())
 }
 
 impl Connections {
@@ -318,7 +319,8 @@ impl Split {
             JoinTree::Table(input) => self.tables[self.numbers[input]].side = side,
             JoinTree::Inner { parts, on } => {
                 // Then the conditions are about rows that may only have one side.
-                if let [full @ JoinTree::Other { kind: JoinKind::Full, .. }] = &parts[..]
+                if let [full @ JoinTree::Other { kind, .. }] = &parts[..]
+                    && kind.keeps_right()
                     && side.is_none()
                 {
                     self.late.extend(conditions_of(on));
@@ -329,6 +331,7 @@ impl Split {
                 self.conditions.extend(conditions);
             }
             JoinTree::Other { kind, left, right, on } => {
+                let best = if let JoinKind::Best(best) = kind { Some(&**best) } else { None };
                 let kind = match kind {
                     JoinKind::Left => LinkKind::Left,
                     JoinKind::Full => LinkKind::Full,
@@ -339,27 +342,33 @@ impl Split {
                         self.columns[self.numbering.columns_of(*input).start] = ColumnOf::Mark(self.links.len());
                         LinkKind::Mark
                     }
+                    JoinKind::Best(best) => LinkKind::Best { keeps_left: best.keeps_left, keeps_right: best.keeps_right },
                     JoinKind::In(..) => unreachable!("only marks are left"),
                 };
+                // A match is a single row of a table, whatever that is joined with.
+                if best.is_some() && right.tables().len() > 1 {
+                    return self.separate(&right.tables().into_iter().collect());
+                }
                 // The rows that a full join adds don't have a row of each side, so nothing else can be joined at the same time.
-                if kind == LinkKind::Full && (side.is_some() || !self.links.is_empty() || self.parts.len() > 1) {
+                if kind.keeps_right() && (side.is_some() || !self.links.is_empty() || self.parts.len() > 1) {
                     return self.separate(&tree.tables().into_iter().collect());
                 }
                 // A right side has the number of its link, so this has to come before what's in there.
                 let number = self.links.len();
-                self.links.push(Link { kind, outer: side, left: vec![], right: 0, keys: BTreeSet::new(), rest: vec![] });
+                self.links.push(Link { kind, outer: side, left: vec![], right: 0, keys: BTreeSet::new(), rest: vec![], best: None });
                 self.on.push(vec![]);
                 self.sides.push([left, right].map(|side| side.tables().into_iter().collect()));
                 self.add(left, side)?;
                 self.add(right, Some(number))?;
                 let of_right: BTreeSet<usize> = right.tables().iter().map(|input| self.numbers[input]).collect();
+                self.links[number].best = best.map(|best| BestOfTable { by: self.within(*of_right.first().expect("it has a table"), &best.by), is_largest: best.is_largest });
                 for condition in self.parts_of(on) {
                     let tables = self.tables_of(&condition);
                     // The side whose rows it rules out.
                     let ruled_out = match kind {
-                        _ if kind == LinkKind::Full || !self.is_of_tables(&condition) => None,
+                        _ if kind.keeps_right() || !self.is_of_tables(&condition) => None,
                         _ if tables.iter().all(|table| of_right.contains(table)) => Some(Some(number)),
-                        LinkKind::Semi if tables.iter().all(|table| !of_right.contains(table)) => Some(side),
+                        _ if kind.needs_match() && tables.iter().all(|table| !of_right.contains(table)) => Some(side),
                         _ => None,
                     };
                     match ruled_out {
@@ -415,7 +424,7 @@ impl Split {
     /// If this is one of both sides of a full join, all of its tables. Then nothing can wait until everything is joined, because rows without
     /// a match only have the columns of the other side.
     fn side_of_full(&self, side: Side) -> Option<&BTreeSet<usize>> {
-        let is_full = self.links.first().is_some_and(|link| link.kind == LinkKind::Full);
+        let is_full = self.links.first().is_some_and(|link| link.kind.keeps_right());
         match side {
             None if is_full => Some(&self.sides[0][0]),
             Some(0) if is_full => Some(&self.sides[0][1]),
@@ -724,7 +733,7 @@ impl Split {
     ///
     /// If other tables have the same key as well, it stays as it is, because they filter each other by it. Then it's one more key.
     fn add_conditions(&self, kind: LinkKind, tables: [usize; 2], of_keys: &mut Vec<[Expr; 2]>, rest: &mut Vec<Expr>, is_shared: &dyn Fn(usize, &Expr) -> bool) {
-        for (side, table) in tables.into_iter().enumerate().take(if kind == LinkKind::Full { 2 } else { 1 }) {
+        for (side, table) in tables.into_iter().enumerate().take(if kind.keeps_right() { 2 } else { 1 }) {
             let is_own = |condition: &Expr| self.tables_of(condition) == [table];
             let Some(own) = rest.iter().filter(|condition| is_own(condition)).filter_map(true_or_failing).reduce(Expr::and) else { continue };
             // If it can fail, that still only matters if there's a match.
@@ -747,7 +756,7 @@ impl Split {
         let both = [&a[..], std::slice::from_ref(&b)].concat();
         // Tables on different sides can filter each other if they have the same key.
         match (of_a, of_b) {
-            _ if self.links[link].kind == LinkKind::Full => self.same.push(both),
+            _ if self.links[link].kind.keeps_right() => self.same.push(both),
             (Some(first), Some(second)) if first == second => return first,
             (Some(first), Some(second)) if !self.same[second].iter().any(|(table, _)| known(&self.same[first], *table)) => {
                 // The numbers of keys mustn't change.

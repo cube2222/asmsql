@@ -6,7 +6,7 @@
 //! ```
 
 use super::Planner;
-use crate::{Constants, Expr, ExprKind, JoinInput, JoinKind, JoinTree, Origin, Plan, Type, plan::{Kept, Numbering, float_order}};
+use crate::{Constants, Expr, ExprKind, JoinInput, JoinTree, Origin, Plan, Type, plan::{Kept, Numbering, float_order}};
 use std::collections::BTreeSet;
 
 impl Planner<'_> {
@@ -105,7 +105,7 @@ impl JoinTree {
                 }
             }
             // The rows of the left side are always there.
-            JoinTree::Other { kind, left, .. } if *kind != JoinKind::Full => left.take_single_rows(row, rows),
+            JoinTree::Other { kind, left, .. } if !kind.keeps_right() => left.take_single_rows(row, rows),
             JoinTree::Other { .. } => {}
         }
     }

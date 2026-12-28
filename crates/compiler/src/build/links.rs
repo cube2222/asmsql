@@ -2,7 +2,8 @@
 //! and conditions about a row and its match. See [`Link`](crate::Link).
 
 use super::Table;
-use crate::{Arithmetic, Bounds, Column, ColumnSource, Comparison, Expr, ExprKind, Facts, Finished, Joins, Keeps, LinkKind, PairFilter, RangeEnd, RangeFilter, RowFilter, Stage, Type, optimizer::joins::{ColumnOf, find}};
+use crate::{Arithmetic, Best, Bounds, Column, ColumnSource, Comparison, Expr, ExprKind, Facts, Finished, Joins, Keeps, LinkKind, PairFilter, RangeEnd, RangeFilter, RowFilter, Stage, Type, optimizer::joins::{ColumnOf, JoinTable, Link, find}};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// How the matches in a table are copied, if it's not just all of them.
 #[derive(Debug)]
@@ -58,7 +59,7 @@ pub(crate) struct End {
 }
 
 /// A number as another one plus a constant. Rows that are sorted by one of them are also sorted by the other.
-fn without_offset(expr: &Expr) -> (&Expr, i64) {
+pub(crate) fn without_offset(expr: &Expr) -> (&Expr, i64) {
     let ExprKind::Arithmetic { op, left, right } = &expr.kind else {
         return if let ExprKind::Cast(value) = &expr.kind { without_offset(value) } else { (expr, 0) };
     };
@@ -114,16 +115,30 @@ impl Joins {
         let stored = find(other, finished);
         let link = self.link_between(own, other).filter(|_| self.tables[own].side != self.tables[other].side).map(|link| &self.links[link]);
         let keeps = match link.map(|link| (link.kind, link.right == own)) {
-            None | Some((LinkKind::Semi, _)) => Keeps::Matched,
+            None | Some((LinkKind::Semi | LinkKind::Best { keeps_left: false, .. }, _)) => Keeps::Matched,
             // What's on the right only matters if it matches.
             Some((LinkKind::Left, true)) => Keeps::Matched,
             Some((LinkKind::Anti, _)) => Keeps::Unmatched,
             Some((LinkKind::Mark, _)) => Keeps::Marked,
-            Some((LinkKind::Left | LinkKind::Full | LinkKind::Single, _)) => Keeps::All,
+            Some((LinkKind::Left | LinkKind::Full | LinkKind::Single | LinkKind::Best { .. }, _)) => Keeps::All,
         };
         // Outer joins check the rest later, when the matches are copied.
-        let condition = link.filter(|link| !link.kind.adds_right()).and_then(|link| self.pair_filter(&link.rest, other, own, table, finished));
-        self.add_lookup(table, own, stored, keeps, condition);
+        let condition = link.filter(|link| !link.kind.adds_all()).and_then(|link| self.pair_filter(&link.rest, other, own, table, finished));
+        let best = link.and_then(|_| self.best_of(other)).map(|(_, best)| best);
+        self.add_lookup(table, own, stored, keeps, condition, best);
+    }
+
+    /// If a row only gets the best match in a table, by what its rows are sorted for that, and which one it is then.
+    pub(super) fn best_of(&self, table: usize) -> Option<(Expr, Best)> {
+        let best = self.links.iter().find(|link| link.right == table)?.best.as_ref()?;
+        Some((without_offset(&best.by).0.clone(), if best.is_largest { Best::Last } else { Best::First }))
+    }
+
+    /// The columns that a link needs of its sides apart from its keys. If the right side is sorted, the order says enough about the condition for that.
+    pub(super) fn needed_by(&self, link: &Link, table: usize) -> BTreeSet<usize> {
+        let order = self.best_of(table).filter(|_| link.right == table).map(|(order, _)| order);
+        let is_covered = |condition: &&Expr| order.as_ref().is_some_and(|order| self.ends(&link.rest, table, order).iter().flatten().any(|end| end.condition == **condition && !end.value.inputs().iter().any(|input| input.compares_texts())));
+        link.rest.iter().filter(|condition| !is_covered(condition)).flat_map(|condition| condition.column_numbers()).collect()
     }
 
     /// The number by which it's worth sorting the rows of a stage that have the same key, because others are going to look for a range of
@@ -163,6 +178,40 @@ impl Joins {
         (is_only(&own_right) && !own_left.contains(&true)).then(|| end(right, op.swapped(), left))
     }
 
+    /// What follows for a table from conditions that compare it with others, going by what's known about these: with `a.time >= b.time`, no row of `b` matches that is later than all
+    /// of `a`.
+    pub(super) fn limits_by_others(&self, table: usize) -> Vec<Expr> {
+        let is_about = |link: &&Link| if link.right == table { !link.kind.keeps_right() } else { link.left.contains(&table) && link.kind.needs_match() };
+        let of_links = self.links.iter().filter(is_about).flat_map(|link| &link.rest);
+        let has_all = self.tables[table].side.is_none() && !self.links.iter().any(|link| link.kind.keeps_right());
+        let conditions = of_links.chain(self.others.iter().filter(|_| has_all));
+        let mut known: BTreeMap<usize, Vec<Bounds>> = BTreeMap::new();
+        let mut limit = |End { order, offset, op, value, .. }: End| {
+            let tables = self.tables_of(&value);
+            // Some files don't mention NaN in their statistics.
+            if tables.is_empty() || [&order, &value].iter().any(|expr| !expr.find(|expr| matches!(expr.kind, ExprKind::FloatOrder(_))).is_empty()) {
+                return None;
+            }
+            for table in tables {
+                let JoinTable { facts, filter, .. } = &self.tables[table];
+                known.entry(table).or_insert_with(|| Table::known(facts, filter.iter().cloned().reduce(Expr::and).as_ref()).0.bounds);
+            }
+            let bounds = value.bounds(&|column| {
+                let table = self.owner(column);
+                known[&table][column - self.tables[table].first]
+            });
+            let limit = if matches!(op, Comparison::Lt | Comparison::Le) { bounds.max } else { bounds.min };
+            Some(Expr::compare(op, order.clone(), Expr::constant(limit.checked_sub(offset)?, order.ty)))
+        };
+        conditions.filter_map(|condition| self.end(condition, table)).filter_map(&mut limit).collect()
+    }
+
+    /// The first conditions about each end of a range in an order.
+    fn ends(&self, conditions: &[Expr], table: usize, order: &Expr) -> [Option<End>; 2] {
+        let find = |ops: [Comparison; 2]| conditions.iter().filter_map(|condition| self.end(condition, table)).find(|end| end.order == *order && ops.contains(&end.op));
+        [find([Comparison::Gt, Comparison::Ge]), find([Comparison::Lt, Comparison::Le])]
+    }
+
     /// The columns of all inputs, with what's known about those of stored tables.
     fn facts_of_pairs(&self, finished: &[Finished]) -> Facts {
         let mut facts = self.facts(true);
@@ -191,25 +240,24 @@ impl Joins {
     /// If a stored table is sorted, the part of its rows that can pass the conditions, and those that all of these do.
     fn range_filter(&self, conditions: &[Expr], stored: usize, own: usize, table: &mut Table, finished: &[Finished]) -> Option<(RangeFilter, Vec<Expr>)> {
         let order = find(stored, finished).order.as_ref()?;
-        let ends: Vec<End> = conditions.iter().filter_map(|condition| self.end(condition, stored)).filter(|end| end.order == order.by).collect();
-        let from = ends.iter().find(|end| matches!(end.op, Comparison::Gt | Comparison::Ge));
-        let to = ends.iter().find(|end| matches!(end.op, Comparison::Lt | Comparison::Le));
-        let both: Vec<&End> = from.into_iter().chain(to).collect();
+        let ends = self.ends(conditions, stored, &order.by);
+        let both: Vec<&End> = ends.iter().flatten().collect();
         if both.is_empty() {
             return None;
         }
         let facts = self.facts_of_pairs(finished);
         let known: Vec<_> = facts.all_bounds();
         let mut pairs = Table::new(&facts, None);
-        let ends = pairs.key_rows(&both.iter().map(|end| &end.value).collect::<Vec<_>>(), &known);
+        let of_ends = pairs.key_rows(&both.iter().map(|end| &end.value).collect::<Vec<_>>(), &known);
         // Such as the result of comparing two strings. Only filters can do that for pairs.
         if pairs.columns.iter().any(|column| column.is_calculated(&pairs.columns)) {
             return None;
         }
         let sources = self.sources(&pairs.columns, own, table, finished, &[]);
+        let [from, to] = &ends;
         let range_end = |end: &End| RangeEnd { is_included: matches!(end.op, Comparison::Ge | Comparison::Le), offset: end.offset };
         let covered = both.iter().map(|end| end.condition.clone()).collect();
-        Some((RangeFilter { ends, sources, from: from.map(range_end), to: to.map(range_end), null: order.null }, covered))
+        Some((RangeFilter { ends: of_ends, sources, from: from.as_ref().map(range_end), to: to.as_ref().map(range_end), null: order.null }, covered))
     }
 
     /// Where a scan has the matches in other tables, and what's known about links. All of the scan's own lookups have to be there already.
@@ -239,7 +287,7 @@ impl Joins {
     /// Also returns those of the latter conditions that every copy passes because of that.
     pub(super) fn copied_links(&self, stage: &Stage, table: &mut Table, finished: &[Finished]) -> (Vec<CopiedLink>, Vec<Expr>) {
         let (last, mut copied, mut covered) = (stage.table, vec![], vec![]);
-        for link in self.links.iter().filter(|link| link.kind.adds_right()) {
+        for link in self.links.iter().filter(|link| link.kind.adds_all()) {
             let is_right_last = link.right == last;
             // Other tables on the left can have the same key, but only one of them is looked up.
             let stored = if is_right_last { *stage.lookups.iter().find(|table| link.left.contains(table)).expect("it ends with that") } else { link.right };
@@ -280,6 +328,7 @@ impl Joins {
     pub(super) fn keeps_all(&self, stage: &Stage, finished: &[Finished]) -> bool {
         self.pending(stage, finished).any(|link| match self.links[link].kind {
             LinkKind::Semi => false,
+            LinkKind::Best { keeps_left, keeps_right } => keeps_right && self.links[link].right == stage.table || keeps_left && self.links[link].left.contains(&stage.table),
             LinkKind::Full => self.links[link].right == stage.table || self.links[link].left.contains(&stage.table),
             _ => self.links[link].left.contains(&stage.table),
         })

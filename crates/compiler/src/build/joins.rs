@@ -2,7 +2,7 @@
 
 use super::{RunningKey, Table, filter::{column, conditions, narrow}, links::{CopiedLink, StoredOrder}};
 use crate::{
-    Bounds, Column, ColumnSource, Comparison, Error, Estimate, Expr, ExprKind, Facts, Finished, Joins, Keeps, KeyCondition, KeyRows, KeyValues, Lookup, PairFilter,
+    Best, Bounds, Column, ColumnSource, Comparison, Error, Estimate, Expr, ExprKind, Facts, Finished, Joins, Keeps, KeyCondition, KeyRows, KeyValues, Lookup, PairFilter,
     PipelineColumn, Pipelines, Result, Scan, Stage, TextCondition, Type,
     optimizer::joins::{ByRow, ColumnOf, JoinTable, find, plan_over, without_failing},
 };
@@ -26,6 +26,8 @@ pub struct StoredStage {
     pub key: KeyRows,
     /// If it helps to sort the rows with the same key, the number to sort them by. Then it's also the last one of each key above.
     pub order: Option<StoredOrder>,
+    /// If a row that looks for a match here only gets one of the rows with the same key, which one, in this order.
+    pub best: Option<Best>,
     /// The columns that are needed later: their numbers in the table, and their positions in the scan.
     pub columns: Vec<(usize, usize)>,
     /// Where the scan has the matches in other tables, by the number of these, and whether there was a match, by the number of the link.
@@ -97,13 +99,15 @@ impl Joins {
     /// The pipelines for a stage whose rows are stored.
     pub fn stored_stage(&self, stage: &Stage, finished: &[Finished]) -> StoredStage {
         let facts = self.stage_facts(stage, finished);
-        let (order, keeps_all) = (self.useful_order(stage, finished), self.keeps_all(stage, finished));
+        let (best, keeps_all) = (self.best_of(stage.table), self.keeps_all(stage, finished));
+        let order = best.as_ref().map(|(order, _)| order.clone()).or_else(|| self.useful_order(stage, finished));
         let mut keys: Vec<Expr> = stage.keys.iter().map(|key| self.keys[*key].of[&stage.table].clone()).collect();
         // Rows without a key never have a match. That only rules them out if they aren't needed without one.
         let conditions = keys.iter().chain(&order).filter(|_| !keeps_all).map(|key| key.clone().is_present()).collect();
         let mut table = self.scan_with_lookups(&facts, stage, finished, conditions);
         let known = table.bounds.clone();
-        let order = order.and_then(|by| StoredOrder::new(by, keeps_all, &known));
+        // Rows without that number never have a match either.
+        let order = if best.is_some() { order.map(|by| StoredOrder { by, null: None, has_ties: true }) } else { order.and_then(|by| StoredOrder::new(by, keeps_all, &known)) };
         keys.extend(order.as_ref().map(StoredOrder::number));
         let key = table.key_rows(&keys.iter().collect::<Vec<_>>(), &known);
         let needed = self.needed_later(stage, finished).into_iter();
@@ -115,7 +119,7 @@ impl Joins {
         let has_nothing = columns.is_empty() && order.is_none() && !is_read_again;
         let is_only_there = !self.is_copied(stage.table) || self.is_only_there(stage.table) && matches.is_empty() && marks.is_empty();
         let only_keys = has_nothing && is_only_there;
-        StoredStage { scan: table.scan(), key, order, columns, matches, marks, only_keys }
+        StoredStage { scan: table.scan(), key, order, best: best.map(|(_, best)| best), columns, matches, marks, only_keys }
     }
 
     /// The pipelines for a stage that marks rows of a stored table.
@@ -124,7 +128,7 @@ impl Joins {
         let link = self.link_between(stage.table, stored).expect("there's a link between them");
         let facts = self.stage_facts(stage, finished);
         let mut table = self.scan_with_lookups(&facts, stage, finished, vec![]);
-        self.add_lookup(&mut table, stage.table, find(stored, finished), Keeps::Matched, None);
+        self.add_lookup(&mut table, stage.table, find(stored, finished), Keeps::Matched, None, None);
         let condition = self.pair_filter(&self.links[link].rest, stored, stage.table, &mut table, finished);
         MarkingStage { scan: table.scan(), link, condition }
     }
@@ -302,17 +306,17 @@ impl Joins {
             self.look_up(table, stage.table, other, finished);
         }
         for &other in &stage.filters {
-            self.add_lookup(table, stage.table, find(other, finished), Keeps::Matched, None);
+            self.add_lookup(table, stage.table, find(other, finished), Keeps::Matched, None, None);
         }
     }
 
     /// Adds a lookup in a finished table.
-    pub(super) fn add_lookup(&self, table: &mut Table, own: usize, finished: &Finished, keeps: Keeps, condition: Option<PairFilter>) {
+    pub(super) fn add_lookup(&self, table: &mut Table, own: usize, finished: &Finished, keeps: Keeps, condition: Option<PairFilter>, best: Option<Best>) {
         // It can run before the filter, which may be what rules out null.
         let known: Vec<Bounds> = table.all.all_bounds();
         let key: Vec<&Expr> = finished.stage.keys.iter().map(|key| &self.keys[*key].of[&own]).collect();
         let key = table.key_rows(&key, &known);
-        table.lookups.push(Lookup { table: finished.stage.table, key, keeps, condition });
+        table.lookups.push(Lookup { table: finished.stage.table, key, keeps, condition, best });
         if keeps == Keeps::Matched {
             self.know_match(table, own, finished);
         }
@@ -346,6 +350,8 @@ impl Joins {
                 scan.conditions.extend(conditions(&range, &|number| scan.all.of(number)));
             }
         }
+        let limits = self.limits_by_others(table);
+        scan.conditions.extend(conditions(&limits, &|number| scan.all.of(number)));
     }
 
     /// Adds what's known about rows of a table that have a match in a finished one. The scan can skip some of the others.

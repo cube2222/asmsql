@@ -41,7 +41,7 @@ pub use finder::{BUCKET, CopyFn, CopyState, KEYS_IN_BUCKET, KeyBucket, KeyFindFn
 pub use floats::FloatFunction;
 pub use front_end::{Statement, with_levels};
 pub use generate::{
-    CONCAT_SLACK, ColumnBatch, DIVISION_BY_ZERO, DONE, GroupState, NewText, OUT_OF_RANGE, PipelineFn, ROWS_PER_STEP, SUM_OVERFLOW, TextRoom, constants,
+    CONCAT_SLACK, ColumnBatch, DIVISION_BY_ZERO, DONE, GroupState, NewText, NumberSet, OUT_OF_RANGE, PipelineFn, ROWS_PER_STEP, SUM_OVERFLOW, TextRoom, constants,
 };
 pub use interpret::{NumberedRows, Results, Rows};
 pub use optimizer::joins::{AtOnce, ByRow, ByRows, Choosing, Estimates, Finished, JoinKey, JoinRule, JoinStep, JoinTable, Joins, KeyValues, Left, Link, LinkKind, Progress, Running, Stage, find as find_finished};

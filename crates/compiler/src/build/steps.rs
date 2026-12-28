@@ -1,7 +1,7 @@
 //! Makes the steps of a loop.
 
-use crate::{Arithmetic, Bounds, Check, Comparison, ConstantText, DateFunction, Exact, Expr, ExprKind, Input, Loop, Step, TextFunction, Type, Value, conversion_can_fail, from_float_order, plan::{either_bounds, extreme_bounds}};
-use std::collections::HashMap;
+use crate::{Arithmetic, Bounds, Check, Comparison, ConstantText, DateFunction, Exact, Expr, ExprKind, Input, Loop, NumberSet, Step, TextFunction, Type, Value, conversion_can_fail, from_float_order, plan::{either_bounds, extreme_bounds}};
+use std::{collections::HashMap, sync::Arc};
 
 #[derive(Default)]
 pub struct Steps {
@@ -330,11 +330,16 @@ impl Steps {
     }
 
     /// Whether the value is in the list, which is sorted. Numbers in a row only take two comparisons.
-    fn one_of(&mut self, value: Value, list: &[i64], ty: Type) -> Value {
+    fn one_of(&mut self, value: Value, list: &Arc<[i64]>, ty: Type) -> Value {
         let bounds = self.bounds(value);
         let possible: Vec<i64> = list.iter().copied().filter(|constant| bounds.contains(*constant as i128)).collect();
+        let runs: Vec<&[i64]> = possible.chunk_by(|a, b| a.checked_add(1) == Some(*b)).collect();
+        let of = || NumberSet::new(if possible.len() == list.len() { list.clone() } else { possible.clone().into() });
+        if let Some(of) = (runs.len() > 1).then(of).filter(|of| of.is_faster(&runs, bounds)) {
+            return self.boolean(&[value], |out| Step::OneOf { out, value, of: Arc::new(of) });
+        }
         let mut any = None;
-        for run in possible.chunk_by(|a, b| a.checked_add(1) == Some(*b)) {
+        for run in runs {
             let mut compare = |op, constant| {
                 let constant = self.constant(constant, ty);
                 self.compare(op, value, constant)

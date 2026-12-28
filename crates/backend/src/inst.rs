@@ -683,6 +683,9 @@ instructions! { cpu;
         "smax v{d}.4s, v{n}.4s, v{m}.4s" [0x4ea06400 | m << 16 | n << 5 | d] { from_fn(|i| (n[i] as i32).max(m[i] as i32) as u32) }
     smin_4s(n: S4, m: S4) -> (d: S4)
         "smin v{d}.4s, v{n}.4s, v{m}.4s" [0x4ea06c00 | m << 16 | n << 5 | d] { from_fn(|i| (n[i] as i32).min(m[i] as i32) as u32) }
+    /// The same for numbers without a sign.
+    umin_4s(n: S4, m: S4) -> (d: S4)
+        "umin v{d}.4s, v{n}.4s, v{m}.4s" [0x6ea06c00 | m << 16 | n << 5 | d] { from_fn(|i| n[i].min(m[i])) }
     /// Without their signs. The smallest number stays as it is.
     abs_4s(n: S4) -> (d: S4) "abs v{d}.4s, v{n}.4s" [0x4ea0b800 | n << 5 | d] { n.map(|n| (n as i32).wrapping_abs() as u32) }
     abs_2d(n: D2) -> (d: D2) "abs v{d}.2d, v{n}.2d" [0x4ee0b800 | n << 5 | d] { n.map(|n| (n as i64).wrapping_abs() as u64) }

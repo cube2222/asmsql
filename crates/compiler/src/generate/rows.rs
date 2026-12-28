@@ -547,6 +547,7 @@ impl Generator<'_> {
                 let number = f.compare_x(left.number, condition(*op), right.number);
                 (out, Scalar { number, present: both(f, left.present, right.present) })
             }
+            Step::OneOf { out, value, of } => (out, of.scalar(f, get(value), self.bounds[value.0])),
             Step::And { out, left, right } => (out, self.and_or(get(left), get(right), false)),
             Step::Or { out, left, right } => (out, self.and_or(get(left), get(right), true)),
             Step::Not { out, value } => {

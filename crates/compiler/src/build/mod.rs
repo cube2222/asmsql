@@ -253,13 +253,14 @@ impl Table<'_> {
         let [safe, others] = filter.map_or_else(Default::default, |filter| filter::conjuncts(filter, &before));
         let filter = [&safe[..], &others].concat();
         let (conditions, text_conditions) = (filter::conditions(&filter, &before), filter::text_conditions(&filter, &before));
+        let key_conditions = filter::key_conditions(&filter, &before);
         let bounds = filter::narrow(&filter, facts.all_bounds());
         let table = Table {
             all: facts,
             filter,
             conditions,
             text_conditions,
-            key_conditions: vec![],
+            key_conditions,
             bounds,
             columns: vec![],
             filters: vec![],

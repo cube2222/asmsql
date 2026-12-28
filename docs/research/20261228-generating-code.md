@@ -85,6 +85,34 @@ Kuba's `go-performance-experiment` is a hash function for Go, built by agents. F
 
 **Measured on the M4,** in cycles: 1 for simple calculations with whole numbers, 3 for `MUL`, 1 for `MADD` through the number that it adds to, 2 for most of SIMD, and 4 to 5 for a load from the L1 cache. Per cycle, it does about 7.5 simple calculations, or 3.5 to 3.7 with SIMD. The L1 cache has 128 KB on performance cores and 64 on the others, and the L2 cache 16 and 4 MB.
 
+## Long lists of constants
+
+`x IN (...)` used to compare each row with every number. That took more than a second for 5,000 of them, and there was a limit, because the code got too large. Now there are four ways. The choice only depends on the numbers, and on what's known about `x`: (`generate/number_set.rs`)
+
+- **Up to about 10 numbers** are still compared one by one, with SIMD. Several in a row only take two comparisons.
+- **If all of them are within 128 of each other,** there's a bit for each number, and all bits fit into one register. That pays off from the fifth number on.
+- **If they're close together,** the bits are in memory, for up to 16 KB or 128 bits for each number.
+- **Otherwise, they're in a hash table** where each number can only be in two places ("cuckoo hashing"). The code always compares both, so there's no branch that the CPU could get wrong, and it takes equally long if many rows match. If the numbers span less than 32 bits, it stores their distance from the smallest one.
+
+20 million rows, 8 cores of a Graviton5, in ms (2026-12-28). "Before" compared one by one. DuckDB is 2.0.1:
+
+| Numbers | Before | Now | DuckDB |
+|---|---|---|---|
+| 3 of a million | 4.3 | 4.1 | 17 |
+| 30 of a million | 9.0 | 6.4 | 18 |
+| 300 of a million | 65 | 6.8 | 20 |
+| 5,000 of a million | 1,027 | 11.7 | 49 |
+| 100,000 of a million | Error | 130 | 484 |
+| 30 of 100, so a third of the rows match | 6.4 | 3.5 | 19 |
+| 50 of 100 | 7.7 | 3.5 | 20 |
+| 300 with 64 bits, far apart | 96 | 8.6 | 22 |
+| 5,000 of these | 1,643 | 15.5 | 53 |
+
+- **It's not a join,** although DuckDB makes one of long lists. This way, it works anywhere in an expression, rows keep their order, and there's nothing to plan.
+- **Row groups without any of the numbers are skipped,** and not only those beyond the smallest and largest one.
+- **`x = 1 OR x = 2 OR ...`** becomes the same list.
+- **With 100,000 numbers, nearly all of the time is for reading the statement.** That could still be faster.
+
 ## Regular expressions
 
 **What others use:**

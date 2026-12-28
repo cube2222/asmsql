@@ -429,9 +429,14 @@ impl Expressions<'_> {
             1 => {
                 let mut list: Vec<i64> = (0..self.random.below(9)).map(|_| self.random.below(14) as i64 - 4).collect();
                 list.extend(self.random.chance(10).then_some(i64::MAX));
+                // Enough for a lookup, with others that are far away.
+                if self.random.chance(30) {
+                    let shift = self.random.below(64);
+                    list.extend((0..self.random.below(40)).map(|_| self.random.next() as i64 >> shift));
+                }
                 list.sort();
                 list.dedup();
-                Expr::boolean(ExprKind::In { value: Box::new(self.number(1)), list })
+                Expr::boolean(ExprKind::In { value: Box::new(self.number(1)), list: list.into() })
             }
             2 if self.columns.iter().any(|c| c.ty == Type::Boolean) => {
                 let columns: Vec<Expr> = self.columns.iter().filter(|c| c.ty == Type::Boolean).cloned().collect();
@@ -826,6 +831,7 @@ fn run<I, S>(pipeline: &Pipeline, nulls: bool, input: &[I], rows: usize, state: 
             match step {
                 Step::Text { text, .. } => memory.push(text.memory()),
                 Step::OfText { function, .. } => memory.extend(function.memory()),
+                Step::OneOf { of, .. } => memory.extend(of.memory()),
                 _ => {}
             }
         }

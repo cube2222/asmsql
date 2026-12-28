@@ -1,7 +1,7 @@
 //! What follows from the filter: which parts of the table can be skipped, and what's known about the
 //! columns of the rows that pass.
 
-use crate::{Bounds, Comparison, Condition, Expr, ExprKind, TextCondition, TextRange};
+use crate::{Bounds, Comparison, Condition, Expr, ExprKind, KeyCondition, TextCondition, TextRange};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The conditions that all have to be true, first the simple ones that can't fail, whatever the data is, and then the
@@ -35,6 +35,20 @@ pub fn conditions(filter: &[Expr], input: &dyn Fn(usize) -> Bounds) -> Vec<Condi
         }
     }
     conditions
+}
+
+/// The same for lists of numbers. [`conditions`] only knows the smallest and the largest one of each.
+pub fn key_conditions(filter: &[Expr], input: &dyn Fn(usize) -> Bounds) -> Vec<KeyCondition> {
+    let condition = |expr: &Expr| {
+        let ExprKind::In { value, list } = &expr.kind else { return None };
+        // Some files don't mention NaN in their statistics.
+        let can_be_nan = |of: &Expr| list.last().is_some_and(|last| *last > of.ty.stored().infinity());
+        match &value.kind {
+            ExprKind::FloatOrder(of) if can_be_nan(of) => None,
+            _ => Some(KeyCondition { column: column(value)?, numbers: list.clone() }),
+        }
+    };
+    filter.iter().take_while(|expr| !expr.can_fail(input)).filter_map(condition).collect()
 }
 
 /// The same for columns with text.

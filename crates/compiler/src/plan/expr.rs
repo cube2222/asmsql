@@ -8,7 +8,7 @@ use crate::{
     print::printed,
     text::unreadable,
 };
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::Arc};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Expr {
@@ -75,7 +75,7 @@ pub enum ExprKind {
     /// Of numbers with the same scale, or of two columns with text. Null if either side is.
     Compare { op: Comparison, left: Box<Expr>, right: Box<Expr> },
     /// Whether the value is one of these, which are sorted. Null if it's null.
-    In { value: Box<Expr>, list: Vec<i64> },
+    In { value: Box<Expr>, list: Arc<[i64]> },
     /// False if one of these is, even if another one is null. There are at least two, and none of them is an `AND` itself, so that thousands of conditions
     /// aren't thousands of levels. See [`Expr::and`].
     And(Vec<Expr>),

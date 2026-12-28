@@ -202,6 +202,7 @@ impl Row<'_> {
                 Step::Compare { out, op, left, right } => {
                     (out, get(left).zip(get(right)).map(|(left, right)| op.holds(left, right) as i64))
                 }
+                Step::OneOf { out, value, of } => (out, get(value).map(|value| of.contains(value) as i64)),
                 Step::And { out, left, right } => {
                     let sides = [get(left), get(right)];
                     (out, if sides.contains(&Some(0)) { Some(0) } else { sides[0].and(sides[1]) })

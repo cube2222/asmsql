@@ -1077,8 +1077,18 @@ pub fn and(left: Expr, right: Expr) -> Expr {
     }
 }
 
-/// Either condition. If they compare the same text with constants, they become a single list, which only takes one lookup.
+/// Either condition. If they compare the same text or number with constants, they become a single list, which only takes one lookup.
 pub fn or(left: Expr, right: Expr) -> Expr {
+    let numbers = |expr: &Expr| match &expr.kind {
+        ExprKind::Compare { op: Comparison::Eq, left, right } if let ExprKind::Constant(number) = right.kind => Some(((**left).clone(), vec![number])),
+        ExprKind::In { value, list } => Some(((**value).clone(), list.to_vec())),
+        _ => None,
+    };
+    if let (Some((value, first)), Some((other, second))) = (numbers(&left), numbers(&right))
+        && value == other
+    {
+        return one_of_numbers(value, [first, second].concat());
+    }
     let texts = |expr: &Expr| match &expr.kind {
         ExprKind::OfText { function: TextFunction::Equals(text), .. } => Some(vec![text.clone()]),
         ExprKind::OfText { function: TextFunction::In(list), .. } => Some(list.texts().to_vec()),
@@ -1204,34 +1214,28 @@ fn fit(op: Comparison, constant: i128, ty: Type) -> (Comparison, i64) {
     }
 }
 
-/// Each one is compared with the value, so the code gets longer.
-const LONGEST_LIST: usize = 5000;
-
 /// Whether the value is one of several constants, each with its number of digits after the point.
 pub fn one_of(value: Expr, constants: &[(i128, u8)]) -> Result<Expr> {
-    if constants.len() > LONGEST_LIST {
-        return unsupported(format!("lists of more than {LONGEST_LIST} constants"));
-    }
     let equal = |&(number, after): &(i128, u8)| {
         let (op, number) = to_scale(Comparison::Eq, number, after, scale(value.ty));
         (op == Comparison::Eq).then(|| number.try_into().ok()).flatten()
     };
-    let mut list: Vec<i64> = constants.iter().filter_map(equal).collect();
+    let list = constants.iter().filter_map(equal).collect();
+    Ok(one_of_numbers(value, list))
+}
+
+/// The same for numbers as they are stored.
+fn one_of_numbers(value: Expr, mut list: Vec<i64>) -> Expr {
     list.sort();
     list.dedup();
-    Ok(Expr::boolean(ExprKind::In { value: Box::new(value), list }))
+    Expr::boolean(ExprKind::In { value: Box::new(value), list: list.into() })
 }
 
 /// The same if at least one of them is a float.
 pub fn one_of_floats(value: Expr, constants: Vec<Expr>) -> Result<Expr> {
-    if constants.len() > LONGEST_LIST {
-        return unsupported(format!("lists of more than {LONGEST_LIST} constants"));
-    }
     let is_double = [&value].into_iter().chain(&constants).any(|side| side.ty == Type::Float64);
     let ty = if is_double { Type::Float64 } else { Type::Float32 };
     let orders = constants.into_iter().map(|side| constant(&converted_float(side, ty).float_order()));
-    let mut list: Vec<i64> = orders.collect::<Option<_>>().expect("all constants have a closest float");
-    list.sort();
-    list.dedup();
-    Ok(Expr::boolean(ExprKind::In { value: Box::new(converted_float(value, ty).float_order()), list }))
+    let list = orders.collect::<Option<_>>().expect("all constants have a closest float");
+    Ok(one_of_numbers(converted_float(value, ty).float_order(), list))
 }

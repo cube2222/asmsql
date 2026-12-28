@@ -1,6 +1,6 @@
 //! Generates the code of pipelines: `batch.rs` for loops that use SIMD, and `rows.rs` for those that
 //! go row by row. `pack.rs` has the steps of both that are for sorting, `floats.rs` those for floats, `texts.rs` those for
-//! texts in groups, `division.rs` divides whole numbers, `calendar.rs` has functions of dates, and `concat.rs` puts text together.
+//! texts in groups, `division.rs` divides whole numbers, `number_set.rs` looks them up in a list, `calendar.rs` has functions of dates, and `concat.rs` puts text together.
 
 mod batch;
 mod calendar;
@@ -8,11 +8,13 @@ mod concat;
 pub mod division;
 mod floats;
 mod lanes;
+mod number_set;
 mod pack;
 mod rows;
 mod texts;
 
 pub use batch::active_lanes;
+pub use number_set::NumberSet;
 pub use pack::float_order;
 pub use rows::Scalar;
 pub use concat::{CONCAT_SLACK, TextWriter};

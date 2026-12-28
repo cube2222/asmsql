@@ -982,14 +982,15 @@ mod tests {
         assert_eq!(filter("a NOT BETWEEN 1 AND 5"), filter("a >= 1 AND a <= 5").negated());
         assert_eq!(filter("NOT a < 5"), filter("a >= 5"));
         assert_eq!(filter("NOT (NOT (a < 5 OR a > 7))"), filter("a < 5 OR a > 7"));
+        assert_eq!(filter("a = 7 OR 3 = a OR a IN (5, 7)"), filter("a IN (3, 5, 7)"));
         let list = |sql: &str| {
             let ExprKind::In { list, .. } = filter(sql).kind else { panic!("{sql}") };
             list
         };
-        assert_eq!(list("a IN (6, -1, 6, 1.5, 2.0, 99999999999999999999999)"), [-1, 2, 6]);
-        assert_eq!(list("price IN (1, 0.5, 0.005)"), [50, 100]);
-        assert_eq!(list("d IN ('1970-01-02', date '1970-01-01')"), [0, 1]);
-        assert_eq!(list("t IN ('1970-01-02', date '1970-01-01')"), [0, DAY]);
+        assert_eq!(*list("a IN (6, -1, 6, 1.5, 2.0, 99999999999999999999999)"), [-1, 2, 6]);
+        assert_eq!(*list("price IN (1, 0.5, 0.005)"), [50, 100]);
+        assert_eq!(*list("d IN ('1970-01-02', date '1970-01-01')"), [0, 1]);
+        assert_eq!(*list("t IN ('1970-01-02', date '1970-01-01')"), [0, DAY]);
     }
 
     #[test]

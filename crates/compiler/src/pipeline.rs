@@ -44,7 +44,7 @@
 //! With joins, each table has a [`Scan`] of its own, whose lookups are filters as well. See [`Joins`](crate::Joins).
 
 use crate::{
-    AddedUp, Arithmetic, BestOfGroups, Bounds, ColumnType, Comparison, Condition, ConstantText, DateFunction, Expr, FloatFunction, KeyCondition, KeyEnd, RowFunction, TextCondition, TextFunction,
+    AddedUp, Arithmetic, BestOfGroups, Bounds, ColumnType, Comparison, Condition, ConstantText, DateFunction, Expr, FloatFunction, KeyCondition, KeyEnd, NumberSet, RowFunction, TextCondition, TextFunction,
     Type,
     conversion_can_fail,
 };
@@ -975,6 +975,8 @@ pub enum Step {
     OfDate { out: Value, function: DateFunction, value: Value },
     /// Null if either side is. Like all conditions, the result is 1 for true, and 0 for false.
     Compare { out: Value, op: Comparison, left: Value, right: Value },
+    /// Whether the value is one of these. Null if it's null.
+    OneOf { out: Value, value: Value, of: Arc<NumberSet> },
     /// The same as comparing the [order](Step::FloatOrder) of two floats that are stored like this. If the right one is
     /// certainly not NaN, that's faster.
     CompareFloats { out: Value, op: Comparison, left: Value, right: Value, ty: ColumnType, right_can_be_nan: bool },
@@ -1193,7 +1195,7 @@ impl Step {
             Step::Abs { .. } | Step::OfFloat { .. } | Step::Slot { .. } | Step::Spread { .. } | Step::MergeSpread { .. } => false,
             Step::Column { .. } | Step::Constant { .. } | Step::BufferedHash(_) | Step::Place(_) | Step::Field { .. } | Step::Unpack { .. } => false,
             Step::Text { .. } | Step::Null { .. } | Step::Select { .. } => false,
-            Step::Assume { .. } | Step::OfDate { .. } | Step::Compare { .. } | Step::And { .. } | Step::Or { .. } | Step::Not { .. } => false,
+            Step::Assume { .. } | Step::OfDate { .. } | Step::Compare { .. } | Step::OneOf { .. } | Step::And { .. } | Step::Or { .. } | Step::Not { .. } => false,
             Step::Hash { .. } | Step::FloatOrder { .. } | Step::FromFloatOrder { .. } | Step::Pack { .. } | Step::Average { .. } => false,
             Step::Present { .. } | Step::OrZero { .. } | Step::Low { .. } | Step::High { .. } => false,
             Step::Tag { .. } | Step::Untag { .. } | Step::NullIfNone { .. } => false,
@@ -1231,6 +1233,7 @@ impl Step {
             | Step::OfDate { out, .. }
             | Step::CompareFloats { out, .. }
             | Step::Compare { out, .. }
+            | Step::OneOf { out, .. }
             | Step::And { out, .. }
             | Step::Or { out, .. }
             | Step::Not { out, .. }
@@ -1290,7 +1293,7 @@ impl Step {
             Step::Keep(value) | Step::Valid(value) | Step::Sum { value, .. } | Step::SumLow { value, .. } | Step::SumHigh { value, .. } => vec![*value],
             Step::CountValues { values, .. } => values.clone(),
             Step::Extreme { value, .. } | Step::Abs { value, .. } | Step::OfFloat { value, .. } => vec![*value],
-            Step::Assume { value, .. } | Step::OfDate { value, .. } | Step::Not { value, .. } | Step::Raise { value, .. } => vec![*value],
+            Step::Assume { value, .. } | Step::OneOf { value, .. } | Step::OfDate { value, .. } | Step::Not { value, .. } | Step::Raise { value, .. } => vec![*value],
             Step::FloatOrder { value, .. } | Step::FromFloatOrder { value, .. } => vec![*value],
             Step::Present { value, .. } | Step::OrZero { value, .. } => vec![*value],
             Step::Low { value, .. } | Step::High { value, .. } | Step::Add { value, .. } | Step::Item { value, .. } => vec![*value],
@@ -1499,6 +1502,7 @@ impl fmt::Display for Step {
             Step::OfDate { out, function, value } => write!(f, "{out} = {function:?} of {value}"),
             Step::CompareFloats { out, op, left, right, ty, .. } => write!(f, "{out} = {left} {op:?} {right} as floats in {ty:?}"),
             Step::Compare { out, op, left, right } => write!(f, "{out} = {left} {op:?} {right}"),
+            Step::OneOf { out, value, of } => write!(f, "{out} = {value} is one of {of:?}"),
             Step::And { out, left, right } => write!(f, "{out} = {left} and {right}"),
             Step::Or { out, left, right } => write!(f, "{out} = {left} or {right}"),
             Step::Not { out, value } => write!(f, "{out} = not {value}"),

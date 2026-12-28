@@ -1893,16 +1893,63 @@ fn names_and_positions_of_keys() {
     assert_eq!(compare(&queries, &create_table(&columns, &directory.0), &[("default", engine)]), 0);
 }
 
+/// `x IN (...)` with a few and with many constants of each type, close together and far apart. Some of them are values of the column.
 #[test]
 fn long_lists() {
-    let numbers: Vec<i64> = (0..20_000).collect();
-    let columns = [("a", MemoryColumn::typed(Type::Int32, &numbers))];
+    let mut random = Random(first_seed() + 7);
+    // Infinity and NaN have no short name.
+    let columns: Vec<TestColumn> = columns(9000, &mut random).into_iter().filter(|c| c.ty != Type::Boolean && !c.name.contains("odd")).collect();
+    let mut queries = vec![];
+    for (number, column) in columns.iter().enumerate() {
+        let name = &column.name;
+        for count in [2, 5, 11, 40, 300, 3000] {
+            let mut value = || {
+                let value = random.pick(&column.values).unwrap_or(0);
+                let (min, max) = limits(column.ty);
+                // Floats next to each other print differently in DuckDB.
+                let is_near = !column.ty.is_float() && random.below(3) == 0;
+                if is_near { value.saturating_add(random.below(9) as i64 - 4).clamp(min, max) } else { value }
+            };
+            let mut list: Vec<String> = (0..count).map(|_| constant(value(), column.ty)).collect();
+            if number % 5 == 0 {
+                list.push("NULL".into());
+            }
+            let list = list.join(", ");
+            let other = columns[random.below(columns.len())].name.clone();
+            queries.extend([
+                format!("SELECT count(*), sum(i_sorted), max({other}) FROM t WHERE {name} IN ({list})"),
+                format!("SELECT count(*), sum(i_sorted) FROM t WHERE {name} NOT IN ({list}) AND i_small < 1500"),
+                format!("SELECT {name} IN ({list}) AS y, i_tiny, count(*) FROM t GROUP BY y, i_tiny"),
+                format!("SELECT i_small, max({name}) FROM t WHERE i_medium > 0 OR {name} IN ({list}) GROUP BY i_small HAVING max({name}) IN ({list})"),
+                format!("SELECT sum(CASE WHEN {name} NOT IN ({list}) THEN i_medium ELSE 1 END), count(*) FILTER (WHERE {name} IN ({list})) FROM t"),
+            ]);
+        }
+    }
+    let queries: Vec<Query> = queries.into_iter().map(|sql| Query { ours: sql.clone(), duckdb: sql }).collect();
+    let directory = Directory::new("expressions-test-lists");
+    let setup = create_table(&columns, &directory.0);
+    let path = directory.0.join("t.parquet");
+    duckdb(&format!("{setup}COPY t TO '{}' (FORMAT parquet, ROW_GROUP_SIZE 2048);\n", path.display()));
+    let mut engines = [("in memory, together", Filtering::Together), ("in memory, filters first", Filtering::First)].map(|(name, filtering)| {
+        let mut engine = Engine::new(Options { threads: 3, filtering, ..Default::default() });
+        engine.add("t", table(&columns));
+        (name, engine)
+    }).into_iter().collect::<Vec<_>>();
+    let mut in_files = engine();
+    in_files.add("t", in_files.open(&[&path]).unwrap());
+    engines.push(("in files", in_files));
+    assert_eq!(compare(&queries, &setup, &engines), 0);
+}
+
+/// There's no limit for how many constants there can be.
+#[test]
+fn huge_lists() {
+    let numbers: Vec<i64> = (0..200_000).map(|i| i * 7).collect();
+    let columns = [("a", MemoryColumn::typed(Type::Int32, &numbers)), ("b", MemoryColumn::int64(&numbers.iter().map(|a| a << 35).collect::<Vec<_>>()))];
     let list = |numbers: &mut dyn Iterator<Item = i64>| numbers.map(|n| n.to_string()).collect::<Vec<_>>().join(", ");
-    let (even, all) = (list(&mut (0..5000).map(|n| n * 2)), list(&mut (3000..8000)));
-    let sql = format!("SELECT count(*), sum(a) FROM t WHERE a IN ({even}) AND a IN ({all})");
-    assert_eq!(row(&columns, &sql).unwrap(), ["2500", "13747500"]);
-    let error = row(&columns, &format!("SELECT count(*) FROM t WHERE a IN ({even}, 1)")).unwrap_err();
-    assert_eq!(error.to_string(), "not supported: lists of more than 5000 constants");
+    // One of them has 100,000 numbers that are close together, and the other one the same number that are far apart. A third and all of them are in the table.
+    let sql = format!("SELECT count(*) FILTER (WHERE a IN ({})), count(*) FILTER (WHERE b NOT IN ({})) FROM t", list(&mut (0..100_000).map(|n| n * 3)), list(&mut (0..100_000).map(|n| (n * 14) << 35)));
+    assert_eq!(row(&columns, &sql).unwrap(), ["14286", "100000"]);
 }
 
 #[test]

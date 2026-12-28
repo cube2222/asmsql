@@ -41,7 +41,8 @@ fn thousands_of_conditions() {
         (chain(3000, " OR ", |i| format!("x = {} AND y = {}", 3 * i, 3 * i)), "x % 3 = 0 AND y IS NOT NULL"),
         (chain(3000, " AND ", |i| format!("(x <> {} OR y <> {})", 3 * i, 3 * i)), "x % 3 > 0 OR y IS NULL AND x < 0"),
         (format!("NOT ({})", chain(2500, " OR ", |i| format!("y = {}", 2 * i))), "y % 2 = 1 OR y >= 5000"),
-        // Tests of the same text become a single one.
+        // Tests of the same text or number become a single one.
+        (chain(50_000, " OR ", |i| format!("{} = x * y", 6 * i)), "x * y % 6 = 0 AND x * y < 300000"),
         (chain(50_000, " OR ", |i| format!("s = 'name {}'", 2 * i)), "x % 2 = 0"),
         (format!("{} OR x < 10 OR s = 'name 11'", chain(5000, " OR ", |i| format!("'name {}' = s", 2 * i))), "x % 2 = 0 OR x < 10 OR x = 11"),
         (chain(1500, " OR ", |i| format!("s LIKE '%e {}'", 2 * i)), "x % 2 = 0 AND x < 3000"),
@@ -130,9 +131,9 @@ fn too_much_code() {
     let engine = with_table();
     let columns = |count: usize| format!("SELECT count(*) FROM (SELECT * FROM t WHERE {}) AS q", chain(count, " OR ", |i| format!("s LIKE '{i}%'")));
     for sql in [
-        format!("SELECT count(*) FROM t WHERE {}", chain(30_000, " OR ", |i| format!("x * y = {i}"))),
+        format!("SELECT count(*) FROM t WHERE {}", chain(30_000, " OR ", |i| format!("x * {i} = y"))),
         format!("SELECT count(*) FROM t WHERE {}", chain(20_000, " AND ", |i| format!("x * y <> {i}"))),
-        format!("SELECT {} FROM t", chain(30_000, " OR ", |i| format!("x * y = {i}"))),
+        format!("SELECT {} FROM t", chain(30_000, " OR ", |i| format!("x * {i} = y"))),
         columns(2500),
         columns(5000),
     ] {

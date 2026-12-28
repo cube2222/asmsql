@@ -72,16 +72,17 @@ On 1,000 random queries of [SQLStorm](https://github.com/SQL-Storm/SQLStorm), wh
 - **Q95** makes all pairs of a table with itself, although only their existence matters.
 - **ClickBench's Q7** is `min` and `max` of a column, which DataFusion takes from the footers. We have to read some of the column, because these files [don't say that the bounds are exact](research/20261228-file-formats.md#smallest-and-largest-values-are-only-bounds). Since 2026-12-28, that's only the best row groups, which took 0.8 instead of 1.0 ms.
 
-## On the M4, and with 8 cores
+## On other machines
 
-The M4 is our primary target, but was last measured on 2026-12-23 and 24, before strings, joins and everything after that. Compared with the better of the other two:
+- **On a MacBook Air with an M4,** we were 2.4x as fast on average on 2026-12-28, over 418 queries: [benchmarks-m4.md](benchmarks-m4.md).
+- **With 32 cores and up to 100 times as much data,** and with ClickHouse as well: [benchmarks-large.md](benchmarks-large.md).
+
+For these groups, the M4 was last measured on 2026-12-23 and 24, compared with the better of the other two:
 
 | | MacBook Air, M4 | Graviton5, 8 cores |
 |---|---|---|
 | Simple filters and sums, 40 queries | 1.4 to 3.7x | 1.0 to 3.5x |
 | Expressions, 31 queries | 1.5 to 24.0x | 1.8 to 7.0x |
-| `GROUP BY`, 21 queries | 2.0 to 5.6x | 2.2 to 5.0x |
-| Sorting all rows, 22 queries | 3.0 to 17.9x | 2.6 to 11.5x |
 | The best rows, limits, and plain `SELECT`s, 17 queries | 0.6 to 11.5x | 0.9 to 9.0x |
 
 Files on S3 were [1.1 to 4.1x faster](research/20261228-s3.md#against-duckdb-datafusion-and-downloading-first) than with the best of DuckDB, DataFusion and downloading them first.

@@ -502,6 +502,13 @@ impl Engine {
                     stop.tighten(bound);
                 }
                 threads = threads.min(morsels.len().max(1));
+                // With many columns, that can be more than a small limit allows. Half of it is for the rest of the query.
+                let each = table.usual_memory(scan, &morsels);
+                let fitting = threads.min((memory.left() / 2 / each.max(1)).max(1));
+                if fitting < threads {
+                    stop.note(|| format!("only {fitting} of {threads} threads read, because each one needs about {} MB", each.div_ceil(1 << 20)));
+                    threads = fitting;
+                }
                 let first = |count: usize| morsels.iter().take(count).map(|(_, fetch)| fetch.bytes()).sum::<usize>();
                 // The network should be busy right away.
                 let most = if table.is_remote() { self.options.memory } else { START_MEMORY.max(first(2 * self.options.threads)) };

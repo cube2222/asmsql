@@ -30,15 +30,13 @@ Kuba hasn't decided on any of these.
 - Turn around: if a table gets much larger than expected while it's stored, make it the last one.
 - If the group is the key of the join, keep the sums right in its table.
 - Keep small values inside the hash table, which took 6.9 instead of 8.1 ns per lookup.
-- Read a table once for several subqueries, and use the outer rows for the subquery as well.
-- A join for two inequalities, like DuckDB's IEJoin.
+- Use the outer rows for the subquery as well, if both read the same table.
 - `EXISTS` with a single `<` or `<>` only needs the smallest and largest value for each key.
 - Filters that go on through several tables, as in TPC-DS's Q72.
 
 **Planning:**
 
 - Start with groups before a join if statistics already show that it's worth it.
-- Compare the sides of `INTERSECT` and `EXCEPT` without storing them, and don't store sides of a `UNION ALL` that are joins.
 - One budget for all decisions of a query, and choosing the next part for what we'd learn from it.
 - `HAVING max(x) > 50` without another aggregate: leave out rows with a smaller `x` before grouping.
 - Several join orders for parts of a table, for values that come very often.
@@ -49,12 +47,10 @@ Kuba hasn't decided on any of these.
 - Group by dictionary codes, or by numbers in a small range without hashing.
 - Larger tables only for groups with several values, which gained the most in [the experiment](research/20261228-grouping-and-sorting.md#larger-tables-if-all-groups-fit).
 - `GROUP BY k LIMIT n`: once all threads agree on n groups, drop the rows of all others.
-- `row_number() = 1` as a grouping that keeps the best row of each group.
 - Several windows: share one sort, choose the order of the sorts, or only sort the key and the place of each row.
 - `median` by grouping first, if there are few different pairs of key and value.
 - `string_agg(DISTINCT x, ', ')` in any order, which is probably faster.
 - For `array_agg(x ORDER BY y)`, sort numbers right next to their keys.
-- With `LIMIT`, calculate text that can fail only for the rows that are returned. That was 39% faster in a test. It would also remove an exception: `SELECT 'a' || (x + 1) ... ORDER BY y LIMIT 10` fails today if `x + 1` overflows in any row.
 
 **Reading files:**
 
@@ -66,7 +62,7 @@ Kuba hasn't decided on any of these.
 
 **SQL:**
 
-- `unnest` for JSON arrays, paths with wildcards, and distances between vectors.
+- Distances between vectors.
 
 **Recursion:**
 

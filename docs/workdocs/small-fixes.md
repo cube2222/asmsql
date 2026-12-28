@@ -11,6 +11,7 @@
 5. **`max` and `min` of text read every row group.** Over ClickBench's 10 files, `SELECT max("URL")` takes 135 to 197 ms, and `ORDER BY "URL" DESC LIMIT 1` 37 to 52, because it starts with the best row groups. The same would help for all columns whose footers aren't exact, such as in ClickBench's Q7.
 6. **A filter on text of several tables waits for all pairs,** if these tables come from a `WITH` or a subquery. `optimizer/pairs.rs` only notices it if they're joined directly. SQLStorm's `tpch/26230` doesn't finish within 15 s because of that, and takes DuckDB 113 ms.
 7. **`TRY_CAST` from `BIGINT` to `INTEGER`** isn't supported.
+8. **With `LIMIT`, text that can fail is calculated for all rows,** and not only for those that are returned. So `SELECT 'a' || (x + 1) ... ORDER BY y LIMIT 10` fails if `x + 1` overflows in any row, which is the only exception to our rule that an error in `SELECT` only counts for rows of the result. In a test with `CAST(s AS INTEGER) || 'x'`, calculating it late was also 39% faster.
 
 **Seen in the code or in old notes, but not checked:**
 

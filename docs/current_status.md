@@ -13,7 +13,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
    - [Subqueries over long lists](workdocs/subqueries-over-long-lists.md) take far too much memory. Not started.
    - [`LEFT JOIN`s with a condition about one side](workdocs/left-join-about-one-side.md) are slow. The code is written.
    - [`CASE` with many `WHEN`s](workdocs/case-with-many-whens.md) takes long to plan. Nearly finished.
-3. **[Small fixes](workdocs/small-fixes.md):** seven that are confirmed, such as a panic with a broken Parquet file, and endless recursions that aren't noticed. And some that somebody has to check first.
+3. **[Small fixes](workdocs/small-fixes.md):** eight that are clear, such as a panic with a broken Parquet file, and endless recursions that aren't noticed. And some that somebody has to check first.
 4. **A long run of all random tests** with new seeds, about 45 minutes. First find out why `random_different_values` needs up to 3 GB for a table with 1,000 rows.
 5. **Rename `Text` to `Bytes`,** the 16 bytes for a string, a list or JSON. And add tests for three older fixes that have none: `498fd9c4` (constants in registers), `426fc2cc` (casting text to decimals) and `903423c6` (conditions with text functions over several tables).
 6. **A full benchmark.** On the new machine, DuckDB and DataFusion have to be measured again first, which takes over an hour. Three questions are left for it:
@@ -21,7 +21,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
    - Does counting the reader's memory cost speed? Compare with `45a22871`, mainly for texts, many columns, very short queries, zstd and lists.
    - Did joins or `CASE` get slower because of step 2?
 7. **SQLStorm** with 1,000 random queries, 30 to 40 minutes. In the last run, only we had a result for 37 of them, and we don't know why for 35. The script prints DuckDB's reasons as totals now.
-8. **[Two experiments with stored results](workdocs/stored-results.md):** passing them on without storing them, and possibly kernels that work directly on rows.
+8. **[Two experiments with stored results](workdocs/stored-results.md):** passing them on without storing them, and possibly kernels that work directly on rows. `UNION ALL` over joins, `INTERSECT` and `EXCEPT` are the test cases, because we're slower than DuckDB there.
 9. **[Calculated patterns for `LIKE`, and `~` and `!~`](workdocs/calculated-patterns.md).**
 
 **After that, breadth comes first.** (Kuba, 2026-12-28) Of 33 common features that Claude tried, 32 don't work yet. Each step gets a design first.
@@ -30,7 +30,9 @@ Only the action plan, and where things are in the code. The main agent keeps bot
     - Dates and times: `date_diff`, `strftime`, differences of timestamps, time zones, `TIME`.
     - Aggregates: `arg_max`, quantiles, `bool_and`, `corr`, approximate distinct counts.
     - Convenience: `generate_series`, `SELECT * EXCLUDE`, `filename`, `EXPLAIN`, `DESCRIBE`, views.
-    - An as-of join, which also fixes the query where we're furthest behind DuckDB.
+    - An as-of join, which also fixes the query where we're furthest behind DuckDB. Designed together with a join for two inequalities, such as events that overlap with a period.
+    - `row_number() = 1` as a grouping that keeps the best row of each group, for "the latest row for each customer". Among window functions, that's where we lead the least.
+    - `unnest` for JSON arrays, and JSON paths with wildcards.
 11. **The missing types:** `STRUCT` and `MAP`, Parquet columns with decimals of more than 18 digits, large unsigned integers, and functions with functions in them, such as `list_transform`.
 12. **Files in and out:**
     - `COPY TO` for Parquet, CSV and JSON, on all cores and with generated encoders.
@@ -39,6 +41,8 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 13. **Faster and larger:**
     - First profile a few queries in DuckDB, DataFusion and ours, to know where our lead comes from and what's left.
     - Run independent parts of a statement at the same time. The planner can already hand out several, but `run_program` in `runtime/src/program.rs` runs one after the other. First measure how often threads have nothing to do because of that.
+    - Use the approach of the [FNV project](research/20261228-generating-code.md#lessons-from-the-fnv-project) on a kernel that waits for its own results, once profiling shows which one.
+    - Read a table only once for several subqueries.
     - Try to merge all filters into one kernel.
     - Spill to disk behind a flag, and benchmark on data that's larger than memory, such as the New York taxi dataset.
 

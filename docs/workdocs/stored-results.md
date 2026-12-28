@@ -71,7 +71,7 @@ The same query, best of 6 to 10 runs in ms on a quiet Graviton5 with 4 cores, wi
 1. **Passing results on without storing them.** Each finished partition goes straight into whatever comes next, such as a lookup or the table of a join.
    - **It only works if the result is used once.**
    - **The price:** the exact size and values aren't known before the rest is planned, which the [optimizer](../architecture/optimizer.md) relies on. So something has to choose between the two.
-   - **What else could gain:** sides of a `UNION ALL` with joins or groups, which are stored first. And `INTERSECT` and `EXCEPT`, where TPC-DS's Q38 and Q87 are [slower than in DuckDB](../benchmarks.md#where-were-slower) because all rows are stored. (Claude)
+   - **The test cases** (agreed with Kuba on 2026-12-28): sides of a `UNION ALL` with joins or groups, which are stored first. In an old measurement, such a query took 264 ms of CPU time, and DuckDB 136. And `INTERSECT` and `EXCEPT`, where TPC-DS's Q38 and Q87 are [slower than in DuckDB](../benchmarks.md#where-were-slower) because all rows are stored.
 2. **Possibly: kernels that work directly on rows,** without any columns in between. Columns suit SIMD better, and rows take 8 bytes even for small numbers. (Claude) Reading rows in batches only helped results with more than about 200 MB, so there's probably little to gain for all others.
 
 **State:** nothing is built.

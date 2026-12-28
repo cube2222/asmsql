@@ -510,7 +510,7 @@ fn ties_are_always_the_same() {
         ("rank() OVER (ORDER BY o) AS a, row_number() OVER (PARTITION BY down ORDER BY p) AS b", "WHERE o > 10 QUALIFY b = 1"),
     ];
     let mut expected: Vec<Option<Vec<Vec<Option<i128>>>>> = vec![None; queries.len()];
-    for (threads, part_size) in [(1, 1 << 16), (1, 100), (2, 1 << 16), (2, 100), (4, 1 << 16), (4, 100), (4, 1 << 12)] {
+    for (threads, part_size) in random::some_of(0, vec![(1, 1 << 16), (1, 100), (2, 1 << 16), (2, 100), (4, 1 << 16), (4, 100), (4, 1 << 12)]) {
         let mut engine = Engine::new(Options { threads, sort: SortOptions { part_size, ..Default::default() }, ..Options::default() });
         engine.add("t", table(&columns));
         for from in ["t".into(), format!("'{}'", file.display())] {

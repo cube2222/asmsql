@@ -817,13 +817,15 @@ fn medians() {
                 all.push((name, *ty, numbers));
             }
         }
+        let all_rows: Vec<usize> = (0..rows).collect();
+        let mut rows_of: BTreeMap<Option<i64>, Vec<usize>> = BTreeMap::new();
+        keys.iter().enumerate().for_each(|(row, key)| rows_of.entry(*key).or_default().push(row));
         for (engine_name, mut engine) in grouping_engines().into_iter().chain(sorting_engines()) {
             engine.add("t", MemoryTable::new(columns.clone()));
             for (name, ty, numbers) in &all {
                 for distinct in ["", "DISTINCT "] {
                     let expected = |of: Option<Option<i64>>| {
-                        let rows = keys.iter().zip(numbers).filter(|(key, _)| of.is_none_or(|of| of == **key));
-                        let mut values: Vec<i64> = rows.filter_map(|(_, number)| *number).collect();
+                        let mut values: Vec<i64> = of.map_or(&all_rows, |of| &rows_of[&of]).iter().filter_map(|row| numbers[*row]).collect();
                         if !distinct.is_empty() {
                             values.sort();
                             values.dedup();
@@ -839,16 +841,13 @@ fn medians() {
                     // With other aggregates, which can need rows without a value as well, and a key that is text.
                     let others = random.pick(&["", ", count(*)", ", count(DISTINCT small)", ", sum(small), median(large_n)", ", median(t)"]);
                     let key = random.pick(&["k", "k", "t"]);
-                    let mut groups_of: BTreeMap<Option<i64>, usize> = BTreeMap::new();
-                    keys.iter().for_each(|key| *groups_of.entry(*key).or_default() += 1);
                     let result = query(&format!("SELECT {key}, median({distinct}{name}) AS m{others} FROM t GROUP BY {key}"));
-                    assert_eq!(result.len(), groups_of.len(), "{context}{others} by {key}");
-                    // Each group takes a while to check.
-                    for row in result.iter().filter(|_| groups < 100 || random.below(100) == 0) {
+                    assert_eq!(result.len(), rows_of.len(), "{context}{others} by {key}");
+                    for row in &result {
                         let of = row[0].rsplit(' ').next().unwrap().parse::<i64>().ok();
                         assert_eq!(row[1], expected(Some(of)), "{context}{others} by {key}, group {of:?}");
                         if *others == ", count(*)" {
-                            assert_eq!(row[2], groups_of[&of].to_string(), "{context}");
+                            assert_eq!(row[2], rows_of[&of].len().to_string(), "{context}");
                         }
                         if *others == ", median(t)" {
                             assert_eq!(row[2], if of.is_some() { format!("the key with number {}", of.unwrap()) } else { "NULL".into() }, "{context}");

@@ -5,6 +5,8 @@
 //! - **From where the last row with the same key was.** If both tables are in the order of time, the next range ends close to that.
 //! - **For all rows of a batch at the same time,** one step of the search after the other. Then a row doesn't have to wait until the memory for another one is there. In large
 //!   tables, a [pyramid](super::pyramid) also makes that fewer steps. It's only built if the first way turns out to be slow. In small tables, no row has to wait, so there's simply one search after the other.
+//!
+//! If the numbers are evenly spaced, such as the minutes or days of a calendar, nothing has to be searched. Then the place is calculated.
 
 use super::{JoinOptions, choice::Choice, pyramid::{Pyramid, WIDTH, search_short}, table::StoredTable};
 use crate::{limit::{QueryMemory, Reservation}, sink::BATCH};
@@ -30,6 +32,8 @@ pub enum RangeSearch {
 pub struct Searches<'a> {
     table: &'a StoredTable<'a>,
     way: RangeSearch,
+    /// How far the numbers with the same key are from each other, if that's the same for all of them.
+    step: Option<u64>,
     /// Whether all of its numbers fit into the cache.
     is_small: bool,
     /// The memory for a pyramid, if it could help and there's enough. Then whether some thread is about to build it.
@@ -62,13 +66,32 @@ impl<'a> Searches<'a> {
         let is_small = rows < options.enough_for_pyramid;
         let could_help = rows > 0 && !is_small && (has_enough || options.enough_for_pyramid == 0) && rows < MOST_FOR_PYRAMID;
         let reservation = if could_help { memory.reserve(Pyramid::size(rows)).ok() } else { None };
-        Searches { table, way, is_small, reservation, is_building: AtomicBool::new(false), pyramid: OnceLock::new() }
+        let step = table.sorted().filter(|_| options.range_search == RangeSearch::Adaptive).and_then(|(starts, order)| step(starts, order));
+        Searches { table, way, step, is_small, reservation, is_building: AtomicBool::new(false), pyramid: OnceLock::new() }
+    }
+
+    /// Whether a place is only calculated.
+    pub fn is_even(&self) -> bool {
+        self.step.is_some()
     }
 
     fn pyramid(&self) -> Option<&Pyramid> {
         self.reservation.as_ref()?;
         Some(self.pyramid.get_or_init(|| Pyramid::new(self.table.sorted().expect("it's always sorted").1, self.table.found_rows())))
     }
+}
+
+/// How far the numbers with the same key are from each other, if that's the same for all of them. If it isn't, that's usually clear after the first few.
+fn step(starts: &[u32], order: &[i64]) -> Option<u64> {
+    let mut step = None;
+    let is_even = starts[..starts.len() - 2].windows(2).all(|key| {
+        order[key[0] as usize..key[1] as usize].windows(2).all(|numbers| {
+            // They are sorted, so this is never negative.
+            let own = numbers[1].wrapping_sub(numbers[0]) as u64;
+            *step.get_or_insert(own) == own
+        })
+    });
+    step.filter(|step| is_even && *step > 0)
 }
 
 /// What a thread needs for that.
@@ -86,6 +109,11 @@ pub struct Searcher<'a> {
 }
 
 impl<'a> Searcher<'a> {
+    /// See [`Searches::is_even`].
+    pub fn is_even(&self) -> bool {
+        self.shared.is_even()
+    }
+
     pub fn new(shared: &'a Searches<'a>) -> Self {
         Searcher { shared, ends: vec![], whole: vec![], choice: Choice::new(TRIAL, INTERVAL), slow: 0, last: vec![] }
     }
@@ -96,6 +124,15 @@ impl<'a> Searcher<'a> {
         let (starts, order) = table.sorted().expect("it's always sorted");
         assert!(keys.len() <= BATCH && keys.len() == numbers.len() && keys.iter().all(|key| (*key as usize) < table.index.keys));
         self.ends.resize(keys.len(), 0);
+        if let Some(step) = self.shared.step {
+            for ((key, number), end) in keys.iter().zip(numbers).zip(&mut self.ends) {
+                let (start, end_of_key) = (starts[*key as usize], starts[*key as usize + 1]);
+                let first = order[start as usize];
+                let count = if start == end_of_key || *number < first { 0 } else { number.wrapping_sub(first) as u64 / step + 1 };
+                *end = start + count.min((end_of_key - start) as u64) as u32;
+            }
+            return;
+        }
         let is_measured = *way == RangeSearch::Adaptive;
         // Whoever finds out that it's needed builds it, and all others go on without it until it's there.
         let is_waiting = is_measured && self.shared.reservation.is_some() && self.shared.pyramid.get().is_none();
@@ -200,6 +237,24 @@ unsafe fn search_at_once(ranges: &[(u32, u32)], numbers: &[i64], order: &[i64], 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numbers_that_are_evenly_spaced() {
+        let of = |keys: &[&[i64]]| {
+            let ends = keys.iter().scan(0, |end, rows| { *end += rows.len() as u32; Some(*end) });
+            // After the last key, there are the ends of the rows without one, and of the one for no match.
+            let starts: Vec<u32> = [0].into_iter().chain(ends).collect();
+            let all = *starts.last().unwrap();
+            step(&[&starts[..], &[all, all + 1]].concat(), &keys.concat())
+        };
+        assert_eq!(of(&[&[3, 6, 9], &[-5, -2], &[7], &[]]), Some(3));
+        assert_eq!(of(&[&[3, 6, 9], &[-5, -1]]), None);
+        assert_eq!(of(&[&[3, 6, 10]]), None);
+        // From one end of all numbers to the other one.
+        assert_eq!(of(&[&[i64::MIN, i64::MAX]]), Some(u64::MAX));
+        // All of them are the same, or there's nothing to compare.
+        assert_eq!([of(&[&[4, 4, 4]]), of(&[&[4], &[5]]), of(&[])], [None; 3]);
+    }
 
     /// Both ways, compared with looking at all of them.
     #[test]

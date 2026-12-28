@@ -20,7 +20,7 @@ use compiler::{Best, ColumnBatch, PairFilter, PipelineColumn, ROWS_PER_STEP, Ran
 pub struct Check<'a> {
     table: &'a StoredTable<'a>,
     range: Option<Range<'a>>,
-    /// If the range only has one end, how it's found.
+    /// How the first end of a range is found.
     searches: Option<Searches<'a>>,
     own_ends: Option<Largest<'a>>,
     filter: Option<Filter<'a>>,
@@ -60,9 +60,9 @@ impl<'a> Check<'a> {
             Ok::<_, crate::Error>(Filter { filters, columns, sources: sources(&filter.sources, columns)? })
         });
         let range = range.transpose()?;
-        // Only the best match of each row has its own way to find it. And if rows with null come after a range, it has two ends.
-        let has_one_end = range.as_ref().is_some_and(|range| range.from.is_none() || range.to.is_none() && range.null.is_none());
-        let searches = (has_one_end && table.starts().is_some() && table.found_rows() > 0).then(|| Searches::new(table, options, memory));
+        // Only the best match of each row has its own way to find it. And if rows with null come after a range that has no other end, it's found together with these.
+        let is_possible = range.as_ref().is_some_and(|range| range.to.is_some() || range.null.is_none());
+        let searches = (is_possible && table.starts().is_some() && table.found_rows() > 0).then(|| Searches::new(table, options, memory));
         Ok(Check { table, range, searches, own_ends: None, filter: filter.transpose()?, tables: tables.len() })
     }
 
@@ -105,11 +105,11 @@ impl<'a> Check<'a> {
 }
 
 impl Range<'_> {
-    /// If it has only one end, how much smaller than that the last number is that comes before it. That one is in the range if it's the larger end.
+    /// How much smaller than its first end the last number is that comes before it. That one is in the range if there's only the larger end.
     fn less(&self) -> i128 {
         match (self.from, self.to) {
-            (_, Some(to)) => to.offset as i128 + !to.is_included as i128,
             (Some(from), _) => from.offset as i128 + from.is_included as i128,
+            (None, Some(to)) => last_before(to),
             _ => unreachable!("a range has at least one end"),
         }
     }
@@ -151,11 +151,19 @@ struct Ends {
     asked: Vec<u32>,
     keys_of_asked: Vec<u32>,
     last: Vec<i64>,
+    /// If there's another end, the last number before that one, and where the first one was.
+    last_inside: Vec<i64>,
+    firsts: Vec<u32>,
 }
 
 /// The smallest number after an end that a row can be sorted by, or the end itself without those that are equal to it.
 fn first_after(RangeEnd { offset, .. }: RangeEnd, end: i64, with_equal: bool) -> i128 {
     end as i128 - offset as i128 + with_equal as i128
+}
+
+/// How much smaller than the larger end of a range the last number in it is.
+fn last_before(to: RangeEnd) -> i128 {
+    to.offset as i128 + !to.is_included as i128
 }
 
 /// How large the second number has to be, given what it's compared with. If it has to be smaller, that's about the [changed](super::ends) numbers. `None` if nothing is large enough.
@@ -263,11 +271,12 @@ impl<'a> Checker<'a> {
         let Check { table, range: Some(range @ Range { ends, from, to, null, second, .. }), .. } = self.check else { return Ok(None) };
         let (starts, order) = table.sorted().expect("it's sorted");
         self.make_ends(range, scan, rows)?;
-        let Ends { numbers, rows: with_ends, least: of_rows, asked, keys_of_asked, last, .. } = &mut self.ends;
+        let Ends { numbers, rows: with_ends, least: of_rows, asked, keys_of_asked, last, last_inside, firsts, .. } = &mut self.ends;
         let less = if self.searcher.is_some() { range.less() } else { 0 };
         asked.clear();
         keys_of_asked.clear();
         last.clear();
+        last_inside.clear();
         let mut found = vec![0; 2 * rows.count];
         of_rows.clear();
         of_rows.resize(rows.count, i64::MAX);
@@ -289,14 +298,23 @@ impl<'a> Checker<'a> {
             if self.searcher.is_some() {
                 // All later than that are in the range if it has no other end, and none of them otherwise.
                 let before = ends_of_row[0] as i128 - less;
+                let largest = null.map_or(i64::MAX as i128, |null| null as i128 - 1);
+                let other = from.and(*to).map(|to| (ends_of_row[1] as i128 - last_before(to)).min(largest));
                 if before >= i64::MIN as i128 {
-                    asked.push(row as u32);
-                    keys_of_asked.push(key as u32);
-                    last.push(before.min(null.map_or(i64::MAX as i128, |null| null as i128 - 1)) as i64);
-                } else if from.is_some() {
-                    (found[2 * row], found[2 * row + 1]) = (starts[key], starts[key + 1]);
+                    if other.is_none_or(|other| other > before) {
+                        asked.push(row as u32);
+                        keys_of_asked.push(key as u32);
+                        last.push(before.min(largest) as i64);
+                        last_inside.extend(other.map(|other| other as i64));
+                    }
+                    continue;
                 }
-                continue;
+                if other.is_none() {
+                    if from.is_some() {
+                        (found[2 * row], found[2 * row + 1]) = (starts[key], starts[key + 1]);
+                    }
+                    continue;
+                }
             }
             let (first, last) = (starts[key] as usize, starts[key + 1] as usize);
             let values = &order[first..last];
@@ -310,6 +328,23 @@ impl<'a> Checker<'a> {
         }
         if let Some(searcher) = self.searcher.as_mut().filter(|_| !asked.is_empty()) {
             searcher.run(keys_of_asked, last);
+            if !last_inside.is_empty() {
+                std::mem::swap(firsts, &mut searcher.ends);
+                if searcher.is_even() {
+                    searcher.run(keys_of_asked, last_inside);
+                }
+                for (i, (row, first)) in asked.iter().zip(&*firsts).enumerate() {
+                    // There are usually only a few rows between both ends.
+                    let end = if searcher.is_even() {
+                        searcher.ends[i]
+                    } else {
+                        let rows = &order[*first as usize..starts[keys_of_asked[i] as usize + 1] as usize];
+                        first + count_before_near(rows, last_inside[i] as i128 + 1) as u32
+                    };
+                    found[2 * *row as usize..][..2].copy_from_slice(&[*first, end]);
+                }
+                asked.clear();
+            }
             for ((row, key), end) in asked.iter().zip(&*keys_of_asked).zip(&searcher.ends) {
                 let range = if from.is_some() { [*end, starts[*key as usize + 1]] } else { [starts[*key as usize], *end] };
                 found[2 * *row as usize..][..2].copy_from_slice(&range);

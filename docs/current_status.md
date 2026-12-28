@@ -16,7 +16,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 The machine has 8 cores and 32 GB since 2026-12-28.
 
-**Running now:** the last small fixes (step 3), getting the random tests ready for step 4, what's left of the calculated patterns (step 9), and [more aggregates](workdocs/more-aggregates.md) (step 10).
+**Running now:** the last small fixes (step 3), getting the random tests ready for step 4, [more aggregates](workdocs/more-aggregates.md) and the first steps of [dates and times](workdocs/dates-and-times.md) (step 10).
 
 **Next, in this order:**
 
@@ -32,15 +32,12 @@ The machine has 8 cores and 32 GB since 2026-12-28.
    - Should every `CASE` between texts that are put together become a single text? In [eight queries](research/20261228-generating-code.md#other-functions), that took 4 to 72% less time. Today it's only done if something in the text can fail. It's one condition in `Expr::choice` in `plan/choice.rs`.
 7. **SQLStorm** with 1,000 random queries, 30 to 40 minutes. In the last run, only we had a result for 37 of them, and we don't know why for 35. The script prints DuckDB's reasons as totals now.
 8. **[Two experiments with stored results](workdocs/stored-results.md):** passing them on without storing them, and possibly kernels that work directly on rows. `UNION ALL` over joins, `INTERSECT` and `EXCEPT` are the test cases, because we're slower than DuckDB there.
-9. **[Calculated patterns](workdocs/calculated-patterns.md):** every `LIKE` works, and so does `~` with constants. What's left:
-   - Regular expressions that are calculated.
-   - A `LEFT JOIN` with a condition on calculated text takes forever if a larger table comes after it. `optimizer/pairs.rs` only solves that for inner joins.
-   - Later, maybe: searching for many patterns at the same time, for joins such as `s LIKE '%' || name || '%'` with thousands of names.
+9. **Calculated patterns** are done: every `LIKE`, and regular expressions with `~`, `regexp_matches`, `regexp_extract` and `regexp_replace`. Later, maybe: [searching for many patterns at the same time](research/20261228-generating-code.md#patterns-that-are-calculated), for joins such as `s LIKE '%' || name || '%'` with thousands of names.
 
 **After that, breadth comes first.** (Kuba, 2026-12-28) Of 33 common features that Claude tried, 32 don't work yet. Each step gets a design first.
 
 10. **The gaps for everyday queries:**
-    - [Dates and times](workdocs/dates-and-times.md): `date_diff`, `strftime`, differences of timestamps, time zones, `TIME`. Designed.
+    - [Dates and times](workdocs/dates-and-times.md): `date_diff`, `strftime`, differences of timestamps, time zones, `TIME`. Being built.
     - [Aggregates](workdocs/more-aggregates.md): `arg_max`, `first`, `bool_and` and similar ones work, and "the latest row for each customer" with `row_number() = 1` or `DISTINCT ON` is a grouping now. Quantiles, `corr` and approximate counts are being built.
     - Convenience: `generate_series`, `SELECT * EXCLUDE`, `filename`, `EXPLAIN`, `DESCRIBE`, views.
     - An as-of join, which also fixes the query where we're furthest behind DuckDB. Designed together with a join for two inequalities, such as events that overlap with a period.

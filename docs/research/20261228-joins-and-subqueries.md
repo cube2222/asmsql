@@ -1,0 +1,178 @@
+# Joins and subqueries
+
+What we read, measured and tried about joins, subqueries and recursion. How they work is on the [architecture page](../architecture/joins-and-subqueries.md), and how fast they are in the [benchmarks](../benchmarks.md).
+
+**About the numbers:** they're from 2026-12-24 to 27, on a Graviton5 with 4 cores that was mostly busy with other work, so they're rough. DuckDB is version 2.0.1, and DataFusion 56.0.0.
+
+## The order of joins
+
+### What a bad one costs
+
+- **At least 38 times as long:** TPC-H's Q5 takes DuckDB 39 ms, and with random orders 425 to over 1,500, where we stopped.
+- **If the largest table isn't stored, nearly all orders are fine.** The exception in Q5 is to join customers with suppliers from the same country, which makes about 60M rows. So keys should hardly repeat.
+- **"The largest" has to mean what's left.** In Q9, `lineitem` has 6M rows, but only 319,000 are for the right parts. All 1.5M `orders` are left. It's similar in Q8, Q12 and Q14.
+
+### Samples compared with estimates
+
+How many rows are left, from 2,048 rows at 8 places of the table:
+
+| | DuckDB expects | Our sample | Really |
+|---|---|---|---|
+| `p_name LIKE '%green%'` | 40,000 | 11,621 | 10,664 |
+| `p_retailprice > 2000` | 40,000 | **0** | **4,950** |
+| `lineitem`, only green parts | No filter for that | 315,392 | 319,404 |
+
+- **DuckDB assumed that 20% are left** after any filter on `part`.
+- **Samples help most with other tables,** as in the last row. Their keys are looked up in those that are finished.
+- **They miss rows that are close together,** such as high prices. So ours have 64 places now.
+- **They are nearly as good as exact numbers,** which only made the Join Order Benchmark 3% faster.
+
+### How good our orders are
+
+CPU time compared with the best order that we found. We tried every table as the last one, and 12 random orders, so there could be better ones:
+
+| | Joins | All together | 9 of 10 are below | Over 1.5x |
+|---|---|---|---|---|
+| TPC-H | 9 | 1.05 | 1.10 | 0 |
+| **TPC-DS** | 163 | 1.07 | 1.22 | 2 |
+| Join Order Benchmark | 113 | 1.11 to 1.14 | 1.42 to 1.50 | 9 |
+| **New synthetic ones** | 42 | 1.20 | 1.28 | 2 |
+
+- **It doesn't look overfitted.** The rule was developed with the Join Order Benchmark at hand. The two in bold were only added afterwards, and do about as well.
+- **Samples cost more than wrong orders.** In the second half of the Join Order Benchmark, our orders alone take 1.05 times as long as the best ones, and samples add another 8%.
+- **A weakness:** if three tables have the same key, and a filter leaves at least 90% of the rows, we take 1.5 times as long.
+- **The rule works in another engine, too.** With our orders, DuckDB took 0.87 times as long for the Join Order Benchmark as with its own, on average.
+
+Source: `cargo bench -p cli --bench orders`
+
+### What's from papers, and what's our own
+
+- **All lookups before any copies:** proven for joins without cycles by [Umbra's authors](https://db.in.tum.de/~birler/papers/diamond.pdf).
+- **Smaller tables filter larger ones:** from [predicate transfer](https://arxiv.org/abs/2502.15181). If all tables filter each other first, the worst random order took at most 1.6 times as long as the best.
+- **Looking up samples in other tables:** from [Leis et al. 2017](https://www.cidrdb.org/cidr2017/papers/p9-leis-cidr17.pdf), with indexes.
+- **Our own:** going by what's left *after* filtering, no filters back from the last table, and most of all, **a simple rule instead of a search.** We don't know of anybody who has published this combination.
+
+**Two warnings from papers:**
+
+- **Plans that store all tables but one** took up to 6.8 times as long as the best ones. ([Leis et al. 2015](https://www.vldb.org/pvldb/vol9/p204-leis.pdf), table 2) But their tables weren't filtered by smaller ones first. With that, it didn't happen to us.
+- **Filters that don't help** made at least 28% of the queries in a large benchmark more than 10% slower. Giving up on them brought that down to 2%. ([Qiao et al. 2026](https://www.vldb.org/pvldb/vol19/p1278-qiao.pdf))
+
+### Why other engines don't do this
+
+- **Filtering all tables by each other is from 1981,** but cost too much before Bloom filters. ([Zhao et al. 2025](https://arxiv.org/abs/2502.15181), section 2.2) DuckDB has an [extension](https://duckdb.org/community_extensions/extensions/robust) for it now.
+- **Most fix the whole plan before they start,** so better numbers come too late. For us, waiting is cheap, because each pipeline is compiled on its own.
+- **Samples used to be expensive.** On a hard disk, 10 random rows took 30 ms. ([Leis et al. 2017](https://www.cidrdb.org/cidr2017/papers/p9-leis-cidr17.pdf))
+
+### When the rule isn't enough
+
+- **Cycles where every key repeats often,** such as triangles in a graph. Umbra's authors have [an operator](https://db.in.tum.de/~birler/papers/diamond.pdf) for that.
+- **The last table only needs a few rows of a large one.** A filter in the other direction would help.
+- **Slow filters.** The rule counts rows, but `LIKE` on 4M names is cheaper once other tables have removed most of them.
+
+## Kinds of tables
+
+Time for a lookup in ns, on one thread, if all keys match:
+
+| | Few keys | 1M keys |
+|---|---|---|
+| Subtracting the smallest key | 0.5 | 0.5 to 0.8 |
+| Bitmap that counts | 1.3 | 2.9 |
+| Hash table with the keys in it | 3 | 4.7 |
+| Hash table with parts of the hash | 3.5 | 5.8 |
+
+- **Storing a row takes 10 to 50 ns,** so several times as long as looking one up.
+- **Why a bitmap and not an array,** as in [DuckDB](https://github.com/duckdb/duckdb/blob/v2.0.1/src/execution/operator/join/perfect_hash_join_executor.cpp) and DataFusion: for 1M keys with 8 numbers for each, it took 6.5 ns and 2 MB, and an array 8.6 ns and 33 MB.
+- **Why the Bloom filter is separate:** [Umbra's table](https://db.in.tum.de/~birler/papers/hashtable.pdf) has a tiny one in each slot. In our version of it, a lookup took 5.2 ns if 1% of the keys match, and 12.4 if all do. Our table took 8.2 and 8.1, and with a separate filter 2.1 and 11.0. So it's best to have one that can be turned off.
+
+**What else paid off:**
+
+- **Looking up only the unique part of a key,** as the id in `tenant = ... AND id = ...`: 41 instead of 74 ms for 10M rows and 3M keys. With text as the other part, it saved nothing.
+- **Grouping by the row of a stored table** instead of its texts: 4.6 instead of 12.3 s of CPU time for 72 synthetic queries. The hard part is to guess how many rows there are to group. A calendar has 73,000 days, but `inventory` only 1,821 of them. So we go by the range of keys in the last table.
+- **Reading small tables at the same time:** 5 to 15% for most queries of TPC-DS that we looked at.
+
+## Tried and dropped
+
+- **Splitting both sides into partitions** was never the fastest, with 7.8 to 27.5 ns per row. In Umbra, it clearly won for only one of TPC-H's 59 joins. ([Bandle et al. 2021](https://db.in.tum.de/~bandle/papers/bandle-partitionVsNonPartition.pdf))
+- **Several small lookups in one kernel.** For three tables, that takes 2.7 ns per row. Separate ones take 3.4 if all rows pass, 5.4 if 90% pass each one, 2.8 with 50%, and 1.4 with 10%. So it only pays off if most rows pass.
+- **Filters by other keys of a finished table** than the one that it's looked up by. Only 5 of TPC-DS's 99 queries and 0.6% of SQLStorm's could use that.
+- **Counting how long a table takes to read,** by its size or for slow filters. One query got 3 times slower.
+- **Checking all keys for errors,** even in rows that another table rules out. Then no row groups can be skipped, and one join took 76 instead of 4.6 ms of CPU time.
+- **Prefetching addresses that don't exist** made keys without a match 8 times slower.
+
+## Subqueries
+
+### What papers say
+
+- **Running a subquery for each row is hopeless.** TPC-H's Q4 took HyPer 158 s like that, and 7 ms as a join. ([Neumann and Kemper 2015](https://dl.gi.de/items/137d6917-d8fe-43aa-940b-e27da7c01625), section 5)
+- **One method works for every query:** collect all different values that the outer rows pass in, calculate the subquery for all of them at once, and join the result. With an equality, it can group by its own column instead, but then it also calculates groups that nobody needs. (Sections 3 and 4)
+- **Nested ones have to be handled from the outside in.** Otherwise, the values of all levels are combined. One query ran out of 120 GB in Umbra, and took 33 ms after that was changed. ([Neumann 2025](https://dl.gi.de/items/b9df4765-d1b0-4267-a77c-4ce4ab0ee62d), sections 2.3 and 5) In our own test with four levels, grouping by own columns made 394,813 rows on the third one, instead of 144,190. So we don't do that if a level further in uses the outer row.
+
+### Who can do what
+
+- **CockroachDB and SQL Server** have lists of rules. What these don't cover runs once per row, such as some queries with `DISTINCT` or groups.
+- **Materialize** found the general method on its own, because its engine can't run anything once per row. ([One of its developers](https://scattered-thoughts.net/writing/materialize-decorrelation), 2021, also about the two above)
+- **Umbra and DuckDB** use the general method. Of 40 kinds that we tried, DuckDB only rejected `(k, x) = (SELECT ...)`.
+- **DataFusion** rejects many, such as values without an aggregate or an equality, and `LIMIT` for each outer row.
+
+**TPC-H and TPC-DS don't test the general method.** All of their subqueries that depend on the outer query have an equality with it. Only `EXISTS` sometimes has a `<>` as well.
+
+### When outer tables should filter a subquery
+
+A subquery that groups 10M rows by 1M keys, in ms, by how many of the keys the outer query needs:
+
+| Keys | No filter | 0.1% | 10% | 30% | 50% | All |
+|---|---|---|---|---|---|---|
+| Close together | 33 | 13 | 17 | 24 | 28 | 37 |
+| Far apart | 40 | 19 | 28 | 42 | 53 | 72 |
+| Text | 79 | 40 | 54 | 77 | 105 | 170 |
+
+- **It pays off up to about a third of the keys,** or [less](../../crates/compiler/src/optimizer/outer_first.rs) with fewer than 2,000 groups.
+- **A wrong choice isn't a disaster,** with a factor of about 2 in both directions.
+
+### With an inequality
+
+**A single one doesn't need pairs.** For `(SELECT sum(t.x) FROM t WHERE t.y < o.y)`, we sort the outer values, add each row of `t` to the first one that it counts for, and at the end each group to the next one. With 1M rows in `t` and 5,000 outer ones, that takes 29 ms. All pairs take 3,174, and DuckDB 15,525. With 2 outer rows per key, pairs are faster (23 against 36 ms).
+
+**For two,** we still go through all pairs within one of the ranges. DuckDB has a [join](https://duckdb.org/2022/05/27/iejoin) that's 20 to 30 times as fast as all pairs.
+
+**`LATERAL` with a `LIMIT`** also makes all pairs, but drops some once they take 256 MB. Doing that from the start took 50% more CPU time. For 128M pairs, we needed 1.1 s and 1,035 MB, and DuckDB 3.6 s and 80 MB.
+
+## Recursion
+
+- **PostgreSQL rejects** aggregates over the recursion, its name twice, and having it on the inner side of an outer join. DuckDB allows them, but `max(n)` then goes on with null forever.
+- **DuckDB 2.0 keeps hash tables** between rounds, and runs small rounds on one thread. That took one query from 4.05 to 0.095 s. ([DuckDB, 2026](https://duckdb.org/2026/08/25/how-duckdb-runs-recursive-ctes-faster)) A round with one row still takes about 5 µs.
+
+**What made ours fast:** if each new row needs only one of the last round, it makes no difference where a round ends. So all rows are a queue, and nothing is planned or compiled between rounds. If the second part only calculates and filters, generated code even goes on to the next round. In ms:
+
+| | DuckDB | DataFusion | Ours |
+|---|---|---|---|
+| A series, 100,000 rounds | 286 | 3,392 | 0.5 |
+| A chain, 5,000 rounds over 20,000 rows | 1,446 | 989 | 2.5 |
+| `UNION`, everything reachable in a graph | 116 | 23 | 8.4 |
+
+(Only the chain was measured in all three at the same time)
+
+**The queue needs all other tables stored.** For a few rows over a large table, that took up to 7 times as long. So rounds are planned one by one until they took as long as storing probably would. In the worst of 14 queries, this takes 1.95 times as long as the better way.
+
+## Limits to measure on the M4
+
+They're from Graviton5, or guesses, and the M4 has other caches. `optimizer` is in `crates/compiler/src`, and the rest in `crates/runtime/src`.
+
+| Limit | Where | Based on |
+|---|---|---|
+| Bitmaps for up to 100 numbers per key, or 1M in total | `joins/index.rs` | Measured |
+| Bloom filters if at most a third of the keys match | `joins/filter.rs` | Measured |
+| Sorting the rows of a key from 8 on | `ENOUGH_TO_SORT` in `joins/places.rs` | Measured. Best were 4 to 8 with 1M inner rows, and 8 to 16 with 20,000 |
+| Grouping by a stored row if there are 2 for each | `optimizer/joins/by_row.rs` | Measured. With long texts, 1 is better |
+| A sample costs as much as storing 150,000 rows | `sample_price` in `joins/mod.rs` | Measured. 17 times that for remote files is a guess |
+| A thread's groups may take 64 MB if memory is scarce | `LARGEST_TABLE` in `groups/early.rs` | A guess. Graviton5 has 48 MB of L3 |
+| That's if merging leaves less than a quarter | `MANY_SHARED`, same file | A guess |
+| Merging early from half of the memory limit on | `limit.rs` | A guess |
+| How large sorted parts are | `joins/places.rs`, `groups/running.rs` | Never varied |
+
+## Open questions
+
+- **How good are our orders on S3,** where a query first has to wait for samples?
+- **Would lookups gain from a better start?** The first order only goes by how long each one probably takes, although the sample knows how many rows it removes.
+- **What does a round cost that has to be planned,** as with `DISTINCT` or the name twice? With `UNION`, it also reads all rows so far.
+- **How fast are joins by a range** with text as another key, or with stored tables larger than the caches?

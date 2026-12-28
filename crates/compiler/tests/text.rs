@@ -690,6 +690,27 @@ fn casts() {
     }
 }
 
+/// The kernel looks for the point among the first 16 characters. If it comes right after them, the kernel leaves the string to the simple version. But until it
+/// knows that, it must not take the number of digits after the point for less than 0, and read what's in front of the table of powers.
+#[test]
+fn decimals_with_a_point_after_16_digits() {
+    let mut random = Random(19);
+    for (digits, scale) in [(18, 0), (18, 2), (18, 18), (5, 0), (38, 3)] {
+        let ty = Type::Decimal { digits, scale };
+        let function = TextFunction::Parse { ty, explains: true };
+        let code = function.generate();
+        for string in ["1234567890123456.", "-1234567890123456.5", "0000000000000001.25", "1234567890123456.7890123456789"] {
+            let views = Views::new(&[string.as_bytes().to_vec()], &mut random);
+            let mut result = [7u64; 2];
+            let mut work = TextWork { strings: null_mut(), stack: null_mut(), bitmap: null_mut() };
+            let arguments = [views.views.as_ptr() as u64, 1, result.as_mut_ptr() as u64, &raw mut work as u64];
+            let start = result.as_ptr() as usize;
+            let left = unsafe { code.interpret(&arguments, &[views.ranges(), function.memory(), vec![start..start + size_of_val(&result)]].concat()) };
+            assert_eq!(left, 1, "{string} to {ty}");
+        }
+    }
+}
+
 #[test]
 fn functions() {
     for seed in 0..50 {

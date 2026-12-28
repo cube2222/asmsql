@@ -254,6 +254,62 @@ fn any_bytes_in_any_pieces() {
     assert!(valid.iter().all(|valid| *valid > 60));
 }
 
+/// They are checked as soon as a row has its only match in each of the tables. The results of some functions have fewer bits than their type. And for files, it has to
+/// be known that filters need these fields.
+#[test]
+fn conditions_about_texts_of_several_tables() {
+    let mut random = Random(12);
+    let rows = 400;
+    let texts: Vec<String> = (0..60).map(|i| (0..1 + random.below([3, 12, 30][i % 3])).map(|_| *random.pick(&["a", "b", "B", "x", "é", " ", "10"])).collect()).collect();
+    let mut table_of = |name: &str| {
+        let int = |name: String, below: usize, random: &mut Random| TestColumn::new(name, Type::Int64, (0..rows).map(|_| Some(random.below(below) as i64)).collect(), true);
+        let text = |name: String, random: &mut Random| {
+            let values = (0..rows).map(|_| (random.below(8) > 0).then(|| random.below(texts.len()) as i64)).collect();
+            TestColumn { texts: texts.clone(), ..TestColumn::new(name, Type::Text, values, true) }
+        };
+        // Each number once.
+        let id = TestColumn::new(format!("{name}i"), Type::Int64, (0..rows as i64).map(|row| Some(row * 7 % rows as i64)).collect(), true);
+        let columns = vec![id, int(format!("{name}k"), rows, &mut random), int(format!("{name}n"), 20, &mut random), text(format!("{name}s"), &mut random), text(format!("{name}r"), &mut random)];
+        (name.to_string(), columns)
+    };
+    let tables = ["t", "u", "v"].map(&mut table_of);
+    let conditions = [
+        "length(ts) < length(us)", "length(ts) = length(us)", "length(ts) + tn > length(us)", "length(ts || us) > 25", "upper(ts) = upper(us)", "ts < us", "substring(ts, 1, 2) = substring(us, 2, 2)",
+        "ts || us LIKE '%ab%'", "length(ts) < length(us) AND length(tr) >= length(ur)", "length(ts) > length(us) OR tr = us", "length(upper(ts)) <> length(replace(us, 'a', 'bb'))",
+    ];
+    let mut queries = vec![];
+    for condition in conditions {
+        queries.push(format!("SELECT count(*), sum(tn), sum(un) FROM t JOIN u ON tk = ui WHERE {condition}"));
+        queries.push(format!("SELECT tk, count(*), max(ur) FROM t JOIN u ON tk = ui AND {condition} WHERE tn < 15 GROUP BY tk"));
+        queries.push(format!("SELECT count(*), min(tr), sum(vn) FROM t JOIN u ON tk = ui JOIN v ON uk = vi WHERE {condition} AND length(ts) <= length(vs)"));
+        // Several matches.
+        queries.push(format!("SELECT count(*), min(tr), sum(un) FROM t JOIN u ON tn = un WHERE {condition}"));
+    }
+    let directory = Directory::new("lines-several-tables");
+    let setup: String = tables.iter().map(|(name, columns)| create_named_table(name, columns, &directory.0)).collect();
+    let expected = expected(&setup, &queries);
+    for filtering in [Filtering::First, Filtering::Together, Filtering::Adaptive] {
+        for kind in ["memory", "JSON", "CSV"] {
+            let mut engine = engine_with(2000, filtering);
+            for (name, columns) in &tables {
+                let (format, files) = match kind {
+                    "memory" => {
+                        engine.add(name, crate::memory::table(columns));
+                        continue;
+                    }
+                    "JSON" => (LineFormat::Json, json::write(columns, rows, &mut random)),
+                    _ => csv::write(columns, rows, &mut random),
+                };
+                let table = open(&engine, format, &files, false).unwrap();
+                engine.add(name, table);
+            }
+            for (query, expected) in queries.iter().zip(&expected) {
+                check(&format!("{query} -- {kind}, {filtering:?}"), engine.query(query), expected);
+            }
+        }
+    }
+}
+
 /// Rows come in the order of the file. If a line can't be read, that only matters if it's needed.
 #[test]
 fn first_rows() {

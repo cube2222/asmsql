@@ -248,6 +248,35 @@ fn jumping_away_before_setting_a_variable() {
     assert_eq!((run(1), run(-1)), (5, i64::MAX - 1));
 }
 
+/// Constants are loaded at the start. One that only unreachable code needs can share its register with one that's really used, so it must not be loaded after that.
+#[test]
+fn constants_for_unreachable_code() {
+    const USED: u64 = 0x1234_5678_9abc_def0;
+    const UNUSED: u64 = 0xfedc_ba98_7654_3210;
+    let mut f = Builder::new();
+    let n: Var<X> = f.parameter();
+    let used = f.constant::<X>(USED);
+    let used_vector = f.constant::<B16>([1; 16]);
+    let (unused, unused_vector) = (f.constant::<X>(UNUSED), f.constant::<B16>([2; 16]));
+    let end = f.label();
+    let sum = f.add_x(n, used);
+    let sum = f.variable(sum);
+    let first = f.umov_x_high(used_vector.cast());
+    let sum_of_both = f.add_x(sum, first);
+    f.set(sum, sum_of_both);
+    f.jump(end);
+    f.place_here();
+    let other = f.umov_x_high(unused_vector.cast());
+    let other = f.add_x(other, unused);
+    f.set(sum, other);
+    f.place(end);
+    f.ret(sum);
+    let function = f.finish();
+    let kernel = Kernel::new(&function.allocate(Pool::ALL));
+    let run: extern "C" fn(u64) -> u64 = unsafe { kernel.function() };
+    assert_eq!(run(5), 5 + USED + 0x0101_0101_0101_0101);
+}
+
 #[test]
 fn constants_are_shared() {
     let mut f = Builder::new();

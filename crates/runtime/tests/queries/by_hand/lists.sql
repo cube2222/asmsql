@@ -104,3 +104,9 @@ SELECT k, a[2], s[-1], a[2:4], 1000 = ANY(a), array_position(s, 'AIR'), array_le
 SELECT k, a::VARCHAR[], a::DOUBLE[], s::VARCHAR, a || a FROM (SELECT l_linenumber AS k, array_agg(l_partkey ORDER BY l_orderkey) AS a, array_agg(l_comment ORDER BY l_orderkey) AS s FROM lineitem WHERE l_orderkey % 320 = 1 GROUP BY l_linenumber) AS g
 ;
 SELECT g.k, g.a, o_custkey FROM orders LEFT JOIN (SELECT l_orderkey AS k, array_agg(l_partkey ORDER BY l_linenumber) AS a, array_agg(l_shipmode ORDER BY l_linenumber) AS s FROM lineitem GROUP BY l_orderkey) AS g ON o_custkey = g.k WHERE o_orderkey % 40 = 0
+;
+SELECT k, v, count(*) FROM (SELECT l_suppkey % 100 AS k, array_agg(DISTINCT l_shipdate) AS a FROM lineitem GROUP BY 1) AS g, unnest(a) AS u(v) GROUP BY k, v
+;
+SELECT array_length(a), array_length(b), n, count(*) FROM (SELECT l_orderkey, array_agg(DISTINCT l_shipmode) AS a, array_agg(DISTINCT l_suppkey) FILTER (WHERE l_returnflag = 'R') AS b, count(DISTINCT l_suppkey) AS n FROM lineitem WHERE l_orderkey < 1500000 GROUP BY l_orderkey) AS g GROUP BY 1, 2, 3
+;
+SELECT o_orderpriority, o_orderstatus, count(*), count(DISTINCT v), max(v) FROM (SELECT o_orderpriority, o_orderstatus, array_agg(DISTINCT o_custkey) AS a FROM orders GROUP BY ROLLUP (o_orderpriority, o_orderstatus)) AS g, unnest(a) AS u(v) GROUP BY 1, 2

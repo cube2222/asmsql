@@ -1,7 +1,7 @@
 //! What's calculated for each group.
 
-use super::{Expr, KeySet, SortKey, Type};
-use crate::ConstantText;
+use super::{Expr, ExprKind, KeySet, SortKey, Type};
+use crate::{ConstantText, RowFunction, lists::ListRow};
 
 /// The variance, or its square root, which is the standard deviation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -26,7 +26,7 @@ pub enum Aggregate {
     /// The smaller or larger one of the two values in the middle of all, for the median. If there's only one, both are the same. In the last
     /// stages, where the values are only those in the middle, these are the smallest and largest one.
     Middle { of: Expr, upper: bool },
-    /// A count, a sum, an average, a spread or a middle where each value only counts once.
+    /// A count, a sum, an average, a spread, a middle or a list where each value only counts once. The values of the list are in any order.
     Distinct(Box<Aggregate>),
     /// Puts the text of all rows together, see [`TextOfRows`].
     Concat(Box<TextOfRows>),
@@ -42,6 +42,14 @@ pub struct TextOfRows {
     pub is_distinct: bool,
     /// Where that doesn't decide, they come in the order of the table. If each text only counts once, all of these are the same for the same text.
     pub order: Vec<SortKey>,
+}
+
+/// The value itself, if a text is what `array_agg` collects for one. Then it never has to be made on its own.
+pub fn collected(text: &Expr) -> (&Expr, bool) {
+    match &text.kind {
+        ExprKind::OfRow { function: RowFunction::List { kind: ListRow::Item, .. }, values } => (&values[0], true),
+        _ => (text, false),
+    }
 }
 
 impl TextOfRows {
@@ -144,6 +152,8 @@ impl Aggregate {
 
     /// The value of which each one only counts once.
     pub fn distinct_value(&self) -> Option<&Expr> {
-        if let Aggregate::Distinct(of) = self { of.value().filter(|_| of.middle_value().is_none()) } else { None }
+        let Aggregate::Distinct(of) = self else { return None };
+        // Numbers are easier to compare than the texts that they become in a list.
+        of.value().filter(|_| of.middle_value().is_none()).map(|value| if let Aggregate::Concat(_) = **of { collected(value).0 } else { value })
     }
 }

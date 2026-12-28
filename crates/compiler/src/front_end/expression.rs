@@ -946,8 +946,12 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Sc
     let FunctionArguments::List(list) = &function.args else { return unsupported(expr) };
     let name = function.name.to_string().to_lowercase();
     if ["string_agg", "array_agg", "list"].contains(&&name[..]) {
-        let (of, result) = text_of_rows(expr, function, list, name != "string_agg", scope)?;
-        return Ok(Aggregates { parts: vec![Aggregate::Concat(Box::new(of))], result });
+        let is_list = name != "string_agg";
+        let (of, result) = text_of_rows(expr, function, list, is_list, scope)?;
+        // In a list, different values can have any order, unless there's one in the query. Texts come in the order of the table.
+        let is_any_order = is_list && of.is_distinct && of.order.is_empty();
+        let aggregate = if is_any_order { Aggregate::Distinct(Box::new(Aggregate::Concat(Box::new(TextOfRows { is_distinct: false, ..of })))) } else { Aggregate::Concat(Box::new(of)) };
+        return Ok(Aggregates { parts: vec![aggregate], result });
     }
     let [FunctionArg::Unnamed(argument)] = &list.args[..] else { return unsupported(expr) };
     let (name, is_distinct) = (function.name.to_string(), list.duplicate_treatment == Some(ast::DuplicateTreatment::Distinct));

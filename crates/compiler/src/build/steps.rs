@@ -406,6 +406,17 @@ impl Steps {
                     self.boolean(&[], |out| if is_or { Step::Or { out, left, right } } else { Step::And { out, left, right } })
                 })
             }
+            // One of these can be in there, if it's only needed sometimes.
+            ExprKind::Case { condition, then, otherwise } if self.find_known(key(expr)).is_none() => {
+                let condition = self.condition(condition, column);
+                let [then, otherwise] = [(then, false), (otherwise, true)].map(|(value, negated)| {
+                    self.guards.enter(condition, negated);
+                    let value = self.condition(value, column);
+                    self.guards.leave();
+                    value
+                });
+                self.boolean(&[], |out| Step::Select { out, condition, then, otherwise })
+            }
             _ => {
                 let value = self.expression(expr, column);
                 if self.bounds(value).nullable { self.boolean(&[], |out| Step::OrZero { out, value }) } else { value }

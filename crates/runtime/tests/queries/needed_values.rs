@@ -958,6 +958,20 @@ fn rows_that_a_limit_leaves_out() {
     assert!(matches!(rows("SELECT 'a' || ((SELECT max(x) FROM t) + 1) ORDER BY 1 LIMIT 1"), Err(Error::Compiler(_))));
 }
 
+/// Text within other text gets the conditions around it, and some of these are within others.
+#[test]
+fn conditions_within_conditions() {
+    let mut engine = engine();
+    engine.add("t", MemoryTable::new(vec![("n".into(), MemoryColumn::int64(&[0])), ("x".into(), MemoryColumn::int64(&[5])), ("s".into(), MemoryColumn::text(&[Some("bad".to_string())]))]));
+    for sql in [
+        "SELECT CASE WHEN n = 7 THEN 'a' WHEN n = 5 AND s::INTEGER > 1 THEN 'b' ELSE replace(substring('', 2, x), s, 'c') END FROM t",
+        "SELECT CASE WHEN n = 7 THEN 'a' WHEN n = 0 OR s::INTEGER > 1 THEN '' ELSE replace(substring('', 2, x), s, 'c') END FROM t",
+    ] {
+        let result = engine.query(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+        assert_eq!(result.rows.iter().next().unwrap().next().unwrap().unwrap().to_string(), "", "{sql}");
+    }
+}
+
 /// A cast of a list fails if one of its values can't be converted, but only in rows that need the list.
 #[test]
 fn lists_that_are_not_needed() {

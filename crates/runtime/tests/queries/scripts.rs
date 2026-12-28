@@ -1,6 +1,6 @@
 //! Several statements in one call, views, and statements about others: `DESCRIBE`, `typeof`, `EXPLAIN` and `EXPLAIN ANALYZE`.
 
-use crate::conveniences::{check_errors, rows};
+use crate::conveniences::{check_errors_of, rows};
 use runtime::{Cancel, Engine, MemoryColumn, MemoryTable, Options};
 
 fn engine() -> Engine {
@@ -35,6 +35,7 @@ fn several_statements() {
     // Nothing runs after an error, but what came before it did.
     check("SELECT 1 AS a; SELECT 1 // (a - 1) AS b FROM t; SELECT 3 AS c", &["a: 1"], Some("divided by 0"));
     check("SELECT 1 AS a; SELECT nothing FROM t; SELECT 3 AS c", &["a: 1"], Some("`nothing`"));
+    check("SELECT 1 AS a; CREATE VIEW v AS SELECT nothing FROM t; SELECT 3 AS c", &["a: 1"], Some("`nothing`"));
     // Mistakes in the syntax are found before.
     check("SELECT 1 AS a; SELECT FROM WHERE", &[], Some("Expected"));
     check("SELECT 1 AS a; INSERT INTO t VALUES (1)", &[], Some("a statement that starts with `INSERT`"));
@@ -51,8 +52,9 @@ fn views() {
         ("create or replace view v as select 1 as a; create or replace view v as select 2 as a; select * from V", "2"),
         ("CREATE VIEW v AS SELECT 1 AS a; CREATE VIEW IF NOT EXISTS v AS SELECT 2 AS a; SELECT * FROM v", "1"),
         ("CREATE VIEW v AS SELECT 1 AS a; DROP VIEW v; DROP VIEW IF EXISTS v; CREATE VIEW v AS SELECT 3 AS a; SELECT * FROM v", "3"),
+        // Nothing runs for a view that's created.
+        ("CREATE VIEW v AS SELECT 1 // 0 AS a, (SELECT a FROM t) AS b; SELECT 5", "5"),
         // Views of others, which count as they are when they're used.
-        ("CREATE VIEW w AS SELECT a * 10 AS a FROM v; CREATE VIEW v AS SELECT * FROM t; SELECT * FROM w", "10, 20, 30"),
         ("CREATE VIEW v AS SELECT 1 AS a; CREATE VIEW w AS SELECT * FROM v; CREATE OR REPLACE VIEW v AS SELECT 5 AS a; SELECT * FROM w, v", "5 5"),
         ("CREATE VIEW v AS SELECT a FROM t; CREATE VIEW w AS SELECT v.a, b FROM v JOIN u USING (a); SELECT x.b, v.a FROM w AS x JOIN v ON v.a = x.a ORDER BY 1", "20 2, 30 3"),
         // The name of a view hides a table, and one from `WITH` hides a view.
@@ -80,14 +82,27 @@ fn views() {
             Err(error) => panic!("{sql}: {error}"),
         }
     }
-    check_errors(&[
+    check_errors_of(&engine, &[
         ("CREATE VIEW v AS SELECT 1 AS a; CREATE VIEW v AS SELECT 2 AS a; SELECT * FROM v", "a second view called `v`"),
         ("CREATE VIEW v AS SELECT 1 AS a; DROP VIEW v; SELECT * FROM v", "there is no table `v`"),
         ("DROP VIEW v; SELECT 1", "there is no view `v`"),
-        ("CREATE VIEW v AS SELECT * FROM w; CREATE VIEW w AS SELECT * FROM v; SELECT * FROM v", "it uses itself"),
+        ("CREATE VIEW v AS SELECT * FROM t; CREATE OR REPLACE VIEW t AS SELECT * FROM v; SELECT * FROM v", "it uses itself"),
         ("CREATE VIEW v AS SELECT 1 AS a; CREATE OR REPLACE VIEW v AS SELECT a + 1 AS a FROM v; SELECT * FROM v", "it uses itself"),
         ("CREATE VIEW v AS SELECT FROM; SELECT 1", "Expected"),
         ("CREATE VIEW v; SELECT 1", "the end in place of `AS`"),
+        // Also if nothing uses it.
+        ("CREATE VIEW v AS SELECT * FROM w; SELECT 5", "there is no table `w`"),
+        ("CREATE VIEW w AS SELECT * FROM v; CREATE VIEW v AS SELECT * FROM t; SELECT * FROM w", "there is no table `v`"),
+        ("CREATE VIEW v AS SELECT b FROM t; SELECT 5", "in the view `v`: there is no column `b`"),
+        ("CREATE VIEW v AS SELECT a FROM t; CREATE VIEW w AS SELECT a, s FROM v; SELECT 5", "in the view `w` or one that it uses: there is no column `s`"),
+        ("CREATE VIEW v AS SELECT s FROM u; CREATE VIEW w AS SELECT * FROM v; SELECT 5", "in the view `w` or one that it uses: there is no column `s`"),
+        ("CREATE VIEW v AS SELECT s FROM u; CREATE OR REPLACE VIEW v AS SELECT a FROM u; SELECT 5", "in the view `v`: there is no column `s`"),
+        ("CREATE VIEW v AS SELECT s FROM u; DROP VIEW v; SELECT 5", "in the view `v`: there is no column `s`"),
+        ("CREATE VIEW v(x, y) AS SELECT a FROM t; SELECT 5", "in the view `v`: "),
+        ("CREATE VIEW v AS SELECT nothing(a) FROM t; SELECT 5", "in the view `v`: not supported: nothing(a)"),
+        ("CREATE VIEW v AS SELECT a, count(*) FROM t; SELECT 5", "in the view `v`: "),
+        // The columns that another view needs may be gone later.
+        ("CREATE VIEW v AS SELECT a FROM t; CREATE VIEW w AS SELECT a FROM v; CREATE OR REPLACE VIEW v AS SELECT s FROM t; SELECT * FROM w", "there is no column `a`"),
         ("CREATE VIEW a.b AS SELECT 1; SELECT 1", "names with a schema"),
         ("CREATE VIEW v AS SELECT 1", "exactly one query"),
         ("SELECT 1; SELECT 2", "exactly one query"),

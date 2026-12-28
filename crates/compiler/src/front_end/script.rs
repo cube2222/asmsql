@@ -17,11 +17,14 @@ use sqlparser::{
     ast::{self, Ident},
     tokenizer::{Token, TokenWithSpan},
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-/// A statement that returns something.
+/// A statement that something runs for.
 pub enum Command {
     Query(Statement),
+    /// `CREATE VIEW`. Nothing is returned, but it's an error if there's a mistake in the view. The statement is a query for all of its columns, so it also finds
+    /// mistakes in the views that this one uses. `place` is what the error says about where it is.
+    View { place: String, statement: Statement },
     /// `DESCRIBE`, about the columns of the result.
     Describe(Statement),
     /// `EXPLAIN`, or with `runs`, `EXPLAIN ANALYZE`.
@@ -31,18 +34,24 @@ pub enum Command {
 impl Command {
     pub fn statement(&self) -> &Statement {
         match self {
-            Command::Query(statement) | Command::Describe(statement) | Command::Explain { statement, .. } => statement,
+            Command::Query(statement) | Command::View { statement, .. } | Command::Describe(statement) | Command::Explain { statement, .. } => statement,
         }
+    }
+
+    pub fn returns_rows(&self) -> bool {
+        !matches!(self, Command::View { .. })
     }
 }
 
 struct View {
+    /// As it was written.
+    name: String,
     query: Box<ast::Query>,
+    /// The names of all tables and views that it uses, in lowercase.
+    tables: Vec<String>,
     /// Names for its columns, if they get others.
     columns: Vec<Ident>,
-    /// About its text, see [`Words`] and [`depth::most_nodes`].
     words: Words,
-    nodes: usize,
 }
 
 /// What's anywhere in a statement.
@@ -63,39 +72,72 @@ impl Words {
     }
 }
 
-/// Everything in a script that returns something. The time zone is the one of the session.
+/// Everything in a script that something has to run for. The time zone is the one of the session.
 pub fn commands(sql: &str, zone: Zone) -> Result<Vec<Command>> {
-    let (mut views, mut commands) = (Views::default(), vec![]);
-    for tokens in tokenized(sql)?.split(|token| token.token == Token::SemiColon) {
-        let mut tokens = Tokens(tokens);
+    let tokens = tokenized(sql)?;
+    let statements: Vec<&[TokenWithSpan]> = tokens.split(|token| token.token == Token::SemiColon).collect();
+    let nodes = statements.iter().map(|tokens| depth::most_nodes(tokens)).max().unwrap_or(0);
+    // Whatever goes through a syntax tree calls itself, also when it's copied or dropped. Only the ones that this returns can't be too deep.
+    depth::while_parsing(nodes, || {
+        let mut script = Script { views: HashMap::new(), unchecked: vec![], commands: vec![], zone };
+        statements.into_iter().try_for_each(|tokens| script.add(Tokens(tokens)))?;
+        script.check_views()?;
+        Ok(script.commands)
+    })
+}
+
+struct Script {
+    /// By their names, in lowercase.
+    views: HashMap<String, View>,
+    /// The names of the views since the last command. If one of them uses another one, a single command is enough for both. With hundreds of views where each one uses the
+    /// one before, their statements would be very large otherwise.
+    unchecked: Vec<String>,
+    commands: Vec<Command>,
+    zone: Zone,
+}
+
+impl Script {
+    fn add(&mut self, mut tokens: Tokens) -> Result<()> {
         if tokens.peek().is_none() {
-            continue;
+            return Ok(());
         }
         let first = tokens.0;
         if tokens.take("create") {
-            views.create(tokens)?;
+            return self.create(tokens);
         } else if tokens.take("drop") {
-            views.drop(tokens)?;
-        } else if tokens.take("describe") || tokens.take("desc") {
-            commands.push(Command::Describe(views.statement(tokens.of_table_or_query(), zone)?));
+            return self.drop(tokens);
+        }
+        self.check_views()?;
+        let command = if tokens.take("describe") || tokens.take("desc") {
+            Command::Describe(self.statement(tokens.of_table_or_query())?)
         } else if tokens.take("explain") {
             let runs = tokens.take("analyze") || tokens.take("analyse");
-            commands.push(Command::Explain { statement: views.statement(tokens.0.to_vec(), zone)?, runs });
+            Command::Explain { statement: self.statement(tokens.0.to_vec())?, runs }
         } else if ["select", "from", "with", "values"].iter().any(|word| tokens.is_next(word)) || tokens.peek().is_some_and(|token| token.token == Token::LParen) {
-            commands.push(Command::Query(views.statement(first.to_vec(), zone)?));
+            Command::Query(self.statement(first.to_vec())?)
         } else {
             let word = tokens.peek().expect("it isn't empty").token.to_string();
             return unsupported(format!("a statement that starts with `{word}`. There are queries, `CREATE VIEW`, `DROP VIEW`, `DESCRIBE` and `EXPLAIN`"));
-        }
+        };
+        self.commands.push(command);
+        Ok(())
     }
-    Ok(commands)
-}
 
-/// By their names, in lowercase.
-#[derive(Default)]
-struct Views(HashMap<String, View>);
+    /// Adds the commands that look for mistakes in the latest views.
+    fn check_views(&mut self) -> Result<()> {
+        let unchecked = std::mem::take(&mut self.unchecked);
+        let used: HashSet<&String> = unchecked.iter().flat_map(|name| self.views[name].tables.iter().filter(move |table| *table != name)).collect();
+        let unused: Vec<&String> = unchecked.iter().filter(|name| !used.contains(name)).collect();
+        for name in unused {
+            let view = &self.views[name];
+            let uses_others = view.tables.iter().any(|table| self.views.contains_key(table));
+            let place = format!("the view `{}`{}", view.name, if uses_others { " or one that it uses" } else { "" });
+            let statement = self.statement(tokenized(&format!("FROM {}", Ident::with_quote('"', name)))?)?;
+            self.commands.push(Command::View { place, statement });
+        }
+        Ok(())
+    }
 
-impl Views {
     /// Everything after `CREATE`.
     fn create(&mut self, mut tokens: Tokens) -> Result<()> {
         let replaces = tokens.take("or") && tokens.expect("replace")?;
@@ -120,11 +162,18 @@ impl Views {
         }
         tokens.expect("as")?;
         let key = name.value.to_lowercase();
-        if self.0.contains_key(&key) && !replaces {
+        let is_there = self.views.contains_key(&key);
+        if is_there && !replaces {
             return if unless_there { Ok(()) } else { unsupported(format!("a second view called `{name}`. `CREATE OR REPLACE VIEW` replaces the first one")) };
         }
-        let (words, nodes) = (Words::of(tokens.0), depth::most_nodes(tokens.0));
-        self.0.insert(key, View { query: with_syntax(tokens.0.to_vec())?, columns, words, nodes });
+        let (words, query) = (Words::of(tokens.0), with_syntax(tokens.0.to_vec())?);
+        // The others are about what had this name before.
+        if is_there || self.unchecked.iter().any(|name| self.views[name].tables.contains(&key)) {
+            self.check_views()?;
+        }
+        let tables = names_of_tables(&query);
+        self.views.insert(key.clone(), View { name: name.value, query, tables, columns, words });
+        self.unchecked.push(key);
         Ok(())
     }
 
@@ -138,24 +187,23 @@ impl Views {
         if tokens.peek().is_some() {
             return tokens.unexpected("the end of the statement");
         }
-        if self.0.remove(&name.value.to_lowercase()).is_none() && !if_there {
+        self.check_views()?;
+        if self.views.remove(&name.value.to_lowercase()).is_none() && !if_there {
             return Err(Error::UnknownView(name.value));
         }
         Ok(())
     }
 
     /// A query with all views that it needs.
-    fn statement(&self, tokens: Vec<TokenWithSpan>, zone: Zone) -> Result<Statement> {
+    fn statement(&self, tokens: Vec<TokenWithSpan>) -> Result<Statement> {
         let mut words = Words::of(&tokens);
         let mut query = with_syntax(tokens)?;
-        let mut needed = vec![];
-        self.add_needed(&query, &mut vec![], &mut needed)?;
-        let nodes = needed.iter().map(|name| self.0[name].nodes).sum();
+        let needed = self.needed(&names_of_tables(&query))?;
         if !needed.is_empty() {
             let mut with = parsed("WITH a AS (SELECT 1) SELECT 1").with.expect("it's there");
             let named = with.cte_tables.pop().expect("there's one");
             with.cte_tables.extend(needed.iter().map(|name| {
-                let View { query, columns, words: own, .. } = &self.0[name];
+                let View { query, columns, words: own, .. } = &self.views[name];
                 words = words.and(*own);
                 let mut named = named.clone();
                 named.alias.name = Ident::with_quote('"', name);
@@ -175,22 +223,38 @@ impl Views {
                 None => query.with = Some(with),
             }
         }
-        depth::while_parsing(nodes, || Statement::of(query, zone, words.file_name && words.filter))
+        Statement::of(query, self.zone, words.file_name && words.filter)
     }
 
-    /// Adds the names of all views that a query needs, each of them after those that it uses itself. `around` are the ones that this query is a part of.
-    fn add_needed(&self, query: &ast::Query, around: &mut Vec<String>, needed: &mut Vec<String>) -> Result<()> {
-        for name in TableNames::of(query).into_iter().map(|name| name.to_lowercase()) {
-            let Some(view) = self.0.get(&name).filter(|_| !needed.contains(&name)) else { continue };
-            if around.contains(&name) {
-                return unsupported(format!("the view `{name}`, because it uses itself"));
+    /// The names of all views that something with these tables needs, each of them after those that it uses itself.
+    fn needed(&self, tables: &[String]) -> Result<Vec<String>> {
+        let mut needed = vec![];
+        // What's left of the tables, and before that, the same for the views that they are a part of.
+        let (mut left, mut around) = (tables.iter(), vec![]);
+        loop {
+            match left.next() {
+                Some(name) if let Some(view) = self.views.get(name).filter(|_| !needed.contains(name)) => {
+                    if around.iter().any(|(_, other)| *other == name) {
+                        return unsupported(format!("the view `{name}`, because it uses itself"));
+                    }
+                    around.push((std::mem::replace(&mut left, view.tables.iter()), name));
+                }
+                Some(_) => {}
+                None => match around.pop() {
+                    Some((others, done)) => {
+                        needed.push(done.clone());
+                        left = others;
+                    }
+                    None => return Ok(needed),
+                },
             }
-            around.push(name);
-            self.add_needed(&view.query, around, needed)?;
-            needed.extend(around.pop());
         }
-        Ok(())
     }
+}
+
+/// In lowercase, as views have the same name whatever the case is.
+fn names_of_tables(query: &ast::Query) -> Vec<String> {
+    TableNames::of(query).into_iter().map(|name| name.to_lowercase()).collect()
 }
 
 /// What's left of a statement.

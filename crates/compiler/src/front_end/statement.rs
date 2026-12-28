@@ -29,7 +29,7 @@ pub struct Statement {
 impl Statement {
     /// For a script that is a single query.
     pub fn new(sql: &str, zone: Zone) -> Result<Statement> {
-        let mut commands = commands(sql, zone)?;
+        let mut commands: Vec<_> = commands(sql, zone)?.into_iter().filter(Command::returns_rows).collect();
         match (commands.pop(), &commands[..]) {
             (Some(Command::Query(statement)), []) => Ok(statement),
             _ => unsupported("anything but a single query here"),

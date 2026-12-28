@@ -77,7 +77,7 @@ use record::Record;
 use s3::S3;
 use schedule::{Budget, BufferPool, Fetched, Stop};
 use sink::Sink;
-use std::{collections::HashMap, io, ops::Range, path::Path, sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering::Relaxed}}};
+use std::{collections::{HashMap, VecDeque}, io, ops::Range, path::Path, sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering::Relaxed}}};
 use union::UnionTable;
 use unnest::UnnestTable;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
@@ -86,6 +86,8 @@ use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 pub enum Error {
     #[error(transparent)]
     Compiler(#[from] compiler::Error),
+    #[error("in {place}: {error}")]
+    View { place: String, error: compiler::Error },
     #[error("there is no table `{0}`")]
     UnknownTable(String),
     #[error("there are no files")]
@@ -415,26 +417,34 @@ impl Engine {
 
     /// Runs a query that can be cancelled from another thread.
     pub fn query_with(&self, sql: &str, cancel: &Cancel) -> Result<QueryResult> {
-        let mut commands = compiler::commands(sql, self.options.time_zone)?;
-        match (commands.pop(), &commands[..]) {
-            (Some(command), []) => self.run_command(command, &mut Opened::new(), cancel),
-            _ => Err(Error::NotASingleQuery),
+        let commands = compiler::commands(sql, self.options.time_zone)?;
+        if commands.iter().filter(|command| command.returns_rows()).count() != 1 {
+            return Err(Error::NotASingleQuery);
         }
+        let mut result = None;
+        self.run_commands(commands, cancel, |only| result = Some(only))?;
+        Ok(result.expect("one of them returns something"))
     }
 
     /// Runs any number of statements, one after the other, until one of them fails. Each result is passed on before the next statement starts. Mistakes in the syntax are
     /// found before the first one starts.
-    pub fn run_all(&self, sql: &str, cancel: &Cancel, mut pass_on: impl FnMut(QueryResult)) -> Result<()> {
-        let mut opened = Opened::new();
-        compiler::commands(sql, self.options.time_zone)?.into_iter().try_for_each(|command| self.run_command(command, &mut opened, cancel).map(&mut pass_on))
+    pub fn run_all(&self, sql: &str, cancel: &Cancel, pass_on: impl FnMut(QueryResult)) -> Result<()> {
+        self.run_commands(compiler::commands(sql, self.options.time_zone)?, cancel, pass_on)
     }
 
-    fn run_command(&self, command: Command, opened: &mut Opened, cancel: &Cancel) -> Result<QueryResult> {
-        with_levels(command.statement().levels(), || match command {
-            Command::Query(statement) => self.run_statement(statement, if self.options.record { Notes::Short } else { Notes::None }, opened, cancel),
-            Command::Describe(statement) => self.describe(&statement, opened, cancel),
-            Command::Explain { statement, runs } => self.explain(statement, runs, opened, cancel),
-        })
+    fn run_commands(&self, commands: Vec<Command>, cancel: &Cancel, mut pass_on: impl FnMut(QueryResult)) -> Result<()> {
+        let mut opened = Opened::new();
+        let mut commands = VecDeque::from(commands);
+        while let Some(command) = commands.pop_front() {
+            let result = with_levels(command.statement().levels(), || match command {
+                Command::Query(statement) => self.run_statement(statement, if self.options.record { Notes::Short } else { Notes::None }, &mut opened, cancel).map(Some),
+                Command::View { place, statement } => self.check_view(place, &statement, &commands, &mut opened, cancel).map(|()| None),
+                Command::Describe(statement) => self.describe(&statement, &mut opened, cancel).map(Some),
+                Command::Explain { statement, runs } => self.explain(statement, runs, &mut opened, cancel).map(Some),
+            })?;
+            result.into_iter().for_each(&mut pass_on);
+        }
+        Ok(())
     }
 
     fn run_statement(&self, statement: Statement, notes: Notes, opened: &mut Opened, cancel: &Cancel) -> Result<QueryResult> {

@@ -12,6 +12,8 @@ use std::{
 };
 
 const FILES: usize = 120;
+/// How often the server is asked to find all of them, as it only returns a few at a time.
+const LISTS: usize = 35;
 /// Rows in each of the small files, which are larger than a usual footer this way.
 const ROWS: usize = 10_000;
 /// Row groups of about 150 KB in one of the files.
@@ -137,6 +139,19 @@ fn several_statements_open_files_once() {
     let mut results = 0;
     engine.run_all(&format!("{SMALL}; SELECT count(*) FROM 's3://bucket/small/*.parquet'; {SMALL}"), &Cancel::new(), |_| results += 1).unwrap();
     assert_eq!((results, server.ranges().len()), (3, FILES));
+    assert!(server.lists.load(SeqCst) < 2 * LISTS);
+}
+
+/// A view that nothing uses only needs one file. Otherwise, its files are opened once, and all of them only if that's needed.
+#[test]
+fn views_open_files_once() {
+    let view = "CREATE VIEW v AS SELECT *, filename AS f FROM 's3://bucket/small/*.parquet'; CREATE VIEW w AS SELECT a, f FROM v";
+    for (then, files) in [("SELECT 1", 1), ("SELECT count(*) FROM w; SELECT max(v) FROM v", FILES), ("SELECT count(*) FROM w WHERE f LIKE '%part-05_.parquet'", 1 + 10)] {
+        let (engine, server) = setup();
+        engine.run_all(&format!("{view}; {then}"), &Cancel::new(), |_| {}).unwrap();
+        assert_eq!(server.ranges().len(), files, "{then}");
+        assert!(server.lists.load(SeqCst) < 2 * LISTS, "{then}");
+    }
 }
 
 #[test]

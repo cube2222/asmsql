@@ -404,9 +404,9 @@ DataFusion has no JSON type.
 | The files have a column `filename` | - | It comes first | - | Like DuckDB |
 | `JOIN ... USING (filename)` | - | Yes | - | No. `ON a.filename = b.filename` works |
 | A mistake in the syntax of the second statement | Nothing runs | The first one runs | Nothing runs | Nothing runs |
-| A view that uses a table that isn't there | An error right away | An error right away | An error right away | An error once something uses the view |
+| A view that uses a table or column that isn't there | An error right away | An error right away | An error right away | An error right away |
 | `CREATE OR REPLACE VIEW v` after a view that uses `v` | That one uses the new `v` | The new one | The old one | The new one |
-| `CREATE OR REPLACE VIEW v AS SELECT a + 1 AS a FROM v` | Error | Error | Uses the old `v` | Error once something uses the view |
+| `CREATE OR REPLACE VIEW v AS SELECT a + 1 AS a FROM v` | Error | Error | Uses the old `v` | Error |
 | `typeof(NULL)` | `pg_typeof` says `unknown` | `"NULL"`, with the quotes | `arrow_typeof` says `Null` | Like DuckDB |
 | `DESCRIBE` | - | Six columns, such as `null`, `key` and `default` | Three columns | `column_name` and `column_type` |
 

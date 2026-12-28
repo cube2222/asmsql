@@ -7,17 +7,29 @@ use crate::{
     Cancel, Engine, Error, FileFormat, LineTable, ParquetTable, Result, Table, found,
     storage::{self, Storage},
 };
-use compiler::{Expr, Facts, Known, Schema, Statement, filters_of_names, grouped};
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use compiler::{Command, Expr, Facts, Known, Schema, Statement, filters_of_names, grouped};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    path::PathBuf,
+    sync::{Arc, OnceLock},
+};
 use tokio::sync::mpsc::unbounded_channel;
 
-/// The tables that earlier statements of the same call have opened, by their names. So files don't have to be found and opened again.
-pub type Opened = HashMap<String, Arc<Table>>;
+/// What earlier statements of the same call have found and opened, by the names of the tables. So they don't have to be found and opened again.
+pub type Opened = HashMap<String, Found>;
 
-enum Found {
+#[derive(Clone)]
+pub enum Found {
     Table(Arc<Table>),
-    /// In the order of their names, and not opened yet.
-    Files { format: FileFormat, files: Vec<File> },
+    Files(Arc<Files>),
+}
+
+/// Files that aren't open yet, except for the first one.
+pub struct Files {
+    format: FileFormat,
+    /// In the order of their names.
+    files: Vec<File>,
+    first: OnceLock<Arc<Table>>,
 }
 
 #[derive(Clone)]
@@ -43,15 +55,12 @@ impl Engine {
             return names.iter().map(|name| self.table(name, opened, cancel)).collect();
         }
         let found = names.iter().map(|name| self.find(name, opened, cancel)).collect::<Result<Vec<_>>>()?;
-        let open = |found: &Found, most: usize| match found {
-            Found::Table(table) => Ok(table.clone()),
-            Found::Files { format, files } => self.open_files(*format, &files[..files.len().min(most)], cancel),
-        };
-        let mut tables = found.iter().map(|found| open(found, 1)).collect::<Result<Vec<_>>>()?;
+        let mut tables = found.iter().map(|found| self.first(found, cancel)).collect::<Result<Vec<_>>>()?;
         // If there's a mistake in the statement, it comes up again later.
         let filters = self.filters_of_names(statement, &tables).unwrap_or_else(|_| vec![vec![vec![]]; names.len()]);
         for (((table, found), uses), name) in tables.iter_mut().zip(&found).zip(filters).zip(names) {
-            let Found::Files { format, files } = found else { continue };
+            let Found::Files(found) = found else { continue };
+            let Files { format, files, .. } = &**found;
             let is_needed = |file: &&File| {
                 let name = file.name();
                 uses.iter().any(|filters: &Vec<Expr>| filters.iter().all(|filter| filter.can_hold_for(name.as_bytes())))
@@ -75,6 +84,14 @@ impl Engine {
         Ok(tables)
     }
 
+    /// The same for a view that's only checked. If no statement after it needs all files of a table, one of them is enough to know the columns.
+    pub(crate) fn tables_of_view(&self, statement: &Statement, later: &VecDeque<Command>, opened: &mut Opened, cancel: &Cancel) -> Result<Vec<Arc<Table>>> {
+        let needs_all = |command: &&Command| command.returns_rows() && !command.statement().has_filters_of_names();
+        let needed: HashSet<&String> = later.iter().filter(needs_all).flat_map(|command| command.statement().tables()).collect();
+        let mut open = |name: &String| if needed.contains(name) { self.table(name, opened, cancel) } else { self.first(&self.find(name, opened, cancel)?, cancel) };
+        statement.tables().iter().map(&mut open).collect()
+    }
+
     /// See [`filters_of_names`](compiler::filters_of_names).
     fn filters_of_names(&self, statement: &Statement, tables: &[Arc<Table>]) -> Result<Vec<Vec<Vec<Expr>>>> {
         // The other files can have anything in them.
@@ -88,9 +105,12 @@ impl Engine {
         Ok(filters_of_names(&|known: &Known| statement.program(&schemas, known), &columns, &self.options.optimizer)?)
     }
 
-    fn find(&self, name: &str, opened: &Opened, cancel: &Cancel) -> Result<Found> {
-        if let Some(table) = self.tables.get(name).or_else(|| opened.get(name)) {
+    fn find(&self, name: &str, opened: &mut Opened, cancel: &Cancel) -> Result<Found> {
+        if let Some(table) = self.tables.get(name) {
             return Ok(Found::Table(table.clone()));
+        }
+        if let Some(found) = opened.get(name) {
+            return Ok(found.clone());
         }
         let unknown = || Error::UnknownTable(name.into());
         let format = FileFormat::of(name).ok_or_else(unknown)?;
@@ -105,7 +125,23 @@ impl Engine {
             return Err(unknown());
         }
         files.sort_by_cached_key(File::name);
-        Ok(Found::Files { format, files })
+        let found = Found::Files(Arc::new(Files { format, files, first: OnceLock::new() }));
+        opened.insert(name.into(), found.clone());
+        Ok(found)
+    }
+
+    /// Only opens the first file, which is enough to know the columns.
+    fn first(&self, found: &Found, cancel: &Cancel) -> Result<Arc<Table>> {
+        match found {
+            Found::Table(table) => Ok(table.clone()),
+            Found::Files(found) => match found.first.get() {
+                Some(table) => Ok(table.clone()),
+                None => {
+                    let table = self.open_files(found.format, &found.files[..1], cancel)?;
+                    Ok(found.first.get_or_init(|| table).clone())
+                }
+            },
+        }
     }
 
     /// Opens all files that a path matches, while others are still being searched for.
@@ -113,12 +149,14 @@ impl Engine {
         let table = if name.starts_with("s3://") && !self.tables.contains_key(name) && !opened.contains_key(name) {
             Arc::new(self.open_s3(name, cancel).map_err(|error| if matches!(error, Error::NoFiles) { Error::UnknownTable(name.into()) } else { error })?)
         } else {
-            match self.find(name, opened, cancel)? {
-                Found::Table(table) => return Ok(table),
-                Found::Files { format, files } => self.open_files(format, &files, cancel)?,
+            let found = self.find(name, opened, cancel)?;
+            match &found {
+                Found::Table(table) => return Ok(table.clone()),
+                Found::Files(files) if files.files.len() == 1 => self.first(&found, cancel)?,
+                Found::Files(files) => self.open_files(files.format, &files.files, cancel)?,
             }
         };
-        opened.insert(name.into(), table.clone());
+        opened.insert(name.into(), Found::Table(table.clone()));
         Ok(table)
     }
 

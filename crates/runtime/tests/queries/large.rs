@@ -3,7 +3,7 @@
 
 use crate::common::*;
 use compiler::Error;
-use runtime::{Engine, MemoryColumn, MemoryTable, Value};
+use runtime::{Cancel, Engine, MemoryColumn, MemoryTable, QueryResult, Value};
 
 /// A table `t` with 6,000 rows: the numbers `x`, as text in `s`, and `y`, which is null for each tenth one.
 fn with_table() -> Engine {
@@ -22,9 +22,12 @@ fn chain(count: usize, between: &str, part: impl Fn(usize) -> String) -> String 
 }
 
 fn number(engine: &Engine, sql: &str) -> Result<i64, String> {
-    let result = engine.query(sql).map_err(|error| error.to_string())?;
-    let Some(Some(Value::Integer(number))) = result.rows.iter().next().and_then(|mut row| row.next()) else { panic!("{sql:.200} has another result") };
-    Ok(number)
+    engine.query(sql).map(|result| number_of(&result)).map_err(|error| error.to_string())
+}
+
+fn number_of(result: &QueryResult) -> i64 {
+    let Some(Some(Value::Integer(number))) = result.rows.iter().next().and_then(|mut row| row.next()) else { panic!("the result isn't a single number") };
+    number
 }
 
 fn is_too_deep(engine: &Engine, sql: &str) -> bool {
@@ -110,6 +113,64 @@ fn deep_expressions() {
         assert_eq!(number(&engine, &sql), Ok(expected), "{sql:.200}");
     }
     assert!(is_too_deep(&engine, &(0..400).fold("SELECT x FROM t".into(), |inner, _| format!("SELECT x FROM ({inner}) AS q"))));
+}
+
+/// The same in views, and in statements about others.
+#[test]
+fn deep_expressions_in_scripts() {
+    let engine = with_table();
+    let sum = |count: usize| chain(count, " + ", |_| "x".into());
+    let scripts: [(&str, &dyn Fn(usize) -> String); 6] = [
+        ("a view", &|count| format!("CREATE VIEW v AS SELECT {} AS s FROM t WHERE x < 5; SELECT sum(s) FROM v", sum(count))),
+        ("views of others", &|count| format!("CREATE VIEW v AS SELECT x, {} AS s FROM t; CREATE VIEW w AS SELECT s + {} - s AS s FROM v WHERE x < 5; SELECT sum(s) FROM w", sum(count), sum(count - 2))),
+        ("an unused view", &|count| format!("CREATE VIEW v AS SELECT {} AS s FROM t; SELECT 5", sum(count))),
+        ("EXPLAIN", &|count| format!("EXPLAIN SELECT {} FROM t WHERE {} < 5", sum(count), sum(count))),
+        ("EXPLAIN ANALYZE", &|count| format!("EXPLAIN ANALYZE SELECT {} FROM t WHERE {} < 5", sum(count), sum(count))),
+        ("DESCRIBE", &|count| format!("DESCRIBE SELECT {} AS s FROM t", sum(count))),
+    ];
+    for (name, script) in scripts {
+        let result = engine.query(&script(900)).unwrap_or_else(|error| panic!("{name}: {error}"));
+        assert!(!result.rows.is_empty(), "{name}");
+        for count in [1100, 10_000, 100_000] {
+            assert!(is_too_deep(&engine, &script(count)), "{count} levels in {name}");
+        }
+    }
+    assert_eq!(number(&engine, &scripts[0].1(900)), Ok(9000));
+    assert_eq!(number(&engine, &scripts[1].1(900)), Ok(8980));
+    let long = chain(10_000, " OR ", |i| format!("x = {}", 2 * i));
+    assert_eq!(number(&engine, &format!("CREATE VIEW v AS SELECT * FROM t WHERE {long}; CREATE VIEW w AS SELECT * FROM v WHERE {long}; SELECT count(*) FROM w WHERE {long}")), Ok(3000));
+    // With `filename`, a part of the statement is planned with a single file before the others are opened.
+    let directory = Directory::new("deep-file-names");
+    for i in 0..3 {
+        std::fs::write(directory.0.join(format!("part_{i}.csv")), format!("x\n{i}\n")).unwrap();
+    }
+    let files = format!("'{}/part_*.csv'", directory.0.display());
+    let filters: [(&str, &dyn Fn(usize) -> String); 3] = [
+        ("text", &|count| format!("length(filename || {}) > 0 AND filename LIKE '%_1.csv'", chain(count, " || ", |i| format!("'{i}'")))),
+        ("functions", &|count| format!("{}filename{} LIKE '%_1.csv'", "lower(".repeat(count), ")".repeat(count))),
+        ("NOT", &|count| format!("{}filename LIKE '%_1.csv'{}", "NOT (".repeat(count), ")".repeat(count))),
+    ];
+    for (name, filter) in filters {
+        let query = |count: usize| format!("SELECT sum(x) FROM {files} WHERE {}", filter(count));
+        assert_eq!(number(&engine, &query(900)), Ok(1), "{name}");
+        assert!([1100, 10_000, 100_000].into_iter().all(|count| is_too_deep(&engine, &query(count))), "{name}");
+    }
+    assert_eq!(number(&engine, &format!("SELECT sum(x) FROM {files} WHERE {} OR filename LIKE '%_2.csv'", chain(300, " OR ", |i| format!("filename LIKE '%x{i}'")))), Ok(2));
+}
+
+/// Many statements at once, and views that use each other.
+#[test]
+fn long_scripts() {
+    let engine = with_table();
+    let mut results = vec![];
+    engine.run_all(&chain(1000, "; ", |i| format!("SELECT {i} AS a")), &Cancel::new(), |result| results.push(number_of(&result))).unwrap();
+    assert_eq!(results, (0..1000).collect::<Vec<i64>>());
+    // Each one uses the one before, or all of them the same one.
+    let chained = |count: usize| format!("CREATE VIEW v0 AS SELECT x FROM t WHERE x = 7; {}", chain(count, "", |i| format!("CREATE VIEW v{} AS SELECT x + 1 AS x FROM v{i}; ", i + 1)));
+    assert_eq!(number(&engine, &format!("{} SELECT x FROM v500", chained(500))), Ok(507));
+    assert_eq!(number(&engine, &format!("CREATE VIEW v AS SELECT x FROM t WHERE x = 7; {} SELECT x FROM v499", chain(500, "", |i| format!("CREATE VIEW v{i} AS SELECT x + {i} AS x FROM v; ")))), Ok(506));
+    // Nothing goes through a chain with functions that call themselves before the number of levels is known.
+    assert_eq!(number(&engine, &format!("{} SELECT 5", chained(1000))), Ok(5));
 }
 
 /// The arguments of `coalesce` are within each other. Nothing may take memory for the square of how many there are, which would be more than 10 GB here.

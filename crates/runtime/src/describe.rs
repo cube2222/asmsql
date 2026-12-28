@@ -1,18 +1,22 @@
-//! Statements about others: `DESCRIBE` returns the columns of a result, without running anything, and `EXPLAIN` says how a query runs.
+//! Statements about others: `DESCRIBE` returns the columns of a result, without running anything, and `EXPLAIN` says how a query runs. `CREATE VIEW` only
+//! looks for mistakes.
 
 use crate::{
-    Cancel, Compiled, Engine, JoinedRows, Note, QueryMemory, QueryResult, Result,
+    Cancel, Compiled, Engine, Error, JoinedRows, Note, QueryMemory, QueryResult, Result,
     find::Opened,
     program::{Execution, Notes},
     record::{Record, in_ms},
 };
-use compiler::{Known, Program, Statement, grouped};
-use std::{
-    sync::Arc,
-    time::Instant,
-};
+use compiler::{Command, Known, Program, Statement, grouped};
+use std::{collections::VecDeque, sync::Arc, time::Instant};
 
 impl Engine {
+    /// Looks for mistakes in a view, such as columns that aren't there, without running anything. `later` are the statements after it. See [`Command::View`].
+    pub(crate) fn check_view(&self, place: String, statement: &Statement, later: &VecDeque<Command>, opened: &mut Opened, cancel: &Cancel) -> Result<()> {
+        let schemas: Vec<_> = self.tables_of_view(statement, later, opened, cancel)?.iter().map(|table| table.schema()).collect();
+        statement.program(&schemas, &Known::default()).map(|_| ()).map_err(|error| Error::View { place, error })
+    }
+
     pub(crate) fn describe(&self, statement: &Statement, opened: &mut Opened, cancel: &Cancel) -> Result<QueryResult> {
         let schemas: Vec<_> = self.tables_of(statement, opened, cancel)?.iter().map(|table| table.schema()).collect();
         let Program { queries, root, .. } = statement.program(&schemas, &Known::default())?;

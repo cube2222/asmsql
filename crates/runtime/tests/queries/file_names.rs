@@ -87,6 +87,9 @@ fn other_files_stay_closed() {
             // Two uses of the same table need different ones.
             (format!("SELECT count(*) FROM {all} WHERE filename LIKE '%2021%' UNION ALL SELECT count(*) FROM {all} WHERE filename LIKE '%2023%'"), "2 of 5"),
             (format!("SELECT id FROM {all} WHERE filename = 'nothing'"), "0 of 5"),
+            // A view is checked with the first file, also if nothing uses it.
+            (format!("CREATE VIEW v AS SELECT *, filename AS f FROM {all}; SELECT count(*) FROM v WHERE f LIKE '%2021%'"), "1 of 5"),
+            (format!("CREATE VIEW v AS SELECT * FROM {all}; SELECT count(*) FROM {all} WHERE filename LIKE '%_202%'"), "4 of 5"),
         ] {
             // Looking for the columns opens the first one, which isn't broken.
             assert_eq!(opened(&engine, &sql).as_deref(), Some(files), "{sql}");
@@ -96,10 +99,12 @@ fn other_files_stay_closed() {
             format!("SELECT count(*) FROM {all} WHERE filename LIKE '%2021%' OR id = 5"),
             format!("SELECT count(*) FROM {one} b LEFT JOIN {all} a ON a.id = b.id WHERE a.filename IS NULL"),
             format!("SELECT count(*) FROM {all} WHERE filename LIKE '%2021%' UNION ALL SELECT count(*) FROM {all}"),
+            format!("CREATE VIEW v AS SELECT filename AS f FROM {all}; SELECT count(*) FROM v"),
         ] {
             // The other formats only notice it if a query needs something of that line.
             assert!(format != "parquet" || engine.query(&sql).is_err(), "{sql} needs all files");
         }
+        engine.query(&format!("CREATE VIEW v AS SELECT * FROM {all}; SELECT 1")).unwrap();
     }
 }
 

@@ -102,6 +102,8 @@ fn in_joins() {
     let mixed = union("SELECT k, x, s, 'left' AS side, id FROM a + SELECT m, NULL, upper(s), 'right', id * 2 FROM b + SELECT 3, k, 'x', NULL, 7 FROM c WHERE id < 20");
     let filtered = union("SELECT k, x, id FROM a WHERE x > 5 AND s <> 'x' + (SELECT m, y, id FROM b WHERE y > 10 ORDER BY id LIMIT 30) + SELECT k, count(*), min(id) FROM c GROUP BY k");
     let nested = "(SELECT k + 1 AS k, x, id FROM (SELECT k, x, id FROM a UNION ALL SELECT m, x, id FROM b WHERE x < 20) AS t WHERE x > 0 UNION ALL SELECT k, x, id FROM c) AS u";
+    // Functions of text, whose results are stored with fewer bits than these types have.
+    let lengths = union("SELECT length(s) AS n, strpos(s, 'o') AS o, s LIKE '%t%' AS b, id FROM a + SELECT x, y, x > 5, id FROM b + SELECT length(upper(s) || 'a'), length(s), NULL, id * 2 FROM c WHERE k > 2");
     let json = union("SELECT k, '{\"a\": 5, \"b\": \"one\"}'::JSON AS j FROM a + SELECT m, ('{\"a\": ' || id || ', \"b\": \"' || k || '\"}')::JSON FROM b");
     let mut queries = vec![
         format!("SELECT d.id, u.x, u.s, u.side FROM d JOIN {mixed} ON u.k = d.k"),
@@ -109,6 +111,9 @@ fn in_joins() {
         format!("SELECT u.side, count(*), count(u.x), max(u.s) FROM d JOIN {mixed} ON u.k = d.k AND u.x < d.x GROUP BY u.side"),
         format!("SELECT d.id, u.s FROM d JOIN {mixed} ON u.s = d.s AND u.side IS NOT NULL"),
         format!("SELECT count(*), sum(u.x) FROM d JOIN {mixed} ON upper(u.side) = upper(d.s) OR u.k = d.m"),
+        format!("SELECT d.id, u.n, u.o, u.b, u.id FROM d JOIN {lengths} ON u.n = d.k"),
+        format!("SELECT d.id, u.n, u.o, u.b, u.id FROM {lengths} LEFT JOIN d ON u.o = d.k AND u.b"),
+        format!("SELECT u.n, u.o, u.b, u.id FROM {lengths} WHERE u.n IN (SELECT k FROM d) OR u.o NOT IN (SELECT id FROM d)"),
         format!("SELECT d.k, u.j->>'a', u.j->>'b' FROM d JOIN {json} ON u.k = d.k WHERE (u.j->>'a')::INTEGER > 3"),
         // Functions of text that's calculated: some find nothing, and others return a number and whether something is wrong.
         format!("SELECT d.k, u.j->>'c', u.j->'a', length(u.j->>'b') FROM d JOIN {json} ON u.k = d.k WHERE u.j->>'d' IS NULL"),

@@ -47,10 +47,13 @@ impl SideScan {
             // If it's a function of another function, that one is a column as well.
             let functions = std::iter::successors(Some(column), |column| column.of.map(|of| &scan.columns[of])).filter_map(|column| column.function.clone());
             let functions: Vec<_> = functions.collect();
-            let is_scanned = value.is_like_column();
-            if is_scanned {
-                let value = functions.into_iter().rev().fold(value, |value, function| Expr::of_text(function, value));
-                return Some(SideColumn::Scanned(table.column(&value)));
+            if value.is_like_column() {
+                let value = functions.into_iter().rev().fold(value.clone(), |value, function| Expr::of_text(function, value));
+                let position = table.column(&value);
+                // Functions of text can store their results with fewer bits than the type of the column has, such as `length`.
+                if table.columns[position].ty == column.ty {
+                    return Some(SideColumn::Scanned(position));
+                }
             }
             let ty = side.columns[column.number].ty.stored();
             Some(SideColumn::Calculated(table.key_rows(&[&value], &known), ty))

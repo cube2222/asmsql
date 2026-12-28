@@ -1167,6 +1167,10 @@ fn tables_that_use_the_ones_before() {
         "SELECT a.id, s.x, t.y FROM a, LATERAL (SELECT a.x + 1 AS x) AS s, LATERAL (SELECT s.x * 2 AS y) AS t".into(),
         "SELECT a.k, sum(s.n) FROM a, LATERAL (SELECT count(*) AS n FROM b WHERE b.k = a.k) AS s GROUP BY a.k HAVING sum(s.n) > 2".into(),
         "SELECT a.id, s.id FROM a JOIN c ON a.k = c.k, LATERAL (SELECT id FROM b WHERE b.k = c.k AND b.m = a.m) AS s".into(),
+        // The innermost one uses the table before it, and also the outermost query. In between, there's one that could be a part of the query around it.
+        "SELECT id FROM a WHERE EXISTS (SELECT * FROM b, LATERAL (SELECT c.x FROM c, LATERAL (SELECT max(d.x) AS x FROM d WHERE d.m = c.m AND d.x < a.x) AS u WHERE u.x > c.x) AS v WHERE v.x = b.x)".into(),
+        "SELECT id, (SELECT count(*) FROM b, LATERAL (SELECT c.x FROM c, LATERAL (SELECT x FROM d WHERE d.m = c.m AND d.x < a.x ORDER BY x, id LIMIT 1) AS u) AS v WHERE v.x = b.x) FROM a".into(),
+        "SELECT id, (SELECT count(*) FROM b, (SELECT c.x FROM c JOIN LATERAL (SELECT max(d.x) AS x FROM d WHERE d.m = c.m AND d.x < a.x) AS u ON u.x = c.k) AS v WHERE v.x = b.x) FROM a".into(),
     ]);
     compare_fixed("lateral", &queries.iter().map(String::as_str).collect::<Vec<_>>());
 }

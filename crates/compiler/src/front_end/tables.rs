@@ -19,7 +19,7 @@ use super::{
     outside::{self, is_name, names},
     recursion::{self, Named, NamedRows, RoundOf},
     star::{Listed, Star},
-    subqueries::{self, Around, EarlyFilter, Further, Outer},
+    subqueries::{self, Around, Context, EarlyFilter, Further, Outer},
     types, unnest::{self, Unnest}, unsupported, walk::walk_mut,
     as_of, values::Rows,
 };
@@ -166,6 +166,11 @@ impl<'a> FromClause<'a> {
     pub fn is_inner(&self) -> bool {
         self.parts.iter().all(|part| part.is_inner())
     }
+
+    /// Whether a subquery in there uses the tables before it, and also some of these names from outside.
+    fn uses_tables_and(&self, outside: &[ast::Expr], context: &Context) -> bool {
+        self.parts.iter().any(|part| part.uses_tables_and(outside, context))
+    }
 }
 
 impl<'a> Joined<'a> {
@@ -201,6 +206,15 @@ impl<'a> Joined<'a> {
     fn is_inner(&self) -> bool {
         let of = |source: &Source| if let SourceKind::Joined(joined) = &source.of { joined.is_inner() } else { true };
         of(&self.first) && self.joins.iter().all(|join| join.kind.is_none() && of(&join.table))
+    }
+
+    fn uses_tables_and(&self, outside: &[ast::Expr], context: &Context) -> bool {
+        let of = |source: &Source| match &source.of {
+            SourceKind::Subquery { query, is_named: false, .. } => context.is_about_both(query, outside),
+            SourceKind::Joined(joined) => joined.uses_tables_and(outside, context),
+            _ => false,
+        };
+        of(&self.first) || self.joins.iter().any(|join| of(&join.table))
     }
 
     /// `before` are those before it in `FROM`, which are combined with these. `is_inner` says whether all joins in `FROM` are.
@@ -712,10 +726,7 @@ impl<'a> Source<'a> {
                 let (origin, schema) = context.table(name);
                 inputs.add_table(origin, schema.clone())
             }
-            // One that depends on the query around it can only be merged if nothing keeps rows without a match.
-            SourceKind::Subquery { query, body, .. }
-                if !(is_inner && body.about_rows().is_some_and(|clauses| clauses.from.is_inner() && !clauses.has_subqueries())) && context.depends(query, body, around)? =>
-            {
+            SourceKind::Subquery { query, body, .. } if context.depends(query, body, around)? && !(is_inner && can_merge_dependent(query, body, around)?) => {
                 context.dependent_table(query, body, inputs, around)?
             }
             // Whether a join runs for each use of a name depends on what these uses need.
@@ -821,6 +832,13 @@ impl<'a> Source<'a> {
         columns.supported.iter_mut().zip(&self.columns).for_each(|(column, name)| column.name = name.clone());
         Ok(Tables { tables: vec![Table { name: self.name.clone(), columns, merged: BTreeSet::new(), shown: BTreeMap::new() }], tree })
     }
+}
+
+/// Whether a subquery that depends on the query around it can become a part of the one that it's in. That's not possible if something keeps rows without a match. And
+/// if it has a subquery of its own that needs the values of the outer rows for each row of a table, they have to be there before that table.
+fn can_merge_dependent(query: &ast::Query, body: &Body, around: Around) -> Result<bool> {
+    let Some(clauses) = body.about_rows().filter(|clauses| clauses.from.is_inner() && !clauses.has_subqueries()) else { return Ok(false) };
+    Ok(!clauses.from.uses_tables_and(&around.context.outer_names(query, body, around)?, around.context))
 }
 
 fn columns_with(names: Vec<String>, columns: Vec<Expr>) -> Columns {

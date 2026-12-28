@@ -1051,7 +1051,7 @@ impl<'a> Context<'a> {
     }
 
     /// The names that such a subquery uses from the outer rows. Each row of a round belongs to some of their values, so it uses these as well.
-    fn outer_names(&self, query: &ast::Query, body: &Body, around: Around) -> Result<Vec<ast::Expr>> {
+    pub fn outer_names(&self, query: &ast::Query, body: &Body, around: Around) -> Result<Vec<ast::Expr>> {
         let mut names: Vec<ast::Expr> = self.look(query, body, &mut NoColumns(around))?.outer.iter().map(|used| used.name.clone()).collect();
         for (name, _) in body.last_rounds().iter().flat_map(|round| self.round(round.id()).values.clone()).flat_map(|values| values.names) {
             if !names.contains(&name) {
@@ -1059,6 +1059,13 @@ impl<'a> Context<'a> {
             }
         }
         Ok(names)
+    }
+
+    /// Whether a subquery in `FROM` uses some of these names, and also others. Somebody has to have looked at the query that it's in.
+    pub fn is_about_both(&self, query: &ast::Query, names: &[ast::Expr]) -> bool {
+        let state = self.state.borrow();
+        let is_one = |used: &Used| names.contains(&seen_from_outside(&used.name));
+        state.looks.get(&id(query)).is_some_and(|look| look.outer.iter().any(is_one) && !look.outer.iter().all(is_one))
     }
 
     /// From now on, this is what a round of a recursion is like.

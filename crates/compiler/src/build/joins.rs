@@ -4,7 +4,7 @@ use super::{RunningKey, Table, filter::{column, conditions, narrow}, links::{Cop
 use crate::{
     Bounds, Column, ColumnSource, Comparison, Error, Estimate, Expr, ExprKind, Facts, Finished, Joins, Keeps, KeyCondition, KeyRows, KeyValues, Lookup, PairFilter,
     PipelineColumn, Pipelines, Result, Scan, Stage, TextCondition, Type,
-    optimizer::joins::{ByRow, ColumnOf, JoinTable, Running, find, plan_over, without_failing},
+    optimizer::joins::{ByRow, ColumnOf, JoinTable, find, plan_over, without_failing},
 };
 use std::borrow::Cow;
 
@@ -144,7 +144,10 @@ impl Joins {
         });
         let build_over = |facts: Facts| match running {
             Some((running, RunningStage { descending, .. })) => {
-                let facts = self.facts_of_running(running, facts, finished);
+                let mut facts = facts;
+                self.are_missing_for_rows_of(running, &mut facts);
+                let rows = facts.columns.iter_mut().zip(&self.columns).filter(|(_, of)| matches!(of, ColumnOf::Row(_)));
+                rows.for_each(|(column, _)| column.bounds.max = find(running.table, finished).rows.saturating_sub(1) as i64);
                 Pipelines::with_running(&plan_over(&running.rest, facts, std::iter::empty()), hash_mask, Some(RunningKey { key: running.key, descending }))
             }
             None => Pipelines::new(&plan_over(by_row.map_or(&self.rest, |by_row| &by_row.groups), facts, left_for_the_end.iter().cloned()), hash_mask),
@@ -218,18 +221,6 @@ impl Joins {
         let rows = by_row.tables.iter().enumerate().map(|(number, rows)| (rows.table, table.column(&Expr::column(number, Type::Int32)))).collect();
         let scan = Scan { enough: pipelines.scan.enough, can_end_early: pipelines.scan.can_end_early, ..table.scan() };
         Ok(Fetching { scan, pipelines, sources, rows })
-    }
-
-    /// All other tables have no row for the rows of that table on their own.
-    fn facts_of_running(&self, running: &Running, mut facts: Facts, finished: &[Finished]) -> Facts {
-        for (column, of) in facts.columns.iter_mut().zip(&self.columns) {
-            match of {
-                ColumnOf::Table(table) if *table != running.table => column.bounds.nullable = true,
-                ColumnOf::Row(table) => column.bounds.max = find(*table, finished).rows.saturating_sub(1) as i64,
-                _ => {}
-            }
-        }
-        facts
     }
 
     /// Where each column of joined rows comes from, given the scan of the last table and what it knows about links.

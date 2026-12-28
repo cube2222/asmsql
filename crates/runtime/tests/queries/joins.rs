@@ -1096,10 +1096,16 @@ fn aggregates_over_ranges() {
             let aggregates = ["sum(t.v)", "count(*)", "count(t.l)", "min(t.l)", "max(t.s)", "min(t.t)", "avg(t.m)", "sum(t.l)", "max(t.day)", "stddev(t.v)", "min(t.v) + count(*)", "sum(t.f)"];
             // If they also need the outer row, there's no way around the pairs.
             let of_both = [format!("sum(t.v + o.{own})"), format!("max(t.v - o.{own})"), format!("count(t.l > o.{own})")];
-            let mut aggregate = || if random.below(5) == 0 { &of_both[random.below(3)][..] } else { *random.pick(&aggregates) };
+            // Each row of the first table also comes once on its own, and then all others have to be null.
+            let (third, of_third) = (if random.below(4) == 0 { format!(" JOIN {} AS u ON u.v = t.v", random.pick(&NAMES)) } else { String::new() }, ["sum(u.l)", "count(u.v)", "max(u.i)"]);
+            let mut aggregate = || match random.below(5) {
+                0 => &of_both[random.below(3)][..],
+                1 | 2 if !third.is_empty() => *random.pick(&of_third),
+                _ => *random.pick(&aggregates),
+            };
             let (a, b) = (aggregate(), aggregate());
             let on = conditions.join(" AND ");
-            let from = format!("FROM {inner} AS t");
+            let from = format!("FROM {inner} AS t{third}");
             match random.below(5) {
                 0 => format!("SELECT o.v, (SELECT {a} {from} WHERE {on}) AS x FROM {outer} AS o"),
                 1 => format!("SELECT o.v, (SELECT {a} {from} WHERE {on} HAVING count(*) > 2) AS x FROM {outer} AS o WHERE o.v % 7 > 0"),
@@ -1119,7 +1125,7 @@ fn aggregates_over_ranges() {
                     let from = if random.below(2) == 0 { format!("{outer} AS o") } else { format!("(SELECT DISTINCT {columns} FROM {outer} AS o) AS o") };
                     // Without a condition, there must be no group for a row that has no match at all.
                     let having = if random.below(2) == 0 { String::new() } else { format!(" HAVING count(*) > {}", 1 + random.below(3)) };
-                    format!("SELECT {keys}, {a}, {b} FROM {from} JOIN {inner} AS t ON {on} GROUP BY {keys}{having}")
+                    format!("SELECT {keys}, {a}, {b} FROM {from} JOIN {inner} AS t ON {on}{third} GROUP BY {keys}{having}")
                 }
             }
         }).collect();

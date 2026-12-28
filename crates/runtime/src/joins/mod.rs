@@ -359,7 +359,9 @@ impl<'a> Run<'a> {
         let without_match = |kept: Kept| if let Kept::Match(table) = kept { find(&self.stored, table).no_match() } else { 0 };
         let columns = shared.columns.iter().map(|(_, kept)| (*kept, without_match(*kept))).collect();
         let width = plan.key.width - plan.order.is_some() as usize;
-        let layout = Layout { width, texts: &plan.key.texts, columns, can_be_missing: joins.can_be_missing(stage.table), only_keys: plan.only_keys };
+        // For aggregates over ranges, each row of one table also comes on its own, without any of the others.
+        let comes_alone = joins.running.as_ref().is_some_and(|running| running.table != stage.table);
+        let layout = Layout { width, texts: &plan.key.texts, columns, can_be_missing: joins.can_be_missing(stage.table) || comes_alone, only_keys: plan.only_keys };
         let mut table = StoredTable::new(rows, &layout, &engine.options, memory, cancel)?;
         table.is_needed |= joins.needs_presence(stage.table);
         let columns = table.columns.iter().map(|(number, column)| (*number, column.bounds)).collect();

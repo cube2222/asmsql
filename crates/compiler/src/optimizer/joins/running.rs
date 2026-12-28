@@ -11,8 +11,8 @@
 //! Every row of `v` needs a group for that, even if nothing was added to it. That's why they also come on their own after all pairs, with
 //! nulls for all other tables. The groups are numbered by the rows of `v`, and one without any pair up to it isn't in the result.
 
-use super::{ColumnOf, Joins, find};
-use crate::{Aggregate, Comparison, Expr, ExprKind, Finished, Plan, Stage, Type};
+use super::{ColumnOf, Joins, find, plan_over};
+use crate::{Aggregate, Comparison, Expr, ExprKind, Facts, Finished, Pipelines, Plan, Result, Stage, Type, build::RunningKey};
 use std::collections::BTreeSet;
 
 /// A query that can run like this.
@@ -28,12 +28,25 @@ pub struct Running {
 
 impl Joins {
     /// Finds out whether a query is like that, and adds the columns that it needs then.
-    pub(super) fn with_running(mut self) -> Joins {
+    pub(super) fn with_running(mut self, hash_mask: u32) -> Result<Joins> {
         if let Some(running) = self.running() {
             self.columns.extend([ColumnOf::Row(running.table), ColumnOf::Pair]);
+            // It can need more of the other tables, because their columns are null for the rows on their own. For example, `count(t.x)` isn't just the number of rows.
+            let mut facts = self.facts(true);
+            self.are_missing_for_rows_of(&running, &mut facts);
+            let key = RunningKey { key: running.key, descending: false };
+            let pipelines = Pipelines::with_running(&plan_over(&running.rest, facts, std::iter::empty()), hash_mask, Some(key))?;
+            let is_of_table = |column: &usize| matches!(self.columns.get(*column), Some(ColumnOf::Table(_)));
+            self.needed.extend(pipelines.scan.columns.iter().map(|column| column.number).filter(is_of_table));
             self.running = Some(running);
         }
-        self
+        Ok(self)
+    }
+
+    /// All other tables have no row for the rows of that table on their own.
+    pub(crate) fn are_missing_for_rows_of(&self, running: &Running, facts: &mut Facts) {
+        let is_of_others = |of: &ColumnOf| matches!(of, ColumnOf::Table(table) if *table != running.table);
+        facts.columns.iter_mut().zip(&self.columns).filter(|(_, of)| is_of_others(of)).for_each(|(column, _)| column.bounds.nullable = true);
     }
 
     fn running(&self) -> Option<Running> {

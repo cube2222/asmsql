@@ -176,9 +176,54 @@ As written, each result is a text of its own that's made for all rows. We only c
 
 The queries with 25 and 100 results read `orders`, and all others `lineitem`. (Graviton5 with 8 cores, 2026-12-28)
 
-**A pattern of `LIKE` that's in a column,** such as `%abc%`, took 125 ns per text of 15 bytes with a simple matcher in Rust that asks for memory for each row. A generated kernel that splits it at each `%` takes 12.6, and DuckDB's matcher in C++ 10. For texts of 48 bytes with a name from another table, it's 7.4 and 36.5 ns, because our search compares 64 places at once. (One core of a Graviton5, 2026-12-28, more in the [workdoc](../workdocs/calculated-patterns.md))
-
 **Searching a whole page at once** for `LIKE '%google%'` was only about 8% faster than text by text. (M4, 2026-12-23)
+
+## Patterns that are calculated
+
+Such as `path NOT LIKE '%,' || id || ',%'`, or `s ~ p` with a pattern from another table. Of the 4,717 SQLStorm queries that we may read, 17 have such a `LIKE`. All of them look for a value of another table anywhere in a text. None uses `~`. We finish 16 of the 17, and the last one isn't supported because of its recursion.
+
+**What others do:**
+
+| | A calculated `LIKE` | A calculated regular expression |
+|---|---|---|
+| [DuckDB](https://github.com/duckdb/duckdb/blob/main/src/function/scalar/string/like.cpp) | A general matcher for each row | [Compiled again for each row](https://github.com/duckdb/duckdb/blob/main/src/function/scalar/string/regexp.cpp) |
+| [PostgreSQL](https://github.com/postgres/postgres/blob/master/src/backend/utils/adt/like_match.c) | A general matcher for each row | [The last 32](https://github.com/postgres/postgres/blob/master/src/backend/utils/adt/regexp.c) are kept |
+| DataFusion, with [arrow-rs](https://github.com/apache/arrow-rs/blob/main/arrow-string/src/like.rs) | Looks at the shape again when the pattern changes, and keeps one | [All of a batch](https://github.com/apache/arrow-rs/blob/main/arrow-string/src/regexp.rs) are kept |
+| [ClickHouse](https://github.com/ClickHouse/ClickHouse/blob/master/src/Functions/MatchImpl.h) | `%text%` is a search, others are regular expressions | [1,000 are kept](https://github.com/ClickHouse/ClickHouse/blob/master/src/Functions/Regexps.h) while a function runs |
+
+**For `LIKE`, we use what the constants say while planning.** There's one kernel for the shape, and each piece between two `%` is put together as a text. Values with a `%` are split by the same kernel. (`text/calculated_like.rs`) A value that ends with a backslash changes what the constant after it means, as in `x || '\a'` or `x || '%%'`. We got both wrong at first.
+
+**Per text of 15 bytes on one core,** without reading the columns, and the whole query on 8 cores. (Graviton5, 2026-12-28)
+
+| | Ours | DuckDB | 8 cores, in ms |
+|---|---|---|---|
+| `LIKE '%,' \|\| id \|\| ',%'` | 14.3 ns | 35.6 ns | 21 and 60 |
+| `LIKE a \|\| '%'` | 1.2 | 4.4 | 16 and 55 |
+| `LIKE '%' \|\| w \|\| '%'`, every tenth value has a `%` | 6.4 | 10.0 | 16 and 43 |
+| The same with `'%_'` at the start, which plain Rust does | 21.8 | 21.2 | 27 and 52 |
+| The whole pattern is in a column, as `%abc%` | 12.6 | **10.0** | 20 and 43 |
+| `ILIKE '%' \|\| w \|\| '%'` | 11.1 | 58.0 | 24 and 71 |
+| Join of 1M texts with 25 names | 5.2 | 9.2 | 23 and 40 |
+| The same with 1.5M texts of 48 bytes | 7.4 | 36.5 | 60 and 249 |
+| Join of 100,000 texts with 1,000 names | 7.0 | 14.4 | 108 and 209 |
+| `~` with 10 patterns from a column | 33.4 | 3,819 | 8 and 489 |
+| 256 patterns | 63.2 | 2,223 | 16 and 264 |
+| 4,096 patterns | 126.4 | 1,853 | 30 and 217 |
+| Another pattern for each row | 2,578 | 4,263 | 356 and 621 |
+| `regexp_extract` with 10 patterns | 45.8 | 3,353 | 9 and 440 |
+| `regexp_replace` with 10 patterns | 53.2 | 3,411 | 10 and 413 |
+| Join of 1M texts with 25 patterns | 35.5 | More than 1,500 | 118 and 26,924 |
+| Join of 100,000 texts with 1,000 patterns | 105.0 | Not measured | 1,500 |
+| For comparison, `~` with a constant | 0.7 | 50.0 | 3 and 17 |
+
+DuckDB's join with 25 patterns ran while the machine was busy with other work.
+
+- **A simple matcher in Rust took 125 ns** for `%abc%`, mostly because it asked for memory for each row.
+- **Putting `',' || id || ','` together** takes about 8 of the 14.3 ns. Comparing its parts directly could save some of that.
+- **A kernel for each pattern of `LIKE` isn't worth it.** At best, it would be about twice as fast. That's how long the same patterns take as constants in one query: 141 instead of 276 ms for 25 names and texts of 48 bytes, and 356 instead of 690 for 100 names. Generating the kernels comes on top, about 50 µs for each.
+- **For regular expressions, it is.** Reading a pattern and running it once takes 2.6 µs, and generating its kernel 40 to 110. So it first runs as it is, and gets a kernel after 10,000 steps, which should take about as long as generating one. (`crates/runtime/src/patterns.rs`) With a limit of 5,000 to 40,000 steps, times differed by less than 25%. With 2,500, 4,096 patterns took twice as long.
+- **1,000 kernels that take turns are slow,** 105 ns for each text instead of about 35 with 25. Our guess is that their code doesn't fit into the first cache.
+- **Searching for all patterns of another table at once,** such as with Aho-Corasick, would be one pass over each text instead of one for each pattern. With 1,000 names, a text takes 7 µs now. If one pass took 50 to 100 ns, which is a guess, that would be about 100 times as fast. Not tried.
 
 ## JSON values of another type
 

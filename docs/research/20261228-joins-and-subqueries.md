@@ -172,6 +172,8 @@ So `EXISTS` and `IN` number the rows if they only look into a list, and all othe
 
 **Filters on text of several tables** have to come before the pairs, also if these tables are within a `WITH`. SQLStorm's `tpch/26230` takes 8 ms like that, and didn't finish within 30 s before.
 
+**Pairs that other tables would repeat are compared first,** in a query of their own. In `nation LEFT JOIN customer ON c_name LIKE '%' || n_name || '%' LEFT JOIN orders ON ...`, each nation would be compared with all customers again for each of its orders. SQLStorm's `tpch/1713` has this shape. It takes 0.17 s now, and DuckDB 0.43. Before, it didn't finish within 10 s. If too many pairs match, everything runs together as before. The result can still be huge then, and no order helps with that. (Graviton5, 2026-12-28)
+
 **`LATERAL` with a `LIMIT`** also makes all pairs, but drops some once they take 256 MB. Doing that from the start took 50% more CPU time. For 128M pairs, we needed 1.1 s and 1,035 MB, and DuckDB 3.6 s and 80 MB.
 
 ## Recursion

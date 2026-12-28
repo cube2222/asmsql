@@ -4,9 +4,9 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 ## Action plan
 
-**Development is paused since 2026-12-28,** and Kuba says when it goes on. A larger machine comes first, with 8 cores and 32 GB.
+**The machine has 8 cores and 32 GB since 2026-12-28.** Everything after step 1 waits until Kuba says so.
 
-**Running now:** nothing.
+**Running now:** step 1, the whole suite.
 
 **The state of `main`:** it has everything that's finished. But the whole test suite last passed at `0bed351b`. Since then, only the affected tests ran on each merge, and nothing ran on the last four pieces together: the memory of the Parquet reader, fewer threads if memory is scarce, `array_agg(DISTINCT x)` in any order, and the stored results of DuckDB.
 

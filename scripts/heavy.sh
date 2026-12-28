@@ -11,16 +11,17 @@
 # All copies of the repository share the data of the main one, so the queue is next to it.
 folder=$(dirname "$(readlink -f "$(dirname "$0")/../local/data")")/heavy
 mkdir -p "$folder/queue" "$folder/running"
-export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2}
 
 memory() { awk "/^$1:/ {print int(\$2 / 1024)}" /proc/meminfo; }
 total=$(memory MemTotal)
 places=$((total / 7500 > 0 ? total / 7500 : 1))
+build_jobs=$((($(nproc) + places - 1) / places))
 # `lowest` is above the 10% where earlyoom starts to stop the largest programs.
 limit=7000 needed=5000 lowest=$((total / 7)) order=2
 [ -n "$FIRST" ] && order=1
 # Other engines can take much memory, and nobody else needs it then.
-[ -n "$ALONE" ] && limit=$((total - 4500)) lowest=$((total / 10)) order=0
+[ -n "$ALONE" ] && limit=$((total - 4500)) lowest=$((total / 10)) order=0 build_jobs=$(nproc)
+export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-$build_jobs}
 
 # Everybody has a file that's locked as long as they wait or run. So one of a process that was stopped doesn't count.
 alive() {

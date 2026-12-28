@@ -5,7 +5,7 @@ How to test, measure and set up a machine. The rules are in [AGENTS.md](../AGENT
 ## Commands
 
 ```sh
-scripts/heavy.sh scripts/test.sh                                   # the whole suite, about 20 minutes on 4 cores
+scripts/heavy.sh scripts/test.sh                                   # the whole suite. With ALONE=1, it's faster
 scripts/heavy.sh cargo test --workspace --test queries -- joins::  # some tests
 BY_HAND=lists cargo test --workspace --test queries -- by_hand     # one file of the end-to-end suite. All of them take 30 s
 scripts/compare/compare.py main                                    # our speed against an earlier version, in turns
@@ -41,6 +41,6 @@ They're in `local/`, which isn't checked in. `scripts/data.sh` makes the data, a
 
 ## Machines
 
-- **The remote machine,** `asm-compiler-claude-remote`, is where development happens. If memory runs out, it hangs completely, which is what `scripts/heavy.sh` prevents. `/tmp` is in memory. There are no AWS credentials on it.
+- **The remote machine,** `asm-compiler-claude-remote`, is where development happens. It's an `m9g.2xlarge` with 8 cores, 32 GB of memory and a disk of 200 GB. (Until 2026-12-28, it was an `m9g.xlarge` with half of that, so older times can't be compared) If memory runs out, it hangs completely, which is what `scripts/heavy.sh` prevents. There are no AWS credentials on it.
 - **The benchmark machine** is an `m9g.2xlarge` in `eu-north-1`, and only a session on Kuba's laptop can start it: `local/aws/start.sh`, `stop.sh`, `sync.sh`, and `run.sh <command>`. It stops by itself after an hour. Everything in AWS is listed in `local/aws_resources.md`.
 - **Files on S3** are benchmarked from there, with `S3_BUCKET=... AWS_REGION=eu-north-1 cargo bench -p cli --bench s3`.

@@ -97,7 +97,8 @@ impl Cancel {
 pub struct Stop {
     cancel: Cancel,
     enough: Cancel,
-    bound: Arc<SharedBound>,
+    /// One for each key that decides which rows are the best ones.
+    bounds: Arc<[SharedBound]>,
     end: Arc<AtomicUsize>,
     /// If a query reads several tables, the number that the first morsel of the current one has among those of all, and how many there were so
     /// far.
@@ -107,8 +108,13 @@ pub struct Stop {
 
 impl Stop {
     pub fn new(cancel: &Cancel) -> Self {
-        let end = Arc::new(AtomicUsize::new(usize::MAX));
-        Stop { cancel: cancel.clone(), enough: Cancel::new(), bound: Arc::new(SharedBound::new()), end, first: Arc::default(), started: Arc::default() }
+        Stop::with_keys(cancel, 1)
+    }
+
+    /// For rows that can be among the best ones by any of several keys, see [`BestFirst`](compiler::BestFirst).
+    pub fn with_keys(cancel: &Cancel, keys: usize) -> Self {
+        let (end, bounds) = (Arc::new(AtomicUsize::new(usize::MAX)), (0..keys).map(|_| SharedBound::new()).collect());
+        Stop { cancel: cancel.clone(), enough: Cancel::new(), bounds, end, first: Arc::default(), started: Arc::default() }
     }
 
     /// See [`Cancel::note`].
@@ -116,19 +122,22 @@ impl Stop {
         self.cancel.note(text);
     }
 
-    /// Rows after this aren't good enough anymore.
-    pub fn tighten(&self, bound: Bound) {
-        self.bound.tighten(bound);
+    /// Rows after this aren't good enough anymore, going by the key with this number. `None` rules out all of them.
+    pub fn tighten(&self, key: usize, bound: Option<Bound>) {
+        match bound {
+            Some(bound) => self.bounds[key].tighten(bound),
+            None => self.bounds[key].end(),
+        }
     }
 
-    /// The first word of the best bound that a thread has.
+    /// The first word of the best bound that a thread has, if there's a single key.
     pub fn bound(&self) -> u64 {
-        self.bound.word()
+        self.bounds[0].word()
     }
 
-    /// Whether some rows may still be good enough, given the smallest start that they can have.
-    pub fn is_needed(&self, least: &Start) -> bool {
-        self.bound.admits(least)
+    /// Whether some rows may still be good enough, given the smallest start that they can have by each key. Without any, nothing is known about them.
+    pub fn is_needed(&self, least: &[Start]) -> bool {
+        least.is_empty() || least.iter().zip(&*self.bounds).any(|(least, bound)| bound.admits(least))
     }
 
     /// The morsels from here on are from the next table, and are numbered from 0 again. All of those before are done.
@@ -247,8 +256,8 @@ pub struct Fetch {
     pub ranges: Vec<Range<u64>>,
     /// Readable bytes after each range.
     pub padding: usize,
-    /// The smallest start that its rows can have if they are sorted. See [`Stop::is_needed`].
-    pub least: Start,
+    /// The smallest start that its rows can have if they are sorted by each key. See [`Stop::is_needed`].
+    pub least: Vec<Start>,
 }
 
 /// The bytes of a morsel. When it's dropped, its memory goes back to the budget.
@@ -280,9 +289,16 @@ pub async fn fetch_all<M: Send + 'static, R: Send + 'static>(
     let mut reads = JoinSet::new();
     let all = async {
         for (morsel, fetch) in morsels {
+            // The next one can still be good by another key.
+            if fetch.least.len() > 1 && !stop.is_needed(&fetch.least) {
+                continue;
+            }
             let reservation = budget.reserve(fetch.bytes()).await;
-            // They come in the order of the table, or with the best ones first, so the others aren't needed either.
             if !stop.needs(fetch.number) || !stop.is_needed(&fetch.least) {
+                if fetch.least.len() > 1 {
+                    continue;
+                }
+                // They come in the order of the table, or with the best ones first, so the others aren't needed either.
                 break;
             }
             let (ready, pool) = (ready.clone(), pool.clone());
@@ -435,7 +451,7 @@ mod tests {
         }
         runtime().block_on(async {
             let pool = Arc::new(BufferPool(Mutex::new(vec![vec![7; 200]])));
-            let fetch = Fetch { number: 0, file: Arc::new(Ones), ranges: vec![10..20], padding: 64, least: Start::default() };
+            let fetch = Fetch { number: 0, file: Arc::new(Ones), ranges: vec![10..20], padding: 64, least: vec![] };
             let fetched = fetch.run(pool, Budget::new(UNIT, UNIT).reserve(1).await).await.unwrap();
             let Bytes::Buffer(buffer, 10) = &fetched.ranges[0] else { panic!("it was read") };
             assert_eq!(buffer[..], [[1; 10].as_slice(), &[0; 64]].concat());

@@ -41,6 +41,12 @@ SELECT UserID, array_length(a), a[1:5], a[-1] FROM (SELECT UserID, array_agg(URL
 ;
 SELECT v, count(*), count(DISTINCT UserID) FROM (SELECT UserID, array_agg(DISTINCT CounterID) AS a FROM hits GROUP BY UserID) AS t, unnest(a) AS u(v) GROUP BY v HAVING count(*) > 100
 ;
+SELECT max(URL), min(Title), max(EventTime) FROM hits
+;
+SELECT min(EventTime), max(URL), min(SearchPhrase) FROM hits WHERE SearchPhrase LIKE '%а%' AND RegionID <> 229
+;
+SELECT max(URL) FROM hits WHERE CounterID = 62 AND URL < 'http://m'
+;
 SELECT 'visit ' || (CAST(substring(EventTime::VARCHAR, 1, 4) AS INTEGER) + 1) || ': ' || URL FROM hits WHERE URL <> '' ORDER BY EventTime, WatchID LIMIT 20
 ;
 SELECT UserID, 'at ' || (CAST(substring(EventTime::VARCHAR, 9, 2) AS INTEGER) * 2) || ' ' || Title FROM hits WHERE RegionID = 229 QUALIFY row_number() OVER (PARTITION BY UserID ORDER BY EventTime DESC, WatchID) = 1

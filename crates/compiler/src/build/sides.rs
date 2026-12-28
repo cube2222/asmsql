@@ -62,10 +62,7 @@ impl Pipelines {
         share(&mut all);
         for (pipelines, side) in all.iter_mut().zip(sides) {
             // Row groups can only be compared if they have the key itself.
-            pipelines.scan.best_first = pipelines.kind.best_first().and_then(|(mut key, needed)| {
-                key.column = filter::column(&side.columns[key.column - first])?;
-                Some((key, needed))
-            });
+            pipelines.scan.best_first = pipelines.kind.best_first().and_then(|best| best.with_columns(|column| filter::column(&side.columns[column - first])));
         }
         Ok(all)
     }
@@ -102,10 +99,17 @@ fn share(all: &mut [Pipelines]) {
     let sorted: Vec<Vec<bool>> = all.iter().map(of_sorted).collect();
     let is_enough = |pipelines: &Pipelines| if let Kind::Groups(grouped) = &pipelines.kind { grouped.enough.is_some() } else { true };
     let are_enough = all.iter().all(is_enough);
+    // If the values of one table can fail, all rows of the others count as well.
+    let are_extremes = all.iter().all(|pipelines| matches!(&pipelines.kind, Kind::Totals(totals) if !totals.extremes.is_empty()));
     for pipelines in all {
         match &mut pipelines.kind {
             Kind::Rows(select) => select.output.can_fail = can_fail,
-            Kind::Totals(totals) => totals.output.can_fail = can_fail,
+            Kind::Totals(totals) => {
+                totals.output.can_fail = can_fail;
+                if !are_extremes {
+                    totals.extremes.clear();
+                }
+            }
             Kind::Groups(grouped) => {
                 grouped.output.can_fail = can_fail;
                 grouped.enough = grouped.enough.filter(|_| are_enough);

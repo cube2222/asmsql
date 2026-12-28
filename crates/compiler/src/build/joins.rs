@@ -184,9 +184,8 @@ impl Joins {
         self.add_checks(&mut table, stage, finished, &joined);
         let rest_of = self.rest_of(stage);
         // Row groups can still be skipped by a key of this table, unless rows without a match in there are needed.
-        let is_own = |key: &crate::FirstKey| self.columns[key.column] == ColumnOf::Table(stage.table) && rest_of.is_none();
-        let best_first = pipelines.scan.best_first.clone().filter(|(key, _)| is_own(key));
-        let best_first = best_first.map(|(key, needed)| (crate::FirstKey { column: key.column - self.tables[stage.table].first, ..key }, needed));
+        let own_column = |column: usize| (self.columns[column] == ColumnOf::Table(stage.table) && rest_of.is_none()).then(|| column - self.tables[stage.table].first);
+        let best_first = pipelines.scan.best_first.clone().and_then(|best| best.with_columns(own_column));
         let scan = Scan { can_end_early: pipelines.scan.can_end_early, best_first, ..table.scan() };
         let running = running.map(|(_, stage)| stage);
         // Then all rows with the same matches are the same.

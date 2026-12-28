@@ -59,10 +59,11 @@ That's with 4 threads and [TPC-H](../development.md#data-and-tools) at scale fac
 
 **Window functions** sort by the partition and the order, and then calculate with row numbers. A sum of whole numbers over any frame is the difference of two running sums. Aggregates over whole partitions are usually a grouping that's joined with its own rows.
 
-## How `LIMIT` avoids work
+## How `LIMIT`, `min` and `max` avoid work
 
 - **With `ORDER BY`,** each thread only keeps the best rows. Once it has twice as many as needed, it drops the worse half. The worst one left is the **bound**, and generated code skips all rows that aren't better. Threads share the first word of it.
 - **Row groups with the best values come first,** going by the [footers](reading-files.md), and those that can't beat the bound aren't read. That needs a column as the first key, and nothing that can fail.
+- **`min` and `max` do the same** if a query without groups asks for nothing else. Each of them has a bound of its own, and a row group is only skipped if none of them needs it.
 - **`LIMIT` alone** returns the [first rows](../clarifications.md#order-of-rows). A morsel stops once it has enough together with those before it. For groups, any are right.
 - **`row_number() = 1`** only keeps the best row for each `PARTITION BY` key.
 

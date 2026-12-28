@@ -84,9 +84,25 @@ pub struct Scan {
     pub enough: Option<usize>,
     /// Whether the query probably doesn't need all of the table.
     pub can_end_early: bool,
-    /// If only the best rows of the table matter, the key that decides about them, and how many are needed. Not if
-    /// something can fail, because then all rows have to be looked at.
-    pub best_first: Option<(FirstKey, usize)>,
+    /// If only the best rows of the table matter. Not if something can fail, because then all rows have to be looked at.
+    pub best_first: Option<BestFirst>,
+}
+
+/// Which rows are the best ones: as many as are needed by any of these keys.
+#[derive(Clone, Debug)]
+pub struct BestFirst {
+    pub keys: Vec<FirstKey>,
+    pub needed: usize,
+}
+
+impl BestFirst {
+    /// The same for a table where the columns have other numbers. `None` if it doesn't have all of them.
+    pub fn with_columns(mut self, column: impl Fn(usize) -> Option<usize>) -> Option<Self> {
+        for key in &mut self.keys {
+            key.column = column(key.column)?;
+        }
+        Some(self)
+    }
 }
 
 impl Scan {
@@ -290,11 +306,25 @@ pub struct Totals {
     /// The fields with the low and the high halves of a sum. In the end, whatever doesn't fit in 32 bits
     /// is moved from the first one to the second one.
     pub halves: Vec<[usize; 2]>,
+    /// If nothing but the smallest and largest values of some columns is needed, these ones. Not if something can fail.
+    pub extremes: Vec<ExtremeOfColumn>,
     /// From the only group to a row of the result.
     pub rows: Pipeline,
     /// If it's set, that's a row of this table instead.
     pub table: Option<Box<GroupTable<OverTable>>>,
     pub output: Output,
+}
+
+/// The smallest or largest value of a column.
+#[derive(Clone, Debug)]
+pub struct ExtremeOfColumn {
+    /// The first row is the one with this value if all of them are sorted by this key. Null isn't a value here.
+    pub key: FirstKey,
+    /// The field with the best value so far.
+    pub field: usize,
+    /// If it's a number, the one that the field has the distance from, or 0 if it's not better than that or if there's none so far.
+    pub start: i64,
+    pub largest: bool,
 }
 
 /// A query with groups.
@@ -586,6 +616,14 @@ impl FirstKey {
         null.map_or(ends, |null| [if null.0 < ends[0].0 { null } else { ends[0] }, if null.0 > ends[1].0 { null } else { ends[1] }])
     }
 
+    /// The first word of the rows that are better than those with this value, or `None` if there are none.
+    pub fn better_than(&self, value: i64) -> Option<u64> {
+        let (word, _) = self.words_of(Some(value));
+        // If there's more of it in the next word, that decides.
+        let is_whole = self.pieces.iter().all(|piece| piece.start + piece.bits <= 64);
+        if is_whole { word.checked_sub(1) } else { Some(word) }
+    }
+
     /// The same for rows with this value.
     fn words_of(&self, value: Option<i64>) -> (u64, u64) {
         let (mut word, mut others) = (0, u64::MAX);
@@ -839,11 +877,16 @@ impl Kind {
     }
 
     /// See [`Scan::best_first`].
-    pub fn best_first(&self) -> Option<(FirstKey, usize)> {
-        let Kind::Rows(select) = self else { return None };
-        let output = &select.output;
-        let order = output.order.as_ref().filter(|order| order.keeps_best && !output.can_fail)?;
-        Some((order.first.clone()?, output.limit?.saturating_add(output.offset)))
+    pub fn best_first(&self) -> Option<BestFirst> {
+        match self {
+            Kind::Rows(select) => {
+                let output = &select.output;
+                let order = output.order.as_ref().filter(|order| order.keeps_best && !output.can_fail)?;
+                Some(BestFirst { keys: vec![order.first.clone()?], needed: output.limit?.saturating_add(output.offset) })
+            }
+            Kind::Totals(totals) if !totals.extremes.is_empty() => Some(BestFirst { keys: totals.extremes.iter().map(|extreme| extreme.key.clone()).collect(), needed: 1 }),
+            _ => None,
+        }
     }
 }
 

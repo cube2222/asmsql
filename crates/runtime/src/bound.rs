@@ -5,7 +5,7 @@ use std::{
     cmp::Ordering,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     },
 };
 
@@ -73,6 +73,8 @@ impl Bound {
 
 /// The strictest bound that a thread has found.
 pub struct SharedBound {
+    /// Whether no row can be good enough anymore.
+    is_over: AtomicBool,
     /// Looking at this is often enough.
     word: AtomicU64,
     /// The first word can be larger than that, if a stricter one came without a string.
@@ -81,7 +83,11 @@ pub struct SharedBound {
 
 impl SharedBound {
     pub fn new() -> Self {
-        SharedBound { word: AtomicU64::new(u64::MAX), whole: Mutex::new(Bound::NONE) }
+        SharedBound { is_over: AtomicBool::new(false), word: AtomicU64::new(u64::MAX), whole: Mutex::new(Bound::NONE) }
+    }
+
+    pub fn end(&self) {
+        self.is_over.store(true, Relaxed);
     }
 
     pub fn word(&self) -> u64 {
@@ -100,6 +106,7 @@ impl SharedBound {
 
     pub fn admits(&self, least: &Start) -> bool {
         match least.word.cmp(&self.word()) {
+            _ if self.is_over.load(Relaxed) => false,
             Ordering::Less => true,
             Ordering::Equal => least.text.is_none() || self.whole.lock().unwrap().admits(least),
             Ordering::Greater => false,
@@ -128,6 +135,8 @@ mod tests {
         // Nothing is known about the string of this one.
         shared.tighten(Bound { word: 3, text: None });
         assert!(shared.admits(&start(3, Some("z"))) && !shared.admits(&start(4, Some("a"))));
+        shared.end();
+        assert!(!shared.admits(&start(0, None)));
 
         let descending = bound(1, "m", true, false);
         assert!(descending.admits(&start(1, Some("n"))) && !descending.admits(&start(1, Some("m"))) && !descending.admits(&start(1, Some("a"))));

@@ -427,6 +427,57 @@ fn only_the_row_groups_with_the_best_texts_are_read() {
     check_best_row_groups(&engine, &slow, &rows, &queries);
 }
 
+/// The footer also says where the smallest and largest values can be.
+#[test]
+fn only_the_row_groups_with_the_smallest_and_largest_values_are_read() {
+    // `s` and `n` are sorted, but `n` is null in the last 10 of the 98 row groups. `long` has more in common than fits into the footer.
+    let rows = format!(
+        "SELECT i::INTEGER i, 'https://example.com/' || printf('%06d', i) s, (hash(i) % 1000)::INTEGER a, 'the same' same,
+            CASE WHEN i < {} THEN printf('%06d', i) END n, repeat('x', 300) || printf('%06d', i) long FROM range({ROWS}) t(i)",
+        88 * 2048,
+    );
+    let (engine, slow) = setup_with(&rows, Duration::from_millis(5), Fails::Never, 1 << 30);
+    let all = ROWS.div_ceil(2048);
+    // How many columns and row groups are read, at most.
+    let queries = [
+        ("SELECT max(s) FROM t", 1, 1),
+        ("SELECT min(s) FROM t", 1, 1),
+        ("SELECT min(s), max(s) FROM t", 1, 2),
+        ("SELECT min(s), max(s), min(n), max(n) FROM t", 2, 3),
+        ("SELECT max(n) || '!' FROM t HAVING max(n) > '1'", 1, 1),
+        ("SELECT max(long) FROM t", 1, all),
+        // Some threads don't see until later that nothing is better than what others have.
+        ("SELECT max(same), min(same) FROM t", 1, all / 2),
+        // With a filter, it depends on the rows. It starts with a row group for each of the 3 threads, and others can be on their way already.
+        ("SELECT max(s) FROM t WHERE a < 500", 2, 9),
+        ("SELECT max(i) FROM t WHERE a < 500", 2, 9),
+        ("SELECT min(i), max(i) FROM t WHERE a < 500", 2, 12),
+        ("SELECT max(i) FROM t WHERE a < 500 AND i < 100000", 2, 9),
+        ("SELECT max(i) FROM (SELECT i, a FROM t UNION ALL SELECT a, a FROM t WHERE a < 5) AS u WHERE a < 500", 2, all + 9),
+        ("SELECT max(s) FROM t WHERE a < 0", 2, all),
+        // Not all values of one side can be converted, as far as we know.
+        ("SELECT max(x), min(x) FROM (SELECT CAST(substring(s, 21) AS INTEGER) AS x, a FROM t UNION ALL SELECT i, a FROM t) AS u WHERE a < 500", 4, all),
+        ("SELECT max(x), min(x) FROM (SELECT i AS x, a FROM t UNION ALL SELECT CAST(substring(s, 21) AS INTEGER), a FROM t) AS u WHERE a < 500", 4, all),
+        // Everything counts for these.
+        ("SELECT max(s), count(*) FROM t", 1, all),
+        ("SELECT max(s), sum(a) FROM t", 2, all),
+        ("SELECT a % 2, max(s) FROM t GROUP BY 1 ORDER BY 1", 2, all),
+    ];
+    let expected = expected(&format!("CREATE TABLE t AS {rows};\n"), &queries.map(|(sql, ..)| sql.to_string()));
+    for ((sql, columns, most), expected) in queries.iter().zip(expected) {
+        let before = slow.0.started.load(SeqCst);
+        let result = engine.query(sql);
+        wait_until("dropping the reads", || slow.0.reads.load(SeqCst) == 0);
+        let read = (slow.0.started.load(SeqCst) - before).div_ceil(*columns);
+        check(sql, result, &expected);
+        let is_known = !sql.contains("WHERE") && !sql.contains("same");
+        assert!(if is_known { read == *most } else { read <= *most }, "{sql}: {read} instead of {most} row groups");
+    }
+    // It fails for a row that would never be read otherwise.
+    let error = engine.query("SELECT min(s) FROM t WHERE i * 46117090770000 % 7 <> 3").unwrap_err().to_string();
+    assert!(error.contains("out of range"), "{error}");
+}
+
 #[test]
 fn row_groups_that_cannot_match_are_not_read() {
     // 10 row groups. `n` is null in the first 5, and always 7 in the others, but the last has a null.

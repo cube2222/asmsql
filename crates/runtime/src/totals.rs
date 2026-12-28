@@ -1,8 +1,12 @@
 //! Queries without groups.
+//!
+//! If a query only asks for the smallest and largest values of some columns, threads tell each other the best ones so far. Then parts of the table that can't have
+//! a better one aren't needed.
 
 use crate::{
     Options, Result,
     batch::{Batch, Columns, OfTable, TableKernel},
+    bound::{Bound, TextBound},
     group_table,
     limit::QueryMemory,
     result::Rows,
@@ -11,7 +15,7 @@ use crate::{
     sink::{BATCH, GroupKernel, NO_STATE, Sink},
     text::{self, GroupTexts},
 };
-use compiler::{GroupState, Merge, Totals, merged_spread};
+use compiler::{ExtremeOfColumn, GroupState, Merge, Text, Totals, merged_spread};
 use std::cmp::Ordering;
 
 /// The code of a query, which all threads share.
@@ -43,19 +47,23 @@ pub struct Worker<'a> {
     /// The same for all states before. They never overflow. Texts stay in the state.
     totals: Vec<i128>,
     texts: GroupTexts<'a>,
+    /// For each of the extremes, what the others know about it: the distance, or both numbers of the text.
+    told: Vec<[i64; 2]>,
+    stop: &'a Stop,
     /// Row numbers, passed from one loop to the next.
     numbers: Vec<u32>,
 }
 
 impl<'a> Worker<'a> {
     /// The query can be the one of any table.
-    pub fn new(query: &'a Totals, tables: &'a [OfTable<'a, Kernels<'a>>], memory: &'a QueryMemory) -> Self {
+    pub fn new(query: &'a Totals, tables: &'a [OfTable<'a, Kernels<'a>>], memory: &'a QueryMemory, stop: &'a Stop) -> Self {
         let (kernels, batch) = (&tables[0].kernels, tables[0].batch());
         let layout = &query.rows.layout;
         let fields = layout.fields.len();
         let numbers = if kernels.texts.is_some() { vec![0; BATCH + 8] } else { vec![] };
         let without_start = (0..fields).filter(|field| layout.fields[*field].merge == Merge::Spread).collect();
-        Worker { query, tables, kernels, batch, state: vec![0; fields], without_start, rows: 0, totals: vec![0; fields], texts: GroupTexts::new(layout, memory), numbers }
+        let (texts, told) = (GroupTexts::new(layout, memory), vec![[0; 2]; query.extremes.len()]);
+        Worker { query, tables, kernels, batch, state: vec![0; fields], without_start, rows: 0, totals: vec![0; fields], texts, told, stop, numbers }
     }
 
     /// How many rows of the state have passed the filter.
@@ -77,6 +85,31 @@ impl<'a> Worker<'a> {
                 }
                 how => merge(&mut self.totals[at], widen(std::mem::take(&mut self.state[at]), how), how),
             }
+        }
+    }
+
+    /// Tells the others about values that are better than all before.
+    fn tell_extremes(&mut self) {
+        for (number, (ExtremeOfColumn { key, field, start, largest }, told)) in self.query.extremes.iter().zip(&mut self.told).enumerate() {
+            if key.text.is_none() {
+                let distance = self.state[*field];
+                if distance as u64 <= told[0] as u64 {
+                    continue;
+                }
+                *told = [distance, 0];
+                let value = if *largest { start.wrapping_add(distance) } else { start.wrapping_sub(distance) };
+                self.stop.tighten(number, key.better_than(value).map(|word| Bound { word, text: None }));
+                continue;
+            }
+            let [first, rest, room] = self.state[*field..][..3] else { unreachable!("a text has three fields") };
+            if room == 0 || *told == [first, rest] {
+                continue;
+            }
+            *told = [first, rest];
+            let text = Text { first: first as u64, rest: rest as u64 };
+            let text = unsafe { text.bytes() };
+            let [(word, _), _] = key.first_texts(Some([Some(text); 2]), false);
+            self.stop.tighten(number, Some(Bound { word, text: Some(TextBound { text: text.into(), descending: *largest, included: false }) }));
         }
     }
 
@@ -130,6 +163,7 @@ impl Sink for Worker<'_> {
                     self.texts.finish(&state)?;
                 }
             }
+            self.tell_extremes();
         }
         self.batch.end(self.passed().zip(before).map_or(rows, |(after, before)| after - before));
         self.rows += rows;

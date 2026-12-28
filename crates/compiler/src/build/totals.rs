@@ -1,7 +1,7 @@
 //! Pipelines for queries without groups.
 
-use super::{Ending, Query, Table, groups::text_and_present, output::{self, Complete}, states::{Extreme, Kept, State, Stored}, steps::Steps};
-use crate::{Arithmetic, Input, Layout, OverTable, Step, Totals, Type};
+use super::{Ending, Query, Table, groups::text_and_present, order::Packing, output::{self, Complete}, states::{Extreme, Kept, State, Stored}, steps::Steps};
+use crate::{Aggregate, Arithmetic, Bounds, ExtremeOfColumn, Facts, Input, Layout, OverTable, SortKey, Step, Totals, Type};
 
 /// How many numbers a loop keeps at most, so that all of them stay in registers. More of them get another
 /// loop, although each one filters the rows again. With 60 sums, everything from 8 to 20 is about equally fast,
@@ -21,12 +21,36 @@ pub fn build(query: &Query, ending: &Ending, table: &mut Table) -> Totals {
         room -= kept.fields.len();
         loops.last_mut().unwrap().push(kept);
     }
-    let aggregates = loops.iter().map(|states| table.over_table(&Layout::default(), |table| vec![aggregate(table, states)])).collect();
+    let aggregates: Vec<OverTable> = loops.iter().map(|states| table.over_table(&Layout::default(), |table| vec![aggregate(table, states)])).collect();
     let texts = (!texts.is_empty()).then(|| extreme_texts(table, &stored.layout, &texts));
     let passed = stored.fields(&State::Rows).filter(|_| !table.filter.is_empty()).map(|fields| fields.start);
     let halves = stored.states.iter().filter(|kept| matches!(kept.state, State::Halves(_))).map(|kept| [kept.fields.start, kept.fields.start + 1]).collect();
+    let can_fail = table.can_fail() || table.filter_can_fail() || aggregates.iter().chain(&texts).any(|pipeline| pipeline.all.can_fail());
+    let extremes = if can_fail { None } else { extremes(query, &facts, &stored) };
     let (rows, group_table, output) = output::of_groups(Complete { query, facts: &facts, stored: &stored, view: None }, ending);
-    Totals { aggregates, texts, passed, halves, rows, table: group_table, output }
+    Totals { aggregates, texts, passed, halves, extremes: extremes.unwrap_or_default(), rows, table: group_table, output }
+}
+
+/// If the query is only about these. `None` if there's anything else.
+fn extremes(query: &Query, facts: &Facts, stored: &Stored) -> Option<Vec<ExtremeOfColumn>> {
+    if !query.aggregates.iter().all(|aggregate| matches!(aggregate, Aggregate::Min(_) | Aggregate::Max(_))) {
+        return None;
+    }
+    let extreme = |kept: &Kept| {
+        let (value, largest) = match &kept.state {
+            State::Extreme { value, largest } | State::ExtremeText { value, largest } => (value, *largest),
+            // It's only counted to know whether there are any values.
+            _ => return None,
+        };
+        // Sorting puts the best value first.
+        let bounds = |number: usize| Bounds { nullable: false, ..facts.of(number) };
+        let sort = [SortKey { expr: value.clone(), descending: largest, nulls_first: false }];
+        let ending = Ending { sort: &sort, first_of_each: None, offset: 0, limit: Some(1), windows: None, outputs: &[], text: None };
+        let key = Packing::new(&ending, vec![], facts.estimated_rows, false, &bounds).and_then(|packing| packing.first_key(&bounds));
+        let start = if value.ty.is_text() { 0 } else { Extreme::new(facts.bounds(value), largest).start };
+        Some(key.map(|key| ExtremeOfColumn { key, field: kept.fields.start, start, largest }))
+    };
+    stored.states.iter().filter_map(extreme).collect()
 }
 
 /// Goes row by row, because text can't be compared in several rows at once.

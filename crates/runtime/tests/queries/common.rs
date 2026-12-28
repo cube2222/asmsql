@@ -309,6 +309,25 @@ pub fn queries(columns: &[TestColumn], table: &str, per_column: usize, seed: u64
     queries
 }
 
+/// Queries for nothing but the smallest and largest values of some columns. Each column is the first one of `per_column` of them.
+pub fn extreme_queries(columns: &[TestColumn], table: &str, per_column: usize, seed: u64) -> Vec<String> {
+    let mut random = Random(seed);
+    let mut queries = vec![];
+    for column in (0..per_column).flat_map(|_| columns) {
+        let others = (0..random.below(3)).map(|_| random.pick(columns)).collect::<Vec<_>>();
+        let outputs: Vec<String> = [column].into_iter().chain(others).map(|column| format!("{}({})", random.pick(&["min", "max"]), column.name)).collect();
+        let filtered = random.pick(columns);
+        let filter = match random.below(4) {
+            0 => String::new(),
+            1 => format!(" WHERE {} IS NOT NULL", filtered.name),
+            _ if filtered.ty == Type::Text => format!(" WHERE {}", filtered.range_of_texts(&mut random)),
+            _ => format!(" WHERE {} {} {}", filtered.name, random.pick(&["=", "<>", "<", ">="]), filtered.sample(&mut random)),
+        };
+        queries.push(format!("SELECT {} FROM {table}{filter}", outputs.join(", ")));
+    }
+    queries
+}
+
 /// Queries with one to three keys, some of which only return distinct rows. Each column is the first key of `per_column` of
 /// them.
 pub fn grouping_queries(columns: &[TestColumn], table: &str, per_column: usize, seed: u64) -> Vec<String> {

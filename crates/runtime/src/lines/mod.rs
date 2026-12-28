@@ -22,7 +22,6 @@ mod split;
 use crate::{
     Column, Error, Estimate, Facts, Result, Schema,
     batch::TextKernels,
-    bound::Start,
     schedule::{Fetch, Fetched, Stop},
     sink::Sink,
     storage::Storage,
@@ -343,7 +342,7 @@ impl LineTable {
             (0..file.pieces(piece)).map(move |i| {
                 let start = i as u64 * piece as u64;
                 let range = start..file.size.min(start + piece as u64);
-                let fetch = Fetch { number: first + 2 * i, file: file.storage.clone(), ranges: vec![range], padding: LINES_SLACK, least: Start::default() };
+                let fetch = Fetch { number: first + 2 * i, file: file.storage.clone(), ranges: vec![range], padding: LINES_SLACK, least: vec![] };
                 (Morsel { file: number, piece: i, start }, fetch)
             })
         })

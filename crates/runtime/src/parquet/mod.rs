@@ -23,7 +23,7 @@ use crate::{
     storage::{End, InMemory, Storage, USUAL_FOOTER},
 };
 use column::{Buffers as ColumnBuffers, ColumnReader};
-use compiler::{ColumnBatch, ColumnType, Condition, ExtremeColumn, FirstKey, Scan, TimeUnit, UnsupportedColumn, lists::{ConstantItem, Needs, values_of}};
+use compiler::{BestFirst, ColumnBatch, ColumnType, Condition, ExtremeColumn, FirstKey, Scan, TimeUnit, UnsupportedColumn, lists::{ConstantItem, Needs, values_of}};
 use content::PADDING;
 use lists::{ListBuffers, ListReader, Values};
 use metadata::{HasLevels, Metadata, Nesting, Physical, RowGroup, TAIL, footer_len};
@@ -105,7 +105,7 @@ pub struct Morsel {
     /// If it's part of a sample, only these rows are read.
     places: Option<Vec<Range<usize>>>,
     /// See [`Fetch::least`].
-    least: Start,
+    least: Vec<Start>,
 }
 
 impl ParquetFile {
@@ -261,8 +261,8 @@ impl ParquetTable {
             let ParquetFile { storage, metadata } = &self.files[file];
             let ranges = stored.iter().map(|(number, _)| metadata.row_groups[row_group].range(self.columns[*number].files[file].leaf)).collect();
             let number = morsels.len();
-            let fetch = Fetch { number, file: storage.clone(), ranges, padding: PADDING, least: Start::default() };
-            morsels.push((Morsel { number, file, row_group, places: None, least: Start::default() }, fetch));
+            let fetch = Fetch { number, file: storage.clone(), ranges, padding: PADDING, least: vec![] };
+            morsels.push((Morsel { number, file, row_group, places: None, least: vec![] }, fetch));
         }
         morsels
     }
@@ -328,9 +328,23 @@ impl ParquetTable {
         }
     }
 
-    /// Puts the morsels first that can have the best rows, according to the footer. Returns a bound for the best rows, if
+    /// Puts the morsels first that can have the best rows by any of the keys, according to the footer. Returns a bound for the best rows by each of them, if
     /// there are as many as needed and all of them pass the filter.
-    pub(crate) fn best_first(&self, morsels: &mut [(Morsel, Fetch)], key: &FirstKey, needed: usize) -> Bound {
+    pub(crate) fn best_first(&self, morsels: &mut [(Morsel, Fetch)], BestFirst { keys, needed }: &BestFirst) -> Vec<Bound> {
+        // Where each morsel comes by any of the keys, by its number.
+        let mut places = vec![usize::MAX; morsels.iter().map(|(morsel, _)| morsel.number + 1).max().unwrap_or(0)];
+        let bounds = keys.iter().map(|key| {
+            let bound = self.best_by(morsels, key, *needed);
+            morsels.iter().enumerate().for_each(|(place, (morsel, _))| places[morsel.number] = places[morsel.number].min(place));
+            bound
+        });
+        let bounds = bounds.collect();
+        morsels.sort_by_key(|(morsel, _)| places[morsel.number]);
+        bounds
+    }
+
+    /// The same for one of the keys.
+    fn best_by(&self, morsels: &mut [(Morsel, Fetch)], key: &FirstKey, needed: usize) -> Bound {
         let column = &self.columns[key.column];
         let descending = key.text.is_some_and(|text| text.descending);
         let mut largest = vec![];
@@ -347,12 +361,13 @@ impl ParquetTable {
                 [least, most].map(|word| Start { word, text: None })
             };
             let [least, most] = ends;
-            (morsel.least, fetch.least) = (least.clone(), least);
+            morsel.least.push(least.clone());
+            fetch.least.push(least);
             largest.push((most, group.rows));
         }
         // Without a string, the smallest one could be anything, and so could the largest.
         let text = |start: &Start| start.text.clone().map(|text| if descending { (None, Some(Reverse(text))) } else { (Some(text), None) });
-        morsels.sort_by_cached_key(|(morsel, _)| (morsel.least.word, text(&morsel.least)));
+        morsels.sort_by_cached_key(|(Morsel { least, .. }, _)| least.last().map(|least| (least.word, text(least))));
         largest.sort_by_cached_key(|(most, _)| (most.word, most.text.is_none(), text(most)));
         let mut rows = 0;
         let enough = largest.into_iter().find(|(_, more)| {

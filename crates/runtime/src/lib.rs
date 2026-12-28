@@ -59,6 +59,7 @@ pub use sort::SortOptions;
 pub use storage::{BoxFuture, Bytes, End, LocalFile, Storage};
 
 use batch::{OfTable, TableKernel, TextKernels};
+use bound::Start;
 use broken::catch;
 use compiler::{Kind, Pipelines, Scan, SortedGroups, Statement, with_levels};
 use limit::{QueryMemory, ReadMemory};
@@ -413,7 +414,7 @@ impl Engine {
         if kind.output().limit == Some(0) {
             return Ok(Rows::default());
         }
-        let stop = Stop::new(cancel);
+        let stop = Stop::with_keys(cancel, kind.best_first().map_or(1, |best| best.keys.len()));
         match kind {
             Kind::Rows(select) => {
                 let of_tables = tables.iter().map(|(Pipelines { scan, kind }, filtering)| {
@@ -431,7 +432,7 @@ impl Engine {
                     OfTable::new(scan, totals::Kernels::new(totals), totals.aggregates.iter().chain(&totals.texts), *filtering, memory)
                 });
                 let tables: Vec<OfTable<_>> = of_tables.collect();
-                let workers = input.read(&stop, || Ok(totals::Worker::new(totals, &tables, memory)))?;
+                let workers = input.read(&stop, || Ok(totals::Worker::new(totals, &tables, memory, &stop)))?;
                 totals::finish(totals, workers, memory, &self.options, &stop, cancel)
             }
             Kind::Groups(grouped) => {
@@ -507,9 +508,9 @@ impl Engine {
                 if part == Part::Sample {
                     table.sample(scan, &mut morsels);
                 }
-                let best = scan.best_first.as_ref().map(|(key, needed)| table.best_first(&mut morsels, key, *needed));
-                if let Some(bound) = best.clone().filter(|_| !scan.is_filtered) {
-                    stop.tighten(bound);
+                let best = scan.best_first.as_ref().map(|best| table.best_first(&mut morsels, best));
+                if let Some(bounds) = best.clone().filter(|_| !scan.is_filtered) {
+                    bounds.into_iter().enumerate().for_each(|(key, bound)| stop.tighten(key, Some(bound)));
                 }
                 threads = threads.min(morsels.len().max(1));
                 // With many columns, that can be more than a small limit allows. Half of it is for the rest of the query.
@@ -524,7 +525,10 @@ impl Engine {
                 let most = if table.is_remote() { self.options.memory } else { START_MEMORY.max(first(2 * self.options.threads)) };
                 let start = match &best {
                     // At least the ones that can be this good are read in any case.
-                    Some(bound) => first(morsels.partition_point(|(_, fetch)| bound.admits(&fetch.least)).max(self.options.threads)).min(most),
+                    Some(bounds) => {
+                        let can_be_good = |least: &[Start]| least.iter().zip(bounds).any(|(least, bound)| bound.admits(least));
+                        first(morsels.iter().filter(|(_, fetch)| can_be_good(&fetch.least)).count().max(self.options.threads)).min(most)
+                    }
                     // The first morsel of each thread can be enough.
                     None if scan.can_end_early => first(self.options.threads).min(START_MEMORY),
                     None => most,

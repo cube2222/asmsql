@@ -111,7 +111,7 @@ impl<'a> Results<'a> {
             let Some(largest) = rows.iter().step_by(order.words).map(|word| *word as u64).max() else { return };
             self.largest.fetch_max(largest, Relaxed);
             if is_enough() {
-                self.stop.tighten(Bound { word: self.largest.load(Relaxed), text: None });
+                self.stop.tighten(0, Some(Bound { word: self.largest.load(Relaxed), text: None }));
             }
             return;
         };
@@ -127,7 +127,7 @@ impl<'a> Results<'a> {
             *largest = Some(new);
         }
         if is_enough() {
-            self.stop.tighten(largest.clone().expect("there are some rows"));
+            self.stop.tighten(0, Some(largest.clone().expect("there are some rows")));
         }
     }
 
@@ -471,7 +471,7 @@ impl<'a> Writer<'a> {
             has_better
         };
         if has_better {
-            self.shared.stop.tighten(Bound { word: bound[0], text });
+            self.shared.stop.tighten(0, Some(Bound { word: bound[0], text }));
         } else {
             self.enough();
         }

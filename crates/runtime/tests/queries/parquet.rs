@@ -37,6 +37,7 @@ fn compare(rows: usize, per_column: usize) {
     let columns = columns(rows, rows as u64);
     let mut queries = queries(&columns, "t", per_column, rows as u64);
     queries.extend(grouping_queries(&columns, "t", 1, rows as u64));
+    queries.extend(extreme_queries(&columns, "t", per_column, rows as u64));
     let directory = Directory::new(&format!("parquet-test-{rows}"));
     let files = write_files(&columns, &directory.0);
     let expected = expected(&create_table(&columns, &directory.0), &queries);
@@ -216,6 +217,8 @@ fn nan_that_is_not_in_the_footer() {
             assert_eq!(values("SELECT x FROM t ORDER BY x DESC LIMIT 600"), sorted);
             assert_eq!(values("SELECT x FROM t ORDER BY x DESC")[..600], sorted);
             assert_eq!(values("SELECT max(x) FROM t"), ["nan"]);
+            assert_eq!(values("SELECT max(x) FROM t WHERE x <> 3"), ["nan"]);
+            assert_eq!(values("SELECT max(x) + min(x) FROM t WHERE x < 200"), ["151.0"]);
             assert_eq!(values("SELECT x FROM t GROUP BY x ORDER BY x"), ["1.0", "2.0", "3.0", "10.0", "50.0", "150.0", "200.0", "nan"]);
             // The keys of another table must not skip them either.
             for (keys, expected) in [(vec![f64::NAN], "251"), (vec![f64::NAN, 50.0], "751"), (vec![50.0, 60.0], "500"), (vec![4.0], "0")] {
@@ -280,6 +283,16 @@ fn extremes_from_the_footer() {
             "SELECT min(i), sum(b) FROM t",
             "SELECT max(i), min(s), max(s) FROM t",
             "SELECT max(f), min(f), min(i) FROM t",
+            // Row groups that can't have a better value aren't read.
+            "SELECT min(s) FROM t",
+            "SELECT max(s), min(s) FROM t",
+            "SELECT max(s || '!'), min(s) FROM t",
+            "SELECT min(i), max(s), max(f) FROM t WHERE n % 3 = 0",
+            "SELECT max(b) FROM t WHERE n % 5 = 1 AND i < 4000",
+            "SELECT max(s) FROM t WHERE i IS NULL",
+            "SELECT max(i), min(i) FROM t WHERE s LIKE '%9'",
+            "SELECT max(s), min(s), max(even) FROM t WHERE s > 'text 5' OR i IS NULL",
+            "SELECT max(s), min(m) FROM t WHERE n < 0",
             "SELECT max(i) FROM t WHERE i < 100",
             "SELECT max(i), min(i) FROM t HAVING count(*) > 5000",
             "SELECT max(i) - min(i), count(*) * 2 FROM t",

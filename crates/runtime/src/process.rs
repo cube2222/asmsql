@@ -1,5 +1,7 @@
 //! Settings for the whole process.
 
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
 /// Makes the system's allocator take memory in large regions, and keep what's freed.
 /// This is for programs to call when they start, because it affects everything in the process.
 ///
@@ -15,6 +17,28 @@ pub fn use_large_regions() {
     for (setting, value) in [(libc::M_TOP_PAD, 64 << 20), (libc::M_MMAP_THRESHOLD, i32::MAX), (libc::M_TRIM_THRESHOLD, -1)] {
         assert_eq!(unsafe { libc::mallopt(setting, value) }, 1);
     }
+    KEEPS_MEMORY.store(true, Relaxed);
+}
+
+static KEEPS_MEMORY: AtomicBool = AtomicBool::new(false);
+
+/// Gives free memory back if the process keeps more than this. The allocator has separate memory for each thread, and what one of them has freed is of no use for the
+/// others. With every query, other threads can be the ones that need much, so without a limit, a process that repeats the same query can end up with several times of
+/// what it needs.
+pub(crate) fn keep_at_most(most: usize) {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if KEEPS_MEMORY.load(Relaxed) && taken() > most && unsafe { libc::mallinfo2() }.fordblks > most {
+        give_memory_back();
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    let _ = most;
+}
+
+/// How much memory of the system the process has at the moment, with everything that's in it.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn taken() -> usize {
+    let pages = std::fs::read_to_string("/proc/self/statm").ok().and_then(|numbers| numbers.split(' ').nth(1)?.parse::<usize>().ok());
+    pages.unwrap_or(0) * unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize
 }
 
 /// Gives all memory that's free back to the system. With [`use_large_regions`], the process keeps it otherwise, and what it keeps grows with every query that's

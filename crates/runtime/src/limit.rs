@@ -11,6 +11,7 @@ use std::{
 /// files, and for its result, over all threads.
 pub struct QueryMemory {
     used: AtomicUsize,
+    most: AtomicUsize,
     limit: usize,
     /// What somebody has left for as long as the query needs it.
     left: Mutex<Vec<Vec<u8>>>,
@@ -18,12 +19,24 @@ pub struct QueryMemory {
 
 impl QueryMemory {
     pub fn new(limit: usize) -> Self {
-        QueryMemory { used: AtomicUsize::new(0), limit, left: Mutex::default() }
+        QueryMemory { used: AtomicUsize::new(0), most: AtomicUsize::new(0), limit, left: Mutex::default() }
     }
 
     /// How much nobody has taken yet.
     pub fn left(&self) -> usize {
         self.limit.saturating_sub(self.used.load(Relaxed))
+    }
+
+    /// The most that was in use at the same time.
+    pub fn most(&self) -> usize {
+        self.most.load(Relaxed)
+    }
+
+    /// Returns how much is in use after that.
+    fn add(&self, bytes: usize) -> usize {
+        let used = self.used.fetch_add(bytes, Relaxed) + bytes;
+        self.most.fetch_max(used, Relaxed);
+        used
     }
 
     /// Whether more than half of it is in use.
@@ -40,7 +53,7 @@ impl QueryMemory {
 
     pub fn reserve(&self, bytes: usize) -> Result<Reservation<'_>> {
         let reservation = Reservation { memory: self, bytes };
-        let used = self.used.fetch_add(bytes, Relaxed) + bytes;
+        let used = self.add(bytes);
         if used > self.limit { Err(Error::QueryMemory(self.limit)) } else { Ok(reservation) }
     }
 
@@ -52,7 +65,7 @@ impl QueryMemory {
     /// For memory that stays for as long as the query runs, because it's used again for every batch. If that's too much, the query fails, but this
     /// doesn't return an error, see [`fail`].
     pub fn keep(&self, bytes: usize) {
-        if bytes > 0 && self.used.fetch_add(bytes, Relaxed) + bytes > self.limit {
+        if bytes > 0 && self.add(bytes) > self.limit {
             fail(Error::QueryMemory(self.limit));
         }
     }

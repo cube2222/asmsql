@@ -619,3 +619,38 @@ fn rows_come_in_the_order_of_the_table() {
         assert!(rows.iter().map(|mut row| row.next().unwrap().unwrap()).eq((0..ROWS).step_by(step).map(runtime::Value::Integer)), "{filter}");
     }
 }
+
+/// Each thread has freed memory of its own that others don't use. So without a limit, the process would keep several times of what a query needs.
+#[test]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn freed_memory_is_given_back() {
+    const NAME: &str = "memory::freed_memory_is_given_back";
+    // The settings are for a whole process, so this needs one of its own.
+    if std::env::var("OWN_PROCESS").is_err() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", NAME]).env("OWN_PROCESS", "1").status().unwrap();
+        assert!(status.success());
+        return;
+    }
+    runtime::use_large_regions();
+    let taken = || std::fs::read_to_string("/proc/self/statm").unwrap().split(' ').nth(1).unwrap().parse::<usize>().unwrap() * 4096 >> 20;
+    let (threads, all_have_it) = (8, std::sync::Barrier::new(8));
+    // Something always stays, so that the rest isn't at the end of what a thread has.
+    let last: Vec<Vec<u8>> = std::thread::scope(|scope| {
+        let waste = || {
+            let mut own: Vec<Vec<u8>> = (0..50).map(|number| vec![number; 1 << 20]).collect();
+            all_have_it.wait();
+            own.pop().unwrap()
+        };
+        let threads: Vec<_> = (0..threads).map(|_| scope.spawn(waste)).collect();
+        threads.into_iter().map(|thread| thread.join().unwrap()).collect()
+    });
+    let after = |kept_memory: usize| {
+        Engine::new(Options { threads: 2, kept_memory, ..Default::default() }).query("SELECT 7").unwrap();
+        taken()
+    };
+    let kept = after(1 << 30);
+    assert!(kept > 350, "{kept} MB");
+    let kept = after(100 << 20);
+    assert!(kept < 200, "{kept} MB");
+    drop(last);
+}

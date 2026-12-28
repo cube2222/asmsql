@@ -68,7 +68,7 @@ use record::Record;
 use s3::S3;
 use schedule::{Budget, BufferPool, Fetched, Stop};
 use sink::Sink;
-use std::{collections::HashMap, io, ops::Range, path::{Path, PathBuf}, sync::{Arc, Mutex}};
+use std::{collections::HashMap, io, ops::Range, path::{Path, PathBuf}, sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering::Relaxed}}};
 use union::UnionTable;
 use unnest::UnnestTable;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
@@ -257,6 +257,9 @@ pub struct Options {
     /// The most memory that a query may take for its groups, for rows that are sorted, for tables that are joined, and for its
     /// result. If it needs more, it fails.
     pub query_memory: usize,
+    /// How much freed memory the process may keep for the next query, besides twice of what the largest one has needed. That's only after
+    /// [`use_large_regions`], because otherwise, the system decides about it.
+    pub kept_memory: usize,
     /// If the footers of files answer a query for only some of the rows, the others need a scan of their own. So for local files, it's only worth it
     /// if at least this many rows don't have to be read.
     pub enough_known: usize,
@@ -280,6 +283,7 @@ impl Default for Options {
             threads,
             memory: 1 << 30,
             query_memory: installed / 2,
+            kept_memory: 1 << 30,
             enough_known: 500_000,
             filtering: Filtering::Adaptive,
             groups: GroupOptions::default(),
@@ -307,6 +311,8 @@ pub struct Engine {
     /// Buffers that no query is using, for reading files, and for the columns that a worker reads.
     read_buffers: Arc<BufferPool>,
     column_buffers: Mutex<Vec<ColumnBuffers>>,
+    /// How much memory the largest query so far has needed.
+    most_needed: AtomicUsize,
 }
 
 /// What a thread keeps for the columns of a table.
@@ -324,7 +330,7 @@ impl Engine {
         io.enable_all().worker_threads((options.threads / 4).max(2)).max_blocking_threads(options.threads);
         let io = io.build().expect("the operating system can start threads");
         let s3 = S3::new(options.s3.clone());
-        Engine { options, io, s3, tables: HashMap::new(), read_buffers: Default::default(), column_buffers: Default::default() }
+        Engine { options, io, s3, tables: HashMap::new(), read_buffers: Default::default(), column_buffers: Default::default(), most_needed: Default::default() }
     }
 
     pub fn add(&mut self, name: impl Into<String>, table: impl Into<Table>) {
@@ -386,10 +392,17 @@ impl Engine {
         let recording = record.clone().map(|record| cancel.recording(record));
         let memory = QueryMemory::new(self.options.query_memory);
         let result = catch(|| Execution::new(self, &tables, &memory).run(&statement, recording.as_ref().unwrap_or(cancel)));
+        self.keep_memory(memory.most());
         let (rows, names) = result.map_err(|error| if let Error::Line(broken) = error { self.io.block_on(broken.with_number()) } else { error })?;
         // Unmapping files that were opened for this query takes a while, and nobody has to wait for it.
         self.io.spawn_blocking(move || drop(tables));
         Ok(QueryResult { names, rows, compiled: Compiled::so_far().since(before.0), joined: JoinedRows::so_far().since(before.1), record: record.map_or(vec![], |record| record.take()) })
+    }
+
+    /// See [`Options::kept_memory`]. This query has needed so much.
+    fn keep_memory(&self, needed: usize) {
+        let most = self.most_needed.fetch_max(needed, Relaxed).max(needed);
+        process::keep_at_most(self.options.kept_memory + 2 * most);
     }
 
     /// Runs a query over a single table.

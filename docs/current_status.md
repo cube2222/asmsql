@@ -16,11 +16,18 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 The machine has 8 cores and 32 GB since 2026-12-28.
 
-**Running now:** closing gaps in the random tests (step 4), the functions for [JSON](workdocs/json-arrays.md), [joins by time](workdocs/joins-by-time.md), and intervals with parts, for [dates and times](workdocs/dates-and-times.md) (all step 10).
+**Running now:** [decimals with up to 38 digits](workdocs/large-decimals.md), closing gaps in the random tests (step 4), [joins by time](workdocs/joins-by-time.md), and intervals with parts, for [dates and times](workdocs/dates-and-times.md) (both step 10).
+
+**First of all, what fails in Kuba's benchmark on 32 cores,** with TPC-H and TPC-DS at scale factor 100. (Kuba, 2026-12-28)
+
+- **TPC-H Q21 took over 120 s,** which is fixed. Joins copied a list with a number for each stored key, again for each batch of rows.
+- **TPC-H Q1 fails, and Q11 from scale factor 5 on,** if it's written with `0.0001000000`. Decimals only have 64 bits. They get [up to 38 digits](workdocs/large-decimals.md), as in the others. Being built, and [JSON](workdocs/json-arrays.md) waits for that.
+- **`scripts/growth.py`** compares scale factor 1 and 5, and finds nothing else in TPC-H and TPC-DS that fails or gets far too slow.
+- **Whatever else comes up** in TPC-DS and the Join Order Benchmark.
 
 **Next, in this order:**
 
-1. **The whole suite** passed at `9329babc`, with 844 tests, on 2026-12-28. It runs again every few merges, with `ALONE=1 scripts/heavy.sh scripts/test.sh`.
+1. **The whole suite** passed at `a9ee34ff`, with 849 tests, on 2026-12-28. It runs again every few merges, with `ALONE=1 scripts/heavy.sh scripts/test.sh`.
 2. **The three open pieces** are done: subqueries over long lists, `LEFT JOIN`s with a condition about one side, and `CASE` with many `WHEN`s.
 3. **[Small fixes](workdocs/small-fixes.md):** the twelve confirmed ones are done. What's left is rare, or needs a design first.
 4. **Long runs of all random tests** with new seeds, for 45 minutes each: `scripts/heavy.sh scripts/random_tests.py 45`. There were three so far. Together with a closer look at random subqueries, they've found over 20 mistakes in the engine since 2026-12-28, which are fixed. Now the tests learn what they never tried: other joins in subqueries, errors, and `WITH` and window functions in there. After that, conditions about the outer row no longer wait in a list that all parts of `FROM` share, because a wrong result and two crashes came from who took them first.
@@ -44,6 +51,12 @@ The machine has 8 cores and 32 GB since 2026-12-28.
     - [Joins by time](workdocs/joins-by-time.md): as-of joins work, also written with `LATERAL` or a subquery, take about a fifth of DuckDB's time, and need little memory if the left table is small. Joins with two inequalities, such as events that overlap with a period, take 1.5 to 640 times less CPU time than before. Totals over them without making pairs are being built.
     - [JSON](workdocs/json-arrays.md): `unnest` for arrays, paths with wildcards, and making JSON. Being built.
 11. **The missing types:** first [unsigned integers](workdocs/unsigned-integers.md) (Kuba), which `hash` returns in DuckDB as well, then `STRUCT` and `MAP`, Parquet columns with decimals of more than 18 digits, and functions with functions in them, such as `list_transform`.
+
+    **Then look for more differences where all other engines agree, and we do something else,** and fix them. (Kuba) Decimals with more than 18 digits are one that we only found through a benchmark. In [our notes](sql-semantics.md), there are only five others, where we just support more. So it's about what nobody has tried yet:
+    - All functions, operators, casts and aggregates, with values at their limits: the largest and smallest numbers of each type, many digits, null, `NaN`, empty texts, lists and tables, and dates far away.
+    - The types of results, and how they're printed. Also errors where the others return something, and the other way round.
+    - Features that all three have and we don't.
+    - A script tries them in all four engines, such as `scripts/semantics/compare.py`, and only shows where the others agree and we don't. Where we differ on purpose, it says why.
 12. **Files in and out:**
     - `COPY TO` for Parquet, CSV and JSON, on all cores and with generated encoders.
     - Compressed CSV and JSON, folders such as `year=2024/`, and JSON files with one large array.

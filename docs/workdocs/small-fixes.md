@@ -10,6 +10,8 @@
 
 - A text in a condition that's put together can fail for a row where the condition before it is null, although that decides it already. `SELECT count(*) FROM (VALUES (NULL::INT, 9223372036854775807), (3, 1)) t(a, b) WHERE a = 3 OR (a = 1 AND (b + 1)::TEXT LIKE '5%')` says "out of range", and should return 1. With `b + 1 > 5` instead of the text, it does. DuckDB and DataFusion return 1, and PostgreSQL fails as well. Found with `RANDOM_SEED=13` in `expressions::sorted_and_limited`.
 
+- **Grouping before a join is given up too early if there are many groups.** TPC-DS Q22 takes 12 times the CPU time for 5 times the data (`scripts/growth.py "tpcds q22"`). At scale factor 1, it groups `inventory` by item first, with 40 ns for each row. At 5, that was only tried with 32,426 rows for 54,000 items, so nearly every row was a new group, and it looked slow: 1,585 ns, against 174 for looking up each row. With 10M rows, it would have paid off. So a trial has to be long enough for the number of different keys, which is known here from the stored table, or it has to be tried again later. (`GroupsFirst` in `joins/`) Measured while the machine was busy, so the numbers are rough.
+
 **Seen in the code or in old notes, but not checked:**
 
 - Finding the order of very many joins takes too long: 60 joined subqueries take 330 ms with 10 rows each, and a chain of 100 joins 1.7 s. After each table that's stored, `smallest_first` in `optimizer/joins/rule.rs` decides about all that are left again. It could keep the order from before if the next table is the one that was expected.

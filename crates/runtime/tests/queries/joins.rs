@@ -1948,6 +1948,35 @@ fn a_text_as_the_key_after_another_one() {
     }
 }
 
+/// Texts that are cut out of the same one have the same address, and only their length is different. That's the case with a dictionary. They are copied when the rows are
+/// stored, but each text only once.
+#[test]
+fn texts_with_the_same_start() {
+    let directory = Directory::new("same-start-test");
+    let path = |name: &str| directory.0.join(format!("{name}.parquet")).display().to_string();
+    let setup = format!(
+        "CREATE TABLE few AS SELECT i AS k, i % 7 AS v, 'a text that is much longer than all of these ' || (i % 3) AS t FROM range(500) AS r(i);\n\
+         CREATE TABLE many AS SELECT i % 600 AS k FROM range(5000) AS r(i);\n\
+         COPY few TO '{}';\nCOPY many TO '{}';\n",
+        path("few"),
+        path("many")
+    );
+    let cut = "SELECT k, CASE WHEN v % 2 = 0 THEN substring(t, 1, 20) ELSE substring(t, 1, 30) END AS s FROM few";
+    let queries = [
+        format!("SELECT k, s FROM many JOIN ({cut} UNION ALL SELECT k + 500, 'another text' FROM few) AS few USING (k)"),
+        format!("SELECT s, count(*) FROM many LEFT JOIN ({cut} UNION ALL SELECT k, t FROM few WHERE v = 3) AS few USING (k) GROUP BY s"),
+    ];
+    let expected = expected(&setup, &queries);
+    for (name, mut engine) in joining_engines(1) {
+        for table in ["few", "many"] {
+            engine.add(table, engine.open(&[path(table)]).unwrap());
+        }
+        for (sql, expected) in queries.iter().zip(&expected) {
+            check(&format!("{sql} -- {name}"), engine.query(sql), expected);
+        }
+    }
+}
+
 /// If one table fails and another one has no rows, the one that comes first in the usual order decides, also if both are read at the same time.
 #[test]
 fn a_table_that_fails_next_to_an_empty_one() {

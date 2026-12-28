@@ -269,3 +269,24 @@ impl Sink for Worker<'_, '_> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What's in place of a null can have any address, so nothing may read a text from there.
+    #[test]
+    fn nulls_with_an_address() {
+        let (memory, bytes) = (QueryMemory::new(1 << 30), b"a text that doesn't fit into 16 bytes");
+        let text = Text::new(bytes);
+        let (values, valid) = ([text, Text { first: text.first, rest: 8 }], [0b01]);
+        let column = ColumnBatch { values: values.as_ptr().cast(), valid: valid.as_ptr() };
+        // Once looking for copies that are there already, and once without that.
+        for pause in [0, 1] {
+            let (mut own, mut texts) = (Values { kept: Kept::Column(0, Type::Text), values: vec![], present: vec![] }, Texts::new(&memory));
+            own.add(column, 2, 0, 2, &mut texts, Some(&mut Copied { pause, ..Copied::new() })).unwrap();
+            let stored: &[Text] = unsafe { from_raw_parts(own.values.as_ptr().cast(), 2) };
+            assert_eq!((unsafe { stored[0].bytes() }, stored[1] == NO_TEXT, &own.present[..]), (&bytes[..], true, &[1, 0][..]));
+        }
+    }
+}

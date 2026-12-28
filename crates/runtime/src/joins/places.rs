@@ -183,3 +183,28 @@ impl<'m> Places<'m> {
         Ok(Places { of_rows: Some(places), starts: Some(starts), most_matches: most.into_iter().max().unwrap_or(1) as usize, order: Some(order), has_ties })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Cancel, joins::store::Chunk, limit::QueryMemory};
+
+    /// Rows are sorted in two parts, and nobody else notices if the only two that are the same are in different ones.
+    #[test]
+    fn a_tie_between_two_parts() {
+        const ROWS: usize = 40_000;
+        let (memory, cancel) = (QueryMemory::new(1 << 30), Cancel::default());
+        // The first part ends right before one of these.
+        let step = ROWS / (2 * SAMPLES);
+        for second in (0..2 * SAMPLES).map(|sample| sample * step) {
+            let mut chunk = Chunk::with_keys(vec![0; ROWS], 1, &memory).unwrap();
+            chunk.order = (0..ROWS as i64).collect();
+            if second > 0 {
+                chunk.order[second - 1] = second as i64;
+            }
+            let building = Building::new([&chunk].into_iter(), 2, &memory, &cancel);
+            let places = Places::sorted(&building, building.defaults(ROWS).unwrap(), 1).unwrap();
+            assert_eq!((places.has_ties, places.most_matches), (second > 0, ROWS), "{second}");
+        }
+    }
+}

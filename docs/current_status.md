@@ -16,13 +16,13 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 The machine has 8 cores and 32 GB since 2026-12-28.
 
-**Running now:** step 2, the small fixes 4, 5, 6 and 8 of step 3, getting the random tests ready for step 4, and the first two steps of [calculated patterns](workdocs/calculated-patterns.md) (step 9).
+**Running now:** step 2, the rest of the small fixes (step 3), getting the random tests ready for step 4, and the first two steps of [calculated patterns](workdocs/calculated-patterns.md) (step 9).
 
 **Next, in this order:**
 
 1. **The whole suite** is done: all 650 tests passed at `20a70d99`, on 2026-12-28. Since then, only documents and comments have changed.
 2. **[Subqueries over long lists](workdocs/subqueries-over-long-lists.md)** take far too much memory. Being built. The other two pieces of this step are done: `LEFT JOIN`s with a condition about one side, and `CASE` with many `WHEN`s.
-3. **[Small fixes](workdocs/small-fixes.md):** four are done, and four are being built. After that, somebody has to go through the others in there, which are less clear. The most useful one is probably `x IN (...)` with more than 5,000 numbers.
+3. **[Small fixes](workdocs/small-fixes.md):** all eight that were clear are done. What's left has to be checked first, and the most useful one is probably `x IN (...)` with more than 5,000 numbers.
 4. **A long run of all random tests** with new seeds, about 45 minutes. First, the tests need three fixes: `random_different_values` takes up to 3 GB for a table with 1,000 rows, `expressions::` fails with some seeds although the engine is right, and `sets::` takes more than 7 GB as a group.
 5. **Rename `Text` to `Bytes`,** the 16 bytes for a string, a list or JSON. That touches nearly everything, so nothing else should run meanwhile. The tests for three older fixes are a part of step 4 now: `498fd9c4` (constants in registers), `426fc2cc` (casting text to decimals) and `903423c6` (conditions with text functions over several tables).
 6. **A full benchmark.** On the new machine, DuckDB and DataFusion have to be measured again first, which takes over an hour. Four questions are left for it:

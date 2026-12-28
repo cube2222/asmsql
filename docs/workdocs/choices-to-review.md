@@ -11,6 +11,8 @@ What Kuba agrees to moves to [clarifications.md](../clarifications.md), and this
 - **A recursion such as `SELECT n + 1 FROM r` without a condition counts as endless,** although it would fail after billions of rounds, once `n` gets too large. There's no result either way. If something can fail, it first gets about 131,000 rows for that, so `n * 2` still says "out of range".
 - **Expressions can only be 1,000 levels deep,** as in DuckDB. PostgreSQL still runs `x + x + ...` with 3,000. Conditions with `AND` and `OR` don't count, so there can be thousands of them.
 - **A condition of an outer join that can't be calculated is only an error for rows that have a match.** So `a LEFT JOIN b ON a.k = b.k AND a.s::BIGINT > 5` works if the rows with a bad text have no match. PostgreSQL, DuckDB and DataFusion do the same.
+- **A subquery is still filtered by a single table if that's a slow file,** such as CSV, but the attempt gives up after the first 20th of the table if too many rows pass. The plan was to never try it with slow files. That would have made queries slower where few rows pass, such as 22 instead of 15 ms.
+- **Only text that can fail is made after a `LIMIT`.** For all other functions, making them late gained nothing, and cost up to 40% with a large limit.
 
 ## Waiting for Kuba
 

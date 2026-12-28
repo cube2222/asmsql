@@ -84,7 +84,7 @@ impl Quiet {
         // Where a number is within some range. `None` if it always is.
         let within = |value: &Expr, (min, max): (i128, i128)| {
             let [min, max] = [min, max].map(|end| end.clamp(limits.min as i128, limits.max as i128) as i64);
-            let is_always = !value.is_fallible() && crate::Exact::from(value.bounds(&|_| Bounds::ANY)).fits(Bounds::new(min, max));
+            let is_always = !value.is_fallible() && crate::Exact::from(value.bounds(&|_| Bounds::UNKNOWN)).fits(Bounds::new(min, max));
             (!is_always).then(|| Expr::compare(Comparison::Ge, value.clone(), number(min)).and(Expr::compare(Comparison::Le, value.clone(), number(max))))
         };
         match &expr.kind {

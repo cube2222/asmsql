@@ -1196,6 +1196,9 @@ fn connected_by_equalities() {
         "SELECT id, EXISTS (SELECT * FROM b WHERE b.k = a.k AND a.x < b.y), EXISTS (SELECT * FROM b WHERE b.k = a.k) FROM a",
         "SELECT id FROM a WHERE k NOT IN (SELECT k FROM b)",
         "SELECT id FROM a WHERE k NOT IN (SELECT k FROM b WHERE k IS NOT NULL)",
+        // Only rows where nobody knows whether they are in the inner one.
+        "SELECT id FROM a WHERE x NOT IN (SELECT y FROM b WHERE (b.k IN (SELECT m FROM c)) IS NULL)",
+        "SELECT id FROM a WHERE k IN (SELECT m FROM b WHERE (b.x IN (SELECT y FROM c WHERE c.k IN (SELECT m FROM d))) IS NULL AND b.id % 3 > 0)",
         "SELECT id, x NOT IN (SELECT 5 FROM b WHERE b.x NOT IN (SELECT y FROM c)) FROM a",
         "SELECT id FROM e WHERE x NOT IN (SELECT 5 FROM b WHERE b.x NOT IN (SELECT y FROM e))",
         "SELECT id FROM a WHERE x NOT IN (SELECT 5 FROM b WHERE b.x NOT IN (SELECT y FROM c WHERE y NOT IN (SELECT m FROM d)))",

@@ -175,7 +175,7 @@ pub fn number_of_name(key: &Expr) -> Option<Expr> {
     }
     let number = number.filter(|_| rest.kind == ExprKind::Null)?;
     // Whatever is in the table.
-    let Bounds { min, max, .. } = number.bounds(&|_| Bounds::ANY);
+    let Bounds { min, max, .. } = number.bounds(&|_| Bounds::UNKNOWN);
     (max as i128 - (min as i128) < cases.len() as i128 && (min..=max).all(|case| cases.contains(&case))).then(|| number.clone())
 }
 

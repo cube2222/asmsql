@@ -167,7 +167,7 @@ pub fn part_of_offset(name: &str, value: &Expr) -> Option<Expr> {
 pub fn moved(value: Expr, later: Interval, micros: Expr) -> Expr {
     let (zone, ty) = (value.ty.zone().expect("it has one"), value.ty);
     let is_same = [&later.months, &later.days].into_iter().map(|count| types::against(Comparison::Eq, count.clone(), 0, 0).expect("it's a number")).reduce(types::and).expect("there are two");
-    let is_same = is_same.simplified(&|_| Bounds::ANY);
+    let is_same = is_same.simplified(&|_| Bounds::UNKNOWN);
     let value = match constant(&is_same) {
         Some(1) => value,
         _ => types::either(is_same, value.clone(), moment(zone, days::moved(local(value), later))),

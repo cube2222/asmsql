@@ -63,7 +63,7 @@ impl Plan {
         let mut plan = below;
         if let Some(Plan::Filter { predicate, .. }) = above.first() {
             // Some of its columns can be constants, which may decide it.
-            let any = Bounds { nullable: true, ..Bounds::ANY };
+            let any = Bounds::UNKNOWN;
             let condition = of_inner(predicate).as_filter().simplified(&|_| any);
             plan = if condition.kind == ExprKind::Constant(1) { plan } else { plan.with_condition(condition) };
             above.remove(0);

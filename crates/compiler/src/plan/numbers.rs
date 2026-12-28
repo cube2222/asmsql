@@ -139,6 +139,8 @@ pub struct Bounds {
 impl Bounds {
     /// Nothing, apart from that it isn't null.
     pub const ANY: Bounds = Bounds { min: i64::MIN, max: i64::MAX, nullable: false };
+    /// Nothing at all, also not whether it's null.
+    pub const UNKNOWN: Bounds = Bounds { min: i64::MIN, max: i64::MAX, nullable: true };
     /// Of the constant that is always null.
     pub const NULL: Bounds = Bounds { min: 0, max: 0, nullable: true };
 

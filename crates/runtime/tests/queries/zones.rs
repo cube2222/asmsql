@@ -424,6 +424,11 @@ fn single_values() {
         assert_eq!(values(&engine, &format!("SELECT {sql}")).unwrap_or_else(|error| panic!("{sql}: {error}")), expected, "{sql}");
     }
     let mut engine = engine;
+    engine.add("flags", MemoryTable::new(vec![("b".into(), MemoryColumn::typed(Type::Boolean, &[0, 1])), ("x".into(), MemoryColumn::nullable(Type::Int32, &[None, Some(1)]))]));
+    for days in ["(NOT b)::INTEGER", "CASE WHEN x IS NULL THEN 1 ELSE 0 END"] {
+        let sql = format!("SELECT TIMESTAMPTZ '2024-07-01 12:00' + INTERVAL ({days}) DAY FROM flags");
+        assert_eq!(values(&engine, &sql).unwrap(), "2024-07-02 12:00:00+02; 2024-07-01 12:00:00+02", "{sql}");
+    }
     engine.add("t", MemoryTable::new(vec![("t".into(), MemoryColumn::typed(Type::TimestampTz(zone("Europe/Warsaw")), &[0, 1])), ("s".into(), MemoryColumn::text(&[Some("UTC"), None]))]));
     for sql in [
         "'2024-07-01 12:00' AT TIME ZONE 'UTC'", "t AT TIME ZONE 'Nowhere/City' FROM t", "t AT TIME ZONE '+02:00' FROM t", "t AT TIME ZONE 'UTC+2' FROM t", "t AT TIME ZONE '../zoneinfo/UTC' FROM t", "t AT TIME ZONE s FROM t", "t + 1 FROM t", "t + t FROM t",

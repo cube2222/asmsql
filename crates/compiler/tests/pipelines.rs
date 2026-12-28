@@ -301,7 +301,9 @@ impl Expressions<'_> {
             return self.one_of_constants(ty, depth);
         }
         if self.random.chance(8) {
-            let [left, right] = [self.number(depth - 1), self.number(depth - 1)];
+            // It has the type of the first one, and booleans are never anything but 0 and 1.
+            let as_number = |value: Expr| if value.ty == Type::Boolean { value.cast(Type::Int64) } else { value };
+            let [left, right] = [self.number(depth - 1), self.number(depth - 1)].map(as_number);
             return Expr { ty, ..Expr::extreme(self.random.chance(50), left, right) };
         }
         // Floats don't become timestamps.

@@ -596,6 +596,11 @@ impl Expr {
     fn bounds_over(&self, bounds: &[Bounds], input: &dyn Fn(usize) -> Bounds) -> Bounds {
         let nullable = bounds.iter().any(|b| b.nullable);
         match &self.kind {
+            // Conditions rely on that, also if somebody only says that nothing is known about it.
+            ExprKind::Column(number) if self.ty == Type::Boolean => {
+                let Bounds { min, max, nullable } = input(*number);
+                Bounds { min: min.clamp(0, 1), max: max.clamp(0, 1), nullable }
+            }
             ExprKind::Column(number) if self.ty.has_order() => input(*number),
             ExprKind::Column(number) => Bounds { nullable: input(*number).nullable, ..self.ty.limits() },
             ExprKind::Rest(_) | ExprKind::Concat(_) | ExprKind::Padded { .. } | ExprKind::FromFloatOrder(_) | ExprKind::Parsed { .. } => Bounds { nullable, ..self.ty.limits() },
@@ -1076,6 +1081,26 @@ mod tests {
                 1 => Expr::case(self.condition(depth - 1), self.text(depth - 1), self.text(depth - 1)),
                 2 => Expr::extreme(self.below(2) == 0, self.text(depth - 1), self.text(depth - 1)),
                 _ => Expr::concat((0..2 + self.below(3)).map(|_| self.text(depth - 1)).collect()),
+            }
+        }
+    }
+
+    /// If nothing is known about a boolean column, everything that's made of it can still be both.
+    #[test]
+    fn conditions_about_unknown_booleans() {
+        let column = |number| Expr::column(number, Type::Boolean);
+        let zero = Expr::constant(0, Type::Boolean);
+        let conditions = [
+            column(0), column(0).negated(), column(0).and(column(1)), column(0).or(column(1)), column(0).negated().or(column(1).and(column(2))), Expr::compare(Comparison::Eq, column(0).negated(), zero.clone()),
+            Expr::case(column(0), column(1).negated(), zero),
+        ];
+        for nullable in [false, true] {
+            let any = |_| Bounds { nullable, ..Bounds::ANY };
+            for condition in &conditions {
+                assert_eq!(condition.bounds(&any), Bounds { min: 0, max: 1, nullable }, "{condition:?}");
+                assert_eq!(condition.simplified(&any), *condition);
+                let case = Expr::case(condition.clone(), Expr::constant(5, Type::Int64), Expr::constant(7, Type::Int64));
+                assert_eq!(case.simplified(&any), case);
             }
         }
     }

@@ -165,7 +165,7 @@ fn without_parentheses(expr: &ast::Expr) -> &ast::Expr {
 
 /// A constant from 0 to 1.
 fn fraction(expr: &ast::Expr, of: &ast::Expr, scope: &mut dyn Scope) -> Result<Fraction> {
-    let value = expression(of, scope)?.simplified(&|_| Bounds { nullable: true, ..Bounds::ANY });
+    let value = expression(of, scope)?.simplified(&|_| Bounds::UNKNOWN);
     let fraction = match (&value.kind, value.ty) {
         (ExprKind::Constant(number), Type::Float64) => Fraction::of_float(f64::from_bits(*number as u64)),
         (ExprKind::Constant(number), Type::Float32) => Fraction::of_float(f32::from_bits(*number as u32)),

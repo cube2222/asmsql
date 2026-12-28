@@ -1,0 +1,79 @@
+# Current status
+
+Only the action plan, and where things are in the code. The main agent keeps both current, and removes what's done.
+
+## Action plan
+
+**We're in a pause since 2026-12-28, and nothing is running.** Kuba says when it goes on. A larger machine comes first, with 8 cores and 32 GB.
+
+**What's where:** the newest state is checked out in the main folder. It has four pieces that aren't on `main` yet, because the whole test suite never ran on them together: the memory of the Parquet reader, fewer threads if memory is scarce, `array_agg(DISTINCT x)` in any order, and the stored results of DuckDB.
+
+**Next, in this order:**
+
+1. **Run the whole suite,** and push to `main` if it passes: `scripts/heavy.sh scripts/test.sh`. The last commit that passed all of it is `0bed351b`. If something fails, fix it on top.
+2. **Finish three pieces,** each with its workdoc:
+   - Subqueries over long lists take far too much memory. Not started.
+   - `LEFT JOIN`s with a condition about one side are slow. The code is written.
+   - `CASE` with many `WHEN`s takes long to plan. Nearly finished.
+3. **A long run of all random tests** with new seeds, about 45 minutes. First find out why `random_different_values` needs up to 3 GB for a table with 1,000 rows.
+4. **Rename `Text` to `Bytes`,** the 16 bytes for a string, a list or JSON. And add tests for three older fixes that have none: `498fd9c4` (constants in registers), `426fc2cc` (casting text to decimals) and `903423c6` (conditions with text functions over several tables).
+5. **A full benchmark.** On the new machine, DuckDB and DataFusion have to be measured again first, which takes over an hour. Three questions are left for it:
+   - How fast is `array_agg(DISTINCT x)`? The queries are in `local/experiments/lists/distinct.sql`.
+   - Does counting the reader's memory cost speed? Compare with `45a22871`, mainly for texts, many columns, very short queries, zstd and lists.
+   - Did joins or `CASE` get slower because of step 2?
+6. **SQLStorm** with 1,000 random queries, 30 to 40 minutes. In the last run, only we had a result for 37 of them, and we don't know why for 35. The script prints DuckDB's reasons as totals now.
+7. **[Two experiments with stored results](research/20261226-stored-results.md#plan-two-experiments):** passing them on without storing them, and possibly kernels that work directly on rows.
+8. **Calculated patterns for `LIKE`, and `~` and `!~`.**
+
+**Also open: the rest of the cleanup of the documents,** which are the research notes and the architecture pages. Kuba says when.
+
+**Later, without an order:**
+
+- Find out why we're faster than DuckDB and DataFusion, by profiling two or three queries in all three engines.
+- Spilling to disk, behind a flag.
+- Benchmarks on something larger, such as the New York taxi dataset.
+- On the M4: run `scripts/duckdb.sh` once, then the full benchmark, and measure the [limits for joins and groups](research/20261224-joins-plan.md#whats-left) that come from Graviton5 or are guesses.
+
+**Parked commits,** which nobody may abandon: `open-left-join` and `open-case` (bookmarks, for step 2), `6e4ed402` (reading stored results in batches, for step 7), `54e91c44` (moving conditions into queries that are used several times), and `58fa53db` ([larger tables for groups](research/20261223-grouping-results.md#tried-larger-tables-if-all-groups-fit), which made our benchmark slower).
+
+## Layout
+
+Each file starts with a comment that says what it does.
+
+```
+crates/backend/        ARM64 instructions → machine code. Knows nothing about queries
+  src/inst.rs            the table that defines every instruction, once
+  src/func.rs            `Builder`, for writing functions with virtual registers
+  src/allocate.rs        register allocation. `encode.rs` and `jit.rs` make machine code
+
+crates/compiler/       SQL → functions for the backend
+  src/front_end/         SQL → plan
+  src/plan/              plans, expressions, bounds, and what's known about rows
+  src/optimizer/         which part of a statement runs next, and all rules (`rules.rs`). `joins/` has the order of joins
+  src/build/             plan → pipelines
+  src/pipeline.rs        pipelines as lists of loops, as plain data
+  src/generate/          pipelines → functions
+  src/text/              functions of text, JSON, lists and regular expressions
+  src/lines/             kernels for JSON and CSV files
+  src/sort/              kernels for sorting
+  src/*.rs               kernels for Parquet's encodings, Snappy, zstd, joins and windows
+  tests/                 random pipelines and kernels, compared with simple versions
+
+crates/runtime/        everything around generated code: files, threads, memory
+  src/lib.rs             `Engine`: tables, options, and running a query
+  src/program.rs         runs the parts of a statement that the planner asks for
+  src/schedule.rs        IO tasks, worker threads, cancelling
+  src/parquet/           reading Parquet files
+  src/lines/             reading JSON and CSV files
+  src/s3/                files on S3
+  src/groups.rs, joins/, sort/, recursion.rs, rows.rs, totals.rs   running each kind of query
+  src/limit.rs           the memory limit of a query
+  tests/queries/         whole queries against DuckDB. `by_hand/` is the suite on realistic data, as plain `.sql` files
+  tests/broken/          broken Parquet files
+
+crates/cli/            the `sqlasm` tool, and the benchmarks in `benches/`
+scripts/               tests, benchmarks, comparing engines and versions, and setting up a machine
+docs/                  see AGENTS.md. How to test, measure and set up a machine is in `development.md`
+poc/                   the prototype from before the compiler, a separate workspace
+local/                 data, tools and experiments, not checked in
+```

@@ -1,10 +1,10 @@
 # Hand-written prototype
 
-Hand-written Rust and NEON versions of a few queries, and a Snappy decompressor, to estimate how fast generated code could be before we build a compiler. Results are in the [prototype results](../research/20261223-prototype-results.md).
+Hand-written Rust and NEON versions of a few queries, and a Snappy decompressor, to estimate how fast generated code could be before we build a compiler. Results are in the [prototype results](../docs/research/20261223-prototype-results.md).
 
 It only covers what these queries need: no nulls, no overflow checks, Snappy or uncompressed Parquet, and delta widths up to 25 bits. Anything else panics.
 
-`src/loops.rs` is a separate experiment. It describes pipelines as lists of loops and runs them in a slow interpreter, to check that awkward queries fit the [planned design](../research/20261223-compiling-queries.md#lists-of-loops). To see the lists:
+`src/loops.rs` is a separate experiment. It describes pipelines as lists of loops and runs them in a slow interpreter, to check that awkward queries fit the [planned design](../docs/research/20261223-compiling-queries.md#lists-of-loops). To see the lists:
 
 ```sh
 cargo test --release --test loops -- --nocapture --test-threads 1

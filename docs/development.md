@@ -1,0 +1,46 @@
+# Working on this project
+
+How to test, measure and set up a machine. The rules are in [AGENTS.md](../AGENTS.md).
+
+## Commands
+
+```sh
+scripts/heavy.sh scripts/test.sh                                   # the whole suite, about 20 minutes on 4 cores
+scripts/heavy.sh cargo test --workspace --test queries -- joins::  # some tests
+BY_HAND=lists cargo test --workspace --test queries -- by_hand     # one file of the end-to-end suite. All of them take 30 s
+scripts/compare/compare.py main                                    # our speed against an earlier version, in turns
+ALONE=1 scripts/heavy.sh cargo bench -p cli -- tpch                # queries with "tpch" in their name, against the others
+ALONE=1 scripts/heavy.sh cargo bench -p cli -- all                 # all queries, about 15 minutes
+scripts/semantics/compare.py                                       # small queries in PostgreSQL, DuckDB, DataFusion and ours
+scripts/sqlstorm.py                                                # random queries of SQLStorm. Needs 10 GB
+scripts/add_workspace.sh <name>                                    # a copy of the repository for a subagent, in local/workspaces
+```
+
+- **Always test with `--workspace`.** With `-p`, cargo may choose other features, and compiles nearly everything again.
+- **`cargo bench -p cli -- all --others`** also measures DuckDB and DataFusion again, over an hour. That's only needed if their version, the data or the machine changes. `scripts/duckdb.sh` compiles DuckDB for the local CPU.
+- **DuckDB's answers for the end-to-end suite** are stored in `/tmp/sqlasm-duckdb-results`. If a query, a file or DuckDB's version changes, it runs again.
+- **Random tests** take seeds, such as `SUBQUERY_SEED=7 SUBQUERY_SETS=100`. Each one prints how to repeat a failure.
+- **New instructions** take one entry in `crates/backend/src/inst.rs`. The tests cover them automatically.
+
+## Measuring
+
+- Only compare versions in turns, never with numbers from another time. Below about 3%, `compare.py` can't show a difference.
+- Short queries need a warm-up of about 0.1 s, and the first run of a query can take several times as long.
+- On Linux, how a file got into the page cache [matters a lot](research/20261223-execution-and-io.md#how-a-file-got-into-the-page-cache). `cargo bench` takes care of that, other scripts don't.
+- The MacBook Air gets up to 40% slower under sustained load.
+- Evenly spaced numbers, such as `i * 7919 % 1000`, compress to almost nothing. DuckDB's `hash(i)` doesn't.
+- `perf` isn't allowed on the remote machine. `local/experiments/optimizer/profile.rs` samples itself instead.
+
+## Data and tools
+
+They're in `local/`, which isn't checked in. How to make them again is in [poc/README.md](../poc/README.md) and `scripts/linux_setup.sh`.
+
+- `data/tpch`, `data/tpcds`, `data/job`, `data/hits`: the benchmarks. `data/bench` has synthetic columns, and `data/reviews` and `data/csv` are for JSON and CSV.
+- `sqlstorm`: only `open` may be read.
+- `tools`: DataFusion, OctoSQL, PostgreSQL, and a DuckDB for the local CPU. Set `OCTOSQL_NO_TELEMETRY=1`, or OctoSQL sends usage data. Pass `-no-agent` to DuckDB.
+
+## Machines
+
+- **The remote machine,** `asm-compiler-claude-remote`, is where development happens. If memory runs out, it hangs completely, which is what `scripts/heavy.sh` prevents. `/tmp` is in memory. There are no AWS credentials on it.
+- **The benchmark machine** is an `m9g.2xlarge` in `eu-north-1`, and only a session on Kuba's laptop can start it: `local/aws/start.sh`, `stop.sh`, `sync.sh`, and `run.sh <command>`. It stops by itself after an hour. Everything in AWS is listed in `local/aws_resources.md`.
+- **Files on S3** are benchmarked from there, with `S3_BUCKET=... AWS_REGION=eu-north-1 cargo bench -p cli --bench s3`.

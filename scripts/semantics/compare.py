@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""What small queries return in PostgreSQL, DuckDB, DataFusion and our engine, for research/20261223-sql-semantics.md.
+"""What small queries return in PostgreSQL, DuckDB, DataFusion and our engine, for docs/research/20261223-sql-semantics.md.
 
     scripts/semantics/compare.py [part of a name]
 

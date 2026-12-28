@@ -6,7 +6,7 @@
 //! This gets around most of that. Before looking at any elements, it works out with SIMD how large an
 //! element would be if one started at each byte of a chunk, and from that the size of two in a row.
 //! Then a single load is enough to jump ahead by two elements. See
-//! `research/20261223-snappy-experiments.md`.
+//! `docs/research/20261223-snappy-experiments.md`.
 
 use backend::{B16, BitRange, Builder, Cond, Function, Label, Mask, P, Val, Var, X};
 use std::{array::from_fn, mem::offset_of};

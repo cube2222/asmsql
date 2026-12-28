@@ -1,4 +1,4 @@
-//! Decompresses zstd with generated kernels. See `research/20261225-zstd-plan.md`.
+//! Decompresses zstd with generated kernels. See `docs/research/20261225-zstd-plan.md`.
 
 mod decoder;
 mod format;

@@ -10,6 +10,8 @@ struct Rows {
     /// Another key, which also is for sorting.
     places: Vec<Option<i64>>,
     texts: Vec<Option<String>>,
+    /// The rows of each key.
+    of_key: BTreeMap<Option<i64>, Vec<usize>>,
 }
 
 impl Rows {
@@ -18,7 +20,7 @@ impl Rows {
         let nulls = *random.pick(&[0, 0, 30, 95]);
         let is_skewed = random.below(4) == 0;
         let key = |random: &mut Random| if is_skewed && random.below(3) > 0 { 0 } else { random.below(groups) as i64 };
-        let keys = (0..rows).map(|_| Some(key(random)).filter(|key| *key != 2)).collect();
+        let keys: Vec<Option<i64>> = (0..rows).map(|_| Some(key(random)).filter(|key| *key != 2)).collect();
         let places = (0..rows).map(|_| Some(random.below(20) as i64 - 10).filter(|place| *place != 3)).collect();
         let different = *random.pick(&[1, 5, 300, usize::MAX]);
         let longest = *random.pick(&[1, 12, 40, 40, 2000]);
@@ -28,7 +30,9 @@ impl Rows {
             (0..len).map(|_| *own.pick(&["a", "b", "ß", ",", " "])).collect::<String>()
         };
         let texts = (0..rows).map(|_| Some(text(random)).filter(|_| random.below(100) >= nulls)).collect();
-        Rows { keys, places, texts }
+        let mut of_key: BTreeMap<Option<i64>, Vec<usize>> = BTreeMap::new();
+        keys.iter().enumerate().for_each(|(row, key)| of_key.entry(*key).or_default().push(row));
+        Rows { keys, places, texts, of_key }
     }
 
     fn table(&self) -> MemoryTable {
@@ -42,8 +46,8 @@ impl Rows {
 
     /// The simple way: all rows with a key, or all of them.
     fn expected(&self, key: Option<Option<i64>>, call: &Call) -> Option<String> {
-        let rows = (0..self.keys.len()).filter(|row| key.is_none_or(|key| key == self.keys[*row]) && (!call.is_filtered || self.places[*row].is_some_and(|place| place > 0)));
-        let mut rows: Vec<usize> = rows.filter(|row| self.texts[*row].is_some()).collect();
+        let mut rows: Vec<usize> = key.map_or_else(|| (0..self.keys.len()).collect(), |key| self.of_key[&key].clone());
+        rows.retain(|row| self.texts[*row].is_some() && (!call.is_filtered || self.places[*row].is_some_and(|place| place > 0)));
         let text = |row: usize| self.texts[row].as_ref().unwrap();
         let place = |row: usize| (self.places[row].is_none(), self.places[row]);
         // Sorting keeps the order of the table otherwise.

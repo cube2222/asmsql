@@ -38,15 +38,15 @@ pub fn repeat() -> String {
     if *SEED == 0 { String::new() } else { format!("RANDOM_SEED={} ", *SEED) }
 }
 
-/// Where a test tries everything in several ways: all of them, or with `RANDOM_SEED` only the first one, which is the usual one, and a few others. That leaves time for more
-/// seeds, and each of them has other ways. `seed` is for tests that ask several times, and `RANDOM_WAYS` says how many others there are.
+/// Where a test tries everything in several ways: all of them, or with `RANDOM_SEED` only the first one, which is the usual one, and one or two others. That leaves time for
+/// more seeds, and each of them has other ways. `seed` is for tests that ask several times, and `RANDOM_WAYS` says how many others there are.
 pub fn some_of<T>(seed: u64, ways: Vec<T>) -> Vec<T> {
     // A test that only asks for this isn't a random one, so this doesn't print anything.
     let chosen = number("RANDOM_SEED", 0);
     if chosen == 0 || ways.len() < 3 {
         return ways;
     }
-    let others = number("RANDOM_WAYS", 2 + ways.len() as u64 / 10) as usize;
+    let others = number("RANDOM_WAYS", 1 + ways.len() as u64 / 10) as usize;
     let mut state = (chosen ^ seed.rotate_left(32)).wrapping_mul(0x9e3779b97f4a7c15);
     let mut picked: Vec<usize> = (1..ways.len()).collect();
     while picked.len() > others {

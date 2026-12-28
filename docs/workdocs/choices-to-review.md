@@ -27,6 +27,10 @@ What Kuba agrees to moves to [clarifications.md](../clarifications.md), and this
 - **If several conditions of a filter could fail, they run in the order in which they're written.** So one of them can still fail for a row that a later one would have ruled out. If only one of them can fail, that never happens. The other engines can also fail there.
 - **A join key that's a text and can't be calculated can fail the query,** even if an earlier condition about another table rules that row out. Keys that are numbers already work like that, as decided for errors in keys.
 - **A subquery within a name from `WITH` that's used several times is calculated once and stored,** like the name itself. If a `UNION ALL` is used several times, each use reads its tables again, but only up to 100 tables, or four times as many as the statement has. Beyond that, its rows are stored, which takes memory.
+- **An interval is a single number of microseconds,** so `INTERVAL '26 hours'` prints as `1 day 02:00:00`, and its `hour` is 2. PostgreSQL, DuckDB and DataFusion all say 26 there. For the difference of two timestamps, they print the same as we do. It takes half the memory, and is as fast as a number.
+- **An interval with months can't be a column of a result,** such as `SELECT age(a, b)`, because months have different lengths. Adding it to a date, comparing it and `extract(year FROM age(a, b))` work.
+- **`date_diff('week', a, b)` counts Mondays.** DuckDB 2.0.1 counts how often seven days are over, but its documentation and its developers say that it should be Mondays.
+- **The 21st century starts with 2001,** as in PostgreSQL. In DuckDB's `date_trunc` and `date_diff`, it's 2000.
 
 ## Waiting for Kuba
 

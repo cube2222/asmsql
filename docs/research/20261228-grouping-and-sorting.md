@@ -1,0 +1,158 @@
+# Grouping, sorting, windows and lists
+
+What we measured, what others do, and what we tried and dropped. How it all works today is [on its own page](../architecture/grouping-and-sorting.md).
+
+Times are the best of several runs in ms, over 20M rows unless noted otherwise. "M4" is the MacBook Air, and "Graviton5" the AWS machine, with 8 or 4 cores. Most scripts weren't kept.
+
+## Grouping
+
+### What made it faster
+
+On the M4, on 2026-12-23:
+
+- **Not branching on whether a group is new.** If half of the rows are in one group and most others are new, the CPU can't predict it. Always storing the key took that case from 34 to 28 ms. With few groups, it's 13% slower, so a thread only changes to this version once its table was full.
+- **Splitting large partitions again,** until merging takes a table of at most 512 KB: 44 instead of 55 ms with only different keys, and 234 instead of 398 with 100M of them.
+- **Using null counts.** Many columns could have nulls, but the footer says that there are none. Without room for them, 100M different keys took 234 instead of 280 ms, and 2.0 instead of 2.9 GB.
+- **Trying the table again** after a while: 43 instead of 75 ms if all keys are different at first, and the same later. Otherwise, one thread has to merge most of the rows.
+
+### What didn't help
+
+- **Prefetching while merging:** 2 ms slower with 2M groups, and at best 3 ms faster with only different keys.
+- **Tables that are up to three quarters full,** instead of half: 4 ms slower with 2M groups.
+- **1,024 instead of 256 partitions from the start:** 43 instead of 54 ms with only different keys, but 27 instead of 23 with 2M groups, and 40 instead of 33 with one very common key.
+
+### When a thread gives up on its table
+
+**From 40 groups per 100 rows on,** a full table isn't worth it, and the next rows go straight to the partitions. At first, the limit was 70. On a Graviton5, for groups of 16 and about 40 bytes:
+
+| Keys | From 70 on | From 40 on |
+|---|---|---|
+| 20,000 | 9.0 / 28.4 | 9.1 / 18.4 |
+| 45,000 | 23.9 / 19.0 | 14.7 / 18.9 |
+| Long tail (Zipf 1, 100M keys) | 36.4 / 44.4 | 31.1 / 38.3 |
+| Half different, then a single one | 40.8 / 31.4 | 23.5 / 28.1 |
+| 60% of the rows in 3 groups, the others different | 27.0 / 33.7 | 29.2 / 40.8 |
+
+**The last one is the price.** But tens of thousands of groups and long tails are common in real data, and a few huge groups among different keys are rare. A limit of 20 didn't help.
+
+### Larger tables if all groups fit
+
+**Tried on 2026-12-27 and dropped.** The commit is parked as `58fa53db`, and the results are in `local/experiments/groups`.
+
+**The problem:** a thread's table has at most 1 MB. With slightly more groups than fit, it's filled and emptied hundreds of times. A table for all groups is much faster then, although it's larger than the cache. With 10M rows and evenly spread keys:
+
+| | 1 MB, as today | Up to 8 MB |
+|---|---|---|
+| A sum, 33,000 groups | 25.7 | 10.2 |
+| 5 values for each group, 8,000 groups | 69.4 | 14.1 |
+| 5 values for each group, 33,000 groups | 77.1 | 26.7 |
+
+**But it made more queries of our benchmark slower than faster.** Threads estimated the number of groups while their table filled up, and only got a larger one if all groups would fit. With the stricter of two rules, 12 of 156 queries were 6 to 27% slower, mostly distinct values and grouping by text. Only 2 were faster (32 to 23 ms, and 46 to 38).
+
+- **Real columns are hardly ever evenly spread,** apart from numbers of customers or products. For those, the estimate is within 3%. For search phrases, URLs or users, it's off by up to 23%, or there's no end in sight.
+- **A larger table for everybody** makes keys that keep changing up to 40% slower.
+- **The benchmark should have come first.** The experiment had no texts that are compared, no distinct values, and very many rows for each group.
+
+**Still open:** why distinct values and texts got slower, although the estimate was right for them. Claude's guess is that merging the large tables of all threads doesn't fit into the cache, unlike partitions. And whether only groups with several values, which gain the most, could have larger tables.
+
+### When memory gets scarce
+
+Rows that go straight to the partitions can fill the memory, although there are few groups in the end. So threads merge their partitions early then. If no two rows share a group, that's in vain, and takes 2.1 times as long as with enough memory. (2026-12-25)
+
+### Distinct counts are two groupings
+
+**The other way is a set of values for each group.** With many small groups, that's a lot of tiny tables, and with a huge one, a single set that all threads need. Two groupings avoid both, and need hardly any new code that has to be fast.
+
+**What didn't help:** a separate grouping for the query's other aggregates. It saved 7 to 15% with few keys and many values, and cost up to 60% otherwise. (2026-12-24)
+
+### `ROLLUP`
+
+- **With few groups, subtotals cost nearly nothing.** If nearly all rows are different, the query takes about twice as long as without them. (Graviton5 with 4 cores, 2026-12-25)
+- **Tried and dropped:** partitions by only some of the keys, so that the next subtotal can stay in the same one. Of 20 queries, two got 8 and 10% faster, and one with eight keys 3% slower. Most of the time goes into hash tables, which stay the same.
+
+## Sorting
+
+### What made it faster
+
+Random keys took 35.1 ms at first, and then 25.7: about 5 for reading and packing, 9 for moving rows to their parts, and 11 for the rest. (Graviton5 with 8 cores, 2026-12-23)
+
+- **Finding the part of a row by its first bits.** They choose one of 8,192 ranges, with only a few splitters in each. A [tree of splitters](https://arxiv.org/abs/1705.02257) takes 10 steps for each row. That took 2.8 instead of 9.2 ms. If a few keys are huge, the logarithm of the key does the same.
+- **Not moving anything if the rows are in order already:** 13.2 instead of 25.4 ms.
+- **Parts of their own for very common keys:** 21.7 instead of 31.9 ms if half of the rows have the same one.
+- **Sorting only rows with the same first bits by the next ones,** and not the whole part again: 53 instead of 82 ms with clusters of close numbers.
+
+### What didn't help
+
+- **Digits of at most 8, 9 or 11 bits** instead of 10, and moving fewer or more rows one by one.
+- **Other sizes of parts.** 1 MB instead of 512 KB was up to 7% faster for most queries, but 9% slower with three keys, and 13% with 8 columns. 256 KB was 4 to 11% slower everywhere.
+
+**Open:** the best size on the M4, whose caches are different. And whether moving rows gets faster if a few of each part are collected first, and then written at once.
+
+### The best rows
+
+- **Starting with the best row groups** took `LIMIT 10` from 4.6 to 0.6 ms for a sorted file, and to 1.6 for random numbers, whose smallest values differ a bit between row groups. DataFusion [does it as well](https://datafusion.apache.org/blog/2025/09/10/dynamic-filters/), and was faster before.
+- **The first bound comes from all threads together.** With "the latest 100 entries of one user", a single thread takes long to find so many. That way, at most 30 of 98 row groups were read, instead of 57 to 90.
+
+## Window functions
+
+### What queries use
+
+- **TPC-DS** has `rank()` in 8 of its queries, totals of partitions in 8, and a running total in one.
+- **SQLStorm:** of the 4,700 queries that we may read, 2,065 have a window. 1,328 use `row_number`, 900 a rank, 7 `lag` or `lead`, and 3 a sliding frame. (Counted with `grep` on 2026-12-28)
+
+So neither says much about frames, and tests and benchmarks for them have to be our own.
+
+### What the paper from HyPer says
+
+[Leis et al. 2015](https://www.vldb.org/pvldb/vol8/p1058-leis.pdf), read without the appendices:
+
+- **Sorting is nearly everything.** For `rank` over 10M rows, partitioning took 32 to 46 ms, sorting 139 to 198, and the function itself 6 to 12. (table 2)
+- **Large partitions have to be split between threads.** If one has half of the rows, that was 5.9 times as fast as a single thread, and only 1.9 times without splitting. (section 5.5) They choose parts by the hash of the partition, so that's a special case. We split by the sorted keys, and it isn't.
+- **Sliding frames get a tree of partial results,** the segment tree, whenever another way could take quadratic time. (section 4.3)
+
+**DuckDB does the same,** and splits large partitions since version 1.1. (Articles from [2021](https://duckdb.org/2021/10/13/windowing.html) and [2025](https://duckdb.org/2025/02/14/window-flying.html), read by an agent)
+
+### Why we need no segment tree
+
+- **Sums of whole numbers and decimals** are the difference of two running sums.
+- **Everything else** is merged about twice for each row, for any size of the frame, and also if the size changes. `crates/compiler/src/frames.rs` explains how.
+- **Nothing is subtracted from floats.** After a value of 1e16, later sums would be wrong, as [in DataFusion](../other_engine_bugs.md#sums-of-floats-in-sliding-frames-lose-rows).
+
+**The largest of 1,000 rows** took us 69 ms, DataFusion 4,384, and DuckDB 6,462, though over a sorted column, which helps us. (Graviton5 with 4 cores, 2026-12-26)
+
+### Rows with the same key
+
+**In DuckDB and DataFusion, `row_number()` gave another result in each of five runs** if rows had the same key. (3M rows in 1,000 partitions, 2026-12-25)
+
+**Ours goes by the place in the table,** which is free with a single sort. But with two unrelated orders, queries took 2.0 to 2.6 times as long. So by [the rule of 10%](../clarifications.md#windows), such rows then go by the order that the first window leaves, which is still the same in every run. (2026-12-26)
+
+## `string_agg` and `array_agg`
+
+**`DISTINCT` is by far the most common form.** Of the 4,700 queries, 875 have `string_agg`, 662 of them with `DISTINCT`. `array_agg` is in 78, with `DISTINCT` in 72. An `ORDER BY` inside is rare, and so are all other functions for lists.
+
+**What made them faster,** on a Graviton5 with 4 cores:
+
+- **For many groups:** a single short text stays right in its group, and groups leave a thread's table after each morsel. That made `array_agg` with a million groups 6 times faster.
+- **For a few groups with much text:** threads share them by how much text they have, and not by their number. For 100 groups with 264 MB, `array_agg` took 42 instead of 73 ms, and `string_agg` 34 instead of 40. (2026-12-27)
+
+**The order of distinct values is expensive.** With 18M different pairs in 100 groups, `array_agg(DISTINCT x)` took 294 ms, and DuckDB 230. Finding the pairs only took 67. The rest was for the order in which the values first came, and a third of all time for loading each value from another place after sorting. That's why it [returns any order](../clarifications.md#order-of-rows) since 2026-12-28, which hasn't been measured yet. `string_agg(DISTINCT x, ', ')` still keeps the order.
+
+## How a list is stored
+
+**Each list is one gapless block of memory,** and the engine sees 16 bytes for it, with a length and an address. That's the same as for a text, so grouping, joining and sorting need hardly any code of their own.
+
+**Others keep the values of many lists in one long column,** and a list is a place in it. [ClickHouse](https://github.com/ClickHouse/ClickHouse/blob/master/src/Columns/ColumnArray.h) and [Arrow](https://arrow.apache.org/docs/format/Columnar.html#variable-size-list-layout) store where each list ends. [DuckDB](https://github.com/duckdb/duckdb/blob/v2.0.1/src/include/duckdb/common/types.hpp) stores a place and a length, so lists can change their order without moving values.
+
+**But for stored rows and keys of groups, they need blocks as well.** [ClickHouse](https://github.com/ClickHouse/ClickHouse/blob/master/src/Columns/ColumnArray.cpp) (`serializeValueIntoArena`) and [DuckDB](https://github.com/duckdb/duckdb/blob/v2.0.1/src/common/types/row/tuple_data_scatter_gather.cpp) copy each list into one, and Arrow has a [format for rows](https://docs.rs/arrow-row). So they have two formats, and we only have the second one.
+
+| | Gapless blocks | One long column |
+|---|---|---|
+| Grouping, joining, sorting, storing | The same code as for texts | Has to be built for lists |
+| Going over all values of all lists | One jump for each list | Fastest |
+| Reading from Parquet | Each list is put together | Values can stay in the page |
+
+**Our weak spot is reading lists only to go over them once.** So `unnest`, `cardinality(a)`, `a[1]` and `= ANY(a)` work right on the values of the Parquet page, without putting lists together.
+
+### Long columns as a second format
+
+**An option for later,** which Kuba wants to keep. Lists would stay in long columns while they're read and calculated with, and only become blocks for groups, joins and stored rows. That would help queries that go over many short lists after a join, or right after `array_agg` has made them. The price is a second version of each function, and converting between the two.

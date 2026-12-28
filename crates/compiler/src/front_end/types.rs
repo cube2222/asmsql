@@ -4,7 +4,7 @@
 use super::{json, lists, unsupported, zones};
 use crate::{
     Arithmetic, Bounds, Column, Comparison, Error, Exact, Expr, ExprKind, FloatFunction, JsonFunction, Pad, Result, RowFunction, Stretches, Substring, TextFunction, TextList, Trim, Type, ZoneFunction, ZoneKind,
-    calendar::DAY, converted as closest, float_order, floats::MOST_DIGITS,
+    converted as closest, float_order, floats::MOST_DIGITS,
     from_float_order, json_values::Form, parse_text, plan::power_of_ten, text::{LONGEST_REPEATED, MOST_PADDED, cannot_convert, no_result},
 };
 use std::{cmp::Ordering, sync::Arc};
@@ -499,15 +499,7 @@ pub fn between_rounded(lower: Expr, upper: Expr, distance: Expr) -> Expr {
 
 // ---- Dates and timestamps ----
 
-/// A day in the unit of a type. `None` if it's not about days, and also with a time zone, where they don't all have the same length.
-pub(super) fn length_of_day(ty: Type) -> Option<i64> {
-    match ty {
-        Type::Date => Some(1),
-        Type::Timestamp => Some(DAY),
-        Type::TimestampNs => Some(DAY * 1000),
-        _ => None,
-    }
-}
+pub(super) use crate::calendar::length_of_day;
 
 pub fn is_day(ty: Type) -> bool {
     length_of_day(ty).is_some()

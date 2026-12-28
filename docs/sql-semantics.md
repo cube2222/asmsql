@@ -35,8 +35,7 @@ What PostgreSQL, DuckDB, DataFusion and we do where SQL leaves room, or where en
 | `SELECT b * 2, a + 1 AS b` | Error | Error | Error | Error |
 | `SELECT (SELECT ...) AS b, b * 2` | Error | Error | Error | Works |
 | `GROUP BY b + 1` | Error | Error | Works | Works |
-| Two items called `b`, in `WHERE b > 5` | Error | The last one | Error | The last one |
-| The same in `HAVING`, `QUALIFY` and `ORDER BY` | Error | The last one | Error | The first one |
+| `SELECT a AS b, -a AS b`, what `b` is in the rest of the query | Error | The last one | Error | The last one |
 
 - **A column always comes before such a name,** because that's what it means in standard SQL. So a query from PostgreSQL returns the same with us.
 
@@ -320,6 +319,29 @@ DataFusion has no JSON type.
 | Length of `string_to_array('', ',')` | 0 | 1 | 0 |
 | `cardinality` of lists in lists | **Counts all inner values** | Counts the outer ones | Counts the outer ones |
 | `array_agg(DISTINCT x)` | **Sorted** | Any order | Any order |
+
+## Series
+
+`generate_series(1, 10, 3)` includes the end, and `range(1, 10, 3)` doesn't. DataFusion has none that depends on a column.
+
+| | PostgreSQL | DuckDB | DataFusion | Ours |
+|---|---|---|---|---|
+| `SELECT generate_series(1, 3)` | A row for each | A list | A list | **A list** |
+| `range(1, 3)` | Error | 1 and 2 | 1 and 2 | 1 and 2 |
+| `generate_series(3)` | Error | From 0 to 3 | From 0 to 3 | From 0 to 3 |
+| `FROM generate_series(1, 3) AS t`, the name of its column | `t` | `generate_series`, and `t` works as well | `value` | `t`, and `generate_series` works as well |
+| `generate_series(1.5, 4)` | 1.5, 2.5, 3.5 | Error | Error | Error |
+| Dates with an interval | Timestamps with a time zone | Timestamps | Timestamps | **Timestamps** |
+| Dates without an interval, or with a number | Error | Error | Error | Error |
+| A step of 0, or of `INTERVAL '0 days'` | Error | Error, but an empty list in `SELECT` | Error | Error |
+| `INTERVAL '1 month -31 days'` as the step | No rows from January to May | Error | Error | Error |
+| `INTERVAL '3 days -36 hours'` as the step | Works | Error | Error | Works |
+| Each day at 2:30 with a time zone, but one day doesn't have that time | 3:30 from that day on | 3:30 from that day on | Ends before that day | **3:30 only on that day** |
+| All numbers with 64 bits, `LIMIT 3` | Writes all of them to the disk first, so it never ends | No rows | Works | Works |
+
+- With a time zone, all of them count hours in UTC, and days and months by the local time.
+- With months, each value is the one before plus the step, in all of them. So from 2024-01-31 on, it's 02-29, 03-29 and 04-29.
+- There are no rows if a part is null, or if the end comes before the start.
 
 ## Windows and groups
 

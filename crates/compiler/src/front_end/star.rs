@@ -155,7 +155,7 @@ impl<'a> Star<'a> {
 
     /// The same without those that are replaced by something with an aggregate, and without their names.
     pub fn keys(&self, scope: &mut TableScope) -> Result<Vec<Expr>> {
-        let Columns { supported, unsupported: others } = scope.all(self)?;
+        let Columns { supported, unsupported: others, .. } = scope.all(self)?;
         if let Some(column) = others.first() {
             return unsupported(format!("column `{}`, {}", column.name, column.reason));
         }

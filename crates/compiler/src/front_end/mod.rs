@@ -17,6 +17,7 @@ mod outside;
 mod pairs;
 mod quantiles;
 mod recursion;
+mod series;
 mod sets;
 mod star;
 mod statement;
@@ -77,6 +78,8 @@ struct Output {
 struct Columns {
     supported: Vec<Output>,
     unsupported: Vec<UnsupportedColumn>,
+    /// Those that can only be used by their names, and aren't a part of `*`. Any other column with the same name comes first.
+    hidden: Vec<Output>,
 }
 
 impl<'a> Clauses<'a> {
@@ -344,8 +347,7 @@ impl<'a> Clauses<'a> {
                 others.push(condition);
                 continue;
             }
-            // Of several results with the same name, the first one is meant here.
-            match groups.around().context.only_columns(|| passes(condition, groups)) {
+            match passes(condition, groups) {
                 Err(Error::UnknownColumn(_)) => others.push(condition),
                 passes => level.filter(passes?),
             }
@@ -408,7 +410,7 @@ impl<'a> Clauses<'a> {
         let items = &self.select.projection;
         let item = match key {
             ast::Expr::Identifier(name) if matches!(table.named(name), Err(Error::UnknownColumn(_))) => {
-                items.iter().find(|item| matches!(item, SelectItem::ExprWithAlias { alias, .. } if alias.value.eq_ignore_ascii_case(&name.value)))
+                items.iter().rfind(|item| matches!(item, SelectItem::ExprWithAlias { alias, .. } if alias.value.eq_ignore_ascii_case(&name.value)))
             }
             _ => match integer(key) {
                 Some(position) => Some(at(position, items)?),
@@ -436,7 +438,7 @@ impl<'a> Clauses<'a> {
 
     /// The columns of the result, and what it's sorted by.
     fn outputs(&self, scope: &mut dyn Scope) -> Result<(Vec<Output>, Vec<SortKey>)> {
-        let Columns { supported: outputs, unsupported: others } = self.columns(scope)?;
+        let Columns { supported: outputs, unsupported: others, .. } = self.columns(scope)?;
         let sort: Vec<SortKey> = match self.order_by {
             Some(ast::OrderByKind::Expressions(keys)) => {
                 let mut scope = AliasScope { input: scope, outputs: &outputs, alias_first: true };
@@ -494,7 +496,7 @@ fn keep(level: &Level, conditions: &[&ast::Expr], scope: &mut dyn Scope) -> Resu
 
 /// The values of the result's columns, all of which have to be supported.
 fn outputs_of(clauses: &Clauses, scope: &mut dyn Scope) -> Result<Vec<Expr>> {
-    let Columns { supported, unsupported: others } = clauses.columns(scope)?;
+    let Columns { supported, unsupported: others, .. } = clauses.columns(scope)?;
     match others.first() {
         Some(column) => unsupported(format!("column `{}`, {}", column.name, column.reason)),
         None => Ok(supported.into_iter().map(|output| output.expr).collect()),
@@ -590,7 +592,7 @@ fn output(item: &SelectItem, scope: &mut dyn Scope) -> Result<Columns> {
         SelectItem::ExprWithAlias { expr, alias } => (expr, alias.value.clone()),
         item => return if let Some(star) = Star::of(item)? { star.columns(scope) } else { unsupported(item) },
     };
-    Ok(Columns { supported: vec![Output { expr: expression(expr, scope)?, name }], unsupported: vec![] })
+    Ok(Columns { supported: vec![Output { expr: expression(expr, scope)?, name }], ..Columns::default() })
 }
 
 #[cfg(test)]

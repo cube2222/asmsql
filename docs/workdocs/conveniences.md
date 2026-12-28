@@ -60,4 +60,28 @@ Tried on 2026-12-28 with PostgreSQL 18, DuckDB 2.0.1 and DataFusion 56:
   | `hash(l_comment)` | 24 ms | 71 ms |
 - **Not done:** `COLUMNS` with a lambda function, `*COLUMNS(*)` as several arguments, `COLUMNS(t.* EXCLUDE (a))`, `* GLOB` and `* SIMILAR TO`. Clear errors, and rare.
 
-**State:** step 1 is done, and steps 2 and 3 are open.
+**Step 2 is done** (2026-12-28), apart from what's left out below. Tests are in `series.rs`, `lists.rs` of the compiler, and `by_hand/series.sql`, and what others do is in [sql-semantics.md](../sql-semantics.md#series).
+
+- **A series between two constants is a table without memory** (`Origin::Progression`): how many rows there are, and a first value and a step for each column. Any part of it can be calculated from the row number, so conditions, and the keys of a finished join table, turn into ranges of rows. Values of subqueries are known before that's needed.
+- **If the ends depend on a row, it's an `unnest` without lists** (`Added` in `program.rs`). The first value, the step and the count are normal expressions, and a kernel makes the values. That also works in `SELECT unnest(range(n))`.
+- **With months, each value depends on the one before.** From the first one whose day every month has, up to the 28th, only the number of the month changes. So a kernel then makes four at once, without a loop over the months before.
+- **With a time zone,** hours are a series in UTC, and days and months are one of local times, which become moments afterwards. So all of the above works the same way.
+- **Few rows can become many values.** So tables in memory have smaller morsels below an `unnest`, going by how many values there probably are (`Scan::per_row`). Before, 100,000 rows with 68 months each only had one thread.
+- **Measured** against DuckDB 2.0.1 on 8 cores of Graviton5, in turns, the best of five, while others used the machine as well. The tables are those of TPC-H at scale factor 1:
+
+  | | Ours | DuckDB |
+  |---|---|---|
+  | `sum(i)` of a billion values | 85 ms | 996 ms |
+  | `WHERE i % 7 = 3`, a billion values | 177 ms | 4,585 ms |
+  | `GROUP BY i % 1000`, a billion values | 399 ms | 9,139 ms |
+  | `WHERE i BETWEEN 5000 AND 5010`, or joined with `nation`, out of a billion | 1.0 and 1.5 ms | 1,267 and 1,777 ms |
+  | Which of 6 million numbers aren't in `orders` | 11.5 ms | 115 ms |
+  | `orders` for each day in 40 years | 18 ms | 34 ms |
+  | How many lines are on the way on each day: 99 million values | 90 ms | 510 ms |
+  | All months between the first and last order of each customer: 6.8 million | 51 ms | 114 ms |
+  | `generate_series(1, l_linenumber)` for 6 million rows | 24 ms | 76 ms |
+  | The same as lists | 12.5 ms | 92 ms |
+- **Fixed on the way:** `LEFT JOIN LATERAL unnest(a) WITH ORDINALITY ... ON true` returned 1 in place of null for rows without values, and `-9223372036854775808` wasn't a number.
+- **Left out, with clear errors:** lists of months that depend on the row (in `FROM` and `unnest`, they work), a number of months that isn't a constant, an outer join with a condition other than `true` (as for `unnest`), more than 4 billion values for one table, and with a time zone, a step that has both days and hours.
+
+**State:** steps 1 and 2 are done, and step 3 is open.

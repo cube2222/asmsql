@@ -39,7 +39,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
 10. **The gaps for everyday queries:**
     - [Dates and times](workdocs/dates-and-times.md): `date_diff`, `strftime`, `time_bucket` and similar functions, intervals as values, and timestamps with a time zone work. `strptime`, `to_char` and `TIME` are next.
     - Aggregates are done: `arg_max`, `first`, `bool_and`, quantiles, `mode`, `corr`, bits and approximate counts, and "the latest row for each customer" with `row_number() = 1` or `DISTINCT ON` is a grouping now. Rare ones are left, such as `histogram`, `skewness`, `approx_top_k`, and quantiles in sliding frames.
-    - [Conveniences](workdocs/conveniences.md): names from the same `SELECT`, `SELECT * EXCLUDE`, `COLUMNS`, `GROUP BY ALL` and `FROM` first work. `generate_series`, `filename`, `EXPLAIN`, `DESCRIBE` and views are next.
+    - [Conveniences](workdocs/conveniences.md): names from the same `SELECT`, `SELECT * EXCLUDE`, `COLUMNS`, `GROUP BY ALL`, `FROM` first, and `generate_series` work. `filename`, several statements, views, `EXPLAIN` and `DESCRIBE` are being built.
     - [Joins by time](workdocs/joins-by-time.md): as-of joins work, also written with `LATERAL` or a subquery, and take a fifth of DuckDB's time. What's left is the way for a small left table, and joins with two inequalities, such as events that overlap with a period.
     - [JSON](workdocs/json-arrays.md): `unnest` for arrays, paths with wildcards, and making JSON. Designed.
 11. **The missing types:** `STRUCT` and `MAP`, Parquet columns with decimals of more than 18 digits, large unsigned integers, and functions with functions in them, such as `list_transform`.

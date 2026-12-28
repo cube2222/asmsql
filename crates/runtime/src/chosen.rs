@@ -19,7 +19,7 @@ impl ChosenTable {
     /// See [`ChosenRows::new`].
     pub fn new(table: Arc<Table>, places: &[&[[u8; 8]]], threads: usize) -> Self {
         let rows = match &*table {
-            Table::Memory(table) => ChosenRows::new(places, table.morsels(None).map(|rows| rows.len()), threads),
+            Table::Memory(table) => ChosenRows::new(places, table.morsels(None, 1).map(|(_, rows)| rows.len()), threads),
             Table::Parquet(table) => ChosenRows::new(places, table.sizes(), threads),
             _ => unreachable!("only these can be read again fast enough"),
         };

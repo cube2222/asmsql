@@ -196,6 +196,7 @@ impl RowFunction {
             RowFunction::Split => find::simple_split(texts[1], texts[0], numbers[0]).to_vec(),
             RowFunction::Extreme { largest } => if (texts[0] > texts[1]) == largest { texts[0] } else { texts[1] }.to_vec(),
             RowFunction::List { of, kind: ListRow::Concat } => list::simple_concat(of, [texts[0], texts[1]]),
+            RowFunction::List { of, kind: ListRow::Series } => list::simple_series(of, [numbers[0], numbers[1], numbers[2]]),
             RowFunction::List { of, kind } => {
                 let function = kind.with_constants(of, &texts[1..].iter().map(|text| Some(*text)).collect::<Vec<_>>(), numbers);
                 function.expect("the others are constants").apply_text(texts[0])

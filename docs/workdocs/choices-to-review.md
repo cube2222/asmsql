@@ -50,6 +50,11 @@ What Kuba agrees to moves to [clarifications.md](../clarifications.md), and this
 - **`ASOF JOIN` with `MATCH_CONDITION` keeps rows without a match,** as in Snowflake, where that syntax is from. With DuckDB's `ASOF JOIN ... ON`, they're left out, as in DuckDB.
 - **If several rows are equally good in an `ASOF JOIN`, it's the first one in the table.** In DuckDB and Snowflake, it can be any of them.
 - **`ASOF JOIN` by text is an error.** DuckDB allows it, but it's hardly ever needed.
+- **`generate_series` over dates returns timestamps without a time zone,** as in DuckDB and DataFusion. In PostgreSQL, they have one.
+- **`SELECT generate_series(1, 3)` is a list,** as in DuckDB. In PostgreSQL, it's three rows. In `FROM`, it's always rows.
+- **If clocks are set forward at midnight, only that day of a series starts at 1:00.** In PostgreSQL and DuckDB, all days after it do as well.
+- **A series that would make more than 280 trillion values is an error right away,** unless the query may not need all of them.
+- **If two items in `SELECT` have the same name from `AS`, it's always the last one that's meant,** as in DuckDB. Before, `ORDER BY` took the first one. In PostgreSQL, it's an error.
 
 ## Waiting for Kuba
 

@@ -2,7 +2,7 @@
 //! table below, whose columns are those of the rows, and then the lists.
 
 use super::Table;
-use crate::{Expr, Facts, Scan, Unnested};
+use crate::{Added, Expr, Facts, Scan, Unnested};
 
 /// How to read the table below.
 #[derive(Debug)]
@@ -10,7 +10,7 @@ pub struct UnnestScan {
     pub scan: Scan,
     /// For each column of the other scan, where it comes from. `None` for those that are calculated from others there.
     pub columns: Vec<Option<UnnestColumn>>,
-    /// The position of each list in the scan.
+    /// The position of each list in the scan, or of the numbers that a series is made from.
     pub lists: Vec<usize>,
 }
 
@@ -28,6 +28,7 @@ impl UnnestScan {
     pub fn new(scan: &Scan, of: &Unnested, facts: &Facts) -> UnnestScan {
         let mut table = Table::new(facts, None);
         let rows = of.side.columns.len();
+        let items = if of.added == Added::Lists { of.lists.len() } else { 1 };
         let columns = scan.columns.iter().map(|column| {
             if column.is_calculated(&scan.columns) {
                 return None;
@@ -40,14 +41,15 @@ impl UnnestScan {
                     let value = Expr::column(column.number, facts.columns[column.number].ty);
                     UnnestColumn::Row(table.column(&functions.into_iter().rev().fold(value, |value, function| Expr::of_text(function, value))))
                 }
-                Some(number) if number < of.lists.len() => UnnestColumn::Item(number),
+                Some(number) if number < items => UnnestColumn::Item(number),
                 Some(_) => UnnestColumn::Place,
             })
         });
         let columns = columns.collect();
-        let lists = of.lists.iter().enumerate().map(|(number, list)| table.column(&Expr::column(rows + number, list.ty))).collect();
+        let lists = of.lists.iter().take(of.added.needed(of.lists.len())).enumerate().map(|(number, list)| table.column(&Expr::column(rows + number, list.ty))).collect();
         // Nothing can say how many rows are enough, because each of them can have any number of values.
-        let mut below = Scan { can_end_early: scan.can_end_early, ..table.scan() };
+        let per_row = of.facts(facts).estimated_rows.0 / facts.estimated_rows.0.max(1);
+        let mut below = Scan { can_end_early: scan.can_end_early, per_row: per_row.max(1), ..table.scan() };
         let is_about_rows = |column: usize| column < rows;
         below.conditions.extend(scan.conditions.iter().filter(|condition| is_about_rows(condition.column)).cloned());
         below.text_conditions.extend(scan.text_conditions.iter().filter(|condition| is_about_rows(condition.column)).cloned());

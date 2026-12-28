@@ -1,7 +1,7 @@
 //! Says what the planner decided, for the record of a statement. Nothing of this happens unless somebody wants to see it.
 
 use super::{For, Planner, Then};
-use crate::{JoinKind, JoinTree, Origin, Plan};
+use crate::{Added, JoinKind, JoinTree, Origin, Plan};
 
 impl Planner<'_> {
     /// Everything that was decided since the last time.
@@ -58,9 +58,11 @@ impl Planner<'_> {
             Origin::Query(number) => format!("query {number}"),
             Origin::Stored(part) => format!("part {part}"),
             Origin::Union { sides, .. } => format!("({})", sides.iter().map(|side| self.name_of(&side.origin)).collect::<Vec<_>>().join(" ∪ ")),
-            Origin::Unnested(of) => format!("values of lists in {}", self.name_of(&of.side.origin)),
+            Origin::Unnested(of) if of.added == Added::Lists => format!("values of lists in {}", self.name_of(&of.side.origin)),
+            Origin::Unnested(of) => format!("a series for each row of {}", self.name_of(&of.side.origin)),
             Origin::Chosen(chosen) => format!("the rows of {} at the places in {}", self.name_of(&chosen.of), self.name_of(&chosen.by)),
             Origin::Constants(rows) => format!("{} constant rows", rows.rows),
+            Origin::Progression(of) => format!("a series with {} rows", of.rows),
             Origin::Joined => "joined rows".into(),
             Origin::Recursion(recursion) => format!("all rounds of query {}", recursion.next),
             Origin::LastRound(_) => "the last round".into(),

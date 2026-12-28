@@ -1,6 +1,6 @@
 //! Turns expressions in SQL into typed ones.
 
-use super::{Columns, Output, best_rows::{self, Which}, days, grouping::Keys, intervals, json, level::Level, lists, outside::is_name, pairs, quantiles::{self, Quantiles}, sort_key, star::Star, subqueries::{self, Around}, tables::TableScope, types, unnest, unsupported, windows, zones};
+use super::{Columns, Output, best_rows::{self, Which}, days, grouping::Keys, intervals, json, level::Level, lists, outside::is_name, pairs, quantiles::{self, Quantiles}, series::Series, sort_key, star::Star, subqueries::{self, Around}, tables::TableScope, types, unnest, unsupported, windows, zones};
 use crate::{
     Aggregate, Arithmetic, CalculatedLike, CalculatedRegex, Case, Comparison, ConstantText, Error, Expr, ExprKind, FloatFunction, Regex, Result, RowFunction, SortKey, Spread, TextFunction, TextOfRows, Trim, Type, json_values::Form, parse_text,
     text::cannot_convert,
@@ -164,8 +164,8 @@ impl<'a> Scope<'a> for GroupScope<'a> {
             let key = self.keys.find(&name, &output.expr, &self.table).ok_or(Error::NotGrouped(output.name))?;
             Ok(Output { expr: key, name: name.to_string() })
         };
-        let Columns { supported, unsupported } = self.table.all(star)?;
-        Ok(Columns { supported: supported.into_iter().map(key).collect::<Result<_>>()?, unsupported })
+        let Columns { supported, unsupported, .. } = self.table.all(star)?;
+        Ok(Columns { supported: supported.into_iter().map(key).collect::<Result<_>>()?, unsupported, hidden: vec![] })
     }
 
     fn results(&mut self) -> Option<&mut Results<'a>> {
@@ -189,10 +189,13 @@ impl<'a> Scope<'a> for AliasScope<'_, 'a> {
 
     fn column(&mut self, expr: &ast::Expr) -> Result<Option<Expr>> {
         let ast::Expr::Identifier(name) = expr else { return self.input.column(expr) };
+        if self.input.results().is_some_and(|results| results.find(expr).is_some()) {
+            return if self.alias_first { aliased(expr, &mut *self.input).map(Some) } else { self.input.column(expr) };
+        }
         let is_named = |output: &&Output| output.name.eq_ignore_ascii_case(&name.value);
         let mut named = self.outputs.iter().filter(is_named).map(|output| &output.expr);
         let alias = named.next().cloned();
-        // Such as after `SELECT a.x, b.x`. If these are aliases, the first one is meant, as in DuckDB.
+        // Such as after `SELECT a.x, b.x`.
         if named.any(|other| Some(other) != alias.as_ref())
             && let Err(error @ Error::AmbiguousName(_)) = self.input.column(expr)
         {
@@ -463,6 +466,7 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
         ("initcap", [text]) => of_text(expr, TextFunction::Capitalize, text, scope),
         ("reverse", [text]) => of_text(expr, TextFunction::Reverse, text, scope),
         ("md5", [text]) => of_text(expr, TextFunction::Md5, text, scope),
+        ("generate_series" | "range", _) => Series::new(expr, scope)?.list(),
         ("hash", [_, ..]) => types::hash(arguments.iter().map(|value| expression(value, scope)).collect::<Result<_>>()?),
         ("strpos" | "instr", [text, needle]) => {
             let texts = [text, needle].map(|value| self::text(expr, value, scope));

@@ -11,9 +11,10 @@
 //! The front end makes a query for each subquery that can't be merged into the one around it. What happens with them after that is up to the
 //! [`Planner`](crate::Planner).
 
-use crate::{Column, Estimate, Expr, Facts, Plan, Type};
+use crate::{Bounds, Column, Estimate, Expr, Facts, Plan, Type, calendar::length_of_day, unnest::MonthStep};
 use std::{
     collections::{HashMap, HashSet},
+    ops::Range,
     sync::Arc,
 };
 
@@ -85,6 +86,8 @@ pub enum Origin {
     Chosen(Box<Chosen>),
     /// Rows that are a part of the statement.
     Constants(Arc<Constants>),
+    /// Rows that are calculated from their numbers.
+    Progression(Arc<Progression>),
     /// All rounds of a subquery that uses itself.
     Recursion(Recursion),
     /// Within such a one, the rows of the round before. A copy of the query for each round reads the stored ones instead.
@@ -128,12 +131,32 @@ pub struct Side {
 pub struct Unnested {
     /// The rows, and the columns that are needed of them.
     pub side: Side,
-    /// About the same table as those columns. If there are several and some have fewer values, these are null after that.
+    pub added: Added,
+    /// About the same table as those columns. If there are several and some have fewer values, these are null after that. For a series, these are numbers about it.
     pub lists: Vec<Expr>,
     /// Whether a row without any values comes once, with null in place of them.
     pub keeps_rows: bool,
     /// Counted from 1.
     pub has_place: bool,
+}
+
+/// What each row is repeated for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Added {
+    /// The values of lists.
+    Lists,
+    /// Those of a series with this type, which are never stored. The numbers have 64 bits: the first value, the step, how many values there are, and one that no
+    /// value is after.
+    Series(Type),
+    /// The same if each value is some months after the one before. The numbers are the first value, one that no value is after, and 1 if there are any, or 0.
+    Months(Type, MonthStep),
+}
+
+impl Added {
+    /// How many of the numbers are needed for making the values. The others only say something about them.
+    pub fn needed(self, lists: usize) -> usize {
+        if let Added::Series(_) = self { 3 } else { lists }
+    }
 }
 
 /// Rows of a table for which another query has found out that they are the only ones that are needed.
@@ -163,6 +186,53 @@ pub struct Constants {
     pub rows: usize,
     /// For each of them, the values of all rows. They are constants or null.
     pub columns: Vec<Vec<Expr>>,
+}
+
+/// Rows for `generate_series`. No memory has them, because whoever reads them can calculate any part.
+#[derive(Debug, PartialEq)]
+pub struct Progression {
+    pub rows: usize,
+    /// For each column, what its values are. They have 64 bits.
+    pub lines: Vec<Line>,
+}
+
+/// The value is `start + number * step`, where the number of the first row is 0.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Line {
+    pub start: i64,
+    pub step: i64,
+}
+
+impl Line {
+    pub fn at(self, row: usize) -> i64 {
+        self.start.wrapping_add((row as i64).wrapping_mul(self.step))
+    }
+
+    /// Of all values, if there is at least one.
+    pub fn bounds(self, rows: usize) -> Bounds {
+        let last = self.at(rows - 1);
+        Bounds::new(self.start.min(last), self.start.max(last))
+    }
+
+    /// The first row whose value isn't smaller than this one, or isn't larger if the values get smaller. It can be after the last one, or before the first.
+    fn first_from(self, value: i64) -> i128 {
+        let distance = if self.step > 0 { value as i128 - self.start as i128 } else { self.start as i128 - value as i128 };
+        let step = self.step.unsigned_abs() as i128;
+        distance.div_euclid(step) + (distance.rem_euclid(step) > 0) as i128
+    }
+
+    /// The rows whose values are between these two.
+    pub fn rows_between(self, min: i64, max: i64, rows: usize) -> Range<usize> {
+        if min > max {
+            return 0..0;
+        }
+        let (first, last) = if self.step > 0 { (min, max) } else { (max, min) };
+        let step = self.step.unsigned_abs() as i128;
+        let distance = if self.step > 0 { last as i128 - self.start as i128 } else { self.start as i128 - last as i128 };
+        let within = |row: i128| row.clamp(0, rows as i128) as usize;
+        let (start, end) = (within(self.first_from(first)), within(distance.div_euclid(step) + 1));
+        start..end.max(start)
+    }
 }
 
 impl Constants {
@@ -233,7 +303,11 @@ impl Unnested {
 
     /// The types of all columns.
     pub fn types(&self) -> Vec<Type> {
-        let items = self.lists.iter().map(|list| if let Type::List(of) = list.ty { *of } else { unreachable!("only lists have values") });
+        let of_list = |list: &Expr| if let Type::List(of) = list.ty { *of } else { unreachable!("only lists have values") };
+        let items = match self.added {
+            Added::Lists => self.lists.iter().map(of_list).collect(),
+            Added::Series(ty) | Added::Months(ty, _) => vec![ty],
+        };
         self.side.columns.iter().map(|column| column.ty).chain(items).chain(self.has_place.then_some(Type::Int64)).collect()
     }
 
@@ -245,9 +319,42 @@ impl Unnested {
         const _: () = assert!(Unnested::MOST_ROWS >= MOST);
         let rows = self.side.columns.len();
         let types = self.types();
-        let columns = below.columns[..rows].iter().copied().chain(types[rows..].iter().map(|ty| Column::any(*ty, true)));
-        let estimated_rows = Estimate(below.estimated_rows.0.saturating_mul(USUAL_LENGTH));
-        Facts { most_rows: below.most_rows.saturating_mul(MOST).min(Unnested::MOST_ROWS), estimated_rows, columns: columns.collect() }
+        let mut columns: Vec<Column> = below.columns[..rows].iter().copied().chain(types[rows..].iter().map(|ty| Column::any(*ty, true))).collect();
+        let (mut most, mut usual) = (MOST, USUAL_LENGTH);
+        if let Some((count, values)) = self.added.bounds(&below.columns[rows..].iter().map(|column| column.bounds).collect::<Vec<_>>()) {
+            columns[rows].bounds = Bounds { nullable: self.keeps_rows, ..values };
+            most = usize::try_from(count.max).unwrap_or(0).clamp(self.keeps_rows as usize, Unnested::MOST_ROWS);
+            // If their number is limited by something, it's probably somewhere in between.
+            usual = if most < 1 << 20 { usize::try_from(count.min).unwrap_or(0).midpoint(most).max(1) } else { USUAL_LENGTH };
+        }
+        let estimated_rows = Estimate(below.estimated_rows.0.saturating_mul(usual));
+        Facts { most_rows: below.most_rows.saturating_mul(most).min(Unnested::MOST_ROWS), estimated_rows, columns }
+    }
+}
+
+impl Added {
+    /// How many values of a series a row can have, and what they can be, given the same for its numbers.
+    fn bounds(self, numbers: &[Bounds]) -> Option<(Bounds, Bounds)> {
+        let between = |a: Bounds, b: Bounds| Bounds::new(a.min.min(b.min), a.max.max(b.max));
+        let along = |goes_up: Option<bool>, first: Bounds, last: Bounds| match goes_up {
+            Some(true) => Bounds::new(first.min, last.max.max(first.min)),
+            Some(false) => Bounds::new(last.min.min(first.max), first.max),
+            None => between(first, last),
+        };
+        match self {
+            Added::Lists => None,
+            Added::Series(_) => {
+                let goes_up = if numbers[1].min > 0 { Some(true) } else if numbers[1].max < 0 { Some(false) } else { None };
+                Some((numbers[2], along(goes_up, numbers[0], numbers[3])))
+            }
+            Added::Months(ty, step) => {
+                let values = along(Some(step.months > 0), numbers[0], numbers[1]);
+                // Every month has at least 28 days.
+                let days = (values.max as i128 - values.min as i128) / length_of_day(ty).expect("it's about days") as i128;
+                let most = days / (28 * step.months.unsigned_abs() as i128) + 1;
+                Some((Bounds::new(numbers[2].min, i64::try_from(most).unwrap_or(i64::MAX)), values))
+            }
+        }
     }
 }
 
@@ -336,5 +443,25 @@ impl Query {
     /// Of the columns that its plan makes.
     pub fn types(&self) -> Vec<Type> {
         self.columns().iter().map(|column| column.ty).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rows_of_a_line() {
+        let ends = [i64::MIN, i64::MIN + 1, -7, -1, 0, 1, 2, 5, 9, 10, 11, 100, i64::MAX - 1, i64::MAX];
+        for (start, step, rows) in [(1, 3, 4), (10, -4, 3), (0, 1, 11), (i64::MIN, i64::MAX, 3), (i64::MAX, i64::MIN, 2), (i64::MAX - 5, 2, 3), (7, 1, 1)] {
+            let line = Line { start, step };
+            let values: Vec<i64> = (0..rows).map(|row| line.at(row)).collect();
+            let bounds = line.bounds(rows);
+            assert_eq!((bounds.min, bounds.max), (*values.iter().min().unwrap(), *values.iter().max().unwrap()));
+            for (min, max) in ends.iter().flat_map(|min| ends.iter().map(move |max| (*min, *max))) {
+                let expected: Vec<usize> = (0..rows).filter(|row| (min..=max).contains(&values[*row])).collect();
+                assert_eq!(line.rows_between(min, max, rows).collect::<Vec<_>>(), expected, "{line:?} between {min} and {max}");
+            }
+        }
     }
 }

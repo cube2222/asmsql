@@ -4,7 +4,6 @@
 
 use super::{
     Failures, GroupState, NewText, Parameters, address, advance, calendar::{self, SingleDate}, column_pointers, concat::{FormPart, TextWriter}, condition, division, floats,
-    lanes::{Calculator, Known, Lanes},
     pack,
     texts::{self, NewTexts},
 };
@@ -544,10 +543,7 @@ impl Generator<'_> {
                         return;
                     }
                 }
-                let number = f.fmov_d_x(number);
-                let dates = if bounds.is_narrow() { Lanes::Narrow(number.cast()) } else { Lanes::Wide([number.cast(); 2]) };
-                let result = calendar::of_dates(&mut Calculator { f: &mut *f, known: &mut Known::default(), zeros: None }, *function, dates, bounds);
-                (out, Scalar { number: f.smov_x_s(result), present })
+                (out, Scalar { number: calendar::of_date(f, *function, number, bounds), present })
             }
             Step::CompareFloats { out, op, left, right, ty, right_can_be_nan } => {
                 let present = both(f, get(left).present, get(right).present);

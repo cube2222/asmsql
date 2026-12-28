@@ -44,6 +44,6 @@ impl<'a> Rows<'a> {
             let (_, last) = values.next().expect("there is a row");
             Output { expr: values.fold(last, |others, (row, value)| Expr::case(is_row(row), value, others)), name: name(number) }
         };
-        Ok((Columns { supported: columns.into_iter().enumerate().map(picked).collect(), unsupported: vec![] }, tree))
+        Ok((Columns { supported: columns.into_iter().enumerate().map(picked).collect(), ..Columns::default() }, tree))
     }
 }

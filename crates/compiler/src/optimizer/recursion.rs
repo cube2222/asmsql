@@ -28,7 +28,7 @@
 //! go on forever.
 
 use super::{Finished, For, Optimization, Part, Planner, Running, State, Then, needs::{NeedsOfTable, Rows}};
-use crate::{Aggregate, Compared, Comparison, Error, Expr, ExprKind, Facts, JoinInput, JoinKind, JoinTree, Origin, Plan, Rounds, Query, Recursion, Side, Stored, SubqueryId, Type};
+use crate::{Added, Aggregate, Compared, Comparison, Error, Expr, ExprKind, Facts, JoinInput, JoinKind, JoinTree, Origin, Plan, Rounds, Query, Recursion, Side, Stored, SubqueryId, Type};
 use std::{cell::RefCell, collections::{BTreeMap, BTreeSet, HashMap, HashSet}, ops::Range, time::{Duration, Instant}};
 
 /// About how long it takes to store a row of a table and to put it into a hash table, with several threads.
@@ -426,8 +426,12 @@ impl Planner<'_> {
             }),
             Origin::Unnested(of) => {
                 let rows = of.side.columns.len();
-                let expr = if column < rows { Some(&of.side.columns[column]) } else { of.lists.get(column - rows) };
-                expr.is_some_and(|expr| expr.is_fallible() || expr.column_numbers().into_iter().any(|column| self.origin_can_fail(&of.side.origin, column, seen)))
+                let exprs = match of.added {
+                    _ if column < rows => &of.side.columns[column..=column],
+                    Added::Lists => of.lists.get(column - rows..=column - rows).unwrap_or(&[]),
+                    Added::Series(_) | Added::Months(..) => &of.lists,
+                };
+                exprs.iter().any(|expr| expr.is_fallible() || expr.column_numbers().into_iter().any(|column| self.origin_can_fail(&of.side.origin, column, seen)))
             }
             _ => false,
         }

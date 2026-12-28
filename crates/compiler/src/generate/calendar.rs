@@ -4,7 +4,7 @@
 //! months are close to evenly spaced, and a multiplication and a shift find the right one, without any branches or tables.
 //! That's from "Euclidean Affine Functions and Applications to Calendar Algorithms" by Neri and Schneider.
 
-use super::{division::{by_constant_lanes, divide}, lanes::{Calculator, Lanes}};
+use super::{division::{by_constant_lanes, divide}, lanes::{Calculator, Known, Lanes}};
 use crate::{Arithmetic, Bounds, calendar::{BLOCK, DateFunction, START}};
 use backend::{BitRange, Builder, Cond, Mask, S4, Val, X};
 
@@ -92,9 +92,17 @@ pub fn of_dates(calculator: &mut Calculator, function: DateFunction, dates: Lane
     }
 }
 
+/// The same for a single one.
+pub fn of_date(f: &mut Builder, function: DateFunction, date: Val<X>, bounds: Bounds) -> Val<X> {
+    let date = f.fmov_d_x(date);
+    let dates = if bounds.is_narrow() { Lanes::Narrow(date.cast()) } else { Lanes::Wide([date.cast(); 2]) };
+    let result = of_dates(&mut Calculator { f, known: &mut Known::default(), zeros: None }, function, dates, bounds);
+    f.smov_x_s(result)
+}
+
 /// The first day of a month that is counted from January of year 0, if there's a date for it. In between, this is about days from so many years ago that they don't
 /// fit in 32 bits. But they are only added up, so the last 32 bits of the result are still right.
-fn start_of_any_month(f: &mut Builder, months: Val<S4>) -> Val<S4> {
+pub fn start_of_any_month(f: &mut Builder, months: Val<S4>) -> Val<S4> {
     let more = all(f, BLOCKS_BEFORE * MONTHS_PER_BLOCK - 2);
     let later = f.add_4s(months, more);
     let start = start_of_month(f, later);
@@ -319,7 +327,7 @@ fn start_of_earlier_month(f: &mut Builder, months: Val<S4>) -> Val<S4> {
 
 #[cfg(test)]
 mod tests {
-    use super::{super::lanes::Known, *};
+    use super::*;
     use DateFunction::{FromMonths, Months};
     use backend::{Kernel, P, Pool};
 

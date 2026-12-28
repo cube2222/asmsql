@@ -548,7 +548,7 @@ impl Joining<'_, '_> {
             let value = if matches!(&aggregate, ast::Expr::Function(function) if is_count(function)) { types::first_present(vec![value, zero]) } else { value };
             (aggregate, value)
         });
-        let results = Results { items: &clauses.select.projection, count: 0 };
+        let results = Results { items: &clauses.select.projection, count: clauses.select.projection.len() };
         let mut scope = OnlyGroup { aggregates: known.collect(), outer: scope, named: &clauses.named, results };
         let columns = if needs_columns || clauses.select.having.is_some() { clauses.columns(&mut scope)?.supported } else { vec![] };
         let having = clauses.select.having.as_ref().map(|having| predicate(having, &mut AliasScope { input: &mut scope, outputs: &columns, alias_first: false }));
@@ -1131,7 +1131,7 @@ impl<'a> Context<'a> {
             && let Some(by) = BestBy::of(clauses, &[]).filter(|_| !clauses.is_grouped())
             && let Some(BestRowOf { tree, on, best, columns }) = self.best_row(clauses, by, &look, level, &mut inputs, scope)?
         {
-            return Ok((inputs, Columns { supported: columns, unsupported: vec![] }, tree, on, Some(best)));
+            return Ok((inputs, Columns { supported: columns, ..Columns::default() }, tree, on, Some(best)));
         }
         let names = look.outer.iter().map(|used| Ok((used.name.clone(), known(&used.name, scope.column(&seen_from_outside(&used.name))?)?))).collect::<Result<Vec<_>>>()?;
         // The fewer rows there are, the fewer values it has to run for.
@@ -1148,10 +1148,10 @@ impl<'a> Context<'a> {
     fn joined_with(&self, query: &ast::Query, body: &Body, values: Values, exprs: Vec<Expr>, inputs: &mut Inputs) -> Result<(Columns, JoinTree, Expr)> {
         let query = self.for_values(query, body, &values)?;
         let schema = query.schema();
-        let (Columns { supported: mut columns, unsupported }, tree) = inputs.add_table(Origin::Query(self.add(query)), schema);
+        let (Columns { supported: mut columns, unsupported, hidden }, tree) = inputs.add_table(Origin::Query(self.add(query)), schema);
         let own = columns.split_off(columns.len() - exprs.len());
         let on = exprs.into_iter().zip(own).enumerate().map(|(number, (expr, own))| values.is_same(number, expr, own.expr)).reduce(types::and);
-        Ok((Columns { supported: columns, unsupported }, tree, on.expect("it depends on something")))
+        Ok((Columns { supported: columns, unsupported, hidden }, tree, on.expect("it depends on something")))
     }
 
     /// A subquery for each of some values, which are the last columns of its result.
@@ -1244,7 +1244,7 @@ impl<'a> Context<'a> {
 
     /// Whether reading the same rows again is faster than storing them. These can be stored already.
     pub fn is_cheap(&self, origin: &Origin) -> bool {
-        if let Origin::Table(number) = origin { !self.known.slow_tables.contains(number) } else { matches!(origin, Origin::Query(_) | Origin::Constants(_) | Origin::LastRound(_)) }
+        if let Origin::Table(number) = origin { !self.known.slow_tables.contains(number) } else { matches!(origin, Origin::Query(_) | Origin::Constants(_) | Origin::Progression(_) | Origin::LastRound(_)) }
     }
 
     pub fn schema_of(&self, query: usize) -> Schema {

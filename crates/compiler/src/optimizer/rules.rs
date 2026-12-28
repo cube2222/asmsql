@@ -19,7 +19,7 @@ pub enum Optimization {
     NothingToDo,
     /// Joins that only look for the first match, because it makes no difference how often a row comes.
     FirstMatches,
-    /// Outer joins that add nothing that's needed, and `DISTINCT` over rows that are different already.
+    /// Outer joins that add nothing that's needed, or only the key of another one, and `DISTINCT` over rows that are different already.
     UnneededJoins,
     /// Conditions that are checked as early as possible.
     EarlyConditions,
@@ -92,6 +92,7 @@ pub const DOWN: &[Rule] = &[
     Rule { of: None, apply: |planner, query| planner.prepare_joins(query) },
     Rule { of: Some(Optimization::UnneededJoins), apply: |planner, query| planner.drop_joins(query) },
     Rule { of: Some(Optimization::FirstMatches), apply: |planner, query| planner.find_first_matches(query) },
+    Rule { of: Some(Optimization::UnneededJoins), apply: |planner, query| planner.look_through_keys(query) },
     Rule { of: Some(Optimization::EarlyConditions), apply: |planner, query| planner.filter_before_pairs(query) },
     // Conditions can make a simpler join of another one.
     Rule { of: None, apply: |planner, query| planner.separate_joins(query) },

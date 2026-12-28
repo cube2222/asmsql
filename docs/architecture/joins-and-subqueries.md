@@ -45,7 +45,7 @@ In expressions, the first of these that's possible is taken:
 1. **A constant,** for a value or `EXISTS` that doesn't depend on the query around it.
 2. **More tables in the join,** if the subquery only chooses, calculates and filters rows. `EXISTS` becomes a link that says whether there's a match.
 3. **A table grouped by its own keys,** if only equalities connect it. `(SELECT max(y) FROM b WHERE b.k = a.k)` becomes a join with `SELECT k, max(y) FROM b GROUP BY k`.
-4. **A table for all different values that the outer rows have.** These rows are stored first, and everything in the subquery is grouped by the values.
+4. **A table for all different values that the outer rows have.** These rows are stored first, and everything in the subquery is grouped by the values. If there's an `unnest`, long values get a [number](../../crates/compiler/src/front_end/numbers.rs) first, and everything is grouped by that. Otherwise, a list would be hashed and copied once for each of its own values.
 
 Those in `FROM` also become tables in the join, or one of their own.
 
@@ -93,6 +93,7 @@ Mistakes here silently give wrong results:
 - **All lists of stages that `Joins::is_valid` accepts give the same rows.**
 - **A key is the same number or text in all of its tables.** Null is never found, `NaN` equals `NaN`, and 0 equals -0.
 - **"No match" is a number, too.** It comes after those of all keys, and stands for a row where every column is null.
+- **The number of a list means the same everywhere,** because it's stored together with the list, and never calculated again.
 - **In subqueries,** `count` of nothing is 0, `NOT IN` is never true with a null in the list, and a null among the outer values matches itself.
 
 **Errors need care as well.** A condition in `WHERE` must not fail for a row without a match. So we first assume that nothing fails, and otherwise, the join runs again with these conditions at the end. If a subquery fails that was grouped by its own keys, it runs again, only for the outer values. ([Decisions](../clarifications.md#errors))
@@ -105,7 +106,7 @@ Mistakes here silently give wrong results:
 
 ## Where things are
 
-- `crates/compiler/src/front_end/`: `subqueries.rs`, `level.rs`, `tables.rs`
+- `crates/compiler/src/front_end/`: `subqueries.rs`, `numbers.rs`, `level.rs`, `tables.rs`
 - `crates/compiler/src/optimizer/`: `mod.rs`, `narrow.rs`, `outer_first.rs`
 - `crates/compiler/src/optimizer/joins/`: `split.rs`, `rule.rs`, `progress.rs`
 - `crates/compiler/src/build/`: `joins.rs`, `links.rs`, `across.rs`

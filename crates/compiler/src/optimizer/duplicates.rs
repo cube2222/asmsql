@@ -11,7 +11,7 @@
 //! But a semi join also decides about the order: its right side can't come last. So if the plan itself shows that duplicates don't matter, inner joins that only
 //! compare keys stay as they are, and [`Joins::is_copied_from`](crate::Joins::is_copied_from) leaves out the rows that nobody needs, in any order.
 
-use super::{Planner, joins::{equal_sides, is_possible}};
+use super::{Planner, joins::{equal_sides, is_possible, same_or_null_sides}};
 use crate::{Aggregate, Comparison, Expr, Facts, JoinInput, JoinKind, JoinTree, Origin, Plan, plan::{Kept, Numbering, conditions_of}};
 use std::collections::BTreeSet;
 
@@ -46,7 +46,7 @@ impl Planner<'_> {
     }
 
     /// Changes the joins of a query, unless they get too complicated.
-    fn change_tree(&mut self, number: usize, change: impl Fn(&Planner, &Join) -> Option<JoinTree>) -> bool {
+    pub(super) fn change_tree(&mut self, number: usize, change: impl Fn(&Planner, &Join) -> Option<JoinTree>) -> bool {
         let plan = &self.program.queries[number].plan;
         // Nothing has changed since the last time.
         let (Plan::Join { inputs, tree }, None) = (plan.source(), &self.states[number].connections) else { return false };
@@ -69,14 +69,14 @@ impl Planner<'_> {
     }
 
     /// Whether every row has at most one match on the right side.
-    fn has_one_match(&self, join: &Join, right: &JoinTree, on: &[Expr]) -> bool {
+    pub(super) fn has_one_match(&self, join: &Join, right: &JoinTree, on: &[Expr]) -> bool {
         let JoinTree::Table(input) = right else { return false };
         let JoinInput::Table { origin, facts, .. } = &join.inputs[*input] else { return false };
         let own = join.numbering.columns_of(*input);
         let is_same = |column: usize| {
             let of_right = Expr::column(own.start + column, join.numbering.type_of(own.start + column));
             let is_about_right = |side: &Expr| side.column_numbers().iter().any(|column| own.contains(column));
-            on.iter().flat_map(equal_sides).any(|[left, right]| left == of_right && !is_about_right(&right) || right == of_right && !is_about_right(&left))
+            on.iter().flat_map(|on| equal_sides(on).into_iter().chain(same_or_null_sides(on))).any(|[left, right]| left == of_right && !is_about_right(&right) || right == of_right && !is_about_right(&left))
         };
         self.unique_of(origin, facts).iter().any(|unique| unique.iter().all(|column| is_same(*column)))
     }
@@ -170,7 +170,7 @@ impl Join<'_> {
     }
 }
 
-fn columns_in<'a>(exprs: impl IntoIterator<Item = &'a Expr>) -> BTreeSet<usize> {
+pub(super) fn columns_in<'a>(exprs: impl IntoIterator<Item = &'a Expr>) -> BTreeSet<usize> {
     exprs.into_iter().flat_map(|expr| expr.column_numbers()).collect()
 }
 
@@ -180,7 +180,7 @@ fn same([a, b]: [&Expr; 2]) -> Expr {
     compare(Comparison::Eq, a.clone(), b.clone())
 }
 
-fn all(conditions: Vec<Expr>) -> Option<Expr> {
+pub(super) fn all(conditions: Vec<Expr>) -> Option<Expr> {
     conditions.into_iter().reduce(Expr::and)
 }
 

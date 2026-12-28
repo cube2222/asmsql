@@ -48,7 +48,7 @@ pub use progress::{Progress, independent};
 pub use rule::{Estimates, Left};
 pub use running::Running;
 pub(crate) use equal::without_failing;
-pub(super) use equal::equal_sides;
+pub(super) use equal::{equal_sides, same_or_null_sides};
 pub(super) use implied::{for_some_tables, without_common};
 pub(super) use split::is_possible;
 pub(super) use tree::simplified;

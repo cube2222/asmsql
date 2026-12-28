@@ -38,6 +38,7 @@ mod rules;
 mod sides;
 mod single;
 mod source;
+mod through;
 
 pub use rules::Optimization;
 pub use source::Source;

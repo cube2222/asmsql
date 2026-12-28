@@ -225,8 +225,8 @@ fn factors(by: i128, min: i128, max: i128) -> (i128, i128) {
     if by > 0 { (-(-min).div_euclid(by), max.div_euclid(by)) } else { (-(max.div_euclid(-by)), (-min).div_euclid(-by)) }
 }
 
-/// If a condition says that two things are the same, or both null: conditions that say it without any null.
-pub fn null_safe(condition: &Expr, is_nullable: &dyn Fn(usize) -> bool) -> Option<Vec<Expr>> {
+/// If a condition says that two things are the same, or both null: these two.
+pub fn same_or_null_sides(condition: &Expr) -> Option<[Expr; 2]> {
     let [first, second] = condition.disjuncts()[..] else { return None };
     let sides = |equality: &Expr, nulls: &Expr| {
         let [a, b] = nulls.conjuncts()[..] else { return None };
@@ -234,10 +234,15 @@ pub fn null_safe(condition: &Expr, is_nullable: &dyn Fn(usize) -> bool) -> Optio
         let are = |a: &Expr, b: &Expr, [left, right]: &[Expr; 2]| value_of(a) == value_of(left) && value_of(b) == value_of(right);
         equal_sides(equality).into_iter().find(|sides| are(a, b, sides) || are(b, a, sides))
     };
-    let sides = sides(first, second).or_else(|| sides(second, first))?;
+    sides(first, second).or_else(|| sides(second, first))
+}
+
+/// In that case, conditions that say it without any null.
+pub fn null_safe(condition: &Expr, is_nullable: &dyn Fn(usize) -> bool) -> Option<Vec<Expr>> {
+    let ([first, second], sides) = (&condition.disjuncts()[..], same_or_null_sides(condition)?) else { return None };
     let known = |column: usize| Bounds { nullable: is_nullable(column), ..Bounds::ANY };
     if !sides.iter().any(|side| side.bounds(&known).nullable) {
-        return Some(vec![if first.kind == ExprKind::Null { second.clone() } else { equality(sides) }]);
+        return Some(vec![if first.kind == ExprKind::Null { (*second).clone() } else { equality(sides) }]);
     }
     let same = |change: &dyn Fn(Expr) -> Expr| equality(sides.clone().map(change));
     let ty = sides[0].ty;

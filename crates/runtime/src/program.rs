@@ -75,7 +75,7 @@ impl<'a> Execution<'a> {
                 Err(error) => return planner.failed(part.number, error).map(|()| None).map_err(Into::into),
             },
             Then::Store { unless: Some(many), .. } if rows.len() >= many => Outcome::TooMany,
-            Then::Store { types, columns, adds_to, .. } => Outcome::Stored(self.store(part.number, rows, &columns, &types, adds_to)?),
+            Then::Store { types, columns, adds_to, .. } => Outcome::Stored(self.store(part.number, rows, &columns, &types, adds_to, part.is_numbered)?),
             Then::Repeat { .. } => unreachable!("it runs in another way"),
         };
         planner.finished(part.number, outcome);
@@ -139,12 +139,11 @@ impl<'a> Execution<'a> {
         reservation.grow_to(all.bytes())
     }
 
-    fn rows_of(&self, Part { plan, first_of_each, is_repeated, is_numbered, then, .. }: &Part, cancel: &Cancel) -> Result<Rows> {
+    fn rows_of(&self, Part { plan, first_of_each, is_repeated, then, .. }: &Part, cancel: &Cancel) -> Result<Rows> {
         let rows = self.rows(plan, matches!(then, Then::Store { unless: Some(_), .. }), cancel)?;
         Ok(match *first_of_each {
             Some(FirstOfEach { columns, offset, rows: most }) => rows.first_of_each(columns, offset, most),
             None if *is_repeated => rows.repeated(),
-            None if *is_numbered => rows.numbered(),
             None => rows,
         })
     }
@@ -242,7 +241,7 @@ impl<'a> Execution<'a> {
     }
 
     /// Stores a result as a table. It has some of the columns with these types. With `adds_to`, its rows are also added to another one.
-    fn store(&mut self, part: usize, rows: Rows, columns: &[usize], types: &[Type], adds_to: Option<usize>) -> Result<Stored> {
+    fn store(&mut self, part: usize, rows: Rows, columns: &[usize], types: &[Type], adds_to: Option<usize>, is_numbered: bool) -> Result<Stored> {
         // Strings that are also added to another one are counted there.
         let size = rows.size_of_texts();
         let own = if adds_to.is_some() { 0 } else { size };
@@ -253,6 +252,9 @@ impl<'a> Execution<'a> {
         // With `LIMIT 0`, a query doesn't even run, so it has no columns.
         let mut table = MemoryTable::without_rows(if rows.columns().is_empty() { &[] } else { columns }, types);
         table.add_rows(&rows.pieces().collect::<Vec<_>>(), rows.width(), rows.columns(), self.engine.options.rounds.few, self.engine.options.threads);
+        if is_numbered {
+            table.set_numbers(0);
+        }
         let texts = rows.into_texts();
         table.keep(texts.clone(), own);
         let mut all = None;

@@ -406,6 +406,16 @@ impl MemoryTable {
         }
     }
 
+    /// Replaces the values of a column by the number of each row, which starts at 0.
+    pub(crate) fn set_numbers(&mut self, column: usize) {
+        let Some(column) = &mut self.columns[column] else { return };
+        assert_eq!(column.ty.stored(), ColumnType::Int64, "that's how numbers of rows are stored");
+        // After the last row of a chunk, there's some more room.
+        let numbers = column.chunks.iter_mut().flat_map(|chunk| chunk.values.chunks_exact_mut(8).take(MORSEL));
+        (0..self.rows as i64).zip(numbers).for_each(|(number, value)| value.copy_from_slice(&number.to_le_bytes()));
+        (column.min, column.max) = (0, (self.rows as i64 - 1).max(0));
+    }
+
     /// How many bytes a row takes in the result of a query with some of these columns. Never none, so that there's always an end to how many rows can be stored.
     pub(crate) fn width_of(columns: &[usize], types: &[Type]) -> usize {
         columns.iter().map(|number| types[*number].stored().width() + 1).sum::<usize>().max(1)
@@ -595,6 +605,17 @@ mod tests {
     }
 
     /// Adds rows in pieces of many sizes, and compares everything with a list of them. Chunks end at 128K rows.
+    #[test]
+    fn rows_get_numbers() {
+        let rows = MORSEL + 3;
+        let mut table = MemoryTable::new(vec![("n".into(), MemoryColumn::int64(&vec![7; rows])), ("x".into(), MemoryColumn::int64(&vec![7; rows]))]);
+        table.set_numbers(0);
+        for row in [0, 1, MORSEL - 1, MORSEL, rows - 1] {
+            assert_eq!(table.row(row).collect::<Vec<_>>(), [Some([row as i64, 0]), Some([7, 0])]);
+        }
+        assert_eq!(table.facts().of(0), Bounds::new(0, rows as i64 - 1));
+    }
+
     #[test]
     fn rows_are_added_to_chunks() {
         let types = [Type::Int32, Type::Int64, Type::Float64, Type::Text, Type::Int32];

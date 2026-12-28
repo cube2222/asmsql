@@ -62,7 +62,7 @@ Each rule is a function that looks at one query. `rules.rs` has two lists: `UP` 
 | `moving conditions` | Checks them before grouping, windows and joins, and within subqueries |
 | `removing unused columns` | And aggregates that nobody needs |
 | `filtering by a small table` | Filters a subquery, or a side of `INTERSECT` or `EXCEPT` |
-| `leaving out joins` | Outer joins that add nothing, and `DISTINCT` over different rows |
+| `leaving out joins` | Outer joins that add nothing, or just the key of another one, and `DISTINCT` over different rows |
 | `only looking for first matches` | If duplicates don't matter |
 | `a table without rows` | Doesn't read what would only be joined with it |
 | `using a single row as constants` | For tables and results with one row |

@@ -1005,6 +1005,37 @@ fn ranges_over_large_tables() {
     }
 }
 
+/// The stored rows that have a match are marked, and several threads go through these marks at the end. That's done in different ways, depending on the condition.
+#[test]
+fn marks_of_large_tables() {
+    let ints = |rows: i64, of: &dyn Fn(i64) -> Option<i64>| (0..rows).map(of).collect::<Vec<_>>();
+    let int = |name: &str, values: Vec<Option<i64>>, nullable: bool| TestColumn::new(name, Type::Int32, values, nullable);
+    let mixed = |i: i64, below: i64| (i * 2_654_435_761 % 4_294_967_291) % below;
+    let key = |i: i64, below: i64| (i % 11 != 0).then(|| mixed(i, below));
+    let tables = [
+        ("stored", vec![int("k", ints(100_000, &|i| key(i, 30_000)), true), int("y", ints(100_000, &|i| Some(mixed(i + 7, 1000))), false), int("v", ints(100_000, &|i| Some(i)), false)]),
+        // Many keys of the other one aren't in there.
+        ("found", vec![int("k", ints(150_000, &|i| key(i + 5, 60_000).map(|k| k / 3 * 3)), true), int("y", ints(150_000, &|i| Some(mixed(i, 1000))), false), int("v", ints(150_000, &|i| Some(i)), false)]),
+    ];
+    let mut queries = vec![];
+    for also in ["", " AND f.y % 3 <> s.y % 3", " AND f.y < s.y", " AND f.y < s.y AND f.y + 200 > s.y", " AND f.v < s.y"] {
+        queries.extend(["SEMI", "ANTI"].map(|kind| format!("SELECT count(*), sum(s.v), min(s.v), max(s.v) FROM stored AS s {kind} JOIN found AS f ON s.k = f.k{also}")));
+        queries.extend(["LEFT", "FULL"].map(|kind| format!("SELECT count(*), sum(s.v), sum(f.v), count(f.v), sum(CASE WHEN f.v IS NULL THEN s.v END) FROM stored AS s {kind} JOIN found AS f ON s.k = f.k{also}")));
+        queries.push(format!("SELECT count(*), count(CASE WHEN m THEN 1 END), sum(CASE WHEN m THEN v END) FROM (SELECT s.v, EXISTS (SELECT * FROM found AS f WHERE s.k = f.k{also}) AS m FROM stored AS s)"));
+    }
+    let directory = Directory::new("large-marks-test");
+    let setup: String = tables.iter().map(|(name, columns)| create_named_table(name, columns, &directory.0)).collect();
+    let expected = expected(&setup, &queries);
+    for (threads, last) in [(3, 1), (1, 1), (3, 0)] {
+        let joins = JoinOptions { rule: with_last(last), ..Default::default() };
+        let mut engine = Engine::new(Options { threads, joins, ..Default::default() });
+        tables.iter().for_each(|(name, columns)| engine.add(*name, table(columns)));
+        for (sql, expected) in queries.iter().zip(&expected) {
+            check(&format!("{sql} -- {threads} threads, table {last} comes last"), engine.query(sql), expected);
+        }
+    }
+}
+
 /// The right side comes last, because it's larger. Its order says which row groups can have the best rows, but all others still have to be
 /// read: whatever only has a match in there would seem to have none.
 #[test]

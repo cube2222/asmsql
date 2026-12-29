@@ -73,6 +73,11 @@ impl StoredColumn {
         let mut values: Vec<u8> = Vec::with_capacity(size_of_values(numbers.len(), ColumnType::Int32));
         values.extend_from_slice(unsafe { std::slice::from_raw_parts(numbers.as_ptr().cast(), size_of_val(numbers)) });
         values.resize(values.capacity(), 0);
+        StoredColumn::without_null(values, bounds)
+    }
+
+    /// The bytes have [as many as such a column needs](size_of_values).
+    pub fn without_null(values: Vec<u8>, bounds: Bounds) -> Self {
         StoredColumn { values, valid: None, bounds }
     }
 

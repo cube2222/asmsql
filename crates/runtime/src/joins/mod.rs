@@ -486,7 +486,7 @@ impl<'a> Run<'a> {
             let filters = self.filters(scan, &across, marking.reads())?;
             self.scan(stage, scan, &Stop::new(cancel), || Ok(marks::Worker::new(&marking, Batch::new(&filters, &scan.columns))))?;
         }
-        let (column, marked) = marks.column(table);
+        let (column, marked) = marks.column(table, self.engine.options.threads, cancel)?;
         let rows = match joins.links[*link].kind {
             LinkKind::Semi => marked,
             LinkKind::Anti => table.rows - marked,
@@ -600,7 +600,7 @@ impl Input for LastTable<'_> {
         let mut workers = run.scan(self.stage, scan, stop, &start)?;
         // The rows that come after all others, and whether there's nothing to look up for them.
         let rest = match (rest_of, &copies.marks, running) {
-            (Some(table), Some(marks), _) => Some((marks.missing(find(&run.stored, *table)), false)),
+            (Some(table), Some(marks), _) => Some((marks.missing(find(&run.stored, *table), run.engine.options.threads, run.cancel)?, false)),
             (.., Some(running)) => Some(((0..find(&run.stored, running.table).rows as u32).collect(), true)),
             _ => None,
         };

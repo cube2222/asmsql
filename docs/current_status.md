@@ -37,6 +37,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
   | ClickBench Q16, the best of many groups | 107 | 139 | 38 | 41 |
 
   On 8 cores and at scale factor 5, the three of TPC-DS take less CPU time than in DuckDB. So something doesn't use all 32 cores. `scripts/scaling.py` shows what, but only on Kuba's machine.
+- **ClickBench Q18 needs a design:** `GROUP BY` with a `LIMIT`, and an order by the keys or none at all. ClickHouse acts as if there were an order by the keys, keeps the smallest 10 keys that it has seen so far, and skips all rows with larger ones, and parts of the file as well. We do nothing like that yet, not even for `GROUP BY day ORDER BY day DESC LIMIT 7`, where it matters more. Without an order, we take the smallest keys, too, and never the groups that let us skip the most: these mostly have few rows, so the result would be misleading. (Kuba)
 - **Nothing fails in TPC-DS and the Join Order Benchmark.** All times are in [benchmarks-large.md](benchmarks-large.md).
 
 **Next, in this order:**

@@ -4,15 +4,16 @@
 use super::{
     check::{Check, Checker},
     joined::{Combinations, Matches},
-    table::{StoredColumn, StoredTable},
+    table::{StoredColumn, StoredTable, size_of_values},
 };
 use crate::{
     Result,
     batch::{Batch, Columns},
     limit::{QueryMemory, Reservation},
+    schedule::{Cancel, in_parallel},
     sink::{BATCH, NO_STATE, Sink},
 };
-use compiler::Bounds;
+use compiler::{Bounds, ColumnType};
 use std::{
     ops::Range,
     slice::from_raw_parts,
@@ -100,44 +101,75 @@ impl<'m> Marks<'m> {
         first == end
     }
 
-    /// For each row of the table, 1 if it's marked and 0 if it isn't.
-    fn of_rows(&self, table: &StoredTable) -> Vec<u32> {
-        let marks = self.marks.iter().map(|mark| mark.load(Relaxed));
+    /// Writes 1 for each of some rows of the table that is marked, and 0 for the others. `end` is where the longest range ends that starts before them.
+    fn write(&self, table: &StoredTable, rows: Range<usize>, mut end: u32, to: &mut [u32]) {
         match self.kind {
-            Kind::Rows => marks.collect(),
+            Kind::Rows => to.iter_mut().zip(&self.marks[rows]).for_each(|(to, mark)| *to = mark.load(Relaxed)),
             Kind::Keys => {
-                let (mut rows, starts) = (vec![0; table.rows], table.starts().expect("otherwise, there's a mark for each row"));
-                for (key, _) in marks.enumerate().filter(|(_, mark)| *mark == 1) {
-                    rows[starts[key] as usize..starts[key + 1] as usize].fill(1);
+                to.fill(0);
+                let starts = &table.starts().expect("otherwise, there's a mark for each row")[..=self.marks.len()];
+                let first = starts.partition_point(|start| *start as usize <= rows.start).saturating_sub(1);
+                for (ends, mark) in starts[first..].windows(2).zip(&self.marks[first..]).take_while(|(ends, _)| (ends[0] as usize) < rows.end) {
+                    let [start, end] = [ends[0], ends[1]].map(|row| (row as usize).clamp(rows.start, rows.end) - rows.start);
+                    to[start..end].fill(mark.load(Relaxed));
                 }
-                rows
             }
             Kind::Ranges => {
-                let mut last_end = 0;
-                let is_inside = |(row, end): (usize, u32)| {
-                    last_end = end.max(last_end);
-                    (row < last_end as usize) as u32
-                };
-                marks.enumerate().map(is_inside).collect()
+                for ((row, mark), to) in self.marks[rows.clone()].iter().enumerate().zip(to) {
+                    end = end.max(mark.load(Relaxed));
+                    *to = (((rows.start + row) as u32) < end) as u32;
+                }
             }
         }
     }
 
-    /// The same as a column of the table, and how many rows are marked.
-    pub fn column(&self, table: &StoredTable) -> (StoredColumn, usize) {
-        let marks = self.of_rows(table);
-        (StoredColumn::of_numbers(&marks, Bounds::new(0, 1)), marks.iter().sum::<u32>() as usize)
+    /// Passes these numbers on for each part of the rows, together with the number of the first one and one of the `outputs`. With many millions of rows, a single thread would
+    /// take longer for that than all of them for the join. Returns how many rows are marked.
+    fn for_each_part<T: Send>(&self, table: &StoredTable, outputs: impl Iterator<Item = T>, threads: usize, cancel: &Cancel, pass_on: impl Fn(T, usize, &[u32]) + Sync) -> Result<usize> {
+        let parts = parts(table.rows);
+        let threads = threads.min(parts.len()).max(1);
+        let mut end = 0;
+        let ends = parts.map(|part| {
+            let before = end;
+            if self.kind == Kind::Ranges {
+                end = self.marks[part.clone()].iter().map(|mark| mark.load(Relaxed)).fold(end, u32::max);
+            }
+            (part, before)
+        });
+        let counts = in_parallel(threads, ends.zip(outputs), cancel, || Ok((vec![0; PART], 0)), |(numbers, count), ((part, end), output)| {
+            let (first, numbers) = (part.start, &mut numbers[..part.len()]);
+            self.write(table, part, end, numbers);
+            *count += numbers.iter().sum::<u32>() as usize;
+            pass_on(output, first, numbers);
+            Ok(())
+        })?;
+        Ok(counts.into_iter().map(|(_, count)| count).sum())
+    }
+
+    /// Whether each row is marked, as a column of the table, and how many of them are.
+    pub fn column(&self, table: &StoredTable, threads: usize, cancel: &Cancel) -> Result<(StoredColumn, usize)> {
+        let mut values = vec![0; size_of_values(table.rows, ColumnType::Int32)];
+        let count = self.for_each_part(table, values.chunks_mut(PART * size_of::<u32>()), threads, cancel, |to, _, numbers| {
+            to[..size_of_val(numbers)].copy_from_slice(unsafe { from_raw_parts(numbers.as_ptr().cast(), size_of_val(numbers)) });
+        })?;
+        Ok((StoredColumn::without_null(values, Bounds::new(0, 1)), count))
     }
 
     /// The rows without a mark.
-    pub fn missing(&self, table: &StoredTable) -> Vec<u32> {
-        self.of_rows(table).into_iter().enumerate().filter(|(_, mark)| *mark == 0).map(|(row, _)| row as u32).collect()
+    pub fn missing(&self, table: &StoredTable, threads: usize, cancel: &Cancel) -> Result<Vec<u32>> {
+        let mut missing = vec![vec![]; parts(table.rows).len()];
+        self.for_each_part(table, missing.iter_mut(), threads, cancel, |to, first, numbers| {
+            to.extend((first as u32..).zip(numbers).filter(|(_, mark)| **mark == 0).map(|(row, _)| row));
+        })?;
+        Ok(missing.concat())
     }
 }
 
+/// How many rows a thread takes at once, if they aren't read from a file.
+const PART: usize = 32 * BATCH;
+
 /// Splits rows that have to be added into tasks for the threads.
 pub fn parts(rows: usize) -> impl ExactSizeIterator<Item = Range<usize>> {
-    const PART: usize = 32 * BATCH;
     (0..rows.div_ceil(PART)).map(move |i| i * PART..((i + 1) * PART).min(rows))
 }
 

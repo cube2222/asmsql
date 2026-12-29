@@ -5,6 +5,7 @@
 use super::{
     super::texts::{Numbered, Texts},
     columns::{Column, Piece, Values},
+    delta,
     dictionary::{self, Dictionary},
     hybrid,
     schema::{Around, ColumnChunk, Leaf, Physical, RowGroup},
@@ -12,7 +13,7 @@ use super::{
     thrift::Struct,
 };
 use crate::{broken::fail, compress::zstd, sink::BATCH};
-use compiler::{Compression, DAY, Type, intervals, large, lists::{Item, List}, parts_of_interval, unsigned};
+use compiler::{Compression, DAY, ParquetOptions, Type, intervals, large, lists::{Item, List}, parts_of_interval, unsigned};
 use std::{mem::take, ops::Range};
 
 /// How many rows a page has, unless they are long. Readers can skip pages on their own, and a batch of ours never is in two of them.
@@ -29,10 +30,38 @@ const LARGEST_DICTIONARY: usize = 1 << 24;
 /// Longer texts are cut in the statistics.
 const LONGEST_BOUND: usize = 256;
 
+/// How many values show which encoding is the best one, from how many places. Rows next to each other are often alike, so a single place can be misleading.
+const SAMPLE: usize = 4096;
+const SAMPLED_PLACES: usize = 8;
+
+/// How the values of a column are written.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Encoding {
+    Plain,
+    Dictionary,
+    /// The differences between numbers.
+    Differences,
+    /// The lengths of texts first, as differences, and then all of their bytes.
+    Lengths,
+    /// The first bytes of all floats, then the second ones, and so on. That only helps to compress them.
+    Split,
+}
+
+impl Encoding {
+    fn number(self) -> i32 {
+        match self {
+            Encoding::Plain => PLAIN,
+            Encoding::Dictionary => 8,
+            Encoding::Differences => 5,
+            Encoding::Lengths => 6,
+            Encoding::Split => 9,
+        }
+    }
+}
+
 /// Numbers in `parquet.thrift`.
 const PLAIN: i32 = 0;
 const RLE: i32 = 3;
-const RLE_DICTIONARY: i32 = 8;
 const UNCOMPRESSED: i32 = 0;
 const SNAPPY: i32 = 1;
 const ZSTD: i32 = 6;
@@ -62,10 +91,10 @@ struct Flat {
     count: usize,
 }
 
-pub fn row_group(leaves: &[Leaf], pieces: &[(&Piece, Range<usize>)], compression: Compression) -> Encoded {
+pub fn row_group(leaves: &[Leaf], pieces: &[(&Piece, Range<usize>)], options: &ParquetOptions, compression: Compression) -> Encoded {
     let rows = pieces.iter().map(|(_, rows)| rows.len()).sum();
     let mut bytes = vec![];
-    let columns = leaves.iter().map(|leaf| Flat::new(leaf, pieces, rows).encode(compression, &mut bytes));
+    let columns = leaves.iter().map(|leaf| Flat::new(leaf, pieces, rows).encode(options, compression, &mut bytes));
     let (columns, are_texts) = columns.unzip();
     Encoded { bytes, group: RowGroup { rows, start: 0, columns }, are_texts }
 }
@@ -221,12 +250,14 @@ impl Flat {
     }
 
     /// Adds the column to `out`. Also returns whether it's valid text.
-    fn encode(mut self, compression: Compression, out: &mut Vec<u8>) -> (ColumnChunk, bool) {
+    fn encode(mut self, options: &ParquetOptions, compression: Compression, out: &mut Vec<u8>) -> (ColumnChunk, bool) {
         let bounds = Bounds::of(&self.values, self.ty, self.physical);
-        let dictionary = self.dictionary(&bounds);
+        let mut dictionary = self.dictionary(&bounds);
         if dictionary.is_none() {
             self.values = take(&mut self.values).plain();
         }
+        let encoding = self.best_encoding(&dictionary, options, compression);
+        dictionary = dictionary.filter(|_| encoding == Encoding::Dictionary);
         // Texts of a dictionary are all that there are.
         let different = if let Some(Dictionary { values: Values::Bytes(texts), .. }) = &dictionary { Some(texts) } else if let Values::Bytes(texts) = &self.values { Some(texts) } else { None };
         let of_texts = different.filter(|_| self.physical == Physical::Bytes);
@@ -250,29 +281,20 @@ impl Flat {
                     add_levels(levels.as_ref().map(|levels| &levels[places.clone()]), places.len(), most, &mut body);
                 }
             }
-            match &dictionary {
-                None => plain(&self.values, values, self.physical, &mut body),
-                Some(Dictionary { values: different, codes }) => {
-                    let width = hybrid::width_for(different.len());
-                    body.push(width as u8);
-                    hybrid::encode(&codes[values], width, &mut body);
-                }
-            }
+            self.write(encoding, &dictionary, values, &mut body);
             pages.push(Page { values: places.len(), is_dictionary: false, body });
         }
 
         let start = out.len();
         // The largest page decides for all of them.
         let largest = pages.iter_mut().max_by_key(|page| page.body.len()).expect("there's at least one");
-        let mut compressed = vec![];
-        compress(compression, &mut largest.body, &mut compressed);
-        let compression = if compressed.len() < largest.body.len() / 16 * 15 { compression } else { Compression::None };
+        let compression = if smaller(compression, &mut largest.body).is_some() { compression } else { Compression::None };
         let (mut uncompressed, mut first_page) = (0, None);
         for page in &mut pages {
             if !page.is_dictionary {
                 first_page.get_or_insert(out.len());
             }
-            uncompressed += page.write(dictionary.is_some(), compression, out);
+            uncompressed += page.write(encoding, compression, out);
         }
         let null_count = self.count - self.values.len();
         let statistics = Struct::default().long(3, null_count as i64).maybe(statistics, |all, Written { min, max }| {
@@ -284,7 +306,7 @@ impl Flat {
                 .maybe(exact[1], |all, is_exact| all.boolean(8, is_exact))
         });
         let chunk = ColumnChunk {
-            encodings: if dictionary.is_some() { vec![PLAIN, RLE, RLE_DICTIONARY] } else { vec![PLAIN, RLE] },
+            encodings: if encoding == Encoding::Dictionary { vec![PLAIN, RLE, encoding.number()] } else { vec![RLE, encoding.number()] },
             codec: match compression {
                 Compression::None => UNCOMPRESSED,
                 Compression::Snappy => SNAPPY,
@@ -299,6 +321,59 @@ impl Flat {
             statistics,
         };
         (chunk, is_text)
+    }
+
+    /// Adds some of the values to a page.
+    fn write(&self, encoding: Encoding, dictionary: &Option<Dictionary<Values>>, range: Range<usize>, out: &mut Vec<u8>) {
+        match (encoding, &self.values) {
+            (Encoding::Plain, values) => plain(values, range, self.physical, out),
+            (Encoding::Dictionary, _) => {
+                let Dictionary { values, codes } = dictionary.as_ref().expect("it's there then");
+                let width = hybrid::width_for(values.len());
+                out.push(width as u8);
+                hybrid::encode(&codes[range], width, out);
+            }
+            (Encoding::Differences, Values::Small(numbers)) => delta::encode(&numbers[range], out),
+            (Encoding::Differences, Values::Long(numbers)) if self.physical == Physical::UInt64 => {
+                delta::encode(&numbers[range].iter().map(|number| unsigned(*number) as i64).collect::<Vec<_>>(), out);
+            }
+            (Encoding::Differences, Values::Long(numbers)) => delta::encode(&numbers[range], out),
+            (Encoding::Split, Values::Small(numbers)) => split(bytes_of(&numbers[range]), 4, out),
+            (Encoding::Split, Values::Long(numbers)) => split(bytes_of(&numbers[range]), 8, out),
+            (Encoding::Lengths, Values::Bytes(texts)) => {
+                let lengths: Vec<i32> = range.clone().map(|number| length(texts.size(number..number + 1))).collect();
+                delta::encode(&lengths, out);
+                out.extend_from_slice(&texts.bytes[texts.start(range.start)..texts.start(range.end)]);
+            }
+            _ => unreachable!("it isn't one of the choices for these"),
+        }
+    }
+
+    /// Tries all encodings that make sense for the type on some of the values. The smallest one wins, but the unusual ones have to save something.
+    fn best_encoding(&self, dictionary: &Option<Dictionary<Values>>, options: &ParquetOptions, compression: Compression) -> Encoding {
+        let usual = if dictionary.is_some() { Encoding::Dictionary } else { Encoding::Plain };
+        let other = match (self.physical, usual) {
+            _ if !options.has_new_encodings || self.values.len() == 0 => return usual,
+            (Physical::Int32 | Physical::Int64 | Physical::UInt64, _) => Encoding::Differences,
+            (Physical::Float | Physical::Double, Encoding::Plain) => Encoding::Split,
+            (Physical::Bytes, Encoding::Plain) => Encoding::Lengths,
+            _ => return usual,
+        };
+        let count = self.values.len();
+        let places = if count > SAMPLE { SAMPLED_PLACES } else { 1 };
+        let samples = (0..places).map(|place| count * place / places).map(|start| start..(start + SAMPLE / places).min(count));
+        let cost = |encoding: Encoding| {
+            let mut body = vec![];
+            samples.clone().for_each(|range| self.write(encoding, dictionary, range, &mut body));
+            let mut size = smaller(compression, &mut body).map_or(16 * body.len(), |compressed| 18 * compressed);
+            if encoding == Encoding::Dictionary && let Some(Dictionary { values, .. }) = dictionary {
+                let mut all = vec![];
+                plain(values, 0..values.len(), self.physical, &mut all);
+                size += 16 * all.len() * count.min(SAMPLE) / count;
+            }
+            size
+        };
+        if cost(other) * 17 / 16 < cost(usual) { other } else { usual }
     }
 
     /// `None` if the column is smaller without one.
@@ -445,6 +520,23 @@ fn compress(compression: Compression, input: &mut Vec<u8>, out: &mut Vec<u8>) {
     }
 }
 
+/// The size after compressing, if that saves enough to be worth it.
+fn smaller(compression: Compression, body: &mut Vec<u8>) -> Option<usize> {
+    let mut compressed = vec![];
+    compress(compression, body, &mut compressed);
+    (compression != Compression::None && compressed.len() < body.len() / 16 * 15).then_some(compressed.len())
+}
+
+/// How the format writes a length. Only a single text can be too long for that.
+fn length(bytes: usize) -> i32 {
+    i32::try_from(bytes).unwrap_or_else(|_| fail(compiler::Error::Unsupported("a text with more than 2 GB in a Parquet file".into()).into()))
+}
+
+/// Puts all first bytes of numbers with so many bytes next to each other, then all second ones, and so on.
+fn split(bytes: &[u8], width: usize, out: &mut Vec<u8>) {
+    (0..width).for_each(|place| out.extend(bytes[place..].iter().step_by(width)));
+}
+
 struct Page {
     values: usize,
     is_dictionary: bool,
@@ -453,19 +545,16 @@ struct Page {
 
 impl Page {
     /// Returns how many bytes it would have without compression.
-    fn write(&mut self, has_dictionary: bool, compression: Compression, out: &mut Vec<u8>) -> usize {
+    fn write(&mut self, encoding: Encoding, compression: Compression, out: &mut Vec<u8>) -> usize {
         let mut compressed = vec![];
         compress(compression, &mut self.body, &mut compressed);
         let body = if compression == Compression::None { &self.body } else { &compressed };
-        // Only a single text can be that long.
-        let size = |len: usize| i32::try_from(len).unwrap_or_else(|_| fail(compiler::Error::Unsupported("a text with more than 2 GB in a Parquet file".into()).into()));
-        let (values, [len, stored]) = (self.values as i32, [self.body.len(), body.len()].map(size));
+        let (values, [len, stored]) = (self.values as i32, [self.body.len(), body.len()].map(length));
         let header = Struct::default().int(1, if self.is_dictionary { DICTIONARY_PAGE } else { DATA_PAGE }).int(2, len).int(3, stored);
-        let encoding = if has_dictionary { RLE_DICTIONARY } else { PLAIN };
         let header = if self.is_dictionary {
             header.structure(7, Struct::default().int(1, values).int(2, PLAIN))
         } else {
-            header.structure(5, Struct::default().int(1, values).int(2, encoding).int(3, RLE).int(4, RLE))
+            header.structure(5, Struct::default().int(1, values).int(2, encoding.number()).int(3, RLE).int(4, RLE))
         };
         let header = header.finish();
         out.extend_from_slice(&header);

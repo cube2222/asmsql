@@ -8,6 +8,7 @@
 //! of a table are left. Only if there are many partitions, and all of them together would need too much memory, some have fewer.
 
 mod columns;
+mod delta;
 mod dictionary;
 mod encode;
 mod hybrid;
@@ -262,13 +263,13 @@ impl<'a> RowGroups<'a> {
 
     /// Encodes row groups for as long as there are some.
     fn encode(&self, stop: &Stop) -> Result<()> {
-        self.row_groups.work(stop, |task| encode(self.copy, &self.leaves, task))
+        self.row_groups.work(stop, |task| encode(self.copy, self.options, &self.leaves, task))
     }
 }
 
-fn encode<'a>(copy: &'a Copy<'a>, leaves: &[Leaf], Task { file, rows }: Task) -> Done<Written<'a>> {
+fn encode<'a>(copy: &'a Copy<'a>, options: &ParquetOptions, leaves: &[Leaf], Task { file, rows }: Task) -> Done<Written<'a>> {
     let some: Vec<(&Piece, Range<usize>)> = rows.iter().map(|(piece, rows)| (&piece.0, rows.clone())).collect();
-    let encoded = row_group(leaves, &some, copy.to.compression);
+    let encoded = row_group(leaves, &some, options, copy.to.compression);
     drop(rows);
     let bytes = encoded.bytes.capacity();
     Ok(((file, encoded, copy.memory.reserve(bytes)?), bytes))
@@ -295,10 +296,10 @@ impl Target for RowGroups<'_> {
     }
 
     fn finish(self: Box<Self>, cancel: &Cancel) -> Result<usize> {
-        let RowGroups { copy, fields, leaves, pieces, row_groups, .. } = *self;
+        let RowGroups { copy, options, fields, leaves, pieces, row_groups, .. } = *self;
         pieces.finish()?.cut_all();
         let row_groups = Arc::into_inner(row_groups).expect("whoever adds something is gone");
-        row_groups.finish(copy.threads, cancel, |task| encode(copy, &leaves, task))?.finish(&fields)
+        row_groups.finish(copy.threads, cancel, |task| encode(copy, options, &leaves, task))?.finish(&fields)
     }
 }
 

@@ -33,6 +33,7 @@ SELECT a || ',' || csv(s) || chr(10) FROM t WHERE a > 5
 ## What's decided while the query runs, and from what
 
 - **Dictionary or not, for each column of a row group:** the number of different values. It has to be smaller, and at most a fifth of the values may be different.
+- **Differences, lengths first, or split floats,** instead of a dictionary or plain values: 4,096 values from eight places are written and compressed in both ways. The new way has to save at least a sixteenth. All common readers know these encodings, but `PARQUET_VERSION v1` leaves them out.
 - **Compressed or not:** the largest page. If Snappy or zstd saves less than a sixteenth, the column stays as it is.
 - **Text or bytes:** if a text isn't valid UTF-8, the whole column is declared as bytes, so that others can still read the file.
 
@@ -41,7 +42,7 @@ SELECT a || ',' || csv(s) || chr(10) FROM t WHERE a > 5
 - **Lines,** as a part of the query. Texts that need quotes or escapes have kernels of their own (`text/csv.rs`, `text/json/string.rs`), which run once for each entry of a dictionary.
 - **The compressor for Snappy** (`snappy/compressor.rs`).
 
-**Plain Rust** finds dictionaries, packs bits, compresses with zstd and gzip, and writes pages and footers.
+**Plain Rust** finds dictionaries, packs bits and differences, compresses with zstd and gzip, and writes pages and footers.
 
 ## What must never break
 
@@ -52,7 +53,7 @@ SELECT a || ',' || csv(s) || chr(10) FROM t WHERE a > 5
 ## What it can't do well
 
 - **Large row groups in the file that's read:** each is a single morsel, so with 1M rows in each, threads often wait for each other.
-- **No other encodings but dictionaries,** no page index and no S3 so far.
+- **No page index, no Bloom filters and no S3 so far.**
 
 ## Where things are
 

@@ -6,7 +6,7 @@ use super::{
     content::{Content, PADDING, PageBuffer},
     metadata::{Encoding, Page, Physical},
     pages::{Ahead, Pages},
-    runs::{Levels, find_present},
+    runs::{Definition, Levels, find_present},
     strings::{StringBuffers, Strings},
     wide::{WideBuffers, WideKind, WideNumbers},
 };
@@ -85,7 +85,8 @@ struct Output<'a> {
 }
 
 pub struct TextReader<'a> {
-    optional: bool,
+    /// Without them, there are no nulls.
+    levels_mean: Option<Definition>,
     /// If its values are [numbers in the file](WideNumbers), which ones.
     wide: Option<WideKind>,
     wide_buffers: &'a mut WideBuffers,
@@ -217,13 +218,13 @@ impl<'a> Loaded<'a> {
 }
 
 impl<'a> TextReader<'a> {
-    pub fn new(optional: bool, wide: Option<WideKind>, pages: Vec<Page<'a>>, buffers: &'a mut TextBuffers, outputs: Vec<Wanted<'a>>, memory: &'a ReadMemory<'a>) -> Self {
+    pub fn new(levels_mean: Option<Definition>, wide: Option<WideKind>, pages: Vec<Page<'a>>, buffers: &'a mut TextBuffers, outputs: Vec<Wanted<'a>>, memory: &'a ReadMemory<'a>) -> Self {
         let TextBuffers { dictionary_page, dictionary, wide: wide_buffers, page, ahead, strings, levels, positions, some_valid, all_codes, loaded } = buffers;
         all_codes.resize(ROOM, 0);
         wide_buffers.dictionary.start_batch();
         let mut pages = Pages::new(pages, ahead, memory);
         TextReader {
-            optional,
+            levels_mean,
             wide,
             wide_buffers,
             dictionary_page: pages.dictionary(),
@@ -245,9 +246,9 @@ impl<'a> TextReader<'a> {
     fn next_page(&mut self) -> OpenPage<'a> {
         self.keep_strings();
         let page = self.pages.next(self.page);
-        let (levels, content) = page.open(self.optional, self.levels, self.how(&page), self.page, self.memory);
+        let (levels, content) = page.open(self.levels_mean.is_some(), self.levels, self.how(&page), self.page, self.memory);
         let values = self.values_of(&page, content);
-        OpenPage { rows: page.values, levels: levels.map(Levels::new), values }
+        OpenPage { rows: page.values, levels: levels.zip(self.levels_mean).map(|(levels, mean)| Levels::new(levels, mean)), values }
     }
 
     /// Opens the next page of a column with lists, and returns its levels. After that, this only reads values that aren't null. With `only_levels`, there are no
@@ -348,7 +349,7 @@ impl<'a> TextReader<'a> {
         let only = some.filter(|_| self.loaded.needs_only_some(are_last));
         self.start_batch();
         (self.loaded.rows, self.loaded.has_all) = (rows, true);
-        if self.optional {
+        if self.levels_mean.is_some() {
             self.loaded.valid.fill(0);
         }
         let mut done = 0;
@@ -553,7 +554,7 @@ mod tests {
         let pipelines = Pipelines::new(&query.plan, compiler::Hashing::default()).unwrap();
         let memory = QueryMemory::new(usize::MAX);
         let (kernels, mut buffers) = (TextKernels::new(&pipelines.scan.columns, &memory), TextBuffers::default());
-        let mut reader = TextReader::new(true, None, pages, &mut buffers, outputs_of(&kernels, &[0]), unlimited());
+        let mut reader = TextReader::new(Some(Definition { present: 1, most: 1 }), None, pages, &mut buffers, outputs_of(&kernels, &[0]), unlimited());
         for (rows, some, expected) in batches {
             let padded = some.map(|some| [some, &[0; ROWS_PER_STEP]].concat());
             let some = padded.as_ref().map(|rows| &rows[..expected.len()]);

@@ -193,22 +193,25 @@ pub fn write_list(f: &mut dyn fmt::Write, list: List) -> fmt::Result {
     f.write_char(']')
 }
 
-/// Only has quotes if it could be mistaken for something else without them.
-fn write_quoted(f: &mut dyn fmt::Write, text: &str) -> fmt::Result {
+/// What a text looks like within a list or a struct. It only has quotes if it could be mistaken for something else without them.
+pub fn write_quoted(f: &mut dyn fmt::Write, text: &str) -> fmt::Result {
     let is_space = |byte: Option<&u8>| byte.is_some_and(|byte| matches!(byte, b' ' | 9..=13));
     let (first, last) = (text.as_bytes().first(), text.as_bytes().last());
     let is_plain = !text.is_empty() && !is_space(first) && !is_space(last) && !text.eq_ignore_ascii_case("null") && !text.contains(['"', '\'', '(', ')', ',', ':', '=', '[', '\\', ']', '{', '}']);
     if is_plain {
         return f.write_str(text);
     }
-    f.write_char('\'')?;
+    f.write_str(&quoted(text))
+}
+
+/// The same with quotes in any case, as for the name of a field.
+pub fn quoted(text: &str) -> String {
+    let mut quoted = String::from("'");
     for char in text.chars() {
-        if matches!(char, '\'' | '\\') {
-            f.write_char('\\')?;
-        }
-        f.write_char(char)?;
+        quoted.extend(matches!(char, '\'' | '\\').then_some('\\'));
+        quoted.push(char);
     }
-    f.write_char('\'')
+    quoted + "'"
 }
 
 /// Something that a list can have, as a constant.

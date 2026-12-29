@@ -32,6 +32,7 @@ read:    l_extendedprice, only in these rows
 5. **Dictionaries.** If a page only has codes for the entries of a dictionary, a function such as `LIKE` can run once for each entry, and the codes look up its result.
 6. **Nulls** aren't stored among the values. So a kernel moves these to their rows, unless the batch has no nulls.
 7. **Lists** are stored as single values with two **levels** each, small numbers that say where a list starts and what's null. A kernel makes lists of them if they're needed. `cardinality(a)` only looks at the levels.
+8. **Structs** aren't stored at all, only their fields, and each of these is a column. A level says how much of `a.b.c` is there. So [the planner sees a column for each field](overview.md#what-a-value-looks-like), and one that says whether the struct is there. That one is read from the levels of whatever field the query needs anyway (`parquet/present.rs`).
 
 **Folders such as `year=2024/` are columns,** and so is the name of the file as `filename`, which isn't a part of `*` (`runtime/src/file_columns.rs`). They come after the columns of the files, and each file has a single value for them. So they're known like the bounds in a footer, also for joins, `min` and `ORDER BY` with `LIMIT`. The names of all files decide about their types.
 

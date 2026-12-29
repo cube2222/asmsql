@@ -56,7 +56,7 @@ pub use pipeline::{
     Pipelines, RangeEnd, ReduceList, RangeFilter, RowFilter, RowValue, RowsToSort, RunningGroups, Scan, SecondEnd, Select, SortedGroups, Step, TextPart, Totals, Value, Ways, Searched, Slid, Windows, has_only_digits, merge_spreads, multiplied, products_of,
 };
 pub use plan::{
-    Aggregate, Arithmetic, BestMatch, BestRow, Bounds, Column, ColumnType, Comparison, Condition, Each, Estimate, Exact, Excluded, Expr, ExprKind, Facts, FirstOfKeys, Frame, FrameEnd, FrameLimit, FrameUnits, Fraction, IntervalKind, JoinInput, JoinKind, JoinTree, KeyCondition, KeySet, OfPairs, Plan, PLACES_IN_MORSEL, Rank, Reduce, Schema, SortKey, Spread, TextCondition, TextOfRows, Type, UnsupportedColumn, WindowFunction, WindowPlace, WindowValue,
+    Aggregate, Arithmetic, BestMatch, BestRow, Bounds, Column, ColumnType, Comparison, Condition, Each, Estimate, Exact, Excluded, Expr, ExprKind, Facts, FirstOfKeys, Frame, FrameEnd, FrameLimit, FrameUnits, Fraction, IntervalKind, JoinInput, JoinKind, JoinTree, KeyCondition, KeySet, OfPairs, Plan, PLACES_IN_MORSEL, Rank, Reduce, Schema, SortKey, Spread, StructFields, TextCondition, TextOfRows, Type, UnsupportedColumn, WindowFunction, WindowPlace, WindowValue,
     conversion_can_fail, converted, float_order, from_float_order,
 };
 pub use print::{NumberForm, grouped, parts_of_interval, printed, unsigned, write_interval, write_value};
@@ -138,7 +138,7 @@ pub fn parse<E: From<Error>>(sql: &str, schema_of: impl FnMut(&str) -> std::resu
     let front_end = |known: &Known| statement.program(&schemas, known);
     let mut planner = Planner::new(&front_end, vec![Source::default(); schemas.len()], &options)?;
     match planner.next()? {
-        Some(Part { plan, then: Then::Return(names), .. }) => Ok(Query::new(plan, names)),
+        Some(Part { plan, then: Then::Return(columns), .. }) => Ok(Query::new(plan, columns.iter().flat_map(|(name, ty)| ty.stored_names(name)).collect())),
         _ => Err(Error::Unsupported("subqueries that have to run on their own".into()).into()),
     }
 }

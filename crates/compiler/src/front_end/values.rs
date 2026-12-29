@@ -30,8 +30,15 @@ impl<'a> Rows<'a> {
         // As in DuckDB.
         let name = |number: usize| format!("col{number}");
         if columns.iter().flatten().all(is_constant) {
-            let facts = Facts::exact(rows.len(), columns.iter().map(|values| Column::any(values[0].ty, true)).collect());
-            let schema = Schema::new((0..columns.len()).map(name), facts);
+            let schema = Schema::unknown(columns.iter().enumerate().map(|(number, values)| (name(number), values[0].ty)));
+            // A struct has several columns.
+            let parts = |values: Vec<Expr>| {
+                let mut parts = vec![vec![]; values[0].ty.stored_types().len()];
+                values.into_iter().for_each(|value| parts.iter_mut().zip(value.stored()).for_each(|(part, value)| part.push(value)));
+                parts
+            };
+            let columns: Vec<Vec<Expr>> = columns.into_iter().flat_map(parts).collect();
+            let schema = Schema { facts: Facts::exact(rows.len(), schema.facts.columns.iter().map(|column| Column::any(column.ty, true)).collect()), ..schema };
             return Ok(inputs.add_table(Origin::Constants(Arc::new(Constants { rows: rows.len(), columns })), schema));
         }
         // The rows only have their number, which decides about the value that has to be calculated.

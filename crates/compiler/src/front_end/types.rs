@@ -1,7 +1,7 @@
 //! The types of results, and conversions between types. Mostly as in DuckDB, except that we don't have integers
 //! with less than 32 or more than 64 bits.
 
-use super::{intervals::{self, Interval, is_interval}, json, lists, unsigned, unsupported, zones};
+use super::{intervals::{self, Interval, is_interval}, json, lists, structs, unsigned, unsupported, zones};
 use crate::{
     Arithmetic, Bounds, Column, Comparison, Error, Exact, Expr, ExprKind, FloatFunction, IntervalKind, JsonFunction, Pad, Result, RowFunction, Stretches, Substring, TextFunction, TextList, Trim, Type, ZoneFunction, ZoneKind,
     calendar::DAY, converted as closest, float_order, floats::MOST_DIGITS,
@@ -17,7 +17,7 @@ fn digits(ty: Type) -> Option<(u8, u8)> {
         Type::Int32 => Some((10, 0)),
         Type::Int64 => Some((19, 0)),
         Type::Decimal { digits, scale } => Some((digits, scale)),
-        Type::Boolean | Type::Date | Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_) | Type::Time | Type::TimeNs | Type::Interval(_) | Type::Float32 | Type::Float64 | Type::Text | Type::Json | Type::List(_) | Type::LargeDecimal { .. } => None,
+        Type::Boolean | Type::Date | Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_) | Type::Time | Type::TimeNs | Type::Interval(_) | Type::Float32 | Type::Float64 | Type::Text | Type::Json | Type::List(_) | Type::Struct(_) | Type::LargeDecimal { .. } => None,
         // Calculating with it takes some more, see `unsigned.rs`.
         Type::UInt64 => None,
     }
@@ -51,7 +51,10 @@ pub fn constant(expr: &Expr) -> Option<i64> {
 }
 
 pub fn is_null(expr: &Expr) -> bool {
-    expr.kind == ExprKind::Null
+    match &expr.kind {
+        ExprKind::Composite(columns) => is_null(&columns[0]),
+        kind => *kind == ExprKind::Null,
+    }
 }
 
 /// A null fits next to values of any type.
@@ -395,6 +398,11 @@ pub fn cast(value: Expr, ty: Type) -> Result<Expr> {
     match (value.ty, ty) {
         (from, to) if from == to => Ok(value),
         _ if is_null(&value) => Ok(Expr::null(ty)),
+        (Struct(_), Struct(to)) => structs::cast(value, to, false),
+        (Struct(_), Text) => structs::as_text(value),
+        (Struct(_), Json) => structs::to_json(value),
+        (Json, Struct(to)) => structs::of_json(value, to, false),
+        (Struct(_), _) | (_, Struct(_)) => unsupported(format!("casting {} to {ty}", value.ty)),
         (Int32 | Int64 | UInt64 | Decimal { .. } | Float32 | Float64, Boolean) => against(Comparison::Ne, value, 0, 0),
         (Float32 | Float64, Int32 | Int64 | UInt64 | Decimal { .. } | Float32 | Float64) => Ok(converted_float(value, ty)),
         (Boolean | Int32 | Int64 | UInt64 | Decimal { .. }, Float32 | Float64) => Ok(converted_float(value, ty)),
@@ -468,6 +476,9 @@ pub fn try_cast(value: Expr, ty: Type) -> Result<Expr> {
         // Nothing would tell a number that only needs more than 64 bits from one that can't be converted.
         (Type::Text, to) if to.can_be_large() => Ok(Expr::text_to_large(value, to, true).as_small()),
         (Type::Json, to) if to.can_be_large() => try_cast(text_of_json(value), to),
+        (Type::Struct(_), Type::Struct(to)) => structs::cast(value, to, true),
+        (Type::Json, Type::Struct(to)) => structs::of_json(value, to, true),
+        (Type::Struct(_), _) | (_, Type::Struct(_)) => cast(value, ty),
         (Type::Text, to) if can_parse(to) => Ok(Expr::parsed_or_null(value, to)),
         (Type::Json, to) if can_parse(to) && to != Type::Text => Ok(Expr::json_or_null(json_cast(to), value)),
         (Type::Json, Type::List(to)) => lists::of_json(value, *to, true),
@@ -534,12 +545,12 @@ fn json_cast(ty: Type) -> JsonFunction {
 
 /// Powers of 10 above that don't fit in 64 bits.
 fn can_parse(ty: Type) -> bool {
-    scale(ty) <= 18 && !matches!(ty, Type::List(_) | Type::Interval(_))
+    scale(ty) <= 18 && !matches!(ty, Type::List(_) | Type::Struct(_) | Type::Interval(_))
 }
 
 /// `||`: the text of all of them, one right after the other. Null if one of them is.
 pub fn concat(parts: Vec<Expr>) -> Result<Expr> {
-    if let Some(part) = parts.iter().find(|part| matches!(part.ty, Type::List(_))) {
+    if let Some(part) = parts.iter().find(|part| matches!(part.ty, Type::List(_) | Type::Struct(_))) {
         return unsupported(format!("{} as text", part.ty));
     }
     let text = |part: Expr| match part.ty {
@@ -777,6 +788,8 @@ pub fn compare(op: Comparison, left: Expr, right: Expr) -> Result<Expr> {
         return Ok(Expr::null(Type::Boolean));
     }
     match (left.ty, right.ty) {
+        (Type::Struct(_), Type::Struct(_)) => return structs::compare(op, left, right),
+        (Type::Struct(_), _) | (_, Type::Struct(_)) => return unsupported(format!("comparing {} with {}", left.ty, right.ty)),
         (Type::Json, Type::Json) => {}
         (Type::Json, _) => return json::compare(op, left, right),
         (_, Type::Json) => return json::compare(op.swapped(), right, left),
@@ -1288,6 +1301,7 @@ pub fn common(left: Type, right: Type) -> Result<Type> {
         // Any text can stay what it is, but not all of it is JSON.
         (Type::Text, Type::Json) | (Type::Json, Type::Text) => Ok(Type::Text),
         (Type::List(left), Type::List(right)) => common(*left, *right).map(Type::list),
+        (Type::Struct(left), Type::Struct(right)) => structs::common(left, right),
         (Type::Interval(_), Type::Interval(_)) => Ok(Type::Interval(IntervalKind::Parts)),
         _ => {
             let (Some(l), Some(r)) = (digits(left), digits(right)) else { return unsupported(format!("choosing between {left} and {right}")) };
@@ -1309,8 +1323,16 @@ fn next_to_unsigned(value: Expr, others: &[Type]) -> Expr {
     if is_possible { unsigned::of_signed(value) } else { value }
 }
 
+fn has_struct<'a>(values: impl IntoIterator<Item = &'a Expr>) -> bool {
+    values.into_iter().any(|value| matches!(value.ty, Type::Struct(_)))
+}
+
 /// Gives values of different rows the same type, where text can be next to anything.
 pub fn same_type_in_rows(values: Vec<Expr>) -> Result<Vec<Expr>> {
+    if has_struct(&values) {
+        let in_rows = |values: Vec<Option<Expr>>| same_type_in_rows(values.into_iter().map(|value| value.unwrap_or(Expr::null(Type::Int32))).collect());
+        return structs::alike(values.into_iter().map(Some).collect(), &in_rows);
+    }
     let all: Vec<Type> = values.iter().map(|value| value.ty).collect();
     let values: Vec<Expr> = values.into_iter().map(|value| next_to_unsigned(value, &all)).collect();
     if are_intervals(&values) {
@@ -1325,6 +1347,9 @@ pub fn same_type_in_rows(values: Vec<Expr>) -> Result<Vec<Expr>> {
 
 /// Gives all of these the same type. The ones that are missing become null.
 pub fn alternatives(values: Vec<Option<Expr>>) -> Result<Vec<Expr>> {
+    if has_struct(values.iter().flatten()) {
+        return structs::alike(values, &alternatives);
+    }
     let all: Vec<Type> = values.iter().flatten().map(|value| value.ty).collect();
     let values: Vec<Option<Expr>> = values.into_iter().map(|value| value.map(|value| next_to_unsigned(value, &all))).collect();
     if are_intervals(values.iter().flatten()) {
@@ -1349,6 +1374,8 @@ pub fn first_present(values: Vec<Expr>) -> Expr {
 pub fn hash(values: Vec<Expr>) -> Result<Expr> {
     // Nothing has this number, as far as anybody would notice.
     const NULL: i64 = 0x3c6e_f372_fe94_f82b;
+    values.iter().try_for_each(|value| structs::check(value.ty))?;
+    let values = values.into_iter().flat_map(Expr::stored);
     let number = |value: Expr| {
         let number = match value.ty {
             _ if is_null(&value) => Expr::null(Type::Int64),
@@ -1363,7 +1390,7 @@ pub fn hash(values: Vec<Expr>) -> Result<Expr> {
         };
         Ok(first_present(vec![number, Expr::constant(NULL, Type::Int64)]))
     };
-    Ok(Expr::hash(values.into_iter().map(number).collect::<Result<_>>()?))
+    Ok(Expr::hash(values.map(number).collect::<Result<_>>()?))
 }
 
 /// Whether two values are the same, where null is the same as null.

@@ -91,16 +91,12 @@ impl Number {
 /// The different values that some rows have for these names. Also returns the columns that these rows have in place of the ones that the values are told apart by.
 pub fn values_of(rows: &Level, context: &Context, names: Vec<(ast::Expr, Expr)>, unnests: Unnests) -> (Values, Vec<Expr>) {
     let mut keys: Vec<Expr> = vec![];
-    for (_, value) in &names {
-        if !keys.contains(value) {
-            keys.push(value.clone());
+    for value in names.iter().flat_map(|(_, value)| value.clone().stored()) {
+        if !keys.contains(&value) {
+            keys.push(value);
         }
     }
     let is_long = |values: &[Expr]| values.iter().any(|value| value.ty.is_text());
-    let named = |columns: &[Expr]| {
-        let position = |value: &Expr| columns.iter().position(|column| column == value).expect("they have all of them");
-        names.iter().map(|(name, value)| (name.clone(), position(value))).collect::<Vec<(ast::Expr, usize)>>()
-    };
     let mut numbers: Vec<Number> = vec![];
     // Others want to know which values are the same.
     let known: Vec<Number> = rows.numbers().into_iter().filter(|number| !number.is_of_row || unnests == Unnests::ToLook).collect();
@@ -142,8 +138,9 @@ pub fn values_of(rows: &Level, context: &Context, names: Vec<(ast::Expr, Expr)>,
         query = context.add(level.returning(context, own));
     }
     let own = |value: &Expr| Expr::column(columns.iter().position(|other| other == value).expect("it's one of these"), value.ty);
+    let names = names.iter().map(|(name, value)| (name.clone(), if value.is_composite() { value.map_parts(own) } else { own(value) })).collect();
     let numbers = numbers.iter().map(|number| Number { column: own(&number.column), of: number.of.iter().map(own).collect(), is_of_row: false, ..*number }).collect();
-    (Values { query, types: columns.iter().map(|column| column.ty).collect(), names: named(&columns), keys: keys.len(), numbers }, keys)
+    (Values { query, types: columns.iter().map(|column| column.ty).collect(), names, keys: keys.len(), numbers }, keys)
 }
 
 /// Whether some rows have the same values, where null is one of them.

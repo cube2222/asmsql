@@ -81,7 +81,7 @@ impl Engine {
         for (((table, found), uses), name) in tables.iter_mut().zip(&found).zip(filters).zip(names) {
             let Found::Files(found) = found else { continue };
             let Files { files, folders, .. } = &**found;
-            let first = table.schema().names.len();
+            let first = table.schema().from_names().start;
             let is_needed = |file: &&File| {
                 let name = file.name();
                 uses.iter().any(|filters: &Vec<Expr>| file_columns::is_needed(folders, first, &name, filters))
@@ -122,7 +122,7 @@ impl Engine {
             Schema { facts: Facts::unknown(schema.facts.columns.iter().map(|column| column.ty)), ..schema }
         };
         let schemas: Vec<Schema> = tables.iter().map(schema).collect();
-        let columns: Vec<Range<usize>> = schemas.iter().map(|schema| schema.names.len()..schema.facts.columns.len()).collect();
+        let columns: Vec<Range<usize>> = schemas.iter().map(Schema::from_names).collect();
         let statement = statement.clone();
         Ok(filters_of_files(&|known: &Known| statement.program(&schemas, known), &columns, &self.options.optimizer)?)
     }

@@ -1,8 +1,8 @@
 //! Turns expressions in SQL into typed ones.
 
-use super::{Columns, Output, best_rows::{self, Which}, changing_json, days, grouping::Keys, integers, intervals, json, lambda, level::Level, list_functions, lists, making_json, outside::is_name, pairs, quantiles::{self, Quantiles}, series::Series, sort_key, star::Star, subqueries::{self, Around}, tables::TableScope, texts, types, unnest, unsigned, unsupported, windows, zones};
+use super::{Columns, Output, best_rows::{self, Which}, changing_json, days, grouping::Keys, integers, intervals, json, lambda, level::Level, list_functions, lists, making_json, outside::is_name, pairs, quantiles::{self, Quantiles}, series::Series, sort_keys, star::Star, structs::{self, Parts}, subqueries::{self, Around}, tables::TableScope, texts, types, unnest, unsigned, unsupported, windows, zones};
 use crate::{
-    Aggregate, Arithmetic, CalculatedLike, CalculatedRegex, Case, Comparison, ConstantText, Error, Expr, ExprKind, FloatFunction, Regex, Result, RowFunction, SortKey, Spread, TextFunction, TextOfRows, Trim, Type, json_values::{Form, Shape}, parse_text,
+    Aggregate, Arithmetic, BestRow, CalculatedLike, CalculatedRegex, Case, Comparison, ConstantText, Error, Expr, ExprKind, FloatFunction, Regex, Result, RowFunction, SortKey, Spread, TextFunction, TextOfRows, Trim, Type, json_values::{Form, Shape}, parse_text,
     text::cannot_convert,
 };
 use sqlparser::ast::{
@@ -258,8 +258,12 @@ fn checked_size(value: Expr) -> Result<Expr> {
 }
 
 fn any_expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
-    if let Some(column) = json::column(expr, scope)? {
-        return Ok(column);
+    match (json::column(expr, scope), expr) {
+        (Ok(Some(column)), _) => return Ok(column),
+        (Ok(None), _) => {}
+        // All of a row, as in `SELECT t FROM t`.
+        (Err(Error::UnknownColumn(_)), ast::Expr::Identifier(name)) if let Some(columns) = scope.row(name) => return structs::row_of_table(name, columns),
+        (Err(error), _) => return Err(error),
     }
     match expr {
         ast::Expr::CompoundIdentifier(names) => json::field(names, scope),
@@ -343,6 +347,8 @@ fn any_expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
         ast::Expr::Floor { expr: value, field: CeilFloorKind::DateTimeField(DateTimeField::NoDateTime) } => types::whole(expression(value, scope)?, false),
         ast::Expr::Ceil { expr: value, field: CeilFloorKind::DateTimeField(DateTimeField::NoDateTime) } => types::whole(expression(value, scope)?, true),
         ast::Expr::Function(function) => self::function(expr, function, scope),
+        ast::Expr::Dictionary(fields) => structs::literal(fields, scope),
+        ast::Expr::Tuple(values) => structs::row(values, scope),
         ast::Expr::Array(ast::Array { elem, .. }) => lists::make(alternatives(&elem.iter().map(Some).collect::<Vec<_>>(), scope)?),
         ast::Expr::AnyOp { left, compare_op, right, .. } if let (Some(op), false) = (subqueries::comparison(compare_op), subqueries::is_about_subquery(expr)) => {
             let list = expression(right, scope)?;
@@ -375,7 +381,7 @@ fn any_expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
         ast::Expr::Cast { kind: CastKind::Cast | CastKind::DoubleColon, expr: value, data_type, format: None } => {
             let ty = sql_type(data_type, scope)?;
             match string(value) {
-                Some(text) if !ty.is_text() || intervals::is_interval(ty) => literal_of(text, ty),
+                Some(text) if !(ty.is_text() || ty.is_composite()) || intervals::is_interval(ty) => literal_of(text, ty),
                 _ => types::cast(expression(value, scope)?, ty),
             }
         }
@@ -522,6 +528,7 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
     let arguments: Vec<ast::Expr> = match &name[..] {
         _ if is_only_name => vec![],
         "json_object" if let Some(arguments) = making_json::with_keys(function) => arguments,
+        _ if let Some(value) = structs::with_names(expr, &name, function, scope) => return value,
         _ => unnamed_arguments(expr, function)?.into_iter().cloned().collect(),
     };
     match (&name[..], &arguments[..]) {
@@ -564,7 +571,9 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
             // Null doesn't count.
             let values: Vec<Option<&ast::Expr>> = arguments.iter().filter(|value| !is_null(value)).map(Some).collect();
             let values = alternatives(&values, scope)?;
-            Ok(values.into_iter().reduce(|a, b| lists::extreme(name == "greatest", a, b)).unwrap_or(Expr::null(Type::Int32)))
+            let mut values = values.into_iter();
+            let Some(first) = values.next() else { return Ok(Expr::null(Type::Int32)) };
+            values.try_fold(first, |a, b| lists::extreme(name == "greatest", a, b))
         }
         ("mod", [left, right]) => types::arithmetic(Arithmetic::Remainder, expression(left, scope)?, expression(right, scope)?),
         ("sign", [value]) => types::sign(expression(value, scope)?),
@@ -661,6 +670,7 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
         ("json_extract_string", [value, path]) => json::access(expr, value, path, Form::Text, scope),
         _ if name.starts_with("json") && let Some(result) = changing_json::function(expr, &name, &arguments, scope) => result,
         _ if let Some(function) = name.strip_prefix("jsonb_").or_else(|| name.strip_prefix("json_")) && let Some(result) = json::of_postgres(expr, function, &arguments, scope) => result,
+        _ if let Some(result) = structs::function(expr, &name, &arguments, scope) => result,
         ("abs", [value]) => types::absolute(expression(value, scope)?),
         ("xor", [left, right]) => integers::of_bits(Arithmetic::Xor, expression(left, scope)?, expression(right, scope)?),
         ("to_hex" | "hex", [value]) => integers::as_digits(expression(value, scope)?, 4),
@@ -770,7 +780,7 @@ fn trim(expr: &ast::Expr, value: &ast::Expr, characters: Option<&ast::Expr>, [st
 }
 
 /// A condition that's false instead of null.
-fn certain(condition: Expr) -> Expr {
+pub fn certain(condition: Expr) -> Expr {
     let [no, yes] = [0, 1].map(|value| Expr::constant(value, Type::Boolean));
     Expr::case(condition, yes, no)
 }
@@ -912,6 +922,10 @@ fn one_of(value: &ast::Expr, list: &[ast::Expr], scope: &mut dyn Scope) -> Resul
     let known = expression(value, scope)?;
     if known.ty == Type::Json {
         return json::one_of(known, list, scope);
+    }
+    if known.is_composite() {
+        let same = list.iter().map(|other| comparison(value, Comparison::Eq, other, scope)).collect::<Result<Vec<Expr>>>()?;
+        return Ok(same.into_iter().reduce(types::or).expect("the list isn't empty"));
     }
     let (mut constants, mut others) = (vec![], vec![]);
     for expr in list {
@@ -1118,6 +1132,14 @@ fn sql_type(ty: &DataType, scope: &dyn Scope) -> Result<Type> {
         DataType::Float(ExactNumberInfo::None) | DataType::Real | DataType::Float4 => Ok(Type::Float32),
         DataType::Double(ExactNumberInfo::None) | DataType::DoublePrecision | DataType::Float8 => Ok(Type::Float64),
         _ if let Some(day) = day_type(ty, scope) => Ok(day),
+        DataType::Struct(fields, _) => {
+            let field = |field: &ast::StructField| match (&field.field_name, &field.options) {
+                (Some(name), None) => Ok((name.value.clone(), sql_type(&field.field_type, scope)?)),
+                _ => unsupported(format!("the type {ty}, because its fields need names")),
+            };
+            let fields = fields.iter().map(field).collect::<Result<Vec<_>>>()?;
+            if fields.is_empty() { unsupported("a struct without any fields") } else { Ok(Type::with_fields(fields)) }
+        }
         DataType::Array(ast::ArrayElemTypeDef::SquareBracket(of, None) | ast::ArrayElemTypeDef::Qualified(of, None)) => sql_type(of, scope).map(Type::list),
         DataType::Decimal(info) | DataType::Numeric(info) => match *info {
             ExactNumberInfo::None => Ok(decimal(18, 3)),
@@ -1172,6 +1194,7 @@ enum ResultOf {
     /// The parts are the sum of the numbers that are stored for a `UBIGINT`, and how many there were.
     Stored { is_average: bool },
     Quantiles(Quantiles),
+    Struct(Parts),
     Correlation,
     /// It's `-1 - value`, which has the opposite bits.
     OppositeBits,
@@ -1190,6 +1213,11 @@ impl Aggregates {
         Aggregates { parts, result: ResultOf::Itself }
     }
 
+    /// Something of the best row, which can be a struct.
+    fn of_best((best, parts): (Vec<BestRow>, Parts)) -> Aggregates {
+        Aggregates { parts: best.into_iter().map(|best| Aggregate::Best(Box::new(best))).collect(), result: ResultOf::Struct(parts) }
+    }
+
     /// Its value, given the columns with those of its parts.
     pub fn value(&self, mut columns: impl Iterator<Item = Expr>) -> Expr {
         if let ResultOf::Quantiles(quantiles) = &self.result {
@@ -1198,9 +1226,12 @@ impl Aggregates {
         if let ResultOf::Interval { is_average } = self.result {
             return intervals::of_sums(columns, is_average);
         }
+        if let ResultOf::Struct(parts) = self.result {
+            return parts.value(&mut columns);
+        }
         let value = columns.next().expect("there is one");
         match self.result {
-            ResultOf::Itself | ResultOf::Quantiles(_) | ResultOf::Interval { .. } => value,
+            ResultOf::Itself | ResultOf::Quantiles(_) | ResultOf::Interval { .. } | ResultOf::Struct(_) => value,
             ResultOf::Stored { is_average } => unsigned::of_sum(value, columns.next().expect("there are two"), is_average),
             ResultOf::AverageOf(ty) => types::converted_float(value, ty),
             ResultOf::Correlation => pairs::limited(value),
@@ -1230,7 +1261,7 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Sc
         return Ok(Aggregates { parts: vec![aggregate], result });
     }
     if let Some(which) = Which::of(&name) {
-        return best_rows::value(expr, function, list, which, scope).map(|best| Aggregates::new(vec![Aggregate::Best(Box::new(best))]));
+        return best_rows::value(expr, function, list, which, scope).map(Aggregates::of_best);
     }
     if let Some(which) = quantiles::Which::of(&name) {
         return quantiles::aggregates(expr, function, list, which, scope).map(|(parts, quantiles)| Aggregates { parts, result: ResultOf::Quantiles(quantiles) });
@@ -1289,12 +1320,19 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Sc
     let mut average_of = None;
     let aggregate = match &name[..] {
         "count" if is_distinct => {
-            let value = value?;
+            let mut value = value?;
+            if value.is_composite() {
+                value = structs::packed(value)?;
+            }
             intervals::check_key(value.ty)?;
             Aggregate::Count(intervals::sortable(value))
         }
-        "count" => Aggregate::Count(value?),
-        "approx_count_distinct" | "approx_distinct" => return Ok(Aggregates::new(vec![Aggregate::ApproximateCount { of: intervals::sortable(value?), is_sketch: false }])),
+        // The first column says whether a struct is there.
+        "count" => Aggregate::Count(value?.stored().swap_remove(0)),
+        "approx_count_distinct" | "approx_distinct" => {
+            let (mut value, _) = Parts::of(value?, true)?;
+            return Ok(Aggregates::new(vec![Aggregate::ApproximateCount { of: intervals::sortable(value.remove(0)), is_sketch: false }]));
+        }
         "sum" | "avg" if let Ok(value) = &value && value.ty == intervals::PARTS => {
             if is_distinct {
                 return unsupported(format!("`{expr}`, because intervals of the same length can look different"));
@@ -1332,6 +1370,9 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Sc
         "min" | "max" => {
             let mut value = value?;
             let mut result = ResultOf::Itself;
+            if value.is_composite() {
+                return best_rows::extreme(value, name == "max", filter.as_ref()).map(Aggregates::of_best);
+            }
             intervals::check_key(value.ty)?;
             if let Some(of) = lists::values_of(value.ty) {
                 (value, result) = (lists::sort_key_with_list(value), ResultOf::SortKey(of));
@@ -1411,11 +1452,6 @@ pub fn is_joined(name: &str) -> bool {
     Joins::named(name).is_some()
 }
 
-/// Whether it's an aggregate that can also be about whole rows, see [`making_json::value`].
-pub fn makes_json(aggregate: &ast::Function) -> bool {
-    matches!(Joins::named(&aggregate.name.to_string().to_lowercase()), Some(Joins::Json | Joins::JsonWithKeys))
-}
-
 /// The texts for these, also with `DISTINCT` and `ORDER BY`.
 fn text_of_rows(expr: &ast::Expr, function: &ast::Function, list: &ast::FunctionArgumentList, joins: Joins, scope: &mut dyn Scope) -> Result<(TextOfRows, ResultOf)> {
     let (value, other) = match (&list.args[..], joins) {
@@ -1442,6 +1478,7 @@ fn text_of_rows(expr: &ast::Expr, function: &ast::Function, list: &ast::Function
         }
         (Joins::JsonWithKeys, Some(other)) => (making_json::member(value.clone(), making_json::value(other, scope)?)?, ConstantText::new(b","), ResultOf::Json { is_object: true }),
         (Joins::Json, _) => (making_json::part(value.clone())?, ConstantText::new(b","), ResultOf::Json { is_object: false }),
+        _ if value.is_composite() => return unsupported("lists of structs"),
         _ => (lists::as_collected(value.clone()), ConstantText::new(b""), ResultOf::Items(value.ty)),
     };
     let filter = function.filter.as_ref().map(|filter| passes(filter, scope)).transpose()?;
@@ -1449,13 +1486,14 @@ fn text_of_rows(expr: &ast::Expr, function: &ast::Function, list: &ast::Function
     let value = lists::in_order(value);
     let mut order: Vec<SortKey> = vec![];
     for ast::OrderByExpr { expr: key, options, .. } in keys {
-        let key = sort_key(expression(key, scope)?, options)?;
-        // A text that comes more than once could have several places otherwise.
-        if is_distinct && key.expr.in_terms_of(std::slice::from_ref(&value)).is_none() {
-            return unsupported(format!("`{expr}`, because each text only counts once, so the order can only depend on that text"));
-        }
-        if !key.expr.columns().is_empty() && order.iter().all(|other| other.expr != key.expr) {
-            order.push(key);
+        for key in sort_keys(expression(key, scope)?, options)? {
+            // A text that comes more than once could have several places otherwise.
+            if is_distinct && key.expr.in_terms_of(std::slice::from_ref(&value)).is_none() {
+                return unsupported(format!("`{expr}`, because each text only counts once, so the order can only depend on that text"));
+            }
+            if !key.expr.columns().is_empty() && order.iter().all(|other| other.expr != key.expr) {
+                order.push(key);
+            }
         }
     }
     Ok((TextOfRows { text, separator, is_distinct, order }, result))

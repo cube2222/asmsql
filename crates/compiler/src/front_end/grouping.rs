@@ -13,7 +13,7 @@
 
 use super::{
     expression::unnamed_arguments,
-    intervals::{check_key, grouped},
+    intervals::grouped, key_columns,
     outside::names,
     star::{Star, has_aggregate},
     subqueries::{Context, Values, is_constant},
@@ -180,6 +180,11 @@ pub fn number_of_name(key: &Expr) -> Option<Expr> {
     (max as i128 - (min as i128) < cases.len() as i128 && (min..=max).all(|case| cases.contains(&case))).then(|| number.clone())
 }
 
+/// A column of a struct that's written like this.
+fn written_part(of: &ast::Expr, place: usize) -> ast::Expr {
+    ast::Expr::Tuple(vec![of.clone(), ast::Expr::Identifier(ast::Ident::new(place.to_string()))])
+}
+
 /// The keys of all sets together.
 pub struct Keys {
     /// They are the first columns of a group.
@@ -201,23 +206,29 @@ impl Keys {
     /// `stars` are the columns of those in `GROUP BY ALL`. `resolve` says how a key is written, if that's an alias or a number, and what it stands for.
     pub fn new(group_by: &GroupBy, stars: Vec<Expr>, mut resolve: impl FnMut(&ast::Expr) -> Result<(ast::Expr, Expr)>) -> Result<Self> {
         let mut keys = Keys { exprs: vec![], written: vec![], names_of_numbers: BTreeMap::new(), names: vec![], sets: vec![], carried: 0 };
-        let mut numbers = vec![];
+        let is_only_set = group_by.sets.len() == 1;
+        // A struct has several ones.
+        let mut numbers: Vec<Vec<usize>> = vec![];
         for key in &group_by.keys {
             let (written, expr) = resolve(key)?;
-            check_key(expr.ty)?;
-            let number = keys.add(written, expr, group_by.sets.len() == 1);
-            numbers.push(number);
+            let (is_composite, columns) = (expr.is_composite(), key_columns(expr.clone())?);
+            // In a set without the struct, whether it's there is null as well, also if that's always true otherwise.
+            let columns = if is_only_set { columns } else { expr.stored() };
+            let of_column = |(place, column): (usize, Expr)| keys.add(if is_composite { written_part(&written, place) } else { written.clone() }, column, is_only_set);
+            numbers.push(columns.into_iter().enumerate().map(of_column).collect());
             if let ast::Expr::Identifier(name) = key {
-                keys.names.push((name.value.to_lowercase(), number));
+                keys.names.push((name.value.to_lowercase(), numbers[numbers.len() - 1][0]));
             }
         }
         if group_by.sets.len() > 1 && keys.exprs.len() > MOST_KEYS {
             return unsupported(format!("more than {MOST_KEYS} keys in `ROLLUP`, `CUBE` or `GROUPING SETS`"));
         }
-        keys.sets = group_by.sets.iter().map(|set| set.iter().map(|key| numbers[*key]).collect()).collect();
+        keys.sets = group_by.sets.iter().map(|set| set.iter().flat_map(|key| numbers[*key].iter().copied()).collect()).collect();
         for column in stars {
-            let number = keys.add(ast::Expr::Tuple(vec![]), column, true);
-            keys.sets[0].insert(number);
+            for column in key_columns(column)? {
+                let number = keys.add(ast::Expr::Tuple(vec![]), column, true);
+                keys.sets[0].insert(number);
+            }
         }
         Ok(keys)
     }
@@ -283,13 +294,23 @@ impl Keys {
 
     /// The column of the key that an expression is, given its value.
     pub fn find(&self, expr: &ast::Expr, value: &Expr, table: &TableScope) -> Option<Expr> {
+        let ExprKind::Composite(columns) = &value.kind else { return self.find_column(&|| table.with_places(expr), value) };
+        let is_only_set = self.sets.len() == 1;
+        let found = columns.iter().enumerate().map(|(place, column)| {
+            if is_only_set && is_constant(column) { Some(column.clone()) } else { self.find_column(&|| written_part(&table.with_places(expr), place), column) }
+        });
+        Some(Expr { ty: value.ty, kind: ExprKind::Composite(found.collect::<Option<_>>()?) })
+    }
+
+    /// The same for a single value, if `written` says how it's written.
+    fn find_column(&self, written: &dyn Fn() -> ast::Expr, value: &Expr) -> Option<Expr> {
         let is_same = |number: &usize| self.value(*number) == value;
         let mut same = (0..self.exprs.len()).filter(is_same);
         let first = same.next()?;
         let number = if self.sets.len() == 1 || same.next().is_none() && !is_constant(value) {
             first
         } else {
-            let written = table.with_places(expr);
+            let written = written();
             let found = (first..self.exprs.len()).filter(is_same).find(|number| self.written[*number] == written);
             // A constant has nothing to do with a key that happens to be the same number.
             found.or((!is_constant(value)).then_some(first))?

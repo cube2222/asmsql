@@ -4,7 +4,7 @@ use super::{
     content::{Content, FIRST_STEP, MOST, PADDING, PageBuffer},
     metadata::{Encoding, Page, PageKind, Physical, big_endian},
     pages::{Ahead, Pages},
-    runs::{Levels, bits_at, find_present},
+    runs::{Definition, Levels, bits_at, find_present},
     strings::{StringBuffers, Strings},
     thrift::Reader,
 };
@@ -52,7 +52,8 @@ pub struct ColumnReader<'a> {
     ty: ColumnType,
     physical: Physical,
     conversion: Option<Conversion>,
-    optional: bool,
+    /// Without them, there are no nulls.
+    levels_mean: Option<Definition>,
     /// The pages after `open`.
     pages: Pages<'a>,
     open: Option<OpenPage<'a>>,
@@ -165,7 +166,7 @@ struct OpenPage<'a> {
 }
 
 impl<'a> ColumnReader<'a> {
-    pub fn new(ty: ColumnType, physical: Physical, conversion: Option<Conversion>, optional: bool, pages: Vec<Page<'a>>, buffers: &'a mut Buffers, memory: &'a ReadMemory<'a>) -> Self {
+    pub fn new(ty: ColumnType, physical: Physical, conversion: Option<Conversion>, levels_mean: Option<Definition>, pages: Vec<Page<'a>>, buffers: &'a mut Buffers, memory: &'a ReadMemory<'a>) -> Self {
         let Buffers { dictionary_page, dictionary, levels, page, ahead, split, strings, stored, values, expanded, valid, positions, picked, picked_valid } = buffers;
         let values = aligned(values, (BATCH + 8) * 8 + PADDING);
         let expanded = aligned(expanded, BATCH * 8 + PADDING);
@@ -179,7 +180,7 @@ impl<'a> ColumnReader<'a> {
             physical,
             // This one is always converted right away.
             conversion: conversion.filter(|conversion| *conversion != Conversion::Time(TimeUnit::Julian)),
-            optional,
+            levels_mean,
             pages,
             open: None,
             dictionary,
@@ -201,8 +202,8 @@ impl<'a> ColumnReader<'a> {
     /// Opens the next page. Nothing of the one before can be used anymore, as its buffers are reused.
     fn next_page(&mut self) -> OpenPage<'a> {
         let page = self.pages.next(self.page);
-        let (levels, content) = page.open(self.optional, self.levels, self.how(&page), self.page, self.memory);
-        OpenPage { rows: page.values, levels: levels.map(Levels::new), values: self.values_of(&page, content) }
+        let (levels, content) = page.open(self.levels_mean.is_some(), self.levels, self.how(&page), self.page, self.memory);
+        OpenPage { rows: page.values, levels: levels.zip(self.levels_mean).map(|(levels, mean)| Levels::new(levels, mean)), values: self.values_of(&page, content) }
     }
 
     /// Opens the next page of a column with lists, and returns its levels. After that, this only reads values that aren't null. With `only_levels`, there are no
@@ -293,7 +294,7 @@ impl<'a> ColumnReader<'a> {
         let (mut done, mut present) = (0, 0);
         // Where the values are. That's usually in the buffer, but plain ones can stay in the page.
         let mut start = self.values.as_ptr();
-        if self.optional {
+        if self.levels_mean.is_some() {
             self.valid.fill(0);
         }
         while done < rows {
@@ -1099,7 +1100,7 @@ mod tests {
                 Page { kind: *kind, repetition: &[], values: *values, data, before: 0, after: 0, uncompressed_len: data.len(), codec: None, is_sampled: false }
             });
             let mut buffers = Buffers::default();
-            let mut reader = ColumnReader::new(ColumnType::Int32, Physical::Int32, None, true, pages.collect(), &mut buffers, unlimited());
+            let mut reader = ColumnReader::new(ColumnType::Int32, Physical::Int32, None, Some(Definition { present: 1, most: 1 }), pages.collect(), &mut buffers, unlimited());
             let mut read = vec![];
             while read.len() < expected.len() {
                 let rows = batch.min(expected.len() - read.len());
@@ -1129,7 +1130,7 @@ mod tests {
                 let padded = [&data[..], &[0xff; PADDING]].concat();
                 let page = || Page { kind: PageKind::V1(encoding), repetition: &[], values: values.len(), data: &padded[..data.len()], before: 0, after: 0, uncompressed_len: data.len(), codec: None, is_sampled: false };
                 let mut buffers = Buffers::default();
-                let mut reader = ColumnReader::new(ColumnType::Int32, Physical::Bit, None, false, vec![page(), page()], &mut buffers, unlimited());
+                let mut reader = ColumnReader::new(ColumnType::Int32, Physical::Bit, None, None, vec![page(), page()], &mut buffers, unlimited());
                 let mut read = vec![];
                 for n in [3.min(values.len()), values.len() - 3.min(values.len()), values.len()] {
                     let batch = reader.read(n);

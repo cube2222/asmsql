@@ -92,7 +92,8 @@ impl Storage for InMemory {
 }
 
 fn check_schema(table: &ParquetTable, columns: &[TestColumn], rows: usize) {
-    let Schema { facts, names, .. } = table.schema();
+    // Others in between can have several columns.
+    let (names, Schema { facts, .. }) = (table.schema().stored_names(), table.schema());
     assert_eq!((facts.most_rows, facts.estimated_rows.0), (rows, rows));
     for column in columns {
         let promised = facts.columns[names.iter().position(|name| *name == column.name).unwrap()];

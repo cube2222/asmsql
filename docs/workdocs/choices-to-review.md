@@ -66,6 +66,10 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 - **`list_median` of decimals is a float,** like our `median`. In DuckDB, it's a decimal.
 - **`SIMILAR TO` is the one of standard SQL,** as in PostgreSQL and DataFusion. In DuckDB, it's a regular expression, where `%` stands for itself.
 - **`chr(0)` is an error,** and so is `overlay` with a start below 1, as in PostgreSQL. DuckDB returns something for both.
+- **`COPY` writes Parquet files that all programs can read by default,** as DuckDB does. With `PARQUET_VERSION v2`, they are about a fifth smaller with Snappy, but many other programs can't read the encodings for that.
+- **Casting JSON to a struct makes a missing field null.** In DuckDB 2.0.1, it's an error.
+- **Rows without names,** such as `row(1, 'a')`, get the fields `element1`, `element2` and so on in files and in `r.*`, as in DuckDB.
+- **If a single field of a struct can't be read,** or differs between files, only that field and the struct as a whole can't be used.
 
 ## Waiting for Kuba
 

@@ -880,7 +880,7 @@ impl Pieces {
 }
 
 /// The levels of a page, which are a mix of runs and packed groups.
-struct Levels<'a> {
+pub struct Levels<'a> {
     reader: Reader<'a>,
     width: usize,
     run: Run,
@@ -896,12 +896,12 @@ enum Run {
 
 impl<'a> Levels<'a> {
     /// There have to be [`PACKED_SLACK`] more bytes after the data.
-    fn new(data: &'a [u8], width: usize) -> Self {
+    pub fn new(data: &'a [u8], width: usize) -> Self {
         Levels { reader: Reader::new(data), width, run: Run::Packed { groups: 0 }, extra: [0; 8], extra_len: 0 }
     }
 
     /// The next levels, in place of what's in `out`.
-    fn read(&mut self, count: usize, out: &mut Vec<u8>) {
+    pub fn read(&mut self, count: usize, out: &mut Vec<u8>) {
         out.clear();
         out.resize(count + 8, 0);
         let mut done = self.extra_len.min(count);

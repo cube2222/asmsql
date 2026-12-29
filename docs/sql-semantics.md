@@ -482,6 +482,26 @@ DataFusion has no JSON type.
 - **Lambdas** are `lambda x: x + 1`, as in DuckDB. DuckDB 2.0 has removed `x -> x + 1`, and we still take it, but only in functions that need a lambda. Everywhere else, `->` is about JSON. In `[i for x, i in a if x > 1]`, `i` is the place in the old list, as in DuckDB. DataFusion's command-line tool doesn't know lambdas, and PostgreSQL has none.
 - If a subquery in `FROM` is sorted, `array_agg(x)`, `string_agg` and `first` over it go by that order. It's the same in PostgreSQL and DuckDB. DataFusion goes by the order of the table.
 
+## Structs
+
+PostgreSQL's rows have no names, as in `ROW(1, 'x')`, unless a type was created for them.
+
+| | PostgreSQL | DuckDB | DataFusion | Ours |
+|---|---|---|---|---|
+| `{'a': 1, 'b': NULL} = {'a': 1, 'b': NULL}`, or with `ROW` | **Null** | True | True | True |
+| `{'a': NULL} IS NULL` | **True** | False | False | False |
+| `{'a': 1, 'b': 2} = {'b': 2, 'a': 1}` | - | True | True | True |
+| `{'a': 1} = {'b': 1}`, or with a field that the other one doesn't have | - | False | Error | False |
+| A null in a field, for `max` and `ORDER BY` | The largest | The largest | The largest | The largest |
+| Two kinds of structs in `CASE` or `UNION` | - | Has all fields | Error | Has all fields |
+| Casting to a struct with other fields | - | By name. New ones are null, and others are left out | The same | The same |
+| `s.A` if the field is called `a` | Works | Works | Works, but `s['A']` is an error | Works |
+| `SELECT t FROM t` | The row | The row as a struct | Error | The row as a struct |
+| `ROW(1, 'x')` as JSON | `{"f1":1,"f2":"x"}` | `[1,"x"]` | - | `[1,"x"]` |
+| Printed | `(1,x)` | `{'a': 1, 'b': x}`, and `(1, x)` without names | `{a: 1, b: x}` | Like DuckDB |
+
+- **We follow DuckDB in everything.** `a.b.c` is a column of the table `a` if there is one, and otherwise a field of the column `a`.
+
 ## Series
 
 `generate_series(1, 10, 3)` includes the end, and `range(1, 10, 3)` doesn't. DataFusion has none that depends on a column.

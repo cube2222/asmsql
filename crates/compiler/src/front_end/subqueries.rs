@@ -23,7 +23,7 @@ use super::{
     recursion::{self, Round},
     star::Expanded,
     tables::{Found, Inputs, inner},
-    outputs_of, types, unnest, unsupported, walk::walk,
+    json, outputs_of, types, unnest, unsupported, walk::walk,
 };
 use crate::{BestMatch, Comparison, Error, Expr, ExprKind, Facts, First, JoinKind, JoinTree, Known, Named, Origin, Plan, Query, Result, Schema, SortKey, SubqueryId, Type, Wanted, Zone};
 use sqlparser::{
@@ -232,8 +232,8 @@ pub struct Values {
     /// The query that returns them.
     pub query: usize,
     pub types: Vec<Type>,
-    /// Which column each of the names is.
-    pub names: Vec<(ast::Expr, usize)>,
+    /// Which column each of the names is, or which ones if it's a struct.
+    pub names: Vec<(ast::Expr, Expr)>,
     /// How many of the first columns tell them apart. The others follow from these.
     pub keys: usize,
     /// Those of the columns that stand for others.
@@ -649,13 +649,13 @@ impl Look {
 
     /// Whether an expression needs anything from outside.
     fn uses(&self, expr: &ast::Expr) -> bool {
-        // `n.x` can also be a field of a column with JSON.
-        let column = |name: &ast::Expr| match name {
-            ast::Expr::CompoundIdentifier(names) if names.len() > 2 => Some(ast::Expr::CompoundIdentifier(names[..2].to_vec())),
-            _ => None,
+        // `n.x` can also be a field of a column with a struct or JSON.
+        let is_outer = |name: &ast::Expr| self.is_outer(name) || self.is_result(name);
+        let starts_outside = |name: &ast::Expr| match name {
+            ast::Expr::CompoundIdentifier(names) => (1..names.len()).any(|count| is_outer(&json::first_names(names, count))),
+            _ => false,
         };
-        let first = |name: &ast::Expr| if let ast::Expr::CompoundIdentifier(names) = name { Some(ast::Expr::Identifier(names[0].clone())) } else { None };
-        names(expr).iter().any(|name| self.is_outer(name) || column(name).iter().chain(&first(name)).any(|name| self.is_outer(name) || self.is_result(name)) || self.is_result(name))
+        names(expr).iter().any(|name| is_outer(name) || starts_outside(name))
     }
 
     fn is_result(&self, name: &ast::Expr) -> bool {
@@ -819,7 +819,7 @@ impl FromValues<'_> {
 impl Outer for FromValues<'_> {
     fn column(&self, name: &ast::Expr) -> Result<Expr> {
         let found = self.values.names.iter().find(|(other, _)| other == name);
-        found.map(|(_, number)| self.columns[*number].clone()).ok_or_else(|| Error::UnknownColumn(name.to_string()))
+        found.map(|(_, value)| value.map_columns(&|number| self.columns[number].column_number())).ok_or_else(|| Error::UnknownColumn(name.to_string()))
     }
 
     fn table(&self) -> Option<usize> {
@@ -833,10 +833,10 @@ impl Outer for FromValues<'_> {
     fn some_values(&self, context: &Context, names: Vec<(ast::Expr, Expr)>, unnests: Unnests, inputs: &mut Inputs) -> (Values, Vec<Expr>, Option<(JoinTree, Vec<Expr>)>) {
         let FromValues { values, columns, .. } = self;
         let is_number = |column: &Expr| values.numbers_in(columns).iter().any(|number| number.column == *column);
-        if columns.iter().all(|column| is_number(column) || names.iter().any(|(_, value)| value == column)) {
+        if columns.iter().all(|column| is_number(column) || names.iter().any(|(_, value)| value.columns().contains(&column))) {
             // It uses all of them.
-            let position = |value: &Expr| columns.iter().position(|column| column == value).expect("it's one of these");
-            let names = names.iter().map(|(name, value)| (name.clone(), position(value))).collect();
+            let position = |number: usize| columns.iter().position(|column| column.column_number() == number).expect("it's one of these");
+            let names = names.iter().map(|(name, value)| (name.clone(), value.map_columns(&position))).collect();
             return (Values { names, ..(*values).clone() }, self.keys().to_vec(), None);
         }
         let (rows, own) = rows_of(context, values.query);
@@ -1146,7 +1146,7 @@ impl<'a> Context<'a> {
     /// The same for one with aggregates but without groups. There's a row for all of the values.
     fn only_row(&self, query: &ast::Query, body: &Body, clauses: &Clauses, values: &Values) -> Result<Query> {
         // The values are those of a query around it then.
-        let names = values.names.iter().map(|(name, number)| (seen_from_outside(name), *number)).collect();
+        let names = values.names.iter().map(|(name, value)| (seen_from_outside(name), value.clone())).collect();
         let values = Values { names, ..values.clone() };
         let (level, outer) = values.rows();
         let mut scope = NoColumns(Around { context: self, named: &clauses.named, outer: Some(&outer), level: Some(&level), filters: &[] });
@@ -1154,8 +1154,7 @@ impl<'a> Context<'a> {
         let (columns, exists) = Joining { context: self, level: &level, look, clauses, id: id(query) }.only_group(true, &mut scope)?;
         exists.into_iter().for_each(|exists| level.filter(exists));
         let carried = outer.keys().iter().map(|expr| Output { expr: expr.clone(), name: String::new() });
-        let (columns, names) = columns.into_iter().chain(carried).map(|column| (column.expr, column.name)).unzip();
-        Ok(Query::new(Plan::Project { input: Box::new(level.plan(self)), columns }, names))
+        Ok(Query::returning(level.plan(self), columns.into_iter().chain(carried).collect()))
     }
 
     /// Finds out what a subquery is like, without keeping anything else of it.
@@ -1164,7 +1163,8 @@ impl<'a> Context<'a> {
             return Ok(look.clone());
         }
         let (outer, resolved) = self.names_used(scope, |recorder| body.resolve(self, Some(recorder)))?;
-        let look = Look { outer, types: resolved.types(), names: resolved.names, unnests: if unnest::is_in(query) { Unnests::Somewhere } else { Unnests::Never }, results: vec![] };
+        let (names, types) = resolved.result().into_iter().unzip();
+        let look = Look { outer, types, names, unnests: if unnest::is_in(query) { Unnests::Somewhere } else { Unnests::Never }, results: vec![] };
         let look = Rc::new(if let Body::Select(clauses) = body { look.with_results(clauses) } else { look });
         self.state.borrow_mut().looks.insert(id(query), look.clone());
         Ok(look)
@@ -1235,12 +1235,12 @@ impl<'a> Context<'a> {
         let id = id(query);
         let is_new = !self.is_looking() && self.state.borrow().first.iter().all(|first| first.subquery != id);
         if is_new {
-            let Query { plan, names, .. } = Clauses::new(query, scope.around().named)?.resolve(self, None, &Carried::default())?;
+            let resolved = Clauses::new(query, scope.around().named)?.resolve(self, None, &Carried::default())?;
             let query = match wanted {
-                Wanted::Value => Query::new(plan.with_at_most(2), names),
+                Wanted::Value => Query { plan: resolved.plan.with_at_most(2), ..resolved },
                 // Its columns don't matter.
                 Wanted::Exists => {
-                    let Plan::Project { input, .. } = plan.with_at_most(1) else { unreachable!("the front end picks columns at the end") };
+                    let Plan::Project { input, .. } = resolved.plan.with_at_most(1) else { unreachable!("the front end picks columns at the end") };
                     Query::new(Plan::Project { input, columns: vec![Expr::constant(1, Type::Int32)] }, vec!["1".into()])
                 }
             };
@@ -1254,11 +1254,14 @@ impl<'a> Context<'a> {
 impl Query {
     /// What's known about its result before it runs.
     pub fn schema(&self) -> Schema {
-        Schema::unknown(self.names.iter().cloned().zip(self.types()))
+        Schema::unknown(self.result())
     }
 }
 
 /// Whether a value is known without running anything.
 pub fn is_constant(expr: &Expr) -> bool {
+    if let ExprKind::Composite(columns) = &expr.kind {
+        return columns.iter().all(is_constant);
+    }
     matches!(expr.kind, ExprKind::Constant(_) | ExprKind::Text(_) | ExprKind::Null | ExprKind::Unknown)
 }

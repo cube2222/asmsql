@@ -28,16 +28,16 @@ fn types() {
     let (engine, directory) = (engine(), Directory::new("copy-parquet-types"));
     let path = directory.0.join("types.parquet");
     let sql = "SELECT true AS a, 1 AS b, 1::BIGINT AS c, 1.5 AS d, 12345678.12345::DECIMAL(18, 5) AS e, 1.5::DECIMAL(38, 10) AS f, 1.5::REAL AS g, 1.5::DOUBLE AS h, 'x' AS i, '[1]'::JSON AS j, DATE '2024-01-02' AS k, TIME '10:20:30.5' AS l,
-        TIMESTAMP '2024-01-02 03:04:05.6' AS m, TIMESTAMP_NS '2024-01-02 03:04:05.123456789' AS n, TIMESTAMPTZ '2024-01-02 03:04:05+00' AS o, INTERVAL '14 months 3 days 4 hours' AS p, [1, NULL] AS q, [['a'], [], NULL] AS r, NULL AS s, []::INTEGER[] AS t, 1 AS a, 18446744073709551615::UBIGINT AS u, [1::UBIGINT] AS v";
+        TIMESTAMP '2024-01-02 03:04:05.6' AS m, TIMESTAMP_NS '2024-01-02 03:04:05.123456789' AS n, TIMESTAMPTZ '2024-01-02 03:04:05+00' AS o, INTERVAL '14 months 3 days 4 hours' AS p, [1, NULL] AS q, [['a'], [], NULL] AS r, NULL AS s, []::INTEGER[] AS t, 1 AS a, 18446744073709551615::UBIGINT AS u, [1::UBIGINT] AS v, {'a': 1, 'b': {'c d': ['x', NULL]}} AS w, row(1, 2.5) AS x";
     copy(&engine, sql, &path, "");
     assert_eq!(
         asked(&path, "SELECT string_agg(column_name || ' ' || column_type, ', ') FROM (DESCRIBE SELECT * FROM '{}')").trim().trim_matches('"'),
         "a BOOLEAN, b INTEGER, c BIGINT, d DECIMAL(2,1), e DECIMAL(18,5), f DECIMAL(38,10), g FLOAT, h DOUBLE, i VARCHAR, j JSON, k DATE, l TIME, m TIMESTAMP, n TIMESTAMP_NS, o TIMESTAMP WITH TIME ZONE, p INTERVAL, \
-         q INTEGER[], r VARCHAR[][], s INTEGER, t INTEGER[], a_1 INTEGER, u UBIGINT, v UBIGINT[]",
+         q INTEGER[], r VARCHAR[][], s INTEGER, t INTEGER[], a_1 INTEGER, u UBIGINT, v UBIGINT[], w STRUCT(a INTEGER, b STRUCT(\"\"c d\"\" VARCHAR[])), x STRUCT(element1 INTEGER, element2 DECIMAL(2,1))",
     );
     assert_eq!(
         asked(&path, "SET TimeZone = 'UTC'; SELECT * FROM '{}'"),
-        "true,1,1,1.5,12345678.12345,1.5000000000,1.5,1.5,x,[1],2024-01-02,10:20:30.5,2024-01-02 03:04:05.6,2024-01-02 03:04:05.123456789,2024-01-02 03:04:05+00,1 year 2 months 3 days 04:00:00,\"[1, NULL]\",\"[[a], [], NULL]\",NULL,[],1,18446744073709551615,[1]\n",
+        "true,1,1,1.5,12345678.12345,1.5000000000,1.5,1.5,x,[1],2024-01-02,10:20:30.5,2024-01-02 03:04:05.6,2024-01-02 03:04:05.123456789,2024-01-02 03:04:05+00,1 year 2 months 3 days 04:00:00,\"[1, NULL]\",\"[[a], [], NULL]\",NULL,[],1,18446744073709551615,[1],\"{'a': 1, 'b': {'c d': [x, NULL]}}\",\"{'element1': 1, 'element2': 2.5}\"\n",
     );
     // PyArrow can't read two columns with the same name.
     copy(&engine, &sql.replace("1 AS a, 18", "1 AS w, 18"), &path, "");
@@ -159,6 +159,7 @@ fn random_files_from_copy() {
             format!("SELECT {one}, id FROM t WHERE id % 7 = 3 OR id < {some} LIMIT {} OFFSET {}", random.below(rows + 1), random.below(rows + 1)),
             format!("SELECT id, {one} FROM t ORDER BY id % 100, id"),
             format!("SELECT id, (id - 100)::DECIMAL(30, 5) * 12345678901234567 AS d, (id - 5)::DECIMAL(25, 3) AS e, (id % 50)::DECIMAL(20, 0) * 1000000000000000000 AS f FROM t WHERE {one} IS NOT NULL"),
+            format!("SELECT id, CASE WHEN id % 5 > 0 THEN {{'x': {one}, 'y': CASE WHEN id % 7 > 0 THEN {{'id': id, 'l': [id, NULL]}} END}} END AS s FROM t WHERE id < 20000"),
             format!("SELECT id, id % 1000 * INTERVAL '1 hour' AS h, id * INTERVAL '1 month 2 days' AS i, [i, NULL, id % 9 * INTERVAL '1 day 3 seconds'] AS l FROM t WHERE {one} IS NOT NULL"),
         ];
         for (number, sql) in copied.iter().enumerate() {
@@ -170,9 +171,14 @@ fn random_files_from_copy() {
             let ours = engine.query(&file).unwrap_or_else(|error| panic!("{context}: {error}"));
             assert!(cells(&ours) == cells(&expected), "{context}: we read something else");
             // For PyArrow, intervals are only bytes.
-            for_pyarrow.push((path.clone(), (number < 5).then(|| cells(&expected))));
-            // DuckDB leaves out the 0 before the point, and in lists, that's hard to change.
-            if number != 1 || !lists.iter().any(|list| matches!(list.values.ty, Type::Decimal { .. })) {
+            for_pyarrow.push((path.clone(), (number < 6).then(|| cells(&expected))));
+            // DuckDB leaves out the 0 before the point, and in lists and structs, that's hard to change.
+            let is_decimal = match number {
+                1 => lists.iter().any(|list| matches!(list.values.ty, Type::Decimal { .. })),
+                5 => columns.iter().any(|column| column.name == one && matches!(column.ty, Type::Decimal { .. } | Type::LargeDecimal { .. } | Type::Json)),
+                _ => false,
+            };
+            if !is_decimal {
                 let theirs = crate::common::expected("SET TimeZone = 'UTC';\n", std::slice::from_ref(&file));
                 check(&context, Ok(expected), &theirs[0]);
             }

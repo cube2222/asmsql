@@ -10,7 +10,7 @@
 //! a EXCEPT ALL b      as often as the first side has it more than the second one
 //! ```
 
-use super::{Clauses, intervals::{check_key, grouped}, recursion::{Named, Recursion, RoundOf}, subqueries::{Carried, Context, Outer}, types, unsupported};
+use super::{Clauses, Output, columns_of, intervals::{check_key, grouped}, recursion::{Named, Recursion, RoundOf}, structs, subqueries::{Carried, Context, Outer}, types, unsupported};
 use crate::{Aggregate, Arithmetic, Compared, Comparison, Error, Expr, Facts, Origin, Plan, Query, Result, Type};
 use sqlparser::ast::{self, SetExpr, SetOperator, SetQuantifier};
 
@@ -131,6 +131,7 @@ impl<'a> SetOperation<'a> {
         }
         with_same_types(&mut sides, carried)?;
         if self.op != SetOperator::Union || !self.is_all {
+            sides[0].result().into_iter().try_for_each(|(_, ty)| structs::check(ty))?;
             sides[0].types().into_iter().try_for_each(check_key)?;
         }
         Ok(sides)
@@ -138,6 +139,7 @@ impl<'a> SetOperation<'a> {
 
     pub fn combined(&self, context: &Context, mut sides: Vec<Query>) -> Query {
         let is_union = self.op == SetOperator::Union;
+        let result = sides[0].result();
         if !is_union {
             // At the start, because the ones that are carried have to be the last ones.
             for (number, side) in sides.iter_mut().enumerate() {
@@ -145,7 +147,7 @@ impl<'a> SetOperation<'a> {
                 side.set_columns(columns, ["side".into()].into_iter().chain(side.names.iter().cloned()).collect());
             }
         }
-        let (names, types) = (sides[0].names.clone(), sides[0].types());
+        let types = sides[0].types();
         let of_all = Facts::unknown(types.iter().copied());
         let sides = sides.into_iter().flat_map(|side| match self.rows_of(&side) {
             Some(sides) => sides.to_vec(),
@@ -161,11 +163,10 @@ impl<'a> SetOperation<'a> {
         let columns: Vec<Expr> = types.iter().enumerate().map(|(number, ty)| Expr::column(number, *ty)).collect();
         if is_union {
             let plan = if self.is_all { rows } else { grouped(context, rows, columns.clone(), vec![], vec![]) };
-            return Query::new(Plan::Project { input: Box::new(plan), columns }, names);
+            return Query::returning(plan, columns_of(result));
         }
         let [side, columns @ ..] = &columns[..] else { unreachable!("it was added") };
         let groups = |aggregates: Vec<Aggregate>| grouped(context, rows, columns.to_vec(), vec![], aggregates);
-        let names = names[1..].to_vec();
         let keys: Vec<Expr> = columns.iter().enumerate().map(|(number, key)| Expr::column(number, key.ty)).collect();
         let is_intersection = self.op == SetOperator::Intersect;
         if !self.is_all {
@@ -175,7 +176,7 @@ impl<'a> SetOperation<'a> {
             } else {
                 (vec![Aggregate::Max(side.clone())], Expr::compare(Comparison::Eq, of_groups(0), Expr::constant(0, Type::Int32)))
             };
-            return Query::new(Plan::Project { input: Box::new(groups(aggregates).filtered(Some(condition))), columns: keys }, names);
+            return Query::returning(groups(aggregates).filtered(Some(condition)), columns_of(result));
         }
         let [all, right] = [0, 1].map(|number| Expr::column(keys.len() + number, Type::Int64));
         let minus = |from: Expr, number: Expr| Expr::arithmetic(Arithmetic::Subtract, from, number, Type::Int64);
@@ -183,14 +184,11 @@ impl<'a> SetOperation<'a> {
         let times = if is_intersection { Expr::case(Expr::compare(Comparison::Lt, left.clone(), right.clone()), left, right) } else { minus(left, right) };
         let some = groups(vec![Aggregate::CountRows, Aggregate::Sum(side.clone())]).filtered(Some(Expr::compare(Comparison::Gt, times.clone(), Expr::constant(0, Type::Int64))));
         let count = keys.len();
-        let query = Query {
-            is_repeated: true,
-            ..Query::new(Plan::Project { input: Box::new(some), columns: keys.into_iter().chain([times]).collect() }, names.iter().cloned().chain(["times".into()]).collect())
-        };
+        let names = (0..=count).map(|number| number.to_string()).collect();
+        let query = Query { is_repeated: true, ..Query::new(Plan::Project { input: Box::new(some), columns: keys.into_iter().chain([times]).collect() }, names) };
         // Without that number.
         let facts = Facts::unknown(query.types());
-        let columns = facts.columns[..count].iter().enumerate().map(|(number, column)| Expr::column(number, column.ty)).collect();
-        Query::new(Plan::Project { input: Box::new(Plan::Scan { origin: Origin::Query(context.add(query)), facts }), columns }, names)
+        Query::returning(Plan::Scan { origin: Origin::Query(context.add(query)), facts }, columns_of(result))
     }
 
     /// The sides whose rows a side has, if it's a `UNION` as well, so that it doesn't need a query of its own.
@@ -211,36 +209,37 @@ impl<'a> SetOperation<'a> {
 
 /// Puts the columns of all sides in the same order, by their names. The ones that a side doesn't have are null there.
 fn match_names(sides: &mut [Query], carried: usize) -> Result<()> {
-    let own = |side: &Query| side.names[..side.names.len() - carried].to_vec();
+    let own = |side: &[Output]| side[..side.len() - carried].iter().map(|output| output.name.clone()).collect::<Vec<String>>();
+    let outputs: Vec<Vec<Output>> = sides.iter().map(Query::all_outputs).collect();
     let is_same = |a: &String, b: &String| a.eq_ignore_ascii_case(b);
     let mut names: Vec<String> = vec![];
-    for side in &*sides {
+    for side in &outputs {
         let own = own(side);
         if let Some((_, name)) = own.iter().enumerate().find(|(number, name)| own[..*number].iter().any(|other| is_same(other, name))) {
             return unsupported(format!("`BY NAME` with two columns that are called `{name}`"));
         }
         names.extend(own.into_iter().filter(|name| !names.iter().any(|other| is_same(other, name))).collect::<Vec<_>>());
     }
-    for side in sides {
-        let own = own(side);
-        let column = |name: &String| own.iter().position(|other| is_same(other, name)).map_or(Expr::null(Type::Int32), |number| side.columns()[number].clone());
-        let columns = names.iter().map(column).chain(side.columns()[own.len()..].iter().cloned()).collect();
-        side.set_columns(columns, names.iter().cloned().chain(vec![String::new(); carried]).collect());
+    for (side, outputs) in sides.iter_mut().zip(outputs) {
+        let own = own(&outputs);
+        let value = |name: &String| own.iter().position(|other| is_same(other, name)).map_or(Expr::null(Type::Int32), |number| outputs[number].expr.clone());
+        let columns = names.iter().map(|name| Output { expr: value(name), name: name.clone() });
+        side.set_outputs(columns.chain(outputs[own.len()..].iter().cloned()).collect());
     }
     Ok(())
 }
 
 /// Gives each column the same type on all sides, unless it's carried.
 fn with_same_types(sides: &mut [Query], carried: usize) -> Result<()> {
-    let widths: Vec<usize> = sides.iter().map(|side| side.columns().len() - carried).collect();
+    let mut outputs: Vec<Vec<Output>> = sides.iter().map(Query::all_outputs).collect();
+    let widths: Vec<usize> = outputs.iter().map(|side| side.len() - carried).collect();
     if let Some(other) = widths.iter().find(|other| **other != widths[0]) {
         return Err(Error::DifferentColumns(widths[0], *other));
     }
-    let mut columns: Vec<Vec<Expr>> = sides.iter().map(|side| side.columns().to_vec()).collect();
     for number in 0..widths[0] {
-        let same = types::same_type_in_rows(columns.iter().map(|columns| columns[number].clone()).collect())?;
-        same.into_iter().zip(&mut columns).for_each(|(value, columns)| columns[number] = value);
+        let same = types::same_type_in_rows(outputs.iter().map(|side| side[number].expr.clone()).collect())?;
+        same.into_iter().zip(&mut outputs).for_each(|(value, side)| side[number].expr = value);
     }
-    sides.iter_mut().zip(columns).for_each(|(side, columns)| side.set_columns(columns, side.names.clone()));
+    sides.iter_mut().zip(outputs).for_each(|(side, outputs)| side.set_outputs(outputs));
     Ok(())
 }

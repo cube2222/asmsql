@@ -124,8 +124,14 @@ def leaves_of(schema):
             check_leaf(this)
             leaves.append((path, this))
             return this
+        assert 1 not in this and this[3] != REPEATED and this[5] >= 1
+        if 6 not in this and 10 not in this:
+            # Nothing says that it's a struct, and each field has a name.
+            fields = [element(path) for _ in range(this[5])]
+            assert all(field[4] for field in fields) and len({field[4] for field in fields}) == len(fields)
+            return this
         # Lists have three levels, whose names are given as well.
-        assert 1 not in this and (this.get(6), this.get(10)) == (3, {3: {}}) and this[3] != REPEATED and this[5] == 1
+        assert (this.get(6), this.get(10)) == (3, {3: {}}) and this[5] == 1
         middle = schema[at]
         at += 1
         assert middle[4] == b"list" and middle[3] == REPEATED and middle[5] == 1 and not {1, 6, 10} & set(middle)

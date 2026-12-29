@@ -1,6 +1,6 @@
 # `STRUCT` and `MAP`
 
-A part of step 11 of the [action plan](../current_status.md#action-plan). Designed on 2026-12-29, and not built yet.
+A part of step 11 of the [action plan](../current_status.md#action-plan). Designed on 2026-12-29, and being built.
 
 **Goal:** nested columns in Parquet files can be read, and queries can make and take apart such values. Files from Spark, from event trackers, and from most data lakes have them.
 
@@ -34,22 +34,26 @@ Tried with DuckDB 2.0.1, DataFusion 56 and PostgreSQL 18.7.
 
 ## How it works
 
-**While planning, a struct is a list of expressions,** one for each field, and one for whether it's null itself. That's what [intervals](../architecture/overview.md) do as well.
+**A struct is never a single value.** Wherever a query would have one, it has a column for each field, and one that says whether the struct is there. That one is true, or null without a struct, and then all fields are null as well. The first design only did that while planning, and packed the fields into bytes for groups, joins and results. That isn't necessary, and it would have made fields slower:
 
-- **`user.country` is a column like any other,** because Parquet stores each field on its own. So only the fields that a query uses are read, filters skip row groups by their statistics, and nothing is slower than with a flat column.
+- **`user.country` is a column like any other,** because Parquet stores each field on its own. So only the fields that a query uses are read, and filters skip row groups by their statistics.
 - **`{'a': x + 1, 'b': y}.a`** is `x + 1`, and nothing is made.
+- **Every query returns the parts as columns,** also from groups, `UNION`, sorts, windows and `WITH`. What nobody needs is left out by what's there for columns already. So the plan and everything after it know nothing about structs. Only the front end and the printing of results do, see `front_end/structs.rs`.
+- **Groups and joins** by a struct have several keys, where null is the same as null. That's what DuckDB's equality means. `ORDER BY` has several keys as well.
+- **`first(s)`, `arg_max(s, t)`, `min(s)` and `lag(s)`** do the same for each part, and all of them take the same row.
+- **Only a few things need a single value:** `count(DISTINCT s)`, `mode(s)`, and window functions that skip nulls. They get a list with each part in it, which is only used for finding equal ones.
 
-**Where a single value is needed,** the fields are packed into bytes, like a list: which of them are null, then the numbers, then where each text or list ends, and then their bytes. There's only one way to write each value. So groups, joins, `DISTINCT`, sorting next to other keys, windows, and results work as with texts. For comparing by order, there's a kernel that goes field by field, as for lists.
+**A list of structs is several lists,** one for each field, with the same lengths. That's also how Parquet stores it. So `unnest(items)` with `item.sku` and `item.price` only reads these two, `items[1].sku` is `skus[1]`, and `len(items)` is the length of any of them. `list_transform(items, lambda i: i.sku)` is one of the lists. Functions that look at several fields of a value, such as `to_json(items)`, go through several lists at the same time.
 
-**What's needed later decides where that happens.** If a subquery returns a struct and only `s.a` is used outside, the subquery returns that field, and the struct is never made. DuckDB does the same for scans.
+**A map** is a list of structs with a key and a value, so it's two lists. `m['x']` is the value at the place where the key is.
 
-**A list of structs** is stored as several lists in Parquet, one for each field. So `unnest(items)` with `item.sku` and `item.price` only reads these two, as lists of the same length. Only `SELECT items` makes the structs.
+**In a file,** nothing says directly whether a struct is there, but the definition levels of all columns in it do. So that's read from a column that the query needs anyway, or else from any without lists.
 
-**A map** is a list of structs with a key and a value, and that's how Parquet stores it. `m['x']` looks through the keys. With more than a few keys in each row, there's a better way: `attributes['browser']` over the whole file looks for the same key again and again, so the kernel tries the place of the last row first.
+**Names:** `a.b.c` can be a column of a table with a field, or a column with two fields. If both are possible, it's the table, as in DuckDB. The longest start of the name that's a value in JSON decides where a path in JSON begins, so `s.payload.x` works as well.
 
 ## Where we go further
 
-- **Fields cost nothing,** also of structs in lists, and through subqueries, joins and views.
+- **Fields cost nothing,** also of structs in lists, and through subqueries, joins, groups and views. DuckDB does that for scans, but a struct in a group or a join is stored as a whole.
 - **A key of a map that's a constant** is looked for in the dictionary of a page only once. If it isn't there, the page has no such key, and nothing has to be decoded.
 
 ## What has to work
@@ -64,7 +68,7 @@ Tried with DuckDB 2.0.1, DataFusion 56 and PostgreSQL 18.7.
 
 ## Steps
 
-1. Structs: reading fields from Parquet, making and taking apart, and as whole values.
+1. Structs: reading fields from Parquet, making and taking apart, and as whole values. **Done.**
 2. Lists of structs, with `unnest`.
 3. Maps.
 

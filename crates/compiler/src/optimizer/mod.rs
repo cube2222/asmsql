@@ -126,8 +126,8 @@ pub struct Part {
 /// What happens with the rows of a part.
 #[derive(Debug)]
 pub enum Then {
-    /// They are the result of the statement. These are the names of the columns.
-    Return(Vec<String>),
+    /// They are the result of the statement. These are the names and types of the columns, where a struct is a single one.
+    Return(Vec<(String, Type)>),
     /// They become a table with columns of these types. The plan only makes some of them, which have these numbers. If there are as many rows as
     /// in `unless`, nobody needs it. With `adds_to`, they are also added at the end of the result of another part, which has the same columns.
     Store { types: Vec<Type>, columns: Vec<usize>, unless: Option<usize>, adds_to: Option<usize> },
@@ -342,9 +342,9 @@ impl<'a> Planner<'a> {
             }
             let found = match ready.peek() {
                 _ if let Some(check) = &self.check => self.find_check(check),
-                Some(_) => ready.find_map(|First { query, subquery, wanted }| self.find(query, For::Constant(subquery), Then::Constant(wanted, self.program.queries[query].types()[0]), None, &RefCell::default())),
+                Some(_) => ready.find_map(|First { query, subquery, wanted }| self.find(query, For::Constant(subquery), Then::Constant(wanted, self.program.queries[query].result()[0].1), None, &RefCell::default())),
                 None if self.is_outdated => None,
-                None => self.find(self.program.root, For::Result, Then::Return(self.program.queries[self.program.root].names.clone()), None, &RefCell::default()),
+                None => self.find(self.program.root, For::Result, Then::Return(self.program.queries[self.program.root].result()), None, &RefCell::default()),
             };
             let Some((part, running)) = found else {
                 self.take_failure()?;

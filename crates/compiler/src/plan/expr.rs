@@ -49,6 +49,9 @@ pub enum ExprKind {
     /// A number for the row of the table, which is larger for each row that comes later. The build of a query adds this where the order of the table matters.
     /// See [`GroupState::place`](crate::GroupState::place).
     Place,
+    /// A struct, or something else with one in it, as the columns that it has in a query, see [`Type::stored_types`]. Only the front end has these, and every plan has the
+    /// single ones. So a field is an expression like any other, and all of them are null if the struct is.
+    Composite(Vec<Expr>),
     /// The constant that isn't there, of any type.
     Null,
     /// A value that isn't known yet: the one of a subquery that has to run first. While a subquery is looked at, it's also one from
@@ -198,15 +201,34 @@ impl Expr {
     }
 
     pub fn null(ty: Type) -> Expr {
-        Expr { ty, kind: ExprKind::Null }
+        Expr::each_stored(ty, &mut |ty| Expr { ty, kind: ExprKind::Null })
     }
 
     pub fn unknown(ty: Type) -> Expr {
-        Expr { ty, kind: ExprKind::Unknown }
+        Expr::each_stored(ty, &mut |ty| Expr { ty, kind: ExprKind::Unknown })
+    }
+
+    /// A value whose columns have these types, one after the other.
+    pub fn each_stored(ty: Type, column: &mut dyn FnMut(Type) -> Expr) -> Expr {
+        if ty.is_composite() { Expr { ty, kind: ExprKind::Composite(ty.stored_types().into_iter().map(column).collect()) } } else { column(ty) }
+    }
+
+    /// The columns that it has in a query. That's only the expression itself, unless there's a struct in it.
+    pub fn stored(self) -> Vec<Expr> {
+        if let ExprKind::Composite(parts) = self.kind { parts } else { vec![self] }
+    }
+
+    pub fn is_composite(&self) -> bool {
+        matches!(self.kind, ExprKind::Composite(_))
     }
 
     /// Both values have the same type.
     pub fn case(condition: Expr, then: Expr, otherwise: Expr) -> Expr {
+        if then.is_composite() {
+            let (ty, mut otherwise) = (then.ty, otherwise.stored().into_iter());
+            let parts = then.stored().into_iter().map(|then| Expr::case(condition.clone(), then, otherwise.next().expect("both have the same type"))).collect();
+            return Expr { ty, kind: ExprKind::Composite(parts) };
+        }
         Expr { ty: then.ty, kind: ExprKind::Case { condition: Box::new(condition), then: Box::new(then), otherwise: Box::new(otherwise) } }
     }
 
@@ -656,6 +678,7 @@ impl Expr {
         match self.kind {
             ExprKind::Null => return Expr::constant(1, Type::Boolean),
             ExprKind::Constant(_) | ExprKind::Text(_) => return Expr::constant(0, Type::Boolean),
+            ExprKind::Composite(parts) => return parts.into_iter().next().expect("the first one says that").is_null(),
             _ => {}
         }
         Expr::boolean(ExprKind::IsNull(Box::new(self)))
@@ -673,7 +696,9 @@ impl Expr {
     pub fn parts(&self) -> Vec<&Expr> {
         match &self.kind {
             ExprKind::Column(_) | ExprKind::Constant(_) | ExprKind::LargeConstant(_) | ExprKind::Text(_) | ExprKind::Null | ExprKind::Unknown | ExprKind::Place => vec![],
-            ExprKind::Concat(parts) | ExprKind::OfRow { values: parts, .. } | ExprKind::And(parts) | ExprKind::Or(parts) | ExprKind::Hash(parts) => parts.iter().collect(),
+            ExprKind::Concat(parts) | ExprKind::OfRow { values: parts, .. } | ExprKind::And(parts) | ExprKind::Or(parts) | ExprKind::Hash(parts) | ExprKind::Composite(parts) => {
+                parts.iter().collect()
+            }
             ExprKind::Case { condition, then, otherwise } => vec![condition, then, otherwise],
             ExprKind::Arithmetic { left, right, .. } | ExprKind::Compare { left, right, .. } | ExprKind::Extreme { left, right, .. } => vec![left, right],
             ExprKind::Parsed { value, error } => vec![value, error],
@@ -693,6 +718,7 @@ impl Expr {
             ExprKind::And(parts) => return parts.iter().map(change).reduce(Expr::and).expect("there are at least two"),
             ExprKind::Or(parts) => return parts.iter().map(change).reduce(Expr::or).expect("there are at least two"),
             ExprKind::Hash(values) => return Expr::hash(values.iter().map(change).collect()),
+            ExprKind::Composite(parts) => return Expr { ty: self.ty, kind: ExprKind::Composite(parts.iter().map(change).collect()) },
             ExprKind::Extreme { largest, left, right } => return Expr::extreme(*largest, change(left), change(right)),
             ExprKind::Reduced { list, others, reduce } => return Expr::reduced(change(list), others.iter().map(change).collect(), (**reduce).clone()),
             ExprKind::EachValue { list, others, each } => return Expr::each_value(change(list), others.iter().map(change).collect(), (**each).clone()),
@@ -701,7 +727,7 @@ impl Expr {
         let mut change = |part: &Expr| Box::new(change(part));
         let kind = match &self.kind {
             ExprKind::Column(_) | ExprKind::Constant(_) | ExprKind::LargeConstant(_) | ExprKind::Text(_) | ExprKind::Null | ExprKind::Unknown | ExprKind::Place => self.kind.clone(),
-            ExprKind::Concat(_) | ExprKind::OfRow { .. } | ExprKind::And(_) | ExprKind::Or(_) | ExprKind::Hash(_) | ExprKind::Extreme { .. } | ExprKind::EachValue { .. } | ExprKind::Reduced { .. } => unreachable!("they are handled above"),
+            ExprKind::Concat(_) | ExprKind::OfRow { .. } | ExprKind::And(_) | ExprKind::Or(_) | ExprKind::Hash(_) | ExprKind::Composite(_) | ExprKind::Extreme { .. } | ExprKind::EachValue { .. } | ExprKind::Reduced { .. } => unreachable!("they are handled above"),
             ExprKind::Case { condition, then, otherwise } => {
                 ExprKind::Case { condition: change(condition), then: change(then), otherwise: change(otherwise) }
             }
@@ -773,6 +799,7 @@ impl Expr {
             ExprKind::Constant(value) => Bounds::constant(*value),
             ExprKind::Text(_) | ExprKind::LargeConstant(_) => self.ty.limits(),
             ExprKind::Null => Bounds::NULL,
+            ExprKind::Composite(_) => Bounds::UNKNOWN,
             ExprKind::Place => Bounds::new(0, LAST_PLACE),
             ExprKind::Unknown => Bounds { nullable: true, ..self.ty.limits() },
             ExprKind::Case { then, otherwise, .. } => either_bounds([then, otherwise], [bounds[1], bounds[2]]),
@@ -880,6 +907,11 @@ impl Expr {
             ExprKind::Case { condition, then, otherwise } if self.as_json().is_none() => {
                 let (then, otherwise) = (then.as_filter(), otherwise.as_filter());
                 let is_never = |value: &Expr| value.kind == ExprKind::Constant(0);
+                // `CASE WHEN x IS NULL THEN NULL ELSE a = b END` is `x IS NOT NULL AND a = b`, which can also connect tables.
+                let is_about_nulls = condition.disjuncts().iter().all(|part| matches!(&part.kind, ExprKind::IsNull(value) if !value.is_fallible()));
+                if is_never(&then) && is_about_nulls {
+                    return condition.disjuncts().into_iter().map(|part| part.clone().negated()).chain(otherwise.conjuncts().into_iter().cloned()).reduce(Expr::and).expect("there are two");
+                }
                 if is_never(&then) && is_never(&otherwise) && !condition.is_fallible() { otherwise } else { Expr::case((**condition).clone(), then, otherwise) }
             }
             _ => self.clone(),

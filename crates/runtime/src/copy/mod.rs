@@ -113,10 +113,10 @@ impl<'a> Copy<'a> {
     }
 
     /// Starts to write rows with these columns. If there are some from before in the file, they are gone.
-    pub fn start(&self, names: &[String], types: Vec<Type>) -> Result<Box<dyn Target + '_>> {
+    pub fn start(&self, columns: &[(String, Type)]) -> Result<Box<dyn Target + '_>> {
         Ok(match &self.to.format {
             CopyFormat::Csv(_) | CopyFormat::Json => Box::new(Lines::new(self)?),
-            CopyFormat::Parquet(options) => Box::new(RowGroups::new(self, options, names, types)?),
+            CopyFormat::Parquet(options) => Box::new(RowGroups::new(self, options, columns)?),
         })
     }
 

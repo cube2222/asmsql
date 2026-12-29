@@ -13,7 +13,7 @@
 
 use super::{
     Body, Columns, Output, conjuncts, has_subquery,
-    expression::{NoColumns, Results, Scope, aliased, is_aggregate, is_grouping, makes_json, passes},
+    expression::{NoColumns, Results, Scope, aliased, is_aggregate, is_grouping, passes},
     kept_order,
     level::Level,
     numbers::{Unnests, values_of},
@@ -21,7 +21,7 @@ use super::{
     recursion::{self, Named, NamedRows, RoundOf},
     star::{Listed, Star},
     subqueries::{self, Around, Context, EarlyFilter, FromValues, Further, Outer, Part, Values},
-    types, unnest::{self, Unnest}, unsupported, walk::{walk, walk_mut},
+    structs, types, unnest::{self, Unnest}, unsupported, walk::{walk, walk_mut},
     as_of, values::Rows,
 };
 use crate::{BestMatch, Column, Comparison, Constants, Error, Expr, ExprKind, Facts, JoinInput, JoinKind, JoinTree, Origin, Plan, Result, Schema, Type, plan::{Copied, Kept, Numbering, conditions_of}};
@@ -277,14 +277,14 @@ impl<'a> Joined<'a> {
     }
 
     /// Whether the first ones of the joins could use any of these names from outside. If a column of their own has the same name, that only takes more time.
-    fn uses_any(&self, count: usize, names: &[(ast::Expr, usize)]) -> bool {
+    fn uses_any(&self, count: usize, names: &[(ast::Expr, Expr)]) -> bool {
         let ast::TableWithJoins { relation, joins } = self.parsed;
         uses_any(relation, names) || joins[..count].iter().any(|join| uses_any(join, names))
     }
 }
 
-fn uses_any(part: &impl ast::Visit, names: &[(ast::Expr, usize)]) -> bool {
-    struct Uses<'n>(&'n [(ast::Expr, usize)]);
+fn uses_any(part: &impl ast::Visit, names: &[(ast::Expr, Expr)]) -> bool {
+    struct Uses<'n>(&'n [(ast::Expr, Expr)]);
     impl Visitor for Uses<'_> {
         type Break = ();
 
@@ -666,7 +666,7 @@ impl Join<'_> {
         let passing = context.passing(&values, &others, around.named)?;
         let (columns, tree) = inputs.add_table(Origin::Query(passing), values.schema());
         let side = if self.is_swapped { left } else { right };
-        let is_about_side = |number: usize| values.names.iter().any(|(name, other)| *other == number && side.scope(around).has(name));
+        let is_about_side = |number: usize| values.names.iter().any(|(name, value)| value.column_numbers().contains(&number) && side.scope(around).has(name));
         let mut own = vec![];
         for (number, (expr, column)) in exprs.into_iter().zip(columns.supported).enumerate() {
             if is_about_side(number) { &mut own } else { &mut on }.push(types::same_or_null(expr, column.expr));
@@ -979,13 +979,19 @@ impl<'a> Source<'a> {
             return Ok(None);
         }
         let repeated = unnest.repeated(&mut left.scope(around))?;
-        if !repeated.lists.iter().any(unnest::depends_on_rows) && !keeps_rows {
+        let is_same = !repeated.lists.iter().any(unnest::depends_on_rows) && !keeps_rows;
+        if is_same && unnest.repeated(&mut NoColumns(around)).is_ok() {
             return Ok(None);
         }
         let names = self.names_of(unnest);
         if context.is_looking() {
             let (columns, _) = inputs.add_table(Origin::Joined, Schema::unknown(names.into_iter().zip(unnest.types(&repeated))));
             return Ok(Some(Lateral { left: left.clone(), right: self.named(columns, JoinTree::default())?, on: None, best: None }));
+        }
+        if is_same {
+            // It has a name, but it's still a table of its own.
+            let (columns, tree) = unnest.resolve(&repeated, names.clone(), inputs, context)?;
+            return Ok(Some(Lateral { left: left.clone(), right: self.named(columns_with(names, columns), tree)?, on: None, best: None }));
         }
         if left.tree.tables().len() < inputs.count_tables() {
             return unsupported(format!("`{}` of the tables before it within brackets in `FROM`", unnest.function.unwrap_or("unnest")));
@@ -1082,11 +1088,17 @@ pub struct Inputs {
 impl Inputs {
     /// Returns its columns, and a tree with nothing else.
     pub fn add_table(&mut self, origin: Origin, schema: Schema) -> (Columns, JoinTree) {
-        let Schema { facts, names, mut unsupported, folders, hidden } = schema;
+        let Schema { facts, names, composite, mut unsupported, folders, hidden } = schema;
         let types: Vec<Type> = facts.columns.iter().map(|column| column.ty).collect();
         let (input, columns) = self.add(JoinInput::Table { origin, facts, keeps_order: false });
         let (count, from_folders) = (names.len(), folders.len());
-        let mut supported: Vec<Output> = columns.zip(types).zip(names.into_iter().chain(folders).chain(hidden)).map(|((number, ty), name)| Output { expr: Expr::column(number, ty), name }).collect();
+        let mut columns = columns.zip(types).map(|(number, ty)| Expr::column(number, ty));
+        let mut next = || columns.next().expect("there's one for each name, and each part of a struct");
+        let column = |(number, name): (usize, String)| {
+            let expr = if let Some(ty) = composite.get(&number) { Expr::each_stored(*ty, &mut |_| next()) } else { next() };
+            Output { expr, name }
+        };
+        let mut supported: Vec<Output> = names.into_iter().chain(folders).chain(hidden).enumerate().map(column).collect();
         let hidden = supported.split_off(count + from_folders);
         for folder in supported.split_off(count) {
             let is_same = |name: &str| name.eq_ignore_ascii_case(&folder.name);
@@ -1416,7 +1428,8 @@ impl Tables {
         let tree = self.tree.clone();
         for expr in self.exprs_mut().filter(|expr| !expr.is_null_without(&|column| own.contains(&column))) {
             let presence = presence.get_or_insert_with(|| inputs.presence(&tree)).clone();
-            *expr = Expr::case(presence, expr.clone(), Expr::null(expr.ty));
+            let without = |column: &Expr| if column.is_null_without(&|column| own.contains(&column)) { column.clone() } else { Expr::case(presence.clone(), column.clone(), Expr::null(column.ty)) };
+            *expr = if expr.is_composite() { expr.map_parts(without) } else { without(expr) };
         }
     }
 }
@@ -1437,11 +1450,10 @@ impl<'a> Scope<'a> for TableScope<'a> {
     fn column(&mut self, expr: &ast::Expr) -> Result<Option<Expr>> {
         let own = match expr {
             ast::Expr::Identifier(name) => self.named(name),
-            ast::Expr::CompoundIdentifier(names) => {
-                // With more names, it can only be a field of a column.
-                let column = if let [table, name] = &names[..] { self.table(table)?.and_then(|table| table.named(name).or_else(|| table.hidden(name))) } else { None };
-                column.unwrap_or_else(|| Err(Error::UnknownColumn(expr.to_string())))
-            }
+            ast::Expr::CompoundIdentifier(names) => match self.with_fields(names)? {
+                Some((column, count)) if count == names.len() => Ok(column),
+                _ => Err(Error::UnknownColumn(expr.to_string())),
+            },
             ast::Expr::Function(function) if is_aggregate(function) || is_grouping(function) => {
                 self.check_place(function)?;
                 return Ok(None);
@@ -1463,6 +1475,14 @@ impl<'a> Scope<'a> for TableScope<'a> {
     }
 
     fn all(&self, star: &Star) -> Result<Columns> {
+        if let Some(value) = self.struct_of(star)? {
+            let Columns { mut supported, mut unsupported, .. } = structs::as_columns(value);
+            let names: Vec<(&TableName, &str)> = supported.iter().map(|column| &column.name).chain(unsupported.iter().map(|column| &column.name)).map(|name| (&TableName::None, &name[..])).collect();
+            star.check(&names)?;
+            supported.retain(|column| star.has(&TableName::None, &column.name));
+            unsupported.retain(|column| star.has(&TableName::None, &column.name));
+            return Ok(Columns { supported, unsupported, hidden: vec![] });
+        }
         let tables = self.tables_of(star)?;
         let has = |of: &Table, name: &str| star.has(&of.name, name);
         let supported = tables.iter().flat_map(|of| of.shown_columns(star).map(|(column, expr)| Output { expr: expr.clone(), name: column.name.clone() }).filter(|column| has(of, &column.name)));
@@ -1483,6 +1503,15 @@ impl<'a> TableScope<'a> {
     /// The same for a query whose `SELECT` has these items, so that their names can be used as well.
     pub fn with_results(self, items: &'a [ast::SelectItem]) -> Self {
         TableScope { results: Results { items, count: items.len() }, ..self }
+    }
+
+    /// `s.*` can also be about a column with a struct, if no table has that name.
+    fn struct_of(&self, star: &Star) -> Result<Option<Expr>> {
+        let Some(name) = star.table.filter(|name| matches!(self.table(name), Ok(None))) else { return Ok(None) };
+        match self.named(name) {
+            Err(Error::UnknownColumn(_)) => Ok(None),
+            column => column.map(|column| Some(column).filter(|column| structs::fields_of(column.ty).is_some())),
+        }
     }
 
     /// The tables that `*` is about, which have all columns that are named after it.
@@ -1532,7 +1561,7 @@ impl<'a> TableScope<'a> {
     pub fn check_place(&self, aggregate: &ast::Function) -> Result<()> {
         let whole = ast::Expr::Function(aggregate.clone());
         // Such as `json_agg(t)`.
-        let is_row = |name: &ast::Expr| makes_json(aggregate) && matches!(name, ast::Expr::Identifier(name) if self.row(name).is_some());
+        let is_row = |name: &ast::Expr| matches!(name, ast::Expr::Identifier(name) if self.row(name).is_some());
         let are_outer = |names: &[ast::Expr]| !names.is_empty() && names.iter().all(|name| self.is_outer(name) && !is_row(name));
         if !are_outer(&names(&whole)) {
             return Ok(());
@@ -1556,8 +1585,9 @@ impl<'a> TableScope<'a> {
                 while let ast::Expr::Nested(inner) = expr {
                     *expr = (**inner).clone();
                 }
-                if let Some((table, column)) = self.0.place(expr) {
-                    *expr = ast::Expr::Identifier(Ident::new(format!("{table}.{column}")));
+                if let Some((table, column, fields)) = self.0.place(expr) {
+                    let place = Ident::new(format!("{table}.{column}"));
+                    *expr = if fields.is_empty() { ast::Expr::Identifier(place) } else { ast::Expr::CompoundIdentifier([place].into_iter().chain(fields).collect()) };
                 }
                 ControlFlow::Continue(())
             }
@@ -1567,18 +1597,21 @@ impl<'a> TableScope<'a> {
         expr
     }
 
-    /// The number of the table that has a column with this name, and the one of the column there.
-    fn place(&self, name: &ast::Expr) -> Option<(usize, usize)> {
-        let (table, name) = match name {
-            ast::Expr::Identifier(name) => (None, name),
-            ast::Expr::CompoundIdentifier(names) if let [table, name] = &names[..] => (Some(table), name),
-            _ => return None,
+    /// The number of the table that has a column with this name, and the one of the column there. The names after that are fields of it.
+    fn place(&self, name: &ast::Expr) -> Option<(usize, usize, Vec<Ident>)> {
+        let find = |table: Option<&Ident>, name: &Ident, fields: &[Ident]| {
+            self.tables.iter().enumerate().find_map(|(number, of)| {
+                let column = of.column(name)?;
+                let is_it = table.map_or(!of.merged.contains(&column), |table| of.name.is(&table.value));
+                let field = |name: &Ident| Ident::new(name.value.to_lowercase());
+                is_it.then(|| (number, column, fields.iter().map(field).collect()))
+            })
         };
-        self.tables.iter().enumerate().find_map(|(number, of)| {
-            let column = of.column(name)?;
-            let is_it = table.map_or(!of.merged.contains(&column), |table| of.name.is(&table.value));
-            is_it.then_some((number, column))
-        })
+        match name {
+            ast::Expr::Identifier(name) => find(None, name, &[]),
+            ast::Expr::CompoundIdentifier(names) => find(Some(&names[0]), &names[1], &names[2..]).or_else(|| find(None, &names[0], &names[1..])),
+            _ => None,
+        }
     }
 
     /// Whether a name isn't one of these tables' columns, but could be one of the query around this one.
@@ -1591,10 +1624,24 @@ impl<'a> TableScope<'a> {
     pub fn has(&self, name: &ast::Expr) -> bool {
         match name {
             ast::Expr::Identifier(name) => !matches!(self.named(name), Err(Error::UnknownColumn(_))),
-            // `n.x` can also be a field of a column with JSON.
-            ast::Expr::CompoundIdentifier(names) => !matches!(self.table(&names[0]), Ok(None)) || self.named(&names[0]).is_ok_and(|column| column.ty == Type::Json),
+            // `n.x` can also be a field of a column with a struct or JSON.
+            ast::Expr::CompoundIdentifier(names) => !matches!(self.table(&names[0]), Ok(None)) || self.named(&names[0]).is_ok_and(|column| matches!(column.ty, Type::Struct(_) | Type::Json)),
             name => !is_name(name),
         }
+    }
+
+    /// The column that the first names stand for, and as many fields of it as possible. Also returns how many names that is. The first one can be a table or a column, and if
+    /// both fit, it's the table, as in DuckDB. `None` if there's no such column.
+    fn with_fields(&self, names: &[Ident]) -> Result<Option<(Expr, usize)>> {
+        let of_table = self.table(&names[0])?.and_then(|table| table.named(&names[1]).or_else(|| table.hidden(&names[1])));
+        let (column, count) = match of_table {
+            Some(column) => (column?, 2),
+            None => match self.named(&names[0]) {
+                Err(Error::UnknownColumn(_)) => return Ok(None),
+                column => (column?, 1),
+            },
+        };
+        structs::fields_after(column, &names[count..]).map(|(value, fields)| Some((value, count + fields)))
     }
 
     pub fn named(&self, name: &Ident) -> Result<Expr> {

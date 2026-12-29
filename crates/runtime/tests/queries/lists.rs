@@ -514,6 +514,10 @@ fn lists_from_rows_and_back() {
             "SELECT array_agg(id ORDER BY id) FROM t".into(),
             "SELECT x, array_agg(id ORDER BY id) FILTER (WHERE id % 7 = 3) FROM t GROUP BY x".into(),
             "SELECT u.x, count(*) FROM unnest([1, 2, 2, NULL]) AS u(x) GROUP BY u.x".into(),
+            // The list is the same everywhere, but it has a name.
+            "SELECT id, v FROM t, (SELECT [1, 2] AS l), unnest(l) AS u(v) WHERE id < 50".into(),
+            "SELECT v FROM (SELECT 3 AS n), unnest([n, 7]) AS u(v)".into(),
+            "SELECT id, v FROM (SELECT [1, 2] AS l) AS c JOIN t ON t.id < 50 JOIN unnest(c.l) AS u(v) ON v < t.id".into(),
             "SELECT id, v, o FROM t, unnest(a) WITH ORDINALITY AS u(v, o)".into(),
             "SELECT id, v, o FROM t LEFT JOIN LATERAL unnest(a) WITH ORDINALITY AS u(v, o) ON true".into(),
             "SELECT id, unnest(a), unnest(s) FROM t".into(),
@@ -879,7 +883,7 @@ fn single_lists() {
         ("[1] + 1", "error: not supported: calculating with INTEGER[] and INTEGER"),
         ("sum([1])", "error: not supported: `sum([1])`, because it's of INTEGER[]"),
         ("median([1])", "error: not supported: `median([1])`, because it's of INTEGER[]"),
-        ("('{\"x\": 1}'::JSON)['x'], 5[1]", "error: not supported: `5[1]`, because `5` is INTEGER and neither a list nor JSON"),
+        ("('{\"x\": 1}'::JSON)['x'], 5[1]", "error: not supported: `5[1]`, because `5` is INTEGER, and neither a list, a struct nor JSON"),
         ("[1]['x']", "error: not supported: `[1]['x']`, because a place in a list has to be a whole number"),
         ("['{\"x\": [1, 7]}'::JSON][1]['x'][1]", "7"),
         // Arrays in JSON.

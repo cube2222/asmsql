@@ -31,7 +31,7 @@ pub enum Number {
     Encoding,
     LevelEncoding,
     LevelsLen,
-    /// Only in columns with lists.
+    /// Only in columns with lists or structs.
     Level,
     IsCompressed,
     // Content.

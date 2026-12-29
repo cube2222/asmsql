@@ -677,7 +677,7 @@ fn written(ty: Type, usual: bool, random: &mut Random) -> String {
             let after = if random.below(2) == 0 { format!(".{}", digits(random, 9)) } else { String::new() };
             format!("{:02}:{:02}:{:02}{after}", random.below(24), random.below(60), random.below(60))
         }
-        Type::Text | Type::Json | Type::Interval(_) | Type::List(_) | Type::LargeDecimal { .. } => unreachable!(),
+        Type::Text | Type::Json | Type::Interval(_) | Type::List(_) | Type::LargeDecimal { .. } | Type::Struct(_) => unreachable!(),
     };
     if usual {
         return text;

@@ -7,7 +7,7 @@
 //! COPY (SELECT a, s FROM t) TO 'x.json'    →    SELECT json_object('a', a, 's', s) || '\n' FROM (SELECT a, s FROM t)
 //! ```
 
-use super::{making_json, script::Tokens, types, unsupported};
+use super::{Output, making_json, script::Tokens, types, unsupported};
 use crate::{CsvField, Error, Expr, Facts, Origin, Plan, Program, Query, Replace, Result, TextFunction, Type, lists::values_of, print::grouped};
 use sqlparser::tokenizer::{Token, TokenWithSpan};
 use std::collections::HashSet;
@@ -263,13 +263,19 @@ impl CopyTo {
     /// column says in which folder the row belongs.
     pub fn rows(&self, mut program: Program) -> Result<(Program, Vec<u8>)> {
         let root = &mut program.queries[program.root];
-        let (mut names, columns) = (different(&root.names), root.all_columns());
+        let outputs = root.all_outputs();
+        let mut names = different(&outputs.iter().map(|output| output.name.clone()).collect::<Vec<_>>());
         if let (CopyFormat::Parquet(_), None) = (&self.format, &self.partitions) {
-            root.names = names;
+            root.names = outputs.iter().zip(&names).flat_map(|(output, name)| output.expr.ty.stored_names(name)).collect();
             return Ok((program, vec![]));
         }
-        let types: Vec<Type> = columns.iter().map(|column| column.ty).collect();
-        let mut columns: Vec<Expr> = types.iter().zip(&columns).enumerate().map(|(number, (ty, column))| if types::is_null(column) { Expr::null(*ty) } else { Expr::column(number, *ty) }).collect();
+        let types: Vec<Type> = outputs.iter().flat_map(|output| output.expr.ty.stored_types()).collect();
+        let mut number = 0;
+        let mut column = |of: &Expr| {
+            number += 1;
+            if types::is_null(of) { Expr::null(of.ty) } else { Expr::column(number - 1, of.ty) }
+        };
+        let mut columns: Vec<Expr> = outputs.iter().map(|Output { expr, .. }| if expr.is_composite() { expr.map_parts(&mut column) } else { column(expr) }).collect();
         let folder = self.partitions.as_ref().map(|partitions| partitions.take_columns(&mut names, &mut columns)).transpose()?;
         let (mut columns, mut names, start) = match &self.format {
             CopyFormat::Csv(options) => (vec![options.line(columns)?], vec!["line".into()], if options.has_header { options.header(&names) } else { vec![] }),
@@ -278,9 +284,9 @@ impl CopyTo {
         };
         names.extend(folder.is_some().then(|| "folder".into()));
         columns.extend(folder);
-        let plan = Plan::Project { input: Box::new(Plan::Scan { origin: Origin::Query(program.root), facts: Facts::unknown(types) }), columns };
+        let input = Plan::Scan { origin: Origin::Query(program.root), facts: Facts::unknown(types) };
         program.root = program.queries.len();
-        program.queries.push(Query::new(plan, names));
+        program.queries.push(Query::returning(input, columns.into_iter().zip(names).map(|(expr, name)| Output { expr, name }).collect()));
         Ok((program, start))
     }
 
@@ -422,8 +428,7 @@ impl CsvOptions {
 
 /// `{"a":1,"b":"x"}`
 fn json_line(names: Vec<String>, columns: Vec<Expr>) -> Result<Expr> {
-    let has_json = columns.iter().any(|column| {
-        let mut ty = column.ty;
+    let has_json = columns.iter().flat_map(|column| column.ty.stored_types()).any(|mut ty| {
         while let Some(of) = values_of(ty) {
             ty = of;
         }

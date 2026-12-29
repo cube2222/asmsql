@@ -1,7 +1,7 @@
 //! What values look like as text, in results and after casting them to text. As in DuckDB, but decimals always have a digit before
 //! the point. Generated code does the same, in `generate/concat.rs`.
 
-use crate::{Type, calendar::{DAY, civil}, zones::printed_offset};
+use crate::{IntervalKind, Type, calendar::{DAY, civil}, zones::printed_offset};
 use std::fmt::{self, Write};
 
 /// Writes a value, given the number that stands for it. Not for text.
@@ -13,7 +13,8 @@ pub fn write_value(f: &mut dyn Write, number: i64, ty: Type) -> fmt::Result {
         Type::Timestamp => write_timestamp(f, number, 6),
         Type::TimestampNs => write_timestamp(f, number, 9),
         Type::TimestampTz(_) | Type::TimestampTzNs(_) => write_moment(f, number, ty),
-        Type::Interval => write_interval(f, number),
+        Type::Interval(IntervalKind::Parts) => panic!("it has two numbers, like text"),
+        Type::Interval(kind) => write_interval(f, parts_of_interval(number, kind)),
         Type::Time => write_time(f, number),
         Type::Decimal { scale, .. } => {
             let (sign, one, width) = (if number < 0 { "-" } else { "" }, 10u128.pow(scale as u32), scale as usize);
@@ -73,7 +74,8 @@ pub fn longest(ty: Type) -> usize {
         Type::TimestampTz(_) => 43,
         Type::TimestampTzNs(_) => 46,
         // Up to 16 digits for the days, of which real ones have 9, a sign before the days and the time, and `days` in between.
-        Type::Interval => 39,
+        Type::Interval(IntervalKind::Parts) => panic!("it has several parts"),
+        Type::Interval(_) => 39,
         // Up to 17 digits, or an exponent.
         Type::Float32 | Type::Float64 => 25,
         Type::Text | Type::Json | Type::List(_) | Type::LargeDecimal { .. } => panic!("text can have any length"),
@@ -131,18 +133,26 @@ fn write_moment(f: &mut dyn Write, number: i64, ty: Type) -> fmt::Result {
     f.write_str(&printed_offset(offset))
 }
 
-/// A number of microseconds, as `1 day 02:03:04.5`. What's 0 is left out, unless all of it is. In a negative one, both parts have a sign.
-fn write_interval(f: &mut dyn Write, number: i64) -> fmt::Result {
-    let (sign, size) = (if number < 0 { "-" } else { "" }, number.unsigned_abs());
-    let (days, time) = (size / DAY as u64, size % DAY as u64);
-    if days > 0 {
-        write!(f, "{sign}{days} day{}{}", if days == 1 { "" } else { "s" }, if time > 0 { " " } else { "" })?;
-        if time == 0 {
-            return Ok(());
+/// The months, days and microseconds of an interval that's a single number.
+pub fn parts_of_interval(number: i64, kind: IntervalKind) -> [i64; 3] {
+    if kind == IntervalKind::Time { [0, 0, number] } else { [0, number / DAY, number % DAY] }
+}
+
+/// The months, days and microseconds of an interval, as `1 year 2 months 3 days 04:05:06.7`. What's 0 is left out, unless all of it is. Each part has its own sign.
+pub fn write_interval(f: &mut dyn Write, [months, days, micros]: [i64; 3]) -> fmt::Result {
+    let mut separator = "";
+    for (count, unit) in [(months / 12, "year"), (months % 12, "month"), (days, "day")] {
+        if count != 0 {
+            write!(f, "{separator}{count} {unit}{}", if count.abs() == 1 { "" } else { "s" })?;
+            separator = " ";
         }
     }
-    let (seconds, rest) = (time / 1_000_000, time % 1_000_000);
-    write!(f, "{sign}{:02}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60)?;
+    if micros == 0 && !separator.is_empty() {
+        return Ok(());
+    }
+    let (sign, size) = (if micros < 0 { "-" } else { "" }, micros.unsigned_abs());
+    let (seconds, rest) = (size / 1_000_000, size % 1_000_000);
+    write!(f, "{separator}{sign}{:02}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60)?;
     if rest > 0 { write!(f, ".{}", format!("{rest:06}").trim_end_matches('0')) } else { Ok(()) }
 }
 

@@ -24,7 +24,7 @@ Tried on 2026-12-28 with PostgreSQL 18, DuckDB 2.0.1 and DataFusion 56, on a mac
 
 - **While planning, an interval has three parts:** months, days and microseconds, each of which can be calculated. So `d + n * INTERVAL '1 month'` adds `n` months to a date, and nothing is stored for the interval itself.
 - **As a value, it's a single number of microseconds,** a new type with 64 bits. That's what the difference of two timestamps is, and it can be summed, averaged, compared and grouped like any number. DuckDB and PostgreSQL store 16 bytes for it, and compare three parts.
-- **An interval with months can't be stored,** because months have different lengths. `SELECT INTERVAL '1' MONTH` or `age(...)` as a column of a result is an error at first.
+- **An interval with months couldn't be stored** at first. That changed with [Intervals with parts](#intervals-with-parts).
 
 ### Time zones
 
@@ -54,12 +54,12 @@ A number of microseconds since midnight, with 64 bits. Adding an interval goes a
 
 **Tests:** each function against DuckDB for random dates from the year 1 to 9999, with the last and first day of months, leap years, and moments before 1970. Time zones for every hour of several years, in zones with odd offsets such as `Asia/Kathmandu`, and with rules that changed.
 
-**State:** steps 1 to 5 are built. (2026-12-28) Next are intervals that keep the parts they were written with, and then the clean-up.
+**State:** steps 1 to 5 are built, and so are intervals that keep their parts. (2026-12-28) Next are `TIME` with nanoseconds, and then the clean-up.
 
 ## What was changed on the way
 
 - **`date_diff` of weeks counts whole seven days,** as in DuckDB. At first, ours counted Mondays, as [DuckDB's documentation says](../other_engine_bugs.md#date_diff-doesnt-count-the-starts-of-weeks), but Kuba prefers what it really does.
-- **Intervals as values print their days and hours again,** so `INTERVAL '26 hours'` is `1 day 02:00:00`, and has 2 hours for `extract`. All three others keep the 26. That follows from storing a single number. Keeping the parts of constants would be possible, but then the same interval would be different after a subquery.
+- **Intervals keep the parts they were written with,** as Kuba decided. At first, all of them were a single number, and `INTERVAL '26 hours'` was printed as `1 day 02:00:00`.
 - **Everything about months goes through two functions:** from a date to the number of its month, and back to the first day. With these, `date_diff`, `date_sub`, `age`, `make_date`, `last_day` and `date + n * INTERVAL '1 month'` are plain arithmetic, with the usual bounds and checks.
 - **Constants move to the other side of a comparison for dates and intervals, too,** as they did for numbers. So `t - INTERVAL '1 day' > now()` skips row groups, and it can't fail anymore if `t` is far away.
 - **A `CASE` that picks constants by a number is a lookup now.** Names of days and months are such ones. And groups by such a name are groups by its number.
@@ -208,6 +208,91 @@ On the remote machine with 8 cores, next to other jobs, on 2026-12-28. The first
 
 **Dates after 9999 and before the year 1** can be read now as we print them, such as `10000-02-29` and `0044-03-15 (BC)`, up to the ends of what fits. PostgreSQL's `BC` works for dates as well.
 
+## Intervals with parts
+
+**Goal:** an interval keeps what it was written with, as in all others. `INTERVAL '26 hours'` is 26 hours, `INTERVAL '1 month'` can be a column, and `age(a, b)` as well. (Kuba, 2026-12-28)
+
+**What others do:** PostgreSQL and DuckDB store 16 bytes for each interval: months, days and microseconds. Comparing, grouping and sorting go by the length, where a month has 30 days and a day 24 hours. Everything else goes by the parts, so `INTERVAL '1 day 20:00' * 2` is `2 days 40:00:00`. DataFusion has the same three parts, but a month is never the same as 30 days there.
+
+**Where we go further:** most intervals need only a single number, so they get only that. While planning, all three parts are expressions already, and parts that are always 0 take nothing. That says which of four kinds a value has:
+
+| Kind | Stored as | Examples |
+|---|---|---|
+| **Days** | One number, the length. Whole days in it are days, and the rest is time | `t - u`, `n * INTERVAL '1 day'`, `INTERVAL '1 day 02:00'` |
+| **Passed** | The same, but it's added as time that really passes | The difference of two timestamps with a time zone |
+| **Time** | One number, and all of it is time | `n * INTERVAL '1 hour'`, `INTERVAL '26 hours'`, `t::TIME::INTERVAL` |
+| **Parts** | 16 bytes, like a short text | `age(a, b)`, `INTERVAL '1 month'`, `t - u + INTERVAL '26 hours'` |
+
+- **Differences between timestamps stay as fast as they are.** Nothing changes for their sums, averages, groups and sorts, because their number is their length.
+- **The kind is a part of the type,** so it's always known while planning, and nothing looks at it while a query runs.
+- **`t + (u - t)` is `u`,** also with a time zone where clocks change in between. That's what the kind **Passed** is for. In PostgreSQL, it can be an hour off, because the difference is split into days and time, and the days are added as local ones. (Agreed with the main agent.)
+- **If kinds meet,** as in `CASE`, `UNION`, lists or recursion, the result has parts. A constant takes the kind of the others if it fits there.
+
+**How parts are stored:** like a text, in the order of their length:
+
+```text
+8 bytes: the length in microseconds, with the most significant byte first and the sign flipped
+2 bytes: days, 2 bytes: months                       12 bytes, which fit into a text without other memory
+4 bytes: days, 4 bytes: months                       16 bytes, only if 2 aren't enough for one of them
+```
+
+- **The microseconds are what's left:** the length minus the days and months.
+- **Comparing the bytes compares the length,** so `max`, `greatest`, windows and quantiles work as for text.
+- **The length alone is a single load,** which is what groups, joins, `DISTINCT` and `ORDER BY` use.
+
+**Why like a text, and not as hidden columns:** a value goes through joins, sorts, windows, lists, unions, recursion and results. All of these already know texts, and none of them has to change. With three hidden columns, each of these places in the front end would have to know that one column is several, although hardly any query stores such intervals. It's no first step for `STRUCT`, but it doesn't get in its way either: a struct can have any number of fields of any type, also texts and lists, so it needs its own design. What it can reuse from here is that expressions are only put together where a value is stored.
+
+**What goes by the length, and what by the parts:**
+
+- **By the length:** all comparisons, `IN`, joins, `GROUP BY`, `DISTINCT`, `UNION`, `PARTITION BY`, `ORDER BY`, `count(DISTINCT ...)`. If a group has several that look different, it shows one of them, and always the same one.
+- **By the parts:** printing, `extract`, `date_trunc`, `+`, `-`, `*`, `/`, `sum` and `avg`. Multiplying and dividing with a fraction moves what's left of a month to its days, and what's left of a day to its time, with PostgreSQL's rounding.
+- **`t + i`** adds months, then days, then time. With a time zone, months and days are local ones, also if `i` is a column. For a number of kind **Time**, it's a plain sum.
+
+**What we do differently:**
+
+- **`sum(t - u)` stays a single number,** so it's `3 days 06:00:00`, and `2 days 30:00:00` in PostgreSQL. DuckDB has no sum of intervals. The two are equal, and with parts, each row would take two divisions.
+- **Averages are exact** until the last step: the sums of the parts are divided as whole numbers, and only the microseconds are rounded. PostgreSQL also rounds the days that are left of a month, so its averages can be a few hundredths of a second off. DuckDB's are right to a few microseconds.
+
+**Steps:**
+
+1. The kinds, and printing them. The kernels that put parts together and take them apart, with random tests.
+2. Comparing, sorting, groups, `DISTINCT` and sets.
+3. Calculating, aggregates, `t + i`.
+4. Parquet's own `INTERVAL`, which DuckDB reads as well, if it's little work.
+
+**What was changed on the way:**
+
+- **A calculated interval also knows its length,** if that takes less than adding up its parts. So `t - u + INTERVAL '1 hour' > INTERVAL '3 days'` still compares `t` with a constant if `u` is one, and skips row groups.
+- **A difference divided by a whole number stays a difference.** What's left of the days and the time are less than a day together, so that's the same as going by the parts, apart from the last microsecond.
+- **The text of an interval with parts has a kernel of its own.** As a concatenation of all parts, the expression grew so large that planning took 400 ms.
+- **A group with equal intervals shows the smallest one by its bytes,** instead of the first one. That needs no order of the rows.
+
+**Measured,** as CPU time in ms for 5M timestamps `l` in a Parquet file, where `d` is `l - TIMESTAMP '2024-05-05'`, next to other jobs:
+
+| | Before | Now | DuckDB |
+|---|---|---|---|
+| `avg(d)` | 6.2 | 6.1 | 67 |
+| `max(d)` | 6.1 | 6.2 | 62 |
+| `sum(d), avg(d)` for 1,000 groups | 18.6 | 18.6 | - |
+| Groups by a difference of hours | 27 | 28 | 132 |
+| `SELECT DISTINCT d` | 81 | 84 | 358 |
+| The first 10 by `d` | 8.5 | 8.0 | 99 |
+| `row_number()` by `d` | 17 | 16 | 151 |
+| `count(*)` where `d > INTERVAL '100 days'` | 6.3 | 6.3 | 90 |
+| `max(d / 2)` | 10.7 | 10.0 | 163 |
+| `max(d * 2)`, which has parts now | 9.5 | 27 | 134 |
+| `max(d + INTERVAL '1 hour')`, the same | 7.7 | 27 | 131 |
+| `sum(extract(month FROM age(l, ...)))` | 43 | 46 | 232 |
+| `max(age(l, ...))` | - | 112 | 210 |
+| `avg(age(l, ...))` | - | 91 | 217 |
+| Groups by `age` of a date | - | 146 | 244 |
+| `max(age(l, ...)::VARCHAR)` | - | 307 | 468 |
+| `max(l + i)`, where `i` is stored with parts | - | 259 | 315 |
+
+**Left out,** as errors: comparing or grouping lists of kind **Parts**, `UNION` without `ALL` in a recursion with them, and `mode`, `sum(DISTINCT ...)` and `array_agg(DISTINCT ...)`. They'd compare bytes, so 24 hours and 1 day wouldn't be the same. Parquet's own `INTERVAL` as well: its columns need a decoder that turns 12 bytes with a fixed length into these texts, and hardly any file has one.
+
+**Tests:** every operation above against DuckDB with random intervals, as constants, as columns of a subquery that's stored, and through `CASE`, `UNION`, joins, windows, lists and recursion. `sum` against a simple version, because only PostgreSQL has it. The speed of differences before and after.
+
 ## Draft of the research note
 
 This becomes `docs/research/20261228-dates-and-times.md` in the clean-up. What it says about intervals changes until then.
@@ -218,9 +303,11 @@ All measurements are from the remote machine with 8 cores (Graviton5), next to m
 
 ### How values are stored
 
-- **All of them are a single number:** a date is a number of days with 32 bits, and everything else has 64 bits: microseconds or nanoseconds since 1970, microseconds since midnight for `TIME`, and microseconds for an interval. So groups, sorts, joins and sums need nothing new.
-- **An interval has three parts only while planning:** months, days and microseconds, each of which can be calculated. `d + n * INTERVAL '1 month'` adds `n` months to a date, and nothing is stored for the interval. PostgreSQL and DuckDB store 16 bytes for each one, and compare three parts.
-- **What that costs:** an interval with months can't be a value, because months have different lengths. And `INTERVAL '26 hours'` is printed as `1 day 02:00:00`, unlike in all others. Keeping the parts of constants would be possible, but then the same interval would be different after a subquery.
+- **Nearly all of them are a single number:** a date is a number of days with 32 bits, and everything else has 64 bits: microseconds or nanoseconds since 1970, microseconds since midnight for `TIME`, and microseconds for most intervals. So groups, sorts, joins and sums need nothing new.
+- **While planning, an interval has three parts:** months, days and microseconds, each of which can be calculated. `d + n * INTERVAL '1 month'` adds `n` months to a date, and nothing is stored for the interval.
+- **When it's stored, its type says which parts it can have.** PostgreSQL and DuckDB store 16 bytes for each one, and compare three parts. In ours, a difference of timestamps, a number of days and a number of hours are one number each, so that sums, groups and sorts are as fast as for any other number. Only the others have all parts, such as `age(a, b)` or `INTERVAL '1 month'`. They're stored like a text of 12 or 16 bytes that starts with the length, so whatever can move and sort texts can do the same with them.
+- **What goes by the length:** comparing, joining, grouping and sorting. A month has 30 days there, and a day 24 hours, as in PostgreSQL and DuckDB.
+- **`t + (u - t)` is `u`,** also if clocks change in between. For that, a difference of two moments has a type of its own, which is printed with days, but added as time that passes.
 - **The types with a time zone contain the zone of the session.** So parsing, printing and casts need nothing else, and constants are calculated while planning.
 
 ### Functions of dates
@@ -294,7 +381,8 @@ The numbers are in [Times of a day](#times-of-a-day) above.
 
 ### What isn't there
 
-- **Intervals with months as values,** so `SELECT age(a, b)` is an error. `extract` from it works.
+- **Comparing lists of intervals that have several parts,** `UNION` without `ALL` in a recursion with them, and `mode`, `sum(DISTINCT ...)` and `array_agg(DISTINCT ...)` of them. These would have to see that 24 hours and 1 day are the same.
+- **Reading Parquet's own `INTERVAL`,** which has months, days and milliseconds. Hardly any file has one.
 - **`to_char` for numbers and intervals,** and in its formats: `TZ` for abbreviations such as `CEST`, `RM` for Roman numerals, `BC` and `AD`, `Y,YYY`, `IDDD`, `IYY`, `FX` and `TM`.
 - **Formats and time zones from a column.**
 - **`RANGE` frames of days or months over moments,** unless the zone always has the same offset. Around a change, the start of the frame would have to move back, which our loops can't do. A number of hours works.

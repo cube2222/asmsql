@@ -147,8 +147,7 @@ fn moving_dates() {
 fn intervals() {
     let mut all: Vec<String> = [
         "t - u", "a - t", "u - b", "-(t - u)",
-        // DuckDB adds up days and times on their own, so these can be written in another way there.
-        "epoch_us((t - u) + INTERVAL '1 hour')", "epoch_us(INTERVAL '1 hour' - (t - u))", "epoch_us((t - u) * 2)", "epoch_us(3 * (t - u))", "epoch_us(-(t - u) + (a - t))", "(t - u)::VARCHAR", "'it took ' || (t - u) || '!'",
+        "(t - u) + INTERVAL '1 hour'", "INTERVAL '1 hour' - (t - u)", "(t - u) * 2", "3 * (t - u)", "-(t - u) + (a - t)", "(t - u)::VARCHAR", "'it took ' || (t - u) || '!'",
         "t - u > INTERVAL '1 day'", "t - u BETWEEN INTERVAL '-1 month' AND INTERVAL '1 month'", "t - u = '1 day'", "INTERVAL '30 days' >= t - u", "t - u > n * INTERVAL '1 day'", "coalesce(t - u, INTERVAL '0 days')", "greatest(t - u, INTERVAL '1 day')",
         "CASE WHEN n > 0 THEN t - u END", "extract(epoch FROM t - u)", "epoch(t - u)", "date_trunc('hour', t - u)", "date_trunc('day', t - u)", "t - TIMESTAMP '2000-01-01' < INTERVAL '10 years'", "age(t, u) > INTERVAL '1 month'",
     ].map(String::from).to_vec();
@@ -334,13 +333,15 @@ fn queries_with_times() {
     let queries = [
         "SELECT min(t::TIME), max(u::TIME), count(DISTINCT t::TIME) FROM t",
         "SELECT t::TIME AS time, count(*), min(u::TIME) FROM t GROUP BY time HAVING count(*) > 1",
-        "SELECT n, min(t::TIME), avg(t::TIME) FROM t WHERE t::TIME >= '06:00' GROUP BY n",
+        "SELECT n, min(t::TIME), round_even(avg(epoch_us(t::TIME)), 0) / 1000000 FROM t WHERE t::TIME >= '06:00' GROUP BY n",
         "SELECT x.n, y.n, x.t::TIME FROM t x JOIN t y ON x.t::TIME = y.u::TIME WHERE x.t::TIME <> '00:00'",
         "SELECT count(*) FROM t WHERE t::TIME IN (SELECT u::TIME FROM t)",
         "SELECT t, u, n, a, b, max(t::TIME) OVER (ORDER BY t, u, n, a, b ROWS 3 PRECEDING), lag(u::TIME) OVER (PARTITION BY n ORDER BY u::TIME, t, a, b) FROM t",
         "SELECT n, array_agg(t::TIME ORDER BY t, u, a, b) FROM t WHERE n > 20 GROUP BY n",
     ].map(String::from);
     for (query, expected) in queries.iter().zip(expected(&setup, &queries)) {
+        // If an average is in the middle of two microseconds, DuckDB takes the earlier one, and we take the even one.
+        let query = &query.replace("round_even(avg(epoch_us(t::TIME)), 0) / 1000000", "epoch(avg(t::TIME))");
         check_any_order(query, &engine.query(query).unwrap_or_else(|error| panic!("{query}: {error}")), &expected);
     }
 }
@@ -355,7 +356,7 @@ fn single_values() {
         ("date_sub('month', TIMESTAMP '2024-02-29 11:00:00', TIMESTAMP '2024-01-31 10:00:00')", "-1"),
         ("date_diff('hour', TIMESTAMP '1969-12-31 23:59:59', TIMESTAMP '1970-01-01 00:00:00')", "1"),
         ("date_diff('day', '2024-01-05', '2024-01-07 10:00'), date_part('year', '2024-01-05')", "2|2024"),
-        ("INTERVAL '26 hours', INTERVAL '1 day' - INTERVAL '2 hours', INTERVAL '1.5' DAY, INTERVAL '90' SECOND, '1 day 02:03:04.5'::INTERVAL", "1 day 02:00:00|22:00:00|1 day 12:00:00|00:01:30|1 day 02:03:04.5"),
+        ("INTERVAL '26 hours', INTERVAL '1 day' - INTERVAL '2 hours', INTERVAL '1.5' DAY, INTERVAL '90' SECOND, '1 day 02:03:04.5'::INTERVAL", "26:00:00|1 day -02:00:00|1 day 12:00:00|00:01:30|1 day 02:03:04.5"),
         ("extract(year FROM age(DATE '2024-03-15', DATE '2020-05-20')), extract(month FROM INTERVAL '14 months'), extract(epoch FROM INTERVAL '14 months 1 day')", "3|2|36828000.0"),
         ("INTERVAL '1' MONTH = INTERVAL '30' DAY, INTERVAL '1 year' > INTERVAL '364 days'", "true|false"),
         ("DATE '2024-01-31' + INTERVAL '1 month', DATE '2024-01-31' + 13 * INTERVAL '1 month', DATE '2024-01-31' + INTERVAL '1 hour'", "2024-02-29|2025-02-28|2024-01-31 01:00:00"),
@@ -408,7 +409,7 @@ fn what_is_an_error() {
     for sql in [
         "max(date_diff('microsecond', t, TIMESTAMP '2000-01-01')) FROM t", "max(t - TIMESTAMP '2000-01-01') FROM t WHERE i = 3", "max(t + INTERVAL '1 day') FROM t", "max(d + n * INTERVAL '1 month') FROM t", "max(d + i * INTERVAL '1 month') FROM t",
         "max(n * INTERVAL '1 second') FROM t", "sum(n * INTERVAL '1 microsecond') FROM (SELECT 9223372036854775807 AS n FROM t)", "max(last_day(d)) FROM t WHERE i = 2", "max(date_trunc('century', d)) FROM t WHERE i = 3",
-        "(TIMESTAMP '2024-01-01' - TIMESTAMP '2023-01-01') / 0",
+        "max((t - TIMESTAMP '2023-01-01') / (i - 1)) FROM t",
     ] {
         let result = run(sql);
         assert!(matches!(result, Err(Error::Compiler(compiler::Error::OutOfRange | compiler::Error::SumOverflow))), "{sql}: {result:?}");
@@ -424,7 +425,7 @@ fn what_is_an_error() {
         assert_eq!(run(sql).unwrap_or_else(|error| panic!("{sql}: {error}")), expected, "{sql}");
     }
     for sql in [
-        "INTERVAL '1 month'", "age(DATE '2024-01-01', DATE '2020-01-01')", "INTERVAL '1 month' * i / 2 + DATE '2024-01-01' FROM t", "sum(INTERVAL '1 month') FROM t", "INTERVAL '1 day' * INTERVAL '1 day'", "INTERVAL '1 day' - DATE '2024-01-01'",
+        "mode(INTERVAL '1 month') FROM t", "array_agg(DISTINCT i * INTERVAL '1 month 1 day') FROM t", "sum(DISTINCT i * INTERVAL '1 month 1 day') FROM t", "array_agg(i * INTERVAL '1 month 1 day') = [INTERVAL '1 day'] FROM t", "INTERVAL '1 day' * INTERVAL '1 day'", "INTERVAL '1 day' - DATE '2024-01-01'",
         "INTERVAL '1 day'::BIGINT", "date_diff('fortnight', d, d) FROM t", "date_diff('day', i, i) FROM t", "extract(dow FROM INTERVAL '1 day')", "strftime(d, '%Q') FROM t", "strftime(d, 'x%') FROM t", "strftime(d, i::VARCHAR) FROM t",
         "strftime(i, '%Y') FROM t", "time_bucket(INTERVAL '0 days', d) FROM t", "time_bucket(INTERVAL '1 month 1 day', d) FROM t", "time_bucket(i * INTERVAL '1 day', d) FROM t", "date_bin(INTERVAL '1 month', d, DATE '2024-01-01') FROM t", "make_date(1.5, 1, 1)",
         "INTERVAL 'x' DAY", "strptime(i::VARCHAR, i::VARCHAR) FROM t", "strptime('1', '%Q')", "strptime('1', '%s')", "strptime(i, '%Y') FROM t", "strptime('1', [])", "to_char(d, 'Y,YYY') FROM t", "to_char(t, 'TZ') FROM t", "to_char(i, '999') FROM t", "to_date('1', 'Q')", "to_date('x')",
@@ -437,6 +438,9 @@ fn what_is_an_error() {
     for sql in ["strptime('2024-02-30', '%Y-%m-%d')", "strptime('2024-03-05 extra', '%Y-%m-%d')", "strptime('', '%Y')", "max(strptime(i::VARCHAR || '.13.2024', '%d.%m.%Y')) FROM t", "to_date('2024-03', 'YYYY-MM-DD')", "to_timestamp('13:00 PM', 'HH:MI AM')", "strptime('x', ['%Y', '%m'])"] {
         let result = run(sql);
         assert!(matches!(&result, Err(Error::Compiler(compiler::Error::NoResult(error))) if error.contains("the format `")), "{sql}: {result:?}");
+    }
+    for sql in ["INTERVAL '1 day' / 0", "INTERVAL '100000000 months'", "INTERVAL '3000000000 days'"] {
+        assert!(matches!(run(sql), Err(Error::Compiler(compiler::Error::NoResult(_)))), "{sql}");
     }
     assert!(matches!(run("'1 dya'::INTERVAL"), Err(Error::Compiler(compiler::Error::NotConverted(_)))));
 }
@@ -477,7 +481,7 @@ fn filters_skip_row_groups() {
     // How many row groups of the 40 may be needed at most.
     for (filter, most) in [
         ("date_trunc('month', t) = '2024-01-01'", 5), ("date_trunc('week', d) = '2024-01-01'", 2), ("date_trunc('quarter', t) = '2023-04-01'", 11), ("date_trunc('decade', t) = '2010-01-01'", 0), ("t::DATE = '2023-05-06'", 2), ("extract(year FROM t) = 2024", 5),
-        ("t + INTERVAL '1 day' < '2023-01-10'", 1), ("d - INTERVAL '1 month' >= '2023-12-25'", 1), ("TIMESTAMP '2024-01-30' - t < INTERVAL '5 days'", 2), ("t - TIMESTAMP '2023-01-01' < INTERVAL '1 week'", 1), ("date_diff('day', t, '2024-01-30') <= 7", 2),
+        ("t + INTERVAL '1 day' < '2023-01-10'", 1), ("d - INTERVAL '1 month' >= '2023-12-25'", 1), ("TIMESTAMP '2024-01-30' - t < INTERVAL '5 days'", 2), ("t - TIMESTAMP '2023-01-01' < INTERVAL '1 week'", 1), ("t - TIMESTAMP '2023-01-01' + INTERVAL '1 day 2 hours' < INTERVAL '1 week'", 1), ("-(t - TIMESTAMP '2023-01-01') > INTERVAL '-1 week'", 1), ("date_diff('day', t, '2024-01-30') <= 7", 2),
         ("date_diff('month', DATE '2023-01-15', d) = 2", 5), ("date_sub('day', t, TIMESTAMP '2024-01-30') < 7", 2), ("date_diff('week', '2023-01-01', t) = 1", 2), ("time_bucket(INTERVAL '1 day', t) = '2023-02-03'", 2), ("time_bucket(INTERVAL '2 months', d) = '2023-02-01'", 0),
         ("last_day(t) = '2023-02-28'", 4), ("epoch_ms(t) < epoch_ms(TIMESTAMP '2023-01-05')", 1), ("extract(epoch FROM t) < 1672900000", 1), ("strftime(t, '%Y') = '1999'", 40), ("extract(isoyear FROM t) = 2022", 1),
         ("t::TIMESTAMPTZ::DATE = '2023-05-06'", 2), ("t AT TIME ZONE 'America/New_York' < TIMESTAMPTZ '2023-01-05 00:00:00+00'", 1), ("date_trunc('day', t AT TIME ZONE 'Europe/Warsaw') = TIMESTAMPTZ '2023-10-28 22:00:00+00'", 2),

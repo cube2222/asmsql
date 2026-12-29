@@ -4,7 +4,9 @@
 use super::{Aggregate, Arithmetic, Comparison, Expr, ExprKind, OfPairs, Rank, SortKey, Spread, Type, WindowFunction, WindowPlace, WindowValue, aggregates::collected};
 use crate::{
     Case, FloatFunction, RowFunction, TextFunction, ZoneKind,
-    calendar::DateFunction, from_float_order, large::LargeKind,
+    calendar::DateFunction, from_float_order,
+    intervals::{IntervalPart, simple_text},
+    large::LargeKind,
     lists::{ListKind, ListRow, write_list},
     printed,
 };
@@ -37,6 +39,7 @@ impl Expr {
                     write_list(&mut list, crate::lists::List::new(*of, text.bytes())).expect("there's always room");
                     list
                 }
+                Type::Interval(_) => quoted(&simple_text(text.bytes())),
                 _ => quoted(text.bytes()),
             },
             ExprKind::Concat(parts) => parts.iter().map(|part| part.within(column)).collect::<Vec<_>>().join(" || "),
@@ -257,6 +260,10 @@ fn of_text(function: &TextFunction, value: &Expr, column: Names) -> String {
         TextFunction::Regex(regex) => format!("regexp({text}, '{}')", regex.pattern()),
         TextFunction::Parse { ty, .. } => format!("{within}::{}", ty.name()),
         TextFunction::Json(function) => format!("{within}{}", function.path_in_sql()),
+        TextFunction::IntervalPart(IntervalPart::Months) => format!("months({text})"),
+        TextFunction::IntervalPart(IntervalPart::Days) => format!("days({text})"),
+        TextFunction::IntervalText => format!("{within}::VARCHAR"),
+        TextFunction::Prefix(64) if matches!(value.ty, Type::Interval(_)) => format!("microseconds({text})"),
         TextFunction::List(function) if function.kind == ListKind::Length => format!("len({text})"),
         function => format!("{}({text})", name_of(function)),
     }
@@ -292,7 +299,7 @@ fn sign(op: Comparison) -> &'static str {
 
 fn constant(number: i64, ty: Type) -> String {
     let text = printed(number, ty);
-    if matches!(ty.without_zone(), Type::Date | Type::Timestamp | Type::TimestampNs | Type::Time | Type::Interval) { format!("'{text}'") } else { text }
+    if matches!(ty.without_zone(), Type::Date | Type::Timestamp | Type::TimestampNs | Type::Time | Type::Interval(_)) { format!("'{text}'") } else { text }
 }
 
 /// One that's compared with a value. For floats, it stands for their order.

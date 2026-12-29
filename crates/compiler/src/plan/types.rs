@@ -68,8 +68,8 @@ pub enum Type {
     TimestampTzNs(Zone),
     /// The time of a day, as the number of microseconds since midnight. As in PostgreSQL and DuckDB, 24:00 is one as well, and comes after all others.
     Time,
-    /// The number of microseconds between two moments. One with months has no such number, because they have different lengths. So it's only known while planning.
-    Interval,
+    /// An amount of time. While planning, its months, its days and its time are three expressions, but most values only need a single number.
+    Interval(IntervalKind),
     /// The number without its point, which has `scale` digits after it. Columns have at most 18 digits
     /// in total. Results can have up to 38, but we only support those that fit in 64 bits.
     Decimal { digits: u8, scale: u8 },
@@ -85,13 +85,29 @@ pub enum Type {
     List(&'static Type),
 }
 
+/// How an interval is stored, and what its numbers mean. Two of different kinds can have the same length, and are equal then.
+///
+/// The kind only depends on how the value is written in the query, so it's known before anything else, and nothing looks at it while the query runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum IntervalKind {
+    /// Its length in microseconds, in which all whole days are days, and the rest is time: `t - u`, `n * INTERVAL '1 day'`. So both have the same sign.
+    Days,
+    /// The same between two moments with a time zone. Next to a moment, it's time that really passes, and not a number of local days, so that `t + (u - t)` is `u`.
+    Passed,
+    /// Its length in microseconds, which is only time: `n * INTERVAL '1 hour'`, or `26:00:00`.
+    Time,
+    /// Months, days and time, which is stored [like a text](crate::intervals): `INTERVAL '1 month'`, or `1 day -02:00:00`.
+    Parts,
+}
+
 impl Type {
     pub fn stored(self) -> ColumnType {
         match self {
             Type::Boolean | Type::Int32 | Type::Date | Type::Float32 => ColumnType::Int32,
             Type::Decimal { digits, .. } if digits <= 9 => ColumnType::Int32,
-            Type::Int64 | Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_) | Type::Time | Type::Interval | Type::Decimal { .. } | Type::Float64 => ColumnType::Int64,
-            Type::Text | Type::Json | Type::List(_) | Type::LargeDecimal { .. } => ColumnType::Text,
+            Type::Int64 | Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_) | Type::Time | Type::Decimal { .. } | Type::Float64 => ColumnType::Int64,
+            Type::Interval(kind) if kind != IntervalKind::Parts => ColumnType::Int64,
+            Type::Text | Type::Json | Type::List(_) | Type::Interval(_) | Type::LargeDecimal { .. } => ColumnType::Text,
         }
     }
 
@@ -178,7 +194,6 @@ impl Type {
             Type::Timestamp | Type::TimestampTz(_) => Bounds::new(-(i64::MAX / calendar::DAY) * calendar::DAY, i64::MAX - 1),
             Type::TimestampNs | Type::TimestampTzNs(_) => symmetric(i64::MAX - 1),
             Type::Time => Bounds::new(0, calendar::DAY),
-            Type::Interval => symmetric(i64::MAX),
             Type::Decimal { digits: digits @ ..=18, .. } => symmetric(10i64.pow(digits as u32) - 1),
             _ => Bounds::new(self.stored().min(), self.stored().max()),
         }
@@ -210,7 +225,7 @@ impl fmt::Display for Type {
             Type::Time => write!(f, "TIME"),
             Type::TimestampTz(_) => write!(f, "TIMESTAMPTZ"),
             Type::TimestampTzNs(_) => write!(f, "TIMESTAMPTZ_NS"),
-            Type::Interval => write!(f, "INTERVAL"),
+            Type::Interval(_) => write!(f, "INTERVAL"),
             Type::Decimal { digits, scale } | Type::LargeDecimal { digits, scale } => write!(f, "DECIMAL({digits}, {scale})"),
             Type::Float32 => write!(f, "FLOAT"),
             Type::Float64 => write!(f, "DOUBLE"),

@@ -26,7 +26,7 @@ pub use joins::{BestMatch, JoinInput, JoinKind, JoinTree, conditions_of};
 pub use numbers::{Arithmetic, Bounds, Comparison, Condition, Exact, KeyCondition, NO_RESULT, TextCondition};
 pub use ranks::{Fraction, Rank};
 pub use sql::all_to_sql;
-pub use types::{ColumnType, Type, conversion_can_fail, converted, float_order, from_float_order, power_of_ten};
+pub use types::{ColumnType, IntervalKind, Type, conversion_can_fail, converted, float_order, from_float_order, power_of_ten};
 pub use windows::{Excluded, Frame, FrameEnd, FrameLimit, FrameUnits, WindowFunction, WindowPlace, WindowValue};
 
 use crate::Origin;

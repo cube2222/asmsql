@@ -17,7 +17,7 @@ use super::{
     unsupported,
 };
 use crate::{
-    Arithmetic, Bounds, Comparison, Expr, Result, Type, Zone, ZoneFunction, ZoneKind,
+    Arithmetic, Bounds, Comparison, Expr, IntervalKind, Result, Type, Zone, ZoneFunction, ZoneKind,
     calendar::{DAY, SECOND},
 };
 use sqlparser::ast;
@@ -125,12 +125,8 @@ pub fn arithmetic(op: Arithmetic, left: Expr, right: Expr) -> Result<Expr> {
     match (left.ty, op, right.ty) {
         (l, Arithmetic::Subtract, r) if is_moment(l) && is_moment(r) => {
             let [left, right] = alike([left, right]).map(|side| types::timestamp(utc(side)));
-            Ok(calculation(op, left, right, Type::Interval))
+            Ok(calculation(op, left, right, Type::Interval(IntervalKind::Passed)))
         }
-        (ty, Arithmetic::Add | Arithmetic::Subtract, Type::Interval) if ty.zone().is_some() => {
-            Ok(calculation(op, left, product(right, long(units(ty)), Type::Int64), ty))
-        }
-        (Type::Interval, Arithmetic::Add, _) => arithmetic(op, right, left),
         (l, _, r) => unsupported(format!("calculating with {l} and {r}")),
     }
 }
@@ -168,7 +164,7 @@ pub fn part_of_offset(name: &str, value: &Expr) -> Option<Expr> {
 /// The days come after the months: if there's no such time after these, they go on from the later one, as in PostgreSQL and DuckDB.
 pub fn moved(value: Expr, later: Interval, micros: Expr) -> Expr {
     let ty = value.ty;
-    let only = |months: Expr, days: Expr| Interval { months, days, micros: Expr::constant(0, Type::Interval) };
+    let only = |months: Expr, days: Expr| Interval::new(months, days, long(0));
     let has_both = [&later.months, &later.days].into_iter().all(|count| constant(count) != Some(0));
     let value = if has_both {
         moved_by(moved_by(value, only(later.months, long(0))), only(long(0), later.days))

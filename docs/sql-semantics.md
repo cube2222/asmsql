@@ -262,16 +262,21 @@ A `TIMESTAMPTZ` is a moment, and shown as the local time in the zone of the sess
 | | PostgreSQL | DuckDB | DataFusion | Ours |
 |---|---|---|---|---|
 | The difference of two timestamps | `1 day 03:00:00` | The same | `PT97200S` | The same |
-| `INTERVAL '26 hours'` | `26:00:00` | `26:00:00` | `26 hours` | `1 day 02:00:00` |
-| `extract(hour FROM INTERVAL '26 hours')` | **26** | 26 | 26 | 2 |
-| `INTERVAL '1 day' - INTERVAL '2 hours'` | `1 day -02:00:00` | The same | `1 days -2 hours` | `22:00:00` |
-| `SELECT INTERVAL '14 months'`, `SELECT age(...)` | Works | Works | Only the first one | Error |
+| `INTERVAL '26 hours'` | `26:00:00` | `26:00:00` | `26 hours` | `26:00:00` |
+| `extract(hour FROM INTERVAL '26 hours')` | 26 | 26 | 26 | 26 |
+| `INTERVAL '1 day' - INTERVAL '2 hours'` | `1 day -02:00:00` | The same | `1 days -2 hours` | `1 day -02:00:00` |
+| `SELECT INTERVAL '14 months'`, `SELECT age(...)` | Works | Works | Only the first one | Works |
 | `INTERVAL '1' MONTH = INTERVAL '30' DAY` | True | True | False | True |
 | `sum` of intervals | Works | Error | Works | Works |
+| The same of two differences of timestamps, 20 and 34 hours | `1 day 30:00:00` | Error | `PT194400S` | `2 days 06:00:00` |
+| `t + (u - t)` where clocks change in between | **An hour off** | `u` | `u` | `u` |
+| `INTERVAL '100000000 months'` | Works | Works | Works | Error |
 | `INTERVAL '1 day' * 2.5` | Works | Works | Error | Works |
 
-- **An interval is a single number of microseconds,** so a day is always 24 hours. PostgreSQL and DuckDB store months, days and microseconds. That only makes a difference if there are more than 24 hours next to no days, or if one part is negative and another one isn't.
-- **Months have no fixed length,** so an interval with months can't be a value. But it can be added to dates, also `n * INTERVAL '1 month'`, compared, and taken apart: `extract(year FROM age(a, b))`.
+- **An interval has months, days and time,** as in all others, and is printed the way it was written or calculated. If only its length matters, a month has 30 days and a day 24 hours: for comparing, joining, grouping and sorting. So `DISTINCT` returns one row for 24 hours and 1 day, as in PostgreSQL and DuckDB, and it can be either of them.
+- **The sum of differences between timestamps** is split into days and time again, because it's a single number in here. The others add the days and the time on their own. The length is the same.
+- **Multiplying and dividing** goes by the parts. What's left of a month becomes days, and what's left of a day becomes time, so `INTERVAL '1 month' * 1.5` is `1 month 15 days`.
+- **Not possible:** comparing or grouping lists of intervals that have more than days or more than time, `UNION` without `ALL` in a recursion with such intervals, and `mode`, `sum(DISTINCT ...)` and `array_agg(DISTINCT ...)` of them. All of these would have to see that `1 month` and `30 days` are the same.
 
 ## Times of a day
 

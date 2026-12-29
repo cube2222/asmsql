@@ -56,17 +56,17 @@ pub use pipeline::{
     Pipelines, RangeEnd, RangeFilter, RowFilter, RowsToSort, RunningGroups, Scan, SecondEnd, Select, SortedGroups, Step, TextPart, Totals, Value, Ways, Searched, Slid, Windows, has_only_digits, merge_spreads, multiplied, products_of,
 };
 pub use plan::{
-    Aggregate, Arithmetic, BestMatch, BestRow, Bounds, Column, ColumnType, Comparison, Condition, Estimate, Exact, Excluded, Expr, ExprKind, Facts, FirstOfKeys, Frame, FrameEnd, FrameLimit, FrameUnits, Fraction, JoinInput, JoinKind, JoinTree, KeyCondition, KeySet, OfPairs, Plan, PLACES_IN_MORSEL, Rank, Schema, SortKey, Spread, TextCondition, TextOfRows, Type, UnsupportedColumn, WindowFunction, WindowPlace, WindowValue,
+    Aggregate, Arithmetic, BestMatch, BestRow, Bounds, Column, ColumnType, Comparison, Condition, Estimate, Exact, Excluded, Expr, ExprKind, Facts, FirstOfKeys, Frame, FrameEnd, FrameLimit, FrameUnits, Fraction, IntervalKind, JoinInput, JoinKind, JoinTree, KeyCondition, KeySet, OfPairs, Plan, PLACES_IN_MORSEL, Rank, Schema, SortKey, Spread, TextCondition, TextOfRows, Type, UnsupportedColumn, WindowFunction, WindowPlace, WindowValue,
     conversion_can_fail, converted, float_order, from_float_order,
 };
-pub use print::{grouped, padded, printed, write_value};
+pub use print::{grouped, padded, parts_of_interval, printed, write_interval, write_value};
 pub use zones::{Stretches, Zone, ZoneFunction, ZoneKind, printed_offset};
 pub use optimizer::{ComparingPairs, FrontEnd, Optimization, OptimizerOptions, Outcome, Part, Planner, Source, Stored, SubqueryFilters, Then, explain, filters_of_names};
 pub use program::{Added, Chosen, Compared, Constants, First, FirstOfEach, Known, Line, Named, Origin, Program, Progression, Query, Recursion, Rounds, Side, SubqueryId, Unnested, Wanted};
 pub use sketch::{EXACT, Sketch};
 pub use snappy::{FIRST_CHUNK, SNAPPY_SLACK, SNAPPY_TAIL, Snappy, SnappyFn, SnappyState, SnappyTables};
 pub use sort::{GroupBounds, KNOWN_TEXTS, KnownText, Place, SortFn, SortState, Sorter, SplitNode, SplitTree, logarithm, string_word};
-pub use text::{json as json_values, list as lists, moments};
+pub use text::{intervals, json as json_values, list as lists, moments};
 pub use text::{
     CalculatedLike, CalculatedRegex, Case, CompareFn, ConstantText, End, Interpreter, JsonFunction, JsonRecord, ListFunction, MomentFormat, Pad, Pattern, Nulls, Regex, RegexBuffers, Replace, RowFn, RowFunction, SHORT_TEXT, Substring, TEXT_SLACK, Text, TextFn, TextGroupState, TextGroups, TextGroupsFn, TextFunction, TextList, TextRange, TextVars, TextWork,
     Trim, Wildcards, WorkSize, compare_columns, compare_texts, compare_with, error_at, error_bytes, parse_text, run_rows, run_text, text_of,

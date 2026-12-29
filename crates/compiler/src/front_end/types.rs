@@ -1,9 +1,9 @@
 //! The types of results, and conversions between types. Mostly as in DuckDB, except that we don't have integers
 //! with less than 32 or more than 64 bits.
 
-use super::{json, lists, unsupported, zones};
+use super::{intervals::{self, Interval, is_interval}, json, lists, unsupported, zones};
 use crate::{
-    Arithmetic, Bounds, Column, Comparison, Error, Exact, Expr, ExprKind, FloatFunction, JsonFunction, Pad, Result, RowFunction, Stretches, Substring, TextFunction, TextList, Trim, Type, ZoneFunction, ZoneKind,
+    Arithmetic, Bounds, Column, Comparison, Error, Exact, Expr, ExprKind, FloatFunction, IntervalKind, JsonFunction, Pad, Result, RowFunction, Stretches, Substring, TextFunction, TextList, Trim, Type, ZoneFunction, ZoneKind,
     calendar::DAY, converted as closest, float_order, floats::MOST_DIGITS,
     from_float_order, json_values::Form, large::LARGEST, parse_text, plan::power_of_ten, text::{LONGEST_REPEATED, MOST_PADDED, cannot_convert, no_result},
 };
@@ -17,7 +17,7 @@ fn digits(ty: Type) -> Option<(u8, u8)> {
         Type::Int32 => Some((10, 0)),
         Type::Int64 => Some((19, 0)),
         Type::Decimal { digits, scale } => Some((digits, scale)),
-        Type::Boolean | Type::Date | Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_) | Type::Time | Type::Interval | Type::Float32 | Type::Float64 | Type::Text | Type::Json | Type::List(_) | Type::LargeDecimal { .. } => None,
+        Type::Boolean | Type::Date | Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_) | Type::Time | Type::Interval(_) | Type::Float32 | Type::Float64 | Type::Text | Type::Json | Type::List(_) | Type::LargeDecimal { .. } => None,
     }
 }
 
@@ -116,7 +116,7 @@ fn exactly_converted(number: i64, from: Type, to: Type) -> Option<i64> {
 }
 
 /// Of two floats with the same type.
-fn float_calculation(op: Arithmetic, left: Expr, right: Expr) -> Expr {
+pub(super) fn float_calculation(op: Arithmetic, left: Expr, right: Expr) -> Expr {
     let ty = left.ty;
     if is_null(&left) || is_null(&right) {
         return Expr::null(ty);
@@ -147,10 +147,6 @@ pub fn quotient(left: Expr, right: Expr) -> Result<Expr> {
         let [left, right] = [left, right].map(|side| converted_float(side, ty));
         return Ok(float_calculation(Arithmetic::Divide, left, right));
     }
-    if left.ty == Type::Interval && (is_number(right.ty) || right.ty.is_float()) {
-        let [left, right] = [left, right].map(|side| converted_float(side, Type::Float64));
-        return Ok(converted_float(float_calculation(Arithmetic::Divide, left, right), Type::Interval));
-    }
     if !is_number(left.ty) || !is_number(right.ty) {
         return unsupported(format!("dividing {} by {}", left.ty, right.ty));
     }
@@ -167,6 +163,9 @@ pub fn quotient(left: Expr, right: Expr) -> Result<Expr> {
 
 /// `//` isn't for floats and decimals, but `%` is.
 pub fn arithmetic(op: Arithmetic, left: Expr, right: Expr) -> Result<Expr> {
+    if is_interval(left.ty) || is_interval(right.ty) {
+        return intervals::arithmetic(op, left, right);
+    }
     if [left.ty, right.ty].contains(&Type::Time) {
         return with_time_of_day(op, left, right);
     }
@@ -179,8 +178,8 @@ pub fn arithmetic(op: Arithmetic, left: Expr, right: Expr) -> Result<Expr> {
         let [left, right] = [left, right].map(|side| converted_float(side, ty));
         return Ok(float_calculation(op, left, right));
     }
-    if [left.ty, right.ty].contains(&Type::Interval) || op == Arithmetic::Subtract && is_day(left.ty) && is_day(right.ty) && [left.ty, right.ty] != [Type::Date; 2] {
-        return with_interval(op, left, right);
+    if op == Arithmetic::Subtract && is_day(left.ty) && is_day(right.ty) && [left.ty, right.ty] != [Type::Date; 2] {
+        return Ok(calculation(op, timestamp(left), timestamp(right), Type::Interval(IntervalKind::Days)));
     }
     let ty = match (left.ty, op, right.ty) {
         (Type::Int32, _, Type::Int32) => Type::Int32,
@@ -199,39 +198,13 @@ pub fn arithmetic(op: Arithmetic, left: Expr, right: Expr) -> Result<Expr> {
     Ok(calculation(op, left, right, ty))
 }
 
-/// The same if one side is an interval, or the result is one because it's the difference of two moments.
-fn with_interval(op: Arithmetic, left: Expr, right: Expr) -> Result<Expr> {
-    match (left.ty, op, right.ty) {
-        (l, Arithmetic::Subtract, r) if is_day(l) && is_day(r) => Ok(calculation(op, timestamp(left), timestamp(right), Type::Interval)),
-        (ty, Arithmetic::Add | Arithmetic::Subtract, Type::Interval) if is_day(ty) => {
-            let (value, more) = if ty == Type::TimestampNs { (left, with_constant(Arithmetic::Multiply, right, 1000, Type::Int64)) } else { (timestamp(left), right) };
-            let ty = value.ty;
-            Ok(calculation(op, value, more, ty))
-        }
-        (Type::Interval, Arithmetic::Add, ty) if is_day(ty) => with_interval(op, right, left),
-        (Type::Interval, Arithmetic::Add | Arithmetic::Subtract, Type::Interval) => Ok(calculation(op, left, right, Type::Interval)),
-        (Type::Interval, Arithmetic::Multiply, Type::Int32 | Type::Int64) | (Type::Int32 | Type::Int64, Arithmetic::Multiply, Type::Interval) => Ok(calculation(op, left, right, Type::Interval)),
-        (Type::Interval, Arithmetic::Multiply, ty) | (ty, Arithmetic::Multiply, Type::Interval) if is_number(ty) || ty.is_float() => {
-            let [left, right] = [left, right].map(|side| converted_float(side, Type::Float64));
-            Ok(converted_float(float_calculation(op, left, right), Type::Interval))
-        }
-        (l, _, r) => unsupported(format!("calculating with {l} and {r}")),
-    }
-}
-
-/// The same if one side is the time of a day. With an interval, it goes on after midnight. Next to a date or a timestamp, it's an interval itself.
+/// The same if one side is the time of a day. Next to a date or a timestamp, it's an interval itself.
 fn with_time_of_day(op: Arithmetic, left: Expr, right: Expr) -> Result<Expr> {
     match (left.ty, op, right.ty) {
-        (Type::Time, Arithmetic::Subtract, Type::Time) => Ok(calculation(op, left, right, Type::Interval)),
-        (Type::Time, Arithmetic::Add | Arithmetic::Subtract, Type::Interval) => {
-            // Without the days, it can't be too large.
-            let rest = with_constant(Arithmetic::Modulo, right, DAY, Type::Int64);
-            Ok(with_constant(Arithmetic::Modulo, calculation(op, left, rest, Type::Int64), DAY, Type::Time))
-        }
-        (Type::Interval, Arithmetic::Add, Type::Time) => with_time_of_day(op, right, left),
+        (Type::Time, Arithmetic::Subtract, Type::Time) => Ok(calculation(op, left, right, Type::Interval(IntervalKind::Time))),
         (ty, Arithmetic::Add | Arithmetic::Subtract, Type::Time) if is_moment(ty) => {
             let left = if ty == Type::Date { timestamp(left) } else { left };
-            arithmetic(op, left, converted(right, Type::Interval))
+            arithmetic(op, left, converted(right, Type::Interval(IntervalKind::Time)))
         }
         (Type::Time, Arithmetic::Add, ty) if is_moment(ty) => with_time_of_day(op, right, left),
         (l, _, r) => unsupported(format!("calculating with {l} and {r}")),
@@ -261,7 +234,10 @@ pub fn negative(value: Expr) -> Result<Expr> {
         let zero = Expr::constant(value.ty.stored().min(), value.ty);
         return Ok(float_calculation(Arithmetic::Subtract, zero, value));
     }
-    if digits(value.ty).is_none() && value.ty != Type::Interval {
+    if is_interval(value.ty) {
+        return Interval::of(value).negated().value();
+    }
+    if digits(value.ty).is_none() {
         return unsupported(format!("the negative of {}", value.ty));
     }
     let ty = value.ty;
@@ -371,8 +347,10 @@ pub fn cast(value: Expr, ty: Type) -> Result<Expr> {
         (from, to) if is_moment(from) && is_moment(to) => Ok(moment_or_date(value, to)),
         // The local one.
         (from, Time) if is_moment(from) && from != Date => Ok(with_constant(Arithmetic::Modulo, moment_or_date(value, Timestamp), DAY, Time)),
-        (Interval, Time) => Ok(with_constant(Arithmetic::Modulo, value, DAY, Time)),
-        (Time, Interval) => Ok(converted(value, ty)),
+        // Without its days and months, which leaves the hours after them.
+        (Interval(_), Time) => Ok(with_constant(Arithmetic::Modulo, self::Interval::of(value).null_together().micros, DAY, Time)),
+        (Interval(_), Interval(kind)) => intervals::as_kind(value, kind),
+        (Time, Interval(_)) => Ok(converted(value, Interval(IntervalKind::Time))),
         (List(_), List(to)) => lists::cast(value, *to, false),
         (List(_), Text) => lists::as_text(value),
         (Json, List(to)) => lists::of_json(value, *to, false),
@@ -388,9 +366,7 @@ pub fn cast(value: Expr, ty: Type) -> Result<Expr> {
         (LargeDecimal { .. }, _) => unsupported(format!("casting {} to {ty}, if it needs more than 64 bits", value.ty)),
         (_, Text) => concat(vec![value]),
         (Text, to) if can_parse(to) => Ok(Expr::parsed(value, to)),
-        (Text, Interval) if let ExprKind::Text(text) = &value.kind => {
-            parse_text(text.bytes(), ty).map(|micros| Expr::constant(micros, ty)).ok_or_else(|| Error::NotConverted(cannot_convert(text.bytes(), ty)))
-        }
+        (Text, Interval(_)) if let ExprKind::Text(text) = &value.kind => intervals::constant(&String::from_utf8_lossy(text.bytes()))?.value(),
         (from, to) => unsupported(format!("casting {from} to {to}")),
     }
 }
@@ -455,16 +431,17 @@ fn json_cast(ty: Type) -> JsonFunction {
 
 /// Powers of 10 above that don't fit in 64 bits.
 fn can_parse(ty: Type) -> bool {
-    scale(ty) <= 18 && !matches!(ty, Type::List(_) | Type::Interval)
+    scale(ty) <= 18 && !matches!(ty, Type::List(_) | Type::Interval(_))
 }
 
 /// `||`: the text of all of them, one right after the other. Null if one of them is.
 pub fn concat(parts: Vec<Expr>) -> Result<Expr> {
     // The largest power of 10 that fits in 64 bits.
-    match parts.iter().find(|part| scale(part.ty) > 18 || matches!(part.ty, Type::List(_))) {
-        Some(part) => unsupported(format!("{} as text", part.ty)),
-        None => Ok(Expr::concat(parts)),
+    if let Some(part) = parts.iter().find(|part| scale(part.ty) > 18 || matches!(part.ty, Type::List(_))) {
+        return unsupported(format!("{} as text", part.ty));
     }
+    let text = |part: Expr| if part.ty == intervals::PARTS { Expr::of_text(TextFunction::IntervalText, part) } else { part };
+    Ok(Expr::concat(parts.into_iter().map(text).collect()))
 }
 
 // ---- Medians and other quantiles ----
@@ -479,6 +456,9 @@ pub fn has_middle(ty: Type) -> bool {
 /// As in DuckDB, the result is a float for whole numbers, and a timestamp for dates. It's also a float for decimals.
 pub fn median(lower: Expr, upper: Expr) -> Expr {
     let ty = lower.ty;
+    if ty == Type::Interval(IntervalKind::Parts) {
+        return Interval::between(lower, upper, float(0.5, Type::Float64));
+    }
     let both = || [lower.clone(), upper.clone()];
     let whole = |value: Expr| value.cast(Type::Int64);
     let number = |number: i64| Expr::constant(number, Type::Int64);
@@ -490,7 +470,7 @@ pub fn median(lower: Expr, upper: Expr) -> Expr {
             let sum = if ty == Type::Int32 { sum } else { sum.cast(Type::Decimal { digits: 19, scale: scale(ty) }) };
             Expr::float_arithmetic(Arithmetic::Divide, sum.convert(Type::Float64), Expr::constant(2f64.to_bits() as i64, Type::Float64))
         }
-        Type::Date | Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_) | Type::Time | Type::Interval => {
+        Type::Date | Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_) | Type::Time | Type::Interval(_) => {
             // Always rounded down. The sum of two timestamps may not fit, but that of their halves does.
             let to = if ty == Type::Date { Type::Timestamp } else { ty };
             let moments = both().map(|day| if ty == Type::Date { moment(day, to) } else { day }).map(whole);
@@ -513,6 +493,9 @@ pub fn median(lower: Expr, upper: Expr) -> Expr {
 /// The same for any place between two values. The distance is a float from 0 to 1.
 pub fn between(lower: Expr, upper: Expr, distance: Expr) -> Expr {
     let ty = lower.ty;
+    if ty == Type::Interval(IntervalKind::Parts) {
+        return Interval::between(lower, upper, distance);
+    }
     if is_time(ty) {
         let to = if ty == Type::Date { Type::Timestamp } else { ty };
         return between_rounded(moment(lower, to), moment(upper, to), distance);
@@ -534,7 +517,7 @@ pub fn between(lower: Expr, upper: Expr, distance: Expr) -> Expr {
 /// The same, but rounded to the type of the values.
 pub fn between_rounded(lower: Expr, upper: Expr, distance: Expr) -> Expr {
     let ty = lower.ty;
-    if ty.is_float() {
+    if ty.is_float() || ty.is_text() {
         return between(lower, upper, distance);
     }
     let [left, right] = [lower, upper].map(|value| value.cast(Type::Int64));
@@ -562,7 +545,7 @@ pub fn is_moment(ty: Type) -> bool {
 
 /// The same, or the time of a day or an interval. Strings next to these are of their type.
 pub fn is_time(ty: Type) -> bool {
-    is_moment(ty) || matches!(ty, Type::Time | Type::Interval)
+    is_moment(ty) || matches!(ty, Type::Time | Type::Interval(_))
 }
 
 /// How many units of the second type are in one of the first.
@@ -661,9 +644,13 @@ fn without_digits(value: Expr, digits: u8) -> Expr {
 
 /// The same number as another type.
 pub(super) fn converted(value: Expr, ty: Type) -> Expr {
-    match constant(&value) {
-        Some(number) if ty.limits().contains(number as i128) => Expr::constant(number, ty),
+    // Then the calculation stays visible for whoever looks for one, such as comparisons with constants.
+    let is_only_a_name = |from: Type| (from.stored(), from.limits()) == (ty.stored(), ty.limits());
+    match (constant(&value), &value.kind) {
+        (Some(number), _) if ty.limits().contains(number as i128) => Expr::constant(number, ty),
         _ if is_null(&value) => Expr::null(ty),
+        (_, ExprKind::Cast(of)) if is_only_a_name(value.ty) && is_only_a_name(of.ty) => converted((**of).clone(), ty),
+        (_, ExprKind::Arithmetic { .. }) if is_only_a_name(value.ty) => Expr { ty, ..value },
         _ => value.cast(ty),
     }
 }
@@ -678,6 +665,7 @@ pub fn compare(op: Comparison, left: Expr, right: Expr) -> Result<Expr> {
         (_, Type::Json) => return json::compare(op.swapped(), right, left),
         (Type::List(_), Type::List(_)) => return lists::compare(op, left, right),
         (Type::LargeDecimal { .. }, _) | (_, Type::LargeDecimal { .. }) => return compare_large(op, left, right),
+        (Type::Interval(a), Type::Interval(b)) if [a, b] != [IntervalKind::Days; 2] => return compare(op, intervals::key(left), intervals::key(right)),
         _ => {}
     }
     if let Some(ty) = common_float(left.ty, right.ty) {
@@ -716,7 +704,7 @@ pub fn compare(op: Comparison, left: Expr, right: Expr) -> Result<Expr> {
             let [left, right] = [left, right].map(timestamp);
             Ok(Expr::compare(op, left, right))
         }
-        (_, Some(number)) if left.ty == right.ty && matches!(left.ty, Type::Time | Type::Interval) => Ok(compared(op, left, number as i128)),
+        (_, Some(number)) if left.ty == right.ty && matches!(left.ty, Type::Time | Type::Interval(_)) => Ok(compared(op, left, number as i128)),
         (_, Some(number)) if is_number(left.ty) && is_number(right.ty) => against(op, left, number as i128, scale(right.ty)),
         (Some(number), _) if is_number(right.ty) && is_number(left.ty) => against(op.swapped(), right, number as i128, scale(left.ty)),
         _ if is_number(left.ty) && is_number(right.ty) => {
@@ -1159,6 +1147,7 @@ pub fn common(left: Type, right: Type) -> Result<Type> {
         // Any text can stay what it is, but not all of it is JSON.
         (Type::Text, Type::Json) | (Type::Json, Type::Text) => Ok(Type::Text),
         (Type::List(left), Type::List(right)) => common(*left, *right).map(Type::list),
+        (Type::Interval(_), Type::Interval(_)) => Ok(Type::Interval(IntervalKind::Parts)),
         _ => {
             let (Some(l), Some(r)) = (digits(left), digits(right)) else { return unsupported(format!("choosing between {left} and {right}")) };
             let scale = l.1.max(r.1);
@@ -1167,8 +1156,18 @@ pub fn common(left: Type, right: Type) -> Result<Type> {
     }
 }
 
+/// Whether all of them are intervals, or null.
+fn are_intervals<'a>(values: impl IntoIterator<Item = &'a Expr>) -> bool {
+    let mut others = values.into_iter().filter(|value| !is_null(value)).peekable();
+    others.peek().is_some() && others.all(|value| is_interval(value.ty))
+}
+
 /// Gives values of different rows the same type, where text can be next to anything.
 pub fn same_type_in_rows(values: Vec<Expr>) -> Result<Vec<Expr>> {
+    if are_intervals(&values) {
+        let kind = intervals::common_kind(values.iter());
+        return values.into_iter().map(|value| intervals::as_kind(value, kind)).collect();
+    }
     let mut types = values.iter().filter(|value| !is_null(value) && !lists::fits_any(value)).map(|value| value.ty);
     let ty = types.next().or_else(|| values.iter().find(|value| !is_null(value)).map(|value| value.ty)).unwrap_or(values[0].ty);
     let ty = types.try_fold(ty, |a, b| if a == Type::Text || b == Type::Text { Ok(Type::Text) } else { common(a, b) })?;
@@ -1177,6 +1176,10 @@ pub fn same_type_in_rows(values: Vec<Expr>) -> Result<Vec<Expr>> {
 
 /// Gives all of these the same type. The ones that are missing become null.
 pub fn alternatives(values: Vec<Option<Expr>>) -> Result<Vec<Expr>> {
+    if are_intervals(values.iter().flatten()) {
+        let kind = intervals::common_kind(values.iter().flatten());
+        return values.into_iter().map(|value| value.map_or(Ok(Expr::null(Type::Interval(kind))), |value| intervals::as_kind(value, kind))).collect();
+    }
     // A list without any values can have any type as well.
     let mut types = values.iter().flatten().filter(|value| !is_null(value) && !lists::fits_any(value)).map(|value| value.ty);
     let is_there = |value: &&Expr| !is_null(value);
@@ -1198,6 +1201,7 @@ pub fn hash(values: Vec<Expr>) -> Result<Expr> {
     let number = |value: Expr| {
         let number = match value.ty {
             _ if is_null(&value) => Expr::null(Type::Int64),
+            intervals::PARTS => intervals::key(value).cast(Type::Int64),
             ty if ty.is_text() => {
                 let text = if lists::values_of(ty).is_some() { cast(value, Type::Text)? } else { value.as_text(Type::Text) };
                 Expr::of_text(TextFunction::LongHash, text)

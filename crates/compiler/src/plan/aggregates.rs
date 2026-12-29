@@ -121,7 +121,7 @@ impl Aggregate {
             Aggregate::Sum(Expr { ty: Type::Decimal { scale, .. }, .. }) => Type::Decimal { digits: 38, scale: *scale },
             Aggregate::LargeSum(Expr { ty: Type::Decimal { scale, .. }, .. }) => Type::LargeDecimal { digits: 38, scale: *scale },
             Aggregate::LargeSum(_) => unreachable!("it's only for decimals"),
-            Aggregate::Sum(Expr { ty: ty @ (Type::Float64 | Type::Interval), .. }) => *ty,
+            Aggregate::Sum(Expr { ty: ty @ (Type::Float64 | Type::Interval(_)), .. }) => *ty,
             Aggregate::CountRows | Aggregate::Count(_) | Aggregate::ApproximateCount { .. } | Aggregate::Sum(_) => Type::Int64,
             Aggregate::Average(_) | Aggregate::Spread { .. } | Aggregate::Pairs { .. } | Aggregate::Product(_) | Aggregate::Ranked { rank: Rank::Between(_), .. } => Type::Float64,
             Aggregate::Min(value) | Aggregate::Max(value) | Aggregate::Bits { of: value, .. } | Aggregate::Ranked { of: value, .. } | Aggregate::MostOften { of: value, .. } => value.ty,
@@ -185,7 +185,7 @@ impl Aggregate {
     pub fn can_be_subtracted(&self) -> bool {
         match self {
             Aggregate::CountRows | Aggregate::Count(_) => true,
-            Aggregate::Sum(value) | Aggregate::Average(value) => !value.ty.is_float() && value.ty != Type::Interval,
+            Aggregate::Sum(value) | Aggregate::Average(value) => !value.ty.is_float(),
             _ => false,
         }
     }

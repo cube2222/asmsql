@@ -167,6 +167,9 @@ fn random_periods() {
     println!("compared {compared} results");
 }
 
+/// One that's a single number, and one with several parts.
+const INTERVALS: [&str; 2] = ["s.to_time - s.from_time", "to_months(s.pages) + to_days(s.country)"];
+
 /// How many sessions were active in each minute, and other totals about them.
 #[test]
 fn totals_for_each_minute() {
@@ -219,6 +222,7 @@ fn totals_for_each_minute() {
                         format!("SELECT {keys}, m.label, count(s.pages), sum(s.pages), avg(s.pages), sum(s.price), avg(s.price) {from} GROUP BY m.label, {keys}"),
                         format!("SELECT {keys}, sum(s.bytes), avg(s.bytes), count(*) FILTER (WHERE s.pages > 20), sum(CASE WHEN s.pages < 10 THEN s.pages * 2 ELSE 0 END) {from} GROUP BY {keys} HAVING count(*) > 1"),
                         format!("SELECT count(*), max(n), sum(n), sum(total) FROM (SELECT {keys}, count(s.started) AS n, sum(s.pages + 1) AS total {from} AND s.pages > 0 GROUP BY {keys})"),
+                        format!("SELECT {keys}, {} {from} GROUP BY {keys}", INTERVALS.map(|interval| format!("sum(epoch_us({interval}))")).join(", ")),
                         // These need all pairs.
                         format!("SELECT {keys}, max(s.pages), count(DISTINCT s.country), sum(s.score) {from} GROUP BY {keys}"),
                     ]);
@@ -234,6 +238,9 @@ fn totals_for_each_minute() {
             }
         }
         let expected = expected(&setup, &queries);
+        // DuckDB has no sum of intervals.
+        let ours = |query: &String| INTERVALS.iter().fold(query.clone(), |query, interval| query.replace(&format!("sum(epoch_us({interval}))"), &format!("epoch_us(sum({interval}))")));
+        let queries: Vec<String> = queries.iter().map(ours).collect();
         for (name, mut engine) in engines(seed) {
             tables.iter().for_each(|(name, columns)| engine.add(*name, table(columns)));
             for (query, expected) in queries.iter().zip(&expected) {

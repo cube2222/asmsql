@@ -16,7 +16,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 The machine has 8 cores and 32 GB since 2026-12-28.
 
-**Running now:** [decimals with up to 38 digits](workdocs/large-decimals.md), [groups with a `LIMIT`](workdocs/first-groups.md), [joins by time](workdocs/joins-by-time.md), and intervals with parts, for [dates and times](workdocs/dates-and-times.md) (both step 10).
+**Running now:** [decimals with up to 38 digits](workdocs/large-decimals.md), [groups with a `LIMIT`](workdocs/first-groups.md), [joins by time](workdocs/joins-by-time.md), and `TIME_NS`, for [dates and times](workdocs/dates-and-times.md) (both step 10).
 
 **Features come first again.** (Kuba, 2026-12-29) What failed or was far too slow in Kuba's benchmark on 32 cores, with TPC-H and TPC-DS at scale factor 100, is done. What's left of it is only about speed, and waits for step 13, apart from groups with a `LIMIT`, which are nearly finished. The next run is on 2026-12-29 at about 21:30 UTC or later.
 
@@ -56,7 +56,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
 **After that, breadth comes first.** (Kuba, 2026-12-28) Of 33 common features that Claude tried, 32 don't work yet. Each step gets a design first.
 
 10. **The gaps for everyday queries:**
-    - [Dates and times](workdocs/dates-and-times.md): functions, time zones, formats, and the types for intervals and `TIME` work. Being built: intervals keep their months, days and hours separately, so that 26 hours stay 26 hours. (Kuba) After that comes `TIME_NS`, so that nanoseconds from Parquet files aren't cut. (Kuba) Left out are `to_char` for numbers and intervals, some of PostgreSQL's formats (`BC`, `RM`, `TZ`), formats and time zones from a column, and `TIMETZ`.
+    - [Dates and times](workdocs/dates-and-times.md): functions, time zones, formats, the type `TIME`, and intervals that keep their months, days and hours work. Being tested: `TIME_NS`, so that nanoseconds from Parquet files aren't cut. (Kuba) Left out are `to_char` for numbers and intervals, some of PostgreSQL's formats (`BC`, `RM`, `TZ`), formats and time zones from a column, `TIMETZ`, and Parquet's own type for intervals.
     - Aggregates are done: `arg_max`, `first`, `bool_and`, quantiles, `mode`, `corr`, bits and approximate counts, and "the latest row for each customer" with `row_number() = 1` or `DISTINCT ON` is a grouping now. Rare ones are left, such as `histogram`, `skewness`, `approx_top_k`, and quantiles in sliding frames.
     - Conveniences are done: names from the same `SELECT`, `SELECT * EXCLUDE`, `COLUMNS`, `GROUP BY ALL`, `generate_series`, `filename`, several statements in one call, views, `DESCRIBE`, and `EXPLAIN` in words.
     - [Joins by time](workdocs/joins-by-time.md): as-of joins, periods that overlap, and totals for each point in time work, such as how many sessions were active in each minute. In our measurements, they took between a quarter and a fiftieth of DuckDB's CPU time. They're in our benchmark as well, as `periods`. As-of joins by text are being built.
@@ -69,7 +69,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
     - Features that all three have and we don't.
     - A script tries them in all four engines, such as `scripts/semantics/compare.py`, and only shows where the others agree and we don't. Where we differ on purpose, it says why.
 12. **Files in and out:**
-    - `COPY TO` for Parquet, CSV and JSON, on all cores and with generated encoders.
+    - [`COPY TO`](workdocs/copy-to.md) for Parquet, CSV and JSON, on all cores and with generated encoders. Designed, and next for whoever is free.
     - Compressed CSV and JSON, folders such as `year=2024/`, and JSON files with one large array.
     - Planning queries over many S3 files with only a few of them, so that a `LIMIT` starts right away.
 13. **Faster and larger:**

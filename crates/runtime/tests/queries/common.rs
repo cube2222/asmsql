@@ -727,7 +727,7 @@ pub fn sql_type(ty: Type) -> String {
         Type::TimestampNs => "TIMESTAMP_NS".into(),
         Type::TimestampTz(_) => "TIMESTAMPTZ".into(),
         Type::TimestampTzNs(_) => "TIMESTAMPTZ_NS".into(),
-        Type::Interval => "INTERVAL".into(),
+        Type::Interval(_) => "INTERVAL".into(),
         Type::Time => "TIME".into(),
         Type::Decimal { digits, scale } | Type::LargeDecimal { digits, scale } => format!("DECIMAL({digits}, {scale})"),
         Type::Float32 => "FLOAT".into(),

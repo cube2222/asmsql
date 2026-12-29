@@ -143,7 +143,7 @@ pub fn convert(texts: &mut Texts, ty: Type) {
             source.f().place(has_time);
             timestamp(&mut source, at.fixed(), ty, true);
         }
-        Type::Text | Type::Json | Type::Interval | Type::List(_) | Type::LargeDecimal { .. } => unreachable!("these are strings, or never read"),
+        Type::Text | Type::Json | Type::Interval(_) | Type::List(_) | Type::LargeDecimal { .. } => unreachable!("these are strings, or never read"),
     }
 }
 

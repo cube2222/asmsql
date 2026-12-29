@@ -11,8 +11,8 @@
 //!
 //! With a list of fractions, the result is a list as well.
 
-use super::{expression::{Scope, distinct_and_order, expression, only_if, passes}, lists, sort_key, types, unsupported};
-use crate::{Aggregate, Bounds, Expr, ExprKind, Fraction, Rank, Result, Type};
+use super::{expression::{Scope, distinct_and_order, expression, only_if, passes}, intervals, lists, sort_key, types, unsupported};
+use crate::{Aggregate, Bounds, Expr, ExprKind, Fraction, Rank, Result, SortKey, Type};
 use sqlparser::ast::{self, FunctionArg, FunctionArgExpr};
 
 /// Which value it is.
@@ -110,7 +110,11 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, list: &ast::Functi
     if lists::values_of(value.ty).is_some() {
         return unsupported(format!("`{expr}`, because it's of {}", value.ty));
     }
-    let key = sort_key(value, &options)?;
+    if value.ty == intervals::PARTS && matches!(which, Which::MostOften) {
+        return unsupported(format!("`{expr}`, because intervals of the same length can look different"));
+    }
+    // The order of its bytes is the one of its length, so an interval is a key itself.
+    let key = SortKey { expr: value.clone(), ..sort_key(value, &options)? };
     let descending = key.descending;
     let filter = function.filter.as_ref().map(|filter| passes(filter, scope)).transpose()?;
     let value = only_if(filter.as_ref(), key.expr);

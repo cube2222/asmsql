@@ -9,7 +9,7 @@
 //! A subquery adds columns to the rows, such as its value, or whether it has a match. The columns before that keep their numbers, so
 //! what was resolved already stays right.
 
-use super::{numbers::Number, subqueries::{Context, Outer, Values}, tables::{Inputs, inner}, types, unnest::Repeated};
+use super::{intervals::grouped, numbers::Number, subqueries::{Context, Outer, Values}, tables::{Inputs, inner}, types, unnest::Repeated};
 use crate::{Aggregate, Expr, Facts, JoinInput, JoinKind, JoinTree, Origin, Plan, Query, Schema, Side, SortKey, Type, Unnested, WindowFunction, plan::Numbering};
 use sqlparser::ast;
 use std::cell::{Cell, RefCell};
@@ -194,12 +194,7 @@ impl Level {
         }
         let own = |expr: &Expr| expr.map_columns(&|column| kept.column(column).expect("it's a column of these rows"));
         let types: Vec<Type> = keys.iter().map(|key| key.ty).chain(aggregates.iter().map(|aggregate| aggregate.ty())).collect();
-        let groups = Plan::Aggregate {
-            input: Box::new(rows),
-            keys: keys.iter().map(own).collect(),
-            sets: vec![],
-            aggregates: aggregates.iter().map(|aggregate| aggregate.map(&own)).collect(),
-        };
+        let groups = grouped(context, rows, keys.iter().map(own).collect(), vec![], aggregates.iter().map(|aggregate| aggregate.map(&own)).collect());
         let query = context.add(Query::of_all(groups, &types));
         let mut inputs = self.next_inputs();
         let (columns, groups) = inputs.add_table(Origin::Query(query), context.schema_of(query));

@@ -9,7 +9,7 @@
 
 use super::{calendar::SingleDate, division::{divide, rounded_down}};
 use crate::{
-    Arithmetic, Bounds, ConstantText, DateFunction, SHORT_TEXT, Type,
+    Arithmetic, Bounds, ConstantText, DateFunction, IntervalKind, SHORT_TEXT, Type,
     calendar::DAY,
     decode_text::{AFTER, copy},
     text::{address, length, numbers_at},
@@ -198,11 +198,12 @@ impl<'a> TextWriter<'a> {
             Type::Date => self.date(number, bounds),
             Type::Timestamp => self.timestamp(number, 6),
             Type::TimestampNs => self.timestamp(number, 9),
-            Type::Interval => self.interval(number),
+            Type::Interval(IntervalKind::Time) => self.hours(number),
+            Type::Interval(kind) if kind != IntervalKind::Parts => self.interval(number),
             Type::Time => self.time_of_day(number),
             Type::TimestampTz(_) | Type::TimestampTzNs(_) => unreachable!("they are put together from a local time and its offset"),
             Type::Float32 | Type::Float64 => self.float(number, ty),
-            Type::Text | Type::Json | Type::List(_) | Type::LargeDecimal { .. } => unreachable!("text has two numbers"),
+            Type::Text | Type::Json | Type::List(_) | Type::Interval(_) | Type::LargeDecimal { .. } => unreachable!("text has two numbers"),
         }
         self.present = None;
     }
@@ -484,27 +485,12 @@ impl<'a> TextWriter<'a> {
         let day = f.constant::<X>(DAY as u64);
         let days = divide(f, size, DAY as u64);
         let time = f.msub_x(days, day, size);
-        let has_days = f.compare_x(days, Cond::Ne, zero);
         let (is_long, is_whole) = (f.compare_x(time, Cond::Ne, zero), f.compare_x(days, Cond::Eq, zero));
         let has_time = f.orr_x(is_long, is_whole);
-        let has_both = f.and_x(has_days, is_long);
-        let has_more = f.compare_x_imm(days, Cond::Ne, 1);
-        let [has_days, has_time] = [has_days, has_time].map(|has| {
-            let has = around.map_or(has, |around| f.and_x(has, around));
-            f.variable(has)
-        });
+        let has_time = around.map_or(has_time, |around| f.and_x(has_time, around));
+        let has_time = f.variable(has_time);
 
-        self.present = Some(has_days);
-        self.minus(is_negative);
-        let (all, last) = (digits_of(self.f, days, POWERS[16] - 1), self.f.constant::<X>(lane(15)));
-        self.without_zeros(all, last);
-        let f = &mut *self.f;
-        // With the last letter only if there are several, and with a space if something comes after it.
-        let (name, len) = (f.constant::<B16>(from_fn(|i| b" days".get(i).copied().unwrap_or(0))), f.constant::<X>(4));
-        let len = f.add_x(len, has_more);
-        self.write(name, len);
-        let space = self.f.constant::<B16>([b' '; 16]);
-        self.write(space, has_both);
+        self.counted([is_negative, days], b" days", is_long);
 
         self.present = Some(has_time);
         self.minus(is_negative);
@@ -529,6 +515,78 @@ impl<'a> TextWriter<'a> {
         let len = f.select_x(zeros, Cond::AboveEq, most, without, len);
         self.write(bytes, len);
         self.present = around;
+    }
+
+    /// How many of something there are, given whether that's negative, and its size. Nothing if it's 0. The last letter of the name is only there if there are several, and there's a
+    /// space if something comes after it.
+    fn counted(&mut self, [is_negative, size]: [Val<X>; 2], name: &[u8], has_more: Val<X>) {
+        let around = self.present;
+        let f = &mut *self.f;
+        let zero = f.constant::<X>(0);
+        let is_there = f.compare_x(size, Cond::Ne, zero);
+        let is_there = around.map_or(is_there, |around| f.and_x(is_there, around));
+        self.present = Some(f.variable(is_there));
+        self.minus(is_negative);
+        let (all, last) = (digits_of(self.f, size, POWERS[16] - 1), self.f.constant::<X>(lane(15)));
+        self.without_zeros(all, last);
+        let f = &mut *self.f;
+        let are_several = f.compare_x_imm(size, Cond::Ne, 1);
+        let (bytes, len) = (f.constant::<B16>(from_fn(|i| name.get(i).copied().unwrap_or(0))), f.constant::<X>(name.len() as u64 - 1));
+        let len = f.add_x(len, are_several);
+        self.write(bytes, len);
+        let space = self.f.constant::<B16>([b' '; 16]);
+        self.write(space, has_more);
+        self.present = around;
+    }
+
+    /// Months, days and microseconds, such as `1 year 2 months -3 days 26:00:00`. What's 0 is left out, unless all of it is.
+    pub fn interval_parts(&mut self, [months, days, micros]: [Val<X>; 3]) {
+        let f = &mut *self.f;
+        let zero = f.constant::<X>(0);
+        let [months, days] = [months, days].map(|count| [f.lsr_x(count, 63), f.abs_x(count)]);
+        let (years, twelve) = (divide(f, months[1], 12), f.constant::<X>(12));
+        let rest = f.msub_x(years, twelve, months[1]);
+        let [has_years, has_months, has_days, has_time] = [years, rest, days[1], micros].map(|count| f.compare_x(count, Cond::Ne, zero));
+        let after_months = f.orr_x(has_days, has_time);
+        let after_years = f.orr_x(has_months, after_months);
+        let has_any = f.orr_x(has_years, after_years);
+        let is_nothing = f.compare_x(has_any, Cond::Eq, zero);
+        let shows_time = f.orr_x(has_time, is_nothing);
+        let (shows_time, micros) = (f.variable(shows_time), f.variable(micros));
+        self.counted([months[0], years], b" years", after_years);
+        self.counted([months[0], rest], b" months", after_months);
+        self.counted(days, b" days", has_time);
+        self.present = Some(shows_time);
+        self.hours(micros);
+        self.present = None;
+    }
+
+    /// A number of microseconds as nothing but time, such as `-26:03:04.5`. There are at least two digits for the hours.
+    fn hours(&mut self, number: Var<X>) {
+        let f = &mut *self.f;
+        let (is_negative, size) = (f.lsr_x(number, 63), f.abs_x(number));
+        let mut split = |number: Val<X>, by: u64| {
+            let quotient = divide(f, number, by);
+            let one = f.constant::<X>(by);
+            (quotient, f.msub_x(quotient, one, number))
+        };
+        let (hours, rest) = split(size, 3600 * POWERS[6]);
+        let (minutes, micros) = split(rest, 60 * POWERS[6]);
+        let one_minute = f.constant::<X>(POWERS[8]);
+        let low = f.madd_x(minutes, one_minute, micros);
+        let (hours, low) = (f.variable(hours), f.variable(low));
+        self.minus(is_negative);
+        let (all, last_two) = (digits_of(self.f, hours.fixed(), POWERS[16] - 1), self.f.constant::<X>(lane(14)));
+        self.without_zeros(all, last_two);
+        let f = &mut *self.f;
+        let digits = digits_of(f, low.fixed(), POWERS[10] - 1);
+        let bytes = in_form(f, digits, b":00:00.000000", 0);
+        // Not all of the zeros at the end count.
+        let zeros = zeros_after(f, digits);
+        let (all, most, without) = (f.constant::<X>(13), f.constant::<X>(6), f.constant::<X>(6));
+        let len = f.sub_x(all, zeros);
+        let len = f.select_x(zeros, Cond::AboveEq, most, without, len);
+        self.write(bytes, len);
     }
 
     /// With as few digits as it takes to get the same float back, and as close to it as possible. This starts new blocks.

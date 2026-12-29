@@ -7,7 +7,7 @@
 
 It needs the data from `scripts/standard/data.sh`, the engines in `local/tools/bin`, and `sqlasm` from `cargo build --release`.
 
-Each query first runs once in a process of its own, with a time limit. Then a second process runs it again a few times, and the best and the median of these count. All
+Each query first runs once in a process of its own, with a time limit. Then a second process runs it again a few times, and the best and the median of these count, unless the first run took longer than a minute. All
 engines have the same limit of memory. Times go to a file with tabs, one line for each query and engine, and a query that's in there already isn't run again. So the
 benchmark can go on after it was stopped.
 """
@@ -155,6 +155,8 @@ def once(engine, tables, sql, limit, show=False, cores=None):
 
 def measure(engine, tables, sql, limit, cores):
     first = once(engine, tables, sql, limit, cores=cores)[0][0]
+    if first > 60_000:
+        return first, first, 1
     # As in `cargo bench`: fewer runs for long queries, and at least 0.1 s of warm-up in the new process.
     runs, warmups = (3 if first > 1000 else 9), math.ceil(100 / max(first, 1))
     found = execute(engine, tables, sql, warmups + runs, limit * (warmups + runs), cores=cores)[0][warmups:]

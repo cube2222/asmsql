@@ -29,7 +29,7 @@ DuckDB and DataFusion then calculate with 128 bits everywhere behind a sum, also
 
 ## How they're stored
 
-There are two kinds of decimals, and the kind is a part of the type, as for [intervals](dates-and-times.md):
+There are two kinds of decimals, and the kind is a part of the type, as for [intervals](../research/20261228-dates-and-times.md#intervals):
 
 | Kind | Stored as | When |
 |---|---|---|

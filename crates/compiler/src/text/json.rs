@@ -10,7 +10,8 @@
 //!
 //! A path can also lead to several values, such as `$.y.list[*]`. Then the result is a [list](crate::lists) of them.
 //!
-//! `find.rs` has the kernel, `collect.rs` what it does for several values, `items.rs` the one that makes a row of each value in an array, `check.rs` the one that checks whether a text is JSON at all, and `parse.rs` simple versions of both.
+//! `find.rs` has the kernel, `collect.rs` what it does for several values, and `truth.rs` for conditions. `items.rs` has the one that makes a row of each value in an array, and
+//! `walk.rs` what it shares with `collect.rs`. `check.rs` checks whether a text is JSON at all, and `parse.rs` has simple versions of everything.
 
 pub mod change;
 mod check;
@@ -22,6 +23,8 @@ mod find;
 pub mod items;
 mod parse;
 pub mod string;
+mod truth;
+mod walk;
 
 use super::{Text, TextWork, WorkSize};
 use crate::{Type, lines::Converter};
@@ -52,11 +55,6 @@ impl Step {
     /// Whether it can lead to any number of values.
     fn is_several(&self) -> bool {
         matches!(self, Step::Values(_) | Step::Everything | Step::Filter(_))
-    }
-
-    /// Whether only the simple version can do it.
-    fn has_no_kernel(&self) -> bool {
-        matches!(self, Step::Everything | Step::Filter(_))
     }
 
     /// Whether it needs the value where the whole path starts.
@@ -105,6 +103,10 @@ pub enum Form {
     Is(Shape),
     /// The keys of an object as a list. For an array, it's the places of the values if arrays count, and everything else has none.
     Keys(Shape),
+    /// Whether the path leads to any value at all. It's only for paths that can lead to several, and there has to be a condition in it.
+    Some,
+    /// Whether the condition at the end of the path is true, which is one [on its own](Filter::alone). If that's unknown, it's as if there was no value.
+    Holds,
 }
 
 /// What a function makes of a text.
@@ -146,6 +148,7 @@ impl JsonFunction {
             Form::Cast(ty) => ty,
             Form::Whole | Form::Length => Type::Int64,
             Form::Is(_) => Type::Boolean,
+            Form::Some | Form::Holds => return Type::Boolean,
             Form::Keys(_) => Type::list(Type::Text),
         };
         if self.has_several() { Type::list(ty) } else { ty }
@@ -156,9 +159,23 @@ impl JsonFunction {
         self.path.iter().any(Step::is_several)
     }
 
-    /// Whether it makes a list, for which it needs a kernel of its own.
     pub fn makes_list(&self) -> bool {
         matches!(self.ty(), Type::List(_))
+    }
+
+    /// Whether it needs a kernel of its own, which goes through more than one value.
+    pub fn is_alone(&self) -> bool {
+        self.makes_list() || self.has_several()
+    }
+
+    /// Whether only the simple version can do it. There can be a single condition in a path, and what comes after that has to be a single value.
+    fn has_no_kernel(&self) -> bool {
+        let Some(place) = self.path.iter().position(|step| matches!(step, Step::Everything | Step::Filter(_))) else { return false };
+        let after = &self.path[place + 1..];
+        match &self.path[place] {
+            Step::Filter(filter) => filter.checks().is_none() || after.iter().any(Step::is_several) || matches!(after.first(), Some(Step::Position(_))),
+            _ => true,
+        }
     }
 
     /// Both functions together, if the other one takes the result of this one, which has to be JSON. `None` if it needs to know where that starts.
@@ -185,7 +202,9 @@ impl JsonFunction {
     /// The memory that the kernel reads apart from its input.
     pub fn memory(&self) -> Vec<Range<usize>> {
         let of_zone = if let Form::Cast(ty) = self.form && let Some(zone) = ty.zone() { zone.memory() } else { vec![] };
-        [&crate::lines::json::memory()[..], &Converter::memory(), &convert::memory(), &find::memory(), &of_zone].concat()
+        let checks = self.path.iter().filter_map(|step| if let Step::Filter(filter) = step { filter.checks() } else { None });
+        let constants: Vec<_> = checks.flat_map(|checks| checks.memory()).collect();
+        [&crate::lines::json::memory()[..], &Converter::memory(), &convert::memory(), &find::memory(), &of_zone, &constants].concat()
     }
 
     /// Writes the result for a text that the kernel leaves out.

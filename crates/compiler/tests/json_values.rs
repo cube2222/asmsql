@@ -3,7 +3,7 @@
 use backend::{Function, Kernel, Pool};
 use compiler::{
     JsonFunction, JsonRecord, TEXT_SLACK, Text, TextFn, TextFunction, TextWork, Type, Zone, error_bytes,
-    json_values::{Form, Found, InLine, MISSING, MOST_TOGETHER, Shape, Step, find_kernel, is_valid, items::{self, ItemsFn, ItemsState, JsonItems}, path},
+    json_values::{Filter, Form, Found, InLine, MISSING, MOST_TOGETHER, Shape, Step, find_kernel, is_valid, items::{self, ItemsFn, ItemsState, JsonItems}, path},
     lists::{Item, list_of},
     run_text,
 };
@@ -159,6 +159,12 @@ impl Node {
             nodes = next;
         }
         Some(nodes)
+    }
+
+    /// Whether any object in it has a key twice.
+    fn has_same_keys(&self) -> bool {
+        let has_two = |values: &[(String, Node)]| values.iter().enumerate().any(|(i, (key, _))| values[..i].iter().any(|(other, _)| other == key));
+        matches!(&self.values, Values::Object(values) if has_two(values)) || self.parts(Shape::Either).iter().any(|(_, value)| value.has_same_keys())
     }
 
     /// Whether a key comes twice, in different spellings. Then the usual one counts, and not the first one.
@@ -458,6 +464,118 @@ fn several_values() {
         }
     }
     assert!(found > 1000 && left_out > 100, "{found} and {left_out}");
+}
+
+/// A condition that's often true for some of these values, but false or unknown for others.
+fn condition(nodes: &[&Node], depth: usize, random: &mut Random) -> String {
+    if depth > 0 {
+        let [a, b] = [(); 2].map(|()| condition(nodes, depth - 1, random));
+        return match random.below(7) {
+            0 => format!("{a} && {b}"),
+            1 => format!("{a} || {b}"),
+            2 => format!("({a} || {b}) && {a}"),
+            3 => format!("!({a})"),
+            4 => format!("({a}) is unknown"),
+            _ => a,
+        };
+    }
+    let (mut path, mut keys, mut current) = (String::from("@"), vec![], Some(nodes[random.below(nodes.len())]));
+    while random.below(4) > 0 && keys.len() < 3 {
+        let key = match current.map(|node| &node.values) {
+            Some(Values::Object(values)) if !values.is_empty() => values[random.below(values.len())].0.clone(),
+            _ if random.below(4) == 0 => random.pick(&KEYS).to_string(),
+            _ => break,
+        };
+        path += &format!(".\"{}\"", key.replace('\\', "\\\\").replace('"', "\\\""));
+        keys.push(Step::Key(key[..].into()));
+        current = current.and_then(|node| node.get(&keys[keys.len() - 1]));
+    }
+    // What another one has there.
+    let other = keys.iter().try_fold(nodes[random.below(nodes.len())], |node, key| node.get(key));
+    let other = other.filter(|node| random.below(3) > 0 && matches!(node.values, Values::None)).or(current.filter(|node| matches!(node.values, Values::None)));
+    let constant = match other {
+        Some(node) if random.below(5) > 0 => node.text.clone(),
+        _ => random.pick(&["1", "2.5", "-12.5", "9007199254740993", "1e400", "null", "true", "false", "\"\"", "\"key\"", "\"a somewhat longer text\""]).to_string(),
+    };
+    let op = random.pick(&["==", "==", "!=", "<>", "<", "<=", ">", ">="]);
+    match random.below(12) {
+        0 => format!("exists({path})"),
+        1 | 2 => {
+            let plain = other.filter(|node| node.text.starts_with('"')).and_then(|node| node.plain.clone()).unwrap_or("key".into());
+            let start: String = plain.chars().take(random.below(20)).collect();
+            format!("{path} starts with {}", string(&start, false, random))
+        }
+        3 => format!("{constant} {op} {path}"),
+        4 if random.below(3) == 0 => format!("{path} {op} @.key"),
+        _ => format!("{path} {op} {constant}"),
+    }
+}
+
+/// A function with a condition in its path, or one that says whether it's true.
+fn with_condition(nodes: &[Node], random: &mut Random) -> JsonFunction {
+    let mut steps = some_path(nodes, random);
+    steps.truncate(random.pick(&[0, 0, 0, 1, 1, 2]));
+    let holds = random.below(4) == 0;
+    if !holds && random.below(4) > 0 {
+        steps.push(Step::Values(Shape::Array));
+    }
+    let mut about: Vec<&Node> = nodes.iter().filter_map(|node| node.all(&steps)).flatten().collect();
+    if about.is_empty() {
+        about = nodes.iter().collect();
+    }
+    let depth = random.pick(&[0, 0, 1, 2]);
+    let text = condition(&about, depth, random);
+    if holds {
+        let filter = Filter::alone(&text.replace('@', "$")).unwrap_or_else(|reason| panic!("{text}: {reason}"));
+        steps.push(Step::Filter(filter.into()));
+        return JsonFunction { path: steps.into(), form: Form::Holds };
+    }
+    steps.extend(path(&format!("$ ? ({text})")).unwrap_or_else(|reason| panic!("{text}: {reason}")));
+    if random.below(3) == 0 {
+        steps.push(Step::Key(random.pick(&KEYS).into()));
+        steps.extend((random.below(4) == 0).then_some(Step::Position(0)));
+    }
+    JsonFunction { path: steps.into(), form: random.pick(&[Form::Json, Form::Text, Form::Some]) }
+}
+
+/// Paths with conditions, compared with the simple version. That one is compared with other engines in the tests of whole queries.
+#[test]
+fn conditions() {
+    let mut random = Random(12);
+    let (mut found, mut left_out, mut all) = (0, 0, 0);
+    for round in 0..4000 {
+        let (escapes, is_damaged) = (round % 4 == 0, round % 5 == 0);
+        let nodes: Vec<Node> = (0..1 + random.below(20)).map(|_| node(random.pick(&[1, 2, 2, 3, 5]), escapes, &mut random)).collect();
+        let strings: Vec<Vec<u8>> = nodes.iter().map(|node| format!("{}{}{}", space(&mut random), node.text, space(&mut random)).into_bytes()).collect();
+        let function = with_condition(&nodes, &mut random);
+        let compiled = Compiled::new(TextFunction::Json(function.clone()));
+        if is_damaged {
+            let strings: Vec<Vec<u8>> = strings.iter().map(|string| damage(string, &mut random)).collect();
+            compiled.found(&strings, true, &mut random);
+        }
+        let (results, unusual) = compiled.found(&strings, round % 3 == 0, &mut random);
+        if round % 3 == 0 && !escapes {
+            (left_out, all) = (left_out + unusual, all + strings.len());
+        }
+        for ((node, string), result) in nodes.iter().zip(&strings).zip(&results) {
+            if node.text.contains("\\u") && node.has_same_keys() {
+                continue;
+            }
+            let expected = function.apply(string);
+            assert_eq!(result[0], expected, "{function:?} of {}", String::from_utf8_lossy(string));
+            found += ![Found::Nothing, Found::Number(0), Found::Text(vec![0; 4])].contains(&expected) as usize;
+        }
+
+        // The same right in the lines of a file.
+        let lines: Vec<Option<Vec<u8>>> = nodes.iter().map(|node| (random.below(10) > 0).then(|| (node.text.replace('\n', " ") + ", \"key\": [5]}").into_bytes())).collect();
+        let results = InLines::new(&lines, &mut random).find(std::slice::from_ref(&function), round % 6 == 0);
+        for (node, (line, result)) in nodes.iter().zip(lines.iter().zip(&results)).filter(|(node, _)| !node.text.contains("\\u") || !node.has_same_keys()) {
+            if let (Some(line), Some(result)) = (line, result) {
+                assert_eq!(result[0], function.apply(node.text.replace('\n', " ").as_bytes()), "{function:?} of {}", String::from_utf8_lossy(line));
+            }
+        }
+    }
+    assert!(found > 2000 && left_out * 2 < all, "{found} found, and {left_out} of {all} left out");
 }
 
 /// The same right in the lines of a file, also if these are broken.

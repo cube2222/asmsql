@@ -11,12 +11,12 @@
 //!
 //! Values that are written in an unusual way are left to the [simple version](ItemsState::do_unusual), one by one.
 
-use super::{Form, Found, JsonFunction, MISSING, Shape, Step, find::{Level, Node, Texts}, parse::{first_value, value_at}};
+use super::{Form, Found, JsonFunction, MISSING, Shape, Step, find::{Node, Texts}, parse::{first_value, value_at}};
 use crate::{
     Expr, ExprKind, Text, TextFunction, TextWork,
     text::{TextVars, length, parse, text_at},
 };
-use backend::{Builder, Cond, Function, Label, P, Val, Var, X};
+use backend::{Builder, Cond, Function, P, Val, Var, X};
 use std::{array::from_fn, mem::offset_of, ops::Range, sync::Arc};
 
 /// What the rows are.
@@ -184,7 +184,7 @@ pub fn kernel(items: &JsonItems) -> Function {
     let strings = f.ldr_p(work, offset_of!(TextWork, strings));
     let strings = f.variable(strings);
     let [at, end, start, strings_before]: [Var<P>; 4] = from_fn(|_| f.uninitialized());
-    let [next_row, row_done, is_unusual, resumed, first, item, stop, done] = from_fn(|_| f.label());
+    let [next_row, row_done, resumed, first, stop, done] = from_fn(|_| f.label());
 
     f.place(next_row);
     f.branch_x(output.row, Cond::AboveEq, rows, done);
@@ -201,35 +201,79 @@ pub fn kernel(items: &JsonItems) -> Function {
     let known = f.distance(resume, zero);
     f.branch_not_zero(known, resumed);
 
-    let mut code = Code { count: items.functions().len(), output, start, strings_before, texts: Texts::within(f, [work, strings, records, at, end], items.functions().len(), [row_done, is_unusual]) };
+    let mut walk = Texts::within(f, [work, strings, records, at, end], items.functions().len(), [row_done, stop]);
+    let f = &mut walk.f;
+    // If it's unusual before the first value, nobody has looked at this row yet.
+    let zero = f.constant::<P>(0);
+    f.set(start, zero);
+    f.set(strings_before, strings.fixed());
     // Without anything in it, it stands for a null.
-    code.set_start(None);
-    let left = code.texts.f.distance(end, at);
-    code.texts.f.branch_zero(left, row_done);
-    code.texts.skip_spaces();
-    code.texts.missing = is_unusual;
-    code.texts.enter(b'[');
-    code.texts.missing = row_done;
-    code.texts.skip_spaces();
-    let byte = code.texts.f.ldrb(at, 0);
-    code.texts.f.branch_x_imm(byte, Cond::Eq, b']' as usize, row_done);
-    code.texts.f.jump(first);
+    let left = f.distance(end, at);
+    f.branch_zero(left, row_done);
+    walk.skip_spaces();
+    walk.missing = stop;
+    walk.enter(b'[');
+    walk.missing = row_done;
+    walk.skip_spaces();
+    let f = &mut walk.f;
+    let byte = f.ldrb(at, 0);
+    f.branch_x_imm(byte, Cond::Eq, b']' as usize, row_done);
+    f.jump(first);
 
-    let f = &mut code.texts.f;
     f.place(resumed);
     f.set(at, resume.fixed());
     let zero = f.constant::<P>(0);
     f.set(resume, zero);
     f.place(first);
-    f.place(item);
-    code.set_start(Some(at));
-    code.texts.f.branch_zero(output.room, stop);
+    let (count, start_value) = (items.functions().len(), |texts: &mut Texts| {
+        texts.f.set(start, at.fixed());
+        texts.f.set(strings_before, strings.fixed());
+        texts.f.branch_zero(output.room, stop);
+    });
     match items {
-        JsonItems::All { functions, with_items } => code.all(&Node::new(functions), *with_items, item, stop),
-        JsonItems::Found { keys, form } => code.found(&Node::new(&[JsonFunction { path: keys.clone(), form: *form }]), item, stop),
+        JsonItems::All { functions, with_items } => {
+            let at_start = |texts: &mut Texts| {
+                start_value(texts);
+                // Without any results so far.
+                let (zero, nowhere) = (texts.f.constant::<X>(0), texts.f.constant::<X>(MISSING));
+                (0..count).for_each(|number| texts.f.stp_x(zero, nowhere, records, number * size_of::<Text>()));
+            };
+            let at_end = |texts: &mut Texts| {
+                let f = &mut texts.f;
+                let item = with_items.then(|| {
+                    let len = f.distance(at, start);
+                    text_at(f, len, start.fixed())
+                });
+                output.add(f, item);
+                if count > 0 {
+                    let after = f.add_bytes(records, count * size_of::<Text>());
+                    f.set(records, after);
+                }
+            };
+            walk.each_item(&Node::new(functions), at_start, at_end);
+        }
+        // The rows are the values themselves.
+        JsonItems::Found { keys, form } if keys.is_empty() => {
+            let (next, after) = (walk.f.place_here(), walk.f.uninitialized());
+            start_value(&mut walk);
+            let added = walk.f.label();
+            // If the text is broken, and the value never ends, nothing comes after it.
+            walk.f.set(after, end.fixed());
+            (walk.missing, walk.after) = (added, Some(after));
+            walk.add_row(output, *form);
+            walk.missing = row_done;
+            walk.f.place(added);
+            walk.f.set(at, after.fixed());
+            walk.to_next();
+            walk.f.jump(next);
+        }
+        JsonItems::Found { keys, form } => {
+            walk.output = Some(output);
+            walk.each_item(&Node::new(&[JsonFunction { path: keys.clone(), form: *form }]), start_value, |_| {});
+        }
     }
 
-    let Code { texts: Texts { mut f, .. }, .. } = code;
+    let mut f = walk.f;
     f.place(row_done);
     let after = f.add_x_imm(output.row, 1);
     f.set(output.row, after);
@@ -239,7 +283,6 @@ pub fn kernel(items: &JsonItems) -> Function {
     let zero = f.constant::<P>(0);
     f.set(start, zero);
     f.set(strings_before, strings.fixed());
-    f.place(is_unusual);
     f.place(stop);
     f.str_p(start, state, offset_of!(ItemsState, at));
     f.str_x(output.row, state, offset_of!(ItemsState, row));
@@ -250,158 +293,6 @@ pub fn kernel(items: &JsonItems) -> Function {
     let written = f.sub_x(most, output.room);
     f.ret(written);
     f.finish()
-}
-
-struct Code {
-    texts: Texts,
-    output: Output,
-    /// Where the current value starts, or null if it isn't one of an array. And where new strings went before it.
-    start: Var<P>,
-    strings_before: Var<P>,
-    /// How many functions there are.
-    count: usize,
-}
-
-impl Code {
-    fn set_start(&mut self, at: Option<Var<P>>) {
-        let f = &mut self.texts.f;
-        let start = at.map_or_else(|| f.constant::<P>(0), Var::fixed);
-        f.set(self.start, start);
-        f.set(self.strings_before, self.texts.strings.fixed());
-    }
-
-    /// Without any results so far.
-    fn start_record(&mut self) {
-        let f = &mut self.texts.f;
-        let (zero, nowhere) = (f.constant::<X>(0), f.constant::<X>(MISSING));
-        (0..self.count).for_each(|number| f.stp_x(zero, nowhere, self.texts.results, number * size_of::<Text>()));
-    }
-
-    /// Adds the row of a value of the array, which ends here.
-    fn add(&mut self, with_item: bool) {
-        let f = &mut self.texts.f;
-        let item = with_item.then(|| {
-            let len = f.distance(self.texts.at, self.start);
-            text_at(f, len, self.start.fixed())
-        });
-        self.output.add(f, item);
-        if self.count > 0 {
-            let after = f.add_bytes(self.texts.results, self.count * size_of::<Text>());
-            f.set(self.texts.results, after);
-        }
-    }
-
-    /// Goes from the end of a value to the start of the next one, or to the next row.
-    fn to_next(&mut self) {
-        let row_done = self.texts.missing;
-        self.texts.skip_spaces();
-        let byte = self.texts.f.ldrb(self.texts.at, 0);
-        self.texts.f.branch_x_imm(byte, Cond::Ne, b',' as usize, row_done);
-        self.texts.go_on(1);
-        self.texts.skip_spaces();
-    }
-
-    /// Everything from the start of a value on, for [`JsonItems::All`]. Goes on at `item` with the next value, unless there's a faster way, or at `stop` if there's no room.
-    fn all(&mut self, node: &Node, with_items: bool, item: Label, stop: Label) {
-        let other = self.texts.f.label();
-        self.start_record();
-        if !node.keys.is_empty() {
-            let [ended, is_complete] = from_fn(|_| self.texts.f.label());
-            let byte = self.texts.f.ldrb(self.texts.at, 0);
-            self.texts.f.branch_x_imm(byte, Cond::Ne, b'{' as usize, other);
-            self.texts.go_on(1);
-            let level = Level::new(&mut self.texts.f);
-            self.texts.start_object(&level, node.keys.len());
-            let next_place = self.texts.each_key(&level, &node.keys, ended, None);
-
-            self.end_object(&level, node, ended, is_complete);
-            self.add(with_items);
-            self.to_next();
-            self.next_object(&level, node.keys.len(), next_place, item, stop);
-        }
-        self.texts.f.place(other);
-        self.skip_other();
-        self.add(with_items);
-        self.to_next();
-        self.texts.f.jump(item);
-    }
-
-    /// If another object starts here, and still in the current block, everything about it is known already. For all others, this goes to `item`.
-    fn next_object(&mut self, level: &Level, keys: usize, next_place: Label, item: Label, stop: Label) {
-        self.set_start(Some(self.texts.at));
-        self.texts.f.branch_zero(self.output.room, stop);
-        let f = &mut self.texts.f;
-        let byte = f.ldrb(self.texts.at, 0);
-        f.branch_x_imm(byte, Cond::Ne, b'{' as usize, item);
-        let place = f.distance(self.texts.at, level.at);
-        f.branch_x_imm(place, Cond::AboveEq, 64, item);
-        // Behind the bracket. The places before it are done.
-        let before = f.constant::<X>(u64::MAX - 1);
-        let after = f.lsl_x_by(before, place);
-        let places = f.orr_x(level.opening, level.closing);
-        let places = f.orr_x(places, level.others);
-        let places = f.and_x(places, after);
-        f.set(level.places, places);
-        let (one, all) = (f.mov_x_imm(1), f.constant::<X>((1 << keys) - 1));
-        f.set(level.depth, one);
-        f.set(level.remaining, all);
-        f.set(level.start, self.texts.at.fixed());
-        self.start_record();
-        self.texts.f.jump(next_place);
-    }
-
-    /// The same for [`JsonItems::Found`].
-    fn found(&mut self, node: &Node, item: Label, stop: Label) {
-        if let Some((form, _)) = node.only_form() {
-            // The rows are the values themselves.
-            let (after, next) = (self.texts.f.uninitialized(), self.texts.f.label());
-            let row_done = std::mem::replace(&mut self.texts.missing, next);
-            (self.texts.output, self.texts.after) = (Some(self.output), Some(after));
-            // If the text is broken, and the value never ends, nothing comes after it.
-            self.texts.f.set(after, self.texts.end.fixed());
-            self.texts.add_row(self.output, form);
-            (self.texts.output, self.texts.after, self.texts.missing) = (None, None, row_done);
-            self.texts.f.place(next);
-            self.texts.f.set(self.texts.at, after.fixed());
-            self.to_next();
-            return self.texts.f.jump(item);
-        }
-        let [other, ended, is_complete] = from_fn(|_| self.texts.f.label());
-        let byte = self.texts.f.ldrb(self.texts.at, 0);
-        self.texts.f.branch_x_imm(byte, Cond::Ne, b'{' as usize, other);
-        self.texts.go_on(1);
-        let level = Level::new(&mut self.texts.f);
-        self.texts.start_object(&level, node.keys.len());
-        self.texts.output = Some(self.output);
-        let next_place = self.texts.each_key(&level, &node.keys, ended, None);
-        self.texts.output = None;
-        self.end_object(&level, node, ended, is_complete);
-        self.to_next();
-        self.next_object(&level, node.keys.len(), next_place, item, stop);
-        self.texts.f.place(other);
-        self.skip_other();
-        self.to_next();
-        self.texts.f.jump(item);
-    }
-
-    /// Goes behind an object that ends here. If it doesn't have all keys, they may be written in another way.
-    fn end_object(&mut self, level: &Level, node: &Node, ended: Label, is_complete: Label) {
-        let f = &mut self.texts.f;
-        f.place(ended);
-        let after = f.add_p_imm(level.place, 1);
-        f.set(self.texts.at, after);
-        f.branch_zero(level.remaining, is_complete);
-        let row_done = std::mem::replace(&mut self.texts.missing, is_complete);
-        self.texts.look_for_escaped_keys(level, &node.keys);
-        self.texts.missing = row_done;
-        self.texts.f.place(is_complete);
-    }
-
-    /// Goes behind a value that isn't an object.
-    fn skip_other(&mut self) {
-        let [_, end] = self.texts.range(Form::Json);
-        self.texts.f.set(self.texts.at, end.fixed());
-    }
 }
 
 /// Fills as many rows as there's room for, or fewer if these were the last ones. Returns how many there are. If it `fails`, something that isn't an array is an

@@ -6,11 +6,11 @@
 
 use super::{find::Texts, parse::unescaped};
 use crate::{
-    Type, float_order,
+    Comparison, Type, float_order,
     lines::{Source, dates::{date, time, timestamp}, ends, numbers, others_before, whole_number},
     parse_text,
 };
-use backend::{B16, BitRange, Builder, Cond, Mask, P, Val, Var, X};
+use backend::{B16, BitRange, Builder, Cond, D2, Label, Mask, P, Val, Var, X};
 use std::ops::Range;
 
 /// The value as another type, given its text without spaces around it. `None` if it can't be converted, which null can't be either.
@@ -82,6 +82,8 @@ struct Values<'t> {
     texts: &'t mut Texts,
     /// Whether it's a string, as 0 or 1.
     quoted: Var<X>,
+    /// If a float is only compared with another one, where to go on if that's true.
+    compares: Option<(Comparison, f64, Label)>,
 }
 
 impl Source for Values<'_> {
@@ -108,6 +110,20 @@ impl Source for Values<'_> {
     fn finish(&mut self, value: Val<X>, is_usual: Val<X>, _: Type) {
         let unusual = self.texts.unusual;
         self.texts.f.branch_zero(is_usual, unusual);
+        if let Some((op, constant, yes)) = self.compares {
+            let f = &mut self.texts.f;
+            let (value, constant) = (f.fmov_d_x(value).cast(), f.constant::<D2>([constant.to_bits(); 2]));
+            let hits = match op {
+                Comparison::Eq | Comparison::Ne => f.fcmeq_2d(value, constant),
+                Comparison::Gt => f.fcmgt_2d(value, constant),
+                Comparison::Ge => f.fcmge_2d(value, constant),
+                Comparison::Lt => f.fcmgt_2d(constant, value),
+                Comparison::Le => f.fcmge_2d(constant, value),
+            };
+            let hit = f.fmov_x_d(hits.cast());
+            if op == Comparison::Ne { f.branch_zero(hit, yes) } else { f.branch_not_zero(hit, yes) }
+            return self.texts.f.jump(self.texts.missing);
+        }
         let zero = self.texts.f.constant::<X>(0);
         self.texts.write([value, zero]);
     }
@@ -128,7 +144,7 @@ pub fn convert(texts: &mut Texts, ty: Type) {
     f.set(at, inside);
     f.set(quoted, one);
     f.place(go_on);
-    let mut source = Values { texts, quoted };
+    let mut source = Values { texts, quoted, compares: None };
     match ty {
         Type::Int32 | Type::Int64 | Type::UInt64 => numbers::integer(&mut source, at.fixed(), ty),
         Type::Float32 | Type::Float64 => numbers::float(&mut source, at.fixed(), ty),
@@ -146,6 +162,13 @@ pub fn convert(texts: &mut Texts, ty: Type) {
         }
         Type::Text | Type::Json | Type::Interval(_) | Type::List(_) | Type::LargeDecimal { .. } | Type::Struct(_) | Type::Map(_) | Type::Small(_) => unreachable!("these are strings, or never read"),
     }
+}
+
+/// Compares the number that starts here with another one. Goes on at `yes` if that's true, and otherwise as if nothing was found.
+pub fn compare(texts: &mut Texts, op: Comparison, constant: f64, yes: Label) {
+    let (at, zero) = (texts.at, texts.f.mov_x_imm(0));
+    let quoted = texts.f.variable(zero);
+    numbers::float(&mut Values { texts, quoted, compares: Some((op, constant, yes)) }, at.fixed(), Type::Float64);
 }
 
 /// `true` and `false`. Numbers and all other strings are unusual.

@@ -505,7 +505,7 @@ fn share_json<'a>(mut columns: Vec<PipelineColumn>, filters: impl Iterator<Item 
     let mut groups: BTreeMap<_, Vec<(usize, JsonFunction)>> = BTreeMap::new();
     for (i, column) in columns.iter().enumerate() {
         // One that makes a list has a kernel of its own.
-        if let Some(TextFunction::Json(function)) = &column.function && !function.makes_list() {
+        if let Some(TextFunction::Json(function)) = &column.function && !function.is_alone() {
             let first = needed.iter().position(|needed| needed.contains(&i));
             groups.entry((column.number, column.of, first)).or_default().push((i, function.clone()));
         }

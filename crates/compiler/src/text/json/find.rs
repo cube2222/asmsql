@@ -22,7 +22,7 @@
 //!
 //! [`TEXT_SLACK`]: super::super::TEXT_SLACK
 
-use super::{Form, JsonFunction, MISSING, Shape, Step, collect::{self, Notes}, convert, items::Output, parse::plain_kind, string::escaped};
+use super::{Form, JsonFunction, MISSING, Shape, Step, truth::{Checks, Held}, collect::{self, Notes}, condition::Filter, convert, items::Output, parse::plain_kind, string::escaped};
 use crate::{
     Text, TextWork, Type,
     lines::{
@@ -36,7 +36,7 @@ use crate::{
     text::{TextVars, address, length, text_at},
 };
 use backend::{B16, BitRange, Builder, Cond, D, Function, Label, Mask, P, Val, Var, X};
-use std::{array::from_fn, mem::offset_of, ops::Range, sync::LazyLock};
+use std::{array::from_fn, mem::offset_of, ops::Range, sync::{Arc, LazyLock}};
 
 /// More than any array has values.
 const MANY: u64 = 1 << 62;
@@ -56,7 +56,7 @@ pub struct InLine {
 /// See [`TextFn`](super::super::TextFn). Stops at a text that it can't do. With several functions, each result is a string with their results.
 /// If the texts are `in_lines`, it gets [`InLine`] instead of texts, and also stops at those that are broken.
 pub fn kernel(functions: &[JsonFunction], in_lines: bool) -> Function {
-    if let [function] = functions && function.makes_list() {
+    if let [function] = functions && function.is_alone() {
         return collect::kernel(function, in_lines);
     }
     let mut texts = Texts::new(functions.len(), in_lines);
@@ -73,6 +73,12 @@ pub struct Node<'a> {
     pub keys: Vec<(&'a str, Node<'a>)>,
     positions: Vec<(i64, Node<'a>)>,
     all: Vec<(Shape, Node<'a>)>,
+    /// What to do with it, or with each value of an array, if a condition is true. The checks for that are among the rest.
+    filtered: Vec<(&'a Filter, Node<'a>)>,
+    /// What a condition needs to know about it, by the numbers of its [checks](super::truth).
+    checks: Vec<usize>,
+    /// Whether that's about values in it. Then an array stands for its own ones.
+    pub unwraps: bool,
 }
 
 impl<'a> Node<'a> {
@@ -86,7 +92,15 @@ impl<'a> Node<'a> {
                     Step::Key(key) => child(&mut node.keys, &**key),
                     Step::Position(position) => child(&mut node.positions, *position),
                     Step::Values(shape) => child(&mut node.all, *shape),
-                    Step::Everything | Step::Filter(_) => unreachable!("only the simple version does this"),
+                    Step::Filter(filter) => {
+                        let known = node.filtered.iter().position(|(other, _)| **other == **filter);
+                        let at = known.unwrap_or_else(|| {
+                            node.filtered.push((filter, Node::with_checks(filter)));
+                            node.filtered.len() - 1
+                        });
+                        &mut node.filtered[at].1
+                    }
+                    Step::Everything => unreachable!("only the simple version does this"),
                 };
             }
             node.forms.push((*form, number));
@@ -94,9 +108,36 @@ impl<'a> Node<'a> {
         root
     }
 
+    fn with_checks(filter: &'a Filter) -> Node<'a> {
+        let mut root = Node { unwraps: true, ..Node::default() };
+        for (number, (keys, _)) in filter.checks().expect("others have no kernel").all.iter().enumerate() {
+            let mut node = &mut root;
+            for step in keys {
+                let Step::Key(key) = step else { unreachable!("there are only keys") };
+                node.unwraps = true;
+                node = child(&mut node.keys, &**key);
+            }
+            node.checks.push(number);
+        }
+        root
+    }
+
     /// If that's all there is to do.
     pub fn only_form(&self) -> Option<(Form, usize)> {
-        if let ([form], [], [], []) = (&self.forms[..], &self.keys[..], &self.positions[..], &self.all[..]) { Some(*form) } else { None }
+        let Node { forms, keys, positions, all, filtered, checks, unwraps: _ } = self;
+        if let ([form], [], [], [], [], []) = (&forms[..], &keys[..], &positions[..], &all[..], &filtered[..], &checks[..]) { Some(*form) } else { None }
+    }
+
+    /// Whether it's only about the values of some keys.
+    fn has_only_keys(&self) -> bool {
+        let Node { forms, keys, positions, all, filtered, checks, unwraps: _ } = self;
+        !keys.is_empty() && forms.is_empty() && positions.is_empty() && all.is_empty() && filtered.is_empty() && checks.is_empty()
+    }
+
+    /// What the value itself becomes, if it's needed.
+    pub fn own_form(&self) -> Option<Form> {
+        // There's only a single function if a path has a condition.
+        self.forms.first().map(|(form, _)| *form)
     }
 }
 
@@ -137,6 +178,12 @@ pub struct Texts {
     /// If each value that's found becomes a row, where that goes. And where the latest value ends, with its quotes, if something needs to know that.
     pub output: Option<Output>,
     pub after: Option<Var<P>>,
+    /// The condition that all checks are about, and their results so far.
+    pub checks: Option<(Arc<Checks>, Var<X>)>,
+    /// If the value that a path leads to only counts if a condition is true, where that value is.
+    pub held: Option<Held>,
+    /// If one value is enough, where to go on after the first one.
+    pub enough: Option<Label>,
 
     /// Goes on after the current value, also if there is none.
     pub missing: Label,
@@ -244,7 +291,7 @@ impl Texts {
         let (zero, nowhere) = (f.constant::<X>(0), f.constant::<X>(MISSING));
         (0..count).for_each(|number| f.stp_x(zero, nowhere, results, number * size_of::<Text>()));
         let (to, ends, is_escaped, place) = (f.uninitialized(), f.uninitialized(), f.uninitialized(), f.uninitialized());
-        let mut texts = Texts { f, input, left, out, work, strings, count, results, to, at, end, ends, is_escaped, place, notes: None, around: None, output: None, after: None, missing: advance, unusual, in_lines, next, advance, done };
+        let mut texts = Texts { f, input, left, out, work, strings, count, results, to, at, end, ends, is_escaped, place, notes: None, around: None, output: None, after: None, checks: None, held: None, enough: None, missing: advance, unusual, in_lines, next, advance, done };
         if in_lines {
             let len = texts.f.distance(end, at);
             texts.f.branch_zero(len, advance);
@@ -259,7 +306,7 @@ impl Texts {
         let (to, ends, is_escaped, place) = (f.uninitialized(), f.uninitialized(), f.uninitialized(), f.uninitialized());
         // These are only for texts that come one after the other.
         let (input, left, out) = (f.uninitialized(), f.uninitialized(), f.uninitialized());
-        Texts { f, input, left, out, work, strings, count, results, to, at, end, ends, is_escaped, place, notes: None, around: None, output: None, after: None, missing, unusual, in_lines: false, next: missing, advance: missing, done: missing }
+        Texts { f, input, left, out, work, strings, count, results, to, at, end, ends, is_escaped, place, notes: None, around: None, output: None, after: None, checks: None, held: None, enough: None, missing, unusual, in_lines: false, next: missing, advance: missing, done: missing }
     }
 
     pub fn into_function(self) -> Function {
@@ -312,11 +359,15 @@ impl Texts {
             Keys,
             Position(i64, &'n Node<'a>),
             All(Shape, &'n Node<'a>),
+            Filtered(&'a Filter, &'n Node<'a>),
+            Check(usize),
         }
         let forms = node.forms.iter().map(|(form, number)| Part::Form(*form, *number));
         let positions = node.positions.iter().map(|(position, node)| Part::Position(*position, node));
         let all = node.all.iter().map(|(shape, node)| Part::All(*shape, node));
-        let parts: Vec<Part> = forms.chain((!node.keys.is_empty()).then_some(Part::Keys)).chain(positions).chain(all).collect();
+        let filtered = node.filtered.iter().map(|(filter, node)| Part::Filtered(filter, node));
+        let checks = node.checks.iter().map(|number| Part::Check(*number));
+        let parts: Vec<Part> = forms.chain(checks).chain((!node.keys.is_empty()).then_some(Part::Keys)).chain(positions).chain(all).chain(filtered).collect();
         let start = (parts.len() > 1).then(|| self.f.variable(self.at.fixed()));
         let outer = self.missing;
         for (i, part) in parts.into_iter().enumerate() {
@@ -330,8 +381,29 @@ impl Texts {
                     self.set_result(number);
                     self.make(form);
                 }
+                // These have a faster way to go through objects.
+                Part::All(Shape::Array, node) if let [(filter, node)] = &node.filtered[..] => self.matching(filter, node),
+                Part::All(Shape::Array, node) if node.has_only_keys() => {
+                    self.enter_items();
+                    self.each_item(node, |_| {}, |_| {});
+                }
                 Part::All(shape, node) => self.values(shape, node),
-                Part::Keys => self.keys(&node.keys),
+                Part::Filtered(filter, node) if filter.of_items => {
+                    // A value that isn't an array could match itself, but that's rare.
+                    let (is_array, byte) = (self.f.label(), self.f.ldrb(self.at, 0));
+                    self.f.branch_x_imm(byte, Cond::Eq, b'[' as usize, is_array);
+                    self.f.jump(self.unusual);
+                    self.f.place(is_array);
+                    self.matching(filter, node);
+                }
+                Part::Filtered(filter, node) => self.holds(filter, node),
+                Part::Check(number) => self.check(number),
+                Part::Keys => {
+                    if node.unwraps {
+                        self.leave_out_arrays();
+                    }
+                    self.keys(&node.keys);
+                }
                 Part::Position(position, node) => {
                     self.enter_array(position);
                     self.skip_spaces();
@@ -346,6 +418,13 @@ impl Texts {
     /// Writes what the value that starts here becomes.
     fn make(&mut self, form: Form) {
         let result = match form {
+            _ if let Some(held) = self.held => {
+                let [from, to] = self.range_or_unusual(form);
+                self.f.set(held.from, from.fixed());
+                self.f.set(held.to, to.fixed());
+                self.f.jump(self.missing);
+                return;
+            }
             _ if self.notes.is_some() => {
                 self.note(form);
                 self.f.jump(self.missing);
@@ -360,6 +439,7 @@ impl Texts {
             Form::Length => self.count_values(),
             Form::Is(shape) => self.has_shape(shape),
             Form::Keys(shape) => self.list_of_keys(shape),
+            Form::Some | Form::Holds => unreachable!("these are about conditions"),
         };
         self.write(result);
     }
@@ -829,7 +909,7 @@ impl Texts {
     }
 
     /// Both numbers of the value that starts here, as text.
-    fn value(&mut self, form: Form) -> [Val<X>; 2] {
+    pub fn value(&mut self, form: Form) -> [Val<X>; 2] {
         let [from, to] = self.range(form);
         let f = &mut self.f;
         let len = f.distance(to, from);
@@ -848,6 +928,39 @@ impl Texts {
         self.string(form == Form::Json, [from, to]);
         self.f.place(write);
         [from, to]
+    }
+
+    /// The same for a value of a list. As text, null isn't one, and only the simple version writes lists with nulls.
+    pub fn range_or_unusual(&mut self, form: Form) -> [Var<P>; 2] {
+        let missing = std::mem::replace(&mut self.missing, self.unusual);
+        let range = self.range(form);
+        self.missing = missing;
+        range
+    }
+
+    /// Does the checks that are about the value that starts here itself.
+    pub fn check_here(&mut self, node: &Node) {
+        if node.checks.is_empty() {
+            return;
+        }
+        let (start, missing) = (self.f.variable(self.at.fixed()), self.missing);
+        for number in &node.checks {
+            let after = self.f.label();
+            self.missing = after;
+            self.check(*number);
+            self.f.place(after);
+            self.f.set(self.at, start.fixed());
+        }
+        self.missing = missing;
+    }
+
+    /// Does all checks of a condition, for the value that starts here and those in it.
+    pub fn follow_checks(&mut self, node: &Node) {
+        self.check_here(node);
+        if !node.keys.is_empty() {
+            self.leave_out_arrays();
+            self.keys(&node.keys);
+        }
     }
 
     /// Finds the end of a value that isn't a string, given its first byte.
@@ -1168,7 +1281,7 @@ fn first_bits(f: &mut Builder, left: Val<X>) -> Val<X> {
 }
 
 /// Not 0 if these bytes aren't at a place. There are at least two of them.
-fn differs(f: &mut Builder, place: Var<P>, wanted: &[u8]) -> Val<X> {
+pub fn differs(f: &mut Builder, place: Var<P>, wanted: &[u8]) -> Val<X> {
     let word = |from: usize, len: usize| wanted[from..from + len].iter().rev().fold(0, |word, byte| word << 8 | *byte as u64);
     let len = wanted.len();
     if len <= 8 {
@@ -1195,7 +1308,7 @@ fn differs(f: &mut Builder, place: Var<P>, wanted: &[u8]) -> Val<X> {
     any_bits(f, all.expect("it isn't empty"))
 }
 
-fn any_bits(f: &mut Builder, bytes: Val<B16>) -> Val<X> {
+pub fn any_bits(f: &mut Builder, bytes: Val<B16>) -> Val<X> {
     let (low, high) = (f.fmov_x_d(bytes.cast()), f.umov_x_high(bytes.cast()));
     f.orr_x(low, high)
 }

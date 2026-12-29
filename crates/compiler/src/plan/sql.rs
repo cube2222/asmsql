@@ -356,6 +356,8 @@ fn of_text(function: &TextFunction, value: &Expr, column: Names) -> String {
                 Form::Is(Shape::Array) => format!("{value} is an array"),
                 Form::Is(Shape::Object) => format!("{value} is an object"),
                 Form::Is(Shape::Either) => format!("{value} is an array or an object"),
+                Form::Some => format!("json_path_exists({value})"),
+                Form::Holds => format!("json_path_match({value})"),
             }
         }
         TextFunction::JsonContains(contains) if contains.is_at_top() => format!("{within} @> {}", quoted(contains.to_string().as_bytes())),

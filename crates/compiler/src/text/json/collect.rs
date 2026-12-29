@@ -6,7 +6,7 @@
 //! 2 | 13 15 | 1 23             writes them behind each other, now that it's known how many there are
 //! ```
 
-use super::{Form, JsonFunction, Shape, Step, find::{Node, Texts}};
+use super::{Form, JsonFunction, Shape, truth::Held, condition::Filter, find::{Node, Texts}};
 use crate::{
     TextWork,
     text::{WorkSize, new::NewString},
@@ -48,17 +48,30 @@ pub struct Notes {
 
 /// For a function that makes a list. See [`find::kernel`](super::find::kernel).
 pub fn kernel(function: &JsonFunction, in_lines: bool) -> Function {
-    if function.path.iter().any(Step::has_no_kernel) {
+    if function.has_no_kernel() {
         return for_none();
     }
     let mut texts = Texts::new(1, in_lines);
     texts.set_result(0);
     let node = Node::new(std::slice::from_ref(function));
     if in_lines {
-        texts.check();
+        texts.check_line();
     }
-    if !function.has_several() {
+    if !function.has_several() || function.form == Form::Holds {
         texts.follow(&node);
+        return texts.into_function();
+    }
+    if function.form == Form::Some {
+        let (none, found) = (texts.f.label(), texts.f.label());
+        texts.enough = Some(found);
+        let advance = std::mem::replace(&mut texts.missing, none);
+        texts.follow(&node);
+        texts.missing = advance;
+        for (label, is_there) in [(none, 0), (found, 1)] {
+            texts.f.place(label);
+            let result = [is_there, 0].map(|number| texts.f.constant::<X>(number));
+            texts.write(result);
+        }
         return texts.into_function();
     }
     let (notes, found) = (Notes::new(&mut texts), texts.f.label());
@@ -134,7 +147,7 @@ enum Each<'n, 'a> {
 
 impl Texts {
     /// Makes sure that everything in the value that starts here is right, which is in the line of a file. After this, it's the same as any other text.
-    fn check(&mut self) {
+    fn check_line(&mut self) {
         let (start, is_simple) = (self.f.variable(self.at.fixed()), self.f.label());
         let f = &mut self.f;
         let byte = f.ldrb(self.at, 0);
@@ -169,13 +182,57 @@ impl Texts {
         notes.list(self)
     }
 
-    /// Notes the value that starts here. As text, null isn't one, and only the simple version writes lists with nulls.
+    /// Notes the value that starts here.
     pub fn note(&mut self, form: Form) {
-        let notes = self.notes.expect("the path leads to several values");
-        let missing = std::mem::replace(&mut self.missing, self.unusual);
-        let [from, to] = self.range(form);
-        self.missing = missing;
-        notes.add(&mut self.f, from.fixed(), to.fixed());
+        let [from, to] = self.range_or_unusual(form);
+        self.note_range([from, to]);
+    }
+
+    fn note_range(&mut self, [from, to]: [Var<P>; 2]) {
+        self.notes.expect("the path leads to several values").add(&mut self.f, from.fixed(), to.fixed());
+    }
+
+    /// Does everything with those values of an array for which a condition is true, if one starts here. After that, it goes on as if there was none.
+    pub fn matching(&mut self, filter: &Filter, node: &Node) {
+        self.enter_items();
+        let (before, held_before) = (self.use_checks(filter), self.held);
+        let (start, held) = (self.f.uninitialized(), Held::new(&mut self.f));
+        let (at, form) = (self.at, node.own_form());
+        // If the values themselves are needed, they are found at the end.
+        self.held = form.is_none().then_some(held);
+        let at_start = |texts: &mut Texts| {
+            texts.f.set(start, at.fixed());
+            texts.start_checks();
+            if form.is_none() {
+                let nothing = texts.f.constant::<P>(0);
+                texts.f.set(held.from, nothing);
+            }
+        };
+        let at_end = |texts: &mut Texts| {
+            let next = texts.f.label();
+            let is_true = texts.outcome(true);
+            texts.f.branch_zero(is_true, next);
+            if form.is_none() {
+                let nothing = texts.f.constant::<P>(0);
+                let is_there = texts.f.distance(held.from, nothing);
+                texts.f.branch_zero(is_there, next);
+            }
+            match (texts.enough, form) {
+                (Some(enough), _) => texts.f.jump(enough),
+                (None, None) => texts.note_range([held.from, held.to]),
+                (None, Some(Form::Json)) => texts.note_range([start, at]),
+                (None, Some(form)) => {
+                    // This finds its end once more, but only for those that match.
+                    let end = texts.f.variable(at.fixed());
+                    texts.f.set(at, start.fixed());
+                    texts.note(form);
+                    texts.f.set(at, end.fixed());
+                }
+            }
+            texts.f.place(next);
+        };
+        self.each_item(node, at_start, at_end);
+        (self.checks, self.held) = (before, held_before);
     }
 
     fn parts(&mut self, shape: Shape, each: Each) {

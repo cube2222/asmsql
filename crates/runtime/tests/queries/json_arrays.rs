@@ -276,6 +276,7 @@ fn operators_of_postgres() {
         ("SELECT id, s FROM t, jsonb_path_query(items, '$[*].sku') AS s", "1 \"a\"; 1 \"b\"; 1 null; 5 \"c\""),
         ("SELECT id, s FROM t, jsonb_path_query(items, '$[*] ? (@.sku == \"b\" || @.n == 4).n') AS s", "1 \"3\"; 5 4"),
         ("SELECT id FROM t WHERE items @? '$[*] ? (@.n == $[0].n)'", "1"),
+        ("SELECT id, items @? '$[*] ? (@.n == $[0].n)', items @? '$[*] ? (@.n == 4)', of @@ '$.k == 1' FROM t", "1 true false true; 2 false false false; 3 NULL NULL NULL; 4 NULL NULL NULL; 5 false true NULL"),
         ("SELECT id FROM t WHERE tags @@ '$ like_regex \"^y\"' OR of @@ '$.k.k == 2'", "1; 5"),
         ("SELECT jsonb_path_query(items, '$[0].sku') FROM t", "\"a\""),
         // A path of DuckDB. For `->`, it's a key, as in PostgreSQL.
@@ -593,7 +594,32 @@ fn random_items() {
         for list in ["n->>'$[*].sku'", "n->'$[*].n'", "m->>'$.items[*].sku'", "m->'$.items[*].é.k'", "m->>'$.items[*].list[*].n'"] {
             queries.extend([format!("SELECT id, unnest({list}) AS e FROM t"), format!("SELECT e, count(*), min(id) FROM (SELECT id, unnest({list}) AS e FROM t) GROUP BY e")]);
         }
-        let expected = expected(&data.setup(&directory), &queries);
+        // DuckDB has no conditions in paths, so these are written in another way there. Unlike in SQL, a comparison without a value is false.
+        let mut in_duckdb = queries.clone();
+        for _ in 0..12 {
+            let mut check = |depth: usize| random_condition(depth, &mut random);
+            let (path, sql) = check(2);
+            // An array before a condition stands for its values, as in PostgreSQL. After `[*]`, that's one of the items.
+            let values_of = "CASE WHEN json_type(i) = 'ARRAY' THEN json_extract(i, '$[*]') ELSE [i] END";
+            let of_items = |list: &str| format!("flatten(list_transform({list}, lambda i: {values_of}))");
+            // Without `[*]`, it's about the value itself if that isn't an array.
+            let is_array = "json_type(m, '$.items') = 'ARRAY'";
+            for (list, path_to, by_duckdb, rows) in [("n", "$[*]", "json_extract(n, '$[*]')", "true"), ("m", "$.items[*]", "json_extract(m, '$.items[*]')", "true"), ("m", "$.items", "json_extract(m, '$.items[*]')", is_array)] {
+                let values = if path_to.ends_with("[*]") { of_items(by_duckdb) } else { by_duckdb.into() };
+                let found = format!("list_filter({values}, lambda i: {sql})");
+                queries.extend([
+                    format!("SELECT id, json_path_exists({list}, '{path_to} ? ({path})') FROM t WHERE {rows}"),
+                    format!("SELECT id, len(json_extract({list}, '{path_to} ? ({path})')), json_extract({list}, '{path_to} ? ({path})')[1] FROM t WHERE {rows}"),
+                    format!("SELECT id, unnest(json_extract_string({list}, '{path_to} ? ({path}).k')) AS k FROM t WHERE {rows}"),
+                ]);
+                in_duckdb.extend([
+                    format!("SELECT id, len({found}) > 0 FROM t WHERE {rows}"),
+                    format!("SELECT id, len({found}), {found}[1] FROM t WHERE {rows}"),
+                    format!("SELECT id, k FROM (SELECT id, unnest(list_transform({found}, lambda i: (i->>'k'))) AS k FROM t WHERE {rows}) WHERE k IS NOT NULL"),
+                ]);
+            }
+        }
+        let expected = expected(&data.setup(&directory), &in_duckdb);
         for (number, (name, open)) in data.tables(&directory).into_iter().enumerate() {
             let filtering = [Filtering::Adaptive, Filtering::First, Filtering::Together][(number + seed as usize) % 3];
             let mut engine = lines::engine_with(9999, filtering);
@@ -603,6 +629,34 @@ fn random_items() {
                 check(&format!("{query}, from {name} with {filtering:?}"), engine.query(query), expected);
             }
         }
+    }
+}
+
+/// A condition in a path about the items of [`random_item`], and the same in SQL for an item `i`.
+fn random_condition(depth: usize, random: &mut Random) -> (String, String) {
+    if depth > 0 && random.below(3) > 0 {
+        let [(a, a_sql), (b, b_sql)] = [(); 2].map(|()| random_condition(depth - 1, random));
+        return match random.below(4) {
+            0 => (format!("!({a})"), format!("NOT ({a_sql})")),
+            1 => (format!("({a} || {b})"), format!("({a_sql} OR {b_sql})")),
+            _ => (format!("{a} && {b}"), format!("({a_sql} AND {b_sql})")),
+        };
+    }
+    let op = *random.pick(&["=", "<>", "<", "<=", ">", ">="]);
+    let in_path = if op == "=" { "==" } else { op };
+    match random.below(5) {
+        0 | 1 => {
+            let number = *random.pick(&["0", "7", "50", "49.5", "99"]);
+            (format!("@.k {in_path} {number}"), format!("coalesce(TRY_CAST(i->>'k' AS DOUBLE) {op} {number}, false)"))
+        }
+        2 => {
+            let text = *random.pick(&["sku-7", "sku-30", "", "a longer text with a number 500"]);
+            // Null isn't the same as any text.
+            let null = if op == "<>" { "json_type(i->'sku') = 'NULL'" } else { "false" };
+            (format!("@.sku {in_path} \"{text}\""), format!("coalesce((i->>'sku') {op} '{text}', {null}, false)"))
+        }
+        3 => ("@.sku starts with \"sku-1\"".into(), "CASE WHEN json_type(i->'sku') = 'NULL' THEN NULL ELSE coalesce(starts_with(i->>'sku', 'sku-1'), false) END".into()),
+        _ => ("exists(@.list)".into(), "json_exists(i, '$.list')".into()),
     }
 }
 

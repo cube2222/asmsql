@@ -17,6 +17,13 @@ pub fn is_valid(text: &[u8]) -> bool {
 /// What a function makes of a text. If something before the value is broken, that's nothing.
 pub fn find(text: &[u8], function: &JsonFunction) -> Found {
     let JsonFunction { path, form } = function;
+    if let Form::Some = form {
+        return value_at(text, &[]).map_or(Found::Nothing, |all| Found::Number(!values_at(all, all, path).is_empty() as i64));
+    }
+    if let (Form::Holds, [before @ .., Step::Filter(filter)]) = (form, &**path) {
+        let holds = value_at(text, before).and_then(|value| filter.is_true(value, value));
+        return holds.map_or(Found::Nothing, |holds| Found::Number(holds as i64));
+    }
     if function.has_several() {
         let items: Vec<Option<Vec<u8>>> = value_at(text, &[]).map_or(vec![], |all| values_at(all, all, path)).into_iter().map(|value| item(value, *form)).collect();
         return Found::Text(list_of_texts(if let Form::Json = form { Type::Json } else { Type::Text }, items));
@@ -39,6 +46,7 @@ pub fn find(text: &[u8], function: &JsonFunction) -> Found {
             Found::Text(list_of_texts(Type::Text, keys.collect()))
         }
         Form::Length => number(if value[0] == b'[' { Parser { text: value, at: 0 }.count_values() } else { Some(0) }),
+        Form::Some | Form::Holds => unreachable!("there's a condition in the path"),
     }
 }
 
@@ -105,7 +113,7 @@ pub fn values_at<'a>(all: &'a [u8], value: &'a [u8], path: &[Step]) -> Vec<&'a [
             Step::Values(shape) => parts(value, *shape).into_iter().map(|(_, value)| value).collect(),
             Step::Filter(filter) => {
                 let values = if filter.of_items && value[0] == b'[' { parts(value, Shape::Array).into_iter().map(|(_, value)| value).collect() } else { vec![value] };
-                values.into_iter().filter(|value| filter.is_true(all, value)).collect()
+                values.into_iter().filter(|value| filter.is_true(all, value) == Some(true)).collect()
             }
             Step::Everything => {
                 let mut all = vec![value];

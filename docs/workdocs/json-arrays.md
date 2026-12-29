@@ -27,12 +27,14 @@ Only the end of each array is hard to predict for the CPU, which costs 3 to 4 ns
 
 ## 2. Conditions
 
+Done, and described in the [notes](../research/20261228-generating-code.md#several-values-in-json). The plan was:
+
 `$[*] ? (@.price > 90 && @.name starts with "a")`:
 
 - **One walk through each item,** as above. When it finds the value for a comparison, it does that right there, and sets one bit if it's true, and another one if it's false. If none is set, it's unknown, as in PostgreSQL.
 - **At the end of the item,** the whole condition is only logic on these bits.
 - **`json_path_exists` stops** at the first item that matches.
-- **Left to plain Rust:** arrays where a single value is expected, each of whose values counts, escapes, and numbers that a float can't hold.
+- **Left to plain Rust:** arrays where a single value is expected, each of whose values counts, escapes, and whole numbers from 2^53 on, which a float can't hold.
 
 ## 3. Changes
 

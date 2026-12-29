@@ -396,10 +396,22 @@ Paths such as `$.items[*].price`, rows from arrays, and functions that change va
 
 **Making JSON is putting texts together,** which generated code already does well: `json_object('a', x)` is `'{"a":' || x || '}'`. Only strings need a kernel, for their escapes.
 
-**In plain Rust so far,** one row after the other:
+**Conditions in paths,** such as `$[*] ? (@.price > 990)`, are a part of the search. (`text/json/truth.rs`) Each comparison happens as soon as its value is found, and leaves one bit if it's true, and another one if it's false. If both are missing, it's unknown, as in PostgreSQL. At the end of an item, the whole condition is only logic on these bits.
 
-- Functions that change values, such as `jsonb_set`, `||` and `json_merge_patch`. (`text/json/change.rs`)
-- Paths with `..` or a condition, such as `$[*] ? (@.price > 10)`. (`text/json/condition.rs`)
+CPU time in ms for 600,000 rows with 1.8 million items, without reading the column. DuckDB has no such paths, so there it's `list_filter` with a lambda:
+
+| | DuckDB | Plain Rust | Kernel |
+|---|---|---|---|
+| Is there any item with `@.price > 990`? | 321 | 713 | 45 |
+| All of these items | 341 | 726 | 49 |
+| Is there any with `@.sku == "sku-7"`? | 266 | 630 | 28 |
+| One field of an object, `$.n > 990` | 60 | 237 | 12 |
+
+- **What was slow:** the simple version makes a vector with all values of each item, and turns numbers into floats with the standard library.
+- **`json_path_exists` and `@?` stop at the first item that matches,** and don't make a list anymore.
+- **Still in plain Rust:** `like_regex`, because each regular expression is a kernel for whole texts, comparing two paths with each other, `$` in a condition about items, `..`, more than one condition in a path, and any text where an array stands for its values.
+
+**In plain Rust so far,** one row after the other: functions that change values, such as `jsonb_set`, `||` and `json_merge_patch`. (`text/json/change.rs`)
 
 CPU time in ms for whole queries over the events, and in brackets, how much of that is only for reading the values:
 

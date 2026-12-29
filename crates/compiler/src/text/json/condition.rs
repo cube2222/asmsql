@@ -3,14 +3,15 @@
 //! As in PostgreSQL, a condition can also be unknown, if it's about values of different types. And if there's an array where another value is needed, each of its values counts. So
 //! `$.items ? (@.tags == "new")` finds all items that have this tag.
 //!
-//! There's no kernel for them, only this version in plain Rust.
+//! This is the simple version. Most conditions also have a [kernel](super::truth).
 
-use super::{Shape, Step, is_valid, parse::{parts, unescaped, values_at}, steps};
+use super::{Shape, Step, truth::{Check, Checks, Logic}, is_valid, parse::{parts, unescaped, values_at}, steps};
 use crate::{Comparison, Regex};
 use std::{
     cmp::Ordering,
     fmt,
     hash::{Hash, Hasher},
+    sync::Arc,
 };
 
 /// The values for which a condition is true.
@@ -21,6 +22,7 @@ pub struct Filter {
     condition: Condition,
     /// Whether an array stands for its values. That's only not so for a condition that's a path of its own.
     pub of_items: bool,
+    checks: Option<Arc<Checks>>,
 }
 
 impl PartialEq for Filter {
@@ -75,18 +77,29 @@ impl Filter {
         let condition = parser.any()?;
         let text = inner[..inner.len() - parser.rest.len()].trim();
         parser.expect(")")?;
-        Ok((Filter { text: text.into(), condition, of_items: true }, parser.rest))
+        Ok((Filter::new(text.into(), condition, true), parser.rest))
     }
 
-    /// A condition on its own, such as `$.a > 5`, about the whole value. If it `is_false`, it's about whether the opposite is true.
-    pub fn alone(text: &str, is_false: bool) -> Result<Filter, String> {
+    fn new(text: String, condition: Condition, of_items: bool) -> Filter {
+        let mut all = vec![];
+        let logic = condition.logic(of_items, &mut all);
+        let checks = logic.map(|logic| Arc::new(Checks { all, logic }));
+        Filter { text, condition, of_items, checks }
+    }
+
+    /// A condition on its own, such as `$.a > 5`, about the whole value.
+    pub fn alone(text: &str) -> Result<Filter, String> {
         let mut parser = Parser { rest: text, level: 0 };
         let condition = parser.any()?;
         if !parser.rest.trim().is_empty() {
             return Err(format!("`{}` isn't a part of the condition", parser.rest.trim()));
         }
-        let (text, condition) = if is_false { (format!("!({text})"), Condition::Not(condition.into())) } else { (text.into(), condition) };
-        Ok(Filter { text, condition, of_items: false })
+        Ok(Filter::new(text.trim().into(), condition, false))
+    }
+
+    /// What a kernel needs to know about it. `None` if there's only the simple version.
+    pub fn checks(&self) -> Option<&Arc<Checks>> {
+        self.checks.as_ref()
     }
 
     /// As it's written.
@@ -94,14 +107,14 @@ impl Filter {
         &self.text
     }
 
-    /// Whether it's true for a value, given the whole one.
-    pub fn is_true(&self, all: &[u8], value: &[u8]) -> bool {
-        self.condition.is_true(all, value) == Some(true)
+    /// Whether it's true for a value, given the whole one. `None` if that's unknown.
+    pub fn is_true(&self, all: &[u8], value: &[u8]) -> Option<bool> {
+        self.condition.is_true(all, value)
     }
 
-    /// Whether it needs the whole value.
+    /// Whether it needs the value where the whole path starts. For a condition on its own, `$` is just the value that it's about.
     pub fn is_about_start(&self) -> bool {
-        self.condition.is_about_start()
+        self.of_items && self.condition.is_about_start()
     }
 }
 
@@ -121,6 +134,32 @@ impl Condition {
             Condition::StartsWith(path, start) => together(path.values(all, value).iter().map(|value| Some(text(value)?.starts_with(start))), true),
             Condition::Matches(path, regex) => together(path.values(all, value).iter().map(|value| Some(regex.apply(&text(value)?) != 0)), true),
         }
+    }
+
+    /// The same for a [kernel](super::truth), and all checks that it needs. `None` if only the simple version can do it.
+    fn logic(&self, of_items: bool, checks: &mut Vec<(Vec<Step>, Check)>) -> Option<Logic> {
+        let mut check = |path: &Operand, check: Option<Check>| {
+            let Operand::Path { is_from_start, steps } = path else { return None };
+            // For the values of an array, `$` is another value.
+            if *is_from_start && of_items || checks.len() == Checks::MOST || !steps.iter().all(|step| matches!(step, Step::Key(_))) {
+                return None;
+            }
+            checks.push((steps.clone(), check?));
+            Some(Logic::Check(checks.len() - 1))
+        };
+        Some(match self {
+            Condition::All(parts) => Logic::All(parts.iter().map(|part| part.logic(of_items, checks)).collect::<Option<_>>()?),
+            Condition::Any(parts) => Logic::Any(parts.iter().map(|part| part.logic(of_items, checks)).collect::<Option<_>>()?),
+            Condition::Not(part) => Logic::Not(part.logic(of_items, checks)?.into()),
+            Condition::IsUnknown(part) => Logic::IsUnknown(part.logic(of_items, checks)?.into()),
+            Condition::Compare(path, op, Operand::Constant(constant)) => check(path, Check::compare(*op, constant, text))?,
+            Condition::Compare(Operand::Constant(constant), op, path) => check(path, Check::compare(op.swapped(), constant, text))?,
+            Condition::Compare(..) => return None,
+            Condition::Exists(path) => check(path, Some(Check::Exists))?,
+            Condition::StartsWith(path, start) => check(path, Check::starts_with(start))?,
+            // Each regular expression has a kernel of its own, for whole texts.
+            Condition::Matches(..) => return None,
+        })
     }
 
     fn is_about_start(&self) -> bool {
@@ -391,7 +430,7 @@ mod tests {
             assert!(error.contains(reason), "{text}: {error}");
         }
         assert!(path(&format!("$ ? ({}@ > 1{})", "(".repeat(200), ")".repeat(200))).is_err());
-        assert_eq!(Filter::alone("$.a > 5", false).map(|filter| filter.is_true(b"{\"a\": [1, 7]}", b"{\"a\": [1, 7]}")), Ok(true));
-        assert!(Filter::alone("$.a > 5 $", false).is_err());
+        assert_eq!(Filter::alone("$.a > 5").map(|filter| filter.is_true(b"{\"a\": [1, 7]}", b"{\"a\": [1, 7]}")), Ok(Some(true)));
+        assert!(Filter::alone("$.a > 5 $").is_err());
     }
 }

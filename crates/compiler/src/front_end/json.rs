@@ -370,6 +370,13 @@ pub fn simple_value(expr: &ast::Expr, value: &ast::Expr, path: &ast::Expr, scope
 /// Whether there's a value at a path, also if it's null.
 pub fn exists(expr: &ast::Expr, value: &ast::Expr, path: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
     let json = json_of(expr, value, scope)?;
+    if let Some(text) = constant_text(path).filter(|text| text.starts_with('$')) {
+        let function = JsonFunction { path: steps_of(&text)?.into(), form: Form::Some };
+        // One value that matches is enough.
+        if function.path.iter().any(|step| matches!(step, Step::Filter(_))) {
+            return Ok(Expr::json(function, json));
+        }
+    }
     let found = access(expr, value, path, Form::Json, scope)?;
     let exists = if lists::values_of(found.ty).is_some() { types::against(Comparison::Gt, lists::length(found), 0, 0)? } else { found.is_present() };
     Ok(Expr::case_if_needed(json.is_null(), Expr::null(Type::Boolean), exists))
@@ -379,12 +386,8 @@ pub fn exists(expr: &ast::Expr, value: &ast::Expr, path: &ast::Expr, scope: &mut
 pub fn matches(expr: &ast::Expr, value: &ast::Expr, condition: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
     let Some(condition) = constant_text(condition) else { return unsupported(format!("`{expr}`, because the condition isn't a constant")) };
     let json = json_of(expr, value, scope)?;
-    let holds = |is_false: bool| {
-        let filter = Filter::alone(&condition, is_false).or_else(|reason| unsupported(format!("the condition `{condition}`: {reason}")))?;
-        types::against(Comparison::Gt, lists::length(find(json.clone(), vec![Step::Filter(filter.into())], Form::Json)?), 0, 0)
-    };
-    let or_unknown = Expr::case_if_needed(holds(true)?, Expr::constant(0, Type::Boolean), Expr::null(Type::Boolean));
-    Ok(Expr::case_if_needed(holds(false)?, Expr::constant(1, Type::Boolean), or_unknown))
+    let filter = Filter::alone(&condition).or_else(|reason| unsupported(format!("the condition `{condition}`: {reason}")))?;
+    Ok(Expr::json(JsonFunction { path: [Step::Filter(filter.into())].into(), form: Form::Holds }, json))
 }
 
 /// `json_contains(value, wanted)`

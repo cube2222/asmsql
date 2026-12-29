@@ -378,6 +378,12 @@ impl Metadata {
         Metadata { columns, row_groups, footer }
     }
 
+    /// The part of the file with everything that it says about single pages. Writers put all of it together, right before the footer.
+    pub fn indexes(&self) -> Range<u64> {
+        let all = || self.row_groups.iter().flat_map(|group| &group.chunks).filter_map(|chunk| chunk.index.as_ref()).flat_map(|index| [Some(&index.places), index.bounds.as_ref()]).flatten();
+        all().map(|range| range.start).min().unwrap_or(0)..all().map(|range| range.end).max().unwrap_or(0)
+    }
+
     /// Like [`RowGroup::can_match`], for a column with text.
     pub fn can_match_text(&self, group: &RowGroup, condition: &TextCondition, leaf: usize) -> bool {
         self.texts(group, leaf).is_some_and(|[min, max]| condition.can_hold(min, max))
@@ -998,8 +1004,8 @@ impl RowGroup {
         Some(self.chunks[leaf].uncompressed_len as usize).filter(|len| *len > 0)
     }
 
-    /// The pages of a column, given the bytes in its range.
-    pub fn pages<'a>(&self, leaf: usize, levels: HasLevels, data: &'a [u8], counted: &mut Counted, memory: &ReadMemory) -> Result<Vec<Page<'a>>> {
+    /// The pages of a column, given what was read of it.
+    pub fn pages<'a>(&self, leaf: usize, levels: HasLevels, pieces: impl IntoIterator<Item = Piece<'a>>, counted: &mut Counted, memory: &ReadMemory) -> Result<Vec<Page<'a>>> {
         let codec = match self.chunks[leaf].codec {
             0 => None,
             1 => Some(Codec::Snappy),
@@ -1007,14 +1013,8 @@ impl RowGroup {
             6 => Some(Codec::Zstd),
             codec => return Err(Error::File(format!("compression codec {codec} is not supported"))),
         };
-        let mut reader = Reader::new(data);
         let mut pages: Vec<Page> = vec![];
-        let mut rows = 0;
-        while !reader.is_empty() {
-            let Some(page) = Page::parse(&mut reader, levels, codec)? else { continue };
-            let is_dictionary = matches!(page.kind, PageKind::Dictionary);
-            require(!is_dictionary || pages.is_empty(), "there's a dictionary after other pages");
-            rows += if is_dictionary { 0 } else { page.values };
+        let mut add = |page: Page<'a>, pages: &mut Vec<Page<'a>>| {
             if pages.len() == pages.capacity() {
                 // A file can have far more headers than anything else.
                 let room = (2 * pages.len()).max(4);
@@ -1022,10 +1022,44 @@ impl RowGroup {
                 pages.reserve_exact(room - pages.len());
             }
             pages.push(page);
+        };
+        let mut rows = 0;
+        for piece in pieces {
+            let (data, starts) = match piece {
+                Piece::Pages { data, starts } => (data, starts),
+                Piece::Missing { rows: missing } => {
+                    rows += missing;
+                    add(Page::missing(missing), &mut pages);
+                    continue;
+                }
+            };
+            let mut expected = starts.map(|starts| starts.windows(2).map(|pair| pair[1] - pair[0]));
+            let mut reader = Reader::new(data);
+            while !reader.is_empty() {
+                let Some(page) = Page::parse(&mut reader, levels, codec)? else { continue };
+                if matches!(page.kind, PageKind::Dictionary) {
+                    require(pages.is_empty(), "there's a dictionary after other pages");
+                } else {
+                    rows += page.values;
+                    require(expected.as_mut().is_none_or(|expected| expected.next() == Some(page.values)), OTHER_ROWS);
+                }
+                add(page, &mut pages);
+            }
+            require(expected.is_none_or(|mut expected| expected.next().is_none()), OTHER_ROWS);
         }
         require(rows >= self.rows, "the pages have fewer rows than the row group");
         Ok(pages)
     }
+}
+
+const OTHER_ROWS: &str = "the index says that its pages have other rows";
+
+/// A part of a column.
+pub enum Piece<'a> {
+    /// Whole pages. If they were found with an index, it says which row comes first in each of them, and after the last one.
+    Pages { data: &'a [u8], starts: Option<&'a [usize]> },
+    /// So many rows weren't read, because nobody needs them.
+    Missing { rows: usize },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1091,6 +1125,8 @@ pub enum PageKind<'a> {
     V1(Encoding),
     /// The definition levels are separate and never compressed.
     V2(Encoding, &'a [u8]),
+    /// It wasn't read, so its rows can only be skipped.
+    Missing,
 }
 
 /// Which kinds of levels a column has.
@@ -1186,6 +1222,10 @@ impl<'a> Page<'a> {
 }
 
 impl<'a> Page<'a> {
+    fn missing(rows: usize) -> Self {
+        Page { kind: PageKind::Missing, repetition: &[], values: rows, data: &[], before: 0, after: 0, codec: None, uncompressed_len: 0, is_sampled: false }
+    }
+
     /// What the zstd decoder needs to know.
     pub fn around(&self) -> Around<'a> {
         Around { data: self.data, before: self.before, after: self.after }

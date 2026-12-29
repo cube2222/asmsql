@@ -58,7 +58,7 @@ Sources: [encodings](https://github.com/apache/parquet-format/blob/master/Encodi
 
 - **The page index** takes 0.1 to 0.2% of the file, and about 5% more CPU time to write. For 10,000 orders in a row, DataFusion reads one page of six with it, and 68 KB instead of 407.
 - **Bloom filters** help to find a single value. Among 5M MD5 hashes, DuckDB takes 30 ms instead of 90, and DataFusion 10 instead of 60. That file gets 2.4% larger, `lineitem` 0.3%, and the one of ClickBench 1.6%.
-- **Our own reader uses the filters,** and takes 8 ms for one of 10M hashes, where it took 87 before. It [doesn't use the index yet](../workdocs/parts-of-row-groups.md).
+- **Our own reader uses the filters,** and takes 8 ms for one of 10M hashes, where it took 87 before. It uses the index as well: the last 10 rows by time take 13 ms instead of 173, for a file of PyArrow that isn't in memory.
 - **Programs that don't know them ignore them.** DuckDB 0.8.1, 0.10.3 and 1.1.3, Polars 0.19.19 and 2.2.0, PyArrow 11 and fastparquet read the same values with both and without them.
 
 Sources: [page index](https://github.com/apache/parquet-format/blob/master/PageIndex.md) and [Bloom filters](https://github.com/apache/parquet-format/blob/master/BloomFilter.md)

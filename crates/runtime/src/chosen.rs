@@ -74,6 +74,22 @@ impl ChosenRows {
         self.bits(morsel).iter().any(|word| word.load(Relaxed) != 0)
     }
 
+    /// The parts of a morsel with chosen rows, and with few others in between. They start at whole words. `rows` is how many it has.
+    pub fn stretches(&self, morsel: usize, rows: usize) -> impl Iterator<Item = Range<usize>> {
+        /// Nothing is gained from skipping fewer words than this, because pages have thousands of rows.
+        const FEWEST: usize = 16;
+        let bits = self.bits(morsel);
+        let mut words = (0..bits.len()).filter(|word| bits[*word].load(Relaxed) != 0).peekable();
+        std::iter::from_fn(move || {
+            let start = words.next()?;
+            let mut end = start + 1;
+            while let Some(word) = words.next_if(|word| *word < end + FEWEST) {
+                end = word + 1;
+            }
+            Some(64 * start..rows.min(64 * end))
+        })
+    }
+
     /// `columns` are those of the scan.
     pub fn of_morsel<'a>(&'a self, morsel: usize, columns: &'a [PipelineColumn]) -> OfMorsel<'a> {
         OfMorsel { bits: self.bits(morsel), rows: vec![], columns, picked: columns.iter().map(|_| Picked::default()).collect() }

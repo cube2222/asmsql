@@ -653,8 +653,8 @@ impl Engine {
                 let budget = Budget::new(start, self.options.memory - table.in_memory());
                 counted = best.map(|_| (budget.clone(), morsels.len()));
                 // A sample shouldn't have only the parts that have a match, and with chosen rows, everything is known.
-                skipping = if part == Part::All && chosen.is_none() { Skipping::new(table, scan, self.options.skip) } else { Skipping::default() };
-                let morsels = table.asking_filters(morsels, skipping.clone());
+                skipping = Skipping::new(table, scan, part == Part::Sample || chosen.is_some(), self.options.skip);
+                let morsels = table.narrowed(morsels, scan, skipping.clone(), stop);
                 let fetch = schedule::fetch_all(morsels, Morsel::Parquet, sender, budget, pool, stop.clone());
                 fetching = Some(self.io.spawn(fetch));
             }

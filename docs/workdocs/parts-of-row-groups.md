@@ -36,12 +36,30 @@ It's for `x = 5`, `x IN (...)`, and joins where the other table has few keys. Th
 - **Limits:** up to 100 values. After 16 row groups, at least one in 16 has to be left out. On S3, only for row groups that need 1 MB or more.
 - **Filters without a length** in the footer, as in older files, aren't used.
 
-## Step 2: only some pages
+## Step 2: only some pages (done)
 
 - **The index has the bounds of each page.** With all conditions of the scan, that gives ranges of rows. All columns only need the pages with these rows, so only those bytes are fetched. A range that nothing needs is skipped like the rows between two samples today.
 - **For `ORDER BY x LIMIT 10`,** the bounds of the pages give a better limit from the start, and pages that are behind it are skipped.
 - **Lists** are read as a whole at first, because a page doesn't say how many values its rows have.
 - **It's only read if a condition is about a column with an index,** and on S3, only if the row group is large.
+- **If a file is in memory,** the thread that processes the row group asks the index and skips the pages, because then there's nothing to fetch. Otherwise, the IO task asks it first.
+- **On S3,** the index is usually read together with the footer, as it comes right before it. Then it's kept, so it doesn't take another request.
+- **Rows that are known already** also only need their pages, such as the latest one of each customer, or a sample.
+
+**Results:** the same 10M rows, sorted by time, from programs that write an index. In ms, without and with it. Other jobs ran at the same time.
+
+| | Not in memory, on the clock: ours | PyArrow | DataFusion | In memory, CPU time: ours | PyArrow | DataFusion |
+|---|---|---|---|---|---|---|
+| One time | 9 → 7 | 32 → 11 | 28 → 10 | 4 → 3 | 10 → 4 | 13 → 4 |
+| One minute | 20 → 10 | 114 → 17 | 198 → 14 | 4 → 4 | 10 → 5 | 14 → 6 |
+| 1% of the time | 84 → 46 | 337 → 66 | 200 → 37 | 8 → 7 | 12 → 8 | 16 → 9 |
+| 50% of the time | 1,731 → 1,724 | 1,649 → 1,589 | 970 → 933 | 185 → 186 | 146 → 144 | 186 → 184 |
+| `ORDER BY t DESC LIMIT 10` | 12 → 10 | 173 → 13 | 128 → 13 | 6 → 5 | 27 → 6 | 32 → 7 |
+| 1% of the users, who are everywhere | 617 → 644 | 281 → 263 | 249 → 237 | 56 → 55 | 20 → 20 | 26 → 27 |
+
+- **Our own files gain less,** because their row groups have 122,880 rows, and those of the others 1,048,576. So the footer already leaves out more.
+- **`WHERE country = ... ORDER BY t DESC LIMIT 10` isn't faster yet.** The index says that the last page is the best one, but a thread only reads forwards, and starts with the worst one. That belongs to step 3: parts of a row group could be taken in any order, the best ones first.
+- **Two ranges with `OR`** are only known as the range around both.
 
 ## Step 3: several threads for one row group
 

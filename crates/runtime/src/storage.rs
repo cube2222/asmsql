@@ -138,6 +138,54 @@ impl Storage for InMemory {
     }
 }
 
+/// Another file whose end was read already.
+pub struct WithEnd {
+    pub storage: Arc<dyn Storage>,
+    /// Where the end starts.
+    pub start: u64,
+    pub end: Arc<Vec<u8>>,
+}
+
+impl Storage for WithEnd {
+    fn name(&self) -> String {
+        self.storage.name()
+    }
+
+    fn is_remote(&self) -> bool {
+        self.storage.is_remote()
+    }
+
+    fn is_repeatable(&self) -> bool {
+        self.storage.is_repeatable()
+    }
+
+    fn version(&self) -> Vec<u8> {
+        self.storage.version()
+    }
+
+    fn first_read(&self) -> usize {
+        self.storage.first_read()
+    }
+
+    fn size(&self) -> BoxFuture<io::Result<u64>> {
+        self.storage.size()
+    }
+
+    fn read_end(&self, len: usize) -> BoxFuture<io::Result<End>> {
+        self.storage.read_end(len)
+    }
+
+    fn read(&self, ranges: Vec<(Range<u64>, Vec<u8>)>) -> BoxFuture<io::Result<Vec<Vec<u8>>>> {
+        self.storage.read(ranges)
+    }
+
+    fn cached(&self, range: Range<u64>, padding: usize) -> Option<Bytes> {
+        let start = range.start.checked_sub(self.start)? as usize;
+        let end = start + (range.end - range.start) as usize;
+        (end + padding <= self.end.len()).then(|| Bytes::Shared(self.end.clone(), start..end))
+    }
+}
+
 /// Part of a file that's mapped into memory.
 pub struct MappedBytes {
     map: Arc<Map>,

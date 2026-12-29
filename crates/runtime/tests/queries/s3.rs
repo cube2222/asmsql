@@ -142,6 +142,38 @@ fn bloom_filters_come_first() {
     assert!((8..=16).contains(&filters), "{ranges:?}");
 }
 
+/// The page index comes with the footer, and then only the pages with rows that can pass are read, of all columns.
+#[test]
+fn only_needed_pages_are_read() {
+    let (engine, server) = setup();
+    let directory = Directory::new("s3-indexes");
+    let path = directory.0.join("x.parquet");
+    // 41 pages with 160 KB of numbers and 740 KB of texts each, in two row groups.
+    let rows = "SELECT range AS i, md5(range::VARCHAR) AS s, [range, 1] AS l FROM range(800000)";
+    Engine::new(options()).query(&format!("COPY ({rows}) TO '{}' (ROW_GROUP_SIZE 400000, COMPRESSION none)", path.display())).unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    server.files.lock().unwrap().insert("x.parquet".into(), bytes.into());
+    let end = 512 << 10;
+    for (columns, rest, pages) in [
+        ("count(*), min(s)", "WHERE i BETWEEN 500000 AND 500005", 1),
+        ("i, s", "WHERE i IN (500000, 700000)", 2),
+        ("i, s", "WHERE i = 7 OR i = 799999", 2),
+        ("i, s", "ORDER BY i DESC LIMIT 5", 1),
+        ("count(*), max(s)", "WHERE i < 0", 0),
+    ] {
+        let sql = format!("SELECT {columns} FROM 's3://bucket/x.parquet' {rest}");
+        server.answer(|_| NOW);
+        let ours = engine.query(&sql);
+        let ranges = server.ranges();
+        check(&sql, ours, &expected(&format!("CREATE VIEW x AS {rows};\n"), &[sql.replace("'s3://bucket/x.parquet'", "x")])[0]);
+        let read: usize = ranges.iter().map(|(_, range)| range.len()).sum();
+        assert!(read <= end + pages * 950_000 && ranges.len() <= 1 + 2 * pages, "{sql}: {read} bytes, {ranges:?}");
+    }
+    // Columns with lists are read as a whole.
+    let sql = "SELECT l, s FROM 's3://bucket/x.parquet' WHERE i BETWEEN 500000 AND 500005";
+    check(sql, engine.query(sql), &expected(&format!("CREATE VIEW x AS {rows};\n"), &[sql.replace("'s3://bucket/x.parquet'", "x")])[0]);
+}
+
 /// Only the files that a filter about their names needs are requested, and the first one, which says what the columns are.
 #[test]
 fn filters_about_file_names() {

@@ -147,8 +147,8 @@ fn page_indexes() {
     let (mut engine, directory) = (engine(), Directory::new("copy-parquet-indexes"));
     engine.add("t", MemoryTable::new(vec![("i".into(), MemoryColumn::int64(&(0..200_000).collect::<Vec<_>>()))]));
     let path = directory.0.join("file.parquet");
-    // Pages have 20,480 rows, so there are five in each row group. The numbers of `mixed` are everywhere, and some pages of `some` only have nulls.
-    let rows = "SELECT i, 'user ' || lpad((i // 7)::VARCHAR, 6, '0') AS s, hash(i) % 1000 AS mixed, CASE WHEN i // 30000 % 2 = 0 THEN i / 4 END AS some, i::DECIMAL(30, 2) * 10000000000000000 AS large, [i, i + 1] AS l, {'n': -i, 'd': DATE '2020-01-01' + (i // 100)::INTEGER} AS st FROM t";
+    // Pages have 20,480 rows, so there are five in each row group. The numbers of `mixed` are everywhere, and some pages of `half` only have nulls.
+    let rows = "SELECT i, 'user ' || lpad((i // 7)::VARCHAR, 6, '0') AS s, hash(i) % 1000 AS mixed, CASE WHEN i // 30000 % 2 = 0 THEN i / 4 END AS half, i::DECIMAL(30, 2) * 10000000000000000 AS large, [i, i + 1] AS l, {'n': -i, 'd': DATE '2020-01-01' + (i // 100)::INTEGER} AS st FROM t";
     copy(&engine, rows, &path, "(ROW_GROUP_SIZE 100000)");
     check_with_pyarrow(&[&path]);
     for (sql, left_out) in [
@@ -157,7 +157,7 @@ fn page_indexes() {
         // Of these, only the range around both is known.
         ("SELECT i, l, st.d FROM x WHERE i BETWEEN 20000 AND 20500 OR i BETWEEN 150000 AND 150010", "38,560 of 200,000 rows"),
         ("SELECT count(*), sum(i), min(s) FROM x WHERE s >= 'user 001000' AND s < 'user 002000'", "79,520 of 100,000 rows"),
-        ("SELECT i, s, l FROM x WHERE some > 7000 AND some < 7010", "79,520 of 100,000 rows"),
+        ("SELECT i, s, l FROM x WHERE half > 7000 AND half < 7010", "79,520 of 100,000 rows"),
         ("SELECT count(*), sum(mixed) FROM x WHERE large >= 1900000000000000000000", "81,920 of 100,000 rows"),
         ("SELECT count(*), max(len(l)) FROM x WHERE st.d = DATE '2020-02-01'", "79,520 of 100,000 rows"),
         // Two conditions about different columns, which leave nothing.
@@ -166,8 +166,9 @@ fn page_indexes() {
         ("SELECT count(*), sum(x.i) FROM x JOIN (VALUES (3), (110000)) AS v (k) ON x.i = v.k", "159,040 of 200,000 rows"),
         // Without a filter, the pages say right away which one has the first rows.
         ("SELECT * FROM x ORDER BY i LIMIT 10", "79,520 of 100,000 rows"),
-        ("SELECT s, i FROM x ORDER BY s DESC, i LIMIT 10", "81,920 of 100,000 rows"),
-        ("SELECT i, st.n, some FROM x ORDER BY some DESC LIMIT 5", ""),
+        // The last text of a page can also be the first one of the next.
+        ("SELECT s, i FROM x ORDER BY s DESC, i LIMIT 10", "61,440 of 100,000 rows"),
+        ("SELECT i, st.n, half FROM x ORDER BY half DESC LIMIT 5", ""),
     ] {
         let sql = |table: &str| sql.replace("FROM x", &format!("FROM {table}")).replace("x.i", "i");
         let from_file = sql(&format!("'{}'", path.display()));

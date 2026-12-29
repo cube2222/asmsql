@@ -26,15 +26,15 @@ use crate::{
     sample,
     schedule::{Fetch, Fetched, Stop},
     sink::{BATCH, Sink},
-    storage::{End, InMemory, Storage, USUAL_FOOTER},
+    storage::{End, InMemory, Storage, USUAL_FOOTER, WithEnd},
 };
 use column::{Buffers as ColumnBuffers, ColumnReader};
 use compiler::{BestFirst, ColumnBatch, ColumnType, Condition, Conversion, ExtremeColumn, FirstKey, PipelineColumn, ROWS_PER_STEP, Scan, StructFields, UnsupportedColumn, grouped, lists::{ConstantItem, Needs, values_of}};
 use content::{PADDING, PageBuffer};
-use index::{PageFilter, Stretch};
+use index::{GAP, Loaded, OfColumn, PageFilter, Stretch};
 use lists::{ListBuffers, ListReader, Values};
-use metadata::{ColumnContent, FileColumn, HasLevels, Leaf, Metadata, Nesting, Page, Physical, Presence, RowGroup, TAIL, footer_len};
-use futures_util::{StreamExt, future, stream::{self, Stream}};
+use metadata::{ColumnContent, FileColumn, HasLevels, Leaf, Metadata, Nesting, Page, Physical, Piece, Presence, RowGroup, TAIL, footer_len};
+use futures_util::{FutureExt, StreamExt, future, stream::{self, Stream}};
 use present::{PresentBuffers, PresentReader, PresentValues};
 pub use runs::bits_at;
 use runs::Definition;
@@ -83,11 +83,13 @@ pub struct SkipOptions {
     pub filters: bool,
     pub dictionaries: bool,
     pub indexes: bool,
+    /// Asks them even if what they save is small, for tests with small files.
+    pub always: bool,
 }
 
 impl Default for SkipOptions {
     fn default() -> Self {
-        SkipOptions { filters: true, dictionaries: true, indexes: true }
+        SkipOptions { filters: true, dictionaries: true, indexes: true, always: false }
     }
 }
 
@@ -108,17 +110,27 @@ impl SkipOptions {
 pub(crate) struct Skipping {
     searches: Option<Arc<Searches>>,
     pages: Option<Arc<PageFilter>>,
+    /// Whether only the pages with needed rows are fetched, if the file isn't in memory.
+    fetches_less: bool,
+    always: bool,
+    /// How many bytes that saved.
+    unread: Arc<AtomicUsize>,
 }
 
 impl Skipping {
-    pub fn new(table: &ParquetTable, scan: &Scan, options: SkipOptions) -> Self {
-        Skipping { searches: Searches::new(table, scan, options).map(Arc::new), pages: options.indexes.then(|| PageFilter::new(table, scan)).flatten().map(Arc::new) }
+    /// If it's known already which rows are needed, there's nothing to find out about them.
+    pub fn new(table: &ParquetTable, scan: &Scan, is_known: bool, options: SkipOptions) -> Self {
+        let searches = if is_known { None } else { Searches::new(table, scan, options) };
+        let pages = if is_known || !options.indexes { None } else { PageFilter::new(table, scan) };
+        Skipping { searches: searches.map(Arc::new), pages: pages.map(Arc::new), fetches_less: options.indexes, always: options.always, unread: Arc::default() }
     }
 
     /// For the record of a statement: what it has found out.
     pub fn results(&self) -> impl Iterator<Item = String> {
         let of_searches = self.searches.as_ref().and_then(|searches| searches.result());
-        of_searches.into_iter().chain(self.pages.as_ref().and_then(|pages| pages.result()))
+        let unread = self.unread.load(Relaxed);
+        let unread = (unread > 0).then(|| format!("{:.1} MB weren't read, because the page index says where the rows are", unread as f64 / 1e6));
+        of_searches.into_iter().chain(self.pages.as_ref().and_then(|pages| pages.result())).chain(unread)
     }
 }
 
@@ -299,8 +311,11 @@ pub struct Morsel {
     place: usize,
     file: usize,
     row_group: usize,
-    /// If it's part of a sample, only these rows are read.
-    places: Option<Vec<Range<usize>>>,
+    /// If that's known already, the only rows that are needed.
+    places: Option<Vec<Stretch>>,
+    is_sample: bool,
+    /// What was fetched of each column of the file, unless that's all of them.
+    fetched: Option<Vec<OfColumn>>,
     /// See [`Fetch::least`].
     least: Vec<Start>,
     /// Whether none of its rows can pass, and it has no data. It still has its number, because others may wait for that.
@@ -332,8 +347,18 @@ impl ParquetFile {
         )?;
         if keep && bytes.len() as u64 == size {
             storage = Arc::new(InMemory::new(storage.name(), bytes, PADDING));
-        } else if keep {
+            return Ok(ParquetFile { metadata, storage });
+        }
+        if keep {
             memory.fetch_add(first, Relaxed);
+        }
+        // On S3, an index that was read together with the footer saves another request later.
+        let (start, index) = (size - bytes.len() as u64, metadata.indexes());
+        if storage.is_remote() && index.start >= start && !index.is_empty() {
+            let end = bytes[(index.start - start) as usize..].to_vec();
+            if memory.try_update(Relaxed, Relaxed, |left| left.checked_sub(end.len())).is_ok() {
+                storage = Arc::new(WithEnd { storage, start: index.start, end: Arc::new(end) });
+            }
         }
         Ok(ParquetFile { metadata, storage })
     }
@@ -490,45 +515,96 @@ impl ParquetTable {
             let ranges = self.leaves(&stored, file).0.into_iter().map(|leaf| metadata.row_groups[row_group].range(leaf)).collect();
             let number = if scan.finds_places { place } else { morsels.len() };
             let fetch = Fetch { number, file: storage.clone(), ranges, padding: PADDING, least: vec![] };
-            morsels.push((Morsel { number, place, file, row_group, places: None, least: vec![], is_ruled_out: false }, fetch));
+            let places = chosen.map(|chosen| chosen.stretches(place, metadata.row_groups[row_group].rows).map(Stretch::from).collect());
+            morsels.push((Morsel { number, place, file, row_group, places, is_sample: false, fetched: None, least: vec![], is_ruled_out: false }, fetch));
         }
         morsels
     }
 
-    /// The same morsels, but without the data of those whose Bloom filters say that no row can pass.
-    pub(crate) fn asking_filters(&self, morsels: Vec<(Morsel, Fetch)>, Skipping { searches, .. }: Skipping) -> impl Stream<Item = (Morsel, Fetch)> + Send + 'static + use<> {
-        let Some(searches) = searches else { return stream::iter(morsels).left_stream() };
-        let table = self.clone();
-        let ask = move |(morsel, fetch): (Morsel, Fetch)| {
-            let group = &table.files[morsel.file].metadata.row_groups[morsel.row_group];
-            let mut questions = searches.questions(&table, morsel.file, group, fetch.bytes());
-            let has_questions = !questions.is_empty();
-            // What's in memory already costs nothing.
-            let mut can_pass = true;
-            questions.retain(|question| match question.ask_now(&*fetch.file) {
-                Some(answer) => {
-                    can_pass &= answer;
-                    false
-                }
-                None => question.is_worth_reading(&*fetch.file),
-            });
-            let file = fetch.file.clone();
-            let asking = (can_pass && !questions.is_empty()).then(|| {
-                tokio::spawn(async move { future::join_all(questions.iter().map(|question| question.ask(&*file))).await.into_iter().all(|can_pass| can_pass) })
-            });
-            if has_questions && asking.is_none() {
-                searches.count_filter(!can_pass);
+    /// The same morsels, but without the data that nobody needs, according to Bloom filters and page indexes.
+    pub(crate) fn narrowed(&self, morsels: Vec<(Morsel, Fetch)>, scan: &Scan, skipping: Skipping, stop: &Stop) -> impl Stream<Item = (Morsel, Fetch)> + Send + 'static + use<> {
+        let (table, stored, stop) = (Arc::new(self.clone()), Arc::new(self.stored_columns(&scan.columns)), stop.clone());
+        let narrow = move |(morsel, fetch): (Morsel, Fetch)| {
+            let can_fetch_less = skipping.fetches_less && (skipping.pages.is_some() || morsel.places.is_some());
+            if skipping.searches.is_none() && !can_fetch_less {
+                return future::ready((morsel, fetch)).left_future();
             }
-            let searches = searches.clone();
-            async move {
-                if let Some(asking) = asking {
-                    can_pass = asking.await.expect("asking doesn't panic");
-                    searches.count_filter(!can_pass);
-                }
-                if can_pass { (morsel, fetch) } else { (Morsel { is_ruled_out: true, ..morsel }, Fetch { ranges: vec![], ..fetch }) }
+            let mut narrowing = Box::pin(table.clone().narrow(morsel, fetch, stored.clone(), skipping.clone(), stop.clone()));
+            // What's in memory already costs nothing, and the answer counts right away.
+            match narrowing.as_mut().now_or_never() {
+                Some(done) => future::ready(done).left_future(),
+                None => tokio::spawn(narrowing).map(|done| done.expect("asking doesn't panic")).right_future(),
             }
         };
-        stream::iter(morsels).map(ask).buffered(ASKED_AT_ONCE).right_stream()
+        stream::iter(morsels).map(narrow).buffered(ASKED_AT_ONCE)
+    }
+
+    async fn narrow(self: Arc<Self>, mut morsel: Morsel, mut fetch: Fetch, stored: Arc<Vec<(usize, Vec<usize>)>>, skipping: Skipping, stop: Stop) -> (Morsel, Fetch) {
+        let file = &*fetch.file;
+        let group = &self.files[morsel.file].metadata.row_groups[morsel.row_group];
+        let mut questions = skipping.searches.as_ref().map_or(vec![], |searches| searches.questions(&self, morsel.file, group, fetch.bytes()));
+        let has_questions = !questions.is_empty();
+        let mut can_pass = true;
+        questions.retain(|question| match question.ask_now(file) {
+            Some(answer) => {
+                can_pass &= answer;
+                false
+            }
+            None => skipping.always || question.is_worth_reading(file),
+        });
+        if can_pass && !questions.is_empty() {
+            can_pass = future::join_all(questions.iter().map(|question| question.ask(file))).await.into_iter().all(|can_pass| can_pass);
+        }
+        if let Some(searches) = skipping.searches.as_ref().filter(|_| has_questions) {
+            searches.count_filter(!can_pass);
+        }
+        // If it's in memory, skipping pages while it's processed is faster.
+        let is_in_memory = fetch.ranges.first().is_none_or(|range| file.cached(range.clone(), PADDING).is_some());
+        if can_pass && !is_in_memory && skipping.fetches_less {
+            can_pass = self.fetch_less(&mut morsel, &mut fetch, group, &stored, &skipping, &stop).await;
+        }
+        if can_pass { (morsel, fetch) } else { (Morsel { is_ruled_out: true, ..morsel }, Fetch { ranges: vec![], ..fetch }) }
+    }
+
+    /// Finds out which pages are needed, and only fetches these. Returns whether there are any.
+    async fn fetch_less(&self, morsel: &mut Morsel, fetch: &mut Fetch, group: &RowGroup, stored: &[(usize, Vec<usize>)], skipping: &Skipping, stop: &Stop) -> bool {
+        let file = fetch.file.clone();
+        let (leaves, places) = self.leaves(stored, morsel.file);
+        // Pages of columns with lists don't say how many values their rows have.
+        let mut are_flat = vec![true; leaves.len()];
+        for ((column, _), leaf) in stored.iter().zip(places) {
+            are_flat[leaf] &= match &self.columns[*column].files[morsel.file] {
+                InFile::Values { nesting, .. } => nesting.is_none(),
+                InFile::Presence(presence) => presence.leaves.iter().any(|(other, _, lists)| *other == leaves[leaf] && *lists == 0),
+            };
+        }
+        let of_pages = |leaf: usize| group.index(leaves[leaf]).filter(|_| are_flat[leaf]).map(|index| index.places.clone());
+        let filter = skipping.pages.as_ref().filter(|_| morsel.places.is_none());
+        let mut asked = filter.map_or(vec![], |pages| pages.asks(self, morsel.file, group));
+        if asked.is_empty() && morsel.places.is_none() {
+            return true;
+        }
+        asked.extend((0..leaves.len()).filter_map(of_pages));
+        let index = Loaded::read(&*file, asked, if skipping.always { usize::MAX } else { fetch.bytes() }).await;
+        if let Some(pages) = filter {
+            // Nobody has to ask again.
+            let all = || vec![Stretch::from(0..group.rows)];
+            morsel.places = Some(pages.select(self, morsel.file, group, stop, |range| index.get(&*file, range)).unwrap_or_else(all));
+        }
+        let rows: Vec<Range<usize>> = morsel.places.iter().flatten().map(|stretch| stretch.rows.clone()).collect();
+        let mut ranges = vec![];
+        let columns = (0..leaves.len()).map(|leaf| {
+            let places = of_pages(leaf).and_then(|range| index.get(&*file, &range));
+            OfColumn::new(places.as_deref(), group.range(leaves[leaf]), group.rows, &rows, if skipping.always { 0 } else { GAP }, &mut ranges)
+        });
+        let columns = columns.collect();
+        let before = fetch.bytes();
+        let less = Fetch { ranges, least: fetch.least.clone(), file, ..*fetch };
+        if less.bytes() < before {
+            skipping.unread.fetch_add(before - less.bytes(), Relaxed);
+            (*fetch, morsel.fetched) = (less, Some(columns));
+        }
+        !rows.is_empty()
     }
 
     /// The columns of a file that some of these need, each of them once. Whether a struct is there comes from the same one as a field that's read anyway. Also returns
@@ -636,7 +712,8 @@ impl ParquetTable {
         morsels.extend(all.into_iter().enumerate().filter(|(i, _)| wanted.next_if_eq(i).is_some()).map(|(_, morsel)| morsel));
         let parts = morsels.len();
         for (morsel, _) in morsels {
-            morsel.places = Some(sample::places(self.files[morsel.file].metadata.row_groups[morsel.row_group].rows, parts));
+            let places = sample::places(self.files[morsel.file].metadata.row_groups[morsel.row_group].rows, parts);
+            (morsel.places, morsel.is_sample) = (Some(places.into_iter().map(Stretch::from).collect()), true);
         }
     }
 
@@ -682,7 +759,7 @@ impl ParquetTable {
         &self,
         morsel: Morsel,
         chosen: Option<&ChosenRows>,
-        Skipping { searches, pages: page_filter }: &Skipping,
+        Skipping { searches, pages: page_filter, .. }: &Skipping,
         data: &Fetched,
         columns: &TextKernels,
         buffers: &mut Vec<Buffers>,
@@ -705,8 +782,8 @@ impl ParquetTable {
         let file = &self.files[morsel.file];
         let row_group = &file.metadata.row_groups[morsel.row_group];
         let read = |range: &Range<u64>| file.storage.cached(range.clone(), 0);
-        let selected = match &morsel.places {
-            Some(places) => Some(places.iter().cloned().map(Stretch::from).collect()),
+        let selected = match morsel.places {
+            Some(places) => Some(places),
             None => page_filter.as_ref().and_then(|pages| pages.select(self, morsel.file, row_group, stop, read)),
         };
         let stretches = selected.unwrap_or_else(|| vec![Stretch::from(0..row_group.rows)]);
@@ -717,6 +794,7 @@ impl ParquetTable {
         let wanted = self.stored_columns(columns.columns);
         buffers.resize_with(wanted.len(), Buffers::default);
         let (leaves, places) = self.leaves(&wanted, morsel.file);
+        let pieces = |range: usize| morsel.fetched.as_ref().map_or_else(|| vec![Piece::Pages { data: &data.ranges[range], starts: None }], |fetched| fetched[range].pieces(&data.ranges));
         // Before anything is read, their dictionaries may say that it isn't necessary.
         let mut searched: BTreeMap<usize, Vec<Page>> = BTreeMap::new();
         for (((number, _), range), buffers) in wanted.iter().zip(&places).zip(&mut *buffers) {
@@ -725,7 +803,7 @@ impl ParquetTable {
             let InFile::Values { physical, conversion, level, nesting: None, .. } = &column.files[morsel.file] else { continue };
             let has = HasLevels { repetition: false, definition: *level > 0 };
             let place = Place { file, column };
-            let mut pages = reading(|| place.to_string(), || row_group.pages(leaves[*range], has, &data.ranges[*range], &mut buffers.pages, memory))?;
+            let mut pages = reading(|| place.to_string(), || row_group.pages(leaves[*range], has, pieces(*range), &mut buffers.pages, memory))?;
             if reading(|| place.to_string(), || Ok(searches.rules_out(*number, (*physical, *conversion), &mut pages, &mut buffers.dictionary, memory)))? {
                 leave_out(sink);
                 return Ok(());
@@ -742,11 +820,10 @@ impl ParquetTable {
                 if let Some(pages) = searched.remove(number) {
                     return Ok(pages);
                 }
-                let mut pages = reading(|| place.to_string(), || row_group.pages(leaves[range], has, &data.ranges[range], counted, memory))?;
+                let mut pages = reading(|| place.to_string(), || row_group.pages(leaves[range], has, pieces(range), counted, memory))?;
                 pages.iter_mut().for_each(|page| page.is_sampled = is_sampled);
                 Ok(pages)
             };
-            let is_sample = morsel.places.is_some();
             let kind = match &column.files[morsel.file] {
                 InFile::Presence(Presence { level, lists: around, leaves: all }) if !around.is_empty() => {
                     let (_, most, deepest) = *all.iter().find(|(leaf, ..)| *leaf == leaves[range]).expect("it's one of them");
@@ -765,7 +842,7 @@ impl ParquetTable {
                     let of = std::iter::successors(values_of(column.ty), |ty| values_of(*ty)).last().expect("it's a list");
                     let needs = columns.needs(outputs);
                     // How many values a list has is at the start of each page.
-                    let pages = pages(HasLevels { repetition: true, definition: true }, is_sample || needs == Needs::Count)?;
+                    let pages = pages(HasLevels { repetition: true, definition: true }, morsel.is_sample || needs == Needs::Count)?;
                     let values = if of.is_text() {
                         let output = match &needs {
                             Needs::Found { wanted: ConstantItem::Bytes(text), .. } if nesting.lists.len() == 1 => (Some(columns.is_same(outputs[0], text)), None, ColumnType::Int32),
@@ -779,7 +856,7 @@ impl ParquetTable {
                 }
                 InFile::Values { physical, conversion, level, nesting: None, .. } => {
                     let levels = (*level > 0).then_some(Definition { present: *level, most: *level });
-                    let pages = pages(HasLevels { repetition: false, definition: levels.is_some() }, is_sample)?;
+                    let pages = pages(HasLevels { repetition: false, definition: levels.is_some() }, morsel.is_sample)?;
                     // The planner decides that, and then functions can also take the place of the column.
                     let is_large = column.ty.can_be_large() && outputs.iter().map(|output| &columns.columns[*output]).any(|output| output.ty == ColumnType::Text || output.function.is_some());
                     if column.ty.is_text() || is_large {

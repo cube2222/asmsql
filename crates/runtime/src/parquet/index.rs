@@ -6,21 +6,23 @@
 //! ```
 //!
 //! An index is only a hint. If it doesn't fit together with the rest of the file, it isn't used.
+//!
+//! If the file is in memory already, the reader just skips these pages. Otherwise, only the others are [fetched](OfColumn).
 
 use super::{
     InFile, ParquetTable, ends_by,
-    metadata::{PageBounds, PageIndex, RowGroup},
-    search::Success,
+    metadata::{PageBounds, PageIndex, Piece, RowGroup},
+    search::{LEAST_REMOTE, LEAST_SAVED, Success},
     thrift::{Field, Reader},
 };
 use crate::{
     bound::{Bound, Start},
     broken::{catch, require},
     schedule::Stop,
-    storage::Bytes,
+    storage::{Bytes, Storage},
 };
 use compiler::{Condition, FirstKey, KeyCondition, Scan, TextCondition, TextKeyCondition};
-use std::{ops::Range, sync::atomic::{AtomicUsize, Ordering::Relaxed}};
+use std::{ops::Range, sync::{Arc, atomic::{AtomicUsize, Ordering::Relaxed}}};
 
 /// The index has to rule out at least one in so many rows of a row group. Otherwise, all of it is read at once.
 const LEAST_LEFT_OUT: usize = 8;
@@ -63,6 +65,123 @@ impl From<Range<usize>> for Stretch {
     }
 }
 
+/// What's fetched of a column.
+pub enum OfColumn {
+    /// The only range of bytes, by its number.
+    Whole(usize),
+    Pages {
+        /// The first of its ranges.
+        range: usize,
+        /// Whether that one is only about what comes before the first page, such as a dictionary.
+        has_start: bool,
+        /// Which pages each of the others has.
+        runs: Vec<Range<usize>>,
+        /// See [`Pages::starts`].
+        starts: Vec<usize>,
+    },
+}
+
+/// Pages that nobody needs are fetched as well if there are only so few bytes between two others.
+pub const GAP: u64 = 32 << 10;
+
+impl OfColumn {
+    /// Only the pages that have some of these rows, if the index says where they are, and those between them if they are smaller than `gap`. Adds the ranges of bytes to the
+    /// others.
+    pub fn new(places: Option<&[u8]>, column: Range<u64>, rows_of_group: usize, rows: &[Range<usize>], gap: u64, ranges: &mut Vec<Range<u64>>) -> OfColumn {
+        let range = ranges.len();
+        let Some((places, starts)) = places.and_then(|bytes| catch(|| Ok((places_of(bytes, &column), starts(bytes, rows_of_group)))).ok()) else {
+            ranges.push(column);
+            return OfColumn::Whole(range);
+        };
+        let has_start = places[0].start > column.start;
+        ranges.extend(has_start.then(|| column.start..places[0].start));
+        let mut needed = rows.iter().peekable();
+        let mut runs: Vec<Range<usize>> = vec![];
+        for page in 0..places.len() {
+            while needed.next_if(|rows| rows.end <= starts[page]).is_some() {}
+            if needed.peek().is_none_or(|rows| rows.start >= starts[page + 1]) {
+                continue;
+            }
+            match runs.last_mut() {
+                Some(last) if places[page].start - places[last.end - 1].end <= gap => last.end = page + 1,
+                _ => runs.push(page..page + 1),
+            }
+        }
+        ranges.extend(runs.iter().map(|pages| places[pages.start].start..places[pages.end - 1].end));
+        OfColumn::Pages { range, has_start, runs, starts }
+    }
+
+    /// What was read of it, in the order of its rows.
+    pub fn pieces<'a>(&'a self, ranges: &'a [Bytes]) -> Vec<Piece<'a>> {
+        let (range, has_start, runs, starts) = match self {
+            OfColumn::Whole(range) => return vec![Piece::Pages { data: &ranges[*range], starts: None }],
+            OfColumn::Pages { range, has_start, runs, starts } => (*range, *has_start, runs, starts),
+        };
+        // Pages can be empty, so there can also be some without any rows between two runs.
+        let missing = |pages: Range<usize>| Some(starts[pages.end] - starts[pages.start]).filter(|rows| *rows > 0).map(|rows| Piece::Missing { rows });
+        let mut pieces = vec![];
+        pieces.extend(has_start.then(|| Piece::Pages { data: &ranges[range], starts: Some(&starts[..1]) }));
+        let mut next = 0;
+        for (pages, data) in runs.iter().zip(&ranges[range + has_start as usize..]) {
+            pieces.extend(missing(next..pages.start));
+            pieces.push(Piece::Pages { data, starts: Some(&starts[pages.start..=pages.end]) });
+            next = pages.end;
+        }
+        pieces.extend(missing(next..starts.len() - 1));
+        pieces
+    }
+}
+
+/// Where the pages of a column are, with their headers. Panics if that can't be true.
+fn places_of(bytes: &[u8], column: &Range<u64>) -> Vec<Range<u64>> {
+    let place = |r: &mut Reader| {
+        let (mut start, mut len, mut field) = (0, 0, Field::default());
+        while r.next(&mut field) {
+            match field.id {
+                1 => start = r.large_size(),
+                2 => len = r.size() as u64,
+                _ => r.skip(field.kind),
+            }
+        }
+        start..start + len
+    };
+    let (mut places, mut r, mut field) = (vec![], Reader::new(bytes), Field::default());
+    while r.next(&mut field) {
+        match field.id {
+            1 => places = r.list(place),
+            _ => r.skip(field.kind),
+        }
+    }
+    // Between them, there can be pages of another kind.
+    let are_inside = places.first().is_some_and(|first| first.start >= column.start) && places.last().is_some_and(|last| last.end <= column.end);
+    require(are_inside && places.iter().all(|place| place.start < place.end) && places.is_sorted_by(|before, after| before.end <= after.start), "pages aren't where the index says");
+    places
+}
+
+/// Some parts of an index that weren't in memory.
+#[derive(Default)]
+pub struct Loaded(Vec<(Range<u64>, Arc<Vec<u8>>)>);
+
+impl Loaded {
+    /// Reads what isn't in memory yet. That has to be much smaller than what it can save. On S3, a request takes as long as reading about 3 MB, but there are many at the same
+    /// time.
+    pub async fn read(file: &dyn Storage, mut ranges: Vec<Range<u64>>, needed: usize) -> Loaded {
+        ranges.retain(|range| file.cached(range.clone(), 0).is_none());
+        let size: u64 = ranges.iter().map(|range| range.end - range.start).sum();
+        if ranges.is_empty() || size as usize * LEAST_SAVED > needed || file.is_remote() && needed < LEAST_REMOTE {
+            return Loaded::default();
+        }
+        let wanted = ranges.iter().map(|range| (range.clone(), vec![0; (range.end - range.start) as usize])).collect();
+        // Without an index, everything is read, and that says what's wrong.
+        Loaded(file.read(wanted).await.map_or(vec![], |all| ranges.into_iter().zip(all.into_iter().map(Arc::new)).collect()))
+    }
+
+    pub fn get(&self, file: &dyn Storage, wanted: &Range<u64>) -> Option<Bytes> {
+        let loaded = self.0.iter().find(|(range, _)| range == wanted);
+        loaded.map(|(_, bytes)| Bytes::Shared(bytes.clone(), 0..bytes.len())).or_else(|| file.cached(wanted.clone(), 0))
+    }
+}
+
 /// What the index says about the pages of a column.
 struct Pages {
     bounds: PageBounds,
@@ -92,6 +211,16 @@ impl PageFilter {
         // Then the parts that are skipped have to be counted as well.
         let is_possible = !columns.is_empty() && !scan.finds_places;
         is_possible.then(|| PageFilter { numbers, keys, texts, text_keys, first, columns, success: Success::default(), rows: AtomicUsize::new(0), left_out: AtomicUsize::new(0) })
+    }
+
+    /// Which parts of the file say something about the rows of a row group.
+    pub fn asks(&self, table: &ParquetTable, file: usize, group: &RowGroup) -> Vec<Range<u64>> {
+        let index = |column: &usize| {
+            let InFile::Values { leaf, nesting: None, .. } = &table.columns[*column].files[file] else { return None };
+            let PageIndex { bounds: Some(bounds), places } = group.index(*leaf)? else { return None };
+            Some([bounds.clone(), places.clone()])
+        };
+        if self.success.is_worth_it() { self.columns.iter().filter_map(index).flatten().collect() } else { vec![] }
     }
 
     /// Which rows of a row group can be needed, in their order. `None` if nothing says that, or if it's nearly all of them. `read` returns a part of the file, if that's possible.
@@ -259,6 +388,34 @@ mod tests {
         assert_eq!(in_both(&[0..10], &[2..5, 7..20]), [2..5, 7..10]);
         assert!(in_both(&[0..3, 5..8], &[3..5]).is_empty() && in_both(&[], &[1..6]).is_empty());
         assert_eq!(in_both(&[0..3, 5..8, 9..10], &[1..6, 6..10]), [1..3, 5..6, 6..8, 9..10]);
+    }
+
+    #[test]
+    fn only_some_pages() {
+        // Pages of 100 KB and 10 rows, after a dictionary with 50 bytes. The fourth one is small.
+        let ends = [100_050, 200_050, 300_050, 310_050, 400_050];
+        let number = |id: u8, value: u64| [vec![id << 4 | 6], varint(2 * value)].concat();
+        let pages = [50].into_iter().chain(ends).zip(ends).enumerate();
+        let pages: Vec<Vec<u8>> = pages.map(|(row, (start, end))| [number(1, start), [vec![0x15], varint(2 * (end - start))].concat(), number(1, 10 * row as u64), vec![0]].concat()).collect();
+        let index = [vec![0x19, 5 << 4 | 12], pages.concat(), vec![0]].concat();
+        let read = |rows: &[Range<usize>]| {
+            let mut ranges = vec![];
+            let OfColumn::Pages { range: 0, has_start: true, runs, starts } = OfColumn::new(Some(&index), 0..400_050, 45, rows, GAP, &mut ranges) else { panic!("it has pages") };
+            assert!(starts == [0, 10, 20, 30, 40, 45] && ranges.remove(0) == (0..50));
+            (runs, ranges)
+        };
+        assert_eq!(read(&[0..45]), (vec![0..5], vec![50..400_050]));
+        assert_eq!(read(&[9..10, 40..41]), (vec![0..1, 4..5], vec![50..100_050, 310_050..400_050]));
+        assert_eq!(read(&[9..11]), (vec![0..2], vec![50..200_050]));
+        // The one in between has only 10 KB.
+        assert_eq!(read(&[25..26, 44..45]), (vec![2..5], vec![200_050..400_050]));
+        // It isn't a part of this one.
+        let mut ranges = vec![];
+        assert!(matches!(OfColumn::new(Some(&index), 0..400_049, 45, &[0..1], GAP, &mut ranges), OfColumn::Whole(0)) && ranges == [0..400_049]);
+    }
+
+    fn varint(value: u64) -> Vec<u8> {
+        if value < 128 { vec![value as u8] } else { [vec![value as u8 | 128], varint(value >> 7)].concat() }
     }
 
     #[test]

@@ -41,7 +41,7 @@ scripts/add_workspace.sh <name>                                    # a copy of t
 
 They're in `local/`, which isn't checked in. `scripts/data.sh` makes the data, and `scripts/linux_setup.sh` prepares a whole Ubuntu machine.
 
-- `data/tpch`, `data/tpcds`, `data/job`, `data/hits`: the benchmarks. `data/bench` has synthetic columns, and `data/reviews` and `data/csv` are for JSON and CSV.
+- `data/tpch`, `data/tpcds`, `data/job`, `data/hits`: the benchmarks. `data/periods` has sessions and trades for joins by time, `data/bench` has synthetic columns, and `data/reviews` and `data/csv` are for JSON and CSV.
 - `sqlstorm`: only `open` may be read.
 - `tools`: DataFusion, PostgreSQL, and a DuckDB for the local CPU. Pass `-no-agent` to DuckDB.
 

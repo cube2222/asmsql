@@ -20,16 +20,21 @@ pub struct Progress<'a> {
     complete: BTreeSet<usize>,
     /// The links that are done.
     pub done: BTreeSet<usize>,
+    /// The stored tables where each key has only one row, as far as they are finished. For all others, nobody knows.
+    single: BTreeSet<usize>,
+    /// What the table of the latest stage has got [from its only matches](Self::through).
+    pub gained: BTreeSet<usize>,
     has_ended: bool,
 }
 
 impl<'a> Progress<'a> {
     pub fn new(joins: &'a Joins, finished: &[Finished]) -> Self {
         let left = (0..joins.tables.len()).collect();
-        let mut progress = Progress { joins, left, stored: vec![], waiting: vec![], marked: BTreeSet::new(), complete: BTreeSet::new(), done: BTreeSet::new(), has_ended: false };
-        for Finished { stage, .. } in finished {
+        let mut progress = Progress { joins, left, stored: vec![], waiting: vec![], marked: BTreeSet::new(), complete: BTreeSet::new(), done: BTreeSet::new(), single: BTreeSet::new(), gained: BTreeSet::new(), has_ended: false };
+        for Finished { stage, is_stored, most_matches, .. } in finished {
             let is_possible = progress.add(stage);
             debug_assert!(is_possible, "{stage:?}");
+            progress.single.extend((*is_stored && *most_matches <= 1).then_some(stage.table));
         }
         progress
     }
@@ -89,6 +94,50 @@ impl<'a> Progress<'a> {
         self.joins.tables[table].side.is_some_and(|link| self.joins.links[link].right == table)
     }
 
+    /// Whether a match in any of the stored tables is certainly the only one.
+    pub(super) fn has_single(&self) -> bool {
+        !self.single.is_empty()
+    }
+
+    /// The keys that a row gets from its only match in a stored table: those that this one has, and what it got in the same way. So if the joins form a cycle, a key that connects two
+    /// tables that are looked up already isn't lost. In `a.store = s.store AND b.store = t.store AND s.id = t.id AND a.week = b.week`, `b` can be stored by the week and the id after it
+    /// has looked up `t`, and `a` has both as well after it has looked up `s`.
+    fn through(&self, table: usize) -> BTreeSet<usize> {
+        let Some(stage) = self.stored(table).filter(|_| self.single.contains(&table) && self.is_compared_later(table)) else { return BTreeSet::new() };
+        let Joins { tables, keys, .. } = self.joins;
+        // Who looks it up has the keys for that anyway. And those that only tables below it have are compared already.
+        let below = self.below(stage);
+        let is_elsewhere = |other: &usize| *other != table && tables[*other].side.is_none() && !below.contains(other);
+        let is_left = |key: &usize| !stage.keys.contains(key) && self.joins.can_be_gained(*key) && keys[*key].of.keys().any(is_elsewhere);
+        self.joins.keys_of(table).into_iter().chain(stage.lookups.iter().flat_map(|other| self.through(*other))).filter(is_left).collect()
+    }
+
+    /// What a table has got like that when it was stored before.
+    fn gained_before(&self, table: usize) -> BTreeSet<usize> {
+        self.stored(table).into_iter().flat_map(|stage| &stage.lookups).flat_map(|other| self.through(*other)).collect()
+    }
+
+    /// Whether a table has all of these keys, itself or together with some others.
+    fn has_keys(&self, table: usize, gained: &BTreeSet<usize>, keys: &BTreeSet<usize>) -> bool {
+        let own = self.joins.keys_of(table);
+        keys.is_subset(&own) || self.is_compared_later(table) && keys.iter().all(|key| self.joins.can_be_gained(*key) && (own.contains(key) || gained.contains(key)))
+    }
+
+    /// What a table can get like that at most, from everything that waits to be looked up.
+    pub fn possible(&self, table: usize) -> BTreeSet<usize> {
+        let mut gained = self.gained_before(table);
+        if self.is_compared_later(table) {
+            let next = |gained: &BTreeSet<usize>| {
+                let others = self.waiting.iter().filter(|other| **other != table && self.stored(**other).is_some_and(|stage| self.has_keys(table, gained, &stage.keys)));
+                others.map(|other| self.through(*other)).find(|more| !more.is_subset(gained))
+            };
+            while let Some(mut more) = next(&gained) {
+                gained.append(&mut more);
+            }
+        }
+        gained
+    }
+
     /// If a stage of this table can look up a stored one, this returns the link for that. Within a side, it's an inner join, which has
     /// none.
     pub fn lookup(&self, table: usize, other: usize) -> Option<Option<usize>> {
@@ -96,7 +145,7 @@ impl<'a> Progress<'a> {
         let keys = &self.stored(other).filter(|_| self.waiting.contains(&other) && !self.marked.contains(&other))?.keys;
         if tables[table].side == tables[other].side {
             let has_all = self.is_compared_later(other) || !self.is_root(other) && self.shared(other).is_subset(keys);
-            return (keys.is_subset(&self.joins.keys_of(table)) && has_all && !self.is_needed_for_link(other, table)).then_some(None);
+            return (self.has_keys(table, &self.gained, keys) && has_all && !self.is_needed_for_link(other, table)).then_some(None);
         }
         let link = self.joins.link_between(table, other)?;
         let Link { kind, ref left, right, ref keys, outer, .. } = links[link];
@@ -117,14 +166,21 @@ impl<'a> Progress<'a> {
         let mut progress = self.clone();
         progress.left.remove(&table);
         progress.waiting.retain(|other| *other != table);
+        progress.gained = self.gained_before(table);
         let mut lookups = vec![];
         // Some of them are only possible after others.
         while let Some((other, link)) = progress.waiting.iter().find_map(|other| Some((*other, progress.lookup(table, *other).filter(|link| is_wanted(*other, *link))?))) {
-            progress.waiting.retain(|waiting| *waiting != other);
-            progress.done.extend(link);
+            progress.looks_up(other, link);
             lookups.push(other);
         }
         lookups
+    }
+
+    /// The current stage has looked up a stored table.
+    fn looks_up(&mut self, other: usize, link: Option<usize>) {
+        self.waiting.retain(|waiting| *waiting != other);
+        self.done.extend(link);
+        self.gained.append(&mut self.through(other));
     }
 
     /// Whether a stored table can filter another one.
@@ -133,10 +189,15 @@ impl<'a> Progress<'a> {
         filter.table != table && !is_constant && filter.keys.is_subset(&self.joins.keys_of(table)) && self.joins.can_filter(filter.table, table)
     }
 
+    /// Whether a table has these keys, or can still get them.
+    fn could_have(&self, table: usize, keys: &BTreeSet<usize>) -> bool {
+        self.has_keys(table, &BTreeSet::new(), keys) || self.has_single() && self.has_keys(table, &self.possible(table), keys)
+    }
+
     /// Whether something can still look up a table by these keys. Otherwise, rows without them could be missing.
     fn are_useful(&self, table: usize, keys: &BTreeSet<usize>) -> bool {
         let Joins { tables, links, .. } = self.joins;
-        let is_same_side = |other: usize| other != table && tables[other].side == tables[table].side && keys.is_subset(&self.joins.keys_of(other));
+        let is_same_side = |other: usize| other != table && tables[other].side == tables[table].side && self.could_have(other, keys);
         let is_of_link = |link: usize| !self.done.contains(&link) && links[link].keys == *keys && (links[link].right == table || links[link].left.contains(&table));
         (0..tables.len()).any(is_same_side) || (0..links.len()).any(is_of_link)
     }
@@ -169,7 +230,7 @@ impl<'a> Progress<'a> {
             let Link { left, right, keys: of_link, .. } = &links[link];
             of_link == keys && (*right == stored && left.contains(&table) || *right == table && left.contains(&stored))
         };
-        let is_same_side = tables[table].side == tables[stored].side && keys.is_subset(&self.joins.keys_of(table));
+        let is_same_side = tables[table].side == tables[stored].side && self.could_have(table, keys);
         is_same_side || (0..links.len()).any(|link| !self.done.contains(&link) && is_of_link(link))
     }
 
@@ -190,6 +251,7 @@ impl<'a> Progress<'a> {
             return false;
         }
         self.marked.remove(&table);
+        self.gained = if again { self.gained_before(table) } else { BTreeSet::new() };
         // What it has looked up before belongs to it.
         let before = if again { self.stored(table).expect("it waits").lookups.clone() } else { vec![] };
         let mut has_to_end = false;
@@ -198,13 +260,12 @@ impl<'a> Progress<'a> {
         let (of_left, others): (Vec<&usize>, Vec<&usize>) = lookups.iter().partition(is_left_side);
         for other in others.into_iter().chain(of_left) {
             let Some(link) = self.lookup(table, *other) else { return false };
-            self.waiting.retain(|waiting| waiting != other);
-            self.done.extend(link);
+            self.looks_up(*other, link);
             has_to_end |= link.is_some_and(|link| self.joins.has_rest_of_rows(link, table));
         }
         let is_new = |at: usize| !filters[..at].contains(&filters[at]) && !lookups.contains(&filters[at]);
         let is_possible = |at: usize| is_new(at) && self.stored(filters[at]).is_some_and(|filter| self.can_filter(table, filter));
-        if !(0..filters.len()).all(is_possible) || !keys.is_subset(&self.joins.keys_of(table)) {
+        if !(0..filters.len()).all(is_possible) || !self.has_keys(table, &self.gained, keys) {
             return false;
         }
         if let Some(other) = marks {
@@ -230,6 +291,7 @@ impl<'a> Progress<'a> {
         if !self.are_useful(table, keys) || self.has_to_be_complete(table, keys) {
             return false;
         }
+        self.single.remove(&table);
         self.stored.retain(|stage| stage.table != table);
         self.stored.push(Stage { lookups: [before, lookups.clone()].concat(), ..stage.clone() });
         self.waiting.push(table);

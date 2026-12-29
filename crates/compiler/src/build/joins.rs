@@ -22,7 +22,7 @@ pub struct SampledTable {
 pub struct StoredStage {
     pub scan: Scan,
     /// What other tables find its rows by. It gets the rows that are left after all filters. A part of it can only be null if rows without
-    /// a match are needed as well.
+    /// a match are needed as well, or if it's from another table.
     pub key: KeyRows,
     /// If it helps to sort the rows with the same key, the numbers to sort them by. They are also in each key above, after everything else. If there are several, the rows are only
     /// sorted by one of them, and another one can be their [`StoredEnd`]. Which ones these are is decided once all rows are there.
@@ -109,7 +109,9 @@ impl Joins {
         let necessary = best.as_ref().map(|(order, _)| order.clone()).or_else(|| self.order_to_find_best(stage, finished));
         let is_sorted = necessary.is_some();
         let orders = necessary.map_or_else(|| self.useful_orders(stage, finished), |order| vec![(order, None)]);
-        let mut keys: Vec<Expr> = stage.keys.iter().map(|key| self.keys[*key].of[&stage.table].clone()).collect();
+        let own_key = |key: &usize| self.keys[*key].of.get(&stage.table);
+        let has_all_keys = stage.keys.iter().all(|key| own_key(key).is_some());
+        let keys: Vec<Expr> = stage.keys.iter().filter_map(own_key).cloned().collect();
         // Rows without a key never have a match. That only rules them out if they aren't needed without one.
         let conditions = keys.iter().chain(orders.iter().map(|(order, _)| order)).filter(|_| !keeps_all).map(|key| key.clone().is_present()).collect();
         let mut table = self.scan_with_lookups(&facts, stage, finished, conditions);
@@ -117,16 +119,17 @@ impl Joins {
         // Rows without that number never have a match either.
         let new_order = |(by, is_smaller)| if best.is_some() { Some(StoredOrder { by, null: None, has_ties: true, is_smaller: None }) } else { StoredOrder::new(by, is_smaller, keeps_all, &known) };
         let orders: Vec<StoredOrder> = orders.into_iter().filter_map(new_order).collect();
-        keys.extend(orders.iter().map(StoredOrder::number));
         let of_equal = if best.is_some() { self.numbers_of_equal(stage.table) } else { vec![] };
         let equal = of_equal.len();
-        keys.extend(of_equal);
-        let key = table.key_rows(&keys.iter().collect::<Vec<_>>(), &known);
+        let numbers: Vec<Expr> = orders.iter().map(StoredOrder::number).chain(of_equal).collect();
+        let own_key = has_all_keys.then(|| table.key_rows(&keys.iter().chain(&numbers).collect::<Vec<_>>(), &known));
+        // If a part of it is from its match in another table, that has to be there first.
+        let key_across = (!has_all_keys).then(|| self.own_keys(stage, finished).into_iter().chain(numbers.iter().map(|number| self.among_all(stage.table, number))).collect::<Vec<_>>());
         let needed = self.needed_later(stage, finished).into_iter();
         let columns: Vec<(usize, usize)> = needed.map(|number| (number, table.column(&Expr::column(number, facts.columns[number].ty)))).collect();
         let (matches, marks) = self.matches(&mut table, stage, finished);
         let joined = self.joined_facts(stage, finished, &table, 1, false);
-        self.add_checks(&mut table, stage, finished, &joined);
+        let key = self.go_across(&mut table, stage, finished, &joined, key_across.as_deref()).or(own_key).expect("it's one of the two");
         let is_read_again = self.pending(stage, finished).any(|link| self.links[link].left.contains(&stage.table));
         let has_nothing = columns.is_empty() && orders.is_empty() && !is_read_again;
         let is_only_there = !self.is_copied(stage.table) || self.is_only_there(stage.table) && matches.is_empty() && marks.is_empty();
@@ -171,7 +174,7 @@ impl Joins {
         let columns = needed.map(|number| (number, table.column(&Expr::column(number, facts.columns[number].ty)))).collect();
         let (matches, marks) = self.matches(&mut table, stage, finished);
         let joined = self.joined_facts(stage, finished, &table, 1, false);
-        self.add_checks(&mut table, stage, finished, &joined);
+        self.go_across(&mut table, stage, finished, &joined, None);
         let last = if best.is_largest { Best::Last } else { Best::First };
         StoredStage { scan: table.scan(), key, orders: vec![], is_sorted: false, equal: of_equal.len(), best: Some(last), columns, matches, marks, only_keys: false }
     }
@@ -233,7 +236,7 @@ impl Joins {
         };
         let sources = self.sources(&pipelines.scan.columns, stage.table, &mut table, finished, &marks);
         let joined = self.joined_facts(stage, finished, &table, 1, false);
-        self.add_checks(&mut table, stage, finished, &joined);
+        self.go_across(&mut table, stage, finished, &joined, None);
         // All of these rows come on their own anyway.
         let rest_of = self.rest_of(stage).filter(|_| running.is_none());
         // Row groups can still be skipped by a key of this table, unless rows without a match in there are needed.
@@ -359,10 +362,14 @@ impl Joins {
 
     /// Adds a lookup in a finished table.
     pub(super) fn add_lookup(&self, table: &mut Table, own: usize, finished: &Finished, keeps: Keeps, condition: Option<PairFilter>, best: Option<Best>) {
-        // It can run before the filter, which may be what rules out null.
-        let known: Vec<Bounds> = table.all.all_bounds();
-        let key: Vec<&Expr> = finished.stage.keys.iter().map(|key| &self.keys[*key].of[&own]).collect();
-        let key = table.key_rows(&key, &known);
+        let key = if self.is_after_others(own, finished) {
+            // Once all others are there, `go_across` makes it.
+            KeyRows::default()
+        } else {
+            // It can run before the filter, which may be what rules out null.
+            let known: Vec<Bounds> = table.all.all_bounds();
+            table.key_rows(&finished.stage.keys.iter().map(|key| &self.keys[*key].of[&own]).collect::<Vec<_>>(), &known)
+        };
         table.lookups.push(Lookup { table: finished.stage.table, key, keeps, condition, best });
         if keeps == Keeps::Matched {
             self.know_match(table, own, finished);
@@ -403,8 +410,7 @@ impl Joins {
 
     /// Adds what's known about rows of a table that have a match in a finished one. The scan can skip some of the others.
     fn know_match(&self, scan: &mut Table, table: usize, Finished { stage, key_values, .. }: &Finished) {
-        for key in &stage.keys {
-            let value = &self.keys[*key].of[&table];
+        for (key, value) in stage.keys.iter().filter_map(|key| Some((key, self.keys[*key].of.get(&table)?))) {
             let mut known = vec![value.clone().is_present()];
             match key_values.get(key) {
                 Some(KeyValues::Numbers { min, max, all }) => {

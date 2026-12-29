@@ -18,7 +18,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
 
 **Running now:** [decimals with up to 38 digits](workdocs/large-decimals.md), [groups with a `LIMIT`](workdocs/first-groups.md), [joins by time](workdocs/joins-by-time.md), and intervals with parts, for [dates and times](workdocs/dates-and-times.md) (both step 10).
 
-**First of all, what fails or is slow in Kuba's benchmark on 32 cores,** with TPC-H and TPC-DS at scale factor 100. (Kuba, 2026-12-28) The next run is on 2026-12-29 at about 21:30 UTC or later. Until then, `main` should have everything in the table below. Other work goes on as usual, and is merged as usual.
+**Features come first again.** (Kuba, 2026-12-29) What failed or was far too slow in Kuba's benchmark on 32 cores, with TPC-H and TPC-DS at scale factor 100, is done. What's left of it is only about speed, and waits for step 13, apart from groups with a `LIMIT`, which are nearly finished. The next run is on 2026-12-29 at about 21:30 UTC or later.
 
 - **TPC-H Q21 took over 120 s,** which is fixed. Joins copied a list with a number for each stored key, again for each batch of rows.
 - **TPC-H Q1 failed, and Q11 from scale factor 5 on,** because decimals only had 64 bits. Sums and calculations with them have [up to 38 digits](workdocs/large-decimals.md) now. Windows, `round`, `abs` and all casts are being built. [JSON](workdocs/json-arrays.md) waits for that.
@@ -32,8 +32,8 @@ The machine has 8 cores and 32 GB since 2026-12-28.
   | TPC-DS Q87 | 502 | 515 | 745 | 1,600 | The result of a grouping was grouped again, and both used the same hashes. Fixed |
   | TPC-DS Q76 | 503 | 431 | 303 | 554 | All threads took a lock for each batch, to look up a kernel. Fixed |
   | ClickBench Q5 and Q16 | 82, 107 | 119, 139 | 27, 38 | 40, 41 | From 16 cores on, more of them hardly help. No lock is in the way: writing rows to partitions just [takes longer](workdocs/many-cores-profile.md), probably because of the memory. Waits for another measurement |
-  | TPC-DS Q59 | 537 | 1,291 | 503 | 637 | Joins in a cycle [leave out a key](workdocs/small-fixes.md) |
-  | ClickBench Q40 | 96 | 106 | 31 | 39 | Only 4 row groups are read, and each of them by a single thread. That goes for all selective queries, so [several threads should share a row group](workdocs/parts-of-row-groups.md) |
+  | TPC-DS Q59 | 537 | 1,291 | 503 | 637 | If joins formed a cycle, a key was left out and only compared at the end. Fixed |
+  | ClickBench Q40 | 96 | 106 | 31 | 39 | Only 4 row groups are read, and each of them by a single thread. That goes for all selective queries, so [several threads should share a row group](workdocs/parts-of-row-groups.md), in step 13 |
 - **ClickBench Q18:** [groups with a `LIMIT`](workdocs/first-groups.md), and an order by the keys or none at all, are being built. ClickHouse only keeps the groups with the best keys that it has seen so far, and skips the rows of all others. The same goes for `GROUP BY day ORDER BY day DESC LIMIT 7`, where it matters more.
 - **Nothing fails in TPC-DS and the Join Order Benchmark.** All times are in [benchmarks-large.md](benchmarks-large.md).
 
@@ -48,7 +48,6 @@ The machine has 8 cores and 32 GB since 2026-12-28.
    - How fast is `array_agg(DISTINCT x)`? The queries are in `local/experiments/lists/distinct.sql`.
    - Does counting the reader's memory cost speed? Compare with `45a22871`, mainly for texts, many columns, very short queries, zstd and lists.
    - Did joins or `CASE` get slower because of step 2?
-   - Joins by time aren't in the benchmark yet, and hardly in the public ones either. Add a few from `local/experiments/asof/queries.sql`: as-of joins, periods that overlap, and totals over them.
    - Should every `CASE` between texts that are put together become a single text? In [eight queries](research/20261228-generating-code.md#other-functions), that took 4 to 72% less time. Today it's only done if something in the text can fail. It's one condition in `Expr::choice` in `plan/choice.rs`.
 7. **SQLStorm** with 1,000 random queries, 30 to 40 minutes. In the last run, only we had a result for 37 of them, and we don't know why for 35. The script prints DuckDB's reasons as totals now.
 8. **[Two experiments with stored results](workdocs/stored-results.md):** passing them on without storing them, and possibly kernels that work directly on rows. `UNION ALL` over joins, `INTERSECT` and `EXCEPT` are the test cases, because we're slower than DuckDB there.
@@ -60,9 +59,9 @@ The machine has 8 cores and 32 GB since 2026-12-28.
     - [Dates and times](workdocs/dates-and-times.md): functions, time zones, formats, and the types for intervals and `TIME` work. Being built: intervals keep their months, days and hours separately, so that 26 hours stay 26 hours. (Kuba) After that comes `TIME_NS`, so that nanoseconds from Parquet files aren't cut. (Kuba) Left out are `to_char` for numbers and intervals, some of PostgreSQL's formats (`BC`, `RM`, `TZ`), formats and time zones from a column, and `TIMETZ`.
     - Aggregates are done: `arg_max`, `first`, `bool_and`, quantiles, `mode`, `corr`, bits and approximate counts, and "the latest row for each customer" with `row_number() = 1` or `DISTINCT ON` is a grouping now. Rare ones are left, such as `histogram`, `skewness`, `approx_top_k`, and quantiles in sliding frames.
     - Conveniences are done: names from the same `SELECT`, `SELECT * EXCLUDE`, `COLUMNS`, `GROUP BY ALL`, `generate_series`, `filename`, several statements in one call, views, `DESCRIBE`, and `EXPLAIN` in words.
-    - [Joins by time](workdocs/joins-by-time.md): as-of joins, periods that overlap, and totals for each point in time work, such as how many sessions were active in each minute. In our measurements, they took between a quarter and a fiftieth of DuckDB's CPU time. Being built: keys that joins in a cycle leave out. After that come as-of joins by text.
+    - [Joins by time](workdocs/joins-by-time.md): as-of joins, periods that overlap, and totals for each point in time work, such as how many sessions were active in each minute. In our measurements, they took between a quarter and a fiftieth of DuckDB's CPU time. They're in our benchmark as well, as `periods`. As-of joins by text are being built.
     - [JSON](workdocs/json-arrays.md): `unnest` for arrays, paths with wildcards, and making JSON. Being built.
-11. **The missing types:** first [unsigned integers](workdocs/unsigned-integers.md) (Kuba), which `hash` returns in DuckDB as well, then `STRUCT` and `MAP`, Parquet columns with decimals of more than 18 digits, and functions with functions in them, such as `list_transform`.
+11. **The missing types:** first [unsigned integers](workdocs/unsigned-integers.md) (Kuba), which `hash` returns in DuckDB as well, then the [rest of the large decimals](workdocs/large-decimals.md), which are kernels for calculations with them, and Parquet columns with more than 18 digits, then `STRUCT` and `MAP`, and functions with functions in them, such as `list_transform`.
 
     **Then look for more differences where all other engines agree, and we do something else,** and fix them. (Kuba) Decimals with more than 18 digits are one that we only found through a benchmark. In [our notes](sql-semantics.md), there are only five others, where we just support more. So it's about what nobody has tried yet:
     - All functions, operators, casts and aggregates, with values at their limits: the largest and smallest numbers of each type, many digits, null, `NaN`, empty texts, lists and tables, and dates far away.
@@ -75,6 +74,8 @@ The machine has 8 cores and 32 GB since 2026-12-28.
     - Planning queries over many S3 files with only a few of them, so that a `LIMIT` starts right away.
 13. **Faster and larger:**
     - First profile a few queries in DuckDB, DataFusion and ours, to know where our lead comes from and what's left. One of them is how many sessions are active in each minute, where DuckDB took 2,305 ms and we 267, before joins with two inequalities got faster. It's in `local/experiments/asof/queries.sql`. (Kuba)
+    - [Several threads for one row group](workdocs/parts-of-row-groups.md), for queries that find few rows.
+    - Find out why grouping many different values hardly gets faster from 16 to 32 cores.
     - Run independent parts of a statement at the same time. The planner can already hand out several, but `run_program` in `runtime/src/program.rs` runs one after the other. First measure how often threads have nothing to do because of that.
     - Use the approach of the [FNV project](research/20261228-generating-code.md#lessons-from-the-fnv-project) on a kernel that waits for its own results, once profiling shows which one.
     - Read a table only once for several subqueries.

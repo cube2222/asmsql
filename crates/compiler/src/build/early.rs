@@ -96,7 +96,7 @@ impl Joins {
             let pipelines = parts.build(joined_table, self.hashing, None, Some(&of_joined)).ok()?;
             let sources = self.sources(&pipelines.scan.columns, stage.table, &mut table, finished, &marks);
             let checked = self.joined_facts(stage, finished, &table, 1, false);
-            self.add_checks(&mut table, stage, finished, &checked);
+            self.go_across(&mut table, stage, finished, &checked, None);
             Some(LastStage { scan: table.scan(), pipelines, sources, matches, links, rest_of: None, running: None, once: false, most_rows: direct.most_rows })
         };
         // Some tables only say which rows are needed. They do that before the rows are grouped, so that the groups don't have to be by their keys as well.
@@ -105,7 +105,8 @@ impl Joins {
         let left = |table: &&usize| !only_filters.contains(table);
         let last = if only_filters.is_empty() { last } else { after(&Stage { lookups: stage.lookups.iter().filter(left).copied().collect(), filters: vec![], ..stage.clone() })? };
         // If hardly any rows have a match in another one, it's also better to know that before.
-        let is_selective = |table: &&usize| only_filters.contains(table) || self.needs_match(stage.table, **table) == Some(true) && self.share_with_match(stage, **table, finished) < MANY_LEFT;
+        let is_possible = |table: usize| !self.is_after_others(stage.table, find(table, finished));
+        let is_selective = |table: &&usize| only_filters.contains(table) || is_possible(**table) && self.needs_match(stage.table, **table) == Some(true) && self.share_with_match(stage, **table, finished) < MANY_LEFT;
         for table in stage.lookups.iter().filter(is_selective) {
             self.look_up(&mut rows, stage.table, *table, finished);
         }
@@ -134,7 +135,9 @@ impl Joins {
         };
         // Keys that a table isn't stored by are compared by this stage.
         let checks = self.checks(stage, finished);
-        let conditions = self.others.iter().chain(&checks).chain(self.links.iter().filter(|link| link.kind.adds_all()).flat_map(|link| &link.rest));
+        let late = stage.lookups.iter().map(|table| find(*table, finished)).filter(|stored| self.is_after_others(stage.table, stored));
+        let keys: Vec<Expr> = late.flat_map(|stored| self.keys_to_look_up(stored, stage, finished)).collect();
+        let conditions = self.others.iter().chain(&checks).chain(&keys).chain(self.links.iter().filter(|link| link.kind.adds_all()).flat_map(|link| &link.rest));
         let mut needed: BTreeSet<usize> = last.sources.iter().filter_map(of_source).chain(conditions.flat_map(|condition| self.tables_of(condition))).collect();
         // Their rows are found by those of the tables that have looked them up, which come later.
         for table in finished {
@@ -143,6 +146,9 @@ impl Joins {
             }
         }
         let is_filter = |table: &usize| {
+            if self.is_after_others(stage.table, find(*table, finished)) {
+                return false;
+            }
             let is_checked = matches!(self.needs_match(stage.table, *table), Some(true)) || !self.is_copied_from(find(*table, finished)) && self.link_between(stage.table, *table).is_some_and(|link| self.links[link].kind == LinkKind::Anti);
             is_checked && (!self.is_copied_from(find(*table, finished)) || !needed.contains(table) && find(*table, finished).most_matches <= 1)
         };

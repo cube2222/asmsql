@@ -266,12 +266,6 @@ impl Filter<'_> {
     }
 }
 
-impl<'a> Filter<'a> {
-    fn lookup(&self) -> Option<&Lookup<'a>> {
-        if let Filter::Lookup(_, lookup) = self { Some(lookup) } else { None }
-    }
-}
-
 /// A value from a stored table, for filters that compare several tables. See [`JoinedColumn`](compiler::JoinedColumn).
 pub enum Joined {
     /// One of all values of a column, given the position of the rows.
@@ -375,16 +369,19 @@ impl<'a> Filters<'a> {
             sources[column].iter().for_each(|source| needed[*source] = true);
         }
         let count = lookups.len();
-        let any_order = scan.any_order + lookups.iter().filter(|lookup| lookup.is_filter()).count();
         let is_match_read = |position: usize| joined.iter().any(|joined| matches!(joined, Joined::Row { rows, .. } if *rows == position));
         let needs_matches: Vec<bool> = (scan.columns.len()..).take(count).map(|position| needed[position] || is_match_read(position)).collect();
         let mut filters: Vec<Filter> = scan.filters.iter().map(|filter| Filter::Condition(BatchKernel::new(filter))).collect();
         // Those that keep all rows come last, when the fewest are left. If nothing needs what they find, they aren't necessary at all.
         let is_needed = |number: &usize, lookup: &Lookup| lookup.is_filter() || needs_matches[*number];
         let lookups = lookups.into_iter().enumerate().filter(|(number, lookup)| is_needed(number, lookup));
-        let (first, last): (Vec<_>, Vec<_>) = lookups.map(|(number, lookup)| Filter::Lookup(number, lookup)).partition(|filter| filter.lookup().is_some_and(|lookup| lookup.is_filter()));
-        filters.splice(scan.any_order..scan.any_order, first);
-        filters.extend(last);
+        let (lookups, last): (Vec<_>, Vec<_>) = lookups.partition(|(_, lookup)| lookup.is_filter());
+        // Those with a key from a match in another table have to wait for that.
+        let (first, late): (Vec<_>, Vec<_>) = lookups.into_iter().partition(|(_, lookup)| lookup.reads().iter().all(|position| *position < scan.columns.len()));
+        let any_order = scan.any_order + first.len();
+        let of_lookup = |(number, lookup)| Filter::Lookup(number, lookup);
+        filters.splice(scan.any_order..scan.any_order, first.into_iter().chain(late).map(of_lookup));
+        filters.extend(last.into_iter().map(of_lookup));
         let time = |filter: &Filter| {
             let reads = filter.reads().iter().map(|column| guess(&scan.columns[*column])).sum::<f64>();
             reads + if let Filter::Lookup(_, lookup) = filter { lookup.guess() } else { 0.0 }

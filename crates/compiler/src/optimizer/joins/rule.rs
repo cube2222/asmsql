@@ -146,7 +146,10 @@ impl Joins {
             return vec![];
         }
         let first = self.next(&progress, last, finished, estimates);
-        let stages = first.and_then(|first| self.with_rest(first, progress.clone(), last)).or_else(|| self.any_stages(&progress));
+        let more = first.as_ref().and_then(|first| self.with_more_keys(first, &progress, estimates));
+        // If a table waits to be looked up by keys that only one other table can have, the one that is usually next can get in the way. Then those that were expected back then still work.
+        let mut ways = more.into_iter().chain(first).chain(std::iter::once_with(|| self.guess(&progress, last)).flatten());
+        let stages = ways.find_map(|first| self.with_rest(first, progress.clone(), last)).or_else(|| self.any_stages(&progress));
         debug_assert!(stages.is_some(), "no way to go on after {:?}, for {}", finished.iter().map(|finished| &finished.stage).collect::<Vec<_>>(), self.shape());
         stages.unwrap_or_default()
     }
@@ -164,6 +167,21 @@ impl Joins {
             next = self.guess(&progress, last);
         }
         None
+    }
+
+    /// If the joins form a cycle, the rows that share the keys of a stage can be far too many. Then this adds those that the table and another one both get from others, see
+    /// [`Progress::possible`].
+    fn with_more_keys(&self, stage: &Stage, progress: &Progress, estimates: &dyn Estimates) -> Option<Stage> {
+        let Stage { table, again, ref keys, .. } = *stage;
+        let mut after = progress.clone();
+        if again || keys.is_empty() || !progress.has_single() || !after.add(stage) || !after.is_compared_later(table) || after.has_links(table) {
+            return None;
+        }
+        let own = &self.keys_of(table) | &after.gained;
+        let shared = |other: &usize| self.without_constants(&own & &(&self.keys_of(*other) | &after.possible(*other)));
+        let is_more = |all: &BTreeSet<usize>| all.len() > keys.len() && all.is_superset(keys) && all.iter().all(|key| self.can_be_gained(*key));
+        let more = after.left.iter().filter(|other| self.tables[**other].side.is_none()).map(shared).filter(is_more).max_by_key(|all| all.len())?;
+        (estimates.rows_per_key(table, keys) > FEW_PER_KEY).then(|| Stage { keys: more, ..stage.clone() })
     }
 
     /// How many of these stages can run at the same time, starting with the first one, without missing that one could have ruled out some rows of

@@ -74,7 +74,7 @@ There are two kinds of decimals, and the kind is a part of the type, as for [int
 - **TPC-H and TPC-DS at scale factor 1 and 5:** only Q11 and Q14 of TPC-H have large decimals, each in a single row. In Q14, `100.00 * sum(...)` could be too large in theory. With 100 times as many rows assumed, it's Q1 as well, and no other query. All of them return the same as DuckDB.
 - **Q1 takes the same time** with prices that are 100 times as high.
 - **Nothing may conclude from the type that a decimal fits in 64 bits,** because that's only decided later (`Type::can_be_large`). The front end did at first, so `sum(p) < 100000000000000000` was false for a sum that was smaller: such a constant doesn't fit, and was replaced by the last number that does. The bounds of `round(sum(p), 1)` had the same mistake. Now such constants stay as they are, and in the bounds of these types, the first and the last number with 64 bits also stand for everything beyond them. A random test compares sums around the limits with constants around the same ones.
-- **Calculations are plain Rust so far,** one row at a time. That's fine for the few rows after a grouping.
+- **Calculations are plain Rust so far,** one row at a time. That's fine for the few rows after a grouping. But everything else is [generated code](../clarifications.md#code-generation) in here, so these get kernels in step 3, after JSON. (Kuba, 2026-12-29)
 
 ## Steps
 

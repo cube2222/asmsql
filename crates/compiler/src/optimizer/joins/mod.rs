@@ -231,7 +231,7 @@ pub struct Stage {
     /// there too. So they can filter this table, which is only for speed.
     pub filters: Vec<usize>,
     /// The keys by which a later stage finds the rows of this one. If there are none, its rows aren't stored: it marks rows of another
-    /// table, or is the last stage.
+    /// table, or is the last stage. The table can also have some of them [from its only match](Progress::through) in another one.
     pub keys: BTreeSet<usize>,
     /// The stored table whose rows it marks if they have a match here. That's the left side of a link, and this is the right one. If only the best match counts,
     /// it finds that for each of these rows, and stores it. After that, the stored table has to be read again.
@@ -283,6 +283,12 @@ impl Joins {
     /// The numbers of the keys that a table has.
     pub fn keys_of(&self, table: usize) -> BTreeSet<usize> {
         (0..self.keys.len()).filter(|key| self.keys[*key].of.contains_key(&table)).collect()
+    }
+
+    /// Whether a row can also have a key from its only match in another table.
+    fn can_be_gained(&self, key: usize) -> bool {
+        // Text is only put together in a query's last stage if it's from another table.
+        !self.keys[key].is_constant && !self.keys[key].of.values().any(Expr::has_made)
     }
 
     /// The columns of a table with text that its filter doesn't need, but something after it does.

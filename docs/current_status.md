@@ -16,7 +16,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 The machine has 8 cores and 32 GB since 2026-12-28.
 
-**Running now:** [JSON files with one large array](workdocs/more-files.md) (step 12), `SMALLINT` and then [`MAP`](workdocs/struct-and-map.md), the syntax that all other engines have and we don't (step 11), and using the page index and Bloom filters of Parquet files, with [several threads for one row group](workdocs/parts-of-row-groups.md) (step 13).
+**Running now:** [JSON files with one large array](workdocs/more-files.md) (step 12), [`MAP`](workdocs/struct-and-map.md), the syntax that all other engines have and we don't (step 11), and using the page index and Bloom filters of Parquet files, with [several threads for one row group](workdocs/parts-of-row-groups.md) (step 13).
 
 **Features come first again.** (Kuba, 2026-12-29) What failed or was far too slow in Kuba's benchmark on 32 cores, with TPC-H and TPC-DS at scale factor 100, is done. What's left of it is only about speed, and waits for step 13. The next run is on 2026-12-29 at about 21:30 UTC or later.
 
@@ -38,7 +38,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
 
 **Next, in this order:**
 
-1. **The whole suite** passed at `1d58ec2a`, with 1,040 tests, on 2026-12-29. It runs again every few merges, with `ALONE=1 scripts/heavy.sh scripts/test.sh`.
+1. **The whole suite** passed at `5b3ede04`, with 1,061 tests, on 2026-12-29. It runs again every few merges, with `ALONE=1 scripts/heavy.sh scripts/test.sh`.
 2. **The three open pieces** are done: subqueries over long lists, `LEFT JOIN`s with a condition about one side, and `CASE` with many `WHEN`s.
 3. **[Small fixes](workdocs/small-fixes.md):** the twelve confirmed ones are done. What's left is rare, or needs a design first.
 4. **One more long run of all random tests** is done, on `34ac527c`. It found two valid queries that failed, which are fixed, and no wrong results. What the tests never try is in the [small fixes](workdocs/small-fixes.md).
@@ -60,7 +60,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
     - Conveniences are done: names from the same `SELECT`, `SELECT * EXCLUDE`, `COLUMNS`, `GROUP BY ALL`, `generate_series`, `filename`, several statements in one call, views, `DESCRIBE`, and `EXPLAIN` in words.
     - Joins by time are done: as-of joins, periods that overlap, and totals for each point in time, such as how many sessions were active in each minute. All of them also work by text. In our measurements, most took between a quarter and a fiftieth of DuckDB's CPU time. They're in our benchmark as `periods`. What's left is in the [notes on joins](research/20261228-joins-and-subqueries.md).
     - JSON is done: `unnest` for arrays, paths with wildcards and conditions, making and changing JSON, whole rows, `ARRAY(SELECT ...)`, and what people from PostgreSQL write, such as `jsonb_to_recordset`, `jsonb_set` and `@>`. Left are `json_structure` and `json_tree`. Changing values and conditions in paths are plain Rust so far, and their kernels wait for step 13, like reading each array [only once](workdocs/json-arrays.md).
-11. **The missing types:** unsigned and small integers, operators for bits, and large decimals are done. (Kuba) So are [functions over lists](workdocs/list-functions.md), also with functions in them, such as `list_transform`. Left of them are sums beyond 64 bits, and rare ones. `STRUCT` and lists of structs work, also in files. Being built: `SMALLINT` and the other small types as types of their own (Kuba), and then [`MAP`](workdocs/struct-and-map.md).
+11. **The missing types:** unsigned and small integers, operators for bits, and large decimals are done. (Kuba) So are [functions over lists](workdocs/list-functions.md), also with functions in them, such as `list_transform`. Left of them are sums beyond 64 bits, and rare ones. `STRUCT` and lists of structs work, also in files. `SMALLINT` and the other small types are types of their own. (Kuba) Being built: [`MAP`](workdocs/struct-and-map.md).
 
     **Then look for more differences where all other engines agree, and we do something else,** and fix them. (Kuba) `scripts/semantics/differences.py` asks all four engines 38,000 questions in less than a minute: functions, operators, casts and aggregates, with values at their limits. It found 1,193 differences, most of them missing math functions, and all but four are fixed. It also says why where we differ on purpose. `random()`, `uuid()` and `TABLESAMPLE` work as well. Being built: the same comparison for syntax.
 12. **Files in and out:**

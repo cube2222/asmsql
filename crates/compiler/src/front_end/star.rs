@@ -15,7 +15,7 @@ use super::{
     Clauses, Columns, Output, conjuncts,
     depth::in_halves,
     expression::{Scope, constant_text, exact, invalid},
-    outside::FindAggregates, random,
+    outside::FindAggregates, pivots, random,
     tables::{TableName, TableScope},
     unsupported,
     walk::{walk, walk_mut},
@@ -237,6 +237,11 @@ pub struct Expanded {
 }
 
 impl Expanded {
+    /// The same query with another `SELECT`.
+    pub fn new(old: &ast::Select, select: Box<ast::Select>) -> Expanded {
+        Expanded { at: place(old), select, order_by: None }
+    }
+
     pub fn put_into(self, query: &mut ast::Query) {
         struct Put(Option<Expanded>);
         impl VisitorMut for Put {
@@ -270,20 +275,20 @@ pub struct Listed {
 /// An expression for one of the columns, and the name that it gets if there's no other one.
 type Copied = (ast::Expr, Option<String>);
 
-/// Whether there's a `COLUMNS` anywhere in a statement.
+/// Whether there's a `COLUMNS` anywhere in a statement, or a part of a [pivot](super::pivots) that also needs the tables.
 pub fn is_in(query: &ast::Query) -> bool {
     struct Find;
     impl Visitor for Find {
         type Break = ();
 
         fn pre_visit_expr(&mut self, expr: &ast::Expr) -> ControlFlow<()> {
-            if is_columns(expr) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+            if is_columns(expr) || pivots::is_part(expr) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
         }
     }
     walk(query, &mut Find).is_break()
 }
 
-fn is_columns(expr: &ast::Expr) -> bool {
+pub fn is_columns(expr: &ast::Expr) -> bool {
     matches!(expr, ast::Expr::Function(function) if function.over.is_none() && function.name.to_string().eq_ignore_ascii_case("columns"))
 }
 
@@ -408,6 +413,11 @@ fn last_name(column: &ast::Expr) -> Option<&String> {
         ast::Expr::CompoundIdentifier(names) => names.last().map(|name| &name.value),
         _ => None,
     }
+}
+
+/// The columns that a call stands for, and their names.
+pub fn columns_in(call: &ast::Expr, tables: &TableScope) -> Result<Vec<(ast::Expr, String)>> {
+    Ok(columns_of(call, tables)?.0.into_iter().map(|column| (column.expr, column.name)).collect())
 }
 
 /// The columns, and the regular expression if there's one.

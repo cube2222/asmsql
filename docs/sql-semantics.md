@@ -568,6 +568,16 @@ PostgreSQL has none.
 - **In JSON, all keys are texts,** so `to_json(map {1: 'x'})` is `{"1":"x"}`, as in DuckDB.
 - **`unnest(m)` is an error,** as in both others. `unnest(map_entries(m))` works, and so do `map_keys` and `map_values`.
 
+## Pivots
+
+PostgreSQL has none. DataFusion can parse them, but not run them. We return the same as DuckDB, also the same names, with a few exceptions:
+
+- **`PIVOT t ON year USING count(*), sum(x)`** calls the columns `2024_count(*)` and `2024_sum(x)`. In DuckDB, the first one is `2024_count_star()`.
+- **`PIVOT (... FOR year IN (ANY))`, `IN (SELECT ...)` and `DEFAULT ON NULL (0)`** work as in Snowflake.
+- **Without a list of values, a query finds them first.** The columns are in the order of the values, so 2 comes before 10. DuckDB sorts them as texts. There can be at most 2,000 columns. `DESCRIBE` is an error then, because nobody knows the columns without running something.
+- **`UNPIVOT` leaves out nulls,** unless it has `INCLUDE NULLS`. With several values in a row, it leaves out the row if any of them is null.
+- **`LATERAL (VALUES ('a', t.a), ('b', t.b)) AS v (name, value)`** does the same as `UNPIVOT`, and works in PostgreSQL and DuckDB as well.
+
 ## Series
 
 `generate_series(1, 10, 3)` includes the end, and `range(1, 10, 3)` doesn't. DataFusion has none that depends on a column.

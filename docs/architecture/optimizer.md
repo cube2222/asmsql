@@ -30,7 +30,7 @@ The numbers are from [TPC-H's tables](../development.md#data-and-tools) at scale
 1. **The front end makes a program,** a list of queries that read each other's results: the constant, `t`, and the result. Each has a **plan**, a chain of operators from its tables to its columns.
 2. **Rules change these queries,** until none of them finds anything to do. Nobody reads `largest`, so it isn't calculated.
 3. **The planner picks the next part,** a query whose inputs are all there. Constants come first, then tables that may filter a subquery, and then the subquery that probably has the fewest rows. If it has none, the others may not have to run.
-4. **The runtime runs it.** A stored result takes the place of its query. After a constant, the front end starts over, as if somebody had typed it.
+4. **The runtime runs it.** A stored result takes the place of its query. After a constant, the front end starts over, as if somebody had typed it. Even the columns can depend on one: for `PIVOT t ON year USING sum(x)`, a list of all years runs first.
 5. **The rules run again,** now with exact numbers, until a part returns the result. Here, planning again takes about 0.1 ms each time.
 
 **Text that can fail gets a part of its own** if a `LIMIT` or `QUALIFY` leaves out rows, as in `SELECT 'a' || (x + 1) ... ORDER BY y LIMIT 10`. The first part returns `x` for the ten rows, and the second one makes their text, because [an error in any other row doesn't count](../sql-semantics.md#errors). Numbers don't need that, because they're calculated after sorting. But rows that `OFFSET` skips without an order are made like all others, so there it's the same for them. And the sides of a `UNION ALL` leave to the query what can fail. (`late.rs`)

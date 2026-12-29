@@ -25,7 +25,7 @@ use super::{
     tables::{Found, Inputs, inner},
     json, outputs_of, random, types, unnest, unsupported, walk::walk,
 };
-use crate::{BestMatch, Comparison, Error, Expr, ExprKind, Facts, First, JoinKind, JoinTree, Known, Named, Origin, Plan, Query, Result, Schema, SortKey, SubqueryId, Type, Wanted, Zone};
+use crate::{BestMatch, Comparison, Error, Expr, ExprKind, Facts, First, JoinKind, JoinTree, Known, Named, Origin, Plan, Program, Query, Result, Schema, SortKey, SubqueryId, Type, Wanted, Zone};
 use sqlparser::{
     ast::{self, InTarget, SetExpr, Visitor},
     tokenizer::Location,
@@ -925,6 +925,8 @@ pub enum Change {
     Outside(Location),
     /// A query without `COLUMNS`.
     Expanded(Expanded),
+    /// Nothing changes yet. This has to run first, because the columns of a [pivot](super::pivots) depend on it.
+    Waits(Program),
 }
 
 /// How many queries there are.
@@ -995,6 +997,23 @@ impl<'a> Context<'a> {
     pub fn expand(&self, expanded: Expanded) -> Error {
         self.state.borrow_mut().change.get_or_insert(Change::Expanded(expanded));
         Error::Unsupported("`COLUMNS` here".into())
+    }
+
+    /// The value of a subquery that's needed to know which columns there are. If it isn't known yet, everything else waits for it, and whoever asks has to stop with any error.
+    pub fn known_or_first(&self, query: &ast::Query, named: &[recursion::Named]) -> Result<Option<Expr>> {
+        if let Some(value) = self.known.values.get(&id(query)) {
+            return Ok(Some(value.clone()));
+        }
+        // It's really going to run, also if nothing else here does.
+        let was_looking = std::mem::replace(&mut self.state.borrow_mut().is_looking, false);
+        let resolved = Clauses::new(query, named).and_then(|clauses| clauses.resolve(self, None, &Carried::default()));
+        self.state.borrow_mut().is_looking = was_looking;
+        let root = self.add(resolved?);
+        let state = &mut *self.state.borrow_mut();
+        let first = First { query: root, subquery: id(query), wanted: Wanted::Value };
+        let program = Program { queries: state.queries.clone(), root, first: [&state.first[..], &[first]].concat() };
+        state.change.get_or_insert(Change::Waits(program));
+        Ok(None)
     }
 
     pub fn change(&self) -> Option<Change> {

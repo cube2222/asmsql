@@ -1,6 +1,6 @@
 //! Parses SQL, and finds out what's in there before anything is known about the tables.
 
-use super::{Clauses, array_of, as_of, depth::{self, Balance, DEEPEST, DEEPEST_FOR_PARSER}, json_table, kept_order, lambda, outside, random, rows_in_select, script::{Command, commands}, star, structs, subqueries::{Carried, Change, Context, id}, unnest, unsupported, walk::{walk, walk_mut}, windows};
+use super::{Clauses, array_of, as_of, depth::{self, Balance, DEEPEST, DEEPEST_FOR_PARSER}, json_table, kept_order, lambda, outside, pivots, random, rows_in_select, script::{Command, commands}, star, structs, subqueries::{Carried, Change, Context, id}, unnest, unsupported, walk::{walk, walk_mut}, windows};
 use crate::{Error, Known, Program, Result, Schema, SubqueryId, Zone};
 use sqlparser::{
     ast::{self, LimitClause, ObjectNamePart, SetExpr, SetOperator, SetQuantifier, Visitor, VisitorMut},
@@ -93,6 +93,10 @@ impl Statement {
             if let Some(change) = context.change() {
                 let mut query = self.query.borrow_mut();
                 match change {
+                    Change::Waits(program) => {
+                        program.queries.iter().try_for_each(|query| structs::check_plan(&query.plan))?;
+                        return Ok(program);
+                    }
                     Change::Outside(at) => outside::mark(&mut query, at),
                     Change::Expanded(expanded) => {
                         expanded.put_into(&mut query);
@@ -333,7 +337,7 @@ pub(super) fn with_syntax(tokens: Vec<TokenWithSpan>) -> Result<Box<ast::Query>>
     // The parser only knows `TABLE t` within a query.
     let is_table = tokens.iter().find(|token| !matches!(token.token, Token::Whitespace(_))).is_some_and(|token| matches!(&token.token, Token::Word(word) if word.keyword == Keyword::TABLE));
     let tokens = if is_table { [&[TokenWithSpan::wrap(Token::LParen)][..], &tokens, &[TokenWithSpan::wrap(Token::RParen)]].concat() } else { tokens };
-    let tokens = as_of::with_marks(star::with_marked_patterns(windows::with_marked_exclusions(with_brackets_around_keys(with_select_first(lambda::with_lambdas(random::with_simple_samples(tokens)))))))?;
+    let tokens = as_of::with_marks(star::with_marked_patterns(windows::with_marked_exclusions(with_brackets_around_keys(with_select_first(pivots::with_marked_parts(lambda::with_lambdas(random::with_simple_samples(tokens))))))))?;
     let (nodes, brackets) = (depth::most_nodes(&tokens), depth::most_brackets(&tokens));
     // Within some expressions, the parser then tries something else, and has another error in the end.
     let is_too_deep = |error: &ParserError| *error == ParserError::RecursionLimitExceeded || brackets > DEEPEST;
@@ -545,6 +549,7 @@ impl VisitorMut for OnlySelects {
             self.change_joins(table_with_joins);
         }
         json_table::as_subquery(table);
+        pivots::as_subquery(table, &mut || self.new_place());
         unnest::in_one_form(table);
         if let ast::TableFactor::Derived { subquery, .. } = table {
             self.in_from.push(address(subquery));

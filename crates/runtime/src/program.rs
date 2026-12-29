@@ -58,7 +58,11 @@ impl<'a> Execution<'a> {
         let schemas: Vec<Schema> = self.tables.iter().map(|table| table.schema()).collect();
         let Some(copy) = self.copy else { return self.run_program(&|known| statement.program(&schemas, known), cancel) };
         let rows = |known: &Known| {
-            let (program, start) = copy.to.rows(statement.program(&schemas, known)?)?;
+            let program = statement.program(&schemas, known)?;
+            if program.is_only_first() {
+                return Ok(program);
+            }
+            let (program, start) = copy.to.rows(program)?;
             copy.set_start(start);
             Ok(program)
         };

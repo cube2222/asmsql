@@ -151,6 +151,13 @@ enum Physical<'a> {
     Bytes { more: usize, digits: u8 },
     /// The numbers are positions of these strings.
     Text(&'a [String]),
+    /// See [`interval`].
+    Interval,
+}
+
+/// The months, days and milliseconds that a number stands for, which isn't negative.
+pub fn interval(number: i64) -> [i64; 3] {
+    [number % 30, number / 30 % 100_000, number % (1 << 40) * 977 % (1 << 32)]
 }
 
 // Numbers in `parquet.thrift`.
@@ -195,6 +202,7 @@ impl fmt::Debug for Physical<'_> {
             Physical::FixedBytes { len, .. } => write!(f, "FixedBytes({len})"),
             Physical::Bytes { more, .. } => write!(f, "Bytes with {more} more"),
             Physical::Text(texts) => write!(f, "{} different strings", texts.len()),
+            Physical::Interval => write!(f, "Interval"),
         }
     }
 }
@@ -206,7 +214,7 @@ impl Physical<'_> {
             Physical::Int32 | Physical::Unsigned32 | Physical::MillisecondsOfDay => INT32,
             Physical::Int64 | Physical::Unsigned64 | Physical::Milliseconds => INT64,
             Physical::Int96 => INT96,
-            Physical::FixedBytes { .. } => FIXED_LEN_BYTE_ARRAY,
+            Physical::FixedBytes { .. } | Physical::Interval => FIXED_LEN_BYTE_ARRAY,
             Physical::Bytes { .. } | Physical::Text(_) => BYTE_ARRAY,
         }
     }
@@ -243,6 +251,7 @@ impl Physical<'_> {
             Physical::FixedBytes { len, digits } => (number(digits), len),
             Physical::Bytes { more, digits } => (number(digits), needed_bytes(number(digits)) + more),
             Physical::Text(texts) => return texts[value as usize].as_bytes().to_vec(),
+            Physical::Interval => return interval(value).iter().flat_map(|part| (*part as u32).to_le_bytes()).collect(),
         };
         let sign = if value < 0 { 0xff } else { 0 };
         [vec![sign; len.saturating_sub(16)], value.to_be_bytes()[16 - len.min(16)..].to_vec()].concat()
@@ -263,7 +272,7 @@ impl Physical<'_> {
             _ if self.is_integer() => &[PLAIN, DELTA_BINARY_PACKED],
             Physical::Bit => &[PLAIN, RLE],
             Physical::Int96 => &[PLAIN],
-            Physical::FixedBytes { .. } => &[PLAIN, DELTA_BYTE_ARRAY],
+            Physical::FixedBytes { .. } | Physical::Interval => &[PLAIN, DELTA_BYTE_ARRAY],
             // DuckDB only reads the lengths of text.
             Physical::Bytes { .. } if !exotic => &[PLAIN, DELTA_BYTE_ARRAY],
             _ => &[PLAIN, DELTA_LENGTH_BYTE_ARRAY, DELTA_BYTE_ARRAY],
@@ -415,6 +424,7 @@ impl Writer<'_> {
             Type::Int64 if column.values.iter().flatten().all(|value| u32::try_from(*value).is_ok()) && self.chance(2) => return Physical::Unsigned32,
             Type::Int64 | Type::TimestampNs | Type::TimestampTzNs(_) | Type::TimeNs => return Physical::Int64,
             Type::Text | Type::Json => return Physical::Text(&column.texts),
+            Type::Interval(_) => return Physical::Interval,
             Type::Timestamp | Type::TimestampTz(_) => {
                 let all = |is_possible: fn(i64) -> bool| column.values.iter().flatten().all(|value| is_possible(*value));
                 let mut possible = vec![Physical::Int64];
@@ -446,10 +456,15 @@ impl Writer<'_> {
 
     fn schema_element(&mut self, name: &str, column: &TestColumn, repetition: i64, physical: Physical) -> Struct {
         let mut element = Struct::new().i32(1, self.changes.apply(Number::PhysicalType, physical.number()));
-        if let Physical::FixedBytes { len, .. } = physical {
+        if let Some(len) = match physical { Physical::FixedBytes { len, .. } => Some(len), Physical::Interval => Some(12), _ => None } {
             element = element.i32(2, self.changes.apply(Number::TypeLen, len as i64));
         }
         element = element.i32(3, self.changes.apply(Number::Repetition, repetition)).binary(4, name.as_bytes());
+        if let Type::Interval(_) = column.ty {
+            // There's no newer way.
+            element = element.i32(6, self.changes.apply(Number::Meaning, 21));
+            return self.extended(element);
+        }
         // The older number for what the values mean, and the newer struct, which is a field of another one.
         let meaning = match column.ty {
             Type::Date => Some((6, 6, Struct::new())),
@@ -763,6 +778,8 @@ impl Writer<'_> {
         if let Some((min, max)) = bounds {
             let is_loose = self.chance(3);
             let (min, max) = match physical {
+                // These have no order, so files shouldn't have any bounds, and readers can't use them.
+                Physical::Interval => (encode(max), encode(min)),
                 _ if !is_loose => (encode(min), encode(max)),
                 Physical::Text(_) => self.shortened(encode(min), encode(max)),
                 _ => {
@@ -809,6 +826,7 @@ impl Writer<'_> {
             entries.push(match column.ty {
                 _ if !is_new => *self.random.pick(&entries),
                 Type::Text | Type::Json => self.random.below(column.texts.len()) as i64,
+                Type::Interval(_) => self.random.below(1 << 40) as i64,
                 ty => (self.random.next() as i64 % limits(ty).1).max(limits(ty).0),
             });
         }

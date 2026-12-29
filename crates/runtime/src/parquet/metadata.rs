@@ -7,7 +7,7 @@ use crate::{
     limit::{Counted, ReadMemory},
     zstd::Around,
 };
-use compiler::{Column, Condition, Conversion, KeyCondition, TextCondition, TimeUnit, float_order, large::{LARGEST, to_bytes}};
+use compiler::{Column, Condition, Conversion, IntervalKind, KeyCondition, TextCondition, TimeUnit, float_order, intervals::IN_FILE, large::{LARGEST, to_bytes}};
 use std::ops::Range;
 
 /// What the footer says about a file.
@@ -259,6 +259,9 @@ impl Metadata {
                 row_groups.iter_mut().for_each(|group: &mut RowGroup| group.chunk_mut(leaf).statistics.convert(conversion));
             } else if ty.is_ok_and(|ty| ty.can_be_large()) {
                 row_groups.iter_mut().for_each(|group| group.chunk_mut(leaf).statistics.of_long_decimals(&mut footer));
+            } else if let Ok(Type::Interval(_)) = ty {
+                // The format doesn't say how they are ordered.
+                row_groups.iter_mut().map(|group| &mut group.chunk_mut(leaf).statistics).for_each(|found| *found = Statistics { nulls: found.nulls, ..Statistics::default() });
             }
             if ty.is_ok() {
                 let has_more_nulls = |group: &mut RowGroup| group.chunk_mut(leaf).statistics.nulls.is_some_and(|nulls| nulls > group.rows);
@@ -317,6 +320,8 @@ enum Meaning {
     Time { unit: Option<TimeUnit> },
     TimeNs,
     Decimal(Decimal),
+    /// Months, days and milliseconds.
+    Interval,
     /// What's in it are the values of a list.
     List,
     Other,
@@ -345,6 +350,7 @@ impl Meaning {
             11 | 12 | 15..=18 => Meaning::Itself,
             13 => Meaning::Unsigned32,
             14 => Meaning::Unsigned64,
+            21 => Meaning::Interval,
             _ => Meaning::Other,
         }
     }
@@ -513,6 +519,7 @@ impl SchemaElement {
             // The table has them in the zone of the session.
             (INT64, Meaning::Timestamp { .. }) => Ok(Type::TimestampTz(Zone::utc())),
             (INT64, Meaning::Nanoseconds { .. }) => Ok(Type::TimestampTzNs(Zone::utc())),
+            (FIXED_LEN_BYTE_ARRAY, Meaning::Interval) if self.len == IN_FILE as i64 => Ok(Type::Interval(IntervalKind::Parts)),
             (_, Meaning::Decimal(Decimal { digits: 39.., .. })) => Err("a decimal with more than 38 digits"),
             (_, Meaning::Decimal(Decimal { digits, scale })) if digits < 1 || !(0..=digits).contains(&scale) => Err("a decimal with an impossible number of digits"),
             (FIXED_LEN_BYTE_ARRAY, Meaning::Decimal(_)) if !(1..=i32::MAX as i64).contains(&self.len) => Err("a decimal with an impossible size"),

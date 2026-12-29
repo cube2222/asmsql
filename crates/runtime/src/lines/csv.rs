@@ -182,7 +182,7 @@ fn is_header(first: &Row, others: &[Guess], zone: Zone) -> bool {
     let fits = |text: &[u8], ty: Type| match ty {
         Type::Text => true,
         // Whole numbers and others can be in the same column.
-        Type::Int64 | Type::Float64 => parse_value(text, Type::Float64).is_some(),
+        Type::Int64 | Type::UInt64 | Type::Float64 => parse_value(text, Type::Float64).is_some(),
         _ => parse_value(text, ty).is_some(),
     };
     // A single row only has names if it looks like that.

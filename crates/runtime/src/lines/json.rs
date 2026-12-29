@@ -57,7 +57,7 @@ enum Kind {
     /// There were none.
     Nothing,
     /// Numbers, or `true` and `false`.
-    Plain(Type),
+    Plain(Guess),
     /// Strings. If all of them are dates, timestamps or times of a day, that's what the column has, and otherwise what the strings stand for.
     Strings(Type),
     /// Objects, lists, or a mix of several kinds. The column has the text of each value exactly as it is in the file, so
@@ -83,7 +83,7 @@ impl Kind {
             _ => match raw(bytes, place)? {
                 b"null" => Kind::Nothing,
                 text => match Guess::new(text, zone) {
-                    Guess::Is(ty @ (Type::Int64 | Type::Float64 | Type::Boolean)) => Kind::Plain(ty),
+                    guess @ (Guess::Negative | Guess::Is(Type::Int64 | Type::UInt64 | Type::Float64 | Type::Boolean)) => Kind::Plain(guess),
                     _ => return Err(Broken { at: place, what: "this isn't a value in JSON" }),
                 },
             },
@@ -95,7 +95,7 @@ impl Kind {
     fn or(self, other: Kind) -> Kind {
         match (self, other) {
             (Kind::Nothing, kind) | (kind, Kind::Nothing) => kind,
-            (Kind::Plain(a), Kind::Plain(b)) if a != Type::Boolean && b != Type::Boolean => Kind::Plain(if a == b { a } else { Type::Float64 }),
+            (Kind::Plain(a), Kind::Plain(b)) if ![a, b].contains(&Guess::Is(Type::Boolean)) => Kind::Plain(a.or(b)),
             (Kind::Strings(a), Kind::Strings(b)) => Kind::Strings(Guess::Is(a).or(Guess::Is(b)).ty()),
             _ if self == other => self,
             _ => Kind::Raw,
@@ -104,7 +104,8 @@ impl Kind {
 
     fn ty(self) -> Type {
         match self {
-            Kind::Plain(ty) | Kind::Strings(ty) => ty,
+            Kind::Plain(guess) => guess.ty(),
+            Kind::Strings(ty) => ty,
             // Without any values, others may still come later, and could be anything.
             Kind::Nothing | Kind::Raw => Type::Json,
         }
@@ -243,7 +244,7 @@ impl Format for Json {
 
     fn converter(&self, column: usize) -> (Option<Converter>, &[u8; 256]) {
         match self.columns[column].kind {
-            Kind::Plain(ty) => (Converter::new(ty), &ENDS),
+            Kind::Plain(guess) => (Converter::new(guess.ty()), &ENDS),
             Kind::Strings(Type::Text) => (Some(if self.is_long(&self.columns[column]) { Converter::JsonLongText } else { Converter::JsonText }), &ENDS),
             Kind::Strings(ty) => (Converter::new(ty), &STRING_ENDS),
             Kind::Nothing | Kind::Raw => (Some(Converter::JsonRaw), &ENDS),

@@ -103,6 +103,9 @@ impl Expr {
                 _ => format!("CASE WHEN {} THEN {} ELSE {} END", of(condition), of(then), of(otherwise)),
             },
             ExprKind::Extreme { largest, left, right } => format!("{}({}, {})", if *largest { "greatest" } else { "least" }, of(left), of(right)),
+            // What's stored for a `UBIGINT` is 2^63 smaller, but nobody else has to know about that.
+            ExprKind::Arithmetic { op: Arithmetic::Subtract, left, right } if right.kind == ExprKind::Constant(i64::MIN) && let ExprKind::Cast(value) = &left.kind && value.ty == Type::UInt64 => of(value),
+            ExprKind::Arithmetic { op: Arithmetic::Add, left, right } if right.kind == ExprKind::Constant(i64::MIN) && self.ty == Type::UInt64 => format!("{}::UBIGINT", left.within(column)),
             ExprKind::Arithmetic { op, left, right } | ExprKind::FloatArithmetic { op, left, right } => {
                 let is_float = matches!(self.kind, ExprKind::FloatArithmetic { .. });
                 format!("{} {} {}", left.within(column), sign_of(*op, is_float), right.within(column))

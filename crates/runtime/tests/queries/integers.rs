@@ -1,8 +1,8 @@
 //! Whole numbers of all sizes, and operators for their bits.
 
-use crate::{common::*, expressions::check_rows_and_batches};
+use crate::{common::*, expressions::check_rows_and_batches, lines::open};
 use compiler::Error::{NoResult, NotConverted, OutOfRange, Unsupported};
-use runtime::{Engine, Error::Compiler, MemoryColumn, Type};
+use runtime::{Engine, Error::Compiler, LineFormat, MemoryColumn, Type};
 
 /// Columns with numbers of very different sizes, for both widths.
 fn numbers(random: &mut Random, bits: usize, rows: usize) -> Vec<i64> {
@@ -160,4 +160,43 @@ fn unsigned_integers_only_need_128_bits_if_they_are_large() {
     assert_eq!(has_large("SELECT sum(small - 7) FROM t WHERE small + 1 > 5"), (false, Some("12497465007".into())));
     assert_eq!(has_large("SELECT max(small) - 5000000 FROM t"), (false, Some("-1000".into())));
     assert_eq!(has_large("SELECT sum(large) FROM t"), (true, Some("92233720368547745577500".into())));
+}
+
+/// No digit gets lost if a column has numbers from 2^63 on, as long as none of them are negative. In a file, they can also come after the sample.
+#[test]
+fn unsigned_integers_in_lines() {
+    let directory = Directory::new("unsigned-lines");
+    let numbers = |has_negative: bool, seed: u64| {
+        let mut random = Random(seed);
+        let mut number = move |row: usize| match row % 5 {
+            0 => (u64::MAX - random.below(1000) as u64).to_string(),
+            1 => (i64::MAX as u64 + random.below(3) as u64).to_string(),
+            2 if has_negative => (-(random.below(1000) as i64)).to_string(),
+            2 => String::new(),
+            _ => (random.next() >> random.below(64)).to_string(),
+        };
+        (0..3000).map(move |row| number(row)).collect::<Vec<_>>()
+    };
+    let (large, mixed) = (numbers(false, 1), numbers(true, 2));
+    let path = directory.0.join("t.csv");
+    let lines: Vec<String> = large.iter().zip(&mixed).enumerate().map(|(row, (large, mixed))| format!("{row},{large},{mixed}\n")).collect();
+    let csv = format!("id,large,mixed\n{}", lines.concat());
+    std::fs::write(&path, &csv).unwrap();
+    let value = |text: &str| if text.is_empty() { "null".to_string() } else { text.to_string() };
+    let lines: Vec<String> = large.iter().zip(&mixed).enumerate().map(|(row, (large, mixed))| format!("{{\"id\": {row}, \"large\": {}, \"mixed\": {}}}\n", value(large), value(mixed))).collect();
+    let setup = format!("CREATE VIEW t AS SELECT id, large::UBIGINT AS large, mixed::DOUBLE AS mixed FROM read_csv('{}', all_varchar = true);\n", path.display()).replace("SELECT id,", "SELECT id::BIGINT AS id,");
+    let queries = ["SELECT id, large, mixed FROM t ORDER BY id", "SELECT count(*), count(large), min(large), max(large), sum(large) FROM t", "SELECT id FROM t WHERE large > 18446744073709551000", "SELECT large, count(*) FROM t GROUP BY large"].map(String::from);
+    let expected = expected(&setup, &queries);
+    for (format, file) in [(LineFormat::Csv { delimiter: None }, csv), (LineFormat::Json, lines.concat())] {
+        let mut engine = engine();
+        engine.add("t", open(&engine, format, &[file], false).unwrap());
+        for (sql, expected) in queries.iter().zip(&expected) {
+            check(sql, engine.query(sql), expected);
+        }
+    }
+    // The sample has only seen others.
+    let mut engine = engine();
+    engine.add("t", open(&engine, LineFormat::Csv { delimiter: None }, &[format!("x\n18446744073709551615\n{}-5\n", "7\n".repeat(5000))], false).unwrap());
+    let error = engine.query("SELECT sum(x) FROM t").unwrap_err().to_string();
+    assert!(error.contains("whole numbers that aren't negative"), "{error}");
 }

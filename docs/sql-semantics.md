@@ -111,7 +111,7 @@ What PostgreSQL, DuckDB, DataFusion and we do where SQL leaves room, or where en
 | `UBIGINT` with `BIGINT` | - | 128 bits | `DECIMAL(21, 0)` | `DECIMAL(21, 0)` |
 | A sum of `UBIGINT` | - | 128 bits | `UBIGINT` | `DECIMAL(38, 0)` |
 | The constant 2^63 | Decimal | 128 bits | `UBIGINT` | `UBIGINT` |
-| 2^63 in CSV and JSON files | - | 128 bits | Not tried | Float |
+| 2^63 in CSV and JSON files | - | 128 bits | Text, float | `UBIGINT`, or a float next to negative numbers |
 | `1 << 31` | -2147483648 | Error | 2147483648 | 2147483648 |
 | `1::BIGINT << 63` | The smallest number | Error | The smallest number | Error |
 | `1::BIGINT << 64` | 1 | Error | 1 | Error |

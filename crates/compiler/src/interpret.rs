@@ -57,6 +57,8 @@ pub struct Results {
     pub buffer: Vec<(usize, Option<i64>)>,
     /// The first words of the largest row that's still good enough.
     pub bound: Vec<u64>,
+    /// See [`GroupState::first`](crate::GroupState::first).
+    pub first: Option<u64>,
     /// The strings that were put together, or `None` for null.
     pub strings: Vec<Option<Vec<u8>>>,
     /// Whether each row has a result that isn't null, if that was written down.
@@ -337,6 +339,12 @@ impl Row<'_> {
                     let bits = row.flat_map(|word| (0..64).rev().map(move |bit| word >> bit & 1));
                     let code = bits.skip(packed.start).take(packed.bits).fold(0, |code, bit| code << 1 | bit);
                     (out, packed.code.decode(code))
+                }
+                Step::KeepFirst(word) => {
+                    if results.first.is_some_and(|first| number(word) as u64 > first) {
+                        return Ok(());
+                    }
+                    continue;
                 }
                 Step::KeepBest { words, texts } => {
                     let words: Vec<u64> = words.iter().map(|word| number(word) as u64).collect();

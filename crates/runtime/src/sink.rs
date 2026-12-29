@@ -114,6 +114,7 @@ pub const NO_STATE: GroupState = GroupState {
     passed: 0,
     output: null_mut(),
     bound: null(),
+    first: u64::MAX,
     text: [0; _],
     new_texts: null_mut(),
     new_text_count: 0,

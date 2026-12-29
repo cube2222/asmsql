@@ -135,6 +135,42 @@ Random keys took 35.1 ms at first, and then 25.7: about 5 for reading and packin
   It doesn't help together with a `count` or `sum`, which need all rows.
 - **Calculating columns after the `LIMIT` isn't faster** if they can't fail. Threads skip rows that aren't among the best ones before they calculate anything, so `regexp_replace` and `upper` took about the same time with a limit of 10 to 100,000 rows. With 100,000, `||` took 14% more, and `length` and `LIKE` 35 to 40%, because the whole texts have to be sorted along. Only with `QUALIFY`, `regexp_replace` was 12% faster. If something can fail, the best row groups can't come first, so there it's worth it: `CAST(s AS INTEGER) || 'x'` took 36% less time.
 
+### The first groups by their keys
+
+In `GROUP BY day ORDER BY day DESC LIMIT 7`, no day before the 7th best one so far can be in the result, so all of its rows can be skipped. Without an `ORDER BY`, any groups are right, so we take those with the smallest keys.
+
+**What others do:**
+
+- **ClickHouse** does the same, also without an order, and threads share the limit. It stops if it skips under 10% of the first 65,536 rows (the settings `enable_group_by_top_k_optimization` and `group_by_top_k_optimization_observation_rows`, tried in 27.1.1).
+- **DuckDB** passes a filter [from its top-N through the grouping](https://github.com/duckdb/duckdb/blob/v2.0.1/src/optimizer/topn_optimizer.cpp) to the scan. But the top-N only starts once all groups are done, so it comes too late: in a sorted file, 98 of 98 row groups were read.
+- **DataFusion** [only keeps the best groups](https://github.com/apache/datafusion/blob/56.0.0/datafusion/physical-plan/src/aggregates/optimizations.rs) in a heap if there's a single key and the order is by a single `min` or `max`, or by the key without any aggregates. So not with a `count` or `sum`.
+
+**What we do further** is that the check is a part of the generated filter, before other columns are read. And the best row groups come first, so a sorted file is hardly read at all. CPU time in ms, with `count(*)` and `sum(v)` over 12M rows (Graviton5 with 8 cores, 2026-12-29):
+
+| Groups | Keys in the file | `LIMIT` | Before | Now |
+|---|---|---|---|---|
+| 7M | sorted | 10 | 298 | 8 |
+| 7M | random | 10 | 248 | 15 |
+| 7M | random | 1,000 | 245 | 64 |
+| 7M | sorted | 100,000 | 326 | 85 |
+| 7M | random | 100,000 | 281 | 284 |
+| 10,000 | sorted | 10 | 72 | 7 |
+| 10,000 | random | 10 | 98 | 62 |
+| 5 | any | any | 40 to 71 | the same |
+
+In ClickBench, with 10M rows, Q18 went from 150 to 17 ms of CPU time, and from 32 to 6 ms in total. `GROUP BY URL ORDER BY URL LIMIT 10` went from 487 to 216 ms of CPU time.
+
+**What made it work:**
+
+- **Adding rows to groups stays as it is.** Checking every new group would have made that slower for all. Instead, a thread looks at all groups of its table when their number has doubled, or when enough rows have come that it doesn't matter.
+- **Threads put together what they have.** In a sorted table, a thread only sees a few groups at a time, so it may never have as many as are needed.
+- **They never wait for each other.** If another thread is putting something together right now, a thread tries again after its next batch. Waiting made a `LIMIT` of 100,000 1.5 times as slow.
+- **Whether it's worth it is measured** if the filter removes between an eighth and half of the rows. With 15 groups and a `LIMIT` of 10, `count(*)` took 16% more CPU time before that, because adding a row to a group is as cheap as skipping it.
+- **Threads give up on looking** if it hasn't improved the bound three times in a row. We only compare the first 8 bytes of a text, so for `https://...`, there's never a bound. Until then, that took 17% more.
+- **Groups that aren't complete must not fail.** If the values of a group are the largest number, 1 and -1, its sum fits. If the last row is skipped, it doesn't. So these groups are left out before anything is calculated with them.
+
+**Without an order, a number has to be among the keys.** Texts often start with the same bytes, and many are empty, so `GROUP BY "SearchPhrase" LIMIT 10` got slower at first.
+
 ### Quantiles
 
 **Exact quantiles were faster than DuckDB's approximate ones,** which use a t-digest, as `duckdb_functions()` says. So `approx_quantile` is exact in ours. 10M rows on a Graviton5 with 8 cores, in ms (2026-12-28):

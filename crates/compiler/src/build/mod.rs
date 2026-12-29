@@ -4,6 +4,7 @@ mod across;
 mod best;
 mod early;
 pub(crate) mod filter;
+mod first;
 mod groups;
 mod joins;
 mod keys;
@@ -239,9 +240,10 @@ struct Table<'a> {
     bounds: Vec<Bounds>,
     /// The ones that were needed so far.
     columns: Vec<PipelineColumn>,
-    /// See [`Scan::filters`], [`Scan::any_order`] and [`Scan::lookups`].
+    /// See [`Scan::filters`], [`Scan::any_order`], [`Scan::with_bound`] and [`Scan::lookups`].
     filters: Vec<Pipeline>,
     any_order: usize,
+    with_bound: Vec<usize>,
     lookups: Vec<Lookup>,
     /// See [`Scan::joined`].
     joined: Vec<JoinedColumn>,
@@ -278,6 +280,7 @@ impl Table<'_> {
             columns: vec![],
             filters: vec![],
             any_order: 0,
+            with_bound: vec![],
             lookups: vec![],
             joined: vec![],
             of_query: None,
@@ -335,14 +338,24 @@ impl Table<'_> {
         self.filters.push(Pipeline { columns: self.columns.clone(), loops: vec![steps.build(input)], ..Pipeline::default() });
     }
 
+    /// The same for one that only does something once there's a bound. It comes after all others so far, or it's another one that can run in any order. Then it
+    /// also gets rows that others rule out, for which it can do anything. That's safe, because nulls are 0 or an empty string.
+    fn add_filter_with_bound(&mut self, steps: Steps, in_any_order: bool) {
+        self.add_filter(steps, Input::Batch);
+        let number = if in_any_order { self.any_order } else { self.filters.len() - 1 };
+        self.filters[number..].rotate_right(1);
+        self.any_order += in_any_order as usize;
+        self.with_bound.push(number);
+    }
+
     /// What has to be read, once all pipelines are there.
     fn scan(self) -> Scan {
-        let Table { columns, conditions, text_conditions, about_texts, key_conditions, filters, any_order, lookups, joined, .. } = self;
+        let Table { columns, conditions, text_conditions, about_texts, key_conditions, filters, any_order, with_bound, lookups, joined, .. } = self;
         // The pipelines can also have one that only keeps the best rows.
         let is_filtered = !self.filter.is_empty() || !lookups.is_empty();
         // Filters over several tables rely on the number of columns.
         let columns = if joined.is_empty() { share_json(columns, filters.iter().chain(lookups.iter().map(|lookup| &lookup.key.pipeline))) } else { columns };
-        Scan { columns, conditions, text_conditions, about_texts, key_conditions, is_filtered, filters, any_order, lookups, joined, enough: None, can_end_early: false, per_row: 1, best_first: None, only_if_few: false, finds_places: false }
+        Scan { columns, conditions, text_conditions, about_texts, key_conditions, is_filtered, filters, any_order, with_bound, lookups, joined, enough: None, can_end_early: false, per_row: 1, best_first: None, only_if_few: false, finds_places: false }
     }
 
     /// Whether making a column can fail, which happens before any pipeline that needs it.

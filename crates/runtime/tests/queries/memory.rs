@@ -256,7 +256,8 @@ fn query(columns: Vec<(&str, MemoryColumn)>, options: Options, sql: &str) -> run
     engine.query(sql)
 }
 
-/// Whether a sum fits doesn't depend on `HAVING`, on other groups, or on parts of the sum.
+/// Whether a sum fits doesn't depend on `HAVING`, on other groups, or on parts of the sum. Only if the first groups by their keys are needed, others don't matter,
+/// because their rows may be skipped.
 #[test]
 fn sums_of_groups_that_overflow() {
     let run = |values: &[(i32, i64)], having: &str| {
@@ -269,7 +270,7 @@ fn sums_of_groups_that_overflow() {
     assert_eq!(run(&[(1, max), (1, max), (1, min), (1, min), (2, min), (3, max), (3, 1), (3, -1)], "").unwrap(), [row(1, -2), row(2, min), row(3, max)]);
     // What's said about keys is checked before.
     assert_eq!(run(&[(1, 5), (2, max), (2, 1)], "HAVING k = 1").unwrap(), [row(1, 5)]);
-    for rest in ["", "HAVING min(k) = 1", "HAVING count(*) > 5", "ORDER BY k LIMIT 1", "LIMIT 1", "ORDER BY count(*) LIMIT 1"] {
+    for rest in ["", "HAVING min(k) = 1", "HAVING count(*) > 5", "ORDER BY count(*) LIMIT 1"] {
         let error = run(&[(1, 5), (2, max), (2, 1)], rest).unwrap_err();
         assert!(matches!(error, Error::Compiler(compiler::Error::SumOverflow)));
         // It also has to be found if there are enough other groups long before.

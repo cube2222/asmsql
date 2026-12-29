@@ -16,9 +16,9 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 The machine has 8 cores and 32 GB since 2026-12-28.
 
-**Running now:** [decimals with up to 38 digits](workdocs/large-decimals.md), [groups with a `LIMIT`](workdocs/first-groups.md), [joins by time](workdocs/joins-by-time.md), and `TIME_NS`, for [dates and times](workdocs/dates-and-times.md) (both step 10).
+**Running now:** [decimals with up to 38 digits](workdocs/large-decimals.md), [unsigned integers](workdocs/unsigned-integers.md) (step 11), [joins by time](workdocs/joins-by-time.md), and `TIME_NS`, for [dates and times](workdocs/dates-and-times.md) (both step 10).
 
-**Features come first again.** (Kuba, 2026-12-29) What failed or was far too slow in Kuba's benchmark on 32 cores, with TPC-H and TPC-DS at scale factor 100, is done. What's left of it is only about speed, and waits for step 13, apart from groups with a `LIMIT`, which are nearly finished. The next run is on 2026-12-29 at about 21:30 UTC or later.
+**Features come first again.** (Kuba, 2026-12-29) What failed or was far too slow in Kuba's benchmark on 32 cores, with TPC-H and TPC-DS at scale factor 100, is done. What's left of it is only about speed, and waits for step 13. The next run is on 2026-12-29 at about 21:30 UTC or later.
 
 - **TPC-H Q21 took over 120 s,** which is fixed. Joins copied a list with a number for each stored key, again for each batch of rows.
 - **TPC-H Q1 failed, and Q11 from scale factor 5 on,** because decimals only had 64 bits. Sums and calculations with them have [up to 38 digits](workdocs/large-decimals.md) now. Windows, `round`, `abs` and all casts are being built. [JSON](workdocs/json-arrays.md) waits for that.
@@ -28,13 +28,12 @@ The machine has 8 cores and 32 GB since 2026-12-28.
 
   | | DuckDB | DataFusion | ClickHouse | Ours | Why |
   |---|---|---|---|---|---|
-  | ClickBench Q18 | 210 | 298 | 15 | 81 | All groups are made, although only 10 are needed. Being built |
+  | ClickBench Q18 | 210 | 298 | 15 | 81 | All groups were made, although only 10 are needed. Now rows of others are [skipped](architecture/grouping-and-sorting.md), also for `GROUP BY day ORDER BY day DESC LIMIT 7` |
   | TPC-DS Q87 | 502 | 515 | 745 | 1,600 | The result of a grouping was grouped again, and both used the same hashes. Fixed |
   | TPC-DS Q76 | 503 | 431 | 303 | 554 | All threads took a lock for each batch, to look up a kernel. Fixed |
   | ClickBench Q5 and Q16 | 82, 107 | 119, 139 | 27, 38 | 40, 41 | From 16 cores on, more of them hardly help. No lock is in the way: writing rows to partitions just [takes longer](workdocs/many-cores-profile.md), probably because of the memory. Waits for another measurement |
   | TPC-DS Q59 | 537 | 1,291 | 503 | 637 | If joins formed a cycle, a key was left out and only compared at the end. Fixed |
   | ClickBench Q40 | 96 | 106 | 31 | 39 | Only 4 row groups are read, and each of them by a single thread. That goes for all selective queries, so [several threads should share a row group](workdocs/parts-of-row-groups.md), in step 13 |
-- **ClickBench Q18:** [groups with a `LIMIT`](workdocs/first-groups.md), and an order by the keys or none at all, are being built. ClickHouse only keeps the groups with the best keys that it has seen so far, and skips the rows of all others. The same goes for `GROUP BY day ORDER BY day DESC LIMIT 7`, where it matters more.
 - **Nothing fails in TPC-DS and the Join Order Benchmark.** All times are in [benchmarks-large.md](benchmarks-large.md).
 
 **Next, in this order:**

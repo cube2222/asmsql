@@ -29,7 +29,7 @@ pub fn build(query: &Query, ending: &Ending, table: &mut Table) -> Totals {
     let halves = stored.states.iter().filter(|kept| matches!(kept.state, State::Halves(_))).map(|kept| [kept.fields.start, kept.fields.start + 1]).collect();
     let can_fail = table.can_fail() || table.filter_can_fail() || aggregates.iter().chain(&texts).chain(&sketches).any(|pipeline| pipeline.all.can_fail());
     let extremes = if can_fail { None } else { extremes(query, &facts, &stored) };
-    let (rows, group_table, output) = output::of_groups(Complete { query, facts: &facts, stored: &stored, view: None }, ending);
+    let (rows, group_table, output) = output::of_groups(Complete { query, facts: &facts, stored: &stored, view: None, first: None }, ending);
     Totals { aggregates, texts, sketches, passed, halves, extremes: extremes.unwrap_or_default(), rows, table: group_table, output }
 }
 

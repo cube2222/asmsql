@@ -370,12 +370,12 @@ impl ParquetTable {
     }
 
     /// Puts the morsels first that can have the best rows by any of the keys, according to the footer. Returns a bound for the best rows by each of them, if
-    /// there are as many as needed and all of them pass the filter.
-    pub(crate) fn best_first(&self, morsels: &mut [(Morsel, Fetch)], BestFirst { keys, needed }: &BestFirst) -> Vec<Bound> {
+    /// there are as many as needed and all of them pass the filter. For groups, it's only a guess, as if the first morsel had enough of them.
+    pub(crate) fn best_first(&self, morsels: &mut [(Morsel, Fetch)], BestFirst { keys, needed, are_groups }: &BestFirst) -> Vec<Bound> {
         // Where each morsel comes by any of the keys, by its number.
         let mut places = vec![usize::MAX; morsels.iter().map(|(morsel, _)| morsel.number + 1).max().unwrap_or(0)];
         let bounds = keys.iter().map(|key| {
-            let bound = self.best_by(morsels, key, *needed);
+            let bound = self.best_by(morsels, key, if *are_groups { 1 } else { *needed });
             morsels.iter().enumerate().for_each(|(place, (morsel, _))| places[morsel.number] = places[morsel.number].min(place));
             bound
         });

@@ -21,6 +21,7 @@
 
 mod early;
 pub mod before;
+mod first;
 mod running;
 
 use crate::{
@@ -37,6 +38,7 @@ use crate::{
     text::{GroupTexts, Texts},
 };
 use compiler::{FieldType, GroupState, GroupTable, Grouped, Grouping, LARGEST_KNOWN, Layout, LeftOfGroup, Next, Output, OverTable, PLACES_IN_MORSEL, RowsToSort, RunningGroups, Ways, size_for};
+use first::{First, LOOK_AT_SLOTS, SharedFirst};
 use running::complete_all;
 pub use early::MergeEarly;
 use std::{iter::empty, ops::Range, ptr::null_mut, sync::Mutex};
@@ -63,6 +65,8 @@ pub struct GroupOptions {
     /// Groups with several times as many bytes of text are split between threads, however few there are. For each of so many bytes in a single group, another thread
     /// helps to put them together.
     pub large_texts: usize,
+    /// If only the first groups are needed, a thread looks at the ones in its table after this many rows for each slot.
+    pub look_at_slots: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -77,7 +81,7 @@ pub enum Strategy {
 
 impl Default for GroupOptions {
     fn default() -> Self {
-        GroupOptions { strategy: Strategy::Adaptive, table_size: 1 << 20, merge_size: 1 << 19, few_shared: FEW_SHARED, hash_mask: u32::MAX, merge_early: MergeEarly::IfNeeded, many_groups: START_SLOTS / 2, few_rows: 8, large_texts: 4 << 20 }
+        GroupOptions { strategy: Strategy::Adaptive, table_size: 1 << 20, merge_size: 1 << 19, few_shared: FEW_SHARED, hash_mask: u32::MAX, merge_early: MergeEarly::IfNeeded, many_groups: START_SLOTS / 2, few_rows: 8, large_texts: 4 << 20, look_at_slots: LOOK_AT_SLOTS }
     }
 }
 
@@ -143,6 +147,7 @@ pub struct Groups<'a> {
     sorted: Vec<SortedGroups<'a>>,
     groupings: Vec<Shared<'a>>,
     enough: Option<usize>,
+    first: Option<SharedFirst<'a>>,
     /// Ends the scan.
     stop: &'a Stop,
     table: Option<&'a GroupTable<OverTable>>,
@@ -170,6 +175,7 @@ impl<'a> Groups<'a> {
             tables,
             groupings: query.groupings.iter().map(shared).collect(),
             enough: query.enough,
+            first: query.first.as_ref().map(|first| SharedFirst::new(first, options.groups.look_at_slots, stop)),
             stop,
             table: query.table.as_deref(),
             output: &query.output,
@@ -746,7 +752,8 @@ impl<'a> Collector<'a> {
         let rows = self.rows;
         self.partition()?;
         if options.strategy == Strategy::Adaptive && self.patience == 0 && few_share {
-            self.direct = rows * TRY_AGAIN;
+            // Only groups in the table can improve the bound for the first ones.
+            self.direct = rows * if self.groups.first.as_ref().is_some_and(SharedFirst::is_hopeful) { TRY_AGAIN / 8 } else { TRY_AGAIN };
             self.window.start(self.partitions.as_ref().expect("the groups are there now"));
         }
         self.patience = self.patience.saturating_sub(1);
@@ -778,6 +785,7 @@ pub struct Worker<'a> {
     batch: Batch<'a>,
     /// One for each grouping of the first stage.
     collectors: Vec<Collector<'a>>,
+    first: Option<First<'a>>,
     /// For all rows that are sorted. If they are groups, nothing is written here.
     writers: Vec<Writer<'a>>,
     /// For passing rows from one loop to the next.
@@ -793,12 +801,13 @@ impl<'a> Worker<'a> {
         let writers = shared.sorted.iter().map(|sorted| Writer::new(&sorted.results)).collect();
         let (kernels, batch) = (&shared.tables[0].kernels, shared.tables[0].batch());
         let collectors = shared.stage(0).map(|number| Collector::new(shared, number, START_SLOTS)).collect::<Result<_>>()?;
-        Ok(Worker { shared, kernels, batch, collectors, writers, hashes: buffer(), numbers: buffer(), place: 0 })
+        let first = shared.first.as_ref().map(First::new);
+        Ok(Worker { shared, kernels, batch, collectors, first, writers, hashes: buffer(), numbers: buffer(), place: 0 })
     }
 }
 
 /// Adds the rows of a batch to all groupings of a stage, and to rows that will be sorted. `place` is the number of the first one. `hashes` and `numbers`
-/// are for passing rows from one loop to the next.
+/// are for passing rows from one loop to the next. The state is for the filters.
 ///
 /// # Safety
 /// See [`Sink::batch`].
@@ -806,6 +815,7 @@ unsafe fn add_batch<'a, 'b>(
     batch: &mut Batch,
     columns: &mut dyn Columns,
     rows: usize,
+    state: &GroupState,
     groupings: impl Iterator<Item = (&'b mut Collector<'a>, &'b Ways<TableKernel<'b>>)>,
     rows_to_sort: impl Iterator<Item = (&'b mut Writer<'a>, &'b TableKernel<'b>)>,
     place: u64,
@@ -814,7 +824,7 @@ unsafe fn add_batch<'a, 'b>(
 where
     'a: 'b,
 {
-    let left = unsafe { batch.start(columns, rows, &NO_STATE)? };
+    let left = unsafe { batch.start(columns, rows, state)? };
     let left_rows = batch.left_rows().map_or(NO_STATE.left, |rows| rows.as_ptr());
     let mut needed = 0;
     for (collector, ways) in groupings.filter(|_| left > 0) {
@@ -843,10 +853,14 @@ impl Sink for Worker<'_> {
     }
 
     unsafe fn batch(&mut self, columns: &mut dyn Columns, rows: usize) -> Result<()> {
-        let Worker { shared, kernels, batch, collectors, writers, hashes, numbers, place } = self;
+        let Worker { shared, kernels, batch, collectors, first, writers, hashes, numbers, place } = self;
+        let state = first.as_mut().map_or(NO_STATE, First::state);
         let rows_to_sort = writers.iter_mut().zip(&kernels.to_sort).filter_map(|(writer, kernel)| Some((writer, kernel.as_ref()?)));
-        unsafe { add_batch(batch, columns, rows, collectors.iter_mut().zip(&kernels.groupings), rows_to_sort, *place, [hashes, numbers])? };
+        unsafe { add_batch(batch, columns, rows, &state, collectors.iter_mut().zip(&kernels.groupings), rows_to_sort, *place, [hashes, numbers])? };
         *place += rows as u64;
+        if let Some(first) = first {
+            first.added(&collectors[0].table, rows)?;
+        }
         if shared.enough.is_some_and(|enough| collectors[0].table.used >= enough) {
             shared.stop.enough();
         }
@@ -973,13 +987,14 @@ impl<'a> Merger<'a> {
 impl Groups<'_> {
     /// Turns complete groups into rows of the result, with one of the kernels for that.
     fn output(&self, rows: &GroupKernel, table: &Table, target: &mut Target, offsets: &mut [u32], start: usize, slots: usize) -> Result<()> {
+        let first = self.first.as_ref().map_or(u64::MAX, SharedFirst::bound);
         let result = unsafe {
             match target {
                 Target::Rows(writer) => {
-                    let mut state = GroupState { rows: offsets.as_mut_ptr(), ..writer.state(slots)? };
+                    let mut state = GroupState { rows: offsets.as_mut_ptr(), first, ..writer.state(slots)? };
                     rows.run(table.pointer(start), slots, &mut state).and_then(|()| writer.add(&state))
                 }
-                Target::Table(worker) => worker.add(rows, table.pointer(start), slots, GroupState { rows: offsets.as_mut_ptr(), ..NO_STATE }),
+                Target::Table(worker) => worker.add(rows, table.pointer(start), slots, GroupState { rows: offsets.as_mut_ptr(), first, ..NO_STATE }),
             }
         };
         match result {
@@ -1065,7 +1080,7 @@ impl<'a> Thread<'a> {
                             let mut columns = buffers.read(reader, rows, table.pointer(start), slots, state)?;
                             let rows = columns.rows;
                             if rows > 0 {
-                                add_batch(batch, &mut columns, rows, [(&mut *collector, ways)].into_iter(), empty(), 0, [hashes, offsets])?;
+                                add_batch(batch, &mut columns, rows, &NO_STATE, [(&mut *collector, ways)].into_iter(), empty(), 0, [hashes, offsets])?;
                             }
                         }
                     }
@@ -1208,7 +1223,7 @@ impl SortedGroups<'_> {
             let mut columns = buffers.of_rows(&self.reader, rows);
             let rows = columns.rows;
             let collector = collector(&mut thread.collectors[to], shared, to, START_SLOTS)?;
-            unsafe { add_batch(batch, &mut columns, rows, [(collector, &self.ways)].into_iter(), empty(), 0, [&mut thread.hashes, &mut thread.offsets]) }
+            unsafe { add_batch(batch, &mut columns, rows, &NO_STATE, [(collector, &self.ways)].into_iter(), empty(), 0, [&mut thread.hashes, &mut thread.offsets]) }
         })?;
         // Groups have copies of their strings by now.
         drop(texts);

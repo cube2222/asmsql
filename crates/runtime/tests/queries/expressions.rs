@@ -1899,10 +1899,9 @@ fn failures_with_limits() {
         ("SELECT k, max(i) + 1 FROM t GROUP BY k ORDER BY k DESC LIMIT 1", None),
         ("SELECT k FROM t GROUP BY k ORDER BY max(i) + 1 LIMIT 1", None),
         ("SELECT k, max(i + 1) FROM t GROUP BY k LIMIT 1", None),
-        ("SELECT half, sum(b) FROM t GROUP BY half LIMIT 1", None),
-        ("SELECT half, sum(b) * 0 FROM t GROUP BY half LIMIT 1", None),
-        ("SELECT half, sum(b) FROM t GROUP BY half ORDER BY half LIMIT 1", None),
-        ("SELECT half FROM t GROUP BY half ORDER BY half, sum(b) LIMIT 1", None),
+        // Only the last group is too large.
+        ("SELECT half, sum(b) FROM t GROUP BY half ORDER BY half DESC LIMIT 1", None),
+        ("SELECT half, sum(b) * 0 FROM t GROUP BY half ORDER BY half DESC LIMIT 1", None),
         // The key fills a word of the row, so the sum isn't needed to tell which rows are the best.
         ("SELECT half, sum(b) FROM t GROUP BY half ORDER BY max(b) LIMIT 1", None),
         ("SELECT i + 1 FROM t ORDER BY k LIMIT 0", Some(0)),
@@ -1913,6 +1912,21 @@ fn failures_with_limits() {
                 (Ok(result), Some(rows)) => assert_eq!(result.rows.len(), rows, "{sql} -- {name}"),
                 (Err(Compiler(OutOfRange | SumOverflow | DivisionByZero | NotConverted(_))), None) => {}
                 (result, _) => panic!("{sql} -- {name}: {:?}", result.map(|result| result.rows.len())),
+            }
+        }
+    }
+    // Here, it's outside of the limit. So it only fails if its rows weren't skipped.
+    let without_large_group = [
+        "SELECT half, sum(b) FROM t GROUP BY half LIMIT 1",
+        "SELECT half, sum(b) * 0 FROM t GROUP BY half LIMIT 1",
+        "SELECT half, sum(b) FROM t GROUP BY half ORDER BY half LIMIT 1",
+        "SELECT half FROM t GROUP BY half ORDER BY half, sum(b) LIMIT 1",
+    ];
+    for sql in without_large_group {
+        for (name, engine) in &engines {
+            match engine.query(sql) {
+                Ok(result) => assert_eq!(result.rows.len(), 1, "{sql} -- {name}"),
+                Err(error) => assert!(matches!(error, Compiler(SumOverflow)), "{sql} -- {name}: {error}"),
             }
         }
     }

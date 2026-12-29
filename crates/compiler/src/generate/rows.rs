@@ -351,7 +351,7 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
         f, steps, bounds, layout, made, state, columns, position, numbered, table, search, partitions, partition, new_texts, better_texts, output, buffer, place, left: rows_left, pieces, strings, valid, bound, cells, values,
         vectors: HashMap::new(), dates: HashMap::new(), next, after_if: None, failures,
     };
-    let last_filter = steps.iter().rposition(|s| matches!(s, Step::Keep(_) | Step::KeepBest { .. } | Step::KeepPartition { .. }));
+    let last_filter = steps.iter().rposition(|s| matches!(s, Step::Keep(_) | Step::KeepBest { .. } | Step::KeepFirst(_) | Step::KeepPartition { .. }));
     for (i, step) in steps.iter().enumerate() {
         g.step(i);
         match last_filter {
@@ -767,6 +767,10 @@ impl Generator<'_> {
                 let texts: Vec<_> = texts.iter().map(|best| (best.after, self.text(best.text), best.descending)).collect();
                 self.keep_values(&self.steps[number + 1..]);
                 return pack::keep_best(self.f, &words, &texts, &self.bound, self.next);
+            }
+            Step::KeepFirst(word) => {
+                let first = f.ldr_x(self.state, offset_of!(GroupState, first));
+                return f.branch_x(get(word).number, Cond::Above, first, self.next);
             }
             Step::KeepPartition { hash } => {
                 let (partition, shift) = self.partition.unwrap();

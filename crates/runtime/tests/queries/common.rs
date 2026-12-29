@@ -593,7 +593,11 @@ pub fn check_rows(name: &str, query: &RowQuery, ours: runtime::Result<runtime::Q
         // The filter, a sum or a key fails. That always counts, unless other groups are just as good, or there are enough rows
         // before that one.
         (Err(_), None) => return,
-        (Err(error), Some(ours)) => return assert!(takes_any && ours.len() == query.limit.unwrap(), "{}: {error}", context()),
+        // And a sum only counts if its group is needed, because the rows of others can be skipped.
+        (Err(error), Some(ours)) => {
+            let is_possible = takes_any || query.grouped && error.contains("more than 64 bits");
+            return assert!(is_possible && query.limit == Some(ours.len()), "{}: {error}", context());
+        }
         (Ok(rows), ours) => (rows.iter().map(|row| printed_again(row, &are_floats)).collect::<Vec<_>>(), ours),
     };
     let fails = |row: &&Row| row[query.outputs] == Some(Cell::Text("true".into()));
@@ -629,9 +633,9 @@ pub fn check_rows(name: &str, query: &RowQuery, ours: runtime::Result<runtime::Q
             assert!(possible.any(|p| p == row), "{}: there are too many of {row:?} at {part:?}, where these are possible: {:?}", context(), same.iter().take(5).collect::<Vec<_>>());
         }
     }
-    // Whether a batch of the table fails is only known for all of its rows together.
-    let is_exact = query.grouped && takes_any;
-    let is_right = if ours.is_some() { !must_fail } else { must_fail || can_fail && !is_exact };
+    // Whether a batch of the table fails is only known for all of its rows together. And without an order, the groups with the smallest keys are picked, before anybody knows
+    // whether something fails for one of them, although others would be just as good.
+    let is_right = if ours.is_some() { !must_fail } else { must_fail || can_fail };
     assert!(is_right, "{}: whether it fails. It {}, and that's {}", context(), if ours.is_some() { "doesn't" } else { "does" }, if must_fail { "certain" } else if can_fail { "possible" } else { "wrong" });
 }
 
@@ -680,9 +684,9 @@ pub fn duckdb(script: &str) -> String {
 /// How many seconds DuckDB may take for a query. Most take a few milliseconds, but a random one can have billions of pairs.
 const MOST_SECONDS: usize = 30;
 
-/// Whether it has given up because of that.
+/// Whether it has given up because of that, or because its files for what doesn't fit in memory got too large.
 pub fn is_too_slow(rows: &Result<Vec<Row>, String>) -> bool {
-    rows.as_ref().is_err_and(|error| error.contains("Query exceeded maximum execution time"))
+    rows.as_ref().is_err_and(|error| ["Query exceeded maximum execution time", "Out of Memory Error"].iter().any(|reason| error.contains(reason)))
 }
 
 /// The queries that DuckDB can run, with their rows. The ones that are too slow or stop it are left out, but there may only be a few of them. All others have to work.

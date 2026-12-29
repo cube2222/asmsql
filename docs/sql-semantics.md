@@ -479,7 +479,7 @@ DataFusion has no JSON type.
   | `list_median` of decimals | None | A decimal | None | A float |
   | `list_resize([1], NULL)` | None | `[]` | Not tested | Null |
 
-- **Lambdas** are `lambda x: x + 1`, as in DuckDB. DuckDB 2.0 has removed `x -> x + 1`, and we still take it, but only in functions that need a lambda. Everywhere else, `->` is about JSON. In `[i for x, i in a if x > 1]`, `i` is the place in the old list, as in DuckDB. DataFusion's command-line tool doesn't know lambdas, and PostgreSQL has none.
+- **Lambdas** are `lambda x: x + 1`, as in DuckDB. DuckDB 2.0 has turned off `x -> x + 1` by default. We still take it, because it's how ClickHouse, Trino, Databricks and Snowflake write them, but only in functions that need a lambda. Everywhere else, `->` is about JSON. In `[i for x, i in a if x > 1]`, `i` is the place in the old list, as in DuckDB. DataFusion takes both ways, but only after `SET datafusion.sql_parser.dialect = 'duckdb'`, and PostgreSQL has no lambdas.
 - If a subquery in `FROM` is sorted, `array_agg(x)`, `string_agg` and `first` over it go by that order. It's the same in PostgreSQL and DuckDB. DataFusion goes by the order of the table.
 
 ## Structs

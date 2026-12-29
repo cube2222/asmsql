@@ -60,7 +60,6 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 - **If not all files have the same folders,** none of them becomes a column, as in DuckDB.
 - **`k=NULL` is the text `NULL`,** as in DataFusion and ClickHouse. DuckDB reads it as null. What `COPY` writes for null is `__HIVE_DEFAULT_PARTITION__`, and that's null when it's read.
 - **Special characters in the name of such a column stay as they are,** so `a%20b=1` is a column called `a%20b`, as in the other three. In values, they're decoded.
-- **`x -> x + 1` works as a function in list functions,** next to `lambda x: x + 1`. DuckDB 2.0 removed the arrow there, because it also reads a field of JSON. Everywhere else, it's still about JSON.
 - **Nulls in lists follow DuckDB:** `list_distinct` leaves them out, and `list_sort` puts them last, also with `'DESC'`.
 - **`list_intersect(NULL, a)` and `list_resize(a, NULL)` are null.** In DuckDB, they're an empty list.
 - **`list_median` of decimals is a float,** like our `median`. In DuckDB, it's a decimal.
@@ -70,6 +69,7 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 - **Casting JSON to a struct makes a missing field null.** In DuckDB 2.0.1, it's an error.
 - **Rows without names,** such as `row(1, 'a')`, get the fields `element1`, `element2` and so on in files and in `r.*`, as in DuckDB.
 - **If a single field of a struct can't be read,** or differs between files, only that field and the struct as a whole can't be used.
+- **Parquet files always get Bloom filters where they pay off,** without an option: for texts and whole numbers whose column is at least 16 times as large as the filter. DuckDB also writes them by default, but has an option to turn them off.
 
 ## Waiting for Kuba
 

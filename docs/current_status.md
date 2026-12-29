@@ -16,7 +16,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 The machine has 8 cores and 32 GB since 2026-12-28.
 
-**Running now:** Bloom filters for Parquet files and [writing to S3](workdocs/copy-to.md), and [compressed CSV and JSON files](workdocs/more-files.md) (step 12), [lists of structs and `MAP`](workdocs/struct-and-map.md), and the search for differences where all other engines agree (step 11).
+**Running now:** [writing to S3](workdocs/copy-to.md), and [JSON files with one large array](workdocs/more-files.md) (step 12), [lists of structs and `MAP`](workdocs/struct-and-map.md), and the search for differences where all other engines agree (step 11).
 
 **Features come first again.** (Kuba, 2026-12-29) What failed or was far too slow in Kuba's benchmark on 32 cores, with TPC-H and TPC-DS at scale factor 100, is done. What's left of it is only about speed, and waits for step 13. The next run is on 2026-12-29 at about 21:30 UTC or later.
 
@@ -68,12 +68,12 @@ The machine has 8 cores and 32 GB since 2026-12-28.
     - Features that all three have and we don't.
     - A script tries them in all four engines, such as `scripts/semantics/compare.py`, and only shows where the others agree and we don't. Where we differ on purpose, it says why.
 12. **Files in and out:**
-    - [`COPY TO`](workdocs/copy-to.md) for Parquet, CSV and JSON, on all cores and with generated code, works, also with a folder for each value of a column, and with zstd and gzip. Left are more encodings for Parquet, its page index and Bloom filters, and writing to S3.
+    - [`COPY TO`](workdocs/copy-to.md) for Parquet, CSV and JSON, on all cores and with generated code, works, also with a folder for each value of a column, and with zstd and gzip. Parquet files have an index of their pages and Bloom filters. Being built: writing to S3.
     - [More kinds of files](workdocs/more-files.md): folders such as `year=2024/` work. Being built: compressed CSV and JSON. Then JSON files with one large array, and planning queries over many S3 files with only a few of them, so that a `LIMIT` starts right away.
 13. **Faster and larger:**
     - First profile a few queries in DuckDB, DataFusion and ours, to know where our lead comes from and what's left. One of them is how many sessions are active in each minute, where DuckDB took 2,305 ms and we 267, before joins with two inequalities got faster. It's in `local/experiments/asof/queries.sql`. (Kuba)
     - [Reading each array in JSON only once](workdocs/json-arrays.md), which takes up to two thirds of the time today. Conditions in paths and changing values get generated code with that, because they're plain Rust so far, and slower than in DuckDB.
-    - [Several threads for one row group](workdocs/parts-of-row-groups.md), for queries that find few rows.
+    - [Several threads for one row group](workdocs/parts-of-row-groups.md), for queries that find few rows. Together with that, use the page index and the Bloom filters of files, which we write but don't read yet. To find one text among 5M, they take DuckDB from 90 to 30 ms, and DataFusion from 60 to 10.
     - Find out why grouping many different values hardly gets faster from 16 to 32 cores.
     - Run independent parts of a statement at the same time. The planner can already hand out several, but `run_program` in `runtime/src/program.rs` runs one after the other. First measure how often threads have nothing to do because of that.
     - Use the approach of the [FNV project](research/20261228-generating-code.md#lessons-from-the-fnv-project) on a kernel that waits for its own results, once profiling shows which one.

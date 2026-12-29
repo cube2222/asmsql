@@ -15,7 +15,7 @@ SELECT [p * 1.23 for p in prices if p > 0] FROM orders;
 
 - **DuckDB** has all of them. Since 2.0, it's `lambda x: x + 1`. The older `x -> x + 1` is an error, because `->` also reads a field of JSON.
 - **PostgreSQL** has no such functions. People write `ARRAY(SELECT x + 1 FROM unnest(a) AS u(x))`.
-- **DataFusion 56** doesn't know the arrow in its command-line tool. Look into its documentation before building.
+- **DataFusion 56** takes both ways to write a lambda, but only with another dialect, such as `SET datafusion.sql_parser.dialect = 'duckdb'`.
 
 | In DuckDB 2.0.1 | |
 |---|---|

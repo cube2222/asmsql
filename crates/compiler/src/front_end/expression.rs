@@ -501,6 +501,9 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
     if unnest::is_unnest(expr) {
         return unnest::value(expr, scope);
     }
+    if name == "array" && let FunctionArguments::Subquery(_) = function.args {
+        return unsupported(format!("`{expr}`, because it needs a single column, and with `DISTINCT`, the order can only be about that"));
+    }
     // Some come without brackets.
     let is_only_name = matches!(function.args, FunctionArguments::None);
     let arguments: Vec<ast::Expr> = match &name[..] {
@@ -1373,6 +1376,11 @@ impl Joins {
             _ => return None,
         })
     }
+}
+
+/// Whether an aggregate with this name puts all of its values together.
+pub fn is_joined(name: &str) -> bool {
+    Joins::named(name).is_some()
 }
 
 /// Whether it's an aggregate that can also be about whole rows, see [`making_json::value`].

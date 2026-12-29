@@ -49,6 +49,10 @@ impl Plan {
         }
         if let Plan::Sort { ref keys, .. } = below {
             let keeps_order = above.iter().all(|operator| only_picks(operator) || matches!(operator, Plan::Filter { .. }));
+            // As in PostgreSQL and DuckDB, `array_agg(x)` and others get the values in this order, so the rows have to be stored like that.
+            if limit.is_none() && above.iter().any(|operator| matches!(operator, Plan::Aggregate { aggregates, .. } if aggregates.iter().any(Aggregate::needs_order_of_table))) {
+                return None;
+            }
             sort = (keeps_order || limit.is_some()).then(|| keys.clone());
             below = below.into_input().expect("it's not a table");
         }

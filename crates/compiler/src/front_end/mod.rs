@@ -1,6 +1,7 @@
 //! Parses SQL and resolves names and types.
 
 pub(crate) mod dates;
+mod array_of;
 mod as_of;
 mod best_rows;
 mod copy;
@@ -13,6 +14,7 @@ mod integers;
 mod intervals;
 mod json;
 mod json_table;
+mod kept_order;
 mod level;
 mod lists;
 mod making_json;

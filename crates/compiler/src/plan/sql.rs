@@ -4,7 +4,7 @@
 use super::{Aggregate, Arithmetic, Comparison, Expr, ExprKind, OfPairs, Rank, SortKey, Spread, Type, WindowFunction, WindowPlace, WindowValue, aggregates::collected};
 use crate::{
     Case, FloatFunction, RowFunction, TextFunction, ZoneKind,
-    calendar::DateFunction, from_float_order,
+    calendar::DateFunction, from_float_order, large::LargeKind,
     lists::{ListKind, ListRow, write_list},
     printed,
 };
@@ -50,6 +50,18 @@ impl Expr {
             },
             ExprKind::OfRow { function: RowFunction::Extreme { largest }, values } => function(if *largest { "greatest" } else { "least" }, values),
             ExprKind::OfRow { function: RowFunction::Like(_), values } => format!("{} LIKE {}", values[0].within(column), values[1..].iter().map(|value| value.within(column)).collect::<Vec<_>>().join(" || ")),
+            ExprKind::OfRow { function: RowFunction::Large(of), values } => {
+                let sides: Vec<String> = values.iter().map(|value| value.within(column)).collect();
+                match (of.kind, &sides[..]) {
+                    (LargeKind::Calculated { op, is_swapped, .. }, [first, second]) => {
+                        let (left, right) = if is_swapped { (second, first) } else { (first, second) };
+                        format!("{left} {} {right}", match op { Arithmetic::Add => "+", Arithmetic::Subtract => "-", _ => "*" })
+                    }
+                    (LargeKind::Float { .. }, [value]) => format!("{value}::DOUBLE"),
+                    (_, [value, ..]) => value.clone(),
+                    _ => unreachable!("they have values"),
+                }
+            }
             ExprKind::OfRow { function: of, values } => function(&name_of(of), values),
             ExprKind::EachValue { list, value } => format!("[{} for x in {}]", value.sql(&|_| "x".into()), of(list)),
             ExprKind::Place => "the place in the table".into(),
@@ -150,6 +162,7 @@ impl Aggregate {
             Aggregate::Count(value) => format!("count({})", of(value)),
             Aggregate::ApproximateCount { of: value, .. } => format!("approx_count_distinct({})", of(value)),
             Aggregate::Sum(value) => format!("sum({})", of(value)),
+            Aggregate::LargeSum(value) => format!("sum({}) with 128 bits", of(value)),
             Aggregate::Average(value) => format!("avg({})", of(value)),
             Aggregate::Min(value) => format!("min({})", of(value)),
             Aggregate::Max(value) => format!("max({})", of(value)),

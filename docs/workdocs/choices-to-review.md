@@ -13,6 +13,8 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 - **Joins with two inequalities got slower if nearly all pairs match:** 414 instead of 234 ms of CPU time for 250M pairs, where DuckDB takes 2,387. All others that we measured got faster, by 1.5 to 640 times. Avoiding this would cost all of them something.
 - **They also take more memory while the table is built:** 695 instead of 570 MB for 5M sessions.
 - **Small integer types become larger ones,** so `1::UINTEGER - 2::UINTEGER` is -1. In DuckDB it's an error, and in DataFusion 4294967295. `DESCRIBE` shows the larger type. Only `UBIGINT` is a type of its own. ([Design](unsigned-integers.md), not built yet)
+- **A query whose decimals don't fit in 64 bits may run a second time.** If the statistics say that a sum can get that large, it has 128 bits from the start, as in TPC-H Q1. But a join can return more rows than expected, and then it only shows at the end. That's rare, and such a query takes about twice as long.
+- **Calculations with such large totals are plain Rust for now,** such as dividing two of them. The sums themselves are generated code. With a few rows, nobody notices, and with many it would be slow. Generated code for that comes in a later step.
 
 ## Waiting for Kuba
 

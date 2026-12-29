@@ -13,7 +13,7 @@ use super::{
     length, list::{self, ListRow}, pad,
     substring::{branch_if_not_ascii, part, walk},
 };
-use crate::{Bounds, ColumnType, Type};
+use crate::{Bounds, ColumnType, Type, large::{self, LargeFunction}};
 use backend::{Builder, Cond, Function, P, Val, Var, X};
 use std::{array::from_fn, mem::offset_of, ops::Range};
 
@@ -38,6 +38,8 @@ pub enum RowFunction {
     Regex(CalculatedRegex),
     /// Of a list, or of values that become one. `of` is the type of its values.
     List { of: Type, kind: ListRow },
+    /// Something that's calculated from decimals, of which some can need more than 64 bits. So far, there's no kernel for that.
+    Large(LargeFunction),
 }
 
 /// What a null among the values means.
@@ -67,6 +69,13 @@ pub unsafe fn run_rows(function: RowFunction, kernel: RowFn, values: &[u64], row
     if left == 0 {
         return;
     }
+    if let RowFunction::Large(function) = function {
+        for (row, values) in values[(rows - left) * width..].chunks_exact(width).enumerate() {
+            let to = unsafe { results.add((rows - left + row) * size) };
+            unsafe { run_large(function, values, to, work) };
+        }
+        return;
+    }
     let RowFunction::Like(like) = function else { unreachable!("all others do every row") };
     let mut buffer = vec![];
     // As in `run_text`.
@@ -84,6 +93,24 @@ pub unsafe fn run_rows(function: RowFunction, kernel: RowFn, values: &[u64], row
     }
 }
 
+/// Calculates the result of a single row, and writes it.
+unsafe fn run_large(function: LargeFunction, values: &[u64], to: *mut u8, work: &mut TextWork) {
+    let (texts, numbers) = values.split_at(2 * function.large as usize);
+    let texts = texts.chunks_exact(2).map(|text| large::from_bytes(unsafe { (*text.as_ptr().cast::<Text>()).bytes() }));
+    let numbers: Vec<i128> = texts.chain(numbers.iter().map(|number| *number as i64 as i128)).collect();
+    if !function.ty().is_text() {
+        return unsafe { to.cast::<i64>().write_unaligned(function.apply(&numbers)) };
+    }
+    let result = function.apply_text(&numbers);
+    unsafe {
+        let place = work.strings;
+        place.copy_from_nonoverlapping(result.as_ptr(), result.len());
+        let text = Text::new(std::slice::from_raw_parts(place, result.len()));
+        work.strings = place.add(if text.has_address() { result.len() } else { 0 });
+        to.cast::<Text>().write_unaligned(text);
+    }
+}
+
 impl RowFunction {
     pub const NO_END: i64 = i64::MAX;
 
@@ -96,6 +123,7 @@ impl RowFunction {
             RowFunction::Like(like) => 1 + like.pieces(),
             RowFunction::Regex(regex) => regex.texts(),
             RowFunction::List { of, kind } => kind.texts(of),
+            RowFunction::Large(function) => function.large as usize,
         }
     }
 
@@ -106,6 +134,7 @@ impl RowFunction {
             RowFunction::Repeat | RowFunction::Split => 1,
             RowFunction::Position | RowFunction::Replace | RowFunction::Extreme { .. } | RowFunction::Like(_) | RowFunction::Regex(_) => 0,
             RowFunction::List { of, kind } => kind.numbers(of),
+            RowFunction::Large(function) => function.small as usize,
         }
     }
 
@@ -129,6 +158,7 @@ impl RowFunction {
             RowFunction::Like(_) => Type::Boolean,
             RowFunction::Regex(regex) => regex.ty(),
             RowFunction::List { of, kind } => kind.ty(of),
+            RowFunction::Large(function) => function.ty(),
             _ => Type::Text,
         }
     }
@@ -153,6 +183,7 @@ impl RowFunction {
             RowFunction::Repeat => rows.map(|row| pad::repeated(len(row, 0), row[2] as i64)).sum::<usize>() + NEW_TEXT_SLACK,
             RowFunction::Replace => rows.map(|row| longest_replaced(len(row, 0), len(row, 1), len(row, 2))).sum::<usize>() + NEW_TEXT_SLACK,
             RowFunction::List { of, kind } => kind.work_size(of, values, rows.len()),
+            RowFunction::Large(_) => rows.len() * large::LONGEST + NEW_TEXT_SLACK,
             _ => 0,
         }
     }
@@ -179,6 +210,7 @@ impl RowFunction {
             RowFunction::Like(like) => like.constant(&texts[1..]).matches(texts[0]) as i64,
             RowFunction::Regex(regex) => regex.regex(&texts[1..]).expect("it isn't broken").apply(texts[0]),
             RowFunction::List { of, kind } => kind.with_constants(of, &texts[1..].iter().map(|text| Some(*text)).collect::<Vec<_>>(), numbers).expect("the others are constants").apply(texts[0]),
+            RowFunction::Large(function) => function.apply(&large_values(texts, numbers)),
             _ => unreachable!("the result is a string"),
         }
     }
@@ -202,6 +234,7 @@ impl RowFunction {
                 function.expect("the others are constants").apply_text(texts[0])
             }
             RowFunction::Regex(regex) => TextFunction::Regex(regex.regex(&texts[1..]).expect("it isn't broken").into()).apply_text(texts[0]),
+            RowFunction::Large(function) => function.apply_text(&large_values(texts, numbers)),
             RowFunction::Position | RowFunction::Like(_) => unreachable!("the result is a number"),
         }
     }
@@ -214,7 +247,7 @@ impl RowFunction {
             RowFunction::Position => TextFunction::Position(ConstantText::new(texts[0]?)),
             RowFunction::Replace => TextFunction::Replace(Replace::new(texts[0]?, texts[1]?)),
             RowFunction::Split => TextFunction::Split { delimiter: ConstantText::new(texts[0]?), number: numbers[0] },
-            RowFunction::Extreme { .. } => return None,
+            RowFunction::Extreme { .. } | RowFunction::Large(_) => return None,
             RowFunction::Like(like) => TextFunction::like(like.constant(&texts.iter().copied().collect::<Option<Vec<_>>>()?)),
             RowFunction::Regex(regex) => TextFunction::Regex(regex.regex(&texts.iter().copied().collect::<Option<Vec<_>>>()?).ok()?.into()),
             RowFunction::List { of, kind } => TextFunction::List(kind.with_constants(of, texts, numbers)?),
@@ -231,6 +264,9 @@ impl RowFunction {
         }
         if let RowFunction::Like(like) = self {
             return like.kernel();
+        }
+        if let RowFunction::Large(_) = self {
+            return leaves_all_out();
         }
         let mut builder = Builder::new();
         let f = &mut builder;
@@ -296,9 +332,22 @@ impl RowFunction {
                 from_fn(|half| f.select_x(is_left, Cond::Ne, zero, left[half], right[half]))
             }
             RowFunction::List { of, kind } => kind.emit_text(f, of, texts, numbers, strings),
-            RowFunction::Position | RowFunction::Like(_) | RowFunction::Regex(_) => unreachable!("the result is a number, or it has a kernel of its own, or none"),
+            RowFunction::Position | RowFunction::Like(_) | RowFunction::Regex(_) | RowFunction::Large(_) => unreachable!("the result is a number, or it has a kernel of its own, or none"),
         }
     }
+}
+
+/// All values of a [`LargeFunction`].
+fn large_values(texts: &[&[u8]], numbers: &[i64]) -> Vec<i128> {
+    texts.iter().map(|text| large::from_bytes(text)).chain(numbers.iter().map(|number| *number as i128)).collect()
+}
+
+/// A kernel that can't do any row.
+fn leaves_all_out() -> Function {
+    let mut f = Builder::new();
+    let (_, left, _, _) = (f.parameter::<P>(), f.parameter::<X>(), f.parameter::<P>(), f.parameter::<P>());
+    f.ret(left);
+    f.finish()
 }
 
 /// The characters between two places, counted from 0. This starts new blocks.

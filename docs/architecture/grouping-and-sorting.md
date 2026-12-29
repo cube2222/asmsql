@@ -34,7 +34,7 @@ That's with 4 threads and [TPC-H](../development.md#data-and-tools) at scale fac
 
 **A group takes 16 bytes here:** 8 for the sum, 4 for the key and 4 for the count. The key has 8 in the file, but the footer says that it's at most 200,000.
 
-- **Sums take 64 bits** if the statistics prove that they fit. Otherwise, the low and the high halves of the values have a sum each, so only the final total [can overflow](../clarifications.md#numbers).
+- **Sums take 64 bits** if the statistics prove that they fit. Otherwise, the low and the high halves of the values have a sum each, so only the final total [can overflow](../clarifications.md#numbers). For decimals, that total can have [128 bits](../../crates/compiler/src/large.rs). Right before a query runs, the planner decides which ones need that (`optimizer/large_decimals.rs`).
 - **Text keys have a hash next to them,** which is compared first. They're copied when a group is added, and then only their address moves.
 
 **Some queries need more:**

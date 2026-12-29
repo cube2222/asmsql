@@ -1546,6 +1546,10 @@ fn conditions_of_joins_with_outer_values() {
             format!("b JOIN e ON b.id = e.id AND e.x < a.x LEFT JOIN d ON b.k = d.k AND d.x < {of_d}"),
             Some(format!("b JOIN e ON b.id = e.id AND e.x < a.x LEFT JOIN (SELECT * FROM d WHERE d.x < {of_d}) AS d ON b.k = d.k")),
         ),
+        (
+            format!("b LEFT JOIN (SELECT d.* FROM d JOIN e ON d.id = e.id AND e.x < a.x) AS d ON b.k = d.k AND d.x < {of_d}"),
+            Some(format!("b LEFT JOIN (SELECT d.* FROM d JOIN e ON d.id = e.id AND e.x < a.x WHERE d.x < {of_d}) AS d ON b.k = d.k")),
+        ),
         (format!("e, b JOIN d ON b.k = d.k AND d.x < {of_d} AND e.id < 3"), Some(format!("e JOIN b ON true JOIN d ON b.k = d.k AND d.x < {of_d} AND e.id < 3"))),
     ];
     let mut queries = vec![];

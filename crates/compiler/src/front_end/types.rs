@@ -17,7 +17,7 @@ fn digits(ty: Type) -> Option<(u8, u8)> {
         Type::Int32 => Some((10, 0)),
         Type::Int64 => Some((19, 0)),
         Type::Decimal { digits, scale } => Some((digits, scale)),
-        Type::Boolean | Type::Date | Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_) | Type::Time | Type::Interval | Type::Float32 | Type::Float64 | Type::Text | Type::Json | Type::List(_) => None,
+        Type::Boolean | Type::Date | Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_) | Type::Time | Type::Interval | Type::Float32 | Type::Float64 | Type::Text | Type::Json | Type::List(_) | Type::LargeDecimal { .. } => None,
     }
 }
 
@@ -383,6 +383,9 @@ pub fn cast(value: Expr, ty: Type) -> Result<Expr> {
             Some(_) => Ok(value.as_text(ty)),
             None => Err(Error::NotConverted(cannot_convert(text.bytes(), ty))),
         },
+        (LargeDecimal { .. }, Float64) => Ok(value.large_to_float()),
+        (LargeDecimal { .. }, Float32) => Ok(value.large_to_float().convert(ty)),
+        (LargeDecimal { .. }, _) => unsupported(format!("casting {} to {ty}, if it needs more than 64 bits", value.ty)),
         (_, Text) => concat(vec![value]),
         (Text, to) if can_parse(to) => Ok(Expr::parsed(value, to)),
         (Text, Interval) if let ExprKind::Text(text) = &value.kind => {
@@ -673,6 +676,7 @@ pub fn compare(op: Comparison, left: Expr, right: Expr) -> Result<Expr> {
         (Type::Json, _) => return json::compare(op, left, right),
         (_, Type::Json) => return json::compare(op.swapped(), right, left),
         (Type::List(_), Type::List(_)) => return lists::compare(op, left, right),
+        (Type::LargeDecimal { .. }, _) | (_, Type::LargeDecimal { .. }) => return compare_large(op, left, right),
         _ => {}
     }
     if let Some(ty) = common_float(left.ty, right.ty) {
@@ -723,6 +727,16 @@ pub fn compare(op: Comparison, left: Expr, right: Expr) -> Result<Expr> {
         _ if left.ty.is_text() && left.ty == right.ty => Ok(Expr::compare_texts(op, left, right)),
         _ if left.ty == right.ty => Ok(Expr::compare(op, left, right)),
         _ => unsupported(format!("comparing {} with {}", left.ty, right.ty)),
+    }
+}
+
+/// The same if one of them can need more than 64 bits.
+fn compare_large(op: Comparison, left: Expr, right: Expr) -> Result<Expr> {
+    match (left.large_constant(), right.large_constant()) {
+        (None, Some(number)) if !left.ty.is_large() => against(op, left, number, scale(right.ty)),
+        (Some(_), None) if !right.ty.is_large() => compare_large(op.swapped(), right, left),
+        _ if left.ty.is_large() && right.ty.is_large() && scale(left.ty) == scale(right.ty) => Ok(Expr::compare_large(op, left, right)),
+        _ => unsupported(format!("comparing {} with {}, if one of them needs more than 64 bits", left.ty, right.ty)),
     }
 }
 

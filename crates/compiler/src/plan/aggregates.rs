@@ -36,6 +36,8 @@ pub enum Aggregate {
     ApproximateCount { of: Expr, is_sketch: bool },
     /// The others are null if there are no values. If this and the average are about floats, they have 64 bits.
     Sum(Expr),
+    /// The same for decimals whose sum can need more than 64 bits. The result is a [large decimal](crate::large).
+    LargeSum(Expr),
     Average(Expr),
     Min(Expr),
     Max(Expr),
@@ -117,6 +119,8 @@ impl Aggregate {
             Aggregate::Concat(_) => Type::Text,
             Aggregate::Best(of) => of.value.ty,
             Aggregate::Sum(Expr { ty: Type::Decimal { scale, .. }, .. }) => Type::Decimal { digits: 38, scale: *scale },
+            Aggregate::LargeSum(Expr { ty: Type::Decimal { scale, .. }, .. }) => Type::LargeDecimal { digits: 38, scale: *scale },
+            Aggregate::LargeSum(_) => unreachable!("it's only for decimals"),
             Aggregate::Sum(Expr { ty: ty @ (Type::Float64 | Type::Interval), .. }) => *ty,
             Aggregate::CountRows | Aggregate::Count(_) | Aggregate::ApproximateCount { .. } | Aggregate::Sum(_) => Type::Int64,
             Aggregate::Average(_) | Aggregate::Spread { .. } | Aggregate::Pairs { .. } | Aggregate::Product(_) | Aggregate::Ranked { rank: Rank::Between(_), .. } => Type::Float64,
@@ -128,7 +132,7 @@ impl Aggregate {
     pub fn value(&self) -> Option<&Expr> {
         match self {
             Aggregate::CountRows => None,
-            Aggregate::Count(value) | Aggregate::Sum(value) | Aggregate::Average(value) | Aggregate::Min(value) | Aggregate::Max(value) | Aggregate::Product(value) => Some(value),
+            Aggregate::Count(value) | Aggregate::Sum(value) | Aggregate::LargeSum(value) | Aggregate::Average(value) | Aggregate::Min(value) | Aggregate::Max(value) | Aggregate::Product(value) => Some(value),
             Aggregate::Pairs { of, .. } => Some(&of[0]),
             Aggregate::ApproximateCount { of, .. } | Aggregate::Spread { of, .. } | Aggregate::Bits { of, .. } | Aggregate::Ranked { of, .. } | Aggregate::MostOften { of, .. } => Some(of),
             Aggregate::Distinct(of) => of.value(),
@@ -155,6 +159,7 @@ impl Aggregate {
             Aggregate::Count(value) => Aggregate::Count(change(value)),
             Aggregate::ApproximateCount { of, is_sketch } => Aggregate::ApproximateCount { of: change(of), is_sketch: *is_sketch },
             Aggregate::Sum(value) => Aggregate::Sum(change(value)),
+            Aggregate::LargeSum(value) => Aggregate::LargeSum(change(value)),
             Aggregate::Average(value) => Aggregate::Average(change(value)),
             Aggregate::Spread { of, kind } => Aggregate::Spread { of: change(of), kind: *kind },
             Aggregate::Pairs { of, kind } => Aggregate::Pairs { of: Box::new([change(&of[0]), change(&of[1])]), kind: *kind },

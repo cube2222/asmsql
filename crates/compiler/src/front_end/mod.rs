@@ -44,11 +44,10 @@ use recursion::Named;
 use sets::Body;
 use star::Star;
 use std::{
-    cell::RefCell,
     collections::{BTreeSet, HashMap},
 };
 use subqueries::{Around, Carried, Context, EarlyFilter, FromValues, Outer, Part};
-use tables::{FromClause, Inputs, TableScope, Tables};
+use tables::{Found, FromClause, Inputs, TableScope, Tables};
 use walk::walk;
 use windows::has_window;
 
@@ -233,8 +232,8 @@ impl<'a> Clauses<'a> {
         tables.scope(around).with_results(&self.select.projection)
     }
 
-    /// The columns of a subquery that is only about rows, for the query around it, and where its rows come from.
-    fn columns_of_rows(&self, inputs: &mut Inputs, context: &Context, outer: Option<&dyn Outer>) -> Result<(Columns, JoinTree)> {
+    /// What a subquery that is only about rows is for the query around it.
+    fn columns_of_rows(&self, inputs: &mut Inputs, context: &Context, outer: Option<&dyn Outer>) -> Result<Found> {
         let around = Around { context, named: &self.named, outer, level: None, filters: &self.early_filters() };
         let mut own = inputs.after();
         let tables = self.tables(None, &mut own, around)?;
@@ -244,7 +243,7 @@ impl<'a> Clauses<'a> {
         let columns = self.columns(&mut self.scope(&tables, around))?;
         let (own, tree) = level.into_parts();
         inputs.append(own);
-        Ok((columns, tree))
+        Ok((columns, tree, tables.open))
     }
 
     /// The query that returns its columns, and after them the ones that it carries.
@@ -254,14 +253,14 @@ impl<'a> Clauses<'a> {
             let names = values.types.iter().enumerate().map(|(number, ty)| (number.to_string(), *ty));
             let (columns, tree) = inputs.add_table(Origin::Query(values.query), Schema::unknown(names));
             let JoinTree::Table(table) = tree else { unreachable!("it's one table") };
-            FromValues { values, columns: columns.supported.into_iter().map(|column| column.expr).collect(), table, links: RefCell::default() }
+            FromValues { values, columns: columns.supported.into_iter().map(|column| column.expr).collect(), table }
         });
         let outer = values.as_ref().map(|values| values as &dyn Outer).or(outer);
         let start = |part| outer.inspect(|outer| outer.start(part));
         let around = Around { context, named: &self.named, outer, level: None, filters: &self.early_filters() };
         start(Part::Tables);
         let before = values.as_ref().map(|values| Tables::unnamed(JoinTree::Table(values.table)));
-        let tables = self.tables(before, &mut inputs, around)?.filtered(values.as_ref().and_then(|values| values.links()));
+        let tables = self.tables(before, &mut inputs, around)?.closed();
         let level = Level::new(inputs, tables.tree.clone()).with_numbers_of(outer);
         let around = Around { level: Some(&level), ..around };
         self.filter(&tables, around, &carried.left_out)?;

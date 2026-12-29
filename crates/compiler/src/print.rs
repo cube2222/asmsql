@@ -34,7 +34,7 @@ pub fn write_value(f: &mut dyn Write, number: i64, ty: Type) -> fmt::Result {
                 () => write_float(f, &|digits| format!("{float:.digits$e}"), format!("{float:e}"), &|text| text.parse() == Ok(float.abs())),
             }
         }
-        Type::Text | Type::Json | Type::List(_) => panic!("text has two numbers"),
+        Type::Text | Type::Json | Type::List(_) | Type::LargeDecimal { .. } => panic!("text has two numbers"),
     }
 }
 
@@ -76,7 +76,7 @@ pub fn longest(ty: Type) -> usize {
         Type::Interval => 39,
         // Up to 17 digits, or an exponent.
         Type::Float32 | Type::Float64 => 25,
-        Type::Text | Type::Json | Type::List(_) => panic!("text can have any length"),
+        Type::Text | Type::Json | Type::List(_) | Type::LargeDecimal { .. } => panic!("text can have any length"),
     }
 }
 

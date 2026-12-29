@@ -1170,6 +1170,8 @@ pub enum Step {
     NullIfNone { out: Value, value: Value, count: Value },
     /// `(high << 32) + low`. Fails if that doesn't fit in 64 bits.
     Whole { out: Value, low: Value, high: Value },
+    /// One of both numbers of a [large decimal](crate::large), which is stored like a text, with the same sum. Fails if that needs more than 12 bytes.
+    Large { out: Value, low: Value, high: Value, is_rest: bool },
     /// The bits of a float: the sum, divided by `count` and by 10 for each digit of the scale. `high` is as
     /// in `Whole`, but there, everything fits.
     Average { out: Value, low: Value, high: Option<Value>, count: Value, scale: u8 },
@@ -1322,7 +1324,7 @@ impl Step {
     /// Lists all steps, so that this isn't forgotten for new ones.
     pub fn can_fail(&self) -> bool {
         match self {
-            Step::Whole { .. } | Step::Limit { .. } => true,
+            Step::Whole { .. } | Step::Large { .. } | Step::Limit { .. } => true,
             Step::Arithmetic { check, .. } => check.is_some(),
             Step::Convert { from, to, .. } => conversion_can_fail(*from, *to),
             Step::Parsed { .. } => true,
@@ -1400,6 +1402,7 @@ impl Step {
             | Step::Untag { out, .. }
             | Step::NullIfNone { out, .. }
             | Step::Whole { out, .. }
+            | Step::Large { out, .. }
             | Step::Average { out, .. }
             | Step::FloatOrder { out, .. }
             | Step::FromFloatOrder { out, .. }
@@ -1449,7 +1452,7 @@ impl Step {
             Step::Tag { of, .. } => of.clone(),
             Step::Untag { value, tag, .. } => vec![*value, *tag],
             Step::NullIfNone { value, count, .. } => vec![*value, *count],
-            Step::Whole { low, high, .. } => vec![*low, *high],
+            Step::Whole { low, high, .. } | Step::Large { low, high, .. } => vec![*low, *high],
             Step::Average { low, high, count, .. } => [*low, *count].into_iter().chain(*high).collect(),
             Step::FindGroup { hash, keys: values, .. } | Step::Push { hash, fields: values } => [&[*hash], &values[..]].concat(),
             Step::Output { cells } => cells.clone(),
@@ -1688,6 +1691,7 @@ impl fmt::Display for Step {
             Step::Untag { out, value, tag, bit } => write!(f, "{out} = {value}, or null if {tag} has bit {bit}"),
             Step::NullIfNone { out, value, count } => write!(f, "{out} = {value}, or null if {count} is 0"),
             Step::Whole { out, low, high } => write!(f, "{out} = whole sum of {low} and {high}"),
+            Step::Large { out, low, high, is_rest } => write!(f, "{out} = {} number of the large sum of {low} and {high}", if *is_rest { "second" } else { "first" }),
             Step::Average { out, low, high, count, scale } => {
                 let sum = high.map_or(vec![*low], |high| vec![*low, high]);
                 write!(f, "{out} = {} / {count} / 10^{scale}", list(&sum))

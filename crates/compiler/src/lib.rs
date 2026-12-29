@@ -16,6 +16,7 @@ mod front_end;
 mod generate;
 mod hash;
 mod interpret;
+pub mod large;
 pub mod levels;
 mod lines;
 mod math;

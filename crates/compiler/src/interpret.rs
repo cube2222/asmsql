@@ -4,7 +4,7 @@
 
 use crate::{
     Arithmetic, BestText, Bounds, Check, Code, ColumnType, Error, Input, Layout, Loop, Packed, Pipeline, Result, Step, Text, TextFunction, TextPart, Value, converted,
-    Type, error_at, float_order, from_float_order, hash, lists::{Item, item}, merge_spreads, multiplied, pieces::{Piece, simple_piece}, plan::NO_RESULT, print::{padded, printed},
+    Type, error_at, float_order, from_float_order, hash, large, lists::{Item, item}, merge_spreads, multiplied, pieces::{Piece, simple_piece}, plan::NO_RESULT, print::{padded, printed},
 };
 use std::{cmp::Ordering, collections::{BTreeMap, HashMap}, ptr::null};
 
@@ -240,6 +240,14 @@ impl Row<'_> {
                 Step::Whole { out, low, high } => {
                     let sum = ((number(high) as i128) << 32) + number(low) as u64 as i128;
                     (out, Some(sum.try_into().map_err(|_| Error::SumOverflow)?))
+                }
+                Step::Large { out, low, high, is_rest } => {
+                    let sum = ((number(high) as i128) << 32) + number(low) as u64 as i128;
+                    if !large::is_short(sum) {
+                        return Err(Error::SumOverflow);
+                    }
+                    let Text { first, rest } = Text::new(&large::to_bytes(sum));
+                    (out, Some(if *is_rest { rest } else { first } as i64))
                 }
                 Step::Spread { out, count, sum, squares } => {
                     let [sum, squares] = [sum, squares].map(|(low, high)| number(low) as i128 + high.as_ref().map_or(0, |high| (number(high) as i128) << 32));

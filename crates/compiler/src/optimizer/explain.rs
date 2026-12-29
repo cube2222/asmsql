@@ -20,6 +20,12 @@ use std::{cell::RefCell, collections::HashMap, rc::Rc};
 pub fn explain(front_end: &FrontEnd, sources: Vec<Source>, options: &OptimizerOptions) -> Result<Vec<String>, Error> {
     let mut planner = Planner::new(front_end, sources, options)?;
     planner.optimize();
+    // That's only certain where nothing else has to run before.
+    for number in planner.order() {
+        if planner.program.queries[number].plan.queries().is_empty() {
+            planner.enlarge_decimals(number);
+        }
+    }
     Ok(planner.explained())
 }
 

@@ -337,7 +337,7 @@ fn aggregate_states(query: &Query, facts: &Facts, aggregate: &Aggregate) -> Vec<
             let count = needs_count.then(|| State::count(expr, facts));
             count.into_iter().chain([State::FloatSum(expr.clone())]).collect()
         }
-        Aggregate::Sum(expr) | Aggregate::Average(expr) => {
+        Aggregate::Sum(expr) | Aggregate::LargeSum(expr) | Aggregate::Average(expr) => {
             let sum = Sum::of(expr, facts);
             let is_average = matches!(aggregate, Aggregate::Average(_));
             let needs_count = is_average || sum.offset != 0 || query.can_be_empty(expr, facts);

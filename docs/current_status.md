@@ -23,20 +23,17 @@ The machine has 8 cores and 32 GB since 2026-12-28.
 - **TPC-H Q21 took over 120 s,** which is fixed. Joins copied a list with a number for each stored key, again for each batch of rows.
 - **TPC-H Q1 fails, and Q11 from scale factor 5 on,** if it's written with `0.0001000000`. Decimals only have 64 bits. They get [up to 38 digits](workdocs/large-decimals.md), as in the others. Being built, and [JSON](workdocs/json-arrays.md) waits for that.
 - **`scripts/growth.py`** compares scale factor 1 and 5, and finds nothing else in TPC-H and TPC-DS that fails or gets far too slow.
-- **TPC-DS Q95 took 6.2 s,** and 0.55 in DuckDB. That was the same mistake as in Q21. What's left on a single thread is being fixed.
-- **Slower than the fastest other engine, on 32 cores,** in ms:
+- **TPC-DS Q95 took 6.2 s,** and 0.55 in DuckDB. That was the same mistake as in Q21. Now it's 0.36 s, and Q21 0.67 s, both faster than all others.
+- **Slower than the fastest other engine, on 32 cores,** in ms. How each of them uses the cores is in [benchmarks-large.md](benchmarks-large.md).
 
-  | | DuckDB | DataFusion | ClickHouse | Ours |
-  |---|---|---|---|---|
-  | ClickBench Q18, groups with a `LIMIT` and no order | 210 | 298 | 15 | 81 |
-  | TPC-DS Q87, two `EXCEPT`s | 502 | 515 | 745 | 1,600 |
-  | TPC-DS Q76, `UNION ALL` over joins | 503 | 431 | 303 | 554 |
-  | ClickBench Q5, `count(DISTINCT x)` | 82 | 119 | 27 | 40 |
-  | TPC-DS Q59, a join with few different rows | 537 | 1,291 | 503 | 637 |
-  | ClickBench Q40 | 96 | 106 | 31 | 39 |
-  | ClickBench Q16, the best of many groups | 107 | 139 | 38 | 41 |
-
-  On 8 cores and at scale factor 5, the three of TPC-DS take less CPU time than in DuckDB. So something doesn't use all 32 cores. `scripts/scaling.py` shows what, but only on Kuba's machine.
+  | | DuckDB | DataFusion | ClickHouse | Ours | Why |
+  |---|---|---|---|---|---|
+  | ClickBench Q18 | 210 | 298 | 15 | 81 | All groups are made, although only 10 are needed. Being built |
+  | TPC-DS Q87 | 502 | 515 | 745 | 1,600 | The result of a grouping was grouped again, and both used the same hashes. Fixed |
+  | TPC-DS Q76 | 503 | 431 | 303 | 554 | With 32 cores, it takes 4 times the CPU time of 16. Waits for a profile from Kuba's machine |
+  | ClickBench Q5 and Q16 | 82, 107 | 119, 139 | 27, 38 | 40, 41 | From 16 cores on, more of them hardly help. Waits for the same |
+  | TPC-DS Q59 | 537 | 1,291 | 503 | 637 | Joins in a cycle [leave out a key](workdocs/small-fixes.md) |
+  | ClickBench Q40 | 96 | 106 | 31 | 39 | Only 4 row groups are read, and each of them by a single thread. That goes for all selective queries, so [several threads should share a row group](workdocs/parts-of-row-groups.md) |
 - **ClickBench Q18 needs a design:** `GROUP BY` with a `LIMIT`, and an order by the keys or none at all. ClickHouse acts as if there were an order by the keys, keeps the smallest 10 keys that it has seen so far, and skips all rows with larger ones, and parts of the file as well. We do nothing like that yet, not even for `GROUP BY day ORDER BY day DESC LIMIT 7`, where it matters more. Without an order, we take the smallest keys, too, and never the groups that let us skip the most: these mostly have few rows, so the result would be misleading. (Kuba)
 - **Nothing fails in TPC-DS and the Join Order Benchmark.** All times are in [benchmarks-large.md](benchmarks-large.md).
 

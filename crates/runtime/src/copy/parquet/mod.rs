@@ -15,13 +15,13 @@ mod schema;
 mod snappy;
 mod thrift;
 
-use super::{Copy, RowWriter, Target, in_order::{Consumer, InOrder}, partitions::PartitionReader};
-use crate::{Result, limit::Reservation, schedule::{Cancel, Stop, in_parallel}};
+use super::{Copy, RowWriter, Target, in_order::{Consumer, InOrder}, jobs::{Done, Jobs}, partitions::PartitionReader};
+use crate::{Result, limit::Reservation, schedule::{Cancel, Stop}};
 use columns::{Column, Piece, Values};
 use compiler::{OutputColumn, ParquetOptions, Type};
 use encode::{Encoded, row_group, start_of};
 use schema::{Field, MAGIC, RowGroup, footer};
-use std::{collections::VecDeque, mem::{replace, take}, ops::Range, sync::{Arc, Mutex}};
+use std::{mem::{replace, take}, ops::Range, sync::Arc};
 
 /// A Parquet file while it's written.
 pub struct RowGroups<'a> {
@@ -30,24 +30,21 @@ pub struct RowGroups<'a> {
     fields: Vec<Field>,
     /// Pieces go in here in any order.
     pieces: InOrder<Cutter<'a>>,
-    /// Row groups that nobody works on yet.
-    ready: Ready<'a>,
-    /// Finished ones go in here in any order.
-    encoded: InOrder<Written<'a>>,
+    /// Row groups that have all of their rows.
+    row_groups: Arc<RowsOfGroups<'a>>,
 }
+
+type RowsOfGroups<'a> = Jobs<Task<'a>, Written<'a>>;
 
 /// Some rows of a piece.
 type SomeRows<'a> = (Arc<(Piece, Reservation<'a>)>, Range<usize>);
 
 /// A row group that has all of its rows.
 struct Task<'a> {
-    number: usize,
     /// The number of its file.
     file: usize,
     rows: Vec<SomeRows<'a>>,
 }
-
-type Ready<'a> = Arc<Mutex<VecDeque<Task<'a>>>>;
 
 /// Puts pieces together.
 struct Cutter<'a> {
@@ -59,9 +56,7 @@ struct Cutter<'a> {
     seen: usize,
     /// The start of the next row group of each file.
     files: Vec<Start<'a>>,
-    /// How many row groups there were before.
-    number: usize,
-    ready: Ready<'a>,
+    row_groups: Arc<RowsOfGroups<'a>>,
     /// Files that got rows since all of them had their own copy of them, and how many bytes the pieces with these have.
     changed: Vec<usize>,
     new: usize,
@@ -89,8 +84,8 @@ struct Passed<'a> {
 }
 
 impl<'a> Cutter<'a> {
-    fn new(copy: &'a Copy<'a>, size: usize, ready: Ready<'a>) -> Self {
-        Cutter { copy, size, needed: 0..usize::MAX, seen: 0, files: vec![], number: 0, ready, changed: vec![], new: 0, held: 0, most_held: copy.memory.left() / 4 }
+    fn new(copy: &'a Copy<'a>, size: usize, row_groups: Arc<RowsOfGroups<'a>>) -> Self {
+        Cutter { copy, size, needed: 0..usize::MAX, seen: 0, files: vec![], row_groups, changed: vec![], new: 0, held: 0, most_held: copy.memory.left() / 4 }
     }
 
     /// Adds some rows of a piece to a file. Each has about so many bytes.
@@ -120,8 +115,7 @@ impl<'a> Cutter<'a> {
     fn cut(&mut self, file: usize) {
         let Start { rows, bytes, .. } = take(&mut self.files[file]);
         self.held -= bytes;
-        self.ready.lock().unwrap().push_back(Task { number: self.number, file, rows });
-        self.number += 1;
+        self.row_groups.add(Task { file, rows });
     }
 
     /// A piece stays in memory for as long as any file needs a single row of it. So from time to time, each file gets a copy of its own rows.
@@ -154,7 +148,7 @@ impl<'a> Cutter<'a> {
         }
     }
 
-    fn cut_all(&mut self) {
+    fn cut_all(mut self) {
         (0..self.files.len()).filter(|file| self.files[*file].count > 0).collect::<Vec<_>>().into_iter().for_each(|file| self.cut(file));
     }
 }
@@ -257,36 +251,29 @@ impl<'a> RowGroups<'a> {
         // There can be other columns after these, which say something about the rows.
         let count = names.len() - copy.has_partitions() as usize;
         let fields: Vec<Field> = names[..count].iter().zip(types).map(|(name, ty)| Field { name: name.clone(), ty }).collect();
-        let (ready, waiting) = (Arc::default(), copy.most_waiting() / 2);
-        let pieces = InOrder::new(Cutter::new(copy, options.row_group, Arc::clone(&ready)), waiting);
-        Ok(RowGroups { copy, options, pieces, ready, encoded: InOrder::new(Written::new(copy, fields.len())?, waiting), fields })
+        let waiting = copy.most_waiting() / 2;
+        let row_groups = Arc::new(Jobs::new(Written::new(copy, fields.len())?, waiting));
+        Ok(RowGroups { copy, options, pieces: InOrder::new(Cutter::new(copy, options.row_group, row_groups.clone()), waiting), row_groups, fields })
     }
 
     /// Encodes row groups for as long as there are some.
-    fn encode_ready(&self, stop: &Stop) -> Result<()> {
-        loop {
-            let Some(task) = self.ready.lock().unwrap().pop_front() else { return Ok(()) };
-            self.encoded.start(task.number);
-            let number = task.number;
-            encode(self.copy, self.options, &self.fields, &self.encoded, task)?;
-            self.encoded.wait(number, || stop.is_stopped());
-        }
+    fn encode(&self, stop: &Stop) -> Result<()> {
+        self.row_groups.work(stop, |task| encode(self.copy, &self.fields, task))
     }
 }
 
-fn encode<'a>(copy: &'a Copy<'a>, options: &ParquetOptions, fields: &[Field], to: &InOrder<Written<'a>>, Task { number, file, rows }: Task) -> Result<()> {
+fn encode<'a>(copy: &'a Copy<'a>, fields: &[Field], Task { file, rows }: Task) -> Done<Written<'a>> {
     let some: Vec<(&Piece, Range<usize>)> = rows.iter().map(|(piece, rows)| (&piece.0, rows.clone())).collect();
-    let encoded = row_group(fields, &some, options);
+    let encoded = row_group(fields, &some, copy.to.compression);
     drop(rows);
     let bytes = encoded.bytes.capacity();
-    to.end(number, Some(((file, encoded, copy.memory.reserve(bytes)?), bytes)))
+    Ok(((file, encoded, copy.memory.reserve(bytes)?), bytes))
 }
 
 impl Target for RowGroups<'_> {
     fn start_again(&self) -> Result<()> {
-        self.ready.lock().unwrap().clear();
-        self.pieces.start_again(Cutter::new(self.copy, self.options.row_group, self.ready.clone()));
-        self.encoded.start_again(Written::new(self.copy, self.fields.len())?);
+        self.row_groups.start_again(Written::new(self.copy, self.fields.len())?);
+        self.pieces.start_again(Cutter::new(self.copy, self.options.row_group, self.row_groups.clone()));
         Ok(())
     }
 
@@ -304,12 +291,10 @@ impl Target for RowGroups<'_> {
     }
 
     fn finish(self: Box<Self>, cancel: &Cancel) -> Result<usize> {
-        let RowGroups { copy, options, fields, pieces, ready, encoded } = *self;
-        let mut cutter = pieces.finish()?;
-        cutter.cut_all();
-        let rest: Vec<Task> = take(&mut *ready.lock().unwrap()).into();
-        in_parallel(copy.threads.min(rest.len().max(1)), rest.into_iter(), cancel, || Ok(()), |(), task| encode(copy, options, &fields, &encoded, task))?;
-        encoded.finish()?.finish(&fields)
+        let RowGroups { copy, fields, pieces, row_groups, .. } = *self;
+        pieces.finish()?.cut_all();
+        let row_groups = Arc::into_inner(row_groups).expect("whoever adds something is gone");
+        row_groups.finish(copy.threads, cancel, |task| encode(copy, &fields, task))?.finish(&fields)
     }
 }
 
@@ -368,9 +353,9 @@ impl RowWriter for ColumnWriter<'_, '_> {
         self.to.pieces.add(self.part, piece, size)?;
         // Encoding is better than waiting.
         loop {
-            self.to.encode_ready(&self.stop)?;
-            self.to.pieces.wait(self.part, || self.stop.is_stopped() || !self.to.ready.lock().unwrap().is_empty());
-            if self.stop.is_stopped() || self.to.ready.lock().unwrap().is_empty() {
+            self.to.encode(&self.stop)?;
+            self.to.pieces.wait(self.part, || self.stop.is_stopped() || !self.to.row_groups.is_empty());
+            if self.stop.is_stopped() || self.to.row_groups.is_empty() {
                 return Ok(());
             }
         }
@@ -379,7 +364,7 @@ impl RowWriter for ColumnWriter<'_, '_> {
     fn end_part(&mut self) -> Result<()> {
         let last = self.take_piece();
         self.to.pieces.end(self.part, last)?;
-        self.to.encode_ready(&self.stop)
+        self.to.encode(&self.stop)
     }
 
     fn pass_on_rest(&mut self) -> Result<()> {

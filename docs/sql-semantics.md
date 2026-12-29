@@ -563,6 +563,7 @@ Everybody reads an empty field in CSV as null, and also `""`.
 | `NaN` in JSON | - | `NaN`, which isn't JSON | `null` | `null` |
 | `1.50` in JSON | - | `1.5` | `1.50` | `1.50` |
 | A failure in the middle | **Half a file** | The old file stays | **An empty file** | The old file stays |
+| `x.csv.gz` and `x.csv.zst` | - | Compressed | Error. There's an option for it | Compressed, also `.json.gz` and so on |
 | `PARTITION_BY (a)` | - | `a=1/data_0.csv` | `PARTITIONED BY`, with random names | Like DuckDB |
 | Null and special characters in the name of a folder | - | `a=__HIVE_DEFAULT_PARTITION__`, and `%20` for a space | Null is an error, and `x y/z` becomes `x y%2Fz` | Like DuckDB |
 | A folder that isn't empty | - | Error, unless there's `OVERWRITE_OR_IGNORE` | Adds files | Like DuckDB |

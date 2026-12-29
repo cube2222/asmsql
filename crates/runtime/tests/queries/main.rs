@@ -11,6 +11,7 @@ mod changes;
 mod common;
 mod conveniences;
 mod copy;
+mod copy_compressed;
 mod copy_parquet;
 mod copy_partitions;
 mod csv;

@@ -43,7 +43,7 @@ pub use optimizer::extremes::{ExtremeColumn, OverExtremes};
 pub use hash::{Hashing, seed_for_file};
 pub use finder::{BUCKET, CopyFn, CopyState, KEYS_IN_BUCKET, KeyBucket, KeyFindFn, KeyFinder, KeyShape, KeyState, copy_matches, filter_bits, hash_key};
 pub use floats::FloatFunction;
-pub use front_end::{Command, CopyFormat, CopyTo, CsvOptions, ParquetOptions, PartitionBy, Statement, commands, with_levels};
+pub use front_end::{Command, Compression, CopyFormat, CopyTo, CsvOptions, ParquetOptions, PartitionBy, Statement, commands, with_levels};
 pub use generate::{
     CONCAT_SLACK, ColumnBatch, DIVISION_BY_ZERO, DONE, GroupState, NewText, NumberSet, NumberTable, OUT_OF_RANGE, OffsetTable, PipelineFn, ROWS_PER_STEP, SUM_OVERFLOW, TextRoom, constants,
 };

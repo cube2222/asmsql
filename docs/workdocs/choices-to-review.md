@@ -52,6 +52,8 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 - **All columns in `PARTITION_BY` is an error,** because the files would have no columns. DuckDB does the same.
 - **`GROUP BY k LIMIT 100` without an order can fail,** if one of the groups that we pick can't be calculated, such as a sum that's too large. 100 other groups may have worked. As it's written, all groups are calculated first, and then it fails as well, so no optimization makes it worse.
 - **`median`, `quantile_cont` and `percentile_cont` of a `UBIGINT` are floats,** like for all other whole numbers. The approximate ones return one of the values.
+- **Our gzip files are about 19% larger than DuckDB's,** but all threads compress, for a tenth of the CPU time. There are no levels, so `COMPRESSION_LEVEL` is an error. If the size matters, zstd is better at both.
+- **Parquet files are compressed with Snappy by default,** as in DuckDB. `COMPRESSION zstd` makes them about a quarter smaller. gzip isn't an option there.
 
 ## Waiting for Kuba
 

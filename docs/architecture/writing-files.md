@@ -20,6 +20,7 @@ SELECT a || ',' || csv(s) || chr(10) FROM t WHERE a > 5
 2. **The file is opened before anything runs,** so missing rights or folders are noticed right away. It has another name in the same folder. `NewFile` removes it unless it's finished, and signals that end the process remove it, too.
 3. **Rows go to a `Target` instead of a result.** The writers of all queries with rows or groups (`rows.rs`) pass on their rows after each batch, with the number of the morsel. So these are never all in memory. If they have to be sorted first, or are left out later, they are collected as usual, and several threads take them from there.
 4. **Lines** (`copy/lines.rs`) are copied into blocks of 1 MB.
+   **With gzip or zstd,** each file is cut into parts of 1 MB, which are compressed on their own, by whoever is free. For zstd, each is a frame. For gzip, all parts of a file are a single stream, because some programs only read the first one: each part ends with a whole byte, and the checksums of all parts are put together.
 5. **Row groups** (`copy/parquet/`) take a detour. Each thread turns its rows into columns while they are in the cache, in pieces of up to 16,384 rows. Pieces are put in order, and every 122,880 rows become a row group, wherever they're from. Whoever is free encodes it.
 6. **`InOrder` puts parts in order.** If more than 64 MB per thread are waiting, those ahead wait. There's one exception: if nobody has started the next part, somebody still has to, so they go on.
 
@@ -32,7 +33,7 @@ SELECT a || ',' || csv(s) || chr(10) FROM t WHERE a > 5
 ## What's decided while the query runs, and from what
 
 - **Dictionary or not, for each column of a row group:** the number of different values. It has to be smaller, and at most a fifth of the values may be different.
-- **Compressed or not:** the largest page. If Snappy saves less than a sixteenth, the column stays as it is.
+- **Compressed or not:** the largest page. If Snappy or zstd saves less than a sixteenth, the column stays as it is.
 - **Text or bytes:** if a text isn't valid UTF-8, the whole column is declared as bytes, so that others can still read the file.
 
 ## What's compiled at runtime
@@ -40,7 +41,7 @@ SELECT a || ',' || csv(s) || chr(10) FROM t WHERE a > 5
 - **Lines,** as a part of the query. Texts that need quotes or escapes have kernels of their own (`text/csv.rs`, `text/json/string.rs`), which run once for each entry of a dictionary.
 - **The compressor for Snappy** (`snappy/compressor.rs`).
 
-**Plain Rust** finds dictionaries, packs bits, and writes pages and footers.
+**Plain Rust** finds dictionaries, packs bits, compresses with zstd and gzip, and writes pages and footers.
 
 ## What must never break
 
@@ -51,10 +52,11 @@ SELECT a || ',' || csv(s) || chr(10) FROM t WHERE a > 5
 ## What it can't do well
 
 - **Large row groups in the file that's read:** each is a single morsel, so with 1M rows in each, threads often wait for each other.
-- **Only Snappy,** no other encodings but dictionaries, no page index and no S3 so far.
+- **No other encodings but dictionaries,** no page index and no S3 so far.
 
 ## Where things are
 
 - `crates/compiler/src/front_end/copy.rs`: the statement, its options, and lines
-- `crates/runtime/src/copy/`: `file.rs`, `in_order.rs`, `partitions.rs`, `lines.rs`, and `parquet/`
-- Tests: `crates/runtime/tests/queries/copy.rs`, `copy_partitions.rs` and `copy_parquet.rs`, where DuckDB and PyArrow read our files
+- `crates/runtime/src/copy/`: `file.rs`, `in_order.rs`, `jobs.rs`, `partitions.rs`, `lines.rs`, `compressed.rs`, and `parquet/`
+- `crates/runtime/src/compress/`: zstd and gzip
+- Tests: `crates/runtime/tests/queries/copy.rs`, `copy_partitions.rs`, `copy_compressed.rs` and `copy_parquet.rs`, where DuckDB and PyArrow read our files

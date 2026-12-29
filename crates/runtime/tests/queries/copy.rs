@@ -265,7 +265,7 @@ fn groups_have_another_order_each_time() {
 #[test]
 fn pipes() {
     let directory = Directory::new("copy-pipes");
-    let mut engine = Engine::new(Options { copy: CopyOptions { block: 1, piece: 1, waiting: 0 }, ..options() });
+    let mut engine = Engine::new(Options { copy: CopyOptions { block: 1, piece: 1, compressed: 1, waiting: 0 }, ..options() });
     let numbers: Vec<i64> = (0..100_000).collect();
     engine.add("t", MemoryTable::new(vec![("a".into(), MemoryColumn::int64(&numbers))]));
     engine.add("u", MemoryTable::new(vec![("a".into(), MemoryColumn::int64(&numbers[..99_990]))]));

@@ -51,8 +51,10 @@ fn encodings() {
     // Only the texts of its own rows count for a row group, also if a thread had more of them.
     copy(&engine, "SELECT 'k' || (10000 + i // 100) AS s FROM t", &path, "(ROW_GROUP_SIZE 1500)");
     assert_eq!(asked(&path, "SELECT stats_min_value, stats_max_value, dictionary_page_offset IS NULL FROM parquet_metadata('{}') WHERE row_group_id < 2 ORDER BY row_group_id"), "k10000,k10014,false\nk10015,k10029,false\n");
-    copy(&engine, "SELECT i FROM t", &path, "(COMPRESSION none)");
-    assert_eq!(asked(&path, "SELECT compression, row_group_num_rows FROM parquet_metadata('{}')"), "UNCOMPRESSED,50000\n");
+    for (compression, expected) in [("none", "UNCOMPRESSED"), ("zstd", "ZSTD")] {
+        copy(&engine, "SELECT i FROM t", &path, &format!("(COMPRESSION {compression})"));
+        assert_eq!(asked(&path, "SELECT compression, row_group_num_rows FROM parquet_metadata('{}')"), format!("{expected},50000\n"));
+    }
 }
 
 /// Texts that aren't valid would make a file unreadable for others, so they are bytes there.
@@ -136,7 +138,7 @@ fn random_files_from_copy() {
         engine.add("l", MemoryTable::new([("id".to_string(), MemoryColumn::int64(&(0..rows as i64).collect::<Vec<_>>()))].into_iter().chain(of_lists).collect()));
         let names: Vec<&str> = columns.iter().map(|column| &column.name[..]).collect();
         let (one, some) = (*random.pick(&names), random.below(rows + 1));
-        let options = format!("(ROW_GROUP_SIZE {}, COMPRESSION {})", if rows > 1000 { *random.pick(&[1000, 7001, 20_000, 122_880]) } else { *random.pick(&[1, 7, 1000]) }, random.pick(&["snappy", "none"]));
+        let options = format!("(ROW_GROUP_SIZE {}, COMPRESSION {})", if rows > 1000 { *random.pick(&[1000, 7001, 20_000, 122_880]) } else { *random.pick(&[1, 7, 1000]) }, random.pick(&["snappy", "none", "zstd"]));
         let copied = [
             "SELECT * FROM t".to_string(),
             "SELECT * FROM l".to_string(),

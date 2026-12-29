@@ -18,7 +18,19 @@ pub struct CopyTo {
     /// With `partitions`, that's a folder.
     pub file: String,
     pub format: CopyFormat,
+    pub compression: Compression,
     pub partitions: Option<PartitionBy>,
+}
+
+/// How the bytes of a file are compressed. For Parquet, that's each page on its own, and only where it helps.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Compression {
+    None,
+    /// Only for Parquet.
+    Snappy,
+    /// Not for Parquet.
+    Gzip,
+    Zstd,
 }
 
 /// `PARTITION_BY (a, b)`: each combination of values gets a file of its own, such as `a=1/b=2/data_0.csv`.
@@ -48,8 +60,6 @@ pub enum CopyFormat {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ParquetOptions {
-    /// With Snappy, unless that hardly makes a column smaller.
-    pub is_compressed: bool,
     /// How many rows a row group has.
     pub row_group: usize,
 }
@@ -163,6 +173,25 @@ impl Options {
     }
 }
 
+/// The endings of compressed files.
+const COMPRESSED: [(&str, &str); 2] = [(".gz", "gzip"), (".zst", "zstd")];
+
+impl Compression {
+    /// Goes by the option for it, or by the ending of the file.
+    fn parse(given: &mut Options, by_name: Option<&str>, is_parquet: bool) -> Result<Compression> {
+        let name = given.text(&["compression", "codec"])?.map(|name| name.to_lowercase());
+        let name = name.as_deref().or(by_name).unwrap_or(if is_parquet { "snappy" } else { "none" });
+        match (name, is_parquet) {
+            ("none" | "uncompressed", _) => Ok(Compression::None),
+            ("snappy", true) => Ok(Compression::Snappy),
+            ("gzip", false) => Ok(Compression::Gzip),
+            ("zstd", _) => Ok(Compression::Zstd),
+            (other, true) => unsupported(format!("`{other}` for the option `COMPRESSION`, which can be `snappy`, `zstd` or `none` for Parquet files")),
+            (other, false) => unsupported(format!("`{other}` for the option `COMPRESSION`, which can be `gzip`, `zstd` or `none` for CSV and JSON files")),
+        }
+    }
+}
+
 impl CopyTo {
     /// Everything after `TO`.
     pub(super) fn parse(mut tokens: Tokens) -> Result<CopyTo> {
@@ -177,7 +206,9 @@ impl CopyTo {
         if partitions.is_none() && (overwrites.is_some() || keeps_columns.is_some()) {
             return unsupported("the options `OVERWRITE_OR_IGNORE` and `WRITE_PARTITION_COLUMNS` without `PARTITION_BY`");
         }
-        let ending = file.rsplit_once('.').map_or("", |(_, ending)| ending);
+        let compressed = COMPRESSED.into_iter().find_map(|(ending, name)| Some((file.strip_suffix(ending)?, name)));
+        let (name, by_name) = compressed.map_or((&file[..], None), |(name, compression)| (name, Some(compression)));
+        let ending = name.rsplit_once('.').map_or("", |(_, ending)| ending);
         let format = match given.text(&["format"])? {
             Some(format) => format.to_lowercase(),
             None => match ending {
@@ -187,13 +218,14 @@ impl CopyTo {
                 _ => return unsupported(format!("`COPY` to `{file}`, because its ending doesn't say which format it should have. An option can: `(FORMAT csv)`, `(FORMAT json)` or `(FORMAT parquet)`")),
             },
         };
+        let compression = Compression::parse(&mut given, by_name, format == "parquet")?;
         let format = match &format[..] {
             "csv" => {
                 let delimiter = given.character(&["delimiter", "delim", "sep"])?.unwrap_or(if ending == "tsv" { b'\t' } else { b',' });
                 let quote = given.character(&["quote"])?.unwrap_or(b'"');
                 let null = given.text(&["null", "nullstr"])?.unwrap_or_default().into_bytes();
                 let has_header = given.switch("header")?.unwrap_or(true);
-                given.end("CSV files", "`HEADER`, `DELIMITER`, `QUOTE` and `NULL`")?;
+                given.end("CSV files", "`HEADER`, `DELIMITER`, `QUOTE`, `NULL` and `COMPRESSION`")?;
                 if delimiter == quote {
                     return unsupported("the same character for the options `DELIMITER` and `QUOTE`");
                 }
@@ -203,15 +235,10 @@ impl CopyTo {
                 CopyFormat::Csv(CsvOptions { delimiter, quote, null, has_header })
             }
             "json" => {
-                given.end("JSON files", "`FORMAT`")?;
+                given.end("JSON files", "`COMPRESSION`")?;
                 CopyFormat::Json
             }
             "parquet" => {
-                let is_compressed = match given.text(&["compression", "codec"])?.map(|name| name.to_lowercase()).as_deref() {
-                    None | Some("snappy") => true,
-                    Some("none" | "uncompressed") => false,
-                    Some(other) => return unsupported(format!("`{other}` for the option `COMPRESSION`, which can be `snappy` or `none`")),
-                };
                 let row_group = match given.text(&["row_group_size"])? {
                     None => USUAL_ROW_GROUP,
                     Some(rows) => match rows.parse() {
@@ -220,11 +247,11 @@ impl CopyTo {
                     },
                 };
                 given.end("Parquet files", "`COMPRESSION` and `ROW_GROUP_SIZE`")?;
-                CopyFormat::Parquet(ParquetOptions { is_compressed, row_group })
+                CopyFormat::Parquet(ParquetOptions { row_group })
             }
             other => return unsupported(format!("writing files with the format `{other}`")),
         };
-        Ok(CopyTo { file, format, partitions })
+        Ok(CopyTo { file, format, compression, partitions })
     }
 
     /// Whether the rows go where results do as well.
@@ -259,10 +286,14 @@ impl CopyTo {
 
     /// How the name of a file in a folder ends.
     pub fn ending(&self) -> &'static str {
-        match self.format {
-            CopyFormat::Csv(_) => "csv",
-            CopyFormat::Json => "json",
-            CopyFormat::Parquet(_) => "parquet",
+        match (&self.format, self.compression) {
+            (CopyFormat::Parquet(_), _) => "parquet",
+            (CopyFormat::Csv(_), Compression::Gzip) => "csv.gz",
+            (CopyFormat::Csv(_), Compression::Zstd) => "csv.zst",
+            (CopyFormat::Csv(_), _) => "csv",
+            (CopyFormat::Json, Compression::Gzip) => "json.gz",
+            (CopyFormat::Json, Compression::Zstd) => "json.zst",
+            (CopyFormat::Json, _) => "json",
         }
     }
 
@@ -272,10 +303,17 @@ impl CopyTo {
         let format = match &self.format {
             CopyFormat::Csv(options) => format!("CSV with {} between the values, and {} header", character(options.delimiter), if options.has_header { "a" } else { "no" }),
             CopyFormat::Json => "JSON with an object in each line".into(),
-            CopyFormat::Parquet(options) => format!("Parquet with {} rows in each row group, {}", grouped(options.row_group), if options.is_compressed { "compressed with Snappy where that helps" } else { "without compression" }),
+            CopyFormat::Parquet(options) => format!("Parquet with {} rows in each row group", grouped(options.row_group)),
+        };
+        let where_it_helps = if let CopyFormat::Parquet(_) = self.format { " where that helps" } else { "" };
+        let compression = match self.compression {
+            Compression::None => String::new(),
+            Compression::Snappy => format!(", compressed with Snappy{where_it_helps}"),
+            Compression::Gzip => format!(", compressed with gzip{where_it_helps}"),
+            Compression::Zstd => format!(", compressed with zstd{where_it_helps}"),
         };
         let partitions = self.partitions.as_ref().map_or(String::new(), |partitions| format!(", with a folder for each {}", partitions.columns.join(" and ")));
-        format!("write the rows to {} as {format}{partitions}", self.file)
+        format!("write the rows to {} as {format}{compression}{partitions}", self.file)
     }
 }
 

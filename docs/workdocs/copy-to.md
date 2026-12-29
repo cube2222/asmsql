@@ -1,6 +1,6 @@
 # Writing files with `COPY TO`
 
-A part of step 12 of the [action plan](../current_status.md#action-plan). Designed on 2026-12-29. Steps 1 to 3 are built, and how they work is in [writing files](../architecture/writing-files.md).
+A part of step 12 of the [action plan](../current_status.md#action-plan). Designed on 2026-12-29. Steps 1 to 4 are built, and how they work is in [writing files](../architecture/writing-files.md).
 
 **Goal:** the result of a query can go to a Parquet, CSV or JSON file, on all cores, and without all of it being in memory.
 
@@ -63,7 +63,7 @@ Tried with DuckDB 2.0.1, DataFusion 56 and PostgreSQL 18.7. PostgreSQL's replaci
 1. **Done:** the statement, CSV and JSON, in order, with memory that stays limited, and the change of names at the end.
 2. **Done:** Parquet with plain values, dictionaries, statistics and Snappy.
 3. **Done:** `PARTITION_BY`, for all three formats.
-4. zstd for Parquet, and gzip and zstd for CSV and JSON.
+4. **Done:** zstd for Parquet, and gzip and zstd for CSV and JSON.
 5. The other encodings: differences with few bits, and splitting the bytes of floats.
 6. The page index and Bloom filters, and then S3.
 
@@ -92,6 +92,26 @@ With partitions, to memory (CPU time, and the time on the clock):
 | CSV, by `l_suppkey` (10,000 files) | 12.0 s, 6.9 s | 2.9 s, 1.9 s |
 | Parquet, by `l_suppkey` | Not measured | 6.1 s, 4.2 s |
 
+Compressed, to memory (CPU time, time on the clock, and size):
+
+| | DuckDB | Ours |
+|---|---|---|
+| CSV with gzip | 50 s, 36 s, 225 MB | 4.7 s, 1.6 to 2.8 s, 267 MB |
+| CSV with zstd | 7.7 s, 4.1 s, 237 MB | 4.4 s, 1.1 to 1.7 s, 240 MB |
+| Parquet with zstd | 3.5 s, 1.2 s, 149 MB | 2.5 s, 0.9 to 1.3 s, 149 MB |
+
+The first million rows as CSV have 128 MB. Both tools ran with one thread:
+
+| | Size | CPU time for compressing |
+|---|---|---|
+| `gzip -1`, `-3`, `-6` | 47.2, 42.7 and 37.4 MB | 0.9, 1.7 and 4.3 s |
+| Our gzip | 44.5 MB | About 0.6 s |
+| `zstd -1`, `-3`, `-6` | 41.3, 39.5 and 36.1 MB | 0.4, 0.6 and 1.6 s |
+| Our zstd | 39.9 MB | About 0.6 s |
+
+- **So a simple version is good enough:** both look for copies like a fast level of zstd, in plain Rust. Ours for a single file is our total without reading and making lines, so it's only an estimate.
+- **There are no levels.** One like `zstd -1` only saved 5% of the time, for files that were 2% larger.
+- **DuckDB compresses CSV with one thread.** That's why it takes 36 s with gzip.
 - **`PER_THREAD_OUTPUT` and a limit for the size of a file** aren't there. Files keep the order of the table, and that wouldn't fit together with the first one.
 - **Reading it again:** a query over nine columns takes both engines as long as with DuckDB's file, and longer with DataFusion's, because of zstd.
 - **Half of our time for Parquet is Snappy.** The first kernel was slower than plain Rust, because it compared 16 bytes at once. Most copies are short, and nothing can go on before the length is known, so it looks at 8 bytes in a normal register first. Now it takes 0.6 s of CPU time, about as long as Rust. What helps more comes with step 3: numbers such as `l_partkey` don't need Snappy at all if they're stored as differences with few bits, and take half of the space.

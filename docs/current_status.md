@@ -16,7 +16,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 The machine has 8 cores and 32 GB since 2026-12-28.
 
-**Running now:** zstd and gzip for [`COPY TO`](workdocs/copy-to.md), folders such as `year=2024/` and then [other kinds of files](workdocs/more-files.md) (step 12), and [`STRUCT` and `MAP`](workdocs/struct-and-map.md) and [functions over lists](workdocs/list-functions.md) (step 11).
+**Running now:** smaller Parquet files through [other encodings](workdocs/copy-to.md), folders such as `year=2024/` and then [other kinds of files](workdocs/more-files.md) (step 12), and [`STRUCT` and `MAP`](workdocs/struct-and-map.md) and [functions over lists](workdocs/list-functions.md) (step 11).
 
 **Features come first again.** (Kuba, 2026-12-29) What failed or was far too slow in Kuba's benchmark on 32 cores, with TPC-H and TPC-DS at scale factor 100, is done. What's left of it is only about speed, and waits for step 13. The next run is on 2026-12-29 at about 21:30 UTC or later.
 
@@ -68,7 +68,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
     - Features that all three have and we don't.
     - A script tries them in all four engines, such as `scripts/semantics/compare.py`, and only shows where the others agree and we don't. Where we differ on purpose, it says why.
 12. **Files in and out:**
-    - [`COPY TO`](workdocs/copy-to.md) for Parquet, CSV and JSON, on all cores and with generated code, works, also with a folder for each value of a column. Being built: zstd and gzip.
+    - [`COPY TO`](workdocs/copy-to.md) for Parquet, CSV and JSON, on all cores and with generated code, works, also with a folder for each value of a column, and with zstd and gzip. Left are more encodings for Parquet, its page index and Bloom filters, and writing to S3.
     - [More kinds of files](workdocs/more-files.md): compressed CSV and JSON, folders such as `year=2024/`, JSON files with one large array, and planning queries over many S3 files with only a few of them, so that a `LIMIT` starts right away.
 13. **Faster and larger:**
     - First profile a few queries in DuckDB, DataFusion and ours, to know where our lead comes from and what's left. One of them is how many sessions are active in each minute, where DuckDB took 2,305 ms and we 267, before joins with two inequalities got faster. It's in `local/experiments/asof/queries.sql`. (Kuba)

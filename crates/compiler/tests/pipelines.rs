@@ -2074,7 +2074,7 @@ struct Memory {
     layout: Layout,
     table: Vec<u8>,
     partitions: Vec<Vec<u8>>,
-    ends: Vec<*mut u8>,
+    partition_rooms: Vec<PartitionRoom>,
     hashes: Vec<u32>,
     rows: Vec<u32>,
     output: Vec<i64>,
@@ -2099,7 +2099,7 @@ impl Memory {
             layout: layout.clone(),
             table: vec![0; layout.size << bits],
             partitions: vec![vec![0; room * layout.size]; PARTITIONS],
-            ends: vec![],
+            partition_rooms: vec![],
             hashes: vec![0; 48],
             // Also for the slots of a hash table.
             rows: vec![0; 2048],
@@ -2118,14 +2118,16 @@ impl Memory {
         memory.better_texts = vec![null_mut(); list];
         let room = |bytes: &mut Vec<u8>| TextRoom { next: bytes.as_mut_ptr(), end: unsafe { bytes.as_mut_ptr_range().end.sub(TEXT_SLACK) } };
         memory.text_rooms = memory.copies.iter_mut().map(room).collect();
-        memory.ends = memory.partitions.iter_mut().map(|p| p.as_mut_ptr()).collect();
+        memory.partition_rooms = memory.partitions.iter_mut().map(|groups| PartitionRoom { next: groups.as_mut_ptr(), end: groups.as_mut_ptr() }).collect();
         memory.state.push(GroupState {
             slots: memory.table.as_mut_ptr(),
             slots_end: memory.table.as_mut_ptr_range().end,
             shift: (32 - bits - random.below(8)) as u64,
             mask: (1 << bits) - 1,
             used: 0,
-            partitions: memory.ends.as_mut_ptr(),
+            partitions: memory.partition_rooms.as_mut_ptr(),
+            full: NOT_FULL,
+            start: 0,
             partition: 0,
             partition_shift: random.pick(&[0, 7, 20, 26, 29, 31, 32]),
             partition_mask: PARTITIONS as u64 - 1,
@@ -2154,6 +2156,28 @@ impl Memory {
             windows: null_mut(),
         });
         memory
+    }
+
+    /// Runs a pipeline that changes this. `others` is all other memory that it can use. If a partition is full, it gets some more room, and the pipeline goes on.
+    fn run<I>(&mut self, pipeline: &Pipeline, nulls: bool, input: &[I], rows: usize, others: &[Range<usize>], random: &mut Random) -> u64 {
+        loop {
+            self.start_pieces(rows, random);
+            let ranges = [others, &self.ranges()].concat();
+            let status = run(pipeline, nulls, input, rows, &mut self.state, ranges, random);
+            if status != DONE || self.state[0].full == NOT_FULL {
+                self.state[0].start = 0;
+                return status;
+            }
+            assert!(self.state[0].start < rows.max(self.state[0].buffered as usize) as u64);
+            let partition = std::mem::replace(&mut self.state[0].full, NOT_FULL) as usize;
+            let room = &mut self.partition_rooms[partition];
+            assert_eq!(room.next, room.end);
+            let left = (self.partitions[partition].as_ptr_range().end as usize - room.end as usize) / self.layout.size;
+            assert!(left > 0, "there's room for all of them together");
+            let most = random.pick(&[1, 4, 50]);
+            room.end = unsafe { room.end.add((1 + random.below(most)).min(left) * self.layout.size) };
+            self.keep_texts();
+        }
     }
 
     /// Makes room for the pieces of texts that this many rows or groups can add.
@@ -2191,7 +2215,7 @@ impl Memory {
 
     fn ranges(&self) -> Vec<Range<usize>> {
         let all = [
-            range(&self.table), range(&self.ends), range(&self.hashes), range(&self.rows), range(&self.output), range(&self.bound),
+            range(&self.table), range(&self.partition_rooms), range(&self.hashes), range(&self.rows), range(&self.output), range(&self.bound),
             range(&self.new_texts), range(&self.better_texts), range(&self.text_rooms), range(&ALL_ROWS),
         ];
         let others = self.partitions.iter().chain(&self.copies).chain(&self.more_copies);
@@ -2214,7 +2238,7 @@ impl Memory {
 
     fn partitions(&self) -> BTreeMap<usize, Vec<Vec<i64>>> {
         let filled = |(p, memory): (usize, &Vec<u8>)| {
-            let len = self.ends[p] as usize - memory.as_ptr() as usize;
+            let len = self.partition_rooms[p].next as usize - memory.as_ptr() as usize;
             (len > 0).then(|| (p, read(&self.layout, &memory[..len]).into_iter().map(|g| same_nan(&self.layout.fields, with_found(g, &self.layout))).collect()))
         };
         self.partitions.iter().enumerate().filter_map(filled).collect()
@@ -2285,8 +2309,8 @@ impl Added<'_> {
         let mut emptied = Memory::new(layout, 0, 200, random);
         let mut expected_emptied = emptied.results();
         partition_groups.interpret(Rows::Groups(&rows(&expected.table)), &mut expected_emptied).unwrap();
-        let ranges = [constants, &memory.ranges(), &emptied.ranges()].concat();
-        assert_eq!(run(partition_groups, false, &memory.table, memory.slots(), &mut emptied.state, ranges, random), DONE);
+        let others = [constants, &memory.ranges()].concat();
+        assert_eq!(emptied.run(partition_groups, false, &memory.table, memory.slots(), &others, random), DONE);
         assert_eq!([emptied.state[0].new_text_count, emptied.state[0].better_text_count], [0; 2]);
         let sort = |partitions: BTreeMap<usize, Vec<Vec<i64>>>| partitions.into_iter().map(|(p, g)| (p, sorted(g))).collect::<BTreeMap<_, _>>();
         assert_eq!(sort(emptied.partitions()), sort(same_partitions(expected_emptied.partitions)), "{}", context());
@@ -2360,16 +2384,12 @@ fn groups() {
                     let status = batch.interpret(&pipeline.all, expected);
                     // Filtering first has the same result, as long as there's no bound for the first groups.
                     let left = if random.chance(50) { None } else { Some(batch.filtered(&pipelines, nulls, &[u64::MAX], random)) };
-                    memory.start_pieces(batch.rows, random);
                     let actual = match &left {
-                        None => {
-                            let ranges = [batch.memory(), memory.ranges()].concat();
-                            run(&pipeline.all, nulls, &batch.columns, batch.rows, &mut memory.state, ranges, random)
-                        }
+                        None => memory.run(&pipeline.all, nulls, &batch.columns, batch.rows, &batch.memory(), random),
                         Some(Ok(left)) => {
                             memory.state[0].left = left.left.as_ptr();
-                            let ranges = [left.memory(), vec![range(&left.left)], memory.ranges()].concat();
-                            run(&pipeline.left, nulls, &left.columns, left.rows, &mut memory.state, ranges, random)
+                            let others = [left.memory(), vec![range(&left.left)]].concat();
+                            memory.run(&pipeline.left, nulls, &left.columns, left.rows, &others, random)
                         }
                         Some(Err(status)) => *status,
                     };
@@ -2416,9 +2436,8 @@ fn groups() {
                         slots.insert(random.below(slots.len() + 1), vec![0; layout.fields.len()]);
                     }
                     let bytes = write(layout, &slots);
-                    memory.start_pieces(slots.len(), random);
-                    let ranges = [&constants[..], &[range(&bytes)], &texts_memory(), &memory.ranges()].concat();
-                    assert_eq!(run(pipeline, false, &bytes, slots.len(), &mut memory.state, ranges, random), status, "{}", context());
+                    let others = [&constants[..], &[range(&bytes)], &texts_memory()].concat();
+                    assert_eq!(memory.run(pipeline, false, &bytes, slots.len(), &others, random), status, "{}", context());
                     if status != DONE {
                         failed_between += 1;
                         continue 'queries;

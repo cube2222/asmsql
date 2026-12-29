@@ -1493,6 +1493,12 @@ impl<'a> Scope<'a> for TableScope<'a> {
             return Ok(Columns { supported, unsupported, ..Columns::default() });
         }
         let tables = self.tables_of(star)?;
+        if tables.is_empty() && self.around.outer.is_none_or(|outer| outer.table().is_none()) {
+            return unsupported("`*` without a table");
+        }
+        if star.table.is_none() && let Some(name) = self.name_of_two() {
+            return Err(Error::AmbiguousName(name.into()));
+        }
         let has = |of: &Table, name: &str| star.has(&of.name, name);
         let supported = tables.iter().flat_map(|of| of.shown_columns(star).map(|(column, expr)| Output { expr: expr.clone(), name: column.name.clone() }).filter(|column| has(of, &column.name)));
         let unsupported = tables.iter().flat_map(|of| of.columns.unsupported.iter().filter(|column| has(of, &column.name)).cloned());
@@ -1501,6 +1507,15 @@ impl<'a> Scope<'a> for TableScope<'a> {
 
     fn row(&self, name: &Ident) -> Option<Columns> {
         if let Err(Error::UnknownColumn(_)) = self.named(name) { self.all(&Star::of_table(name)).ok() } else { None }
+    }
+
+    fn name_of(&self, column: &ast::Expr) -> Option<String> {
+        let of = |table: &Table, name: &Ident| table.column(name).map(|number| table.columns.supported[number].name.clone());
+        match column {
+            ast::Expr::Identifier(name) => self.tables.iter().find_map(|table| of(table, name)),
+            ast::Expr::CompoundIdentifier(names) if let [table, name] = &names[..] => of(self.table(table).ok()??, name),
+            _ => None,
+        }
     }
 
     fn results(&mut self) -> Option<&mut Results<'a>> {
@@ -1529,6 +1544,13 @@ impl<'a> TableScope<'a> {
             Err(Error::UnknownColumn(_)) => Ok(None),
             column => column.map(|column| Some(column).filter(|column| structs::fields_of(column.ty).is_some())),
         }
+    }
+
+    /// A name that several tables have, so that nobody could say which one is meant.
+    fn name_of_two(&self) -> Option<&'a str> {
+        let name = |table: &'a Table| if let TableName::Alias(name) | TableName::Table(name) = &table.name { Some(&name[..]) } else { None };
+        let mut names = self.tables.iter().enumerate().filter_map(|(number, table)| Some((number, name(table)?)));
+        names.find(|(number, own)| self.tables[..*number].iter().filter_map(name).any(|other| other.eq_ignore_ascii_case(own))).map(|(_, name)| name)
     }
 
     /// The tables that `*` is about, which have all columns that are named after it.

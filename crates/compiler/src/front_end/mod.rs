@@ -598,10 +598,16 @@ fn is_only_a_name(expr: &ast::Expr) -> bool {
     }
 }
 
+fn is_literal(expr: &ast::Expr) -> bool {
+    if let ast::Expr::Nested(inner) = expr { is_literal(inner) } else { matches!(expr, ast::Expr::Value(_)) }
+}
+
 /// The expression for a key in `ORDER BY`, which can also be the position of a column in the result.
 fn sorted_by(key: &ast::Expr, scope: &mut AliasScope) -> Result<Expr> {
     match integer(key) {
         Some(position) => Ok(at(position, scope.outputs)?.expr.clone()),
+        // Whoever writes `ORDER BY 'name'` means something else.
+        None if is_literal(key) => unsupported(format!("sorting by the constant `{key}`, which makes no difference")),
         None => expression(key, scope),
     }
 }
@@ -651,10 +657,20 @@ fn columns_of(result: impl IntoIterator<Item = (String, Type)>) -> Vec<Output> {
     result.into_iter().map(|(name, ty)| Output { expr: Expr::each_stored(ty, &mut next), name }).collect()
 }
 
+/// What a column in the result is called if it's only a name, also in brackets.
+fn name_of(expr: &ast::Expr, scope: &dyn Scope) -> Option<String> {
+    let written = match expr {
+        ast::Expr::Nested(inner) => return name_of(inner, scope),
+        ast::Expr::Identifier(name) => name,
+        ast::Expr::CompoundIdentifier(names) => names.last()?,
+        _ => return None,
+    };
+    Some(scope.name_of(expr).unwrap_or_else(|| written.value.clone()))
+}
+
 fn output(item: &SelectItem, scope: &mut dyn Scope) -> Result<Columns> {
     let (expr, name) = match item {
-        SelectItem::UnnamedExpr(expr @ ast::Expr::Identifier(name)) => (expr, name.value.clone()),
-        SelectItem::UnnamedExpr(expr @ ast::Expr::CompoundIdentifier(names)) => (expr, names.last().expect("it has a name").value.clone()),
+        SelectItem::UnnamedExpr(expr) if let Some(name) = name_of(expr, scope) => (expr, name),
         SelectItem::UnnamedExpr(expr) => (expr, outside::without_marks(expr.to_string())),
         SelectItem::ExprWithAlias { expr, alias } => (expr, alias.value.clone()),
         item => return if let Some(star) = Star::of(item)? { star.columns(scope) } else { unsupported(item) },
@@ -768,7 +784,7 @@ mod tests {
     #[test]
     fn rows() {
         let Query { plan, names, .. } = plan("select V, a as x, v from ints where a < 5 limit 10 offset 3").unwrap();
-        assert_eq!(names, ["V", "x", "v"]);
+        assert_eq!(names, ["v", "x", "v"]);
         let Plan::Project { input, columns } = plan else { panic!() };
         assert_eq!(columns, [long(1), int(0), long(1)]);
         let Plan::Limit { input, offset: 3, rows: Some(10) } = *input else { panic!("{input:?}") };
@@ -1349,7 +1365,7 @@ mod tests {
     fn names_in_several_tables() {
         let columns = |sql: &str| joined(sql).unwrap().0.into_iter().map(|(number, name)| format!("{name}{number}")).collect::<Vec<_>>().join(" ");
         assert_eq!(columns("select * from a, b"), "k0 x1 k2 x3 y4");
-        assert_eq!(columns("select b.*, a.x, Y, b.X as z from a cross join b"), "k2 x3 y4 x1 Y4 z3");
+        assert_eq!(columns("select b.*, a.x, Y, b.X as z from a cross join b"), "k2 x3 y4 x1 y4 z3");
         assert_eq!(columns("select * from a join b using (k)"), "k0 x1 x3 y4");
         assert_eq!(columns("select k, b.k, b.* from a join b using (k)"), "k0 k2 k2 x3 y4");
         assert_eq!(columns("select * from a join b using (k, x, k) join 'dir/c.parquet' using (k)"), "k0 x1 y4 z6");
@@ -1466,7 +1482,6 @@ mod tests {
             "select distinct count(*) from ints group by a order by a",
             "select count(distinct *) from ints",
             "select count(distinct a, v) from ints",
-            "select count(distinct a order by a) from ints",
             "select sum(distinct d) from ints",
             "select length(distinct name) from ints",
             "select sum(a) filter (where a) from ints",
@@ -1511,14 +1526,12 @@ mod tests {
             "select sum(a) from (select a, url from ints)",
             "select sum(a) from (select a from ints) as t (a, v)",
             "with recursive t as (select a from ints union all select a + 1 from t) select sum(a) from t",
-            "with t as materialized (select a from ints) select sum(a) from t",
             "with t as (select a from ints), T as (select a from ints) select sum(a) from t",
             "select count(a := 1) from ints",
             "select count(a => 1) from ints",
             "select sum(a) from ints union all select sum(a) from ints",
             "select sum(a) from ints where a",
             "select sum(a) from ints where a and a > 1",
-            "select sum(a) from ints where a < '5'",
             "select sum(a) from ints where d < 5",
             "select sum(a) from ints where d < date '1994-01-01' + interval '1-2' year to month",
             "select sum(a) from ints where a + interval '1' month > 5",
@@ -1558,8 +1571,6 @@ mod tests {
             "select max(cast(a as bit(3))) from ints",
             "select max(cast(a as decimal(39, 0))) from ints",
             "select max(try_cast(d as double)) from ints",
-            "select max(a + 'text') from ints",
-            "select max(case when a > 1 then a else 'text' end) from ints",
             "select max(case when a > 1 then a > 2 else 1 end) from ints",
             "select max(case when a then 1 end) from ints",
             "select max(coalesce(a, d)) from ints",

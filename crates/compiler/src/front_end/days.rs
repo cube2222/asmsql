@@ -240,6 +240,8 @@ fn is_part(name: &str) -> bool {
 
 /// `extract`, or `date_part`. The result is a whole number, except for `epoch`.
 pub fn extract(expr: &ast::Expr, name: &str, value: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
+    // `extract('year' FROM x)` works as well.
+    let name = name.trim_matches('\'');
     match day_or_interval(expr, value, scope)? {
         Timed::Interval(interval) => interval.part(name),
         Timed::Value(value) => part(name, value),

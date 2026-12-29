@@ -29,6 +29,11 @@ pub trait Scope<'a> {
         None
     }
 
+    /// What a column is called where it comes from, which can have other capital letters than here.
+    fn name_of(&self, _column: &ast::Expr) -> Option<String> {
+        None
+    }
+
     /// The items of the same `SELECT` whose names it can use.
     fn results(&mut self) -> Option<&mut Results<'a>> {
         None
@@ -191,6 +196,10 @@ impl<'a> Scope<'a> for GroupScope<'a> {
         Ok(Columns { supported: supported.into_iter().map(key).collect::<Result<_>>()?, unsupported, ..Columns::default() })
     }
 
+    fn name_of(&self, column: &ast::Expr) -> Option<String> {
+        self.table.name_of(column)
+    }
+
     fn results(&mut self) -> Option<&mut Results<'a>> {
         self.table.results()
     }
@@ -242,6 +251,10 @@ impl<'a> Scope<'a> for AliasScope<'_, 'a> {
             },
             None => self.input.column(expr),
         }
+    }
+
+    fn row(&self, name: &Ident) -> Option<Columns> {
+        self.input.row(name)
     }
 
     fn results(&mut self) -> Option<&mut Results<'a>> {
@@ -423,6 +436,8 @@ fn any_expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
             }
         }
         ast::Expr::Cast { kind: CastKind::TryCast | CastKind::SafeCast, expr: value, data_type, format: None } => types::try_cast(exact(value, scope)?, sql_type(data_type, scope)?),
+        // Texts are ordered by their bytes.
+        ast::Expr::Collate { expr: value, collation } if ["c", "posix", "ucs_basic"].contains(&&collation.to_string().replace('"', "").to_lowercase()[..]) => expression(value, scope),
         ast::Expr::AtTimeZone { timestamp, time_zone } => match constant_text(time_zone) {
             Some(zone) => zones::at_time_zone(expr, &zone, timestamp, scope),
             None if is_null(time_zone) => Ok(Expr::null(Type::Timestamp)),
@@ -452,7 +467,10 @@ fn binary(expr: &ast::Expr, left: &ast::Expr, op: &BinaryOperator, right: &ast::
     if let Some(op) = of_bits {
         return integers::of_bits(op, exact(left, scope)?, exact(right, scope)?);
     }
-    let mut arithmetic = |op| types::arithmetic(op, exact(left, scope)?, exact(right, scope)?);
+    let mut arithmetic = |op| {
+        let [left, right] = numbers_without_quotes([left, right], [exact(left, scope)?, exact(right, scope)?])?;
+        types::arithmetic(op, left, right)
+    };
     let op = match op {
         BinaryOperator::Arrow => return json::access(expr, left, right, Form::Json, scope),
         BinaryOperator::LongArrow => return json::access(expr, left, right, Form::Text, scope),
@@ -767,6 +785,14 @@ pub fn alternatives(values: &[Option<&ast::Expr>], scope: &mut dyn Scope) -> Res
             }
         }
     }
+    let is_text = |value: &Option<&ast::Expr>| value.is_some_and(|value| string(value).is_some());
+    if let Some(ty) = values.iter().zip(&results).filter(|(value, _)| !is_text(value)).find_map(|(_, result)| result.as_ref().filter(|result| !types::is_null(result))).map(|value| value.ty) {
+        for (value, result) in values.iter().zip(&mut results) {
+            if let Some(Side::Value(number)) = value.and_then(string).map(|text| without_quotes(text, ty)).transpose()?.flatten() {
+                *result = Some(number);
+            }
+        }
+    }
     types::alternatives(results)
 }
 
@@ -825,6 +851,9 @@ pub fn predicate(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
     let predicate = json::as_condition(expression(expr, scope)?);
     if types::is_null(&predicate) {
         return Ok(Expr::null(Type::Boolean));
+    }
+    if let Some(text) = string(expr) {
+        return literal_of(text, Type::Boolean);
     }
     if predicate.ty == Type::Boolean { Ok(predicate) } else { unsupported(format!("`{expr}` as a condition")) }
 }
@@ -889,11 +918,58 @@ fn side<'a>(expr: &'a ast::Expr, scope: &mut dyn Scope) -> Result<Side<'a>> {
     Ok(Side::Value(intervals::timed(expr, scope)?.for_comparison()))
 }
 
+/// A constant text next to something with this type. If that's a number or a boolean, it's one as well, as if there were no quotes. So `x = '1'` works like `x = 1`.
+fn without_quotes(text: &ast::Value, ty: Type) -> Result<Option<Side<'static>>> {
+    let ast::Value::SingleQuotedString(written) = text else { return Ok(None) };
+    if ty.is_float() || ty == Type::Boolean {
+        return literal_of(text, ty).map(|value| Some(Side::Value(value)));
+    }
+    if !types::is_exact_number(ty.without_small()) {
+        return Ok(None);
+    }
+    let written = written.trim();
+    let (digits, is_negative) = written.strip_prefix('-').map_or((written.strip_prefix('+').unwrap_or(written), false), |digits| (digits, true));
+    let is_possible = digits.starts_with(|char: char| char.is_ascii_digit() || char == '.') && digits.contains(|char: char| char.is_ascii_digit());
+    if let Some(number) = digits.parse::<i128>().ok().filter(|number| is_possible && i64::try_from(*number).is_err()) {
+        return Ok(Some(Side::Huge(if is_negative { -number } else { number })));
+    }
+    let value = number(digits).filter(|_| is_possible).ok_or_else(|| Error::NotConverted(cannot_convert(written.as_bytes(), ty)))?;
+    let value = if is_negative { types::negative(value)? } else { value };
+    // If it fits, a whole number gets the same type.
+    let same = if matches!(ty, Type::Small(_) | Type::Int64) && types::scale(value.ty) == 0 && !value.ty.is_float() { types::cast(value.clone(), ty).ok() } else { None };
+    Ok(Some(Side::Value(same.unwrap_or(value))))
+}
+
+/// The same for both sides of a calculation, given how they are written and their values. Dates and others know what to do with a text.
+pub fn numbers_without_quotes(written: [&ast::Expr; 2], [left, right]: [Expr; 2]) -> Result<[Expr; 2]> {
+    let number = |text: &ast::Expr, other: &Expr| match string(text).filter(|_| other.ty != Type::Boolean) {
+        Some(text) => without_quotes(text, other.ty).map(|side| if let Some(Side::Value(number)) = side { Some(number) } else { None }),
+        None => Ok(None),
+    };
+    let [first, second] = [number(written[0], &right)?, number(written[1], &left)?];
+    Ok([first.unwrap_or(left), second.unwrap_or(right)])
+}
+
+/// Both sides of something that needs the same type for them.
+fn alike<'a>(sides: (Side<'a>, Side<'a>)) -> Result<(Side<'a>, Side<'a>)> {
+    let next_to = |text: &ast::Value, other: &Side| match other {
+        Side::Value(value) if types::is_null(value) => Ok(None),
+        Side::Value(value) => without_quotes(text, value.ty),
+        Side::Huge(_) => without_quotes(text, Type::Int64),
+        Side::String(..) => Ok(None),
+    };
+    Ok(match &sides {
+        (Side::String(_, text), other) if let Some(side) = next_to(text, other)? => (side, sides.1),
+        (other, Side::String(_, text)) if let Some(side) = next_to(text, other)? => (sides.0, side),
+        _ => sides,
+    })
+}
+
 fn comparison(left: &ast::Expr, op: Comparison, right: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
     if let (Some(first), Some(second)) = (row(left), row(right)) {
         return compared_rows(first, op, second, scope);
     }
-    let sides = (side(left, scope)?, side(right, scope)?);
+    let sides = alike((side(left, scope)?, side(right, scope)?))?;
     compared(left, op, right, sides)
 }
 
@@ -930,7 +1006,7 @@ fn compared_rows(left: &[ast::Expr], op: Comparison, right: &[ast::Expr], scope:
 
 /// `IS NOT DISTINCT FROM`, or `IS DISTINCT FROM`, if it's about `<>`. Null is the same as null there, so the result is never null.
 fn distinct(left: &ast::Expr, op: Comparison, right: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
-    let (first, second) = (side(left, scope)?, side(right, scope)?);
+    let (first, second) = alike((side(left, scope)?, side(right, scope)?))?;
     let is_null = |side: &Side, other: &Side| match (side, other) {
         // Only what it's compared as matters, and nothing in JSON is a value as well.
         (Side::Value(value), Side::Value(other)) if value.ty == Type::Json && !types::is_null(other) => json::compared_with(value.clone(), other.ty).map(Expr::is_null),
@@ -1034,6 +1110,10 @@ pub fn one_of_constants(value: Expr, list: &[&ast::Expr], scope: &mut dyn Scope)
     let constant = |expr: &ast::Expr| {
         let not_supported = || unsupported(format!("`{expr}` in a list for {}", value.ty));
         let constant = match side(expr, scope)? {
+            Side::String(_, text) if let Some(side) = without_quotes(text, value.ty)? => side,
+            side => side,
+        };
+        let constant = match constant {
             Side::Huge(number) if types::is_exact_number(value.ty) => return Ok(Some((number, 0))),
             Side::String(_, text) if types::is_time(value.ty) => day_next_to(text, value.ty)?,
             // Without a zone, it's a local time.
@@ -1339,6 +1419,17 @@ pub fn is_grouping(function: &ast::Function) -> bool {
 pub fn aggregates(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -> Result<Aggregates> {
     let FunctionArguments::List(list) = &function.args else { return unsupported(expr) };
     let name = function.name.to_string().to_lowercase();
+    // The order of the rows makes no difference for all others.
+    if !list.clauses.is_empty() && !is_joined(&name) && Which::of(&name).is_none() && quantiles::Which::of(&name).is_none() {
+        let mut keys = list.clauses.iter().flat_map(|clause| if let ast::FunctionArgumentClause::OrderBy(keys) = clause { &keys[..] } else { &[] });
+        keys.try_for_each(|key| expression(&key.expr, scope).map(|_| ()))?;
+        let clauses: Vec<_> = list.clauses.iter().filter(|clause| !matches!(clause, ast::FunctionArgumentClause::OrderBy(_))).cloned().collect();
+        if clauses.len() < list.clauses.len() {
+            let list = ast::FunctionArgumentList { clauses, ..list.clone() };
+            let function = ast::Function { args: FunctionArguments::List(list), ..function.clone() };
+            return aggregates(&ast::Expr::Function(function.clone()), &function, scope);
+        }
+    }
     if let Some(result) = Joins::named(&name) {
         let (texts, result) = text_of_rows(expr, function, list, result, scope)?;
         let aggregate = |of: TextOfRows| {

@@ -114,7 +114,7 @@ impl Script {
         } else if tokens.take("copy") {
             let (statement, to) = self.copy(tokens)?;
             Command::Copy { statement, to }
-        } else if ["select", "from", "with", "values"].iter().any(|word| tokens.is_next(word)) || tokens.peek().is_some_and(|token| token.token == Token::LParen) {
+        } else if ["select", "from", "with", "values", "table"].iter().any(|word| tokens.is_next(word)) || tokens.peek().is_some_and(|token| token.token == Token::LParen) {
             Command::Query(self.statement(first.to_vec())?)
         } else {
             let word = tokens.peek().expect("it isn't empty").token.to_string();

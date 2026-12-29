@@ -279,6 +279,9 @@ fn with_others() {
         "SELECT a.id, t.time, b.id FROM a LEFT JOIN (SELECT k, coalesce(x, 5) + 1 AS time FROM c) AS t ON a.k = t.k ASOF JOIN b ON a.m = b.m AND b.id < t.time",
         "SELECT a.id, t.time, b.id FROM a LEFT JOIN (SELECT id, coalesce(x, 5) + 1 AS time FROM c) AS t ON a.id = t.id ASOF LEFT JOIN b ON a.m = b.m AND b.id >= t.time",
         "SELECT a.id, t.time, (SELECT b.id FROM b WHERE a.m = b.m AND b.id < t.time ORDER BY b.id DESC LIMIT 1) FROM a LEFT JOIN (SELECT id, coalesce(x, 5) + 1 AS time FROM c) AS t ON a.id = t.id",
+        // The other side of the first join has no rows, so that there's always one of this side.
+        "SELECT a.id, t.time, b.id FROM (SELECT 3 AS k, 20 AS time) AS t FULL JOIN (SELECT * FROM a WHERE false) AS a ON a.k = t.k ASOF LEFT JOIN b ON t.k = b.k AND b.id < t.time",
+        "SELECT a.id, t.time, b.id FROM (SELECT 3 AS k, 20 AS time) AS t FULL JOIN (SELECT * FROM a WHERE false) AS a ON a.k = t.k ASOF LEFT JOIN b ON a.k = b.k AND b.id < t.time",
         // Both constants together don't fit into 64 bits.
         "SELECT a.id, b.id FROM a ASOF JOIN b ON a.k = b.k AND a.id + 5000000000000000000 >= b.id - 5000000000000000000",
         "SELECT a.id, b.id FROM a ASOF JOIN b ON a.k = b.k AND a.id - 5000000000000000000 < b.id + 5000000000000000000",

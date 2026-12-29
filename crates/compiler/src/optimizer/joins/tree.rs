@@ -35,8 +35,22 @@ pub fn simplified(tree: &JoinTree, inputs: &[JoinInput]) -> Simplified {
     let mut simplifier = Simplifier { inputs, numbering: Numbering::new(inputs), missing: BTreeSet::new(), known: BTreeMap::new() };
     simplifier.missing = simplifier.columns_without_match(tree);
     let tree = simplifier.simplify(tree.clone(), &[]);
+    // Joins that could leave them out may be gone by now.
+    let present = tables_in_all_rows(&tree);
+    let decided = inputs.iter().enumerate().filter(|(_, input)| matches!(input, JoinInput::Present(table) if present.contains(table))).map(|(input, _)| (simplifier.first(input), Known::Match(true)));
+    let decided: Vec<(usize, Known)> = decided.collect();
+    simplifier.known.extend(decided);
     let tree = if simplifier.known.is_empty() { tree } else { simplifier.with_constants(tree, &BTreeSet::new()) };
     Simplified { tree, known: simplifier.known }
+}
+
+/// The tables that every row of the result has a row of.
+fn tables_in_all_rows(tree: &JoinTree) -> BTreeSet<usize> {
+    match tree {
+        JoinTree::Table(input) => BTreeSet::from([*input]),
+        JoinTree::Inner { parts, .. } => parts.iter().flat_map(tables_in_all_rows).collect(),
+        JoinTree::Other { kind, left, .. } => if kind.keeps_right() { BTreeSet::new() } else { tables_in_all_rows(left) },
+    }
 }
 
 impl Simplifier<'_> {
@@ -160,11 +174,19 @@ impl Simplifier<'_> {
     /// Puts constants in place of the columns that conditions have decided about, apart from some of them.
     fn with_constants(&self, tree: JoinTree, except: &BTreeSet<usize>) -> JoinTree {
         let ty = |column: usize| self.numbering.type_of(column);
-        let change = |expr: Expr, except: &BTreeSet<usize>| expr.with_columns(&|column| match self.known.get(&column).filter(|_| !except.contains(&column)) {
-            Some(Known::Match(value)) => Expr::constant(*value as i64, crate::Type::Boolean),
-            Some(Known::Null) => Expr::null(ty(column)),
-            None => Expr::column(column, ty(column)),
-        });
+        let change = |expr: Expr, except: &BTreeSet<usize>| {
+            let is_known = |column: &usize| self.known.contains_key(column) && !except.contains(column);
+            if !expr.column_numbers().iter().any(is_known) {
+                return expr;
+            }
+            let changed = expr.with_columns(&|column| match self.known.get(&column).filter(|_| !except.contains(&column)) {
+                Some(Known::Match(value)) => Expr::constant(*value as i64, crate::Type::Boolean),
+                Some(Known::Null) => Expr::null(ty(column)),
+                None => Expr::column(column, ty(column)),
+            });
+            // Such as `CASE WHEN true THEN x END`.
+            changed.simplified(&|_| Bounds::UNKNOWN)
+        };
         match tree {
             JoinTree::Table(_) => tree,
             JoinTree::Inner { parts, on } => {

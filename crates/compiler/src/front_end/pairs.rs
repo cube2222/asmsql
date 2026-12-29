@@ -52,7 +52,7 @@ pub fn aggregate(expr: &ast::Expr, function: &ast::Function, list: &ast::Functio
     let filter = function.filter.as_ref().map(|filter| passes(filter, scope)).transpose()?;
     let mut number = |of: &ast::Expr| {
         let value = expression(of, scope)?;
-        if !types::is_number(value.ty) && !value.ty.is_float() && !types::is_null(&value) {
+        if !types::is_exact_number(value.ty) && !value.ty.is_float() && !types::is_null(&value) {
             return unsupported(format!("`{expr}`, because `{of}` is of {}", value.ty));
         }
         types::cast(value, Type::Float64)

@@ -1022,7 +1022,7 @@ impl Generator<'_> {
         let numbers: Vec<Vec<Var<X>>> = parts.iter().map(|part| match part {
             TextPart::Constant(_) => vec![],
             TextPart::Text(text) => text.iter().map(&mut number).collect(),
-            TextPart::Number { value, .. } | TextPart::Padded { value, .. } => vec![number(value)],
+            TextPart::Number { value, .. } | TextPart::Padded { value, .. } | TextPart::InBits { value, .. } => vec![number(value)],
         }).collect();
         let mut writer = TextWriter::new(self.f, self.strings.unwrap());
         let is_fixed = |part: &TextPart| match part {
@@ -1048,6 +1048,7 @@ impl Generator<'_> {
                     TextPart::Text(_) => writer.text([numbers[0], numbers[1]]),
                     TextPart::Number { value, ty, .. } => writer.value(numbers[0], *ty, self.bounds[value.0], *present),
                     TextPart::Padded { value, digits } => writer.padded(numbers[0], *digits, self.bounds[value.0]),
+                    TextPart::InBits { each, .. } => writer.in_bits(numbers[0], *each),
                 }
             }
         }

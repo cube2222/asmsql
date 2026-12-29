@@ -37,7 +37,7 @@ pub mod zstd;
 
 pub use build::{EarlyStage, CopiedLink, Fetching, LARGEST_KNOWN, LastStage, MOST_WORDS_TO_MOVE, MarkingStage, RunningStage, SampledTable, Series, SideColumn, SideScan, StoredEnd, StoredOrder, StoredStage, UnnestColumn, UnnestScan, size_for};
 pub use calendar::{DAY, DateFunction, civil, days};
-pub use decode::{DECODE_SLACK, DecodeFn, Decoder, DeltaState, LARGEST_GROUP, MAX_CODE_WIDTH, MAX_DECIMAL_BYTES, TimeUnit};
+pub use decode::{Conversion, DECODE_SLACK, DecodeFn, Decoder, DeltaState, LARGEST_GROUP, MAX_CODE_WIDTH, MAX_DECIMAL_BYTES, TimeUnit};
 pub use decode_text::{TEXT_DECODE_SLACK, TextDecodeFn, TextDecoder, TextInput};
 pub use optimizer::extremes::{ExtremeColumn, OverExtremes};
 pub use hash::{Hashing, seed_for_file};
@@ -59,7 +59,7 @@ pub use plan::{
     Aggregate, Arithmetic, BestMatch, BestRow, Bounds, Column, ColumnType, Comparison, Condition, Estimate, Exact, Excluded, Expr, ExprKind, Facts, FirstOfKeys, Frame, FrameEnd, FrameLimit, FrameUnits, Fraction, IntervalKind, JoinInput, JoinKind, JoinTree, KeyCondition, KeySet, OfPairs, Plan, PLACES_IN_MORSEL, Rank, Schema, SortKey, Spread, TextCondition, TextOfRows, Type, UnsupportedColumn, WindowFunction, WindowPlace, WindowValue,
     conversion_can_fail, converted, float_order, from_float_order,
 };
-pub use print::{grouped, padded, parts_of_interval, printed, write_interval, write_value};
+pub use print::{grouped, padded, parts_of_interval, printed, unsigned, write_interval, write_value};
 pub use zones::{Stretches, Zone, ZoneFunction, ZoneKind, printed_offset};
 pub use optimizer::{ComparingPairs, FrontEnd, Optimization, OptimizerOptions, Outcome, Part, Planner, Source, Stored, SubqueryFilters, Then, explain, filters_of_names};
 pub use program::{Added, Chosen, Compared, Constants, First, FirstOfEach, Known, Line, Named, Origin, Program, Progression, Query, Recursion, Rounds, Side, SubqueryId, Unnested, Wanted};

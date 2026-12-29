@@ -11,7 +11,7 @@
 //!
 //! With a list of fractions, the result is a list as well.
 
-use super::{expression::{Scope, distinct_and_order, expression, only_if, passes}, intervals, lists, sort_key, types, unsupported};
+use super::{expression::{Scope, distinct_and_order, expression, only_if, passes}, intervals, lists, sort_key, types, unsigned, unsupported};
 use crate::{Aggregate, Bounds, Expr, ExprKind, Fraction, Rank, Result, SortKey, Type};
 use sqlparser::ast::{self, FunctionArg, FunctionArgExpr};
 
@@ -107,6 +107,8 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, list: &ast::Functi
         _ => return unsupported(format!("`{expr}`, because it can only have one order")),
     };
     let value = expression(value, scope)?;
+    // Something between two values is calculated.
+    let value = if value.ty == Type::UInt64 && !matches!(which, Which::Discrete | Which::MostOften) { unsigned::signed(value) } else { value };
     if lists::values_of(value.ty).is_some() {
         return unsupported(format!("`{expr}`, because it's of {}", value.ty));
     }

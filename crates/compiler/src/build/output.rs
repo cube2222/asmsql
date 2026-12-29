@@ -770,13 +770,13 @@ fn sum(steps: &mut Steps, facts: &Facts, stored: &dyn Kept, expr: &Expr) -> (Val
     let count = stored.read(steps, &State::count(expr, facts), facts.count_bounds());
     if high.is_none() && sum.fits(facts) {
         let product = if factor == 1 { low } else { calculate(steps, Arithmetic::Multiply, low, factor) };
-        let offsets = calculate(steps, Arithmetic::Multiply, count, offset);
+        let offsets = calculate(steps, Arithmetic::Multiply, count, offset as i64);
         return (add(steps, product, offsets), None);
     }
     let (low, high) = halves(steps, low, high);
     // There are less than 2^31 rows, so both parts of the product fit, and so do the sums.
-    let more_low = calculate(steps, Arithmetic::Multiply, count, offset & u32::MAX as i64);
-    let more_high = calculate(steps, Arithmetic::Multiply, count, offset >> 32);
+    let more_low = calculate(steps, Arithmetic::Multiply, count, (offset & u32::MAX as i128) as i64);
+    let more_high = calculate(steps, Arithmetic::Multiply, count, (offset >> 32) as i64);
     (add(steps, low, more_low), Some(add(steps, high, more_high)))
 }
 

@@ -148,7 +148,7 @@ pub fn columns(rows: usize, seed: u64) -> Vec<TestColumn> {
     let integers = [Type::Int32, Type::Int64].map(|ty| (ty, vec!["random", "small", "sorted", "repeated", "skewed", "extreme"], vec!["never", "none", "some", "runs", "most", "all"]));
     // Fewer combinations of these, because every column makes the tests longer.
     let others = [("random", "never"), ("repeated", "most"), ("extreme", "some")];
-    let others = [Type::Float32, Type::Float64, Type::Text, Type::Boolean].into_iter().flat_map(|ty| others.map(|(kind, nulls)| (ty, vec![kind], vec![nulls])));
+    let others = [Type::Float32, Type::Float64, Type::Text, Type::Boolean, Type::UInt64].into_iter().flat_map(|ty| others.map(|(kind, nulls)| (ty, vec![kind], vec![nulls])));
     for (ty, kinds, all_nulls) in integers.into_iter().chain(others) {
         let stored = ty.stored();
         for kind in kinds {
@@ -191,7 +191,7 @@ pub fn columns(rows: usize, seed: u64) -> Vec<TestColumn> {
                     (!null).then_some(other.unwrap_or(value))
                 });
                 let values = values.collect();
-                let suffix = if ty.is_float() || matches!(ty, Type::Text | Type::Boolean) { format!("{ty}").to_lowercase() } else { (stored.width() * 8).to_string() };
+                let suffix = if ty.is_float() || matches!(ty, Type::Text | Type::Boolean | Type::UInt64) { format!("{ty}").to_lowercase() } else { (stored.width() * 8).to_string() };
                 let texts = if ty == Type::Text { texts.clone() } else { vec![] };
                 columns.push(TestColumn { name: format!("{kind}{suffix}_{nulls}"), ty, values, texts, nullable: nulls != "never" });
             }
@@ -303,6 +303,7 @@ impl TestColumn {
     fn sum_type(&self) -> Type {
         match self.ty {
             Type::Decimal { .. } => self.ty,
+            Type::UInt64 => Type::Decimal { digits: 38, scale: 0 },
             Type::Float32 | Type::Float64 => Type::Float64,
             _ => Type::Int64,
         }
@@ -725,6 +726,7 @@ pub fn sql_type(ty: Type) -> String {
         Type::Boolean => "BOOLEAN".into(),
         Type::Int32 => "INTEGER".into(),
         Type::Int64 => "BIGINT".into(),
+        Type::UInt64 => "UBIGINT".into(),
         Type::Date => "DATE".into(),
         Type::Timestamp => "TIMESTAMP".into(),
         Type::TimestampNs => "TIMESTAMP_NS".into(),

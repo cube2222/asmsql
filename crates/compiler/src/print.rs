@@ -9,6 +9,7 @@ pub fn write_value(f: &mut dyn Write, number: i64, ty: Type) -> fmt::Result {
     match ty {
         Type::Boolean => write!(f, "{}", number == 1),
         Type::Int32 | Type::Int64 | Type::Decimal { scale: 0, .. } => write!(f, "{number}"),
+        Type::UInt64 => write!(f, "{}", unsigned(number)),
         Type::Date => write_date(f, number),
         Type::Timestamp => write_timestamp(f, number, 6),
         Type::TimestampNs => write_timestamp(f, number, 9),
@@ -40,6 +41,11 @@ pub fn write_value(f: &mut dyn Write, number: i64, ty: Type) -> fmt::Result {
     }
 }
 
+/// What the number that's stored for a [`Type::UInt64`] stands for.
+pub fn unsigned(stored: i64) -> u64 {
+    (stored ^ i64::MIN) as u64
+}
+
 /// A number for people, such as 1,500,000.
 pub fn grouped(number: usize) -> String {
     let digits = number.to_string();
@@ -63,7 +69,7 @@ pub fn longest(ty: Type) -> usize {
         Type::Boolean => 5,
         // A sign and 16 digits, although real ones have at most 10.
         Type::Int32 => 17,
-        Type::Int64 => 20,
+        Type::Int64 | Type::UInt64 => 20,
         // A sign, a digit before the point, and the point.
         Type::Decimal { scale, .. } => 20.max(scale as usize + 2) + 1,
         // Up to 8 digits for the year, of which real ones have 7, and `(BC)` after it.
@@ -168,6 +174,11 @@ fn write_time(f: &mut dyn Write, number: i64, digits: usize) -> fmt::Result {
 /// A whole number with zeros in front until it has this many digits. A negative one doesn't get any, as in DuckDB's `strftime`.
 pub fn padded(number: i64, digits: u8) -> String {
     if number < 0 { number.to_string() } else { format!("{number:0width$}", width = digits as usize) }
+}
+
+/// The digits of all 64 bits, with one for each 1 or 4 of them, but without zeros in front.
+pub fn in_bits(number: i64, each: u8) -> String {
+    if each == 4 { format!("{number:x}") } else { format!("{number:b}") }
 }
 
 fn write_date(f: &mut dyn Write, days: i64) -> fmt::Result {

@@ -1,6 +1,6 @@
 //! Turns expressions in SQL into typed ones.
 
-use super::{Columns, Output, best_rows::{self, Which}, days, grouping::Keys, integers, intervals, json, level::Level, lists, making_json, outside::is_name, pairs, quantiles::{self, Quantiles}, series::Series, sort_key, star::Star, subqueries::{self, Around}, tables::TableScope, types, unnest, unsupported, windows, zones};
+use super::{Columns, Output, best_rows::{self, Which}, days, grouping::Keys, integers, intervals, json, level::Level, lists, making_json, outside::is_name, pairs, quantiles::{self, Quantiles}, series::Series, sort_key, star::Star, subqueries::{self, Around}, tables::TableScope, types, unnest, unsigned, unsupported, windows, zones};
 use crate::{
     Aggregate, Arithmetic, CalculatedLike, CalculatedRegex, Case, Comparison, ConstantText, Error, Expr, ExprKind, FloatFunction, Regex, Result, RowFunction, SortKey, Spread, TextFunction, TextOfRows, Trim, Type, json_values::{Form, Shape}, parse_text,
     text::cannot_convert,
@@ -645,6 +645,8 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
         _ if let Some(function) = name.strip_prefix("jsonb_").or_else(|| name.strip_prefix("json_")) && let Some(result) = json::of_postgres(expr, function, &arguments, scope) => result,
         ("abs", [value]) => types::absolute(expression(value, scope)?),
         ("xor", [left, right]) => integers::of_bits(Arithmetic::Xor, expression(left, scope)?, expression(right, scope)?),
+        ("to_hex" | "hex", [value]) => integers::as_digits(expression(value, scope)?, 4),
+        ("to_binary" | "to_bin" | "bin", [value]) => integers::as_digits(expression(value, scope)?, 1),
         ("bit_count", [value]) => integers::count_bits(expression(value, scope)?),
         ("round", [value]) => types::rounded(expression(value, scope)?, 0),
         ("round", [value, digits]) if let Some(digits) = integer(digits).and_then(|digits| i32::try_from(digits).ok()) => types::rounded(expression(value, scope)?, digits),
@@ -865,6 +867,7 @@ fn compared(left: &ast::Expr, op: Comparison, right: &ast::Expr, sides: (Side, S
         (Side::Value(null), _) | (_, Side::Value(null)) if types::is_null(&null) => Ok(Expr::null(Type::Boolean)),
         (Side::Value(value), Side::Huge(number)) => types::against(op, json::as_number(value), number, 0),
         (Side::Huge(number), Side::Value(value)) => types::against(op.swapped(), json::as_number(value), number, 0),
+        (Side::Huge(left), Side::Huge(right)) => Ok(Expr::constant(op.holds(left.cmp(&right) as i64, 0) as i64, Type::Boolean)),
         (Side::Value(value), Side::String(_, text)) if types::is_time(value.ty) => types::compare(op, value.clone(), day_next_to(text, value.ty)?),
         (Side::Value(value), Side::String(expr, text)) if value.ty.is_string() => types::compare(op, value, literal(expr, text)?),
         (Side::String(expr, text), Side::String(other_expr, other)) => types::compare(op, literal(expr, text)?, literal(other_expr, other)?),
@@ -923,7 +926,7 @@ pub fn one_of_constants(value: Expr, list: &[&ast::Expr], scope: &mut dyn Scope)
     let constant = |expr: &ast::Expr| {
         let not_supported = || unsupported(format!("`{expr}` in a list for {}", value.ty));
         let constant = match side(expr, scope)? {
-            Side::Huge(number) if types::is_number(value.ty) => return Ok(Some((number, 0))),
+            Side::Huge(number) if types::is_exact_number(value.ty) => return Ok(Some((number, 0))),
             Side::String(_, text) if types::is_time(value.ty) => day_next_to(text, value.ty)?,
             // Without a zone, it's a local time.
             Side::Value(constant) if value.ty.zone().is_some() && types::is_moment(constant.ty) => {
@@ -942,10 +945,11 @@ pub fn one_of_constants(value: Expr, list: &[&ast::Expr], scope: &mut dyn Scope)
             _ => return not_supported(),
         };
         let constant = intervals::key(constant);
-        let comparable = constant.ty == value.ty || types::is_number(constant.ty) && types::is_number(value.ty);
+        let comparable = constant.ty == value.ty || types::is_exact_number(constant.ty) && types::is_exact_number(value.ty);
         match types::constant(&constant) {
             // It's left out if no value can be the same.
             Some(number) if types::is_moment(constant.ty) && types::is_moment(value.ty) => Ok(types::same_moment(number, constant.ty.without_zone(), value.ty.without_zone()).map(|number| (number, 0))),
+            Some(_) if comparable && let Some(number) = types::any_constant(&constant) => Ok(Some(number)),
             Some(number) if comparable => Ok(Some((number as i128, types::scale(constant.ty)))),
             _ => not_supported(),
         }
@@ -961,12 +965,12 @@ fn floats(value: &Expr, list: &[&ast::Expr], scope: &mut dyn Scope) -> Result<Op
         constants.push(match side(expr, scope)? {
             Side::Huge(number) if value.ty.is_float() => types::float(number as f64, value.ty),
             Side::String(_, text) if value.ty.is_float() => literal_of(text, value.ty)?,
-            Side::Value(constant) if types::constant(&constant).is_some() && (constant.ty.is_float() || types::is_number(constant.ty)) => constant,
+            Side::Value(constant) if types::constant(&constant).is_some() && (constant.ty.is_float() || types::is_exact_number(constant.ty)) => constant,
             _ if value.ty.is_float() => return unsupported(format!("`{expr}` in a list for {}", value.ty)),
             _ => return Ok(None),
         });
     }
-    let has_floats = value.ty.is_float() || types::is_number(value.ty) && constants.iter().any(|constant| constant.ty.is_float());
+    let has_floats = value.ty.is_float() || types::is_exact_number(value.ty) && constants.iter().any(|constant| constant.ty.is_float());
     Ok(has_floats.then_some(constants))
 }
 
@@ -986,9 +990,11 @@ fn number(text: &str) -> Option<Expr> {
         return Some(types::float(text.parse().ok()?, Type::Float64));
     }
     let Some((whole, fraction)) = text.split_once('.') else {
-        let value = text.parse().ok()?;
-        let ty = if i32::try_from(value).is_ok() { Type::Int32 } else { Type::Int64 };
-        return Some(Expr::constant(value, ty));
+        let value: i128 = text.parse().ok()?;
+        return match i64::try_from(value) {
+            Ok(value) => Some(Expr::constant(value, if i32::try_from(value).is_ok() { Type::Int32 } else { Type::Int64 })),
+            Err(_) => u64::try_from(value).ok().map(unsigned::known),
+        };
     };
     let digits = u8::try_from(whole.len() + fraction.len()).ok().filter(|digits| *digits <= types::MAX_DIGITS)?;
     let ty = Type::Decimal { digits, scale: fraction.len() as u8 };
@@ -1066,6 +1072,7 @@ fn sql_type(ty: &DataType, scope: &dyn Scope) -> Result<Type> {
     match ty {
         DataType::Int(None) | DataType::Integer(None) | DataType::Int4(None) | DataType::Int32 => Ok(Type::Int32),
         DataType::BigInt(None) | DataType::Int8(None) | DataType::Int64 => Ok(Type::Int64),
+        _ if integers::is_unsigned(ty) => Ok(Type::UInt64),
         DataType::Boolean | DataType::Bool => Ok(Type::Boolean),
         // As in DuckDB, strings can have any length, even if the type has one.
         DataType::Varchar(_) | DataType::CharacterVarying(_) | DataType::CharVarying(_) | DataType::Char(_) | DataType::Character(_) => Ok(Type::Text),
@@ -1131,10 +1138,14 @@ enum ResultOf {
     AverageOf(Type),
     /// The parts are the sums of the months, days and microseconds of an interval, and maybe how many there were.
     Interval { is_average: bool },
+    /// The parts are the sum of the numbers that are stored for a `UBIGINT`, and how many there were.
+    Stored { is_average: bool },
     Quantiles(Quantiles),
     Correlation,
     /// It's `-1 - value`, which has the opposite bits.
     OppositeBits,
+    /// It's all 64 bits of a `UBIGINT`, or the opposite ones.
+    UnsignedBits { are_opposite: bool },
     /// It's a [key](lists::sort_key_with_list) for a list with values of this type.
     SortKey(Type),
     /// The same for what was [collected](lists::as_collected) for a list.
@@ -1159,9 +1170,11 @@ impl Aggregates {
         let value = columns.next().expect("there is one");
         match self.result {
             ResultOf::Itself | ResultOf::Quantiles(_) | ResultOf::Interval { .. } => value,
+            ResultOf::Stored { is_average } => unsigned::of_sum(value, columns.next().expect("there are two"), is_average),
             ResultOf::AverageOf(ty) => types::converted_float(value, ty),
             ResultOf::Correlation => pairs::limited(value),
             ResultOf::OppositeBits => opposite_bits(value),
+            ResultOf::UnsignedBits { are_opposite } => unsigned::of_bits(if are_opposite { opposite_bits(value) } else { value }),
             ResultOf::SortKey(of) => lists::of_sort_key(value, of),
             ResultOf::Items(of) => lists::of_items(value, of),
             ResultOf::Json { is_object } => making_json::of_rows(value, is_object),
@@ -1222,7 +1235,19 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Sc
         FunctionArgExpr::Expr(value) => expression(value, scope).map(filtered),
         _ => return unsupported(expr),
     };
+    if is_distinct && ["sum", "avg"].contains(&&name[..]) && value.as_ref().is_ok_and(|value| value.ty == Type::UInt64) {
+        // Finding the different ones is about what's stored.
+        let value = value?;
+        let parts = [Aggregate::Sum(unsigned::as_decimal(value.clone())), Aggregate::Count(value)].map(|part| Aggregate::Distinct(Box::new(part)));
+        return Ok(Aggregates { parts: parts.into(), result: ResultOf::Stored { is_average: name == "avg" } });
+    }
     let of_numbers = |aggregate: &dyn Fn(Expr) -> Aggregate, value: Expr, others: &[Type]| {
+        // Sums are exact, and all others are about floats anyway.
+        let value = match value.ty {
+            Type::UInt64 if ["sum", "avg"].contains(&&name[..]) => unsigned::signed(value),
+            Type::UInt64 => types::converted_float(value, Type::Float64),
+            _ => value,
+        };
         let is_possible = types::is_number(value.ty) || others.contains(&value.ty) || intervals::is_interval(value.ty) && ["sum", "avg"].contains(&&name[..]);
         if value.ty.is_float() {
             // Their sums have 64 bits, also for smaller ones.
@@ -1252,11 +1277,14 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Sc
         "product" => of_numbers(&|of| Aggregate::Product(if of.ty.is_float() { of } else { of.convert(Type::Float64) }), value?, &[])?,
         "bit_and" | "bit_or" | "bit_xor" => {
             let value = value?;
+            let is_unsigned = value.ty == Type::UInt64;
+            let value = if is_unsigned { unsigned::bits(value) } else { value };
             if !matches!(value.ty, Type::Int32 | Type::Int64) {
                 return unsupported(format!("`{expr}`, because it's of {}", value.ty));
             }
             // A bit is in all of them if none has the opposite one.
             let (value, result) = if name == "bit_and" { (opposite_bits(value), ResultOf::OppositeBits) } else { (value, ResultOf::Itself) };
+            let result = if is_unsigned { ResultOf::UnsignedBits { are_opposite: name == "bit_and" } } else { result };
             let aggregate = Aggregate::Bits { of: value, is_xor: name == "bit_xor" };
             // For the others, it makes no difference how often a value comes.
             let parts = vec![if is_distinct && name == "bit_xor" { Aggregate::Distinct(Box::new(aggregate)) } else { aggregate }];

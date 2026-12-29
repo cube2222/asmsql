@@ -7,7 +7,7 @@ use crate::{
     limit::{Counted, ReadMemory},
     zstd::Around,
 };
-use compiler::{Column, Condition, KeyCondition, TextCondition, TimeUnit, float_order};
+use compiler::{Column, Condition, Conversion, KeyCondition, TextCondition, TimeUnit, float_order};
 use std::ops::Range;
 
 /// What the footer says about a file.
@@ -23,8 +23,8 @@ pub struct FileColumn {
     /// Or why we can't read it, as in [`UnsupportedColumn`](compiler::UnsupportedColumn).
     pub ty: std::result::Result<Type, &'static str>,
     pub physical: Physical,
-    /// If it has timestamps that aren't microseconds.
-    pub unit: Option<TimeUnit>,
+    /// If a number means something else than what we store.
+    pub conversion: Option<Conversion>,
     pub optional: bool,
     /// If it has lists.
     pub nesting: Option<Nesting>,
@@ -159,13 +159,20 @@ impl Statistics {
         Statistics { min, max, nulls, are_exact: exact == 2, min_text, max_text }
     }
 
-    /// Changes the unit in the same way as for the values.
-    fn in_microseconds(&mut self, unit: TimeUnit) {
+    /// Changes them in the same way as the values.
+    fn convert(&mut self, conversion: Conversion) {
         for bound in [&mut self.min, &mut self.max] {
-            *bound = bound.and_then(|value| match unit {
-                TimeUnit::Milliseconds => value.checked_mul(1000),
-                TimeUnit::Julian => None,
+            *bound = bound.and_then(|value| match conversion {
+                Conversion::Time(TimeUnit::Milliseconds) => value.checked_mul(1000),
+                Conversion::Time(TimeUnit::Julian) => None,
+                Conversion::Unsigned32 => Some(value as u32 as i64),
+                Conversion::Unsigned64 => Some(value ^ i64::MIN),
             });
+        }
+        // Older writers compared them as if they had a sign. That's only the same if all of them have the same first bit, and otherwise, the bounds are the wrong way around now.
+        let is_unsigned = matches!(conversion, Conversion::Unsigned32 | Conversion::Unsigned64);
+        if is_unsigned && !self.min.zip(self.max).is_some_and(|(min, max)| min <= max) {
+            (self.min, self.max) = (None, None);
         }
     }
 }
@@ -218,7 +225,7 @@ impl Metadata {
                 name: element.name.clone(),
                 ty,
                 physical: values.physical_type(),
-                unit: values.unit(),
+                conversion: values.conversion(),
                 optional: element.repetition == Some(1),
                 nesting,
                 leaf,
@@ -226,8 +233,8 @@ impl Metadata {
             if is_nested {
                 // They are about the values, and not about the lists.
                 row_groups.iter_mut().for_each(|group| group.chunk_mut(leaf).statistics = Statistics::default());
-            } else if let Some(unit) = element.unit() {
-                row_groups.iter_mut().for_each(|group: &mut RowGroup| group.chunk_mut(leaf).statistics.in_microseconds(unit));
+            } else if let Some(conversion) = element.conversion() {
+                row_groups.iter_mut().for_each(|group: &mut RowGroup| group.chunk_mut(leaf).statistics.convert(conversion));
             }
             if ty.is_ok() {
                 let has_more_nulls = |group: &mut RowGroup| group.chunk_mut(leaf).statistics.nulls.is_some_and(|nulls| nulls > group.rows);
@@ -273,6 +280,9 @@ struct SchemaElement {
 enum Meaning {
     /// Itself. Unsigned integers count as well if they are small enough to be the same.
     Itself,
+    /// A number without a sign, with this many bits. The largest ones look like negative ones.
+    Unsigned32,
+    Unsigned64,
     Text,
     Json,
     Date,
@@ -309,6 +319,8 @@ impl Meaning {
             7 => Meaning::Time { unit: Some(TimeUnit::Milliseconds) },
             8 => Meaning::Time { unit: None },
             11 | 12 | 15..=18 => Meaning::Itself,
+            13 => Meaning::Unsigned32,
+            14 => Meaning::Unsigned64,
             _ => Meaning::Other,
         }
     }
@@ -406,7 +418,12 @@ impl Meaning {
                 _ => r.skip(field.kind),
             }
         }
-        if signed || bits <= 16 { Meaning::Itself } else { Meaning::Other }
+        match bits {
+            _ if signed || bits <= 16 => Meaning::Itself,
+            32 => Meaning::Unsigned32,
+            64 => Meaning::Unsigned64,
+            _ => Meaning::Other,
+        }
     }
 }
 
@@ -439,11 +456,13 @@ impl SchemaElement {
         }
     }
 
-    /// See [`FileColumn::unit`].
-    fn unit(&self) -> Option<TimeUnit> {
+    /// See [`FileColumn::conversion`].
+    fn conversion(&self) -> Option<Conversion> {
         match (self.physical, self.meaning()) {
-            (Some(INT96), _) => Some(TimeUnit::Julian),
-            (_, Ok(Meaning::Timestamp { unit, .. } | Meaning::Time { unit })) => unit,
+            (Some(INT96), _) => Some(Conversion::Time(TimeUnit::Julian)),
+            (_, Ok(Meaning::Timestamp { unit, .. } | Meaning::Time { unit })) => unit.map(Conversion::Time),
+            (_, Ok(Meaning::Unsigned32)) => Some(Conversion::Unsigned32),
+            (_, Ok(Meaning::Unsigned64)) => Some(Conversion::Unsigned64),
             _ => None,
         }
     }
@@ -454,7 +473,8 @@ impl SchemaElement {
         match (self.physical.ok_or(UNKNOWN)?, meaning) {
             (BOOLEAN, Meaning::Itself) => Ok(Type::Boolean),
             (INT32, Meaning::Itself) => Ok(Type::Int32),
-            (INT64, Meaning::Itself) => Ok(Type::Int64),
+            (INT64, Meaning::Itself) | (INT32, Meaning::Unsigned32) => Ok(Type::Int64),
+            (INT64, Meaning::Unsigned64) => Ok(Type::UInt64),
             (FLOAT, Meaning::Itself) => Ok(Type::Float32),
             (DOUBLE, Meaning::Itself) => Ok(Type::Float64),
             // Many files don't say that it's text.
@@ -935,7 +955,8 @@ mod tests {
         // An unsigned integer, and a signed one.
         assert_eq!(ty(INT32, Some(13), none, Some(Meaning::Itself)), contradiction);
         assert_eq!(ty(INT32, Some(5), decimal(12, 2), None), Err("a decimal with more digits than 32 bits can have"));
-        assert_eq!(ty(INT32, Some(13), none, None), Err("whose type can't be read yet"));
+        assert_eq!((ty(INT32, Some(13), none, None), ty(INT64, Some(14), none, Some(Meaning::Unsigned64))), (Ok(Type::Int64), Ok(Type::UInt64)));
+        assert_eq!((ty(INT64, Some(13), none, None), ty(INT32, Some(14), none, None)), (Err("whose type can't be read yet"), Err("whose type can't be read yet")));
     }
 
     /// DuckDB and DataFusion also trust the older fields for bytes, but writers didn't agree on how to
@@ -963,7 +984,24 @@ mod tests {
             assert!(meaning(bits, signed) == Meaning::Itself, "{bits} bits");
         }
         // The larger half of these would become negative.
-        assert!(meaning(32, false) == Meaning::Other && meaning(64, false) == Meaning::Other);
+        assert!(meaning(32, false) == Meaning::Unsigned32 && meaning(64, false) == Meaning::Unsigned64);
+    }
+
+    /// Older writers have compared them as if they had a sign. Then bounds only help if none of the numbers, or all of them, would be negative.
+    #[test]
+    fn bounds_of_unsigned_integers() {
+        let converted = |conversion, min, max| {
+            let mut statistics = Statistics { min, max, ..Default::default() };
+            statistics.convert(conversion);
+            (statistics.min, statistics.max)
+        };
+        assert_eq!(converted(Conversion::Unsigned32, Some(3), Some(-1)), (Some(3), Some(u32::MAX as i64)));
+        assert_eq!(converted(Conversion::Unsigned32, Some(-9), Some(-1)), (Some(u32::MAX as i64 - 8), Some(u32::MAX as i64)));
+        assert_eq!(converted(Conversion::Unsigned64, Some(0), Some(-1)), (Some(i64::MIN), Some(i64::MAX)));
+        for conversion in [Conversion::Unsigned32, Conversion::Unsigned64] {
+            assert_eq!(converted(conversion, Some(-1), Some(3)), (None, None));
+            assert_eq!(converted(conversion, None, Some(3)), (None, None));
+        }
     }
 
     /// A v1 page of parquet-java with the number 7. Its levels have the old encoding, if there are any.

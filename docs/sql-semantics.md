@@ -93,12 +93,40 @@ What PostgreSQL, DuckDB, DataFusion and we do where SQL leaves room, or where en
 | `true = 1` | Error | Works | Error | Error |
 | `sum` of true and false | Error | Counts what's true | Error | Counts what's true |
 
-- **`hash(x)`** is a `BIGINT` with 62 bits and never negative, because we have no unsigned integers. DuckDB's has 64 bits and other values. Null has a hash as well, in both.
+- **`hash(x)`** is a `UBIGINT` with 64 bits, as in DuckDB, but with other values. Null has a hash as well, in both.
 - **`/` and `avg` return floats,** because `1 / 3` has no exact decimal form. So there's infinity, too. The sum below an average stays exact until the end.
 - **A quantile goes by the fraction as it's written.** With floats, 0.07 * 100 is a bit more than 7, so PostgreSQL takes the 8th value.
 - **`approx_quantile` has the type of the values,** as in DuckDB. So the one between 2 and 4 is 3, and between 1 and 2 it's 2.
 - **`1.5` is a decimal,** so `BETWEEN 0.05 AND 0.07` includes the right rows. That's also cheap: our decimals are 32 or 64-bit integers, the constant is converted once, and sums can be split between threads.
 - **In a comparison, constants move to the other side.** So `x + 1 < 5` becomes `x < 4`, and `x * 8 < 10` becomes `x <= 1`. Neither can overflow. That's only for whole numbers.
+
+**Integers of other sizes, and bits:**
+
+| | PostgreSQL | DuckDB | DataFusion | Ours |
+|---|---|---|---|---|
+| Unsigned types | None | 8 to 128 bits | 8 to 64 bits | 8 to 64 bits |
+| `70000::SMALLINT`, `-1::UBIGINT` | Error | Error | Error | Error |
+| `SMALLINT + SMALLINT` beyond 16 bits | Error | Error | Wraps around | Works |
+| 1 - 2, both `UBIGINT` | - | Error | Wraps around | -1 |
+| `UBIGINT` with `BIGINT` | - | 128 bits | `DECIMAL(21, 0)` | `DECIMAL(21, 0)` |
+| A sum of `UBIGINT` | - | 128 bits | `UBIGINT` | `DECIMAL(38, 0)` |
+| The constant 2^63 | Decimal | 128 bits | `UBIGINT` | `UBIGINT` |
+| 2^63 in CSV and JSON files | - | 128 bits | Not tried | Float |
+| `1 << 31` | -2147483648 | Error | 2147483648 | 2147483648 |
+| `1::BIGINT << 63` | The smallest number | Error | The smallest number | Error |
+| `1::BIGINT << 64` | 1 | Error | 1 | Error |
+| `-1 << 1` | -2 | Error | -2 | -2 |
+| `-8::BIGINT >> 64` | -8 | 0 | -8 | -1 |
+| `8 >> -1` | 0 | 0 | 0 | 0 |
+| `1 \| 2 & 4` | 0 | 0 | 1 | 0 |
+| `~1 + 1` | -3 | -3 | No `~` | -3 |
+| `5.0 & 3` | Error | Error | 1 | Error |
+| `5 # 3`, `xor(5, 3)` | 6, no such function | Error, 6 | Neither | 6, 6 |
+
+- **Only `UBIGINT` is a type of its own.** `TINYINT`, `SMALLINT`, `UTINYINT` and `USMALLINT` become `INTEGER`, and `UINTEGER` becomes `BIGINT`. A cast checks the range, but calculations can go beyond it.
+- **To calculate with a `UBIGINT`, it becomes a decimal,** so nothing wraps around, and negative results are fine. `%` and `//` with a positive constant stay in 64 bits, and return a `BIGINT`.
+- **Bits that get lost with `<<` are an error,** like any other result that's too large. `>>` is a division that's rounded down, however far it goes.
+- **All operators for bits have the same priority,** after `+` and before `||`.
 
 ## Floats
 

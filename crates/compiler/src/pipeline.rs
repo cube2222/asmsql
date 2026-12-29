@@ -1292,6 +1292,8 @@ pub enum TextPart {
     Number { value: Value, ty: Type, optional: bool },
     /// See [`ExprKind::Padded`](crate::ExprKind::Padded).
     Padded { value: Value, digits: u8 },
+    /// See [`ExprKind::InBits`](crate::ExprKind::InBits).
+    InBits { value: Value, each: u8 },
 }
 
 /// Whether a number has no sign and at most this many digits. Then it always takes the same number of bytes in a text, even if its bounds are wrong.
@@ -1303,7 +1305,7 @@ impl TextPart {
     /// The value that makes the whole string null if it's null.
     pub fn required(&self) -> Option<Value> {
         match self {
-            TextPart::Text([value, _]) | TextPart::Number { value, optional: false, .. } | TextPart::Padded { value, .. } => Some(*value),
+            TextPart::Text([value, _]) | TextPart::Number { value, optional: false, .. } | TextPart::Padded { value, .. } | TextPart::InBits { value, .. } => Some(*value),
             TextPart::Constant(_) | TextPart::Number { .. } => None,
         }
     }
@@ -1312,7 +1314,7 @@ impl TextPart {
         match self {
             TextPart::Constant(_) => vec![],
             TextPart::Text(text) => text.to_vec(),
-            TextPart::Number { value, .. } | TextPart::Padded { value, .. } => vec![*value],
+            TextPart::Number { value, .. } | TextPart::Padded { value, .. } | TextPart::InBits { value, .. } => vec![*value],
         }
     }
 }
@@ -1766,6 +1768,7 @@ impl fmt::Display for Step {
                     TextPart::Text(text) => list(text),
                     TextPart::Number { value, ty, optional } => format!("{value} as {ty}{}", if *optional { " or nothing" } else { "" }),
                     TextPart::Padded { value, digits } => format!("{value} with {digits} digits"),
+                    TextPart::InBits { value, each } => format!("{value} with a digit for each {each} bits"),
                 };
                 write!(f, "output text of {}", parts.iter().map(part).collect::<Vec<_>>().join(" || "))
             }

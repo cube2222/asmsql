@@ -197,6 +197,21 @@ fn totals_around_limits(random: &mut Random) -> (Vec<TestColumn>, Vec<i128>) {
     (vec![column("k", Type::Int32, keys), column("p", Type::Decimal { digits: 18, scale: 2 }, parts), column("w", Type::Decimal { digits: 38, scale: 2 }, wide)], totals)
 }
 
+/// Something is calculated from a sum before it's divided, and the number of different values is known well enough.
+#[test]
+fn calculated_from_sums() {
+    let mut engine = engine();
+    engine.add("t", MemoryTable::new(vec![("x".into(), MemoryColumn::typed(Type::Decimal { digits: 38, scale: 0 }, &[i64::MAX; 5]))]));
+    for (value, expected) in [
+        ("(sum(x) - 1) / count(*)", "9.223372036854776e+18"),
+        ("(sum(x) + sum(x)) / 10", "9.223372036854776e+18"),
+        ("count(DISTINCT x) * 9000000000000000000::DECIMAL(38, 0) * 2", "18000000000000000000"),
+        ("sum(DISTINCT x) - count(DISTINCT x) * (-9223372036854775808)::DECIMAL(38, 0)", "18446744073709551615"),
+    ] {
+        assert_eq!(rows(&engine, &format!("SELECT {value} FROM t")).unwrap().1, [expected], "{value}");
+    }
+}
+
 /// The front end used to replace a constant that doesn't fit in 64 bits by the last number that does. The bounds of `round` made the same mistake.
 #[test]
 fn constants_beyond_64_bits() {

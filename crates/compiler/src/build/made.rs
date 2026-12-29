@@ -62,6 +62,12 @@ impl Table<'_> {
                 made.push(TextPart::Padded { value, digits: *digits });
                 continue;
             }
+            if let ExprKind::InBits { value, each } = &part.kind {
+                let value = self.numbers_of(steps, value, known)[0];
+                bytes += 64 / *each as usize;
+                made.push(TextPart::InBits { value, each: *each });
+                continue;
+            }
             let number = optional_number(&part, known);
             let values = self.numbers_of(steps, number.unwrap_or(&part), known);
             if let Some(number) = number.or((!part.ty.is_text()).then_some(&part)) {

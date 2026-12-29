@@ -25,7 +25,7 @@ use crate::{
     storage::{End, InMemory, Storage, USUAL_FOOTER},
 };
 use column::{Buffers as ColumnBuffers, ColumnReader};
-use compiler::{BestFirst, ColumnBatch, ColumnType, Condition, ExtremeColumn, FirstKey, PipelineColumn, Scan, TimeUnit, UnsupportedColumn, grouped, lists::{ConstantItem, Needs, values_of}};
+use compiler::{BestFirst, ColumnBatch, ColumnType, Condition, Conversion, ExtremeColumn, FirstKey, PipelineColumn, Scan, UnsupportedColumn, grouped, lists::{ConstantItem, Needs, values_of}};
 use content::PADDING;
 use lists::{ListBuffers, ListReader, Values};
 use metadata::{HasLevels, Metadata, Nesting, Physical, RowGroup, TAIL, footer_len};
@@ -88,7 +88,7 @@ struct InFile {
     /// Its number among all columns of the file with values.
     leaf: usize,
     physical: Physical,
-    unit: Option<TimeUnit>,
+    conversion: Option<Conversion>,
     /// Writers may declare a column as required in just those files where it has no nulls.
     optional: bool,
     /// Only for lists. The same goes for their values.
@@ -180,7 +180,7 @@ impl ParquetTable {
         for column in &files[0].metadata.columns {
             let in_file = |file: &ParquetFile| {
                 let same = file.metadata.columns.iter().find(|c| c.name == column.name && c.ty == column.ty)?;
-                Some(InFile { leaf: same.leaf, physical: same.physical, unit: same.unit, optional: same.optional, nesting: same.nesting.clone() })
+                Some(InFile { leaf: same.leaf, physical: same.physical, conversion: same.conversion, optional: same.optional, nesting: same.nesting.clone() })
             };
             let name = column.name.clone();
             match (column.ty, files.iter().map(in_file).collect()) {
@@ -469,14 +469,14 @@ impl ParquetTable {
                     };
                     Values::Text(Box::new(TextReader::new(false, pages, text, vec![output], memory)))
                 } else {
-                    Values::Numbers(Box::new(ColumnReader::new(of.stored(), in_file.physical, in_file.unit, false, pages, numbers, memory)))
+                    Values::Numbers(Box::new(ColumnReader::new(of.stored(), in_file.physical, in_file.conversion, false, pages, numbers, memory)))
                 };
                 ReaderKind::Lists(Box::new(ListReader::new(column.ty, nesting, values, lists, needs, columns, outputs, memory)))
             } else if column.ty.is_text() {
                 ReaderKind::Text(Box::new(TextReader::new(in_file.optional, pages, text, outputs_of(columns, outputs), memory)))
             } else {
-                let InFile { physical, unit, optional, .. } = *in_file;
-                ReaderKind::Numbers(Box::new(ColumnReader::new(column.ty.stored(), physical, unit, optional, pages, numbers, memory)))
+                let InFile { physical, conversion, optional, .. } = *in_file;
+                ReaderKind::Numbers(Box::new(ColumnReader::new(column.ty.stored(), physical, conversion, optional, pages, numbers, memory)))
             };
             readers.push(Reader { kind, next: 0, place });
         }

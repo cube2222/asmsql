@@ -134,7 +134,7 @@ pub fn integers<S: OfValues>(ty: Type) -> Function {
     source.into_function()
 }
 
-/// The next value if it's a whole number, with 32 or 64 bits.
+/// The next value if it's a whole number, with 32 or 64 bits. For one without a sign, everything from 2^63 on is unusual, and so are negative ones, which are an error.
 pub fn integer(source: &mut impl Source, at: Val<P>, ty: Type) {
     let f = source.f();
     let (long, finish) = (f.label(), f.label());
@@ -153,8 +153,13 @@ pub fn integer(source: &mut impl Source, at: Val<P>, ty: Type) {
     f.branch_x_imm(count, Cond::Eq, 64, long);
 
     f.place(finish);
-    let value = f.negate_if_x(number, negative);
+    let mut value = f.negate_if_x(number, negative);
     let mut is_usual = f.get(is_number);
+    if ty == Type::UInt64 {
+        let first = f.constant::<X>(1 << 63);
+        let is_negative = f.lsr_x(value, 63);
+        (value, is_usual) = (f.eor_x(value, first), f.bic_x(is_usual, is_negative));
+    }
     if ty == Type::Int32 {
         let largest = f.constant::<X>(i32::MAX as u64);
         let largest = f.add_x(largest, negative);

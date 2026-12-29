@@ -1,7 +1,7 @@
 //! What values mean, and how they are stored.
 
 use super::Bounds;
-use crate::{Zone, calendar};
+use crate::{Zone, calendar, unsigned};
 use backend::floats::{narrowed, widened};
 use std::{fmt, sync::Mutex};
 
@@ -56,6 +56,8 @@ pub enum Type {
     Boolean,
     Int32,
     Int64,
+    /// A number without a sign, minus 2^63. So the smallest number stands for 0, and they are in the same order. What calculates with them is in `front_end/unsigned.rs`.
+    UInt64,
     /// The number of days since 1970-01-01.
     Date,
     /// The number of microseconds since then, without a time zone.
@@ -107,7 +109,7 @@ impl Type {
         match self {
             Type::Boolean | Type::Int32 | Type::Date | Type::Float32 => ColumnType::Int32,
             Type::Decimal { digits, .. } if digits <= 9 => ColumnType::Int32,
-            Type::Int64 | Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_) | Type::Time | Type::TimeNs | Type::Decimal { .. } | Type::Float64 => ColumnType::Int64,
+            Type::Int64 | Type::UInt64 | Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_) | Type::Time | Type::TimeNs | Type::Decimal { .. } | Type::Float64 => ColumnType::Int64,
             Type::Interval(kind) if kind != IntervalKind::Parts => ColumnType::Int64,
             Type::Text | Type::Json | Type::List(_) | Type::Interval(_) | Type::LargeDecimal { .. } => ColumnType::Text,
         }
@@ -226,6 +228,7 @@ impl fmt::Display for Type {
             Type::Boolean => write!(f, "BOOLEAN"),
             Type::Int32 => write!(f, "INTEGER"),
             Type::Int64 => write!(f, "BIGINT"),
+            Type::UInt64 => write!(f, "UBIGINT"),
             Type::Date => write!(f, "DATE"),
             Type::Timestamp => write!(f, "TIMESTAMP"),
             Type::TimestampNs => write!(f, "TIMESTAMP_NS"),
@@ -273,6 +276,7 @@ pub fn converted(value: i64, from: Type, to: Type) -> Option<i64> {
     let bits = match from {
         Type::Float32 => widened(value as u32),
         Type::Float64 => value as u64,
+        Type::UInt64 => (unsigned(value) as f64).to_bits(),
         _ => (value as f64 / power_of_ten(from.scale())).to_bits(),
     };
     let float = f64::from_bits(bits);
@@ -281,6 +285,10 @@ pub fn converted(value: i64, from: Type, to: Type) -> Option<i64> {
         Type::Float32 => {
             let result = narrowed(bits) as i32;
             (!f32::from_bits(result as u32).is_infinite() || float.is_infinite()).then_some(result as i64)
+        }
+        Type::UInt64 => {
+            let rounded = float.round_ties_even();
+            (0.0..2f64.powi(64)).contains(&rounded).then_some(rounded as u64 as i64 ^ i64::MIN)
         }
         _ => {
             let is_decimal = matches!(to, Type::Decimal { .. });

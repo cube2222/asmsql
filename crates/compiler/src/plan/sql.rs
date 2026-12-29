@@ -48,6 +48,7 @@ impl Expr {
         let function = |name: &str, values: &[Expr]| format!("{name}({})", values.iter().map(of).collect::<Vec<_>>().join(", "));
         match &self.kind {
             ExprKind::Column(number) => column(*number),
+            ExprKind::InBits { value, each } => format!("{}({})", if *each == 4 { "to_hex" } else { "to_binary" }, of(value)),
             ExprKind::Rest(value) | ExprKind::Parsed { value, .. } | ExprKind::Padded { value, .. } | ExprKind::Cast(value) | ExprKind::FloatOrder(value) | ExprKind::FromFloatOrder(value) => of(value),
             ExprKind::OfText { function, value } => of_text(function, value, column),
             ExprKind::Constant(number) => constant(*number, self.ty),

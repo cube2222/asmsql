@@ -30,6 +30,7 @@ mod subqueries;
 mod tables;
 mod types;
 mod unnest;
+mod unsigned;
 mod values;
 mod walk;
 mod windows;
@@ -1501,7 +1502,7 @@ mod tests {
             "select max(cast(large as date)) from ints",
             "select sum(a) from ints where d > 1e0",
             "select sum(a) from ints where (a > 1) = 1e0",
-            "select sum(a + 9223372036854775808) from ints",
+            "select sum(a + 18446744073709551616) from ints",
             "select sum(a + 0.0000000000000000000000000000000000000001) from ints",
             "select sum(a) from ints where a < 0.0000000000000000000000000000000000000001",
             "select sum(a + (a > 1)) from ints",

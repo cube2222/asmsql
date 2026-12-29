@@ -1,6 +1,6 @@
 //! Whole numbers: types that are stored as larger ones, and what's about single bits.
 
-use super::{types::{self, compare, constant, is_null, unless}, unsupported};
+use super::{types::{self, compare, constant, is_null, unless}, unsigned, unsupported};
 use crate::{Arithmetic, Bounds, Comparison, Expr, Result, Type};
 use sqlparser::ast::DataType;
 
@@ -42,9 +42,19 @@ impl Small {
     }
 }
 
+/// If it's one of the names for `UBIGINT`.
+pub fn is_unsigned(ty: &DataType) -> bool {
+    ["UBIGINT", "UINT64", "BIGINT UNSIGNED"].contains(&&ty.to_string().to_uppercase()[..])
+}
+
 /// `&`, `|`, `xor`, `<<` or `>>`.
 pub fn of_bits(op: Arithmetic, left: Expr, right: Expr) -> Result<Expr> {
     check([&left, &right])?;
+    let is_shift = matches!(op, Arithmetic::ShiftLeft | Arithmetic::ShiftRight);
+    let right = if is_shift && right.ty == Type::UInt64 { types::cast(right, Type::Int64)? } else { right };
+    if [left.ty, right.ty].contains(&Type::UInt64) {
+        return unsigned::calculated_bits(op, left, right);
+    }
     let is_large = |side: &Expr| side.ty == Type::Int64 && !is_null(side);
     let ty = match op {
         // As for any other calculation, bits that don't fit are an error. With 64 of them, that's rare.
@@ -64,6 +74,9 @@ pub fn of_bits(op: Arithmetic, left: Expr, right: Expr) -> Result<Expr> {
 /// `~`
 pub fn flipped(value: Expr) -> Result<Expr> {
     check([&value])?;
+    if value.ty == Type::UInt64 {
+        return Ok(unsigned::flipped(value));
+    }
     let ty = value.ty;
     Ok(types::calculation(Arithmetic::Subtract, Expr::constant(-1, ty), value, ty))
 }
@@ -71,7 +84,11 @@ pub fn flipped(value: Expr) -> Result<Expr> {
 /// `bit_count`. A negative number has as many bits as its type.
 pub fn count_bits(value: Expr) -> Result<Expr> {
     check([&value])?;
-    let bits = if value.ty == Type::Int32 { types::calculation(Arithmetic::And, value, types::long(u32::MAX as i64), Type::Int64) } else { value };
+    let bits = match value.ty {
+        Type::Int32 => types::calculation(Arithmetic::And, value, types::long(u32::MAX as i64), Type::Int64),
+        Type::UInt64 => unsigned::bits(value),
+        _ => value,
+    };
     Ok(match constant(&bits) {
         Some(bits) => Expr::constant(bits.count_ones() as i64, Type::Int32),
         None if is_null(&bits) => Expr::null(Type::Int32),
@@ -79,8 +96,15 @@ pub fn count_bits(value: Expr) -> Result<Expr> {
     })
 }
 
+/// `to_hex` and `to_binary`, with a digit for each 4 bits or for every single one. As in DuckDB and DataFusion, a negative number has all 64 bits.
+pub fn as_digits(value: Expr, each: u8) -> Result<Expr> {
+    check([&value])?;
+    let bits = if value.ty == Type::UInt64 { unsigned::bits(value) } else { value };
+    Ok(Expr::in_bits(bits, each))
+}
+
 fn check<const N: usize>(sides: [&Expr; N]) -> Result<()> {
-    match sides.into_iter().find(|side| !is_null(side) && !matches!(side.ty, Type::Int32 | Type::Int64)) {
+    match sides.into_iter().find(|side| !is_null(side) && !matches!(side.ty, Type::Int32 | Type::Int64 | Type::UInt64)) {
         Some(other) => unsupported(format!("the bits of {}", other.ty)),
         None => Ok(()),
     }

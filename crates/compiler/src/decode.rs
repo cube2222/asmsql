@@ -24,8 +24,8 @@ pub enum Decoder {
     Narrow,
     /// Integers with 32 bits as ones with 64. `extra` isn't used.
     Widen,
-    /// Turns timestamps with other units into microseconds since 1970. `extra` isn't used.
-    Timestamps(TimeUnit),
+    /// Turns numbers that mean something else into the ones that we store. `extra` isn't used.
+    Convert(Conversion),
     /// Moves values to the rows that aren't null, and writes 0 for the others. `extra` is a bitmap
     /// of the rows that aren't null.
     Expand { ty: ColumnType },
@@ -34,6 +34,17 @@ pub enum Decoder {
     /// Puts together values whose bytes are in different places: the first ones of all values, then all second ones, and
     /// so on. `extra` has the distance between these, as 64 bits.
     Split { ty: ColumnType },
+}
+
+/// What a number in a file means, if that's not the same as the number in memory. Both have 64 bits, apart from [`TimeUnit::Julian`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Conversion {
+    /// Microseconds since 1970, or since midnight.
+    Time(TimeUnit),
+    /// The low half is a number without a sign.
+    Unsigned32,
+    /// All of it is one, for a [`Type::UInt64`](crate::Type::UInt64).
+    Unsigned64,
 }
 
 /// How timestamps and times of a day are stored, if it's not as a number of microseconds.
@@ -67,7 +78,7 @@ pub struct DeltaState {
 }
 
 impl Decoder {
-    pub const COUNT: usize = 3 * (Self::OTHERS + 5);
+    pub const COUNT: usize = 3 * (Self::OTHERS + 6);
     /// The first number after those that depend on a size.
     const OTHERS: usize = (MAX_CODE_WIDTH + 1) + 65 + (MAX_DECIMAL_BYTES + 1);
 
@@ -84,7 +95,14 @@ impl Decoder {
             Decoder::Expand { ty } => (ty, Self::OTHERS + 1),
             Decoder::Gather { ty } => (ty, Self::OTHERS + 2),
             Decoder::Split { ty } => (ty, Self::OTHERS + 3),
-            Decoder::Timestamps(unit) => return (Self::OTHERS + 4) * 3 + unit as usize,
+            Decoder::Convert(conversion) => {
+                let number = match conversion {
+                    Conversion::Time(unit) => unit as usize,
+                    Conversion::Unsigned32 => 3,
+                    Conversion::Unsigned64 => 4,
+                };
+                return (Self::OTHERS + 4) * 3 + number;
+            }
         };
         kind * 3 + ty as usize
     }
@@ -159,10 +177,13 @@ impl Decoder {
                     advance(f, out, 64);
                 });
             }
-            Decoder::Timestamps(unit) => {
+            Decoder::Convert(conversion) => {
                 repeat(&mut f, groups, |f| {
-                    timestamps(f, unit, input, out);
-                    advance(f, input, if unit == TimeUnit::Julian { LARGEST_GROUP } else { 64 });
+                    match conversion {
+                        Conversion::Time(unit) => timestamps(f, unit, input, out),
+                        Conversion::Unsigned32 | Conversion::Unsigned64 => unsigned(f, conversion, input, out),
+                    }
+                    advance(f, input, if conversion == Conversion::Time(TimeUnit::Julian) { LARGEST_GROUP } else { 64 });
                     advance(f, out, 64);
                 });
             }
@@ -397,6 +418,22 @@ fn delta64(f: &mut Builder, width: usize, input: Var<P>, min: Var<D2>, next: Var
     });
     f.stp_q(values[0], values[1], out, 0);
     f.stp_q(values[2], values[3], out, 32);
+}
+
+fn unsigned(f: &mut Builder, conversion: Conversion, input: Var<P>, out: Var<P>) {
+    for offset in [0, 32] {
+        let (a, b) = f.ldp_q(input, offset);
+        let [a, b]: [Val<D2>; 2] = [a, b].map(|values| {
+            if conversion == Conversion::Unsigned32 {
+                let low = f.constant::<D2>([u32::MAX as u64; 2]);
+                f.and(values.cast(), low)
+            } else {
+                let first = f.constant::<D2>([1 << 63; 2]);
+                f.eor(values.cast(), first)
+            }
+        });
+        f.stp_q(a, b, out, offset);
+    }
 }
 
 fn timestamps(f: &mut Builder, unit: TimeUnit, input: Var<P>, out: Var<P>) {

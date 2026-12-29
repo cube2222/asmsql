@@ -20,7 +20,7 @@
 //! If something isn't possible yet, nothing changes, and then it's an error if a number doesn't fit.
 
 use super::Planner;
-use crate::{Aggregate, Arithmetic, Bounds, Comparison, Error, Expr, ExprKind, Facts, FrameEnd, Origin, Plan, Query, Result, RowFunction, Side, Type, WindowFunction, WindowValue, large::PIECES, plan::columns_of_keys};
+use crate::{Aggregate, Arithmetic, Bounds, Column, Comparison, Error, Expr, ExprKind, Facts, FrameEnd, Origin, Plan, Query, Result, RowFunction, Side, Type, WindowFunction, WindowValue, large::PIECES, plan::columns_of_keys, unsigned};
 use std::{cell::Cell, collections::{BTreeMap, HashMap}};
 
 /// What stands for some columns now: the same ones with another type, or something that's calculated from others.
@@ -29,7 +29,7 @@ type Changed = BTreeMap<usize, Expr>;
 /// Columns of a table that have another type than before.
 type Types = BTreeMap<usize, Type>;
 
-/// How far from 0 something can be.
+/// How far from 0 something can be. For a `UBIGINT`, that's about the number, and not about what's stored for it.
 #[derive(Clone, Copy)]
 struct Size {
     /// A single value.
@@ -55,7 +55,7 @@ pub enum Overflowed {
 /// What has 128 bits.
 struct Deciding<'a> {
     /// What's known about the columns of the tables, and how many rows the largest of these has.
-    known: &'a [Bounds],
+    known: &'a [Column],
     rows: u128,
     /// What didn't fit already.
     overflowed: Overflowed,
@@ -82,7 +82,7 @@ impl Planner<'_> {
             }
         }
         let rows = exact.tables().into_iter().map(|(_, facts)| facts.most_rows).max().unwrap_or(0);
-        let known = &exact.bounds_of_tables();
+        let known = &exact.known_columns();
         // If something can't be calculated from the larger values, larger sums alone may still be enough.
         let enlarged = [false, true].into_iter().find_map(|only_sums| {
             let deciding = Deciding { known, rows: rows as u128, overflowed: self.states[number].overflowed, all: self.options.only_large_decimals, only_sums, is_changed: Cell::new(false) };
@@ -276,7 +276,7 @@ impl Plan {
     /// Also returns which columns of the result have another type. `None` if something isn't possible with 128 bits yet.
     fn enlarged(&self, source: Plan, mut changed: Changed, deciding: Option<&Deciding>) -> Option<(Plan, Types)> {
         let mut rows = deciding.map_or(0, |deciding| deciding.rows);
-        let mut sizes: Sizes = deciding.map_or(vec![], |deciding| deciding.known.iter().map(|bounds| Some(Size::of_row(bounds.min.unsigned_abs().max(bounds.max.unsigned_abs()), rows))).collect());
+        let mut sizes: Sizes = deciding.map_or(vec![], |deciding| deciding.known.iter().map(|column| Some(Size::within(column.bounds, column.ty, rows))).collect());
         let mut plan = match source {
             Plan::Join { inputs, tree } => {
                 let enlarging = Enlarging { sizes, rows, deciding, ..Enlarging::new(&changed) };
@@ -425,6 +425,11 @@ impl Size {
         Size { value: value as u128, total: (value as u128).saturating_mul(rows), is_of_row: true }
     }
 
+    /// The same if it's within these bounds.
+    fn within(Bounds { min, max, .. }: Bounds, ty: Type, rows: u128) -> Size {
+        Size::of_row(if ty == Type::UInt64 { unsigned(max) } else { min.unsigned_abs().max(max.unsigned_abs()) }, rows)
+    }
+
     /// If each of so many rows can have the same value.
     fn repeated(value: u128, rows: u128) -> Size {
         Size { value, total: value.saturating_mul(rows), is_of_row: false }
@@ -435,8 +440,12 @@ impl Size {
         let of = |expr: &Expr| Size::of(expr, columns, rows);
         match &expr.kind {
             ExprKind::Column(number) => columns.get(*number).copied().flatten(),
-            ExprKind::Constant(number) => Some(Size::of_row(number.unsigned_abs(), rows)),
+            ExprKind::Constant(number) => Some(Size::within(Bounds::constant(*number), expr.ty, rows)),
             ExprKind::Null => Some(Size::of_row(0, rows)),
+            // What's stored for a `UBIGINT` is 2^63 smaller. These two only go from one to the other.
+            ExprKind::Arithmetic { op: Arithmetic::Subtract, left, right } if right.kind == ExprKind::Constant(i64::MIN) && let ExprKind::Cast(value) = &left.kind && value.ty == Type::UInt64 => of(value),
+            ExprKind::Arithmetic { op: Arithmetic::Add, left, right } if right.kind == ExprKind::Constant(i64::MIN) && expr.ty == Type::UInt64 => of(left),
+            ExprKind::Cast(value) if (value.ty == Type::UInt64) != (expr.ty == Type::UInt64) => Some(Size::within(Bounds::ANY, expr.ty, rows)),
             ExprKind::Cast(value) | ExprKind::Abs(value) => of(value),
             ExprKind::Case { then: left, otherwise: right, .. } | ExprKind::Extreme { left, right, .. } => {
                 let (left, right) = (of(left)?, of(right)?);
@@ -492,7 +501,8 @@ impl<'a> Enlarging<'a> {
     /// Of an aggregate as it was before.
     fn size_of(&self, aggregate: &Aggregate) -> Option<Size> {
         let of = aggregate.value().and_then(|value| self.size(value));
-        match aggregate {
+        // Different values are at most as many.
+        match if let Aggregate::Distinct(of) = aggregate { of } else { aggregate } {
             Aggregate::Min(_) | Aggregate::Max(_) => of,
             Aggregate::CountRows | Aggregate::Count(_) => Some(Size { value: self.rows, total: self.rows, is_of_row: false }),
             _ => small_sum(aggregate).and(of).map(|of| Size { value: of.total, total: of.total, is_of_row: false }),

@@ -218,7 +218,7 @@ impl Steps {
             ExprKind::Null => self.add_bounded(Bounds::NULL, |out| Step::Null { out }),
             ExprKind::Unknown => unreachable!("it would have to run first"),
             ExprKind::LargeConstant(_) => unreachable!("the planner has replaced it"),
-            ExprKind::Padded { .. } => unreachable!("it's a part of a text"),
+            ExprKind::Padded { .. } | ExprKind::InBits { .. } => unreachable!("it's a part of a text"),
             ExprKind::Case { condition, then, otherwise } => {
                 if !has_no_table && let Some((number, cases)) = Cases::of(expr) {
                     let number = self.expression(number, column);
@@ -246,11 +246,13 @@ impl Steps {
                 let [high, low] = [1, 2].map(|start| {
                     let first = (self.constant(start, Type::Int32), ColumnType::Int32);
                     let of = [first].into_iter().chain(of.iter().copied()).collect();
-                    self.add_bounded(Bounds::new(0, i32::MAX as i64), |out| Step::Hash { out, of, hashing: Hashing { seed: 0, mask: i32::MAX as u32 } })
+                    self.add_bounded(Bounds::new(0, u32::MAX as i64), |out| Step::Hash { out, of, hashing: Hashing { seed: 0, mask: u32::MAX } })
                 });
-                let shift = self.constant(1 << 31, Type::Int64);
-                let high = self.add_bounded(Bounds::new(0, (i32::MAX as i64) << 31), |out| Step::Arithmetic { out, op: Arithmetic::Multiply, left: high, right: shift, check: None });
-                self.add_bounded(Bounds::new(0, (1 << 62) - 1), |out| Step::Arithmetic { out, op: Arithmetic::Add, left: high, right: low, check: None })
+                // The result is stored as a number that's 2^63 smaller.
+                let (first, shift) = (self.constant(1 << 31, Type::Int64), self.constant(1 << 32, Type::Int64));
+                let high = self.add_bounded(Bounds::new(i32::MIN as i64, i32::MAX as i64), |out| Step::Arithmetic { out, op: Arithmetic::Subtract, left: high, right: first, check: None });
+                let high = self.add_bounded(Bounds::new(i64::MIN, (i32::MAX as i64) << 32), |out| Step::Arithmetic { out, op: Arithmetic::Multiply, left: high, right: shift, check: None });
+                self.add_bounded(Bounds::ANY, |out| Step::Arithmetic { out, op: Arithmetic::Add, left: high, right: low, check: None })
             }
             ExprKind::Extreme { largest, left, right } => {
                 let [left, right] = [left, right].map(|side| self.expression(side, column));

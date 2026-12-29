@@ -528,7 +528,10 @@ impl Generator<'_> {
                 Step::Hash { out, of, hashing } => {
                     let groups = from_fn(|g| {
                         let of: Vec<_> = of.iter().map(|(value, ty)| (values[value][g], *ty)).collect();
-                        Group { lanes: Lanes::Narrow(self.hash(&of, *hashing)), valid: None }
+                        let hash = self.hash(&of, *hashing);
+                        // If it's a number that somebody calculates with, it has no sign.
+                        let is_number = self.bounds(*out) == Bounds::new(0, u32::MAX as i64);
+                        Group { lanes: if is_number { Lanes::Wide([self.f.uxtl_2d(hash), self.f.uxtl2_2d(hash)]) } else { Lanes::Narrow(hash) }, valid: None }
                     });
                     (out, groups)
                 }

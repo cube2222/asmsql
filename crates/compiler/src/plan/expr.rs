@@ -30,6 +30,9 @@ pub enum ExprKind {
     /// is null. See [`Expr::parsed`].
     Parsed { value: Box<Expr>, error: Box<Expr> },
     Constant(i64),
+    /// A decimal constant that needs more than 64 bits, but has the type of the others. Only the front end has these, and only for the values of subqueries. The planner puts a
+    /// [large decimal](crate::large) in its place before anything else looks at it.
+    LargeConstant(i128),
     /// A constant that is text. As for a column, this also stands for the first of its two numbers.
     Text(ConstantText),
     /// The text of all of these, one right after the other. What isn't text looks as it does in a result. Null if one of them is.
@@ -550,7 +553,7 @@ impl Expr {
     /// The expressions that it's made of, one level down.
     pub fn parts(&self) -> Vec<&Expr> {
         match &self.kind {
-            ExprKind::Column(_) | ExprKind::Constant(_) | ExprKind::Text(_) | ExprKind::Null | ExprKind::Unknown | ExprKind::Place => vec![],
+            ExprKind::Column(_) | ExprKind::Constant(_) | ExprKind::LargeConstant(_) | ExprKind::Text(_) | ExprKind::Null | ExprKind::Unknown | ExprKind::Place => vec![],
             ExprKind::Concat(parts) | ExprKind::OfRow { values: parts, .. } | ExprKind::And(parts) | ExprKind::Or(parts) | ExprKind::Hash(parts) => parts.iter().collect(),
             ExprKind::Case { condition, then, otherwise } => vec![condition, then, otherwise],
             ExprKind::Arithmetic { left, right, .. } | ExprKind::Compare { left, right, .. } | ExprKind::Extreme { left, right, .. } => vec![left, right],
@@ -577,7 +580,7 @@ impl Expr {
         }
         let mut change = |part: &Expr| Box::new(change(part));
         let kind = match &self.kind {
-            ExprKind::Column(_) | ExprKind::Constant(_) | ExprKind::Text(_) | ExprKind::Null | ExprKind::Unknown | ExprKind::Place => self.kind.clone(),
+            ExprKind::Column(_) | ExprKind::Constant(_) | ExprKind::LargeConstant(_) | ExprKind::Text(_) | ExprKind::Null | ExprKind::Unknown | ExprKind::Place => self.kind.clone(),
             ExprKind::Concat(_) | ExprKind::OfRow { .. } | ExprKind::And(_) | ExprKind::Or(_) | ExprKind::Hash(_) | ExprKind::Extreme { .. } | ExprKind::EachValue { .. } => unreachable!("they are handled above"),
             ExprKind::Case { condition, then, otherwise } => {
                 ExprKind::Case { condition: change(condition), then: change(then), otherwise: change(otherwise) }
@@ -644,7 +647,7 @@ impl Expr {
             }
             ExprKind::Extreme { largest, .. } => extreme_bounds(*largest, self.ty, [bounds[0], bounds[1]]),
             ExprKind::Constant(value) => Bounds::constant(*value),
-            ExprKind::Text(_) => self.ty.limits(),
+            ExprKind::Text(_) | ExprKind::LargeConstant(_) => self.ty.limits(),
             ExprKind::Null => Bounds::NULL,
             ExprKind::Place => Bounds::new(0, LAST_PLACE),
             ExprKind::Unknown => Bounds { nullable: true, ..self.ty.limits() },

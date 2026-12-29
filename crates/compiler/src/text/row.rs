@@ -172,6 +172,7 @@ impl RowFunction {
     pub fn bounds(self) -> Bounds {
         match self {
             RowFunction::Position | RowFunction::List { kind: ListRow::Position, .. } => Bounds::new(0, i32::MAX as i64),
+            RowFunction::Large(function) => function.bounds(),
             _ => self.ty().limits(),
         }
     }
@@ -188,7 +189,7 @@ impl RowFunction {
             RowFunction::Repeat => rows.map(|row| pad::repeated(len(row, 0), row[2] as i64)).sum::<usize>() + NEW_TEXT_SLACK,
             RowFunction::Replace => rows.map(|row| longest_replaced(len(row, 0), len(row, 1), len(row, 2))).sum::<usize>() + NEW_TEXT_SLACK,
             RowFunction::List { of, kind } => kind.work_size(of, values, rows.len()),
-            RowFunction::Large(_) => rows.len() * large::LONGEST + NEW_TEXT_SLACK,
+            RowFunction::Large(function) if function.ty().is_text() => rows.len() * function.longest() + NEW_TEXT_SLACK,
             RowFunction::Interval => rows.len() * intervals::LONG + NEW_TEXT_SLACK,
             _ => 0,
         }

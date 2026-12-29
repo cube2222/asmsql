@@ -67,17 +67,31 @@ There are two kinds of decimals, and the kind is a part of the type, as for [int
 - **Q1 with prices that are 100 times as high,** which needs no larger data.
 - **Parquet files** with 19 to 38 digits, from DuckDB and PyArrow, also with broken lengths.
 
-## Results of step 1
+## What works after step 2
 
-- **Works:** sums, also of different values, with `FILTER` and with grouping sets. `+`, `-` and `*` over them, `/` and casts to floats, comparing with small ones and constants, `CASE`, `coalesce`, `IS NULL`, `min`, `max`, `count`, groups, joins and sorting by them, and passing them on to other queries. That's enough for Q1, Q11 and Q14.
-- **An error, as before:** everything else, for example windows over large sums, `round`, `abs`, casts to other types than floats, and values of a single row that need more than 64 bits within a sum. If something in a query isn't possible, its calculations stay small, and if that isn't enough, its sums do as well.
+- **Everything that works with small decimals,** with few exceptions: all calculations, rounding, casts, comparisons, aggregates, groups, joins, sorting, windows, `UNION`, `INTERSECT` and `EXCEPT`, and values of subqueries. The front end and the rules only know small decimals. Right before a query runs, one pass (`optimizer/large_decimals.rs`) replaces each operation by one that does the same with 128 bits. So `round`, `floor` and the casts needed nothing of their own.
+- **Sums of large values** become four sums, each of 32 bits of the values. These fit in 64 bits, so groups and windows calculate them as before, and a function puts them together at the end.
+- **Functions above a window** need its rows as a table. So such a query is split in two.
+- **Still an error if 64 bits aren't enough:** lists of decimals, also with `array_agg`, `median` and other quantiles, `mode`, `sum(DISTINCT x)` and `avg(DISTINCT x)` of large values, `RANGE` frames with an offset over a large key, `hash`, and recursions.
+
+## What we found out
+
 - **TPC-H and TPC-DS at scale factor 1 and 5:** only Q11 and Q14 of TPC-H have large decimals, each in a single row. In Q14, `100.00 * sum(...)` could be too large in theory. With 100 times as many rows assumed, it's Q1 as well, and no other query. All of them return the same as DuckDB.
 - **Q1 takes the same time** with prices that are 100 times as high.
 - **Nothing may conclude from the type that a decimal fits in 64 bits,** because that's only decided later (`Type::can_be_large`). The front end did at first, so `sum(p) < 100000000000000000` was false for a sum that was smaller: such a constant doesn't fit, and was replaced by the last number that does. The bounds of `round(sum(p), 1)` had the same mistake. Now such constants stay as they are, and in the bounds of these types, the first and the last number with 64 bits also stand for everything beyond them. A random test compares sums around the limits with constants around the same ones.
-- **Calculations are plain Rust so far,** one row at a time. That's fine for the few rows after a grouping. But everything else is [generated code](../clarifications.md#code-generation) in here, so these get kernels in step 3, after JSON. (Kuba, 2026-12-29)
 
 ## Steps
 
 1. Q1, and everything in the first list. That's done.
-2. The second list.
-3. The third list.
+2. The second list. Done as well.
+3. The third list. It waits until after JSON.
+
+## For step 3
+
+- **Products and other values of a single row** already become large if a query fails because of them, and then it runs again (`Overflowed::Value`). So `sum(x * y)` works, but such a query always runs twice. With statistics that make it likely, the first run could be left out.
+- **Types:** as in DuckDB, a product of two decimals with at most 18 digits has 18 digits, so it's an error if it needs more. That's a choice, and not a limit of the code (`decimal` in `front_end/types.rs`).
+- **Constants with more than 18 digits:** `Expr::for_front_end` shows how the front end can have them. It's an `ExprKind::LargeConstant` with the type of a small decimal, and `enlarge_constants` replaces it. That only runs for values of subqueries so far.
+- **Casts from text and floats** end in `Expr::parsed` and `Expr::convert`, whose kernels write 64 bits. A cast from text that's a function of its own is the shortest way.
+- **Parquet:** the reader would write a text of 12 or 17 bytes for each value of a `FIXED_LEN_BYTE_ARRAY`, see `large::to_bytes`. The order of the bytes is the same as in the file, and only the sign is flipped. If the statistics of all row groups fit in 64 bits, it's better to read the column as a small one.
+- **Generated code** comes in this step, too, as for [everything else](../clarifications.md#code-generation). (Kuba, 2026-12-29) So far, all functions in `large.rs` are plain Rust, one row at a time, because `RowFunction::generate` returns a kernel that leaves out all rows. A kernel for numbers with 12 bytes could do `+`, `-`, `*`, the pieces and putting them together, and leave the rest to Rust, as the kernel for `LIKE` does. A good case for measuring is a window over millions of groups. Nobody has tried that yet.
+- **Many groups with small sums:** the limit for a sum is the largest value times all rows. So with enough rows, a sum has 128 bits even if each group only has a few of them. If the estimates say so, it could start with 64 bits and run again if one doesn't fit.

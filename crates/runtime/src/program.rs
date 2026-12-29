@@ -325,8 +325,16 @@ fn value(rows: &Rows, wanted: Wanted, ty: Type) -> compiler::Result<Expr> {
 
 fn constant_table(Constants { rows, columns }: &Constants, facts: &Facts) -> MemoryTable {
     let column = |(values, column): (&Vec<Expr>, &compiler::Column)| {
-        let number = |value: &Expr| if let ExprKind::Constant(number) = value.kind { Some(number) } else { None };
-        let text = |value: &Expr| if let ExprKind::Text(text) = &value.kind { Some(text.bytes().to_vec()) } else { None };
+        let number = |value: &Expr| match value.kind {
+            ExprKind::Constant(number) => Some(number),
+            ExprKind::Null => None,
+            _ => unreachable!("they are constants, and not {value:?}"),
+        };
+        let text = |value: &Expr| match &value.kind {
+            ExprKind::Text(text) => Some(text.bytes().to_vec()),
+            ExprKind::Null => None,
+            _ => unreachable!("they are constants, and not {value:?}"),
+        };
         let values = match column.ty {
             ty if ty.is_text() => MemoryColumn::text_as(ty, &values.iter().map(text).collect::<Vec<_>>()),
             ty => MemoryColumn::nullable(ty, &values.iter().map(number).collect::<Vec<_>>()),

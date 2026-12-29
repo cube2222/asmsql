@@ -13,3 +13,13 @@ SELECT sum(ps_supplycost * ps_availqty) * 0.0001000000, sum(ps_supplycost * ps_a
 SELECT 100.00 * sum(CASE WHEN p_type LIKE 'PROMO%' THEN l_extendedprice * (1 - l_discount) ELSE 0 END) / sum(l_extendedprice * (1 - l_discount)) AS promo_revenue FROM lineitem JOIN part ON l_partkey = p_partkey
 ;
 SELECT flag, max(charge), min(charge), count(charge) FROM (SELECT l_returnflag AS flag, l_shipmode, sum(l_extendedprice * 1000 * (1 - l_discount) * (1 + l_tax)) AS charge FROM lineitem GROUP BY l_returnflag, l_shipmode) GROUP BY flag ORDER BY flag
+;
+SELECT l_shipmode, round(sum(l_extendedprice * 1000 * (1 - l_discount) * (1 + l_tax)), 2) AS charge, 100.0 * sum(l_extendedprice * 1000 * (1 - l_discount) * (1 + l_tax)) / sum(sum(l_extendedprice * 1000 * (1 - l_discount) * (1 + l_tax))) OVER () AS percent, rank() OVER (ORDER BY sum(l_extendedprice * 1000 * (1 - l_discount) * (1 + l_tax)) DESC) AS place FROM lineitem GROUP BY l_shipmode ORDER BY place
+;
+WITH months AS (SELECT date_trunc('month', l_shipdate) AS month, sum(l_extendedprice * 1000 * (1 - l_discount) * (1 + l_tax)) AS charge FROM lineitem GROUP BY 1) SELECT month, charge, sum(charge) OVER (ORDER BY month) AS so_far, charge - lag(charge) OVER (ORDER BY month) AS change, avg(charge) OVER (ORDER BY month ROWS 2 PRECEDING) AS smooth FROM months ORDER BY month LIMIT 30
+;
+SELECT l_returnflag, l_linestatus, sum(charge), avg(charge), max(charge), min(charge)::DECIMAL(38, 2) FROM (SELECT l_returnflag, l_linestatus, l_shipmode, sum(l_extendedprice * 1000 * (1 - l_discount) * (1 + l_tax)) AS charge FROM lineitem GROUP BY ALL) GROUP BY ROLLUP (l_returnflag, l_linestatus) ORDER BY ALL
+;
+SELECT kind, total, abs(total), total::VARCHAR FROM (SELECT 'charged' AS kind, sum(l_extendedprice * 1000 * (1 - l_discount) * (1 + l_tax)) AS total FROM lineitem UNION ALL SELECT 'discount', -sum(l_extendedprice * 1000 * l_discount * (1 + l_tax)) FROM lineitem UNION ALL SELECT 'cost', sum(ps_supplycost * ps_availqty)::DECIMAL(38, 6) FROM partsupp) ORDER BY total
+;
+SELECT s_nationkey, sum(ps_supplycost * ps_availqty) * 1000000 AS cost FROM partsupp JOIN supplier ON ps_suppkey = s_suppkey GROUP BY s_nationkey HAVING sum(ps_supplycost * ps_availqty) * 1000000 > (SELECT sum(ps_supplycost * ps_availqty) * 1000000 / 25 FROM partsupp) ORDER BY cost DESC

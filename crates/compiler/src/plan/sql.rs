@@ -6,10 +6,22 @@ use crate::{
     Case, FloatFunction, RowFunction, TextFunction, ZoneKind,
     calendar::DateFunction, from_float_order,
     intervals::{IntervalPart, simple_text},
-    large::LargeKind,
+    large::{self, LargeKind},
     lists::{ListKind, ListRow, write_list},
     printed,
 };
+
+fn sign_of(op: Arithmetic, is_float: bool) -> &'static str {
+    match op {
+        Arithmetic::Add => "+",
+        Arithmetic::Subtract => "-",
+        Arithmetic::Multiply => "*",
+        Arithmetic::Divide if is_float => "/",
+        Arithmetic::Divide | Arithmetic::Floor => "//",
+        Arithmetic::Remainder | Arithmetic::Modulo => "%",
+        Arithmetic::Power => "^",
+    }
+}
 
 /// What the columns are called.
 type Names<'a> = &'a dyn Fn(usize) -> String;
@@ -33,7 +45,9 @@ impl Expr {
             ExprKind::Rest(value) | ExprKind::Parsed { value, .. } | ExprKind::Padded { value, .. } | ExprKind::Cast(value) | ExprKind::FloatOrder(value) | ExprKind::FromFloatOrder(value) => of(value),
             ExprKind::OfText { function, value } => of_text(function, value, column),
             ExprKind::Constant(number) => constant(*number, self.ty),
+            ExprKind::LargeConstant(number) => large::printed(*number, self.ty.scale()),
             ExprKind::Text(text) => match self.ty {
+                Type::LargeDecimal { scale, .. } => large::printed(large::from_bytes(text.bytes()), scale),
                 Type::List(of) => {
                     let mut list = String::new();
                     write_list(&mut list, crate::lists::List::new(*of, text.bytes())).expect("there's always room");
@@ -58,9 +72,14 @@ impl Expr {
                 match (of.kind, &sides[..]) {
                     (LargeKind::Calculated { op, is_swapped, .. }, [first, second]) => {
                         let (left, right) = if is_swapped { (second, first) } else { (first, second) };
-                        format!("{left} {} {right}", match op { Arithmetic::Add => "+", Arithmetic::Subtract => "-", _ => "*" })
+                        format!("{left} {} {right}", sign_of(op, false))
                     }
                     (LargeKind::Float { .. }, [value]) => format!("{value}::DOUBLE"),
+                    (LargeKind::Whole, [value]) => format!("{value}::BIGINT"),
+                    (LargeKind::Text { .. }, [value]) => format!("{value}::VARCHAR"),
+                    (LargeKind::Abs { .. }, _) => function("abs", values),
+                    (LargeKind::Piece { number }, _) => function(&format!("piece_{number}"), values),
+                    (LargeKind::Pieces { .. }, _) => function("from_pieces", values),
                     (_, [value, ..]) => value.clone(),
                     _ => unreachable!("they have values"),
                 }
@@ -78,16 +97,7 @@ impl Expr {
             ExprKind::Extreme { largest, left, right } => format!("{}({}, {})", if *largest { "greatest" } else { "least" }, of(left), of(right)),
             ExprKind::Arithmetic { op, left, right } | ExprKind::FloatArithmetic { op, left, right } => {
                 let is_float = matches!(self.kind, ExprKind::FloatArithmetic { .. });
-                let sign = match op {
-                    Arithmetic::Add => "+",
-                    Arithmetic::Subtract => "-",
-                    Arithmetic::Multiply => "*",
-                    Arithmetic::Divide if is_float => "/",
-                    Arithmetic::Divide | Arithmetic::Floor => "//",
-                    Arithmetic::Remainder | Arithmetic::Modulo => "%",
-                    Arithmetic::Power => "^",
-                };
-                format!("{} {sign} {}", left.within(column), right.within(column))
+                format!("{} {} {}", left.within(column), sign_of(*op, is_float), right.within(column))
             }
             ExprKind::OfDate { function, value } => match function {
                 DateFunction::StartOfMonth => format!("date_trunc('month', {})", of(value)),

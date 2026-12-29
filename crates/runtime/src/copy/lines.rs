@@ -1,9 +1,9 @@
 //! Collects the lines that a query returns, and writes them in order.
 
-use super::{Copy, RowWriter, Target, in_order::{Consumer, InOrder}, partitions::{Clustered, PartitionReader}};
+use super::{Copy, RowWriter, Target, compressed::{self, CompressedFiles, Part}, in_order::{Consumer, InOrder}, jobs::Jobs, partitions::{Clustered, PartitionReader}};
 use crate::{Result, limit::Reservation, schedule::{Cancel, Stop}};
 use compiler::{OutputColumn, Text};
-use std::{mem::{replace, take}, ops::Range};
+use std::{mem::{replace, take}, ops::Range, sync::Arc};
 
 /// Blocks that are smaller than that are written together.
 const SMALL: usize = 1 << 18;
@@ -12,7 +12,11 @@ const SMALL: usize = 1 << 18;
 pub struct Lines<'a> {
     copy: &'a Copy<'a>,
     blocks: InOrder<Written<'a>>,
+    /// If they have to be compressed before they are written.
+    parts: Option<Arc<Parts<'a>>>,
 }
+
+type Parts<'a> = Jobs<Part, CompressedFiles<'a>>;
 
 /// Several lines, one after the other.
 #[derive(Default)]
@@ -36,12 +40,14 @@ struct Written<'a> {
     waiting: usize,
     most_waiting: usize,
     reservation: Reservation<'a>,
+    /// See [`Lines::parts`].
+    parts: Option<Arc<Parts<'a>>>,
 }
 
 impl<'a> Written<'a> {
-    fn new(copy: &'a Copy<'a>) -> Result<Self> {
+    fn new(copy: &'a Copy<'a>, parts: Option<Arc<Parts<'a>>>) -> Result<Self> {
         copy.files.lock().unwrap().start_again()?;
-        let mut written = Written { copy, needed: 0..usize::MAX, rows: 0, small: vec![], waiting: 0, most_waiting: copy.most_waiting(), reservation: copy.memory.nothing() };
+        let mut written = Written { copy, needed: 0..usize::MAX, rows: 0, small: vec![], waiting: 0, most_waiting: copy.most_waiting(), reservation: copy.memory.nothing(), parts };
         // A single file is there in any case.
         if !copy.has_partitions() {
             written.add(0, &[])?;
@@ -59,16 +65,21 @@ impl<'a> Written<'a> {
             self.waiting += start.len();
             start
         });
-        if lines.len() < SMALL {
+        if lines.len() < SMALL || self.parts.is_some() {
             small.extend_from_slice(lines);
             self.waiting += lines.len();
         }
-        if small.len() >= SMALL || lines.len() >= SMALL {
+        if let Some(parts) = &self.parts {
+            if small.len() >= self.copy.options.compressed {
+                self.waiting -= small.len();
+                parts.add(Part { file: number, lines: take(small) });
+            }
+        } else if small.len() >= SMALL || lines.len() >= SMALL {
             self.copy.write(number, small)?;
             self.waiting -= small.len();
             small.clear();
         }
-        if lines.len() >= SMALL {
+        if lines.len() >= SMALL && self.parts.is_none() {
             self.copy.write(number, lines)?;
         }
         if self.waiting > self.most_waiting {
@@ -81,9 +92,10 @@ impl<'a> Written<'a> {
     /// Writes what's left of all files.
     fn write_all(&mut self) -> Result<()> {
         for (number, small) in self.small.iter_mut().enumerate() {
-            if let Some(small) = small.as_mut().filter(|small| !small.is_empty()) {
-                self.copy.write(number, small)?;
-                *small = vec![];
+            let Some(small) = small.as_mut().filter(|small| !small.is_empty()) else { continue };
+            match &self.parts {
+                Some(parts) => parts.add(Part { file: number, lines: take(small) }),
+                None => self.copy.write(number, &take(small))?,
             }
         }
         self.waiting = 0;
@@ -93,6 +105,10 @@ impl<'a> Written<'a> {
 
     /// Returns how many rows there are.
     fn finish(mut self) -> Result<usize> {
+        // An empty file isn't a compressed one, so there's always something to compress.
+        if let Some(parts) = &self.parts && self.rows == 0 && !self.copy.has_partitions() {
+            parts.add(Part { file: 0, lines: take(self.small[0].as_mut().expect("it's there from the start")) });
+        }
         self.write_all()?;
         Ok(self.rows.min(self.needed.end).saturating_sub(self.needed.start))
     }
@@ -120,13 +136,36 @@ impl<'a> Consumer for Written<'a> {
 impl<'a> Lines<'a> {
     /// If there are rows from before in the file, they are gone.
     pub fn new(copy: &'a Copy<'a>) -> Result<Self> {
-        Ok(Lines { copy, blocks: InOrder::new(Written::new(copy)?, copy.most_waiting()) })
+        let parts = copy.compresses().then(|| Arc::new(Jobs::new(CompressedFiles::new(copy), copy.most_waiting() / 2)));
+        Ok(Lines { copy, blocks: InOrder::new(Written::new(copy, parts.clone())?, copy.most_waiting()), parts })
+    }
+}
+
+impl<'a> Lines<'a> {
+    /// Compresses parts for as long as there are some.
+    fn compress(&self, stop: &Stop) -> Result<()> {
+        self.parts.as_ref().map_or(Ok(()), |parts| parts.work(stop, |part| compressed::compress(self.copy, part)))
+    }
+
+    /// Before a thread makes more of a part of the table. Compressing is better than waiting.
+    fn wait(&self, part: usize, stop: &Stop) -> Result<()> {
+        let has_work = || self.parts.as_ref().is_some_and(|parts| !parts.is_empty());
+        loop {
+            self.compress(stop)?;
+            self.blocks.wait(part, || stop.is_stopped() || has_work());
+            if stop.is_stopped() || !has_work() {
+                return Ok(());
+            }
+        }
     }
 }
 
 impl Target for Lines<'_> {
     fn start_again(&self) -> Result<()> {
-        self.blocks.start_again(Written::new(self.copy)?);
+        if let Some(parts) = &self.parts {
+            parts.start_again(CompressedFiles::new(self.copy));
+        }
+        self.blocks.start_again(Written::new(self.copy, self.parts.clone())?);
         Ok(())
     }
 
@@ -143,8 +182,14 @@ impl Target for Lines<'_> {
         Box::new(LineWriter { to: self, stop, needs_ends: are_some || partitions.is_some(), partitions, part: 0, block: Block::default(), usual: 0, reservation: self.copy.memory.nothing() })
     }
 
-    fn finish(self: Box<Self>, _: &Cancel) -> Result<usize> {
-        self.blocks.finish()?.finish()
+    fn finish(self: Box<Self>, cancel: &Cancel) -> Result<usize> {
+        let Lines { copy, blocks, parts } = *self;
+        let rows = blocks.finish()?.finish()?;
+        if let Some(parts) = parts {
+            let parts = Arc::into_inner(parts).expect("whoever adds something is gone");
+            parts.finish(copy.threads, cancel, |part| compressed::compress(copy, part))?.finish()?;
+        }
+        Ok(rows)
     }
 }
 
@@ -234,14 +279,15 @@ impl RowWriter for LineWriter<'_, '_> {
         }
         if bytes.len() >= self.to.copy.options.block && let Some((block, size)) = self.take_block() {
             self.to.blocks.add(self.part, block, size)?;
-            self.to.blocks.wait(self.part, || self.stop.is_stopped());
+            self.to.wait(self.part, &self.stop)?;
         }
         Ok(())
     }
 
     fn end_part(&mut self) -> Result<()> {
         let last = self.take_block();
-        self.to.blocks.end(self.part, last)
+        self.to.blocks.end(self.part, last)?;
+        self.to.compress(&self.stop)
     }
 
     fn pass_on_rest(&mut self) -> Result<()> {

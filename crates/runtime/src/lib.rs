@@ -10,6 +10,7 @@ mod bound;
 mod broken;
 mod choice;
 mod chosen;
+mod compress;
 mod copy;
 mod each_value;
 mod describe;

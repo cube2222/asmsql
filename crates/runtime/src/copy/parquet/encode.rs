@@ -11,8 +11,8 @@ use super::{
     snappy,
     thrift::Struct,
 };
-use crate::{broken::fail, sink::BATCH};
-use compiler::{DAY, ParquetOptions, Type, intervals, large, lists::{Item, List}, parts_of_interval, unsigned};
+use crate::{broken::fail, compress::zstd, sink::BATCH};
+use compiler::{Compression, DAY, Type, intervals, large, lists::{Item, List}, parts_of_interval, unsigned};
 use std::{mem::take, ops::Range};
 
 /// How many rows a page has, unless they are long. Readers can skip pages on their own, and a batch of ours never is in two of them.
@@ -35,6 +35,7 @@ const RLE: i32 = 3;
 const RLE_DICTIONARY: i32 = 8;
 const UNCOMPRESSED: i32 = 0;
 const SNAPPY: i32 = 1;
+const ZSTD: i32 = 6;
 const DATA_PAGE: i32 = 0;
 const DICTIONARY_PAGE: i32 = 2;
 
@@ -61,10 +62,10 @@ struct Leaf {
     count: usize,
 }
 
-pub fn row_group(fields: &[Field], pieces: &[(&Piece, Range<usize>)], options: &ParquetOptions) -> Encoded {
+pub fn row_group(fields: &[Field], pieces: &[(&Piece, Range<usize>)], compression: Compression) -> Encoded {
     let rows = pieces.iter().map(|(_, rows)| rows.len()).sum();
     let mut bytes = vec![];
-    let columns = fields.iter().enumerate().map(|(number, field)| Leaf::new(field, Column::gather(pieces, number), rows).encode(options, &mut bytes));
+    let columns = fields.iter().enumerate().map(|(number, field)| Leaf::new(field, Column::gather(pieces, number), rows).encode(compression, &mut bytes));
     let (columns, are_texts) = columns.unzip();
     Encoded { bytes, group: RowGroup { rows, start: 0, columns }, are_texts }
 }
@@ -175,7 +176,7 @@ impl Leaf {
     }
 
     /// Adds the column to `out`. Also returns whether it's valid text.
-    fn encode(mut self, options: &ParquetOptions, out: &mut Vec<u8>) -> (ColumnChunk, bool) {
+    fn encode(mut self, compression: Compression, out: &mut Vec<u8>) -> (ColumnChunk, bool) {
         let bounds = Bounds::of(&self.values, self.ty, self.physical);
         let dictionary = self.dictionary(&bounds);
         if dictionary.is_none() {
@@ -218,17 +219,15 @@ impl Leaf {
         let start = out.len();
         // The largest page decides for all of them.
         let largest = pages.iter_mut().max_by_key(|page| page.body.len()).expect("there's at least one");
-        let is_compressed = options.is_compressed && {
-            let mut compressed = vec![];
-            snappy::compress(&mut largest.body, &mut compressed);
-            compressed.len() < largest.body.len() / 16 * 15
-        };
+        let mut compressed = vec![];
+        compress(compression, &mut largest.body, &mut compressed);
+        let compression = if compressed.len() < largest.body.len() / 16 * 15 { compression } else { Compression::None };
         let (mut uncompressed, mut first_page) = (0, None);
         for page in &mut pages {
             if !page.is_dictionary {
                 first_page.get_or_insert(out.len());
             }
-            uncompressed += page.write(dictionary.is_some(), is_compressed, out);
+            uncompressed += page.write(dictionary.is_some(), compression, out);
         }
         let null_count = self.count - self.values.len();
         let statistics = Struct::default().long(3, null_count as i64).maybe(statistics, |all, Written { min, max }| {
@@ -241,7 +240,12 @@ impl Leaf {
         });
         let chunk = ColumnChunk {
             encodings: if dictionary.is_some() { vec![PLAIN, RLE, RLE_DICTIONARY] } else { vec![PLAIN, RLE] },
-            codec: if is_compressed { SNAPPY } else { UNCOMPRESSED },
+            codec: match compression {
+                Compression::None => UNCOMPRESSED,
+                Compression::Snappy => SNAPPY,
+                Compression::Zstd => ZSTD,
+                Compression::Gzip => unreachable!("that's only for lines"),
+            },
             values: self.count,
             uncompressed,
             compressed: out.len() - start,
@@ -349,6 +353,15 @@ fn add_levels(levels: Option<&[u8]>, count: usize, most: u8, out: &mut Vec<u8>) 
     out[start..start + 4].copy_from_slice(&len.to_le_bytes());
 }
 
+/// Without compression, nothing is added to `out`. The input only needs to be changed to have some room after its end.
+fn compress(compression: Compression, input: &mut Vec<u8>, out: &mut Vec<u8>) {
+    match compression {
+        Compression::Snappy => snappy::compress(input, out),
+        Compression::Zstd => zstd::compress(input, out),
+        Compression::None | Compression::Gzip => {}
+    }
+}
+
 struct Page {
     values: usize,
     is_dictionary: bool,
@@ -357,14 +370,10 @@ struct Page {
 
 impl Page {
     /// Returns how many bytes it would have without compression.
-    fn write(&mut self, has_dictionary: bool, is_compressed: bool, out: &mut Vec<u8>) -> usize {
+    fn write(&mut self, has_dictionary: bool, compression: Compression, out: &mut Vec<u8>) -> usize {
         let mut compressed = vec![];
-        let body = if is_compressed {
-            snappy::compress(&mut self.body, &mut compressed);
-            &compressed
-        } else {
-            &self.body
-        };
+        compress(compression, &mut self.body, &mut compressed);
+        let body = if compression == Compression::None { &self.body } else { &compressed };
         // Only a single text can be that long.
         let size = |len: usize| i32::try_from(len).unwrap_or_else(|_| fail(compiler::Error::Unsupported("a text with more than 2 GB in a Parquet file".into()).into()));
         let (values, [len, stored]) = (self.values as i32, [self.body.len(), body.len()].map(size));

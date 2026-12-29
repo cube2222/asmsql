@@ -118,7 +118,7 @@ fn mistakes() {
 #[test]
 fn cancelling() {
     let directory = Directory::new("copy-partitions-cancelling");
-    let mut engine = Engine::new(Options { copy: CopyOptions { block: 100, piece: 10, waiting: 1000 }, ..options() });
+    let mut engine = Engine::new(Options { copy: CopyOptions { block: 100, piece: 10, waiting: 1000, ..Default::default() }, ..options() });
     engine.add("t", MemoryTable::new(vec![("a".into(), MemoryColumn::int64(&(0..1_000_000).collect::<Vec<_>>()))]));
     for (micros, format) in [(0, "csv"), (1000, "parquet"), (5000, "csv"), (20_000, "parquet"), (50_000, "csv")] {
         let cancel = Cancel::new();
@@ -146,7 +146,7 @@ fn random_partitions() {
         let keys = (0..rows).map(|row| (row % 50 != 7).then(|| if is_sorted { row * different / rows } else { key.below(different) } as i64)).collect();
         let mut columns = vec![TestColumn::new("id", Type::Int64, (0..rows as i64).map(Some).collect(), false), TestColumn::new("k", Type::Int64, keys, true)];
         columns.extend((0..1 + random.below(4)).map(|number| random_column(number, rows, random)));
-        let copy = CopyOptions { block: *random.pick(&[1, 1000, 1 << 20]), piece: *random.pick(&[1, 1000, 1 << 14]), waiting: *random.pick(&[0, 10_000, 64 << 20]) };
+        let copy = CopyOptions { block: *random.pick(&[1, 1000, 1 << 20]), piece: *random.pick(&[1, 1000, 1 << 14]), waiting: *random.pick(&[0, 10_000, 64 << 20]), ..Default::default() };
         let query_memory = *random.pick(&[200 << 20, 16 << 30]);
         let mut engine = Engine::new(Options { threads: 1 + random.below(6), copy, query_memory, ..options() });
         engine.add("t", table(&columns));

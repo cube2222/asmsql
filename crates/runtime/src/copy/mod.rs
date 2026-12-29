@@ -7,8 +7,10 @@
 //! For CSV and JSON, the query returns [lines](compiler::CopyTo::rows), so these only have to be put together here. For Parquet, rows become columns. If nothing sorts them,
 //! all of that happens while the query runs, and there are never more than some rows in memory.
 
+mod compressed;
 mod file;
 mod in_order;
+mod jobs;
 mod lines;
 mod parquet;
 mod partitions;
@@ -17,7 +19,7 @@ mod texts;
 pub use file::remove_unfinished;
 
 use crate::{Result, Rows, limit::QueryMemory, schedule::{Cancel, Stop, in_parallel}};
-use compiler::{CopyFormat, CopyTo, OutputColumn, PartitionBy, Type};
+use compiler::{Compression, CopyFormat, CopyTo, OutputColumn, PartitionBy, Type};
 use file::NewFiles;
 use lines::Lines;
 use parquet::RowGroups;
@@ -30,13 +32,15 @@ pub struct CopyOptions {
     pub block: usize,
     /// The same for the rows of a Parquet file.
     pub piece: usize,
+    /// How many bytes of lines are compressed at once, on their own.
+    pub compressed: usize,
     /// How many bytes may wait for being written, for each thread.
     pub waiting: usize,
 }
 
 impl Default for CopyOptions {
     fn default() -> Self {
-        CopyOptions { block: 1 << 20, piece: 1 << 14, waiting: 64 << 20 }
+        CopyOptions { block: 1 << 20, piece: 1 << 14, compressed: 1 << 20, waiting: 64 << 20 }
     }
 }
 
@@ -155,6 +159,11 @@ impl<'a> Copy<'a> {
     /// Adds something at the end of a file.
     fn write(&self, number: usize, bytes: &[u8]) -> Result<()> {
         self.files.lock().unwrap().write(number, bytes, &self.partitions)
+    }
+
+    /// Whether lines have to be compressed before they are written.
+    fn compresses(&self) -> bool {
+        self.to.compression != Compression::None
     }
 
     fn has_partitions(&self) -> bool {

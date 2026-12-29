@@ -140,20 +140,16 @@ fn the_last_answer() {
         assert_eq!(server.file(&name).unwrap().len(), "id\n".len() + 10 * 2 + 90 * 3);
         server.assert_no_uploads();
     }
-    // Somebody else has cancelled it.
-    server.answer(|i| {
+    // Somebody else has cancelled it, after some parts.
+    let shared = server.shared.clone();
+    server.answer(move |i| {
+        if i == 3 {
+            shared.uploads.lock().unwrap().clear();
+        }
         assert!(i < 100);
         NOW
     });
-    let shared = server.shared.clone();
-    let removed = std::thread::spawn(move || {
-        while !shared.changes.lock().unwrap().iter().any(|change| change.contains("partNumber=2")) {
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        shared.uploads.lock().unwrap().clear();
-    });
     let error = engine.query("COPY (SELECT id FROM t LIMIT 5000) TO 's3://bucket/gone.csv'").unwrap_err().to_string();
-    removed.join().unwrap();
     assert!(error.contains("NoSuch"), "{error}");
     assert_eq!(server.file("gone.csv"), None);
 }

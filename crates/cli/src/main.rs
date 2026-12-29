@@ -6,7 +6,7 @@
 //! sqlasm "CREATE VIEW few AS SELECT * FROM 'ints.parquet' WHERE a < 500000; SELECT sum(v) FROM few; SELECT max(v) FROM few"
 //! ```
 
-use runtime::{Cancel, Engine, GroupsFirst, Optimization, Options, QueryResult, Zone, allow_many_files, clean_up_at_signals, use_large_regions};
+use runtime::{Cancel, Engine, GroupsFirst, Optimization, Options, QueryResult, SkipOptions, Zone, allow_many_files, clean_up_at_signals, use_large_regions};
 use std::{
     io::{self, BufWriter, Write},
     process::ExitCode,
@@ -58,8 +58,12 @@ fn main() -> ExitCode {
     };
     options.record = args.iter().position(|a| a == "--record").map(|i| args.remove(i)).is_some();
     while let Some(name) = take_value(&mut args, "--without") {
+        if options.skip.without(&name) {
+            continue;
+        }
         let Some(optimization) = Optimization::ALL.into_iter().find(|optimization| optimization.to_string() == name) else {
-            eprintln!("there's no optimization called \"{name}\", only {}", Optimization::ALL.map(|optimization| format!("\"{optimization}\"")).join(", "));
+            let names = Optimization::ALL.iter().map(|optimization| optimization.to_string()).chain(SkipOptions::NAMES.map(String::from));
+            eprintln!("there's no optimization called \"{name}\", only {}", names.map(|name| format!("\"{name}\"")).collect::<Vec<_>>().join(", "));
             return ExitCode::from(2);
         };
         options.optimizer.without.insert(optimization);

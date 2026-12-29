@@ -166,6 +166,7 @@ fn check_table(seed: u64) {
     // JSON has tests of its own for everything else.
     let columns: &[TestColumn] = &columns.iter().filter(|column| column.ty != Type::Json).cloned().collect::<Vec<_>>();
     let mut queries = queries(columns, "t", 2, seed);
+    queries.extend(searching_queries(columns, "t", 2, seed));
     queries.extend(grouping_queries(columns, "t", 1, seed));
     // Some of these are in the footer, but not all bounds have to be exact there.
     for _ in 0..4 {

@@ -357,6 +357,21 @@ impl KeyCondition {
     }
 }
 
+/// The same for texts.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextKeyCondition {
+    pub column: usize,
+    pub texts: Arc<[Arc<[u8]>]>,
+}
+
+impl TextKeyCondition {
+    /// Whether it can be true for any value from `min` to `max`, if these are known.
+    pub fn can_hold(&self, min: Option<&[u8]>, max: Option<&[u8]>) -> bool {
+        let first = min.map_or(0, |min| self.texts.partition_point(|text| **text < *min));
+        self.texts.get(first).is_some_and(|next| max.is_none_or(|max| **next <= *max))
+    }
+}
+
 /// The same for a column with text: whether its value is in a range, or that it isn't.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextCondition {

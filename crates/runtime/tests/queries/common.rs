@@ -362,6 +362,42 @@ pub fn queries(columns: &[TestColumn], table: &str, per_column: usize, seed: u64
     queries
 }
 
+/// Queries that look for a few values of each column, which can all be missing.
+pub fn searching_queries(columns: &[TestColumn], table: &str, per_column: usize, seed: u64) -> Vec<String> {
+    let mut random = Random(seed);
+    let mut queries = vec![];
+    for column in (0..per_column).flat_map(|_| columns).filter(|column| column.ty != Type::Boolean) {
+        let mut value = || {
+            let some = column.sample(&mut random);
+            match random.below(3) {
+                0 if column.ty == Type::Text => format!("{}~'", &some[..some.len() - 1]),
+                0 if !column.ty.is_float() => {
+                    let number = if column.values.is_empty() { None } else { *random.pick(&column.values) };
+                    constant(number.unwrap_or(7).saturating_add(1).min(limits(column.ty).1), column.ty)
+                }
+                _ => some,
+            }
+        };
+        let [a, b, c] = [value(), value(), value()];
+        let name = &column.name;
+        let condition = match random.below(6) {
+            0 | 1 => format!("{name} = {a}"),
+            2 => format!("{name} IN ({a}, {b}, {c})"),
+            3 => format!("({name} = {a} OR {name} = {b})"),
+            4 => format!("{name} IN ({a}, {b}, {c}) AND {name} <> {c}"),
+            _ => String::new(),
+        };
+        let other = random.pick(columns).aggregate(&mut random).0;
+        queries.push(if condition.is_empty() {
+            let other = if columns[0].name == "id" { "sum(id)" } else { "count(*)" };
+            format!("SELECT count(*), min({name}), {other} FROM {table} JOIN (VALUES ({a}), ({b})) AS v (searched) ON {name} = searched")
+        } else {
+            format!("SELECT count(*), {other}, count({name}) FROM {table} WHERE {condition}")
+        });
+    }
+    queries
+}
+
 /// Queries for nothing but the smallest and largest values of some columns. Each column is the first one of `per_column` of them.
 pub fn extreme_queries(columns: &[TestColumn], table: &str, per_column: usize, seed: u64) -> Vec<String> {
     let mut random = Random(seed);

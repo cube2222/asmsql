@@ -1,8 +1,8 @@
 //! What follows from the filter: which parts of the table can be skipped, and what's known about the
 //! columns of the rows that pass.
 
-use crate::{Bounds, Comparison, Condition, Expr, ExprKind, Facts, KeyCondition, TextCondition, TextRange, Type};
-use std::collections::{BTreeMap, BTreeSet};
+use crate::{Bounds, Comparison, Condition, Expr, ExprKind, Facts, KeyCondition, TextCondition, TextFunction, TextKeyCondition, TextRange, Type};
+use std::{collections::{BTreeMap, BTreeSet}, sync::Arc};
 
 /// The conditions that all have to be true, first the simple ones that can't fail, whatever the data is, and then the
 /// others, which are protected by these.
@@ -49,6 +49,40 @@ pub fn key_conditions(filter: &[Expr], input: &dyn Fn(usize) -> Bounds) -> Vec<K
         }
     };
     filter.iter().take_while(|expr| !expr.can_fail(input)).filter_map(condition).collect()
+}
+
+/// The same for texts, also for a single one.
+pub fn text_key_conditions(filter: &[Expr], input: &dyn Fn(usize) -> Bounds) -> Vec<TextKeyCondition> {
+    let condition = |(column, texts): (usize, BTreeSet<Arc<[u8]>>)| TextKeyCondition { column, texts: texts.into_iter().collect() };
+    filter.iter().take_while(|expr| !expr.can_fail(input)).flat_map(only_texts).map(condition).collect()
+}
+
+/// The only texts that a column can have where the condition is true. Columns that aren't in there can have any.
+fn only_texts(expr: &Expr) -> BTreeMap<usize, BTreeSet<Arc<[u8]>>> {
+    match &expr.kind {
+        ExprKind::OfText { function, value } => {
+            let texts = match function {
+                TextFunction::Equals(text) => std::slice::from_ref(text),
+                TextFunction::In(list) => list.texts(),
+                _ => return BTreeMap::new(),
+            };
+            column(value).map(|column| (column, texts.iter().cloned().collect())).into_iter().collect()
+        }
+        ExprKind::And(parts) => {
+            let mut all: BTreeMap<usize, BTreeSet<Arc<[u8]>>> = BTreeMap::new();
+            for (column, texts) in parts.iter().flat_map(only_texts) {
+                all.entry(column).and_modify(|other| *other = &*other & &texts).or_insert(texts);
+            }
+            all
+        }
+        ExprKind::Or(parts) => {
+            let either = |left: BTreeMap<usize, BTreeSet<Arc<[u8]>>>, right: BTreeMap<usize, BTreeSet<Arc<[u8]>>>| {
+                left.into_iter().filter_map(|(column, texts)| Some((column, &texts | right.get(&column)?))).collect()
+            };
+            parts.iter().map(only_texts).reduce(either).expect("there are at least two")
+        }
+        _ => BTreeMap::new(),
+    }
 }
 
 /// The same for columns with text.

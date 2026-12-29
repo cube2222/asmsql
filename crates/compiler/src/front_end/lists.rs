@@ -1,10 +1,10 @@
 //! Lists in SQL: `ARRAY[1, 2]`, `a[1]`, `a[2:3]`, `x = ANY(a)`, their order, and functions.
 
-use super::{expression::{Scope, expression, literal_of, string}, types, unsupported};
+use super::{expression::{Scope, expression, literal_of, string}, intervals, types, unsupported};
 use crate::{
     Comparison, ConstantText, Expr, ExprKind, JsonFunction, ListFunction, Result, RowFunction, TextFunction, Type,
     json_values::Form,
-    lists::{Item, Joined, List, ListKind, ListRow, MOST_MADE, SplitItems, same_float},
+    lists::{Item, Joined, List, ListKind, ListRow, MOST_MADE, SplitItems, list_of, same_float},
 };
 use sqlparser::ast::{self, Subscript};
 
@@ -110,7 +110,7 @@ pub fn as_text(list: Expr) -> Result<Expr> {
     let texts = each_value(list, Type::Text, &|value| {
         let text = types::cast(value, Type::Text)?;
         // Colons need quotes, and nothing else that isn't text has any of the other characters.
-        Ok(if matches!(of.without_zone(), Type::Text | Type::Timestamp | Type::TimestampNs | Type::Time | Type::Interval) { Expr::of_text(TextFunction::Quote, text) } else { text })
+        Ok(if matches!(of.without_zone(), Type::Text | Type::Timestamp | Type::TimestampNs | Type::Time | Type::Interval(_)) { Expr::of_text(TextFunction::Quote, text) } else { text })
     })?;
     Ok(joined(texts, Joined { separator: ConstantText::new(b", "), null: Some(ConstantText::new(b"NULL")), in_brackets: true }))
 }
@@ -235,11 +235,24 @@ enum Wanted {
     Impossible,
 }
 
+/// A constant list of intervals with all of their parts, but only with their lengths. That's all that matters for comparing them.
+fn with_lengths(list: Expr) -> Expr {
+    let (ExprKind::Text(text), Some(intervals::PARTS)) = (&list.kind, values_of(list.ty)) else { return list };
+    let length = |item| if let Item::Bytes(bytes) = item { TextFunction::Prefix(64).apply(bytes) } else { unreachable!("they have several parts") };
+    let lengths: Vec<Option<Item>> = List::new(intervals::PARTS, text.bytes()).iter().map(|item| item.map(length).map(Item::Number)).collect();
+    Expr { ty: Type::list(intervals::LENGTH), ..Expr::text(&list_of(intervals::LENGTH, &lengths)) }
+}
+
 /// A value to look for in a list, with the type of the list's values. If that type can't have all of them, the list gets another one.
 fn wanted(value: Expr, list: Expr) -> Result<(Wanted, Expr)> {
+    let list = with_lengths(list);
     let of = values_of(list.ty).expect("it's a list");
     if types::is_null(&value) {
         return Ok((Wanted::Value(Expr::null(of)), list));
+    }
+    if intervals::is_interval(of) && of != intervals::PARTS && intervals::is_interval(value.ty) {
+        // Those of the list are only their length.
+        return Ok((Wanted::Value(types::converted(intervals::key(value), of)), list));
     }
     let common = types::common(value.ty, of)?;
     if common == of {
@@ -260,7 +273,7 @@ fn wanted(value: Expr, list: Expr) -> Result<(Wanted, Expr)> {
 /// A value next to a list. A string can stand for something else.
 fn value_for(value: &ast::Expr, of: Type, scope: &mut dyn Scope) -> Result<Expr> {
     match string(value) {
-        Some(text) if !of.is_text() => literal_of(text, of),
+        Some(text) if !of.is_text() || intervals::is_interval(of) => literal_of(text, of),
         _ => expression(value, scope),
     }
 }
@@ -296,6 +309,7 @@ pub fn any(value: &ast::Expr, op: Comparison, list: Expr, scope: &mut dyn Scope)
         let first = found.next().expect("it isn't empty, or it would be a constant")?;
         return found.try_fold(first, |all, found| Ok(all.or_if_needed(found?)));
     }
+    intervals::check_key(list.ty)?;
     let found = of_row(ListRow::Any(op), of, vec![list.clone(), value.clone()]);
     Ok(unless_empty(list, value, found.or(nobody_knows)))
 }
@@ -313,6 +327,7 @@ fn unless_empty(list: Expr, value: Expr, holds: Expr) -> Expr {
 pub fn contains(list: Expr, value: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
     let of = values_of(list.ty).expect("it's a list");
     let (wanted, list) = wanted(value_for(value, of, scope)?, list)?;
+    intervals::check_key(list.ty)?;
     Ok(match wanted {
         Wanted::Value(value) => {
             let of = values_of(list.ty).expect("it's still one");
@@ -327,6 +342,7 @@ pub fn contains(list: Expr, value: &ast::Expr, scope: &mut dyn Scope) -> Result<
 pub fn position(list: Expr, value: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
     let of = values_of(list.ty).expect("it's a list");
     let (Wanted::Value(value), list) = wanted(value_for(value, of, scope)?, list)? else { return Ok(Expr::null(Type::Int64)) };
+    intervals::check_key(list.ty)?;
     let of = values_of(list.ty).expect("it's still one");
     let of_null = || null_if_zero(of_list(ListKind::FirstNull, list.clone()));
     match value.kind {
@@ -357,6 +373,7 @@ pub fn of_items(items: Expr, of: Type) -> Expr {
 pub fn compare(op: Comparison, left: Expr, right: Expr) -> Result<Expr> {
     let mut both = types::alternatives(vec![Some(left), Some(right)])?.into_iter();
     let (left, right) = (both.next().expect("there are two"), both.next().expect("there are two"));
+    intervals::check_key(left.ty)?;
     Ok(match op {
         // They're the same if their bytes are.
         Comparison::Eq | Comparison::Ne => Expr::compare_texts(op, left, right),
@@ -364,9 +381,14 @@ pub fn compare(op: Comparison, left: Expr, right: Expr) -> Result<Expr> {
     })
 }
 
-/// Something with the same order as a value that isn't in the order of its bytes.
+/// Something with the same order as a value that isn't in the order of its bytes. For an interval with several parts, that's its length.
 pub fn in_order(value: Expr) -> Expr {
-    if values_of(value.ty).is_some() { sort_key(value, false) } else { value }
+    if values_of(value.ty).is_some() { sort_key(value, false) } else { intervals::sortable(value) }
+}
+
+/// Whether [`in_order`] changes values of this type.
+pub fn has_other_order(ty: Type) -> bool {
+    ty == intervals::PARTS || values_of(ty).is_some()
 }
 
 fn sort_key(list: Expr, with_list: bool) -> Expr {

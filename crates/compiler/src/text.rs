@@ -5,6 +5,7 @@ mod capitalize;
 mod case;
 mod find;
 mod groups;
+pub mod intervals;
 pub mod json;
 mod like;
 mod md5;
@@ -28,6 +29,7 @@ pub use calculated_like::{CalculatedLike, MOST_PIECES, Wildcards};
 pub use case::Case;
 pub use json::{JsonFunction, JsonRecord};
 pub use find::Replace;
+use intervals::IntervalPart;
 pub use list::ListFunction;
 pub use moments::MomentFormat;
 pub use groups::{TextGroupState, TextGroups, TextGroupsFn, text_of};
@@ -164,6 +166,8 @@ pub enum TextFunction {
     Replace(Replace),
     /// With quotes where a printed list needs them, see [`quote`].
     Quote,
+    /// An interval with [all of its parts](intervals), as it's printed.
+    IntervalText,
     /// The last character comes first.
     Reverse,
     /// 32 hexadecimal digits.
@@ -173,6 +177,8 @@ pub enum TextFunction {
     Repeat(u32),
     /// Whether it matches a regular expression, or a string that's made from the matches.
     Regex(Arc<Regex>),
+    /// The months or days of a stored interval, see [`intervals`].
+    IntervalPart(IntervalPart),
     /// The value that it stands for. This gives two numbers, like a string: the second one isn't 0 if it doesn't stand for one. If
     /// `explains`, that's the address of an error. See [`Expr::parsed`](crate::Expr::parsed).
     Parse { ty: Type, explains: bool },
@@ -250,7 +256,7 @@ impl TextFunction {
             TextFunction::List(function) => function.ty(),
             TextFunction::Equals(_) | TextFunction::Within(_) | TextFunction::In(_) | TextFunction::Like(_) => Type::Boolean,
             TextFunction::Hash => Type::Int32,
-            TextFunction::Length | TextFunction::Characters | TextFunction::Prefix(_) | TextFunction::Position(_) | TextFunction::LongHash => Type::Int64,
+            TextFunction::Length | TextFunction::Characters | TextFunction::Prefix(_) | TextFunction::Position(_) | TextFunction::LongHash | TextFunction::IntervalPart(_) => Type::Int64,
             TextFunction::Substring(_) | TextFunction::Trim(_) | TextFunction::Split { .. } => Type::Text,
             TextFunction::JsonRecord(_) | TextFunction::JsonEntry(_) => Type::Text,
             _ if self.makes_text() => Type::Text,
@@ -267,7 +273,7 @@ impl TextFunction {
         if let TextFunction::List(function) = self {
             return function.makes_text();
         }
-        matches!(self, TextFunction::Case(_) | TextFunction::Capitalize | TextFunction::Replace(_) | TextFunction::Quote | TextFunction::Reverse | TextFunction::Md5 | TextFunction::Pad(_) | TextFunction::Repeat(_))
+        matches!(self, TextFunction::Case(_) | TextFunction::Capitalize | TextFunction::Replace(_) | TextFunction::Quote | TextFunction::IntervalText | TextFunction::Reverse | TextFunction::Md5 | TextFunction::Pad(_) | TextFunction::Repeat(_))
     }
 
     /// How the results are stored.
@@ -286,6 +292,7 @@ impl TextFunction {
             TextFunction::Equals(_) | TextFunction::Within(_) | TextFunction::In(_) | TextFunction::Like(_) => Type::Boolean.limits(),
             TextFunction::Length | TextFunction::Characters | TextFunction::Position(_) => Bounds::new(0, i32::MAX as i64),
             TextFunction::Prefix(64) => Bounds::ANY,
+            TextFunction::IntervalPart(_) => Type::Int32.limits(),
             TextFunction::Prefix(bits) => Bounds::new(0, i64::MAX >> (63 - bits)),
             TextFunction::List(function) => function.bounds(),
             _ => self.ty().limits(),
@@ -309,6 +316,7 @@ impl TextFunction {
             TextFunction::Prefix(64) => (u64::from_be_bytes(word(0)) ^ SIGN) as i64,
             TextFunction::Prefix(bits) => (u64::from_be_bytes(word(0)) >> (64 - bits)) as i64,
             TextFunction::Regex(regex) => regex.apply(text),
+            TextFunction::IntervalPart(part) => intervals::simple_part(*part, text),
             TextFunction::List(function) => function.apply(text),
             TextFunction::Parse { ty, .. } => parse_text(text, *ty).unwrap_or(0),
             TextFunction::ParseMoment { format, .. } => format.read(text).unwrap_or(0),
@@ -326,6 +334,7 @@ impl TextFunction {
             TextFunction::Capitalize => capitalize::simple(text),
             TextFunction::Replace(replace) => replace.apply(text),
             TextFunction::Quote => quote::simple(text),
+            TextFunction::IntervalText => intervals::simple_text(text),
             TextFunction::Reverse => reverse::simple(text),
             TextFunction::Md5 => md5::simple(text),
             TextFunction::Pad(pad) => pad.apply(text),
@@ -425,6 +434,7 @@ impl TextFunction {
             TextFunction::Capitalize => Case::Upper.work_size(lens),
             TextFunction::Replace(replace) => WorkSize { strings: lens.map(|len| replace.longest(len)).sum::<usize>() + NEW_TEXT_SLACK, ..WorkSize::default() },
             TextFunction::Quote => WorkSize { strings: lens.map(quote::longest).sum::<usize>() + NEW_TEXT_SLACK, ..WorkSize::default() },
+            TextFunction::IntervalText => intervals::text_size(lens.count()),
             TextFunction::Reverse => reverse::work_size(lens),
             TextFunction::Md5 => md5::work_size(lens),
             TextFunction::Pad(pad) => pad.work_size(lens),
@@ -452,6 +462,7 @@ impl TextFunction {
             TextFunction::Hash => hash::emit_text(f, first, rest),
             TextFunction::LongHash => hash::emit_long_text(f, first, rest),
             TextFunction::Prefix(bits) => prefix(f, first, rest, *bits),
+            TextFunction::IntervalPart(part) => intervals::part(f, *part, text),
             TextFunction::Position(needle) => find::position(f, &Needle::Constant(needle.clone()), text),
             TextFunction::List(function) => function.emit(f, text),
             _ => unreachable!("the result is a string, or it has a kernel of its own"),
@@ -480,6 +491,7 @@ impl TextFunction {
             TextFunction::Capitalize => capitalize::emit(f, text, strings),
             TextFunction::Replace(replace) => replace.emit(f, text, strings),
             TextFunction::Quote => quote::emit(f, text, strings),
+            TextFunction::IntervalText => intervals::print(f, text, strings),
             TextFunction::Reverse => reverse::emit(f, text, strings),
             TextFunction::Md5 => md5::emit(f, text, strings),
             TextFunction::Pad(pad) => pad.emit(f, text, strings),
@@ -522,6 +534,7 @@ impl TextFunction {
             TextFunction::Position(text) | TextFunction::Split { delimiter: text, .. } => constants_of(text),
             TextFunction::Replace(replace) => replace.memory().to_vec(),
             TextFunction::Pad(pad) => pad.memory(),
+            TextFunction::IntervalText => crate::generate::constants(),
             TextFunction::Parse { ty, .. } => [Converter::memory(), ty.zone().map_or(vec![], Zone::memory)].concat(),
             TextFunction::ParseMoment { format, .. } => format.memory(),
             TextFunction::Json(function) => function.memory(),
@@ -808,6 +821,7 @@ impl fmt::Debug for TextFunction {
             TextFunction::Hash => write!(f, "Hash"),
             TextFunction::LongHash => write!(f, "LongHash"),
             TextFunction::Prefix(bits) => write!(f, "Prefix({bits})"),
+            TextFunction::IntervalPart(part) => write!(f, "{part:?}"),
             TextFunction::Substring(substring) => write!(f, "{substring:?}"),
             TextFunction::Trim(trim) => write!(f, "{trim:?}"),
             TextFunction::Split { delimiter, number } => write!(f, "Split({delimiter:?}, {number})"),
@@ -816,6 +830,7 @@ impl fmt::Debug for TextFunction {
             TextFunction::Capitalize => write!(f, "Capitalize"),
             TextFunction::Replace(replace) => write!(f, "{replace:?}"),
             TextFunction::Quote => write!(f, "Quote"),
+            TextFunction::IntervalText => write!(f, "IntervalText"),
             TextFunction::Reverse => write!(f, "Reverse"),
             TextFunction::Md5 => write!(f, "Md5"),
             TextFunction::Pad(pad) => write!(f, "{pad:?}"),

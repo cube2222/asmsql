@@ -16,6 +16,7 @@
 //! already.
 
 use super::{
+    intervals::grouped,
     level::Level,
     subqueries::{Context, Values},
     tables::Inputs,
@@ -159,7 +160,7 @@ pub fn is_number(number: &Expr, other: &Expr) -> Expr {
 fn different(context: &Context, query: usize, values: Vec<Expr>) -> Query {
     let types: Vec<Type> = values.iter().map(|value| value.ty).collect();
     let rows = Plan::Scan { origin: Origin::Query(query), facts: context.schema_of(query).facts };
-    Query::of_all(Plan::Aggregate { input: Box::new(rows), keys: values, sets: vec![], aggregates: vec![] }, &types)
+    Query::of_all(grouped(context, rows, values, vec![], vec![]), &types)
 }
 
 /// The same with a number for each of them, which comes first.

@@ -325,7 +325,7 @@ impl<'a> Clauses<'a> {
             }
         };
         let is_distinct = matches!(self.select.distinct, Some(ast::Distinct::Distinct)) && !carried.only_aggregates;
-        let (input, outputs, sort) = if is_distinct { distinct(input, outputs, sort)? } else { (input, outputs, sort) };
+        let (input, outputs, sort) = if is_distinct { distinct(around.context, input, outputs, sort)? } else { (input, outputs, sort) };
         let (offset, rows) = if has_limit { self.numbers_of_rows(around)? } else { (0, None) };
         let first_rows = rows.filter(|_| count > 0).map(|rows| FirstOfKeys { keys: count, rows: rows.saturating_add(offset) });
         let input = if sort.is_empty() { input } else { Plan::Sort { input: Box::new(input), keys: sort, first_of_each: first_rows } };
@@ -383,6 +383,8 @@ impl<'a> Clauses<'a> {
         for key in keys {
             // These can be names and positions as well.
             let key = sorted_by(key, &mut AliasScope { input: scope, outputs, alias_first: is_only_a_name(key) })?;
+            intervals::check_key(key.ty)?;
+            let key = intervals::sortable(key);
             if !key.columns().is_empty() && !partition.contains(&key) {
                 partition.push(key);
             }
@@ -514,16 +516,17 @@ fn has_subquery(part: &impl Visit) -> bool {
 }
 
 /// Only keeps different rows of the result, which are the groups if all of its columns are keys.
-fn distinct(input: Plan, outputs: Vec<Output>, sort: Vec<SortKey>) -> Result<(Plan, Vec<Output>, Vec<SortKey>)> {
+fn distinct(context: &Context, input: Plan, outputs: Vec<Output>, sort: Vec<SortKey>) -> Result<(Plan, Vec<Output>, Vec<SortKey>)> {
     let mut keys: Vec<Expr> = vec![];
     for output in &outputs {
+        intervals::check_key(output.expr.ty)?;
         let key = number_of_name(&output.expr).unwrap_or(output.expr.clone());
         if !keys.contains(&key) {
             keys.push(key);
         }
     }
-    // A list is sorted by something else than itself, which can be a part of each `CASE` in it.
-    let is_order_of = |expr: &Expr, key: &Expr| lists::values_of(key.ty).is_some() && lists::in_order(key.clone()) == *expr;
+    // A list or an interval is sorted by something else than itself, which can be a part of each `CASE` in it.
+    let is_order_of = |expr: &Expr, key: &Expr| lists::has_other_order(key.ty) && lists::in_order(key.clone()) == *expr;
     let of_list = |expr: &Expr| keys.iter().position(|key| is_order_of(expr, key)).map(|number| lists::in_order(Expr::column(number, keys[number].ty)));
     let of_keys = |expr: Expr| expr.in_terms_of(&keys).or_else(|| of_list(&expr));
     let sort = sort.into_iter().map(|key| match of_keys(key.expr) {
@@ -537,7 +540,7 @@ fn distinct(input: Plan, outputs: Vec<Output>, sort: Vec<SortKey>) -> Result<(Pl
         return Ok((input, outputs, vec![]));
     }
     let outputs = outputs.into_iter().map(|output| Output { expr: of_keys(output.expr).expect("it's one of the keys"), ..output }).collect();
-    Ok((Plan::Aggregate { input: Box::new(input), keys, sets: vec![], aggregates: vec![] }, outputs, sort))
+    Ok((intervals::grouped(context, input, keys, vec![], vec![]), outputs, sort))
 }
 
 /// The value of an expression in `LIMIT` or `OFFSET`. Null means that there's no limit.
@@ -574,6 +577,7 @@ fn sorted_by(key: &ast::Expr, scope: &mut AliasScope) -> Result<Expr> {
 /// Nulls come last by default, in both directions. In DataFusion, they come first if the order is descending, but
 /// `ORDER BY x DESC LIMIT 10` should return the largest values, and not nulls.
 fn sort_key(expr: Expr, options: &ast::OrderByOptions) -> Result<SortKey> {
+    intervals::check_key(expr.ty)?;
     let descending = match options.sort {
         None | Some(ast::OrderBySort::Asc) => false,
         Some(ast::OrderBySort::Desc) => true,
@@ -1452,9 +1456,6 @@ mod tests {
             "select sum(a) from ints where d < date '1994-01-01' + interval '1-2' year to month",
             "select sum(a) from ints where a + interval '1' month > 5",
             "select max(d + interval '9999999999999999999' month) from ints",
-            "select interval '1' month from ints",
-            "select age(d, d) from ints",
-            "select d + a * interval '1 month' * 0.5 from ints",
             "select max(t + t) from ints",
             "select max(t + 1) from ints",
             "select sum(t) from ints",

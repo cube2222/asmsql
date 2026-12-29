@@ -1,4 +1,4 @@
-//! Functions of several values in a row, of which at least one is text. If all but one of them are constants, it's mostly a
+//! Functions of several values in a row, of which mostly at least one is text. If all but one of them are constants, it's mostly a
 //! [`TextFunction`](super::TextFunction) instead, whose code is made for these.
 //!
 //! The values are calculated first, for all rows of a batch, and then a kernel makes the results:
@@ -10,10 +10,10 @@
 use super::{
     CalculatedLike, CalculatedRegex, ConstantText, NEW_TEXT_SLACK, Replace, Substring, Text, TextFunction, TextVars, TextWork, compare_texts, constants,
     find::{self, Needle, PartNumber, longest_replaced},
-    length, list::{self, ListRow}, pad,
+    intervals, length, list::{self, ListRow}, pad,
     substring::{branch_if_not_ascii, part, walk},
 };
-use crate::{Bounds, ColumnType, Type, large::{self, LargeFunction}};
+use crate::{Bounds, ColumnType, IntervalKind, Type, large::{self, LargeFunction}};
 use backend::{Builder, Cond, Function, P, Val, Var, X};
 use std::{array::from_fn, mem::offset_of, ops::Range};
 
@@ -40,6 +40,8 @@ pub enum RowFunction {
     List { of: Type, kind: ListRow },
     /// Something that's calculated from decimals, of which some can need more than 64 bits. So far, there's no kernel for that.
     Large(LargeFunction),
+    /// An interval with all of its parts, from its length, its days and its months, see [`intervals`].
+    Interval,
 }
 
 /// What a null among the values means.
@@ -121,6 +123,7 @@ impl RowFunction {
             RowFunction::Position | RowFunction::Split | RowFunction::Extreme { .. } => 2,
             RowFunction::Replace => 3,
             RowFunction::Like(like) => 1 + like.pieces(),
+            RowFunction::Interval => 0,
             RowFunction::Regex(regex) => regex.texts(),
             RowFunction::List { of, kind } => kind.texts(of),
             RowFunction::Large(function) => function.large as usize,
@@ -130,6 +133,7 @@ impl RowFunction {
     /// And how many numbers.
     pub fn numbers(self) -> usize {
         match self {
+            RowFunction::Interval => 3,
             RowFunction::Substring => 2,
             RowFunction::Repeat | RowFunction::Split => 1,
             RowFunction::Position | RowFunction::Replace | RowFunction::Extreme { .. } | RowFunction::Like(_) | RowFunction::Regex(_) => 0,
@@ -159,6 +163,7 @@ impl RowFunction {
             RowFunction::Regex(regex) => regex.ty(),
             RowFunction::List { of, kind } => kind.ty(of),
             RowFunction::Large(function) => function.ty(),
+            RowFunction::Interval => Type::Interval(IntervalKind::Parts),
             _ => Type::Text,
         }
     }
@@ -184,6 +189,7 @@ impl RowFunction {
             RowFunction::Replace => rows.map(|row| longest_replaced(len(row, 0), len(row, 1), len(row, 2))).sum::<usize>() + NEW_TEXT_SLACK,
             RowFunction::List { of, kind } => kind.work_size(of, values, rows.len()),
             RowFunction::Large(_) => rows.len() * large::LONGEST + NEW_TEXT_SLACK,
+            RowFunction::Interval => rows.len() * intervals::LONG + NEW_TEXT_SLACK,
             _ => 0,
         }
     }
@@ -235,6 +241,7 @@ impl RowFunction {
             }
             RowFunction::Regex(regex) => TextFunction::Regex(regex.regex(&texts[1..]).expect("it isn't broken").into()).apply_text(texts[0]),
             RowFunction::Large(function) => function.apply_text(&large_values(texts, numbers)),
+            RowFunction::Interval => intervals::simple_pack([numbers[0], numbers[1], numbers[2]]),
             RowFunction::Position | RowFunction::Like(_) => unreachable!("the result is a number"),
         }
     }
@@ -247,7 +254,7 @@ impl RowFunction {
             RowFunction::Position => TextFunction::Position(ConstantText::new(texts[0]?)),
             RowFunction::Replace => TextFunction::Replace(Replace::new(texts[0]?, texts[1]?)),
             RowFunction::Split => TextFunction::Split { delimiter: ConstantText::new(texts[0]?), number: numbers[0] },
-            RowFunction::Extreme { .. } | RowFunction::Large(_) => return None,
+            RowFunction::Extreme { .. } | RowFunction::Large(_) | RowFunction::Interval => return None,
             RowFunction::Like(like) => TextFunction::like(like.constant(&texts.iter().copied().collect::<Option<Vec<_>>>()?)),
             RowFunction::Regex(regex) => TextFunction::Regex(regex.regex(&texts.iter().copied().collect::<Option<Vec<_>>>()?).ok()?.into()),
             RowFunction::List { of, kind } => TextFunction::List(kind.with_constants(of, texts, numbers)?),
@@ -332,6 +339,7 @@ impl RowFunction {
                 from_fn(|half| f.select_x(is_left, Cond::Ne, zero, left[half], right[half]))
             }
             RowFunction::List { of, kind } => kind.emit_text(f, of, texts, numbers, strings),
+            RowFunction::Interval => intervals::pack(f, [numbers[0], numbers[1], numbers[2]], strings),
             RowFunction::Position | RowFunction::Like(_) | RowFunction::Regex(_) | RowFunction::Large(_) => unreachable!("the result is a number, or it has a kernel of its own, or none"),
         }
     }

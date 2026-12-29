@@ -13,6 +13,7 @@
 
 use super::{
     expression::unnamed_arguments,
+    intervals::{check_key, grouped},
     outside::names,
     star::{Star, has_aggregate},
     subqueries::{Context, Values, is_constant},
@@ -203,6 +204,7 @@ impl Keys {
         let mut numbers = vec![];
         for key in &group_by.keys {
             let (written, expr) = resolve(key)?;
+            check_key(expr.ty)?;
             let number = keys.add(written, expr, group_by.sets.len() == 1);
             numbers.push(number);
             if let ast::Expr::Identifier(name) = key {
@@ -344,7 +346,7 @@ impl Keys {
     /// The groups of all sets, given the plan for the rows and the types of its columns. If the rows depend on some values that a subquery
     /// carries, `values` are these.
     pub fn groups(&self, rows: Plan, types: &[Type], aggregates: &[Aggregate], values: Option<&Values>, context: &Context) -> Plan {
-        let groups = |rows: Plan, sets: Vec<KeySet>| Plan::Aggregate { input: Box::new(rows), keys: self.exprs.clone(), sets, aggregates: aggregates.to_vec() };
+        let groups = |rows: Plan, sets: Vec<KeySet>| grouped(context, rows, self.exprs.clone(), sets, aggregates.to_vec());
         if self.sets.len() == 1 {
             return groups(rows, vec![]);
         }
@@ -370,7 +372,7 @@ impl Keys {
     fn total_for_each(&self, set: &KeySet, rows: Plan, aggregates: &[Aggregate], values: &Values, context: &Context) -> Query {
         let keys: Vec<Expr> = set.iter().map(|number| self.exprs[*number].clone()).collect();
         let types: Vec<Type> = keys.iter().map(|key| key.ty).chain(aggregates.iter().map(|aggregate| aggregate.ty())).collect();
-        let groups = Plan::Aggregate { input: Box::new(rows), keys, sets: vec![], aggregates: aggregates.to_vec() };
+        let groups = grouped(context, rows, keys, vec![], aggregates.to_vec());
         let groups = context.add(Query::of_all(groups, &types));
         let input = |query: usize, schema: Schema| JoinInput::Table { origin: Origin::Query(query), facts: schema.facts, keeps_order: false };
         let inputs = vec![input(values.query, values.schema()), input(groups, context.schema_of(groups))];

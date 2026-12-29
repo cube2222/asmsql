@@ -267,7 +267,7 @@ fn any_expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
             _ => literal_of(&string.value.value, ty),
         },
         ast::Expr::TypedString(string) if let DataType::Time(..) = string.data_type => literal_of(&string.value.value, sql_type(&string.data_type, scope)?),
-        _ if intervals::can_be_interval(expr) => intervals::calculated(expr, scope)?.value(expr),
+        _ if intervals::can_be_interval(expr) => intervals::calculated(expr, scope)?.value(),
         ast::Expr::UnaryOp { op, expr: inner } => match op {
             UnaryOperator::Plus => expression(inner, scope),
             UnaryOperator::Not => Ok(not(predicate(inner, scope)?)),
@@ -347,7 +347,7 @@ fn any_expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
         ast::Expr::Cast { kind: CastKind::Cast | CastKind::DoubleColon, expr: value, data_type, format: None } => {
             let ty = sql_type(data_type, scope)?;
             match string(value) {
-                Some(text) if !ty.is_text() => literal_of(text, ty),
+                Some(text) if !ty.is_text() || intervals::is_interval(ty) => literal_of(text, ty),
                 _ => types::cast(expression(value, scope)?, ty),
             }
         }
@@ -856,6 +856,7 @@ pub fn one_of_constants(value: Expr, list: &[&ast::Expr], scope: &mut dyn Scope)
     if types::is_null(&value) {
         return Ok(Expr::null(Type::Boolean));
     }
+    let value = intervals::key(value);
     if value.ty == Type::Text {
         let text = |expr: &ast::Expr| match string(expr) {
             Some(ast::Value::SingleQuotedString(text)) => Ok(text.as_bytes().into()),
@@ -880,6 +881,7 @@ pub fn one_of_constants(value: Expr, list: &[&ast::Expr], scope: &mut dyn Scope)
             Side::Value(constant) => constant,
             _ => return not_supported(),
         };
+        let constant = intervals::key(constant);
         let comparable = constant.ty == value.ty || types::is_number(constant.ty) && types::is_number(value.ty);
         match types::constant(&constant) {
             // It's left out if no value can be the same.
@@ -964,6 +966,9 @@ pub fn constant_text(expr: &ast::Expr) -> Option<String> {
 /// The value of a string, of any type apart from text.
 pub fn literal_of(text: &ast::Value, ty: Type) -> Result<Expr> {
     let ast::Value::SingleQuotedString(text) = text else { return unsupported(format!("`{text}` as a {ty}")) };
+    if intervals::is_interval(ty) {
+        return intervals::constant(text)?.value();
+    }
     parse_text(text.as_bytes(), ty).map(|value| Expr::constant(value, ty)).ok_or_else(|| Error::NotConverted(cannot_convert(text.as_bytes(), ty)))
 }
 
@@ -1006,7 +1011,7 @@ fn sql_type(ty: &DataType, scope: &dyn Scope) -> Result<Type> {
         DataType::Varchar(_) | DataType::CharacterVarying(_) | DataType::CharVarying(_) | DataType::Char(_) | DataType::Character(_) => Ok(Type::Text),
         DataType::Text | DataType::String(_) => Ok(Type::Text),
         DataType::JSON => Ok(Type::Json),
-        DataType::Interval { fields: None, precision: None } => Ok(Type::Interval),
+        DataType::Interval { fields: None, precision: None } => Ok(intervals::PARTS),
         DataType::Time(None | Some(6), TimezoneInfo::None | TimezoneInfo::WithoutTimeZone) => Ok(Type::Time),
         DataType::Time(_, TimezoneInfo::Tz | TimezoneInfo::WithTimeZone) => unsupported(format!("{ty}, because without a date, an offset doesn't say what the local time is elsewhere. There's `TIME` without one")),
         DataType::Float(ExactNumberInfo::None) | DataType::Real | DataType::Float4 => Ok(Type::Float32),
@@ -1061,6 +1066,8 @@ enum ResultOf {
     Itself,
     /// It's a float, but stands for a value of this type.
     AverageOf(Type),
+    /// The parts are the sums of the months, days and microseconds of an interval, and maybe how many there were.
+    Interval { is_average: bool },
     Quantiles(Quantiles),
     Correlation,
     /// It's `-1 - value`, which has the opposite bits.
@@ -1081,9 +1088,12 @@ impl Aggregates {
         if let ResultOf::Quantiles(quantiles) = &self.result {
             return quantiles.value(columns);
         }
+        if let ResultOf::Interval { is_average } = self.result {
+            return intervals::of_sums(columns, is_average);
+        }
         let value = columns.next().expect("there is one");
         match self.result {
-            ResultOf::Itself | ResultOf::Quantiles(_) => value,
+            ResultOf::Itself | ResultOf::Quantiles(_) | ResultOf::Interval { .. } => value,
             ResultOf::AverageOf(ty) => types::converted_float(value, ty),
             ResultOf::Correlation => pairs::limited(value),
             ResultOf::OppositeBits => opposite_bits(value),
@@ -1148,7 +1158,7 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Sc
         _ => return unsupported(expr),
     };
     let of_numbers = |aggregate: &dyn Fn(Expr) -> Aggregate, value: Expr, others: &[Type]| {
-        let is_possible = types::is_number(value.ty) || others.contains(&value.ty);
+        let is_possible = types::is_number(value.ty) || others.contains(&value.ty) || intervals::is_interval(value.ty) && ["sum", "avg"].contains(&&name[..]);
         if value.ty.is_float() {
             // Their sums have 64 bits, also for smaller ones.
             types::cast(value, Type::Float64).map(aggregate)
@@ -1157,8 +1167,23 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Sc
     // The average is a float at first.
     let mut average_of = None;
     let aggregate = match &name[..] {
+        "count" if is_distinct => {
+            let value = value?;
+            intervals::check_key(value.ty)?;
+            Aggregate::Count(intervals::sortable(value))
+        }
         "count" => Aggregate::Count(value?),
-        "approx_count_distinct" | "approx_distinct" => return Ok(Aggregates::new(vec![Aggregate::ApproximateCount { of: value?, is_sketch: false }])),
+        "approx_count_distinct" | "approx_distinct" => return Ok(Aggregates::new(vec![Aggregate::ApproximateCount { of: intervals::sortable(value?), is_sketch: false }])),
+        "sum" | "avg" if let Ok(value) = &value && value.ty == intervals::PARTS => {
+            if is_distinct {
+                return unsupported(format!("`{expr}`, because intervals of the same length can look different"));
+            }
+            let parts = intervals::Interval::of(value.clone()).null_together();
+            let is_average = name == "avg";
+            let count = is_average.then(|| Aggregate::Count(parts.micros.clone()));
+            let sums = [parts.months, parts.days, parts.micros].map(Aggregate::Sum);
+            return Ok(Aggregates { parts: sums.into_iter().chain(count).collect(), result: ResultOf::Interval { is_average } });
+        }
         "product" => of_numbers(&|of| Aggregate::Product(if of.ty.is_float() { of } else { of.convert(Type::Float64) }), value?, &[])?,
         "bit_and" | "bit_or" | "bit_xor" => {
             let value = value?;
@@ -1172,17 +1197,18 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Sc
             let parts = vec![if is_distinct && name == "bit_xor" { Aggregate::Distinct(Box::new(aggregate)) } else { aggregate }];
             return Ok(Aggregates { parts, result });
         }
-        "sum" => of_numbers(&Aggregate::Sum, value?, &[Type::Boolean, Type::Interval])?,
+        "sum" => of_numbers(&Aggregate::Sum, value?, &[Type::Boolean])?,
         "avg" => {
             let value = value?;
-            average_of = Some(value.ty).filter(|ty| matches!(ty, Type::Time | Type::Interval));
-            of_numbers(&Aggregate::Average, value, &[Type::Time, Type::Interval])?
+            average_of = Some(value.ty).filter(|ty| matches!(ty, Type::Time | Type::Interval(_)));
+            of_numbers(&Aggregate::Average, value, &[Type::Time])?
         }
         name if let Some(kind) = spread(name) => of_numbers(&|of| Aggregate::Spread { of, kind }, value?, &[])?,
         // Which values come more than once doesn't matter for these.
         "min" | "max" => {
             let mut value = value?;
             let mut result = ResultOf::Itself;
+            intervals::check_key(value.ty)?;
             if let Some(of) = lists::values_of(value.ty) {
                 (value, result) = (lists::sort_key_with_list(value), ResultOf::SortKey(of));
             }
@@ -1248,6 +1274,9 @@ fn text_of_rows(expr: &ast::Expr, function: &ast::Function, list: &ast::Function
         _ => return unsupported(format!("`{expr}`, because the separator isn't a constant")),
     };
     let value = expression(value, scope)?;
+    if is_distinct && value.ty == intervals::PARTS {
+        return unsupported(format!("`{expr}`, because intervals of the same length can look different"));
+    }
     let filter = function.filter.as_ref().map(|filter| passes(filter, scope)).transpose()?;
     let (text, result) = if is_list { (lists::as_collected(value.clone()), ResultOf::Items(value.ty)) } else { (types::cast(value.clone(), Type::Text)?, ResultOf::Itself) };
     let text = only_if(filter.as_ref(), text);

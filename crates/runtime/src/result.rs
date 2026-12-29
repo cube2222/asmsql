@@ -1,7 +1,7 @@
 //! Results of queries.
 
 use crate::{JoinedRows, Note, Result, Type, Zone, kernels::Compiled, limit::QueryMemory, text::Texts};
-use compiler::{ColumnType, ConstantText, Expr, OutputColumn, Text, large, lists::{List, write_list}, write_value};
+use compiler::{ColumnType, ConstantText, Expr, IntervalKind, OutputColumn, Text, intervals, large, lists::{List, write_list}, parts_of_interval, write_interval, write_value};
 use std::{any::Any, fmt, ops::Range, sync::Arc};
 
 #[derive(Debug)]
@@ -184,11 +184,7 @@ impl Rows {
             let value = |column: &OutputColumn| match column.ty {
                 ty if ty.is_text() => {
                     let bytes = unsafe { (*row[column.value..].as_ptr().cast::<Text>()).bytes() };
-                    match ty {
-                        Type::List(of) => Value::List(List::new(*of, bytes)),
-                        Type::LargeDecimal { scale, .. } => Value::LargeDecimal(large::from_bytes(bytes), scale),
-                        _ => Value::Text(bytes),
-                    }
+                    Value::of_bytes(bytes, ty)
                 }
                 ty => Value::new(row[column.value], ty),
             };
@@ -212,8 +208,8 @@ pub enum Value<'a> {
     TimestampTzNs(i64, Zone),
     /// Microseconds since midnight.
     Time(i64),
-    /// Microseconds.
-    Interval(i64),
+    /// Its months, days and microseconds.
+    Interval([i64; 3]),
     /// The number without its point, and how many digits come after it.
     Decimal(i64, u8),
     /// The same if it can need more than 64 bits.
@@ -225,7 +221,17 @@ pub enum Value<'a> {
     List(List<'a>),
 }
 
-impl Value<'_> {
+impl<'a> Value<'a> {
+    /// From the bytes of one that's stored like text.
+    pub fn of_bytes(bytes: &'a [u8], ty: Type) -> Value<'a> {
+        match ty {
+            Type::List(of) => Value::List(List::new(*of, bytes)),
+            Type::Interval(_) => Value::Interval(intervals::unpacked(bytes)),
+            Type::LargeDecimal { scale, .. } => Value::LargeDecimal(large::from_bytes(bytes), scale),
+            _ => Value::Text(bytes),
+        }
+    }
+
     /// From the number that is stored for it, see [`Type`]. Not for text.
     pub fn new(number: i64, ty: Type) -> Value<'static> {
         match ty {
@@ -236,7 +242,8 @@ impl Value<'_> {
             Type::TimestampNs => Value::TimestampNs(number),
             Type::TimestampTz(zone) => Value::TimestampTz(number, zone),
             Type::TimestampTzNs(zone) => Value::TimestampTzNs(number, zone),
-            Type::Interval => Value::Interval(number),
+            Type::Interval(IntervalKind::Parts) => panic!("it has two numbers, like text"),
+            Type::Interval(kind) => Value::Interval(parts_of_interval(number, kind)),
             Type::Time => Value::Time(number),
             Type::Decimal { scale, .. } => Value::Decimal(number, scale),
             Type::Float32 => Value::Float32(f32::from_bits(number as u32)),
@@ -256,7 +263,7 @@ impl fmt::Display for Value<'_> {
             Value::TimestampNs(nanos) => (nanos, Type::TimestampNs),
             Value::TimestampTz(micros, zone) => (micros, Type::TimestampTz(zone)),
             Value::TimestampTzNs(nanos, zone) => (nanos, Type::TimestampTzNs(zone)),
-            Value::Interval(micros) => (micros, Type::Interval),
+            Value::Interval(parts) => return write_interval(f, parts),
             Value::Time(micros) => (micros, Type::Time),
             Value::Decimal(value, scale) => (value, Type::Decimal { digits: 38, scale }),
             Value::Float32(value) => (value.to_bits() as i64, Type::Float32),
@@ -336,7 +343,13 @@ mod tests {
             (240 * HOUR + 61_020_000, "10 days 00:01:01.02"),
             (i64::MAX, "106751991 days 04:00:54.775807"),
         ] {
-            assert_eq!(Value::Interval(micros).to_string(), text);
+            assert_eq!(Value::new(micros, Type::Interval(IntervalKind::Days)).to_string(), text);
+        }
+        for (micros, text) in [(0, "00:00:00"), (27 * HOUR, "27:00:00"), (-127 * HOUR - 500_000, "-127:00:00.5"), (i64::MAX, "2562047788:00:54.775807")] {
+            assert_eq!(Value::new(micros, Type::Interval(IntervalKind::Time)).to_string(), text);
+        }
+        for (parts, text) in [([14, -1, HOUR], "1 year 2 months -1 day 01:00:00"), ([-1, 0, 0], "-1 month"), ([24, 2, 0], "2 years 2 days"), ([0, 0, 0], "00:00:00"), ([-13, 0, -26 * HOUR], "-1 year -1 month -26:00:00")] {
+            assert_eq!(Value::Interval(parts).to_string(), text);
         }
         for (micros, text) in [(0, "00:00:00"), (37_230_500_000, "10:20:30.5"), (24 * HOUR, "24:00:00"), (24 * HOUR - 1, "23:59:59.999999")] {
             assert_eq!(Value::Time(micros).to_string(), text);

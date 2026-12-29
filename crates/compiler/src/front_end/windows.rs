@@ -433,20 +433,23 @@ impl Sort {
     fn add(self, level: &Level, context: &Context) {
         let Sort { partition, order, calls } = self;
         let mut functions: Vec<WindowFunction> = vec![];
-        let of_calls: Vec<usize> = calls.iter().map(|call| {
-            let value = match &call.of {
-                Of::Aggregates(aggregates, frame) => WindowValue::Aggregate(aggregates.parts[0].clone(), frame.clone()),
-                Of::Function(value) => value.clone(),
+        let of_calls: Vec<Vec<usize>> = calls.iter().map(|call| {
+            let values = match &call.of {
+                Of::Aggregates(aggregates, frame) => aggregates.parts.iter().map(|part| WindowValue::Aggregate(part.clone(), frame.clone())).collect(),
+                Of::Function(value) => vec![value.clone()],
             };
-            let function = WindowFunction { partition: partition.len(), order: partition.len() + call.order.len(), value };
-            functions.iter().position(|other| *other == function).unwrap_or_else(|| {
-                functions.push(function);
-                functions.len() - 1
-            })
+            let functions = values.into_iter().map(|value| {
+                let function = WindowFunction { partition: partition.len(), order: partition.len() + call.order.len(), value };
+                functions.iter().position(|other| *other == function).unwrap_or_else(|| {
+                    functions.push(function);
+                    functions.len() - 1
+                })
+            });
+            functions.collect()
         }).collect();
         let keys = partition.into_iter().map(|expr| SortKey { expr, descending: false, nulls_first: false }).chain(order).collect();
         let columns = level.sort_for(context, keys, functions);
-        calls.iter().zip(of_calls).for_each(|(call, number)| level.remember(&call.expr, &call.value(std::iter::once(columns[number].clone()))));
+        calls.iter().zip(of_calls).for_each(|(call, numbers)| level.remember(&call.expr, &call.value(numbers.into_iter().map(|number| columns[number].clone()))));
     }
 }
 
@@ -457,6 +460,8 @@ impl Call {
         let mut partition = own.to_vec();
         for key in &window.partition_by {
             let key = expression(key, scope)?;
+            intervals::check_key(key.ty)?;
+            let key = intervals::sortable(key);
             // One that's the same for all rows makes no difference.
             if !key.columns().is_empty() && !partition.contains(&key) {
                 partition.push(key);
@@ -679,7 +684,11 @@ fn limit(key: &SortKey, offset: &ast::Expr, is_before: bool, has_current_row: bo
     let op = if is_before != key.descending { Arithmetic::Subtract } else { Arithmetic::Add };
     let number = |value: Expr| if value.ty == Type::Int64 { value } else { value.cast(Type::Int64) };
     let mut is_next = false;
-    let (value, limit) = if let Timed::Interval(interval) = intervals::timed(offset, scope)? {
+    let timed = intervals::timed(offset, scope)?;
+    let (value, limit) = if let Timed::Interval(interval) = &timed && intervals::is_interval(value.ty) && let Some(length @ 0..) = types::constant(&interval.length()) {
+        // They are sorted by their length as well.
+        (number(value.clone()), types::limited_sum(op, number(value), length))
+    } else if let Timed::Interval(interval) = timed {
         let is_positive = interval.known().is_some_and(|known| known.months >= 0 && known.days >= 0 && known.micros >= 0);
         if !is_positive || !types::is_moment(value.ty) {
             return Ok(None);

@@ -37,6 +37,7 @@ Bugs that we came across in other engines and libraries while testing ours.
 | [`date_sub` of moments](#date_sub-of-moments-ignores-microseconds) | DuckDB | Off by one | None found |
 | [`to_timestamp` with a time zone](#to_timestamp-of-a-whole-number-is-off-by-the-time-zone) | DataFusion | Hours too early | None found |
 | [`date_diff` of weeks](#date_diff-doesnt-count-the-starts-of-weeks) | DuckDB | One week too few | [Fixed](https://github.com/duckdb/duckdb/issues/4635) in 2022, but it's back |
+| [`greatest` and `least` of intervals](#greatest-and-least-dont-go-by-the-length-of-intervals) | DuckDB | The wrong one | [Open](https://github.com/duckdb/duckdb/issues/30326) |
 | [Weekdays next to a week in `strptime`](#strptime-ignores-the-weekday-next-to-a-week) | DuckDB | Another day of the week | None found |
 | [`round` of a large float](#round-changes-a-number-thats-already-rounded) | Both | Last digit wrong | [Related](https://github.com/duckdb/duckdb/issues/29811), open |
 | [`round` with negative digits](#round-with-a-negative-number-of-digits-is-wrong-for-large-floats) | Both | Last digit wrong | None found |
@@ -330,6 +331,20 @@ SELECT date_diff('week', DATE '2024-01-07', DATE '2024-01-08');
 - **We do the same,** on purpose: `date_diff('week', ...)` counts whole seven days in ours, too.
 - **Found:** 2026-12-28, while adding the function.
 - **Issue:** [#4635](https://github.com/duckdb/duckdb/issues/4635), closed. There, DuckDB's developers said that it should count Mondays, and [fixed it](https://github.com/duckdb/duckdb/pull/4648) in 2022. We found no newer issue. (2026-12-28)
+
+### `greatest` and `least` don't go by the length of intervals
+
+DuckDB:
+
+```sql
+SELECT greatest(INTERVAL '26 hours', INTERVAL '1 day'), INTERVAL '26 hours' > INTERVAL '1 day';
+-- 1 day and true. The first one should be 26:00:00
+```
+
+- **Right:** comparisons, `ORDER BY` and `max` count 24 hours for a day and 30 days for a month. PostgreSQL returns `26:00:00`.
+- **When:** the longer one has fewer months or days. `greatest` and `least` compare the months first, then the days, and then the time.
+- **Found:** 2026-12-28, while testing intervals with random values.
+- **Issue:** [open](https://github.com/duckdb/duckdb/issues/30326). A comment on [another change](https://github.com/duckdb/duckdb/pull/29102) says that `main` is already right for intervals, after 2.0.1.
 
 ### `strptime` ignores the weekday next to a week
 

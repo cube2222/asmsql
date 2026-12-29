@@ -192,6 +192,8 @@ impl Expr {
                 Expr { ty, kind: ExprKind::OfText { function: TextFunction::Json(first.then(function)), value } }
             }
             ExprKind::Text(text) if ty.is_text() => Expr { ty, ..Expr::text(&function.apply_text(text.bytes())) },
+            // The length of an interval, which is only null if one of the others is as well.
+            ExprKind::OfRow { function: RowFunction::Interval, values } if function == TextFunction::Prefix(64) => values[0].clone(),
             ExprKind::Text(text) => Expr::constant(function.apply(text.bytes()), ty),
             _ => Expr { ty, kind: ExprKind::OfText { function: function.clone(), value: Box::new(text) } },
         })

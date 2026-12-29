@@ -12,7 +12,7 @@
 
 use super::{
     expression::{Scope, alternatives, constant_text, expression, is_null, unnamed_arguments},
-    intervals::{self, Interval, Timed},
+    intervals::{self, Timed},
     lists,
     types::{self, length_of_day, limited_sum, long},
     unsupported, zones,
@@ -281,7 +281,6 @@ fn days_between(expr: &ast::Expr, ends: Type, step: &ast::Expr, scope: &mut dyn 
         Some(text) => intervals::constant(&text)?,
         None => match intervals::timed(step, scope)? {
             Timed::Interval(interval) => interval,
-            Timed::Value(value) if value.ty == Type::Interval => Interval::of(value),
             Timed::Value(_) => return unsupported(format!("`{expr}`, because the step isn't an interval")),
         },
     };

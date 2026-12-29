@@ -1,26 +1,46 @@
-//! Intervals. While planning, their months, days and microseconds are separate, because months have different lengths. So `d + n * INTERVAL '1 month'` adds `n` months
-//! to a date, and nothing is stored for the interval itself:
+//! Intervals. While planning, their months, days and microseconds are separate, because months and days have different lengths. So `d + n * INTERVAL '1 month'` adds `n` months to
+//! a date, and nothing is stored for the interval itself:
 //!
 //! ```text
 //! n * INTERVAL '1 month 2 hours' → n months, 0 days, n * 7,200,000,000 microseconds
 //! ```
 //!
-//! Anywhere else, an interval is a value with the type [`Type::Interval`], which is a single number. That's only possible without months.
+//! Only as a value that's stored, it becomes one of the [kinds](IntervalKind) of [`Type::Interval`]: a single number if all but one of the parts are always 0, or if it's the difference
+//! of two moments, and [all three of them](crate::intervals) otherwise. They are compared, sorted and grouped by their length, where a month has 30 days and a day 24 hours.
 
-use super::{dates, days, expression::{Scope, expression, integer, unnamed_arguments}, json, types, unsupported};
-use crate::{Arithmetic, Error, Expr, Result, Type, calendar::{DAY, SECOND}, text::cannot_convert};
+use super::{
+    dates::{self, DAYS_PER_MONTH, SECONDS_PER_DAY},
+    days, expression::{Scope, expression, integer, unnamed_arguments}, json, lists,
+    subqueries::Context,
+    types::{self, float, with_constant},
+    unsupported,
+};
+use crate::{
+    Aggregate, Arithmetic, Comparison, Error, Expr, ExprKind, FloatFunction, IntervalKind, KeySet, Origin, Plan, Query, Result, RowFunction, TextFunction, Type,
+    calendar::{DAY, SECOND},
+    intervals::{IntervalPart, MONTH},
+    plan::type_of_missing_keys,
+    text::cannot_convert,
+};
 use sqlparser::ast::{self, BinaryOperator, CastKind, DataType, UnaryOperator};
 
-/// Each of these can be calculated, and constants already are.
+/// The type of those that are stored with all of their parts, and the one of their length, by which they are compared.
+pub const PARTS: Type = Type::Interval(IntervalKind::Parts);
+pub const LENGTH: Type = Type::Interval(IntervalKind::Days);
+
+/// Each of these can be calculated, and constants already are. All are whole numbers with 64 bits.
 #[derive(Clone, Debug)]
 pub struct Interval {
     pub months: Expr,
     pub days: Expr,
-    /// As an interval.
     pub micros: Expr,
+    /// The length, if it takes less than adding up the others.
+    length: Option<Expr>,
+    /// If the others only come from its length, the kind of value that this is.
+    kind: Option<IntervalKind>,
 }
 
-/// What an expression can be, if intervals aren't values yet.
+/// What an expression can be. Intervals aren't values yet.
 pub enum Timed {
     Interval(Interval),
     Value(Expr),
@@ -32,6 +52,10 @@ fn number(number: i64) -> Expr {
 
 pub fn is_zero(part: &Expr) -> bool {
     types::constant(part) == Some(0)
+}
+
+pub fn is_interval(ty: Type) -> bool {
+    matches!(ty, Type::Interval(_))
 }
 
 /// Without doing anything if one of them is 0.
@@ -50,14 +74,39 @@ pub fn product(value: Expr, times: Expr, ty: Type) -> Expr {
 
 impl From<dates::Interval> for Interval {
     fn from(dates::Interval { months, days, micros }: dates::Interval) -> Self {
-        Interval { months: number(months), days: number(days), micros: Expr::constant(micros, Type::Interval) }
+        Interval::new(number(months), number(days), number(micros))
     }
 }
 
 impl Interval {
-    /// Of a value.
+    pub fn new(months: Expr, days: Expr, micros: Expr) -> Interval {
+        Interval { months, days, micros, length: None, kind: None }
+    }
+
+    /// Of a value that's stored.
     pub fn of(value: Expr) -> Interval {
-        Interval { micros: value, ..Interval::from(dates::Interval::default()) }
+        let Type::Interval(kind) = value.ty else { unreachable!("it's an interval") };
+        if types::is_null(&value) {
+            let null = Expr::null(Type::Int64);
+            return Interval::new(null.clone(), null.clone(), null);
+        }
+        match kind {
+            IntervalKind::Days | IntervalKind::Passed => {
+                let length = types::converted(value, Type::Int64);
+                let [days, micros] = [Arithmetic::Divide, Arithmetic::Remainder].map(|op| with_constant(op, length.clone(), DAY, Type::Int64));
+                Interval { length: Some(length), kind: Some(kind), ..Interval::new(number(0), days, micros) }
+            }
+            IntervalKind::Time => Interval::new(number(0), number(0), types::converted(value, Type::Int64)),
+            IntervalKind::Parts => {
+                let [length, days, months] = match &value.kind {
+                    ExprKind::OfRow { function: RowFunction::Interval, values } => values.clone().try_into().expect("there are three"),
+                    _ => [TextFunction::Prefix(64), TextFunction::IntervalPart(IntervalPart::Days), TextFunction::IntervalPart(IntervalPart::Months)].map(|part| Expr::of_text(part, value.clone())),
+                };
+                let others = Interval::new(months.clone(), days.clone(), number(0)).length();
+                let micros = types::calculation(Arithmetic::Subtract, length.clone(), others, Type::Int64);
+                Interval { length: Some(length), ..Interval::new(months, days, micros) }
+            }
+        }
     }
 
     /// If it's a constant.
@@ -70,83 +119,142 @@ impl Interval {
         !is_zero(&self.months)
     }
 
+    /// As a value that's stored.
+    pub fn value(self) -> Result<Expr> {
+        let number = |number: Expr, kind: IntervalKind| Ok(types::converted(number, Type::Interval(kind)));
+        if let Some(kind) = self.kind {
+            return number(self.length(), kind);
+        }
+        if self.known().is_some_and(|known| known.compared().is_none()) {
+            return Err(too_long());
+        }
+        match [&self.months, &self.days, &self.micros].map(is_zero) {
+            [true, true, _] => number(self.micros, IntervalKind::Time),
+            [true, _, true] => number(self.length(), IntervalKind::Days),
+            _ => Ok(self.packed()),
+        }
+    }
+
+    /// As a value with all of its parts.
+    fn packed(self) -> Expr {
+        let length = self.length();
+        // There are 32 bits for each of these, as in the others.
+        let [days, months] = [self.days, self.months].map(|count| types::converted(types::converted(count, Type::Int32), Type::Int64));
+        Expr::of_row(RowFunction::Interval, vec![length, days, months])
+    }
+
     pub fn plus(self, other: Interval) -> Interval {
-        Interval { months: sum(self.months, other.months, Type::Int64), days: sum(self.days, other.days, Type::Int64), micros: sum(self.micros, other.micros, Type::Interval) }
+        // Then it stays what it is.
+        let nothing = Some(dates::Interval::default());
+        if other.known() == nothing {
+            return self;
+        }
+        if self.known() == nothing {
+            return other;
+        }
+        // Then comparing it is about this sum, and not about the parts of a difference.
+        let length = (self.length.is_some() || other.length.is_some()).then(|| sum(self.length(), other.length(), Type::Int64));
+        Interval { length, ..Interval::new(sum(self.months, other.months, Type::Int64), sum(self.days, other.days, Type::Int64), sum(self.micros, other.micros, Type::Int64)) }
     }
 
     pub fn negated(self) -> Interval {
-        self.times_whole(number(-1))
+        Interval { kind: self.kind, ..self.times_whole(number(-1)) }
     }
 
     fn times_whole(self, count: Expr) -> Interval {
-        Interval { months: product(self.months, count.clone(), Type::Int64), days: product(self.days, count.clone(), Type::Int64), micros: product(self.micros, count, Type::Interval) }
+        let [months, days, micros] = [self.months, self.days, self.micros].map(|part| product(part, count.clone(), Type::Int64));
+        Interval { length: self.length.map(|length| product(length, count, Type::Int64)), ..Interval::new(months, days, micros) }
     }
 
     /// This many times, or divided by that.
     fn times(self, count: Expr, divides: bool) -> Result<Interval> {
-        if !divides && matches!(count.ty, Type::Int32 | Type::Int64) {
+        let is_whole = matches!(count.ty, Type::Int32 | Type::Int64);
+        if !divides && is_whole {
             return Ok(self.times_whole(count));
         }
         if !types::is_number(count.ty) && !count.ty.is_float() {
             return unsupported(format!("calculating with INTERVAL and {}", count.ty));
         }
-        let real = types::cast(count.clone(), Type::Float64)?;
+        let real = types::cast(count, Type::Float64)?;
+        if divides && types::constant(&real).is_some_and(|bits| f64::from_bits(bits as u64) == 0.0) {
+            return Err(Error::NoResult("an interval can't be divided by 0".into()));
+        }
         if let (Some(known), Some(bits)) = (self.known(), types::constant(&real)) {
-            let real = f64::from_bits(bits as u64);
-            let result = known.times_real(if divides { 1.0 / real } else { real });
-            return result.map(Interval::from).ok_or_else(|| Error::NoResult("the interval is too long".into()));
+            return known.times_real(f64::from_bits(bits as u64), divides).map(Interval::from).ok_or_else(too_long);
         }
-        if self.has_months() {
-            return unsupported("a part of a month that isn't a constant, because months have different lengths");
+        if let (true, Some(kind)) = (divides && is_whole, self.kind) {
+            // What's left of the days and the time are less than a day together, so that's the same.
+            let length = types::float_calculation(Arithmetic::Divide, types::converted_float(self.length(), Type::Float64), real);
+            return Ok(Interval::of(types::converted_float(length, Type::Interval(kind))));
         }
-        let length = self.length();
-        let result = if divides { types::quotient(length, count)? } else { types::arithmetic(Arithmetic::Multiply, length, count)? };
-        Ok(Interval::of(result))
+        Ok(times_real(self, real, divides))
     }
 
-    /// All but the months, as a value.
+    /// What two of them are compared by: a month has 30 days, and a day 24 hours, as in PostgreSQL and DuckDB.
     pub fn length(&self) -> Expr {
-        sum(product(self.days.clone(), number(DAY), Type::Interval), self.micros.clone(), Type::Interval)
+        if let Some(length) = &self.length {
+            return length.clone();
+        }
+        let long_parts = [(&self.months, MONTH), (&self.days, DAY)].map(|(count, unit)| product(count.clone(), number(unit), Type::Int64));
+        long_parts.into_iter().rev().fold(self.micros.clone(), |length, part| sum(part, length, Type::Int64))
     }
 
-    /// As a value that is compared with others, where a month has 30 days, as in PostgreSQL and DuckDB.
-    pub fn for_comparison(&self) -> Expr {
-        sum(product(self.months.clone(), number(30 * DAY), Type::Interval), self.length(), Type::Interval)
+    /// An interval is null if any of its parts is. For whoever needs only some of them, this makes all of them null then.
+    pub fn null_together(self) -> Interval {
+        let parts = [&self.months, &self.days, &self.micros];
+        // Whether a part is never null without another one.
+        let follows = |part: &Expr, other: &Expr| types::constant(part).is_some() || part.is_strict() && other.is_strict() && part.column_numbers().is_subset(&other.column_numbers());
+        let [months, days, micros] = parts.map(|part| {
+            let mut others: Vec<&Expr> = vec![];
+            for other in parts {
+                if !follows(other, part) && !others.iter().any(|earlier| follows(other, earlier)) {
+                    others.push(other);
+                }
+            }
+            let is_null = others.into_iter().map(|other| other.clone().is_null()).reduce(Expr::or);
+            is_null.map_or(part.clone(), |is_null| types::either(is_null, Expr::null(Type::Int64), part.clone()))
+        });
+        Interval { months, days, micros, ..self }
     }
 
-    /// `extract`. As for all intervals, 26 hours are a day and two hours. A negative one has negative parts.
+    /// `extract`. Each part of a negative one is negative.
     pub fn part(self, name: &str) -> Result<Expr> {
-        let calculate = |op, value: Expr, constant: i64| types::with_constant(op, value, constant, Type::Int64);
-        let of_months = |unit: i64, count: Option<i64>| {
-            let units = calculate(Arithmetic::Divide, self.months.clone(), unit);
-            count.map_or(units.clone(), |count| calculate(Arithmetic::Remainder, units, count))
-        };
-        // Everything that's left of a larger unit, in the smaller one.
-        let of_length = |larger: Option<i64>, unit: i64| {
-            let length = self.length();
-            let rest = larger.map_or(length.clone(), |larger| calculate(Arithmetic::Remainder, length, larger));
-            calculate(Arithmetic::Divide, rest, unit)
+        let name = &dates::part_name(name)[..];
+        // This one needs all parts anyway.
+        let all = if name == "epoch" { self } else { self.null_together() };
+        all.part_of_all(name)
+    }
+
+    fn part_of_all(self, name: &str) -> Result<Expr> {
+        // What's left of the larger unit, in the smaller one.
+        let of = |value: &Expr, larger: Option<i64>, unit: i64| {
+            let rest = larger.map_or(value.clone(), |larger| with_constant(Arithmetic::Remainder, value.clone(), larger, Type::Int64));
+            with_constant(Arithmetic::Divide, rest, unit, Type::Int64)
         };
         const MINUTE: i64 = 60 * SECOND;
         const HOUR: i64 = 60 * MINUTE;
-        Ok(match &dates::part_name(name)[..] {
-            "millennium" => of_months(12_000, None),
-            "century" => of_months(1200, None),
-            "decade" => of_months(120, None),
-            "year" => of_months(12, None),
-            "quarter" => calculate(Arithmetic::Add, of_months(3, Some(4)), 1),
-            "month" => of_months(1, Some(12)),
-            "day" => of_length(None, DAY),
-            "hour" => of_length(Some(DAY), HOUR),
-            "minute" => of_length(Some(HOUR), MINUTE),
-            "second" => of_length(Some(MINUTE), SECOND),
-            "millisecond" => of_length(Some(MINUTE), SECOND / 1000),
-            "microsecond" => of_length(Some(MINUTE), 1),
+        Ok(match name {
+            "millennium" => of(&self.months, None, 12_000),
+            "century" => of(&self.months, None, 1200),
+            "decade" => of(&self.months, None, 120),
+            "year" => of(&self.months, None, 12),
+            "quarter" => with_constant(Arithmetic::Add, of(&self.months, Some(12), 3), 1, Type::Int64),
+            "month" => of(&self.months, Some(12), 1),
+            "day" => self.days,
+            "hour" => of(&self.micros, None, HOUR),
+            "minute" => of(&self.micros, Some(HOUR), MINUTE),
+            "second" => of(&self.micros, Some(MINUTE), SECOND),
+            "millisecond" => of(&self.micros, Some(MINUTE), SECOND / 1000),
+            "microsecond" => of(&self.micros, Some(MINUTE), 1),
             // As in PostgreSQL and DuckDB, a year has 365.25 days here, and the months that are left have 30.
             "epoch" => {
                 const QUARTER: i64 = DAY / 4;
-                let [years, months] = [(of_months(12, None), 1461 * QUARTER), (of_months(1, Some(12)), 30 * DAY)].map(|(count, unit)| product(count, number(unit), Type::Interval));
-                days::seconds(sum(sum(years, months, Type::Interval), self.length(), Type::Interval), SECOND)?
+                let years = product(of(&self.months, None, 12), number(1461 * QUARTER), Type::Int64);
+                if !self.has_months() {
+                    return days::seconds(self.length(), SECOND);
+                }
+                let others = Interval { months: of(&self.months, Some(12), 1), length: None, ..self };
+                days::seconds(sum(years, others.length(), Type::Int64), SECOND)?
             }
             _ => return unsupported(format!("the `{name}` of an interval")),
         })
@@ -154,21 +262,209 @@ impl Interval {
 
     /// `date_trunc`, towards zero.
     pub fn start_of(self, name: &str) -> Result<Expr> {
-        let unit = dates::Interval::unit(name).and_then(dates::Interval::length).filter(|unit| *unit <= DAY);
-        let Some(unit) = unit.filter(|_| !self.has_months()) else { return unsupported(format!("`date_trunc` of an interval with `{name}`")) };
-        Ok(types::calculation(Arithmetic::Multiply, types::with_constant(Arithmetic::Divide, self.length(), unit, Type::Int64), number(unit), Type::Interval))
+        let Some(unit) = dates::Interval::unit(name) else { return unsupported(format!("`date_trunc` of an interval with `{name}`")) };
+        let of = |value: Expr, unit: i64| with_constant(Arithmetic::Multiply, with_constant(Arithmetic::Divide, value, unit, Type::Int64), unit, Type::Int64);
+        let Interval { months, days, micros, .. } = self.null_together();
+        match unit {
+            dates::Interval { months: unit @ 1.., .. } => Interval::new(of(months, unit), number(0), number(0)),
+            // As in PostgreSQL, a week is one of the same month.
+            dates::Interval { days: unit @ 1.., .. } => Interval::new(months, of(days, unit), number(0)),
+            dates::Interval { micros: unit, .. } => Interval::new(months, days, of(micros, unit)),
+        }.value()
     }
+
+    /// The one that's between two stored ones, at a distance from 0 to 1.
+    pub fn between(lower: Expr, upper: Expr, distance: Expr) -> Expr {
+        let [lower, upper] = [lower, upper].map(Interval::of);
+        let difference = upper.plus(lower.clone().negated());
+        lower.plus(times_real(difference, distance, false)).packed()
+    }
+
+    /// Its months and days as those of a local time, and the time that passes after that, for adding it to a value of this type.
+    pub fn next_to(self, ty: Type) -> Interval {
+        // All days have the same length, or it's about time that passed.
+        let is_time = !self.has_months() && ty.zone().is_none() || self.kind == Some(IntervalKind::Passed);
+        if self.length.is_some() && is_time { Interval::new(number(0), number(0), self.length()) } else { self }
+    }
+}
+
+fn too_long() -> Error {
+    Error::NoResult("the interval is too long".into())
+}
+
+/// The same as [`dates::Interval::times_real`] for parts that are only known later.
+fn times_real(interval: Interval, count: Expr, divides: bool) -> Interval {
+    let calculate = |op: Arithmetic, left: Expr, right: Expr| types::float_calculation(op, left, right);
+    let with = |op: Arithmetic, left: Expr, right: f64| types::float_calculation(op, left, float(right, Type::Float64));
+    let of = |function: FloatFunction, value: Expr| Expr::of_float(function, value);
+    let whole = |value: Expr| {
+        let is_negative = types::against(Comparison::Lt, value.clone(), 0, 0).expect("it's a number");
+        types::either(is_negative, of(FloatFunction::Ceil, value.clone()), of(FloatFunction::Floor, value))
+    };
+    let rest = |value: &Expr| calculate(Arithmetic::Subtract, value.clone(), whole(value.clone()));
+    let rounded = |value: Expr| of(FloatFunction::Round(6), value);
+    let part = |part: Expr| calculate(if divides { Arithmetic::Divide } else { Arithmetic::Multiply }, types::converted_float(part, Type::Float64), count.clone());
+    let as_number = |value: Expr| types::converted_float(value, Type::Int64);
+
+    let Interval { months, days, micros, .. } = interval;
+    if [&months, &days].into_iter().all(is_zero) {
+        return Interval::new(months, days, as_number(part(micros)));
+    }
+    let (new_months, days_of_month) = if is_zero(&months) { (months, None) } else {
+        let months = part(months);
+        (as_number(whole(months.clone())), Some(rounded(with(Arithmetic::Multiply, rest(&months), DAYS_PER_MONTH as f64))))
+    };
+    let days = part(days);
+    let left = days_of_month.iter().map(&rest).fold(rest(&days), |left, more| calculate(Arithmetic::Add, left, more));
+    let seconds = rounded(with(Arithmetic::Multiply, left, SECONDS_PER_DAY));
+    let more_days = whole(with(Arithmetic::Divide, seconds.clone(), SECONDS_PER_DAY));
+    let seconds = calculate(Arithmetic::Subtract, seconds, with(Arithmetic::Multiply, more_days.clone(), SECONDS_PER_DAY));
+    let new_days = days_of_month.map(whole).into_iter().chain([more_days]).fold(whole(days), |days, more| calculate(Arithmetic::Add, days, more));
+    let micros = calculate(Arithmetic::Add, part(micros), with(Arithmetic::Multiply, seconds, 1e6));
+    Interval::new(new_months, as_number(new_days), as_number(micros))
+}
+
+/// The sum or the average of some intervals, given the sums of their months, days and microseconds, and how many there were.
+pub fn of_sums(mut columns: impl Iterator<Item = Expr>, is_average: bool) -> Expr {
+    let mut next = || columns.next().expect("all of its parts are there");
+    let sums = Interval::new(next(), next(), next());
+    if is_average { shared(sums, next()).packed() } else { sums.packed() }
+}
+
+/// An interval divided by a whole number. As for any other division, what's left of the months becomes days, and what's left of the days becomes time. But with whole numbers,
+/// only the microseconds are rounded. PostgreSQL also rounds the days in between, so its averages can be a few hundredths of a second off.
+fn shared(Interval { months, days, micros, .. }: Interval, count: Expr) -> Interval {
+    let calculate = |op: Arithmetic, left: Expr, right: Expr| types::calculation(op, left, right, Type::Int64);
+    let divided = |value: &Expr| [Arithmetic::Divide, Arithmetic::Remainder].map(|op| calculate(op, value.clone(), count.clone()));
+    let [months, left] = divided(&months);
+    let [of_months, left_of_months] = divided(&product(left, number(DAYS_PER_MONTH), Type::Int64));
+    let [days, left] = divided(&days);
+    let [more, left] = divided(&calculate(Arithmetic::Add, left_of_months, left));
+    let days = [of_months, more].into_iter().fold(days, |days, more| calculate(Arithmetic::Add, days, more));
+    let real = |value: Expr| types::converted_float(value, Type::Float64);
+    let rest = types::float_calculation(Arithmetic::Multiply, real(left), float(DAY as f64, Type::Float64));
+    let all = types::float_calculation(Arithmetic::Add, real(micros), rest);
+    Interval::new(months, days, types::converted_float(types::float_calculation(Arithmetic::Divide, all, real(count)), Type::Int64))
+}
+
+/// The number that a value is compared, sorted and grouped by. For all but intervals, that's the value itself.
+pub fn key(value: Expr) -> Expr {
+    if is_interval(value.ty) { types::converted(Interval::of(value).length(), LENGTH) } else { value }
+}
+
+/// A value that can be sorted and grouped by: for those with all of their parts, that's the length.
+pub fn sortable(value: Expr) -> Expr {
+    if value.ty == PARTS { key(value) } else { value }
+}
+
+/// Lists are compared byte by byte, which would be wrong for intervals that have the same length, but other parts.
+pub fn check_key(ty: Type) -> Result<()> {
+    match lists::values_of(ty) {
+        Some(PARTS) => unsupported(format!("comparing, sorting or grouping {ty}, because intervals of the same length can look different")),
+        Some(of) => check_key(of),
+        None => Ok(()),
+    }
+}
+
+/// The rows of a table in groups. Intervals with all of their parts are grouped by their length, and each group has one of them:
+///
+/// ```text
+/// GROUP BY i, x → GROUP BY length(i), x, with min(i)
+/// ```
+pub fn grouped(context: &Context, input: Plan, keys: Vec<Expr>, sets: Vec<KeySet>, aggregates: Vec<Aggregate>) -> Plan {
+    let has_parts = |key: &&Expr| key.ty == PARTS;
+    if !keys.iter().any(|key| has_parts(&key)) {
+        return Plan::Aggregate { input: Box::new(input), keys, sets, aggregates };
+    }
+    // After the keys, there's a column that says which of them are missing, if there are several sets.
+    let missing = (!sets.is_empty()).then(|| Expr::column(keys.len(), type_of_missing_keys(keys.len())));
+    let first = keys.len() + missing.iter().len();
+    let mut next = first + aggregates.len();
+    let columns = keys.iter().enumerate().map(|(number, key)| {
+        if key.ty != PARTS {
+            return Expr::column(number, key.ty);
+        }
+        next += 1;
+        // Where the key is missing, it's null.
+        Expr::case(Expr::column(number, LENGTH).is_null(), Expr::null(PARTS), Expr::column(next - 1, PARTS))
+    });
+    let columns: Vec<Expr> = columns.collect();
+    let columns: Vec<Expr> = columns.into_iter().chain(missing).chain(aggregates.iter().enumerate().map(|(number, aggregate)| Expr::column(first + number, aggregate.ty()))).collect();
+    let ones = keys.iter().filter(has_parts).cloned().map(Aggregate::Min);
+    let aggregates = aggregates.into_iter().chain(ones).collect();
+    let groups = Plan::Aggregate { input: Box::new(input), keys: keys.into_iter().map(sortable).collect(), sets, aggregates };
+    let names = (0..columns.len()).map(|number| number.to_string()).collect();
+    let query = context.add(Query::new(Plan::Project { input: Box::new(groups), columns }, names));
+    Plan::Scan { origin: Origin::Query(query), facts: context.schema_of(query).facts }
+}
+
+/// The kind that all of these can have. If they are different ones, that's the one with all parts, unless only constants would have another one.
+pub fn common_kind<'a>(values: impl Iterator<Item = &'a Expr>) -> IntervalKind {
+    let kind = |value: &Expr| if let Type::Interval(kind) = value.ty { kind } else { IntervalKind::Parts };
+    let same = |kinds: Vec<IntervalKind>| if kinds.iter().all(|kind| *kind == kinds[0]) { kinds.first().copied() } else { Some(IntervalKind::Parts) };
+    let (constants, others): (Vec<&Expr>, Vec<&Expr>) = values.filter(|value| !types::is_null(value)).partition(|value| of_constant(value).is_some());
+    let of_constants = || same(constants.iter().map(|value| kind(value)).collect()).unwrap_or(IntervalKind::Time);
+    let Some(kind) = same(others.into_iter().map(kind).collect()) else { return of_constants() };
+    if constants.iter().all(|value| fits(value, kind)) { kind } else { IntervalKind::Parts }
+}
+
+fn of_constant(value: &Expr) -> Option<dates::Interval> {
+    if is_interval(value.ty) { Interval::of(value.clone()).known() } else { None }
+}
+
+/// Whether a constant looks the same as this kind.
+fn fits(value: &Expr, kind: IntervalKind) -> bool {
+    let Some(dates::Interval { months: 0, days, micros }) = of_constant(value) else { return false };
+    match kind {
+        IntervalKind::Time => days == 0,
+        // With the same sign, and less than a day of time.
+        IntervalKind::Days | IntervalKind::Passed => micros.abs() < DAY && days.signum() * micros.signum() >= 0,
+        IntervalKind::Parts => false,
+    }
+}
+
+/// As a value of this kind, which is the common one of several.
+pub fn as_kind(value: Expr, kind: IntervalKind) -> Result<Expr> {
+    match value.ty {
+        Type::Interval(own) if own == kind => Ok(value),
+        _ if types::is_null(&value) => Ok(Expr::null(Type::Interval(kind))),
+        _ if kind != IntervalKind::Parts => Ok(types::converted(Interval::of(value).length(), Type::Interval(kind))),
+        _ => Ok(Interval::of(value).packed()),
+    }
+}
+
+/// `+`, `-` and `*` of two values, of which at least one is an interval.
+pub fn arithmetic(op: Arithmetic, left: Expr, right: Expr) -> Result<Expr> {
+    let timed = |value: Expr| if is_interval(value.ty) { Timed::Interval(Interval::of(value)) } else { Timed::Value(value) };
+    let (l, r) = (left.ty, right.ty);
+    match combined(op, timed(left), timed(right))? {
+        Some(result) => result.value(),
+        None => unsupported(format!("calculating with {l} and {r}")),
+    }
+}
+
+/// The same for something that isn't a value yet. `None` if that's not possible.
+fn combined(op: Arithmetic, left: Timed, right: Timed) -> Result<Option<Timed>> {
+    let signed = |interval: Interval| if op == Arithmetic::Subtract { interval.negated() } else { interval };
+    let is_sum = matches!(op, Arithmetic::Add | Arithmetic::Subtract);
+    let can_move = |value: &Expr| types::is_moment(value.ty) || value.ty == Type::Time;
+    Ok(Some(match (left, right) {
+        (Timed::Interval(interval), Timed::Value(count)) | (Timed::Value(count), Timed::Interval(interval)) if op == Arithmetic::Multiply => Timed::Interval(interval.times(count, false)?),
+        (Timed::Interval(left), Timed::Interval(right)) if is_sum => Timed::Interval(left.plus(signed(right))),
+        (Timed::Value(value), Timed::Interval(interval)) if is_sum && can_move(&value) => Timed::Value(days::moved(value, signed(interval))),
+        (Timed::Interval(interval), Timed::Value(value)) if op == Arithmetic::Add && can_move(&value) => Timed::Value(days::moved(value, interval)),
+        // Nothing says whether it's a date or an interval.
+        (Timed::Value(null), Timed::Interval(_)) | (Timed::Interval(_), Timed::Value(null)) if types::is_null(&null) => Timed::Value(Expr::null(Type::Timestamp)),
+        _ => return Ok(None),
+    }))
 }
 
 impl Timed {
     /// As a value of its own.
-    pub fn value(self, expr: &ast::Expr) -> Result<Expr> {
+    pub fn value(self) -> Result<Expr> {
         match self {
             Timed::Value(value) => Ok(value),
-            Timed::Interval(interval) if interval.has_months() => {
-                unsupported(format!("`{expr}` as a value, because it has months, which have different lengths. It can be added to a date, though, and `extract` can take it apart"))
-            }
-            Timed::Interval(interval) => Ok(interval.length()),
+            Timed::Interval(interval) => interval.value(),
         }
     }
 
@@ -176,7 +472,7 @@ impl Timed {
     pub fn for_comparison(self) -> Expr {
         match self {
             Timed::Value(value) => value,
-            Timed::Interval(interval) => interval.for_comparison(),
+            Timed::Interval(interval) => types::converted(interval.length(), LENGTH),
         }
     }
 }
@@ -204,13 +500,17 @@ pub fn can_be_interval(expr: &ast::Expr) -> bool {
 
 /// The value of any expression, or an interval.
 pub fn timed(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Timed> {
+    let timed_value = |value: Expr| if is_interval(value.ty) { Timed::Interval(Interval::of(value)) } else { Timed::Value(value) };
     match expr {
         ast::Expr::Nested(inner) => timed(inner, scope),
         _ if can_be_interval(expr) => match json::column(expr, scope)? {
-            Some(column) => Ok(Timed::Value(column)),
-            None => calculated(expr, scope),
+            Some(column) => Ok(timed_value(column)),
+            None => Ok(match calculated(expr, scope)? {
+                Timed::Value(value) => timed_value(value),
+                interval => interval,
+            }),
         },
-        _ => expression(expr, scope).map(Timed::Value),
+        _ => expression(expr, scope).map(timed_value),
     }
 }
 
@@ -226,7 +526,7 @@ pub fn calculated(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Timed> {
         }),
         ast::Expr::Cast { expr: inner, .. } => match (&**inner, timed(inner, scope)?) {
             (ast::Expr::Value(ast::ValueWithSpan { value: ast::Value::SingleQuotedString(text), .. }), _) => constant(text).map(Timed::Interval),
-            (_, Timed::Value(value)) => types::cast(value, Type::Interval).map(Timed::Value),
+            (_, Timed::Value(value)) => types::cast(value, Type::Interval(IntervalKind::Time)).map(Timed::Value),
             (_, interval) => Ok(interval),
         },
         ast::Expr::Function(function) => {
@@ -247,26 +547,17 @@ pub fn calculated(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Timed> {
             }
         }
         ast::Expr::BinaryOp { left, op, right } => {
-            let sides = (timed(left, scope)?, timed(right, scope)?);
+            let (left, right) = (timed(left, scope)?, timed(right, scope)?);
             let op = match op {
                 BinaryOperator::Plus => Arithmetic::Add,
                 BinaryOperator::Minus => Arithmetic::Subtract,
                 BinaryOperator::Multiply => Arithmetic::Multiply,
-                _ => return divided(expr, sides),
+                _ => return divided(expr, (left, right)),
             };
-            let signed = |interval: Interval| if op == Arithmetic::Subtract { interval.negated() } else { interval };
-            match sides {
-                (Timed::Value(left), Timed::Value(right)) => types::arithmetic(op, left, right).map(Timed::Value),
-                (Timed::Interval(interval), Timed::Value(count)) | (Timed::Value(count), Timed::Interval(interval)) if op == Arithmetic::Multiply => interval.times(count, false).map(Timed::Interval),
-                (Timed::Interval(left), Timed::Interval(right)) if op != Arithmetic::Multiply => Ok(Timed::Interval(left.plus(signed(right)))),
-                (Timed::Value(value), Timed::Interval(interval)) if types::is_moment(value.ty) || value.ty == Type::Time => Ok(Timed::Value(days::moved(value, signed(interval)))),
-                (Timed::Interval(interval), Timed::Value(value)) if (types::is_moment(value.ty) || value.ty == Type::Time) && op == Arithmetic::Add => Ok(Timed::Value(days::moved(value, interval))),
-                (Timed::Value(value), Timed::Interval(interval)) if value.ty == Type::Interval => Ok(Timed::Interval(Interval::of(value).plus(signed(interval)))),
-                (Timed::Interval(interval), Timed::Value(value)) if value.ty == Type::Interval => Ok(Timed::Interval(interval.plus(signed(Interval::of(value))))),
-                // Nothing says whether it's a date or an interval.
-                (Timed::Value(null), _) | (_, Timed::Value(null)) if types::is_null(&null) => Ok(Timed::Value(Expr::null(Type::Timestamp))),
-                _ => unsupported(expr),
+            if let (Timed::Value(left), Timed::Value(right)) = (&left, &right) {
+                return types::arithmetic(op, left.clone(), right.clone()).map(Timed::Value);
             }
+            combined(op, left, right)?.map_or_else(|| unsupported(expr), Ok)
         }
         _ => unreachable!("`{expr}` is never an interval"),
     }
@@ -282,7 +573,7 @@ fn divided(expr: &ast::Expr, sides: (Timed, Timed)) -> Result<Timed> {
 
 /// The interval that a text stands for.
 pub fn constant(text: &str) -> Result<Interval> {
-    dates::Interval::new(text, None).map(Interval::from).ok_or_else(|| Error::NotConverted(cannot_convert(text.as_bytes(), Type::Interval)))
+    dates::Interval::new(text, None).map(Interval::from).ok_or_else(|| Error::NotConverted(cannot_convert(text.as_bytes(), Type::Interval(IntervalKind::Parts))))
 }
 
 /// `INTERVAL '1 day'`, `INTERVAL '1' DAY` or `INTERVAL (n + 1) DAY`.

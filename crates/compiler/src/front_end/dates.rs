@@ -83,7 +83,8 @@ pub struct Interval {
 }
 
 /// As in PostgreSQL and DuckDB, for whatever is left of a month.
-const DAYS_PER_MONTH: i64 = 30;
+pub const DAYS_PER_MONTH: i64 = 30;
+pub const SECONDS_PER_DAY: f64 = 86_400.0;
 
 impl Interval {
     /// Such as `3` and `MONTH`, or `1 year -2.5 days 10:20:30` without a unit.
@@ -153,19 +154,28 @@ impl Interval {
         Some(Interval { months: self.months.checked_mul(count)?, days: self.days.checked_mul(count)?, micros: self.micros.checked_mul(count)? })
     }
 
-    /// Rounded to microseconds.
-    pub fn times_real(self, count: f64) -> Option<Interval> {
-        let months = self.months as f64 * count;
-        let days = self.days as f64 * count + months.fract() * DAYS_PER_MONTH as f64;
-        // Without the last digits, which are only there because a float can't have the exact number.
-        let days = (days * 1e9).round() / 1e9;
-        let micros = (self.micros as f64 * count + days.fract() * DAY as f64).round();
+    /// This many times, or divided by it. What's left of a month goes to its days, and what's left of a day to its time, with the same rounding as in PostgreSQL and DuckDB.
+    /// The same for values that are only known later is [`intervals::times_real`](super::intervals::times_real).
+    pub fn times_real(self, count: f64, divides: bool) -> Option<Interval> {
+        let part = |part: i64| if divides { part as f64 / count } else { part as f64 * count };
+        // Floats can't have most fractions exactly.
+        let rounded = |number: f64| (number * 1e6).round_ties_even() / 1e6;
+        let (months, days) = (part(self.months), part(self.days));
+        let days_of_month = rounded(months.fract() * DAYS_PER_MONTH as f64);
+        let seconds = rounded((days.fract() + days_of_month.fract()) * SECONDS_PER_DAY);
+        let more_days = (seconds / SECONDS_PER_DAY).trunc();
+        let micros = part(self.micros) + (seconds - more_days * SECONDS_PER_DAY) * 1e6;
         let whole = |number: f64| (number.abs() < 9e18).then_some(number as i64);
-        Some(Interval { months: whole(months.trunc())?, days: whole(days.trunc())?, micros: whole(micros)? })
+        Some(Interval { months: whole(months.trunc())?, days: whole(days.trunc() + more_days + days_of_month.trunc())?, micros: whole(micros.round_ties_even())? })
     }
 
     pub fn plus(self, other: Interval) -> Option<Interval> {
         Some(Interval { months: self.months.checked_add(other.months)?, days: self.days.checked_add(other.days)?, micros: self.micros.checked_add(other.micros)? })
+    }
+
+    /// The length that it's compared by, where a month has 30 days. `None` if it's too long for that.
+    pub fn compared(self) -> Option<i64> {
+        self.months.checked_mul(DAYS_PER_MONTH)?.checked_add(self.days)?.checked_mul(DAY)?.checked_add(self.micros)
     }
 
     /// In microseconds. `None` if there are months in it, because these have different lengths.
@@ -324,7 +334,7 @@ mod tests {
         assert_eq!(Interval::new("1.5", Some(&DateTimeField::Day)), interval(0, 1, 12 * HOUR));
         assert_eq!(Interval::new("x", Some(&DateTimeField::Day)), None);
         let month = interval(1, 0, 0).unwrap();
-        assert_eq!((month.times_real(0.5), month.times_real(1.05), month.times_real(-2.4)), (interval(0, 15, 0), interval(1, 1, 12 * HOUR), interval(-2, -12, 0)));
+        assert_eq!((month.times_real(0.5, false), month.times_real(1.05, false), month.times_real(-2.4, false)), (interval(0, 15, 0), interval(1, 1, 12 * HOUR), interval(-2, -12, 0)));
         assert_eq!((month.length(), interval(0, 2, -1).unwrap().length()), (None, Some(2 * DAY - 1)));
     }
 }

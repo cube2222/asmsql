@@ -48,7 +48,7 @@ fn day_or_interval(expr: &ast::Expr, value: &ast::Expr, scope: &mut dyn Scope) -
         return Ok(Timed::Interval(interval));
     }
     let value = if string(value).is_some() { day(expr, value, scope)? } else { expression(value, scope)? };
-    Ok(if value.ty == Type::Interval { Timed::Interval(Interval::of(value)) } else { Timed::Value(value) })
+    Ok(Timed::Value(value))
 }
 
 /// A function with this name, if there's one about dates.
@@ -81,7 +81,6 @@ pub fn function(expr: &ast::Expr, name: &str, arguments: &[ast::Expr], scope: &m
         }
         ("date_add", [value, interval]) => match (day(expr, value, scope)?, intervals::timed(interval, scope)?) {
             (value, Timed::Interval(interval)) => Ok(moved(value, interval)),
-            (value, Timed::Value(interval)) if interval.ty == Type::Interval => types::arithmetic(Arithmetic::Add, value, interval),
             _ => unsupported(expr),
         },
         ("last_day", [value]) => Ok(last_of_month(date(zones::local(day(expr, value, scope)?)))),
@@ -180,7 +179,7 @@ pub fn function(expr: &ast::Expr, name: &str, arguments: &[ast::Expr], scope: &m
             };
             let width = match width {
                 Timed::Interval(width) => width.known(),
-                Timed::Value(width) => Interval::of(width).known(),
+                Timed::Value(_) => None,
             };
             let Some(width) = width else { return unsupported(format!("`{expr}`, because the width isn't a constant")) };
             let value = day_or_time(expr, value, scope)?;
@@ -321,7 +320,6 @@ pub fn seconds(value: Expr, unit: i64) -> Result<Expr> {
 /// A number of units with this many nanoseconds each, rounded down. For an interval, it's how long that is.
 fn units_since_1970(expr: &ast::Expr, value: Timed, unit: i64) -> Result<Expr> {
     let value = match value {
-        Timed::Interval(interval) if interval.has_months() => return unsupported(format!("`{expr}`, because months have different lengths")),
         Timed::Interval(interval) => interval.length(),
         Timed::Value(value) if value.ty.has_nanos() => return Ok(with_constant(Arithmetic::Floor, zones::utc(value), unit, Type::Int64)),
         Timed::Value(value) if is_moment(value.ty) => timestamp(zones::utc(value)),
@@ -395,19 +393,21 @@ fn day_in_month(date: Expr, month: Expr) -> Expr {
 
 /// A date or timestamp plus an interval. A date stays one, unless the interval has a time. Only the result has to be in range, and not
 /// what it would be after just the months.
-pub fn moved(value: Expr, Interval { months, days, micros }: Interval) -> Expr {
+pub fn moved(value: Expr, later: Interval) -> Expr {
     if types::is_null(&value) {
         return value;
     }
+    let Interval { months, days, micros, .. } = later.next_to(value.ty);
     if value.ty == Type::Time {
+        // Without the days, it can't be too large. It goes on after midnight.
+        let rest = with_constant(Arithmetic::Modulo, micros, DAY, Type::Int64);
+        let later = with_constant(Arithmetic::Modulo, calculation(Arithmetic::Add, value, rest, Type::Int64), DAY, Type::Time);
         // Days and months make no difference, unless nobody knows how many there are.
-        let later = types::arithmetic(Arithmetic::Add, value, types::converted(micros, Type::Interval)).expect("they fit together");
         let is_unknown = [months, days].into_iter().filter(|count| constant(count).is_none()).map(Expr::is_null).reduce(Expr::or);
         return is_unknown.map_or(later.clone(), |is_unknown| types::either(is_unknown, Expr::null(Type::Time), later));
     }
     if value.ty.zone().is_some() {
-        let later = Interval { months, days, micros: Expr::constant(0, Type::Interval) };
-        return zones::moved(value, later, micros);
+        return zones::moved(value, Interval::new(months, days, long(0)), micros);
     }
     let value = if !is_zero(&micros) && value.ty == Type::Date { timestamp(value) } else { value };
     let (ty, day) = (value.ty, length_of_day(value.ty).expect("it's a date or a timestamp"));
@@ -538,15 +538,16 @@ pub fn age(end: Expr, start: Expr) -> Interval {
     let of = |function: DateFunction, value: &Expr| of_date(function, date(value.clone()));
     let difference = |function: DateFunction| calculation(Arithmetic::Subtract, of(function, &last), of(function, &first), Type::Int64);
     let time = calculation(Arithmetic::Subtract, time_of_day(last.clone()), time_of_day(first.clone()), Type::Int64);
-    let micros = sum(product(difference(DateFunction::Day), long(DAY), Type::Interval), time, Type::Interval);
-    let is_missing = types::against(Comparison::Lt, types::converted(micros.clone(), Type::Int64), 0, 0).expect("it's a number");
+    let micros = sum(product(difference(DateFunction::Day), long(DAY), Type::Int64), time, Type::Int64);
+    let is_missing = types::against(Comparison::Lt, micros.clone(), 0, 0).expect("it's a number");
     let next = first_of_month(with_constant(Arithmetic::Add, of(DateFunction::Months, &first), 1, Type::Int64));
     let days_in_month = calculation(Arithmetic::Subtract, next, of(DateFunction::StartOfMonth, &first), Type::Int64);
-    let more = types::either(is_missing.clone(), product(days_in_month, long(DAY), Type::Interval), Expr::constant(0, Type::Interval));
+    let more = types::either(is_missing.clone(), product(days_in_month, long(DAY), Type::Int64), long(0));
     let one = types::cast(is_missing, Type::Int64).expect("it's a boolean");
     let months = calculation(Arithmetic::Subtract, difference(DateFunction::Months), one, Type::Int64);
-    let micros = sum(micros, more, Type::Interval);
-    Interval { months: signed(is_forward.clone(), months, Type::Int64), days: long(0), micros: signed(is_forward, micros, Type::Interval) }
+    let micros = signed(is_forward.clone(), sum(micros, more, Type::Int64), Type::Int64);
+    let [days, micros] = [Arithmetic::Divide, Arithmetic::Remainder].map(|op| with_constant(op, micros.clone(), DAY, Type::Int64));
+    Interval::new(signed(is_forward, months, Type::Int64), days, micros)
 }
 
 // ---- From parts ----

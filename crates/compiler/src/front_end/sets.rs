@@ -10,7 +10,7 @@
 //! a EXCEPT ALL b      as often as the first side has it more than the second one
 //! ```
 
-use super::{Clauses, recursion::{Named, Recursion, RoundOf}, subqueries::{Carried, Context, Outer}, types, unsupported};
+use super::{Clauses, intervals::{check_key, grouped}, recursion::{Named, Recursion, RoundOf}, subqueries::{Carried, Context, Outer}, types, unsupported};
 use crate::{Aggregate, Arithmetic, Compared, Comparison, Error, Expr, Facts, Origin, Plan, Query, Result, Type};
 use sqlparser::ast::{self, SetExpr, SetOperator, SetQuantifier};
 
@@ -130,6 +130,9 @@ impl<'a> SetOperation<'a> {
             match_names(&mut sides, carried)?;
         }
         with_same_types(&mut sides, carried)?;
+        if self.op != SetOperator::Union || !self.is_all {
+            sides[0].types().into_iter().try_for_each(check_key)?;
+        }
         Ok(sides)
     }
 
@@ -157,11 +160,11 @@ impl<'a> SetOperation<'a> {
         let rows = Plan::Scan { origin, facts: of_all };
         let columns: Vec<Expr> = types.iter().enumerate().map(|(number, ty)| Expr::column(number, *ty)).collect();
         if is_union {
-            let plan = if self.is_all { rows } else { Plan::Aggregate { input: Box::new(rows), keys: columns.clone(), sets: vec![], aggregates: vec![] } };
+            let plan = if self.is_all { rows } else { grouped(context, rows, columns.clone(), vec![], vec![]) };
             return Query::new(Plan::Project { input: Box::new(plan), columns }, names);
         }
         let [side, columns @ ..] = &columns[..] else { unreachable!("it was added") };
-        let groups = |aggregates: Vec<Aggregate>| Plan::Aggregate { input: Box::new(rows), keys: columns.to_vec(), sets: vec![], aggregates };
+        let groups = |aggregates: Vec<Aggregate>| grouped(context, rows, columns.to_vec(), vec![], aggregates);
         let names = names[1..].to_vec();
         let keys: Vec<Expr> = columns.iter().enumerate().map(|(number, key)| Expr::column(number, key.ty)).collect();
         let is_intersection = self.op == SetOperator::Intersect;

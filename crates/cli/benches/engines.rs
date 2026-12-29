@@ -416,6 +416,26 @@ fn join_queries(queries: &mut Vec<Query>) {
     }
 }
 
+/// Joins by time: how many sessions were active in each minute, the rate that was valid for a trade, periods that overlap, and the latest price before a trade. In a minute, up to 546
+/// sessions are active, and each one is in 10 minutes on average.
+fn period_queries(queries: &mut Vec<Query>) {
+    for (name, sql) in [
+        ("active in each minute", "SELECT max(n), sum(n) FROM (SELECT minute, count(*) AS n FROM {minutes} m JOIN {sessions} s ON started <= minute AND minute < ended GROUP BY minute) AS t"),
+        ("active, left join", "SELECT max(n), sum(n), count(*) FROM (SELECT minute, count(s.id) AS n FROM {minutes} m LEFT JOIN {sessions} s ON started <= minute AND minute < ended GROUP BY minute) AS t"),
+        ("active, sum and avg", "SELECT max(n), max(total), max(pages) FROM (SELECT minute, count(*) AS n, sum(price) AS total, avg(pages) AS pages FROM {minutes} m JOIN {sessions} s ON started <= minute AND minute < ended GROUP BY minute) AS t"),
+        ("active, subquery", "SELECT max(n), sum(n) FROM (SELECT (SELECT count(*) FROM {sessions} s WHERE started <= minute AND minute < ended) AS n FROM {minutes} m WHERE minute >= TIMESTAMP '2026-01-15 12:00:00' AND minute < TIMESTAMP '2026-01-15 14:00:00') AS t"),
+        ("active, for each country", "SELECT max(n), sum(n) FROM (SELECT country, minute, count(*) AS n FROM {minutes} m JOIN {sessions} s ON started <= minute AND minute < ended GROUP BY country, minute) AS t"),
+        ("active, max", "SELECT max(most), sum(most) FROM (SELECT minute, max(pages) AS most FROM {minutes} m JOIN {sessions} s ON started <= minute AND minute < ended GROUP BY minute) AS t"),
+        ("valid rates", "SELECT count(*), sum(amount * rate) FROM {trades} t JOIN {rates} r ON r.symbol = t.symbol AND valid_from <= time AND (valid_to IS NULL OR time < valid_to)"),
+        ("overlaps, same user", "SELECT count(*), sum(b.pages) FROM {sessions} a JOIN {sessions} b ON a.user_id = b.user_id AND a.id < b.id AND a.started < b.ended AND b.started < a.ended"),
+        ("overlaps, no key", "SELECT count(*), sum(pages) FROM {incidents} i JOIN {sessions} s ON s.started < i.ended AND i.started < s.ended"),
+        ("as-of, all trades", "SELECT count(*), sum(amount * price) FROM {trades} t ASOF JOIN {prices} p ON p.symbol = t.symbol AND t.time >= p.time"),
+        ("as-of, few trades", "SELECT count(*), sum(amount * price) FROM {few_trades} t ASOF JOIN {prices} p ON p.symbol = t.symbol AND t.time >= p.time"),
+    ] {
+        queries.push(Query { name: format!("periods, {name}"), sql: sql.into(), source: Source::Folder(data().join("periods")) });
+    }
+}
+
 /// TPC-H's other queries, and synthetic ones where the outer query needs a different share of what a subquery could calculate.
 fn subquery_queries(queries: &mut Vec<Query>) {
     let mut add = |name: &str, sql: &str, folder: PathBuf| {
@@ -517,6 +537,7 @@ fn queries() -> Vec<Query> {
     line_queries(&mut queries);
     json_value_queries(&mut queries);
     join_queries(&mut queries);
+    period_queries(&mut queries);
     subquery_queries(&mut queries);
     set_queries(&mut queries);
     recursion_queries(&mut queries);
@@ -1366,12 +1387,18 @@ fn datafusion_script(query: &Query, runs: usize) -> String {
     };
     // It has no `//`, but its `/` does the same for whole numbers. Some functions have other names.
     let sql = query.over_files().replace(" // ", " / ").replace("regexp_matches(", "regexp_like(").replace("make_timestamp(", "to_timestamp_micros(");
+    // Its `ASOF JOIN` has another syntax. It also keeps rows without a match, which doesn't matter for a sum.
+    let sql = sql.replace("ON p.symbol = t.symbol AND t.time >= p.time", "MATCH_CONDITION (t.time >= p.time) ON p.symbol = t.symbol");
     let sql = sql.replace(" SEMI JOIN ", " LEFT SEMI JOIN ").replace(" ANTI JOIN ", " LEFT ANTI JOIN ");
     let queries = format!("{sql};\n").repeat(runs);
     format!("SET datafusion.execution.parquet.binary_as_string = true;\n{setup}{queries}")
 }
 
 fn run_datafusion(query: &Query, runs: usize) -> Option<Vec<f64>> {
+    // It compares each session with each minute, which takes half a minute.
+    if query.name.starts_with("periods, active") {
+        return None;
+    }
     let mut command = Command::new(data().join("../tools/bin/datafusion-cli"));
     // It leaves its history in the current directory. This format only prints how many rows there are.
     command.args(["--format", "table", "--maxrows", "0"]).current_dir(std::env::temp_dir());

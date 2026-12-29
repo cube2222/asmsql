@@ -318,6 +318,7 @@ fn any_expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
     }
     match expr {
         ast::Expr::CompoundIdentifier(names) => json::field(names, scope),
+        ast::Expr::CompoundFieldAccess { root, access_chain } if let Some(group) = texts::group_of_match(root, access_chain, scope) => group,
         ast::Expr::CompoundFieldAccess { root, access_chain } => json::fields(expr, root, access_chain, scope),
         ast::Expr::Nested(inner) => exact(inner, scope),
         ast::Expr::Value(value) => literal(expr, &value.value),
@@ -376,6 +377,10 @@ fn any_expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
         ast::Expr::SimilarTo { negated, expr: value, pattern, escape_char } => {
             let matches = texts::similar(expr, value, pattern, escape_char.as_deref(), scope)?;
             Ok(if *negated { not(matches) } else { matches })
+        }
+        // As in PostgreSQL. In DuckDB, that's a number in quotes, which hardly anybody writes.
+        ast::Expr::Substring { expr: value, substring_from: Some(pattern), substring_for: None, .. } if constant_text(pattern).is_some() || expression(pattern, scope).is_ok_and(|pattern| pattern.ty == Type::Text) => {
+            texts::matched(expr, value, pattern, scope)
         }
         ast::Expr::Substring { expr: value, substring_from, substring_for, .. } => {
             let value = text(expr, value, scope)?;
@@ -478,6 +483,7 @@ fn binary(expr: &ast::Expr, left: &ast::Expr, op: &BinaryOperator, right: &ast::
         BinaryOperator::HashArrow => return json::at_keys(expr, left, std::slice::from_ref(right), Form::Json, scope),
         BinaryOperator::HashLongArrow => return json::at_keys(expr, left, std::slice::from_ref(right), Form::Text, scope),
         BinaryOperator::PGStartsWith => return texts::contains(expr, [left, right], [true, false], scope),
+        BinaryOperator::Overlaps => return days::overlaps(expr, [left, right], scope),
         BinaryOperator::HashMinus => return changing_json::without_path(expr, left, right, scope),
         BinaryOperator::AtQuestion => return json::exists(expr, left, right, scope),
         BinaryOperator::AtAt => return json::matches(expr, left, right, scope),
@@ -665,7 +671,7 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
             if constant.is_none() && !is_null(separator) || null.is_some_and(|null| constant_text(null).is_none()) {
                 return unsupported(format!("`{expr}`, because only a constant can split a text"));
             }
-            Ok(lists::of_string(text(expr, value, scope)?, constant.as_deref().map(str::as_bytes), null.and_then(constant_text).as_deref()))
+            Ok(lists::of_string(text(expr, value, scope)?, constant.as_deref().map(str::as_bytes), null.and_then(constant_text).as_deref().map(str::as_bytes)))
         }
         // In characters, or in bytes.
         ("length" | "len" | "char_length" | "character_length", [text]) => of_text(expr, TextFunction::Characters, text, scope),
@@ -701,6 +707,14 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
         }
         ("regexp_matches" | "regexp_like", [value, pattern, options @ ..]) if let Some([options]) = strings(options) => regex_operator(expr, value, pattern, &options, scope),
         ("regexp_replace", [value, pattern, with, options @ ..]) if let Some([options]) = strings(options) => of_regex(expr, value, &[pattern, with], CalculatedRegex::replace(&options), scope),
+        // A struct with these names for the first groups.
+        ("regexp_extract", [value, pattern, ast::Expr::Array(ast::Array { elem: names, .. }), options @ ..]) if let Some([options]) = strings(options) => {
+            let field = |(number, name): (usize, &ast::Expr)| {
+                let Some(name) = constant_text(name) else { return unsupported(expr) };
+                Ok((name, of_regex(expr, value, &[pattern], CalculatedRegex::extract(number + 1, &options), scope)?))
+            };
+            structs::make(names.iter().enumerate().map(field).collect::<Result<_>>()?)
+        }
         ("regexp_extract", [value, pattern, others @ ..]) => {
             // The group comes before the options.
             let (group, options) = others.split_first().map_or((Some(0), others), |(group, options)| (integer(group), options));

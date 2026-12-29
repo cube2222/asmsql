@@ -176,8 +176,8 @@ pub fn to_string(list: Expr, separator: &str, null: Option<&str>) -> Result<Expr
 }
 
 /// `string_to_array(text, separator, null)`. If the separator is null, every character is a value.
-pub fn of_string(text: Expr, separator: Option<&[u8]>, null: Option<&str>) -> Expr {
-    let split = SplitItems { separator: separator.map(ConstantText::new), null: null.map(|text| ConstantText::new(text.as_bytes())) };
+pub fn of_string(text: Expr, separator: Option<&[u8]>, null: Option<&[u8]>) -> Expr {
+    let split = SplitItems { separator: separator.map(ConstantText::new), null: null.map(ConstantText::new) };
     of_items(Expr::of_text(TextFunction::List(ListFunction { of: Type::Text, kind: ListKind::SplitItems(split) }), text), Type::Text)
 }
 

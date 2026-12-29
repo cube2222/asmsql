@@ -17,6 +17,7 @@ mod md5;
 pub mod list;
 pub mod moments;
 mod new;
+mod number_format;
 mod numbers;
 mod order;
 mod pad;
@@ -45,13 +46,14 @@ pub use find::Replace;
 use intervals::IntervalPart;
 pub use list::ListFunction;
 pub use moments::MomentFormat;
+pub use number_format::NumberFormat;
 pub use numbers::{TextForms, TextNumbers, start_of};
 pub use groups::{TextGroupState, TextGroups, TextGroupsFn, text_of};
 pub use like::{Pattern, has_cases};
 pub use order::{CompareFn, End, TextList, TextRange, compare_columns, compare_with};
 pub use pad::{LONGEST_REPEATED, MOST_PADDED, Pad};
 pub use parse::{description as cannot_convert, error as unreadable, error_at, error_bytes, no_result, not_converted, parse as parse_text, shown};
-pub use regex::{CalculatedRegex, Interpreter, Regex, RegexBuffers, SEPARATOR, WorkSize};
+pub use regex::{CalculatedRegex, Interpreter, MISSING, NO_MATCH, Regex, RegexBuffers, SEPARATOR, WorkSize};
 pub use row::{Nulls, RowFn, RowFunction, run_rows};
 pub use substring::Substring;
 pub use translate::Translate;
@@ -197,6 +199,8 @@ pub enum TextFunction {
     IntervalText,
     /// The last character comes first.
     Reverse,
+    /// A number, which has the right digits after the point already, in a format of `to_char`.
+    FormatNumber(Arc<NumberFormat>),
     /// Such as `md5`, as hexadecimal digits.
     Digest(DigestKind),
     /// The bytes as characters, such as in base64. Or what these stand for, if it [is right](TextFunction::IsEncoded).
@@ -317,7 +321,7 @@ impl TextFunction {
         if let TextFunction::List(function) = self {
             return function.makes_text();
         }
-        matches!(self, TextFunction::Case(_) | TextFunction::Capitalize | TextFunction::Replace(_) | TextFunction::Quote | TextFunction::Csv(_) | TextFunction::PathPart | TextFunction::IntervalText | TextFunction::JsonString | TextFunction::Reverse | TextFunction::Digest(_) | TextFunction::Encode(_) | TextFunction::Decode(_) | TextFunction::Translate(_) | TextFunction::Pad(_) | TextFunction::Repeat(_) | TextFunction::LargeDecimal { .. } | TextFunction::ReadInterval { .. })
+        matches!(self, TextFunction::Case(_) | TextFunction::Capitalize | TextFunction::Replace(_) | TextFunction::Quote | TextFunction::Csv(_) | TextFunction::PathPart | TextFunction::IntervalText | TextFunction::JsonString | TextFunction::Reverse | TextFunction::FormatNumber(_) | TextFunction::Digest(_) | TextFunction::Encode(_) | TextFunction::Decode(_) | TextFunction::Translate(_) | TextFunction::Pad(_) | TextFunction::Repeat(_) | TextFunction::LargeDecimal { .. } | TextFunction::ReadInterval { .. })
     }
 
     /// How the results are stored.
@@ -389,6 +393,7 @@ impl TextFunction {
             TextFunction::PathPart => path::simple(text),
             TextFunction::IntervalText => intervals::simple_text(text),
             TextFunction::Reverse => reverse::simple(text),
+            TextFunction::FormatNumber(format) => format.apply(text),
             TextFunction::Digest(kind) => kind.simple(text),
             TextFunction::Encode(encoding) => encoding.simple_encode(text),
             TextFunction::Decode(encoding) => encoding.simple_decode(text),
@@ -503,6 +508,7 @@ impl TextFunction {
             TextFunction::PathPart => WorkSize { strings: lens.map(path::longest).sum::<usize>() + NEW_TEXT_SLACK, ..WorkSize::default() },
             TextFunction::JsonString => WorkSize { strings: lens.map(json::string::longest).sum::<usize>() + NEW_TEXT_SLACK, ..WorkSize::default() },
             TextFunction::Reverse => reverse::work_size(lens),
+            TextFunction::FormatNumber(format) => format.work_size(lens.count()),
             TextFunction::Digest(kind) => kind.work_size(lens.count()),
             TextFunction::Encode(encoding) => encoding.encoded_size(lens),
             TextFunction::Decode(encoding) => encoding.decoded_size(lens),
@@ -571,6 +577,7 @@ impl TextFunction {
             TextFunction::IntervalText => intervals::print(f, text, strings),
             TextFunction::JsonString => json::string::emit(f, text, strings),
             TextFunction::Reverse => reverse::emit(f, text, strings),
+            TextFunction::FormatNumber(format) => format.emit(f, text, strings),
             TextFunction::Digest(kind) => kind.emit(f, text, strings),
             TextFunction::Encode(encoding) => encoding.encode(f, text, strings),
             TextFunction::Decode(encoding) => encoding.decode(f, text, strings),
@@ -623,6 +630,7 @@ impl TextFunction {
             TextFunction::ParseMoment { format, .. } => format.memory(),
             TextFunction::LargeDecimal { .. } => large::parse::memory(),
             TextFunction::ReadInterval { .. } => read_intervals::memory(),
+            TextFunction::FormatNumber(format) => vec![format.memory()],
             TextFunction::Json(function) => function.memory(),
             TextFunction::JsonString => vec![json::string::memory()],
             TextFunction::PathPart => vec![path::memory()],
@@ -958,6 +966,7 @@ impl fmt::Debug for TextFunction {
             TextFunction::PathPart => write!(f, "PathPart"),
             TextFunction::IntervalText => write!(f, "IntervalText"),
             TextFunction::Reverse => write!(f, "Reverse"),
+            TextFunction::FormatNumber(format) => write!(f, "{format:?}"),
             TextFunction::Digest(kind) => write!(f, "{kind:?}"),
             TextFunction::Encode(encoding) => write!(f, "Encode({encoding:?})"),
             TextFunction::Decode(encoding) => write!(f, "Decode({encoding:?})"),

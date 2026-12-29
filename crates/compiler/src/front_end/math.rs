@@ -2,9 +2,9 @@
 
 use super::{
     expression::{Scope, exact, expression, first_true, whole_number},
-    types::{self, calculation, either, long, unless},
+    types::{self, calculation, constant, either, long, unless},
 };
-use crate::{Arithmetic, Comparison, Expr, FloatFunction, Result, RowFunction, Type, math::Trigonometric};
+use crate::{Arithmetic, Comparison, Error, Expr, FloatFunction, Result, RowFunction, Type, math::Trigonometric};
 use sqlparser::ast;
 use std::f64::consts::PI;
 
@@ -39,6 +39,7 @@ pub fn function(expr: &ast::Expr, name: &str, arguments: &[ast::Expr], scope: &m
             let numbers = whole_number(expr, left, scope).and_then(|left| Ok([left, whole_number(expr, right, scope)?]));
             numbers.and_then(if name == "gcd" { divisor } else { multiple })
         }
+        ("width_bucket", [value, low, high, count]) => bucket(expr, [value, low, high], count, scope),
         ("factorial", [number]) => whole_number(expr, number, scope).and_then(factorial),
         _ => return None,
     })
@@ -65,6 +66,45 @@ fn multiple([left, right]: [Expr; 2]) -> Result<Expr> {
     // This is 0 as well, or null if one of them is.
     let zero = calculation(Arithmetic::Multiply, left, right, Type::Int64);
     Ok(either(any_is_zero, zero, product))
+}
+
+/// `width_bucket(value, low, high, count)`: which one of that many equal parts a value is in, counted from 1. Before them it's 0, and from the end on, it's one more than there are.
+/// `low` can also be the larger end.
+fn bucket(expr: &ast::Expr, ends: [&ast::Expr; 3], count: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
+    let ends = ends.into_iter().map(|end| exact(end, scope).map(|end| Some(end.without_small()))).collect::<Result<_>>()?;
+    let count = whole_number(expr, count, scope)?;
+    let mut ends = types::alternatives(ends)?;
+    let ty = ends[0].ty;
+    // Without fractions, the end of a part is exact.
+    let is_whole = types::digits(ty).is_some() && !ty.can_be_large();
+    if !is_whole {
+        ends = ends.into_iter().map(|end| types::cast(end, Type::Float64)).collect::<Result<_>>()?;
+    }
+    let [value, low, high] = ends.try_into().expect("there are three");
+    let compare = |op, left: &Expr, right: &Expr| types::compare(op, left.clone(), right.clone());
+    let from = |start: [&Expr; 2], end: [&Expr; 2]| {
+        let [distance, size] = [start, end].map(|[left, right]| types::arithmetic(Arithmetic::Subtract, left.clone(), right.clone()));
+        let part = if is_whole {
+            // The digits after the point are the same in both.
+            let [distance, size] = [distance?, size?].map(|number| types::converted(number, Type::Int64));
+            calculation(Arithmetic::Floor, types::arithmetic(Arithmetic::Multiply, distance, count.clone())?, size, Type::Int64)
+        } else {
+            let share = types::quotient(distance?, size?)?;
+            types::cast(types::whole(types::arithmetic(Arithmetic::Multiply, share, types::cast(count.clone(), Type::Float64)?)?, false)?, Type::Int64)?
+        };
+        types::arithmetic(Arithmetic::Add, part, long(1))
+    };
+    let (are_same, has_none) = (compare(Comparison::Eq, &low, &high)?, compare(Comparison::Lt, &count, &long(1))?);
+    if constant(&low).is_some() && constant(&low) == constant(&high) || constant(&count).is_some_and(|count| count < 1) {
+        return Err(Error::NoResult("a `width_bucket` needs at least one part, and two different ends".into()));
+    }
+    let after = types::arithmetic(Arithmetic::Add, count.clone(), long(1))?;
+    let up = either(compare(Comparison::Lt, &value, &low)?, long(0), either(compare(Comparison::Ge, &value, &high)?, after.clone(), from([&value, &low], [&high, &low])?));
+    let down = either(compare(Comparison::Gt, &value, &low)?, long(0), either(compare(Comparison::Le, &value, &high)?, after, from([&low, &value], [&low, &high])?));
+    let bucket = either(compare(Comparison::Lt, &low, &high)?, up, down);
+    let is_null = [&value, &low, &high, &count].into_iter().map(|part| part.clone().is_null()).reduce(types::or).expect("there are four");
+    let bucket = unless(types::or(are_same, has_none), "a `width_bucket` needs at least one part, and two different ends", bucket)?;
+    Ok(Expr::case(is_null, Expr::null(Type::Int64), bucket))
 }
 
 /// The largest ones that fit in 64 bits, and in a decimal.

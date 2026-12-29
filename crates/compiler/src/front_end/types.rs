@@ -12,7 +12,7 @@ use std::{cmp::Ordering, sync::Arc};
 pub const MAX_DIGITS: u8 = 38;
 
 /// How many digits a type needs as a decimal, and how many of them come after the point.
-fn digits(ty: Type) -> Option<(u8, u8)> {
+pub fn digits(ty: Type) -> Option<(u8, u8)> {
     match ty {
         Type::Int32 => Some((10, 0)),
         Type::Int64 => Some((19, 0)),

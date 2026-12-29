@@ -74,7 +74,7 @@ pub use sort::{GroupBounds, KNOWN_TEXTS, KnownText, Place, SortFn, SortState, So
 pub use text::{intervals, json as json_values, list as lists, moments};
 pub use text::{
     TextForms, TextNumbers, start_of,
-    CalculatedLike, CalculatedRegex, Case, CompareFn, ConstantText, CsvField, DigestKind, Encoding, End, Interpreter, JsonFunction, JsonRecord, ListFunction, MomentFormat, Pad, Pattern, Nulls, Regex, RegexBuffers, Replace, RowFn, RowFunction, SEPARATOR, SHORT_TEXT, Substring, TEXT_SLACK, Text, TextFn, TextGroupState, TextGroups, TextGroupsFn, TextFunction, TextList, TextRange, TextVars, TextWork,
+    CalculatedLike, CalculatedRegex, Case, CompareFn, ConstantText, CsvField, DigestKind, Encoding, End, Interpreter, JsonFunction, JsonRecord, ListFunction, MISSING, MomentFormat, NO_MATCH, NumberFormat, Pad, Pattern, Nulls, Regex, RegexBuffers, Replace, RowFn, RowFunction, SEPARATOR, SHORT_TEXT, Substring, TEXT_SLACK, Text, TextFn, TextGroupState, TextGroups, TextGroupsFn, TextFunction, TextList, TextRange, TextVars, TextWork,
     Translate, Trim, Wildcards, WorkSize, compare_columns, compare_texts, compare_with, error_at, error_bytes, parse_text, run_rows, run_text, text_of,
 };
 pub use frames::{SEARCHED, SearchFn, SearchState, SlideFn, SlideState, search, slide};

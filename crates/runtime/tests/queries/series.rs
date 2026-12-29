@@ -1,6 +1,6 @@
 //! `generate_series` and `range`: as tables of their own, whose values are calculated, next to the rows of other tables, and as lists.
 
-use crate::{common::query_in_time, conveniences::{check_errors, rows}, subqueries::compare_fixed};
+use crate::{common::query_in_time, conveniences::{check_errors, rows}, subqueries::{compare_fixed, compare_rewritten}};
 use compiler::Zone;
 use runtime::{Engine, Options};
 
@@ -212,18 +212,39 @@ fn next_to_other_tables() {
     ]);
 }
 
+/// As in PostgreSQL, `generate_series` in `SELECT` makes rows. The others say how to write the same with `unnest`.
+#[test]
+fn rows_in_select() {
+    let days = "generate_series(min(day), max(day), INTERVAL '1 day')";
+    compare_rewritten("series-in-select", &[
+        ("SELECT id, generate_series(1, k) FROM a", "SELECT id, unnest(generate_series(1, k)) FROM a"),
+        ("SELECT id, generate_series(1, k) * 10 + x, 'n' || generate_series(1, k) FROM a", "SELECT id, unnest(generate_series(1, k)) * 10 + x, 'n' || unnest(generate_series(1, k)) FROM a"),
+        ("SELECT id, day - generate_series(0, 2)::INTEGER, k + (generate_series(1, 2)) FROM a", "SELECT id, day - unnest(generate_series(0, 2))::INTEGER, k + unnest(generate_series(1, 2)) FROM a"),
+        (&format!("SELECT k, {days}::DATE AS d FROM a GROUP BY k"), &format!("SELECT k, unnest({days})::DATE AS d FROM a GROUP BY k")),
+        (&format!("WITH days AS (SELECT {days}::DATE AS d FROM a) SELECT d, count(b.id) FROM days LEFT JOIN b ON b.day = d GROUP BY d"),
+            &format!("WITH days AS (SELECT unnest({days})::DATE AS d FROM a) SELECT d, count(b.id) FROM days LEFT JOIN b ON b.day = d GROUP BY d")),
+        ("SELECT date_trunc('month', generate_series(day, day + 70, INTERVAL '1 month'))::DATE FROM a", "SELECT date_trunc('month', unnest(generate_series(day, day + 70, INTERVAL '1 month')))::DATE FROM a"),
+        ("SELECT id, regexp_split_to_table(s, ' ') FROM a", "SELECT id, unnest(regexp_split_to_array(s, ' ')) FROM a"),
+        ("SELECT id, w, n FROM a, regexp_split_to_table(s, '\\s') WITH ORDINALITY AS u(w, n)", "SELECT id, w, n FROM a, unnest(regexp_split_to_array(s, '\\s')) WITH ORDINALITY AS u(w, n)"),
+        ("SELECT id, string_to_table FROM a, string_to_table(s, 'o')", "SELECT id, w FROM a, unnest(CASE WHEN s = '' THEN [] ELSE string_split(s, 'o') END) AS u(w)"),
+    ]);
+    let engine = engine();
+    let (names, rows) = crate::conveniences::rows(&engine, "SELECT generate_series(1, 2), generate_series(1, 3) AS b ORDER BY generate_series(1, 3) DESC").unwrap();
+    assert_eq!((&names[..], &rows[..]), ("generate_series(1, 2) b", &["NULL 3", "2 2", "1 1"].map(String::from)[..]));
+}
+
 #[test]
 fn as_lists() {
     compare_fixed("series-lists", &[
-        "SELECT id, range(k), generate_series(1, k), generate_series(k, 0, -3) FROM a",
+        "SELECT id, range(k), list_reverse(generate_series(1, k)), list_reverse(generate_series(k, 0, -3)) FROM a",
         "SELECT id, len(range(k)), range(k)[2], array_contains(range(k), 3) FROM a WHERE range(k)[1] = 0",
-        "SELECT generate_series(1, 3), range(1, 3), 5",
-        "SELECT generate_series(3, 1), range(0), generate_series(NULL, 3), range(3, NULL), range(-9223372036854775808, 9223372036854775807, 9223372036854775807)",
+        "SELECT len(generate_series(1, 3)), range(1, 3), 5, [generate_series(1, 3)], generate_series(1, 3)[2]",
+        "SELECT range(3, 1), range(0), range(NULL, 3), range(3, NULL), range(-9223372036854775808, 9223372036854775807, 9223372036854775807)",
         "SELECT len(range(100000)), range(100000)[77777]",
         "SELECT id, range(k) AS l FROM a ORDER BY l, id",
     ]);
     check(&[
-        ("SELECT generate_series(DATE '2024-01-31', DATE '2024-03-31', INTERVAL '1' MONTH)", "['2024-01-31 00:00:00', '2024-02-29 00:00:00', '2024-03-29 00:00:00']"),
+        ("SELECT list_concat(generate_series(DATE '2024-01-31', DATE '2024-03-31', INTERVAL '1' MONTH))", "['2024-01-31 00:00:00', '2024-02-29 00:00:00', '2024-03-29 00:00:00']"),
         ("SELECT range(DATE '2024-01-31', (SELECT DATE '2024-03-01'), INTERVAL '1' MONTH)", "['2024-01-31 00:00:00', '2024-02-29 00:00:00']"),
         ("SELECT range(d, d + 3, INTERVAL '1 day') FROM (VALUES (DATE '2024-02-28')) t(d)", "['2024-02-28 00:00:00', '2024-02-29 00:00:00', '2024-03-01 00:00:00']"),
     ]);
@@ -231,8 +252,10 @@ fn as_lists() {
         ("SELECT range(9000000000)", "list"),
         ("SELECT range(k * 5000000000) FROM (VALUES (1)) t(k)", "list"),
         ("SELECT generate_series(1, k, k) FROM (VALUES (1), (0)) t(k)", "0"),
+        ("SELECT range(1, k, k) FROM (VALUES (1), (0)) t(k)", "0"),
         ("SELECT * FROM (VALUES (1), (0)) t(k), generate_series(1, k + 5, k)", "0"),
-        ("SELECT generate_series(d, d + 90, INTERVAL '1 month') FROM (VALUES (DATE '2024-02-28')) t(d)", "`unnest`"),
+        ("SELECT range(d, d + 90, INTERVAL '1 month') FROM (VALUES (DATE '2024-02-28')) t(d)", "`unnest`"),
+        ("SELECT len(generate_series(d, d + 90, INTERVAL '1 month')) FROM (VALUES (DATE '2024-02-28')) t(d)", "`unnest`"),
         ("SELECT count(*) FROM (VALUES (1)) t(k), range(k * 5000000000) s(i)", "4 billion"),
     ]);
 }

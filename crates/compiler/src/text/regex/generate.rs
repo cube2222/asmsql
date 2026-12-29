@@ -19,7 +19,7 @@
 //! searches in the same string, see [`Matcher::forget_start`].
 
 use super::{
-    Goal, Part, Regex, Version, Which,
+    Goal, MISSING, NO_MATCH, Part, Regex, SEPARATOR, Version, Which,
     check::{in_loops, is_open},
     parse::{Place, Set, WORD},
     program::{At, ByteRange, Inst, Program, bytes_of, chars_of, last_bytes},
@@ -38,7 +38,7 @@ pub const COPY_SLACK: usize = 64;
 type Bytes = [bool; 256];
 
 /// In place of where a match ends.
-const NO_MATCH: u64 = u64::MAX;
+const NOWHERE: u64 = u64::MAX;
 
 /// An entry of the stack: what it's about together with another number, and a position.
 const ENTRY: usize = 16;
@@ -159,7 +159,7 @@ pub fn kernel(regex: &Regex, version: &Version, is_ascii: bool) -> Function {
     let width = match regex.goal {
         Goal::Matches => size_of::<i32>(),
         Goal::Count => size_of::<i64>(),
-        Goal::Extract { .. } | Goal::Replace { .. } => size_of::<Text>(),
+        Goal::Extract { .. } | Goal::Captures { .. } | Goal::Replace { .. } => size_of::<Text>(),
     };
     for (pointer, by) in [(input, size_of::<Text>()), (out, width)] {
         let after = f.add_p_imm(pointer, by);
@@ -172,7 +172,7 @@ pub fn kernel(regex: &Regex, version: &Version, is_ascii: bool) -> Function {
     if let Some(stop) = stop {
         f.place(stop);
     }
-    if let Goal::Replace { .. } = regex.goal {
+    if let Goal::Replace { .. } | Goal::Captures { .. } = regex.goal {
         f.str_p(strings, work, offset_of!(TextWork, strings));
     }
     f.ret(left);
@@ -198,16 +198,26 @@ fn one_string(f: &mut Builder, regex: &Regex, version: &Version, stop: Option<La
             f.place(end);
             f.str_w(result, out, 0);
         }
-        Goal::Extract { group } => {
+        Goal::Extract { group, is_marked } => {
             // An empty string if there's none.
-            let result = [(); 2].map(|()| matcher.f.variable(zero));
+            let nothing = matcher.f.constant::<X>(if *is_marked { short_text(MISSING) } else { 0 });
+            let result = [nothing, zero].map(|number| matcher.f.variable(number));
             let [found, end] = matcher.labels();
             matcher.search(found, end);
             matcher.f.place(found);
+            if *is_marked {
+                matcher.branch_if_missing(*group, end);
+            }
             matcher.take_group(*group, result);
             let f = &mut *matcher.f;
             f.place(end);
             f.stp_x(result[0], result[1], out, 0);
+        }
+        Goal::Captures { groups, all } => {
+            let nothing = matcher.f.constant::<X>(short_text(NO_MATCH));
+            let result = [nothing, zero].map(|number| matcher.f.variable(number));
+            matcher.take_groups(groups, *all, strings, result);
+            matcher.f.stp_x(result[0], result[1], out, 0);
         }
         Goal::Count => {
             let count = matcher.f.variable(zero);
@@ -226,6 +236,11 @@ fn one_string(f: &mut Builder, regex: &Regex, version: &Version, stop: Option<La
             matcher.f.stp_x(result[0], result[1], out, 0);
         }
     }
+}
+
+/// The first number of a text with only this byte. The second one is 0.
+fn short_text(byte: u8) -> u64 {
+    1 | (byte as u64) << 32
 }
 
 /// How to find the places where a match could start.
@@ -373,6 +388,8 @@ struct Matcher<'a> {
     fail: Label,
     /// Where a match goes, once it's clear what happens there.
     found: Option<Label>,
+    /// Whether it has to be clear which groups aren't a part of the match.
+    marks_missing: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -393,7 +410,8 @@ impl<'a> Matcher<'a> {
         let (at, top, row_size, fail) = (f.uninitialized(), f.uninitialized(), f.uninitialized(), f.label());
         let count = version.program.insts.len();
         let (targets, is_placed) = (vec![None; count], vec![false; count]);
-        Matcher { f, version, stop, shape, start, len, from, at, slots, stack, top, bitmap, row_size, targets, is_placed, left: vec![], retries: vec![], fail, found: None }
+        let marks_missing = matches!(regex.goal, Goal::Extract { is_marked: true, .. } | Goal::Captures { .. });
+        Matcher { marks_missing, f, version, stop, shape, start, len, from, at, slots, stack, top, bitmap, row_size, targets, is_placed, left: vec![], retries: vec![], fail, found: None }
     }
 
     fn labels<const N: usize>(&mut self) -> [Label; N] {
@@ -507,7 +525,8 @@ impl<'a> Matcher<'a> {
             let candidate = self.f.get(candidate);
             self.f.set(number, candidate);
         }
-        let nowhere = self.f.constant::<X>(0);
+        // Only some goals make a difference between an empty group and none.
+        let nowhere = self.f.constant::<X>(if self.marks_missing { NOWHERE } else { 0 });
         let insts = || self.version.program.insts.iter().zip(&self.shape.is_unstable);
         let is_certain = |slot: usize| insts().any(|(inst, is_unstable)| matches!(inst, Inst::Slot { slot: other, .. } if *other == slot) && !is_unstable);
         for slot in (2..self.slots.len()).filter(|slot| !is_certain(*slot)) {
@@ -1448,6 +1467,52 @@ impl<'a> Matcher<'a> {
         result.into_iter().zip(numbers).for_each(|(to, number)| f.set(to, number));
     }
 
+    /// Where a group starts is [`NOWHERE`] if it isn't a part of the match.
+    fn branch_if_missing(&mut self, group: usize, to: Label) {
+        let nowhere = self.f.constant::<X>(NOWHERE);
+        self.f.branch_x(self.slots[2 * group], Cond::Eq, nowhere, to);
+    }
+
+    /// See [`Goal::Captures`]. `result` stays as it is if there's no match.
+    fn take_groups(&mut self, groups: &[usize], all: bool, strings: Var<P>, result: [Var<X>; 2]) {
+        let start = self.f.get(strings);
+        let to = self.f.variable(start);
+        let append = |f: &mut Builder, byte: u8| {
+            let byte = f.constant::<X>(byte as u64);
+            f.strb(byte, to, 0);
+            let after = f.add_p_imm(to, 1);
+            f.set(to, after);
+        };
+        let mut of_match = |matcher: &mut Self| {
+            for group in groups {
+                // It comes before the first one as well, where it's skipped in the end.
+                append(matcher.f, SEPARATOR);
+                let [missing, done] = matcher.labels();
+                matcher.branch_if_missing(*group, missing);
+                matcher.append_part(to, matcher.slots[2 * group], matcher.slots[2 * group + 1]);
+                matcher.f.jump(done);
+                matcher.f.place(missing);
+                append(matcher.f, MISSING);
+                matcher.f.place(done);
+            }
+        };
+        let [none] = self.labels();
+        if all {
+            let last = self.all_matches(Which::All, &mut |_, _| {}, &mut of_match);
+            let nothing = self.f.constant::<X>(NOWHERE);
+            self.f.branch_x(last, Cond::Eq, nothing, none);
+        } else {
+            let [found] = self.labels();
+            self.search(found, none);
+            self.f.place(found);
+            of_match(self);
+        }
+        let first = self.f.add_p_imm(strings, 1);
+        self.f.set(strings, first);
+        self.take_new(strings, to, result);
+        self.f.place(none);
+    }
+
     /// Appends a part of the string.
     fn append_part(&mut self, to: Var<P>, from: Var<X>, end: Var<X>) {
         let f = &mut *self.f;
@@ -1533,18 +1598,18 @@ impl<'a> Matcher<'a> {
             matcher.append_replacement(to, with);
         };
         let last = self.all_matches(which, &mut skip, &mut replace);
-        let nothing = self.f.constant::<X>(NO_MATCH);
+        let nothing = self.f.constant::<X>(NOWHERE);
         self.f.branch_x(last, Cond::Eq, nothing, end);
         self.append_part(to, done, self.len);
         self.take_new(strings, to, result);
         self.f.place(end);
     }
 
-    /// Runs code for each of the matches. Before it looks at one, there's code that gets its start. Returns where the last one ends, or [`NO_MATCH`].
+    /// Runs code for each of the matches. Before it looks at one, there's code that gets its start. Returns where the last one ends, or [`NOWHERE`].
     fn all_matches(&mut self, which: Which, before: &mut dyn FnMut(&mut Self, Var<X>), of_match: &mut dyn FnMut(&mut Self)) -> Var<X> {
         let [found, none] = self.labels();
         let program = &self.version.program;
-        let nothing = self.f.constant::<X>(NO_MATCH);
+        let nothing = self.f.constant::<X>(NOWHERE);
         let last = self.f.variable(nothing);
         let last_start = self.start_string(none);
         let first = self.f.label();

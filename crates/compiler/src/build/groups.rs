@@ -316,8 +316,9 @@ struct Prepared {
 
 #[derive(Clone, PartialEq)]
 enum Before {
-    /// Each of them comes only once. If it's counted, how often it did before is another column.
-    Distinct { is_counted: bool },
+    /// Each of them comes only once. If it's counted, how often it did before is another column. The last ones are something that's calculated from it, because that's only
+    /// possible for the rows of a table: the pieces of a [large decimal](crate::large).
+    Distinct { is_counted: bool, others: Vec<Expr> },
     Sorted(Sorted),
 }
 
@@ -348,7 +349,10 @@ impl Prepared {
                 let distance = Column { ty: Type::Float64, bounds: Bounds::new(0, 1f64.to_bits() as i64) };
                 ranks.iter().map(|rank| if rank.is_value() { value } else { distance }).collect()
             }
-            Before::Distinct { is_counted: true } => vec![value, Column { ty: Type::Int64, bounds: facts.count_bounds() }],
+            Before::Distinct { is_counted, others } => {
+                let count = is_counted.then(|| Column { ty: Type::Int64, bounds: facts.count_bounds() });
+                [value].into_iter().chain(count).chain(others.iter().map(|other| Column { ty: other.ty, bounds: facts.bounds(other) })).collect()
+            }
             _ => vec![value],
         }
     }
@@ -359,7 +363,10 @@ impl Prepared {
             return None;
         }
         match (&self.before, &other.before) {
-            (Before::Distinct { is_counted }, Before::Distinct { is_counted: other }) => (is_counted >= other).then(|| (0..1 + *other as usize).collect()),
+            (Before::Distinct { is_counted, others: own }, Before::Distinct { is_counted: other, others }) => {
+                let place = |other: &Expr| own.iter().position(|own| own == other).map(|number| 1 + *is_counted as usize + number);
+                (0..1 + *other as usize).map(|number| (number == 0 || *is_counted).then_some(number)).chain(others.iter().map(place)).collect()
+            }
             (Before::Sorted(Sorted::Ranks { ranks, is_distinct }), Before::Sorted(Sorted::Ranks { ranks: others, is_distinct: other })) if is_distinct == other => {
                 others.iter().map(|other| ranks.iter().position(|rank| rank == other)).collect()
             }
@@ -373,7 +380,11 @@ impl Prepared {
             return false;
         }
         match (&mut self.before, &other.before) {
-            (Before::Distinct { is_counted }, Before::Distinct { is_counted: other }) => *is_counted |= other,
+            (Before::Distinct { is_counted, others: own }, Before::Distinct { is_counted: other, others }) => {
+                *is_counted |= other;
+                let new: Vec<Expr> = others.iter().filter(|other| !own.contains(other)).cloned().collect();
+                own.extend(new);
+            }
             (Before::Sorted(Sorted::Ranks { ranks, is_distinct }), Before::Sorted(Sorted::Ranks { ranks: others, is_distinct: other })) if is_distinct == other => {
                 for rank in others {
                     if !ranks.contains(rank) {
@@ -499,12 +510,17 @@ impl Level {
             for (number, value) in distinct.iter().enumerate() {
                 let value = value.map(|value| &values[value]);
                 let keys: Vec<Expr> = keys_of(&node.keys).into_iter().chain(value.map(|value| value.value.clone())).collect();
-                let is_counted = value.is_some_and(|value| value.before == Before::Distinct { is_counted: true });
-                let aggregates = if is_counted { vec![Aggregate::CountRows] } else { vec![] };
+                let aggregates = match value.map(|value| &value.before) {
+                    // All rows with the same value have the same ones of these.
+                    Some(Before::Distinct { is_counted, others }) => is_counted.then_some(Aggregate::CountRows).into_iter().chain(others.iter().cloned().map(Aggregate::Max)).collect(),
+                    _ => vec![],
+                };
+                let query = Query { keys: keys.clone(), sets: vec![], aggregates, having: None };
                 // Everything else only has to be calculated once.
                 let mut states = if number == 0 { plain.clone() } else { vec![] };
-                if is_counted && !states.contains(&State::Rows) {
-                    states.push(State::Rows);
+                if !query.aggregates.is_empty() {
+                    let own: Vec<State> = self::states(&query, facts).into_iter().filter(|state| !states.contains(state)).collect();
+                    states.extend(own);
                 }
                 let stored = Stored::grouped(&keys, states, facts, &[State::Rows])?;
                 let new = levels.len();
@@ -512,7 +528,6 @@ impl Level {
                     Some(from) => levels[parts[from][number]].add_parts_of(new),
                     None => first.push(new),
                 }
-                let query = Query { keys, sets: vec![], aggregates, having: None };
                 levels.push(Level { query, facts: facts.clone(), stored, view: None, is_part: true, is_only_about_values: number > 0, next: vec![] });
                 own.push(new);
             }
@@ -719,7 +734,8 @@ impl Aggregate {
             return Some(Prepared { value: value.clone(), before: Before::Sorted(Sorted::Ranks { ranks: vec![rank], is_distinct }) });
         }
         let is_counted = matches!(self, Aggregate::MostOften { .. });
-        self.distinct_value().map(|value| Prepared { value: value.clone(), before: Before::Distinct { is_counted } })
+        let others = |value: &Expr| if let Aggregate::Distinct(of) = self { of.value().filter(|of| of.whole() == Some(value)).cloned().into_iter().collect() } else { vec![] };
+        self.distinct_value().map(|value| Prepared { value: value.clone(), before: Before::Distinct { is_counted, others: others(value) } })
     }
 
     /// The same if that has happened already, and the values are in these columns.
@@ -738,6 +754,7 @@ impl Aggregate {
             Aggregate::Ranked { rank: Rank::Between(_), .. } => Aggregate::Max(Expr::column(columns[0], Type::Float64)),
             Aggregate::Distinct(of) => match &**of {
                 Aggregate::Ranked { rank: Rank::Between(_), .. } => Aggregate::Max(Expr::column(columns[0], Type::Float64)),
+                of if let Some(piece) = of.value().filter(|of| of.whole().is_some()) => of.with_value(Expr::column(columns[1], piece.ty)),
                 // All of its values are still there, and not only one.
                 Aggregate::Concat(_) => of.map(&|text| text.replaced(&|part| (*part == value.value).then(|| column.clone()))),
                 of => of.with_value(column),

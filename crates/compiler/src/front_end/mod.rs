@@ -9,6 +9,7 @@ mod copy;
 mod days;
 mod depth;
 mod expression;
+mod files;
 mod formats;
 mod grouping;
 mod integers;
@@ -56,6 +57,7 @@ use expression::{AliasScope, GroupScope, NoColumns, Scope, exact, expression, in
 use sqlparser::ast::{self, SelectItem, SetExpr, Visit, Visitor};
 pub use copy::{Compression, CopyFormat, CopyTo, CsvOptions, ParquetOptions, PartitionBy};
 pub use depth::{DEEPEST, with_levels};
+pub use files::can_convert;
 pub use script::{Command, commands};
 pub use statement::Statement;
 use std::ops::ControlFlow;

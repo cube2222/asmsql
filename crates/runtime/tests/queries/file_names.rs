@@ -1,6 +1,6 @@
 //! The column `filename` of tables that are made of files, also for filters that keep some files closed.
 
-use crate::common::{Directory, check, duckdb, expected};
+use crate::common::{Directory, check, duckdb, expected, query_in_time};
 use runtime::{Cancel, Engine, Options};
 
 /// Four files in each format, with 3,000 rows each. The last one isn't any of these formats, whatever its name says.
@@ -129,4 +129,58 @@ fn files_with_such_a_column() {
     let (mixed, last) = (path("mixed_*.parquet"), path("mixed_3.parquet"));
     assert_eq!(rows(format!("SELECT a, filename FROM '{mixed}' WHERE filename = '{last}'")).1, [["3".to_string(), last.clone()]]);
     assert!(rows(format!("SELECT a FROM '{mixed}' WHERE filename = 'c'")).1.is_empty());
+}
+
+/// If a file near the end of a chunk is broken, nobody reads those after it. That must not keep the search for more files waiting.
+#[test]
+fn a_broken_file_ends_the_search() {
+    let directory = Directory::new("ends-search");
+    let rows: String = (0..1000).map(|row| format!("{{\"id\": {row}, \"s\": \"x\", \"more\": \"{}\"}}\n", "y".repeat(400))).collect();
+    let engine = Engine::new(Options { threads: 8, ..Default::default() });
+    let path = |i: usize| directory.0.join(format!("{i:03}.json"));
+    (0..40).for_each(|i| std::fs::write(path(i), &rows).unwrap());
+    for broken in [29, 30] {
+        std::fs::write(path(broken), "5").unwrap();
+        for _ in 0..40 {
+            let error = query_in_time(&engine, &format!("SELECT DISTINCT s FROM '{}/*.json' LIMIT 5", directory.0.display()), 20).unwrap_err().to_string();
+            assert!(error.contains(&format!("{broken:03}.json, line 1 ")), "{error}");
+        }
+        std::fs::write(path(broken), &rows).unwrap();
+    }
+}
+
+/// With a limit, only the first ones of many files are opened. The others can even be broken.
+#[test]
+fn a_limit_opens_few_files() {
+    let directory = Directory::new("few-files");
+    let path = |name: String| directory.0.join(name);
+    duckdb(&format!("COPY (SELECT range AS id, 'x' AS s FROM range(100)) TO '{}' (FORMAT parquet)", path("first.parquet".into()).display()));
+    let parquet = std::fs::read(path("first.parquet".into())).unwrap();
+    for i in 0..200 {
+        let rows = |line: &dyn Fn(usize) -> String| (0..100).map(line).collect::<String>().into_bytes();
+        std::fs::write(path(format!("{i:03}.csv")), if i < 150 { [b"id,s\n".to_vec(), rows(&|row| format!("{row},x\n"))].concat() } else { b"id\n\"".to_vec() }).unwrap();
+        std::fs::write(path(format!("{i:03}.json")), if i < 150 { rows(&|row| format!("{{\"id\": {row}, \"s\": \"x\"}}\n")) } else { b"5".to_vec() }).unwrap();
+        std::fs::write(path(format!("part-{i:03}.parquet")), if i < 150 { &parquet[..] } else { b"nothing" }).unwrap();
+    }
+    for threads in [1, 4] {
+        let engine = Engine::new(Options { threads, record: true, ..Default::default() });
+        for (pattern, first) in [("*.csv", 32), ("*.json", 32), ("part-*.parquet", 1)] {
+            let table = format!("'{}'", path(pattern.into()).display());
+            for (sql, rows, most) in [
+                (format!("SELECT * FROM {table} LIMIT 10"), 10, first),
+                (format!("SELECT id, filename FROM {table} WHERE id = 7 LIMIT 1"), 1, first),
+                (format!("SELECT s FROM {table} WHERE id >= 50 LIMIT 2000"), 2000, 160),
+                (format!("CREATE VIEW v AS SELECT id * 2 AS x FROM {table}; SELECT x FROM v WHERE x > 10 LIMIT 5 OFFSET 20"), 5, first),
+            ] {
+                let result = engine.query(&sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+                assert_eq!(result.rows.len(), rows, "{sql}");
+                let note = result.record.iter().find_map(|note| note.text.trim().strip_prefix("read ").map(String::from)).unwrap_or_else(|| panic!("{sql} opens all files"));
+                let files: usize = note.split(' ').next().unwrap().parse().unwrap();
+                assert!((first..=most).contains(&files), "{sql} reads {files} files");
+            }
+            for sql in [format!("SELECT count(s) FROM {table}"), format!("SELECT s FROM {table} WHERE id = 1000 LIMIT 1"), format!("SELECT s FROM {table} ORDER BY s LIMIT 1"), format!("SELECT s, count(*) FROM {table} GROUP BY s LIMIT 5"), format!("SELECT DISTINCT s FROM {table} LIMIT 5")] {
+                assert!(engine.query(&sql).is_err(), "{sql} needs all files");
+            }
+        }
+    }
 }

@@ -335,6 +335,7 @@ impl Type {
         let symmetric = |max: i64| Bounds::new(-max, max);
         match self {
             Type::Boolean => Bounds::new(0, 1),
+            Type::Small(small) => small.limits(),
             // The two around it stand for infinity in DuckDB.
             Type::Date => symmetric(i32::MAX as i64 - 1),
             // The same goes for these. The smallest one is at midnight, so cutting off the time of day is always possible.

@@ -270,7 +270,7 @@ fn lists_from_other_writers() {
     });
 }
 
-/// Lists that aren't the same in all files, or that aren't there, can't be used. All others can.
+/// Lists that have something else in another file, or that aren't there, can't be used. All others can.
 #[test]
 fn lists_in_only_some_files() {
     let directory = Directory::new("lists-in-some");
@@ -285,9 +285,11 @@ fn lists_in_only_some_files() {
     let same = "i AS id, [i, NULL] AS l, [[i::VARCHAR]] AS n";
     let list = |text: &str| Some(Cell::Text(text.into()));
     assert_eq!(run([same, same], "SELECT l, n FROM t WHERE id = 2"), Ok(vec![vec![list("[2, NULL]"), list("[[2]]")]; 2]));
-    for other in ["i AS id, [i::INTEGER] AS l", "i AS id, i AS l", "i AS id, [[i]] AS l", "i AS id, ['a'] AS l", "i AS id"] {
+    assert_eq!(run([same, "i AS id, [i::INTEGER] AS l"], "SELECT l FROM t WHERE id = 1"), Ok(vec![vec![list("[1, NULL]")], vec![list("[1]")]]));
+    for other in ["i AS id, i AS l", "i AS id, [[i]] AS l", "i AS id, ['a'] AS l", "i AS id"] {
         let error = run([same, other], "SELECT l FROM t").unwrap_err();
-        assert!(error.contains("column `l`, which isn't the same in all files"), "{other}: {error}");
+        let expected = if other.contains("'a'") { "b.parquet, but converting 'a' to BIGINT isn't possible" } else { "column `l`, which isn't the same in all files" };
+        assert!(error.contains(expected), "{other}: {error}");
         assert_eq!(run([same, other], "SELECT count(*), max(id) FROM t"), Ok(vec![vec![Some(Cell::Number(6)), Some(Cell::Number(2))]]));
     }
     // Structs can't be read, but don't get in the way, also if the columns in them have the same names.

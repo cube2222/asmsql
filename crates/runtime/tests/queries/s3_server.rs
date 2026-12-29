@@ -48,6 +48,8 @@ pub struct Shared {
     /// The path and range of every request for a file.
     pub reads: Mutex<Vec<(String, Range<usize>)>>,
     pub lists: AtomicUsize,
+    /// The prefixes of all listings.
+    pub listed: Mutex<Vec<String>>,
     pub connections: AtomicUsize,
     /// Requests that aren't answered yet, and the most bytes that were requested at once, without
     /// repetitions.
@@ -95,6 +97,7 @@ impl Server {
             requests: Default::default(),
             reads: Default::default(),
             lists: Default::default(),
+            listed: Default::default(),
             connections: Default::default(),
             in_progress: Default::default(),
             most: Default::default(),
@@ -128,6 +131,7 @@ impl Shared {
         self.requests.store(0, SeqCst);
         self.reads.lock().unwrap().clear();
         self.lists.store(0, SeqCst);
+        self.listed.lock().unwrap().clear();
         self.connections.store(0, SeqCst);
         self.most.store(0, SeqCst);
         self.changes.lock().unwrap().clear();
@@ -226,16 +230,27 @@ impl Shared {
     fn list(&self, query: &str) -> String {
         let (prefix, after) = (parameter(query, "prefix"), parameter(query, "start-after"));
         assert_eq!(parameter(query, "list-type"), "2");
+        let most = parameter(query, "max-keys").parse().map_or(self.page, |most: usize| most.min(self.page));
+        let delimiter = parameter(query, "delimiter");
         let files = self.files.lock().unwrap();
-        let mut matching = files.iter().filter(|(key, _)| key.starts_with(&prefix) && **key > after);
+        let mut matching = files.iter().filter(|(key, _)| key.starts_with(&prefix) && **key > after).peekable();
         let mut xml = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">");
-        for (key, bytes) in matching.by_ref().take(self.page) {
-            let etag = self.etag(key, bytes);
-            let key = key.replace('&', "&amp;").replace('<', "&lt;");
-            let etag = etag.replace('"', "&quot;");
-            xml += &format!("<Contents><Key>{key}</Key><ETag>{etag}</ETag><Size>{}</Size><StorageClass>STANDARD</StorageClass></Contents>", bytes.len());
+        let mut folders = String::new();
+        for _ in 0..most {
+            let Some((key, bytes)) = matching.next() else { break };
+            let escaped = |key: &str| key.replace('&', "&amp;").replace('<', "&lt;");
+            if let Some(end) = key[prefix.len()..].find('/').filter(|_| !delimiter.is_empty()) {
+                // All keys in there are a single result.
+                let folder = &key[..prefix.len() + end + 1];
+                while matching.next_if(|(key, _)| key.starts_with(folder)).is_some() {}
+                folders += &format!("<CommonPrefixes><Prefix>{}</Prefix></CommonPrefixes>", escaped(folder));
+                continue;
+            }
+            let etag = self.etag(key, bytes).replace('"', "&quot;");
+            xml += &format!("<Contents><Key>{}</Key><ETag>{etag}</ETag><Size>{}</Size><StorageClass>STANDARD</StorageClass></Contents>", escaped(key), bytes.len());
         }
-        xml + &format!("<IsTruncated>{}</IsTruncated></ListBucketResult>", matching.next().is_some())
+        self.listed.lock().unwrap().push(prefix.clone());
+        xml + &format!("{folders}<IsTruncated>{}</IsTruncated></ListBucketResult>", matching.next().is_some())
     }
 }
 
@@ -265,8 +280,11 @@ impl<'a> InProgress<'a> {
     fn new(shared: &'a Shared, target: &str, range: Range<usize>) -> Self {
         let mut all = shared.in_progress.lock().unwrap();
         all.push((target.into(), range));
-        let different = all.iter().enumerate().filter(|(i, request)| !all[..*i].contains(request));
-        shared.most.fetch_max(different.map(|(_, (_, range))| range.len()).sum(), SeqCst);
+        // With very many, that would take longer than answering them.
+        if all.len() < 200 {
+            let different = all.iter().enumerate().filter(|(i, request)| !all[..*i].contains(request));
+            shared.most.fetch_max(different.map(|(_, (_, range))| range.len()).sum(), SeqCst);
+        }
         InProgress(shared, all.last().unwrap().clone())
     }
 }

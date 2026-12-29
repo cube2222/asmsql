@@ -331,6 +331,11 @@ impl<'a> Planner<'a> {
         self.enlarge_inputs()
     }
 
+    /// How often everything that's left reads a table of the statement, by its number.
+    pub fn count_reads(&self, table: usize) -> usize {
+        self.order().into_iter().map(|query| self.program.queries[query].plan.count_reads(table)).sum()
+    }
+
     /// The next part. `None` if everything that's left has to wait for parts that are still running.
     pub fn next(&mut self) -> Result<Option<Part>> {
         loop {

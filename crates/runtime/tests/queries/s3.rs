@@ -339,8 +339,16 @@ fn stays_within_the_memory_budget() {
     let most = server.most.load(SeqCst);
     assert!(most <= memory, "requested {most} bytes at once");
 
-    // Not all small files can stay in memory, so some have to be read twice.
-    let (engine, server) = setup_with(8 << 20, PATIENT);
+    // Not all small files fit into memory at the same time, but each one can go as soon as its rows were read.
+    let memory = 8 << 20;
+    let (engine, server) = setup_with(memory, PATIENT);
+    server.answer(|_| Answer::After(Duration::from_millis(1)));
+    assert_correct(&engine, SMALL);
+    let (reads, most) = (server.ranges().len(), server.most.load(SeqCst));
+    assert!(reads == FILES && most <= memory, "{reads} requests, and {most} bytes at once");
+    // If all files have to be known first, some are read twice.
+    let s3 = S3Options { endpoint: Some(server.url.clone()), region: Some("here".into()), sign: false, patience: PATIENT };
+    let engine = Engine::new(Options { threads: 3, memory, s3, starts_early: false, ..Default::default() });
     server.answer(|_| Answer::After(Duration::from_millis(1)));
     assert_correct(&engine, SMALL);
     let reads = server.reads.lock().unwrap().len();
@@ -429,15 +437,14 @@ fn files_with_lines() {
     assert_eq!(engine.query("SELECT n FROM 's3://bucket/lines/*.csv' WHERE length(s) > 3").unwrap().rows.len(), (FILES * LINES).div_ceil(9));
     assert_eq!(rows(&engine.query("SELECT count(*), sum(n) FROM 's3://bucket/large.json'").unwrap()), all(200_000));
 
-    // Listing says how large the small files are, and the first one has enough rows for the sample. So that's all a query needs
-    // that only wants a few.
+    // Listing says how large the small files are. The first ones are read at the same time, because one of them may not have enough rows for the sample.
     let first = |table: &str| {
         server.answer(|_| NOW);
         let result = engine.query(&format!("SELECT n FROM 's3://bucket/{table}' LIMIT 3")).unwrap();
         assert_eq!(rows(&result), [[Some(0)], [Some(1)], [Some(2)]]);
         server.ranges().into_iter().map(|(_, range)| range).collect::<Vec<_>>()
     };
-    assert_eq!(first("lines/*.csv").len(), 1);
+    assert_eq!(first("lines/*.csv").len(), 10);
     // One of the requests is for the size. If this machine is busy, the next piece can start before the first one has returned enough rows.
     let ranges = first("large.json");
     assert!(ranges.contains(&(0..1 << 20)) && ranges.contains(&(size - 1..size)), "{ranges:?}");
@@ -487,14 +494,222 @@ fn compressed_files() {
         (rows(&result), server.ranges().into_iter().map(|(_, range)| range.len()).collect::<Vec<_>>())
     };
     let first = [[Some(0)], [Some(1)], [Some(2)]];
-    // The sample is already enough.
+    // The sample is already enough. It's from the files in the first page of the listing.
     let (found, ranges) = read("SELECT n FROM 's3://bucket/lines/*.csv.gz' LIMIT 3");
-    assert!(found == first && ranges.len() == 1, "{ranges:?}");
+    assert!(found == first && ranges.len() == 10, "{ranges:?}");
     for (name, size) in names {
         let (found, ranges) = read(&format!("SELECT n FROM 's3://bucket/{name}' LIMIT 3"));
         assert!(found == first && ranges.iter().sum::<usize>() <= 3 << 20, "{ranges:?} of {size} bytes in {name}");
         // No bytes are read twice, apart from those of the sample.
         let (_, ranges) = read(&format!("SELECT sum(n) FROM 's3://bucket/{name}'"));
         assert!(ranges.iter().sum::<usize>() <= size + (1 << 20) + 1, "{ranges:?} of {size} bytes in {name}");
+    }
+}
+
+/// How long queries over 10,000 small files take if each request takes 30 ms, or over as many as `FILES` says. `queries s3::speed_of_many_files --ignored --nocapture`
+#[test]
+#[ignore]
+fn speed_of_many_files() {
+    let many: usize = std::env::var("FILES").map_or(10_000, |files| files.parse().unwrap());
+    let csv = |i: usize| format!("id,day,s\n{}", (0..100).map(|row| format!("{},2024-01-{:02},some text {}\n", i * 100 + row, 1 + row % 28, row * 7 % 13)).collect::<String>()).into_bytes();
+    let parquet = DATA[0].1.clone();
+    let lines = |i: usize| [(format!("csv/part-{i:06}.csv"), csv(i)), (format!("days/year={}/month={}/part-{i:06}.csv", 2015 + i / 1200, 1 + i / 100 % 12), csv(i))];
+    // More of these wouldn't fit into memory.
+    let parquet = (0..many.min(10_000)).map(|i| (format!("parquet/part-{i:06}.parquet"), parquet.clone()));
+    let server = Server::start((0..many).flat_map(lines).chain(parquet), 1000);
+    let queries = [
+        "SELECT * FROM 's3://bucket/csv/*.csv' LIMIT 10",
+        "SELECT * FROM 's3://bucket/csv/*.csv' WHERE id = 20005 LIMIT 1",
+        "SELECT count(*) FROM 's3://bucket/csv/*.csv'",
+        "SELECT day, count(*), sum(id) FROM 's3://bucket/csv/*.csv' GROUP BY day",
+        "SELECT * FROM 's3://bucket/parquet/*.parquet' LIMIT 10",
+        "SELECT count(*) FROM 's3://bucket/parquet/*.parquet'",
+        "SELECT a, count(*), sum(v) FROM 's3://bucket/parquet/*.parquet' GROUP BY a",
+        "SELECT count(*), sum(id) FROM 's3://bucket/days/*/*/*.csv' WHERE year = 2017 AND month = 5",
+        "SELECT * FROM 's3://bucket/days/*/*/*.csv' WHERE year = 2020 LIMIT 10",
+    ];
+    for sql in queries {
+        for starts_early in [false, true] {
+            let mut times = vec![];
+            for _ in 0..4 {
+                let s3 = S3Options { endpoint: Some(server.url.clone()), region: Some("here".into()), sign: false, patience: PATIENT };
+                let engine = Engine::new(Options { threads: 8, s3, starts_early, ..Default::default() });
+                server.answer(|_| Answer::After(Duration::from_millis(30)));
+                let start = Instant::now();
+                engine.query(sql).unwrap();
+                times.push(start.elapsed());
+            }
+            let (ranges, lists) = (server.ranges(), server.lists.load(SeqCst));
+            let bytes = ranges.iter().map(|(_, range)| range.len()).sum::<usize>();
+            println!("{:>6} ms, {lists:>4} lists, {:>6} reads, {:>6.1} MB{}: {sql}", times.iter().min().unwrap().as_millis(), ranges.len(), bytes as f64 / 1e6, if starts_early { ", early" } else { "" });
+        }
+    }
+}
+
+fn engine_of(server: &Server, threads: usize) -> Engine {
+    let s3 = S3Options { endpoint: Some(server.url.clone()), region: Some("here".into()), sign: false, patience: PATIENT };
+    Engine::new(Options { threads, s3, record: true, ..Default::default() })
+}
+
+/// Many files with a few rows each. A query that only needs some of them doesn't wait for the others, and all others start with the first ones.
+#[test]
+fn queries_start_before_all_files_are_found() {
+    const MANY: usize = 3000;
+    const ROWS: usize = 40;
+    let csv = |i: usize| format!("id,x\n{}", (0..ROWS).map(|row| format!("{},{}\n", i * ROWS + row, row % 7)).collect::<String>()).into_bytes();
+    let json = |i: usize| (0..ROWS).map(|row| format!("{{\"id\": {}, \"x\": {}}}\n", i * ROWS + row, row % 7)).collect::<String>().into_bytes();
+    let parquet: Vec<(String, Vec<u8>)> = DATA.iter().filter(|(name, _)| name.starts_with("small/")).cloned().collect();
+    let files = (0..MANY).flat_map(|i| [(format!("csv/part-{i:05}.csv"), csv(i)), (format!("json/part-{i:05}.json"), json(i))]);
+    let gzip = (0..MANY).map(|i| (format!("gzip/part-{i:05}.csv.gz"), compressed(&csv(i), true, 1)));
+    let server = Server::start(files.chain(gzip).chain(parquet), 100);
+    let rows_in_all = (MANY * ROWS) as i128;
+    let of_all = [[Some(rows_in_all), Some(rows_in_all * (rows_in_all - 1) / 2)]];
+    for threads in [1, 4] {
+        for (table, first) in [("csv/*.csv", 32), ("json/*.json", 32), ("gzip/*.csv.gz", 32), ("small/*.parquet", 1)] {
+            let is_parquet = table.starts_with("small");
+            let id = if is_parquet { "v" } else { "id" };
+            let table = format!("'s3://bucket/{table}'");
+            let read = |sql: &str| {
+                // Each engine starts without anything that others know about the server.
+                let engine = engine_of(&server, threads);
+                server.answer(|_| Answer::After(Duration::from_millis(5)));
+                let result = engine.query(&sql.replace("FROM t", &format!("FROM {table}"))).unwrap();
+                let files = server.ranges().into_iter().map(|(name, _)| name).collect::<std::collections::BTreeSet<_>>().len();
+                wait_until("closing connections", || server.in_progress.lock().unwrap().is_empty());
+                (result, files, server.lists.load(SeqCst))
+            };
+            // The first page has the first files, and these have enough rows.
+            let (result, files, lists) = read("SELECT * FROM t LIMIT 10");
+            assert_eq!((result.rows.len(), files, lists), (10, first, 1), "{table}");
+            let (result, files, lists) = read(&format!("SELECT {id} + 1 FROM t WHERE {id} >= 0 LIMIT 100"));
+            assert_eq!((result.rows.len(), files, lists), (100, first, 1), "{table}");
+            // With more, it goes on, but not to the end.
+            let (wanted, most) = if is_parquet { (15_000, 20) } else { (4000, 600) };
+            let (result, files, lists) = read(&format!("SELECT {id} FROM t LIMIT {wanted}"));
+            assert_eq!(result.rows.len(), wanted);
+            assert!((first..most).contains(&files) && lists < 10, "{table}: {files} files and {lists} pages for {wanted} rows");
+            if is_parquet {
+                continue;
+            }
+            // All of them.
+            for (sql, expected) in [
+                ("SELECT count(*), sum(id) FROM t", of_all.map(|row| row.to_vec()).to_vec()),
+                ("SELECT count(*), sum(id) FROM t WHERE x < 7 AND id >= 0", of_all.map(|row| row.to_vec()).to_vec()),
+                ("SELECT x, count(*) FROM t GROUP BY x", (0..7).map(|x| vec![Some(x), Some(MANY as i128 * if x < 5 { 6 } else { 5 })]).collect()),
+                ("SELECT id FROM t ORDER BY id DESC LIMIT 3", (1..4).map(|i| vec![Some(rows_in_all - i)]).collect()),
+                ("SELECT count(*) FROM (SELECT DISTINCT id FROM t LIMIT 1000000)", vec![vec![Some(rows_in_all)]]),
+            ] {
+                let (result, files, _) = read(sql);
+                let mut expected = expected;
+                expected.sort();
+                assert_eq!((rows(&result), files), (expected, MANY), "{sql} over {table}");
+            }
+        }
+    }
+    // The first ones are done long before the last ones are found.
+    let engine = engine_of(&server, 4);
+    server.answer(|_| NOW);
+    let result = engine.query("SELECT x, count(*), sum(id) FROM 's3://bucket/csv/*.csv' GROUP BY x").unwrap();
+    assert!(result.record.iter().any(|note| note.text.contains("while others were still being searched for")), "{:?}", result.record);
+}
+
+/// What the first files are like is only a guess about the others. If it's wrong, the result is still the same as with all files.
+#[test]
+fn files_that_are_not_like_the_first_ones() {
+    let directory = Directory::new("s3-other-files");
+    let make = |select: &str, name: &str| {
+        let path = directory.0.join(name);
+        duckdb(&format!("COPY ({select}) TO '{}' (FORMAT parquet)", path.display()));
+        std::fs::read(path).unwrap()
+    };
+    let (first, larger, other, missing) = (
+        make("SELECT 1::INT a, 'x' s, 5 AS more FROM range(10)", "1.parquet"),
+        make("SELECT 5000000000 a, 'x' s, 'text' AS more FROM range(10)", "2.parquet"),
+        make("SELECT 'text' a, 'x' s, 5 AS more FROM range(10)", "3.parquet"),
+        make("SELECT 's' s, 1::INT a FROM range(10)", "4.parquet"),
+    );
+    let fits = make("SELECT 2::BIGINT AS a, 's' s, '7' AS more FROM range(10)", "5.parquet");
+    let name = |folder: &str, i: usize| format!("{folder}/{i:04}.parquet");
+    let last = |folder: &'static str, bytes: &Vec<u8>| (0..300).map(|i| (name(folder, i), first.clone())).chain([(name(folder, 300), bytes.clone())]).collect::<Vec<_>>();
+    let lines = |folder: &'static str, last: &'static str| (0..300).map(move |i| (format!("{folder}/{i:04}.csv"), if i < 299 { format!("a,b\n{}", "1,2\n".repeat(50)) } else { last.into() }.into_bytes()));
+    // Folders of which the last one has another type, and others where it isn't in the names.
+    let folders = (0..300).map(|i| (format!("types/k={}/x.csv", if i < 299 { format!("{i}") } else { "y".into() }), b"a\n1\n".to_vec()));
+    let missing_key = (0..300).map(|i| (if i < 299 { format!("keys/k={i}/x.csv") } else { "keys/z/x.csv".into() }, b"a\n1\n".to_vec()));
+    let files = [last("larger", &larger), last("other", &other), last("missing", &missing), last("fits", &fits)].concat().into_iter();
+    let files = files.chain(lines("text", "a,b\n1,2\nx,3\n")).chain(lines("column", "a,c\n1,2\n")).chain(lines("order", "b,a\n5,1\n")).chain(folders).chain(missing_key);
+    let server = Server::start(files, 100);
+    let query = |sql: &str| {
+        let engine = engine_of(&server, 3);
+        engine.query(sql).map(|result| {
+            let mut rows: Vec<String> = result.rows.iter().map(|row| row.map(|value| value.map_or("NULL".into(), |value| value.to_string())).collect::<Vec<_>>().join(" ")).collect();
+            rows.sort();
+            rows.dedup();
+            rows.join(", ")
+        })
+    };
+    for (sql, expected) in [
+        ("SELECT max(s), count(*) FROM 's3://bucket/larger/*.parquet' WHERE s > 'a'", "x 3010"),
+        ("SELECT sum(a) FROM 's3://bucket/larger/*.parquet' WHERE filename < 's3://bucket/larger/03'", "3000"),
+        ("SELECT s FROM 's3://bucket/other/*.parquet' WHERE s <> 'y'", "x"),
+        ("SELECT a, s FROM 's3://bucket/missing/*.parquet'", "1 s, 1 x"),
+        // This is enough, whatever the others are like.
+        ("SELECT * FROM 's3://bucket/other/*.parquet' LIMIT 10", "1 x 5"),
+        ("SELECT * FROM 's3://bucket/text/*.csv' LIMIT 10", "1 2"),
+        ("SELECT sum(b), count(*) FROM 's3://bucket/text/*.csv'", "29905 14952"),
+        ("SELECT sum(a), sum(b) FROM 's3://bucket/order/*.csv'", "14951 29905"),
+        ("SELECT count(*) FROM 's3://bucket/types/*/*.csv' WHERE k = '7'", "1"),
+        ("SELECT a FROM 's3://bucket/keys/*/*.csv'", "1"),
+        // Another type is no problem as long as its values fit.
+        ("SELECT a, s, more FROM 's3://bucket/fits/*.parquet'", "1 x 5, 2 s 7"),
+        ("SELECT sum(a), max(more) FROM 's3://bucket/fits/*.parquet' WHERE a + more > 0", "3020 7"),
+        ("SELECT s, sum(more) FROM 's3://bucket/fits/*.parquet' WHERE a = 2 GROUP BY s", "s 70"),
+    ] {
+        assert_eq!(query(sql).unwrap(), expected, "{sql}");
+    }
+    for (sql, expected) in [
+        ("SELECT a, s FROM 's3://bucket/larger/*.parquet'", "column `a` is INTEGER in s3://bucket/larger/0000.parquet, and BIGINT in s3://bucket/larger/0300.parquet, but not all of its values fit. A filter about"),
+        ("SELECT sum(a) FROM 's3://bucket/other/*.parquet'", "column `a` is INTEGER in s3://bucket/other/0000.parquet, and VARCHAR in s3://bucket/other/0300.parquet, but converting 'text' to INTEGER isn't possible"),
+        ("SELECT max(more) FROM 's3://bucket/missing/*.parquet'", "and s3://bucket/missing/0300.parquet doesn't have it. A filter about `filename` can leave out files like that"),
+        ("SELECT sum(a) FROM 's3://bucket/text/*.csv'", "s3://bucket/text/0299.csv, line 3 (byte 8): column `a` only has whole numbers in the first rows, but this is `x`"),
+        ("SELECT sum(b) FROM 's3://bucket/column/*.csv'", "s3://bucket/column/0299.csv, line 1 (byte 0): there's no column `b`, which is in s3://bucket/column/0000.csv"),
+        ("SELECT * FROM 's3://bucket/keys/*/*.csv'", "column `k`, which isn't the same in all files: it's BIGINT in s3://bucket/keys/k=0/x.csv, and s3://bucket/keys/z/x.csv doesn't have it"),
+        ("SELECT count(*) FROM 's3://bucket/keys/*/*.csv' WHERE k = 7", "s3://bucket/keys/z/x.csv doesn't have it"),
+        ("SELECT max(k) FROM 's3://bucket/types/*/*.csv'", "column `k`, which isn't the same in all files: it's BIGINT in s3://bucket/types/k=0/x.csv, and it's `y` in s3://bucket/types/k=y/x.csv"),
+    ] {
+        let error = query(sql).unwrap_err().to_string();
+        assert!(error.contains(expected), "{sql}: {error}");
+    }
+}
+
+/// With a filter about folders, the others aren't even listed.
+#[test]
+fn only_folders_that_are_needed_are_listed() {
+    let key = |year: usize, month: usize, day: usize| format!("events/year={year}/month={month}/{day:02}.csv");
+    let days = (2015..2025).flat_map(|year| (1..13).flat_map(move |month| (1..29).map(move |day| (year, month, day))));
+    let files = days.map(|(year, month, day)| (key(year, month, day), format!("id\n{}\n", year * 10_000 + month * 100 + day).into_bytes()));
+    let more = [("events/other/x/1.csv".to_string(), b"id\n1\n".to_vec()), ("events/year=2020/readme.csv".into(), b"id\n1\n".to_vec())];
+    let server = Server::start(files.chain(more), 100);
+    for (sql, expected, folders, files) in [
+        ("SELECT count(*), min(id), max(id) FROM t WHERE year = 2020 AND month = 5", "28 20200501 20200528", 1, 28),
+        ("SELECT count(*), min(id), max(id) FROM t WHERE year * 100 + month > 202410", "56 20241101 20241228", 2, 56),
+        ("SELECT count(*), min(id), max(id) FROM t WHERE month = 12 AND id > 20200000", "140 20201201 20241228", 10, 280),
+        ("SELECT count(*), min(id), max(id) FROM t WHERE year = 1999", "0 NULL NULL", 0, 0),
+        ("SELECT count(*), min(a.id), max(b.id) FROM t a JOIN t b ON a.id = b.id WHERE a.year = 2016 AND b.month = 2", "28 20160201 20160228", 0, 0),
+    ] {
+        let engine = engine_of(&server, 3);
+        server.answer(|_| NOW);
+        let result = engine.query(&sql.replace("FROM t", "FROM 's3://bucket/events/year=*/month=*/*.csv'").replace("JOIN t", "JOIN 's3://bucket/events/year=*/month=*/*.csv'")).unwrap();
+        let row: Vec<String> = result.rows.iter().next().unwrap().map(|value| value.map_or("NULL".into(), |value| value.to_string())).collect();
+        assert_eq!(row.join(" "), expected, "{sql}");
+        if sql.contains("JOIN") {
+            continue;
+        }
+        let mut listed = server.listed.lock().unwrap().clone();
+        listed.retain(|prefix| prefix.matches('/').count() == 3);
+        listed.sort();
+        listed.dedup();
+        let read = server.ranges().into_iter().filter(|(name, _)| !name.starts_with("events/year=2015/month=1/") && !name.starts_with("events/year=2015/month=10/")).count();
+        assert_eq!(listed.len(), folders, "{sql} lists {listed:?}");
+        assert!(read <= files && read + 56 >= files, "{sql} reads {read} files");
     }
 }

@@ -230,15 +230,17 @@ fn compare(rows: usize, per_column: usize, pieces: &[usize]) {
             tables.push((format!("{format:?} in pieces of {piece} bytes, {} files", files.len()), engine));
         }
     }
-    // Several at once, as each table gets all of them.
+    // Several at once, as each table gets all of them. If there's a piece for every few bytes, a query takes over a thousand times as long. What's difficult about that is where the values are
+    // cut, and not what happens with them, so some of the queries are enough.
     std::thread::scope(|scope| {
-        for (name, engine) in &tables {
+        for (number, (name, engine)) in tables.iter().enumerate() {
             let (queries, expected, sorted, expected_sorted) = (&queries, &expected, &sorted, &expected_sorted);
+            let step = if pieces[number / 2] < 10 && rows > 1 { 10 } else { 1 };
             scope.spawn(move || {
-                for (query, expected) in queries.iter().zip(expected) {
+                for (query, expected) in queries.iter().zip(expected).skip(number % step).step_by(step) {
                     check(&format!("{query} -- {name}"), engine.query(query), expected);
                 }
-                for (query, expected) in sorted.iter().zip(expected_sorted) {
+                for (query, expected) in sorted.iter().zip(expected_sorted).skip(number % step).step_by(step) {
                     check_rows(name, query, engine.query(&query.sql), expected);
                 }
             });
@@ -463,6 +465,34 @@ fn errors_after_a_limit() {
                 for end in [format!("LIMIT {}", BAD - first + 1), "LIMIT 10000".into(), String::new(), "ORDER BY i LIMIT 5".into()] {
                     let error = error_of(engine.query(&format!("{sql} {end}")));
                     assert!(error.contains(message), "{sql} {end}: {error}");
+                }
+            }
+        }
+    }
+}
+
+/// If many lines are broken, it's always the first one in the file that's reported, whichever thread is the fastest.
+#[test]
+fn the_first_error_counts() {
+    const FIRST: usize = 4000;
+    let csv = LineFormat::Csv { delimiter: Some(b',') };
+    for (format, is_array) in [(LineFormat::Json, false), (LineFormat::Json, true), (csv, false)] {
+        let line = |i: usize| match format {
+            LineFormat::Json if i >= FIRST && i % 3 == 1 => format!("{{\"n\": {i}, \"i\": \"x\"}}\n"),
+            LineFormat::Json => format!("{{\"n\": {i}, \"i\": {i}}}\n"),
+            _ => format!("{i},{}\n", if i >= FIRST && i % 3 == 1 { "x".into() } else { i.to_string() }),
+        };
+        let file = if format == csv { "n,i\n" } else { "" }.to_string() + &(0..12_000).map(line).collect::<String>();
+        let file = if is_array { in_array(&file) } else { file }.into_bytes();
+        // The header is a line as well.
+        let expected = format!("line {} ", FIRST + if format == csv { 2 } else { 1 });
+        for file in [file.clone(), compressed(&file, true, 1), compressed(&file, false, 1), compressed(&file, false, 50)] {
+            for piece in [100, 3000] {
+                let mut engine = Engine::new(Options { threads: 8, lines: LineOptions { sample: 100, piece, ..Default::default() }, ..options() });
+                engine.add("t", open_as_they_are(&engine, format, vec![file.clone()], false).unwrap());
+                for sql in ["SELECT sum(i) FROM t", "SELECT n % 10 AS k, sum(i) FROM t GROUP BY k", "SELECT i FROM t ORDER BY i"].iter().cycle().take(12) {
+                    let error = error_of(engine.query(sql));
+                    assert!(error.contains(&expected), "{sql} in pieces of {piece} bytes should fail in {expected}: {error}");
                 }
             }
         }

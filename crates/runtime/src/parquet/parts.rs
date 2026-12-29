@@ -14,7 +14,11 @@ use super::{
     index::{PageFilter, Stretch},
     metadata::{Encoding, Page, PageKind},
 };
-use crate::{Result, schedule::Helpers, sink::BATCH};
+use crate::{
+    Result,
+    schedule::{Helpers, Stop},
+    sink::BATCH,
+};
 use std::{
     collections::VecDeque,
     sync::atomic::{AtomicUsize, Ordering::Relaxed},
@@ -139,6 +143,14 @@ pub struct Sharing<'a> {
     pub least: Duration,
     /// How often that has happened, for the record.
     pub given: &'a AtomicUsize,
+}
+
+/// For the record of a statement, see [`Sharing::given`].
+pub fn note_given(given: &AtomicUsize, stop: &Stop) {
+    let given = given.load(Relaxed);
+    if given > 0 {
+        stop.note(|| format!("parts of row groups went to {given} other thread{}", if given == 1 { "" } else { "s" }));
+    }
 }
 
 /// What a thread still has of its row group.

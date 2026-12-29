@@ -161,6 +161,11 @@ impl Stop {
         self.end.fetch_min(morsel, Relaxed);
     }
 
+    /// The same with the number of a morsel in the current table.
+    pub fn end_before(&self, morsel: usize) {
+        self.end_at(self.first.load(Relaxed) + morsel);
+    }
+
     /// Whether more rows of a morsel may be needed, going by its number in the current table.
     pub fn needs(&self, morsel: usize) -> bool {
         self.first.load(Relaxed) + morsel < self.end.load(Relaxed)

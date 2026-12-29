@@ -108,7 +108,7 @@ Papers, articles and documentation that we read and that influenced our thinking
 - [Tuning Workloads](https://duckdb.org/docs/current/guides/performance/how_to_tune_workloads.html) and [File Formats](https://duckdb.org/docs/2.0/guides/performance/file_formats) (DuckDB, only from search results). A row group is processed by a single thread, so a file should have at least as many of them as there are threads. Why we [split them by rows](research/20261228-reading-files.md#several-threads-for-one-row-group).
 - [ClickHouse Release 25.8](https://clickhouse.com/blog/clickhouse-release-25-08) (only from search results). Its new Parquet reader reads several columns of a row group at the same time.
 - [Share row groups between partitions](https://github.com/apache/datafusion/pull/21766) (DataFusion, only from search results). A proposal to give the row groups of a large file to threads that have nothing to do.
-- [Parallel Decompression of Gzip-Compressed Files](https://arxiv.org/abs/1905.07224) (Kerbiriou and Chikhi, 2019, abstract) and [Rapidgzip](https://arxiv.org/abs/2308.08955) (Knespel and Brunst, 2023, abstract). How several threads can decompress a single gzip file, for [compressed CSV and JSON](workdocs/more-files.md). The first one only works for ASCII texts.
+- [Parallel Decompression of Gzip-Compressed Files](https://arxiv.org/abs/1905.07224) (Kerbiriou and Chikhi, 2019, abstract) and [Rapidgzip](https://arxiv.org/abs/2308.08955) (Knespel and Brunst, 2023, abstract). How several threads can decompress a single gzip file, for [large gzip files](workdocs/more-files.md). The first one only works for ASCII texts.
 
 ## Dates and times
 

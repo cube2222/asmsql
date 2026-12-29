@@ -50,6 +50,7 @@ mod numbers;
 mod once;
 mod orders;
 mod other_names;
+mod other_types;
 mod pairs;
 mod parquet;
 mod parquet_writer;

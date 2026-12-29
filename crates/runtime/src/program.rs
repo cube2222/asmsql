@@ -77,9 +77,23 @@ impl<'a> Execution<'a> {
             if options.explains { source.with_columns(&table.schema()) } else { source }
         };
         let sources = self.tables.iter().enumerate().map(source).collect();
+        let growing = match self.tables {
+            [table] if let Table::Growing(table) = &**table => Some(table),
+            _ => None,
+        };
         let mut planner = Planner::new(front_end, sources, &options)?;
+        let mut was_read = false;
         loop {
-            let part = planner.next()?.expect("nothing else is running");
+            // Without knowing how large the values are, it can be impossible to plan something.
+            let error = |error: compiler::Error| if growing.is_some() && !was_read { crate::Error::NeedsAllFiles } else { error.into() };
+            let part = planner.next().map_err(error)?.expect("nothing else is running");
+            if let Some(table) = growing.filter(|_| part.plan.count_reads(0) > 0) {
+                // The files can only be read once like that.
+                let is_only = !std::mem::replace(&mut was_read, true) && planner.count_reads(0) == 1;
+                if !is_only || !table.is_enough_for(&part, Hashing::of_part(part.number, self.seed, self.engine.options.groups.hash_mask)) {
+                    return Err(crate::Error::NeedsAllFiles);
+                }
+            }
             if let Some(result) = self.run_part(part, &mut planner, cancel)? {
                 return Ok(result);
             }
@@ -352,6 +366,7 @@ impl Table {
             Table::Memory(table) => Source { row: table.only_row(), ..source },
             Table::Parquet(table) => Source { is_repeatable: table.is_repeatable(), has_large_decimals: true, ..source },
             Table::Lines(table) => Source { is_repeatable: table.is_repeatable(), ..source },
+            Table::Growing(table) => table.first().source(source.name),
             Table::Union(_) | Table::Unnest(_) | Table::Chosen(_) | Table::Progression(_) => unreachable!("only queries have these"),
         }
     }

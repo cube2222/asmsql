@@ -10,8 +10,9 @@ use crate::{
     parquet_writer::{Contents, write_nested},
     random_columns::{random_lists, random_small_column},
     random_files::InMemory,
+    s3_server::Server,
 };
-use runtime::{Engine, Filtering, Options, PartOptions, SkipOptions, Type};
+use runtime::{Engine, Filtering, Options, PartOptions, QueryResult, S3Options, SkipOptions, Type};
 use std::{sync::Arc, time::Duration};
 
 #[test]
@@ -71,4 +72,61 @@ fn same_as_with_one_thread() {
         }
     }
     assert!(shared > 100, "only {shared} row groups were shared");
+}
+
+/// The same if a query starts before all files are open, which gives the parts their numbers as more files come.
+#[test]
+fn while_files_are_being_opened() {
+    let (mut shared, mut waited) = (0, vec![]);
+    for seed in random::seeds("PARTS_SEED", "PARTS_TABLES", 6) {
+        let random = &mut Random(seed);
+        let count = 20 + random.below(60);
+        let sizes: Vec<usize> = (0..count).map(|_| *random.pick(&[1, 100, 2000, 6000])).collect();
+        let ends: Vec<usize> = std::iter::once(0).chain(sizes.iter().scan(0, |end, size| { *end += size; Some(*end) })).collect();
+        let rows = ends[count];
+        let mut columns = vec![TestColumn::new("id", Type::Int64, (0..rows as i64).map(Some).collect(), false)];
+        columns.push(random_small_column(0, rows, random));
+        let files = ends.windows(2).enumerate().map(|(i, ends)| {
+            (format!("part-{i:03}.parquet"), write_nested(&columns, &[], &[], ends[0]..ends[1], Contents::Mixed, random, &mut Changes::default()).bytes)
+        });
+        let server = Server::start(files.collect::<Vec<_>>().into_iter(), 10);
+        let engine = |threads: usize, parts: PartOptions, starts_early: bool| {
+            let s3 = S3Options { endpoint: Some(server.url.clone()), region: Some("here".into()), sign: false, ..Default::default() };
+            Engine::new(Options { threads, parts, starts_early, s3, record: true, ..options() })
+        };
+        let one = engine(1, PartOptions::default(), false);
+        let several = engine(4, PartOptions { rows: 64 * *random.pick(&[1, 10, 32]), least: Duration::ZERO }, true);
+        let (some, a) = (columns[1].name.clone(), random.below(rows));
+        // The files come in any order, and so do their rows.
+        for (query, limit) in [
+            (format!("SELECT id, {some} FROM t WHERE id >= {a}"), Some(3000)),
+            (format!("SELECT id, {some} FROM t WHERE id % 97 = 5"), Some(rows / 200)),
+            ("SELECT id FROM t".into(), Some(rows / 2)),
+            ("SELECT id FROM t WHERE id % 7 = 1".into(), None),
+            (format!("SELECT count({some}), sum(id) FROM t WHERE id % 5 = 1"), None),
+            (format!("SELECT {some}, count(*), min(id), max(id) FROM t GROUP BY {some}"), None),
+        ] {
+            let query = query.replace("FROM t", "FROM 's3://bucket/*.parquet'");
+            let sorted = |result: &QueryResult| {
+                let mut rows = cells(result);
+                rows.sort();
+                rows
+            };
+            let all = sorted(&one.query(&query).unwrap());
+            let limited = limit.map_or(query.clone(), |limit| format!("{query} LIMIT {limit}"));
+            for _ in 0..3 {
+                let result = several.query(&limited).unwrap();
+                let mut found = sorted(&result);
+                let is_right = match limit {
+                    Some(limit) => found.len() == limit.min(all.len()) && found.iter().all(|row| all.binary_search(row).is_ok()) && { found.dedup(); found.len() == limit.min(all.len()) },
+                    None => found == all,
+                };
+                assert!(is_right, "{}PARTS_SEED={seed}: {limited}", random::repeat());
+                let has = |text: &str| result.record.iter().any(|note| note.text.contains(text));
+                shared += has("parts of row groups went to") as usize;
+                waited.extend((!has("while others were still being searched for")).then(|| limited.clone()));
+            }
+        }
+    }
+    assert!(shared > 10 && waited.is_empty(), "row groups were only shared by {shared} queries, and these waited for all files: {waited:?}");
 }

@@ -27,14 +27,32 @@ const FILE_NAME: &str = "filename";
 const NO_VALUE: &[u8] = b"__HIVE_DEFAULT_PARTITION__";
 
 /// The columns that the folders of a table make. That goes by the names of all files, also if only some of them are read.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 pub struct Folders(Arc<[Folder]>);
 
+#[derive(PartialEq)]
 struct Folder {
     /// As it's written.
     name: String,
-    /// Whole numbers, dates or text.
-    ty: Type,
+    /// Whole numbers, dates or text. `None` if there are only nulls.
+    ty: Option<Type>,
+}
+
+impl Folder {
+    fn ty(&self) -> Type {
+        self.ty.unwrap_or(Type::Text)
+    }
+}
+
+/// The type that a value looks like, or `None` for null.
+fn guess(value: &[u8]) -> Option<Type> {
+    let is_same = |ty: Type| parse_value(value, ty).is_some_and(|number| number.to_string().as_bytes() == value);
+    match Guess::new(value, Zone::utc()) {
+        _ if value == NO_VALUE => None,
+        Guess::Is(Type::Int64) | Guess::Negative if is_same(Type::Int64) => Some(Type::Int64),
+        Guess::Is(Type::Date) => Some(Type::Date),
+        _ => Some(Type::Text),
+    }
 }
 
 /// How many bits are for the place of a row in its file.
@@ -100,42 +118,67 @@ impl Folders {
             return Folders::default();
         }
         let keys: BTreeSet<&str> = first.iter().map(|(key, _)| *key).collect();
-        let mut types = vec![None; first.len()];
-        for file in files {
+        for file in files.clone() {
             let all = keys_and_values(file);
             if all.len() != keys.len() || !all.iter().all(|(key, _)| keys.contains(key)) {
                 return Folders::default();
             }
-            for ((key, _), ty) in first.iter().zip(&mut types) {
-                let value = decoded(all.iter().find(|(other, _)| other == key).expect("it has the same keys").1);
-                let is_same = |ty: Type| parse_value(&value, ty).is_some_and(|number| number.to_string().as_bytes() == value);
-                let guess = match Guess::new(&value, Zone::utc()) {
-                    _ if value == NO_VALUE => continue,
-                    Guess::Is(Type::Int64) | Guess::Negative if is_same(Type::Int64) => Type::Int64,
-                    Guess::Is(Type::Date) => Type::Date,
-                    _ => Type::Text,
-                };
-                *ty = Some(if ty.is_none_or(|ty| ty == guess) { guess } else { Type::Text });
+        }
+        Folders(first.iter().map(|(key, _)| Folder { name: (*key).into(), ty: None }).collect()).with(files)
+    }
+
+    /// The same if there are also other files. These can be only the start of a name, up to some folder.
+    pub fn with<'a>(&self, files: impl Iterator<Item = &'a str>) -> Folders {
+        let mut types: Vec<Option<Type>> = self.0.iter().map(|folder| folder.ty).collect();
+        for file in files {
+            for (key, value) in keys_and_values(file) {
+                if let Some(at) = self.0.iter().position(|folder| folder.name == key)
+                    && let Some(guess) = guess(&decoded(value))
+                {
+                    types[at] = Some(if types[at].is_none_or(|ty| ty == guess) { guess } else { Type::Text });
+                }
             }
         }
-        let folder = |((key, _), ty): (&(&str, &str), Option<Type>)| Folder { name: (*key).into(), ty: ty.unwrap_or(Type::Text) };
-        Folders(first.iter().zip(types).map(folder).collect())
+        Folders(self.0.iter().zip(types).map(|(folder, ty)| Folder { name: folder.name.clone(), ty }).collect())
+    }
+
+    /// Whether the values in the name of a file, or of a folder, have these types.
+    pub fn can_be_in(&self, file: &str) -> bool {
+        let is_fine = |(key, value): (&str, &str)| self.0.iter().find(|folder| folder.name == key).is_none_or(|folder| folder.ty() == Type::Text || guess(&decoded(value)).is_none_or(|guess| guess == folder.ty()));
+        keys_and_values(file).into_iter().all(is_fine)
+    }
+
+    /// The first of these columns that a file doesn't have, or where its value has another type, and what's different. If it has more of them, nobody asks for these.
+    pub fn difference(&self, file: &str) -> Option<(&str, String)> {
+        let all = keys_and_values(file);
+        let different = |folder: &Folder| match all.iter().find(|(key, _)| *key == folder.name) {
+            None => Some(format!("{file} doesn't have it")),
+            Some((_, value)) => {
+                let is_same = folder.ty() == Type::Text || guess(&decoded(value)).is_none_or(|guess| folder.ty == Some(guess));
+                (!is_same).then(|| format!("it's `{value}` in {file}"))
+            }
+        };
+        self.0.iter().find_map(|folder| Some((&folder.name[..], different(folder)?)))
+    }
+
+    pub fn type_of(&self, name: &str) -> Type {
+        self.0.iter().find(|folder| folder.name == name).expect("it's one of them").ty()
     }
 
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.0.iter().map(|folder| &folder.name[..])
     }
 
-    /// The value of each of them for a file. `None` if it's null.
+    /// The value of each of them for a file. `None` if it's null, or if it has another type, and then nobody needs it.
     fn values(&self, file: &str) -> Vec<Option<Value>> {
         let all = keys_and_values(file);
         let value = |folder: &Folder| {
             let (_, value) = all.iter().find(|(key, _)| *key == folder.name)?;
             let value = decoded(value);
-            match folder.ty {
+            match folder.ty() {
                 _ if value == NO_VALUE => None,
                 Type::Text => Some(Value::Text(value)),
-                ty => Some(Value::Number(parse_value(&value, ty).expect("the type is from these values"))),
+                ty => parse_value(&value, ty).map(Value::Number),
             }
         };
         self.0.iter().map(value).collect()
@@ -167,8 +210,17 @@ impl FileColumns {
         FileColumns { files: files.iter().map(|file| of_file(&self.folders, self.has_name, file)).collect(), ..self.clone() }
     }
 
+    pub fn all_folders(&self) -> Folders {
+        self.folders.clone()
+    }
+
     pub fn folders(&self) -> Vec<String> {
         self.folders.names().map(Into::into).collect()
+    }
+
+    /// Whether it comes from a folder.
+    pub fn is_folder(&self, column: usize) -> bool {
+        self.has(column) && column < self.first + self.folders.0.len()
     }
 
     /// The names of those that aren't a part of `*`.
@@ -192,7 +244,7 @@ impl FileColumns {
 
     pub fn type_of(&self, column: usize) -> Type {
         let other = if self.numbers_rows(column) { Type::Int64 } else { Type::Text };
-        self.folders.0.get(column - self.first).map_or(other, |folder| folder.ty)
+        self.folders.0.get(column - self.first).map_or(other, |folder| folder.ty())
     }
 
     /// What's known about each of them, without the numbers of the rows.
@@ -287,10 +339,17 @@ fn as_constant(value: Option<&Value>, ty: Type) -> Expr {
     }
 }
 
-/// Whether a query can need a file with this name, given what has to be true for it. The columns of the files come before `first`.
+/// Whether a query can need a file with this name, given what has to be true for it. The columns of the files come before `first`. If the name ends with a slash, it stands for all files in that
+/// folder.
 pub fn is_needed(folders: &Folders, first: usize, file: &str, filters: &[Expr]) -> bool {
     let values = of_file(folders, true, file);
-    let value = |column: usize| as_constant(values[column - first].as_ref(), folders.0.get(column - first).map_or(Type::Text, |folder| folder.ty));
+    let known = keys_and_values(file);
+    let value = |column: usize| {
+        let folder = folders.0.get(column - first);
+        let ty = folder.map_or(Type::Text, |folder| folder.ty());
+        let is_known = !file.ends_with('/') || folder.is_some_and(|folder| known.iter().any(|(key, _)| *key == folder.name));
+        if is_known { as_constant(values[column - first].as_ref(), ty) } else { Expr::column(column, ty) }
+    };
     filters.iter().all(|filter| filter.can_hold_for(&value))
 }
 
@@ -343,7 +402,7 @@ mod tests {
     use super::*;
 
     fn types(files: &[&str]) -> Vec<(String, Type)> {
-        Folders::of(files.iter().copied()).0.iter().map(|folder| (folder.name.clone(), folder.ty)).collect()
+        Folders::of(files.iter().copied()).0.iter().map(|folder| (folder.name.clone(), folder.ty())).collect()
     }
 
     /// The same as in DuckDB, apart from the order.

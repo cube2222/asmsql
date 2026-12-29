@@ -126,8 +126,8 @@ impl More {
 pub struct Streams<'a, 'q> {
     pub scan: &'a Scan<'q>,
     /// The files that they take, one after the other.
-    pub files: Vec<usize>,
-    pub next: AtomicUsize,
+    pub files: &'a [usize],
+    pub next: &'a AtomicUsize,
     /// How many pieces of a file to read ahead.
     pub ahead: usize,
     pub io: &'a Runtime,

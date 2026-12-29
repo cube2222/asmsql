@@ -64,6 +64,11 @@ impl Data {
         Data { rows: (0..rows).map(|_| row(random)).collect() }
     }
 
+    /// With other values in both columns.
+    pub fn of(rows: Vec<[Option<String>; 2]>) -> Data {
+        Data { rows }
+    }
+
     fn column(&self, column: usize) -> Vec<Option<&String>> {
         self.rows.iter().map(|row| row[column].as_ref()).collect()
     }

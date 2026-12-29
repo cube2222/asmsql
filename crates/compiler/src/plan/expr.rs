@@ -394,7 +394,7 @@ impl Expr {
     }
 
     /// If that made it: the function, and what it's about.
-    pub(super) fn as_json(&self) -> Option<(&JsonFunction, &Expr)> {
+    pub(crate) fn as_json(&self) -> Option<(&JsonFunction, &Expr)> {
         let ExprKind::Case { condition, then, otherwise } = &self.kind else { return None };
         let ExprKind::OfText { function: TextFunction::Json(function), value } = &then.kind else { return None };
         let is_there = matches!(&condition.kind, ExprKind::Compare { op: Comparison::Ne, left, .. } if matches!(&left.kind, ExprKind::Rest(found) if found == then));

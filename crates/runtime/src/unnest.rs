@@ -12,7 +12,7 @@
 
 use crate::{
     Engine, Error, Part, Result,
-    batch::{Columns, ListValues, Picked, Results, TextKernels},
+    batch::{Columns, ListValues, Picked, Results, TextKernels, WorkBuffers},
     kernels::compile,
     limit::QueryMemory,
     parquet::bits_at,
@@ -21,8 +21,8 @@ use crate::{
     union::UnionTable,
 };
 use backend::Kernel;
-use compiler::{Added, ColumnBatch, ColumnType, Facts, ROWS_PER_STEP, Scan, TEXT_SLACK, Text, Type, UnnestColumn, UnnestScan, Unnested, lists, unnest::{SeriesFn, SeriesState, UNNEST_SLACK, UnnestFn, UnnestState, months, series, unnest}};
-use std::{ptr::{null, null_mut}, slice::from_raw_parts, sync::atomic::{AtomicUsize, Ordering::Relaxed}};
+use compiler::{Added, ColumnBatch, ColumnType, Facts, JsonRows, JsonWay, PipelineColumn, ROWS_PER_STEP, Scan, TEXT_SLACK, Text, TextFunction, Type, UnnestColumn, UnnestScan, Unnested, WorkSize, error_at, json_values::{MISSING, items::{self, ItemsFn, ItemsState, JsonItems}}, lists, unnest::{SeriesFn, SeriesState, UNNEST_SLACK, UnnestFn, UnnestState, months, series, unnest}};
+use std::{ptr::{null, null_mut}, slice::from_raw_parts, sync::{OnceLock, atomic::{AtomicUsize, Ordering::Relaxed}}};
 
 pub struct UnnestTable {
     /// Its columns are those of the rows, and then the lists.
@@ -70,6 +70,8 @@ struct Shared<'a> {
     /// The columns of all rows in the scan below, with their types.
     types: Vec<ColumnType>,
     lists: Vec<List>,
+    /// Or arrays in JSON, with a kernel for each way to read them.
+    json: Option<(&'a JsonRows, Vec<OnceLock<Kernel>>)>,
     /// If it's a series in place of lists, where its numbers are in the scan below.
     numbers: Option<[usize; 3]>,
     keeps_rows: bool,
@@ -83,6 +85,9 @@ struct Shared<'a> {
     functions: TextKernels<'a>,
     /// How many rows all threads have made so far.
     rows: AtomicUsize,
+    /// Of those from JSON: how many only had calculated what's needed first, and for how many of these something else was needed later.
+    made_first: AtomicUsize,
+    needed_later: AtomicUsize,
 }
 
 /// Or a series, which has only a single one of these.
@@ -99,6 +104,7 @@ impl<'a> Shared<'a> {
         // With several lists, the shorter ones are filled up with nulls.
         let padded = of.is_padded();
         let series = |kernel: Kernel, ty: Type| vec![List { column: below.lists[0].1, ty: ty.stored(), kernel }];
+        let json = below.json.as_ref().map(|json| (json, json.ways.iter().map(|_| OnceLock::new()).collect()));
         let lists = match of.added {
             Added::Lists => below.lists.iter().map(|(number, column)| {
                 let of = lists::values_of(of.lists[*number].ty).expect("it's a list");
@@ -110,7 +116,7 @@ impl<'a> Shared<'a> {
         let numbers = (of.added != Added::Lists).then(|| [0, 1, 2].map(|number| below.lists[number].1));
         let needs_has_values = of.keeps_rows && below.columns.iter().flatten().any(|column| *column == UnnestColumn::Place);
         let needs_rows = below.columns.iter().flatten().any(|column| !matches!(column, UnnestColumn::Item(_)));
-        Shared { columns: &below.columns, types: below.scan.columns.iter().map(|column| column.ty).collect(), lists, numbers, keeps_rows: of.keeps_rows, is_padded: padded, needs_rows, needs_has_values, functions: TextKernels::new(&scan.columns, memory), rows: AtomicUsize::new(0) }
+        Shared { columns: &below.columns, types: below.scan.columns.iter().map(|column| column.ty).collect(), lists, json, numbers, keeps_rows: of.keeps_rows, is_padded: padded, needs_rows, needs_has_values, functions: TextKernels::new(&scan.columns, memory), rows: AtomicUsize::new(0), made_first: AtomicUsize::new(0), needed_later: AtomicUsize::new(0) }
     }
 
     /// Passes on some values. `before` is which row the first one belongs to, and how many of the values of its list came before.
@@ -119,7 +125,7 @@ impl<'a> Shared<'a> {
             return Err(Error::TooManyRows);
         }
         buffers.results.iter_mut().for_each(Results::start_batch);
-        unsafe { inner.batch(&mut UnnestBatch { shared: self, buffers, columns, before, count }, count) }
+        unsafe { inner.batch(&mut UnnestBatch { shared: self, buffers, columns, before, count, is_counted: false }, count) }
     }
 }
 
@@ -147,6 +153,12 @@ struct Buffers {
     rows: Vec<Option<ColumnBatch>>,
     picked: Vec<Picked>,
     results: Vec<Results>,
+    /// For values from JSON: the arrays if some of them are null, the values, everything that was calculated together with them, and which way that was.
+    arrays: Vec<Text>,
+    items: Vec<Text>,
+    records: Vec<Text>,
+    strings: WorkBuffers,
+    way: usize,
 }
 
 /// Those of a list, for the current batch.
@@ -168,18 +180,24 @@ unsafe impl Send for Buffers {}
 impl<'a, S> UnnestSink<'a, S> {
     fn new(shared: &'a Shared<'a>, inner: S) -> Self {
         let columns = shared.columns.len();
+        let of_list = |list: &List| Values { values: vec![0; (BATCH + UNNEST_SLACK) * list.ty.width()], present: vec![0; BATCH + UNNEST_SLACK], ..Values::default() };
         let buffers = Buffers {
             texts: shared.lists.iter().map(|_| vec![]).collect(),
             counts: vec![],
             has_values: vec![],
             parents: vec![0; BATCH + UNNEST_SLACK],
             next_parents: vec![0; BATCH + UNNEST_SLACK],
-            values: shared.lists.iter().map(|list| Values { values: vec![0; (BATCH + UNNEST_SLACK) * list.ty.width()], present: vec![0; BATCH + UNNEST_SLACK], ..Values::default() }).collect(),
+            values: shared.lists.iter().map(of_list).chain(shared.json.is_some().then(Values::default)).collect(),
             places: vec![],
             valid_places: vec![],
             rows: vec![None; shared.types.len()],
             picked: (0..columns).map(|_| Picked::default()).collect(),
             results: (0..columns).map(|_| Results::default()).collect(),
+            arrays: vec![],
+            items: vec![],
+            records: vec![],
+            strings: WorkBuffers::default(),
+            way: 0,
         };
         UnnestSink { shared, buffers, inner }
     }
@@ -200,21 +218,15 @@ impl<S: Sink> Sink for UnnestSink<'_, S> {
         if let Some(numbers) = shared.numbers {
             return unsafe { buffers.add_series(shared, columns, numbers, rows, inner) };
         }
+        if let Some((json, kernels)) = &shared.json {
+            return unsafe { buffers.add_json(shared, json, kernels, columns, rows, inner) };
+        }
         if !shared.is_padded && shared.lists.iter().all(|list| columns.has_list_values(list.column)) {
             return unsafe { buffers.add_values(shared, columns, inner) };
         }
         let mut states = vec![];
         for (list, texts) in shared.lists.iter().zip(&mut buffers.texts) {
-            let all = columns.all(list.column)?;
-            let mut lists = all.values.cast::<Text>();
-            if !all.valid.is_null() {
-                // Whatever is in the place of a null isn't a list. An empty text is an empty one.
-                let is_valid = |row: usize| unsafe { *all.valid.add(row / 8) } >> (row % 8) & 1 == 1;
-                texts.clear();
-                texts.extend((0..rows).map(|row| if is_valid(row) { unsafe { *lists.add(row) } } else { Text::default() }));
-                texts.resize(rows + TEXT_SLACK / size_of::<Text>(), Text::default());
-                lists = texts.as_ptr();
-            }
+            let lists = without_nulls(columns.all(list.column)?, rows, texts);
             states.push(UnnestState { lists, rows, counts: null(), row: 0, done: 0, most: BATCH, parents: null_mut(), values: null_mut(), present: null_mut(), has_nulls: 0 });
         }
         if shared.is_padded {
@@ -264,14 +276,18 @@ impl<S: Sink> Sink for UnnestSink<'_, S> {
 
 impl Values {
     fn finish(&mut self, count: usize, has_nulls: bool) {
-        let mut all = ColumnBatch { values: self.values.as_ptr(), valid: null() };
+        self.all = Some(ColumnBatch { values: self.values.as_ptr(), valid: null() });
         if has_nulls {
-            self.valid.clear();
-            self.valid.extend(self.present[..count].chunks(8).map(|bits| bits.iter().rev().fold(0, |byte, bit| byte << 1 | bit)));
-            self.valid.resize(count.div_ceil(64) * 8, 0);
-            all.valid = self.valid.as_ptr();
+            self.set_valid(count);
         }
-        self.all = Some(all);
+    }
+
+    /// Only those that are present aren't null.
+    fn set_valid(&mut self, count: usize) {
+        self.valid.clear();
+        self.valid.extend(self.present[..count].chunks(8).map(|bits| bits.iter().rev().fold(0, |byte, bit| byte << 1 | bit)));
+        self.valid.resize(count.div_ceil(64) * 8, 0);
+        self.all.as_mut().expect("they were read already").valid = self.valid.as_ptr();
     }
 
     /// Goes on with so many of the ones that were read.
@@ -291,6 +307,23 @@ impl Values {
         self.all = Some(ColumnBatch { values: values.wrapping_add(first * ty.width()), valid });
     }
 }
+
+/// The texts of a column, with an empty one for each null. As a list, and as an array in JSON, that has no values.
+fn without_nulls(all: ColumnBatch, rows: usize, texts: &mut Vec<Text>) -> *const Text {
+    let given = all.values.cast::<Text>();
+    if all.valid.is_null() {
+        return given;
+    }
+    // Whatever is in the place of a null could be anything.
+    let is_valid = |row: usize| unsafe { *all.valid.add(row / 8) } >> (row % 8) & 1 == 1;
+    texts.clear();
+    texts.extend((0..rows).map(|row| if is_valid(row) { unsafe { *given.add(row) } } else { Text::default() }));
+    texts.resize(rows + TEXT_SLACK / size_of::<Text>(), Text::default());
+    texts.as_ptr()
+}
+
+/// If more than one in this many values needs something that wasn't calculated right away, it's better to calculate everything at once.
+const FEW: usize = 4;
 
 /// Those of the same list of structs could say anything in a broken file.
 fn check_counts(are_same: bool) -> Result<()> {
@@ -324,11 +357,62 @@ impl Buffers {
             self.values.iter_mut().zip(&shared.lists).for_each(|(values, list)| values.take_next(count, list.ty));
             shared.pass_on(self, columns, before, count, inner)?;
             if shared.needs_rows {
-                let last = self.parents[count - 1];
-                let same = self.parents[..count].iter().rev().take_while(|row| **row == last).count();
-                before = (last as usize, same + if same == count && before.0 == last as usize { before.1 } else { 0 });
+                before = self.last_row(before, count);
             }
         }
+    }
+
+    /// Passes on the values of arrays in JSON.
+    ///
+    /// # Safety
+    /// See [`Sink::batch`].
+    unsafe fn add_json(&mut self, shared: &Shared, json: &JsonRows, kernels: &[OnceLock<Kernel>], columns: &mut dyn Columns, rows: usize, inner: &mut impl Sink) -> Result<()> {
+        let texts = without_nulls(columns.all(json.column)?, rows, &mut self.arrays);
+        let len: usize = unsafe { from_raw_parts(texts, rows) }.iter().map(Text::len).sum();
+        let mut state = ItemsState {
+            texts, rows, row: 0, at: null(), most: BATCH, parents: self.parents.as_mut_ptr(), items: null_mut(), records: null_mut(), has_nulls: 0, work: self.strings.reserve(WorkSize::default(), shared.functions.memory),
+        };
+        // How many values of the last row were there before.
+        let mut before = (0, 0);
+        loop {
+            let has_few = shared.needed_later.load(Relaxed) * FEW <= shared.made_first.load(Relaxed);
+            self.way = if has_few { 0 } else { json.ways.len() - 1 };
+            let JsonWay { items, .. } = &json.ways[self.way];
+            let kernel = kernels[self.way].get_or_init(|| compile(|| items::kernel(items)));
+            let (count, with_items) = if let JsonItems::All { functions, with_items } = items { (functions.len(), *with_items) } else { (0, true) };
+            self.records.resize(self.records.len().max(BATCH * count), Text::default());
+            if with_items {
+                self.items.resize(BATCH + ROWS_PER_STEP, Text::default());
+            }
+            (state.items, state.records, state.has_nulls) = (self.items.as_mut_ptr(), self.records.as_mut_ptr(), 0);
+            state.work = self.strings.reserve(WorkSize { strings: items.strings(len, BATCH), ..WorkSize::default() }, shared.functions.memory);
+            let count = unsafe { items::run(items, json.fails, kernel.function::<ItemsFn>(), &mut state) }.map_err(|error| unsafe { error_at(error.as_ptr() as u64) })?;
+            if count == 0 {
+                return Ok(());
+            }
+            if self.way + 1 < json.ways.len() {
+                shared.made_first.fetch_add(count, Relaxed);
+            }
+            let values = &mut self.values[0];
+            values.all = Some(ColumnBatch { values: self.items.as_ptr().cast(), valid: null() });
+            if state.has_nulls != 0 {
+                values.present.clear();
+                values.present.extend(self.items[..count].iter().map(|item| (item.rest != MISSING) as u8));
+                values.set_valid(count);
+            }
+            shared.pass_on(self, columns, before, count, inner)?;
+            if count < BATCH {
+                return Ok(());
+            }
+            before = self.last_row(before, count);
+        }
+    }
+
+    /// The row of the last one of these values, and how many of its values there were so far, given the same for the values before them.
+    fn last_row(&self, before: (usize, usize), count: usize) -> (usize, usize) {
+        let last = self.parents[count - 1];
+        let same = self.parents[..count].iter().rev().take_while(|row| **row == last).count();
+        (last as usize, same + if same == count && before.0 == last as usize { before.1 } else { 0 })
     }
 
     /// Passes on the values of the series of all rows.
@@ -367,12 +451,49 @@ struct UnnestBatch<'b, 'a> {
     columns: &'b mut dyn Columns,
     before: (usize, usize),
     count: usize,
+    /// Whether it's known already that something had to be calculated later.
+    is_counted: bool,
 }
 
 impl UnnestBatch<'_, '_> {
+    /// Makes sure that whatever was calculated together with the values is there for a column that's a function of them, or a function of such a one. The positions are those of
+    /// the values that are needed, or all of them.
+    fn use_records(&mut self, column: usize, positions: Option<&[u32]>) {
+        let Some((json, _)) = &self.shared.json else { return };
+        let JsonWay { items, made } = &json.ways[self.buffers.way];
+        let all = self.shared.functions.columns;
+        let PipelineColumn { function, of, ty, .. } = &all[column];
+        let entry = match (function, of) {
+            (Some(TextFunction::JsonEntry(entry)), Some(record)) => made[*record].map(|first| first + entry),
+            (_, None) => made[column],
+            _ => None,
+        };
+        let count = positions.map_or(self.count, <[u32]>::len);
+        let Some(entry) = entry else {
+            if let Some(of) = of {
+                return self.use_records(*of, positions);
+            }
+            if function.is_some() && self.buffers.way + 1 < json.ways.len() && !std::mem::replace(&mut self.is_counted, true) {
+                self.shared.needed_later.fetch_add(count, Relaxed);
+            }
+            return;
+        };
+        if self.buffers.results[column].get(count).is_some() {
+            return;
+        }
+        let JsonItems::All { functions, .. } = items else { unreachable!("only these have functions") };
+        let records = &self.buffers.records[..self.count * functions.len()];
+        let (results, _) = self.buffers.results[column].add(count, *ty);
+        let results = unsafe { std::slice::from_raw_parts_mut(results.cast::<Text>(), count) };
+        match positions {
+            None => results.iter_mut().zip(records[entry..].iter().step_by(functions.len())).for_each(|(result, found)| *result = *found),
+            Some(positions) => results.iter_mut().zip(positions).for_each(|(result, position)| *result = records[*position as usize * functions.len() + entry]),
+        }
+    }
+
     /// A column for some values, given their positions in the batch, or for all of them.
     fn column(&mut self, column: usize, positions: Option<&[u32]>) -> Result<ColumnBatch> {
-        let UnnestBatch { shared, buffers, columns, before, count } = self;
+        let UnnestBatch { shared, buffers, columns, before, count, .. } = self;
         Ok(match shared.columns[column].as_ref().expect("the others are calculated from these") {
             UnnestColumn::Row(below) => {
                 let all = match buffers.rows[*below] {
@@ -386,9 +507,13 @@ impl UnnestBatch<'_, '_> {
                 }
             }
             UnnestColumn::Item(list) => {
+                self.use_records(column, positions);
+                let UnnestBatch { shared, buffers, count, .. } = self;
                 let mut all = buffers.values[*list].all.expect("they were read already");
-                if let Some(positions) = positions {
-                    all = buffers.picked[column].pick(all, shared.lists[*list].ty, positions);
+                let is_read = shared.json.as_ref().is_none_or(|(json, _)| !matches!(&json.ways[buffers.way].items, JsonItems::All { with_items: false, .. }));
+                if let Some(positions) = positions.filter(|_| is_read) {
+                    let ty = if shared.json.is_some() { ColumnType::Text } else { shared.lists[*list].ty };
+                    all = buffers.picked[column].pick(all, ty, positions);
                 }
                 ColumnBatch { values: shared.functions.calculate(&mut buffers.results, column, all.values.cast(), positions.map_or(*count, <[u32]>::len))?, ..all }
             }

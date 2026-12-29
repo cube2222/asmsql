@@ -10,7 +10,7 @@
 //!
 //! A path can also lead to several values, such as `$.y.list[*]`. Then the result is a [list](crate::lists) of them.
 //!
-//! `find.rs` has the kernel, `collect.rs` what it does for several values, `check.rs` the one that checks whether a text is JSON at all, and `parse.rs` simple versions of both.
+//! `find.rs` has the kernel, `collect.rs` what it does for several values, `items.rs` the one that makes a row of each value in an array, `check.rs` the one that checks whether a text is JSON at all, and `parse.rs` simple versions of both.
 
 pub mod change;
 mod check;
@@ -19,6 +19,7 @@ mod condition;
 mod contains;
 mod convert;
 mod find;
+pub mod items;
 mod parse;
 pub mod string;
 

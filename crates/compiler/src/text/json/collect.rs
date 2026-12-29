@@ -245,7 +245,7 @@ impl Texts {
         self.range(Form::Json);
     }
 
-    fn go_on(&mut self, bytes: usize) {
+    pub fn go_on(&mut self, bytes: usize) {
         let after = self.f.add_p_imm(self.at, bytes);
         self.f.set(self.at, after);
     }

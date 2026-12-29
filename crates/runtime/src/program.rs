@@ -300,7 +300,7 @@ impl<'a> Execution<'a> {
                 Arc::new(UnionTable::new(sides, facts).into())
             }
             Origin::Unnested(of) => {
-                let below = of.below();
+                let below = of.to_read();
                 let types = Facts::unknown(below.columns.iter().map(|column| column.ty));
                 let below = UnionTable::new(vec![(self.table(&below.origin, &below.facts), below)], &types);
                 let facts = of.facts(&below.facts());

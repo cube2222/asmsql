@@ -356,7 +356,11 @@ pub fn bounds(query: &Query, facts: &Facts, number: usize) -> Bounds {
     match aggregate {
         Aggregate::CountRows | Aggregate::Count(_) => facts.count_bounds(),
         Aggregate::Sum(expr) if expr.ty.is_float() => of(expr, Bounds::ANY),
-        Aggregate::Sum(expr) => of(expr, Sum::of(expr, facts).bounds(facts).within(Bounds::ANY)),
+        Aggregate::Sum(expr) => {
+            let (sum, bounds) = (Sum::of(expr, facts).bounds(facts), Sum::of(expr, facts).bounds(facts).within(Bounds::ANY));
+            // Otherwise, it would look like a constant if all of them are too large.
+            of(expr, if sum.fits(Bounds::ANY) || bounds.min < bounds.max { bounds } else { Bounds::ANY })
+        }
         Aggregate::LargeSum(expr) => of(expr, Bounds::ANY),
         Aggregate::Average(expr) => of(expr, Bounds::ANY),
         // A single value isn't enough for a sample.

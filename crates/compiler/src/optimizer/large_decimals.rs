@@ -13,7 +13,7 @@
 //! them that isn't possible yet, nothing changes, and then it's an error if a number doesn't fit.
 
 use super::Planner;
-use crate::{Aggregate, Arithmetic, Bounds, Exact, Expr, ExprKind, Origin, Plan, Type};
+use crate::{Aggregate, Arithmetic, Bounds, Comparison, Exact, Expr, ExprKind, Origin, Plan, RowFunction, Type};
 use std::{cell::Cell, collections::{BTreeMap, HashMap}};
 
 /// Columns that have another type than before.
@@ -346,14 +346,21 @@ impl Enlarging<'_> {
                 let float = value.clone().large_to_float();
                 return if expr.ty == Type::Float64 { float } else { float.convert(expr.ty) };
             }
-            // The number stays the same.
-            (ExprKind::Cast(_), [value]) if let Type::Decimal { digits, scale } = expr.ty => return value.clone().as_text(Type::LargeDecimal { digits, scale }),
+            // The number stays the same, and always fits.
+            (ExprKind::Cast(_), [value]) if let Type::Decimal { digits: digits @ 38, scale } = expr.ty => return value.clone().as_text(Type::LargeDecimal { digits, scale }),
+            (ExprKind::OfRow { function: RowFunction::Large(function), .. }, _) => return function.of_larger(parts),
             (ExprKind::Case { .. }, [condition, then, otherwise]) => {
                 let ty = Type::LargeDecimal { digits: 38, scale: expr.ty.scale() };
                 let [then, otherwise] = [then, otherwise].map(|value| if value.kind == ExprKind::Null { Expr::null(ty) } else { value.clone().enlarged() });
                 return Expr::case(condition.clone(), then, otherwise);
             }
-            _ => self.failed.set(true),
+            (ExprKind::In { list, .. }, [value]) => {
+                let equal = |number: &i64| Expr::compare_large(Comparison::Eq, value.clone(), Expr::constant(*number, expr.parts()[0].ty));
+                let never = Expr::case(value.clone().is_null(), Expr::null(Type::Boolean), Expr::constant(0, Type::Boolean));
+                return list.iter().map(equal).reduce(Expr::or).unwrap_or(never);
+            }
+            // What was large before can stay as it is.
+            _ => self.failed.set(self.failed.get() || parts.iter().zip(expr.parts()).any(|(part, before)| part.ty.is_large() && !before.ty.is_large())),
         }
         let mut parts = parts.into_iter();
         expr.map_parts(|_| parts.next().expect("there are as many as before"))

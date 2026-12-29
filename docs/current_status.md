@@ -18,7 +18,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
 
 **Running now:** [decimals with up to 38 digits](workdocs/large-decimals.md), closing gaps in the random tests (step 4), [joins by time](workdocs/joins-by-time.md), and intervals with parts, for [dates and times](workdocs/dates-and-times.md) (both step 10).
 
-**First of all, what fails or is slow in Kuba's benchmark on 32 cores,** with TPC-H and TPC-DS at scale factor 100. (Kuba, 2026-12-28) The next run is on 2026-12-29 at about 21:30 UTC or later. Until then, `main` should have everything in the table below, tested, and nothing risky should be merged in the last hours before it.
+**First of all, what fails or is slow in Kuba's benchmark on 32 cores,** with TPC-H and TPC-DS at scale factor 100. (Kuba, 2026-12-28) The next run is on 2026-12-29 at about 21:30 UTC or later. Until then, `main` should have everything in the table below. Other work goes on as usual, and is merged as usual.
 
 - **TPC-H Q21 took over 120 s,** which is fixed. Joins copied a list with a number for each stored key, again for each batch of rows.
 - **TPC-H Q1 fails, and Q11 from scale factor 5 on,** if it's written with `0.0001000000`. Decimals only have 64 bits. They get [up to 38 digits](workdocs/large-decimals.md), as in the others. Being built, and [JSON](workdocs/json-arrays.md) waits for that.

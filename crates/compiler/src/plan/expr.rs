@@ -647,9 +647,9 @@ impl Expr {
             ExprKind::Place => Bounds::new(0, LAST_PLACE),
             ExprKind::Unknown => Bounds { nullable: true, ..self.ty.limits() },
             ExprKind::Case { then, otherwise, .. } => either_bounds([then, otherwise], [bounds[1], bounds[2]]),
-            ExprKind::Arithmetic { op, .. } => Bounds { nullable, ..op.results(bounds[0], bounds[1]).within(self.ty.limits()) },
-            ExprKind::Abs(_) => Bounds { nullable, ..Exact::from(bounds[0]).abs().within(self.ty.limits()) },
-            ExprKind::Cast(_) => Bounds { nullable, ..Exact::from(bounds[0]).within(self.ty.limits()) },
+            ExprKind::Arithmetic { op, left, right } => Bounds { nullable, ..op.results(bounds[0].of(left.ty), bounds[1].of(right.ty)).within(self.ty.limits()) },
+            ExprKind::Abs(value) => Bounds { nullable, ..bounds[0].of(value.ty).abs().within(self.ty.limits()) },
+            ExprKind::Cast(value) => Bounds { nullable, ..bounds[0].of(value.ty).within(self.ty.limits()) },
             ExprKind::OfDate { function, .. } => Bounds { nullable, ..Exact::from(function.bounds(bounds[0])).within(self.ty.limits()) },
             ExprKind::InZone { function, .. } => Bounds { nullable, ..function.bounds(bounds[0]).within(self.ty.limits()) },
             ExprKind::FloatOrder(value) => {
@@ -657,7 +657,7 @@ impl Expr {
                 let known = if let ExprKind::Column(number) = value.kind { input(number) } else { Bounds::ANY };
                 Bounds { nullable, ..Exact::from(known).within(Bounds::new(min, max)) }
             }
-            ExprKind::Compare { op, .. } => Bounds { nullable, ..op.bounds(bounds[0], bounds[1]) },
+            ExprKind::Compare { op, left, right } => Bounds { nullable, ..op.bounds(bounds[0].of(left.ty), bounds[1].of(right.ty)) },
             ExprKind::In { list, .. } => {
                 let possible = list.iter().any(|value| bounds[0].contains(*value as i128));
                 Bounds { nullable, ..Bounds::boolean(false, possible) }

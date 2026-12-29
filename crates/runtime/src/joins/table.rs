@@ -21,7 +21,7 @@ use crate::{
     text::Texts,
 };
 use compiler::{Best, Bounds, Column, ColumnBatch, ColumnType, End, KeyValues, ROWS_PER_STEP, StoredOrder, TEXT_SLACK, Text, TextNumbers, TextRange, float_order};
-use std::{ptr::null, sync::Arc};
+use std::{collections::BTreeSet, ptr::null, sync::Arc};
 
 pub struct StoredTable<'a> {
     /// Without the one after the last, which stands for no match. Its columns are null, and it has no matches in other tables.
@@ -97,17 +97,26 @@ pub fn size_of_values(rows: usize, ty: ColumnType) -> usize {
 /// With up to this many rows, others get to know all keys, to find out which row groups they need.
 const FEW_KEYS: usize = 10_000;
 
+/// How many bytes they can have together if they are texts.
+const LONGEST_KEYS: usize = 1 << 20;
+
 fn key_values(building: &Building, key: &Layout, at: usize) -> Option<KeyValues> {
     let keys = || building.chunks.iter().flat_map(|(_, chunk)| chunk.keys.chunks_exact(key.width));
     let are_few = building.rows <= FEW_KEYS;
     if key.texts.contains(&at) {
         // The strings stay for as long as the table.
-        let bytes = |key: &[i64]| {
+        let bytes = |key: &[i64]| -> Arc<[u8]> {
             let text = Text { first: key[at] as u64, rest: key[at + 1] as u64 };
-            unsafe { text.bytes() }.to_vec()
+            unsafe { text.bytes() }.into()
         };
-        let (min, max) = are_few.then(|| Some((keys().map(bytes).min()?, keys().map(bytes).max()?))).flatten()?;
-        return Some(KeyValues::Texts(TextRange { from: Some(End::new(&min, true)), to: Some(End::new(&max, true)) }));
+        if !are_few {
+            return None;
+        }
+        let (min, max) = (keys().map(bytes).min()?, keys().map(bytes).max()?);
+        // Unlike numbers, they can be long.
+        let len: usize = keys().map(|key| Text { first: key[at] as u64, rest: 0 }.len()).sum();
+        let all = (len <= LONGEST_KEYS).then(|| keys().map(bytes).collect::<BTreeSet<_>>().into_iter().collect());
+        return Some(KeyValues::Texts { range: TextRange { from: Some(End::new(&min, true)), to: Some(End::new(&max, true)) }, all });
     }
     let (min, max) = building.key_range(at)?;
     let all = are_few.then(|| {

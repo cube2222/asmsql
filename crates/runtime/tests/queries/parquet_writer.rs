@@ -12,7 +12,7 @@ use crate::{
     random_snappy, random_zstd,
 };
 use compiler::DAY;
-use runtime::Type;
+use runtime::{Type, add_to_bloom_filter, bloom_filter_hash, place_in_bloom_filter};
 use std::{collections::HashMap, fmt, fmt::Write, ops::Range, slice};
 
 pub struct RandomFile {
@@ -191,6 +191,7 @@ struct Metadata<'a> {
     first_page: usize,
     dictionary: Option<usize>,
     statistics: Option<Struct>,
+    filter: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -849,8 +850,9 @@ impl Writer<'_> {
             // Some writers do this, although it's optional.
             None => self.chance(4).then_some(0),
         };
-        let statistics = self.statistics(&column.values[entries.clone()], column.ty, physical);
-        self.metadata(Metadata { ty: physical.number(), path, codec: codec as i64, values: entries.len(), start, first_page, dictionary, statistics })
+        let values = &column.values[entries.clone()];
+        let (statistics, filter) = (self.statistics(values, column.ty, physical), self.filter(values, physical));
+        self.metadata(Metadata { ty: physical.number(), path, codec: codec as i64, values: entries.len(), start, first_page, dictionary, statistics, filter })
     }
 
     fn other_chunk(&mut self, leaf: &Leaf, rows: usize) -> Struct {
@@ -864,7 +866,33 @@ impl Writer<'_> {
         }
         let header = Struct::new().i32(1, rows as i64).i32(2, PLAIN).i32(3, RLE).i32(4, RLE);
         self.page(DATA_PAGE, 5, header, levels.len(), &levels);
-        self.metadata(Metadata { ty: leaf.ty, path: &leaf.path, codec: 0, values: rows, start, first_page: start, dictionary: None, statistics: None })
+        self.metadata(Metadata { ty: leaf.ty, path: &leaf.path, codec: 0, values: rows, start, first_page: start, dictionary: None, statistics: None, filter: None })
+    }
+
+    /// A Bloom filter with any number of blocks, for what files can have one. Many of them are so small that other values seem to be there as well.
+    fn filter(&mut self, values: &[Option<i64>], physical: Physical) -> Option<Vec<u8>> {
+        // DuckDB doesn't look for numbers that are stored in another way.
+        let is_usual = matches!(physical, Physical::Int32 | Physical::Int64 | Physical::Unsigned64 | Physical::Text(_));
+        if physical == Physical::Bit || !is_usual && !self.exotic || self.chance(2) {
+            return None;
+        }
+        let most = values.len() / 16 + 2;
+        let mut blocks = vec![[0; 8]; if self.chance(2) { 1 + self.random.below(most) } else { most.next_power_of_two() }];
+        for value in values.iter().flatten() {
+            let hash = bloom_filter_hash(&physical.encode(*value));
+            let place = place_in_bloom_filter(hash, blocks.len());
+            add_to_bloom_filter(&mut blocks[place], hash);
+        }
+        note!(self, "      Bloom filter with {} blocks", blocks.len());
+        let mut kind = || {
+            let kind = self.changes.apply(Number::FilterKind, 1).clamp(1, 14);
+            Struct::new().structure(kind, Struct::new())
+        };
+        let [algorithm, hash, compression] = [kind(), kind(), kind()];
+        let size = self.changes.apply(Number::FilterBlocks, 32 * blocks.len() as i64);
+        let mut filter = Struct::new().i32(1, size).structure(2, algorithm).structure(3, hash).structure(4, compression).end();
+        filter.extend(blocks.iter().flatten().flat_map(|word| (self.changes.apply(Number::FilterWord, *word as i64) as u32).to_le_bytes()));
+        Some(filter)
     }
 
     fn metadata(&mut self, chunk: Metadata) -> Struct {
@@ -883,6 +911,14 @@ impl Writer<'_> {
         }
         if let Some(statistics) = chunk.statistics {
             metadata = metadata.structure(12, statistics);
+        }
+        if let Some(filter) = chunk.filter {
+            metadata = metadata.i64(14, self.changes.apply(Number::FilterStart, self.bytes.len() as i64));
+            // Older writers don't say that.
+            if !self.chance(10) {
+                metadata = metadata.i32(15, self.changes.apply(Number::FilterLen, filter.len() as i64));
+            }
+            self.bytes.extend(filter);
         }
         let metadata = self.extended(metadata);
         Struct::new().i64(2, 0).structure(3, metadata)

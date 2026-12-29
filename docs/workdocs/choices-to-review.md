@@ -91,6 +91,10 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 - **`uuid()` and `gen_random_uuid()` return text,** because we have no type for UUIDs.
 - **After `setseed(0.5)`, `random()` returns the same numbers with any number of threads,** for the rows of tables, and for joins and groups of these. In DuckDB, that changes from run to run with 8 threads.
 - **`SELECT random() ... ORDER BY random()` is sorted by the number that's shown,** as in PostgreSQL and DuckDB.
+- **Bloom filters and dictionaries of Parquet files are only asked for up to 100 values,** and no longer if they don't rule out at least one of the first 16 row groups. On S3, a filter is only read if the row group needs at least 1 MB. That number is a guess, because we can't measure real S3 here.
+- **A JSON file that's one large array may only have objects in it.** Numbers, lists and `null` are an error. DuckDB makes a row of nulls for `null`, and a column called `json` for the others.
+- **Several arrays after each other in a file** give the objects of all of them. DuckDB makes a row of each array, and ClickHouse fails.
+- **`{"data": [...]}` is a single row,** as in DuckDB, so it needs `unnest`. It can't be larger than 4 GB.
 
 ## Waiting for Kuba
 

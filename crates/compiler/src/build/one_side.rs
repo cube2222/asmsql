@@ -85,6 +85,11 @@ impl Table<'_> {
                 self.text_conditions.push(crate::TextCondition { column, ..condition.clone() });
             }
         }
+        for condition in &scan.text_key_conditions {
+            if let ExprKind::Column(column) = side.columns[condition.column].kind {
+                self.text_key_conditions.push(crate::TextKeyCondition { column, ..condition.clone() });
+            }
+        }
         for (column, filter) in &scan.about_texts {
             if let ExprKind::Column(own) = side.columns[*column].kind {
                 self.about_texts.push((own, filter.map_columns(&|_| own)));

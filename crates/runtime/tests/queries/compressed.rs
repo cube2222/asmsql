@@ -2,8 +2,8 @@
 //! some of theirs.
 
 use crate::{common::*, conveniences::check_errors_of, lines};
-use runtime::{Engine, LineOptions, Options};
-use std::{fmt::Write, fs, path::Path, process::Command};
+use runtime::{Engine, LineFormat, LineOptions, Options};
+use std::{fmt::Write, fs, path::Path, process::Command, time::Duration};
 
 /// Rows with a number, some text, sometimes with a line break, and a float.
 fn rows_of(format: &str, rows: std::ops::Range<usize>) -> String {
@@ -179,4 +179,28 @@ fn far_too_many_bytes() {
             check_errors_of(&engine, &[(&format!("SELECT count(*), sum(a) FROM '{}'", path(&format!("line.csv.{name}"))), "needs more than the limit of 150 MB")]);
         }
     }
+}
+
+/// A query can have enough rows in the middle of a piece, while another thread still decompresses the next ones. In CSV, whoever gets these waits for the end of that piece, which never comes.
+#[test]
+fn a_limit_within_a_piece() {
+    // The sample, which has at least 256 KB, says that a byte of the file is about one and a half of the rows. But later, it's more than a hundred. So a piece has many chunks.
+    let mut random = Random(6);
+    let noise = |random: &mut Random| (0..60).map(|_| char::from(b'a' + random.below(26) as u8)).collect::<String>();
+    let mut rows = String::from("id,s\n");
+    for id in 0..200_000 {
+        writeln!(rows, "{id},{}", if id < 5000 { noise(&mut random) } else { "x".repeat(60) }).unwrap();
+    }
+    let file = lines::compressed(rows.as_bytes(), true, 1);
+    let (sender, done) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut engine = Engine::new(Options { threads: 3, lines: LineOptions { sample: 50, piece: 20_000, remote_piece: 20_000 }, ..options() });
+        engine.add("t", lines::open_as_they_are(&engine, LineFormat::Csv { delimiter: Some(b',') }, vec![file], false).unwrap());
+        // With fewer rows, there's only one piece at a time.
+        for limit in (100_000..190_000).step_by(263) {
+            assert_eq!(engine.query(&format!("SELECT md5(s || id) FROM t LIMIT {limit}")).unwrap().rows.len(), limit);
+        }
+        sender.send(()).unwrap();
+    });
+    assert!(done.recv_timeout(Duration::from_secs(100)).is_ok(), "a query failed, or never ends");
 }

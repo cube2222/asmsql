@@ -233,6 +233,12 @@ impl<'a> Content<'a> {
         bytes
     }
 
+    /// All that's left, which has to be [in one piece](Self::whole) already.
+    pub fn all(self) -> &'a [u8] {
+        assert!(self.is_last_piece());
+        unsafe { from_raw_parts(self.at, self.left) }
+    }
+
     /// All that's left, in one piece. The buffer is only used if it isn't already.
     pub fn rest(mut self, buffer: &mut Buffer<u8>, memory: &ReadMemory) -> &'a [u8] {
         if self.pieces.is_none() {

@@ -118,6 +118,30 @@ fn only_what_is_needed_is_read() {
     assert_eq!(read("SELECT count(*), sum(v) FROM 's3://bucket/large.parquet' WHERE a < 0").len(), 1);
 }
 
+/// If a Bloom filter says that a value isn't in a row group, nothing else of it is read. Of the filter, that only takes the part with this value.
+#[test]
+fn bloom_filters_come_first() {
+    let (engine, server) = setup();
+    let directory = Directory::new("s3-filters");
+    let path = directory.0.join("x.parquet");
+    // The numbers of a group are somewhere between all others, so the footer doesn't rule out anything.
+    let rows = "SELECT i // 100000 + i * 7919 % 100 * 10 AS k, md5(i::VARCHAR) AS s FROM range(800000) r(i)";
+    duckdb(&format!("COPY ({rows}) TO '{}' (ROW_GROUP_SIZE 102400, COMPRESSION uncompressed);", path.display()));
+    let bytes = std::fs::read(&path).unwrap();
+    let size = bytes.len();
+    server.files.lock().unwrap().insert("x.parquet".into(), bytes.into());
+    let sql = "SELECT count(*), min(s) FROM 's3://bucket/x.parquet' WHERE k = 503";
+    server.answer(|_| NOW);
+    let ours = engine.query(sql);
+    let ranges = server.ranges();
+    check(sql, ours, &expected(&format!("CREATE VIEW x AS {rows};\n"), &[sql.replace("'s3://bucket/x.parquet'", "x")])[0]);
+    let read: usize = ranges.iter().map(|(_, range)| range.len()).sum();
+    // The end of the file, and then two of eight row groups, because groups of 100,000 rows don't fit theirs.
+    assert!(read < (512 << 10) + size * 2 / 8 + 300_000, "{read} of {size} bytes: {ranges:?}");
+    let filters = ranges.iter().filter(|(_, range)| range.len() < 5000).count();
+    assert!((8..=16).contains(&filters), "{ranges:?}");
+}
+
 /// Only the files that a filter about their names needs are requested, and the first one, which says what the columns are.
 #[test]
 fn filters_about_file_names() {

@@ -1126,16 +1126,23 @@ fn is_negative(number: &Expr) -> Expr {
 /// anyway, there's no error.
 pub(super) fn unless(mut condition: Expr, error: &str, value: Expr) -> Result<Expr> {
     let is_known = |condition: &Expr| condition.find(|part| matches!(part.kind, ExprKind::Column(_) | ExprKind::Unknown)).is_empty();
-    let result = |condition: &Expr| constant(&condition.simplified(&|_| unreachable!("there are no columns")));
+    // Not everything is calculated while planning. Null is the same as false.
+    let result = |condition: &Expr| match condition.simplified(&|_| unreachable!("there are no columns")).kind {
+        ExprKind::Constant(result) => Some(result == 1),
+        ExprKind::Null => Some(false),
+        _ => None,
+    };
     // Such as for `split_part(x, ',', 1)`, whatever `x` is.
-    if is_known(&condition) && result(&condition) == Some(0) {
+    if is_known(&condition) && result(&condition) == Some(false) {
         return Ok(value);
     }
     if !value.strict_columns().is_subset(&condition.strict_columns()) {
         condition = condition.and(value.clone().is_present());
     }
-    if is_known(&condition) {
-        return if result(&condition) == Some(1) { Err(Error::NoResult(error.into())) } else { Ok(value) };
+    match is_known(&condition).then(|| result(&condition)).flatten() {
+        Some(true) => return Err(Error::NoResult(error.into())),
+        Some(false) => return Ok(value),
+        None => {}
     }
     let error = Expr::text(&no_result(error)).rest();
     let error = Expr::case(condition, error, long(0));

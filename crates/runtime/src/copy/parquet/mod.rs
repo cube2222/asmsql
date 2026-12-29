@@ -18,7 +18,6 @@ mod index;
 mod schema;
 mod snappy;
 mod thrift;
-mod xxh64;
 
 use super::{Copy, RowWriter, Target, in_order::{Consumer, InOrder}, jobs::{Done, Jobs}, partitions::PartitionReader};
 use crate::{Result, limit::Reservation, schedule::{Cancel, Stop}};

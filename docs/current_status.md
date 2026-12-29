@@ -16,7 +16,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 The machine has 8 cores and 32 GB since 2026-12-28.
 
-**Running now:** [JSON files with one large array](workdocs/more-files.md) (step 12), [`MAP`](workdocs/struct-and-map.md), the syntax that all other engines have and we don't (step 11), and using the page index and Bloom filters of Parquet files, with [several threads for one row group](workdocs/parts-of-row-groups.md) (step 13).
+**Running now:** [starting with only a few of many files](workdocs/more-files.md) (step 12), [`MAP`](workdocs/struct-and-map.md), what the comparison with all other engines has found (step 11), and using the page index of Parquet files, with [several threads for one row group](workdocs/parts-of-row-groups.md) (step 13).
 
 **Features come first again.** (Kuba, 2026-12-29) What failed or was far too slow in Kuba's benchmark on 32 cores, with TPC-H and TPC-DS at scale factor 100, is done. What's left of it is only about speed, and waits for step 13. The next run is on 2026-12-29 at about 21:30 UTC or later.
 
@@ -65,11 +65,11 @@ The machine has 8 cores and 32 GB since 2026-12-28.
     **Then look for more differences where all other engines agree, and we do something else,** and fix them. (Kuba) `scripts/semantics/differences.py` asks all four engines 38,000 questions in less than a minute: functions, operators, casts and aggregates, with values at their limits. It found 1,193 differences, most of them missing math functions, and all but four are fixed. It also says why where we differ on purpose. `random()`, `uuid()` and `TABLESAMPLE` work as well. Being built: the same comparison for syntax.
 12. **Files in and out:**
     - `COPY TO` is done: Parquet, CSV and JSON, on all cores and with generated code, a folder for each value of a column, zstd and gzip, a page index and Bloom filters, and S3. How it works is in [writing files](architecture/writing-files.md), and what's left to measure on real S3 is in the [notes](research/20261229-writing-files.md).
-    - [More kinds of files](workdocs/more-files.md): folders such as `year=2024/` and compressed CSV and JSON work. Being built: JSON files with one large array. Then planning queries over many S3 files with only a few of them, so that a `LIMIT` starts right away.
+    - [More kinds of files](workdocs/more-files.md): folders such as `year=2024/` and compressed CSV and JSON work. So do JSON files with one large array, or with objects over several lines. Being built: planning queries over many S3 files with only a few of them, so that a `LIMIT` starts right away.
 13. **Faster and larger:**
     - First profile a few queries in DuckDB, DataFusion and ours, to know where our lead comes from and what's left. One of them is how many sessions are active in each minute, where DuckDB took 2,305 ms and we 267, before joins with two inequalities got faster. It's in `local/experiments/asof/queries.sql`. (Kuba)
     - [Reading each array in JSON only once](workdocs/json-arrays.md), which takes up to two thirds of the time today. Conditions in paths and changing values get generated code with that, because they're plain Rust so far, and slower than in DuckDB. (Kuba agrees that this can wait until here.)
-    - [Several threads for one row group](workdocs/parts-of-row-groups.md), for queries that find few rows. Together with that, use the page index and the Bloom filters of files, which we write but don't read yet. To find one text among 5M, they take DuckDB from 90 to 30 ms, and DataFusion from 60 to 10.
+    - [Several threads for one row group](workdocs/parts-of-row-groups.md), for queries that find few rows. Bloom filters and dictionaries already rule out row groups when we look for a few values: one MD5 hash among 10M takes 8 ms instead of 87. Being built: the same for pages, with the page index.
     - Find out why grouping many different values hardly gets faster from 16 to 32 cores.
     - Run independent parts of a statement at the same time. The planner can already hand out several, but `run_program` in `runtime/src/program.rs` runs one after the other. First measure how often threads have nothing to do because of that.
     - Use the approach of the [FNV project](research/20261228-generating-code.md#lessons-from-the-fnv-project) on a kernel that waits for its own results, once profiling shows which one.

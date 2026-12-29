@@ -7,6 +7,7 @@ mod metadata;
 mod pages;
 mod present;
 mod runs;
+mod search;
 mod strings;
 mod text;
 pub mod thrift;
@@ -28,12 +29,14 @@ use crate::{
 };
 use column::{Buffers as ColumnBuffers, ColumnReader};
 use compiler::{BestFirst, ColumnBatch, ColumnType, Condition, Conversion, ExtremeColumn, FirstKey, PipelineColumn, ROWS_PER_STEP, Scan, StructFields, UnsupportedColumn, grouped, lists::{ConstantItem, Needs, values_of}};
-use content::PADDING;
+use content::{PADDING, PageBuffer};
 use lists::{ListBuffers, ListReader, Values};
 use metadata::{ColumnContent, FileColumn, HasLevels, Leaf, Metadata, Nesting, Page, Physical, Presence, RowGroup, TAIL, footer_len};
+use futures_util::{StreamExt, future, stream::{self, Stream}};
 use present::{PresentBuffers, PresentReader, PresentValues};
 pub use runs::bits_at;
 use runs::Definition;
+pub use search::Searches;
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet, HashSet},
@@ -56,6 +59,8 @@ pub struct Buffers {
     text: TextBuffers,
     lists: ListBuffers,
     present: PresentBuffers,
+    /// The dictionary, if somebody has looked at it before the column is read.
+    dictionary: PageBuffer,
     /// For the headers of its pages, and for everything that doesn't depend on the file.
     pages: Counted,
     fixed: Counted,
@@ -70,6 +75,31 @@ const LEAST: usize = 512 << 10;
 /// How much a thread has at the same time of a column that's larger than that. Most writers start a new page after 1 MB, there's usually a dictionary, and texts keep
 /// their pages until the end of a batch.
 const MOST_AT_ONCE: usize = 3 << 20;
+
+/// What may say which parts of a file nobody needs, besides the smallest and largest values in its footer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SkipOptions {
+    pub filters: bool,
+    pub dictionaries: bool,
+}
+
+impl Default for SkipOptions {
+    fn default() -> Self {
+        SkipOptions { filters: true, dictionaries: true }
+    }
+}
+
+impl SkipOptions {
+    /// What [`SkipOptions::without`] knows.
+    pub const NAMES: [&str; 2] = ["asking Bloom filters", "asking dictionaries"];
+
+    /// Leaves out one of them. Returns whether there's one with this name.
+    pub fn without(&mut self, name: &str) -> bool {
+        let Some(number) = Self::NAMES.iter().position(|other| *other == name) else { return false };
+        *[&mut self.filters, &mut self.dictionaries][number] = false;
+        true
+    }
+}
 
 /// One or more files. They can have their columns in a different order.
 #[derive(Clone)]
@@ -241,7 +271,12 @@ pub struct Morsel {
     places: Option<Vec<Range<usize>>>,
     /// See [`Fetch::least`].
     least: Vec<Start>,
+    /// Whether none of its rows can pass, and it has no data. It still has its number, because others may wait for that.
+    is_ruled_out: bool,
 }
+
+/// How many row groups have their Bloom filters read at the same time, ahead of the others.
+const ASKED_AT_ONCE: usize = 64;
 
 impl ParquetFile {
     /// Reads the footer. If that takes the whole file, it's kept in memory, as long as there's some left.
@@ -423,9 +458,45 @@ impl ParquetTable {
             let ranges = self.leaves(&stored, file).0.into_iter().map(|leaf| metadata.row_groups[row_group].range(leaf)).collect();
             let number = if scan.finds_places { place } else { morsels.len() };
             let fetch = Fetch { number, file: storage.clone(), ranges, padding: PADDING, least: vec![] };
-            morsels.push((Morsel { number, place, file, row_group, places: None, least: vec![] }, fetch));
+            morsels.push((Morsel { number, place, file, row_group, places: None, least: vec![], is_ruled_out: false }, fetch));
         }
         morsels
+    }
+
+    /// The same morsels, but without the data of those whose Bloom filters say that no row can pass.
+    pub(crate) fn asking_filters(&self, morsels: Vec<(Morsel, Fetch)>, searches: Option<Arc<Searches>>) -> impl Stream<Item = (Morsel, Fetch)> + Send + 'static + use<> {
+        let Some(searches) = searches else { return stream::iter(morsels).left_stream() };
+        let table = self.clone();
+        let ask = move |(morsel, fetch): (Morsel, Fetch)| {
+            let group = &table.files[morsel.file].metadata.row_groups[morsel.row_group];
+            let mut questions = searches.questions(&table, morsel.file, group, fetch.bytes());
+            let has_questions = !questions.is_empty();
+            // What's in memory already costs nothing.
+            let mut can_pass = true;
+            questions.retain(|question| match question.ask_now(&*fetch.file) {
+                Some(answer) => {
+                    can_pass &= answer;
+                    false
+                }
+                None => question.is_worth_reading(&*fetch.file),
+            });
+            let file = fetch.file.clone();
+            let asking = (can_pass && !questions.is_empty()).then(|| {
+                tokio::spawn(async move { future::join_all(questions.iter().map(|question| question.ask(&*file))).await.into_iter().all(|can_pass| can_pass) })
+            });
+            if has_questions && asking.is_none() {
+                searches.count_filter(!can_pass);
+            }
+            let searches = searches.clone();
+            async move {
+                if let Some(asking) = asking {
+                    can_pass = asking.await.expect("asking doesn't panic");
+                    searches.count_filter(!can_pass);
+                }
+                if can_pass { (morsel, fetch) } else { (Morsel { is_ruled_out: true, ..morsel }, Fetch { ranges: vec![], ..fetch }) }
+            }
+        };
+        stream::iter(morsels).map(ask).buffered(ASKED_AT_ONCE).right_stream()
     }
 
     /// The columns of a file that some of these need, each of them once. Whether a struct is there comes from the same one as a field that's read anyway. Also returns
@@ -471,7 +542,7 @@ impl ParquetTable {
 
     /// The same if this many rows are enough. The first number is the one that a row group has among those of all files.
     fn needed_for(&self, scan: &Scan, enough: Option<usize>) -> impl Iterator<Item = (usize, usize, usize)> {
-        let Scan { conditions, text_conditions, key_conditions, .. } = scan;
+        let Scan { conditions, text_conditions, key_conditions, text_key_conditions, .. } = scan;
         let needed_files = self.file_columns.needed_files(scan);
         let groups = self.files.iter().enumerate().flat_map(|(i, file)| file.metadata.row_groups.iter().enumerate().map(move |(number, group)| (i, number, group)));
         let groups = groups.enumerate();
@@ -488,6 +559,7 @@ impl ParquetTable {
             conditions.iter().filter(|c| in_files(c.column)).all(|c| in_file(c.column).can_match(group, |leaf| group.can_match(c, leaf)))
                 && key_conditions.iter().filter(|c| in_files(c.column)).all(|c| in_file(c.column).can_match(group, |leaf| group.can_match_key(c, leaf)))
                 && text_conditions.iter().filter(|c| in_files(c.column)).all(|c| self.files[file].metadata.can_match_text(group, c, in_file(c.column).leaf()))
+                && text_key_conditions.iter().filter(|c| in_files(c.column)).all(|c| self.files[file].metadata.can_match_text_key(group, c, in_file(c.column).leaf()))
         };
         let mut has_enough = has_enough;
         let is_known = |file: usize, number: usize| self.known.contains(&(file, number));
@@ -594,6 +666,7 @@ impl ParquetTable {
         &self,
         morsel: Morsel,
         chosen: Option<&ChosenRows>,
+        searches: Option<&Searches>,
         data: &Fetched,
         columns: &TextKernels,
         buffers: &mut Vec<Buffers>,
@@ -605,18 +678,44 @@ impl ParquetTable {
         if is_done() {
             return Ok(());
         }
+        let leave_out = |sink: &mut _| {
+            Sink::start_morsel(sink, morsel.number);
+            Sink::end_morsel(sink);
+        };
+        if morsel.is_ruled_out {
+            leave_out(sink);
+            return Ok(());
+        }
         let file = &self.files[morsel.file];
         let row_group = &file.metadata.row_groups[morsel.row_group];
         let wanted = self.stored_columns(columns.columns);
         buffers.resize_with(wanted.len(), Buffers::default);
         let (leaves, places) = self.leaves(&wanted, morsel.file);
+        // Before anything is read, their dictionaries may say that it isn't necessary.
+        let mut searched: BTreeMap<usize, Vec<Page>> = BTreeMap::new();
+        for (((number, _), range), buffers) in wanted.iter().zip(&places).zip(&mut *buffers) {
+            let Some(searches) = searches.filter(|searches| searches.is_about(*number)) else { continue };
+            let column = &self.columns[*number];
+            let InFile::Values { physical, conversion, level, nesting: None, .. } = &column.files[morsel.file] else { continue };
+            let has = HasLevels { repetition: false, definition: *level > 0 };
+            let place = Place { file, column };
+            let mut pages = reading(|| place.to_string(), || row_group.pages(leaves[*range], has, &data.ranges[*range], &mut buffers.pages, memory))?;
+            if reading(|| place.to_string(), || Ok(searches.rules_out(*number, (*physical, *conversion), &mut pages, &mut buffers.dictionary, memory)))? {
+                leave_out(sink);
+                return Ok(());
+            }
+            searched.insert(*number, pages);
+        }
         let mut readers = vec![];
         for (((number, outputs), range), buffers) in wanted.iter().zip(places).zip(buffers) {
             let column = &self.columns[*number];
             let place = Place { file, column };
-            let Buffers { numbers, text, lists, present, pages: counted, fixed } = buffers;
+            let Buffers { numbers, text, lists, present, pages: counted, fixed, .. } = buffers;
             fixed.grow_to(FIXED, memory);
             let mut pages = |has: HasLevels, is_sampled: bool| -> Result<Vec<Page>> {
+                if let Some(pages) = searched.remove(number) {
+                    return Ok(pages);
+                }
                 let mut pages = reading(|| place.to_string(), || row_group.pages(leaves[range], has, &data.ranges[range], counted, memory))?;
                 pages.iter_mut().for_each(|page| page.is_sampled = is_sampled);
                 Ok(pages)

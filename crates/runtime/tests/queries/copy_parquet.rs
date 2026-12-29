@@ -1,7 +1,7 @@
 //! Parquet files from `COPY ... TO`, read again by us, by DuckDB and by PyArrow.
 
 use crate::{common::*, conveniences::check_errors_of, memory::table, random_columns::{random_lists, random_small_column}};
-use runtime::{CopyOptions, Engine, MemoryColumn, MemoryTable, Options, Type};
+use runtime::{CopyOptions, Engine, MemoryColumn, MemoryTable, Options, SkipOptions, Type};
 use std::{fs, path::{Path, PathBuf}, process::Command};
 
 fn copy(engine: &Engine, sql: &str, path: &Path, options: &str) {
@@ -113,6 +113,26 @@ fn bloom_filters() {
     assert_eq!(left_out("few", "'text 3'"), "false false false false false\n");
     assert_eq!(asked(&path, "SELECT i FROM '{}' WHERE id = md5('23456') AND s.id = md5('-23456')"), "23456\n");
     check_with_pyarrow(&[&path]);
+    // We ask them as well, and dictionaries, if there's one.
+    let ruled_out = |skip: SkipOptions, condition: &str| {
+        let engine = Engine::new(Options { record: true, skip, ..options() });
+        let result = engine.query(&format!("SELECT i FROM '{}' WHERE {condition}", path.display())).unwrap();
+        let record: Vec<String> = result.record.iter().map(|note| note.text.clone()).filter(|text| text.contains("ruled out")).collect();
+        (cells(&result).len(), record.join(""))
+    };
+    let (all, only_dictionaries) = (SkipOptions::default(), SkipOptions { filters: false, ..Default::default() });
+    // The smallest and largest values already say where this one is.
+    let of_row = asked(&path, "SELECT different FROM '{}' WHERE i = 23456");
+    let different = format!("different = {} AND id = md5('23456')", of_row.trim());
+    assert_eq!(ruled_out(all, "id = md5('23456')"), (1, "Bloom filters ruled out 4 of 5 row groups".into()));
+    assert_eq!(ruled_out(all, "id IN ('x', md5('23456'), md5('3'))"), (2, "Bloom filters ruled out 3 of 5 row groups".into()));
+    assert_eq!(ruled_out(all, "s.id = 'x' OR s.id = md5('-49999')"), (1, "Bloom filters ruled out 4 of 5 row groups".into()));
+    assert_eq!(ruled_out(all, "id = 'abc' AND few = 'text 3'"), (0, "Bloom filters ruled out 5 of 5 row groups".into()));
+    assert_eq!(ruled_out(all, &different), (1, "Bloom filters ruled out 0 of 1 row group, dictionaries ruled out 0 of 1 row group".into()));
+    assert_eq!(ruled_out(only_dictionaries, "few IN ('text 10', 'text 1a')"), (0, "dictionaries ruled out 5 of 5 row groups".into()));
+    assert_eq!(ruled_out(only_dictionaries, "id = md5('23456')"), (1, String::new()));
+    // The keys of a small table count as well.
+    assert_eq!(ruled_out(all, "s.id IN (SELECT md5((-x)::VARCHAR) FROM (VALUES (5), (40000)) AS v (x))"), (2, "Bloom filters ruled out 3 of 5 row groups".into()));
 }
 
 /// Texts that aren't valid would make a file unreadable for others, so they are bytes there.
@@ -233,7 +253,7 @@ fn random_files_from_copy() {
         // With conditions, readers skip row groups by their statistics.
         let path = directory.0.join(format!("{seed}-0.parquet"));
         let columns: Vec<TestColumn> = columns.into_iter().filter(|column| column.ty != Type::Json).collect();
-        let queries = [queries(&columns, "t", 2, seed), extreme_queries(&columns, "t", 1, seed)].concat();
+        let queries = [queries(&columns, "t", 2, seed), searching_queries(&columns, "t", 3, seed), extreme_queries(&columns, "t", 1, seed)].concat();
         let setup = format!("SET TimeZone = 'UTC';\nCREATE VIEW t AS SELECT * FROM '{}';\n", path.display());
         let theirs = crate::common::expected(&setup, &queries);
         let mut reader = Engine::new(Options { enough_known: 0, ..crate::common::options() });

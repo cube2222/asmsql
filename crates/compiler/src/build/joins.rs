@@ -3,7 +3,7 @@
 use super::{RunningKey, Table, filter::{column, conditions, narrow}, links::{CopiedLink, StoredOrder}};
 use crate::{
     Best, Bounds, Column, ColumnSource, Comparison, Error, Estimate, Expr, ExprKind, Facts, Finished, Joins, Keeps, KeyCondition, KeyRows, KeyValues, Lookup, PairFilter,
-    PipelineColumn, Pipelines, Result, Scan, Stage, TextCondition, Type,
+    PipelineColumn, Pipelines, Result, Scan, Stage, TextCondition, TextKeyCondition, Type,
     optimizer::joins::{ByRow, ColumnOf, JoinTable, find, plan_over, without_failing},
 };
 use std::borrow::Cow;
@@ -430,8 +430,9 @@ impl Joins {
                     }
                     known.extend(range);
                 }
-                Some(KeyValues::Texts(range)) if let ExprKind::Column(column) = value.kind => {
+                Some(KeyValues::Texts { range, all }) if let ExprKind::Column(column) = value.kind => {
                     scan.text_conditions.push(TextCondition { column, range: range.clone(), negated: false });
+                    scan.text_key_conditions.extend(all.clone().map(|texts| TextKeyCondition { column, texts }));
                 }
                 _ => {}
             }

@@ -9,8 +9,10 @@
 
 use crate::{Error, Result, bound::{Bound, SharedBound, Start}, broken::catch, record::Record, storage::{Bytes, Storage}};
 use crossbeam_channel::{Receiver, Sender};
+use futures_util::{Stream, StreamExt};
 use std::{
     ops::Range,
+    pin::pin,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
@@ -313,7 +315,7 @@ impl Drop for Fetched {
 /// Reads one range after the other into the ready queue, several at once, as far as the budget
 /// allows. `make` combines a morsel with its data. Stops when all are done or nothing more is needed.
 pub async fn fetch_all<M: Send + 'static, R: Send + 'static>(
-    morsels: impl IntoIterator<Item = (M, Fetch), IntoIter: Send> + Send + 'static,
+    morsels: impl Stream<Item = (M, Fetch)> + Send + 'static,
     make: fn(M, Fetched) -> R,
     ready: Sender<Result<R>>,
     budget: Arc<Budget>,
@@ -323,7 +325,8 @@ pub async fn fetch_all<M: Send + 'static, R: Send + 'static>(
     // Dropping this aborts all reads that aren't done.
     let mut reads = JoinSet::new();
     let all = async {
-        for (morsel, fetch) in morsels {
+        let mut morsels = pin!(morsels);
+        while let Some((morsel, fetch)) = morsels.next().await {
             // The next one can still be good by another key.
             if fetch.least.len() > 1 && !stop.is_needed(&fetch.least) {
                 continue;

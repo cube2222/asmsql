@@ -134,7 +134,7 @@ Where SQL leaves room, we check PostgreSQL, DuckDB and DataFusion. PostgreSQL is
 
 ### JSON and CSV
 
-- JSON files have one object in each line. Others are an error for now.
+- JSON files can have one object in each line, objects over several lines, or one large array of objects.
 - Column names and types come from a sample of the first rows while planning. That's 1,000 by default, and can be changed.
 - The parser is generated for these types. If a later value doesn't fit, it's fine to fail or even crash with a good message, or to return anything, as long as it's safe. A number with a fraction in a column of whole numbers is rounded.
 - Fields that a query doesn't use shouldn't cost anything. So a line that's broken after the last field that's needed isn't noticed. Before that, it's an error.

@@ -232,12 +232,14 @@ impl FileColumns {
         let conditions: Vec<_> = scan.conditions.iter().filter(|condition| self.is_same_for_file(condition.column)).collect();
         let key_conditions: Vec<_> = scan.key_conditions.iter().filter(|condition| self.is_same_for_file(condition.column)).collect();
         let text_conditions: Vec<_> = scan.text_conditions.iter().filter(|condition| self.is_same_for_file(condition.column)).collect();
+        let text_key_conditions: Vec<_> = scan.text_key_conditions.iter().filter(|condition| self.is_same_for_file(condition.column)).collect();
         let filters: Vec<_> = scan.about_texts.iter().filter(|(column, _)| self.is_same_for_file(*column)).collect();
         let text = |file: usize, column: usize| if let Some(Value::Text(text)) = self.value(file, column) { Some(&text[..]) } else { None };
         let is_needed = |file: usize| {
             conditions.iter().all(|condition| self.can_match(file, condition))
                 && key_conditions.iter().all(|condition| self.can_match_key(file, condition))
                 && text_conditions.iter().all(|condition| text(file, condition.column).is_some_and(|text| condition.can_hold(Some(text), Some(text))))
+                && text_key_conditions.iter().all(|condition| text(file, condition.column).is_some_and(|text| condition.can_hold(Some(text), Some(text))))
                 && filters.iter().all(|(column, filter)| filter.can_hold_for(&|_| as_constant(self.value(file, *column), Type::Text)))
         };
         (0..self.files.len()).map(is_needed).collect()

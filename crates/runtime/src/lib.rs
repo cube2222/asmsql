@@ -6,6 +6,7 @@ extern crate self as runtime;
 
 mod batch;
 mod best;
+mod bloom;
 mod bound;
 mod broken;
 mod choice;
@@ -61,7 +62,10 @@ pub use joins::{RangeSearch, GroupsFirst, JoinOptions, JoinedRows, KeyFilters, T
 pub use kernels::Compiled;
 pub use lines::{BrokenLine, LineFormat, LineOptions, LineTable};
 pub use memory::{MemoryColumn, MemoryTable};
-pub use parquet::ParquetTable;
+pub use parquet::{ParquetTable, SkipOptions};
+/// For tests that write files.
+#[doc(hidden)]
+pub use bloom::{add as add_to_bloom_filter, hash as bloom_filter_hash, place as place_in_bloom_filter};
 pub use process::{allow_many_files, clean_up_at_signals, give_memory_back, use_large_regions};
 pub use record::Note;
 pub use result::{QueryResult, Rows, Value};
@@ -78,8 +82,10 @@ use compiler::{Command, CopyTo, Kind, Pipelines, Scan, SortedGroups, Statement, 
 use copy::{Copy, Remote, Target};
 use file_columns::Folders;
 use find::Opened;
+use futures_util::stream;
 use limit::{QueryMemory, ReadMemory};
 use lines::Streams;
+use parquet::Searches;
 use program::{Execution, Notes};
 use progression::ProgressionTable;
 use record::Record;
@@ -304,6 +310,7 @@ pub struct Options {
     /// if at least this many rows don't have to be read.
     pub enough_known: usize,
     pub filtering: Filtering,
+    pub skip: SkipOptions,
     pub groups: GroupOptions,
     pub sort: SortOptions,
     pub joins: JoinOptions,
@@ -331,6 +338,7 @@ impl Default for Options {
             kept_memory: 1 << 30,
             enough_known: 500_000,
             filtering: Filtering::Adaptive,
+            skip: SkipOptions::default(),
             groups: GroupOptions::default(),
             sort: SortOptions::default(),
             joins: JoinOptions::default(),
@@ -594,7 +602,7 @@ impl Engine {
         let (sender, ready) = crossbeam_channel::unbounded();
         let (mut fetching, mut counted) = (None, None);
         let kernels = &TextKernels::new(columns, memory);
-        let (lines, mut threads) = (OnceLock::new(), self.options.threads);
+        let (lines, mut threads, mut searches) = (OnceLock::new(), self.options.threads, None);
         // Large compressed files get threads of their own.
         let (mut streams, mut of_streams) = (None, None);
         // With many columns, all threads together can need more than a small limit allows. Half of it is for the rest of the query.
@@ -644,6 +652,9 @@ impl Engine {
                 };
                 let budget = Budget::new(start, self.options.memory - table.in_memory());
                 counted = best.map(|_| (budget.clone(), morsels.len()));
+                // A sample shouldn't have only the parts that have a match, and with chosen rows, everything is known.
+                searches = if part == Part::All && chosen.is_none() { Searches::new(table, scan, self.options.skip).map(Arc::new) } else { None };
+                let morsels = table.asking_filters(morsels, searches.clone());
                 let fetch = schedule::fetch_all(morsels, Morsel::Parquet, sender, budget, pool, stop.clone());
                 fetching = Some(self.io.spawn(fetch));
             }
@@ -677,7 +688,7 @@ impl Engine {
                     streams = Some(Streams { scan: lines, files: streamed, next: AtomicUsize::new(0), ahead, io: &self.io, budget: budget.clone(), memory, stop });
                     of_streams = Some(sender.clone());
                 }
-                let fetch = schedule::fetch_all(morsels, Morsel::Lines, sender, budget, self.read_buffers.clone(), stop.clone());
+                let fetch = schedule::fetch_all(stream::iter(morsels), Morsel::Lines, sender, budget, self.read_buffers.clone(), stop.clone());
                 fetching = Some(self.io.spawn(fetch));
             }
             Table::Progression(table) => {
@@ -692,7 +703,7 @@ impl Engine {
         let work = |(sink, buffers, memory): &mut (S, ColumnBuffers, ReadMemory), morsel| match (table, morsel) {
             (Table::Memory(table), Morsel::Memory(number, rows)) => table.run((number, rows), chosen, kernels, sink, stop),
             (Table::Progression(table), Morsel::Progression(number, rows)) => table.run((number, rows), kernels, sink, stop),
-            (Table::Parquet(table), Morsel::Parquet(morsel, data)) => table.run(morsel, chosen, &data, kernels, &mut buffers.parquet, memory, sink, stop),
+            (Table::Parquet(table), Morsel::Parquet(morsel, data)) => table.run(morsel, chosen, searches.as_deref(), &data, kernels, &mut buffers.parquet, memory, sink, stop),
             (Table::Lines(_), Morsel::Lines(morsel, data)) => {
                 let lines = lines.get().expect("the scan has started");
                 lines.run(morsel, data, &mut buffers.lines, memory, sink, stop)
@@ -714,6 +725,9 @@ impl Engine {
         }
         if let Some((budget, all)) = counted.filter(|(budget, all)| budget.reads() < *all) {
             stop.note(|| format!("{} of {all} row groups were read, because the others have nothing that comes early enough", budget.reads()));
+        }
+        if let Some(result) = searches.and_then(|searches| searches.result()) {
+            stop.note(|| result);
         }
         let (sinks, mut buffers): (Vec<S>, Vec<_>) = workers?.into_iter().map(|(sink, buffers, _)| (sink, buffers)).unzip();
         self.column_buffers.lock().unwrap().append(&mut buffers);

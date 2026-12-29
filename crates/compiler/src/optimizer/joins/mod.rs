@@ -272,7 +272,8 @@ pub struct Finished {
 pub enum KeyValues {
     /// The smallest and largest number, and all of them in order if there are only a few.
     Numbers { min: i64, max: i64, all: Option<Arc<[i64]>> },
-    Texts(TextRange),
+    /// If there are only a few, and all of them in order, unless they are long.
+    Texts { range: TextRange, all: Option<Arc<[Arc<[u8]>]>> },
 }
 
 /// Decides about all stages that are left, given those that are finished. It's asked again after each of them, and only the next

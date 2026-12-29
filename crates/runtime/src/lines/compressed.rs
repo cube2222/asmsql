@@ -20,10 +20,11 @@ use crate::{
     storage::Bytes,
 };
 use compiler::LINES_SLACK;
-use crossbeam_channel::{Receiver, Sender, bounded};
+use crossbeam_channel::{Receiver, SendTimeoutError, Sender, bounded};
 use std::{
     collections::VecDeque,
     sync::{Arc, atomic::{AtomicUsize, Ordering::Relaxed}},
+    time::Duration,
 };
 use tokio::{runtime::Runtime, task::JoinHandle};
 
@@ -196,18 +197,30 @@ impl Streams<'_, '_> {
         Ok(())
     }
 
+    /// Passes on another chunk of a piece. If the query stops, nobody may ever take it: the piece can still wait for the one before it.
+    fn pass_on(&self, sender: &Sender<Result<Fetched>>, mut chunk: Result<Fetched>) -> Ended<()> {
+        const PATIENCE: Duration = Duration::from_millis(5);
+        loop {
+            match sender.send_timeout(chunk, PATIENCE) {
+                Ok(()) => return Ok(()),
+                Err(SendTimeoutError::Timeout(left)) if !self.stop.is_stopped() => chunk = left,
+                Err(_) => return Err(None),
+            }
+        }
+    }
+
     /// Passes on the other chunks of a piece.
     fn rest(&self, file: usize, decompressor: &mut Decompressor, sender: &Sender<Result<Fetched>>, start: &mut u64) -> Ended<()> {
         loop {
             let output = match reading(|| self.scan.table.files[file].storage.name(), || Ok(decompressor.next(self.scan.pieces.chunk))) {
                 Ok(output) => output,
                 // Whoever has the piece fails then.
-                Err(error) => return sender.send(Err(error)).map_err(|_| None).and(Err(None)),
+                Err(error) => return self.pass_on(sender, Err(error)).and(Err(None)),
             };
             let len = output.len();
             if len > 0 {
                 *start += len as u64;
-                sender.send(Ok(chunk(output, self.scan.pool, None))).map_err(|_| None)?;
+                self.pass_on(sender, Ok(chunk(output, self.scan.pool, None)))?;
             }
             if len < self.scan.pieces.chunk {
                 return Ok(());

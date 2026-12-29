@@ -7,7 +7,7 @@ use crate::{
     limit::{Counted, ReadMemory},
     zstd::Around,
 };
-use compiler::{Column, Condition, Conversion, IntervalKind, KeyCondition, SmallInt, TextCondition, TimeUnit, float_order, intervals::IN_FILE, large::{LARGEST, to_bytes}};
+use compiler::{Column, Condition, Conversion, IntervalKind, KeyCondition, SmallInt, TextCondition, TextKeyCondition, TimeUnit, float_order, intervals::IN_FILE, large::{LARGEST, to_bytes}};
 use std::ops::Range;
 
 /// What the footer says about a file.
@@ -120,6 +120,8 @@ struct Chunk {
     /// How many bytes its pages have in total after decompressing them, or 0 if the file doesn't say so. Nothing relies on that.
     uncompressed_len: u64,
     statistics: Statistics,
+    /// Where its Bloom filter is, together with its header. Older files don't say how long it is, and then we don't use it.
+    filter: Option<Range<u64>>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -259,6 +261,8 @@ impl Metadata {
         require(row_groups.iter().try_fold(0, |all: usize, group| all.checked_add(group.rows)).is_some_and(|all| all <= MOST_ROWS), "it has too many rows");
         let ranges = row_groups.iter().flat_map(|group| &group.chunks).map(|chunk| &chunk.range);
         ranges.for_each(|range| require(range.end <= size, "a column isn't inside of the file"));
+        // Nobody needs these.
+        row_groups.iter_mut().flat_map(|group| &mut group.chunks).for_each(|chunk| chunk.filter = chunk.filter.take().filter(|filter| filter.end <= size));
 
         require(elements.iter().all(|element| element.children < elements.len()), "the schema has fewer columns than it says");
         let mut footer = footer.to_vec();
@@ -285,6 +289,11 @@ impl Metadata {
 
     /// Like [`RowGroup::can_match`], for a column with text.
     pub fn can_match_text(&self, group: &RowGroup, condition: &TextCondition, leaf: usize) -> bool {
+        self.texts(group, leaf).is_some_and(|[min, max]| condition.can_hold(min, max))
+    }
+
+    /// The same for the only texts that can pass.
+    pub fn can_match_text_key(&self, group: &RowGroup, condition: &TextKeyCondition, leaf: usize) -> bool {
         self.texts(group, leaf).is_some_and(|[min, max]| condition.can_hold(min, max))
     }
 
@@ -725,7 +734,7 @@ fn element_at(elements: &[SchemaElement], at: usize) -> &SchemaElement {
 
 impl Chunk {
     fn parse(r: &mut Reader) -> Self {
-        let mut chunk = Chunk { codec: 0, range: 0..0, uncompressed_len: 0, statistics: Statistics::default() };
+        let mut chunk = Chunk { codec: 0, range: 0..0, uncompressed_len: 0, statistics: Statistics::default(), filter: None };
         let mut field = Field::default();
         while r.next(&mut field) {
             match field.id {
@@ -738,7 +747,7 @@ impl Chunk {
 
     fn parse_metadata(r: &mut Reader) -> Self {
         let (mut ty, mut codec, mut uncompressed_len, mut len, mut data, mut dictionary) = (0, 0, 0, 0, 0, 0);
-        let mut statistics = Statistics::default();
+        let (mut statistics, mut filter, mut filter_len) = (Statistics::default(), 0, 0);
         let mut field = Field::default();
         while r.next(&mut field) {
             match field.id {
@@ -749,13 +758,16 @@ impl Chunk {
                 9 => data = r.large_size(),
                 11 => dictionary = r.zigzag(),
                 12 => statistics = Statistics::parse(r, ty),
+                14 => filter = r.zigzag(),
+                15 => filter_len = r.zigzag(),
                 _ => r.skip(field.kind),
             }
         }
         // Some writers set the dictionary's offset to 0 if there is none.
         let start = if dictionary > 0 { data.min(dictionary as u64) } else { data };
         // Both have less than 64 bits, so this can't wrap around.
-        Chunk { codec, range: start..start + len, uncompressed_len, statistics }
+        let filter = (filter > 0 && filter_len > 0).then(|| filter as u64..(filter as u64).saturating_add(filter_len as u64));
+        Chunk { codec, range: start..start + len, uncompressed_len, statistics, filter }
     }
 }
 
@@ -830,6 +842,11 @@ impl RowGroup {
     /// Where the pages of a column are in the file.
     pub fn range(&self, leaf: usize) -> Range<u64> {
         self.chunks[leaf].range.clone()
+    }
+
+    /// Where the Bloom filter of a column is.
+    pub fn filter(&self, leaf: usize) -> Option<Range<u64>> {
+        self.chunks[leaf].filter.clone()
     }
 
     /// How large the pages of a column are in total, if the footer says so.

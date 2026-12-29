@@ -454,7 +454,7 @@ fn functions_of_numbers() {
         assert_eq!(of_query(sql).unwrap(), expected, "{sql}");
     }
     for (sql, expected) in [
-        ("sqrt(n)", "a negative number has no square root"), ("sqrt(-1)", "a negative number has no square root"), ("ln(g)", "a negative number has no logarithm"), ("log10(-5)", "a negative number has no logarithm"),
+        ("sqrt(n)", "a negative number has no square root"), ("sqrt(-1)", "a negative number has no square root"), ("sqrt(list_sum(string_to_array('-3,1', ',')::INTEGER[]))", "a negative number has no square root"), ("ln(g)", "a negative number has no logarithm"), ("log10(-5)", "a negative number has no logarithm"),
         ("log(n, 8)", "a negative number has no logarithm"), ("log(2, n)", "a negative number has no logarithm"), ("log(-2, p)", "a negative number has no logarithm"),
         ("power(n, 0.5)", "a negative number to a power that isn't a whole number has no real result"), ("power(-8, g)", "a negative number to a power that isn't a whole number has no real result"),
     ] {

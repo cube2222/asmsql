@@ -44,7 +44,7 @@
 //! With joins, each table has a [`Scan`] of its own, whose lookups are filters as well. See [`Joins`](crate::Joins).
 
 use crate::{
-    AddedUp, Arithmetic, BestOfGroups, Bounds, ColumnType, Comparison, Condition, ConstantText, DateFunction, Expr, FloatFunction, KeyCondition, KeyEnd, NumberForm, NumberSet, NumberTable, OffsetTable, Rank, RowFunction, TextCondition, TextFunction,
+    AddedUp, Arithmetic, BestOfGroups, Bounds, ColumnType, Comparison, Condition, ConstantText, DateFunction, Expr, FloatFunction, KeyCondition, KeyEnd, NumberForm, NumberSet, NumberTable, OffsetTable, Rank, RowFunction, TextCondition, TextKeyCondition, TextFunction,
     Type,
     conversion_can_fail, Hashing};
 use std::{collections::BTreeSet, fmt, ops::Range, sync::Arc};
@@ -68,6 +68,7 @@ pub struct Scan {
     /// The same for everything about a single column with text, by its number. That's for columns that are the same in a whole file, such as its name.
     pub about_texts: Vec<(usize, Expr)>,
     pub key_conditions: Vec<KeyCondition>,
+    pub text_key_conditions: Vec<TextKeyCondition>,
     /// Whether rows of the table have to pass a filter, or need a match in another table.
     pub is_filtered: bool,
     /// Finds the rows that are needed. Each of these puts some of its rows into the buffer, and the next one only

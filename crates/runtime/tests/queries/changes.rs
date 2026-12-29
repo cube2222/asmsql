@@ -22,6 +22,12 @@ pub enum Number {
     DictionaryPage,
     Nulls,
     Bound,
+    FilterStart,
+    FilterLen,
+    // Bloom filters.
+    FilterBlocks,
+    FilterKind,
+    FilterWord,
     // Page headers.
     PageType,
     UncompressedLen,

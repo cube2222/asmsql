@@ -15,7 +15,7 @@ fn asked(path: &Path, sql: &str) -> String {
 }
 
 /// Checks the rules of the format, which DuckDB doesn't mind, and lets PyArrow compare the values with what the files say about them.
-fn check_with_pyarrow(paths: &[&Path]) {
+pub fn check_with_pyarrow(paths: &[&Path]) {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/queries/pyarrow_check.py");
     let mut command = Command::new("uv");
     command.args(["run", "--quiet", "--no-project", "--with", "pyarrow", "python", "-B"]).arg(script).args(paths);
@@ -39,8 +39,6 @@ fn types() {
         asked(&path, "SET TimeZone = 'UTC'; SELECT * FROM '{}'"),
         "true,1,1,1.5,12345678.12345,1.5000000000,1.5,1.5,x,[1],2024-01-02,10:20:30.5,2024-01-02 03:04:05.6,2024-01-02 03:04:05.123456789,2024-01-02 03:04:05+00,1 year 2 months 3 days 04:00:00,\"[1, NULL]\",\"[[a], [], NULL]\",NULL,[],1,18446744073709551615,[1],\"{'a': 1, 'b': {'c d': [x, NULL]}}\",\"{'element1': 1, 'element2': 2.5}\"\n",
     );
-    // PyArrow can't read two columns with the same name.
-    copy(&engine, &sql.replace("1 AS a, 18", "1 AS w, 18"), &path, "");
     check_with_pyarrow(&[&path]);
 }
 
@@ -51,14 +49,44 @@ fn encodings() {
     let rows = 50_000;
     engine.add("t", MemoryTable::new(vec![("i".into(), MemoryColumn::int64(&(0..rows).collect::<Vec<_>>()))]));
     let path = directory.0.join("file.parquet");
-    copy(&engine, "SELECT i, hash(i) AS noise, i % 100 AS few, i * 7919 % 1000003 AS many, 'text ' || i % 10 AS texts, md5(i::VARCHAR) AS different, i % 2 = 0 AS b, NULLIF(i // 10000, 3) AS runs, repeat('long ', 100) || i AS long FROM t", &path, "(ROW_GROUP_SIZE 20000)");
+    copy(&engine, "SELECT i, hash(i) AS noise, i % 100 AS few, i * 7919 % 1000003 AS many, 'text ' || i % 10 AS texts, md5(i::VARCHAR) AS different, i % 2 = 0 AS b, NULLIF(i // 10000, 3) AS runs, repeat('long ', 100) || i AS long, sqrt(i) AS root FROM t", &path, "(ROW_GROUP_SIZE 20000, PARQUET_VERSION v2)");
     assert_eq!(asked(&path, "SELECT num_rows, num_row_groups, created_by LIKE 'sqlasm version%' FROM parquet_file_metadata('{}')"), "50000,3,true\n");
-    let about = asked(&path, "SELECT path_in_schema, encodings LIKE '%DICTIONARY%', compression, stats_null_count FROM parquet_metadata('{}') WHERE row_group_id = 1 ORDER BY column_id");
-    assert_eq!(about, "i,false,SNAPPY,0\nnoise,false,UNCOMPRESSED,0\nfew,true,SNAPPY,0\nmany,false,SNAPPY,0\ntexts,true,SNAPPY,0\ndifferent,false,SNAPPY,0\nb,false,SNAPPY,0\nruns,true,UNCOMPRESSED,10000\nlong,false,SNAPPY,0\n");
+    let about = asked(&path, "SELECT path_in_schema, encodings, compression, stats_null_count FROM parquet_metadata('{}') WHERE row_group_id = 1 ORDER BY column_id");
+    let expected = [
+        "i,\"RLE, DELTA_BINARY_PACKED\",SNAPPY,0",
+        "noise,\"RLE, PLAIN\",UNCOMPRESSED,0",
+        "few,\"RLE, DELTA_BINARY_PACKED\",SNAPPY,0",
+        "many,\"RLE, DELTA_BINARY_PACKED\",SNAPPY,0",
+        "texts,\"PLAIN, RLE, RLE_DICTIONARY\",SNAPPY,0",
+        "different,\"RLE, DELTA_LENGTH_BYTE_ARRAY\",UNCOMPRESSED,0",
+        "b,\"RLE, PLAIN\",SNAPPY,0",
+        "runs,\"PLAIN, RLE, RLE_DICTIONARY\",UNCOMPRESSED,10000",
+        "long,\"RLE, PLAIN\",SNAPPY,0",
+        "root,\"RLE, BYTE_STREAM_SPLIT\",SNAPPY,0",
+    ];
+    assert_eq!(about.lines().collect::<Vec<_>>(), expected);
+    // Not all programs can read the new ones, so nobody gets them without asking.
+    let usual = directory.0.join("usual.parquet");
+    copy(&engine, "SELECT i, sqrt(i) AS root, md5(i::VARCHAR) AS different, i % 10 AS few FROM t", &usual, "");
+    assert_eq!(asked(&usual, "SELECT encodings FROM parquet_metadata('{}') ORDER BY column_id"), "\"RLE, PLAIN\"\n\"RLE, PLAIN\"\n\"RLE, PLAIN\"\n\"PLAIN, RLE, RLE_DICTIONARY\"\n");
     let bounds = asked(&path, "SELECT stats_min_value, stats_max_value FROM parquet_metadata('{}') WHERE row_group_id = 1 AND path_in_schema IN ('i', 'few', 'texts', 'b', 'runs') ORDER BY column_id");
     assert_eq!(bounds, "20000,39999\n0,99\ntext 0,text 9\nfalse,true\n2,2\n");
     // Cut, but still not larger or smaller than any of them.
     assert_eq!(asked(&path, "SELECT strlen(a) <= 256, strlen(b) <= 256, a <= (SELECT min(long) FROM '{}'), b >= (SELECT max(long) FROM '{}') FROM (SELECT min(stats_min_value) AS a, max(stats_max_value) AS b FROM parquet_metadata('{}') WHERE path_in_schema = 'long')"), "true,true,true,true\n");
+    // The same within structs, which can be missing as well.
+    let of_structs = directory.0.join("structs.parquet");
+    let sql = "SELECT CASE WHEN i % 5 > 0 THEN {'n': i, 'in': CASE WHEN i % 7 > 0 THEN {'l': [i, i + 1], 'root': NULLIF(sqrt(i), 3), 'few': 'text ' || i % 10} END} END AS s FROM t";
+    copy(&engine, sql, &of_structs, "(PARQUET_VERSION v2)");
+    let about = asked(&of_structs, "SELECT path_in_schema, encodings, stats_null_count FROM parquet_metadata('{}') ORDER BY column_id");
+    let expected = [
+        "\"s, n\",\"RLE, DELTA_BINARY_PACKED\",10000",
+        "\"s, in, l, list, element\",\"RLE, DELTA_BINARY_PACKED\",15714",
+        "\"s, in, root\",\"RLE, BYTE_STREAM_SPLIT\",15715",
+        "\"s, in, few\",\"PLAIN, RLE, RLE_DICTIONARY\",15714",
+    ];
+    assert_eq!(about.lines().collect::<Vec<_>>(), expected);
+    assert_eq!(cells(&engine.query(&format!("SELECT s FROM '{}'", of_structs.display())).unwrap()), cells(&engine.query(sql).unwrap()));
+    check_with_pyarrow(&[&path, &usual, &of_structs]);
     // Only the texts of its own rows count for a row group, also if a thread had more of them.
     copy(&engine, "SELECT 'k' || (10000 + i // 100) AS s FROM t", &path, "(ROW_GROUP_SIZE 1500)");
     assert_eq!(asked(&path, "SELECT stats_min_value, stats_max_value, dictionary_page_offset IS NULL FROM parquet_metadata('{}') WHERE row_group_id < 2 ORDER BY row_group_id"), "k10000,k10014,false\nk10015,k10029,false\n");
@@ -152,7 +180,7 @@ fn random_files_from_copy() {
         engine.add("l", MemoryTable::new([("id".to_string(), MemoryColumn::int64(&(0..rows as i64).collect::<Vec<_>>()))].into_iter().chain(of_lists).collect()));
         let names: Vec<&str> = columns.iter().map(|column| &column.name[..]).collect();
         let (one, some) = (*random.pick(&names), random.below(rows + 1));
-        let options = format!("(ROW_GROUP_SIZE {}, COMPRESSION {})", if rows > 1000 { *random.pick(&[1000, 7001, 20_000, 122_880]) } else { *random.pick(&[1, 7, 1000]) }, random.pick(&["snappy", "none", "zstd"]));
+        let options = format!("(ROW_GROUP_SIZE {}, COMPRESSION {}, PARQUET_VERSION {})", if rows > 1000 { *random.pick(&[1000, 7001, 20_000, 122_880]) } else { *random.pick(&[1, 7, 1000]) }, random.pick(&["snappy", "none", "zstd"]), random.pick(&["v1", "v2"]));
         let copied = [
             "SELECT * FROM t".to_string(),
             "SELECT * FROM l".to_string(),

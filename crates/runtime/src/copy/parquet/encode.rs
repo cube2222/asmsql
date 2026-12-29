@@ -4,15 +4,18 @@
 
 use super::{
     super::texts::{Numbered, Texts},
+    bounds::{Bound, Bounds, Written},
     columns::{Column, Piece, Values},
+    delta,
     dictionary::{self, Dictionary},
     hybrid,
+    index::{Contents, PagePlace, of_contents},
     schema::{Around, ColumnChunk, Leaf, Physical, RowGroup},
     snappy,
     thrift::Struct,
 };
 use crate::{broken::fail, compress::zstd, sink::BATCH};
-use compiler::{Compression, DAY, Type, intervals, large, lists::{Item, List}, parts_of_interval, unsigned};
+use compiler::{Compression, DAY, ParquetOptions, Type, intervals, large, lists::{Item, List}, parts_of_interval, unsigned};
 use std::{mem::take, ops::Range};
 
 /// How many rows a page has, unless they are long. Readers can skip pages on their own, and a batch of ours never is in two of them.
@@ -29,10 +32,38 @@ const LARGEST_DICTIONARY: usize = 1 << 24;
 /// Longer texts are cut in the statistics.
 const LONGEST_BOUND: usize = 256;
 
+/// How many values show which encoding is the best one, from how many places. Rows next to each other are often alike, so a single place can be misleading.
+const SAMPLE: usize = 4096;
+const SAMPLED_PLACES: usize = 8;
+
+/// How the values of a column are written.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Encoding {
+    Plain,
+    Dictionary,
+    /// The differences between numbers.
+    Differences,
+    /// The lengths of texts first, as differences, and then all of their bytes.
+    Lengths,
+    /// The first bytes of all floats, then the second ones, and so on. That only helps to compress them.
+    Split,
+}
+
+impl Encoding {
+    fn number(self) -> i32 {
+        match self {
+            Encoding::Plain => PLAIN,
+            Encoding::Dictionary => 8,
+            Encoding::Differences => 5,
+            Encoding::Lengths => 6,
+            Encoding::Split => 9,
+        }
+    }
+}
+
 /// Numbers in `parquet.thrift`.
 const PLAIN: i32 = 0;
 const RLE: i32 = 3;
-const RLE_DICTIONARY: i32 = 8;
 const UNCOMPRESSED: i32 = 0;
 const SNAPPY: i32 = 1;
 const ZSTD: i32 = 6;
@@ -62,10 +93,10 @@ struct Flat {
     count: usize,
 }
 
-pub fn row_group(leaves: &[Leaf], pieces: &[(&Piece, Range<usize>)], compression: Compression) -> Encoded {
+pub fn row_group(leaves: &[Leaf], pieces: &[(&Piece, Range<usize>)], options: &ParquetOptions, compression: Compression) -> Encoded {
     let rows = pieces.iter().map(|(_, rows)| rows.len()).sum();
     let mut bytes = vec![];
-    let columns = leaves.iter().map(|leaf| Flat::new(leaf, pieces, rows).encode(compression, &mut bytes));
+    let columns = leaves.iter().map(|leaf| Flat::new(leaf, pieces, rows).encode(options, compression, &mut bytes));
     let (columns, are_texts) = columns.unzip();
     Encoded { bytes, group: RowGroup { rows, start: 0, columns }, are_texts }
 }
@@ -221,20 +252,18 @@ impl Flat {
     }
 
     /// Adds the column to `out`. Also returns whether it's valid text.
-    fn encode(mut self, compression: Compression, out: &mut Vec<u8>) -> (ColumnChunk, bool) {
-        let bounds = Bounds::of(&self.values, self.ty, self.physical);
-        let dictionary = self.dictionary(&bounds);
+    fn encode(mut self, options: &ParquetOptions, compression: Compression, out: &mut Vec<u8>) -> (ColumnChunk, bool) {
+        let mut dictionary = self.dictionary();
         if dictionary.is_none() {
             self.values = take(&mut self.values).plain();
         }
+        let encoding = self.best_encoding(&dictionary, options, compression);
+        dictionary = dictionary.filter(|_| encoding == Encoding::Dictionary);
         // Texts of a dictionary are all that there are.
-        let different = if let Some(Dictionary { values: Values::Bytes(texts), .. }) = &dictionary { Some(texts) } else if let Values::Bytes(texts) = &self.values { Some(texts) } else { None };
-        let of_texts = different.filter(|_| self.physical == Physical::Bytes);
-        let is_text = of_texts.is_none_or(are_valid);
-        let statistics = match of_texts {
-            Some(texts) => bounds_of_texts(texts, is_text),
-            None => bounds.map(|bounds| bounds.bytes(self.physical)),
-        };
+        let of_texts = dictionary.as_ref().filter(|_| self.physical == Physical::Bytes);
+        let different = of_texts.map_or(&self.values, |dictionary| &dictionary.values);
+        let is_text = if let (Values::Bytes(texts), Physical::Bytes) = (different, self.physical) { texts.are_valid() } else { true };
+        let bounds = Bounds::of(different, 0..different.len(), self.ty, self.physical).map(|bounds| bounds.written(self.physical, LONGEST_BOUND, is_text));
 
         let mut pages: Vec<Page> = vec![];
         if let Some(Dictionary { values, .. }) = &dictionary {
@@ -243,39 +272,37 @@ impl Flat {
             pages.push(Page { values: values.len(), is_dictionary: true, body });
         }
         let plain_texts = if let (Values::Bytes(texts), None) = (&self.values, &dictionary) { Some(texts) } else { None };
-        for [places, values] in self.pages(plain_texts) {
+        let ranges = self.pages(plain_texts);
+        for [places, values] in ranges.iter().cloned() {
             let mut body = vec![];
             for (levels, most) in [(&self.repetition, self.most[1]), (&self.definition, self.most[0])] {
                 if most > 0 {
                     add_levels(levels.as_ref().map(|levels| &levels[places.clone()]), places.len(), most, &mut body);
                 }
             }
-            match &dictionary {
-                None => plain(&self.values, values, self.physical, &mut body),
-                Some(Dictionary { values: different, codes }) => {
-                    let width = hybrid::width_for(different.len());
-                    body.push(width as u8);
-                    hybrid::encode(&codes[values], width, &mut body);
-                }
-            }
+            self.write(encoding, &dictionary, values, &mut body);
             pages.push(Page { values: places.len(), is_dictionary: false, body });
         }
 
         let start = out.len();
         // The largest page decides for all of them.
         let largest = pages.iter_mut().max_by_key(|page| page.body.len()).expect("there's at least one");
-        let mut compressed = vec![];
-        compress(compression, &mut largest.body, &mut compressed);
-        let compression = if compressed.len() < largest.body.len() / 16 * 15 { compression } else { Compression::None };
-        let (mut uncompressed, mut first_page) = (0, None);
+        let compression = if smaller(compression, &mut largest.body).is_some() { compression } else { Compression::None };
+        let (mut uncompressed, mut places) = (0, vec![]);
         for page in &mut pages {
+            let start = out.len();
+            uncompressed += page.write(encoding, compression, out);
             if !page.is_dictionary {
-                first_page.get_or_insert(out.len());
+                places.push(PagePlace { start, len: out.len() - start, first_row: self.rows_before(ranges[places.len()][0].start) });
             }
-            uncompressed += page.write(dictionary.is_some(), compression, out);
         }
+        let bounds_of_pages = match of_texts {
+            Some(Dictionary { values: Values::Bytes(texts), codes }) => Bounds::of_codes(texts, codes, ranges.iter().map(|[_, values]| values.clone())),
+            _ => ranges.iter().map(|[_, values]| Bounds::of(&self.values, values.clone(), self.ty, self.physical)).collect(),
+        };
+        let contents: Vec<Contents> = ranges.iter().zip(bounds_of_pages).map(|([places, values], bounds)| Contents { values: values.len(), nulls: places.len() - values.len(), bounds }).collect();
         let null_count = self.count - self.values.len();
-        let statistics = Struct::default().long(3, null_count as i64).maybe(statistics, |all, Written { min, max }| {
+        let statistics = Struct::default().long(3, null_count as i64).maybe(bounds, |all, Written { min, max }| {
             let is_exact = |bound: &Option<Bound>| bound.as_ref().map(|bound| bound.is_exact);
             let exact = [is_exact(&max), is_exact(&min)];
             all.maybe(max, |all, max| all.binary(5, &max.bytes))
@@ -284,7 +311,7 @@ impl Flat {
                 .maybe(exact[1], |all, is_exact| all.boolean(8, is_exact))
         });
         let chunk = ColumnChunk {
-            encodings: if dictionary.is_some() { vec![PLAIN, RLE, RLE_DICTIONARY] } else { vec![PLAIN, RLE] },
+            encodings: if encoding == Encoding::Dictionary { vec![PLAIN, RLE, encoding.number()] } else { vec![RLE, encoding.number()] },
             codec: match compression {
                 Compression::None => UNCOMPRESSED,
                 Compression::Snappy => SNAPPY,
@@ -294,19 +321,81 @@ impl Flat {
             values: self.count,
             uncompressed,
             compressed: out.len() - start,
-            first_page: first_page.expect("there's always a page with values"),
             dictionary: dictionary.is_some().then_some(start),
             statistics,
+            contents: of_contents(&contents, self.physical, is_text),
+            places,
         };
         (chunk, is_text)
     }
 
+    /// How many rows start before this place.
+    fn rows_before(&self, place: usize) -> usize {
+        self.repetition.as_ref().map_or(place, |levels| levels[..place].iter().filter(|level| **level == 0).count())
+    }
+
+    /// Adds some of the values to a page.
+    fn write(&self, encoding: Encoding, dictionary: &Option<Dictionary<Values>>, range: Range<usize>, out: &mut Vec<u8>) {
+        match (encoding, &self.values) {
+            (Encoding::Plain, values) => plain(values, range, self.physical, out),
+            (Encoding::Dictionary, _) => {
+                let Dictionary { values, codes } = dictionary.as_ref().expect("it's there then");
+                let width = hybrid::width_for(values.len());
+                out.push(width as u8);
+                hybrid::encode(&codes[range], width, out);
+            }
+            (Encoding::Differences, Values::Small(numbers)) => delta::encode(&numbers[range], out),
+            (Encoding::Differences, Values::Long(numbers)) if self.physical == Physical::UInt64 => {
+                delta::encode(&numbers[range].iter().map(|number| unsigned(*number) as i64).collect::<Vec<_>>(), out);
+            }
+            (Encoding::Differences, Values::Long(numbers)) => delta::encode(&numbers[range], out),
+            (Encoding::Split, Values::Small(numbers)) => split(bytes_of(&numbers[range]), 4, out),
+            (Encoding::Split, Values::Long(numbers)) => split(bytes_of(&numbers[range]), 8, out),
+            (Encoding::Lengths, Values::Bytes(texts)) => {
+                let lengths: Vec<i32> = range.clone().map(|number| length(texts.size(number..number + 1))).collect();
+                delta::encode(&lengths, out);
+                out.extend_from_slice(&texts.bytes[texts.start(range.start)..texts.start(range.end)]);
+            }
+            _ => unreachable!("it isn't one of the choices for these"),
+        }
+    }
+
+    /// Tries all encodings that make sense for the type on some of the values. The smallest one wins, but the unusual ones have to save something.
+    fn best_encoding(&self, dictionary: &Option<Dictionary<Values>>, options: &ParquetOptions, compression: Compression) -> Encoding {
+        let usual = if dictionary.is_some() { Encoding::Dictionary } else { Encoding::Plain };
+        let other = match (self.physical, usual) {
+            _ if !options.has_new_encodings || self.values.len() == 0 => return usual,
+            (Physical::Int32 | Physical::Int64 | Physical::UInt64, _) => Encoding::Differences,
+            (Physical::Float | Physical::Double, Encoding::Plain) => Encoding::Split,
+            (Physical::Bytes, Encoding::Plain) => Encoding::Lengths,
+            _ => return usual,
+        };
+        let count = self.values.len();
+        let places = if count > SAMPLE { SAMPLED_PLACES } else { 1 };
+        let samples = (0..places).map(|place| count * place / places).map(|start| start..(start + SAMPLE / places).min(count));
+        let cost = |encoding: Encoding| {
+            let mut body = vec![];
+            samples.clone().for_each(|range| self.write(encoding, dictionary, range, &mut body));
+            let mut size = smaller(compression, &mut body).map_or(16 * body.len(), |compressed| 18 * compressed);
+            if encoding == Encoding::Dictionary && let Some(Dictionary { values, .. }) = dictionary {
+                let mut all = vec![];
+                plain(values, 0..values.len(), self.physical, &mut all);
+                size += 16 * all.len() * count.min(SAMPLE) / count;
+            }
+            size
+        };
+        if cost(other) * 17 / 16 < cost(usual) { other } else { usual }
+    }
+
     /// `None` if the column is smaller without one.
-    fn dictionary(&self, bounds: &Option<Bounds>) -> Option<Dictionary<Values>> {
+    fn dictionary(&self) -> Option<Dictionary<Values>> {
         let count = self.values.len();
         // With more than that, readers are faster without one, too.
         let most = (count / 5).min(MOST_DIFFERENT);
-        let range = if let Some(Bounds::Numbers { min, max }) = bounds { (*min, *max) } else { (i64::MIN, i64::MAX) };
+        let range = || match Bounds::of(&self.values, 0..count, self.ty, self.physical) {
+            Some(Bounds::Numbers { min, max }) => (min, max),
+            _ => (i64::MIN, i64::MAX),
+        };
         let bytes = match &self.values {
             Values::Repeated(different, numbers) => numbers.iter().map(|number| different.texts.size(*number as usize..*number as usize + 1)).sum(),
             Values::Bytes(texts) => texts.bytes.len(),
@@ -317,8 +406,8 @@ impl Flat {
             Values::Repeated(different, _) if different.texts.len() > most || different.texts.bytes.len() > most_bytes => return None,
             Values::Repeated(different, numbers) => Some(Dictionary { values: Values::Bytes(different.texts.clone()), codes: numbers.clone() }),
             Values::Small(_) if self.physical == Physical::Boolean => return None,
-            Values::Small(numbers) => dictionary::of_numbers(numbers, range, most).map(|Dictionary { values, codes }| Dictionary { values: Values::Small(values), codes }),
-            Values::Long(numbers) => dictionary::of_numbers(numbers, range, most).map(|Dictionary { values, codes }| Dictionary { values: Values::Long(values), codes }),
+            Values::Small(numbers) => dictionary::of_numbers(numbers, range(), most).map(|Dictionary { values, codes }| Dictionary { values: Values::Small(values), codes }),
+            Values::Long(numbers) => dictionary::of_numbers(numbers, range(), most).map(|Dictionary { values, codes }| Dictionary { values: Values::Long(values), codes }),
             Values::Bytes(texts) => dictionary::of_texts(texts, most, most_bytes).map(|Dictionary { values, codes }| Dictionary { values: Values::Bytes(values), codes }),
         }?;
         let bits = hybrid::width_for(found.values.len()) as usize * count;
@@ -445,6 +534,23 @@ fn compress(compression: Compression, input: &mut Vec<u8>, out: &mut Vec<u8>) {
     }
 }
 
+/// The size after compressing, if that saves enough to be worth it.
+fn smaller(compression: Compression, body: &mut Vec<u8>) -> Option<usize> {
+    let mut compressed = vec![];
+    compress(compression, body, &mut compressed);
+    (compression != Compression::None && compressed.len() < body.len() / 16 * 15).then_some(compressed.len())
+}
+
+/// How the format writes a length. Only a single text can be too long for that.
+fn length(bytes: usize) -> i32 {
+    i32::try_from(bytes).unwrap_or_else(|_| fail(compiler::Error::Unsupported("a text with more than 2 GB in a Parquet file".into()).into()))
+}
+
+/// Puts all first bytes of numbers with so many bytes next to each other, then all second ones, and so on.
+fn split(bytes: &[u8], width: usize, out: &mut Vec<u8>) {
+    (0..width).for_each(|place| out.extend(bytes[place..].iter().step_by(width)));
+}
+
 struct Page {
     values: usize,
     is_dictionary: bool,
@@ -453,19 +559,16 @@ struct Page {
 
 impl Page {
     /// Returns how many bytes it would have without compression.
-    fn write(&mut self, has_dictionary: bool, compression: Compression, out: &mut Vec<u8>) -> usize {
+    fn write(&mut self, encoding: Encoding, compression: Compression, out: &mut Vec<u8>) -> usize {
         let mut compressed = vec![];
         compress(compression, &mut self.body, &mut compressed);
         let body = if compression == Compression::None { &self.body } else { &compressed };
-        // Only a single text can be that long.
-        let size = |len: usize| i32::try_from(len).unwrap_or_else(|_| fail(compiler::Error::Unsupported("a text with more than 2 GB in a Parquet file".into()).into()));
-        let (values, [len, stored]) = (self.values as i32, [self.body.len(), body.len()].map(size));
+        let (values, [len, stored]) = (self.values as i32, [self.body.len(), body.len()].map(length));
         let header = Struct::default().int(1, if self.is_dictionary { DICTIONARY_PAGE } else { DATA_PAGE }).int(2, len).int(3, stored);
-        let encoding = if has_dictionary { RLE_DICTIONARY } else { PLAIN };
         let header = if self.is_dictionary {
             header.structure(7, Struct::default().int(1, values).int(2, PLAIN))
         } else {
-            header.structure(5, Struct::default().int(1, values).int(2, encoding).int(3, RLE).int(4, RLE))
+            header.structure(5, Struct::default().int(1, values).int(2, encoding.number()).int(3, RLE).int(4, RLE))
         };
         let header = header.finish();
         out.extend_from_slice(&header);
@@ -473,96 +576,3 @@ impl Page {
         header.len() + self.body.len()
     }
 }
-
-// ---- Statistics ----
-
-/// The smallest and the largest value.
-#[derive(Clone, Copy)]
-enum Bounds {
-    Numbers { min: i64, max: i64 },
-    Floats { min: f64, max: f64 },
-    Large { min: i128, max: i128 },
-}
-
-struct Bound {
-    bytes: Vec<u8>,
-    is_exact: bool,
-}
-
-/// How the statistics have them.
-struct Written {
-    min: Option<Bound>,
-    max: Option<Bound>,
-}
-
-fn range<T: Copy + PartialOrd>(mut values: impl Iterator<Item = T>) -> Option<(T, T)> {
-    let first = values.next()?;
-    Some(values.fold((first, first), |(min, max), value| (if value < min { value } else { min }, if value > max { value } else { max })))
-}
-
-impl Bounds {
-    /// Not for text. There are none if nothing is known about the order, such as for `NaN`.
-    fn of(values: &Values, ty: Type, physical: Physical) -> Option<Bounds> {
-        let of_floats = |floats: &mut dyn Iterator<Item = f64>| {
-            let mut has_nan = false;
-            let (min, max) = range(floats.inspect(|float| has_nan |= float.is_nan()))?;
-            // Both zeros are the same, so there may be another one than the one that was found.
-            (!has_nan).then_some(Bounds::Floats { min: if min == 0.0 { -0.0 } else { min }, max: if max == 0.0 { 0.0 } else { max } })
-        };
-        let of_numbers = |(min, max): (i64, i64)| Bounds::Numbers { min, max };
-        match (values, physical) {
-            (Values::Small(numbers), Physical::Float) => of_floats(&mut numbers.iter().map(|bits| f32::from_bits(*bits as u32) as f64)),
-            (Values::Long(numbers), Physical::Double) => of_floats(&mut numbers.iter().map(|bits| f64::from_bits(*bits as u64))),
-            (Values::Small(numbers), _) => range(numbers.iter().copied()).map(|(min, max)| of_numbers((min as i64, max as i64))),
-            (Values::Long(numbers), _) => range(numbers.iter().copied()).map(of_numbers),
-            (Values::Bytes(texts), Physical::Fixed(len)) if matches!(ty, Type::Decimal { .. } | Type::LargeDecimal { .. }) => {
-                let number = |bytes: &[u8]| bytes.iter().fold(0i128, |number, byte| number << 8 | *byte as i128) << (128 - 8 * len) >> (128 - 8 * len);
-                range(texts.iter().map(number)).map(|(min, max)| Bounds::Large { min, max })
-            }
-            _ => None,
-        }
-    }
-
-    fn bytes(self, physical: Physical) -> Written {
-        let of_number = |number: i64| match physical {
-            Physical::Boolean => vec![number as u8],
-            Physical::Int32 => (number as i32).to_le_bytes().to_vec(),
-            Physical::UInt64 => unsigned(number).to_le_bytes().to_vec(),
-            _ => number.to_le_bytes().to_vec(),
-        };
-        let of_float = |float: f64| if physical == Physical::Float { (float as f32).to_le_bytes().to_vec() } else { float.to_le_bytes().to_vec() };
-        let of_large = |number: i128| if let Physical::Fixed(len) = physical { number.to_be_bytes()[16 - len..].to_vec() } else { unreachable!("they all have as many bytes") };
-        let (min, max) = match self {
-            Bounds::Numbers { min, max } => (of_number(min), of_number(max)),
-            Bounds::Floats { min, max } => (of_float(min), of_float(max)),
-            Bounds::Large { min, max } => (of_large(min), of_large(max)),
-        };
-        let exact = |bytes: Vec<u8>| Some(Bound { bytes, is_exact: true });
-        Written { min: exact(min), max: exact(max) }
-    }
-}
-
-/// Whether each of them is valid UTF-8. That's the case if all together are, and none of them starts in the middle of a character.
-fn are_valid(texts: &Texts) -> bool {
-    let is_middle = |start: &usize| texts.bytes.get(*start).is_some_and(|byte| byte & 0xc0 == 0x80);
-    std::str::from_utf8(&texts.bytes).is_ok() && !texts.ends.iter().any(is_middle)
-}
-
-fn bounds_of_texts(texts: &Texts, are_valid: bool) -> Option<Written> {
-    let (min, max) = range(texts.iter())?;
-    let cut = |text: &[u8]| {
-        let is_end = |at: &usize| !are_valid || text[*at] & 0xc0 != 0x80;
-        (1..=LONGEST_BOUND).rev().find(is_end).map_or(vec![], |at| text[..at].to_vec())
-    };
-    let min = if min.len() <= LONGEST_BOUND { Bound { bytes: min.to_vec(), is_exact: true } } else { Bound { bytes: cut(min), is_exact: false } };
-    let max = if max.len() <= LONGEST_BOUND { Some(Bound { bytes: max.to_vec(), is_exact: true }) } else {
-        // The next larger one that's still valid text.
-        let mut bytes = cut(max);
-        while bytes.last().is_some_and(|byte| *byte >= 0x7f) {
-            bytes.pop();
-        }
-        bytes.last_mut().map(|last| *last += 1).map(|()| Bound { bytes, is_exact: false })
-    };
-    Some(Written { min: Some(min), max })
-}
-

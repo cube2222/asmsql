@@ -163,7 +163,7 @@ fn random_partitions() {
             let folder = directory.0.join("out");
             let _ = fs::remove_dir_all(&folder);
             let format = *random.pick(&["csv", "parquet", "parquet"]);
-            let options = if format == "parquet" { format!(", ROW_GROUP_SIZE {}", if rows > 1000 { *random.pick(&[1000, 7001, 122_880]) } else { *random.pick(&[1, 7, 1000]) }) } else { String::new() };
+            let options = if format == "parquet" { format!(", PARQUET_VERSION {}, ROW_GROUP_SIZE {}", random.pick(&["v1", "v2"]), if rows > 1000 { *random.pick(&[1000, 7001, 122_880]) } else { *random.pick(&[1, 7, 1000]) }) } else { String::new() };
             let statement = format!("COPY ({sql}) TO '{}' (FORMAT {format}, PARTITION_BY (k){options})", folder.display());
             let context = format!("COPY_SEED={seed}: {statement}");
             let count = engine.query(&statement).unwrap_or_else(|error| panic!("{context}: {error}"));

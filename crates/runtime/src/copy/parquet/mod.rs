@@ -7,10 +7,13 @@
 //! A row group has the same number of rows everywhere but at the end of a file, wherever its rows are from. So files are good to read even if only few rows of each part
 //! of a table are left. Only if there are many partitions, and all of them together would need too much memory, some have fewer.
 
+mod bounds;
 mod columns;
+mod delta;
 mod dictionary;
 mod encode;
 mod hybrid;
+mod index;
 mod schema;
 mod snappy;
 mod thrift;
@@ -20,7 +23,7 @@ use crate::{Result, limit::Reservation, schedule::{Cancel, Stop}};
 use columns::{Column, Piece, Values};
 use compiler::{OutputColumn, ParquetOptions, Type};
 use encode::{Encoded, row_group, start_of};
-use schema::{Field, Leaf, MAGIC, RowGroup, footer};
+use schema::{Field, Leaf, MAGIC, RowGroup, end};
 use std::{mem::{replace, take}, ops::Range, sync::Arc};
 
 /// A Parquet file while it's written.
@@ -224,9 +227,9 @@ impl<'a> Written<'a> {
     fn finish(self, fields: &[Field]) -> Result<usize> {
         let mut rows = 0;
         for (number, file) in self.files.into_iter().enumerate() {
-            let Some(FileSoFar { row_groups, are_texts, .. }) = file else { continue };
+            let Some(FileSoFar { bytes, row_groups, are_texts }) = file else { continue };
             rows += row_groups.iter().map(|group| group.rows).sum::<usize>();
-            self.copy.write(number, &footer(fields, &are_texts, row_groups))?;
+            self.copy.write(number, &end(fields, &are_texts, row_groups, bytes))?;
         }
         Ok(rows)
     }
@@ -262,13 +265,13 @@ impl<'a> RowGroups<'a> {
 
     /// Encodes row groups for as long as there are some.
     fn encode(&self, stop: &Stop) -> Result<()> {
-        self.row_groups.work(stop, |task| encode(self.copy, &self.leaves, task))
+        self.row_groups.work(stop, |task| encode(self.copy, self.options, &self.leaves, task))
     }
 }
 
-fn encode<'a>(copy: &'a Copy<'a>, leaves: &[Leaf], Task { file, rows }: Task) -> Done<Written<'a>> {
+fn encode<'a>(copy: &'a Copy<'a>, options: &ParquetOptions, leaves: &[Leaf], Task { file, rows }: Task) -> Done<Written<'a>> {
     let some: Vec<(&Piece, Range<usize>)> = rows.iter().map(|(piece, rows)| (&piece.0, rows.clone())).collect();
-    let encoded = row_group(leaves, &some, copy.to.compression);
+    let encoded = row_group(leaves, &some, options, copy.to.compression);
     drop(rows);
     let bytes = encoded.bytes.capacity();
     Ok(((file, encoded, copy.memory.reserve(bytes)?), bytes))
@@ -295,10 +298,10 @@ impl Target for RowGroups<'_> {
     }
 
     fn finish(self: Box<Self>, cancel: &Cancel) -> Result<usize> {
-        let RowGroups { copy, fields, leaves, pieces, row_groups, .. } = *self;
+        let RowGroups { copy, options, fields, leaves, pieces, row_groups, .. } = *self;
         pieces.finish()?.cut_all();
         let row_groups = Arc::into_inner(row_groups).expect("whoever adds something is gone");
-        row_groups.finish(copy.threads, cancel, |task| encode(copy, &leaves, task))?.finish(&fields)
+        row_groups.finish(copy.threads, cancel, |task| encode(copy, options, &leaves, task))?.finish(&fields)
     }
 }
 

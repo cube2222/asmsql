@@ -33,7 +33,9 @@ SELECT a || ',' || csv(s) || chr(10) FROM t WHERE a > 5
 ## What's decided while the query runs, and from what
 
 - **Dictionary or not, for each column of a row group:** the number of different values. It has to be smaller, and at most a fifth of the values may be different.
+- **With `PARQUET_VERSION v2`: differences, lengths first, or split floats,** instead of a dictionary or plain values. 4,096 values from eight places are written and compressed in both ways. The new way has to save at least a sixteenth. That's not the default, because a reader without these encodings can't open the column at all.
 - **Compressed or not:** the largest page. If Snappy or zstd saves less than a sixteenth, the column stays as it is.
+- **An index of the pages or not:** it has the smallest and the largest value of each page, so others can skip some. It's left out for a column that has a `NaN`, and for intervals, which have no order. Where the pages are is always there.
 - **Text or bytes:** if a text isn't valid UTF-8, the whole column is declared as bytes, so that others can still read the file.
 
 ## What's compiled at runtime
@@ -41,7 +43,7 @@ SELECT a || ',' || csv(s) || chr(10) FROM t WHERE a > 5
 - **Lines,** as a part of the query. Texts that need quotes or escapes have kernels of their own (`text/csv.rs`, `text/json/string.rs`), which run once for each entry of a dictionary.
 - **The compressor for Snappy** (`snappy/compressor.rs`).
 
-**Plain Rust** finds dictionaries, packs bits, compresses with zstd and gzip, and writes pages and footers.
+**Plain Rust** finds dictionaries, packs bits and differences, compresses with zstd and gzip, and writes pages and footers.
 
 ## What must never break
 
@@ -52,7 +54,7 @@ SELECT a || ',' || csv(s) || chr(10) FROM t WHERE a > 5
 ## What it can't do well
 
 - **Large row groups in the file that's read:** each is a single morsel, so with 1M rows in each, threads often wait for each other.
-- **No other encodings but dictionaries,** no page index and no S3 so far.
+- **No Bloom filters and no S3 so far.**
 
 ## Where things are
 

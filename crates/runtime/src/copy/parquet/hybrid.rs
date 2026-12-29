@@ -52,6 +52,21 @@ fn pack<T: Copy + Into<u32>>(numbers: &[T], width: u32, out: &mut Vec<u8>) {
     out.resize(end, 0);
 }
 
+/// Adds numbers with so many bits each, up to 64, without saying how many there are. They have to fill whole bytes.
+pub fn pack_bits(numbers: &[u64], width: u32, out: &mut Vec<u8>) {
+    let (mut bits, mut count) = (0u128, 0);
+    for number in numbers {
+        bits |= (*number as u128) << count;
+        count += width;
+        if count >= 64 {
+            out.extend_from_slice(&(bits as u64).to_le_bytes());
+            bits >>= 64;
+            count -= 64;
+        }
+    }
+    out.extend_from_slice(&bits.to_le_bytes()[..count as usize / 8]);
+}
+
 /// How many bits the numbers below this need. At least one, because some readers don't expect 0.
 pub fn width_for(count: usize) -> u32 {
     (usize::BITS - count.saturating_sub(1).leading_zeros()).max(1)

@@ -297,6 +297,7 @@ fn stored(values: Values, ty: Type, physical: Physical) -> Values {
         (Values::Small(numbers), Type::Interval(kind)) => numbers.iter().for_each(|number| interval(parts_of_interval(*number as i64, kind))),
         (Values::Long(numbers), Type::Interval(kind)) => numbers.iter().for_each(|number| interval(parts_of_interval(*number, kind))),
         (Values::Bytes(texts), _) => texts.iter().for_each(|bytes| fixed.push(&large::from_bytes(bytes).to_be_bytes()[16 - len..])),
+        (Values::Long(numbers), _) => numbers.iter().for_each(|number| fixed.push(&(*number as i128).to_be_bytes()[16 - len..])),
         _ => unreachable!("only these have a fixed number of bytes"),
     }
     Values::Bytes(fixed)
@@ -422,7 +423,7 @@ impl Bounds {
             (Values::Long(numbers), Physical::Double) => of_floats(&mut numbers.iter().map(|bits| f64::from_bits(*bits as u64))),
             (Values::Small(numbers), _) => range(numbers.iter().copied()).map(|(min, max)| of_numbers((min as i64, max as i64))),
             (Values::Long(numbers), _) => range(numbers.iter().copied()).map(of_numbers),
-            (Values::Bytes(texts), Physical::Fixed(len)) if matches!(ty, Type::LargeDecimal { .. }) => {
+            (Values::Bytes(texts), Physical::Fixed(len)) if matches!(ty, Type::Decimal { .. } | Type::LargeDecimal { .. }) => {
                 let number = |bytes: &[u8]| bytes.iter().fold(0i128, |number, byte| number << 8 | *byte as i128) << (128 - 8 * len) >> (128 - 8 * len);
                 range(texts.iter().map(number)).map(|(min, max)| Bounds::Large { min, max })
             }

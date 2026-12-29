@@ -80,7 +80,7 @@ pub fn random_lists(number: usize, rows: usize, random: &mut Random) -> ListColu
         }
     }
     starts.push(places.len());
-    let mut values = random_column(number, places.len(), random);
+    let mut values = random_small_column(number, places.len(), random);
     let value = 2 * depth as u64;
     for (place, value_there) in places.iter_mut().zip(&mut values.values) {
         if place.1 == value {
@@ -110,16 +110,24 @@ fn add_list(outside: usize, goes_on: u64, depth: usize, len: &dyn Fn(&mut Random
     }
 }
 
+/// One without decimals that have more than 18 digits, which aren't possible yet in lists and in tables in memory.
+pub fn random_small_column(number: usize, rows: usize, random: &mut Random) -> TestColumn {
+    std::iter::repeat_with(|| random_column(number, rows, random)).find(|column| !matches!(column.ty, Type::LargeDecimal { .. })).expect("there are many others")
+}
+
 /// A column whose values and nulls change their character along the way.
 pub fn random_column(number: usize, rows: usize, random: &mut Random) -> TestColumn {
     let digits = 1 + random.below(18) as u8;
     let decimal = Type::Decimal { digits, scale: random.below(digits as usize + 1) as u8 };
-    let ty = *random.pick(&[Type::Boolean, Type::Int32, Type::Int64, Type::Date, Type::Timestamp, Type::Timestamp, Type::TimestampNs, Type::TimestampTz(Zone::utc()), Type::TimestampTzNs(Zone::utc()), Type::Time, Type::TimeNs, decimal, decimal, Type::Text, Type::Text, Type::Json]);
-    let mut texts = if ty.is_text() { random_texts(rows, random) } else { vec![] };
+    let digits = 19 + random.below(20) as u8;
+    let long_decimal = Type::LargeDecimal { digits, scale: random.below(digits as usize + 1) as u8 };
+    let ty = *random.pick(&[Type::Boolean, Type::Int32, Type::Int64, Type::Date, Type::Timestamp, Type::Timestamp, Type::TimestampNs, Type::TimestampTz(Zone::utc()), Type::TimestampTzNs(Zone::utc()), Type::Time, Type::TimeNs, decimal, decimal, long_decimal, long_decimal, Type::Text, Type::Text, Type::Json]);
+    let is_text = ty.is_string();
+    let mut texts = if is_text { random_texts(rows, random) } else { vec![] };
     if ty == Type::Json {
         texts.iter_mut().for_each(|text| *text = format!("\"{}\"", text.replace('"', "\\\"")));
     }
-    let (min, max) = if ty.is_text() { (0, texts.len() as i64 - 1) } else { limits(ty) };
+    let (min, max) = if is_text { (0, texts.len() as i64 - 1) } else { limits(ty) };
     let most_bits = 1 + random.below(ty.stored().width().min(8) * 8);
     let limits = [min, min + 1, -1, 0, 1, max - 1, max].map(|limit| limit.clamp(min, max));
     let has_limits = random.below(4) == 0;
@@ -131,13 +139,13 @@ pub fn random_column(number: usize, rows: usize, random: &mut Random) -> TestCol
         let number = |random: &mut Random| {
             let number = random.next() as i64 >> (64 - bits);
             match ty {
-                _ if ty.is_text() => number.rem_euclid(max + 1),
+                _ if is_text => number.rem_euclid(max + 1),
                 _ if has_limits && random.below(3) == 0 => *random.pick(&limits),
                 _ => number.clamp(min, max),
             }
         };
         let few = [(); 5].map(|()| number(random));
-        let (kind, null_kind, step) = (random.below(4), random.below(8), random.below(1 << bits.min(if ty.is_text() { 2 } else { 20 })) as i64);
+        let (kind, null_kind, step) = (random.below(4), random.below(8), random.below(1 << bits.min(if is_text { 2 } else { 20 })) as i64);
         let mut previous = few[0];
         let most = *random.pick(&[10, 300, 3000, 50_000]);
         for _ in 0..1 + random.below(most) {

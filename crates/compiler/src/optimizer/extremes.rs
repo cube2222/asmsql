@@ -69,7 +69,7 @@ impl Plan {
             number
         };
         // The column that has the value in question.
-        let known = |value: &Expr| only_column(value).filter(|number| has_extremes(*number));
+        let known = |value: &Expr| only_column(value).filter(|number| !value.ty.is_text() && has_extremes(*number));
         let is_searched = |aggregate: &&Aggregate| matches!(aggregate, Aggregate::Min(value) | Aggregate::Max(value) if known(value).is_none());
         let (searched, others): (Vec<&Aggregate>, Vec<&Aggregate>) = aggregates.iter().partition(is_searched);
         let mut over = |aggregate: &Aggregate| Some(match aggregate {

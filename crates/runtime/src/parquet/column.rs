@@ -216,8 +216,7 @@ impl<'a> ColumnReader<'a> {
     }
 
     fn how(&self, page: &Page) -> Opening {
-        require(page.encoding().is_for(self.physical), "a page has an encoding that isn't for its type");
-        if page.encoding() == Encoding::DeltaBytes { Opening::Whole } else { Opening::InSteps }
+        opening(self.physical, page)
     }
 
     fn values_of(&mut self, page: &Page<'a>, mut content: Content<'a>) -> Values<'a> {
@@ -431,7 +430,7 @@ pub fn code_width(content: &mut Content) -> usize {
 
 /// Puts the bytes of each value together, for decimals and times that are stored in some other way than in memory. That's rare, so
 /// there's no kernel for it. The bytes can be in the buffer, which has the result afterwards.
-fn join<'a>(bytes: &[u8], physical: Physical, buffer: &mut Buffer<u8>, memory: &ReadMemory) -> Content<'a> {
+pub fn join<'a>(bytes: &[u8], physical: Physical, buffer: &mut Buffer<u8>, memory: &ReadMemory) -> Content<'a> {
     let width = match physical {
         Physical::Int32 => 4,
         Physical::Int64 => 8,
@@ -449,8 +448,8 @@ fn join<'a>(bytes: &[u8], physical: Physical, buffer: &mut Buffer<u8>, memory: &
 }
 
 /// Turns a page of decimals with an encoding for strings into a plain one.
-fn make_plain<'a>(content: Content, encoding: Encoding, most: usize, physical: Physical, plain: &mut Buffer<u8>, buffers: &mut StringBuffers, memory: &ReadMemory) -> Content<'a> {
-    /// Real decimals have up to 18 digits.
+pub fn make_plain<'a>(content: Content, encoding: Encoding, most: usize, physical: Physical, plain: &mut Buffer<u8>, buffers: &mut StringBuffers, memory: &ReadMemory) -> Content<'a> {
+    /// Real decimals have up to 38 digits, which need 16 bytes.
     const LONGEST: usize = 1 << 10;
     let mut strings = Strings::new(encoding, content, buffers, memory);
     let mut left = strings.count();
@@ -665,6 +664,12 @@ impl Run {
         // The bytes can have more bits than a code.
         Run::Repeated { value: value & ((1 << width) - 1), count: header >> 1 }
     }
+}
+
+/// For a page with numbers.
+pub fn opening(physical: Physical, page: &Page) -> Opening {
+    require(page.encoding().is_for(physical), "a page has an encoding that isn't for its type");
+    if page.encoding() == Encoding::DeltaBytes { Opening::Whole } else { Opening::InSteps }
 }
 
 /// How to open a page.
@@ -921,32 +926,40 @@ fn convert(physical: Physical, content: &mut Content, ty: ColumnType, count: usi
         Physical::FixedBytes(size) => (Decoder::BigEndian { ty, bytes: size.min(MAX_DECIMAL_BYTES) }, size),
         Physical::Bytes => {
             for value in out.chunks_exact_mut(ty.width()).take(count) {
-                let number = content.read(|r| {
-                    let len = u32::from_le_bytes(r.bytes(4).try_into().unwrap());
-                    big_endian(r.bytes(len as usize))
-                });
+                let number = content.read(|r| big_endian(with_length(r)));
                 value.copy_from_slice(&number.to_le_bytes()[..ty.width()]);
             }
             return;
         }
     };
+    let (start, _) = packed(content, count, size, stored);
+    unsafe { decode(kernel)(start, count.div_ceil(8), null_mut(), out.as_mut_ptr()) };
+}
+
+/// Where the next `count` values are, one right after the other, and how many bytes each of them has there: at most [`MAX_DECIMAL_BYTES`], because the first ones of wider
+/// decimals are only copies of the sign. `stored` is a buffer in case they aren't in one piece.
+pub fn packed(content: &mut Content, count: usize, size: usize, stored: &mut Vec<u8>) -> (*const u8, usize) {
     let len = count * size;
     require(len <= content.len(), "a page has fewer values than it says");
-    let mut start = content.peek(1).as_ptr();
+    let start = content.peek(1).as_ptr();
     if content.peek(1).len() >= len && size <= MAX_DECIMAL_BYTES {
         content.skip(len);
-    } else {
-        stored.resize(len + PADDING, 0);
-        content.copy_to(&mut stored[..len]);
-        if size > MAX_DECIMAL_BYTES && physical != Physical::Int96 {
-            // The first bytes are only copies of the sign.
-            for i in 0..count {
-                stored.copy_within((i + 1) * size - MAX_DECIMAL_BYTES..(i + 1) * size, i * MAX_DECIMAL_BYTES);
-            }
-        }
-        start = stored.as_ptr();
+        return (start, size);
     }
-    unsafe { decode(kernel)(start, count.div_ceil(8), null_mut(), out.as_mut_ptr()) };
+    stored.resize(len + PADDING, 0);
+    content.copy_to(&mut stored[..len]);
+    if size > MAX_DECIMAL_BYTES {
+        for i in 0..count {
+            stored.copy_within((i + 1) * size - MAX_DECIMAL_BYTES..(i + 1) * size, i * MAX_DECIMAL_BYTES);
+        }
+    }
+    (stored.as_ptr(), size.min(MAX_DECIMAL_BYTES))
+}
+
+/// The bytes of a value that come after their length.
+pub fn with_length<'a>(reader: &mut Reader<'a>) -> &'a [u8] {
+    let len = u32::from_le_bytes(reader.bytes(size_of::<u32>()).try_into().expect("there are 4"));
+    reader.bytes(len as usize)
 }
 
 /// Runs a kernel on up to `groups` groups of 8 packed values, as many as there are in this piece. Returns

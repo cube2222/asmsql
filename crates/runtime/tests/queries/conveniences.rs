@@ -330,6 +330,7 @@ fn small_functions() {
         // Only what's picked can fail.
         ("SELECT if(a = 0, 'none', 'x' || 10 // a) AS a FROM (VALUES (0)) AS t (a)", "a", "none"),
         ("SELECT 0x1F AS a, 0Xff AS b, 0x7fffffffffffffff AS c, -0x10 AS d, 0b101 AS e, 0o17 AS f", "a b c d e f", "31 255 9223372036854775807 -16 5 15"),
+        ("SELECT 0x1ffffffffffffffff AS a", "a", "36893488147419103231"),
         ("SELECT -9223372036854775808 AS a, -(-9223372036854775807) AS b", "a b", "-9223372036854775808 9223372036854775807"),
         ("SELECT 1_000 AS a, 1_000.5 AS b, 0xff_ff AS c, 1_0e1 AS d", "a b c d", "1000 1000.5 65535 100.0"),
         ("SELECT a, b, FROM (VALUES (1, 2, ), ) AS t (a, b, ) GROUP BY a, b, ORDER BY a, b,", "a b", "1 2"),
@@ -348,5 +349,5 @@ fn small_functions() {
         ("SELECT id FROM a WHERE hash(s) >= 0 AND hash(k, id) % 10 BETWEEN 0 AND 9", "SELECT id FROM a"),
         ("SELECT max(hash(s)) = max(hash(t)) FROM (SELECT s, s AS t FROM a ORDER BY id)", "SELECT count(*) > 0 OR NULL FROM a"),
     ]);
-    check_errors(&[("SELECT 0x1ffffffffffffffff", "as a number with 64 bits"), ("SELECT if(1 > 0, 1)", "not supported")]);
+    check_errors(&[("SELECT if(1 > 0, 1)", "not supported")]);
 }

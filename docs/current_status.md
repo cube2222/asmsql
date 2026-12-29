@@ -16,12 +16,12 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 The machine has 8 cores and 32 GB since 2026-12-28.
 
-**Running now:** folders and compression for [`COPY TO`](workdocs/copy-to.md) (step 12), [`STRUCT` and `MAP`](workdocs/struct-and-map.md) and kernels for [large decimals](workdocs/large-decimals.md) (step 11), and the last gaps for JSON (step 10). After that come [more kinds of files](workdocs/more-files.md).
+**Running now:** zstd and gzip for [`COPY TO`](workdocs/copy-to.md), folders such as `year=2024/` and then [other kinds of files](workdocs/more-files.md) (step 12), and [`STRUCT` and `MAP`](workdocs/struct-and-map.md) and [functions over lists](workdocs/list-functions.md) (step 11).
 
 **Features come first again.** (Kuba, 2026-12-29) What failed or was far too slow in Kuba's benchmark on 32 cores, with TPC-H and TPC-DS at scale factor 100, is done. What's left of it is only about speed, and waits for step 13. The next run is on 2026-12-29 at about 21:30 UTC or later.
 
 - **TPC-H Q21 took over 120 s,** which is fixed. Joins copied a list with a number for each stored key, again for each batch of rows.
-- **TPC-H Q1 failed, and Q11 from scale factor 5 on,** because decimals only had 64 bits. Sums and everything that's calculated from them have [up to 38 digits](workdocs/large-decimals.md) now.
+- **TPC-H Q1 failed, and Q11 from scale factor 5 on,** because decimals only had 64 bits. Sums and everything that's calculated from them have up to 38 digits now.
 - **`scripts/growth.py`** compares scale factor 1 and 5, and finds nothing else in TPC-H and TPC-DS that fails or gets far too slow.
 - **TPC-DS Q95 took 6.2 s,** and 0.55 in DuckDB. That was the same mistake as in Q21. Now it's 0.36 s, and Q21 0.67 s, both faster than all others.
 - **Slower than the fastest other engine, on 32 cores,** in ms. How each of them uses the cores is in [benchmarks-large.md](benchmarks-large.md).
@@ -41,7 +41,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
 1. **The whole suite** passed at `f57100cc`, with 937 tests, on 2026-12-29. It runs again every few merges, with `ALONE=1 scripts/heavy.sh scripts/test.sh`.
 2. **The three open pieces** are done: subqueries over long lists, `LEFT JOIN`s with a condition about one side, and `CASE` with many `WHEN`s.
 3. **[Small fixes](workdocs/small-fixes.md):** the twelve confirmed ones are done. What's left is rare, or needs a design first.
-4. **One more long run of all random tests** with new seeds, for 45 minutes: `scripts/heavy.sh scripts/random_tests.py 45`. It waits until Kuba's benchmarks are done. Random subqueries now also have all kinds of joins, errors, `WITH`, window functions and `VALUES`, and the last 50,000 of them found nothing. What the tests never try is in the [small fixes](workdocs/small-fixes.md).
+4. **One more long run of all random tests** is done, on `34ac527c`. It found two valid queries that failed, which are fixed, and no wrong results. What the tests never try is in the [small fixes](workdocs/small-fixes.md).
 5. **Rename `Text` to `Bytes`,** the 16 bytes for a string, a list or JSON. That touches nearly everything, so nothing else should run meanwhile. The tests for three older fixes are a part of step 4 now: `498fd9c4` (constants in registers), `426fc2cc` (casting text to decimals) and `903423c6` (conditions with text functions over several tables).
 6. **A full benchmark.** On the new machine, DuckDB and DataFusion have to be measured again first, which takes over an hour. These points are left for it:
    - How fast is `array_agg(DISTINCT x)`? The queries are in `local/experiments/lists/distinct.sql`.
@@ -59,8 +59,8 @@ The machine has 8 cores and 32 GB since 2026-12-28.
     - Aggregates are done: `arg_max`, `first`, `bool_and`, quantiles, `mode`, `corr`, bits and approximate counts, and "the latest row for each customer" with `row_number() = 1` or `DISTINCT ON` is a grouping now. Rare ones are left, such as `histogram`, `skewness`, `approx_top_k`, and quantiles in sliding frames.
     - Conveniences are done: names from the same `SELECT`, `SELECT * EXCLUDE`, `COLUMNS`, `GROUP BY ALL`, `generate_series`, `filename`, several statements in one call, views, `DESCRIBE`, and `EXPLAIN` in words.
     - Joins by time are done: as-of joins, periods that overlap, and totals for each point in time, such as how many sessions were active in each minute. All of them also work by text. In our measurements, most took between a quarter and a fiftieth of DuckDB's CPU time. They're in our benchmark as `periods`. What's left is in the [notes on joins](research/20261228-joins-and-subqueries.md).
-    - JSON: `unnest` for arrays, paths with wildcards, making JSON, whole rows, and what people from PostgreSQL write, such as `jsonb_to_recordset` and `@>`. Being built: changing values, and `ARRAY(SELECT ...)`. Reading each array [only once](workdocs/json-arrays.md) waits for step 13.
-11. **The missing types:** unsigned and small integers and operators for bits are done. (Kuba) Then the [rest of the large decimals](workdocs/large-decimals.md), which are kernels for calculations with them, and Parquet columns with more than 18 digits, then [`STRUCT` and `MAP`](workdocs/struct-and-map.md), and [functions over lists](workdocs/list-functions.md), also with functions in them, such as `list_transform`.
+    - JSON is done: `unnest` for arrays, paths with wildcards and conditions, making and changing JSON, whole rows, `ARRAY(SELECT ...)`, and what people from PostgreSQL write, such as `jsonb_to_recordset`, `jsonb_set` and `@>`. Left are `json_structure` and `json_tree`. Changing values and conditions in paths are plain Rust so far, and their kernels wait for step 13, like reading each array [only once](workdocs/json-arrays.md).
+11. **The missing types:** unsigned and small integers and operators for bits are done. (Kuba) So are large decimals, with kernels for calculations and in Parquet files. Being built: [`STRUCT` and `MAP`](workdocs/struct-and-map.md), and [functions over lists](workdocs/list-functions.md), also with functions in them, such as `list_transform`.
 
     **Then look for more differences where all other engines agree, and we do something else,** and fix them. (Kuba) Decimals with more than 18 digits are one that we only found through a benchmark. In [our notes](sql-semantics.md), there are only five others, where we just support more. So it's about what nobody has tried yet:
     - All functions, operators, casts and aggregates, with values at their limits: the largest and smallest numbers of each type, many digits, null, `NaN`, empty texts, lists and tables, and dates far away.
@@ -68,16 +68,17 @@ The machine has 8 cores and 32 GB since 2026-12-28.
     - Features that all three have and we don't.
     - A script tries them in all four engines, such as `scripts/semantics/compare.py`, and only shows where the others agree and we don't. Where we differ on purpose, it says why.
 12. **Files in and out:**
-    - [`COPY TO`](workdocs/copy-to.md) for Parquet, CSV and JSON, on all cores and with generated code, works. Being built: a folder for each value of a column, and zstd and gzip.
+    - [`COPY TO`](workdocs/copy-to.md) for Parquet, CSV and JSON, on all cores and with generated code, works, also with a folder for each value of a column. Being built: zstd and gzip.
     - [More kinds of files](workdocs/more-files.md): compressed CSV and JSON, folders such as `year=2024/`, JSON files with one large array, and planning queries over many S3 files with only a few of them, so that a `LIMIT` starts right away.
 13. **Faster and larger:**
     - First profile a few queries in DuckDB, DataFusion and ours, to know where our lead comes from and what's left. One of them is how many sessions are active in each minute, where DuckDB took 2,305 ms and we 267, before joins with two inequalities got faster. It's in `local/experiments/asof/queries.sql`. (Kuba)
-    - [Reading each array in JSON only once](workdocs/json-arrays.md), which takes up to two thirds of the time today.
+    - [Reading each array in JSON only once](workdocs/json-arrays.md), which takes up to two thirds of the time today. Conditions in paths and changing values get generated code with that, because they're plain Rust so far, and slower than in DuckDB.
     - [Several threads for one row group](workdocs/parts-of-row-groups.md), for queries that find few rows.
     - Find out why grouping many different values hardly gets faster from 16 to 32 cores.
     - Run independent parts of a statement at the same time. The planner can already hand out several, but `run_program` in `runtime/src/program.rs` runs one after the other. First measure how often threads have nothing to do because of that.
     - Use the approach of the [FNV project](research/20261228-generating-code.md#lessons-from-the-fnv-project) on a kernel that waits for its own results, once profiling shows which one.
     - Read a table only once for several subqueries.
+    - Count the rows of each side before a join, if only the groups by its key are needed: `SELECT k, count(*) FROM q JOIN q AS r USING (k) GROUP BY k` with 9 different keys has 44 billion pairs. It took over 60 s, and 0.07 in DuckDB. The same goes for sums.
     - Try to merge all filters into one kernel.
     - Spill to disk behind a flag, and benchmark on data that's larger than memory, such as the New York taxi dataset.
 

@@ -30,7 +30,7 @@ pub enum ExprKind {
     /// is null. See [`Expr::parsed`].
     Parsed { value: Box<Expr>, error: Box<Expr> },
     Constant(i64),
-    /// A decimal constant that needs more than 64 bits, but has the type of the others. Only the front end has these, and only for the values of subqueries. The planner puts a
+    /// A decimal constant that needs more than 64 bits, but has the type of the others. Only the front end has these. The planner puts a
     /// [large decimal](crate::large) in its place before anything else looks at it.
     LargeConstant(i128),
     /// A constant that is text. As for a column, this also stands for the first of its two numbers.
@@ -531,6 +531,11 @@ impl Expr {
 
     pub fn of_float(function: FloatFunction, value: Expr) -> Expr {
         Expr { ty: value.ty, kind: ExprKind::OfFloat { function, value: Box::new(value) } }
+    }
+
+    /// A float with 64 bits, for one that can have 32.
+    pub fn convert_to_double(self) -> Expr {
+        if self.ty == Type::Float64 { self } else { self.convert(Type::Float64) }
     }
 
     pub fn convert(self, ty: Type) -> Expr {

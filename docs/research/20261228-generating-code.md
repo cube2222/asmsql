@@ -233,6 +233,44 @@ Graviton5 with 8 cores, TPC-H at scale factor 1, the best of five in turns with 
 
 `hash` runs with SIMD in the pipeline, with the hash that groups use, and `md5` has a kernel of its own. For all lines of TPC-H, measured in the same way: `max(md5(l_comment))` takes 158 ms, and 250 in DuckDB. `max(hash(...))` takes 9.5 against 21 ms for a number, 19 against 42 for three of them, and 24 against 71 for `l_comment`.
 
+## Decimals with 128 bits
+
+Decimals that need more than 64 bits are [stored like a text](../architecture/overview.md#what-a-value-looks-like), and calculated as a pair of registers. At first, plain Rust did that, one row at a time. Now there are kernels (`large/kernel.rs`). What each function costs, in ns of CPU time per row, for the totals of 1.5M groups (Graviton5 with 8 cores, 2026-12-29):
+
+| | Plain Rust | Generated | DuckDB |
+|---|---|---|---|
+| `total * 2` | 68 | 10 | 5 |
+| `total + total` | 73 | 7 | 4 |
+| `total / 3`, a float | 22 | 5 | 4 |
+| `round(total, 1)` | 255 | 11 | 156 |
+| `sum(total)` | 63 | 7 | less than 1 |
+| `total::VARCHAR` | 85 | 19 | 177 |
+
+DuckDB is faster for the simple ones, because its vectors have 128 bits. Ours are packed and unpacked for each function. The whole query still takes 0.4 times its CPU time.
+
+A Parquet file with 10M rows, where `a` has up to 23 digits and `b` fits in 64 bits, although its type has 38 digits, in ms of CPU time:
+
+| | DuckDB | Ours |
+|---|---|---|
+| `sum(a), avg(a)` | 208 | 131 |
+| `sum(b)` | 228 | 89 |
+| `sum(a), max(a)` for 1,000 groups | 299 | 188 |
+| `count(*) WHERE a > 100000000000` | 207 | 89 |
+| `max(a * 2 + 1)` | 224 | 219 |
+| `max(a / 3)` | 4,824 | 124 |
+| `max(round(a, 1))` | 2,873 | 192 |
+| `max(length(a::VARCHAR))` | 3,064 | 314 |
+| A text to `DECIMAL(38, 2)` | 607 | 256 |
+| A float to `DECIMAL(38, 2)` | 205 | 55 |
+
+- **Nearly all numbers have 12 bytes,** so these go through without any branch that depends on the number. Everything else has blocks of its own, which come back to the same calculation.
+- **Dividing by a constant** multiplies with its inverse, in [two steps with 64 bits each](https://gmplib.org/~tege/division-paper.pdf). That's also how such a number is printed.
+- **The closest float** comes from the same division: it goes on until 61 bits are certain, and a last bit says whether anything is left. So it's only rounded once. Before, larger numbers were printed and read again.
+- **Rounding is a single function.** The front end writes `x / 10 + x % 10 * 2 / 10` with whole numbers, which is five of them.
+- **Several constants are added up first.** A `UBIGINT` is stored as the number minus 2^63, so `u + 1` adds two of them. `min(u + 0)` for 12M rows took 1.6 s of CPU time in plain Rust, 0.27 with a kernel for each step, and 0.16 with a single one.
+- **What fits in 64 bits is as fast as before:** TPC-H takes 0.99 times the CPU time, and TPC-DS 1.00.
+- **Sums with 128 bits hardly cost more than those with 64,** also for many groups: 98 instead of 93 ms for 1.5M groups, and 93 instead of 87 for 200,000. A sum gets 128 bits if the whole table could need them, even if each group only has a few rows. Starting with 64 bits there, and running again if one doesn't fit, would save about 6%. So we don't.
+
 ## Patterns that are calculated
 
 Such as `path NOT LIKE '%,' || id || ',%'`, or `s ~ p` with a pattern from another table. Of the 4,717 SQLStorm queries that we may read, 17 have such a `LIKE`. All of them look for a value of another table anywhere in a text. None uses `~`. We finish 16 of the 17, and the last one isn't supported because of its recursion.

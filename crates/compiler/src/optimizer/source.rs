@@ -16,6 +16,8 @@ pub struct Source {
     pub is_slow: bool,
     /// Whether it can be read several times, and returns the same rows each time.
     pub is_repeatable: bool,
+    /// Whether decimals with more than 18 digits can need 128 bits. Tables in memory only have small ones.
+    pub has_large_decimals: bool,
     /// If it has a single row, its values. Only if these can be used as constants.
     pub row: Option<Vec<Expr>>,
 }
@@ -29,7 +31,7 @@ impl Source {
 
 impl Default for Source {
     fn default() -> Self {
-        Source { name: String::new(), columns: vec![], hidden: 0, is_slow: false, is_repeatable: true, row: None }
+        Source { name: String::new(), columns: vec![], hidden: 0, is_slow: false, is_repeatable: true, has_large_decimals: false, row: None }
     }
 }
 

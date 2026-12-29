@@ -34,7 +34,8 @@ impl Physical {
             Type::Float64 => Physical::Double,
             Type::Text | Type::Json => Physical::Bytes,
             Type::Interval(_) => Physical::Fixed(12),
-            Type::LargeDecimal { digits, .. } => Physical::Fixed(bytes_for(digits)),
+            // Files can't have them as numbers with 64 bits, also if all of them would fit.
+            Type::Decimal { digits: digits @ 19.., .. } | Type::LargeDecimal { digits, .. } => Physical::Fixed(bytes_for(digits)),
             Type::List(of) => Physical::of(*of),
             _ => Physical::Int64,
         }

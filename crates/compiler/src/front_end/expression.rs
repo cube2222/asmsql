@@ -946,6 +946,9 @@ pub fn one_of_constants(value: Expr, list: &[&ast::Expr], scope: &mut dyn Scope)
         };
         let constant = intervals::key(constant);
         let comparable = constant.ty == value.ty || types::is_exact_number(constant.ty) && types::is_exact_number(value.ty);
+        if comparable && let Some(number) = constant.large_constant() {
+            return Ok(Some((number, types::scale(constant.ty))));
+        }
         match types::constant(&constant) {
             // It's left out if no value can be the same.
             Some(number) if types::is_moment(constant.ty) && types::is_moment(value.ty) => Ok(types::same_moment(number, constant.ty.without_zone(), value.ty.without_zone()).map(|number| (number, 0))),
@@ -986,19 +989,23 @@ fn literal(expr: &ast::Expr, value: &ast::Value) -> Result<Expr> {
 }
 
 fn number(text: &str) -> Option<Expr> {
-    if text.contains(['e', 'E']) {
+    let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
+    let digits = whole.trim_start_matches('0').len() + fraction.len();
+    // With more digits than a decimal can have, it's a float, as in DuckDB.
+    if text.contains(['e', 'E']) || digits > types::MAX_DIGITS as usize {
         return Some(types::float(text.parse().ok()?, Type::Float64));
     }
-    let Some((whole, fraction)) = text.split_once('.') else {
+    if !text.contains('.') {
         let value: i128 = text.parse().ok()?;
-        return match i64::try_from(value) {
-            Ok(value) => Some(Expr::constant(value, if i32::try_from(value).is_ok() { Type::Int32 } else { Type::Int64 })),
-            Err(_) => u64::try_from(value).ok().map(unsigned::known),
-        };
-    };
-    let digits = u8::try_from(whole.len() + fraction.len()).ok().filter(|digits| *digits <= types::MAX_DIGITS)?;
-    let ty = Type::Decimal { digits, scale: fraction.len() as u8 };
-    Some(Expr::constant(format!("{whole}{fraction}").parse().ok()?, ty))
+        if let Ok(value) = i64::try_from(value) {
+            return Some(Expr::constant(value, if i32::try_from(value).is_ok() { Type::Int32 } else { Type::Int64 }));
+        }
+        if let Ok(value) = u64::try_from(value) {
+            return Some(unsigned::known(value));
+        }
+    }
+    let ty = Type::Decimal { digits: (whole.len() + fraction.len()).min(types::MAX_DIGITS as usize) as u8, scale: fraction.len() as u8 };
+    Some(Expr::decimal(format!("{whole}{fraction}").parse().ok()?, ty))
 }
 
 /// A literal integer of any size, because a constant in a comparison doesn't have to fit in the other
@@ -1034,6 +1041,9 @@ pub fn literal_of(text: &ast::Value, ty: Type) -> Result<Expr> {
     let ast::Value::SingleQuotedString(text) = text else { return unsupported(format!("`{text}` as a {ty}")) };
     if intervals::is_interval(ty) {
         return intervals::constant(text)?.value();
+    }
+    if let Some(number) = types::long_decimal(text.as_bytes(), ty) {
+        return Ok(number);
     }
     parse_text(text.as_bytes(), ty).map(|value| Expr::constant(value, ty)).ok_or_else(|| Error::NotConverted(cannot_convert(text.as_bytes(), ty)))
 }

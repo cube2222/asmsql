@@ -12,7 +12,7 @@ pub(crate) mod dates;
 pub mod json;
 mod nulls;
 pub(crate) mod numbers;
-mod parse;
+pub(crate) mod parse;
 
 pub use nulls::NullsFn;
 pub use parse::{Guess, has_zone, parse};

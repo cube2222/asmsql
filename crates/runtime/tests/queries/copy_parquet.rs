@@ -1,6 +1,6 @@
 //! Parquet files from `COPY ... TO`, read again by us, by DuckDB and by PyArrow.
 
-use crate::{common::*, conveniences::check_errors_of, memory::table, random_columns::{random_column, random_lists}};
+use crate::{common::*, conveniences::check_errors_of, memory::table, random_columns::{random_lists, random_small_column}};
 use runtime::{CopyOptions, Engine, MemoryColumn, MemoryTable, Options, Type};
 use std::{fs, path::{Path, PathBuf}, process::Command};
 
@@ -124,7 +124,7 @@ fn random_files_from_copy() {
         let random = &mut Random(seed);
         let rows = *random.pick(&[1, 100, 5000, 30_000, 150_000]);
         let mut columns = vec![TestColumn::new("id", Type::Int64, (0..rows as i64).map(Some).collect(), false)];
-        columns.extend((0..1 + random.below(6)).map(|number| random_column(number, rows, random)));
+        columns.extend((0..1 + random.below(6)).map(|number| random_small_column(number, rows, random)));
         let (bits, few) = (random.below(64), random.below(3) == 0);
         let mut unsigned = |row: usize| if few { row as i64 / 100 } else { random.next() as i64 >> bits };
         columns.push(TestColumn::new("random_unsigned", Type::UInt64, (0..rows).map(|row| (row % 9 != 4).then(|| unsigned(row))).collect(), true));
@@ -142,7 +142,8 @@ fn random_files_from_copy() {
             "SELECT * FROM l".to_string(),
             format!("SELECT {one}, id FROM t WHERE id % 7 = 3 OR id < {some} LIMIT {} OFFSET {}", random.below(rows + 1), random.below(rows + 1)),
             format!("SELECT id, {one} FROM t ORDER BY id % 100, id"),
-            format!("SELECT id, id % 1000 * INTERVAL '1 hour' AS h, id * INTERVAL '1 month 2 days' AS i, (id - 100)::DECIMAL(38, 5) / 7 AS d, (id - 5)::DECIMAL(25, 3) AS e FROM t WHERE {one} IS NOT NULL"),
+            format!("SELECT id, (id - 100)::DECIMAL(30, 5) * 12345678901234567 AS d, (id - 5)::DECIMAL(25, 3) AS e, (id % 50)::DECIMAL(20, 0) * 1000000000000000000 AS f FROM t WHERE {one} IS NOT NULL"),
+            format!("SELECT id, id % 1000 * INTERVAL '1 hour' AS h, id * INTERVAL '1 month 2 days' AS i FROM t WHERE {one} IS NOT NULL"),
         ];
         for (number, sql) in copied.iter().enumerate() {
             let path = directory.0.join(format!("{seed}-{number}.parquet"));
@@ -150,8 +151,8 @@ fn random_files_from_copy() {
             let expected = engine.query(sql).unwrap();
             let context = format!("COPY_SEED={seed}: {sql} {options}");
             let file = format!("SELECT * FROM '{}'", path.display());
-            // Our reader doesn't have these types yet.
-            if number < 4 {
+            // Our reader doesn't have intervals yet.
+            if number < 5 {
                 let ours = engine.query(&file).unwrap_or_else(|error| panic!("{context}: {error}"));
                 assert!(cells(&ours) == cells(&expected), "{context}: we read something else");
                 for_pyarrow.push((path.clone(), cells(&expected)));

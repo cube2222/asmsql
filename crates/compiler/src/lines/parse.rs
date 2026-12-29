@@ -73,6 +73,11 @@ pub(crate) fn moment(text: &str, ty: Type) -> Option<i64> {
 /// The closest integer to a number that can have a point and an exponent, after moving the point by this many digits. If two are equally
 /// close, it's the even one, or the one that is further away from 0.
 pub(crate) fn whole_number(text: &[u8], scale: u8, to_even: bool) -> Option<i64> {
+    wide_number(text, scale, to_even, 1 << 64).and_then(|number| i64::try_from(number).ok())
+}
+
+/// The same with up to 128 bits. `None` as well if it's much larger than `most`.
+pub(crate) fn wide_number(text: &[u8], scale: u8, to_even: bool, most: i128) -> Option<i128> {
     let (negative, text) = match text {
         [b'-', rest @ ..] => (true, rest),
         [b'+', rest @ ..] => (false, rest),
@@ -92,8 +97,8 @@ pub(crate) fn whole_number(text: &[u8], scale: u8, to_even: bool) -> Option<i64>
     let kept = whole.len() as i64 + exponent as i64 + scale as i64;
     let mut number = 0i128;
     for (_, digit) in (0..kept).zip(digits()) {
-        number = number * 10 + (digit - b'0') as i128;
-        if number > 1 << 64 {
+        number = number.checked_mul(10)?.checked_add((digit - b'0') as i128)?;
+        if number > most {
             return None;
         }
     }
@@ -101,8 +106,8 @@ pub(crate) fn whole_number(text: &[u8], scale: u8, to_even: bool) -> Option<i64>
         if number == 0 {
             break;
         }
-        number *= 10;
-        if number > 1 << 64 {
+        number = number.checked_mul(10)?;
+        if number > most {
             return None;
         }
     }
@@ -112,7 +117,7 @@ pub(crate) fn whole_number(text: &[u8], scale: u8, to_even: bool) -> Option<i64>
         let is_more = rest.any(|digit| *digit != b'0');
         number += (first > 5 || first == 5 && (is_more || !to_even || number % 2 == 1)) as i128;
     }
-    i64::try_from(if negative { -number } else { number }).ok()
+    Some(if negative { -number } else { number })
 }
 
 /// Whether a timestamp says how far it is from UTC.

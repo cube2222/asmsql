@@ -86,7 +86,8 @@ impl Planner<'_> {
         // If something can't be calculated from the larger values, larger sums alone may still be enough.
         let enlarged = [false, true].into_iter().find_map(|only_sums| {
             let deciding = Deciding { known, rows: rows as u128, overflowed: self.states[number].overflowed, all: self.options.only_large_decimals, only_sums, is_changed: Cell::new(false) };
-            plan.enlarged(plan.source().clone(), Changed::new(), Some(&deciding)).map(|enlarged| (enlarged, deciding.is_changed.get()))
+            let (source, changed) = plan.source_with_types_of(&HashMap::new(), Some(&deciding))?;
+            plan.enlarged(source, changed, Some(&deciding)).map(|enlarged| (enlarged, deciding.is_changed.get()))
         });
         if let Some((_, false)) = enlarged {
             return false;
@@ -108,19 +109,33 @@ impl Planner<'_> {
         is_new && self.enlarge_decimals(number)
     }
 
-    /// For a new program, before anything else looks at it. See [`ExprKind::LargeConstant`].
-    pub(super) fn enlarge_constants(&mut self) -> Result<()> {
-        if self.known.values.values().all(|value| value.large_constant().is_none()) {
-            return Ok(());
-        }
+    /// For a new program, before anything else looks at it: [constants](ExprKind::LargeConstant) and [other values](Expr::as_small) that need 128 bits, and the columns of files
+    /// that can need them.
+    pub(super) fn enlarge_inputs(&mut self) -> Result<()> {
         for number in self.order() {
-            let plan = &self.program.queries[number].plan;
-            let is_large = |expr: &Expr| matches!(expr.kind, ExprKind::LargeConstant(_));
-            let exprs = plan.exprs().into_iter().chain(plan.tables().into_iter().flat_map(|(origin, _)| origin.exprs()));
-            if exprs.into_iter().any(|expr| !expr.find(is_large).is_empty()) {
-                if !plan.with_types_of(&HashMap::new()).is_some_and(|(plan, types)| self.set_plan_with_types(number, plan, types)) {
-                    return Err(Error::Unsupported("calculating this with the value of a subquery that needs more than 64 bits".into()));
+            let mut plan = self.program.queries[number].plan.clone();
+            let mut exprs = plan.exprs().into_iter().chain(plan.tables().into_iter().flat_map(|(origin, _)| origin.exprs()));
+            let mut has_large = exprs.any(|expr| !expr.find(is_large_value).is_empty());
+            let mut is_changed = has_large;
+            plan.tables_mut().into_iter().for_each(|(origin, facts)| origin.for_each(facts, &mut |origin, facts| {
+                if !matches!(origin, Origin::Table(table) if self.sources[*table].has_large_decimals) {
+                    return;
                 }
+                for column in facts.columns.iter_mut().filter(|column| column.ty.can_be_large()) {
+                    // That's what the statistics say, or there are none.
+                    let is_large = column.bounds.min == i64::MIN || column.bounds.max == i64::MAX;
+                    if is_large || self.options.only_large_decimals {
+                        column.become_large();
+                        (has_large, is_changed) = (has_large || is_large, true);
+                    }
+                }
+            }));
+            if !is_changed {
+                continue;
+            }
+            let is_possible = plan.with_types_of(&HashMap::new()).is_some_and(|(plan, types)| self.set_plan_with_types(number, plan, types));
+            if !is_possible && has_large {
+                return Err(Error::Unsupported("calculating this with a decimal that needs more than 64 bits".into()));
             }
         }
         Ok(())
@@ -192,12 +207,13 @@ impl Planner<'_> {
 }
 
 impl Origin {
-    /// Takes over the types of the queries that it reads. Returns which columns have another one than before, or `None` if something in it isn't possible with large decimals yet.
-    fn take_types_of(&mut self, facts: &mut Facts, queries: &HashMap<usize, Types>) -> Option<Types> {
+    /// Takes over the types of the queries that it reads. With `deciding`, what's calculated in it can also turn out to need 128 bits. Returns which columns have another type than
+    /// before, or `None` if something in it isn't possible with large decimals yet.
+    fn take_types_of(&mut self, facts: &mut Facts, queries: &HashMap<usize, Types>, deciding: Option<&Deciding>) -> Option<Types> {
         let types = match self {
             Origin::Query(query) => queries.get(query).cloned().unwrap_or_default(),
             Origin::Union { sides, .. } => {
-                sides.iter_mut().try_for_each(|side| side.take_types_of(queries, &mut []))?;
+                sides.iter_mut().try_for_each(|side| side.take_types_of(queries, &mut [], deciding))?;
                 // If one of the sides has a large one, all of them do.
                 let mut types = Types::new();
                 for (number, column) in facts.columns.iter().enumerate() {
@@ -209,10 +225,12 @@ impl Origin {
                 types
             }
             Origin::Unnested(of) => {
-                of.side.take_types_of(queries, &mut of.lists)?;
+                of.side.take_types_of(queries, &mut of.lists, deciding)?;
                 let own = of.side.columns.iter().zip(&facts.columns).enumerate();
                 own.filter(|(_, (column, before))| column.ty.is_large() && !before.ty.is_large()).map(|(number, (column, _))| (number, column.ty)).collect()
             }
+            // These are known from the start.
+            Origin::Table(_) => facts.columns.iter().enumerate().filter(|(_, column)| column.ty.is_large()).map(|(number, column)| (number, column.ty)).collect(),
             _ if self.queries().iter().any(|query| queries.get(query).is_some_and(|types| !types.is_empty())) => return None,
             _ => Types::new(),
         };
@@ -224,11 +242,20 @@ impl Origin {
     }
 }
 
+impl Column {
+    fn become_large(&mut self) {
+        self.ty = Type::LargeDecimal { digits: 38, scale: self.ty.scale() };
+        self.bounds = Bounds { nullable: self.bounds.nullable, ..Bounds::ANY };
+    }
+}
+
 impl Side {
     /// `others` are about the same table.
-    fn take_types_of(&mut self, queries: &HashMap<usize, Types>, others: &mut [Expr]) -> Option<()> {
-        let changed = columns_with(self.origin.take_types_of(&mut self.facts, queries)?, 0);
-        let enlarging = Enlarging::new(&changed);
+    fn take_types_of(&mut self, queries: &HashMap<usize, Types>, others: &mut [Expr], deciding: Option<&Deciding>) -> Option<()> {
+        let changed = columns_with(self.origin.take_types_of(&mut self.facts, queries, deciding)?, 0);
+        let rows = self.facts.most_rows as u128;
+        let sizes = self.facts.columns.iter().map(|column| Some(Size::within(column.bounds, column.ty, rows))).collect();
+        let enlarging = Enlarging { sizes, rows, deciding, ..Enlarging::new(&changed) };
         self.columns.iter_mut().chain(&mut self.filter).chain(others).for_each(|expr| *expr = enlarging.expression(expr));
         (!enlarging.failed.get()).then_some(())
     }
@@ -260,16 +287,23 @@ impl Plan {
             Plan::Window { functions, .. } => functions.iter().any(|function| matches!(&function.value, WindowValue::Aggregate(aggregate, _) if is_sum(aggregate))),
             _ => false,
         };
-        self.operators().into_iter().any(has_sum) || self.exprs().into_iter().any(is_calculated)
+        let mut in_tables = self.tables().into_iter().flat_map(|(origin, _)| origin.exprs());
+        self.operators().into_iter().any(has_sum) || self.exprs().into_iter().any(is_calculated) || in_tables.any(is_calculated)
     }
 
     /// The same if some columns of other queries have another type than before.
     fn with_types_of(&self, queries: &HashMap<usize, Types>) -> Option<(Plan, Types)> {
+        let (source, changed) = self.source_with_types_of(queries, None)?;
+        self.enlarged(source, changed, None)
+    }
+
+    /// Only its tables, and what stands for their columns now.
+    fn source_with_types_of(&self, queries: &HashMap<usize, Types>, deciding: Option<&Deciding>) -> Option<(Plan, Changed)> {
         let (mut source, mut changed) = (self.source().clone(), Changed::new());
         for ((origin, facts), columns) in source.tables_mut().into_iter().zip(self.columns_of_tables()) {
-            changed.extend(columns_with(origin.take_types_of(facts, queries)?, columns.start));
+            changed.extend(columns_with(origin.take_types_of(facts, queries, deciding)?, columns.start));
         }
-        self.enlarged(source, changed, None)
+        Some((source, changed))
     }
 
     /// Puts its operators over this source, some of whose columns are something else now. If something can need 128 bits, that's changed as well, and all types that depend on it.
@@ -475,8 +509,16 @@ fn can_overflow(expr: &Expr) -> bool {
         ExprKind::Arithmetic { op: Arithmetic::Add | Arithmetic::Subtract | Arithmetic::Multiply, left, right } => {
             expr.ty.can_be_large() || expr.ty == Type::Int64 && (left.ty.can_be_large() || right.ty.can_be_large())
         }
+        // From a text or a float.
+        ExprKind::Parsed { value, .. } => expr.ty.can_be_large() && value.unparsed().is_some(),
+        ExprKind::Convert(value) => expr.ty.can_be_large() && value.ty.is_float(),
         _ => false,
     }
+}
+
+/// What [`Planner::enlarge_inputs`] looks for.
+fn is_large_value(expr: &Expr) -> bool {
+    matches!(expr.kind, ExprKind::LargeConstant(_)) || !expr.ty.is_large() && matches!(&expr.kind, ExprKind::Cast(value) if value.ty.is_large())
 }
 
 /// Changes the expressions of an operator.
@@ -572,9 +614,10 @@ impl<'a> Enlarging<'a> {
 
     /// The same as a part of a calculation. There, a whole number can become a large decimal without digits after the point, because the front end uses some in between.
     fn number(&self, expr: &Expr) -> Expr {
-        match expr.kind {
-            ExprKind::Column(number) => return self.changed.get(&number).cloned().unwrap_or_else(|| expr.clone()),
-            ExprKind::LargeConstant(number) => return Expr::of_large_constant(number, expr.ty.scale()),
+        match &expr.kind {
+            ExprKind::Column(number) => return self.changed.get(number).cloned().unwrap_or_else(|| expr.clone()),
+            ExprKind::LargeConstant(number) => return Expr::of_large_constant(*number, expr.ty.scale()),
+            ExprKind::Cast(value) if is_large_value(expr) => return self.number(value),
             _ => {}
         }
         let is_calculated = matches!(
@@ -588,6 +631,18 @@ impl<'a> Enlarging<'a> {
             return expr.clone();
         }
         self.changes(needs_more);
+        match &expr.kind {
+            // The kernels for small ones say which text can't be converted, and they're faster. So that's only for a second try.
+            ExprKind::Parsed { value, .. } if needs_more && let Some(text) = value.unparsed() => return Expr::text_to_large(text.clone(), expr.ty, false),
+            ExprKind::Convert(_) if needs_more => return Expr::float_to_large(parts[0].clone().convert_to_double(), expr.ty, false),
+            _ if let Some((value, divisor)) = expr.as_rounded() => {
+                let value = self.number(value);
+                if value.ty.is_large() {
+                    return value.large_rounded(divisor, expr.ty.scale());
+                }
+            }
+            _ => {}
+        }
         let is_new = |part: &Expr, before: &Expr| part.ty.is_large() && !before.ty.is_large();
         let has_new = parts.iter().zip(&before).any(|(part, before)| is_new(part, before));
         let is_number = matches!(expr.ty, Type::Int32 | Type::Int64 | Type::Decimal { .. });

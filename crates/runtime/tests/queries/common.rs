@@ -117,11 +117,19 @@ impl Random {
 pub struct TestColumn {
     pub name: String,
     pub ty: Type,
-    /// The numbers that stand for them. If it's text, they are positions in `texts`.
+    /// The numbers that stand for them. If it's text, they are positions in `texts`, and for a decimal with more than 18 digits, see [`long`].
     pub values: Vec<Option<i64>>,
     pub texts: Vec<String>,
     /// Whether to declare it as nullable, not whether it has nulls.
     pub nullable: bool,
+}
+
+/// The value of a decimal with more than 18 digits, in the order of the numbers that stand for them. Small ones are the same, so that some columns fit in 64 bits.
+pub fn long(number: i64, digits: u8) -> i128 {
+    const SMALL: i128 = 1 << 40;
+    let (size, more) = ((number as i128).abs(), 10i128.pow(digits as u32 - 18));
+    let beyond = (size - SMALL).max(0);
+    (size.min(SMALL) + beyond * more + beyond % more) * number.signum() as i128
 }
 
 /// The smallest and largest value that a column of this type can have in our tests.
@@ -136,6 +144,7 @@ pub fn limits(ty: Type) -> (i64, i64) {
         Type::Time => (0, DAY),
         Type::TimeNs => (0, 1000 * DAY),
         Type::Decimal { digits, .. } => (1 - 10i64.pow(digits as u32), 10i64.pow(digits as u32) - 1),
+        Type::LargeDecimal { .. } => limits(Type::Decimal { digits: 18, scale: 0 }),
         _ => (ty.stored().min(), ty.stored().max()),
     }
 }
@@ -226,6 +235,9 @@ fn random_float(kind: &str, row: usize, ty: Type, random: &mut Random) -> i64 {
 
 /// A constant in SQL, from the number that is stored for it. Not for text.
 pub fn constant(number: i64, ty: Type) -> String {
+    if let Type::LargeDecimal { digits, scale } = ty {
+        return Value::LargeDecimal(long(number, digits), scale).to_string();
+    }
     let value = Value::new(number, ty);
     match ty {
         Type::Date => format!("DATE '{value}'"),
@@ -251,7 +263,11 @@ impl TestColumn {
     }
 
     pub fn value(&self, row: usize) -> Option<Value<'_>> {
-        self.values[row].map(|number| if self.ty.is_text() { Value::Text(self.texts[number as usize].as_bytes()) } else { Value::new(number, self.ty) })
+        self.values[row].map(|number| match self.ty {
+            Type::LargeDecimal { digits, scale } => Value::LargeDecimal(long(number, digits), scale),
+            ty if ty.is_text() => Value::Text(self.texts[number as usize].as_bytes()),
+            ty => Value::new(number, ty),
+        })
     }
 
     /// A constant that occurs in the column, if possible.
@@ -284,8 +300,12 @@ impl TestColumn {
     /// Something to calculate with the column, and its type.
     pub fn aggregate(&self, random: &mut Random) -> (String, Type) {
         let name = &self.name;
-        let can_add = !(self.ty.is_float() && name.starts_with("extreme") || matches!(self.ty.without_zone(), Type::Text | Type::Date | Type::Timestamp | Type::TimestampNs | Type::Time | Type::TimeNs));
+        // DuckDB can't have more than 38 digits either.
+        let is_long = matches!(self.ty, Type::LargeDecimal { digits: 34.., .. });
+        let can_add = !(is_long || self.ty.is_float() && name.starts_with("extreme") || matches!(self.ty.without_zone(), Type::Text | Type::Date | Type::Timestamp | Type::TimestampNs | Type::Time | Type::TimeNs));
         match random.below(14) {
+            // These aren't possible yet.
+            10 | 11 if matches!(self.ty, Type::LargeDecimal { .. }) => (format!("count(DISTINCT {name})"), Type::Int64),
             10 if can_add && self.ty != Type::Boolean => (format!("avg(DISTINCT {name})"), Type::Float64),
             11 if can_add => (format!("sum(DISTINCT {name})"), self.sum_type()),
             10.. => (format!("count(DISTINCT {name})"), Type::Int64),
@@ -294,6 +314,7 @@ impl TestColumn {
             2..6 if self.ty.is_float() && !name.starts_with("extreme") => (format!("{}({name})", random.pick(&["sum", "avg"])), Type::Float64),
             _ if self.ty.is_float() || self.ty == Type::Text => (format!("count({name})"), Type::Int64),
             2 => (format!("count({name})"), Type::Int64),
+            _ if is_long => (format!("max({name})"), self.ty),
             _ if matches!(self.ty.without_zone(), Type::Date | Type::Timestamp | Type::TimestampNs | Type::Time | Type::TimeNs) => (format!("max({name})"), self.ty),
             3 if self.ty != Type::Boolean => (format!("avg({name})"), Type::Float64),
             _ => (format!("sum({name})"), self.sum_type()),
@@ -302,7 +323,7 @@ impl TestColumn {
 
     fn sum_type(&self) -> Type {
         match self.ty {
-            Type::Decimal { .. } => self.ty,
+            Type::Decimal { .. } | Type::LargeDecimal { .. } => self.ty,
             Type::UInt64 => Type::Decimal { digits: 38, scale: 0 },
             Type::Float32 | Type::Float64 => Type::Float64,
             _ => Type::Int64,

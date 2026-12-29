@@ -676,7 +676,15 @@ fn casts() {
                 let result = if *error == 0 { Some(*value as i64) } else { None };
                 assert_eq!(result, parse_text(string, ty), "{shown:?} to {ty}");
                 if let None = result {
-                    let Error::NotConverted(error) = (unsafe { error_at(*error) }) else { panic!("it's about a conversion") };
+                    let error = match unsafe { error_at(*error) } {
+                        Error::NotConverted(error) => error,
+                        // It has up to 38 digits, so there's another way.
+                        Error::OutOfRange if matches!(ty, Type::Decimal { digits: 19.., .. }) => {
+                            failed += 1;
+                            continue;
+                        }
+                        other => panic!("{other} isn't about a conversion"),
+                    };
                     assert!(error == "an empty string" || error.contains(&shown.chars().take(20).collect::<String>()) && error.ends_with(&format!("to {ty}")), "{error}");
                 }
                 (converted, failed) = (converted + result.is_some() as usize, failed + result.is_none() as usize);

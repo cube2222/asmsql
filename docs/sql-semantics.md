@@ -71,7 +71,11 @@ What PostgreSQL, DuckDB, DataFusion and we do where SQL leaves room, or where en
 | A decimal divided by a decimal | Decimal | Float | Decimal | Float |
 | `1.5` | Decimal | Decimal | Float | Decimal |
 | `INTEGER + 1` | `INTEGER` | `INTEGER` | 64 bits | `INTEGER` |
-| `DECIMAL(15, 2)` times itself | All digits | 18 digits | 31 digits | 18 digits |
+| `DECIMAL(15, 2)` times itself | All digits | An error above 18 digits | 31 digits | 30 digits |
+| `12345678901234567890.5` | Decimal | Decimal | Float | Decimal |
+| 1.2345 as `DECIMAL(38, 4)`, in a `UNION` with a `DECIMAL(38, 0)` | 1.2345 | **1** | 1.2345 | 1.2345 |
+| A constant with more than 38 digits | Decimal | Float, or a whole number of any size | Float | Float |
+| Casting the float 1e30 to `DECIMAL(38, 0)` | 10^30 | 1000000000000000019884624838656 | The same | The same |
 | `2 ^ 3` | 8 | 8 | 1, as it's `XOR` | 8 |
 | `log(2, 8)` | 3 | 3 | 3 | 3 |
 | `log(1, 8)`, `log(0, 8)` | Error | Infinity, 0 | Infinity, 0 | Infinity, 0 |
@@ -98,6 +102,7 @@ What PostgreSQL, DuckDB, DataFusion and we do where SQL leaves room, or where en
 - **A quantile goes by the fraction as it's written.** With floats, 0.07 * 100 is a bit more than 7, so PostgreSQL takes the 8th value.
 - **`approx_quantile` has the type of the values,** as in DuckDB. So the one between 2 and 4 is 3, and between 1 and 2 it's 2.
 - **`1.5` is a decimal,** so `BETWEEN 0.05 AND 0.07` includes the right rows. That's also cheap: our decimals are 32 or 64-bit integers, the constant is converted once, and sums can be split between threads.
+- **Decimals have up to 38 digits,** also constants, casts, products and columns of Parquet files. If the values fit in 64 bits, they still [take only that](architecture/overview.md#what-a-value-looks-like). What needs more than 38 digits is an error.
 - **In a comparison, constants move to the other side.** So `x + 1 < 5` becomes `x < 4`, and `x * 8 < 10` becomes `x <= 1`. Neither can overflow. That's only for whole numbers.
 
 **Integers of other sizes, and bits:**

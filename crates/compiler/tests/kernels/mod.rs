@@ -53,6 +53,11 @@ pub fn text(numbers: &[u8]) -> Text {
     Text { first: number(0), rest: number(8) }
 }
 
+/// A kernel that leaves all strings to others.
+unsafe extern "C" fn leaves_all(_: *const Text, count: usize, _: *mut u8, _: *mut TextWork) -> usize {
+    count
+}
+
 /// Runs the kernel, and the interpreter as well if `interpreted`, and compares the results where `matters` is true.
 pub fn check(function: &TextFunction, strings: &[Vec<u8>], views: &Views, interpreted: bool, matters: impl Fn(&[u8]) -> bool) {
     let width = function.stored().width();
@@ -67,19 +72,24 @@ pub fn check(function: &TextFunction, strings: &[Vec<u8>], views: &Views, interp
     let mut work = empty;
     let mut copies = vec![];
     if interpreted {
-        let work = work.as_mut_ptr_range();
-        let of_work = [work.start as usize..work.end as usize].into_iter().chain(memory.iter().map(|memory| range(memory)));
+        let place = work.as_mut_ptr_range();
+        let of_work = [place.start as usize..place.end as usize].into_iter().chain(memory.iter().map(|memory| range(memory)));
         let ranges = [views.ranges(), function.memory(), vec![range(&results)], of_work.collect()].concat();
-        let mut run = |code: &Function, start: usize, count: usize| {
-            let mut arguments = vec![views.views[start..].as_ptr() as u64, count as u64, results[start * width..].as_mut_ptr() as u64];
-            arguments.extend(function.needs_work().then_some(work.start as u64));
+        let to = results.as_mut_ptr();
+        let run = |code: &Function, start: usize, count: usize| {
+            let mut arguments = vec![views.views[start..].as_ptr() as u64, count as u64, to.wrapping_add(start * width) as u64];
+            arguments.extend(function.needs_work().then_some(place.start as u64));
             unsafe { code.interpret(&arguments, &ranges) as usize }
         };
         // The first kernel does all that it can, and then the other one does a single string.
         let mut left = run(&code, 0, strings.len());
         while left > 0 {
             let start = strings.len() - left;
-            assert_eq!(run(other.as_ref().expect("the first one stopped"), start, 1), 0);
+            match &other {
+                Some(other) => assert_eq!(run(other, start, 1), 0),
+                // That's plain Rust.
+                None => unsafe { run_text(function, leaves_all, || unreachable!("there's no other kernel"), &views.views[start..][..1], to.add(start * width), &mut work[0]) },
+            }
             left = run(&code, start + 1, left - 1);
         }
         if function.ty().is_text() {
@@ -176,7 +186,7 @@ pub fn check_rows(function: RowFunction, rows: &[Row], interpreted: bool, random
         if interpreted {
             let place = work.as_ptr_range();
             let numbers = values.as_ptr_range();
-            let ranges = [views.ranges(), vec![range(&results), range(&memory), function.memory(), place.start as usize..place.end as usize, numbers.start as usize..numbers.end as usize]].concat();
+            let ranges = [views.ranges(), function.memory(), vec![range(&results), range(&memory), place.start as usize..place.end as usize, numbers.start as usize..numbers.end as usize]].concat();
             let mut left = rows.len();
             while left > 0 {
                 let start = rows.len() - left;

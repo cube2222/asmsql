@@ -17,7 +17,10 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 - **`-8 >> 100` is -1,** as when dividing by two again and again and rounding down. The others return -8 or 0.
 - **`&`, `|`, `<<` and `>>` have the same priority,** as in PostgreSQL and DuckDB. So `1 | 2 & 4` is 0. In DataFusion, `&` comes first, and it's 1.
 - **A query whose decimals don't fit in 64 bits may run a second time.** If the statistics say that a sum can get that large, it has 128 bits from the start, as in TPC-H Q1. But a join can return more rows than expected, and then it only shows at the end. That's rare, and such a query takes about twice as long.
-- **Calculations with such large totals are plain Rust for now,** such as dividing two of them. The sums themselves are generated code. With a few rows, nobody notices, and with many it would be slow. Generated code for that comes in a later step.
+- **A product of two decimals has up to 38 digits,** as in PostgreSQL. In DuckDB, a `DECIMAL(16, 2)` times itself fails if it needs more than 18.
+- **Constants with more than 38 digits become floats.** DuckDB does the same if they have a point, and PostgreSQL keeps all digits.
+- **A float keeps its exact value as a decimal,** so 1e30 becomes 1000000000000000019884624838656, as in DuckDB and DataFusion. In PostgreSQL, it's 10^30.
+- **In a `UNION` of `DECIMAL(38, 4)` and `DECIMAL(38, 0)`, the digits after the point stay,** as in PostgreSQL and DataFusion. DuckDB rounds them away.
 - **Averages of intervals are exact.** PostgreSQL also rounds the days that are left of a month, so its averages can be a few hundredths of a second off.
 - **If a group has several equal intervals, such as 24 hours and 1 day,** any of them can be shown. The others show the first one.
 - **Intervals above 292,000 years are an error,** such as `INTERVAL '100000000 months'`. All three others can do that, so by your rule we should as well. It comes with the search for such differences after step 11, unless you want it earlier.
@@ -40,6 +43,16 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 - **If a column of texts has bytes that aren't valid UTF-8, a Parquet file declares all of it as bytes.** Otherwise, others couldn't read the file. DuckDB then shows it as `BLOB`.
 - **Intervals in Parquet files are cut to milliseconds,** because the format has nothing smaller, and negative ones are an error. Both are as in DuckDB.
 
+- **The order of a sorted subquery also counts for aggregates over it,** as in PostgreSQL and DuckDB. So `array_agg(x) FROM (SELECT x FROM t ORDER BY y)` goes by `y`. Before, it silently went by the order of the table.
+- **`json || '{"b": 1}'` merges two objects, as in PostgreSQL,** if the constant is an object or an array. Any other text is put after it as text, as in DuckDB.
+- **Nothing changes, instead of an error,** if `jsonb_insert` finds that a key is there already, or if a path has a name such as `x` for an array. That's as in DuckDB, and PostgreSQL fails.
+- **`json_merge_patch` follows the standard (RFC 7396),** also where DuckDB 2.0.1 has a bug.
+- **`$.a.b` where `a` is an array** is null, as in DuckDB. Only within a condition, it finds the values of all items, as in PostgreSQL.
+- **`COPY` with `PARTITION_BY` into a folder that isn't empty is an error,** unless there's `OVERWRITE_OR_IGNORE`. Then files with the same names are replaced, and all others stay. That's as in DuckDB, and so are the names, such as `a=__HIVE_DEFAULT_PARTITION__` for null.
+- **All columns in `PARTITION_BY` is an error,** because the files would have no columns. DuckDB does the same.
+- **`GROUP BY k LIMIT 100` without an order can fail,** if one of the groups that we pick can't be calculated, such as a sum that's too large. 100 other groups may have worked. As it's written, all groups are calculated first, and then it fails as well, so no optimization makes it worse.
+- **`median`, `quantile_cont` and `percentile_cont` of a `UBIGINT` are floats,** like for all other whole numbers. The approximate ones return one of the values.
+
 ## Waiting for Kuba
 
-Nothing yet.
+- **Changing values in JSON, and conditions in paths, are plain Rust for now,** although [functions should be generated code](../clarifications.md#code-generation). They are on `main` like that, as large decimals were at first, so that the feature is there. Without reading the file, `jsonb_set` takes about 5 times as long as in DuckDB, and `$[*] ? (@.price > 90)` is slower even in total: 1,094 ms instead of 860. Kernels for both are planned for step 13.

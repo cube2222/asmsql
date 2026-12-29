@@ -327,6 +327,199 @@ fn comparisons() {
     assert!(failed == 0, "{failed} of {count} queries fail, but not in DuckDB");
 }
 
+/// The columns `a` and `b` have any numbers with up to 34 and 20 digits, and `d` has a few with up to 38. All in `c` fit in 64 bits.
+const OF_FILES: &str = "SELECT i AS id, (hash(i) % 7)::INTEGER AS k,
+    CASE WHEN hash(i, 1) % 9 > 0 THEN (sign(hash(i, 2) % 2 - 0.5)::INTEGER || right(hash(i, 3) || '0123456789' || hash(i, 4), 1 + (hash(i, 5) % 30)::INTEGER) || '.' || hash(i, 6) % 10000)::DECIMAL(38, 4) END AS a,
+    ((hash(i, 7) % 1000000000000000000)::HUGEINT * ((hash(i, 8) % 199)::BIGINT - 99) / 100)::DECIMAL(20, 2) AS b,
+    ((hash(i, 9) % 1000000000)::BIGINT - 500000000)::DECIMAL(38, 0) AS c,
+    [NULL, 1, -1, 99999999999999999999999999999999999999, -39614081257132168796771975167, 39614081257132168796771975168, 9223372036854775808, 0][1 + (hash(i, 10) % 8)::INTEGER]::DECIMAL(38, 0) AS d
+    FROM range(20000) t(i)";
+
+const QUERIES_OF_FILES: &[&str] = &[
+    "SELECT id, a, b, c, d FROM t WHERE id % 100 = 1",
+    "SELECT count(*), count(a), sum(a), avg(a), min(a), max(a), min(b), max(b), sum(b), sum(c), min(d), max(d), max(c), avg(c) FROM t",
+    "SELECT k, sum(a), max(b), min(d), sum(c), count(DISTINCT d) FROM t GROUP BY k",
+    "SELECT d, count(*), sum(b) FROM t GROUP BY d",
+    "SELECT a, count(*) FROM t GROUP BY a HAVING count(*) > 1",
+    "SELECT DISTINCT d, k FROM t",
+    "SELECT id, a * 2, a + b, b - a, a - c, a / 3, -a, abs(a), a % 1000, a::DOUBLE, a::VARCHAR FROM t WHERE id % 50 = 0",
+    "SELECT id, round(a, 1), floor(b), ceil(a), trunc(a), sign(d), b::DECIMAL(38, 5), b::DECIMAL(25, 1) FROM t WHERE id % 50 = 0",
+    "SELECT count(*) FROM t WHERE a > b",
+    "SELECT count(*), sum(a) FROM t WHERE a > 0",
+    "SELECT count(*), sum(a) FROM t WHERE a < 1000.5 AND b > -100000",
+    "SELECT count(*) FROM t WHERE d = 1 OR d IS NULL",
+    "SELECT count(*) FROM t WHERE b BETWEEN -5000000000 AND 1000000 OR a IN (1, 2.5)",
+    "SELECT id, a FROM t ORDER BY a, id LIMIT 10",
+    "SELECT id, b FROM t WHERE k > 2 ORDER BY b DESC, id LIMIT 10 OFFSET 5",
+    "SELECT max(b) FROM t WHERE k = 3 AND id > 15000",
+    "SELECT count(*), sum(x.b) FROM t x JOIN t y ON x.d = y.d AND x.id < 100",
+    "SELECT x.id, y.id FROM t x LEFT JOIN t y ON x.a = y.a AND y.id > 10 WHERE x.id < 100",
+    "SELECT x.id, y.k FROM t x JOIN (SELECT k, max(b) AS most FROM t GROUP BY k) y ON x.b = y.most",
+    "SELECT id, sum(a) OVER (PARTITION BY k ORDER BY id), lag(a) OVER (ORDER BY id), rank() OVER (ORDER BY b) FROM t WHERE id < 500",
+    "SELECT k, sum(b) OVER (PARTITION BY k ORDER BY id ROWS 3 PRECEDING) * 2 FROM t WHERE id < 500",
+    "SELECT id FROM t WHERE a IN (SELECT max(a) FROM t GROUP BY k)",
+    "SELECT id FROM t x WHERE b > (SELECT max(b) * 0.99 FROM t y WHERE y.k = x.k)",
+    // DuckDB would leave out what comes after the point next to `DECIMAL(38, 0)`.
+    "SELECT a FROM t WHERE id < 10 UNION ALL SELECT b FROM t WHERE id < 10 UNION ALL SELECT id FROM t WHERE id < 10",
+    "SELECT c FROM t WHERE id < 10 UNION ALL SELECT d FROM t WHERE id < 10",
+    "SELECT d FROM t UNION SELECT c FROM t WHERE id < 5",
+    "SELECT d FROM t WHERE k > 1 EXCEPT SELECT d FROM t WHERE d > 5",
+    "SELECT id, CASE WHEN id % 2 = 0 THEN a ELSE b END, coalesce(a, 0), nullif(b, 5), greatest(a, b), least(b, 5) FROM t WHERE id % 50 = 0",
+    "WITH w AS (SELECT * FROM t WHERE k < 3) SELECT count(*), sum(w.a), max(v.b) FROM w JOIN w v ON w.id = v.id + 1",
+    "SELECT arg_max(id, b), arg_max(b, id), arg_min(d, id) FROM t WHERE d IS NOT NULL",
+    "SELECT k, string_agg(b, ',' ORDER BY id) FROM t WHERE id < 100 GROUP BY k",
+    "SELECT id, b FROM t WHERE id < 5000 QUALIFY row_number() OVER (PARTITION BY k ORDER BY b DESC, id) = 1",
+    "SELECT k, sum(b * 0.5), sum(a - b), avg(a * 2) FROM t WHERE id < 5000 GROUP BY ROLLUP (k)",
+    "SELECT count(*) FROM (SELECT b FROM t LIMIT 100)",
+    "SELECT min(c), max(c), count(d) FROM t",
+];
+
+/// Files of DuckDB and PyArrow, also with other encodings, and without statistics.
+#[test]
+fn columns_of_files() {
+    let directory = Directory::new("large-decimals-files");
+    let path = |name: &str| directory.0.join(name).display().to_string();
+    duckdb(&format!("COPY ({OF_FILES}) TO '{}' (FORMAT parquet, ROW_GROUP_SIZE 5000);\n", path("duckdb.parquet")));
+    let script = "import sys, pyarrow.parquet as pq\n\
+        t, other = pq.read_table(sys.argv[1]), lambda name, **more: pq.write_table(t, sys.argv[1].replace('duckdb', name), row_group_size=7000, data_page_size=10000, **more)\n\
+        other('pyarrow', compression='zstd')\n\
+        other('without', write_statistics=False, use_dictionary=False, compression='none')\n\
+        other('split', use_dictionary=False, column_encoding={name: 'BYTE_STREAM_SPLIT' for name in 'abcd'})\n\
+        other('delta', use_dictionary=False, column_encoding={name: 'DELTA_BYTE_ARRAY' for name in 'abcd'})";
+    let mut command = std::process::Command::new("uv");
+    command.args(["run", "--quiet", "--no-project", "--with", "pyarrow", "python", "-c", script]).arg(path("duckdb.parquet"));
+    assert!(command.status().unwrap().success());
+
+    let queries: Vec<String> = QUERIES_OF_FILES.iter().map(|query| query.to_string()).collect();
+    let setup = format!("CREATE TABLE t AS {OF_FILES};\n");
+    let expected = expected(&setup, &queries);
+    for file in ["duckdb", "pyarrow", "without", "split", "delta"] {
+        for (name, mut engine) in [("default", engine()), ("only large decimals", with_large_decimals())] {
+            engine.add("t", engine.open(&[path(&format!("{file}.parquet"))]).unwrap());
+            for (query, expected) in queries.iter().zip(&expected) {
+                check(&format!("{query}, {file}, {name}"), engine.query(query), expected);
+            }
+            let plan = rows(&engine, "EXPLAIN SELECT id FROM t WHERE a > 12345678901234567890.5").unwrap().1.join("\n");
+            assert!(plan.contains("a > 12345678901234567890.5000"), "{plan}");
+        }
+    }
+
+    // And back into a file.
+    let (mut engine, copy) = (engine(), path("copy.csv"));
+    engine.add("t", engine.open(&[path("pyarrow.parquet")]).unwrap());
+    engine.query(&format!("COPY (SELECT id, a, b, d FROM t) TO '{copy}'")).unwrap();
+    let copied = format!("read_csv('{copy}', columns = {{id: 'BIGINT', a: 'DECIMAL(38, 4)', b: 'DECIMAL(20, 2)', d: 'DECIMAL(38, 0)'}})");
+    let same = format!("SELECT count(*) FROM (SELECT * FROM {copied} INTERSECT SELECT id, a, b, d FROM t)");
+    assert_eq!(super::common::expected(&setup, &[same]), [vec![vec![Some(Cell::Number(20_000))]]]);
+}
+
+/// The sides of a union are read in place, so nothing else looks at what's calculated there.
+#[test]
+fn sides_of_unions() {
+    for mut engine in [engine(), with_large_decimals()] {
+        engine.add("t", MemoryTable::new(vec![("b".into(), MemoryColumn::int64(&[i64::MAX, 1])), ("u".into(), MemoryColumn::typed(Type::UInt64, &[i64::MAX, i64::MIN]))]));
+        for (sql, expected) in [
+            ("SELECT b::DECIMAL(19, 0) * 10 AS x FROM t UNION ALL SELECT 5 FROM t", &["10", "5", "5", "92233720368547758070"][..]),
+            ("SELECT u AS x FROM t UNION ALL SELECT b FROM t", &["0", "1", "18446744073709551615", "9223372036854775807"]),
+            ("SELECT u AS x FROM t UNION ALL SELECT -b FROM t", &["-1", "-9223372036854775807", "0", "18446744073709551615"]),
+            ("SELECT b AS x FROM t WHERE b::DECIMAL(19, 0) * 10 > 50 UNION ALL SELECT 5 WHERE false", &["9223372036854775807"]),
+            ("SELECT sum(x) AS x FROM (SELECT b::DECIMAL(19, 0) * 10 AS x FROM t UNION ALL SELECT u FROM t)", &["110680464442257309695"]),
+            ("SELECT x + 1 AS x FROM (SELECT b::DECIMAL(19, 0) * 10 AS x FROM t UNION ALL SELECT b FROM t WHERE b = 1) WHERE x > 1", &["11", "92233720368547758071"]),
+            ("SELECT a.x FROM (SELECT b::DECIMAL(19, 0) * 10 AS x, b FROM t UNION ALL SELECT 7, 7) a JOIN t ON a.b = t.b", &["10", "92233720368547758070"]),
+        ] {
+            let mut found = rows(&engine, sql).unwrap_or_else(|error| panic!("{sql}: {error}")).1;
+            found.sort();
+            assert_eq!(found, expected, "{sql}");
+        }
+    }
+}
+
+/// What's stored for a `UBIGINT` is 2^63 smaller, so each of these also adds that. Together with other constants, it's a single one.
+#[test]
+fn constants_are_added_up() {
+    for mut engine in [engine(), with_large_decimals()] {
+        engine.add("t", MemoryTable::new(vec![("u".into(), MemoryColumn::typed(Type::UInt64, &[i64::MAX, 5])), ("n".into(), MemoryColumn::int64(&[i64::MAX, i64::MIN]))]));
+        for (sql, expected) in [
+            ("u + 0", ["18446744073709551615", "9223372036854775813"]),
+            ("u + 5 - 7", ["18446744073709551613", "9223372036854775811"]),
+            ("5 - u", ["-18446744073709551610", "-9223372036854775808"]),
+            ("u - 18446744073709551615", ["0", "-9223372036854775802"]),
+            ("u + n", ["27670116110564327422", "5"]),
+            ("u + n + 1 - u", ["9223372036854775808", "-9223372036854775807"]),
+            ("n::DECIMAL(38, 0) + 29999999999999999999999999999999999999 - 29999999999999999999999999999999999998", ["9223372036854775808", "-9223372036854775807"]),
+            ("n::DECIMAL(38, 0) * n", ["85070591730234615847396907784232501249", "85070591730234615865843651857942052864"]),
+            ("(u + 1) * 3 - 3", ["55340232221128654845", "27670116110564327439"]),
+        ] {
+            assert_eq!(rows(&engine, &format!("SELECT {sql} FROM t")).unwrap_or_else(|error| panic!("{sql}: {error}")).1, expected, "{sql}");
+        }
+        check_errors_of(&engine, &[("SELECT n + 99999999999999999999999999999999999999 FROM t WHERE n > 0", "more than 38 digits")]);
+    }
+}
+
+/// Texts with up to 34 digits before the point in `long`, others that fit in 64 bits in `short`, and some that aren't numbers in `mixed`. The floats `f` have all sizes, and `m` is
+/// an amount of money.
+const VALUES: &str = "SELECT i AS id, (hash(i) % 7)::INTEGER AS k,
+    (CASE WHEN hash(i, 1) % 2 = 0 THEN '-' ELSE '' END) || right(hash(i, 3) || '0123456789' || hash(i, 4), 1 + (hash(i, 5) % 34)::INTEGER) || CASE WHEN hash(i, 6) % 4 = 0 THEN '' ELSE '.' || hash(i, 6) % 100000 END AS long,
+    ((hash(i, 7) % 2000000)::BIGINT - 1000000)::VARCHAR || '.' || hash(i, 8) % 1000 AS short,
+    CASE hash(i, 9) % 5 WHEN 0 THEN 'x' WHEN 1 THEN '' WHEN 2 THEN '1.2.3' WHEN 3 THEN hash(i, 10) || '00000000000000000000' ELSE hash(i, 11)::VARCHAR END AS mixed,
+    ((hash(i, 12) % 1000000)::DOUBLE - 500000) * power(10, (hash(i, 13) % 25)::INTEGER - 6) AS f,
+    (hash(i, 14) // 3)::BIGINT AS n,
+    (((hash(i, 15) % 20000000000)::BIGINT - 10000000000) / 100)::DECIMAL(16, 2) AS m
+    FROM (SELECT i FROM range(3000) t(i)) t";
+
+/// Ours, and the same for DuckDB if it needs to be another one: there, products of decimals with up to 18 digits can't have more either.
+const CASTS: &[(&str, &str)] = &[
+    ("SELECT id, long::DECIMAL(38, 4), short::DECIMAL(38, 2), short::DECIMAL(20, 3) FROM t", ""),
+    ("SELECT sum(short::DECIMAL(38, 2)), max(long::DECIMAL(38, 0)), min(long::DECIMAL(38, 1)), avg(short::DECIMAL(30, 1)) FROM t", ""),
+    ("SELECT id, TRY_CAST(long AS DECIMAL(20, 2)), TRY_CAST(mixed AS DECIMAL(38, 5)), TRY_CAST(mixed AS DECIMAL(38, 0)) FROM t", ""),
+    ("SELECT id, short::DECIMAL(38, 25), TRY_CAST(mixed AS DECIMAL(38, 30)) FROM t", ""),
+    ("SELECT id, f::DECIMAL(38, 4), f::DECIMAL(35, 10), TRY_CAST(f AS DECIMAL(19, 3)), f::FLOAT::DECIMAL(38, 1) FROM t", ""),
+    ("SELECT id, n::DECIMAL(38, 10), TRY_CAST(n AS DECIMAL(38, 21)), TRY_CAST(n AS DECIMAL(19, 1)), TRY_CAST(m AS DECIMAL(19, 1)), TRY_CAST(m AS DECIMAL(38, 38)) FROM t", ""),
+    ("SELECT id, TRY_CAST(k AS DECIMAL(38, 36)), TRY_CAST(k * 1000 AS DECIMAL(38, 36)), TRY_CAST(k AS DECIMAL(38, 2)), TRY_CAST(k > 3 AS DECIMAL(38, 37)), TRY_CAST(5 AS DECIMAL(38, 30)), 5::DECIMAL(38, 30), TRY_CAST(12345678901234567890 AS DECIMAL(38, 30)) FROM t WHERE id < 50", ""),
+    ("SELECT id, long::DECIMAL(38, 4)::BIGINT FROM t WHERE length(long) < 15", ""),
+    ("SELECT id, CASE WHEN k > 3 THEN long WHEN k = 1 THEN '0.5' ELSE short END::DECIMAL(38, 4), coalesce(nullif(long, '5'), '12345678901234567890')::DECIMAL(38, 4) FROM t", ""),
+    ("SELECT id, (j->'a')::DECIMAL(38, 4), TRY_CAST(j->'a' AS DECIMAL(20, 1)), TRY_CAST(j->'b' AS DECIMAL(38, 3)), (j->'c')::DECIMAL(38, 1) FROM (SELECT id, ('{\"a\": \"' || long || '\", \"b\": \"' || mixed || '\", \"c\": ' || id || '}')::JSON AS j FROM t)", ""),
+    ("SELECT id, round(long::DECIMAL(38, 4), 2), long::DECIMAL(38, 4)::DECIMAL(38, 1), long::DECIMAL(38, 4)::DOUBLE, long::DECIMAL(38, 4)::VARCHAR || '!' FROM t", ""),
+    ("SELECT count(*), sum(m) FROM t WHERE long::DECIMAL(38, 4) > 12345678901234567890.5", ""),
+    ("SELECT count(*) FROM t WHERE long::DECIMAL(38, 4) IN (1, 12345678901234567890.5) OR short::DECIMAL(38, 0) = 5", ""),
+    ("SELECT k, sum(long::DECIMAL(38, 2)), count(DISTINCT short::DECIMAL(38, 1)) FROM t GROUP BY k", ""),
+    ("SELECT id, long::DECIMAL(38, 4) FROM t ORDER BY long::DECIMAL(38, 4), id LIMIT 10", ""),
+    ("SELECT id, short::DECIMAL(38, 20)::VARCHAR, short::DECIMAL(38, 22) * 2 FROM t WHERE length(short) < 9", ""),
+    ("SELECT id, short::DECIMAL(38, 25)::DECIMAL(10, 1), short::DECIMAL(38, 25)::INTEGER FROM t WHERE id % 10 = 1", ""),
+    ("SELECT id, m * m, m * m * 2.5, -m * m, m * n FROM t", "SELECT id, m::DECIMAL(38, 2) * m, m::DECIMAL(38, 2) * m * 2.5, -m::DECIMAL(38, 2) * m, m::DECIMAL(38, 2) * n FROM t"),
+    ("SELECT k, sum(m * m), max(m * m), sum(m * m * m) FROM t GROUP BY k", "SELECT k, sum(m::DECIMAL(38, 2) * m), max(m::DECIMAL(38, 2) * m), sum(m::DECIMAL(38, 2) * m * m) FROM t GROUP BY k"),
+    ("SELECT count(*) FROM t WHERE m * m > 10000000000000", "SELECT count(*) FROM t WHERE m::DECIMAL(38, 2) * m > 10000000000000"),
+    ("SELECT id, 12345678901234567890.5 + id, id * -12345678901234567890, 99999999999999999999999999999999999999 - id, 0.0000000000000000000000000000000000001 FROM t WHERE id < 3", ""),
+    ("SELECT -9223372036854775808, 9223372036854775808, -9223372036854775809 + id, 1234567890123456789012345678901234567890.5 FROM t WHERE id < 2", ""),
+    ("SELECT id, CASE WHEN id = 1 THEN 12345678901234567890.123 ELSE m END, coalesce(NULL, 12345678901234567890), greatest(m, 12345678901234567890) FROM t WHERE id < 3", ""),
+    ("SELECT '12345678901234567890.55'::DECIMAL(38, 1), 1e25::DECIMAL(38, 2), TRY_CAST('x' AS DECIMAL(38, 2)), TRY_CAST('123456789012345678901' AS DECIMAL(20, 0))", ""),
+    ("SELECT * FROM (VALUES (1, 12345678901234567890.5), (2, 3), (3, NULL)) v(a, b)", ""),
+    ("SELECT count(*) FROM t WHERE f > 12345678901234567890.5 OR n < 12345678901234567890.5 AND f < 0", ""),
+];
+
+#[test]
+fn casts_and_constants() {
+    let directory = Directory::new("large-decimals-casts");
+    let path = directory.0.join("t.parquet").display().to_string();
+    duckdb(&format!("COPY ({VALUES}) TO '{path}' (FORMAT parquet);\n"));
+    let queries: Vec<String> = CASTS.iter().map(|(ours, theirs)| if theirs.is_empty() { ours } else { theirs }.to_string()).collect();
+    let expected = expected(&format!("CREATE TABLE t AS SELECT * FROM '{path}';\n"), &queries);
+    for (name, mut engine) in [("default", engine()), ("only large decimals", with_large_decimals())] {
+        engine.add("t", engine.open(&[&path]).unwrap());
+        for ((query, _), expected) in CASTS.iter().zip(&expected) {
+            check(&format!("{query}, {name}"), engine.query(query), expected);
+        }
+        check_errors_of(&engine, &[
+            ("SELECT mixed::DECIMAL(38, 2) FROM t", "cannot convert"),
+            ("SELECT long::DECIMAL(20, 2) FROM t", "cannot convert"),
+            ("SELECT coalesce(nullif(long, '5'), 'x')::DECIMAL(38, 2), coalesce(NULL, 'x', long)::DECIMAL(38, 2) FROM t", "cannot convert"),
+            ("SELECT f::DECIMAL(19, 4) FROM t", "out of range"),
+            ("SELECT 'x'::DECIMAL(38, 2)", "cannot convert 'x' to DECIMAL(38, 2)"),
+            ("SELECT m * m * m * m * m * m * m FROM t", "more than 38 digits"),
+        ]);
+    }
+}
+
 /// What isn't possible yet is an error, and never a wrong result. Whole numbers stay at 64 bits.
 #[test]
 fn errors() {

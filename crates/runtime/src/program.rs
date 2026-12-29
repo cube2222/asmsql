@@ -343,7 +343,7 @@ impl Table {
         let source = Source { name, is_slow, ..Source::default() };
         match self {
             Table::Memory(table) => Source { row: table.only_row(), ..source },
-            Table::Parquet(table) => Source { is_repeatable: table.is_repeatable(), ..source },
+            Table::Parquet(table) => Source { is_repeatable: table.is_repeatable(), has_large_decimals: true, ..source },
             Table::Lines(table) => Source { is_repeatable: table.is_repeatable(), ..source },
             Table::Union(_) | Table::Unnest(_) | Table::Chosen(_) | Table::Progression(_) => unreachable!("only queries have these"),
         }

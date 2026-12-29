@@ -4,7 +4,7 @@ use crate::{
     common::*,
     conveniences::check_errors_of,
     memory::table,
-    random_columns::random_column,
+    random_columns::random_small_column,
 };
 use runtime::{Cancel, CopyOptions, Engine, Error, MemoryColumn, MemoryTable, Options, QueryResult, Type, Value};
 use std::{
@@ -322,7 +322,7 @@ fn random_queries() {
         let random = &mut Random(seed);
         let rows = *random.pick(&[1, 100, 5000, 30_000, 150_000]);
         let mut columns = vec![TestColumn::new("id", Type::Int64, (0..rows as i64).map(Some).collect(), false)];
-        columns.extend((0..1 + random.below(5)).map(|number| random_column(number, rows, random)));
+        columns.extend((0..1 + random.below(5)).map(|number| random_small_column(number, rows, random)));
         let copy = CopyOptions { block: *random.pick(&[1, 1000, 1 << 20]), waiting: *random.pick(&[0, 10_000, 64 << 20]), ..Default::default() };
         let mut engine = Engine::new(Options { threads: 1 + random.below(6), copy, ..options() });
         engine.add("t", table(&columns));
@@ -384,7 +384,7 @@ fn reading_json_again() {
         let random = &mut Random(seed);
         let rows = *random.pick(&[100, 3000, 20_000]);
         // DuckDB would check JSON, and that has any characters here.
-        let columns: Vec<TestColumn> = (0..8).map(|number| random_column(number, rows, random)).filter(|column| column.ty != Type::Json).collect();
+        let columns: Vec<TestColumn> = (0..8).map(|number| random_small_column(number, rows, random)).filter(|column| column.ty != Type::Json).collect();
         let mut engine = engine();
         engine.add("t", table(&columns));
         let path = directory.0.join(format!("{seed}.json"));
@@ -403,7 +403,7 @@ fn reading_again() {
     for seed in random::seeds("COPY_SEED", "COPY_FILES", 6) {
         let random = &mut Random(seed);
         let rows = *random.pick(&[100, 3000, 20_000]);
-        let columns: Vec<TestColumn> = (0..6).map(|number| random_column(number, rows, random)).collect();
+        let columns: Vec<TestColumn> = (0..6).map(|number| random_small_column(number, rows, random)).collect();
         let mut engine = engine();
         engine.add("t", table(&columns));
         let style = Style { delimiter: *random.pick(b",;|"), quote: *random.pick(b"\"'"), null: *random.pick(&["", "NULL"]), has_header: true };

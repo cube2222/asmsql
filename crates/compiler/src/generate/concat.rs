@@ -227,13 +227,13 @@ impl<'a> TextWriter<'a> {
     }
 
     /// Writes a minus if it's 1, and nothing if it's 0.
-    fn minus(&mut self, is_negative: Val<X>) {
+    pub fn minus(&mut self, is_negative: Val<X>) {
         let minus = self.f.constant::<B16>([b'-'; 16]);
         self.write(minus, is_negative);
     }
 
     /// A number without a sign, which is at most `most`. This can start new blocks.
-    fn whole(&mut self, number: Val<X>, most: u64) {
+    pub fn whole(&mut self, number: Val<X>, most: u64) {
         const HALF: u64 = POWERS[16];
         let last = self.f.constant::<X>(lane(15));
         if most < HALF {
@@ -269,7 +269,7 @@ impl<'a> TextWriter<'a> {
     }
 
     /// The digits after the point, and the point itself. There are up to 18 of them.
-    fn fraction(&mut self, number: Val<X>, count: usize) {
+    pub fn fraction(&mut self, number: Val<X>, count: usize) {
         /// As many as fit into a piece together with the point.
         const LAST: usize = 15;
         if count <= LAST {
@@ -281,6 +281,17 @@ impl<'a> TextWriter<'a> {
         let rest = self.f.msub_x(first, one, number);
         self.form(first, POWERS[count - LAST] - 1, &[&b"."[..], &[b'0'; LAST][..count - LAST]].concat());
         self.form(rest, POWERS[LAST] - 1, &[b'0'; LAST]);
+    }
+
+    /// The next 18 digits of a number that has more.
+    pub fn eighteen(&mut self, number: Val<X>) {
+        let number = self.f.variable(number);
+        let first = divide(self.f, number.fixed(), POWERS[9]);
+        let one = self.f.constant::<X>(POWERS[9]);
+        let rest = self.f.msub_x(first, one, number);
+        let rest = self.f.variable(rest);
+        self.form(first, POWERS[9] - 1, &[b'0'; 9]);
+        self.form(rest.fixed(), POWERS[9] - 1, &[b'0'; 9]);
     }
 
     /// A number with zeros in front until it has this many digits, or more if it needs them. If it's negative, there's a sign instead of the zeros.

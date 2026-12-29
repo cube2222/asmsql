@@ -95,10 +95,12 @@ fn check_schema(table: &ParquetTable, columns: &[TestColumn], rows: usize) {
     assert_eq!((facts.most_rows, facts.estimated_rows.0), (rows, rows));
     for column in columns {
         let promised = facts.columns[names.iter().position(|name| *name == column.name).unwrap()];
-        assert_eq!(promised.ty, column.ty);
+        let ty = if let Type::LargeDecimal { digits, scale } = column.ty { Type::Decimal { digits, scale } } else { column.ty };
+        assert_eq!(promised.ty, ty);
         let promised = promised.bounds;
         assert!(promised.nullable || !column.values.contains(&None), "{} has nulls", column.name);
-        let is_between = |v: &i64| (promised.min..=promised.max).contains(v);
+        let (all, long) = (promised.of(ty), |v: i64| if let Type::LargeDecimal { digits, .. } = column.ty { long(v, digits) } else { v as i128 });
+        let is_between = |v: &i64| (all.min..=all.max).contains(&long(*v));
         assert!(column.values.iter().flatten().all(is_between), "{} has values outside of {}..={}", column.name, promised.min, promised.max);
     }
 }
@@ -118,7 +120,9 @@ fn check_table(seed: u64) {
 
     // With a single thread, the same seed always does the same.
     let filtering = [Filtering::Adaptive, Filtering::First, Filtering::Together][seed as usize % 3];
-    let mut engine = Engine::new(Options { threads: 1, filtering, enough_known: 0, ..options() });
+    let mut chosen = Options { threads: 1, filtering, enough_known: 0, ..options() };
+    chosen.optimizer.only_large_decimals = seed % 5 == 0;
+    let mut engine = Engine::new(chosen);
     let in_memory = |file: &RandomFile| -> Arc<dyn Storage> { Arc::new(InMemory(Arc::new(file.bytes.clone()))) };
     let opened = if seed.is_multiple_of(2) { engine.open(&paths) } else { engine.open_storage(table.files.iter().map(in_memory).collect()) }.unwrap();
     check_schema(&opened, columns, table.rows());

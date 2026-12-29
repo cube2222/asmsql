@@ -51,3 +51,25 @@ SELECT n_name, comments[-2:-1], comments[1] FROM nations
 SELECT n_name, v, o FROM nations, unnest(comments) WITH ORDINALITY AS u(v, o) WHERE o % 100 = 0
 ;
 SELECT n_name, keys FROM nations WHERE n_name LIKE 'I%'
+;
+SELECT o_custkey % 100 AS k, max(list_sum(prices)), sum(list_max(parts)), min(list_min(modes)), max(list_count(returned)), round(avg(list_avg(prices)), 6) FROM orders_with_lines GROUP BY k
+;
+SELECT o_orderkey, list_sort(parts), list_reverse(modes), list_sort(list_distinct(modes)), list_reverse_sort(returned), list_median(parts) FROM orders_with_lines WHERE o_orderkey % 97 = 1
+;
+SELECT count(*), sum(list_unique(modes)), count(*) FILTER (WHERE list_has_any(modes, ['AIR', 'MAIL'])), count(*) FILTER (WHERE list_has_all(modes, ['AIR', 'MAIL'])) FROM orders_with_lines
+;
+SELECT list_sort(list_intersect(a.keywords, b.keywords)) AS common, count(*) FROM films AS a JOIN films AS b ON b.id = a.id + 8 WHERE list_has_any(a.keywords, b.keywords) GROUP BY common ORDER BY count(*) DESC, common LIMIT 20
+;
+SELECT id, list_sort(words), list_max(words), list_aggregate(words, 'string_agg', '-'), list_sort(companies, 'DESC') FROM films WHERE id % 1000 = 0
+;
+SELECT c_nationkey, count(*), sum(len(flatten(orders))), max(list_sum(flatten(orders))), max(list_max(orders)) FROM customers GROUP BY c_nationkey
+;
+SELECT o_custkey % 50 AS k, sum(list_sum(list_transform(parts, lambda p, i: p * i))), max(len(list_filter(modes, lambda m: m IN ('AIR', 'MAIL')))) FROM orders_with_lines GROUP BY k
+;
+SELECT id, list_transform(list_filter(words, lambda w: length(w) > 3), lambda w: upper(left(w, 1)) || substring(w, 2)), [k for k in keywords if starts_with(k, lower(left(title, 1)))] FROM films WHERE id % 500 = 0
+;
+SELECT o_orderkey, list_reduce(modes, lambda r, m: r || '/' || m), list_reduce(parts, lambda r, p: (r * 31 + p) % 1000003, 7) FROM orders_with_lines WHERE o_orderkey % 101 = 1
+;
+SELECT c_custkey, list_transform(orders, lambda o: list_max(o)), list_filter(orders, lambda o: len(o) > 5), [[p + c_nationkey for p in o if p % 2 = 0] for o in orders] FROM customers WHERE c_custkey % 200 = 0
+;
+SELECT count(*), sum(len(list_filter(returned, lambda r: r IS NOT NULL AND r < o_orderdate + 60))) FROM orders_with_lines WHERE len(list_filter(prices, lambda p: p > 50000)) >= 2

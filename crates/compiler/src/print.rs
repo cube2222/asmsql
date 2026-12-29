@@ -171,14 +171,29 @@ fn write_time(f: &mut dyn Write, number: i64, digits: usize) -> fmt::Result {
     if rest > 0 { write!(f, ".{}", format!("{rest:0digits$}").trim_end_matches('0')) } else { Ok(()) }
 }
 
-/// A whole number with zeros in front until it has this many digits. A negative one doesn't get any, as in DuckDB's `strftime`.
-pub fn padded(number: i64, digits: u8) -> String {
-    if number < 0 { number.to_string() } else { format!("{number:0width$}", width = digits as usize) }
+/// Another way to write a whole number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NumberForm {
+    /// With zeros in front until it has this many digits. A negative one doesn't get any, as in DuckDB's `strftime`. It's always one of dates and times, so it has far less than
+    /// 16 digits.
+    Padded(u8),
+    /// All 64 bits, with a digit for each 1 or 4 of them, but without zeros in front.
+    Bits(u8),
+    /// The character in Unicode that has this number. There has to be one.
+    Character,
 }
 
-/// The digits of all 64 bits, with one for each 1 or 4 of them, but without zeros in front.
-pub fn in_bits(number: i64, each: u8) -> String {
-    if each == 4 { format!("{number:x}") } else { format!("{number:b}") }
+impl NumberForm {
+    /// A simple version, for tests and constants.
+    pub fn text(self, number: i64) -> String {
+        match self {
+            NumberForm::Padded(_) if number < 0 => number.to_string(),
+            NumberForm::Padded(digits) => format!("{number:0width$}", width = digits as usize),
+            NumberForm::Bits(4) => format!("{number:x}"),
+            NumberForm::Bits(_) => format!("{number:b}"),
+            NumberForm::Character => u32::try_from(number).ok().and_then(char::from_u32).unwrap_or(char::REPLACEMENT_CHARACTER).into(),
+        }
+    }
 }
 
 fn write_date(f: &mut dyn Write, days: i64) -> fmt::Result {

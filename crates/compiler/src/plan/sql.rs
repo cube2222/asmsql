@@ -1,14 +1,14 @@
 //! Writes expressions as SQL again, for people who want to know how a query runs. It isn't always what was in the statement, because it's what became of that. A function
 //! that SQL doesn't have, or that hardly matters there, only gets a name.
 
-use super::{Aggregate, Arithmetic, Comparison, Expr, ExprKind, OfPairs, Rank, SortKey, Spread, Type, WindowFunction, WindowPlace, WindowValue, aggregates::collected};
+use super::{Aggregate, Arithmetic, Comparison, Each, Expr, ExprKind, OfPairs, Rank, Reduce, SortKey, Spread, Type, WindowFunction, WindowPlace, WindowValue, aggregates::collected};
 use crate::{
-    Case, FloatFunction, RowFunction, TextFunction, ZoneKind,
+    Case, FloatFunction, NumberForm, RowFunction, TextFunction, ZoneKind,
     calendar::DateFunction, from_float_order,
     intervals::{IntervalPart, simple_text},
     json_values::{Form, Shape},
     large::{self, LargeKind},
-    lists::{ListKind, ListRow, write_list},
+    lists::{Fold, ListKind, ListOrder, ListRow, write_list},
     printed,
 };
 
@@ -48,8 +48,12 @@ impl Expr {
         let function = |name: &str, values: &[Expr]| format!("{name}({})", values.iter().map(of).collect::<Vec<_>>().join(", "));
         match &self.kind {
             ExprKind::Column(number) => column(*number),
-            ExprKind::InBits { value, each } => format!("{}({})", if *each == 4 { "to_hex" } else { "to_binary" }, of(value)),
-            ExprKind::Rest(value) | ExprKind::Parsed { value, .. } | ExprKind::Padded { value, .. } | ExprKind::Cast(value) | ExprKind::FloatOrder(value) | ExprKind::FromFloatOrder(value) => of(value),
+            ExprKind::InForm { value, form } => match form {
+                NumberForm::Padded(_) => of(value),
+                NumberForm::Bits(each) => format!("{}({})", if *each == 4 { "to_hex" } else { "to_binary" }, of(value)),
+                NumberForm::Character => format!("chr({})", of(value)),
+            },
+            ExprKind::Rest(value) | ExprKind::Parsed { value, .. } | ExprKind::Cast(value) | ExprKind::FloatOrder(value) | ExprKind::FromFloatOrder(value) => of(value),
             ExprKind::OfText { function, value } => of_text(function, value, column),
             ExprKind::Constant(number) => constant(*number, self.ty),
             ExprKind::LargeConstant(number) => large::printed(*number, self.ty.scale()),
@@ -99,7 +103,25 @@ impl Expr {
                 Err(sign) => format!("{} {sign} {}", values[0].within(column), values[1].within(column)),
             },
             ExprKind::OfRow { function: of, values } => function(&name_of(of), values),
-            ExprKind::EachValue { list, value } => format!("[{} for x in {}]", value.sql(&|_| "x".into()), of(list)),
+            ExprKind::Reduced { list, others, reduce } => {
+                let name = |number: usize| match number {
+                    Reduce::RESULT => "r".into(),
+                    Reduce::VALUE => "x".into(),
+                    Reduce::PLACE => "i".into(),
+                    _ => others[number - Reduce::OTHERS].within(column),
+                };
+                let start = reduce.start.map(|start| format!(", {}", of(&others[start])));
+                format!("list_reduce({}, lambda r, x, i: {}{})", of(list), reduce.next.sql(&name), start.unwrap_or_default())
+            }
+            ExprKind::EachValue { list, others, each } => {
+                let name = |number: usize| match number {
+                    Each::VALUE => "x".into(),
+                    Each::PLACE => "i".into(),
+                    _ => others[number - Each::OTHERS].within(column),
+                };
+                let filter = each.filter.as_ref().map(|filter| format!(" if {}", filter.sql(&name)));
+                format!("[{} for x in {}{}]", each.value.sql(&name), of(list), filter.unwrap_or_default())
+            }
             ExprKind::Place => "the place in the table".into(),
             ExprKind::Null => "NULL".into(),
             ExprKind::Unknown => "(a subquery)".into(),
@@ -169,7 +191,7 @@ impl Expr {
     fn within(&self, column: Names) -> String {
         let text = self.sql(column);
         let is_single = match &self.kind {
-            ExprKind::Cast(value) | ExprKind::Rest(value) | ExprKind::Parsed { value, .. } | ExprKind::Padded { value, .. } | ExprKind::FloatOrder(value) | ExprKind::FromFloatOrder(value) => return value.within(column),
+            ExprKind::Cast(value) | ExprKind::Rest(value) | ExprKind::Parsed { value, .. } | ExprKind::InForm { value, form: NumberForm::Padded(_) } | ExprKind::FloatOrder(value) | ExprKind::FromFloatOrder(value) => return value.within(column),
             ExprKind::Concat(_) | ExprKind::Arithmetic { .. } | ExprKind::FloatArithmetic { .. } | ExprKind::Compare { .. } | ExprKind::In { .. } | ExprKind::And(_) | ExprKind::Or(_) | ExprKind::Not(_) | ExprKind::IsNull(_) | ExprKind::InZone { .. } => false,
             ExprKind::OfText { function, .. } => !matches!(function, TextFunction::Equals(_) | TextFunction::Within(_) | TextFunction::In(_) | TextFunction::Like(_) | TextFunction::Regex(_)),
             ExprKind::OfRow { function, .. } => !matches!(function, RowFunction::Like(_) | RowFunction::List { kind: ListRow::Any(_) | ListRow::Concat, .. }),
@@ -326,7 +348,17 @@ fn of_text(function: &TextFunction, value: &Expr, column: Names) -> String {
         }
         TextFunction::JsonContains(contains) if contains.is_at_top() => format!("{within} @> {}", quoted(contains.to_string().as_bytes())),
         TextFunction::JsonContains(contains) => format!("json_contains({text}, {})", quoted(contains.to_string().as_bytes())),
-        TextFunction::List(function) if function.kind == ListKind::Length => format!("len({text})"),
+        TextFunction::List(function) => match &function.kind {
+            ListKind::Length => format!("len({text})"),
+            ListKind::Fold(Fold::Extreme { largest }) => format!("{}({text})", if *largest { "list_max" } else { "list_min" }),
+            ListKind::Fold(fold) => format!("list_{}({text})", name_of(fold)),
+            ListKind::Sorted(ListOrder::DISTINCT) => format!("list_distinct({text})"),
+            ListKind::Sorted(order) => format!("{}({text}{})", if order.of_places { "list_grade_up" } else { "list_sort" }, if order.descending { ", 'DESC'" } else { "" }),
+            ListKind::Turned => format!("list_reverse({text})"),
+            ListKind::Flat => format!("flatten({text})"),
+            _ => format!("{}({text})", name_of(function)),
+        },
+        TextFunction::CodePoint => format!("ascii({text})"),
         function => format!("{}({text})", name_of(function)),
     }
 }

@@ -1,6 +1,6 @@
 # Functions over lists
 
-The last part of step 11 of the [action plan](../current_status.md#action-plan). Designed on 2026-12-29, and not built yet.
+The last part of step 11 of the [action plan](../current_status.md#action-plan). Designed on 2026-12-29. The first two steps are built, and so are the functions for vectors. What's left is at [the end](#whats-left).
 
 **Goal:** calculate something for each value of a list, or from all of them, without taking the list apart into rows.
 
@@ -9,7 +9,7 @@ SELECT list_transform(prices, lambda p: p * 1.23), list_filter(tags, lambda t: t
 SELECT [p * 1.23 for p in prices if p > 0] FROM orders;
 ```
 
-**What works today:** making lists, `a[1]`, `a[2:3]`, `list_contains`, `x = ANY(a)`, `array_position`, `list_concat`, `array_to_string`, and `unnest`. `ARRAY(SELECT ...)` is being built. None of the functions in the examples above work yet.
+**What worked before:** making lists, `a[1]`, `a[2:3]`, `list_contains`, `x = ANY(a)`, `array_position`, `list_concat`, `array_to_string`, `unnest` and `ARRAY(SELECT ...)`.
 
 ## What others do
 
@@ -34,17 +34,28 @@ SELECT [p * 1.23 for p in prices if p > 0] FROM orders;
 
 ## How it works
 
-**All values of the lists of a batch are one longer batch.** That's what a list column in Parquet is anyway: the values one after the other, and where each list starts.
+**Functions without a lambda** (`text/list/`) have a kernel each, which works right on the memory of a list. Its numbers are next to each other there, so there's nothing to flatten.
 
-1. **`list_transform`:** the values become a column, together with the number of the row that each one is from. The lambda is an expression like any other over that column, and over the row's own columns, which are looked up by that number. So it's the same generated code, with SIMD, and without a call for each value. The new list has the same starts.
-2. **`list_filter`** is a filter over that column, and then counts what's left of each list.
-3. **`list_sum` and the others** add up a run of values for each row. With few values in each, that's one loop over all of them, which ends a row whenever its last value is there.
-4. **`list_sort` and `list_distinct`** sort each run. Nearly all lists are short, so a simple way in place is enough, and long ones use what `ORDER BY` has.
-5. **`list_reduce`** can't use SIMD, because each step needs the one before. That's a loop with the expression in it.
+- **Sums, the smallest value and so on** (`fold.rs`) take 16 bytes at a time, and 64 in long lists. A null has a 0 in its place, so sums don't have to look for nulls.
+- **Sorting** (`sort.rs`) merges. Four numbers at a time are sorted without a branch, and then runs of 4, 8, 16 and so on are merged from both ends at once. Texts are sorted by their first 8 bytes, together with their places.
+- **Everything about sets** starts with sorted lists: `list_distinct`, `list_unique`, `list_mode`, `list_has_any`, `list_has_all` and `list_intersect`.
 
-**Several functions in a row** never make the lists in between: `list_sum(list_filter(list_transform(a, ...), ...))` is one pass over the values.
+**With a lambda, all lists of a batch become a table** (`runtime/src/each_value.rs`), as casts of lists did before:
 
-**`unnest` stays as it is.** But `ARRAY(SELECT f(x) FROM unnest(a) AS u(x) WHERE ...)` and `(SELECT sum(x) FROM unnest(a) AS u(x))` are the same as `list_transform`, `list_filter` and `list_sum`, so they become that. Today, they're joins.
+```
+lists       values   places   rows         results   lists
+[7, 8]      7        1        0            8         [8, 9]
+[]      →   8        2        0       →    9     →   []
+[NULL]      NULL     1        2            NULL      [NULL]
+```
+
+1. **The lambda is an expression over that table,** so it's compiled as any other one, with SIMD, filters and functions of text. Columns of the row are looked up by the row's number. Whatever doesn't depend on the value is only calculated once for each row, unless it can fail.
+2. **That's a loop of its own.** The pipeline of the query gets a column that's made before it, like `s || t` or `repeat(s, n)`. So nothing else has to know about it.
+3. **A list can be much longer than a batch.** Then its values come in several, and what's found so far stays in memory until the last one. That's about as much as the list itself.
+4. **Several functions in a row become one:** `list_transform(list_filter(a, f), g)` is a single table with a filter. The new list is only made at the end, and also for `list_sum` of it. That costs about a nanosecond for each value, so there's no version without it.
+5. **`list_reduce`** (`runtime/src/reduce.rs`) can't use SIMD within a list, because each step needs the one before. Instead, all lists of a batch take the same step at the same time.
+
+**`unnest` stays as it is.**
 
 ## Where we go further
 
@@ -60,12 +71,33 @@ SELECT [p * 1.23 for p in prices if p > 0] FROM orders;
 - **All types of values,** also lists, JSON, and [structs](struct-and-map.md) once they're there.
 - **Errors:** one in a lambda only counts for rows that the result needs, as [everywhere else](../clarifications.md#errors).
 
-## Steps
+## Measured
 
-1. The aggregates and the other functions, without lambdas.
-2. Lambdas.
-3. The rewriting of subqueries over `unnest`, and vectors.
+CPU time in ms for 15M values, with DuckDB 2.0.1 in brackets. The tables come from `local/experiments/list_functions/make.sh`.
 
-**Tests:** random lists with nulls, empty and very long ones, and random lambdas from the generator of random expressions, against DuckDB, and against the same query with `unnest`.
+| | 3 values in each list | 30 | 3,000 |
+|---|---|---|---|
+| `list_sum(a)` | 56 (206) | 17 (159) | 18 (203) |
+| The same with `(SELECT sum(x) FROM unnest(a) AS u(x))` | 843 (9,313) | 190 (1,129) | 92 (389) |
+| `list_max(a)` | 58 (217) | 18 (155) | 18 (202) |
+| `list_sort(a)` | 92 (689) | 130 (746) | 251 (1,148) |
+| `list_sort(s)`, texts | 283 (858) | 357 (1,041) | 853 (2,499) |
+| `list_distinct(a)` | 99 (1,477) | 142 (1,350) | 264 (1,710) |
+| `list_has_any(a, [5, 77, 1234])` | 142 (935) | 149 (581) | 266 (670) |
+| `list_transform(a, lambda v: v + 1)[1]` | 101 (230) | 51 (183) | 62 (225) |
+| The same with `ARRAY(SELECT v + 1 FROM unnest(a) AS u(v))` | 1,169 (11,429) | 287 (1,581) | 136 (579) |
+| `list_sum(list_transform(a, lambda v: v * 2 + 1))` | 118 (323) | 55 (249) | 66 (301) |
+| `len(list_filter(a, lambda v: v > 50000))` | 90 (269) | 41 (215) | 44 (236) |
+| `list_filter`, then adding a column to each value, then `list_sum` | 127 (374) | 65 (262) | 66 (297) |
+| `list_transform(s, lambda v: upper(v))[1]`, texts | 256 (414) | 184 (382) | 361 (787) |
+| `list_reduce(a, lambda r, v: (r + v) % 1000, 0)` | 195 (376) | 102 (252) | 132 (315) |
 
-**Measure:** all three kinds of functions over lists with 3, 30 and 3,000 values, against DuckDB and against `unnest`.
+That includes reading the lists from Parquet, which is most of it for sums. For 20,000 vectors with 768 floats, `list_cosine_similarity` with a single one takes 43 ms (212), of which 37 are for reading them. With 20 of them, it's 80 ms (405), so about 0.1 µs for each pair.
+
+## What's left
+
+- **Rewriting subqueries:** `ARRAY(SELECT f(x) FROM unnest(a) AS u(x) WHERE ...)` and `(SELECT sum(x) FROM unnest(a) AS u(x))` could become `list_transform`, `list_filter` and `list_sum`. Today, they're joins. With short lists, that's 15 times as slow.
+- **`len(list_filter(...))`** doesn't need the list itself.
+- **Lists of structs,** and `list_zip`, which makes such.
+- **Rare functions:** `list_select`, `list_where`, `a[1:4:2]`, `array_remove`, `array_replace`, `array_positions`, quantiles, `entropy`, `histogram`, `skewness` and `kurtosis`.
+- **`list_sum` of a `DECIMAL(38, 2)[]`,** because lists can't have decimals with more than 18 digits yet.

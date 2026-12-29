@@ -125,11 +125,11 @@ pub fn any(f: &mut Builder, of: Type, list: TextVars, op: Comparison, wanted: &W
     f.get(result)
 }
 
-/// The first place with a null, or 0.
-pub fn first_null(f: &mut Builder, of: Type, list: TextVars) -> Val<X> {
+/// The first place with a null, or with anything else, or 0 if there's none.
+pub fn first(f: &mut Builder, of: Type, list: TextVars, is_null: bool) -> Val<X> {
     let list = ListVars::new(f, list);
     let (result, done) = (f.uninitialized::<X>(), f.label());
-    for_each(f, of, list, &mut |f, number, entry| if let Entry::Null = entry {
+    for_each(f, of, list, &mut |f, number, entry| if matches!(entry, Entry::Null) == is_null {
         let place = f.add_x_imm(number, 1);
         f.set(result, place);
         let one = f.constant::<X>(1);

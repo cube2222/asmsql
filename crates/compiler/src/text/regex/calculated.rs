@@ -1,6 +1,6 @@
 //! Regular expressions that are only known while a query runs, because each row has its own.
 
-use super::{Goal, Options, Regex, parse, parts, program::Program, run::Interpreter, without_ends};
+use super::{Goal, Options, Regex, parse, parts, program::Program, run::Interpreter, similar, without_ends};
 use crate::{Error, Type};
 use std::fmt;
 
@@ -14,6 +14,8 @@ pub struct CalculatedRegex {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Kind {
     Matches,
+    /// The same for a pattern of `SIMILAR TO`.
+    IsSimilar { escape: Option<char> },
     Extract { group: usize },
     /// What takes the place of a match comes with each row as well.
     Replace,
@@ -24,6 +26,11 @@ impl CalculatedRegex {
     /// `regexp_matches`
     pub fn matches(options: &str) -> Result<CalculatedRegex, String> {
         Ok(CalculatedRegex { kind: Kind::Matches, options: Options::new(options, false)? })
+    }
+
+    /// `SIMILAR TO`. See [`similar`] for its patterns.
+    pub fn similar(escape: Option<char>) -> CalculatedRegex {
+        CalculatedRegex { kind: Kind::IsSimilar { escape }, options: Options::default() }
     }
 
     /// `regexp_extract`
@@ -42,7 +49,7 @@ impl CalculatedRegex {
     }
 
     pub fn ty(self) -> Type {
-        if self.kind == Kind::Matches { Type::Boolean } else { Type::Text }
+        if let Kind::Matches | Kind::IsSimilar { .. } = self.kind { Type::Boolean } else { Type::Text }
     }
 
     /// The same as if these were constants. `others` has the pattern, and the replacement if there's one. Fails if the pattern is broken.
@@ -60,10 +67,13 @@ impl CalculatedRegex {
 
     fn parsed(self, others: &[&[u8]]) -> Result<(String, super::Node, Goal), String> {
         let text = |number: usize| String::from_utf8_lossy(others[number]);
-        let pattern = text(0).into_owned();
+        let mut pattern = text(0).into_owned();
+        if let Kind::IsSimilar { escape } = self.kind {
+            pattern = similar::to_regex(&pattern, escape)?;
+        }
         let (node, groups) = parse(&pattern, self.options)?;
         let goal = match self.kind {
-            Kind::Matches => return Ok((pattern, without_ends(node), Goal::Matches)),
+            Kind::Matches | Kind::IsSimilar { .. } => return Ok((pattern, without_ends(node), Goal::Matches)),
             Kind::Extract { group } if group > groups => return Err(format!("it doesn't have {group} groups")),
             Kind::Extract { group } => Goal::Extract { group },
             Kind::Replace => Goal::Replace { with: parts(&text(1), groups)?, all: self.options.all },

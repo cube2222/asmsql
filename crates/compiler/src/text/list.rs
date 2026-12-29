@@ -20,20 +20,28 @@
 
 mod concat;
 mod find;
+mod fold;
+mod gather;
 mod items;
 mod look;
 mod make;
 mod order;
 mod ranges;
 mod series;
+mod sort;
+mod two;
 
 use super::{ConstantText, NEW_TEXT_SLACK, Text, TextVars, WorkSize, intervals::unpacked};
 pub use concat::{Joined, SplitItems};
+pub use fold::Fold;
+pub use gather::{GatherFn, GatherState, gather, gathered_size};
 pub use items::{item, kernel as item_kernel};
 pub use look::{ListVars, add_entries, bit};
 pub use make::kernel as make_kernel;
 pub use ranges::{RANGES_SLACK, RangesFn, RangesKind, RangesState, SameFn, ranges, ranges_size, same};
 pub use series::{simple as simple_series, write as write_series};
+pub use sort::ListOrder;
+pub use two::OfVectors;
 use crate::{Bounds, ColumnType, Comparison, Type, float_order, from_float_order, write_interval, write_value};
 use backend::{Builder, P, Val, Var, X};
 use std::{fmt, ops::Range};
@@ -253,6 +261,18 @@ pub enum ListKind {
     Position(ConstantItem),
     /// The first place with a null, or 0.
     FirstNull,
+    /// The first place with anything else, or 0.
+    FirstPresent,
+    /// The place of a value that comes most often, or 0. Values that are the same have to be next to each other.
+    LongestRun,
+    /// A single value from all of them.
+    Fold(Fold),
+    /// All values in another order.
+    Sorted(ListOrder),
+    /// The last value comes first.
+    Turned,
+    /// The values are lists themselves, and this has the values of all of them.
+    Flat,
     /// A text whose order is the one of the list, see [`order`]. The list itself can come after it.
     SortKey { with_list: bool },
     /// The list at the end of that.
@@ -313,23 +333,35 @@ impl ListFunction {
     pub fn ty(&self) -> Type {
         match self.kind {
             ListKind::HasNulls | ListKind::Has(_) | ListKind::Any(..) => Type::Boolean,
-            ListKind::Length | ListKind::Position(_) | ListKind::FirstNull => Type::Int64,
-            ListKind::Get(_) => self.of,
-            ListKind::Slice(..) | ListKind::OfSortKey | ListKind::OfItems => Type::list(self.of),
+            ListKind::Length | ListKind::Position(_) | ListKind::FirstNull | ListKind::FirstPresent | ListKind::LongestRun => Type::Int64,
+            ListKind::Get(_) | ListKind::Flat => self.of,
+            ListKind::Fold(fold) => fold.ty(self.of),
+            ListKind::Sorted(ListOrder { of_places: true, .. }) => Type::list(Type::Int64),
+            ListKind::Slice(..) | ListKind::OfSortKey | ListKind::OfItems | ListKind::Sorted(_) | ListKind::Turned => Type::list(self.of),
             ListKind::SortKey { .. } | ListKind::Joined(_) | ListKind::SplitItems(_) => Type::Text,
         }
     }
 
     pub fn bounds(&self) -> Bounds {
         match self.kind {
-            ListKind::Length | ListKind::Position(_) | ListKind::FirstNull => Bounds::new(0, i32::MAX as i64),
+            ListKind::Length | ListKind::Position(_) | ListKind::FirstNull | ListKind::FirstPresent | ListKind::LongestRun | ListKind::Fold(Fold::Count) => Bounds::new(0, i32::MAX as i64),
             _ => self.ty().limits(),
         }
     }
 
     /// Whether it writes new strings.
     pub fn makes_text(&self) -> bool {
-        matches!(self.kind, ListKind::Slice(..) | ListKind::SortKey { .. } | ListKind::OfItems | ListKind::Joined(_) | ListKind::SplitItems(_))
+        matches!(self.kind, ListKind::Slice(..) | ListKind::SortKey { .. } | ListKind::OfItems | ListKind::Joined(_) | ListKind::SplitItems(_) | ListKind::Sorted(_) | ListKind::Turned | ListKind::Flat)
+    }
+
+    /// Whether the result is a number with an [error](crate::error_at) next to it.
+    pub fn can_fail(&self) -> bool {
+        matches!(self.kind, ListKind::Fold(fold) if fold.can_fail(self.of))
+    }
+
+    /// The address of that error, or 0.
+    pub fn error(&self, list: &[u8]) -> i64 {
+        if let ListKind::Fold(fold) = self.kind { fold.apply(List::new(self.of, list)).err().unwrap_or(0) } else { 0 }
     }
 
     /// A simple version, for tests and constants. Only for functions whose result is a number.
@@ -343,6 +375,9 @@ impl ListFunction {
             ListKind::Any(op, item) => list.iter().flatten().any(|other| op.holds(order_of(item.item(), other, self.of), 0)) as i64,
             ListKind::Position(item) => list.iter().position(|other| other == Some(item.item())).map_or(0, |number| number as i64 + 1),
             ListKind::FirstNull => list.iter().position(|other| other.is_none()).map_or(0, |number| number as i64 + 1),
+            ListKind::FirstPresent => list.iter().position(|other| other.is_some()).map_or(0, |number| number as i64 + 1),
+            ListKind::LongestRun => sort::simple_longest_run(list),
+            ListKind::Fold(fold) => fold.apply(list).unwrap_or(0),
             _ => unreachable!("the result is a string"),
         }
     }
@@ -363,6 +398,17 @@ impl ListFunction {
                 key
             }
             ListKind::OfItems => items::simple_list(self.of, text),
+            ListKind::Fold(Fold::Extreme { largest }) => {
+                let texts = list.iter().flatten().map(|item| if let Item::Bytes(bytes) = item { bytes } else { unreachable!("it's a list of texts") });
+                if *largest { texts.max() } else { texts.min() }.unwrap_or(b"").to_vec()
+            }
+            ListKind::Sorted(order) => sort::simple(list, *order),
+            ListKind::Turned => sort::simple_pick(list, (1..=list.len() as i64).rev()),
+            ListKind::Flat => {
+                let of = values_of(self.of).expect("its values are lists");
+                let lists = list.iter().flatten().map(|item| if let Item::Bytes(bytes) = item { List::new(of, bytes) } else { unreachable!("they are lists") });
+                list_of(of, &lists.flat_map(|list| list.iter()).collect::<Vec<_>>())
+            }
             ListKind::Joined(joined) => joined.apply(list.iter().map(|item| item.map(|item| if let Item::Bytes(bytes) = item { bytes } else { unreachable!("it's a list of texts") }))),
             ListKind::SplitItems(split) => split.apply(text),
             ListKind::OfSortKey => {
@@ -381,6 +427,9 @@ impl ListFunction {
             ListKind::OfItems => lens.map(|len| items::longest(self.of, len)).sum(),
             ListKind::Joined(joined) => lens.map(|len| joined.longest(len)).sum(),
             ListKind::SplitItems(split) => lens.map(|len| split.longest(len)).sum(),
+            ListKind::Sorted(order) => lens.map(|len| sort::longest(self.of, len, *order)).sum(),
+            ListKind::Turned => lens.map(|len| sort::longest_turned(self.of, len)).sum(),
+            ListKind::Flat => lens.map(concat::longest).sum(),
             _ => return WorkSize::default(),
         };
         WorkSize { strings: strings + NEW_TEXT_SLACK, ..WorkSize::default() }
@@ -410,12 +459,15 @@ impl ListFunction {
             }
             ListKind::Any(op, item) => find::any(f, self.of, list, *op, &find::Wanted::Constant(item)),
             ListKind::Position(item) => find::position(f, self.of, list, &find::Wanted::Constant(item)),
-            ListKind::FirstNull => find::first_null(f, self.of, list),
+            ListKind::FirstNull => find::first(f, self.of, list, true),
+            ListKind::FirstPresent => find::first(f, self.of, list, false),
+            ListKind::LongestRun => sort::longest_run(f, self.of, list),
+            ListKind::Fold(fold) => fold.emit(f, self.of, list)[0],
             _ => unreachable!("the result is a string"),
         }
     }
 
-    /// The same if the result is a part of the list.
+    /// The same if the result is a part of the list, or a number that has an error next to it.
     pub fn emit_text(&self, f: &mut Builder, list: TextVars) -> [Val<X>; 2] {
         match &self.kind {
             ListKind::Get(place) => {
@@ -423,6 +475,8 @@ impl ListFunction {
                 look::text(f, list, place)
             }
             ListKind::OfSortKey => order::emit_list(f, list),
+            ListKind::Fold(Fold::Extreme { largest }) if self.of.is_text() => fold::extreme_text(f, self.of, list, *largest),
+            ListKind::Fold(fold) => fold.emit(f, self.of, list),
             _ => unreachable!("it's a number, or a new string"),
         }
     }
@@ -438,6 +492,9 @@ impl ListFunction {
             ListKind::OfItems => items::emit(f, self.of, list, strings),
             ListKind::Joined(joined) => joined.emit(f, list, strings),
             ListKind::SplitItems(split) => split.emit(f, list, strings),
+            ListKind::Sorted(order) => sort::emit(f, self.of, list, *order, strings),
+            ListKind::Turned => sort::emit_turned(f, self.of, list, strings),
+            ListKind::Flat => concat::flat(f, values_of(self.of).expect("its values are lists"), list, strings),
             _ => unreachable!("it isn't a new string"),
         }
     }
@@ -461,6 +518,13 @@ pub enum ListRow {
     Concat,
     /// `generate_series`, from its first value, the step and how many values there are.
     Series,
+    /// The values that both lists have. In both, they have to be sorted, without nulls and with each value only once.
+    Common,
+    /// How many these are.
+    CountCommon,
+    /// The list with another number of values. If it `fills`, its last value isn't one of them, but takes the place of those that are missing. Otherwise, these are null.
+    Resize { fills: bool },
+    OfVectors(OfVectors),
 }
 
 impl ListRow {
@@ -471,19 +535,20 @@ impl ListRow {
             ListRow::Any(_) | ListRow::Position => 1 + of.is_text() as usize,
             ListRow::Make(count) => if of.is_text() { count } else { 0 },
             ListRow::Item => of.is_text() as usize,
-            ListRow::Concat => 2,
+            ListRow::Concat | ListRow::Common | ListRow::CountCommon | ListRow::OfVectors(_) => 2,
+            ListRow::Resize { .. } => 1,
             ListRow::Series => 0,
         }
     }
 
     pub fn numbers(self, of: Type) -> usize {
         match self {
-            ListRow::Has | ListRow::Get => 1,
+            ListRow::Has | ListRow::Get | ListRow::Resize { .. } => 1,
             ListRow::Slice => 2,
             ListRow::Any(_) | ListRow::Position => !of.is_text() as usize,
             ListRow::Make(count) => if of.is_text() { 0 } else { count },
             ListRow::Item => !of.is_text() as usize,
-            ListRow::Concat => 0,
+            ListRow::Concat | ListRow::Common | ListRow::CountCommon | ListRow::OfVectors(_) => 0,
             ListRow::Series => 3,
         }
     }
@@ -491,9 +556,9 @@ impl ListRow {
     pub fn ty(self, of: Type) -> Type {
         match self {
             ListRow::Has | ListRow::Any(_) => Type::Boolean,
-            ListRow::Get => of,
-            ListRow::Position => Type::Int64,
-            ListRow::Slice | ListRow::Make(_) | ListRow::Concat | ListRow::Series => Type::list(of),
+            ListRow::Get | ListRow::OfVectors(_) => of,
+            ListRow::Position | ListRow::CountCommon => Type::Int64,
+            ListRow::Slice | ListRow::Make(_) | ListRow::Concat | ListRow::Series | ListRow::Common | ListRow::Resize { .. } => Type::list(of),
             ListRow::Item => Type::Text,
         }
     }
@@ -507,7 +572,7 @@ impl ListRow {
             ListRow::Slice => ListKind::Slice(numbers[0], numbers[1]),
             ListRow::Any(op) => ListKind::Any(op, item()?),
             ListRow::Position => ListKind::Position(item()?),
-            ListRow::Make(_) | ListRow::Item | ListRow::Concat | ListRow::Series => return None,
+            ListRow::Make(_) | ListRow::Item | ListRow::Concat | ListRow::Series | ListRow::Common | ListRow::CountCommon | ListRow::Resize { .. } | ListRow::OfVectors(_) => return None,
         };
         Some(ListFunction { of, kind })
     }
@@ -527,6 +592,8 @@ impl ListRow {
             ListRow::Item if of.is_text() => texts() + rows * END_WIDTH + NEW_TEXT_SLACK,
             ListRow::Concat => values.chunks_exact(width.max(1)).map(|row| concat::longest(self.bytes(of, row))).sum::<usize>() + NEW_TEXT_SLACK,
             ListRow::Series => values.chunks_exact(width.max(1)).map(|row| series::size(row[2] as i64)).fold(NEW_TEXT_SLACK, usize::saturating_add),
+            ListRow::Common => values.chunks_exact(width.max(1)).map(|row| sort::longest_turned(of, Text { first: row[0], rest: 0 }.len())).sum::<usize>() + NEW_TEXT_SLACK,
+            ListRow::Resize { fills } => values.chunks_exact(width.max(1)).map(|row| sort::longest_resized(self.bytes(of, row), row[2] as i64, fills)).fold(NEW_TEXT_SLACK, usize::saturating_add),
             _ => 0,
         }
     }
@@ -539,6 +606,7 @@ impl ListRow {
             ListRow::Item => bytes + END_WIDTH,
             ListRow::Concat => concat::longest(bytes),
             ListRow::Series => series::size(row[2] as i64),
+            ListRow::Resize { fills } => sort::longest_resized(bytes, row[2] as i64, fills),
             _ => return false,
         };
         u32::try_from(longest).is_err()
@@ -552,7 +620,9 @@ impl ListRow {
             ListRow::Get => look::number(f, of, texts[0], numbers[0].fixed()),
             ListRow::Position => find::position(f, of, texts[0], &wanted()),
             ListRow::Any(op) => find::any(f, of, texts[0], op, &wanted()),
-            ListRow::Slice | ListRow::Make(_) | ListRow::Item | ListRow::Concat | ListRow::Series => unreachable!("the result is a text"),
+            ListRow::CountCommon => two::count_common(f, of, [texts[0], texts[1]]),
+            ListRow::OfVectors(function) => function.emit(f, of, [texts[0], texts[1]]),
+            ListRow::Slice | ListRow::Make(_) | ListRow::Item | ListRow::Concat | ListRow::Series | ListRow::Common | ListRow::Resize { .. } => unreachable!("the result is a text"),
         }
     }
 
@@ -563,9 +633,31 @@ impl ListRow {
             ListRow::Slice => make::slice(f, of, texts[0], [numbers[0].fixed(), numbers[1].fixed()], strings),
             ListRow::Concat => concat::concat(f, of, [texts[0], texts[1]], strings),
             ListRow::Series => series::emit(f, [numbers[0], numbers[1], numbers[2]], strings),
+            ListRow::Common => two::write_common(f, of, [texts[0], texts[1]], strings),
+            ListRow::Resize { fills } => sort::resize(f, of, texts[0], numbers[0].fixed(), fills, strings),
             _ => unreachable!("the result is a number, or it has a kernel of its own"),
         }
     }
+}
+
+/// A number from two lists. A simple version.
+pub fn simple_two(function: ListRow, of: Type, lists: [&[u8]; 2]) -> i64 {
+    let lists = lists.map(|list| List::new(of, list));
+    match function {
+        ListRow::CountCommon => two::simple_common(lists).len() as i64,
+        ListRow::OfVectors(function) => function.apply(lists),
+        _ => unreachable!("the result is a text, or it's about one list"),
+    }
+}
+
+/// The values that both lists have. A simple version.
+pub fn simple_common(of: Type, lists: [&[u8]; 2]) -> Vec<u8> {
+    list_of(of, &two::simple_common(lists.map(|list| List::new(of, list))))
+}
+
+/// A list with another number of values. A simple version.
+pub fn simple_resize(of: Type, list: &[u8], count: i64, fills: bool) -> Vec<u8> {
+    sort::simple_resize(List::new(of, list), count, fills)
 }
 
 /// The values of both lists. A simple version.
@@ -623,6 +715,12 @@ impl fmt::Debug for ListFunction {
             ListKind::Slice(from, to) => write!(f, "Slice({of}, {from}, {to})"),
             ListKind::Any(op, item) => write!(f, "Any({of}, {item:?} {op:?})"),
             ListKind::FirstNull => write!(f, "FirstNull({of})"),
+            ListKind::FirstPresent => write!(f, "FirstPresent({of})"),
+            ListKind::LongestRun => write!(f, "LongestRun({of})"),
+            ListKind::Fold(fold) => write!(f, "{fold:?}({of})"),
+            ListKind::Sorted(order) => write!(f, "{order:?}({of})"),
+            ListKind::Turned => write!(f, "Turned({of})"),
+            ListKind::Flat => write!(f, "Flat({of})"),
             ListKind::Position(item) => write!(f, "ItemPosition({of}, {item:?})"),
             ListKind::SortKey { with_list } => write!(f, "SortKey({of}, {with_list})"),
             ListKind::OfSortKey => write!(f, "OfSortKey({of})"),

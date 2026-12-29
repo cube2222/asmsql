@@ -290,6 +290,22 @@ pub fn aes_round(a: [u8; 16], m: [u8; 16]) -> [u8; 16] {
     })
 }
 
+fn sha256_mixed(word: u32, turns: [u32; 2], shift: u32) -> u32 {
+    word.rotate_right(turns[0]) ^ word.rotate_right(turns[1]) ^ word >> shift
+}
+
+/// Four rounds of SHA-256, as in [FIPS 180-4](https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.180-4.pdf).
+fn sha256_rounds(abcd: [u32; 4], efgh: [u32; 4], words: [u32; 4]) -> ([u32; 4], [u32; 4]) {
+    let turned = |word: u32, turns: [u32; 3]| turns.into_iter().fold(0, |all, by| all ^ word.rotate_right(by));
+    let ([mut a, mut b, mut c, mut d], [mut e, mut f, mut g, mut h]) = (abcd, efgh);
+    for word in words {
+        let first = h.wrapping_add(turned(e, [6, 11, 25])).wrapping_add(e & f ^ !e & g).wrapping_add(word);
+        let second = turned(a, [2, 13, 22]).wrapping_add(a & b ^ a & c ^ b & c);
+        (h, g, f, e, d, c, b, a) = (g, f, e, d.wrapping_add(first), c, b, a, first.wrapping_add(second));
+    }
+    ([a, b, c, d], [e, f, g, h])
+}
+
 /// Calculates with the lanes of two vectors with 64-bit floats.
 fn floats64(n: [u64; 2], m: [u64; 2], calculate: impl Fn(f64, f64) -> f64) -> [u64; 2] {
     from_fn(|i| floats::or_nan64(calculate(float(n[i]), float(m[i])), &[n[i], m[i]]))
@@ -815,6 +831,9 @@ instructions! { cpu;
     fmla_2d(a: D2, n: D2, m: D2) -> (d: D2 = a)
         "fmla v{d}.2d, v{n}.2d, v{m}.2d" [0x4e60cc00 | m << 16 | n << 5 | d]
         { from_fn(|i| floats::multiply_add(a[i], n[i], m[i])) }
+    fmla_4s(a: S4, n: S4, m: S4) -> (d: S4 = a)
+        "fmla v{d}.4s, v{n}.4s, v{m}.4s" [0x4e20cc00 | m << 16 | n << 5 | d]
+        { from_fn(|i| floats::multiply_add32(a[i], n[i], m[i])) }
     /// The same, but with the sign of `n * m` changed.
     fmls_2d(a: D2, n: D2, m: D2) -> (d: D2 = a)
         "fmls v{d}.2d, v{n}.2d, v{m}.2d" [0x4ee0cc00 | m << 16 | n << 5 | d]
@@ -961,6 +980,25 @@ instructions! { cpu;
     /// A round of AES on `a ^ m`. Each bit of the input can change 32 bits of the result, and after two of them all 128.
     aes_16b(a: B16, m: B16) -> (d: B16 = a)
         "aese v{d}.16b, v{m}.16b\naesmc v{d}.16b, v{d}.16b" [0x4e284800 | m << 5 | d, 0x4e286800 | d << 5 | d] { aes_round(a, m) }
+
+    /// Four rounds of SHA-256. `abcd` and `efgh` are its state, and `words` has the next words of the block with their constants added. This gives the new `abcd`.
+    sha256h(abcd: S4, efgh: S4, words: S4) -> (d: S4 = abcd)
+        "sha256h q{d}, q{efgh}, v{words}.4s" [0x5e004000 | words << 16 | efgh << 5 | d] { sha256_rounds(abcd, efgh, words).0 }
+    /// The same rounds, but this gives the new `efgh`.
+    sha256h2(efgh: S4, abcd: S4, words: S4) -> (d: S4 = efgh)
+        "sha256h2 q{d}, q{abcd}, v{words}.4s" [0x5e005000 | words << 16 | abcd << 5 | d] { sha256_rounds(abcd, efgh, words).1 }
+    /// The first half of calculating four more words from the 16 before them, of which this takes the first 8.
+    sha256su0(a: S4, b: S4) -> (d: S4 = a)
+        "sha256su0 v{d}.4s, v{b}.4s" [0x5e282800 | b << 5 | d]
+        { from_fn(|i| a[i].wrapping_add(sha256_mixed(*a.iter().chain(&b).nth(i + 1).unwrap(), [7, 18], 3))) }
+    /// The second half, with the last 8.
+    sha256su1(a: S4, c: S4, last: S4) -> (d: S4 = a)
+        "sha256su1 v{d}.4s, v{c}.4s, v{last}.4s" [0x5e006000 | last << 16 | c << 5 | d]
+        {
+            let mut words: Vec<u32> = c.into_iter().chain(last).collect();
+            (0..4).for_each(|i| words.push(a[i].wrapping_add(words[i + 1]).wrapping_add(sha256_mixed(words[i + 6], [17, 19], 10))));
+            from_fn(|i| words[8 + i])
+        }
 
     // ---- Rearranging lanes ----
 

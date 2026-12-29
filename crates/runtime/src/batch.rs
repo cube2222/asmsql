@@ -5,6 +5,7 @@ use crate::{
     Error, Result,
     choice::Choice,
     each_value::{EachValueBuffers, EachValueKernels},
+    reduce::{ReduceBuffers, ReduceKernels},
     joins::{Lookup, LookupBuffers},
     kernels::{compile, decode},
     limit::QueryMemory,
@@ -320,13 +321,15 @@ struct MadeKernel<'a> {
     patterns: Option<Patterns>,
     /// If it's something for each value of a list.
     each_value: Option<Box<EachValueKernels<'a>>>,
+    reduce: Option<Box<ReduceKernels<'a>>>,
 }
 
 impl<'a> MadeKernel<'a> {
     fn new(made: &'a Made, memory: &'a QueryMemory) -> Self {
         let each_value = if let MadeOf::Values(of) = &made.how { Some(Box::new(EachValueKernels::new(of, memory))) } else { None };
+        let reduce = if let MadeOf::Reduced(of) = &made.how { Some(Box::new(ReduceKernels::new(of, memory))) } else { None };
         let patterns = if let MadeOf::Function(function) = made.how { Patterns::new(function) } else { None };
-        MadeKernel { made, kernel: BatchKernel::new(&made.pipeline), function: OnceLock::new(), patterns, each_value }
+        MadeKernel { made, kernel: BatchKernel::new(&made.pipeline), function: OnceLock::new(), patterns, each_value, reduce }
     }
 }
 
@@ -653,6 +656,7 @@ pub struct Batch<'a> {
     calculated: Vec<Calculated>,
     /// For those with something for each value of a list.
     each_value: Vec<Option<Box<EachValueBuffers<'a>>>>,
+    reduce: Vec<Option<Box<ReduceBuffers<'a>>>>,
     lookups: Vec<Option<LookupBuffers<'a>>>,
     /// Output of a filter.
     numbers: Vec<u32>,
@@ -717,6 +721,7 @@ impl<'a> Batch<'a> {
             put_back: (0..count).map(|_| Picked::default()).collect(),
             calculated: columns.iter().map(|_| Calculated::default()).collect(),
             each_value: filters.made.iter().map(|made| made.as_ref()?.each_value.as_ref().map(|each_value| Box::new(each_value.buffers()))).collect(),
+            reduce: filters.made.iter().map(|made| made.as_ref()?.reduce.as_ref().map(|reduce| Box::new(reduce.buffers()))).collect(),
             lookups: (0..lookups).map(|number| filters.buffers(number)).collect(),
             numbers: vec![0; BATCH + SLACK],
             unused: vec![],
@@ -951,7 +956,7 @@ impl<'a> Batch<'a> {
     }
 
     /// Makes a column from others, for the rows that are left. These are there already.
-    fn make(&mut self, MadeKernel { made, kernel, function, patterns, each_value }: &'a MadeKernel<'a>, column: usize) -> Result<()> {
+    fn make(&mut self, MadeKernel { made, kernel, function, patterns, each_value, reduce }: &'a MadeKernel<'a>, column: usize) -> Result<()> {
         let (count, columns) = (self.count(), &mut self.columns);
         let Calculated { arguments, values, valid, work, patterns: pattern_buffers } = &mut self.calculated[column];
         values.resize((BATCH + ROWS_PER_STEP) * 2, 0);
@@ -981,21 +986,25 @@ impl<'a> Batch<'a> {
                 arguments.resize(BATCH * function.width() + TEXT_SLACK / 8, 0);
                 (&mut *arguments, function.width())
             }
-            MadeOf::Values(_) => {
-                arguments.resize(BATCH * 2 + TEXT_SLACK / 8, 0);
-                (&mut *arguments, 2)
+            MadeOf::Values(_) | MadeOf::Reduced(_) => {
+                let width = made.how.width();
+                arguments.resize(BATCH * width + TEXT_SLACK / 8, 0);
+                (&mut *arguments, width)
             }
         };
         let (output_at, valid_at, strings) = (output.as_mut_ptr().cast(), valid.as_mut_ptr(), work.strings.as_mut_ptr());
-        let each_buffers = &mut self.each_value[column];
+        let (each_buffers, reduce_buffers) = (&mut self.each_value[column], &mut self.reduce[column]);
         let mut run = |rows: usize| {
             let mut state = GroupState { output: output_at, valid: valid_at, strings, ..NO_STATE };
             if rows == 0 {
                 return Ok(());
             }
             unsafe { kernel.run(columns, rows, false, &raw mut state)? };
+            if let (Some(reduce), Some(buffers)) = (reduce, &mut *reduce_buffers) {
+                return unsafe { reduce.run(from_raw_parts(output_at.cast(), rows * width), buffers, results.cast(), valid_at) };
+            }
             let (Some(each_value), Some(buffers)) = (each_value, &mut *each_buffers) else { return Ok(()) };
-            unsafe { each_value.run(from_raw_parts(output_at.cast(), rows), buffers, results.cast(), work) }
+            unsafe { each_value.run(from_raw_parts(output_at.cast(), rows * width), buffers, results.cast(), work) }
         };
         if self.ends_at_errors {
             let works = run_until_error(count, &mut self.failed, run)?.0;

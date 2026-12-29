@@ -1,0 +1,407 @@
+//! Functions that calculate something for each value of a list, such as `list_transform(a, lambda x: x + 1)` and `list_filter(a, lambda x: x > 1)`. A lambda can also use the
+//! columns of the row, and have others in it.
+//!
+//! Before parsing, two other ways to write that become the same:
+//!
+//! ```text
+//! list_transform(a, x -> x + 1)       list_transform(a, lambda x: x + 1)
+//! [x + 1 for x in a if x > 1]         list_comprehension(a, lambda x: x + 1, lambda x: x > 1)
+//! ```
+//!
+//! For other functions, `x -> y` is about JSON.
+
+use super::{
+    expression::{Results, Scope, expression},
+    list_functions::list,
+    lists::{self, values_of},
+    star::Star,
+    subqueries::Around,
+    types, unsupported,
+    walk::walk,
+    Columns,
+};
+use crate::{Each, Expr, ExprKind, Reduce, Result, Type};
+use sqlparser::{
+    ast::{self, Ident, LambdaFunction, LambdaFunctionParameter, LambdaSyntax, OneOrManyWithParens, Visitor},
+    parser::{Parser, ParserError},
+    tokenizer::{Token, TokenWithSpan},
+};
+use std::{cell::RefCell, ops::ControlFlow, sync::atomic::{AtomicUsize, Ordering::Relaxed}};
+
+/// The function that a comprehension becomes. Nobody has to write that.
+const COMPREHENSION: &str = "list_comprehension";
+
+/// What's behind a name such as `list_transform`.
+fn kind(name: &str) -> Option<&str> {
+    let short = name.strip_prefix("list_").or_else(|| name.strip_prefix("array_")).unwrap_or(name);
+    ["transform", "apply", "filter", "reduce", "comprehension"].contains(&short).then_some(short)
+}
+
+/// `None` if there's no function with this name here.
+pub fn function(expr: &ast::Expr, name: &str, arguments: &[ast::Expr], scope: &mut dyn Scope) -> Option<Result<Expr>> {
+    Some(match (kind(name)?, arguments) {
+        ("transform" | "apply", [values, value]) => for_each(expr, values, Some(value), None, scope),
+        ("reduce", [values, next, start @ ..]) if start.len() <= 1 => reduced(expr, values, next, start.first(), scope),
+        ("filter", [values, filter]) => for_each(expr, values, None, Some(filter), scope),
+        ("comprehension", [values, value, filter @ ..]) if filter.len() <= 1 => for_each(expr, values, Some(value), filter.first(), scope),
+        _ => return None,
+    })
+}
+
+/// The new list has `value` for each value of the old one for which `filter` is true.
+fn for_each(expr: &ast::Expr, values: &ast::Expr, value: Option<&ast::Expr>, filter: Option<&ast::Expr>, scope: &mut dyn Scope) -> Result<Expr> {
+    /// Up to this many values, a list whose values are known one by one becomes a new one like that.
+    const FEW: usize = 100;
+    let list = list(expr, values, scope)?;
+    let of = values_of(list.ty).expect("it's a list");
+    let [value, filter] = [value, filter].map(|lambda| lambda.map(|lambda| Lambda::new(expr, lambda, 1)).transpose());
+    let (value, filter) = (value?, filter?);
+    let mut both = |item: Expr, place: Expr| -> Result<(Expr, Option<Expr>)> {
+        let arguments = [item, place];
+        let filter = filter.as_ref().map(|filter| condition(expr, filter.call(&arguments, scope)?)).transpose()?;
+        let [item, _] = &arguments;
+        let value = value.as_ref().map_or_else(|| Ok(item.clone()), |value| value.call(&arguments, scope))?;
+        Ok((value, filter))
+    };
+    if let Some(items) = lists::known_values(&list, FEW) {
+        let results = items.into_iter().zip(1..).map(|(item, place)| both(item, Expr::constant(place, Type::Int64))).collect::<Result<Vec<_>>>()?;
+        let is_known = |filter: &Option<Expr>| filter.as_ref().is_none_or(|filter| matches!(filter.kind, ExprKind::Constant(_) | ExprKind::Null));
+        if !results.is_empty() && results.iter().all(|(_, filter)| is_known(filter)) {
+            let ty = results[0].0.ty;
+            let left: Vec<Option<Expr>> = results.into_iter().filter(|(_, filter)| filter.as_ref().is_none_or(|filter| types::constant(filter) == Some(1))).map(|(value, _)| Some(value)).collect();
+            return if left.is_empty() { Ok(Expr::list(ty, &[])) } else { lists::make(types::alternatives(left)?) };
+        }
+    }
+    let own = own_columns();
+    let (value, filter) = both(Expr::column(own, of), Expr::column(own + 1, Type::Int64))?;
+    let others = RefCell::new(vec![]);
+    let each = Each { filter: filter.map(|filter| inside(&filter, own, Each::OTHERS, &others)), value: inside(&value, own, Each::OTHERS, &others) };
+    each.filter.iter().chain([&each.value]).try_for_each(|part| check(expr, part))?;
+    Ok(Expr::each_value(list, others.into_inner(), each))
+}
+
+/// A filter that isn't a boolean can still be cast to one, as in DuckDB.
+fn condition(expr: &ast::Expr, condition: Expr) -> Result<Expr> {
+    match condition.ty {
+        Type::Boolean => Ok(condition),
+        _ if types::is_null(&condition) => Ok(Expr::null(Type::Boolean)),
+        ty if types::is_number(ty) => types::cast(condition, Type::Boolean),
+        ty => unsupported(format!("`{expr}`, because {ty} isn't a condition")),
+    }
+}
+
+/// While a lambda is looked at, columns from this number on stand for its arguments. No table has as many.
+fn own_columns() -> usize {
+    static LAMBDAS: AtomicUsize = AtomicUsize::new(0);
+    (1 << 40) + Reduce::OTHERS * LAMBDAS.fetch_add(1, Relaxed)
+}
+
+/// `list_reduce(a, lambda r, x: r + x, 0)`
+fn reduced(expr: &ast::Expr, values: &ast::Expr, next: &ast::Expr, start: Option<&ast::Expr>, scope: &mut dyn Scope) -> Result<Expr> {
+    let mut list = list(expr, values, scope)?;
+    let next = Lambda::new(expr, next, 2)?;
+    let start = start.map(|start| expression(start, scope)).transpose()?;
+    let mut ty = match &start {
+        Some(start) if !types::is_null(start) => start.ty,
+        _ => values_of(list.ty).expect("it's a list"),
+    };
+    // The result of a step has the type that the next one gets, so both have to be the same in the end.
+    let own = own_columns();
+    let next = loop {
+        if start.is_none() && values_of(list.ty) != Some(ty) {
+            list = lists::cast(list, ty, false)?;
+        }
+        let of = values_of(list.ty).expect("it's a list");
+        let arguments = [Expr::column(own + Reduce::RESULT, ty), Expr::column(own + Reduce::VALUE, of), Expr::column(own + Reduce::PLACE, Type::Int64)];
+        let next = next.call(&arguments, scope)?;
+        let common = if types::is_null(&next) { ty } else { types::common(ty, next.ty)? };
+        if common == ty {
+            break types::cast(next, ty)?;
+        }
+        ty = common;
+    };
+    let start = start.map(|start| types::cast(start, ty)).transpose()?;
+    let start_number = start.is_some().then_some(0);
+    let others = RefCell::new(start.into_iter().collect());
+    let next = inside(&next, own, Reduce::OTHERS, &others);
+    check(expr, &next)?;
+    Ok(Expr::reduced(list, others.into_inner(), Reduce { start: start_number, next }))
+}
+
+/// The same expression as in [`Each`] or [`Reduce`], given how many arguments there are before the others. Whatever doesn't need the value or its place is only calculated once for each row, and goes to `others`. That's not possible if it can fail,
+/// because then a row without any values would fail as well.
+fn inside(expr: &Expr, own: usize, arguments: usize, others: &RefCell<Vec<Expr>>) -> Expr {
+    expr.replaced(&|part| {
+        if let ExprKind::Column(number) = part.kind && (own..own + arguments).contains(&number) {
+            return Some(Expr::column(number - own, part.ty));
+        }
+        let columns = part.column_numbers();
+        // Nobody would notice one in here that isn't known yet.
+        let is_unknown = part.kind == ExprKind::Unknown;
+        let is_other = is_unknown || !columns.is_empty() && columns.range(own..own + arguments).next().is_none() && (matches!(part.kind, ExprKind::Column(_)) || !part.is_fallible());
+        is_other.then(|| {
+            let mut others = others.borrow_mut();
+            others.push(part.clone());
+            Expr::column(arguments + others.len() - 1, part.ty)
+        })
+    })
+}
+
+/// The planner would have to know about these.
+fn check(expr: &ast::Expr, part: &Expr) -> Result<()> {
+    let is_large = |part: &Expr| part.ty.is_large() || matches!(part.kind, ExprKind::LargeConstant(_));
+    if part.find(is_large).is_empty() { Ok(()) } else { unsupported(format!("`{expr}`, because its lambda is about decimals that need more than 64 bits")) }
+}
+
+/// A lambda in a query.
+struct Lambda<'e> {
+    names: Vec<&'e Ident>,
+    body: &'e ast::Expr,
+}
+
+impl<'e> Lambda<'e> {
+    /// `least` is how many names it needs. One more can stand for the place.
+    fn new(expr: &ast::Expr, lambda: &'e ast::Expr, least: usize) -> Result<Self> {
+        let ast::Expr::Lambda(LambdaFunction { params, body, .. }) = lambda else { return unsupported(format!("`{expr}`, because `{lambda}` isn't a lambda, such as `lambda x: x + 1`")) };
+        let names: Vec<&Ident> = params.iter().map(|LambdaFunctionParameter { name, .. }| name).collect();
+        if !(least..=least + 1).contains(&names.len()) {
+            let arguments = if least == 1 { "a value" } else { "the result so far and the next value" };
+            return unsupported(format!("`{expr}`, because its lambda gets {arguments}, and maybe the place"));
+        }
+        if walk(&**body, &mut Subqueries).is_break() {
+            return unsupported(format!("`{expr}`, because there's a subquery in its lambda"));
+        }
+        Ok(Lambda { names, body })
+    }
+
+    /// What it calculates from these arguments.
+    fn call(&self, arguments: &[Expr], scope: &mut dyn Scope) -> Result<Expr> {
+        expression(self.body, &mut LambdaScope { outer: scope, names: &self.names, arguments })
+    }
+}
+
+struct Subqueries;
+
+impl Visitor for Subqueries {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, _: &ast::Query) -> ControlFlow<()> {
+        ControlFlow::Break(())
+    }
+}
+
+/// Within a lambda, its names come before all others.
+struct LambdaScope<'s, 'a> {
+    outer: &'s mut dyn Scope<'a>,
+    names: &'s [&'s Ident],
+    arguments: &'s [Expr],
+}
+
+impl LambdaScope<'_, '_> {
+    fn argument(&self, name: &Ident) -> Option<&Expr> {
+        let is_same = |own: &&Ident| own.value.eq_ignore_ascii_case(&name.value);
+        self.names.iter().position(is_same).map(|number| &self.arguments[number])
+    }
+}
+
+impl<'a> Scope<'a> for LambdaScope<'_, 'a> {
+    fn around(&self) -> Around<'a> {
+        self.outer.around()
+    }
+
+    fn column(&mut self, expr: &ast::Expr) -> Result<Option<Expr>> {
+        struct Finder<'f>(&'f dyn Fn(&Ident) -> bool);
+        impl Visitor for Finder<'_> {
+            type Break = ();
+
+            fn pre_visit_expr(&mut self, expr: &ast::Expr) -> ControlFlow<()> {
+                match expr {
+                    ast::Expr::Identifier(name) if self.0(name) => ControlFlow::Break(()),
+                    ast::Expr::CompoundIdentifier(names) if self.0(&names[0]) => ControlFlow::Break(()),
+                    _ => ControlFlow::Continue(()),
+                }
+            }
+        }
+        if let ast::Expr::Identifier(name) = expr && let Some(argument) = self.argument(name) {
+            return Ok(Some(argument.clone()));
+        }
+        // Outside of the lambda, names have the meaning that they have there, also those of other items of the same `SELECT`.
+        if let ast::Expr::Identifier(_) = expr {
+            return expression(expr, &mut *self.outer).map(Some);
+        }
+        // Nobody else knows these names.
+        if walk(expr, &mut Finder(&|name| self.argument(name).is_some())).is_break() { Ok(None) } else { self.outer.column(expr) }
+    }
+
+    fn all(&self, star: &Star) -> Result<Columns> {
+        self.outer.all(star)
+    }
+
+    fn row(&self, name: &Ident) -> Option<Columns> {
+        if self.argument(name).is_some() { None } else { self.outer.row(name) }
+    }
+
+    fn results(&mut self) -> Option<&mut Results<'a>> {
+        self.outer.results()
+    }
+}
+
+// ---- Parsing ----
+
+fn is_word(token: &Token, word: &str) -> bool {
+    matches!(token, Token::Word(other) if other.quote_style.is_none() && other.value.eq_ignore_ascii_case(word))
+}
+
+/// `lambda x: x + 1` or `lambda x, i: x + i`, if that's what comes next.
+pub fn parse(parser: &mut Parser) -> Option<std::result::Result<ast::Expr, ParserError>> {
+    let next = |number: usize| &parser.peek_nth_token_ref(number).token;
+    if !is_word(next(0), "lambda") || !matches!(next(1), Token::Word(_)) || !matches!(next(2), Token::Colon | Token::Comma) {
+        return None;
+    }
+    let mut lambda = || {
+        parser.next_token();
+        let params = parser.parse_comma_separated(|parser| Ok(LambdaFunctionParameter { name: parser.parse_identifier()?, data_type: None }))?;
+        parser.expect_token(&Token::Colon)?;
+        let body = Box::new(parser.parse_expr()?);
+        Ok(ast::Expr::Lambda(LambdaFunction { params: OneOrManyWithParens::Many(params), body, syntax: LambdaSyntax::LambdaKeyword }))
+    };
+    Some(lambda())
+}
+
+/// What's within the same brackets.
+#[derive(Default)]
+struct Within {
+    tokens: Vec<TokenWithSpan>,
+    /// Whether it's the arguments of a function that takes lambdas, and where the last one starts, if it isn't the first. That's the list.
+    takes_lambdas: bool,
+    argument: Option<usize>,
+    /// Where the words `for`, `in` and `if` are.
+    words: Vec<(usize, &'static str)>,
+}
+
+/// Writes all lambdas in the same way.
+pub fn with_lambdas(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    // Nearly no query has any.
+    if !tokens.iter().any(|token| token.token == Token::Arrow || is_word(&token.token, "for")) {
+        return tokens;
+    }
+    let mut around: Vec<Within> = vec![];
+    let mut here = Within::default();
+    for token in tokens {
+        match &token.token {
+            Token::LParen | Token::LBracket => {
+                let last = here.tokens.iter().rev().find(|token| !matches!(token.token, Token::Whitespace(_)));
+                let takes_lambdas = token.token == Token::LParen && matches!(last, Some(TokenWithSpan { token: Token::Word(word), .. }) if kind(&word.value.to_lowercase()).is_some());
+                around.push(std::mem::replace(&mut here, Within { takes_lambdas, ..Within::default() }));
+                around.last_mut().expect("it was just added").tokens.push(token);
+            }
+            Token::RParen | Token::RBracket if !around.is_empty() => {
+                let inside = std::mem::replace(&mut here, around.pop().expect("there's one"));
+                let comprehension = if token.token == Token::RBracket { comprehension(&inside, &token) } else { None };
+                match comprehension {
+                    Some(tokens) => {
+                        here.tokens.pop();
+                        here.tokens.extend(tokens);
+                    }
+                    None => {
+                        here.tokens.extend(inside.tokens);
+                        here.tokens.push(token);
+                    }
+                }
+            }
+            Token::Arrow if let Some(names) = here.argument.and_then(|start| names(&here.tokens[start..])) => {
+                here.tokens.truncate(here.argument.take().expect("it was there"));
+                here.tokens.extend(lambda(&names, &token));
+            }
+            _ => {
+                if token.token == Token::Comma && here.takes_lambdas {
+                    here.argument = Some(here.tokens.len() + 1);
+                }
+                if let Some(word) = ["for", "in", "if"].into_iter().find(|word| is_word(&token.token, word)) {
+                    here.words.push((here.tokens.len(), word));
+                }
+                here.tokens.push(token);
+            }
+        }
+    }
+    // If brackets are missing, the parser says so.
+    for outer in around.into_iter().rev() {
+        let inside = std::mem::replace(&mut here, outer);
+        here.tokens.extend(inside.tokens);
+    }
+    here.tokens
+}
+
+/// The names at the start of `x -> ...` or `(x, i) -> ...`, if that's all there is before the arrow.
+fn names(tokens: &[TokenWithSpan]) -> Option<Vec<Token>> {
+    let mut tokens: Vec<&Token> = tokens.iter().map(|token| &token.token).filter(|token| !matches!(token, Token::Whitespace(_))).collect();
+    if let [Token::LParen, .., Token::RParen] = tokens[..] {
+        tokens = tokens[1..tokens.len() - 1].to_vec();
+    } else if tokens.len() != 1 {
+        return None;
+    }
+    let is_right = |(number, token): (usize, &&Token)| if number.is_multiple_of(2) { matches!(token, Token::Word(_)) } else { **token == Token::Comma };
+    (!tokens.is_empty() && tokens.len() % 2 == 1 && tokens.iter().enumerate().all(is_right)).then(|| tokens.into_iter().step_by(2).cloned().collect())
+}
+
+/// `lambda x, i:`
+fn lambda(names: &[Token], place: &TokenWithSpan) -> Vec<TokenWithSpan> {
+    let space = || Token::Whitespace(sqlparser::tokenizer::Whitespace::Space);
+    let mut tokens = vec![Token::make_word("lambda", None), space()];
+    names.iter().enumerate().for_each(|(number, name)| {
+        tokens.extend((number > 0).then_some(Token::Comma));
+        tokens.push(name.clone());
+    });
+    tokens.extend([Token::Colon, space()]);
+    tokens.into_iter().map(|token| TokenWithSpan::new(token, place.span)).collect()
+}
+
+/// `x + 1 for x in a if x > 1`, as a call of a function. `None` if it's something else.
+fn comprehension(Within { tokens, words, .. }: &Within, place: &TokenWithSpan) -> Option<Vec<TokenWithSpan>> {
+    let (start, _) = *words.iter().find(|(_, word)| *word == "for")?;
+    let (list, _) = *words.iter().find(|(at, word)| *word == "in" && *at > start)?;
+    let names = names(&tokens[start + 1..list]).or_else(|| names_without_brackets(&tokens[start + 1..list]))?;
+    // Right after `in`, it's the function.
+    let is_empty = |tokens: &[TokenWithSpan]| tokens.iter().all(|token| matches!(token.token, Token::Whitespace(_)));
+    let filter = words.iter().find(|(at, word)| *word == "if" && *at > list && !is_empty(&tokens[list + 1..*at])).map(|(at, _)| *at);
+    let new = |token: Token| TokenWithSpan::new(token, place.span);
+    let in_brackets = |tokens: &[TokenWithSpan]| [&[new(Token::LParen)], tokens, &[new(Token::RParen)]].concat();
+    let mut call = vec![new(Token::make_word(COMPREHENSION, None)), new(Token::LParen)];
+    call.extend(in_brackets(&tokens[list + 1..filter.unwrap_or(tokens.len())]));
+    for body in [Some(&tokens[..start]), filter.map(|filter| &tokens[filter + 1..])].into_iter().flatten() {
+        call.push(new(Token::Comma));
+        call.extend(lambda(&names, place));
+        call.extend(in_brackets(body));
+    }
+    call.push(new(Token::RParen));
+    Some(call)
+}
+
+fn names_without_brackets(tokens: &[TokenWithSpan]) -> Option<Vec<Token>> {
+    let place = tokens.first()?.clone();
+    let bracket = |token: Token| TokenWithSpan::new(token, place.span);
+    names(&[&[bracket(Token::LParen)], tokens, &[bracket(Token::RParen)]].concat())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::statement::tokenized;
+
+    #[test]
+    fn other_ways_to_write_them() {
+        for (sql, expected) in [
+            ("list_transform(a, x -> x + 1)", "list_transform(a, lambda x: x + 1)"),
+            ("list_filter(n->'a', (x, i) -> x -> 'b' > i)", "list_filter(n->'a', lambda x,i: x -> 'b' > i)"),
+            ("f(x -> 'a')", "f(x -> 'a')"),
+            ("[x for x in a]", "list_comprehension(( a),lambda x: (x ))"),
+            ("[x + i for x, i in b[1:2] if x > substring(s for 2)]", "list_comprehension(( b[1:2] ),lambda x,i: (x + i ),lambda x,i: ( x > substring(s for 2)))"),
+            ("[[y for y in x] for x in if(b, a, c)]", "list_comprehension(( if(b, a, c)),lambda x: (list_comprehension(( x),lambda y: (y )) ))"),
+            ("a[1] || [1, 2]", "a[1] || [1, 2]"),
+            ("list_apply(a, x -> list_apply(x, y -> y * 2))", "list_apply(a, lambda x: list_apply(x, lambda y: y * 2))"),
+        ] {
+            let tokens = super::with_lambdas(tokenized(sql).unwrap());
+            let without_spaces = |sql: &str| sql.replace(' ', "");
+            assert_eq!(without_spaces(&tokens.iter().map(|token| token.token.to_string()).collect::<String>()), without_spaces(expected), "{sql}");
+        }
+    }
+}

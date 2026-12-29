@@ -60,6 +60,12 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 - **If not all files have the same folders,** none of them becomes a column, as in DuckDB.
 - **`k=NULL` is the text `NULL`,** as in DataFusion and ClickHouse. DuckDB reads it as null. What `COPY` writes for null is `__HIVE_DEFAULT_PARTITION__`, and that's null when it's read.
 - **Special characters in the name of such a column stay as they are,** so `a%20b=1` is a column called `a%20b`, as in the other three. In values, they're decoded.
+- **`x -> x + 1` works as a function in list functions,** next to `lambda x: x + 1`. DuckDB 2.0 removed the arrow there, because it also reads a field of JSON. Everywhere else, it's still about JSON.
+- **Nulls in lists follow DuckDB:** `list_distinct` leaves them out, and `list_sort` puts them last, also with `'DESC'`.
+- **`list_intersect(NULL, a)` and `list_resize(a, NULL)` are null.** In DuckDB, they're an empty list.
+- **`list_median` of decimals is a float,** like our `median`. In DuckDB, it's a decimal.
+- **`SIMILAR TO` is the one of standard SQL,** as in PostgreSQL and DataFusion. In DuckDB, it's a regular expression, where `%` stands for itself.
+- **`chr(0)` is an error,** and so is `overlay` with a start below 1, as in PostgreSQL. DuckDB returns something for both.
 
 ## Waiting for Kuba
 

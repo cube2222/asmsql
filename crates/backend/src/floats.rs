@@ -52,6 +52,14 @@ pub fn multiply_add(a: u64, n: u64, m: u64) -> u64 {
     or_nan64(n_.mul_add(m_, a_), if is_new { &[] } else { &inputs })
 }
 
+/// The same for 32 bits.
+pub fn multiply_add32(a: u32, n: u32, m: u32) -> u32 {
+    let [a_, n_, m_] = [a, n, m].map(f32::from_bits);
+    let is_new = a_.is_nan() && a & QUIET_32 != 0 && !n_.is_nan() && !m_.is_nan() && (n_ * m_).is_nan();
+    let inputs = [a, n, m];
+    or_nan32(n_.mul_add(m_, a_), if is_new { &[] } else { &inputs })
+}
+
 /// `a - n * m`. If `n` is NaN, its sign is changed as well.
 pub fn multiply_subtract(a: u64, n: u64, m: u64) -> u64 {
     multiply_add(a, n ^ 1 << 63, m)

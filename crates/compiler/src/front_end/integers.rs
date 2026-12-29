@@ -1,7 +1,7 @@
 //! Whole numbers: types that are stored as larger ones, and what's about single bits.
 
 use super::{types::{self, compare, constant, is_null, unless}, unsigned, unsupported};
-use crate::{Arithmetic, Bounds, Comparison, Expr, Result, Type};
+use crate::{Arithmetic, Bounds, Comparison, Expr, NumberForm, Result, Type};
 use sqlparser::ast::DataType;
 
 /// A type for which we use a larger one. A cast makes sure that a number fits, but calculating with it can have any result that the larger one allows.
@@ -100,7 +100,7 @@ pub fn count_bits(value: Expr) -> Result<Expr> {
 pub fn as_digits(value: Expr, each: u8) -> Result<Expr> {
     check([&value])?;
     let bits = if value.ty == Type::UInt64 { unsigned::bits(value) } else { value };
-    Ok(Expr::in_bits(bits, each))
+    Ok(Expr::in_form(bits, NumberForm::Bits(each)))
 }
 
 fn check<const N: usize>(sides: [&Expr; N]) -> Result<()> {

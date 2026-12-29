@@ -2,7 +2,7 @@
 
 use super::{expression::{Scope, expression, literal_of, string}, intervals, types, unsupported};
 use crate::{
-    Comparison, ConstantText, Expr, ExprKind, JsonFunction, ListFunction, Result, RowFunction, TextFunction, Type,
+    Comparison, ConstantText, Each, Expr, ExprKind, JsonFunction, ListFunction, Result, RowFunction, TextFunction, Type,
     json_values::{Form, Shape, Step},
     lists::{Item, Joined, List, ListKind, ListRow, MOST_MADE, SplitItems, list_of, same_float},
 };
@@ -84,7 +84,7 @@ pub fn each_value(list: Expr, to: Type, calculate: &dyn Fn(Expr) -> Result<Expr>
     let values: Vec<Expr> = match list.kind {
         ExprKind::Text(bytes) => List::new(of, bytes.bytes()).iter().map(|item| calculate(constant_of(item, of))).collect::<Result<_>>()?,
         ExprKind::OfRow { function: RowFunction::List { kind: ListRow::Make(_), .. }, values } => values.into_iter().map(calculate).collect::<Result<_>>()?,
-        _ => return Ok(Expr::each_value(list, as_item(calculate(Expr::column(0, of))?))),
+        _ => return Ok(Expr::each_value(list, vec![], Each::of(calculate(Expr::column(Each::VALUE, of))?))),
     };
     if values.is_empty() { Ok(Expr::list(to, &[])) } else { make(values) }
 }
@@ -214,6 +214,15 @@ pub fn item(list: Expr, place: Expr) -> Expr {
         (ExprKind::Null, _) | (_, Some(0)) => Expr::null(of),
         (_, Some(_)) => value,
         _ => Expr::case(has, value, Expr::null(of)),
+    }
+}
+
+/// All values, if they are known one by one and there are at most so many.
+pub fn known_values(list: &Expr, most: usize) -> Option<Vec<Expr>> {
+    let of = values_of(list.ty).expect("it's a list");
+    match &list.kind {
+        ExprKind::Text(bytes) if List::new(of, bytes.bytes()).len() <= most => Some(List::new(of, bytes.bytes()).iter().map(|item| constant_of(item, of)).collect()),
+        _ => values_made(list).filter(|values| values.len() <= most).map(<[Expr]>::to_vec),
     }
 }
 

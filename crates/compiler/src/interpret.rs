@@ -4,7 +4,7 @@
 
 use crate::{
     Arithmetic, BestText, Bounds, Check, Code, ColumnType, Error, Input, Layout, Loop, Packed, Pipeline, Result, Step, Text, TextFunction, TextPart, Value, converted,
-    Type, error_at, float_order, from_float_order, hash, large, lists::{Item, item}, merge_spreads, multiplied, pieces::{Piece, simple_piece}, plan::{NO_RESULT, TOO_LARGE}, print::{in_bits, padded, printed},
+    Type, error_at, float_order, from_float_order, hash, large, lists::{Item, item}, merge_spreads, multiplied, pieces::{Piece, simple_piece}, plan::{NO_RESULT, TOO_LARGE}, print::printed,
 };
 use std::{cmp::Ordering, collections::{BTreeMap, HashMap}, ptr::null};
 
@@ -503,8 +503,7 @@ impl Row<'_> {
                         TextPart::Constant(text) => Some(text.bytes().to_vec()),
                         TextPart::Text(text) => text_of(text.map(|part| values[&part])).map(|text| text_bytes(&text).to_vec()),
                         TextPart::Number { value, ty, optional } => values[value].map(|number| printed(number, *ty).into_bytes()).or(optional.then(Vec::new)),
-                        TextPart::Padded { value, digits } => values[value].map(|number| padded(number, *digits).into_bytes()),
-                        TextPart::InBits { value, each } => values[value].map(|number| in_bits(number, *each).into_bytes()),
+                        TextPart::InForm { value, form } => values[value].map(|number| form.text(number).into_bytes()),
                     };
                     results.strings.push(parts.iter().map(part).collect::<Option<Vec<_>>>().map(|parts| parts.concat()));
                     continue;

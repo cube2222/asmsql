@@ -16,7 +16,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 The machine has 8 cores and 32 GB since 2026-12-28.
 
-**Running now:** smaller Parquet files through [other encodings](workdocs/copy-to.md), and [compressed CSV and JSON files](workdocs/more-files.md) (step 12), and [`STRUCT` and `MAP`](workdocs/struct-and-map.md) and [functions over lists](workdocs/list-functions.md) (step 11).
+**Running now:** smaller Parquet files through [other encodings](workdocs/copy-to.md), and [compressed CSV and JSON files](workdocs/more-files.md) (step 12), [`STRUCT` and `MAP`](workdocs/struct-and-map.md), and the search for differences where all other engines agree (step 11).
 
 **Features come first again.** (Kuba, 2026-12-29) What failed or was far too slow in Kuba's benchmark on 32 cores, with TPC-H and TPC-DS at scale factor 100, is done. What's left of it is only about speed, and waits for step 13. The next run is on 2026-12-29 at about 21:30 UTC or later.
 
@@ -60,9 +60,9 @@ The machine has 8 cores and 32 GB since 2026-12-28.
     - Conveniences are done: names from the same `SELECT`, `SELECT * EXCLUDE`, `COLUMNS`, `GROUP BY ALL`, `generate_series`, `filename`, several statements in one call, views, `DESCRIBE`, and `EXPLAIN` in words.
     - Joins by time are done: as-of joins, periods that overlap, and totals for each point in time, such as how many sessions were active in each minute. All of them also work by text. In our measurements, most took between a quarter and a fiftieth of DuckDB's CPU time. They're in our benchmark as `periods`. What's left is in the [notes on joins](research/20261228-joins-and-subqueries.md).
     - JSON is done: `unnest` for arrays, paths with wildcards and conditions, making and changing JSON, whole rows, `ARRAY(SELECT ...)`, and what people from PostgreSQL write, such as `jsonb_to_recordset`, `jsonb_set` and `@>`. Left are `json_structure` and `json_tree`. Changing values and conditions in paths are plain Rust so far, and their kernels wait for step 13, like reading each array [only once](workdocs/json-arrays.md).
-11. **The missing types:** unsigned and small integers and operators for bits are done. (Kuba) So are large decimals, with kernels for calculations and in Parquet files. Being built: [`STRUCT` and `MAP`](workdocs/struct-and-map.md), and [functions over lists](workdocs/list-functions.md), also with functions in them, such as `list_transform`.
+11. **The missing types:** unsigned and small integers, operators for bits, and large decimals are done. (Kuba) So are [functions over lists](workdocs/list-functions.md), also with functions in them, such as `list_transform`. Left of them are lists of structs, sums beyond 64 bits, and rare ones. Being built: [`STRUCT` and `MAP`](workdocs/struct-and-map.md).
 
-    **Then look for more differences where all other engines agree, and we do something else,** and fix them. (Kuba) Decimals with more than 18 digits are one that we only found through a benchmark. In [our notes](sql-semantics.md), there are only five others, where we just support more. So it's about what nobody has tried yet:
+    **Being done now: look for more differences where all other engines agree, and we do something else,** and fix them. (Kuba) Decimals with more than 18 digits are one that we only found through a benchmark. In [our notes](sql-semantics.md), there are only five others, where we just support more. So it's about what nobody has tried yet:
     - All functions, operators, casts and aggregates, with values at their limits: the largest and smallest numbers of each type, many digits, null, `NaN`, empty texts, lists and tables, and dates far away.
     - The types of results, and how they're printed. Also errors where the others return something, and the other way round.
     - Features that all three have and we don't.
@@ -78,6 +78,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
     - Run independent parts of a statement at the same time. The planner can already hand out several, but `run_program` in `runtime/src/program.rs` runs one after the other. First measure how often threads have nothing to do because of that.
     - Use the approach of the [FNV project](research/20261228-generating-code.md#lessons-from-the-fnv-project) on a kernel that waits for its own results, once profiling shows which one.
     - Read a table only once for several subqueries.
+    - Subqueries over `unnest(a)` as functions of the list, such as `ARRAY(SELECT x + 1 FROM unnest(a) AS u(x))`. They're 4 to 10 times as fast as in DuckDB, but `list_transform` takes a tenth of that with short lists.
     - Count the rows of each side before a join, if only the groups by its key are needed: `SELECT k, count(*) FROM q JOIN q AS r USING (k) GROUP BY k` with 9 different keys has 44 billion pairs. It took over 60 s, and 0.07 in DuckDB. The same goes for sums.
     - Try to merge all filters into one kernel.
     - Spill to disk behind a flag, and benchmark on data that's larger than memory, such as the New York taxi dataset.

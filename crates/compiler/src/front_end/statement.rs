@@ -1,6 +1,6 @@
 //! Parses SQL, and finds out what's in there before anything is known about the tables.
 
-use super::{Clauses, array_of, as_of, depth::{self, Balance, DEEPEST, DEEPEST_FOR_PARSER}, json_table, kept_order, outside, script::{Command, commands}, star, subqueries::{Carried, Change, Context, id}, unnest, unsupported, walk::{walk, walk_mut}, windows};
+use super::{Clauses, array_of, as_of, depth::{self, Balance, DEEPEST, DEEPEST_FOR_PARSER}, json_table, kept_order, lambda, outside, script::{Command, commands}, star, subqueries::{Carried, Change, Context, id}, unnest, unsupported, walk::{walk, walk_mut}, windows};
 use crate::{Error, Known, Program, Result, Schema, SubqueryId, Zone};
 use sqlparser::{
     ast::{self, LimitClause, ObjectNamePart, SetExpr, SetOperator, SetQuantifier, Visitor, VisitorMut},
@@ -145,8 +145,11 @@ impl Dialect for QueryDialect {
         }
     }
 
-    /// For the bits of a number, `~` comes after `+`, so `~1 + 1` is -3, as in PostgreSQL and DuckDB.
+    /// Lambdas, whose arrows would be about JSON. For the bits of a number, `~` comes after `+`, so `~1 + 1` is -3, as in PostgreSQL and DuckDB.
     fn parse_prefix(&self, parser: &mut Parser) -> Option<std::result::Result<ast::Expr, ParserError>> {
+        if let Some(lambda) = lambda::parse(parser) {
+            return Some(lambda);
+        }
         let is_flipped = parser.consume_token(&Token::Tilde);
         is_flipped.then(|| Ok(ast::Expr::UnaryOp { op: ast::UnaryOperator::BitwiseNot, expr: Box::new(parser.parse_subexpr(self.of_bits())?) }))
     }
@@ -179,7 +182,7 @@ impl Dialect for QueryDialect {
         true
     }
 
-    /// Otherwise, `n->'x'` is one.
+    /// Otherwise, `n->'x'` is one. See [`lambda`].
     fn supports_lambda_functions(&self) -> bool {
         false
     }
@@ -191,6 +194,11 @@ impl Dialect for QueryDialect {
 
     /// As in PostgreSQL. In DuckDB, `0x1F` is 0 with the name `x1F`.
     fn supports_non_decimal_integer_literals(&self) -> bool {
+        true
+    }
+
+    /// As in `E'a\nb'`.
+    fn supports_string_escape_constant(&self) -> bool {
         true
     }
 
@@ -239,7 +247,14 @@ impl Dialect for QueryDialect {
 
 /// All tokens of a script. Each of them has another place, also in different statements.
 pub(super) fn tokenized(sql: &str) -> Result<Vec<TokenWithSpan>> {
-    let tokens = Tokenizer::new(&QueryDialect, sql).tokenize_with_location().map_err(ParserError::from)?;
+    let mut tokens = Tokenizer::new(&QueryDialect, sql).tokenize_with_location().map_err(ParserError::from)?;
+    // Only the tokenizer has to know that a text can be written like that.
+    for token in &mut tokens {
+        token.token = match std::mem::replace(&mut token.token, Token::EOF) {
+            Token::EscapedStringLiteral(text) | Token::DollarQuotedString(ast::DollarQuotedString { value: text, .. }) => Token::SingleQuotedString(text),
+            token => token,
+        };
+    }
     // The parser doesn't know these types in front of a string, but it knows other names for them.
     const NAMES: [(&str, &str); 3] = [("timestamp_ns", "TIMESTAMP"), ("timestamptz_ns", "TIMESTAMPTZ"), ("time_ns", "TIME")];
     let other_name = |token: &Token| match token {
@@ -273,7 +288,7 @@ pub(super) fn tokenized(sql: &str) -> Result<Vec<TokenWithSpan>> {
 
 /// Parses a query.
 pub(super) fn with_syntax(tokens: Vec<TokenWithSpan>) -> Result<Box<ast::Query>> {
-    let tokens = as_of::with_marks(star::with_marked_patterns(windows::with_marked_exclusions(with_brackets_around_keys(with_select_first(tokens)))))?;
+    let tokens = as_of::with_marks(star::with_marked_patterns(windows::with_marked_exclusions(with_brackets_around_keys(with_select_first(lambda::with_lambdas(tokens))))))?;
     let (nodes, brackets) = (depth::most_nodes(&tokens), depth::most_brackets(&tokens));
     // Within some expressions, the parser then tries something else, and has another error in the end.
     let is_too_deep = |error: &ParserError| *error == ParserError::RecursionLimitExceeded || brackets > DEEPEST;

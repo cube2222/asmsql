@@ -23,7 +23,7 @@ pub struct Statement {
     /// The time zone that timestamps with one are shown in.
     zone: Zone,
     levels: usize,
-    has_filters_of_names: bool,
+    has_filters: bool,
 }
 
 impl Statement {
@@ -36,15 +36,14 @@ impl Statement {
         }
     }
 
-    /// If there may be [filters about the names of files](Self::has_filters_of_names), the text has to say so.
-    pub(super) fn of(mut query: Box<ast::Query>, zone: Zone, has_filters_of_names: bool) -> Result<Statement> {
+    pub(super) fn of(mut query: Box<ast::Query>, zone: Zone, has_filters: bool) -> Result<Statement> {
         _ = walk_mut(&mut query, &mut Balance);
         let levels = depth::depth(&query)?;
         _ = walk_mut(&mut query, &mut OnlySelects::default());
         windows::without_names(&mut query)?;
         let tables = TableNames::of(&query);
         let now = SystemTime::now().duration_since(UNIX_EPOCH).expect("it's after 1970").as_micros() as i64;
-        Ok(Statement { has_columns: Cell::new(star::is_in(&query)), query: RefCell::new(query), tables, now, zone, levels, has_filters_of_names })
+        Ok(Statement { has_columns: Cell::new(star::is_in(&query)), query: RefCell::new(query), tables, now, zone, levels, has_filters })
     }
 
     /// Whoever turns it into a program and runs that needs a stack that's large enough for this, see [`with_levels`](depth::with_levels).
@@ -57,9 +56,22 @@ impl Statement {
         &self.tables
     }
 
-    /// Whether there may be filters about the names of files, so that some of them aren't needed.
-    pub fn has_filters_of_names(&self) -> bool {
-        self.has_filters_of_names
+    /// Whether there may be filters anywhere in it.
+    pub fn has_filters(&self) -> bool {
+        self.has_filters
+    }
+
+    /// Whether any of these names is in it, for example that of a column.
+    pub fn mentions(&self, names: &[&str]) -> bool {
+        struct Find<'a>(&'a [&'a str]);
+        impl Visitor for Find<'_> {
+            type Break = ();
+
+            fn pre_visit_ident(&mut self, name: &ast::Ident) -> ControlFlow<()> {
+                if self.0.iter().any(|other| name.value.eq_ignore_ascii_case(other)) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+            }
+        }
+        walk(&*self.query.borrow(), &mut Find(names)).is_break()
     }
 
     /// Everything that has to run. The schemas are in the order of the tables.

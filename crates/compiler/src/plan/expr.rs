@@ -942,9 +942,9 @@ impl Expr {
         other(self).unwrap_or_else(|| self.map_parts(|part| part.replaced(other)))
     }
 
-    /// Whether a condition about a single column with text can be true if that's its value.
-    pub fn can_hold_for(&self, text: &[u8]) -> bool {
-        let value = self.with_columns(&|_| Expr::text(text)).simplified(&|_| Bounds::UNKNOWN);
+    /// Whether a condition can be true if its columns have these values, which are constants.
+    pub fn can_hold_for(&self, values: &dyn Fn(usize) -> Expr) -> bool {
+        let value = self.with_columns(values).simplified(&|_| Bounds::UNKNOWN);
         !matches!(value.kind, ExprKind::Constant(0) | ExprKind::Null)
     }
 

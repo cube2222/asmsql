@@ -114,6 +114,8 @@ pub struct Schema {
     /// Of its columns.
     pub names: Vec<String>,
     pub unsupported: Vec<UnsupportedColumn>,
+    /// The names of the columns after these, which come from folders. If there's another one with the same name, they take its place.
+    pub folders: Vec<String>,
     /// More columns that can be used by their names, but aren't a part of `*`. They come after all others.
     pub hidden: Vec<String>,
 }
@@ -121,7 +123,7 @@ pub struct Schema {
 impl Schema {
     /// All of its columns are supported.
     pub fn new(names: impl IntoIterator<Item = impl Into<String>>, facts: Facts) -> Self {
-        Schema { facts, names: names.into_iter().map(Into::into).collect(), unsupported: vec![], hidden: vec![] }
+        Schema { facts, names: names.into_iter().map(Into::into).collect(), unsupported: vec![], folders: vec![], hidden: vec![] }
     }
 
     /// Columns with these names and types, about which nothing else is known yet.

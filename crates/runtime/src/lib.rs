@@ -15,7 +15,7 @@ mod copy;
 mod each_value;
 mod describe;
 mod extremes;
-mod file_name;
+mod file_columns;
 mod find;
 mod first;
 mod group_table;
@@ -74,6 +74,7 @@ use broken::catch;
 use chosen::ChosenTable;
 use compiler::{Command, CopyTo, Kind, Pipelines, Scan, SortedGroups, Statement, with_levels};
 use copy::{Copy, Target};
+use file_columns::Folders;
 use find::Opened;
 use limit::{QueryMemory, ReadMemory};
 use program::{Execution, Notes};
@@ -309,6 +310,8 @@ pub struct Options {
     pub s3: S3Options,
     pub lines: LineOptions,
     pub copy: CopyOptions,
+    /// Whether folders such as `year=2024` are columns, see [`file_columns`].
+    pub folders: bool,
     /// The time zone of all timestamps that have one. Usually, that's the one of the machine.
     pub time_zone: Zone,
 }
@@ -333,6 +336,7 @@ impl Default for Options {
             s3: S3Options::default(),
             lines: LineOptions::default(),
             copy: CopyOptions::default(),
+            folders: true,
             // As for most programs, it's UTC if the machine has one that doesn't exist.
             time_zone: Zone::local().unwrap_or_else(|_| Zone::utc()),
         }
@@ -384,12 +388,12 @@ impl Engine {
     }
 
     pub fn open_storage(&self, files: Vec<Arc<dyn Storage>>) -> Result<ParquetTable> {
-        self.io.block_on(ParquetTable::open(found(files), false, self.memory_for_files(), self.options.time_zone))
+        self.io.block_on(ParquetTable::open(found(files), false, self.folders(), self.memory_for_files(), self.options.time_zone))
     }
 
     /// Opens files with JSON or CSV as a single table.
     pub fn open_lines(&self, format: LineFormat, files: Vec<Arc<dyn Storage>>) -> Result<LineTable> {
-        self.io.block_on(LineTable::open(found(files), false, format, &self.options.lines, self.options.time_zone))
+        self.io.block_on(LineTable::open(found(files), false, self.folders(), format, &self.options.lines, self.options.time_zone))
     }
 
     /// Opens all files that match a URL such as `s3://bucket/path/*.parquet` as a single table.
@@ -398,8 +402,8 @@ impl Engine {
         let (sender, found) = unbounded_channel();
         let table = async {
             match format {
-                FileFormat::Parquet => ParquetTable::open(found, true, self.memory_for_files(), self.options.time_zone).await.map(Table::from),
-                FileFormat::Lines(format) => LineTable::open(found, true, format, &self.options.lines, self.options.time_zone).await.map(Table::from),
+                FileFormat::Parquet => ParquetTable::open(found, true, self.folders(), self.memory_for_files(), self.options.time_zone).await.map(Table::from),
+                FileFormat::Lines(format) => LineTable::open(found, true, self.folders(), format, &self.options.lines, self.options.time_zone).await.map(Table::from),
             }
         };
         let open = async { tokio::try_join!(self.s3.find(url, sender), table) };
@@ -413,6 +417,11 @@ impl Engine {
                 () = cancel.cancelled() => Err(Error::Cancelled),
             }
         })
+    }
+
+    /// The columns from folders, unless the names of the files say which ones there are.
+    fn folders(&self) -> Option<Folders> {
+        (!self.options.folders).then(Folders::default)
     }
 
     /// How much memory files may take that are read as a whole when they are opened.

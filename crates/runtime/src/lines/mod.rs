@@ -22,7 +22,7 @@ mod split;
 use crate::{
     Column, Error, Estimate, Facts, Result, Schema, Zone,
     batch::{TextKernels, stored_columns},
-    file_name::{self, FILE_NAME},
+    file_columns::{FileColumns, Folders},
     limit::{Counted, ReadMemory},
     schedule::{Fetch, Fetched, Stop},
     sink::Sink,
@@ -292,7 +292,7 @@ pub struct LineTable {
     format: Arc<dyn Format>,
     names: Vec<String>,
     /// The number of the column with the name of the file.
-    file_name: Option<usize>,
+    file_columns: FileColumns,
     facts: Facts,
     density: Density,
     piece: usize,
@@ -321,6 +321,10 @@ fn first_morsels(files: &[LineFile], needed: &[bool], piece: usize) -> Vec<usize
     files.iter().zip(needed).scan(0, first).collect()
 }
 
+fn names_of(files: &[LineFile]) -> Vec<String> {
+    files.iter().map(|file| file.storage.name()).collect()
+}
+
 impl LineTable {
     pub(crate) fn files(&self) -> impl Iterator<Item = &dyn Storage> {
         self.files.iter().map(|file| &*file.storage)
@@ -328,7 +332,7 @@ impl LineTable {
 
     /// Opens files while others are still being searched for. They are sorted by their names, or stay in the order in which
     /// they were found.
-    pub(crate) async fn open(mut found: UnboundedReceiver<Arc<dyn Storage>>, by_name: bool, format: LineFormat, options: &LineOptions, zone: Zone) -> Result<Self> {
+    pub(crate) async fn open(mut found: UnboundedReceiver<Arc<dyn Storage>>, by_name: bool, folders: Option<Folders>, format: LineFormat, options: &LineOptions, zone: Zone) -> Result<Self> {
         let mut opening = JoinSet::new();
         while let Some(file) = found.recv().await {
             let number = opening.len();
@@ -361,11 +365,11 @@ impl LineTable {
         let density = Density::new(&sample);
         let estimated_rows = Estimate(density.rows(files.iter().map(|file| file.size as usize).sum()).min(most_rows));
         let (names, columns): (Vec<String>, Vec<Column>) = columns.into_iter().map(|(name, ty)| (name, Column::any(ty, true))).unzip();
-        let file_name = file_name::number_among(names.iter().map(|name| &name[..]), &[]);
-        let columns = columns.into_iter().chain(file_name.map(|_| file_name::column())).collect();
+        let file_columns = FileColumns::new(names.iter().map(|name| &name[..]), &[], folders, &names_of(&files));
+        let columns = columns.into_iter().chain(file_columns.facts()).collect();
         let piece = if is_remote { options.remote_piece } else { options.piece };
         let in_memory = sample.iter().map(|sample| sample.bytes().len()).sum();
-        Ok(LineTable { files, format, names, file_name, facts: Facts { most_rows, estimated_rows, columns }, density, piece: piece.clamp(1, 1 << 30), in_memory })
+        Ok(LineTable { files, format, names, file_columns, facts: Facts { most_rows, estimated_rows, columns }, density, piece: piece.clamp(1, 1 << 30), in_memory })
     }
 
     /// How much memory the table takes while nothing is read from it.
@@ -382,7 +386,7 @@ impl LineTable {
     }
 
     pub fn schema(&self) -> Schema {
-        Schema { hidden: self.file_name.map(|_| FILE_NAME.into()).into_iter().collect(), ..Schema::new(&self.names, self.facts()) }
+        Schema { folders: self.file_columns.folders(), hidden: self.file_columns.hidden(), ..Schema::new(&self.names, self.facts()) }
     }
 
     pub(crate) fn facts(&self) -> Facts {
@@ -392,7 +396,8 @@ impl LineTable {
     /// A small table with some lines from many places of this one.
     pub(crate) async fn sample(&self) -> Result<LineTable> {
         let files = sample::lines(&self.files, self.density, &self.format).await?;
-        Ok(LineTable { files, format: self.format.clone(), names: vec![], file_name: self.file_name, facts: self.facts.clone(), density: self.density, piece: self.piece, in_memory: 0 })
+        let file_columns = self.file_columns.of_files(&names_of(&files));
+        Ok(LineTable { files, format: self.format.clone(), names: vec![], file_columns, facts: self.facts.clone(), density: self.density, piece: self.piece, in_memory: 0 })
     }
 
     /// About how much of the files a query needs, given how many rows are enough.
@@ -413,7 +418,7 @@ impl LineTable {
 
     /// Whether a scan needs each of the files, going by their names.
     fn needed_files(&self, scan: &compiler::Scan) -> Vec<bool> {
-        file_name::needed_files(self.files.iter().map(|file| &*file.storage), scan, self.file_name)
+        self.file_columns.needed_files(scan)
     }
 
     /// For the record of a statement: how much of it a scan reads, unless it ends early.

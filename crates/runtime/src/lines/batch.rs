@@ -7,7 +7,7 @@ use super::{
 use crate::{
     Error, Result,
     batch::{Columns, Picked, Results, TextKernels, WorkBuffers, stored_columns},
-    file_name::FileName,
+    file_columns::OfFile,
     kernels::{compile, converter},
     limit::{Counted, QueryMemory, ReadMemory},
     sink::BATCH,
@@ -83,7 +83,7 @@ impl<'a> ScanPlan<'a> {
             let paths = has_paths.then(|| outputs.iter().map(|_| OnceLock::new()).collect());
             Field { column, ty, is_first: outputs.iter().any(|output| filtered.contains(output)), paths, outputs }
         };
-        let fields: Vec<Field> = stored_columns(kernels.columns).into_iter().filter(|(column, _)| Some(*column) != table.file_name).map(field).collect();
+        let fields: Vec<Field> = stored_columns(kernels.columns).into_iter().filter(|(column, _)| !table.file_columns.has(*column)).map(field).collect();
         let place = |column: usize| fields.iter().enumerate().find_map(|(i, field)| Some((i, field.outputs.iter().position(|output| *output == column)?)));
         let outputs = (0..kernels.columns.len()).map(place).collect();
         let finders = Finders::new(&fields, &*table.format);
@@ -238,7 +238,7 @@ pub struct Batch<'q, 'a, 'b> {
     others: Others,
     /// How many rows were left when something needed the other fields.
     left: usize,
-    name: FileName<'a>,
+    of_file: OfFile<'a>,
     buffers: &'b mut Buffers,
     memory: &'b ReadMemory<'b>,
 }
@@ -252,7 +252,7 @@ impl<'q, 'a, 'b> Batch<'q, 'a, 'b> {
         buffers.found.places.iter_mut().for_each(|places| places.resize(ROOM, 0));
         buffers.found.string_ends.resize_with(fields, Default::default);
         buffers.found.string_ends.iter_mut().for_each(|ends| ends.resize(ROOM, 0));
-        Batch { scan, finders, origin: Origin { scan, file, start }, lines, begin: 0, at: lines.start, rows: 0, failed: None, careful_until: 0, others: Others::Nowhere, left: 0, name: FileName::new(scan.plan.kernels, &*scan.table.files[file].storage), buffers, memory }
+        Batch { scan, finders, origin: Origin { scan, file, start }, lines, begin: 0, at: lines.start, rows: 0, failed: None, careful_until: 0, others: Others::Nowhere, left: 0, of_file: OfFile::new(scan.plan.kernels, &scan.table.file_columns, file), buffers, memory }
     }
 
     /// Goes to the next batch, and returns how many rows it has. `None` if there are no more lines. If a line is broken, that's
@@ -308,7 +308,7 @@ impl<'q, 'a, 'b> Batch<'q, 'a, 'b> {
     }
 
     fn read(&mut self, column: usize, rows: Option<&[u32]>, are_last: bool) -> Result<ColumnBatch> {
-        let Some((number, output)) = self.scan.plan.outputs[column] else { return self.name.column(column) };
+        let Some((number, output)) = self.scan.plan.outputs[column] else { return self.of_file.column(column) };
         let field = &self.scan.plan.fields[number];
         if self.buffers.fields[number].converted.is_none() {
             let only = rows.filter(|_| are_last || field.outputs.len() == 1);

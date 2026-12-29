@@ -1,13 +1,12 @@
 # More kinds of files
 
-A part of step 12 of the [action plan](../current_status.md#action-plan). Designed on 2026-12-29, and not built yet. The four parts don't depend on each other.
+A part of step 12 of the [action plan](../current_status.md#action-plan). Designed on 2026-12-29. Part 2 is done. The others don't depend on each other.
 
 **Goal:** the files that people really have can be read as they are.
 
 | File | Today | DuckDB 2.0.1 |
 |---|---|---|
 | `logs.csv.gz`, `logs.json.gz`, `logs.csv.zst` | "there is no table" | Works |
-| `events/year=2024/month=02/a.parquet` | Works, but there's no column `year` | `year` and `month` are columns |
 | A JSON file with one large array, `[{...}, {...}]` | A clear error | Works |
 | JSON objects over several lines | A clear error | Works |
 | 10,000 small files on S3 with `LIMIT 10` | Reads all of them | Reads a few |
@@ -26,14 +25,10 @@ A part of step 12 of the [action plan](../current_status.md#action-plan). Design
 
 ## 2. Columns from folder names
 
-`year=2024/month=02/` makes `year` and `month` columns of all files in there, as Spark, Hive and DuckDB write them.
+**Done.** How they're read is in the page on [reading files](../architecture/reading-files.md#how-a-parquet-file-is-read), and what others do in the [note on semantics](../sql-semantics.md#folders). `--no-folders` turns them off.
 
-- **They come after the columns of the file,** also in `SELECT *`, as in DuckDB.
-- **Types:** whole numbers or dates if all values in the paths are, and text otherwise. With `month=1` and `month=02`, DuckDB takes text for `month`, because `02` isn't how a number is written.
-- **`__HIVE_DEFAULT_PARTITION__`** is null, and `%20` is a space.
-- **A filter only opens the files that it needs,** like one about `filename`. On S3, it also doesn't list folders that can't match, so that a day out of ten years takes one request for the list, and not hundreds.
-- **For each file, it's a constant.** So groups by `year` need no hash table within a file, and joins with a calendar skip files.
-- **If the file has a column with the same name,** see what DuckDB does. An option turns all of it off.
+- **A filter only opens the files that it needs,** also if it's about several folders at once, such as `year * 100 + month > 202410`. All paths have to be listed for that.
+- **Left for part 4:** folders on S3 that can't match are still listed, because the types of the columns go by all names.
 
 ## 3. JSON arrays, and objects over several lines
 
@@ -58,7 +53,6 @@ With many files, all of them are opened before planning, to know their columns, 
 ## Tests
 
 - **Compressed files** from gzip, pigz, zstd, pzstd and Python, with several members or frames, empty ones, and ones that are cut off. Broken ones like all [files that nobody trusts](../clarifications.md#parquet).
-- **Folders** against DuckDB: missing keys, other orders, special characters, and filters on them with subqueries and joins.
 - **JSON:** the random tests for lines, written as arrays and over several lines, with pieces of a few bytes.
 - **S3** with the fake server, which counts requests and bytes.
 

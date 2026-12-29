@@ -1,0 +1,344 @@
+//! Columns that aren't in the files of a table, but in their names. All rows of a file have the same values:
+//!
+//! ```text
+//! events/year=2024/city=S%C3%A3o%20Paulo/part.parquet
+//!        year = 2024, city = 'São Paulo', and filename is the whole text
+//! ```
+//!
+//! They come after the columns of the files. `filename` isn't a part of `*`, and doesn't exist if there's another column with that name. Nothing happens for any of them if a query
+//! doesn't use it.
+//!
+//! A function of such a text, such as `split_part(filename, '/', 2)`, is only calculated once for each part of a file that a thread reads, and files that don't pass a filter are never
+//! read. If that's clear before anything runs, they aren't even [opened](crate::Engine).
+
+use crate::{
+    Result,
+    batch::{Results, TextKernels},
+    sink::BATCH,
+};
+use compiler::{Bounds, Column, ColumnBatch, Condition, Expr, ExtremeColumn, FirstKey, Guess, KeyCondition, ROWS_PER_STEP, Scan, TEXT_SLACK, Text, Type, UnsupportedColumn, Zone, parse_value};
+use std::{collections::BTreeSet, ptr::null, slice::from_raw_parts, sync::Arc};
+
+const FILE_NAME: &str = "filename";
+
+/// What writers call a folder with nulls.
+const NO_VALUE: &[u8] = b"__HIVE_DEFAULT_PARTITION__";
+
+/// The columns that the folders of a table make. That goes by the names of all files, also if only some of them are read.
+#[derive(Clone, Default)]
+pub struct Folders(Arc<[Folder]>);
+
+struct Folder {
+    /// As it's written.
+    name: String,
+    /// Whole numbers, dates or text.
+    ty: Type,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Value {
+    Number(i64),
+    Text(Vec<u8>),
+}
+
+/// The keys and values in the folders of a file. If a key is there twice, only the first one counts, as in DuckDB.
+fn keys_and_values(file: &str) -> Vec<(&str, &str)> {
+    let mut all: Vec<(&str, &str)> = vec![];
+    let folders = file.rsplit_once('/').map_or("", |(folders, _)| folders);
+    for folder in folders.split('/') {
+        if let Some((key, value)) = folder.split_once('=')
+            && !key.is_empty()
+            && !value.contains('=')
+            && !all.iter().any(|(other, _)| other.eq_ignore_ascii_case(key))
+        {
+            all.push((key, value));
+        }
+    }
+    all
+}
+
+/// `%20` is a space, and so on.
+fn decoded(text: &str) -> Vec<u8> {
+    let (mut bytes, mut rest) = (vec![], text.as_bytes());
+    while let Some((first, others)) = rest.split_first() {
+        let digits = others.get(..2).and_then(|digits| str::from_utf8(digits).ok()).filter(|digits| digits.bytes().all(|digit| digit.is_ascii_hexdigit()));
+        match digits {
+            Some(digits) if *first == b'%' => {
+                bytes.push(u8::from_str_radix(digits, 16).expect("they are digits"));
+                rest = &others[2..];
+            }
+            _ => {
+                bytes.push(*first);
+                rest = others;
+            }
+        }
+    }
+    bytes
+}
+
+impl Folders {
+    /// There are none if they don't have the same keys everywhere.
+    pub fn of<'a>(files: impl Iterator<Item = &'a str> + Clone) -> Folders {
+        let first = files.clone().next().map_or(vec![], keys_and_values);
+        if first.is_empty() {
+            return Folders::default();
+        }
+        let keys: BTreeSet<&str> = first.iter().map(|(key, _)| *key).collect();
+        let mut types = vec![None; first.len()];
+        for file in files {
+            let all = keys_and_values(file);
+            if all.len() != keys.len() || !all.iter().all(|(key, _)| keys.contains(key)) {
+                return Folders::default();
+            }
+            for ((key, _), ty) in first.iter().zip(&mut types) {
+                let value = decoded(all.iter().find(|(other, _)| other == key).expect("it has the same keys").1);
+                let is_same = |ty: Type| parse_value(&value, ty).is_some_and(|number| number.to_string().as_bytes() == value);
+                let guess = match Guess::new(&value, Zone::utc()) {
+                    _ if value == NO_VALUE => continue,
+                    Guess::Is(Type::Int64) | Guess::Negative if is_same(Type::Int64) => Type::Int64,
+                    Guess::Is(Type::Date) => Type::Date,
+                    _ => Type::Text,
+                };
+                *ty = Some(if ty.is_none_or(|ty| ty == guess) { guess } else { Type::Text });
+            }
+        }
+        let folder = |((key, _), ty): (&(&str, &str), Option<Type>)| Folder { name: (*key).into(), ty: ty.unwrap_or(Type::Text) };
+        Folders(first.iter().zip(types).map(folder).collect())
+    }
+
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(|folder| &folder.name[..])
+    }
+
+    /// The value of each of them for a file. `None` if it's null.
+    fn values(&self, file: &str) -> Vec<Option<Value>> {
+        let all = keys_and_values(file);
+        let value = |folder: &Folder| {
+            let (_, value) = all.iter().find(|(key, _)| *key == folder.name)?;
+            let value = decoded(value);
+            match folder.ty {
+                _ if value == NO_VALUE => None,
+                Type::Text => Some(Value::Text(value)),
+                ty => Some(Value::Number(parse_value(&value, ty).expect("the type is from these values"))),
+            }
+        };
+        self.0.iter().map(value).collect()
+    }
+}
+
+/// These columns of a table.
+#[derive(Clone)]
+pub struct FileColumns {
+    /// The number of the first one.
+    first: usize,
+    folders: Folders,
+    has_name: bool,
+    /// For each file, the values of its folders, and its name if that's a column.
+    files: Arc<[Vec<Option<Value>>]>,
+}
+
+impl FileColumns {
+    /// Given the columns that the files have, and the names of the files. Without `folders`, these are the ones of these files.
+    pub fn new<'a>(columns: impl ExactSizeIterator<Item = &'a str> + Clone, unsupported: &'a [UnsupportedColumn], folders: Option<Folders>, files: &[String]) -> FileColumns {
+        let folders = folders.unwrap_or_else(|| Folders::of(files.iter().map(|file| &file[..])));
+        let first = columns.len();
+        let is_name = |name: &str| name.eq_ignore_ascii_case(FILE_NAME);
+        let has_name = !columns.chain(unsupported.iter().map(|column| &column.name[..])).any(is_name) && !folders.names().any(is_name);
+        FileColumns { first, has_name, files: files.iter().map(|file| of_file(&folders, has_name, file)).collect(), folders }
+    }
+
+    /// The same columns of other files.
+    pub fn of_files(&self, files: &[String]) -> FileColumns {
+        FileColumns { files: files.iter().map(|file| of_file(&self.folders, self.has_name, file)).collect(), ..self.clone() }
+    }
+
+    pub fn folders(&self) -> Vec<String> {
+        self.folders.names().map(Into::into).collect()
+    }
+
+    /// The names of those that aren't a part of `*`.
+    pub fn hidden(&self) -> Vec<String> {
+        self.has_name.then(|| FILE_NAME.into()).into_iter().collect()
+    }
+
+    pub fn has(&self, column: usize) -> bool {
+        column >= self.first
+    }
+
+    pub fn type_of(&self, column: usize) -> Type {
+        self.folders.0.get(column - self.first).map_or(Type::Text, |folder| folder.ty)
+    }
+
+    /// What's known about each of them.
+    pub fn facts(&self) -> impl Iterator<Item = Column> {
+        (0..self.folders.0.len() + self.has_name as usize).map(|number| {
+            let ty = self.type_of(self.first + number);
+            let nullable = self.files.iter().any(|values| values[number].is_none());
+            let numbers = self.files.iter().filter_map(|values| if let Some(Value::Number(number)) = values[number] { Some(number) } else { None });
+            match (numbers.clone().min(), numbers.max()) {
+                (Some(min), Some(max)) => Column::new(ty, Bounds { min, max, nullable }),
+                _ => Column::any(ty, nullable),
+            }
+        })
+    }
+
+    pub fn value(&self, file: usize, column: usize) -> Option<&Value> {
+        self.files[file][column - self.first].as_ref()
+    }
+
+    /// The same as the smallest and the largest number.
+    fn bounds(&self, file: usize, column: usize) -> Option<(i64, i64)> {
+        if let Some(Value::Number(number)) = self.value(file, column) { Some((*number, *number)) } else { None }
+    }
+
+    /// Whether a condition can be true for the rows of a file. If it can, it's true for all of them.
+    pub fn can_match(&self, file: usize, condition: &Condition) -> bool {
+        self.bounds(file, condition.column).is_some_and(|(min, max)| condition.can_hold(min, max))
+    }
+
+    /// The same for the keys of another table.
+    fn can_match_key(&self, file: usize, condition: &KeyCondition) -> bool {
+        self.bounds(file, condition.column).is_some_and(|(min, max)| condition.can_hold(min, max))
+    }
+
+    /// For each file, whether a scan can need some of its rows.
+    pub fn needed_files(&self, scan: &Scan) -> Vec<bool> {
+        let conditions: Vec<_> = scan.conditions.iter().filter(|condition| self.has(condition.column)).collect();
+        let key_conditions: Vec<_> = scan.key_conditions.iter().filter(|condition| self.has(condition.column)).collect();
+        let text_conditions: Vec<_> = scan.text_conditions.iter().filter(|condition| self.has(condition.column)).collect();
+        let filters: Vec<_> = scan.about_texts.iter().filter(|(column, _)| self.has(*column)).collect();
+        let text = |file: usize, column: usize| if let Some(Value::Text(text)) = self.value(file, column) { Some(&text[..]) } else { None };
+        let is_needed = |file: usize| {
+            conditions.iter().all(|condition| self.can_match(file, condition))
+                && key_conditions.iter().all(|condition| self.can_match_key(file, condition))
+                && text_conditions.iter().all(|condition| text(file, condition.column).is_some_and(|text| condition.can_hold(Some(text), Some(text))))
+                && filters.iter().all(|(column, filter)| filter.can_hold_for(&|_| as_constant(self.value(file, *column), Type::Text)))
+        };
+        (0..self.files.len()).map(is_needed).collect()
+    }
+
+    /// What a column of the result of a query over smallest and largest values gets from the rows of a file.
+    pub fn extremes(&self, file: usize, column: &ExtremeColumn, rows: usize) -> Option<[Option<i64>; 2]> {
+        match *column {
+            ExtremeColumn::Rows => None,
+            ExtremeColumn::Present(number) => Some([Some(if self.value(file, number).is_some() { rows as i64 } else { 0 }), Some(0)]),
+            ExtremeColumn::Values(number) => match self.value(file, number) {
+                None => Some([None; 2]),
+                Some(Value::Number(number)) => Some([Some(*number); 2]),
+                Some(Value::Text(_)) => None,
+            },
+        }
+    }
+
+    /// How the best and the worst rows of a file can start by a key. These aren't the same, because the first word can also have a part of the next key.
+    pub fn first_by<'a>(&'a self, file: usize, key: &FirstKey) -> [(u64, Option<&'a [u8]>); 2] {
+        let value = self.value(file, key.column);
+        if key.text.is_some() {
+            let text = if let Some(Value::Text(text)) = value { Some([Some(&text[..]); 2]) } else { None };
+            return key.first_texts(text, value.is_none());
+        }
+        let (least, most) = key.first_words(self.bounds(file, key.column), value.is_none()).unwrap_or((u64::MAX, u64::MAX));
+        [(least, None), (most, None)]
+    }
+}
+
+/// The values of a single file for all of these columns.
+fn of_file(folders: &Folders, has_name: bool, file: &str) -> Vec<Option<Value>> {
+    folders.values(file).into_iter().chain(has_name.then(|| Some(Value::Text(file.into())))).collect()
+}
+
+fn as_constant(value: Option<&Value>, ty: Type) -> Expr {
+    match value {
+        None => Expr::null(ty),
+        Some(Value::Number(number)) => Expr::constant(*number, ty),
+        Some(Value::Text(text)) => Expr::text(text),
+    }
+}
+
+/// Whether a query can need a file with this name, given what has to be true for it. The columns of the files come before `first`.
+pub fn is_needed(folders: &Folders, first: usize, file: &str, filters: &[Expr]) -> bool {
+    let values = of_file(folders, true, file);
+    let value = |column: usize| as_constant(values[column - first].as_ref(), folders.0.get(column - first).map_or(Type::Text, |folder| folder.ty));
+    filters.iter().all(|filter| filter.can_hold_for(&value))
+}
+
+/// No row has a value.
+static NONE_VALID: [u8; (BATCH + ROWS_PER_STEP).div_ceil(8) + 8] = [0; (BATCH + ROWS_PER_STEP).div_ceil(8) + 8];
+
+/// The columns in the rows of a single file.
+pub struct OfFile<'a> {
+    kernels: &'a TextKernels<'a>,
+    columns: &'a FileColumns,
+    file: usize,
+    /// For each column of the query, its values for a whole batch, once something needs them.
+    values: Vec<Vec<u8>>,
+    results: Vec<Results>,
+    /// Texts, with some room after them.
+    texts: Vec<Vec<u8>>,
+}
+
+impl<'a> OfFile<'a> {
+    pub fn new(kernels: &'a TextKernels<'a>, columns: &'a FileColumns, file: usize) -> Self {
+        OfFile { kernels, columns, file, values: vec![], results: vec![], texts: vec![] }
+    }
+
+    /// The value, or a function of it. It's the same for any rows.
+    pub fn column(&mut self, column: usize) -> Result<ColumnBatch> {
+        let columns = self.kernels.columns;
+        self.values.resize_with(columns.len(), Vec::new);
+        self.results.resize_with(columns.len(), Results::default);
+        let (value, width) = (self.columns.value(self.file, columns[column].number), columns[column].ty.width());
+        if self.values[column].is_empty() {
+            const ROWS: usize = BATCH + ROWS_PER_STEP;
+            self.values[column] = match value {
+                None => vec![0; ROWS * width],
+                Some(Value::Number(number)) => number.to_le_bytes()[..width].repeat(ROWS),
+                Some(Value::Text(text)) => {
+                    self.texts.push([&text[..], &[0; TEXT_SLACK]].concat());
+                    let text = Text::new(&self.texts[self.texts.len() - 1][..text.len()]);
+                    let texts = [text; 1 + TEXT_SLACK / size_of::<Text>()];
+                    let value = self.kernels.calculate(&mut self.results, column, texts.as_ptr(), 1)?;
+                    unsafe { from_raw_parts(value, width) }.repeat(ROWS)
+                }
+            };
+        }
+        Ok(ColumnBatch { values: self.values[column].as_ptr(), valid: if value.is_some() { null() } else { NONE_VALID.as_ptr() } })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn types(files: &[&str]) -> Vec<(String, Type)> {
+        Folders::of(files.iter().copied()).0.iter().map(|folder| (folder.name.clone(), folder.ty)).collect()
+    }
+
+    /// The same as in DuckDB, apart from the order.
+    #[test]
+    fn folders() {
+        let number = |name: &str| (name.to_string(), Type::Int64);
+        let text = |name: &str| (name.to_string(), Type::Text);
+        assert_eq!(types(&["a/year=2023/month=1/x.parquet", "a/year=2024/month=12/y.parquet"]), [number("year"), number("month")]);
+        assert_eq!(types(&["a/b=1/a=2/x", "a/a=3/b=4/x"]), [number("b"), number("a")]);
+        assert_eq!(types(&["month=1/x", "month=02/x"]), [text("month")]);
+        assert_eq!(types(&["k=1/x", "k=a/x"]), [text("k")]);
+        assert_eq!(types(&["k=1/x", "j=1/x"]), []);
+        assert_eq!(types(&["k=1/x", "x"]), []);
+        assert_eq!(types(&["k=1/K=2/x"]), [number("k")]);
+        assert_eq!(types(&["k=1.5/x"]), [text("k")]);
+        assert_eq!(types(&["k=/x", "k=1/x"]), [text("k")]);
+        assert_eq!(types(&["k=__HIVE_DEFAULT_PARTITION__/x", "k=-1/x"]), [number("k")]);
+        assert_eq!(types(&["k=__HIVE_DEFAULT_PARTITION__/x"]), [text("k")]);
+        assert_eq!(types(&["k=9223372036854775808/x"]), [text("k")]);
+        assert_eq!(types(&["day=2024-02-29/x"]), [("day".into(), Type::Date)]);
+        assert_eq!(types(&["day=2024-02-30/x"]), [text("day")]);
+        assert_eq!(types(&["day=2024-02-29/x", "day=5/x"]), [text("day")]);
+        assert_eq!(types(&["s=a=b/x", "=5/x", "k=1", "s3://b/y"]), []);
+        assert_eq!(types(&["s3://bucket/a%20b=1/x"]), [number("a%20b")]);
+        let folders = Folders::of(["s=S%C3%A3o%20Paulo%2f/n=5/x", "n=6/s=%/x"].into_iter());
+        assert_eq!(folders.values("a/n=7/s=%C3%BC%2F%GG%/x"), [Some(Value::Text("ü/%GG%".into())), Some(Value::Number(7))]);
+        assert_eq!(folders.values("a/n=7/s=__HIVE_DEFAULT_PARTITION__/x"), [None, Some(Value::Number(7))]);
+        assert_eq!(folders.values("a/n=7/s=/x"), [Some(Value::Text(vec![])), Some(Value::Number(7))]);
+    }
+}

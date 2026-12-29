@@ -132,6 +132,31 @@ fn filters_about_file_names() {
     assert_eq!(read, [0].into_iter().chain(50..60).map(|i| format!("small/part-{i:03}.parquet")).collect::<Vec<_>>());
 }
 
+/// The same for folders with values, whatever they look like.
+#[test]
+fn filters_about_folders() {
+    let cities = ["Berlin", "S%C3%A3o%20Paulo", "__HIVE_DEFAULT_PARTITION__"];
+    let key = |year: usize, city: &str| format!("events/year={year}/city={city}/part.csv");
+    let files = (2020..2025).flat_map(|year| cities.map(|city| (key(year, city), format!("id,x\n{year},{}\n", city.len()).into_bytes())));
+    let server = Server::start(files, 4);
+    let s3 = S3Options { endpoint: Some(server.url.clone()), region: Some("here".into()), sign: false, patience: PATIENT };
+    let engine = Engine::new(Options { threads: 3, s3, ..Default::default() });
+    let first = key(2020, cities[0]);
+    for (condition, needed, expected) in [
+        ("year = 2023", vec![key(2023, cities[0]), key(2023, cities[1]), key(2023, cities[2])], "3 48"),
+        ("city = 'São Paulo' AND year > 2022", vec![key(2023, cities[1]), key(2024, cities[1])], "2 32"),
+        ("city IS NULL AND id < 2021", (2020..2025).map(|year| key(year, cities[2])).collect(), "1 26"),
+        ("id = 2021", (2020..2025).flat_map(|year| cities.map(|city| key(year, city))).collect(), "3 48"),
+    ] {
+        server.answer(|_| NOW);
+        let result = engine.query(&format!("SELECT count(*), sum(x) FROM 's3://bucket/events/*/*/*.csv' WHERE {condition}")).unwrap();
+        let row: Vec<String> = result.rows.iter().next().unwrap().map(|value| value.unwrap().to_string()).collect();
+        assert_eq!(row.join(" "), expected, "{condition}");
+        let read: std::collections::BTreeSet<String> = server.ranges().into_iter().map(|(key, _)| key).collect();
+        assert_eq!(read, needed.into_iter().chain([first.clone()]).collect(), "{condition}");
+    }
+}
+
 /// The files are only listed and opened once for all statements of a call.
 #[test]
 fn several_statements_open_files_once() {

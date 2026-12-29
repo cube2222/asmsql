@@ -54,25 +54,13 @@ struct View {
     tables: Vec<String>,
     /// Names for its columns, if they get others.
     columns: Vec<Ident>,
-    words: Words,
+    has_filters: bool,
 }
 
-/// What's anywhere in a statement.
-#[derive(Clone, Copy, Default)]
-struct Words {
-    file_name: bool,
-    filter: bool,
-}
-
-impl Words {
-    fn of(tokens: &[TokenWithSpan]) -> Words {
-        let has_word = |words: &[&str]| tokens.iter().any(|token| matches!(&token.token, Token::Word(word) if words.iter().any(|other| word.value.eq_ignore_ascii_case(other))));
-        Words { file_name: has_word(&["filename"]), filter: has_word(&["where", "on", "using", "qualify", "having"]) }
-    }
-
-    fn and(self, other: Words) -> Words {
-        Words { file_name: self.file_name || other.file_name, filter: self.filter || other.filter }
-    }
+/// Whether there may be a filter anywhere in a statement.
+fn has_filters(tokens: &[TokenWithSpan]) -> bool {
+    let words = ["where", "on", "using", "qualify", "having"];
+    tokens.iter().any(|token| matches!(&token.token, Token::Word(word) if words.iter().any(|other| word.value.eq_ignore_ascii_case(other))))
 }
 
 /// Everything in a script that something has to run for. The time zone is the one of the session.
@@ -172,13 +160,13 @@ impl Script {
         if is_there && !replaces {
             return if unless_there { Ok(()) } else { unsupported(format!("a second view called `{name}`. `CREATE OR REPLACE VIEW` replaces the first one")) };
         }
-        let (words, query) = (Words::of(tokens.0), with_syntax(tokens.0.to_vec())?);
+        let (has_filters, query) = (has_filters(tokens.0), with_syntax(tokens.0.to_vec())?);
         // The others are about what had this name before.
         if is_there || self.unchecked.iter().any(|name| self.views[name].tables.contains(&key)) {
             self.check_views()?;
         }
         let tables = names_of_tables(&query);
-        self.views.insert(key.clone(), View { name: name.value, query, tables, columns, words });
+        self.views.insert(key.clone(), View { name: name.value, query, tables, columns, has_filters });
         self.unchecked.push(key);
         Ok(())
     }
@@ -202,15 +190,15 @@ impl Script {
 
     /// A query with all views that it needs.
     fn statement(&self, tokens: Vec<TokenWithSpan>) -> Result<Statement> {
-        let mut words = Words::of(&tokens);
+        let mut has_filters = has_filters(&tokens);
         let mut query = with_syntax(tokens)?;
         let needed = self.needed(&names_of_tables(&query))?;
         if !needed.is_empty() {
             let mut with = parsed("WITH a AS (SELECT 1) SELECT 1").with.expect("it's there");
             let named = with.cte_tables.pop().expect("there's one");
             with.cte_tables.extend(needed.iter().map(|name| {
-                let View { query, columns, words: own, .. } = &self.views[name];
-                words = words.and(*own);
+                let View { query, columns, has_filters: own, .. } = &self.views[name];
+                has_filters |= own;
                 let mut named = named.clone();
                 named.alias.name = Ident::with_quote('"', name);
                 named.alias.columns = columns.iter().map(|name| ast::TableAliasColumnDef { name: name.clone(), data_type: None }).collect();
@@ -229,7 +217,7 @@ impl Script {
                 None => query.with = Some(with),
             }
         }
-        Statement::of(query, self.zone, words.file_name && words.filter)
+        Statement::of(query, self.zone, has_filters)
     }
 
     /// The names of all views that something with these tables needs, each of them after those that it uses itself.

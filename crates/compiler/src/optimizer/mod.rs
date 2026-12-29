@@ -27,7 +27,7 @@ mod empty;
 mod endless;
 mod explain;
 pub mod extremes;
-mod file_names;
+mod file_filters;
 pub mod joins;
 mod inline;
 mod large_decimals;
@@ -47,7 +47,7 @@ mod source;
 mod through;
 
 pub use explain::explain;
-pub use file_names::filters_of_names;
+pub use file_filters::filters_of_files;
 pub use rules::Optimization;
 pub use source::Source;
 

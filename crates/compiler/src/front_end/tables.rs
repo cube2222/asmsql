@@ -1082,12 +1082,20 @@ pub struct Inputs {
 impl Inputs {
     /// Returns its columns, and a tree with nothing else.
     pub fn add_table(&mut self, origin: Origin, schema: Schema) -> (Columns, JoinTree) {
-        let Schema { facts, names, unsupported, hidden } = schema;
+        let Schema { facts, names, mut unsupported, folders, hidden } = schema;
         let types: Vec<Type> = facts.columns.iter().map(|column| column.ty).collect();
         let (input, columns) = self.add(JoinInput::Table { origin, facts, keeps_order: false });
-        let count = names.len();
-        let mut supported: Vec<Output> = columns.zip(types).zip(names.into_iter().chain(hidden)).map(|((number, ty), name)| Output { expr: Expr::column(number, ty), name }).collect();
-        let hidden = supported.split_off(count);
+        let (count, from_folders) = (names.len(), folders.len());
+        let mut supported: Vec<Output> = columns.zip(types).zip(names.into_iter().chain(folders).chain(hidden)).map(|((number, ty), name)| Output { expr: Expr::column(number, ty), name }).collect();
+        let hidden = supported.split_off(count + from_folders);
+        for folder in supported.split_off(count) {
+            let is_same = |name: &str| name.eq_ignore_ascii_case(&folder.name);
+            unsupported.retain(|column| !is_same(&column.name));
+            match supported.iter_mut().find(|column| is_same(&column.name)) {
+                Some(column) => column.expr = folder.expr,
+                None => supported.push(folder),
+            }
+        }
         (Columns { supported, unsupported, hidden }, JoinTree::Table(input))
     }
 

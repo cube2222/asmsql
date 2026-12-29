@@ -493,8 +493,30 @@ DataFusion has no JSON type.
 | A view that uses a table or column that isn't there | An error right away | An error right away | An error right away | An error right away |
 | `CREATE OR REPLACE VIEW v` after a view that uses `v` | That one uses the new `v` | The new one | The old one | The new one |
 | `CREATE OR REPLACE VIEW v AS SELECT a + 1 AS a FROM v` | Error | Error | Uses the old `v` | Error |
+| Folders such as `year=2024/` are columns | - | Yes, see [below](#folders) | Yes | Like DuckDB |
 | `typeof(NULL)` | `pg_typeof` says `unknown` | `"NULL"`, with the quotes | `arrow_typeof` says `Null` | Like DuckDB |
 | `DESCRIBE` | - | Six columns, such as `null`, `key` and `default` | Three columns | `column_name` and `column_type` |
+
+### Folders
+
+What `events/year=2024/month=5/a.parquet` means. Tried on 2026-12-29 with DuckDB 2.0.1, DataFusion 56 and ClickHouse 27.1.1. PostgreSQL doesn't read files.
+
+| | DuckDB | DataFusion | ClickHouse | Ours |
+|---|---|---|---|---|
+| Where `year` and `month` are in `*` | At the end, **by their names** | At the end, in the order of the path | At the end, by their names | Like DataFusion |
+| Their types | `BIGINT` or `DATE` if all values fit, and otherwise text | Text | Like DuckDB, but the first file decides | Like DuckDB |
+| `month=1` and `month=02` | Text, because `02` isn't how a number is written | Text | 1 and 2 | Like DuckDB |
+| A timestamp, as `2024-01-01%2010%3A00%3A00` | Text | Text | Text | Text |
+| The files have a column `year` as well | The value of the folder, in the place of that column | The value of the folder, at the end | Like DuckDB, but with the type from the file | Like DuckDB |
+| Some files aren't in such a folder | None of them is a column | Goes by the others, and leaves these files out | Error | Like DuckDB |
+| `K=1/k=2` | Only `K` | Both | Both | Like DuckDB |
+| `__HIVE_DEFAULT_PARTITION__` | Null | Null | That text, or an error for a number | Null |
+| `k=NULL` | **Null** | The text | The text | The text |
+| `s=x%20y` | `x y` | `x y` | `x%20y` | `x y` |
+| `a%20b=1` | A column `a%20b`, although `COPY` writes `a b` like that | The same | The same | The same |
+| A path within one of the folders, such as `year=2024/*.parquet` | Still has the column | Doesn't have it | Still has it | Like DuckDB |
+
+[Spark](https://spark.apache.org/docs/latest/sql-data-sources-parquet.html#partition-discovery) puts them at the end in the order of the path, according to its documentation. It knows numbers, dates, timestamps and text, and only looks at folders below the path of the table. What happens if the files have the same column isn't in there.
 
 ## Windows and groups
 

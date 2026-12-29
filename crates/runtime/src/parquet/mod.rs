@@ -18,7 +18,7 @@ use crate::{
     broken::{reading, require},
     chosen::ChosenRows,
     extremes::Extremes,
-    file_name::{self, FILE_NAME, FileName},
+    file_columns::{FileColumns, Folders, OfFile},
     limit::{Counted, ReadMemory},
     sample,
     schedule::{Fetch, Fetched, Stop},
@@ -70,8 +70,7 @@ pub struct ParquetTable {
     files: Arc<Vec<ParquetFile>>,
     columns: Arc<Vec<TableColumn>>,
     unsupported: Vec<UnsupportedColumn>,
-    /// The number of the column with the name of the file.
-    file_name: Option<usize>,
+    file_columns: FileColumns,
     /// Row groups that no scan reads, because everything about them is known. Each has the number of its file.
     known: Arc<HashSet<(usize, usize)>>,
     /// The size of all files that are kept in memory.
@@ -151,7 +150,7 @@ impl ParquetTable {
 
     /// Opens files while others are still being searched for. Small files may take the given number of
     /// bytes in memory. The table has the rows in the order in which the files were found, or in the order of their names. Its moments are shown in this zone.
-    pub(crate) async fn open(mut found: UnboundedReceiver<Arc<dyn Storage>>, by_name: bool, memory: usize, zone: Zone) -> Result<Self> {
+    pub(crate) async fn open(mut found: UnboundedReceiver<Arc<dyn Storage>>, by_name: bool, folders: Option<Folders>, memory: usize, zone: Zone) -> Result<Self> {
         let left = Arc::new(AtomicUsize::new(memory));
         // Dropping this stops opening the others, if one fails.
         let mut opening = JoinSet::new();
@@ -190,8 +189,9 @@ impl ParquetTable {
                 (Err(reason), _) => unsupported.push(UnsupportedColumn { name, reason: reason.into() }),
             }
         }
-        let file_name = file_name::number_among(columns.iter().map(|column| &column.name[..]), &unsupported);
-        Ok(ParquetTable { files: Arc::new(files), columns: Arc::new(columns), unsupported, file_name, known: Default::default(), in_memory: memory - left.load(Relaxed) })
+        let names: Vec<String> = files.iter().map(|file| file.storage.name()).collect();
+        let file_columns = FileColumns::new(columns.iter().map(|column| &column.name[..]), &unsupported, folders, &names);
+        Ok(ParquetTable { files: Arc::new(files), columns: Arc::new(columns), unsupported, file_columns, known: Default::default(), in_memory: memory - left.load(Relaxed) })
     }
 
     /// How much memory the table takes while nothing is read from it.
@@ -209,7 +209,7 @@ impl ParquetTable {
 
     pub fn schema(&self) -> Schema {
         let names = self.columns.iter().map(|column| column.name.clone()).collect();
-        Schema { facts: self.facts(), names, unsupported: self.unsupported.clone(), hidden: self.file_name.map(|_| FILE_NAME.into()).into_iter().collect() }
+        Schema { facts: self.facts(), names, folders: self.file_columns.folders(), unsupported: self.unsupported.clone(), hidden: self.file_columns.hidden() }
     }
 
     pub(crate) fn facts(&self) -> Facts {
@@ -222,17 +222,17 @@ impl ParquetTable {
             let nullable = groups().any(|(i, group)| c.files[i].optional && group.can_have_nulls(c.files[i].leaf));
             Column::new(c.ty, Bounds { min, max, nullable })
         };
-        Facts::exact(groups().map(|(_, group)| group.rows).sum(), self.columns.iter().map(column).chain(self.file_name.map(|_| file_name::column())).collect())
+        Facts::exact(groups().map(|(_, group)| group.rows).sum(), self.columns.iter().map(column).chain(self.file_columns.facts()).collect())
     }
 
     pub(crate) fn type_of(&self, column: usize) -> Type {
-        self.columns[column].ty
+        self.columns.get(column).map_or_else(|| self.file_columns.type_of(column), |column| column.ty)
     }
 
     /// Whether the footers have the smallest and largest value of a column, at least for some row groups.
     pub(crate) fn has_extremes(&self, column: usize) -> bool {
         let of_file = |(file, InFile { leaf, .. }): (&ParquetFile, &InFile)| file.metadata.row_groups.iter().any(|group| group.extremes(*leaf).is_some());
-        self.columns.get(column).is_some_and(|column| self.files.iter().zip(&column.files).any(of_file))
+        self.columns.get(column).map_or_else(|| !self.file_columns.type_of(column).is_text(), |column| self.files.iter().zip(&column.files).any(of_file))
     }
 
     /// What the footers say about some columns, for each row group where these conditions are true for all rows. Then how many rows that are, and
@@ -244,7 +244,11 @@ impl ParquetTable {
             let in_file = |column: usize| &self.columns[column].files[file];
             // How many rows have a value in a column.
             let present = |column: usize| if in_file(column).optional { Some(group.rows - group.nulls(in_file(column).leaf)?) } else { Some(group.rows) };
+            let of_file = |column: usize| self.file_columns.has(column);
             let always_holds = |condition: &Condition| {
+                if of_file(condition.column) {
+                    return self.file_columns.can_match(file, condition);
+                }
                 let bounds = group.bounds(in_file(condition.column).leaf);
                 present(condition.column) == Some(group.rows) && bounds.is_some_and(|(min, max)| condition.always_holds(min, max))
             };
@@ -252,6 +256,7 @@ impl ParquetTable {
                 let count = |rows: usize| [Some(rows as i64), Some(0)];
                 match *column {
                     ExtremeColumn::Rows => Some(count(group.rows)),
+                    ExtremeColumn::Present(number) | ExtremeColumn::Values(number) if of_file(number) => self.file_columns.extremes(file, column, group.rows),
                     ExtremeColumn::Present(number) => present(number).map(count),
                     ExtremeColumn::Values(number) if present(number) == Some(0) => Some([None; 2]),
                     ExtremeColumn::Values(number) => group.extremes(in_file(number).leaf).map(|(min, max)| [Some(min), Some(max)]),
@@ -263,7 +268,7 @@ impl ParquetTable {
                 all.push(extremes);
                 rows += group.rows;
                 known.insert((file, number));
-            } else if conditions.iter().all(|condition| group.can_match(condition, in_file(condition.column).leaf)) {
+            } else if conditions.iter().all(|condition| if of_file(condition.column) { self.file_columns.can_match(file, condition) } else { group.can_match(condition, in_file(condition.column).leaf) }) {
                 left += group.rows;
             }
         }
@@ -319,7 +324,7 @@ impl ParquetTable {
     /// The same if this many rows are enough. The first number is the one that a row group has among those of all files.
     fn needed_for(&self, scan: &Scan, enough: Option<usize>) -> impl Iterator<Item = (usize, usize, usize)> {
         let Scan { conditions, text_conditions, key_conditions, .. } = scan;
-        let needed_files = file_name::needed_files(self.files.iter().map(|file| &*file.storage), scan, self.file_name);
+        let needed_files = self.file_columns.needed_files(scan);
         let groups = self.files.iter().enumerate().flat_map(|(i, file)| file.metadata.row_groups.iter().enumerate().map(move |(number, group)| (i, number, group)));
         let groups = groups.enumerate();
         let mut rows = 0;
@@ -330,9 +335,11 @@ impl ParquetTable {
         };
         let can_match = |file: usize, group: &RowGroup| {
             let leaf = |column: usize| self.columns[column].files[file].leaf;
-            conditions.iter().all(|c| group.can_match(c, leaf(c.column)))
-                && key_conditions.iter().all(|c| group.can_match_key(c, leaf(c.column)))
-                && text_conditions.iter().filter(|c| c.column < self.columns.len()).all(|c| self.files[file].metadata.can_match_text(group, c, leaf(c.column)))
+            // The others are about whole files.
+            let in_files = |column: usize| !self.file_columns.has(column);
+            conditions.iter().filter(|c| in_files(c.column)).all(|c| group.can_match(c, leaf(c.column)))
+                && key_conditions.iter().filter(|c| in_files(c.column)).all(|c| group.can_match_key(c, leaf(c.column)))
+                && text_conditions.iter().filter(|c| in_files(c.column)).all(|c| self.files[file].metadata.can_match_text(group, c, leaf(c.column)))
         };
         let mut has_enough = has_enough;
         let is_known = |file: usize, number: usize| self.known.contains(&(file, number));
@@ -401,7 +408,7 @@ impl ParquetTable {
         let descending = key.text.is_some_and(|text| text.descending);
         let mut largest = vec![];
         for (morsel, fetch) in &mut *morsels {
-            let ParquetFile { storage, metadata } = &self.files[morsel.file];
+            let metadata = &self.files[morsel.file].metadata;
             let group = &metadata.row_groups[morsel.row_group];
             let start = |(word, text): (u64, Option<&[u8]>)| Start { word, text: text.map(|text| text.into()) };
             let ends = match column {
@@ -415,8 +422,7 @@ impl ParquetTable {
                         [least, most].map(|word| Start { word, text: None })
                     }
                 }
-                // The name of the file.
-                None => key.first_texts(Some([Some(storage.name().as_bytes()); 2]), false).map(start),
+                None => self.file_columns.first_by(morsel.file, key).map(start),
             };
             let [least, most] = ends;
             morsel.least.push(least.clone());
@@ -492,7 +498,7 @@ impl ParquetTable {
         }
         let find = |column: usize| wanted.iter().enumerate().find_map(|(i, (_, outputs))| Some((i, outputs.iter().position(|output| *output == column)?)));
         let places = (0..columns.columns.len()).map(find).collect();
-        let mut batch = RowGroupBatch { readers, places, name: FileName::new(columns, &*file.storage), start: 0, rows: 0 };
+        let mut batch = RowGroupBatch { readers, places, of_file: OfFile::new(columns, &self.file_columns, morsel.file), start: 0, rows: 0 };
         let mut chosen = chosen.map(|chosen| chosen.of_morsel(morsel.place, columns.columns));
         sink.start_morsel(morsel.number);
         let mut run = |place: Range<usize>| -> Result<()> {
@@ -547,10 +553,10 @@ enum ReaderKind<'a> {
 /// The current batch of a row group.
 struct RowGroupBatch<'a> {
     readers: Vec<Reader<'a>>,
-    /// Where each column of the query is: its reader, and which of its outputs it is. The others are about the name of the file, or nothing asks for them, because they
+    /// Where each column of the query is: its reader, and which of its outputs it is. The others are the same for the whole file, or nothing asks for them, because they
     /// are calculated from others.
     places: Vec<Option<(usize, usize)>>,
-    name: FileName<'a>,
+    of_file: OfFile<'a>,
     /// Its first row in the row group, and how many it has.
     start: usize,
     rows: usize,
@@ -564,7 +570,7 @@ impl RowGroupBatch<'_> {
 
     /// `are_last` is whether nothing will need other rows of the batch, if there are some.
     fn read(&mut self, column: usize, rows: Option<&[u32]>, are_last: bool) -> Result<Option<ColumnBatch>> {
-        let Some((reader, output)) = self.places[column] else { return self.name.column(column).map(Some) };
+        let Some((reader, output)) = self.places[column] else { return self.of_file.column(column).map(Some) };
         let place = self.readers[reader].place;
         reading(|| place.to_string(), || self.read_trusted((reader, output), rows, are_last))
     }

@@ -148,7 +148,8 @@ fn random_partitions() {
         columns.extend((0..1 + random.below(4)).map(|number| random_small_column(number, rows, random)));
         let copy = CopyOptions { block: *random.pick(&[1, 1000, 1 << 20]), piece: *random.pick(&[1, 1000, 1 << 14]), waiting: *random.pick(&[0, 10_000, 64 << 20]), ..Default::default() };
         let query_memory = *random.pick(&[200 << 20, 16 << 30]);
-        let mut engine = Engine::new(Options { threads: 1 + random.below(6), copy, query_memory, ..options() });
+        // The files are also read one by one, and then only what's really in them counts.
+        let mut engine = Engine::new(Options { threads: 1 + random.below(6), copy, query_memory, folders: false, ..options() });
         engine.add("t", table(&columns));
         let names: Vec<&str> = columns[2..].iter().map(|column| &column.name[..]).collect();
         let some = random.below(rows + 1);

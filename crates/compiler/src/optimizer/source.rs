@@ -25,7 +25,7 @@ pub struct Source {
 impl Source {
     /// With what its columns are called.
     pub fn with_columns(self, schema: &Schema) -> Source {
-        Source { columns: [&schema.names[..], &schema.hidden].concat(), hidden: schema.hidden.len(), ..self }
+        Source { columns: [&schema.names[..], &schema.folders, &schema.hidden].concat(), hidden: schema.hidden.len(), ..self }
     }
 }
 

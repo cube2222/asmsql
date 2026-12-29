@@ -669,6 +669,7 @@ Everybody reads an empty field in CSV as null, and also `""`.
 | `PARTITION_BY (a)` | - | `a=1/data_0.csv` | `PARTITIONED BY`, with random names | Like DuckDB |
 | Null and special characters in the name of a folder | - | `a=__HIVE_DEFAULT_PARTITION__`, and `%20` for a space | Null is an error, and `x y/z` becomes `x y%2Fz` | Like DuckDB |
 | A folder that isn't empty | - | Error, unless there's `OVERWRITE_OR_IGNORE` | Adds files | Like DuckDB |
+| A folder on S3 that isn't empty, with `OVERWRITE_OR_IGNORE` | - | According to its documentation, that isn't supported | Not tried | As on a disk: files with the same names are replaced, and others stay |
 | A failure in the middle, with partitions | - | There's no folder afterwards | Not tried | The folder stays as it was |
 | The order of rows within a partition | - | As in the table, in what we tried | Not tried | As in the table |
 | `COPY ... TO '/dev/stdout'` into a file with something in it | - | [Overwrites it](other_engine_bugs.md#copy-to-the-output-removes-what-was-written-before) | - | Goes on after it |

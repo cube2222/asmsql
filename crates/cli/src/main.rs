@@ -28,7 +28,8 @@ COPY (SELECT ...) TO 'result.parquet' writes a file. It can also be CSV or JSON,
 DELIMITER ';', QUOTE '\"', NULL 'NA') for CSV, or (COMPRESSION zstd, ROW_GROUP_SIZE 100000) for Parquet. With
 (PARQUET_VERSION v2), Parquet files are smaller, but not every other program can read them. A file appears once it's
 complete, and replaces another one with that name. 'result.csv.gz' and 'result.csv.zst' are compressed. With (FORMAT parquet,
-PARTITION_BY (a, b)), it's a folder with files such as 'a=1/b=2/data_0.parquet'.
+PARTITION_BY (a, b)), it's a folder with files such as 'a=1/b=2/data_0.parquet'. Both can also be on S3, such as
+'s3://bucket/result.parquet'.
 Groups, sorting, joins and the result may take half of the machine's memory, unless there's another limit.
 Timestamps with a time zone are shown in the one of the machine, or in another one such as Europe/Warsaw.
 With --record, it says what it decided while the query ran. To see what a decision is worth, --without leaves out an

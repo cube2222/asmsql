@@ -32,15 +32,27 @@ const LEAST: usize = 16;
 /// What a connection could receive in the time that it takes until the first byte.
 const LATENCY_BYTES: usize = 3 << 20;
 
+fn permits(bytes: usize) -> usize {
+    (FULL * bytes / (bytes + LATENCY_BYTES)).max(LEAST)
+}
+
+fn all_permits() -> usize {
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    PER_CORE * cores.max(8) * FULL
+}
+
+/// How many requests of this size run at once.
+pub fn at_once(bytes: usize) -> usize {
+    all_permits() / permits(bytes)
+}
+
 impl Limit {
     pub fn new() -> Self {
-        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-        Limit(Semaphore::new(PER_CORE * cores.max(8) * FULL))
+        Limit(Semaphore::new(all_permits()))
     }
 
     pub async fn acquire(&self, bytes: usize) -> SemaphorePermit<'_> {
-        let permits = (FULL * bytes / (bytes + LATENCY_BYTES)).max(LEAST);
-        self.0.acquire_many(permits as u32).await.expect("it's never closed")
+        self.0.acquire_many(permits(bytes) as u32).await.expect("it's never closed")
     }
 }
 

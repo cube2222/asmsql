@@ -3,7 +3,7 @@
 //! While they are written, they have another name in the same folder. They only get their own at the end, so nobody ever sees half of one, and those that were there before stay
 //! as they are until then. If something fails, the unfinished ones are removed.
 
-use super::partitions::Partitions;
+use super::{Files, partitions::Partitions};
 use crate::{Error, Result};
 use std::{
     ffi::OsStr,
@@ -167,8 +167,10 @@ impl NewFiles {
         Error::Io { name: self.name.clone(), source }
     }
 
-    /// Adds something at the end of a file.
-    pub fn write(&mut self, number: usize, bytes: &[u8], partitions: &Partitions) -> Result<()> {
+}
+
+impl Files for NewFiles {
+    fn write(&mut self, number: usize, bytes: &[u8], partitions: &Partitions) -> Result<()> {
         self.is_empty &= bytes.is_empty();
         let written = match &mut self.kind {
             Kind::File(file) => file.write_all(bytes),
@@ -177,13 +179,15 @@ impl NewFiles {
         written.map_err(|source| self.error(source))
     }
 
-    /// Whether what was written can be taken back.
-    pub fn can_start_again(&self) -> bool {
+    fn needed(&self) -> usize {
+        0
+    }
+
+    fn can_start_again(&self) -> bool {
         self.places.is_some()
     }
 
-    /// Takes everything back.
-    pub fn start_again(&mut self) -> Result<()> {
+    fn start_again(&mut self) -> Result<()> {
         if self.is_empty {
             return Ok(());
         }
@@ -199,8 +203,7 @@ impl NewFiles {
         again.map_err(|source| self.error(source))
     }
 
-    /// Now everything is complete.
-    pub fn finish(self) -> Result<()> {
+    fn finish(self: Box<Self>) -> Result<()> {
         let Some(Places { unfinished, finished }) = &self.places else { return Ok(()) };
         // If a folder was there before, the new files are in there already, and only have to be moved.
         let is_inside = matches!(self.kind, Kind::Folder(_)) && unfinished.parent() == Some(finished);

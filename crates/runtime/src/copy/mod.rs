@@ -15,8 +15,10 @@ mod lines;
 mod parquet;
 mod partitions;
 mod texts;
+mod uploads;
 
 pub use file::remove_unfinished;
+pub use uploads::Remote;
 
 use crate::{Result, Rows, limit::QueryMemory, schedule::{Cancel, Stop, in_parallel}};
 use compiler::{Compression, CopyFormat, CopyTo, OutputColumn, PartitionBy, Type};
@@ -24,7 +26,8 @@ use file::NewFiles;
 use lines::Lines;
 use parquet::RowGroups;
 use partitions::Partitions;
-use std::{ops::Range, sync::Mutex};
+use std::{ops::Range, sync::{Mutex, atomic::{AtomicUsize, Ordering::Relaxed}}};
+use uploads::Uploads;
 
 #[derive(Clone)]
 pub struct CopyOptions {
@@ -36,11 +39,13 @@ pub struct CopyOptions {
     pub compressed: usize,
     /// How many bytes may wait for being written, for each thread.
     pub waiting: usize,
+    /// How many bytes the first parts of a file on S3 have. That's at least 5 MB there.
+    pub part: usize,
 }
 
 impl Default for CopyOptions {
     fn default() -> Self {
-        CopyOptions { block: 1 << 20, piece: 1 << 14, compressed: 1 << 20, waiting: 64 << 20 }
+        CopyOptions { block: 1 << 20, piece: 1 << 14, compressed: 1 << 20, waiting: 64 << 20, part: 8 << 20 }
     }
 }
 
@@ -81,10 +86,30 @@ pub trait RowWriter {
     fn pass_on_rest(&mut self) -> Result<()>;
 }
 
+/// What a statement writes: a file, or a folder with a file for each partition. All of them have a number, and a single one has 0. They only appear once they're complete.
+trait Files: Send {
+    /// Adds something at the end of a file.
+    fn write(&mut self, number: usize, bytes: &[u8], partitions: &Partitions) -> Result<()>;
+
+    /// How much memory that has needed so far, at most.
+    fn needed(&self) -> usize;
+
+    /// Whether what was written can be taken back.
+    fn can_start_again(&self) -> bool;
+
+    /// Takes everything back.
+    fn start_again(&mut self) -> Result<()>;
+
+    /// Now everything is complete.
+    fn finish(self: Box<Self>) -> Result<()>;
+}
+
 /// The file or the folder that a statement writes.
 pub struct Copy<'a> {
     pub to: &'a CopyTo,
-    files: Mutex<NewFiles>,
+    files: Mutex<Box<dyn Files>>,
+    /// How much of its memory these have.
+    reserved: AtomicUsize,
     partitions: Partitions,
     /// What comes before the first row of each file.
     start: Mutex<Vec<u8>>,
@@ -94,12 +119,14 @@ pub struct Copy<'a> {
 }
 
 impl<'a> Copy<'a> {
-    pub fn new(to: &'a CopyTo, options: &'a CopyOptions, threads: usize, memory: &'a QueryMemory) -> Result<Self> {
-        let files = match &to.partitions {
-            None => NewFiles::file(&to.file)?,
-            Some(PartitionBy { overwrites, .. }) => NewFiles::folder(&to.file, to.ending(), *overwrites)?,
+    pub fn new(to: &'a CopyTo, options: &'a CopyOptions, threads: usize, memory: &'a QueryMemory, remote: Remote) -> Result<Self> {
+        let folder = to.partitions.as_ref().map(|PartitionBy { overwrites, .. }| (to.ending(), *overwrites));
+        let files: Box<dyn Files> = match folder {
+            _ if to.file.starts_with("s3://") => Box::new(Uploads::new(&to.file, folder, options, memory.left() / 4, remote)?),
+            None => Box::new(NewFiles::file(&to.file)?),
+            Some((ending, overwrites)) => Box::new(NewFiles::folder(&to.file, ending, overwrites)?),
         };
-        Ok(Copy { to, files: Mutex::new(files), partitions: Partitions::default(), start: Mutex::default(), options, threads, memory })
+        Ok(Copy { to, files: Mutex::new(files), reserved: AtomicUsize::new(0), partitions: Partitions::default(), start: Mutex::default(), options, threads, memory })
     }
 
     /// See [`CopyTo::rows`]. That's known before any rows.
@@ -158,7 +185,15 @@ impl<'a> Copy<'a> {
 
     /// Adds something at the end of a file.
     fn write(&self, number: usize, bytes: &[u8]) -> Result<()> {
-        self.files.lock().unwrap().write(number, bytes, &self.partitions)
+        let mut files = self.files.lock().unwrap();
+        files.write(number, bytes, &self.partitions)?;
+        // They keep it until the end.
+        let (needed, reserved) = (files.needed(), self.reserved.load(Relaxed));
+        if needed > reserved {
+            self.memory.reserve(needed - reserved)?.keep();
+            self.reserved.store(needed, Relaxed);
+        }
+        Ok(())
     }
 
     /// Whether lines have to be compressed before they are written.

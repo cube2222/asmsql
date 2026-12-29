@@ -75,7 +75,7 @@ use bound::Start;
 use broken::catch;
 use chosen::ChosenTable;
 use compiler::{Command, CopyTo, Kind, Pipelines, Scan, SortedGroups, Statement, with_levels};
-use copy::{Copy, Target};
+use copy::{Copy, Remote, Target};
 use file_columns::Folders;
 use find::Opened;
 use limit::{QueryMemory, ReadMemory};
@@ -483,7 +483,7 @@ impl Engine {
         let cancel = recording.as_ref().unwrap_or(cancel);
         let tables = self.tables_of(&statement, opened, cancel)?;
         let memory = QueryMemory::new(self.options.query_memory);
-        let copy = to.map(|to| Copy::new(to, &self.options.copy, self.options.threads, &memory)).transpose()?;
+        let copy = to.map(|to| Copy::new(to, &self.options.copy, self.options.threads, &memory, Remote { s3: &self.s3, io: self.io.handle(), cancel })).transpose()?;
         let result = catch(|| Execution::new(self, &tables, &memory, notes).copying(copy.as_ref()).run(&statement, cancel));
         self.keep_memory(memory.most());
         let (rows, names) = result.map_err(|error| if let Error::Line(broken) = error { self.io.block_on(broken.with_number()) } else { error })?;

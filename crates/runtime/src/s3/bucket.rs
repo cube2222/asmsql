@@ -8,9 +8,11 @@ use super::{
     requests::Part,
 };
 use crate::storage::End;
-use http::{Request, Response, StatusCode, Uri};
+use bytes::Bytes;
+use http::{HeaderMap, Method, Request, Response, StatusCode, Uri};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use std::{
+    error, fmt,
     hash::{BuildHasher, RandomState},
     io,
     ops::Range,
@@ -68,6 +70,31 @@ impl Answer {
     }
 }
 
+/// A request that changes something. It can be repeated.
+pub struct Change<'a> {
+    pub method: Method,
+    pub key: &'a str,
+    /// What comes after the question mark. The values have to be [escaped](escape).
+    pub query: &'a str,
+    pub body: Bytes,
+}
+
+/// What S3 says about a request that it didn't answer.
+#[derive(Debug)]
+pub struct Refused {
+    /// Such as `NoSuchKey`, if there's one.
+    pub code: String,
+    message: String,
+}
+
+impl fmt::Display for Refused {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl error::Error for Refused {}
+
 /// Why a request failed.
 struct Failure {
     error: io::Error,
@@ -83,7 +110,7 @@ impl From<io::Error> for Failure {
     }
 }
 
-fn permanent(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Failure {
+fn permanent(error: impl Into<Box<dyn error::Error + Send + Sync>>) -> Failure {
     Failure { error: io::Error::other(error), temporary: false, overloaded: false }
 }
 
@@ -112,7 +139,7 @@ impl Bucket {
     }
 
     async fn try_read_end(&self, key: &str, etag: Option<&str>, range: &str) -> Result<(End, String), Failure> {
-        let mut answer = self.send(&escape_path(key), &[("range", Some(range)), ("if-match", etag)]).await?;
+        let mut answer = self.get(&escape_path(key), &[("range", Some(range)), ("if-match", etag)]).await?;
         // Such as "bytes 100-199/200".
         let size = answer.header("content-range").and_then(|range| range.rsplit('/').next()?.parse().ok());
         let size = size.ok_or_else(|| permanent("the server doesn't support reading parts of a file"))?;
@@ -141,7 +168,7 @@ impl Bucket {
     async fn try_read(&self, path: &str, etag: &str, part: &mut Part<'_>) -> Result<(), Failure> {
         let Range { start, end } = part.range;
         let range = format!("bytes={start}-{}", end - 1);
-        let mut answer = self.send(path, &[("range", Some(&range)), ("if-match", Some(etag))]).await?;
+        let mut answer = self.get(path, &[("range", Some(&range)), ("if-match", Some(etag))]).await?;
         if *answer.response.body() != Length::Known((end - start) as usize) {
             return Err(permanent("the server returned another range than the requested one"));
         }
@@ -152,7 +179,6 @@ impl Bucket {
     /// Requests a page of a listing.
     pub async fn list(&self, query: &[(&str, &str)]) -> io::Result<Vec<u8>> {
         let _permit = self.listing.acquire().await.expect("it's never closed");
-        let escape = |text| utf8_percent_encode(text, &IN_QUERY);
         let query: Vec<String> = query.iter().map(|(name, value)| format!("{name}={}", escape(value))).collect();
         let target = format!("?{}", query.join("&"));
         let mut retries = Retries::default();
@@ -165,9 +191,38 @@ impl Bucket {
     }
 
     async fn try_list(&self, target: &str) -> Result<Vec<u8>, Failure> {
-        let mut answer = self.send(target, &[]).await?;
+        let mut answer = self.get(target, &[]).await?;
         let page = answer.body().await;
         self.finish(answer, page)
+    }
+
+    /// Changes something. Returns the headers and the body of the answer.
+    pub async fn change(&self, change: &Change<'_>) -> io::Result<(HeaderMap, Vec<u8>)> {
+        let _permit = self.limit.acquire(change.body.len()).await;
+        let mut target = escape_path(change.key);
+        if !change.query.is_empty() {
+            target = format!("{target}?{}", change.query);
+        }
+        let mut retries = Retries::default();
+        loop {
+            match self.try_change(&target, change).await {
+                Ok(answer) => return Ok(answer),
+                Err(failure) => retries.after(failure).await?,
+            }
+        }
+    }
+
+    async fn try_change(&self, target: &str, change: &Change<'_>) -> Result<(HeaderMap, Vec<u8>), Failure> {
+        let mut answer = self.send(&change.method, target, &[], &change.body).await?;
+        let body = answer.body().await;
+        let headers = answer.response.headers().clone();
+        let body = self.finish(answer, body)?;
+        let text = String::from_utf8_lossy(&body);
+        // S3 can start its answer before it's done, and something can still go wrong then.
+        if text.contains("<Error>") {
+            return Err(Failure { error: io::Error::other(refused(StatusCode::OK, &text)), temporary: true, overloaded: true });
+        }
+        Ok((headers, body))
     }
 
     /// To be called after reading the body, with the result of that.
@@ -190,19 +245,25 @@ impl Bucket {
     /// Sends a request, and returns once a successful response starts. If that one pauses for long, it's an
     /// error. When data gets lost, it takes at least 200 ms until S3 sends it again, and continuing with
     /// another request is faster.
-    async fn send(&self, target: &str, headers: &[(&str, Option<&str>)]) -> Result<Answer, Failure> {
+    async fn get(&self, target: &str, headers: &[(&str, Option<&str>)]) -> Result<Answer, Failure> {
+        self.send(&Method::GET, target, headers, &Bytes::new()).await
+    }
+
+    async fn send(&self, method: &Method, target: &str, headers: &[(&str, Option<&str>)], body: &Bytes) -> Result<Answer, Failure> {
         loop {
             let site = self.site();
-            let mut request = Request::get(format!("{}{target}", site.url));
+            let mut request = Request::builder().method(method).uri(format!("{}{target}", site.url));
             for (name, value) in headers {
                 if let Some(value) = value {
                     request = request.header(*name, *value);
                 }
             }
-            let (mut head, body) = request.body([0; 0]).map_err(permanent)?.into_parts();
+            let (mut head, body) = request.body(body.clone()).map_err(permanent)?.into_parts();
             let signed = self.account.sign(&mut head, &site.region).await.map_err(permanent)?;
             let request = Request::from_parts(head, body);
-            let (mut connection, response) = self.latency.race(|| site.connections.send(&request)).await?;
+            // The time for a change depends on its size, and sending it twice would only take longer.
+            let sent = if method == Method::GET { self.latency.race(|| site.connections.send(&request)).await } else { site.connections.send(&request).await };
+            let (mut connection, response) = sent?;
             connection.longest_pause = self.pause.limit().unwrap_or(self.account.options.patience);
             let mut answer = Answer { site, connection, response };
             if answer.response.status().is_success() {
@@ -213,12 +274,12 @@ impl Bucket {
                 continue;
             }
             let status = answer.response.status();
-            let mut message = message(status, &String::from_utf8_lossy(&answer.body().await?));
+            let mut refused = refused(status, &String::from_utf8_lossy(&answer.body().await?));
             if status == StatusCode::FORBIDDEN && !signed {
-                message += " (the request wasn't signed, because no credentials were found)";
+                refused.message += " (the request wasn't signed, because no credentials were found)";
             }
             let temporary = status.is_server_error() || [StatusCode::TOO_MANY_REQUESTS, StatusCode::REQUEST_TIMEOUT].contains(&status);
-            return Err(Failure { error: io::Error::other(message), temporary, overloaded: true });
+            return Err(Failure { error: io::Error::other(refused), temporary, overloaded: true });
         }
     }
 }
@@ -241,15 +302,24 @@ fn escape_path(key: &str) -> String {
     utf8_percent_encode(key, &IN_PATH).to_string()
 }
 
-/// What S3 says about a request that it didn't answer, such as
-/// `<Error><Code>AccessDenied</Code><Message>Access Denied</Message>...`.
-fn message(status: StatusCode, body: &str) -> String {
-    if status == StatusCode::PRECONDITION_FAILED {
-        return "the file was replaced while reading it".into();
-    }
-    let field = |name: &str| body.split_once(&format!("<{name}>"))?.1.split_once("</").map(|(text, _)| text);
-    let message = [field("Code"), field("Message")].into_iter().flatten().collect::<Vec<_>>().join(": ");
-    if message.is_empty() { format!("HTTP status {status}") } else { message }
+/// For a value in the query of a URL.
+pub fn escape(value: &str) -> String {
+    utf8_percent_encode(value, &IN_QUERY).to_string()
+}
+
+/// A part of an answer, such as the `Code` of `<Error><Code>AccessDenied</Code><Message>Access Denied</Message>...`.
+pub fn field<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
+    xml.split_once(&format!("<{name}>"))?.1.split_once("</").map(|(text, _)| text)
+}
+
+fn refused(status: StatusCode, body: &str) -> Refused {
+    let [code, message] = ["Code", "Message"].map(|name| field(body, name));
+    let message = match [code, message].into_iter().flatten().collect::<Vec<_>>().join(": ") {
+        _ if status == StatusCode::PRECONDITION_FAILED => "the file was replaced while reading it".into(),
+        nothing if nothing.is_empty() => format!("HTTP status {status}"),
+        message => message,
+    };
+    Refused { code: code.unwrap_or_default().into(), message }
 }
 
 #[derive(Default)]

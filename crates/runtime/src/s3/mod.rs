@@ -7,13 +7,13 @@ mod http;
 mod list;
 mod pace;
 mod requests;
+mod upload;
 
 use crate::{
     Error, Result,
     storage::{BoxFuture, End, Storage, USUAL_FOOTER},
 };
 use account::Account;
-use bucket::Bucket;
 use futures_util::future::try_join_all;
 use std::{
     collections::HashMap,
@@ -23,6 +23,10 @@ use std::{
     time::Duration,
 };
 use tokio::sync::{Mutex, mpsc::UnboundedSender};
+
+pub use bucket::Bucket;
+pub use pace::at_once;
+pub use upload::{Upload, cancel, cancel_unfinished, part_size, put};
 
 /// How to reach S3. What isn't set here comes from the environment and `~/.aws`, as for AWS's own tools.
 #[derive(Clone)]
@@ -58,17 +62,14 @@ impl S3 {
 
     /// Finds all files that match a URL such as `s3://bucket/path/*.parquet`.
     pub async fn find(&self, url: &str, found: UnboundedSender<Arc<dyn Storage>>) -> Result<()> {
-        let error = |source| Error::Io { name: url.into(), source };
-        let invalid = || error(io::Error::new(io::ErrorKind::InvalidInput, "it should look like `s3://bucket/path/*.parquet`"));
-        let (name, key) = url.strip_prefix("s3://").and_then(|path| path.split_once('/')).ok_or_else(invalid)?;
-        let bucket = self.bucket(name).await.map_err(error)?;
+        let (bucket, key) = self.place(url).await?;
         let file = |key, size, etag: OnceLock<String>| S3File(Arc::new(Object { bucket: bucket.clone(), key, size, etag }));
         let Some(wildcard) = key.find(['*', '?', '[']) else {
             // Its size is part of the answer to the first request.
             let _ = found.send(Arc::new(file(key.into(), None, OnceLock::new())));
             return Ok(());
         };
-        let pattern = glob::Pattern::new(key).map_err(|_| invalid())?;
+        let pattern = glob::Pattern::new(key).map_err(|_| invalid(url))?;
         let options = glob::MatchOptions { require_literal_separator: true, ..Default::default() };
         let send = |object: list::Object| {
             if !pattern.matches_with(&object.key, options) {
@@ -80,7 +81,14 @@ impl S3 {
                 Err(_) => ControlFlow::Break(()),
             }
         };
-        list::list(&bucket, &key[..wildcard], send).await.map_err(error)
+        list::list(&bucket, &key[..wildcard], send).await.map_err(|source| Error::Io { name: url.into(), source })
+    }
+
+    /// The bucket of a URL, and what comes after it.
+    pub async fn place<'a>(&self, url: &'a str) -> Result<(Arc<Bucket>, &'a str)> {
+        let (name, key) = url.strip_prefix("s3://").and_then(|path| path.split_once('/')).ok_or_else(|| invalid(url))?;
+        let bucket = self.bucket(name).await.map_err(|source| Error::Io { name: url.into(), source })?;
+        Ok((bucket, key))
     }
 
     async fn bucket(&self, name: &str) -> io::Result<Arc<Bucket>> {
@@ -92,6 +100,17 @@ impl S3 {
         buckets.insert(name.into(), bucket.clone());
         Ok(bucket)
     }
+}
+
+fn invalid(url: &str) -> Error {
+    Error::Io { name: url.into(), source: io::Error::new(io::ErrorKind::InvalidInput, "it should look like `s3://bucket/path/*.parquet`") }
+}
+
+/// Whether there's any object whose key starts like this.
+pub async fn has_any(bucket: &Bucket, prefix: &str) -> io::Result<bool> {
+    // Signatures need the names in order.
+    let page = bucket.list(&[("list-type", "2"), ("max-keys", "1"), ("prefix", prefix)]).await?;
+    Ok(String::from_utf8_lossy(&page).contains("<Key>"))
 }
 
 struct S3File(Arc<Object>);

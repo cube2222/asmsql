@@ -88,7 +88,7 @@ impl<'a> Reservation<'a> {
     }
 
     /// Doesn't give it back on drop.
-    fn keep(self) -> usize {
+    pub fn keep(self) -> usize {
         let bytes = self.bytes;
         std::mem::forget(self);
         bytes

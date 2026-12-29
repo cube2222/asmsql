@@ -8,15 +8,34 @@
 //! ```
 
 use super::{making_json, script::Tokens, types, unsupported};
-use crate::{CsvField, Expr, Facts, Origin, Plan, Program, Query, Replace, Result, TextFunction, Type, lists::values_of, print::grouped};
+use crate::{CsvField, Error, Expr, Facts, Origin, Plan, Program, Query, Replace, Result, TextFunction, Type, lists::values_of, print::grouped};
 use sqlparser::tokenizer::{Token, TokenWithSpan};
 use std::collections::HashSet;
 
 /// Where the rows of a query go.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CopyTo {
+    /// With `partitions`, that's a folder.
     pub file: String,
     pub format: CopyFormat,
+    pub partitions: Option<PartitionBy>,
+}
+
+/// `PARTITION_BY (a, b)`: each combination of values gets a file of its own, such as `a=1/b=2/data_0.csv`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PartitionBy {
+    columns: Vec<String>,
+    /// Whether the files have these columns as well. Usually, only their names say what's in there.
+    keeps_columns: bool,
+    /// Whether the folder may have something in it already. Files with the same name are replaced, and all others stay.
+    pub overwrites: bool,
+}
+
+/// The value of an option.
+enum Given {
+    Text(String),
+    /// Names in brackets.
+    Names(Vec<String>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -49,15 +68,15 @@ pub struct CsvOptions {
 }
 
 /// What's written in the brackets at the end. Names are in lowercase.
-struct Given(Vec<(String, Option<String>)>);
+struct Options(Vec<(String, Option<Given>)>);
 
-impl Given {
+impl Options {
     /// `(FORMAT csv, HEADER)`, also after `WITH`. Everything has to be used up after that.
-    fn parse(mut tokens: Tokens) -> Result<Given> {
-        let mut given: Vec<(String, Option<String>)> = vec![];
+    fn parse(mut tokens: Tokens) -> Result<Options> {
+        let mut given: Vec<(String, Option<Given>)> = vec![];
         let is_expected = tokens.take("with");
         if !tokens.take_token(&Token::LParen) {
-            return if is_expected || tokens.peek().is_some() { tokens.unexpected("options in brackets, such as `(FORMAT csv)`") } else { Ok(Given(given)) };
+            return if is_expected || tokens.peek().is_some() { tokens.unexpected("options in brackets, such as `(FORMAT csv)`") } else { Ok(Options(given)) };
         }
         loop {
             let name = tokens.name()?.value.to_lowercase();
@@ -66,12 +85,13 @@ impl Given {
             }
             let value = match tokens.peek().map(|token| &token.token) {
                 None | Some(Token::Comma | Token::RParen) => None,
-                Some(Token::Word(word)) => Some(word.value.clone()),
-                Some(Token::Number(number, _)) => Some(number.clone()),
-                Some(Token::SingleQuotedString(text) | Token::EscapedStringLiteral(text)) => Some(text.clone()),
+                Some(Token::Word(word)) => Some(Given::Text(word.value.clone())),
+                Some(Token::Number(number, _)) => Some(Given::Text(number.clone())),
+                Some(Token::SingleQuotedString(text) | Token::EscapedStringLiteral(text)) => Some(Given::Text(text.clone())),
+                Some(Token::LParen) => Some(Given::Names(tokens.names()?.into_iter().map(|name| name.value).collect())),
                 Some(_) => return tokens.unexpected("the value of an option"),
             };
-            if value.is_some() {
+            if let Some(Given::Text(_)) = value {
                 tokens.skip();
             }
             given.push((name, value));
@@ -82,23 +102,45 @@ impl Given {
         if !tokens.take_token(&Token::RParen) {
             return tokens.unexpected("`)`");
         }
-        if tokens.peek().is_some() { tokens.unexpected("the end of the statement") } else { Ok(Given(given)) }
+        if tokens.peek().is_some() { tokens.unexpected("the end of the statement") } else { Ok(Options(given)) }
     }
 
-    /// Takes the value of an option, if it's there.
+    /// Takes an option, if it's there.
+    fn take(&mut self, names: &[&str]) -> Option<(String, Option<Given>)> {
+        self.0.iter().position(|(name, _)| names.contains(&&name[..])).map(|at| self.0.remove(at)).map(|(name, value)| (name.to_uppercase(), value))
+    }
+
     fn text(&mut self, names: &[&str]) -> Result<Option<String>> {
-        let Some(at) = self.0.iter().position(|(name, _)| names.contains(&&name[..])) else { return Ok(None) };
-        let (name, value) = self.0.remove(at);
-        value.map(Some).map_or_else(|| unsupported(format!("the option `{}` without a value", name.to_uppercase())), Ok)
+        match self.take(names) {
+            None => Ok(None),
+            Some((_, Some(Given::Text(text)))) => Ok(Some(text)),
+            Some((name, None)) => unsupported(format!("the option `{name}` without a value")),
+            Some((name, Some(Given::Names(_)))) => unsupported(format!("brackets for the option `{name}`")),
+        }
+    }
+
+    /// The same for the names of columns, which only need brackets if there are several.
+    fn columns(&mut self, name: &str) -> Result<Option<Vec<String>>> {
+        match self.take(&[name]) {
+            None => Ok(None),
+            Some((_, Some(Given::Text(name)))) => Ok(Some(vec![name])),
+            Some((_, Some(Given::Names(names)))) => Ok(Some(names)),
+            Some((name, None)) => unsupported(format!("the option `{name}` without a column")),
+        }
     }
 
     /// The same for one that's on if there's no value.
     fn switch(&mut self, name: &str) -> Result<Option<bool>> {
-        let Some(at) = self.0.iter().position(|(other, _)| other == name) else { return Ok(None) };
-        match self.0.remove(at).1.map(|value| value.to_lowercase()).as_deref() {
-            None | Some("true" | "on" | "1") => Ok(Some(true)),
-            Some("false" | "off" | "0") => Ok(Some(false)),
-            Some(other) => unsupported(format!("`{other}` for the option `{}`, which can be true or false", name.to_uppercase())),
+        let Some((name, value)) = self.take(&[name]) else { return Ok(None) };
+        let value = match value {
+            None => return Ok(Some(true)),
+            Some(Given::Text(value)) => value.to_lowercase(),
+            Some(Given::Names(names)) => names.join(", "),
+        };
+        match &value[..] {
+            "true" | "on" | "1" => Ok(Some(true)),
+            "false" | "off" | "0" => Ok(Some(false)),
+            other => unsupported(format!("`{other}` for the option `{name}`, which can be true or false")),
         }
     }
 
@@ -115,7 +157,7 @@ impl Given {
     /// Whatever is left doesn't exist for this format.
     fn end(self, format: &str, others: &str) -> Result<()> {
         match self.0.first() {
-            Some((name, _)) => unsupported(format!("the option `{}` for {format}. Those that exist are {others}", name.to_uppercase())),
+            Some((name, _)) => unsupported(format!("the option `{}` for {format}. Those that exist are {others}, and `PARTITION_BY` for a folder with files", name.to_uppercase())),
             None => Ok(()),
         }
     }
@@ -129,7 +171,12 @@ impl CopyTo {
             _ => return tokens.unexpected("the name of a file in quotes"),
         };
         tokens.skip();
-        let mut given = Given::parse(tokens)?;
+        let mut given = Options::parse(tokens)?;
+        let (overwrites, keeps_columns) = (given.switch("overwrite_or_ignore")?, given.switch("write_partition_columns")?);
+        let partitions = given.columns("partition_by")?.map(|columns| PartitionBy { columns, overwrites: overwrites == Some(true), keeps_columns: keeps_columns == Some(true) });
+        if partitions.is_none() && (overwrites.is_some() || keeps_columns.is_some()) {
+            return unsupported("the options `OVERWRITE_OR_IGNORE` and `WRITE_PARTITION_COLUMNS` without `PARTITION_BY`");
+        }
         let ending = file.rsplit_once('.').map_or("", |(_, ending)| ending);
         let format = match given.text(&["format"])? {
             Some(format) => format.to_lowercase(),
@@ -156,7 +203,7 @@ impl CopyTo {
                 CopyFormat::Csv(CsvOptions { delimiter, quote, null, has_header })
             }
             "json" => {
-                given.end("JSON files", "only `FORMAT`")?;
+                given.end("JSON files", "`FORMAT`")?;
                 CopyFormat::Json
             }
             "parquet" => {
@@ -177,33 +224,46 @@ impl CopyTo {
             }
             other => return unsupported(format!("writing files with the format `{other}`")),
         };
-        Ok(CopyTo { file, format })
+        Ok(CopyTo { file, format, partitions })
     }
 
     /// Whether the rows go where results do as well.
     pub fn is_output(&self) -> bool {
-        self.file == "/dev/stdout"
+        self.file == "/dev/stdout" && self.partitions.is_none()
     }
 
-    /// The program for a file. For CSV and JSON, its result is a line for each row, and this also returns what comes before the first one.
+    /// The program for a file. For CSV and JSON, its result is a line for each row, and this also returns what comes before the first one. If there are partitions, the last
+    /// column says in which folder the row belongs.
     pub fn rows(&self, mut program: Program) -> Result<(Program, Vec<u8>)> {
         let root = &mut program.queries[program.root];
-        let (names, columns) = (different(&root.names), root.all_columns());
-        if let CopyFormat::Parquet(_) = self.format {
+        let (mut names, columns) = (different(&root.names), root.all_columns());
+        if let (CopyFormat::Parquet(_), None) = (&self.format, &self.partitions) {
             root.names = names;
             return Ok((program, vec![]));
         }
         let types: Vec<Type> = columns.iter().map(|column| column.ty).collect();
-        let columns = types.iter().zip(&columns).enumerate().map(|(number, (ty, column))| if types::is_null(column) { Expr::null(*ty) } else { Expr::column(number, *ty) }).collect();
-        let (line, start) = match &self.format {
-            CopyFormat::Csv(options) => (options.line(columns)?, if options.has_header { options.header(&names) } else { vec![] }),
-            _ => (json_line(names, columns)?, vec![]),
+        let mut columns: Vec<Expr> = types.iter().zip(&columns).enumerate().map(|(number, (ty, column))| if types::is_null(column) { Expr::null(*ty) } else { Expr::column(number, *ty) }).collect();
+        let folder = self.partitions.as_ref().map(|partitions| partitions.take_columns(&mut names, &mut columns)).transpose()?;
+        let (mut columns, mut names, start) = match &self.format {
+            CopyFormat::Csv(options) => (vec![options.line(columns)?], vec!["line".into()], if options.has_header { options.header(&names) } else { vec![] }),
+            CopyFormat::Json => (vec![json_line(names, columns)?], vec!["line".into()], vec![]),
+            CopyFormat::Parquet(_) => (columns, names, vec![]),
         };
-        let facts = Facts::unknown(types);
-        let plan = Plan::Project { input: Box::new(Plan::Scan { origin: Origin::Query(program.root), facts }), columns: vec![line] };
+        names.extend(folder.is_some().then(|| "folder".into()));
+        columns.extend(folder);
+        let plan = Plan::Project { input: Box::new(Plan::Scan { origin: Origin::Query(program.root), facts: Facts::unknown(types) }), columns };
         program.root = program.queries.len();
-        program.queries.push(Query::new(plan, vec!["line".into()]));
+        program.queries.push(Query::new(plan, names));
         Ok((program, start))
+    }
+
+    /// How the name of a file in a folder ends.
+    pub fn ending(&self) -> &'static str {
+        match self.format {
+            CopyFormat::Csv(_) => "csv",
+            CopyFormat::Json => "json",
+            CopyFormat::Parquet(_) => "parquet",
+        }
     }
 
     /// For people.
@@ -214,8 +274,48 @@ impl CopyTo {
             CopyFormat::Json => "JSON with an object in each line".into(),
             CopyFormat::Parquet(options) => format!("Parquet with {} rows in each row group, {}", grouped(options.row_group), if options.is_compressed { "compressed with Snappy where that helps" } else { "without compression" }),
         };
-        format!("write the rows to {} as {format}", self.file)
+        let partitions = self.partitions.as_ref().map_or(String::new(), |partitions| format!(", with a folder for each {}", partitions.columns.join(" and ")));
+        format!("write the rows to {} as {format}{partitions}", self.file)
     }
+}
+
+impl PartitionBy {
+    /// The folder of a row, such as `a=1/b=2`. Takes out the columns that the files don't have.
+    fn take_columns(&self, names: &mut Vec<String>, columns: &mut Vec<Expr>) -> Result<Expr> {
+        let (mut parts, mut taken) = (vec![], vec![]);
+        for name in &self.columns {
+            let Some(number) = names.iter().position(|other| other.eq_ignore_ascii_case(name)) else { return Err(Error::UnknownColumn(name.clone())) };
+            if taken.contains(&number) {
+                return unsupported(format!("the column `{name}` twice in `PARTITION_BY`"));
+            }
+            taken.push(number);
+            let slash = if parts.is_empty() { "" } else { "/" };
+            parts.push(Expr::text(&[slash.as_bytes(), &TextFunction::PathPart.apply_text(names[number].as_bytes()), b"="].concat()));
+            parts.push(folder_of(columns[number].clone())?);
+        }
+        if !self.keeps_columns {
+            if taken.len() == columns.len() {
+                return unsupported("`PARTITION_BY` all columns, because then the files have none. With `WRITE_PARTITION_COLUMNS`, they have the same ones");
+            }
+            let mut stays = (0..columns.len()).map(|number| !taken.contains(&number));
+            columns.retain(|_| stays.next() == Some(true));
+            let mut stays = (0..names.len()).map(|number| !taken.contains(&number));
+            names.retain(|_| stays.next() == Some(true));
+        }
+        types::concat(parts)
+    }
+}
+
+/// How a value is written in the name of a folder. As in DuckDB, Hive and Spark, null has a name of its own.
+fn folder_of(value: Expr) -> Result<Expr> {
+    let null = Expr::text(b"__HIVE_DEFAULT_PARTITION__");
+    if types::is_null(&value) {
+        return Ok(null);
+    }
+    let is_there = value.clone().is_present();
+    let is_simple = matches!(value.ty, Type::Boolean | Type::Int32 | Type::Int64 | Type::UInt64 | Type::Decimal { .. } | Type::LargeDecimal { .. });
+    let text = types::cast(value, Type::Text)?;
+    Ok(Expr::case(is_there, if is_simple { text } else { Expr::of_text(TextFunction::PathPart, text) }, null))
 }
 
 /// As in DuckDB, later columns with the same name get another one, such as `a_1`. Otherwise, nobody could read them by their names.

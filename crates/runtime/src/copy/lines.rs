@@ -1,6 +1,6 @@
 //! Collects the lines that a query returns, and writes them in order.
 
-use super::{Copy, RowWriter, Target, in_order::{Consumer, InOrder}};
+use super::{Copy, RowWriter, Target, in_order::{Consumer, InOrder}, partitions::{Clustered, PartitionReader}};
 use crate::{Result, limit::Reservation, schedule::{Cancel, Stop}};
 use compiler::{OutputColumn, Text};
 use std::{mem::{replace, take}, ops::Range};
@@ -19,8 +19,10 @@ pub struct Lines<'a> {
 struct Block {
     bytes: Vec<u8>,
     rows: usize,
-    /// Where each line ends, if some of them may be left out.
+    /// Where each line ends, if some of them may be left out, or if they belong to several files.
     ends: Vec<usize>,
+    /// Which bytes belong to which file, if there are partitions.
+    parts: Vec<(u32, Range<usize>)>,
 }
 
 /// What has been written so far.
@@ -29,25 +31,69 @@ struct Written<'a> {
     /// Which of the rows are needed, and how many came so far.
     needed: Range<usize>,
     rows: usize,
-    /// The last blocks, if they were small.
-    small: Vec<u8>,
+    /// For each file, the last lines if they were few, and how many bytes that is in total.
+    small: Vec<Option<Vec<u8>>>,
+    waiting: usize,
+    most_waiting: usize,
+    reservation: Reservation<'a>,
 }
 
 impl<'a> Written<'a> {
     fn new(copy: &'a Copy<'a>) -> Result<Self> {
-        copy.file.lock().unwrap().start_again()?;
-        Ok(Written { copy, needed: 0..usize::MAX, rows: 0, small: copy.start.lock().unwrap().clone() })
+        copy.files.lock().unwrap().start_again()?;
+        let mut written = Written { copy, needed: 0..usize::MAX, rows: 0, small: vec![], waiting: 0, most_waiting: copy.most_waiting(), reservation: copy.memory.nothing() };
+        // A single file is there in any case.
+        if !copy.has_partitions() {
+            written.add(0, &[])?;
+        }
+        Ok(written)
     }
 
-    fn write_small(&mut self) -> Result<()> {
-        self.copy.file.lock().unwrap().write(&self.small)?;
-        self.small.clear();
+    /// Adds lines to a file.
+    fn add(&mut self, number: usize, lines: &[u8]) -> Result<()> {
+        if self.small.len() <= number {
+            self.small.resize(number + 1, None);
+        }
+        let small = self.small[number].get_or_insert_with(|| {
+            let start = self.copy.start.lock().unwrap().clone();
+            self.waiting += start.len();
+            start
+        });
+        if lines.len() < SMALL {
+            small.extend_from_slice(lines);
+            self.waiting += lines.len();
+        }
+        if small.len() >= SMALL || lines.len() >= SMALL {
+            self.copy.write(number, small)?;
+            self.waiting -= small.len();
+            small.clear();
+        }
+        if lines.len() >= SMALL {
+            self.copy.write(number, lines)?;
+        }
+        if self.waiting > self.most_waiting {
+            self.write_all()?;
+        }
+        // There can be as much room again after them.
+        self.reservation.grow_to(2 * self.waiting)
+    }
+
+    /// Writes what's left of all files.
+    fn write_all(&mut self) -> Result<()> {
+        for (number, small) in self.small.iter_mut().enumerate() {
+            if let Some(small) = small.as_mut().filter(|small| !small.is_empty()) {
+                self.copy.write(number, small)?;
+                *small = vec![];
+            }
+        }
+        self.waiting = 0;
+        self.reservation.shrink_to(0);
         Ok(())
     }
 
     /// Returns how many rows there are.
     fn finish(mut self) -> Result<usize> {
-        self.write_small()?;
+        self.write_all()?;
         Ok(self.rows.min(self.needed.end).saturating_sub(self.needed.start))
     }
 }
@@ -56,21 +102,16 @@ impl<'a> Consumer for Written<'a> {
     type Item = (Block, Reservation<'a>);
 
     fn take(&mut self, blocks: Vec<Self::Item>) -> Result<()> {
-        for (Block { bytes, rows, ends }, _reservation) in blocks {
+        for (Block { bytes, rows, ends, parts }, _reservation) in blocks {
             // By their numbers in the block.
             let [first, last] = [self.needed.start, self.needed.end].map(|row| row.saturating_sub(self.rows).min(rows));
             self.rows += rows;
+            if self.copy.has_partitions() {
+                parts.into_iter().try_for_each(|(number, part)| self.add(number as usize, &bytes[part]))?;
+                continue;
+            }
             let place = |row: usize| if row == 0 { 0 } else if row == rows { bytes.len() } else { ends[row - 1] };
-            let bytes = &bytes[place(first)..place(last)];
-            if bytes.len() < SMALL {
-                self.small.extend_from_slice(bytes);
-            }
-            if self.small.len() >= SMALL || bytes.len() >= SMALL {
-                self.write_small()?;
-            }
-            if bytes.len() >= SMALL {
-                self.copy.file.lock().unwrap().write(bytes)?;
-            }
+            self.add(0, &bytes[place(first)..place(last)])?;
         }
         Ok(())
     }
@@ -89,12 +130,17 @@ impl Target for Lines<'_> {
         Ok(())
     }
 
+    fn can_leave_out(&self) -> bool {
+        !self.copy.has_partitions()
+    }
+
     fn only(&self, needed: Range<usize>) {
         self.blocks.change(|written| written.needed = needed);
     }
 
     fn writer(&self, stop: Stop, are_some: bool) -> Box<dyn RowWriter + Send + '_> {
-        Box::new(LineWriter { to: self, stop, are_some, part: 0, block: Block::default(), usual: 0, reservation: self.copy.memory.nothing() })
+        let partitions = self.copy.has_partitions().then(|| (PartitionReader::new(&self.copy.partitions), vec![]));
+        Box::new(LineWriter { to: self, stop, needs_ends: are_some || partitions.is_some(), partitions, part: 0, block: Block::default(), usual: 0, reservation: self.copy.memory.nothing() })
     }
 
     fn finish(self: Box<Self>, _: &Cancel) -> Result<usize> {
@@ -106,8 +152,10 @@ impl Target for Lines<'_> {
 struct LineWriter<'a, 'b> {
     to: &'a Lines<'b>,
     stop: Stop,
-    /// Whether some rows may be left out.
-    are_some: bool,
+    /// See [`Block::ends`].
+    needs_ends: bool,
+    /// If there are several files, which one each of the current lines belongs to.
+    partitions: Option<(PartitionReader<'a>, Vec<u32>)>,
     /// The number of the part of the table that the rows are from.
     part: usize,
     /// What it has so far. The next one probably gets as large as the last one.
@@ -124,9 +172,32 @@ impl<'b> LineWriter<'_, 'b> {
         }
         self.usual = self.block.bytes.len();
         let reservation = replace(&mut self.reservation, self.to.copy.memory.nothing());
-        let block = take(&mut self.block);
+        let mut block = take(&mut self.block);
+        if let Some((reader, partitions)) = &mut self.partitions {
+            block.sort_by_file(reader.clustered(partitions));
+            partitions.clear();
+        }
         let size = block.bytes.capacity();
         Some(((block, reservation), size))
+    }
+}
+
+impl Block {
+    /// Puts lines of the same file together.
+    fn sort_by_file(&mut self, Clustered { order, parts }: Clustered) {
+        let start = |line: usize| if line == 0 { 0 } else { self.ends[line - 1] };
+        if let Some(order) = order {
+            let mut bytes = Vec::with_capacity(self.bytes.len());
+            let line = |line: &u32| {
+                let line = *line as usize;
+                bytes.extend_from_slice(&self.bytes[start(line)..self.ends[line]]);
+                bytes.len()
+            };
+            let ends = order.iter().map(line).collect();
+            (self.bytes, self.ends) = (bytes, ends);
+        }
+        let start = |line: usize| if line == 0 { 0 } else { self.ends[line - 1] };
+        self.parts = parts.into_iter().map(|(number, lines)| (number, start(lines.start)..start(lines.end))).collect();
     }
 }
 
@@ -153,11 +224,14 @@ impl RowWriter for LineWriter<'_, '_> {
                 bytes.extend_from_slice(run);
                 run = line;
             }
-            if self.are_some {
+            if self.needs_ends {
                 self.block.ends.push(bytes.len() + run.len());
             }
         }
         bytes.extend_from_slice(run);
+        if let Some((reader, partitions)) = &mut self.partitions {
+            unsafe { reader.add(rows, width, &columns[1], partitions) };
+        }
         if bytes.len() >= self.to.copy.options.block && let Some((block, size)) = self.take_block() {
             self.to.blocks.add(self.part, block, size)?;
             self.to.blocks.wait(self.part, || self.stop.is_stopped());

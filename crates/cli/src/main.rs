@@ -24,7 +24,8 @@ it uses the same settings as AWS's own tools. Besides Parquet, it reads JSON wit
 The first 1000 rows of these say which columns there are, and what their types are, unless there's another number.
 COPY (SELECT ...) TO 'result.parquet' writes a file. It can also be CSV or JSON, and have options, such as (HEADER false,
 DELIMITER ';', QUOTE '\"', NULL 'NA') for CSV, or (COMPRESSION none, ROW_GROUP_SIZE 100000) for Parquet. It appears once it's
-complete, and replaces another one with that name.
+complete, and replaces another one with that name. With (FORMAT parquet, PARTITION_BY (a, b)), it's a folder with files such
+as 'a=1/b=2/data_0.parquet'.
 Groups, sorting, joins and the result may take half of the machine's memory, unless there's another limit.
 Timestamps with a time zone are shown in the one of the machine, or in another one such as Europe/Warsaw.
 With --record, it says what it decided while the query ran. To see what a decision is worth, --without leaves out an

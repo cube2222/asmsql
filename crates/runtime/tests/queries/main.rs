@@ -12,6 +12,7 @@ mod common;
 mod conveniences;
 mod copy;
 mod copy_parquet;
+mod copy_partitions;
 mod csv;
 mod dates;
 mod expressions;

@@ -165,18 +165,7 @@ impl Script {
         }
         let unless_there = tokens.take("if") && tokens.expect("not")? && tokens.expect("exists")?;
         let name = tokens.name()?;
-        let mut columns = vec![];
-        if tokens.take_token(&Token::LParen) {
-            loop {
-                columns.push(tokens.name()?);
-                if !tokens.take_token(&Token::Comma) {
-                    break;
-                }
-            }
-            if !tokens.take_token(&Token::RParen) {
-                return tokens.unexpected("`)`");
-            }
-        }
+        let columns = if tokens.peek().is_some_and(|token| token.token == Token::LParen) { tokens.names()? } else { vec![] };
         tokens.expect("as")?;
         let key = name.value.to_lowercase();
         let is_there = self.views.contains_key(&key);
@@ -335,6 +324,16 @@ impl<'a> Tokens<'a> {
         };
         self.0 = &self.0[1..];
         if self.take_token(&Token::Period) { unsupported("names with a schema") } else { Ok(name) }
+    }
+
+    /// Names in brackets.
+    pub fn names(&mut self) -> Result<Vec<Ident>> {
+        self.skip();
+        let mut names = vec![self.name()?];
+        while self.take_token(&Token::Comma) {
+            names.push(self.name()?);
+        }
+        if self.take_token(&Token::RParen) { Ok(names) } else { self.unexpected("`)`") }
     }
 
     /// `DESCRIBE a` is about `FROM a`.

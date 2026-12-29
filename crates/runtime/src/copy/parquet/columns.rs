@@ -2,7 +2,7 @@
 //!
 //! Each thread turns its rows into columns right away, while they are still in the cache. A row group then takes its rows from several threads.
 
-use super::dictionary::Numbered;
+use super::super::texts::{Numbered, Texts};
 use compiler::{OutputColumn, Text};
 use std::{mem::take, ops::Range};
 
@@ -19,51 +19,6 @@ pub enum Values {
     Bytes(Texts),
     /// Texts of which many are the same: the different ones, and which one each row has.
     Repeated(Numbered, Vec<u32>),
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct Texts {
-    pub bytes: Vec<u8>,
-    /// Where each of them ends.
-    pub ends: Vec<usize>,
-}
-
-impl Texts {
-    pub fn push(&mut self, text: &[u8]) {
-        self.bytes.extend_from_slice(text);
-        self.ends.push(self.bytes.len());
-    }
-
-    pub fn len(&self) -> usize {
-        self.ends.len()
-    }
-
-    fn memory(&self) -> usize {
-        self.bytes.capacity() + 8 * self.ends.capacity()
-    }
-
-    /// Where one of them starts. For the number after the last one, that's the end.
-    pub fn start(&self, number: usize) -> usize {
-        if number == 0 { 0 } else { self.ends[number - 1] }
-    }
-
-    /// How many bytes some of them have.
-    pub fn size(&self, numbers: Range<usize>) -> usize {
-        self.start(numbers.end) - self.start(numbers.start)
-    }
-
-    pub fn get(&self, number: usize) -> &[u8] {
-        &self.bytes[self.start(number)..self.ends[number]]
-    }
-
-    pub fn iter(&self) -> impl Iterator<Item = &[u8]> {
-        let mut start = 0;
-        self.ends.iter().map(move |end| {
-            let text = &self.bytes[start..*end];
-            start = *end;
-            text
-        })
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -100,6 +55,20 @@ impl Values {
         let mut texts = Texts::default();
         numbers.iter().for_each(|number| texts.push(different.texts.get(*number as usize)));
         Values::Bytes(texts)
+    }
+
+    /// Some of the values in another order, by their numbers.
+    fn in_order(self, numbers: impl Iterator<Item = usize>) -> Values {
+        match self {
+            Values::Small(values) => Values::Small(numbers.map(|number| values[number]).collect()),
+            Values::Long(values) => Values::Long(numbers.map(|number| values[number]).collect()),
+            Values::Bytes(texts) => {
+                let mut all = Texts::default();
+                numbers.for_each(|number| all.push(texts.get(number)));
+                Values::Bytes(all)
+            }
+            Values::Repeated(different, codes) => Values::Repeated(different, numbers.map(|number| codes[number]).collect()),
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -189,6 +158,19 @@ impl Column {
         start..start + count(rows)
     }
 
+    /// See [`Piece::in_order`].
+    fn in_order(self, order: &[u32]) -> Column {
+        let Some(present) = self.present else { return Column { values: self.values.in_order(order.iter().map(|row| *row as usize)), present: None } };
+        // Which value each row has, if it has one.
+        let mut next = 0;
+        let numbers: Vec<usize> = present.iter().map(|present| {
+            next += *present as usize;
+            next - *present as usize
+        }).collect();
+        let rows = order.iter().map(|row| *row as usize);
+        Column { values: self.values.in_order(rows.clone().filter(|row| present[*row]).map(|row| numbers[row])), present: Some(rows.map(|row| present[row]).collect()) }
+    }
+
     /// One column of a row group.
     pub fn gather(pieces: &[(&Piece, Range<usize>)], number: usize) -> Column {
         let first = &pieces[0].0.columns[number];
@@ -236,6 +218,11 @@ fn add_texts(rows: &[i64], width: usize, at: usize, present: Option<(usize, &mut
 }
 
 impl Piece {
+    /// The same rows in another order. For each place, `order` says which row comes there.
+    pub fn in_order(self, order: &[u32]) -> Piece {
+        Piece { rows: self.rows, columns: self.columns.into_iter().map(|column| column.in_order(order)).collect() }
+    }
+
     pub fn size(&self) -> usize {
         self.columns.iter().map(|column| column.values.size() + column.present.as_ref().map_or(0, Vec::capacity)).sum()
     }

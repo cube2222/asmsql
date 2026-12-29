@@ -147,9 +147,11 @@ fn fields() {
         // The start and the length are the same as for a longer one here.
         let null = [&b""[..], b"NULL", b"a", b"a longer one"][random.below(4)].to_vec();
         let field = CsvField { delimiter: b",;\t|a"[random.below(5)], quote: b"\"'"[random.below(2)], null };
+        check(&TextFunction::PathPart, &texts, &Views::new(&texts, &mut random), round % 5 == 0, |_| true);
         check(&TextFunction::Csv(field), &texts, &Views::new(&texts, &mut random), round % 5 == 0, |_| true);
     }
     let field = CsvField { delimiter: b',', quote: b'"', null: b"NA".to_vec() };
+    assert_eq!(TextFunction::PathPart.apply_text("aZ09-._~ /=%é".as_bytes()), b"aZ09-._~%20%2F%3D%25%C3%A9");
     for (text, expected) in [("", "\"\""), ("a", "a"), ("NA", "\"NA\""), ("NAN", "NAN"), ("a,b", "\"a,b\""), ("\"", "\"\"\"\""), ("a\nb", "\"a\nb\""), ("a;b", "a;b")] {
         assert_eq!(field.apply(text.as_bytes()), expected.as_bytes());
     }

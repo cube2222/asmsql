@@ -75,7 +75,8 @@ impl<'a> Results<'a> {
 
     /// The rows go to a file right away, unless they have to be sorted first.
     pub fn going_to(self, to: Option<&'a dyn Target>) -> Self {
-        let to = to.filter(|_| self.query.order.is_none());
+        let is_part = self.query.limit.is_some() || self.query.offset > 0;
+        let to = to.filter(|to| self.query.order.is_none() && (!is_part || to.can_leave_out()));
         to.into_iter().for_each(|to| to.only(self.query.offset..self.needed));
         Results { to, ..self }
     }

@@ -1,6 +1,6 @@
 # Writing files with `COPY TO`
 
-A part of step 12 of the [action plan](../current_status.md#action-plan). Designed on 2026-12-29. Steps 1 and 2 are built, and how they work is in [writing files](../architecture/writing-files.md).
+A part of step 12 of the [action plan](../current_status.md#action-plan). Designed on 2026-12-29. Steps 1 to 3 are built, and how they work is in [writing files](../architecture/writing-files.md).
 
 **Goal:** the result of a query can go to a Parquet, CSV or JSON file, on all cores, and without all of it being in memory.
 
@@ -55,15 +55,17 @@ Tried with DuckDB 2.0.1, DataFusion 56 and PostgreSQL 18.7. PostgreSQL's replaci
 - **Types:** everything that a result can have. Lists in Parquet and JSON, and as text in CSV. Intervals and large decimals in Parquet as their own types. Small and unsigned integers as the larger types that they have here, and `UBIGINT` as itself.
 - **Options:** `FORMAT`, `HEADER`, `DELIMITER`, `NULL`, `QUOTE`, `COMPRESSION`, and `ROW_GROUP_SIZE`. Any other one is an error.
 - **Compression:** Snappy by default for Parquet, as in the others, and zstd or none as an option. gzip and zstd for CSV and JSON. We only have our own code for decompressing so far, so this is the largest part. Snappy gets a kernel of our own. For zstd, see first how far a simple version of our own gets.
-- **`PARTITION_BY`,** which writes a folder for each value.
+- **`PARTITION_BY`,** which writes a folder for each value. With `OVERWRITE_OR_IGNORE`, there can be something in the folder already, and with `WRITE_PARTITION_COLUMNS`, the files also have the columns that their names say.
 - **S3,** in parts that are uploaded at the same time, tested with the fake server.
 
 ## Steps
 
 1. **Done:** the statement, CSV and JSON, in order, with memory that stays limited, and the change of names at the end.
 2. **Done:** Parquet with plain values, dictionaries, statistics and Snappy.
-3. The other encodings, zstd and gzip, the page index and Bloom filters.
-4. `PARTITION_BY`, and S3.
+3. **Done:** `PARTITION_BY`, for all three formats.
+4. zstd for Parquet, and gzip and zstd for CSV and JSON.
+5. The other encodings: differences with few bits, and splitting the bytes of floats.
+6. The page index and Bloom filters, and then S3.
 
 **Tests:** all random tables of the tests are written and then read again, by us and by DuckDB, and Parquet also by PyArrow. Texts with quotes, delimiters, line breaks and bytes that aren't UTF-8. Queries that fail or get cancelled in the middle, a full disk, folders that aren't there, and files that nobody may write.
 
@@ -80,6 +82,17 @@ Tried with DuckDB 2.0.1, DataFusion 56 and PostgreSQL 18.7. PostgreSQL's replaci
 | Parquet | 2.9 s, 1.3 s | 3.1 s, 1.8 s | 1.5 s, 0.65 s |
 | Size of the Parquet file | 205 MB | 154 MB, with zstd | 205 MB |
 
+With partitions, to memory (CPU time, and the time on the clock):
+
+| | DuckDB | Ours |
+|---|---|---|
+| CSV, by `l_shipmode` (7 files) | 4.8 s, 1.7 s | 1.6 s, 0.5 s |
+| CSV, by the year (7 files) | 4.7 s, 1.5 s | 1.5 s, 0.55 s |
+| Parquet, by `l_shipmode` | 3.7 s, 1.7 s | 1.9 s, 0.75 s |
+| CSV, by `l_suppkey` (10,000 files) | 12.0 s, 6.9 s | 2.9 s, 1.9 s |
+| Parquet, by `l_suppkey` | Not measured | 6.1 s, 4.2 s |
+
+- **`PER_THREAD_OUTPUT` and a limit for the size of a file** aren't there. Files keep the order of the table, and that wouldn't fit together with the first one.
 - **Reading it again:** a query over nine columns takes both engines as long as with DuckDB's file, and longer with DataFusion's, because of zstd.
 - **Half of our time for Parquet is Snappy.** The first kernel was slower than plain Rust, because it compared 16 bytes at once. Most copies are short, and nothing can go on before the length is known, so it looks at 8 bytes in a normal register first. Now it takes 0.6 s of CPU time, about as long as Rust. What helps more comes with step 3: numbers such as `l_partkey` don't need Snappy at all if they're stored as differences with few bits, and take half of the space.
 - **Texts that come many times** are found by their address while rows arrive, without looking at them. That saved a fifth of the time without compression.

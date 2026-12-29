@@ -1612,7 +1612,8 @@ fn compare(queries: &[Query], setup: &str, engines: &[(&str, runtime::Engine)]) 
             (Ok(ours), Ok(expected)) => check_any_order(&query, &ours, expected),
             // Not even DuckDB can calculate that one.
             (Ok(_), Err(error)) if is_large && !error.contains("more than 64 bits") => {}
-            (Err(Compiler(OutOfRange | SumOverflow | DivisionByZero | NotConverted(_))), Err(_)) => {}
+            // The last one is for a cast of a decimal with 128 bits.
+            (Err(Compiler(OutOfRange | SumOverflow | DivisionByZero | NotConverted(_) | compiler::Error::NoResult(_))), Err(_)) => {}
             (Err(Compiler(TooLarge)), _) => _ = too_large.fetch_add(1, Relaxed),
             (Err(error), Ok(_)) => panic!("{query}: {error}, but not in DuckDB"),
             (Ok(_), Err(error)) => panic!("{query}: should have failed with {error}"),

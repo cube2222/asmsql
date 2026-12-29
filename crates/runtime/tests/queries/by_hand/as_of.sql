@@ -51,3 +51,15 @@ SELECT count(*), sum(a.o_custkey) FROM orders AS a ASOF SEMI JOIN orders AS b ON
 SELECT c_custkey, (SELECT o_orderkey FROM orders WHERE o_custkey = c_custkey ORDER BY o_orderdate DESC, o_orderkey LIMIT 1) AS last FROM customer WHERE c_nationkey = 7
 ;
 SELECT c_custkey, o.* FROM customer, LATERAL (SELECT o_orderkey, o_orderdate, o_comment FROM orders WHERE o_custkey = c_custkey AND o_orderdate < DATE '1995-01-01' ORDER BY o_totalprice DESC, o_orderkey LIMIT 1) AS o WHERE c_acctbal > 9000
+;
+-- Dates that are text, and texts of any kind.
+WITH days AS (SELECT o_custkey, o_orderkey, CAST(o_orderdate AS VARCHAR) AS day FROM orders)
+SELECT a.o_orderkey, a.day, b.day FROM days AS a ASOF LEFT JOIN days AS b ON a.o_custkey = b.o_custkey AND a.day > b.day WHERE a.o_orderkey < 5000
+;
+SELECT c_custkey, c_address, s_address, s_name FROM customer ASOF JOIN supplier ON c_nationkey = s_nationkey AND c_address >= s_address
+;
+WITH last_orders AS (SELECT o_custkey, o_orderkey, CAST(o_orderdate AS VARCHAR) AS valid_from, CAST(lead(o_orderdate) OVER (PARTITION BY o_custkey ORDER BY o_orderdate, o_orderkey) AS VARCHAR) AS valid_to FROM orders)
+SELECT count(*), sum(o_orderkey), min(valid_from), max(valid_to) FROM last_orders WHERE valid_from <= '1995-06-17' AND '1995-06-17' < valid_to
+;
+WITH last_orders AS (SELECT o_custkey, o_orderkey, CAST(o_orderdate AS VARCHAR) AS valid_from, CAST(lead(o_orderdate) OVER (PARTITION BY o_custkey ORDER BY o_orderdate, o_orderkey) AS VARCHAR) AS valid_to FROM orders)
+SELECT count(*), sum(b.o_orderkey) FROM orders AS a JOIN last_orders AS b ON a.o_custkey = b.o_custkey AND CAST(a.o_orderdate AS VARCHAR) >= valid_from AND CAST(a.o_orderdate AS VARCHAR) < valid_to

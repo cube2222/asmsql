@@ -55,6 +55,11 @@ impl<'a, 'm> Slots<'a, 'm> {
         Slots { key, is_largest: plan.best == Some(Best::Last), columns, slots: slots_of(&plan.scan), count, memory }
     }
 
+    /// If several rows are equally good, the last one is taken if it's about the largest number. That's the one next to the end of a range in a sorted table.
+    fn rank_of(&self, place: i64) -> i64 {
+        if self.is_largest { EMPTY - 1 - place } else { place }
+    }
+
     /// What is needed after all filters, by its position in the scan.
     pub fn reads(&self) -> Vec<usize> {
         self.key.reads().iter().copied().chain(self.columns.iter().map(|(position, _)| *position)).chain([self.slots]).collect()
@@ -82,7 +87,8 @@ struct Found<'m> {
 
 struct BestRows {
     /// For each slot, the numbers of the row that's in there, and then its place in the table. They are changed so that the best row has the smallest ones. If two rows have the same
-    /// numbers, the first one is better.
+    /// numbers, any of them would do. But with the place, it's the same one each time, whichever thread has read it, and also if the other table is stored. That costs no time, only a bit of
+    /// memory.
     ranks: Vec<i64>,
     /// How many of these a slot has.
     width: usize,
@@ -169,7 +175,7 @@ impl<'a, 'm> Worker<'a, 'm> {
         let in_order = |row: usize| if shared.is_largest { count - 1 - row } else { row };
         assert!(slots.iter().all(|slot| (*slot as usize) < shared.count));
         for row in (0..count).map(in_order) {
-            let (slot, own) = (slots[row], first + row as i64);
+            let (slot, own) = (slots[row], shared.rank_of(first + row as i64));
             // Slots are spread over far more memory than the cache has.
             if let Some(next) = slots.get(if shared.is_largest { row.wrapping_sub(AHEAD) } else { row + AHEAD }) {
                 prefetch(best.ranks.as_ptr().wrapping_add(*next as usize * (width + 1)).cast());
@@ -187,7 +193,7 @@ impl<'a, 'm> Worker<'a, 'm> {
             }
         }
         // Nothing else is needed of a row if there's a better one for the same slot.
-        changed.retain(|(slot, row)| best.place(*slot as usize) == first + *row as i64);
+        changed.retain(|(slot, row)| best.place(*slot as usize) == shared.rank_of(first + *row as i64));
         if changed.is_empty() {
             return Ok(());
         }

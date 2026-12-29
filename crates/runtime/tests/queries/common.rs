@@ -580,7 +580,8 @@ pub fn check_rows(name: &str, query: &RowQuery, ours: runtime::Result<runtime::Q
             are_floats = floats(&result);
             Some(cells(&result).iter().map(|row| printed_again(row, &are_floats)).collect::<Vec<_>>())
         }
-        Err(runtime::Error::Compiler(compiler::Error::OutOfRange | compiler::Error::SumOverflow | compiler::Error::DivisionByZero)) => None,
+        // The last one is for a cast of a decimal with 128 bits.
+        Err(runtime::Error::Compiler(compiler::Error::OutOfRange | compiler::Error::SumOverflow | compiler::Error::DivisionByZero | compiler::Error::NoResult(_))) => None,
         Err(error) => panic!("{}: {error}", context()),
     };
     let (rows, ours) = match (all, ours) {

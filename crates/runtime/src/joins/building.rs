@@ -25,7 +25,7 @@ pub struct Building<'a, 'm> {
     pub most_for_thread: usize,
     /// Whether the rows with the same key have to be sorted, also if all keys are different.
     pub is_sorted: bool,
-    /// If only one of the rows with a key is needed for each lookup, which one. If they are equally good, it has to be the one that comes first in the table.
+    /// If only one of the rows with a key is needed for each lookup, which one. If several are equally good, any of them is fine.
     pub best: Option<Best>,
     pub threads: usize,
     pub memory: &'m QueryMemory,

@@ -328,7 +328,7 @@ impl<'a> Planner<'a> {
         self.states = self.program.queries.iter().map(|query| State::new(query.named.and_then(|named| self.named.get(&named)).map(|result| result.part))).collect();
         self.sides = self.count_sides();
         self.store_unrepeatable();
-        Ok(())
+        self.enlarge_constants()
     }
 
     /// The next part. `None` if everything that's left has to wait for parts that are still running.
@@ -459,7 +459,7 @@ impl<'a> Planner<'a> {
                 }
             }
             (For::Constant(subquery), Outcome::Constant(value)) => {
-                self.known.values.insert(subquery, value.as_small_as_possible());
+                self.known.values.insert(subquery, value.for_front_end());
                 self.program.first.retain(|first| first.subquery != subquery);
                 self.is_outdated = true;
             }

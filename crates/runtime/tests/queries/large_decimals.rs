@@ -45,6 +45,52 @@ const QUERIES: &[&str] = &[
     "SELECT k, coalesce(sum(d), 0) FROM t GROUP BY k",
     "SELECT k FROM t GROUP BY k HAVING sum(p) > sum(d)",
     "SELECT k, sum(p) > 5, sum(p) = sum(p) FROM t GROUP BY k",
+    // Rounding, casts and so on.
+    "SELECT k, round(sum(p), 1), round(sum(d), 0), round(-sum(p), -3), round(sum(d), -12) FROM t GROUP BY k",
+    "SELECT k, floor(sum(d)), ceil(sum(d)), trunc(sum(d)), trunc(-sum(p), 2), abs(sum(d)), -sum(p) FROM t GROUP BY k",
+    "SELECT k, sum(p)::DECIMAL(38, 8), sum(p)::DECIMAL(38, 1), sum(p)::DECIMAL(25, 2), sum(d)::VARCHAR, '<' || sum(p) || '>' FROM t GROUP BY k",
+    "SELECT k, sum(s)::DECIMAL(18, 1), sum(s)::BIGINT, sum(s)::INTEGER, sum(p)::FLOAT, sum(p)::BOOLEAN FROM t GROUP BY k",
+    "SELECT k, sum(p) % 7, sum(d) % 0.03, sum(d) % (sum(d) - 1) FROM t GROUP BY k",
+    "SELECT k, greatest(sum(p), -sum(p)), least(sum(p), 5), nullif(sum(p), sum(p)), sign(sum(d)) FROM t GROUP BY k",
+    "SELECT k, sum(p) IN (1, 2.5, 3) FROM t GROUP BY k",
+    // Sums of sums, averages, and other aggregates of large values.
+    "SELECT sum(total), avg(total), max(total) - min(total), count(DISTINCT total) FROM (SELECT k, d > 0 AS b, sum(p) AS total FROM t GROUP BY ALL)",
+    "SELECT b, sum(total), avg(total) FROM (SELECT k, d > 0 AS b, sum(p) AS total FROM t GROUP BY ALL) GROUP BY b",
+    "SELECT b, sum(total) FILTER (WHERE k > 3), avg(total * 2), sum(total - 1), sum(other) FROM (SELECT k, d > 0 AS b, sum(p) AS total, sum(s) AS other FROM t GROUP BY ALL) GROUP BY b",
+    "SELECT b, k, sum(total), avg(total) FROM (SELECT k, d > 0 AS b, sum(p) AS total FROM t GROUP BY ALL) GROUP BY ROLLUP (b, k)",
+    "SELECT arg_max(k, total), arg_max(total, k), median(k) FROM (SELECT k, sum(p) AS total FROM t GROUP BY k)",
+    "SELECT stddev(total), regr_count(total, k) FROM (SELECT k, sum(p) AS total FROM t GROUP BY k)",
+    "SELECT string_agg(total, '/' ORDER BY k) FROM (SELECT k, sum(p) AS total FROM t GROUP BY k)",
+    // Windows.
+    "SELECT k, sum(sum(p)) OVER () FROM t GROUP BY k",
+    "SELECT k, sum(sum(p)) OVER (ORDER BY k), avg(sum(p)) OVER (ORDER BY k) FROM t GROUP BY k",
+    "SELECT k, sum(p) * 100.0 / sum(sum(p)) OVER () FROM t GROUP BY k",
+    "SELECT k, b, sum(x) OVER (PARTITION BY k ORDER BY b), max(x) OVER (PARTITION BY k), min(y) OVER (ORDER BY k, b ROWS 2 PRECEDING) FROM (SELECT k, d > 0 AS b, sum(p) AS x, sum(d) AS y FROM t GROUP BY ALL)",
+    "SELECT k, sum(sum(p)) OVER (ORDER BY k ROWS BETWEEN 2 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW), avg(sum(d)) OVER (ORDER BY k ROWS 1 PRECEDING) FROM t GROUP BY k",
+    "SELECT k, lag(sum(p)) OVER (ORDER BY k), lead(sum(p), 1, 0) OVER (ORDER BY k), first_value(sum(p)) OVER (ORDER BY k), sum(p) - lag(sum(p)) OVER (ORDER BY k) FROM t GROUP BY k",
+    "SELECT k, rank() OVER (ORDER BY sum(p) DESC), row_number() OVER (ORDER BY sum(d), k) FROM t GROUP BY k",
+    "SELECT DISTINCT k, sum(p) OVER (PARTITION BY k), sum(p) OVER () * 2, count(p) OVER (PARTITION BY k) FROM t",
+    "SELECT k, total FROM (SELECT k, sum(p) AS total, sum(sum(p)) OVER () AS everything FROM t GROUP BY k) WHERE total > everything * 0.1",
+    // Small and large ones in the same column.
+    "SELECT k, sum(p) FROM t GROUP BY k UNION ALL SELECT k, sum(s::DECIMAL(18, 4)) FROM t GROUP BY k UNION ALL SELECT k, s::DECIMAL(18, 4) FROM t WHERE k = 2",
+    "SELECT sum(x), min(x), max(x), count(*) FROM (SELECT sum(p) AS x FROM t GROUP BY k UNION ALL SELECT s FROM t)",
+    "SELECT sum(p) FROM t GROUP BY k UNION SELECT sum(s::DECIMAL(18, 4)) FROM t GROUP BY k UNION SELECT NULL",
+    "SELECT k, sum(p) FROM t GROUP BY k EXCEPT SELECT k, sum(p) FROM t WHERE k > 2 GROUP BY k",
+    "SELECT k, upper(sum(p)::VARCHAR || 'x') FROM t GROUP BY k QUALIFY sum(sum(p)) OVER (ORDER BY k) * 2 > sum(p) + 1",
+    "SELECT k, sum(sum(p)) OVER (ORDER BY k) * 2 FROM t GROUP BY k ORDER BY 2 DESC LIMIT 3",
+    "SELECT k, sum(p) FROM t GROUP BY k INTERSECT SELECT k, sum(p) FROM t WHERE k > 2 GROUP BY k",
+    "SELECT a.k, a.total FROM (SELECT k, sum(p) AS total FROM t GROUP BY k) a JOIN (SELECT k, max(total) OVER () AS total FROM (SELECT k, sum(p) AS total FROM t GROUP BY k)) b ON a.total = b.total",
+    // Values of subqueries, which the front end only knows as constants.
+    "SELECT (SELECT sum(p) FROM t), (SELECT sum(p) FROM t) + 1, (SELECT sum(p) FROM t) / 3, -(SELECT sum(p) FROM t), round((SELECT sum(p) FROM t), 1)",
+    "SELECT k, s * (SELECT sum(p) FROM t) FROM t WHERE k = 1 AND abs(s) < 100000",
+    "SELECT '<' || (SELECT sum(p) FROM t) || '>', (SELECT sum(p) FROM t)::VARCHAR, greatest((SELECT sum(p) FROM t), 1), (SELECT sum(p) FROM t) IN (1, 2), k FROM t WHERE k = 1 LIMIT 1",
+    "SELECT * FROM (VALUES (1, (SELECT sum(p) FROM t)), (2, 3.5), (3, NULL)) v(a, b)",
+    "SELECT total, unnest([k, 1]) FROM (SELECT k, sum(p) AS total FROM t GROUP BY k)",
+    "SELECT k, sum(p) / (SELECT sum(p) FROM t), sum(p) - (SELECT sum(p) FROM t) FROM t GROUP BY k",
+    "SELECT sum(s + (SELECT sum(p) FROM t)), avg(s + (SELECT sum(p) FROM t)) FROM t",
+    "SELECT k, coalesce(CASE WHEN k = 1 THEN s END, (SELECT sum(p) FROM t)) FROM t WHERE k < 3",
+    "SELECT k, sum(p) FROM t GROUP BY k HAVING sum(p) IN (SELECT sum(p) FROM t WHERE k > 3 GROUP BY k)",
+    "SELECT k, (SELECT sum(b.p) FROM t b WHERE b.k = a.k) FROM t a WHERE a.k < 2",
 ];
 
 /// Also with groups in all kinds of ways, and with 128 bits for everything.
@@ -116,7 +162,6 @@ fn only_where_needed() {
         (&format!("SELECT k % 2, sum(s) FROM (SELECT * FROM {sums} UNION ALL SELECT * FROM {sums} UNION ALL SELECT * FROM {sums}) GROUP BY 1"), false),
         ("SELECT k, sum(x) FROM t GROUP BY GROUPING SETS ((k), ())", false),
         ("SELECT sum(s) FROM (SELECT k, sum(x) AS s FROM t GROUP BY GROUPING SETS ((k), (), (), (), (), (), (), (), (), (), ()))", true),
-        // The sum of larger values isn't possible yet, but a larger sum of these is.
         (&format!("SELECT sum(s * 11) FROM {sums}"), true),
     ] {
         let result = engine.query(sql).unwrap();
@@ -178,14 +223,12 @@ fn constants_beyond_64_bits() {
             assert_eq!(rows(&engine, &format!("SELECT sum(x) {condition} FROM t")).unwrap().1, [expected], "{condition}");
             assert_eq!(rows(&engine, &format!("SELECT count(*) FROM t HAVING sum(x) {condition}")).unwrap().1.len(), (expected == "true") as usize, "{condition}");
         }
-        // These aren't possible yet, but they were false before anything was calculated.
-        for sql in ["SELECT round(sum(x), 1) > 1000000000000000 FROM t", "SELECT 1 FROM t HAVING round(sum(x), 1) > 1000000000000000"] {
-            assert!(!matches!(rows(&engine, sql), Ok((_, rows)) if rows.is_empty() || rows == ["false"]), "{sql}");
-        }
+        // Its bounds ended too early.
+        assert_eq!(rows(&engine, "SELECT round(sum(x), 1) > 1000000000000000 FROM t").unwrap().1, ["true"]);
     }
 }
 
-/// Comparing large values with constants around the same limits, which the front end decides as far as possible. Whatever fails has to be something that isn't possible yet.
+/// Comparing large values with constants around the same limits, which the front end decides as far as possible.
 #[test]
 fn comparisons() {
     let (mut count, mut failed) = (0, 0);
@@ -254,8 +297,10 @@ fn comparisons() {
                     (Ok(ours), Ok(expected)) => check(&name, Ok(ours), expected),
                     // DuckDB can't have more than 38 digits either, also in between.
                     (Ok(_), Err(error)) => assert!(error.contains("Out of Range") || error.contains("Conversion Error"), "{name}: {error}"),
-                    (Err(runtime::Error::Compiler(compiler::Error::OutOfRange | compiler::Error::SumOverflow | compiler::Error::Unsupported(_))), Err(_)) => count -= 1,
-                    (Err(runtime::Error::Compiler(error @ (compiler::Error::OutOfRange | compiler::Error::SumOverflow | compiler::Error::Unsupported(_)))), _) => {
+                    (Err(runtime::Error::Compiler(_)), Err(_)) => count -= 1,
+                    // DuckDB doesn't calculate anything if the start of a range is after its end.
+                    (Err(runtime::Error::Compiler(compiler::Error::OutOfRange | compiler::Error::NoResult(_))), Ok(_)) if query.contains("BETWEEN") && ["BIGINT", "DECIMAL(12, 2)"].iter().any(|ty| query.contains(ty)) => count -= 1,
+                    (Err(runtime::Error::Compiler(error)), _) => {
                         println!("{name}: {error}");
                         failed += 1;
                     }
@@ -264,8 +309,7 @@ fn comparisons() {
             }
         }
     }
-    println!("{failed} of {count} aren't possible yet");
-    assert!(failed * 3 < count, "{failed} of {count} aren't possible yet");
+    assert!(failed == 0, "{failed} of {count} queries fail, but not in DuckDB");
 }
 
 /// What isn't possible yet is an error, and never a wrong result. Whole numbers stay at 64 bits.
@@ -275,11 +319,21 @@ fn errors() {
     engine.add("t", MemoryTable::new(vec![("x".into(), MemoryColumn::typed(Type::Decimal { digits: 18, scale: 0 }, &[999_999_999_999_999_999; 20])), ("n".into(), MemoryColumn::int64(&[i64::MAX; 20]))]));
     check_errors_of(&engine, &[
         ("SELECT sum(n) FROM t", "doesn't fit in 64 bits"),
-        ("SELECT sum(sum(x)) OVER () FROM t", "doesn't fit in 64 bits"),
-        ("SELECT round(sum(x), -2) FROM t", "doesn't fit in 64 bits"),
-        // The sum has 128 bits right away, but what it adds up can't yet.
-        ("SELECT sum(x * 100) FROM t", "out of range"),
-        ("SELECT n, sum(x * 100) FROM t GROUP BY n", "out of range"),
+        // What's in a list has to be small.
+        ("SELECT [sum(x)] FROM t", "doesn't fit in 64 bits"),
+        ("SELECT [(SELECT sum(x) FROM t)]", "needs more than 64 bits"),
+        ("SELECT unnest([1, (SELECT sum(x) FROM t)])", "needs more than 64 bits"),
+        ("WITH RECURSIVE r AS (SELECT 1 AS n, (SELECT sum(x) FROM t) AS v UNION ALL SELECT n + 1, v + 1 FROM r WHERE n < 3) SELECT * FROM r", "needs more than 64 bits"),
+        ("SELECT array_agg(s) FROM (SELECT sum(x) AS s FROM t)", "doesn't fit in 64 bits"),
+        ("SELECT sum(DISTINCT s) FROM (SELECT sum(x) AS s FROM t)", "doesn't fit in 64 bits"),
+        ("SELECT median(s) FROM (SELECT sum(x) AS s FROM t)", "doesn't fit in 64 bits"),
+        // Too large for another type.
+        ("SELECT sum(x)::BIGINT FROM t", "out of range"),
+        ("SELECT sum(x)::INTEGER FROM t", "out of range"),
+        ("SELECT sum(x)::DECIMAL(18, 0) FROM t", "out of range"),
+        ("SELECT sum(x)::DECIMAL(20, 1) FROM t", "out of range"),
+        ("SELECT sum(x)::DECIMAL(38, 20) FROM t", "more than 38 digits"),
+        ("SELECT sum(x) % 0 FROM t", "divided by 0"),
         ("SELECT sum(x) * sum(x) FROM t", "more than 38 digits"),
         ("SELECT sum(x) * sum(x) * 0 FROM t", "more than 38 digits"),
     ]);

@@ -45,6 +45,10 @@ CPU time compared with the best order that we found. We tried every table as the
 
 Source: `cargo bench -p cli --bench orders`
 
+### When joins form a cycle
+
+One key has to be left out, and compared later. TPC-DS Q59 joins the sums of two years by week, and by the id of the store, which each sum only has through another table. Looking up only the week gives 200 pairs for each row. Once a row has found its only match in a table, it also has that one's keys, so the id can be a part of the next lookup. In a small copy of Q59, that takes 9 instead of 32 ms of CPU time. TPC-DS Q72 takes 136 instead of 190, Q85 59 instead of 75, and the others in TPC-DS, TPC-H and the Join Order Benchmark as long as before. (Graviton5 with 8 cores, 2026-12-29)
+
 ### What's from papers, and what's our own
 
 - **All lookups before any copies:** proven for joins without cycles by [Umbra's authors](https://db.in.tum.de/~birler/papers/diamond.pdf).
@@ -174,7 +178,68 @@ So `EXISTS` and `IN` number the rows if they only look into a list, and all othe
 
 **Pairs that other tables would repeat are compared first,** in a query of their own. In `nation LEFT JOIN customer ON c_name LIKE '%' || n_name || '%' LEFT JOIN orders ON ...`, each nation would be compared with all customers again for each of its orders. SQLStorm's `tpch/1713` has this shape. It takes 0.17 s now, and DuckDB 0.43. Before, it didn't finish within 10 s. If too many pairs match, everything runs together as before. The result can still be huge then, and no order helps with that. (Graviton5, 2026-12-28)
 
-**`LATERAL` with a `LIMIT`** also makes all pairs, but drops some once they take 256 MB. Doing that from the start took 50% more CPU time. For 128M pairs, we needed 1.1 s and 1,035 MB, and DuckDB 3.6 s and 80 MB.
+**`LATERAL` with a `LIMIT`** makes all pairs, unless it's [the best match by time](#joins-by-time). It drops some once they take 256 MB. Doing that from the start took 50% more CPU time. For 128M pairs, we needed 1.1 s and 1,035 MB, and DuckDB 3.6 s and 80 MB.
+
+## Joins by time
+
+How they run is in the [architecture](../architecture/joins-and-subqueries.md#how-a-join-runs). All numbers are CPU time on Graviton5 with 8 cores, next to other jobs, from 2026-12-28 and 29. The queries are in the group `periods` of the benchmark, and in `local/experiments/asof/`.
+
+### What others do
+
+- **DuckDB** splits both tables by the other keys, sorts both by time, and goes through them together. If the left table has at most 64 rows, it compares all pairs instead, and keeps the best one with `arg_max`. Otherwise it has to sort the right table, however few rows the left one has: 48 GB for a billion rows. ([Planning AsOf Joins](https://duckdb.org/2025/02/19/asof-plans))
+- **ClickHouse** has as-of joins with hash tables, or by sorting both. ([Documentation](https://clickhouse.com/docs/en/sql-reference/statements/select/join))
+- **DataFusion** 56 has `ASOF JOIN ... MATCH_CONDITION`, as in Snowflake. We haven't looked into how it works.
+- **Papers about intervals** sort both tables by their start, and look ahead from each row for as long as others start before it ends. ([Bouros et al.](https://www.cs.uoi.gr/~nikos/TKDEsteroids.pdf)) An index like HINT stores an interval in several places. In two datasets with long intervals, that was 5 to 6 times as fast on average. ([HINT](https://ar5iv.labs.arxiv.org/html/2104.10939))
+
+**None of these pages** mentions deciding from the real number of rows which table to sort, or avoiding pairs if only totals are needed.
+
+### As-of joins
+
+| | DuckDB | Memory | Ours | Memory |
+|---|---|---|---|---|
+| 10M trades, the latest of 10M prices | 2,562 | - | 351 | - |
+| The same, both shuffled | 2,879 | - | 895 | - |
+| 1,000 trades, 10M prices | 1,202 | 688 MB | 163 | 170 MB |
+| 10M trades, 10M prices, with times that are text | 5,467 | 1,810 MB | 705 | 885 MB |
+
+- **Files are often in the order of time.** Finding out that there's nothing to sort takes about as long as reading the numbers once.
+- **Searching from the last match** takes about 6 ns for each row if both tables are in order. Otherwise, a pyramid that compares 8 numbers at once is faster than halving the range: 669 instead of 1,294 ms with 1,000 keys. It's built once a search takes more than 15 ns.
+- **Storing the left table** if it's far smaller is mostly about memory. With 33 times as many prices, it takes 1.3 times the CPU time, but 43% of the memory. From about 100 times on, it's faster if the prices aren't in the order of time.
+- **Texts become numbers.** Comparing the first 8 bytes isn't enough, because all days of a month have the same ones. But each position only has a few different bytes, so a time fits into 61 bits, even with nanoseconds. For texts without such a form, a sorted list of all of them takes 1,239 ms for 2M rows on each side, and DuckDB 1,272.
+- **Which of several equal rows is the match** isn't promised, so they aren't sorted. If prices only have a day, that takes 229 instead of 274 ms. When the left table is stored, a place for each match still makes it the same row each time. That takes 6 to 10% of the memory with 300,000 trades, but no time.
+
+### Two inequalities
+
+| | DuckDB | DataFusion | All pairs in one range | With a pyramid of the ends |
+|---|---|---|---|---|
+| 10M trades, the valid one of 240,000 rates | 7,602 | 11,242 | 1,787 | 221 |
+| 5M sessions that overlap for the same user | 4,357 | 18,271 | 1,275 | 753 |
+| 5M sessions during 2,000 incidents, without a key | 4,665 | 7,983 | 4,689 | 222 |
+| The same, and one more incident lasts all month | 65,051 | 7,948 | 4,764 | 286 |
+| The valid rate again, with times that are text | 54,742 | - | - | 415 |
+| 300,000 rows with `a.salary > b.salary AND a.tax < b.tax` | 189 | more than 34,000 | 35,070 | 51 |
+| All rows of a key overlap, 250M pairs | 2,387 | - | 234 | 414 |
+
+- **If nearly all pairs match, the pyramid only costs time,** as in the last row. A second one over the smallest numbers could find whole blocks that match. We left it out, because it would cost all other joins something, and most of the time goes to the pairs themselves then.
+- **With a third inequality, the choice of two matters.** For `b.id > a.id AND b.ended > a.started`, half of all rows pass. A sample of 2,048 stored rows shows which numbers grow together.
+
+### Totals without pairs
+
+| | DuckDB | With pairs | Without |
+|---|---|---|---|
+| 5M sessions, active ones in each of 43,200 minutes | 7,133 | 719 | 214 |
+| The same for each of 50 countries | 7,537 | 821 | 516 |
+| 1M sessions of 4 days, for each hour and number of pages | 2,724 | 616 | 62 |
+
+- **Another key can cost more than it saves.** With a country from the sessions, each minute needs a group for every country. If each session only lasts for a minute, that took 486 instead of 268 ms. So a sample says how long they are.
+- **Numbers of groups as hashes** only work in a table with room for all groups. In a smaller one, neighbors want the same slots, and it took three times as long.
+
+### What's left
+
+- If the key is from one table and the time from another one, as in `lineitem JOIN orders ... ASOF JOIN prices`, these two are joined and stored first. A lookup that gets its numbers from several tables would avoid that. Cycles of joins [can do that](../../crates/compiler/src/build/across.rs) for keys already.
+- As-of joins with other conditions about both sides, such as `a.x <> b.x`, try one row after the other, and can't store the left side.
+- `valid_to IS NULL OR day < valid_to` with text is checked for each row that the other condition finds.
+- Totals still make pairs if a filter leaves most sessions, or if nothing is known about the minutes before they are read, as in a CSV file.
 
 ## Recursion
 
@@ -214,4 +279,4 @@ They're from Graviton5, or guesses, and the M4 has other caches. `optimizer` is 
 - **How good are our orders on S3,** where a query first has to wait for samples?
 - **Would lookups gain from a better start?** The first order only goes by how long each one probably takes, although the sample knows how many rows it removes.
 - **What does a round cost that has to be planned,** as with `DISTINCT` or the name twice? With `UNION`, it also reads all rows so far.
-- **How fast are joins by a range** with text as another key, or with stored tables larger than the caches?
+- **How fast are joins by a range** with text as another key?

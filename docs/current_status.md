@@ -16,12 +16,12 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 The machine has 8 cores and 32 GB since 2026-12-28.
 
-**Running now:** [decimals with up to 38 digits](workdocs/large-decimals.md), [unsigned integers](workdocs/unsigned-integers.md) (step 11), [joins by time](workdocs/joins-by-time.md), and `TIME_NS`, for [dates and times](workdocs/dates-and-times.md) (both step 10).
+**Running now:** [`COPY TO`](workdocs/copy-to.md) (step 12), [unsigned integers](workdocs/unsigned-integers.md) (step 11), [JSON](workdocs/json-arrays.md), and `TIME_NS` (both step 10).
 
 **Features come first again.** (Kuba, 2026-12-29) What failed or was far too slow in Kuba's benchmark on 32 cores, with TPC-H and TPC-DS at scale factor 100, is done. What's left of it is only about speed, and waits for step 13. The next run is on 2026-12-29 at about 21:30 UTC or later.
 
 - **TPC-H Q21 took over 120 s,** which is fixed. Joins copied a list with a number for each stored key, again for each batch of rows.
-- **TPC-H Q1 failed, and Q11 from scale factor 5 on,** because decimals only had 64 bits. Sums and calculations with them have [up to 38 digits](workdocs/large-decimals.md) now. Windows, `round`, `abs` and all casts are being built. [JSON](workdocs/json-arrays.md) waits for that.
+- **TPC-H Q1 failed, and Q11 from scale factor 5 on,** because decimals only had 64 bits. Sums and everything that's calculated from them have [up to 38 digits](workdocs/large-decimals.md) now.
 - **`scripts/growth.py`** compares scale factor 1 and 5, and finds nothing else in TPC-H and TPC-DS that fails or gets far too slow.
 - **TPC-DS Q95 took 6.2 s,** and 0.55 in DuckDB. That was the same mistake as in Q21. Now it's 0.36 s, and Q21 0.67 s, both faster than all others.
 - **Slower than the fastest other engine, on 32 cores,** in ms. How each of them uses the cores is in [benchmarks-large.md](benchmarks-large.md).
@@ -58,7 +58,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
     - [Dates and times](workdocs/dates-and-times.md): functions, time zones, formats, the type `TIME`, and intervals that keep their months, days and hours work. Being tested: `TIME_NS`, so that nanoseconds from Parquet files aren't cut. (Kuba) Left out are `to_char` for numbers and intervals, some of PostgreSQL's formats (`BC`, `RM`, `TZ`), formats and time zones from a column, `TIMETZ`, and Parquet's own type for intervals.
     - Aggregates are done: `arg_max`, `first`, `bool_and`, quantiles, `mode`, `corr`, bits and approximate counts, and "the latest row for each customer" with `row_number() = 1` or `DISTINCT ON` is a grouping now. Rare ones are left, such as `histogram`, `skewness`, `approx_top_k`, and quantiles in sliding frames.
     - Conveniences are done: names from the same `SELECT`, `SELECT * EXCLUDE`, `COLUMNS`, `GROUP BY ALL`, `generate_series`, `filename`, several statements in one call, views, `DESCRIBE`, and `EXPLAIN` in words.
-    - [Joins by time](workdocs/joins-by-time.md): as-of joins, periods that overlap, and totals for each point in time work, such as how many sessions were active in each minute. In our measurements, they took between a quarter and a fiftieth of DuckDB's CPU time. They're in our benchmark as well, as `periods`. As-of joins by text are being built.
+    - Joins by time are done: as-of joins, periods that overlap, and totals for each point in time, such as how many sessions were active in each minute. All of them also work by text. In our measurements, most took between a quarter and a fiftieth of DuckDB's CPU time. They're in our benchmark as `periods`. What's left is in the [notes on joins](research/20261228-joins-and-subqueries.md).
     - [JSON](workdocs/json-arrays.md): `unnest` for arrays, paths with wildcards, and making JSON. Being built.
 11. **The missing types:** first [unsigned integers](workdocs/unsigned-integers.md) (Kuba), which `hash` returns in DuckDB as well, then the [rest of the large decimals](workdocs/large-decimals.md), which are kernels for calculations with them, and Parquet columns with more than 18 digits, then `STRUCT` and `MAP`, and functions with functions in them, such as `list_transform`.
 
@@ -68,7 +68,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
     - Features that all three have and we don't.
     - A script tries them in all four engines, such as `scripts/semantics/compare.py`, and only shows where the others agree and we don't. Where we differ on purpose, it says why.
 12. **Files in and out:**
-    - [`COPY TO`](workdocs/copy-to.md) for Parquet, CSV and JSON, on all cores and with generated encoders. Designed, and next for whoever is free.
+    - [`COPY TO`](workdocs/copy-to.md) for Parquet, CSV and JSON, on all cores and with generated encoders. Being built.
     - Compressed CSV and JSON, folders such as `year=2024/`, and JSON files with one large array.
     - Planning queries over many S3 files with only a few of them, so that a `LIMIT` starts right away.
 13. **Faster and larger:**

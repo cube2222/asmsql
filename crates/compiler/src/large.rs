@@ -11,7 +11,7 @@
 //! That's the same as a short text, so it doesn't need any other memory. Only numbers from about 3.9 * 10^28 on take the second way. There's a single way to write each
 //! number, so two of them are equal if their bytes are.
 
-use crate::{Arithmetic, Type};
+use crate::{Arithmetic, Bounds, Type};
 use std::fmt;
 
 /// Decimals have at most 38 digits.
@@ -30,45 +30,98 @@ pub struct LargeFunction {
 pub enum LargeKind {
     /// The number itself, with as many digits after the point as before.
     Same { scale: u8 },
-    /// `+`, `-` or `*`. The numbers of a sum have the same scale. With `is_swapped`, the second one comes first. If the result needs more than 38 digits, it's an empty text,
-    /// and whoever uses it has to look at that.
+    /// Without its sign.
+    Abs { scale: u8 },
+    /// Calculates with the numbers without their points, so those of a sum have the same scale. With `is_swapped`, the second one comes first. If there's no result, or if it
+    /// needs more than 38 digits, it's an empty text, and whoever uses it has to look at that.
     Calculated { op: Arithmetic, scale: u8, is_swapped: bool },
+    /// 32 of its bits as a whole number, starting with the lowest ones as number 0. Only the last ones have a sign. What each of these adds up to for many numbers fits in 64
+    /// bits.
+    Piece { number: u8 },
+    /// The number, given what each of its [`PIECES`] adds up to. An empty text as well if it's too large.
+    Pieces { scale: u8 },
+    /// Its last 64 bits. That's the number itself if it fits.
+    Whole,
     /// The closest float with 64 bits, given how many digits come after the point.
     Float { scale: u8 },
+    /// As it's printed.
+    Text { scale: u8 },
 }
+
+/// How many pieces a number has.
+pub const PIECES: u8 = 4;
 
 impl LargeFunction {
     pub fn ty(self) -> Type {
         match self.kind {
-            LargeKind::Same { scale } | LargeKind::Calculated { scale, .. } => Type::LargeDecimal { digits: 38, scale },
+            LargeKind::Same { scale } | LargeKind::Abs { scale } | LargeKind::Calculated { scale, .. } | LargeKind::Pieces { scale } => Type::LargeDecimal { digits: 38, scale },
+            LargeKind::Piece { .. } | LargeKind::Whole => Type::Int64,
             LargeKind::Float { .. } => Type::Float64,
+            LargeKind::Text { .. } => Type::Text,
         }
+    }
+
+    /// Of the result, if that's a number.
+    pub fn bounds(self) -> Bounds {
+        match self.kind {
+            LargeKind::Piece { number } if number + 1 < PIECES => Bounds::new(0, u32::MAX as i64),
+            LargeKind::Piece { .. } => Bounds::new(i32::MIN as i64, i32::MAX as i64),
+            _ => self.ty().limits(),
+        }
+    }
+
+    /// How many bytes the longest result has, if it's text.
+    pub fn longest(self) -> usize {
+        // With a sign, a zero, and a point.
+        if let LargeKind::Text { .. } = self.kind { 38 + 3 } else { LONGEST }
     }
 
     /// As text.
     pub fn apply_text(self, numbers: &[i128]) -> Vec<u8> {
+        let or_empty = |number: Option<i128>| number.filter(|number| number.unsigned_abs() <= LARGEST as u128).map_or(vec![], to_bytes);
         match (self.kind, numbers) {
             (LargeKind::Same { .. }, [number]) => to_bytes(*number),
+            (LargeKind::Abs { .. }, [number]) => to_bytes(number.abs()),
             (LargeKind::Calculated { op, is_swapped, .. }, [first, second]) => {
                 let (left, right) = if is_swapped { (*second, *first) } else { (*first, *second) };
-                let result = match op {
+                or_empty(match op {
                     Arithmetic::Add => left.checked_add(right),
                     Arithmetic::Subtract => left.checked_sub(right),
                     Arithmetic::Multiply => left.checked_mul(right),
-                    _ => unreachable!("these aren't for large decimals"),
-                };
-                result.filter(|result| result.unsigned_abs() <= LARGEST as u128).map_or(vec![], to_bytes)
+                    Arithmetic::Divide => left.checked_div(right),
+                    Arithmetic::Remainder => left.checked_rem(right),
+                    Arithmetic::Floor => left.checked_div_euclid(right),
+                    Arithmetic::Modulo => left.checked_rem_euclid(right),
+                    Arithmetic::Power => unreachable!("this is for floats"),
+                })
             }
+            (LargeKind::Pieces { .. }, pieces) => {
+                let sum = pieces.iter().rev().try_fold(0i128, |higher, piece| higher.checked_mul(1 << 32)?.checked_add(*piece));
+                or_empty(sum)
+            }
+            (LargeKind::Text { scale }, [number]) => printed(*number, scale).into(),
             _ => unreachable!("it has another number of values, or it isn't text"),
         }
     }
 
     /// As a number.
     pub fn apply(self, numbers: &[i128]) -> i64 {
-        let (LargeKind::Float { scale }, [number]) = (self.kind, numbers) else { unreachable!("it's text") };
-        let float: f64 = format!("{number}e-{scale}").parse().expect("it's a number");
-        float.to_bits() as i64
+        match (self.kind, numbers) {
+            (LargeKind::Piece { number }, [of]) if number + 1 < PIECES => (of >> (32 * number)) as u32 as i64,
+            (LargeKind::Piece { number }, [of]) => (of >> (32 * number)) as i64,
+            (LargeKind::Whole, [number]) => *number as i64,
+            (LargeKind::Float { scale }, [number]) => to_float(*number, scale).to_bits() as i64,
+            _ => unreachable!("it has another number of values, or it's text"),
+        }
     }
+}
+
+fn to_float(number: i128, scale: u8) -> f64 {
+    // Both of these have an exact float, so the result is only rounded once.
+    if number.unsigned_abs() <= 1 << f64::MANTISSA_DIGITS && scale <= 22 {
+        return number as f64 / 10f64.powi(scale as i32);
+    }
+    format!("{number}e-{scale}").parse().expect("it's a number")
 }
 
 /// The sign of a number with 96 bits.
@@ -106,6 +159,12 @@ pub fn write(f: &mut dyn fmt::Write, number: i128, scale: u8) -> fmt::Result {
     write!(f, "{}{}.{:0width$}", if number < 0 { "-" } else { "" }, size / one, size % one)
 }
 
+pub fn printed(number: i128, scale: u8) -> String {
+    let mut text = String::new();
+    write(&mut text, number, scale).expect("a string takes everything");
+    text
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -127,12 +186,28 @@ mod tests {
     }
 
     #[test]
+    fn pieces_add_up_to_the_sum() {
+        let numbers = [5, -5, 1 << 40, -(1 << 40), i64::MAX as i128 * 7, -(1i128 << 100), 1i128 << 120, 10i128.pow(37), -1];
+        let of = |kind, numbers: &[i128]| LargeFunction { kind, large: 1, small: 0 }.apply_text(numbers);
+        for count in 1..=numbers.len() {
+            let numbers = &numbers[..count];
+            let piece = |number| numbers.iter().map(|of| LargeFunction { kind: LargeKind::Piece { number }, large: 1, small: 0 }.apply(&[*of]) as i128).sum();
+            assert_eq!(of(LargeKind::Pieces { scale: 0 }, &[0, 1, 2, 3].map(piece)), to_bytes(numbers.iter().sum()));
+        }
+        assert_eq!(of(LargeKind::Pieces { scale: 0 }, &[0, 0, 0, i64::MAX as i128]), b"");
+    }
+
+    #[test]
+    fn closest_floats() {
+        for number in [0, 1, -7, 1 << 53, (1 << 53) + 1, 123_456_789_012_345_678_901, -LARGEST] {
+            for scale in [0, 2, 22, 23, 38] {
+                assert_eq!(to_float(number, scale), format!("{number}e-{scale}").parse::<f64>().unwrap(), "{number} with {scale}");
+            }
+        }
+    }
+
+    #[test]
     fn printed_with_a_point() {
-        let written = |number, scale| {
-            let mut text = String::new();
-            write(&mut text, number, scale).unwrap();
-            text
-        };
-        assert_eq!([written(-5, 2), written(0, 0), written(10i128.pow(38) - 1, 6), written(-(10i128.pow(37)), 37)], ["-0.05", "0", "99999999999999999999999999999999.999999", "-1.0000000000000000000000000000000000000"]);
+        assert_eq!([printed(-5, 2), printed(0, 0), printed(10i128.pow(38) - 1, 6), printed(-(10i128.pow(37)), 37)], ["-0.05", "0", "99999999999999999999999999999999.999999", "-1.0000000000000000000000000000000000000"]);
     }
 }

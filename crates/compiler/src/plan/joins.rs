@@ -81,7 +81,7 @@ pub enum JoinKind {
 /// Which match a row gets if there are several, and which rows stay without one.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BestMatch {
-    /// A number of the right side, and whether it's the largest one that's the best. If they are the same in everything, it's the one that comes first in the table.
+    /// A number of the right side, and whether it's the largest one that's the best. If they are the same in everything, any of them.
     /// Rows where it's null never match.
     pub by: Expr,
     pub is_largest: bool,

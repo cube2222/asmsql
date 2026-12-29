@@ -2,8 +2,11 @@
 //! and conditions about a row and its match. See [`Link`](crate::Link).
 
 use super::Table;
-use crate::{Arithmetic, Best, Bounds, Column, ColumnSource, Comparison, Expr, ExprKind, Facts, Finished, Joins, Keeps, LinkKind, PairFilter, RangeEnd, RangeFilter, RowFilter, SecondEnd, SortKey, Stage, Type, optimizer::joins::{ColumnOf, JoinTable, Link, find}};
-use std::collections::{BTreeMap, BTreeSet};
+use crate::{Arithmetic, Best, Bounds, Column, ColumnSource, Comparison, Expr, ExprKind, Facts, Finished, Joins, Keeps, LinkKind, PairFilter, RangeEnd, RangeFilter, RowFilter, SecondEnd, SortKey, Stage, TextFunction, TextNumbers, Type, optimizer::joins::{ColumnOf, JoinTable, Link, find}};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 /// How the matches in a table are copied, if it's not just all of them.
 #[derive(Debug)]
@@ -31,6 +34,8 @@ pub struct StoredOrder {
     pub has_ties: bool,
     /// Whether all inequalities want it to be smaller than something, or all of them want it to be larger. `None` if there are both, or if it can't be a [`StoredEnd`].
     pub is_smaller: Option<bool>,
+    /// If it's text, the rows are sorted by these numbers of it. They are only there once all rows are.
+    pub numbers: Option<Arc<TextNumbers>>,
 }
 
 /// A second number of a stored table that inequalities are about, such as when a period ends, while the rows are sorted by when it starts. Then the rows in a range that also
@@ -46,16 +51,21 @@ pub struct StoredEnd {
     /// How far each row is at least from all before it with the same key: the number that it's sorted by, minus the largest of their ends. If periods never overlap, that's 0 or more.
     /// `None` if the numbers don't have to be like that.
     pub distance: Option<i128>,
+    /// See [`StoredOrder::numbers`]. They are the same for both.
+    pub numbers: Option<Arc<TextNumbers>>,
 }
 
 impl StoredOrder {
     /// `None` if there's no number left for null.
     pub(super) fn new(by: Expr, is_smaller: Option<bool>, keeps_nulls: bool, known: &[Bounds]) -> Option<Self> {
         let bounds = by.bounds(&|column| known[column]);
+        if by.ty.is_text() && keeps_nulls && bounds.nullable {
+            return None;
+        }
         let null = if keeps_nulls && bounds.nullable { Some(bounds.max.checked_add(1)?) } else { None };
         // As an end, null becomes the smallest number of all.
         let can_be_end = null.is_none() || bounds.min > i64::MIN;
-        Some(StoredOrder { by, null, has_ties: true, is_smaller: is_smaller.filter(|_| can_be_end) })
+        Some(StoredOrder { by, null, has_ties: true, is_smaller: is_smaller.filter(|_| can_be_end), numbers: None })
     }
 
     pub(super) fn number(&self) -> Expr {
@@ -238,7 +248,9 @@ impl Joins {
     /// If a condition says that a number of a table is larger or smaller than something else, what it says.
     pub(crate) fn end(&self, condition: &Expr, table: usize) -> Option<End> {
         let ExprKind::Compare { op, left, right } = &condition.kind else { return None };
-        if matches!(op, Comparison::Eq | Comparison::Ne) || left.ty.is_text() || self.can_fail(condition) || condition.has_made() {
+        // JSON, lists and large decimals have an order of their own.
+        let has_numbers = |side: &Expr| !side.ty.is_text() || side.ty == Type::Text;
+        if matches!(op, Comparison::Eq | Comparison::Ne) || !has_numbers(left) || !has_numbers(right) || self.can_fail(condition) || condition.has_made() {
             return None;
         }
         let is_own = |expr: &Expr| expr.column_numbers().into_iter().map(|column| self.columns[column] == ColumnOf::Table(table)).collect::<Vec<_>>();
@@ -265,7 +277,7 @@ impl Joins {
         let mut limit = |End { order, offset, op, value, .. }: End| {
             let tables = self.tables_of(&value);
             // Some files don't mention NaN in their statistics.
-            if tables.is_empty() || [&order, &value].iter().any(|expr| !expr.find(|expr| matches!(expr.kind, ExprKind::FloatOrder(_))).is_empty()) {
+            if tables.is_empty() || order.ty.is_text() || [&order, &value].iter().any(|expr| !expr.find(|expr| matches!(expr.kind, ExprKind::FloatOrder(_))).is_empty()) {
                 return None;
             }
             for table in tables {
@@ -327,9 +339,14 @@ impl Joins {
         let facts = self.facts_of_pairs(finished);
         let known: Vec<_> = facts.all_bounds();
         // `None` for something like the result of comparing two strings. Only filters can do that for pairs.
+        let value = |end: &End| match order.numbers.as_ref().or_else(|| of_second.as_ref()?.numbers.as_ref()) {
+            Some(numbers) if end.value.ty.is_text() => Expr::of_text(TextFunction::Number(numbers.clone()), end.value.clone()),
+            _ => end.value.clone(),
+        };
         let numbers = |ends: &[&End]| {
             let mut pairs = Table::new(&facts, None);
-            let numbers = pairs.key_rows(&ends.iter().map(|end| &end.value).collect::<Vec<_>>(), &known);
+            let values: Vec<Expr> = ends.iter().copied().map(value).collect();
+            let numbers = pairs.key_rows(&values.iter().collect::<Vec<_>>(), &known);
             (!pairs.columns.iter().any(|column| column.is_calculated(&pairs.columns))).then_some((numbers, pairs.columns))
         };
         let mut all: Vec<&End> = from.iter().chain(&to).collect();

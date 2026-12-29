@@ -1,0 +1,201 @@
+"""Checks a Parquet file against the rules of the format, from its bytes. Readers forgive a lot, so they can't show that a file is right.
+
+The rules are in https://github.com/apache/parquet-format, mostly in LogicalTypes.md and parquet.thrift. The numbers of fields and types are those of parquet.thrift."""
+
+import struct
+
+BOOLEAN, INT32, INT64, INT96, FLOAT, DOUBLE, BYTE_ARRAY, FIXED = range(8)
+OPTIONAL, REPEATED = 1, 2
+PLAIN, RLE, DELTA_BINARY_PACKED, DELTA_LENGTH, DELTA_BYTES, RLE_DICTIONARY, SPLIT = 0, 3, 5, 6, 7, 8, 9
+
+# Which types can have which encodings. The levels aren't meant by that.
+ENCODINGS = {
+    PLAIN: set(range(8)),
+    RLE: {BOOLEAN},
+    DELTA_BINARY_PACKED: {INT32, INT64},
+    DELTA_LENGTH: {BYTE_ARRAY},
+    DELTA_BYTES: {BYTE_ARRAY, FIXED},
+    RLE_DICTIONARY: set(range(8)) - {BOOLEAN},
+    SPLIT: {INT32, INT64, FLOAT, DOUBLE, FIXED},
+}
+
+
+class Thrift:
+    """Reads structs of the compact protocol, as a dictionary with the number of each field."""
+
+    def __init__(self, data, at):
+        self.data, self.at = data, at
+
+    def byte(self):
+        self.at += 1
+        return self.data[self.at - 1]
+
+    def varint(self):
+        number = shift = 0
+        while True:
+            byte = self.byte()
+            number |= (byte & 0x7F) << shift
+            shift += 7
+            if byte < 0x80:
+                return number
+
+    def zigzag(self):
+        number = self.varint()
+        return number >> 1 ^ -(number & 1)
+
+    def value(self, kind):
+        if kind in (1, 2):
+            return kind == 1
+        if kind == 3:
+            return struct.unpack("b", bytes([self.byte()]))[0]
+        if kind in (4, 5, 6):
+            return self.zigzag()
+        if kind == 8:
+            length = self.varint()
+            self.at += length
+            return self.data[self.at - length : self.at]
+        if kind == 9:
+            first = self.byte()
+            count = self.varint() if first >> 4 == 15 else first >> 4
+            of = first & 15
+            return [self.byte() == 1 if of in (1, 2) else self.value(of) for _ in range(count)]
+        assert kind == 12, f"type {kind} in thrift"
+        return self.struct()
+
+    def struct(self):
+        fields, number = {}, 0
+        while (first := self.byte()) != 0:
+            number = number + (first >> 4) if first >> 4 else self.zigzag()
+            assert number not in fields
+            fields[number] = self.value(first & 15)
+        return fields
+
+
+def digits_of(length):
+    """How many digits always fit in a signed number with so many bytes."""
+    return len(str(2 ** (8 * length - 1) - 1)) - 1
+
+
+def check_leaf(element):
+    """What a column says about its type, in the new way and in the old one, which has to be there as well."""
+    type, length, old, logical = element[1], element.get(2), element.get(6), element.get(10, {})
+    assert (length is not None) == (type == FIXED) and length != 0
+    assert len(logical) <= 1
+    if not logical:
+        # Intervals only have an old one.
+        assert old is None or old == 21 and (type, length) == (FIXED, 12)
+        return
+    [(kind, detail)] = logical.items()
+    if kind != 5:
+        assert 7 not in element and 8 not in element
+    if kind in (1, 12):
+        assert (type, old) == (BYTE_ARRAY, {1: 0, 12: 19}[kind])
+    elif kind == 5:
+        scale, digits = detail[1], detail[2]
+        assert (old, element[7], element[8]) == (5, scale, digits)
+        most = {INT32: 9, INT64: 18, FIXED: digits_of(length or 1)}[type]
+        assert 1 <= digits <= most and 0 <= scale <= digits, f"{digits} digits, {scale} of them after the point, in type {type} with {length} bytes"
+    elif kind == 6:
+        assert (type, old) == (INT32, 6)
+    elif kind in (7, 8):
+        assert isinstance(detail[1], bool)
+        [unit] = detail[2]
+        # Milliseconds, microseconds and nanoseconds. There's no old way for the last one.
+        expected = {7: [(INT32, 7), (INT64, 8), (INT64, None)], 8: [(INT64, 9), (INT64, 10), (INT64, None)]}[kind]
+        assert (type, old) == expected[unit - 1], f"unit {unit} of {kind}: type {type}, and {old} in the old way"
+    elif kind == 10:
+        bits, is_signed = detail[1], detail[2]
+        assert type == (INT64 if bits == 64 else INT32) and old == {8: 0, 16: 1, 32: 2, 64: 3}[bits] + (15 if is_signed else 11)
+    else:
+        raise AssertionError(f"nothing is known about the type {kind}")
+
+
+def leaves_of(schema):
+    """The type, the path and the element of all columns with values."""
+    root, at, leaves = schema[0], 1, []
+    assert 3 not in root
+
+    def element(path):
+        nonlocal at
+        this = schema[at]
+        at += 1
+        path = path + [this[4]]
+        if 5 not in this:
+            check_leaf(this)
+            leaves.append((path, this))
+            return this
+        # Lists have three levels, whose names are given as well.
+        assert 1 not in this and (this.get(6), this.get(10)) == (3, {3: {}}) and this[3] != REPEATED and this[5] == 1
+        middle = schema[at]
+        at += 1
+        assert middle[4] == b"list" and middle[3] == REPEATED and middle[5] == 1 and not {1, 6, 10} & set(middle)
+        value = element(path + [b"list"])
+        assert value[4] == b"element" and value[3] != REPEATED
+        return this
+
+    for _ in range(root[5]):
+        element([])
+    assert at == len(schema)
+    return leaves
+
+
+def check_pages(data, start, metadata, type):
+    """Every page of a column."""
+    at, values, uncompressed, used, dictionary = start, 0, 0, set(), None
+    while at < start + metadata[7]:
+        reader = Thrift(data, at)
+        header = reader.struct()
+        if header[1] == 2:
+            assert at == start == metadata[11] and header[7][2] == PLAIN
+            dictionary = header[7][1]
+            used.add(PLAIN)
+        else:
+            if values == 0:
+                assert at == metadata[9]
+            assert header[1] == 0
+            count, encoding, definition, repetition = (header[5][field] for field in (1, 2, 3, 4))
+            assert definition == repetition == RLE and type in ENCODINGS[encoding] and (encoding != RLE_DICTIONARY or dictionary is not None)
+            used |= {encoding, RLE}
+            values += count
+        assert metadata[4] != 0 or header[2] == header[3]
+        uncompressed += reader.at - at + header[2]
+        at = reader.at + header[3]
+    assert (at, values, uncompressed) == (start + metadata[7], metadata[5], metadata[6])
+    assert used == set(metadata[2]), f"the encodings {used}, but the column says {metadata[2]}"
+    assert (dictionary is None) == (11 not in metadata)
+
+
+def check(path):
+    data = open(path, "rb").read()
+    length = int.from_bytes(data[-8:-4], "little")
+    assert data[:4] == data[-4:] == b"PAR1"
+    reader = Thrift(data, len(data) - 8 - length)
+    footer = reader.struct()
+    assert reader.at == len(data) - 8
+    leaves = leaves_of(footer[2])
+    # Without these, nobody knows how the bounds were compared.
+    assert footer[7] == [{1: {}}] * len(leaves)
+    assert footer[3] == sum(group[3] for group in footer[4])
+    end = 4
+    for group in footer[4]:
+        assert len(group[1]) == len(leaves)
+        assert group[2] == sum(chunk[3][6] for chunk in group[1]) and group[6] == sum(chunk[3][7] for chunk in group[1])
+        for chunk, (names, element) in zip(group[1], leaves):
+            metadata = chunk[3]
+            where = f"{path}, {b'.'.join(names).decode()}"
+            try:
+                assert (metadata[1], metadata[3]) == (element[1], names)
+                start = metadata.get(11, metadata[9])
+                assert start >= end
+                check_pages(data, start, metadata, element[1])
+                end = start + metadata[7]
+                statistics = metadata[12]
+                # These are for programs that don't know how to compare them.
+                assert 1 not in statistics and 2 not in statistics
+                bounds = [statistics[field] for field in (5, 6) if field in statistics]
+                sizes = {BOOLEAN: 1, INT32: 4, FLOAT: 4, INT64: 8, DOUBLE: 8, FIXED: element.get(2)}
+                assert all(len(bound) == sizes.get(element[1], len(bound)) for bound in bounds)
+                assert not bounds or element.get(6) != 21, "intervals have no order"
+            except AssertionError as error:
+                raise AssertionError(f"{where}: {error}") from error
+    assert end <= len(data) - 8 - length

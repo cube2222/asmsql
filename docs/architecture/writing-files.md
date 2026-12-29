@@ -59,4 +59,4 @@ SELECT a || ',' || csv(s) || chr(10) FROM t WHERE a > 5
 - `crates/compiler/src/front_end/copy.rs`: the statement, its options, and lines
 - `crates/runtime/src/copy/`: `file.rs`, `in_order.rs`, `jobs.rs`, `partitions.rs`, `lines.rs`, `compressed.rs`, and `parquet/`
 - `crates/runtime/src/compress/`: zstd and gzip
-- Tests: `crates/runtime/tests/queries/copy.rs`, `copy_partitions.rs`, `copy_compressed.rs` and `copy_parquet.rs`, where DuckDB and PyArrow read our files
+- Tests: `crates/runtime/tests/queries/copy.rs`, `copy_partitions.rs`, `copy_compressed.rs` and `copy_parquet.rs`, where DuckDB and PyArrow read our files. Both forgive mistakes, so `parquet_rules.py` checks the rules of the format from the bytes

@@ -12,6 +12,7 @@ Papers, articles and documentation that we read and that influenced our thinking
 - [Writing ARM64 code for Apple platforms](https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms) (parts). `x18` is reserved.
 - [Porting just-in-time compilers to Apple silicon](https://developer.apple.com/documentation/apple-silicon/porting-just-in-time-compilers-to-apple-silicon) (parts). How to get executable memory, and that making it writable only affects the current thread.
 - [Euclidean Affine Functions and Applications to Calendar Algorithms](https://arxiv.org/abs/2102.06959) (Neri and Schneider, 2021, only the abstract). How to split a date into year, month and day with a few multiplications and shifts. We use it for [four dates at once, and for single ones](research/20261228-generating-code.md#other-functions).
+- [Improved division by invariant integers](https://gmplib.org/~tege/division-paper.pdf) (Möller and Granlund, 2011, only the part on dividing two words by one). How to get the quotient and the rest of a number with 128 bits with two multiplications, if the divisor is known before. Our [decimals with 128 bits](research/20261228-generating-code.md#decimals-with-128-bits) are divided like this.
 
 ## Executing queries
 

@@ -36,6 +36,7 @@ SELECT a || ',' || csv(s) || chr(10) FROM t WHERE a > 5
 - **With `PARQUET_VERSION v2`: differences, lengths first, or split floats,** instead of a dictionary or plain values. 4,096 values from eight places are written and compressed in both ways. The new way has to save at least a sixteenth. That's not the default, because a reader without these encodings can't open the column at all.
 - **Compressed or not:** the largest page. If Snappy or zstd saves less than a sixteenth, the column stays as it is.
 - **An index of the pages or not:** it has the smallest and the largest value of each page, so others can skip some. It's left out for a column that has a `NaN`, and for intervals, which have no order. Where the pages are is always there.
+- **A Bloom filter or not,** for whole numbers and texts that aren't in lists: the size of the column. It has to be at least 16 times as large as the filter, which has 1 to 2 bytes for each different value. That's the case for texts such as UUIDs, and for most dictionaries. For numbers that all differ, the filter would take an eighth of the column.
 - **Text or bytes:** if a text isn't valid UTF-8, the whole column is declared as bytes, so that others can still read the file.
 
 ## What's compiled at runtime
@@ -54,7 +55,7 @@ SELECT a || ',' || csv(s) || chr(10) FROM t WHERE a > 5
 ## What it can't do well
 
 - **Large row groups in the file that's read:** each is a single morsel, so with 1M rows in each, threads often wait for each other.
-- **No Bloom filters and no S3 so far.**
+- **No S3 so far.**
 
 ## Where things are
 

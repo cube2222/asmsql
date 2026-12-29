@@ -7,6 +7,7 @@
 //! A row group has the same number of rows everywhere but at the end of a file, wherever its rows are from. So files are good to read even if only few rows of each part
 //! of a table are left. Only if there are many partitions, and all of them together would need too much memory, some have fewer.
 
+mod bloom;
 mod bounds;
 mod columns;
 mod delta;
@@ -17,6 +18,7 @@ mod index;
 mod schema;
 mod snappy;
 mod thrift;
+mod xxh64;
 
 use super::{Copy, RowWriter, Target, in_order::{Consumer, InOrder}, jobs::{Done, Jobs}, partitions::PartitionReader};
 use crate::{Result, limit::Reservation, schedule::{Cancel, Stop}};

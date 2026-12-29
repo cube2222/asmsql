@@ -18,7 +18,7 @@ fn asked(path: &Path, sql: &str) -> String {
 pub fn check_with_pyarrow(paths: &[&Path]) {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/queries/pyarrow_check.py");
     let mut command = Command::new("uv");
-    command.args(["run", "--quiet", "--no-project", "--with", "pyarrow", "python", "-B"]).arg(script).args(paths);
+    command.args(["run", "--quiet", "--no-project", "--with", "pyarrow", "--with", "xxhash", "python", "-B"]).arg(script).args(paths);
     assert!(command.status().unwrap().success());
 }
 
@@ -94,6 +94,25 @@ fn encodings() {
         copy(&engine, "SELECT i FROM t", &path, &format!("(COMPRESSION {compression})"));
         assert_eq!(asked(&path, "SELECT compression, row_group_num_rows FROM parquet_metadata('{}')"), format!("{expected},50000\n"));
     }
+}
+
+/// Readers that look for a single value can leave out row groups, if that's what a filter says.
+#[test]
+fn bloom_filters() {
+    let (mut engine, directory) = (engine(), Directory::new("copy-parquet-filters"));
+    engine.add("t", MemoryTable::new(vec![("i".into(), MemoryColumn::int64(&(0..50_000).collect::<Vec<_>>()))]));
+    let path = directory.0.join("file.parquet");
+    // Every row group has all of `few`, but others of `different`. For numbers that all differ, a filter would be too large for what it saves.
+    copy(&engine, "SELECT i, md5(i::VARCHAR) AS id, 'text ' || hash(i) % 10 AS few, i // 10000 * 100 + hash(i) % 100 AS different, i * 7919 % 1000003 AS many, {'id': md5((-i)::VARCHAR)} AS s, [md5(i::VARCHAR)] AS l FROM t", &path, "(ROW_GROUP_SIZE 10000)");
+    let about = asked(&path, "SELECT path_in_schema, bloom_filter_length FROM parquet_metadata('{}') WHERE row_group_id = 1 ORDER BY column_id");
+    assert_eq!(about, "i,NULL\nid,16401\nfew,47\ndifferent,144\nmany,NULL\n\"s, id\",16401\n\"l, list, element\",NULL\n");
+    // The hash of 23456, which is in the third one.
+    let left_out = |column: &str, value: &str| asked(&path, &format!("SELECT string_agg(bloom_filter_excludes, ' ' ORDER BY row_group_id) FROM parquet_bloom_probe('{{}}', '{column}', {value})"));
+    assert_eq!(left_out("id", "md5('23456')"), "true true false true true\n");
+    assert_eq!(left_out("different", asked(&path, "SELECT different FROM '{}' WHERE i = 23456").trim()), "true true false true true\n");
+    assert_eq!(left_out("few", "'text 3'"), "false false false false false\n");
+    assert_eq!(asked(&path, "SELECT i FROM '{}' WHERE id = md5('23456') AND s.id = md5('-23456')"), "23456\n");
+    check_with_pyarrow(&[&path]);
 }
 
 /// Texts that aren't valid would make a file unreadable for others, so they are bytes there.

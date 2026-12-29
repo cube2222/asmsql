@@ -15,7 +15,7 @@ use crate::{
 };
 use backend::Kernel;
 use compiler::{
-    CONCAT_SLACK, ColumnBatch, ColumnType, CompareFn, Comparison, ConstantText, Decoder, GroupState, Made, MadeOf, OverTable, PipelineColumn, ROWS_PER_STEP, RowFn, RowFunction, Scan, TEXT_SLACK, Text, TextFn, TextFunction,
+    CONCAT_SLACK, ColumnBatch, ColumnType, CompareFn, Comparison, ConstantText, Decoder, Expr, ExprKind, GroupState, ListItem, Made, MadeOf, OverTable, Pipeline, PipelineColumn, ROWS_PER_STEP, RowFn, RowFunction, Scan, TEXT_SLACK, Text, TextFn, TextFunction,
     TextWork, WorkSize, run_rows, run_text,
     compare_columns, lists::Needs,
 };
@@ -53,6 +53,22 @@ pub trait Columns {
     /// Those values. Each call returns the next ones of the batch, up to 2,048, and writes the row of each if that's needed. There has to be room for one more. After the last one,
     /// there are none. They are valid until the next call for the same column.
     fn list_values(&mut self, _column: usize, _rows: Option<&mut [u32]>) -> Result<ListValues> {
+        unreachable!("the lists have to be read")
+    }
+
+    /// The values of the lists in a column at the places that another column has, or null if there's none, for all rows. `None` if there's no faster way than one by one.
+    fn beside(&mut self, _lists: usize, _places: usize) -> Result<Option<ColumnBatch>> {
+        Ok(None)
+    }
+
+    /// Whether single values of the lists in a column can be read without making the lists.
+    fn has_items(&self, _column: usize) -> bool {
+        false
+    }
+
+    /// Those values. For each of them, there's the place in the list for each row of the batch, as in [`ListKind::Get`](compiler::lists::ListKind::Get), or 0 for none. If only
+    /// some rows are needed, the others can have anything. They are valid until the next batch.
+    fn items(&mut self, _column: usize, _places: &[Vec<i64>], _rows: Option<&[u32]>) -> Result<Vec<ColumnBatch>> {
         unreachable!("the lists have to be read")
     }
 }
@@ -294,6 +310,9 @@ pub struct Filters<'a> {
     with_bound: Vec<bool>,
     comparisons: Vec<Option<TextComparison>>,
     made: Vec<Option<MadeKernel<'a>>>,
+    /// Lists of which only some values are needed, and for each column that's one of these, which list that is.
+    items: Vec<Items<'a>>,
+    items_of: Vec<Option<usize>>,
     /// Those of text that is calculated from other columns. Whoever reads the table does all others.
     functions: TextKernels<'a>,
     /// All columns that one is calculated from, also through others.
@@ -314,6 +333,60 @@ struct TextComparison {
     op: Comparison,
     columns: [usize; 2],
     kernel: OnceLock<Kernel>,
+}
+
+/// Values of the lists in a column, if nothing needs any more than these.
+struct Items<'a> {
+    /// The position of that column.
+    list: usize,
+    wanted: Vec<WantedItem<'a>>,
+}
+
+/// One value of each list.
+struct WantedItem<'a> {
+    place: &'a Expr,
+    /// Calculates the places.
+    kernel: BatchKernel<'a>,
+    /// If they're a column themselves, the position of that.
+    column: Option<usize>,
+    /// The columns that are this value, or that say whether there's one.
+    values: Vec<usize>,
+    flags: Vec<usize>,
+}
+
+impl<'a> Items<'a> {
+    /// `is_read` says which columns something else needs.
+    fn all(columns: &'a [PipelineColumn], is_read: &dyn Fn(usize) -> bool) -> Vec<Items<'a>> {
+        let mut all: Vec<Items> = vec![];
+        for (column, ListItem { list, place, places, is_has }) in columns.iter().enumerate().filter_map(|(column, of)| Some((column, of.made.as_ref()?.item.as_ref()?))) {
+            if is_read(*list) {
+                continue;
+            }
+            let items = all.iter().position(|items| items.list == *list).unwrap_or_else(|| {
+                all.push(Items { list: *list, wanted: vec![] });
+                all.len() - 1
+            });
+            let wanted = &mut all[items].wanted;
+            let number = wanted.iter().position(|wanted| wanted.place == place).unwrap_or_else(|| {
+                let kernel = BatchKernel::new(places);
+                let column = if let ExprKind::Column(_) = place.kind { kernel.reads.first().copied() } else { None };
+                wanted.push(WantedItem { place, kernel, column, values: vec![], flags: vec![] });
+                wanted.len() - 1
+            });
+            if *is_has { &mut wanted[number].flags } else { &mut wanted[number].values }.push(column);
+        }
+        all
+    }
+}
+
+/// What a thread needs for these.
+#[derive(Default)]
+struct ItemBuffers {
+    /// For each of them, the places in all rows, and whether there's a value.
+    places: Vec<Vec<i64>>,
+    flags: Vec<Vec<i32>>,
+    numbers: Vec<i64>,
+    valid: Vec<u64>,
 }
 
 /// A column that is made from others.
@@ -374,6 +447,21 @@ impl<'a> Filters<'a> {
             all
         };
         let sources: Vec<Vec<usize>> = (0..scan.columns.len() + lookups.len() + joined.len()).map(all_sources).collect();
+        let needed_after: Vec<usize> = needed_after.into_iter().collect();
+        let mut is_read = vec![false; sources.len()];
+        let of_joined = joined.iter().flat_map(|joined| match joined {
+            Joined::Row { rows, .. } => vec![*rows],
+            Joined::Comparison(_, sides) => sides.to_vec(),
+        });
+        // Apart from the lists that single values are from, if nothing else needs them.
+        let of_columns = scan.columns.iter().flat_map(|column| {
+            let list = column.made.as_ref().and_then(|made| made.item.as_ref()).map(|item| item.list);
+            column.sources(&scan.columns).into_iter().filter(move |source| Some(*source) != list)
+        });
+        let of_filters = scan.filters.iter().flat_map(Pipeline::reads).chain(lookups.iter().flat_map(|lookup| lookup.reads().to_vec()));
+        needed_after.iter().copied().chain(of_joined).chain(of_columns).chain(of_filters).for_each(|column| is_read[column] = true);
+        let items = Items::all(&scan.columns, &|column| is_read[column]);
+        let items_of = (0..scan.columns.len()).map(|column| items.iter().position(|items| items.wanted.iter().any(|wanted| wanted.values.contains(&column) || wanted.flags.contains(&column)))).collect();
         let mut needed = vec![false; sources.len()];
         for column in needed_after {
             needed[column] = true;
@@ -412,6 +500,8 @@ impl<'a> Filters<'a> {
             with_bound,
             comparisons: comparisons.map(|comparison| comparison.map(TextComparison::new)).collect(),
             made: scan.columns.iter().map(|column| column.made.as_ref().map(|made| MadeKernel::new(made, memory))).collect(),
+            items,
+            items_of,
             functions: TextKernels::new(&scan.columns, memory),
             sources,
             joined,
@@ -659,6 +749,7 @@ pub struct Batch<'a> {
     /// Those that were only read for some rows, but are needed again.
     put_back: Vec<Picked>,
     calculated: Vec<Calculated>,
+    items: Vec<ItemBuffers>,
     /// For those with something for each value of a list.
     each_value: Vec<Option<Box<EachValueBuffers<'a>>>>,
     reduce: Vec<Option<Box<ReduceBuffers<'a>>>>,
@@ -725,6 +816,7 @@ impl<'a> Batch<'a> {
             picked: (0..count).map(|_| Picked::default()).collect(),
             put_back: (0..count).map(|_| Picked::default()).collect(),
             calculated: columns.iter().map(|_| Calculated::default()).collect(),
+            items: filters.items.iter().map(|_| ItemBuffers::default()).collect(),
             each_value: filters.made.iter().map(|made| made.as_ref()?.each_value.as_ref().map(|each_value| Box::new(each_value.buffers()))).collect(),
             reduce: filters.made.iter().map(|made| made.as_ref()?.reduce.as_ref().map(|reduce| Box::new(reduce.buffers()))).collect(),
             lookups: (0..lookups).map(|number| filters.buffers(number)).collect(),
@@ -913,6 +1005,16 @@ impl<'a> Batch<'a> {
                 self.columns[column] = self.picked[column].compare(comparison, sides, rows);
                 continue;
             }
+            if let Some(Some(items)) = self.filters.items_of.get(column).copied()
+                && (self.whole[column].is_some() || self.load_items(source, items, position)?)
+            {
+                let whole = self.whole[column].expect("it was just read");
+                self.columns[column] = match &self.left {
+                    None => whole,
+                    Some(rows) => self.picked[column].pick(whole, self.types[column], rows),
+                };
+                continue;
+            }
             if let Some(Some(made)) = self.filters.made.get(column) {
                 self.load(source, &made.kernel.reads, position)?;
                 self.make(made, column)?;
@@ -958,6 +1060,54 @@ impl<'a> Batch<'a> {
             };
         }
         Ok(())
+    }
+
+    /// Reads all values that are needed of the lists in a column, for the rows that are left. Returns whether that's possible without the lists.
+    fn load_items(&mut self, source: &mut dyn Columns, number: usize, position: usize) -> Result<bool> {
+        let Items { list, wanted } = &self.filters.items[number];
+        let mut found = vec![];
+        for wanted in wanted {
+            let Some(beside) = wanted.column.map(|places| source.beside(*list, places)).transpose()?.flatten() else { break };
+            found.push(beside);
+        }
+        if found.len() == wanted.len() {
+            self.set_items(number, found);
+            return Ok(true);
+        }
+        if !source.has_items(*list) {
+            return Ok(false);
+        }
+        wanted.iter().try_for_each(|wanted| self.load(source, &wanted.kernel.reads, position))?;
+        let (count, rows, ItemBuffers { places, numbers, valid, .. }) = (self.count(), self.rows, &mut self.items[number]);
+        places.resize_with(wanted.len(), Vec::new);
+        for (wanted, places) in wanted.iter().zip(&mut *places) {
+            numbers.resize(BATCH + ROWS_PER_STEP, 0);
+            valid.clear();
+            valid.resize(count.div_ceil(64), u64::MAX);
+            let mut state = GroupState { output: numbers.as_mut_ptr().cast(), valid: valid.as_mut_ptr(), ..NO_STATE };
+            unsafe { wanted.kernel.run(&mut self.columns, count, false, &raw mut state)? };
+            places.clear();
+            places.resize(rows, 0);
+            let row_of = |number: usize| self.left.as_ref().map_or(number, |left| left[number] as usize);
+            (0..count).filter(|number| valid[number / 64] >> (number % 64) & 1 == 1).for_each(|number| places[row_of(number)] = numbers[number]);
+        }
+        let found = source.items(*list, places, self.left.as_deref())?;
+        self.set_items(number, found);
+        Ok(true)
+    }
+
+    fn set_items(&mut self, number: usize, found: Vec<ColumnBatch>) {
+        let (rows, wanted, flags) = (self.rows, &self.filters.items[number].wanted, &mut self.items[number].flags);
+        flags.resize_with(wanted.len(), Vec::new);
+        for ((wanted, found), flags) in wanted.iter().zip(found).zip(flags) {
+            wanted.values.iter().for_each(|column| self.whole[*column] = Some(found));
+            if !wanted.flags.is_empty() {
+                flags.clear();
+                flags.extend((0..rows).map(|row| (found.valid.is_null() || unsafe { *found.valid.add(row / 8) } >> (row % 8) & 1 == 1) as i32));
+                flags.resize(BATCH + ROWS_PER_STEP, 0);
+                wanted.flags.iter().for_each(|column| self.whole[*column] = Some(ColumnBatch { values: flags.as_ptr().cast(), valid: null() }));
+            }
+        }
     }
 
     /// Makes a column from others, for the rows that are left. These are there already.

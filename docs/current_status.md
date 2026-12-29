@@ -16,7 +16,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 The machine has 8 cores and 32 GB since 2026-12-28.
 
-**Running now:** [starting with only a few of many files](workdocs/more-files.md) (step 12), typical queries that people write, compared with all other engines (step 11), [several threads for one row group](workdocs/parts-of-row-groups.md), and taking single values out of lists and maps. After that, a design for spilling to disk (step 13).
+**Running now:** [starting with only a few of many files](workdocs/more-files.md) (step 12), typical queries that people write, compared with all other engines (step 11), [several threads for one row group](workdocs/parts-of-row-groups.md), and [spilling to disk](workdocs/spilling.md) (step 13).
 
 **Features come first again.** (Kuba, 2026-12-29) What failed or was far too slow in Kuba's benchmark on 32 cores, with TPC-H and TPC-DS at scale factor 100, is done. What's left of it is only about speed, and waits for step 13. The next run is on 2026-12-29 at about 21:30 UTC or later.
 
@@ -74,12 +74,11 @@ The machine has 8 cores and 32 GB since 2026-12-28.
     - Run independent parts of a statement at the same time. The planner can already hand out several, but `run_program` in `runtime/src/program.rs` runs one after the other. First measure how often threads have nothing to do because of that.
     - Use the approach of the [FNV project](research/20261228-generating-code.md#lessons-from-the-fnv-project) on a kernel that waits for its own results, once profiling shows which one.
     - Read a table only once for several subqueries.
-    - Lambdas over lists of structs that use several fields. With two, they take over five times as long as with one, because the second list is looked up by place.
     - gzip as a kernel, and with several threads for one large file. Decompressing is about 70% of the CPU time for CSV files with gzip.
     - Subqueries over `unnest(a)` as functions of the list, such as `ARRAY(SELECT x + 1 FROM unnest(a) AS u(x))`. They're 4 to 10 times as fast as in DuckDB, but `list_transform` takes a tenth of that with short lists.
     - Count the rows of each side before a join, if only the groups by its key are needed: `SELECT k, count(*) FROM q JOIN q AS r USING (k) GROUP BY k` with 9 different keys has 44 billion pairs. It took over 60 s, and 0.07 in DuckDB. The same goes for sums.
     - Try to merge all filters into one kernel.
-    - Spill to disk behind a flag, and benchmark on data that's larger than memory, such as the New York taxi dataset.
+    - [Spill to disk](workdocs/spilling.md) behind a flag: groups first, then compression, sorts and joins. Being built. Then benchmark on data that's larger than memory, such as the New York taxi dataset.
 
 **Later, without an order:**
 

@@ -38,6 +38,7 @@ mod json_values;
 mod large;
 mod large_decimals;
 mod lines;
+mod list_items;
 mod lists;
 mod maps;
 mod memory;

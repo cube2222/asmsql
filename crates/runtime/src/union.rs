@@ -210,6 +210,15 @@ impl Columns for Renamed<'_, '_> {
     fn list_values(&mut self, column: usize, rows: Option<&mut [u32]>) -> Result<ListValues> {
         self.columns.list_values(self.position(column), rows)
     }
+
+    fn has_items(&self, column: usize) -> bool {
+        // As for `has_list_values`, but there's only one column with the lists then.
+        self.has_list_values(column) && self.columns.has_items(self.position(column))
+    }
+
+    fn items(&mut self, column: usize, places: &[Vec<i64>], rows: Option<&[u32]>) -> Result<Vec<ColumnBatch>> {
+        self.columns.items(self.position(column), places, rows)
+    }
 }
 
 /// The rows of a side that pass its filter, as a batch where that's all there is.

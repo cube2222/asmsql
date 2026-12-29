@@ -494,9 +494,9 @@ fn data_of_lists(values: i64, levels: [Vec<u8>; 2], count: i64) -> Page {
     list_page(values, PLAIN, levels, numbers(0..count))
 }
 
-/// They are read as they are, for some rows, only for their lengths, and without the lists around their values.
+/// They are read as they are, for some rows, only for some of their values or their lengths, and without the lists around their values.
 fn lists(page: Page, rows: i64) -> Place {
-    let queries = strings(&["SELECT a FROM t", "SELECT a[2], a FROM t WHERE a[1] = 7", "SELECT cardinality(a) FROM t", "SELECT unnest(a) FROM t", "SELECT a, count(*) FROM t GROUP BY a"]);
+    let queries = strings(&["SELECT a FROM t", "SELECT a[2], a FROM t WHERE a[1] = 7", "SELECT a[1], a[-1], list_position(a, 7) FROM t", "SELECT a[a[1]] FROM t", "SELECT cardinality(a) FROM t", "SELECT unnest(a) FROM t", "SELECT a, count(*) FROM t GROUP BY a"]);
     Place { queries, ..of(vec![Chunk { in_lists: true, ..chunk(INT64, vec![page]) }], rows) }
 }
 

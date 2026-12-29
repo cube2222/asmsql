@@ -104,6 +104,7 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 - **The page index of a Parquet file is only used for a row group if it rules out at least an eighth of its rows.** If its places don't fit the pages, it's ignored without a message, and the column is read as a whole. `--without 'reading page indexes'` turns it off.
 - **`'5'::INTERVAL` is 5 seconds,** as in PostgreSQL and DuckDB. In DataFusion, it's 5 months.
 - **If a CSV or JSON file has several broken lines, the error is about the first one,** whichever thread finds one first.
+- **The flag for spilling to disk takes a folder,** as in `sqlasm --spill /mnt/fast "..."`, and has no default, because `/tmp` is in memory on many Linux systems. There's no limit for how much of the disk it takes. The [design](spilling.md) is written, and being built.
 
 ## Waiting for Kuba
 

@@ -46,7 +46,7 @@ impl Node {
         })
     }
 
-    fn text_within(&self, entry: usize, is_field: bool) -> String {
+    pub fn text_within(&self, entry: usize, is_field: bool) -> String {
         let Some(text) = self.text(entry) else { return "NULL".into() };
         match self {
             // Only a list has JSON as it is.
@@ -64,6 +64,15 @@ impl Node {
         let Node::Structs { fields, .. } = self else { return vec![(vec![], self)] };
         let of_fields = fields.iter().flat_map(|(name, field)| field.paths().into_iter().map(move |(names, node)| ([&[&name[..]], &names[..]].concat(), node)));
         [(vec![], self)].into_iter().chain(of_fields).collect()
+    }
+
+    /// How many columns a query has for it.
+    pub fn count_parts(&self) -> usize {
+        match self {
+            Node::Values(_) => 1,
+            Node::Structs { fields, .. } => 1 + fields.iter().map(|(_, field)| field.count_parts()).sum::<usize>(),
+            Node::Lists { values, .. } => values.count_parts(),
+        }
     }
 
     /// Whether one of these is null, also because of what's around it.
@@ -97,7 +106,7 @@ fn random_node(entries: usize, depth: usize, in_list: bool, random: &mut Random)
     let values = |random: &mut Random| Node::Values(if in_list { random_small_column(0, entries, random) } else { random_column(0, entries, random) });
     match random.below(6) {
         _ if depth == 0 => values(random),
-        0 | 1 if !in_list => random_structs(entries, depth, in_list, random),
+        0 | 1 => random_structs(entries, depth, in_list, random),
         2 | 3 => {
             let (nulls, most) = (random_nulls(random), *random.pick(&[1, 2, 4, 10, 40]));
             // Files should stay small.

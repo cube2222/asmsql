@@ -110,8 +110,11 @@ impl<'a> List<'a> {
         !self.bytes.is_empty() && self.word(0) & HAS_NULLS != 0
     }
 
-    /// `None` if it's null.
+    /// `None` if it's null, or if there are fewer values.
     pub fn get(&self, number: usize) -> Option<Item<'a>> {
+        if number >= self.len() {
+            return None;
+        }
         let bits = START + self.len() * entry_width(self.of);
         if self.has_nulls() && self.bytes[bits + number / 8] >> (number % 8) & 1 == 0 {
             return None;

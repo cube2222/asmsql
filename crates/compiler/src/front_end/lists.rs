@@ -1,6 +1,6 @@
 //! Lists in SQL: `ARRAY[1, 2]`, `a[1]`, `a[2:3]`, `x = ANY(a)`, their order, and functions.
 
-use super::{expression::{Scope, expression, literal_of, string}, intervals, structs, types, unsupported};
+use super::{expression::{Scope, expression, literal_of, string}, intervals, lambda::Items, structs, types, unsupported};
 use crate::{
     Comparison, ConstantText, Each, Expr, ExprKind, JsonFunction, ListFunction, Result, RowFunction, TextFunction, Type,
     json_values::{Form, Shape, Step},
@@ -40,7 +40,10 @@ fn as_item(value: Expr) -> Expr {
 pub fn make(values: Vec<Expr>) -> Result<Expr> {
     let Some(first) = values.first() else { return Ok(Expr::list(Type::Int32, &[])) };
     if first.is_composite() {
-        return unsupported("lists of structs");
+        let ty = Type::list(first.ty);
+        let mut parts = vec![vec![]; first.ty.stored_types().len()];
+        values.into_iter().for_each(|value| parts.iter_mut().zip(value.stored()).for_each(|(part, value)| part.push(value)));
+        return Ok(Expr { ty, kind: ExprKind::Composite(parts.into_iter().map(make).collect::<Result<_>>()?) });
     }
     let (of, count) = (first.ty, values.len());
     let list = of_row(ListRow::Make(count), of, values.into_iter().map(as_item).collect());
@@ -81,15 +84,33 @@ pub fn cast(list: Expr, to: Type, or_null: bool) -> Result<Expr> {
     })
 }
 
+/// A list of structs is a list for [each of their columns](Type::stored_types). This makes another one by doing the same with each of these.
+pub fn each_part(list: Expr, change: impl FnMut(Expr) -> Expr) -> Expr {
+    Expr { ty: list.ty, kind: ExprKind::Composite(list.stored().into_iter().map(change).collect()) }
+}
+
+/// A list without any values.
+pub fn empty(of: Type) -> Expr {
+    Expr::each_stored(Type::list(of), &mut |ty| Expr::list(values_of(ty).expect("it's a list"), &[]))
+}
+
 /// A list with something calculated from each value of another one, which has this type.
 pub fn each_value(list: Expr, to: Type, calculate: &dyn Fn(Expr) -> Result<Expr>) -> Result<Expr> {
-    let of = values_of(list.ty).expect("it's a list");
-    let values: Vec<Expr> = match list.kind {
-        ExprKind::Text(bytes) => List::new(of, bytes.bytes()).iter().map(|item| calculate(constant_of(item, of))).collect::<Result<_>>()?,
-        ExprKind::OfRow { function: RowFunction::List { kind: ListRow::Make(_), .. }, values } => values.into_iter().map(calculate).collect::<Result<_>>()?,
-        _ => return Ok(Expr::each_value(list, vec![], Each::of(calculate(Expr::column(Each::VALUE, of))?))),
-    };
-    if values.is_empty() { Ok(Expr::list(to, &[])) } else { make(values) }
+    if let Some(values) = known_values(&list, usize::MAX) {
+        let values: Vec<Expr> = values.into_iter().map(calculate).collect::<Result<_>>()?;
+        return if values.is_empty() { Ok(empty(to)) } else { make(values) };
+    }
+    let items = Items::of(list);
+    let value = calculate(items.value())?;
+    Ok(items.each(value, None))
+}
+
+/// The values of a list at these places, in that order.
+pub fn at_places(list: Expr, places: Expr) -> Expr {
+    each_part(list, |list| {
+        let value = item(Expr::column(Each::OTHERS, list.ty), Expr::column(Each::VALUE, Type::Int64));
+        Expr::each_value(places.clone(), vec![list], Each::of(value))
+    })
 }
 
 /// The values of an array in JSON. Everything else that isn't null is an error, or null if `or_null`.
@@ -173,8 +194,12 @@ pub fn with_value(list: Expr, value: Expr, is_first: bool) -> Result<Expr> {
 /// The values of two lists. Null is like an empty one, unless both are.
 pub fn both(left: Expr, right: Expr) -> Result<Expr> {
     let lists = types::alternatives(vec![Some(left), Some(right)])?;
-    let Some(of) = values_of(lists[0].ty) else { return unsupported(format!("putting {} together as lists", lists[0].ty)) };
-    Ok(of_row(ListRow::Concat, of, lists))
+    let ty = lists[0].ty;
+    if values_of(ty).is_none() {
+        return unsupported(format!("putting {ty} together as lists"));
+    }
+    let mut parts: Vec<_> = lists.into_iter().map(|list| list.stored().into_iter()).collect();
+    Ok(Expr::each_stored(ty, &mut |ty| of_row(ListRow::Concat, values_of(ty).expect("it's a list"), parts.iter_mut().map(|parts| parts.next().expect("they have the same type")).collect())))
 }
 
 // ---- Looking into them ----
@@ -194,8 +219,8 @@ pub fn part(expr: &ast::Expr, list: Expr, part: &Subscript, scope: &mut dyn Scop
         Subscript::Slice { lower_bound, upper_bound, stride: None } => {
             let from = lower_bound.as_ref().map_or(Ok(long(1)), &mut place)?;
             let to = upper_bound.as_ref().map_or(Ok(long(i64::MAX)), &mut place)?;
-            let of = values_of(list.ty).expect("it's a list");
-            Ok(of_row(ListRow::Slice, of, vec![list, from, to]))
+            let slice = |list: Expr| of_row(ListRow::Slice, values_of(list.ty).expect("it's a list"), vec![list, from.clone(), to.clone()]);
+            Ok(if list.is_composite() { each_part(list, slice) } else { slice(list) })
         }
         Subscript::Slice { .. } => unsupported(expr),
     }
@@ -209,6 +234,10 @@ fn values_made(list: &Expr) -> Option<&[Expr]> {
 /// The value at a place, or null.
 pub fn item(list: Expr, place: Expr) -> Expr {
     let of = values_of(list.ty).expect("it's a list");
+    if list.is_composite() {
+        let mut parts = list.stored().into_iter();
+        return Expr::each_stored(of, &mut |_| item(parts.next().expect("there's one for each part"), place.clone()));
+    }
     if let (Some(values), Some(place)) = (values_made(&list), types::constant(&place)) {
         let number = if place > 0 { place - 1 } else { values.len() as i64 + place };
         let value = usize::try_from(number).ok().filter(|_| place != 0).and_then(|number| values.get(number));
@@ -227,6 +256,15 @@ pub fn item(list: Expr, place: Expr) -> Expr {
 pub fn known_values(list: &Expr, most: usize) -> Option<Vec<Expr>> {
     let of = values_of(list.ty).expect("it's a list");
     match &list.kind {
+        ExprKind::Composite(parts) => {
+            let mut parts = parts.iter().map(|part| known_values(part, most).map(Vec::into_iter)).collect::<Option<Vec<_>>>()?;
+            let count = parts[0].len();
+            let value = |_| {
+                let mut parts = parts.iter_mut();
+                Expr::each_stored(of, &mut |_| parts.next().and_then(Iterator::next).expect("they all have as many values"))
+            };
+            Some((0..count).map(value).collect())
+        }
         ExprKind::Text(bytes) if List::new(of, bytes.bytes()).len() <= most => Some(List::new(of, bytes.bytes()).iter().map(|item| constant_of(item, of)).collect()),
         _ => values_made(list).filter(|values| values.len() <= most).map(<[Expr]>::to_vec),
     }
@@ -234,6 +272,8 @@ pub fn known_values(list: &Expr, most: usize) -> Option<Vec<Expr>> {
 
 /// How many values it has.
 pub fn length(list: Expr) -> Expr {
+    // All parts have as many.
+    let list = list.stored().swap_remove(0);
     if let Some(values) = values_made(&list) { long(values.len() as i64) } else { of_list(ListKind::Length, list) }
 }
 
@@ -265,6 +305,12 @@ fn with_lengths(list: Expr) -> Expr {
 
 /// A value to look for in a list, with the type of the list's values. If that type can't have all of them, the list gets another one.
 fn wanted(value: Expr, list: Expr) -> Result<(Wanted, Expr)> {
+    if list.is_composite() || value.is_composite() {
+        // Structs are the same if their texts are.
+        let mut both = types::alternatives(vec![Some(make(vec![value])?), Some(list)])?.into_iter().map(|list| each_value(list, Type::Text, &structs::packed));
+        let (value, list) = (both.next().expect("there are two")?, both.next().expect("there are two")?);
+        return wanted(item(value, long(1)), list);
+    }
     let list = with_lengths(list);
     let of = values_of(list.ty).expect("it's a list");
     if types::is_null(&value) {
@@ -293,7 +339,7 @@ fn wanted(value: Expr, list: Expr) -> Result<(Wanted, Expr)> {
 /// A value next to a list. A string can stand for something else.
 fn value_for(value: &ast::Expr, of: Type, scope: &mut dyn Scope) -> Result<Expr> {
     match string(value) {
-        Some(text) if !of.is_text() || intervals::is_interval(of) => literal_of(text, of),
+        Some(text) if !(of.is_text() || of.is_composite()) || intervals::is_interval(of) => literal_of(text, of),
         _ => expression(value, scope),
     }
 }
@@ -305,7 +351,7 @@ const FEW_VALUES: usize = 8;
 pub fn any(value: &ast::Expr, op: Comparison, list: Expr, scope: &mut dyn Scope) -> Result<Expr> {
     let Some(of) = values_of(list.ty) else { return unsupported(format!("`ANY` or `ALL` of {}", list.ty)) };
     let value = value_for(value, of, scope)?;
-    if !matches!(op, Comparison::Eq | Comparison::Ne) && values_of(of).is_some() {
+    if !matches!(op, Comparison::Eq | Comparison::Ne) && (values_of(of).is_some() || of.is_composite()) {
         return unsupported(format!("`ANY` or `ALL` of {} with anything but `=` and `<>`", list.ty));
     }
     let (wanted, list) = wanted(value, list)?;
@@ -393,6 +439,9 @@ pub fn of_items(items: Expr, of: Type) -> Expr {
 pub fn compare(op: Comparison, left: Expr, right: Expr) -> Result<Expr> {
     let mut both = types::alternatives(vec![Some(left), Some(right)])?.into_iter();
     let (left, right) = (both.next().expect("there are two"), both.next().expect("there are two"));
+    if left.is_composite() {
+        return structs::compare(op, left, right);
+    }
     intervals::check_key(left.ty)?;
     Ok(match op {
         // They're the same if their bytes are.
@@ -413,6 +462,18 @@ pub fn has_other_order(ty: Type) -> bool {
 
 fn sort_key(list: Expr, with_list: bool) -> Expr {
     of_list(ListKind::SortKey { with_list }, list)
+}
+
+/// A text whose order is the one of a value of any type, where null comes last. It can be followed by others.
+pub fn order_key(value: Expr) -> Result<Expr> {
+    match value.ty {
+        Type::Struct(_) => types::concat(structs::order_columns(value)?.into_iter().map(order_key).collect::<Result<_>>()?),
+        Type::List(_) if value.is_composite() => order_key(each_value(value, Type::Text, &order_key)?),
+        ty => {
+            intervals::check_key(ty)?;
+            Ok(sort_key(make(vec![value])?, false))
+        }
+    }
 }
 
 /// The same with the list in it, so that [`of_sort_key`] can get it back.

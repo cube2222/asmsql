@@ -1,7 +1,7 @@
 //! Results of queries.
 
 use crate::{JoinedRows, Note, Result, Type, Zone, kernels::Compiled, limit::QueryMemory, text::Texts};
-use compiler::{ColumnType, ConstantText, Expr, IntervalKind, OutputColumn, StructFields, Text, intervals, large, lists::{List, quoted, write_list, write_quoted}, parts_of_interval, unsigned, write_interval, write_value};
+use compiler::{ColumnType, ConstantText, Expr, IntervalKind, OutputColumn, StructFields, Text, intervals, large, lists::{Item, List, quoted, values_of, write_list, write_quoted}, parts_of_interval, unsigned, write_interval, write_value};
 use std::{any::Any, fmt, ops::Range, sync::Arc};
 
 #[derive(Debug)]
@@ -215,35 +215,84 @@ impl Rows {
 }
 
 /// A value of a row, which has these columns. `None` for null.
-fn value_of<'a>(row: &'a [i64], columns: &'a [OutputColumn], ty: Type) -> Option<Value<'a>> {
-    // Its type can also say that it's a decimal that needs more than 64 bits, which doesn't matter for a struct.
-    let OutputColumn { value, present, ty: stored } = columns[0];
-    let ty = if ty.is_composite() { ty } else { stored };
-    present.is_none_or(|present| row[present] == 1).then(|| match ty {
-        Type::Struct(of) => Value::Struct(Struct { of, row, columns: &columns[1..] }),
-        _ if ty.is_text() => Value::of_bytes(unsafe { (*row[value..].as_ptr().cast::<Text>()).bytes() }, ty),
-        _ => Value::new(row[value], ty),
+fn value_of<'a>(row: &'a [i64], columns: &[OutputColumn], ty: Type) -> Option<Value<'a>> {
+    let part = |column: &OutputColumn| {
+        let is_there = column.present.is_none_or(|present| row[present] == 1);
+        let text = || Item::Bytes(unsafe { (*row[column.value..].as_ptr().cast::<Text>()).bytes() });
+        (column.ty, is_there.then(|| if column.ty.is_text() { text() } else { Item::Number(row[column.value]) }))
+    };
+    // Its own type can also say that it's a decimal that needs more than 64 bits.
+    if ty.is_composite() { put_together(ty, &columns.iter().map(part).collect::<Vec<_>>()) } else { single(part(&columns[0])) }
+}
+
+/// What a value has in one of its [columns](Type::stored_types), with the type of that.
+type Part<'a> = (Type, Option<Item<'a>>);
+
+fn single((ty, item): Part) -> Option<Value> {
+    item.map(|item| match item {
+        Item::Number(number) => Value::new(number, ty),
+        Item::Bytes(bytes) => Value::of_bytes(bytes, ty),
     })
 }
 
-/// A struct in a row of a result.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// The value that has these parts.
+fn put_together<'a>(ty: Type, parts: &[Part<'a>]) -> Option<Value<'a>> {
+    match ty {
+        Type::Struct(of) => parts[0].1.map(|_| Value::Struct(Struct { of, parts: parts[1..].to_vec() })),
+        Type::List(of) if of.is_composite() => parts[0].1.map(|_| {
+            // Only broken files can have lists of different lengths. Whatever isn't there is null.
+            let list = |(ty, item): &Part<'a>| (values_of(*ty).expect("it's in a list"), if let Some(Item::Bytes(bytes)) = item { bytes } else { &[][..] });
+            Value::Structs(Structs { of: *of, lists: parts.iter().map(list).map(|(of, bytes)| (of, List::new(of, bytes))).collect() })
+        }),
+        _ => single(parts[0]),
+    }
+}
+
+/// A struct in a result.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Struct<'a> {
     of: &'static StructFields,
-    row: &'a [i64],
     /// Those of its fields.
-    columns: &'a [OutputColumn],
+    parts: Vec<Part<'a>>,
 }
 
 impl<'a> Struct<'a> {
     /// The names and values of its fields. In a row without names, they are empty.
-    pub fn fields(self) -> impl Iterator<Item = (&'static str, Option<Value<'a>>)> {
-        let mut columns = self.columns;
+    pub fn fields(&self) -> impl Iterator<Item = (&'static str, Option<Value<'a>>)> {
+        let mut parts = &self.parts[..];
         self.of.fields.iter().map(move |(name, ty)| {
-            let (own, others) = columns.split_at(ty.stored_types().len());
-            columns = others;
-            (&name[..], value_of(self.row, own, *ty))
+            let (own, others) = parts.split_at(ty.stored_types().len());
+            parts = others;
+            (&name[..], put_together(*ty, own))
         })
+    }
+}
+
+/// A list with structs in it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Structs<'a> {
+    of: Type,
+    /// One for each part of a value, with its type.
+    lists: Vec<(Type, List<'a>)>,
+}
+
+impl<'a> Structs<'a> {
+    pub fn iter(&self) -> impl Iterator<Item = Option<Value<'a>>> {
+        (0..self.lists[0].1.len()).map(|number| put_together(self.of, &self.lists.iter().map(|(ty, list)| (*ty, list.get(number))).collect::<Vec<_>>()))
+    }
+}
+
+impl fmt::Display for Structs<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("[")?;
+        for (number, value) in self.iter().enumerate() {
+            f.write_str(if number > 0 { ", " } else { "" })?;
+            match value {
+                None => f.write_str("NULL")?,
+                Some(value) => value.fmt(f)?,
+            }
+        }
+        f.write_str("]")
     }
 }
 
@@ -263,12 +312,16 @@ impl fmt::Display for Struct<'_> {
                 Some(value) => write_quoted(f, &value.to_string())?,
             }
         }
-        f.write_str(if have_names { "}" } else { ")" })
+        f.write_str(match self.of.fields.len() {
+            _ if have_names => "}",
+            1 => ",)",
+            _ => ")",
+        })
     }
 }
 
 /// A value of a result. Prints as in DuckDB, but decimals always have a digit before the point.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Value<'a> {
     Boolean(bool),
     Integer(i64),
@@ -296,6 +349,7 @@ pub enum Value<'a> {
     Text(&'a [u8]),
     List(List<'a>),
     Struct(Struct<'a>),
+    Structs(Structs<'a>),
 }
 
 impl<'a> Value<'a> {
@@ -336,6 +390,8 @@ impl<'a> Value<'a> {
 impl fmt::Display for Value<'_> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let (number, ty) = match *self {
+            Value::Struct(ref of) => return of.fmt(f),
+            Value::Structs(ref list) => return list.fmt(f),
             Value::Boolean(value) => (value as i64, Type::Boolean),
             Value::Integer(value) => (value, Type::Int64),
             Value::Unsigned(value) => return write!(f, "{value}"),
@@ -352,7 +408,6 @@ impl fmt::Display for Value<'_> {
             Value::Float64(value) => (value.to_bits() as i64, Type::Float64),
             Value::Text(text) => return f.write_str(&String::from_utf8_lossy(text)),
             Value::List(list) => return write_list(f, list),
-            Value::Struct(of) => return of.fmt(f),
             Value::LargeDecimal(number, scale) => return large::write(f, number, scale),
         };
         write_value(f, number, ty)

@@ -19,6 +19,7 @@
 use super::{
     column::{ColumnReader, NestedPage},
     metadata::{ListLevels, Nesting},
+    present::PresentValues,
     runs::bits_at,
     strings::{BatchMemory, MOST_IN_BATCH},
     text::{Loaded, LoadedBuffers, TextReader, outputs_of},
@@ -58,13 +59,14 @@ pub struct ListReader<'a> {
 
 impl<'a> ListReader<'a> {
     /// `ty` is the type of the lists, and `values` reads what's in the innermost ones. The outputs are columns of the query, by number. If they only have to know
-    /// whether there's a certain text, `values` returns 1 for each of these, and otherwise 0.
-    pub fn new(ty: Type, nesting: &Nesting, values: Values<'a>, buffers: &'a mut ListBuffers, needs: Needs, kernels: &'a TextKernels<'a>, outputs: &[usize], memory: &'a ReadMemory<'a>) -> Self {
+    /// whether there's a certain text, `values` returns 1 for each of these, and otherwise 0. `largest` are the largest levels of both kinds that the column can have.
+    pub fn new(ty: Type, nesting: &Nesting, largest: [u8; 2], values: Values<'a>, buffers: &'a mut ListBuffers, needs: Needs, kernels: &'a TextKernels<'a>, outputs: &[usize], memory: &'a ReadMemory<'a>) -> Self {
         let ListBuffers { levels, nests, rows, dictionary, loaded } = buffers;
         nests.resize_with(nesting.lists.len(), NestBuffers::default);
-        let widths = [nesting.lists.len() as u8, nesting.value].map(|largest| (u8::BITS - largest.leading_zeros()) as usize);
+        let widths = largest.map(|largest| (u8::BITS - largest.leading_zeros()) as usize);
+        let depth = nesting.lists.len() as u8;
         let only_levels = needs == Needs::Count;
-        let mut source = Source::File(FileValues { values, level: nesting.value, buffers: levels, widths, levels: [&[]; 2].map(|levels| Levels::new(levels, 1)), left: 0, only_levels });
+        let mut source = Source::File(FileValues { values, level: nesting.value, buffers: levels, widths, levels: [&[]; 2].map(|levels| Levels::new(levels, 1)), left: 0, only_levels, depth: Some(depth).filter(|_| largest[0] > depth) });
         let types = std::iter::successors(values_of(ty), |ty| values_of(*ty));
         let nests: Vec<_> = types.zip(&nesting.lists).zip(nests).enumerate().collect();
         // From the innermost one.
@@ -141,6 +143,8 @@ impl<'a> ListReader<'a> {
 pub enum Values<'a> {
     Numbers(Box<ColumnReader<'a>>),
     Text(Box<TextReader<'a>>),
+    /// Structs, of which it only matters that they are there.
+    Present(Box<PresentValues<'a>>),
 }
 
 impl<'a> Values<'a> {
@@ -148,6 +152,7 @@ impl<'a> Values<'a> {
         match self {
             Values::Numbers(reader) => reader.next_nested(levels, only_levels),
             Values::Text(reader) => reader.next_nested(levels, only_levels),
+            Values::Present(reader) => reader.next_page(levels),
         }
     }
 
@@ -155,6 +160,7 @@ impl<'a> Values<'a> {
         match self {
             Values::Numbers(reader) => reader.skip(count),
             Values::Text(reader) => reader.skip(count),
+            Values::Present(_) => {}
         }
     }
 
@@ -165,6 +171,7 @@ impl<'a> Values<'a> {
                 reader.load(count, None, true);
                 reader.output(0, None)?.values
             }
+            Values::Present(reader) => reader.read(),
         })
     }
 }
@@ -182,6 +189,18 @@ impl Entries {
         self.texts.clear();
         self.levels.iter_mut().for_each(Vec::clear);
     }
+}
+
+/// Leaves out what comes after the first value of a list that's deeper than this many others. Returns how many entries are left.
+fn without_deeper([repetition, definition]: &mut [Vec<u8>; 2], depth: u8) -> usize {
+    let mut count = 0;
+    for entry in 0..repetition.len() {
+        (repetition[count], definition[count]) = (repetition[entry], definition[entry]);
+        count += (repetition[entry] <= depth) as usize;
+    }
+    repetition.truncate(count);
+    definition.truncate(count);
+    count
 }
 
 /// Finds out which levels are at least this large, as a bit for each of them. Returns how many that is.
@@ -219,6 +238,8 @@ struct FileValues<'a> {
     buffers: &'a mut [Buffer<u8>; 2],
     /// Whether nobody needs any values.
     only_levels: bool,
+    /// How many lists the values are in, if there are others in them that don't matter here.
+    depth: Option<u8>,
 }
 
 /// Up to 2,048 entries that a [`Source`] has at the moment.
@@ -314,14 +335,19 @@ impl Source<'_> {
                     file.values.skip(chunk.present);
                 }
                 (chunk.count, chunk.present) = (0, 0);
-                while file.left == 0 {
-                    let Some(NestedPage { values, levels }) = file.values.next_page(file.buffers, file.only_levels) else { return Ok(false) };
-                    file.levels = from_fn(|kind| Levels::new(levels[kind], file.widths[kind]));
-                    file.left = values;
+                while chunk.count == 0 {
+                    while file.left == 0 {
+                        let Some(NestedPage { values, levels }) = file.values.next_page(file.buffers, file.only_levels) else { return Ok(false) };
+                        file.levels = from_fn(|kind| Levels::new(levels[kind], file.widths[kind]));
+                        file.left = values;
+                    }
+                    chunk.count = file.left.min(BATCH);
+                    file.left -= chunk.count;
+                    file.levels.iter_mut().zip(&mut chunk.entries.levels).for_each(|(levels, to)| levels.read(chunk.count, to));
+                    if let Some(depth) = file.depth {
+                        chunk.count = without_deeper(&mut chunk.entries.levels, depth);
+                    }
                 }
-                chunk.count = file.left.min(BATCH);
-                file.left -= chunk.count;
-                file.levels.iter_mut().zip(&mut chunk.entries.levels).for_each(|(levels, to)| levels.read(chunk.count, to));
                 file.level
             }
             Source::Lists(nest) => {

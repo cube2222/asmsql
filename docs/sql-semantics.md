@@ -500,7 +500,9 @@ PostgreSQL's rows have no names, as in `ROW(1, 'x')`, unless a type was created 
 | `ROW(1, 'x')` as JSON | `{"f1":1,"f2":"x"}` | `[1,"x"]` | - | `[1,"x"]` |
 | Printed | `(1,x)` | `{'a': 1, 'b': x}`, and `(1, x)` without names | `{a: 1, b: x}` | Like DuckDB |
 
-- **We follow DuckDB in everything.** `a.b.c` is a column of the table `a` if there is one, and otherwise a field of the column `a`.
+- **We follow DuckDB in everything else.** `a.b.c` is a column of the table `a` if there is one, and otherwise a field of the column `a`.
+- **`unnest` of a list of structs** has a single column with the struct, as in DuckDB. In PostgreSQL, it has a column for each field, and that's `unnest(items, recursive := true)` in `SELECT` with DuckDB and us.
+- **JSON to a struct,** such as `j::STRUCT(a INTEGER, b VARCHAR)[]`: a field that isn't there is null. In DuckDB 2.0.1, it's an error.
 
 ## Series
 

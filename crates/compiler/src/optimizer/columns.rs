@@ -1,7 +1,7 @@
 //! Removes the columns and aggregates that nobody needs, so that they are neither read nor calculated.
 
 use super::Planner;
-use crate::{Aggregate, Expr, ExprKind, FirstOfEach, Origin, Plan, Query, Side, Type, WindowFunction, plan::columns_of_keys};
+use crate::{Added, Aggregate, Expr, ExprKind, FirstOfEach, Origin, Plan, Query, Side, Type, WindowFunction, plan::columns_of_keys};
 use std::collections::BTreeSet;
 
 impl Planner<'_> {
@@ -18,7 +18,15 @@ impl Planner<'_> {
         for (columns, (origin, _)) in query.plan.columns_of_tables().into_iter().zip(query.plan.tables_mut()) {
             let sides: Vec<&mut Side> = match origin {
                 Origin::Union { sides, .. } => sides.iter_mut().collect(),
-                Origin::Unnested(of) => vec![&mut of.side],
+                Origin::Unnested(of) => {
+                    let first = columns.start + of.side.columns.len();
+                    let kept = of.needed_lists(|list| needed.contains(&(first + list)));
+                    for (_, list) in of.lists.iter_mut().enumerate().filter(|(list, _)| of.added == Added::Lists && !kept.contains(list)) {
+                        is_better |= list.kind != ExprKind::Null;
+                        *list = Expr::null(list.ty);
+                    }
+                    vec![&mut of.side]
+                }
                 _ => continue,
             };
             for column in sides.into_iter().flat_map(|side| side.columns.iter_mut().zip(columns.clone())).filter(|(_, number)| !needed.contains(number)).map(|(column, _)| column) {

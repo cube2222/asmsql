@@ -149,6 +149,40 @@ fn check_table(seed: u64) {
         check_rows(&engine, &format!("SELECT id, {first}, {second} IS NULL FROM t WHERE ({condition}) AND {second} IS NULL"), &ids, &[&|row| of(one, row), &|_| Some("true".into())]);
     }
 
+    // The structs of a list as rows, and some of their fields.
+    for field in &fields {
+        let Node::Lists { lists, values } = field.node else { continue };
+        let Node::Structs { fields: inner, .. } = &**values else { continue };
+        let ((a, first), (b, second)) = (random.pick(inner), random.pick(inner));
+        let list = |row: &usize| if field.is_missing(*row) { None } else { lists[*row].clone() };
+        let entries = all.iter().flat_map(|row| list(row).into_iter().flatten().map(|entry| (*row, entry)));
+        let part = |node: &Node, entry: usize| if values.is_null(entry) { None } else { node.text(entry) };
+        let expected: Vec<Vec<Option<String>>> = entries.map(|(row, entry)| vec![Some(row.to_string()), part(first, entry), part(second, entry), Some(values.is_null(entry).to_string())]).collect();
+        let path = field.sql(&mut random);
+        let sql = format!("SELECT id, u.\"{a}\", u.\"{b}\", u IS NULL FROM t, unnest({path}) AS x(u)");
+        let result = engine.query(&sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+        let found: Vec<Vec<Option<String>>> = result.rows.iter().map(|row| row.map(text).collect()).collect();
+        assert!(found == expected, "{sql}: {:?}", found.iter().zip(&expected).find(|(found, expected)| found != expected));
+        let sql = format!("SELECT count(*), count(u), count(u.\"{a}\") FROM t, unnest({path}) AS x(u)");
+        let count = |column: usize, of: &str| expected.iter().filter(|row| row[column].as_deref().is_some_and(|text| of.is_empty() || text == of)).count();
+        let counts = [expected.len(), count(3, "false"), count(1, "")].map(|count| Some(count.to_string()));
+        let result = engine.query(&sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+        assert_eq!(result.rows.iter().next().unwrap().map(text).collect::<Vec<_>>(), counts, "{sql}");
+        let nth = |row: usize, number: usize| list(&row).and_then(|mut list| list.nth(number)).and_then(|entry| part(first, entry));
+        let last = |row: usize| list(&row).and_then(|list| list.last()).and_then(|entry| part(second, entry));
+        let len = |row: usize| list(&row).map(|list| list.len().to_string());
+        // The same with functions of the whole list.
+        let written = |node: &Node, entries: Vec<usize>| {
+            let values: Vec<String> = entries.into_iter().map(|entry| if values.is_null(entry) { "NULL".into() } else { node.text_within(entry, false) }).collect();
+            format!("[{}]", values.join(", "))
+        };
+        let of_first = |row: usize| list(&row).map(|list| written(first, list.collect()));
+        let of_second = |row: usize| list(&row).map(|list| written(second, list.filter(|entry| part(first, *entry).is_some()).collect()));
+        let lambdas = format!("SELECT id, list_transform({path}, lambda x: x.\"{a}\"), [x.\"{b}\" for x in {path} if x.\"{a}\" IS NOT NULL] FROM t");
+        check_rows(&engine, &lambdas, &all, &[&of_first, &of_second]);
+        check_rows(&engine, &format!("SELECT id, len({path}), {path}[2].\"{a}\", {path}[-1].\"{b}\" FROM t"), &all, &[&len, &|row| nth(row, 1), &last]);
+    }
+
     // The same from a file that we've written.
     let copied = directory.0.join("copied.parquet");
     let options = format!("(ROW_GROUP_SIZE {}, COMPRESSION {}, PARQUET_VERSION {})", random.pick(&[100, 1000, 122_880]), random.pick(&["snappy", "none", "zstd"]), random.pick(&["v1", "v2"]));
@@ -163,6 +197,10 @@ fn check_table(seed: u64) {
 
     // The same rows as in groups of the whole structs.
     for (column, texts) in table.nested.iter().zip(&texts) {
+        // Groups can't have more keys that can be null.
+        if column.node.count_parts() > 31 {
+            continue;
+        }
         let mut expected: HashMap<&Option<String>, usize> = HashMap::new();
         texts.iter().for_each(|text| *expected.entry(text).or_default() += 1);
         for sql in [format!("SELECT {0}, count(*) FROM t GROUP BY {0}", column.name), format!("SELECT {0}, count(*) FROM (SELECT {0}, id FROM t LIMIT 1000000) AS q GROUP BY ALL", column.name)] {

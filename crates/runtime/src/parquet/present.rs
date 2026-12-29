@@ -2,7 +2,7 @@
 //! those of one of them.
 
 use super::{
-    column::Opening,
+    column::{NestedPage, Opening},
     content::PageBuffer,
     lists::Levels as NestedLevels,
     metadata::Page,
@@ -54,6 +54,32 @@ enum OpenPage<'a> {
 
 /// A struct that's there is true.
 static VALUES: [i32; BATCH + ROWS_PER_STEP] = [1; BATCH + ROWS_PER_STEP];
+
+/// The same for structs in lists. A [`ListReader`](super::lists::ListReader) finds out from the levels where these are, so there's nothing to read but the levels.
+pub struct PresentValues<'a> {
+    pages: Pages<'a>,
+    page: &'a mut PageBuffer,
+    memory: &'a ReadMemory<'a>,
+}
+
+impl<'a> PresentValues<'a> {
+    pub fn new(pages: Vec<Page<'a>>, buffers: &'a mut PresentBuffers, memory: &'a ReadMemory<'a>) -> Self {
+        let mut pages = Pages::new(pages, &mut buffers.ahead, memory);
+        pages.dictionary();
+        PresentValues { pages, page: &mut buffers.page, memory }
+    }
+
+    pub fn next_page(&mut self, levels: &mut [Buffer<u8>; 2]) -> Option<NestedPage<'a>> {
+        let page = self.pages.next_if_any(self.page)?;
+        let (levels, _) = page.open_nested(levels, Opening::InSteps, self.page, self.memory);
+        Some(NestedPage { values: page.values, levels })
+    }
+
+    /// Up to a whole batch.
+    pub fn read(&self) -> *const u8 {
+        VALUES.as_ptr().cast()
+    }
+}
 
 impl<'a> PresentReader<'a> {
     /// If the struct can't be null, this doesn't look at the pages.

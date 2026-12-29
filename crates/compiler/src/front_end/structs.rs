@@ -251,6 +251,23 @@ pub fn as_columns(value: Expr) -> Columns {
     Columns { supported: supported.collect(), unsupported, hidden: vec![] }
 }
 
+/// The same for the structs in it as well, up to this many levels.
+pub fn all_columns(value: Expr, levels: usize) -> Columns {
+    let mut all = Columns::default();
+    let Columns { supported, unsupported, .. } = as_columns(value);
+    all.unsupported = unsupported;
+    for column in supported {
+        if levels > 1 && fields_of(column.expr.ty).is_some() {
+            let Columns { supported, unsupported, .. } = all_columns(column.expr, levels - 1);
+            all.supported.extend(supported);
+            all.unsupported.extend(unsupported);
+        } else {
+            all.supported.push(column);
+        }
+    }
+    all
+}
+
 // ---- Several structs ----
 
 /// Gives structs the same fields, where a name can be missing in some of them. `alike` does the same for the values of a field. All others have to be null, or missing.
@@ -359,28 +376,19 @@ pub fn of_json(value: Expr, to: &StructFields, or_null: bool) -> Result<Expr> {
 
 // ---- Comparing ----
 
-/// Two values for each of the columns.
-fn both(left: Expr, right: Expr) -> Result<Vec<(Expr, Expr)>> {
+/// As in DuckDB, nulls in the same field are equal, and come after everything else. Only without one of the values, the result is null. These can also be lists of structs.
+pub fn compare(op: Comparison, left: Expr, right: Expr) -> Result<Expr> {
     let mut both = types::alternatives(vec![Some(left), Some(right)])?.into_iter();
     let (left, right) = (both.next().expect("there are two"), both.next().expect("there are two"));
-    Ok(left.stored().into_iter().zip(right.stored()).collect())
-}
-
-/// As in DuckDB, nulls in the same field are equal, and come after everything else. Only without one of the structs, the result is null.
-pub fn compare(op: Comparison, left: Expr, right: Expr) -> Result<Expr> {
-    if !matches!(op, Comparison::Eq | Comparison::Ne) {
-        [&left, &right].into_iter().try_for_each(|side| check_order(side.ty))?;
-    }
-    let mut columns = both(left, right)?.into_iter();
-    let (left, right) = columns.next().expect("whether they are there");
-    let columns: Vec<(Expr, Expr)> = columns.collect();
+    let is_missing = [&left, &right].into_iter().map(|side| side.clone().stored().swap_remove(0)).filter(|first| types::constant(first) != Some(1)).map(Expr::is_null).reduce(types::or);
+    let columns = |by: &dyn Fn(Expr) -> Result<Vec<Expr>>| -> Result<Vec<(Expr, Expr)>> { Ok(by(left.clone())?.into_iter().zip(by(right.clone())?).collect()) };
+    let same = || columns(&|side| Ok(side.stored()));
     let holds = match op {
-        Comparison::Eq => certain(are_same(columns)?),
-        Comparison::Ne => certain(are_same(columns)?).negated(),
-        Comparison::Lt | Comparison::Le => is_before(columns, op == Comparison::Le)?,
-        Comparison::Gt | Comparison::Ge => is_before(columns.into_iter().map(|(left, right)| (right, left)).collect(), op == Comparison::Ge)?,
+        Comparison::Eq => certain(are_same(same()?)?),
+        Comparison::Ne => certain(are_same(same()?)?).negated(),
+        Comparison::Lt | Comparison::Le => is_before(columns(&order_columns)?, op == Comparison::Le)?,
+        Comparison::Gt | Comparison::Ge => is_before(columns(&order_columns)?.into_iter().map(|(left, right)| (right, left)).collect(), op == Comparison::Ge)?,
     };
-    let is_missing = [left, right].into_iter().filter(|side| types::constant(side) != Some(1)).map(Expr::is_null).reduce(types::or);
     Ok(is_missing.map_or(holds.clone(), |is_missing| Expr::case_if_needed(is_missing, Expr::null(Type::Boolean), holds)))
 }
 
@@ -421,26 +429,32 @@ pub fn extreme(largest: bool, left: Expr, right: Expr) -> Result<Expr> {
     Ok(Expr::case_if_needed(is_left, left, right))
 }
 
-/// The columns of a list with structs say nothing about its order on their own.
-fn check_order(ty: Type) -> Result<()> {
-    match ty {
-        Type::Struct(of) => of.fields.iter().try_for_each(|(_, ty)| check_order(*ty)),
-        ty if ty.is_composite() => unsupported(format!("the order of {ty}")),
-        _ => check_key(ty),
+/// The columns that decide about the order of a struct, one after the other. For a list of structs, those of all values would have to take turns, so it's a [text](lists::order_key).
+pub fn order_columns(value: Expr) -> Result<Vec<Expr>> {
+    match value.ty {
+        Type::Struct(_) => {
+            let (is_there, fields) = all_fields(value)?;
+            let fields = fields.into_iter().map(|(_, field)| order_columns(field)).collect::<Result<Vec<_>>>()?;
+            Ok([is_there].into_iter().chain(fields.concat()).collect())
+        }
+        ty if value.is_composite() => {
+            check(ty)?;
+            let is_missing = value.clone().is_null();
+            Ok(vec![Expr::case_if_needed(is_missing, Expr::null(Type::Text), lists::order_key(value)?)])
+        }
+        ty => check_key(ty).map(|()| vec![value]),
     }
 }
 
 /// The keys that a value is sorted by.
 pub fn sort_keys(value: Expr, descending: bool, nulls_first: bool) -> Result<Vec<SortKey>> {
-    check_order(value.ty)?;
-    if !value.is_composite() {
-        return Ok(vec![SortKey { expr: lists::in_order(value), descending, nulls_first }]);
-    }
-    check(value.ty)?;
-    let mut columns = value.stored().into_iter();
-    let first = columns.next().filter(|is_there| types::constant(is_there).is_none()).map(|expr| SortKey { expr, descending, nulls_first });
+    let is_struct = fields_of(value.ty).is_some();
+    let columns = order_columns(value)?.into_iter().enumerate();
+    // Whether a struct is there may be clear already.
+    let columns = columns.filter(|(number, column)| !(is_struct && *number == 0 && types::constant(column).is_some()));
     // Within a struct, null is the largest value.
-    Ok(first.into_iter().chain(columns.map(|column| SortKey { expr: lists::in_order(column), descending, nulls_first: descending })).collect())
+    let key = |(number, column): (usize, Expr)| SortKey { expr: lists::in_order(column), descending, nulls_first: if number == 0 { nulls_first } else { descending } };
+    Ok(columns.map(key).collect())
 }
 
 // ---- As a single value ----
@@ -509,6 +523,11 @@ impl Parts {
 pub fn as_text(value: Expr) -> Result<Expr> {
     let have_names = fields_of(value.ty).expect("it's a struct").have_names();
     let (is_there, fields) = all_fields(value)?;
+    let end: &[u8] = match fields.len() {
+        _ if have_names => b"}",
+        1 => b",)",
+        _ => b")",
+    };
     let mut parts = vec![];
     for (number, (name, value)) in fields.into_iter().enumerate() {
         let start = match (have_names, number) {
@@ -522,7 +541,7 @@ pub fn as_text(value: Expr) -> Result<Expr> {
         let value = if value.ty == Type::Json { value.as_text(Type::Text) } else { value };
         parts.push(Expr::case_if_needed(is_missing, Expr::text(b"NULL"), lists::as_part(value)?));
     }
-    parts.push(Expr::text(if have_names { b"}" } else { b")" }));
+    parts.push(Expr::text(end));
     let text = types::concat(parts)?;
     Ok(if types::constant(&is_there) == Some(1) { text } else { Expr::case_if_needed(is_there.is_present(), text, Expr::null(Type::Text)) })
 }

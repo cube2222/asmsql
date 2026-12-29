@@ -651,6 +651,9 @@ fn output(item: &SelectItem, scope: &mut dyn Scope) -> Result<Columns> {
         SelectItem::ExprWithAlias { expr, alias } => (expr, alias.value.clone()),
         item => return if let Some(star) = Star::of(item)? { star.columns(scope) } else { unsupported(item) },
     };
+    if let Some(columns) = unnest::columns(expr, scope)? {
+        return Ok(columns);
+    }
     Ok(Columns { supported: vec![Output { expr: expression(expr, scope)?, name }], ..Columns::default() })
 }
 

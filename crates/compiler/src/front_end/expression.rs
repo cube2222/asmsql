@@ -1202,8 +1202,10 @@ enum ResultOf {
     UnsignedBits { are_opposite: bool },
     /// It's a [key](lists::sort_key_with_list) for a list with values of this type.
     SortKey(Type),
-    /// The same for what was [collected](lists::as_collected) for a list.
+    /// The same for what was [collected](lists::as_collected) for a list. If these are structs, there's a part for each of their columns.
     Items(Type),
+    /// The values are [packed](structs::packed) structs of this type.
+    PackedItems(Type),
     /// Everything between the brackets of an array or an object in JSON.
     Json { is_object: bool },
 }
@@ -1229,16 +1231,19 @@ impl Aggregates {
         if let ResultOf::Struct(parts) = self.result {
             return parts.value(&mut columns);
         }
+        if let ResultOf::Items(of) = self.result {
+            return Expr::each_stored(Type::list(of), &mut |ty| lists::of_items(columns.next().expect("there's one for each part"), lists::values_of(ty).expect("it's a list")));
+        }
         let value = columns.next().expect("there is one");
         match self.result {
-            ResultOf::Itself | ResultOf::Quantiles(_) | ResultOf::Interval { .. } | ResultOf::Struct(_) => value,
+            ResultOf::Itself | ResultOf::Quantiles(_) | ResultOf::Interval { .. } | ResultOf::Struct(_) | ResultOf::Items(_) => value,
             ResultOf::Stored { is_average } => unsigned::of_sum(value, columns.next().expect("there are two"), is_average),
             ResultOf::AverageOf(ty) => types::converted_float(value, ty),
             ResultOf::Correlation => pairs::limited(value),
             ResultOf::OppositeBits => opposite_bits(value),
             ResultOf::UnsignedBits { are_opposite } => unsigned::of_bits(if are_opposite { opposite_bits(value) } else { value }),
             ResultOf::SortKey(of) => lists::of_sort_key(value, of),
-            ResultOf::Items(of) => lists::of_items(value, of),
+            ResultOf::PackedItems(of) => lists::each_value(lists::of_items(value, Type::Text), of, &|packed| Ok(structs::unpacked(packed, of))).expect("it's always possible"),
             ResultOf::Json { is_object } => making_json::of_rows(value, is_object),
         }
     }
@@ -1254,11 +1259,13 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Sc
     let FunctionArguments::List(list) = &function.args else { return unsupported(expr) };
     let name = function.name.to_string().to_lowercase();
     if let Some(result) = Joins::named(&name) {
-        let (of, result) = text_of_rows(expr, function, list, result, scope)?;
-        // In a list, different values can have any order, unless there's one in the query. Texts come in the order of the table.
-        let is_any_order = matches!(result, ResultOf::Items(_)) && of.is_distinct && of.order.is_empty();
-        let aggregate = if is_any_order { Aggregate::Distinct(Box::new(Aggregate::Concat(Box::new(TextOfRows { is_distinct: false, ..of })))) } else { Aggregate::Concat(Box::new(of)) };
-        return Ok(Aggregates { parts: vec![aggregate], result });
+        let (texts, result) = text_of_rows(expr, function, list, result, scope)?;
+        let aggregate = |of: TextOfRows| {
+            // In a list, different values can have any order, unless there's one in the query. Texts come in the order of the table.
+            let is_any_order = matches!(result, ResultOf::Items(_) | ResultOf::PackedItems(_)) && of.is_distinct && of.order.is_empty();
+            if is_any_order { Aggregate::Distinct(Box::new(Aggregate::Concat(Box::new(TextOfRows { is_distinct: false, ..of })))) } else { Aggregate::Concat(Box::new(of)) }
+        };
+        return Ok(Aggregates { parts: texts.into_iter().map(aggregate).collect(), result });
     }
     if let Some(which) = Which::of(&name) {
         return best_rows::value(expr, function, list, which, scope).map(Aggregates::of_best);
@@ -1452,8 +1459,8 @@ pub fn is_joined(name: &str) -> bool {
     Joins::named(name).is_some()
 }
 
-/// The texts for these, also with `DISTINCT` and `ORDER BY`.
-fn text_of_rows(expr: &ast::Expr, function: &ast::Function, list: &ast::FunctionArgumentList, joins: Joins, scope: &mut dyn Scope) -> Result<(TextOfRows, ResultOf)> {
+/// The texts for these, also with `DISTINCT` and `ORDER BY`. For a list of structs, there are several, and all of them have the same order.
+fn text_of_rows(expr: &ast::Expr, function: &ast::Function, list: &ast::FunctionArgumentList, joins: Joins, scope: &mut dyn Scope) -> Result<(Vec<TextOfRows>, ResultOf)> {
     let (value, other) = match (&list.args[..], joins) {
         ([FunctionArg::Unnamed(FunctionArgExpr::Expr(value))], Joins::Values | Joins::Json) => (value, None),
         ([FunctionArg::Unnamed(FunctionArgExpr::Expr(value)), FunctionArg::Unnamed(FunctionArgExpr::Expr(other))], Joins::Texts | Joins::JsonWithKeys) => (value, Some(other)),
@@ -1463,10 +1470,14 @@ fn text_of_rows(expr: &ast::Expr, function: &ast::Function, list: &ast::Function
     };
     let (is_distinct, keys) = distinct_and_order(expr, function, list)?;
     let has_json = matches!(joins, Joins::Json | Joins::JsonWithKeys);
-    let value = if has_json { making_json::value(value, scope)? } else { expression(value, scope)? };
+    let mut value = if has_json { making_json::value(value, scope)? } else { expression(value, scope)? };
     if is_distinct && value.ty == intervals::PARTS {
         return unsupported(format!("`{expr}`, because intervals of the same length can look different"));
     }
+    if joins == Joins::Values {
+        structs::check(value.ty)?;
+    }
+    let mut more = vec![];
     let (text, separator, result) = match (joins, other) {
         (Joins::Texts, Some(separator)) => {
             let separator = match text(expr, separator, scope)?.kind {
@@ -1478,12 +1489,22 @@ fn text_of_rows(expr: &ast::Expr, function: &ast::Function, list: &ast::Function
         }
         (Joins::JsonWithKeys, Some(other)) => (making_json::member(value.clone(), making_json::value(other, scope)?)?, ConstantText::new(b","), ResultOf::Json { is_object: true }),
         (Joins::Json, _) => (making_json::part(value.clone())?, ConstantText::new(b","), ResultOf::Json { is_object: false }),
-        _ if value.is_composite() => return unsupported("lists of structs"),
+        _ if value.is_composite() && is_distinct => {
+            let of = value.ty;
+            value = structs::packed(value)?;
+            (lists::as_collected(value.clone()), ConstantText::new(b""), ResultOf::PackedItems(of))
+        }
+        _ if value.is_composite() => {
+            let mut columns = value.clone().stored().into_iter().map(lists::as_collected);
+            let first = columns.next().expect("that's whether it's there");
+            more.extend(columns);
+            (first, ConstantText::new(b""), ResultOf::Items(value.ty))
+        }
         _ => (lists::as_collected(value.clone()), ConstantText::new(b""), ResultOf::Items(value.ty)),
     };
     let filter = function.filter.as_ref().map(|filter| passes(filter, scope)).transpose()?;
-    let text = only_if(filter.as_ref(), text);
-    let value = lists::in_order(value);
+    let texts = [text].into_iter().chain(more).map(|text| only_if(filter.as_ref(), text));
+    let value = if value.is_composite() { value } else { lists::in_order(value) };
     let mut order: Vec<SortKey> = vec![];
     for ast::OrderByExpr { expr: key, options, .. } in keys {
         for key in sort_keys(expression(key, scope)?, options)? {
@@ -1496,5 +1517,5 @@ fn text_of_rows(expr: &ast::Expr, function: &ast::Function, list: &ast::Function
             }
         }
     }
-    Ok((TextOfRows { text, separator, is_distinct, order }, result))
+    Ok((texts.map(|text| TextOfRows { text, separator: separator.clone(), is_distinct, order: order.clone() }).collect(), result))
 }

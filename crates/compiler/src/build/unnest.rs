@@ -10,15 +10,15 @@ pub struct UnnestScan {
     pub scan: Scan,
     /// For each column of the other scan, where it comes from. `None` for those that are calculated from others there.
     pub columns: Vec<Option<UnnestColumn>>,
-    /// The position of each list in the scan, or of the numbers that a series is made from.
-    pub lists: Vec<usize>,
+    /// The lists that are needed, each with its number and its position in the scan. Or the numbers that a series is made from.
+    pub lists: Vec<(usize, usize)>,
 }
 
 #[derive(Debug, PartialEq)]
 pub enum UnnestColumn {
     /// The position of a column in the scan below. Functions of text are calculated there, only once for each row.
     Row(usize),
-    /// A value of the list with this number.
+    /// A value of one of the lists, by its place among those that are needed.
     Item(usize),
     /// The number of the value in its list, counted from 1.
     Place,
@@ -28,7 +28,10 @@ impl UnnestScan {
     pub fn new(scan: &Scan, of: &Unnested, facts: &Facts) -> UnnestScan {
         let mut table = Table::new(facts, None);
         let rows = of.side.columns.len();
-        let items = if of.added == Added::Lists { of.lists.len() } else { 1 };
+        let is_of_lists = of.added == Added::Lists;
+        let items = if is_of_lists { of.lists.len() } else { 1 };
+        let read = |list: usize| scan.columns.iter().any(|column| !column.is_calculated(&scan.columns) && column.number == rows + list);
+        let needed: Vec<usize> = if is_of_lists { of.needed_lists(read) } else { (0..of.added.needed(of.lists.len())).collect() };
         let columns = scan.columns.iter().map(|column| {
             if column.is_calculated(&scan.columns) {
                 return None;
@@ -41,12 +44,13 @@ impl UnnestScan {
                     let value = Expr::column(column.number, facts.columns[column.number].ty);
                     UnnestColumn::Row(table.column(&functions.into_iter().rev().fold(value, |value, function| Expr::of_text(function, value))))
                 }
+                Some(number) if number < items && is_of_lists => UnnestColumn::Item(needed.iter().position(|list| *list == number).expect("it's needed")),
                 Some(number) if number < items => UnnestColumn::Item(number),
                 Some(_) => UnnestColumn::Place,
             })
         });
         let columns = columns.collect();
-        let lists = of.lists.iter().take(of.added.needed(of.lists.len())).enumerate().map(|(number, list)| table.column(&Expr::column(rows + number, list.ty))).collect();
+        let lists = needed.iter().map(|number| (*number, table.column(&Expr::column(rows + number, of.lists[*number].ty)))).collect();
         // Nothing can say how many rows are enough, because each of them can have any number of values.
         let per_row = of.facts(facts).estimated_rows.0 / facts.estimated_rows.0.max(1);
         let mut below = Scan { can_end_early: scan.can_end_early, per_row: per_row.max(1), ..table.scan() };

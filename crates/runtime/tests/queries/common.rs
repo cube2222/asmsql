@@ -982,7 +982,7 @@ pub fn check_any_order(query: &str, ours: &runtime::QueryResult, expected: &[Row
     let floats = floats(ours);
     let cell = |value: &Option<Value>| match value {
         Some(Value::Integer(value)) => Some(Cell::Number(*value as i128)),
-        other => other.map(|value| Cell::parse(&value.to_string())),
+        other => other.as_ref().map(|value| Cell::parse(&value.to_string())),
     };
     let rows = rows.iter().map(|row| split(row.iter().map(cell).collect(), &floats));
     let expected = expected.iter().map(|row| split(printed_again(row, &floats), &floats));

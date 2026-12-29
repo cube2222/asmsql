@@ -3,7 +3,7 @@
 
 use crate::{
     Result, Table,
-    batch::{Columns, ListValues, Picked},
+    batch::{Columns, Picked},
     sink::{BATCH, Sink},
 };
 use compiler::{ColumnBatch, ColumnType, Facts, PLACES_IN_MORSEL, PipelineColumn, ROWS_PER_STEP};
@@ -150,8 +150,8 @@ impl Columns for ChosenBatch<'_> {
         self.columns.some(column, &self.some, are_last)
     }
 
-    fn list_values(&mut self, _: usize, _: Option<&mut [u32]>) -> Result<Option<ListValues>> {
+    fn has_list_values(&self, _: usize) -> bool {
         // These would be the ones of all rows.
-        Ok(None)
+        false
     }
 }

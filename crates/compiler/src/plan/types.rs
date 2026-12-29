@@ -162,10 +162,11 @@ impl Type {
     }
 
     /// The types of the columns that a value has in a query. A struct has one that says whether it's there, which is true or null, and then those of its fields. If
-    /// it isn't there, all of them are null.
+    /// it isn't there, all of them are null. A list of structs is a list for each of these, and all of them have the same length.
     pub fn stored_types(self) -> Vec<Type> {
         match self {
             Type::Struct(fields) => [Type::Boolean].into_iter().chain(fields.fields.iter().flat_map(|(_, ty)| ty.stored_types())).collect(),
+            Type::List(of) if of.is_composite() => of.stored_types().into_iter().map(Type::list).collect(),
             _ => vec![self],
         }
     }

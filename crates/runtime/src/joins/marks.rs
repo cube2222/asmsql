@@ -224,7 +224,7 @@ impl<'a> Worker<'a> {
             self.keys.push(*key);
         }
         let mut checker = self.checker.take().expect("there's something to check");
-        let mut scanned = Combinations { count: self.rows.len(), scanned: Some(std::mem::take(&mut self.rows)), rows: vec![vec![]], without_scanned: false };
+        let mut scanned = Combinations { count: self.rows.len(), scanned: Some(std::mem::take(&mut self.rows)), rows: vec![vec![]], ..Combinations::default() };
         let own_keys = std::mem::take(&mut self.keys);
         let in_range = checker.candidates(&mut |position| self.batch.column(source, position), &scanned, &own_keys)?;
         let (keys, starts) = in_range.as_ref().map_or((&own_keys[..], table.starts()), |found| (&found.keys[..], Some(&found.starts[..])));

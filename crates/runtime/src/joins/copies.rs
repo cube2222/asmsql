@@ -21,7 +21,7 @@ use crate::{
     schedule::Stop,
     sink::{NO_STATE, Sink},
 };
-use compiler::{CopiedLink, LastStage};
+use compiler::{CopiedLink, LastStage, RunningStage};
 use std::{
     slice::from_raw_parts,
     sync::atomic::{AtomicUsize, Ordering::Relaxed},
@@ -53,8 +53,8 @@ struct Branch<'a> {
     keeps_all: bool,
     /// Whether several matches are an error.
     is_single: bool,
-    /// If only one of the matches is needed, whether that's the last one.
-    only_one: Option<bool>,
+    /// If only the ends of the range are needed, which ones these are.
+    running: Option<RunningStage>,
 }
 
 /// Where the number of the key is that matches in a table.
@@ -95,8 +95,8 @@ impl<'a> Copies<'a> {
             let link = links.iter().find(|link| link.table == *table);
             let check = link.and_then(|link| link.condition.as_ref()).map(|condition| Check::new(condition, find(stored, *table), scan, &tables[..=i], stored, options, memory)).transpose()?;
             let (keeps_all, is_single) = link.map_or((false, false), |CopiedLink { keeps_all, is_single, .. }| (*keeps_all, *is_single));
-            let only_one = running.filter(|running| running.table == *table).map(|running| running.descending);
-            Ok(Branch { table: find(stored, *table), first, check, keeps_all, is_single, only_one })
+            let running = running.filter(|running| running.table == *table);
+            Ok(Branch { table: find(stored, *table), first, check, keeps_all, is_single, running })
         };
         let branches = tables.iter().zip(firsts).enumerate().map(branch).collect::<Result<Vec<Branch>>>()?;
         let sources = Sources::new(sources, functions, scan.columns.len(), &tables, stored, memory)?;
@@ -134,8 +134,9 @@ pub struct Worker<'a, S> {
 }
 
 struct BranchBuffers<'a> {
-    /// The numbers of the keys that the combinations match.
+    /// The numbers of the keys that the combinations match. If only a part of the rows can match, these are other ones, and this has the first ones.
     keys: Vec<u32>,
+    whole: Vec<u32>,
     matches: Matches,
     checker: Option<Checker<'a>>,
     /// How many matches each of them has that pass everything, or 2 if there are more.
@@ -164,6 +165,7 @@ impl<'a, S: Sink> Worker<'a, S> {
         let picked = (0..shared.sources.len()).map(|_| Picked::default()).collect();
         let buffers = |branch: &'a Branch<'a>| BranchBuffers {
             keys: vec![],
+            whole: vec![],
             matches: Matches::default(),
             checker: branch.check.as_ref().map(Checker::new),
             passed: vec![],
@@ -184,10 +186,10 @@ impl<'a, S: Sink> Worker<'a, S> {
             }
             if are_alone {
                 let last = self.steps.last_mut().expect("there's always one");
-                (last.count, last.scanned, last.without_scanned) = (rows.len(), None, true);
+                (last.count, last.scanned, last.without_scanned, last.sign) = (rows.len(), None, true, 0);
                 for (branch, own) in self.shared.branches.iter().zip(&mut last.rows) {
                     own.clear();
-                    match branch.only_one {
+                    match branch.running {
                         Some(_) => own.extend_from_slice(&rows),
                         None => own.resize(rows.len(), branch.table.rows as u32),
                     }
@@ -207,7 +209,7 @@ impl<'a, S: Sink> Worker<'a, S> {
     /// Copies the matches of a branch and of all after it. If there are many, this happens in several parts, so that each step never
     /// has more than a batch.
     fn copy(&mut self, source: &mut dyn Columns, number: usize) -> Result<()> {
-        let Some(Branch { table, first, check, keeps_all, is_single, only_one }) = self.shared.branches.get(number) else { return self.pass_on(source) };
+        let Some(Branch { table, first, check, keeps_all, is_single, running }) = self.shared.branches.get(number) else { return self.pass_on(source) };
         self.find_keys(source, number, *first)?;
         if let Some(seen) = self.shared.seen.as_ref().filter(|_| number == 0) {
             // Nothing else of these rows is needed.
@@ -233,7 +235,10 @@ impl<'a, S: Sink> Worker<'a, S> {
         // If the rows with each key are sorted, only a part of them can match.
         let mut starts = table.starts();
         let ranges;
-        let BranchBuffers { keys, checker, .. } = &mut self.branches[number];
+        let BranchBuffers { keys, whole, checker, .. } = &mut self.branches[number];
+        if running.is_some_and(|running| running.is_between) {
+            whole.clone_from(keys);
+        }
         if let Some(checker) = checker {
             let (keys, batch) = (std::mem::take(keys), &mut self.batch);
             let in_range = checker.candidates(&mut |position| batch.column(source, position), &self.steps[number], &keys)?;
@@ -246,23 +251,34 @@ impl<'a, S: Sink> Worker<'a, S> {
                 None => keys,
             };
         }
-        if let Some(is_last) = only_one {
-            let starts = starts.expect("it's sorted");
-            let BranchBuffers { keys, left, .. } = &mut self.branches[number];
-            let [before, after] = &mut self.steps[number..number + 2] else { unreachable!("there's a step after each branch") };
-            let mut found = std::mem::take(&mut after.rows[number]);
-            left.clear();
-            found.clear();
-            for (row, key) in keys.iter().enumerate() {
-                let (start, end) = (starts[*key as usize], starts[*key as usize + 1]);
-                if start < end {
-                    left.push(row as u32);
-                    found.push(if *is_last { end - 1 } else { start });
+        if let Some(RunningStage { descending, is_between, .. }) = running {
+            let (starts, of_keys) = (starts.expect("it's sorted"), table.starts().expect("it's sorted"));
+            for sign in if *is_between { &[1, -1][..] } else { &[1] } {
+                let BranchBuffers { keys, whole, left, .. } = &mut self.branches[number];
+                let [before, after] = &mut self.steps[number..number + 2] else { unreachable!("there's a step after each branch") };
+                let mut found = std::mem::take(&mut after.rows[number]);
+                left.clear();
+                found.clear();
+                for (row, key) in keys.iter().enumerate() {
+                    let (start, end) = (starts[*key as usize], starts[*key as usize + 1]);
+                    let place = match sign {
+                        1 if *descending => end.wrapping_sub(1),
+                        1 => start,
+                        _ => end,
+                    };
+                    // If it counts for all rows up to the last one with its key, there's nothing to subtract it from.
+                    if start < end && (*sign > 0 || end < of_keys[whole[row] as usize + 1]) {
+                        left.push(row as u32);
+                        found.push(place);
+                    }
+                }
+                after.pick(before, left, 0..number);
+                (after.rows[number], after.sign) = (found, *sign);
+                if after.count > 0 {
+                    self.copy(source, number + 1)?;
                 }
             }
-            after.pick(before, left, 0..number);
-            after.rows[number] = found;
-            return if self.steps[number + 1].count > 0 { self.copy(source, number + 1) } else { Ok(()) };
+            return Ok(());
         }
         match starts {
             None => {
@@ -364,7 +380,7 @@ impl<'a, S: Sink> Worker<'a, S> {
     }
 
     fn find_keys(&mut self, source: &mut dyn Columns, number: usize, first: First) -> Result<()> {
-        let Combinations { count, scanned, without_scanned, rows } = &self.steps[number];
+        let Combinations { count, scanned, without_scanned, rows, .. } = &self.steps[number];
         let keys = &mut self.branches[number].keys;
         match first {
             First::Scan(_) if *without_scanned => {

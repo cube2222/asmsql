@@ -34,7 +34,7 @@ mod windows;
 mod zones;
 pub mod zstd;
 
-pub use build::{EarlyStage, CopiedLink, Fetching, LastStage, MOST_WORDS_TO_MOVE, MarkingStage, RunningStage, SampledTable, Series, SideColumn, SideScan, StoredEnd, StoredOrder, StoredStage, UnnestColumn, UnnestScan};
+pub use build::{EarlyStage, CopiedLink, Fetching, LARGEST_KNOWN, LastStage, MOST_WORDS_TO_MOVE, MarkingStage, RunningStage, SampledTable, Series, SideColumn, SideScan, StoredEnd, StoredOrder, StoredStage, UnnestColumn, UnnestScan, size_for};
 pub use calendar::{DAY, DateFunction, civil, days};
 pub use decode::{DECODE_SLACK, DecodeFn, Decoder, DeltaState, LARGEST_GROUP, MAX_CODE_WIDTH, MAX_DECIMAL_BYTES, TimeUnit};
 pub use decode_text::{TEXT_DECODE_SLACK, TextDecodeFn, TextDecoder, TextInput};

@@ -66,7 +66,7 @@ use crate::{
 };
 use across::JoinedColumns;
 use check::Check;
-use compiler::{AtOnce, Best, Bounds, ByRow, ByRows, Choosing, ColumnSource, Finished, JoinRule, JoinStep, Joins, Keeps, Kind, LastStage, EarlyStage, Pipelines, LinkKind, MarkingStage, Scan, Stage, StoredEnd, StoredOrder, StoredStage, grouped};
+use compiler::{AtOnce, Best, Bounds, ByRow, ByRows, Choosing, ColumnSource, Finished, JoinRule, JoinStep, Joins, Keeps, Kind, LastStage, EarlyStage, Pipelines, LinkKind, MarkingStage, RunningStage, Scan, Stage, StoredEnd, StoredOrder, StoredStage, grouped};
 use copies::Copies;
 use ends::Ends;
 use estimates::{Asked, Samples};
@@ -186,8 +186,12 @@ impl Engine {
                     return run.by_row(&stage, &by_row);
                 }
                 JoinStep::Last(stage) => {
-                    cancel.note(|| format!("  {} comes last", run.describe(&stage)));
                     let last = joins.last_stage(&stage, &run.finished, self.options.groups.hash_mask, *running, None)?;
+                    let totals = last.running.map_or(String::new(), |RunningStage { table, is_between, .. }| {
+                        let ends = if is_between { "from its first match to its last one" } else { "from one match on" };
+                        format!(", without any pairs: each row counts for the rows of {} {ends}", names[table])
+                    });
+                    cancel.note(|| format!("  {} comes last{totals}", run.describe(&stage)));
                     return run.last(&stage, &last, None);
                 }
                 JoinStep::Mark(stage) => {

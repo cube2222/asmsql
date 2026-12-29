@@ -42,7 +42,7 @@ use super::{
     numbers,
     output::{self, Complete, Groups},
     sets::{self, View},
-    states::{Extreme, Kept, Key, State, Stored, states},
+    states::{Extreme, Kept, Key, LARGEST_KNOWN, Numbered, State, Stored, size_for, states},
     steps::Steps,
 };
 use crate::{Aggregate, Arithmetic, BestRow, Bounds, Column, ColumnType, Error, Expr, ExprKind, Facts, FieldType, Grouped, Grouping, Input, KeySet, Loop, Merge, Next, Output, OutputColumn, OverTable, Pipeline, Rank, Result, RowsToSort, RunningGroups, SortKey, SortedGroups, Step, TextFunction, TextOfRows, Type, Value, Ways, plan::{collected, with_sorted_texts}};
@@ -78,6 +78,11 @@ pub fn build(queries: Vec<Query>, ending: &Ending, table: &mut Table, hash_mask:
             from_table = added.first;
         }
         (facts, ends) = (added.facts, added.ends);
+    }
+
+    // Only the groups of the table's rows are numbered, and not what's grouped again after that.
+    if let Some(RunningKey { key, .. }) = running.filter(|_| hash_mask == u32::MAX) {
+        from_table.iter().for_each(|number| levels[*number].number_groups(key));
     }
 
     // Each one has to wait for all that it gets something from. These have smaller numbers.
@@ -631,6 +636,16 @@ impl Level {
         (next.query.keys.is_empty() && is_count).then_some(kept.fields.start)
     }
 
+    /// Goes by the number of each group, which is one of the keys of the query, instead of a hash. In a table that's too small for all of them, groups with numbers next to each other
+    /// would need the same slots.
+    fn number_groups(&mut self, key: usize) {
+        let key = self.stored.keys.iter().position(|stored| stored.expr == self.query.keys[key]).expect("it's a column");
+        let most = self.facts.bounds(&self.stored.keys[key].expr).max;
+        if size_for(most as usize + 1, self.stored.layout.size) <= LARGEST_KNOWN {
+            self.stored.numbered = Some(Numbered { key, factor: u32::MAX as i64 / (most + 1) });
+        }
+    }
+
     /// Makes its pipelines. `place` says where another level is among all groupings.
     fn grouping(&self, levels: &[Level], place: &dyn Fn(usize) -> usize, hash_mask: u32, running: Option<RunningKey>) -> Grouping {
         let pipeline = |steps: Steps, input| Pipeline { layout: self.stored.layout.clone(), loops: vec![steps.build(input)], ..Pipeline::default() };
@@ -854,6 +869,11 @@ impl Builder<'_, Rows<'_, '_>> {
 
 impl<S: Source> Builder<'_, S> {
     fn hash_of_row(&mut self, steps: &mut Steps) -> Value {
+        if let Some(numbered) = self.stored.numbered {
+            let number = self.source.own(&self.stored.keys[numbered.key].expr);
+            let number = self.source.expression(steps, &number);
+            return numbered.hash(steps, number);
+        }
         let mut hashed = |key: &Key| {
             let expr = self.source.own(&key.expr);
             if !expr.ty.is_text() {
@@ -1117,6 +1137,9 @@ impl Stored {
     fn hash_of_group(&self, steps: &mut Steps, key: &[Value], facts: &Facts, hash_mask: u32) -> Value {
         if let Some(field) = self.hash {
             return key[field];
+        }
+        if let Some(numbered) = self.numbered {
+            return numbered.hash(steps, key[self.keys[numbered.key].field]);
         }
         let of = self.keys.iter().map(|Key { expr, field }| (key[*field], facts.stored(expr))).collect();
         hash(steps, of, hash_mask)

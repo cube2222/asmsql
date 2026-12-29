@@ -86,11 +86,12 @@ pub struct Fetching {
 }
 
 /// The table whose rows are the groups, and whether a row counts for the last one of its matches and all before it, instead of the first one
-/// and all after it.
+/// and all after it. If it only counts [for some](crate::Running::is_between), it's added to the first one, and subtracted from the one after the last one.
 #[derive(Clone, Copy, Debug)]
 pub struct RunningStage {
     pub table: usize,
     pub descending: bool,
+    pub is_between: bool,
 }
 
 /// The largest number of rows that can matter. With more, the bounds of sums would need more than 128 bits, and nobody could wait
@@ -185,8 +186,9 @@ impl Joins {
         let left_for_the_end = self.left_for_the_end(stage, finished, &covered);
         let running = self.running.as_ref().filter(|running| can_run && self.can_run_on(running, stage, finished, &left_for_the_end));
         let running = running.and_then(|running| {
-            let range = links.iter().find(|link| link.table == running.table)?.condition.as_ref()?.range.as_ref()?;
-            (range.from.is_some() != range.to.is_some()).then(|| (running, RunningStage { table: running.table, descending: range.to.is_some() }))
+            let PairFilter { range: Some(range), filter: None } = links.iter().find(|link| link.table == running.table)?.condition.as_ref()? else { return None };
+            let is_between = range.from.is_some() && range.to.is_some();
+            (is_between == running.is_between).then(|| (running, RunningStage { table: running.table, is_between, descending: !is_between && range.to.is_some() }))
         });
         let build_over = |facts: Facts| match running {
             Some((running, RunningStage { descending, .. })) => {
@@ -217,9 +219,10 @@ impl Joins {
         };
         let possible = match running {
             Some((running, _)) => {
-                // One match for each row, and then the rows of the table on their own.
+                // One or two matches for each row, and then the rows of the table on their own.
                 let stored = find(running.table, finished);
-                self.most_rows(stage, finished).div_ceil(stored.most_matches.max(1)).saturating_add(stored.rows)
+                let rows = self.most_rows(stage, finished).div_ceil(stored.most_matches.max(1));
+                rows.saturating_mul(1 + running.is_between as usize).saturating_add(stored.rows)
             }
             None => self.most_rows(stage, finished),
         };
@@ -231,7 +234,8 @@ impl Joins {
         let sources = self.sources(&pipelines.scan.columns, stage.table, &mut table, finished, &marks);
         let joined = self.joined_facts(stage, finished, &table, 1, false);
         self.add_checks(&mut table, stage, finished, &joined);
-        let rest_of = self.rest_of(stage);
+        // All of these rows come on their own anyway.
+        let rest_of = self.rest_of(stage).filter(|_| running.is_none());
         // Row groups can still be skipped by a key of this table, unless rows without a match in there are needed.
         let own_column = |column: usize| (self.columns[column] == ColumnOf::Table(stage.table) && rest_of.is_none()).then(|| column - self.tables[stage.table].first);
         let best_first = pipelines.scan.best_first.clone().and_then(|best| best.with_columns(own_column));
@@ -293,6 +297,7 @@ impl Joins {
                 ),
                 ColumnOf::Row(of) => ColumnSource::Row(of),
                 ColumnOf::Pair => ColumnSource::Present(own),
+                ColumnOf::Sign => ColumnSource::Sign,
                 ColumnOf::Nothing => unreachable!("nobody uses it"),
             }
         };

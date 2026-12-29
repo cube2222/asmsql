@@ -527,7 +527,7 @@ impl Engine {
                     OfTable::new(scan, groups::Kernels::new(grouped), groupings.chain(grouped.sorted.iter().filter_map(SortedGroups::rows_of_table)), *filtering, memory)
                 });
                 let tables: Vec<OfTable<_>> = of_tables.collect();
-                let shared = groups::Groups::new(grouped, &tables, &self.options, memory, &stop);
+                let shared = groups::Groups::new(grouped, &tables, &self.options, memory, &stop, input.running().last().map_or(0, |groups| *groups as usize));
                 let workers = input.read(&stop, || groups::Worker::new(&shared))?;
                 groups::finish(&shared, workers, input.running(), cancel)
             }

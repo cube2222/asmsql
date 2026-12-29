@@ -1,7 +1,7 @@
 //! What is kept for each group while going through its rows.
 
-use super::{Query, best::{self, BestOf}, order::Packing};
-use crate::{Aggregate, Arithmetic, Bounds, ConstantText, Error, Exact, Expr, ExprKind, Facts, Field, FieldType, Layout, Merge, Result, Type};
+use super::{Query, best::{self, BestOf}, order::Packing, steps::Steps};
+use crate::{Aggregate, Arithmetic, Bounds, ConstantText, Error, Exact, Expr, ExprKind, Facts, Field, FieldType, Layout, Merge, Result, Step, Type, Value};
 use std::{collections::BTreeSet, iter::repeat_n, ops::Range, rc::Rc};
 
 /// Something that is kept for each group. Most of these are a single number.
@@ -89,6 +89,34 @@ pub struct Stored {
     pub derived: Vec<Expr>,
     /// What's in the fields after the keys.
     pub states: Vec<Kept>,
+    /// If each group has a number of its own, from 0 up to how many there are, and there's a slot for all of them. Then nothing has to be hashed: that number, stretched over all 32
+    /// bits, takes the place of the hash, and there are no collisions.
+    pub numbered: Option<Numbered>,
+}
+
+/// If it's known how many groups there are at most, the table of a thread can have this many bytes, so that all of them fit. That's more than usual, but then no row has to go
+/// through partitions.
+pub const LARGEST_KNOWN: usize = 8 << 20;
+
+/// How many bytes a table needs for this many groups, if each of them has `size`.
+pub fn size_for(groups: usize, size: usize) -> usize {
+    (2 * groups).next_power_of_two() * size
+}
+
+/// The number of a group.
+#[derive(Clone, Copy)]
+pub struct Numbered {
+    /// Its position among the stored keys.
+    pub key: usize,
+    /// What it's multiplied by.
+    pub factor: i64,
+}
+
+impl Numbered {
+    pub fn hash(self, steps: &mut Steps, number: Value) -> Value {
+        let factor = steps.constant(self.factor, Type::Int64);
+        steps.add_bounded(Bounds::new(0, u32::MAX as i64), |out| Step::Arithmetic { out, op: Arithmetic::Multiply, left: number, right: factor, check: None })
+    }
 }
 
 impl Stored {
@@ -104,7 +132,7 @@ impl Stored {
         let states = keep(states, facts, &mut types);
         let fields: Vec<Field> = types.iter().enumerate().map(|(i, (_, merge))| Field { offset: i * 8, ty: FieldType::Int64, merge: *merge }).collect();
         let (size, texts) = (fields.len() * 8, texts(&[], &states));
-        Stored { layout: Layout { fields, keys: 1, texts, marker: 0, size }, hash: None, tag: Some(0), keys: vec![], derived: vec![], states }
+        Stored { layout: Layout { fields, keys: 1, texts, marker: 0, size }, hash: None, tag: Some(0), keys: vec![], derived: vec![], states, numbered: None }
     }
 
     /// For groups in hash tables. Uses as little memory as the statistics allow. `never_zero` has counts that are at least 1 in
@@ -145,7 +173,7 @@ impl Stored {
         }
         let (fields, size) = place(types);
         let texts = texts(&keys, &states);
-        Ok(Stored { layout: Layout { fields, keys: first, texts, marker, size }, hash, tag, keys, derived, states })
+        Ok(Stored { layout: Layout { fields, keys: first, texts, marker, size }, hash, tag, keys, derived, states, numbered: None })
     }
 
     /// For records of single rows, whose fields all have 64 bits. There are no keys, and nothing says whether there's a row.
@@ -154,7 +182,7 @@ impl Stored {
         let states = keep(states, facts, &mut types);
         let fields: Vec<Field> = types.iter().enumerate().map(|(i, (_, merge))| Field { offset: i * 8, ty: FieldType::Int64, merge: *merge }).collect();
         let (size, texts) = (fields.len() * 8, texts(&[], &states));
-        Stored { layout: Layout { fields, keys: 0, texts, marker: 0, size }, hash: None, tag: None, keys: vec![], derived: vec![], states }
+        Stored { layout: Layout { fields, keys: 0, texts, marker: 0, size }, hash: None, tag: None, keys: vec![], derived: vec![], states, numbered: None }
     }
 
     /// The fields with a state, if it's kept.

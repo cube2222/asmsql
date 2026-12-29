@@ -201,6 +201,8 @@ pub(crate) enum ColumnOf {
     Row(usize),
     /// Whether it's more than just a row of that table. See [`Running`].
     Pair,
+    /// Whether a row starts to count for others, or doesn't anymore. See [`Running::is_between`].
+    Sign,
     /// It isn't used.
     Nothing,
 }

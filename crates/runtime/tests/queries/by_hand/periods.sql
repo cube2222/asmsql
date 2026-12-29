@@ -22,3 +22,19 @@ SELECT c_custkey, o_orderkey, o_totalprice FROM customer LEFT JOIN last_orders O
 -- Customers with a larger balance, but cheaper orders.
 WITH totals AS (SELECT c_custkey, c_acctbal, sum(o_totalprice) AS total FROM customer JOIN orders ON o_custkey = c_custkey WHERE c_mktsegment = 'BUILDING' AND c_nationkey < 5 GROUP BY c_custkey, c_acctbal)
 SELECT a.c_custkey, count(*), max(b.total) FROM totals AS a JOIN totals AS b ON a.c_acctbal > b.c_acctbal AND a.total < b.total GROUP BY a.c_custkey ORDER BY 2 DESC, 1 LIMIT 50
+;
+-- How many parts were on their way on each day, and what they were worth.
+WITH days AS (SELECT DISTINCT o_orderdate AS day FROM orders)
+SELECT day, count(*), sum(l_extendedprice), avg(l_quantity), count(CASE WHEN l_returnflag = 'R' THEN 1 END) FROM days JOIN lineitem ON l_shipdate <= day AND day < l_receiptdate WHERE l_suppkey <= 300 GROUP BY day
+;
+-- The same for each way to ship them, which isn't about the days.
+WITH days AS (SELECT DISTINCT o_orderdate AS day FROM orders)
+SELECT l_shipmode, day, count(*), sum(l_tax) FROM days JOIN lineitem ON l_shipdate <= day AND day < l_receiptdate WHERE l_suppkey <= 300 GROUP BY l_shipmode, day
+;
+-- Some days have none.
+WITH days AS (SELECT DISTINCT o_orderdate - 100 AS day FROM orders)
+SELECT day, count(l_orderkey), sum(l_quantity) FROM days LEFT JOIN lineitem ON l_shipdate <= day AND day < l_receiptdate AND l_suppkey <= 20 GROUP BY day
+;
+-- For each supplier and month. Each group is grouped again.
+WITH months AS (SELECT DISTINCT s_suppkey, date_trunc('month', o_orderdate)::DATE AS month FROM supplier CROSS JOIN orders WHERE s_suppkey <= 300 AND o_custkey < 1000)
+SELECT s_suppkey, max(n), sum(n), max(quantity) FROM (SELECT s_suppkey, month, count(*) AS n, sum(l_quantity) AS quantity FROM months JOIN lineitem ON l_suppkey = s_suppkey AND l_commitdate >= month AND l_shipdate < month GROUP BY s_suppkey, month HAVING count(*) > 1) GROUP BY s_suppkey

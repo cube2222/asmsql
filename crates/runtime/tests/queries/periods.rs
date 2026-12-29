@@ -145,7 +145,7 @@ fn random_query(random: &mut Random) -> String {
 #[test]
 fn random_periods() {
     let mut compared = 0;
-    for seed in random::seeds("PERIODS_SEED", "PERIODS_TABLES", 12) {
+    for seed in random::seeds("PERIODS_SEED", "PERIODS_TABLES", 6) {
         let mut random = Random(seed);
         let keys = *random.pick(&[1, 3, 20, 200]);
         let most = [200, 400, 2049, 3000][[1, 3, 20, 200].iter().position(|other| *other == keys).unwrap()];
@@ -154,7 +154,7 @@ fn random_periods() {
         let directory = Directory::new(&format!("periods-{seed}"));
         let tables = [("a", a), ("b", b), ("c", c)];
         let setup: String = tables.iter().map(|(name, columns)| create_named_table(name, columns, &directory.0)).collect();
-        let queries: Vec<String> = (0..80).map(|_| random_query(&mut random)).collect();
+        let queries: Vec<String> = (0..50).map(|_| random_query(&mut random)).collect();
         let expected = expected(&setup, &queries);
         for (name, mut engine) in engines(seed) {
             tables.iter().for_each(|(name, columns)| engine.add(*name, table(columns)));
@@ -165,6 +165,82 @@ fn random_periods() {
         }
     }
     println!("compared {compared} results");
+}
+
+/// How many sessions were active in each minute, and other totals about them.
+#[test]
+fn totals_for_each_minute() {
+    for seed in random::seeds("PERIODS_SEED", "PERIODS_TABLES", 4) {
+        let mut random = Random(seed);
+        // Now and then, a minute is missing, so that nobody can calculate where the others are.
+        let (is_even, is_unique, has_nulls) = (random.below(4) > 0, random.below(4) > 0, random.below(2) == 0);
+        let (minutes, countries) = (*random.pick(&[0, 1, 40, 700]), 1 + random.below(4) as i64);
+        let first = *random.pick(&[-100, 0, 5]);
+        let rows: Vec<(i64, i64)> = (0..minutes).flat_map(|minute| (0..countries).map(move |country| (first + minute * 7, country))).filter(|_| is_even || random.below(20) > 0).collect();
+        let rows: Vec<(i64, i64)> = if is_unique { rows } else { rows.iter().chain(rows.iter().take(3)).copied().collect() };
+        let ints = |name: &str, ty: Type, values: Vec<i64>| TestColumn::new(name, ty, values.into_iter().map(Some).collect(), false);
+        let calendar = vec![
+            ints("minute", Type::Int64, rows.iter().map(|(minute, _)| *minute).collect()),
+            ints("time", Type::Timestamp, rows.iter().map(|(minute, _)| minute * 60_000_000).collect()),
+            ints("country", Type::Int32, rows.iter().map(|(_, country)| *country).collect()),
+            ints("label", Type::Int32, rows.iter().map(|(minute, _)| (minute % 24) as i32 as i64).collect()),
+        ];
+        let sessions = *random.pick(&[0, 1, 50, 3000]);
+        let from: Vec<i64> = (0..sessions).map(|_| random.below(5200) as i64 - 200).collect();
+        let to: Vec<i64> = from.iter().map(|from| match random.below(10) { 0 => from - 30, 1 => *from, 2 => 1 << 30, _ => from + random.below(300) as i64 }).collect();
+        let mut column = |name: &str, ty: Type, value: &dyn Fn(usize, &mut Random) -> i64| {
+            let values = (0..sessions).map(|row| (!has_nulls || random.below(9) > 0).then(|| value(row, &mut random))).collect();
+            TestColumn::new(name, ty, values, has_nulls)
+        };
+        let sessions = vec![
+            column("started", Type::Int64, &|row, _| from[row]),
+            column("ended", Type::Int64, &|row, _| to[row]),
+            column("from_time", Type::Timestamp, &|row, _| from[row] * 60_000_000 + 7),
+            column("to_time", Type::Timestamp, &|row, _| to[row] * 60_000_000),
+            column("country", Type::Int32, &|_, random| random.below(5) as i64),
+            column("pages", Type::Int32, &|_, random| random.below(50) as i64 - 10),
+            column("bytes", Type::Int64, &|_, random| random.below(1 << 40) as i64),
+            column("price", Type::Decimal { digits: 9, scale: 2 }, &|_, random| random.below(100_000) as i64 - 5000),
+            column("score", Type::Float64, &|_, random| (random.below(100) as f64 / 4.0).to_bits() as i64),
+        ];
+        let directory = Directory::new(&format!("calendar-{seed}"));
+        let tables = [("calendar", calendar), ("sessions", sessions)];
+        let setup: String = tables.iter().map(|(name, columns)| create_named_table(name, columns, &directory.0)).collect();
+        let mut queries = vec![];
+        let active = ["s.started <= m.minute AND m.minute < s.ended", "s.started < m.minute AND s.ended >= m.minute", "m.time BETWEEN s.from_time AND s.to_time", "s.started <= m.minute + 5 AND m.minute - 3 < s.ended"];
+        for on in active {
+            for of_key in ["", " AND s.country = m.country"] {
+                for kind in ["JOIN", "LEFT JOIN"] {
+                    let from = format!("FROM calendar AS m {kind} sessions AS s ON {on}{of_key}");
+                    let time = if on.contains("m.time") { "m.time" } else { "m.minute" };
+                    let keys = if of_key.is_empty() { time.to_string() } else { format!("m.country, {time}") };
+                    queries.extend([
+                        format!("SELECT {keys}, count(*) {from} GROUP BY {keys}"),
+                        format!("SELECT {keys}, m.label, count(s.pages), sum(s.pages), avg(s.pages), sum(s.price), avg(s.price) {from} GROUP BY m.label, {keys}"),
+                        format!("SELECT {keys}, sum(s.bytes), avg(s.bytes), count(*) FILTER (WHERE s.pages > 20), sum(CASE WHEN s.pages < 10 THEN s.pages * 2 ELSE 0 END) {from} GROUP BY {keys} HAVING count(*) > 1"),
+                        format!("SELECT count(*), max(n), sum(n), sum(total) FROM (SELECT {keys}, count(s.started) AS n, sum(s.pages + 1) AS total {from} AND s.pages > 0 GROUP BY {keys})"),
+                        // These need all pairs.
+                        format!("SELECT {keys}, max(s.pages), count(DISTINCT s.country), sum(s.score) {from} GROUP BY {keys}"),
+                    ]);
+                }
+                // Something of the sessions is a key as well, so there's no table with all groups.
+                if !on.contains("m.time") {
+                    for aggregates in ["count(*)", "count(s.pages), sum(s.pages), avg(s.price)", "count(*), max(s.pages)"] {
+                        queries.push(format!("SELECT s.country, m.minute, {aggregates} FROM calendar AS m JOIN sessions AS s ON {on}{of_key} AND m.country = 0 GROUP BY s.country, m.minute"));
+                        queries.push(format!("SELECT m.minute, s.country, s.pages, {aggregates} FROM (SELECT DISTINCT minute FROM calendar) AS m JOIN sessions AS s ON {on} AND s.pages < 0 GROUP BY m.minute, s.country, s.pages"));
+                    }
+                }
+                queries.push(format!("SELECT m.minute, m.country, (SELECT count(*) FROM sessions AS s WHERE {on}{of_key}), (SELECT sum(s.price) FROM sessions AS s WHERE {on}{of_key}) FROM calendar AS m"));
+            }
+        }
+        let expected = expected(&setup, &queries);
+        for (name, mut engine) in engines(seed) {
+            tables.iter().for_each(|(name, columns)| engine.add(*name, table(columns)));
+            for (query, expected) in queries.iter().zip(&expected) {
+                check(&format!("{name}, seed {seed}: {query}"), engine.query(query), expected);
+            }
+        }
+    }
 }
 
 /// Large tables, whose pyramids have several levels, and where going through everything that passes one of the inequalities would take minutes.

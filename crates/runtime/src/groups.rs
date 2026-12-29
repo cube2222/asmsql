@@ -36,7 +36,7 @@ use crate::{
     sort,
     text::{GroupTexts, Texts},
 };
-use compiler::{FieldType, GroupState, GroupTable, Grouped, Grouping, Layout, LeftOfGroup, Next, Output, OverTable, PLACES_IN_MORSEL, RowsToSort, RunningGroups, Ways};
+use compiler::{FieldType, GroupState, GroupTable, Grouped, Grouping, LARGEST_KNOWN, Layout, LeftOfGroup, Next, Output, OverTable, PLACES_IN_MORSEL, RowsToSort, RunningGroups, Ways, size_for};
 use running::complete_all;
 pub use early::MergeEarly;
 use std::{iter::empty, ops::Range, ptr::null_mut, sync::Mutex};
@@ -150,9 +150,9 @@ pub struct Groups<'a> {
 }
 
 impl<'a> Groups<'a> {
-    /// The query can be the one of any table.
-    pub fn new(query: &'a Grouped, tables: &'a [OfTable<'a, Kernels<'a>>], options: &'a Options, memory: &'a QueryMemory, stop: &'a Stop) -> Self {
-        let shared = |grouping| Shared::new(grouping, options, memory);
+    /// The query can be the one of any table. If each group also needs those before it, `numbered` is how many there are.
+    pub fn new(query: &'a Grouped, tables: &'a [OfTable<'a, Kernels<'a>>], options: &'a Options, memory: &'a QueryMemory, stop: &'a Stop, numbered: usize) -> Self {
+        let shared = |grouping: &'a Grouping| Shared { most_groups: if grouping.running.is_some() { numbered } else { 0 }, ..Shared::new(grouping, options, memory) };
         let sorted = |plan: &'a compiler::SortedGroups| SortedGroups {
             plan,
             results: match &plan.rows {
@@ -208,6 +208,8 @@ struct Shared<'a> {
     rows: Vec<GroupKernel<'a>>,
     /// If each group needs those before it.
     running: Option<(GroupKernel<'a>, &'a RunningGroups)>,
+    /// Then it's known how many there are at most. Otherwise, this is 0.
+    most_groups: usize,
 }
 
 /// See [`Next`].
@@ -237,6 +239,7 @@ impl<'a> Shared<'a> {
             finishers: grouping.texts.iter().map(|text| Finisher::new(&grouping.merge.layout, text, options)).collect(),
             rows: grouping.rows.iter().map(GroupKernel::new).collect(),
             running: grouping.running.as_ref().map(|running| (GroupKernel::new(&running.add), running)),
+            most_groups: 0,
         }
     }
 
@@ -621,9 +624,11 @@ impl<'a> Collector<'a> {
     fn new(groups: &'a Groups<'a>, number: usize, slots: usize) -> Result<Self> {
         let shared = &groups.groupings[number];
         let table = shared.table(slots)?;
-        let direct = if shared.options.groups.strategy == Strategy::Partition { usize::MAX } else { 0 };
         let texts = GroupTexts::new(shared.layout(), shared.memory);
-        let (table_size, merge_at) = (shared.options.groups.table_size, shared.options.groups.table_size);
+        let merge_at = shared.options.groups.table_size;
+        let needed = size_for(shared.most_groups, shared.layout().size);
+        let table_size = if needed <= LARGEST_KNOWN && merge_at > 0 { needed.max(merge_at) } else { merge_at };
+        let direct = if shared.options.groups.strategy == Strategy::Partition { usize::MAX } else { 0 };
         Ok(Collector { groups, shared, table, partitions: None, direct, window: Window::default(), patience: 0, rows: 0, morsel: None, in_table: None, texts, pieces: shared.pieces(), table_size, merge_at, next: vec![], was_full: false })
     }
 

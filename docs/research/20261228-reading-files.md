@@ -245,7 +245,7 @@ ClickBench's Q37 to Q40 only read one of our 28 row groups, and take about half 
 
 - **Splitting by time, and not in advance.** The thread that has a row group only gives something away if others have nothing to do. If nobody needs it, it costs nothing.
 - **Looking at the pages first.** DuckDB writes one page per column and row group, and whoever starts in the middle has to decompress everything before it. Without looking at that, `LIKE` over 10M rows in one row group went from 210 to 535 ms, with 8 times the CPU time. Now a helper has to have twice as much to do as what that takes, for which we assume 2 GB/s.
-- **Time of the thread instead of the clock.** On a busy machine, everything seems to take longer, and then far too much was given away.
+- **Time of the thread instead of the clock.** On a busy machine, everything seems to take longer, and then more was given away than was worth it.
 - **Two looks in a row have to agree.** All rows of ClickBench Q40 are in one place, so an average over everything says that hardly anything is left to do. But the latest few batches alone can be wrong as well: in one query, a page of 360 MB was only opened after 29% of the rows. That took 200 ms within a single batch, and looked as if everything had become 100 times slower. So a thread looks every 4 batches, and takes the faster one of the last two.
 - **The best rows first.** For `WHERE country = ... ORDER BY t DESC LIMIT 10`, the page index says that the last part of a row group is the best one. If it's read first, that takes 10 ms of CPU time instead of 30, for PyArrow's file with 10 row groups.
 

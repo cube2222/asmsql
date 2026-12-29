@@ -38,7 +38,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
 
 **Next, in this order:**
 
-1. **The whole suite** passed at `562a397d`, with 887 tests, on 2026-12-29. It runs again every few merges, with `ALONE=1 scripts/heavy.sh scripts/test.sh`.
+1. **The whole suite** passed at `b6e84bce`, with 888 tests, on 2026-12-29. It runs again every few merges, with `ALONE=1 scripts/heavy.sh scripts/test.sh`.
 2. **The three open pieces** are done: subqueries over long lists, `LEFT JOIN`s with a condition about one side, and `CASE` with many `WHEN`s.
 3. **[Small fixes](workdocs/small-fixes.md):** the twelve confirmed ones are done. What's left is rare, or needs a design first.
 4. **One more long run of all random tests** with new seeds, for 45 minutes: `scripts/heavy.sh scripts/random_tests.py 45`. It waits until Kuba's benchmarks are done. Random subqueries now also have all kinds of joins, errors, `WITH`, window functions and `VALUES`, and the last 50,000 of them found nothing. What the tests never try is in the [small fixes](workdocs/small-fixes.md).
@@ -69,8 +69,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
     - A script tries them in all four engines, such as `scripts/semantics/compare.py`, and only shows where the others agree and we don't. Where we differ on purpose, it says why.
 12. **Files in and out:**
     - [`COPY TO`](workdocs/copy-to.md) for Parquet, CSV and JSON, on all cores and with generated encoders. Being built.
-    - Compressed CSV and JSON, folders such as `year=2024/`, and JSON files with one large array.
-    - Planning queries over many S3 files with only a few of them, so that a `LIMIT` starts right away.
+    - [More kinds of files](workdocs/more-files.md): compressed CSV and JSON, folders such as `year=2024/`, JSON files with one large array, and planning queries over many S3 files with only a few of them, so that a `LIMIT` starts right away.
 13. **Faster and larger:**
     - First profile a few queries in DuckDB, DataFusion and ours, to know where our lead comes from and what's left. One of them is how many sessions are active in each minute, where DuckDB took 2,305 ms and we 267, before joins with two inequalities got faster. It's in `local/experiments/asof/queries.sql`. (Kuba)
     - [Several threads for one row group](workdocs/parts-of-row-groups.md), for queries that find few rows.

@@ -598,7 +598,7 @@ fn written(ty: Type, usual: bool, random: &mut Random) -> String {
             let zone = ["", "", "Z"][random.below(3)];
             format!("{year:04}-{month:02}-{day:02}{}", if random.below(3) == 0 { String::new() } else { format!("{time}{after}{zone}") })
         }
-        Type::Time => {
+        Type::Time | Type::TimeNs => {
             let after = if random.below(2) == 0 { format!(".{}", digits(random, 9)) } else { String::new() };
             format!("{:02}:{:02}:{:02}{after}", random.below(24), random.below(60), random.below(60))
         }
@@ -632,7 +632,7 @@ fn casts() {
     let zone = |name| Zone::named(name).unwrap();
     let types = [
         Type::TimestampTz(Zone::utc()), Type::TimestampTz(zone("Europe/Warsaw")), Type::TimestampTz(zone("Africa/Casablanca")), Type::TimestampTzNs(zone("Asia/Kolkata")), Type::TimestampTzNs(zone("Australia/Lord_Howe")),
-        Type::Int32, Type::Int64, Type::Float32, Type::Float64, Type::Boolean, Type::Date, Type::Time, Type::Timestamp, Type::TimestampNs, decimal(9, 2), decimal(18, 4), decimal(4, 4), decimal(18, 18), decimal(5, 0), decimal(38, 3),
+        Type::Int32, Type::Int64, Type::Float32, Type::Float64, Type::Boolean, Type::Date, Type::Time, Type::TimeNs, Type::Timestamp, Type::TimestampNs, decimal(9, 2), decimal(18, 4), decimal(4, 4), decimal(18, 18), decimal(5, 0), decimal(38, 3),
     ];
     let mut random = Random(13);
     for ty in types {
@@ -688,7 +688,7 @@ fn casts() {
             // Floats with 32 bits can seem to be exactly between two of them, and what comes after the end can look like a part of the time.
             let is_unusual = |number: usize| match ty {
                 Type::Decimal { .. } => strings[number].len() > 15,
-                Type::Date | Type::Time | Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_) => b".Z".contains(&views.memory[number][strings[number].len()]),
+                Type::Date | Type::Time | Type::TimeNs | Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_) => b".Z".contains(&views.memory[number][strings[number].len()]),
                 _ => ty == Type::Float32,
             };
             assert!(!usual || left == 0 || is_unusual(start + done), "{:?} to {ty} is unusual", String::from_utf8_lossy(&strings[start + done]));

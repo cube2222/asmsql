@@ -164,7 +164,6 @@ impl Statistics {
         for bound in [&mut self.min, &mut self.max] {
             *bound = bound.and_then(|value| match unit {
                 TimeUnit::Milliseconds => value.checked_mul(1000),
-                TimeUnit::Nanoseconds => Some(value.div_euclid(1000)),
                 TimeUnit::Julian => None,
             });
         }
@@ -282,6 +281,7 @@ enum Meaning {
     Nanoseconds { is_utc: bool },
     /// The time of a day, in microseconds unless there's another unit. Whether it's in UTC doesn't matter, because nobody can change that without a date.
     Time { unit: Option<TimeUnit> },
+    TimeNs,
     Decimal(Decimal),
     /// What's in it are the values of a list.
     List,
@@ -336,7 +336,7 @@ impl Meaning {
                 7 => {
                     meaning = match Meaning::timestamp(r) {
                         Meaning::Timestamp { unit, .. } => Meaning::Time { unit },
-                        Meaning::Nanoseconds { .. } => Meaning::Time { unit: Some(TimeUnit::Nanoseconds) },
+                        Meaning::Nanoseconds { .. } => Meaning::TimeNs,
                         other => other,
                     }
                 }
@@ -461,7 +461,8 @@ impl SchemaElement {
             (BYTE_ARRAY, Meaning::Text | Meaning::Itself) => Ok(Type::Text),
             (BYTE_ARRAY, Meaning::Json) => Ok(Type::Json),
             (INT32, Meaning::Date) => Ok(Type::Date),
-            (INT32, Meaning::Time { unit: Some(TimeUnit::Milliseconds) }) | (INT64, Meaning::Time { unit: None | Some(TimeUnit::Nanoseconds) }) => Ok(Type::Time),
+            (INT32, Meaning::Time { unit: Some(TimeUnit::Milliseconds) }) | (INT64, Meaning::Time { unit: None }) => Ok(Type::Time),
+            (INT64, Meaning::TimeNs) => Ok(Type::TimeNs),
             // Nothing else was ever stored like the latter.
             (INT64, Meaning::Timestamp { is_utc: false, .. }) | (INT96, Meaning::Itself) => Ok(Type::Timestamp),
             (INT64, Meaning::Nanoseconds { is_utc: false }) => Ok(Type::TimestampNs),
@@ -922,7 +923,7 @@ mod tests {
         assert_eq!(ty(INT96, None, none, None), Ok(Type::Timestamp));
 
         let time = |unit| Some(Meaning::Time { unit });
-        assert_eq!((ty(INT32, Some(7), none, time(Some(TimeUnit::Milliseconds))), ty(INT64, None, none, time(Some(TimeUnit::Nanoseconds)))), (Ok(Type::Time), Ok(Type::Time)));
+        assert_eq!((ty(INT32, Some(7), none, time(Some(TimeUnit::Milliseconds))), ty(INT64, None, none, Some(Meaning::TimeNs))), (Ok(Type::Time), Ok(Type::TimeNs)));
         assert_eq!((ty(INT64, Some(8), none, None), ty(INT64, Some(8), none, time(None))), (Ok(Type::Time), Ok(Type::Time)));
         // Milliseconds always have 32 bits, and the others 64.
         assert_eq!((ty(INT64, Some(7), none, None), ty(INT32, Some(8), none, None)), (Err("whose type can't be read yet"), Err("whose type can't be read yet")));

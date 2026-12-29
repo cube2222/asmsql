@@ -327,7 +327,7 @@ fn values_at_paths() {
         let steps = some_path(&nodes, &mut random);
         let casts = [
             Type::TimestampTz(Zone::named("Europe/Warsaw").unwrap()), Type::TimestampTzNs(Zone::named("Asia/Kathmandu").unwrap()),
-            Type::Boolean, Type::Int32, Type::Int64, Type::Float32, Type::Float64, Type::Date, Type::Time, Type::Timestamp, Type::TimestampNs, Type::Decimal { digits: 9, scale: 2 }, Type::Decimal { digits: 18, scale: 4 }, Type::Decimal { digits: 4, scale: 0 },
+            Type::Boolean, Type::Int32, Type::Int64, Type::Float32, Type::Float64, Type::Date, Type::Time, Type::TimeNs, Type::Timestamp, Type::TimestampNs, Type::Decimal { digits: 9, scale: 2 }, Type::Decimal { digits: 18, scale: 4 }, Type::Decimal { digits: 4, scale: 0 },
         ].map(Form::Cast);
         let others = [Form::Whole, Form::Length, Form::Kind, Form::IsArray, Form::Values];
         for form in [Form::Json, Form::Text, random.pick(&others), random.pick(&casts)] {

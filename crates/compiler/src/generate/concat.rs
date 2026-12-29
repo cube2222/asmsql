@@ -200,7 +200,8 @@ impl<'a> TextWriter<'a> {
             Type::TimestampNs => self.timestamp(number, 9),
             Type::Interval(IntervalKind::Time) => self.hours(number),
             Type::Interval(kind) if kind != IntervalKind::Parts => self.interval(number),
-            Type::Time => self.time_of_day(number),
+            Type::Time => self.time_of_day(number, 6),
+            Type::TimeNs => self.time_of_day(number, 9),
             Type::TimestampTz(_) | Type::TimestampTzNs(_) => unreachable!("they are put together from a local time and its offset"),
             Type::Float32 | Type::Float64 => self.float(number, ty),
             Type::Text | Type::Json | Type::List(_) | Type::Interval(_) | Type::LargeDecimal { .. } => unreachable!("text has two numbers"),
@@ -400,7 +401,7 @@ impl<'a> TextWriter<'a> {
 
     /// In a unit that is a second divided by a power of ten.
     fn timestamp(&mut self, number: Var<X>, places: usize) {
-        let (second, day) = (POWERS[places], DAY as u64 * (POWERS[places] / POWERS[6]));
+        let day = DAY as u64 * (POWERS[places] / POWERS[6]);
         let f = &mut *self.f;
         let days = rounded_down(f, Arithmetic::Floor, number.fixed(), day as i64);
         let one_day = f.constant::<X>(day);
@@ -409,13 +410,28 @@ impl<'a> TextWriter<'a> {
         let limits = if places == 6 { Type::Timestamp.limits() } else { Type::TimestampNs.limits() };
         self.date(days, Bounds::new(limits.min.div_euclid(day as i64), limits.max.div_euclid(day as i64)));
 
+        self.clock(time.fixed(), places, b" 00:00:00.000000");
+    }
+
+    /// The time since midnight, in the same units. Broken files can have any number, whose digits are wrong then.
+    fn time_of_day(&mut self, number: Var<X>, places: usize) {
+        let f = &mut *self.f;
+        // Whatever it is, there's only room for this many digits.
+        let (all, most) = (f.constant::<X>(POWERS[places + 6] - 1), f.constant::<X>(DAY as u64 * (POWERS[places] / POWERS[6])));
+        let number = f.select_x(number, Cond::BelowEq, most, number.fixed(), all);
+        self.clock(number, places, b"00:00:00.000000");
+    }
+
+    /// The hours, minutes, seconds and what comes after them. `form` is what it looks like with microseconds.
+    fn clock(&mut self, time: Val<X>, places: usize, form: &[u8]) {
+        let second = POWERS[places];
         let f = &mut *self.f;
         let mut split = |number: Val<X>, by: u64| {
             let quotient = divide(f, number, by);
             let one = f.constant::<X>(by);
             (quotient, f.msub_x(quotient, one, number))
         };
-        let (seconds, fraction) = split(time.fixed(), second);
+        let (seconds, fraction) = split(time, second);
         let (hours, rest) = split(seconds, 3600);
         let (minutes, seconds) = split(rest, 60);
         let hundred = f.constant::<X>(100);
@@ -428,51 +444,24 @@ impl<'a> TextWriter<'a> {
             f.select_x(zeros, Cond::AboveEq, most, least, count)
         };
         let one_second = f.constant::<X>(second);
+        let whole = form.len() - b".000000".len();
         if places == 6 {
             // All of them are 12 digits, which fit into one piece.
             let low = f.madd_x(seconds, one_second, fraction);
             let digits = digits(f, Some(minutes), low);
-            let bytes = in_form(f, digits, b" 00:00:00.000000", 0);
-            let count = zeros_after(f, digits, 16, 9);
+            let bytes = in_form(f, digits, form, 0);
+            let count = zeros_after(f, digits, form.len(), whole);
             return self.write(bytes, count);
         }
         let number = f.madd_x(minutes, hundred, seconds);
         let number = f.madd_x(number, one_second, fraction);
         let digits = digits_of(f, number, POWERS[15] - 1);
-        let time = in_form(f, digits, b" 00:00:00", places);
+        let time = in_form(f, digits, &form[..whole], places);
         let after = in_form(f, digits, b".000000000", 0);
         let count = zeros_after(f, digits, 10, 0);
-        let len = f.constant::<X>(9);
+        let len = f.constant::<X>(whole as u64);
         self.write(time, len);
         self.write(after, count);
-    }
-
-    /// The microseconds since midnight. Broken files can have any number, whose digits are wrong then.
-    fn time_of_day(&mut self, number: Var<X>) {
-        const SECOND: u64 = POWERS[6];
-        let f = &mut *self.f;
-        // Whatever it is, there's only room for this many digits.
-        let (all, most) = (f.constant::<X>(POWERS[12] - 1), f.constant::<X>(DAY as u64));
-        let number = f.select_x(number, Cond::BelowEq, most, number.fixed(), all);
-        let mut split = |number: Val<X>, by: u64| {
-            let quotient = divide(f, number, by);
-            let one = f.constant::<X>(by);
-            (quotient, f.msub_x(quotient, one, number))
-        };
-        let (seconds, fraction) = split(number, SECOND);
-        let (hours, rest) = split(seconds, 3600);
-        let (minutes, seconds) = split(rest, 60);
-        let (hundred, one_second) = (f.constant::<X>(100), f.constant::<X>(SECOND));
-        let minutes = f.madd_x(hours, hundred, minutes);
-        let low = f.madd_x(seconds, one_second, fraction);
-        let digits = digits(f, Some(minutes), low);
-        let bytes = in_form(f, digits, b"00:00:00.000000", 0);
-        // Not all of the zeros at the end count.
-        let zeros = zeros_after(f, digits);
-        let (with_all, places, without) = (f.constant::<X>(15), f.constant::<X>(6), f.constant::<X>(8));
-        let count = f.sub_x(with_all, zeros);
-        let count = f.select_x(zeros, Cond::AboveEq, places, without, count);
-        self.write(bytes, count);
     }
 
     /// A number of microseconds, such as `-1 day -02:03:04.5`. What's 0 is left out, unless all of it is.

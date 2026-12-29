@@ -471,7 +471,7 @@ impl Origin<'_, '_> {
             Type::Float64 => "numbers",
             Type::Boolean => "true or false",
             Type::Date => "dates",
-            Type::Time => "times of a day",
+            Type::Time | Type::TimeNs => "times of a day",
             Type::Timestamp | Type::TimestampTz(_) => "timestamps",
             Type::TimestampNs | Type::TimestampTzNs(_) => "timestamps with nanoseconds, which reach from 1677 to 2262,",
             _ => "strings",

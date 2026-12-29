@@ -43,8 +43,6 @@ pub enum TimeUnit {
     /// In 96 bits: first the nanoseconds since midnight, and then the number of the day in the Julian calendar. Only old
     /// files have this. Whatever doesn't fit into microseconds is cut off.
     Julian,
-    /// Only for the time of a day, because timestamps keep them. What doesn't fit into microseconds is cut off.
-    Nanoseconds,
 }
 
 /// The number that 1970-01-01 has there.
@@ -416,14 +414,6 @@ fn timestamps(f: &mut Builder, unit: TimeUnit, input: Var<P>, out: Var<P>) {
                 f.sub_2d(result, smaller)
             });
             f.stp_q(a, b, out, offset);
-        }
-        return;
-    }
-    if unit == TimeUnit::Nanoseconds {
-        for i in 0..8 {
-            let nanos = f.ldr_x(input, i * 8);
-            let micros = rounded_down(f, Arithmetic::Floor, nanos, 1000);
-            f.str_x(micros, out, i * 8);
         }
         return;
     }

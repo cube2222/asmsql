@@ -172,7 +172,7 @@ pub fn formatted(value: Expr, pieces: &[Piece]) -> Result<Expr> {
     if types::is_null(&value) {
         return Ok(Expr::null(Type::Text));
     }
-    if value.ty == Type::Time && !pieces.iter().all(is_about_time) {
+    if value.ty.is_time_of_day() && !pieces.iter().all(is_about_time) {
         return unsupported("a format with parts of a date for a TIME");
     }
     let (moment, value) = (value.clone(), zones::local(value));
@@ -210,7 +210,7 @@ fn number_of(number: Number, value: Expr) -> Result<Expr> {
     // Within the day, there's nothing negative anymore. A date is always at midnight, and may be too far away for a timestamp.
     let time = || match value.ty {
         Type::Date => types::long(0),
-        Type::Time => types::converted(value.clone(), Type::Int64),
+        Type::Time | Type::TimeNs => types::converted(types::as_time(value.clone(), Type::Time), Type::Int64),
         _ => types::with_constant(Arithmetic::Modulo, types::timestamp(value.clone()), DAY, Type::Int64),
     };
     let of_time = |unit: i64, count: i64| {
@@ -248,7 +248,7 @@ fn number_of(number: Number, value: Expr) -> Result<Expr> {
         Number::SecondOfDay => Ok(calculate(Arithmetic::Floor, time(), SECOND)),
         Number::Fraction(digits @ 0..6) => { let count = 10i64.pow(digits as u32); Ok(of_time(SECOND / count, count)) }
         Number::Fraction(6) => Ok(calculate(Arithmetic::Modulo, time(), SECOND)),
-        Number::Fraction(_) if value.ty == Type::TimestampNs => Ok(calculate(Arithmetic::Modulo, value.clone(), SECOND * 1000)),
+        Number::Fraction(_) if value.ty.has_nanos() => Ok(calculate(Arithmetic::Modulo, value.clone(), SECOND * 1000)),
         Number::Fraction(_) => Ok(calculate(Arithmetic::Multiply, calculate(Arithmetic::Modulo, time(), SECOND), 1000)),
     }
 }

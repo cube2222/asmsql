@@ -15,7 +15,8 @@ pub fn write_value(f: &mut dyn Write, number: i64, ty: Type) -> fmt::Result {
         Type::TimestampTz(_) | Type::TimestampTzNs(_) => write_moment(f, number, ty),
         Type::Interval(IntervalKind::Parts) => panic!("it has two numbers, like text"),
         Type::Interval(kind) => write_interval(f, parts_of_interval(number, kind)),
-        Type::Time => write_time(f, number),
+        Type::Time => write_time(f, number, 6),
+        Type::TimeNs => write_time(f, number, 9),
         Type::Decimal { scale, .. } => {
             let (sign, one, width) = (if number < 0 { "-" } else { "" }, 10u128.pow(scale as u32), scale as usize);
             let number = number.unsigned_abs() as u128;
@@ -70,6 +71,7 @@ pub fn longest(ty: Type) -> usize {
         Type::Timestamp => 34,
         Type::TimestampNs => 37,
         Type::Time => 15,
+        Type::TimeNs => 18,
         // With an offset such as `+01:24:00`.
         Type::TimestampTz(_) => 43,
         Type::TimestampTzNs(_) => 46,
@@ -119,9 +121,8 @@ fn write_timestamp(f: &mut dyn Write, number: i64, digits: usize) -> fmt::Result
     let units = 10i64.pow(digits as u32);
     let (seconds, rest) = (number.div_euclid(units), number.rem_euclid(units));
     write_date(f, seconds.div_euclid(86_400))?;
-    let time = seconds.rem_euclid(86_400);
-    write!(f, " {:02}:{:02}:{:02}", time / 3600, time / 60 % 60, time % 60)?;
-    if rest > 0 { write!(f, ".{}", format!("{rest:0digits$}").trim_end_matches('0')) } else { Ok(()) }
+    f.write_char(' ')?;
+    write_time(f, seconds.rem_euclid(86_400) * units + rest, digits)
 }
 
 /// The local time in the zone of the type, and how far that is from UTC, as `2024-07-01 12:00:00+02`.
@@ -156,11 +157,12 @@ pub fn write_interval(f: &mut dyn Write, [months, days, micros]: [i64; 3]) -> fm
     if rest > 0 { write!(f, ".{}", format!("{rest:06}").trim_end_matches('0')) } else { Ok(()) }
 }
 
-/// The time of a day, as `02:03:04.5`.
-fn write_time(f: &mut dyn Write, number: i64) -> fmt::Result {
-    let (seconds, rest) = (number.div_euclid(1_000_000), number.rem_euclid(1_000_000));
+/// The time of a day, as `02:03:04.5`. Each unit is a second divided by a power of ten.
+fn write_time(f: &mut dyn Write, number: i64, digits: usize) -> fmt::Result {
+    let units = 10i64.pow(digits as u32);
+    let (seconds, rest) = (number.div_euclid(units), number.rem_euclid(units));
     write!(f, "{:02}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60)?;
-    if rest > 0 { write!(f, ".{}", format!("{rest:06}").trim_end_matches('0')) } else { Ok(()) }
+    if rest > 0 { write!(f, ".{}", format!("{rest:0digits$}").trim_end_matches('0')) } else { Ok(()) }
 }
 
 /// A whole number with zeros in front until it has this many digits. A negative one doesn't get any, as in DuckDB's `strftime`.

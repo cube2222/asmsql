@@ -13,3 +13,6 @@ SELECT count(*), count(DISTINCT time), min(time + INTERVAL '3 hours'), max(time 
 SELECT time_bucket(INTERVAL '15 minutes', t::TIME) AS quarter, max(t::DATE), count(*) FROM (SELECT make_timestamp(EventTime * 1000000) AS t, SearchPhrase FROM hits WHERE SearchPhrase <> '') GROUP BY quarter ORDER BY quarter
 ;
 SELECT UserID, t::DATE + max(t::TIME) AS last, date_diff('minute', min(t::TIME), max(t::TIME)) AS minutes FROM (SELECT UserID, make_timestamp(EventTime * 1000000) AS t FROM hits) GROUP BY UserID, t::DATE HAVING count(*) > 500 ORDER BY minutes DESC, UserID, last LIMIT 50
+;
+-- With nanoseconds, which only `TIME_NS` keeps
+SELECT RegionID, count(DISTINCT time), min(time), max(time), max(time::VARCHAR) FROM (SELECT RegionID, make_timestamp_ns(EventTime * 1000000000 + RegionID)::TIME_NS AS time FROM hits) AS t GROUP BY RegionID ORDER BY count(*) DESC, RegionID LIMIT 20

@@ -322,6 +322,27 @@ fn times() {
     compare(&all, 10);
 }
 
+/// The same in nanoseconds. DuckDB has hardly any functions for these, so its side goes through timestamps.
+#[test]
+fn times_with_nanoseconds() {
+    // Within a few days, because others can be too far away for nanoseconds.
+    let t = "make_timestamp_ns(epoch_us(t) % 200000000000 * 1000 + abs(n))";
+    let u = "make_timestamp_ns(epoch_us(u) % 200000000000 * 1000 + abs(n) % 3)";
+    let mut all = same([
+        "$t::TIME_NS", "$t::TIME_NS::VARCHAR", "($t::VARCHAR)::TIME_NS", "$t::TIME_NS < $u::TIME_NS", "coalesce($t::TIME_NS, TIME_NS '00:00:00.000000001')", "CASE WHEN n > 0 THEN $t::TIME_NS ELSE $u::TIME_NS END", "greatest($t::TIME_NS, $u::TIME_NS)", "nullif($t::TIME_NS, $u::TIME_NS)",
+        "extract(hour FROM $t::TIME_NS)", "extract(minute FROM $t::TIME_NS)", "extract(second FROM $t::TIME_NS)", "extract(microsecond FROM $t::TIME_NS)", "$t::TIME_NS BETWEEN TIME_NS '09:30:00' AND TIME_NS '17:00:00.000000005'", "[$t::TIME_NS]::VARCHAR", "t::TIME::TIME_NS",
+    ].map(String::from));
+    all.extend([
+        ("epoch($t::TIME_NS)", "epoch_ns($t::TIME_NS) / 1000000000"), ("$t::TIME_NS + INTERVAL '90 minutes'", "($t + INTERVAL '90 minutes')::TIME_NS"), ("$t::TIME_NS - n * INTERVAL '25 hours'", "($t - n * INTERVAL '25 hours')::TIME_NS"), ("$t::TIME_NS::TIME", "date_trunc('microsecond', $t)::TIME"), ("$t::TIME_NS = $t::TIME", "epoch_ns($t) % 1000 = 0"),
+        ("date_trunc('minute', $t::TIME_NS)", "date_trunc('minute', $t)::TIME"), ("strftime($t::TIME_NS, '%H:%M:%S.%n')", "strftime($t, '%H:%M:%S.%n')"), ("date_diff('minute', $t::TIME_NS, $u::TIME_NS)", "date_diff('minute', date_trunc('minute', $t)::TIME, date_trunc('minute', $u)::TIME)"),
+        ("DATE '2024-02-29' + $t::TIME_NS", "(('2024-02-29 ' || $t::TIME_NS)::TIMESTAMP_NS)"), ("$t::TIME_NS::INTERVAL", "to_microseconds(epoch_us(date_trunc('microsecond', $t)::TIME))"), ("time_bucket(INTERVAL '15 minutes', $t::TIME_NS)", "time_bucket(INTERVAL '15 minutes', $t)::TIME"),
+    ].map(|(ours, theirs)| (ours.to_string(), theirs.to_string())));
+    let ours = |expr: String| expr.replace("$t", t).replace("$u", u);
+    // DuckDB takes the times of the first and the last moment for the smallest and the largest time. It doesn't know them if they come from texts.
+    let theirs = |expr: String| ours(expr.replace("$t", "$t::VARCHAR::TIMESTAMP_NS").replace("$u", "$u::VARCHAR::TIMESTAMP_NS"));
+    compare(&all.into_iter().map(|(expr, other)| (ours(expr), theirs(other))).collect::<Vec<_>>(), 12);
+}
+
 /// Groups, sorting, joins and lists of them.
 #[test]
 fn queries_with_times() {
@@ -379,7 +400,11 @@ fn single_values() {
         // These are what PostgreSQL returns, apart from `DDTHH24`.
         ("to_char(TIMESTAMP '2024-03-05 16:06:07.089123', 'YYYY-MM-DD HH24:MI:SS.MS US YYY YY Y IYYY IY'), to_char(TIMESTAMP '2024-03-05 16:06:07', 'D ID DDD WW W IW Q CC J')", "2024-03-05 16:06:07.089 089123 024 24 4 2024 24|3 2 065 10 1 10 1 21 2460375"),
         ("to_char(TIMESTAMP '2024-03-05 16:06:07.089123', '\"T\"YYYY \"a\\\"b\" x'), to_char(DATE '2024-03-05', 'Quarter Q'), to_char(DATE '2024-03-05', 'YYYY-MM-DDTHH24:MI'), to_char(DATE '2024-03-05', '')", "T2024 a\"b x|1uarter 1|2024-03-05T00:00|"),
-        ("TIME '10:20:30.5', '9:05'::TIME, TIME '24:00:00', TIME '23:59:59.9999999', '2024-03-05 10:20:30'::TIME, TRY_CAST('25:00' AS TIME), TRY_CAST('24:00:01' AS TIME), NULL::TIME", "10:20:30.5|09:05:00|24:00:00|23:59:59.999999|10:20:30|NULL|NULL|NULL"),
+        ("TIME '10:20:30.5', '9:05'::TIME, TIME '24:00:00', TIME '23:59:59.9999999', '2024-03-05 10:20:30'::TIME, TRY_CAST('25:00' AS TIME), TRY_CAST('24:00:01' AS TIME), NULL::TIME", "10:20:30.5|09:05:00|24:00:00|23:59:59.9999999|10:20:30|NULL|NULL|NULL"),
+        ("TIME '10:20:30.123456789', TIME_NS '10:20:30.5', '10:20:30.1234567899'::TIME_NS, TIME(9) '24:00:00', TIME '10:20:30.1234567' = '10:20:30.1234567', TRY_CAST('24:00:00.000000001' AS TIME_NS)", "10:20:30.123456789|10:20:30.5|10:20:30.123456789|24:00:00|true|NULL"),
+        ("TIME_NS '10:20:30.123456789' > TIME '10:20:30.123456', TIME '10:20:30.000001' IN (TIME '10:20:30.000001001', TIME '10:20:30.000001'), TIME '10:20:30' IN (TIME_NS '10:20:30.000000001'), TIME_NS '10:20:30.000000001' IN ('10:20:30', '10:20:30.000000001')", "true|true|false|true"),
+        ("TIME_NS '10:20:30.123456789' - TIME '10:20:30', TIME '10:20:30.123456789'::TIME, INTERVAL '26 hours'::TIME_NS, TIMESTAMP '3024-03-05 10:20:30.5'::TIME_NS, TIMESTAMP_NS '1969-12-31 23:00:00.000000001'::TIME_NS, TIMESTAMP_NS '2024-03-05 10:20:30.123456789'::TIME_NS, TIMESTAMP '2024-03-05 01:00' + TIME '10:20:30.123456789'", "00:00:00.123456|10:20:30.123456|02:00:00|10:20:30.5|23:00:00.000000001|10:20:30.123456789|2024-03-05 11:20:30.123456789"),
+        ("[TIME '10:20', TIME '10:20:30.1234567'], max(x), avg(x), median(x) FROM (VALUES (TIME '10:20:30'), (TIME '10:20:30.000000004')) t(x)", "['10:20:00', '10:20:30.1234567']|10:20:30.000000004|10:20:30.000000002|10:20:30.000000002"),
         ("TIME '23:00' + INTERVAL '2 hours', TIME '01:00' - INTERVAL '2 hours', TIME '23:00' + INTERVAL '1 month 1 day', TIME '10:00' - TIME '08:30', TIME '08:30' - TIME '10:00', INTERVAL '1 hour' + TIME '10:00'", "01:00:00|23:00:00|23:00:00|01:30:00|-01:30:00|11:00:00"),
         ("DATE '2024-03-05' + TIME '10:00', TIMESTAMP '2024-03-05 01:00' + TIME '10:00', TIME '24:00' = TIME '00:00', extract(hour FROM TIME '24:00'), TIME '24:00' + INTERVAL '1 hour', INTERVAL '26 hours'::TIME", "2024-03-05 10:00:00|2024-03-05 11:00:00|false|24|01:00:00|02:00:00"),
         ("localtime = now()::TIMESTAMP::TIME, current_time <= TIME '24:00', ARRAY[TIME '10:20', NULL], TIME '10:20' = '10:20', '09:00' < TIME '10:20'", "true|true|['10:20:00', NULL]|true|true"),

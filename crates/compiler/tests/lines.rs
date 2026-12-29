@@ -265,8 +265,10 @@ fn times() {
             fields.push(text);
         }
         let fields: Vec<_> = fields.into_iter().map(|field| quoted(field, random)).map(|(field, after)| (field, if after == b" " { &b","[..] } else { after })).collect();
-        let unusual = check(Converter::Time, &fields, random, round < 40);
-        assert!(!unusual.iter().any(|text| is_usual(text)), "{unusual:?}");
+        for converter in [Converter::Time, Converter::TimeNs] {
+            let unusual = check(converter, &fields, random, round < 40);
+            assert!(!unusual.iter().any(|text| is_usual(text)), "{unusual:?}");
+        }
     }
 }
 
@@ -288,7 +290,7 @@ fn anything_else() {
     for round in 0..400 {
         let fields: Vec<_> = (0..100).map(|_| quoted(garbage(random), random)).collect();
         let zone = Zone::named("Europe/Warsaw").unwrap();
-        for converter in [Converter::Integer, Converter::Float, Converter::Boolean, Converter::Date, Converter::Time, Converter::Timestamp, Converter::TimestampNs, Converter::TimestampTz(zone), Converter::TimestampTzNs(zone)] {
+        for converter in [Converter::Integer, Converter::Float, Converter::Boolean, Converter::Date, Converter::Time, Converter::TimeNs, Converter::Timestamp, Converter::TimestampNs, Converter::TimestampTz(zone), Converter::TimestampTzNs(zone)] {
             // Fields end at the first comma or space here.
             let ends = |byte: &u8| ENDS[*byte as usize] & 1 == 1;
             let fields: Vec<_> = fields.iter().map(|(field, after)| (field[..field.iter().position(ends).unwrap_or(field.len())].to_vec(), *after)).collect();

@@ -107,7 +107,7 @@ pub fn queries_for(names: &[String], types: &[Type], random: &mut Random) -> Vec
                 format!("SELECT date_trunc('month', {name}) FROM t"),
                 format!("SELECT strftime({name}, '%Y-%m-%d %H:%M:%S.%f, %B'), dayname({name}), CAST({name} - TIMESTAMP '2000-01-01' AS VARCHAR) FROM t"),
             ]),
-            Type::Time => queries.extend([
+            Type::Time | Type::TimeNs => queries.extend([
                 format!("SELECT extract(hour FROM {name}), extract(minute FROM {name}), count(*) FROM t GROUP BY 1, 2"),
                 format!("SELECT {name} + INTERVAL '5 hours', DATE '2024-01-01' + {name}, strftime({name}, '%H:%M:%S.%f %p'), CAST({name} AS VARCHAR) || '!' FROM t"),
             ]),

@@ -17,7 +17,7 @@ fn digits(ty: Type) -> Option<(u8, u8)> {
         Type::Int32 => Some((10, 0)),
         Type::Int64 => Some((19, 0)),
         Type::Decimal { digits, scale } => Some((digits, scale)),
-        Type::Boolean | Type::Date | Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_) | Type::Time | Type::Interval(_) | Type::Float32 | Type::Float64 | Type::Text | Type::Json | Type::List(_) | Type::LargeDecimal { .. } => None,
+        Type::Boolean | Type::Date | Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_) | Type::Time | Type::TimeNs | Type::Interval(_) | Type::Float32 | Type::Float64 | Type::Text | Type::Json | Type::List(_) | Type::LargeDecimal { .. } => None,
     }
 }
 
@@ -166,7 +166,7 @@ pub fn arithmetic(op: Arithmetic, left: Expr, right: Expr) -> Result<Expr> {
     if is_interval(left.ty) || is_interval(right.ty) {
         return intervals::arithmetic(op, left, right);
     }
-    if [left.ty, right.ty].contains(&Type::Time) {
+    if left.ty.is_time_of_day() || right.ty.is_time_of_day() {
         return with_time_of_day(op, left, right);
     }
     if left.ty.zone().or(right.ty.zone()).is_some() {
@@ -201,12 +201,20 @@ pub fn arithmetic(op: Arithmetic, left: Expr, right: Expr) -> Result<Expr> {
 /// The same if one side is the time of a day. Next to a date or a timestamp, it's an interval itself.
 fn with_time_of_day(op: Arithmetic, left: Expr, right: Expr) -> Result<Expr> {
     match (left.ty, op, right.ty) {
-        (Type::Time, Arithmetic::Subtract, Type::Time) => Ok(calculation(op, left, right, Type::Interval(IntervalKind::Time))),
+        (a, Arithmetic::Subtract, b) if a.is_time_of_day() && b.is_time_of_day() => {
+            // An interval has microseconds.
+            let [left, right] = [left, right].map(|time| as_time(time, Type::Time));
+            Ok(calculation(op, left, right, Type::Interval(IntervalKind::Time)))
+        }
+        (ty, Arithmetic::Add | Arithmetic::Subtract, Type::TimeNs) if is_moment(ty) => {
+            let ty = ty.zone().map_or(Type::TimestampNs, Type::TimestampTzNs);
+            Ok(calculation(op, moment_or_date(left, ty), right, ty))
+        }
         (ty, Arithmetic::Add | Arithmetic::Subtract, Type::Time) if is_moment(ty) => {
             let left = if ty == Type::Date { timestamp(left) } else { left };
             arithmetic(op, left, converted(right, Type::Interval(IntervalKind::Time)))
         }
-        (Type::Time, Arithmetic::Add, ty) if is_moment(ty) => with_time_of_day(op, right, left),
+        (time, Arithmetic::Add, ty) if time.is_time_of_day() && is_moment(ty) => with_time_of_day(op, right, left),
         (l, _, r) => unsupported(format!("calculating with {l} and {r}")),
     }
 }
@@ -347,6 +355,12 @@ pub fn cast(value: Expr, ty: Type) -> Result<Expr> {
         (from, to) if is_moment(from) && is_moment(to) => Ok(moment_or_date(value, to)),
         // The local one.
         (from, Time) if is_moment(from) && from != Date => Ok(with_constant(Arithmetic::Modulo, moment_or_date(value, Timestamp), DAY, Time)),
+        (from, TimeNs) if is_moment(from) && from.has_nanos() => Ok(with_constant(Arithmetic::Modulo, moment_or_date(value, TimestampNs), 1000 * DAY, TimeNs)),
+        // The day can be too far away for nanoseconds.
+        (from, TimeNs) if is_moment(from) && from != Date => Ok(as_time(cast(value, Time)?, ty)),
+        (Time | TimeNs, Time | TimeNs) => Ok(as_time(value, ty)),
+        (Interval(_), TimeNs) => Ok(as_time(cast(value, Time)?, ty)),
+        (TimeNs, Interval(_)) => cast(as_time(value, Time), ty),
         // Without its days and months, which leaves the hours after them.
         (Interval(_), Time) => Ok(with_constant(Arithmetic::Modulo, self::Interval::of(value).null_together().micros, DAY, Time)),
         (Interval(_), Interval(kind)) => intervals::as_kind(value, kind),
@@ -470,7 +484,7 @@ pub fn median(lower: Expr, upper: Expr) -> Expr {
             let sum = if ty == Type::Int32 { sum } else { sum.cast(Type::Decimal { digits: 19, scale: scale(ty) }) };
             Expr::float_arithmetic(Arithmetic::Divide, sum.convert(Type::Float64), Expr::constant(2f64.to_bits() as i64, Type::Float64))
         }
-        Type::Date | Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_) | Type::Time | Type::Interval(_) => {
+        Type::Date | Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_) | Type::Time | Type::TimeNs | Type::Interval(_) => {
             // Always rounded down. The sum of two timestamps may not fit, but that of their halves does.
             let to = if ty == Type::Date { Type::Timestamp } else { ty };
             let moments = both().map(|day| if ty == Type::Date { moment(day, to) } else { day }).map(whole);
@@ -545,7 +559,16 @@ pub fn is_moment(ty: Type) -> bool {
 
 /// The same, or the time of a day or an interval. Strings next to these are of their type.
 pub fn is_time(ty: Type) -> bool {
-    is_moment(ty) || matches!(ty, Type::Time | Type::Interval(_))
+    is_moment(ty) || ty.is_time_of_day() || is_interval(ty)
+}
+
+/// The time of a day in this unit, rounded down.
+pub(super) fn as_time(value: Expr, ty: Type) -> Expr {
+    match (value.ty, ty) {
+        (Type::Time, Type::TimeNs) => from_units(value, 1000, ty),
+        (Type::TimeNs, Type::Time) => with_constant(Arithmetic::Floor, value, 1000, ty),
+        _ => value,
+    }
 }
 
 /// How many units of the second type are in one of the first.
@@ -665,6 +688,7 @@ pub fn compare(op: Comparison, left: Expr, right: Expr) -> Result<Expr> {
         (_, Type::Json) => return json::compare(op.swapped(), right, left),
         (Type::List(_), Type::List(_)) => return lists::compare(op, left, right),
         (Type::LargeDecimal { .. }, _) | (_, Type::LargeDecimal { .. }) => return compare_large(op, left, right),
+        (Type::Time, Type::TimeNs) | (Type::TimeNs, Type::Time) => return compare(op, as_time(left, Type::TimeNs), as_time(right, Type::TimeNs)),
         (Type::Interval(a), Type::Interval(b)) if [a, b] != [IntervalKind::Days; 2] => return compare(op, intervals::key(left), intervals::key(right)),
         _ => {}
     }
@@ -704,7 +728,7 @@ pub fn compare(op: Comparison, left: Expr, right: Expr) -> Result<Expr> {
             let [left, right] = [left, right].map(timestamp);
             Ok(Expr::compare(op, left, right))
         }
-        (_, Some(number)) if left.ty == right.ty && matches!(left.ty, Type::Time | Type::Interval(_)) => Ok(compared(op, left, number as i128)),
+        (_, Some(number)) if left.ty == right.ty && matches!(left.ty, Type::Time | Type::TimeNs | Type::Interval(_)) => Ok(compared(op, left, number as i128)),
         (_, Some(number)) if is_number(left.ty) && is_number(right.ty) => against(op, left, number as i128, scale(right.ty)),
         (Some(number), _) if is_number(right.ty) && is_number(left.ty) => against(op.swapped(), right, number as i128, scale(left.ty)),
         _ if is_number(left.ty) && is_number(right.ty) => {
@@ -1144,6 +1168,7 @@ pub fn common(left: Type, right: Type) -> Result<Type> {
         }
         _ if is_day(left) && is_day(right) => Ok(if length_of_day(left) > length_of_day(right) { left } else { right }),
         (Type::Int32, Type::Int64) | (Type::Int64, Type::Int32) => Ok(Type::Int64),
+        _ if left.is_time_of_day() && right.is_time_of_day() => Ok(Type::TimeNs),
         // Any text can stay what it is, but not all of it is JSON.
         (Type::Text, Type::Json) | (Type::Json, Type::Text) => Ok(Type::Text),
         (Type::List(left), Type::List(right)) => common(*left, *right).map(Type::list),

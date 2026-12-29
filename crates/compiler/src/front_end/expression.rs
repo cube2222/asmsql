@@ -266,7 +266,11 @@ fn any_expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
             Ok(exact) if matches!(ty.without_zone(), Type::Timestamp) && types::constant(&exact).is_some_and(|number| number % 1000 != 0) => Ok(exact),
             _ => literal_of(&string.value.value, ty),
         },
-        ast::Expr::TypedString(string) if let DataType::Time(..) = string.data_type => literal_of(&string.value.value, sql_type(&string.data_type, scope)?),
+        ast::Expr::TypedString(string) if matches!(string.data_type, DataType::Time(..)) || sql_type(&string.data_type, scope).is_ok_and(Type::is_time_of_day) => {
+            // As for timestamps, digits after the microseconds make it another type.
+            let (time, exact) = (literal_of(&string.value.value, sql_type(&string.data_type, scope)?)?, literal_of(&string.value.value, Type::TimeNs)?);
+            Ok(if types::constant(&types::as_time(time.clone(), Type::TimeNs)) == types::constant(&exact) { time } else { exact })
+        }
         _ if intervals::can_be_interval(expr) => intervals::calculated(expr, scope)?.value(),
         ast::Expr::UnaryOp { op, expr: inner } => match op {
             UnaryOperator::Plus => expression(inner, scope),
@@ -878,6 +882,14 @@ pub fn one_of_constants(value: Expr, list: &[&ast::Expr], scope: &mut dyn Scope)
                 let [constant, _] = zones::alike([constant, value.clone()]);
                 constant
             }
+            // It's left out if it has more digits than any value.
+            Side::Value(constant) if constant.ty.is_time_of_day() && value.ty.is_time_of_day() => {
+                let same = types::as_time(constant.clone(), value.ty);
+                if types::constant(&types::as_time(same.clone(), constant.ty)) != types::constant(&constant) {
+                    return Ok(None);
+                }
+                same
+            }
             Side::Value(constant) => constant,
             _ => return not_supported(),
         };
@@ -1013,6 +1025,8 @@ fn sql_type(ty: &DataType, scope: &dyn Scope) -> Result<Type> {
         DataType::JSON => Ok(Type::Json),
         DataType::Interval { fields: None, precision: None } => Ok(intervals::PARTS),
         DataType::Time(None | Some(6), TimezoneInfo::None | TimezoneInfo::WithoutTimeZone) => Ok(Type::Time),
+        DataType::Time(Some(9), TimezoneInfo::None | TimezoneInfo::WithoutTimeZone) => Ok(Type::TimeNs),
+        DataType::Custom(name, arguments) if name.to_string().eq_ignore_ascii_case("time_ns") && arguments.is_empty() => Ok(Type::TimeNs),
         DataType::Time(_, TimezoneInfo::Tz | TimezoneInfo::WithTimeZone) => unsupported(format!("{ty}, because without a date, an offset doesn't say what the local time is elsewhere. There's `TIME` without one")),
         DataType::Float(ExactNumberInfo::None) | DataType::Real | DataType::Float4 => Ok(Type::Float32),
         DataType::Double(ExactNumberInfo::None) | DataType::DoublePrecision | DataType::Float8 => Ok(Type::Float64),
@@ -1200,8 +1214,8 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Sc
         "sum" => of_numbers(&Aggregate::Sum, value?, &[Type::Boolean])?,
         "avg" => {
             let value = value?;
-            average_of = Some(value.ty).filter(|ty| matches!(ty, Type::Time | Type::Interval(_)));
-            of_numbers(&Aggregate::Average, value, &[Type::Time])?
+            average_of = Some(value.ty).filter(|ty| matches!(ty, Type::Time | Type::TimeNs | Type::Interval(_)));
+            of_numbers(&Aggregate::Average, value, &[Type::Time, Type::TimeNs])?
         }
         name if let Some(kind) = spread(name) => of_numbers(&|of| Aggregate::Spread { of, kind }, value?, &[])?,
         // Which values come more than once doesn't matter for these.

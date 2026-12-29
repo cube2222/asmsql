@@ -64,14 +64,15 @@ fn time_of_day(time: &str) -> Option<(i64, i64)> {
     (exists && second < 60 && is_number).then_some((time / SECOND, nanos))
 }
 
-/// The same as a [`Type::Time`](crate::Type::Time), without anything smaller than microseconds. 24:00 is the end of the day.
-pub fn time(text: &str) -> Option<i64> {
+/// The same as one of the types for the time of a day, without anything that's smaller than its unit. 24:00 is the end of the day.
+pub fn time(text: &str, ty: Type) -> Option<i64> {
     let text = text.trim();
+    let units = if ty.has_nanos() { 1000 } else { 1 };
     if let Some((seconds, nanos)) = time_of_day(text) {
-        return Some(seconds * SECOND + nanos / 1000);
+        return Some(seconds * SECOND * units + nanos * units / 1000);
     }
     let after_hour = text.strip_prefix("24")?;
-    (time_of_day(&format!("00{after_hour}"))? == (0, 0)).then_some(DAY)
+    (time_of_day(&format!("00{after_hour}"))? == (0, 0)).then_some(DAY * units)
 }
 
 /// A constant interval. Its parts are added in this order.

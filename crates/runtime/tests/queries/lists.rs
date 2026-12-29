@@ -514,6 +514,10 @@ fn lists_from_rows_and_back() {
             "SELECT array_agg(id ORDER BY id) FROM t".into(),
             "SELECT x, array_agg(id ORDER BY id) FILTER (WHERE id % 7 = 3) FROM t GROUP BY x".into(),
             "SELECT u.x, count(*) FROM unnest([1, 2, 2, NULL]) AS u(x) GROUP BY u.x".into(),
+            // The list is the same everywhere, but it has a name.
+            "SELECT id, v FROM t, (SELECT [1, 2] AS l), unnest(l) AS u(v) WHERE id < 50".into(),
+            "SELECT v FROM (SELECT 3 AS n), unnest([n, 7]) AS u(v)".into(),
+            "SELECT id, v FROM (SELECT [1, 2] AS l) AS c JOIN t ON t.id < 50 JOIN unnest(c.l) AS u(v) ON v < t.id".into(),
             "SELECT id, v, o FROM t, unnest(a) WITH ORDINALITY AS u(v, o)".into(),
             "SELECT id, v, o FROM t LEFT JOIN LATERAL unnest(a) WITH ORDINALITY AS u(v, o) ON true".into(),
             "SELECT id, unnest(a), unnest(s) FROM t".into(),

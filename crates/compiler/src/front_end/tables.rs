@@ -979,13 +979,19 @@ impl<'a> Source<'a> {
             return Ok(None);
         }
         let repeated = unnest.repeated(&mut left.scope(around))?;
-        if !repeated.lists.iter().any(unnest::depends_on_rows) && !keeps_rows {
+        let is_same = !repeated.lists.iter().any(unnest::depends_on_rows) && !keeps_rows;
+        if is_same && unnest.repeated(&mut NoColumns(around)).is_ok() {
             return Ok(None);
         }
         let names = self.names_of(unnest);
         if context.is_looking() {
             let (columns, _) = inputs.add_table(Origin::Joined, Schema::unknown(names.into_iter().zip(unnest.types(&repeated))));
             return Ok(Some(Lateral { left: left.clone(), right: self.named(columns, JoinTree::default())?, on: None, best: None }));
+        }
+        if is_same {
+            // It has a name, but it's still a table of its own.
+            let (columns, tree) = unnest.resolve(&repeated, names.clone(), inputs, context)?;
+            return Ok(Some(Lateral { left: left.clone(), right: self.named(columns_with(names, columns), tree)?, on: None, best: None }));
         }
         if left.tree.tables().len() < inputs.count_tables() {
             return unsupported(format!("`{}` of the tables before it within brackets in `FROM`", unnest.function.unwrap_or("unnest")));

@@ -3,7 +3,7 @@
 //! It tries the same ways in the same order as the code would, one after the other. For each instruction and each place in the string, it remembers whether it was
 //! there already, so it never does anything twice. That's only fast for short strings.
 
-use super::{Goal, Part, Set, Slots, WORD, Which, char_at, parse::Place, program::{At, Inst, Program}};
+use super::{Goal, MISSING, NO_MATCH, Part, SEPARATOR, Set, Slots, WORD, Which, char_at, parse::Place, program::{At, Inst, Program}};
 
 /// A pattern that's ready to run.
 #[derive(Debug)]
@@ -232,7 +232,22 @@ impl Goal {
         let of_group = |slots: &Slots, group: usize| slots[2 * group].zip(slots[2 * group + 1]).map_or(&[][..], |(start, end)| &text[start..end]);
         let (with, which) = match self {
             Goal::Matches | Goal::Count => unreachable!("the result is a number"),
-            Goal::Extract { group } => return result.extend(find(0).map_or(&[][..], |slots| of_group(&slots, *group))),
+            Goal::Extract { group, is_marked } => {
+                let nothing: &[u8] = if *is_marked { &[MISSING] } else { &[] };
+                let is_there = |slots: &Slots| slots[2 * group].is_some();
+                return result.extend(find(0).filter(|slots| is_there(slots)).as_ref().map_or(nothing, |slots| of_group(slots, *group)));
+            }
+            Goal::Captures { groups, all } => {
+                let mut is_first = true;
+                all_matches(text, if *all { Which::All } else { Which::First }, find, &mut |_, slots| {
+                    for group in groups {
+                        result.extend((!is_first).then_some(SEPARATOR));
+                        is_first = false;
+                        result.extend(if slots[2 * group].is_some() { of_group(slots, *group) } else { &[MISSING] });
+                    }
+                });
+                return result.extend(is_first.then_some(NO_MATCH));
+            }
             Goal::Replace { with, which } => (with, *which),
         };
         let (_, end) = all_matches(text, which, find, &mut |before, slots| {

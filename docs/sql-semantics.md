@@ -215,6 +215,14 @@ What PostgreSQL, DuckDB, DataFusion and we do where SQL leaves room, or where en
 - **`~` and `LIKE` are equally strong** for us, and come before `=` but after `||`. For PostgreSQL, `~` comes before `||`.
 - **Text that isn't valid UTF-8** can give any result, as long as it's safe.
 
+## Numbers as text
+
+Only PostgreSQL has `to_char` for numbers, and we return exactly the same for everything that we support. We've compared 5,400 combinations of formats and numbers.
+
+- **Supported:** `9`, `0`, `.` or `D`, `,` or `G`, `S`, `MI`, `FM` at the start, texts in quotes, and any other character, such as `%`, `$` or `€`. A `%` doesn't multiply by 100.
+- **Errors here:** `L`, `PL`, `SG`, `PR`, `RN`, `TH`, `V` and `EEEE`. A format also needs a digit before the point, and another one after it if there's a point. Without these, PostgreSQL only returns `#`, or leaves out everything after the point.
+- **`width_bucket(x, low, high, count)`** is as in PostgreSQL, too. The ends of the parts are exact for whole numbers and decimals, and not for floats. So 0.29 is in the 30th of 100 parts as a decimal, and in the 29th as a float.
+
 ## Regular expressions
 
 We follow RE2, as DuckDB does, with two exceptions: letters are about Unicode, and `\B` never matches in the middle of a character.
@@ -227,6 +235,9 @@ We follow RE2, as DuckDB does, with two exceptions: letters are about Unicode, a
 | `regexp_replace('aaa', 'a*', 'X', 'g')` | `XX` | `X` | `X` | `X` |
 | `regexp_count('aaa', 'a*')` | 2 | - | 1 | 1 |
 | `regexp_split_to_array('axxbc', 'x*')` | `a`, `b`, `c` | `a`, an empty text, `b`, `c` | - | `a`, `b`, `c` |
+| `substring(s FROM 'a(b)?')` | What the group matched, or the whole match without any group. Null if there's nothing | Error | Error | As in PostgreSQL |
+| `regexp_match(s, 'a(b)?')` | A list with the groups, where null is one that matched nothing. Null without a match | - | The same | The same |
+| `regexp_extract_all('baac', 'a*')` | - | An empty text, `aa`, and two empty ones | - | An empty text, `aa`, and an empty one |
 
 - **With ASCII, replacing `\w+` in `Müller` by `#` gives `#ü#`,** which is hardly ever what somebody wants. `[[:alpha:]]` is still ASCII, as everywhere.
 - **A broken pattern is an error right away if it's a constant.** If it's calculated, it's only one for rows that need it, like any other calculation.
@@ -246,6 +257,7 @@ We follow RE2, as DuckDB does, with two exceptions: letters are about Unicode, a
 | Nanoseconds in Parquet files | - | Kept | Kept | Kept, as `TIMESTAMP_NS` |
 | Nanoseconds cast to `DATE` or `TIMESTAMP` | - | Closest | Towards zero | Rounded down |
 
+- **`(a, b) OVERLAPS (c, d)`** is as in PostgreSQL, and the two others don't have it. The ends aren't a part of the periods, `b` can also be an interval, and `a` can be later than `b`.
 - **A date plus months stays a date,** because nothing in the result needs a time of day.
 - **Nanoseconds are kept,** because cutting them changes groups and comparisons. DuckDB's date functions round to microseconds first, so `date_trunc` of the last nanosecond of 1969 returns 1970 there. The old Parquet format with 96 bits stays in microseconds, as in DuckDB.
 - **Casts round down,** because the last moment of a day still belongs to that day.
@@ -556,13 +568,25 @@ PostgreSQL has none.
 - **In JSON, all keys are texts,** so `to_json(map {1: 'x'})` is `{"1":"x"}`, as in DuckDB.
 - **`unnest(m)` is an error,** as in both others. `unnest(map_entries(m))` works, and so do `map_keys` and `map_values`.
 
+## Pivots
+
+PostgreSQL has none. DataFusion can parse them, but not run them. We return the same as DuckDB, also the same names, with a few exceptions:
+
+- **`PIVOT t ON year USING count(*), sum(x)`** calls the columns `2024_count(*)` and `2024_sum(x)`. In DuckDB, the first one is `2024_count_star()`.
+- **`PIVOT (... FOR year IN (ANY))`, `IN (SELECT ...)` and `DEFAULT ON NULL (0)`** work as in Snowflake.
+- **Without a list of values, a query finds them first.** The columns are in the order of the values, so 2 comes before 10. DuckDB sorts them as texts. There can be at most 2,000 columns. `DESCRIBE` is an error then, because nobody knows the columns without running something.
+- **`UNPIVOT` leaves out nulls,** unless it has `INCLUDE NULLS`. With several values in a row, it leaves out the row if any of them is null.
+- **`LATERAL (VALUES ('a', t.a), ('b', t.b)) AS v (name, value)`** does the same as `UNPIVOT`, and works in PostgreSQL and DuckDB as well.
+
 ## Series
 
 `generate_series(1, 10, 3)` includes the end, and `range(1, 10, 3)` doesn't. DataFusion has none that depends on a column.
 
 | | PostgreSQL | DuckDB | DataFusion | Ours |
 |---|---|---|---|---|
-| `SELECT generate_series(1, 3)` | A row for each | A list | A list | **A list** |
+| `SELECT generate_series(1, 3)` | A row for each | A list | A list | A row for each |
+| `SELECT 'n' \|\| generate_series(1, 3)`, also with `+`, `::DATE` and so on | A row for each | Error | Error | A row for each |
+| `SELECT len(generate_series(1, 3))`, `SELECT range(3)` | Error | About a list | About a list | About a list |
 | `range(1, 3)` | Error | 1 and 2 | 1 and 2 | 1 and 2 |
 | `generate_series(3)` | Error | From 0 to 3 | From 0 to 3 | From 0 to 3 |
 | `FROM generate_series(1, 3) AS t`, the name of its column | `t` | `generate_series`, and `t` works as well | `value` | `t`, and `generate_series` works as well |
@@ -576,6 +600,7 @@ PostgreSQL has none.
 | `INTERVAL '1 day 12 hours'` as the step with a time zone | Works | Works | **Only the first value** | Works |
 | All numbers with 64 bits, `LIMIT 3` | Writes all of them to the disk first, so it never ends | No rows | Works | Works |
 
+- **In `SELECT`, `generate_series` makes rows,** as in PostgreSQL, because that's how people write all months between the first and the last order. As the argument of a function, it's a list, unless that function is about a single value, such as `to_char`. `range` always is a list, because only DuckDB and DataFusion have it.
 - With a time zone, all of them count hours in UTC, and days and months by the local time.
 - Each value is the one before plus the step, in all of them. So with months, from 2024-01-31 on, it's 02-29, 03-29 and 04-29. And once a time of day has moved because the clocks changed, it stays like that. In São Paulo, a series of days over 2017-10-15 is at 1:00 from that day on, so the last day can be missing.
 - There are no rows if a part is null, or if the end comes before the start.

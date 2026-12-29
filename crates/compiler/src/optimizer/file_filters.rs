@@ -9,6 +9,10 @@ use std::ops::Range;
 /// for all rows of a file.
 pub fn filters_of_files(front_end: &FrontEnd, columns: &[Range<usize>], options: &OptimizerOptions) -> Result<Vec<Vec<Vec<Expr>>>, Error> {
     let mut planner = Planner::new(front_end, vec![Source::default(); columns.len()], options)?;
+    if planner.program.is_only_first() {
+        // Nobody knows yet what else reads them.
+        return Ok(vec![vec![vec![]]; columns.len()]);
+    }
     planner.optimize();
     let mut filters = vec![vec![]; columns.len()];
     for number in planner.order() {

@@ -166,3 +166,73 @@ fn similar_texts() {
         error(&format!("SELECT s SIMILAR TO {pattern} FROM t"));
     }
 }
+
+/// Parts of a text that a pattern finds, where null means that there are none. What isn't in PostgreSQL is as in DuckDB.
+#[test]
+fn matches_of_patterns() {
+    let null = "NULL|NULL|NULL|NULL|NULL|NULL|NULL";
+    for (expr, expected) in [
+        ("substring(s FROM '[aeiou]')", "a|NULL|NULL|a|a|NULL|e"),
+        ("substring(s FROM '(.)[%n]')", "NULL|NULL|NULL|a|NULL|NULL|w"),
+        ("substring(s, '(x)?[a-c]')", null),
+        ("substring(s FROM 'x*')", "|NULL|||||"),
+        ("substring(s FROM d)", "NULL|NULL|NULL|%|NULL|NULL|NULL"),
+        ("regexp_substr(s, '([a-z])[%o]')", "NULL|NULL|NULL|a%|NULL|NULL|ro"),
+        ("regexp_substr(s, '([A-Z])[%O]', 1, 1, 'i', 1)", "NULL|NULL|NULL|a|NULL|NULL|r"),
+        ("regexp_match(s, '(\\d+)-?(\\d+)?')", "NULL|NULL|NULL|NULL|NULL|[030, NULL]|NULL"),
+        ("regexp_match(s, 'b')", "[b]|NULL|NULL|NULL|[b]|NULL|[b]"),
+        ("regexp_match(s, '')", "['']|NULL|['']|['']|['']|['']|['']"),
+        ("(regexp_match(s, '(\\d+)-?(\\d+)?'))[1]", "NULL|NULL|NULL|NULL|NULL|030|NULL"),
+        ("(regexp_match(s, '(\\d+)-?(\\d+)?'))[2]", null),
+        ("(regexp_match(s, '(\\d+)-?(\\d+)?'))[3]", null),
+        ("(regexp_match(s, '[A-Z]', 'i'))[1]", "a|NULL|NULL|a|a|NULL|t"),
+        ("regexp_extract_all(s, '[a-z]')", "[a, b]|NULL|[]|[a, c]|[a, b]|[]|[t, h, e, q, u, i, c, k, b, r, o, w, n, f, o, x, w, h, i, c, h, j, u, m, p, s, o, v, e, r, t, h, e, l, a, z, y, d, o, g]"),
+        ("regexp_extract_all(s, '(\\d)(\\d)?', 2)", "[]|NULL|[]|[]|[]|[3, NULL, 2, 4, 6, NULL]|[]"),
+        ("regexp_extract(s, '(\\d+)\\) (\\d+)', ['area', 'rest'])", "{'area': '', 'rest': ''}|{'area': NULL, 'rest': NULL}|{'area': '', 'rest': ''}|{'area': '', 'rest': ''}|{'area': '', 'rest': ''}|{'area': 030, 'rest': 12}|{'area': '', 'rest': ''}"),
+    ] {
+        assert_eq!(column(expr), expected, "{expr}");
+    }
+    assert!(error("SELECT substring(s FROM '(') FROM t").contains("regular expression"));
+    assert!(error("SELECT regexp_match(s, 'a', 'q') FROM t").contains("options"));
+}
+
+#[test]
+fn numbers_in_formats() {
+    let run = |sql: &str| run(sql).unwrap_or_else(|error| panic!("{sql}: {error}")).concat().join("|");
+    assert_eq!(run("SELECT to_char(1234.5, 'FM999,990.00'), to_char(-7, '000'), to_char(0.256 * 100, 'FM990.0%'), to_char(1234567.891, 'FM$9,999,999.99'), to_char(NULL::INTEGER, '9')"), "1,234.50|-007|25.6%|$1,234,567.89|NULL");
+    assert_eq!(run("SELECT to_char(x, 'FM9990.00') FROM (VALUES (1), (-999.995), (9999.995), (NULL)) t(x) ORDER BY x"), "-1000.00|1.00|####.##|NULL");
+    for ty in ["SMALLINT", "INTEGER", "BIGINT", "UBIGINT", "DOUBLE", "REAL", "DECIMAL(9, 3)", "DECIMAL(38, 10)"] {
+        assert_eq!(run(&format!("SELECT to_char(x::{ty}, 'FM999,999.0'), to_char(x::{ty}, 'S9') FROM (VALUES (1), (20), (30000)) t(x) ORDER BY x")), "1.0|+1|20.0|+#|30,000.0|+#", "{ty}");
+    }
+    assert_eq!(run("SELECT to_char(x, 'FM9999999999999999990'), to_char(x, '99') FROM (VALUES (9223372036854775807), (-9223372036854775807 - 1)) t(x) ORDER BY x"), "-9223372036854775808|-##|9223372036854775807| ##");
+    assert_eq!(run("SELECT to_char(x, 'FM990.0') FROM (VALUES ('NaN'::DOUBLE), ('Infinity'), (1e300), (-1e300), (0.05)) t(x)"), "###.#|###.#|###.#|-###.#|0.1");
+    assert_eq!(run("SELECT to_char(sum(x), 'FM999,999,999,999,999,999,990.00') FROM (VALUES (999999999999999999.99::DECIMAL(20, 2)), (0.01)) t(x)"), "1,000,000,000,000,000,000.00");
+    for format in ["999PR", "L99", "9EEEE", "x", ".99"] {
+        assert!(error(&format!("SELECT to_char(5, '{format}')")).contains("the format"), "{format}");
+    }
+    assert!(error("SELECT to_char(5, s) FROM t").contains("constant"));
+}
+
+#[test]
+fn parts_and_periods() {
+    let run = |sql: &str| run(sql).unwrap_or_else(|error| panic!("{sql}: {error}")).concat().join("|");
+    assert_eq!(run("SELECT width_bucket(5.35, 0.024, 10.06, 5), width_bucket(0, 0, 10, 5), width_bucket(10, 0, 10, 5), width_bucket(-1, 0, 10, 5), width_bucket(3, 10, 0, 5), width_bucket(11, 10, 0, 5), width_bucket(0, 10, 0, 5)"), "3|1|6|0|4|0|6");
+    // With floats, 0.29 * 100 is a bit less than 29.
+    assert_eq!(run("SELECT width_bucket(x, 0, 1, 100), width_bucket(x::DOUBLE, 0, 1, 100), width_bucket(NULL, 0, 1, 100) FROM (VALUES (0.29)) t(x)"), "30|29|NULL");
+    assert_eq!(run("SELECT width_bucket(x, low, high, 4) FROM (VALUES (1, 0, 8, 1), (7, 8, 0, 2), (8, 0, 8, 3), (3, NULL, 2, 4)) t(x, low, high, n) ORDER BY n"), "1|1|5|NULL");
+    for sql in ["SELECT width_bucket(5, 3, 3, 2)", "SELECT width_bucket(5, 0, 3, 0)", "SELECT width_bucket(1, x, 2, 2) FROM (VALUES (1), (2)) t(x)"] {
+        assert!(error(sql).contains("width_bucket"), "{sql}");
+    }
+
+    let period = |start: i64, end: &str| format!("(DATE '2024-01-01' + {start}, DATE '2024-01-01' + {end})");
+    for (first, second, expected) in [
+        ((0, "31"), (31, "60"), "false"), ((0, "32"), (31, "60"), "true"), ((31, "0"), (14, "14"), "true"), ((14, "14"), (14, "20"), "true"), ((20, "20"), (14, "20"), "false"),
+        ((0, "INTERVAL '40 days'"), (31, "60"), "true"), ((0, "NULL"), (0, "60"), "NULL"), ((4, "NULL"), (0, "60"), "true"), ((4, "NULL"), (5, "60"), "NULL"),
+    ] {
+        let sql = format!("SELECT {} OVERLAPS {}", period(first.0, first.1), period(second.0, second.1));
+        assert_eq!(run(&sql), expected, "{sql}");
+    }
+    assert_eq!(run("SELECT (TIME '10:00', TIME '11:00') OVERLAPS (TIME '10:30', INTERVAL '1 hour'), ('2024-01-01', '2024-02-01') OVERLAPS (TIMESTAMP '2024-01-15 10:00', '2024-03-01')"), "true|true");
+    assert_eq!(run("SELECT count(*) FROM (VALUES (1, 3), (3, 5), (4, 9)) a(s, e), (VALUES (2, 4), (9, 12)) b(s, e) WHERE (DATE '2024-01-01' + a.s, DATE '2024-01-01' + a.e) OVERLAPS (DATE '2024-01-01' + b.s, DATE '2024-01-01' + b.e)"), "2");
+    assert!(error("SELECT (1, 5) OVERLAPS (2, 3)").contains("dates and times"));
+}

@@ -17,6 +17,12 @@ enum Kind {
     /// The same for a pattern of `SIMILAR TO`.
     IsSimilar { escape: Option<char> },
     Extract { group: usize },
+    /// The first group, or the whole match if the pattern has none. It's [marked](Goal::Extract) if there's nothing.
+    First,
+    /// The same for a certain group.
+    Group(usize),
+    /// All groups, or the whole match if there are none, see [`Goal::Captures`].
+    Captures,
     /// What takes the place of a match comes with each row as well.
     Replace,
 }
@@ -36,6 +42,21 @@ impl CalculatedRegex {
     /// `regexp_extract`
     pub fn extract(group: usize, options: &str) -> Result<CalculatedRegex, String> {
         Ok(CalculatedRegex { kind: Kind::Extract { group }, options: Options::new(options, false)? })
+    }
+
+    /// `substring(text FROM pattern)`
+    pub fn first(options: &str) -> Result<CalculatedRegex, String> {
+        Ok(CalculatedRegex { kind: Kind::First, options: Options::new(options, false)? })
+    }
+
+    /// `regexp_substr`, or a value of what `regexp_match` returns.
+    pub fn group(group: usize, options: &str) -> Result<CalculatedRegex, String> {
+        Ok(CalculatedRegex { kind: Kind::Group(group), options: Options::new(options, false)? })
+    }
+
+    /// `regexp_match`
+    pub fn captures(options: &str) -> Result<CalculatedRegex, String> {
+        Ok(CalculatedRegex { kind: Kind::Captures, options: Options::new(options, false)? })
     }
 
     /// `regexp_replace`
@@ -74,8 +95,11 @@ impl CalculatedRegex {
         let (node, groups) = parse(&pattern, self.options)?;
         let goal = match self.kind {
             Kind::Matches | Kind::IsSimilar { .. } => return Ok((pattern, without_ends(node), Goal::Matches)),
-            Kind::Extract { group } if group > groups => return Err(format!("it doesn't have {group} groups")),
-            Kind::Extract { group } => Goal::Extract { group },
+            Kind::Extract { group } | Kind::Group(group) if group > groups => return Err(format!("it doesn't have {group} groups")),
+            Kind::Extract { group } => Goal::Extract { group, is_marked: false },
+            Kind::First => Goal::Extract { group: groups.min(1), is_marked: true },
+            Kind::Group(group) => Goal::Extract { group, is_marked: true },
+            Kind::Captures => Goal::Captures { groups: if groups == 0 { vec![0] } else { (1..=groups).collect() }, all: false },
             Kind::Replace => Goal::Replace { with: parts(&text(1), groups)?, which: if self.options.all { Which::All } else { Which::First } },
         };
         Ok((pattern, node, goal))

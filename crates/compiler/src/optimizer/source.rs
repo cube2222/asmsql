@@ -42,15 +42,16 @@ impl Planner<'_> {
     /// them applies.
     pub(super) fn store_unrepeatable(&mut self) {
         let is_stored = self.named.keys().any(|named| matches!(named, Named::Table(_)));
-        if !is_stored && let [Query { plan, .. }] = &self.program.queries[..] && let Plan::Scan { origin: Origin::Table(_), .. } = plan.source() {
+        let is_only_first = self.program.is_only_first();
+        if !is_stored && !is_only_first && let [Query { plan, .. }] = &self.program.queries[..] && let Plan::Scan { origin: Origin::Table(_), .. } = plan.source() {
             return;
         }
         for table in (0..self.sources.len()).filter(|table| !self.sources[*table].is_repeatable).collect::<Vec<_>>() {
-            // A later program can need other columns, but only those that are in the statement.
+            // A later program can need other columns, but only those that are in the statement. If most of it isn't resolved yet, that could be any.
             let needs = self.program.queries.iter().flat_map(|Query { plan, .. }| plan.needs_of_tables(vec![vec![]; plan.tables().len()]));
             let needs: Vec<NeedsOfTable> = needs.filter(|needs| *needs.origin == Origin::Table(table)).collect();
             let Some(facts) = needs.first().map(|needs| needs.facts.clone()) else { continue };
-            let columns: BTreeSet<usize> = needs.into_iter().flat_map(|needs| needs.columns).collect();
+            let columns: BTreeSet<usize> = if is_only_first { (0..facts.columns.len()).collect() } else { needs.into_iter().flat_map(|needs| needs.columns).collect() };
             let names = (0..facts.columns.len()).map(|number| number.to_string()).collect();
             let exprs: Vec<Expr> = columns.iter().map(|number| Expr::column(*number, facts.columns[*number].ty)).collect();
             // If nobody needs any, it's still about how many rows there are.

@@ -1,6 +1,6 @@
 //! `VALUES`, whose rows are a part of the statement.
 
-use super::{Columns, Output, expression::{NoColumns, alternatives, is_null}, subqueries::{Around, is_constant}, tables::Inputs, unsupported};
+use super::{Columns, Output, expression::{Scope, alternatives, is_null}, subqueries::is_constant, tables::Inputs, unsupported};
 use crate::{Column, Comparison, Constants, Expr, Facts, JoinTree, Origin, Result, Schema, Type};
 use sqlparser::ast;
 use std::sync::Arc;
@@ -16,17 +16,17 @@ impl<'a> Rows<'a> {
         Ok(Rows(rows))
     }
 
-    /// Adds the rows as a table, and returns its columns.
-    pub fn resolve(&self, inputs: &mut Inputs, around: Around) -> Result<(Columns, JoinTree)> {
+    /// Adds the rows as a table, and returns its columns. With the tables before it in the scope, each of their rows gets rows of its own.
+    pub fn resolve(&self, inputs: &mut Inputs, scope: &mut dyn Scope) -> Result<(Columns, JoinTree)> {
         let Rows(rows) = self;
-        let column = |number: usize| {
+        let mut column = |number: usize| {
             let values: Vec<Option<&ast::Expr>> = rows.iter().map(|row| Some(&row[number])).collect();
             if values.iter().flatten().all(|value| is_null(value)) {
                 return Ok(vec![Expr::null(Type::Int32); rows.len()]);
             }
-            alternatives(&values, &mut NoColumns(around))
+            alternatives(&values, scope)
         };
-        let columns = (0..rows[0].len()).map(column).collect::<Result<Vec<Vec<Expr>>>>()?;
+        let columns = (0..rows[0].len()).map(&mut column).collect::<Result<Vec<Vec<Expr>>>>()?;
         // As in DuckDB.
         let name = |number: usize| format!("col{number}");
         if columns.iter().flatten().all(is_constant) {

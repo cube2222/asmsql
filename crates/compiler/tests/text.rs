@@ -4,7 +4,7 @@ mod kernels;
 
 use backend::{Builder, Kernel, P, Pool};
 use compiler::{
-    CalculatedRegex, Case, ColumnType, CompareFn, Comparison, ConstantText, DigestKind, Encoding, CsvField, End, Error, Nulls, Pad, Pattern, Regex, RegexBuffers, Replace, RowFunction, SEPARATOR, Substring, TEXT_DECODE_SLACK, TEXT_SLACK, Text, TextDecodeFn, TextDecoder, TextFn,
+    CalculatedRegex, Case, ColumnType, CompareFn, Comparison, ConstantText, DigestKind, Encoding, CsvField, End, Error, MISSING, NO_MATCH, Nulls, NumberFormat, Pad, Pattern, Regex, RegexBuffers, Replace, RowFunction, SEPARATOR, Substring, TEXT_DECODE_SLACK, TEXT_SLACK, Text, TextDecodeFn, TextDecoder, TextFn,
     TextForms, TextFunction, TextInput, TextList, TextNumbers, TextRange, TextWork, Translate, Trim, Type, WorkSize, Zone, compare_columns, compare_texts, error_at, parse_text, run_text,
 };
 use kernels::{Random, Row, Views, applied, check, check_rows, text};
@@ -109,6 +109,9 @@ fn check_interpreter(pattern: &str, group: usize, with: &str, options: &str, str
         (CalculatedRegex::matches(&plain), Regex::matches(pattern, &plain)),
         (CalculatedRegex::extract(group, &plain), Regex::extract(pattern, group, &plain)),
         (CalculatedRegex::replace(options), Regex::replace(pattern, with, options)),
+        (CalculatedRegex::first(&plain), CalculatedRegex::first(&plain).unwrap().regex(&[pattern.as_bytes()])),
+        (CalculatedRegex::group(group, &plain), CalculatedRegex::group(group, &plain).unwrap().regex(&[pattern.as_bytes()])),
+        (CalculatedRegex::captures(&plain), CalculatedRegex::captures(&plain).unwrap().regex(&[pattern.as_bytes()])),
     ];
     let mut buffers = RegexBuffers::default();
     for (calculated, regex) in all {
@@ -178,7 +181,9 @@ fn regular_expressions() {
         check_interpreter(&pattern, group, with, options, &strings);
         let plain = options.replace('g', "");
         let all = [Regex::matches(&pattern, &plain), Regex::extract(&pattern, group, &plain), Regex::replace(&pattern, with, options), Regex::count(&pattern, &plain), Regex::separate(&pattern, &plain)];
-        for regex in all.into_iter().flatten() {
+        // Of these, some results are marked as missing.
+        let others = [CalculatedRegex::first(&plain), CalculatedRegex::group(group, &plain), CalculatedRegex::captures(&plain)].map(|regex| regex.unwrap().regex(&[pattern.as_bytes()]));
+        for regex in all.into_iter().chain(others).chain([Regex::extract_all(&pattern, group, &plain)]).flatten() {
             tested += 1;
             with_bitmap += regex.has_bitmap() as usize;
             check(&TextFunction::Regex(regex.into()), &strings, &views, seed % 5 == 0, |_| true);
@@ -240,6 +245,12 @@ fn classes_of_characters() {
             assert_eq!(Regex::count(&pattern, "").unwrap().apply(text.as_bytes()), theirs.find_iter(text).count() as i64, "{pattern} in {text:?}");
             let (separated, parts) = (Regex::separate(&pattern, "").unwrap().apply_text(text.as_bytes()), theirs.split(text).map(str::as_bytes).collect::<Vec<_>>());
             assert_eq!(separated.split(|byte| *byte == SEPARATOR).collect::<Vec<_>>(), parts, "{pattern} in {text:?}");
+            let all = Regex::extract_all(&pattern, 0, "").unwrap().apply_text(text.as_bytes());
+            let found: Vec<&[u8]> = theirs.find_iter(text).map(|found| found.as_str().as_bytes()).collect();
+            assert_eq!(all, if found.is_empty() { vec![NO_MATCH] } else { found.join(&SEPARATOR) }, "{pattern} in {text:?}");
+            let captures = CalculatedRegex::captures("").unwrap().regex(&[pattern.as_bytes()]).unwrap().apply_text(text.as_bytes());
+            let groups = theirs.captures(text).map(|found| found.iter().skip((found.len() > 1) as usize).map(|group| group.map_or(&[MISSING][..], |group| group.as_str().as_bytes())).collect::<Vec<_>>());
+            assert_eq!(captures, groups.map_or(vec![NO_MATCH], |groups| groups.join(&SEPARATOR)), "{pattern} in {text:?}");
         }
         check(&TextFunction::Regex(ours.into()), &strings, &views, round % 10 == 0, |_| true);
     }
@@ -1367,5 +1378,85 @@ fn stored_strings() {
                 }
             }
         }
+    }
+}
+
+/// Numbers in the formats of `to_char`, compared with what PostgreSQL returns.
+#[test]
+fn formats_of_numbers() {
+    let mut wrong = vec![];
+    for (format, results) in [
+        // 0, 5, -5, 0.5, -0.05, 12.345, 1234.5 and 99999
+        ("999", ["   0", "   5", "  -5", "   1", "   0", "  12", " ###", " ###"]),
+        ("FM999", ["0", "5", "-5", "1", "0", "12", "###", "###"]),
+        ("000", [" 000", " 005", "-005", " 001", " 000", " 012", " ###", " ###"]),
+        ("9,999.99", ["      .00", "     5.00", "    -5.00", "      .50", "     -.05", "    12.35", " 1,234.50", " #,###.##"]),
+        ("FM9,999.99", ["0.", "5.", "-5.", ".5", "-.05", "12.35", "1,234.5", "#,###.##"]),
+        ("FM9,990.00", ["0.00", "5.00", "-5.00", "0.50", "-0.05", "12.35", "1,234.50", "#,###.##"]),
+        ("S999", ["  +0", "  +5", "  -5", "  +1", "  +0", " +12", "+###", "+###"]),
+        ("999S", ["  0+", "  5+", "  5-", "  1+", "  0+", " 12+", "###+", "###+"]),
+        ("MI999", ["   0", "   5", "-  5", "   1", "   0", "  12", " ###", " ###"]),
+        ("999MI", ["  0 ", "  5 ", "  5-", "  1 ", "  0 ", " 12 ", "### ", "### "]),
+        ("FM$9,999.00", ["$.00", "$5.00", "$-5.00", "$.50", "$-.05", "$12.35", "$1,234.50", "$#,###.##"]),
+        ("999%", ["   0%", "   5%", "  -5%", "   1%", "   0%", "  12%", " ###%", " ###%"]),
+        ("99 999", ["      0", "      5", "     -5", "      1", "      0", "     12", "  1 235", " 99 999"]),
+        ("FM0,000", ["0,000", "0,005", "-0,005", "0,001", "0,000", "0,012", "1,235", "#,###"]),
+        ("\"n: \"999", ["n:    0", "n:    5", "n:   -5", "n:    1", "n:    0", "n:   12", "n:  ###", "n:  ###"]),
+        ("fm990.0 €", ["0.0 €", "5.0 €", "-5.0 €", "0.5 €", "-0.1 €", "12.3 €", "###.# €", "###.# €"]),
+    ] {
+        let of = NumberFormat::new(format).unwrap();
+        for (number, expected) in [0.0, 5.0, -5.0, 0.5, -0.05, 12.345, 1234.5, 99999.0].into_iter().zip(results) {
+            let result = String::from_utf8(of.apply(rounded(number, of.scale).as_bytes())).unwrap();
+            if result != expected {
+                wrong.push(format!("{number} as `{format}` is {result:?} instead of {expected:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    for format in ["", "FM", "abc", "$", ".99", "99.", "9.9.9", "S99S", "SMI9", "9EEEE", "L999", "999PR", "RN", "99V9", "9\"x", "9999999999999999.99999999999999999", &"9,".repeat(20)] {
+        assert!(NumberFormat::new(format).is_err(), "{format}");
+    }
+}
+
+/// With this many digits after the point, where the middle goes away from 0.
+fn rounded(number: f64, scale: usize) -> String {
+    let factor = 10f64.powi(scale as i32);
+    let digits = (number.abs() * factor + 0.5 + 1e-9).floor() as i64;
+    let sign = if number < 0.0 && digits > 0 { "-" } else { "" };
+    let text = format!("{digits:0width$}", width = scale + 1);
+    let (whole, fraction) = text.split_at(text.len() - scale);
+    format!("{sign}{whole}{}{fraction}", if scale > 0 { "." } else { "" })
+}
+
+#[test]
+fn random_formats_of_numbers() {
+    let mut random = Random(31);
+    for round in 0..400 {
+        let mut format = String::from(["", "FM"][random.below(2)]);
+        format += ["", "S", "MI", "$", "\"a b\""][random.below(5)];
+        let sign_first = format.contains(['S', 'M']) && !format.ends_with("FM");
+        for place in (0..1 + random.below(9)).rev() {
+            format.push(['9', '9', '9', '0'][random.below(4)]);
+            format += if place > 0 && place % 3 == 0 { [",", " ", ""][random.below(3)] } else { "" };
+        }
+        if random.below(2) == 0 {
+            format.push('.');
+            (0..1 + random.below(8)).for_each(|_| format.push(['9', '0'][random.below(2)]));
+        }
+        format += ["", "%", " €", if sign_first { "" } else { "S" }, if sign_first { "" } else { "MI" }][random.below(5)];
+        let of = NumberFormat::new(&format).unwrap();
+        let digits = |random: &mut Random, count: usize| (0..count).map(|_| ['0', '0', '5', '9'][random.below(4)]).collect::<String>();
+        let mut numbers: Vec<Vec<u8>> = (0..60).map(|_| {
+            let count = 1 + random.below(of.whole + 2);
+            let whole = digits(&mut random, count).trim_start_matches('0').to_string();
+            let whole = if whole.is_empty() { "0".into() } else { whole };
+            let point = if of.scale > 0 { format!(".{}", digits(&mut random, of.scale)) } else { String::new() };
+            format!("{}{whole}{point}", ["", "-"][random.below(2)]).into_bytes()
+        }).collect();
+        // Nulls can be empty, and others are never there. They only have to stay within the memory.
+        let scale = of.scale;
+        numbers.extend([vec![], b"-".to_vec(), b"0".to_vec(), vec![0xff; 40], b".....................".to_vec()]);
+        let views = Views::new(&numbers, &mut random);
+        check(&TextFunction::FormatNumber(of.into()), &numbers, &views, round % 4 == 0, |number| number.iter().any(u8::is_ascii_digit) && number.len() < 25 && number.contains(&b'.') == (scale > 0));
     }
 }

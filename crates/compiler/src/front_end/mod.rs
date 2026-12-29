@@ -23,12 +23,15 @@ mod lists;
 mod making_json;
 mod maps;
 mod math;
+mod number_formats;
 mod numbers;
 mod outside;
 mod pairs;
+mod pivots;
 mod quantiles;
 mod random;
 mod recursion;
+mod rows_in_select;
 mod running_texts;
 mod script;
 mod series;
@@ -240,10 +243,12 @@ impl<'a> Clauses<'a> {
     /// The tables in `FROM`. If there's a `COLUMNS` in this query, it's replaced now that they are known, and then the statement is resolved again.
     fn tables(&self, before: Option<Tables>, inputs: &mut Inputs, around: Around) -> Result<Tables> {
         let tables = self.from.resolve(before, inputs, around)?;
-        if around.context.has_columns
-            && let Some(expanded) = self.expanded(&tables.scope(around))?
-        {
-            return Err(around.context.expand(expanded));
+        if around.context.has_columns {
+            let scope = tables.scope(around);
+            let pivoted = self.pivoted(&scope, around)?;
+            if let Some(expanded) = pivoted.map_or_else(|| self.expanded(&scope), |pivoted| Ok(Some(pivoted)))? {
+                return Err(around.context.expand(expanded));
+            }
         }
         Ok(tables)
     }

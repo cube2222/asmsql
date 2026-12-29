@@ -193,7 +193,7 @@ Claude made these, and Kuba has seen them and found that they make sense. They a
 - A `RANGE` window over days with a time zone is an error if the zone changes its clocks.
 - `strptime`, `to_date` and `to_timestamp` need texts that fit the whole format. Except for `strptime`, they take formats as in C and as in PostgreSQL, like `to_char`.
 - In PostgreSQL's formats, the `T` in `DDTHH24` stands for itself.
-- `generate_series` over dates returns timestamps without a time zone, and in `SELECT`, it's a list.
+- `generate_series` over dates returns timestamps without a time zone.
 
 **Memory and speed**
 

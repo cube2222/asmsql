@@ -19,7 +19,11 @@ impl Engine {
 
     pub(crate) fn describe(&self, statement: &Statement, opened: &mut Opened, cancel: &Cancel) -> Result<QueryResult> {
         let schemas: Vec<_> = self.tables_of(statement, opened, cancel)?.iter().map(|table| table.schema()).collect();
-        let Program { queries, root, .. } = statement.program(&schemas, &Known::default())?;
+        let program = statement.program(&schemas, &Known::default())?;
+        if program.is_only_first() {
+            return Err(compiler::Error::Unsupported("`DESCRIBE` of a `PIVOT` without a list of values, because its columns depend on the rows".into()).into());
+        }
+        let Program { queries, root, .. } = program;
         let rows = queries[root].result().into_iter().map(|(name, ty)| vec![name, ty.name()]).collect();
         self.texts(&["column_name", "column_type"], rows, cancel)
     }
@@ -45,7 +49,7 @@ impl Engine {
             let sources = tables.iter().zip(&schemas).zip(statement.tables()).map(|((table, schema), name)| table.source(name.clone()).with_columns(schema)).collect();
             let program = |known: &Known| {
                 let program = statement.program(&schemas, known)?;
-                Ok(if let Some(to) = to { to.rows(program)?.0 } else { program })
+                Ok(if let Some(to) = to && !program.is_only_first() { to.rows(program)?.0 } else { program })
             };
             let mut lines = compiler::explain(&program, to, sources, &self.options.optimizer)?;
             // About files that aren't needed.

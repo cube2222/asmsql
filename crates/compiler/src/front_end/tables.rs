@@ -912,7 +912,7 @@ impl<'a> Source<'a> {
                 Ok(without_open(inputs.add_table(origin, schema)))
             })?,
             SourceKind::LastRound(round) => recursion::last_round(*round, context, inputs, outer)?,
-            SourceKind::Rows(rows) => without_open(rows.resolve(inputs, around)?),
+            SourceKind::Rows(rows) => without_open(rows.resolve(inputs, &mut NoColumns(around))?),
             SourceKind::Unnest(unnest) if let Some(series) = unnest.series(&mut NoColumns(around))? && let Some((origin, facts)) = series.table(unnest.has_place)? => {
                 let (mut columns, tree) = inputs.add_table(origin, Schema::new(self.names_of(unnest), facts));
                 let value = &mut columns.supported[0].expr;
@@ -949,6 +949,15 @@ impl<'a> Source<'a> {
     fn lateral(&self, left: &Tables, filters: &[&ast::Expr], inputs: &mut Inputs, around: Around, [can_merge, can_be_best]: [bool; 2]) -> Result<Option<Lateral>> {
         if let SourceKind::Unnest(_) = self.of {
             return self.unnested(left, false, inputs, around);
+        }
+        // Such as `t, LATERAL (VALUES ('a', t.a), ('b', t.b)) AS v (name, value)`, which turns columns into rows.
+        if let SourceKind::Rows(rows) = &self.of {
+            let is_independent = !matches!(rows.resolve(&mut inputs.clone(), &mut NoColumns(around)), Err(Error::UnknownColumn(_)));
+            if is_independent {
+                return Ok(None);
+            }
+            let (columns, tree) = rows.resolve(inputs, &mut left.scope(around))?;
+            return Ok(Some(Lateral { left: left.clone(), right: self.named(columns, tree)?, on: None, best: None }));
         }
         let SourceKind::Subquery { query, body, is_named: false } = &self.of else { return Ok(None) };
         let context = around.context;

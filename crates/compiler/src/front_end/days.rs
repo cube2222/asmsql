@@ -2,9 +2,10 @@
 
 use super::{
     dates::{self, part_name},
-    expression::{Scope, constant_text, expression, literal_of, string, text},
+    expression::{Scope, alternatives, constant_text, expression, literal_of, string, text},
     formats::{self, Shape, Word},
     intervals::{self, Interval, Timed, is_zero, product, sum},
+    number_formats,
     types::{self, calculation, constant, date, is_moment, length_of_day, long, timestamp, with_constant},
     unsupported, zones,
 };
@@ -18,6 +19,42 @@ use sqlparser::ast;
 pub fn now(scope: &dyn Scope) -> Expr {
     let context = scope.around().context;
     Expr::constant(context.now, Type::TimestampTz(context.zone))
+}
+
+/// `(start, end) OVERLAPS (start, end)`: whether both periods have something in common, without their ends. Instead of an end, there can be an interval, and both can also be in the other
+/// order. A period without any length is a single moment. If an end is null, the result only is if it could make a difference.
+pub fn overlaps(expr: &ast::Expr, periods: [&ast::Expr; 2], scope: &mut dyn Scope) -> Result<Expr> {
+    let [ast::Expr::Tuple(first), ast::Expr::Tuple(second)] = periods else { return unsupported(expr) };
+    let [[first_start, first_end], [second_start, second_end]] = [&first[..], &second[..]] else { return unsupported(expr) };
+    let lengths = [first_end, second_end].map(|end| match intervals::timed(end, scope) {
+        Ok(Timed::Interval(interval)) => Some(interval),
+        _ => None,
+    });
+    let written = [Some(first_start), Some(first_end).filter(|_| lengths[0].is_none()), Some(second_start), Some(second_end).filter(|_| lengths[1].is_none())];
+    let moments = alternatives(&written, scope)?;
+    if let Some(other) = moments.iter().find(|moment| !types::is_null(moment) && !is_moment(moment.ty) && !moment.ty.is_time_of_day()) {
+        return unsupported(format!("`{expr}` with {}, because it's about dates and times", other.ty));
+    }
+    let [first_start, first_end, second_start, second_end] = moments.try_into().expect("there are four");
+    let [first, second] = lengths;
+    // The earlier one comes first. If only one of them is there, it's the start.
+    let in_order = |start: Expr, end: Expr, length: Option<Interval>| -> Result<[Expr; 2]> {
+        let end = length.map_or(end, |length| moved(start.clone(), length));
+        let [start, end] = types::alternatives(vec![Some(start), Some(end)])?.try_into().expect("there are two");
+        let is_turned = types::compare(Comparison::Lt, end.clone(), start.clone())?;
+        let last = Expr::case(start.clone().is_null(), Expr::null(end.ty), end.clone());
+        Ok([Expr::case(is_turned.clone(), end.clone(), types::first_present(vec![start.clone(), end])), Expr::case(is_turned, start, last)])
+    };
+    let (first, second) = (in_order(first_start, first_end, first)?, in_order(second_start, second_end, second)?);
+    let compare = |op, left: &Expr, right: &Expr| types::compare(op, left.clone(), right.clone());
+    // Whether the later one starts before the other one ends, or null if one of the ends isn't there.
+    let unknown = |end: &Expr| Expr::case(end.clone().is_null(), Expr::null(Type::Boolean), Expr::constant(0, Type::Boolean));
+    let starts_within = |later: &[Expr; 2], earlier: &[Expr; 2]| -> Result<Expr> { Ok(types::or(compare(Comparison::Lt, &later[0], &earlier[1])?, unknown(&later[1]))) };
+    let same = types::and(compare(Comparison::Eq, &first[1], &first[1])?, compare(Comparison::Eq, &second[1], &second[1])?);
+    let result = Expr::case(compare(Comparison::Lt, &first[0], &second[0])?, starts_within(&second, &first)?, same);
+    let result = Expr::case(compare(Comparison::Gt, &first[0], &second[0])?, starts_within(&first, &second)?, result);
+    let is_missing = types::or(first[0].clone().is_null(), second[0].clone().is_null());
+    Ok(Expr::case(is_missing, Expr::null(Type::Boolean), result))
 }
 
 /// A date or a timestamp, which can also be a string.
@@ -106,6 +143,7 @@ pub fn function(expr: &ast::Expr, name: &str, arguments: &[ast::Expr], scope: &m
                 None => unsupported(format!("`{expr}`, because the format isn't a constant")),
             }
         }
+        ("to_char", [number, format]) if let Some(formatted) = number_formats::to_char(expr, number, format, scope) => formatted,
         ("to_char", [value, format]) => {
             let value = day_or_time(expr, value, scope)?;
             match constant_text(format) {

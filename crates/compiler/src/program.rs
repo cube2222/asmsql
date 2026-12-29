@@ -32,6 +32,11 @@ pub struct Program {
 }
 
 impl Program {
+    /// Whether it's only the start, because the columns of the result depend on the values that come first. Then the root is one of these.
+    pub fn is_only_first(&self) -> bool {
+        self.first.iter().any(|first| first.query == self.root)
+    }
+
     /// Returns rows of text that are known already.
     pub fn of_texts(names: &[&str], rows: &[Vec<String>]) -> Program {
         let columns = (0..names.len()).map(|column| rows.iter().map(|row| Expr::text(row[column].as_bytes())).collect()).collect();

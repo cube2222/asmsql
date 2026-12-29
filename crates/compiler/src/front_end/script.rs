@@ -114,7 +114,7 @@ impl Script {
         } else if tokens.take("copy") {
             let (statement, to) = self.copy(tokens)?;
             Command::Copy { statement, to }
-        } else if ["select", "from", "with", "values", "table"].iter().any(|word| tokens.is_next(word)) || tokens.peek().is_some_and(|token| token.token == Token::LParen) {
+        } else if tokens.starts_query() {
             Command::Query(self.statement(first.to_vec())?)
         } else {
             let word = tokens.peek().expect("it isn't empty").token.to_string();
@@ -335,9 +335,14 @@ impl<'a> Tokens<'a> {
         if self.take_token(&Token::RParen) { Ok(names) } else { self.unexpected("`)`") }
     }
 
-    /// `DESCRIBE a` is about `FROM a`.
+    fn starts_query(&mut self) -> bool {
+        let words = ["select", "from", "with", "values", "table", "pivot", "unpivot", "pivot_wider", "pivot_longer"];
+        words.iter().any(|word| self.is_next(word)) || self.peek().is_some_and(|token| token.token == Token::LParen)
+    }
+
+    /// `DESCRIBE a` is about `FROM a`, whatever it's called.
     pub fn of_table_or_query(mut self) -> Vec<TokenWithSpan> {
-        let is_query = ["select", "from", "with", "values"].iter().any(|word| self.is_next(word)) || self.peek().is_some_and(|token| token.token == Token::LParen);
+        let is_query = self.0.len() > 1 && self.starts_query();
         let from = self.peek().filter(|_| !is_query).map(|first| TokenWithSpan::new(Token::make_keyword("FROM"), first.span));
         from.into_iter().chain(self.0.iter().cloned()).collect()
     }

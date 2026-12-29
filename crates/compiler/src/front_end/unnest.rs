@@ -14,7 +14,7 @@ use super::{
     list_functions,
     lists,
     outside::names,
-    random,
+    random, rows_in_select,
     series::{self, Series},
     statement::parsed,
     structs,
@@ -33,7 +33,7 @@ use std::{ops::ControlFlow, sync::Arc};
 /// Gives all ways to write it in `FROM` the same form. `generate_series` and `range` are such as well: `FROM range(5)` becomes `FROM unnest(range(5))`, and a name that
 /// nothing else has says what its column is called.
 pub fn in_one_form(table: &mut TableFactor) {
-    let is_it = |name: &ast::ObjectName| ["unnest", "generate_series", "range"].iter().any(|other| name.to_string().eq_ignore_ascii_case(other)) || PartsOfJson::named(&name.to_string()).is_some();
+    let is_it = |name: &ast::ObjectName| ["unnest", "generate_series", "range"].iter().any(|other| name.to_string().eq_ignore_ascii_case(other)) || PartsOfJson::named(&name.to_string()).is_some() || rows_in_select::list_of(&name.to_string()).is_some();
     let (name, args, alias, with_ordinality) = match table {
         TableFactor::Table { name, alias, args: Some(ast::TableFunctionArgs { args, settings: None }), with_ordinality, .. } if is_it(name) => (name, args, alias, with_ordinality),
         TableFactor::Function { name, args, alias, with_ordinality, .. } if is_it(name) => (name, args, alias, with_ordinality),
@@ -46,7 +46,8 @@ pub fn in_one_form(table: &mut TableFactor) {
         let list = ast::FunctionArgumentList { duplicate_treatment: None, args: std::mem::take(args), clauses: vec![] };
         let args = FunctionArguments::List(list);
         own_name = Some(ast::Ident::new(name.to_string().to_lowercase()));
-        let function = ast::Function { name: name.clone(), uses_odbc_syntax: false, parameters: FunctionArguments::None, args, within_group: vec![], filter: None, null_treatment: None, over: None };
+        let name = rows_in_select::list_of(&name.to_string()).map_or_else(|| name.clone(), |list| vec![ast::Ident::new(list)].into());
+        let function = ast::Function { name, uses_odbc_syntax: false, parameters: FunctionArguments::None, args, within_group: vec![], filter: None, null_treatment: None, over: None };
         array_exprs = vec![ast::Expr::Function(function)];
     }
     *table = TableFactor::UNNEST { alias: alias.take(), array_exprs, with_offset: false, with_offset_alias: own_name, with_ordinality: *with_ordinality };
@@ -67,7 +68,7 @@ pub fn with_condition_inside(join: &mut ast::Join, place: Location) {
         TableFactor::UNNEST { alias, array_exprs, .. } => ("unnest".into(), alias, array_exprs.iter().map(|list| FunctionArg::Unnamed(FunctionArgExpr::Expr(list.clone()))).collect()),
         _ => return,
     };
-    let has_names = ["unnest", "generate_series", "range"].contains(&&function[..]) || PartsOfJson::named(&function).is_some() && alias.as_ref().is_some_and(|alias| !alias.columns.is_empty());
+    let has_names = ["unnest", "generate_series", "range"].contains(&&function[..]) || rows_in_select::list_of(&function).is_some() || PartsOfJson::named(&function).is_some() && alias.as_ref().is_some_and(|alias| !alias.columns.is_empty());
     let depends_on_rows = lists.iter().any(|list| if let FunctionArg::Unnamed(FunctionArgExpr::Expr(list)) = list { !names(list).is_empty() } else { false });
     if !has_names || !depends_on_rows || condition.to_string().eq_ignore_ascii_case("true") {
         return;

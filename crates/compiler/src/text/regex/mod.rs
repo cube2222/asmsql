@@ -89,15 +89,22 @@ impl Version {
     }
 }
 
-/// A byte that no valid text has.
+/// Bytes that no valid text has. This one is between parts of a result.
 pub const SEPARATOR: u8 = 0xff;
+/// In place of a group that isn't a part of the match.
+pub const MISSING: u8 = 0xfe;
+/// In place of the groups if there's no match.
+pub const NO_MATCH: u8 = 0xfd;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Goal {
     /// Whether there's one.
     Matches,
-    /// What a group matches, or an empty string.
-    Extract { group: usize },
+    /// What a group matches. If there's nothing, that's an empty string, or [`MISSING`] if it has to be clear.
+    Extract { group: usize, is_marked: bool },
+    /// What these groups match, with a [`SEPARATOR`] between them, and [`MISSING`] for those that aren't part of a match. That's for the first match or for all of them, one after the
+    /// other. If there's none, it's [`NO_MATCH`].
+    Captures { groups: Vec<usize>, all: bool },
     /// How many there are, one after the other.
     Count,
     /// The string with something else in place of the matches.
@@ -125,7 +132,8 @@ impl Goal {
     fn groups(&self) -> Vec<usize> {
         match self {
             Goal::Matches | Goal::Count => vec![],
-            Goal::Extract { group } => vec![*group],
+            Goal::Extract { group, .. } => vec![*group],
+            Goal::Captures { groups, .. } => groups.clone(),
             Goal::Replace { with, .. } => with.iter().filter_map(|part| if let Part::Group(group) = part { Some(*group) } else { None }).collect(),
         }
     }
@@ -214,7 +222,21 @@ impl Regex {
         if group > groups {
             return Err(format!("it doesn't have {group} groups"));
         }
-        Regex::new(pattern, &node, Goal::Extract { group })
+        Regex::new(pattern, &node, Goal::Extract { group, is_marked: false })
+    }
+
+    /// For `regexp_extract_all`: what a group matches in each of the matches, see [`Goal::Captures`].
+    pub fn extract_all(pattern: &str, group: usize, options: &str) -> Result<Regex, String> {
+        let (node, groups) = parse(pattern, Options::new(options, false)?)?;
+        if group > groups {
+            return Err(format!("it doesn't have {group} groups"));
+        }
+        Regex::new(pattern, &node, Goal::Captures { groups: vec![group], all: true })
+    }
+
+    /// How many groups a pattern has.
+    pub fn groups(pattern: &str, options: &str) -> Result<usize, String> {
+        parse(pattern, Options::new(options, false)?).map(|(_, groups)| groups)
     }
 
     /// `regexp_replace`
@@ -257,7 +279,7 @@ impl Regex {
         match self.goal {
             Goal::Matches => Type::Boolean,
             Goal::Count => Type::Int64,
-            Goal::Extract { .. } | Goal::Replace { .. } => Type::Text,
+            Goal::Extract { .. } | Goal::Captures { .. } | Goal::Replace { .. } => Type::Text,
         }
     }
 
@@ -282,6 +304,9 @@ impl Regex {
             longest = longest.max(len);
             strings += match &self.goal {
                 Goal::Replace { with, which: Which::First } => len + size(with, len),
+                // Two bytes for each group are enough for what comes before and in place of it.
+                Goal::Captures { groups, all: false } => (len + 2) * groups.len(),
+                Goal::Captures { groups, all: true } => (len + 2 * (len + 1)) * groups.len(),
                 // Matches don't overlap, but there can be an empty one between all bytes.
                 Goal::Replace { with, which: Which::All | Which::Separators } => 2 * len + size(with, 0) * (len + 1) + size(with, len),
                 _ => 0,
@@ -454,7 +479,8 @@ impl fmt::Debug for Regex {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match &self.goal {
             Goal::Matches => write!(f, "Matches({:?})", self.pattern),
-            Goal::Extract { group } => write!(f, "Extract({:?}, {group})", self.pattern),
+            Goal::Extract { group, is_marked } => write!(f, "Extract({:?}, {group}{})", self.pattern, if *is_marked { ", marked" } else { "" }),
+            Goal::Captures { groups, all } => write!(f, "Captures({:?}, {groups:?}{})", self.pattern, if *all { ", all" } else { "" }),
             Goal::Count => write!(f, "Count({:?})", self.pattern),
             Goal::Replace { with, which: Which::First } => write!(f, "Replace({:?}, {with:?})", self.pattern),
             Goal::Replace { with, which: Which::All } => write!(f, "ReplaceAll({:?}, {with:?})", self.pattern),

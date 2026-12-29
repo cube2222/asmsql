@@ -54,6 +54,7 @@ mod parquet;
 mod parquet_writer;
 mod parts;
 mod periods;
+mod pivots;
 mod quantiles;
 mod random_columns;
 mod random_files;
@@ -80,6 +81,7 @@ mod subqueries;
 mod syntax;
 mod text;
 mod tpcds;
+mod typical;
 mod windows;
 mod zones;
 

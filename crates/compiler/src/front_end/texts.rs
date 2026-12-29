@@ -1,13 +1,13 @@
 //! Functions of texts that hardly need anything from the rest of the front end.
 
 use super::{
-    expression::{Scope, constant_text, integer, invalid, is_null, like, of_regex, of_text, text, whole_number},
+    expression::{Scope, constant_text, integer, invalid, is_null, like, of_regex, of_text, text, unnamed_arguments, whole_number},
     lists,
     running_texts::PART_OF_TEXT,
     types::{self, calculation, either, long, unless},
     unsupported,
 };
-use crate::{Arithmetic, CalculatedLike, CalculatedRegex, Comparison, DigestKind, Encoding, Expr, NumberForm, Regex, Result, RowFunction, SEPARATOR, TextFunction, Type};
+use crate::{Arithmetic, CalculatedLike, CalculatedRegex, Comparison, DigestKind, Encoding, Expr, MISSING, NO_MATCH, NumberForm, Regex, Result, RowFunction, SEPARATOR, TextFunction, Type};
 use sqlparser::ast;
 
 /// `None` if there's no function with this name here.
@@ -29,6 +29,9 @@ pub fn function(expr: &ast::Expr, name: &str, arguments: &[ast::Expr], scope: &m
         ("to_base64" | "base64", [value]) => encoded(expr, value, Encoding::Base64, scope),
         ("from_base64", [value]) => text(expr, value, scope).and_then(|value| decoded(value, Encoding::Base64)),
         ("unhex" | "from_hex", [value]) => text(expr, value, scope).and_then(|value| decoded(value, Encoding::Hex)),
+        ("regexp_match", [value, pattern, options @ ..]) if let Some(options) = constant_options(options) => captured(expr, value, pattern, &options, scope),
+        ("regexp_extract_all", [value, pattern, others @ ..]) if others.len() <= 2 => extracted_from_all(expr, value, pattern, others, scope),
+        ("regexp_substr", [value, pattern, others @ ..]) => found(expr, value, pattern, others, scope),
         ("regexp_count", [value, pattern, others @ ..]) if others.len() <= 2 => counted(expr, value, pattern, others, scope),
         ("regexp_split_to_array" | "regexp_split" | "string_split_regex" | "str_split_regex", [value, pattern, options @ ..]) if options.len() <= 1 => split(expr, value, pattern, options.first(), scope),
         (name, [value, from, to]) if name.trim_matches('"') == PART_OF_TEXT => {
@@ -78,7 +81,7 @@ fn decoded(value: Expr, encoding: Encoding) -> Result<Expr> {
 }
 
 /// Something that's made from all matches of a constant pattern.
-fn of_all_matches(expr: &ast::Expr, value: Expr, pattern: &ast::Expr, options: Option<&ast::Expr>, regex: fn(&str, &str) -> std::result::Result<Regex, String>) -> Result<Expr> {
+fn of_all_matches(expr: &ast::Expr, value: Expr, pattern: &ast::Expr, options: Option<&ast::Expr>, regex: impl Fn(&str, &str) -> std::result::Result<Regex, String>) -> Result<Expr> {
     let Some(pattern) = constant_text(pattern) else { return unsupported(format!("`{expr}`, because the pattern isn't a constant")) };
     let Some(options) = options.map_or(Some(String::new()), constant_text) else { return unsupported(format!("`{expr}`, because the options aren't constant")) };
     let regex = regex(&pattern, &options).or_else(|reason| invalid(&pattern, reason))?;
@@ -100,6 +103,87 @@ fn split(expr: &ast::Expr, value: &ast::Expr, pattern: &ast::Expr, options: Opti
     let is_empty = Expr::of_text(TextFunction::Equals(b"".as_slice().into()), value);
     let parts = lists::of_string(separated, Some(&[SEPARATOR]), None);
     Ok(Expr::case(is_empty, lists::make(vec![Expr::text(b"")])?, parts))
+}
+
+/// The options after a pattern, if they are constant. They can be left out.
+fn constant_options(options: &[ast::Expr]) -> Option<String> {
+    match options {
+        [] => Some(String::new()),
+        [options] => constant_text(options),
+        _ => None,
+    }
+}
+
+/// `regexp_match(value, pattern, options)`: a list with what the groups of the first match have, or with the match itself if there are none. Null without a match, and so is a group that
+/// isn't a part of it.
+fn captured(expr: &ast::Expr, value: &ast::Expr, pattern: &ast::Expr, options: &str, scope: &mut dyn Scope) -> Result<Expr> {
+    let groups = of_regex(expr, value, &[pattern], CalculatedRegex::captures(options), scope)?;
+    of_captures(groups, Expr::null(Type::list(Type::Text)))
+}
+
+/// A list with what a pattern has captured, given what it is without any match.
+fn of_captures(captures: Expr, otherwise: Expr) -> Result<Expr> {
+    let is = |text: &[u8]| Expr::of_text(TextFunction::Equals(text.into()), captures.clone());
+    let parts = lists::of_string(captures.clone(), Some(&[SEPARATOR]), Some(&[MISSING]));
+    // An empty text would have no parts.
+    let some = Expr::case(is(b""), lists::make(vec![Expr::text(b"")])?, parts);
+    Ok(Expr::case(is(&[NO_MATCH]), otherwise, some))
+}
+
+/// `regexp_extract_all(value, pattern, group, options)`: a list with what a group has in each of the matches.
+fn extracted_from_all(expr: &ast::Expr, value: &ast::Expr, pattern: &ast::Expr, others: &[ast::Expr], scope: &mut dyn Scope) -> Result<Expr> {
+    let Some(group) = others.first().map_or(Some(0), |group| usize::try_from(integer(group)?).ok()) else { return unsupported(expr) };
+    let value = text(expr, value, scope)?;
+    let captures = of_all_matches(expr, value, pattern, others.get(1), |pattern, options| Regex::extract_all(pattern, group, options))?;
+    of_captures(captures, Expr::list(Type::Text, &[]))
+}
+
+/// `regexp_substr(value, pattern)`: the first match, or null if there's none. As in the others that have it, the place to start, the number of the match, options and a group can follow.
+/// The first two can only be 1.
+fn found(expr: &ast::Expr, value: &ast::Expr, pattern: &ast::Expr, others: &[ast::Expr], scope: &mut dyn Scope) -> Result<Expr> {
+    let is_first = |number: Option<&ast::Expr>| number.is_none_or(|number| integer(number) == Some(1));
+    let options = others.get(2).map_or(Some(String::new()), constant_text);
+    // With `e` in Snowflake, it's the first group if nothing else says which one.
+    let group = others.get(3).map_or(Some(0), |group| usize::try_from(integer(group)?).ok());
+    let (Some(options), Some(group), true) = (options, group, is_first(others.first()) && is_first(others.get(1)) && others.len() <= 4) else { return unsupported(expr) };
+    let group = if options.contains('e') && others.len() == 3 { 1 } else { group };
+    let value = of_regex(expr, value, &[pattern], CalculatedRegex::group(group, &options.replace('e', "")), scope)?;
+    Ok(unless_missing(value))
+}
+
+/// `substring(value FROM pattern)`: the first group of the first match, or all of it if the pattern has none. Null without a match.
+pub fn matched(expr: &ast::Expr, value: &ast::Expr, pattern: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
+    Ok(unless_missing(of_regex(expr, value, &[pattern], CalculatedRegex::first(""), scope)?))
+}
+
+/// `regexp_match(value, pattern)[1]`, without making a list for it. `None` if it's anything else.
+pub fn group_of_match(root: &ast::Expr, chain: &[ast::AccessExpr], scope: &mut dyn Scope) -> Option<Result<Expr>> {
+    let mut root = root;
+    while let ast::Expr::Nested(inner) = root {
+        root = inner;
+    }
+    let ast::Expr::Function(function) = root else { return None };
+    let [ast::AccessExpr::Subscript(ast::Subscript::Index { index })] = chain else { return None };
+    let group = usize::try_from(integer(index)?).ok().filter(|group| *group > 0)?;
+    if !function.name.to_string().eq_ignore_ascii_case("regexp_match") || function.over.is_some() {
+        return None;
+    }
+    let [value, pattern, options @ ..] = &unnamed_arguments(root, function).ok()?[..] else { return None };
+    let options = options.iter().map(|option| (*option).clone()).collect::<Vec<_>>();
+    let (known, options) = (constant_text(pattern)?, constant_options(&options)?);
+    // Without any, the first value is the match itself.
+    let count = Regex::groups(&known, &options).ok()?;
+    let group = match (group, count) {
+        (1, 0) => 0,
+        _ if group > count => return None,
+        _ => group,
+    };
+    Some(of_regex(root, value, &[pattern], CalculatedRegex::group(group, &options), scope).map(unless_missing))
+}
+
+fn unless_missing(value: Expr) -> Expr {
+    let is_missing = Expr::of_text(TextFunction::Equals([MISSING].as_slice().into()), value.clone());
+    Expr::case(is_missing, Expr::null(Type::Text), value)
 }
 
 fn translated(expr: &ast::Expr, values: [&ast::Expr; 3], scope: &mut dyn Scope) -> Result<Expr> {

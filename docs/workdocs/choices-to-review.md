@@ -107,6 +107,9 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 - **The flag for spilling to disk takes a folder,** as in `sqlasm --spill /mnt/fast "..."`, and has no default, because `/tmp` is in memory on many Linux systems. There's no limit for how much of the disk it takes. The [design](spilling.md) is written, and being built.
 - **Threads that have nothing to do help with the row groups of others,** even if that takes more CPU time in total. In ClickBench, that's up to a third more for a single query, which then takes half as long, and 1.3% for all of them.
 - **Sums of floats over a single row group can now differ in the last digits** between two runs, as for all other files.
+- **`generate_series` in `SELECT` makes rows, as in PostgreSQL.** Before, it was a list there, as in DuckDB, which you had seen. But queries for PostgreSQL that make a row for each day are far more common. `range` still returns a list.
+- **The columns of a `PIVOT` are in the order of their values,** so 2 comes before 10. DuckDB sorts them as texts. There can be at most 2,000.
+- **`substring(x FROM '2')` is a pattern,** as in PostgreSQL, because the 2 is in quotes.
 
 ## Waiting for Kuba
 

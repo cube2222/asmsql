@@ -170,6 +170,9 @@ fn statements() {
     let ran = results("EXPLAIN ANALYZE COPY (SELECT a FROM t WHERE a > 1) TO '{}/f.csv'").remove(0);
     assert!(ran.contains("and 2 rows") && ran.contains("wrote 2 rows"), "{ran}");
     assert_eq!(file("f.csv"), "a\n2\n3\n");
+    // Which columns there are is only known once a part of it has run.
+    assert_eq!(results("COPY (PIVOT (SELECT a, s || 'y' AS s, a % 2 AS odd FROM t) ON s USING max(a) ORDER BY odd) TO '{}/g.csv'"), ["2"]);
+    assert_eq!(file("g.csv"), "odd,xy,y\n0,,\n1,1,3\n");
     assert!(!files_in(&directory).contains(&"none.csv".into()));
 }
 

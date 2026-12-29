@@ -1,9 +1,9 @@
 //! JSON in SQL: getting values out of it, such as with `n->'x'`, `n->>'$.x.y'`, `n.x` and `n['x']`, comparing them, and functions.
 
-use super::{expression::{Scope, constant_text, expression, integer, one_of_constants, string}, lists, types, unsupported};
+use super::{expression::{Scope, constant_text, expression, integer, one_of_constants, string}, lists, making_json, types, unsupported};
 use crate::{
     Comparison, Error, Expr, ExprKind, JsonFunction, Result, TextFunction, Type,
-    json_values::{Contains, Form, Step, path, position},
+    json_values::{self, Contains, Form, Step, path, position, string::simple},
 };
 use sqlparser::ast::{self, AccessExpr, Ident, Subscript};
 
@@ -71,7 +71,7 @@ fn place(number: i128) -> Step {
     position(number.clamp(i64::MIN as i128, i64::MAX as i128) as i64)
 }
 
-/// The path of `value->step`, which is a key, a position, or a path that starts with `$`.
+/// The path of `value->step`, which is a key, a position, or a path that starts with `$`. What starts with `/` is a key as well, as in PostgreSQL, but see [`access`].
 fn steps(expr: &ast::Expr, step: &ast::Expr) -> Result<Vec<Step>> {
     Ok(match (constant_text(step), integer(step)) {
         (Some(text), _) if text.starts_with('$') => path(&text).or_else(|reason| unsupported(format!("the path `{text}`: {reason}")))?,
@@ -81,9 +81,13 @@ fn steps(expr: &ast::Expr, step: &ast::Expr) -> Result<Vec<Step>> {
     })
 }
 
-/// `value->step`, or `value->>step`. If a list says where to look, the result is a list with a value for each of them.
+/// `value->step`, or `value->>step`. If a list says where to look, the result is a list with a value for each of them. The functions of DuckDB, such as `json_extract`, also know
+/// JSON Pointer, which writes a path as `/a/0/b`.
 pub fn access(expr: &ast::Expr, value: &ast::Expr, step: &ast::Expr, form: Form, scope: &mut dyn Scope) -> Result<Expr> {
     let json = json_of(expr, value, scope)?;
+    if let ast::Expr::Function(_) = expr && let Some(text) = constant_text(step) && let Some(keys) = text.strip_prefix('/') {
+        return at_any(expr, json, keys.split('/').map(|key| key.replace("~1", "/").replace("~0", "~")).collect(), form);
+    }
     let ast::Expr::Array(ast::Array { elem: paths, .. }) = step else { return find(json, steps(expr, step)?, form) };
     let find = |path: &ast::Expr| {
         let function = JsonFunction { path: steps(expr, path)?.into(), form };
@@ -131,6 +135,11 @@ pub fn at_keys(expr: &ast::Expr, value: &ast::Expr, keys: &[ast::Expr], form: Fo
         keys => keys.iter().map(constant_text).collect::<Option<Vec<String>>>(),
     };
     let Some(keys) = keys else { return unsupported(format!("`{expr}`, because only a constant such as `'{{a,0,b}}'` can say where a value in JSON is")) };
+    at_any(expr, json_of(expr, value, scope)?, keys, form)
+}
+
+/// The value at these keys, where a number can also be a place.
+fn at_any(expr: &ast::Expr, json: Expr, keys: Vec<String>, form: Form) -> Result<Expr> {
     let mut paths = vec![vec![]];
     for key in keys {
         let mut steps = vec![Step::Key(key.as_str().into())];
@@ -141,7 +150,6 @@ pub fn at_keys(expr: &ast::Expr, value: &ast::Expr, keys: &[ast::Expr], form: Fo
         }
     }
     // At most one of them leads anywhere.
-    let json = json_of(expr, value, scope)?;
     let found = paths.into_iter().map(|path| find(json.clone(), path, form)).collect::<Result<Vec<_>>>()?;
     Ok(found.into_iter().rev().reduce(|rest, found| Expr::case_if_needed(found.clone().is_present(), found, rest)).expect("there's at least one"))
 }
@@ -309,8 +317,22 @@ pub fn of_postgres(expr: &ast::Expr, name: &str, arguments: &[ast::Expr], scope:
         ("extract_path", [value, keys @ ..]) => Some(at_keys(expr, value, keys, Form::Json, scope)),
         ("extract_path_text", [value, keys @ ..]) => Some(at_keys(expr, value, keys, Form::Text, scope)),
         ("array_length", [_]) => Some(function(expr, Form::Length, arguments, scope)),
+        ("path_exists", [value, path]) => Some(exists(expr, value, path, scope)),
+        ("path_query_array", [value, path]) => Some(found(expr, value, path, scope).and_then(making_json::to_json)),
+        ("path_query_first", [value, path]) => Some(found(expr, value, path, scope).map(|list| lists::item(list, Expr::constant(1, Type::Int64)))),
         _ => None,
     }
+}
+
+/// All values that a path leads to, as a list. That's what `jsonb_path_query` returns as rows.
+pub fn found(expr: &ast::Expr, value: &ast::Expr, path: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
+    let found = access(expr, value, path, Form::Json, scope)?;
+    if lists::values_of(found.ty).is_some() {
+        return Ok(found);
+    }
+    let ty = Type::list(Type::Json);
+    let nothing = Expr::case_if_needed(json_of(expr, value, scope)?.is_present(), Expr::list(Type::Json, &[]), Expr::null(ty));
+    Ok(Expr::case_if_needed(found.clone().is_present(), lists::make(vec![found])?, nothing))
 }
 
 /// `json_value`, which is null for arrays and objects.
@@ -328,7 +350,7 @@ pub fn simple_value(expr: &ast::Expr, value: &ast::Expr, path: &ast::Expr, scope
 /// Whether there's a value at a path, also if it's null.
 pub fn exists(expr: &ast::Expr, value: &ast::Expr, path: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
     let json = json_of(expr, value, scope)?;
-    let found = find(json.clone(), steps(expr, path)?, Form::Json)?;
+    let found = access(expr, value, path, Form::Json, scope)?;
     let exists = if lists::values_of(found.ty).is_some() { types::against(Comparison::Gt, lists::length(found), 0, 0)? } else { found.is_present() };
     Ok(Expr::case_if_needed(json.is_null(), Expr::null(Type::Boolean), exists))
 }
@@ -338,9 +360,63 @@ pub fn contains(expr: &ast::Expr, value: &ast::Expr, wanted: &ast::Expr, scope: 
     let json = json_of(expr, value, scope)?;
     match json_of(expr, wanted, scope)?.kind {
         ExprKind::Null => Ok(Expr::null(Type::Boolean)),
-        ExprKind::Text(wanted) => Ok(Expr::of_text(TextFunction::JsonContains(Contains::new(wanted.bytes()).into()), json)),
+        ExprKind::Text(wanted) => Ok(has(json, Contains::new(wanted.bytes()))),
         _ => unsupported(format!("`{expr}`, because it can only look for a constant")),
     }
+}
+
+/// `value @> wanted`: whether the value has at least this. Unlike for `json_contains`, that's not about what's further inside.
+pub fn contains_at_top(expr: &ast::Expr, value: &ast::Expr, wanted: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
+    let json = expression(value, scope)?;
+    if !matches!(json.ty, Type::Json | Type::Text) && !types::is_null(&json) {
+        return unsupported(format!("`{expr}`, because it's about {} and not JSON", json.ty));
+    }
+    match json_of(expr, wanted, scope)?.kind {
+        ExprKind::Null => Ok(Expr::null(Type::Boolean)),
+        ExprKind::Text(wanted) => Ok(has(types::cast(json, Type::Json)?, Contains::at_top(wanted.bytes()))),
+        _ => unsupported(format!("`{expr}`, because it can only look for a constant")),
+    }
+}
+
+fn has(json: Expr, wanted: Contains) -> Expr {
+    Expr::of_text(TextFunction::JsonContains(wanted.into()), json)
+}
+
+/// `value ? 'a'`, `value ?| ARRAY['a', 'b']` and `value ?& ARRAY['a', 'b']`: whether any or all of these are keys of an object, or strings in an array.
+pub fn has_keys(expr: &ast::Expr, value: &ast::Expr, keys: &ast::Expr, has_all: bool, scope: &mut dyn Scope) -> Result<Expr> {
+    let texts = match (expr, keys) {
+        (ast::Expr::BinaryOp { op: ast::BinaryOperator::Question, .. }, key) => constant_text(key).map(|key| vec![key]),
+        (_, ast::Expr::Array(ast::Array { elem, .. })) => elem.iter().map(constant_text).collect(),
+        (_, keys) => constant_text(keys).and_then(|keys| texts_of_array(&keys)),
+    };
+    let Some(texts) = texts else { return unsupported(format!("`{expr}`, because it can only look for constants")) };
+    let json = json_of(expr, value, scope)?;
+    let mut all = Expr::constant(has_all as i64, Type::Boolean);
+    for key in texts {
+        let is_key = find(json.clone(), vec![Step::Key(key.as_str().into())], Form::Json)?.is_present();
+        let is_there = is_key.or_if_needed(has(json.clone(), Contains::at_top(&simple(key.as_bytes()))));
+        all = if has_all { types::and(all, is_there) } else { types::or(all, is_there) };
+    }
+    Ok(Expr::case_if_needed(json.is_present(), all, Expr::null(Type::Boolean)))
+}
+
+/// `value IS JSON`, or `value IS JSON OBJECT` and so on.
+pub fn is_json(expr: &ast::Expr, value: &ast::Expr, kind: Option<ast::JsonPredicateType>, scope: &mut dyn Scope) -> Result<Expr> {
+    use ast::JsonPredicateType::{Array, Object, Scalar, Value};
+    let is_valid = is_valid(expr, value, scope)?;
+    let shapes: &[&[u8]] = match kind {
+        None | Some(Value) => return Ok(is_valid),
+        Some(Array) => &[b"array"],
+        Some(Object) => &[b"object"],
+        Some(Scalar) => &[b"array", b"object"],
+    };
+    // A constant that isn't JSON can't be read, and doesn't have to be.
+    if let ExprKind::Text(text) = &expression(value, scope)?.kind && !json_values::is_valid(text.bytes()) {
+        return Ok(Expr::constant(0, Type::Boolean));
+    }
+    let has_shape = types::one_of_texts(in_form(json_of(expr, value, scope)?, Form::PlainKind), shapes.iter().map(|shape| (*shape).into()).collect());
+    let has_shape = if kind == Some(Scalar) { has_shape.negated() } else { has_shape };
+    Ok(Expr::case_if_needed(is_valid.clone(), has_shape, is_valid))
 }
 
 /// Whether a text is JSON.

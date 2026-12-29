@@ -303,6 +303,7 @@ fn of_text(function: &TextFunction, value: &Expr, column: Names) -> String {
                 Form::Is(Shape::Either) => format!("{value} is an array or an object"),
             }
         }
+        TextFunction::JsonContains(contains) if contains.is_at_top() => format!("{within} @> {}", quoted(contains.to_string().as_bytes())),
         TextFunction::JsonContains(contains) => format!("json_contains({text}, {})", quoted(contains.to_string().as_bytes())),
         TextFunction::List(function) if function.kind == ListKind::Length => format!("len({text})"),
         function => format!("{}({text})", name_of(function)),

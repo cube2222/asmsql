@@ -56,6 +56,8 @@ enum PartsOfJson {
     Values(Type),
     /// `json_object_keys`
     Keys,
+    /// `jsonb_path_query`: all values that a path leads to.
+    AtPath,
     /// `json_each`: the keys, and the values with this type. As in DuckDB, it can also be an array. Then the keys are the places.
     Both(Type),
 }
@@ -67,6 +69,7 @@ impl PartsOfJson {
             "array_elements" => PartsOfJson::Values(Type::Json),
             "array_elements_text" => PartsOfJson::Values(Type::Text),
             "object_keys" => PartsOfJson::Keys,
+            "path_query" => PartsOfJson::AtPath,
             "each" => PartsOfJson::Both(Type::Json),
             "each_text" => PartsOfJson::Both(Type::Text),
             _ => return None,
@@ -83,6 +86,7 @@ impl PartsOfJson {
         let part = |shape: Shape, path: &[Step], form: Form| lists::parts_of_json(json.clone(), shape, JsonFunction { path: path.into(), form }, false);
         Ok(match self {
             PartsOfJson::Values(ty) => vec![lists::of_json(json, ty, false)?],
+            PartsOfJson::AtPath => unreachable!("it has a path"),
             PartsOfJson::Keys => vec![part(Shape::Object, &[], Form::Keys(Shape::Object))],
             PartsOfJson::Both(ty) => {
                 let form = if ty == Type::Text { Form::Text } else { Form::Json };
@@ -96,6 +100,8 @@ impl PartsOfJson {
 fn lists_of(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Vec<Expr>> {
     let (Some(parts), ast::Expr::Function(function)) = (PartsOfJson::of(expr), expr) else { return Ok(vec![checked(expr, expression(expr, scope)?)?]) };
     match (parts, &unnamed_arguments(expr, function)?[..]) {
+        (PartsOfJson::AtPath, [value, path]) => Ok(vec![json::found(expr, value, path, scope)?]),
+        (PartsOfJson::AtPath, _) => unsupported(expr),
         (_, [value]) => parts.lists(types::cast(expression(value, scope)?, Type::Json)?),
         // As in DuckDB.
         (PartsOfJson::Both(_), [value, path]) => parts.lists(json::access(expr, value, path, Form::Json, scope)?),

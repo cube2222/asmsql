@@ -250,7 +250,7 @@ fn single_values() {
         ("json_extract(n, 'x')", Some("1")), ("json_extract_string(n, '$.y.z')", Some("deep")), ("json_extract_path(n, 'x')", Some("1")), ("json_extract_path_text(n, 'no')", None), ("json_extract(s, 'x')", Some("1")),
         ("n::VARCHAR", Some(json)), ("' [1, 2] '::JSON", Some(" [1, 2] ")), ("TRY_CAST('[1' AS JSON)", None), ("TRY_CAST(s AS JSON)->>'x'", Some("1")), ("CAST(s || '' AS JSON)->>'x'", Some("1")),
         ("coalesce(n->'nothing', n->'x')", Some("1")), ("coalesce(n->'y'->'z', 'none')", Some("\"deep\"")), ("coalesce(n->'nothing', 'none')", Some("none")), ("upper(n.y)", Some(r#"{"Z": "DEEP"}"#)),
-        ("n = n::VARCHAR::JSON", Some("true")), ("'1'::JSON = '1.0'::JSON", Some("false")), ("n->'x' || n->'list'", Some("1[10, 20]")),
+        ("n = n::VARCHAR::JSON", Some("true")), ("'1'::JSON = '1.0'::JSON", Some("false")), ("(n->'x')::VARCHAR || (n->'list')", Some("1[10, 20]")),
     ] {
         assert_eq!(first(engine.query(&format!("SELECT {sql} FROM t"))), [expected.map(String::from)], "{sql}");
     }

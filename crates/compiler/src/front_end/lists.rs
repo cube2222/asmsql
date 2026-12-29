@@ -201,7 +201,7 @@ fn values_made(list: &Expr) -> Option<&[Expr]> {
 }
 
 /// The value at a place, or null.
-fn item(list: Expr, place: Expr) -> Expr {
+pub fn item(list: Expr, place: Expr) -> Expr {
     let of = values_of(list.ty).expect("it's a list");
     if let (Some(values), Some(place)) = (values_made(&list), types::constant(&place)) {
         let number = if place > 0 { place - 1 } else { values.len() as i64 + place };

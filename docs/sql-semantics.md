@@ -386,6 +386,13 @@ DataFusion has no JSON type.
 | `to_json(1.50)` | 1.50 | 1.5 | 1.50 |
 | `to_json` of a timestamp | With a `T` | With a space | With a space |
 | `to_json` of `NaN` and infinity | The strings `"NaN"` and `"Infinity"` | `NaN` and `Infinity`, which isn't JSON | `null`, as in JavaScript |
+| JSON next to JSON with `\|\|` | Merges both, for `jsonb` | Puts the texts together | Error |
+| `json_extract(n, '/a/0')` | - | JSON Pointer, so the same as `$.a[0]` | Like DuckDB |
+| `n->'/a'` | The key `/a` | JSON Pointer | Like PostgreSQL |
+| `n @> '{"a": 1}'` | Whether it has at least that at the top | -, and `json_contains` also looks further inside | Both |
+| `'1'::jsonb = '1.0'::jsonb` | True, because it reads the numbers. Keys are sorted, and only the last one of each stays | -, no `jsonb` | **False:** `jsonb` is another name for `json`, and stays as it's written |
+| `JSON_TABLE` with `ERROR ON ERROR`, nested columns, or paths with conditions | Works | - | Error |
+| `to_json(t)` for a table `t` | An object with all columns | The same | The same |
 | `json_object('a', 1)` | Error, it's `json_build_object` | An object | An object, with both names |
 | `json_object('{a,b}', '{1,2}')` | **`{"a": "1", "b": "2"}`** | `{"{a,b}":"{1,2}"}` | Like DuckDB |
 | `json_array(1, NULL)` | **`[1]`,** and `[1, null]` with `json_build_array` | `[1,null]` | Like DuckDB, with both names |

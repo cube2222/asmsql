@@ -1,6 +1,6 @@
 //! Parses SQL, and finds out what's in there before anything is known about the tables.
 
-use super::{Clauses, as_of, depth::{self, Balance, DEEPEST, DEEPEST_FOR_PARSER}, outside, script::{Command, commands}, star, subqueries::{Carried, Change, Context, id}, unnest, unsupported, walk::{walk, walk_mut}, windows};
+use super::{Clauses, as_of, depth::{self, Balance, DEEPEST, DEEPEST_FOR_PARSER}, json_table, outside, script::{Command, commands}, star, subqueries::{Carried, Change, Context, id}, unnest, unsupported, walk::{walk, walk_mut}, windows};
 use crate::{Error, Known, Program, Result, Schema, SubqueryId, Zone};
 use sqlparser::{
     ast::{self, LimitClause, ObjectNamePart, SetExpr, SetOperator, SetQuantifier, Visitor, VisitorMut},
@@ -114,7 +114,10 @@ impl Dialect for QueryDialect {
             Token::Arrow | Token::LongArrow | Token::HashArrow | Token::HashLongArrow => Some(Ok(self.prec_value(Precedence::DoubleColon) + 1)),
             Token::Caret => Some(Ok(of_sign)),
             Token::Mul | Token::Div | Token::DuckIntDiv | Token::Mod => Some(Ok(of_sign - 1)),
-            Token::StringConcat => Some(Ok(self.prec_value(Precedence::PlusMinus) - 1)),
+            // The others from PostgreSQL about JSON, such as `@>`, are next to `||`.
+            Token::StringConcat | Token::AtArrow | Token::ArrowAt | Token::Question | Token::QuestionPipe | Token::QuestionAnd => Some(Ok(self.prec_value(Precedence::PlusMinus) - 1)),
+            // It's only between a key and a value, as in `json_object('a': 1)`.
+            Token::Colon => Some(Ok(self.prec_unknown())),
             Token::Tilde | Token::TildeAsterisk | Token::ExclamationMarkTilde | Token::ExclamationMarkTildeAsterisk
             | Token::DoubleTilde | Token::DoubleTildeAsterisk | Token::ExclamationMarkDoubleTilde | Token::ExclamationMarkDoubleTildeAsterisk => Some(Ok(self.prec_value(Precedence::Like))),
             _ => None,
@@ -132,6 +135,15 @@ impl Dialect for QueryDialect {
     /// Otherwise, `count(a = 1)` is a function with an argument that's called `a`. DuckDB itself doesn't have that either.
     fn supports_named_fn_args_with_eq_operator(&self) -> bool {
         false
+    }
+
+    /// As in `json_object('a': 1)`, and `json_object('a' VALUE 1)`.
+    fn supports_named_fn_args_with_expr_name(&self) -> bool {
+        true
+    }
+
+    fn supports_named_fn_args_with_colon_operator(&self) -> bool {
+        true
     }
 
     /// Otherwise, `n->'x'` is one.
@@ -201,12 +213,22 @@ pub(super) fn tokenized(sql: &str) -> Result<Vec<TokenWithSpan>> {
         Token::Word(word) if word.quote_style.is_none() => NAMES.iter().find(|(name, _)| word.value.eq_ignore_ascii_case(name)).map(|(_, other)| *other),
         _ => None,
     };
-    let mut result = vec![];
+    let (mut result, mut skipped) = (vec![], None);
     for (i, token) in tokens.iter().enumerate() {
         let next = tokens[i + 1..].iter().find(|token| !matches!(token.token, Token::Whitespace(_)));
         if let Some(name) = other_name(&token.token) && next.is_some_and(|next| matches!(next.token, Token::SingleQuotedString(_))) {
             let words = [Token::make_keyword(name), Token::LParen, Token::Number("9".into(), false), Token::RParen];
             result.extend(words.map(|word| TokenWithSpan::new(word, token.span)));
+        } else if let Token::Placeholder(text) = &token.token && text == "?" {
+            // In PostgreSQL, that's an operator for JSON, and so are `?|` and `?&`.
+            let (operator, len) = match tokens.get(i + 1).map(|next| &next.token) {
+                Some(Token::Pipe) => (Token::QuestionPipe, 2),
+                Some(Token::Ampersand) => (Token::QuestionAnd, 2),
+                _ => (Token::Question, 1),
+            };
+            skipped = (len > 1).then_some(i + 1);
+            result.push(TokenWithSpan::new(operator, token.span));
+        } else if skipped == Some(i) {
         } else if let Token::Number(digits, false) = &token.token {
             result.push(TokenWithSpan::new(Token::Number(in_decimal(digits), false), token.span));
         } else {
@@ -412,6 +434,7 @@ impl VisitorMut for OnlySelects {
     type Break = ();
 
     fn pre_visit_table_factor(&mut self, table: &mut ast::TableFactor) -> ControlFlow<()> {
+        json_table::as_subquery(table);
         unnest::in_one_form(table);
         if let ast::TableFactor::Derived { subquery, .. } = table {
             self.in_from.push(address(subquery));

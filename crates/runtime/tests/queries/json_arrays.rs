@@ -6,7 +6,7 @@ use crate::{
     json_values::{Data, KEYS, value},
     lines,
 };
-use runtime::{Engine, Filtering, LineFormat, MemoryColumn, MemoryTable, Type};
+use runtime::{Engine, Filtering, LineFormat, MemoryColumn, MemoryTable, Options, Type};
 
 /// Items, tags and `of` for each event. In a file, `None` is a field that isn't there.
 const EVENTS: [[Option<&str>; 3]; 5] = [
@@ -19,6 +19,10 @@ const EVENTS: [[Option<&str>; 3]; 5] = [
 
 /// Both from a file and from memory.
 fn engines() -> Vec<Engine> {
+    engines_with(false)
+}
+
+fn engines_with(record: bool) -> Vec<Engine> {
     let names = ["items", "tags", "of"];
     let lines = EVENTS.iter().zip(1..).map(|(fields, id)| {
         let fields = names.iter().zip(fields).filter_map(|(name, field)| Some(format!(", \"{name}\": {}", (*field)?)));
@@ -27,7 +31,7 @@ fn engines() -> Vec<Engine> {
     // A null in a file is one in SQL.
     let column = |field: usize| MemoryColumn::text_as(Type::Json, &EVENTS.map(|fields| fields[field].filter(|text| *text != "null")));
     let memory = [("id".into(), MemoryColumn::int64(&[1, 2, 3, 4, 5]))].into_iter().chain((0..3).map(|field| (names[field].into(), column(field))));
-    let [mut from_file, mut from_memory] = [(); 2].map(|()| engine());
+    let [mut from_file, mut from_memory] = [(); 2].map(|()| Engine::new(Options { record, ..options() }));
     from_file.add("t", lines::open(&from_file, LineFormat::Json, &[&lines.collect::<String>()], false).unwrap());
     from_memory.add("t", MemoryTable::new(memory.collect()));
     vec![from_file, from_memory]
@@ -165,6 +169,7 @@ fn making() {
         ("SELECT to_json(5), to_json(1.50), to_json('a\"b\\c\n'), to_json(true), to_json(NULL), to_json(DATE '2024-01-01'), to_json(TIMESTAMP '2024-01-01 10:00:00.5'), to_json(TIME '10:00')", "5 1.50 \"a\\\"b\\\\c\\n\" true NULL \"2024-01-01\" \"2024-01-01 10:00:00.5\" \"10:00:00\""),
         ("SELECT to_json(1e300), to_json(1.0::DOUBLE), to_json(0.1::REAL), to_json(-0.0::DOUBLE), to_json('nan'::DOUBLE), to_json('-inf'::REAL)", "1e+300 1.0 0.1 -0.0 null null"),
         ("SELECT to_json([1, NULL, 3]), to_json(['a', NULL, 'b\"']), to_json([[1], []]), to_json([]::INT[]), to_json([DATE '2024-01-01'])", "[1,null,3] [\"a\",null,\"b\\\"\"] [[1],[]] [] [\"2024-01-01\"]"),
+        ("SELECT to_json(TIME_NS '10:00:00.123456789'), to_json('2024-01-01 10:00:00+00'::TIMESTAMPTZ), (SELECT to_json(sum(x)) FROM (VALUES (99999999999999999.9::DECIMAL(18, 1))) t(x), range(100))", "\"10:00:00.123456789\" \"2024-01-01 10:00:00+00\" 9999999999999999990.0"),
         ("SELECT to_json(INTERVAL '1 day'), to_json('[1, 2]'), to_json('[1, 2]'::JSON)", "\"1 day\" \"[1, 2]\" [1, 2]"),
         ("SELECT json_object('a', 1, 'b', 'x', 'c', NULL), json_object(), json_object('a', 1, 'a', 2), json_build_object(5, [1.5])", "{\"a\":1,\"b\":\"x\",\"c\":null} {} {\"a\":1,\"a\":2} {\"5\":[1.5]}"),
         ("SELECT json_array(1, 'x', NULL, [1]), json_array(), json_build_array(true)", "[1,\"x\",null,[1]] [] [true]"),
@@ -173,6 +178,14 @@ fn making() {
         ("SELECT json_group_array(tags->>0), json_group_array(tags->0), json_group_array(DISTINCT id % 2) FROM t", "[\"x\",null,null,null,\"x\"] [\"x\",null,null,null,\"x\"] [1,0]"),
         ("SELECT json_group_object('k' || id, id * 1.5), json_object_agg(id, NULL) FROM t WHERE id < 3", "{\"k1\":1.5,\"k2\":3.0} {\"1\":null,\"2\":null}"),
         ("SELECT id % 2 AS odd, json_group_array(json_object('id', id, 'n', json_array_length(items)) ORDER BY id) FROM t GROUP BY odd ORDER BY odd", "0 [{\"id\":2,\"n\":0},{\"id\":4,\"n\":null}]; 1 [{\"id\":1,\"n\":3},{\"id\":3,\"n\":null},{\"id\":5,\"n\":4}]"),
+        // As in standard SQL, and whole rows.
+        ("SELECT json_object('a': 1, 'b': NULL, 'c' VALUE 'x'), json_object('a': id NULL ON NULL) FROM t WHERE id = 2", "{\"a\":1,\"b\":null,\"c\":\"x\"} {\"a\":2}"),
+        ("SELECT to_json({'a': 1, 'b': {'c': 'x'}}), json_group_array({'a': 1}), json_object('x', {'y': 2})", "{\"a\":1,\"b\":{\"c\":\"x\"}} [{\"a\":1}] {\"x\":{\"y\":2}}"),
+        ("SELECT row_to_json(x), to_jsonb(x) FROM (SELECT id, id > 1 AS more FROM t WHERE id < 3) x", "{\"id\":1,\"more\":false} {\"id\":1,\"more\":false}; {\"id\":2,\"more\":true} {\"id\":2,\"more\":true}"),
+        ("SELECT json_agg(x ORDER BY id DESC) FROM (SELECT id, NULL AS n FROM t WHERE id < 3) x", "[{\"id\":2,\"n\":null},{\"id\":1,\"n\":null}]"),
+        ("SELECT a.id, (SELECT json_agg(b) FROM (SELECT id, id // 2 AS half FROM t) b WHERE b.half = a.id) FROM t a WHERE a.id < 4", "1 [{\"id\":2,\"half\":1},{\"id\":3,\"half\":1}]; 2 [{\"id\":4,\"half\":2},{\"id\":5,\"half\":2}]; 3 NULL"),
+        // A column comes first.
+        ("SELECT to_json(id) FROM (SELECT id FROM t WHERE id = 1) id", "1"),
         // What's made can be read again.
         ("SELECT json_object('a\"\\', e)->>'$.\"a\\\"\\\\\"' = e FROM t, json_array_elements_text(tags) AS e WHERE e IS NOT NULL", "true; true; true"),
         ("SELECT json_valid(json_group_array(of)), json_group_array(of)::JSON->4->>'$.k.k' FROM t", "true 2"),
@@ -183,6 +196,142 @@ fn making() {
         ("SELECT json_group_object(tags->>0, id) FROM t", "the key of a value in JSON can't be null"),
         ("SELECT json_group_object(id) FROM t", "it needs a key and a value"),
     ]);
+}
+
+/// What only PostgreSQL has. All of these have the same result there.
+#[test]
+fn operators_of_postgres() {
+    let constants = [
+        ("'[1, [2, 3], {\"a\": 5, \"b\": [1.0]}]'::JSONB @> '[[2]]'", "true"),
+        ("'[1, [2, 3]]'::JSONB @> '2'", "false"),
+        ("'[1, 2]'::JSONB @> '2'", "true"),
+        ("'[1, 2]'::JSONB @> '1.0'", "true"),
+        ("'{\"a\": {\"b\": 1, \"c\": 2}}'::JSONB @> '{\"a\": {\"b\": 1}}'", "true"),
+        ("'{\"a\": {\"b\": 1}}'::JSONB @> '{\"b\": 1}'", "false"),
+        ("'[[1, 2]]'::JSONB @> '[1]'", "false"),
+        ("'\"x\"'::JSONB @> '\"x\"'", "true"),
+        ("'\"x\"'::JSONB @> '[\"x\"]'", "false"),
+        ("'[]'::JSONB @> '[]'", "true"),
+        ("'{\"a\": 1}'::JSONB @> '{}'", "true"),
+        ("'[1]'::JSONB @> '{}'", "false"),
+        ("'[{\"a\": 1, \"b\": 2}]'::JSONB @> '[{\"b\": 2}]'", "true"),
+        ("'2'::JSONB <@ '[1, 2]'", "true"),
+        ("NULL::JSONB @> '1'", "NULL"),
+        ("'{\"a\": 1, \"b\": null}'::JSONB ? 'b'", "true"),
+        ("'[\"a\", 1]'::JSONB ? 'a'", "true"),
+        ("'[\"a\", 1]'::JSONB ? '1'", "false"),
+        ("'\"a\"'::JSONB ? 'a'", "true"),
+        ("'{\"a\": {\"c\": 1}}'::JSONB ? 'c'", "false"),
+        ("'5'::JSONB ? '5'", "false"),
+        ("'{\"a\": 1}'::JSONB ?| ARRAY['x', 'a']", "true"),
+        ("'{\"a\": 1}'::JSONB ?& ARRAY['x', 'a']", "false"),
+        ("'{\"a\": 1, \"x\": 2}'::JSONB ?& '{x,a}'", "true"),
+        ("NULL::JSONB ? 'a'", "NULL"),
+        ("'{\"a\": 1}'::JSONB ?& '{}'", "true"),
+        ("'{\"a\": 1}'::JSONB ?| '{}'", "false"),
+        ("'{\"a\": {\"b\": 1}}'::JSONB->'a' ? 'b' = true AND 1 = 1", "true"),
+        ("'{\"a\": 1}' IS JSON", "true"),
+        ("'{a}' IS JSON", "false"),
+        ("'[1]' IS JSON ARRAY", "true"),
+        ("'5' IS JSON SCALAR", "true"),
+        ("'null' IS JSON SCALAR", "true"),
+        ("'{}' IS JSON OBJECT", "true"),
+        ("'x' IS JSON OBJECT", "false"),
+        ("'x' IS NOT JSON", "true"),
+        ("NULL IS JSON", "NULL"),
+        ("'[1]' IS NOT JSON OBJECT", "true"),
+        ("'5' IS JSON VALUE WITHOUT UNIQUE KEYS", "true"),
+        ("jsonb_path_query_first('{\"a\": [1, 2]}', '$.a[*]')", "1"),
+        ("jsonb_path_query_first('{\"a\": [1, 2]}', '$.x')", "NULL"),
+        ("jsonb_path_query_array(NULL, '$.x')", "NULL"),
+        ("jsonb_path_exists('{\"a\": [1, 2]}', '$.a[*]')", "true"),
+    ];
+    // Without spaces, as we write it.
+    let written = [
+        ("jsonb_path_query_array('{\"a\": [1, 2]}', '$.a[*]')", "[1,2]"),
+        ("jsonb_path_query_array('{\"a\": [1,2]}', '$.a')", "[[1,2]]"),
+        ("jsonb_path_query_array('{\"a\": [1, 2]}', '$.x')", "[]"),
+    ];
+    let engine = engine();
+    for (sql, expected) in constants.into_iter().chain(written) {
+        assert_eq!(rows(&engine, &format!("SELECT {sql}")).unwrap_or_else(|error| panic!("{sql}: {error}")).1, [expected], "{sql}");
+    }
+    check_all(&[
+        ("SELECT id FROM t WHERE items @> '[{\"sku\": \"b\"}]'", "1"),
+        ("SELECT id FROM t WHERE of @> '{\"k\": 1}' OR tags @> '\"x\"'", "1; 5"),
+        ("SELECT id, tags ? 'x', of ? 'la', of ?| ARRAY['items', 'la'], of ?& ARRAY['items', 'k'] FROM t", "1 true true true false; 2 false false false false; 3 NULL NULL NULL NULL; 4 NULL NULL NULL NULL; 5 true false true true"),
+        ("SELECT id, items IS JSON ARRAY, of IS JSON ARRAY FROM t", "1 true false; 2 true false; 3 NULL NULL; 4 NULL NULL; 5 true false"),
+        ("SELECT id, s FROM t, jsonb_path_query(items, '$[*].sku') AS s", "1 \"a\"; 1 \"b\"; 1 null; 5 \"c\""),
+        ("SELECT jsonb_path_query(items, '$[0].sku') FROM t", "\"a\""),
+        // A path of DuckDB. For `->`, it's a key, as in PostgreSQL.
+        ("SELECT json_extract('{\"a\": [5, {\"b/c\": 6}]}', '/a/1/b~1c'), json_extract_string('{\"a\": [5]}', '/a/0'), json_exists('{\"a\": 1}', '/a'), '{\"/a\": 1}'::JSON->'/a', '{\"a\": 1}'::JSON->'/a'", "6 5 true 1 NULL"),
+    ]);
+    check_errors_of(&engine, &[
+        ("SELECT jsonb_path_exists('[1]', '$[*] ? (@ > 1)')", "the path"),
+        ("SELECT '[1]'::JSONB @> x FROM (VALUES ('1')) t(x)", "it can only look for a constant"),
+        ("SELECT '[1]'::JSONB || '[2]'::JSONB", "because it merges both in PostgreSQL"),
+        ("SELECT [1, 2] @> '1'", "it's about INTEGER[] and not JSON"),
+        ("SELECT '[1]'::JSONB ? x FROM (VALUES ('1')) t(x)", "it can only look for constants"),
+        ("SELECT '{\"a\": 1}' IS JSON WITH UNIQUE KEYS", "not supported"),
+    ]);
+}
+
+/// Arrays with names and types for the fields of their items.
+#[test]
+fn as_tables() {
+    check_all(&[
+        ("SELECT * FROM jsonb_to_recordset('[{\"a\": 1, \"b\": \"x\", \"c\": [1, 2], \"d\": {\"e\":1}}, {\"a\": \"2\", \"B\": 1}, {}]') AS x(a INT, b TEXT, c JSONB, d TEXT)", "1 x [1, 2] {\"e\":1}; 2 NULL NULL NULL; NULL NULL NULL NULL"),
+        ("SELECT * FROM jsonb_to_record('{\"a\": 1, \"b\": null}') AS x(a INT, b TEXT, c DATE)", "1 NULL NULL"),
+        ("SELECT id, x.sku, x.n + 1 FROM t, jsonb_to_recordset(items) AS x(sku TEXT, n INT) WHERE id < 5", "1 a 3; 1 b 4; 1 NULL NULL"),
+        ("SELECT t.id, x.* FROM t LEFT JOIN jsonb_to_recordset(t.items) AS x(sku TEXT, n INT) ON true WHERE t.id < 5", "1 a 2; 1 b 3; 1 NULL NULL; 2 NULL NULL; 3 NULL NULL; 4 NULL NULL"),
+        ("SELECT id, x.k, x.items FROM t, json_to_record(of) AS x(k JSON, items JSON[]) WHERE id IN (3, 5)", "3 NULL NULL; 5 {\"k\": 2} [{\"sku\": \"e\"}]"),
+        (
+            "SELECT * FROM JSON_TABLE('{\"o\": 7, \"i\": [{\"a\": 1, \"b\": [1]}, {\"a\": \"x\", \"b\": \"t\"}]}'::JSON, '$.i[*]' COLUMNS (nr FOR ORDINALITY, a INT PATH '$.a', b TEXT PATH '$.b', has BOOLEAN EXISTS PATH '$.b[0]', c JSON PATH '$.b')) t",
+            "1 1 NULL true [1]; 2 NULL t false \"t\"",
+        ),
+        ("SELECT * FROM JSON_TABLE('{\"i\": [1, 2]}'::JSON, '$.i' COLUMNS (c JSON PATH '$')) t", "[1, 2]"),
+        ("SELECT count(*) FROM JSON_TABLE('{\"i\": [1, 2]}'::JSON, '$.x' COLUMNS (c JSON PATH '$')) t", "0"),
+        ("SELECT id, sku, n FROM t, JSON_TABLE(items, '$[*]' COLUMNS (sku TEXT PATH '$.sku', n INT PATH '$.n' NULL ON EMPTY NULL ON ERROR)) AS j WHERE n > 2", "1 b 3; 5 c 4"),
+        ("SELECT id, nr, sku FROM t LEFT JOIN JSON_TABLE(items, '$[*]' COLUMNS (nr FOR ORDINALITY, sku TEXT PATH '$.sku')) AS j ON true WHERE id < 4", "1 1 a; 1 2 b; 1 3 NULL; 2 NULL NULL; 3 NULL NULL"),
+        // Several in one query.
+        ("SELECT a.x, b.y FROM json_to_recordset('[{\"x\": 1}, {\"x\": 2}]') AS a(x INT), json_to_recordset('[{\"y\": 2}, {\"y\": 3}]') AS b(y INT) WHERE a.x = b.y", "2 2"),
+    ]);
+    check_errors_of(&engines()[1], &[
+        ("SELECT * FROM jsonb_to_recordset('[{\"a\": \"x\"}]') AS x(a INT)", "cannot convert 'x' to INTEGER"),
+        ("SELECT * FROM jsonb_to_recordset('[{\"a\": 1}]') AS x", "jsonb_to_recordset"),
+        ("SELECT * FROM JSON_TABLE('[1]', '$[*]' COLUMNS (a INT PATH '$' ERROR ON ERROR)) t", "not supported"),
+    ]);
+}
+
+/// Subqueries that only calculate something for each value of a list are the same as `unnest` itself. That's faster, but must not change anything else.
+#[test]
+fn lateral_subqueries() {
+    let same = [
+        ("SELECT id, x.s, x.n FROM t, LATERAL (SELECT i->>'sku' AS s, (i->>'n')::INT AS n FROM unnest(t.items) AS u(i)) x WHERE id < 5", "1 a 2; 1 b 3; 1 NULL NULL", true),
+        ("SELECT id, x.s FROM t CROSS JOIN LATERAL (SELECT i->>'sku' AS s FROM unnest(items) AS u(i) WHERE (i->>'n')::INT > 2) x WHERE id < 5", "1 b", true),
+        ("SELECT id, x.s FROM t JOIN LATERAL (SELECT i->>'sku' AS s FROM unnest(items) AS u(i)) x ON x.s <> 'a' WHERE id < 5", "1 b", true),
+        ("SELECT id, x.* FROM t, LATERAL (SELECT *, id * 2 AS twice FROM unnest(t.tags) WITH ORDINALITY AS u(e, nr)) x", "1 \"x\" 1 2; 1 \"y\\\"z\" 2 2; 1 null 3 2; 5 \"x\" 1 10", true),
+        ("SELECT id, x.s FROM t LEFT JOIN LATERAL (SELECT i->>'sku' AS s FROM unnest(items) AS u(i)) x ON true WHERE id IN (1, 2)", "1 a; 1 b; 1 NULL; 2 NULL", true),
+        ("SELECT id, x.c FROM t LEFT JOIN LATERAL (SELECT (SELECT 1) AS c FROM unnest(items) AS u(i)) x ON true WHERE id IN (2, 5)", "2 NULL; 5 1; 5 1; 5 1; 5 1", false),
+        // These have to stay null without a value.
+        ("SELECT id, x.c, x.s FROM t LEFT JOIN LATERAL (SELECT 1 AS c, coalesce(i->>'sku', '?') AS s FROM unnest(items) AS u(i)) x ON true WHERE id IN (1, 2)", "1 1 a; 1 1 b; 1 1 ?; 2 NULL NULL", false),
+        ("SELECT id, x.s FROM t LEFT JOIN LATERAL (SELECT i->>'sku' AS s FROM unnest(items) AS u(i) WHERE i->>'sku' = 'a') x ON true WHERE id IN (1, 2)", "1 a; 2 NULL", false),
+        // Something is in the way.
+        ("SELECT id, x.c FROM t, LATERAL (SELECT count(*) AS c FROM unnest(items) AS u(i)) x WHERE id < 4", "1 3; 2 0; 3 0", false),
+        ("SELECT id, x.i FROM t, LATERAL (SELECT i FROM unnest(items) AS u(i) LIMIT 1) x WHERE id = 1", "1 {\"sku\": \"a\", \"n\": 2}", false),
+        ("SELECT t.id, x.id FROM t, LATERAL (SELECT id FROM unnest(t.tags) AS u(id)) x WHERE t.id = 5", "5 \"x\"", false),
+        ("SELECT u.id, x.e FROM t u, LATERAL (SELECT u.e FROM unnest(u.tags) AS u(e)) x WHERE u.id = 5", "5 \"x\"", false),
+    ];
+    for engine in engines_with(true) {
+        for (sql, expected, is_merged) in same {
+            let result = engine.query(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+            let found: Vec<String> = result.rows.iter().map(|row| row.map(|value| value.map_or("NULL".into(), |value| value.to_string())).collect::<Vec<_>>().join(" ")).collect();
+            let sorted = |mut rows: Vec<String>| { rows.sort(); rows };
+            assert_eq!(sorted(found), sorted(expected.split("; ").map(String::from).collect()), "{sql}");
+            let joins = result.record.iter().filter(|note| [" ⋈ ", " left "].iter().any(|join| note.text.contains(join))).count();
+            assert_eq!(joins == 0, is_merged, "{sql}: {:?}", result.record);
+        }
+    }
 }
 
 /// Every string is the same after writing and reading it, and DuckDB writes it in the same way, apart from the case of letters in escapes.

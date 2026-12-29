@@ -15,10 +15,7 @@ The data and queries are in `local/experiments/json_arrays/`.
 
 ## Where it is
 
-**Parked on 2026-12-28,** because large decimals come first. Parts 1 to 3 are done in the two commits before this one, `f4c7a3dc` and `e9f9b9d1` before they moved onto `a9ee34ff`. What's missing:
-
-- **Tests:** `json_arrays::`, `scripts::`, `json_values::errors`, the kernels and the new queries in `by_hand` passed before the move. After it, everything compiles, but nothing has run yet. `large::`, `lists::`, `string_agg::` and the rest of `by_hand` have to run, too.
-- **Part 4,** as described there.
+**Parts 1 to 3 are done,** and so is what people from PostgreSQL and standard SQL write instead: `jsonb_to_recordset`, `JSON_TABLE`, `@>`, `?`, `IS JSON`, `jsonb_path_query` and `to_json(t)`. Part 4 is left.
 
 Choices on the way:
 
@@ -28,12 +25,18 @@ Choices on the way:
 - **`json_contains`** only looks for a constant.
 - **JSON within JSON** stays as it's written, also with its spaces, as in PostgreSQL. DuckDB writes it again.
 - **`..name`,** lists of texts with a null in them, and keys that have escapes are done by the simple version in Rust. All other paths are generated.
+- **`JSONB` is another name for `JSON`.** So it stays as it's written, with the order of its keys. Two values are only the same if they're written in the same way.
+- **`||` of two values in JSON** is an error, because PostgreSQL merges them, and DuckDB puts the texts together.
+- **`/a/0` is a path** for functions that DuckDB has, and a key for `->`, as in PostgreSQL.
+- **In `JSON_TABLE`,** what can't be converted is null, as in standard SQL. `ERROR ON ERROR`, defaults, nested columns, and paths with conditions are errors for now.
 
 ## 1. Rows from arrays
 
 - **`unnest(items)`** for JSON, without a cast. An array gives a row for each value, and null or a missing field gives none. Everything else is an error, as in DuckDB. PostgreSQL also fails for a JSON `null`.
 - **The same with names from PostgreSQL:** `json_array_elements`, `json_array_elements_text`, and both with `jsonb_`.
 - **`json_each(x)`** in `FROM`, with the columns `key` and `value`, and `jsonb_each`. For an array, the keys are its places, as in DuckDB.
+- **With names and types:** `jsonb_to_recordset(x) AS t (a INT, b TEXT)`, `jsonb_to_record`, and `JSON_TABLE(x, '$[*]' COLUMNS (a INT PATH '$.a'))`. All of them become a `LATERAL` subquery over `unnest` (`front_end/json_table.rs`).
+- **Such subqueries are a part of the join.** `LATERAL (SELECT i->>'a' AS a FROM unnest(t.items) AS u (i) WHERE ...)` only calculates something for each value, so it's `unnest` itself with other columns (`Source::calculated` in `tables.rs`). Without that, the values are joined with the rows again, which takes about three times as long.
 
 ## 2. Paths that stand for several values
 
@@ -46,8 +49,9 @@ Choices on the way:
 - **About a value:** `json_keys`, `json_object_keys` and `json_contains`. `json_typeof` and `json_value` are other names for what we have.
 - **Making JSON:** `to_json`, `json_object`, `json_array`, `json_build_object` and `json_build_array`, without spaces, as in DuckDB.
 - **As aggregates:** `json_group_array`, `json_agg` and `json_group_object`. They're `string_agg` with brackets, once each value is written as JSON.
-
-Strings need escapes there, and numbers that JSON doesn't have, such as `NaN`, are open: check what the others do.
+- **Whole rows:** `to_json(t)`, `row_to_json(t)` and `json_agg(t)` for a table `t`, and `to_json({'a': 1})`.
+- **With keys as in standard SQL:** `json_object('a': 1)`.
+- **About a value:** `x @> '{"a": 1}'`, `x ? 'a'`, `x ?| ARRAY['a', 'b']`, `x ?& ...`, and `x IS JSON OBJECT`.
 
 ## 4. Where we can go further
 
@@ -64,7 +68,10 @@ Strings need escapes there, and numbers that JSON doesn't have, such as `NaN`, a
 
 ## Left out for now
 
-`@>` and `?`, `json_merge_patch`, `json_transform`, `json_tree`, and changing values. Typed objects come with `STRUCT` in step 11.
+- **Changing values:** `||` and `-` of `jsonb`, `jsonb_set`, `json_merge_patch` and `jsonb_strip_nulls`.
+- **Conditions in paths,** such as `$[*] ? (@.price > 10)`.
+- **`json_structure`, `json_tree` and `json_pretty`,** mostly for looking around.
+- **`from_json` and `json_transform`,** which return a `STRUCT`, so they come with step 11. So does `list_transform`.
 
 ## Tests
 

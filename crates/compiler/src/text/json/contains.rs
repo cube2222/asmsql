@@ -15,6 +15,8 @@ pub struct Contains {
     value: Wanted,
     /// If a text has none of these, the value isn't there. Empty if that doesn't say anything.
     signs: Vec<Pattern>,
+    /// Whether it's only about the whole text, as for `@>` in PostgreSQL, and not about what's further inside.
+    is_at_top: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -47,22 +49,44 @@ impl Wanted {
         }
     }
 
-    /// Whether a value has at least this.
-    fn is_in(&self, value: &[u8]) -> bool {
+    /// Whether a value has at least this. With `any_form`, `1.0` is the same as `1`.
+    fn is_in(&self, value: &[u8], any_form: bool) -> bool {
         match (self, value[0]) {
             (Wanted::Word(word), _) => value == word,
             (Wanted::Text(text), b'"') => unescaped(&value[1..value.len() - 1]) == *text,
-            (Wanted::Whole(_) | Wanted::Float(_), b'-' | b'0'..=b'9') => Wanted::new(value) == *self,
+            (Wanted::Whole(_) | Wanted::Float(_), b'-' | b'0'..=b'9') => self.is_same_number(&Wanted::new(value), any_form),
             (Wanted::Array(wanted), b'[') => {
                 let parts = parts(value, Shape::Array);
-                wanted.iter().all(|wanted| parts.iter().any(|(_, value)| wanted.is_in(value)))
+                wanted.iter().all(|wanted| parts.iter().any(|(_, value)| wanted.is_in(value, any_form)))
             }
             (Wanted::Object(wanted), b'{') => {
                 let parts = parts(value, Shape::Object);
                 let get = |wanted: &[u8]| parts.iter().find(|(key, _)| key.is_some_and(|key| unescaped(key) == wanted)).map(|(_, value)| *value);
-                wanted.iter().all(|(key, wanted)| get(key).is_some_and(|value| wanted.is_in(value)))
+                wanted.iter().all(|(key, wanted)| get(key).is_some_and(|value| wanted.is_in(value, any_form)))
             }
             _ => false,
+        }
+    }
+
+    fn is_same_number(&self, other: &Wanted, any_form: bool) -> bool {
+        let float = |number: &Wanted| match number {
+            Wanted::Whole(whole) => *whole as f64,
+            Wanted::Float(bits) => f64::from_bits(*bits),
+            _ => unreachable!("they are numbers"),
+        };
+        let are_whole = matches!((self, other), (Wanted::Whole(_), Wanted::Whole(_)));
+        self == other || any_form && !are_whole && float(self) == float(other)
+    }
+
+    /// The longest string in it, including keys, or a word or a number if it's only that. `has_numbers` says whether whole ones can only be written in one way.
+    fn sign(&self, has_numbers: bool) -> Option<Vec<u8>> {
+        match self {
+            Wanted::Word(word) => Some(word.clone()),
+            Wanted::Text(text) => Some(simple(text)),
+            Wanted::Whole(number) if *number != 0 && has_numbers => Some(number.to_string().into_bytes()),
+            Wanted::Whole(_) | Wanted::Float(_) => None,
+            Wanted::Array(values) => values.iter().filter_map(|value| value.sign(has_numbers)).max_by_key(Vec::len),
+            Wanted::Object(values) => values.iter().flat_map(|(key, value)| [Some(simple(key)), value.sign(has_numbers)]).flatten().max_by_key(Vec::len),
         }
     }
 
@@ -81,25 +105,43 @@ impl Wanted {
 impl Contains {
     /// `value` is valid JSON.
     pub fn new(value: &[u8]) -> Contains {
+        Contains::of(value, false)
+    }
+
+    /// The same for `@>`.
+    pub fn at_top(value: &[u8]) -> Contains {
+        Contains::of(value, true)
+    }
+
+    fn of(value: &[u8], is_at_top: bool) -> Contains {
         let value = Wanted::new(value.trim_ascii());
-        let bytes = match &value {
-            Wanted::Word(word) => Some(word.clone()),
-            Wanted::Text(text) => Some(simple(text)),
-            Wanted::Whole(number) if *number != 0 => Some(number.to_string().into_bytes()),
-            _ => None,
-        };
+        let bytes = value.sign(!is_at_top);
         let sign = |bytes: Vec<u8>| {
             let escaped: String = String::from_utf8_lossy(&bytes).chars().flat_map(|char| matches!(char, '%' | '_' | '!').then_some('!').into_iter().chain([char])).collect();
             Pattern::new(&format!("%{escaped}%"), Some('!'), false)
         };
         // With a backslash, a string can be written in other ways.
-        let slash = matches!(value, Wanted::Text(_)).then(|| b"\\".to_vec());
-        Contains { signs: bytes.into_iter().chain(slash).map(sign).collect(), value }
+        let slash = bytes.as_ref().filter(|bytes| bytes[0] == b'"').map(|_| b"\\".to_vec());
+        Contains { signs: bytes.into_iter().chain(slash).map(sign).collect(), value, is_at_top }
     }
 
     /// A simple version.
     pub fn apply(&self, text: &[u8]) -> bool {
-        any_value(text, &mut |first, value| self.value.can_start_with(first) && self.value.is_in(value()))
+        if !self.is_at_top {
+            return any_value(text, &mut |first, value| self.value.can_start_with(first) && self.value.is_in(value(), false));
+        }
+        let text = text.trim_ascii();
+        // Where it's null, there's no text at all.
+        if text.is_empty() {
+            return false;
+        }
+        // As a special case, an array also has the simple values in it.
+        let is_simple = !matches!(self.value, Wanted::Array(_) | Wanted::Object(_));
+        self.value.is_in(text, true) || is_simple && text[0] == b'[' && parts(text, Shape::Array).iter().any(|(_, value)| self.value.is_in(value, true))
+    }
+
+    pub fn is_at_top(&self) -> bool {
+        self.is_at_top
     }
 
     /// See [`TextFn`](crate::text::TextFn).

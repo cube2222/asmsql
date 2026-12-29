@@ -10,6 +10,7 @@ mod formats;
 mod grouping;
 mod intervals;
 mod json;
+mod json_table;
 mod level;
 mod lists;
 mod making_json;
@@ -428,9 +429,21 @@ impl<'a> Clauses<'a> {
 
     /// The columns of the result.
     fn columns(&self, scope: &mut dyn Scope) -> Result<Columns> {
+        self.columns_of(&mut |number, item| with_results(scope, number, |scope| output(item, scope)))
+    }
+
+    /// The same where `*` only stands for the columns of some tables, and expressions can use all of them.
+    fn columns_over(&self, stars: &Tables, all: &Tables, around: Around) -> Result<Columns> {
+        self.columns_of(&mut |number, item| {
+            let tables = if Star::of(item)?.is_some() { stars } else { all };
+            with_results(&mut self.scope(tables, around), number, |scope| output(item, scope))
+        })
+    }
+
+    fn columns_of(&self, of_item: &mut dyn FnMut(usize, &'a ast::SelectItem) -> Result<Columns>) -> Result<Columns> {
         let mut columns = Columns::default();
         for (number, item) in self.select.projection.iter().enumerate() {
-            let more = with_results(scope, number, |scope| output(item, scope))?;
+            let more = of_item(number, item)?;
             columns.supported.extend(more.supported);
             columns.unsupported.extend(more.unsupported);
         }

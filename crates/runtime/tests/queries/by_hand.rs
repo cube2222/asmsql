@@ -78,7 +78,7 @@ fn tables_with_lists(data: &Path) -> Vec<PathBuf> {
 /// Files with structs, and lists of them, as an application would store them. DuckDB makes them from the tables of TPC-H.
 fn tables_with_structs(data: &Path) -> Vec<PathBuf> {
     let table = |name: &str| format!("read_parquet('{}/tpch/tables/{name}.parquet')", data.display());
-    let (orders, lines, customer, nation, region) = (table("orders"), table("lineitem"), table("customer"), table("nation"), table("region"));
+    let (orders, lines, customer, nation, region, part) = (table("orders"), table("lineitem"), table("customer"), table("nation"), table("region"), table("part"));
     // Some orders have no items, and some have none that anybody knows.
     let shop_orders = format!(
         "SELECT o_orderkey AS id, o_orderdate AS day,
@@ -99,7 +99,17 @@ fn tables_with_structs(data: &Path) -> Vec<PathBuf> {
             WHERE o_custkey < 30000 GROUP BY o_custkey
         ) ON o_custkey = c_custkey WHERE c_custkey < 30000 ORDER BY c_custkey"
     );
-    let tables = [("shop_orders", 1, shop_orders), ("shop_customers", 2, shop_customers)];
+    // Maps with a few keys from a text, a number, and to structs. Some parts were never sold, and some have no attributes.
+    let shop_products = format!(
+        "SELECT p_partkey AS id, p_name AS name, CASE WHEN p_partkey % 50 <> 7 THEN map_from_entries(list_filter([{{'k': 'brand', 'v': p_brand}}, {{'k': 'type', 'v': p_type}}, {{'k': 'size', 'v': p_size::VARCHAR}},
+            {{'k': 'container', 'v': CASE WHEN p_partkey % 5 > 0 THEN p_container END}}], lambda e: p_partkey % (len(e.k) + 1) > 0)) END AS attributes, sales, suppliers
+        FROM {part} LEFT JOIN (
+            SELECT l_partkey, map(list(year ORDER BY year), list(sold ORDER BY year)) AS sales FROM (SELECT l_partkey, year(l_shipdate)::INTEGER AS year, sum(l_quantity)::INTEGER AS sold FROM {lines} GROUP BY ALL) GROUP BY l_partkey
+        ) AS s ON s.l_partkey = p_partkey LEFT JOIN (
+            SELECT l_partkey, map(list(l_suppkey ORDER BY l_suppkey), list({{'orders': orders, 'last': last}} ORDER BY l_suppkey)) AS suppliers FROM (SELECT l_partkey, l_suppkey, count(*) AS orders, max(l_shipdate) AS last FROM {lines} GROUP BY ALL) GROUP BY l_partkey
+        ) AS u ON u.l_partkey = p_partkey WHERE p_partkey < 40000 ORDER BY p_partkey"
+    );
+    let tables = [("shop_orders", 1, shop_orders), ("shop_customers", 2, shop_customers), ("shop_products", 1, shop_products)];
     let file = |folder: &Path, name: &str| folder.join(format!("{name}.parquet"));
     let script = |folder: &Path| tables.iter().map(|(name, version, query)| format!("COPY ({query}) TO '{}' (PARQUET_VERSION V{version});\n", file(folder, name).display())).collect();
     let folder = stored_files("nested", script);

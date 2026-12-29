@@ -91,6 +91,8 @@ pub enum Type {
     Small(SmallInt),
     /// Several values with names. Nothing is stored like this: a value is an [`ExprKind::Struct`](crate::ExprKind::Struct) while planning, and queries have a column for each part.
     Struct(&'static StructFields),
+    /// Different keys with a value for each, given both types. These are also several columns: two lists with the same length.
+    Map(&'static (Type, Type)),
 }
 
 /// Whole numbers for which 32 bits are more than enough, or with 32 bits and no sign.
@@ -188,7 +190,7 @@ impl Type {
             Type::Interval(kind) if kind != IntervalKind::Parts => ColumnType::Int64,
             Type::Text | Type::Json | Type::List(_) | Type::Interval(_) | Type::LargeDecimal { .. } => ColumnType::Text,
             Type::Small(_) => unreachable!("another type stands for it"),
-            Type::Struct(_) => unreachable!("a struct is several values"),
+            Type::Struct(_) | Type::Map(_) => unreachable!("a struct is several values, and so is a map"),
         }
     }
 
@@ -196,6 +198,12 @@ impl Type {
     pub fn list(of: Type) -> Type {
         static KNOWN: Known<Type> = Mutex::new(vec![]);
         Type::List(shared(&KNOWN, of))
+    }
+
+    /// With keys and values of these types.
+    pub fn map(key: Type, value: Type) -> Type {
+        static KNOWN: Known<(Type, Type)> = Mutex::new(vec![]);
+        Type::Map(shared(&KNOWN, (key, value)))
     }
 
     /// With these fields, of which there's at least one.
@@ -215,6 +223,7 @@ impl Type {
             Type::Struct(fields) => [Type::Boolean].into_iter().chain(fields.fields.iter().flat_map(|(_, ty)| ty.stored_types())).collect(),
             Type::List(of) if of.is_composite() => of.stored_types().into_iter().map(Type::list).collect(),
             Type::Small(small) => vec![small.stored()],
+            Type::Map((key, value)) => [Type::list(*key).stored_types(), Type::list(*value).stored_types()].concat(),
             _ => vec![self],
         }
     }
@@ -230,24 +239,26 @@ impl Type {
                 [name.to_string()].into_iter().chain(fields).collect()
             }
             Type::List(of) => of.stored_names(name),
+            Type::Map((key, value)) => [key.stored_names(name), value.stored_names(&format!("{name}.value"))].concat(),
             _ => vec![name.to_string()],
         }
     }
 
-    /// Whether that's something else than the type itself, because it has a struct or a small number in it.
+    /// Whether that's something else than the type itself, because it has a struct, a map or a small number in it.
     pub fn is_composite(self) -> bool {
         match self {
-            Type::Struct(_) | Type::Small(_) => true,
+            Type::Struct(_) | Type::Map(_) | Type::Small(_) => true,
             Type::List(of) => of.is_composite(),
             _ => false,
         }
     }
 
-    /// The same with larger types for small numbers, also in lists and structs.
+    /// The same with larger types for small numbers, also in lists, structs and maps.
     pub fn without_small(self) -> Type {
         match self {
             Type::Small(small) => small.stored(),
             Type::List(of) => Type::list(of.without_small()),
+            Type::Map((key, value)) => Type::map(key.without_small(), value.without_small()),
             Type::Struct(of) => Type::of_fields(StructFields { fields: of.fields.iter().map(|(name, ty)| (name.clone(), ty.without_small())).collect(), unsupported: of.unsupported.clone() }),
             _ => self,
         }
@@ -280,6 +291,7 @@ impl Type {
     pub fn with_other_zone(self, zone: Zone) -> Type {
         match self {
             Type::List(of) => Type::list(of.with_other_zone(zone)),
+            Type::Map((key, value)) => Type::map(key.with_other_zone(zone), value.with_other_zone(zone)),
             Type::Struct(of) => Type::of_fields(StructFields { fields: of.fields.iter().map(|(name, ty)| (name.clone(), ty.with_other_zone(zone))).collect(), unsupported: of.unsupported.clone() }),
             _ if self.zone().is_some() => self.in_zone(zone),
             _ => self,
@@ -343,6 +355,7 @@ impl Type {
             Type::Decimal { digits, scale } | Type::LargeDecimal { digits, scale } => format!("DECIMAL({digits},{scale})"),
             Type::TimestampTz(_) => "TIMESTAMP WITH TIME ZONE".into(),
             Type::List(of) => format!("{}[]", of.name()),
+            Type::Map((key, value)) => format!("MAP({}, {})", key.name(), value.name()),
             Type::Struct(fields) => fields.written(&|ty| ty.name()),
             _ => self.to_string(),
         }
@@ -386,6 +399,7 @@ impl fmt::Display for Type {
             Type::Json => write!(f, "JSON"),
             Type::List(of) => write!(f, "{of}[]"),
             Type::Small(small) => write!(f, "{small}"),
+            Type::Map((key, value)) => write!(f, "MAP({key}, {value})"),
             Type::Struct(fields) => f.write_str(&fields.written(&|ty| ty.to_string())),
         }
     }

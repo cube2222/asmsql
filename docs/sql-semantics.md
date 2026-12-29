@@ -532,6 +532,27 @@ PostgreSQL's rows have no names, as in `ROW(1, 'x')`, unless a type was created 
 - **`unnest` of a list of structs** has a single column with the struct, as in DuckDB. In PostgreSQL, it has a column for each field, and that's `unnest(items, recursive := true)` in `SELECT` with DuckDB and us.
 - **JSON to a struct,** such as `j::STRUCT(a INTEGER, b VARCHAR)[]`: a field that isn't there is null. In DuckDB 2.0.1, it's an error.
 
+
+## Maps
+
+PostgreSQL has none.
+
+| | DuckDB | DataFusion | Ours |
+|---|---|---|---|
+| `m['z']` without such a key | Null | Null | Null |
+| `m.a` | The same as `m['a']` | Error | The same as `m['a']` |
+| The same key twice, or null as a key | Error | Error | Error |
+| `element_at(m, 'a')`, `map_extract(m, 'a')` | A list with the value, or an empty one | The same | The same |
+| The same entries in another order | Not equal | Not equal | Not equal |
+| `ORDER BY m` | By the first entry that differs | Not tried | By the first entry that differs |
+| `map(NULL, [1])` | Null | Error | Null |
+| `map_concat(a, b)` with a key in both | The value of `b`, at the place in `a` | No such function | The same as in DuckDB |
+| Printed | `{a=1, 'x y'=2}` | `{a: 1, x y: 2}` | `{a=1, 'x y'=2}` |
+
+- **Keys in a file aren't checked,** neither by DuckDB nor by us. If one comes twice, `m[k]` is the first value.
+- **In JSON, all keys are texts,** so `to_json(map {1: 'x'})` is `{"1":"x"}`, as in DuckDB.
+- **`unnest(m)` is an error,** as in both others. `unnest(map_entries(m))` works, and so do `map_keys` and `map_values`.
+
 ## Series
 
 `generate_series(1, 10, 3)` includes the end, and `range(1, 10, 3)` doesn't. DataFusion has none that depends on a column.

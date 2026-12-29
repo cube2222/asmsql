@@ -5,6 +5,7 @@ use compiler::{SmallInt, StructFields, Type};
 use std::ops::RangeFrom;
 
 /// Numbers in `parquet.thrift`.
+const REQUIRED: i32 = 0;
 const OPTIONAL: i32 = 1;
 const REPEATED: i32 = 2;
 
@@ -79,15 +80,28 @@ pub struct Leaf {
     pub around: Vec<Around>,
     /// Their type, without anything around them.
     pub ty: Type,
+    /// Whether they can be null. The keys of a map can't.
+    pub is_optional: bool,
     /// Which column of the rows has them, or lists of them.
     pub column: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Around {
-    List,
+    /// Or a map.
+    List { is_optional: bool },
     /// With the column of the rows that says whether the struct is there. Within lists, it has lists of that.
-    Struct(usize),
+    Struct { column: usize, is_optional: bool },
+}
+
+impl Around {
+    /// How much it adds to the largest definition level.
+    pub fn levels(self) -> usize {
+        match self {
+            Around::List { is_optional } => 1 + is_optional as usize,
+            Around::Struct { is_optional, .. } => is_optional as usize,
+        }
+    }
 }
 
 /// What the fields of a struct are called. They have no names in a row, where these are the ones of DuckDB.
@@ -99,43 +113,55 @@ impl Leaf {
     /// Those of all fields, whose rows have [all of their parts](Type::stored_types) next to each other.
     pub fn of(fields: &[Field]) -> Vec<Leaf> {
         let (mut leaves, mut columns) = (vec![], 0..);
-        fields.iter().for_each(|Field { name, ty }| Leaf::add(vec![name.clone()], vec![], *ty, &mut columns, &mut leaves));
+        fields.iter().for_each(|Field { name, ty }| Leaf::add((vec![name.clone()], vec![]), *ty, true, &mut columns, &mut leaves));
         leaves
     }
 
-    fn add(path: Vec<String>, around: Vec<Around>, ty: Type, columns: &mut RangeFrom<usize>, to: &mut Vec<Leaf>) {
+    /// `place` is its path, and what's around it.
+    fn add(place: (Vec<String>, Vec<Around>), ty: Type, is_optional: bool, columns: &mut RangeFrom<usize>, to: &mut Vec<Leaf>) {
         let mut column = || columns.next().expect("there are enough numbers");
+        let within = |names: &[&str], around: Around| ([place.0.clone(), names.iter().map(|name| name.to_string()).collect()].concat(), [&place.1[..], &[around]].concat());
         match ty {
-            Type::List(of) => Leaf::add([path, vec!["list".into(), "element".into()]].concat(), [around, vec![Around::List]].concat(), *of, columns, to),
-            Type::Struct(of) => {
-                let around = [around, vec![Around::Struct(column())]].concat();
-                names(of).for_each(|(name, ty)| Leaf::add([path.clone(), vec![name]].concat(), around.clone(), ty, columns, to));
+            Type::List(of) => Leaf::add(within(&["list", "element"], Around::List { is_optional }), *of, true, columns, to),
+            Type::Map((key, value)) => {
+                Leaf::add(within(&["key_value", "key"], Around::List { is_optional }), *key, false, columns, to);
+                Leaf::add(within(&["key_value", "value"], Around::List { is_optional }), *value, true, columns, to);
             }
-            _ => to.push(Leaf { path, around, ty, column: column() }),
+            Type::Struct(of) => {
+                let around = Around::Struct { column: column(), is_optional };
+                names(of).for_each(|(name, ty)| Leaf::add(within(&[&name], around), ty, true, columns, to));
+            }
+            _ => to.push(Leaf { path: place.0, around: place.1, ty, is_optional, column: column() }),
         }
     }
 }
 
-/// Adds everything in the schema that belongs to a column. `are_texts` says for each column with values whether all of its texts are valid UTF-8. Otherwise, they are bytes
-/// for the reader.
-fn add_schema(name: &str, ty: Type, are_texts: &mut impl Iterator<Item = bool>, elements: &mut Vec<Struct>) {
+/// Adds everything in the schema that belongs to a column, where `repetition` says whether it can be null. `are_texts` says for each column with values whether all of its texts
+/// are valid UTF-8. Otherwise, they are bytes for the reader.
+fn add_schema(name: &str, ty: Type, repetition: i32, are_texts: &mut impl Iterator<Item = bool>, elements: &mut Vec<Struct>) {
     let group = |repetition: i32, name: &str, children: usize| Struct::default().int(3, repetition).binary(4, name.as_bytes()).int(5, children as i32);
     match ty {
         Type::List(of) => {
-            elements.push(group(OPTIONAL, name, 1).int(6, 3).structure(10, Struct::default().structure(3, Struct::default())));
+            elements.push(group(repetition, name, 1).int(6, 3).structure(10, Struct::default().structure(3, Struct::default())));
             elements.push(group(REPEATED, "list", 1));
-            add_schema("element", *of, are_texts, elements);
+            add_schema("element", *of, OPTIONAL, are_texts, elements);
+        }
+        Type::Map((key, value)) => {
+            elements.push(group(repetition, name, 1).int(6, 1).structure(10, Struct::default().structure(2, Struct::default())));
+            elements.push(group(REPEATED, "key_value", 2));
+            add_schema("key", *key, REQUIRED, are_texts, elements);
+            add_schema("value", *value, OPTIONAL, are_texts, elements);
         }
         Type::Struct(of) => {
-            elements.push(group(OPTIONAL, name, of.fields.len()));
-            names(of).for_each(|(name, ty)| add_schema(&name, ty, are_texts, elements));
+            elements.push(group(repetition, name, of.fields.len()));
+            names(of).for_each(|(name, ty)| add_schema(&name, ty, OPTIONAL, are_texts, elements));
         }
-        _ => elements.push(leaf(name, ty, are_texts.next().expect("there's one for each column"))),
+        _ => elements.push(leaf(name, ty, repetition, are_texts.next().expect("there's one for each column"))),
     }
 }
 
 /// A column with values, with its type in the old way and in the new one.
-fn leaf(name: &str, ty: Type, is_text: bool) -> Struct {
+fn leaf(name: &str, ty: Type, repetition: i32, is_text: bool) -> Struct {
     let physical = Physical::of(ty);
     let empty = Struct::default;
     let of_time = |is_utc: bool, unit: u8| empty().boolean(1, is_utc).structure(2, empty().structure(unit, empty()));
@@ -170,7 +196,7 @@ fn leaf(name: &str, ty: Type, is_text: bool) -> Struct {
     empty()
         .int(1, physical.number())
         .maybe(len, |element, len| element.int(2, len))
-        .int(3, OPTIONAL)
+        .int(3, repetition)
         .binary(4, name.as_bytes())
         .maybe(old, |element, old| element.int(6, old))
         .maybe(digits, |element, (scale, digits)| element.int(7, scale as i32).int(8, digits as i32))
@@ -220,7 +246,7 @@ pub fn end(fields: &[Field], are_texts: &[bool], mut row_groups: Vec<RowGroup>, 
 
     let root = Struct::default().binary(4, b"schema").int(5, fields.len() as i32);
     let (mut schema, mut are_texts) = (vec![root], are_texts.iter().copied());
-    fields.iter().for_each(|Field { name, ty }| add_schema(name, *ty, &mut are_texts, &mut schema));
+    fields.iter().for_each(|Field { name, ty }| add_schema(name, *ty, OPTIONAL, &mut are_texts, &mut schema));
     let leaves = Leaf::of(fields);
     let rows: usize = row_groups.iter().map(|group| group.rows).sum();
     let groups = row_groups.into_iter().zip(contents.iter().zip(&places)).map(|(group, (contents, places))| group.metadata(&leaves, contents, places)).collect();

@@ -68,7 +68,7 @@ lists       values   places   rows         results   lists
 - **Aggregates:** `list_sum`, `list_avg`, `list_min`, `list_max`, `list_count`, `list_any_value`, `list_first`, `list_last`, `list_median`, `list_mode`, `list_unique`, `list_string_agg`, and `list_aggregate(a, 'name')`.
 - **Others:** `list_sort`, `list_reverse_sort`, `list_grade_up`, `list_reverse`, `list_distinct`, `list_has_any`, `list_has_all`, `list_intersect`, `list_zip`, `list_resize`, `flatten`, `array_append` and `array_prepend`, as far as they're missing.
 - **For vectors:** `list_dot_product`, `list_cosine_similarity` and `list_distance`, for searching in embeddings. Lists of floats with a fixed length are perfect for SIMD, so measure these against DuckDB's.
-- **All types of values,** also lists, JSON, and [structs](struct-and-map.md) once they're there.
+- **All types of values,** also lists, JSON and structs.
 - **Errors:** one in a lambda only counts for rows that the result needs, as [everywhere else](../clarifications.md#errors).
 
 ## Measured
@@ -98,6 +98,6 @@ That includes reading the lists from Parquet, which is most of it for sums. For 
 
 - **Rewriting subqueries waits for step 13** of the action plan, because it's only about speed, and they're 5 to 10 times as fast as in DuckDB already: `ARRAY(SELECT f(x) FROM unnest(a) AS u(x) WHERE ...)` and `(SELECT sum(x) FROM unnest(a) AS u(x))` could become `list_transform`, `list_filter` and `list_sum`. Today, they're joins. With short lists, that's 15 times as slow.
 - **`len(list_filter(...))`** doesn't need the list itself.
-- **Lists of structs,** and `list_zip`, which makes such, once [structs](struct-and-map.md) are there.
+- **Lists of structs,** and `list_zip`, which makes such. **Done.**
 - **Rare functions:** `list_select`, `list_where`, `a[1:4:2]`, quantiles, `entropy`, `histogram`, `skewness` and `kurtosis`.
 - **`list_sum` of a `DECIMAL(38, 2)[]`,** because lists can't have decimals with more than 18 digits yet.

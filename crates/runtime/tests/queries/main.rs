@@ -38,6 +38,7 @@ mod large;
 mod large_decimals;
 mod lines;
 mod lists;
+mod maps;
 mod memory;
 mod more_texts;
 mod needed_rows;

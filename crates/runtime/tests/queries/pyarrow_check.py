@@ -24,12 +24,22 @@ def physical(values):
     return values.cast(pa.int64()) if pa.types.is_temporal(type) else values
 
 
+def of_entries(map, name):
+    """The keys or the values of all maps."""
+    first, last = map.offsets[0].as_py(), map.offsets[-1].as_py()
+    return (map.keys if name == b"key" else map.items).slice(first, last - first)
+
+
 def innermost(values, names):
-    """The values without the structs and lists around them, given the rest of their path. If one of these is missing, its values are missing as well."""
+    """The values without the structs, lists and maps around them, given the rest of their path. If one of these is missing, its values are missing as well."""
     while names:
         if pa.types.is_struct(values.type):
             values = pc.struct_field(values, [values.type.get_field_index(names[0].decode())])
             names = names[1:]
+        elif pa.types.is_map(values.type):
+            type = values.type.key_type if names[1] == b"key" else values.type.item_type
+            values = pa.chunked_array([of_entries(chunk, names[1]) for chunk in values.chunks], type)
+            names = names[2:]
         else:
             values = pc.list_flatten(values)
             names = names[2:]

@@ -12,7 +12,7 @@
 //!
 //! The first of the expressions is true, or null if there's no struct. Then all others are null as well. That's what they are without a match in an outer join, too.
 
-use super::{Columns, Output, expression::{Scope, certain, constant_text, exact, integer}, intervals::check_key, lists, making_json, types, unsupported};
+use super::{Columns, Output, expression::{Scope, certain, constant_text, exact, integer}, intervals::check_key, lists, making_json, maps, types, unsupported};
 use crate::{Comparison, Expr, ExprKind, StructFields, JsonFunction, Plan, Query, Result, SortKey, Type, UnsupportedColumn, json_values::{Form, Shape, Step}};
 use sqlparser::ast::{self, FunctionArg, FunctionArgExpr, FunctionArgOperator, FunctionArguments, Ident};
 
@@ -42,7 +42,7 @@ fn put_together(is_there: Expr, fields: Vec<(String, Expr)>) -> Expr {
 }
 
 /// All fields, which isn't possible if some of them can't be read.
-fn all_fields(value: Expr) -> Result<(Expr, Vec<(String, Expr)>)> {
+pub fn all_fields(value: Expr) -> Result<(Expr, Vec<(String, Expr)>)> {
     check(value.ty)?;
     Ok(taken_apart(value))
 }
@@ -51,6 +51,7 @@ fn all_fields(value: Expr) -> Result<(Expr, Vec<(String, Expr)>)> {
 pub fn check(ty: Type) -> Result<()> {
     match ty {
         Type::List(of) => check(*of),
+        Type::Map((key, value)) => check(*key).and_then(|()| check(*value)),
         Type::Struct(of) => match of.unsupported.first() {
             Some((name, reason)) => unsupported(format!("a struct with the field `{name}`, {reason}")),
             None => of.fields.iter().try_for_each(|(_, ty)| check(*ty)),
@@ -196,6 +197,10 @@ pub fn function(expr: &ast::Expr, name: &str, arguments: &[ast::Expr], scope: &m
 
 /// `s.a`. `None` if it's a struct without such a field, or something else.
 pub fn field(value: &Expr, name: &str) -> Option<Result<Expr>> {
+    // As in DuckDB, it's a key of a map.
+    if let Some((Type::Text, _)) = maps::parts_of(value.ty) {
+        return Some(maps::value_of(value.clone(), Expr::text(name.as_bytes())));
+    }
     let of = fields_of(value.ty)?;
     if let Some((name, reason)) = of.unsupported.iter().find(|(other, _)| other.eq_ignore_ascii_case(name)) {
         return Some(unsupported(format!("the field `{name}`, {reason}")));
@@ -204,7 +209,7 @@ pub fn field(value: &Expr, name: &str) -> Option<Result<Expr>> {
     Some(Ok(nth(value.clone(), number)))
 }
 
-fn nth(value: Expr, number: usize) -> Expr {
+pub fn nth(value: Expr, number: usize) -> Expr {
     taken_apart(value).1.swap_remove(number).1
 }
 
@@ -438,6 +443,7 @@ pub fn order_columns(value: Expr) -> Result<Vec<Expr>> {
             let fields = fields.into_iter().map(|(_, field)| order_columns(field)).collect::<Result<Vec<_>>>()?;
             Ok([is_there].into_iter().chain(fields.concat()).collect())
         }
+        // The same goes for a map.
         ty if value.is_composite() => {
             check(ty)?;
             let is_missing = value.clone().is_null();
@@ -521,6 +527,13 @@ impl Parts {
     }
 }
 
+/// A value within a struct or a map. As in DuckDB, JSON gets quotes there, unlike in a list.
+pub fn part_as_text(value: Expr) -> Result<Expr> {
+    let is_missing = value.clone().is_null();
+    let value = if value.ty == Type::Json { value.as_text(Type::Text) } else { value };
+    Ok(Expr::case_if_needed(is_missing, Expr::text(b"NULL"), lists::as_part(value)?))
+}
+
 /// As it's printed in DuckDB: `{'a': 1, 'b': 'x, y', 'c': NULL}`, or `(1, x)` for a row.
 pub fn as_text(value: Expr) -> Result<Expr> {
     let have_names = fields_of(value.ty).expect("it's a struct").have_names();
@@ -538,10 +551,7 @@ pub fn as_text(value: Expr) -> Result<Expr> {
             _ => ", ".to_string(),
         };
         parts.push(Expr::text((if have_names { format!("{start}{}: ", lists::quoted(&name)) } else { start }).as_bytes()));
-        let is_missing = value.clone().is_null();
-        // As in DuckDB, JSON gets quotes, unlike in a list.
-        let value = if value.ty == Type::Json { value.as_text(Type::Text) } else { value };
-        parts.push(Expr::case_if_needed(is_missing, Expr::text(b"NULL"), lists::as_part(value)?));
+        parts.push(part_as_text(value)?);
     }
     parts.push(Expr::text(end));
     let text = types::concat(parts)?;

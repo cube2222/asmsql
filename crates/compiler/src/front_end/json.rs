@@ -1,6 +1,6 @@
 //! JSON in SQL: getting values out of it, such as with `n->'x'`, `n->>'$.x.y'`, `n.x` and `n['x']`, comparing them, and functions.
 
-use super::{expression::{Scope, constant_text, exact, expression, integer, one_of_constants, string}, lists, making_json, structs, types, unsupported};
+use super::{expression::{Scope, constant_text, exact, expression, integer, one_of_constants, string}, lists, making_json, maps, structs, types, unsupported};
 use crate::{
     Comparison, Error, Expr, ExprKind, JsonFunction, Result, TextFunction, Type,
     json_values::{self, Contains, Filter, Form, Step, path, position, string::simple},
@@ -57,6 +57,8 @@ pub fn fields(expr: &ast::Expr, root: &ast::Expr, chain: &[AccessExpr], scope: &
         value = match (value.ty, part) {
             (Type::List(_), AccessExpr::Subscript(part)) => lists::part(expr, value, part, scope)?,
             (Type::Struct(_), AccessExpr::Subscript(Subscript::Index { index })) => structs::at(expr, value, index)?,
+            (Type::Map(_), AccessExpr::Subscript(Subscript::Index { index })) => maps::at(value, index, scope)?,
+            (Type::Map(_), AccessExpr::Dot(ast::Expr::Identifier(name))) if let Some(value) = structs::field(&value, &name.value) => value?,
             (Type::Struct(of), AccessExpr::Dot(ast::Expr::Identifier(name))) => match structs::field(&value, &name.value) {
                 Some(field) => field?,
                 None => return structs::no_field(expr, &name.value, of),

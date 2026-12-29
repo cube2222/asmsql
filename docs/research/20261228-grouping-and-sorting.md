@@ -305,6 +305,34 @@ So neither says much about frames, and tests and benchmarks for them have to be 
 
 **Our weak spot is reading lists only to go over them once.** So `unnest`, `cardinality(a)`, `a[1]` and `= ANY(a)` work right on the values of the Parquet page, without putting lists together.
 
+### Lists of structs, and maps
+
+These are several lists with the same lengths, one for each field, or one for the keys and one for the values. Measured on 2026-12-29 on the Linux machine with 8 cores, while other things were running there. So these are CPU times in ms, the best of several runs:
+
+| | Ours | DuckDB |
+|---|---|---|
+| **1.5M orders with 6M items, 10 fields each** | | |
+| `unnest`, and the sum of a field | 9 | 772 |
+| Two fields | 45 | 789 |
+| Groups by a field | 60 | 854 |
+| `list_transform` with one field | 29 | 773 |
+| With two fields | 167 | 813 |
+| `array_agg` of all structs | 142 | 826 |
+| **2M maps with 4 to 8 texts** | | |
+| `map_contains(m, 'a')` | 41 | 202 |
+| All keys with `unnest`, and groups by them | 44 | 343 |
+| Keys with their values | 228 | 390 |
+| `m['a']` | 156 | 211 |
+| `m['a']` if no map has the key | 154 | 190 |
+| `n[7]`, where both are numbers | 63 | 146 |
+
+DuckDB takes nearly as long for one field as for two, so it probably reads all ten. We only read those that a query needs.
+
+**Two things that would be faster:**
+
+- **`m['a']` puts the list of all values together, only to take one of them.** The keys are cheap, because the wanted one is looked up once in the dictionary of each page. A reader for the values could get their places, and only decode those. If a page has no such key, it wouldn't have to read anything.
+- **A lambda about two fields** goes over the first list, and looks up each value of the second one by its place. `unnest` goes over both together, and only takes 45 ms for two fields.
+
 ### Long columns as a second format
 
 **An option for later,** which Kuba wants to keep. Lists would stay in long columns while they're read and calculated with, and only become blocks for groups, joins and stored rows. That would help queries that go over many short lists after a join, or right after `array_agg` has made them. The price is a second version of each function, and converting between the two.

@@ -210,7 +210,7 @@ impl<'a> TextWriter<'a> {
             Type::TimestampTz(_) | Type::TimestampTzNs(_) => unreachable!("they are put together from a local time and its offset"),
             Type::Float32 | Type::Float64 => self.float(number, ty),
             Type::Small(_) => unreachable!("another type stands for it"),
-            Type::Text | Type::Json | Type::List(_) | Type::Interval(_) | Type::LargeDecimal { .. } | Type::Struct(_) => unreachable!("these have several numbers"),
+            Type::Text | Type::Json | Type::List(_) | Type::Interval(_) | Type::LargeDecimal { .. } | Type::Struct(_) | Type::Map(_) => unreachable!("these have several numbers"),
         }
         self.present = None;
     }

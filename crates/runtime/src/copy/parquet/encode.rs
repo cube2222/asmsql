@@ -4,10 +4,12 @@
 
 use super::{
     super::texts::{Numbered, Texts},
+    bounds::{Bound, Bounds, Written},
     columns::{Column, Piece, Values},
     delta,
     dictionary::{self, Dictionary},
     hybrid,
+    index::{Contents, PagePlace, of_contents},
     schema::{Around, ColumnChunk, Leaf, Physical, RowGroup},
     snappy,
     thrift::Struct,
@@ -251,21 +253,17 @@ impl Flat {
 
     /// Adds the column to `out`. Also returns whether it's valid text.
     fn encode(mut self, options: &ParquetOptions, compression: Compression, out: &mut Vec<u8>) -> (ColumnChunk, bool) {
-        let bounds = Bounds::of(&self.values, self.ty, self.physical);
-        let mut dictionary = self.dictionary(&bounds);
+        let mut dictionary = self.dictionary();
         if dictionary.is_none() {
             self.values = take(&mut self.values).plain();
         }
         let encoding = self.best_encoding(&dictionary, options, compression);
         dictionary = dictionary.filter(|_| encoding == Encoding::Dictionary);
         // Texts of a dictionary are all that there are.
-        let different = if let Some(Dictionary { values: Values::Bytes(texts), .. }) = &dictionary { Some(texts) } else if let Values::Bytes(texts) = &self.values { Some(texts) } else { None };
-        let of_texts = different.filter(|_| self.physical == Physical::Bytes);
-        let is_text = of_texts.is_none_or(are_valid);
-        let statistics = match of_texts {
-            Some(texts) => bounds_of_texts(texts, is_text),
-            None => bounds.map(|bounds| bounds.bytes(self.physical)),
-        };
+        let of_texts = dictionary.as_ref().filter(|_| self.physical == Physical::Bytes);
+        let different = of_texts.map_or(&self.values, |dictionary| &dictionary.values);
+        let is_text = if let (Values::Bytes(texts), Physical::Bytes) = (different, self.physical) { texts.are_valid() } else { true };
+        let bounds = Bounds::of(different, 0..different.len(), self.ty, self.physical).map(|bounds| bounds.written(self.physical, LONGEST_BOUND, is_text));
 
         let mut pages: Vec<Page> = vec![];
         if let Some(Dictionary { values, .. }) = &dictionary {
@@ -274,7 +272,8 @@ impl Flat {
             pages.push(Page { values: values.len(), is_dictionary: true, body });
         }
         let plain_texts = if let (Values::Bytes(texts), None) = (&self.values, &dictionary) { Some(texts) } else { None };
-        for [places, values] in self.pages(plain_texts) {
+        let ranges = self.pages(plain_texts);
+        for [places, values] in ranges.iter().cloned() {
             let mut body = vec![];
             for (levels, most) in [(&self.repetition, self.most[1]), (&self.definition, self.most[0])] {
                 if most > 0 {
@@ -289,15 +288,21 @@ impl Flat {
         // The largest page decides for all of them.
         let largest = pages.iter_mut().max_by_key(|page| page.body.len()).expect("there's at least one");
         let compression = if smaller(compression, &mut largest.body).is_some() { compression } else { Compression::None };
-        let (mut uncompressed, mut first_page) = (0, None);
+        let (mut uncompressed, mut places) = (0, vec![]);
         for page in &mut pages {
-            if !page.is_dictionary {
-                first_page.get_or_insert(out.len());
-            }
+            let start = out.len();
             uncompressed += page.write(encoding, compression, out);
+            if !page.is_dictionary {
+                places.push(PagePlace { start, len: out.len() - start, first_row: self.rows_before(ranges[places.len()][0].start) });
+            }
         }
+        let bounds_of_pages = match of_texts {
+            Some(Dictionary { values: Values::Bytes(texts), codes }) => Bounds::of_codes(texts, codes, ranges.iter().map(|[_, values]| values.clone())),
+            _ => ranges.iter().map(|[_, values]| Bounds::of(&self.values, values.clone(), self.ty, self.physical)).collect(),
+        };
+        let contents: Vec<Contents> = ranges.iter().zip(bounds_of_pages).map(|([places, values], bounds)| Contents { values: values.len(), nulls: places.len() - values.len(), bounds }).collect();
         let null_count = self.count - self.values.len();
-        let statistics = Struct::default().long(3, null_count as i64).maybe(statistics, |all, Written { min, max }| {
+        let statistics = Struct::default().long(3, null_count as i64).maybe(bounds, |all, Written { min, max }| {
             let is_exact = |bound: &Option<Bound>| bound.as_ref().map(|bound| bound.is_exact);
             let exact = [is_exact(&max), is_exact(&min)];
             all.maybe(max, |all, max| all.binary(5, &max.bytes))
@@ -316,11 +321,17 @@ impl Flat {
             values: self.count,
             uncompressed,
             compressed: out.len() - start,
-            first_page: first_page.expect("there's always a page with values"),
             dictionary: dictionary.is_some().then_some(start),
             statistics,
+            contents: of_contents(&contents, self.physical, is_text),
+            places,
         };
         (chunk, is_text)
+    }
+
+    /// How many rows start before this place.
+    fn rows_before(&self, place: usize) -> usize {
+        self.repetition.as_ref().map_or(place, |levels| levels[..place].iter().filter(|level| **level == 0).count())
     }
 
     /// Adds some of the values to a page.
@@ -377,11 +388,14 @@ impl Flat {
     }
 
     /// `None` if the column is smaller without one.
-    fn dictionary(&self, bounds: &Option<Bounds>) -> Option<Dictionary<Values>> {
+    fn dictionary(&self) -> Option<Dictionary<Values>> {
         let count = self.values.len();
         // With more than that, readers are faster without one, too.
         let most = (count / 5).min(MOST_DIFFERENT);
-        let range = if let Some(Bounds::Numbers { min, max }) = bounds { (*min, *max) } else { (i64::MIN, i64::MAX) };
+        let range = || match Bounds::of(&self.values, 0..count, self.ty, self.physical) {
+            Some(Bounds::Numbers { min, max }) => (min, max),
+            _ => (i64::MIN, i64::MAX),
+        };
         let bytes = match &self.values {
             Values::Repeated(different, numbers) => numbers.iter().map(|number| different.texts.size(*number as usize..*number as usize + 1)).sum(),
             Values::Bytes(texts) => texts.bytes.len(),
@@ -392,8 +406,8 @@ impl Flat {
             Values::Repeated(different, _) if different.texts.len() > most || different.texts.bytes.len() > most_bytes => return None,
             Values::Repeated(different, numbers) => Some(Dictionary { values: Values::Bytes(different.texts.clone()), codes: numbers.clone() }),
             Values::Small(_) if self.physical == Physical::Boolean => return None,
-            Values::Small(numbers) => dictionary::of_numbers(numbers, range, most).map(|Dictionary { values, codes }| Dictionary { values: Values::Small(values), codes }),
-            Values::Long(numbers) => dictionary::of_numbers(numbers, range, most).map(|Dictionary { values, codes }| Dictionary { values: Values::Long(values), codes }),
+            Values::Small(numbers) => dictionary::of_numbers(numbers, range(), most).map(|Dictionary { values, codes }| Dictionary { values: Values::Small(values), codes }),
+            Values::Long(numbers) => dictionary::of_numbers(numbers, range(), most).map(|Dictionary { values, codes }| Dictionary { values: Values::Long(values), codes }),
             Values::Bytes(texts) => dictionary::of_texts(texts, most, most_bytes).map(|Dictionary { values, codes }| Dictionary { values: Values::Bytes(values), codes }),
         }?;
         let bits = hybrid::width_for(found.values.len()) as usize * count;
@@ -562,96 +576,3 @@ impl Page {
         header.len() + self.body.len()
     }
 }
-
-// ---- Statistics ----
-
-/// The smallest and the largest value.
-#[derive(Clone, Copy)]
-enum Bounds {
-    Numbers { min: i64, max: i64 },
-    Floats { min: f64, max: f64 },
-    Large { min: i128, max: i128 },
-}
-
-struct Bound {
-    bytes: Vec<u8>,
-    is_exact: bool,
-}
-
-/// How the statistics have them.
-struct Written {
-    min: Option<Bound>,
-    max: Option<Bound>,
-}
-
-fn range<T: Copy + PartialOrd>(mut values: impl Iterator<Item = T>) -> Option<(T, T)> {
-    let first = values.next()?;
-    Some(values.fold((first, first), |(min, max), value| (if value < min { value } else { min }, if value > max { value } else { max })))
-}
-
-impl Bounds {
-    /// Not for text. There are none if nothing is known about the order, such as for `NaN`.
-    fn of(values: &Values, ty: Type, physical: Physical) -> Option<Bounds> {
-        let of_floats = |floats: &mut dyn Iterator<Item = f64>| {
-            let mut has_nan = false;
-            let (min, max) = range(floats.inspect(|float| has_nan |= float.is_nan()))?;
-            // Both zeros are the same, so there may be another one than the one that was found.
-            (!has_nan).then_some(Bounds::Floats { min: if min == 0.0 { -0.0 } else { min }, max: if max == 0.0 { 0.0 } else { max } })
-        };
-        let of_numbers = |(min, max): (i64, i64)| Bounds::Numbers { min, max };
-        match (values, physical) {
-            (Values::Small(numbers), Physical::Float) => of_floats(&mut numbers.iter().map(|bits| f32::from_bits(*bits as u32) as f64)),
-            (Values::Long(numbers), Physical::Double) => of_floats(&mut numbers.iter().map(|bits| f64::from_bits(*bits as u64))),
-            (Values::Small(numbers), _) => range(numbers.iter().copied()).map(|(min, max)| of_numbers((min as i64, max as i64))),
-            (Values::Long(numbers), _) => range(numbers.iter().copied()).map(of_numbers),
-            (Values::Bytes(texts), Physical::Fixed(len)) if matches!(ty, Type::Decimal { .. } | Type::LargeDecimal { .. }) => {
-                let number = |bytes: &[u8]| bytes.iter().fold(0i128, |number, byte| number << 8 | *byte as i128) << (128 - 8 * len) >> (128 - 8 * len);
-                range(texts.iter().map(number)).map(|(min, max)| Bounds::Large { min, max })
-            }
-            _ => None,
-        }
-    }
-
-    fn bytes(self, physical: Physical) -> Written {
-        let of_number = |number: i64| match physical {
-            Physical::Boolean => vec![number as u8],
-            Physical::Int32 => (number as i32).to_le_bytes().to_vec(),
-            Physical::UInt64 => unsigned(number).to_le_bytes().to_vec(),
-            _ => number.to_le_bytes().to_vec(),
-        };
-        let of_float = |float: f64| if physical == Physical::Float { (float as f32).to_le_bytes().to_vec() } else { float.to_le_bytes().to_vec() };
-        let of_large = |number: i128| if let Physical::Fixed(len) = physical { number.to_be_bytes()[16 - len..].to_vec() } else { unreachable!("they all have as many bytes") };
-        let (min, max) = match self {
-            Bounds::Numbers { min, max } => (of_number(min), of_number(max)),
-            Bounds::Floats { min, max } => (of_float(min), of_float(max)),
-            Bounds::Large { min, max } => (of_large(min), of_large(max)),
-        };
-        let exact = |bytes: Vec<u8>| Some(Bound { bytes, is_exact: true });
-        Written { min: exact(min), max: exact(max) }
-    }
-}
-
-/// Whether each of them is valid UTF-8. That's the case if all together are, and none of them starts in the middle of a character.
-fn are_valid(texts: &Texts) -> bool {
-    let is_middle = |start: &usize| texts.bytes.get(*start).is_some_and(|byte| byte & 0xc0 == 0x80);
-    std::str::from_utf8(&texts.bytes).is_ok() && !texts.ends.iter().any(is_middle)
-}
-
-fn bounds_of_texts(texts: &Texts, are_valid: bool) -> Option<Written> {
-    let (min, max) = range(texts.iter())?;
-    let cut = |text: &[u8]| {
-        let is_end = |at: &usize| !are_valid || text[*at] & 0xc0 != 0x80;
-        (1..=LONGEST_BOUND).rev().find(is_end).map_or(vec![], |at| text[..at].to_vec())
-    };
-    let min = if min.len() <= LONGEST_BOUND { Bound { bytes: min.to_vec(), is_exact: true } } else { Bound { bytes: cut(min), is_exact: false } };
-    let max = if max.len() <= LONGEST_BOUND { Some(Bound { bytes: max.to_vec(), is_exact: true }) } else {
-        // The next larger one that's still valid text.
-        let mut bytes = cut(max);
-        while bytes.last().is_some_and(|byte| *byte >= 0x7f) {
-            bytes.pop();
-        }
-        bytes.last_mut().map(|last| *last += 1).map(|()| Bound { bytes, is_exact: false })
-    };
-    Some(Written { min: Some(min), max })
-}
-

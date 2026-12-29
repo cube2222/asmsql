@@ -37,6 +37,12 @@ impl Texts {
         &self.bytes[self.start(number)..self.ends[number]]
     }
 
+    /// Whether each of them is valid UTF-8. That's the case if all together are, and none of them starts in the middle of a character.
+    pub fn are_valid(&self) -> bool {
+        let is_middle = |start: &usize| self.bytes.get(*start).is_some_and(|byte| byte & 0xc0 == 0x80);
+        std::str::from_utf8(&self.bytes).is_ok() && !self.ends.iter().any(is_middle)
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = &[u8]> {
         let mut start = 0;
         self.ends.iter().map(move |end| {

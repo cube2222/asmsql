@@ -1,6 +1,6 @@
 """Checks a Parquet file against the rules of the format, from its bytes. Readers forgive a lot, so they can't show that a file is right.
 
-The rules are in https://github.com/apache/parquet-format, mostly in LogicalTypes.md and parquet.thrift. The numbers of fields and types are those of parquet.thrift."""
+The rules are in https://github.com/apache/parquet-format, mostly in LogicalTypes.md, PageIndex.md and parquet.thrift. The numbers of fields and types are those of parquet.thrift."""
 
 import struct
 
@@ -146,8 +146,8 @@ def leaves_of(schema):
 
 
 def check_pages(data, start, metadata, type):
-    """Every page of a column."""
-    at, values, uncompressed, used, dictionary = start, 0, 0, set(), None
+    """Every page of a column. Returns where those with values start, how long they are, and how many values they have."""
+    at, values, uncompressed, used, dictionary, pages = start, 0, 0, set(), None, []
     while at < start + metadata[7]:
         reader = Thrift(data, at)
         header = reader.struct()
@@ -163,15 +163,56 @@ def check_pages(data, start, metadata, type):
             assert definition == repetition == RLE and type in ENCODINGS[encoding] and (encoding != RLE_DICTIONARY or dictionary is not None)
             used |= {encoding, RLE}
             values += count
+            pages.append((at, reader.at - at + header[3], count))
         assert metadata[4] != 0 or header[2] == header[3]
         uncompressed += reader.at - at + header[2]
         at = reader.at + header[3]
     assert (at, values, uncompressed) == (start + metadata[7], metadata[5], metadata[6])
     assert used == set(metadata[2]), f"the encodings {used}, but the column says {metadata[2]}"
     assert (dictionary is None) == (11 not in metadata)
+    return pages
+
+
+def bound(data, element):
+    """A value from the statistics."""
+    type = element[1]
+    if type == INT64 and element.get(6) == 14:
+        return int.from_bytes(data, "little")
+    if type == FIXED:
+        return int.from_bytes(data, "big", signed=True)
+    formats = {BOOLEAN: "<b", INT32: "<i", INT64: "<q", FLOAT: "<f", DOUBLE: "<d"}
+    return struct.unpack(formats[type], data)[0] if type in formats else data
+
+
+def check_index(data, chunk, pages, element, path, rows):
+    """What the end of the file says about these pages. Returns the first row of each, and its smallest and largest value, or `None` if it has none."""
+    reader = Thrift(data, chunk[4])
+    places = reader.struct()[1]
+    assert reader.at == chunk[4] + chunk[5]
+    assert [(place[1], place[2]) for place in places] == [page[:2] for page in pages]
+    first_rows = [place[3] for place in places]
+    assert first_rows[0] == 0 and all(a < b for a, b in zip(first_rows, first_rows[1:] + [rows]))
+    if len(path) == 1:
+        assert [end - start for start, end in zip(first_rows, first_rows[1:] + [rows])] == [page[2] for page in pages]
+    if 6 not in chunk:
+        return first_rows, None
+    reader = Thrift(data, chunk[6])
+    index = reader.struct()
+    assert reader.at == chunk[6] + chunk[7]
+    are_empty, nulls = index[1], index[5]
+    assert len(are_empty) == len(index[2]) == len(index[3]) == len(nulls) == len(pages)
+    assert sum(nulls) == chunk[3][12][3] and all((count == page[2]) == is_empty for count, page, is_empty in zip(nulls, pages, are_empty))
+    bounds = [None if is_empty else (bound(low, element), bound(high, element)) for is_empty, low, high in zip(*(index[field] for field in (1, 2, 3)))]
+    known = [pair for pair in bounds if pair]
+    pairs = list(zip(known, known[1:]))
+    rises = all(a[0] <= b[0] and a[1] <= b[1] for a, b in pairs)
+    falls = all(a[0] >= b[0] and a[1] >= b[1] for a, b in pairs)
+    assert index[4] == (1 if rises else 2 if falls else 0), f"order {index[4]} of {bounds}"
+    return first_rows, bounds
 
 
 def check(path):
+    """Returns what [check_index] does, and the element, for each row group and path."""
     data = open(path, "rb").read()
     length = int.from_bytes(data[-8:-4], "little")
     assert data[:4] == data[-4:] == b"PAR1"
@@ -182,8 +223,8 @@ def check(path):
     # Without these, nobody knows how the bounds were compared.
     assert footer[7] == [{1: {}}] * len(leaves)
     assert footer[3] == sum(group[3] for group in footer[4])
-    end = 4
-    for group in footer[4]:
+    end, indexes = 4, {}
+    for number, group in enumerate(footer[4]):
         assert len(group[1]) == len(leaves)
         assert group[2] == sum(chunk[3][6] for chunk in group[1]) and group[6] == sum(chunk[3][7] for chunk in group[1])
         for chunk, (names, element) in zip(group[1], leaves):
@@ -193,7 +234,8 @@ def check(path):
                 assert (metadata[1], metadata[3]) == (element[1], names)
                 start = metadata.get(11, metadata[9])
                 assert start >= end
-                check_pages(data, start, metadata, element[1])
+                pages = check_pages(data, start, metadata, element[1])
+                indexes[number, b".".join(names).decode()] = (*check_index(data, chunk, pages, element, names, group[3]), element)
                 end = start + metadata[7]
                 statistics = metadata[12]
                 # These are for programs that don't know how to compare them.
@@ -204,4 +246,10 @@ def check(path):
                 assert not bounds or element.get(6) != 21, "intervals have no order"
             except AssertionError as error:
                 raise AssertionError(f"{where}: {error}") from error
-    assert end <= len(data) - 8 - length
+    # The bounds of all pages come right after the last row group, then all places, and then the footer.
+    for field in (6, 4):
+        for chunk in (chunk for group in footer[4] for chunk in group[1] if field in chunk):
+            assert chunk[field] == end
+            end += chunk[field + 1]
+    assert end == len(data) - 8 - length
+    return indexes

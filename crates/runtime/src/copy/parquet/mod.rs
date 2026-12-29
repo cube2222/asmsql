@@ -7,11 +7,13 @@
 //! A row group has the same number of rows everywhere but at the end of a file, wherever its rows are from. So files are good to read even if only few rows of each part
 //! of a table are left. Only if there are many partitions, and all of them together would need too much memory, some have fewer.
 
+mod bounds;
 mod columns;
 mod delta;
 mod dictionary;
 mod encode;
 mod hybrid;
+mod index;
 mod schema;
 mod snappy;
 mod thrift;
@@ -21,7 +23,7 @@ use crate::{Result, limit::Reservation, schedule::{Cancel, Stop}};
 use columns::{Column, Piece, Values};
 use compiler::{OutputColumn, ParquetOptions, Type};
 use encode::{Encoded, row_group, start_of};
-use schema::{Field, Leaf, MAGIC, RowGroup, footer};
+use schema::{Field, Leaf, MAGIC, RowGroup, end};
 use std::{mem::{replace, take}, ops::Range, sync::Arc};
 
 /// A Parquet file while it's written.
@@ -225,9 +227,9 @@ impl<'a> Written<'a> {
     fn finish(self, fields: &[Field]) -> Result<usize> {
         let mut rows = 0;
         for (number, file) in self.files.into_iter().enumerate() {
-            let Some(FileSoFar { row_groups, are_texts, .. }) = file else { continue };
+            let Some(FileSoFar { bytes, row_groups, are_texts }) = file else { continue };
             rows += row_groups.iter().map(|group| group.rows).sum::<usize>();
-            self.copy.write(number, &footer(fields, &are_texts, row_groups))?;
+            self.copy.write(number, &end(fields, &are_texts, row_groups, bytes))?;
         }
         Ok(rows)
     }

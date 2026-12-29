@@ -70,11 +70,23 @@ impl Struct {
         self
     }
 
-    pub fn texts(mut self, number: u8, values: &[String]) -> Self {
+    pub fn longs(mut self, number: u8, values: impl ExactSizeIterator<Item = i64>) -> Self {
+        list(self.field(number, LIST), I64, values.len());
+        values.for_each(|value| zigzag(&mut self.bytes, value));
+        self
+    }
+
+    pub fn booleans(mut self, number: u8, values: impl ExactSizeIterator<Item = bool>) -> Self {
+        list(self.field(number, LIST), TRUE, values.len());
+        self.bytes.extend(values.map(|value| if value { TRUE } else { FALSE }));
+        self
+    }
+
+    pub fn binaries(mut self, number: u8, values: &[impl AsRef<[u8]>]) -> Self {
         list(self.field(number, LIST), BINARY, values.len());
-        for value in values {
+        for value in values.iter().map(AsRef::as_ref) {
             varint(&mut self.bytes, value.len() as u64);
-            self.bytes.extend_from_slice(value.as_bytes());
+            self.bytes.extend_from_slice(value);
         }
         self
     }

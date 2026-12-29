@@ -1,6 +1,6 @@
-//! What a Parquet file says about its columns, and the footer with that.
+//! What a Parquet file says about its columns, and the end of the file with that.
 
-use super::thrift::Struct;
+use super::{index::{PagePlace, of_places}, thrift::Struct};
 use compiler::{StructFields, Type};
 use std::ops::RangeFrom;
 
@@ -182,19 +182,35 @@ pub struct ColumnChunk {
     pub values: usize,
     pub uncompressed: usize,
     pub compressed: usize,
-    pub first_page: usize,
     pub dictionary: Option<usize>,
     pub statistics: Struct,
+    /// Of the pages with values. There's always one.
+    pub places: Vec<PagePlace>,
+    /// What's in these pages, already as bytes.
+    pub contents: Option<Vec<u8>>,
 }
 
-/// Everything after the last row group.
-pub fn footer(fields: &[Field], are_texts: &[bool], row_groups: Vec<RowGroup>) -> Vec<u8> {
+/// Where something is in the file, and how many bytes it has.
+type Part = (usize, usize);
+
+/// Everything after the last row group, which ends here.
+pub fn end(fields: &[Field], are_texts: &[bool], mut row_groups: Vec<RowGroup>, at: usize) -> Vec<u8> {
+    let mut indexes = vec![];
+    let mut add = |index: Vec<u8>| {
+        let part = (at + indexes.len(), index.len());
+        indexes.extend(index);
+        part
+    };
+    // All contents come first, because they say which of the places are needed.
+    let contents: Vec<Vec<Option<Part>>> = row_groups.iter_mut().map(|group| group.columns.iter_mut().map(|column| column.contents.take().map(&mut add)).collect()).collect();
+    let places: Vec<Vec<Part>> = row_groups.iter().map(|group| group.columns.iter().map(|column| add(of_places(&column.places, group.start))).collect()).collect();
+
     let root = Struct::default().binary(4, b"schema").int(5, fields.len() as i32);
     let (mut schema, mut are_texts) = (vec![root], are_texts.iter().copied());
     fields.iter().for_each(|Field { name, ty }| add_schema(name, *ty, &mut are_texts, &mut schema));
     let leaves = Leaf::of(fields);
     let rows: usize = row_groups.iter().map(|group| group.rows).sum();
-    let groups = row_groups.into_iter().map(|group| group.metadata(&leaves)).collect();
+    let groups = row_groups.into_iter().zip(contents.iter().zip(&places)).map(|(group, (contents, places))| group.metadata(&leaves, contents, places)).collect();
     let orders = leaves.iter().map(|_| Struct::default().structure(1, Struct::default())).collect();
     let footer = Struct::default()
         .int(1, 1)
@@ -205,34 +221,40 @@ pub fn footer(fields: &[Field], are_texts: &[bool], row_groups: Vec<RowGroup>) -
         .structures(7, orders)
         .finish();
     let len = (footer.len() as u32).to_le_bytes();
-    [&footer[..], &len, MAGIC].concat()
+    [&indexes[..], &footer, &len, MAGIC].concat()
 }
 
 /// At the start and at the end of each file.
 pub const MAGIC: &[u8] = b"PAR1";
 
 impl RowGroup {
-    fn metadata(self, leaves: &[Leaf]) -> Struct {
+    fn metadata(self, leaves: &[Leaf], contents: &[Option<Part>], places: &[Part]) -> Struct {
         let RowGroup { rows, start, columns } = self;
         let sizes = |size: fn(&ColumnChunk) -> usize| columns.iter().map(size).sum::<usize>() as i64;
         let (uncompressed, compressed) = (sizes(|column| column.uncompressed), sizes(|column| column.compressed));
-        let of_column = |(leaf, column): (&Leaf, ColumnChunk)| {
+        let of_column = |((leaf, column), (contents, places)): ((&Leaf, ColumnChunk), (&Option<Part>, &Part))| {
             let ty = Physical::of(leaf.ty).number();
-            let first = start + column.dictionary.unwrap_or(column.first_page);
+            let first_page = column.places[0].start;
+            let first = start + column.dictionary.unwrap_or(first_page);
             let metadata = Struct::default()
                 .int(1, ty)
                 .ints(2, &column.encodings)
-                .texts(3, &leaf.path)
+                .binaries(3, &leaf.path)
                 .int(4, column.codec)
                 .long(5, column.values as i64)
                 .long(6, column.uncompressed as i64)
                 .long(7, column.compressed as i64)
-                .long(9, (start + column.first_page) as i64)
+                .long(9, (start + first_page) as i64)
                 .maybe(column.dictionary, |metadata, place| metadata.long(11, (start + place) as i64))
                 .structure(12, column.statistics);
-            Struct::default().long(2, first as i64).structure(3, metadata)
+            Struct::default()
+                .long(2, first as i64)
+                .structure(3, metadata)
+                .long(4, places.0 as i64)
+                .int(5, places.1 as i32)
+                .maybe(contents.as_ref(), |chunk, (start, len)| chunk.long(6, *start as i64).int(7, *len as i32))
         };
-        let columns = leaves.iter().zip(columns).map(of_column).collect();
+        let columns = leaves.iter().zip(columns).zip(contents.iter().zip(places)).map(of_column).collect();
         Struct::default().structures(1, columns).long(2, uncompressed).long(3, rows as i64).long(5, start as i64).long(6, compressed)
     }
 }

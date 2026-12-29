@@ -35,6 +35,7 @@ SELECT a || ',' || csv(s) || chr(10) FROM t WHERE a > 5
 - **Dictionary or not, for each column of a row group:** the number of different values. It has to be smaller, and at most a fifth of the values may be different.
 - **Differences, lengths first, or split floats,** instead of a dictionary or plain values: 4,096 values from eight places are written and compressed in both ways. The new way has to save at least a sixteenth. All common readers know these encodings, but `PARQUET_VERSION v1` leaves them out.
 - **Compressed or not:** the largest page. If Snappy or zstd saves less than a sixteenth, the column stays as it is.
+- **An index of the pages or not:** it has the smallest and the largest value of each page, so others can skip some. It's left out for a column that has a `NaN`, and for intervals, which have no order. Where the pages are is always there.
 - **Text or bytes:** if a text isn't valid UTF-8, the whole column is declared as bytes, so that others can still read the file.
 
 ## What's compiled at runtime
@@ -53,7 +54,7 @@ SELECT a || ',' || csv(s) || chr(10) FROM t WHERE a > 5
 ## What it can't do well
 
 - **Large row groups in the file that's read:** each is a single morsel, so with 1M rows in each, threads often wait for each other.
-- **No page index, no Bloom filters and no S3 so far.**
+- **No Bloom filters and no S3 so far.**
 
 ## Where things are
 

@@ -132,6 +132,38 @@ fn two_inequalities_and_periods() {
     assert!(without_key.contains("sorted for two inequalities"), "{without_key}");
 }
 
+/// For totals, nobody has to go through all rows that count for each group. Then the plan says so.
+#[test]
+fn totals_without_pairs() {
+    let said = |sql: &str| parts(&engine(|_| {}), sql).1;
+    let of_periods = |aggregates: &str, condition: &str| said(&format!("SELECT m.k, {aggregates} FROM (SELECT DISTINCT k FROM more) AS m JOIN many AS s ON {condition} GROUP BY m.k"));
+    for aggregates in ["count(*)", "count(s.x), sum(s.x), avg(s.x)"] {
+        let between = of_periods(aggregates, "s.x <= m.k AND m.k < s.k");
+        assert!(between.contains("without any pairs") && between.contains("from its first match to its last one"), "{between}");
+        let from = of_periods(aggregates, "s.x <= m.k");
+        assert!(from.contains("without any pairs") && from.contains("from one match on"), "{from}");
+    }
+    // Also if a key is from the periods, but only if it has few values.
+    let with_key = |key: &str| said(&format!("SELECT m.k, {key}, count(*) FROM (SELECT DISTINCT k FROM more WHERE k < 100) AS m JOIN many AS s ON s.x <= m.k AND m.k < s.k GROUP BY m.k, {key}"));
+    assert!(with_key("s.x").contains("without any pairs"), "{}", with_key("s.x"));
+    // That needs far more pairs than groups.
+    let short = "SELECT m.k, s.x, count(*) FROM (SELECT DISTINCT k FROM more WHERE k < 100) AS m JOIN many AS s ON s.k <= m.k AND m.k < s.k + 3 GROUP BY m.k, s.x";
+    assert!(!said(short).contains("without any pairs"), "{}", said(short));
+    let many_values = with_key("s.k");
+    assert!(!many_values.contains("without any pairs") && many_values.contains("too many rows"), "{many_values}");
+    // A filter that can fail only counts for sessions with a minute.
+    let looks_for_keys = |filter: &str| {
+        let sql = format!("SELECT m.k, s.x, count(*) FROM (SELECT DISTINCT k FROM more WHERE k < 100) AS m JOIN many AS s ON s.x <= m.k AND m.k < s.k WHERE {filter} GROUP BY m.k, s.x");
+        parts(&engine(|_| {}), &sql).0.iter().any(|part| part.contains("all keys of the periods"))
+    };
+    assert!(looks_for_keys("s.k > 5") && !looks_for_keys("(s.k || '')::INT > 5"));
+    // Nothing can be taken out of a maximum, and floats would be rounded.
+    for aggregates in ["max(s.x)", "sum(s.x), min(s.k)", "sum(s.x / 2)", "count(DISTINCT s.x)"] {
+        let between = of_periods(aggregates, "s.x <= m.k AND m.k < s.k AND s.k < 20000");
+        assert!(!between.contains("without any pairs"), "{between}");
+    }
+}
+
 /// The same goes for the values of lists from the outer rows. Looking for a match would hash the whole list for each of its values.
 #[test]
 fn values_of_outer_lists_are_not_filtered() {

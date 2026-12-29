@@ -10,7 +10,7 @@
 //! where it's not worth it anymore. If the first ones show that there will be too many, it stops even earlier, because then the table has to be read again. The same
 //! goes for `INTERSECT` and `EXCEPT`, where one side can filter the other one.
 
-use super::{Optimization, Planner, SubqueryFilters, joins::Connections};
+use super::{Optimization, Planner, SubqueryFilters, combined::Combined, joins::Connections};
 use crate::{Compared, Comparison, Expr, Facts, JoinInput, JoinKind, JoinTree, Origin, Plan, Query, Side, Type, plan::Numbering};
 use std::collections::HashSet;
 
@@ -32,7 +32,7 @@ pub enum First {
 pub struct Attempt {
     /// The query that reads all of them.
     pub reader: usize,
-    place: Place,
+    pub(super) place: Place,
     pub plan: Plan,
     /// Its columns are these ones of the table, whose types are known for all.
     pub columns: Vec<usize>,
@@ -43,11 +43,15 @@ pub struct Attempt {
 
 /// Which rows of the reader these are.
 #[derive(Clone, Copy)]
-enum Place {
+pub(super) enum Place {
     /// Those of a table that pass its filter. By the position among the tables of the plan.
     Table(usize),
     /// Those of one side of `INTERSECT` or `EXCEPT`.
     Side(usize),
+    /// The different [keys of periods](super::combined).
+    Keys(Combined),
+    /// Before that, how long some of these periods are.
+    Length,
 }
 
 /// A table of a join that can filter another one, which is the result of a subquery. Both are numbered as in [`Connections::tables`].
@@ -93,7 +97,7 @@ impl Planner<'_> {
             return None;
         }
         match self.program.queries[number].plan.source() {
-            Plan::Join { .. } => self.small_table(number).map(First::Attempt),
+            Plan::Join { .. } => self.small_table(number).or_else(|| self.keys_of_periods(number)).map(First::Attempt),
             Plan::Scan { origin: Origin::Union { sides, compared: Some(compared) }, .. } => self.small_side(number, [&sides[0], &sides[1]], *compared),
             _ => None,
         }
@@ -183,6 +187,11 @@ impl Planner<'_> {
     /// Uses the rows of an attempt, which are stored now.
     pub(super) fn succeeded(&mut self, Attempt { reader, place, .. }: Attempt, part: usize) {
         let (facts, columns) = (self.results[&part].stored.facts.clone(), self.results[&part].columns.clone());
+        match place {
+            Place::Keys(combined) => return self.combine(reader, combined, part),
+            Place::Length => return self.know_length(reader, part),
+            Place::Table(_) | Place::Side(_) => {}
+        }
         if let Place::Table(table) = place {
             let plan = &self.program.queries[reader].plan;
             let connections = self.states[reader].connections.as_ref().expect("nothing has changed since then");
@@ -206,6 +215,7 @@ impl Planner<'_> {
                 known.become_exact(&facts, &columns);
                 sides[number] = Side::whole(Origin::Stored(part), known);
             }
+            Place::Keys(_) | Place::Length => unreachable!("that's done already"),
         }
         self.states[reader].connections = None;
     }
@@ -271,7 +281,7 @@ impl Planner<'_> {
     }
 
     /// Whether an attempt with these rows has shown already that there are too many of them.
-    fn is_large(&self, plan: &Plan) -> bool {
+    pub(super) fn is_large(&self, plan: &Plan) -> bool {
         plan.rows_and_limit().is_some_and(|(rows, limit)| self.large.iter().any(|(other, more)| *more >= limit && other == rows))
     }
 

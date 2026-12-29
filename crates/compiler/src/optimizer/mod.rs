@@ -20,6 +20,7 @@
 
 mod best_rows;
 mod columns;
+mod combined;
 mod conditions;
 mod duplicates;
 mod empty;
@@ -231,11 +232,13 @@ struct State {
     is_endless: bool,
     /// Rows that were looked for already, see [`Check`].
     checked: Vec<Plan>,
+    /// If it's about [periods](combined), how long they are.
+    length_of_periods: Option<combined::Length>,
 }
 
 impl State {
     fn new(before: Option<usize>) -> Self {
-        State { needs: Needs::default(), connections: None, passed: Rows::all(), is_as_early_as_possible: vec![], narrowed_by: vec![], before, is_separate: false, most: None, has_tried_outer: false, compares_pairs: false, compares_together: false, tried: 0, has_single_rounds: false, rounds: (0, Duration::ZERO), round_started: None, is_endless: false, checked: vec![] }
+        State { needs: Needs::default(), connections: None, passed: Rows::all(), is_as_early_as_possible: vec![], narrowed_by: vec![], before, is_separate: false, most: None, has_tried_outer: false, compares_pairs: false, compares_together: false, tried: 0, has_single_rounds: false, rounds: (0, Duration::ZERO), round_started: None, is_endless: false, checked: vec![], length_of_periods: None }
     }
 }
 
@@ -571,6 +574,7 @@ impl<'a> Planner<'a> {
         let queries = self.order().into_iter().map(|query| &self.program.queries[query].plan);
         let mut needed: HashSet<usize> = queries.flat_map(|plan| plan.tables()).flat_map(|(origin, _)| origin.stored()).collect();
         needed.extend(self.named.values().map(|result| result.part));
+        needed.extend(self.states.iter().filter_map(|state| if let Some(combined::Length::Sampled(part)) = state.length_of_periods { Some(part) } else { None }));
         self.results.retain(|part, _| needed.contains(part));
         let is_there = |plan: &Plan| plan.tables().iter().flat_map(|(origin, _)| origin.stored()).all(|part| self.results.contains_key(&part));
         self.large.retain(|(plan, _)| is_there(plan));

@@ -68,6 +68,8 @@ pub enum Type {
     TimestampTzNs(Zone),
     /// The time of a day, as the number of microseconds since midnight. As in PostgreSQL and DuckDB, 24:00 is one as well, and comes after all others.
     Time,
+    /// The same in nanoseconds.
+    TimeNs,
     /// An amount of time. While planning, its months, its days and its time are three expressions, but most values only need a single number.
     Interval(IntervalKind),
     /// The number without its point, which has `scale` digits after it. Columns have at most 18 digits
@@ -105,7 +107,7 @@ impl Type {
         match self {
             Type::Boolean | Type::Int32 | Type::Date | Type::Float32 => ColumnType::Int32,
             Type::Decimal { digits, .. } if digits <= 9 => ColumnType::Int32,
-            Type::Int64 | Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_) | Type::Time | Type::Decimal { .. } | Type::Float64 => ColumnType::Int64,
+            Type::Int64 | Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_) | Type::Time | Type::TimeNs | Type::Decimal { .. } | Type::Float64 => ColumnType::Int64,
             Type::Interval(kind) if kind != IntervalKind::Parts => ColumnType::Int64,
             Type::Text | Type::Json | Type::List(_) | Type::Interval(_) | Type::LargeDecimal { .. } => ColumnType::Text,
         }
@@ -156,7 +158,11 @@ impl Type {
     }
 
     pub fn has_nanos(self) -> bool {
-        matches!(self, Type::TimestampNs | Type::TimestampTzNs(_))
+        matches!(self, Type::TimestampNs | Type::TimestampTzNs(_) | Type::TimeNs)
+    }
+
+    pub fn is_time_of_day(self) -> bool {
+        matches!(self, Type::Time | Type::TimeNs)
     }
 
     /// Whether it's text that functions of text are for. Lists are only stored like it.
@@ -194,6 +200,7 @@ impl Type {
             Type::Timestamp | Type::TimestampTz(_) => Bounds::new(-(i64::MAX / calendar::DAY) * calendar::DAY, i64::MAX - 1),
             Type::TimestampNs | Type::TimestampTzNs(_) => symmetric(i64::MAX - 1),
             Type::Time => Bounds::new(0, calendar::DAY),
+            Type::TimeNs => Bounds::new(0, 1000 * calendar::DAY),
             Type::Decimal { digits: digits @ ..=18, .. } => symmetric(10i64.pow(digits as u32) - 1),
             _ => Bounds::new(self.stored().min(), self.stored().max()),
         }
@@ -223,6 +230,7 @@ impl fmt::Display for Type {
             Type::Timestamp => write!(f, "TIMESTAMP"),
             Type::TimestampNs => write!(f, "TIMESTAMP_NS"),
             Type::Time => write!(f, "TIME"),
+            Type::TimeNs => write!(f, "TIME_NS"),
             Type::TimestampTz(_) => write!(f, "TIMESTAMPTZ"),
             Type::TimestampTzNs(_) => write!(f, "TIMESTAMPTZ_NS"),
             Type::Interval(_) => write!(f, "INTERVAL"),

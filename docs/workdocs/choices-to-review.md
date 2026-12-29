@@ -23,6 +23,8 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 - **`GROUP BY` with a `LIMIT` and no order returns the groups with the smallest keys,** and they come sorted. That's up to a limit of 10,000, and if one of the keys is a number, a date or the like. Otherwise, it's any groups, as before.
 - **A sum that's too large in a group outside of the `LIMIT` may be an error or not,** depending on whether its rows were skipped.
 - **Texts are compared byte by byte in an `ASOF JOIN` as well,** so `9:00` comes after `10:00`. By JSON, a list or a very large decimal, such a join is an error.
+- **Casting a `TIME_NS` to `TIME` cuts the last digits off,** as for our timestamps. DuckDB rounds.
+- **A date or timestamp plus a `TIME_NS` is a `TIMESTAMP_NS`,** so it's an error before 1677 and after 2262. The difference of two `TIME_NS` only has microseconds, because it's an interval.
 
 ## Waiting for Kuba
 

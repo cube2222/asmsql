@@ -252,7 +252,7 @@ A `TIMESTAMPTZ` is a moment, and shown as the local time in the zone of the sess
 | Older ones that only have a converted type, or 96 bits | - | `TIMESTAMP` | Not tried | `TIMESTAMP` |
 
 - **Everything about days goes by local time:** casts to a date, `extract`, `date_trunc`, `strftime`, and adding days or months. Hours and everything shorter is time that really passes, so a day can have 23 or 25 of them.
-- **`time_bucket` and `date_bin` are the exception,** as in all others: without a zone, everything is in UTC, and so is a start that's given. So a day starts at 02:00 in summer there, unlike in `date_trunc`. With a zone as the last argument, days and months are the local ones, and parts of a day such as 6 hours start at local midnight as well.
+- **`time_bucket` and `date_bin` are the exception,** as in all others: without a zone, everything is in UTC, and so is a start that's given. So a day starts at 02:00 in summer there, unlike in `date_trunc`. With a zone as the last argument, days and months are the local ones, and parts of a day such as 6 hours start at local midnight as well. DuckDB's developers [say that it's on purpose](https://github.com/duckdb/duckdb/issues/17554), because TimescaleDB does the same.
 - **A frame such as `RANGE INTERVAL '7 days' PRECEDING`** over moments is an error, unless the zone always has the same offset. Around a change, the start of the frame would have to move back. `INTERVAL '168 hours'` works.
 - **A zone can also be an offset,** such as `'+02:00'`, `'+02'`, `'UTC+2'` or `'GMT-05:30'`, and a plus is ahead of UTC. In PostgreSQL, it's the other way around, as in POSIX. That's also what the variable `TZ` means, and names such as `Etc/GMT-2` are 2 hours ahead for everybody.
 - **For years after the last entry in the files of the system,** the rule at their end counts, as for everybody else.
@@ -291,7 +291,10 @@ A `TIMESTAMPTZ` is a moment, and shown as the local time in the zone of the sess
 | `'2024-03-05 10:20'::TIME` | `10:20:00` | `10:20:00` | Error | `10:20:00` |
 | `'10:20+02'::TIME` | `10:20:00` | Error | Error | `10:20:00` |
 | `'10:20 pm'::TIME` | `22:20:00` | Error | `22:20:00` | Error |
-| More than 6 digits after the point | Rounded | Cut off | Kept | Cut off |
+| `TIME '10:20:30.1234567'` | Rounded | Cut off | Kept | Kept, as `TIME_NS` |
+| `'10:20:30.1234567'::TIME` | Rounded | Cut off | Kept | Cut off |
+| Calculating with `TIME_NS` | - | Error, also next to `TIME` | Works | Works |
+| `TIME_NS '10:20:30.1234567'::TIME` | - | Rounded | - | Cut off, as for timestamps |
 | A `TIMESTAMPTZ` as `TIME` | In the zone of the session | Error | In the zone of the session | In the zone of the session |
 | `date_trunc('hour', TIME ...)` | An interval | Error | A time | A time |
 | `strftime`, `to_char` | Works | Error | - | Works |
@@ -304,7 +307,8 @@ A `TIMESTAMPTZ` is a moment, and shown as the local time in the zone of the sess
 - **`TIME` is the number of microseconds since midnight.** With an interval, it goes around midnight, and days and months make no difference. Next to a date or a timestamp, it's an interval itself.
 - **24:00 is the end of a day,** as in PostgreSQL and DuckDB, which is useful for opening hours and similar things. Its hour is 24, and a date plus 24:00 is the next day.
 - **`10:20` in files stays text,** because it could also be minutes and seconds, or the result of a game. `x::TIME` reads it.
-- **In Parquet files, nanoseconds are cut off,** and it doesn't matter whether a column says that it's in UTC. Without a date, nobody can turn that into local time.
+- **Nanoseconds have a type of their own, `TIME_NS`,** as in DuckDB. Columns of Parquet files with nanoseconds have it, and so do those of CSV and JSON files with more than 6 digits, which DuckDB cuts off. Differences are intervals, which only have microseconds.
+- **It doesn't matter whether a column of a Parquet file says that it's in UTC.** Without a date, nobody can turn that into local time.
 
 ## Errors
 

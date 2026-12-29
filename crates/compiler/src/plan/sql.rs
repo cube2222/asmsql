@@ -309,7 +309,7 @@ fn sign(op: Comparison) -> &'static str {
 
 fn constant(number: i64, ty: Type) -> String {
     let text = printed(number, ty);
-    if matches!(ty.without_zone(), Type::Date | Type::Timestamp | Type::TimestampNs | Type::Time | Type::Interval(_)) { format!("'{text}'") } else { text }
+    if matches!(ty.without_zone(), Type::Date | Type::Timestamp | Type::TimestampNs | Type::Time | Type::TimeNs | Type::Interval(_)) { format!("'{text}'") } else { text }
 }
 
 /// One that's compared with a value. For floats, it stands for their order.

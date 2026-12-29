@@ -24,3 +24,6 @@ SELECT l_shipmode, max(l_receiptdate - to_date(text, 'YYYYMMDD')) AS most, sum(t
 ;
 -- Only the first of the two conditions makes sure that the format fits.
 SELECT count(*), max(strptime(text, '%Y-%m')) FROM (SELECT CASE WHEN o_orderkey % 3 = 0 THEN 'unknown' ELSE strftime(o_orderdate, '%Y-%m') END AS text FROM orders) WHERE text <> 'unknown' AND strptime(text, '%Y-%m') < TIMESTAMP '1997-01-01'
+;
+-- The second condition is only needed where the first one is true, and the calculation in it could fail.
+SELECT count(*), min(t), max(t) FROM (SELECT strftime(CASE WHEN o_custkey % 7 > 0 THEN o_orderdate + o_custkey * INTERVAL '7 hours' END, '%H:%M') AS t FROM orders) AS o WHERE t IS NOT NULL AND t >= '12:00'

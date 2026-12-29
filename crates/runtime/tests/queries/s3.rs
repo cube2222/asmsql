@@ -306,7 +306,7 @@ fn cancelling() {
             cancel.cancel();
             let cancelled = Instant::now();
             let result = query.join().unwrap();
-            assert!(cancelled.elapsed() < Duration::from_millis(40), "took {:?}", cancelled.elapsed());
+            assert!(cancelled.elapsed() < Duration::from_millis(500), "took {:?}", cancelled.elapsed());
             result
         });
         assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");

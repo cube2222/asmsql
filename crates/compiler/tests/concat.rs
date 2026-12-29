@@ -142,8 +142,8 @@ fn check(expr: &str, data: &[Data], expected: &dyn Fn(usize) -> Option<Vec<u8>>,
     }
 }
 
-const TYPES: [Type; 20] = [
-    Type::Boolean, Type::Int32, Type::Int64, Type::Date, Type::Timestamp, Type::TimestampNs, Type::Time, Type::Interval(IntervalKind::Days), Type::Interval(IntervalKind::Passed), Type::Interval(IntervalKind::Time), Type::Float32, Type::Float64,
+const TYPES: [Type; 21] = [
+    Type::Boolean, Type::Int32, Type::Int64, Type::Date, Type::Timestamp, Type::TimestampNs, Type::Time, Type::TimeNs, Type::Interval(IntervalKind::Days), Type::Interval(IntervalKind::Passed), Type::Interval(IntervalKind::Time), Type::Float32, Type::Float64,
     Type::Decimal { digits: 1, scale: 1 }, Type::Decimal { digits: 9, scale: 2 }, Type::Decimal { digits: 18, scale: 0 }, Type::Decimal { digits: 18, scale: 8 },
     Type::Decimal { digits: 18, scale: 15 }, Type::Decimal { digits: 18, scale: 16 }, Type::Decimal { digits: 18, scale: 18 }, Type::Decimal { digits: 38, scale: 9 },
 ];
@@ -175,6 +175,7 @@ fn number(ty: Type, random: &mut Random) -> i64 {
         Type::Timestamp if random.below(2) == 0 => (random.below(40_000) as i64 - 10_000) * DAY + (random.next() % DAY as u64) as i64 / power * power,
         Type::TimestampNs if random.below(2) == 0 => (random.below(40_000) as i64 - 10_000) * DAY * 1000 + (random.next() % (DAY as u64 * 1000)) as i64 / power * power,
         Type::Time => (random.next() % (DAY as u64 + 1)) as i64 / power * power,
+        Type::TimeNs => (random.next() % (1000 * DAY as u64 + 1)) as i64 / power * power,
         // Whole seconds or days, among others.
         Type::Interval(_) if random.below(2) == 0 => (random.next() % (3 * DAY as u64)) as i64 / power * power - DAY,
         _ => number,

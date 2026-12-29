@@ -456,7 +456,7 @@ pub fn arithmetic(op: Arithmetic, left: Expr, right: Expr) -> Result<Expr> {
 fn combined(op: Arithmetic, left: Timed, right: Timed) -> Result<Option<Timed>> {
     let signed = |interval: Interval| if op == Arithmetic::Subtract { interval.negated() } else { interval };
     let is_sum = matches!(op, Arithmetic::Add | Arithmetic::Subtract);
-    let can_move = |value: &Expr| types::is_moment(value.ty) || value.ty == Type::Time;
+    let can_move = |value: &Expr| types::is_moment(value.ty) || value.ty.is_time_of_day();
     Ok(Some(match (left, right) {
         (Timed::Interval(interval), Timed::Value(count)) | (Timed::Value(count), Timed::Interval(interval)) if op == Arithmetic::Multiply => Timed::Interval(interval.times(count, false)?),
         (Timed::Interval(left), Timed::Interval(right)) if is_sum => Timed::Interval(left.plus(signed(right))),

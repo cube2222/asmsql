@@ -16,7 +16,7 @@ pub fn parse(text: &[u8], ty: Type) -> Option<i64> {
         Type::Boolean if text.eq_ignore_ascii_case(b"true") => Some(1),
         Type::Boolean if text.eq_ignore_ascii_case(b"false") => Some(0),
         Type::Date => dates::date(str::from_utf8(text).ok()?),
-        Type::Time => dates::time(str::from_utf8(text).ok()?),
+        Type::Time | Type::TimeNs => dates::time(str::from_utf8(text).ok()?, ty),
         // It would lose what it says about its time zone.
         Type::Timestamp | Type::TimestampNs if has_zone(text) => None,
         _ if matches!(ty.without_zone(), Type::Timestamp | Type::TimestampNs) => moment(str::from_utf8(text).ok()?, ty),
@@ -151,7 +151,7 @@ impl Guess {
                 _ => Type::Text,
             },
             // Without seconds, it could also be minutes and seconds, or the result of a game.
-            b'0'..=b'9' if text.len() >= 8 && text[2] == b':' && text[5] == b':' && !has_nanos(text) && is(Type::Time) => Type::Time,
+            b'0'..=b'9' if text.len() >= 8 && text[2] == b':' && text[5] == b':' && is(Type::Time) => if has_nanos(text) { Type::TimeNs } else { Type::Time },
             b'-' | b'.' | b'0'..=b'9' => Guess::number(text),
             b'n' | b'N' | b'i' | b'I' if is(Type::Float64) => Type::Float64,
             _ => Type::Text,
@@ -192,6 +192,7 @@ impl Guess {
                 let ty = if a.has_nanos() || b.has_nanos() { Type::TimestampNs } else { Type::Timestamp };
                 Guess::Is(a.zone().or(b.zone()).map_or(ty, |zone| ty.in_zone(zone)))
             }
+            (Guess::Is(a), Guess::Is(b)) if a.is_time_of_day() && b.is_time_of_day() => Guess::Is(Type::TimeNs),
             _ => Guess::Is(Type::Text),
         }
     }
@@ -234,7 +235,7 @@ mod tests {
             ("2020-01-31 10:20:30.123456789", Type::TimestampNs), ("2020-01-31 10:20:30.1234567Z", nanos_with_zone), ("2020-01-31 10:20:30.123456+02", with_zone),
             ("3020-01-31 10:20:30.123456789", Type::TimestampNs), ("2020-01-31 10:20:30-05:30", with_zone), ("2020-01-31 10:20:30 Europe/Warsaw", Type::Text), ("2020-01-31 10", Type::Text), ("2020-01-31 25:00:00", Type::Text),
             ("2020-02-30 10:20:30", Type::Text), ("2020-01-31 10:20:30 ", Type::Text), ("2020-01-31x", Type::Text), ("2020-01-31 ", Type::Text), ("2020-1-31 10:20:30", Type::Text),
-            ("10:20:30", Type::Time), ("23:59:59.999999", Type::Time), ("24:00:00", Type::Time), ("10:20", Type::Text), ("24:00:01", Type::Text), ("10:20:60", Type::Text), ("1:20:30", Type::Text), ("10:20:30.1234567", Type::Text), ("10:20:30Z", Type::Text),
+            ("10:20:30", Type::Time), ("10:20:30.1234567", Type::TimeNs), ("23:59:59.999999", Type::Time), ("24:00:00", Type::Time), ("10:20", Type::Text), ("24:00:01", Type::Text), ("10:20:60", Type::Text), ("1:20:30", Type::Text), ("10:20:30Z", Type::Text),
         ] {
             assert_eq!(Guess::new(text.as_bytes(), utc), Guess::Is(ty), "{text}");
         }

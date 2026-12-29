@@ -196,7 +196,7 @@ impl Dialect for QueryDialect {
 pub(super) fn tokenized(sql: &str) -> Result<Vec<TokenWithSpan>> {
     let tokens = Tokenizer::new(&QueryDialect, sql).tokenize_with_location().map_err(ParserError::from)?;
     // The parser doesn't know these types in front of a string, but it knows other names for them.
-    const NAMES: [(&str, &str); 2] = [("timestamp_ns", "TIMESTAMP"), ("timestamptz_ns", "TIMESTAMPTZ")];
+    const NAMES: [(&str, &str); 3] = [("timestamp_ns", "TIMESTAMP"), ("timestamptz_ns", "TIMESTAMPTZ"), ("time_ns", "TIME")];
     let other_name = |token: &Token| match token {
         Token::Word(word) if word.quote_style.is_none() => NAMES.iter().find(|(name, _)| word.value.eq_ignore_ascii_case(name)).map(|(_, other)| *other),
         _ => None,

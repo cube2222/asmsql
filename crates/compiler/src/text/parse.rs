@@ -71,11 +71,12 @@ pub fn parse(text: &[u8], ty: Type) -> Option<i64> {
     let text = text.trim_ascii();
     let readable = || str::from_utf8(text).ok();
     let value = match ty {
-        Type::Time => {
+        Type::Time | Type::TimeNs => {
             // It can also come from a timestamp, and whether there's an offset doesn't matter.
-            let of_moment = |text: &str| moment(text, Type::Timestamp).map(|micros| micros.rem_euclid(DAY));
+            let (moments, day) = if ty.has_nanos() { (Type::TimestampNs, 1000 * DAY) } else { (Type::Timestamp, DAY) };
+            let of_moment = |text: &str| moment(text, moments).map(|number| number.rem_euclid(day));
             let text = readable().filter(|text| text.contains(':'))?;
-            dates::time(text).or_else(|| of_moment(text)).or_else(|| of_moment(&format!("1970-01-01 {text}")))
+            dates::time(text, ty).or_else(|| of_moment(text)).or_else(|| of_moment(&format!("1970-01-01 {text}")))
         }
         Type::Boolean => return ["false", "true", "f", "t", "0", "1", "no", "yes", "n", "y"].iter().position(|word| text.eq_ignore_ascii_case(word.as_bytes())).map(|word| word as i64 % 2),
         Type::Int32 | Type::Int64 => whole_number(text, 0, false),
@@ -140,9 +141,9 @@ pub fn kernel(ty: Type) -> Function {
             texts.into_function()
         }
         Type::Date | Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_) => dates_and_times(ty),
-        Type::Time => {
+        Type::Time | Type::TimeNs => {
             let (mut texts, at) = InTexts::new();
-            time(&mut texts, at);
+            time(&mut texts, at, ty);
             texts.into_function()
         }
         Type::Boolean => booleans(),

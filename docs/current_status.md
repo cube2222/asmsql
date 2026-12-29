@@ -16,7 +16,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 The machine has 8 cores and 32 GB since 2026-12-28.
 
-**Running now:** [`COPY TO`](workdocs/copy-to.md) (step 12), [unsigned integers](workdocs/unsigned-integers.md) (step 11), [JSON](workdocs/json-arrays.md), and `TIME_NS` (both step 10).
+**Running now:** [`COPY TO`](workdocs/copy-to.md) (step 12), [unsigned integers](workdocs/unsigned-integers.md) and kernels for [large decimals](workdocs/large-decimals.md) (step 11), and [JSON](workdocs/json-arrays.md), the last part of step 10.
 
 **Features come first again.** (Kuba, 2026-12-29) What failed or was far too slow in Kuba's benchmark on 32 cores, with TPC-H and TPC-DS at scale factor 100, is done. What's left of it is only about speed, and waits for step 13. The next run is on 2026-12-29 at about 21:30 UTC or later.
 
@@ -38,7 +38,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
 
 **Next, in this order:**
 
-1. **The whole suite** passed at `4a4dbdc7`, with 884 tests, on 2026-12-29. It runs again every few merges, with `ALONE=1 scripts/heavy.sh scripts/test.sh`.
+1. **The whole suite** passed at `562a397d`, with 887 tests, on 2026-12-29. It runs again every few merges, with `ALONE=1 scripts/heavy.sh scripts/test.sh`.
 2. **The three open pieces** are done: subqueries over long lists, `LEFT JOIN`s with a condition about one side, and `CASE` with many `WHEN`s.
 3. **[Small fixes](workdocs/small-fixes.md):** the twelve confirmed ones are done. What's left is rare, or needs a design first.
 4. **One more long run of all random tests** with new seeds, for 45 minutes: `scripts/heavy.sh scripts/random_tests.py 45`. It waits until Kuba's benchmarks are done. Random subqueries now also have all kinds of joins, errors, `WITH`, window functions and `VALUES`, and the last 50,000 of them found nothing. What the tests never try is in the [small fixes](workdocs/small-fixes.md).
@@ -55,12 +55,12 @@ The machine has 8 cores and 32 GB since 2026-12-28.
 **After that, breadth comes first.** (Kuba, 2026-12-28) Of 33 common features that Claude tried, 32 don't work yet. Each step gets a design first.
 
 10. **The gaps for everyday queries:**
-    - [Dates and times](workdocs/dates-and-times.md): functions, time zones, formats, the type `TIME`, and intervals that keep their months, days and hours work. Being tested: `TIME_NS`, so that nanoseconds from Parquet files aren't cut. (Kuba) Left out are `to_char` for numbers and intervals, some of PostgreSQL's formats (`BC`, `RM`, `TZ`), formats and time zones from a column, `TIMETZ`, and Parquet's own type for intervals.
+    - Dates and times are done: functions, time zones, formats, `TIME` and `TIME_NS`, and intervals that keep their months, days and hours. Left out are `to_char` for numbers and intervals, some of PostgreSQL's formats (`BC`, `RM`, `TZ`), formats and time zones from a column, `TIMETZ`, and Parquet's own type for intervals. More is in the [notes](research/20261228-dates-and-times.md).
     - Aggregates are done: `arg_max`, `first`, `bool_and`, quantiles, `mode`, `corr`, bits and approximate counts, and "the latest row for each customer" with `row_number() = 1` or `DISTINCT ON` is a grouping now. Rare ones are left, such as `histogram`, `skewness`, `approx_top_k`, and quantiles in sliding frames.
     - Conveniences are done: names from the same `SELECT`, `SELECT * EXCLUDE`, `COLUMNS`, `GROUP BY ALL`, `generate_series`, `filename`, several statements in one call, views, `DESCRIBE`, and `EXPLAIN` in words.
     - Joins by time are done: as-of joins, periods that overlap, and totals for each point in time, such as how many sessions were active in each minute. All of them also work by text. In our measurements, most took between a quarter and a fiftieth of DuckDB's CPU time. They're in our benchmark as `periods`. What's left is in the [notes on joins](research/20261228-joins-and-subqueries.md).
     - [JSON](workdocs/json-arrays.md): `unnest` for arrays, paths with wildcards, and making JSON. Being built.
-11. **The missing types:** first [unsigned integers](workdocs/unsigned-integers.md) (Kuba), which `hash` returns in DuckDB as well, then the [rest of the large decimals](workdocs/large-decimals.md), which are kernels for calculations with them, and Parquet columns with more than 18 digits, then `STRUCT` and `MAP`, and functions with functions in them, such as `list_transform`.
+11. **The missing types:** first [unsigned integers](workdocs/unsigned-integers.md) (Kuba), which `hash` returns in DuckDB as well, then the [rest of the large decimals](workdocs/large-decimals.md), which are kernels for calculations with them, and Parquet columns with more than 18 digits, then [`STRUCT` and `MAP`](workdocs/struct-and-map.md), and functions with functions in them, such as `list_transform`.
 
     **Then look for more differences where all other engines agree, and we do something else,** and fix them. (Kuba) Decimals with more than 18 digits are one that we only found through a benchmark. In [our notes](sql-semantics.md), there are only five others, where we just support more. So it's about what nobody has tried yet:
     - All functions, operators, casts and aggregates, with values at their limits: the largest and smallest numbers of each type, many digits, null, `NaN`, empty texts, lists and tables, and dates far away.

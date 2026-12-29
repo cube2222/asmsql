@@ -42,6 +42,7 @@ pub enum Converter {
     TimestampTz(Zone),
     TimestampTzNs(Zone),
     Time,
+    TimeNs,
     /// A string in JSON, without its quotes. Anything that isn't a string is unusual, and so are escaped characters.
     JsonText,
     /// The same if [`Fields::string_ends`] is known.
@@ -113,6 +114,7 @@ impl Converter {
             Type::Timestamp => Some(Converter::Timestamp),
             Type::TimestampNs => Some(Converter::TimestampNs),
             Type::Time => Some(Converter::Time),
+            Type::TimeNs => Some(Converter::TimeNs),
             Type::TimestampTz(zone) => Some(Converter::TimestampTz(zone)),
             Type::TimestampTzNs(zone) => Some(Converter::TimestampTzNs(zone)),
             _ => None,
@@ -128,6 +130,7 @@ impl Converter {
             Converter::Timestamp => Type::Timestamp,
             Converter::TimestampNs => Type::TimestampNs,
             Converter::Time => Type::Time,
+            Converter::TimeNs => Type::TimeNs,
             Converter::TimestampTz(zone) => Type::TimestampTz(zone),
             Converter::TimestampTzNs(zone) => Type::TimestampTzNs(zone),
             Converter::JsonText | Converter::JsonLongText | Converter::JsonRaw | Converter::CsvText => Type::Text,
@@ -140,7 +143,7 @@ impl Converter {
             Converter::Float => numbers::floats::<InLines>(Type::Float64),
             Converter::Boolean => booleans(),
             Converter::Date => dates::dates(),
-            Converter::Time => dates::times(),
+            Converter::Time | Converter::TimeNs => dates::times(self.ty()),
             Converter::Timestamp | Converter::TimestampNs | Converter::TimestampTz(_) | Converter::TimestampTzNs(_) => dates::timestamps(self.ty()),
             Converter::JsonText => json::texts(false),
             Converter::JsonLongText => json::texts(true),

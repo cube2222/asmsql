@@ -208,6 +208,7 @@ pub enum Value<'a> {
     TimestampTzNs(i64, Zone),
     /// Microseconds since midnight.
     Time(i64),
+    TimeNs(i64),
     /// Its months, days and microseconds.
     Interval([i64; 3]),
     /// The number without its point, and how many digits come after it.
@@ -245,6 +246,7 @@ impl<'a> Value<'a> {
             Type::Interval(IntervalKind::Parts) => panic!("it has two numbers, like text"),
             Type::Interval(kind) => Value::Interval(parts_of_interval(number, kind)),
             Type::Time => Value::Time(number),
+            Type::TimeNs => Value::TimeNs(number),
             Type::Decimal { scale, .. } => Value::Decimal(number, scale),
             Type::Float32 => Value::Float32(f32::from_bits(number as u32)),
             Type::Float64 => Value::Float64(f64::from_bits(number as u64)),
@@ -265,6 +267,7 @@ impl fmt::Display for Value<'_> {
             Value::TimestampTzNs(nanos, zone) => (nanos, Type::TimestampTzNs(zone)),
             Value::Interval(parts) => return write_interval(f, parts),
             Value::Time(micros) => (micros, Type::Time),
+            Value::TimeNs(nanos) => (nanos, Type::TimeNs),
             Value::Decimal(value, scale) => (value, Type::Decimal { digits: 38, scale }),
             Value::Float32(value) => (value.to_bits() as i64, Type::Float32),
             Value::Float64(value) => (value.to_bits() as i64, Type::Float64),

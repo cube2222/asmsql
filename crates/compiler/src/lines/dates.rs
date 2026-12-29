@@ -203,28 +203,34 @@ fn clock(source: &mut impl Source, at: Val<P>, start: Val<H8>, rest: Val<B16>, s
     Clock { micros: time, both, size, exists }
 }
 
-pub fn times() -> Function {
+pub fn times(ty: Type) -> Function {
     let (mut source, at) = InLines::new();
-    time(&mut source, at);
+    time(&mut source, at, ty);
     source.into_function()
 }
 
 /// The next value if it's the time of a day, such as `10:20:30.5`, with up to 9 digits after the point.
-pub fn time(source: &mut impl Source, at: Val<P>) {
+pub fn time(source: &mut impl Source, at: Val<P>, ty: Type) {
     let f = source.f();
     let (start, rest) = (f.ldur_q(at, 0), f.ldur_q(at, 5));
     let (start, has_start) = digits(f, start.cast(), b"00:00");
     let (rest, has_seconds) = digits(f, rest.cast(), b":00");
     let start = pairs(f, start, [0, 1, 3, 4]);
-    let Clock { micros, size, exists, .. } = clock(source, at, start, rest, 5);
+    let Clock { micros, both, size, exists } = clock(source, at, start, rest, 5);
     let f = source.f();
+    let time = if ty.has_nanos() {
+        let (nanos, thousand) = (f.umov_x_high(both), f.constant::<X>(1000));
+        f.madd_x(micros, thousand, nanos)
+    } else {
+        micros
+    };
     let end = f.add_p(at, size);
     let end = f.add_p_imm(end, 8);
     let has_form = f.and_x(has_start, has_seconds);
     let exists = f.and_x(exists, has_form);
     let ends = source.ends_at(end);
     let is_usual = source.f().and_x(ends, exists);
-    source.finish(micros, is_usual, Type::Time);
+    source.finish(time, is_usual, ty);
 }
 
 /// The moment of a local time, in microseconds.

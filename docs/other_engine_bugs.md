@@ -37,6 +37,7 @@ Bugs that we came across in other engines and libraries while testing ours.
 | [`date_sub` of moments](#date_sub-of-moments-ignores-microseconds) | DuckDB | Off by one | None found |
 | [`to_timestamp` with a time zone](#to_timestamp-of-a-whole-number-is-off-by-the-time-zone) | DataFusion | Hours too early | None found |
 | [`date_diff` of weeks](#date_diff-doesnt-count-the-starts-of-weeks) | DuckDB | One week too few | [Fixed](https://github.com/duckdb/duckdb/issues/4635) in 2022, but it's back |
+| [Times with nanoseconds in a condition](#comparing-a-time-with-nanoseconds-goes-by-wrong-statistics) | DuckDB | Rows are missing, or an error | None found |
 | [`greatest` and `least` of intervals](#greatest-and-least-dont-go-by-the-length-of-intervals) | DuckDB | The wrong one | [Open](https://github.com/duckdb/duckdb/issues/30326) |
 | [Weekdays next to a week in `strptime`](#strptime-ignores-the-weekday-next-to-a-week) | DuckDB | Another day of the week | None found |
 | [`round` of a large float](#round-changes-a-number-thats-already-rounded) | Both | Last digit wrong | [Related](https://github.com/duckdb/duckdb/issues/29811), open |
@@ -331,6 +332,23 @@ SELECT date_diff('week', DATE '2024-01-07', DATE '2024-01-08');
 - **We do the same,** on purpose: `date_diff('week', ...)` counts whole seven days in ours, too.
 - **Found:** 2026-12-28, while adding the function.
 - **Issue:** [#4635](https://github.com/duckdb/duckdb/issues/4635), closed. There, DuckDB's developers said that it should count Mondays, and [fixed it](https://github.com/duckdb/duckdb/pull/4648) in 2022. We found no newer issue. (2026-12-28)
+
+### Comparing a time with nanoseconds goes by wrong statistics
+
+DuckDB:
+
+```sql
+CREATE TABLE x AS SELECT TIMESTAMP_NS '2024-01-01 20:00:00' + i * INTERVAL '1 hour' AS t FROM range(10) r(i);
+SELECT count(*) FROM x WHERE t::TIME_NS < TIME_NS '02:00:00';
+-- 0, but should be 2, for 00:00 and 01:00
+SELECT extract(hour FROM t::TIME_NS) AS h, count(*) FROM x GROUP BY h;
+-- Data Corruption Error: Perfect hash aggregate: aggregate group 18446744073709551612 exceeded total groups 32
+```
+
+- **Right:** with `TIME` instead of `TIME_NS`, both are right, and so is the first one after `PRAGMA disable_optimizer`.
+- **When:** the timestamps go beyond a midnight. The times of the earliest and the latest one become the smallest and the largest time, as `stats(t::TIME_NS)` shows. Here, that's 20:00 and 05:00.
+- **Found:** 2026-12-29, while adding `TIME_NS`.
+- **Issue:** none found in DuckDB (2026-12-29). Somebody [fixed it](https://github.com/serenedb/serenedb/pull/4224) in SereneDB, which contains DuckDB.
 
 ### `greatest` and `least` don't go by the length of intervals
 

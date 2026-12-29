@@ -197,10 +197,6 @@ fn check_table(seed: u64) {
 
     // The same rows as in groups of the whole structs.
     for (column, texts) in table.nested.iter().zip(&texts) {
-        // Groups can't have more keys that can be null.
-        if column.node.count_parts() > 31 {
-            continue;
-        }
         let mut expected: HashMap<&Option<String>, usize> = HashMap::new();
         texts.iter().for_each(|text| *expected.entry(text).or_default() += 1);
         for sql in [format!("SELECT {0}, count(*) FROM t GROUP BY {0}", column.name), format!("SELECT {0}, count(*) FROM (SELECT {0}, id FROM t LIMIT 1000000) AS q GROUP BY ALL", column.name)] {

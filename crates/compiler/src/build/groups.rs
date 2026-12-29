@@ -43,7 +43,7 @@ use super::{
     numbers,
     output::{self, Complete, Groups},
     sets::{self, View},
-    states::{Extreme, Kept, Key, LARGEST_KNOWN, Numbered, State, Stored, size_for, states},
+    states::{Extreme, Kept, Key, LARGEST_KNOWN, NULLS_IN_TAG, Numbered, State, Stored, size_for, states},
     steps::Steps,
 };
 use crate::{Aggregate, Arithmetic, BestRow, Bounds, Column, ColumnType, Error, Expr, ExprKind, Facts, FieldType, Grouped, Grouping, Input, KeySet, Loop, Merge, Next, Output, OutputColumn, OverTable, Pipeline, Rank, Result, RowsToSort, RunningGroups, SortKey, SortedGroups, Step, TextFunction, TextOfRows, Type, Value, Ways, plan::{collected, with_sorted_texts}, Hashing};
@@ -939,8 +939,9 @@ impl<S: Source> Builder<'_, S> {
         let nullable: Vec<bool> = self.stored.keys.iter().map(|key| self.facts.bounds(&key.expr).nullable).collect();
         let mut fields = vec![];
         fields.extend(self.stored.hash.map(|_| hash));
-        if self.stored.tag.is_some() {
-            let of = keys.iter().zip(&nullable).filter(|(_, nullable)| **nullable).map(|(key, _)| key[0]).collect();
+        let mut of = keys.iter().zip(&nullable).filter(|(_, nullable)| **nullable).map(|(key, _)| key[0]);
+        for _ in self.stored.tags.clone() {
+            let of = of.by_ref().take(NULLS_IN_TAG).collect();
             fields.push(steps.add(|out| Step::Tag { out, of }));
         }
         for (values, nullable) in keys.into_iter().zip(nullable) {

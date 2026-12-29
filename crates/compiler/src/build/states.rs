@@ -78,13 +78,16 @@ impl Extreme {
     }
 }
 
+/// A tag has 32 bits, and the first one is always 1.
+pub const NULLS_IN_TAG: usize = 31;
+
 /// What is kept for each group, and where it is in memory.
 pub struct Stored {
     pub layout: Layout,
     /// The field with the hash of the whole key, if there's text in it.
     pub hash: Option<usize>,
-    /// The field that says which keys are null, and is never 0, unless it's not needed.
-    pub tag: Option<usize>,
+    /// The fields that say which keys are null, with [`NULLS_IN_TAG`] of them in each. They are never 0. If they aren't needed, there are none.
+    pub tags: Range<usize>,
     pub keys: Vec<Key>,
     /// How to calculate each key of the query from the stored ones, which are the columns here.
     pub derived: Vec<Expr>,
@@ -133,7 +136,7 @@ impl Stored {
         let states = keep(states, facts, &mut types);
         let fields: Vec<Field> = types.iter().enumerate().map(|(i, (_, merge))| Field { offset: i * 8, ty: FieldType::Int64, merge: *merge }).collect();
         let (size, texts) = (fields.len() * 8, texts(&[], &states));
-        Stored { layout: Layout { fields, keys: 1, texts, marker: 0, size }, hash: None, tag: Some(0), keys: vec![], derived: vec![], states, numbered: None }
+        Stored { layout: Layout { fields, keys: 1, texts, marker: 0, size }, hash: None, tags: 0..1, keys: vec![], derived: vec![], states, numbered: None }
     }
 
     /// For groups in hash tables. Uses as little memory as the statistics allow. `never_zero` has counts that are at least 1 in
@@ -146,19 +149,17 @@ impl Stored {
         let (stored, derived) = derive(&ordered);
         let derived = derived.into_iter().zip(keys).map(|(key, of)| if of.ty.is_float() { key.from_float_order(of.ty) } else { key }).collect();
         let nullable = stored.iter().filter(|key| facts.bounds(key).nullable).count();
-        if nullable > 31 {
-            return Err(Error::Unsupported("grouping by more than 31 columns that can be null".into()));
-        }
         let mut types = vec![];
-        let mut add = |is_needed: bool| is_needed.then(|| {
+        let hash = stored.iter().any(|key| key.ty.is_text()).then(|| {
             types.push((FieldType::Unsigned32, Merge::Same));
-            types.len() - 1
+            0
         });
-        let hash = add(stored.iter().any(|key| key.ty.is_text()));
         // If all rows count, the first word of the best one isn't 0 either.
         let has_row = |state: &State| !never_zero.is_empty() && matches!(state, State::Best(of) if of.when.is_none());
         let count = states.iter().find(|state| never_zero.contains(state) || has_row(state)).cloned();
-        let tag = add(nullable > 0 || count.is_none());
+        let first = types.len();
+        types.extend(vec![(FieldType::Unsigned32, Merge::Same); nullable.div_ceil(NULLS_IN_TAG).max(count.is_none() as usize)]);
+        let tags = first..types.len();
         let mut add = |expr: Expr| {
             let field = types.len();
             let ty = if expr.ty.is_text() { &[FieldType::Int64; 2][..] } else { &[FieldType::from(facts.stored(&expr))] };
@@ -168,13 +169,13 @@ impl Stored {
         let keys: Vec<Key> = stored.into_iter().map(&mut add).collect();
         let first = types.len();
         let states = keep(states, facts, &mut types);
-        let marker = tag.or_else(|| Some(states.iter().find(|kept| Some(&kept.state) == count.as_ref())?.fields.start)).expect("there's a tag or a count");
+        let marker = tags.clone().next().or_else(|| Some(states.iter().find(|kept| Some(&kept.state) == count.as_ref())?.fields.start)).expect("there's a tag or a count");
         if types.len() > MAX_FIELDS {
             return Err(Error::Unsupported(format!("groups with more than {MAX_FIELDS} numbers")));
         }
         let (fields, size) = place(types);
         let texts = texts(&keys, &states);
-        Ok(Stored { layout: Layout { fields, keys: first, texts, marker, size }, hash, tag, keys, derived, states, numbered: None })
+        Ok(Stored { layout: Layout { fields, keys: first, texts, marker, size }, hash, tags, keys, derived, states, numbered: None })
     }
 
     /// For records of single rows, whose fields all have 64 bits. There are no keys, and nothing says whether there's a row.
@@ -183,7 +184,7 @@ impl Stored {
         let states = keep(states, facts, &mut types);
         let fields: Vec<Field> = types.iter().enumerate().map(|(i, (_, merge))| Field { offset: i * 8, ty: FieldType::Int64, merge: *merge }).collect();
         let (size, texts) = (fields.len() * 8, texts(&[], &states));
-        Stored { layout: Layout { fields, keys: 0, texts, marker: 0, size }, hash: None, tag: None, keys: vec![], derived: vec![], states, numbered: None }
+        Stored { layout: Layout { fields, keys: 0, texts, marker: 0, size }, hash: None, tags: 0..0, keys: vec![], derived: vec![], states, numbered: None }
     }
 
     /// The fields with a state, if it's kept.

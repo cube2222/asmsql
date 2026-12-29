@@ -66,15 +66,6 @@ impl Node {
         [(vec![], self)].into_iter().chain(of_fields).collect()
     }
 
-    /// How many columns a query has for it.
-    pub fn count_parts(&self) -> usize {
-        match self {
-            Node::Values(_) => 1,
-            Node::Structs { fields, .. } => 1 + fields.iter().map(|(_, field)| field.count_parts()).sum::<usize>(),
-            Node::Lists { values, .. } => values.count_parts(),
-        }
-    }
-
     /// Whether one of these is null, also because of what's around it.
     pub fn is_missing(&self, names: &[&str], entry: usize) -> bool {
         self.is_null(entry) || matches!((self, names), (Node::Structs { fields, .. }, [name, rest @ ..]) if fields.iter().any(|(other, field)| other == name && field.is_missing(rest, entry)))

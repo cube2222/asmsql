@@ -42,6 +42,15 @@ pub mod tests {
         all
     }
 
+    /// A whole file with gzip.
+    pub fn gzip(bytes: &[u8]) -> Vec<u8> {
+        let mut all = deflate::START.to_vec();
+        deflate::compress(bytes, &mut all);
+        let Checksum { value, size } = Checksum::of(bytes);
+        all.extend(deflate::end(value, size));
+        all
+    }
+
     #[test]
     fn zstd_comes_back() {
         for (number, sample) in samples().iter().enumerate() {

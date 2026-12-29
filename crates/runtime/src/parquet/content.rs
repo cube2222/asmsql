@@ -4,9 +4,9 @@ use super::{
     metadata::{Codec, Page},
     thrift::Reader,
 };
-use crate::{broken::require, limit::{Buffer, Counted, ReadMemory}, snappy, zstd};
+use crate::{broken::require, decompress, limit::{Buffer, Counted, ReadMemory}, snappy, zstd};
 use compiler::{DECODE_SLACK, LARGEST_GROUP, ROWS_PER_STEP};
-use std::slice::from_raw_parts;
+use std::slice::{from_raw_parts, from_raw_parts_mut};
 
 /// Bytes that must be readable after a page. The pipeline reads up to the end of a step, and kernels that decode values always take 8 of
 /// them. Snappy and zstd need 64 bytes.
@@ -121,7 +121,12 @@ impl<'a> Content<'a> {
     /// # Safety
     /// The buffer must not be used for anything else while the content is.
     pub unsafe fn in_steps(page: &Page<'a>, first_step: usize, buffer: &mut PageBuffer, memory: &ReadMemory) -> Self {
-        let Some(codec) = page.codec else { return Self::uncompressed(page.data) };
+        let codec = match page.codec {
+            None => return Self::uncompressed(page.data),
+            // It's rare, so it's only done in one go.
+            Some(Codec::Gzip) => return unsafe { Self::whole(page, buffer, memory) },
+            Some(codec) => codec,
+        };
         let len = page.uncompressed_len;
         check_size(codec, page.data.len(), len);
         let out = buffer.reserve(len, memory);
@@ -134,6 +139,7 @@ impl<'a> Content<'a> {
         let pieces = unsafe {
             match codec {
                 Codec::Snappy => Pieces::Snappy(snappy::Pieces::new(page.data, out, len, first_step)),
+                Codec::Gzip => unreachable!("it's done above"),
                 Codec::Zstd => Pieces::Zstd(zstd::Pieces::new(page.around(), out, len, first_step)),
             }
         };
@@ -162,6 +168,7 @@ impl<'a> Content<'a> {
         unsafe {
             match codec {
                 Codec::Snappy => snappy::decompress(page.data, out, len),
+                Codec::Gzip => decompress::gzip_page(page.data, from_raw_parts_mut(out, len), memory),
                 Codec::Zstd => zstd::decompress(page.around(), out, len),
             }
         }
@@ -299,10 +306,11 @@ pub fn finished<'a>(out: *mut u8, len: usize) -> &'a [u8] {
 }
 
 /// How much memory a page needs is up to its header, so that has to be possible with what's there. Copies in Snappy have up to 64 bytes and take 3,
-/// and blocks in zstd have up to 128 KB and take 4.
+/// those in gzip have up to 258 and take 2 bits, and blocks in zstd have up to 128 KB and take 4.
 pub fn check_size(codec: Codec, compressed: usize, uncompressed: usize) {
     let most = match codec {
         Codec::Snappy => compressed * 64 / 3,
+        Codec::Gzip => compressed * decompress::MOST_IN_GZIP,
         Codec::Zstd => (compressed / 4) << 17,
     };
     require(uncompressed <= most, "a page is larger than it can be");
@@ -369,7 +377,8 @@ mod tests {
         for _ in 0..1000 {
             let (page, output) = random_page(&mut random);
             let zstd = compress(&output, &mut |n| random.below(n));
-            for (codec, page) in [(Some(Codec::Snappy), page), (Some(Codec::Zstd), zstd)] {
+            let gzip = crate::compress::tests::gzip(&output);
+            for (codec, page) in [(Some(Codec::Snappy), page), (Some(Codec::Gzip), gzip), (Some(Codec::Zstd), zstd)] {
                 let (_guard, page) = Guarded::at_end(&page, PADDING);
                 let first_step = [100, 5000, usize::MAX][random.below(3)];
                 let page = Page { kind: PageKind::V1(Encoding::Plain), repetition: &[], values: 0, data: page, before: 0, after: 0, codec, uncompressed_len: output.len(), is_sampled: false };

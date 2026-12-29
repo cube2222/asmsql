@@ -151,6 +151,7 @@ Kuba agreed to that, because broken lines should be noticed. **Still missed:** w
 
 - **Decompressing takes most of the CPU time now,** about 70 to 75% for CSV. Our plain Rust for gzip makes 0.9 GB per second, in one thread. `gzip -d` takes 2.1 s for this file, and zlib 1.7. For zstd, it's the kernels that Parquet files use as well, with about 1.2 GB per second, and `zstd -d` takes 0.87 s.
 - **For one large file, that single thread decides how long it takes.** The rest is only about 250 ms of CPU time, for all others together. So decompressing one gzip file with several threads would help more than a faster decoder. With many files, it's the other way round.
+- **Parquet files with gzip** use the same code. The same query takes 100 ms of CPU time, and DuckDB 170.
 - **In CSV, frames have to be decompressed as a whole.** A piece only knows whether it starts within quotes once the one before it has been searched to its end. While frames of 8 MB came in chunks of 2 MB, all threads waited for each other.
 
 ## Filters about the names of files

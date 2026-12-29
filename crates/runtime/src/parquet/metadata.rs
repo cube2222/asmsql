@@ -824,6 +824,7 @@ impl RowGroup {
         let codec = match self.chunks[leaf].codec {
             0 => None,
             1 => Some(Codec::Snappy),
+            2 => Some(Codec::Gzip),
             6 => Some(Codec::Zstd),
             codec => return Err(Error::File(format!("compression codec {codec} is not supported"))),
         };
@@ -882,6 +883,7 @@ impl Encoding {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Codec {
     Snappy,
+    Gzip,
     Zstd,
 }
 

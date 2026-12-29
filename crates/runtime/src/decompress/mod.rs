@@ -13,6 +13,7 @@ mod stream;
 
 use crate::{broken::require, limit::{Counted, ReadMemory}};
 use gzip::Gzip;
+use std::cell::RefCell;
 use stream::Zstd;
 pub use stream::Frames;
 
@@ -40,9 +41,12 @@ impl Kind {
     /// The most bytes that a single one can stand for.
     pub fn most(name: &str) -> usize {
         // Two bits can stand for 258 bytes, and four bytes for a block of 128 KB.
-        if name.ends_with(".gz") { 1032 } else { 32 << 10 }
+        if name.ends_with(".gz") { MOST_IN_GZIP } else { 32 << 10 }
     }
 }
+
+/// See [`Kind::most`].
+pub const MOST_IN_GZIP: usize = 1032;
 
 /// Whether the name of a file says that it's compressed.
 pub fn is_compressed(name: &str) -> bool {
@@ -182,6 +186,36 @@ impl Decompressor {
     pub fn count(&mut self, memory: &ReadMemory) {
         self.counted.grow_to(self.input.bytes.len() + self.output.bytes.len(), memory);
     }
+}
+
+/// Decompresses a page of a Parquet file with gzip, which has to be `out.len()` bytes.
+pub fn gzip_page(page: &[u8], out: &mut [u8], memory: &ReadMemory) {
+    if page.is_empty() && out.is_empty() {
+        return;
+    }
+    /// This much at once stays in the CPU's cache until it's copied.
+    const STEP: usize = 64 << 10;
+    thread_local! {
+        static DECOMPRESSOR: RefCell<Decompressor> = RefCell::default();
+    }
+    // It also has the page, the last 32 KB that copies can refer to, and some room.
+    memory.count_decoder(page.len() + 4 * STEP);
+    DECOMPRESSOR.with_borrow_mut(|decompressor| {
+        decompressor.start();
+        decompressor.add(page, true);
+        require(Kind::of(page) == Kind::Gzip, "this page isn't compressed with gzip");
+        let mut at = 0;
+        loop {
+            let bytes = decompressor.next(STEP);
+            if bytes.is_empty() {
+                break;
+            }
+            require(bytes.len() <= out.len() - at, "a page has more in it than it should");
+            out[at..at + bytes.len()].copy_from_slice(bytes);
+            at += bytes.len();
+        }
+        require(at == out.len(), "a page has less in it than it should");
+    });
 }
 
 #[cfg(test)]

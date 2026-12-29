@@ -149,6 +149,16 @@ pub enum Place {
     /// Between a character that's part of a word and one that isn't, or not there.
     WordEnd,
     NotWordEnd,
+    /// Only the first or the last end of a word.
+    BeforeWord,
+    AfterWord,
+}
+
+impl Place {
+    /// Whether it depends on which characters are around it.
+    pub fn is_about_words(self) -> bool {
+        matches!(self, Place::WordEnd | Place::NotWordEnd | Place::BeforeWord | Place::AfterWord)
+    }
 }
 
 /// What can be switched on and off along the way.
@@ -331,7 +341,12 @@ impl Parser<'_> {
 
     /// After a `\`, outside of brackets.
     fn escaped(&mut self) -> Result<Node, String> {
-        for (text, place) in [("A", Place::Start), ("z", Place::End), ("b", Place::WordEnd), ("B", Place::NotWordEnd)] {
+        // The ones from `Z` on only PostgreSQL has.
+        let places = [
+            ("A", Place::Start), ("z", Place::End), ("b", Place::WordEnd), ("B", Place::NotWordEnd),
+            ("Z", Place::End), ("y", Place::WordEnd), ("Y", Place::NotWordEnd), ("m", Place::BeforeWord), ("M", Place::AfterWord),
+        ];
+        for (text, place) in places {
             if self.eat(text) {
                 return Ok(Node::At(place));
             }
@@ -545,7 +560,7 @@ mod tests {
     #[test]
     fn errors() {
         for pattern in [
-            "(", ")", "a)", "[a", "[", "[]", "*", "a**", "a+*", "a{2}{3}", "(|*)", "a{1001}", "a{3,2}", "\\", "\\1", "(a)\\1", "\\p", "\\p{", "\\p{Foo}", "\\p{}", "\\pX", "[\\p{Foo}]", "\\p{^}", "\\C", "\\Z", "\\é", "\\y", "(?=a)", "(?<!a)", "(?P<>a)", "(?P<a", "(?i", "[b-a]", "[[:foo:]]",
+            "(", ")", "a)", "[a", "[", "[]", "*", "a**", "a+*", "a{2}{3}", "(|*)", "a{1001}", "a{3,2}", "\\", "\\1", "(a)\\1", "\\p", "\\p{", "\\p{Foo}", "\\p{}", "\\pX", "[\\p{Foo}]", "\\p{^}", "\\C", "\\é", "[\\y]", "[\\m]", "\\q", "(?=a)", "(?<!a)", "(?P<>a)", "(?P<a", "(?i", "[b-a]", "[[:foo:]]",
             "\\x", "\\x{110000}", "\\xg",
         ] {
             assert!(parse(pattern, Flags::default()).is_err(), "{pattern}");

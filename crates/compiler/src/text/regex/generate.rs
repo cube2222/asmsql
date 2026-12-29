@@ -443,7 +443,7 @@ impl<'a> Matcher<'a> {
             Inst::Run { set, min: 1.., .. } | Inst::Run { set, greedy: true, .. } if self.is_reduced(set) => true,
             Inst::Run { min: 1.., .. } => false,
             Inst::Run { next, .. } => self.stops_at_next(*next, most - 1),
-            Inst::At { place: Place::WordEnd | Place::NotWordEnd, .. } => true,
+            Inst::At { place, .. } if place.is_about_words() => true,
             Inst::Slot { next, .. } => self.stops_at_next(*next, most - 1),
             Inst::Choice { first, second } => self.stops_at_next(*first, most - 1) && self.stops_at_next(*second, most - 1),
             Inst::At { .. } | Inst::End => false,
@@ -1381,18 +1381,31 @@ impl<'a> Matcher<'a> {
                 f.branch_x_imm(byte, Cond::Ne, b'\n' as usize, fail);
                 f.place(is_there);
             }
-            Place::WordEnd | Place::NotWordEnd => {
-                let is_word_end = match self.version.table(&WORD) {
-                    Some(table) => self.is_word_end(table),
-                    None => self.is_ascii_word_end(),
+            Place::WordEnd | Place::NotWordEnd | Place::BeforeWord | Place::AfterWord => {
+                let [before, after] = match self.version.table(&WORD) {
+                    Some(table) => self.words_around(table),
+                    None => self.ascii_words_around(),
                 };
-                if place == Place::WordEnd { self.f.branch_zero(is_word_end, fail) } else { self.f.branch_not_zero(is_word_end, fail) }
+                match place {
+                    Place::BeforeWord => {
+                        let is_start = self.f.bic_x(after, before);
+                        self.f.branch_zero(is_start, fail);
+                    }
+                    Place::AfterWord => {
+                        let is_end = self.f.bic_x(before, after);
+                        self.f.branch_zero(is_end, fail);
+                    }
+                    _ => {
+                        let is_either = self.f.eor_x(before, after);
+                        if place == Place::WordEnd { self.f.branch_zero(is_either, fail) } else { self.f.branch_not_zero(is_either, fail) }
+                    }
+                }
             }
         }
     }
 
-    /// Whether only one of the bytes before and after the position is part of a word.
-    fn is_ascii_word_end(&mut self) -> Val<X> {
+    /// Whether the bytes before and after the position are part of a word.
+    fn ascii_words_around(&mut self) -> [Val<X>; 2] {
         let (f, at, len) = (&mut *self.f, self.at, self.len);
         let zero = f.constant::<X>(0);
         let has_before = f.compare_x(at, Cond::Ne, zero);
@@ -1406,12 +1419,11 @@ impl<'a> Matcher<'a> {
         let [before, after, has_before, both] = [before, after, has_before, both].map(|number| f.variable(number));
         self.check_ascii(both);
         let [before, after] = [before, after].map(|byte| bit_of(self.f, byte.fixed(), &ascii_word()));
-        let before = self.f.and_x(before, has_before);
-        self.f.eor_x(before, after)
+        [self.f.and_x(before, has_before), after]
     }
 
     /// The same for characters.
-    fn is_word_end(&mut self, table: &Table) -> Val<X> {
+    fn words_around(&mut self, table: &Table) -> [Val<X>; 2] {
         let zero = self.f.constant::<X>(0);
         let (is_before, is_after) = (self.f.variable(zero), self.f.variable(zero));
         let [no_before, end] = self.labels();
@@ -1435,7 +1447,7 @@ impl<'a> Matcher<'a> {
         self.f.set(byte, after);
         self.is_word(table, byte, self.at, is_after);
         self.f.place(end);
-        self.f.eor_x(is_before, is_after)
+        [is_before, is_after].map(|is_word| self.f.get(is_word))
     }
 
     fn is_word(&mut self, table: &Table, first: Var<X>, at: Var<X>, result: Var<X>) {

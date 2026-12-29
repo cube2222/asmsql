@@ -221,7 +221,7 @@ fn classes_of_characters() {
         let views = Views::new(&strings, &mut random);
         let mut class = || CLASSES[random.below(CLASSES.len())];
         let (a, b, c) = (class(), class(), class());
-        let pattern = match round % 12 {
+        let pattern = match round % 14 {
             0 => format!("{a}+"),
             1 => format!("\\b{a}+\\b"),
             2 => format!("{a}{b}"),
@@ -233,10 +233,13 @@ fn classes_of_characters() {
             8 => format!("\\B{a}\\B"),
             9 => format!("({a}+{b})+{c}"),
             10 => format!("{a}{{3}}"),
+            11 => format!("\\m{a}+\\M"),
+            12 => format!("{a}\\M{b}?|\\y{a}*\\m{c}\\Y"),
             _ => format!("{a}+?{b}+{c}"),
         };
         // `.` doesn't stand for the end of a line in either.
-        let theirs = regex::Regex::new(&pattern).unwrap();
+        let theirs = [("\\m", "\\b{start}"), ("\\M", "\\b{end}"), ("\\y", "\\b"), ("\\Y", "\\B")].into_iter().fold(pattern.clone(), |pattern, (ours, theirs)| pattern.replace(ours, theirs));
+        let theirs = regex::Regex::new(&theirs).unwrap();
         let ours = Regex::replace(&pattern, "<\\0>", "g").unwrap();
         for text in &strings {
             let text = std::str::from_utf8(text).unwrap();
@@ -302,8 +305,8 @@ fn runs_give_back_whole_characters() {
 /// The first kernel has to stop whenever a character that isn't ASCII could make a difference, wherever it is.
 #[test]
 fn few_characters_that_are_not_ascii() {
-    const PARTS: [&str; 24] = [
-        "\\w", "\\d", "\\s", "\\w", "\\W", "\\S", "\\D", "a", "b", "1", " ", "ab", "b1 a", "[ab]", "[aé]", "[^b]", ".", "é", "", "$", "\\b", "\\B", "(?i:k)", "[[:word:]]",
+    const PARTS: [&str; 27] = [
+        "\\m", "\\M", "\\Y", "\\w", "\\d", "\\s", "\\w", "\\W", "\\S", "\\D", "a", "b", "1", " ", "ab", "b1 a", "[ab]", "[aé]", "[^b]", ".", "é", "", "$", "\\b", "\\B", "(?i:k)", "[[:word:]]",
     ];
     let rounds = std::env::var("REGEX_ROUNDS").map_or(6000, |rounds| rounds.parse().unwrap());
     let mut has_other = 0;

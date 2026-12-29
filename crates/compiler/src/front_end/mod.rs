@@ -25,6 +25,7 @@ mod maps;
 mod math;
 mod number_formats;
 mod numbers;
+mod other_names;
 mod outside;
 mod pairs;
 mod pivots;

@@ -1,0 +1,304 @@
+//! Functions of other databases, such as Oracle, SQL Server, MySQL, Snowflake, BigQuery and Spark. They're written in terms of ours before anything else happens:
+//!
+//! ```text
+//! SELECT nvl(x, 0), dateadd(month, 3, day) FROM t      →  SELECT coalesce(x, 0) AS "nvl(x, 0)", day + 3 * INTERVAL '1 month' AS "dateadd(month, 3, day)" FROM t
+//! ```
+//!
+//! One is only here if it means the same in all databases that have it, or if one meaning is far better known than the others. These are in `docs/sql-semantics.md`.
+
+use super::{expression::constant_text, statement::parsed_expr, walk::{walk, walk_mut}};
+use sqlparser::ast::{self, CaseWhen, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArguments, Ident, SelectItem, Value, Visitor, VisitorMut};
+use std::{collections::{HashMap, HashSet}, ops::ControlFlow, sync::LazyLock};
+
+/// How to write each of them, where `unit` is a word such as `month`, with or without quotes.
+const NAMES: &[(&str, &str)] = &[
+    // Null
+    ("nvl(a, b)", "coalesce(a, b)"),
+    ("nvl2(a, b, c)", "CASE WHEN a IS NOT NULL THEN b ELSE c END"),
+    ("isnull(a, b)", "coalesce(a, b)"),
+    ("isnull(a)", "a IS NULL"),
+    ("isnotnull(a)", "a IS NOT NULL"),
+    ("zeroifnull(a)", "coalesce(a, 0)"),
+    ("nullifzero(a)", "nullif(a, 0)"),
+    ("iif(a, b, c)", "CASE WHEN a THEN b ELSE c END"),
+    // Texts
+    ("charindex(a, b)", "strpos(b, a)"),
+    ("locate(a, b)", "strpos(b, a)"),
+    ("replicate(a, b)", "repeat(a, b)"),
+    ("space(a)", "repeat(' ', a)"),
+    ("mid(a, b)", "substr(a, b)"),
+    ("mid(a, b, c)", "substr(a, b, c)"),
+    ("char(a)", "chr(a)"),
+    ("startswith(a, b)", "starts_with(a, b)"),
+    ("endswith(a, b)", "ends_with(a, b)"),
+    ("split(a, b)", "CASE WHEN a = '' THEN [''] ELSE string_to_array(a, b) END"),
+    ("str_split(a, b)", "CASE WHEN a = '' THEN [''] ELSE string_to_array(a, b) END"),
+    ("string_split(a, b)", "CASE WHEN a = '' THEN [''] ELSE string_to_array(a, b) END"),
+    ("regexp_contains(a, b)", "regexp_matches(a, b)"),
+    ("to_char(a)", "a::VARCHAR"),
+    ("to_varchar(a)", "a::VARCHAR"),
+    ("to_varchar(a, b)", "to_char(a, b)"),
+    // Numbers
+    ("truncate(a)", "trunc(a)"),
+    ("truncate(a, b)", "trunc(a, b)"),
+    ("square(a)", "power(a, 2)"),
+    ("rand()", "random()"),
+    ("safe_divide(a, b)", "a / nullif(b, 0)"),
+    ("try_divide(a, b)", "a / nullif(b, 0)"),
+    ("div0(a, b)", "CASE WHEN b = 0 AND a IS NOT NULL THEN 0 ELSE a / b END"),
+    // Dates
+    ("getdate()", "localtimestamp"),
+    ("curdate()", "current_date"),
+    ("to_date(a)", "a::DATE"),
+    ("dateadd(unit, a, b)", "b + a * INTERVAL '1 unit'"),
+    ("date_add(unit, a, b)", "b + a * INTERVAL '1 unit'"),
+    ("timestampadd(unit, a, b)", "b + a * INTERVAL '1 unit'"),
+    ("date_sub(a, b)", "a - b"),
+    ("add_months(a, b)", "CASE WHEN a = last_day(a) THEN last_day(a + b * INTERVAL '1 month') ELSE a + b * INTERVAL '1 month' END"),
+    ("eomonth(a)", "last_day(a)"),
+    ("eomonth(a, b)", "last_day(a + b * INTERVAL '1 month')"),
+    ("date_diff(unit, a, b)", "date_diff('unit', a, b)"),
+    ("datediff(unit, a, b)", "date_diff('unit', a, b)"),
+    ("datediff(a, b)", "date_diff('day', b, a)"),
+    ("date_part(unit, a)", "date_part('unit', a)"),
+    ("datepart(unit, a)", "date_part('unit', a)"),
+    ("date_trunc(unit, a)", "date_trunc('unit', a)"),
+    ("datetrunc(unit, a)", "date_trunc('unit', a)"),
+    ("date_from_parts(a, b, c)", "make_date(a, b, c)"),
+    ("datefromparts(a, b, c)", "make_date(a, b, c)"),
+    ("parse_date(a, b)", "strptime(b, a)::DATE"),
+    ("format_date(a, b)", "strftime(b, a)"),
+    ("unix_timestamp(a)", "floor(extract(epoch FROM a::TIMESTAMPTZ))::BIGINT"),
+    ("from_unixtime(a)", "to_timestamp(a)::TIMESTAMP"),
+    // Aggregates
+    ("listagg(a)", "string_agg(a, '')"),
+    ("listagg(a, b)", "string_agg(a, b)"),
+    ("group_concat(a)", "string_agg(a, ',')"),
+    ("group_concat(a, b)", "string_agg(a, b)"),
+    ("logical_and(a)", "bool_and(a)"),
+    ("logical_or(a)", "bool_or(a)"),
+    ("booland_agg(a)", "bool_and(a)"),
+    ("boolor_agg(a)", "bool_or(a)"),
+    ("stdev(a)", "stddev_samp(a)"),
+    ("stdevp(a)", "stddev_pop(a)"),
+    ("var(a)", "var_samp(a)"),
+    ("varp(a)", "var_pop(a)"),
+    ("percentile(a, b)", "quantile_cont(a, b)"),
+    ("percentile_approx(a, b)", "approx_quantile(a, b)"),
+    // JSON
+    ("json_extract_scalar(a, b)", "json_value(a, b)"),
+    ("get_json_object(a, b)", "json_extract_string(a, b)"),
+    ("parse_json(a)", "a::JSON"),
+    ("to_json_string(a)", "to_json(a)::VARCHAR"),
+    // Identifiers
+    ("newid()", "gen_random_uuid()"),
+    ("generate_uuid()", "gen_random_uuid()"),
+    ("uuid_generate_v4()", "gen_random_uuid()"),
+    ("uuid_string()", "gen_random_uuid()"),
+];
+
+/// Other names for units in SQL Server and Snowflake.
+const UNITS: [(&str, &str); 9] = [("yy", "year"), ("yyyy", "year"), ("qq", "quarter"), ("mm", "month"), ("wk", "week"), ("dd", "day"), ("hh", "hour"), ("mi", "minute"), ("ss", "second")];
+
+/// The formats of `date_format` in MySQL that mean something else in ours, or that we don't have.
+const OF_MYSQL: [(char, &str); 11] =
+    [('i', "%M"), ('s', "%S"), ('h', "%I"), ('M', "%B"), ('W', "%A"), ('c', "%-m"), ('e', "%-d"), ('k', "%-H"), ('l', "%-I"), ('r', "%I:%M:%S %p"), ('T', "%H:%M:%S")];
+
+struct Template {
+    parameters: Vec<String>,
+    result: Expr,
+    /// Whether one of the parameters is in there several times.
+    repeats: bool,
+}
+
+/// By name and number of arguments.
+static TEMPLATES: LazyLock<HashMap<(String, usize), Template>> = LazyLock::new(|| {
+    NAMES.iter().map(|(from, to)| {
+        let from = parsed_expr(from);
+        let Expr::Function(function) = &from else { unreachable!("`{from}` is a call") };
+        let parameters: Vec<String> = arguments(function).expect("it has nothing else").into_iter().map(Expr::to_string).collect();
+        let mut names = Names::default();
+        let result = parsed_expr(to);
+        _ = walk(&result, &mut names);
+        let repeats = names.all.iter().collect::<HashSet<_>>().len() < names.all.len();
+        ((function.name.to_string(), parameters.len()), Template { parameters, result, repeats })
+    }).collect()
+});
+
+/// The names of columns in an expression.
+#[derive(Default)]
+struct Names {
+    all: Vec<String>,
+}
+
+impl Visitor for Names {
+    type Break = ();
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+        self.all.extend(if let Expr::Identifier(name) = expr { Some(name.value.clone()) } else { None });
+        ControlFlow::Continue(())
+    }
+}
+
+/// The arguments of a function, if all of them are values.
+fn arguments(function: &Function) -> Option<Vec<&Expr>> {
+    let FunctionArguments::List(list) = &function.args else { return None };
+    list.args.iter().map(|argument| if let FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) = argument { Some(expr) } else { None }).collect()
+}
+
+/// `month`, `'month'` or `mm`.
+fn unit(expr: &Expr) -> Option<String> {
+    let name = match expr {
+        Expr::Identifier(name) if name.quote_style.is_none() => name.value.to_lowercase(),
+        expr => constant_text(expr)?.to_lowercase(),
+    };
+    let is_word = !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_lowercase() || byte == b'_');
+    is_word.then(|| UNITS.iter().find(|(other, _)| *other == name).map_or(name, |(_, unit)| unit.to_string()))
+}
+
+/// Whether a template is enough for it.
+fn is_simple(expr: &Expr) -> bool {
+    matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_) | Expr::Value(_) | Expr::Function(_) | Expr::Nested(_) | Expr::Subquery(_) | Expr::Cast { .. } | Expr::Case { .. } | Expr::TypedString(_))
+}
+
+/// Puts arguments into a template.
+struct Put<'a> {
+    parameters: &'a [String],
+    arguments: Vec<Expr>,
+    unit: Option<String>,
+}
+
+impl VisitorMut for Put<'_> {
+    type Break = ();
+
+    fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        match expr {
+            Expr::Identifier(name) if let Some(number) = self.parameters.iter().position(|parameter| *parameter == name.value) => *expr = self.arguments[number].clone(),
+            Expr::Value(ast::ValueWithSpan { value: Value::SingleQuotedString(text), .. }) if let Some(unit) = &self.unit => *text = text.replace("unit", unit),
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+impl Template {
+    fn applied(&self, call: &Function, arguments: Vec<&Expr>) -> Option<Expr> {
+        let has_unit = self.parameters.first().is_some_and(|name| name == "unit");
+        let unit = if has_unit { Some(unit(arguments[0])?) } else { None };
+        let arguments = arguments.into_iter().map(|argument| if is_simple(argument) { argument.clone() } else { Expr::Nested(Box::new(argument.clone())) }).collect();
+        let mut result = self.result.clone();
+        _ = walk_mut(&mut result, &mut Put { parameters: &self.parameters, arguments, unit });
+        let has_more = call.over.is_some() || call.filter.is_some() || !call.within_group.is_empty() || call.null_treatment.is_some() || matches!(&call.args, FunctionArguments::List(list) if list.duplicate_treatment.is_some() || !list.clauses.is_empty());
+        if has_more {
+            // `DISTINCT`, an order and so on stay for an aggregate, and make no sense for anything else.
+            let Expr::Function(new) = &mut result else { return None };
+            let (FunctionArguments::List(from), FunctionArguments::List(to)) = (&call.args, &mut new.args) else { return None };
+            (to.duplicate_treatment, to.clauses) = (from.duplicate_treatment, from.clauses.clone());
+            (new.over, new.filter, new.within_group, new.null_treatment) = (call.over.clone(), call.filter.clone(), call.within_group.clone(), call.null_treatment);
+        }
+        Some(result)
+    }
+}
+
+/// `decode(a, 1, 'x', 2, 'y', 'z')` is `CASE a WHEN 1 THEN 'x' WHEN 2 THEN 'y' ELSE 'z' END`, but null is the same as null.
+fn decoded(arguments: &[&Expr]) -> Expr {
+    let (value, rest) = (arguments[0], &arguments[1..]);
+    let is_constant = |expr: &Expr| matches!(expr, Expr::Value(value) if value.value != Value::Null);
+    let has_constants = rest.chunks_exact(2).all(|pair| is_constant(pair[0]));
+    let boxed = |expr: &Expr| Box::new(if is_simple(expr) { expr.clone() } else { Expr::Nested(Box::new(expr.clone())) });
+    let condition = |key: &Expr| if has_constants { key.clone() } else { Expr::IsNotDistinctFrom(boxed(value), boxed(key)) };
+    let mut result = parsed_expr("CASE a WHEN b THEN c END");
+    let Expr::Case { operand, conditions, else_result, .. } = &mut result else { unreachable!("it's a `CASE`") };
+    *operand = has_constants.then(|| Box::new(value.clone()));
+    *conditions = rest.chunks_exact(2).map(|pair| CaseWhen { condition: condition(pair[0]), result: pair[1].clone() }).collect();
+    *else_result = rest.chunks_exact(2).remainder().first().map(|otherwise| Box::new((*otherwise).clone()));
+    result
+}
+
+/// `date_format(day, '%i')` in MySQL is `strftime(day, '%M')`. `None` for formats of anybody else, such as `yyyy-MM`.
+fn in_format(arguments: &[&Expr]) -> Option<Expr> {
+    let format = constant_text(arguments[1]).filter(|format| format.contains('%'))?;
+    let (mut new, mut chars) = (String::new(), format.chars());
+    while let Some(char) = chars.next() {
+        match char {
+            '%' => match chars.next()? {
+                char if let Some((_, other)) = OF_MYSQL.iter().find(|(own, _)| *own == char) => new += other,
+                char @ ('Y' | 'y' | 'm' | 'd' | 'H' | 'I' | 'S' | 'f' | 'p' | 'j' | 'a' | 'b' | '%') => new.extend(['%', char]),
+                _ => return None,
+            },
+            char => new.push(char),
+        }
+    }
+    let mut call = parsed_expr("strftime(a, b)");
+    let format = Expr::value(Value::SingleQuotedString(new));
+    _ = walk_mut(&mut call, &mut Put { parameters: &["a".into(), "b".into()], arguments: vec![arguments[0].clone(), format], unit: None });
+    Some(call)
+}
+
+/// What takes the place of a call. With `copies`, it's one for which some arguments are needed several times, and otherwise one of the others.
+fn other(expr: &Expr, copies: bool) -> Option<Expr> {
+    let Expr::Function(function) = expr else { return None };
+    if let [ast::ObjectNamePart::Identifier(name)] = &function.name.0[..] && name.quote_style.is_none() {
+        let name = name.value.to_lowercase();
+        let arguments = arguments(function)?;
+        match (&name[..], arguments.len()) {
+            ("decode", 3..) => return copies.then(|| decoded(&arguments)),
+            ("date_format", 2) => return if copies { None } else { in_format(&arguments) },
+            // An order can also come after the brackets.
+            ("string_agg", 1..) if !function.within_group.is_empty() => {
+                let mut function = function.clone();
+                let keys = std::mem::take(&mut function.within_group);
+                let FunctionArguments::List(list) = &mut function.args else { return None };
+                list.clauses.push(FunctionArgumentClause::OrderBy(keys));
+                return Some(Expr::Function(function));
+            }
+            (_, count) => {
+                let new = TEMPLATES.get(&(name, count)).filter(|template| template.repeats == copies)?.applied(function, arguments)?;
+                return Some(new).filter(|new| new != expr);
+            }
+        }
+    }
+    None
+}
+
+/// Changes all of them in a query. Those that need copies of an argument come later, when calls of `random` have their numbers, so that all copies are the same.
+pub fn replace(query: &mut ast::Query, copies: bool) {
+    struct Find(bool);
+    impl Visitor for Find {
+        type Break = ();
+
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            if other(expr, self.0).is_some() { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+        }
+    }
+    if walk(query, &mut Find(copies)).is_break() {
+        _ = walk_mut(query, &mut Replace(copies));
+    }
+}
+
+struct Replace(bool);
+
+impl VisitorMut for Replace {
+    type Break = ();
+
+    /// Columns are still called as they were written.
+    fn pre_visit_select(&mut self, select: &mut ast::Select) -> ControlFlow<()> {
+        for item in &mut select.projection {
+            if let SelectItem::UnnamedExpr(expr) = item {
+                let before = expr.clone();
+                _ = walk_mut(expr, self);
+                if *expr != before {
+                    *item = SelectItem::ExprWithAlias { alias: Ident::with_quote('"', before.to_string()), expr: expr.clone() };
+                }
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        if let Some(new) = other(expr, self.0) {
+            *expr = new;
+        }
+        ControlFlow::Continue(())
+    }
+}

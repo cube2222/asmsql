@@ -27,7 +27,8 @@ fn typical() {
     let name = |file: &PathBuf| file.file_stem().unwrap().to_str().unwrap().to_string();
     files.retain(|file| name(file) != "tables" && only.as_ref().is_none_or(|only| name(file) == *only));
     assert!(!files.is_empty(), "there's no such file");
-    let tables = read_to_string(folder.join("tables.sql")).unwrap().replace(SEPARATOR, ";\n");
+    let tables = read_to_string(folder.join("tables.sql")).unwrap();
+    let tables: Vec<(&str, &str)> = tables.split(SEPARATOR).map(|table| (table.split(' ').nth(2).expect("it's `CREATE VIEW name`"), table)).collect();
     let engines = [1, options().threads].map(|threads| Engine::new(Options { threads, time_zone: Zone::utc(), ..options() }));
     let (mut wrong, mut count) = (vec![], 0);
     for file in files {
@@ -37,13 +38,15 @@ fn typical() {
             let end = lines.iter().rposition(|line| !is_comment(line)).expect("there's a query") + 1;
             let (sql, results) = (lines[..end].iter().filter(|line| !is_comment(line)).copied().collect::<Vec<_>>().join("\n"), &lines[end..]);
             assert!(!results.is_empty(), "`scripts/semantics/typical.py --write` has to store the result of {sql}");
+            // Only those that the query could need.
+            let views: String = tables.iter().filter(|(name, _)| sql.contains(name)).map(|(_, table)| format!("{table};\n")).collect();
             let mut expected: Vec<String> = results.iter().map(|line| line.trim_start_matches("--").trim_start().to_string()).collect();
             if !is_sorted(&sql) {
                 expected[1..].sort();
             }
             for (number, engine) in engines.iter().enumerate() {
                 let mut result = None;
-                let ran = engine.run_all(&format!("{tables};\n{sql}"), &Cancel::new(), |last| result = Some(last));
+                let ran = engine.run_all(&format!("{views}{sql}"), &Cancel::new(), |last| result = Some(last));
                 let ours = ran.map(|()| {
                     let result = result.expect("it returns something");
                     let rows = result.rows.iter().map(|row| row.map(|value| value.map_or("NULL".into(), |value| value.to_string())).collect::<Vec<_>>().join(" | "));

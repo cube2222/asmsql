@@ -211,10 +211,10 @@ fn from_texts() {
     check_queries(&queries, &[], 7, "UTC");
 
     let mut engine = engine();
-    let texts = ["1 day", "", "1h30m", "2 weeks", "P1DT12H", "3 10:20:30", "1 day, 2:03:04", "1.5 months", "26:00:00", "-1 year 2 mons ago", "300000000 years", "1 thing"];
+    let texts = ["1 day", "", "1h30m", "2 weeks", "P1DT12H", "3 10:20:30", "1 day, 2:03:04", "1.5 months", "26:00:00", "-1 year 2 mons ago", "300000000 years", "1 month - 1 day", "- 2:30 + 1 day", "1 day -", "1 thing"];
     engine.add("t", MemoryTable::new(vec![("s".into(), MemoryColumn::text(&texts.map(|text| Some(text).filter(|text| !text.is_empty()))))]));
     let read = |sql: &str| engine.query(sql).map(|result| result.rows.iter().map(|row| row.map(|value| value.map_or("NULL".into(), |value| value.to_string())).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>());
-    let expected = ["1 day", "NULL", "01:30:00", "14 days", "1 day 12:00:00", "3 days 10:20:30", "1 day 02:03:04", "1 month 15 days", "26:00:00", "10 months", "NULL", "NULL"];
+    let expected = ["1 day", "NULL", "01:30:00", "14 days", "1 day 12:00:00", "3 days 10:20:30", "1 day 02:03:04", "1 month 15 days", "26:00:00", "10 months", "NULL", "1 month -1 day", "1 day -02:30:00", "NULL", "NULL"];
     assert_eq!(read("SELECT TRY_CAST(s AS INTERVAL) FROM t").unwrap(), expected);
     assert_eq!(read("SELECT count(*) FROM t WHERE s LIKE '% day' AND s::INTERVAL = INTERVAL '24 hours'").unwrap(), ["1"]);
     let error = read("SELECT s::INTERVAL FROM t WHERE s LIKE '1 t%'").unwrap_err().to_string();

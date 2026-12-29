@@ -234,6 +234,8 @@ We follow RE2, as DuckDB does, with two exceptions: letters are about Unicode, a
 | The same, a group that matched nothing | - | `''` | Not tested | `''` |
 | `regexp_replace('aaa', 'a*', 'X', 'g')` | `XX` | `X` | `X` | `X` |
 | `regexp_count('aaa', 'a*')` | 2 | - | 1 | 1 |
+| `\m`, `\M`, `\y`, `\Y` | The start and the end of a word, both of them, and neither | Error | Error | As in PostgreSQL |
+| `\Z` | The end of the text | Error | Error | As in PostgreSQL |
 | `regexp_split_to_array('axxbc', 'x*')` | `a`, `b`, `c` | `a`, an empty text, `b`, `c` | - | `a`, `b`, `c` |
 | `substring(s FROM 'a(b)?')` | What the group matched, or the whole match without any group. Null if there's nothing | Error | Error | As in PostgreSQL |
 | `regexp_match(s, 'a(b)?')` | A list with the groups, where null is one that matched nothing. Null without a match | - | The same | The same |
@@ -255,6 +257,8 @@ We follow RE2, as DuckDB does, with two exceptions: letters are about Unicode, a
 | `'10000-02-29'::DATE` | Works | Works | **Error** | Works |
 | `'0044-03-15 (BC)'::DATE`, or with `BC` | Both | Only the first one | Error | Both |
 | Nanoseconds in Parquet files | - | Kept | Kept | Kept, as `TIMESTAMP_NS` |
+| `'20240131'::DATE` | Works | Error | Works | Works |
+| `'20240131 10:20'::TIMESTAMP` | Works | Error | Error | Works |
 | Nanoseconds cast to `DATE` or `TIMESTAMP` | - | Closest | Towards zero | Rounded down |
 
 - **`(a, b) OVERLAPS (c, d)`** is as in PostgreSQL, and the two others don't have it. The ends aren't a part of the periods, `b` can also be an interval, and `a` can be later than `b`.
@@ -788,6 +792,29 @@ Everybody reads an empty field in CSV as null, and also `""`.
 | Intervals in Parquet with a number from 2^31 on, which has no sign in the format | - | Negative | - | Like DuckDB |
 | Intervals with microseconds in Parquet | - | Cut to milliseconds | Error for all intervals | Like DuckDB, because the format has nothing smaller |
 | Texts that aren't valid UTF-8 in Parquet | - | - | - | The column is declared as bytes |
+
+## Names from other databases
+
+Functions of Oracle, SQL Server, MySQL, Snowflake, BigQuery and Spark that mean the same as one of ours have [a line each in a table](../crates/compiler/src/front_end/other_names.rs), such as `nvl`, `iif`, `dateadd`, `listagg` and `charindex`. Most of them mean the same everywhere. For these, we had to choose:
+
+| | What it means here | Others |
+|---|---|---|
+| `group_concat(a, b)` | `b` comes between the values, as in SQLite and DuckDB | MySQL puts `a` and `b` together, and has `SEPARATOR`, which we don't |
+| `listagg(a)` | Nothing comes between the values, as in Oracle, Snowflake and Redshift. Without any values, it's null | A comma in DuckDB. In Snowflake, it's an empty text without any values |
+| `date_format(day, '%i')` | MySQL's formats, where `%i` are the minutes and `%M` is the name of the month | DataFusion's are those of `strftime`, and Spark's are like `yyyy-MM`. The latter are an error here |
+| `datediff(a, b)` | Days from `b` to `a`, as in MySQL and Spark | - |
+| `datediff(day, a, b)` | How often a new day starts from `a` to `b`, as in SQL Server and Snowflake, and in weeks [as in DuckDB](#dates-and-timestamps) | - |
+| `add_months(day, 1)` | The last day of a month stays the last one, as in Oracle, [Snowflake](https://docs.snowflake.com/en/sql-reference/functions/add_months) and Redshift | In Spark, the 28th of February becomes the 28th of March [since version 3.0](https://spark.apache.org/docs/latest/sql-migration-guide.html) |
+| `date_sub(a, b)` | `a` minus an interval, or minus some days | With three arguments, DuckDB's function for whole units between two dates |
+| `split(a, b)` | `b` is a normal text. An empty `a` is a list with an empty text, as in DuckDB | A regular expression in Spark |
+| `isnull(a, b)` | `a`, or `b` if that's null, as in SQL Server | With a single argument, whether it's null, as in MySQL and Spark |
+| `decode(a, 1, 'x', 'y')` | A `CASE`, but null is the same as null, as in Oracle, Snowflake and Spark | With two arguments, it's about bytes in PostgreSQL and DuckDB. We don't have that |
+| `unix_timestamp(a)`, `from_unixtime(n)` | Whole seconds, in the time zone of the machine, as in Spark | MySQL keeps [fractions of a second](https://dev.mysql.com/doc/refman/8.4/en/date-and-time-functions.html) |
+
+- **Units don't need quotes,** so `datediff(day, a, b)`, `dateadd(month, 3, a)` and `date_trunc(month, a)` work, as in SQL Server and Snowflake. `yy`, `qq`, `mm`, `wk`, `dd`, `hh`, `mi` and `ss` are units there, too.
+- **`string_agg` and `listagg` can have their order in `WITHIN GROUP (ORDER BY ...)`.**
+- **`SELECT TOP 10`** from SQL Server and **`LIMIT 5, 10`** from MySQL work. The latter leaves out 5 rows first. `TOP` with `PERCENT` or `WITH TIES` doesn't.
+- **Left out:** `(+)` for outer joins, `FROM dual`, `CONNECT BY`, `MERGE`, `months_between`, and `to_number`, because PostgreSQL, Oracle and Snowflake disagree about what it does with texts that don't fit the format.
 
 ## They all agree
 

@@ -143,6 +143,14 @@ Papers, articles and documentation that we read and that influenced our thinking
 - [DuckDB on jemalloc](https://duckdb.org/docs/current/internals/jemalloc) (only excerpts). DuckDB's Linux builds use it by default. Part of why we [compared allocators](research/20261228-graviton.md#other-allocators).
 - **How others deal with files that nobody trusts,** all read by an agent, some of them only in parts, for the plan for a [safe Parquet reader](research/20261228-file-formats.md#parquet-files-that-nobody-trusts): the [security model](https://parquet.apache.org/docs/asf/security/) of the Parquet format, which is nearly our rule, those of [Arrow's C++ library](https://arrow.apache.org/docs/cpp/security.html), [DuckDB](https://duckdb.org/security) and [Rust's `arrow-rs`](https://github.com/apache/arrow-rs/blob/main/SECURITY.md), how [Arrow](https://arrow.apache.org/docs/developers/cpp/fuzzing.html) and [zstd](https://github.com/facebook/zstd/blob/dev/tests/fuzz/README.md) test with random files, and the [code of Google's Snappy](https://github.com/google/snappy/blob/1.2.2/snappy.cc).
 
+## SQL in other databases
+
+For [functions that they call differently](sql-semantics.md#names-from-other-databases). Only the parts about these functions.
+
+- MySQL's functions for [dates](https://dev.mysql.com/doc/refman/8.4/en/date-and-time-functions.html) and [aggregates](https://dev.mysql.com/doc/refman/8.4/en/aggregate-functions.html). The formats of `date_format`, and that a comma is between the values of `group_concat`.
+- Snowflake's [`add_months`](https://docs.snowflake.com/en/sql-reference/functions/add_months) and [`listagg`](https://docs.snowflake.com/en/sql-reference/functions/listagg). The last day of a month stays the last one, and nothing is between the values by default.
+- Spark's functions for [dates](https://spark.apache.org/docs/latest/api/sql/datetime-functions/) and [texts](https://spark.apache.org/docs/latest/api/sql/string-functions/), and its [migration guide](https://spark.apache.org/docs/latest/sql-migration-guide.html). `decode` treats null like any other value, `split` takes a regular expression, and `add_months` doesn't keep the last day since 3.0.
+
 ## Benchmarks
 
 - [SQLStorm: Taking Database Benchmarking into the LLM Era](http://www.vldb.org/pvldb/vol18/p4144-schmidt.pdf) (Schmidt et al., 2025, most of it). Thousands of queries, written by a language model. We [tried 304](benchmarks.md#on-queries-that-weve-never-seen), and they showed what our own benchmarks didn't.

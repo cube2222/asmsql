@@ -119,7 +119,8 @@ pub fn function(expr: &ast::Expr, name: &str, arguments: &[ast::Expr], scope: &m
         }
         ("date_add", [value, interval]) => match (day(expr, value, scope)?, intervals::timed(interval, scope)?) {
             (value, Timed::Interval(interval)) => Ok(moved(value, interval)),
-            _ => unsupported(expr),
+            // `date_add(day, 5)`
+            (day, Timed::Value(days)) => types::arithmetic(Arithmetic::Add, day, days),
         },
         ("last_day", [value]) => Ok(last_of_month(date(zones::local(day(expr, value, scope)?)))),
         ("dayname", [value]) => formats::word_of(Word::Weekday, Shape::default(), zones::local(day(expr, value, scope)?)),

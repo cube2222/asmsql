@@ -20,7 +20,7 @@ use super::{
     expression::{constant_text, is_aggregate},
     lists,
     star::{self, Expanded},
-    statement::{parsed, tokenized, with_syntax},
+    statement::{parsed, parsed_expr as expression},
     subqueries::Around,
     tables::TableScope,
     unsupported,
@@ -425,12 +425,6 @@ fn all_values(value: &Expr, table: TableFactor, next: &mut dyn FnMut() -> Locati
     let mut list = selected(next, from, vec![SelectItem::UnnamedExpr(expression("array_agg(value::VARCHAR ORDER BY value)"))]);
     select_of(&mut list).selection = Some(expression("value IS NOT NULL"));
     list
-}
-
-fn expression(sql: &str) -> Expr {
-    let SetExpr::Select(mut select) = *tokenized(&format!("SELECT {sql}")).and_then(with_syntax).expect("it's valid").body else { unreachable!("it's a `SELECT`") };
-    let Some(SelectItem::UnnamedExpr(expr)) = select.projection.pop() else { unreachable!("it has one item") };
-    expr
 }
 
 /// Whether some items still have to be replaced.

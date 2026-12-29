@@ -110,6 +110,11 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 - **`generate_series` in `SELECT` makes rows, as in PostgreSQL.** Before, it was a list there, as in DuckDB, which you had seen. But queries for PostgreSQL that make a row for each day are far more common. `range` still returns a list.
 - **The columns of a `PIVOT` are in the order of their values,** so 2 comes before 10. DuckDB sorts them as texts. There can be at most 2,000.
 - **`substring(x FROM '2')` is a pattern,** as in PostgreSQL, because the 2 is in quotes.
+- **68 names of functions from other databases work,** such as `nvl`, `iif`, `listagg` and `dateadd`, and so do `SELECT TOP 10` and `LIMIT 5, 10`. None of the three others has all of them. Where a name means different things, we take the one that most people know, and [the note on semantics](../sql-semantics.md) has a table:
+  - `group_concat(a, b)` has `b` between the values, as in SQLite and DuckDB. MySQL joins both.
+  - `listagg(a)` has nothing between the values, as in Oracle, Snowflake and Redshift. DuckDB has a comma.
+  - `date_format` takes MySQL's formats. Those of Spark, such as `yyyy-MM`, are an error.
+- **`'20240131'::DATE` works,** as in PostgreSQL and DataFusion. In DuckDB, it's an error.
 
 ## Waiting for Kuba
 

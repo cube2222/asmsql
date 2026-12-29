@@ -13,8 +13,8 @@ ones over time. If DuckDB doesn't always return the same itself, a different res
 Only open queries are plain files, in local/sqlstorm/open. All others are in an archive, so that nobody finds them by accident, such as with
 `grep`. Don't unpack it by hand.
 
-What DuckDB returned, and how long it took, is kept in local/sqlstorm/duckdb. Times only mean something if both ran on a quiet machine.
-Delete that folder to measure DuckDB again.
+What DuckDB returned, and how long it took, is kept in local/sqlstorm, with a folder for each number of cores and limit of memory. Times only mean something if both ran on a quiet
+machine. Delete the folder to measure DuckDB again.
 
 Both may use the same amount of memory for a query, 4 GB unless MEMORY says something else, and neither writes anything to disk.
 """
@@ -29,6 +29,7 @@ duckdb = repo / "local/tools/bin/duckdb"
 folders = {"tpch": "tpch/tables", "tpcds": "tpcds/export", "job": "job"}
 SECONDS, MOST_ROWS = 5, 100_000
 MEMORY = int(os.environ.get("MEMORY", 4))
+kept_results = home / f"duckdb-{os.cpu_count()}-cores-{MEMORY}-GB"
 # `string_agg` can return texts of any length.
 csv.field_size_limit(sys.maxsize)
 
@@ -109,7 +110,7 @@ class DuckDB:
             self.process = None
 
     def run(self, number, sql, keep):
-        kept = home / "duckdb" / self.name / f"{number}.json.gz"
+        kept = kept_results / self.name / f"{number}.json.gz"
         if keep and kept.exists():
             return json.loads(gzip.decompress(kept.read_bytes()))
         if not self.process:
@@ -250,7 +251,7 @@ def run_both(name, queries, folder, keep=True):
 def report(found):
     """Returns the queries that have to be opened."""
     both = lambda part: [entry for entry in part if entry["status"] == "ok" and entry.get("duckdb")]
-    print("| | Tried | Run | Compared with DuckDB | On average | Slower | Over 1.5x slower | Ours | DuckDB |\n|---|---|---|---|---|---|---|---|---|")
+    print("| | Tried | Run | Compared with DuckDB | On average | Slower | Over 1.5x slower | Over 3x slower | Ours | DuckDB |\n|---|---|---|---|---|---|---|---|---|---|")
     parts = [(name, [e for e in found if e["set"] == name]) for name in folders]
     parts += [("**Open part**", [e for e in found if is_open(e["name"])]), ("**Closed part**", [e for e in found if not is_open(e["name"])]), ("**All**", found)]
     for name, part in parts:
@@ -259,13 +260,14 @@ def report(found):
         faster = [max(e["duckdb"], 1) / max(e["ms"], 1) for e in pairs]
         if pairs:
             share = lambda limit: f"{100 * sum(f < limit for f in faster) / len(faster):.0f}%"
-            print(f"| {name} | {len(part)} | {sum(e['status'] == 'ok' for e in part)} | {len(pairs)} | {statistics.geometric_mean(faster):.2f}x faster | {share(0.95)} | {share(1 / 1.5)} | {sum(e['ms'] for e in pairs) / 1000:.1f} s | {sum(e['duckdb'] for e in pairs) / 1000:.1f} s |")
+            print(f"| {name} | {len(part)} | {sum(e['status'] == 'ok' for e in part)} | {len(pairs)} | {statistics.geometric_mean(faster):.2f}x faster | {share(0.95)} | {share(1 / 1.5)} | {sum(f < 1 / 3 for f in faster)} | {sum(e['ms'] for e in pairs) / 1000:.1f} s | {sum(e['duckdb'] for e in pairs) / 1000:.1f} s |")
     print("\nWhat doesn't run:")
     for what, times in Counter(reason(e["rest"]) for e in found if e["status"] == "error").most_common(15):
         print(f"  {times:5}  {what}")
     only = [e for e in found if e["status"] == "ok" and not e.get("duckdb")]
     slow = [e for e in found if e["status"] == "slow" and e.get("duckdb")]
     print(f"\nOnly we have a result: {len(only)}. In DuckDB: " + (", ".join(f"{what} ({times})" for what, times in Counter(kind(e["why"]) for e in only).most_common()) or "nothing"))
+    print(f"Neither finishes within the time: {sum(e['status'] == 'slow' and not e.get('duckdb') for e in found)}.")
     print(f"Only DuckDB finishes within the time: {len(slow)}. The same result: {sum(e.get('same') is True for e in found)}. Can't tell, because of a limit, or because DuckDB doesn't always return the same either: {sum('same' in e and e['same'] is None for e in found)}")
     wrong = [(e["name"], "another result") for e in found if e.get("same") is False]
     wrong += [(e["name"], "panic") for e in found if e["status"] == "panic"]

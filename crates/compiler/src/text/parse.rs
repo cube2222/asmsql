@@ -85,6 +85,11 @@ pub unsafe fn error_at(address: u64) -> Error {
 /// goes away from 0. A time zone changes a timestamp to UTC, and without one, it's in the zone of the type. If it becomes a date, that's the one that is written there.
 pub fn parse(text: &[u8], ty: Type) -> Option<i64> {
     let text = text.trim_ascii();
+    let has_day = matches!(ty, Type::Date | Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_));
+    if has_day && let Some((day, rest)) = text.split_at_checked(8) && day.iter().all(u8::is_ascii_digit) && rest.first().is_none_or(|byte| b" T".contains(byte)) {
+        // `20240131`, as in PostgreSQL. No other date starts like that.
+        return parse(&[&day[..4], b"-", &day[4..6], b"-", &day[6..], rest].concat(), ty);
+    }
     let readable = || str::from_utf8(text).ok();
     let value = match ty {
         Type::Time | Type::TimeNs => {

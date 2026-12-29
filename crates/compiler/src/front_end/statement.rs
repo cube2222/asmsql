@@ -124,7 +124,7 @@ impl Dialect for QueryDialect {
             Token::Mul | Token::Div | Token::DuckIntDiv | Token::Mod => Some(Ok(of_sign - 1)),
             Token::Ampersand | Token::Pipe | Token::Sharp | Token::ShiftLeft | Token::ShiftRight => Some(Ok(self.of_bits())),
             // The others from PostgreSQL about JSON, such as `@>`, are next to `||`.
-            Token::StringConcat | Token::AtArrow | Token::ArrowAt | Token::Question | Token::QuestionPipe | Token::QuestionAnd => Some(Ok(self.of_bits() - 1)),
+            Token::StringConcat | Token::HashMinus | Token::AtQuestion | Token::AtAt | Token::AtArrow | Token::ArrowAt | Token::Question | Token::QuestionPipe | Token::QuestionAnd => Some(Ok(self.of_bits() - 1)),
             // It's only between a key and a value, as in `json_object('a': 1)`.
             Token::Colon => Some(Ok(self.prec_unknown())),
             Token::Tilde | Token::TildeAsterisk | Token::ExclamationMarkTilde | Token::ExclamationMarkTildeAsterisk

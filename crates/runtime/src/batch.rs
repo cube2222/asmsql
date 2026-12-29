@@ -434,7 +434,7 @@ impl<'a> Filters<'a> {
 /// Roughly how many nanoseconds it takes to read a value, only for the first few batches.
 fn guess(column: &PipelineColumn) -> f64 {
     match (&column.function, column.comparison) {
-        _ if let Some(made) = &column.made => if matches!(made.how, MadeOf::Function(RowFunction::Regex(_))) { 100.0 } else { 10.0 },
+        _ if let Some(made) = &column.made => if matches!(made.how, MadeOf::Function(RowFunction::Regex(_) | RowFunction::Json(_))) { 100.0 } else { 10.0 },
         (Some(TextFunction::Like(_)), _) => 10.0,
         (Some(TextFunction::Regex(_)), _) => 30.0,
         (Some(_), _) | (_, Some(_)) => 4.0,
@@ -1023,7 +1023,7 @@ impl<'a> Batch<'a> {
         } else if let MadeOf::Function(of_row) = &made.how {
             let strings = of_row.work_size(&arguments[..count * width]);
             if strings > LONGEST_TEXT && of_row.is_too_long(&arguments[..count * width]) {
-                return Err(Error::ListTooLong);
+                return Err(if matches!(of_row, RowFunction::Json(_)) { Error::TextTooLong } else { Error::ListTooLong });
             }
             let mut work = work.reserve(WorkSize { strings, ..WorkSize::default() }, self.filters.functions.memory);
             let kernel = unsafe { function.get_or_init(|| compile(|| of_row.generate())).function::<RowFn>() };

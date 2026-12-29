@@ -60,3 +60,20 @@ SELECT count(*), min(id), max(id) FROM events WHERE items @> '[{"mode": "MAIL"}]
 SELECT n_regionkey, json_group_array(n ORDER BY n_nationkey) FROM (SELECT n_nationkey, n_regionkey, n_name FROM nation) n GROUP BY n_regionkey ORDER BY n_regionkey
 ;
 SELECT r_name, (SELECT to_json(list(n_name ORDER BY n_name)) FROM nation WHERE n_regionkey = r_regionkey) AS nations, to_json({'key': r_regionkey, 'name': r_name}) AS region FROM region ORDER BY r_name
+;
+-- DuckDB: unnest(e.items) → unnest(e.items::JSON[])
+SELECT e.id, ARRAY(SELECT i->>'mode' FROM unnest(e.items) AS u(i) WHERE (i->>'quantity')::INT > 25 ORDER BY (i->>'price')::DOUBLE DESC) AS modes FROM events e WHERE e.id < 3000
+;
+SELECT c_custkey, ARRAY(SELECT o_orderkey FROM orders WHERE o_custkey = c_custkey ORDER BY o_orderdate DESC, o_orderkey LIMIT 3) AS latest FROM customer WHERE c_custkey < 500 ORDER BY c_custkey
+;
+SELECT o_custkey, string_agg(o_orderstatus, ''), first(o_orderkey) FROM (SELECT * FROM orders ORDER BY o_orderdate, o_orderkey) WHERE o_custkey < 300 GROUP BY o_custkey
+;
+-- DuckDB: (customer - 'name') || jsonb_build_object → json_merge_patch(json_remove(customer, '$.name'), json_object
+-- DuckDB: 0)) FROM → 0))) FROM
+SELECT id, (customer - 'name') || jsonb_build_object('id', id, 'items', coalesce(json_array_length(items), 0)) FROM events WHERE id < 2000
+;
+-- DuckDB: jsonb_set(customer, '{nation}', to_jsonb → json_set(customer, '$.nation', to_json
+SELECT jsonb_set(customer, '{nation}', to_jsonb(upper(customer->>'nation')))->>'nation' AS nation, count(*) FROM events GROUP BY nation ORDER BY nation
+;
+-- DuckDB: items @? '$[*] ? (@.mode == "MAIL" && @.quantity > 45)' → len(list_filter(items::JSON[], lambda i: i->>'mode' = 'MAIL' AND (i->>'quantity')::INT > 45)) > 0
+SELECT count(*), max(id) FROM events WHERE items @? '$[*] ? (@.mode == "MAIL" && @.quantity > 45)'

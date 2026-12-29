@@ -290,6 +290,44 @@ What if a query compares a field with a number, but a row has something else in 
 
 **Never measured:** how much memory queries over JSON values take, and such values in files on S3.
 
+## Several values in JSON
+
+Paths such as `$.items[*].price`, rows from arrays, and functions that change values. The data is a file with 600,000 events and 150 MB, in `local/experiments/json_arrays/`. All of it was measured on a Graviton5 with 8 cores while other jobs ran. (2026-12-28 and 2026-12-29)
+
+**Rows from arrays,** with `unnest(items)`, in ms:
+
+| | DuckDB | Ours |
+|---|---|---|
+| Count and sum by a field of the items | 316 | 78 |
+| Count by tag | 153 | 38 |
+| Events with more than 3 items | 242 | 27 |
+| Events whose first item has some name | 253 | 23 |
+
+- **Everything becomes `unnest`.** `jsonb_to_recordset`, `JSON_TABLE` and `json_each` are subqueries over it, such as `LATERAL (SELECT i->>'a' AS a FROM unnest(t.items) AS u (i))`. (`front_end/json_table.rs`)
+- **Such a subquery has to be a part of the join.** It only calculates something for each value, so it's `unnest` itself with other columns. If its rows are made first and then joined with the ones that they came from, it takes three times as long: 201 instead of 64 ms.
+- **Reading each item several times is what's left:** finding `items` in each line takes 16 ms, a row for each item another 17, and two of its fields 17 more. There's a [plan](../workdocs/json-arrays.md) for that.
+
+**Making JSON is putting texts together,** which generated code already does well: `json_object('a', x)` is `'{"a":' || x || '}'`. Only strings need a kernel, for their escapes.
+
+**In plain Rust so far,** one row after the other:
+
+- Functions that change values, such as `jsonb_set`, `||` and `json_merge_patch`. (`text/json/change.rs`)
+- Paths with `..` or a condition, such as `$[*] ? (@.price > 10)`. (`text/json/condition.rs`)
+
+CPU time in ms for whole queries over the events, and in brackets, how much of that is only for reading the values:
+
+| | DuckDB | Ours |
+|---|---|---|
+| `jsonb_set` of a number in an object | 863 (827) | 252 (76) |
+| Without a key | 814 (827) | 226 (76) |
+| `json_merge_patch` with a new key | 875 (827) | 420 (76) |
+| `json_strip_nulls` of all items | 974 (831) | 585 (95) |
+| Events with an item, `? (@.price > 90)` | 860 | **1,094** (134) |
+
+So the queries are faster because we read the file faster, but the functions themselves are slower than DuckDB's: 0.3 to 1 µs for each value, and 1.9 µs for the items of an event in a condition. Most of that is probably asking for memory, which isn't measured.
+
+A kernel could note where the changed part starts and ends, as `find.rs` does already, and then copy the three pieces. That's most of the work for `jsonb_set`, `-` and `#-` with a constant path.
+
 ## Faster builds
 
 **What helped,** in CPU time for the `compiler` library (2026-12-25): compiling the walk over the syntax tree only once took it from 139 to 109 s. Before, each of our visitors had its own copy, together 63% of the machine code. Less debug info and only 4 parts for each crate took it to 65 s.

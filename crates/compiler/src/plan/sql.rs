@@ -91,6 +91,10 @@ impl Expr {
                     _ => unreachable!("they have values"),
                 }
             }
+            ExprKind::OfRow { function: RowFunction::Json(change), values } => match change.name() {
+                Ok(name) => function(name, values),
+                Err(sign) => format!("{} {sign} {}", values[0].within(column), values[1].within(column)),
+            },
             ExprKind::OfRow { function: of, values } => function(&name_of(of), values),
             ExprKind::EachValue { list, value } => format!("[{} for x in {}]", value.sql(&|_| "x".into()), of(list)),
             ExprKind::Place => "the place in the table".into(),

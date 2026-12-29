@@ -12,8 +12,10 @@
 //!
 //! `find.rs` has the kernel, `collect.rs` what it does for several values, `check.rs` the one that checks whether a text is JSON at all, and `parse.rs` simple versions of both.
 
+pub mod change;
 mod check;
 mod collect;
+mod condition;
 mod contains;
 mod convert;
 mod find;
@@ -23,7 +25,9 @@ pub mod string;
 use super::{Text, TextWork, WorkSize};
 use crate::{Type, lines::Converter};
 use std::{fmt, ops::Range, sync::Arc};
+pub use change::{JsonChange, Path};
 pub use check::kernel as check_kernel;
+pub use condition::Filter;
 pub use contains::Contains;
 pub use find::{InLine, MOST_TOGETHER, kernel as find_kernel};
 pub use parse::is_valid;
@@ -39,12 +43,24 @@ pub enum Step {
     Values(Shape),
     /// The value itself and everything in it. What's less deep comes first, as in DuckDB.
     Everything,
+    /// The value itself if a condition is true, or the values of an array for which it is.
+    Filter(Arc<Filter>),
 }
 
 impl Step {
     /// Whether it can lead to any number of values.
     fn is_several(&self) -> bool {
-        matches!(self, Step::Values(_) | Step::Everything)
+        matches!(self, Step::Values(_) | Step::Everything | Step::Filter(_))
+    }
+
+    /// Whether only the simple version can do it.
+    fn has_no_kernel(&self) -> bool {
+        matches!(self, Step::Everything | Step::Filter(_))
+    }
+
+    /// Whether it needs the value where the whole path starts.
+    fn is_about_start(&self) -> bool {
+        matches!(self, Step::Filter(filter) if filter.is_about_start())
     }
 }
 
@@ -144,10 +160,11 @@ impl JsonFunction {
         matches!(self.ty(), Type::List(_))
     }
 
-    /// Applies another function to the result of this one, which has to be JSON.
-    pub fn then(&self, other: &JsonFunction) -> JsonFunction {
+    /// Both functions together, if the other one takes the result of this one, which has to be JSON. `None` if it needs to know where that starts.
+    pub fn then(&self, other: &JsonFunction) -> Option<JsonFunction> {
         debug_assert_eq!(self.form, Form::Json);
-        JsonFunction { path: self.path.iter().chain(&*other.path).cloned().collect(), form: other.form }
+        let is_about_start = !self.path.is_empty() && other.path.iter().any(Step::is_about_start);
+        (!is_about_start).then(|| JsonFunction { path: self.path.iter().chain(&*other.path).cloned().collect(), form: other.form })
     }
 
     /// A simple version, for tests, constants, and texts that are written in an unusual way.
@@ -239,6 +256,7 @@ impl JsonFunction {
                 Step::Values(Shape::Array) => format!("{arrow}'$[*]'"),
                 Step::Values(_) => format!("{arrow}'$.*'"),
                 Step::Everything => format!("{arrow}'$..'"),
+                Step::Filter(filter) => format!("{arrow}'$ ? ({})'", filter.text()),
             }
         };
         self.path.iter().enumerate().map(step).collect()
@@ -253,6 +271,7 @@ impl fmt::Debug for JsonFunction {
             Step::Position(position) => write!(f, "[{position}]"),
             Step::Values(shape) => write!(f, "[* of {shape:?}]"),
             Step::Everything => write!(f, ".."),
+            Step::Filter(filter) => write!(f, " {filter:?}"),
         })
     }
 }
@@ -263,14 +282,27 @@ impl fmt::Debug for JsonFunction {
 /// $[*]  $.*        all values of an array, and of an object
 /// $..a  $..[0]     the same as $.a or $[0], but for the value and everything in it
 /// $..*  $.**       everything in it
+/// $ ? (@.a > 1)    the ones for which a condition is true, see [`Filter`]
 /// ```
+///
+/// PostgreSQL writes `[last]` and `[last - 1]` instead of a negative number.
 ///
 /// The error says what's wrong with it.
 pub fn path(text: &str) -> Result<Vec<Step>, String> {
-    let mut rest = text.strip_prefix('$').ok_or("it doesn't start with `$`")?;
-    let mut steps = vec![];
+    let rest = text.strip_prefix('$').ok_or("it doesn't start with `$`")?;
+    let (steps, rest) = steps(rest, false)?;
+    if rest.is_empty() { Ok(steps) } else { Err(format!("`{rest}` doesn't start with `.` or `[`")) }
+}
+
+/// All steps at the start of a text, and what comes after them. `in_condition`, a key without quotes can only have letters and digits.
+fn steps(text: &str, in_condition: bool) -> Result<(Vec<Step>, &str), String> {
+    let (mut rest, mut steps) = (text, vec![]);
     while !rest.is_empty() {
-        if let Some(after) = rest.strip_prefix("..*").or_else(|| rest.strip_prefix(".**")) {
+        if let Some(after) = rest.trim_start().strip_prefix('?') {
+            let (filter, after) = Filter::read(after)?;
+            steps.push(Step::Filter(filter.into()));
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("..*").or_else(|| rest.strip_prefix(".**")) {
             // Before another step, the value itself counts as well.
             steps.push(Step::Everything);
             steps.extend(after.is_empty().then_some(Step::Values(Shape::Either)));
@@ -279,7 +311,7 @@ pub fn path(text: &str) -> Result<Vec<Step>, String> {
             steps.push(Step::Everything);
             // A key only has a single point in front of it.
             rest = if after.starts_with('[') { after } else { &rest[1..] };
-        } else if let Some(after) = rest.strip_prefix(".*").filter(|after| after.is_empty() || after.starts_with(['.', '['])) {
+        } else if let Some(after) = rest.strip_prefix(".*").filter(|after| in_condition || after.is_empty() || after.starts_with(['.', '[']) || start_of_filter(after) == Some(0)) {
             steps.push(Step::Values(Shape::Object));
             rest = after;
         } else if let Some(after) = rest.strip_prefix("[*]") {
@@ -289,9 +321,13 @@ pub fn path(text: &str) -> Result<Vec<Step>, String> {
             let (key, after) = if let Some(quoted) = key.strip_prefix('"') {
                 quoted_key(quoted).ok_or("a key has no closing quote")?
             } else {
-                let end = key.find(['.', '[']).unwrap_or(key.len());
+                let end = if in_condition { key.find(|char| !condition::is_in_name(char)) } else { key.find(['.', '[']) }.unwrap_or(key.len());
+                let end = start_of_filter(&key[..end]).unwrap_or(end);
                 (key[..end].to_string(), &key[end..])
             };
+            if in_condition && after.starts_with('(') {
+                return Err(format!("methods such as `{key}()` aren't supported"));
+            }
             match &key[..] {
                 "" if !rest.starts_with(".\"") => return Err("a key is missing after `.`".into()),
                 _ => steps.push(Step::Key(key.into())),
@@ -301,13 +337,21 @@ pub fn path(text: &str) -> Result<Vec<Step>, String> {
             let (position, after) = position.split_once(']').ok_or("`]` is missing")?;
             // The number of values is `#`, so there's only something at a place before that.
             let number = position.strip_prefix('#').filter(|number| number.starts_with('-')).unwrap_or(position);
-            steps.push(self::position(number.parse().map_err(|_| format!("`{position}` isn't a position"))?));
+            let from_last = position.strip_prefix("last").and_then(|before| if before.is_empty() { Some(0) } else { before.trim().strip_prefix('-')?.trim().parse::<u32>().ok() });
+            let number = from_last.map(|before| -1 - before as i64).or_else(|| number.parse().ok());
+            steps.push(self::position(number.ok_or_else(|| format!("`{position}` isn't a position"))?));
             rest = after;
         } else {
-            return Err(format!("`{rest}` doesn't start with `.` or `[`"));
+            break;
         }
     }
-    Ok(steps)
+    Ok((steps, rest))
+}
+
+/// Where a condition starts after a key without quotes, as in `$.a ? (@ > 1)`. Unlike a question mark in a key, it has a parenthesis.
+fn start_of_filter(text: &str) -> Option<usize> {
+    let start = text.match_indices('?').map(|(at, _)| at).find(|at| text[at + 1..].trim_start().starts_with('('))?;
+    Some(text[..start].trim_end().len())
 }
 
 /// No array has more values, so all larger ones mean the same.

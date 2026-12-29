@@ -1,6 +1,6 @@
 //! Turns expressions in SQL into typed ones.
 
-use super::{Columns, Output, best_rows::{self, Which}, days, grouping::Keys, integers, intervals, json, level::Level, lists, making_json, outside::is_name, pairs, quantiles::{self, Quantiles}, series::Series, sort_key, star::Star, subqueries::{self, Around}, tables::TableScope, types, unnest, unsigned, unsupported, windows, zones};
+use super::{Columns, Output, best_rows::{self, Which}, changing_json, days, grouping::Keys, integers, intervals, json, level::Level, lists, making_json, outside::is_name, pairs, quantiles::{self, Quantiles}, series::Series, sort_key, star::Star, subqueries::{self, Around}, tables::TableScope, types, unnest, unsigned, unsupported, windows, zones};
 use crate::{
     Aggregate, Arithmetic, CalculatedLike, CalculatedRegex, Case, Comparison, ConstantText, Error, Expr, ExprKind, FloatFunction, Regex, Result, RowFunction, SortKey, Spread, TextFunction, TextOfRows, Trim, Type, json_values::{Form, Shape}, parse_text,
     text::cannot_convert,
@@ -405,6 +405,9 @@ fn binary(expr: &ast::Expr, left: &ast::Expr, op: &BinaryOperator, right: &ast::
         BinaryOperator::LongArrow => return json::access(expr, left, right, Form::Text, scope),
         BinaryOperator::HashArrow => return json::at_keys(expr, left, std::slice::from_ref(right), Form::Json, scope),
         BinaryOperator::HashLongArrow => return json::at_keys(expr, left, std::slice::from_ref(right), Form::Text, scope),
+        BinaryOperator::HashMinus => return changing_json::without_path(expr, left, right, scope),
+        BinaryOperator::AtQuestion => return json::exists(expr, left, right, scope),
+        BinaryOperator::AtAt => return json::matches(expr, left, right, scope),
         BinaryOperator::AtArrow => return json::contains_at_top(expr, left, right, scope),
         BinaryOperator::ArrowAt => return json::contains_at_top(expr, right, left, scope),
         BinaryOperator::Question | BinaryOperator::QuestionPipe => return json::has_keys(expr, left, right, false, scope),
@@ -418,8 +421,8 @@ fn binary(expr: &ast::Expr, left: &ast::Expr, op: &BinaryOperator, right: &ast::
         BinaryOperator::StringConcat => {
             let sides = [expression(left, scope)?, expression(right, scope)?];
             let is_list = sides.iter().any(|side| lists::values_of(side.ty).is_some());
-            if sides.iter().all(|side| side.ty == Type::Json) {
-                return unsupported(format!("`{expr}`, because it merges both in PostgreSQL, and puts their texts together in DuckDB. For the second one, cast them to `VARCHAR`"));
+            if let Some(joined) = changing_json::join(&sides[0], &sides[1]) {
+                return Ok(joined);
             }
             let [first, second] = sides;
             return match is_list {
@@ -645,6 +648,7 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
         ("json_query", [value, path]) => json::access(expr, value, path, Form::Json, scope),
         ("json_extract", [value, path]) => json::access(expr, value, path, Form::Json, scope),
         ("json_extract_string", [value, path]) => json::access(expr, value, path, Form::Text, scope),
+        _ if name.starts_with("json") && let Some(result) = changing_json::function(expr, &name, &arguments, scope) => result,
         _ if let Some(function) = name.strip_prefix("jsonb_").or_else(|| name.strip_prefix("json_")) && let Some(result) = json::of_postgres(expr, function, &arguments, scope) => result,
         ("abs", [value]) => types::absolute(expression(value, scope)?),
         ("xor", [left, right]) => integers::of_bits(Arithmetic::Xor, expression(left, scope)?, expression(right, scope)?),

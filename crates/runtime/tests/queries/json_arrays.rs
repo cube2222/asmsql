@@ -245,6 +245,18 @@ fn operators_of_postgres() {
         ("jsonb_path_query_first('{\"a\": [1, 2]}', '$.x')", "NULL"),
         ("jsonb_path_query_array(NULL, '$.x')", "NULL"),
         ("jsonb_path_exists('{\"a\": [1, 2]}', '$.a[*]')", "true"),
+        ("jsonb_path_exists('{\"a\": [1, 2]}', '$.a[*] ? (@ > 2)')", "false"),
+        ("'{\"a\": [1, 2]}'::JSONB @? '$.a[*] ? (@ > 1)'", "true"),
+        ("'{\"a\": [1, 2]}'::JSONB @? '$.a[*] ? (@ > 1)' = false", "false"),
+        ("'{\"a\": [1, 2]}'::JSONB @@ '$.a[*] > 1'", "true"),
+        ("'{\"a\": [1, 2]}'::JSONB @@ '$.a[*] > 2 || $.b == 1'", "false"),
+        ("'[]'::JSONB @@ '$ == 1'", "false"),
+        ("'{\"a\": \"x\"}'::JSONB @@ '$.a > 2'", "NULL"),
+        ("NULL::JSONB @@ '$.a > 2'", "NULL"),
+        ("jsonb_path_match('{\"a\": {\"b\": 7}}', 'exists($.a ? (@.b == 7))')", "true"),
+        ("jsonb_path_query_first('{\"a\": [{\"n\": 5, \"s\": \"x\"}, {\"n\": 6, \"s\": \"y\"}]}', '$.a[*] ? (@.n > 5).s')", "\"y\""),
+        // Here, `$` is the value of the column, and not what the first path leads to.
+        ("jsonb_path_query_first('{\"a\": {\"b\": [1, 2], \"m\": 1}, \"m\": 0}'::JSONB->'a', '$.b[*] ? (@ > $.m)')", "2"),
     ];
     // Without spaces, as we write it.
     let written = [
@@ -262,17 +274,100 @@ fn operators_of_postgres() {
         ("SELECT id, tags ? 'x', of ? 'la', of ?| ARRAY['items', 'la'], of ?& ARRAY['items', 'k'] FROM t", "1 true true true false; 2 false false false false; 3 NULL NULL NULL NULL; 4 NULL NULL NULL NULL; 5 true false true true"),
         ("SELECT id, items IS JSON ARRAY, of IS JSON ARRAY FROM t", "1 true false; 2 true false; 3 NULL NULL; 4 NULL NULL; 5 true false"),
         ("SELECT id, s FROM t, jsonb_path_query(items, '$[*].sku') AS s", "1 \"a\"; 1 \"b\"; 1 null; 5 \"c\""),
+        ("SELECT id, s FROM t, jsonb_path_query(items, '$[*] ? (@.sku == \"b\" || @.n == 4).n') AS s", "1 \"3\"; 5 4"),
+        ("SELECT id FROM t WHERE items @? '$[*] ? (@.n == $[0].n)'", "1"),
+        ("SELECT id FROM t WHERE tags @@ '$ like_regex \"^y\"' OR of @@ '$.k.k == 2'", "1; 5"),
         ("SELECT jsonb_path_query(items, '$[0].sku') FROM t", "\"a\""),
         // A path of DuckDB. For `->`, it's a key, as in PostgreSQL.
         ("SELECT json_extract('{\"a\": [5, {\"b/c\": 6}]}', '/a/1/b~1c'), json_extract_string('{\"a\": [5]}', '/a/0'), json_exists('{\"a\": 1}', '/a'), '{\"/a\": 1}'::JSON->'/a', '{\"a\": 1}'::JSON->'/a'", "6 5 true 1 NULL"),
     ]);
     check_errors_of(&engine, &[
-        ("SELECT jsonb_path_exists('[1]', '$[*] ? (@ > 1)')", "the path"),
+        ("SELECT jsonb_path_exists('[1]', '$[*] ? (@.size() > 1)')", "methods such as `size()` aren't supported"),
+        ("SELECT '[1]'::JSONB @@ '$[*]'", "there's no comparison"),
         ("SELECT '[1]'::JSONB @> x FROM (VALUES ('1')) t(x)", "it can only look for a constant"),
-        ("SELECT '[1]'::JSONB || '[2]'::JSONB", "because it merges both in PostgreSQL"),
         ("SELECT [1, 2] @> '1'", "it's about INTEGER[] and not JSON"),
         ("SELECT '[1]'::JSONB ? x FROM (VALUES ('1')) t(x)", "it can only look for constants"),
         ("SELECT '{\"a\": 1}' IS JSON WITH UNIQUE KEYS", "not supported"),
+    ]);
+}
+
+/// Operators and functions that change values. Apart from spaces, the results are the ones of PostgreSQL or DuckDB.
+#[test]
+fn changing() {
+    let of_postgres = [
+        ("'{\"a\": 1, \"b\": 2}'::JSONB || '{\"b\": 3, \"c\": 4}'::JSONB", "{\"a\":1,\"b\":3,\"c\":4}"),
+        ("'{\"a\": 1}'::JSONB || '{\"b\": [2, 3]}'", "{\"a\":1,\"b\":[2,3]}"),
+        ("'[1, 2]'::JSONB || '5'::JSONB", "[1,2,5]"),
+        ("'[1, 2]'::JSONB || NULL::JSONB", "NULL"),
+        ("'{\"a\": 1, \"b\": 2}'::JSONB - 'a'", "{\"b\":2}"),
+        ("'{\"a\": 1, \"b\": 2, \"c\": 3}'::JSONB - 'a' - 'c'", "{\"b\":2}"),
+        ("'{\"a\": 1, \"b\": 2, \"c\": 3}'::JSONB - ARRAY['a', 'x', 'c']", "{\"b\":2}"),
+        ("'[\"a\", \"b\", \"a\"]'::JSONB - 'a'", "[\"b\"]"),
+        ("'[\"a\", \"b\", \"c\"]'::JSONB - 1", "[\"a\",\"c\"]"),
+        ("'[\"a\", \"b\", \"c\"]'::JSONB - (-1)", "[\"a\",\"b\"]"),
+        ("'[\"a\"]'::JSONB - NULL", "NULL"),
+        ("'{\"a\": {\"b\": [1, 2, 3]}}'::JSONB #- '{a,b,1}'", "{\"a\":{\"b\":[1,3]}}"),
+        ("'{\"a\": {\"b\": 1, \"1\": 2}}'::JSONB #- ARRAY['a', '1']", "{\"a\":{\"b\":1}}"),
+        ("'{\"a\": {\"b\": 1}}'::JSONB #- '{a,b}' || '{\"c\": 2}'", "{\"a\":{},\"c\":2}"),
+        ("jsonb_set('{\"a\": 1}', '{a}', '2')", "{\"a\":2}"),
+        ("jsonb_set('{\"a\": 1}', '{b}', '\"x\"', false)", "{\"a\":1}"),
+        ("jsonb_set('{\"a\": 1}', '{b}', to_jsonb('x'::TEXT), true)", "{\"a\":1,\"b\":\"x\"}"),
+        ("jsonb_set('{\"a\": 1}', '{a}', NULL)", "NULL"),
+        ("jsonb_set('{\"a\": [1, 2]}', ARRAY['a', '-1'], jsonb_build_object('n', 1 + 1))", "{\"a\":[1,{\"n\":2}]}"),
+        ("jsonb_insert('{\"a\": [0, 1]}', '{a,1}', '\"new\"')", "{\"a\":[0,\"new\",1]}"),
+        ("jsonb_insert('{\"a\": [0, 1]}', '{a,1}', '\"new\"', true)", "{\"a\":[0,1,\"new\"]}"),
+        ("jsonb_strip_nulls('{\"a\": null, \"b\": [null, {\"c\": null}]}')", "{\"b\":[null,{}]}"),
+        ("length(jsonb_pretty('{\"a\": [1]}'))", "30"),
+    ];
+    let of_duckdb = [
+        ("json_set('{\"a\": 1}', '$.b.c', '5'::JSON)", "{\"a\":1,\"b\":{\"c\":5}}"),
+        ("json_set('[1, 2]', '$[#]', '5'::JSON)", "[1,2,5]"),
+        ("json_set('[1, 2]', '$[#-1]', '5'::JSON)", "[1,5]"),
+        ("json_set('{\"a\": 1}', '/a', to_json('text'))", "{\"a\":\"text\"}"),
+        ("json_set('{\"a\": 1}', 'a', '7'::JSON)", "{\"a\":7}"),
+        ("json_set('{\"a\": 1}', '$', '7'::JSON)", "7"),
+        ("json_insert('{\"a\": 1}', '$.a', '5'::JSON)", "{\"a\":1}"),
+        ("json_insert('{\"a\":1}', '$', '5'::JSON)", "{\"a\":1}"),
+        ("json_replace('{\"a\": 1}', '$.b', '5'::JSON)", "{\"a\":1}"),
+        ("json_remove('{\"a\": 1, \"b\": [1, 2]}', '$.b[0]')", "{\"a\":1,\"b\":[2]}"),
+        ("json_remove('{\"a\": 1}', '$')", "NULL"),
+        ("json_merge_patch('{\"a\": {\"x\": 1}, \"b\": 2}', '{\"a\": {\"y\": 2}, \"b\": null}')", "{\"a\":{\"x\":1,\"y\":2}}"),
+        ("json_merge_patch('{\"a\": 1}', '{\"b\": 2}', '{\"c\": 3}')", "{\"a\":1,\"b\":2,\"c\":3}"),
+        ("json_merge_patch(NULL, '{\"a\": 1}')", "{\"a\":1}"),
+        ("json_merge_patch('{\"a\": 1}', NULL)", "NULL"),
+        ("json_pretty('{\"a\": 1}')", "{\n    \"a\": 1\n}"),
+    ];
+    // DuckDB only takes values in JSON, and a single one.
+    let only_here = [
+        ("json_set('{\"a\": 1}', '$.a', 5, '$.b', 1.5)", "{\"a\":5,\"b\":1.5}"),
+        ("json_remove('{\"a\": 1, \"b\": 2, \"c\": 3}', '$.a', '$.b')", "{\"c\":3}"),
+        // That's a text, as in DuckDB. PostgreSQL has an error for it.
+        ("'[1, 2]'::JSON || ' and more'", "[1, 2] and more"),
+        ("'JSON: ' || '[1, 2]'::JSON", "JSON: [1, 2]"),
+    ];
+    let engine = engine();
+    for (sql, expected) in of_postgres.into_iter().chain(of_duckdb).chain(only_here) {
+        assert_eq!(rows(&engine, &format!("SELECT {sql}")).unwrap_or_else(|error| panic!("{sql}: {error}")).1, [expected], "{sql}");
+    }
+    check_all(&[
+        ("SELECT id, of - 'k' FROM t", "1 {\"l\\u0061\":[true]}; 2 {}; 3 NULL; 4 NULL; 5 {\"items\":[{\"sku\":\"e\"}]}"),
+        ("SELECT id, of - ('l' || 'a') || jsonb_build_object('id', id) FROM t WHERE id < 4", "1 {\"k\":1,\"id\":1}; 2 {\"id\":2}; 3 NULL"),
+        ("SELECT id, (items || tags) - 0 FROM t WHERE id <> 1", "2 []; 3 NULL; 4 NULL; 5 [[8],{\"n\":4,\"sku\":\"c\"},\"d\",\"x\"]"),
+        ("SELECT id, jsonb_set(of, ARRAY['k'], to_jsonb(id * 10))->>'k' AS k FROM t ORDER BY k DESC", "5 50; 2 20; 1 10; 3 NULL; 4 NULL"),
+        ("SELECT id, items - (id - 1)::INT FROM t WHERE id = 5", "5 [7,[8],{\"n\":4,\"sku\":\"c\"},\"d\"]"),
+        ("SELECT json_merge_patch(of, json_object('id', id)) FROM t WHERE id > 1", "{\"id\":2}; {\"id\":3}; {\"id\":4}; {\"items\":[{\"sku\":\"e\"}],\"k\":{\"k\":2},\"id\":5}"),
+        ("SELECT id FROM t WHERE json_remove(of, '$.k') = '{}'::JSON", "2"),
+    ]);
+    check_errors_of(&engine, &[
+        ("SELECT '5'::JSONB - 'a'", "is neither an object nor an array"),
+        ("SELECT '{\"a\": 1}'::JSONB - 1", "to JSON[]"),
+        ("SELECT '5'::JSONB #- '{a}'", "is neither an object nor an array"),
+        ("SELECT '[]'::JSONB #- 'a'", "isn't a path such as"),
+        ("SELECT jsonb_set('5', '{a}', '1')", "is neither an object nor an array"),
+        ("SELECT jsonb_set('{}', '{a}', 'x')", "`x` isn't JSON"),
+        ("SELECT json_set('[1]', '$[*]', 5)", "can lead to several values"),
+        ("SELECT '[1]'::JSONB - 1.5", "neither a key nor a place"),
+        ("SELECT '[1]'::JSONB + 1", "calculating with JSON"),
     ]);
 }
 
@@ -398,6 +493,20 @@ fn random_arrays() {
                 format!("SELECT id, json_type(n, '{a}'), json_array_length(n, '{b}') FROM t"),
                 format!("SELECT id, (e->>'a'), (e->'b') FROM (SELECT id, unnest(n->'{a}') AS e FROM t)"),
                 format!("SELECT id, json_extract(n, ['a', '$.b', '$.list[0]']), (n->>'{a}')[1] FROM t"),
+            ]);
+        }
+        // Changed values are only compared in parts, because DuckDB writes some numbers and strings in another way. `NULL` is also the name of a type.
+        for _ in 0..8 {
+            let path = random.pick(&["$.a", "$.b", "$.list", "$.list[0]", "$.list[-1]", "$.list[#]", "$.list[1].a", "$.a.b", "$.new", "$.new.list[0].deep", "$[0]"]);
+            let place = path.replace("[#]", "[-1]");
+            let object = "CASE WHEN json_type(n) = 'OBJECT' THEN n ELSE '{}'::JSON END";
+            queries.extend([
+                format!("SELECT id, (json_set(n, '{path}', to_json(id))->>'{place}'), json_keys(json_set(n, '{path}', '[7]'::JSON)), json_array_length(json_set(n, '{path}', '[7]'::JSON), '$.list') FROM t"),
+                format!("SELECT id, (json_insert(n, '{path}', 'true'::JSON)->>'{place}') = 'true', json_exists(json_replace(n, '{path}', 'null'::JSON), '{place}') FROM t"),
+                format!("SELECT id, json_keys(json_remove(n, '{place}')), json_array_length(json_remove(n, '{place}'), '$.list'), json_exists(json_remove(n, '{place}'), '{place}') FROM t"),
+                // If a value isn't an object, DuckDB copies the other one with its nulls.
+                format!("SELECT id, 'a ' || json_type(json_merge_patch({object}, m)), 'a ' || json_type(json_merge_patch({object}, m), '{place}'), 'a ' || json_type(json_strip_nulls(n), '{place}') FROM t"),
+                format!("SELECT id, json_array_length(json_merge_patch('{{\"list\": 1, \"a\": {{\"b\": 2}}}}', n), '$.list'), 'a ' || json_type(json_merge_patch('{{\"list\": 1, \"a\": {{\"b\": 2}}}}', n), '{place}') FROM t"),
             ]);
         }
         let expected = expected(&data.setup(&directory), &queries);

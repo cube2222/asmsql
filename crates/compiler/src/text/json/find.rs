@@ -86,7 +86,7 @@ impl<'a> Node<'a> {
                     Step::Key(key) => child(&mut node.keys, &**key),
                     Step::Position(position) => child(&mut node.positions, *position),
                     Step::Values(shape) => child(&mut node.all, *shape),
-                    Step::Everything => unreachable!("only the simple version does this"),
+                    Step::Everything | Step::Filter(_) => unreachable!("only the simple version does this"),
                 };
             }
             node.forms.push((*form, number));

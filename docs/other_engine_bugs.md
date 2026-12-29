@@ -43,6 +43,7 @@ Bugs that we came across in other engines and libraries while testing ours.
 | [`round` of a large float](#round-changes-a-number-thats-already-rounded) | Both | Last digit wrong | [Related](https://github.com/duckdb/duckdb/issues/29811), open |
 | [`round` with negative digits](#round-with-a-negative-number-of-digits-is-wrong-for-large-floats) | Both | Last digit wrong | None found |
 | [`COPY` to the output of the process](#copy-to-the-output-removes-what-was-written-before) | DuckDB | Earlier lines are lost | [Related](https://github.com/duckdb/duckdb/issues/2296) |
+| [`json_merge_patch` of an array or a number](#json_merge_patch-keeps-nulls-if-the-first-value-isnt-an-object) | DuckDB | Nulls stay | [Fixed](https://github.com/duckdb/duckdb/issues/29550), after 2.0.1 |
 | [Very long conditions](#very-long-conditions-end-the-process) | DataFusion | The process ends | [Open](https://github.com/apache/datafusion/issues/22936) |
 | [Aggregate that isn't used](#an-aggregate-that-isnt-used-can-cause-an-internal-error) | DuckDB | Internal error | None found |
 | [`\B` in regular expressions](#b-in-regular-expressions-causes-an-internal-error) | DuckDB | Internal error | [In RE2](https://github.com/google/re2/issues/677), open |
@@ -404,6 +405,19 @@ SELECT round(1964181474154481488::DOUBLE, -3);  -- 1.964181474154482e+18, but sh
 - **When:** it divides by 1,000 first, and the closest float to that ends in .5. Ours looks at what was cut off as well.
 - **Found:** 2026-12-28, by the random tests.
 - **Issue:** none found (2026-12-28).
+
+### `json_merge_patch` keeps nulls if the first value isn't an object
+
+DuckDB:
+
+```sql
+SELECT json_merge_patch('[1]', '{"a": 1, "b": null}');  -- {"a":1,"b":null}, but should be {"a":1}
+```
+
+- **Right:** its documentation refers to [RFC 7396](https://www.rfc-editor.org/rfc/rfc7396). There, such a value is replaced with an empty object first, and null always removes a key.
+- **When:** the first value is anything but an object. Within an object, it's right.
+- **Found:** 2026-12-29, while we built the same function.
+- **Issue:** [#29550](https://github.com/duckdb/duckdb/issues/29550), closed. The [fix](https://github.com/duckdb/duckdb/pull/29558) is from 2026-12-28.
 
 ### `COPY` to the output removes what was written before
 

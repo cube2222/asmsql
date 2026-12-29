@@ -18,7 +18,7 @@ pub fn is_valid(text: &[u8]) -> bool {
 pub fn find(text: &[u8], function: &JsonFunction) -> Found {
     let JsonFunction { path, form } = function;
     if function.has_several() {
-        let items: Vec<Option<Vec<u8>>> = values_at(text, path).into_iter().map(|value| item(value, *form)).collect();
+        let items: Vec<Option<Vec<u8>>> = value_at(text, &[]).map_or(vec![], |all| values_at(all, all, path)).into_iter().map(|value| item(value, *form)).collect();
         return Found::Text(list_of_texts(if let Form::Json = form { Type::Json } else { Type::Text }, items));
     }
     let Some(value) = value_at(text, path) else { return Found::Nothing };
@@ -97,12 +97,16 @@ fn list_of_texts(of: Type, items: Vec<Option<Vec<u8>>>) -> Vec<u8> {
     list_of(of, &items.iter().map(|item| item.as_deref().map(Item::Bytes)).collect::<Vec<_>>())
 }
 
-/// All values that a path leads to.
-fn values_at<'a>(text: &'a [u8], path: &[Step]) -> Vec<&'a [u8]> {
-    let mut values: Vec<&[u8]> = value_at(text, &[]).into_iter().collect();
+/// All values that a path leads to from another value. `all` is the one that this is a part of.
+pub fn values_at<'a>(all: &'a [u8], value: &'a [u8], path: &[Step]) -> Vec<&'a [u8]> {
+    let mut values = vec![value];
     for step in path {
         let next = |value: &'a [u8]| match step {
             Step::Values(shape) => parts(value, *shape).into_iter().map(|(_, value)| value).collect(),
+            Step::Filter(filter) => {
+                let values = if filter.of_items && value[0] == b'[' { parts(value, Shape::Array).into_iter().map(|(_, value)| value).collect() } else { vec![value] };
+                values.into_iter().filter(|value| filter.is_true(all, value)).collect()
+            }
             Step::Everything => {
                 let mut all = vec![value];
                 let mut done = 0;
@@ -135,7 +139,7 @@ fn value_at<'a>(text: &'a [u8], path: &[Step]) -> Option<&'a [u8]> {
                 let count = Parser { ..parser }.count_values()?;
                 parser.enter_array(Some(count + position).filter(|position| *position >= 0)?)?;
             }
-            Step::Values(_) | Step::Everything => unreachable!("these are several values"),
+            Step::Values(_) | Step::Everything | Step::Filter(_) => unreachable!("these are several values"),
         }
     }
     parser.skip_spaces();
@@ -442,7 +446,7 @@ mod tests {
             ("$..[0]", r#"{"b": 1}|3|2"#),
             ("$.a[2]..*", ""),
         ] {
-            let values = values_at(text, &path(at).unwrap()).iter().map(|value| String::from_utf8_lossy(value).into_owned()).collect::<Vec<_>>();
+            let values = values_at(text, text, &path(at).unwrap()).iter().map(|value| String::from_utf8_lossy(value).into_owned()).collect::<Vec<_>>();
             assert_eq!(values.join("|"), expected, "{at}");
         }
         let list = |form, at: &str, text: &[u8]| find(text, &JsonFunction { path: path(at).unwrap().into(), form });

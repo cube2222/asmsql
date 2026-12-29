@@ -3,7 +3,7 @@
 use super::{expression::{Scope, constant_text, expression, integer, one_of_constants, string}, lists, making_json, types, unsupported};
 use crate::{
     Comparison, Error, Expr, ExprKind, JsonFunction, Result, TextFunction, Type,
-    json_values::{self, Contains, Form, Step, path, position, string::simple},
+    json_values::{self, Contains, Filter, Form, Step, path, position, string::simple},
 };
 use sqlparser::ast::{self, AccessExpr, Ident, Subscript};
 
@@ -74,11 +74,15 @@ fn place(number: i128) -> Step {
 /// The path of `value->step`, which is a key, a position, or a path that starts with `$`. What starts with `/` is a key as well, as in PostgreSQL, but see [`access`].
 fn steps(expr: &ast::Expr, step: &ast::Expr) -> Result<Vec<Step>> {
     Ok(match (constant_text(step), integer(step)) {
-        (Some(text), _) if text.starts_with('$') => path(&text).or_else(|reason| unsupported(format!("the path `{text}`: {reason}")))?,
-        (Some(key), _) => vec![Step::Key(key.as_str().into())],
+        (Some(text), _) => steps_of(&text)?,
         (_, Some(number)) => vec![place(number)],
         _ => return unsupported(format!("`{expr}`, because only constants can say where a value in JSON is")),
     })
+}
+
+/// A path that starts with `$`, or a key.
+pub fn steps_of(text: &str) -> Result<Vec<Step>> {
+    if text.starts_with('$') { path(text).or_else(|reason| unsupported(format!("the path `{text}`: {reason}"))) } else { Ok(vec![Step::Key(text.into())]) }
 }
 
 /// `value->step`, or `value->>step`. If a list says where to look, the result is a list with a value for each of them. The functions of DuckDB, such as `json_extract`, also know
@@ -100,7 +104,7 @@ pub fn access(expr: &ast::Expr, value: &ast::Expr, step: &ast::Expr, form: Form,
 }
 
 /// Text is also read as JSON.
-fn json_of(expr: &ast::Expr, value: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
+pub fn json_of(expr: &ast::Expr, value: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
     let value = expression(value, scope)?;
     match value.ty {
         Type::Json => Ok(value),
@@ -158,7 +162,7 @@ fn at_any(expr: &ast::Expr, json: Expr, keys: Vec<String>, form: Form) -> Result
 const MOST_PATHS: usize = 16;
 
 /// The values of `{a, "b c", 0}`, which is how PostgreSQL writes an array of texts.
-fn texts_of_array(array: &str) -> Option<Vec<String>> {
+pub fn texts_of_array(array: &str) -> Option<Vec<String>> {
     let mut rest = array.trim().strip_prefix('{')?.trim_start();
     let mut texts = vec![];
     if rest == "}" {
@@ -318,6 +322,7 @@ pub fn of_postgres(expr: &ast::Expr, name: &str, arguments: &[ast::Expr], scope:
         ("extract_path_text", [value, keys @ ..]) => Some(at_keys(expr, value, keys, Form::Text, scope)),
         ("array_length", [_]) => Some(function(expr, Form::Length, arguments, scope)),
         ("path_exists", [value, path]) => Some(exists(expr, value, path, scope)),
+        ("path_match", [value, path]) => Some(matches(expr, value, path, scope)),
         ("path_query_array", [value, path]) => Some(found(expr, value, path, scope).and_then(making_json::to_json)),
         ("path_query_first", [value, path]) => Some(found(expr, value, path, scope).map(|list| lists::item(list, Expr::constant(1, Type::Int64)))),
         _ => None,
@@ -353,6 +358,18 @@ pub fn exists(expr: &ast::Expr, value: &ast::Expr, path: &ast::Expr, scope: &mut
     let found = access(expr, value, path, Form::Json, scope)?;
     let exists = if lists::values_of(found.ty).is_some() { types::against(Comparison::Gt, lists::length(found), 0, 0)? } else { found.is_present() };
     Ok(Expr::case_if_needed(json.is_null(), Expr::null(Type::Boolean), exists))
+}
+
+/// `value @@ '$.a > 5'`: whether a condition is true for a value. Null if that's unknown.
+pub fn matches(expr: &ast::Expr, value: &ast::Expr, condition: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
+    let Some(condition) = constant_text(condition) else { return unsupported(format!("`{expr}`, because the condition isn't a constant")) };
+    let json = json_of(expr, value, scope)?;
+    let holds = |is_false: bool| {
+        let filter = Filter::alone(&condition, is_false).or_else(|reason| unsupported(format!("the condition `{condition}`: {reason}")))?;
+        types::against(Comparison::Gt, lists::length(find(json.clone(), vec![Step::Filter(filter.into())], Form::Json)?), 0, 0)
+    };
+    let or_unknown = Expr::case_if_needed(holds(true)?, Expr::constant(0, Type::Boolean), Expr::null(Type::Boolean));
+    Ok(Expr::case_if_needed(holds(false)?, Expr::constant(1, Type::Boolean), or_unknown))
 }
 
 /// `json_contains(value, wanted)`

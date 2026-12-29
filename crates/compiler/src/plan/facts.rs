@@ -1,6 +1,7 @@
 //! What's known about rows.
 
 use super::{Arithmetic, Bounds, ColumnType, Exact, Expr, Type};
+use std::{collections::BTreeMap, ops::Range};
 
 /// What's known about some rows: those of a table, the result of a query, or groups. All of it is certain, apart from the estimate.
 ///
@@ -113,6 +114,8 @@ pub struct Schema {
     pub facts: Facts,
     /// Of its columns.
     pub names: Vec<String>,
+    /// Those with structs in them are [several columns](Type::stored_types) in the facts. Their types, by their numbers among the names.
+    pub composite: BTreeMap<usize, Type>,
     pub unsupported: Vec<UnsupportedColumn>,
     /// The names of the columns after these, which come from folders. If there's another one with the same name, they take its place.
     pub folders: Vec<String>,
@@ -123,13 +126,26 @@ pub struct Schema {
 impl Schema {
     /// All of its columns are supported.
     pub fn new(names: impl IntoIterator<Item = impl Into<String>>, facts: Facts) -> Self {
-        Schema { facts, names: names.into_iter().map(Into::into).collect(), unsupported: vec![], folders: vec![], hidden: vec![] }
+        Schema { facts, names: names.into_iter().map(Into::into).collect(), composite: BTreeMap::new(), unsupported: vec![], folders: vec![], hidden: vec![] }
+    }
+
+    /// The names of all columns in the facts.
+    pub fn stored_names(&self) -> Vec<String> {
+        let of = |(number, name): (usize, &String)| self.composite.get(&number).map_or(vec![name.clone()], |ty| ty.stored_names(name));
+        self.names.iter().chain(&self.folders).chain(&self.hidden).enumerate().flat_map(of).collect()
+    }
+
+    /// Where the columns are in the facts that come from the names of files, and not from what's in these.
+    pub fn from_names(&self) -> Range<usize> {
+        let count = self.facts.columns.len();
+        count - self.folders.len() - self.hidden.len()..count
     }
 
     /// Columns with these names and types, about which nothing else is known yet.
     pub fn unknown(columns: impl IntoIterator<Item = (String, Type)>) -> Self {
         let (names, types): (Vec<String>, Vec<Type>) = columns.into_iter().unzip();
-        Schema::new(names, Facts::unknown(types))
+        let composite = types.iter().enumerate().filter(|(_, ty)| ty.is_composite()).map(|(number, ty)| (number, *ty)).collect();
+        Schema { composite, ..Schema::new(names, Facts::unknown(types.into_iter().flat_map(Type::stored_types))) }
     }
 }
 

@@ -7,6 +7,7 @@
 use crate::{
     changes::{Changes, Number, in_snappy, in_zstd},
     common::{Random, TestColumn, limits, long},
+    nested::{NestedColumn, Node},
     random_columns::ListColumn,
     random_snappy, random_zstd,
 };
@@ -43,10 +44,15 @@ pub fn write_changed(columns: &[TestColumn], rows: Range<usize>, contents: Conte
 
 /// The same with some columns that have lists, which come after the others.
 pub fn write_lists(columns: &[TestColumn], lists: &[ListColumn], rows: Range<usize>, contents: Contents, random: &mut Random, changes: &mut Changes) -> RandomFile {
+    write_nested(columns, lists, &[], rows, contents, random, changes)
+}
+
+/// The same with some that have structs, which come last.
+pub fn write_nested(columns: &[TestColumn], lists: &[ListColumn], nested: &[NestedColumn], rows: Range<usize>, contents: Contents, random: &mut Random, changes: &mut Changes) -> RandomFile {
     let old_statistics = random.below(4) == 0;
     let (is_mixed, exotic) = (contents != Contents::Same, contents == Contents::Exotic);
     let mut writer = Writer { random, changes, is_mixed, exotic, old_statistics, bytes: b"PAR1".to_vec(), layout: format!("file with rows {rows:?}\n") };
-    writer.file(columns, lists, rows);
+    writer.file(columns, lists, nested, rows);
     RandomFile { bytes: writer.bytes, layout: writer.layout }
 }
 
@@ -72,6 +78,8 @@ macro_rules! note {
 enum Field<'a> {
     Column { column: &'a TestColumn, optional: bool, physical: Physical<'a> },
     Lists { column: &'a ListColumn, nesting: Nesting, physical: Physical<'a>, schema: Vec<Struct>, path: Vec<String> },
+    /// Something with structs in it.
+    Nested { schema: Vec<Struct>, leaves: Vec<NestedLeaf<'a>>, first_row: usize },
     /// Something that isn't part of the table, and that's missing in every row.
     Other { schema: Vec<Struct>, leaves: Vec<Leaf> },
 }
@@ -95,7 +103,69 @@ impl Nesting {
     }
 }
 
+/// A column with values that's within others.
+struct NestedLeaf<'a> {
+    path: Vec<String>,
+    physical: Physical<'a>,
+    /// The values, where whatever is missing around them is null as well.
+    column: TestColumn,
+    levels: Levels,
+    /// Where each row starts, and the end.
+    starts: Vec<usize>,
+}
+
+/// What a file declares about something with structs in it.
+enum Shape {
+    /// The number of the leaf.
+    Values { optional: bool, leaf: usize },
+    Structs { optional: bool, fields: Vec<Shape> },
+    Lists { optional: bool, values: Box<Shape> },
+}
+
+impl NestedLeaf<'_> {
+    fn push(&mut self, value: Option<i64>, [repetition, definition]: [u64; 2]) {
+        self.column.values.push(value);
+        self.levels.levels[0].push(repetition);
+        self.levels.levels[1].push(definition);
+    }
+}
+
+impl Shape {
+    /// Adds one of the values. The levels are those of what's around it, and `depth` is how many lists that are.
+    fn add(&self, node: &Node, entry: usize, [repetition, definition]: [u64; 2], depth: u64, leaves: &mut [NestedLeaf]) {
+        if node.is_null(entry) {
+            return self.add_missing([repetition, definition], leaves);
+        }
+        match (self, node) {
+            (Shape::Values { optional, leaf }, Node::Values(column)) => leaves[*leaf].push(column.values[entry], [repetition, definition + *optional as u64]),
+            (Shape::Structs { optional, fields: shapes }, Node::Structs { fields, .. }) => {
+                shapes.iter().zip(fields).for_each(|(shape, (_, field))| shape.add(field, entry, [repetition, definition + *optional as u64], depth, leaves));
+            }
+            (Shape::Lists { optional, values: shape }, Node::Lists { lists, values }) => {
+                let list = lists[entry].clone().expect("it isn't null");
+                let definition = definition + *optional as u64;
+                if list.is_empty() {
+                    return self.add_missing([repetition, definition], leaves);
+                }
+                for (number, entry) in list.enumerate() {
+                    shape.add(values, entry, [if number == 0 { repetition } else { depth + 1 }, definition + 1], depth + 1, leaves);
+                }
+            }
+            _ => unreachable!("the shape was made for it"),
+        }
+    }
+
+    fn add_missing(&self, levels: [u64; 2], leaves: &mut [NestedLeaf]) {
+        match self {
+            Shape::Values { leaf, .. } => leaves[*leaf].push(None, levels),
+            Shape::Structs { fields, .. } => fields.iter().for_each(|field| field.add_missing(levels, leaves)),
+            Shape::Lists { values, .. } => values.add_missing(levels, leaves),
+        }
+    }
+}
+
 /// The repetition and definition levels of some values, and the largest ones that are possible.
+#[derive(Clone)]
 struct Levels {
     levels: [Vec<u64>; 2],
     most: [u64; 2],
@@ -295,8 +365,8 @@ fn needed_bytes(value: i128) -> usize {
 // ---- The file and its schema ----
 
 impl Writer<'_> {
-    fn file(&mut self, columns: &[TestColumn], lists: &[ListColumn], rows: Range<usize>) {
-        let fields = self.fields(columns, lists, &rows);
+    fn file(&mut self, columns: &[TestColumn], lists: &[ListColumn], nested: &[NestedColumn], rows: Range<usize>) {
+        let fields = self.fields(columns, lists, nested, &rows);
         let groups = self.split(rows.clone(), 12).into_iter().map(|rows| self.row_group(&fields, rows)).collect();
 
         let children = self.changes.apply(Number::Children, fields.len() as i64);
@@ -311,6 +381,10 @@ impl Writer<'_> {
                 Field::Lists { schema: elements, .. } => {
                     schema.extend(elements);
                     leaf_count += 1;
+                }
+                Field::Nested { schema: elements, leaves, .. } => {
+                    schema.extend(elements);
+                    leaf_count += leaves.len();
                 }
                 Field::Other { schema: elements, leaves } => {
                     schema.extend(elements);
@@ -342,7 +416,7 @@ impl Writer<'_> {
     }
 
     /// All columns, and others in between.
-    fn fields<'a>(&mut self, columns: &'a [TestColumn], lists: &'a [ListColumn], rows: &Range<usize>) -> Vec<Field<'a>> {
+    fn fields<'a>(&mut self, columns: &'a [TestColumn], lists: &'a [ListColumn], nested: &'a [NestedColumn], rows: &Range<usize>) -> Vec<Field<'a>> {
         let mut fields = vec![];
         for column in columns {
             // Whether a column is required can differ between files.
@@ -353,6 +427,11 @@ impl Writer<'_> {
         }
         for column in lists {
             let field = self.lists(column, rows);
+            let place = if self.is_mixed { self.random.below(fields.len() + 1) } else { fields.len() };
+            fields.insert(place, field);
+        }
+        for column in nested {
+            let field = self.nested(column, rows);
             let place = if self.is_mixed { self.random.below(fields.len() + 1) } else { fields.len() };
             fields.insert(place, field);
         }
@@ -413,6 +492,59 @@ impl Writer<'_> {
         let repetition = if is_element { REPEATED } else if nesting.value { OPTIONAL } else { REQUIRED };
         schema.push(self.schema_element(name, &column.values, repetition, physical));
         Field::Lists { column, nesting, physical, schema, path }
+    }
+
+    /// A column with structs, which can have lists in them.
+    fn nested<'a>(&mut self, column: &'a NestedColumn, rows: &Range<usize>) -> Field<'a> {
+        let (mut schema, mut leaves) = (vec![], vec![]);
+        let shape = self.shape(&column.name, &column.node, &rows.clone().collect::<Vec<_>>(), &[], [0; 2], &mut schema, &mut leaves);
+        for row in rows.clone() {
+            leaves.iter_mut().for_each(|leaf| leaf.starts.push(leaf.column.values.len()));
+            shape.add(&column.node, row, [0; 2], 0, &mut leaves);
+        }
+        leaves.iter_mut().for_each(|leaf| leaf.starts.push(leaf.column.values.len()));
+        Field::Nested { schema, leaves, first_row: rows.start }
+    }
+
+    /// Declares something, given which of its values are in the file, and what's around it.
+    fn shape<'a>(&mut self, name: &str, node: &'a Node, entries: &[usize], around: &[String], [repetition, definition]: [u64; 2], schema: &mut Vec<Struct>, leaves: &mut Vec<NestedLeaf<'a>>) -> Shape {
+        let optional = entries.iter().any(|entry| node.is_null(*entry)) || self.chance(2);
+        let path = [around, &[name.to_string()]].concat();
+        let definition = definition + optional as u64;
+        let own = if optional { OPTIONAL } else { REQUIRED };
+        let group = |name: &str, repetition, children: usize| Struct::new().i32(3, repetition).binary(4, name.as_bytes()).i32(5, children as i64);
+        match node {
+            Node::Values(column) => {
+                let physical = self.physical(column);
+                schema.push(self.schema_element(name, column, own, physical));
+                let levels = Levels { levels: [vec![], vec![]], most: [repetition, definition] };
+                let empty = TestColumn { name: path.join("."), values: vec![], ty: column.ty, texts: column.texts.clone(), nullable: true };
+                leaves.push(NestedLeaf { path, physical, column: empty, levels, starts: vec![] });
+                Shape::Values { optional, leaf: leaves.len() - 1 }
+            }
+            Node::Structs { fields, .. } => {
+                let repetition_of = self.changes.apply(Number::Repetition, own);
+                let children = self.changes.apply(Number::Children, fields.len() as i64) as usize;
+                let element = group(name, repetition_of, children);
+                let element = self.extended(element);
+                schema.push(element);
+                let within: Vec<usize> = entries.iter().copied().filter(|entry| !node.is_null(*entry)).collect();
+                let fields = fields.iter().map(|(name, field)| self.shape(name, field, &within, &path, [repetition, definition], schema, leaves)).collect();
+                Shape::Structs { optional, fields }
+            }
+            Node::Lists { lists, values } => {
+                let element = group(name, own, 1).i32(6, 3);
+                let element = if self.chance(2) { element.structure(10, Struct::new().structure(3, Struct::new())) } else { element };
+                let element = self.extended(element);
+                schema.push(element);
+                let between = *self.random.pick(&["list", "bag"]);
+                schema.push(group(between, REPEATED, 1));
+                let within: Vec<usize> = entries.iter().flat_map(|entry| lists[*entry].clone()).flatten().collect();
+                let name = *self.random.pick(&["element", "item", "array_element"]);
+                let values = self.shape(name, values, &within, &[&path[..], &[between.to_string()]].concat(), [repetition + 1, definition + 1], schema, leaves);
+                Shape::Lists { optional, values: Box::new(values) }
+            }
+        }
     }
 
     /// Only decimals, timestamps and some integers have a choice.
@@ -604,6 +736,9 @@ impl Writer<'_> {
                     let most = [column.depth as u64, nesting.definition(nesting.value_place())];
                     chunks.push(self.chunk(&column.values, path, Levels { levels: levels.into(), most }, *physical, rows.clone(), &|row| column.starts[row]));
                 }
+                Field::Nested { leaves, first_row, .. } => for NestedLeaf { path, physical, column, levels, starts } in leaves {
+                    chunks.push(self.chunk(column, path, levels.clone(), *physical, rows.clone(), &|row| starts[row - first_row]));
+                },
                 Field::Other { leaves, .. } => chunks.extend(leaves.iter().map(|leaf| self.other_chunk(leaf, rows.len()))),
             }
             // Bloom filters and indexes can be in between.
@@ -910,7 +1045,7 @@ impl Writer<'_> {
         // Of each kind, unless there are none.
         let levels: Vec<Vec<u8>> = levels.iter().zip(most).filter(|(_, most)| **most > 0).map(|(levels, most)| {
             let mut levels = levels[entries.clone()].to_vec();
-            if is_nested {
+            if chunk.levels.most != [0, 1] {
                 levels.iter_mut().for_each(|level| *level = self.changes.apply(Number::Level, *level as i64) as u64 & ((1 << bits(*most)) - 1));
             }
             self.hybrid(&levels, bits(*most))

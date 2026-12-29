@@ -57,6 +57,7 @@ impl Expr {
             ExprKind::OfText { function, value } => of_text(function, value, column),
             ExprKind::Constant(number) => constant(*number, self.ty),
             ExprKind::LargeConstant(number) => large::printed(*number, self.ty.scale()),
+            ExprKind::Composite(columns) => function("struct", columns),
             ExprKind::Text(text) => match self.ty {
                 Type::LargeDecimal { scale, .. } => large::printed(large::from_bytes(text.bytes()), scale),
                 Type::List(of) => {

@@ -138,10 +138,9 @@ pub struct FileColumns {
 }
 
 impl FileColumns {
-    /// Given the columns that the files have, and the names of the files. Without `folders`, these are the ones of these files.
-    pub fn new<'a>(columns: impl ExactSizeIterator<Item = &'a str> + Clone, unsupported: &'a [UnsupportedColumn], folders: Option<Folders>, files: &[String]) -> FileColumns {
+    /// Given how many columns the files have, what these are called, and the names of the files. Without `folders`, these are the ones of these files.
+    pub fn new<'a>(first: usize, columns: impl Iterator<Item = &'a str> + Clone, unsupported: &'a [UnsupportedColumn], folders: Option<Folders>, files: &[String]) -> FileColumns {
         let folders = folders.unwrap_or_else(|| Folders::of(files.iter().map(|file| &file[..])));
-        let first = columns.len();
         let is_name = |name: &str| name.eq_ignore_ascii_case(FILE_NAME);
         let has_name = !columns.chain(unsupported.iter().map(|column| &column.name[..])).any(is_name) && !folders.names().any(is_name);
         FileColumns { first, has_name, files: files.iter().map(|file| of_file(&folders, has_name, file)).collect(), folders }

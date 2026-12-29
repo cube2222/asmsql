@@ -6,7 +6,7 @@
 //! json_object('a', x, 'b', s)    →    '{"a":' || x || ',"b":' || a string for s || '}'
 //! ```
 
-use super::{Columns, expression::{Scope, expression}, lists, types, unsupported};
+use super::{Columns, expression::{Scope, expression}, lists, structs, types, unsupported};
 use crate::{ConstantText, Expr, Result, TextFunction, Type, lists::Joined};
 use sqlparser::ast;
 
@@ -30,6 +30,7 @@ pub fn to_json(value: Expr) -> Result<Expr> {
             let joined = Joined { separator: ConstantText::new(b","), null: Some(ConstantText::new(NULL)), in_brackets: true };
             lists::joined(values, joined).as_text(Type::Json)
         }
+        Type::Struct(_) => structs::to_json(value)?,
         Type::Boolean | Type::Int32 | Type::Int64 | Type::UInt64 | Type::Decimal { .. } | Type::LargeDecimal { .. } => types::cast(value, Type::Text)?.as_text(Type::Json),
     })
 }
@@ -83,7 +84,12 @@ fn between(brackets: [&[u8]; 2], parts: Vec<Expr>) -> Result<Expr> {
 
 /// `json_array(1, 'a')`
 pub fn array(values: &[ast::Expr], scope: &mut dyn Scope) -> Result<Expr> {
-    between([b"[", b"]"], values.iter().map(|item| part(value(item, scope)?)).collect::<Result<_>>()?)
+    of_values(values.iter().map(|item| value(item, scope)).collect::<Result<_>>()?)
+}
+
+/// An array with these values.
+pub fn of_values(values: Vec<Expr>) -> Result<Expr> {
+    between([b"[", b"]"], values.into_iter().map(part).collect::<Result<_>>()?)
 }
 
 /// The arguments of `json_object('key': 1, 'other' VALUE 'a')`, as in standard SQL. They become the same as for [`object`].

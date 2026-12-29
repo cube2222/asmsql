@@ -13,7 +13,7 @@
 
 use crate::{Bounds, Column, Estimate, Expr, Facts, Plan, Type, unnest::MonthStep};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     ops::Range,
     sync::Arc,
 };
@@ -48,6 +48,8 @@ pub struct Query {
     pub plan: Plan,
     /// The names of its columns, also of those that nobody needs.
     pub names: Vec<String>,
+    /// Several columns after each other can be one with a struct for whoever reads it. The types of these, by their numbers if each of them counts once.
+    pub composite: BTreeMap<usize, Type>,
     /// Which of these its plan really makes.
     pub outputs: Vec<usize>,
     /// If a later program may need its result as well.
@@ -427,7 +429,7 @@ impl Origin {
 
 impl Query {
     pub fn new(plan: Plan, names: Vec<String>) -> Self {
-        Query { plan, outputs: (0..names.len()).collect(), names, named: None, first_of_each: None, is_repeated: false, numbered: None, can_fail_without_reason: None }
+        Query { plan, outputs: (0..names.len()).collect(), names, composite: BTreeMap::new(), named: None, first_of_each: None, is_repeated: false, numbered: None, can_fail_without_reason: None }
     }
 
     /// What its plan returns.
@@ -448,6 +450,20 @@ impl Query {
         *columns = new;
         self.outputs = (0..names.len()).collect();
         self.names = names;
+        self.composite.clear();
+    }
+
+    /// The names and types of what it returns, where a struct is a single value.
+    pub fn result(&self) -> Vec<(String, Type)> {
+        let mut columns = self.names.iter().zip(self.all_columns());
+        let mut result: Vec<(String, Type)> = vec![];
+        while let Some((name, column)) = columns.next() {
+            let ty = self.composite.get(&result.len()).copied();
+            // The others are parts of it.
+            columns.by_ref().take(ty.map_or(0, |ty| ty.stored_types().len() - 1)).for_each(drop);
+            result.push((name.clone(), ty.unwrap_or(column.ty)));
+        }
+        result
     }
 
     /// Of the columns that its plan makes.

@@ -1,6 +1,6 @@
 //! Lists in SQL: `ARRAY[1, 2]`, `a[1]`, `a[2:3]`, `x = ANY(a)`, their order, and functions.
 
-use super::{expression::{Scope, expression, literal_of, string}, intervals, types, unsupported};
+use super::{expression::{Scope, expression, literal_of, string}, intervals, structs, types, unsupported};
 use crate::{
     Comparison, ConstantText, Each, Expr, ExprKind, JsonFunction, ListFunction, Result, RowFunction, TextFunction, Type,
     json_values::{Form, Shape, Step},
@@ -8,7 +8,7 @@ use crate::{
 };
 use sqlparser::ast::{self, Subscript};
 
-pub use crate::lists::values_of;
+pub use crate::lists::{quoted, values_of};
 
 fn of_list(kind: ListKind, list: Expr) -> Expr {
     let of = values_of(list.ty).expect("it's a list");
@@ -39,6 +39,9 @@ fn as_item(value: Expr) -> Expr {
 /// `ARRAY[...]`, or `[...]` as in DuckDB. All of the values already have the same type.
 pub fn make(values: Vec<Expr>) -> Result<Expr> {
     let Some(first) = values.first() else { return Ok(Expr::list(Type::Int32, &[])) };
+    if first.is_composite() {
+        return unsupported("lists of structs");
+    }
     let (of, count) = (first.ty, values.len());
     let list = of_row(ListRow::Make(count), of, values.into_iter().map(as_item).collect());
     let is_constant = matches!(list.kind, ExprKind::Text(_));
@@ -111,13 +114,16 @@ pub fn parts_of_json(json: Expr, shape: Shape, function: JsonFunction, or_null: 
 
 /// How it's printed, as in DuckDB: `[a, 'b, c', NULL]`.
 pub fn as_text(list: Expr) -> Result<Expr> {
-    let of = values_of(list.ty).expect("it's a list");
-    let texts = each_value(list, Type::Text, &|value| {
-        let text = types::cast(value, Type::Text)?;
-        // Colons need quotes, and nothing else that isn't text has any of the other characters.
-        Ok(if matches!(of.without_zone(), Type::Text | Type::Timestamp | Type::TimestampNs | Type::Time | Type::TimeNs | Type::Interval(_)) { Expr::of_text(TextFunction::Quote, text) } else { text })
-    })?;
+    let texts = each_value(list, Type::Text, &as_part)?;
     Ok(joined(texts, Joined { separator: ConstantText::new(b", "), null: Some(ConstantText::new(b"NULL")), in_brackets: true }))
+}
+
+/// How a value is printed within a list or a struct, with quotes if it could be mistaken for something else.
+pub fn as_part(value: Expr) -> Result<Expr> {
+    // Colons need quotes, and nothing else that isn't text has any of the other characters.
+    let can_need_quotes = matches!(value.ty.without_zone(), Type::Text | Type::Timestamp | Type::TimestampNs | Type::Time | Type::TimeNs | Type::Interval(_));
+    let text = types::cast(value, Type::Text)?;
+    Ok(if can_need_quotes { Expr::of_text(TextFunction::Quote, text) } else { text })
 }
 
 pub fn joined(texts: Expr, joined: Joined) -> Expr {
@@ -420,8 +426,11 @@ pub fn of_sort_key(key: Expr, of: Type) -> Expr {
 }
 
 /// `greatest` or `least`.
-pub fn extreme(largest: bool, left: Expr, right: Expr) -> Expr {
-    let Some(of) = values_of(left.ty) else { return Expr::extreme(largest, left, right) };
+pub fn extreme(largest: bool, left: Expr, right: Expr) -> Result<Expr> {
+    if left.is_composite() {
+        return structs::extreme(largest, left, right);
+    }
+    let Some(of) = values_of(left.ty) else { return Ok(Expr::extreme(largest, left, right)) };
     let [left, right] = [left, right].map(sort_key_with_list);
-    of_sort_key(Expr::extreme(largest, left, right), of)
+    Ok(of_sort_key(Expr::extreme(largest, left, right), of))
 }

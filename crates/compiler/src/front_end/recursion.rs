@@ -12,7 +12,7 @@
 //!
 //! Here, both parts only become queries. How they run is up to the [`Planner`](crate::Planner).
 
-use super::{Body, intervals::PARTS, sets::{SetOperation, Side}, statement::uses_itself, subqueries::{Context, Outer, Values, id}, tables::{Found, Inputs}, types, unsupported};
+use super::{Body, Output, columns_of, intervals::PARTS, sets::{SetOperation, Side}, statement::uses_itself, subqueries::{Context, Outer, Values, id}, tables::{Found, Inputs}, types, unsupported};
 use crate::{Error, Expr, Facts, Origin, Plan, Query, Recursion as AllRounds, Result, Rounds, Schema, SubqueryId, Type};
 use sqlparser::ast;
 use std::rc::Rc;
@@ -102,24 +102,27 @@ impl<'a> Recursion<'a> {
         [&self.first, &self.next].into_iter().flat_map(|part| part.last_rounds()).filter(|round| round.id() != own).collect()
     }
 
-    /// `resolve` makes the query for one side of the `UNION`. With `values`, the last columns are these, and each row belongs to some of them.
-    pub fn resolve(&self, context: &Context, values: Option<&Values>, resolve: &mut dyn FnMut(&Side<'a>) -> Result<Query>) -> Result<Query> {
-        let (id, carried) = (self.of.id(), values.map_or(0, |values| values.keys));
+    /// `resolve` makes the query for one side of the `UNION`. With `outer`, the last columns are these, and each row belongs to some of them.
+    pub fn resolve(&self, context: &Context, outer: Option<&Values>, resolve: &mut dyn FnMut(&Side<'a>) -> Result<Query>) -> Result<Query> {
+        let (id, carried) = (self.of.id(), outer.map_or(0, |values| values.keys));
         let mut first = self.first.sides(carried, resolve)?;
-        let (names, mut types) = (first[0].names.clone(), first[0].types());
+        let (names, mut types): (Vec<String>, Vec<Type>) = first[0].result().into_iter().unzip();
         let count = types.len() - carried;
+        let values = |side: &Query| side.all_outputs().into_iter().map(|output| output.expr).collect::<Vec<Expr>>();
         // If all that's there is null, the second part decides about the type.
-        let mut is_open: Vec<bool> = (0..count).map(|column| first.iter().all(|side| types::is_null(&side.columns()[column]))).collect();
+        let known: Vec<Vec<Expr>> = first.iter().map(values).collect();
+        let mut is_open: Vec<bool> = (0..count).map(|column| known.iter().all(|side| types::is_null(&side[column]))).collect();
         let mut next = loop {
-            context.set_round(id, Round { schema: Schema::unknown(names.iter().cloned().zip(types.iter().copied())), values: values.cloned() });
+            context.set_round(id, Round { schema: Schema::unknown(names.iter().cloned().zip(types.iter().copied())), values: outer.cloned() });
             let before = context.so_far();
             let next = self.next.sides(carried, resolve)?;
-            if next[0].columns().len() != types.len() {
-                return Err(Error::DifferentColumns(count, next[0].columns().len() - carried));
+            let known: Vec<Vec<Expr>> = next.iter().map(values).collect();
+            if known[0].len() != types.len() {
+                return Err(Error::DifferentColumns(count, known[0].len() - carried));
             }
             let mut is_done = true;
             for column in 0..count {
-                let Some(ty) = next.iter().map(|side| &side.columns()[column]).find(|value| !types::is_null(value)).map(|value| value.ty) else { continue };
+                let Some(ty) = known.iter().map(|side| &side[column]).find(|value| !types::is_null(value)).map(|value| value.ty) else { continue };
                 let same = same_type(types[column], ty).or((is_open[column] && ty != types[column]).then_some(ty));
                 let Some(same) = same else { return Err(self.other_type(column, &names[column], types[column], ty)) };
                 is_open[column] = false;
@@ -134,11 +137,11 @@ impl<'a> Recursion<'a> {
             context.look_again();
         };
         for side in first.iter_mut().chain(&mut next) {
-            let columns = side.columns().iter().zip(&types).map(|(value, ty)| types::cast(value.clone(), *ty)).collect::<Result<_>>()?;
-            side.set_columns(columns, side.names.clone());
+            let outputs = side.all_outputs().into_iter().zip(&types).map(|(output, ty)| Ok(Output { expr: types::cast(output.expr, *ty)?, ..output })).collect::<Result<_>>()?;
+            side.set_outputs(outputs);
         }
         let is_all = self.first.is_all();
-        if !is_all && types.contains(&PARTS) {
+        if !is_all && types.iter().any(|ty| ty.stored_types().contains(&PARTS)) {
             return unsupported(format!("`UNION` in `{}`, because it has intervals that can look different although they have the same length. `UNION ALL` works", self.of.0.alias.name));
         }
         let only = |part: &SetOperation, mut sides: Vec<Query>, can_repeat: bool| if can_repeat && sides.len() == 1 { sides.remove(0) } else { part.combined(context, sides) };
@@ -146,9 +149,8 @@ impl<'a> Recursion<'a> {
         // Its rows are compared with all others later on, and with each other.
         let next = context.add(only(&self.next, next, true));
         let recursion = AllRounds { id, next, is_distinct: !is_all, rounds: Rounds::First(first) };
-        let plan = Plan::Scan { origin: Origin::Recursion(recursion), facts: Facts::unknown(types.iter().copied()) };
-        let columns = types.iter().enumerate().map(|(number, ty)| Expr::column(number, *ty)).collect();
-        Ok(Query::new(Plan::Project { input: Box::new(plan), columns }, names))
+        let plan = Plan::Scan { origin: Origin::Recursion(recursion), facts: Facts::unknown(types.iter().flat_map(|ty| ty.stored_types())) };
+        Ok(Query::returning(plan, columns_of(names.into_iter().zip(types))))
     }
 
     fn other_type(&self, number: usize, column: &str, first: Type, next: Type) -> Error {

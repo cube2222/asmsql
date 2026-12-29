@@ -275,7 +275,7 @@ fn errors() {
     assert!(fails("SELECT count(*) FROM t WHERE s->>'a' = '1'").starts_with("cannot convert "));
     assert_eq!(fails("SELECT '[1,]'::JSON"), "cannot convert '[1,]' to JSON. `TRY_CAST` would give null instead");
     for (sql, reason) in [
-        ("n->s", "only constants"), ("n->id", "only constants"), ("n->'$x'", "the path `$x`"), ("n->'$[**]'", "the path `$[**]`"), ("id->'a'", "INTEGER and not JSON"), ("s.a", "no column `s.a`"), ("s['a']", "neither a list nor JSON"),
+        ("n->s", "only constants"), ("n->id", "only constants"), ("n->'$x'", "the path `$x`"), ("n->'$[**]'", "the path `$[**]`"), ("id->'a'", "INTEGER and not JSON"), ("s.a", "no column `s.a`"), ("s['a']", "neither a list, a struct nor JSON"),
         ("nothing->'a'", "no column `nothing`"), ("nothing.a.b", "no column `nothing.a.b`"), ("n->'a' + 1", "calculating with JSON"), ("sum(n)", "JSON"), ("n[1:2]", "not supported"), ("5::JSON", "casting INTEGER to JSON"),
     ] {
         let error = fails(&format!("SELECT {sql} FROM t"));

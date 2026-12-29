@@ -106,7 +106,11 @@ impl<'a> Execution<'a> {
         cancel.note(|| format!("part {} has {} row{}, after {}", part.number, grouped(rows.len()), if rows.len() == 1 { "" } else { "s" }, in_ms(start.elapsed())));
         let outcome = match part.then {
             _ if part.enough.is_some_and(|enough| rows.len() < enough) => Outcome::TooFew,
-            Then::Return(names) => return Ok(Some((rows, names))),
+            Then::Return(columns) => {
+                let (names, types) = columns.into_iter().unzip();
+                // For `COPY`, it's only how many rows there were.
+                return Ok(Some((if self.copy.is_some() { rows } else { rows.with_types(types) }, names)));
+            }
             // A recursion may still be running, so the planner has to know if this fails.
             Then::Constant(wanted, ty) => match value(&rows, wanted, ty) {
                 Ok(value) => Outcome::Constant(value),
@@ -181,9 +185,8 @@ impl<'a> Execution<'a> {
     }
 
     fn rows_of(&self, part: &Part, cancel: &Cancel) -> Result<Rows> {
-        let (Some(copy), Then::Return(names)) = (self.copy, &part.then) else { return self.collected(part, None, cancel) };
-        let Plan::Project { columns, .. } = &part.plan else { unreachable!("the front end picks columns at the end") };
-        let to = copy.start(names, columns.iter().map(|column| column.ty).collect())?;
+        let (Some(copy), Then::Return(columns)) = (self.copy, &part.then) else { return self.collected(part, None, cancel) };
+        let to = copy.start(columns)?;
         // If the part fails, it may run again in another way. Aggregates do that if a sum needs more than 64 bits.
         let can_fail = || part.plan.operators().iter().any(|operator| matches!(operator, Plan::Aggregate { .. })) || part.plan.exprs().iter().any(|expr| expr.is_fallible());
         let goes_on = copy.can_start_again() || !can_fail();
@@ -364,7 +367,7 @@ fn value(rows: &Rows, wanted: Wanted, ty: Type) -> compiler::Result<Expr> {
     match wanted {
         Wanted::Exists => Ok(Expr::constant(!rows.is_empty() as i64, Type::Boolean)),
         Wanted::Value if rows.len() > 1 => Err(compiler::Error::SeveralRows),
-        Wanted::Value => Ok(rows.first_value().unwrap_or(Expr::null(ty))),
+        Wanted::Value => Ok(rows.first_value(ty).unwrap_or(Expr::null(ty))),
     }
 }
 

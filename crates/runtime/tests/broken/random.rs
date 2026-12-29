@@ -3,7 +3,8 @@
 use crate::{
     changes::{Change, Changes, Number, To},
     common::{Random, TestColumn},
-    parquet_writer::{Contents, write_lists},
+    nested::{NestedColumn, Node, random_nested},
+    parquet_writer::{Contents, write_nested},
     random_columns::{ListColumn, random_column, random_lists},
 };
 use compiler::IntervalKind;
@@ -29,11 +30,15 @@ pub fn file(seed: u64) -> File {
         columns.push(TestColumn::new("interval_1", Type::Interval(IntervalKind::Parts), values, true));
     }
     let lists: Vec<ListColumn> = (0..*random.pick(&[0, 0, 1, 1, 2])).map(|i| random_lists(i, rows, &mut random)).collect();
+    let nested: Vec<NestedColumn> = (0..*random.pick(&[0, 0, 1, 1, 2])).map(|i| {
+        let depth = 1 + random.below(4);
+        random_nested(i, rows, depth, &mut random)
+    }).collect();
     let contents = if random.below(2) == 0 { Contents::Mixed } else { Contents::Exotic };
 
     // Find out first which numbers there are. Kinds that are rare are changed as often as others.
     let (writer_seed, mut found) = (random.next(), Changes::new(vec![]));
-    write_lists(&columns, &lists, 0..rows, contents, &mut Random(writer_seed), &mut found);
+    write_nested(&columns, &lists, &nested, 0..rows, contents, &mut Random(writer_seed), &mut found);
     // Every now and then, nothing is wrong, which has to work twice as well.
     let count = *random.pick(&[0, 1, 1, 1, 1, 1, 1, 2, 3]);
     let changes: Vec<Change> = (0..count)
@@ -44,7 +49,7 @@ pub fn file(seed: u64) -> File {
             Change { number, nth, to: another_value(number, &mut random) }
         })
         .collect();
-    let mut file = write_lists(&columns, &lists, 0..rows, contents, &mut Random(writer_seed), &mut Changes::new(changes.clone()));
+    let mut file = write_nested(&columns, &lists, &nested, 0..rows, contents, &mut Random(writer_seed), &mut Changes::new(changes.clone()));
     let mut name = format!("seed {seed}, {changes:?}");
     if random.below(4) == 0 {
         for _ in 0..1 + random.below(3) {
@@ -53,13 +58,29 @@ pub fn file(seed: u64) -> File {
             name += &format!(", byte {at} is {byte}");
         }
     }
-    let types: Vec<Type> = columns.iter().map(|column| column.ty).collect();
-    let names: Vec<String> = columns.into_iter().map(|column| column.name).collect();
+    let mut types: Vec<Type> = columns.iter().map(|column| column.ty).collect();
+    let mut names: Vec<String> = columns.into_iter().map(|column| column.name).collect();
+    let structs: Vec<String> = nested.iter().map(|column| column.name.clone()).collect();
+    let mut fields = vec![];
     let lists: Vec<String> = lists.into_iter().map(|column| column.values.name).collect();
-    let mut queries = vec![format!("SELECT {} FROM t", [&names[..], &lists].concat().join(", "))];
+    let mut queries = vec![format!("SELECT {} FROM t", [&names[..], &lists, &structs].concat().join(", "))];
+    for column in &nested {
+        for (path, node) in column.node.paths() {
+            let sql = path.iter().fold(column.name.clone(), |sql, name| format!("{sql}.\"{name}\""));
+            match node {
+                Node::Values(values) => {
+                    names.push(sql);
+                    types.push(values.ty);
+                }
+                _ => fields.push(sql),
+            }
+        }
+    }
     let others = queries_for(&names, &types, &mut random);
     queries.extend((0..3).map(|_| random.pick(&others).clone()));
     let others: Vec<String> = lists.iter().flat_map(|name| queries_for_lists(name, &mut random)).collect();
+    queries.extend((0..others.len().min(3)).map(|_| random.pick(&others).clone()));
+    let others: Vec<String> = fields.iter().flat_map(|name| queries_for_fields(name, random.pick(&names).clone().as_str())).collect();
     queries.extend((0..others.len().min(3)).map(|_| random.pick(&others).clone()));
     File { name, bytes: file.bytes, queries, filtering: *random.pick(&[Filtering::First, Filtering::Together, Filtering::AnyOrder]) }
 }
@@ -147,5 +168,20 @@ fn queries_for_lists(name: &str, random: &mut Random) -> Vec<String> {
         format!("SELECT count(*) FROM t JOIN t AS other ON t.{name} = other.{name}"),
         format!("SELECT count(*) FROM t WHERE {name} IS NOT NULL"),
         format!("SELECT array_agg({name}[1] ORDER BY id) FROM t"),
+    ]
+}
+
+/// Queries for a struct, or for a list that's in one.
+fn queries_for_fields(name: &str, other: &str) -> Vec<String> {
+    vec![
+        format!("SELECT {name} IS NULL, count(*), count({name}), count({other}) FROM t GROUP BY 1"),
+        format!("SELECT {name}, count(*) FROM t GROUP BY {name}"),
+        format!("SELECT id, {name} FROM t ORDER BY {name} DESC, id LIMIT 100"),
+        format!("SELECT count(*), max({other}) FROM t WHERE {name} IS NOT NULL"),
+        format!("SELECT count(DISTINCT {name}), max({name}) FROM t"),
+        format!("SELECT count(*) FROM t JOIN t AS other ON t.{name} = other.{name}"),
+        format!("SELECT CAST({name} AS VARCHAR) || '.' FROM t WHERE {other} IS NOT NULL"),
+        format!("SELECT to_json({name}), {other} FROM t"),
+        format!("SELECT lag({name}) OVER (ORDER BY id) FROM t"),
     ]
 }

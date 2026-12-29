@@ -1,7 +1,8 @@
 //! What a Parquet file says about its columns, and the footer with that.
 
 use super::thrift::Struct;
-use compiler::{Type, lists::values_of};
+use compiler::{StructFields, Type};
+use std::ops::RangeFrom;
 
 /// Numbers in `parquet.thrift`.
 const OPTIONAL: i32 = 1;
@@ -59,40 +60,74 @@ fn bytes_for(digits: u8) -> usize {
     (1..=16).find(|bytes| 10i128.pow(digits as u32) - 1 <= i128::MAX >> (128 - 8 * bytes)).expect("there are at most 38 digits")
 }
 
-/// A column of the file.
+/// A column of the file. If it's a struct, there are others in it.
 #[derive(Clone, Debug)]
 pub struct Field {
     pub name: String,
     pub ty: Type,
 }
 
-impl Field {
-    /// The type of its values, also if these are in lists, and how many lists are within each other.
-    pub fn values(&self) -> (Type, u8) {
-        let (mut ty, mut depth) = (self.ty, 0);
-        while let Some(of) = values_of(ty) {
-            (ty, depth) = (of, depth + 1);
-        }
-        (ty, depth)
+/// A column with values. These can be in lists and structs, which are then a part of the column.
+#[derive(Clone, Debug)]
+pub struct Leaf {
+    /// Where the values are in the schema.
+    pub path: Vec<String>,
+    /// What's around each of them, from the outside to the inside.
+    pub around: Vec<Around>,
+    /// Their type, without anything around them.
+    pub ty: Type,
+    /// Which column of the rows has them, or lists of them.
+    pub column: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Around {
+    List,
+    /// With the column of the rows that says whether the struct is there. Within lists, it has lists of that.
+    Struct(usize),
+}
+
+/// What the fields of a struct are called. They have no names in a row, where these are the ones of DuckDB.
+fn names(of: &StructFields) -> impl Iterator<Item = (String, Type)> {
+    of.fields.iter().enumerate().map(|(number, (name, ty))| (if name.is_empty() { format!("element{}", number + 1) } else { name.clone() }, *ty))
+}
+
+impl Leaf {
+    /// Those of all fields, whose rows have [all of their parts](Type::stored_types) next to each other.
+    pub fn of(fields: &[Field]) -> Vec<Leaf> {
+        let (mut leaves, mut columns) = (vec![], 0..);
+        fields.iter().for_each(|Field { name, ty }| Leaf::add(vec![name.clone()], vec![], *ty, &mut columns, &mut leaves));
+        leaves
     }
 
-    /// Where its values are in the schema.
-    pub fn path(&self) -> Vec<String> {
-        let (_, depth) = self.values();
-        [self.name.clone()].into_iter().chain((0..depth).flat_map(|_| ["list".into(), "element".into()])).collect()
-    }
-
-    /// Everything in the schema that belongs to it. `is_text` says whether all of its texts are valid UTF-8. Otherwise, they are bytes for the reader.
-    fn schema(&self, is_text: bool) -> Vec<Struct> {
-        let mut elements = vec![];
-        let (mut name, mut ty) = (&self.name[..], self.ty);
-        while let Some(of) = values_of(ty) {
-            elements.push(Struct::default().int(3, OPTIONAL).binary(4, name.as_bytes()).int(5, 1).int(6, 3).structure(10, Struct::default().structure(3, Struct::default())));
-            elements.push(Struct::default().int(3, REPEATED).binary(4, b"list").int(5, 1));
-            (name, ty) = ("element", of);
+    fn add(path: Vec<String>, around: Vec<Around>, ty: Type, columns: &mut RangeFrom<usize>, to: &mut Vec<Leaf>) {
+        let mut column = || columns.next().expect("there are enough numbers");
+        match ty {
+            Type::List(of) => Leaf::add([path, vec!["list".into(), "element".into()]].concat(), [around, vec![Around::List]].concat(), *of, columns, to),
+            Type::Struct(of) => {
+                let around = [around, vec![Around::Struct(column())]].concat();
+                names(of).for_each(|(name, ty)| Leaf::add([path.clone(), vec![name]].concat(), around.clone(), ty, columns, to));
+            }
+            _ => to.push(Leaf { path, around, ty, column: column() }),
         }
-        elements.push(leaf(name, ty, is_text));
-        elements
+    }
+}
+
+/// Adds everything in the schema that belongs to a column. `are_texts` says for each column with values whether all of its texts are valid UTF-8. Otherwise, they are bytes
+/// for the reader.
+fn add_schema(name: &str, ty: Type, are_texts: &mut impl Iterator<Item = bool>, elements: &mut Vec<Struct>) {
+    let group = |repetition: i32, name: &str, children: usize| Struct::default().int(3, repetition).binary(4, name.as_bytes()).int(5, children as i32);
+    match ty {
+        Type::List(of) => {
+            elements.push(group(OPTIONAL, name, 1).int(6, 3).structure(10, Struct::default().structure(3, Struct::default())));
+            elements.push(group(REPEATED, "list", 1));
+            add_schema("element", *of, are_texts, elements);
+        }
+        Type::Struct(of) => {
+            elements.push(group(OPTIONAL, name, of.fields.len()));
+            names(of).for_each(|(name, ty)| add_schema(&name, ty, are_texts, elements));
+        }
+        _ => elements.push(leaf(name, ty, are_texts.next().expect("there's one for each column"))),
     }
 }
 
@@ -155,10 +190,12 @@ pub struct ColumnChunk {
 /// Everything after the last row group.
 pub fn footer(fields: &[Field], are_texts: &[bool], row_groups: Vec<RowGroup>) -> Vec<u8> {
     let root = Struct::default().binary(4, b"schema").int(5, fields.len() as i32);
-    let schema: Vec<Struct> = [root].into_iter().chain(fields.iter().zip(are_texts).flat_map(|(field, is_text)| field.schema(*is_text))).collect();
+    let (mut schema, mut are_texts) = (vec![root], are_texts.iter().copied());
+    fields.iter().for_each(|Field { name, ty }| add_schema(name, *ty, &mut are_texts, &mut schema));
+    let leaves = Leaf::of(fields);
     let rows: usize = row_groups.iter().map(|group| group.rows).sum();
-    let groups = row_groups.into_iter().map(|group| group.metadata(fields)).collect();
-    let orders = fields.iter().map(|_| Struct::default().structure(1, Struct::default())).collect();
+    let groups = row_groups.into_iter().map(|group| group.metadata(&leaves)).collect();
+    let orders = leaves.iter().map(|_| Struct::default().structure(1, Struct::default())).collect();
     let footer = Struct::default()
         .int(1, 1)
         .structures(2, schema)
@@ -175,17 +212,17 @@ pub fn footer(fields: &[Field], are_texts: &[bool], row_groups: Vec<RowGroup>) -
 pub const MAGIC: &[u8] = b"PAR1";
 
 impl RowGroup {
-    fn metadata(self, fields: &[Field]) -> Struct {
+    fn metadata(self, leaves: &[Leaf]) -> Struct {
         let RowGroup { rows, start, columns } = self;
         let sizes = |size: fn(&ColumnChunk) -> usize| columns.iter().map(size).sum::<usize>() as i64;
         let (uncompressed, compressed) = (sizes(|column| column.uncompressed), sizes(|column| column.compressed));
-        let of_column = |(field, column): (&Field, ColumnChunk)| {
-            let ty = Physical::of(field.ty).number();
+        let of_column = |(leaf, column): (&Leaf, ColumnChunk)| {
+            let ty = Physical::of(leaf.ty).number();
             let first = start + column.dictionary.unwrap_or(column.first_page);
             let metadata = Struct::default()
                 .int(1, ty)
                 .ints(2, &column.encodings)
-                .texts(3, &field.path())
+                .texts(3, &leaf.path)
                 .int(4, column.codec)
                 .long(5, column.values as i64)
                 .long(6, column.uncompressed as i64)
@@ -195,7 +232,7 @@ impl RowGroup {
                 .structure(12, column.statistics);
             Struct::default().long(2, first as i64).structure(3, metadata)
         };
-        let columns = fields.iter().zip(columns).map(of_column).collect();
+        let columns = leaves.iter().zip(columns).map(of_column).collect();
         Struct::default().structures(1, columns).long(2, uncompressed).long(3, rows as i64).long(5, start as i64).long(6, compressed)
     }
 }

@@ -365,7 +365,7 @@ impl LineTable {
         let density = Density::new(&sample);
         let estimated_rows = Estimate(density.rows(files.iter().map(|file| file.size as usize).sum()).min(most_rows));
         let (names, columns): (Vec<String>, Vec<Column>) = columns.into_iter().map(|(name, ty)| (name, Column::any(ty, true))).unzip();
-        let file_columns = FileColumns::new(names.iter().map(|name| &name[..]), &[], folders, &names_of(&files));
+        let file_columns = FileColumns::new(names.len(), names.iter().map(|name| &name[..]), &[], folders, &names_of(&files));
         let columns = columns.into_iter().chain(file_columns.facts()).collect();
         let piece = if is_remote { options.remote_piece } else { options.piece };
         let in_memory = sample.iter().map(|sample| sample.bytes().len()).sum();

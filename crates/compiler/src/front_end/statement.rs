@@ -1,6 +1,6 @@
 //! Parses SQL, and finds out what's in there before anything is known about the tables.
 
-use super::{Clauses, array_of, as_of, depth::{self, Balance, DEEPEST, DEEPEST_FOR_PARSER}, json_table, kept_order, lambda, outside, script::{Command, commands}, star, subqueries::{Carried, Change, Context, id}, unnest, unsupported, walk::{walk, walk_mut}, windows};
+use super::{Clauses, array_of, as_of, depth::{self, Balance, DEEPEST, DEEPEST_FOR_PARSER}, json_table, kept_order, lambda, outside, script::{Command, commands}, star, structs, subqueries::{Carried, Change, Context, id}, unnest, unsupported, walk::{walk, walk_mut}, windows};
 use crate::{Error, Known, Program, Result, Schema, SubqueryId, Zone};
 use sqlparser::{
     ast::{self, LimitClause, ObjectNamePart, SetExpr, SetOperator, SetQuantifier, Visitor, VisitorMut},
@@ -92,6 +92,8 @@ impl Statement {
             }
             let root = context.add(root?);
             let (queries, first) = context.into_queries();
+            queries[root].result().into_iter().try_for_each(|(_, ty)| structs::check(ty))?;
+            queries.iter().try_for_each(|query| structs::check_plan(&query.plan))?;
             return Ok(Program { queries, root, first });
         }
     }

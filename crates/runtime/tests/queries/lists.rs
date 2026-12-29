@@ -879,7 +879,7 @@ fn single_lists() {
         ("[1] + 1", "error: not supported: calculating with INTEGER[] and INTEGER"),
         ("sum([1])", "error: not supported: `sum([1])`, because it's of INTEGER[]"),
         ("median([1])", "error: not supported: `median([1])`, because it's of INTEGER[]"),
-        ("('{\"x\": 1}'::JSON)['x'], 5[1]", "error: not supported: `5[1]`, because `5` is INTEGER and neither a list nor JSON"),
+        ("('{\"x\": 1}'::JSON)['x'], 5[1]", "error: not supported: `5[1]`, because `5` is INTEGER, and neither a list, a struct nor JSON"),
         ("[1]['x']", "error: not supported: `[1]['x']`, because a place in a list has to be a whole number"),
         ("['{\"x\": [1, 7]}'::JSON][1]['x'][1]", "7"),
         // Arrays in JSON.

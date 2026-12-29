@@ -24,6 +24,9 @@ mod handmade;
 mod parquet_writer;
 mod places;
 mod random;
+#[path = "../queries/nested.rs"]
+#[allow(dead_code)]
+mod nested;
 #[path = "../queries/random_columns.rs"]
 #[allow(dead_code)]
 mod random_columns;

@@ -1,7 +1,7 @@
 //! Results of queries.
 
 use crate::{JoinedRows, Note, Result, Type, Zone, kernels::Compiled, limit::QueryMemory, text::Texts};
-use compiler::{ColumnType, ConstantText, Expr, IntervalKind, OutputColumn, Text, intervals, large, lists::{List, write_list}, parts_of_interval, unsigned, write_interval, write_value};
+use compiler::{ColumnType, ConstantText, Expr, IntervalKind, OutputColumn, StructFields, Text, intervals, large, lists::{List, quoted, write_list, write_quoted}, parts_of_interval, unsigned, write_interval, write_value};
 use std::{any::Any, fmt, ops::Range, sync::Arc};
 
 #[derive(Debug)]
@@ -22,6 +22,8 @@ pub struct QueryResult {
 #[derive(Debug, Default)]
 pub struct Rows {
     columns: Vec<OutputColumn>,
+    /// The types of the values, if some of them are structs. Then these are made of several columns.
+    types: Vec<Type>,
     /// The size of a row, in numbers.
     width: usize,
     /// Each of these has some whole rows. Not all of them have to be part of the result.
@@ -45,7 +47,12 @@ impl Rows {
     /// All rows of the parts.
     pub(crate) fn new(columns: Vec<OutputColumn>, width: usize, parts: Vec<Vec<i64>>, texts: Vec<Vec<u8>>) -> Self {
         let pieces = parts.iter().enumerate().map(|(part, numbers)| Piece { part, numbers: 0..numbers.len() }).collect();
-        Rows { columns, width, parts, pieces, _texts: texts, _constants: vec![] }
+        Rows { columns, types: vec![], width, parts, pieces, _texts: texts, _constants: vec![] }
+    }
+
+    /// The same as values of these types.
+    pub(crate) fn with_types(self, types: Vec<Type>) -> Self {
+        if types.iter().any(|ty| ty.is_composite()) { Rows { types, ..self } } else { self }
     }
 
     /// A single row with a number.
@@ -130,13 +137,13 @@ impl Rows {
         if self.columns.iter().any(|column| is_text(&column)) && self.len() * 2 >= groups {
             return Ok(Rows { _texts: texts, ..self });
         }
-        let Rows { columns, width, mut parts, pieces, _constants, .. } = self;
+        let Rows { columns, types, width, mut parts, pieces, _constants, .. } = self;
         let mut copies = Texts::new(memory);
         for Piece { part, numbers } in &pieces {
             let rows = &mut parts[*part][numbers.clone()];
             columns.iter().filter(is_text).try_for_each(|column| unsafe { copies.keep_all(rows, width, column.value) })?;
         }
-        Ok(Rows { columns, width, parts, pieces, _texts: copies.into_chunks(), _constants })
+        Ok(Rows { columns, types, width, parts, pieces, _texts: copies.into_chunks(), _constants })
     }
 
     /// Where the columns are in a row.
@@ -163,19 +170,20 @@ impl Rows {
         Arc::new((self._texts, self._constants))
     }
 
-    /// The value in the first row and column as a constant. `None` if it's null, or if there's no row.
-    pub(crate) fn first_value(&self) -> Option<Expr> {
+    /// The first value of the first row as a constant. `None` if there's no row.
+    pub(crate) fn first_value(&self, of: Type) -> Option<Expr> {
         let row = self.pieces().find(|piece| !piece.is_empty())?;
-        let OutputColumn { ty, value, present } = self.columns[0];
-        if present.is_some_and(|present| row[present] == 0) {
-            return None;
-        }
-        Some(match ty {
-            _ if ty.is_text() => Expr { ty, ..Expr::text(unsafe { (*row[value..].as_ptr().cast::<Text>()).bytes() }) },
-            // Constants with 32 bits have a sign.
-            _ if ty.stored() == ColumnType::Int32 => Expr::constant(row[value] as i32 as i64, ty),
-            _ => Expr::constant(row[value], ty),
-        })
+        let mut columns = self.columns.iter();
+        Some(Expr::each_stored(of, &mut |_| {
+            let OutputColumn { ty, value, present } = *columns.next().expect("the query returns it");
+            match ty {
+                _ if present.is_some_and(|present| row[present] == 0) => Expr::null(ty),
+                _ if ty.is_text() => Expr { ty, ..Expr::text(unsafe { (*row[value..].as_ptr().cast::<Text>()).bytes() }) },
+                // Constants with 32 bits have a sign.
+                _ if ty.stored() == ColumnType::Int32 => Expr::constant(row[value] as i32 as i64, ty),
+                _ => Expr::constant(row[value], ty),
+            }
+        }))
     }
 
     pub fn len(&self) -> usize {
@@ -188,17 +196,74 @@ impl Rows {
 
     /// The values of each row, or `None` for null.
     pub fn iter(&self) -> impl Iterator<Item = impl Iterator<Item = Option<Value<'_>>>> {
-        self.pieces.iter().flat_map(|piece| self.parts[piece.part][piece.numbers.clone()].chunks_exact(self.width)).map(|row| {
-            let is_present = |column: &OutputColumn| column.present.is_none_or(|p| row[p] == 1);
-            let value = |column: &OutputColumn| match column.ty {
-                ty if ty.is_text() => {
-                    let bytes = unsafe { (*row[column.value..].as_ptr().cast::<Text>()).bytes() };
-                    Value::of_bytes(bytes, ty)
-                }
-                ty => Value::new(row[column.value], ty),
-            };
-            self.columns.iter().map(move |column| is_present(column).then(|| value(column)))
+        // Without any structs, each column is a value.
+        let widths: Vec<(Type, usize)> = match &self.types[..] {
+            [] => self.columns.iter().map(|column| (column.ty, 1)).collect(),
+            types => types.iter().map(|ty| (*ty, ty.stored_types().len())).collect(),
+        };
+        let widths: Arc<[(Type, usize)]> = widths.into();
+        self.pieces.iter().flat_map(|piece| self.parts[piece.part][piece.numbers.clone()].chunks_exact(self.width)).map(move |row| {
+            let (widths, mut columns) = (widths.clone(), &self.columns[..]);
+            (0..widths.len()).map(move |number| {
+                let (ty, width) = widths[number];
+                let (own, others) = columns.split_at(width);
+                columns = others;
+                value_of(row, own, ty)
+            })
         })
+    }
+}
+
+/// A value of a row, which has these columns. `None` for null.
+fn value_of<'a>(row: &'a [i64], columns: &'a [OutputColumn], ty: Type) -> Option<Value<'a>> {
+    // Its type can also say that it's a decimal that needs more than 64 bits, which doesn't matter for a struct.
+    let OutputColumn { value, present, ty: stored } = columns[0];
+    let ty = if ty.is_composite() { ty } else { stored };
+    present.is_none_or(|present| row[present] == 1).then(|| match ty {
+        Type::Struct(of) => Value::Struct(Struct { of, row, columns: &columns[1..] }),
+        _ if ty.is_text() => Value::of_bytes(unsafe { (*row[value..].as_ptr().cast::<Text>()).bytes() }, ty),
+        _ => Value::new(row[value], ty),
+    })
+}
+
+/// A struct in a row of a result.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Struct<'a> {
+    of: &'static StructFields,
+    row: &'a [i64],
+    /// Those of its fields.
+    columns: &'a [OutputColumn],
+}
+
+impl<'a> Struct<'a> {
+    /// The names and values of its fields. In a row without names, they are empty.
+    pub fn fields(self) -> impl Iterator<Item = (&'static str, Option<Value<'a>>)> {
+        let mut columns = self.columns;
+        self.of.fields.iter().map(move |(name, ty)| {
+            let (own, others) = columns.split_at(ty.stored_types().len());
+            columns = others;
+            (&name[..], value_of(self.row, own, *ty))
+        })
+    }
+}
+
+impl fmt::Display for Struct<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let have_names = self.of.have_names();
+        f.write_str(if have_names { "{" } else { "(" })?;
+        for (number, ((name, value), (_, ty))) in self.fields().zip(&self.of.fields).enumerate() {
+            f.write_str(if number > 0 { ", " } else { "" })?;
+            if have_names {
+                write!(f, "{}: ", quoted(name))?;
+            }
+            match value {
+                None => f.write_str("NULL")?,
+                // These have brackets of their own.
+                Some(value) if matches!(ty, Type::Struct(_) | Type::List(_)) => value.fmt(f)?,
+                Some(value) => write_quoted(f, &value.to_string())?,
+            }
+        }
+        f.write_str(if have_names { "}" } else { ")" })
     }
 }
 
@@ -230,6 +295,7 @@ pub enum Value<'a> {
     /// Doesn't have to be valid UTF-8.
     Text(&'a [u8]),
     List(List<'a>),
+    Struct(Struct<'a>),
 }
 
 impl<'a> Value<'a> {
@@ -262,6 +328,7 @@ impl<'a> Value<'a> {
             Type::Float32 => Value::Float32(f32::from_bits(number as u32)),
             Type::Float64 => Value::Float64(f64::from_bits(number as u64)),
             Type::Text | Type::Json | Type::List(_) | Type::LargeDecimal { .. } => panic!("text has two numbers"),
+            Type::Struct(_) => panic!("a struct has several columns"),
         }
     }
 }
@@ -285,6 +352,7 @@ impl fmt::Display for Value<'_> {
             Value::Float64(value) => (value.to_bits() as i64, Type::Float64),
             Value::Text(text) => return f.write_str(&String::from_utf8_lossy(text)),
             Value::List(list) => return write_list(f, list),
+            Value::Struct(of) => return of.fmt(f),
             Value::LargeDecimal(number, scale) => return large::write(f, number, scale),
         };
         write_value(f, number, ty)

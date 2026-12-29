@@ -19,8 +19,10 @@ use super::{
     days,
     expression::{Aggregates, Scope, aggregates, alternatives, expression, is_aggregate, unnamed_arguments},
     intervals::{self, Timed},
+    key_columns,
     level::Level,
-    sort_key,
+    sort_key, sort_keys,
+    structs::Parts,
     subqueries::Context,
     types, unsupported,
     walk::{walk, walk_mut},
@@ -310,8 +312,8 @@ struct Call {
 
 enum Of {
     Aggregates(Aggregates, Frame),
-    /// Everything that isn't an aggregate.
-    Function(WindowValue),
+    /// Everything that isn't an aggregate. A struct has several values.
+    Function(Vec<WindowValue>, Parts),
 }
 
 /// What the rows are sorted by for some functions.
@@ -436,7 +438,7 @@ impl Sort {
         let of_calls: Vec<Vec<usize>> = calls.iter().map(|call| {
             let values = match &call.of {
                 Of::Aggregates(aggregates, frame) => aggregates.parts.iter().map(|part| WindowValue::Aggregate(part.clone(), frame.clone())).collect(),
-                Of::Function(value) => vec![value.clone()],
+                Of::Function(values, _) => values.clone(),
             };
             let functions = values.into_iter().map(|value| {
                 let function = WindowFunction { partition: partition.len(), order: partition.len() + call.order.len(), value };
@@ -459,12 +461,12 @@ impl Call {
         let Some(WindowType::WindowSpec(window)) = &function.over else { unreachable!("names were replaced") };
         let mut partition = own.to_vec();
         for key in &window.partition_by {
-            let key = expression(key, scope)?;
-            intervals::check_key(key.ty)?;
-            let key = intervals::sortable(key);
-            // One that's the same for all rows makes no difference.
-            if !key.columns().is_empty() && !partition.contains(&key) {
-                partition.push(key);
+            for key in key_columns(expression(key, scope)?)? {
+                let key = intervals::sortable(key);
+                // One that's the same for all rows makes no difference.
+                if !key.columns().is_empty() && !partition.contains(&key) {
+                    partition.push(key);
+                }
             }
         }
         let mut order: Vec<SortKey> = vec![];
@@ -480,10 +482,11 @@ impl Call {
             frame(window, scope, None)?
         };
         for ast::OrderByExpr { expr, options, .. } in &window.order_by {
-            let key = sort_key(expression(expr, scope)?, options)?;
-            let is_new = !partition.contains(&key.expr) && order.iter().all(|other| other.expr != key.expr);
-            if !key.expr.columns().is_empty() && is_new {
-                order.push(key);
+            for key in sort_keys(expression(expr, scope)?, options)? {
+                let is_new = !partition.contains(&key.expr) && order.iter().all(|other| other.expr != key.expr);
+                if !key.expr.columns().is_empty() && is_new {
+                    order.push(key);
+                }
             }
         }
         // The same without a window, and without what says whether nulls count.
@@ -499,7 +502,8 @@ impl Call {
             }
             Of::Aggregates(aggregates, frame)
         } else {
-            Of::Function(value_of(&expr, plain, nulls, frame, scope)?)
+            let (values, parts) = value_of(&expr, plain, nulls, frame, scope)?;
+            Of::Function(values, parts)
         };
         Ok(Call { partition, order, has_limits: has_limits(window), of, expr })
     }
@@ -517,7 +521,7 @@ impl Call {
     fn value(&self, mut columns: impl Iterator<Item = Expr>) -> Expr {
         match &self.of {
             Of::Aggregates(aggregates, _) => aggregates.value(columns),
-            Of::Function(_) => columns.next().expect("there is one"),
+            Of::Function(_, parts) => parts.value(&mut columns),
         }
     }
 
@@ -530,7 +534,7 @@ impl Call {
     fn depends_on_ties(&self) -> bool {
         match &self.of {
             Of::Aggregates(_, frame) => frame.units == FrameUnits::Rows || frame.excluded == Excluded::CurrentRow,
-            Of::Function(value) => !matches!(value, WindowValue::Rank | WindowValue::DenseRank | WindowValue::PercentRank | WindowValue::CumeDist),
+            Of::Function(values, _) => !matches!(values[0], WindowValue::Rank | WindowValue::DenseRank | WindowValue::PercentRank | WindowValue::CumeDist),
         }
     }
 }
@@ -559,7 +563,7 @@ fn take_null_treatment(function: &mut ast::Function) -> Option<NullTreatment> {
 }
 
 /// A window function that isn't an aggregate. `plain` is only its name and its arguments.
-fn value_of(expr: &ast::Expr, plain: ast::Function, nulls: Option<NullTreatment>, frame: Frame, scope: &mut dyn Scope) -> Result<WindowValue> {
+fn value_of(expr: &ast::Expr, plain: ast::Function, nulls: Option<NullTreatment>, frame: Frame, scope: &mut dyn Scope) -> Result<(Vec<WindowValue>, Parts)> {
     let name = plain.name.to_string().to_lowercase();
     let plain = ast::Expr::Function(plain);
     let ast::Expr::Function(function) = &plain else { unreachable!("it was just made") };
@@ -581,23 +585,26 @@ fn value_of(expr: &ast::Expr, plain: ast::Function, nulls: Option<NullTreatment>
         _ => None,
     };
     if let Some(simple) = simple {
-        return if nulls.is_some() { unsupported(expr) } else { Ok(simple) };
+        return if nulls.is_some() { unsupported(expr) } else { Ok((vec![simple], Parts::Itself)) };
     }
-    let of = |place: WindowPlace, value: &ast::Expr, scope: &mut dyn Scope| Ok(WindowValue::Of { place, value: expression(value, scope)?, frame: frame.clone(), ignores_nulls });
+    let of = |place: WindowPlace, value: &ast::Expr, ignores_nulls: bool, scope: &mut dyn Scope| {
+        let (values, parts) = Parts::of(expression(value, scope)?, ignores_nulls)?;
+        Ok((values.into_iter().map(|value| WindowValue::Of { place: place.clone(), value, frame: frame.clone(), ignores_nulls }).collect(), parts))
+    };
     let whole = |number: &ast::Expr, scope: &mut dyn Scope| {
         let number = expression(number, scope)?;
         if types::is_null(&number) || matches!(number.ty, Type::Int32 | Type::Int64) { Ok(number) } else { unsupported(format!("`{expr}`, because it needs a whole number")) }
     };
     match (&name[..], &arguments[..]) {
-        ("first_value" | "first" | "arbitrary", [value]) => of(WindowPlace::First, value, scope),
-        ("last_value" | "last", [value]) => of(WindowPlace::Last, value, scope),
-        ("any_value", [value]) => Ok(WindowValue::Of { place: WindowPlace::First, value: expression(value, scope)?, frame, ignores_nulls: true }),
+        ("first_value" | "first" | "arbitrary", [value]) => of(WindowPlace::First, value, ignores_nulls, scope),
+        ("last_value" | "last", [value]) => of(WindowPlace::Last, value, ignores_nulls, scope),
+        ("any_value", [value]) => of(WindowPlace::First, value, true, scope),
         ("nth_value", [value, number]) => {
             let number = whole(number, scope)?;
             if types::constant(&number).is_some_and(|number| number < 1) {
                 return unsupported(format!("`{expr}`, because rows are counted from 1"));
             }
-            of(WindowPlace::Nth(number), value, scope)
+            of(WindowPlace::Nth(number), value, ignores_nulls, scope)
         }
         ("lag" | "lead", [value, others @ ..]) if others.len() <= 2 => {
             let rows = others.first().map_or(Ok(Expr::constant(1, Type::Int32)), |rows| whole(rows, scope))?;
@@ -608,7 +615,10 @@ fn value_of(expr: &ast::Expr, plain: ast::Function, nulls: Option<NullTreatment>
             let rows = if name == "lag" { rows } else { types::negative(rows)? };
             let mut values = alternatives(&[Some(*value), otherwise], scope)?.into_iter();
             let (value, otherwise) = (values.next().expect("there are two"), values.next().expect("there are two"));
-            Ok(WindowValue::Before { value, rows, otherwise, ignores_nulls })
+            let (values, parts) = Parts::of(value, ignores_nulls)?;
+            let (others, _) = Parts::of(otherwise, ignores_nulls)?;
+            let before = |(value, otherwise)| WindowValue::Before { value, rows: rows.clone(), otherwise, ignores_nulls };
+            Ok((values.into_iter().zip(others).map(before).collect(), parts))
         }
         _ => unsupported(expr),
     }

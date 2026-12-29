@@ -7,7 +7,7 @@ use super::{
     columns::{Column, Piece, Values},
     dictionary::{self, Dictionary},
     hybrid,
-    schema::{ColumnChunk, Field, Physical, RowGroup},
+    schema::{Around, ColumnChunk, Leaf, Physical, RowGroup},
     snappy,
     thrift::Struct,
 };
@@ -47,12 +47,12 @@ pub struct Encoded {
     pub are_texts: Vec<bool>,
 }
 
-/// The values of a column, without any lists around them.
-struct Leaf {
+/// The values of a column, without any lists and structs around them.
+struct Flat {
     ty: Type,
     physical: Physical,
     values: Values,
-    /// Whether each value is there, or in a list, how much of what's around it. `None` if all are.
+    /// Whether each value is there, and otherwise, how much of what's around it. `None` if all are.
     definition: Option<Vec<u8>>,
     /// For each value in a list, whether it goes on or a new one starts.
     repetition: Option<Vec<u8>>,
@@ -62,10 +62,10 @@ struct Leaf {
     count: usize,
 }
 
-pub fn row_group(fields: &[Field], pieces: &[(&Piece, Range<usize>)], compression: Compression) -> Encoded {
+pub fn row_group(leaves: &[Leaf], pieces: &[(&Piece, Range<usize>)], compression: Compression) -> Encoded {
     let rows = pieces.iter().map(|(_, rows)| rows.len()).sum();
     let mut bytes = vec![];
-    let columns = fields.iter().enumerate().map(|(number, field)| Leaf::new(field, Column::gather(pieces, number), rows).encode(compression, &mut bytes));
+    let columns = leaves.iter().map(|leaf| Flat::new(leaf, pieces, rows).encode(compression, &mut bytes));
     let (columns, are_texts) = columns.unzip();
     Encoded { bytes, group: RowGroup { rows, start: 0, columns }, are_texts }
 }
@@ -84,63 +84,108 @@ fn values_for(ty: Type) -> Values {
     }
 }
 
-// ---- Lists ----
+// ---- Lists and structs ----
 
 /// The values of lists, with everything that says where the lists start and end.
-#[derive(Default)]
-struct Flat {
+struct Levels {
     definition: Vec<u8>,
     repetition: Vec<u8>,
+    values: Values,
 }
 
-impl Flat {
-    /// Adds a value, which can be a list. `around` lists are around it, and its first value has this repetition level.
-    fn add(&mut self, item: Option<Item>, ty: Type, repetition: u8, around: u8, values: &mut Values) {
-        let mut push = |definition: u8| {
+/// Where a value is in what's around it.
+#[derive(Clone, Copy)]
+struct Place {
+    /// How much of that is there.
+    definition: u8,
+    /// Whether it's the first value of a list, or how many lists go on.
+    repetition: u8,
+    /// How many lists are around it.
+    lists: u8,
+}
+
+impl Levels {
+    /// Adds a value, which can be a list. `structs` says for each struct that's still around it whether it's there, or has lists of that. All have their type.
+    fn add(&mut self, around: &[Around], (ty, item): (Type, Option<Item>), structs: &[(Type, Option<Item>)], place: Place) {
+        let Place { definition, repetition, lists } = place;
+        let mut push = |more: u8| {
             self.repetition.push(repetition);
-            self.definition.push(2 * around + definition);
+            self.definition.push(definition + more);
         };
-        match (item, ty) {
-            (None, _) => push(0),
-            (Some(Item::Bytes(bytes)), Type::List(of)) => {
-                let list = List::new(*of, bytes);
-                if list.is_empty() {
-                    return push(1);
-                }
-                for (number, item) in list.iter().enumerate() {
-                    self.add(item, *of, if number == 0 { repetition } else { around + 1 }, around + 1, values);
+        match around {
+            [] => {
+                push(item.is_some() as u8);
+                match (item, &mut self.values) {
+                    (None, _) => {}
+                    (Some(Item::Number(number)), Values::Small(values)) => values.push(number as i32),
+                    (Some(Item::Number(number)), Values::Long(values)) => values.push(number),
+                    (Some(Item::Bytes(bytes)), Values::Bytes(texts)) => texts.push(bytes),
+                    _ => unreachable!("they were made for this type"),
                 }
             }
-            (Some(item), _) => {
-                push(1);
-                match (item, values) {
-                    (Item::Number(number), Values::Small(values)) => values.push(number as i32),
-                    (Item::Number(number), Values::Long(values)) => values.push(number),
-                    (Item::Bytes(bytes), Values::Bytes(texts)) => texts.push(bytes),
-                    _ => unreachable!("they were made for this type"),
+            [Around::Struct(_), rest @ ..] => match structs[0].1 {
+                None => push(0),
+                Some(_) => self.add(rest, (ty, item), &structs[1..], Place { definition: definition + 1, ..place }),
+            },
+            [Around::List, rest @ ..] => {
+                let Some((of, values)) = as_list(ty, item) else { return push(0) };
+                if values.is_empty() {
+                    return push(1);
+                }
+                // They all have as many values.
+                let structs: Vec<_> = structs.iter().map(|(ty, item)| as_list(*ty, *item).expect("it's there as well")).collect();
+                let mut of_value: Vec<(Type, Option<Item>)> = vec![];
+                for (number, item) in values.iter().enumerate() {
+                    of_value.clear();
+                    of_value.extend(structs.iter().map(|(of, list)| (*of, list.get(number))));
+                    let repetition = if number == 0 { repetition } else { lists + 1 };
+                    self.add(rest, (of, item), &of_value, Place { definition: definition + 2, repetition, lists: lists + 1 });
                 }
             }
         }
     }
 }
 
-impl Leaf {
-    fn new(field: &Field, column: Column, rows: usize) -> Leaf {
-        let (ty, depth) = field.values();
+impl Flat {
+    fn new(leaf: &Leaf, pieces: &[(&Piece, Range<usize>)], rows: usize) -> Flat {
+        let ty = leaf.ty;
         let physical = Physical::of(ty);
-        if depth == 0 {
-            let definition = column.present.map(|present| present.into_iter().map(|present| present as u8).collect());
-            return Leaf { ty, physical, values: stored(column.values, ty, physical), definition, repetition: None, most: [1, 0], count: rows };
+        let column = Column::gather(pieces, leaf.column);
+        let structs: Vec<Column> = leaf.around.iter().filter_map(|around| if let Around::Struct(column) = around { Some(Column::gather(pieces, *column)) } else { None }).collect();
+        let lists = leaf.around.len() - structs.len();
+        let most = [(2 * lists + structs.len() + 1) as u8, lists as u8];
+        if lists == 0 {
+            // Without a struct, its fields are null as well.
+            let mut present: Vec<Vec<bool>> = structs.into_iter().chain([column.clone()]).filter_map(|column| column.present).collect();
+            let always = most[0] - present.len() as u8;
+            let definition = present.pop().map(|last| {
+                let mut levels: Vec<u8> = last.into_iter().map(|present| always + present as u8).collect();
+                present.iter().for_each(|present| levels.iter_mut().zip(present).for_each(|(level, present)| *level += *present as u8));
+                levels
+            });
+            return Flat { ty, physical, values: stored(column.values, ty, physical), definition, repetition: None, most, count: rows };
         }
-        let Values::Bytes(lists) = &column.values else { unreachable!("lists are stored like text") };
-        let (mut flat, mut values, mut lists) = (Flat::default(), values_for(ty), lists.iter());
+        // The columns before the first list have a value for each row, and all others a list.
+        let mut columns: Vec<(Type, Items)> = vec![];
+        let mut seen = 0;
+        let mut structs = structs.iter();
+        for around in &leaf.around {
+            match around {
+                Around::List => seen += 1,
+                Around::Struct(_) => columns.push((in_lists(Type::Boolean, seen), Items::new(structs.next().expect("there's one for each")))),
+            }
+        }
+        let mut items = (in_lists(ty, lists), Items::new(&column));
+        let mut levels = Levels { definition: vec![], repetition: vec![], values: values_for(ty) };
+        let mut of_row: Vec<(Type, Option<Item>)> = vec![];
         for row in 0..rows {
-            let is_there = column.present.as_ref().is_none_or(|present| present[row]);
-            let list = is_there.then(|| Item::Bytes(lists.next().expect("there's one for each row")));
-            flat.add(list, field.ty, 0, 0, &mut values);
+            of_row.clear();
+            of_row.extend(columns.iter_mut().map(|(ty, items)| (*ty, items.next(row))));
+            levels.add(&leaf.around, (items.0, items.1.next(row)), &of_row, Place { definition: 0, repetition: 0, lists: 0 });
         }
-        let count = flat.definition.len();
-        Leaf { ty, physical, values: stored(values, ty, physical), definition: Some(flat.definition), repetition: Some(flat.repetition), most: [2 * depth + 1, depth], count }
+        let Levels { definition, repetition, values } = levels;
+        let count = definition.len();
+        Flat { ty, physical, values: stored(values, ty, physical), definition: Some(definition), repetition: Some(repetition), most, count }
     }
 
     /// The pages: which places each of them has, and which of the values. A list is never in two of them. If texts are written as they are, a page has fewer of them if
@@ -306,6 +351,43 @@ fn stored(values: Values, ty: Type, physical: Physical) -> Values {
         _ => unreachable!("only these have a fixed number of bytes"),
     }
     Values::Bytes(fixed)
+}
+
+/// The type of its values, and the list.
+fn as_list(ty: Type, item: Option<Item>) -> Option<(Type, List)> {
+    if let (Type::List(of), Some(Item::Bytes(bytes))) = (ty, item) { Some((*of, List::new(*of, bytes))) } else { None }
+}
+
+/// Lists within each other with values of a type.
+fn in_lists(ty: Type, depth: usize) -> Type {
+    (0..depth).fold(ty, |ty, _| Type::list(ty))
+}
+
+/// The values of a column, row by row.
+struct Items<'a> {
+    column: &'a Column,
+    /// The next one that isn't null.
+    next: usize,
+}
+
+impl<'a> Items<'a> {
+    fn new(column: &'a Column) -> Self {
+        Items { column, next: 0 }
+    }
+
+    /// The rows have to come in order.
+    fn next(&mut self, row: usize) -> Option<Item<'a>> {
+        if self.column.present.as_ref().is_some_and(|present| !present[row]) {
+            return None;
+        }
+        self.next += 1;
+        Some(match &self.column.values {
+            Values::Small(numbers) => Item::Number(numbers[self.next - 1] as i64),
+            Values::Long(numbers) => Item::Number(numbers[self.next - 1]),
+            Values::Bytes(texts) => Item::Bytes(texts.get(self.next - 1)),
+            Values::Repeated(..) => unreachable!("lists aren't stored like that"),
+        })
+    }
 }
 
 /// Adds values as they are.

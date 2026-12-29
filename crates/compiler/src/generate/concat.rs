@@ -209,7 +209,7 @@ impl<'a> TextWriter<'a> {
             Type::TimeNs => self.time_of_day(number, 9),
             Type::TimestampTz(_) | Type::TimestampTzNs(_) => unreachable!("they are put together from a local time and its offset"),
             Type::Float32 | Type::Float64 => self.float(number, ty),
-            Type::Text | Type::Json | Type::List(_) | Type::Interval(_) | Type::LargeDecimal { .. } => unreachable!("text has two numbers"),
+            Type::Text | Type::Json | Type::List(_) | Type::Interval(_) | Type::LargeDecimal { .. } | Type::Struct(_) => unreachable!("these have several numbers"),
         }
         self.present = None;
     }

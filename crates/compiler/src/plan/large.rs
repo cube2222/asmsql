@@ -261,6 +261,9 @@ impl Expr {
 
     /// The constant that takes the place of a subquery in the front end, which only knows small decimals. See [`ExprKind::LargeConstant`].
     pub fn for_front_end(self) -> Expr {
+        if self.is_composite() {
+            return self.map_parts(|part| part.clone().for_front_end());
+        }
         if !self.ty.is_large() {
             return self;
         }

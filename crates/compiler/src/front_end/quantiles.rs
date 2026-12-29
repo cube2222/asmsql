@@ -11,7 +11,7 @@
 //!
 //! With a list of fractions, the result is a list as well.
 
-use super::{expression::{Scope, distinct_and_order, expression, only_if, passes}, intervals, lists, sort_key, types, unsupported};
+use super::{expression::{Scope, distinct_and_order, expression, only_if, passes}, intervals, lists, sort_key, structs::Parts, types, unsupported};
 use crate::{Aggregate, Bounds, Expr, ExprKind, Fraction, Rank, Result, SortKey, Type};
 use sqlparser::ast::{self, FunctionArg, FunctionArgExpr};
 
@@ -61,6 +61,8 @@ enum From {
 pub struct Quantiles {
     from: Vec<From>,
     is_list: bool,
+    /// If it can also be a struct.
+    parts: Parts,
 }
 
 impl Quantiles {
@@ -78,9 +80,9 @@ impl Quantiles {
             From::Between => types::between(next(), next(), next()),
             From::Rounded => types::between_rounded(next(), next(), next()),
         });
-        let mut values: Vec<Expr> = values.collect();
+        let values: Vec<Expr> = values.collect();
         if !self.is_list {
-            return values.remove(0);
+            return self.parts.value(&mut values.into_iter());
         }
         // Without any values, there's no list either.
         let list = lists::make(values).expect("there aren't too many");
@@ -106,7 +108,12 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, list: &ast::Functi
         [ast::OrderByExpr { expr: value, options, .. }] => (value, options.clone()),
         _ => return unsupported(format!("`{expr}`, because it can only have one order")),
     };
-    let value = expression(value, scope)?;
+    let mut value = expression(value, scope)?;
+    let mut parts_of_value = Parts::Itself;
+    if value.is_composite() && which == Which::MostOften {
+        let (mut packed, parts) = Parts::of(value, true)?;
+        (value, parts_of_value) = (packed.remove(0), parts);
+    }
     let is_rounded = matches!(which, Which::Approximate | Which::Median { is_approximate: true });
     // Something between two values is a float, and that doesn't fail for numbers from 2^63 on. If it's approximate, it's one of the values.
     let is_unsigned = value.ty == Type::UInt64;
@@ -127,7 +134,7 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, list: &ast::Functi
     let (fractions, is_list) = match (which, &arguments[..]) {
         (Which::Median { .. }, []) => (vec![Fraction::HALF], false),
         (Which::MostOften, []) if !is_distinct => {
-            return Ok((vec![Aggregate::MostOften { of: value, largest: descending }], Quantiles { from: vec![From::Itself], is_list: false }));
+            return Ok((vec![Aggregate::MostOften { of: value, largest: descending }], Quantiles { from: vec![From::Itself], is_list: false, parts: parts_of_value }));
         }
         (Which::Discrete | Which::Continuous | Which::Approximate, [of]) => match without_parentheses(of) {
             ast::Expr::Array(ast::Array { elem, .. }) => (elem.iter().map(|of| fraction(expr, of, scope)).collect::<Result<_>>()?, true),
@@ -160,7 +167,7 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, list: &ast::Functi
     if from.len() > MOST_FRACTIONS {
         return unsupported(format!("`{expr}` with more than {MOST_FRACTIONS} fractions"));
     }
-    Ok((parts, Quantiles { from, is_list }))
+    Ok((parts, Quantiles { from, is_list, parts: Parts::Itself }))
 }
 
 /// A list can't have more values than that, unless they are constants.

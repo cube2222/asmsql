@@ -1,6 +1,6 @@
 //! JSON in SQL: getting values out of it, such as with `n->'x'`, `n->>'$.x.y'`, `n.x` and `n['x']`, comparing them, and functions.
 
-use super::{expression::{Scope, constant_text, expression, integer, one_of_constants, string}, lists, making_json, types, unsupported};
+use super::{expression::{Scope, constant_text, expression, integer, one_of_constants, string}, lists, making_json, structs, types, unsupported};
 use crate::{
     Comparison, Error, Expr, ExprKind, JsonFunction, Result, TextFunction, Type,
     json_values::{self, Contains, Filter, Form, Step, path, position, string::simple},
@@ -15,12 +15,16 @@ pub fn column<'a, S: Scope<'a> + ?Sized>(expr: &ast::Expr, scope: &mut S) -> Res
     }
 }
 
-/// `n.x.y`, where the first name is a column with JSON, or the first two are its table and the column.
+/// The first ones of several names, as an expression.
+pub fn first_names(names: &[Ident], count: usize) -> ast::Expr {
+    if count == 1 { ast::Expr::Identifier(names[0].clone()) } else { ast::Expr::CompoundIdentifier(names[..count].to_vec()) }
+}
+
+/// `n.x.y`, where the first names stand for a value in JSON: a column, one with the name of its table, or a field of a struct. The more of them, the better.
 pub fn field(names: &[Ident], scope: &mut dyn Scope) -> Result<Expr> {
-    for count in [2, 1].into_iter().filter(|count| names.len() > *count) {
-        let (first, fields) = names.split_at(count);
-        let first = if let [name] = first { ast::Expr::Identifier(name.clone()) } else { ast::Expr::CompoundIdentifier(first.to_vec()) };
-        match scope.column(&first) {
+    for count in (1..names.len()).rev() {
+        let fields = &names[count..];
+        match scope.column(&first_names(names, count)) {
             Ok(Some(value)) if value.ty == Type::Json => return find(value, fields.iter().map(key).collect(), Form::Json),
             Ok(_) | Err(Error::UnknownColumn(_)) => {}
             Err(error) => return Err(error),
@@ -47,10 +51,19 @@ pub fn fields(expr: &ast::Expr, root: &ast::Expr, chain: &[AccessExpr], scope: &
         ast::Expr::CompoundIdentifier(names) => (named(names), &chain[first.len()..]),
         root => (root.clone(), chain),
     };
-    // The first ones can look into a list, whose values can be JSON.
+    // The first ones can look into lists and structs, whose values can be JSON.
     let (mut value, mut chain) = (expression(&root, scope)?, chain);
-    while let (Type::List(_), Some((AccessExpr::Subscript(part), rest))) = (value.ty, chain.split_first()) {
-        (value, chain) = (lists::part(expr, value, part, scope)?, rest);
+    while let Some((part, rest)) = chain.split_first() {
+        value = match (value.ty, part) {
+            (Type::List(_), AccessExpr::Subscript(part)) => lists::part(expr, value, part, scope)?,
+            (Type::Struct(_), AccessExpr::Subscript(Subscript::Index { index })) => structs::at(expr, value, index)?,
+            (Type::Struct(of), AccessExpr::Dot(ast::Expr::Identifier(name))) => match structs::field(&value, &name.value) {
+                Some(field) => field?,
+                None => return structs::no_field(expr, &name.value, of),
+            },
+            _ => break,
+        };
+        chain = rest;
     }
     if chain.is_empty() {
         return Ok(value);
@@ -64,7 +77,7 @@ pub fn fields(expr: &ast::Expr, root: &ast::Expr, chain: &[AccessExpr], scope: &
         _ => None,
     };
     let Some(path) = chain.iter().map(step).collect() else { return unsupported(expr) };
-    if value.ty == Type::Json { find(value, path, Form::Json) } else { unsupported(format!("`{expr}`, because `{root}` is {} and neither a list nor JSON", value.ty)) }
+    if value.ty == Type::Json { find(value, path, Form::Json) } else { unsupported(format!("`{expr}`, because `{root}` is {}, and neither a list, a struct nor JSON", value.ty)) }
 }
 
 fn place(number: i128) -> Step {

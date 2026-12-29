@@ -639,6 +639,16 @@ CASES = [
     ("numbers: SMALLINT + SMALLINT", "SELECT CAST(32767 AS SMALLINT) + CAST(1 AS SMALLINT)"),
     ("numbers: -1 as UBIGINT", "SELECT CAST(-1 AS BIGINT UNSIGNED)", "SELECT 'there is none'"),
     ("numbers: the constant 2^63", "SELECT 9223372036854775808"),
+    ("structs: equality with nulls", "SELECT {'a': 1, 'b': NULL} = {'a': 1, 'b': NULL}", "SELECT ROW(1, NULL) = ROW(1, NULL)"),
+    ("structs: null if all fields are", "SELECT {'a': NULL} IS NULL", "SELECT ROW(NULL) IS NULL"),
+    ("structs: fields in another order", "SELECT {'a': 1, 'b': 2} = {'b': 2, 'a': 1}", "SELECT 'there is none'"),
+    ("structs: other fields", "SELECT {'a': 1} = {'b': 1}", "SELECT 'there is none'"),
+    ("structs: order of nulls", "SELECT s['b'] FROM (VALUES ({'a': 1, 'b': NULL}), ({'a': 1, 'b': 5})) t(s) ORDER BY s", "SELECT b FROM (VALUES (1, NULL), (1, 5)) t(a, b) ORDER BY ROW(a, b)"),
+    ("structs: two kinds in UNION", "SELECT s['a'], s['b'] FROM (SELECT {'a': 1} AS s UNION ALL SELECT {'b': 'x'}) t", "SELECT 'there is none'"),
+    ("structs: casting by name", "SELECT s['b'], s['c'] FROM (SELECT CAST({'a': 1, 'b': 'x'} AS STRUCT(b VARCHAR, c INTEGER)) AS s) t", "SELECT 'there is none'"),
+    ("structs: case of names", "SELECT s.A FROM (SELECT {'a': 1} AS s) t", "SELECT 'there is none'"),
+    ("structs: rows of a table", "SELECT t FROM (SELECT 1 AS a, 'x' AS b) t"),
+    ("structs: as JSON", "SELECT to_json({'a': 1, 'b': 'x'}), to_json(row(1, 'x'))", "SELECT to_json(ROW(1, 'x'))"),
 ]
 
 

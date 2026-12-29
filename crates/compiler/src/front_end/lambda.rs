@@ -149,6 +149,9 @@ fn inside(expr: &Expr, own: usize, arguments: usize, others: &RefCell<Vec<Expr>>
 
 /// The planner would have to know about these.
 fn check(expr: &ast::Expr, part: &Expr) -> Result<()> {
+    if part.is_composite() {
+        return unsupported("lists of structs");
+    }
     let is_large = |part: &Expr| part.ty.is_large() || matches!(part.kind, ExprKind::LargeConstant(_));
     if part.find(is_large).is_empty() { Ok(()) } else { unsupported(format!("`{expr}`, because its lambda is about decimals that need more than 64 bits")) }
 }

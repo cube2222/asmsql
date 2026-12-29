@@ -20,7 +20,7 @@ use crate::{Result, limit::Reservation, schedule::{Cancel, Stop}};
 use columns::{Column, Piece, Values};
 use compiler::{OutputColumn, ParquetOptions, Type};
 use encode::{Encoded, row_group, start_of};
-use schema::{Field, MAGIC, RowGroup, footer};
+use schema::{Field, Leaf, MAGIC, RowGroup, footer};
 use std::{mem::{replace, take}, ops::Range, sync::Arc};
 
 /// A Parquet file while it's written.
@@ -28,6 +28,10 @@ pub struct RowGroups<'a> {
     copy: &'a Copy<'a>,
     options: &'a ParquetOptions,
     fields: Vec<Field>,
+    /// The columns with values in them.
+    leaves: Vec<Leaf>,
+    /// How many columns the rows have for that.
+    width: usize,
     /// Pieces go in here in any order.
     pieces: InOrder<Cutter<'a>>,
     /// Row groups that have all of their rows.
@@ -247,24 +251,24 @@ impl<'a> Consumer for Written<'a> {
 }
 
 impl<'a> RowGroups<'a> {
-    pub fn new(copy: &'a Copy<'a>, options: &'a ParquetOptions, names: &[String], types: Vec<Type>) -> Result<Self> {
-        // There can be other columns after these, which say something about the rows.
-        let count = names.len() - copy.has_partitions() as usize;
-        let fields: Vec<Field> = names[..count].iter().zip(types).map(|(name, ty)| Field { name: name.clone(), ty }).collect();
+    pub fn new(copy: &'a Copy<'a>, options: &'a ParquetOptions, columns: &[(String, Type)]) -> Result<Self> {
+        // The last one can say in which file a row goes.
+        let fields: Vec<Field> = columns[..columns.len() - copy.has_partitions() as usize].iter().map(|(name, ty)| Field { name: name.clone(), ty: *ty }).collect();
+        let (leaves, width) = (Leaf::of(&fields), fields.iter().map(|field| field.ty.stored_types().len()).sum());
         let waiting = copy.most_waiting() / 2;
-        let row_groups = Arc::new(Jobs::new(Written::new(copy, fields.len())?, waiting));
-        Ok(RowGroups { copy, options, pieces: InOrder::new(Cutter::new(copy, options.row_group, row_groups.clone()), waiting), row_groups, fields })
+        let row_groups = Arc::new(Jobs::new(Written::new(copy, leaves.len())?, waiting));
+        Ok(RowGroups { copy, options, pieces: InOrder::new(Cutter::new(copy, options.row_group, row_groups.clone()), waiting), row_groups, fields, leaves, width })
     }
 
     /// Encodes row groups for as long as there are some.
     fn encode(&self, stop: &Stop) -> Result<()> {
-        self.row_groups.work(stop, |task| encode(self.copy, &self.fields, task))
+        self.row_groups.work(stop, |task| encode(self.copy, &self.leaves, task))
     }
 }
 
-fn encode<'a>(copy: &'a Copy<'a>, fields: &[Field], Task { file, rows }: Task) -> Done<Written<'a>> {
+fn encode<'a>(copy: &'a Copy<'a>, leaves: &[Leaf], Task { file, rows }: Task) -> Done<Written<'a>> {
     let some: Vec<(&Piece, Range<usize>)> = rows.iter().map(|(piece, rows)| (&piece.0, rows.clone())).collect();
-    let encoded = row_group(fields, &some, copy.to.compression);
+    let encoded = row_group(leaves, &some, copy.to.compression);
     drop(rows);
     let bytes = encoded.bytes.capacity();
     Ok(((file, encoded, copy.memory.reserve(bytes)?), bytes))
@@ -272,7 +276,7 @@ fn encode<'a>(copy: &'a Copy<'a>, fields: &[Field], Task { file, rows }: Task) -
 
 impl Target for RowGroups<'_> {
     fn start_again(&self) -> Result<()> {
-        self.row_groups.start_again(Written::new(self.copy, self.fields.len())?);
+        self.row_groups.start_again(Written::new(self.copy, self.leaves.len())?);
         self.pieces.start_again(Cutter::new(self.copy, self.options.row_group, self.row_groups.clone()));
         Ok(())
     }
@@ -287,14 +291,14 @@ impl Target for RowGroups<'_> {
 
     fn writer(&self, stop: Stop, _: bool) -> Box<dyn RowWriter + Send + '_> {
         let partitions = self.copy.has_partitions().then(|| (PartitionReader::new(&self.copy.partitions), vec![]));
-        Box::new(ColumnWriter { to: self, stop, partitions, part: 0, piece: None, are_different: vec![false; self.fields.len()], reservation: self.copy.memory.nothing() })
+        Box::new(ColumnWriter { to: self, stop, partitions, part: 0, piece: None, are_different: vec![false; self.width], reservation: self.copy.memory.nothing() })
     }
 
     fn finish(self: Box<Self>, cancel: &Cancel) -> Result<usize> {
-        let RowGroups { copy, fields, pieces, row_groups, .. } = *self;
+        let RowGroups { copy, fields, leaves, pieces, row_groups, .. } = *self;
         pieces.finish()?.cut_all();
         let row_groups = Arc::into_inner(row_groups).expect("whoever adds something is gone");
-        row_groups.finish(copy.threads, cancel, |task| encode(copy, &fields, task))?.finish(&fields)
+        row_groups.finish(copy.threads, cancel, |task| encode(copy, &leaves, task))?.finish(&fields)
     }
 }
 
@@ -343,7 +347,7 @@ impl RowWriter for ColumnWriter<'_, '_> {
         }
         piece.rows += rows.len() / width;
         if let Some((reader, partitions)) = &mut self.partitions {
-            unsafe { reader.add(rows, width, &outputs[self.to.fields.len()], partitions) };
+            unsafe { reader.add(rows, width, &outputs[self.to.width], partitions) };
         }
         self.reservation.grow_to(piece.size())?;
         if piece.rows < self.to.copy.options.piece {

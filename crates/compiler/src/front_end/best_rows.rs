@@ -9,7 +9,7 @@
 //!
 //! If rows are equally good, it's the one that comes first in the table.
 
-use super::{expression::{Scope, distinct_and_order, expression, passes}, sort_key, unsupported};
+use super::{expression::{Scope, distinct_and_order, expression, passes}, sort_keys, structs::{self, Parts}, unsupported};
 use crate::{BestRow, Expr, Result, SortKey};
 use sqlparser::ast::{self, FunctionArg, FunctionArgExpr};
 
@@ -37,7 +37,8 @@ impl Which {
     }
 }
 
-pub fn value(expr: &ast::Expr, function: &ast::Function, list: &ast::FunctionArgumentList, which: Which, scope: &mut dyn Scope) -> Result<BestRow> {
+/// For a struct, there's one for each of its columns, and all of these are about the same row.
+pub fn value(expr: &ast::Expr, function: &ast::Function, list: &ast::FunctionArgumentList, which: Which, scope: &mut dyn Scope) -> Result<(Vec<BestRow>, Parts)> {
     // It makes no difference how often a value comes.
     let (_, keys) = distinct_and_order(expr, function, list)?;
     let arguments: Vec<&ast::Expr> = list.args.iter().filter_map(|argument| if let FunctionArg::Unnamed(FunctionArgExpr::Expr(argument)) = argument { Some(argument) } else { None }).collect();
@@ -59,13 +60,24 @@ pub fn value(expr: &ast::Expr, function: &ast::Function, list: &ast::FunctionArg
     if let (Some(by), Which::Extreme { largest }) = (by, which) {
         let by = expression(by, scope)?;
         conditions.push(by.clone().is_present());
-        order.push(SortKey { descending: largest, ..sort_key(by, &ast::OrderByOptions::default())? });
+        order.extend(structs::sort_keys(by, largest, false)?);
     }
     let is_last = which == Which::Last;
     for ast::OrderByExpr { expr: key, options, .. } in keys {
-        let key = sort_key(expression(key, scope)?, options)?;
-        order.push(if is_last { SortKey { descending: !key.descending, nulls_first: !key.nulls_first, ..key } } else { key });
+        let keys = sort_keys(expression(key, scope)?, options)?.into_iter();
+        order.extend(keys.map(|key| if is_last { SortKey { descending: !key.descending, nulls_first: !key.nulls_first, ..key } } else { key }));
     }
     order.push(SortKey { expr: Expr::place(), descending: is_last, nulls_first: false });
-    Ok(BestRow { value, order, when: conditions.into_iter().reduce(Expr::and) })
+    let when = conditions.into_iter().reduce(Expr::and);
+    let (values, parts) = Parts::of(value, false)?;
+    Ok((values.into_iter().map(|value| BestRow { value, order: order.clone(), when: when.clone() }).collect(), parts))
+}
+
+/// `min` and `max` of structs, which have an order, but aren't a single value.
+pub fn extreme(value: Expr, is_largest: bool, filter: Option<&Expr>) -> Result<(Vec<BestRow>, Parts)> {
+    let mut order = structs::sort_keys(value.clone(), is_largest, false)?;
+    order.push(SortKey { expr: Expr::place(), descending: false, nulls_first: false });
+    let when = filter.cloned().into_iter().chain([value.clone().is_present()]).reduce(Expr::and);
+    let (values, parts) = Parts::of(value, false)?;
+    Ok((values.into_iter().map(|value| BestRow { value, order: order.clone(), when: when.clone() }).collect(), parts))
 }

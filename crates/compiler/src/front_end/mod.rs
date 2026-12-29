@@ -31,6 +31,7 @@ mod series;
 mod sets;
 mod star;
 mod statement;
+mod structs;
 mod subqueries;
 mod tables;
 mod texts;
@@ -42,7 +43,7 @@ mod walk;
 mod windows;
 mod zones;
 
-use crate::{Comparison, Error, Expr, ExprKind, FirstOfEach, FirstOfKeys, JoinTree, Origin, Plan, Query, Result, Schema, SortKey, Type, UnsupportedColumn, WindowFunction, WindowValue};
+use crate::{Comparison, Error, Expr, ExprKind, FirstOfEach, FirstOfKeys, JoinTree, Origin, Plan, Query, Result, SortKey, Type, UnsupportedColumn, WindowFunction, WindowValue};
 use expression::{AliasScope, GroupScope, NoColumns, Scope, expression, integer, passes, with_results};
 use sqlparser::ast::{self, SelectItem, SetExpr, Visit, Visitor};
 pub use copy::{Compression, CopyFormat, CopyTo, CsvOptions, ParquetOptions, PartitionBy};
@@ -262,8 +263,7 @@ impl<'a> Clauses<'a> {
     fn resolve(&self, context: &Context, outer: Option<&dyn Outer>, carried: &Carried) -> Result<Query> {
         let mut inputs = Inputs::default();
         let values = carried.outer.as_ref().map(|values| {
-            let names = values.types.iter().enumerate().map(|(number, ty)| (number.to_string(), *ty));
-            let (columns, tree) = inputs.add_table(Origin::Query(values.query), Schema::unknown(names));
+            let (columns, tree) = inputs.add_table(Origin::Query(values.query), values.schema());
             let JoinTree::Table(table) = tree else { unreachable!("it's one table") };
             FromValues { values, columns: columns.supported.into_iter().map(|column| column.expr).collect(), table }
         });
@@ -342,9 +342,8 @@ impl<'a> Clauses<'a> {
         let first_rows = rows.filter(|_| count > 0).map(|rows| FirstOfKeys { keys: count, rows: rows.saturating_add(offset) });
         let input = if sort.is_empty() { input } else { Plan::Sort { input: Box::new(input), keys: sort, first_of_each: first_rows } };
         let input = if has_limit && count == 0 { Plan::Limit { input: Box::new(input), offset, rows } } else { input };
-        let (columns, names) = outputs.into_iter().map(|output| (output.expr, output.name)).unzip();
         let first_of_each = (has_limit && count > 0).then_some(FirstOfEach { columns: count, offset, rows });
-        Ok(Query { first_of_each, ..Query::new(Plan::Project { input: Box::new(input), columns }, names) })
+        Ok(Query { first_of_each, ..Query::returning(input, outputs) })
     }
 
     /// The columns of the result, and what it's sorted by, for the groups that pass `HAVING`.
@@ -395,10 +394,11 @@ impl<'a> Clauses<'a> {
         for key in keys {
             // These can be names and positions as well.
             let key = sorted_by(key, &mut AliasScope { input: scope, outputs, alias_first: is_only_a_name(key) })?;
-            intervals::check_key(key.ty)?;
-            let key = intervals::sortable(key);
-            if !key.columns().is_empty() && !partition.contains(&key) {
-                partition.push(key);
+            for key in key_columns(key)? {
+                let key = intervals::sortable(key);
+                if !key.columns().is_empty() && !partition.contains(&key) {
+                    partition.push(key);
+                }
             }
         }
         let count = partition.len();
@@ -468,11 +468,11 @@ impl<'a> Clauses<'a> {
                 let mut scope = AliasScope { input: scope, outputs: &outputs, alias_first: true };
                 let mut resolve = |key: &ast::OrderByExpr| {
                     scope.alias_first = is_only_a_name(&key.expr);
-                    sort_key(sorted_by(&key.expr, &mut scope)?, &key.options)
+                    sort_keys(sorted_by(&key.expr, &mut scope)?, &key.options)
                 };
-                keys.iter().map(&mut resolve).collect::<Result<_>>()?
+                keys.iter().map(&mut resolve).collect::<Result<Vec<_>>>()?.concat()
             }
-            Some(ast::OrderByKind::All(options)) => outputs.iter().map(|output| sort_key(output.expr.clone(), options)).collect::<Result<_>>()?,
+            Some(ast::OrderByKind::All(options)) => outputs.iter().map(|output| sort_keys(output.expr.clone(), options)).collect::<Result<Vec<_>>>()?.concat(),
             None => vec![],
         };
         // Leaving them out would be a wrong result.
@@ -543,10 +543,11 @@ fn has_subquery(part: &impl Visit) -> bool {
 fn distinct(context: &Context, input: Plan, outputs: Vec<Output>, sort: Vec<SortKey>) -> Result<(Plan, Vec<Output>, Vec<SortKey>)> {
     let mut keys: Vec<Expr> = vec![];
     for output in &outputs {
-        intervals::check_key(output.expr.ty)?;
-        let key = number_of_name(&output.expr).unwrap_or(output.expr.clone());
-        if !keys.contains(&key) {
-            keys.push(key);
+        for key in key_columns(output.expr.clone())? {
+            let key = number_of_name(&key).unwrap_or(key);
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
         }
     }
     // A list or an interval is sorted by something else than itself, which can be a part of each `CASE` in it.
@@ -600,14 +601,46 @@ fn sorted_by(key: &ast::Expr, scope: &mut AliasScope) -> Result<Expr> {
 
 /// Nulls come last by default, in both directions. In DataFusion, they come first if the order is descending, but
 /// `ORDER BY x DESC LIMIT 10` should return the largest values, and not nulls.
-fn sort_key(expr: Expr, options: &ast::OrderByOptions) -> Result<SortKey> {
-    intervals::check_key(expr.ty)?;
+///
+/// There's one key for each part of a struct.
+fn sort_keys(expr: Expr, options: &ast::OrderByOptions) -> Result<Vec<SortKey>> {
     let descending = match options.sort {
         None | Some(ast::OrderBySort::Asc) => false,
         Some(ast::OrderBySort::Desc) => true,
         Some(ast::OrderBySort::Using(_)) => return unsupported(format!("`ORDER BY ...{options}`")),
     };
-    Ok(SortKey { expr: lists::in_order(expr), descending, nulls_first: options.nulls_first.unwrap_or(false) })
+    structs::sort_keys(expr, descending, options.nulls_first.unwrap_or(false))
+}
+
+/// The same where only a single value is possible.
+fn sort_key(expr: Expr, options: &ast::OrderByOptions) -> Result<SortKey> {
+    if expr.is_composite() {
+        return unsupported(format!("sorting by {} here", expr.ty));
+    }
+    Ok(sort_keys(expr, options)?.remove(0))
+}
+
+/// The columns that a value is grouped by. Whether a struct is there is one of them, unless it always is.
+fn key_columns(key: Expr) -> Result<Vec<Expr>> {
+    structs::check(key.ty)?;
+    intervals::check_key(key.ty)?;
+    if !key.is_composite() {
+        return Ok(vec![key]);
+    }
+    let (columns, constants): (Vec<Expr>, Vec<Expr>) = key.stored().into_iter().partition(|column| types::constant(column).is_none() && !types::is_null(column));
+    columns.iter().try_for_each(|column| intervals::check_key(column.ty))?;
+    // Without any other, it's still a key.
+    Ok(if columns.is_empty() { constants } else { columns })
+}
+
+/// The columns of a table with these names and types.
+fn columns_of(result: impl IntoIterator<Item = (String, Type)>) -> Vec<Output> {
+    let mut count = 0;
+    let mut next = |ty: Type| {
+        count += 1;
+        Expr::column(count - 1, ty)
+    };
+    result.into_iter().map(|(name, ty)| Output { expr: Expr::each_stored(ty, &mut next), name }).collect()
 }
 
 fn output(item: &SelectItem, scope: &mut dyn Scope) -> Result<Columns> {

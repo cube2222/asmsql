@@ -87,6 +87,23 @@ pub enum Type {
     LargeDecimal { digits: u8, scale: u8 },
     /// Values of another type. See [`text::list`](crate::text::list) for how they are stored. Equal types share the same address.
     List(&'static Type),
+    /// Several values with names. Nothing is stored like this: a value is an [`ExprKind::Struct`](crate::ExprKind::Struct) while planning, and queries have a column for each part.
+    Struct(&'static StructFields),
+}
+
+/// What a struct has.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct StructFields {
+    /// Their names and types. In a row such as `row(1, 'x')`, the names are empty.
+    pub fields: Vec<(String, Type)>,
+    /// Those of a file that nobody can read, with the reason. Only the names of the others can be used then, and not all of the struct.
+    pub unsupported: Vec<(String, String)>,
+}
+
+impl StructFields {
+    pub fn have_names(&self) -> bool {
+        !self.fields[0].0.is_empty()
+    }
 }
 
 /// How an interval is stored, and what its numbers mean. Two of different kinds can have the same length, and are equal then.
@@ -104,6 +121,18 @@ pub enum IntervalKind {
     Parts,
 }
 
+/// Types that are a part of others. There are only a few different ones, even if a process runs for a long time.
+type Known<T> = Mutex<Vec<&'static T>>;
+
+/// The same with an address that all equal ones share.
+fn shared<T: PartialEq>(known: &Known<T>, of: T) -> &'static T {
+    let mut known = known.lock().unwrap();
+    known.iter().copied().find(|known| **known == of).unwrap_or_else(|| {
+        known.push(Box::leak(Box::new(of)));
+        known.last().expect("it was just added")
+    })
+}
+
 impl Type {
     pub fn stored(self) -> ColumnType {
         match self {
@@ -112,19 +141,57 @@ impl Type {
             Type::Int64 | Type::UInt64 | Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_) | Type::Time | Type::TimeNs | Type::Decimal { .. } | Type::Float64 => ColumnType::Int64,
             Type::Interval(kind) if kind != IntervalKind::Parts => ColumnType::Int64,
             Type::Text | Type::Json | Type::List(_) | Type::Interval(_) | Type::LargeDecimal { .. } => ColumnType::Text,
+            Type::Struct(_) => unreachable!("a struct is several values"),
         }
     }
 
     /// Of values with a type.
     pub fn list(of: Type) -> Type {
-        // There are only a few different ones, even if a process runs for a long time.
-        static KNOWN: Mutex<Vec<&Type>> = Mutex::new(vec![]);
-        let mut known = KNOWN.lock().unwrap();
-        let of = known.iter().copied().find(|known| **known == of).unwrap_or_else(|| {
-            known.push(Box::leak(Box::new(of)));
-            known.last().expect("it was just added")
-        });
-        Type::List(of)
+        static KNOWN: Known<Type> = Mutex::new(vec![]);
+        Type::List(shared(&KNOWN, of))
+    }
+
+    /// With these fields, of which there's at least one.
+    pub fn with_fields(fields: Vec<(String, Type)>) -> Type {
+        Type::of_fields(StructFields { fields, unsupported: vec![] })
+    }
+
+    pub fn of_fields(fields: StructFields) -> Type {
+        static KNOWN: Known<StructFields> = Mutex::new(vec![]);
+        Type::Struct(shared(&KNOWN, fields))
+    }
+
+    /// The types of the columns that a value has in a query. A struct has one that says whether it's there, which is true or null, and then those of its fields. If
+    /// it isn't there, all of them are null.
+    pub fn stored_types(self) -> Vec<Type> {
+        match self {
+            Type::Struct(fields) => [Type::Boolean].into_iter().chain(fields.fields.iter().flat_map(|(_, ty)| ty.stored_types())).collect(),
+            _ => vec![self],
+        }
+    }
+
+    /// What these columns are called, for a value with this name.
+    pub fn stored_names(self, name: &str) -> Vec<String> {
+        match self {
+            Type::Struct(of) => {
+                let fields = of.fields.iter().enumerate().flat_map(|(number, (field, ty))| {
+                    let field = if field.is_empty() { (number + 1).to_string() } else { field.clone() };
+                    ty.stored_names(&format!("{name}.{field}"))
+                });
+                [name.to_string()].into_iter().chain(fields).collect()
+            }
+            Type::List(of) => of.stored_names(name),
+            _ => vec![name.to_string()],
+        }
+    }
+
+    /// Whether that can be several ones, because it has a struct in it.
+    pub fn is_composite(self) -> bool {
+        match self {
+            Type::Struct(_) => true,
+            Type::List(of) => of.is_composite(),
+            _ => false,
+        }
     }
 
     /// The time zone of a timestamp that has one.
@@ -150,10 +217,11 @@ impl Type {
         }
     }
 
-    /// With this zone for all timestamps that have one, also in lists.
+    /// With this zone for all timestamps that have one, also in lists and structs.
     pub fn with_other_zone(self, zone: Zone) -> Type {
         match self {
             Type::List(of) => Type::list(of.with_other_zone(zone)),
+            Type::Struct(of) => Type::of_fields(StructFields { fields: of.fields.iter().map(|(name, ty)| (name.clone(), ty.with_other_zone(zone))).collect(), unsupported: of.unsupported.clone() }),
             _ if self.zone().is_some() => self.in_zone(zone),
             _ => self,
         }
@@ -178,7 +246,7 @@ impl Type {
 
     /// Whether it's stored as text.
     pub fn is_text(self) -> bool {
-        self.stored() == ColumnType::Text
+        !self.is_composite() && self.stored() == ColumnType::Text
     }
 
     /// How many digits come after the point.
@@ -216,8 +284,23 @@ impl Type {
             Type::Decimal { digits, scale } | Type::LargeDecimal { digits, scale } => format!("DECIMAL({digits},{scale})"),
             Type::TimestampTz(_) => "TIMESTAMP WITH TIME ZONE".into(),
             Type::List(of) => format!("{}[]", of.name()),
+            Type::Struct(fields) => fields.written(&|ty| ty.name()),
             _ => self.to_string(),
         }
+    }
+}
+
+impl StructFields {
+    /// As a type, given the names of the ones in it.
+    fn written(&self, name_of: &dyn Fn(Type) -> String) -> String {
+        let is_simple = |name: &str| name.chars().all(|char| char.is_ascii_lowercase() || char == '_' || char.is_ascii_digit()) && !name.starts_with(|char: char| char.is_ascii_digit());
+        let field = |(name, ty): &(String, Type)| match &name[..] {
+            "" => name_of(*ty),
+            name if is_simple(name) => format!("{name} {}", name_of(*ty)),
+            name => format!("\"{}\" {}", name.replace('"', "\"\""), name_of(*ty)),
+        };
+        let fields: Vec<String> = self.fields.iter().map(field).collect();
+        format!("{}({})", if self.have_names() { "STRUCT" } else { "TUPLE" }, fields.join(", "))
     }
 }
 
@@ -243,6 +326,7 @@ impl fmt::Display for Type {
             Type::Text => write!(f, "VARCHAR"),
             Type::Json => write!(f, "JSON"),
             Type::List(of) => write!(f, "{of}[]"),
+            Type::Struct(fields) => f.write_str(&fields.written(&|ty| ty.to_string())),
         }
     }
 }

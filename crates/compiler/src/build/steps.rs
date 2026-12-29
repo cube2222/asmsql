@@ -218,6 +218,7 @@ impl Steps {
             ExprKind::Null => self.add_bounded(Bounds::NULL, |out| Step::Null { out }),
             ExprKind::Unknown => unreachable!("it would have to run first"),
             ExprKind::LargeConstant(_) => unreachable!("the planner has replaced it"),
+            ExprKind::Composite(_) => unreachable!("the front end has taken it apart"),
             ExprKind::InForm { .. } => unreachable!("it's a part of a text"),
             ExprKind::Case { condition, then, otherwise } => {
                 if !has_no_table && let Some((number, cases)) = Cases::of(expr) {

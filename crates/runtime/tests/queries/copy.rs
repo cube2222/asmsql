@@ -118,6 +118,29 @@ fn csv() {
     check("VALUES (1, 'a'), (2, 'b')", "", "col0,col1\n1,a\n2,b\n");
 }
 
+#[test]
+fn json() {
+    let (mut engine, directory) = (small_engine(), Directory::new("copy-json"));
+    let broken = "{ \"a\":\n 1,\r\n\"b\": \"x\\n\" }";
+    engine.add("j", MemoryTable::new(vec![("j".into(), MemoryColumn::text_as(Type::Json, &[Some(broken), None, Some("[1, 2]")]))]));
+    let check = |sql: &str, expected: &str| {
+        let (file, _) = copied(&engine, sql, &directory.0.join("file.json"), "");
+        assert_eq!(String::from_utf8(file).unwrap(), expected, "{sql}");
+    };
+    check("SELECT * FROM t", "{\"a\":1,\"s\":\"x\"}\n{\"a\":2,\"s\":null}\n{\"a\":3,\"s\":\"\"}\n");
+    check("SELECT * FROM t WHERE a > 5", "");
+    check("SELECT 1 AS \"a \"\"b\"\"\", 'x\ny\t\"\\' AS a, 2 AS a", "{\"a \\\"b\\\"\":1,\"a\":\"x\\ny\\t\\\"\\\\\",\"a_1\":2}\n");
+    check(
+        "SELECT NULL AS n, true AS b, 1.50 AS d, 'nan'::DOUBLE AS f, '-inf'::REAL AS g, 1e20::DOUBLE AS e, DATE '2024-01-02' AS a, TIMESTAMP '2024-01-02 03:04:05.5' AS t, INTERVAL '1 day 2 hours' AS i, 12345678901234567::DECIMAL(30, 2) AS l",
+        "{\"n\":null,\"b\":true,\"d\":1.50,\"f\":null,\"g\":null,\"e\":1e+20,\"a\":\"2024-01-02\",\"t\":\"2024-01-02 03:04:05.5\",\"i\":\"1 day 02:00:00\",\"l\":12345678901234567.00}\n",
+    );
+    check("SELECT [1, NULL] AS a, [['a\"', NULL], []] AS b", "{\"a\":[1,null],\"b\":[[\"a\\\"\",null],[]]}\n");
+    // A row always is a single line.
+    check("SELECT j, [j] AS l, j->'b' AS b FROM j", "{\"j\":{ \"a\":  1,\r \"b\": \"x\\n\" },\"l\":[{ \"a\":  1,\r \"b\": \"x\\n\" }],\"b\":\"x\\n\"}\n{\"j\":null,\"l\":[null],\"b\":null}\n{\"j\":[1, 2],\"l\":[[1, 2]],\"b\":null}\n");
+    check("SELECT s, count(*) AS n FROM t GROUP BY s ORDER BY s", "{\"s\":\"\",\"n\":1}\n{\"s\":\"x\",\"n\":1}\n{\"s\":null,\"n\":1}\n");
+    check_errors_of(&engine, &[("COPY t TO 'x.json' (HEADER)", "the option `HEADER` for JSON files")]);
+}
+
 /// What can be before `TO` and after it.
 #[test]
 fn statements() {
@@ -350,6 +373,26 @@ fn random_queries() {
         }
     }
     assert_eq!(files_in(&directory), ["file.csv"]);
+}
+
+/// JSON keeps everything that CSV may lose, such as what's null.
+#[test]
+fn reading_json_again() {
+    let directory = Directory::new("copy-json-again");
+    for seed in random::seeds("COPY_SEED", "COPY_FILES", 6) {
+        let random = &mut Random(seed);
+        let rows = *random.pick(&[100, 3000, 20_000]);
+        // DuckDB would check JSON, and that has any characters here.
+        let columns: Vec<TestColumn> = (0..8).map(|number| random_column(number, rows, random)).filter(|column| column.ty != Type::Json).collect();
+        let mut engine = engine();
+        engine.add("t", table(&columns));
+        let path = directory.0.join(format!("{seed}.json"));
+        copied(&engine, "SELECT * FROM t", &path, "");
+        let types: Vec<String> = columns.iter().map(|column| format!("'{}': '{}'", column.name, sql_type(column.ty))).collect();
+        let view = format!("SET TimeZone = 'UTC'; CREATE VIEW t AS SELECT * FROM read_json('{}', format = 'newline_delimited', columns = {{{}}});\n", path.display(), types.join(", "));
+        let sql = "SELECT * FROM t".to_string();
+        check(&sql, engine.query(&sql), &expected(&view, std::slice::from_ref(&sql))[0]);
+    }
 }
 
 /// Both of us read the same values again. Empty texts are null then, except where DuckDB is asked to look at quotes.

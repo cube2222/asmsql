@@ -3,11 +3,12 @@
 //! For CSV and JSON, that's a query that returns a line of the file for each row:
 //!
 //! ```text
-//! COPY (SELECT a, s FROM t) TO 'x.csv'    →    SELECT a || ',' || csv(s) || '\n' FROM (SELECT a, s FROM t)
+//! COPY (SELECT a, s FROM t) TO 'x.csv'     →    SELECT a || ',' || csv(s) || '\n' FROM (SELECT a, s FROM t)
+//! COPY (SELECT a, s FROM t) TO 'x.json'    →    SELECT json_object('a', a, 's', s) || '\n' FROM (SELECT a, s FROM t)
 //! ```
 
-use super::{script::Tokens, types, unsupported};
-use crate::{CsvField, Expr, Facts, Origin, Plan, Program, Query, Result, TextFunction, Type};
+use super::{making_json, script::Tokens, types, unsupported};
+use crate::{CsvField, Expr, Facts, Origin, Plan, Program, Query, Replace, Result, TextFunction, Type, lists::values_of};
 use sqlparser::tokenizer::{Token, TokenWithSpan};
 use std::collections::HashSet;
 
@@ -238,7 +239,7 @@ impl CsvOptions {
             Type::Int32 | Type::Int64 | Type::Decimal { .. } | Type::LargeDecimal { .. } => b"0123456789-.",
             Type::Float32 | Type::Float64 => b"0123456789-+.einfa",
             // Some are infinite, or before the year 1.
-            Type::Date | Type::Time | Type::Timestamp | Type::TimestampNs => b"0123456789-+:. (BC)infty",
+            Type::Date | Type::Time | Type::TimeNs | Type::Timestamp | Type::TimestampNs => b"0123456789-+:. (BC)infty",
             Type::Interval(_) => b"0123456789-:. yearsmonthsdays",
             _ => return true,
         };
@@ -247,8 +248,19 @@ impl CsvOptions {
     }
 }
 
-fn json_line(_names: Vec<String>, _columns: Vec<Expr>) -> Result<Expr> {
-    unsupported("writing JSON files")
+/// `{"a":1,"b":"x"}`
+fn json_line(names: Vec<String>, columns: Vec<Expr>) -> Result<Expr> {
+    let has_json = columns.iter().any(|column| {
+        let mut ty = column.ty;
+        while let Some(of) = values_of(ty) {
+            ty = of;
+        }
+        ty == Type::Json
+    });
+    let object = making_json::of_fields(names.iter().map(|name| Expr::text(name.as_bytes())).zip(columns).collect())?.as_text(Type::Text);
+    // JSON stays as it was written, also with line breaks between its values. Within strings, they always have an escape.
+    let object = if has_json { Expr::of_text(TextFunction::Replace(Replace::new(b"\n", b" ")), object) } else { object };
+    types::concat(vec![object, Expr::text(b"\n")])
 }
 
 /// The query of `COPY (SELECT ...) TO`, `COPY a TO`, or `COPY a (x, y) TO`, and what comes after `TO`.

@@ -11,6 +11,7 @@ use crate::{
     func::{Argument, Builder, Val},
     interpret::Cpu,
     operand::*,
+    rare::RareLanes,
 };
 use std::{array::from_fn, fmt};
 
@@ -29,7 +30,7 @@ impl<R: Register> Inst<R> {
     /// Vector registers that the instruction changes apart from its outputs. The allocator doesn't use
     /// them in functions with such an instruction.
     pub fn scratch(self) -> std::ops::Range<u8> {
-        if let Inst::tbl_64b { .. } | Inst::tbl_32b_twice { .. } | Inst::float_bits { .. } | Inst::remainder_2d { .. } = self { SCRATCH } else { 0..0 }
+        if let Inst::tbl_64b { .. } | Inst::tbl_32b_twice { .. } | Inst::float_bits { .. } | Inst::remainder_2d { .. } | Inst::rare_2d { .. } = self { SCRATCH } else { 0..0 }
     }
 
     /// Whether the code after this only runs if something jumps to it.
@@ -304,6 +305,14 @@ fn sha256_rounds(abcd: [u32; 4], efgh: [u32; 4], words: [u32; 4]) -> ([u32; 4], 
         (h, g, f, e, d, c, b, a) = (g, f, e, d.wrapping_add(first), c, b, a, first.wrapping_add(second));
     }
     ([a, b, c, d], [e, f, g, h])
+}
+
+fn turned(word: u64, turns: [u32; 3]) -> u64 {
+    turns.into_iter().fold(0, |all, by| all ^ word.rotate_right(by))
+}
+
+fn sha512_mixed(word: u64, turns: [u32; 2], shift: u32) -> u64 {
+    word.rotate_right(turns[0]) ^ word.rotate_right(turns[1]) ^ word >> shift
 }
 
 /// Calculates with the lanes of two vectors with 64-bit floats.
@@ -859,6 +868,12 @@ instructions! { cpu;
          0x6e7dff9e, 0x4ee19bde, 0x4ebc1f9f, 0x4efdcfdf, 0x6efcefbe, 0x6efe1ffc, 0x6e7def9e, 0x5ef1bbde, 0x1e6023c8, 0x54000001 | near(9u32.wrapping_neg()),
          0x4ee0eb9e, 0x4ee0fbbd, 0x4e3d1fde, 0x4e7ed79c, 0x6f00e41f, 0x6ee0fbff, 0x6e7c1c1f | n << 5, 0x4ebf1fe0 | d]
         { from_fn(|i| if (float(n[i]) / float(m[i])).is_infinite() { floats::NAN | n[i] & 1 << 63 } else { floats::remainder(n[i], m[i]) }) }
+    /// If `any` isn't 0, some lane of `x` is so rare that a function in Rust has to calculate its result. `p` is the address of the [`RareLanes`] with this function, which gets both
+    /// lanes. In the usual case, this is a single branch.
+    rare_2d(any: X, x: D2, result: D2, p: P) -> (d: D2 = result)
+        "cbz x{any}, #36\nstr x30, [sp, #-16]!\nmov v28.16b, v{x}.16b\nmov v29.16b, v{d}.16b\nfmov d31, x{p}\nldr x30, [x{p}]\nblr x30\nmov v{d}.16b, v29.16b\nldr x30, [sp], #16"
+        [0xb4000000 | near(9) | any, 0xf81f0ffe, 0x4ea01c1c | x << 16 | x << 5, 0x4ea01c1d | d << 16 | d << 5, 0x9e67001f | p << 5, 0xf940001e | p << 5, 0xd63f03c0, 0x4ebd1fa0 | d, 0xf84107fe]
+        { if any == 0 { result } else { let of = unsafe { &*(p as *const RareLanes) }; from_fn(|i| of.call(x[i], result[i])) } }
     /// The closest integer. If two are equally close, the even one.
     frintn_2d(n: D2) -> (d: D2)
         "frintn v{d}.2d, v{n}.2d" [0x4e618800 | n << 5 | d] { n.map(|n| floats::or_nan64(float(n).round_ties_even(), &[n])) }
@@ -987,6 +1002,33 @@ instructions! { cpu;
     /// The same rounds, but this gives the new `efgh`.
     sha256h2(efgh: S4, abcd: S4, words: S4) -> (d: S4 = efgh)
         "sha256h2 q{d}, q{abcd}, v{words}.4s" [0x5e005000 | words << 16 | abcd << 5 | d] { sha256_rounds(abcd, efgh, words).1 }
+    /// What two rounds of SHA-512 add to the state, with the one of the first round in the high half. `sums` has the last two numbers of the state before, `h` and `g`, each with the
+    /// constant and the word of its round added.
+    sha512h(sums: D2, fg: D2, de: D2) -> (d: D2 = sums)
+        "sha512h q{d}, q{fg}, v{de}.2d" [0xce608000 | de << 16 | fg << 5 | d]
+        {
+            let ([f, g], [d, e]) = (fg, de);
+            let first = sums[1].wrapping_add(turned(e, [14, 18, 41])).wrapping_add(e & f ^ !e & g);
+            let next = d.wrapping_add(first);
+            [sums[0].wrapping_add(turned(next, [14, 18, 41])).wrapping_add(next & e ^ !next & f), first]
+        }
+    /// The new `a` and `b`, given that.
+    sha512h2(added: D2, cd: D2, ab: D2) -> (d: D2 = added)
+        "sha512h2 q{d}, q{cd}, v{ab}.2d" [0xce608400 | ab << 16 | cd << 5 | d]
+        {
+            let ([c, _], [a, b]) = (cd, ab);
+            let first = added[1].wrapping_add(turned(a, [28, 34, 39])).wrapping_add(a & b ^ a & c ^ b & c);
+            [added[0].wrapping_add(turned(first, [28, 34, 39])).wrapping_add(first & a ^ first & b ^ a & b), first]
+        }
+    /// The first half of calculating two more words from the 16 before them, of which this takes the first 4.
+    sha512su0(a: D2, b: D2) -> (d: D2 = a)
+        "sha512su0 v{d}.2d, v{b}.2d" [0xcec08000 | b << 5 | d]
+        { [a[0].wrapping_add(sha512_mixed(a[1], [1, 8], 7)), a[1].wrapping_add(sha512_mixed(b[0], [1, 8], 7))] }
+    /// The second half, with the last 2, and the 2 that come 7 before the new ones.
+    sha512su1(a: D2, last: D2, middle: D2) -> (d: D2 = a)
+        "sha512su1 v{d}.2d, v{last}.2d, v{middle}.2d" [0xce608800 | middle << 16 | last << 5 | d]
+        { from_fn(|i| a[i].wrapping_add(sha512_mixed(last[i], [19, 61], 6)).wrapping_add(middle[i])) }
+
     /// The first half of calculating four more words from the 16 before them, of which this takes the first 8.
     sha256su0(a: S4, b: S4) -> (d: S4 = a)
         "sha256su0 v{d}.4s, v{b}.4s" [0x5e282800 | b << 5 | d]

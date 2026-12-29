@@ -4,7 +4,7 @@
 //!
 //! [RFC 1321](https://www.rfc-editor.org/rfc/rfc1321)
 
-use super::digest::{self, BLOCK, Digest};
+use super::digest::Digest;
 use backend::{B16, BitRange, Builder, D2, Mask, P, Val, Var, X};
 use std::array::from_fn;
 
@@ -29,33 +29,36 @@ fn word(step: usize) -> usize {
     .rem_euclid(16)
 }
 
-/// A simple version, for tests and constants.
-pub fn simple(text: &[u8]) -> Vec<u8> {
-    let mut state = START;
-    for block in digest::blocks::<Md5>(text) {
-        let [mut a, mut b, mut c, mut d] = state;
-        for step in 0..BLOCK {
-            let mixed = match step / 16 {
-                0 => b & c | !b & d,
-                1 => d & b | !d & c,
-                2 => b ^ c ^ d,
-                _ => c ^ (b | !d),
-            };
-            let bytes = u32::from_le_bytes(block[4 * word(step)..][..4].try_into().expect("it has 4"));
-            let sum = a.wrapping_add(mixed).wrapping_add(constant(step)).wrapping_add(bytes);
-            (a, d, c, b) = (d, c, b, b.wrapping_add(sum.rotate_left(TURNS[step / 16][step % 4] as u32)));
-        }
-        state = from_fn(|i| state[i].wrapping_add([a, b, c, d][i]));
-    }
-    digest::to_digits(state.iter().flat_map(|number| number.to_le_bytes()))
-}
+const STEPS: usize = 64;
 
 /// Its state. Only the low 32 bits of the numbers matter, and the others can be anything.
 pub struct Md5([Var<X>; 4]);
 
 impl Digest for Md5 {
+    const BLOCK: usize = 64;
+    const LENGTH: usize = 8;
     const DIGITS: usize = 32;
     const IS_LITTLE_ENDIAN: bool = true;
+
+    fn of_blocks<'a>(blocks: impl Iterator<Item = &'a [u8]>) -> Vec<u8> {
+        let mut state = START;
+        for block in blocks {
+            let [mut a, mut b, mut c, mut d] = state;
+            for step in 0..STEPS {
+                let mixed = match step / 16 {
+                    0 => b & c | !b & d,
+                    1 => d & b | !d & c,
+                    2 => b ^ c ^ d,
+                    _ => c ^ (b | !d),
+                };
+                let bytes = u32::from_le_bytes(block[4 * word(step)..][..4].try_into().expect("it has 4"));
+                let sum = a.wrapping_add(mixed).wrapping_add(constant(step)).wrapping_add(bytes);
+                (a, d, c, b) = (d, c, b, b.wrapping_add(sum.rotate_left(TURNS[step / 16][step % 4] as u32)));
+            }
+            state = from_fn(|i| state[i].wrapping_add([a, b, c, d][i]));
+        }
+        state.iter().flat_map(|number| number.to_le_bytes()).collect()
+    }
 
     fn new(f: &mut Builder) -> Md5 {
         Md5(START.map(|number| {
@@ -66,7 +69,7 @@ impl Digest for Md5 {
 
     fn add_block(&self, f: &mut Builder, block: Var<P>) {
         let [mut a, mut b, mut c, mut d] = self.0.map(|number| f.get(number));
-        for step in 0..BLOCK {
+        for step in 0..STEPS {
             let (bytes, number) = (f.ldr_w(block, 4 * word(step)), f.constant::<X>(constant(step) as u64));
             // The last result is `b`, so whatever needs it comes last.
             let sum = f.add_x(a, bytes);
@@ -126,7 +129,7 @@ mod tests {
             ("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789", "d174ab98d277d9f5a5611c2c9f419d9f"),
             ("12345678901234567890123456789012345678901234567890123456789012345678901234567890", "57edf4a22be3c955ac49da2e2107b67a"),
         ] {
-            assert_eq!(String::from_utf8(super::simple(text.as_bytes())).unwrap(), digits, "{text}");
+            assert_eq!(String::from_utf8(crate::text::DigestKind::Md5.simple(text.as_bytes())).unwrap(), digits, "{text}");
         }
     }
 }

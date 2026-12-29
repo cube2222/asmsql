@@ -374,6 +374,30 @@ const QUERIES_OF_FILES: &[&str] = &[
     "SELECT min(c), max(c), count(d) FROM t",
 ];
 
+/// With more than 18 digits to leave out, it takes several steps, which must not round twice.
+#[test]
+fn rounding_many_digits() {
+    let numbers = ["1.5", "-2.4999999999999999999999999", "2.5", "1234567890123.9999999999999999999999999", "-0.0000000000000000000000001", "-999.5"];
+    for mut engine in [engine(), with_large_decimals()] {
+        engine.add("t", MemoryTable::new(vec![("s".into(), MemoryColumn::text(&numbers.map(Some)))]));
+        for (expr, expected) in [
+            ("round(x)", ["2", "-2", "3", "1234567890124", "0", "-1000"]),
+            ("floor(x)", ["1", "-3", "2", "1234567890123", "-1", "-1000"]),
+            ("ceil(x)", ["2", "-2", "3", "1234567890124", "0", "-999"]),
+            ("trunc(x)", ["1", "-2", "2", "1234567890123", "0", "-999"]),
+            ("trunc(x, 3)", ["1.500", "-2.499", "2.500", "1234567890123.999", "0.000", "-999.500"]),
+            ("round(x, 5)", ["1.50000", "-2.50000", "2.50000", "1234567890124.00000", "0.00000", "-999.50000"]),
+            ("round(x, -2)", ["0", "0", "0", "1234567890100", "0", "-1000"]),
+        ] {
+            let of_columns = rows(&engine, &format!("SELECT {expr} FROM (SELECT s::DECIMAL(38, 25) AS x FROM t)")).unwrap().1;
+            assert_eq!(of_columns, expected, "{expr}");
+            for (number, expected) in numbers.iter().zip(expected) {
+                assert_eq!(rows(&engine, &format!("SELECT {}", expr.replace('x', &format!("{number}::DECIMAL(38, 25)")))).unwrap().1, [expected], "{expr} of {number}");
+            }
+        }
+    }
+}
+
 /// Files of DuckDB and PyArrow, also with other encodings, and without statistics.
 #[test]
 fn columns_of_files() {

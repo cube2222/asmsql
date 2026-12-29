@@ -71,6 +71,58 @@ fn digests() {
     // PostgreSQL returns bytes, which it prints as the same digits with a `\x` before them.
     assert_eq!(column("left(sha256(s), 12)"), "987a4acf961d|NULL|e3b0c44298fc|44c0a465bb51|7e18f737311b|701e36ec144c|4d42873b8481");
     assert_eq!(run("SELECT sha256('abc'), sha256(NULL)").unwrap().concat(), ["ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "NULL"]);
+    assert_eq!(column("left(sha512(s), 12)"), "9a2dfe68ba7c|NULL|cf83e1357eef|1a8dac6d4bfa|377f7c6560b2|8d608f200294|64953f9df850");
+    assert_eq!(run("SELECT length(md5('a')), length(sha224('a')), length(sha256('a')), length(sha384('a')), length(sha512('a'))").unwrap().concat(), ["32", "56", "64", "96", "128"]);
+    // In PostgreSQL, that's how to get the digits.
+    assert_eq!(run("SELECT encode(sha256('abc'), 'hex') = sha256('abc'), encode(sha256('abc'), 'base64')").unwrap().concat(), ["true", "ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0="]);
+}
+
+#[test]
+fn encodings() {
+    assert_eq!(column("encode(s, 'base64')"), "YcOpYg==|NULL||YSVj|YQpi|KDAzMCkgMTItMzQgNTY3|dGhlIHF1aWNrIGJyb3duIGZveCwgd2hpY2gganVtcHMgb3ZlciB0aGUgbGF6eSBkb2c=");
+    assert_eq!(column("encode(left(s, 5), 'hex')"), "61c3a962|NULL||612563|610a62|2830333029|7468652071");
+    for encoding in ["base64", "hex"] {
+        assert_eq!(column(&format!("decode(encode(s, '{encoding}'), '{encoding}') = s")), "true|NULL|true|true|true|true|true");
+    }
+    assert_eq!(run("SELECT decode('YWI=', 'base64'), decode('6A6b', 'hex'), from_base64(to_base64('ż')), unhex('41'), decode(NULL, 'hex'), length(encode(repeat('a', 1000), 'base64'))").unwrap().concat(), ["ab", "jk", "ż", "A", "NULL", "1336"]);
+    for wrong in ["decode('YWI', 'base64')", "decode('YW$=', 'base64')", "decode(s, 'base64') FROM t"] {
+        assert!(error(&format!("SELECT {wrong}")).contains("a text isn't valid base64"), "{wrong}");
+    }
+    for wrong in ["decode('abc', 'hex')", "decode('0g', 'hex')", "decode(s, 'hex') FROM t"] {
+        assert!(error(&format!("SELECT {wrong}")).contains("a text doesn't only have pairs of hexadecimal digits"), "{wrong}");
+    }
+    assert!(error("SELECT encode('a', 'escape')").contains("There's `base64` and `hex`"));
+}
+
+#[test]
+fn distances() {
+    assert_eq!(column("levenshtein(s, d)"), "2|NULL|1|2|1|11|46");
+    assert_eq!(column("levenshtein(s, 'the quick brown fox')"), "18|NULL|19|18|18|17|31");
+    assert_eq!(run("SELECT levenshtein('kitten', 'sitting'), levenshtein('ó', 'o'), levenshtein('', 'abc'), levenshtein(NULL, 'a'), levenshtein(repeat('a', 100), repeat('a', 90) || 'b')").unwrap().concat(), ["3", "1", "3", "NULL", "10"]);
+}
+
+#[test]
+fn starts() {
+    assert_eq!(column("s ^@ 'a'"), "true|NULL|false|true|true|false|false");
+    assert_eq!(column("s ^@ left(d, 1)"), "false|NULL|false|false|true|true|false");
+    // As in PostgreSQL, it comes after `||` and before `=`.
+    assert_eq!(run("SELECT 1 + 1 = 2 AND 'a' || 'b' ^@ 'ab', 'abc' ^@ '', 'abc' ^@ NULL").unwrap().concat(), ["true", "true", "NULL"]);
+}
+
+/// As for `regexp_replace`, an empty match right after another one doesn't count, as in DuckDB and DataFusion. In PostgreSQL, `regexp_count('aaa', 'a*')` is 2.
+#[test]
+fn all_matches() {
+    assert_eq!(column("regexp_count(s, '[a-z]+')"), "2|NULL|0|2|2|0|10");
+    assert_eq!(column("regexp_count(s, '')"), "4|NULL|1|4|4|16|51");
+    assert_eq!(column("regexp_count(s, 'T|É', 1, 'i')"), "1|NULL|0|0|0|0|2");
+    assert_eq!(run("SELECT regexp_count('aaa', 'a*'), regexp_count('', 'a*'), regexp_count(NULL, 'a')").unwrap().concat(), ["1", "1", "NULL"]);
+    assert!(error("SELECT regexp_count('abc', 'b', 2)").contains("it only starts at the first character"));
+
+    assert_eq!(column("regexp_split_to_array(s, '[^a-z0-9]+')"), "[a, b]|NULL|['']|[a, c]|[a, b]|['', 030, 12, 34, 567]|[the, quick, brown, fox, which, jumps, over, the, lazy, dog]");
+    // Between all characters, but not at the start or the end.
+    assert_eq!(run("SELECT regexp_split_to_array('aéb', ''), regexp_split_to_array('axxbc', 'x*'), regexp_split_to_array('xab', 'x*'), regexp_split_to_array('', ''), regexp_split_to_array('aXb', 'x', 'i')").unwrap().concat(), ["[a, é, b]", "[a, b, c]", "['', a, b]", "['']", "[a, b]"]);
+    assert_eq!(column("array_length(string_split_regex(s, 'o'))"), "1|NULL|1|1|1|1|5");
+    assert!(error("SELECT regexp_split_to_array(s, d) FROM t").contains("the pattern isn't a constant"));
 }
 
 #[test]

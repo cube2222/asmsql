@@ -7,7 +7,8 @@ use crate::{
     func::{Builder, Function, Val, Var},
     inst::Inst,
     jit::Kernel,
-    operand::{B16, Class, Cond, Kind, Label, Literal, P, Q, Register, Sampler, Slot, Type, Virtual, X},
+    operand::{B16, Class, Cond, D2, Kind, Label, Literal, P, Q, Register, Sampler, Slot, Type, Virtual, X},
+    rare::RareLanes,
 };
 
 /// Room for the largest offset of a load, and some distance between the two pointers.
@@ -27,6 +28,24 @@ struct Generator {
     /// Labels after the current position.
     exits: Vec<Label>,
 }
+
+/// Leaves something else in every register that a function may change.
+static RARE: RareLanes = RareLanes::new(|x, result| {
+    unsafe {
+        std::arch::asm!(
+            "mov x0, #-1", "mov x1, x0", "mov x2, x0", "mov x3, x0", "mov x4, x0", "mov x5, x0", "mov x6, x0", "mov x7, x0", "mov x8, x0", "mov x9, x0", "mov x10, x0", "mov x11, x0", "mov x12, x0",
+            "mov x13, x0", "mov x14, x0", "mov x15, x0", "mov x16, x0", "mov x17, x0", "mov x30, x0", "cmp x0, #7",
+            "dup v0.2d, x0", "mov v1.16b, v0.16b", "mov v2.16b, v0.16b", "mov v3.16b, v0.16b", "mov v4.16b, v0.16b", "mov v5.16b, v0.16b", "mov v6.16b, v0.16b", "mov v7.16b, v0.16b", "mov v8.16b, v0.16b",
+            "mov v9.16b, v0.16b", "mov v10.16b, v0.16b", "mov v11.16b, v0.16b", "mov v12.16b, v0.16b", "mov v13.16b, v0.16b", "mov v14.16b, v0.16b", "mov v15.16b, v0.16b", "mov v16.16b, v0.16b",
+            "mov v17.16b, v0.16b", "mov v18.16b, v0.16b", "mov v19.16b, v0.16b", "mov v20.16b, v0.16b", "mov v21.16b, v0.16b", "mov v22.16b, v0.16b", "mov v23.16b, v0.16b", "mov v24.16b, v0.16b",
+            "mov v25.16b, v0.16b", "mov v26.16b, v0.16b", "mov v27.16b, v0.16b", "mov v28.16b, v0.16b", "mov v29.16b, v0.16b", "mov v30.16b, v0.16b", "mov v31.16b, v0.16b",
+            out("x0") _, out("x1") _, out("x2") _, out("x3") _, out("x4") _, out("x5") _, out("x6") _, out("x7") _, out("x8") _, out("x9") _, out("x10") _, out("x11") _, out("x12") _, out("x13") _, out("x14") _, out("x15") _, out("x16") _, out("x17") _, out("lr") _,
+            out("v0") _, out("v1") _, out("v2") _, out("v3") _, out("v4") _, out("v5") _, out("v6") _, out("v7") _, out("v8") _, out("v9") _, out("v10") _, out("v11") _, out("v12") _, out("v13") _, out("v14") _, out("v15") _,
+            out("v16") _, out("v17") _, out("v18") _, out("v19") _, out("v20") _, out("v21") _, out("v22") _, out("v23") _, out("v24") _, out("v25") _, out("v26") _, out("v27") _, out("v28") _, out("v29") _, out("v30") _, out("v31") _,
+        );
+    }
+    x.rotate_left(7) ^ result
+});
 
 /// Operands for the next instruction. `made` are its outputs.
 struct Operands<'a> {
@@ -98,11 +117,18 @@ impl Generator {
             };
             return self.f.push(inst);
         }
+        if self.random.chance(3) {
+            let (any, x, result) = (self.value(Class::General), self.value(Class::Vector), self.value(Class::Vector));
+            let (p, d) = (self.f.constant::<P>(&raw const RARE as u64), self.f.temporary::<D2>());
+            self.f.push(Inst::rare_2d { any, x, result, p: p.register, d: d.register });
+            return self.temporaries.push(d.register);
+        }
         let number = self.random.below(Inst::<Virtual>::NAMES.len());
         let mut operands = Operands { generator: self, made: vec![] };
         let inst = Inst::sample(number, &mut operands);
         let made = operands.made;
-        if let Some(inst) = inst.filter(|inst| !matches!(inst, Inst::ret { .. })) {
+        // The pointers here are only for data.
+        if let Some(inst) = inst.filter(|inst| !matches!(inst, Inst::ret { .. } | Inst::rare_2d { .. })) {
             self.f.push(inst);
             // What's loaded isn't a valid pointer, and what's calculated can't be compared.
             self.temporaries.extend(made.iter().filter(|(_, kind)| *kind != Kind::Pointer).map(|(r, _)| r));

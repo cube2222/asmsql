@@ -10,7 +10,7 @@
 use super::{
     CalculatedLike, CalculatedRegex, ConstantText, NEW_TEXT_SLACK, Replace, Substring, Text, TextFunction, TextVars, TextWork, Translate, compare_texts, constants,
     find::{self, Needle, PartNumber, longest_replaced},
-    intervals, json::JsonChange, length, list::{self, ListRow}, pad,
+    distance, divisor, intervals, json::JsonChange, length, list::{self, ListRow}, pad,
     substring::{branch_if_not_ascii, part, walk},
     translate,
 };
@@ -22,6 +22,8 @@ use std::{array::from_fn, mem::offset_of, ops::Range, slice::from_raw_parts};
 pub enum RowFunction {
     /// Of a text, the characters between two places, counted from 0. If there's no end, that's [`RowFunction::NO_END`].
     Substring,
+    /// The first bytes of a text, given how many. These have to be whole characters.
+    Start,
     /// A text this many times. The result has at most [`LONGEST_REPEATED`](super::LONGEST_REPEATED) bytes.
     Repeat,
     /// Where the second text comes first in the first one, see [`TextFunction::Position`](super::TextFunction::Position).
@@ -47,6 +49,10 @@ pub enum RowFunction {
     Json(JsonChange),
     /// An interval with all of its parts, from its length, its days and its months, see [`intervals`].
     Interval,
+    /// The largest number that divides two others, see [`divisor`].
+    Gcd,
+    /// How many characters are different between two texts, see [`distance`].
+    Levenshtein,
 }
 
 /// What a null among the values means.
@@ -90,7 +96,6 @@ pub unsafe fn run_rows(function: RowFunction, kernel: RowFn, values: &[u64], row
         }
         return;
     }
-    let RowFunction::Like(like) = function else { unreachable!("all others do every row") };
     let mut buffer = vec![];
     // As in `run_text`.
     let mut most = 1;
@@ -98,8 +103,14 @@ pub unsafe fn run_rows(function: RowFunction, kernel: RowFn, values: &[u64], row
         let (now, start) = (most.min(left), rows - left);
         for (row, values) in values[start * width..].chunks_exact(width).take(now).enumerate() {
             let text = |number: usize| unsafe { (*values[2 * number..].as_ptr().cast::<Text>()).bytes() };
-            let matches = like.matches(text(0), (1..function.texts()).map(text), &mut buffer);
-            unsafe { results.cast::<i32>().add(start + row).write(matches as i32) };
+            match function {
+                RowFunction::Like(like) => {
+                    let matches = like.matches(text(0), (1..function.texts()).map(text), &mut buffer);
+                    unsafe { results.cast::<i32>().add(start + row).write(matches as i32) };
+                }
+                RowFunction::Levenshtein => unsafe { results.cast::<i64>().add(start + row).write(distance::simple(text(0), text(1))) },
+                _ => unreachable!("all others do every row"),
+            }
         }
         let before = left - now;
         left = if before > 0 { run(rows - before) } else { 0 };
@@ -152,11 +163,11 @@ impl RowFunction {
     /// How many texts it needs, which come first.
     pub fn texts(self) -> usize {
         match self {
-            RowFunction::Substring | RowFunction::Repeat => 1,
-            RowFunction::Position | RowFunction::Split | RowFunction::Extreme { .. } => 2,
+            RowFunction::Substring | RowFunction::Start | RowFunction::Repeat => 1,
+            RowFunction::Position | RowFunction::Split | RowFunction::Extreme { .. } | RowFunction::Levenshtein => 2,
             RowFunction::Replace | RowFunction::Translate => 3,
             RowFunction::Like(like) => 1 + like.pieces(),
-            RowFunction::Interval => 0,
+            RowFunction::Interval | RowFunction::Gcd => 0,
             RowFunction::Regex(regex) => regex.texts(),
             RowFunction::List { of, kind } => kind.texts(of),
             RowFunction::Large(function) => function.large as usize,
@@ -168,9 +179,9 @@ impl RowFunction {
     pub fn numbers(self) -> usize {
         match self {
             RowFunction::Interval => 3,
-            RowFunction::Substring => 2,
-            RowFunction::Repeat | RowFunction::Split => 1,
-            RowFunction::Position | RowFunction::Replace | RowFunction::Translate | RowFunction::Extreme { .. } | RowFunction::Like(_) | RowFunction::Regex(_) | RowFunction::Json(_) => 0,
+            RowFunction::Substring | RowFunction::Gcd => 2,
+            RowFunction::Start | RowFunction::Repeat | RowFunction::Split => 1,
+            RowFunction::Position | RowFunction::Replace | RowFunction::Translate | RowFunction::Extreme { .. } | RowFunction::Like(_) | RowFunction::Regex(_) | RowFunction::Json(_) | RowFunction::Levenshtein => 0,
             RowFunction::List { of, kind } => kind.numbers(of),
             RowFunction::Large(function) => function.small as usize,
         }
@@ -192,7 +203,7 @@ impl RowFunction {
 
     pub fn ty(self) -> Type {
         match self {
-            RowFunction::Position => Type::Int64,
+            RowFunction::Position | RowFunction::Gcd | RowFunction::Levenshtein => Type::Int64,
             RowFunction::Like(_) => Type::Boolean,
             RowFunction::Regex(regex) => regex.ty(),
             RowFunction::List { of, kind } => kind.ty(of),
@@ -206,7 +217,7 @@ impl RowFunction {
     /// Without null.
     pub fn bounds(self) -> Bounds {
         match self {
-            RowFunction::Position | RowFunction::List { kind: ListRow::Position | ListRow::CountCommon, .. } => Bounds::new(0, i32::MAX as i64),
+            RowFunction::Position | RowFunction::Levenshtein | RowFunction::List { kind: ListRow::Position | ListRow::CountCommon, .. } => Bounds::new(0, i32::MAX as i64),
             RowFunction::Large(function) => function.bounds(),
             _ => self.ty().limits(),
         }
@@ -257,6 +268,8 @@ impl RowFunction {
     pub fn apply(self, texts: &[&[u8]], numbers: &[i64]) -> i64 {
         match self {
             RowFunction::Position => find::simple_position(texts[1], texts[0]) as i64,
+            RowFunction::Gcd => divisor::simple(numbers[0], numbers[1]),
+            RowFunction::Levenshtein => distance::simple(texts[0], texts[1]),
             RowFunction::Like(like) => like.constant(&texts[1..]).matches(texts[0]) as i64,
             RowFunction::Regex(regex) => regex.regex(&texts[1..]).expect("it isn't broken").apply(texts[0]),
             RowFunction::List { of, kind: kind @ (ListRow::CountCommon | ListRow::OfVectors(_)) } => list::simple_two(kind, of, [texts[0], texts[1]]),
@@ -274,6 +287,7 @@ impl RowFunction {
                 let [from, to] = [numbers[0], numbers[1]].map(|place| starts[place.clamp(0, starts.len() as i64 - 1) as usize]);
                 texts[0][from..to.max(from)].to_vec()
             }
+            RowFunction::Start => texts[0][..texts[0].len().min(numbers[0].max(0) as usize)].to_vec(),
             RowFunction::Repeat => pad::simple_repeat(texts[0], numbers[0]),
             RowFunction::Replace => find::simple_replace(texts[0], texts[1], texts[2]),
             RowFunction::Translate => translate::simple(texts[0], texts[1], texts[2]),
@@ -291,7 +305,7 @@ impl RowFunction {
             RowFunction::Large(function) => function.apply_text(&large_values(texts, numbers)),
             RowFunction::Interval => intervals::simple_pack([numbers[0], numbers[1], numbers[2]]),
             RowFunction::Json(change) => change.apply(texts),
-            RowFunction::Position | RowFunction::Like(_) => unreachable!("the result is a number"),
+            RowFunction::Position | RowFunction::Like(_) | RowFunction::Gcd | RowFunction::Levenshtein => unreachable!("the result is a number"),
         }
     }
 
@@ -304,7 +318,7 @@ impl RowFunction {
             RowFunction::Replace => TextFunction::Replace(Replace::new(texts[0]?, texts[1]?)),
             RowFunction::Translate => TextFunction::Translate(Translate::new(texts[0]?, texts[1]?)),
             RowFunction::Split => TextFunction::Split { delimiter: ConstantText::new(texts[0]?), number: numbers[0] },
-            RowFunction::Extreme { .. } | RowFunction::Large(_) | RowFunction::Json(_) | RowFunction::Interval => return None,
+            RowFunction::Extreme { .. } | RowFunction::Large(_) | RowFunction::Json(_) | RowFunction::Interval | RowFunction::Gcd | RowFunction::Levenshtein | RowFunction::Start => return None,
             RowFunction::Like(like) => TextFunction::like(like.constant(&texts.iter().copied().collect::<Option<Vec<_>>>()?)),
             RowFunction::Regex(regex) => TextFunction::Regex(regex.regex(&texts.iter().copied().collect::<Option<Vec<_>>>()?).ok()?.into()),
             RowFunction::List { of, kind } => TextFunction::List(kind.with_constants(of, texts, numbers)?),
@@ -321,6 +335,9 @@ impl RowFunction {
         }
         if let RowFunction::Like(like) = self {
             return like.kernel();
+        }
+        if self == RowFunction::Levenshtein {
+            return distance::kernel();
         }
         if let RowFunction::Json(_) = self {
             return leaves_all_out();
@@ -349,9 +366,13 @@ impl RowFunction {
             let [first, rest] = self.emit(f, &texts, &numbers, strings);
             f.stp_x(first, rest, out, 0);
         } else {
-            let result = if let RowFunction::List { of, kind } = self { kind.emit(f, of, &texts, &numbers) } else {
-                let needle = Needle::of(f, texts[1]);
-                find::position(f, &needle, texts[0])
+            let result = match self {
+                RowFunction::List { of, kind } => kind.emit(f, of, &texts, &numbers),
+                RowFunction::Gcd => divisor::emit(f, [numbers[0], numbers[1]]),
+                _ => {
+                    let needle = Needle::of(f, texts[1]);
+                    find::position(f, &needle, texts[0])
+                }
             };
             if self.stored() == ColumnType::Int32 { f.str_w(result, out, 0) } else { f.str_x(result, out, 0) }
         }
@@ -371,6 +392,12 @@ impl RowFunction {
     fn emit(self, f: &mut Builder, texts: &[TextVars], numbers: &[Var<X>], strings: Var<P>) -> [Val<X>; 2] {
         match self {
             RowFunction::Substring => substring(f, texts[0], [numbers[0], numbers[1]]),
+            RowFunction::Start => {
+                let (start, len, zero) = (texts[0].start(f), length(f, texts[0].first), f.constant::<X>(0));
+                let count = f.select_x(numbers[0], Cond::Gt, zero, numbers[0].fixed(), zero);
+                let len = f.select_x(count, Cond::Below, len, count, len);
+                super::text_at(f, len, start)
+            }
             RowFunction::Repeat => pad::repeat(f, texts[0], numbers[0].fixed(), strings),
             RowFunction::Replace => {
                 let [from, to] = [1, 2].map(|text| Needle::of(f, texts[text]));
@@ -394,7 +421,9 @@ impl RowFunction {
             }
             RowFunction::List { of, kind } => kind.emit_text(f, of, texts, numbers, strings),
             RowFunction::Interval => intervals::pack(f, [numbers[0], numbers[1], numbers[2]], strings),
-            RowFunction::Position | RowFunction::Like(_) | RowFunction::Regex(_) | RowFunction::Large(_) | RowFunction::Json(_) => unreachable!("the result is a number, or it has a kernel of its own, or none"),
+            RowFunction::Position | RowFunction::Like(_) | RowFunction::Regex(_) | RowFunction::Large(_) | RowFunction::Json(_) | RowFunction::Gcd | RowFunction::Levenshtein => {
+                unreachable!("the result is a number, or it has a kernel of its own, or none")
+            }
         }
     }
 }

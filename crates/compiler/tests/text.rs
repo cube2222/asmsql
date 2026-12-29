@@ -4,7 +4,7 @@ mod kernels;
 
 use backend::{Builder, Kernel, P, Pool};
 use compiler::{
-    CalculatedRegex, Case, ColumnType, CompareFn, Comparison, ConstantText, CsvField, End, Error, Nulls, Pad, Pattern, Regex, RegexBuffers, Replace, RowFunction, Substring, TEXT_DECODE_SLACK, TEXT_SLACK, Text, TextDecodeFn, TextDecoder, TextFn,
+    CalculatedRegex, Case, ColumnType, CompareFn, Comparison, ConstantText, DigestKind, Encoding, CsvField, End, Error, Nulls, Pad, Pattern, Regex, RegexBuffers, Replace, RowFunction, SEPARATOR, Substring, TEXT_DECODE_SLACK, TEXT_SLACK, Text, TextDecodeFn, TextDecoder, TextFn,
     TextForms, TextFunction, TextInput, TextList, TextNumbers, TextRange, TextWork, Translate, Trim, Type, WorkSize, Zone, compare_columns, compare_texts, error_at, parse_text, run_text,
 };
 use kernels::{Random, Row, Views, applied, check, check_rows, text};
@@ -176,7 +176,8 @@ fn regular_expressions() {
         let with = ["", "<\\0>", "\\1", "x", "\\1-\\2", "a longer replacement for it, \\0\\0"][random.below(6)];
         let options = ["", "g", "i", "gs", "g"][random.below(5)];
         check_interpreter(&pattern, group, with, options, &strings);
-        let all = [Regex::matches(&pattern, &options.replace('g', "")), Regex::extract(&pattern, group, &options.replace('g', "")), Regex::replace(&pattern, with, options)];
+        let plain = options.replace('g', "");
+        let all = [Regex::matches(&pattern, &plain), Regex::extract(&pattern, group, &plain), Regex::replace(&pattern, with, options), Regex::count(&pattern, &plain), Regex::separate(&pattern, &plain)];
         for regex in all.into_iter().flatten() {
             tested += 1;
             with_bitmap += regex.has_bitmap() as usize;
@@ -236,6 +237,9 @@ fn classes_of_characters() {
             let text = std::str::from_utf8(text).unwrap();
             let expected = theirs.replace_all(text, "<$0>");
             assert_eq!(String::from_utf8(ours.apply_text(text.as_bytes())).unwrap(), expected, "{pattern} in {text:?}");
+            assert_eq!(Regex::count(&pattern, "").unwrap().apply(text.as_bytes()), theirs.find_iter(text).count() as i64, "{pattern} in {text:?}");
+            let (separated, parts) = (Regex::separate(&pattern, "").unwrap().apply_text(text.as_bytes()), theirs.split(text).map(str::as_bytes).collect::<Vec<_>>());
+            assert_eq!(separated.split(|byte| *byte == SEPARATOR).collect::<Vec<_>>(), parts, "{pattern} in {text:?}");
         }
         check(&TextFunction::Regex(ours.into()), &strings, &views, round % 10 == 0, |_| true);
     }
@@ -261,10 +265,11 @@ fn matches_next_to_each_other() {
             _ => regex(&mut random, 2 + seed as usize % 3, &["a", "b", "c", "[ab]", "", "", "$", "ab"]),
         };
         check_interpreter(&pattern, 1, "<\\0>", "g", &strings);
-        let Ok(regex) = Regex::replace(&pattern, "<\\0>", "g") else { continue };
-        tested += 1;
-        with_bitmap += regex.has_bitmap() as usize;
-        check(&TextFunction::Regex(regex.into()), &strings, &views, seed % 10 == 0, |_| true);
+        for regex in [Regex::replace(&pattern, "<\\0>", "g"), Regex::count(&pattern, ""), Regex::separate(&pattern, "")].into_iter().flatten() {
+            tested += 1;
+            with_bitmap += regex.has_bitmap() as usize;
+            check(&TextFunction::Regex(regex.into()), &strings, &views, seed % 10 == 0, |_| true);
+        }
     }
     println!("{tested} regular expressions, {with_bitmap} with a bitmap");
     assert!(with_bitmap * 5 > tested);
@@ -512,8 +517,8 @@ fn new_strings() {
         let len = random.below(most);
         let functions = [
             TextFunction::Reverse,
-            TextFunction::Md5,
-            TextFunction::Sha256,
+            TextFunction::Digest([DigestKind::Md5, DigestKind::Sha224, DigestKind::Sha256, DigestKind::Sha384, DigestKind::Sha512][round % 5]),
+            TextFunction::Encode([Encoding::Base64, Encoding::Hex][round % 2]),
             TextFunction::Capitalize,
             TextFunction::Pad(Pad::new(len, fill, random.below(2) == 0)),
             TextFunction::Repeat(random.below(most_repeated) as u32),
@@ -529,6 +534,103 @@ fn new_strings() {
     }
     let capitalized = |text: &str| String::from_utf8(TextFunction::Capitalize.apply_text(text.as_bytes())).unwrap();
     assert_eq!(capitalized("hello wORLD o'neil x-ray_2ND 3rd élan ÉCOLE straße"), "Hello World O'Neil X-Ray_2nd 3rd Élan École Straße");
+}
+
+#[test]
+fn encoded_texts() {
+    let mut random = Random(20);
+    for round in 0..1000 {
+        let encoding = [Encoding::Base64, Encoding::Hex][round % 2];
+        let mut strings: Vec<Vec<u8>> = texts(&mut random).iter().map(|text| TextFunction::Encode(encoding).apply_text(text)).collect();
+        for text in &mut strings {
+            // Some of them become wrong.
+            if !text.is_empty() && random.below(4) == 0 {
+                let at = if random.below(2) == 0 { random.below(text.len()) } else { text.len() - 1 - random.below(text.len().min(4)) };
+                text[at] = [b'=', b'F', b' ', b'-', b'@', b'G', 0, 0x7f, 0x80, 0xc3, 0xff][random.below(11)];
+            }
+            if random.below(20) == 0 {
+                text.pop();
+            }
+        }
+        let (views, is_right) = (Views::new(&strings, &mut random), |text: &[u8]| TextFunction::IsEncoded(encoding).apply(text) == 1);
+        assert!(strings.iter().filter(|text| is_right(text)).count() * 2 >= strings.len());
+        check(&TextFunction::IsEncoded(encoding), &strings, &views, round % 8 < 2, |_| true);
+        check(&TextFunction::Decode(encoding), &strings, &views, round % 8 < 2, |text| is_right(text));
+        for text in texts(&mut random) {
+            let encoded = TextFunction::Encode(encoding).apply_text(&text);
+            assert!(is_right(&encoded) && TextFunction::Decode(encoding).apply_text(&encoded) == text);
+        }
+    }
+}
+
+/// The table with a number for each part of both texts.
+fn simple_distance(a: &str, b: &str) -> i64 {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<i64> = (0..=b.len() as i64).collect();
+    for (number, character) in a.chars().enumerate() {
+        let mut diagonal = std::mem::replace(&mut row[0], number as i64 + 1);
+        for at in 0..b.len() {
+            let replaced = diagonal + (b[at] != character) as i64;
+            diagonal = row[at + 1];
+            row[at + 1] = replaced.min(diagonal + 1).min(row[at] + 1);
+        }
+    }
+    row[b.len()]
+}
+
+#[test]
+fn differences_between_texts() {
+    let mut random = Random(21);
+    for round in 0..600 {
+        let characters = [&["a", "b"][..], &["a", "b", "c", "d", "e"], &["a", "b", "ł", "€", "😀"]][random.below(3)];
+        let rows: Vec<Row> = (0..random.below(20)).map(|_| {
+            let text = |random: &mut Random| {
+                let most = [4, 20, 70, 200][random.below(4)];
+                (0..random.below(most)).map(|_| characters[random.below(characters.len())]).collect::<String>()
+            };
+            let first = text(&mut random);
+            // Often, only a few characters are different.
+            let second = if random.below(3) == 0 { text(&mut random) } else {
+                let mut changed: Vec<char> = first.chars().collect();
+                for _ in 0..random.below(5) {
+                    let at = random.below(changed.len() + 1);
+                    if at < changed.len() && random.below(2) == 0 { changed[at] = 'c' } else { changed.insert(at, 'b') }
+                }
+                changed.into_iter().collect()
+            };
+            Row { texts: vec![first.into_bytes(), second.into_bytes()], numbers: vec![], present: vec![] }
+        }).collect();
+        let expected = |row: &Row| {
+            let [first, second] = [0, 1].map(|text| str::from_utf8(&row.texts[text]).unwrap());
+            Some(simple_distance(first, second).to_le_bytes().to_vec())
+        };
+        check_rows(RowFunction::Levenshtein, &rows, round % 4 == 0, &mut random, &expected);
+    }
+}
+
+#[test]
+fn common_divisors() {
+    let mut random = Random(22);
+    for round in 0..200 {
+        let mut number = |other: i64| match random.below(5) {
+            0 => [0, 1, -1, i64::MIN, i64::MAX, 1 << 62, 6, -4][random.below(8)],
+            1 => random.next() as i64 >> random.below(64),
+            2 => other.wrapping_mul(random.below(1000) as i64),
+            _ => random.below(1000) as i64 - 300,
+        };
+        let rows: Vec<Row> = (0..40).map(|_| {
+            let first = number(0);
+            Row { texts: vec![], numbers: vec![first, number(first)], present: vec![] }
+        }).collect();
+        let expected = |row: &Row| {
+            let (mut a, mut b) = (row.numbers[0].unsigned_abs(), row.numbers[1].unsigned_abs());
+            while b != 0 {
+                (a, b) = (b, a % b);
+            }
+            Some(a.to_le_bytes().to_vec())
+        };
+        check_rows(RowFunction::Gcd, &rows, round % 4 == 0, &mut random, &expected);
+    }
 }
 
 /// Characters that are often in these texts, and sometimes others.
@@ -585,8 +687,8 @@ fn numbers_of_characters() {
 /// Functions of several values in a row, with random ones for all of them.
 #[test]
 fn several_values() {
-    const FUNCTIONS: [RowFunction; 7] =
-        [RowFunction::Substring, RowFunction::Repeat, RowFunction::Position, RowFunction::Replace, RowFunction::Split, RowFunction::Extreme { largest: true }, RowFunction::Extreme { largest: false }];
+    const FUNCTIONS: [RowFunction; 8] =
+        [RowFunction::Substring, RowFunction::Start, RowFunction::Repeat, RowFunction::Position, RowFunction::Replace, RowFunction::Split, RowFunction::Extreme { largest: true }, RowFunction::Extreme { largest: false }];
     let mut random = Random(17);
     for round in 0..1000 {
         let function = FUNCTIONS[round % FUNCTIONS.len()];

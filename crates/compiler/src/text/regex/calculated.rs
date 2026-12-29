@@ -1,6 +1,6 @@
 //! Regular expressions that are only known while a query runs, because each row has its own.
 
-use super::{Goal, Options, Regex, parse, parts, program::Program, run::Interpreter, similar, without_ends};
+use super::{Goal, Options, Regex, Which, parse, parts, program::Program, run::Interpreter, similar, without_ends};
 use crate::{Error, Type};
 use std::fmt;
 
@@ -76,7 +76,7 @@ impl CalculatedRegex {
             Kind::Matches | Kind::IsSimilar { .. } => return Ok((pattern, without_ends(node), Goal::Matches)),
             Kind::Extract { group } if group > groups => return Err(format!("it doesn't have {group} groups")),
             Kind::Extract { group } => Goal::Extract { group },
-            Kind::Replace => Goal::Replace { with: parts(&text(1), groups)?, all: self.options.all },
+            Kind::Replace => Goal::Replace { with: parts(&text(1), groups)?, which: if self.options.all { Which::All } else { Which::First } },
         };
         Ok((pattern, node, goal))
     }

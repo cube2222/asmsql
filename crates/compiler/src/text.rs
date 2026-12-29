@@ -5,6 +5,9 @@ mod capitalize;
 mod case;
 mod csv;
 mod digest;
+mod distance;
+mod encode;
+mod divisor;
 mod find;
 mod groups;
 pub mod intervals;
@@ -25,6 +28,7 @@ mod reverse;
 mod row;
 mod search;
 mod sha256;
+mod sha512;
 mod substring;
 mod translate;
 mod trim;
@@ -45,16 +49,16 @@ pub use like::{Pattern, has_cases};
 pub use order::{CompareFn, End, TextList, TextRange, compare_columns, compare_with};
 pub use pad::{LONGEST_REPEATED, MOST_PADDED, Pad};
 pub use parse::{description as cannot_convert, error as unreadable, error_at, error_bytes, no_result, not_converted, parse as parse_text, shown};
-pub use regex::{CalculatedRegex, Interpreter, Regex, RegexBuffers, WorkSize};
+pub use regex::{CalculatedRegex, Interpreter, Regex, RegexBuffers, SEPARATOR, WorkSize};
 pub use row::{Nulls, RowFn, RowFunction, run_rows};
 pub use substring::Substring;
 pub use translate::Translate;
 pub use trim::Trim;
 use find::{Needle, PartNumber};
 use like::is_continuation;
-use md5::Md5;
+pub use digest::DigestKind;
+pub use encode::Encoding;
 use new::NEW_TEXT_SLACK;
-use sha256::Sha256;
 use std::{array::from_fn, fmt, mem::offset_of, ops::Range, sync::Arc};
 
 /// A string the way generated code sees it: its length in 32 bits, and then all of its bytes with zeros after
@@ -191,10 +195,12 @@ pub enum TextFunction {
     IntervalText,
     /// The last character comes first.
     Reverse,
-    /// 32 hexadecimal digits.
-    Md5,
-    /// 64 of them.
-    Sha256,
+    /// Such as `md5`, as hexadecimal digits.
+    Digest(DigestKind),
+    /// The bytes as characters, such as in base64. Or what these stand for, if it [is right](TextFunction::IsEncoded).
+    Encode(Encoding),
+    Decode(Encoding),
+    IsEncoded(Encoding),
     /// With other characters in place of some of them.
     Translate(Translate),
     Pad(Pad),
@@ -285,14 +291,14 @@ impl TextFunction {
     pub fn ty(&self) -> Type {
         match self {
             TextFunction::List(function) => function.ty(),
-            TextFunction::Equals(_) | TextFunction::Within(_) | TextFunction::In(_) | TextFunction::Like(_) | TextFunction::JsonContains(_) => Type::Boolean,
+            TextFunction::Equals(_) | TextFunction::Within(_) | TextFunction::In(_) | TextFunction::Like(_) | TextFunction::JsonContains(_) | TextFunction::IsEncoded(_) => Type::Boolean,
             TextFunction::Hash | TextFunction::CodePoint => Type::Int32,
             TextFunction::Length | TextFunction::Characters | TextFunction::Prefix(_) | TextFunction::Number(_) | TextFunction::Position(_) | TextFunction::LongHash | TextFunction::IntervalPart(_) => Type::Int64,
             TextFunction::Substring(_) | TextFunction::Trim(_) | TextFunction::Split { .. } => Type::Text,
             TextFunction::JsonRecord(_) | TextFunction::JsonEntry(_) => Type::Text,
             TextFunction::LargeDecimal { digits, scale } => Type::LargeDecimal { digits: *digits, scale: *scale },
             _ if self.makes_text() => Type::Text,
-            TextFunction::Regex(regex) => if regex.is_condition() { Type::Boolean } else { Type::Text },
+            TextFunction::Regex(regex) => regex.ty(),
             TextFunction::Parse { ty, .. } => *ty,
             TextFunction::ParseMoment { format, .. } => format.ty,
             TextFunction::Json(function) => function.ty(),
@@ -305,7 +311,7 @@ impl TextFunction {
         if let TextFunction::List(function) = self {
             return function.makes_text();
         }
-        matches!(self, TextFunction::Case(_) | TextFunction::Capitalize | TextFunction::Replace(_) | TextFunction::Quote | TextFunction::Csv(_) | TextFunction::PathPart | TextFunction::IntervalText | TextFunction::JsonString | TextFunction::Reverse | TextFunction::Md5 | TextFunction::Sha256 | TextFunction::Translate(_) | TextFunction::Pad(_) | TextFunction::Repeat(_) | TextFunction::LargeDecimal { .. })
+        matches!(self, TextFunction::Case(_) | TextFunction::Capitalize | TextFunction::Replace(_) | TextFunction::Quote | TextFunction::Csv(_) | TextFunction::PathPart | TextFunction::IntervalText | TextFunction::JsonString | TextFunction::Reverse | TextFunction::Digest(_) | TextFunction::Encode(_) | TextFunction::Decode(_) | TextFunction::Translate(_) | TextFunction::Pad(_) | TextFunction::Repeat(_) | TextFunction::LargeDecimal { .. })
     }
 
     /// How the results are stored.
@@ -321,7 +327,7 @@ impl TextFunction {
     pub fn bounds(&self) -> Bounds {
         match self {
             TextFunction::Like(pattern) if pattern.matches_all() => Bounds::constant(1),
-            TextFunction::Equals(_) | TextFunction::Within(_) | TextFunction::In(_) | TextFunction::Like(_) => Type::Boolean.limits(),
+            TextFunction::Equals(_) | TextFunction::Within(_) | TextFunction::In(_) | TextFunction::Like(_) | TextFunction::IsEncoded(_) => Type::Boolean.limits(),
             TextFunction::Length | TextFunction::Characters | TextFunction::Position(_) => Bounds::new(0, i32::MAX as i64),
             TextFunction::CodePoint => Bounds::new(0, 0x1f_ffff),
             TextFunction::Prefix(64) => Bounds::ANY,
@@ -342,6 +348,7 @@ impl TextFunction {
             TextFunction::Within(range) => range.contains(text) as i64,
             TextFunction::In(list) => list.contains(text) as i64,
             TextFunction::Like(pattern) => pattern.matches(text) as i64,
+            TextFunction::IsEncoded(encoding) => encoding.simple_is_encoded(text) as i64,
             TextFunction::JsonContains(contains) => contains.apply(text) as i64,
             TextFunction::Length => text.len() as i64,
             TextFunction::Characters => text.iter().filter(|byte| !is_continuation(**byte)).count() as i64,
@@ -376,8 +383,9 @@ impl TextFunction {
             TextFunction::PathPart => path::simple(text),
             TextFunction::IntervalText => intervals::simple_text(text),
             TextFunction::Reverse => reverse::simple(text),
-            TextFunction::Md5 => md5::simple(text),
-            TextFunction::Sha256 => sha256::simple(text),
+            TextFunction::Digest(kind) => kind.simple(text),
+            TextFunction::Encode(encoding) => encoding.simple_encode(text),
+            TextFunction::Decode(encoding) => encoding.simple_decode(text),
             TextFunction::Translate(translate) => translate.apply(text),
             TextFunction::Pad(pad) => pad.apply(text),
             TextFunction::Repeat(count) => pad::simple_repeat(text, *count as i64),
@@ -487,8 +495,9 @@ impl TextFunction {
             TextFunction::PathPart => WorkSize { strings: lens.map(path::longest).sum::<usize>() + NEW_TEXT_SLACK, ..WorkSize::default() },
             TextFunction::JsonString => WorkSize { strings: lens.map(json::string::longest).sum::<usize>() + NEW_TEXT_SLACK, ..WorkSize::default() },
             TextFunction::Reverse => reverse::work_size(lens),
-            TextFunction::Md5 => digest::work_size::<Md5>(lens),
-            TextFunction::Sha256 => digest::work_size::<Sha256>(lens),
+            TextFunction::Digest(kind) => kind.work_size(lens.count()),
+            TextFunction::Encode(encoding) => encoding.encoded_size(lens),
+            TextFunction::Decode(encoding) => encoding.decoded_size(lens),
             TextFunction::Translate(translate) => translate.work_size(lens),
             TextFunction::Pad(pad) => pad.work_size(lens),
             TextFunction::Repeat(count) => WorkSize { strings: lens.map(|len| pad::repeated(len, *count as i64)).sum::<usize>() + NEW_TEXT_SLACK, ..WorkSize::default() },
@@ -511,6 +520,7 @@ impl TextFunction {
             TextFunction::Within(range) => range.emit(f, text),
             TextFunction::In(list) => list.emit(f, text),
             TextFunction::Like(pattern) => search::matches(f, text, pattern),
+            TextFunction::IsEncoded(encoding) => encoding.is_encoded(f, text),
             TextFunction::Length => length(f, first),
             TextFunction::Characters => characters(f, first, rest),
             TextFunction::CodePoint => code_point(f, text),
@@ -552,8 +562,9 @@ impl TextFunction {
             TextFunction::IntervalText => intervals::print(f, text, strings),
             TextFunction::JsonString => json::string::emit(f, text, strings),
             TextFunction::Reverse => reverse::emit(f, text, strings),
-            TextFunction::Md5 => digest::emit::<Md5>(f, text, strings),
-            TextFunction::Sha256 => digest::emit::<Sha256>(f, text, strings),
+            TextFunction::Digest(kind) => kind.emit(f, text, strings),
+            TextFunction::Encode(encoding) => encoding.encode(f, text, strings),
+            TextFunction::Decode(encoding) => encoding.decode(f, text, strings),
             TextFunction::Translate(translate) => translate.emit(f, text, strings),
             TextFunction::Pad(pad) => pad.emit(f, text, strings),
             TextFunction::Repeat(count) => {
@@ -590,6 +601,7 @@ impl TextFunction {
         let constants_of = |text: &ConstantText| vec![text.memory()];
         let of_kernel = match self {
             TextFunction::Regex(regex) => regex.memory(),
+            TextFunction::Encode(encoding) | TextFunction::Decode(encoding) | TextFunction::IsEncoded(encoding) => encoding.memory(),
             TextFunction::Number(numbers) => numbers.memory(),
             TextFunction::Case(case) => case.memory(),
             TextFunction::Capitalize => capitalize::memory(),
@@ -936,8 +948,10 @@ impl fmt::Debug for TextFunction {
             TextFunction::PathPart => write!(f, "PathPart"),
             TextFunction::IntervalText => write!(f, "IntervalText"),
             TextFunction::Reverse => write!(f, "Reverse"),
-            TextFunction::Md5 => write!(f, "Md5"),
-            TextFunction::Sha256 => write!(f, "Sha256"),
+            TextFunction::Digest(kind) => write!(f, "{kind:?}"),
+            TextFunction::Encode(encoding) => write!(f, "Encode({encoding:?})"),
+            TextFunction::Decode(encoding) => write!(f, "Decode({encoding:?})"),
+            TextFunction::IsEncoded(encoding) => write!(f, "IsEncoded({encoding:?})"),
             TextFunction::Translate(translate) => write!(f, "{translate:?}"),
             TextFunction::Pad(pad) => write!(f, "{pad:?}"),
             TextFunction::Repeat(count) => write!(f, "Repeat({count})"),

@@ -709,4 +709,5 @@ def main():
                 print(f"    {engine:11}{result.result()[:150]}")
 
 
-main()
+if __name__ == "__main__":
+    main()

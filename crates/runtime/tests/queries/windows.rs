@@ -4,6 +4,28 @@ use crate::{common::*, memory::table, subqueries::compare_fixed};
 use compiler::Error;
 use runtime::{Engine, Options, SortOptions, Type};
 
+/// Each row has the first part of the text or the list of its partition, so there's only one of these.
+#[test]
+fn growing_texts() {
+    compare_fixed("growing-texts", &[
+        "SELECT id, string_agg(s, ',') OVER (PARTITION BY k ORDER BY id) FROM a",
+        "SELECT id, string_agg(s, '') OVER (ORDER BY id DESC), string_agg(s, ' <é> ') OVER (PARTITION BY m ORDER BY id RANGE UNBOUNDED PRECEDING) FROM a",
+        "SELECT id, string_agg(s || 'ł€', ', ') FILTER (WHERE x > 3) OVER (PARTITION BY k ORDER BY id) FROM a",
+        "SELECT id, string_agg(x::VARCHAR, '-') OVER (ORDER BY id GROUPS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), sum(x) OVER (ORDER BY id) FROM a",
+        "SELECT id, array_agg(x) OVER (PARTITION BY k ORDER BY id), array_agg(s) OVER w, list(id) OVER w FROM a WINDOW w AS (ORDER BY id)",
+        "SELECT id, array_agg(x) FILTER (WHERE x > 3) OVER (PARTITION BY k ORDER BY id) FROM a",
+        // Rows with the same key are in each other's frame, in any order.
+        "SELECT id, length(string_agg(s, ',') OVER (PARTITION BY m ORDER BY k)), array_length(array_agg(s) OVER (ORDER BY k, x)) FROM a",
+        "SELECT id FROM a QUALIFY length(string_agg(s, ',') OVER (PARTITION BY k ORDER BY id)) > 3 ORDER BY string_agg(s, ',') OVER (PARTITION BY k ORDER BY id), id",
+    ]);
+    // The name of the column stays what was written.
+    let engine = engine();
+    let result = engine.query("SELECT string_agg(s, ',') OVER (ORDER BY i) FROM (VALUES (1, 'a')) t(i, s)").unwrap();
+    assert_eq!(result.names, ["string_agg(s, ',') OVER (ORDER BY i)"]);
+    let error = engine.query("SELECT string_agg(s, ',') OVER (ORDER BY i ROWS UNBOUNDED PRECEDING) FROM (VALUES (1, 'a')) t(i, s)").err().unwrap().to_string();
+    assert!(error.contains("only possible for whole partitions"), "{error}");
+}
+
 /// Aggregates over all rows of a partition, which are groupings that are joined with their own rows.
 #[test]
 fn whole_partitions() {

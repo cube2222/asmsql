@@ -58,8 +58,8 @@ fn matches_clang() {
     let code = Code { blocks, parameters: vec![], literals, positions: (0..BLOCKS).collect() };
 
     // It rejects instructions that one of these doesn't have.
-    // AES and SHA-256 are optional for this core, but Graviton5 has them.
-    let [clang, graviton] = ["apple-m4", "neoverse-v3+aes+sha2"].map(|cpu| assemble(&code.to_string(), cpu));
+    // AES and SHA are optional for this core, but Graviton5 has them.
+    let [clang, graviton] = ["apple-m4", "neoverse-v3+aes+sha2+sha3"].map(|cpu| assemble(&code.to_string(), cpu));
     assert_eq!(clang, graviton);
     let ours = code.encode().unwrap();
     let mut at = 0;

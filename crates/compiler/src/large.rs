@@ -138,7 +138,7 @@ pub fn calculated(op: Arithmetic, left: i128, right: i128) -> Option<i128> {
         Arithmetic::Remainder => left.checked_rem(right),
         Arithmetic::Floor => left.checked_div_euclid(right),
         Arithmetic::Modulo => left.checked_rem_euclid(right),
-        Arithmetic::Power => unreachable!("this is for floats"),
+        Arithmetic::Power | Arithmetic::Angle => unreachable!("these are for floats"),
         Arithmetic::And | Arithmetic::Or | Arithmetic::Xor | Arithmetic::ShiftLeft | Arithmetic::ShiftRight => unreachable!("these are for whole numbers with 64 bits"),
     }
 }

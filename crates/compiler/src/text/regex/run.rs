@@ -3,7 +3,7 @@
 //! It tries the same ways in the same order as the code would, one after the other. For each instruction and each place in the string, it remembers whether it was
 //! there already, so it never does anything twice. That's only fast for short strings.
 
-use super::{Goal, Part, Set, WORD, char_at, parse::Place, program::{At, Inst, Program}};
+use super::{Goal, Part, Set, Slots, WORD, Which, char_at, parse::Place, program::{At, Inst, Program}};
 
 /// A pattern that's ready to run.
 #[derive(Debug)]
@@ -205,36 +205,45 @@ pub(super) fn is_at(text: &[u8], pos: usize, place: Place) -> bool {
     }
 }
 
+/// How many of these matches there are, and where the last one ends. `add` gets the string from the end of the last one to each match, and the slots of that.
+pub(super) fn all_matches(text: &[u8], which: Which, find: &mut dyn FnMut(usize) -> Option<Slots>, add: &mut dyn FnMut(&[u8], &Slots)) -> (usize, usize) {
+    let (mut count, mut from, mut done, mut last_end) = (0, 0, 0, None);
+    while let Some(slots) = (which != Which::First || count == 0).then(|| find(from)).flatten() {
+        let (start, end) = (slots[0].expect("it has a start"), slots[1].expect("it has an end"));
+        // An empty match right after another one doesn't count.
+        let is_outside = which == Which::Separators && (end == 0 || end == text.len());
+        if start == end && (last_end == Some(end) || is_outside) {
+            if end == text.len() {
+                break;
+            }
+            from = end + char_at(text, end).1;
+            continue;
+        }
+        add(&text[done..start], &slots);
+        count += 1;
+        (from, done, last_end) = (end, end, Some(end));
+    }
+    (count, done)
+}
+
 impl Goal {
     /// The string that's made from the matches of another one. `find` returns the slots of the first match from a place on.
-    pub(super) fn apply(&self, text: &[u8], find: &mut dyn FnMut(usize) -> Option<Vec<Option<usize>>>, result: &mut Vec<u8>) {
-        let of_group = |slots: &[Option<usize>], group: usize| slots[2 * group].zip(slots[2 * group + 1]).map_or(&[][..], |(start, end)| &text[start..end]);
-        let (with, all) = match self {
-            Goal::Matches => unreachable!("the result is a number"),
+    pub(super) fn apply(&self, text: &[u8], find: &mut dyn FnMut(usize) -> Option<Slots>, result: &mut Vec<u8>) {
+        let of_group = |slots: &Slots, group: usize| slots[2 * group].zip(slots[2 * group + 1]).map_or(&[][..], |(start, end)| &text[start..end]);
+        let (with, which) = match self {
+            Goal::Matches | Goal::Count => unreachable!("the result is a number"),
             Goal::Extract { group } => return result.extend(find(0).map_or(&[][..], |slots| of_group(&slots, *group))),
-            Goal::Replace { with, all } => (with, *all),
+            Goal::Replace { with, which } => (with, *which),
         };
-        let (mut at, mut last_end) = (0, None);
-        while let Some(slots) = (all || last_end.is_none()).then(|| find(at)).flatten() {
-            let (start, end) = (slots[0].expect("it has a start"), slots[1].expect("it has an end"));
-            result.extend(&text[at..start]);
-            if start == end && last_end == Some(end) {
-                // An empty match right after another one doesn't count.
-                if end == text.len() {
-                    return;
-                }
-                at = end + char_at(text, end).1;
-                result.extend(&text[end..at]);
-                continue;
-            }
+        let (_, end) = all_matches(text, which, find, &mut |before, slots| {
+            result.extend(before);
             for part in with {
                 result.extend(match part {
                     Part::Text(text) => text.bytes(),
-                    Part::Group(group) => of_group(&slots, *group),
+                    Part::Group(group) => of_group(slots, *group),
                 });
             }
-            (at, last_end) = (end, Some(end));
-        }
-        result.extend(&text[at..]);
+        });
+        result.extend(&text[end..]);
     }
 }

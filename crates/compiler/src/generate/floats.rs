@@ -51,6 +51,12 @@ pub fn arithmetic(f: &mut Builder, op: Arithmetic, ty: ColumnType, left: Val<Q>,
             narrowed(f, powers).cast()
         }
         (Arithmetic::Power, false) => math::power(f, left, right).cast(),
+        (Arithmetic::Angle, true) => {
+            let (l, r) = (widened(f, l), widened(f, r));
+            let angles = [0, 1].map(|i| math::angle_of_point(f, l[i], r[i]));
+            narrowed(f, angles).cast()
+        }
+        (Arithmetic::Angle, false) => math::angle_of_point(f, left, right).cast(),
         (Arithmetic::Floor | Arithmetic::Modulo | Arithmetic::And | Arithmetic::Or | Arithmetic::Xor | Arithmetic::ShiftLeft | Arithmetic::ShiftRight, _) => unreachable!("these are for whole numbers"),
     }
 }
@@ -64,7 +70,7 @@ pub fn of_narrow(f: &mut Builder, function: FloatFunction, floats: Val<S4>) -> V
         FloatFunction::SquareRoot => f.fsqrt_4s(floats),
         FloatFunction::Round(0) => f.frinta_4s(floats),
         // In between, 32 bits aren't enough.
-        FloatFunction::Round(_) | FloatFunction::Exponential | FloatFunction::Logarithm | FloatFunction::Logarithm10 => {
+        FloatFunction::Round(_) | FloatFunction::Exponential | FloatFunction::Logarithm | FloatFunction::Logarithm2 | FloatFunction::Logarithm10 | FloatFunction::CubeRoot | FloatFunction::Trigonometric(_) => {
             let results = widened(f, floats).map(|floats| of_wide(f, function, floats));
             narrowed(f, results)
         }
@@ -82,7 +88,10 @@ pub fn of_wide(f: &mut Builder, function: FloatFunction, floats: Val<D2>) -> Val
         FloatFunction::Round(digits) => rounded(f, floats, digits),
         FloatFunction::Exponential => math::exponential(f, floats),
         FloatFunction::Logarithm => math::logarithm(f, floats),
+        FloatFunction::Logarithm2 => math::logarithm_2(f, floats),
         FloatFunction::Logarithm10 => math::logarithm_10(f, floats),
+        FloatFunction::CubeRoot => math::cube_root(f, floats),
+        FloatFunction::Trigonometric(function) => function.of(f, floats),
     }
 }
 

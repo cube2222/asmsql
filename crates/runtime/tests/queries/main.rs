@@ -41,6 +41,7 @@ mod more_texts;
 mod needed_rows;
 mod needed_values;
 mod nested;
+mod numbers;
 mod once;
 mod orders;
 mod pairs;

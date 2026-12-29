@@ -153,7 +153,7 @@ impl Calculator<'_> {
             Arithmetic::Multiply => (self.product(lanes, bounds, check, active), None),
             Arithmetic::Divide | Arithmetic::Remainder => return self.division(op, lanes, bounds, check, active),
             Arithmetic::Floor | Arithmetic::Modulo => (self.rounded_down(op, lanes[0], bounds[0], bounds[1].min), active),
-            Arithmetic::Power => unreachable!("this is for floats"),
+            Arithmetic::Power | Arithmetic::Angle => unreachable!("these are for floats"),
             Arithmetic::And | Arithmetic::Or | Arithmetic::Xor => return self.of_bits(op, lanes, bounds),
             Arithmetic::ShiftRight => return self.shifted_right(lanes, bounds),
             Arithmetic::ShiftLeft => (self.shifted_left(lanes, bounds[1], check, active), active),

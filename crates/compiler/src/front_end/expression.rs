@@ -1,8 +1,8 @@
 //! Turns expressions in SQL into typed ones.
 
-use super::{Columns, Output, best_rows::{self, Which}, changing_json, days, grouping::Keys, integers, intervals, json, lambda, level::Level, list_functions, lists, making_json, outside::is_name, pairs, quantiles::{self, Quantiles}, series::Series, sort_keys, star::Star, structs::{self, Parts}, subqueries::{self, Around}, tables::TableScope, texts, types, unnest, unsigned, unsupported, windows, zones};
+use super::{Columns, Output, best_rows::{self, Which}, changing_json, days, grouping::Keys, integers, intervals, json, lambda, level::Level, list_functions, lists, making_json, math, outside::is_name, pairs, quantiles::{self, Quantiles}, series::Series, sort_keys, star::Star, structs::{self, Parts}, subqueries::{self, Around}, tables::TableScope, texts, types, unnest, unsigned, unsupported, windows, zones};
 use crate::{
-    Aggregate, Arithmetic, BestRow, CalculatedLike, CalculatedRegex, Case, Comparison, ConstantText, Error, Expr, ExprKind, FloatFunction, Regex, Result, RowFunction, SortKey, Spread, TextFunction, TextOfRows, Trim, Type, json_values::{Form, Shape}, parse_text,
+    Aggregate, Arithmetic, BestRow, CalculatedLike, CalculatedRegex, Case, Comparison, ConstantText, Error, Expr, ExprKind, Regex, Result, RowFunction, SortKey, Spread, TextFunction, TextOfRows, Trim, Type, json_values::{Form, Shape}, parse_text,
     text::cannot_convert,
 };
 use sqlparser::ast::{
@@ -368,6 +368,9 @@ fn any_expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
             Ok(if *negated { is_json.negated() } else { is_json })
         }
         ast::Expr::IsNotNull(value) => Ok(not(expression(value, scope)?.is_null())),
+        // For conditions, that's another word for it.
+        ast::Expr::IsUnknown(value) => Ok(predicate(value, scope)?.is_null()),
+        ast::Expr::IsNotUnknown(value) => Ok(not(predicate(value, scope)?.is_null())),
         ast::Expr::IsTrue(value) => Ok(certain(decided(value, true, scope)?)),
         ast::Expr::IsNotTrue(value) => Ok(not(certain(decided(value, true, scope)?))),
         ast::Expr::IsFalse(value) => Ok(certain(not(decided(value, false, scope)?))),
@@ -396,7 +399,7 @@ fn any_expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
 }
 
 /// The value of the first condition that's true, or the last one.
-fn first_true(cases: Vec<(Expr, Expr)>, otherwise: Expr) -> Result<Expr> {
+pub fn first_true(cases: Vec<(Expr, Expr)>, otherwise: Expr) -> Result<Expr> {
     if let Some(text) = Expr::choice(&cases, &otherwise) {
         return Ok(text);
     }
@@ -421,6 +424,7 @@ fn binary(expr: &ast::Expr, left: &ast::Expr, op: &BinaryOperator, right: &ast::
         BinaryOperator::LongArrow => return json::access(expr, left, right, Form::Text, scope),
         BinaryOperator::HashArrow => return json::at_keys(expr, left, std::slice::from_ref(right), Form::Json, scope),
         BinaryOperator::HashLongArrow => return json::at_keys(expr, left, std::slice::from_ref(right), Form::Text, scope),
+        BinaryOperator::PGStartsWith => return texts::contains(expr, [left, right], [true, false], scope),
         BinaryOperator::HashMinus => return changing_json::without_path(expr, left, right, scope),
         BinaryOperator::AtQuestion => return json::exists(expr, left, right, scope),
         BinaryOperator::AtAt => return json::matches(expr, left, right, scope),
@@ -535,7 +539,6 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
         ("btrim" | "ltrim" | "rtrim", [text, characters @ ..]) if characters.len() <= 1 => trim(expr, text, characters.first(), [name != "rtrim", name != "ltrim"], scope),
         ("initcap", [text]) => of_text(expr, TextFunction::Capitalize, text, scope),
         ("reverse", [text]) => of_text(expr, TextFunction::Reverse, text, scope),
-        ("md5", [text]) => of_text(expr, TextFunction::Md5, text, scope),
         ("generate_series" | "range", _) => Series::new(expr, scope)?.list(),
         ("typeof", [value]) => {
             let value = expression(value, scope)?;
@@ -575,27 +578,20 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
             let Some(first) = values.next() else { return Ok(Expr::null(Type::Int32)) };
             values.try_fold(first, |a, b| lists::extreme(name == "greatest", a, b))
         }
-        ("mod", [left, right]) => types::arithmetic(Arithmetic::Remainder, expression(left, scope)?, expression(right, scope)?),
-        ("sign", [value]) => types::sign(expression(value, scope)?),
-        ("sqrt", [value]) => types::of_real(FloatFunction::SquareRoot, expression(value, scope)?),
-        ("exp", [value]) => types::of_real(FloatFunction::Exponential, expression(value, scope)?),
-        ("ln", [value]) => types::of_real(FloatFunction::Logarithm, expression(value, scope)?),
-        ("log10" | "log", [value]) => types::of_real(FloatFunction::Logarithm10, expression(value, scope)?),
-        ("log", [base, value]) => types::logarithm(expression(base, scope)?, expression(value, scope)?),
-        ("power" | "pow", [base, exponent]) => types::power(expression(base, scope)?, expression(exponent, scope)?),
         ("cardinality" | "len" | "length" | "array_length" | "list_length" | "array_size", [list, dimension @ ..]) if dimension.len() <= 1 && let Some(list) = list_argument(list, scope)? => {
+            let is_flat = lists::values_of(list.ty).is_some_and(|of| lists::values_of(of).is_none());
             match dimension.first().map(integer) {
                 None => Ok(lists::length(list)),
                 Some(Some(1)) if name == "array_length" => Ok(lists::length(list)),
+                // As in PostgreSQL and DataFusion. There's nothing in any other one.
+                Some(Some(_)) if name == "array_length" && is_flat => Ok(Expr::null(Type::Int64)),
                 _ => unsupported(format!("`{expr}`, because lists only have one dimension")),
             }
         }
         ("array_contains" | "list_contains" | "array_has" | "list_has", [list, value]) if let Some(list) = list_argument(list, scope)? => lists::contains(list, value, scope),
         ("contains", [list, value]) if let Some(list) = list_argument(list, scope)? => lists::contains(list, value, scope),
         ("contains" | "starts_with" | "ends_with" | "prefix" | "suffix", [value, part]) => {
-            let texts = [value, part].map(|value| text(expr, value, scope)).into_iter().collect::<Result<_>>()?;
-            let like = CalculatedLike::containing(["starts_with", "prefix"].contains(&&name[..]), ["ends_with", "suffix"].contains(&&name[..]));
-            Ok(Expr::of_row(RowFunction::Like(like), texts))
+            texts::contains(expr, [value, part], [["starts_with", "prefix"], ["ends_with", "suffix"]].map(|names| names.contains(&&name[..])), scope)
         }
         ("array_position" | "list_position" | "array_indexof" | "list_indexof", [list, value]) if let Some(list) = list_argument(list, scope)? => lists::position(list, value, scope),
         ("array_append" | "list_append" | "array_push_back", [list, value]) => lists::with_value(expression(list, scope)?, expression(value, scope)?, false),
@@ -613,7 +609,7 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
             if constant.is_none() && !is_null(separator) || null.is_some_and(|null| constant_text(null).is_none()) {
                 return unsupported(format!("`{expr}`, because only a constant can split a text"));
             }
-            Ok(lists::of_string(text(expr, value, scope)?, constant.as_deref(), null.and_then(constant_text).as_deref()))
+            Ok(lists::of_string(text(expr, value, scope)?, constant.as_deref().map(str::as_bytes), null.and_then(constant_text).as_deref()))
         }
         // In characters, or in bytes.
         ("length" | "len" | "char_length" | "character_length", [text]) => of_text(expr, TextFunction::Characters, text, scope),
@@ -677,10 +673,12 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
         ("to_binary" | "to_bin" | "bin", [value]) => integers::as_digits(expression(value, scope)?, 1),
         ("bit_count", [value]) => integers::count_bits(expression(value, scope)?),
         ("round", [value]) => types::rounded(expression(value, scope)?, 0),
+        ("round" | "trunc", [value, digits]) if is_null(digits) => Ok(Expr::null(expression(value, scope)?.ty)),
         ("round", [value, digits]) if let Some(digits) = integer(digits).and_then(|digits| i32::try_from(digits).ok()) => types::rounded(expression(value, scope)?, digits),
         ("trunc", [value]) => types::truncated(expression(value, scope)?, 0),
         ("trunc", [value, digits]) if let Some(digits) = integer(digits).and_then(|digits| i32::try_from(digits).ok()) => types::truncated(expression(value, scope)?, digits),
         ("ceiling", [value]) => types::whole(expression(value, scope)?, true),
+        _ if let Some(result) = math::function(expr, &name, &arguments, scope) => result,
         _ if let Some(result) = texts::function(expr, &name, &arguments, scope) => result,
         _ if let Some(result) = lambda::function(expr, &name, &arguments, scope) => result,
         _ if let Some(result) = list_functions::function(expr, &name, &arguments, scope) => result,
@@ -855,8 +853,42 @@ fn side<'a>(expr: &'a ast::Expr, scope: &mut dyn Scope) -> Result<Side<'a>> {
 }
 
 fn comparison(left: &ast::Expr, op: Comparison, right: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
+    if let (Some(first), Some(second)) = (row(left), row(right)) {
+        return compared_rows(first, op, second, scope);
+    }
     let sides = (side(left, scope)?, side(right, scope)?);
     compared(left, op, right, sides)
+}
+
+/// The values of `(a, b)`.
+fn row(expr: &ast::Expr) -> Option<&[ast::Expr]> {
+    match expr {
+        ast::Expr::Nested(inner) => row(inner),
+        ast::Expr::Tuple(values) if !values.is_empty() => Some(values),
+        _ => None,
+    }
+}
+
+/// Rows are equal if all of their values are. Otherwise, the first two that are different decide.
+fn compared_rows(left: &[ast::Expr], op: Comparison, right: &[ast::Expr], scope: &mut dyn Scope) -> Result<Expr> {
+    if left.len() != right.len() {
+        return unsupported(format!("comparing a row of {} values with one of {}", left.len(), right.len()));
+    }
+    let is_strictly = match op {
+        Comparison::Le => Comparison::Lt,
+        Comparison::Ge => Comparison::Gt,
+        op => op,
+    };
+    let mut result = comparison(&left[left.len() - 1], op, &right[right.len() - 1], scope)?;
+    for (left, right) in left.iter().zip(right).rev().skip(1) {
+        let decides = comparison(left, is_strictly, right, scope)?;
+        result = match op {
+            Comparison::Eq => decides.and(result),
+            Comparison::Ne => decides.or(result),
+            _ => decides.or(comparison(left, Comparison::Eq, right, scope)?.and(result)),
+        };
+    }
+    Ok(result)
 }
 
 /// `IS NOT DISTINCT FROM`, or `IS DISTINCT FROM`, if it's about `<>`. Null is the same as null there, so the result is never null.
@@ -919,6 +951,10 @@ fn is_text_of_json(expr: &ast::Expr) -> bool {
 }
 
 fn one_of(value: &ast::Expr, list: &[ast::Expr], scope: &mut dyn Scope) -> Result<Expr> {
+    if row(value).is_some() {
+        let any = list.iter().map(|other| comparison(value, Comparison::Eq, other, scope)).collect::<Result<Vec<_>>>()?;
+        return Ok(any.into_iter().reduce(Expr::or).expect("the list isn't empty"));
+    }
     let known = expression(value, scope)?;
     if known.ty == Type::Json {
         return json::one_of(known, list, scope);

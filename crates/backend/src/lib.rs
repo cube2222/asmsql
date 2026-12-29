@@ -15,6 +15,7 @@ mod inst;
 mod interpret;
 mod jit;
 mod operand;
+mod rare;
 #[cfg(test)]
 mod tests;
 
@@ -23,3 +24,4 @@ pub use func::{Argument, Block, Builder, Code, Function, Val, Var};
 pub use inst::{Inst, Output, aes_round};
 pub use jit::Kernel;
 pub use operand::*;
+pub use rare::RareLanes;

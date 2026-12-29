@@ -208,6 +208,24 @@ The queries with 25 and 100 results read `orders`, and all others `lineitem`. (G
 
 **Searching a whole page at once** for `LIKE '%google%'` was only about 8% faster than text by text. (M4, 2026-12-23)
 
+### Math functions
+
+There are no instructions for `sin`, `ln` or `power`. DuckDB and PostgreSQL call the C library for each value. We generate their steps with SIMD, for two values at once and without branches (`math.rs`). TPC-H's `lineitem` with 6M rows, in ms of CPU time, where reading the column takes 25 of ours and 103 of DuckDB's (Graviton5, 2026-12-29):
+
+| | DuckDB | Ours |
+|---|---|---|
+| `ln(x)` | 124 | 53 |
+| `sin(x)` | 187 | 62 |
+| `tan(x)` | 200 | 76 |
+| `atan2(x, y)` | 227 | 102 |
+| `asin(x)` | 139 | 93 |
+| `tanh(x)` | 180 | 74 |
+| `cbrt(x)` | 168 | 86 |
+| The distance between two points on earth, with 2 `sin`, 2 `cos` and an `asin` | 441 | 239 |
+
+- **They're at most 0.78 units of the last digit away from the exact result.** 0.5 is the closest float. Most of them are within 0.5, because the last steps are calculated with the sum of two floats, which has about 106 bits. `scripts/semantics/accuracy.py` compares 20,000 random numbers for each function with results that have 400 digits.
+- **Angles from 2^45 on need another way,** or no digit of `sin(1e300)` would be right. At first, both ways were calculated for all values, as elsewhere. That made `sin` more than twice as slow, 14 instead of 6 ns, because the CPU can only look so far ahead. Now a single branch leaves such lanes to plain Rust. That's one instruction for the register allocator (`rare_2d`), which leaves all registers alone, so the loop around it doesn't have to know about it.
+
 ### Series
 
 **`generate_series` between two constants never needs memory.** Its rows are `start + number * step`, so a filter or a join turns into a range of row numbers, and all others are never made. With ends that depend on a row, it's like `unnest`, but the values are calculated from three numbers and not stored.

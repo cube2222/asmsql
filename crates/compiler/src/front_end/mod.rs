@@ -21,11 +21,13 @@ mod lambda;
 mod list_functions;
 mod lists;
 mod making_json;
+mod math;
 mod numbers;
 mod outside;
 mod pairs;
 mod quantiles;
 mod recursion;
+mod running_texts;
 mod script;
 mod series;
 mod sets;
@@ -137,7 +139,9 @@ impl<'a> Clauses<'a> {
         let distinct = match &select.distinct {
             Some(ast::Distinct::Distinct) => "DISTINCT ".to_string(),
             Some(ast::Distinct::On(keys)) => format!("DISTINCT ON ({}) ", list(keys.iter().map(|key| key.to_string()).collect())),
-            _ => String::new(),
+            // The same as nothing.
+            Some(ast::Distinct::All) => "ALL ".to_string(),
+            None => String::new(),
         };
         let first = limit.as_ref().map_or(String::new(), |limit| format!(" LIMIT {limit}"));
         let skip = offset.as_ref().map_or(String::new(), |offset| format!(" OFFSET {offset}"));
@@ -1453,7 +1457,6 @@ mod tests {
             "select distinct a + 1 from ints order by a",
             "select distinct count(*) from ints order by sum(a)",
             "select distinct count(*) from ints group by a order by a",
-            "select all a from ints",
             "select count(distinct *) from ints",
             "select count(distinct a, v) from ints",
             "select count(distinct a order by a) from ints",

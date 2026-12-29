@@ -21,6 +21,7 @@ use super::{
     intervals::{self, Timed},
     key_columns,
     level::Level,
+    running_texts,
     sort_key, sort_keys,
     structs::Parts,
     subqueries::Context,
@@ -65,7 +66,14 @@ fn replace_names(query: &mut ast::Query) -> Result<()> {
         }
         names.known.push((name, window));
     }
-    _ = walk_mut(&mut select.projection, &mut names);
+    for item in &mut select.projection {
+        let before = item.to_string();
+        _ = walk_mut(item, &mut names);
+        // The column is still called as it was written.
+        if std::mem::take(&mut names.is_rewritten) && let ast::SelectItem::UnnamedExpr(expr) = item {
+            *item = ast::SelectItem::ExprWithAlias { expr: expr.clone(), alias: ast::Ident::with_quote('"', before) };
+        }
+    }
     _ = walk_mut(&mut select.qualify, &mut names);
     _ = walk_mut(&mut query.order_by, &mut names);
     names.error.map_or(Ok(()), Err)
@@ -76,6 +84,8 @@ struct Names {
     known: Vec<(ast::Ident, WindowSpec)>,
     /// How many subqueries it's in.
     subqueries: usize,
+    /// Whether something was [written in another way](running_texts).
+    is_rewritten: bool,
     /// The first one.
     error: Option<Error>,
 }
@@ -126,6 +136,13 @@ impl VisitorMut for Names {
                     return ControlFlow::Break(());
                 }
             }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_expr(&mut self, expr: &mut ast::Expr) -> ControlFlow<()> {
+        if self.subqueries == 0 && let Some(other) = running_texts::rewritten(expr) {
+            (*expr, self.is_rewritten) = (other, true);
         }
         ControlFlow::Continue(())
     }

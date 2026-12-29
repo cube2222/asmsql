@@ -21,6 +21,7 @@ fn sign_of(op: Arithmetic, is_float: bool) -> &'static str {
         Arithmetic::Divide | Arithmetic::Floor => "//",
         Arithmetic::Remainder | Arithmetic::Modulo => "%",
         Arithmetic::Power => "^",
+        Arithmetic::Angle => unreachable!("this is a function"),
         Arithmetic::And => "&",
         Arithmetic::Or => "|",
         Arithmetic::Xor => "#",
@@ -136,6 +137,7 @@ impl Expr {
             // What's stored for a `UBIGINT` is 2^63 smaller, but nobody else has to know about that.
             ExprKind::Arithmetic { op: Arithmetic::Subtract, left, right } if right.kind == ExprKind::Constant(i64::MIN) && let ExprKind::Cast(value) = &left.kind && value.ty == Type::UInt64 => of(value),
             ExprKind::Arithmetic { op: Arithmetic::Add, left, right } if right.kind == ExprKind::Constant(i64::MIN) && self.ty == Type::UInt64 => format!("{}::UBIGINT", left.within(column)),
+            ExprKind::FloatArithmetic { op: Arithmetic::Angle, left, right } => format!("atan2({}, {})", of(left), of(right)),
             ExprKind::Arithmetic { op, left, right } | ExprKind::FloatArithmetic { op, left, right } => {
                 let is_float = matches!(self.kind, ExprKind::FloatArithmetic { .. });
                 format!("{} {} {}", left.within(column), sign_of(*op, is_float), right.within(column))
@@ -162,8 +164,11 @@ impl Expr {
                         FloatFunction::SquareRoot => "sqrt".into(),
                         FloatFunction::Exponential => "exp".into(),
                         FloatFunction::Logarithm => "ln".into(),
+                        FloatFunction::Logarithm2 => "log2".into(),
                         FloatFunction::Logarithm10 => "log10".into(),
                         FloatFunction::Truncate => "trunc".into(),
+                        FloatFunction::CubeRoot => "cbrt".into(),
+                        FloatFunction::Trigonometric(function) => name_of(function),
                         function => name_of(function),
                     };
                     format!("{name}({})", of(value))

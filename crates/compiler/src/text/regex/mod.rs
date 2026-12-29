@@ -20,6 +20,7 @@ mod similar;
 mod table;
 
 use super::ConstantText;
+use crate::Type;
 pub use calculated::CalculatedRegex;
 pub(super) use generate::members;
 pub use run::{Buffers as RegexBuffers, Interpreter};
@@ -88,14 +89,28 @@ impl Version {
     }
 }
 
+/// A byte that no valid text has.
+pub const SEPARATOR: u8 = 0xff;
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Goal {
     /// Whether there's one.
     Matches,
     /// What a group matches, or an empty string.
     Extract { group: usize },
-    /// The string with something else in place of the first match, or of all of them.
-    Replace { with: Vec<Part>, all: bool },
+    /// How many there are, one after the other.
+    Count,
+    /// The string with something else in place of the matches.
+    Replace { with: Vec<Part>, which: Which },
+}
+
+/// The matches that are replaced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Which {
+    First,
+    All,
+    /// The ones that split a string, which are all but empty ones at its start and its end.
+    Separators,
 }
 
 /// Something that takes the place of a match.
@@ -109,7 +124,7 @@ impl Goal {
     /// The groups that it needs. 0 is the whole match.
     fn groups(&self) -> Vec<usize> {
         match self {
-            Goal::Matches => vec![],
+            Goal::Matches | Goal::Count => vec![],
             Goal::Extract { group } => vec![*group],
             Goal::Replace { with, .. } => with.iter().filter_map(|part| if let Part::Group(group) = part { Some(*group) } else { None }).collect(),
         }
@@ -206,7 +221,19 @@ impl Regex {
     pub fn replace(pattern: &str, with: &str, options: &str) -> Result<Regex, String> {
         let options = Options::new(options, true)?;
         let (node, groups) = parse(pattern, options)?;
-        Regex::new(pattern, &node, Goal::Replace { with: parts(with, groups)?, all: options.all })
+        Regex::new(pattern, &node, Goal::Replace { with: parts(with, groups)?, which: if options.all { Which::All } else { Which::First } })
+    }
+
+    /// `regexp_count`
+    pub fn count(pattern: &str, options: &str) -> Result<Regex, String> {
+        let (node, _) = parse(pattern, Options::new(options, false)?)?;
+        Regex::new(pattern, &node, Goal::Count)
+    }
+
+    /// For `regexp_split_to_array`: puts the byte [`SEPARATOR`] between the parts, in place of what matches there.
+    pub fn separate(pattern: &str, options: &str) -> Result<Regex, String> {
+        let (node, _) = parse(pattern, Options::new(options, false)?)?;
+        Regex::new(pattern, &node, Goal::Replace { with: vec![Part::Text(ConstantText::new(&[SEPARATOR]))], which: Which::Separators })
     }
 
     fn new(pattern: &str, node: &Node, goal: Goal) -> Result<Regex, String> {
@@ -224,6 +251,14 @@ impl Regex {
 
     pub fn is_condition(&self) -> bool {
         self.goal == Goal::Matches
+    }
+
+    pub fn ty(&self) -> Type {
+        match self.goal {
+            Goal::Matches => Type::Boolean,
+            Goal::Count => Type::Int64,
+            Goal::Extract { .. } | Goal::Replace { .. } => Type::Text,
+        }
     }
 
     /// Whether trying everything could take too long, so that the kernel remembers what has failed.
@@ -246,9 +281,9 @@ impl Regex {
         for len in lens {
             longest = longest.max(len);
             strings += match &self.goal {
-                Goal::Replace { with, all: false } => len + size(with, len),
+                Goal::Replace { with, which: Which::First } => len + size(with, len),
                 // Matches don't overlap, but there can be an empty one between all bytes.
-                Goal::Replace { with, all: true } => 2 * len + size(with, 0) * (len + 1) + size(with, len),
+                Goal::Replace { with, which: Which::All | Which::Separators } => 2 * len + size(with, 0) * (len + 1) + size(with, len),
                 _ => 0,
             };
         }
@@ -266,7 +301,10 @@ impl Regex {
     // ---- A simple version, for tests and constants ----
 
     pub fn apply(&self, text: &[u8]) -> i64 {
-        self.find(text, 0).is_some() as i64
+        match self.goal {
+            Goal::Count => run::all_matches(text, Which::All, &mut |from| self.find(text, from), &mut |_, _| {}).0 as i64,
+            _ => self.find(text, 0).is_some() as i64,
+        }
     }
 
     pub fn apply_text(&self, text: &[u8]) -> Vec<u8> {
@@ -417,7 +455,10 @@ impl fmt::Debug for Regex {
         match &self.goal {
             Goal::Matches => write!(f, "Matches({:?})", self.pattern),
             Goal::Extract { group } => write!(f, "Extract({:?}, {group})", self.pattern),
-            Goal::Replace { with, all } => write!(f, "Replace{}({:?}, {with:?})", if *all { "All" } else { "" }, self.pattern),
+            Goal::Count => write!(f, "Count({:?})", self.pattern),
+            Goal::Replace { with, which: Which::First } => write!(f, "Replace({:?}, {with:?})", self.pattern),
+            Goal::Replace { with, which: Which::All } => write!(f, "ReplaceAll({:?}, {with:?})", self.pattern),
+            Goal::Replace { with, which: Which::Separators } => write!(f, "ReplaceSeparators({:?}, {with:?})", self.pattern),
         }
     }
 }

@@ -20,6 +20,8 @@ pub enum Arithmetic {
     Modulo,
     /// The left side to the power of the right one. Only for floats.
     Power,
+    /// The angle of a point: `atan2(y, x)`. Only for floats.
+    Angle,
     /// Of each bit of two whole numbers. Negative ones have a 1 in front of their bits, as often as needed.
     And,
     Or,
@@ -56,7 +58,7 @@ impl Arithmetic {
             Arithmetic::Remainder => left.checked_rem(right).unwrap_or(NO_RESULT),
             Arithmetic::Floor => left.div_euclid(right),
             Arithmetic::Modulo => left.rem_euclid(right),
-            Arithmetic::Power => unreachable!("this is for floats"),
+            Arithmetic::Power | Arithmetic::Angle => unreachable!("these are for floats"),
             Arithmetic::And => left & right,
             Arithmetic::Or => left | right,
             Arithmetic::Xor => left ^ right,
@@ -81,9 +83,10 @@ impl Arithmetic {
                 let rest = remainder(bits[0], bits[1]);
                 return if is_narrow { narrowed(rest) as i32 as i64 } else { rest as i64 };
             }
-            Arithmetic::Power => {
-                let power = math::power(&mut math::Simple, bits[0], bits[1]);
-                return if is_narrow { narrowed(power) as i32 as i64 } else { power as i64 };
+            Arithmetic::Power | Arithmetic::Angle => {
+                let function = if self == Arithmetic::Power { math::power } else { math::angle_of_point };
+                let result = function(&mut math::Simple, bits[0], bits[1]);
+                return if is_narrow { narrowed(result) as i32 as i64 } else { result as i64 };
             }
             Arithmetic::Floor | Arithmetic::Modulo | Arithmetic::And | Arithmetic::Or | Arithmetic::Xor | Arithmetic::ShiftLeft | Arithmetic::ShiftRight => unreachable!("these are for whole numbers"),
         };

@@ -81,6 +81,15 @@ What PostgreSQL, DuckDB, DataFusion and we do where SQL leaves room, or where en
 | `log(1, 8)`, `log(0, 8)` | Error | Infinity, 0 | Infinity, 0 | Infinity, 0 |
 | The root or logarithm of -1 | Error | `NaN` | Error, `NaN` | Error |
 | `ln(0)`, `power(0, -1)` | Error | -Infinity, infinity | -Infinity, error | -Infinity, infinity |
+| `sin('inf')`, `asin(2)`, `acosh(0.5)`, `atanh(1.5)` | Error | `NaN` | `NaN` | Error |
+| `cot(0)`, `atanh(1)` | Infinity | Infinity | Infinity | Infinity |
+| `sin(1e300)` | -0.8178819121159085 | The same | The same | The same |
+| `cbrt(27)` | 3.0000000000000004 | 3.0000000000000004 | 3 | 3 |
+| `degrees(1e308)` | Error | Infinity | Infinity | Infinity |
+| `gcd(4.0, 6.0)` | 2.0 | Error | Error | Error |
+| `gcd` of the smallest `BIGINT` and 0 | Error | Error | Error | Error |
+| `lcm(2147483647, 2)` | Error | 4294967294 | 4294967294 | 4294967294 |
+| `factorial(33)`, `factorial(34)` | Works, without a limit | Works, error | Error from 21 on | Works, error |
 | `floor(9007199254740993)` | Float, ends in 2 | The same | The same | The same |
 | `trunc(9007199254740993)` | Float, ends in 2 | Whole number, exact | Float | Whole number, exact |
 | `median` of the decimals 1.5, 2.5, 4.0 and 9.0 | 3.25, with `percentile_cont` | 3.2, a decimal | 3.25 | 3.25, a float |
@@ -97,6 +106,7 @@ What PostgreSQL, DuckDB, DataFusion and we do where SQL leaves room, or where en
 | `true = 1` | Error | Works | Error | Error |
 | `sum` of true and false | Error | Counts what's true | Error | Counts what's true |
 
+- **The math functions are at most 0.78 units of the last digit away from the exact result.** 0.5 would be the closest float, which most of them are. Other engines use the C library, so the last digit can be different.
 - **`hash(x)`** is a `UBIGINT` with 64 bits, as in DuckDB, but with other values. Null has a hash as well, in both.
 - **`/` and `avg` return floats,** because `1 / 3` has no exact decimal form. So there's infinity, too. The sum below an average stays exact until the end.
 - **A quantile goes by the fraction as it's written.** With floats, 0.07 * 100 is a bit more than 7, so PostgreSQL takes the 8th value.
@@ -180,6 +190,12 @@ What PostgreSQL, DuckDB, DataFusion and we do where SQL leaves room, or where en
 | `overlay('abcdef' PLACING 'x' FROM 2 FOR -1)` | `axabcdef` | `axcdef` | `axabcdef` | `axabcdef` |
 | `octet_length('é')` | 2 | Error | 2 | 2 |
 | `sha256('abc')` | Bytes, and only takes such | Text | Text | Text |
+| `sha512('abc')`, `sha224`, `sha384` | Bytes | None | Text | Text |
+| `encode(sha256('abc'), 'hex')` | The digits | Error | The digits | The digits |
+| `encode('ab', 'base64')` | `YWI=`, only takes bytes, and with a line break after 76 characters | None, `to_base64` | `YWI` | `YWI=`, both names |
+| `decode('YWI', 'base64')`, without the `=` | Error | Error, as `from_base64` | Works | Error |
+| `levenshtein('kitten', 'sitting')` | 3, in an extension | 3 | 3 | 3 |
+| `'abc' ^@ 'ab'` | True | True | Error | True |
 | `split_part('a,,b', '', 1)` | `a,,b` | `a` | `a,,b` | `a,,b` |
 | `string_agg(DISTINCT x, ',')` | **Sorted** | Any order | Any order | In the order they first come |
 | `string_agg` of numbers | Error | Works | Works | Works |
@@ -190,6 +206,7 @@ What PostgreSQL, DuckDB, DataFusion and we do where SQL leaves room, or where en
 - **`ILIKE`:** two characters match if they have the same lowercase.
 - **Patterns that are calculated** mean the same as constants. In all of them, a value in a pattern can have wildcards in it, so for `'%' || x || '%'` with `x = '50%'`, `500` matches. `contains(s, x)` takes `x` as it is.
 - **`SIMILAR TO`** is standard SQL: `%` and `_` as in `LIKE`, and `|`, `*`, `+`, `?`, `{2,3}`, `()` and `[a-z]` as in regular expressions. It's always about all of the text. In DuckDB, the pattern is just a regular expression, so `.` stands for any character there, and `%` for itself.
+- **`decode` returns text,** because we have no type for bytes. It can be text that isn't valid.
 - **`~` and `LIKE` are equally strong** for us, and come before `=` but after `||`. For PostgreSQL, `~` comes before `||`.
 - **Text that isn't valid UTF-8** can give any result, as long as it's safe.
 
@@ -202,6 +219,9 @@ We follow RE2, as DuckDB does, with two exceptions: letters are about Unicode, a
 | `\w`, `\d`, `\s` and `\b` | Unicode, depends on the locale | ASCII | Unicode | Unicode |
 | `regexp_extract`, a group that the pattern doesn't have | - | `''` | Not tested | Error |
 | The same, a group that matched nothing | - | `''` | Not tested | `''` |
+| `regexp_replace('aaa', 'a*', 'X', 'g')` | `XX` | `X` | `X` | `X` |
+| `regexp_count('aaa', 'a*')` | 2 | - | 1 | 1 |
+| `regexp_split_to_array('axxbc', 'x*')` | `a`, `b`, `c` | `a`, an empty text, `b`, `c` | - | `a`, `b`, `c` |
 
 - **With ASCII, replacing `\w+` in `Müller` by `#` gives `#ü#`,** which is hardly ever what somebody wants. `[[:alpha:]]` is still ASCII, as everywhere.
 - **A broken pattern is an error right away if it's a constant.** If it's calculated, it's only one for rows that need it, like any other calculation.
@@ -457,6 +477,8 @@ DataFusion has no JSON type.
 |---|---|---|---|
 | `a[-1]` | **Null** | The last value | The last value |
 | `array_length(a, 1)` of an empty list | **Null** | 0 | 0 |
+| `array_length(a, 2)` of a list of numbers | Null | Error | Null |
+| `array_remove`, `array_replace`, `array_positions` | Work | None | Work |
 | `5 = ANY(a)` if `a` is null | Null | False | Null |
 | `NULL::INTEGER[] \|\| ARRAY[1]` | `[1]` | Null | `[1]` |
 | Length of `string_to_array('', ',')` | 0 | 1 | 0 |
@@ -573,6 +595,7 @@ What `events/year=2024/month=5/a.parquet` means. Tried on 2026-12-29 with DuckDB
 | Frames whose size depends on the row | Error | Works | Error | Not supported |
 | `median` in a sliding frame | Error | Works | Works | Not supported |
 | A running sum that's too large in between | Works | Works | Wraps around | Error |
+| `string_agg(s, ',') OVER (ORDER BY o)`, `array_agg` | Works | Works | Works | Works, but not with `ROWS` |
 | `lag(x, 1, 1.5)` for whole numbers | Decimal | 2 | 1 | Decimal |
 | `nth_value(x, 0)` | Error | Null | Null | Error |
 | `arg_max(a, b)`, `max_by` | Error | Leaves out rows where either is null | Error | Like DuckDB |
@@ -643,6 +666,8 @@ Everybody reads an empty field in CSV as null, and also `""`.
 | Texts that aren't valid UTF-8 in Parquet | - | - | - | The column is declared as bytes |
 
 ## They all agree
+
+`scripts/semantics/differences.py` looks for more of these: it asks all four engines 38,000 small questions in half a minute, with values at the limits of each type, and only shows where the three others agree and we don't. Differences on purpose are listed in there, with their reasons.
 
 - `sum`, `min`, `max` and `avg` of no rows are null, and `count` is 0.
 - `-7 % 3` is -1, and `1 % 0` is an error.

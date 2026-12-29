@@ -19,7 +19,7 @@
 //! searches in the same string, see [`Matcher::forget_start`].
 
 use super::{
-    Goal, Part, Regex, Version,
+    Goal, Part, Regex, Version, Which,
     check::{in_loops, is_open},
     parse::{Place, Set, WORD},
     program::{At, ByteRange, Inst, Program, bytes_of, chars_of, last_bytes},
@@ -36,6 +36,9 @@ use std::{array::from_fn, collections::HashSet, mem::offset_of};
 pub const COPY_SLACK: usize = 64;
 
 type Bytes = [bool; 256];
+
+/// In place of where a match ends.
+const NO_MATCH: u64 = u64::MAX;
 
 /// An entry of the stack: what it's about together with another number, and a position.
 const ENTRY: usize = 16;
@@ -153,7 +156,11 @@ pub fn kernel(regex: &Regex, version: &Version, is_ascii: bool) -> Function {
     let (start, len) = (f.variable(start), f.variable(len));
     let stop = is_ascii.then(|| f.label());
     one_string(&mut f, regex, version, stop, text, [start, stack, bitmap, strings, out], len);
-    let width = if regex.goal == Goal::Matches { 4 } else { size_of::<Text>() };
+    let width = match regex.goal {
+        Goal::Matches => size_of::<i32>(),
+        Goal::Count => size_of::<i64>(),
+        Goal::Extract { .. } | Goal::Replace { .. } => size_of::<Text>(),
+    };
     for (pointer, by) in [(input, size_of::<Text>()), (out, width)] {
         let after = f.add_p_imm(pointer, by);
         f.set(pointer, after);
@@ -202,12 +209,20 @@ fn one_string(f: &mut Builder, regex: &Regex, version: &Version, stop: Option<La
             f.place(end);
             f.stp_x(result[0], result[1], out, 0);
         }
-        Goal::Replace { with, all } => {
+        Goal::Count => {
+            let count = matcher.f.variable(zero);
+            matcher.all_matches(Which::All, &mut |_, _| {}, &mut |matcher| {
+                let more = matcher.f.add_x_imm(count, 1);
+                matcher.f.set(count, more);
+            });
+            matcher.f.str_x(count, out, 0);
+        }
+        Goal::Replace { with, which } => {
             let result = [text.first, text.rest].map(|number| {
                 let number = matcher.f.get(number);
                 matcher.f.variable(number)
             });
-            if *all { matcher.replace_all(with, strings, result) } else { matcher.replace_first(with, strings, result) }
+            if *which == Which::First { matcher.replace_first(with, strings, result) } else { matcher.replace_all(with, *which, strings, result) }
             matcher.f.stp_x(result[0], result[1], out, 0);
         }
     }
@@ -1500,16 +1515,37 @@ impl<'a> Matcher<'a> {
         self.f.place(end);
     }
 
-    fn replace_all(&mut self, with: &[Part], strings: Var<P>, result: [Var<X>; 2]) {
-        let [found, none, end] = self.labels();
-        let program = &self.version.program;
-        let nothing = self.f.constant::<X>(u64::MAX);
-        // Where the last match ended, and up to where everything is copied.
-        let last = self.f.variable(nothing);
+    fn replace_all(&mut self, with: &[Part], which: Which, strings: Var<P>, result: [Var<X>; 2]) {
+        let [end] = self.labels();
+        // Up to where everything is copied.
         let zero = self.f.constant::<X>(0);
         let done = self.f.variable(zero);
         let to = self.f.get(strings);
         let to = self.f.variable(to);
+        let mut skip = |matcher: &mut Self, start: Var<X>| {
+            matcher.append_part(to, done, start);
+            let position = matcher.f.get(start);
+            matcher.f.set(done, position);
+        };
+        let mut replace = |matcher: &mut Self| {
+            let stop = matcher.f.get(matcher.slots[1]);
+            matcher.f.set(done, stop);
+            matcher.append_replacement(to, with);
+        };
+        let last = self.all_matches(which, &mut skip, &mut replace);
+        let nothing = self.f.constant::<X>(NO_MATCH);
+        self.f.branch_x(last, Cond::Eq, nothing, end);
+        self.append_part(to, done, self.len);
+        self.take_new(strings, to, result);
+        self.f.place(end);
+    }
+
+    /// Runs code for each of the matches. Before it looks at one, there's code that gets its start. Returns where the last one ends, or [`NO_MATCH`].
+    fn all_matches(&mut self, which: Which, before: &mut dyn FnMut(&mut Self, Var<X>), of_match: &mut dyn FnMut(&mut Self)) -> Var<X> {
+        let [found, none] = self.labels();
+        let program = &self.version.program;
+        let nothing = self.f.constant::<X>(NO_MATCH);
+        let last = self.f.variable(nothing);
         let last_start = self.start_string(none);
         let first = self.f.label();
         self.f.jump(first);
@@ -1522,15 +1558,18 @@ impl<'a> Matcher<'a> {
 
         self.f.place(found);
         let [start, stop] = [self.slots[0], self.slots[1]];
-        self.append_part(to, done, start);
+        before(self, start);
         let can_be_empty = shortest(program) == 0;
         if can_be_empty {
             // Right after another match, an empty one doesn't count. Then the search goes on after the next character.
-            let counts = self.f.label();
+            let [counts, skips] = self.labels();
             self.f.branch_x(start, Cond::Ne, stop, counts);
+            if which == Which::Separators {
+                self.f.branch_zero(stop, skips);
+                self.f.branch_x(stop, Cond::Eq, self.len, none);
+            }
             self.f.branch_x(stop, Cond::Ne, last, counts);
-            let position = self.f.get(start);
-            self.f.set(done, position);
+            self.f.place(skips);
             self.f.branch_x(start, Cond::AboveEq, self.len, none);
             let byte = self.f.ldrb_at(self.start, start);
             let size = self.size_of_char(byte);
@@ -1540,18 +1579,14 @@ impl<'a> Matcher<'a> {
             self.f.jump(again);
             self.f.place(counts);
         }
-        self.append_replacement(to, with);
-        for position in [done, self.from, last] {
+        of_match(self);
+        for position in [self.from, last] {
             let end = self.f.get(stop);
             self.f.set(position, end);
         }
         if can_be_empty { self.f.jump(again) } else { self.f.branch_x(stop, Cond::Below, self.len, again) }
-
         self.f.place(none);
-        self.f.branch_x(last, Cond::Eq, nothing, end);
-        self.append_part(to, done, self.len);
-        self.take_new(strings, to, result);
-        self.f.place(end);
+        last
     }
 }
 

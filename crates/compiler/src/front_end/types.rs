@@ -5,7 +5,7 @@ use super::{intervals::{self, Interval, is_interval}, json, lists, structs, unsi
 use crate::{
     Arithmetic, Bounds, Column, Comparison, Error, Exact, Expr, ExprKind, FloatFunction, IntervalKind, JsonFunction, Pad, Result, RowFunction, Stretches, Substring, TextFunction, TextList, Trim, Type, ZoneFunction, ZoneKind,
     calendar::DAY, converted as closest, float_order, floats::MOST_DIGITS,
-    from_float_order, json_values::Form, large::{self, LARGEST}, parse_text, plan::power_of_ten, text::{LONGEST_REPEATED, MOST_PADDED, cannot_convert, no_result},
+    from_float_order, json_values::Form, large::{self, LARGEST}, math::Trigonometric, parse_text, plan::power_of_ten, text::{LONGEST_REPEATED, MOST_PADDED, cannot_convert, no_result},
 };
 use std::{cmp::Ordering, sync::Arc};
 
@@ -260,6 +260,9 @@ fn decimal(op: Arithmetic, left: Expr, right: Expr, l: (u8, u8), r: (u8, u8)) ->
         return Ok(calculation(op, left, right, Type::Decimal { digits, scale }));
     }
     let (digits, scale) = (l.0 + r.0, l.1 + r.1);
+    if is_null(&left) || is_null(&right) {
+        return Ok(Expr::null(Type::Decimal { digits: digits.min(MAX_DIGITS), scale: scale.min(MAX_DIGITS) }));
+    }
     if scale > MAX_DIGITS {
         return unsupported(format!("decimals with {scale} digits after the point"));
     }
@@ -348,7 +351,8 @@ pub fn rounded(value: Expr, places: i32) -> Result<Expr> {
             let units = without_digits(value, removed as u8);
             Ok(if places < 0 { calculate(Arithmetic::Multiply, units, 10i64.pow(places.unsigned_abs())) } else { converted(units, ty) })
         }
-        _ => unsupported(format!("rounding {ty} to {places} digits")),
+        // The digits that the first step leaves are enough to round in the second one.
+        _ => rounded(truncated(value, places + 18)?, places),
     }
 }
 
@@ -360,13 +364,13 @@ pub fn whole(value: Expr, up: bool) -> Result<Expr> {
     match digits(value.ty) {
         _ if matches!(value.ty, Type::Int32 | Type::Int64 | Type::UInt64) => Ok(converted_float(value, Type::Float64)),
         Some((_, 0)) => Ok(value),
-        // The largest power of 10 that fits in 64 bits.
-        Some((digits, scale @ ..=18)) => {
-            let ty = Type::Decimal { digits, scale: 0 };
-            let floor = |value: Expr| with_constant(Arithmetic::Floor, value, 10i64.pow(scale as u32), ty);
-            Ok(if up { negative(floor(negative(value)?))? } else { floor(value) })
+        Some(_) if up => negative(whole(negative(value)?, false)?),
+        Some((digits, scale)) => {
+            // The largest power of 10 that fits in 64 bits. Rounding down twice is the same as once.
+            let removed = scale.min(18);
+            whole(with_constant(Arithmetic::Floor, value, 10i64.pow(removed as u32), Type::Decimal { digits, scale: scale - removed }), false)
         }
-        _ => unsupported(format!("rounding {}", value.ty)),
+        None => unsupported(format!("rounding {}", value.ty)),
     }
 }
 
@@ -389,7 +393,7 @@ pub fn truncated(value: Expr, places: i32) -> Result<Expr> {
             let units = with_constant(Arithmetic::Divide, value, 10i64.pow(removed as u32), ty);
             Ok(if places < 0 { with_constant(Arithmetic::Multiply, units, 10i64.pow(places.unsigned_abs()), ty) } else { units })
         }
-        _ => unsupported(format!("rounding {ty} to {places} digits")),
+        _ => truncated(truncated(value, places + 18)?, places),
     }
 }
 
@@ -1123,6 +1127,10 @@ const LONGEST: i64 = 1 << 40;
 
 /// `substring`. As in DuckDB, a negative start counts from the end.
 pub fn substring(text: Expr, start: Expr, len: Option<Expr>) -> Result<Expr> {
+    if is_null(&text) || is_null(&start) {
+        // Whatever the length is.
+        return Ok(Expr::null(Type::Text));
+    }
     if constant(&start) == Some(1) && len.is_none() {
         return Ok(text);
     }
@@ -1192,6 +1200,9 @@ pub fn padded(text: Expr, len: Expr, fill: Expr, at_start: bool) -> Result<Expr>
 
 /// `split_part`: a part of a text, by its number, which counts from the end if it's negative.
 pub fn split_part([text, delimiter]: [Expr; 2], number: Expr) -> Result<Expr> {
+    if is_null(&text) || is_null(&delimiter) {
+        return Ok(Expr::null(Type::Text));
+    }
     let is_zero = Expr::compare(Comparison::Eq, number.clone(), long(0));
     unless(is_zero, "the parts of `split_part` are counted from 1, so there's none with the number 0", Expr::of_row(RowFunction::Split, vec![text, delimiter, number]))
 }
@@ -1234,19 +1245,45 @@ fn real(value: Expr) -> Result<Expr> {
     if is_exact_number(value.ty) || value.ty.is_float() || is_null(&value) { cast(value, Type::Float64) } else { unsupported(format!("math with {}", value.ty)) }
 }
 
-/// A function of real numbers. It's an error if the result isn't one, which is the case for the root and the logarithm of negative numbers.
+/// A function of real numbers. It's an error where the result isn't one, such as for the root of a negative number.
 pub fn of_real(function: FloatFunction, value: Expr) -> Result<Expr> {
     let value = real(value)?;
     if is_null(&value) {
         return Ok(value);
     }
-    let error = match function {
-        FloatFunction::SquareRoot => "a negative number has no square root",
-        FloatFunction::Logarithm | FloatFunction::Logarithm10 => NO_LOGARITHM,
-        _ => return Ok(of_float(function, value)),
+    let result = of_float(function, value.clone());
+    let size = || of_float(FloatFunction::Abs, value.clone());
+    // NaN comes after all other numbers, and isn't an error.
+    let is_beyond_one = || -> Result<Expr> {
+        let infinity = float(f64::INFINITY, value.ty).float_order();
+        Ok(against(Comparison::Gt, size(), 1, 0)?.and(Expr::compare(Comparison::Le, value.clone().float_order(), infinity)))
     };
-    let is_negative = against(Comparison::Lt, value.clone(), 0, 0)?;
-    unless(is_negative, error, of_float(function, value))
+    let is_negative = || against(Comparison::Lt, value.clone(), 0, 0);
+    let (is_wrong, error) = match function {
+        FloatFunction::SquareRoot => (is_negative()?, "a negative number has no square root"),
+        FloatFunction::Logarithm | FloatFunction::Logarithm2 | FloatFunction::Logarithm10 => (is_negative()?, NO_LOGARITHM),
+        FloatFunction::Trigonometric(function) => match function {
+            Trigonometric::Sin | Trigonometric::Cos | Trigonometric::Tan | Trigonometric::Cot => (Expr::compare(Comparison::Eq, size().float_order(), float(f64::INFINITY, value.ty).float_order()), "infinity isn't an angle"),
+            Trigonometric::Asin | Trigonometric::Acos => (is_beyond_one()?, "`asin` and `acos` only work for numbers from -1 to 1"),
+            Trigonometric::Atanh => (is_beyond_one()?, "`atanh` only works for numbers from -1 to 1"),
+            Trigonometric::Acosh => (against(Comparison::Lt, value.clone(), 1, 0)?, "`acosh` only works for numbers from 1 on"),
+            Trigonometric::Atan | Trigonometric::Sinh | Trigonometric::Cosh | Trigonometric::Tanh | Trigonometric::Asinh => return Ok(result),
+        },
+        _ => return Ok(result),
+    };
+    unless(is_wrong, error, result)
+}
+
+/// `atan2(y, x)`
+pub fn angle(y: Expr, x: Expr) -> Result<Expr> {
+    let [y, x] = [real(y)?, real(x)?];
+    Ok(if is_null(&y) || is_null(&x) { Expr::null(Type::Float64) } else { float_calculation(Arithmetic::Angle, y, x) })
+}
+
+/// A real number, multiplied with a constant.
+pub fn times(value: Expr, factor: f64) -> Result<Expr> {
+    let value = real(value)?;
+    Ok(if is_null(&value) { value } else { float_calculation(Arithmetic::Multiply, value, float(factor, Type::Float64)) })
 }
 
 const NO_LOGARITHM: &str = "a negative number has no logarithm";
@@ -1256,6 +1293,10 @@ pub fn logarithm(base: Expr, value: Expr) -> Result<Expr> {
     let [base, value] = [real(base)?, real(value)?];
     if is_null(&base) || is_null(&value) {
         return Ok(Expr::null(Type::Float64));
+    }
+    let known = constant(&base).map(|bits| f64::from_bits(bits as u64));
+    if let Some(function) = match known { Some(2.0) => Some(FloatFunction::Logarithm2), Some(10.0) => Some(FloatFunction::Logarithm10), _ => None } {
+        return of_real(function, value);
     }
     let is_negative = against(Comparison::Lt, base.clone(), 0, 0)?.or(against(Comparison::Lt, value.clone(), 0, 0)?);
     let [base, value] = [base, value].map(|value| of_float(FloatFunction::Logarithm10, value));
@@ -1361,6 +1402,8 @@ pub fn alternatives(values: Vec<Option<Expr>>) -> Result<Vec<Expr>> {
     let is_there = |value: &&Expr| !is_null(value);
     let first = types.next().or_else(|| values.iter().flatten().find(is_there).or(values.iter().flatten().next()).map(|value| value.ty)).unwrap_or(Type::Int32);
     let ty = types.try_fold(first, common)?;
+    // Such as `NULL::DOUBLE`. If its type doesn't fit, it doesn't matter.
+    let ty = values.iter().flatten().filter(|value| is_null(value)).fold(ty, |ty, null| common(ty, null.ty).unwrap_or(ty));
     values.into_iter().map(|value| value.map_or(Ok(Expr::null(ty)), |value| cast(value, ty))).collect()
 }
 

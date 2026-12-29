@@ -410,7 +410,7 @@ impl Expressions<'_> {
         match self.random.below(10) {
             0 => Expr::constant(random_float(self.random, ty), ty),
             1..4 if depth > 0 => {
-                let ops = [Arithmetic::Add, Arithmetic::Subtract, Arithmetic::Multiply, Arithmetic::Divide, Arithmetic::Remainder, Arithmetic::Power];
+                let ops = [Arithmetic::Add, Arithmetic::Subtract, Arithmetic::Multiply, Arithmetic::Divide, Arithmetic::Remainder, Arithmetic::Power, Arithmetic::Angle];
                 let [left, right] = [self.float_of(ty, depth - 1), self.float_of(ty, depth - 1)];
                 Expr::float_arithmetic(self.random.pick(&ops), left, right)
             }
@@ -428,7 +428,8 @@ impl Expressions<'_> {
             7 if depth > 0 => {
                 let functions = [
                     FloatFunction::Abs, FloatFunction::Floor, FloatFunction::Ceil, FloatFunction::Truncate, FloatFunction::Round(0), FloatFunction::Round(2), FloatFunction::Round(-1), FloatFunction::Round(30), FloatFunction::SquareRoot,
-                    FloatFunction::Exponential, FloatFunction::Logarithm, FloatFunction::Logarithm10,
+                    FloatFunction::Exponential, FloatFunction::Logarithm, FloatFunction::Logarithm2, FloatFunction::Logarithm10, FloatFunction::CubeRoot,
+                    FloatFunction::Trigonometric(self.random.pick(&Trigonometric::ALL)),
                 ];
                 Expr::of_float(self.random.pick(&functions), self.float_of(ty, depth - 1))
             }

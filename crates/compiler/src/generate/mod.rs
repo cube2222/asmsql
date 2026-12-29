@@ -30,7 +30,7 @@ use std::{mem::offset_of, ops::Range};
 
 /// The memory that generated code reads apart from what it gets as arguments.
 pub fn constants() -> Vec<Range<usize>> {
-    [vec![batch::constants(), math::memory()], concat::memory()].concat()
+    [vec![batch::constants()], math::memory().to_vec(), concat::memory()].concat()
 }
 
 pub const ROWS_PER_STEP: usize = 8;

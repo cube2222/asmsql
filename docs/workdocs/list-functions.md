@@ -96,8 +96,8 @@ That includes reading the lists from Parquet, which is most of it for sums. For 
 
 ## What's left
 
-- **Rewriting subqueries:** `ARRAY(SELECT f(x) FROM unnest(a) AS u(x) WHERE ...)` and `(SELECT sum(x) FROM unnest(a) AS u(x))` could become `list_transform`, `list_filter` and `list_sum`. Today, they're joins. With short lists, that's 15 times as slow.
+- **Rewriting subqueries waits for step 13** of the action plan, because it's only about speed, and they're 5 to 10 times as fast as in DuckDB already: `ARRAY(SELECT f(x) FROM unnest(a) AS u(x) WHERE ...)` and `(SELECT sum(x) FROM unnest(a) AS u(x))` could become `list_transform`, `list_filter` and `list_sum`. Today, they're joins. With short lists, that's 15 times as slow.
 - **`len(list_filter(...))`** doesn't need the list itself.
-- **Lists of structs,** and `list_zip`, which makes such.
-- **Rare functions:** `list_select`, `list_where`, `a[1:4:2]`, `array_remove`, `array_replace`, `array_positions`, quantiles, `entropy`, `histogram`, `skewness` and `kurtosis`.
+- **Lists of structs,** and `list_zip`, which makes such, once [structs](struct-and-map.md) are there.
+- **Rare functions:** `list_select`, `list_where`, `a[1:4:2]`, quantiles, `entropy`, `histogram`, `skewness` and `kurtosis`.
 - **`list_sum` of a `DECIMAL(38, 2)[]`,** because lists can't have decimals with more than 18 digits yet.

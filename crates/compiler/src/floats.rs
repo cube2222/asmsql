@@ -1,6 +1,6 @@
 //! Functions of a single float. Generated code does the same with SIMD, in `generate/floats.rs`.
 
-use crate::{ColumnType, math, plan::power_of_ten};
+use crate::{ColumnType, math::{self, Trigonometric}, plan::power_of_ten};
 use backend::floats::{narrowed, or_nan64, widened};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -20,8 +20,12 @@ pub enum FloatFunction {
     Exponential,
     /// NaN for negative numbers, like the root.
     Logarithm,
-    /// With the base 10.
+    /// With another base.
+    Logarithm2,
     Logarithm10,
+    CubeRoot,
+    /// NaN where there's no result, such as for the sine of infinity.
+    Trigonometric(Trigonometric),
 }
 
 /// The largest power of ten that is a float.
@@ -50,7 +54,10 @@ impl FloatFunction {
             FloatFunction::SquareRoot => or_nan64(float.sqrt(), &[bits]),
             FloatFunction::Exponential => math::exponential(&mut math::Simple, bits),
             FloatFunction::Logarithm => math::logarithm(&mut math::Simple, bits),
+            FloatFunction::Logarithm2 => math::logarithm_2(&mut math::Simple, bits),
             FloatFunction::Logarithm10 => math::logarithm_10(&mut math::Simple, bits),
+            FloatFunction::CubeRoot => math::cube_root(&mut math::Simple, bits),
+            FloatFunction::Trigonometric(function) => function.of(&mut math::Simple, bits),
         };
         if is_narrow { narrowed(result) as i32 as i64 } else { result as i64 }
     }

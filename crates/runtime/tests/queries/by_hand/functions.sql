@@ -61,3 +61,19 @@ SELECT chr(ascii(p_name) - 32) || substring(p_name, 2) AS n, sha256(p_name), ove
 SELECT left(sha256(o_orderkey::VARCHAR || E'\t' || o_comment), 2) AS digits, count(*), max(o_totalprice) FROM orders GROUP BY digits
 ;
 SELECT p_brand, count(*), string_agg(DISTINCT chr(p_size + 64), $$'$$ ORDER BY chr(p_size + 64)) FROM part WHERE p_type SIMILAR TO '(STANDARD|SMALL) [A-Z]+ (TIN|BRASS)' GROUP BY p_brand
+;
+-- The distance between two points on earth, as many people calculate it.
+SELECT round(2 * 6371 * asin(sqrt(sin(radians(a.lat - b.lat) / 2) ^ 2 + cos(radians(a.lat)) * cos(radians(b.lat)) * sin(radians(a.lon - b.lon) / 2) ^ 2)), 6) AS km, count(*)
+FROM (SELECT c_custkey % 180 - 90 AS lat, c_nationkey * 14.4 - 180 AS lon FROM customer WHERE c_custkey <= 200) a, (SELECT s_suppkey % 90 AS lat, s_nationkey * 7.2 AS lon FROM supplier WHERE s_suppkey <= 50) b GROUP BY km
+;
+SELECT o_custkey % 1000 AS k, round(sum(sin(o_totalprice)), 6), round(max(tan(o_orderkey)), 4), round(avg(atan2(o_totalprice, o_custkey)), 10), round(min(cosh(o_custkey / 100000)), 10), round(sum(cbrt(-o_totalprice)), 6), round(min(log2(o_orderkey)), 10) FROM orders GROUP BY k
+;
+SELECT gcd(l_partkey, l_suppkey) AS g, count(*), max(lcm(l_partkey, l_quantity::INTEGER)), sum(gcd(l_orderkey, 5040)) FROM lineitem GROUP BY g
+;
+SELECT levenshtein(p_name, p_type) AS d, count(*), min(p_partkey) FROM part WHERE p_partkey < 20000 GROUP BY d
+;
+SELECT count(*), sum(array_length(regexp_split_to_array(o_comment, '[^a-z]+'))), max(regexp_split_to_array(o_comment, '\s+')) FROM orders
+;
+-- DuckDB: to_base64(c_address) → to_base64(c_address::BLOB)
+-- DuckDB: to_base64(c_comment) → to_base64(c_comment::BLOB)
+SELECT max(to_base64(c_address)), min(to_base64(c_comment)), count(*) FILTER (WHERE c_name ^@ 'Customer#00001' AND (c_nationkey, c_custkey % 3) IN ((1, 2), (7, 0))) FROM customer

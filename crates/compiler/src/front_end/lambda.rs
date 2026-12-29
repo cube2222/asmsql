@@ -14,6 +14,7 @@ use super::{
     expression::{Results, Scope, expression},
     list_functions::list,
     lists::{self, values_of},
+    running_texts::call,
     star::Star,
     subqueries::Around,
     types, unsupported,
@@ -39,11 +40,38 @@ fn kind(name: &str) -> Option<&str> {
 
 /// `None` if there's no function with this name here.
 pub fn function(expr: &ast::Expr, name: &str, arguments: &[ast::Expr], scope: &mut dyn Scope) -> Option<Result<Expr>> {
+    if let Some((list, value, filter)) = without_lambda(name, arguments) {
+        return Some(for_each(expr, list, value.as_ref(), filter.as_ref(), scope));
+    }
     Some(match (kind(name)?, arguments) {
         ("transform" | "apply", [values, value]) => for_each(expr, values, Some(value), None, scope),
         ("reduce", [values, next, start @ ..]) if start.len() <= 1 => reduced(expr, values, next, start.first(), scope),
         ("filter", [values, filter]) => for_each(expr, values, None, Some(filter), scope),
         ("comprehension", [values, value, filter @ ..]) if filter.len() <= 1 => for_each(expr, values, Some(value), filter.first(), scope),
+        _ => return None,
+    })
+}
+
+/// Functions from PostgreSQL that are the same as one with a lambda: the list, and what [`for_each`] needs. Null is the same as null in all of them.
+///
+/// ```text
+/// array_remove(a, v)        list_filter(a, lambda x: x IS DISTINCT FROM v)
+/// array_replace(a, v, w)    list_transform(a, lambda x: if(x IS NOT DISTINCT FROM v, w, x))
+/// array_positions(a, v)     [i for x, i in a if x IS NOT DISTINCT FROM v]
+/// ```
+fn without_lambda<'e>(name: &str, arguments: &'e [ast::Expr]) -> Option<(&'e ast::Expr, Option<ast::Expr>, Option<ast::Expr>)> {
+    // Nobody has columns with these names by accident.
+    let names = ["a value of the list", "its place"].map(|name| Ident::with_quote('"', name));
+    let [item, place] = names.each_ref().map(|name| Box::new(ast::Expr::Identifier(name.clone())));
+    let lambda = |body: ast::Expr| {
+        let params = names.iter().map(|name| LambdaFunctionParameter { name: name.clone(), data_type: None }).collect();
+        ast::Expr::Lambda(LambdaFunction { params: OneOrManyWithParens::Many(params), body: Box::new(body), syntax: LambdaSyntax::LambdaKeyword })
+    };
+    let is_same = |value: &ast::Expr| ast::Expr::IsNotDistinctFrom(item.clone(), Box::new(ast::Expr::Nested(Box::new(value.clone()))));
+    Some(match (name, arguments) {
+        ("array_remove", [list, value]) => (list, None, Some(lambda(ast::Expr::IsDistinctFrom(item.clone(), Box::new(ast::Expr::Nested(Box::new(value.clone()))))))),
+        ("array_replace", [list, value, new]) => (list, Some(lambda(call(Ident::new("if"), vec![is_same(value), new.clone(), *item.clone()], None, None))), None),
+        ("array_positions", [list, value]) => (list, Some(lambda(*place)), Some(lambda(is_same(value)))),
         _ => return None,
     })
 }

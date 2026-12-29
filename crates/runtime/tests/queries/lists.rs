@@ -281,6 +281,10 @@ fn single_functions_of_lists() {
         ("list_median([1, 2, 3, 4]), list_median([1, NULL, 3]), list_median(['a', 'b', 'c']), list_median([DATE '2024-01-01', DATE '2024-01-04']), list_median([])", "2.5 | 2.0 | b | 2024-01-02 12:00:00 | NULL"),
         ("list_mode([1, 2, 2, NULL, NULL, NULL]), list_mode([]), list_mode(['b', 'a', 'b']), list_mode([[1], [2], [2]])", "2 | NULL | b | [2]"),
         ("list_unique([1, 1, NULL, 2]), list_unique([]), list_unique(NULL::INTEGER[]), list_unique([[1], [1], [2]])", "2 | 0 | NULL | 2"),
+        // As in PostgreSQL, which DuckDB doesn't have.
+        ("array_remove([1, 2, 1, NULL], 1), array_remove([1, NULL], NULL), array_remove([1, 1], 1), array_remove(NULL::INTEGER[], 1), array_remove(['a', 'b'], 'b')", "[2, NULL] | [1] | [] | NULL | [a]"),
+        ("array_replace([1, 2, 1, NULL], 1, 5), array_replace([1, NULL], NULL, 0), array_replace(['a', 'b'], 'b', NULL)", "[5, 2, 5, NULL] | [1, 0] | [a, NULL]"),
+        ("array_positions([1, 2, 1], 1), array_positions([1, NULL, NULL], NULL), array_positions([1], 2), array_positions(NULL::INTEGER[], 1)", "[1, 3] | [2, 3] | [] | NULL"),
         ("list_string_agg([1, 2]), list_aggregate([1, 2, 3], 'string_agg', '|'), list_aggregate([NULL::VARCHAR], 'string_agg', ',')", "1,2 | 1|2|3 | NULL"),
         ("list_aggregate([1, 2, 3], 'sum'), list_aggr([1, 2], 'avg'), array_aggregate([1, 2], 'max'), list_aggregate([1, 2, 2], 'mode'), list_bool_and([true, false]), list_bool_or([true, NULL])", "6 | 1.5 | 2 | 2 | false | true"),
         ("list_sort([3, NULL, 1, 2]), list_sort([3, 1, 2], 'DESC'), list_sort([3, NULL, 1], 'ASC', 'NULLS FIRST'), list_reverse_sort([3, NULL, 1]), list_reverse_sort([3, NULL, 1], 'NULLS FIRST')", "[1, 2, 3, NULL] | [3, 2, 1] | [NULL, 1, 3] | [3, 1, NULL] | [NULL, 3, 1]"),
@@ -863,7 +867,9 @@ fn single_lists() {
         // As in PostgreSQL. In DuckDB, it's 0.
         ("array_length(ARRAY[]::INTEGER[], 1), array_length(ARRAY[]::INTEGER[]), array_length([1, 2], 1)", "0; 0; 2"),
         ("array_length(NULL::INTEGER[], 1), array_length(NULL::INTEGER[])", "NULL; NULL"),
-        ("array_length([1, 2], 2)", "error: not supported: `array_length([1, 2], 2)`, because lists only have one dimension"),
+        // There's nothing in another dimension, as in PostgreSQL and DataFusion.
+        ("array_length([1, 2], 2), array_length([1, 2], 0)", "NULL; NULL"),
+        ("array_length([[1, 2]], 2)", "error: not supported: `array_length([[1, 2]], 2)`, because lists only have one dimension"),
         // The same goes for a list that's null. In DuckDB, these are false and true.
         ("1 = ANY(NULL::INTEGER[]), 1 <> ALL(NULL::INTEGER[])", "NULL; NULL"),
         // From the end, as in DuckDB. In PostgreSQL, there's never anything before the first value.

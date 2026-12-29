@@ -5,7 +5,7 @@
 //! is replaced by 0 before that.
 
 use super::{calendar::Civil, division, floats};
-use crate::{Arithmetic, Bounds, Check, ColumnType, Comparison, Exact, FloatFunction, Type, conversion_can_fail};
+use crate::{Arithmetic, Bounds, Check, ColumnType, Comparison, Exact, FloatFunction, Type, conversion_can_fail, chance::emit_random_bits};
 use backend::{Builder, D2, Q, S4, Val, Var, X};
 use std::collections::HashMap;
 
@@ -467,6 +467,10 @@ impl Calculator<'_> {
             let halves = f.uaddlp_4s(pairs);
             f.uaddlp_2d(halves)
         }))
+    }
+
+    pub fn random_bits(&mut self, lanes: Lanes, key: i64) -> Lanes {
+        Lanes::Wide(self.wide(lanes).map(|numbers| emit_random_bits(self.f, numbers, key)))
     }
 
     pub fn of_float(&mut self, function: FloatFunction, value: Lanes, ty: ColumnType) -> Lanes {

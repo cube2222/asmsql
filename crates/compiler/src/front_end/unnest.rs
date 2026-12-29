@@ -14,6 +14,7 @@ use super::{
     list_functions,
     lists,
     outside::names,
+    random,
     series::{self, Series},
     statement::parsed,
     structs,
@@ -250,6 +251,10 @@ impl Clauses<'_> {
         unnests.found
     }
 
+    fn has_random_numbers(&self) -> bool {
+        random::needs_rows(self.select) || self.order_by.is_some_and(random::needs_rows)
+    }
+
     pub(super) fn has_unnests(&self) -> bool {
         !self.unnests().is_empty()
     }
@@ -262,8 +267,9 @@ impl Clauses<'_> {
         }
         let context = scope.around().context;
         if let [call] = &calls[..] && let ast::Expr::Function(function) = call && let [value] = unnamed_arguments(call, function)?[..] && series::name_of(value).is_some() {
-            let columns = level.unnest(context, &Repeated::series(Series::new(value, scope)?)?, false, false);
+            let columns = level.unnest(context, &Repeated::series(Series::new(value, scope)?)?, false, self.has_random_numbers());
             level.remember(call, &columns[0]);
+            level.remember_place(columns.get(1));
             return Ok(());
         }
         let mut lists = vec![];
@@ -280,7 +286,8 @@ impl Clauses<'_> {
             return Ok(());
         }
         let (calls, lists): (Vec<ast::Expr>, Vec<Expr>) = lists.into_iter().unzip();
-        let columns = level.unnest(context, &Repeated::lists(lists), false, false);
+        let columns = level.unnest(context, &Repeated::lists(lists), false, self.has_random_numbers());
+        level.remember_place(columns.get(calls.len()));
         calls.iter().zip(columns).for_each(|(call, column)| level.remember(call, &column));
         Ok(())
     }
@@ -360,6 +367,15 @@ pub struct Unnest<'a> {
     pub function: Option<&'a str>,
     /// Whether there's a column at the end with the number of each value, counted from 1.
     pub has_place: bool,
+    /// Whether that's only there to tell the rows apart, see [`random`].
+    hides_place: bool,
+}
+
+impl<'a> Unnest<'a> {
+    /// `with_offset` is what random numbers use.
+    pub fn new(lists: &'a [ast::Expr], function: Option<&'a str>, with_ordinality: bool, with_offset: bool) -> Self {
+        Unnest { lists, function, has_place: with_ordinality || with_offset, hides_place: with_offset }
+    }
 }
 
 impl Unnest<'_> {
@@ -393,7 +409,7 @@ impl Unnest<'_> {
                 names
             }
         };
-        names.extend(self.has_place.then(|| "ordinality".into()));
+        names.extend(self.has_place.then(|| if self.hides_place { random::ROW } else { "ordinality" }.into()));
         names
     }
 

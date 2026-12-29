@@ -226,6 +226,25 @@ There are no instructions for `sin`, `ln` or `power`. DuckDB and PostgreSQL call
 - **They're at most 0.78 units of the last digit away from the exact result.** 0.5 is the closest float. Most of them are within 0.5, because the last steps are calculated with the sum of two floats, which has about 106 bits. `scripts/semantics/accuracy.py` compares 20,000 random numbers for each function with results that have 400 digits.
 - **Angles from 2^45 on need another way,** or no digit of `sin(1e300)` would be right. At first, both ways were calculated for all values, as elsewhere. That made `sin` more than twice as slow, 14 instead of 6 ns, because the CPU can only look so far ahead. Now a single branch leaves such lanes to plain Rust. That's one instruction for the register allocator (`rare_2d`), which leaves all registers alone, so the loop around it doesn't have to know about it.
 
+### Random numbers
+
+**`random()` has no state.** It's calculated from the number of the row, the number of the call, and a seed for the statement, with seven rounds of AES (`chance.rs`). So it's an expression like any other: the optimizer can move and copy it, some rows can be read twice, and `setseed` returns the same with any number of threads. DuckDB has a generator for each thread instead, so its result after `setseed` changes from run to run with 8 threads.
+
+TPC-H's `lineitem` with 6M rows, in ms of CPU time on Graviton5:
+
+| | DuckDB | Ours |
+|---|---|---|
+| `count(*) ... WHERE random() < 0.01` | 68 | 11 |
+| `max(random())` | 70 | 13 |
+| `SELECT * ... ORDER BY random() LIMIT 10` | 575 | 117 |
+| `l_orderkey, l_comment ... WHERE random() < 0.01` | 374 | 100 |
+| `avg(l_quantity) ... TABLESAMPLE 10% GROUP BY l_returnflag` | 50 | 17 |
+| `max(uuid())` | 75 | 62 |
+| A join with `orders`, and `WHERE random() < 0.5` | 286 | 67 |
+
+- **Five rounds are enough for all statistical tests,** says the [paper](https://users.cs.utah.edu/~hari/teaching/bigdata/random123sc11.pdf) that this idea is from, and it recommends seven. The two more take 0.2 ns for each row.
+- **The comparison is one of whole numbers in the end:** the optimizer turns `random() < 0.01` into `bits < 90071992547410`, so no float is ever made.
+
 ### Series
 
 **`generate_series` between two constants never needs memory.** Its rows are `start + number * step`, so a filter or a join turns into a range of row numbers, and all others are never made. With ends that depend on a row, it's like `unnest`, but the values are calculated from three numbers and not stored.

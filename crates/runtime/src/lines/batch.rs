@@ -8,7 +8,7 @@ use super::{
 use crate::{
     Error, Result,
     batch::{Columns, Picked, Results, TextKernels, WorkBuffers, stored_columns},
-    file_columns::OfFile,
+    file_columns::{self, OfFile},
     kernels::{compile, converter},
     limit::{Counted, QueryMemory, ReadMemory},
     sink::BATCH,
@@ -241,6 +241,8 @@ pub struct Batch<'q, 'a, 'b> {
     /// How many rows were left when something needed the other fields.
     left: usize,
     of_file: OfFile<'a>,
+    /// For the column that numbers the rows, see [`file_columns::first_number`].
+    numbers: Vec<i64>,
     buffers: &'b mut Buffers,
     memory: &'b ReadMemory<'b>,
 }
@@ -254,7 +256,7 @@ impl<'q, 'a, 'b> Batch<'q, 'a, 'b> {
         buffers.found.places.iter_mut().for_each(|places| places.resize(ROOM, 0));
         buffers.found.string_ends.resize_with(fields, Default::default);
         buffers.found.string_ends.iter_mut().for_each(|ends| ends.resize(ROOM, 0));
-        Batch { scan, finders, origin: Origin { scan, file, start }, lines, begin: 0, at: lines.start, rows: 0, failed: None, careful_until: 0, others: Others::Nowhere, left: 0, of_file: OfFile::new(scan.plan.kernels, &scan.table.file_columns, file), buffers, memory }
+        Batch { scan, finders, origin: Origin { scan, file, start }, lines, begin: 0, at: lines.start, rows: 0, failed: None, careful_until: 0, others: Others::Nowhere, left: 0, of_file: OfFile::new(scan.plan.kernels, &scan.table.file_columns, file), numbers: vec![], buffers, memory }
     }
 
     /// Goes to the next batch, and returns how many rows it has. `None` if there are no more lines. If a line is broken, that's
@@ -310,7 +312,19 @@ impl<'q, 'a, 'b> Batch<'q, 'a, 'b> {
     }
 
     fn read(&mut self, column: usize, rows: Option<&[u32]>, are_last: bool) -> Result<ColumnBatch> {
-        let Some((number, output)) = self.scan.plan.outputs[column] else { return self.of_file.column(column) };
+        let Some((number, output)) = self.scan.plan.outputs[column] else {
+            if !self.scan.table.file_columns.numbers_rows(self.scan.plan.kernels.columns[column].number) {
+                return self.of_file.column(column);
+            }
+            let (first, starts) = (file_columns::first_number(self.origin.file) + self.origin.start as i64, &self.buffers.found.starts);
+            self.numbers.clear();
+            self.numbers.reserve(ROOM);
+            match rows {
+                None => self.numbers.extend(starts.iter().map(|start| first + *start as i64)),
+                Some(rows) => self.numbers.extend(rows.iter().map(|row| first + starts[*row as usize] as i64)),
+            }
+            return Ok(ColumnBatch { values: self.numbers.as_ptr().cast(), valid: null() });
+        };
         let field = &self.scan.plan.fields[number];
         if self.buffers.fields[number].converted.is_none() {
             let only = rows.filter(|_| are_last || field.outputs.len() == 1);

@@ -550,6 +550,42 @@ PostgreSQL's rows have no names, as in `ROW(1, 'x')`, unless a type was created 
 - Each value is the one before plus the step, in all of them. So with months, from 2024-01-31 on, it's 02-29, 03-29 and 04-29. And once a time of day has moved because the clocks changed, it stays like that. In São Paulo, a series of days over 2017-10-15 is at 1:00 from that day on, so the last day can be missing.
 - There are no rows if a part is null, or if the end comes before the start.
 
+## Random numbers
+
+| | PostgreSQL | DuckDB | DataFusion | Ours |
+|---|---|---|---|---|
+| Two calls in the same `SELECT` | Differ | Differ | Differ | Differ |
+| Two uses of the same alias | The same | The same | The same | The same |
+| `SELECT random() ... ORDER BY random()` | One call, so the result is sorted | The same | Two calls | One call |
+| `SELECT (SELECT random()) FROM t` | One value for all rows | The same | The same | The same |
+| `SELECT (SELECT random() + x * 0) FROM t` | One for each row | One for each row | One for all | One for each row |
+| `SELECT (SELECT y FROM u WHERE t.x = t.x ORDER BY random() LIMIT 1) FROM t` | Another row each time | Another row each time | Error | Another row each time |
+| `SELECT unnest(a), random() FROM t` | One for each value of the list | The same | One for each row of `t` | One for each value |
+| A name from `WITH` that's used twice | The same rows | The same, but not with `NOT MATERIALIZED` | Other rows | The same rows |
+| A view that's used twice | Other rows | Other rows | Other rows | Other rows |
+| `setseed(0.5)` | Works | Works | - | Works |
+| The same result after `setseed` with several threads | Yes, but only the main process calls it | No, only with one | - | Yes |
+| `random(1, 10)` | Works | Error | Error | Error |
+| `gen_random_uuid()`, `uuidv4()` | Works | Works | - | Works, as text |
+| `uuid()` | - | Works | Works | Works, as text |
+| `uuidv7()` | Works | Works | - | Error |
+
+- **There's no generator with a state.** A number is [calculated from the row](../crates/compiler/src/front_end/random.rs), the call and a seed for the statement. So nothing depends on which thread gets to a row first. That's only certain for rows of tables, though, and for joins and groups of these. The rows of something like `EXCEPT ALL` are numbered as they come.
+- `setseed` also counts for the other calls in its own statement, and for all statements after it.
+
+**Samples:**
+
+| | PostgreSQL | DuckDB | DataFusion | Ours |
+|---|---|---|---|---|
+| `t TABLESAMPLE BERNOULLI (10)` | 10% | Error | **All rows** | 10% |
+| `t TABLESAMPLE SYSTEM (10)` | 10% of the pages | 10 rows | **All rows** | 10% of the rows |
+| `t TABLESAMPLE 10%`, `(10 PERCENT)`, `BERNOULLI (10%)` | Error | 10% | Error, or all rows | 10% |
+| `t TABLESAMPLE 10`, `(10 ROWS)`, `RESERVOIR (10)` | Error | 10 rows | Error, or all rows | 10 rows |
+| `REPEATABLE (42)` | Works | Works | Ignored | Works |
+| `FROM t USING SAMPLE 10%` | - | Works | - | Error |
+
+- **A number after `BERNOULLI` or `SYSTEM` is a percentage,** as in standard SQL. Both look at each row on its own.
+
 ## Several statements, views and files
 
 | | PostgreSQL | DuckDB | DataFusion | Ours |

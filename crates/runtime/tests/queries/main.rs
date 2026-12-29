@@ -54,6 +54,7 @@ mod quantiles;
 mod random_columns;
 mod random_files;
 mod random_lists;
+mod random_numbers;
 mod random_snappy;
 mod random_structs;
 mod random_zstd;

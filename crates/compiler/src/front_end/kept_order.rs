@@ -8,7 +8,7 @@
 //! So the rows themselves don't have to be sorted, and it also works if the subquery is about the rows of another query. The key has a name that nobody else uses, and `*` doesn't have it.
 //! That's for the simple case, where one is right around the other. Otherwise, the [optimizer](crate::Planner) keeps the sorted rows.
 
-use super::{best_rows::Which, expression::is_joined, walk::walk_mut};
+use super::{best_rows::Which, expression::is_joined, outside::without_marks, walk::walk_mut};
 use sqlparser::ast::{self, Expr, FunctionArgumentClause, FunctionArguments, GroupByExpr, Ident, OrderByExpr, OrderByKind, SelectItem, SetExpr, TableFactor, TableWithJoins, VisitorMut};
 use std::ops::ControlFlow;
 
@@ -44,7 +44,7 @@ pub fn give_to_aggregates(query: &mut ast::Query) {
     let mut give = Give { by, depth: 0, was_needed: false };
     let mut is_needed = false;
     for item in projection {
-        let name = item.to_string();
+        let name = without_marks(item.to_string());
         _ = walk_mut(item, &mut give);
         if std::mem::take(&mut give.was_needed) {
             is_needed = true;

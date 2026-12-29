@@ -344,6 +344,9 @@ impl Expressions<'_> {
         if self.random.chance(20) {
             return left.count_bits();
         }
+        if self.random.chance(10) {
+            return left.cast(Type::Int64).random(self.random.next() as i64);
+        }
         let right = as_number(self.number(depth));
         let is_shift = matches!(op, Arithmetic::ShiftLeft | Arithmetic::ShiftRight);
         let most = self.random.pick(&[5, 32, 64, 70]);

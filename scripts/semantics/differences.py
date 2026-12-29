@@ -277,6 +277,11 @@ SYNTAX = {
         f"SELECT b FROM {T} WHERE (a, b) IN ((1, 'a'), (2, 'c')) ORDER BY b", f"SELECT b FROM {T} WHERE (a, b) = (1, 'a')", f"SELECT b FROM {T} WHERE (a, b) < (2, 'c') ORDER BY b", "WITH x AS (SELECT 1 AS a), y AS (SELECT a + 1 AS b FROM x) SELECT * FROM x, y", "WITH x(a, b) AS (VALUES (1, 2)) SELECT b, a FROM x", "WITH x AS MATERIALIZED (SELECT 1 AS a) SELECT * FROM x",
         "WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 5) SELECT sum(n) FROM r", "WITH RECURSIVE r(n) AS (VALUES (1) UNION SELECT (n * 2) % 7 FROM r) SELECT count(*) FROM r", "SELECT * FROM (SELECT 1 AS a) t", "SELECT * FROM (SELECT 1 AS a)", "SELECT x FROM (SELECT 1) t(x)", f"SELECT (SELECT d FROM {U} WHERE u.a = 9)", f"SELECT (SELECT a FROM {U})",
     ],
+    "random": [
+        "SELECT random() >= 0, random() < 1, random() = random()", "SELECT count(*) FROM (SELECT DISTINCT r FROM (SELECT random() AS r FROM generate_series(1, 9) t(x)) q) p", f"SELECT count(*) FROM {T} WHERE random() < 0",
+        f"SELECT count(*) FROM (SELECT random() AS r, a FROM {T}) q WHERE r <> r OR r >= 1", f"SELECT count(*) FROM (SELECT * FROM {T} ORDER BY random() LIMIT 2) q", f"SELECT a, count(*) FROM {T} WHERE random() < 2 GROUP BY a ORDER BY a",
+        f"SELECT min(r) = max(r) FROM (SELECT (SELECT random()) AS r FROM {T}) q", f"SELECT count(DISTINCT r) FROM (SELECT a, random() AS r FROM {T} GROUP BY a) q", f"SELECT count(*) FROM {T} JOIN {U} ON random() >= 0",
+    ],
     "small": [
         "SELECT 1 AS \"Name\", 2 AS name", "SELECT 1 a, 2 b", "SELECT ALL 1", "SELECT 'it''s'", "SELECT E'a\\nb' = chr(97) || chr(10) || chr(98)", "SELECT $$a'b$$", "SELECT 1 -- a comment", "SELECT /* a /* nested */ comment */ 1", "SELECT 'a' 'b'", "SELECT 1e3, 1.5e-2, .5, 5.", "SELECT 10 / 4.0", "SELECT 7::text || 'x'", "SELECT CAST('5' AS INT) + 1",
         "SELECT 'abc'::varchar(2)", "SELECT 'abc'::char(5) = 'abc'", "SELECT 1::int4, 2::int8, 3::int2, 1.5::float4, 1.5::float8, 1.5::numeric(3, 1), true::bool, 'a'::text", "SELECT TRUE AND NOT FALSE", "SELECT NOT NULL IS NULL", "SELECT 3 BETWEEN SYMMETRIC 5 AND 1", "SELECT 1 <> 2, 1 != 2", "SELECT 5 % 3, mod(5, 3)", "SELECT 'a' LIKE ANY (ARRAY['a%', 'b%'])", "SELECT 1 = ALL (ARRAY[1, 1])",

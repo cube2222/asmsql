@@ -19,7 +19,7 @@ use crate::{
     broken::{reading, require},
     chosen::ChosenRows,
     extremes::Extremes,
-    file_columns::{FileColumns, Folders, OfFile},
+    file_columns::{self, FileColumns, Folders, OfFile},
     limit::{Counted, ReadMemory},
     sample,
     schedule::{Fetch, Fetched, Stop},
@@ -27,7 +27,7 @@ use crate::{
     storage::{End, InMemory, Storage, USUAL_FOOTER},
 };
 use column::{Buffers as ColumnBuffers, ColumnReader};
-use compiler::{BestFirst, ColumnBatch, ColumnType, Condition, Conversion, ExtremeColumn, FirstKey, PipelineColumn, Scan, StructFields, UnsupportedColumn, grouped, lists::{ConstantItem, Needs, values_of}};
+use compiler::{BestFirst, ColumnBatch, ColumnType, Condition, Conversion, ExtremeColumn, FirstKey, PipelineColumn, ROWS_PER_STEP, Scan, StructFields, UnsupportedColumn, grouped, lists::{ConstantItem, Needs, values_of}};
 use content::PADDING;
 use lists::{ListBuffers, ListReader, Values};
 use metadata::{ColumnContent, FileColumn, HasLevels, Leaf, Metadata, Nesting, Page, Physical, Presence, RowGroup, TAIL, footer_len};
@@ -39,6 +39,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     fmt,
     ops::Range,
+    ptr::null,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering::Relaxed},
@@ -333,7 +334,7 @@ impl ParquetTable {
 
     pub fn schema(&self) -> Schema {
         let (names, composite) = (self.names.clone(), self.composite.clone());
-        Schema { facts: self.facts(), names, composite, folders: self.file_columns.folders(), unsupported: self.unsupported.clone(), hidden: self.file_columns.hidden() }
+        Schema { facts: self.facts(), names, composite, folders: self.file_columns.folders(), unsupported: self.unsupported.clone(), hidden: self.file_columns.hidden(), numbers_rows: true }
     }
 
     pub(crate) fn facts(&self) -> Facts {
@@ -346,7 +347,9 @@ impl ParquetTable {
             let nullable = groups().any(|(i, group)| c.files[i].can_have_nulls(group));
             Column::new(c.ty, Bounds { min, max, nullable })
         };
-        Facts::exact(groups().map(|(_, group)| group.rows).sum(), self.columns.iter().map(column).chain(self.file_columns.facts()).collect())
+        let in_last = self.files.last().map_or(0, |file| file.metadata.row_groups.iter().map(|group| group.rows).sum());
+        let of_files = self.file_columns.facts().chain([file_columns::row_numbers(self.files.len(), in_last)]);
+        Facts::exact(groups().map(|(_, group)| group.rows).sum(), self.columns.iter().map(column).chain(of_files).collect())
     }
 
     pub(crate) fn type_of(&self, column: usize) -> Type {
@@ -371,7 +374,7 @@ impl ParquetTable {
             let of_file = |column: usize| self.file_columns.has(column);
             let always_holds = |condition: &Condition| {
                 if of_file(condition.column) {
-                    return self.file_columns.can_match(file, condition);
+                    return !self.file_columns.numbers_rows(condition.column) && self.file_columns.can_match(file, condition);
                 }
                 let bounds = in_file(condition.column).bounds(group);
                 present(condition.column) == Some(group.rows) && bounds.is_some_and(|(min, max)| condition.always_holds(min, max))
@@ -663,7 +666,11 @@ impl ParquetTable {
         }
         let find = |column: usize| wanted.iter().enumerate().find_map(|(i, (_, outputs))| Some((i, outputs.iter().position(|output| *output == column)?)));
         let places = (0..columns.columns.len()).map(find).collect();
-        let mut batch = RowGroupBatch { readers, places, of_file: OfFile::new(columns, &self.file_columns, morsel.file), start: 0, rows: 0 };
+        let numbers = columns.columns.iter().position(|column| !column.is_calculated(columns.columns) && self.file_columns.numbers_rows(column.number)).map(|column| {
+            let before = file.metadata.row_groups[..morsel.row_group].iter().map(|group| group.rows).sum::<usize>();
+            RowNumbers { column, first: file_columns::first_number(morsel.file) + before as i64, numbers: vec![] }
+        });
+        let mut batch = RowGroupBatch { readers, places, of_file: OfFile::new(columns, &self.file_columns, morsel.file), numbers, start: 0, rows: 0 };
         let mut chosen = chosen.map(|chosen| chosen.of_morsel(morsel.place, columns.columns));
         sink.start_morsel(morsel.number);
         let mut run = |place: Range<usize>| -> Result<()> {
@@ -716,6 +723,15 @@ enum ReaderKind<'a> {
     Lists(Box<ListReader<'a>>),
 }
 
+/// The [numbers of the rows](file_columns::first_number), if a query needs them.
+struct RowNumbers {
+    /// Which column of the query they are.
+    column: usize,
+    /// Of the first row in the row group.
+    first: i64,
+    numbers: Vec<i64>,
+}
+
 /// The current batch of a row group.
 struct RowGroupBatch<'a> {
     readers: Vec<Reader<'a>>,
@@ -723,6 +739,7 @@ struct RowGroupBatch<'a> {
     /// are calculated from others.
     places: Vec<Option<(usize, usize)>>,
     of_file: OfFile<'a>,
+    numbers: Option<RowNumbers>,
     /// Its first row in the row group, and how many it has.
     start: usize,
     rows: usize,
@@ -736,7 +753,19 @@ impl RowGroupBatch<'_> {
 
     /// `are_last` is whether nothing will need other rows of the batch, if there are some.
     fn read(&mut self, column: usize, rows: Option<&[u32]>, are_last: bool) -> Result<Option<ColumnBatch>> {
-        let Some((reader, output)) = self.places[column] else { return self.of_file.column(column).map(Some) };
+        let Some((reader, output)) = self.places[column] else {
+            if let Some(RowNumbers { first, numbers, .. }) = self.numbers.as_mut().filter(|numbers| numbers.column == column) {
+                let first = *first + self.start as i64;
+                numbers.clear();
+                numbers.reserve(BATCH + ROWS_PER_STEP);
+                match rows {
+                    None => numbers.extend(first..first + self.rows as i64),
+                    Some(rows) => numbers.extend(rows.iter().map(|row| first + *row as i64)),
+                }
+                return Ok(Some(ColumnBatch { values: numbers.as_ptr().cast(), valid: null() }));
+            }
+            return self.of_file.column(column).map(Some);
+        };
         let place = self.readers[reader].place;
         reading(|| place.to_string(), || self.read_trusted((reader, output), rows, are_last))
     }

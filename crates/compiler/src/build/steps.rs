@@ -278,6 +278,11 @@ impl Steps {
                 let bounds = Bounds { nullable: self.bounds(value).nullable, ..Bounds::new(0, 64) };
                 self.add_bounded(bounds, |out| Step::CountBits { out, value })
             }
+            ExprKind::Random { of, key } => {
+                let value = self.expression(of, column);
+                let bounds = Bounds { nullable: self.bounds(value).nullable, ..Bounds::ANY };
+                self.add_bounded(bounds, |out| Step::Random { out, value, key: *key })
+            }
             ExprKind::Abs(value) => {
                 let mut value = self.expression(value, column);
                 let (nullable, Bounds { max, .. }) = (self.bounds(value).nullable, expr.ty.limits());

@@ -77,3 +77,17 @@ SELECT count(*), sum(array_length(regexp_split_to_array(o_comment, '[^a-z]+'))),
 -- DuckDB: to_base64(c_address) → to_base64(c_address::BLOB)
 -- DuckDB: to_base64(c_comment) → to_base64(c_comment::BLOB)
 SELECT max(to_base64(c_address)), min(to_base64(c_comment)), count(*) FILTER (WHERE c_name ^@ 'Customer#00001' AND (c_nationkey, c_custkey % 3) IN ((1, 2), (7, 0))) FROM customer
+;
+SELECT count(*), sum(l_orderkey), bool_and(r >= 0 AND r < 1), count(DISTINCT r) FROM (SELECT l_orderkey, random() AS r FROM lineitem WHERE random() >= 0)
+;
+WITH q AS (SELECT o_orderkey, o_totalprice, random() AS r FROM orders WHERE o_orderpriority = '1-URGENT') SELECT count(*), sum(a.o_totalprice) FROM q AS a JOIN q AS b ON a.o_orderkey = b.o_orderkey AND a.r = b.r
+;
+SELECT n_name, count(*), count(DISTINCT id), max(length(id)) FROM (SELECT n_name, uuid()::TEXT AS id FROM nation JOIN customer ON c_nationkey = n_nationkey) GROUP BY n_name
+;
+SELECT count(*), max(n) FROM (SELECT row_number() OVER (PARTITION BY s_nationkey ORDER BY x) AS n FROM (SELECT s_nationkey, random() AS x FROM supplier))
+;
+SELECT count(*), min(p_size) >= 1 FROM (SELECT p_size FROM part ORDER BY random() LIMIT 100)
+;
+SELECT count(*), count(s) FROM (SELECT o_orderkey, (SELECT l_linenumber FROM lineitem WHERE l_orderkey = o_orderkey ORDER BY random() LIMIT 1) AS s FROM orders WHERE o_orderkey < 1000)
+;
+SELECT count(*) FROM (SELECT * FROM region CROSS JOIN nation TABLESAMPLE 100%)

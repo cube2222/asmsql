@@ -27,7 +27,7 @@ use crate::{
     batch::{TextKernels, stored_columns},
     broken::{broken, catch},
     decompress::{self, Decompressor},
-    file_columns::{FileColumns, Folders},
+    file_columns::{self, FileColumns, Folders},
     limit::{Counted, ReadMemory},
     schedule::{BufferPool, Fetch, Fetched, Stop},
     sink::Sink,
@@ -435,7 +435,7 @@ impl LineTable {
         let most_rows = if ratio.is_some() { most_rows.min(estimated_rows.0.saturating_mul(1000).max(u32::MAX as usize)) } else { most_rows };
         let (names, columns): (Vec<String>, Vec<Column>) = columns.into_iter().map(|(name, ty)| (name, Column::any(ty, true))).unzip();
         let file_columns = FileColumns::new(names.len(), names.iter().map(|name| &name[..]), &[], folders, &names_of(&files));
-        let columns = columns.into_iter().chain(file_columns.facts()).collect();
+        let columns = columns.into_iter().chain(file_columns.facts()).chain([file_columns::row_numbers(files.len(), files.last().map_or(0, most))]).collect();
         let piece = if is_remote { options.remote_piece } else { options.piece };
         let in_memory = sample.iter().map(|sample| sample.bytes().len()).sum();
         Ok(LineTable { files, format, names, file_columns, facts: Facts { most_rows, estimated_rows, columns }, density, piece: piece.clamp(1, 1 << 30), in_memory, ratio })
@@ -455,7 +455,7 @@ impl LineTable {
     }
 
     pub fn schema(&self) -> Schema {
-        Schema { folders: self.file_columns.folders(), hidden: self.file_columns.hidden(), ..Schema::new(&self.names, self.facts()) }
+        Schema { folders: self.file_columns.folders(), hidden: self.file_columns.hidden(), numbers_rows: true, ..Schema::new(&self.names, self.facts()) }
     }
 
     pub(crate) fn facts(&self) -> Facts {

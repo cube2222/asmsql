@@ -36,6 +36,8 @@ read:    l_extendedprice, only in these rows
 
 **Folders such as `year=2024/` are columns,** and so is the name of the file as `filename`, which isn't a part of `*` (`runtime/src/file_columns.rs`). They come after the columns of the files, and each file has a single value for them. So they're known like the bounds in a footer, also for joins, `min` and `ORDER BY` with `LIMIT`. The names of all files decide about their types.
 
+**Each row also has a number that no other one has:** the file together with its place in a Parquet file, or with the byte where its line starts. That's a column as well, but without a name, and it's only made if a query has [random numbers](../../crates/compiler/src/front_end/random.rs).
+
 With a filter about them, files that nothing needs [aren't even opened](../../crates/runtime/src/find.rs): one file of the table says what its columns are, then the optimizer moves the filter down to the table, also from outside of a view, and only the files that pass it are opened. That also works for conditions about several of them, such as `make_date(year, month, 1) >= DATE '2024-05-01'`. If the filter needs the value of a subquery or of a joined table, all files are opened, but only those that pass it are read.
 
 **Filters run one after the other,** and each one only gets the rows that are left. All conditions on numbers are one filter, and each one on text is its own. If few rows are left at the end, dictionary codes and plain numbers are picked one by one. Delta-packed ones are stored as differences, so all have to be decoded.

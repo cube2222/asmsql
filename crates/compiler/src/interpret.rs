@@ -4,7 +4,7 @@
 
 use crate::{
     Arithmetic, BestText, Bounds, Check, Code, ColumnType, Error, Input, Layout, Loop, Packed, Pipeline, Result, Step, Text, TextFunction, TextPart, Value, converted,
-    Type, error_at, float_order, from_float_order, hash, large, lists::{Item, item}, merge_spreads, multiplied, pieces::{Piece, simple_piece}, plan::{NO_RESULT, TOO_LARGE}, print::printed,
+    Type, error_at, float_order, from_float_order, hash, large, lists::{Item, item}, merge_spreads, multiplied, pieces::{Piece, simple_piece}, plan::{NO_RESULT, TOO_LARGE}, print::printed, random_bits,
 };
 use std::{cmp::Ordering, collections::{BTreeMap, HashMap}, ptr::null};
 
@@ -187,6 +187,7 @@ impl Row<'_> {
                 }
                 Step::Abs { out, value } => (out, get(value).map(i64::abs)),
                 Step::CountBits { out, value } => (out, get(value).map(|number| number.count_ones() as i64)),
+                Step::Random { out, value, key } => (out, get(value).map(|number| random_bits(number, *key))),
                 Step::OfFloat { out, function, value, ty } => (out, get(value).map(|value| function.apply(value, *ty))),
                 Step::Convert { out, value, from, to, when } => {
                     let matters = when.is_none_or(|when| values[&when] == Some(1));

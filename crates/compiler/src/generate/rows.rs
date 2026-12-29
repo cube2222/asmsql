@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{
     Arithmetic, BestText, Bounds, Check, ColumnType, ConstantText, DateFunction, Exact, Field, FieldType, Input, Layout, Loop, NumberForm, Pipeline, Step, Text, TextPart, TextVars, Type, Value, compare_texts,
-    WindowState, compare_with, conversion_can_fail, has_only_digits, hash, pieces::{Content, Pieces}, products_of, sketch::emit_add, Hashing};
+    WindowState, compare_with, conversion_can_fail, has_only_digits, hash, pieces::{Content, Pieces}, products_of, chance::emit_random_bits, sketch::emit_add, Hashing};
 use backend::{BitRange, Builder, Cond, D, D2, Label, Mask, P, S4, Val, Var, X};
 use std::{collections::{BTreeMap, HashMap}, mem::offset_of};
 
@@ -517,6 +517,11 @@ impl Generator<'_> {
                 let counts = f.cnt_16b(bits.cast());
                 let count = f.uaddlv_16b(counts);
                 (out, Scalar { number: f.fmov_x_d(count), ..get(value) })
+            }
+            Step::Random { out, value, key } => {
+                let numbers = f.fmov_d_x(get(value).number);
+                let bits = emit_random_bits(f, numbers.cast(), *key);
+                (out, Scalar { number: f.fmov_x_d(bits.cast()), ..get(value) })
             }
             Step::Abs { out, value } => (out, Scalar { number: f.abs_x(get(value).number), ..get(value) }),
             Step::OfFloat { out, function, value, ty } => {

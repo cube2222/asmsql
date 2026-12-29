@@ -213,9 +213,11 @@ impl Planner<'_> {
         lines.add(depth, match origin {
             Origin::Table(number) => {
                 let needs = plan.needs_of_tables(vec![vec![]; plan.tables().len()]);
-                let needed = needs.iter().find(|needs| std::ptr::eq(needs.origin, origin)).map_or(0, |needs| needs.columns.len());
                 let source = &self.sources[*number];
-                format!("read {}: {}, {needed} of {} columns", source.name, rows(), facts.columns.len() - source.hidden)
+                // The others aren't in the files.
+                let own = facts.columns.len() - source.hidden;
+                let needed = needs.iter().find(|needs| std::ptr::eq(needs.origin, origin)).map_or(0, |needs| needs.columns.iter().filter(|column| **column < own).count());
+                format!("read {}: {}, {needed} of {own} columns", source.name, rows())
             }
             Origin::Query(number) => format!("the result of subquery {number}"),
             Origin::Stored(part) => format!("the result of part {part}: {}", rows()),

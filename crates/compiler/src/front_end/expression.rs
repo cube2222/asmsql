@@ -1,6 +1,6 @@
 //! Turns expressions in SQL into typed ones.
 
-use super::{Columns, Output, best_rows::{self, Which}, changing_json, days, grouping::Keys, integers, intervals, json, lambda, level::Level, list_functions, lists, making_json, math, outside::is_name, pairs, quantiles::{self, Quantiles}, series::Series, sort_keys, star::Star, structs::{self, Parts}, subqueries::{self, Around}, tables::TableScope, texts, types, unnest, unsigned, unsupported, windows, zones};
+use super::{Columns, Output, best_rows::{self, Which}, changing_json, days, grouping::Keys, integers, intervals, json, lambda, level::Level, list_functions, lists, making_json, math, outside::is_name, pairs, quantiles::{self, Quantiles}, random, series::Series, sort_keys, star::Star, structs::{self, Parts}, subqueries::{self, Around}, tables::TableScope, texts, types, unnest, unsigned, unsupported, windows, zones};
 use crate::{
     Aggregate, Arithmetic, BestRow, CalculatedLike, CalculatedRegex, Case, Comparison, ConstantText, Error, Expr, ExprKind, Regex, Result, RowFunction, SortKey, Spread, TextFunction, TextOfRows, Trim, Type, json_values::{Form, Shape}, parse_text,
     text::cannot_convert,
@@ -32,6 +32,17 @@ pub trait Scope<'a> {
     /// The items of the same `SELECT` whose names it can use.
     fn results(&mut self) -> Option<&mut Results<'a>> {
         None
+    }
+
+    /// Numbers that tell the rows apart, see [`random`]. None if there's only one.
+    fn rows(&mut self) -> Result<Vec<Expr>> {
+        Ok(vec![])
+    }
+
+    /// The same for the row of the query around it, as a single number. `None` if nothing in here depends on that.
+    fn outer_row(&mut self) -> Result<Option<Expr>> {
+        let row = self.around().outer.map(|outer| outer.column(&random::name_of_row()));
+        if let Some(Err(Error::UnknownColumn(_))) = row { Ok(None) } else { row.transpose() }
     }
 }
 
@@ -119,6 +130,9 @@ impl<'a> Scope<'a> for GroupScope<'a> {
     }
 
     fn column(&mut self, expr: &ast::Expr) -> Result<Option<Expr>> {
+        if random::is_row(expr) {
+            return random::any_row(self).map(Some);
+        }
         let context = self.table.around().context;
         if !context.is_about_columns()
             && self.table.results().is_some_and(|results| results.find(expr).is_some())
@@ -174,11 +188,21 @@ impl<'a> Scope<'a> for GroupScope<'a> {
             Ok(Output { expr: key, name: name.to_string() })
         };
         let Columns { supported, unsupported, .. } = self.table.all(star)?;
-        Ok(Columns { supported: supported.into_iter().map(key).collect::<Result<_>>()?, unsupported, hidden: vec![] })
+        Ok(Columns { supported: supported.into_iter().map(key).collect::<Result<_>>()?, unsupported, ..Columns::default() })
     }
 
     fn results(&mut self) -> Option<&mut Results<'a>> {
         self.table.results()
+    }
+
+    fn rows(&mut self) -> Result<Vec<Expr>> {
+        let keys: Vec<Expr> = self.keys.types().into_iter().enumerate().map(|(number, ty)| Expr::column(number, ty)).collect();
+        random::number_for(keys)
+    }
+
+    fn outer_row(&mut self) -> Result<Option<Expr>> {
+        // If each group belongs to some values of outer rows, these are among the keys.
+        Ok(self.table.outer_row()?.filter(|row| row.kind == ExprKind::Unknown))
     }
 }
 
@@ -222,6 +246,14 @@ impl<'a> Scope<'a> for AliasScope<'_, 'a> {
 
     fn results(&mut self) -> Option<&mut Results<'a>> {
         self.input.results()
+    }
+
+    fn rows(&mut self) -> Result<Vec<Expr>> {
+        self.input.rows()
+    }
+
+    fn outer_row(&mut self) -> Result<Option<Expr>> {
+        self.input.outer_row()
     }
 }
 
@@ -544,6 +576,8 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
             let value = expression(value, scope)?;
             Ok(Expr::text(if types::is_null(&value) { "\"NULL\"".into() } else { value.ty.name() }.as_bytes()))
         }
+        ("setseed", [value]) => random::set_seed(expr, value),
+        (name, _) if random::is_internal(name) => random::value(name, &arguments, scope),
         ("hash", [_, ..]) => types::hash(arguments.iter().map(|value| expression(value, scope)).collect::<Result<_>>()?),
         ("strpos" | "instr", [text, needle]) => {
             let texts = [text, needle].map(|value| self::text(expr, value, scope));

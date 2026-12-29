@@ -15,7 +15,7 @@ use super::{
     Clauses, Columns, Output, conjuncts,
     depth::in_halves,
     expression::{Scope, constant_text, expression, invalid},
-    outside::FindAggregates,
+    outside::FindAggregates, random,
     tables::{TableName, TableScope},
     unsupported,
     walk::{walk, walk_mut},
@@ -387,7 +387,7 @@ fn copies(expr: &ast::Expr, call: &ast::Expr, alias: Option<&Ident>, tables: &Ta
         }
     }
     let (columns, pattern) = columns_of(call, tables)?;
-    let copy = |column: Listed| {
+    let copy = |(number, column): (usize, Listed)| {
         let name = match alias {
             Some(alias) => Some(renamed(&alias.value, &column.name, pattern.as_deref())?),
             // It has this name already.
@@ -396,9 +396,10 @@ fn copies(expr: &ast::Expr, call: &ast::Expr, alias: Option<&Ident>, tables: &Ta
         };
         let mut copy = expr.clone();
         _ = walk_mut(&mut copy, &mut Replace(call, &column.expr));
+        random::as_other_calls(&mut copy, number);
         Ok((copy, name))
     };
-    columns.into_iter().map(copy).collect()
+    columns.into_iter().enumerate().map(copy).collect()
 }
 
 fn last_name(column: &ast::Expr) -> Option<&String> {

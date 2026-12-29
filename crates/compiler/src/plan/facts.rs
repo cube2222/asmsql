@@ -121,15 +121,17 @@ pub struct Schema {
     pub folders: Vec<String>,
     /// More columns that can be used by their names, but aren't a part of `*`. They come after all others.
     pub hidden: Vec<String>,
+    /// Whether the very last column has a number for each row that no other row of the table has. Nobody can use it by a name, but it's what random numbers are made from.
+    pub numbers_rows: bool,
 }
 
 impl Schema {
     /// All of its columns are supported.
     pub fn new(names: impl IntoIterator<Item = impl Into<String>>, facts: Facts) -> Self {
-        Schema { facts, names: names.into_iter().map(Into::into).collect(), composite: BTreeMap::new(), unsupported: vec![], folders: vec![], hidden: vec![] }
+        Schema { facts, names: names.into_iter().map(Into::into).collect(), composite: BTreeMap::new(), unsupported: vec![], folders: vec![], hidden: vec![], numbers_rows: false }
     }
 
-    /// The names of all columns in the facts.
+    /// The names of all columns in the facts, apart from the one that only numbers the rows.
     pub fn stored_names(&self) -> Vec<String> {
         let of = |(number, name): (usize, &String)| self.composite.get(&number).map_or(vec![name.clone()], |ty| ty.stored_names(name));
         self.names.iter().chain(&self.folders).chain(&self.hidden).enumerate().flat_map(of).collect()
@@ -137,7 +139,7 @@ impl Schema {
 
     /// Where the columns are in the facts that come from the names of files, and not from what's in these.
     pub fn from_names(&self) -> Range<usize> {
-        let count = self.facts.columns.len();
+        let count = self.facts.columns.len() - self.numbers_rows as usize;
         count - self.folders.len() - self.hidden.len()..count
     }
 

@@ -428,6 +428,7 @@ impl Generator<'_> {
                     (out, groups)
                 }
                 Step::CountBits { out, value } => (out, values[value].map(|group| Group { lanes: self.calculator().count_bits(group.lanes), ..group })),
+                Step::Random { out, value, key } => (out, values[value].map(|group| Group { lanes: self.calculator().random_bits(group.lanes, *key), ..group })),
                 Step::Abs { out, value } => {
                     // The smallest number with 32 bits needs more of them without its sign.
                     let is_narrow = self.bounds(*value).is_narrow() && self.bounds(*out).is_narrow();

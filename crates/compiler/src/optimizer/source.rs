@@ -25,7 +25,8 @@ pub struct Source {
 impl Source {
     /// With what its columns are called.
     pub fn with_columns(self, schema: &Schema) -> Source {
-        Source { columns: schema.stored_names(), hidden: schema.hidden.len(), ..self }
+        let number = schema.numbers_rows.then(|| "number of the row".into());
+        Source { columns: schema.stored_names().into_iter().chain(number).collect(), hidden: schema.hidden.len() + schema.numbers_rows as usize, ..self }
     }
 }
 

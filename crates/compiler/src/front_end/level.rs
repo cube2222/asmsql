@@ -27,6 +27,8 @@ pub struct Level {
     numbers: RefCell<Vec<Number>>,
     /// If the rows are groups for the values of an outer query, the columns of these, once they were needed.
     fetched: RefCell<Option<Vec<Expr>>>,
+    /// If each row was repeated for the values of a list, and somebody needs to know which one it's for, the column that says so.
+    place: RefCell<Option<Expr>>,
     /// How many of the first columns are from a query that has stored them.
     stored: Cell<Option<(usize, usize)>>,
     /// Whether there are more inputs than those in the tree, so that these rows can't be replaced by stored ones.
@@ -35,7 +37,7 @@ pub struct Level {
 
 impl Level {
     pub fn new(inputs: Inputs, tree: JoinTree) -> Self {
-        Level { inputs: inputs.into(), tree: tree.into(), groups: RefCell::default(), joined: RefCell::default(), numbers: RefCell::default(), fetched: RefCell::default(), is_closed: Cell::new(false), stored: Cell::new(None), is_part: false }
+        Level { inputs: inputs.into(), tree: tree.into(), groups: RefCell::default(), joined: RefCell::default(), numbers: RefCell::default(), fetched: RefCell::default(), place: RefCell::default(), is_closed: Cell::new(false), stored: Cell::new(None), is_part: false }
     }
 
     /// For rows that are only a part of what a query reads.
@@ -95,6 +97,15 @@ impl Level {
 
     pub fn remember(&self, expr: &ast::Expr, value: &Expr) {
         self.joined.borrow_mut().push((expr.clone(), value.clone()));
+    }
+
+    pub fn remember_place(&self, place: Option<&Expr>) {
+        self.place.replace(place.cloned());
+    }
+
+    /// The number of the value that each row was repeated for, if that's the case.
+    pub fn place(&self) -> Option<Expr> {
+        self.place.borrow().clone()
     }
 
     /// Of all columns.

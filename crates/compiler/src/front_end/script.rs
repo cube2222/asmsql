@@ -9,7 +9,7 @@
 
 use super::{
     copy::{self, CopyTo},
-    depth,
+    depth, random,
     statement::{Statement, TableNames, parsed, tokenized, with_syntax},
     unsupported,
 };
@@ -18,7 +18,7 @@ use sqlparser::{
     ast::{self, Ident},
     tokenizer::{Token, TokenWithSpan},
 };
-use std::collections::{HashMap, HashSet};
+use std::{cell::Cell, collections::{HashMap, HashSet}};
 
 /// A statement that something runs for.
 pub enum Command {
@@ -70,7 +70,7 @@ pub fn commands(sql: &str, zone: Zone) -> Result<Vec<Command>> {
     let nodes = statements.iter().map(|tokens| depth::most_nodes(tokens)).max().unwrap_or(0);
     // Whatever goes through a syntax tree calls itself, also when it's copied or dropped. Only the ones that this returns can't be too deep.
     depth::while_parsing(nodes, || {
-        let mut script = Script { views: HashMap::new(), unchecked: vec![], commands: vec![], zone };
+        let mut script = Script { views: HashMap::new(), unchecked: vec![], commands: vec![], zone, seed: Cell::new(random::any_seed()) };
         statements.into_iter().try_for_each(|tokens| script.add(Tokens(tokens)))?;
         script.check_views()?;
         Ok(script.commands)
@@ -85,6 +85,8 @@ struct Script {
     unchecked: Vec<String>,
     commands: Vec<Command>,
     zone: Zone,
+    /// The one of the last statement, see [`random`].
+    seed: Cell<i64>,
 }
 
 impl Script {
@@ -196,15 +198,22 @@ impl Script {
         if !needed.is_empty() {
             let mut with = parsed("WITH a AS (SELECT 1) SELECT 1").with.expect("it's there");
             let named = with.cte_tables.pop().expect("there's one");
-            with.cte_tables.extend(needed.iter().map(|name| {
-                let View { query, columns, has_filters: own, .. } = &self.views[name];
+            let mut add = |name: &str, of: &str, query: ast::Query| {
+                let View { columns, has_filters: own, .. } = &self.views[of];
                 has_filters |= own;
                 let mut named = named.clone();
                 named.alias.name = Ident::with_quote('"', name);
                 named.alias.columns = columns.iter().map(|name| ast::TableAliasColumnDef { name: name.clone(), data_type: None }).collect();
-                named.query = query.clone();
-                named
-            }));
+                *named.query = query;
+                with.cte_tables.push(named);
+            };
+            let mut copies = random::Copies::new(needed.iter().map(|name| (&name[..], &*self.views[name].query, &self.views[name].tables[..])));
+            for name in &needed {
+                let mut query = (*self.views[name].query).clone();
+                copies.separate(&mut query).into_iter().for_each(|copy| add(&copy.name, copy.of, copy.query));
+                add(name, name, query);
+            }
+            copies.separate(&mut query).into_iter().for_each(|copy| add(&copy.name, copy.of, copy.query));
             let has_own = |name: &String| query.with.iter().flat_map(|with| &with.cte_tables).any(|own| own.alias.name.value.eq_ignore_ascii_case(name));
             if needed.iter().any(has_own) {
                 // Its own names only hide those of views within the query. So these get a `WITH` around it.
@@ -217,7 +226,9 @@ impl Script {
                 None => query.with = Some(with),
             }
         }
-        Statement::of(query, self.zone, has_filters)
+        let statement = Statement::of(query, self.zone, self.seed.get(), has_filters)?;
+        self.seed.set(statement.seed());
+        Ok(statement)
     }
 
     /// The names of all views that something with these tables needs, each of them after those that it uses itself.

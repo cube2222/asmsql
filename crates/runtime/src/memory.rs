@@ -8,7 +8,7 @@ use crate::{
     schedule::Stop,
     sink::{BATCH, Sink},
 };
-use compiler::{ColumnBatch, ColumnType, Expr, OutputColumn, ROWS_PER_STEP, TEXT_SLACK, Text, float_order};
+use compiler::{ColumnBatch, ColumnType, Expr, OutputColumn, PipelineColumn, ROWS_PER_STEP, TEXT_SLACK, Text, float_order};
 use std::{any::Any, ops::Range, ptr::null, slice::from_raw_parts, sync::{Arc, Mutex}};
 
 /// How many rows a thread takes at once. Columns have chunks of this size, so all values of a morsel are next to each other.
@@ -290,6 +290,8 @@ pub struct MemoryTable {
     rows: usize,
     /// How much memory the columns take, including the room for more rows, and their strings.
     bytes: usize,
+    /// Whether there's one more column with the number of each row, which isn't stored. Results of queries don't have that.
+    numbers_rows: bool,
 }
 
 impl MemoryTable {
@@ -307,7 +309,7 @@ impl MemoryTable {
     pub(crate) fn without_rows(outputs: &[usize], all: &[Type]) -> Self {
         let mut columns = vec![None; all.len()];
         outputs.iter().for_each(|number| columns[*number] = Some(MemoryColumn::new(all[*number], 0, std::iter::empty(), std::iter::empty())));
-        MemoryTable { names: vec![], columns, types: all.to_vec(), rows: 0, bytes: 0 }
+        MemoryTable { names: vec![], columns, types: all.to_vec(), rows: 0, bytes: 0, numbers_rows: false }
     }
 
     /// Keeps the strings of rows for as long as the table. They take this many bytes, if they aren't counted elsewhere.
@@ -468,7 +470,7 @@ impl MemoryTable {
         let types = columns.iter().map(|(_, column)| column.ty).collect();
         let (names, columns): (Vec<String>, Vec<Option<MemoryColumn>>) = columns.into_iter().map(|(name, column)| (name, Some(column))).unzip();
         let bytes = columns.iter().flatten().flat_map(|column| &column.chunks).map(Chunk::bytes).sum();
-        MemoryTable { names, columns, types, rows, bytes }
+        MemoryTable { names, columns, types, rows, bytes, numbers_rows: true }
     }
 
     /// The values as constants, if there's just one row. Not if one is NaN, because comparing a column with that constant could skip a part of a
@@ -479,11 +481,11 @@ impl MemoryTable {
             return None;
         }
         let value = |(column, ty): (&Option<MemoryColumn>, &Type)| column.as_ref().map_or(Expr::null(*ty), MemoryColumn::first);
-        Some(self.columns.iter().zip(&self.types).map(value).collect())
+        Some(self.columns.iter().zip(&self.types).map(value).chain(self.numbers_rows.then(|| Expr::constant(0, Type::Int64))).collect())
     }
 
     pub fn schema(&self) -> Schema {
-        Schema::new(&self.names, self.facts())
+        Schema { numbers_rows: self.numbers_rows, ..Schema::new(&self.names, self.facts()) }
     }
 
     pub(crate) fn facts(&self) -> Facts {
@@ -491,7 +493,8 @@ impl MemoryTable {
             Some(column) => Column::new(*ty, Bounds { min: column.min, max: column.max, nullable: column.is_nullable() }),
             None => Column::any(*ty, true),
         };
-        Facts::exact(self.rows, self.types.iter().zip(&self.columns).map(column).collect())
+        let numbers = self.numbers_rows.then(|| Column::new(Type::Int64, Bounds::new(0, self.rows.max(1) as i64 - 1)));
+        Facts::exact(self.rows, self.types.iter().zip(&self.columns).map(column).chain(numbers).collect())
     }
 
     /// The bytes of all values of a column with 64-bit numbers that are never null, in several pieces.
@@ -518,10 +521,18 @@ impl MemoryTable {
     /// Passes on the rows of a morsel, or of a part of one.
     pub(crate) fn run(&self, (number, morsel): (usize, Range<usize>), chosen: Option<&ChosenRows>, columns: &TextKernels, sink: &mut impl Sink, stop: &Stop) -> Result<()> {
         // Results of queries only have the columns that something needs. Reading another one would be about memory that isn't there.
-        let missing = columns.columns.iter().find(|column| !column.is_calculated(columns.columns) && self.columns[column.number].is_none());
+        let read = || columns.columns.iter().filter(|column| !column.is_calculated(columns.columns));
+        let is_number = |column: &PipelineColumn| self.numbers_rows && column.number == self.columns.len();
+        let missing = read().find(|column| !is_number(column) && self.columns[column.number].is_none());
         assert!(missing.is_none(), "{missing:?} isn't in this result");
         let chunk = morsel.start / MORSEL;
-        let stored: Vec<StoredValues> = self.columns.iter().map(|column| column.as_ref().map_or(StoredValues::NONE, |column| column.stored(chunk))).collect();
+        let mut stored: Vec<StoredValues> = self.columns.iter().map(|column| column.as_ref().map_or(StoredValues::NONE, |column| column.stored(chunk))).collect();
+        let mut numbers: Vec<i64> = vec![];
+        if read().any(is_number) {
+            numbers.reserve(MORSEL + ROWS_PER_STEP);
+            numbers.extend((0..MORSEL).map(|row| (chunk * MORSEL + row) as i64));
+            stored.push(StoredValues { values: ColumnBatch { values: numbers.as_ptr().cast(), valid: null() }, width: size_of::<i64>() });
+        }
         run_some(&stored, number, morsel.start - chunk * MORSEL..morsel.end - chunk * MORSEL, chosen, columns, sink, stop)
     }
 }
@@ -619,7 +630,7 @@ mod tests {
             });
             assert_eq!((own[0].map(|[number, _]| number), own_text), (*value, text.as_ref().map(|text| text.clone().into_bytes())), "row {row}");
         }
-        assert!(table.facts().columns.iter().all(|column| column.bounds.nullable));
+        assert!(table.facts().columns[..2].iter().all(|column| column.bounds.nullable));
     }
 
     #[test]

@@ -68,7 +68,7 @@ const KEYS: [[u64; 2]; REGISTERS] = [
     [0xc0ac_29b7_c97c_50dd, 0x3f84_d5b5_b547_0917],
 ];
 
-fn bytes([low, high]: [u64; 2]) -> [u8; 16] {
+pub fn bytes([low, high]: [u64; 2]) -> [u8; 16] {
     (u128::from(high) << 64 | u128::from(low)).to_le_bytes()
 }
 

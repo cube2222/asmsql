@@ -104,6 +104,7 @@ impl Expr {
                 Ok(name) => function(name, values),
                 Err(sign) => format!("{} {sign} {}", values[0].within(column), values[1].within(column)),
             },
+            ExprKind::OfRow { function: RowFunction::Uuid, .. } => "uuid()".into(),
             ExprKind::OfRow { function: of, values } => function(&name_of(of), values),
             ExprKind::Reduced { list, others, reduce } => {
                 let name = |number: usize| match number {
@@ -138,6 +139,9 @@ impl Expr {
             ExprKind::Arithmetic { op: Arithmetic::Subtract, left, right } if right.kind == ExprKind::Constant(i64::MIN) && let ExprKind::Cast(value) = &left.kind && value.ty == Type::UInt64 => of(value),
             ExprKind::Arithmetic { op: Arithmetic::Add, left, right } if right.kind == ExprKind::Constant(i64::MIN) && self.ty == Type::UInt64 => format!("{}::UBIGINT", left.within(column)),
             ExprKind::FloatArithmetic { op: Arithmetic::Angle, left, right } => format!("atan2({}, {})", of(left), of(right)),
+            // The number for a row is made into a float, or the other side of a comparison into such a number.
+            ExprKind::Arithmetic { op: Arithmetic::And, left, .. } if let ExprKind::Random { .. } = left.kind => "random()".into(),
+            ExprKind::FloatArithmetic { op: Arithmetic::Multiply, left, .. } if let ExprKind::Convert(number) = &left.kind && is_random(number) => "random()".into(),
             ExprKind::Arithmetic { op, left, right } | ExprKind::FloatArithmetic { op, left, right } => {
                 let is_float = matches!(self.kind, ExprKind::FloatArithmetic { .. });
                 format!("{} {} {}", left.within(column), sign_of(*op, is_float), right.within(column))
@@ -156,6 +160,7 @@ impl Expr {
             },
             ExprKind::Abs(value) => format!("abs({})", of(value)),
             ExprKind::CountBits(value) => format!("bit_count({})", of(value)),
+            ExprKind::Random { of: value, .. } => format!("random_bits({})", of(value)),
             ExprKind::Hash(values) => function("hash", values),
             ExprKind::OfFloat { function, value } => match function {
                 FloatFunction::Round(digits) => format!("round({}, {digits})", of(value)),
@@ -198,6 +203,7 @@ impl Expr {
         let text = self.sql(column);
         let is_single = match &self.kind {
             ExprKind::Cast(value) | ExprKind::Rest(value) | ExprKind::Parsed { value, .. } | ExprKind::InForm { value, form: NumberForm::Padded(_) } | ExprKind::FloatOrder(value) | ExprKind::FromFloatOrder(value) => return value.within(column),
+            _ if text == "random()" => true,
             ExprKind::Concat(_) | ExprKind::Arithmetic { .. } | ExprKind::FloatArithmetic { .. } | ExprKind::Compare { .. } | ExprKind::In { .. } | ExprKind::And(_) | ExprKind::Or(_) | ExprKind::Not(_) | ExprKind::IsNull(_) | ExprKind::InZone { .. } => false,
             ExprKind::OfText { function, .. } => !matches!(function, TextFunction::Equals(_) | TextFunction::Within(_) | TextFunction::In(_) | TextFunction::Like(_) | TextFunction::Regex(_)),
             ExprKind::OfRow { function, .. } => !matches!(function, RowFunction::Like(_) | RowFunction::List { kind: ListRow::Any(_) | ListRow::Concat, .. }),
@@ -380,6 +386,11 @@ pub fn all_to_sql<'a>(conditions: impl IntoIterator<Item = &'a Expr>, column: Na
 }
 
 /// The name in our code, such as `reverse` for `Reverse`, and `list_length` for `ListLength`.
+/// Whether it's the number that a `random()` is made from.
+fn is_random(expr: &Expr) -> bool {
+    matches!(&expr.kind, ExprKind::Arithmetic { op: Arithmetic::And, left, .. } if matches!(left.kind, ExprKind::Random { .. }))
+}
+
 fn name_of(function: &impl std::fmt::Debug) -> String {
     let debug = format!("{function:?}");
     let name: String = debug.chars().take_while(|char| char.is_alphanumeric()).collect();
@@ -405,6 +416,8 @@ fn constant(number: i64, ty: Type) -> String {
 /// One that's compared with a value. For floats, it stands for their order.
 fn constant_next_to(number: i64, value: &Expr) -> String {
     match &value.kind {
+        // Without the digits that only come from rounding.
+        _ if is_random(value) => format!("{:.12}", number as f64 / (1_i64 << f64::MANTISSA_DIGITS) as f64).trim_end_matches('0').trim_end_matches('.').into(),
         ExprKind::FloatOrder(float) => constant(from_float_order(number, float.ty.stored()), float.ty),
         _ => constant(number, value.ty),
     }

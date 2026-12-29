@@ -12,7 +12,7 @@ use super::{
     find::{self, Needle, PartNumber, longest_replaced},
     distance, divisor, intervals, json::JsonChange, length, list::{self, ListRow}, pad,
     substring::{branch_if_not_ascii, part, walk},
-    translate,
+    translate, uuid,
 };
 use crate::{Bounds, ColumnType, IntervalKind, Type, large::{self, LargeFunction}};
 use backend::{Builder, Cond, Function, P, Val, Var, X};
@@ -53,6 +53,8 @@ pub enum RowFunction {
     Gcd,
     /// How many characters are different between two texts, see [`distance`].
     Levenshtein,
+    /// 128 random bits as [text](uuid).
+    Uuid,
 }
 
 /// What a null among the values means.
@@ -167,7 +169,7 @@ impl RowFunction {
             RowFunction::Position | RowFunction::Split | RowFunction::Extreme { .. } | RowFunction::Levenshtein => 2,
             RowFunction::Replace | RowFunction::Translate => 3,
             RowFunction::Like(like) => 1 + like.pieces(),
-            RowFunction::Interval | RowFunction::Gcd => 0,
+            RowFunction::Interval | RowFunction::Gcd | RowFunction::Uuid => 0,
             RowFunction::Regex(regex) => regex.texts(),
             RowFunction::List { of, kind } => kind.texts(of),
             RowFunction::Large(function) => function.large as usize,
@@ -179,7 +181,7 @@ impl RowFunction {
     pub fn numbers(self) -> usize {
         match self {
             RowFunction::Interval => 3,
-            RowFunction::Substring | RowFunction::Gcd => 2,
+            RowFunction::Substring | RowFunction::Gcd | RowFunction::Uuid => 2,
             RowFunction::Start | RowFunction::Repeat | RowFunction::Split => 1,
             RowFunction::Position | RowFunction::Replace | RowFunction::Translate | RowFunction::Extreme { .. } | RowFunction::Like(_) | RowFunction::Regex(_) | RowFunction::Json(_) | RowFunction::Levenshtein => 0,
             RowFunction::List { of, kind } => kind.numbers(of),
@@ -238,6 +240,7 @@ impl RowFunction {
             RowFunction::List { of, kind } => kind.work_size(of, values, rows.len()),
             RowFunction::Large(function) if function.ty().is_text() => rows.len() * function.longest() + NEW_TEXT_SLACK,
             RowFunction::Interval => rows.len() * intervals::LONG + NEW_TEXT_SLACK,
+            RowFunction::Uuid => rows.len() * uuid::LEN + NEW_TEXT_SLACK,
             RowFunction::Json(change) => rows.map(|row| unsafe { longest_changed(change, row) }).sum::<usize>() + NEW_TEXT_SLACK,
             _ => 0,
         }
@@ -304,6 +307,7 @@ impl RowFunction {
             RowFunction::Regex(regex) => TextFunction::Regex(regex.regex(&texts[1..]).expect("it isn't broken").into()).apply_text(texts[0]),
             RowFunction::Large(function) => function.apply_text(&large_values(texts, numbers)),
             RowFunction::Interval => intervals::simple_pack([numbers[0], numbers[1], numbers[2]]),
+            RowFunction::Uuid => uuid::simple([numbers[0], numbers[1]]),
             RowFunction::Json(change) => change.apply(texts),
             RowFunction::Position | RowFunction::Like(_) | RowFunction::Gcd | RowFunction::Levenshtein => unreachable!("the result is a number"),
         }
@@ -318,7 +322,7 @@ impl RowFunction {
             RowFunction::Replace => TextFunction::Replace(Replace::new(texts[0]?, texts[1]?)),
             RowFunction::Translate => TextFunction::Translate(Translate::new(texts[0]?, texts[1]?)),
             RowFunction::Split => TextFunction::Split { delimiter: ConstantText::new(texts[0]?), number: numbers[0] },
-            RowFunction::Extreme { .. } | RowFunction::Large(_) | RowFunction::Json(_) | RowFunction::Interval | RowFunction::Gcd | RowFunction::Levenshtein | RowFunction::Start => return None,
+            RowFunction::Extreme { .. } | RowFunction::Large(_) | RowFunction::Json(_) | RowFunction::Interval | RowFunction::Gcd | RowFunction::Levenshtein | RowFunction::Uuid | RowFunction::Start => return None,
             RowFunction::Like(like) => TextFunction::like(like.constant(&texts.iter().copied().collect::<Option<Vec<_>>>()?)),
             RowFunction::Regex(regex) => TextFunction::Regex(regex.regex(&texts.iter().copied().collect::<Option<Vec<_>>>()?).ok()?.into()),
             RowFunction::List { of, kind } => TextFunction::List(kind.with_constants(of, texts, numbers)?),
@@ -421,6 +425,7 @@ impl RowFunction {
             }
             RowFunction::List { of, kind } => kind.emit_text(f, of, texts, numbers, strings),
             RowFunction::Interval => intervals::pack(f, [numbers[0], numbers[1], numbers[2]], strings),
+            RowFunction::Uuid => uuid::emit(f, [numbers[0], numbers[1]], strings),
             RowFunction::Position | RowFunction::Like(_) | RowFunction::Regex(_) | RowFunction::Large(_) | RowFunction::Json(_) | RowFunction::Gcd | RowFunction::Levenshtein => {
                 unreachable!("the result is a number, or it has a kernel of its own, or none")
             }

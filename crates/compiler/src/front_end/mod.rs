@@ -26,6 +26,7 @@ mod numbers;
 mod outside;
 mod pairs;
 mod quantiles;
+mod random;
 mod recursion;
 mod running_texts;
 mod script;
@@ -96,6 +97,8 @@ struct Columns {
     unsupported: Vec<UnsupportedColumn>,
     /// Those that can only be used by their names, and aren't a part of `*`. Any other column with the same name comes first.
     hidden: Vec<Output>,
+    /// A number that no other row has, if something needs it, see [`random`].
+    row: Option<Expr>,
 }
 
 impl<'a> Clauses<'a> {

@@ -23,7 +23,7 @@ use super::{
     recursion::{self, Round},
     star::Expanded,
     tables::{Found, Inputs, inner},
-    json, outputs_of, types, unnest, unsupported, walk::walk,
+    json, outputs_of, random, types, unnest, unsupported, walk::walk,
 };
 use crate::{BestMatch, Comparison, Error, Expr, ExprKind, Facts, First, JoinKind, JoinTree, Known, Named, Origin, Plan, Query, Result, Schema, SortKey, SubqueryId, Type, Wanted, Zone};
 use sqlparser::{
@@ -320,7 +320,7 @@ impl Context<'_> {
             return Ok(None);
         }
         let so_far = self.so_far();
-        let outer = Direct(RefCell::new(scope));
+        let outer = Direct::new(scope, look);
         let around = Around { context: self, named: &clauses.named, outer: Some(&outer), level: None, filters: &clauses.early_filters() };
         let tables = clauses.tables(None, inputs, around)?;
         if tables.tree.tables().is_empty() {
@@ -449,7 +449,7 @@ impl Joining<'_, '_> {
         let Joining { context, level, look, clauses, .. } = *self;
         // Groups get some values of the outer rows only once they're needed. That adds inputs, so it has to happen before this adds its own.
         look.outer.iter().try_for_each(|used| scope.column(&seen_from_outside(&used.name)).map(|_| ()))?;
-        let outer = Direct(RefCell::new(scope));
+        let outer = Direct::new(scope, look);
         let around = Around { context, named: &clauses.named, outer: Some(&outer), level: None, filters: &clauses.early_filters() };
         let mut inputs = level.next_inputs();
         let mut tables = clauses.tables(None, &mut inputs, around)?;
@@ -616,6 +616,15 @@ impl<'b, 'a: 'b> Scope<'b> for OnlyGroup<'_, 'a, 'b> {
     fn results(&mut self) -> Option<&mut Results<'b>> {
         Some(&mut self.results)
     }
+
+    fn rows(&mut self) -> Result<Vec<Expr>> {
+        // There's one for each of the outer ones.
+        Ok(vec![random::any_row(&mut *self.outer)?])
+    }
+
+    fn outer_row(&mut self) -> Result<Option<Expr>> {
+        Ok(None)
+    }
 }
 
 // ---- What's known about a subquery before it's joined ----
@@ -747,11 +756,24 @@ impl Outer for Recorder<'_, '_> {
 }
 
 /// Uses the columns of the query around it as they are, because both are joined.
-struct Direct<'s, 'a>(RefCell<&'s mut dyn Scope<'a>>);
+struct Direct<'s, 'a> {
+    scope: RefCell<&'s mut dyn Scope<'a>>,
+    /// Whether it needs to know which row that is.
+    uses_row: bool,
+}
+
+impl<'s, 'a> Direct<'s, 'a> {
+    fn new(scope: &'s mut dyn Scope<'a>, look: &Look) -> Self {
+        Direct { scope: RefCell::new(scope), uses_row: look.outer.iter().any(|used| random::is_row(&used.name)) }
+    }
+}
 
 impl Outer for Direct<'_, '_> {
     fn column(&self, name: &ast::Expr) -> Result<Expr> {
-        let mut scope = self.0.borrow_mut();
+        if random::is_row(name) && !self.uses_row {
+            return Err(Error::UnknownColumn(name.to_string()));
+        }
+        let mut scope = self.scope.borrow_mut();
         let outside = name_outside(name, scope.around().context)?;
         known(name, scope.column(&outside)?)
     }
@@ -778,6 +800,10 @@ pub struct Further<'a> {
 
 impl Outer for Further<'_> {
     fn column(&self, name: &ast::Expr) -> Result<Expr> {
+        if random::is_row(name) {
+            // The rows of the subquery that it's in have that already.
+            return Err(Error::UnknownColumn(name.to_string()));
+        }
         self.outer.column(&name_outside(name, self.context)?)
     }
 
@@ -867,6 +893,8 @@ pub struct Context<'a> {
     known: &'a Known,
     /// What `now()` returns.
     pub now: i64,
+    /// What random numbers are made from.
+    pub seed: i64,
     /// The time zone of the session.
     pub zone: Zone,
     /// Whether there's still a `COLUMNS` in it.
@@ -949,8 +977,8 @@ pub struct EarlyFilter<'a> {
 }
 
 impl<'a> Context<'a> {
-    pub fn new(names: &'a [String], schemas: &'a [Schema], known: &'a Known, (now, zone): (i64, Zone), has_columns: bool) -> Self {
-        Context { names, schemas, known, now, zone, has_columns, is_about_columns: Cell::new(false), state: RefCell::default() }
+    pub fn new(names: &'a [String], schemas: &'a [Schema], known: &'a Known, (now, zone): (i64, Zone), seed: i64, has_columns: bool) -> Self {
+        Context { names, schemas, known, now, seed, zone, has_columns, is_about_columns: Cell::new(false), state: RefCell::default() }
     }
 
     /// All queries that were made, and those that have to run first.
@@ -1102,7 +1130,7 @@ impl<'a> Context<'a> {
             && !clauses.has_subqueries()
             && clauses.from.is_inner()
         {
-            let (columns, tree, _) = clauses.columns_of_rows(&mut inputs, self, Some(&Direct(RefCell::new(scope))))?;
+            let (columns, tree, _) = clauses.columns_of_rows(&mut inputs, self, Some(&Direct::new(scope, &look)))?;
             return Ok((inputs, columns, tree, None, None));
         }
         if can_be_best
@@ -1127,10 +1155,10 @@ impl<'a> Context<'a> {
     fn joined_with(&self, query: &ast::Query, body: &Body, values: Values, exprs: Vec<Expr>, inputs: &mut Inputs) -> Result<(Columns, JoinTree, Expr)> {
         let query = self.for_values(query, body, &values)?;
         let schema = query.schema();
-        let (Columns { supported: mut columns, unsupported, hidden }, tree) = inputs.add_table(Origin::Query(self.add(query)), schema);
+        let (Columns { supported: mut columns, unsupported, hidden, row }, tree) = inputs.add_table(Origin::Query(self.add(query)), schema);
         let own = columns.split_off(columns.len() - exprs.len());
         let on = exprs.into_iter().zip(own).enumerate().map(|(number, (expr, own))| values.is_same(number, expr, own.expr)).reduce(types::and);
-        Ok((Columns { supported: columns, unsupported, hidden }, tree, on.expect("it depends on something")))
+        Ok((Columns { supported: columns, unsupported, hidden, row }, tree, on.expect("it depends on something")))
     }
 
     /// A subquery for each of some values, which are the last columns of its result.
@@ -1162,7 +1190,11 @@ impl<'a> Context<'a> {
         if let Some(look) = self.state.borrow().looks.get(&id(query)) {
             return Ok(look.clone());
         }
-        let (outer, resolved) = self.names_used(scope, |recorder| body.resolve(self, Some(recorder)))?;
+        let (mut outer, resolved) = self.names_used(scope, |recorder| body.resolve(self, Some(recorder)))?;
+        if outer.iter().all(|used| random::is_row(&used.name)) {
+            // As in the other engines, a subquery like `(SELECT random())` only runs once if there's nothing else that depends on the row.
+            outer.clear();
+        }
         let (names, types) = resolved.result().into_iter().unzip();
         let look = Look { outer, types, names, unnests: if unnest::is_in(query) { Unnests::Somewhere } else { Unnests::Never }, results: vec![] };
         let look = Rc::new(if let Body::Select(clauses) = body { look.with_results(clauses) } else { look });

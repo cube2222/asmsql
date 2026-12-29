@@ -8,7 +8,7 @@
 //! the whole statement is resolved again. There's one mark for each query that it's further out. For the subquery, it's then a name like
 //! the one of a column.
 
-use super::{as_of, expression::{is_aggregate, is_grouping}, subqueries::Context, unsupported, walk::{walk, walk_mut}};
+use super::{as_of, expression::{is_aggregate, is_grouping}, random, subqueries::Context, unsupported, walk::{walk, walk_mut}};
 use crate::{Error, Result};
 use sqlparser::{
     ast::{self, Ident, ObjectNamePart, SetExpr, Visitor, VisitorMut},
@@ -93,7 +93,7 @@ pub fn mark(query: &mut ast::Query, at: Location) {
 
 /// For texts that people see.
 pub fn without_marks(text: String) -> String {
-    as_of::without_marks(text.replace(&format!("{MARK}."), ""))
+    random::without_numbers(as_of::without_marks(text.replace(&format!("{MARK}."), "")))
 }
 
 /// The queries on both sides of a `UNION` are as far in as all of it.
@@ -159,8 +159,9 @@ pub fn names(expr: &ast::Expr) -> Vec<ast::Expr> {
         }
 
         fn pre_visit_expr(&mut self, expr: &ast::Expr) -> ControlFlow<()> {
-            if self.within == 0 && is_name(expr) {
-                self.found.push(expr.clone());
+            if self.within == 0 {
+                // Without that, a random number would look like something that only depends on the columns in it.
+                self.found.extend(if random::is_numbered(expr) { Some(random::name_of_row()) } else { is_name(expr).then(|| expr.clone()) });
             }
             self.within += matches!(expr, ast::Expr::Function(_) if is_name(expr)) as usize;
             ControlFlow::Continue(())

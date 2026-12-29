@@ -633,6 +633,15 @@ fn common_divisors() {
     }
 }
 
+#[test]
+fn uuids() {
+    let mut random = Random(23);
+    for round in 0..100 {
+        let rows: Vec<Row> = (0..40).map(|_| Row { texts: vec![], numbers: vec![random.next() as i64, random.next() as i64], present: vec![] }).collect();
+        check_rows(RowFunction::Uuid, &rows, round % 4 == 0, &mut random, &|row| Some(applied(RowFunction::Uuid, row)));
+    }
+}
+
 /// Characters that are often in these texts, and sometimes others.
 fn characters(texts: &[Vec<u8>], random: &mut Random) -> String {
     let there: Vec<char> = texts.iter().flat_map(|text| String::from_utf8(text.clone()).unwrap().chars().collect::<Vec<_>>()).collect();

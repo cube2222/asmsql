@@ -75,6 +75,9 @@ pub enum ExprKind {
     Abs(Box<Expr>),
     /// How many of the 64 bits of a whole number are 1.
     CountBits(Box<Expr>),
+    /// 64 random bits, which only depend on a whole number and this key. For [`random()`](crate::random_bits), that's the number of the row, so that all copies of an expression
+    /// have the same value.
+    Random { of: Box<Expr>, key: i64 },
     /// Of two floats that have its type.
     FloatArithmetic { op: Arithmetic, left: Box<Expr>, right: Box<Expr> },
     /// A number that's always the same for the same values, and hardly ever for others. It has 64 bits. None of the values can be null.
@@ -647,6 +650,11 @@ impl Expr {
         Expr { ty: Type::Int32, kind: ExprKind::CountBits(Box::new(self)) }
     }
 
+    /// See [`ExprKind::Random`].
+    pub fn random(self, key: i64) -> Expr {
+        Expr { ty: Type::Int64, kind: ExprKind::Random { of: Box::new(self), key } }
+    }
+
     pub fn of_float(function: FloatFunction, value: Expr) -> Expr {
         Expr { ty: value.ty, kind: ExprKind::OfFloat { function, value: Box::new(value) } }
     }
@@ -703,7 +711,7 @@ impl Expr {
             ExprKind::Arithmetic { left, right, .. } | ExprKind::Compare { left, right, .. } | ExprKind::Extreme { left, right, .. } => vec![left, right],
             ExprKind::Parsed { value, error } => vec![value, error],
             ExprKind::FloatArithmetic { left, right, .. } => vec![left, right],
-            ExprKind::Convert(value) | ExprKind::OfDate { value, .. } | ExprKind::InZone { value, .. } | ExprKind::Abs(value) | ExprKind::CountBits(value) | ExprKind::OfFloat { value, .. } => vec![value],
+            ExprKind::Convert(value) | ExprKind::OfDate { value, .. } | ExprKind::InZone { value, .. } | ExprKind::Abs(value) | ExprKind::CountBits(value) | ExprKind::Random { of: value, .. } | ExprKind::OfFloat { value, .. } => vec![value],
             ExprKind::Cast(value) | ExprKind::FloatOrder(value) | ExprKind::Not(value) | ExprKind::IsNull(value) => vec![value],
             ExprKind::In { value, .. } | ExprKind::FromFloatOrder(value) | ExprKind::Rest(value) | ExprKind::OfText { value, .. } | ExprKind::InForm { value, .. } => vec![value],
             ExprKind::EachValue { list, others, .. } | ExprKind::Reduced { list, others, .. } => [&**list].into_iter().chain(others).collect(),
@@ -739,6 +747,7 @@ impl Expr {
             ExprKind::Convert(value) => ExprKind::Convert(change(value)),
             ExprKind::Abs(value) => ExprKind::Abs(change(value)),
             ExprKind::CountBits(value) => ExprKind::CountBits(change(value)),
+            ExprKind::Random { of, key } => ExprKind::Random { of: change(of), key: *key },
             ExprKind::OfDate { function, value } => ExprKind::OfDate { function: *function, value: change(value) },
             ExprKind::InZone { function, value } => ExprKind::InZone { function: *function, value: change(value) },
             ExprKind::FloatOrder(value) => ExprKind::FloatOrder(change(value)),
@@ -806,6 +815,7 @@ impl Expr {
             ExprKind::Arithmetic { op, left, right } => Bounds { nullable, ..op.results(bounds[0].of(left.ty), bounds[1].of(right.ty)).within(self.ty.limits()) },
             ExprKind::Abs(value) => Bounds { nullable, ..bounds[0].of(value.ty).abs().within(self.ty.limits()) },
             ExprKind::CountBits(_) => Bounds { nullable, ..Bounds::new(0, 64) },
+            ExprKind::Random { .. } => Bounds { nullable, ..Bounds::ANY },
             ExprKind::Cast(value) => Bounds { nullable, ..bounds[0].of(value.ty).within(self.ty.limits()) },
             ExprKind::OfDate { function, .. } => Bounds { nullable, ..Exact::from(function.bounds(bounds[0])).within(self.ty.limits()) },
             ExprKind::InZone { function, .. } => Bounds { nullable, ..function.bounds(bounds[0]).within(self.ty.limits()) },

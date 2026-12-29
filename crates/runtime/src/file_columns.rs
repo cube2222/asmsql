@@ -10,6 +10,8 @@
 //!
 //! A function of such a text, such as `split_part(filename, '/', 2)`, is only calculated once for each part of a file that a thread reads, and files that don't pass a filter are never
 //! read. If that's clear before anything runs, they aren't even [opened](crate::Engine).
+//!
+//! After them, there's one more column with a number for each row that no other one of the table has, see [`first_number`].
 
 use crate::{
     Result,
@@ -33,6 +35,20 @@ struct Folder {
     name: String,
     /// Whole numbers, dates or text.
     ty: Type,
+}
+
+/// How many bits are for the place of a row in its file.
+const BITS_IN_FILE: u32 = 40;
+
+/// What the numbers of the rows in a file start with. What's added to it says where a row is in there. That can be anything that only this row has, for example where its
+/// line starts.
+pub fn first_number(file: usize) -> i64 {
+    (file as i64) << BITS_IN_FILE
+}
+
+/// The column with these numbers. The last file has this many places.
+pub fn row_numbers(files: usize, places: usize) -> Column {
+    Column::new(Type::Int64, Bounds::new(0, first_number(files.max(1) - 1) + places.clamp(1, 1 << BITS_IN_FILE) as i64 - 1))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -160,15 +176,26 @@ impl FileColumns {
         self.has_name.then(|| FILE_NAME.into()).into_iter().collect()
     }
 
+    /// Whether it isn't a column of the files.
     pub fn has(&self, column: usize) -> bool {
         column >= self.first
     }
 
-    pub fn type_of(&self, column: usize) -> Type {
-        self.folders.0.get(column - self.first).map_or(Type::Text, |folder| folder.ty)
+    /// Whether it's the one that numbers the rows.
+    pub fn numbers_rows(&self, column: usize) -> bool {
+        column == self.first + self.folders.0.len() + self.has_name as usize
     }
 
-    /// What's known about each of them.
+    fn is_same_for_file(&self, column: usize) -> bool {
+        self.has(column) && !self.numbers_rows(column)
+    }
+
+    pub fn type_of(&self, column: usize) -> Type {
+        let other = if self.numbers_rows(column) { Type::Int64 } else { Type::Text };
+        self.folders.0.get(column - self.first).map_or(other, |folder| folder.ty)
+    }
+
+    /// What's known about each of them, without the numbers of the rows.
     pub fn facts(&self) -> impl Iterator<Item = Column> {
         (0..self.folders.0.len() + self.has_name as usize).map(|number| {
             let ty = self.type_of(self.first + number);
@@ -190,9 +217,9 @@ impl FileColumns {
         if let Some(Value::Number(number)) = self.value(file, column) { Some((*number, *number)) } else { None }
     }
 
-    /// Whether a condition can be true for the rows of a file. If it can, it's true for all of them.
+    /// Whether a condition can be true for the rows of a file.
     pub fn can_match(&self, file: usize, condition: &Condition) -> bool {
-        self.bounds(file, condition.column).is_some_and(|(min, max)| condition.can_hold(min, max))
+        !self.is_same_for_file(condition.column) || self.bounds(file, condition.column).is_some_and(|(min, max)| condition.can_hold(min, max))
     }
 
     /// The same for the keys of another table.
@@ -202,10 +229,10 @@ impl FileColumns {
 
     /// For each file, whether a scan can need some of its rows.
     pub fn needed_files(&self, scan: &Scan) -> Vec<bool> {
-        let conditions: Vec<_> = scan.conditions.iter().filter(|condition| self.has(condition.column)).collect();
-        let key_conditions: Vec<_> = scan.key_conditions.iter().filter(|condition| self.has(condition.column)).collect();
-        let text_conditions: Vec<_> = scan.text_conditions.iter().filter(|condition| self.has(condition.column)).collect();
-        let filters: Vec<_> = scan.about_texts.iter().filter(|(column, _)| self.has(*column)).collect();
+        let conditions: Vec<_> = scan.conditions.iter().filter(|condition| self.is_same_for_file(condition.column)).collect();
+        let key_conditions: Vec<_> = scan.key_conditions.iter().filter(|condition| self.is_same_for_file(condition.column)).collect();
+        let text_conditions: Vec<_> = scan.text_conditions.iter().filter(|condition| self.is_same_for_file(condition.column)).collect();
+        let filters: Vec<_> = scan.about_texts.iter().filter(|(column, _)| self.is_same_for_file(*column)).collect();
         let text = |file: usize, column: usize| if let Some(Value::Text(text)) = self.value(file, column) { Some(&text[..]) } else { None };
         let is_needed = |file: usize| {
             conditions.iter().all(|condition| self.can_match(file, condition))
@@ -220,6 +247,7 @@ impl FileColumns {
     pub fn extremes(&self, file: usize, column: &ExtremeColumn, rows: usize) -> Option<[Option<i64>; 2]> {
         match *column {
             ExtremeColumn::Rows => None,
+            ExtremeColumn::Present(number) | ExtremeColumn::Values(number) if self.numbers_rows(number) => None,
             ExtremeColumn::Present(number) => Some([Some(if self.value(file, number).is_some() { rows as i64 } else { 0 }), Some(0)]),
             ExtremeColumn::Values(number) => match self.value(file, number) {
                 None => Some([None; 2]),
@@ -231,6 +259,9 @@ impl FileColumns {
 
     /// How the best and the worst rows of a file can start by a key. These aren't the same, because the first word can also have a part of the next key.
     pub fn first_by<'a>(&'a self, file: usize, key: &FirstKey) -> [(u64, Option<&'a [u8]>); 2] {
+        if self.numbers_rows(key.column) {
+            return [(0, None), (u64::MAX, None)];
+        }
         let value = self.value(file, key.column);
         if key.text.is_some() {
             let text = if let Some(Value::Text(text)) = value { Some([Some(&text[..]); 2]) } else { None };

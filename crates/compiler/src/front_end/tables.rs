@@ -18,6 +18,7 @@ use super::{
     level::Level,
     numbers::{Unnests, values_of},
     outside::{self, is_name, names, seen_from_outside},
+    random,
     recursion::{self, Named, NamedRows, RoundOf},
     star::{Listed, Star},
     subqueries::{self, Around, Context, EarlyFilter, FromValues, Further, Outer, Part, Values},
@@ -826,7 +827,7 @@ impl<'a> Source<'a> {
             TableFactor::Derived { lateral, subquery, alias, .. } => (format!("{}({subquery})", if *lateral { "LATERAL " } else { "" }), alias),
             TableFactor::NestedJoin { table_with_joins, alias } => (format!("({table_with_joins})"), alias),
             // These are all of its parts.
-            TableFactor::UNNEST { alias, array_exprs: _, with_ordinality: _, with_offset: false, with_offset_alias: _ } => (String::new(), alias),
+            TableFactor::UNNEST { alias, array_exprs: _, with_ordinality: _, with_offset: _, with_offset_alias: _ } => (String::new(), alias),
             _ => return unsupported(table),
         };
         // There can be many other parts, which would be in the text.
@@ -858,9 +859,9 @@ impl<'a> Source<'a> {
                     None => (SourceKind::Table(&own.value), TableName::Table(own.value.clone())),
                 }
             }
-            TableFactor::UNNEST { array_exprs, with_ordinality, with_offset_alias: function, .. } => {
+            TableFactor::UNNEST { array_exprs, with_ordinality, with_offset, with_offset_alias: function, .. } => {
                 let function = function.as_ref().map(|name| &name.value[..]);
-                (SourceKind::Unnest(Unnest { lists: array_exprs, function, has_place: *with_ordinality }), TableName::Alias(function.unwrap_or("unnest").into()))
+                (SourceKind::Unnest(Unnest::new(array_exprs, function, *with_ordinality, *with_offset)), TableName::Alias(function.unwrap_or("unnest").into()))
             }
             _ => unreachable!("the others aren't supported"),
         };
@@ -936,7 +937,8 @@ impl<'a> Source<'a> {
                     return Ok(tables);
                 }
                 // With a name for all of them, those that they had aren't there anymore.
-                (tables.scope(around).all(&Star::default())?, tables.tree, tables.open)
+                let row = random::row(&mut tables.scope(around)).ok();
+                (Columns { row, ..tables.scope(around).all(&Star::default())? }, tables.tree, tables.open)
             }
         };
         Ok(Tables { open, ..self.named(columns, tree)? })
@@ -963,7 +965,7 @@ impl<'a> Source<'a> {
             return unsupported("a subquery within brackets in `FROM` that uses the tables before it, and also the query around it");
         }
         let level = if is_part { Level::of_part(inputs, left.tree.clone()) } else { Level::new(std::mem::take(inputs), left.tree.clone()) }.with_numbers_of(around.outer);
-        let can_be_best = can_be_best && names.iter().all(|name| left.scope(around).has(name));
+        let can_be_best = can_be_best && names.iter().all(|name| left.scope(around).has(name) || random::is_row(name));
         let (more, columns, tree, on, best) = context.lateral(query, body, [can_merge, can_be_best], &level, left.early_filter(filters, around)?, &mut left.scope(around))?;
         let (own, left_tree) = level.into_parts();
         *inputs = own;
@@ -1043,6 +1045,9 @@ impl<'a> Source<'a> {
         let (keys, supported) = columns.supported.into_iter().partition(|column| column.name.starts_with(kept_order::KEY));
         columns.supported = supported;
         columns.hidden.extend(keys);
+        if let Some(number) = columns.supported.iter().position(|column| column.name == random::ROW) {
+            columns.row = Some(columns.supported.remove(number).expr);
+        }
         if let (SourceKind::Unnest(unnest), TableName::Alias(name)) = (&self.of, &self.name) && let Some(first) = columns.supported.first() {
             let others = unnest.other_names(name).into_iter().filter(|name| *name != first.name).map(|name| Output { name: name.into(), ..first.clone() });
             columns.hidden.extend(others);
@@ -1088,7 +1093,7 @@ pub struct Inputs {
 impl Inputs {
     /// Returns its columns, and a tree with nothing else.
     pub fn add_table(&mut self, origin: Origin, schema: Schema) -> (Columns, JoinTree) {
-        let Schema { facts, names, composite, mut unsupported, folders, hidden } = schema;
+        let Schema { facts, names, composite, mut unsupported, folders, hidden, numbers_rows } = schema;
         let types: Vec<Type> = facts.columns.iter().map(|column| column.ty).collect();
         let (input, columns) = self.add(JoinInput::Table { origin, facts, keeps_order: false });
         let (count, from_folders) = (names.len(), folders.len());
@@ -1099,6 +1104,7 @@ impl Inputs {
             Output { expr, name }
         };
         let mut supported: Vec<Output> = names.into_iter().chain(folders).chain(hidden).enumerate().map(column).collect();
+        let row = numbers_rows.then(next);
         let hidden = supported.split_off(count + from_folders);
         for folder in supported.split_off(count) {
             let is_same = |name: &str| name.eq_ignore_ascii_case(&folder.name);
@@ -1108,7 +1114,7 @@ impl Inputs {
                 None => supported.push(folder),
             }
         }
-        (Columns { supported, unsupported, hidden }, JoinTree::Table(input))
+        (Columns { supported, unsupported, hidden, row }, JoinTree::Table(input))
     }
 
     /// A single row without columns.
@@ -1418,7 +1424,7 @@ impl Tables {
 
     /// What the names of all columns stand for.
     fn exprs_mut(&mut self) -> impl Iterator<Item = &mut Expr> {
-        self.tables.iter_mut().flat_map(|table| table.columns.supported.iter_mut().chain(&mut table.columns.hidden).map(|column| &mut column.expr).chain(table.shown.values_mut()))
+        self.tables.iter_mut().flat_map(|table| table.columns.supported.iter_mut().chain(&mut table.columns.hidden).map(|column| &mut column.expr).chain(&mut table.columns.row).chain(table.shown.values_mut()))
     }
 
     /// An outer join may not find a match for these. Then all of their columns are null, whatever they're calculated from.
@@ -1448,6 +1454,9 @@ impl<'a> Scope<'a> for TableScope<'a> {
     }
 
     fn column(&mut self, expr: &ast::Expr) -> Result<Option<Expr>> {
+        if random::is_row(expr) {
+            return random::any_row(self).map(Some);
+        }
         let own = match expr {
             ast::Expr::Identifier(name) => self.named(name),
             ast::Expr::CompoundIdentifier(names) => match self.with_fields(names)? {
@@ -1481,13 +1490,13 @@ impl<'a> Scope<'a> for TableScope<'a> {
             star.check(&names)?;
             supported.retain(|column| star.has(&TableName::None, &column.name));
             unsupported.retain(|column| star.has(&TableName::None, &column.name));
-            return Ok(Columns { supported, unsupported, hidden: vec![] });
+            return Ok(Columns { supported, unsupported, ..Columns::default() });
         }
         let tables = self.tables_of(star)?;
         let has = |of: &Table, name: &str| star.has(&of.name, name);
         let supported = tables.iter().flat_map(|of| of.shown_columns(star).map(|(column, expr)| Output { expr: expr.clone(), name: column.name.clone() }).filter(|column| has(of, &column.name)));
         let unsupported = tables.iter().flat_map(|of| of.columns.unsupported.iter().filter(|column| has(of, &column.name)).cloned());
-        Ok(Columns { supported: supported.collect(), unsupported: unsupported.collect(), hidden: vec![] })
+        Ok(Columns { supported: supported.collect(), unsupported: unsupported.collect(), ..Columns::default() })
     }
 
     fn row(&self, name: &Ident) -> Option<Columns> {
@@ -1496,6 +1505,14 @@ impl<'a> Scope<'a> for TableScope<'a> {
 
     fn results(&mut self) -> Option<&mut Results<'a>> {
         Some(&mut self.results)
+    }
+
+    fn rows(&mut self) -> Result<Vec<Expr>> {
+        let of_table = |Table { columns, .. }: &Table| match &columns.row {
+            Some(row) => Ok(vec![row.clone()]),
+            None => random::number_for(columns.supported.iter().map(|column| column.expr.clone()).collect()),
+        };
+        Ok(self.tables.iter().map(of_table).collect::<Result<Vec<_>>>()?.concat())
     }
 }
 

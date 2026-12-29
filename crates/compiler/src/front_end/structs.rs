@@ -248,7 +248,7 @@ pub fn as_columns(value: Expr) -> Columns {
         Output { expr, name }
     });
     let unsupported = of.unsupported.iter().map(|(name, reason)| UnsupportedColumn { name: name.clone(), reason: reason.clone() }).collect();
-    Columns { supported: supported.collect(), unsupported, hidden: vec![] }
+    Columns { supported: supported.collect(), unsupported, ..Columns::default() }
 }
 
 /// The same for the structs in it as well, up to this many levels.

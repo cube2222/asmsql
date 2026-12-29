@@ -348,6 +348,15 @@ impl<'a> Scope<'a> for LambdaScope<'_, 'a> {
     fn results(&mut self) -> Option<&mut Results<'a>> {
         self.outer.results()
     }
+
+    fn rows(&mut self) -> Result<Vec<Expr>> {
+        // The last argument is always the place of the value.
+        Ok(self.outer.rows()?.into_iter().chain(self.arguments.last().cloned()).collect())
+    }
+
+    fn outer_row(&mut self) -> Result<Option<Expr>> {
+        self.outer.outer_row()
+    }
 }
 
 // ---- Parsing ----

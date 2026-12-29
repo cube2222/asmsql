@@ -1,6 +1,6 @@
 //! Parses SQL, and finds out what's in there before anything is known about the tables.
 
-use super::{Clauses, array_of, as_of, depth::{self, Balance, DEEPEST, DEEPEST_FOR_PARSER}, json_table, kept_order, lambda, outside, script::{Command, commands}, star, structs, subqueries::{Carried, Change, Context, id}, unnest, unsupported, walk::{walk, walk_mut}, windows};
+use super::{Clauses, array_of, as_of, depth::{self, Balance, DEEPEST, DEEPEST_FOR_PARSER}, json_table, kept_order, lambda, outside, random, script::{Command, commands}, star, structs, subqueries::{Carried, Change, Context, id}, unnest, unsupported, walk::{walk, walk_mut}, windows};
 use crate::{Error, Known, Program, Result, Schema, SubqueryId, Zone};
 use sqlparser::{
     ast::{self, LimitClause, ObjectNamePart, SetExpr, SetOperator, SetQuantifier, Visitor, VisitorMut},
@@ -20,6 +20,8 @@ pub struct Statement {
     tables: Vec<String>,
     /// When it started, as a [`Type::Timestamp`](crate::Type::Timestamp) in UTC. That's what `now()` returns everywhere in it.
     now: i64,
+    /// What its random numbers are made from.
+    seed: i64,
     /// The time zone that timestamps with one are shown in.
     zone: Zone,
     levels: usize,
@@ -36,19 +38,28 @@ impl Statement {
         }
     }
 
-    pub(super) fn of(mut query: Box<ast::Query>, zone: Zone, has_filters: bool) -> Result<Statement> {
+    /// `seed` is the one of the statement before, or anything for the first one.
+    pub(super) fn of(mut query: Box<ast::Query>, zone: Zone, seed: i64, has_filters: bool) -> Result<Statement> {
         _ = walk_mut(&mut query, &mut Balance);
         let levels = depth::depth(&query)?;
-        _ = walk_mut(&mut query, &mut OnlySelects::default());
+        let mut only_selects = OnlySelects::default();
+        random::samples_as_subqueries(&mut query, &mut || only_selects.new_place())?;
+        let seed = random::next_seed(seed, random::number_calls(&mut query));
+        _ = walk_mut(&mut query, &mut only_selects);
         windows::without_names(&mut query)?;
+        random::number_rows(&mut query, &mut || only_selects.new_place());
         let tables = TableNames::of(&query);
         let now = SystemTime::now().duration_since(UNIX_EPOCH).expect("it's after 1970").as_micros() as i64;
-        Ok(Statement { has_columns: Cell::new(star::is_in(&query)), query: RefCell::new(query), tables, now, zone, levels, has_filters })
+        Ok(Statement { has_columns: Cell::new(star::is_in(&query)), query: RefCell::new(query), tables, now, seed, zone, levels, has_filters })
     }
 
     /// Whoever turns it into a program and runs that needs a stack that's large enough for this, see [`with_levels`](depth::with_levels).
     pub fn levels(&self) -> usize {
         self.levels
+    }
+
+    pub(super) fn seed(&self) -> i64 {
+        self.seed
     }
 
     /// The names of all tables, each of them once.
@@ -77,7 +88,7 @@ impl Statement {
     /// Everything that has to run. The schemas are in the order of the tables.
     pub fn program(&self, schemas: &[Schema], known: &Known) -> Result<Program> {
         loop {
-            let context = Context::new(&self.tables, schemas, known, (self.now, self.zone), self.has_columns.get());
+            let context = Context::new(&self.tables, schemas, known, (self.now, self.zone), self.seed, self.has_columns.get());
             let root = Clauses::new(&self.query.borrow(), &[]).and_then(|clauses| clauses.resolve(&context, None, &Carried::default()));
             if let Some(change) = context.change() {
                 let mut query = self.query.borrow_mut();
@@ -291,7 +302,7 @@ pub(super) fn tokenized(sql: &str) -> Result<Vec<TokenWithSpan>> {
 
 /// Parses a query.
 pub(super) fn with_syntax(tokens: Vec<TokenWithSpan>) -> Result<Box<ast::Query>> {
-    let tokens = as_of::with_marks(star::with_marked_patterns(windows::with_marked_exclusions(with_brackets_around_keys(with_select_first(lambda::with_lambdas(tokens))))))?;
+    let tokens = as_of::with_marks(star::with_marked_patterns(windows::with_marked_exclusions(with_brackets_around_keys(with_select_first(lambda::with_lambdas(random::with_simple_samples(tokens)))))))?;
     let (nodes, brackets) = (depth::most_nodes(&tokens), depth::most_brackets(&tokens));
     // Within some expressions, the parser then tries something else, and has another error in the end.
     let is_too_deep = |error: &ParserError| *error == ParserError::RecursionLimitExceeded || brackets > DEEPEST;
@@ -577,6 +588,8 @@ pub(super) struct TableNames {
     named: Vec<Vec<(String, SubqueryId)>>,
     /// The same for the subqueries in `WITH`, which can only use those before them.
     in_with: HashMap<SubqueryId, Vec<(String, SubqueryId)>>,
+    /// Where names of subqueries are used, and which ones these are.
+    places: HashMap<Location, SubqueryId>,
 }
 
 #[derive(Clone)]
@@ -586,6 +599,13 @@ enum Used {
 }
 
 impl TableNames {
+    /// The subqueries that names in `FROM` stand for, by the places of these.
+    pub(super) fn subqueries_in(query: &ast::Query) -> HashMap<Location, SubqueryId> {
+        let mut names = TableNames::default();
+        _ = walk(query, &mut names);
+        names.places
+    }
+
     /// Each of them once.
     pub(super) fn of(query: &ast::Query) -> Vec<String> {
         let mut names = TableNames::default();
@@ -645,7 +665,10 @@ impl Visitor for TableNames {
         if let ([ObjectNamePart::Identifier(name)], Some(around)) = (&name.0[..], self.around.last()) {
             let mut named = self.named.last().into_iter().flatten().rev();
             let used = match named.find(|(other, _)| *other == name.value.to_lowercase()) {
-                Some((_, subquery)) => Used::Subquery(*subquery),
+                Some((_, subquery)) => {
+                    self.places.insert(name.span.start, *subquery);
+                    Used::Subquery(*subquery)
+                }
                 None => Used::Table(name.value.clone()),
             };
             self.used.entry(*around).or_default().push(used);

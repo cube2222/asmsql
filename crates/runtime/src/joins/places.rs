@@ -166,26 +166,24 @@ impl<'m> Places<'m> {
         let order = order_at(building, Some(&places))?;
         let mut to_sort = KeysToSort::new(building, &starts, &order)?;
         let mut sorted = Places { of_rows: Some(places), starts: Some(starts), most_matches, order: Some(order), has_ties: !to_sort.tied.is_empty() };
-        // If only the last row of a range is needed, the best one of several that are the same has to be that one.
-        let is_reversed = building.best == Some(Best::Last);
-        // How many numbers say which one is better. Otherwise, it's the first one in the table.
+        // If several rows have the same number, how many others say which one is better. Without them, any order is fine.
         let equal = building.chunks.iter().map(|(_, chunk)| chunk.of_equal.len()).sum::<usize>() / building.rows;
         let most = to_sort.unsorted.iter().map(|key| sorted.rows_of(*key).len()).max().unwrap_or(0);
         let most_for_thread = building.most_for_thread;
         if most > most_for_thread && (most_for_thread == 0 || most > building.rows / building.threads) {
             drop(sorted);
             let keys = to_sort.keys;
-            sorted = Places::sorted_by_sample(building, numbers, keys, is_reversed && equal == 0)?;
+            sorted = Places::sorted_by_sample(building, numbers, keys)?;
             if equal == 0 || !sorted.has_ties {
                 return Ok(sorted);
             }
             to_sort = KeysToSort { unsorted: vec![], tied: (0..keys).collect(), keys };
         }
-        if !is_reversed && equal == 0 {
+        if equal == 0 {
             to_sort.tied.clear();
         }
         if !to_sort.unsorted.is_empty() || !to_sort.tied.is_empty() {
-            sorted.sort_keys(building, to_sort, is_reversed, equal)?;
+            sorted.sort_keys(building, to_sort, equal)?;
         }
         Ok(sorted)
     }
@@ -197,8 +195,8 @@ impl<'m> Places<'m> {
     }
 
     /// Sorts the rows with some of the keys, each of them on a single thread. Rows with the same number are sorted by `equal` other ones, and then by their place in the table. If
-    /// `is_reversed` is set, the first of them comes last.
-    fn sort_keys(&mut self, building: &Building<'_, 'm>, KeysToSort { unsorted, tied, .. }: KeysToSort, is_reversed: bool, equal: usize) -> Result<()> {
+    /// only the last row of a range is needed, the best one of these comes last.
+    fn sort_keys(&mut self, building: &Building<'_, 'm>, KeysToSort { unsorted, tied, .. }: KeysToSort, equal: usize) -> Result<()> {
         let (rows, places, order) = (building.rows, self.of_rows.as_ref().expect("they have places"), self.order.as_ref().expect("it's sorted"));
         let of_equal = (equal > 0).then(|| numbers_of_equal(building, equal, places)).transpose()?;
         // Where each place moves to.
@@ -242,10 +240,8 @@ impl<'m> Places<'m> {
                             let first = (range.start + row as usize) * equal;
                             unsafe { of_equal.read(first..first + equal) }
                         };
-                        same.sort_by(|a, b| numbers(*a).cmp(numbers(*b)));
-                    }
-                    if is_reversed {
-                        same.reverse();
+                        let is_last = building.best == Some(Best::Last);
+                        same.sort_by(|a, b| if is_last { numbers(*b).cmp(numbers(*a)) } else { numbers(*a).cmp(numbers(*b)) });
                     }
                     for row in &same {
                         moved[*row as usize] = next;
@@ -262,12 +258,11 @@ impl<'m> Places<'m> {
 
     /// The same if a single thread would have to sort most of the rows, because they have the same key. A sample of all rows says how to split them into parts of about the
     /// same size, and each thread then sorts some of these. So it doesn't matter how many keys there are.
-    fn sorted_by_sample(building: &Building<'_, 'm>, numbers: List<'m, u32>, keys: usize, is_reversed: bool) -> Result<Self> {
+    fn sorted_by_sample(building: &Building<'_, 'm>, numbers: List<'m, u32>, keys: usize) -> Result<Self> {
         let rows = building.rows;
-        // The number of the key, what it's sorted by, and the number of the row, or its opposite if rows that are the same have to be in reverse.
+        // The number of the key, what it's sorted by, and the number of the row.
         type Entry = (u32, i64, u32);
-        let row_or_opposite = move |row: u32| if is_reversed { !row } else { row };
-        let entry = |chunk: &Chunk, first: usize, row: usize| -> Entry { (unsafe { numbers.get(first + row) }, chunk.order[row], row_or_opposite((first + row) as u32)) };
+        let entry = |chunk: &Chunk, first: usize, row: usize| -> Entry { (unsafe { numbers.get(first + row) }, chunk.order[row], (first + row) as u32) };
         let parts = rows.div_ceil(PART / 2).min(MOST_PARTS);
         let mut sample: Vec<Entry> = vec![];
         let step = (rows / (parts * SAMPLES)).max(1);
@@ -308,7 +303,7 @@ impl<'m> Places<'m> {
             let mut before = None;
             for (place, (key, value, row)) in (first_of_part[part]..).zip(&entries) {
                 unsafe {
-                    places.set(row_or_opposite(*row) as usize, place as u32);
+                    places.set(*row as usize, place as u32);
                     order.set(place, *value);
                     // The first key of a part can start in an earlier one.
                     if before.is_some_and(|before| before != *key) {
@@ -442,7 +437,7 @@ mod tests {
                 chunk.order[second - 1] = second as i64;
             }
             let building = Building::new([&chunk].into_iter(), 2, &memory, &cancel);
-            let places = Places::sorted_by_sample(&building, building.defaults(ROWS).unwrap(), 1, false).unwrap();
+            let places = Places::sorted_by_sample(&building, building.defaults(ROWS).unwrap(), 1).unwrap();
             assert_eq!((places.has_ties, places.most_matches), (second > 0, ROWS), "{second}");
         }
     }

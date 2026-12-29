@@ -339,7 +339,7 @@ A `TIMESTAMPTZ` is a moment, and shown as the local time in the zone of the sess
 | `ASOF JOIN ... ON` with the inequality in there, or as the last column of `USING` | Works | Error | Error | Works |
 | `MATCH_CONDITION (a.t >= b.t)` | Error | Works | Works | Works |
 | A row on the left without a match | Left out, or null with `LEFT` | Null | Null | The same as in each of them |
-| Several rows with the same time | Any of them | Any of them | Any of them | Any of them. Today, it's the first one in the table, but that's no promise |
+| Several rows with the same time | Any of them | Any of them | Any of them | Any of them, but the same one each time |
 | Other conditions in `ON`, such as `a.x <> b.x` | Decide what can be a match | Error | Error | The same as DuckDB |
 | A second inequality between both tables | Error | Error | Error | Error |
 | By text | Works | Error | Works | Works |

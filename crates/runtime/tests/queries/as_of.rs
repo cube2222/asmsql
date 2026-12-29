@@ -1,7 +1,7 @@
 //! `ASOF JOIN`, where each row only gets the best one of its matches, compared with DuckDB.
 //!
 //! If several rows are equally good there, any of them can be the match. So the random queries are compared twice: with DuckDB's own join, but only as far as the result is
-//! certain, and with a version that numbers all pairs. That one also knows which row comes first in the table. `ASOF RIGHT JOIN` and `ASOF FULL JOIN` are only compared with the
+//! certain, and with a version that numbers all pairs. That one also knows which row we take. `ASOF RIGHT JOIN` and `ASOF FULL JOIN` are only compared with the
 //! latter, because DuckDB 2.0.1 [loses some rows](../../../../docs/other_engine_bugs.md) there.
 
 use crate::{common::*, memory::table, orders::{random_rule, with_last}, subqueries::{compare_fixed, compare_rewritten}};
@@ -116,8 +116,10 @@ fn random_queries(random: &mut Random) -> Queries {
     let query = |tables: &str| format!("SELECT {items} FROM {tables}{other}{above}{group}");
     let sql = query(&format!("a ASOF {kind}JOIN b ON {on}"));
 
-    // With the best of all pairs, numbered by what's best.
-    let found = format!("(SELECT a.id AS of_a, b.id AS of_b FROM a JOIN b ON {on} QUALIFY row_number() OVER (PARTITION BY a.id ORDER BY {by} {direction} NULLS LAST, b.id) = 1) AS m");
+    // With the best of all pairs, numbered by what's best. Nobody promises which one of several equal rows it is, but it's always the same one: the last one in the table if it's about
+    // the latest time.
+    let last = if direction == "DESC" { "b.id DESC" } else { "b.id" };
+    let found = format!("(SELECT a.id AS of_a, b.id AS of_b FROM a JOIN b ON {on} QUALIFY row_number() OVER (PARTITION BY a.id ORDER BY {by} {direction} NULLS LAST, {last}) = 1) AS m");
     let numbered = match &kind[..] {
         "LEFT " => query(&format!("a LEFT JOIN {found} ON a.id = m.of_a LEFT JOIN b ON b.id = m.of_b")),
         "RIGHT " => query(&format!("a JOIN {found} ON a.id = m.of_a RIGHT JOIN b ON b.id = m.of_b")),
@@ -134,7 +136,7 @@ fn random_queries(random: &mut Random) -> Queries {
     }
     // Written in other ways, also with an order for rows that are equally good.
     let then = random.pick(&["", "", ", b.u DESC", ", b.id DESC", ", b.f NULLS FIRST, b.k DESC", ", b.day DESC NULLS FIRST, b.id"]);
-    let [found, numbered] = [found, numbered].map(|query| query.replace("NULLS LAST, b.id) = 1", &format!("NULLS LAST{then}, b.id) = 1")));
+    let [found, numbered] = [found, numbered].map(|query| query.replace(&format!("NULLS LAST, {last}) = 1"), &format!("NULLS LAST{then}, {last}) = 1")));
     let direction = format!("{direction}{then}");
     let best = format!("SELECT * FROM b WHERE {on} ORDER BY {by} {direction} LIMIT 1");
     let of_best = |what: &str| format!("SELECT a.id, {what} FROM a LEFT JOIN {found} ON a.id = m.of_a LEFT JOIN b ON b.id = m.of_b");
@@ -352,7 +354,8 @@ fn unsupported_as_of_joins() {
     assert_eq!(rows(&engine.query("SELECT \"asof\".k FROM a AS \"asof\" JOIN b ON \"asof\".k = b.k").unwrap()), [[Some(1)]]);
 }
 
-/// If several rows are equally good, it's always the first one in the table, also if many threads read it. And if one side is much smaller, only that one takes memory.
+/// If several rows are equally good, nobody promises which one it is. But it's always the same one, also if many threads read the table, and whichever side is stored. And if one side is
+/// much smaller, only that one takes memory.
 #[test]
 fn few_rows_and_many() {
     // For each key, every time comes 100 times, spread over all of the table.
@@ -382,9 +385,9 @@ fn few_rows_and_many() {
         engine.add("few", few_table());
         engine.add("many", many_table());
         for (on, order, is_largest, is_last) in [
-            ("many.t <= few.t", None, true, false),
+            ("many.t <= few.t", None, true, true),
             ("many.t >= few.t", None, false, false),
-            ("many.t <= few.t", Some("many.t DESC, many.id DESC"), true, true),
+            ("many.t <= few.t", Some("many.t DESC, many.id"), true, false),
             ("many.t >= few.t", Some("many.t, many.id DESC"), false, true),
         ] {
             let sql = match order {
@@ -419,12 +422,13 @@ fn clocks_that_change() {
                 for (op, direction) in [(">=", "DESC"), (">", "DESC"), ("<=", "ASC"), ("<", "ASC")] {
                     let on = format!("a.k = b.k AND a.{x} {op} b.{y}");
                     let joined = format!("SELECT a.id, b.id, b.{y} FROM {a} AS a ASOF JOIN {b} AS b ON {on}");
-                    let numbered = |by: &str| format!("SELECT a.id, b.id, b.{y} FROM {a} AS a JOIN {b} AS b ON {on} QUALIFY row_number() OVER (PARTITION BY a.id ORDER BY {by} {direction}, b.id) = 1");
+                    let numbered = |by: &str| format!("SELECT a.id, b.id, b.{y} FROM {a} AS a JOIN {b} AS b ON {on} QUALIFY row_number() OVER (PARTITION BY a.id ORDER BY {by}) = 1");
                     // Two local times are compared as they are, and otherwise, it's about the moments.
                     let by = if x == y { format!("b.{y}") } else { format!("CAST(b.{y} AS TIMESTAMPTZ)") };
-                    check(&format!("{name}: {joined}"), engine.query(&joined), &cells(&engine.query(&numbered(&by)).unwrap()));
+                    // Of equal ones, it's the last one in the table if it's about the latest time, although nobody promises that.
+                    check(&format!("{name}: {joined}"), engine.query(&joined), &cells(&engine.query(&numbered(&format!("{by} {direction}, b.id {direction}"))).unwrap()));
                     let first = format!("SELECT a.id, t.id, t.{y} FROM {a} AS a, LATERAL (SELECT * FROM {b} AS b WHERE {on} ORDER BY b.{y} {direction}, b.id LIMIT 1) AS t");
-                    check(&format!("{name}: {first}"), engine.query(&first), &cells(&engine.query(&numbered(&format!("b.{y}"))).unwrap()));
+                    check(&format!("{name}: {first}"), engine.query(&first), &cells(&engine.query(&numbered(&format!("b.{y} {direction}, b.id"))).unwrap()));
                 }
             }
         }

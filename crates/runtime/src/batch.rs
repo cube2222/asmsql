@@ -45,10 +45,15 @@ pub trait Columns {
     /// needed in more rows. Rows that weren't among those of an earlier call for the same batch never come back.
     fn some(&mut self, column: usize, rows: &[u32], are_last: bool) -> Result<Option<ColumnBatch>>;
 
-    /// The values of the lists in a column, without the lists around them. Each call returns the next ones of the batch, up to 2,048, and writes the row of each if
-    /// that's needed. There has to be room for one more. After the last one, there are none. `None` if the lists have to be read, which is clear after the first call.
-    fn list_values(&mut self, _column: usize, _rows: Option<&mut [u32]>) -> Result<Option<ListValues>> {
-        Ok(None)
+    /// Whether the values of the lists in a column can be read without making the lists.
+    fn has_list_values(&self, _column: usize) -> bool {
+        false
+    }
+
+    /// Those values. Each call returns the next ones of the batch, up to 2,048, and writes the row of each if that's needed. There has to be room for one more. After the last one,
+    /// there are none. They are valid until the next call for the same column.
+    fn list_values(&mut self, _column: usize, _rows: Option<&mut [u32]>) -> Result<ListValues> {
+        unreachable!("the lists have to be read")
     }
 }
 

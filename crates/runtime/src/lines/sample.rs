@@ -3,6 +3,8 @@
 use super::{Format, LineFile, Marks, in_line, marks, search::count};
 use crate::{
     Error, Result,
+    broken::{reading, require},
+    decompress::{Decompressor, Kind},
     sample::{PLACES, pick},
     storage::{BoxFuture, Bytes, End, InMemory, Storage},
 };
@@ -16,6 +18,8 @@ pub struct Sample {
     pub name: String,
     /// Ends with a line break, unless it's empty, and has [`LINES_SLACK`] more bytes after that.
     bytes: Arc<Vec<u8>>,
+    /// If the file is compressed, how much of it was read, with [`LINES_SLACK`] more bytes, and how many of these are in `bytes`.
+    compressed: Option<(Arc<Vec<u8>>, usize)>,
     /// Whether that's all of it.
     pub is_whole: bool,
     /// How many rows to look at.
@@ -105,16 +109,25 @@ impl Density {
     }
 }
 
-/// Reads about this many rows, from the first file if it has enough, or else from several. Keeps what it has read.
-pub async fn read(files: &mut [LineFile], lines: usize) -> Result<Vec<Sample>> {
+/// If files are compressed, about how many bytes a single one stands for.
+pub fn ratio(samples: &[Sample]) -> Option<f64> {
+    let is_compressed = samples.iter().any(|sample| sample.compressed.is_some());
+    let of_file = samples.iter().map(|sample| sample.compressed.as_ref().map_or(sample.bytes().len(), |(_, used)| *used)).sum::<usize>();
+    let bytes = samples.iter().map(|sample| sample.bytes().len()).sum::<usize>();
+    is_compressed.then(|| (bytes.max(1) as f64 / of_file.max(1) as f64).max(0.5))
+}
+
+/// Reads about this many rows, from the first file if it has enough, or else from several. Keeps what it has read. Files can also be compressed if their names don't say so.
+pub async fn read(files: &mut [LineFile], lines: usize, are_compressed: bool) -> Result<Vec<Sample>> {
     // There can also be a header.
     let with_header = lines.saturating_add(1);
-    let mut samples = vec![read_file(&files[0], with_header).await?];
+    let mut samples = vec![read_file(&files[0], with_header, are_compressed).await?];
+    let are_compressed = samples[0].compressed.is_some();
     if samples[0].breaks() < with_header {
         let mut reading = JoinSet::new();
         for (i, file) in files.iter().enumerate().take(MOST_FILES).skip(1) {
             let file = LineFile { storage: file.storage.clone(), size: file.size };
-            reading.spawn(async move { read_file(&file, with_header).await.map(|sample| (i, sample)) });
+            reading.spawn(async move { read_file(&file, with_header, are_compressed).await.map(|sample| (i, sample)) });
         }
         let mut others = reading.join_all().await.into_iter().collect::<Result<Vec<_>>>()?;
         others.sort_by_key(|(i, _)| *i);
@@ -127,24 +140,54 @@ pub async fn read(files: &mut [LineFile], lines: usize) -> Result<Vec<Sample>> {
         left = left.saturating_sub(sample.breaks());
     }
     for (file, sample) in files.iter_mut().zip(&samples) {
-        file.storage = Arc::new(Started { storage: file.storage.clone(), start: sample.bytes.clone() });
+        file.storage = Arc::new(Started { storage: file.storage.clone(), start: sample.compressed.as_ref().map_or(&sample.bytes, |(start, _)| start).clone() });
     }
     Ok(samples)
 }
 
-async fn read_file(LineFile { storage, size }: &LineFile, lines: usize) -> Result<Sample> {
+/// A compressed file is an error if there's still no line after this many bytes.
+const LONGEST_LINE: usize = 1 << 30;
+
+async fn read_file(LineFile { storage, size }: &LineFile, lines: usize, is_compressed: bool) -> Result<Sample> {
     let (mut bytes, mut found, mut next) = (vec![], 0, if storage.is_remote() { REMOTE_START } else { START });
-    while found < lines && (bytes.len() as u64) < *size && (found == 0 || bytes.len() < MOST) {
-        let start = bytes.len() as u64;
-        let end = (*size).min(start.saturating_add(next));
-        let more = storage.read(vec![(start..end, vec![0; (end - start) as usize])]).await;
+    // If it's compressed, everything that was read, and what makes the bytes from it.
+    let mut compressed: Option<(Vec<u8>, Decompressor)> = None;
+    let mut done = 0u64;
+    let mut is_whole = *size == 0;
+    while found < lines && !is_whole && (found == 0 || bytes.len() < MOST) {
+        let end = (*size).min(done.saturating_add(next));
+        let more = storage.read(vec![(done..end, vec![0; (end - done) as usize])]).await;
         let more = more.map_err(|source| Error::Io { name: storage.name(), source })?.swap_remove(0);
-        found += count(&more, b'\n');
-        if bytes.is_empty() { bytes = more } else { bytes.extend(more) }
-        // A bit more than what's needed if the other lines are as long as these.
-        next = if found == 0 { next * 4 } else { (bytes.len() / found * 5 / 4).saturating_mul(lines.saturating_sub(found)) as u64 }.max(START);
+        if done == 0 && (is_compressed || Kind::of(&more) != Kind::None) {
+            compressed = Some(Default::default());
+        }
+        done = end;
+        is_whole = done == *size;
+        let Some((file, decompressor)) = &mut compressed else {
+            found += count(&more, b'\n');
+            if bytes.is_empty() { bytes = more } else { bytes.extend(more) }
+            // A bit more than what's needed if the other lines are as long as these.
+            next = if found == 0 { next * 4 } else { (bytes.len() / found * 5 / 4).saturating_mul(lines.saturating_sub(found)) as u64 }.max(START);
+            continue;
+        };
+        decompressor.add(&more, is_whole);
+        file.extend(more);
+        reading(|| storage.name(), || {
+            while found < lines && (found == 0 || bytes.len() < MOST) {
+                let output = decompressor.next(START as usize);
+                if output.is_empty() {
+                    return Ok(());
+                }
+                found += count(output, b'\n');
+                bytes.extend_from_slice(output);
+                require(found > 0 || bytes.len() < LONGEST_LINE, "there's no end of a line in the first GB of the compressed file");
+            }
+            // There may be more.
+            is_whole = false;
+            Ok(())
+        })?;
+        next = if found == 0 { next.saturating_mul(4) } else { next };
     }
-    let is_whole = bytes.len() as u64 == *size;
     if !is_whole {
         // The last line isn't complete. In CSV, this can also cut a value in quotes.
         bytes.truncate(bytes.iter().rposition(|byte| *byte == b'\n').map_or(0, |at| at + 1));
@@ -152,7 +195,12 @@ async fn read_file(LineFile { storage, size }: &LineFile, lines: usize) -> Resul
         bytes.push(b'\n');
     }
     bytes.resize(bytes.len() + LINES_SLACK, 0);
-    Ok(Sample { name: storage.name(), bytes: Arc::new(bytes), is_whole, lines })
+    let compressed = compressed.map(|(mut file, decompressor)| {
+        let used = file.len() - decompressor.left();
+        file.resize(file.len() + LINES_SLACK, 0);
+        (Arc::new(file), used)
+    });
+    Ok(Sample { name: storage.name(), bytes: Arc::new(bytes), compressed, is_whole, lines })
 }
 
 /// How many lines to read in each of many places, and how many bytes that may take.
@@ -164,11 +212,22 @@ const PLACES_IN_FILES: usize = 16;
 
 /// Makes small files of lines from many places. Each of them starts like the one that it's from, because the first line can say where
 /// the columns are.
-pub async fn lines(files: &[LineFile], density: Density, format: &Arc<dyn Format>) -> Result<Vec<LineFile>> {
+///
+/// Nobody can start in the middle of a compressed file, so it's only the first lines of these.
+pub async fn lines(files: &[LineFile], density: Density, format: &Arc<dyn Format>, are_compressed: bool) -> Result<Vec<LineFile>> {
     let size = density.bytes(LINES_IN_PLACE).clamp(PLACE.start, PLACE.end) as u64;
     let files: Vec<&LineFile> = pick(files.len(), PLACES_IN_FILES).map(|i| &files[i]).collect();
     let places = PLACES.div_ceil(files.len());
+    if are_compressed {
+        return try_join_all(files.into_iter().map(|file| first_lines(file, LINES_IN_PLACE * places))).await;
+    }
     try_join_all(files.into_iter().map(|file| lines_of(file, places, size, format))).await
+}
+
+async fn first_lines(file: &LineFile, lines: usize) -> Result<LineFile> {
+    let sample = read_file(file, lines, true).await?;
+    let bytes = sample.bytes().to_vec();
+    Ok(LineFile { size: bytes.len() as u64, storage: Arc::new(InMemory::new(sample.name, bytes, LINES_SLACK)) })
 }
 
 async fn lines_of(LineFile { storage, size }: &LineFile, places: usize, len: u64, format: &Arc<dyn Format>) -> Result<LineFile> {

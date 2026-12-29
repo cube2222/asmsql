@@ -29,7 +29,7 @@ type Possible<T> = std::result::Result<T, &'static str>;
 
 pub enum ColumnContent {
     Values(Leaf),
-    /// Structs, whose fields are columns of their own in the file.
+    /// Structs, or lists of them. Their fields are columns of their own in the file, which also have these lists.
     Struct { is_there: Presence, fields: Vec<FileColumn> },
 }
 
@@ -43,7 +43,7 @@ pub struct Leaf {
     pub conversion: Option<Conversion>,
     /// The definition level of a value. It's 0 if all of them are there.
     pub level: u8,
-    /// If it has lists.
+    /// If it has lists, or is in some.
     pub nesting: Option<Nesting>,
 }
 
@@ -52,13 +52,15 @@ pub struct Leaf {
 pub struct Presence {
     /// From which definition level on it is. If that's 0, it always is.
     pub level: u8,
+    /// The lists that the struct is in, the outermost first.
+    pub lists: Vec<ListLevels>,
     /// The columns of everything in the struct, which all say that. Each one with the definition level of its values, and how many lists these are in.
     pub leaves: Vec<(usize, u8, u8)>,
 }
 
 /// What the levels of a column with lists mean. Each value has two: the repetition level is 0 at the start of a row, 1 if the outermost list goes on, 2 if that's the
 /// one inside of it, and so on. The definition level says how much of what's around the value is there.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Nesting {
     /// The definition level of a value that isn't null.
     pub value: u8,
@@ -259,7 +261,7 @@ impl Metadata {
         require(elements.iter().all(|element| element.children < elements.len()), "the schema has fewer columns than it says");
         let mut footer = footer.to_vec();
         let (mut at, mut leaf) = (1, 0);
-        let columns: Vec<FileColumn> = (0..elements.first().map_or(0, |root| root.children)).map(|_| FileColumn::next(&elements, &mut at, &mut leaf, 0, 0)).collect();
+        let columns: Vec<FileColumn> = (0..elements.first().map_or(0, |root| root.children)).map(|_| FileColumn::next(&elements, &mut at, &mut leaf, &Nesting::default(), 0)).collect();
         for leaf in columns.iter().flat_map(FileColumn::leaves) {
             if leaf.nesting.is_some() {
                 // They are about the values, and not about the lists.
@@ -568,10 +570,10 @@ const NESTED: &str = "which is nested";
 const DEEPEST_STRUCT: usize = 60;
 
 impl FileColumn {
-    /// Moves past it, and past everything in it. `level` is the definition level where what's around it is there, which are this many structs.
-    fn next(elements: &[SchemaElement], at: &mut usize, leaf: &mut usize, level: u8, depth: usize) -> FileColumn {
+    /// Moves past it, and past everything in it. `around` is what it's in, with this many structs.
+    fn next(elements: &[SchemaElement], at: &mut usize, leaf: &mut usize, around: &Nesting, depth: usize) -> FileColumn {
         let element = element_at(elements, *at);
-        let content = ColumnContent::of(elements, *at, *leaf, level, depth);
+        let content = ColumnContent::of(elements, *at, *leaf, around.clone(), depth);
         *leaf += skip_element(elements, at);
         FileColumn { name: element.name.clone(), content }
     }
@@ -587,104 +589,103 @@ impl FileColumn {
 }
 
 impl ColumnContent {
-    fn of(elements: &[SchemaElement], at: usize, leaf: usize, level: u8, depth: usize) -> Possible<ColumnContent> {
-        let element = element_at(elements, at);
-        let is_struct = element.children > 0 && element.repetition != Some(2) && element.meaning()? == Meaning::Itself;
-        if !is_struct {
-            let mut nesting = Nesting { value: level, lists: vec![] };
-            let (ty, values) = nesting.column(elements, at)?;
-            let (physical, conversion, level) = (values.physical_type(), values.conversion(), nesting.value);
-            return Ok(ColumnContent::Values(Leaf { ty, number: leaf, physical, conversion, level, nesting: Some(nesting).filter(|nesting| !nesting.lists.is_empty()) }));
-        }
-        if depth == DEEPEST_STRUCT {
-            return Err("which has too many structs in structs");
-        }
-        let mut leaves = vec![];
-        add_leaves(elements, &mut at.clone(), &mut leaf.clone(), level, 0, &mut leaves);
-        let level = level + (element.repetition == Some(1)) as u8;
-        let (mut next, mut number) = (at + 1, leaf);
-        let fields: Vec<FileColumn> = (0..element.children).map(|_| FileColumn::next(elements, &mut next, &mut number, level, depth + 1)).collect();
-        if fields.iter().all(|field| field.content.is_err()) {
-            return Err("a struct without any field that can be read");
-        }
-        Ok(ColumnContent::Struct { is_there: Presence { level, leaves }, fields })
-    }
-}
-
-/// Finds all columns with values in an element, and moves past it. See [`Presence::leaves`].
-fn add_leaves(elements: &[SchemaElement], at: &mut usize, leaf: &mut usize, level: u8, lists: u8, leaves: &mut Vec<(usize, u8, u8)>) {
-    // How many elements are still to come in the ones around the current one, and which levels these have.
-    let mut around = vec![(1, level, lists)];
-    while let Some((left, level, lists)) = around.last_mut() {
-        if *left == 0 {
-            around.pop();
-            continue;
-        }
-        *left -= 1;
-        let element = element_at(elements, *at);
-        *at += 1;
-        let is_repeated = element.repetition == Some(2);
-        let (level, lists) = (level.saturating_add((is_repeated || element.repetition == Some(1)) as u8), lists.saturating_add(is_repeated as u8));
-        if element.children == 0 {
-            leaves.push((*leaf, level, lists));
-            *leaf += 1;
-        } else {
-            around.push((element.children, level, lists));
-        }
-    }
-}
-
-impl Nesting {
-    /// The type of a column, and the element with its values. Everything in it has to be a list, except for these.
-    fn column<'a>(&mut self, elements: &'a [SchemaElement], at: usize) -> Possible<(Type, &'a SchemaElement)> {
-        let element = element_at(elements, at);
-        match element.repetition {
+    fn of(elements: &[SchemaElement], at: usize, leaf: usize, mut around: Nesting, depth: usize) -> Possible<ColumnContent> {
+        match element_at(elements, at).repetition {
             // Without a declaration, it's still a list, but neither the list nor a value can be null.
-            Some(2) if element.children == 0 => return self.list(|nesting| nesting.values(element)),
-            Some(2) => return Err(NESTED),
-            Some(1) => self.value += 1,
+            Some(2) => around.add_list()?,
+            Some(1) => around.value += 1,
             _ => {}
         }
-        self.content(elements, at)
+        ColumnContent::inside(elements, at, leaf, around, depth)
     }
 
-    /// The same, but it's known already whether the column can be null.
-    fn content<'a>(&mut self, elements: &'a [SchemaElement], at: usize) -> Possible<(Type, &'a SchemaElement)> {
+    /// The same if `around` has what the element says about itself.
+    fn inside(elements: &[SchemaElement], at: usize, leaf: usize, mut around: Nesting, depth: usize) -> Possible<ColumnContent> {
         let element = element_at(elements, at);
         if element.children == 0 {
-            return self.values(element);
+            return Leaf::new(element, leaf, around).map(ColumnContent::Values);
         }
-        if element.children != 1 || element.meaning()? != Meaning::List {
-            return Err(NESTED);
-        }
-        let repeated = element_at(elements, at + 1);
-        match (repeated.repetition, repeated.children) {
-            (Some(2), 0) => self.list(|nesting| nesting.values(repeated)),
-            // In files from Avro, the values can be lists right away.
-            (Some(2), 1) if repeated.meaning()? == Meaning::List => self.list(|nesting| nesting.content(elements, at + 1)),
-            // Older writers had structs with these names, and a single field.
-            (Some(2), 1) if repeated.name != "array" && repeated.name != format!("{}_tuple", element.name) => {
-                self.list(|nesting| if element_at(elements, at + 2).repetition == Some(2) { Err(NESTED) } else { nesting.column(elements, at + 2) })
+        match element.meaning()? {
+            Meaning::Itself => ColumnContent::structs(elements, at, leaf, around, depth),
+            Meaning::List if element.children == 1 => {
+                let repeated = element_at(elements, at + 1);
+                if repeated.repetition != Some(2) {
+                    return Err(NESTED);
+                }
+                around.add_list()?;
+                // The rules of the [format](https://github.com/apache/parquet-format/blob/master/LogicalTypes.md#lists) for older writers. In files from Avro, the values can be
+                // lists right away.
+                let is_value = repeated.children != 1
+                    || repeated.meaning()? == Meaning::List
+                    || repeated.name == "array"
+                    || repeated.name == format!("{}_tuple", element.name)
+                    || element_at(elements, at + 2).repetition == Some(2);
+                if is_value { ColumnContent::inside(elements, at + 1, leaf, around, depth) } else { ColumnContent::of(elements, at + 2, leaf, around, depth) }
             }
             _ => Err(NESTED),
         }
     }
 
-    fn list<'a>(&mut self, values: impl FnOnce(&mut Self) -> Possible<(Type, &'a SchemaElement)>) -> Possible<(Type, &'a SchemaElement)> {
+    fn structs(elements: &[SchemaElement], at: usize, leaf: usize, around: Nesting, depth: usize) -> Possible<ColumnContent> {
+        if depth == DEEPEST_STRUCT {
+            return Err("which has too many structs in structs");
+        }
+        let leaves = leaves_in(elements, at, leaf, &around);
+        let (mut next, mut number) = (at + 1, leaf);
+        let fields: Vec<FileColumn> = (0..element_at(elements, at).children).map(|_| FileColumn::next(elements, &mut next, &mut number, &around, depth + 1)).collect();
+        if fields.iter().all(|field| field.content.is_err()) {
+            return Err("a struct without any field that can be read");
+        }
+        let Nesting { value: level, lists } = around;
+        Ok(ColumnContent::Struct { is_there: Presence { level, lists, leaves }, fields })
+    }
+}
+
+/// Finds all columns with values in a struct. See [`Presence::leaves`].
+fn leaves_in(elements: &[SchemaElement], mut at: usize, mut leaf: usize, around: &Nesting) -> Vec<(usize, u8, u8)> {
+    // How many elements are still to come in the ones around the current one, and which levels these have.
+    let mut open = vec![(element_at(elements, at).children, around.value, around.lists.len() as u8)];
+    let mut leaves = vec![];
+    at += 1;
+    while let Some((left, level, lists)) = open.last_mut() {
+        if *left == 0 {
+            open.pop();
+            continue;
+        }
+        *left -= 1;
+        let element = element_at(elements, at);
+        at += 1;
+        let is_repeated = element.repetition == Some(2);
+        let (level, lists) = (level.saturating_add((is_repeated || element.repetition == Some(1)) as u8), lists.saturating_add(is_repeated as u8));
+        if element.children == 0 {
+            leaves.push((leaf, level, lists));
+            leaf += 1;
+        } else {
+            open.push((element.children, level, lists));
+        }
+    }
+    leaves
+}
+
+impl Nesting {
+    fn add_list(&mut self) -> Possible<()> {
         if self.lists.len() == MOST_NESTED {
             return Err("which has too many lists in lists");
         }
         self.lists.push(ListLevels { present: self.value, filled: self.value + 1 });
         self.value += 1;
-        let (of, element) = values(self)?;
-        if of.can_be_large() {
+        Ok(())
+    }
+}
+
+impl Leaf {
+    fn new(element: &SchemaElement, number: usize, nesting: Nesting) -> Possible<Leaf> {
+        let of = element.column_type()?;
+        if !nesting.lists.is_empty() && of.can_be_large() {
             return Err("which has decimals with more than 18 digits in lists");
         }
-        Ok((Type::list(of), element))
-    }
-
-    fn values<'a>(&self, element: &'a SchemaElement) -> Possible<(Type, &'a SchemaElement)> {
-        Ok((element.column_type()?, element))
+        let ty = nesting.lists.iter().fold(of, |ty, _| Type::list(ty));
+        Ok(Leaf { ty, number, physical: element.physical_type(), conversion: element.conversion(), level: nesting.value, nesting: Some(nesting).filter(|nesting| !nesting.lists.is_empty()) })
     }
 }
 
@@ -824,6 +825,7 @@ impl RowGroup {
         let codec = match self.chunks[leaf].codec {
             0 => None,
             1 => Some(Codec::Snappy),
+            2 => Some(Codec::Gzip),
             6 => Some(Codec::Zstd),
             codec => return Err(Error::File(format!("compression codec {codec} is not supported"))),
         };
@@ -882,6 +884,7 @@ impl Encoding {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Codec {
     Snappy,
+    Gzip,
     Zstd,
 }
 

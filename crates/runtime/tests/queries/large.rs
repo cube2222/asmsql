@@ -260,3 +260,29 @@ fn too_much_code() {
         assert_eq!(number(&engine, "SELECT count(*) FROM t WHERE x > 5000"), Ok(999));
     }
 }
+
+/// Every 31 of them need another word for that in a group.
+#[test]
+fn many_keys_that_can_be_null() {
+    let directory = Directory::new("many-keys");
+    let file = directory.0.join("t.parquet");
+    let column = |number: usize| {
+        let value = if number % 5 == 3 { format!("'text ' || (i + {number}) % 3") } else { format!("(i + {number}) % 3") };
+        format!("CASE WHEN (i + {number}) % {} > 0 THEN {value} END AS c{number}", 2 + number % 4)
+    };
+    let columns: Vec<String> = (0..130).map(column).collect();
+    duckdb(&format!("COPY (SELECT i AS id, CASE WHEN i % 7 > 0 THEN i // 3 END AS n, {} FROM range(5000) r(i)) TO '{}' (FORMAT parquet, ROW_GROUP_SIZE 1000);\n", columns.join(", "), file.display()));
+    let mut queries = vec!["SELECT DISTINCT * FROM t".to_string(), "SELECT DISTINCT * EXCLUDE (id, n) FROM t".into()];
+    for count in [30, 31, 32, 61, 62, 63, 130] {
+        let keys = (0..count).map(|number| format!("c{number}")).collect::<Vec<_>>().join(", ");
+        queries.push(format!("SELECT {keys}, count(*), min(id) FROM t GROUP BY {keys}"));
+        queries.push(format!("SELECT c{}, count(*), max(n) FROM (SELECT DISTINCT n, {keys} FROM t) AS q GROUP BY ALL", count - 1));
+        queries.push(format!("SELECT count(*), sum(n) FROM (SELECT n, {keys} FROM t INTERSECT SELECT n, {keys} FROM t WHERE id % 2 = 0) AS q"));
+    }
+    let mut engine = engine();
+    engine.add("t", engine.open(&[&file]).unwrap());
+    let setup = format!("CREATE VIEW t AS SELECT * FROM '{}';\n", file.display());
+    for (query, expected) in queries.iter().zip(expected(&setup, &queries)) {
+        check(query, engine.query(query), &expected);
+    }
+}

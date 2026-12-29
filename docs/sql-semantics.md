@@ -522,7 +522,9 @@ PostgreSQL's rows have no names, as in `ROW(1, 'x')`, unless a type was created 
 | `ROW(1, 'x')` as JSON | `{"f1":1,"f2":"x"}` | `[1,"x"]` | - | `[1,"x"]` |
 | Printed | `(1,x)` | `{'a': 1, 'b': x}`, and `(1, x)` without names | `{a: 1, b: x}` | Like DuckDB |
 
-- **We follow DuckDB in everything.** `a.b.c` is a column of the table `a` if there is one, and otherwise a field of the column `a`.
+- **We follow DuckDB in everything else.** `a.b.c` is a column of the table `a` if there is one, and otherwise a field of the column `a`.
+- **`unnest` of a list of structs** has a single column with the struct, as in DuckDB. In PostgreSQL, it has a column for each field, and that's `unnest(items, recursive := true)` in `SELECT` with DuckDB and us.
+- **JSON to a struct,** such as `j::STRUCT(a INTEGER, b VARCHAR)[]`: a field that isn't there is null. In DuckDB 2.0.1, it's an error.
 
 ## Series
 
@@ -635,6 +637,17 @@ What `events/year=2024/month=5/a.parquet` means. Tried on 2026-12-29 with DuckDB
 | Text that isn't valid UTF-8 | Error | Error | Reads it |
 
 Everybody reads an empty field in CSV as null, and also `""`.
+
+**Compressed files** end with `.gz` or `.zst`. Tried on 2026-12-29, also with ClickHouse 27.1.1:
+
+| | DuckDB | DataFusion | ClickHouse | Ours |
+|---|---|---|---|---|
+| Several streams of gzip after each other | All of them | All of them | All of them | All of them |
+| A file that's cut off | Error | Error | Error | Error, but not if a `LIMIT` has enough before that |
+| A wrong checksum in gzip | **Not noticed** | Error | Error | Error |
+| Zeros after the last stream of gzip | Error | Error | Error | Ignored, like `gzip` does |
+| `x.csv.gz` without any compression | Error | Error | Error | Reads it |
+| `x.csv` with gzip in it | Error | Error | Error | Reads it |
 
 ## Writing files
 

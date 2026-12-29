@@ -7,14 +7,16 @@
 //! ```
 
 use super::{
-    Clauses,
+    Clauses, Columns,
     expression::{Scope, expression, unnamed_arguments},
     json,
     level::Level,
+    list_functions,
     lists,
     outside::names,
     series::{self, Series},
     statement::parsed,
+    structs,
     subqueries::Context,
     tables::Inputs,
     types, unsupported,
@@ -161,6 +163,42 @@ pub fn is_in(query: &ast::Query) -> bool {
     walk(query, &mut Find).is_break()
 }
 
+/// What `unnest(x)` in `SELECT` takes apart, and how many levels of it. By default, that's only the outermost one, and with `recursive := true`, it's all of them.
+fn levels_of(call: &ast::Expr) -> Result<(&ast::Expr, usize)> {
+    let ast::Expr::Function(ast::Function { name, args: FunctionArguments::List(list), .. }) = call else { return unsupported(call) };
+    let (value, option) = match &list.args[..] {
+        [FunctionArg::Unnamed(FunctionArgExpr::Expr(value))] => (value, None),
+        [FunctionArg::Unnamed(FunctionArgExpr::Expr(value)), option] => (value, Some(option)),
+        _ => return unsupported(call),
+    };
+    let written = option.map_or(format!("{name}({value})"), |option| format!("{name}({value}, {option})"));
+    let levels = match option.map(|option| option.to_string().to_lowercase()) {
+        _ if call.to_string() != written => None,
+        None => Some(1),
+        Some(option) => match option.split_once(" := ") {
+            Some(("recursive", "true")) => Some(usize::MAX),
+            Some(("recursive", "false")) => Some(1),
+            Some(("max_depth", levels)) => levels.parse().ok().filter(|levels| *levels > 0),
+            _ => None,
+        },
+    };
+    levels.map_or_else(|| unsupported(call), |levels| Ok((value, levels)))
+}
+
+/// The columns of one that's an item of `SELECT`, if it takes structs apart. Then these are the fields. `None` if it's anything else.
+pub fn columns(item: &ast::Expr, scope: &mut dyn Scope) -> Result<Option<Columns>> {
+    if !is_unnest(item) || PartsOfJson::of(item).is_some() {
+        return Ok(None);
+    }
+    let (value, levels) = levels_of(item)?;
+    if series::name_of(value).is_some() {
+        return Ok(None);
+    }
+    let lists = std::iter::successors(Some(expression(value, scope)?.ty), |ty| lists::values_of(*ty)).count() - 1;
+    let value = self::value(item, scope)?;
+    Ok((levels > lists && structs::fields_of(value.ty).is_some()).then(|| structs::all_columns(value, levels - lists)))
+}
+
 /// The value of one in `SELECT`, which is a column of the rows by now.
 pub fn value(expr: &ast::Expr, scope: &dyn Scope) -> Result<Expr> {
     let known = scope.around().level.and_then(|level| level.known(expr));
@@ -228,26 +266,50 @@ impl Clauses<'_> {
             level.remember(call, &columns[0]);
             return Ok(());
         }
-        let list = |call: &ast::Expr| match call {
-            _ if let Some(parts) = PartsOfJson::of(call) => match <[Expr; 1]>::try_from(lists_of(call, scope)?) {
-                Ok([list]) => Ok(list),
-                Err(_) => unsupported(format!("`{call}` in `SELECT`, because it has {} columns", if let PartsOfJson::Both(_) = parts { 2 } else { 1 })),
-            },
-            ast::Expr::Function(ast::Function { args: FunctionArguments::List(list), .. }) if let [FunctionArg::Unnamed(FunctionArgExpr::Expr(value))] = &list.args[..] && *call.to_string() == format!("{}({value})", name(call)) => {
-                checked(value, expression(value, scope)?)
+        let mut lists = vec![];
+        for call in calls {
+            let list = self.unnested_list(&call, scope)?;
+            if structs::fields_of(list.ty).is_some() {
+                // It has more columns, but not more rows.
+                level.remember(&call, &list);
+            } else {
+                lists.push((call, list));
             }
-            _ => unsupported(call),
-        };
-        let lists = calls.iter().map(list).collect::<Result<Vec<Expr>>>()?;
+        }
+        if lists.is_empty() {
+            return Ok(());
+        }
+        let (calls, lists): (Vec<ast::Expr>, Vec<Expr>) = lists.into_iter().unzip();
         let columns = level.unnest(context, &Repeated::lists(lists), false, false);
         calls.iter().zip(columns).for_each(|(call, column)| level.remember(call, &column));
         Ok(())
     }
-}
 
-/// As it's written.
-fn name(call: &ast::Expr) -> String {
-    if let ast::Expr::Function(function) = call { function.name.to_string() } else { String::new() }
+    /// What a call has a row for each value of, or a struct.
+    fn unnested_list(&self, call: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
+        match call {
+            _ if let Some(parts) = PartsOfJson::of(call) => match <[Expr; 1]>::try_from(lists_of(call, scope)?) {
+                Ok([list]) => Ok(list),
+                Err(_) => unsupported(format!("`{call}` in `SELECT`, because it has {} columns", if let PartsOfJson::Both(_) = parts { 2 } else { 1 })),
+            },
+            _ => {
+                let (value, levels) = levels_of(call)?;
+                let list = expression(value, scope)?;
+                if structs::fields_of(list.ty).is_some() {
+                    return Ok(list);
+                }
+                let mut list = checked(value, list)?;
+                // Lists in lists become a single one first.
+                for _ in 1..levels {
+                    if lists::values_of(list.ty).and_then(lists::values_of).is_none() {
+                        break;
+                    }
+                    list = list_functions::flat(call, list)?;
+                }
+                Ok(list)
+            }
+        }
+    }
 }
 
 /// Only lists and JSON can be. Null is a list without values, and in JSON, everything else that isn't an array is an error.
@@ -283,7 +345,7 @@ impl Repeated {
         if let Some(series) = &self.series { series.finished(column) } else { column }
     }
 
-    fn types(&self, has_place: bool) -> Vec<Type> {
+    pub fn types(&self, has_place: bool) -> Vec<Type> {
         match &self.series {
             Some(series) => [series.finished_type()].into_iter().chain(has_place.then_some(Type::Int64)).collect(),
             None => types(&self.lists, has_place),
@@ -352,10 +414,10 @@ impl Unnest<'_> {
     /// Without any table before it.
     pub fn resolve(&self, of: &Repeated, names: Vec<String>, inputs: &mut Inputs, context: &Context) -> Result<(Vec<Expr>, JoinTree)> {
         if of.added == Added::Lists && let Some((origin, facts)) = constants(&of.lists, self.has_place) {
-            let (columns, tree) = inputs.add_table(origin, Schema::new(names, facts));
+            let (columns, tree) = inputs.add_table(origin, Schema::with_types(names, &types(&of.lists, self.has_place), facts));
             return Ok((columns.supported.into_iter().map(|column| column.expr).collect(), tree));
         }
-        if of.lists.iter().any(|list| !list.columns().is_empty()) {
+        if of.lists.iter().any(depends_on_a_column) {
             return unsupported(format!("`{}` in `FROM` of a subquery that uses the query around it here", self.function.unwrap_or("unnest")));
         }
         let row = Level::new(inputs.after(), JoinTree::default());
@@ -377,12 +439,16 @@ fn constants(lists: &[Expr], has_place: bool) -> Option<(Origin, Facts)> {
         let (ExprKind::Text(bytes), Type::List(of)) = (&list.kind, list.ty) else { return None };
         Some((*of, List::new(*of, bytes.bytes()).iter().map(|item| lists::constant_of(item, *of)).collect::<Vec<Expr>>()))
     };
-    let mut columns = lists.iter().map(known).collect::<Option<Vec<(Type, Vec<Expr>)>>>()?;
+    let mut columns = lists.iter().flat_map(|list| list.clone().stored()).map(|list| known(&list)).collect::<Option<Vec<(Type, Vec<Expr>)>>>()?;
     let rows = columns.iter().map(|(_, values)| values.len()).max().unwrap_or(0);
     columns.iter_mut().for_each(|(ty, values)| values.resize(rows, Expr::null(*ty)));
     columns.extend(has_place.then(|| (Type::Int64, (1..=rows as i64).map(|place| Expr::constant(place, Type::Int64)).collect())));
     let facts = Facts::exact(rows, columns.iter().map(|(ty, _)| Column::any(*ty, true)).collect());
     Some((Origin::Constants(Arc::new(Constants { rows, columns: columns.into_iter().map(|(_, values)| values).collect() })), facts))
+}
+
+fn depends_on_a_column(list: &Expr) -> bool {
+    !list.columns().is_empty()
 }
 
 /// Whether it's about some row, so that it isn't the same everywhere.

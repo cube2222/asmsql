@@ -31,7 +31,8 @@ use compiler::{BestFirst, ColumnBatch, ColumnType, Condition, Conversion, Extrem
 use content::PADDING;
 use lists::{ListBuffers, ListReader, Values};
 use metadata::{ColumnContent, FileColumn, HasLevels, Leaf, Metadata, Nesting, Page, Physical, Presence, RowGroup, TAIL, footer_len};
-use present::{PresentBuffers, PresentReader};
+use present::{PresentBuffers, PresentReader, PresentValues};
+pub use runs::bits_at;
 use runs::Definition;
 use std::{
     cmp::Reverse,
@@ -104,7 +105,7 @@ enum InFile {
         /// Only for lists. The same goes for their values.
         nesting: Option<Nesting>,
     },
-    /// Whether a struct is there.
+    /// Whether a struct is there. If it's in lists, these are lists of that.
     Presence(Presence),
 }
 
@@ -124,8 +125,9 @@ impl InFile {
     fn can_have_nulls(&self, group: &RowGroup) -> bool {
         match self {
             InFile::Values { level, leaf, .. } => *level > 0 && group.can_have_nulls(*leaf),
+            InFile::Presence(Presence { lists, .. }) if let Some(outermost) = lists.first() => outermost.present > 0,
             // Without a struct, all of its fields are null.
-            InFile::Presence(Presence { level, leaves }) => *level > 0 && leaves.iter().all(|(leaf, _, lists)| *lists > 0 || group.can_have_nulls(*leaf)),
+            InFile::Presence(Presence { level, leaves, .. }) => *level > 0 && leaves.iter().all(|(leaf, _, lists)| *lists > 0 || group.can_have_nulls(*leaf)),
         }
     }
 
@@ -140,12 +142,18 @@ impl InFile {
 
     /// See [`RowGroup::values`].
     fn values(&self, group: &RowGroup, ty: Type) -> Option<(i64, i64)> {
-        if let InFile::Values { leaf, .. } = self { group.values(*leaf, ty) } else { Some((1, 1)) }
+        match self {
+            InFile::Values { leaf, .. } => group.values(*leaf, ty),
+            InFile::Presence(presence) => presence.value(),
+        }
     }
 
     /// See [`RowGroup::bounds`].
     fn bounds(&self, group: &RowGroup) -> Option<(i64, i64)> {
-        if let InFile::Values { leaf, .. } = self { group.bounds(*leaf) } else { Some((1, 1)) }
+        match self {
+            InFile::Values { leaf, .. } => group.bounds(*leaf),
+            InFile::Presence(presence) => presence.value(),
+        }
     }
 
     /// See [`RowGroup::extremes`].
@@ -162,7 +170,12 @@ impl InFile {
 impl Presence {
     /// The number of the column that's the fastest to read. If one of them is read anyway, it's that one.
     fn leaf_among(&self, read: &[usize]) -> usize {
-        self.leaves.iter().min_by_key(|(leaf, _, lists)| (*lists > 0, !read.contains(leaf))).expect("a struct has fields").0
+        self.leaves.iter().min_by_key(|(leaf, _, lists)| (*lists as usize > self.lists.len(), !read.contains(leaf))).expect("a struct has fields").0
+    }
+
+    /// The smallest and the largest one, unless it's in lists.
+    fn value(&self) -> Option<(i64, i64)> {
+        self.lists.is_empty().then_some((1, 1))
     }
 }
 
@@ -172,8 +185,8 @@ struct ParquetFile {
 }
 
 /// The type of a column that has to be the same in all files, or why it can't be used. Adds the ones that it consists of. In structs, single fields can be different or
-/// missing, and then only these can't be used.
-fn in_all_files(name: &str, files: &[Option<&FileColumn>], zone: Zone, columns: &mut Vec<TableColumn>) -> std::result::Result<Type, &'static str> {
+/// missing, and then only these can't be used. All of it is in so many lists already.
+fn in_all_files(name: &str, files: &[Option<&FileColumn>], outside: usize, zone: Zone, columns: &mut Vec<TableColumn>) -> std::result::Result<Type, &'static str> {
     const DIFFERENT: &str = "which isn't the same in all files";
     let first = files[0].expect("the first file has it").content.as_ref().map_err(|reason| *reason)?;
     let contents: Vec<&ColumnContent> = files.iter().map(|file| file.and_then(|file| file.content.as_ref().ok())).collect::<Option<_>>().ok_or(DIFFERENT)?;
@@ -183,17 +196,22 @@ fn in_all_files(name: &str, files: &[Option<&FileColumn>], zone: Zone, columns: 
             let files = contents.iter().map(leaf).collect::<Option<_>>().ok_or(DIFFERENT)?;
             let ty = ty.with_other_zone(zone);
             columns.push(TableColumn { name: name.into(), ty, files });
-            Ok(ty)
+            Ok((0..outside).fold(ty, |ty, _| values_of(ty).expect("it's in as many lists")))
         }
-        ColumnContent::Struct { fields, .. } => {
-            let structs = contents.iter().map(|content| if let ColumnContent::Struct { is_there, fields } = content { Some((is_there, fields)) } else { None });
+        ColumnContent::Struct { is_there: Presence { lists, .. }, fields } => {
+            let depth = lists.len();
+            let structs = contents.iter().map(|content| match content {
+                ColumnContent::Struct { is_there, fields } if is_there.lists.len() == depth => Some((is_there, fields)),
+                _ => None,
+            });
             let structs: Vec<(&Presence, &Vec<FileColumn>)> = structs.collect::<Option<_>>().ok_or(DIFFERENT)?;
             let before = columns.len();
-            columns.push(TableColumn { name: name.into(), ty: Type::Boolean, files: structs.iter().map(|(is_there, _)| InFile::Presence((*is_there).clone())).collect() });
+            let in_lists = |ty: Type, count: usize| (0..count).fold(ty, |ty, _| Type::list(ty));
+            columns.push(TableColumn { name: name.into(), ty: in_lists(Type::Boolean, depth), files: structs.iter().map(|(is_there, _)| InFile::Presence((*is_there).clone())).collect() });
             let mut all = StructFields { fields: vec![], unsupported: vec![] };
             for field in fields {
                 let in_files: Vec<Option<&FileColumn>> = structs.iter().map(|(_, fields)| fields.iter().find(|other| other.name == field.name)).collect();
-                match in_all_files(&format!("{name}.{}", field.name), &in_files, zone, columns) {
+                match in_all_files(&format!("{name}.{}", field.name), &in_files, depth, zone, columns) {
                     Ok(ty) => all.fields.push((field.name.clone(), ty)),
                     Err(reason) => all.unsupported.push((field.name.clone(), reason.into())),
                 }
@@ -202,7 +220,7 @@ fn in_all_files(name: &str, files: &[Option<&FileColumn>], zone: Zone, columns: 
                 columns.truncate(before);
                 return Err(DIFFERENT);
             }
-            Ok(Type::of_fields(all))
+            Ok(in_lists(Type::of_fields(all), depth - outside))
         }
     }
 }
@@ -286,7 +304,7 @@ impl ParquetTable {
         let (mut columns, mut names, mut composite, mut unsupported) = (vec![], vec![], BTreeMap::new(), vec![]);
         for column in &files[0].metadata.columns {
             let in_files: Vec<Option<&FileColumn>> = files.iter().map(|file| file.metadata.columns.iter().find(|other| other.name == column.name)).collect();
-            match in_all_files(&column.name, &in_files, zone, &mut columns) {
+            match in_all_files(&column.name, &in_files, 0, zone, &mut columns) {
                 Ok(ty) => {
                     composite.extend(ty.is_composite().then_some((names.len(), ty)));
                     names.push(column.name.clone());
@@ -599,6 +617,13 @@ impl ParquetTable {
             };
             let is_sample = morsel.places.is_some();
             let kind = match &column.files[morsel.file] {
+                InFile::Presence(Presence { level, lists: around, leaves: all }) if !around.is_empty() => {
+                    let (_, most, deepest) = *all.iter().find(|(leaf, ..)| *leaf == leaves[range]).expect("it's one of them");
+                    let pages = pages(HasLevels { repetition: true, definition: true }, true)?;
+                    let nesting = Nesting { value: *level, lists: around.clone() };
+                    let values = Values::Present(Box::new(PresentValues::new(pages, present, memory)));
+                    ReaderKind::Lists(Box::new(ListReader::new(column.ty, &nesting, [deepest, most], values, lists, columns.needs(outputs), columns, outputs, memory)))
+                }
                 InFile::Presence(presence) => {
                     let (_, most, lists) = *presence.leaves.iter().find(|(leaf, ..)| *leaf == leaves[range]).expect("it's one of them");
                     let pages = if presence.level > 0 { pages(HasLevels { repetition: lists > 0, definition: true }, true)? } else { vec![] };
@@ -619,7 +644,7 @@ impl ParquetTable {
                     } else {
                         Values::Numbers(Box::new(ColumnReader::new(of.stored(), *physical, *conversion, None, pages, numbers, memory)))
                     };
-                    ReaderKind::Lists(Box::new(ListReader::new(column.ty, nesting, values, lists, needs, columns, outputs, memory)))
+                    ReaderKind::Lists(Box::new(ListReader::new(column.ty, nesting, [nesting.lists.len() as u8, nesting.value], values, lists, needs, columns, outputs, memory)))
                 }
                 InFile::Values { physical, conversion, level, nesting: None, .. } => {
                     let levels = (*level > 0).then_some(Definition { present: *level, most: *level });
@@ -769,12 +794,13 @@ impl Columns for RowGroupBatch<'_> {
         self.read(column, Some(rows), are_last)
     }
 
-    fn list_values(&mut self, column: usize, rows: Option<&mut [u32]>) -> Result<Option<ListValues>> {
-        let Some((reader, _)) = self.places[column] else { return Ok(None) };
-        let Reader { kind: ReaderKind::Lists(reader), next, place } = &mut self.readers[reader] else { return Ok(None) };
-        if !reader.needs_only_lists() {
-            return Ok(None);
-        }
+    fn has_list_values(&self, column: usize) -> bool {
+        self.places[column].is_some_and(|(reader, _)| matches!(&self.readers[reader].kind, ReaderKind::Lists(reader) if reader.needs_only_lists()))
+    }
+
+    fn list_values(&mut self, column: usize, rows: Option<&mut [u32]>) -> Result<ListValues> {
+        let (reader, _) = self.places[column].expect("it's a column of the file");
+        let Reader { kind: ReaderKind::Lists(reader), next, place } = &mut self.readers[reader] else { unreachable!("it has lists") };
         let read = || {
             let end = self.start + self.rows;
             if *next < end {
@@ -784,6 +810,6 @@ impl Columns for RowGroupBatch<'_> {
             }
             reader.next_values(rows)
         };
-        reading(|| place.to_string(), read).map(Some)
+        reading(|| place.to_string(), read)
     }
 }

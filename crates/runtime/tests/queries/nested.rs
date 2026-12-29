@@ -46,7 +46,7 @@ impl Node {
         })
     }
 
-    fn text_within(&self, entry: usize, is_field: bool) -> String {
+    pub fn text_within(&self, entry: usize, is_field: bool) -> String {
         let Some(text) = self.text(entry) else { return "NULL".into() };
         match self {
             // Only a list has JSON as it is.
@@ -97,7 +97,7 @@ fn random_node(entries: usize, depth: usize, in_list: bool, random: &mut Random)
     let values = |random: &mut Random| Node::Values(if in_list { random_small_column(0, entries, random) } else { random_column(0, entries, random) });
     match random.below(6) {
         _ if depth == 0 => values(random),
-        0 | 1 if !in_list => random_structs(entries, depth, in_list, random),
+        0 | 1 => random_structs(entries, depth, in_list, random),
         2 | 3 => {
             let (nulls, most) = (random_nulls(random), *random.pick(&[1, 2, 4, 10, 40]));
             // Files should stay small.

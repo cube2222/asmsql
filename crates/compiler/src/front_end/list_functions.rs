@@ -5,6 +5,7 @@ use super::{
     expression::{Scope, constant_text, expression, is_null, whole_number},
     intervals,
     lists::{self, values_of},
+    structs,
     types::{self, calculation, either, long, unless},
     unsupported,
 };
@@ -33,6 +34,11 @@ pub fn function(expr: &ast::Expr, name: &str, arguments: &[ast::Expr], scope: &m
         }
         ("flatten", 1) => of_one(&|list| flat(expr, list), list(0)),
         ("has_any" | "has_all" | "intersect", 2) => list(0).and_then(|first| common(expr, short, first, list(1)?)),
+        ("zip", 1..) => {
+            let is_cut = if let ast::Expr::Value(ast::ValueWithSpan { value: ast::Value::Boolean(is_cut), .. }) = &arguments[arguments.len() - 1] { Some(*is_cut) } else { None };
+            let count = arguments.len() - is_cut.is_some() as usize;
+            (0..count).map(list).collect::<Result<Vec<_>>>().and_then(|lists| zipped(expr, lists, is_cut == Some(true)))
+        }
         ("resize", 2 | 3) => list(0).and_then(|list| resized(expr, list, &arguments[1], arguments.get(2), scope)),
         ("slice", 3) => list(0).and_then(|list| {
             let [from, to] = [&arguments[1], &arguments[2]].map(|place| whole_number(expr, place, scope));
@@ -63,14 +69,49 @@ pub fn list(expr: &ast::Expr, value: &ast::Expr, scope: &mut dyn Scope) -> Resul
     }
 }
 
+/// For a list of structs, that's only possible if it does the same with each part.
 fn of_list(kind: ListKind, list: Expr) -> Expr {
+    if list.is_composite() {
+        return of_parts(list, &|list| of_list(kind.clone(), list));
+    }
     let of = values_of(list.ty).expect("it's a list");
     Expr::of_text(TextFunction::List(ListFunction { of, kind }), list)
 }
 
 fn of_row(kind: ListRow, list: Expr, others: Vec<Expr>) -> Expr {
+    if list.is_composite() {
+        return of_parts(list, &|list| of_row(kind, list, others.clone()));
+    }
     let of = values_of(list.ty).expect("it's a list");
     Expr::of_row(RowFunction::List { of, kind }, [vec![list], others].concat())
+}
+
+/// `flatten` returns something else than another list of the same values.
+fn of_parts(list: Expr, change: &dyn Fn(Expr) -> Expr) -> Expr {
+    let of = values_of(list.ty).expect("it's a list");
+    let parts: Vec<Expr> = list.clone().stored().into_iter().map(change).collect();
+    let is_same = parts[0].ty == list.ty.stored_types()[0];
+    let mut parts = parts.into_iter();
+    Expr::each_stored(if is_same { list.ty } else { of }, &mut |_| parts.next().expect("there's one for each part"))
+}
+
+/// Does something with a list where it only matters which values are the same. Structs are [texts](structs::packed) for that. If the result has some of the values, they are
+/// structs again afterwards.
+fn by_equality(list: Expr, function: &dyn Fn(Expr) -> Result<Expr>) -> Result<Expr> {
+    if !list.is_composite() {
+        return function(list);
+    }
+    let of = values_of(list.ty).expect("it's a list");
+    let result = function(packed(list)?)?;
+    match result.ty {
+        Type::Text => Ok(structs::unpacked(result, of)),
+        ty if values_of(ty) == Some(Type::Text) => lists::each_value(result, of, &|packed| Ok(structs::unpacked(packed, of))),
+        _ => Ok(result),
+    }
+}
+
+fn packed(list: Expr) -> Result<Expr> {
+    lists::each_value(list, Type::Text, &structs::packed)
 }
 
 fn number(value: f64) -> Expr {
@@ -81,6 +122,9 @@ fn number(value: f64) -> Expr {
 
 /// Each value once, in any order, and no nulls.
 fn distinct(list: Expr) -> Result<Expr> {
+    if list.is_composite() {
+        return by_equality(list, &distinct);
+    }
     intervals::check_key(list.ty)?;
     Ok(of_list(ListKind::Sorted(ListOrder::DISTINCT), list))
 }
@@ -104,6 +148,14 @@ fn sorted(expr: &ast::Expr, list: Expr, order: ListOrder) -> Result<Expr> {
         return unsupported(format!("`{expr}`, because intervals of the same length can look different"));
     }
     let kind = ListKind::Sorted(order);
+    if list.is_composite() {
+        let keys = lists::each_value(list.clone(), Type::Text, &|value| {
+            let is_missing = value.clone().is_null();
+            Ok(either(is_missing, Expr::null(Type::Text), lists::order_key(value)?))
+        })?;
+        let places = of_list(ListKind::Sorted(ListOrder { of_places: true, ..order }), keys);
+        return Ok(if order.of_places { places } else { lists::at_places(list, places) });
+    }
     if values_of(of).is_none() {
         return Ok(of_list(kind, list));
     }
@@ -121,7 +173,7 @@ fn of_sort_key(key: Expr, of: Type) -> Expr {
 // ---- Several lists ----
 
 /// The values of all lists in a list, one after the other. Those that are null are left out.
-fn flat(expr: &ast::Expr, list: Expr) -> Result<Expr> {
+pub fn flat(expr: &ast::Expr, list: Expr) -> Result<Expr> {
     if types::is_null(&list) {
         return Ok(list);
     }
@@ -133,7 +185,15 @@ fn flat(expr: &ast::Expr, list: Expr) -> Result<Expr> {
 }
 
 fn common(expr: &ast::Expr, name: &str, first: Expr, second: Expr) -> Result<Expr> {
-    let mut lists = types::alternatives(vec![Some(first), Some(second)])?.into_iter().map(distinct);
+    let both = types::alternatives(vec![Some(first), Some(second)])?;
+    if both[0].is_composite() {
+        let of = values_of(both[0].ty).expect("it's a list");
+        let mut both = both.into_iter().map(packed);
+        let (Some(first), Some(second)) = (both.next(), both.next()) else { return unsupported(expr) };
+        let result = common(expr, name, first?, second?)?;
+        return if name == "intersect" { lists::each_value(result, of, &|packed| Ok(structs::unpacked(packed, of))) } else { Ok(result) };
+    }
+    let mut lists = both.into_iter().map(distinct);
     let (Some(first), Some(second)) = (lists.next(), lists.next()) else { return unsupported(expr) };
     let (first, second) = (first?, second?);
     if name == "intersect" {
@@ -141,6 +201,21 @@ fn common(expr: &ast::Expr, name: &str, first: Expr, second: Expr) -> Result<Exp
     }
     let count = of_row(ListRow::CountCommon, first, vec![second.clone()]);
     Ok(if name == "has_any" { Expr::compare(Comparison::Gt, count, long(0)) } else { Expr::compare(Comparison::Eq, count, lists::length(second)) })
+}
+
+/// A list of rows with the values at the same place in each of these. The shorter ones are filled up with nulls, or the longer ones are cut.
+fn zipped(expr: &ast::Expr, lists: Vec<Expr>, is_cut: bool) -> Result<Expr> {
+    // Null counts as an empty list.
+    let lists: Vec<Expr> = lists.into_iter().map(|list| {
+        let empty = lists::empty(values_of(list.ty).expect("it's a list"));
+        list.or_else(empty)
+    }).collect();
+    let Some(count) = lists.iter().map(|list| lists::length(list.clone())).reduce(|left, right| Expr::extreme(!is_cut, left, right)) else { return unsupported(expr) };
+    let lists: Vec<Expr> = lists.into_iter().map(|list| of_row(ListRow::Resize { fills: false }, list, vec![count.clone()])).collect();
+    let are_there = lists::each_value(lists[0].clone(), Type::Boolean, &|_| Ok(Expr::constant(1, Type::Boolean)))?;
+    let of = Type::with_fields(lists.iter().map(|list| (String::new(), values_of(list.ty).expect("it's a list"))).collect());
+    let mut parts = [are_there].into_iter().chain(lists.into_iter().flat_map(Expr::stored));
+    Ok(Expr::each_stored(Type::list(of), &mut |_| parts.next().expect("there's one for each part")))
 }
 
 /// With this many values. Those that are missing are nulls, or another value.
@@ -160,7 +235,9 @@ fn aggregate(expr: &ast::Expr, name: &str, list: Expr, others: &[ast::Expr]) -> 
     let of = values_of(list.ty).expect("it's a list");
     let is_number = types::is_number(of) || of.is_float();
     let not_possible = || unsupported(format!("`{expr}` of {}", list.ty));
-    let count = || of_list(ListKind::Fold(Fold::Count), list.clone());
+    // Whether they are there is the first part of structs.
+    let first_part = || list.clone().stored().swap_remove(0);
+    let count = || of_list(ListKind::Fold(Fold::Count), first_part());
     let if_there_are = |least: i64, value: Expr| {
         let ty = value.ty;
         either(Expr::compare(Comparison::Ge, count(), long(least)), value, Expr::null(ty))
@@ -182,10 +259,11 @@ fn aggregate(expr: &ast::Expr, name: &str, list: Expr, others: &[ast::Expr]) -> 
         ("first", []) => lists::item(list, long(1)),
         ("last", []) => lists::item(list, long(-1)),
         ("any_value", []) => {
-            let place = of_list(ListKind::FirstPresent, list.clone());
+            let place = of_list(ListKind::FirstPresent, first_part());
             lists::item(list, place)
         }
         ("median", []) => median(expr, list.clone(), count())?,
+        ("mode", []) if list.is_composite() => by_equality(list, &|list| aggregate(expr, name, list, others).map(|value| value.expect("there's one for texts")))?,
         ("mode", []) => {
             intervals::check_key(list.ty)?;
             // Only its number is known to be the same, so it doesn't matter in which order the values are.
@@ -237,6 +315,11 @@ fn sum(list: Expr) -> Expr {
 
 fn extreme(expr: &ast::Expr, list: Expr, largest: bool, if_there_are: &dyn Fn(i64, Expr) -> Expr) -> Result<Expr> {
     let of = values_of(list.ty).expect("it's a list");
+    if of.is_composite() {
+        // Null comes last in both directions.
+        let sorted = sorted(expr, list, ListOrder { descending: largest, nulls_first: false, is_distinct: false, of_places: false })?;
+        return Ok(lists::item(sorted, long(1)));
+    }
     let kind = ListKind::Fold(Fold::Extreme { largest });
     if values_of(of).is_none() {
         return if of == intervals::PARTS { unsupported(format!("`{expr}`, because intervals of the same length can look different")) } else { Ok(if_there_are(1, of_list(kind, list))) };

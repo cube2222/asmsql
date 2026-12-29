@@ -533,13 +533,28 @@ impl Writer<'_> {
                 Shape::Structs { optional, fields }
             }
             Node::Lists { lists, values } => {
+                let within: Vec<usize> = entries.iter().flat_map(|entry| lists[*entry].clone()).flatten().collect();
+                // Without any nulls, older writers left out a level or two.
+                if let Node::Structs { fields, .. } = &**values && !within.iter().any(|entry| values.is_null(*entry)) && self.exotic && self.chance(2) {
+                    let mut path = path;
+                    let mut name = name.to_string();
+                    // Within the middle level of another list, it would look as if that was a struct.
+                    let is_in_list = around.last().is_some_and(|name| ["list", "bag"].contains(&&name[..]));
+                    if optional || is_in_list || self.chance(2) {
+                        schema.push(group(&name, own, 1).i32(6, 3));
+                        name = if fields.len() > 1 { self.random.pick(&["element", "list", "array"]).to_string() } else { self.random.pick(&["array", &format!("{name}_tuple")[..]]).to_string() };
+                        path.push(name.clone());
+                    }
+                    schema.push(group(&name, REPEATED, fields.len()));
+                    let fields = fields.iter().map(|(name, field)| self.shape(name, field, &within, &path, [repetition + 1, definition + 1], schema, leaves)).collect();
+                    return Shape::Lists { optional, values: Box::new(Shape::Structs { optional: false, fields }) };
+                }
                 let element = group(name, own, 1).i32(6, 3);
                 let element = if self.chance(2) { element.structure(10, Struct::new().structure(3, Struct::new())) } else { element };
                 let element = self.extended(element);
                 schema.push(element);
                 let between = *self.random.pick(&["list", "bag"]);
                 schema.push(group(between, REPEATED, 1));
-                let within: Vec<usize> = entries.iter().flat_map(|entry| lists[*entry].clone()).flatten().collect();
                 let name = *self.random.pick(&["element", "item", "array_element"]);
                 let values = self.shape(name, values, &within, &[&path[..], &[between.to_string()]].concat(), [repetition + 1, definition + 1], schema, leaves);
                 Shape::Lists { optional, values: Box::new(values) }

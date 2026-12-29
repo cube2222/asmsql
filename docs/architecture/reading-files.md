@@ -32,7 +32,7 @@ read:    l_extendedprice, only in these rows
 5. **Dictionaries.** If a page only has codes for the entries of a dictionary, a function such as `LIKE` can run once for each entry, and the codes look up its result.
 6. **Nulls** aren't stored among the values. So a kernel moves these to their rows, unless the batch has no nulls.
 7. **Lists** are stored as single values with two **levels** each, small numbers that say where a list starts and what's null. A kernel makes lists of them if they're needed. `cardinality(a)` only looks at the levels.
-8. **Structs** aren't stored at all, only their fields, and each of these is a column. A level says how much of `a.b.c` is there. So [the planner sees a column for each field](overview.md#what-a-value-looks-like), and one that says whether the struct is there. That one is read from the levels of whatever field the query needs anyway (`parquet/present.rs`).
+8. **Structs** aren't stored at all, only their fields, and each of these is a column. A level says how much of `a.b.c` is there. So [the planner sees a column for each field](overview.md#what-a-value-looks-like), and one that says whether the struct is there. That one is read from the levels of whatever field the query needs anyway (`parquet/present.rs`). A list of structs is a list for each field, and all of them are made separately.
 
 **Folders such as `year=2024/` are columns,** and so is the name of the file as `filename`, which isn't a part of `*` (`runtime/src/file_columns.rs`). They come after the columns of the files, and each file has a single value for them. So they're known like the bounds in a footer, also for joins, `min` and `ORDER BY` with `LIMIT`. The names of all files decide about their types.
 
@@ -58,6 +58,14 @@ If a check fails, the query gets an error with the file and the column.
 4. **Converting** a field, once something asks for it. If a value doesn't fit the type from the sample, the query fails.
 
 Fields that no filter needs are only searched for in the rows that are left, unless these are nearly all.
+
+**Compressed files** with gzip and zstd are decompressed on the way (`lines/compressed.rs`). Nobody can start in the middle of such a file, so there are three ways:
+
+- **Small files are one piece.** Whoever gets a file decompresses it, and goes through its lines right after that. With thousands of them, that's as parallel as it gets, and nothing has to be set up for each one.
+- **A large file gets a thread of its own,** which decompresses it from start to end and passes on what comes out. All others look for lines and fields in there.
+- **zstd files with many frames,** such as those from `COPY` and `pzstd`, are split at these. Finding them only takes a look at the header of each block.
+
+A piece is a part of the compressed file, because only the number of these is known in advance. A few bytes can stand for very many, A few bytes can stand for very many, so what comes out of a piece is passed on in **chunks**, usually of up to 2 MB.
 
 ## IO next to processing
 
@@ -95,7 +103,7 @@ Fields that no filter needs are only searched for in the rows that are left, unl
 
 `SELECT sum(l_quantity) FROM 'lineitem.parquet'` needs four, as `sqlasm --timing` shows: for Snappy, codes with 6 bits, the sum, and the result.
 
-**Plain Rust** reads footers, page headers, repeated codes, which rows are null, and unusual values.
+**Plain Rust** decompresses gzip, and reads footers, page headers, repeated codes, which rows are null, and unusual values.
 
 ## What must never break
 
@@ -110,6 +118,7 @@ Fields that no filter needs are only searched for in the rows that are left, unl
 - **A file with a single row group** is read by a single thread.
 - **Page indexes and Bloom filters** in Parquet files are ignored.
 - **JSON and CSV have no statistics,** so no part can be skipped.
+- **A large file with gzip,** or with zstd and a single frame, is decompressed by a single thread.
 - **If another program shortens a local file,** the process crashes.
 
 ## Where things are

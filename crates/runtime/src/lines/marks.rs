@@ -49,9 +49,15 @@ impl Marks {
         all.map(|marks| marks.capacity() * size_of::<u64>()).sum()
     }
 
-    /// Marks some bytes (at least one). [`LINES_SLACK`](compiler::LINES_SLACK) more bytes must be readable. Returns the state after
+    /// Marks some bytes. [`LINES_SLACK`](compiler::LINES_SLACK) more bytes must be readable. Returns the state after
     /// them for each one in which they could start. The marks can only be used after [`Marks::start_in`].
     pub fn mark(&mut self, bytes: &[u8], kind: Marker) -> [State; STATES] {
+        if bytes.is_empty() {
+            // Nothing comes out of some parts of a compressed file.
+            (self.len, self.before_quotes) = (0, 0);
+            self.firsts.iter_mut().flatten().for_each(|marks| marks.clear());
+            return [EMPTY, START, INSIDE, QUOTED];
+        }
         let [start, inside, quoted] = self.mark_from_all(bytes, kind);
         [if bytes.iter().all(is_nothing) { EMPTY } else { start }, start, inside, quoted]
     }

@@ -11,7 +11,7 @@
 //! The front end makes a query for each subquery that can't be merged into the one around it. What happens with them after that is up to the
 //! [`Planner`](crate::Planner).
 
-use crate::{Bounds, Column, Estimate, Expr, Facts, Plan, Type, unnest::MonthStep};
+use crate::{Bounds, Column, Estimate, Expr, ExprKind, Facts, Plan, Type, unnest::MonthStep};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     ops::Range,
@@ -148,6 +148,9 @@ pub struct Unnested {
     pub added: Added,
     /// About the same table as those columns. If there are several and some have fewer values, these are null after that. For a series, these are numbers about it.
     pub lists: Vec<Expr>,
+    /// How many of these belong together, one after the other, because they are [parts of a list of structs](Type::stored_types). They have the same lengths, so as long as one
+    /// of them stays, the others can be null if nobody needs their values.
+    pub together: Vec<usize>,
     /// Whether a row without any values comes once, with null in place of them.
     pub keeps_rows: bool,
     /// Counted from 1.
@@ -313,6 +316,24 @@ impl Unnested {
     pub fn below(&self) -> Side {
         let columns = self.side.columns.iter().chain(&self.lists).cloned().collect();
         Side { columns, ..self.side.clone() }
+    }
+
+    /// Whether some rows have null in place of a value that isn't there.
+    pub fn is_padded(&self) -> bool {
+        self.keeps_rows || self.added == Added::Lists && self.together.len() > 1
+    }
+
+    /// Which lists have to be read, if only some of their values are needed.
+    pub fn needed_lists(&self, needs_values: impl Fn(usize) -> bool) -> Vec<usize> {
+        let (mut needed, mut start) = (vec![], 0);
+        for count in &self.together {
+            let some: Vec<usize> = (start..start + count).filter(|number| needs_values(*number)).collect();
+            // One of them says how many values there are.
+            let is_there = |number: &usize| self.lists[*number].kind != ExprKind::Null;
+            needed.extend(if some.is_empty() { vec![(start..start + count).find(is_there).unwrap_or(start)] } else { some });
+            start += count;
+        }
+        needed
     }
 
     /// The types of all columns.

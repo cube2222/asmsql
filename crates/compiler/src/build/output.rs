@@ -1,7 +1,7 @@
 //! The last pipeline of a query, which makes the rows of the result, and the one before it if they are
 //! sorted.
 
-use super::{Ending, Query, Table, columns, numbers, filter::conjuncts, first::FirstKeys, order::Packing, sets::View, states::{self, Centered, Extreme, State, Stored, Sum}, steps::{ColumnStep, Remembered, Steps}, windows::NumberedRows};
+use super::{Ending, Query, Table, columns, numbers, filter::conjuncts, first::FirstKeys, order::Packing, sets::View, states::{self, Centered, Extreme, NULLS_IN_TAG, State, Stored, Sum}, steps::{ColumnStep, Remembered, Steps}, windows::NumberedRows};
 use crate::{
     Aggregate, Arithmetic, BestRow, Bounds, Column, Comparison, ConstantText, Exact, Expr, ExprKind, Facts, FirstOfGroups, FirstOfKeys, FloatFunction, GroupTable, Input, KeyEnd, Layout, LeftOfGroup, Order, Output, OutputColumn, OverTable,
     OfPairs, Pipeline, Rank, RowsToSort, Select, SortKey, SortedGroups, Spread, Step, TextOfRows, Type, Value, Ways, products_of,
@@ -496,8 +496,9 @@ fn keys(steps: &mut Steps, facts: &Facts, stored: &Stored) -> Vec<[Value; 2]> {
                 return steps.add_bounded(bounds, field);
             }
             let value = steps.add(field);
-            let tag = steps.add(|out| Step::Field { out, field: stored.tag.expect("some keys can be null") });
-            steps.add_bounded(bounds, |out| Step::Untag { out, value, tag, bit: nulls })
+            let (number, bit) = ((nulls - 1) / NULLS_IN_TAG, (nulls - 1) % NULLS_IN_TAG + 1);
+            let tag = steps.add(|out| Step::Field { out, field: stored.tags.start + number });
+            steps.add_bounded(bounds, |out| Step::Untag { out, value, tag, bit })
         };
         let first = read(key.field);
         values.push([first, if key.expr.ty.is_text() { read(key.field + 1) } else { first }]);

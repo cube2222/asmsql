@@ -177,8 +177,8 @@ impl Levels {
                 if values.is_empty() {
                     return push(1);
                 }
-                // They all have as many values.
-                let structs: Vec<_> = structs.iter().map(|(ty, item)| as_list(*ty, *item).expect("it's there as well")).collect();
+                // They all have as many values. In a broken file, they may not, and then some are null.
+                let structs: Vec<_> = structs.iter().map(|(ty, item)| as_list(*ty, item.or(Some(Item::Bytes(&[])))).expect("it's a list")).collect();
                 let mut of_value: Vec<(Type, Option<Item>)> = vec![];
                 for (number, item) in values.iter().enumerate() {
                     of_value.clear();

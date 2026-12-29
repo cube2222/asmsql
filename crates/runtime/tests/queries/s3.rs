@@ -2,6 +2,7 @@
 
 use crate::{
     common::*,
+    lines::compressed,
     s3_server::{Answer, NOW, Server},
 };
 use runtime::{Cancel, Engine, Error, Options, S3Options};
@@ -390,4 +391,54 @@ fn files_with_lines() {
     engine.query("SELECT sum(n) FROM 's3://bucket/large.json'").unwrap();
     let total: usize = server.ranges().into_iter().map(|(_, range)| range.len()).sum();
     assert!(total <= size + (1 << 20) + 1, "{total} of {size} bytes");
+}
+
+/// Many small CSV files with gzip, and large ones with JSON in all ways that they are decompressed.
+#[test]
+fn compressed_files() {
+    const LINES: usize = 1000;
+    const LARGE: usize = 200_000;
+    let small = (0..FILES).map(|i| {
+        let rows = lines(i * LINES..(i + 1) * LINES, |row| format!("{row},\"{}\"\n", if row % 9 == 0 { "a\nb,\"\"" } else { "c" }));
+        (format!("lines/{i:03}.csv.gz"), compressed(&[b"n,s\n", &rows[..]].concat(), true, 1 + i % 2))
+    });
+    // It's still a few pieces after that.
+    let random = &mut Random(4);
+    let large: String = (0..LARGE).map(|row| format!("{{\"n\": {row}, \"s\": \"{:016x}{:016x}\"}}\n", random.next(), random.next())).collect();
+    let large = [("large.json.gz", true, 1), ("large.json.zst", false, 1), ("frames.json.zst", false, 30)].map(|(name, is_gzip, parts)| (name.to_string(), compressed(large.as_bytes(), is_gzip, parts)));
+    let names = large.clone().map(|(name, bytes)| (name, bytes.len()));
+    let server = Server::start(small.chain(large), 10);
+    let s3 = S3Options { endpoint: Some(server.url.clone()), region: Some("here".into()), sign: false, patience: IMPATIENT };
+    let engine = Engine::new(Options { threads: 3, s3, ..Default::default() });
+    let all = |count: usize| [[Some(count as i128), Some((count * (count - 1) / 2) as i128)]];
+
+    server.answer(|i| match i % 15 {
+        3 => Answer::Status(503),
+        7 => Answer::BreakOff,
+        _ => Answer::After(Duration::from_millis(Random(i as u64).below(20) as u64)),
+    });
+    assert_eq!(rows(&engine.query("SELECT count(*), sum(n) FROM 's3://bucket/lines/*.csv.gz'").unwrap()), all(FILES * LINES));
+    assert_eq!(engine.query("SELECT n FROM 's3://bucket/lines/*.csv.gz' WHERE length(s) > 3").unwrap().rows.len(), (FILES * LINES).div_ceil(9));
+    for (name, size) in &names {
+        let table = format!("'s3://bucket/{name}'");
+        assert_eq!(rows(&engine.query(&format!("SELECT count(*), sum(n) FROM {table} WHERE length(s) = 32")).unwrap()), all(LARGE), "{name}");
+        assert!(*size > 4 << 20, "{name} only has {size} bytes");
+    }
+
+    let read = |sql: &str| {
+        server.answer(|_| NOW);
+        let result = engine.query(sql).unwrap();
+        (rows(&result), server.ranges().into_iter().map(|(_, range)| range.len()).collect::<Vec<_>>())
+    };
+    let first = [[Some(0)], [Some(1)], [Some(2)]];
+    // The sample is already enough.
+    let (found, ranges) = read("SELECT n FROM 's3://bucket/lines/*.csv.gz' LIMIT 3");
+    assert!(found == first && ranges.len() == 1, "{ranges:?}");
+    for (name, size) in names {
+        let (found, ranges) = read(&format!("SELECT n FROM 's3://bucket/{name}' LIMIT 3"));
+        assert!(found == first && ranges.iter().sum::<usize>() <= 3 << 20, "{ranges:?} of {size} bytes in {name}");
+        // No bytes are read twice, apart from those of the sample.
+        let (_, ranges) = read(&format!("SELECT sum(n) FROM 's3://bucket/{name}'"));
+        assert!(ranges.iter().sum::<usize>() <= size + (1 << 20) + 1, "{ranges:?} of {size} bytes in {name}");
+    }
 }

@@ -40,7 +40,11 @@ struct Lines(Vec<String>);
 
 impl Lines {
     fn add(&mut self, depth: usize, text: impl AsRef<str>) {
-        self.0.push(format!("{}{}", "  ".repeat(depth), text.as_ref()));
+        /// Nobody reads more than that, and the order of a list of structs takes many functions.
+        const LONGEST: usize = 2000;
+        let text = text.as_ref();
+        let end = text.char_indices().nth(LONGEST).map(|(end, _)| end);
+        self.0.push(format!("{}{}{}", "  ".repeat(depth), &text[..end.unwrap_or(text.len())], if end.is_some() { " ..." } else { "" }));
     }
 }
 
@@ -219,7 +223,7 @@ impl Planner<'_> {
             Origin::Unnested(of) => match of.added {
                 Added::Lists => {
                     let of_side = self.names_of_origin(&of.side.origin, &of.side.facts, names);
-                    format!("a row for each value of {}", of.lists.iter().map(|list| list.to_sql(&|number| of_side[number].clone())).collect::<Vec<_>>().join(" and "))
+                    format!("a row for each value of {}", of.lists.iter().filter(|list| list.kind != ExprKind::Null).map(|list| list.to_sql(&|number| of_side[number].clone())).collect::<Vec<_>>().join(" and "))
                 }
                 Added::Series(_) | Added::Months(..) => "a row for each value of a series".into(),
             },
@@ -247,7 +251,7 @@ impl Planner<'_> {
         };
         match origin {
             Origin::Union { sides, .. } => sides.iter().for_each(explain_side),
-            Origin::Unnested(of) => explain_side(&of.side),
+            Origin::Unnested(of) => explain_side(&of.below()),
             Origin::Chosen(chosen) => {
                 let (of, places) = (Side::whole(chosen.of.clone(), facts.clone()), Side::whole(chosen.by.clone(), chosen.places.clone()));
                 [of, places].iter().for_each(explain_side);

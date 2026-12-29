@@ -11,7 +11,7 @@ use std::{
 fn write_files(columns: &[TestColumn], directory: &Path) -> Vec<PathBuf> {
     let mut script = create_table(columns, directory);
     for version in ["v1", "v2"] {
-        for compression in ["snappy", "uncompressed", "zstd"] {
+        for compression in ["snappy", "uncompressed", "gzip", "zstd"] {
             for row_group_size in [2048, 122_880] {
                 let path = directory.join(format!("duckdb_{version}_{compression}_{row_group_size}.parquet"));
                 let options = format!("PARQUET_VERSION {version}, COMPRESSION {compression}, ROW_GROUP_SIZE {row_group_size}");
@@ -29,7 +29,7 @@ fn write_files(columns: &[TestColumn], directory: &Path) -> Vec<PathBuf> {
     let files = std::fs::read_dir(directory).unwrap().map(|f| f.unwrap().path());
     let mut files: Vec<PathBuf> = files.filter(|f| f.extension().is_some_and(|e| e == "parquet")).collect();
     files.sort();
-    assert_eq!(files.len(), 12 + 11);
+    assert_eq!(files.len(), 16 + 11);
     files
 }
 
@@ -158,7 +158,7 @@ fn files_that_differ() {
 fn columns_that_cannot_be_read() {
     let directory = Directory::new("parquet-test-unsupported");
     let file = directory.0.join("t.parquet");
-    let columns = "[1::DECIMAL(19, 2)] AS large, 'x' AS text, '00000000-0000-0000-0000-000000000001'::UUID AS uuid, {'a': 1, 'b': [1::DECIMAL(19, 2)]} AS struct, {'a': [1::DECIMAL(19, 2)]} AS nothing, [{'a': 1}] AS structs, 1::DECIMAL(18, 2) AS small";
+    let columns = "[1::DECIMAL(19, 2)] AS large, 'x' AS text, '00000000-0000-0000-0000-000000000001'::UUID AS uuid, {'a': 1, 'b': [1::DECIMAL(19, 2)]} AS struct, {'a': [1::DECIMAL(19, 2)]} AS nothing, map {'a': 1} AS map, 1::DECIMAL(18, 2) AS small";
     duckdb(&format!("COPY (SELECT {columns}) TO '{}' (FORMAT parquet);\n", file.display()));
     let mut engine = engine();
     engine.add("t", engine.open(&[&file]).unwrap());
@@ -170,7 +170,7 @@ fn columns_that_cannot_be_read() {
     assert_eq!(error("struct.b"), "not supported: the field `b`, which has decimals with more than 18 digits in lists");
     assert_eq!(error("nothing"), "not supported: column `nothing`, a struct without any field that can be read");
     assert_eq!(rows(&engine.query("SELECT struct.a FROM t GROUP BY struct.a").unwrap()), [[Some(1)]]);
-    assert_eq!(error("structs"), "not supported: column `structs`, which is nested");
+    assert_eq!(error("map"), "not supported: column `map`, which is nested");
     assert_eq!(engine.query("SELECT small FROM t GROUP BY small").unwrap().rows.len(), 1);
 }
 
@@ -246,7 +246,7 @@ fn split_bytes_of_other_types() {
         t = pa.table({'i': pa.array(rows, pa.int32()), 'b': pa.array([i << 40 for i in rows], pa.int64()), 'small': decimals(6), 'large': decimals(18)})\n\
         encodings = {name: 'BYTE_STREAM_SPLIT' for name in t.column_names}\n\
         pq.write_table(t, sys.argv[1], use_dictionary=False, column_encoding=encodings, compression=sys.argv[2], data_page_size=5000, write_batch_size=700)";
-    for compression in ["none", "snappy", "zstd"] {
+    for compression in ["none", "snappy", "gzip", "zstd"] {
         let mut command = Command::new("uv");
         command.args(["run", "--quiet", "--no-project", "--with", "pyarrow", "python", "-c", script]).arg(&file).arg(compression);
         assert!(command.status().unwrap().success());

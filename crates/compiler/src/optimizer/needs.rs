@@ -117,7 +117,7 @@ fn add<'a>(origin: &'a Origin, facts: &'a Facts, columns: BTreeSet<usize>, condi
             return add(&chosen.of, facts, columns, conditions, only_matched, all);
         }
         Origin::Unnested(of) => {
-            // Conditions about the values say nothing about the rows. But all lists are needed, because they decide how often each row comes.
+            // Conditions about the values say nothing about the rows. But lists are needed, because they decide how often each row comes.
             let rows = of.side.columns.len();
             let is_about_rows = |condition: &Expr| condition.column_numbers().iter().all(|column| *column < rows);
             let of_side = |condition: Expr| condition.with_columns(&|column| of.side.columns[column].clone());

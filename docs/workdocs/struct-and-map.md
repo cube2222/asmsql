@@ -69,7 +69,7 @@ Tried with DuckDB 2.0.1, DataFusion 56 and PostgreSQL 18.7.
 ## Steps
 
 1. Structs: reading fields from Parquet, making and taking apart, and as whole values. **Done.**
-2. Lists of structs, with `unnest`.
+2. Lists of structs, with `unnest`, and functions over lists. **Done.**
 3. Maps.
 
 **Tests:** random nested types, up to four levels deep, written by DuckDB and PyArrow, with nulls and empty lists on all levels, small pages and row groups. The same queries on nested files and on flat ones with the same content. Broken files whose levels contradict each other.

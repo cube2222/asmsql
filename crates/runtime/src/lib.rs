@@ -12,6 +12,7 @@ mod choice;
 mod chosen;
 mod compress;
 mod copy;
+mod decompress;
 mod each_value;
 mod describe;
 mod extremes;
@@ -78,13 +79,14 @@ use copy::{Copy, Target};
 use file_columns::Folders;
 use find::Opened;
 use limit::{QueryMemory, ReadMemory};
+use lines::Streams;
 use program::{Execution, Notes};
 use progression::ProgressionTable;
 use record::Record;
 use s3::S3;
 use schedule::{Budget, BufferPool, Fetched, Stop};
 use sink::Sink;
-use std::{collections::{HashMap, VecDeque}, io, ops::Range, path::Path, sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering::Relaxed}}};
+use std::{collections::{HashMap, VecDeque}, io, ops::Range, path::Path, sync::{Arc, Mutex, OnceLock, atomic::{AtomicUsize, Ordering::Relaxed}}};
 use union::UnionTable;
 use unnest::UnnestTable;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
@@ -205,7 +207,7 @@ impl Table {
         match self {
             Table::Memory(table) => table.morsels(None, scan.per_row).nth(1).is_none(),
             Table::Parquet(table) => table.morsels(scan, None).len() <= 1,
-            Table::Lines(table) => table.morsels(scan, table.piece_size(None).0).nth(1).is_none(),
+            Table::Lines(table) => table.has_one_piece(scan),
             // Its tables come one after the other.
             Table::Union(table) => table.is_for_one_thread(scan),
             Table::Unnest(table) => table.below().is_for_one_thread(&table.scan_below(scan).scan),
@@ -276,8 +278,9 @@ enum FileFormat {
 impl FileFormat {
     /// Goes by the end of the name.
     fn of(name: &str) -> Option<Self> {
-        match name.rsplit_once('.')?.1 {
-            "parquet" => Some(FileFormat::Parquet),
+        let without = decompress::without_ending(name);
+        match without.rsplit_once('.')?.1 {
+            "parquet" if without == name => Some(FileFormat::Parquet),
             "json" | "jsonl" | "ndjson" => Some(FileFormat::Lines(LineFormat::Json)),
             "csv" => Some(FileFormat::Lines(LineFormat::Csv { delimiter: None })),
             "tsv" => Some(FileFormat::Lines(LineFormat::Csv { delimiter: Some(b'\t') })),
@@ -591,7 +594,9 @@ impl Engine {
         let (sender, ready) = crossbeam_channel::unbounded();
         let (mut fetching, mut counted) = (None, None);
         let kernels = &TextKernels::new(columns, memory);
-        let (mut lines, mut threads) = (None, self.options.threads);
+        let (lines, mut threads) = (OnceLock::new(), self.options.threads);
+        // Large compressed files get threads of their own.
+        let (mut streams, mut of_streams) = (None, None);
         // With many columns, all threads together can need more than a small limit allows. Half of it is for the rest of the query.
         let fitting = |threads: usize, each: usize| {
             let fitting = threads.min((memory.left() / 2 / each.max(1)).max(1));
@@ -643,14 +648,17 @@ impl Engine {
                 fetching = Some(self.io.spawn(fetch));
             }
             Table::Lines(table) => {
-                let (piece, in_order) = table.piece_size(*enough);
+                let (pieces, in_order) = table.pieces(*enough, threads);
                 if part == Part::All {
                     stop.note(|| table.reading(scan));
                 }
-                threads = fitting(threads, table.usual_memory(columns, piece));
-                lines = Some(lines::Scan::new(table, piece, scan, kernels));
-                let morsels = table.morsels(scan, piece);
-                let first = |count: usize| table.morsels(scan, piece).take(count).map(|(_, fetch)| fetch.bytes()).sum::<usize>();
+                threads = fitting(threads, table.usual_memory(columns, pieces));
+                let lines = lines.get_or_init(|| lines::Scan::new(table, pieces, scan, kernels, &self.read_buffers));
+                let morsels = table.morsels(scan, pieces);
+                let streamed = table.streams(scan, pieces);
+                // Those that are decompressed need room for what comes out of them.
+                let for_streams = if streamed.is_empty() { 0 } else { pieces.size + 2 * pieces.chunk };
+                let first = |count: usize| table.morsels(scan, pieces).take(count).map(|(_, fetch)| fetch.bytes()).sum::<usize>().max(count * for_streams);
                 let most = self.options.memory - table.in_memory().min(self.options.memory / 2);
                 let budget = match () {
                     // There's only room for one at a time.
@@ -664,6 +672,11 @@ impl Engine {
                     () if table.is_remote() => Budget::new(most, most),
                     () => Budget::new(START_MEMORY.max(first(2 * threads)), most),
                 };
+                if !streamed.is_empty() {
+                    let ahead = if in_order { 0 } else if table.is_remote() { 8 } else { 2 };
+                    streams = Some(Streams { scan: lines, files: streamed, next: AtomicUsize::new(0), ahead, io: &self.io, budget: budget.clone(), memory, stop });
+                    of_streams = Some(sender.clone());
+                }
                 let fetch = schedule::fetch_all(morsels, Morsel::Lines, sender, budget, self.read_buffers.clone(), stop.clone());
                 fetching = Some(self.io.spawn(fetch));
             }
@@ -676,15 +689,24 @@ impl Engine {
             Table::Union(_) | Table::Unnest(_) | Table::Chosen(_) => unreachable!("only what they are made of is read here"),
         }
         let start = || Ok((start()?, self.column_buffers.lock().unwrap().pop().unwrap_or_default(), ReadMemory::new(memory)));
-        let workers = schedule::run_workers(threads, ready, stop, start, |(sink, buffers, memory), morsel| match (table, morsel) {
+        let work = |(sink, buffers, memory): &mut (S, ColumnBuffers, ReadMemory), morsel| match (table, morsel) {
             (Table::Memory(table), Morsel::Memory(number, rows)) => table.run((number, rows), chosen, kernels, sink, stop),
             (Table::Progression(table), Morsel::Progression(number, rows)) => table.run((number, rows), kernels, sink, stop),
             (Table::Parquet(table), Morsel::Parquet(morsel, data)) => table.run(morsel, chosen, &data, kernels, &mut buffers.parquet, memory, sink, stop),
             (Table::Lines(_), Morsel::Lines(morsel, data)) => {
-                let lines = lines.as_ref().expect("the scan has started");
+                let lines = lines.get().expect("the scan has started");
                 lines.run(morsel, data, &mut buffers.lines, memory, sink, stop)
             }
             _ => unreachable!("morsels belong to their table"),
+        };
+        let workers = std::thread::scope(|scope| {
+            if let Some((streams, sender)) = streams.as_ref().zip(of_streams.take()) {
+                for _ in 0..streams.files.len().min(threads) {
+                    let sender = sender.clone();
+                    scope.spawn(move || streams.run(&|piece| sender.send(piece.map(|(morsel, data)| Morsel::Lines(morsel, data))).is_ok()));
+                }
+            }
+            schedule::run_workers(threads, ready, stop, start, work)
         });
         if let Some(fetching) = fetching {
             // If it panicked, the queue ended early, and the result would be missing rows.

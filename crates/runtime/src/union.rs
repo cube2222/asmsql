@@ -200,11 +200,15 @@ impl Columns for Renamed<'_, '_> {
         self.columns.some(self.position(column), rows, are_last)
     }
 
-    fn list_values(&mut self, column: usize, rows: Option<&mut [u32]>) -> Result<Option<ListValues>> {
+    fn has_list_values(&self, column: usize) -> bool {
         let position = self.position(column);
         // If the lists themselves are another column, they have to be read anyway, and nothing is read twice.
         let is_same = |other: &Option<Column>| matches!(other, Some(Column::Scanned(other)) if *other == position);
-        if self.shared.columns.iter().filter(|other| is_same(other)).count() > 1 { Ok(None) } else { self.columns.list_values(position, rows) }
+        self.shared.columns.iter().filter(|other| is_same(other)).count() == 1 && self.columns.has_list_values(position)
+    }
+
+    fn list_values(&mut self, column: usize, rows: Option<&mut [u32]>) -> Result<ListValues> {
+        self.columns.list_values(self.position(column), rows)
     }
 }
 

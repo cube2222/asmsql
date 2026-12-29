@@ -4,7 +4,8 @@
 //! To add one, write it into one of the files, or into a new one. Between two queries, there's a line with only a `;`.
 //!
 //! - The tables are those of TPC-H. `-- Tables: job` at the top of a file is for the films of the Join Order Benchmark, and `-- Tables: hits` for the visits of ClickBench.
-//!   `-- Tables: lists` is for Parquet files with lists, see [`tables_with_lists`], and `-- Tables: events` for a JSON file, see [`events`]. TPC-H is there as well.
+//!   `-- Tables: lists` is for Parquet files with lists, see [`tables_with_lists`], `-- Tables: nested` for some with structs, see [`tables_with_structs`], and `-- Tables: events` for a
+//!   JSON file, see [`events`]. TPC-H is there as well.
 //! - If we differ from DuckDB on purpose, a line before the query says how to write the same for DuckDB: `-- DuckDB: btrim(x, '-') → trim(x, '-')`. If that's not possible,
 //!   the query belongs into one of the other tests, with the result that we expect.
 
@@ -74,6 +75,37 @@ fn tables_with_lists(data: &Path) -> Vec<PathBuf> {
     tables.iter().map(|(name, _, _)| file(&folder, name)).collect()
 }
 
+/// Files with structs, and lists of them, as an application would store them. DuckDB makes them from the tables of TPC-H.
+fn tables_with_structs(data: &Path) -> Vec<PathBuf> {
+    let table = |name: &str| format!("read_parquet('{}/tpch/tables/{name}.parquet')", data.display());
+    let (orders, lines, customer, nation, region) = (table("orders"), table("lineitem"), table("customer"), table("nation"), table("region"));
+    // Some orders have no items, and some have none that anybody knows.
+    let shop_orders = format!(
+        "SELECT o_orderkey AS id, o_orderdate AS day,
+            {{'id': c_custkey, 'name': c_name, 'address': {{'street': c_address, 'nation': n_name, 'region': r_name}}, 'balance': CASE WHEN c_acctbal > 0 THEN c_acctbal END}} AS customer,
+            CASE WHEN o_orderkey % 32 = 3 THEN [] ELSE items END AS items,
+            CASE WHEN o_orderkey % 3 > 0 THEN {{'method': split_part(o_orderpriority, '-', 2), 'clerk': o_clerk}} END AS shipping, o_totalprice AS total
+        FROM {orders} JOIN {customer} ON c_custkey = o_custkey JOIN {nation} ON n_nationkey = c_nationkey JOIN {region} ON r_regionkey = n_regionkey LEFT JOIN (
+            SELECT l_orderkey, list({{'part': l_partkey, 'supplier': l_suppkey, 'quantity': l_quantity::INTEGER, 'price': l_extendedprice, 'discount': l_discount, 'mode': l_shipmode, 'comment': l_comment,
+                'dates': {{'shipped': l_shipdate, 'returned': CASE WHEN l_returnflag = 'R' THEN l_receiptdate END}}, 'tags': CASE WHEN l_linenumber % 4 > 0 THEN [l_shipinstruct, l_linestatus] END}} ORDER BY l_linenumber) AS items
+            FROM {lines} WHERE l_orderkey % 32 > 1 GROUP BY l_orderkey
+        ) ON l_orderkey = o_orderkey WHERE o_orderkey < 600000 ORDER BY o_orderkey"
+    );
+    // Structs in lists in structs in lists.
+    let shop_customers = format!(
+        "SELECT c_custkey AS id, {{'name': c_name, 'phone': c_phone}} AS contact, orders FROM {customer} LEFT JOIN (
+            SELECT o_custkey, list({{'id': o_orderkey, 'day': o_orderdate, 'lines': lines}} ORDER BY o_orderkey) AS orders
+            FROM {orders} JOIN (SELECT l_orderkey, list({{'part': l_partkey, 'quantity': l_quantity::INTEGER}} ORDER BY l_linenumber) AS lines FROM {lines} GROUP BY l_orderkey) ON l_orderkey = o_orderkey
+            WHERE o_custkey < 30000 GROUP BY o_custkey
+        ) ON o_custkey = c_custkey WHERE c_custkey < 30000 ORDER BY c_custkey"
+    );
+    let tables = [("shop_orders", 1, shop_orders), ("shop_customers", 2, shop_customers)];
+    let file = |folder: &Path, name: &str| folder.join(format!("{name}.parquet"));
+    let script = |folder: &Path| tables.iter().map(|(name, version, query)| format!("COPY ({query}) TO '{}' (PARQUET_VERSION V{version});\n", file(folder, name).display())).collect();
+    let folder = stored_files("nested", script);
+    tables.iter().map(|(name, _, _)| file(&folder, name)).collect()
+}
+
 /// A JSON file with one event for each order, which has the customer, the lines of the order, and some tags. DuckDB makes it.
 fn events(data: &Path) -> PathBuf {
     let table = |name: &str| format!("read_parquet('{}/tpch/tables/{name}.parquet')", data.display());
@@ -99,6 +131,7 @@ fn open(tables: &str) -> (Engine, String, Vec<PathBuf>) {
     let mut files: Vec<PathBuf> = match tables {
         "hits" => vec![data.join("hits/hits_0.parquet")],
         "lists" => all_in("tpch/tables").chain(tables_with_lists(&data)).collect(),
+        "nested" => all_in("tpch/tables").chain(tables_with_structs(&data)).collect(),
         "events" => all_in("tpch/tables").chain([events(&data)]).collect(),
         "tpch" => all_in("tpch/tables").collect(),
         _ => all_in(tables).collect(),

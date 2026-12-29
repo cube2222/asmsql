@@ -175,7 +175,7 @@ impl Stop {
         self.cancel.is_cancelled() || self.enough.is_cancelled()
     }
 
-    async fn stopped(&self) {
+    pub(crate) async fn stopped(&self) {
         tokio::select! {
             () = self.cancel.cancelled() => {}
             () = self.enough.cancelled() => {}
@@ -210,11 +210,18 @@ impl Budget {
     }
 
     /// Waits until there's room. Something that's larger than the whole budget gets all of it.
-    async fn reserve(self: &Arc<Self>, bytes: usize) -> Reservation {
+    pub async fn reserve(self: &Arc<Self>, bytes: usize) -> Reservation {
         let units = bytes.div_ceil(UNIT).min(self.size.load(Relaxed));
         let permits = self.permits.acquire_many(units as u32).await.expect("the budget is never closed");
         permits.forget();
         Reservation { budget: self.clone(), units }
+    }
+
+    /// The same if there's room right now.
+    pub fn try_reserve(self: &Arc<Self>, bytes: usize) -> Option<Reservation> {
+        let units = bytes.div_ceil(UNIT);
+        self.permits.try_acquire_many(units as u32).ok()?.forget();
+        Some(Reservation { budget: self.clone(), units })
     }
 }
 
@@ -222,6 +229,16 @@ impl Budget {
 pub struct Reservation {
     budget: Arc<Budget>,
     units: usize,
+}
+
+impl Reservation {
+    /// Gives back what's more than this many bytes.
+    pub fn shrunk_to(mut self, bytes: usize) -> Self {
+        let less = self.units.saturating_sub(bytes.div_ceil(UNIT));
+        self.units -= less;
+        self.budget.permits.add_permits(less);
+        self
+    }
 }
 
 impl Drop for Reservation {
@@ -238,7 +255,7 @@ pub struct BufferPool(Mutex<Vec<Vec<u8>>>);
 
 impl BufferPool {
     /// A buffer of the given length, with any contents.
-    fn take(&self, len: usize) -> Vec<u8> {
+    pub fn take(&self, len: usize) -> Vec<u8> {
         let mut buffers = self.0.lock().unwrap();
         // The smallest one that's large enough, or else the largest.
         let fitting = buffers.iter().enumerate().filter(|(_, b)| b.capacity() >= len).min_by_key(|(_, b)| b.capacity());
@@ -271,7 +288,19 @@ pub struct Fetched {
     /// One for each range. The padding after them is readable, but not included.
     pub ranges: Vec<Bytes>,
     pool: Arc<BufferPool>,
-    _reservation: Reservation,
+    _reservation: Option<Reservation>,
+}
+
+impl Fetched {
+    /// Bytes that don't come right from a file.
+    pub fn new(bytes: Bytes, pool: Arc<BufferPool>, _reservation: Option<Reservation>) -> Fetched {
+        Fetched { ranges: vec![bytes], pool, _reservation }
+    }
+
+    /// Its room in the budget, for what's made from it.
+    pub fn take_reservation(&mut self) -> Option<Reservation> {
+        self._reservation.take()
+    }
 }
 
 impl Drop for Fetched {
@@ -310,7 +339,7 @@ pub async fn fetch_all<M: Send + 'static, R: Send + 'static>(
             let (ready, pool) = (ready.clone(), pool.clone());
             budget.reads.fetch_add(1, Relaxed);
             reads.spawn(async move {
-                let fetched = fetch.run(pool, reservation).await.map(|fetched| make(morsel, fetched));
+                let fetched = fetch.run(pool, Some(reservation)).await.map(|fetched| make(morsel, fetched));
                 // Nobody is left to receive it if the workers have stopped.
                 let _ = ready.send(fetched);
             });
@@ -336,7 +365,7 @@ impl Fetch {
         self.ranges.iter().map(|r| (r.end - r.start) as usize + self.padding).sum()
     }
 
-    async fn run(self, pool: Arc<BufferPool>, reservation: Reservation) -> Result<Fetched> {
+    pub async fn run(self, pool: Arc<BufferPool>, reservation: Option<Reservation>) -> Result<Fetched> {
         let Fetch { file, ranges, padding, .. } = self;
         let mut fetched: Vec<Option<Bytes>> = ranges.iter().map(|range| file.cached(range.clone(), padding)).collect();
         let len = |range: &Range<u64>| (range.end - range.start) as usize;
@@ -459,7 +488,7 @@ mod tests {
         runtime().block_on(async {
             let pool = Arc::new(BufferPool(Mutex::new(vec![vec![7; 200]])));
             let fetch = Fetch { number: 0, file: Arc::new(Ones), ranges: vec![10..20], padding: 64, least: vec![] };
-            let fetched = fetch.run(pool, Budget::new(UNIT, UNIT).reserve(1).await).await.unwrap();
+            let fetched = fetch.run(pool, Some(Budget::new(UNIT, UNIT).reserve(1).await)).await.unwrap();
             let Bytes::Buffer(buffer, 10) = &fetched.ranges[0] else { panic!("it was read") };
             assert_eq!(buffer[..], [[1; 10].as_slice(), &[0; 64]].concat());
         });

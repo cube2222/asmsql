@@ -136,6 +136,24 @@ Hand-written code on one core of the Graviton5, in ms (2026-12-24). The JSON fil
 
 Kuba agreed to that, because broken lines should be noticed. **Still missed:** wrong words such as `tru` in fields that aren't needed. And within nested values, brackets of the wrong kind, a colon in a list, and a comma in place of a colon.
 
+## Compressed CSV and JSON
+
+`SELECT l_shipmode, count(*), sum(l_extendedprice) ... GROUP BY l_shipmode` over TPC-H's `lineitem`, on 8 cores of a busy Graviton5 (2026-12-29). The CSV file has 773 MB, or 225 to 237 MB once it's compressed. The JSON file has 2M rows and 729 MB, or 97 MB with gzip:
+
+| | DuckDB, time | CPU time | Ours, time | CPU time |
+|---|---|---|---|---|
+| CSV, not compressed | 450 ms | 1,520 ms | 80 ms | 270 ms |
+| gzip, one file | 2,170 | 3,190 | 910 | 1,100 |
+| gzip, 2,003 files | 3,580 | 13,720 | 340 | 1,150 |
+| zstd, one frame | 1,150 | 2,240 | 690 | 890 |
+| zstd, frames of 8 MB from `pzstd` | 1,130 | 2,210 | 240 | 910 |
+| JSON with gzip | 1,080 | 1,730 | 410 | 580 |
+
+- **Decompressing takes most of the CPU time now,** about 70 to 75% for CSV. Our plain Rust for gzip makes 0.9 GB per second, in one thread. `gzip -d` takes 2.1 s for this file, and zlib 1.7. For zstd, it's the kernels that Parquet files use as well, with about 1.2 GB per second, and `zstd -d` takes 0.87 s.
+- **For one large file, that single thread decides how long it takes.** The rest is only about 250 ms of CPU time, for all others together. So decompressing one gzip file with several threads would help more than a faster decoder. With many files, it's the other way round.
+- **Parquet files with gzip** use the same code. The same query takes 100 ms of CPU time, and DuckDB 170.
+- **In CSV, frames have to be decompressed as a whole.** A piece only knows whether it starts within quotes once the one before it has been searched to its end. While frames of 8 MB came in chunks of 2 MB, all threads waited for each other.
+
 ## Filters about the names of files
 
 **Finding out which files are needed is worth a separate round of planning.** With a filter about `filename`, we open one file, plan the query with only its names and types, and look at which filters end up next to the table. That also finds a filter outside of a view, where DuckDB opens all files.

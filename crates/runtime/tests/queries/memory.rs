@@ -494,7 +494,7 @@ fn strings_after_the_first_bytes() {
         let texts: Vec<Option<&Vec<u8>>> = (0..50_000).map(|i| Some(if i < 49_990 { &first } else { &last })).collect();
         let options = Options { threads: 1, ..Default::default() };
         let result = query(vec![("s", MemoryColumn::text(&texts))], options, &format!("SELECT s FROM t ORDER BY s {order} LIMIT 10")).unwrap();
-        assert_eq!(result.rows.iter().map(|mut row| row.next().unwrap().unwrap()).collect::<Vec<_>>(), [runtime::Value::Text(&last); 10]);
+        assert_eq!(result.rows.iter().map(|mut row| row.next().unwrap().unwrap()).collect::<Vec<_>>(), vec![runtime::Value::Text(&last); 10]);
     }
 }
 

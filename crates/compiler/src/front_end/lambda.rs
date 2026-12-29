@@ -16,6 +16,7 @@ use super::{
     lists::{self, values_of},
     running_texts::call,
     star::Star,
+    structs,
     subqueries::Around,
     types, unsupported,
     walk::walk,
@@ -81,7 +82,6 @@ fn for_each(expr: &ast::Expr, values: &ast::Expr, value: Option<&ast::Expr>, fil
     /// Up to this many values, a list whose values are known one by one becomes a new one like that.
     const FEW: usize = 100;
     let list = list(expr, values, scope)?;
-    let of = values_of(list.ty).expect("it's a list");
     let [value, filter] = [value, filter].map(|lambda| lambda.map(|lambda| Lambda::new(expr, lambda, 1)).transpose());
     let (value, filter) = (value?, filter?);
     let mut both = |item: Expr, place: Expr| -> Result<(Expr, Option<Expr>)> {
@@ -97,15 +97,80 @@ fn for_each(expr: &ast::Expr, values: &ast::Expr, value: Option<&ast::Expr>, fil
         if !results.is_empty() && results.iter().all(|(_, filter)| is_known(filter)) {
             let ty = results[0].0.ty;
             let left: Vec<Option<Expr>> = results.into_iter().filter(|(_, filter)| filter.as_ref().is_none_or(|filter| types::constant(filter) == Some(1))).map(|(value, _)| Some(value)).collect();
-            return if left.is_empty() { Ok(Expr::list(ty, &[])) } else { lists::make(types::alternatives(left)?) };
+            return if left.is_empty() { Ok(lists::empty(ty)) } else { lists::make(types::alternatives(left)?) };
         }
     }
-    let own = own_columns();
-    let (value, filter) = both(Expr::column(own, of), Expr::column(own + 1, Type::Int64))?;
-    let others = RefCell::new(vec![]);
-    let each = Each { filter: filter.map(|filter| inside(&filter, own, Each::OTHERS, &others)), value: inside(&value, own, Each::OTHERS, &others) };
-    each.filter.iter().chain([&each.value]).try_for_each(|part| check(expr, part))?;
-    Ok(Expr::each_value(list, others.into_inner(), each))
+    let items = Items::of(list);
+    let (value, filter) = both(items.value(), items.place())?;
+    filter.iter().chain([&value]).try_for_each(|part| check(expr, part))?;
+    Ok(items.each(value, filter))
+}
+
+/// What lambdas are about: the values of a list and their places. While it's not known yet what's calculated from them, columns that no table has stand for these. A list of
+/// structs is [several lists](Type::stored_types), and only those are read that are needed.
+pub struct Items {
+    list: Expr,
+    /// The column that stands for the first part of a value. The place comes after all parts.
+    first: usize,
+}
+
+impl Items {
+    pub fn of(list: Expr) -> Items {
+        let first = own_columns(list.ty.stored_types().len() + 1);
+        Items { list, first }
+    }
+
+    pub fn value(&self) -> Expr {
+        let mut columns = self.first..;
+        Expr::each_stored(values_of(self.list.ty).expect("it's a list"), &mut |ty| Expr::column(columns.next().expect("there are enough numbers"), ty))
+    }
+
+    pub fn place(&self) -> Expr {
+        Expr::column(self.first + self.list.ty.stored_types().len(), Type::Int64)
+    }
+
+    /// The list with this value for each of its own ones, or for those that pass a filter.
+    pub fn each(&self, value: Expr, filter: Option<Expr>) -> Expr {
+        let ty = Type::list(value.ty);
+        let part = |value: Expr| {
+            let exprs = [value].into_iter().chain(filter.clone()).collect();
+            let (list, others, exprs) = self.in_columns(exprs, None, vec![]);
+            let mut exprs = exprs.into_iter();
+            let value = exprs.next().expect("that's the first one");
+            Expr::each_value(list, others, Each { filter: exprs.next(), value })
+        };
+        let mut parts = value.stored().into_iter().map(part);
+        Expr::each_stored(ty, &mut |_| parts.next().expect("there's one for each part"))
+    }
+
+    /// The same expressions as in [`Reduce`], given the column that stands for the result so far, or as in [`Each`] without one. Also returns the list that has the values, and the
+    /// others, of which some are known already. If several fields of a struct are needed, the lists of all but one of them are among the others.
+    fn in_columns(&self, exprs: Vec<Expr>, result: Option<usize>, mut others: Vec<Expr>) -> (Expr, Vec<Expr>, Vec<Expr>) {
+        let (value, place, first_other) = if result.is_some() { (Reduce::VALUE, Reduce::PLACE, Reduce::OTHERS) } else { (Each::VALUE, Each::PLACE, Each::OTHERS) };
+        let lists = self.list.clone().stored();
+        let own = own_columns(first_other);
+        let is_needed = |list: &usize| exprs.iter().any(|expr| !expr.find(|part| part.kind == ExprKind::Column(self.first + list)).is_empty());
+        let mut needed = (0..lists.len()).filter(is_needed);
+        let main = needed.next().unwrap_or(0);
+        let more: Vec<usize> = needed.collect();
+        let first = own + first_other + others.len();
+        others.extend(more.iter().map(|list| lists[*list].clone()));
+        let of_place = || Expr::column(own + place, Type::Int64);
+        let renumbered = |part: &Expr| match part.kind {
+            ExprKind::Column(number) if result == Some(number) => Some(Expr::column(own + Reduce::RESULT, part.ty)),
+            ExprKind::Column(number) if number == self.first + main => Some(Expr::column(own + value, part.ty)),
+            ExprKind::Column(number) if number == self.first + lists.len() => Some(of_place()),
+            ExprKind::Column(number) => {
+                let list = more.iter().position(|list| self.first + list == number)?;
+                Some(lists::item(Expr::column(first + list, lists[more[list]].ty), of_place()))
+            }
+            _ => None,
+        };
+        let (known, rest) = (first_other + others.len(), RefCell::new(vec![]));
+        let exprs = exprs.iter().map(|expr| inside(&expr.replaced(&renumbered), own, known, &rest)).collect();
+        others.extend(rest.into_inner());
+        (lists[main].clone(), others, exprs)
+    }
 }
 
 /// A filter that isn't a boolean can still be cast to one, as in DuckDB.
@@ -118,10 +183,10 @@ fn condition(expr: &ast::Expr, condition: Expr) -> Result<Expr> {
     }
 }
 
-/// While a lambda is looked at, columns from this number on stand for its arguments. No table has as many.
-fn own_columns() -> usize {
-    static LAMBDAS: AtomicUsize = AtomicUsize::new(0);
-    (1 << 40) + Reduce::OTHERS * LAMBDAS.fetch_add(1, Relaxed)
+/// So many columns that aren't those of any table. While a lambda is looked at, they stand for its arguments.
+fn own_columns(count: usize) -> usize {
+    static USED: AtomicUsize = AtomicUsize::new(1 << 40);
+    USED.fetch_add(count, Relaxed)
 }
 
 /// `list_reduce(a, lambda r, x: r + x, 0)`
@@ -134,26 +199,27 @@ fn reduced(expr: &ast::Expr, values: &ast::Expr, next: &ast::Expr, start: Option
         _ => values_of(list.ty).expect("it's a list"),
     };
     // The result of a step has the type that the next one gets, so both have to be the same in the end.
-    let own = own_columns();
-    let next = loop {
+    let result = own_columns(1);
+    let (items, next) = loop {
+        if ty.is_composite() {
+            return unsupported(format!("`{expr}`, because its result has the type {ty}"));
+        }
         if start.is_none() && values_of(list.ty) != Some(ty) {
             list = lists::cast(list, ty, false)?;
         }
-        let of = values_of(list.ty).expect("it's a list");
-        let arguments = [Expr::column(own + Reduce::RESULT, ty), Expr::column(own + Reduce::VALUE, of), Expr::column(own + Reduce::PLACE, Type::Int64)];
-        let next = next.call(&arguments, scope)?;
+        let items = Items::of(list.clone());
+        let next = next.call(&[Expr::column(result, ty), items.value(), items.place()], scope)?;
         let common = if types::is_null(&next) { ty } else { types::common(ty, next.ty)? };
         if common == ty {
-            break types::cast(next, ty)?;
+            break (items, types::cast(next, ty)?);
         }
         ty = common;
     };
+    check(expr, &next)?;
     let start = start.map(|start| types::cast(start, ty)).transpose()?;
     let start_number = start.is_some().then_some(0);
-    let others = RefCell::new(start.into_iter().collect());
-    let next = inside(&next, own, Reduce::OTHERS, &others);
-    check(expr, &next)?;
-    Ok(Expr::reduced(list, others.into_inner(), Reduce { start: start_number, next }))
+    let (list, others, mut next) = items.in_columns(vec![next], Some(result), start.into_iter().collect());
+    Ok(Expr::reduced(list, others, Reduce { start: start_number, next: next.remove(0) }))
 }
 
 /// The same expression as in [`Each`] or [`Reduce`], given how many arguments there are before the others. Whatever doesn't need the value or its place is only calculated once for each row, and goes to `others`. That's not possible if it can fail,
@@ -177,9 +243,6 @@ fn inside(expr: &Expr, own: usize, arguments: usize, others: &RefCell<Vec<Expr>>
 
 /// The planner would have to know about these.
 fn check(expr: &ast::Expr, part: &Expr) -> Result<()> {
-    if part.is_composite() {
-        return unsupported("lists of structs");
-    }
     let is_large = |part: &Expr| part.ty.is_large() || matches!(part.kind, ExprKind::LargeConstant(_));
     if part.find(is_large).is_empty() { Ok(()) } else { unsupported(format!("`{expr}`, because its lambda is about decimals that need more than 64 bits")) }
 }
@@ -255,6 +318,16 @@ impl<'a> Scope<'a> for LambdaScope<'_, 'a> {
         }
         if let ast::Expr::Identifier(name) = expr && let Some(argument) = self.argument(name) {
             return Ok(Some(argument.clone()));
+        }
+        if let ast::Expr::CompoundIdentifier(names) = expr && let Some(argument) = self.argument(&names[0]) {
+            // If there's JSON on the way, somebody asks for a part of the names.
+            let (value, count) = structs::fields_after(argument.clone(), &names[1..])?;
+            if count == names.len() - 1 {
+                return Ok(Some(value));
+            }
+            if let Some(of) = structs::fields_of(value.ty) {
+                return structs::no_field(expr, &names[count + 1].value, of);
+            }
         }
         // Outside of the lambda, names have the meaning that they have there, also those of other items of the same `SELECT`.
         if let ast::Expr::Identifier(_) = expr {

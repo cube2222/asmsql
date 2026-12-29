@@ -77,6 +77,15 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 - **`encode(x, 'base64')` has `=` at the end and no line breaks.** PostgreSQL breaks lines after 76 characters, and DataFusion leaves out the `=`. `decode` returns text, because we have no type for bytes.
 - **`string_agg` over a window with `ROWS` is an error for now.** With `ORDER BY` alone, it works.
 - **`version()` returns `sqlasm 0.1.0`.**
+- **The first bytes of a CSV or JSON file decide how it's compressed,** and not only its name. So an `x.csv.gz` that isn't compressed works, and so does gzip in a file called `x.csv`. DuckDB, DataFusion and ClickHouse fail for both.
+- **Zeros after the end of a gzip file are ignored,** as `gzip` itself does. A wrong checksum is an error, which DuckDB doesn't notice.
+- **With a `LIMIT`, a compressed file that's cut off is only an error** if the query gets that far.
+- **`unnest(items)` over a list of structs returns one column with the struct,** as in DuckDB. `unnest(items, recursive := true)` returns one for each field.
+- **Errors for now:** `array_agg(DISTINCT s ORDER BY ...)` of structs, and `list_reduce` with a struct as its result.
+- **`COPY` with `PARTITION_BY` to S3 keeps small files in memory until the end,** up to 8 MB for each, so that none of them appears before the query is done. With thousands of them, it can reach its memory limit and fail.
+- **If something fails while the files of a folder appear on S3,** some of them may be there already. S3 can't make several files appear at once.
+- **`OVERWRITE_OR_IGNORE` works on S3 as on a disk.** DuckDB says that it doesn't support that there.
+- **If the process is killed during an upload, parts of it stay on S3** and cost money, although nobody sees them. A rule for the bucket can remove them, which [writing files](../architecture/writing-files.md) describes.
 
 ## Waiting for Kuba
 

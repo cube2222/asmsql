@@ -167,7 +167,8 @@ impl Level {
         let of = Unnested {
             side: Side::whole(Origin::Query(query), Facts::unknown(types.iter().copied())),
             added: repeated.added,
-            lists: repeated.lists.iter().map(|list| list.map_columns(&|column| column - first.1)).collect(),
+            lists: repeated.lists.iter().flat_map(|list| list.clone().stored()).map(|list| list.map_columns(&|column| column - first.1)).collect(),
+            together: repeated.lists.iter().map(|list| list.ty.stored_types().len()).collect(),
             keeps_rows,
             has_place,
         };
@@ -176,7 +177,8 @@ impl Level {
         self.inputs.replace(inputs);
         self.tree.replace(tree);
         self.stored.set(None);
-        let mut columns: Vec<Expr> = columns.supported.into_iter().skip(types.len()).map(|column| column.expr).collect();
+        let mut stored = columns.supported.into_iter().skip(types.len()).map(|column| column.expr);
+        let mut columns: Vec<Expr> = repeated.types(has_place).into_iter().map(|ty| Expr::each_stored(ty, &mut |_| stored.next().expect("there's one for each part"))).collect();
         columns[0] = repeated.finished(columns[0].clone());
         columns
     }

@@ -144,8 +144,14 @@ impl Schema {
     /// Columns with these names and types, about which nothing else is known yet.
     pub fn unknown(columns: impl IntoIterator<Item = (String, Type)>) -> Self {
         let (names, types): (Vec<String>, Vec<Type>) = columns.into_iter().unzip();
+        let facts = Facts::unknown(types.iter().flat_map(|ty| ty.stored_types()));
+        Schema::with_types(names, &types, facts)
+    }
+
+    /// Columns with these types, of which some can have structs in them.
+    pub fn with_types(names: Vec<String>, types: &[Type], facts: Facts) -> Self {
         let composite = types.iter().enumerate().filter(|(_, ty)| ty.is_composite()).map(|(number, ty)| (number, *ty)).collect();
-        Schema { composite, ..Schema::new(names, Facts::unknown(types.into_iter().flat_map(Type::stored_types))) }
+        Schema { composite, ..Schema::new(names, facts) }
     }
 }
 

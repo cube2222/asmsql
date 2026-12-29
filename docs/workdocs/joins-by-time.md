@@ -178,6 +178,35 @@ Only reading the three columns of the prices already takes 68 ms and 164 MB. So 
 
 **Not done:** a pyramid over the smallest numbers as well, which would find whole blocks that match. And as-of lookups with a second inequality still try one row after the other.
 
+### Step 4, on 2026-12-28
+
+**How it runs** is in the [architecture](../architecture/joins-and-subqueries.md#how-a-join-runs). 5 million sessions, 50 million pairs with a minute, and up to 1,297 sessions at the same time. CPU time in ms, all measured one after the other, next to other jobs:
+
+| | DuckDB | Memory | Before | Memory | Now | Memory |
+|---|---|---|---|---|---|---|
+| Active sessions in each of 43,200 minutes | 7,133 | 953 MB | 694 | 1,632 MB | 265 | 192 MB |
+| The same with `LEFT JOIN` | 7,221 | 992 MB | 783 | 1,653 MB | 260 | 189 MB |
+| `count(*)`, `sum(price)` and `avg(pages)` | 7,412 | 1,003 MB | 816 | 2,824 MB | 386 | 260 MB |
+| For each of 50 countries, with a calendar for each | 536,975 | 1,989 MB | 2,066 | 1,645 MB | 564 | 1,326 MB |
+| The same as `GROUP BY s.country, m.minute` | 7,537 | 980 MB | 870 | 2,017 MB | 570 | 1,381 MB |
+| 1M long sessions in each of 720 hours, 91M pairs | 2,065 | 175 MB | 217 | 81 MB | 39 | 79 MB |
+| The same for each number of pages, up to 50 | 2,724 | 225 MB | 638 | 2,028 MB | 72 | 146 MB |
+
+With fewer other jobs, the first one took 200 instead of 651 ms of CPU time, and about 50 instead of 170 ms in total. DuckDB took 2,305.
+
+**Where the time of the first one goes now:** 56% is adding the sessions to their minutes, in generated code. 29% is calculating these minutes, and 6% is putting pairs together. Reading both columns of the sessions takes an eighth, and 135 of the 190 MB. Before, 36% went to searching for the minutes, and 21% to copying.
+
+- **The place of a minute is calculated.** Calendars are evenly spaced, so nothing has to be searched for. That's checked when the table is stored, and ends at the first gap that's different. It's also used for all other ranges and for as-of joins.
+- **It's known how many groups there are,** so the table of a thread is made for all of them, up to 8 MB. Before, most rows went through partitions, and the first query took 813 MB. The number of a group then takes the place of its hash, for another 10%.
+- **`GROUP BY s.country, m.minute`:** if a key is from the sessions, all different countries are looked for first. The calendar gets a row for each of them and each minute, and the rest is the same as with a calendar per country. That's only worth it with at least 16 times as many pairs as groups. How many there are is estimated from how long the first 16,384 sessions are, and how far the minutes are from each other. If sessions are filtered, a tenth of them is expected to be left. Looking for the countries stops once there are too many.
+- **`LEFT JOIN`** keeps minutes without any session, with a count of 0.
+
+**What we tried:** with numbers as hashes in a table that doesn't fit all groups, groups with numbers next to each other want the same slots, and that took three times as long.
+
+- **Only going by the number of sessions and groups,** for `GROUP BY s.country, m.minute`. If each session only lasts for a minute, making all groups took 532 instead of 282 ms, and three times the memory. With 4 minutes, it was 545 instead of 437, and with 8, 559 instead of 619. That's why a few sessions are looked at first now.
+
+**What's left:** if a filter leaves most of the sessions, pairs are still made in some cases where they aren't needed. The same goes if nothing is known about the minutes before they are read, such as in a CSV file.
+
 ## Tests
 
 - Random tables and conditions, compared with DuckDB, and with a simple version that compares all pairs. All ways have to be forced with an option, since tests are small.
@@ -189,7 +218,7 @@ Only reading the three columns of the prices already takes 68 ms and 164 MB. So 
 1. As-of lookups with their syntax, and the other ways to write them: done
 2. The other way around, and the choice between the two: done
 3. The pyramid for two inequalities: done
-4. Totals without pairs
+4. Totals without pairs: done
 5. As-of joins by text, such as dates that are stored as text. DuckDB and DataFusion have both. The first 8 bytes as a number, and the whole text only where these are equal, could be enough. Today, `LATERAL` with `LIMIT 1` works, but makes all pairs.
 6. Any of several equally good rows can be the match (Kuba, 2026-12-28), as long as the same query returns the same rows each time. So find out whether steps 1 and 2 get faster without the first one in the table: the place in each slot, and sorting rows with the same time.
 

@@ -6,7 +6,7 @@
 //! its first character comes right after a quote, where only a delimiter would make sense, and its last quote is in the middle of a
 //! value. From the next delimiter on, everything is right. So the start of a piece is marked for every state, and the rest once.
 
-use super::split::{STATES, State};
+use super::{objects::Objects, split::{STATES, State}};
 use crate::kernels::{marker, unquote};
 use compiler::csv::{Before, MARKED_AT_ONCE, Marked, Marker, Unquoted};
 use std::ops::Range;
@@ -40,13 +40,20 @@ pub struct Marks {
     before_quotes: usize,
     /// What comes after that for each state but the first one, until all of them are the same: separators and line breaks.
     firsts: [[Vec<u64>; 2]; STATES - 1],
+    /// The marks for JSON.
+    pub objects: Objects,
 }
 
 impl Marks {
     /// How many bytes it takes.
     pub fn size(&self) -> usize {
         let all = [&self.separators, &self.breaks, &self.quotes].into_iter().chain(self.firsts.iter().flatten());
-        all.map(|marks| marks.capacity() * size_of::<u64>()).sum()
+        all.map(|marks| marks.capacity() * size_of::<u64>()).sum::<usize>() + self.objects.size()
+    }
+
+    /// How far something is from the start of the piece as it is in the file, given how far it is now.
+    pub fn place(&self, at: usize) -> u64 {
+        (at - self.objects.added().partition_point(|added| (*added as usize) < at)) as u64
     }
 
     /// Marks some bytes. [`LINES_SLACK`](compiler::LINES_SLACK) more bytes must be readable. Returns the state after

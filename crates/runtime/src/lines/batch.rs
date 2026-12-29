@@ -2,7 +2,7 @@
 
 use super::{
     compressed::Decompressing,
-    Broken, Finder, Format, Found, LineTable, Lines, Read, Scan, Unescaped, Value,
+    Broken, Finder, Format, Found, LineTable, Lines, Marks, Read, Scan, Unescaped, Value,
     json::{locate, raw},
 };
 use crate::{
@@ -219,8 +219,10 @@ unsafe fn find_in_lines(function: &TextFunction, kernel: &OnceLock<Kernel>, text
 struct Origin<'q, 'a> {
     scan: &'a Scan<'q>,
     file: usize,
-    /// Where their bytes are in the file.
+    /// Where their piece is in the file, and how many bytes of it come before them.
     start: u64,
+    before: usize,
+    marks: &'a Marks,
 }
 
 /// Some rows of the lines that a thread has at the moment. The query lives for longer.
@@ -256,7 +258,7 @@ impl<'q, 'a, 'b> Batch<'q, 'a, 'b> {
         buffers.found.places.iter_mut().for_each(|places| places.resize(ROOM, 0));
         buffers.found.string_ends.resize_with(fields, Default::default);
         buffers.found.string_ends.iter_mut().for_each(|ends| ends.resize(ROOM, 0));
-        Batch { scan, finders, origin: Origin { scan, file, start }, lines, begin: 0, at: lines.start, rows: 0, failed: None, careful_until: 0, others: Others::Nowhere, left: 0, of_file: OfFile::new(scan.plan.kernels, &scan.table.file_columns, file), numbers: vec![], buffers, memory }
+        Batch { scan, finders, origin: Origin { scan, file, start, before: lines.before, marks: lines.marks }, lines, begin: 0, at: lines.start, rows: 0, failed: None, careful_until: 0, others: Others::Nowhere, left: 0, of_file: OfFile::new(scan.plan.kernels, &scan.table.file_columns, file), numbers: vec![], buffers, memory }
     }
 
     /// Goes to the next batch, and returns how many rows it has. `None` if there are no more lines. If a line is broken, that's
@@ -316,12 +318,15 @@ impl<'q, 'a, 'b> Batch<'q, 'a, 'b> {
             if !self.scan.table.file_columns.numbers_rows(self.scan.plan.kernels.columns[column].number) {
                 return self.of_file.column(column);
             }
-            let (first, starts) = (file_columns::first_number(self.origin.file) + self.origin.start as i64, &self.buffers.found.starts);
+            // The place of its first byte in the file, which no other row has.
+            let Origin { file, start, before, marks, .. } = self.origin;
+            let (first, starts) = (file_columns::first_number(file) + start as i64, &self.buffers.found.starts);
+            let number = |row: usize| first + marks.place(before + starts[row] as usize) as i64;
             self.numbers.clear();
             self.numbers.reserve(ROOM);
             match rows {
-                None => self.numbers.extend(starts.iter().map(|start| first + *start as i64)),
-                Some(rows) => self.numbers.extend(rows.iter().map(|row| first + starts[*row as usize] as i64)),
+                None => self.numbers.extend((0..starts.len()).map(number)),
+                Some(rows) => self.numbers.extend(rows.iter().map(|row| number(*row as usize))),
             }
             return Ok(ColumnBatch { values: self.numbers.as_ptr().cast(), valid: null() });
         };
@@ -495,11 +500,15 @@ impl Origin<'_, '_> {
         };
         let value: String = String::from_utf8_lossy(value).chars().take(50).collect();
         let what = format!("column `{}` only has {kind} in the first rows, but this is `{value}`{}", names[column], if loses_zone { ". With a larger sample, the whole column could get a time zone" } else { "" });
-        self.scan.error(self.file, self.start + place as u64, what)
+        self.error(place, what)
     }
 
     fn broken(&self, Broken { at, what }: Broken) -> Error {
-        self.scan.error(self.file, self.start + at as u64, what)
+        self.error(at, what)
+    }
+
+    fn error(&self, at: usize, what: impl std::fmt::Display) -> Error {
+        self.scan.error(self.file, self.start + self.marks.place(self.before + at), what)
     }
 }
 
@@ -523,7 +532,7 @@ mod tests {
     use crate::{
         Engine, LineFormat, Options,
         limit::unlimited,
-        lines::{Marks, State},
+        lines::State,
         storage::InMemory,
     };
     use compiler::{LINES_SLACK, Pipelines};
@@ -548,10 +557,10 @@ mod tests {
             let scan = Scan::new(&table, table.pieces(None, 1).0, &pipelines.scan, &kernels, &pool);
             let start = if format == LineFormat::Json { 0 } else { 4 };
             let (bytes, mut marks) = (&bytes[..file.len()], Marks::default());
-            table.format.explore(bytes, &scan.plan.columns, &mut marks);
+            table.format.mark(bytes, &scan.plan.columns, &mut marks);
             table.format.lines(bytes, State::default(), &mut marks);
             let mut buffers = Buffers::default();
-            let mut batch = Batch::new(&scan, 0, &scan.plan.finders, Lines { bytes, start, marks: &marks }, 0, &mut buffers, unlimited());
+            let mut batch = Batch::new(&scan, 0, &scan.plan.finders, Lines { bytes, start, before: 0, marks: &marks }, 0, &mut buffers, unlimited());
             let mut row = 0;
             while let Some(rows) = batch.next().unwrap() {
                 let [numbers, texts] = [0, 1].map(|column| batch.all(column).unwrap());

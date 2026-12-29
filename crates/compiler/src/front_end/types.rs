@@ -58,6 +58,21 @@ pub fn is_null(expr: &Expr) -> bool {
     }
 }
 
+/// Whether it's a null with a certain type, such as the result of a subquery that can't have any rows. A plain `NULL` counts as an `INTEGER`, so nothing tells it from a null of that.
+pub fn is_typed_null(expr: &Expr) -> bool {
+    is_null(expr) && expr.ty != Type::Int32
+}
+
+/// The type that some values have in common, given how to find that for two of them. A null only counts if its type fits, and an empty list only if nothing else has a type.
+fn common_of<'a>(values: impl Iterator<Item = &'a Expr> + Clone, common: impl Fn(Type, Type) -> Result<Type>) -> Result<Type> {
+    let mut types = values.clone().filter(|value| !is_null(value) && !lists::fits_any(value)).map(|value| value.ty);
+    let nulls = || values.clone().filter(|value| is_typed_null(value)).map(|value| value.ty);
+    let any = || values.clone().find(|value| !is_null(value)).or(values.clone().next()).map_or(Type::Int32, |value| value.ty);
+    let first = types.next().or_else(|| nulls().next()).unwrap_or_else(any);
+    let ty = types.try_fold(first, &common)?;
+    Ok(nulls().fold(ty, |ty, null| common(ty, null).unwrap_or(ty)))
+}
+
 /// A null fits next to values of any type.
 fn with_same_type([left, right]: [Expr; 2]) -> [Expr; 2] {
     let (left_ty, right_ty) = (left.ty, right.ty);
@@ -1409,9 +1424,7 @@ pub fn same_type_in_rows(values: Vec<Expr>) -> Result<Vec<Expr>> {
         let kind = intervals::common_kind(values.iter());
         return values.into_iter().map(|value| intervals::as_kind(value, kind)).collect();
     }
-    let mut types = values.iter().filter(|value| !is_null(value) && !lists::fits_any(value)).map(|value| value.ty);
-    let ty = types.next().or_else(|| values.iter().find(|value| !is_null(value)).map(|value| value.ty)).unwrap_or(values[0].ty);
-    let ty = types.try_fold(ty, |a, b| if a == Type::Text || b == Type::Text { Ok(Type::Text) } else { common(a, b) })?;
+    let ty = common_of(values.iter(), |a, b| if a == Type::Text || b == Type::Text { Ok(Type::Text) } else { common(a, b) })?;
     values.into_iter().map(|value| cast(value, ty)).collect()
 }
 
@@ -1426,13 +1439,7 @@ pub fn alternatives(values: Vec<Option<Expr>>) -> Result<Vec<Expr>> {
         let kind = intervals::common_kind(values.iter().flatten());
         return values.into_iter().map(|value| value.map_or(Ok(Expr::null(Type::Interval(kind))), |value| intervals::as_kind(value, kind))).collect();
     }
-    // A list without any values can have any type as well.
-    let mut types = values.iter().flatten().filter(|value| !is_null(value) && !lists::fits_any(value)).map(|value| value.ty);
-    let is_there = |value: &&Expr| !is_null(value);
-    let first = types.next().or_else(|| values.iter().flatten().find(is_there).or(values.iter().flatten().next()).map(|value| value.ty)).unwrap_or(Type::Int32);
-    let ty = types.try_fold(first, common)?;
-    // Such as `NULL::DOUBLE`. If its type doesn't fit, it doesn't matter.
-    let ty = values.iter().flatten().filter(|value| is_null(value)).fold(ty, |ty, null| common(ty, null.ty).unwrap_or(ty));
+    let ty = common_of(values.iter().flatten(), common)?;
     values.into_iter().map(|value| value.map_or(Ok(Expr::null(ty)), |value| cast(value, ty))).collect()
 }
 

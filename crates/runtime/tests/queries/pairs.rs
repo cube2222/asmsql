@@ -149,6 +149,7 @@ fn unusual_pairs() {
         ("SELECT k, corr(a, b), regr_r2(a, b), stddev(a) FROM same GROUP BY k ORDER BY k", "0 NULL 1.0 0.0; 1 NULL 1.0 0.0; 2 NULL 1.0 0.0"),
         // The largest one is exactly 1, although the numbers are large.
         ("SELECT corr(x, x), corr(y, x), regr_slope(y, x), regr_r2(y, x), regr_count(y, x) FROM line", "1.0 -1.0 -2.0 1.0 100000"),
+        ("SELECT corr(y, x ORDER BY x), corr(x, x ORDER BY y DESC, x) FROM line", "-1.0 1.0"),
         ("SELECT corr(a, b), covar_pop(a, b), regr_count(a, b), regr_avgx(a, b) FROM nans", "nan nan 3 2.0"),
         ("SELECT corr(a, b), covar_samp(a, b), covar_pop(a, b), regr_sxy(a, b), regr_count(a, b) FROM nans WHERE b = 1", "NULL NULL 0.0 0.0 1"),
         ("SELECT corr(a, b), covar_pop(a, b), regr_sxx(a, b), regr_count(a, b), product(a), bit_or(b::BIGINT) FROM nans WHERE b > 5", "NULL NULL NULL 0 NULL NULL"),
@@ -173,7 +174,6 @@ fn unsupported_calls() {
         ("corr(a)", "corr(a)"),
         ("corr(a, s)", "`s` is of VARCHAR"),
         ("corr(DISTINCT a, a)", "corr(DISTINCT a, a)"),
-        ("corr(a, a ORDER BY a)", "corr(a, a ORDER BY a)"),
         ("bit_and(s)", "it's of VARCHAR"),
         ("bit_or(a > 1)", "it's of BOOLEAN"),
         ("bit_or(1.5)", "it's of DECIMAL"),

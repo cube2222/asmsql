@@ -1,20 +1,23 @@
 #!/usr/bin/env python3
 """Where PostgreSQL, DuckDB and DataFusion all agree, and we do something else.
 
-    scripts/semantics/differences.py [part of a question] [--all]
+    scripts/semantics/differences.py [part of a question] [--all] [--two] [--random=5000] [--seed=1]
 
-It asks all four engines thousands of small questions: every function, operator, cast and aggregate that the three others have, with values at the limits of each type. The ones of
-`compare.py` come on top. What it compares is the value, its type, how it's printed if all others print the same, and whether it's an error. It takes about a minute.
+It asks all four engines thousands of small questions: every function, operator, cast and aggregate that the three others have, with values at the limits of each type, and the
+statements in `syntax.py`, of which some are random. The ones of `compare.py` come on top. What it compares is the value, its type, how it's printed if all others print the same,
+the names of the columns, and whether it's an error. It takes about a minute.
+
+DataFusion understands more with the dialects of PostgreSQL and DuckDB. So whatever it doesn't understand on its own is asked again with these.
 
 We're asked everything twice, once with constants and once with the same values in the columns of a table, which has to give the same.
 
-Where we differ on purpose, or know what's missing, there's a reason in `ON_PURPOSE`. `--all` shows these as well.
+Where we differ on purpose, or know what's missing, there's a reason in `ON_PURPOSE`. `--all` shows these as well. With `--two`, it's enough if PostgreSQL and DuckDB agree.
 
 PostgreSQL has to run already, see local/tools/postgres/run.sh. The engine is target/debug/sqlasm, or whatever SQLASM says.
 """
 import collections, csv, decimal, functools, io, itertools, os, re, subprocess, sys, tempfile, time
 from concurrent.futures import ThreadPoolExecutor
-import compare
+import compare, syntax
 from compare import SQLASM, TOOLS
 
 decimal.getcontext().prec = 400
@@ -304,6 +307,9 @@ ON_PURPOSE = [
     ("with columns", r"DECIMAL\((30,20|38,0)\)", "Both sides get as many digits after the point first, which can be more than 38 together. That's an error, as in DuckDB and DataFusion. docs/sql-semantics.md#numbers"),
     ("with columns", r"AS VARCHAR\) AS INTERVAL|array_append.*VARCHAR.*NULL\)", "Not there yet: only constants can be cast to intervals. And a null of no type fits anywhere"),
     ("not supported here", r"week.*NULL AS INTERVAL", "There's no `week` of an interval. The others return null for null"),
+    ("another order", r"", "Rows with the same key can come in any order, and others often agree about these anyway"),
+    ("only works here", r" MINUS ", "Another word for `EXCEPT`, as in Oracle"),
+    ("another value", r"(LIMIT|OFFSET) \d", "Which rows a `LIMIT` leaves is only certain if there's an order for all of them"),
     ("another value", r"chr\(10\)|E'a", "Only how it looks here: we print one line for each row, and this has line breaks"),
 ]
 
@@ -316,6 +322,9 @@ ZONE = "UTC"
 
 def in_dialect(sql, engine):
     sql = sql.replace("{sign}", SIGN.get(engine, "sign"))
+    if engine == "PostgreSQL" and sql.count("(") > sql.count(")"):
+        # That's certainly a mistake in the syntax, but its tool would wait for the end of the bracket.
+        return "SELECT 1 1"
     if engine == "DataFusion":
         # Its usual timestamps have nanoseconds, and end in 2262.
         sql = re.sub(r"\bAS TIMESTAMP\)", "AS TIMESTAMP(6))", sql)
@@ -354,6 +363,13 @@ def at_marks(out):
     return re.split(rf"^{MARK}\n{MARK} \d+\n", out, flags=re.M)[1:-1]
 
 
+DIALECTS = ["PostgreSQL", "DuckDB"]
+
+
+def in_other_dialect(dialect, questions):
+    return in_one_process(COMMANDS["DataFusion"], [f"SET datafusion.sql_parser.dialect = '{dialect}'", *questions])[1:]
+
+
 ENVIRONMENT = {
     **os.environ, "TZ": ZONE, "PGTZ": ZONE, "DATAFUSION_EXECUTION_TIME_ZONE": ZONE,
     "LD_LIBRARY_PATH": str(TOOLS / "postgres/root/usr/lib/aarch64-linux-gnu"), "PGOPTIONS": "-c statement_timeout=10s -c temp_file_limit=2GB",
@@ -379,7 +395,8 @@ def ask_ours(questions):
     if len(questions) == 1:
         return [result.stdout if result.returncode in [0, 1] else f"error: it crashed with {result.returncode}: {result.stdout}"]
     if result.returncode == 0:
-        return at_marks(result.stdout)
+        # There's an empty line between all results.
+        return [out.removeprefix("\n").removesuffix("\n") for out in at_marks(result.stdout)]
     middle = len(questions) // 2
     return ask_ours(questions[:middle]) + ask_ours(questions[middle:])
 
@@ -406,14 +423,16 @@ UNKNOWN = {
 class Answer:
     """`kind` is `value`, `error`, `unprinted`, or `unknown` if the engine doesn't understand the question."""
     def __init__(self, engine, out, is_single):
-        self.text, self.rows, self.ty = out.strip("\n"), None, None
+        self.text, self.rows, self.ty, self.names = out.strip("\n"), None, None, None
         failed = re.search(ERRORS.get(engine, r"^error: "), out, re.M)
         if failed:
             # DataFusion's tool can't print a list next to other columns, so the two others have to be enough there.
             self.kind = "unprinted" if "is not supported in CSV" in out else "unknown" if re.search(UNKNOWN[engine], out, re.M) else "error"
             return
         self.kind = "value"
-        rows = [row for row in rows_of(out, "\t" if engine == "Ours" else ",") if row][1:]
+        rows = rows_of(out, "\t" if engine == "Ours" else ",")
+        # DataFusion prints nothing at all if there are no rows. And an empty line is a null if there's one column.
+        names, rows = (tuple(rows[0]), [row or [""] for row in rows[1:]]) if rows else (None, [])
         if is_single:
             # Two rows if the values were in columns.
             assert rows and all(row == rows[0] for row in rows) and len(rows[0]) == 3, (engine, out)
@@ -422,10 +441,11 @@ class Answer:
             self.text = "NULL" if is_null in ["t", "true"] else value
             self.rows = None if self.text == "NULL" and is_null in ["t", "true"] else canonical(value, self.ty)
         else:
+            self.names = names
             self.rows = [tuple(None if value in ["", "NULL"] else canonical(value, None) for value in row) for row in rows]
 
     def shown(self):
-        first = " ".join(self.text.split())
+        first = " / ".join(self.text.split("\n"))
         return (first if len(first) <= 90 else first[:87] + "...") + (f"  ({self.ty})" if self.kind == "value" and self.ty else "")
 
 
@@ -463,6 +483,8 @@ def canonical(text, ty):
         return canonical(text, "null[]")
     if re.fullmatch(r"-?\d+(\.\d*)?(e[+-]?\d+)?", lower):
         number = decimal.Decimal(lower)
+        if ty is None and abs(number) < 2**53:
+            return float(f"{number:.14e}")
         # Floats may differ in the last digit.
         return float(f"{number:.14e}") if ty in ["double", "real", None] and "." in lower or "e" in lower else number + 0
     if match := re.fullmatch(r"(\d{4,}-\d\d-\d\d)(?:[T ](\d\d:\d\d:\d\d)(\.\d+)?(Z|[+-]\d\d(?::?\d\d)?)?)?( BC)?", text):
@@ -492,20 +514,58 @@ def interval(text):
 
 # ---- What's shown ----
 
+def is_out_of_order(question, answer):
+    """Whether the rows aren't sorted by the first keys, as far as these are columns of the result."""
+    inner, depth = "", 0
+    for char in question:
+        depth += (char == "(") - (char == ")")
+        inner += char if depth == 0 else " "
+    if " ORDER BY " not in inner or not answer.names:
+        return False
+    keys = question[inner.rindex(" ORDER BY ") + 10:]
+    keys = re.sub(r" (LIMIT|OFFSET|FETCH) .*", "", keys)
+    if "(" in keys:
+        return False
+    rows = [()] * len(answer.rows)
+    for key in keys.split(","):
+        match = re.fullmatch(r"\s*(\d+|\w+)( ASC| DESC)?( NULLS FIRST| NULLS LAST)?\s*", key)
+        names = [name.lower() for name in answer.names]
+        if not match or not match[1].isdigit() and names.count(match[1].lower()) != 1:
+            break
+        column = int(match[1]) - 1 if match[1].isdigit() else names.index(match[1].lower())
+        values = [row[column] for row in answer.rows]
+        # A text that looks like a number is one here.
+        if len({type(value) for value in values if value is not None}) > 1 or match[1] == "0" or column >= len(names):
+            break
+        place = {value: number for number, value in enumerate(sorted({value for value in values if value is not None}, key=lambda value: value.encode() if isinstance(value, str) else value))}
+        null = -len(place) - 1 if "FIRST" in (match[3] or "") else len(place) + 1
+        rows = [(*row, null if value is None else -place[value] if match[2] == " DESC" else place[value]) for row, value in zip(rows, values)]
+    return any(first > second for first, second in itertools.pairwise(rows))
+
+
 def difference(others, ours, is_ordered):
     """What we do in another way than all others, who all do the same."""
     others = [answer for answer in others if answer.kind != "unprinted"]
     kinds = {answer.kind for answer in others}
     if kinds == {"error"} and ours.kind == "value":
         return "an error in all others"
+    # Functions and types that only we have are fine.
+    if kinds <= {"error", "unknown"} and ours.kind == "value" and ours.names:
+        return "only works here"
     if kinds != {"value"}:
         return None
     if any(answer.rows != others[0].rows and (is_ordered or sorted(answer.rows, key=repr) != sorted(others[0].rows, key=repr)) for answer in others[1:]):
         return None
     if ours.kind != "value":
         return "an error only here" if ours.kind == "error" else "not supported here"
-    if ours.rows != others[0].rows and (is_ordered or sorted(ours.rows, key=repr) != sorted(others[0].rows, key=repr)):
-        return "another value"
+    if ours.rows != others[0].rows:
+        # Nobody has to agree about rows with the same key, but then they're often the same anyway.
+        has_same = isinstance(ours.rows, list) and sorted(ours.rows, key=repr) == sorted(others[0].rows, key=repr)
+        if not has_same or is_ordered:
+            return "another order" if has_same else "another value"
+    names = {answer.names for answer in others if answer.names}
+    if len(names) == 1 and ours.names and ours.names not in names:
+        return "another name"
     # A null of no type fits anywhere.
     if len({answer.ty for answer in others}) == 1 and ours.ty not in [others[0].ty, "null"]:
         return "another type"
@@ -519,9 +579,10 @@ def main():
     start_time = time.time()
     wanted = [argument for argument in sys.argv[1:] if not argument.startswith("--")]
     shows_all = "--all" in sys.argv
+    count, seed, shown = [int(next((argument.split("=")[1] for argument in sys.argv if argument.startswith(name)), usual)) for name, usual in [("--random=", 5000), ("--seed=", 1), ("--show=", 3)]]
     # The name of what it's about, the question, and whether it has a single value.
     asked = [(name, question, True) for name, questions in itertools.chain(functions(), operators(), casts(), aggregates()) for question in questions]
-    asked += [(name, question, False) for name, question in statements()]
+    asked += [(name, question, False) for name, question in itertools.chain(statements(), syntax.questions(count, seed))]
     asked += [(case[0], case, False) for case in compare.CASES if "{json}" not in case[1]]
     asked = [one for one in asked if all(part in one[0] or part in str(one[1]) for part in wanted)]
 
@@ -544,6 +605,16 @@ def main():
             answers[engine] = [out for part in parts for out in part.result()]
             if "--times" in sys.argv:
                 print(f"{engine} was done after {time.time() - start_time:.1f} s", file=sys.stderr)
+        for dialect in DIALECTS:
+            left = [number for number, (_, _, is_single) in enumerate(asked) if Answer("DataFusion", answers["DataFusion"][number], is_single).kind == "unknown"]
+            questions = [question_for("DataFusion", *asked[number][1:]) for number in left]
+            size = len(questions) // 6 + 1
+            parts = [pool.submit(in_other_dialect, dialect, questions[start:start + size]) for start in range(0, len(questions), size)]
+            understood = [(number, out) for number, out in zip(left, itertools.chain(*(part.result() for part in parts))) if Answer("DataFusion", out, asked[number][2]).kind != "unknown"]
+            for number, out in understood:
+                answers["DataFusion"][number] = out
+            names = ", ".join(dict.fromkeys(asked[number][0] for number, _ in understood))
+            print(f"DataFusion understands {len(understood)} of {len(left)} more with the dialect of {dialect}{': ' if names else ''}{names}", file=sys.stderr)
 
     found, on_purpose = collections.defaultdict(list), collections.Counter()
 
@@ -555,7 +626,7 @@ def main():
             found[kind].append((question, others, ours, reason))
 
     for number, (name, question, is_single) in enumerate(asked):
-        every = {engine: Answer(engine, outs[number], is_single) for engine, outs in answers.items() if engine != "Columns"}
+        every = {engine: Answer(engine, outs[number], is_single) for engine, outs in answers.items() if engine != "Columns" and (engine != "DataFusion" or "--two" not in sys.argv)}
         ours = every.pop("Ours")
         if is_single and with_columns(question):
             of_columns = Answer("Ours", answers["Columns"][number], True)
@@ -565,13 +636,16 @@ def main():
                 if (ours.text, of_columns.kind) != ("NULL", "unknown"):
                     note((name, "another result with columns"), question, {"a constant": ours}, of_columns)
         what = difference(list(every.values()), ours, is_single or "ORDER BY" in str(question))
-        if what is None:
+        if not is_single and isinstance(question, str) and ours.kind == "value" and is_out_of_order(question, ours):
+            what = "a wrong order"
+        # In the notes on semantics, there's a line about each of those from `compare.py`.
+        if what is None or what == "only works here" and isinstance(question, tuple):
             continue
         note((name, what), question[1] if isinstance(question, tuple) else question, every, ours)
 
     for (name, what), some in found.items():
         print(f"\n{name}: {what}, {len(some)} times")
-        for text, every, ours, reason in some[: 1000 if shows_all else 3]:
+        for text, every, ours, reason in some[: 1000 if shows_all else shown]:
             print(f"    {text if len(text) < 300 else text[:297] + '...'}")
             texts = {answer.shown() for answer in every.values()}
             for engine, answer in [("others", next(iter(every.values())))] if len(texts) == 1 < len(every) else every.items():

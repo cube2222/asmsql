@@ -462,7 +462,7 @@ fn functions_of_numbers() {
         assert!(matches!(&result, Err(Error::Compiler(compiler::Error::NoResult(error))) if error == expected), "{sql}: {result:?}");
     }
     assert!(matches!(list("mod(n, 0)"), Err(Error::Compiler(compiler::Error::DivisionByZero))));
-    for sql in ["sqrt('a')", "greatest(n, 'a')", "power(day, 2)", "sign(true)", "exp()"] {
+    for sql in ["sqrt('a')", "greatest(n, 'a' || 'b')", "power(day, 2)", "sign(true)", "exp()"] {
         assert!(matches!(list(sql), Err(Error::Compiler(compiler::Error::Unsupported(_)))), "{sql}: {:?}", list(sql));
     }
 }

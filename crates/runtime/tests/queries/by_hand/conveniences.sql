@@ -41,3 +41,11 @@ SELECT md5(n_name), md5(n_comment) AS h FROM nation WHERE h < '8'
 SELECT count(DISTINCT hash(o_custkey, o_orderstatus, o_orderpriority)) AS n FROM orders LIMIT 1
 ;
 SELECT count(*), sum(l_quantity) FROM lineitem WHERE l_orderkey BETWEEN 1_000 AND 1_000_000
+;
+SELECT L_RETURNFLAG, count(*), sum(l_quantity) FROM lineitem WHERE l_quantity = '5' OR l_linenumber IN ('6', '7') AND l_discount BETWEEN '0.02' AND '0.04' GROUP BY l_returnflag
+;
+SELECT p_size, count(*), max(p_name ORDER BY p_partkey), coalesce(nullif(p_size, '7'), '0') AS size FROM part WHERE '45' < p_size OR p_size < '9' GROUP BY p_size
+;
+WITH big AS MATERIALIZED (SELECT * FROM orders WHERE o_totalprice > '400000'), small AS NOT MATERIALIZED (SELECT * FROM big WHERE extract('year' FROM o_orderdate) = 1995) SELECT count(*), sum(ALL o_custkey) FROM small
+;
+TABLE region ORDER BY r_name COLLATE "C" DESC

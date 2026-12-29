@@ -13,19 +13,20 @@
 //!
 //! In CSV files, a line break can also be a part of a value. Whether it is depends on the quotes in all pieces before. So
 //! every piece is searched for quotes first, and waits if those before it aren't done with that. This also makes sure that the
-//! first line of a file is known before others are processed, because it says where the columns are.
+//! first line of a file is known before others are processed, because it says where the columns are. JSON files that don't have an object in each line
+//! work in the same way, see `objects.rs`.
 
-use super::{Format, compressed::More, marks::Marks};
+use super::{Format, compressed::More, marks::Marks, objects::{self, Nesting, Seen}};
 use crate::{
     Result,
     limit::{QueryMemory, ReadMemory, Reservation},
-    schedule::Fetched,
+    schedule::{BufferPool, Fetched},
 };
 use compiler::LINES_SLACK;
 use std::{
     collections::BTreeMap,
     ops::{Deref, Range},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
 /// What someone who reads a file from start to end has to remember after a piece. What that means is up to the format.
@@ -34,6 +35,35 @@ pub struct State(pub u8);
 
 /// How many different states there can be. The first one is where files start.
 pub const STATES: usize = 4;
+
+/// What comes before a piece. That decides what the bytes in it mean.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Before {
+    pub state: State,
+    pub nesting: Nesting,
+}
+
+/// What comes after a piece, for each state before it.
+#[derive(Clone, Copy, Debug)]
+pub struct After {
+    pub states: [State; STATES],
+    /// How many more brackets are open than before it. Only for JSON, like what follows.
+    pub depths: [i64; STATES],
+    /// `None` if it's empty.
+    pub seen: Option<Seen>,
+}
+
+impl After {
+    pub fn new(states: [State; STATES]) -> After {
+        After { states, depths: [0; STATES], seen: None }
+    }
+
+    pub fn of(self, before: Before) -> Before {
+        let state = before.state.0 as usize;
+        let nesting = self.seen.map_or(before.nesting, |seen| objects::after(before.nesting, self.depths[state], seen));
+        Before { state: self.states[state], nesting }
+    }
+}
 
 /// A piece of a file.
 pub struct Piece {
@@ -44,8 +74,8 @@ pub struct Piece {
     pub data: Fetched,
     /// What the format has found out about it.
     pub marks: Marks,
-    /// The state after it for each one before it, if there are states.
-    pub ends: Option<[State; STATES]>,
+    /// What comes after it, if there are states.
+    pub after: Option<After>,
     /// Where the rest of it comes from, if that's not all.
     pub more: More,
 }
@@ -100,14 +130,14 @@ pub struct Split<'a> {
 }
 
 struct Progress<'a> {
-    /// The first piece whose state isn't known, and the state before it.
+    /// The first piece that waits, and what comes before it.
     next: usize,
-    state: State,
+    before: Before,
     /// Whether somebody still has to go through the rest of the piece before that, so the state isn't known yet.
     is_open: bool,
-    /// What there is of the first line of the file, until it's complete.
+    /// What there is of the first line of the file, until it's complete, and if the format needs it.
     first_line: Option<(Vec<u8>, Reservation<'a>)>,
-    /// Pieces that wait for this, and the state after them for each one before them.
+    /// Pieces that wait for this.
     waiting: BTreeMap<usize, Piece>,
     parts: BTreeMap<usize, Part<'a>>,
 }
@@ -134,35 +164,41 @@ impl Part<'_> {
 
 impl<'a> Split<'a> {
     /// For a file with this many pieces.
-    pub fn new(pieces: usize, memory: &'a QueryMemory) -> Self {
+    pub fn new(pieces: usize, needs_first_line: bool, memory: &'a QueryMemory) -> Self {
         let part = || Part { bytes: vec![], reservation: memory.nothing(), start: 0, is_middle: false };
         // The start and the end of the file are parts of the first and the last line.
         let parts = BTreeMap::from([(1, part()), (2 * (pieces + 1), part())]);
-        let progress = Progress { next: 0, state: State::default(), is_open: false, first_line: Some((vec![], memory.nothing())), waiting: BTreeMap::new(), parts };
+        let first_line = needs_first_line.then(|| (vec![], memory.nothing()));
+        let progress = Progress { next: 0, before: Before::default(), is_open: false, first_line, waiting: BTreeMap::new(), parts };
         Split { progress: Mutex::new(progress), memory }
     }
 
-    /// Finds out in which state a piece starts, and returns all pieces for which that's certain now. The first one should be
+    /// Finds out what comes before a piece, and returns all pieces for which that's certain now. The first one should be
     /// processed right away, and others can be passed on. If the first line ends in one of them, `see_first_line` gets it before
     /// anyone gets the piece. Without states, that's not known, and nothing has to wait.
-    pub fn arrange(&self, mut piece: Piece, format: &dyn Format, columns: &[usize], memory: &ReadMemory, see_first_line: impl Fn(&[u8])) -> Result<Vec<(Piece, Option<State>)>> {
+    pub fn arrange(&self, mut piece: Piece, format: &dyn Format, columns: &[usize], pool: &Arc<BufferPool>, memory: &ReadMemory, see_first_line: impl Fn(&[u8])) -> Result<Vec<(Piece, Option<Before>)>> {
         // This takes a while, and others can do the same for their pieces.
         let before = piece.marks.size();
-        piece.ends = format.explore(&piece.data.ranges[0], columns, &mut piece.marks);
-        if piece.ends.is_none() {
+        piece.after = format.explore(&mut piece.data, columns, &mut piece.marks, pool);
+        if piece.after.is_none() {
             return Ok(vec![(piece, None)]);
         }
-        memory.add(piece.marks.size() - before);
+        memory.add(piece.marks.size().saturating_sub(before));
         let mut progress = self.progress.lock().unwrap();
         progress.waiting.insert(piece.number, piece);
         progress.go_on(format, see_first_line)
     }
 
-    /// The same once somebody has gone through all of a piece that had more than its first bytes, given the state after it.
-    pub fn close(&self, state: State, format: &dyn Format, see_first_line: impl Fn(&[u8])) -> Result<Vec<(Piece, Option<State>)>> {
+    /// The same once somebody has gone through all of a piece that had more than its first bytes, given what comes after it.
+    pub fn close(&self, before: Before, format: &dyn Format, see_first_line: impl Fn(&[u8])) -> Result<Vec<(Piece, Option<Before>)>> {
         let mut progress = self.progress.lock().unwrap();
-        (progress.state, progress.is_open) = (state, false);
+        (progress.before, progress.is_open) = (before, false);
         progress.go_on(format, see_first_line)
+    }
+
+    /// What comes before the end of the file, once all pieces were searched.
+    pub fn end(&self) -> Before {
+        self.progress.lock().unwrap().before
     }
 
     /// Adds more bytes of the first line of the file, if it isn't complete, and whether it's over after these.
@@ -200,7 +236,7 @@ impl<'a> Split<'a> {
         let number = 2 * (piece.number + 1);
         let part = |range: Range<usize>, is_middle| -> Result<Part> {
             let reservation = self.memory.reserve(range.len())?;
-            Ok(Part { start: piece.start + range.start as u64, bytes: piece[range].to_vec(), reservation, is_middle })
+            Ok(Part { start: piece.start + piece.marks.place(range.start), bytes: piece[range].to_vec(), reservation, is_middle })
         };
         let new = match lines {
             None => vec![(number, part(0..piece.len(), true)?)],
@@ -212,19 +248,19 @@ impl<'a> Split<'a> {
 }
 
 impl<'a> Progress<'a> {
-    /// Returns the pieces whose state is known now.
-    fn go_on(&mut self, format: &dyn Format, see_first_line: impl Fn(&[u8])) -> Result<Vec<(Piece, Option<State>)>> {
+    /// Returns the pieces that don't have to wait anymore.
+    fn go_on(&mut self, format: &dyn Format, see_first_line: impl Fn(&[u8])) -> Result<Vec<(Piece, Option<Before>)>> {
         let mut done = vec![];
         while !self.is_open && let Some(mut piece) = self.waiting.remove(&self.next) {
-            let state = self.state;
-            self.state = piece.ends.expect("there are states")[state.0 as usize];
+            let before = self.before;
+            self.before = piece.after.expect("there are states").of(before);
             self.is_open = piece.has_more();
             self.next += 1;
             if self.first_line.is_some() {
-                let lines = format.lines(&piece.data.ranges[0], state, &mut piece.marks);
+                let lines = format.lines(&piece.data.ranges[0], before.state, &mut piece.marks);
                 self.add_to_first_line(&piece[..lines.as_ref().map_or(piece.len(), |lines| lines.start)], lines.is_some(), &see_first_line)?;
             }
-            done.push((piece, Some(state)));
+            done.push((piece, Some(before)));
         }
         Ok(done)
     }

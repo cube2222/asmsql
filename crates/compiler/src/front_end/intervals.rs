@@ -11,7 +11,7 @@
 use super::{
     changing_json,
     dates::{self, DAYS_PER_MONTH, SECONDS_PER_DAY},
-    days, expression::{Scope, exact, expression, integer, unnamed_arguments}, json, lists,
+    days, expression::{Scope, exact, expression, integer, numbers_without_quotes, unnamed_arguments}, json, lists,
     subqueries::Context,
     types::{self, float, with_constant},
     unsupported,
@@ -564,7 +564,11 @@ pub fn calculated(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Timed> {
             }
         }
         ast::Expr::BinaryOp { left, op, right } => {
-            let (left, right) = (timed(left, scope)?, timed(right, scope)?);
+            let written = [&**left, &**right];
+            let (left, right) = match (timed(left, scope)?, timed(right, scope)?) {
+                (Timed::Value(left), Timed::Value(right)) => numbers_without_quotes(written, [left, right])?.map(Timed::Value).into(),
+                sides => sides,
+            };
             let op = match op {
                 BinaryOperator::Plus => Arithmetic::Add,
                 BinaryOperator::Minus => Arithmetic::Subtract,

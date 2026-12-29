@@ -1,11 +1,12 @@
 //! Reads the first rows of a table, to find out its columns. And some lines from many places, to find out what the rows are like.
 
-use super::{Format, LineFile, Marks, in_line, marks, search::count};
+use super::{Format, LineFile, Marks, in_line, marks, objects::{self, Objects, are_apart}, search::count, split::Before};
 use crate::{
     Error, Result,
     broken::{reading, require},
     decompress::{Decompressor, Kind},
     sample::{PLACES, pick},
+    schedule::Fetched,
     storage::{BoxFuture, Bytes, End, InMemory, Storage},
 };
 use futures_util::future::try_join_all;
@@ -20,6 +21,8 @@ pub struct Sample {
     bytes: Arc<Vec<u8>>,
     /// If the file is compressed, how much of it was read, with [`LINES_SLACK`] more bytes, and how many of these are in `bytes`.
     compressed: Option<(Arc<Vec<u8>>, usize)>,
+    /// If the file doesn't have an object in each line, but `bytes` do.
+    apart: Option<Apart>,
     /// Whether that's all of it.
     pub is_whole: bool,
     /// How many rows to look at.
@@ -35,9 +38,65 @@ impl Sample {
         count(self.bytes(), b'\n')
     }
 
-    pub fn error(&self, at: usize, what: impl std::fmt::Display) -> Error {
-        Error::File(in_line(&self.name, count(&self.bytes[..at], b'\n'), at as u64, what))
+    pub fn are_apart(&self) -> bool {
+        self.apart.is_some()
     }
+
+    /// The same sample, with a line for each object, also if the first line had a whole one.
+    pub fn apart(&self) -> Sample {
+        let mut apart = Apart::default();
+        let mut bytes = vec![];
+        apart.add(self.bytes(), &mut bytes);
+        if !self.is_whole {
+            bytes.truncate(bytes.iter().rposition(|byte| *byte == b'\n').map_or(0, |at| at + 1));
+        } else if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+            bytes.push(b'\n');
+        }
+        Sample { name: self.name.clone(), bytes: Arc::new(with_slack(bytes)), compressed: None, apart: Some(apart.finish()), ..*self }
+    }
+
+    pub fn error(&self, at: usize, what: impl std::fmt::Display) -> Error {
+        let (bytes, at) = match &self.apart {
+            None => (&self.bytes, at),
+            Some(Apart { file, added, .. }) => (file, at - added.partition_point(|added| *added < at)),
+        };
+        Error::File(in_line(&self.name, count(&bytes[..at], b'\n'), at as u64, what))
+    }
+}
+
+/// The start of a file that doesn't have an object in each line, see `objects.rs`.
+#[derive(Default)]
+struct Apart {
+    /// As it is in the file, with [`LINES_SLACK`] more bytes.
+    file: Arc<Vec<u8>>,
+    /// Where line breaks were added in the sample.
+    added: Vec<usize>,
+    before: Before,
+}
+
+impl Apart {
+    /// Makes lines of the next bytes of the file.
+    fn add(&mut self, more: &[u8], to: &mut Vec<u8>) {
+        let file = Arc::get_mut(&mut self.file).expect("nobody else has it yet");
+        file.extend_from_slice(more);
+        let (mut objects, pool) = (Objects::default(), Arc::default());
+        let mut piece = Fetched::new(Bytes::Buffer([more, &[0; LINES_SLACK]].concat(), more.len()), Arc::clone(&pool), None);
+        let after = objects.mark(&mut piece, &pool);
+        objects.separate(&mut piece, self.before, &pool);
+        self.before = after.of(self.before);
+        self.added.extend(objects.added().iter().map(|added| to.len() + *added as usize));
+        to.extend_from_slice(&piece.ranges[0]);
+    }
+
+    fn finish(self) -> Apart {
+        let file = Arc::into_inner(self.file).expect("nobody else has it yet");
+        Apart { file: Arc::new(with_slack(file)), ..self }
+    }
+}
+
+fn with_slack(mut bytes: Vec<u8>) -> Vec<u8> {
+    bytes.resize(bytes.len() + LINES_SLACK, 0);
+    bytes
 }
 
 /// How much to read of a file at first, and if every read takes a while.
@@ -117,17 +176,18 @@ pub fn ratio(samples: &[Sample]) -> Option<f64> {
     is_compressed.then(|| (bytes.max(1) as f64 / of_file.max(1) as f64).max(0.5))
 }
 
-/// Reads about this many rows, from the first file if it has enough, or else from several. Keeps what it has read. Files can also be compressed if their names don't say so.
-pub async fn read(files: &mut [LineFile], lines: usize, are_compressed: bool) -> Result<Vec<Sample>> {
+/// Reads about this many rows, from the first file if it has enough, or else from several. Keeps what it has read. Files can also be compressed if their names don't say so. In
+/// JSON, objects can have several lines, or be in a single one.
+pub async fn read(files: &mut [LineFile], lines: usize, are_compressed: bool, is_json: bool) -> Result<Vec<Sample>> {
     // There can also be a header.
     let with_header = lines.saturating_add(1);
-    let mut samples = vec![read_file(&files[0], with_header, are_compressed).await?];
+    let mut samples = vec![read_file(&files[0], with_header, are_compressed, is_json).await?];
     let are_compressed = samples[0].compressed.is_some();
     if samples[0].breaks() < with_header {
         let mut reading = JoinSet::new();
         for (i, file) in files.iter().enumerate().take(MOST_FILES).skip(1) {
             let file = LineFile { storage: file.storage.clone(), size: file.size };
-            reading.spawn(async move { read_file(&file, with_header, are_compressed).await.map(|sample| (i, sample)) });
+            reading.spawn(async move { read_file(&file, with_header, are_compressed, is_json).await.map(|sample| (i, sample)) });
         }
         let mut others = reading.join_all().await.into_iter().collect::<Result<Vec<_>>>()?;
         others.sort_by_key(|(i, _)| *i);
@@ -140,7 +200,11 @@ pub async fn read(files: &mut [LineFile], lines: usize, are_compressed: bool) ->
         left = left.saturating_sub(sample.breaks());
     }
     for (file, sample) in files.iter_mut().zip(&samples) {
-        file.storage = Arc::new(Started { storage: file.storage.clone(), start: sample.compressed.as_ref().map_or(&sample.bytes, |(start, _)| start).clone() });
+        let start = match sample {
+            Sample { compressed: Some((start, _)), .. } | Sample { apart: Some(Apart { file: start, .. }), .. } => start,
+            Sample { bytes, .. } => bytes,
+        };
+        file.storage = Arc::new(Started { storage: file.storage.clone(), start: start.clone() });
     }
     Ok(samples)
 }
@@ -148,10 +212,27 @@ pub async fn read(files: &mut [LineFile], lines: usize, are_compressed: bool) ->
 /// A compressed file is an error if there's still no line after this many bytes.
 const LONGEST_LINE: usize = 1 << 30;
 
-async fn read_file(LineFile { storage, size }: &LineFile, lines: usize, is_compressed: bool) -> Result<Sample> {
-    let (mut bytes, mut found, mut next) = (vec![], 0, if storage.is_remote() { REMOTE_START } else { START });
+async fn read_file(LineFile { storage, size }: &LineFile, lines: usize, is_compressed: bool, is_json: bool) -> Result<Sample> {
+    let (mut bytes, mut found, mut next) = (Vec::<u8>::new(), 0, if storage.is_remote() { REMOTE_START } else { START });
     // If it's compressed, everything that was read, and what makes the bytes from it.
     let mut compressed: Option<(Vec<u8>, Decompressor)> = None;
+    // Only spaces may come before what says whether there's an object in each line.
+    let (mut apart, mut is_sure): (Option<Apart>, _) = (None, !is_json);
+    let mut add = |bytes: &mut Vec<u8>, more: Vec<u8>| {
+        if !is_sure && let Some(are_apart) = are_apart(&more) {
+            is_sure = true;
+            if are_apart {
+                apart = Some(Apart { file: Arc::new(std::mem::take(bytes)), ..Default::default() });
+            }
+        }
+        let from = bytes.len();
+        match &mut apart {
+            Some(apart) => apart.add(&more, bytes),
+            None if bytes.is_empty() => *bytes = more,
+            None => bytes.extend(more),
+        }
+        count(&bytes[from..], b'\n')
+    };
     let mut done = 0u64;
     let mut is_whole = *size == 0;
     while found < lines && !is_whole && (found == 0 || bytes.len() < MOST) {
@@ -164,8 +245,7 @@ async fn read_file(LineFile { storage, size }: &LineFile, lines: usize, is_compr
         done = end;
         is_whole = done == *size;
         let Some((file, decompressor)) = &mut compressed else {
-            found += count(&more, b'\n');
-            if bytes.is_empty() { bytes = more } else { bytes.extend(more) }
+            found += add(&mut bytes, more);
             // A bit more than what's needed if the other lines are as long as these.
             next = if found == 0 { next * 4 } else { (bytes.len() / found * 5 / 4).saturating_mul(lines.saturating_sub(found)) as u64 }.max(START);
             continue;
@@ -178,8 +258,7 @@ async fn read_file(LineFile { storage, size }: &LineFile, lines: usize, is_compr
                 if output.is_empty() {
                     return Ok(());
                 }
-                found += count(output, b'\n');
-                bytes.extend_from_slice(output);
+                found += add(&mut bytes, output.to_vec());
                 require(found > 0 || bytes.len() < LONGEST_LINE, "there's no end of a line in the first GB of the compressed file");
             }
             // There may be more.
@@ -194,13 +273,11 @@ async fn read_file(LineFile { storage, size }: &LineFile, lines: usize, is_compr
     } else if !bytes.is_empty() && !bytes.ends_with(b"\n") {
         bytes.push(b'\n');
     }
-    bytes.resize(bytes.len() + LINES_SLACK, 0);
-    let compressed = compressed.map(|(mut file, decompressor)| {
+    let compressed = compressed.map(|(file, decompressor)| {
         let used = file.len() - decompressor.left();
-        file.resize(file.len() + LINES_SLACK, 0);
-        (Arc::new(file), used)
+        (Arc::new(with_slack(file)), used)
     });
-    Ok(Sample { name: storage.name(), bytes: Arc::new(bytes), compressed, is_whole, lines })
+    Ok(Sample { name: storage.name(), bytes: Arc::new(with_slack(bytes)), compressed, apart: apart.map(Apart::finish), is_whole, lines })
 }
 
 /// How many lines to read in each of many places, and how many bytes that may take.
@@ -214,23 +291,25 @@ const PLACES_IN_FILES: usize = 16;
 /// the columns are.
 ///
 /// Nobody can start in the middle of a compressed file, so it's only the first lines of these.
-pub async fn lines(files: &[LineFile], density: Density, format: &Arc<dyn Format>, are_compressed: bool) -> Result<Vec<LineFile>> {
+pub async fn lines(files: &[LineFile], density: Density, format: &Arc<dyn Format>, are_compressed: bool, are_apart: bool) -> Result<Vec<LineFile>> {
     let size = density.bytes(LINES_IN_PLACE).clamp(PLACE.start, PLACE.end) as u64;
     let files: Vec<&LineFile> = pick(files.len(), PLACES_IN_FILES).map(|i| &files[i]).collect();
     let places = PLACES.div_ceil(files.len());
     if are_compressed {
-        return try_join_all(files.into_iter().map(|file| first_lines(file, LINES_IN_PLACE * places))).await;
+        return try_join_all(files.into_iter().map(|file| first_lines(file, LINES_IN_PLACE * places, are_apart))).await;
     }
-    try_join_all(files.into_iter().map(|file| lines_of(file, places, size, format))).await
+    try_join_all(files.into_iter().map(|file| lines_of(file, places, size, format, are_apart))).await
 }
 
-async fn first_lines(file: &LineFile, lines: usize) -> Result<LineFile> {
-    let sample = read_file(file, lines, true).await?;
+async fn first_lines(file: &LineFile, lines: usize, are_apart: bool) -> Result<LineFile> {
+    let sample = read_file(file, lines, false, are_apart).await?;
+    // Others in the table may be different, or later objects in this one.
+    let sample = if are_apart && !sample.are_apart() { sample.apart() } else { sample };
     let bytes = sample.bytes().to_vec();
     Ok(LineFile { size: bytes.len() as u64, storage: Arc::new(InMemory::new(sample.name, bytes, LINES_SLACK)) })
 }
 
-async fn lines_of(LineFile { storage, size }: &LineFile, places: usize, len: u64, format: &Arc<dyn Format>) -> Result<LineFile> {
+async fn lines_of(LineFile { storage, size }: &LineFile, places: usize, len: u64, format: &Arc<dyn Format>, are_apart: bool) -> Result<LineFile> {
     let more = pick((*size / len) as usize, places).filter(|i| *i > 0).map(|i| i as u64 * len);
     let ranges = [0].into_iter().chain(more).map(|start| start..(*size).min(start + len));
     let pieces = storage.read(ranges.map(|range| (range.clone(), vec![0; (range.end - range.start) as usize + LINES_SLACK])).collect()).await;
@@ -238,12 +317,16 @@ async fn lines_of(LineFile { storage, size }: &LineFile, places: usize, len: u64
     let mut bytes = vec![];
     for (i, piece) in pieces.iter().enumerate() {
         let piece = &piece[..piece.len() - LINES_SLACK];
+        if are_apart {
+            bytes.extend(objects::some_lines(&pieces[0], piece, i == 0));
+            continue;
+        }
         let is_break = |byte: &u8| *byte == b'\n';
         let start = if i == 0 { Some(0) } else { piece.iter().position(is_break).map(|at| at + 1) };
         let (Some(start), Some(end)) = (start, piece.iter().rposition(is_break)) else { continue };
         let lines = &piece[start..end + 1];
         // In CSV, it could also start or end in the middle of a value in quotes, and then the next lines would be wrong as well.
-        if !lines.is_empty() && format.explore(lines, &[], &mut Marks::default()).is_none_or(|ends| ends[marks::START.0 as usize] == marks::START) {
+        if !lines.is_empty() && format.mark(lines, &[], &mut Marks::default()).is_none_or(|ends| ends[marks::START.0 as usize] == marks::START) {
             bytes.extend(lines);
         }
     }

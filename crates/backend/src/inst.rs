@@ -706,6 +706,10 @@ instructions! { cpu;
     uadalp_2d(a: D2, n: S4) -> (d: D2 = a)
         "uadalp v{d}.2d, v{n}.4s" [0x6ea06800 | n << 5 | d]
         { from_fn(|i| a[i].wrapping_add(n[2 * i] as u64 + n[2 * i + 1] as u64)) }
+    /// Adds the sums of four neighboring products to the wider lanes of `a`.
+    udot_4s(a: S4, n: B16, m: B16) -> (d: S4 = a)
+        "udot v{d}.4s, v{n}.16b, v{m}.16b" [0x6e809400 | m << 16 | n << 5 | d]
+        { from_fn(|i| (0..4).fold(a[i], |sum, k| sum.wrapping_add(n[4 * i + k] as u32 * m[4 * i + k] as u32))) }
     /// The sum of both lanes.
     addp_d(n: D2) -> (d: D) "addp d{d}, v{n}.2d" [0x5ef1b800 | n << 5 | d] { n[0].wrapping_add(n[1]) }
     /// The sum of all lanes, which are unsigned.

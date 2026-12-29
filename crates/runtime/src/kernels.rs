@@ -5,7 +5,7 @@ use backend::{Function, Kernel, Pool};
 use compiler::{
     CompressFn, ConvertFn, Converter, CopyFn, DecodeFn, Decoder, KeyFindFn, KeyFinder, NullsFn, Snappy, SnappyFn, SortFn, Sorter, TextDecodeFn, TextDecoder, copy_matches, csv,
     ColumnType, Type,
-    json::{self, JsonFindFn, JsonFinder, UnescapeFn},
+    json::{self, BracketsFn, JsonFindFn, JsonFinder, UnescapeFn},
     levels::{self, MOST_LEVEL_BITS, ReachedFn, RowsFn, StartsFn, UnpackFn},
     lists::{self, RangesFn, RangesKind, SameFn},
     zstd,
@@ -117,6 +117,12 @@ pub fn json_nulls(width: usize) -> NullsFn {
 pub fn json_finder(finder: JsonFinder) -> JsonFindFn {
     static KERNELS: Shared<JsonFinder> = Shared::new();
     unsafe { KERNELS.get(finder, JsonFinder::generate) }
+}
+
+/// The kernel that marks brackets in JSON.
+pub fn brackets() -> BracketsFn {
+    static KERNEL: OnceLock<Kernel> = OnceLock::new();
+    unsafe { KERNEL.get_or_init(|| compile(json::brackets)).function() }
 }
 
 /// The kernel for strings in JSON with escaped characters, either few or many of them. The first caller generates it.

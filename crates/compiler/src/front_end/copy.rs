@@ -454,7 +454,7 @@ fn json_line(names: Vec<String>, columns: Vec<Expr>) -> Result<Expr> {
 
 /// The query of `COPY (SELECT ...) TO`, `COPY a TO`, or `COPY a (x, y) TO`, and what comes after `TO`.
 pub(super) fn split(mut tokens: Tokens) -> Result<(Vec<TokenWithSpan>, Tokens)> {
-    if ["select", "from", "with", "values"].iter().any(|word| tokens.is_next(word)) {
+    if ["select", "from", "with", "values", "table"].iter().any(|word| tokens.is_next(word)) {
         return unsupported("`COPY` of a query without brackets. It should be `COPY (SELECT ...) TO 'file.csv'`");
     }
     let mut depth = 0;

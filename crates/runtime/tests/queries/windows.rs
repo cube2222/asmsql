@@ -641,7 +641,7 @@ fn errors() {
         "SELECT sum(id) IGNORE NULLS OVER () FROM t",
         "SELECT lag(DISTINCT id) OVER () FROM t",
         "SELECT lag(id, id IGNORE NULLS) OVER () FROM t",
-        "SELECT lag(id, 1, 'x') OVER () FROM t",
+        "SELECT lag(id, 1, 'x' || 'y') OVER () FROM t",
         "SELECT median(id) OVER (ORDER BY id) FROM t",
         "SELECT count(DISTINCT id) OVER (ORDER BY id) FROM t",
         "SELECT count(*) OVER (GROUPS 1 PRECEDING) FROM t",

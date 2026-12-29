@@ -7,7 +7,7 @@ use sqlparser::{
     dialect::{Dialect, DuckDbDialect, Precedence},
     keywords::Keyword,
     parser::{Parser, ParserError},
-    tokenizer::{Location, Token, TokenWithSpan, Tokenizer},
+    tokenizer::{Location, Token, TokenWithSpan, Tokenizer, Whitespace},
 };
 use std::{any::TypeId, cell::{Cell, RefCell}, collections::{BTreeMap, HashMap}, ops::ControlFlow, time::{SystemTime, UNIX_EPOCH}};
 
@@ -259,13 +259,21 @@ impl Dialect for QueryDialect {
     }
 }
 
+/// Whether it can be the end of a value, so that something like `ISNULL` can come after it, and not another value.
+fn ends_value(token: &Token) -> bool {
+    match token {
+        Token::Word(word) => word.quote_style.is_some() || word.keyword == Keyword::NoKeyword || matches!(word.keyword, Keyword::NULL | Keyword::END | Keyword::TRUE | Keyword::FALSE),
+        token => matches!(token, Token::RParen | Token::RBracket | Token::Number(..) | Token::SingleQuotedString(_)),
+    }
+}
+
 /// All tokens of a script. Each of them has another place, also in different statements.
 pub(super) fn tokenized(sql: &str) -> Result<Vec<TokenWithSpan>> {
     let mut tokens = Tokenizer::new(&QueryDialect, sql).tokenize_with_location().map_err(ParserError::from)?;
     // Only the tokenizer has to know that a text can be written like that.
     for token in &mut tokens {
         token.token = match std::mem::replace(&mut token.token, Token::EOF) {
-            Token::EscapedStringLiteral(text) | Token::DollarQuotedString(ast::DollarQuotedString { value: text, .. }) => Token::SingleQuotedString(text),
+            Token::EscapedStringLiteral(text) | Token::NationalStringLiteral(text) | Token::DollarQuotedString(ast::DollarQuotedString { value: text, .. }) => Token::SingleQuotedString(text),
             token => token,
         };
     }
@@ -275,12 +283,27 @@ pub(super) fn tokenized(sql: &str) -> Result<Vec<TokenWithSpan>> {
         Token::Word(word) if word.quote_style.is_none() => NAMES.iter().find(|(name, _)| word.value.eq_ignore_ascii_case(name)).map(|(_, other)| *other),
         _ => None,
     };
-    let (mut result, mut skipped) = (vec![], None);
+    let (mut result, mut skipped): (Vec<TokenWithSpan>, _) = (vec![], None);
     for (i, token) in tokens.iter().enumerate() {
+        let last = result.iter().rposition(|token| !matches!(token.token, Token::Whitespace(_)));
         let next = tokens[i + 1..].iter().find(|token| !matches!(token.token, Token::Whitespace(_)));
         if let Some(name) = other_name(&token.token) && next.is_some_and(|next| matches!(next.token, Token::SingleQuotedString(_))) {
             let words = [Token::make_keyword(name), Token::LParen, Token::Number("9".into(), false), Token::RParen];
             result.extend(words.map(|word| TokenWithSpan::new(word, token.span)));
+        } else if let Token::SingleQuotedString(more) = &token.token
+            && let Some(last) = last
+            && result[last..].iter().any(|token| matches!(token.token, Token::Whitespace(Whitespace::Newline | Whitespace::SingleLineComment { .. })))
+            && let Token::SingleQuotedString(text) = &mut result[last].token
+        {
+            // In standard SQL, a text goes on in the next line.
+            text.push_str(more);
+        } else if let Token::Word(word) = &token.token
+            && word.quote_style.is_none()
+            && word.value.eq_ignore_ascii_case("isnull")
+            && last.is_some_and(|last| ends_value(&result[last].token))
+            && next.is_none_or(|next| next.token != Token::LParen)
+        {
+            result.extend(["IS", "NULL"].map(|word| TokenWithSpan::new(Token::make_keyword(word), token.span)));
         } else if let Token::Placeholder(text) = &token.token && text == "?" {
             // In PostgreSQL, that's an operator for JSON, and so are `?|` and `?&`.
             let (operator, len) = match tokens.get(i + 1).map(|next| &next.token) {
@@ -302,6 +325,9 @@ pub(super) fn tokenized(sql: &str) -> Result<Vec<TokenWithSpan>> {
 
 /// Parses a query.
 pub(super) fn with_syntax(tokens: Vec<TokenWithSpan>) -> Result<Box<ast::Query>> {
+    // The parser only knows `TABLE t` within a query.
+    let is_table = tokens.iter().find(|token| !matches!(token.token, Token::Whitespace(_))).is_some_and(|token| matches!(&token.token, Token::Word(word) if word.keyword == Keyword::TABLE));
+    let tokens = if is_table { [&[TokenWithSpan::wrap(Token::LParen)][..], &tokens, &[TokenWithSpan::wrap(Token::RParen)]].concat() } else { tokens };
     let tokens = as_of::with_marks(star::with_marked_patterns(windows::with_marked_exclusions(with_brackets_around_keys(with_select_first(lambda::with_lambdas(random::with_simple_samples(tokens)))))))?;
     let (nodes, brackets) = (depth::most_nodes(&tokens), depth::most_brackets(&tokens));
     // Within some expressions, the parser then tries something else, and has another error in the end.
@@ -533,6 +559,10 @@ impl VisitorMut for OnlySelects {
     }
 
     fn post_visit_expr(&mut self, expr: &mut ast::Expr) -> ControlFlow<()> {
+        // That's the same as nothing.
+        if let ast::Expr::Function(ast::Function { args: ast::FunctionArguments::List(list), .. }) = expr && list.duplicate_treatment == Some(ast::DuplicateTreatment::All) {
+            list.duplicate_treatment = None;
+        }
         array_of::as_aggregate(expr, &mut || self.new_place());
         ControlFlow::Continue(())
     }
@@ -543,7 +573,18 @@ impl VisitorMut for OnlySelects {
         {
             *query = (**inner).clone();
         }
+        if let SetExpr::Table(table) = &mut *query.body && let ast::Table { table_name: Some(name), schema_name: None } = &mut **table {
+            // `TABLE t`
+            let mut all = parsed("SELECT * FROM t");
+            let SetExpr::Select(select) = &mut *all.body else { unreachable!("it's a `SELECT`") };
+            select.select_token.0.span.start = self.new_place();
+            let ast::TableFactor::Table { name: new, .. } = &mut select.from[0].relation else { unreachable!("it's a table") };
+            *new = vec![name.clone()].into();
+            query.body = all.body;
+        }
         only_limit(query);
+        // We decide ourselves whether it's better to store these.
+        query.with.iter_mut().flat_map(|with| &mut with.cte_tables).for_each(|named| named.materialized = None);
         self.others.extend(query.with.iter().flat_map(|with| &with.cte_tables).map(|named| address(&named.query)));
         let [is_in_from, is_other] = [&mut self.in_from, &mut self.others].map(|all| {
             let count = all.len();

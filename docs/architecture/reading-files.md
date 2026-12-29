@@ -62,6 +62,17 @@ If a check fails, the query gets an error with the file and the column.
 
 Fields that no filter needs are only searched for in the rows that are left, unless these are nearly all.
 
+**JSON files that don't have an object in each line** are changed while they're read, so that they do (`lines/objects.rs`). They can be one large array, have objects over several lines, or several of them right after each other. The start of the file shows whether it's one of these.
+
+```
+file    [⏎··{⏎····"a": 1,⏎····"b": [2]⏎··},⏎··{"a": 3}]
+lines   ····{·····"a": 1,·····"b": [2]···}⏎···{"a": 3}⏎
+```
+
+- **First, a kernel goes through each piece on its own.** It marks all brackets and strings, and counts how many brackets are open after it: once in case the piece starts within a string, and once in case it doesn't. That's nearly all of the work, and all threads do it at the same time.
+- **Then it's known what comes before a piece,** as soon as all earlier ones were counted, as in CSV. Now the line breaks go to where objects end. Whatever is wrong between two objects stays there, so it's noticed like any other broken line.
+- **Nothing moves,** so an error still says the right line and byte of the file.
+
 **Compressed files** with gzip and zstd are decompressed on the way (`lines/compressed.rs`). Nobody can start in the middle of such a file, so there are three ways:
 
 - **Small files are one piece.** Whoever gets a file decompresses it, and goes through its lines right after that. With thousands of them, that's as parallel as it gets, and nothing has to be set up for each one.
@@ -99,6 +110,7 @@ A piece is a part of the compressed file, because only the number of these is kn
 | Lists | Bit width of the levels, and type of the values |
 | Keys in JSON | Length, and how to compare them, but not their names |
 | CSV | Delimiter |
+| Brackets in JSON | Nothing, there's a single one |
 | Values in JSON and CSV | Type |
 
 **The first thread that needs one of these generates it,** because only the page says how many bits a value has. Then all threads and queries share it until the process ends.

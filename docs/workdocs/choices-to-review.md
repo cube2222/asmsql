@@ -95,6 +95,10 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 - **A JSON file that's one large array may only have objects in it.** Numbers, lists and `null` are an error. DuckDB makes a row of nulls for `null`, and a column called `json` for the others.
 - **Several arrays after each other in a file** give the objects of all of them. DuckDB makes a row of each array, and ClickHouse fails.
 - **`{"data": [...]}` is a single row,** as in DuckDB, so it needs `unnest`. It can't be larger than 4 GB.
+- **`x = '1.5'` with a whole number is the same as `x = 1.5`,** so it's never true. PostgreSQL and DataFusion return an error, and DuckDB rounds it to 2.
+- **`ORDER BY 'name'` and `ORDER BY NULL` are errors,** as in PostgreSQL and DuckDB, because somebody who writes that probably means a column.
+- **`WITH q AS MATERIALIZED` and `NOT MATERIALIZED` are accepted, but ignored.** We still decide ourselves what's stored.
+- **In `WITH RECURSIVE`, `SELECT 1::SMALLINT UNION ALL SELECT n + 1 ...` becomes an `INTEGER`.** In PostgreSQL, that's an error.
 
 ## Waiting for Kuba
 

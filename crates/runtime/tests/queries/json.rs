@@ -1,18 +1,38 @@
-//! JSON files with an object in each line.
+//! JSON files, usually with an object in each line.
 
 use crate::{common::*, lines::*};
 use runtime::{Engine, Error, Filtering, LineFormat, LineOptions, Options, Type, Value, Zone};
+
+/// How the objects of a file are written.
+#[derive(Clone, Copy, PartialEq)]
+enum Form {
+    Lines,
+    /// Without anything between them.
+    Glued,
+    OverSeveralLines,
+    Array,
+    ArrayOverSeveralLines,
+}
 
 /// Writes a table in one or more files, with everything that the format allows.
 pub fn write(columns: &[TestColumn], rows: usize, random: &mut Random) -> Vec<String> {
     let mut order: Vec<usize> = (0..columns.len()).collect();
     // Usually, a key is always written in the same way. Small tables are split after every byte, so they shouldn't take many.
     let escapes = *random.pick(if rows < 100 { &[Escapes::Never, Escapes::Sometimes] } else { &[Escapes::Never, Escapes::Always, Escapes::Sometimes][..] });
-    let mut files = vec![String::new()];
+    // Half of the tables have an object in each line.
+    let forms = if random.below(2) == 0 { &[Form::Lines][..] } else { &[Form::Lines, Form::Glued, Form::OverSeveralLines, Form::Array, Form::ArrayOverSeveralLines] };
+    let mut form = *random.pick(forms);
+    let start = |form: Form| if matches!(form, Form::Array | Form::ArrayOverSeveralLines) { "[" } else { "" }.to_string();
+    let mut files = vec![start(form)];
+    let mut is_first = true;
     for row in 0..rows {
         if random.below(rows) < 2 {
-            files.push(String::new());
+            end(files.last_mut().unwrap(), form, random);
+            (form, is_first) = (*random.pick(forms), true);
+            files.push(start(form));
         }
+        let has_breaks = matches!(form, Form::OverSeveralLines | Form::ArrayOverSeveralLines);
+        let space = |random: &mut Random| if has_breaks && random.below(3) == 0 { *random.pick(&["\n", "\n  ", "\r\n\t"]) } else { space(random) };
         // Most lines have the same order as the one before.
         if random.below(10) == 0 {
             order.swap(random.below(columns.len()), random.below(columns.len()));
@@ -47,9 +67,18 @@ pub fn write(columns: &[TestColumn], rows: usize, random: &mut Random) -> Vec<St
             fields.push(format!("{}: 123", string(fields[0].split('"').nth(1).unwrap(), &mut Random(1))));
         }
         let line = fields.join(&format!("{},{}", space(random), space(random)));
-        let end = random.pick(&["\n", "\n", "\n", "\r\n", " \n", "\n\n", "\n \t\r\n"]);
-        *files.last_mut().unwrap() += &format!("{}{{{}{line}{}}}{end}", space(random), space(random), space(random));
+        let end = match form {
+            Form::Lines => *random.pick(&["\n", "\n", "\n", "\r\n", " \n", "\n\n", "\n \t\r\n"]),
+            Form::Glued | Form::OverSeveralLines => random.pick(&["", "", " ", "\n", " \n\n"]),
+            Form::Array | Form::ArrayOverSeveralLines => "",
+        };
+        let comma = if end.is_empty() && !is_first && form != Form::Glued && form != Form::OverSeveralLines { format!("{},", space(random)) } else { String::new() };
+        // The first object says whether there are any with several lines.
+        let inside = if has_breaks && is_first { "\n" } else { space(random) };
+        *files.last_mut().unwrap() += &format!("{comma}{}{{{inside}{line}{}}}{end}", space(random), space(random));
+        is_first = false;
     }
+    end(files.last_mut().unwrap(), form, random);
     // The last line doesn't need a line break.
     for file in files.iter_mut().filter(|_| random.below(2) == 0) {
         file.truncate(file.trim_end().len());
@@ -58,6 +87,12 @@ pub fn write(columns: &[TestColumn], rows: usize, random: &mut Random) -> Vec<St
         files[0].insert(0, '\u{feff}');
     }
     files
+}
+
+fn end(file: &mut String, form: Form, random: &mut Random) {
+    if matches!(form, Form::Array | Form::ArrayOverSeveralLines) {
+        *file += random.pick(&["]", "\n]\n", " ]  \r\n"]);
+    }
 }
 
 fn space(random: &mut Random) -> &'static str {
@@ -98,7 +133,7 @@ fn write_string(text: &str, escapes_all: bool) -> String {
     result + "\""
 }
 
-fn select(file: &str, sql: &str) -> runtime::Result<Vec<Vec<Option<String>>>> {
+pub fn select(file: &str, sql: &str) -> runtime::Result<Vec<Vec<Option<String>>>> {
     let run = |piece: usize| query(piece, LineFormat::Json, file, sql).map(texts);
     let whole = run(1 << 20);
     for piece in [1, 9] {
@@ -205,7 +240,7 @@ fn unusual_lines() {
     assert_eq!(crate::common::rows(&engine.query("SELECT sum(a) FROM t").unwrap()), [[Some(5)]]);
     assert_eq!(error_of(engine.query("SELECT sum(b) FROM t")), "file 000, line 4 (byte 60): this string has no end in the same line");
 
-    for (file, at) in [("[{\"a\": 1}]", 0), ("{\"a\":\n1}\n", 5), ("{\"a\": 1}\n5\n", 9), ("{\"a\": 1 \"b\": 2}", 8), ("{\"a\" 1}", 5), ("{a: 1}", 1), ("{\"a\": [1}\n", 9), ("{\"a\": 1,}", 8), ("{\"a\": yes}", 6)] {
+    for (file, at) in [("[[{\"a\": 1}]]", 1), ("{\"a\":\n}\n", 6), ("{\"a\": 1}\n5\n", 9), ("{\"a\": 1 \"b\": 2}", 8), ("{\"a\" 1}", 5), ("{a: 1}", 1), ("{\"a\": [1}\n", 9), ("{\"a\": 1,}", 8), ("{\"a\": yes}", 6)] {
         let message = error_of(select(file, "SELECT * FROM t"));
         let line = file[..at].matches('\n').count() + 1;
         assert!(message.starts_with(&format!("file 000, line {line} (byte {at}): ")), "{file:?}: {message}");

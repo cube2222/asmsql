@@ -249,7 +249,7 @@ fn column_names(header: &[String], columns: usize) -> Vec<String> {
 }
 
 impl Format for Csv {
-    fn explore(&self, piece: &[u8], columns: &[usize], marks: &mut Marks) -> Option<[State; STATES]> {
+    fn mark(&self, piece: &[u8], columns: &[usize], marks: &mut Marks) -> Option<[State; STATES]> {
         // Without these, only the start of a line can be found, and whatever ends by itself.
         let separators = columns.iter().any(|column| *column > 0 || self.types[*column] == Type::Text || self.has_others);
         Some(marks.mark(piece, Marker { delimiter: self.delimiter, separators }))
@@ -267,6 +267,14 @@ impl Format for Csv {
             return Ok(line);
         }
         Ok(&line[self.read_row(line, 0, &mut vec![])?..])
+    }
+
+    fn needs_first_line(&self) -> bool {
+        true
+    }
+
+    fn marks_all(&self) -> bool {
+        true
     }
 
     fn adapt(&self, first_line: &[u8], columns: &[usize]) -> std::result::Result<Option<Box<dyn Format>>, (usize, String)> {

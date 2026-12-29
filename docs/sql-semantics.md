@@ -182,7 +182,7 @@ What PostgreSQL, DuckDB, DataFusion and we do where SQL leaves room, or where en
 | `substring('hello' FROM -1 FOR 4)` | **`he`** | `o` | `he` | `o` |
 | `substring` with a negative length | Error | What's before the start | Error | Error |
 | `'2.5'::INTEGER` | Error | 3 | Error | 3 |
-| Comparing text with a number | Error | Works | Works | Error |
+| Comparing a column of texts with a number | Error | Works | Works | Error |
 | Text next to a number in `UNION` | Error | Both are text | Both are text | Both are text |
 | Text next to a number in `CASE` | Error | Error | Both are text | Error |
 | `.5` as text | `0.5` | `.5` | `0.5` | `0.5` |
@@ -680,6 +680,24 @@ What `events/year=2024/month=5/a.parquet` means. Tried on 2026-12-29 with DuckDB
 
 Everybody reads an empty field in CSV as null, and also `""`.
 
+**JSON files without an object in each line.** Tried on 2026-12-29, also with ClickHouse 27.1.1. DataFusion only reads files with an object in each line, or with one array if a table is created with the option `'format.newline_delimited' 'false'`. Without that, all of these are errors there:
+
+| | DuckDB | ClickHouse | Ours |
+|---|---|---|---|
+| One array, `[{...}, {...}]` | Its objects | Its objects | Its objects |
+| Objects over several lines | Works | Works | Works |
+| Objects without anything between them, `{...}{...}` | Works | Works | Works |
+| Only the first object has a line of its own | Error | Works | Works, if the sample shows it |
+| Several arrays, `[{...}]⏎[{...}]` | A row for each array | Error | The objects of all of them |
+| `null` in the array | A row of nulls | Error | Error |
+| Numbers or lists in the array | A column called `json` | Error | Error |
+| A missing comma in the array | Error | Reads it | Error |
+| Two commas in a row, or one at the end | Error | Error | Error |
+| The array has no end | Error | Error after the last row | Error, but not if a `LIMIT` has enough before that |
+| Something after the array | Error | Error | Error |
+| A line break in a string | Error | Reads it | Error |
+| Line breaks in a nested value | It gets a type | It gets a type | They're spaces |
+
 **Compressed files** end with `.gz` or `.zst`. Tried on 2026-12-29, also with ClickHouse 27.1.1:
 
 | | DuckDB | DataFusion | ClickHouse | Ours |
@@ -723,12 +741,16 @@ Everybody reads an empty field in CSV as null, and also `""`.
 
 ## They all agree
 
-`scripts/semantics/differences.py` looks for more of these: it asks all four engines 38,000 small questions in half a minute, with values at the limits of each type, and only shows where the three others agree and we don't. Differences on purpose are listed in there, with their reasons.
+`scripts/semantics/differences.py` looks for more of these: it asks all four engines 51,000 small questions in a minute or two, and only shows where the three others agree and we don't. They're about functions with values at the limits of each type, and about the syntax, with 5,000 random queries among them. Differences on purpose are listed in there, with their reasons.
 
 - `sum`, `min`, `max` and `avg` of no rows are null, and `count` is 0.
 - `-7 % 3` is -1, and `1 % 0` is an error.
 - A date plus a whole number adds days, and the difference of two dates is a number of days. The last day of January plus a month is the last day of February.
-- Comparing a date with text converts the text.
+- Comparing a date with text converts the text. A constant in quotes next to a number is one as well: `x = '1'`, `x IN ('1', '2')` and `coalesce(x, '0')`. If `x` is a whole number, `x = '1.5'` is an error in PostgreSQL and DataFusion, and DuckDB rounds it to 2. For us, it's the same as without the quotes, so it's never true.
+- A column of the result has the name that it has in its table, however the query writes it, and also in brackets: `SELECT (A) FROM t` returns `a`.
+- `*` without a table is an error, and so is one with two tables of the same name.
+- A constant that isn't a whole number is an error in `ORDER BY`. DataFusion only says that for numbers, and allows `ORDER BY 'x'`.
+- `max(x ORDER BY y)` works, although the order makes no difference.
 - Text is ordered by its bytes, so `é` comes after `z`. An empty text isn't null. `length` counts characters, and `_` in `LIKE` stands for one.
 - `TRY_CAST` is null if the cast itself isn't possible. If calculating the value before that fails, it's still an error.
 - A cast that fails in the key of a join is an error, but whether an engine gets to that row depends on its plan.

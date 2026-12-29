@@ -20,7 +20,7 @@ impl Tables {
         duckdb(&format!(
             "COPY ({all}) TO '{path}/t.parquet' (ROW_GROUP_SIZE 3000);
              COPY ({}) TO '{path}/half_1.parquet' (ROW_GROUP_SIZE 5000); COPY ({}) TO '{path}/half_2.parquet';
-             COPY (SELECT * EXCLUDE l FROM ({all})) TO '{path}/t.csv'; COPY ({all}) TO '{path}/t.json';
+             COPY (SELECT * EXCLUDE l FROM ({all})) TO '{path}/t.csv'; COPY ({all}) TO '{path}/t.json'; COPY ({all}) TO '{path}/array.json' (FORMAT json, ARRAY true);
              COPY (SELECT * EXCLUDE l FROM ({all})) TO '{path}/u.csv.gz' (COMPRESSION gzip)",
             rows(0, half),
             rows(half, ROWS)
@@ -30,7 +30,7 @@ impl Tables {
 
     fn names(&self) -> Vec<String> {
         let of_file = |name: &str| format!("'{}/{name}'", self.directory.0.display());
-        [of_file("t.parquet"), of_file("half_?.parquet"), of_file("t.csv"), of_file("t.json"), of_file("u.csv.gz"), "memory".into()].into()
+        [of_file("t.parquet"), of_file("half_?.parquet"), of_file("t.csv"), of_file("t.json"), of_file("array.json"), of_file("u.csv.gz"), "memory".into()].into()
     }
 
     /// An engine that has the one in memory as well.

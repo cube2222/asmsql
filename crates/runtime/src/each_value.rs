@@ -19,10 +19,10 @@ use crate::{
 use backend::Kernel;
 use compiler::{
     ColumnBatch, ColumnType, EachValue, GroupState, ROWS_PER_STEP, RowValue, TEXT_SLACK, Text, WorkSize,
-    lists::{GatherFn, GatherState, gather, gathered_size},
+    lists::{GatherFn, GatherState, count_of, gather, gathered_size},
     unnest::{UNNEST_SLACK, UnnestFn, UnnestState, unnest},
 };
-use std::{ptr::null, slice::{from_raw_parts, from_raw_parts_mut}};
+use std::{ptr::null, slice::{from_raw_parts, from_raw_parts_mut}, sync::OnceLock};
 
 /// The code, which all threads share.
 pub struct EachValueKernels<'a> {
@@ -31,6 +31,8 @@ pub struct EachValueKernels<'a> {
     /// Calculates what's in the new lists.
     kernel: BatchKernel<'a>,
     unnest: Kernel,
+    /// The same for each of the others that's a list.
+    beside: Vec<OnceLock<Kernel>>,
     /// Functions of the values, and of columns of the row.
     functions: TextKernels<'a>,
     gather: Kernel,
@@ -47,8 +49,27 @@ pub struct EachValueBuffers<'a> {
     valid: Vec<u8>,
     places: Vec<i64>,
     others: Others,
+    beside: Beside,
     functions: Vec<Results>,
     found: Found,
+}
+
+/// Other lists of the same rows, whose values are needed at the same places. That's usual for the fields of a struct, as in `i.price * i.quantity`.
+#[derive(Default)]
+struct Beside {
+    /// How many values the first list of each row has. The others are cut to that, or filled up with nulls.
+    counts: Vec<u32>,
+    lists: Vec<OtherList>,
+}
+
+#[derive(Default)]
+struct OtherList {
+    /// Those of all rows, once they are needed.
+    lists: Vec<Text>,
+    parents: Vec<u32>,
+    values: Vec<u8>,
+    present: Vec<u8>,
+    valid: Vec<u8>,
 }
 
 /// What the new lists have, one after the other.
@@ -77,6 +98,7 @@ impl<'a> EachValueKernels<'a> {
             filters: Filters::with_lookups(&of.scan, vec![], &[], kernel.reads.iter().copied(), Filtering::First, memory),
             kernel,
             unnest: compile(|| unnest(of.from, false)),
+            beside: of.others.iter().map(|_| OnceLock::new()).collect(),
             functions: TextKernels::new(&of.scan.columns, memory),
             gather: compile(|| gather(of.to)),
             of,
@@ -93,6 +115,7 @@ impl<'a> EachValueKernels<'a> {
             valid: vec![],
             places: vec![],
             others: Others::new(&self.of.others),
+            beside: Beside { counts: vec![], lists: self.of.others.iter().map(|_| OtherList::default()).collect() },
             functions: self.of.scan.columns.iter().map(|_| Results::default()).collect(),
             found: Found::default(),
         }
@@ -103,7 +126,9 @@ impl<'a> EachValueKernels<'a> {
     /// # Safety
     /// All texts in the rows have to be there, with [`TEXT_SLACK`] bytes after the last row, and there has to be room for the results.
     pub unsafe fn run(&'a self, rows: &[u64], buffers: &mut EachValueBuffers<'a>, results: *mut Text, work: &mut WorkBuffers) -> Result<()> {
-        let EachValueBuffers { batch, lists, parents, values, present, valid, places, others, functions, found } = buffers;
+        let EachValueBuffers { batch, lists, parents, values, present, valid, places, others, beside, functions, found } = buffers;
+        beside.counts.clear();
+        beside.lists.iter_mut().for_each(|list| list.lists.clear());
         let count = rows.len() / self.of.width;
         let lists = if self.of.width == 2 { rows.as_ptr().cast() } else {
             lists.clear();
@@ -130,7 +155,7 @@ impl<'a> EachValueKernels<'a> {
                 column.valid = valid.as_ptr();
             }
             functions.iter_mut().for_each(Results::start_batch);
-            let mut source = Values { of: self.of, column, rows, parents: &parents[..read], first, places, others, functions: &self.functions, results: functions };
+            let mut source = Values { of: self.of, column, rows, parents: &parents[..read], first, places, others, kernels: self, beside, functions: &self.functions, results: functions };
             let left = unsafe { batch.start(&mut source, read, &NO_STATE)? };
             if left > 0 {
                 let mut state = found.room(left, self.of.to, self.functions.memory);
@@ -256,6 +281,8 @@ struct Values<'b, 'a> {
     first: (usize, usize),
     places: &'b mut Vec<i64>,
     others: &'b mut Others,
+    kernels: &'b EachValueKernels<'a>,
+    beside: &'b mut Beside,
     functions: &'b TextKernels<'a>,
     results: &'b mut [Results],
 }
@@ -272,6 +299,38 @@ impl Columns for Values<'_, '_> {
 
     fn some(&mut self, _: usize, _: &[u32], _: bool) -> Result<Option<ColumnBatch>> {
         Ok(None)
+    }
+
+    fn beside(&mut self, lists: usize, places: usize) -> Result<Option<ColumnBatch>> {
+        let [lists, places] = [lists, places].map(|column| self.of.scan.columns[column].number);
+        let Some(number) = lists.checked_sub(2).filter(|_| places == 1) else { return Ok(None) };
+        let Some(of) = self.of.lists[number] else { return Ok(None) };
+        let (width, at) = (self.of.width, self.of.others[number].at);
+        let count = self.rows.len() / width;
+        let Beside { counts, lists } = &mut *self.beside;
+        if counts.is_empty() {
+            counts.extend(self.rows.chunks_exact(width).map(|row| count_of(&Text { first: row[0], rest: row[1] })));
+        }
+        let OtherList { lists, parents, values, present, valid } = &mut lists[number];
+        if lists.is_empty() {
+            lists.extend(self.rows.chunks_exact(width).map(|row| Text { first: row[at], rest: row[at + 1] }));
+            lists.resize(count + TEXT_SLACK.div_ceil(size_of::<Text>()), Text::default());
+            parents.resize(BATCH + UNNEST_SLACK, 0);
+            values.resize((BATCH + UNNEST_SLACK) * of.stored().width(), 0);
+            present.resize(BATCH + UNNEST_SLACK, 0);
+        }
+        let mut state = UnnestState {
+            lists: lists.as_ptr(), rows: count, counts: counts.as_ptr(), row: self.first.0, done: self.first.1, most: BATCH,
+            parents: parents.as_mut_ptr(), values: values.as_mut_ptr(), present: present.as_mut_ptr(), has_nulls: 0,
+        };
+        let kernel = self.kernels.beside[number].get_or_init(|| compile(|| unnest(of, true)));
+        let read = unsafe { kernel.function::<UnnestFn>()(&mut state) };
+        assert_eq!(read, self.parents.len(), "they have as many as the first list");
+        if state.has_nulls == 0 {
+            return Ok(Some(ColumnBatch { values: values.as_ptr(), valid: null() }));
+        }
+        pack(&present[..read], valid);
+        Ok(Some(ColumnBatch { values: values.as_ptr(), valid: valid.as_ptr() }))
     }
 }
 

@@ -60,6 +60,22 @@ impl BatchMemory {
         start
     }
 
+    /// The same text, which stays there until the next batch.
+    ///
+    /// # Safety
+    /// It has to be there.
+    pub unsafe fn copy(&mut self, text: &Text, memory: &ReadMemory) -> Text {
+        if !text.has_address() {
+            return *text;
+        }
+        let bytes = unsafe { text.bytes() };
+        let to = self.take(bytes.len(), memory);
+        unsafe {
+            to.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
+            Text::new(from_raw_parts(to, bytes.len()))
+        }
+    }
+
     /// Where the next string is. It's only copied if it isn't in one piece.
     fn next_string(&mut self, content: &mut Content, len: usize, memory: &ReadMemory) -> *const u8 {
         require(len <= content.len(), TOO_LONG);

@@ -1,5 +1,6 @@
 //! Tables in Parquet files.
 
+mod answers;
 mod column;
 pub mod content;
 mod index;
@@ -28,6 +29,7 @@ use crate::{
     sink::{BATCH, Sink},
     storage::{End, InMemory, Storage, USUAL_FOOTER, WithEnd},
 };
+use answers::Questions;
 use column::{Buffers as ColumnBuffers, ColumnReader};
 use compiler::{BestFirst, ColumnBatch, ColumnType, Condition, Conversion, ExtremeColumn, FirstKey, PipelineColumn, ROWS_PER_STEP, Scan, StructFields, UnsupportedColumn, grouped, lists::{ConstantItem, Needs, values_of}};
 use content::{PADDING, PageBuffer};
@@ -830,7 +832,10 @@ impl ParquetTable {
                     let pages = pages(HasLevels { repetition: true, definition: true }, true)?;
                     let nesting = Nesting { value: *level, lists: around.clone() };
                     let values = Values::Present(Box::new(PresentValues::new(pages, present, memory)));
-                    ReaderKind::Lists(Box::new(ListReader::new(column.ty, &nesting, [deepest, most], values, lists, columns.needs(outputs), columns, outputs, memory)))
+                    let (lists, answers) = lists.both();
+                    let of = values_of(column.ty).expect("it's a list");
+                    let questions = if nesting.lists.len() == 1 { Questions::new(of, columns, outputs, answers) } else { None };
+                    ReaderKind::Lists(Box::new(ListReader::new(column.ty, &nesting, [deepest, most], values, lists, questions, columns.needs(outputs), columns, outputs, memory)))
                 }
                 InFile::Presence(presence) => {
                     let (_, most, lists) = *presence.leaves.iter().find(|(leaf, ..)| *leaf == leaves[range]).expect("it's one of them");
@@ -843,16 +848,22 @@ impl ParquetTable {
                     let needs = columns.needs(outputs);
                     // How many values a list has is at the start of each page.
                     let pages = pages(HasLevels { repetition: true, definition: true }, morsel.is_sample || needs == Needs::Count)?;
+                    let (lists, answers) = lists.both();
+                    // The values can be lists as well.
+                    let questions = if nesting.lists.len() == 1 { Questions::new(of, columns, outputs, answers) } else { None };
                     let values = if of.is_text() {
-                        let output = match &needs {
-                            Needs::Found { wanted: ConstantItem::Bytes(text), .. } if nesting.lists.len() == 1 => (Some(columns.is_same(outputs[0], text)), None, ColumnType::Int32),
-                            _ => (None, None, ColumnType::Text),
+                        let is_same = |(column, item): &(usize, ConstantItem)| {
+                            let ConstantItem::Bytes(text) = item else { unreachable!("it's compared with texts") };
+                            (Some(columns.is_same(*column, text)), None, ColumnType::Int32)
                         };
-                        Values::Text(Box::new(TextReader::new(None, intervals_of(of), pages, text, vec![output], memory)))
+                        let mut of_texts: Vec<_> = questions.iter().flat_map(|questions| questions.wanted.iter().map(is_same)).collect();
+                        of_texts.push((None, None, ColumnType::Text));
+                        let plain = of_texts.len() - 1;
+                        Values::Text(Box::new(TextReader::new(None, intervals_of(of), pages, text, of_texts, memory)), plain)
                     } else {
                         Values::Numbers(Box::new(ColumnReader::new(of.stored(), *physical, *conversion, None, pages, numbers, memory)))
                     };
-                    ReaderKind::Lists(Box::new(ListReader::new(column.ty, nesting, [nesting.lists.len() as u8, nesting.value], values, lists, needs, columns, outputs, memory)))
+                    ReaderKind::Lists(Box::new(ListReader::new(column.ty, nesting, [nesting.lists.len() as u8, nesting.value], values, lists, questions, needs, columns, outputs, memory)))
                 }
                 InFile::Values { physical, conversion, level, nesting: None, .. } => {
                     let levels = (*level > 0).then_some(Definition { present: *level, most: *level });
@@ -1038,6 +1049,21 @@ impl Columns for RowGroupBatch<'_> {
 
     fn has_list_values(&self, column: usize) -> bool {
         self.places[column].is_some_and(|(reader, _)| matches!(&self.readers[reader].kind, ReaderKind::Lists(reader) if reader.needs_only_lists()))
+    }
+
+    fn has_items(&self, column: usize) -> bool {
+        self.places[column].is_some_and(|(reader, _)| matches!(&self.readers[reader].kind, ReaderKind::Lists(reader) if reader.has_values_at_places()))
+    }
+
+    fn items(&mut self, column: usize, places: &[Vec<i64>], rows: Option<&[u32]>) -> Result<Vec<ColumnBatch>> {
+        let (reader, _) = self.places[column].expect("it's a column of the file");
+        let Reader { kind: ReaderKind::Lists(reader), next, place } = &mut self.readers[reader] else { unreachable!("it has lists") };
+        let read = || {
+            assert!(*next <= self.start, "nothing is read twice");
+            reader.skip(self.start - std::mem::replace(next, self.start + self.rows))?;
+            reader.values_at(places, self.rows, rows)
+        };
+        reading(|| place.to_string(), read)
     }
 
     fn list_values(&mut self, column: usize, rows: Option<&mut [u32]>) -> Result<ListValues> {

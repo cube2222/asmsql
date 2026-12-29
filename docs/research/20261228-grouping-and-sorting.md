@@ -315,23 +315,28 @@ These are several lists with the same lengths, one for each field, or one for th
 | `unnest`, and the sum of a field | 9 | 772 |
 | Two fields | 45 | 789 |
 | Groups by a field | 60 | 854 |
-| `list_transform` with one field | 29 | 773 |
-| With two fields | 167 | 813 |
+| `items[1].price` | 37 | 696 |
+| `list_transform` that calculates with one field | 59 to 93 | about 750 |
+| With two fields | 128 | 793 |
+| With three fields | 166 | 794 |
 | `array_agg` of all structs | 142 | 826 |
 | **2M maps with 4 to 8 texts** | | |
-| `map_contains(m, 'a')` | 41 | 202 |
+| `map_contains(m, 'a')` | 29 | 207 |
 | All keys with `unnest`, and groups by them | 44 | 343 |
-| Keys with their values | 228 | 390 |
-| `m['a']` | 156 | 211 |
-| `m['a']` if no map has the key | 154 | 190 |
-| `n[7]`, where both are numbers | 63 | 146 |
+| Keys with their values | 230 | 396 |
+| `m['a']` | 57 | 212 |
+| `m['a']` if no map has the key | 44 | 195 |
+| `n[7]`, where both are numbers | 48 | 150 |
 
 DuckDB takes nearly as long for one field as for two, so it probably reads all ten. We only read those that a query needs.
 
-**Two things that would be faster:**
+**`m['a']` never makes a list.** The keys say at which place the wanted one is, and the reader for the values gets these places, one for each row. It only decodes the values there, or a whole chunk of 2,048 if at least one in 8 is wanted. Before that, the list of all values was put together only to take one of them, which took 156 ms. The same reader is behind `a[1]`, which went from 20 to 12 ms, and `a[p]` with a column, from 30 to 19 ms.
 
-- **`m['a']` puts the list of all values together, only to take one of them.** The keys are cheap, because the wanted one is looked up once in the dictionary of each page. A reader for the values could get their places, and only decode those. If a page has no such key, it wouldn't have to read anything.
-- **A lambda about two fields** goes over the first list, and looks up each value of the second one by its place. `unnest` goes over both together, and only takes 45 ms for two fields.
+**Picking single values has to be rare to pay off.** The first version always collected the wanted ones, sorted them and only decoded these. For three of four values in a list, as in `a[1] + a[2] + a[3]`, that took 100 ms, and decoding all of them 20 ms.
+
+**A lambda goes over all fields together.** The second field is a list of its own with the same length, so its values are taken apart in the same steps as those of the first one. Looking up each of them by its place took 166 ms for two fields, and it's 128 ms now.
+
+**What's left in lambdas** is that lists are made from the values of the file, and taken apart again. With two fields, 75% of the time is in eight different kernels, which each go over all values once. `unnest` reads the values directly, and takes 45 ms for two fields.
 
 ### Long columns as a second format
 

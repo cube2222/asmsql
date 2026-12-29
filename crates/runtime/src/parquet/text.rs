@@ -308,6 +308,11 @@ impl<'a> TextReader<'a> {
         self.loaded.output(number, rows)
     }
 
+    /// Whether the last values were all from the dictionary, so that their strings stay where they are.
+    pub fn has_codes(&self) -> bool {
+        self.loaded.has_codes
+    }
+
     /// Moves on without looking at these rows. The strings of the last batch can't be used anymore.
     pub fn skip(&mut self, mut rows: usize) {
         if rows > 0 {

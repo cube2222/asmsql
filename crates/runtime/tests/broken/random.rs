@@ -173,6 +173,11 @@ fn queries_for_lists(name: &str, random: &mut Random) -> Vec<String> {
         format!("SELECT count(*) FROM t JOIN t AS other ON t.{name} = other.{name}"),
         format!("SELECT count(*) FROM t WHERE {name} IS NOT NULL"),
         format!("SELECT array_agg({name}[1] ORDER BY id) FROM t"),
+        // These don't need the lists, only some of their values.
+        format!("SELECT id, {name}[1], {name}[-1], {name}[{place}] FROM t"),
+        format!("SELECT id, {name}[id % 7 - 3] FROM t WHERE id % 5 <> 2"),
+        format!("SELECT {name}[2], count(*) FROM t WHERE id > {a} GROUP BY 1"),
+        format!("SELECT list_filter({name}, lambda x, i: {name}[i] IS NOT NULL) FROM t"),
     ]
 }
 

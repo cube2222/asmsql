@@ -741,6 +741,19 @@ pub struct Made {
     /// Appends the text of each row to its output, or what the function needs.
     pub pipeline: Pipeline,
     pub how: MadeOf,
+    /// If it's about a single value of a list, whoever reads that can look it up without making the list.
+    pub item: Option<ListItem>,
+}
+
+/// The value at a place of a list, or whether there's one that isn't null.
+#[derive(Debug)]
+pub struct ListItem {
+    /// The position of the column with the list.
+    pub list: usize,
+    pub place: Expr,
+    /// Returns the place in each row, and which rows have one. It never fails.
+    pub places: Pipeline,
+    pub is_has: bool,
 }
 
 #[derive(Debug)]
@@ -780,6 +793,8 @@ pub struct EachValue {
     /// What the pipeline before this returns for each row: how many numbers there are, of which the first two are the list, and where the others are among them.
     pub width: usize,
     pub others: Vec<RowValue>,
+    /// For each of the others, the type of its values if it's a list.
+    pub lists: Vec<Option<Type>>,
     pub scan: Scan,
     /// Returns the new values, and which of them aren't null.
     pub values: Pipeline,

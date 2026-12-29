@@ -300,9 +300,6 @@ pub enum Needs {
     /// So many values from the start, or from the end.
     First(usize),
     Last(usize),
-    /// Whether it has a value, and with `or_null` also whether it has nulls if it doesn't.
-    Found { wanted: ConstantItem, or_null: bool },
-    HasNulls,
 }
 
 impl Needs {
@@ -312,26 +309,25 @@ impl Needs {
             (a, b) if a == b => a,
             (Needs::First(a), Needs::First(b)) => Needs::First(a.max(b)),
             (Needs::Last(a), Needs::Last(b)) => Needs::Last(a.max(b)),
-            (Needs::Found { wanted, .. }, Needs::HasNulls) | (Needs::HasNulls, Needs::Found { wanted, .. }) => Needs::Found { wanted, or_null: true },
-            (Needs::Found { wanted: a, .. }, Needs::Found { wanted: b, .. }) if a == b => Needs::Found { wanted: a, or_null: true },
             _ => Needs::All,
         }
     }
 }
 
 impl ListFunction {
+    /// Whether comparing this value with all others by their bits finds it. The CPU doesn't think that NaN is the same as itself.
+    pub fn can_find(&self, wanted: &ConstantItem) -> bool {
+        !matches!(wanted, ConstantItem::Number(number) if self.of.is_float() && float_order(*number, self.of.stored()) > self.of.stored().infinity())
+    }
+
     pub fn needs(&self) -> Needs {
         // No list has more values than that.
         let most = |place: u64| place.min(i32::MAX as u64) as usize;
-        let is_nan = |wanted: &ConstantItem| matches!(wanted, ConstantItem::Number(number) if self.of.is_float() && float_order(*number, self.of.stored()) > self.of.stored().infinity());
         match &self.kind {
             ListKind::Length => Needs::Count,
-            ListKind::HasNulls => Needs::HasNulls,
             ListKind::Has(place) | ListKind::Get(place) if *place < 0 => Needs::Last(most(place.unsigned_abs())),
             ListKind::Has(place) | ListKind::Get(place) => Needs::First(most(*place as u64)),
             ListKind::Slice(1.., to @ 0..) => Needs::First(most(*to as u64)),
-            // The CPU doesn't think that NaN is the same as itself.
-            ListKind::Any(Comparison::Eq, wanted) if !is_nan(wanted) => Needs::Found { wanted: wanted.clone(), or_null: false },
             _ => Needs::All,
         }
     }

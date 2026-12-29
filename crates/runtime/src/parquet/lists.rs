@@ -13,10 +13,11 @@
 //!
 //! A list can go on in the next page. That one is put together from several pieces.
 //!
-//! Functions of lists often need less than the whole list, such as `a[1]`, `cardinality(a)` or `5 = ANY(a)`. Then they get shorter ones, for which they return the same,
-//! see [`Needs`]. And `unnest` takes the values as they are, without any lists around them.
+//! Often, no lists have to be made at all. Many functions only have a [question](super::answers) about them, such as `a[1]` or `5 = ANY(a)`, and `unnest` takes the values as
+//! they are. Some others at least need less than the whole list. Then they get shorter ones, for which they return the same, see [`Needs`].
 
 use super::{
+    answers::{AnswerBuffers, Item, Look, Picks, Questions},
     column::{ColumnReader, NestedPage},
     metadata::{ListLevels, Nesting},
     present::PresentValues,
@@ -27,16 +28,16 @@ use super::{
 };
 use crate::{
     Error, Result,
-    batch::{ListValues, Picked, TextKernels},
+    batch::{ListValues, Picked, TextKernels, gather},
     broken::require,
-    kernels::{decode, level_rows, level_starts, levels_reached, make_lists, number_like, same_numbers, unpack_levels},
+    kernels::{decode, level_rows, level_starts, levels_reached, make_lists, number_like, unpack_levels},
     limit::{Buffer, ReadMemory},
     sink::BATCH,
 };
 use compiler::{
-    ColumnBatch, ConstantText, Decoder, ROWS_PER_STEP, TEXT_SLACK, Text, Type,
+    ColumnBatch, ColumnType, Decoder, ROWS_PER_STEP, TEXT_SLACK, Text, Type,
     levels::{LEVELS_AT_ONCE, PACKED_SLACK, POSITIONS_SLACK},
-    lists::{ConstantItem, Needs, RANGES_SLACK, RangesFn, RangesKind, RangesState, entry_width, ranges_size, values_of},
+    lists::{Needs, RANGES_SLACK, RangesFn, RangesKind, RangesState, entry_width, ranges_size, values_of},
 };
 use std::{array::from_fn, ops::Range, ptr::{null, null_mut}, slice::from_raw_parts};
 
@@ -49,19 +50,45 @@ pub struct ListBuffers {
     /// Lists have no dictionary, but whoever uses these looks for one.
     dictionary: Buffer<Text>,
     loaded: LoadedBuffers,
+    answers: AnswerBuffers,
+    items: Vec<Item>,
+    picks: Picks,
+}
+
+/// Those, apart from what [`Questions`] need.
+pub struct ReaderBuffers<'a> {
+    levels: &'a mut [Buffer<u8>; 2],
+    nests: &'a mut Vec<NestBuffers>,
+    rows: &'a mut Entries,
+    dictionary: &'a mut Buffer<Text>,
+    loaded: &'a mut LoadedBuffers,
+    items: &'a mut Vec<Item>,
+    picks: &'a mut Picks,
+}
+
+impl ListBuffers {
+    pub fn both(&mut self) -> (ReaderBuffers<'_>, &mut AnswerBuffers) {
+        let ListBuffers { levels, nests, rows, dictionary, loaded, answers, items, picks } = self;
+        (ReaderBuffers { levels, nests, rows, dictionary, loaded, items, picks }, answers)
+    }
 }
 
 pub struct ListReader<'a> {
     nest: Nest<'a>,
     rows: &'a mut Entries,
     loaded: Loaded<'a>,
+    /// If that's all that's needed. Then there are no lists.
+    questions: Option<Questions<'a>>,
+    items: &'a mut Vec<Item>,
+    picks: &'a mut Picks,
+    memory: &'a ReadMemory<'a>,
 }
 
 impl<'a> ListReader<'a> {
-    /// `ty` is the type of the lists, and `values` reads what's in the innermost ones. The outputs are columns of the query, by number. If they only have to know
-    /// whether there's a certain text, `values` returns 1 for each of these, and otherwise 0. `largest` are the largest levels of both kinds that the column can have.
-    pub fn new(ty: Type, nesting: &Nesting, largest: [u8; 2], values: Values<'a>, buffers: &'a mut ListBuffers, needs: Needs, kernels: &'a TextKernels<'a>, outputs: &[usize], memory: &'a ReadMemory<'a>) -> Self {
-        let ListBuffers { levels, nests, rows, dictionary, loaded } = buffers;
+    /// `ty` is the type of the lists, and `values` reads what's in the innermost ones. The outputs are columns of the query, by number. `largest` are the largest levels of both
+    /// kinds that the column can have.
+    pub fn new(ty: Type, nesting: &Nesting, largest: [u8; 2], values: Values<'a>, buffers: ReaderBuffers<'a>, questions: Option<Questions<'a>>, needs: Needs, kernels: &'a TextKernels<'a>, outputs: &[usize], memory: &'a ReadMemory<'a>) -> Self {
+        let ReaderBuffers { levels, nests, rows, dictionary, loaded, items, picks } = buffers;
         nests.resize_with(nesting.lists.len(), NestBuffers::default);
         let widths = largest.map(|largest| (u8::BITS - largest.leading_zeros()) as usize);
         let depth = nesting.lists.len() as u8;
@@ -76,22 +103,16 @@ impl<'a> ListReader<'a> {
             source = Source::Lists(Box::new(Nest::new(of, depth as u8 + 1, *levels, needs, source, buffers, memory)));
         }
         let Source::Lists(nest) = source else { unreachable!("there's at least one list") };
-        let mut nest = *nest;
-        nest.needs = match needs {
-            // Values that are lists aren't looked at one by one.
-            Needs::Found { .. } if nesting.lists.len() > 1 => Needs::All,
-            Needs::HasNulls => Needs::All,
-            needs => needs,
-        };
-        if let Needs::Found { wanted, .. } = &nest.needs {
-            nest.buffers.answers.fill(nest.of, wanted, nest.levels);
-        }
-        ListReader { nest, rows, loaded: Loaded::new(dictionary, loaded, outputs_of(kernels, outputs), memory).without_codes() }
+        ListReader { nest: Nest { needs, ..*nest }, rows, loaded: Loaded::new(dictionary, loaded, outputs_of(kernels, outputs), memory).without_codes(), questions, items, picks, memory }
     }
 
     /// See [`TextReader::load`].
     pub fn load(&mut self, rows: usize, some: Option<&[u32]>, are_last: bool) -> Result<()> {
         let only = some.filter(|_| self.loaded.needs_only_some(are_last));
+        if let Some(questions) = &mut self.questions {
+            self.loaded.rows = rows;
+            return questions.answer(&mut self.nest, rows, only, self.memory);
+        }
         self.loaded.start_batch();
         self.take(rows, only)?;
         let Entries { texts, levels: [_, definition] } = &mut *self.rows;
@@ -104,7 +125,21 @@ impl<'a> ListReader<'a> {
     }
 
     pub fn output(&mut self, number: usize, rows: Option<&[u32]>) -> Result<ColumnBatch> {
-        self.loaded.output(number, rows)
+        match &mut self.questions {
+            Some(questions) => questions.output(number, self.loaded.rows, rows),
+            None => self.loaded.output(number, rows),
+        }
+    }
+
+    /// Whether the values at some places can be read with [`Self::values_at`].
+    pub fn has_values_at_places(&self) -> bool {
+        self.needs_only_lists() && matches!(self.nest.source, Source::File(_))
+    }
+
+    /// See [`Columns::items`](crate::batch::Columns::items).
+    pub fn values_at(&mut self, places: &[Vec<i64>], rows: usize, only: Option<&[u32]>) -> Result<Vec<ColumnBatch>> {
+        Look::at_places(self.nest.of, places, self.items, self.picks, only, self.memory).through(&mut self.nest, rows)?;
+        Ok(self.items[..places.len()].iter().map(Item::column).collect())
     }
 
     /// Whether the lists themselves are all that's needed.
@@ -142,7 +177,8 @@ impl<'a> ListReader<'a> {
 /// What the values of the innermost lists are read with. It never sees any nulls.
 pub enum Values<'a> {
     Numbers(Box<ColumnReader<'a>>),
-    Text(Box<TextReader<'a>>),
+    /// With the number of the output that has the texts themselves. The others are functions of them.
+    Text(Box<TextReader<'a>>, usize),
     /// Structs, of which it only matters that they are there.
     Present(Box<PresentValues<'a>>),
 }
@@ -151,7 +187,7 @@ impl<'a> Values<'a> {
     fn next_page(&mut self, levels: &mut [Buffer<u8>; 2], only_levels: bool) -> Option<NestedPage<'a>> {
         match self {
             Values::Numbers(reader) => reader.next_nested(levels, only_levels),
-            Values::Text(reader) => reader.next_nested(levels, only_levels),
+            Values::Text(reader, _) => reader.next_nested(levels, only_levels),
             Values::Present(reader) => reader.next_page(levels),
         }
     }
@@ -159,20 +195,35 @@ impl<'a> Values<'a> {
     fn skip(&mut self, count: usize) {
         match self {
             Values::Numbers(reader) => reader.skip(count),
-            Values::Text(reader) => reader.skip(count),
+            Values::Text(reader, _) => reader.skip(count),
             Values::Present(_) => {}
         }
     }
 
-    fn read(&mut self, count: usize) -> Result<*const u8> {
+    /// Decodes those of a chunk.
+    fn load(&mut self, chunk: &mut Chunk) {
+        if std::mem::replace(&mut chunk.is_loaded, true) {
+            return;
+        }
+        match self {
+            Values::Numbers(reader) => chunk.numbers = reader.read(chunk.present).values,
+            Values::Text(reader, _) => reader.load(chunk.present, None, true),
+            Values::Present(_) => {}
+        }
+    }
+
+    /// These, once they are loaded.
+    fn read(&mut self, chunk: &Chunk) -> Result<*const u8> {
         Ok(match self {
-            Values::Numbers(reader) => reader.read(count).values,
-            Values::Text(reader) => {
-                reader.load(count, None, true);
-                reader.output(0, None)?.values
-            }
+            Values::Numbers(_) => chunk.numbers,
+            Values::Text(reader, plain) => reader.output(*plain, None)?.values,
             Values::Present(reader) => reader.read(),
         })
+    }
+
+    /// Whether long texts of the last chunk stay where they are until the end of the row group.
+    fn keeps_texts(&self) -> bool {
+        matches!(self, Values::Text(reader, _) if reader.has_codes())
     }
 }
 
@@ -221,13 +272,13 @@ fn pad(levels: &mut Vec<u8>, with: u8) {
 }
 
 /// Where the values of a list come from.
-enum Source<'a> {
+pub enum Source<'a> {
     File(FileValues<'a>),
     Lists(Box<Nest<'a>>),
 }
 
 /// The values of the innermost lists.
-struct FileValues<'a> {
+pub struct FileValues<'a> {
     values: Values<'a>,
     /// The definition level of a value that isn't null.
     level: u8,
@@ -243,48 +294,47 @@ struct FileValues<'a> {
 }
 
 /// Up to 2,048 entries that a [`Source`] has at the moment.
-#[derive(Default)]
-struct Chunk {
-    count: usize,
+pub struct Chunk {
+    pub count: usize,
     entries: Entries,
     /// How many of them aren't null, and a bit for each of them that says so, unless that's all.
-    present: usize,
-    valid: Vec<u8>,
-    /// The ones that aren't null, once something needs them, and all of them at their places, with 0 or an empty text for null.
+    pub present: usize,
+    pub valid: Vec<u8>,
+    /// Whether the ones that aren't null were decoded, and these, once something needs them. And all of them at their places, with 0 or an empty text for null.
+    is_loaded: bool,
+    numbers: *const u8,
     read: Option<*const u8>,
     values: Option<*const u8>,
     /// How many of them are values of a list, also if they are null, once that's needed. The bits are only for finding that out.
     filled: Option<usize>,
     filled_bits: Vec<u8>,
     expanded: Vec<u8>,
-    /// If only one value matters, a bit for each entry that says whether it's that one.
-    found: Vec<u8>,
-    has_searched: bool,
 }
 
-// The pointer is only used by the thread that has it.
+// The pointers are only used by the thread that has it.
 unsafe impl Send for Chunk {}
 
-impl Chunk {
-    fn level(&self, kind: usize, entry: usize) -> u8 {
-        self.entries.levels[kind][entry]
+impl Default for Chunk {
+    fn default() -> Self {
+        Chunk {
+            count: 0,
+            entries: Entries::default(),
+            present: 0,
+            valid: vec![],
+            is_loaded: false,
+            numbers: null(),
+            read: None,
+            values: None,
+            filled: None,
+            filled_bits: vec![],
+            expanded: vec![],
+        }
     }
+}
 
-    /// Finds out which entries are this value. If these are texts, that's what the source returns.
-    fn find(&mut self, source: &mut Source, of: Type, wanted: &ConstantItem) -> Result<()> {
-        if std::mem::replace(&mut self.has_searched, true) {
-            return Ok(());
-        }
-        let (of, wanted) = if let ConstantItem::Number(number) = wanted { (of, *number) } else { (Type::Boolean, 1) };
-        let values = source.values(of, self)?;
-        // Others look at 8 bytes at once.
-        self.found.resize(self.count.div_ceil(8) + 8, 0);
-        unsafe { same_numbers(of)(values, self.count, wanted as u64, self.found.as_mut_ptr()) };
-        if self.present < self.count {
-            // In place of null, there's 0.
-            self.found.iter_mut().zip(&self.valid).for_each(|(found, valid)| *found &= valid);
-        }
-        Ok(())
+impl Chunk {
+    pub fn level(&self, kind: usize, entry: usize) -> u8 {
+        self.entries.levels[kind][entry]
     }
 
     /// How many entries are values of a list, given the level that these have at least.
@@ -307,16 +357,12 @@ impl Chunk {
         self.valid[..entry / 8].iter().map(|byte| byte.count_ones() as usize).sum::<usize>() + last
     }
 
-    fn has_found(&self, entries: Range<usize>) -> bool {
-        has_any(entries, |entry| bits_at(&self.found, entry))
-    }
-
-    fn has_null(&self, entries: Range<usize>) -> bool {
+    pub fn has_null(&self, entries: Range<usize>) -> bool {
         self.present < self.count && has_any(entries, |entry| !bits_at(&self.valid, entry))
     }
 
     /// Which entries aren't null, or null if that's all.
-    fn valid(&self) -> *const u8 {
+    pub fn valid(&self) -> *const u8 {
         if self.present < self.count { self.valid.as_ptr() } else { null() }
     }
 }
@@ -331,7 +377,7 @@ impl Source<'_> {
     fn next(&mut self, chunk: &mut Chunk) -> Result<bool> {
         let level = match self {
             Source::File(file) => {
-                if chunk.read.is_none() && chunk.present > 0 && file.left > 0 && !file.only_levels {
+                if !chunk.is_loaded && chunk.present > 0 && file.left > 0 && !file.only_levels {
                     file.values.skip(chunk.present);
                 }
                 (chunk.count, chunk.present) = (0, 0);
@@ -356,7 +402,7 @@ impl Source<'_> {
             }
         };
         chunk.present = reached(&mut chunk.entries.levels[1], level, &mut chunk.valid);
-        (chunk.read, chunk.values, chunk.filled, chunk.has_searched) = (None, None, None, false);
+        (chunk.is_loaded, chunk.read, chunk.values, chunk.filled) = (false, None, None, None);
         Ok(chunk.count > 0)
     }
 
@@ -366,15 +412,65 @@ impl Source<'_> {
             return Ok(values);
         }
         let values = match self {
-            Source::File(file) if chunk.present > 0 => file.values.read(chunk.present)?,
+            Source::File(file) if chunk.present > 0 => {
+                file.values.load(chunk);
+                file.values.read(chunk)?
+            }
             Source::File(_) => null(),
             Source::Lists(_) => chunk.entries.texts.as_ptr().cast(),
         };
         Ok(*chunk.read.insert(values))
     }
 
+    /// The results of a function of the values that aren't null, if these are texts, by the number of the output.
+    pub fn output(&mut self, chunk: &mut Chunk, number: usize) -> Result<*const u8> {
+        let Source::File(FileValues { values: values @ Values::Text(..), .. }) = self else { unreachable!("only these have some") };
+        if chunk.present == 0 {
+            return Ok(null());
+        }
+        values.load(chunk);
+        let Values::Text(reader, _) = values else { unreachable!("it was one just now") };
+        Ok(reader.output(number, None)?.values)
+    }
+
+    /// Whether long texts of the last chunk stay where they are until the end of the row group.
+    pub fn keeps_texts(&self) -> bool {
+        matches!(self, Source::File(file) if file.values.keeps_texts())
+    }
+
+    /// Only some of the values that aren't null, by their places. Also returns whether long texts stay where they are until the end of the row group. If the chunk isn't done, other
+    /// values of it can still be needed.
+    pub fn pick(&mut self, chunk: &mut Chunk, places: &[u32], ty: ColumnType, picked: &mut Vec<u8>, is_done: bool) -> Result<(*const u8, bool)> {
+        let Source::File(FileValues { values, .. }) = self else { unreachable!("there's only one list around them") };
+        if chunk.is_loaded || !is_done {
+            let all = self.read(chunk)?;
+            picked.resize((BATCH + ROWS_PER_STEP) * ty.width(), 0);
+            unsafe { gather(ty, all, places, picked) };
+            let Source::File(FileValues { values, .. }) = self else { unreachable!("it's still the same") };
+            return Ok((picked.as_ptr(), values.keeps_texts()));
+        }
+        chunk.is_loaded = true;
+        let found = match values {
+            Values::Numbers(reader) => match reader.read_some(chunk.present, places) {
+                Some(some) => some.values,
+                None => {
+                    let all = reader.read(chunk.present).values;
+                    picked.resize((BATCH + ROWS_PER_STEP) * ty.width(), 0);
+                    unsafe { gather(ty, all, places, picked) };
+                    picked.as_ptr()
+                }
+            },
+            Values::Text(reader, plain) => {
+                reader.load(chunk.present, Some(places), true);
+                reader.output(*plain, None)?.values
+            }
+            Values::Present(reader) => reader.read(),
+        };
+        Ok((found, values.keeps_texts()))
+    }
+
     /// See [`Chunk::values`].
-    fn values(&mut self, of: Type, chunk: &mut Chunk) -> Result<*const u8> {
+    pub fn values(&mut self, of: Type, chunk: &mut Chunk) -> Result<*const u8> {
         if let Some(values) = chunk.values {
             return Ok(values);
         }
@@ -394,29 +490,28 @@ impl Source<'_> {
 }
 
 /// The lists at one depth, which are made from their values.
-struct Nest<'a> {
+pub struct Nest<'a> {
     of: Type,
     /// 1 for the outermost. One of these lists starts with every entry whose repetition level is smaller.
     depth: u8,
-    levels: ListLevels,
+    pub levels: ListLevels,
     /// What functions need of these lists.
     needs: Needs,
-    source: Source<'a>,
-    buffers: &'a mut NestBuffers,
+    pub source: Source<'a>,
+    pub buffers: &'a mut NestBuffers,
     memory: &'a ReadMemory<'a>,
 }
 
 #[derive(Default)]
-struct NestBuffers {
-    chunk: Chunk,
+pub struct NestBuffers {
+    pub chunk: Chunk,
     /// The entries of the chunk where a list starts, and which one of these comes next.
-    starts: Vec<u32>,
-    next: usize,
+    pub starts: Vec<u32>,
+    pub next: usize,
     /// If only some lists are needed, where they start and end.
     from: Vec<u32>,
     to: Vec<u32>,
-    pieces: Pieces,
-    answers: Answers,
+    pub pieces: Pieces,
     unnested: Unnested,
     picked: Picked,
     positions: Vec<u32>,
@@ -438,7 +533,7 @@ struct Unnested {
 }
 
 /// Lists can't have more than this many values, or bytes.
-const MOST_VALUES: usize = i32::MAX as usize;
+pub const MOST_VALUES: usize = i32::MAX as usize;
 const MOST_BYTES: usize = u32::MAX as usize;
 
 const NO_VALUES: ColumnBatch = ColumnBatch { values: null(), valid: null() };
@@ -556,7 +651,7 @@ impl<'a> Nest<'a> {
         }
     }
 
-    fn next_chunk(&mut self) -> Result<bool> {
+    pub fn next_chunk(&mut self) -> Result<bool> {
         let NestBuffers { chunk, starts, next, .. } = &mut *self.buffers;
         starts.clear();
         *next = 0;
@@ -573,7 +668,7 @@ impl<'a> Nest<'a> {
 
     /// Makes the lists between `from` and `to`, which are all in the chunk.
     fn make(&mut self, out: &mut Entries) -> Result<()> {
-        let NestBuffers { chunk, from, to, strings, len, answers, kernels, .. } = &mut *self.buffers;
+        let NestBuffers { chunk, from, to, strings, len, kernels, .. } = &mut *self.buffers;
         if from.is_empty() {
             return Ok(());
         }
@@ -587,26 +682,7 @@ impl<'a> Nest<'a> {
             // The first value of a list says whether it's null, and so do all others.
             Needs::First(most) => lists.for_each(|(from, to)| *to = (*to).min(from.saturating_add(*most as u32))),
             Needs::Last(most) => lists.for_each(|(from, to)| *from = (*from).max(to.saturating_sub(*most as u32))),
-            Needs::Found { wanted, or_null } => {
-                chunk.find(&mut self.source, self.of, wanted)?;
-                for (from, to) in lists {
-                    let level = chunk.level(1, *from as usize);
-                    let answer = if level >= self.levels.filled {
-                        let values = *from as usize..*to as usize;
-                        Answer::new(chunk.has_found(values.clone()), *or_null && chunk.has_null(values))
-                    } else if level >= self.levels.present {
-                        Answer::Nothing
-                    } else {
-                        Answer::NoList
-                    };
-                    (*from, *to) = answer.place();
-                }
-                let size = ranges_size(self.of, from.len(), from.len(), from.len() * answers.longest);
-                let memory = take(strings, len, size, self.memory)?;
-                unsafe { answers.ranges(self.of, from, to).write(kernels, kind_of(self.of, answers.valid.as_ptr()), self.depth, self.levels, memory, out) };
-                return Ok(());
-            }
-            Needs::All | Needs::HasNulls => {}
+            Needs::All => {}
         }
         let values = self.source.values(self.of, chunk)?;
         let (mut count, mut bytes) = (0, 0);
@@ -633,7 +709,6 @@ impl<'a> Nest<'a> {
         let levels = [0, 1].map(|kind| vec![self.buffers.chunk.level(kind, start)]);
         let has_values = levels[1][0] >= self.levels.filled;
         self.buffers.pieces.clear();
-        let (mut has_found, mut has_null) = (false, false);
         let (mut entries, mut goes_on) = (start..self.buffers.chunk.count, true);
         loop {
             if is_wanted && has_values && !entries.is_empty() {
@@ -645,13 +720,7 @@ impl<'a> Nest<'a> {
                         entries = 0..0;
                     }
                     Needs::First(most) => entries.end = entries.end.min(entries.start + (most - pieces.count)),
-                    Needs::Found { wanted, .. } => {
-                        chunk.find(&mut self.source, self.of, wanted)?;
-                        has_found |= chunk.has_found(entries.clone());
-                        has_null |= chunk.has_null(entries.clone());
-                        entries = 0..0;
-                    }
-                    Needs::All | Needs::HasNulls | Needs::Last(_) => {}
+                    Needs::All | Needs::Last(_) => {}
                 }
                 if !entries.is_empty() {
                     let values = self.source.values(self.of, chunk)?;
@@ -667,14 +736,7 @@ impl<'a> Nest<'a> {
         if !is_wanted {
             return Ok(());
         }
-        let NestBuffers { pieces, strings, len, answers, kernels, .. } = &mut *self.buffers;
-        if let Needs::Found { or_null, .. } = &self.needs {
-            let answer = if has_values { Answer::new(has_found, *or_null && has_null) } else if levels[1][0] >= self.levels.present { Answer::Nothing } else { Answer::NoList };
-            let (from, to) = answer.place();
-            let memory = take(strings, len, ranges_size(self.of, 1, 1, answers.longest), self.memory)?;
-            unsafe { answers.ranges(self.of, &[from], &[to]).write(kernels, kind_of(self.of, answers.valid.as_ptr()), self.depth, self.levels, memory, out) };
-            return Ok(());
-        }
+        let NestBuffers { pieces, strings, len, kernels, .. } = &mut *self.buffers;
         pieces.finish();
         // Without any values, it's one that's null or empty.
         let source = Ranges { values: pieces.values(self.of), valid: pieces.valid(), levels: &levels, from: &[0], to: &[pieces.count as u32] };
@@ -685,60 +747,6 @@ impl<'a> Nest<'a> {
         };
         unsafe { source.write(kernels, kind, self.depth, self.levels, memory, out) };
         Ok(())
-    }
-}
-
-/// What a list becomes if only one value matters.
-#[derive(Clone, Copy)]
-enum Answer {
-    Found,
-    HasNull,
-    Nothing,
-    NoList,
-}
-
-impl Answer {
-    fn new(has_found: bool, has_null: bool) -> Self {
-        if has_found { Answer::Found } else if has_null { Answer::HasNull } else { Answer::Nothing }
-    }
-
-    /// Where it starts and ends in the [`Answers`].
-    fn place(self) -> (u32, u32) {
-        let start = self as u32;
-        (start, start + matches!(self, Answer::Found | Answer::HasNull) as u32)
-    }
-}
-
-/// A column with the values of all possible answers: the wanted one, null, and two lists without any.
-#[derive(Default)]
-struct Answers {
-    numbers: Vec<u8>,
-    texts: Vec<Text>,
-    /// The text that `texts` has.
-    _text: Option<ConstantText>,
-    valid: Vec<u8>,
-    levels: [Vec<u8>; 2],
-    longest: usize,
-}
-
-impl Answers {
-    fn fill(&mut self, of: Type, wanted: &ConstantItem, ListLevels { filled, present }: ListLevels) {
-        self.levels = [vec![0; 4], vec![filled, filled, present, 0]];
-        self.valid = vec![1; 1 + 8];
-        self.valid[1..].fill(0);
-        (self.numbers, self.texts, self.longest) = (vec![0; 4 * size_of::<i64>() + RANGES_SLACK], vec![Text::default(); 4], 0);
-        match wanted {
-            ConstantItem::Number(number) => self.numbers[..entry_width(of)].copy_from_slice(&number.to_le_bytes()[..entry_width(of)]),
-            ConstantItem::Bytes(text) => {
-                (self.texts[0], self.longest) = (text.text(), text.bytes().len());
-                self._text = Some(text.clone());
-            }
-        }
-    }
-
-    fn ranges<'b>(&'b self, of: Type, from: &'b [u32], to: &'b [u32]) -> Ranges<'b> {
-        let values = if of.is_text() { self.texts.as_ptr().cast() } else { self.numbers.as_ptr() };
-        Ranges { values, valid: self.valid.as_ptr(), levels: &self.levels, from, to }
     }
 }
 
@@ -814,8 +822,8 @@ impl Ranges<'_> {
 
 /// The values of a list that's in several chunks, one after the other.
 #[derive(Default)]
-struct Pieces {
-    count: usize,
+pub struct Pieces {
+    pub count: usize,
     numbers: Buffer<u8>,
     /// Their bytes are copies.
     texts: Buffer<Text>,
@@ -826,7 +834,7 @@ struct Pieces {
 }
 
 impl Pieces {
-    fn clear(&mut self) {
+    pub fn clear(&mut self) {
         (self.count, self.bytes) = (0, 0);
         self.numbers.clear();
         self.texts.clear();
@@ -838,7 +846,7 @@ impl Pieces {
     ///
     /// # Safety
     /// They have to be there.
-    unsafe fn add(&mut self, of: Type, values: *const u8, valid: *const u8, entries: Range<usize>, memory: &ReadMemory) -> Result<()> {
+    pub unsafe fn add(&mut self, of: Type, values: *const u8, valid: *const u8, entries: Range<usize>, memory: &ReadMemory) -> Result<()> {
         let (first, count) = (self.count, entries.len());
         self.count += count;
         if of.is_text() {
@@ -896,7 +904,12 @@ impl Pieces {
         }
     }
 
-    fn values(&self, of: Type) -> *const u8 {
+    /// Whether one of them isn't null.
+    pub fn is_valid(&self, number: usize) -> bool {
+        self.valid.is_empty() || self.valid[number / 8] >> (number % 8) & 1 == 1
+    }
+
+    pub fn values(&self, of: Type) -> *const u8 {
         if of.is_text() { self.texts.as_ptr().cast() } else { self.numbers.as_ptr() }
     }
 

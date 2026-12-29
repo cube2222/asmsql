@@ -132,6 +132,12 @@ fn check_table(seed: u64) {
             format!("SELECT id, {name}[{place}] FROM t WHERE id % 5 < 4"),
             format!("SELECT max(id), count({name}[1]), count({name}[2:{}][1]) FROM t", place + 2),
             format!("SELECT id, len({name}) FROM t WHERE {name}[-1] IS NOT NULL"),
+            // Only some values, also at a place that's different in each row, and next to those of another list.
+            format!("SELECT id, {name}[1], {name}[{place}], {name}[-1] FROM t WHERE id % 13 > {}", random.below(13)),
+            format!("SELECT id, {name}[id % 9 - 4], {name}[id % 3], {other}[id % 5 - 2] FROM t"),
+            format!("SELECT id, {name}[id % 700], {other}[2] FROM t WHERE id % 97 < 3"),
+            format!("SELECT id, list_filter({name}, lambda x, i: {}[i] IS NOT NULL) FROM t", same.values.name),
+            format!("SELECT id, list_transform({name}, lambda x, i: coalesce({}[i], x)) FROM t", same.values.name),
         ];
         if column.depth == 1 {
             let mut wanted = || {
@@ -149,6 +155,7 @@ fn check_table(seed: u64) {
                     format!("SELECT id, {wanted} = ANY({name}) FROM t"),
                     format!("SELECT id, array_contains({name}, {wanted}), array_contains({name}, {second}) FROM t WHERE id % 3 > 0"),
                     format!("SELECT count(*), min(id) FROM t WHERE {wanted} = ANY({name}) AND id % 11 < 9"),
+                    format!("SELECT id, list_position({name}, {wanted}), {other}[list_position({name}, {second})], {name}[1] FROM t"),
                 ]);
             }
         }
@@ -227,6 +234,7 @@ fn lists_from_other_writers() {
             format!("SELECT count(*) FROM t WHERE {name} IS NOT NULL AND id > 300"),
             format!("SELECT id, {name}[1], {name}[-1], {name}[2:3] FROM t WHERE id % 3 = 0"),
             format!("SELECT id, {name}[-2:3] FROM t"),
+            format!("SELECT id, {name}[id % 7 - 3], long[id], texts[id % 4] FROM t WHERE id % 1500 < 1200"),
             format!("SELECT count(*), count(v), min(id), max(id) FROM (SELECT id, unnest({name}) AS v FROM t) u"),
             format!("SELECT {name} AS k, count(*) FROM t WHERE id % 1500 <> 7 GROUP BY k"),
             format!("SELECT id, v, o FROM t, unnest({name}) WITH ORDINALITY AS u(v, o)"),

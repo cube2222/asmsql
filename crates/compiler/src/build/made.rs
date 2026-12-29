@@ -5,8 +5,8 @@
 
 use super::{Table, numbers, steps::Steps};
 use crate::{
-    Bounds, Column, Each, EachValue, Estimate, Expr, ExprKind, Facts, Input, Made, MadeOf, Nulls, NumberForm, Pipeline, PipelineColumn, Reduce, ReduceList, RowValue, Step, TextPart, Type, Value,
-    has_only_digits, lists::values_of, print::longest,
+    Bounds, Column, Each, EachValue, Estimate, Expr, ExprKind, Facts, Input, ListItem, Made, MadeOf, Nulls, NumberForm, Pipeline, PipelineColumn, Reduce, ReduceList, RowFunction, RowValue, Step, TextPart, Type, Value,
+    has_only_digits, lists::{ListRow, values_of}, print::longest,
 };
 use std::sync::Arc;
 
@@ -40,9 +40,22 @@ impl Table<'_> {
         // Even without any columns, a calculation can fail, so that it isn't a constant.
         let number = expr.column_numbers().first().copied().unwrap_or(0);
         let nullable = expr.bounds(&known).nullable;
-        let made = Some(Arc::new(Made { expr: expr.clone(), pipeline, how }));
+        let item = self.item(expr, &known);
+        let made = Some(Arc::new(Made { expr: expr.clone(), pipeline, how, item }));
         self.columns.push(PipelineColumn { number, function: None, of: None, comparison: None, made, ty: expr.ty.stored(), nullable });
         self.columns.len() - 1
+    }
+
+    /// See [`Made::item`].
+    fn item(&mut self, expr: &Expr, known: &dyn Fn(usize) -> Bounds) -> Option<ListItem> {
+        let ExprKind::OfRow { function: RowFunction::List { kind: kind @ (ListRow::Get | ListRow::Has), .. }, values } = &expr.kind else { return None };
+        let [list, place] = &values[..] else { unreachable!("it's about a list and a place") };
+        let ExprKind::Column(_) = list.kind else { return None };
+        let list = self.column(list);
+        let mut steps = Steps::default();
+        self.values_of(&mut steps, Nulls::Result, std::slice::from_ref(place), known);
+        let places = Pipeline { columns: self.columns.clone(), loops: vec![steps.build(Input::Buffer { filtered: false })], ..Pipeline::default() };
+        (!places.can_fail()).then(|| ListItem { list, place: place.clone(), places, is_has: *kind == ListRow::Has })
     }
 
     /// Adds the steps for the numbers that a value is stored as.
@@ -183,7 +196,8 @@ impl EachValue {
         // A list has only one kind of zero and of NaN.
         let value = if each.value.ty.is_float() { each.value.clone().float_order().from_float_order(each.value.ty) } else { each.value.clone() };
         let values = table.only_value(&value);
-        EachValue { from, to: value.ty, width, others: without_types(others), scan: table.scan(), values }
+        let lists = others.iter().map(|(ty, _)| values_of(*ty)).collect();
+        EachValue { from, to: value.ty, width, others: without_types(others), lists, scan: table.scan(), values }
     }
 }
 

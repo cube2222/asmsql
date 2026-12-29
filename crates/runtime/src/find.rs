@@ -193,7 +193,7 @@ impl Engine {
         let files = found(files.iter().map(open).collect::<Result<_>>()?);
         let (zone, lines, folders) = (self.options.time_zone, &self.options.lines, Some(of.folders.clone()));
         Ok(Arc::new(match of.format {
-            FileFormat::Parquet => self.wait_for(ParquetTable::open(files, false, folders, self.memory_for_files(), zone), cancel)?.into(),
+            FileFormat::Parquet => self.wait_for(ParquetTable::open(files, false, folders, self.memory_for_files(), zone, self.options.parts.rows), cancel)?.into(),
             FileFormat::Lines(format) => self.wait_for(LineTable::open(files, false, folders, format, lines, zone), cancel)?.into(),
         }))
     }

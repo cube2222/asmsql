@@ -65,20 +65,21 @@ impl ChosenRows {
         ChosenRows { count, bits, starts }
     }
 
-    fn bits(&self, morsel: usize) -> &[AtomicU64] {
-        &self.bits[self.starts[morsel]..self.starts[morsel + 1]]
+    /// Of morsels that come right after each other. All but the last one of these have whole words.
+    fn bits(&self, morsels: Range<usize>) -> &[AtomicU64] {
+        &self.bits[self.starts[morsels.start]..self.starts[morsels.end]]
     }
 
-    /// Whether anything of a morsel is needed.
-    pub fn has_any(&self, morsel: usize) -> bool {
-        self.bits(morsel).iter().any(|word| word.load(Relaxed) != 0)
+    /// Whether anything of these morsels is needed.
+    pub fn has_any(&self, morsels: Range<usize>) -> bool {
+        self.bits(morsels).iter().any(|word| word.load(Relaxed) != 0)
     }
 
-    /// The parts of a morsel with chosen rows, and with few others in between. They start at whole words. `rows` is how many it has.
-    pub fn stretches(&self, morsel: usize, rows: usize) -> impl Iterator<Item = Range<usize>> {
+    /// The parts of some morsels with chosen rows, and with few others in between. They start at whole words. `rows` is how many there are in total.
+    pub fn stretches(&self, morsels: Range<usize>, rows: usize) -> impl Iterator<Item = Range<usize>> {
         /// Nothing is gained from skipping fewer words than this, because pages have thousands of rows.
         const FEWEST: usize = 16;
-        let bits = self.bits(morsel);
+        let bits = self.bits(morsels);
         let mut words = (0..bits.len()).filter(|word| bits[*word].load(Relaxed) != 0).peekable();
         std::iter::from_fn(move || {
             let start = words.next()?;
@@ -91,12 +92,12 @@ impl ChosenRows {
     }
 
     /// `columns` are those of the scan.
-    pub fn of_morsel<'a>(&'a self, morsel: usize, columns: &'a [PipelineColumn]) -> OfMorsel<'a> {
-        OfMorsel { bits: self.bits(morsel), rows: vec![], columns, picked: columns.iter().map(|_| Picked::default()).collect() }
+    pub fn of_morsels<'a>(&'a self, morsels: Range<usize>, columns: &'a [PipelineColumn]) -> OfMorsel<'a> {
+        OfMorsel { bits: self.bits(morsels), rows: vec![], columns, picked: columns.iter().map(|_| Picked::default()).collect() }
     }
 }
 
-/// Those of a single morsel, while it's read.
+/// Those of some morsels, while they're read.
 pub struct OfMorsel<'a> {
     bits: &'a [AtomicU64],
     /// Their numbers in the current batch, followed by some zeros.

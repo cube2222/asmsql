@@ -554,7 +554,7 @@ pub fn run_morsel(stored: &[StoredValues], number: usize, morsel: Range<usize>, 
 
 /// The same for only some of the rows.
 fn run_some(stored: &[StoredValues], number: usize, morsel: Range<usize>, chosen: Option<&ChosenRows>, columns: &TextKernels, sink: &mut impl Sink, stop: &Stop) -> Result<()> {
-    let mut chosen = chosen.map(|chosen| chosen.of_morsel(number, columns.columns));
+    let mut chosen = chosen.map(|chosen| chosen.of_morsels(number..number + 1, columns.columns));
     let mut batch = MemoryBatch { stored, start: 0, rows: 0, functions: columns, results: columns.columns.iter().map(|_| Results::default()).collect() };
     sink.start_morsel(number);
     for start in morsel.clone().step_by(BATCH) {

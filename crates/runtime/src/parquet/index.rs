@@ -256,6 +256,11 @@ impl PageFilter {
         is_worth_it.then_some(selected)
     }
 
+    /// What decides about the order, if that's a single key.
+    pub fn only_key(&self) -> Option<&FirstKey> {
+        self.first.as_ref().and_then(|first| if let [key] = &first.keys[..] { Some(key) } else { None })
+    }
+
     /// Whether any row of a page can pass, going by a single column.
     fn can_pass(&self, column: usize, page: usize, bounds: &PageBounds) -> bool {
         let is_about_texts = self.texts.iter().any(|condition| condition.column == column) || self.text_keys.iter().any(|condition| condition.column == column);

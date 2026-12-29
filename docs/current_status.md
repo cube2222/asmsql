@@ -16,7 +16,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 The machine has 8 cores and 32 GB since 2026-12-28.
 
-**Running now:** [starting with only a few of many files](workdocs/more-files.md) (step 12), typical queries that people write, compared with all other engines (step 11), [several threads for one row group](workdocs/parts-of-row-groups.md), and [spilling to disk](workdocs/spilling.md) (step 13).
+**Running now:** [starting with only a few of many files](workdocs/more-files.md) (step 12), typical queries that people write, compared with all other engines (step 11), generated code for [JSON](workdocs/json-arrays.md), and [spilling to disk](workdocs/spilling.md) (step 13).
 
 **Features come first again.** (Kuba, 2026-12-29) What failed or was far too slow in Kuba's benchmark on 32 cores, with TPC-H and TPC-DS at scale factor 100, is done. What's left of it is only about speed, and waits for step 13. The next run is on 2026-12-29 at about 21:30 UTC or later.
 
@@ -33,7 +33,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
   | TPC-DS Q76 | 503 | 431 | 303 | 554 | All threads took a lock for each batch, to look up a kernel. Fixed |
   | ClickBench Q5 and Q16 | 82, 107 | 119, 139 | 27, 38 | 40, 41 | From 16 cores on, more of them hardly help. No lock is in the way: writing rows to partitions just [takes longer](workdocs/many-cores-profile.md), probably because of the memory. Waits for another measurement |
   | TPC-DS Q59 | 537 | 1,291 | 503 | 637 | If joins formed a cycle, a key was left out and only compared at the end. Fixed |
-  | ClickBench Q40 | 96 | 106 | 31 | 39 | Only 4 row groups are read, and each of them by a single thread. That goes for all selective queries, so [several threads should share a row group](workdocs/parts-of-row-groups.md), in step 13 |
+  | ClickBench Q40 | 96 | 106 | 31 | 39 | Only 4 row groups are read, and each of them by a single thread. That goes for all selective queries, so several threads share a row group now. On 8 cores, it takes half the time |
 - **Nothing fails in TPC-DS and the Join Order Benchmark.** All times are in [benchmarks-large.md](benchmarks-large.md).
 
 **Next, in this order:**
@@ -69,7 +69,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
 13. **Faster and larger:**
     - First profile a few queries in DuckDB, DataFusion and ours, to know where our lead comes from and what's left. One of them is how many sessions are active in each minute, where DuckDB took 2,305 ms and we 267, before joins with two inequalities got faster. It's in `local/experiments/asof/queries.sql`. (Kuba)
     - [Reading each array in JSON only once](workdocs/json-arrays.md), which takes up to two thirds of the time today. Conditions in paths and changing values get generated code with that, because they're plain Rust so far, and slower than in DuckDB. (Kuba agrees that this can wait until here.)
-    - [Several threads for one row group](workdocs/parts-of-row-groups.md), for queries that find few rows. Bloom filters and dictionaries already rule out row groups when we look for a few values: one MD5 hash among 10M takes 8 ms instead of 87. The page index leaves out pages that nobody needs, and only the others are fetched: one minute of 10M rows takes 10 ms instead of 20 if the file isn't in memory. Being built: several threads for one row group.
+    - Queries that find few rows are done: Bloom filters, dictionaries and the page index leave out what nobody needs, and several threads share a row group if others have nothing to do. How it works is in [reading files](architecture/reading-files.md), and what's left is in the [notes](research/20261228-reading-files.md), such as passing on decompressed pages for files from DuckDB.
     - Find out why grouping many different values hardly gets faster from 16 to 32 cores.
     - Run independent parts of a statement at the same time. The planner can already hand out several, but `run_program` in `runtime/src/program.rs` runs one after the other. First measure how often threads have nothing to do because of that.
     - Use the approach of the [FNV project](research/20261228-generating-code.md#lessons-from-the-fnv-project) on a kernel that waits for its own results, once profiling shows which one.

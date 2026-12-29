@@ -31,6 +31,8 @@ pub enum ColumnContent {
     Values(Leaf),
     /// Structs, or lists of them. Their fields are columns of their own in the file, which also have these lists.
     Struct { is_there: Presence, fields: Vec<FileColumn> },
+    /// Maps, within so many lists. The first one of these is about the keys, and the second one about the values. Both have one more list.
+    Map { lists: usize, entries: Vec<FileColumn> },
 }
 
 /// A column with values.
@@ -344,6 +346,8 @@ enum Meaning {
     Interval,
     /// What's in it are the values of a list.
     List,
+    /// What's in it are keys with their values.
+    Map,
     Other,
 }
 
@@ -360,6 +364,8 @@ impl Meaning {
             0 | 4 => Meaning::Text,
             19 => Meaning::Json,
             3 => Meaning::List,
+            // The second one was meant for what's in the first one, but some older writers only have that.
+            1 | 2 => Meaning::Map,
             5 => Meaning::Decimal(decimal),
             6 => Meaning::Date,
             // These should be in UTC. But older programs also wrote local times like that, so nobody can tell, and as in DuckDB, they don't have a zone.
@@ -385,8 +391,9 @@ impl Meaning {
         let mut field = Field::default();
         while r.next(&mut field) {
             match field.id {
-                1 | 3 | 4 | 12 => {
+                1..=4 | 12 => {
                     meaning = match field.id {
+                        2 => Meaning::Map,
                         3 => Meaning::List,
                         12 => Meaning::Json,
                         _ => Meaning::Text,
@@ -602,7 +609,7 @@ impl FileColumn {
     fn leaves(&self) -> Vec<&Leaf> {
         match &self.content {
             Ok(ColumnContent::Values(leaf)) => vec![leaf],
-            Ok(ColumnContent::Struct { fields, .. }) => fields.iter().flat_map(FileColumn::leaves).collect(),
+            Ok(ColumnContent::Struct { fields, .. } | ColumnContent::Map { entries: fields, .. }) => fields.iter().flat_map(FileColumn::leaves).collect(),
             Err(_) => vec![],
         }
     }
@@ -641,6 +648,20 @@ impl ColumnContent {
                     || repeated.name == format!("{}_tuple", element.name)
                     || element_at(elements, at + 2).repetition == Some(2);
                 if is_value { ColumnContent::inside(elements, at + 1, leaf, around, depth) } else { ColumnContent::of(elements, at + 2, leaf, around, depth) }
+            }
+            Meaning::Map if element.children == 1 => {
+                let entries = element_at(elements, at + 1);
+                if entries.repetition != Some(2) || entries.children != 2 {
+                    return Err(NESTED);
+                }
+                let lists = around.lists.len();
+                around.add_list()?;
+                let (mut next, mut number) = (at + 2, leaf);
+                let entries: Vec<FileColumn> = (0..2).map(|_| FileColumn::next(elements, &mut next, &mut number, &around, depth + 1)).collect();
+                match entries.iter().find_map(|entry| entry.content.as_ref().err()) {
+                    Some(reason) => Err(reason),
+                    None => Ok(ColumnContent::Map { lists, entries }),
+                }
             }
             _ => Err(NESTED),
         }

@@ -6,7 +6,7 @@
 //! json_object('a', x, 'b', s)    →    '{"a":' || x || ',"b":' || a string for s || '}'
 //! ```
 
-use super::{Columns, expression::{Scope, expression}, lists, structs, types, unsupported};
+use super::{Columns, expression::{Scope, expression}, lists, maps, structs, types, unsupported};
 use crate::{ConstantText, Expr, Result, TextFunction, Type, lists::Joined};
 use sqlparser::ast;
 
@@ -32,6 +32,7 @@ pub fn to_json(value: Expr) -> Result<Expr> {
         }
         Type::Struct(_) => structs::to_json(value)?,
         Type::Small(_) => to_json(value.without_small())?,
+        Type::Map(_) => maps::to_json(value)?,
         Type::Boolean | Type::Int32 | Type::Int64 | Type::UInt64 | Type::Decimal { .. } | Type::LargeDecimal { .. } => types::cast(value, Type::Text)?.as_text(Type::Json),
     })
 }

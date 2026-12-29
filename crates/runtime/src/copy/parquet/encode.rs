@@ -147,19 +147,23 @@ struct Place {
     repetition: u8,
     /// How many lists are around it.
     lists: u8,
+    /// Whether a value can be null in the end.
+    is_optional: bool,
 }
 
 impl Levels {
     /// Adds a value, which can be a list. `structs` says for each struct that's still around it whether it's there, or has lists of that. All have their type.
     fn add(&mut self, around: &[Around], (ty, item): (Type, Option<Item>), structs: &[(Type, Option<Item>)], place: Place) {
-        let Place { definition, repetition, lists } = place;
+        let Place { definition, repetition, lists, is_optional } = place;
+        let is_wrong = |is_missing: bool, is_optional: bool| if is_missing && !is_optional { fail(compiler::Error::Unsupported("writing a map with a null as one of its keys to a Parquet file".into()).into()) };
         let mut push = |more: u8| {
             self.repetition.push(repetition);
             self.definition.push(definition + more);
         };
         match around {
             [] => {
-                push(item.is_some() as u8);
+                is_wrong(item.is_none(), is_optional);
+                push((item.is_some() && is_optional) as u8);
                 match (item, &mut self.values) {
                     (None, _) => {}
                     (Some(Item::Number(number)), Values::Small(values)) => values.push(number as i32),
@@ -168,14 +172,20 @@ impl Levels {
                     _ => unreachable!("they were made for this type"),
                 }
             }
-            [Around::Struct(_), rest @ ..] => match structs[0].1 {
-                None => push(0),
-                Some(_) => self.add(rest, (ty, item), &structs[1..], Place { definition: definition + 1, ..place }),
-            },
-            [Around::List, rest @ ..] => {
-                let Some((of, values)) = as_list(ty, item) else { return push(0) };
+            [Around::Struct { is_optional, .. }, rest @ ..] => {
+                is_wrong(structs[0].1.is_none(), *is_optional);
+                match structs[0].1 {
+                    None => push(0),
+                    Some(_) => self.add(rest, (ty, item), &structs[1..], Place { definition: definition + *is_optional as u8, ..place }),
+                }
+            }
+            [Around::List { is_optional }, rest @ ..] => {
+                let Some((of, values)) = as_list(ty, item) else {
+                    is_wrong(true, *is_optional);
+                    return push(0);
+                };
                 if values.is_empty() {
-                    return push(1);
+                    return push(*is_optional as u8);
                 }
                 // They all have as many values. In a broken file, they may not, and then some are null.
                 let structs: Vec<_> = structs.iter().map(|(ty, item)| as_list(*ty, item.or(Some(Item::Bytes(&[])))).expect("it's a list")).collect();
@@ -184,7 +194,7 @@ impl Levels {
                     of_value.clear();
                     of_value.extend(structs.iter().map(|(of, list)| (*of, list.get(number))));
                     let repetition = if number == 0 { repetition } else { lists + 1 };
-                    self.add(rest, (of, item), &of_value, Place { definition: definition + 2, repetition, lists: lists + 1 });
+                    self.add(rest, (of, item), &of_value, Place { definition: definition + 1 + *is_optional as u8, repetition, lists: lists + 1, ..place });
                 }
             }
         }
@@ -195,9 +205,9 @@ impl Flat {
     fn new(leaf: &Leaf, pieces: &[(&Piece, Range<usize>)], rows: usize) -> Flat {
         let (ty, physical) = (leaf.ty.without_small(), Physical::of(leaf.ty));
         let column = Column::gather(pieces, leaf.column);
-        let structs: Vec<Column> = leaf.around.iter().filter_map(|around| if let Around::Struct(column) = around { Some(Column::gather(pieces, *column)) } else { None }).collect();
+        let structs: Vec<Column> = leaf.around.iter().filter_map(|around| if let Around::Struct { column, .. } = around { Some(Column::gather(pieces, *column)) } else { None }).collect();
         let lists = leaf.around.len() - structs.len();
-        let most = [(2 * lists + structs.len() + 1) as u8, lists as u8];
+        let most = [(leaf.around.iter().map(|around| around.levels()).sum::<usize>() + leaf.is_optional as usize) as u8, lists as u8];
         if lists == 0 {
             // Without a struct, its fields are null as well.
             let mut present: Vec<Vec<bool>> = structs.into_iter().chain([column.clone()]).filter_map(|column| column.present).collect();
@@ -215,8 +225,8 @@ impl Flat {
         let mut structs = structs.iter();
         for around in &leaf.around {
             match around {
-                Around::List => seen += 1,
-                Around::Struct(_) => columns.push((in_lists(Type::Boolean, seen), Items::new(structs.next().expect("there's one for each")))),
+                Around::List { .. } => seen += 1,
+                Around::Struct { .. } => columns.push((in_lists(Type::Boolean, seen), Items::new(structs.next().expect("there's one for each")))),
             }
         }
         let mut items = (in_lists(ty, lists), Items::new(&column));
@@ -225,7 +235,7 @@ impl Flat {
         for row in 0..rows {
             of_row.clear();
             of_row.extend(columns.iter_mut().map(|(ty, items)| (*ty, items.next(row))));
-            levels.add(&leaf.around, (items.0, items.1.next(row)), &of_row, Place { definition: 0, repetition: 0, lists: 0 });
+            levels.add(&leaf.around, (items.0, items.1.next(row)), &of_row, Place { definition: 0, repetition: 0, lists: 0, is_optional: leaf.is_optional });
         }
         let Levels { definition, repetition, values } = levels;
         let count = definition.len();

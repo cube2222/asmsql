@@ -109,7 +109,7 @@ Where SQL leaves room, we check PostgreSQL, DuckDB and DataFusion. PostgreSQL is
 
 - `a[-1]` is the last value. `array_length(a, 1)` is the same as `array_length(a)`, which is 0 for an empty list.
 - They're printed like in DuckDB, as `[b, NULL, a]`, and stored as one gapless block of memory.
-- Lists in Parquet files are supported. `STRUCT` and `MAP` can wait.
+- Lists, `STRUCT` and `MAP` are supported, also in Parquet files.
 - Lambdas can be written as `lambda x: x + 1`, as in DuckDB 2.0, and as `x -> x + 1`, as in most other engines. Outside of functions that take one, `->` is about JSON.
 
 ### JSON

@@ -1,6 +1,6 @@
 //! Lists in SQL: `ARRAY[1, 2]`, `a[1]`, `a[2:3]`, `x = ANY(a)`, their order, and functions.
 
-use super::{expression::{Scope, expression, literal_of, string}, intervals, lambda::Items, structs, types, unsupported};
+use super::{expression::{Scope, expression, literal_of, string}, intervals, lambda::Items, maps, structs, types, unsupported};
 use crate::{
     Comparison, ConstantText, Each, Expr, ExprKind, JsonFunction, ListFunction, Result, RowFunction, TextFunction, Type,
     json_values::{Form, Shape, Step},
@@ -55,6 +55,8 @@ pub fn make(values: Vec<Expr>) -> Result<Expr> {
 pub fn fits_any(value: &Expr) -> bool {
     match (&value.kind, value.ty) {
         (ExprKind::Text(bytes), Type::List(of)) => has_no_values(*of, bytes.bytes()),
+        // Such as `map {}`.
+        (ExprKind::Composite(parts), Type::Map(_)) => parts.iter().all(fits_any),
         _ => false,
     }
 }
@@ -103,6 +105,18 @@ pub fn each_value(list: Expr, to: Type, calculate: &dyn Fn(Expr) -> Result<Expr>
     let items = Items::of(list);
     let value = calculate(items.value())?;
     Ok(items.each(value, None))
+}
+
+/// Only the values for which something is true.
+pub fn filtered(list: Expr, filter: &dyn Fn(Expr) -> Result<Expr>) -> Result<Expr> {
+    let items = Items::of(list);
+    let filter = filter(items.value())?;
+    Ok(items.each(items.value(), Some(filter)))
+}
+
+/// Whether some of its values are null.
+pub fn has_nulls(list: Expr) -> Expr {
+    of_list(ListKind::HasNulls, list.stored().swap_remove(0))
 }
 
 /// The values of a list at these places, in that order.
@@ -304,6 +318,7 @@ fn with_lengths(list: Expr) -> Expr {
 
 /// A value to look for in a list, with the type of the list's values. If that type can't have all of them, the list gets another one.
 fn wanted(value: Expr, list: Expr) -> Result<(Wanted, Expr)> {
+    let [value, list] = [value, list].map(Expr::without_small);
     if list.is_composite() || value.is_composite() {
         // Structs are the same if their texts are.
         let mut both = types::alternatives(vec![Some(make(vec![value])?), Some(list)])?.into_iter().map(|list| each_value(list, Type::Text, &structs::packed));
@@ -336,7 +351,7 @@ fn wanted(value: Expr, list: Expr) -> Result<(Wanted, Expr)> {
 }
 
 /// A value next to a list. A string can stand for something else.
-fn value_for(value: &ast::Expr, of: Type, scope: &mut dyn Scope) -> Result<Expr> {
+pub fn value_for(value: &ast::Expr, of: Type, scope: &mut dyn Scope) -> Result<Expr> {
     match string(value) {
         Some(text) if !(of.is_text() || of.is_composite()) || intervals::is_interval(of) => literal_of(text, of),
         _ => expression(value, scope),
@@ -406,7 +421,12 @@ pub fn contains(list: Expr, value: &ast::Expr, scope: &mut dyn Scope) -> Result<
 /// `array_position(list, x)`: the first place where a value is, or null. Here, null is the same as null.
 pub fn position(list: Expr, value: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
     let of = values_of(list.ty).expect("it's a list");
-    let (Wanted::Value(value), list) = wanted(value_for(value, of, scope)?, list)? else { return Ok(Expr::null(Type::Int64)) };
+    place_of(list, value_for(value, of, scope)?)
+}
+
+/// The same for any value.
+pub fn place_of(list: Expr, value: Expr) -> Result<Expr> {
+    let (Wanted::Value(value), list) = wanted(value, list)? else { return Ok(Expr::null(Type::Int64)) };
     intervals::check_key(list.ty)?;
     let of = values_of(list.ty).expect("it's still one");
     let of_null = || null_if_zero(of_list(ListKind::FirstNull, list.clone()));
@@ -469,6 +489,7 @@ pub fn order_key(value: Expr) -> Result<Expr> {
     match value.ty {
         Type::Struct(_) => types::concat(structs::order_columns(value)?.into_iter().map(order_key).collect::<Result<_>>()?),
         Type::List(_) if value.is_composite() => order_key(each_value(value, Type::Text, &order_key)?),
+        Type::Map(_) => maps::in_order(value),
         ty => {
             intervals::check_key(ty)?;
             Ok(sort_key(make(vec![value])?, false))

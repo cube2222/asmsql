@@ -99,6 +99,9 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 - **`ORDER BY 'name'` and `ORDER BY NULL` are errors,** as in PostgreSQL and DuckDB, because somebody who writes that probably means a column.
 - **`WITH q AS MATERIALIZED` and `NOT MATERIALIZED` are accepted, but ignored.** We still decide ourselves what's stored.
 - **In `WITH RECURSIVE`, `SELECT 1::SMALLINT UNION ALL SELECT n + 1 ...` becomes an `INTEGER`.** In PostgreSQL, that's an error.
+- **`unnest(m)` of a map is an error,** as in DuckDB and DataFusion. `unnest(map_entries(m))` works.
+- **If a file has the same key twice in a map, `m[k]` is the first value,** as in DuckDB and DataFusion. Making such a map in a query is an error.
+- **`TRY_CAST` to a map is null as a whole** if one of its keys can't be converted.
 
 ## Waiting for Kuba
 

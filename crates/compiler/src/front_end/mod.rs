@@ -21,6 +21,7 @@ mod lambda;
 mod list_functions;
 mod lists;
 mod making_json;
+mod maps;
 mod math;
 mod numbers;
 mod outside;

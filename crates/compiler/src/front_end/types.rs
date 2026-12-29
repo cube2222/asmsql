@@ -1,7 +1,7 @@
 //! The types of results, and conversions between types. Mostly as in DuckDB, except that we don't have integers
 //! with less than 32 or more than 64 bits.
 
-use super::{integers, intervals::{self, Interval, is_interval}, json, lists, structs, unsigned, unsupported, zones};
+use super::{integers, intervals::{self, Interval, is_interval}, json, lists, maps, structs, unsigned, unsupported, zones};
 use crate::{
     Arithmetic, Bounds, Column, Comparison, Error, Exact, Expr, ExprKind, FloatFunction, IntervalKind, JsonFunction, Pad, Result, RowFunction, Stretches, Substring, TextFunction, TextList, Trim, Type, ZoneFunction, ZoneKind,
     calendar::DAY, converted as closest, float_order, floats::MOST_DIGITS,
@@ -18,7 +18,7 @@ fn digits(ty: Type) -> Option<(u8, u8)> {
         Type::Int64 => Some((19, 0)),
         Type::Small(small) => digits(small.stored()),
         Type::Decimal { digits, scale } => Some((digits, scale)),
-        Type::Boolean | Type::Date | Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_) | Type::Time | Type::TimeNs | Type::Interval(_) | Type::Float32 | Type::Float64 | Type::Text | Type::Json | Type::List(_) | Type::Struct(_) | Type::LargeDecimal { .. } => None,
+        Type::Boolean | Type::Date | Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_) | Type::Time | Type::TimeNs | Type::Interval(_) | Type::Float32 | Type::Float64 | Type::Text | Type::Json | Type::List(_) | Type::Struct(_) | Type::Map(_) | Type::LargeDecimal { .. } => None,
         // Calculating with it takes some more, see `unsigned.rs`.
         Type::UInt64 => None,
     }
@@ -436,7 +436,12 @@ pub fn cast(value: Expr, ty: Type) -> Result<Expr> {
         (Struct(_), Text) => structs::as_text(value),
         (Struct(_), Json) => structs::to_json(value),
         (Json, Struct(to)) => structs::of_json(value, to, false),
-        (Struct(_), _) | (_, Struct(_)) => unsupported(format!("casting {} to {ty}", value.ty)),
+        (Map(_), Map(to)) => maps::cast(value, *to, false),
+        (Struct(_), Map(to)) => maps::of_struct(value, *to, false),
+        (Json, Map(to)) => maps::of_json(value, *to, false),
+        (Map(_), Text) => maps::as_text(value),
+        (Map(_), Json) => maps::to_json(value),
+        (Struct(_) | Map(_), _) | (_, Struct(_) | Map(_)) => unsupported(format!("casting {} to {ty}", value.ty)),
         (Int32 | Int64 | UInt64 | Decimal { .. } | Float32 | Float64, Boolean) => against(Comparison::Ne, value, 0, 0),
         (Float32 | Float64, Int32 | Int64 | UInt64 | Decimal { .. } | Float32 | Float64) => Ok(converted_float(value, ty)),
         (Boolean | Int32 | Int64 | UInt64 | Decimal { .. }, Float32 | Float64) => Ok(converted_float(value, ty)),
@@ -515,7 +520,10 @@ pub fn try_cast(value: Expr, ty: Type) -> Result<Expr> {
         (Type::Json, to) if to.can_be_large() => try_cast(text_of_json(value), to),
         (Type::Struct(_), Type::Struct(to)) => structs::cast(value, to, true),
         (Type::Json, Type::Struct(to)) => structs::of_json(value, to, true),
-        (Type::Struct(_), _) | (_, Type::Struct(_)) => cast(value, ty),
+        (Type::Map(_), Type::Map(to)) => maps::cast(value, *to, true),
+        (Type::Struct(_), Type::Map(to)) => maps::of_struct(value, *to, true),
+        (Type::Json, Type::Map(to)) => maps::of_json(value, *to, true),
+        (Type::Struct(_) | Type::Map(_), _) | (_, Type::Struct(_) | Type::Map(_)) => cast(value, ty),
         (Type::Text, to) if can_parse(to) => Ok(Expr::parsed_or_null(value, to)),
         (Type::Json, to) if can_parse(to) && to != Type::Text => Ok(Expr::json_or_null(json_cast(to), value)),
         (Type::Json, Type::List(to)) => lists::of_json(value, *to, true),
@@ -582,12 +590,12 @@ fn json_cast(ty: Type) -> JsonFunction {
 
 /// Powers of 10 above that don't fit in 64 bits.
 fn can_parse(ty: Type) -> bool {
-    scale(ty) <= 18 && !matches!(ty, Type::List(_) | Type::Struct(_) | Type::Interval(_))
+    scale(ty) <= 18 && !matches!(ty, Type::List(_) | Type::Struct(_) | Type::Map(_) | Type::Interval(_))
 }
 
 /// `||`: the text of all of them, one right after the other. Null if one of them is.
 pub fn concat(parts: Vec<Expr>) -> Result<Expr> {
-    if let Some(part) = parts.iter().find(|part| matches!(part.ty, Type::List(_) | Type::Struct(_))) {
+    if let Some(part) = parts.iter().find(|part| matches!(part.ty, Type::List(_) | Type::Struct(_) | Type::Map(_))) {
         return unsupported(format!("{} as text", part.ty));
     }
     let text = |part: Expr| match part.ty {
@@ -826,8 +834,8 @@ pub fn compare(op: Comparison, left: Expr, right: Expr) -> Result<Expr> {
         return Ok(Expr::null(Type::Boolean));
     }
     match (left.ty, right.ty) {
-        (Type::Struct(_), Type::Struct(_)) => return structs::compare(op, left, right),
-        (Type::Struct(_), _) | (_, Type::Struct(_)) => return unsupported(format!("comparing {} with {}", left.ty, right.ty)),
+        (Type::Struct(_), Type::Struct(_)) | (Type::Map(_), Type::Map(_)) => return structs::compare(op, left, right),
+        (Type::Struct(_) | Type::Map(_), _) | (_, Type::Struct(_) | Type::Map(_)) => return unsupported(format!("comparing {} with {}", left.ty, right.ty)),
         (Type::Json, Type::Json) => {}
         (Type::Json, _) => return json::compare(op, left, right),
         (_, Type::Json) => return json::compare(op.swapped(), right, left),
@@ -1386,6 +1394,7 @@ pub fn common(left: Type, right: Type) -> Result<Type> {
         (Type::Text, Type::Json) | (Type::Json, Type::Text) => Ok(Type::Text),
         (Type::List(left), Type::List(right)) => common(*left, *right).map(Type::list),
         (Type::Struct(left), Type::Struct(right)) => structs::common(left, right),
+        (Type::Map(left), Type::Map(right)) => Ok(Type::map(common(left.0, right.0)?, common(left.1, right.1)?)),
         (Type::Interval(_), Type::Interval(_)) => Ok(Type::Interval(IntervalKind::Parts)),
         _ => {
             let (Some(l), Some(r)) = (digits(left), digits(right)) else { return unsupported(format!("choosing between {left} and {right}")) };

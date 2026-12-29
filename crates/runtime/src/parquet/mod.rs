@@ -256,6 +256,17 @@ fn in_all_files(name: &str, files: &[Option<&FileColumn>], outside: usize, zone:
             }
             Ok(in_lists(Type::of_fields(all), depth - outside))
         }
+        ColumnContent::Map { lists: depth, .. } => {
+            let maps: Vec<&Vec<FileColumn>> = contents.iter().map(|content| if let ColumnContent::Map { lists, entries } = content { Some(entries).filter(|_| lists == depth) } else { None }).collect::<Option<_>>().ok_or(DIFFERENT)?;
+            let before = columns.len();
+            let mut part = |number: usize| in_all_files(&format!("{name}.{}", ["key", "value"][number]), &maps.iter().map(|entries| Some(&entries[number])).collect::<Vec<_>>(), depth + 1, zone, columns);
+            let parts = part(0).and_then(|key| Ok((key, part(1)?)));
+            if parts.is_err() {
+                columns.truncate(before);
+            }
+            let (key, value) = parts?;
+            Ok((outside..*depth).fold(Type::map(key, value), |ty, _| Type::list(ty)))
+        }
     }
 }
 

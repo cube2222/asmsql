@@ -120,6 +120,8 @@ enum Shape {
     Values { optional: bool, leaf: usize },
     Structs { optional: bool, fields: Vec<Shape> },
     Lists { optional: bool, values: Box<Shape> },
+    /// The keys are values that are always there, with this number of the leaf.
+    Maps { optional: bool, key: usize, value: Box<Shape> },
 }
 
 impl NestedLeaf<'_> {
@@ -151,6 +153,18 @@ impl Shape {
                     shape.add(values, entry, [if number == 0 { repetition } else { depth + 1 }, definition + 1], depth + 1, leaves);
                 }
             }
+            (Shape::Maps { optional, key, value }, Node::Maps { maps, keys, values }) => {
+                let map = maps[entry].clone().expect("it isn't null");
+                let definition = definition + *optional as u64;
+                if map.is_empty() {
+                    return self.add_missing([repetition, definition], leaves);
+                }
+                for (number, entry) in map.enumerate() {
+                    let levels = [if number == 0 { repetition } else { depth + 1 }, definition + 1];
+                    leaves[*key].push(keys.values[entry], levels);
+                    value.add(values, entry, levels, depth + 1, leaves);
+                }
+            }
             _ => unreachable!("the shape was made for it"),
         }
     }
@@ -160,6 +174,10 @@ impl Shape {
             Shape::Values { leaf, .. } => leaves[*leaf].push(None, levels),
             Shape::Structs { fields, .. } => fields.iter().for_each(|field| field.add_missing(levels, leaves)),
             Shape::Lists { values, .. } => values.add_missing(levels, leaves),
+            Shape::Maps { key, value, .. } => {
+                leaves[*key].push(None, levels);
+                value.add_missing(levels, leaves);
+            }
         }
     }
 }
@@ -515,14 +533,7 @@ impl Writer<'_> {
         let own = if optional { OPTIONAL } else { REQUIRED };
         let group = |name: &str, repetition, children: usize| Struct::new().i32(3, repetition).binary(4, name.as_bytes()).i32(5, children as i64);
         match node {
-            Node::Values(column) => {
-                let physical = self.physical(column);
-                schema.push(self.schema_element(name, column, own, physical));
-                let levels = Levels { levels: [vec![], vec![]], most: [repetition, definition] };
-                let empty = TestColumn { name: path.join("."), values: vec![], ty: column.ty, texts: column.texts.clone(), nullable: true };
-                leaves.push(NestedLeaf { path, physical, column: empty, levels, starts: vec![] });
-                Shape::Values { optional, leaf: leaves.len() - 1 }
-            }
+            Node::Values(column) => Shape::Values { optional, leaf: self.leaf(name, column, own, path, [repetition, definition], schema, leaves) },
             Node::Structs { fields, .. } => {
                 let repetition_of = self.changes.apply(Number::Repetition, own);
                 let children = self.changes.apply(Number::Children, fields.len() as i64) as usize;
@@ -560,7 +571,32 @@ impl Writer<'_> {
                 let values = self.shape(name, values, &within, &[&path[..], &[between.to_string()]].concat(), [repetition + 1, definition + 1], schema, leaves);
                 Shape::Lists { optional, values: Box::new(values) }
             }
+            Node::Maps { maps, keys, values } => {
+                let within: Vec<usize> = entries.iter().flat_map(|entry| maps[*entry].clone()).flatten().collect();
+                let element = group(name, own, 1).i32(6, 1);
+                let element = if self.chance(2) { element.structure(10, Struct::new().structure(2, Struct::new())) } else { element };
+                let element = self.extended(element);
+                schema.push(element);
+                let between = *self.random.pick(&["key_value", "map", "entries"]);
+                let element = group(between, REPEATED, 2);
+                schema.push(if self.chance(3) { element.i32(6, 2) } else { element });
+                let path = [&path[..], &[between.to_string()]].concat();
+                let levels = [repetition + 1, definition + 1];
+                let key = self.leaf("key", keys, REQUIRED, [&path[..], &["key".to_string()]].concat(), levels, schema, leaves);
+                let value = self.shape("value", values, &within, &path, levels, schema, leaves);
+                Shape::Maps { optional, key, value: Box::new(value) }
+            }
         }
+    }
+
+    /// Declares a column with values, and returns its number.
+    fn leaf<'a>(&mut self, name: &str, column: &'a TestColumn, own: i64, path: Vec<String>, most: [u64; 2], schema: &mut Vec<Struct>, leaves: &mut Vec<NestedLeaf<'a>>) -> usize {
+        let physical = self.physical(column);
+        schema.push(self.schema_element(name, column, own, physical));
+        let levels = Levels { levels: [vec![], vec![]], most };
+        let empty = TestColumn { name: path.join("."), values: vec![], ty: column.ty, texts: column.texts.clone(), nullable: true };
+        leaves.push(NestedLeaf { path, physical, column: empty, levels, starts: vec![] });
+        leaves.len() - 1
     }
 
     /// Only decimals, timestamps and some integers have a choice.

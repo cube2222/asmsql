@@ -148,7 +148,7 @@ fn number(value: f64) -> Expr {
 // ---- Order ----
 
 /// Each value once, in any order, and no nulls.
-fn distinct(list: Expr) -> Result<Expr> {
+pub fn distinct(list: Expr) -> Result<Expr> {
     if list.is_composite() {
         return by_equality(list, &distinct);
     }

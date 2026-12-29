@@ -1,4 +1,4 @@
-//! Columns with structs and lists in each other, for random files.
+//! Columns with structs, lists and maps in each other, for random files.
 
 use crate::{
     common::{Random, TestColumn},
@@ -20,6 +20,8 @@ pub enum Node {
     Structs { present: Vec<bool>, fields: Vec<(String, Node)> },
     /// Where the values of each one are, or `None` for null.
     Lists { lists: Vec<Option<Range<usize>>>, values: Box<Node> },
+    /// The same with a key for each value. It's never null, and all of them are different in a map.
+    Maps { maps: Vec<Option<Range<usize>>>, keys: TestColumn, values: Box<Node> },
 }
 
 impl Node {
@@ -28,6 +30,7 @@ impl Node {
             Node::Values(column) => column.values[entry].is_none(),
             Node::Structs { present, .. } => !present[entry],
             Node::Lists { lists, .. } => lists[entry].is_none(),
+            Node::Maps { maps, .. } => maps[entry].is_none(),
         }
     }
 
@@ -42,6 +45,14 @@ impl Node {
             Node::Lists { lists, values } => {
                 let values: Vec<String> = lists[entry].clone().expect("it isn't null").map(|entry| values.text_within(entry, false)).collect();
                 format!("[{}]", values.join(", "))
+            }
+            Node::Maps { maps, keys, values } => {
+                let entries = maps[entry].clone().expect("it isn't null").map(|entry| {
+                    let mut key = String::new();
+                    write_quoted(&mut key, &keys.value(entry).expect("it's never null").to_string()).unwrap();
+                    format!("{key}={}", values.text_within(entry, true))
+                });
+                format!("{{{}}}", entries.collect::<Vec<String>>().join(", "))
             }
         })
     }
@@ -78,7 +89,7 @@ impl Node {
             Node::Values(TestColumn { ty: Type::Decimal { digits, scale } | Type::LargeDecimal { digits, scale }, .. }) => digits == scale,
             Node::Values(column) => column.ty == Type::Json,
             Node::Structs { fields, .. } => fields.iter().any(|(_, field)| field.is_printed_differently()),
-            Node::Lists { values, .. } => values.is_printed_differently(),
+            Node::Lists { values, .. } | Node::Maps { values, .. } => values.is_printed_differently(),
         }
     }
 }
@@ -95,10 +106,10 @@ pub fn random_nested(number: usize, rows: usize, depth: usize, random: &mut Rand
 
 fn random_node(entries: usize, depth: usize, in_list: bool, random: &mut Random) -> Node {
     let values = |random: &mut Random| Node::Values(if in_list { random_small_column(0, entries, random) } else { random_column(0, entries, random) });
-    match random.below(6) {
+    match random.below(7) {
         _ if depth == 0 => values(random),
         0 | 1 => random_structs(entries, depth, in_list, random),
-        2 | 3 => {
+        kind @ 2..=4 => {
             let (nulls, most) = (random_nulls(random), *random.pick(&[1, 2, 4, 10, 40]));
             // Files should stay small.
             let most = if entries * most > 40_000 { 2 } else { most };
@@ -108,11 +119,23 @@ fn random_node(entries: usize, depth: usize, in_list: bool, random: &mut Random)
                 end += random.below(most + 1);
                 start..end
             });
-            let lists = (0..entries).map(|_| list()).collect();
-            Node::Lists { lists, values: Box::new(random_node(end, depth - 1, true, random)) }
+            let lists: Vec<Option<Range<usize>>> = (0..entries).map(|_| list()).collect();
+            let values = Box::new(random_node(end, depth - 1, true, random));
+            if kind == 4 { Node::Maps { maps: lists, keys: random_keys(end, random), values } } else { Node::Lists { lists, values } }
         }
         _ => values(random),
     }
+}
+
+/// Of 50 keys in a row, no two are the same.
+fn random_keys(entries: usize, random: &mut Random) -> TestColumn {
+    const COUNT: usize = 53;
+    let ty = *random.pick(&[Type::Text, Type::Text, Type::Int32, Type::Int64, Type::Date]);
+    let factor = 1 + random.below(COUNT - 1);
+    let start = random.below(1000) as i64 - 500;
+    let number = |entry: usize| (entry * factor % COUNT) as i64;
+    let texts = (0..COUNT).map(|number| format!("{}{number}", ["k", "a key ", "k=", "'k'", "{", "ż"][number % 6])).collect();
+    TestColumn { texts, ..TestColumn::new("key", ty, (0..entries).map(|entry| Some(if ty == Type::Text { number(entry) } else { start + 7 * number(entry) })).collect(), false) }
 }
 
 fn random_structs(entries: usize, depth: usize, in_list: bool, random: &mut Random) -> Node {

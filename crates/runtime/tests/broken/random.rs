@@ -61,7 +61,7 @@ pub fn file(seed: u64) -> File {
     let mut types: Vec<Type> = columns.iter().map(|column| column.ty).collect();
     let mut names: Vec<String> = columns.into_iter().map(|column| column.name).collect();
     let structs: Vec<String> = nested.iter().map(|column| column.name.clone()).collect();
-    let mut fields = vec![];
+    let (mut fields, mut maps) = (vec![], vec![]);
     let lists: Vec<String> = lists.into_iter().map(|column| column.values.name).collect();
     let mut queries = vec![format!("SELECT {} FROM t", [&names[..], &lists, &structs].concat().join(", "))];
     for column in &nested {
@@ -72,7 +72,10 @@ pub fn file(seed: u64) -> File {
                     names.push(sql);
                     types.push(values.ty);
                 }
-                _ => fields.push(sql),
+                _ => {
+                    maps.extend(matches!(node, Node::Maps { .. }).then(|| sql.clone()));
+                    fields.push(sql);
+                }
             }
         }
     }
@@ -81,6 +84,8 @@ pub fn file(seed: u64) -> File {
     let others: Vec<String> = lists.iter().flat_map(|name| queries_for_lists(name, &mut random)).collect();
     queries.extend((0..others.len().min(3)).map(|_| random.pick(&others).clone()));
     let others: Vec<String> = fields.iter().flat_map(|name| queries_for_fields(name, random.pick(&names).clone().as_str())).collect();
+    queries.extend((0..others.len().min(3)).map(|_| random.pick(&others).clone()));
+    let others: Vec<String> = maps.iter().flat_map(|name| queries_for_maps(name)).collect();
     queries.extend((0..others.len().min(3)).map(|_| random.pick(&others).clone()));
     File { name, bytes: file.bytes, queries, filtering: *random.pick(&[Filtering::First, Filtering::Together, Filtering::AnyOrder]) }
 }
@@ -168,6 +173,16 @@ fn queries_for_lists(name: &str, random: &mut Random) -> Vec<String> {
         format!("SELECT count(*) FROM t JOIN t AS other ON t.{name} = other.{name}"),
         format!("SELECT count(*) FROM t WHERE {name} IS NOT NULL"),
         format!("SELECT array_agg({name}[1] ORDER BY id) FROM t"),
+    ]
+}
+
+fn queries_for_maps(name: &str) -> Vec<String> {
+    vec![
+        format!("SELECT map_keys({name})[2], map_values({name}), cardinality({name}) FROM t"),
+        format!("SELECT {name}[map_keys({name})[1]], {name}[map_keys({name})[-1]] FROM t"),
+        format!("SELECT id, unnest(map_keys({name})), unnest(map_values({name})) FROM t"),
+        format!("SELECT unnest(map_entries({name})) AS e, count(*) FROM t GROUP BY e"),
+        format!("SELECT map_concat({name}, {name}), map_from_entries(map_entries({name})) FROM t"),
     ]
 }
 

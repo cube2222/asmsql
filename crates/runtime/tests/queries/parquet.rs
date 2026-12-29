@@ -159,7 +159,7 @@ fn files_that_differ() {
 fn columns_that_cannot_be_read() {
     let directory = Directory::new("parquet-test-unsupported");
     let file = directory.0.join("t.parquet");
-    let columns = "[1::DECIMAL(19, 2)] AS large, 'x' AS text, '00000000-0000-0000-0000-000000000001'::UUID AS uuid, {'a': 1, 'b': [1::DECIMAL(19, 2)]} AS struct, {'a': [1::DECIMAL(19, 2)]} AS nothing, map {'a': 1} AS map, 1::DECIMAL(18, 2) AS small";
+    let columns = "[1::DECIMAL(19, 2)] AS large, 'x' AS text, '00000000-0000-0000-0000-000000000001'::UUID AS uuid, {'a': 1, 'b': [1::DECIMAL(19, 2)]} AS struct, {'a': [1::DECIMAL(19, 2)]} AS nothing, map {'a': 1::DECIMAL(19, 2)} AS map, 1::DECIMAL(18, 2) AS small";
     duckdb(&format!("COPY (SELECT {columns}) TO '{}' (FORMAT parquet);\n", file.display()));
     let mut engine = engine();
     engine.add("t", engine.open(&[&file]).unwrap());
@@ -171,7 +171,7 @@ fn columns_that_cannot_be_read() {
     assert_eq!(error("struct.b"), "not supported: the field `b`, which has decimals with more than 18 digits in lists");
     assert_eq!(error("nothing"), "not supported: column `nothing`, a struct without any field that can be read");
     assert_eq!(rows(&engine.query("SELECT struct.a FROM t GROUP BY struct.a").unwrap()), [[Some(1)]]);
-    assert_eq!(error("map"), "not supported: column `map`, which is nested");
+    assert_eq!(error("map"), "not supported: column `map`, which has decimals with more than 18 digits in lists");
     assert_eq!(engine.query("SELECT small FROM t GROUP BY small").unwrap().rows.len(), 1);
 }
 

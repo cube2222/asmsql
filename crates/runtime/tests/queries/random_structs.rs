@@ -1,4 +1,4 @@
-//! Structs in random files, up to four levels deep. The results are compared with what was written, with a table that has each field as a column of its own, and with DuckDB.
+//! Structs, lists and maps in random files, up to four levels deep. The results are compared with what was written, with a table that has each field as a column of its own, and with DuckDB.
 //!
 //! `STRUCT_SEED` and `STRUCT_TABLES` choose the first table and how many there are.
 
@@ -11,6 +11,7 @@ use crate::{
     random_columns::random_column,
     random_files::InMemory,
 };
+use compiler::lists::write_quoted;
 use runtime::{Engine, Filtering, MemoryColumn, MemoryTable, Options, Storage, Type};
 use std::{
     collections::HashMap,
@@ -90,6 +91,12 @@ impl Field<'_> {
     fn is_missing(&self, row: usize) -> bool {
         self.column.node.is_missing(&self.names, row)
     }
+}
+
+fn quoted_text(text: &str) -> String {
+    let mut quoted = String::new();
+    write_quoted(&mut quoted, text).unwrap();
+    quoted
 }
 
 fn check_table(seed: u64) {
@@ -181,6 +188,31 @@ fn check_table(seed: u64) {
         let lambdas = format!("SELECT id, list_transform({path}, lambda x: x.\"{a}\"), [x.\"{b}\" for x in {path} if x.\"{a}\" IS NOT NULL] FROM t");
         check_rows(&engine, &lambdas, &all, &[&of_first, &of_second]);
         check_rows(&engine, &format!("SELECT id, len({path}), {path}[2].\"{a}\", {path}[-1].\"{b}\" FROM t"), &all, &[&len, &|row| nth(row, 1), &last]);
+    }
+
+    for field in &fields {
+        let Node::Maps { maps, keys, values } = field.node else { continue };
+        let map = |row: usize| if field.is_missing(row) { None } else { maps[row].clone() };
+        // Of the first map or a later one, or one that no map has.
+        let entry = random.below(keys.values.len() + 1);
+        let number = keys.values.get(entry).copied().flatten();
+        let key = match (keys.ty, number) {
+            (Type::Text, Some(number)) => format!("'{}'", keys.texts[number as usize].replace('\'', "''")),
+            (Type::Text, None) => "'none'".into(),
+            (ty, number) => constant(number.unwrap_or(9999), ty),
+        };
+        let found = |row: usize| map(row)?.find(|entry| number.is_some() && keys.values[*entry] == number);
+        let value = |row: usize| found(row).and_then(|entry| values.text(entry));
+        let has = |row: usize| map(row).map(|_| found(row).is_some().to_string());
+        let len = |row: usize| map(row).map(|map| map.len().to_string());
+        let quoted = |entry: usize| Node::Values(TestColumn::new("", keys.ty, vec![keys.values[entry]], false)).text_within(0, false);
+        let all_keys = |row: usize| map(row).map(|map| format!("[{}]", map.map(|entry| if keys.ty == Type::Text { quoted_text(&keys.texts[keys.values[entry].unwrap() as usize]) } else { quoted(entry) }).collect::<Vec<_>>().join(", ")));
+        let all_values = |row: usize| map(row).map(|map| format!("[{}]", map.map(|entry| values.text_within(entry, false)).collect::<Vec<_>>().join(", ")));
+        let path = field.sql(&mut random);
+        let sql = format!("SELECT id, {path}[{key}], map_contains({path}, {key}), cardinality({path}), map_keys({path}), map_values({path}) FROM t");
+        check_rows(&engine, &sql, &all, &[&value, &has, &len, &all_keys, &all_values]);
+        let with_it: Vec<usize> = all.iter().copied().filter(|row| found(*row).is_some()).collect();
+        check_rows(&engine, &format!("SELECT id, {path}[{key}] FROM t WHERE map_contains({path}, {key})"), &with_it, &[&value]);
     }
 
     // The same from a file that we've written.

@@ -110,7 +110,7 @@ pub fn parse(text: &[u8], ty: Type) -> Option<i64> {
         // The text itself is the value.
         Type::Json => return json::is_valid(text).then_some(0),
         // Only for constants.
-        Type::Text | Type::Interval(_) | Type::List(_) | Type::LargeDecimal { .. } | Type::Struct(_) | Type::Small(_) => unreachable!("it's text already, or a list"),
+        Type::Text | Type::Interval(_) | Type::List(_) | Type::LargeDecimal { .. } | Type::Struct(_) | Type::Map(_) | Type::Small(_) => unreachable!("it's text already, or a list"),
     };
     value.filter(|value| ty.limits().contains(*value as i128))
 }
@@ -167,7 +167,7 @@ pub fn kernel(ty: Type) -> Function {
         }
         Type::Boolean => booleans(),
         Type::Json => json::check_kernel(),
-        Type::Text | Type::Interval(_) | Type::List(_) | Type::LargeDecimal { .. } | Type::Struct(_) | Type::Small(_) => unreachable!("it's text already, or never read"),
+        Type::Text | Type::Interval(_) | Type::List(_) | Type::LargeDecimal { .. } | Type::Struct(_) | Type::Map(_) | Type::Small(_) => unreachable!("it's text already, or never read"),
     }
 }
 

@@ -249,6 +249,11 @@ impl Dialect for QueryDialect {
         DuckDbDialect.supports_string_literal_table_alias(explicit)
     }
 
+    /// `MAP(VARCHAR, INTEGER)`
+    fn supports_map_typedef_with_parentheses(&self) -> bool {
+        true
+    }
+
     as_in_duckdb! {
         allow_extract_single_quotes support_map_literal_syntax supports_aggregate_order_by_with_empty_args supports_array_typedef_with_brackets
         supports_bitwise_shift_operators supports_comma_separated_trim supports_comparison_in_between_low_bound supports_cte_materialization

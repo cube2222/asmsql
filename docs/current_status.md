@@ -16,7 +16,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 The machine has 8 cores and 32 GB since 2026-12-28.
 
-**Running now:** [starting with only a few of many files](workdocs/more-files.md) (step 12), [`MAP`](workdocs/struct-and-map.md), typical queries that people write, compared with all other engines (step 11), and using the page index of Parquet files, with [several threads for one row group](workdocs/parts-of-row-groups.md) (step 13).
+**Running now:** [starting with only a few of many files](workdocs/more-files.md) (step 12), typical queries that people write, compared with all other engines (step 11), using the page index of Parquet files, with [several threads for one row group](workdocs/parts-of-row-groups.md), and taking single values out of lists and maps. After that, a design for spilling to disk (step 13).
 
 **Features come first again.** (Kuba, 2026-12-29) What failed or was far too slow in Kuba's benchmark on 32 cores, with TPC-H and TPC-DS at scale factor 100, is done. What's left of it is only about speed, and waits for step 13. The next run is on 2026-12-29 at about 21:30 UTC or later.
 
@@ -60,7 +60,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
     - Conveniences are done: names from the same `SELECT`, `SELECT * EXCLUDE`, `COLUMNS`, `GROUP BY ALL`, `generate_series`, `filename`, several statements in one call, views, `DESCRIBE`, and `EXPLAIN` in words.
     - Joins by time are done: as-of joins, periods that overlap, and totals for each point in time, such as how many sessions were active in each minute. All of them also work by text. In our measurements, most took between a quarter and a fiftieth of DuckDB's CPU time. They're in our benchmark as `periods`. What's left is in the [notes on joins](research/20261228-joins-and-subqueries.md).
     - JSON is done: `unnest` for arrays, paths with wildcards and conditions, making and changing JSON, whole rows, `ARRAY(SELECT ...)`, and what people from PostgreSQL write, such as `jsonb_to_recordset`, `jsonb_set` and `@>`. Left are `json_structure` and `json_tree`. Changing values and conditions in paths are plain Rust so far, and their kernels wait for step 13, like reading each array [only once](workdocs/json-arrays.md).
-11. **The missing types:** unsigned and small integers, operators for bits, and large decimals are done. (Kuba) So are [functions over lists](workdocs/list-functions.md), also with functions in them, such as `list_transform`. Left of them are sums beyond 64 bits, and rare ones. `STRUCT` and lists of structs work, also in files. `SMALLINT` and the other small types are types of their own. (Kuba) Being built: [`MAP`](workdocs/struct-and-map.md).
+11. **The missing types** are done: unsigned and small integers, large decimals, `STRUCT`, `MAP`, and [functions over lists](workdocs/list-functions.md), also with functions in them, such as `list_transform`. (Kuba) Left are lists of large decimals, sums of lists beyond 64 bits, and rare ones.
 
     **Then look for more differences where all other engines agree, and we do something else,** and fix them. (Kuba) `scripts/semantics/differences.py` asks all four engines 51,000 questions: functions, operators, casts and aggregates with values at their limits, all kinds of clauses, and random queries. It found over 1,200 differences, and all but four are fixed, which are `sum(DISTINCT x)` of large decimals. It also says why where we differ on purpose. Being done: these last gaps, and then queries as people really write them.
 12. **Files in and out:**

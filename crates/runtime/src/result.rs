@@ -239,13 +239,16 @@ fn single((ty, item): Part) -> Option<Value> {
 fn put_together<'a>(ty: Type, parts: &[Part<'a>]) -> Option<Value<'a>> {
     match ty.without_small() {
         Type::Struct(of) => parts[0].1.map(|_| Value::Struct(Struct { of, parts: parts[1..].to_vec() })),
-        Type::List(of) if of.is_composite() => parts[0].1.map(|_| {
-            // Only broken files can have lists of different lengths. Whatever isn't there is null.
-            let list = |(ty, item): &Part<'a>| (values_of(*ty).expect("it's in a list"), if let Some(Item::Bytes(bytes)) = item { bytes } else { &[][..] });
-            Value::Structs(Structs { of: *of, lists: parts.iter().map(list).map(|(of, bytes)| (of, List::new(of, bytes))).collect() })
-        }),
+        Type::List(of) if of.is_composite() => parts[0].1.map(|_| Value::Structs(Structs { of: *of, lists: parts.iter().map(as_list).collect() })),
+        Type::Map(of) => parts[0].1.map(|_| Value::Map(Map { of, lists: parts.iter().map(as_list).collect() })),
         _ => single(parts[0]),
     }
+}
+
+/// Only broken files can have lists of different lengths next to each other. Whatever isn't there is null then.
+fn as_list<'a>((ty, item): &Part<'a>) -> (Type, List<'a>) {
+    let of = values_of(*ty).expect("it's in a list");
+    (of, List::new(of, if let Some(Item::Bytes(bytes)) = item { bytes } else { &[] }))
 }
 
 /// A struct in a result.
@@ -265,6 +268,46 @@ impl<'a> Struct<'a> {
             parts = others;
             (&name[..], put_together(*ty, own))
         })
+    }
+}
+
+/// What a value looks like in a struct or a map.
+fn write_part(f: &mut fmt::Formatter, value: Option<Value>, ty: Type) -> fmt::Result {
+    match value {
+        None => f.write_str("NULL"),
+        // These have brackets of their own.
+        Some(value) if matches!(ty, Type::Struct(_) | Type::List(_) | Type::Map(_)) => fmt::Display::fmt(&value, f),
+        Some(value) => write_quoted(f, &value.to_string()),
+    }
+}
+
+/// A map in a result.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Map<'a> {
+    /// The types of the keys and the values.
+    of: &'static (Type, Type),
+    /// One for each part of a key, and then of a value, with its type.
+    lists: Vec<(Type, List<'a>)>,
+}
+
+impl<'a> Map<'a> {
+    pub fn iter(&self) -> impl Iterator<Item = (Option<Value<'a>>, Option<Value<'a>>)> {
+        let (keys, values) = self.lists.split_at(self.of.0.stored_types().len());
+        let at = |lists: &[(Type, List<'a>)], number: usize| -> Vec<Part<'a>> { lists.iter().map(|(ty, list)| (*ty, list.get(number))).collect() };
+        (0..self.lists[0].1.len()).map(move |number| (put_together(self.of.0, &at(keys, number)), put_together(self.of.1, &at(values, number))))
+    }
+}
+
+impl fmt::Display for Map<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("{")?;
+        for (number, (key, value)) in self.iter().enumerate() {
+            f.write_str(if number > 0 { ", " } else { "" })?;
+            write_part(f, key, self.of.0)?;
+            f.write_str("=")?;
+            write_part(f, value, self.of.1)?;
+        }
+        f.write_str("}")
     }
 }
 
@@ -305,12 +348,7 @@ impl fmt::Display for Struct<'_> {
             if have_names {
                 write!(f, "{}: ", quoted(name))?;
             }
-            match value {
-                None => f.write_str("NULL")?,
-                // These have brackets of their own.
-                Some(value) if matches!(ty, Type::Struct(_) | Type::List(_)) => value.fmt(f)?,
-                Some(value) => write_quoted(f, &value.to_string())?,
-            }
+            write_part(f, value, *ty)?;
         }
         f.write_str(match self.of.fields.len() {
             _ if have_names => "}",
@@ -350,6 +388,7 @@ pub enum Value<'a> {
     List(List<'a>),
     Struct(Struct<'a>),
     Structs(Structs<'a>),
+    Map(Map<'a>),
 }
 
 impl<'a> Value<'a> {
@@ -382,7 +421,7 @@ impl<'a> Value<'a> {
             Type::Float32 => Value::Float32(f32::from_bits(number as u32)),
             Type::Float64 => Value::Float64(f64::from_bits(number as u64)),
             Type::Text | Type::Json | Type::List(_) | Type::LargeDecimal { .. } => panic!("text has two numbers"),
-            Type::Struct(_) => panic!("a struct has several columns"),
+            Type::Struct(_) | Type::Map(_) => panic!("a struct has several columns, and so does a map"),
         }
     }
 }
@@ -392,6 +431,7 @@ impl fmt::Display for Value<'_> {
         let (number, ty) = match *self {
             Value::Struct(ref of) => return of.fmt(f),
             Value::Structs(ref list) => return list.fmt(f),
+            Value::Map(ref map) => return map.fmt(f),
             Value::Boolean(value) => (value as i64, Type::Boolean),
             Value::Integer(value) => (value, Type::Int64),
             Value::Unsigned(value) => return write!(f, "{value}"),

@@ -5,7 +5,7 @@ The rules are in https://github.com/apache/parquet-format, mostly in LogicalType
 import struct
 
 BOOLEAN, INT32, INT64, INT96, FLOAT, DOUBLE, BYTE_ARRAY, FIXED = range(8)
-OPTIONAL, REPEATED = 1, 2
+REQUIRED, OPTIONAL, REPEATED = 0, 1, 2
 PLAIN, RLE, DELTA_BINARY_PACKED, DELTA_LENGTH, DELTA_BYTES, RLE_DICTIONARY, SPLIT = 0, 3, 5, 6, 7, 8, 9
 
 # Which types can have which encodings. The levels aren't meant by that.
@@ -115,16 +115,26 @@ def leaves_of(schema):
     root, at, leaves = schema[0], 1, []
     assert 3 not in root
 
-    def element(path):
+    def element(path, repetition=OPTIONAL):
         nonlocal at
         this = schema[at]
+        assert this[3] == repetition
         at += 1
         path = path + [this[4]]
         if 5 not in this:
             check_leaf(this)
             leaves.append((path, this))
             return this
-        assert 1 not in this and this[3] != REPEATED and this[5] >= 1
+        assert 1 not in this and this[5] >= 1
+        if this.get(6) == 1:
+            # Only the keys of a map always have to be there.
+            assert this[10] == {2: {}} and this[5] == 1
+            middle = schema[at]
+            at += 1
+            assert middle[4] == b"key_value" and middle[3] == REPEATED and middle[5] == 2 and not {1, 6, 10} & set(middle)
+            key, value = element(path + [b"key_value"], REQUIRED), element(path + [b"key_value"])
+            assert (key[4], value[4]) == (b"key", b"value")
+            return this
         if 6 not in this and 10 not in this:
             # Nothing says that it's a struct, and each field has a name.
             fields = [element(path) for _ in range(this[5])]
@@ -136,7 +146,7 @@ def leaves_of(schema):
         at += 1
         assert middle[4] == b"list" and middle[3] == REPEATED and middle[5] == 1 and not {1, 6, 10} & set(middle)
         value = element(path + [b"list"])
-        assert value[4] == b"element" and value[3] != REPEATED
+        assert value[4] == b"element"
         return this
 
     for _ in range(root[5]):

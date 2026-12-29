@@ -1,6 +1,6 @@
 //! Turns expressions in SQL into typed ones.
 
-use super::{Columns, Output, best_rows::{self, Which}, changing_json, days, grouping::Keys, integers, intervals, json, lambda, level::Level, list_functions, lists, making_json, math, outside::is_name, pairs, quantiles::{self, Quantiles}, random, series::Series, sort_keys, star::Star, structs::{self, Parts}, subqueries::{self, Around}, tables::TableScope, texts, types, unnest, unsigned, unsupported, windows, zones};
+use super::{Columns, Output, best_rows::{self, Which}, changing_json, days, grouping::Keys, integers, intervals, json, lambda, level::Level, list_functions, lists, making_json, maps, math, outside::is_name, pairs, quantiles::{self, Quantiles}, random, series::Series, sort_keys, star::Star, structs::{self, Parts}, subqueries::{self, Around}, tables::TableScope, texts, types, unnest, unsigned, unsupported, windows, zones};
 use crate::{
     Aggregate, Arithmetic, BestRow, CalculatedLike, CalculatedRegex, Case, Comparison, ConstantText, Error, Expr, ExprKind, Regex, Result, RowFunction, SortKey, Spread, TextFunction, TextOfRows, Trim, Type, json_values::{Form, Shape}, parse_text,
     text::cannot_convert,
@@ -399,6 +399,7 @@ fn any_expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
         ast::Expr::Ceil { expr: value, field: CeilFloorKind::DateTimeField(DateTimeField::NoDateTime) } => types::whole(expression(value, scope)?, true),
         ast::Expr::Function(function) => self::function(expr, function, scope),
         ast::Expr::Dictionary(fields) => structs::literal(fields, scope),
+        ast::Expr::Map(map) => maps::literal(&map.entries, scope),
         ast::Expr::Tuple(values) => structs::row(values, scope),
         ast::Expr::Array(ast::Array { elem, .. }) => lists::make(alternatives(&elem.iter().map(Some).collect::<Vec<_>>(), scope)?),
         ast::Expr::AnyOp { left, compare_op, right, .. } if let (Some(op), false) = (subqueries::comparison(compare_op), subqueries::is_about_subquery(expr)) => {
@@ -735,6 +736,7 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
         ("ceiling", [value]) => types::whole(expression(value, scope)?, true),
         _ if let Some(result) = math::function(expr, &name, &arguments, scope) => result,
         _ if let Some(result) = texts::function(expr, &name, &arguments, scope) => result,
+        _ if let Some(result) = maps::function(expr, &name, &arguments, scope) => result,
         _ if let Some(result) = lambda::function(expr, &name, &arguments, scope) => result,
         _ if let Some(result) = list_functions::function(expr, &name, &arguments, scope) => result,
         _ => days::function(expr, &name, &arguments, scope),
@@ -1296,6 +1298,7 @@ fn sql_type(ty: &DataType, scope: &dyn Scope) -> Result<Type> {
             let fields = fields.iter().map(field).collect::<Result<Vec<_>>>()?;
             if fields.is_empty() { unsupported("a struct without any fields") } else { Ok(Type::with_fields(fields)) }
         }
+        DataType::Map(key, value, _) => Ok(Type::map(sql_type(key, scope)?, sql_type(value, scope)?)),
         DataType::Array(ast::ArrayElemTypeDef::SquareBracket(of, None) | ast::ArrayElemTypeDef::Qualified(of, None)) => sql_type(of, scope).map(Type::list),
         DataType::Decimal(info) | DataType::Numeric(info) => match *info {
             ExactNumberInfo::None => Ok(decimal(18, 3)),

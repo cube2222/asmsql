@@ -5,7 +5,7 @@ use crate::{
     ConstantText, End, FloatFunction, JsonFunction, ListFunction, MomentFormat, Nulls, RowFunction, TextFunction, TextRange, ZoneFunction, ZoneKind,
     calendar::{self, DateFunction},
     json_values::{self, Found}, lists::{Item, ListKind, ListRow, list_of}, parse_text,
-    print::{padded, printed},
+    print::{in_bits, padded, printed},
     text::unreadable,
     zones::printed_offset,
 };
@@ -40,6 +40,8 @@ pub enum ExprKind {
     /// A part of such a text: a whole number with zeros in front until it has this many digits. A negative one doesn't get any. It's always one of dates and times, so it
     /// has far less than 16 digits.
     Padded { value: Box<Expr>, digits: u8 },
+    /// The same with a digit for each 1 or 4 of the 64 bits of a whole number, and no zeros in front.
+    InBits { value: Box<Expr>, each: u8 },
     /// Of several values, of which the first ones are text and all others whole numbers. If some of them are constants, it can be an `OfText` instead,
     /// see [`Expr::of_row`].
     OfRow { function: RowFunction, values: Vec<Expr> },
@@ -70,9 +72,11 @@ pub enum ExprKind {
     InZone { function: ZoneFunction, value: Box<Expr> },
     /// A number without its sign. Fails if the type can't have it, which is only possible for the smallest integer.
     Abs(Box<Expr>),
+    /// How many of the 64 bits of a whole number are 1.
+    CountBits(Box<Expr>),
     /// Of two floats that have its type.
     FloatArithmetic { op: Arithmetic, left: Box<Expr>, right: Box<Expr> },
-    /// A number that's always the same for the same values, and hardly ever for others. It has 62 bits, and is never negative. None of the values can be null.
+    /// A number that's always the same for the same values, and hardly ever for others. It has 64 bits. None of the values can be null.
     Hash(Vec<Expr>),
     /// Of one of them.
     OfFloat { function: FloatFunction, value: Box<Expr> },
@@ -204,7 +208,7 @@ impl Expr {
 
     /// See [`ExprKind::Hash`].
     pub fn hash(values: Vec<Expr>) -> Expr {
-        Expr { ty: Type::Int64, kind: ExprKind::Hash(values) }
+        Expr { ty: Type::UInt64, kind: ExprKind::Hash(values) }
     }
 
     /// The second number of what a function makes of a text, if it isn't text itself. It says whether something is wrong, see [`TextFunction::Parse`]
@@ -373,6 +377,11 @@ impl Expr {
                     ExprKind::Constant(number) => Expr::text(padded(number, digits).as_bytes()),
                     _ => Expr { ty: Type::Text, kind: ExprKind::Padded { value, digits } },
                 },
+                ExprKind::InBits { value, each } => match value.kind {
+                    ExprKind::Null => return Expr::null(Type::Text),
+                    ExprKind::Constant(number) => Expr::text(in_bits(number, each).as_bytes()),
+                    _ => Expr { ty: Type::Text, kind: ExprKind::InBits { value, each } },
+                },
                 _ => part,
             };
             match (part.kind, all.last_mut().map(|last| &mut last.kind)) {
@@ -384,7 +393,7 @@ impl Expr {
         }
         match &all[..] {
             [] => Expr::text(b""),
-            [only] if only.ty.is_text() && !matches!(only.kind, ExprKind::Padded { .. }) => only.clone().as_text(Type::Text),
+            [only] if only.ty.is_text() && !matches!(only.kind, ExprKind::Padded { .. } | ExprKind::InBits { .. }) => only.clone().as_text(Type::Text),
             _ => Expr { ty: Type::Text, kind: ExprKind::Concat(all) },
         }
     }
@@ -392,6 +401,11 @@ impl Expr {
     /// See [`ExprKind::Padded`].
     pub fn padded(value: Expr, digits: u8) -> Expr {
         Expr::concat(vec![Expr { ty: Type::Text, kind: ExprKind::Padded { value: Box::new(value), digits } }])
+    }
+
+    /// See [`ExprKind::InBits`].
+    pub fn in_bits(value: Expr, each: u8) -> Expr {
+        Expr::concat(vec![Expr { ty: Type::Text, kind: ExprKind::InBits { value: Box::new(value), each } }])
     }
 
     /// A function of several values, or a simpler one if only a single text isn't a constant.
@@ -511,6 +525,10 @@ impl Expr {
         Expr { ty: self.ty, kind: ExprKind::Abs(Box::new(self)) }
     }
 
+    pub fn count_bits(self) -> Expr {
+        Expr { ty: Type::Int32, kind: ExprKind::CountBits(Box::new(self)) }
+    }
+
     pub fn of_float(function: FloatFunction, value: Expr) -> Expr {
         Expr { ty: value.ty, kind: ExprKind::OfFloat { function, value: Box::new(value) } }
     }
@@ -559,9 +577,9 @@ impl Expr {
             ExprKind::Arithmetic { left, right, .. } | ExprKind::Compare { left, right, .. } | ExprKind::Extreme { left, right, .. } => vec![left, right],
             ExprKind::Parsed { value, error } => vec![value, error],
             ExprKind::FloatArithmetic { left, right, .. } => vec![left, right],
-            ExprKind::Convert(value) | ExprKind::OfDate { value, .. } | ExprKind::InZone { value, .. } | ExprKind::Abs(value) | ExprKind::OfFloat { value, .. } => vec![value],
+            ExprKind::Convert(value) | ExprKind::OfDate { value, .. } | ExprKind::InZone { value, .. } | ExprKind::Abs(value) | ExprKind::CountBits(value) | ExprKind::OfFloat { value, .. } => vec![value],
             ExprKind::Cast(value) | ExprKind::FloatOrder(value) | ExprKind::Not(value) | ExprKind::IsNull(value) => vec![value],
-            ExprKind::In { value, .. } | ExprKind::FromFloatOrder(value) | ExprKind::Rest(value) | ExprKind::OfText { value, .. } | ExprKind::Padded { value, .. } => vec![value],
+            ExprKind::In { value, .. } | ExprKind::FromFloatOrder(value) | ExprKind::Rest(value) | ExprKind::OfText { value, .. } | ExprKind::Padded { value, .. } | ExprKind::InBits { value, .. } => vec![value],
             ExprKind::EachValue { list, .. } => vec![list],
         }
     }
@@ -592,12 +610,14 @@ impl Expr {
             ExprKind::OfFloat { function, value } => ExprKind::OfFloat { function: *function, value: change(value) },
             ExprKind::Convert(value) => ExprKind::Convert(change(value)),
             ExprKind::Abs(value) => ExprKind::Abs(change(value)),
+            ExprKind::CountBits(value) => ExprKind::CountBits(change(value)),
             ExprKind::OfDate { function, value } => ExprKind::OfDate { function: *function, value: change(value) },
             ExprKind::InZone { function, value } => ExprKind::InZone { function: *function, value: change(value) },
             ExprKind::FloatOrder(value) => ExprKind::FloatOrder(change(value)),
             ExprKind::FromFloatOrder(value) => ExprKind::FromFloatOrder(change(value)),
             ExprKind::Rest(value) => ExprKind::Rest(change(value)),
             ExprKind::Padded { value, digits } => ExprKind::Padded { value: change(value), digits: *digits },
+            ExprKind::InBits { value, each } => ExprKind::InBits { value: change(value), each: *each },
             ExprKind::Parsed { value, error } => ExprKind::Parsed { value: change(value), error: change(error) },
             ExprKind::OfText { function, value } => ExprKind::OfText { function: function.clone(), value: change(value) },
             ExprKind::In { value, list } => ExprKind::In { value: change(value), list: list.clone() },
@@ -633,10 +653,10 @@ impl Expr {
             }
             ExprKind::Column(number) if self.ty.has_order() => input(*number),
             ExprKind::Column(number) => Bounds { nullable: input(*number).nullable, ..self.ty.limits() },
-            ExprKind::Rest(_) | ExprKind::Concat(_) | ExprKind::Padded { .. } | ExprKind::FromFloatOrder(_) | ExprKind::Parsed { .. } => Bounds { nullable, ..self.ty.limits() },
+            ExprKind::Rest(_) | ExprKind::Concat(_) | ExprKind::Padded { .. } | ExprKind::InBits { .. } | ExprKind::FromFloatOrder(_) | ExprKind::Parsed { .. } => Bounds { nullable, ..self.ty.limits() },
             ExprKind::FloatArithmetic { .. } | ExprKind::OfFloat { .. } | ExprKind::Convert(_) | ExprKind::EachValue { .. } => Bounds { nullable, ..self.ty.limits() },
             ExprKind::OfText { function, .. } => Bounds { nullable, ..function.bounds() },
-            ExprKind::Hash(_) => Bounds::new(0, (1 << 62) - 1),
+            ExprKind::Hash(_) => Bounds::ANY,
             ExprKind::OfRow { function, .. } => {
                 let nullable = match function.nulls() {
                     Nulls::Result => nullable,
@@ -654,6 +674,7 @@ impl Expr {
             ExprKind::Case { then, otherwise, .. } => either_bounds([then, otherwise], [bounds[1], bounds[2]]),
             ExprKind::Arithmetic { op, left, right } => Bounds { nullable, ..op.results(bounds[0].of(left.ty), bounds[1].of(right.ty)).within(self.ty.limits()) },
             ExprKind::Abs(value) => Bounds { nullable, ..bounds[0].of(value.ty).abs().within(self.ty.limits()) },
+            ExprKind::CountBits(_) => Bounds { nullable, ..Bounds::new(0, 64) },
             ExprKind::Cast(value) => Bounds { nullable, ..bounds[0].of(value.ty).within(self.ty.limits()) },
             ExprKind::OfDate { function, .. } => Bounds { nullable, ..Exact::from(function.bounds(bounds[0])).within(self.ty.limits()) },
             ExprKind::InZone { function, .. } => Bounds { nullable, ..function.bounds(bounds[0]).within(self.ty.limits()) },

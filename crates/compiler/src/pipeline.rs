@@ -1090,6 +1090,8 @@ pub enum Step {
     Limit { out: Value, value: Value, check: Check },
     /// The number without its sign, which certainly fits.
     Abs { out: Value, value: Value },
+    /// How many of its 64 bits are 1.
+    CountBits { out: Value, value: Value },
     /// With the bits of floats that are stored like this, and so is the result. Null if either side is.
     FloatArithmetic { out: Value, op: Arithmetic, left: Value, right: Value, ty: ColumnType },
     /// The same for a single float.
@@ -1290,6 +1292,8 @@ pub enum TextPart {
     Number { value: Value, ty: Type, optional: bool },
     /// See [`ExprKind::Padded`](crate::ExprKind::Padded).
     Padded { value: Value, digits: u8 },
+    /// See [`ExprKind::InBits`](crate::ExprKind::InBits).
+    InBits { value: Value, each: u8 },
 }
 
 /// Whether a number has no sign and at most this many digits. Then it always takes the same number of bytes in a text, even if its bounds are wrong.
@@ -1301,7 +1305,7 @@ impl TextPart {
     /// The value that makes the whole string null if it's null.
     pub fn required(&self) -> Option<Value> {
         match self {
-            TextPart::Text([value, _]) | TextPart::Number { value, optional: false, .. } | TextPart::Padded { value, .. } => Some(*value),
+            TextPart::Text([value, _]) | TextPart::Number { value, optional: false, .. } | TextPart::Padded { value, .. } | TextPart::InBits { value, .. } => Some(*value),
             TextPart::Constant(_) | TextPart::Number { .. } => None,
         }
     }
@@ -1310,7 +1314,7 @@ impl TextPart {
         match self {
             TextPart::Constant(_) => vec![],
             TextPart::Text(text) => text.to_vec(),
-            TextPart::Number { value, .. } | TextPart::Padded { value, .. } => vec![*value],
+            TextPart::Number { value, .. } | TextPart::Padded { value, .. } | TextPart::InBits { value, .. } => vec![*value],
         }
     }
 }
@@ -1354,7 +1358,7 @@ impl Step {
             Step::Convert { from, to, .. } => conversion_can_fail(*from, *to),
             Step::Parsed { .. } => true,
             Step::FloatArithmetic { .. } | Step::CompareFloats { .. } | Step::SumFloats { .. } | Step::MultiplyFloats { .. } | Step::AddFloat { .. } | Step::MultiplyFloat { .. } => false,
-            Step::Abs { .. } | Step::OfFloat { .. } | Step::Slot { .. } | Step::Spread { .. } | Step::MergeSpread { .. } => false,
+            Step::Abs { .. } | Step::CountBits { .. } | Step::OfFloat { .. } | Step::Slot { .. } | Step::Spread { .. } | Step::MergeSpread { .. } => false,
             Step::Column { .. } | Step::Constant { .. } | Step::BufferedHash(_) | Step::Place { .. } | Step::Field { .. } | Step::Unpack { .. } => false,
             Step::Text { .. } | Step::Null { .. } | Step::Select { .. } => false,
             Step::Assume { .. } | Step::OfDate { .. } | Step::Compare { .. } | Step::OneOf { .. } | Step::ZoneOffset { .. } | Step::Lookup { .. } | Step::And { .. } | Step::Or { .. } | Step::Not { .. } => false,
@@ -1387,6 +1391,7 @@ impl Step {
             | Step::Arithmetic { out, .. }
             | Step::Limit { out, .. }
             | Step::Abs { out, .. }
+            | Step::CountBits { out, .. }
             | Step::FloatArithmetic { out, .. }
             | Step::OfFloat { out, .. }
             | Step::Convert { out, .. }
@@ -1458,7 +1463,7 @@ impl Step {
             Step::Hash { of, .. } => of.iter().map(|(value, _)| *value).collect(),
             Step::Keep(value) | Step::KeepFirst(value) | Step::Valid(value) | Step::Sum { value, .. } | Step::SumLow { value, .. } | Step::SumHigh { value, .. } => vec![*value],
             Step::CountValues { values, .. } => values.clone(),
-            Step::Extreme { value, .. } | Step::Abs { value, .. } | Step::OfFloat { value, .. } => vec![*value],
+            Step::Extreme { value, .. } | Step::Abs { value, .. } | Step::CountBits { value, .. } | Step::OfFloat { value, .. } => vec![*value],
             Step::Assume { value, .. } | Step::OneOf { value, .. } | Step::Lookup { value, .. } | Step::ZoneOffset { value, .. } | Step::OfDate { value, .. } | Step::Not { value, .. } | Step::Raise { value, .. } => vec![*value],
             Step::FloatOrder { value, .. } | Step::FromFloatOrder { value, .. } => vec![*value],
             Step::Present { value, .. } | Step::OrZero { value, .. } => vec![*value],
@@ -1664,6 +1669,7 @@ impl fmt::Display for Step {
             Step::Limit { out, value, check } => write!(f, "{out} = {value}{check}"),
             Step::FloatArithmetic { out, op, left, right, ty } => write!(f, "{out} = {left} {op:?} {right} as floats in {ty:?}"),
             Step::Abs { out, value } => write!(f, "{out} = {value} without its sign"),
+            Step::CountBits { out, value } => write!(f, "{out} = bits of {value}"),
             Step::OfFloat { out, function, value, ty } => write!(f, "{out} = {function:?} of {value} as float in {ty:?}"),
             Step::Convert { out, value, from, to, when } => {
                 write!(f, "{out} = {value} from {from} to {to}")?;
@@ -1762,6 +1768,7 @@ impl fmt::Display for Step {
                     TextPart::Text(text) => list(text),
                     TextPart::Number { value, ty, optional } => format!("{value} as {ty}{}", if *optional { " or nothing" } else { "" }),
                     TextPart::Padded { value, digits } => format!("{value} with {digits} digits"),
+                    TextPart::InBits { value, each } => format!("{value} with a digit for each {each} bits"),
                 };
                 write!(f, "output text of {}", parts.iter().map(part).collect::<Vec<_>>().join(" || "))
             }

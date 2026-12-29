@@ -185,6 +185,11 @@ impl<'a> TextWriter<'a> {
                 let (size, most) = self.sign(number, bounds);
                 self.whole(size.fixed(), most);
             }
+            Type::UInt64 => {
+                let first = self.f.constant::<X>(1 << 63);
+                let size = self.f.eor_x(number, first);
+                self.whole(size, crate::unsigned(bounds.max));
+            }
             Type::Decimal { scale, .. } => {
                 let (size, most) = self.sign(number, bounds);
                 let one = POWERS[scale as usize];
@@ -227,7 +232,7 @@ impl<'a> TextWriter<'a> {
         self.write(minus, is_negative);
     }
 
-    /// A number without a sign, which is at most `most`, and that is at most 2^63. This can start new blocks.
+    /// A number without a sign, which is at most `most`. This can start new blocks.
     fn whole(&mut self, number: Val<X>, most: u64) {
         const HALF: u64 = POWERS[16];
         let last = self.f.constant::<X>(lane(15));
@@ -239,6 +244,7 @@ impl<'a> TextWriter<'a> {
         let (rest, certain, usual) = (self.f.variable(number), self.f.variable(last), self.f.label());
         let half = self.f.constant::<X>(HALF);
         self.f.branch_x(rest, Cond::Below, half, usual);
+        // For this divisor, that's also right from 2^63 on.
         let first = divide(self.f, rest.fixed(), HALF);
         let after = self.f.msub_x(first, half, rest);
         self.f.set(rest, after);
@@ -288,6 +294,42 @@ impl<'a> TextWriter<'a> {
         }
         let digits = digits_of(f, size.fixed(), most.min(POWERS[16] - 1));
         self.without_zeros(digits, certain);
+    }
+
+    /// A digit for each 1 or 4 of the 64 bits, and no zeros in front.
+    pub fn in_bits(&mut self, number: Var<X>, each: u8) {
+        let f = &mut *self.f;
+        // There's always at least one digit.
+        let one = f.constant::<X>(1);
+        let some = f.orr_x(number, one);
+        let zeros = f.leading_zeros_x(some);
+        let whole = f.constant::<X>(!(each as u64 - 1));
+        let zeros = f.and_x(zeros, whole);
+        // Then the first digit has the highest bits, which are in the first byte.
+        let first = f.lsl_x_by(number, zeros);
+        let first = f.rev_x(first);
+        let (bytes, all) = (f.fmov_d_x(first).cast::<B16>(), f.constant::<X>(64));
+        let count = f.sub_x(all, zeros);
+        if each == 4 {
+            let low = f.constant::<B16>([0x0f; 16]);
+            let halves = [f.ushr_16b(bytes, 4), f.and(bytes, low)];
+            let (digits, names) = (f.zip1_16b(halves[0], halves[1]), f.constant::<B16>(*b"0123456789abcdef"));
+            let (text, count) = (f.tbl_16b(names, digits), f.lsr_x(count, 2));
+            return self.write(text, count);
+        }
+        let mut left = count;
+        for start in [0, 2, 4, 6] {
+            let f = &mut *self.f;
+            let (place, bits) = (f.constant::<B16>(from_fn(|i| start + i as u8 / 8)), f.constant::<B16>(from_fn(|i| 0x80 >> (i % 8))));
+            let copies = f.tbl_16b(bytes, place);
+            let (is_set, zero) = (f.cmtst_16b(copies, bits), f.constant::<B16>([b'0'; 16]));
+            let text = f.sub_16b(zero, is_set);
+            let (most, none) = (f.constant::<X>(16), f.constant::<X>(0));
+            let count = f.select_x(left, Cond::Gt, most, most, left);
+            let count = f.select_x(count, Cond::Lt, none, none, count);
+            left = f.sub_x_imm(left, 16);
+            self.write(text, count);
+        }
     }
 
     /// Fixed texts, and numbers with a fixed number of digits in between. All that fit into a vector become digits together, and are written together:

@@ -597,6 +597,9 @@ fn written(ty: Type, usual: bool, random: &mut Random) -> String {
         Type::Int64 if random.below(4) == 0 => format!("{}{}.{}", sign(random), random.next() >> 24 >> random.below(39), ["", "0", "5"][random.below(3)]),
         Type::Int32 => format!("{}{}", sign(random), random.next() as u32 >> (1 + random.below(31))),
         Type::Int64 => format!("{}{}", sign(random), random.next() >> (1 + random.below(63))),
+        // Those from 2^63 on are left to the simple version.
+        Type::UInt64 if usual => (random.next() >> (1 + random.below(63))).to_string(),
+        Type::UInt64 => format!("{}{}", sign(random), random.next() >> random.below(64)),
         Type::Decimal { digits, scale } => {
             let whole = random.next() % 10u64.pow((digits - scale).min(9) as u32);
             let after = if random.below(4) > 0 { format!(".{:01$}", random.next() % 10u64.pow(scale.min(5) as u32), scale.min(5) as usize) } else { String::new() };
@@ -636,9 +639,9 @@ fn written(ty: Type, usual: bool, random: &mut Random) -> String {
     match random.below(40) {
         0 => String::new(),
         1 => format!("  {text} "),
-        2 => ["nan", "-inf", "Infinity", "NULL", "1e400", "1e-400", ".5", "5.", "-", ".", "2147483648", "-2147483648", "9223372036854775808", "-9223372036854775808", "0000-01-01", "2023-02-29",
+        2 => ["nan", "-inf", "Infinity", "NULL", "1e400", "1e-400", ".5", "5.", "-", ".", "2147483648", "-2147483648", "9223372036854775808", "-9223372036854775808", "18446744073709551615", "18446744073709551616", "0000-01-01", "2023-02-29",
             // Just above the middle between two floats with 32 bits. With 64, that's gone.
-            "1.00000005960464478", "16777217.0000000001"][random.below(18)].into(),
+            "1.00000005960464478", "16777217.0000000001"][random.below(20)].into(),
         _ => text,
     }
 }
@@ -650,7 +653,7 @@ fn casts() {
     let zone = |name| Zone::named(name).unwrap();
     let types = [
         Type::TimestampTz(Zone::utc()), Type::TimestampTz(zone("Europe/Warsaw")), Type::TimestampTz(zone("Africa/Casablanca")), Type::TimestampTzNs(zone("Asia/Kolkata")), Type::TimestampTzNs(zone("Australia/Lord_Howe")),
-        Type::Int32, Type::Int64, Type::Float32, Type::Float64, Type::Boolean, Type::Date, Type::Time, Type::TimeNs, Type::Timestamp, Type::TimestampNs, decimal(9, 2), decimal(18, 4), decimal(4, 4), decimal(18, 18), decimal(5, 0), decimal(38, 3),
+        Type::Int32, Type::Int64, Type::UInt64, Type::Float32, Type::Float64, Type::Boolean, Type::Date, Type::Time, Type::TimeNs, Type::Timestamp, Type::TimestampNs, decimal(9, 2), decimal(18, 4), decimal(4, 4), decimal(18, 18), decimal(5, 0), decimal(38, 3),
     ];
     let mut random = Random(13);
     for ty in types {

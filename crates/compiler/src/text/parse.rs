@@ -83,6 +83,8 @@ pub fn parse(text: &[u8], ty: Type) -> Option<i64> {
         }
         Type::Boolean => return ["false", "true", "f", "t", "0", "1", "no", "yes", "n", "y"].iter().position(|word| text.eq_ignore_ascii_case(word.as_bytes())).map(|word| word as i64 % 2),
         Type::Int32 | Type::Int64 => whole_number(text, 0, false),
+        // Large ones only without a point or an exponent.
+        Type::UInt64 => readable()?.parse::<u64>().ok().or_else(|| whole_number(text, 0, false)?.try_into().ok()).map(|number| number as i64 ^ i64::MIN),
         Type::Decimal { scale, .. } => whole_number(text, scale, false),
         Type::Float32 => return Some(readable()?.parse::<f32>().ok()?.to_bits() as i32 as i64),
         Type::Float64 => return Some(readable()?.parse::<f64>().ok()?.to_bits() as i64),
@@ -137,6 +139,7 @@ pub fn work_size(lens: impl Iterator<Item = usize>, explains: bool, around: usiz
 pub fn kernel(ty: Type) -> Function {
     match ty {
         Type::Int32 | Type::Int64 => integers(ty),
+        Type::UInt64 => numbers::integers::<InTexts>(ty),
         Type::Float32 | Type::Float64 => numbers::floats::<InTexts>(ty),
         Type::Decimal { digits, scale } => {
             let (mut texts, at) = InTexts::new();

@@ -24,6 +24,7 @@ pub fn converted(value: &[u8], ty: Type) -> Option<i64> {
         (b't' | b'f', _) => return parse_text(if value[0] == b't' { b"1" } else { b"0" }, ty),
         (b'-' | b'0'..=b'9', Type::Boolean) => return Some((float_order(parse_text(value, Type::Float64)?, Type::Float64.stored()) != 0) as i64),
         (b'-' | b'0'..=b'9', Type::Int32 | Type::Int64) => whole_number(value, 0, true)?,
+        (b'-' | b'0'..=b'9', Type::UInt64) => return parse_text(value, ty).or_else(|| Some(u64::try_from(whole_number(value, 0, true)?).ok()? as i64 ^ i64::MIN)),
         (b'-' | b'0'..=b'9', _) => return parse_text(value, ty),
         _ => return None,
     };
@@ -129,7 +130,7 @@ pub fn convert(texts: &mut Texts, ty: Type) {
     f.place(go_on);
     let mut source = Values { texts, quoted };
     match ty {
-        Type::Int32 | Type::Int64 => numbers::integer(&mut source, at.fixed(), ty),
+        Type::Int32 | Type::Int64 | Type::UInt64 => numbers::integer(&mut source, at.fixed(), ty),
         Type::Float32 | Type::Float64 => numbers::float(&mut source, at.fixed(), ty),
         Type::Decimal { digits, scale } => numbers::decimal(&mut source, at.fixed(), digits, scale),
         Type::Boolean => words(&mut source, at),

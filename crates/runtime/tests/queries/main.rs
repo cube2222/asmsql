@@ -21,6 +21,7 @@ mod grouping_sets;
 #[path = "../broken/handmade.rs"]
 #[allow(dead_code)]
 mod handmade;
+mod integers;
 mod intervals;
 mod join_order;
 mod joins;

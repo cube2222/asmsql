@@ -129,6 +129,14 @@ fn whole_numbers() {
     for text in ["9223372036854775808", "-9223372036854775809", "9999999999999999999", "18446744073709551616", "100000000000000000000", "99999999999999999999999999999999999"] {
         assert_eq!(check(Converter::Integer, &[(text.into(), b",")], random, true), [""; 0]);
     }
+    for round in 0..300 {
+        let fields: Vec<_> = (0..200).map(|_| quoted(number(random).replace('-', ""), random)).collect();
+        assert_eq!(check(Converter::Unsigned, &fields, random, round < 30), [""; 0]);
+    }
+    // The simple version reads the larger half, and negative ones are an error.
+    for text in ["9223372036854775808", "18446744073709551615", "18446744073709551616", "-1", "-9223372036854775808", "-0"] {
+        check(Converter::Unsigned, &[(text.into(), b",")], random, true);
+    }
 }
 
 /// A number with a point and some digits.
@@ -290,7 +298,7 @@ fn anything_else() {
     for round in 0..400 {
         let fields: Vec<_> = (0..100).map(|_| quoted(garbage(random), random)).collect();
         let zone = Zone::named("Europe/Warsaw").unwrap();
-        for converter in [Converter::Integer, Converter::Float, Converter::Boolean, Converter::Date, Converter::Time, Converter::TimeNs, Converter::Timestamp, Converter::TimestampNs, Converter::TimestampTz(zone), Converter::TimestampTzNs(zone)] {
+        for converter in [Converter::Integer, Converter::Unsigned, Converter::Float, Converter::Boolean, Converter::Date, Converter::Time, Converter::TimeNs, Converter::Timestamp, Converter::TimestampNs, Converter::TimestampTz(zone), Converter::TimestampTzNs(zone)] {
             // Fields end at the first comma or space here.
             let ends = |byte: &u8| ENDS[*byte as usize] & 1 == 1;
             let fields: Vec<_> = fields.iter().map(|(field, after)| (field[..field.iter().position(ends).unwrap_or(field.len())].to_vec(), *after)).collect();

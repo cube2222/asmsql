@@ -1,7 +1,7 @@
 //! The types of results, and conversions between types. Mostly as in DuckDB, except that we don't have integers
 //! with less than 32 or more than 64 bits.
 
-use super::{intervals::{self, Interval, is_interval}, json, lists, unsupported, zones};
+use super::{intervals::{self, Interval, is_interval}, json, lists, unsigned, unsupported, zones};
 use crate::{
     Arithmetic, Bounds, Column, Comparison, Error, Exact, Expr, ExprKind, FloatFunction, IntervalKind, JsonFunction, Pad, Result, RowFunction, Stretches, Substring, TextFunction, TextList, Trim, Type, ZoneFunction, ZoneKind,
     calendar::DAY, converted as closest, float_order, floats::MOST_DIGITS,
@@ -18,11 +18,18 @@ fn digits(ty: Type) -> Option<(u8, u8)> {
         Type::Int64 => Some((19, 0)),
         Type::Decimal { digits, scale } => Some((digits, scale)),
         Type::Boolean | Type::Date | Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_) | Type::Time | Type::TimeNs | Type::Interval(_) | Type::Float32 | Type::Float64 | Type::Text | Type::Json | Type::List(_) | Type::LargeDecimal { .. } => None,
+        // Calculating with it takes some more, see `unsigned.rs`.
+        Type::UInt64 => None,
     }
 }
 
 pub fn is_number(ty: Type) -> bool {
     digits(ty).is_some()
+}
+
+/// The same, also if it isn't stored as itself.
+pub fn is_exact_number(ty: Type) -> bool {
+    is_number(ty) || ty == Type::UInt64
 }
 
 pub fn scale(ty: Type) -> u8 {
@@ -31,7 +38,7 @@ pub fn scale(ty: Type) -> u8 {
 
 /// The type that both sides get if at least one of them is a float.
 fn common_float(left: Type, right: Type) -> Option<Type> {
-    let can_be_float = |ty: Type| ty.is_float() || is_number(ty);
+    let can_be_float = |ty: Type| ty.is_float() || is_exact_number(ty);
     match (left, right) {
         (Type::Float64, other) | (other, Type::Float64) if can_be_float(other) => Some(Type::Float64),
         (Type::Float32, other) | (other, Type::Float32) if can_be_float(other) => Some(Type::Float32),
@@ -98,6 +105,8 @@ pub(super) fn converted_float(value: Expr, ty: Type) -> Expr {
     }
     match constant(&value).and_then(|number| exactly_converted(number, value.ty, ty)) {
         Some(number) => Expr::constant(number, ty),
+        None if value.ty == Type::UInt64 => unsigned::to_float(value, ty),
+        None if ty == Type::UInt64 => unsigned::of_float(converted_float(value, Type::Float64)),
         None => value.convert(ty),
     }
 }
@@ -143,6 +152,7 @@ fn exact_inverse(float: i64, ty: Type) -> Option<i64> {
 /// `/`, which always returns a float.
 pub fn quotient(left: Expr, right: Expr) -> Result<Expr> {
     let [left, right] = with_same_type([left, right]);
+    let [left, right] = [left, right].map(|side| if side.ty == Type::UInt64 { converted_float(side, Type::Float64) } else { side });
     if let Some(ty) = common_float(left.ty, right.ty) {
         let [left, right] = [left, right].map(|side| converted_float(side, ty));
         return Ok(float_calculation(Arithmetic::Divide, left, right));
@@ -178,6 +188,9 @@ pub fn arithmetic(op: Arithmetic, left: Expr, right: Expr) -> Result<Expr> {
         let [left, right] = [left, right].map(|side| converted_float(side, ty));
         return Ok(float_calculation(op, left, right));
     }
+    if [left.ty, right.ty].contains(&Type::UInt64) {
+        return with_unsigned(op, left, right);
+    }
     if op == Arithmetic::Subtract && is_day(left.ty) && is_day(right.ty) && [left.ty, right.ty] != [Type::Date; 2] {
         return Ok(calculation(op, timestamp(left), timestamp(right), Type::Interval(IntervalKind::Days)));
     }
@@ -196,6 +209,18 @@ pub fn arithmetic(op: Arithmetic, left: Expr, right: Expr) -> Result<Expr> {
         }
     };
     Ok(calculation(op, left, right, ty))
+}
+
+/// The same if one side is a `UBIGINT`, or both.
+fn with_unsigned(op: Arithmetic, left: Expr, right: Expr) -> Result<Expr> {
+    // The usual reason for these are hashes, such as in `hash(id) % 100`.
+    if op.divides() && left.ty == Type::UInt64 && matches!(right.ty, Type::Int32 | Type::Int64) && let Some(result) = constant(&right).and_then(|divisor| unsigned::divided(op, left.clone(), divisor)) {
+        return Ok(result);
+    }
+    let [left, right] = [left, right].map(|side| if side.ty == Type::UInt64 { unsigned::signed(side) } else { side });
+    // There's no `//` for decimals.
+    let [left, right] = if op == Arithmetic::Divide { [cast(left, Type::Int64)?, cast(right, Type::Int64)?] } else { [left, right] };
+    arithmetic(op, left, right)
 }
 
 /// The same if one side is the time of a day. Next to a date or a timestamp, it's an interval itself.
@@ -245,6 +270,9 @@ pub fn negative(value: Expr) -> Result<Expr> {
     if is_interval(value.ty) {
         return Interval::of(value).negated().value();
     }
+    if value.ty == Type::UInt64 {
+        return negative(unsigned::signed(value));
+    }
     if digits(value.ty).is_none() {
         return unsupported(format!("the negative of {}", value.ty));
     }
@@ -273,6 +301,9 @@ pub fn absolute(value: Expr) -> Result<Expr> {
     if ty.is_float() {
         return Ok(of_float(FloatFunction::Abs, value));
     }
+    if ty == Type::UInt64 {
+        return Ok(value);
+    }
     if !is_number(ty) {
         return unsupported(format!("`abs` of {ty}"));
     }
@@ -284,6 +315,9 @@ pub fn absolute(value: Expr) -> Result<Expr> {
 
 /// `round` to this many digits after the point, or before it if that's negative.
 pub fn rounded(value: Expr, places: i32) -> Result<Expr> {
+    if value.ty == Type::UInt64 {
+        return if places >= 0 { Ok(value) } else { rounded(unsigned::signed(value), places) };
+    }
     let ty = value.ty;
     if ty.is_float() {
         return if places.abs() <= MOST_DIGITS { Ok(of_float(FloatFunction::Round(places), value)) } else { unsupported(format!("rounding to {places} digits")) };
@@ -313,7 +347,7 @@ pub fn whole(value: Expr, up: bool) -> Result<Expr> {
         return Ok(of_float(if up { FloatFunction::Ceil } else { FloatFunction::Floor }, value));
     }
     match digits(value.ty) {
-        _ if matches!(value.ty, Type::Int32 | Type::Int64) => Ok(converted_float(value, Type::Float64)),
+        _ if matches!(value.ty, Type::Int32 | Type::Int64 | Type::UInt64) => Ok(converted_float(value, Type::Float64)),
         Some((_, 0)) => Ok(value),
         // The largest power of 10 that fits in 64 bits.
         Some((digits, scale @ ..=18)) => {
@@ -327,6 +361,9 @@ pub fn whole(value: Expr, up: bool) -> Result<Expr> {
 
 /// `trunc`, which leaves out all but this many digits after the point.
 pub fn truncated(value: Expr, places: i32) -> Result<Expr> {
+    if value.ty == Type::UInt64 {
+        return if places >= 0 { Ok(value) } else { truncated(unsigned::signed(value), places) };
+    }
     let ty = value.ty;
     if ty.is_float() && places == 0 {
         return Ok(of_float(FloatFunction::Truncate, value));
@@ -350,9 +387,12 @@ pub fn cast(value: Expr, ty: Type) -> Result<Expr> {
     match (value.ty, ty) {
         (from, to) if from == to => Ok(value),
         _ if is_null(&value) => Ok(Expr::null(ty)),
-        (Int32 | Int64 | Decimal { .. } | Float32 | Float64, Boolean) => against(Comparison::Ne, value, 0, 0),
-        (Float32 | Float64, Int32 | Int64 | Decimal { .. } | Float32 | Float64) => Ok(converted_float(value, ty)),
-        (Boolean | Int32 | Int64 | Decimal { .. }, Float32 | Float64) => Ok(converted_float(value, ty)),
+        (Int32 | Int64 | UInt64 | Decimal { .. } | Float32 | Float64, Boolean) => against(Comparison::Ne, value, 0, 0),
+        (Float32 | Float64, Int32 | Int64 | UInt64 | Decimal { .. } | Float32 | Float64) => Ok(converted_float(value, ty)),
+        (Boolean | Int32 | Int64 | UInt64 | Decimal { .. }, Float32 | Float64) => Ok(converted_float(value, ty)),
+        (Boolean | Int32 | Int64 | Decimal { scale: 0, .. }, UInt64) => Ok(unsigned::of_signed(value)),
+        (Decimal { .. }, UInt64) => cast(cast(value, Decimal { digits: MAX_DIGITS, scale: 0 })?, ty),
+        (UInt64, Int32 | Int64 | Decimal { .. }) => cast(unsigned::signed(value), ty),
         // A date is the number of days since 1970.
         (Boolean | Date, Int32 | Int64) | (Int32 | Int64, Int32 | Int64 | Date) => Ok(converted(value, ty)),
         (Boolean | Int32 | Int64 | Decimal { .. }, Decimal { digits, scale: to }) if scale(value.ty) < to => Ok(rescaled(value, digits, to)),
@@ -423,7 +463,8 @@ fn cast_if_possible(value: Expr, ty: Type) -> Result<Expr> {
     let number = |number: i64| if from.is_float() { from_float_order(number, from.stored()) } else { number };
     let limits = if from.is_float() { Bounds::new(1 - from.stored().infinity(), from.stored().infinity() - 1) } else { from.limits() };
     let last = |end: i64| {
-        let (mut inside, mut outside) = (0_i64, end);
+        // What's stored for 0.
+        let (mut inside, mut outside) = (if from == Type::UInt64 { i64::MIN } else { 0 }, end);
         if possible(number(end)).is_some() {
             return end;
         }
@@ -677,7 +718,8 @@ pub(super) fn converted(value: Expr, ty: Type) -> Expr {
         (Some(number), _) if ty.limits().contains(number as i128) => Expr::constant(number, ty),
         _ if is_null(&value) => Expr::null(ty),
         (_, ExprKind::Cast(of)) if is_only_a_name(value.ty) && is_only_a_name(of.ty) => converted((**of).clone(), ty),
-        (_, ExprKind::Arithmetic { .. }) if is_only_a_name(value.ty) => Expr { ty, ..value },
+        // The planner only gives decimals 128 bits, so these have to stay some.
+        (_, ExprKind::Arithmetic { .. }) if is_only_a_name(value.ty) && (!value.ty.can_be_large() || ty.can_be_large()) => Expr { ty, ..value },
         _ => value.cast(ty),
     }
 }
@@ -694,6 +736,19 @@ pub fn compare(op: Comparison, left: Expr, right: Expr) -> Result<Expr> {
         (Type::Time, Type::TimeNs) | (Type::TimeNs, Type::Time) => return compare(op, as_time(left, Type::TimeNs), as_time(right, Type::TimeNs)),
         (Type::Interval(a), Type::Interval(b)) if [a, b] != [IntervalKind::Days; 2] => return compare(op, intervals::key(left), intervals::key(right)),
         _ => {}
+    }
+    if [left.ty, right.ty].contains(&Type::UInt64) && !left.ty.is_float() && !right.ty.is_float() {
+        return match (any_constant(&left), any_constant(&right)) {
+            (None, None) if left.ty == right.ty => Ok(Expr::compare(op, left, right)),
+            (_, Some((number, digits))) if left.ty == Type::UInt64 => against(op, left, number, digits),
+            (Some((number, digits)), _) if right.ty == Type::UInt64 => against(op.swapped(), right, number, digits),
+            _ if matches!(right.ty, Type::Int32 | Type::Int64) => Ok(unsigned::compare_signed(op, left, right)),
+            _ if matches!(left.ty, Type::Int32 | Type::Int64) => Ok(unsigned::compare_signed(op.swapped(), right, left)),
+            _ => {
+                let [left, right] = [left, right].map(|side| if side.ty == Type::UInt64 { unsigned::signed(side) } else { side });
+                compare(op, left, right)
+            }
+        };
     }
     match (left.large_constant(), right.large_constant()) {
         (_, Some(number)) if is_number(left.ty) => return against(op, left, number, scale(right.ty)),
@@ -751,12 +806,26 @@ pub fn compare(op: Comparison, left: Expr, right: Expr) -> Result<Expr> {
     }
 }
 
+/// The number of a constant without its point, and how many digits come after that.
+pub fn any_constant(value: &Expr) -> Option<(i128, u8)> {
+    if value.ty == Type::UInt64 {
+        return Some((constant(value).map(crate::print::unsigned)? as i128, 0));
+    }
+    let is_possible = is_number(value.ty) || value.ty.is_large();
+    Some((constant(value).map(i128::from).or_else(|| value.large_constant()).filter(|_| is_possible)?, scale(value.ty)))
+}
+
 /// Compares with a constant that has some digits after the point, and that doesn't have to be one that the
 /// value's type can have.
 pub fn against(op: Comparison, value: Expr, number: i128, digits_after: u8) -> Result<Expr> {
     if value.ty.is_float() {
         let number = float(number as f64 / 10f64.powi(digits_after as i32), value.ty);
         return Ok(Expr::compare(op, value.float_order(), number.float_order()));
+    }
+    if value.ty == Type::UInt64 {
+        let (op, number) = to_scale(op, number, digits_after, 0);
+        // What's stored is that much smaller.
+        return Ok(compared(op, value, number - (1 << 63)));
     }
     if digits(value.ty).is_none() {
         return unsupported(format!("comparing {} with a number", value.ty));
@@ -1101,7 +1170,7 @@ pub fn sign(value: Expr) -> Result<Expr> {
 
 /// A number as a float with 64 bits, for functions that only exist for these.
 fn real(value: Expr) -> Result<Expr> {
-    if is_number(value.ty) || value.ty.is_float() || is_null(&value) { cast(value, Type::Float64) } else { unsupported(format!("math with {}", value.ty)) }
+    if is_exact_number(value.ty) || value.ty.is_float() || is_null(&value) { cast(value, Type::Float64) } else { unsupported(format!("math with {}", value.ty)) }
 }
 
 /// A function of real numbers. It's an error if the result isn't one, which is the case for the root and the logarithm of negative numbers.
@@ -1167,6 +1236,7 @@ pub fn common(left: Type, right: Type) -> Result<Type> {
         _ if is_day(left) && is_day(right) => Ok(if length_of_day(left) > length_of_day(right) { left } else { right }),
         (Type::Int32, Type::Int64) | (Type::Int64, Type::Int32) => Ok(Type::Int64),
         _ if left.is_time_of_day() && right.is_time_of_day() => Ok(Type::TimeNs),
+        (Type::UInt64, other) | (other, Type::UInt64) => common(Type::Decimal { digits: 20, scale: 0 }, other),
         // Any text can stay what it is, but not all of it is JSON.
         (Type::Text, Type::Json) | (Type::Json, Type::Text) => Ok(Type::Text),
         (Type::List(left), Type::List(right)) => common(*left, *right).map(Type::list),
@@ -1185,8 +1255,16 @@ fn are_intervals<'a>(values: impl IntoIterator<Item = &'a Expr>) -> bool {
     others.peek().is_some() && others.all(|value| is_interval(value.ty))
 }
 
+/// Constants that aren't negative can have the same type as a `UBIGINT`.
+fn next_to_unsigned(value: Expr, others: &[Type]) -> Expr {
+    let is_possible = others.contains(&Type::UInt64) && matches!(value.ty, Type::Int32 | Type::Int64) && constant(&value).is_some_and(|number| number >= 0);
+    if is_possible { unsigned::of_signed(value) } else { value }
+}
+
 /// Gives values of different rows the same type, where text can be next to anything.
 pub fn same_type_in_rows(values: Vec<Expr>) -> Result<Vec<Expr>> {
+    let all: Vec<Type> = values.iter().map(|value| value.ty).collect();
+    let values: Vec<Expr> = values.into_iter().map(|value| next_to_unsigned(value, &all)).collect();
     if are_intervals(&values) {
         let kind = intervals::common_kind(values.iter());
         return values.into_iter().map(|value| intervals::as_kind(value, kind)).collect();
@@ -1199,6 +1277,8 @@ pub fn same_type_in_rows(values: Vec<Expr>) -> Result<Vec<Expr>> {
 
 /// Gives all of these the same type. The ones that are missing become null.
 pub fn alternatives(values: Vec<Option<Expr>>) -> Result<Vec<Expr>> {
+    let all: Vec<Type> = values.iter().flatten().map(|value| value.ty).collect();
+    let values: Vec<Option<Expr>> = values.into_iter().map(|value| value.map(|value| next_to_unsigned(value, &all))).collect();
     if are_intervals(values.iter().flatten()) {
         let kind = intervals::common_kind(values.iter().flatten());
         return values.into_iter().map(|value| value.map_or(Ok(Expr::null(Type::Interval(kind))), |value| intervals::as_kind(value, kind))).collect();
@@ -1230,6 +1310,7 @@ pub fn hash(values: Vec<Expr>) -> Result<Expr> {
                 Expr::of_text(TextFunction::LongHash, text)
             }
             ty if ty.is_float() => cast(value, Type::Float64)?.ordered(),
+            Type::UInt64 => unsigned::bits(value),
             _ => value.cast(Type::Int64),
         };
         Ok(first_present(vec![number, Expr::constant(NULL, Type::Int64)]))
@@ -1419,7 +1500,8 @@ fn fit(op: Comparison, constant: i128, ty: Type) -> (Comparison, i64) {
 pub fn one_of(value: Expr, constants: &[(i128, u8)]) -> Result<Expr> {
     let equal = |&(number, after): &(i128, u8)| {
         let (op, number) = to_scale(Comparison::Eq, number, after, scale(value.ty));
-        (op == Comparison::Eq).then_some(number)
+        // Of a `UBIGINT`, what's stored is that much smaller.
+        (op == Comparison::Eq).then_some(if value.ty == Type::UInt64 { number - (1 << 63) } else { number })
     };
     let (small, large): (Vec<i128>, Vec<i128>) = constants.iter().filter_map(equal).partition(|number| i64::try_from(*number).is_ok());
     let is_small = one_of_numbers(value.clone(), small.into_iter().map(|number| number as i64).collect());

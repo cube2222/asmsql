@@ -51,7 +51,7 @@ pub fn arithmetic(f: &mut Builder, op: Arithmetic, ty: ColumnType, left: Val<Q>,
             narrowed(f, powers).cast()
         }
         (Arithmetic::Power, false) => math::power(f, left, right).cast(),
-        (Arithmetic::Floor | Arithmetic::Modulo, _) => unreachable!("these are for whole numbers"),
+        (Arithmetic::Floor | Arithmetic::Modulo | Arithmetic::And | Arithmetic::Or | Arithmetic::Xor | Arithmetic::ShiftLeft | Arithmetic::ShiftRight, _) => unreachable!("these are for whole numbers"),
     }
 }
 

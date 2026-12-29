@@ -201,6 +201,21 @@ fn shift64(value: u64, by: u64) -> u64 {
     }
 }
 
+/// The same for numbers with a sign, which stays when they are shifted to the right.
+fn shift32_signed(value: u32, by: u32) -> u32 {
+    match by as i8 {
+        by @ ..0 => (value as i32 >> by.unsigned_abs().min(31)) as u32,
+        _ => shift32(value, by),
+    }
+}
+
+fn shift64_signed(value: u64, by: u64) -> u64 {
+    match by as i8 {
+        by @ ..0 => (value as i64 >> by.unsigned_abs().min(63)) as u64,
+        _ => shift64(value, by),
+    }
+}
+
 /// The closest number that fits, and whether that's a different one.
 fn saturate<const N: usize, T: Copy + TryFrom<i128>>(cpu: &mut Cpu, lanes: [i128; N], min: T, max: T) -> [T; N] {
     lanes.map(|lane| {
@@ -356,6 +371,8 @@ instructions! { cpu;
     /// Keeps the sign.
     asr_x(n: X, by: Shift64) -> (d: X)
         "asr x{d}, x{n}, #{by}" [0x9340fc00 | by << 16 | n << 5 | d] { (n as i64 >> by) as u64 }
+    /// Only looks at the low 6 bits of `by`.
+    asr_x_by(n: X, by: X) -> (d: X) "asr x{d}, x{n}, x{by}" [0x9ac02800 | by << 16 | n << 5 | d] { (n as i64 >> (by & 63)) as u64 }
 
     /// The given bits, moved to the bottom.
     ubfx_x(n: X, bits: BitRange) -> (d: X) "ubfx x{d}, x{n}, {bits}" [0xd3400000 | bits | n << 5 | d] { bits.of(n) }
@@ -633,6 +650,7 @@ instructions! { cpu;
     /// How many bits are set in each byte.
     cnt_8b(n: D) -> (d: D) "cnt v{d}.8b, v{n}.8b" [0x0e205800 | n << 5 | d]
         { u64::from_le_bytes(n.to_le_bytes().map(|byte| byte.count_ones() as u8)) }
+    cnt_16b(n: B16) -> (d: B16) "cnt v{d}.16b, v{n}.16b" [0x4e205800 | n << 5 | d] { n.map(|byte| byte.count_ones() as u8) }
     /// The sums of neighboring lanes of `n`, then those of `m`.
     addp_16b(n: B16, m: B16) -> (d: B16)
         "addp v{d}.16b, v{n}.16b, v{m}.16b" [0x4e20bc00 | m << 16 | n << 5 | d]
@@ -673,6 +691,11 @@ instructions! { cpu;
         "ushl v{d}.4s, v{n}.4s, v{by}.4s" [0x6ea04400 | by << 16 | n << 5 | d] { from_fn(|i| shift32(n[i], by[i])) }
     ushl_2d(n: D2, by: D2) -> (d: D2)
         "ushl v{d}.2d, v{n}.2d, v{by}.2d" [0x6ee04400 | by << 16 | n << 5 | d] { from_fn(|i| shift64(n[i], by[i])) }
+    /// The same, but the sign stays.
+    sshl_4s(n: S4, by: S4) -> (d: S4)
+        "sshl v{d}.4s, v{n}.4s, v{by}.4s" [0x4ea04400 | by << 16 | n << 5 | d] { from_fn(|i| shift32_signed(n[i], by[i])) }
+    sshl_2d(n: D2, by: D2) -> (d: D2)
+        "sshl v{d}.2d, v{n}.2d, v{by}.2d" [0x4ee04400 | by << 16 | n << 5 | d] { from_fn(|i| shift64_signed(n[i], by[i])) }
 
     /// Adds neighboring bits of `n` that were shifted, with their sign, to the lanes of `a`.
     ssra_2d(a: D2, n: D2, by: Right64) -> (d: D2 = a)

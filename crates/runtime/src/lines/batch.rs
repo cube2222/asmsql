@@ -468,6 +468,7 @@ impl Origin<'_, '_> {
         let kind = match ty {
             _ if loses_zone => "timestamps without a time zone",
             Type::Int64 => "whole numbers",
+            Type::UInt64 => "whole numbers that aren't negative",
             Type::Float64 => "numbers",
             Type::Boolean => "true or false",
             Type::Date => "dates",

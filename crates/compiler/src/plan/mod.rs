@@ -23,7 +23,7 @@ pub use change::{Copied, Kept, Numbering};
 pub use expr::{Expr, ExprKind, PLACES_IN_MORSEL, either_bounds, extreme_bounds};
 pub use facts::{Column, Estimate, Facts, Schema, UnsupportedColumn};
 pub use joins::{BestMatch, JoinInput, JoinKind, JoinTree, conditions_of};
-pub use numbers::{Arithmetic, Bounds, Comparison, Condition, Exact, KeyCondition, NO_RESULT, TextCondition};
+pub use numbers::{Arithmetic, Bounds, Comparison, Condition, Exact, KeyCondition, NO_RESULT, TOO_LARGE, TextCondition};
 pub use ranks::{Fraction, Rank};
 pub use sql::all_to_sql;
 pub use types::{ColumnType, IntervalKind, Type, conversion_can_fail, converted, float_order, from_float_order, power_of_ten};

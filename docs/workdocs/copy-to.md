@@ -52,7 +52,7 @@ Tried with DuckDB 2.0.1, DataFusion 56 and PostgreSQL 18.7. PostgreSQL's replaci
 
 ## What has to work
 
-- **Types:** everything that a result can have. Lists in Parquet and JSON, and as text in CSV. Intervals and large decimals in Parquet as their own types. Small and unsigned integers as what they were, once [these are there](unsigned-integers.md).
+- **Types:** everything that a result can have. Lists in Parquet and JSON, and as text in CSV. Intervals and large decimals in Parquet as their own types. Small and unsigned integers as the larger types that they have here, and `UBIGINT` as itself.
 - **Options:** `FORMAT`, `HEADER`, `DELIMITER`, `NULL`, `QUOTE`, `COMPRESSION`, and `ROW_GROUP_SIZE`. Any other one is an error.
 - **Compression:** Snappy by default for Parquet, as in the others, and zstd or none as an option. gzip and zstd for CSV and JSON. We only have our own code for decompressing so far, so this is the largest part. Snappy gets a kernel of our own. For zstd, see first how far a simple version of our own gets.
 - **`PARTITION_BY`,** which writes a folder for each value.

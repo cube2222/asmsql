@@ -154,8 +154,86 @@ impl Calculator<'_> {
             Arithmetic::Divide | Arithmetic::Remainder => return self.division(op, lanes, bounds, check, active),
             Arithmetic::Floor | Arithmetic::Modulo => (self.rounded_down(op, lanes[0], bounds[0], bounds[1].min), active),
             Arithmetic::Power => unreachable!("this is for floats"),
+            Arithmetic::And | Arithmetic::Or | Arithmetic::Xor => return self.of_bits(op, lanes, bounds),
+            Arithmetic::ShiftRight => return self.shifted_right(lanes, bounds),
+            Arithmetic::ShiftLeft => (self.shifted_left(lanes, bounds[1], check, active), active),
         };
         check.map_or(result, |check| self.limit(result, exact, check, active))
+    }
+
+    fn of_bits(&mut self, op: Arithmetic, sides: [Lanes; 2], bounds: [Bounds; 2]) -> Lanes {
+        if bounds.iter().all(|side| side.is_narrow()) {
+            let [left, right] = sides.map(|side| self.narrow(side));
+            return Lanes::Narrow(match op {
+                Arithmetic::And => self.f.and(left, right),
+                Arithmetic::Or => self.f.orr(left, right),
+                _ => self.f.eor(left, right),
+            });
+        }
+        let ([left, right], f) = (sides.map(|side| self.wide(side)), &mut *self.f);
+        Lanes::Wide([0, 1].map(|i| match op {
+            Arithmetic::And => f.and(left[i], right[i]),
+            Arithmetic::Or => f.orr(left[i], right[i]),
+            _ => f.eor(left[i], right[i]),
+        }))
+    }
+
+    /// There's only an instruction for shifting to the left, by a number that can be negative. It looks at the last 8 bits of that.
+    fn shifted_right(&mut self, sides: [Lanes; 2], bounds: [Bounds; 2]) -> Lanes {
+        if bounds.iter().all(|side| side.is_narrow()) {
+            let ([left, by], f) = (sides.map(|side| self.narrow(side)), &mut *self.f);
+            let (most, zero) = (f.constant::<S4>([31; 4]), f.constant::<S4>([0; 4]));
+            let by = f.umin_4s(by, most);
+            let by = f.sub_4s(zero, by);
+            return Lanes::Narrow(f.sshl_4s(left, by));
+        }
+        let [left, by] = sides.map(|side| self.wide(side));
+        Lanes::Wide([0, 1].map(|i| {
+            let by = self.most_bits(by[i], bounds[1]);
+            self.back(left[i], by)
+        }))
+    }
+
+    /// Fails for a side that isn't 0 if some of its bits get lost.
+    fn shifted_left(&mut self, sides: [Lanes; 2], by_bounds: Bounds, check: Option<Check>, active: Active) -> Lanes {
+        let [left, by] = sides.map(|side| self.wide(side));
+        if check.is_none() {
+            return Lanes::Wide([0, 1].map(|i| self.f.ushl_2d(left[i], by[i])));
+        }
+        let (mut results, mut wrong) = (left, left);
+        for i in [0, 1] {
+            let limited = self.most_bits(by[i], by_bounds);
+            results[i] = self.f.ushl_2d(left[i], limited);
+            let back = self.back(results[i], limited);
+            let mut lost = self.f.eor(back, left[i]);
+            if limited != by[i] {
+                let more: Val<D2> = self.f.eor(limited, by[i]);
+                lost = self.f.orr(lost, more);
+            }
+            let (is_lost, is_there) = (self.f.cmtst_2d(lost, lost), self.f.cmtst_2d(left[i], left[i]));
+            wrong[i] = self.f.and(is_lost, is_there);
+        }
+        let wrong = self.f.uzp1_4s(wrong[0].cast(), wrong[1].cast());
+        self.fail(wrong, active);
+        Lanes::Wide(results)
+    }
+
+    /// The same number of bits, but 63 instead of a larger or a negative one.
+    fn most_bits(&mut self, by: Val<D2>, bounds: Bounds) -> Val<D2> {
+        if Exact::from(bounds).fits(Bounds::new(0, 63)) {
+            return by;
+        }
+        let f = &mut *self.f;
+        let (first, most) = (f.constant::<D2>([64; 2]), f.constant::<D2>([63; 2]));
+        let is_too_large = f.cmhs_2d(by, first);
+        f.select(is_too_large, most, by)
+    }
+
+    /// Moves them to the right by up to 63 bits.
+    fn back(&mut self, lanes: Val<D2>, by: Val<D2>) -> Val<D2> {
+        let zero = self.f.constant::<D2>([0; 2]);
+        let by = self.f.sub_2d(zero, by);
+        self.f.sshl_2d(lanes, by)
     }
 
     fn sum(&mut self, op: Arithmetic, lanes: [Lanes; 2], bounds: [Bounds; 2], check: Option<Check>, active: Active) -> Lanes {
@@ -378,6 +456,17 @@ impl Calculator<'_> {
             return Lanes::Narrow(self.f.abs_4s(lanes));
         }
         Lanes::Wide(self.wide(lanes).map(|lanes| self.f.abs_2d(lanes)))
+    }
+
+    /// How many of the 64 bits of each number are 1.
+    pub fn count_bits(&mut self, lanes: Lanes) -> Lanes {
+        let (lanes, f) = (self.wide(lanes), &mut *self.f);
+        Lanes::Wide(lanes.map(|numbers| {
+            let bytes = f.cnt_16b(numbers.cast());
+            let pairs = f.uaddlp_8h(bytes);
+            let halves = f.uaddlp_4s(pairs);
+            f.uaddlp_2d(halves)
+        }))
     }
 
     pub fn of_float(&mut self, function: FloatFunction, value: Lanes, ty: ColumnType) -> Lanes {

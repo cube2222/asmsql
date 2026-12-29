@@ -55,7 +55,8 @@ pub struct Key {
 pub struct Sum {
     pub value: Expr,
     pub factor: i64,
-    pub offset: i64,
+    /// Can need one more bit than others, because a `UBIGINT` is stored as a number that's 2^63 smaller.
+    pub offset: i128,
 }
 
 /// The number from which the distance to the largest or smallest value is measured.
@@ -448,6 +449,9 @@ pub fn as_float(expr: &Expr) -> Expr {
     if expr.ty == Type::Float64 { expr.clone() } else { expr.clone().convert(Type::Float64) }
 }
 
+/// The largest offset of a [`Sum`]. Both halves of its product with the number of rows still fit in 64 bits.
+const LARGEST_OFFSET: u128 = 1 << 63;
+
 impl Sum {
     pub fn of(expr: &Expr, facts: &Facts) -> Sum {
         if !facts.can_fail(expr) && let Some(sum) = Sum::linear(expr).filter(|sum| sum.fits(facts)) {
@@ -456,10 +460,7 @@ impl Sum {
         // Adding constants at the end is exact, so this can't fail anymore. With more rows, the product of the
         // count and the offset may not fit.
         let (value, offset) = if facts.most_rows < 1 << 31 { without_offset(expr) } else { (expr, 0) };
-        match offset.try_into() {
-            Ok(offset) => Sum { value: value.clone(), factor: 1, offset },
-            Err(_) => Sum { value: expr.clone(), factor: 1, offset: 0 },
-        }
+        if offset.unsigned_abs() <= LARGEST_OFFSET { Sum { value: value.clone(), factor: 1, offset } } else { Sum { value: expr.clone(), factor: 1, offset: 0 } }
     }
 
     /// Takes out everything that is done with constants. `None` if they are too large.
@@ -467,20 +468,20 @@ impl Sum {
         let combined = |inner: &Expr, op: Arithmetic, constant: i64| {
             let Sum { value, factor, offset } = Sum::linear(inner)?;
             let factor = if op == Arithmetic::Multiply { factor.checked_mul(constant)? } else { factor };
-            Some(Sum { value, factor, offset: op.apply(offset, constant).try_into().ok()? })
+            Some(Sum { value, factor, offset: Some(op.apply_to_large(offset, constant as i128)).filter(|offset| offset.unsigned_abs() <= LARGEST_OFFSET)? })
         };
         match &expr.kind {
             ExprKind::Cast(inner) => Sum::linear(inner),
-            ExprKind::Arithmetic { op, left, right } if !op.divides() => match (op, &left.kind, &right.kind) {
+            ExprKind::Arithmetic { op: op @ (Arithmetic::Add | Arithmetic::Subtract | Arithmetic::Multiply), left, right } => match (op, &left.kind, &right.kind) {
                 (_, _, ExprKind::Constant(constant)) => combined(left, *op, *constant),
                 (Arithmetic::Add | Arithmetic::Multiply, ExprKind::Constant(constant), _) => combined(right, *op, *constant),
                 (Arithmetic::Subtract, ExprKind::Constant(constant), _) => {
                     let Sum { value, factor, offset } = Sum::linear(right)?;
-                    Some(Sum { value, factor: factor.checked_neg()?, offset: constant.checked_sub(offset)? })
+                    Some(Sum { value, factor: factor.checked_neg()?, offset: Some(*constant as i128 - offset).filter(|offset| offset.unsigned_abs() <= LARGEST_OFFSET)? })
                 }
                 _ => Some(Sum { value: expr.clone(), factor: 1, offset: 0 }),
             },
-            ExprKind::Constant(constant) => Some(Sum { value: expr.clone(), factor: 0, offset: *constant }),
+            ExprKind::Constant(constant) => Some(Sum { value: expr.clone(), factor: 0, offset: *constant as i128 }),
             _ => Some(Sum { value: expr.clone(), factor: 1, offset: 0 }),
         }
     }
@@ -489,7 +490,7 @@ impl Sum {
     /// beyond what the type's limits allow for each row, because the offset is only added at the end.
     pub fn bounds(&self, facts: &Facts) -> Exact {
         let Bounds { min, max, .. } = facts.bounds(&self.value);
-        let ends = [min, max].map(|value| (value as i128 * self.factor as i128 + self.offset as i128) * facts.most_rows as i128);
+        let ends = [min, max].map(|value| (value as i128 * self.factor as i128 + self.offset) * facts.most_rows as i128);
         Exact { min: ends[0].min(ends[1]).min(0), max: ends[0].max(ends[1]).max(0) }
     }
 
@@ -498,7 +499,7 @@ impl Sum {
         let rows = Bounds::new(0, facts.most_rows as i64);
         let times = |a: Bounds, b: Bounds| Some(Arithmetic::Multiply.range(a, b)).filter(|exact| exact.fits(Bounds::ANY)).map(|exact| exact.within(Bounds::ANY));
         let sum = times(facts.bounds(&self.value), rows).and_then(|sum| times(sum, Bounds::constant(self.factor)));
-        let offsets = times(rows, Bounds::constant(self.offset));
+        let offsets = i64::try_from(self.offset).ok().and_then(|offset| times(rows, Bounds::constant(offset)));
         sum.zip(offsets).is_some_and(|(sum, offsets)| Arithmetic::Add.range(sum, offsets).fits(Bounds::ANY))
     }
 

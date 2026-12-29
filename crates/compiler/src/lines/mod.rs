@@ -30,6 +30,8 @@ use std::{mem::offset_of, ops::Range};
 pub enum Converter {
     /// A whole number with 64 bits.
     Integer,
+    /// The same without a sign. Those from 2^63 on are unusual.
+    Unsigned,
     /// The closest float with 64 bits.
     Float,
     Boolean,
@@ -108,6 +110,7 @@ impl Converter {
     pub fn new(ty: Type) -> Option<Converter> {
         match ty {
             Type::Int64 => Some(Converter::Integer),
+            Type::UInt64 => Some(Converter::Unsigned),
             Type::Float64 => Some(Converter::Float),
             Type::Boolean => Some(Converter::Boolean),
             Type::Date => Some(Converter::Date),
@@ -124,6 +127,7 @@ impl Converter {
     pub fn ty(self) -> Type {
         match self {
             Converter::Integer => Type::Int64,
+            Converter::Unsigned => Type::UInt64,
             Converter::Float => Type::Float64,
             Converter::Boolean => Type::Boolean,
             Converter::Date => Type::Date,
@@ -139,7 +143,7 @@ impl Converter {
 
     pub fn generate(self) -> Function {
         match self {
-            Converter::Integer => numbers::integers::<InLines>(Type::Int64),
+            Converter::Integer | Converter::Unsigned => numbers::integers::<InLines>(self.ty()),
             Converter::Float => numbers::floats::<InLines>(Type::Float64),
             Converter::Boolean => booleans(),
             Converter::Date => dates::dates(),

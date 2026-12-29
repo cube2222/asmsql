@@ -11,7 +11,7 @@
 //! many rows. Then everything runs as before.
 
 use super::{Planner, SubqueryFilters, duplicates::Groups, narrow::FEW};
-use crate::{Aggregate, Bounds, Expr, Facts, JoinInput, JoinTree, Origin, Plan, Query, plan::{Numbering, conditions_of}};
+use crate::{Aggregate, Bounds, Column, Expr, Facts, JoinInput, JoinTree, Origin, Plan, Query, Type, plan::{Numbering, conditions_of}};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Running the tables around subqueries in vain may take one part in this many of the time that the subqueries take.
@@ -251,10 +251,17 @@ impl Planner<'_> {
 impl Plan {
     /// What's known about the columns that come from its tables.
     pub(super) fn bounds_of_tables(&self) -> Vec<Bounds> {
-        let of = |facts: &Facts| facts.columns.iter().map(|column| column.bounds).collect::<Vec<_>>();
+        self.known_columns().into_iter().map(|column| column.bounds).collect()
+    }
+
+    /// The same with their types.
+    pub(super) fn known_columns(&self) -> Vec<Column> {
         match self.source() {
-            Plan::Join { inputs, .. } => inputs.iter().flat_map(|input| if let JoinInput::Table { facts, .. } = input { of(facts) } else { vec![Bounds::new(0, 1)] }).collect(),
-            _ => self.tables().into_iter().flat_map(|(_, facts)| of(facts)).collect(),
+            Plan::Join { inputs, .. } => {
+                let of = |input: &JoinInput| if let JoinInput::Table { facts, .. } = input { facts.columns.clone() } else { vec![Column::new(Type::Boolean, Bounds::new(0, 1))] };
+                inputs.iter().flat_map(of).collect()
+            }
+            _ => self.tables().into_iter().flat_map(|(_, facts)| facts.columns.clone()).collect(),
         }
     }
 }

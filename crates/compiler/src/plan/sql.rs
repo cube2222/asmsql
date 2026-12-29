@@ -21,6 +21,11 @@ fn sign_of(op: Arithmetic, is_float: bool) -> &'static str {
         Arithmetic::Divide | Arithmetic::Floor => "//",
         Arithmetic::Remainder | Arithmetic::Modulo => "%",
         Arithmetic::Power => "^",
+        Arithmetic::And => "&",
+        Arithmetic::Or => "|",
+        Arithmetic::Xor => "#",
+        Arithmetic::ShiftLeft => "<<",
+        Arithmetic::ShiftRight => ">>",
     }
 }
 
@@ -43,6 +48,7 @@ impl Expr {
         let function = |name: &str, values: &[Expr]| format!("{name}({})", values.iter().map(of).collect::<Vec<_>>().join(", "));
         match &self.kind {
             ExprKind::Column(number) => column(*number),
+            ExprKind::InBits { value, each } => format!("{}({})", if *each == 4 { "to_hex" } else { "to_binary" }, of(value)),
             ExprKind::Rest(value) | ExprKind::Parsed { value, .. } | ExprKind::Padded { value, .. } | ExprKind::Cast(value) | ExprKind::FloatOrder(value) | ExprKind::FromFloatOrder(value) => of(value),
             ExprKind::OfText { function, value } => of_text(function, value, column),
             ExprKind::Constant(number) => constant(*number, self.ty),
@@ -97,6 +103,9 @@ impl Expr {
                 _ => format!("CASE WHEN {} THEN {} ELSE {} END", of(condition), of(then), of(otherwise)),
             },
             ExprKind::Extreme { largest, left, right } => format!("{}({}, {})", if *largest { "greatest" } else { "least" }, of(left), of(right)),
+            // What's stored for a `UBIGINT` is 2^63 smaller, but nobody else has to know about that.
+            ExprKind::Arithmetic { op: Arithmetic::Subtract, left, right } if right.kind == ExprKind::Constant(i64::MIN) && let ExprKind::Cast(value) = &left.kind && value.ty == Type::UInt64 => of(value),
+            ExprKind::Arithmetic { op: Arithmetic::Add, left, right } if right.kind == ExprKind::Constant(i64::MIN) && self.ty == Type::UInt64 => format!("{}::UBIGINT", left.within(column)),
             ExprKind::Arithmetic { op, left, right } | ExprKind::FloatArithmetic { op, left, right } => {
                 let is_float = matches!(self.kind, ExprKind::FloatArithmetic { .. });
                 format!("{} {} {}", left.within(column), sign_of(*op, is_float), right.within(column))
@@ -114,6 +123,7 @@ impl Expr {
                 ZoneKind::StartOf(_) => of(value),
             },
             ExprKind::Abs(value) => format!("abs({})", of(value)),
+            ExprKind::CountBits(value) => format!("bit_count({})", of(value)),
             ExprKind::Hash(values) => function("hash", values),
             ExprKind::OfFloat { function, value } => match function {
                 FloatFunction::Round(digits) => format!("round({}, {digits})", of(value)),

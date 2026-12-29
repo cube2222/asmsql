@@ -137,6 +137,9 @@ enum Physical<'a> {
     Bit,
     Int32,
     Int64,
+    /// Numbers without a sign. The larger half of them look like negative ones.
+    Unsigned32,
+    Unsigned64,
     /// Timestamps that aren't in microseconds.
     Milliseconds,
     /// The same for the time of a day, with 32 bits.
@@ -184,6 +187,8 @@ impl fmt::Debug for Physical<'_> {
             Physical::Bit => write!(f, "Bit"),
             Physical::Int32 => write!(f, "Int32"),
             Physical::Int64 => write!(f, "Int64"),
+            Physical::Unsigned32 => write!(f, "Unsigned32"),
+            Physical::Unsigned64 => write!(f, "Unsigned64"),
             Physical::Milliseconds => write!(f, "Milliseconds"),
             Physical::MillisecondsOfDay => write!(f, "MillisecondsOfDay"),
             Physical::Int96 => write!(f, "Int96"),
@@ -198,12 +203,16 @@ impl Physical<'_> {
     fn number(self) -> i64 {
         match self {
             Physical::Bit => BOOLEAN,
-            Physical::Int32 | Physical::MillisecondsOfDay => INT32,
-            Physical::Int64 | Physical::Milliseconds => INT64,
+            Physical::Int32 | Physical::Unsigned32 | Physical::MillisecondsOfDay => INT32,
+            Physical::Int64 | Physical::Unsigned64 | Physical::Milliseconds => INT64,
             Physical::Int96 => INT96,
             Physical::FixedBytes(_) => FIXED_LEN_BYTE_ARRAY,
             Physical::Bytes { .. } | Physical::Text(_) => BYTE_ARRAY,
         }
+    }
+
+    fn is_unsigned(self) -> bool {
+        matches!(self, Physical::Unsigned32 | Physical::Unsigned64)
     }
 
     fn is_integer(self) -> bool {
@@ -214,6 +223,9 @@ impl Physical<'_> {
     fn stored(self, value: i64) -> i64 {
         match self {
             Physical::Milliseconds | Physical::MillisecondsOfDay => value.div_euclid(1000),
+            Physical::Unsigned32 => value as i32 as i64,
+            // We store them minus 2^63.
+            Physical::Unsigned64 => value ^ i64::MIN,
             _ => value,
         }
     }
@@ -221,8 +233,8 @@ impl Physical<'_> {
     fn encode(self, value: i64) -> Vec<u8> {
         let len = match self {
             Physical::Bit => return vec![value as u8],
-            Physical::Int32 | Physical::MillisecondsOfDay => return (self.stored(value) as i32).to_le_bytes().to_vec(),
-            Physical::Int64 | Physical::Milliseconds => return self.stored(value).to_le_bytes().to_vec(),
+            Physical::Int32 | Physical::Unsigned32 | Physical::MillisecondsOfDay => return (self.stored(value) as i32).to_le_bytes().to_vec(),
+            Physical::Int64 | Physical::Unsigned64 | Physical::Milliseconds => return self.stored(value).to_le_bytes().to_vec(),
             Physical::Int96 => {
                 let (day, time) = (value.div_euclid(DAY) + 2_440_588, value.rem_euclid(DAY) * 1000);
                 return [&time.to_le_bytes()[..], &(day as i32).to_le_bytes()].concat();
@@ -393,11 +405,13 @@ impl Writer<'_> {
         Field::Lists { column, nesting, physical, schema, path }
     }
 
-    /// Only decimals and timestamps have a choice.
+    /// Only decimals, timestamps and some integers have a choice.
     fn physical<'a>(&mut self, column: &'a TestColumn) -> Physical<'a> {
         let digits = match column.ty {
             Type::Decimal { digits, .. } => digits,
             Type::Boolean => return Physical::Bit,
+            Type::UInt64 => return Physical::Unsigned64,
+            Type::Int64 if column.values.iter().flatten().all(|value| u32::try_from(*value).is_ok()) && self.chance(2) => return Physical::Unsigned32,
             Type::Int64 | Type::TimestampNs | Type::TimestampTzNs(_) | Type::TimeNs => return Physical::Int64,
             Type::Text | Type::Json => return Physical::Text(&column.texts),
             Type::Timestamp | Type::TimestampTz(_) => {
@@ -474,6 +488,11 @@ impl Writer<'_> {
             Type::Text => self.random.pick(&[None, Some((0, 1)), Some((4, 4))]).map(|(older, newer)| (older, newer, Struct::new())),
             Type::Json => Some((19, 12, Struct::new())),
             Type::Boolean => None,
+            // Without that, they would be other numbers.
+            _ if physical.is_unsigned() => {
+                let bits = if physical == Physical::Unsigned32 { 32u8 } else { 64 };
+                Some((8 + bits.ilog2() as i64, 10, Struct::new().byte(1, bits).bool(2, false)))
+            }
             _ => self.integer(column),
         };
         if let Some((converted, logical, detail)) = meaning {
@@ -721,7 +740,14 @@ impl Writer<'_> {
 
         let mut statistics = Struct::new();
         let mut noted = String::new();
-        if let Some((min, max)) = bounds.filter(|_| has_old) {
+        // Older writers have compared them as if they had a sign, and nobody but us expects that.
+        let old_bounds = if physical.is_unsigned() {
+            let present = || values.iter().flatten().map(|value| (physical.stored(*value), *value));
+            present().min().zip(present().max()).map(|((_, min), (_, max))| (min, max)).filter(|_| self.exotic)
+        } else {
+            bounds
+        };
+        if let Some((min, max)) = old_bounds.filter(|_| has_old) {
             // It was never clear how to compare bytes for these, so they can be the wrong way around. DuckDB and
             // DataFusion trust them anyway.
             let (min, max) = if physical.is_integer() || physical == Physical::Bit || !self.exotic { (min, max) } else { (max, min) };

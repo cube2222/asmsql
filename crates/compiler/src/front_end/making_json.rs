@@ -30,7 +30,7 @@ pub fn to_json(value: Expr) -> Result<Expr> {
             let joined = Joined { separator: ConstantText::new(b","), null: Some(ConstantText::new(NULL)), in_brackets: true };
             lists::joined(values, joined).as_text(Type::Json)
         }
-        Type::Boolean | Type::Int32 | Type::Int64 | Type::Decimal { .. } | Type::LargeDecimal { .. } => types::cast(value, Type::Text)?.as_text(Type::Json),
+        Type::Boolean | Type::Int32 | Type::Int64 | Type::UInt64 | Type::Decimal { .. } | Type::LargeDecimal { .. } => types::cast(value, Type::Text)?.as_text(Type::Json),
     })
 }
 

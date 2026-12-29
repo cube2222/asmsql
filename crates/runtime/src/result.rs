@@ -1,7 +1,7 @@
 //! Results of queries.
 
 use crate::{JoinedRows, Note, Result, Type, Zone, kernels::Compiled, limit::QueryMemory, text::Texts};
-use compiler::{ColumnType, ConstantText, Expr, IntervalKind, OutputColumn, Text, intervals, large, lists::{List, write_list}, parts_of_interval, write_interval, write_value};
+use compiler::{ColumnType, ConstantText, Expr, IntervalKind, OutputColumn, Text, intervals, large, lists::{List, write_list}, parts_of_interval, unsigned, write_interval, write_value};
 use std::{any::Any, fmt, ops::Range, sync::Arc};
 
 #[derive(Debug)]
@@ -207,6 +207,7 @@ impl Rows {
 pub enum Value<'a> {
     Boolean(bool),
     Integer(i64),
+    Unsigned(u64),
     /// Days since 1970-01-01.
     Date(i64),
     /// Microseconds since then.
@@ -247,6 +248,7 @@ impl<'a> Value<'a> {
         match ty {
             Type::Boolean => Value::Boolean(number == 1),
             Type::Int32 | Type::Int64 => Value::Integer(number),
+            Type::UInt64 => Value::Unsigned(unsigned(number)),
             Type::Date => Value::Date(number),
             Type::Timestamp => Value::Timestamp(number),
             Type::TimestampNs => Value::TimestampNs(number),
@@ -269,6 +271,7 @@ impl fmt::Display for Value<'_> {
         let (number, ty) = match *self {
             Value::Boolean(value) => (value as i64, Type::Boolean),
             Value::Integer(value) => (value, Type::Int64),
+            Value::Unsigned(value) => return write!(f, "{value}"),
             Value::Date(days) => (days, Type::Date),
             Value::Timestamp(micros) => (micros, Type::Timestamp),
             Value::TimestampNs(nanos) => (nanos, Type::TimestampNs),

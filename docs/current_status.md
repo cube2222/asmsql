@@ -16,7 +16,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 The machine has 8 cores and 32 GB since 2026-12-28.
 
-**Running now:** [`COPY TO`](workdocs/copy-to.md) (step 12), [unsigned integers](workdocs/unsigned-integers.md) and kernels for [large decimals](workdocs/large-decimals.md) (step 11), and the last gaps for JSON (step 10). After that come [more kinds of files](workdocs/more-files.md).
+**Running now:** Parquet for [`COPY TO`](workdocs/copy-to.md) (step 12), [`STRUCT` and `MAP`](workdocs/struct-and-map.md) and kernels for [large decimals](workdocs/large-decimals.md) (step 11), and the last gaps for JSON (step 10). After that come [more kinds of files](workdocs/more-files.md).
 
 **Features come first again.** (Kuba, 2026-12-29) What failed or was far too slow in Kuba's benchmark on 32 cores, with TPC-H and TPC-DS at scale factor 100, is done. What's left of it is only about speed, and waits for step 13. The next run is on 2026-12-29 at about 21:30 UTC or later.
 
@@ -60,7 +60,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
     - Conveniences are done: names from the same `SELECT`, `SELECT * EXCLUDE`, `COLUMNS`, `GROUP BY ALL`, `generate_series`, `filename`, several statements in one call, views, `DESCRIBE`, and `EXPLAIN` in words.
     - Joins by time are done: as-of joins, periods that overlap, and totals for each point in time, such as how many sessions were active in each minute. All of them also work by text. In our measurements, most took between a quarter and a fiftieth of DuckDB's CPU time. They're in our benchmark as `periods`. What's left is in the [notes on joins](research/20261228-joins-and-subqueries.md).
     - JSON: `unnest` for arrays, paths with wildcards, making JSON, whole rows, and what people from PostgreSQL write, such as `jsonb_to_recordset` and `@>`. Being built: changing values, and `ARRAY(SELECT ...)`. Reading each array [only once](workdocs/json-arrays.md) waits for step 13.
-11. **The missing types:** first [unsigned integers](workdocs/unsigned-integers.md) (Kuba), which `hash` returns in DuckDB as well, then the [rest of the large decimals](workdocs/large-decimals.md), which are kernels for calculations with them, and Parquet columns with more than 18 digits, then [`STRUCT` and `MAP`](workdocs/struct-and-map.md), and [functions over lists](workdocs/list-functions.md), also with functions in them, such as `list_transform`.
+11. **The missing types:** unsigned and small integers and operators for bits are done. (Kuba) Then the [rest of the large decimals](workdocs/large-decimals.md), which are kernels for calculations with them, and Parquet columns with more than 18 digits, then [`STRUCT` and `MAP`](workdocs/struct-and-map.md), and [functions over lists](workdocs/list-functions.md), also with functions in them, such as `list_transform`.
 
     **Then look for more differences where all other engines agree, and we do something else,** and fix them. (Kuba) Decimals with more than 18 digits are one that we only found through a benchmark. In [our notes](sql-semantics.md), there are only five others, where we just support more. So it's about what nobody has tried yet:
     - All functions, operators, casts and aggregates, with values at their limits: the largest and smallest numbers of each type, many digits, null, `NaN`, empty texts, lists and tables, and dates far away.

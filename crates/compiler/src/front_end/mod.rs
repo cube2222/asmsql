@@ -9,6 +9,7 @@ mod depth;
 mod expression;
 mod formats;
 mod grouping;
+mod integers;
 mod intervals;
 mod json;
 mod json_table;
@@ -29,6 +30,7 @@ mod subqueries;
 mod tables;
 mod types;
 mod unnest;
+mod unsigned;
 mod values;
 mod walk;
 mod windows;
@@ -1500,7 +1502,7 @@ mod tests {
             "select max(cast(large as date)) from ints",
             "select sum(a) from ints where d > 1e0",
             "select sum(a) from ints where (a > 1) = 1e0",
-            "select sum(a + 9223372036854775808) from ints",
+            "select sum(a + 18446744073709551616) from ints",
             "select sum(a + 0.0000000000000000000000000000000000000001) from ints",
             "select sum(a) from ints where a < 0.0000000000000000000000000000000000000001",
             "select sum(a + (a > 1)) from ints",
@@ -1508,7 +1510,7 @@ mod tests {
             "select max(a - d) from ints",
             "select max(-d) from ints",
             "select max(cast(cast(a as decimal(38, 20)) as int)) from ints",
-            "select max(cast(a as smallint)) from ints",
+            "select max(cast(a as bit(3))) from ints",
             "select max(cast(a as decimal(39, 0))) from ints",
             "select max(try_cast(d as double)) from ints",
             "select max(a + 'text') from ints",

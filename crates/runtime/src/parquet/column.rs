@@ -15,7 +15,7 @@ use crate::{
     limit::{Buffer, ReadMemory},
     sink::BATCH,
 };
-use compiler::{ColumnBatch, Decoder, DeltaState, MAX_CODE_WIDTH, MAX_DECIMAL_BYTES, ROWS_PER_STEP, Text, TimeUnit, levels::PACKED_SLACK};
+use compiler::{ColumnBatch, Conversion, Decoder, DeltaState, MAX_CODE_WIDTH, MAX_DECIMAL_BYTES, ROWS_PER_STEP, Text, TimeUnit, levels::PACKED_SLACK};
 use std::{
     array::from_fn,
     ptr::{null, null_mut},
@@ -51,7 +51,7 @@ pub struct Buffers {
 pub struct ColumnReader<'a> {
     ty: ColumnType,
     physical: Physical,
-    unit: Option<TimeUnit>,
+    conversion: Option<Conversion>,
     optional: bool,
     /// The pages after `open`.
     pages: Pages<'a>,
@@ -165,7 +165,7 @@ struct OpenPage<'a> {
 }
 
 impl<'a> ColumnReader<'a> {
-    pub fn new(ty: ColumnType, physical: Physical, unit: Option<TimeUnit>, optional: bool, pages: Vec<Page<'a>>, buffers: &'a mut Buffers, memory: &'a ReadMemory<'a>) -> Self {
+    pub fn new(ty: ColumnType, physical: Physical, conversion: Option<Conversion>, optional: bool, pages: Vec<Page<'a>>, buffers: &'a mut Buffers, memory: &'a ReadMemory<'a>) -> Self {
         let Buffers { dictionary_page, dictionary, levels, page, ahead, split, strings, stored, values, expanded, valid, positions, picked, picked_valid } = buffers;
         let values = aligned(values, (BATCH + 8) * 8 + PADDING);
         let expanded = aligned(expanded, BATCH * 8 + PADDING);
@@ -178,7 +178,7 @@ impl<'a> ColumnReader<'a> {
             ty,
             physical,
             // This one is always converted right away.
-            unit: unit.filter(|unit| *unit != TimeUnit::Julian),
+            conversion: conversion.filter(|conversion| *conversion != Conversion::Time(TimeUnit::Julian)),
             optional,
             pages,
             open: None,
@@ -318,10 +318,10 @@ impl<'a> ColumnReader<'a> {
             done += n;
             present += count;
         }
-        if let Some(unit) = self.unit
+        if let Some(conversion) = self.conversion
             && present > 0
         {
-            unsafe { decode(Decoder::Timestamps(unit))(start, present.div_ceil(8), null_mut(), self.values.as_mut_ptr()) };
+            unsafe { decode(Decoder::Convert(conversion))(start, present.div_ceil(8), null_mut(), self.values.as_mut_ptr()) };
             start = self.values.as_ptr();
         }
         if present == rows {
@@ -395,11 +395,11 @@ impl<'a> ColumnReader<'a> {
             done += n;
             present += positions.len();
         }
-        if let Some(unit) = self.unit
+        if let Some(conversion) = self.conversion
             && present > 0
         {
             let picked = self.picked.as_mut_ptr();
-            unsafe { decode(Decoder::Timestamps(unit))(picked, present.div_ceil(8), null_mut(), picked) };
+            unsafe { decode(Decoder::Convert(conversion))(picked, present.div_ceil(8), null_mut(), picked) };
         }
         if present == wanted.len() {
             return Some(ColumnBatch { values: self.picked.as_ptr(), valid: std::ptr::null() });
@@ -917,7 +917,7 @@ fn convert(physical: Physical, content: &mut Content, ty: ColumnType, count: usi
         Physical::Bit => unreachable!("these are packed runs"),
         Physical::Int32 => (Decoder::Widen, 4),
         Physical::Int64 => (Decoder::Narrow, 8),
-        Physical::Int96 => (Decoder::Timestamps(TimeUnit::Julian), 12),
+        Physical::Int96 => (Decoder::Convert(Conversion::Time(TimeUnit::Julian)), 12),
         Physical::FixedBytes(size) => (Decoder::BigEndian { ty, bytes: size.min(MAX_DECIMAL_BYTES) }, size),
         Physical::Bytes => {
             for value in out.chunks_exact_mut(ty.width()).take(count) {

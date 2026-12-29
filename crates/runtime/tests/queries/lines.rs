@@ -173,7 +173,9 @@ fn compare(rows: usize, per_column: usize, pieces: &[usize]) {
             let schema = table.schema();
             let found: Vec<_> = schema.names.into_iter().zip(&schema.facts.columns).map(|(name, column)| (name, column.ty)).collect();
             for column in &columns {
-                let ty = if column.ty == Type::Int32 { Type::Int64 } else { column.ty };
+                // Those without a sign are only another type if they need it. What's stored for them is 2^63 smaller.
+                let is_small = column.ty == Type::UInt64 && column.values.iter().flatten().all(|number| *number < 0);
+                let ty = if column.ty == Type::Int32 || is_small { Type::Int64 } else { column.ty };
                 assert!(found.contains(&(column.name.clone(), ty)), "{} should be {ty} in {format:?}: {found:?}", column.name);
             }
             assert!(schema.facts.most_rows >= rows);

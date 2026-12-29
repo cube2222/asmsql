@@ -210,6 +210,24 @@ struct Metadata<'a> {
     dictionary: Option<usize>,
     statistics: Option<Struct>,
     filter: Option<Vec<u8>>,
+    index: Option<Index>,
+}
+
+/// Where the data pages of a column are.
+struct PagePlace {
+    start: usize,
+    len: usize,
+    /// Its values and nulls among those of the column.
+    entries: Range<usize>,
+    /// The first row in its row group.
+    first_row: usize,
+}
+
+/// What a file says about these pages.
+struct Index {
+    /// Their smallest and largest values. Not all files have them.
+    bounds: Option<Vec<u8>>,
+    places: Vec<u8>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -841,10 +859,12 @@ impl Writer<'_> {
         let versions = *self.random.pick(&VERSIONS);
         let entries = start_of(rows.start)..start_of(rows.end);
         // Only older pages can end within a row.
-        let pages = if levels.most[0] > 0 && versions == [DATA_PAGE] && self.chance(2) {
-            self.split(entries.clone(), 100)
+        let (pages, first_rows) = if levels.most[0] > 0 && versions == [DATA_PAGE] && self.chance(2) {
+            (self.split(entries.clone(), 100), None)
         } else {
-            self.split(rows, 100).into_iter().map(|rows| start_of(rows.start)..start_of(rows.end)).collect()
+            let pages = self.split(rows.clone(), 100);
+            let first_rows: Vec<usize> = pages.iter().map(|page| page.start - rows.start).collect();
+            (pages.into_iter().map(|rows| start_of(rows.start)..start_of(rows.end)).collect(), Some(first_rows))
         };
         let dictionary = encodings.contains(&RLE_DICTIONARY).then(|| {
             // The writer can give up on it after some pages.
@@ -870,12 +890,11 @@ impl Writer<'_> {
             self.dictionary_page(dictionary, &chunk);
         }
         // Row groups without pages can have an offset that doesn't point to anything.
-        let mut first_page = 0;
+        let mut places: Vec<PagePlace> = vec![];
         for (i, page) in pages.iter().enumerate() {
-            if i == 0 {
-                first_page = self.bytes.len();
-            }
+            let start = self.bytes.len();
             self.data_page(&column.values[page.clone()], page.clone(), &chunk);
+            places.push(PagePlace { start, len: self.bytes.len() - start, entries: page.clone(), first_row: first_rows.as_ref().map_or(0, |rows| rows[i]) });
             // Not before the first page, because that's where readers start.
             if self.chance(20) {
                 self.skipped_page();
@@ -888,7 +907,53 @@ impl Writer<'_> {
         };
         let values = &column.values[entries.clone()];
         let (statistics, filter) = (self.statistics(values, column.ty, physical), self.filter(values, physical));
-        self.metadata(Metadata { ty: physical.number(), path, codec: codec as i64, values: entries.len(), start, first_page, dictionary, statistics, filter })
+        let index = if first_rows.is_some() && self.chance(2) { Some(self.index(column, &places, physical)) } else { None };
+        let first_page = places.first().map_or(0, |place| place.start);
+        self.metadata(Metadata { ty: physical.number(), path, codec: codec as i64, values: entries.len(), start, first_page, dictionary, statistics, filter, index })
+    }
+
+    /// The bounds don't have to be exact, and which one is the larger one doesn't mean anything if nobody knows how to compare the values.
+    fn index(&mut self, column: &TestColumn, pages: &[PagePlace], physical: Physical) -> Index {
+        let place = |page: &PagePlace, changes: &mut Changes| {
+            let (start, len) = (changes.apply(Number::PageStart, page.start as i64), changes.apply(Number::PageLen, page.len as i64));
+            Struct::new().i64(1, start).i32(2, len).i64(3, changes.apply(Number::FirstRow, page.first_row as i64))
+        };
+        let places = pages.iter().map(|page| place(page, self.changes)).collect();
+        let places = self.structs(Number::IndexedPages, places);
+        let mut places = Struct::new().field(1, LIST, &places);
+        if self.chance(4) {
+            places = places.list(2, I64, pages.iter().map(|_| zigzag(100)).collect());
+        }
+        let has_bounds = !self.chance(4);
+        note!(self, "      index with{} bounds", if has_bounds { "" } else { "out" });
+        let bounds = has_bounds.then(|| {
+            let (mut are_empty, mut smallest, mut largest, mut nulls) = (vec![], vec![], vec![], vec![]);
+            for page in pages {
+                let values = &column.values[page.entries.clone()];
+                let (min, max) = match physical.bounds(values) {
+                    Some((min, max)) => {
+                        let [min, max] = [min, max].map(|value| self.bound(Number::PageBound, value, physical));
+                        let is_loose = self.chance(3);
+                        self.bounds(min, max, is_loose, column.ty, physical)
+                    }
+                    None => (vec![], vec![]),
+                };
+                let is_empty = values.iter().all(Option::is_none);
+                are_empty.push(vec![if self.changes.apply(Number::HasOnlyNulls, is_empty as i64) == 1 { 1 } else { 2 }]);
+                smallest.push(binary(&min));
+                largest.push(binary(&max));
+                nulls.push(zigzag(self.changes.apply(Number::PageNulls, values.iter().filter(|value| value.is_none()).count() as i64)));
+            }
+            let mut bounds = Struct::new();
+            for (id, kind, items) in [(1, 1, are_empty), (2, BINARY, smallest), (3, BINARY, largest)] {
+                let len = self.changes.apply(Number::IndexedPages, items.len() as i64);
+                bounds = bounds.field(id, LIST, &list(len as usize, kind, items));
+            }
+            // That they have no order is always right.
+            bounds = bounds.i32(4, 0);
+            if self.chance(2) { bounds.list(5, I64, nulls) } else { bounds }.end()
+        });
+        Index { bounds, places: self.extended(places).end() }
     }
 
     fn other_chunk(&mut self, leaf: &Leaf, rows: usize) -> Struct {
@@ -902,7 +967,7 @@ impl Writer<'_> {
         }
         let header = Struct::new().i32(1, rows as i64).i32(2, PLAIN).i32(3, RLE).i32(4, RLE);
         self.page(DATA_PAGE, 5, header, levels.len(), &levels);
-        self.metadata(Metadata { ty: leaf.ty, path: &leaf.path, codec: 0, values: rows, start, first_page: start, dictionary: None, statistics: None, filter: None })
+        self.metadata(Metadata { ty: leaf.ty, path: &leaf.path, codec: 0, values: rows, start, first_page: start, dictionary: None, statistics: None, filter: None, index: None })
     }
 
     /// A Bloom filter with any number of blocks, for what files can have one. Many of them are so small that other values seem to be there as well.
@@ -957,7 +1022,37 @@ impl Writer<'_> {
             self.bytes.extend(filter);
         }
         let metadata = self.extended(metadata);
-        Struct::new().i64(2, 0).structure(3, metadata)
+        let mut all = Struct::new().i64(2, 0).structure(3, metadata);
+        if let Some(Index { bounds, places }) = chunk.index {
+            for (id, part) in [(4, Some(places)), (6, bounds)].into_iter().filter_map(|(id, part)| Some((id, part?))) {
+                all = all.i64(id, self.changes.apply(Number::IndexStart, self.bytes.len() as i64)).i32(id + 1, self.changes.apply(Number::IndexLen, part.len() as i64));
+                self.bytes.extend(part);
+            }
+        }
+        all
+    }
+
+    /// One of the bounds of some values, as a number.
+    fn bound(&mut self, number: Number, value: i64, physical: Physical) -> i64 {
+        let bound = self.changes.apply(number, value);
+        if let Physical::Text(texts) = physical { bound.rem_euclid(texts.len() as i64) } else { bound }
+    }
+
+    /// Both of them, as a file has them.
+    fn bounds(&mut self, min: i64, max: i64, are_loose: bool, ty: Type, physical: Physical) -> (Vec<u8>, Vec<u8>) {
+        let encode = |value: i64| physical.encode(value);
+        match physical {
+            // These have no order, so files shouldn't have any bounds, and readers can't use them.
+            Physical::Interval => (encode(max), encode(min)),
+            _ if !are_loose => (encode(min), encode(max)),
+            Physical::Text(_) => self.shortened(encode(min), encode(max)),
+            _ => {
+                // The type is one with more bits.
+                let limits = if physical == Physical::Unsigned32 { (0, u32::MAX as i64) } else { limits(ty) };
+                let (loose, (lowest, highest)) = (self.random.below(1000) as i64, limits);
+                (encode(min.saturating_sub(loose).max(lowest)), encode(max.saturating_add(loose).min(highest)))
+            }
+        }
     }
 
     /// Any part of the statistics can be missing, and bounds don't have to be exact.
@@ -970,11 +1065,7 @@ impl Writer<'_> {
         let [has_nulls, has_max, has_min] = [(); 3].map(|()| all || self.chance(2));
         let [has_old, has_max, has_min] = [old || self.chance(2), has_max && !old, has_min && !old];
         let nulls = self.changes.apply(Number::Nulls, values.iter().filter(|v| v.is_none()).count() as i64);
-        let mut bound = |bound| {
-            let bound = self.changes.apply(Number::Bound, bound);
-            if let Physical::Text(texts) = physical { bound.rem_euclid(texts.len() as i64) } else { bound }
-        };
-        let bounds = physical.bounds(values).map(|(min, max)| (bound(min), bound(max)));
+        let bounds = physical.bounds(values).map(|(min, max)| (self.bound(Number::Bound, min, physical), self.bound(Number::Bound, max, physical)));
         let encode = |value: i64| physical.encode(value);
 
         let mut statistics = Struct::new();
@@ -999,18 +1090,7 @@ impl Writer<'_> {
         }
         if let Some((min, max)) = bounds {
             let is_loose = self.chance(3);
-            let (min, max) = match physical {
-                // These have no order, so files shouldn't have any bounds, and readers can't use them.
-                Physical::Interval => (encode(max), encode(min)),
-                _ if !is_loose => (encode(min), encode(max)),
-                Physical::Text(_) => self.shortened(encode(min), encode(max)),
-                _ => {
-                    // The type is one with more bits.
-                    let limits = if physical == Physical::Unsigned32 { (0, u32::MAX as i64) } else { limits(ty) };
-                    let (loose, (lowest, highest)) = (self.random.below(1000) as i64, limits);
-                    (encode(min.saturating_sub(loose).max(lowest)), encode(max.saturating_add(loose).min(highest)))
-                }
-            };
+            let (min, max) = self.bounds(min, max, is_loose, ty, physical);
             if has_max {
                 write!(noted, " max {}", max.escape_ascii()).unwrap();
                 statistics = statistics.binary(5, &max);

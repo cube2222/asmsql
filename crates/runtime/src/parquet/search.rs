@@ -72,18 +72,18 @@ enum Wanted {
 
 /// How often asking about a row group has helped.
 #[derive(Default)]
-struct Success {
+pub struct Success {
     asked: AtomicUsize,
     left_out: AtomicUsize,
 }
 
 impl Success {
-    fn is_worth_it(&self) -> bool {
+    pub fn is_worth_it(&self) -> bool {
         let asked = self.asked.load(Relaxed);
         asked < TRIES || self.left_out.load(Relaxed) * LEAST_SUCCESS >= asked
     }
 
-    fn count(&self, is_left_out: bool) {
+    pub fn count(&self, is_left_out: bool) {
         self.asked.fetch_add(1, Relaxed);
         self.left_out.fetch_add(is_left_out as usize, Relaxed);
     }

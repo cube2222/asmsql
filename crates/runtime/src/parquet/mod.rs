@@ -2,6 +2,7 @@
 
 mod column;
 pub mod content;
+mod index;
 mod lists;
 mod metadata;
 mod pages;
@@ -16,7 +17,7 @@ mod wide;
 use crate::{
     Bounds, Column, Error, Facts, Result, Schema, Type, Zone,
     batch::{Columns, ListValues, TextKernels, stored_columns},
-    bound::{Bound, Start, TextBound},
+    bound::{Bound, Start},
     broken::{reading, require},
     chosen::ChosenRows,
     extremes::Extremes,
@@ -30,15 +31,15 @@ use crate::{
 use column::{Buffers as ColumnBuffers, ColumnReader};
 use compiler::{BestFirst, ColumnBatch, ColumnType, Condition, Conversion, ExtremeColumn, FirstKey, PipelineColumn, ROWS_PER_STEP, Scan, StructFields, UnsupportedColumn, grouped, lists::{ConstantItem, Needs, values_of}};
 use content::{PADDING, PageBuffer};
+use index::{PageFilter, Stretch};
 use lists::{ListBuffers, ListReader, Values};
 use metadata::{ColumnContent, FileColumn, HasLevels, Leaf, Metadata, Nesting, Page, Physical, Presence, RowGroup, TAIL, footer_len};
 use futures_util::{StreamExt, future, stream::{self, Stream}};
 use present::{PresentBuffers, PresentReader, PresentValues};
 pub use runs::bits_at;
 use runs::Definition;
-pub use search::Searches;
+use search::Searches;
 use std::{
-    cmp::Reverse,
     collections::{BTreeMap, BTreeSet, HashSet},
     fmt,
     ops::Range,
@@ -81,23 +82,43 @@ const MOST_AT_ONCE: usize = 3 << 20;
 pub struct SkipOptions {
     pub filters: bool,
     pub dictionaries: bool,
+    pub indexes: bool,
 }
 
 impl Default for SkipOptions {
     fn default() -> Self {
-        SkipOptions { filters: true, dictionaries: true }
+        SkipOptions { filters: true, dictionaries: true, indexes: true }
     }
 }
 
 impl SkipOptions {
     /// What [`SkipOptions::without`] knows.
-    pub const NAMES: [&str; 2] = ["asking Bloom filters", "asking dictionaries"];
+    pub const NAMES: [&str; 3] = ["asking Bloom filters", "asking dictionaries", "reading page indexes"];
 
     /// Leaves out one of them. Returns whether there's one with this name.
     pub fn without(&mut self, name: &str) -> bool {
         let Some(number) = Self::NAMES.iter().position(|other| *other == name) else { return false };
-        *[&mut self.filters, &mut self.dictionaries][number] = false;
+        *[&mut self.filters, &mut self.dictionaries, &mut self.indexes][number] = false;
         true
+    }
+}
+
+/// How a scan finds out what it doesn't have to read.
+#[derive(Clone, Default)]
+pub(crate) struct Skipping {
+    searches: Option<Arc<Searches>>,
+    pages: Option<Arc<PageFilter>>,
+}
+
+impl Skipping {
+    pub fn new(table: &ParquetTable, scan: &Scan, options: SkipOptions) -> Self {
+        Skipping { searches: Searches::new(table, scan, options).map(Arc::new), pages: options.indexes.then(|| PageFilter::new(table, scan)).flatten().map(Arc::new) }
+    }
+
+    /// For the record of a statement: what it has found out.
+    pub fn results(&self) -> impl Iterator<Item = String> {
+        let of_searches = self.searches.as_ref().and_then(|searches| searches.result());
+        of_searches.into_iter().chain(self.pages.as_ref().and_then(|pages| pages.result()))
     }
 }
 
@@ -475,7 +496,7 @@ impl ParquetTable {
     }
 
     /// The same morsels, but without the data of those whose Bloom filters say that no row can pass.
-    pub(crate) fn asking_filters(&self, morsels: Vec<(Morsel, Fetch)>, searches: Option<Arc<Searches>>) -> impl Stream<Item = (Morsel, Fetch)> + Send + 'static + use<> {
+    pub(crate) fn asking_filters(&self, morsels: Vec<(Morsel, Fetch)>, Skipping { searches, .. }: Skipping) -> impl Stream<Item = (Morsel, Fetch)> + Send + 'static + use<> {
         let Some(searches) = searches else { return stream::iter(morsels).left_stream() };
         let table = self.clone();
         let ask = move |(morsel, fetch): (Morsel, Fetch)| {
@@ -642,42 +663,26 @@ impl ParquetTable {
         for (morsel, fetch) in &mut *morsels {
             let metadata = &self.files[morsel.file].metadata;
             let group = &metadata.row_groups[morsel.row_group];
-            let start = |(word, text): (u64, Option<&[u8]>)| Start { word, text: text.map(|text| text.into()) };
-            let ends = match column {
+            let [least, most] = match column {
                 Some(TableColumn { ty, files, .. }) => {
                     let in_file = &files[morsel.file];
-                    let nullable = in_file.can_have_nulls(group);
-                    if key.text.is_some() {
-                        key.first_texts(metadata.texts(group, in_file.leaf()), nullable).map(start)
-                    } else {
-                        let (least, most) = key.first_words(in_file.values(group, *ty), nullable).unwrap_or((u64::MAX, u64::MAX));
-                        [least, most].map(|word| Start { word, text: None })
-                    }
+                    ends_by(key, || in_file.values(group, *ty), || metadata.texts(group, in_file.leaf()), in_file.can_have_nulls(group))
                 }
                 None => self.file_columns.first_by(morsel.file, key).map(start),
             };
-            let [least, most] = ends;
             morsel.least.push(least.clone());
             fetch.least.push(least);
             largest.push((most, group.rows));
         }
-        // Without a string, the smallest one could be anything, and so could the largest.
-        let text = |start: &Start| start.text.clone().map(|text| if descending { (None, Some(Reverse(text))) } else { (Some(text), None) });
-        morsels.sort_by_cached_key(|(Morsel { least, .. }, _)| least.last().map(|least| (least.word, text(least))));
-        largest.sort_by_cached_key(|(most, _)| (most.word, most.text.is_none(), text(most)));
-        let mut rows = 0;
-        let enough = largest.into_iter().find(|(_, more)| {
-            rows += more;
-            rows >= needed
-        });
-        enough.map_or(Bound::NONE, |(Start { word, text }, _)| Bound { word, text: text.map(|text| TextBound { text, descending, included: true }) })
+        morsels.sort_by_cached_key(|(Morsel { least, .. }, _)| least.last().map(|least| (least.word, least.text_in_order(descending))));
+        Bound::of_enough(largest, needed, descending)
     }
 
     pub(crate) fn run(
         &self,
         morsel: Morsel,
         chosen: Option<&ChosenRows>,
-        searches: Option<&Searches>,
+        Skipping { searches, pages: page_filter }: &Skipping,
         data: &Fetched,
         columns: &TextKernels,
         buffers: &mut Vec<Buffers>,
@@ -699,13 +704,23 @@ impl ParquetTable {
         }
         let file = &self.files[morsel.file];
         let row_group = &file.metadata.row_groups[morsel.row_group];
+        let read = |range: &Range<u64>| file.storage.cached(range.clone(), 0);
+        let selected = match &morsel.places {
+            Some(places) => Some(places.iter().cloned().map(Stretch::from).collect()),
+            None => page_filter.as_ref().and_then(|pages| pages.select(self, morsel.file, row_group, stop, read)),
+        };
+        let stretches = selected.unwrap_or_else(|| vec![Stretch::from(0..row_group.rows)]);
+        if stretches.is_empty() {
+            leave_out(sink);
+            return Ok(());
+        }
         let wanted = self.stored_columns(columns.columns);
         buffers.resize_with(wanted.len(), Buffers::default);
         let (leaves, places) = self.leaves(&wanted, morsel.file);
         // Before anything is read, their dictionaries may say that it isn't necessary.
         let mut searched: BTreeMap<usize, Vec<Page>> = BTreeMap::new();
         for (((number, _), range), buffers) in wanted.iter().zip(&places).zip(&mut *buffers) {
-            let Some(searches) = searches.filter(|searches| searches.is_about(*number)) else { continue };
+            let Some(searches) = searches.as_ref().filter(|searches| searches.is_about(*number)) else { continue };
             let column = &self.columns[*number];
             let InFile::Values { physical, conversion, level, nesting: None, .. } = &column.files[morsel.file] else { continue };
             let has = HasLevels { repetition: false, definition: *level > 0 };
@@ -786,27 +801,35 @@ impl ParquetTable {
         let mut batch = RowGroupBatch { readers, places, of_file: OfFile::new(columns, &self.file_columns, morsel.file), numbers, start: 0, rows: 0 };
         let mut chosen = chosen.map(|chosen| chosen.of_morsel(morsel.place, columns.columns));
         sink.start_morsel(morsel.number);
-        let mut run = |place: Range<usize>| -> Result<()> {
-            for start in place.clone().step_by(BATCH) {
-                if is_done() {
+        for Stretch { rows: all, least } in stretches {
+            for start in all.clone().step_by(BATCH) {
+                if is_done() || !stop.is_needed(&least) {
                     break;
                 }
-                let rows = BATCH.min(place.end - start);
+                let rows = BATCH.min(all.end - start);
                 batch.start(start, rows);
                 match &mut chosen {
                     Some(chosen) => unsafe { chosen.batch(start..start + rows, &mut batch, sink)? },
                     None => unsafe { sink.batch(&mut batch, rows)? },
                 }
             }
-            Ok(())
-        };
-        match &morsel.places {
-            None => run(0..row_group.rows)?,
-            Some(places) => places.iter().cloned().try_for_each(run)?,
         }
         sink.end_morsel();
         Ok(())
     }
+}
+
+/// The first and the last start that rows can have by a key, given the smallest and largest value of its column, as a number or as text, and whether it can be null.
+fn ends_by<'t>(key: &FirstKey, values: impl FnOnce() -> Option<(i64, i64)>, texts: impl FnOnce() -> Option<[Option<&'t [u8]>; 2]>, nullable: bool) -> [Start; 2] {
+    if key.text.is_some() {
+        return key.first_texts(texts(), nullable).map(start);
+    }
+    let (least, most) = key.first_words(values(), nullable).unwrap_or((u64::MAX, u64::MAX));
+    [least, most].map(|word| Start { word, text: None })
+}
+
+fn start((word, text): (u64, Option<&[u8]>)) -> Start {
+    Start { word, text: text.map(|text| text.into()) }
 }
 
 struct Reader<'a> {

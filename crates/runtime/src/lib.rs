@@ -85,7 +85,7 @@ use find::Opened;
 use futures_util::stream;
 use limit::{QueryMemory, ReadMemory};
 use lines::Streams;
-use parquet::Searches;
+use parquet::Skipping;
 use program::{Execution, Notes};
 use progression::ProgressionTable;
 use record::Record;
@@ -602,7 +602,7 @@ impl Engine {
         let (sender, ready) = crossbeam_channel::unbounded();
         let (mut fetching, mut counted) = (None, None);
         let kernels = &TextKernels::new(columns, memory);
-        let (lines, mut threads, mut searches) = (OnceLock::new(), self.options.threads, None);
+        let (lines, mut threads, mut skipping) = (OnceLock::new(), self.options.threads, Skipping::default());
         // Large compressed files get threads of their own.
         let (mut streams, mut of_streams) = (None, None);
         // With many columns, all threads together can need more than a small limit allows. Half of it is for the rest of the query.
@@ -653,8 +653,8 @@ impl Engine {
                 let budget = Budget::new(start, self.options.memory - table.in_memory());
                 counted = best.map(|_| (budget.clone(), morsels.len()));
                 // A sample shouldn't have only the parts that have a match, and with chosen rows, everything is known.
-                searches = if part == Part::All && chosen.is_none() { Searches::new(table, scan, self.options.skip).map(Arc::new) } else { None };
-                let morsels = table.asking_filters(morsels, searches.clone());
+                skipping = if part == Part::All && chosen.is_none() { Skipping::new(table, scan, self.options.skip) } else { Skipping::default() };
+                let morsels = table.asking_filters(morsels, skipping.clone());
                 let fetch = schedule::fetch_all(morsels, Morsel::Parquet, sender, budget, pool, stop.clone());
                 fetching = Some(self.io.spawn(fetch));
             }
@@ -703,7 +703,7 @@ impl Engine {
         let work = |(sink, buffers, memory): &mut (S, ColumnBuffers, ReadMemory), morsel| match (table, morsel) {
             (Table::Memory(table), Morsel::Memory(number, rows)) => table.run((number, rows), chosen, kernels, sink, stop),
             (Table::Progression(table), Morsel::Progression(number, rows)) => table.run((number, rows), kernels, sink, stop),
-            (Table::Parquet(table), Morsel::Parquet(morsel, data)) => table.run(morsel, chosen, searches.as_deref(), &data, kernels, &mut buffers.parquet, memory, sink, stop),
+            (Table::Parquet(table), Morsel::Parquet(morsel, data)) => table.run(morsel, chosen, &skipping, &data, kernels, &mut buffers.parquet, memory, sink, stop),
             (Table::Lines(_), Morsel::Lines(morsel, data)) => {
                 let lines = lines.get().expect("the scan has started");
                 lines.run(morsel, data, &mut buffers.lines, memory, sink, stop)
@@ -726,9 +726,7 @@ impl Engine {
         if let Some((budget, all)) = counted.filter(|(budget, all)| budget.reads() < *all) {
             stop.note(|| format!("{} of {all} row groups were read, because the others have nothing that comes early enough", budget.reads()));
         }
-        if let Some(result) = searches.and_then(|searches| searches.result()) {
-            stop.note(|| result);
-        }
+        skipping.results().for_each(|result| stop.note(|| result));
         let (sinks, mut buffers): (Vec<S>, Vec<_>) = workers?.into_iter().map(|(sink, buffers, _)| (sink, buffers)).unzip();
         self.column_buffers.lock().unwrap().append(&mut buffers);
         Ok(sinks)

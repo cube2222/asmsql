@@ -115,12 +115,11 @@ fn bloom_filters() {
     check_with_pyarrow(&[&path]);
     // We ask them as well, and dictionaries, if there's one.
     let ruled_out = |skip: SkipOptions, condition: &str| {
-        let engine = Engine::new(Options { record: true, skip, ..options() });
-        let result = engine.query(&format!("SELECT i FROM '{}' WHERE {condition}", path.display())).unwrap();
-        let record: Vec<String> = result.record.iter().map(|note| note.text.clone()).filter(|text| text.contains("ruled out")).collect();
-        (cells(&result).len(), record.join(""))
+        let (rows, record) = ruled_out(skip, &format!("SELECT i FROM '{}' WHERE {condition}", path.display()));
+        (rows.len(), record)
     };
-    let (all, only_dictionaries) = (SkipOptions::default(), SkipOptions { filters: false, ..Default::default() });
+    let all = SkipOptions { indexes: false, ..Default::default() };
+    let only_dictionaries = SkipOptions { filters: false, ..all };
     // The smallest and largest values already say where this one is.
     let of_row = asked(&path, "SELECT different FROM '{}' WHERE i = 23456");
     let different = format!("different = {} AND id = md5('23456')", of_row.trim());
@@ -133,6 +132,50 @@ fn bloom_filters() {
     assert_eq!(ruled_out(only_dictionaries, "id = md5('23456')"), (1, String::new()));
     // The keys of a small table count as well.
     assert_eq!(ruled_out(all, "s.id IN (SELECT md5((-x)::VARCHAR) FROM (VALUES (5), (40000)) AS v (x))"), (2, "Bloom filters ruled out 3 of 5 row groups".into()));
+}
+
+/// The rows of a query, and what it could leave out.
+fn ruled_out(skip: SkipOptions, sql: &str) -> (Vec<Row>, String) {
+    let result = Engine::new(Options { record: true, skip, ..options() }).query(sql).unwrap();
+    let record: Vec<String> = result.record.iter().map(|note| note.text.clone()).filter(|text| text.contains("ruled out")).collect();
+    (cells(&result), record.join(", "))
+}
+
+/// Readers also leave out pages of single row groups, in all columns, if the smallest and largest values say that nobody needs them.
+#[test]
+fn page_indexes() {
+    let (mut engine, directory) = (engine(), Directory::new("copy-parquet-indexes"));
+    engine.add("t", MemoryTable::new(vec![("i".into(), MemoryColumn::int64(&(0..200_000).collect::<Vec<_>>()))]));
+    let path = directory.0.join("file.parquet");
+    // Pages have 20,480 rows, so there are five in each row group. The numbers of `mixed` are everywhere, and some pages of `some` only have nulls.
+    let rows = "SELECT i, 'user ' || lpad((i // 7)::VARCHAR, 6, '0') AS s, hash(i) % 1000 AS mixed, CASE WHEN i // 30000 % 2 = 0 THEN i / 4 END AS some, i::DECIMAL(30, 2) * 10000000000000000 AS large, [i, i + 1] AS l, {'n': -i, 'd': DATE '2020-01-01' + (i // 100)::INTEGER} AS st FROM t";
+    copy(&engine, rows, &path, "(ROW_GROUP_SIZE 100000)");
+    check_with_pyarrow(&[&path]);
+    for (sql, left_out) in [
+        ("SELECT * FROM x WHERE i = 23456", "79,520 of 100,000 rows"),
+        ("SELECT * FROM x WHERE i IN (100, 99999)", "61,440 of 100,000 rows"),
+        // Of these, only the range around both is known.
+        ("SELECT i, l, st.d FROM x WHERE i BETWEEN 20000 AND 20500 OR i BETWEEN 150000 AND 150010", "38,560 of 200,000 rows"),
+        ("SELECT count(*), sum(i), min(s) FROM x WHERE s >= 'user 001000' AND s < 'user 002000'", "79,520 of 100,000 rows"),
+        ("SELECT i, s, l FROM x WHERE some > 7000 AND some < 7010", "79,520 of 100,000 rows"),
+        ("SELECT count(*), sum(mixed) FROM x WHERE large >= 1900000000000000000000", "81,920 of 100,000 rows"),
+        ("SELECT count(*), max(len(l)) FROM x WHERE st.d = DATE '2020-02-01'", "79,520 of 100,000 rows"),
+        // Two conditions about different columns, which leave nothing.
+        ("SELECT * FROM x WHERE i < 1000 AND st.n < -50000", "100,000 of 100,000 rows"),
+        ("SELECT count(*), sum(i) FROM x WHERE mixed = 5 AND i < 200000", "0 of 200,000 rows"),
+        ("SELECT count(*), sum(x.i) FROM x JOIN (VALUES (3), (110000)) AS v (k) ON x.i = v.k", "159,040 of 200,000 rows"),
+        // Without a filter, the pages say right away which one has the first rows.
+        ("SELECT * FROM x ORDER BY i LIMIT 10", "79,520 of 100,000 rows"),
+        ("SELECT s, i FROM x ORDER BY s DESC, i LIMIT 10", "81,920 of 100,000 rows"),
+        ("SELECT i, st.n, some FROM x ORDER BY some DESC LIMIT 5", ""),
+    ] {
+        let sql = |table: &str| sql.replace("FROM x", &format!("FROM {table}")).replace("x.i", "i");
+        let from_file = sql(&format!("'{}'", path.display()));
+        let (ours, record) = ruled_out(SkipOptions::default(), &from_file);
+        let expected = cells(&engine.query(&sql(&format!("({rows}) AS x"))).unwrap());
+        assert!(ours == expected && ruled_out(SkipOptions { indexes: false, ..Default::default() }, &from_file).0 == expected, "{from_file}");
+        assert!(record.contains(left_out), "{from_file}: {record}");
+    }
 }
 
 /// Texts that aren't valid would make a file unreadable for others, so they are bytes there.

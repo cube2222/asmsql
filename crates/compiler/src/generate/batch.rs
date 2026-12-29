@@ -8,7 +8,7 @@ use super::{
     lanes::{Active, Calculator, Known, Lanes},
     pack,
 };
-use crate::{Bounds, Check, ColumnType, Loop, Pipeline, Step, Value, hash};
+use crate::{Bounds, Check, ColumnType, Loop, Pipeline, Step, Value, hash, Hashing};
 use backend::{BitRange, Builder, Cond, D, D2, Label, P, Q, S4, Val, Var, X};
 use std::{
     array::from_fn,
@@ -524,10 +524,10 @@ impl Generator<'_> {
                     });
                     (out, groups)
                 }
-                Step::Hash { out, of, mask } => {
+                Step::Hash { out, of, hashing } => {
                     let groups = from_fn(|g| {
                         let of: Vec<_> = of.iter().map(|(value, ty)| (values[value][g], *ty)).collect();
-                        Group { lanes: Lanes::Narrow(self.hash(&of, *mask)), valid: None }
+                        Group { lanes: Lanes::Narrow(self.hash(&of, *hashing)), valid: None }
                     });
                     (out, groups)
                 }
@@ -701,7 +701,7 @@ impl Generator<'_> {
     }
 
     /// The same as [`hash::hash`].
-    fn hash(&mut self, of: &[(Group, ColumnType)], mask: u32) -> Val<S4> {
+    fn hash(&mut self, of: &[(Group, ColumnType)], Hashing { seed, mask }: Hashing) -> Val<S4> {
         let mut words = vec![];
         for (group, ty) in of {
             let mut calculator = self.calculator();
@@ -717,7 +717,7 @@ impl Generator<'_> {
         }
         let f = &mut *self.f;
         let multiplier = f.constant::<S4>([hash::MULTIPLIER; 4]);
-        let mut mixed: Option<Val<S4>> = None;
+        let mut mixed: Option<Val<S4>> = (seed != 0).then(|| f.constant::<S4>([seed; 4]));
         for word in words {
             let input = mixed.map_or(word, |mixed| f.eor(mixed, word));
             let product = f.mul_4s(input, multiplier);

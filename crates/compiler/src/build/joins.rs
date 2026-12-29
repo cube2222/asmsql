@@ -177,7 +177,7 @@ impl Joins {
 
     /// The pipelines for the last stage. All others are finished, so it's known how many rows there can be.
     /// `can_run` says whether it may do without some pairs. With `by_row`, it's only up to the groups.
-    pub fn last_stage(&self, stage: &Stage, finished: &[Finished], hash_mask: u32, can_run: bool, by_row: Option<&ByRow>) -> Result<LastStage> {
+    pub fn last_stage(&self, stage: &Stage, finished: &[Finished], can_run: bool, by_row: Option<&ByRow>) -> Result<LastStage> {
         let own_facts = self.stage_facts(stage, finished);
         let mut table = self.scan_with_lookups(&own_facts, stage, finished, vec![]);
         let (matches, marks) = self.matches(&mut table, stage, finished);
@@ -194,9 +194,9 @@ impl Joins {
                 self.are_missing_for_rows_of(running, &mut facts);
                 let rows = facts.columns.iter_mut().zip(&self.columns).filter(|(_, of)| matches!(of, ColumnOf::Row(_)));
                 rows.for_each(|(column, _)| column.bounds.max = find(running.table, finished).rows.saturating_sub(1) as i64);
-                Pipelines::with_running(&plan_over(&running.rest, facts, std::iter::empty()), hash_mask, Some(RunningKey { key: running.key, descending }))
+                Pipelines::with_running(&plan_over(&running.rest, facts, std::iter::empty()), self.hashing, Some(RunningKey { key: running.key, descending }))
             }
-            None => Pipelines::new(&plan_over(by_row.map_or(&self.rest, |by_row| &by_row.groups), facts, left_for_the_end.iter().cloned()), hash_mask),
+            None => Pipelines::new(&plan_over(by_row.map_or(&self.rest, |by_row| &by_row.groups), facts, left_for_the_end.iter().cloned()), self.hashing),
         };
         let is_there = |column: &PipelineColumn, columns: &[PipelineColumn]| match self.columns.get(column.number) {
             Some(ColumnOf::Table(of)) if (*of != stage.table || stage.again) && !column.is_calculated(columns) => {
@@ -245,14 +245,14 @@ impl Joins {
     }
 
     /// The pipelines for what comes after the groups of the last stage, which are a table with these columns.
-    pub fn fetching(&self, by_row: &ByRow, groups: &Facts, finished: &[Finished], hash_mask: u32) -> Result<Fetching> {
+    pub fn fetching(&self, by_row: &ByRow, groups: &Facts, finished: &[Finished]) -> Result<Fetching> {
         let own = groups.columns.len();
         let fetched = by_row.fetched.iter().map(|(table, number)| {
             let known = find(*table, finished).columns[number];
             Column::new(self.tables[*table].facts.columns[*number].ty, Bounds { nullable: known.nullable || self.can_be_missing(*table), ..known })
         });
         let facts = Facts { columns: groups.columns.iter().copied().chain(fetched).collect(), ..*groups };
-        let pipelines = Pipelines::new(&by_row.then_over(facts), hash_mask)?;
+        let pipelines = Pipelines::new(&by_row.then_over(facts), self.hashing)?;
         let columns = &pipelines.scan.columns;
         let mut table = Table::new(groups, None);
         let source = |position: usize| match columns[position].number.checked_sub(own) {

@@ -653,7 +653,7 @@ mod tests {
         let schema = Schema::new(["x"], Facts::exact(1000, vec![Column::any(Type::Int64, false)]));
         let limit = limit.map_or(String::new(), |limit| format!("LIMIT {limit}"));
         let query = compiler::parse(&format!("SELECT x * 4294967296 FROM t {limit}"), |_| Ok::<_, Error>(schema.clone()))?;
-        let mut pipelines = Pipelines::new(&query.plan, u32::MAX)?;
+        let mut pipelines = Pipelines::new(&query.plan, compiler::Hashing::default())?;
         // The planner would calculate this later, only for the rows that aren't skipped.
         if let Kind::Rows(select) = &mut pipelines.kind {
             select.output.offset = offset;

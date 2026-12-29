@@ -660,13 +660,13 @@ fn plan(random: &mut Random, schema: &Schema, grouped: bool) -> Plan {
 }
 
 /// The pipelines of a plan, and what its table is like. In some cases, the plan is about the rows of several tables, and this is one of them.
-fn pipelines(random: &mut Random, plan: &Plan, schema: &Schema, hash_mask: u32) -> Result<(Pipelines, Schema)> {
+fn pipelines(random: &mut Random, plan: &Plan, schema: &Schema, hashing: Hashing) -> Result<(Pipelines, Schema)> {
     if random.chance(60) {
-        return Ok((Pipelines::new(plan, hash_mask)?, schema.clone()));
+        return Ok((Pipelines::new(plan, hashing)?, schema.clone()));
     }
     let (sides, mut schemas): (Vec<Side>, Vec<Schema>) = (0..1 + random.below(3)).map(|_| side(random, schema)).unzip();
     let number = random.below(sides.len());
-    Ok((Pipelines::over_sides(plan, &sides, hash_mask)?.swap_remove(number), schemas.swap_remove(number)))
+    Ok((Pipelines::over_sides(plan, &sides, hashing)?.swap_remove(number), schemas.swap_remove(number)))
 }
 
 /// A table where the columns of a query are other columns, constants, or calculated.
@@ -988,7 +988,7 @@ fn totals() {
         let schema = schema(&mut random);
         let schema = with_types(schema, &[Type::Text], &mut random);
         let plan = plan(&mut random, &schema, false);
-        let (pipelines, schema) = self::pipelines(&mut random, &plan, &schema, u32::MAX).unwrap();
+        let (pipelines, schema) = self::pipelines(&mut random, &plan, &schema, Hashing::default()).unwrap();
         let context = || format!("seed {seed}\n{pipelines}");
         let Kind::Totals(totals) = &pipelines.kind else { panic!() };
         let Totals { aggregates, texts, rows, output, .. } = &**totals;
@@ -1209,7 +1209,7 @@ fn conditions_with_nulls() {
     let schema = Schema::new(["k", "f", "g"], Facts::exact(1000, columns.to_vec()));
     let sql = "SELECT k, sum(f OR g), count(f OR g), sum(f AND g), count(f AND g), max(f OR g), min(f AND NOT g) FROM t GROUP BY k";
     let query = parse(sql, |_| Ok::<_, Error>(schema.clone())).unwrap();
-    let pipelines = Pipelines::new(&query.plan, u32::MAX).unwrap();
+    let pipelines = Pipelines::new(&query.plan, Hashing::default()).unwrap();
     let Kind::Groups(grouped) = &pipelines.kind else { panic!() };
     for seed in 0..100 {
         let random = &mut Random(seed);
@@ -1234,7 +1234,7 @@ fn pipelines_know_whether_they_can_fail() {
     let schema = Schema::new(["small", "large", "wide"], Facts::exact(1000, columns));
     let can_fail = |sql: &str| {
         let query = parse(&format!("SELECT {sql}"), |_| Ok::<_, Error>(schema.clone())).unwrap();
-        let pipelines = Pipelines::new(&query.plan, u32::MAX).unwrap();
+        let pipelines = Pipelines::new(&query.plan, Hashing::default()).unwrap();
         pipelines.kind.output().can_fail
     };
     for sql in [
@@ -1271,7 +1271,7 @@ fn pipelines_know_whether_they_can_fail() {
 fn sums_over_huge_tables() {
     let schema = Schema::new(["a"], Facts::exact(1 << 40, vec![Column::any(Type::Int32, false)]));
     let query = parse("SELECT sum(a), avg(a) FROM t", |_| Ok::<_, Error>(schema.clone())).unwrap();
-    let pipelines = Pipelines::new(&query.plan, u32::MAX).unwrap();
+    let pipelines = Pipelines::new(&query.plan, Hashing::default()).unwrap();
     let Kind::Totals(totals) = &pipelines.kind else { panic!() };
     let mut results = Results { slots: vec![0; totals.rows.layout.fields.len()], ..Default::default() };
     for pipeline in &totals.aggregates {
@@ -1418,7 +1418,8 @@ fn plain_rows() {
             table.columns.extend([Expr::place(), Expr::place()]);
         }
         let plan = ending(&mut table, input);
-        let Ok((pipelines, schema)) = pipelines(random, &plan, &schema, u32::MAX) else { continue };
+        let hashing = Hashing { seed: random.pick(&[0, 1, 0x9e37_79b9]), ..Hashing::default() };
+        let Ok((pipelines, schema)) = pipelines(random, &plan, &schema, hashing) else { continue };
         tested += 1;
         let Kind::Rows(select) = &pipelines.kind else { panic!() };
         let Select { rows, output } = &**select;
@@ -1933,7 +1934,7 @@ fn window_functions() {
         let mut table = Expressions::over_table(random, &schema);
         let input = scan(&mut table, &schema);
         let plan = window_plan(&mut table, input);
-        let pipelines = Pipelines::new(&plan, u32::MAX).unwrap();
+        let pipelines = Pipelines::new(&plan, Hashing::default()).unwrap();
         let Kind::Rows(select) = &pipelines.kind else { panic!() };
         let Select { rows, output } = &**select;
         let order = output.order.as_ref().unwrap();
@@ -1989,7 +1990,7 @@ fn end_of_keys(input: &Plan, keys: &[SortKey], count: usize) -> KeyEnd {
     let functions = vec![WindowFunction { partition: count, order: count, value: WindowValue::RowNumber }];
     let window = Plan::Window { input: Box::new(input.clone()), kept: vec![], keys: keys.to_vec(), functions };
     let plan = Plan::Project { input: Box::new(window), columns: vec![Expr::column(0, Type::Int64)] };
-    let Kind::Rows(select) = Pipelines::new(&plan, u32::MAX).unwrap().kind else { panic!() };
+    let Kind::Rows(select) = Pipelines::new(&plan, Hashing::default()).unwrap().kind else { panic!() };
     select.output.order.unwrap().windows.unwrap().levels[0]
 }
 
@@ -2295,7 +2296,8 @@ fn groups() {
         // With few different hashes, most groups aren't in their own slot.
         let mask = random.pick(&[u32::MAX, u32::MAX, 0x8010_0000, 0]);
         let plan = plan(random, &schema, true);
-        let Ok((pipelines, schema)) = pipelines(random, &plan, &schema, mask) else { continue };
+        let hashing = Hashing { seed: random.pick(&[0, 1, 0x9e37_79b9]), mask };
+        let Ok((pipelines, schema)) = pipelines(random, &plan, &schema, hashing) else { continue };
         // If items are sorted, they have to be made first, which is up to the runtime.
         if pipelines.scan.columns.iter().any(|column| column.made.is_some()) {
             continue;
@@ -2409,7 +2411,7 @@ fn layouts() {
         let columns = vec![column(false, i64::MAX), column(true, max), column(false, max), Column::any(Type::Text, false), Column::any(Type::Text, true)];
         let schema = Schema::new(["k", "n", "v", "s", "t"], Facts::exact(rows, columns));
         let query = parse(sql, |_| Ok::<_, Error>(schema.clone())).unwrap();
-        let pipelines = Pipelines::new(&query.plan, u32::MAX)?;
+        let pipelines = Pipelines::new(&query.plan, Hashing::default())?;
         let Kind::Groups(grouped) = &pipelines.kind else { panic!() };
         let layout = &grouped.groupings.last().unwrap().merge.layout;
         Ok::<_, Error>((layout.fields.iter().map(|f| f.ty).collect::<Vec<_>>(), layout.size))

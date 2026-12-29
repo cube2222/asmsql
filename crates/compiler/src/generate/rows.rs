@@ -9,8 +9,7 @@ use super::{
 };
 use crate::{
     Arithmetic, BestText, Bounds, Check, ColumnType, ConstantText, DateFunction, Exact, Field, FieldType, Input, Layout, Loop, Pipeline, Step, Text, TextPart, TextVars, Type, Value, compare_texts,
-    WindowState, compare_with, conversion_can_fail, has_only_digits, hash, pieces::{Content, Pieces}, products_of, sketch::emit_add,
-};
+    WindowState, compare_with, conversion_can_fail, has_only_digits, hash, pieces::{Content, Pieces}, products_of, sketch::emit_add, Hashing};
 use backend::{BitRange, Builder, Cond, D, D2, Label, Mask, P, S4, Val, Var, X};
 use std::{collections::{BTreeMap, HashMap}, mem::offset_of};
 
@@ -566,9 +565,9 @@ impl Generator<'_> {
                 let one = f.constant::<X>(1);
                 (out, Scalar { number: f.sub_x(one, get(value).number), ..get(value) })
             }
-            Step::Hash { out, of, mask } => {
+            Step::Hash { out, of, hashing } => {
                 let of: Vec<_> = of.iter().map(|(value, ty)| (self.or_zero(self.values[value]), *ty)).collect();
-                (out, some(self.hash(&of, *mask)))
+                (out, some(self.hash(&of, *hashing)))
             }
             Step::BufferedHash(out) => {
                 let Position::Batch { index, hashes: Some(hashes), .. } = self.position else { unreachable!("only rows have a buffered hash") };
@@ -1250,10 +1249,10 @@ impl Generator<'_> {
     }
 
     /// The same as [`hash::hash`].
-    fn hash(&mut self, of: &[(Val<X>, ColumnType)], mask: u32) -> Val<X> {
+    fn hash(&mut self, of: &[(Val<X>, ColumnType)], Hashing { seed, mask }: Hashing) -> Val<X> {
         let f = &mut *self.f;
         let multiplier = f.constant::<X>(hash::MULTIPLIER as u64);
-        let mut mixed: Option<Val<X>> = None;
+        let mut mixed: Option<Val<X>> = (seed != 0).then(|| f.constant::<X>(seed as u64));
         for &(number, ty) in of {
             let mut words = vec![number];
             if ty == ColumnType::Int64 {

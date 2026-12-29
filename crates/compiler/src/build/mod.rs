@@ -21,7 +21,7 @@ mod totals;
 mod unnest;
 mod windows;
 
-use crate::{Aggregate, BestRow, Bounds, Column, ColumnType, Comparison, Condition, Error, Expr, ExprKind, Facts, FirstOfKeys, Input, JoinedColumn, JsonFunction, JsonRecord, KeyCondition, KeySet, Kind, Layout, Lookup, Loop, OverTable, Pipeline, PipelineColumn, Pipelines, Plan, Result, Scan, SortKey, Step, TextCondition, TextFunction, Value, json_values::MOST_TOGETHER};
+use crate::{Aggregate, BestRow, Bounds, Column, ColumnType, Comparison, Condition, Error, Expr, ExprKind, Facts, FirstOfKeys, Input, JoinedColumn, JsonFunction, JsonRecord, KeyCondition, KeySet, Kind, Layout, Lookup, Loop, OverTable, Pipeline, PipelineColumn, Pipelines, Plan, Result, Scan, SortKey, Step, TextCondition, TextFunction, Value, json_values::MOST_TOGETHER, Hashing};
 pub use early::EarlyStage;
 pub use joins::{Fetching, LastStage, MarkingStage, RunningStage, SampledTable, StoredStage};
 pub(crate) use links::without_offset;
@@ -44,17 +44,17 @@ const LARGEST_ROW: usize = 4095;
 const MOST_SORT_KEYS: usize = 1000;
 
 impl Pipelines {
-    /// Only the bits in `hash_mask` are used of each hash. Anything but all of them is for tests.
-    pub fn new(plan: &Plan, hash_mask: u32) -> Result<Pipelines> {
-        Pipelines::with_running(plan, hash_mask, None)
+    /// Only the bits in `hashing` are used of each hash. Anything but all of them is for tests.
+    pub fn new(plan: &Plan, hashing: Hashing) -> Result<Pipelines> {
+        Pipelines::with_running(plan, hashing, None)
     }
 
     /// The same if each group that's made from the table also needs everything in those before it.
-    pub(crate) fn with_running(plan: &Plan, hash_mask: u32, running: Option<RunningKey>) -> Result<Pipelines> {
+    pub(crate) fn with_running(plan: &Plan, hashing: Hashing, running: Option<RunningKey>) -> Result<Pipelines> {
         let Plan::Scan { facts, .. } = plan.source() else { unreachable!("the front end starts with a table") };
         let parts = Parts::of(plan)?;
         let table = parts.table(facts);
-        parts.build(table, hash_mask, running, None)
+        parts.build(table, hashing, running, None)
     }
 }
 
@@ -113,7 +113,7 @@ impl<'a> Parts<'a> {
         matches!(&self.queries[..], [query] if query.keys.is_empty() && query.sets.is_empty() && !query.has_values_of_its_own())
     }
 
-    fn build(self, mut table: Table, hash_mask: u32, running: Option<RunningKey>, early: Option<&EarlyStates>) -> Result<Pipelines> {
+    fn build(self, mut table: Table, hashing: Hashing, running: Option<RunningKey>, early: Option<&EarlyStates>) -> Result<Pipelines> {
         let is_total = self.is_total();
         let Parts { queries, ending, .. } = self;
         let limit = ending.limit;
@@ -122,7 +122,7 @@ impl<'a> Parts<'a> {
         let kind = match &queries[..] {
             [] => Kind::Rows(Box::new(output::of_rows(&ending, &mut table))),
             [query] if is_total => Kind::Totals(Box::new(totals::build(query, &ending, &mut table))),
-            _ => Kind::Groups(Box::new(groups::build(queries, &ending, &mut table, hash_mask, running, early)?)),
+            _ => Kind::Groups(Box::new(groups::build(queries, &ending, &mut table, hashing, running, early)?)),
         };
         let output = kind.output();
         if output.width.max(output.order.as_ref().map_or(0, |order| order.words)) > LARGEST_ROW {

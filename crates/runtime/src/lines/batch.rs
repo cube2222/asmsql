@@ -524,7 +524,7 @@ mod tests {
             let storage = Arc::new(InMemory::new("file".into(), file.clone().into_bytes(), 0));
             let table = Engine::new(Options::default()).open_lines(format, vec![storage]).unwrap();
             let query = compiler::parse("SELECT n, s FROM t", |_| Ok::<_, Error>(table.schema())).unwrap();
-            let pipelines = Pipelines::new(&query.plan, u32::MAX).unwrap();
+            let pipelines = Pipelines::new(&query.plan, compiler::Hashing::default()).unwrap();
             let memory = QueryMemory::new(usize::MAX);
             let kernels = TextKernels::new(&pipelines.scan.columns, &memory);
             let scan = Scan::new(&table, 1 << 20, &pipelines.scan, &kernels);

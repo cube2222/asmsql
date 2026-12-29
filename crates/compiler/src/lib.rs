@@ -39,6 +39,7 @@ pub use calendar::{DAY, DateFunction, civil, days};
 pub use decode::{DECODE_SLACK, DecodeFn, Decoder, DeltaState, LARGEST_GROUP, MAX_CODE_WIDTH, MAX_DECIMAL_BYTES, TimeUnit};
 pub use decode_text::{TEXT_DECODE_SLACK, TextDecodeFn, TextDecoder, TextInput};
 pub use optimizer::extremes::{ExtremeColumn, OverExtremes};
+pub use hash::Hashing;
 pub use finder::{BUCKET, CopyFn, CopyState, KEYS_IN_BUCKET, KeyBucket, KeyFindFn, KeyFinder, KeyShape, KeyState, copy_matches, filter_bits, hash_key};
 pub use floats::FloatFunction;
 pub use front_end::{Command, Statement, commands, with_levels};

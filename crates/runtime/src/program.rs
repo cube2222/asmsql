@@ -12,7 +12,7 @@ use crate::{
     union::UnionTable,
     unnest::UnnestTable,
 };
-use compiler::{Added, Constants, Expr, ExprKind, Facts, FirstOfEach, FrontEnd, Joins, OptimizerOptions, Origin, Outcome, OutputColumn, Part, Pipelines, Plan, Planner, Schema, Side, Source, Statement, Stored, Then, Wanted, grouped};
+use compiler::{Added, Constants, Expr, ExprKind, Facts, FirstOfEach, FrontEnd, Joins, OptimizerOptions, Origin, Outcome, OutputColumn, Part, Pipelines, Plan, Planner, Schema, Side, Source, Statement, Stored, Then, Wanted, grouped, Hashing};
 use std::{any::Any, collections::HashMap, sync::Arc, time::Instant};
 
 /// What's written down while a statement runs.
@@ -163,8 +163,9 @@ impl<'a> Execution<'a> {
         reservation.grow_to(all.bytes())
     }
 
-    fn rows_of(&self, Part { plan, first_of_each, is_repeated, then, .. }: &Part, cancel: &Cancel) -> Result<Rows> {
-        let rows = self.rows(plan, matches!(then, Then::Store { unless: Some(_), .. }), cancel)?;
+    fn rows_of(&self, Part { number, plan, first_of_each, is_repeated, then, .. }: &Part, cancel: &Cancel) -> Result<Rows> {
+        let hashing = Hashing::of_part(*number, self.engine.options.groups.hash_mask);
+        let rows = self.rows(plan, hashing, matches!(then, Then::Store { unless: Some(_), .. }), cancel)?;
         Ok(match *first_of_each {
             Some(FirstOfEach { columns, offset, rows: most }) => rows.first_of_each(columns, offset, most),
             None if *is_repeated => rows.repeated(),
@@ -174,31 +175,31 @@ impl<'a> Execution<'a> {
 
     /// Runs a plan that only reads tables and stored results. With `only_if_few`, nobody needs the rows if there are as many as its limit allows. If that's clear
     /// before, this returns [`Error::TooMany`](crate::Error::TooMany).
-    pub fn rows(&self, plan: &Plan, only_if_few: bool, cancel: &Cancel) -> Result<Rows> {
-        let (engine, memory, hash_mask) = (self.engine, self.memory, self.engine.options.groups.hash_mask);
+    fn rows(&self, plan: &Plan, hashing: Hashing, only_if_few: bool, cancel: &Cancel) -> Result<Rows> {
+        let (engine, memory) = (self.engine, self.memory);
         Ok(match plan.source() {
             Plan::Scan { origin: Origin::Union { sides, .. }, .. } => {
                 let tables: Vec<Arc<Table>> = sides.iter().map(|side| self.table(&side.origin, &side.facts)).collect();
-                engine.run_tables(&tables, &Pipelines::over_sides(plan, sides, hash_mask)?, memory, cancel)?
+                engine.run_tables(&tables, &Pipelines::over_sides(plan, sides, hashing)?, memory, cancel)?
             }
             Plan::Scan { origin: origin @ Origin::Unnested(_), facts } => {
                 let table = self.table(origin, facts);
                 let mut plan = plan.clone();
                 plan.tables_mut().into_iter().for_each(|(_, facts)| *facts = table.facts());
-                engine.run_table(&table, &Pipelines::new(&plan, hash_mask)?, memory, cancel)?
+                engine.run_table(&table, &Pipelines::new(&plan, hashing)?, memory, cancel)?
             }
             Plan::Scan { origin, facts } => {
                 let table = self.table(origin, facts);
-                match engine.run_over_extremes(&table, plan, hash_mask, memory, cancel)? {
+                match engine.run_over_extremes(&table, plan, hashing, memory, cancel)? {
                     Some(rows) => rows,
                     None => {
-                        let mut pipelines = Pipelines::new(plan, hash_mask)?;
+                        let mut pipelines = Pipelines::new(plan, hashing)?;
                         pipelines.scan.only_if_few = only_if_few;
                         engine.run_table(&table, &pipelines, memory, cancel)?
                     }
                 }
             }
-            _ => self.joined_rows(plan, cancel)?,
+            _ => self.joined_rows(plan, hashing, cancel)?,
         })
     }
 
@@ -214,11 +215,11 @@ impl<'a> Execution<'a> {
         plan.tables_mut().into_iter().map(table).unzip()
     }
 
-    fn joined_rows(&self, plan: &Plan, cancel: &Cancel) -> Result<Rows> {
+    fn joined_rows(&self, plan: &Plan, hashing: Hashing, cancel: &Cancel) -> Result<Rows> {
         let (engine, memory) = (self.engine, self.memory);
         let mut plan = plan.clone();
         let (tables, names) = self.tables_of(&mut plan);
-        let joins = |filters_early: bool| Joins::new(&plan, engine.options.groups.hash_mask, filters_early).map(|joins| joins.expect("it has a join"));
+        let joins = |filters_early: bool| Joins::new(&plan, hashing, filters_early).map(|joins| joins.expect("it has a join"));
         let first = joins(engine.options.joins.filters_early)?;
         if !first.filters_early || first.tables.iter().all(|table| table.then.is_empty()) {
             return engine.run_joins(&tables, &names, &first, memory, cancel);

@@ -13,7 +13,7 @@
 //! ```
 
 use super::{Parts, Table, filter};
-use crate::{Bounds, Column, Expr, ExprKind, Facts, Kind, Pipelines, Plan, Result, Side, Type};
+use crate::{Bounds, Column, Expr, ExprKind, Facts, Kind, Pipelines, Plan, Result, Side, Type, Hashing};
 
 /// What the columns of a query are in one of its tables. Their numbers come after those of any table.
 pub struct OfQuery<'a> {
@@ -39,7 +39,7 @@ fn in_side(first: usize, columns: &[Expr], expr: &Expr) -> Expr {
 
 impl Pipelines {
     /// One for each table. They only differ in what they do with its batches, and for everything else, each of them can be used.
-    pub fn over_sides(plan: &Plan, sides: &[Side], hash_mask: u32) -> Result<Vec<Pipelines>> {
+    pub fn over_sides(plan: &Plan, sides: &[Side], hashing: Hashing) -> Result<Vec<Pipelines>> {
         let first = sides.iter().map(|side| side.facts.columns.len()).max().expect("there are some tables");
         let plan = &plan.moved(first);
         let query = Parts::of(plan)?;
@@ -58,7 +58,7 @@ impl Pipelines {
         for (table, side) in tables.iter_mut().zip(sides) {
             table.of_query = Some(OfQuery { first, columns: &side.columns, facts: facts.clone(), has_filter, filter_can_fail });
         }
-        let mut all = tables.into_iter().map(|table| Parts::of(plan)?.build(table, hash_mask, None, None)).collect::<Result<Vec<Pipelines>>>()?;
+        let mut all = tables.into_iter().map(|table| Parts::of(plan)?.build(table, hashing, None, None)).collect::<Result<Vec<Pipelines>>>()?;
         share(&mut all);
         for (pipelines, side) in all.iter_mut().zip(sides) {
             // Row groups can only be compared if they have the key itself.

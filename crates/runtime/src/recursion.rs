@@ -24,7 +24,7 @@ use crate::{
     seen::Seen,
     sink::{BATCH, GroupKernel, NO_STATE, Sink},
 };
-use compiler::{Facts, GroupState, Joins, Kind, Origin, Output, Pipelines, Plan, Planner, Scan, Series};
+use compiler::{Facts, GroupState, Joins, Kind, Origin, Output, Pipelines, Plan, Planner, Scan, Series, Hashing};
 use std::{sync::{Arc, Mutex}, time::Instant};
 
 /// A thread's end of something that makes rows, and has them until somebody takes them.
@@ -106,14 +106,14 @@ impl Queue<'_, '_, '_> {
     /// here, before anything has changed.
     pub fn run_plan(&mut self, plan: &Plan) -> Result<bool> {
         let (engine, memory) = (self.execution.engine(), self.execution.memory());
-        let hash_mask = engine.options.groups.hash_mask;
+        let hashing = Hashing { mask: engine.options.groups.hash_mask, ..Hashing::default() };
         let is_last = |(origin, _): &(&Origin, &Facts)| matches!(origin, Origin::LastRound(_));
         let last = plan.tables().iter().position(is_last).expect("it reads the last round");
         if let Plan::Join { .. } = plan.source() {
             let mut plan = plan.clone();
             let (tables, names) = self.execution.tables_of(&mut plan);
             // Whatever can fail has to wait for the joins. Trying it without that isn't possible, because rows would be there already.
-            let joins = Joins::new(&plan, hash_mask, false)?.expect("it has a join");
+            let joins = Joins::new(&plan, hashing, false)?.expect("it has a join");
             return engine.feed_joins(&tables, &names, &joins, last, memory, self.cancel, self);
         }
         if let Some(all) = self.execution.result(self.all).filter(|_| !self.is_distinct)
@@ -122,7 +122,7 @@ impl Queue<'_, '_, '_> {
             self.run_series(&series)?;
             return Ok(true);
         }
-        let pipelines = Pipelines::new(plan, hash_mask)?;
+        let pipelines = Pipelines::new(plan, hashing)?;
         let Kind::Rows(select) = &pipelines.kind else { unreachable!("it has no aggregates") };
         let stop = Stop::new(self.cancel);
         let results = rows::Results::new(&select.output, memory, &stop, None);

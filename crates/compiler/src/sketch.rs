@@ -202,7 +202,7 @@ mod tests {
     /// Hashes as for the numbers 0, 1, 2, ...
     fn of(values: std::ops::Range<u64>) -> Box<Sketch> {
         let mut sketch = Sketch::new();
-        values.for_each(|value| sketch.add(crate::hash::hash([value as u32, (value >> 32) as u32])));
+        values.for_each(|value| sketch.add(crate::hash::hash(0, [value as u32, (value >> 32) as u32])));
         sketch
     }
 

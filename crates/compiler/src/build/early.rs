@@ -41,7 +41,7 @@ const MOST_KEYS: usize = 8;
 
 impl Joins {
     /// The same as the last stage, which is `direct`, but with groups first. `None` if that's not possible.
-    pub fn early_stage(&self, stage: &Stage, finished: &[Finished], hash_mask: u32, by_row: Option<&ByRow>, direct: &LastStage) -> Option<EarlyStage> {
+    pub fn early_stage(&self, stage: &Stage, finished: &[Finished], by_row: Option<&ByRow>, direct: &LastStage) -> Option<EarlyStage> {
         let plan = by_row.map_or(&self.rest, |by_row| &by_row.groups);
         if stage.again || direct.once || direct.running.is_some() || direct.rest_of.is_some() || !matches!(plan.operators().first(), Some(Plan::Aggregate { .. })) {
             return None;
@@ -93,7 +93,7 @@ impl Joins {
             let (links, _) = self.copied_links(stage, &mut table, finished);
             let parts = Parts::of(&plan).ok()?;
             let joined_table = parts.table(joined_facts);
-            let pipelines = parts.build(joined_table, hash_mask, None, Some(&of_joined)).ok()?;
+            let pipelines = parts.build(joined_table, self.hashing, None, Some(&of_joined)).ok()?;
             let sources = self.sources(&pipelines.scan.columns, stage.table, &mut table, finished, &marks);
             let checked = self.joined_facts(stage, finished, &table, 1, false);
             self.add_checks(&mut table, stage, finished, &checked);
@@ -116,7 +116,7 @@ impl Joins {
         if keys.is_empty() || keys.len() > MOST_KEYS || keys.iter().any(|key| facts.columns[*key].ty.is_text()) {
             return None;
         }
-        let EarlyGroups { ways, grouping, rows: of_rows, columns, width } = groups::early(&mut rows, &facts, &keys, &states, &own, columns, hash_mask).ok()?;
+        let EarlyGroups { ways, grouping, rows: of_rows, columns, width } = groups::early(&mut rows, &facts, &keys, &states, &own, columns, self.hashing).ok()?;
         // Rows without a match can be skipped in both ways.
         let Scan { conditions, text_conditions, about_texts, key_conditions, .. } = &direct.scan;
         let scan = Scan { conditions: conditions.clone(), text_conditions: text_conditions.clone(), about_texts: about_texts.clone(), key_conditions: key_conditions.clone(), ..rows.scan() };

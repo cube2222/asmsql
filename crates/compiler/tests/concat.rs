@@ -66,7 +66,7 @@ fn run(expr: &str, data: &[Data], pool: Pool, interprets: bool) -> Option<Vec<Op
     let rows = data[0].values.len();
     let schema = Schema::new(data.iter().map(|data| &data.name), Facts::exact(rows, data.iter().map(Data::column).collect()));
     let query = parse(&format!("SELECT {expr} FROM t"), |_| Ok::<_, Error>(schema.clone())).unwrap();
-    let pipelines = Pipelines::new(&query.plan, u32::MAX).unwrap();
+    let pipelines = Pipelines::new(&query.plan, Hashing::default()).unwrap();
     let columns = &pipelines.scan.columns;
     // If all values are the same, it's a constant.
     let Some(made) = columns.iter().rev().find_map(|column| column.made.as_ref()) else { return None };
@@ -372,7 +372,7 @@ fn room_for_one_of_several_texts() {
     let schema = Schema::new(["n", "s", "t"].map(String::from).iter(), Facts::exact(10, columns.to_vec()));
     let sql = "SELECT CASE n WHEN 1 THEN s WHEN 2 THEN t WHEN 3 THEN 'abc' WHEN 4 THEN 'a longer text' WHEN 5 THEN s END || '!' || s FROM t";
     let query = parse(sql, |_| Ok::<_, Error>(schema.clone())).unwrap();
-    let pipelines = Pipelines::new(&query.plan, u32::MAX).unwrap();
+    let pipelines = Pipelines::new(&query.plan, Hashing::default()).unwrap();
     let columns = &pipelines.scan.columns;
     let made = columns.iter().find_map(|column| column.made.as_ref()).unwrap();
     let MadeOf::Parts { bytes, texts } = &made.how else { unreachable!("it's put together") };

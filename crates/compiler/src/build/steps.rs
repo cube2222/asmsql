@@ -1,6 +1,6 @@
 //! Makes the steps of a loop.
 
-use crate::{Arithmetic, Bounds, Check, ColumnType, Comparison, ConstantText, DateFunction, Exact, Expr, ExprKind, Input, Loop, NumberSet, NumberTable, OffsetTable, Step, Text, TextFunction, Type, Value, ZoneFunction, ZoneKind, calendar::FAR, conversion_can_fail, from_float_order, plan::{either_bounds, extreme_bounds}};
+use crate::{Arithmetic, Bounds, Check, ColumnType, Comparison, ConstantText, DateFunction, Exact, Expr, ExprKind, Input, Loop, NumberSet, NumberTable, OffsetTable, Step, Text, TextFunction, Type, Value, ZoneFunction, ZoneKind, calendar::FAR, conversion_can_fail, from_float_order, plan::{either_bounds, extreme_bounds}, Hashing};
 use std::{collections::HashMap, hash::{DefaultHasher, Hash, Hasher}, sync::Arc};
 
 #[derive(Default)]
@@ -245,7 +245,7 @@ impl Steps {
                 let [high, low] = [1, 2].map(|start| {
                     let first = (self.constant(start, Type::Int32), ColumnType::Int32);
                     let of = [first].into_iter().chain(of.iter().copied()).collect();
-                    self.add_bounded(Bounds::new(0, i32::MAX as i64), |out| Step::Hash { out, of, mask: i32::MAX as u32 })
+                    self.add_bounded(Bounds::new(0, i32::MAX as i64), |out| Step::Hash { out, of, hashing: Hashing { seed: 0, mask: i32::MAX as u32 } })
                 });
                 let shift = self.constant(1 << 31, Type::Int64);
                 let high = self.add_bounded(Bounds::new(0, (i32::MAX as i64) << 31), |out| Step::Arithmetic { out, op: Arithmetic::Multiply, left: high, right: shift, check: None });

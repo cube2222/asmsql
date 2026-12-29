@@ -28,14 +28,14 @@ pub struct Running {
 
 impl Joins {
     /// Finds out whether a query is like that, and adds the columns that it needs then.
-    pub(super) fn with_running(mut self, hash_mask: u32) -> Result<Joins> {
+    pub(super) fn with_running(mut self) -> Result<Joins> {
         if let Some(running) = self.running() {
             self.columns.extend([ColumnOf::Row(running.table), ColumnOf::Pair]);
             // It can need more of the other tables, because their columns are null for the rows on their own. For example, `count(t.x)` isn't just the number of rows.
             let mut facts = self.facts(true);
             self.are_missing_for_rows_of(&running, &mut facts);
             let key = RunningKey { key: running.key, descending: false };
-            let pipelines = Pipelines::with_running(&plan_over(&running.rest, facts, std::iter::empty()), hash_mask, Some(key))?;
+            let pipelines = Pipelines::with_running(&plan_over(&running.rest, facts, std::iter::empty()), self.hashing, Some(key))?;
             let is_of_table = |column: &usize| matches!(self.columns.get(*column), Some(ColumnOf::Table(_)));
             self.needed.extend(pipelines.scan.reads().into_iter().filter(is_of_table));
             self.running = Some(running);

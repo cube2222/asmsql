@@ -183,7 +183,7 @@ mod tests {
     /// A scan that needs the column.
     fn scan(facts: Facts, conditions: Vec<Condition>, keys: Option<Vec<i64>>, enough: Option<usize>) -> Scan {
         let input = Box::new(Plan::Scan { origin: compiler::Origin::Joined, facts });
-        let scan = Pipelines::new(&Plan::Project { input, columns: vec![Expr::column(0, Type::Int64)] }, u32::MAX).unwrap().scan;
+        let scan = Pipelines::new(&Plan::Project { input, columns: vec![Expr::column(0, Type::Int64)] }, compiler::Hashing::default()).unwrap().scan;
         let key_conditions = keys.into_iter().map(|numbers| compiler::KeyCondition { column: 0, numbers: numbers.into() }).collect();
         Scan { conditions, key_conditions, enough, ..scan }
     }

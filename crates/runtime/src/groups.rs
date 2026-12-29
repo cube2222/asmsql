@@ -1336,7 +1336,7 @@ mod tests {
             let plan = Plan::Project { input: Box::new(plan), columns: (0..columns).map(long).collect() };
             let results = all.clone().map(|groups| {
                 let engine = Engine::new(Options { threads: 3, groups, ..Options::default() });
-                let pipelines = Pipelines::new(&plan, engine.options.groups.hash_mask).unwrap();
+                let pipelines = Pipelines::new(&plan, compiler::Hashing { mask: engine.options.groups.hash_mask, ..compiler::Hashing::default() }).unwrap();
                 let rows = engine.run_table(&table, &pipelines, &QueryMemory::new(usize::MAX), &Cancel::new()).unwrap();
                 let mut rows: Vec<Vec<String>> = rows.iter().map(|row| row.map(|value| value.unwrap().to_string()).collect()).collect();
                 rows.sort();
@@ -1349,7 +1349,7 @@ mod tests {
         let empty = Table::from(MemoryTable::new(vec![("k".into(), MemoryColumn::int64(&[]))]));
         let total = Plan::Aggregate { input: Box::new(Plan::Scan { origin: Origin::Table(0), facts: empty.schema().facts }), keys: vec![], sets: vec![], aggregates: vec![Aggregate::CountRows] };
         let total = Plan::Aggregate { input: Box::new(total), keys: vec![long(0)], sets: vec![], aggregates: vec![Aggregate::CountRows, Aggregate::Max(long(0))] };
-        let pipelines = Pipelines::new(&Plan::Project { input: Box::new(total), columns: (0..3).map(long).collect() }, u32::MAX).unwrap();
+        let pipelines = Pipelines::new(&Plan::Project { input: Box::new(total), columns: (0..3).map(long).collect() }, compiler::Hashing::default()).unwrap();
         let rows = Engine::new(Options::default()).run_table(&empty, &pipelines, &QueryMemory::new(usize::MAX), &Cancel::new()).unwrap();
         assert_eq!(rows.iter().map(|row| row.map(|value| value.unwrap().to_string()).collect::<Vec<_>>()).collect::<Vec<_>>(), [["0", "1", "0"]]);
 

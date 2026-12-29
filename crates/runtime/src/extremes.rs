@@ -1,14 +1,14 @@
 //! Answers queries from the footers of files as far as possible, see [`OverExtremes`](compiler::OverExtremes).
 
 use crate::{Engine, MemoryColumn, MemoryTable, Result, Rows, Table, limit::QueryMemory, schedule::Cancel};
-use compiler::{ExtremeColumn, OutputColumn, OverExtremes, Pipelines, Plan, Text, Type};
+use compiler::{ExtremeColumn, OutputColumn, OverExtremes, Pipelines, Plan, Text, Type, Hashing};
 
 /// The smallest and largest value of each column in a part of a table, or how many there are and a 0.
 pub type Extremes = Vec<[Option<i64>; 2]>;
 
 impl Engine {
     /// `None` if it's another kind of query, or if that's not faster.
-    pub(crate) fn run_over_extremes(&self, table: &Table, plan: &Plan, hash_mask: u32, memory: &QueryMemory, cancel: &Cancel) -> Result<Option<Rows>> {
+    pub(crate) fn run_over_extremes(&self, table: &Table, plan: &Plan, hashing: Hashing, memory: &QueryMemory, cancel: &Cancel) -> Result<Option<Rows>> {
         let Table::Parquet(parquet) = table else { return Ok(None) };
         let Some(over) = plan.over_extremes(&|column| parquet.has_extremes(column)) else { return Ok(None) };
         let (mut parts, [known, left], others) = parquet.extremes(&over.columns, &over.conditions);
@@ -17,7 +17,7 @@ impl Engine {
         }
         let OverExtremes { plan, columns, rest, search, .. } = over;
         if left > 0 {
-            let rest = Pipelines::new(&rest, hash_mask)?;
+            let rest = Pipelines::new(&rest, hashing)?;
             parts.push(only_row(&self.run_table(&others.into(), &rest, memory, cancel)?, &columns));
         }
         let is_count = |column: &ExtremeColumn| !matches!(column, ExtremeColumn::Values(_));
@@ -29,11 +29,11 @@ impl Engine {
         };
         let mut columns: Vec<_> = columns.iter().enumerate().map(column).collect();
         if let Some(search) = search {
-            let found = self.run_table(table, &Pipelines::new(&search, hash_mask)?, memory, cancel)?;
+            let found = self.run_table(table, &Pipelines::new(&search, hashing)?, memory, cancel)?;
             columns.extend(found.columns().iter().map(|column| (String::new(), only_value(&found, column, 2 * parts.len()))));
         }
         let table = MemoryTable::new(columns);
-        self.run_table(&table.into(), &Pipelines::new(&plan, hash_mask)?, memory, cancel).map(Some)
+        self.run_table(&table.into(), &Pipelines::new(&plan, hashing)?, memory, cancel).map(Some)
     }
 }
 

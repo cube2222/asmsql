@@ -7,7 +7,7 @@ use super::{
     implied::{for_some_tables, for_the_same, is_same_number, without_common},
     tree::{Known, Simplified, simplified},
 };
-use crate::{Bounds, Column, Comparison, Error, Expr, ExprKind, Facts, JoinInput, JoinKind, JoinTree, Origin, Pipelines, Plan, Result, Type, plan::{Numbering, conditions_of}};
+use crate::{Bounds, Column, Comparison, Error, Expr, ExprKind, Facts, JoinInput, JoinKind, JoinTree, Origin, Pipelines, Plan, Result, Type, plan::{Numbering, conditions_of}, Hashing};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Expressions that have to be the same, each with its table.
@@ -18,12 +18,12 @@ type Side = Option<usize>;
 
 impl Joins {
     /// `None` if there's only one table. For the mask, see [`Pipelines::new`], and for the last one, see [`Joins::filters_early`].
-    pub fn new(plan: &Plan, hash_mask: u32, filters_early: bool) -> Result<Option<Joins>> {
+    pub fn new(plan: &Plan, hashing: Hashing, filters_early: bool) -> Result<Option<Joins>> {
         let Plan::Join { inputs, tree } = plan.source() else { return Ok(None) };
         let (mut split, tree) = Split::new(inputs, tree);
         split.filters_early = filters_early;
         match split.run(&tree) {
-            Ok(keys) => split.finish(keys, plan.clone(), hash_mask).map(Some),
+            Ok(keys) => split.finish(keys, plan.clone(), hashing).map(Some),
             Err(Stop::Failed(error)) => Err(error),
             Err(Stop::Separate(_)) => Err(Error::Unsupported("this combination of joins".into())),
         }
@@ -576,18 +576,18 @@ impl Split {
         Connections { tables: self.tables, keys, links: self.links }
     }
 
-    fn finish(self, keys: Vec<JoinKey>, rest: Plan, hash_mask: u32) -> Result<Joins> {
+    fn finish(self, keys: Vec<JoinKey>, rest: Plan, hashing: Hashing) -> Result<Joins> {
         let source = rest.source().clone();
         let rest = rest.over_tables(source, &|expr| expr.with_columns(&|column| self.column(column)));
         let Split { tables, columns, others, late, links, filters_early, .. } = self;
         let facts = facts(&tables, &columns, &|table| can_be_missing(&links, tables[table].side));
-        let pipelines = |conditions: &[Expr]| Pipelines::new(&plan_over(&rest, facts.clone(), conditions.iter().cloned()), hash_mask);
+        let pipelines = |conditions: &[Expr]| Pipelines::new(&plan_over(&rest, facts.clone(), conditions.iter().cloned()), hashing);
         let without_rows = pipelines(&[&others[..], &late].concat())?;
         // Usually, knowing more about the columns later means that fewer of them are needed. If not, the last stage goes by these facts again. Conditions may be
         // checked before the end.
         let needed = pipelines(&late)?.scan.reads();
         let counts_rows = rest.counts_rows() != Some(false);
-        Joins { tables, keys, links, columns, others, late, rest, without_rows, needed, counts_rows, running: None, filters_early }.with_open_ends().with_rows().with_best().with_running(hash_mask)
+        Joins { tables, keys, links, columns, others, late, rest, without_rows, needed, counts_rows, running: None, filters_early, hashing }.with_open_ends().with_rows().with_best().with_running()
     }
 
     /// Finds the keys of a link, and the tables that have them.

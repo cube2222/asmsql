@@ -187,7 +187,7 @@ impl Engine {
                 }
                 JoinStep::Last(stage) => {
                     cancel.note(|| format!("  {} comes last", run.describe(&stage)));
-                    let last = joins.last_stage(&stage, &run.finished, self.options.groups.hash_mask, *running, None)?;
+                    let last = joins.last_stage(&stage, &run.finished, *running, None)?;
                     return run.last(&stage, &last, None);
                 }
                 JoinStep::Mark(stage) => {
@@ -278,7 +278,7 @@ impl Run<'_> {
         let early = match options.joins.groups_first {
             GroupsFirst::Never => None,
             GroupsFirst::Adaptive if rows < ways::ENOUGH_ROWS => None,
-            _ => self.joins.early_stage(stage, &self.finished, options.groups.hash_mask, by_row, last),
+            _ => self.joins.early_stage(stage, &self.finished, by_row, last),
         };
         let stop = Stop::new(self.cancel);
         let shared = early.as_ref().map(|early| ways::early(early, options, self.memory, &stop, rows));
@@ -293,7 +293,7 @@ impl Run<'_> {
     /// Runs the last stage over rows that come from somewhere else. See [`Engine::feed_joins`].
     fn feed(&self, stage: &Stage, rows: &mut impl Feeds) -> Result<bool> {
         let options = &self.engine.options;
-        let last = self.joins.last_stage(stage, &self.finished, options.groups.hash_mask, false, None)?;
+        let last = self.joins.last_stage(stage, &self.finished, false, None)?;
         if last.rest_of.is_some() || last.most_rows.is_some() {
             return Ok(false);
         }

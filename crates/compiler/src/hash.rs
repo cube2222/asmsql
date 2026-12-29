@@ -14,9 +14,34 @@ pub const MULTIPLIER: u32 = 0x9e37_79b1;
 pub const LAST_MULTIPLIER: u32 = 0x85eb_ca77;
 pub const SHIFT: usize = 15;
 
+/// How the hashes of a grouping are calculated.
+///
+/// Hash tables are in the order of the hashes, and so are the rows that are made from them. If another grouping with the same hashes reads these rows, thousands of them in a row
+/// belong to neighboring slots of a table that's much smaller than all rows. Each of them then has to pass more and more of the others, so the time grows with the square of
+/// their number. That's why each part of a statement has a seed of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Hashing {
+    pub seed: u32,
+    /// Only these bits are used. Anything but all of them is for tests.
+    pub mask: u32,
+}
+
+impl Default for Hashing {
+    fn default() -> Self {
+        Hashing { seed: 0, mask: u32::MAX }
+    }
+}
+
+impl Hashing {
+    /// For a part of a statement, by its number.
+    pub fn of_part(number: usize, mask: u32) -> Self {
+        Hashing { seed: hash(0, [number as u32]), mask }
+    }
+}
+
 /// Values with 64 bits are two words, first the low one.
-pub fn hash(words: impl IntoIterator<Item = u32>) -> u32 {
-    let mixed = words.into_iter().fold(0, |hash: u32, word| {
+pub fn hash(seed: u32, words: impl IntoIterator<Item = u32>) -> u32 {
+    let mixed = words.into_iter().fold(seed, |hash: u32, word| {
         let hash = (hash ^ word).wrapping_mul(MULTIPLIER);
         hash ^ hash >> SHIFT
     });
@@ -229,11 +254,30 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
 
+    /// Rows in the order of their hashes, as they come from a grouping. For the next one, any few of them in a row have to be spread over the whole table.
+    #[test]
+    fn parts_have_different_orders() {
+        const ROWS: u32 = 1 << 18;
+        for words in [|i: u32| [i, 0], |i: u32| [i << 12, 0], |i: u32| [i % 500, i / 500], |i: u32| [i.wrapping_mul(0x9e37_79b1), i >> 3]] {
+            for (before, after) in [(0, 1), (1, 0), (1, 2), (3, 4), (3, 5), (6, 200)] {
+                let [before, after] = [before, after].map(|number| Hashing::of_part(number, u32::MAX).seed);
+                let mut rows: Vec<u32> = (0..ROWS).collect();
+                rows.sort_by_cached_key(|row| hash(before, words(*row)));
+                for some in rows.chunks_exact(1 << 12) {
+                    let mut buckets = [0; 64];
+                    some.iter().for_each(|row| buckets[(hash(after, words(*row)) >> 26) as usize] += 1);
+                    // 64 on average.
+                    assert!(buckets.iter().all(|count| (10..150).contains(count)), "{before:x} and {after:x}: {buckets:?}");
+                }
+            }
+        }
+    }
+
     /// Checks that the bits that choose partitions and slots are as good as random ones, and that no more texts share a
     /// hash than by chance. The chance that random numbers don't pass is far below one in a million.
     fn check(name: &str, texts: impl IntoIterator<Item = Vec<u8>>) {
         let texts: HashSet<Vec<u8>> = texts.into_iter().collect();
-        let hashes: Vec<u32> = texts.iter().map(|text| hash([of_text(text) as u32])).collect();
+        let hashes: Vec<u32> = texts.iter().map(|text| hash(0, [of_text(text) as u32])).collect();
         let count = hashes.len() as f64;
         for (skip, bits) in [(0, 8), (8, 8), (0, 12), (8, 12), (16, 8), (24, 8)] {
             let mut buckets = vec![0; 1 << bits];

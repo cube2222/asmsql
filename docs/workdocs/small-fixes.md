@@ -8,6 +8,7 @@
 
 **Confirmed, and open:**
 
+- **If joins form a cycle, a key is left out and compared later,** which can mean far too many pairs. TPC-DS Q59 joins the sums of two years by week and by the id of the store, which comes from another table: `a.store = s.store AND b.store = t.store AND s.id = t.id AND a.week = b.week - 52`. The lookup only uses the week, and then compares the ids of all 201 stores as texts. That's most of its time on 32 cores. In a small copy (`local/experiments/q59`), the last step takes 28 ms, and 1.7 if both keys are on one side. If each row has at most one match in `t`, that lookup could come first, and its column be a part of the key for the next one. The scan can already read columns of matches (`Scan::joined`).
 - **Grouping before a join is given up too early if there are many groups.** TPC-DS Q22 takes 12 times the CPU time for 5 times the data (`scripts/growth.py "tpcds q22"`). At scale factor 1, it groups `inventory` by item first, with 40 ns for each row. At 5, that was only tried with 32,426 rows for 54,000 items, so nearly every row was a new group, and it looked slow: 1,585 ns, against 174 for looking up each row. With 10M rows, it would have paid off. So a trial has to be long enough for the number of different keys, which is known here from the stored table, or it has to be tried again later. (`GroupsFirst` in `joins/`) Measured while the machine was busy, so the numbers are rough.
 
 **Seen in the code or in old notes, but not checked:**

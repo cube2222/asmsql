@@ -58,7 +58,7 @@ pub(super) use tree::simplified;
 pub(crate) use split::plan_over;
 pub(super) use tree::flat;
 
-use crate::{Bounds, Expr, Facts, Pipelines, Plan, SortKey, StoredEnd, StoredOrder, TextRange};
+use crate::{Hashing, Bounds, Expr, Facts, Pipelines, Plan, SortKey, StoredEnd, StoredOrder, TextRange};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -100,6 +100,7 @@ pub struct Joins {
     /// Whether conditions of single tables that can fail run before the joins. That's only right if none of them fails, because a row without a
     /// match must not cause an error. If one does, everything has to run again without this.
     pub filters_early: bool,
+    pub(crate) hashing: Hashing,
 }
 
 #[derive(Debug)]
@@ -366,7 +367,7 @@ mod tests {
             Ok::<_, Error>(Schema::new(["x", "y", "z"], Facts::exact(rows, columns.to_vec())))
         };
         let query = crate::parse(&format!("SELECT count(*) FROM {from}"), schema).unwrap();
-        Joins::new(&query.plan, u32::MAX, filters_early).unwrap().unwrap()
+        Joins::new(&query.plan, Hashing::default(), filters_early).unwrap().unwrap()
     }
 
     /// Nothing but the sizes of the tables, so that nothing has to be read.
@@ -505,7 +506,7 @@ mod tests {
             finish(&joins, &stages[0], most_matches, &mut done);
             assert_eq!(joins.stored_stage(&stages[1], &done).columns, []);
             finish(&joins, &stages[1], 1, &mut done);
-            let last = joins.last_stage(&stages[2], &done, u32::MAX, true, None).unwrap();
+            let last = joins.last_stage(&stages[2], &done, true, None).unwrap();
             // If there's a single match, it's one of the filters. Otherwise, these have to be copied first.
             let filters = [last.scan.filters.len(), last.pipelines.scan.filters.len()];
             assert_eq!((last.scan.lookups.len(), filters), (1, if most_matches == 1 { [1, 0] } else { [0, 1] }));
@@ -530,7 +531,7 @@ mod tests {
         finish(&joins, &stages[1], 1, &mut done);
         assert_eq!(joins.stored_stage(&stages[2], &done).scan.filters.len(), 0);
         finish(&joins, &stages[2], 1, &mut done);
-        let last = joins.last_stage(&stages[3], &done, u32::MAX, true, None).unwrap();
+        let last = joins.last_stage(&stages[3], &done, true, None).unwrap();
         // It finds the row of `a` through those of the two between them. The last condition can fail, because the product can be too large. So it comes at the very end.
         let matches = last.scan.joined.iter().filter(|column| matches!(column.value, JoinedValue::Match { .. })).count();
         assert_eq!((last.scan.filters.len(), matches, last.scan.joined.len(), last.pipelines.scan.filters.len()), (1, 2, 3, 1));
@@ -561,7 +562,7 @@ mod tests {
         finish(&joins, &stages[0], 3, &mut done);
         finish(&joins, &stages[1], 5, &mut done);
         assert_eq!(joins.most_rows(&stages[2], &done), 100 * 3 * 5);
-        let last = joins.last_stage(&stages[2], &done, u32::MAX, true, None).unwrap();
+        let last = joins.last_stage(&stages[2], &done, true, None).unwrap();
         // Counting them needs no columns, and nothing is left to filter.
         assert_eq!((&last.sources[..], last.pipelines.scan.filters.len()), (&[] as &[ColumnSource], 0));
         assert!(last.scan.is_filtered && last.scan.enough.is_none());
@@ -610,7 +611,7 @@ mod tests {
             assert!(joins.is_valid(&done, &stages), "{context}: {stages:?} after {done:?}");
             again += stages[0].again as usize;
             if let [stage] = &stages[..] {
-                return [marks, joins.last_stage(stage, &done, u32::MAX, true, None).unwrap().rest_of.is_some() as usize, again];
+                return [marks, joins.last_stage(stage, &done, true, None).unwrap().rest_of.is_some() as usize, again];
             }
             assert!(done.len() < 5 * joins.tables.len(), "{context}: {:?}", done.iter().map(|finished| &finished.stage).collect::<Vec<_>>());
             let finds_best = |stored: usize| joins.link_between(stages[0].table, stored).is_some_and(|link| joins.links[link].finds_best);
@@ -746,7 +747,7 @@ mod tests {
             let mut program = optimized(&format!("SELECT count(*), sum(z1) FROM (SELECT {}.z AS z1 FROM {from})", visible[0]), schema);
             let query = program.queries.swap_remove(program.root);
             // It's only a single table if there's nothing else than that row.
-            let Some(joins) = Joins::new(&query.plan, u32::MAX, true).unwrap_or_else(|error| panic!("{from}: {error}")) else { continue };
+            let Some(joins) = Joins::new(&query.plan, Hashing::default(), true).unwrap_or_else(|error| panic!("{from}: {error}")) else { continue };
             let last = (below(3) == 0).then(|| below(joins.tables.len()));
             let [new_marks, new_rests, new_again] = all_stages(&joins, last, &mut below, &from);
             (marks, rests, again) = (marks + new_marks, rests + new_rests, again + new_again);
@@ -787,7 +788,7 @@ mod tests {
                 Ok::<_, Error>(Schema::new(["x"], Facts::exact(10, vec![Column::new(ty, Bounds::new(min, max))])))
             };
             let query = crate::parse("SELECT count(*) FROM a, b WHERE a.x = b.x", schema).unwrap();
-            let joins = Joins::new(&query.plan, u32::MAX, true).unwrap().unwrap();
+            let joins = Joins::new(&query.plan, Hashing::default(), true).unwrap().unwrap();
             let scans = [0, 1].map(|table| joins.skipping(table, &[], &[]).conditions);
             scans.map(|conditions| conditions.iter().map(|condition| (condition.op, condition.constant)).collect::<Vec<_>>())
         };

@@ -1,7 +1,7 @@
 //! Pipelines for queries without groups.
 
 use super::{Ending, Query, Table, groups::text_and_present, order::Packing, output::{self, Complete}, states::{Extreme, Kept, State, Stored}, steps::Steps};
-use crate::{Aggregate, Arithmetic, Bounds, Expr, ExtremeOfColumn, Facts, Input, Layout, OverTable, SortKey, Step, TextFunction, Totals, Type, Value, products_of};
+use crate::{Aggregate, Arithmetic, Bounds, Expr, ExtremeOfColumn, Facts, Input, Layout, OverTable, SortKey, Step, TextFunction, Totals, Type, Value, products_of, Hashing};
 
 /// How many numbers a loop keeps at most, so that all of them stay in registers. More of them get another
 /// loop, although each one filters the rows again. With 60 sums, everything from 8 to 20 is about equally fast,
@@ -90,7 +90,7 @@ fn sketch(table: &mut Table, layout: &Layout, Kept { state, fields, .. }: &Kept)
         }
         let of = if value.ty.is_text() { Expr::of_text(TextFunction::Hash, value.clone()) } else { value.clone() };
         let of = (table.expression(&mut steps, &of), if value.ty.is_text() { TextFunction::Hash.stored() } else { value.ty.stored() });
-        let hash = steps.add(|out| Step::Hash { out, of: vec![of], mask: u32::MAX });
+        let hash = steps.add(|out| Step::Hash { out, of: vec![of], hashing: Hashing::default() });
         steps.push(Step::Buffer { hash: Some(hash) });
         let hashes = steps.build(Input::Batch);
         let mut steps = Steps::default();

@@ -220,12 +220,12 @@ impl Row<'_> {
                     (out, if sides.contains(&Some(1)) { Some(1) } else { sides[0].and(sides[1]) })
                 }
                 Step::Not { out, value } => (out, get(value).map(|value| 1 - value)),
-                Step::Hash { out, of, mask } => {
+                Step::Hash { out, of, hashing } => {
                     let words = of.iter().flat_map(|(value, ty)| {
                         let value = get(value).unwrap_or(0);
                         [value as u32, (value >> 32) as u32].into_iter().take(ty.width() / 4)
                     });
-                    (out, Some((hash::hash(words) & mask) as i64))
+                    (out, Some((hash::hash(hashing.seed, words) & hashing.mask) as i64))
                 }
                 Step::Present { out, value } => (out, Some(get(value).is_some() as i64)),
                 Step::OrZero { out, value } => (out, Some(get(value).unwrap_or(0))),

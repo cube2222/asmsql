@@ -10,8 +10,8 @@ use std::{
 
 pub fn table(columns: &[TestColumn]) -> MemoryTable {
     let columns = columns.iter().map(|c| {
-        let column = if c.ty == Type::Text {
-            MemoryColumn::text(&(0..c.values.len()).map(|row| c.values[row].map(|number| &c.texts[number as usize])).collect::<Vec<_>>())
+        let column = if c.ty.is_text() {
+            MemoryColumn::text_as(c.ty, &(0..c.values.len()).map(|row| c.values[row].map(|number| &c.texts[number as usize])).collect::<Vec<_>>())
         } else if c.nullable {
             MemoryColumn::nullable(c.ty, &c.values)
         } else {

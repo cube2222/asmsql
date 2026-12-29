@@ -10,6 +10,8 @@
 
 - **Grouping before a join is given up too early if there are many groups.** TPC-DS Q22 takes 12 times the CPU time for 5 times the data (`scripts/growth.py "tpcds q22"`). At scale factor 1, it groups `inventory` by item first, with 40 ns for each row. At 5, that was only tried with 32,426 rows for 54,000 items, so nearly every row was a new group, and it looked slow: 1,585 ns, against 174 for looking up each row. With 10M rows, it would have paid off. So a trial has to be long enough for the number of different keys, which is known here from the stored table, or it has to be tried again later. (`GroupsFirst` in `joins/`) Measured while the machine was busy, so the numbers are rough.
 
+- **Texts with escapes don't work:** `E'a\nb'`, and `chr(10)`. So a line break has to be a real one in the query. PostgreSQL, DuckDB and DataFusion have both, and `ascii('A')` as well. See which other functions of texts all three have and we don't.
+
 **Seen in the code or in old notes, but not checked:**
 
 - Finding the order of very many joins takes too long: 60 joined subqueries take 330 ms with 10 rows each, and a chain of 100 joins 1.7 s. After each table that's stored, `smallest_first` in `optimizer/joins/rule.rs` decides about all that are left again. It could keep the order from before if the next table is the one that was expected.

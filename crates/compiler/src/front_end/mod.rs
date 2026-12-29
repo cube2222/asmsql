@@ -3,6 +3,7 @@
 pub(crate) mod dates;
 mod as_of;
 mod best_rows;
+mod copy;
 mod days;
 mod depth;
 mod expression;
@@ -36,6 +37,7 @@ mod zones;
 use crate::{Comparison, Error, Expr, ExprKind, FirstOfEach, FirstOfKeys, JoinTree, Origin, Plan, Query, Result, Schema, SortKey, Type, UnsupportedColumn, WindowFunction, WindowValue};
 use expression::{AliasScope, GroupScope, NoColumns, Scope, expression, integer, passes, with_results};
 use sqlparser::ast::{self, SelectItem, SetExpr, Visit, Visitor};
+pub use copy::{CopyFormat, CopyTo, CsvOptions};
 pub use depth::{DEEPEST, with_levels};
 pub use script::{Command, commands};
 pub use statement::Statement;

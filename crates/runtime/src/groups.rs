@@ -27,6 +27,7 @@ mod running;
 use crate::{
     Error, Options, Result,
     batch::{Batch, Columns, OfTable, TableKernel},
+    copy::TakesLines,
     group_table,
     limit::{QueryMemory, Reservation},
     pieces::{Buffers, Finisher, PieceRoom},
@@ -1020,6 +1021,13 @@ impl<'a> Target<'a> {
             Target::Table(worker) => &worker.rows.writer,
         }
     }
+
+    fn writer_mut(&mut self) -> &mut Writer<'a> {
+        match self {
+            Target::Rows(writer) => writer,
+            Target::Table(worker) => &mut worker.rows.writer,
+        }
+    }
 }
 
 /// Makes what a thread needs for turning groups into rows.
@@ -1097,7 +1105,9 @@ impl<'a> Thread<'a> {
                 writer.add(&state)?;
             }
         }
-        from.rows.iter().try_for_each(|rows| parts(table).try_for_each(|(start, slots)| shared.output(rows, table, target, offsets, start, slots)))
+        target.writer_mut().start_groups();
+        from.rows.iter().try_for_each(|rows| parts(table).try_for_each(|(start, slots)| shared.output(rows, table, target, offsets, start, slots)))?;
+        target.writer_mut().end_groups()
     }
 }
 
@@ -1238,10 +1248,10 @@ fn next_thread<'a>(shared: &'a Groups<'a>, waiting: &Mutex<Vec<Thread<'a>>>, tar
 }
 
 /// Merges what all threads have, and returns the result. For `running`, see [`Input::running`](crate::Input::running).
-pub fn finish(shared: &Groups, workers: Vec<Worker>, running: &[u32], cancel: &Cancel) -> Result<Rows> {
+pub fn finish(shared: &Groups, workers: Vec<Worker>, running: &[u32], to: Option<&dyn TakesLines>, cancel: &Cancel) -> Result<Rows> {
     let stop = Stop::new(cancel);
-    let results = Results::of_groups(shared.output, shared.memory, &stop, true);
-    let table = shared.table.map(|table| group_table::Ending::new(table, shared.output, shared.memory, &stop));
+    let results = Results::of_groups(shared.output, shared.memory, &stop, true).going_to(to);
+    let table = shared.table.map(|table| group_table::Ending::new(table, shared.output, shared.memory, &stop, to));
     finish_with(shared, workers, running, (&results, table.as_ref()), &stop, cancel)
 }
 
@@ -1357,7 +1367,7 @@ mod tests {
             let results = all.clone().map(|groups| {
                 let engine = Engine::new(Options { threads: 3, groups, ..Options::default() });
                 let pipelines = Pipelines::new(&plan, compiler::Hashing { mask: engine.options.groups.hash_mask, ..compiler::Hashing::default() }).unwrap();
-                let rows = engine.run_table(&table, &pipelines, &QueryMemory::new(usize::MAX), &Cancel::new()).unwrap();
+                let rows = engine.run_table(&table, &pipelines, None, &QueryMemory::new(usize::MAX), &Cancel::new()).unwrap();
                 let mut rows: Vec<Vec<String>> = rows.iter().map(|row| row.map(|value| value.unwrap().to_string()).collect()).collect();
                 rows.sort();
                 rows
@@ -1370,7 +1380,7 @@ mod tests {
         let total = Plan::Aggregate { input: Box::new(Plan::Scan { origin: Origin::Table(0), facts: empty.schema().facts }), keys: vec![], sets: vec![], aggregates: vec![Aggregate::CountRows] };
         let total = Plan::Aggregate { input: Box::new(total), keys: vec![long(0)], sets: vec![], aggregates: vec![Aggregate::CountRows, Aggregate::Max(long(0))] };
         let pipelines = Pipelines::new(&Plan::Project { input: Box::new(total), columns: (0..3).map(long).collect() }, compiler::Hashing::default()).unwrap();
-        let rows = Engine::new(Options::default()).run_table(&empty, &pipelines, &QueryMemory::new(usize::MAX), &Cancel::new()).unwrap();
+        let rows = Engine::new(Options::default()).run_table(&empty, &pipelines, None, &QueryMemory::new(usize::MAX), &Cancel::new()).unwrap();
         assert_eq!(rows.iter().map(|row| row.map(|value| value.unwrap().to_string()).collect::<Vec<_>>()).collect::<Vec<_>>(), [["0", "1", "0"]]);
 
         let sorted = |mut rows: Vec<Vec<i64>>| {

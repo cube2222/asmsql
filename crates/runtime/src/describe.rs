@@ -7,7 +7,7 @@ use crate::{
     program::{Execution, Notes},
     record::{Record, in_ms},
 };
-use compiler::{Command, Known, Program, Statement, grouped};
+use compiler::{Command, CopyTo, Known, Program, Statement, grouped};
 use std::{collections::VecDeque, sync::Arc, time::Instant};
 
 impl Engine {
@@ -26,12 +26,13 @@ impl Engine {
     }
 
     /// Says how a statement runs. If it `runs` for that, with the time of everything, and otherwise only what's planned.
-    pub(crate) fn explain(&self, statement: Statement, runs: bool, opened: &mut Opened, cancel: &Cancel) -> Result<QueryResult> {
+    pub(crate) fn explain(&self, statement: Statement, to: Option<&CopyTo>, runs: bool, opened: &mut Opened, cancel: &Cancel) -> Result<QueryResult> {
         let lines = if runs {
             let start = Instant::now();
-            let result = self.run_statement(statement, Notes::WithPlans, opened, cancel)?;
+            let result = self.run_statement(statement, to, Notes::WithPlans, opened, cancel)?;
             let Compiled { kernels, time } = result.compiled;
-            let total = format!("{} in total, and {} row{}. {} kernels were generated in {}, added up over all threads.", in_ms(start.elapsed()), grouped(result.rows.len()), if result.rows.len() == 1 { "" } else { "s" }, grouped(kernels), in_ms(time));
+            let rows = if to.is_some() { result.rows.number() as usize } else { result.rows.len() };
+            let total = format!("{} in total, and {} row{}. {} kernels were generated in {}, added up over all threads.", in_ms(start.elapsed()), grouped(rows), if rows == 1 { "" } else { "s" }, grouped(kernels), in_ms(time));
             let of_note = |note: Note| {
                 // The time is only next to the first line.
                 let times = std::iter::once(format!("{:>12}  ", in_ms(note.at))).chain(std::iter::repeat(" ".repeat(14)));
@@ -43,7 +44,11 @@ impl Engine {
             let tables = self.tables_of(&statement, opened, &cancel.recording(record.clone()))?;
             let schemas: Vec<_> = tables.iter().map(|table| table.schema()).collect();
             let sources = tables.iter().zip(&schemas).zip(statement.tables()).map(|((table, schema), name)| table.source(name.clone()).with_columns(schema)).collect();
-            let mut lines = compiler::explain(&|known| statement.program(&schemas, known), sources, &self.options.optimizer)?;
+            let program = |known: &Known| {
+                let program = statement.program(&schemas, known)?;
+                Ok(if let Some(to) = to { to.lines(program)?.0 } else { program })
+            };
+            let mut lines = compiler::explain(&program, to, sources, &self.options.optimizer)?;
             // About files that aren't needed.
             lines.extend(record.take().into_iter().flat_map(|note| [String::new(), note.text]));
             lines

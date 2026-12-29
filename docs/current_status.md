@@ -68,7 +68,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
     - Features that all three have and we don't.
     - A script tries them in all four engines, such as `scripts/semantics/compare.py`, and only shows where the others agree and we don't. Where we differ on purpose, it says why.
 12. **Files in and out:**
-    - [`COPY TO`](workdocs/copy-to.md) for Parquet, CSV and JSON, on all cores and with generated encoders. Being built.
+    - [`COPY TO`](workdocs/copy-to.md) for Parquet, CSV and JSON, on all cores and with generated code. CSV and JSON work, and Parquet is being built.
     - [More kinds of files](workdocs/more-files.md): compressed CSV and JSON, folders such as `year=2024/`, JSON files with one large array, and planning queries over many S3 files with only a few of them, so that a `LIMIT` starts right away.
 13. **Faster and larger:**
     - First profile a few queries in DuckDB, DataFusion and ours, to know where our lead comes from and what's left. One of them is how many sessions are active in each minute, where DuckDB took 2,305 ms and we 267, before joins with two inequalities got faster. It's in `local/experiments/asof/queries.sql`. (Kuba)

@@ -57,6 +57,7 @@ pub use ways::GroupsFirst;
 use crate::{
     ColumnType, groups, Engine, Error, Input, Part, Result, Rows, Table,
     batch::{Batch, Filtering, Filters, OfTable, TableKernel, TextKernels},
+    copy::TakesLines,
     limit::{QueryMemory, Reservation},
     memory::{self, StoredValues},
     recursion::Feeds,
@@ -169,9 +170,9 @@ fn position(scan: &Scan, source: ColumnSource) -> usize {
 
 impl Engine {
     /// `tables` are in the order of the query.
-    pub(crate) fn run_joins(&self, tables: &[Arc<Table>], names: &[String], joins: &Joins, memory: &QueryMemory, cancel: &Cancel) -> Result<Rows> {
-        let mut run = Run { engine: self, tables, names, joins, memory, cancel, finished: vec![], stored: vec![] };
-        let nothing = || self.run(&NoRows, &[(&joins.without_rows, self.options.filtering)], memory, cancel);
+    pub(crate) fn run_joins(&self, tables: &[Arc<Table>], names: &[String], joins: &Joins, to: Option<&dyn TakesLines>, memory: &QueryMemory, cancel: &Cancel) -> Result<Rows> {
+        let mut run = Run { engine: self, tables, names, joins, to, memory, cancel, finished: vec![], stored: vec![] };
+        let nothing = || self.run(&NoRows, &[(&joins.without_rows, self.options.filtering)], to, memory, cancel);
         if joins.without_rows.kind.output().limit == Some(0) {
             return nothing();
         }
@@ -227,7 +228,7 @@ impl Engine {
     /// if that's not possible, because that table would have to be stored as well.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn feed_joins(&self, tables: &[Arc<Table>], names: &[String], joins: &Joins, last: usize, memory: &QueryMemory, cancel: &Cancel, rows: &mut impl Feeds) -> Result<bool> {
-        let mut run = Run { engine: self, tables, names, joins, memory, cancel, finished: vec![], stored: vec![] };
+        let mut run = Run { engine: self, tables, names, joins, to: None, memory, cancel, finished: vec![], stored: vec![] };
         let samples = Samples::default();
         let rule: JoinRule = Arc::new(move |joins, finished, estimates| joins.smallest_first(finished, Some(last), estimates));
         let choosing = Choosing { rule: &rule, at_once: self.options.joins.at_once, by_row: ByRows::Never };
@@ -267,6 +268,8 @@ struct Run<'a> {
     /// For the record.
     names: &'a [String],
     joins: &'a Joins,
+    /// If the rows can go to a file right away.
+    to: Option<&'a dyn TakesLines>,
     memory: &'a QueryMemory,
     cancel: &'a Cancel,
     /// What's known about the tables that are stored, and the tables themselves.
@@ -289,7 +292,9 @@ impl Run<'_> {
         let pipelines = [&last.pipelines].into_iter().chain(early.as_ref().map(|early| &early.last.pipelines));
         let pipelines: Vec<(&Pipelines, Filtering)> = pipelines.map(|pipelines| (pipelines, options.filtering)).collect();
         let input = LastTable { run: self, stage, last, early: early.as_ref().zip(shared.as_ref()) };
-        let rows = self.engine.run(&input, &pipelines, self.memory, self.cancel)?;
+        // Groups by rows still need the others of their columns.
+        let to = self.to.filter(|_| by_row.is_none());
+        let rows = self.engine.run(&input, &pipelines, to, self.memory, self.cancel)?;
         shared.iter().for_each(|shared| shared.choice.note(self.cancel));
         Ok(rows)
     }

@@ -30,6 +30,10 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 - **`json_extract(j, '/a/0')` takes `/a/0` as a path,** as in DuckDB, but `j->'/a/0'` as a key, as in PostgreSQL.
 - **`json_each` of a number is an error,** as in PostgreSQL. DuckDB returns a row without a key.
 - **`NaN` and infinity become `null` in JSON,** as in DataFusion and in JavaScript. DuckDB writes `NaN`, which others can't read.
+- **`COPY` to a file whose ending says nothing, such as `.abc`, is an error,** unless there's a `FORMAT`. DuckDB writes CSV. `.tsv` gets tabs, where DuckDB writes commas.
+- **A file isn't forced to the disk before it gets its name.** So it's always complete for other programs, but after a power failure, it could be broken. Waiting for the disk would make small files much slower.
+- **An empty text in CSV is `""`, and null is nothing,** as in PostgreSQL and DuckDB. If we read that again, [both are null](../clarifications.md#json-and-csv).
+- **In JSON files, line breaks within a value of the type `JSON` become spaces,** because each row has to stay on one line.
 
 ## Waiting for Kuba
 

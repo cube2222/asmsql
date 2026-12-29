@@ -1,6 +1,34 @@
 //! Settings for the whole process.
 
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use crate::copy::remove_unfinished;
+use std::{mem::zeroed, ptr::{null, null_mut}, sync::atomic::{AtomicBool, Ordering::Relaxed}};
+
+/// Makes Ctrl-C and other signals that end the process first remove files that `COPY` hasn't finished. This is for programs to call when they start, before there are
+/// other threads.
+pub fn clean_up_at_signals() {
+    unsafe {
+        let mut signals = zeroed();
+        libc::sigemptyset(&mut signals);
+        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            let mut action: libc::sigaction = zeroed();
+            libc::sigaction(signal, null(), &mut action);
+            // For example with `nohup`.
+            if action.sa_sigaction != libc::SIG_IGN {
+                libc::sigaddset(&mut signals, signal);
+            }
+        }
+        // Threads that start later do the same, so only this one gets them.
+        libc::pthread_sigmask(libc::SIG_BLOCK, &signals, null_mut());
+        std::thread::spawn(move || {
+            let mut signal = 0;
+            libc::sigwait(&signals, &mut signal);
+            remove_unfinished();
+            // From here on, it's as if nobody had waited for it.
+            libc::pthread_sigmask(libc::SIG_UNBLOCK, &signals, null_mut());
+            libc::raise(signal);
+        });
+    }
+}
 
 /// Makes the system's allocator take memory in large regions, and keep what's freed.
 /// This is for programs to call when they start, because it affects everything in the process.

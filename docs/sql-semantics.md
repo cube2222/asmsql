@@ -500,6 +500,24 @@ DataFusion has no JSON type.
 
 Everybody reads an empty field in CSV as null, and also `""`.
 
+## Writing files
+
+`COPY (SELECT ...) TO 'file.csv'`, tried on 2026-12-29:
+
+| | PostgreSQL | DuckDB | DataFusion | Ours |
+|---|---|---|---|---|
+| Without a format, `x.csv` | Its own text format | CSV | CSV | CSV |
+| `x.abc` | The same | CSV | Error | Error |
+| `x.tsv` | The same | **CSV with commas** | Error | Tabs |
+| A header in CSV | No | Yes | Yes | Yes |
+| Null and an empty text in CSV | Nothing, and `""` | The same | Both are nothing | Like PostgreSQL |
+| Texts with `#` in CSV | As they are | In quotes | As they are | As they are |
+| The same name twice, `a, a` | Twice | `a, a_1` | Error, or twice if they are from two tables | Like DuckDB |
+| `NaN` in JSON | - | `NaN`, which isn't JSON | `null` | `null` |
+| `1.50` in JSON | - | `1.5` | `1.50` | `1.50` |
+| A failure in the middle | **Half a file** | The old file stays | **An empty file** | The old file stays |
+| `COPY ... TO '/dev/stdout'` into a file with something in it | - | **Overwrites it** | - | Goes on after it |
+
 ## They all agree
 
 - `sum`, `min`, `max` and `avg` of no rows are null, and `count` is 0.

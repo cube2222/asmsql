@@ -275,7 +275,7 @@ pub fn finish(query: &Totals, workers: Vec<Worker>, memory: &QueryMemory, option
     layout.texts.iter().for_each(|&at| group[at..at + 3].copy_from_slice(&best_texts[at..at + 3]));
     let kernel = GroupKernel::new(&query.rows);
     if let Some(table) = &query.table {
-        let ending = group_table::Ending::new(table, &query.output, memory, stop);
+        let ending = group_table::Ending::new(table, &query.output, memory, stop, None);
         let mut worker = group_table::Worker::new(&ending);
         unsafe { worker.add(&kernel, group.as_ptr().cast(), 1, NO_STATE)? };
         return ending.finish(vec![worker], options, cancel);

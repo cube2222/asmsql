@@ -287,6 +287,7 @@ fn of_text(function: &TextFunction, value: &Expr, column: Names) -> String {
         TextFunction::IntervalPart(IntervalPart::Months) => format!("months({text})"),
         TextFunction::IntervalPart(IntervalPart::Days) => format!("days({text})"),
         TextFunction::IntervalText => format!("{within}::VARCHAR"),
+        TextFunction::Csv(_) => format!("csv({text})"),
         TextFunction::Prefix(64) if matches!(value.ty, Type::Interval(_)) => format!("microseconds({text})"),
         TextFunction::Json(function) => {
             let value = format!("{within}{}", function.path_in_sql());

@@ -33,10 +33,17 @@ impl Default for Hashing {
 }
 
 impl Hashing {
-    /// For a part of a statement, by its number.
-    pub fn of_part(number: usize, mask: u32) -> Self {
-        Hashing { seed: hash(0, [number as u32]), mask }
+    /// For a part of a statement, by its number. See [`seed_for_file`] for `seed`.
+    pub fn of_part(number: usize, seed: u32, mask: u32) -> Self {
+        Hashing { seed: hash(seed, [number as u32]), mask }
     }
+}
+
+/// A seed for a statement that writes its rows to a file. Whoever reads that would otherwise start with the same seed again. It goes by the versions of the files that the
+/// statement reads. So it's also another one if the same statement reads what it has written before, as in `COPY (SELECT DISTINCT * FROM 'a.csv') TO 'a.csv'`, but it stays
+/// the same for as long as they do. All other statements use 0.
+pub fn seed_for_file(versions: impl IntoIterator<Item = Vec<u8>>) -> u32 {
+    versions.into_iter().fold(1, |seed, version| hash(seed, [of_text(&version) as u32]))
 }
 
 /// Values with 64 bits are two words, first the low one.
@@ -259,15 +266,17 @@ mod tests {
     fn parts_have_different_orders() {
         const ROWS: u32 = 1 << 18;
         for words in [|i: u32| [i, 0], |i: u32| [i << 12, 0], |i: u32| [i % 500, i / 500], |i: u32| [i.wrapping_mul(0x9e37_79b1), i >> 3]] {
-            for (before, after) in [(0, 1), (1, 0), (1, 2), (3, 4), (3, 5), (6, 200)] {
-                let [before, after] = [before, after].map(|number| Hashing::of_part(number, u32::MAX).seed);
+            let files = [&b"a"[..], b"b"].map(|version| seed_for_file([version.to_vec()]));
+            let of_files = [((0, files[0]), (0, 0)), ((0, files[0]), (0, files[1])), ((2, files[1]), (0, 0))];
+            for (before, after) in [(0, 1), (1, 0), (1, 2), (3, 4), (3, 5), (6, 200)].map(|(before, after)| ((before, 0), (after, 0))).into_iter().chain(of_files) {
+                let [before, after] = [before, after].map(|(number, seed)| Hashing::of_part(number, seed, u32::MAX).seed);
                 let mut rows: Vec<u32> = (0..ROWS).collect();
                 rows.sort_by_cached_key(|row| hash(before, words(*row)));
                 for some in rows.chunks_exact(1 << 12) {
                     let mut buckets = [0; 64];
                     some.iter().for_each(|row| buckets[(hash(after, words(*row)) >> 26) as usize] += 1);
                     // 64 on average.
-                    assert!(buckets.iter().all(|count| (10..150).contains(count)), "{before:x} and {after:x}: {buckets:?}");
+                    assert!(buckets.iter().all(|count| (10..150).contains(count)), "{before:?} and {after:?}: {buckets:?}");
                 }
             }
         }

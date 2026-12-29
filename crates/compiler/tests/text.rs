@@ -4,7 +4,7 @@ mod kernels;
 
 use backend::{Builder, Kernel, P, Pool};
 use compiler::{
-    CalculatedRegex, Case, ColumnType, CompareFn, Comparison, ConstantText, End, Error, Nulls, Pad, Pattern, Regex, RegexBuffers, Replace, RowFunction, Substring, TEXT_DECODE_SLACK, TEXT_SLACK, Text, TextDecodeFn, TextDecoder, TextFn,
+    CalculatedRegex, Case, ColumnType, CompareFn, Comparison, ConstantText, CsvField, End, Error, Nulls, Pad, Pattern, Regex, RegexBuffers, Replace, RowFunction, Substring, TEXT_DECODE_SLACK, TEXT_SLACK, Text, TextDecodeFn, TextDecoder, TextFn,
     TextForms, TextFunction, TextInput, TextList, TextNumbers, TextRange, TextWork, Trim, Type, WorkSize, Zone, compare_columns, compare_texts, error_at, parse_text, run_text,
 };
 use kernels::{Random, Row, Views, applied, check, check_rows, text};
@@ -134,6 +134,24 @@ fn check_interpreter(pattern: &str, group: usize, with: &str, options: &str, str
                 assert_eq!(String::from_utf8_lossy(&result), String::from_utf8_lossy(&regex.apply_text(text)), "{}", context());
             }
         }
+    }
+}
+
+/// Fields of CSV files, which only get quotes if they need them.
+#[test]
+fn fields() {
+    let mut random = Random(23);
+    let parts = [",", ";", "\"", "'", "\n", "\r", "\t", "a", "b", " ", "NULL", "NUL", "ü", "€", "a longer one, with more than 16 bytes", "0123456789", "\u{2c2c}"];
+    for round in 0..300 {
+        let texts: Vec<Vec<u8>> = (0..40).map(|_| (0..random.below(6)).flat_map(|_| parts[random.below(parts.len())].bytes()).collect()).collect();
+        // The start and the length are the same as for a longer one here.
+        let null = [&b""[..], b"NULL", b"a", b"a longer one"][random.below(4)].to_vec();
+        let field = CsvField { delimiter: b",;\t|a"[random.below(5)], quote: b"\"'"[random.below(2)], null };
+        check(&TextFunction::Csv(field), &texts, &Views::new(&texts, &mut random), round % 5 == 0, |_| true);
+    }
+    let field = CsvField { delimiter: b',', quote: b'"', null: b"NA".to_vec() };
+    for (text, expected) in [("", "\"\""), ("a", "a"), ("NA", "\"NA\""), ("NAN", "NAN"), ("a,b", "\"a,b\""), ("\"", "\"\"\"\""), ("a\nb", "\"a\nb\""), ("a;b", "a;b")] {
+        assert_eq!(field.apply(text.as_bytes()), expected.as_bytes());
     }
 }
 

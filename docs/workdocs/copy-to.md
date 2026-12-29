@@ -31,16 +31,19 @@ Tried with DuckDB 2.0.1, DataFusion 56 and PostgreSQL 18.7. PostgreSQL's replaci
 
 ## How it runs
 
-1. **Each thread encodes what it has just calculated.** The result isn't collected first. For Parquet, a thread fills row groups of its own, and for CSV and JSON blocks of text.
-2. **One task writes the blocks in order,** while the others go on. Rows keep the order of the file, or of the `ORDER BY`, like any other result. If a thread is far ahead, it waits, so that memory stays limited.
-3. **The file gets another name while it's written,** in the same folder, and its real one at the end. So a query that fails leaves the old file as it was. ([Decision](../clarifications.md#writing-files)) The other name is removed after an error, and when the query is cancelled. That's not possible for things that aren't files, such as `/dev/stdout`, which are written directly.
-4. **It returns the number of rows.**
+**For CSV and JSON, the query returns lines.** `COPY (SELECT a, s FROM t) TO 'x.csv'` runs the same as `SELECT a || ',' || csv(s) || '\n' FROM (SELECT a, s FROM t)`, where `csv` adds quotes if a text needs them. For JSON, it's `json_object('a', a, 's', s) || '\n'`. The first design had a kernel of its own for that, but `concat` already is that kernel: it has names and delimiters as constants, goes by the statistics, and calculates functions of texts from dictionaries only once for each entry. All 16 columns of `lineitem` take 0.95 s of CPU time that way, with reading them.
+
+1. **Rows aren't collected** if they can be used right away: those of a table or a join that nothing sorts or groups. Each thread copies its lines into blocks of 1 MB. All other results are only known at the end and are in memory anyway, so several threads then turn them into blocks.
+2. **The blocks are written in order,** by whichever thread has the next one, so there's no task of its own for that. Meanwhile, the others go on. Once 256 MB are waiting, a thread that's ahead waits as well. It never waits for a part of the table that no thread has started yet, because nobody may be left for it then.
+3. **The file gets another name while it's written,** in the same folder, and its real one at the end. So a query that fails leaves the old file as it was. ([Decision](../clarifications.md#writing-files)) The other name is removed after an error, and also if the process is told to end.
+4. **Things that aren't files,** such as pipes, are written directly. A few queries run a second time in another way if the first one fails, and what's in a pipe can't be taken back. So if something in the query can fail, its rows are collected there.
+5. **It returns the number of rows,** except for `/dev/stdout`, where only the rows go.
 
 **A query can read the file that it replaces,** as in `COPY (SELECT DISTINCT * FROM 'a.csv') TO 'a.csv'`, because the old one stays there until the end.
 
 ## Where we go further
 
-- **Generated encoders,** as for reading. One kernel for each query writes a row of CSV or JSON: names of fields and delimiters are constants in it, and numbers, dates and texts use the code of `concat` and `to_json`. We know from the statistics that a column has no nulls, or how many digits a number has at most.
+- **Generated encoders,** as for reading. One kernel for each query writes a row of CSV or JSON, see above. We know from the statistics that a column has no nulls, or how many digits a number has at most.
 - **Each column chunk gets the encoding that suits it.** The first rows of a row group are encoded in several ways, and the smallest result that's fast to read wins: dictionaries, differences for sorted numbers and timestamps, or splitting the bytes of floats. DuckDB and others mostly use dictionaries, and plain values otherwise.
 - **Files that are fast to read, also for others:** row groups of about 122,880 rows, exact smallest and largest values, a page index, and Bloom filters where a dictionary doesn't fit.
 - **Copying Parquet to Parquet** could take over pages as they are, if a column stays the same and no row is left out. That's for later.

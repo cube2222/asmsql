@@ -111,6 +111,10 @@ impl Storage for S3File {
         format!("s3://{}/{}", self.0.bucket.name, self.0.key)
     }
 
+    fn version(&self) -> Vec<u8> {
+        self.0.etag.get().map_or(vec![], |etag| etag.clone().into())
+    }
+
     fn is_remote(&self) -> bool {
         true
     }

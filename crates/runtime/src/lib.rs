@@ -10,6 +10,7 @@ mod bound;
 mod broken;
 mod choice;
 mod chosen;
+mod copy;
 mod each_value;
 mod describe;
 mod extremes;
@@ -50,6 +51,7 @@ mod zstd;
 
 pub use batch::Filtering;
 pub use compiler::{AtOnce, Bounds, ByRows, Column, ColumnType, ComparingPairs, Estimate, Estimates, Facts, Optimization, OptimizerOptions, SubqueryFilters, Finished, JoinRule, Joins, Left, Link, LinkKind, Progress, Schema, Stage, Type, Zone};
+pub use copy::CopyOptions;
 pub use groups::{GroupOptions, MergeEarly, Strategy};
 pub use recursion::RoundOptions;
 pub use joins::{RangeSearch, GroupsFirst, JoinOptions, JoinedRows, KeyFilters, Tables};
@@ -57,7 +59,7 @@ pub use kernels::Compiled;
 pub use lines::{BrokenLine, LineFormat, LineOptions, LineTable};
 pub use memory::{MemoryColumn, MemoryTable};
 pub use parquet::ParquetTable;
-pub use process::{allow_many_files, give_memory_back, use_large_regions};
+pub use process::{allow_many_files, clean_up_at_signals, give_memory_back, use_large_regions};
 pub use record::Note;
 pub use result::{QueryResult, Rows, Value};
 pub use s3::S3Options;
@@ -69,7 +71,8 @@ use batch::{OfTable, TableKernel, TextKernels};
 use bound::Start;
 use broken::catch;
 use chosen::ChosenTable;
-use compiler::{Command, Kind, Pipelines, Scan, SortedGroups, Statement, with_levels};
+use compiler::{Command, CopyTo, Kind, Pipelines, Scan, SortedGroups, Statement, with_levels};
+use copy::{Copy, TakesLines};
 use find::Opened;
 use limit::{QueryMemory, ReadMemory};
 use program::{Execution, Notes};
@@ -301,6 +304,7 @@ pub struct Options {
     pub record: bool,
     pub s3: S3Options,
     pub lines: LineOptions,
+    pub copy: CopyOptions,
     /// The time zone of all timestamps that have one. Usually, that's the one of the machine.
     pub time_zone: Zone,
 }
@@ -324,6 +328,7 @@ impl Default for Options {
             record: false,
             s3: S3Options::default(),
             lines: LineOptions::default(),
+            copy: CopyOptions::default(),
             // As for most programs, it's UTC if the machine has one that doesn't exist.
             time_zone: Zone::local().unwrap_or_else(|_| Zone::utc()),
         }
@@ -438,26 +443,38 @@ impl Engine {
         let mut commands = VecDeque::from(commands);
         while let Some(command) = commands.pop_front() {
             let result = with_levels(command.statement().levels(), || match command {
-                Command::Query(statement) => self.run_statement(statement, if self.options.record { Notes::Short } else { Notes::None }, &mut opened, cancel).map(Some),
+                Command::Query(statement) => self.run_statement(statement, None, self.usual_notes(), &mut opened, cancel).map(Some),
+                Command::Copy { statement, to } => self.run_statement(statement, Some(&to), self.usual_notes(), &mut opened, cancel).map(|result| Some(result).filter(|_| !to.is_output())),
                 Command::View { place, statement } => self.check_view(place, &statement, &commands, &mut opened, cancel).map(|()| None),
                 Command::Describe(statement) => self.describe(&statement, &mut opened, cancel).map(Some),
-                Command::Explain { statement, runs } => self.explain(statement, runs, &mut opened, cancel).map(Some),
+                Command::Explain { statement, to, runs } => self.explain(statement, to.as_ref(), runs, &mut opened, cancel).map(Some),
             })?;
             result.into_iter().for_each(&mut pass_on);
         }
         Ok(())
     }
 
-    fn run_statement(&self, statement: Statement, notes: Notes, opened: &mut Opened, cancel: &Cancel) -> Result<QueryResult> {
+    fn usual_notes(&self) -> Notes {
+        if self.options.record { Notes::Short } else { Notes::None }
+    }
+
+    /// With `to`, the rows go to a file, and the result says how many there are.
+    fn run_statement(&self, statement: Statement, to: Option<&CopyTo>, notes: Notes, opened: &mut Opened, cancel: &Cancel) -> Result<QueryResult> {
         let before = (Compiled::so_far(), JoinedRows::so_far());
         let record = (notes != Notes::None).then(|| Arc::new(Record::new()));
         let recording = record.clone().map(|record| cancel.recording(record));
         let cancel = recording.as_ref().unwrap_or(cancel);
         let tables = self.tables_of(&statement, opened, cancel)?;
         let memory = QueryMemory::new(self.options.query_memory);
-        let result = catch(|| Execution::new(self, &tables, &memory, notes).run(&statement, cancel));
+        let copy = to.map(|to| Copy::new(&to.file, &self.options.copy, self.options.threads, &memory)).transpose()?;
+        let result = catch(|| Execution::new(self, &tables, &memory, notes).copying(to.zip(copy.as_ref())).run(&statement, cancel));
         self.keep_memory(memory.most());
         let (rows, names) = result.map_err(|error| if let Error::Line(broken) = error { self.io.block_on(broken.with_number()) } else { error })?;
+        if let Some(copy) = copy {
+            copy.finish()?;
+            // Later statements may read the new file.
+            opened.clear();
+        }
         // Unmapping files that were opened for this query takes a while, and nobody has to wait for it.
         self.io.spawn_blocking(move || drop(tables));
         Ok(QueryResult { names, rows, compiled: Compiled::so_far().since(before.0), joined: JoinedRows::so_far().since(before.1), record: record.map_or(vec![], |record| record.take()) })
@@ -470,16 +487,16 @@ impl Engine {
     }
 
     /// Runs a query over a single table.
-    fn run_table(&self, table: &Table, pipelines: &Pipelines, memory: &QueryMemory, cancel: &Cancel) -> Result<Rows> {
+    fn run_table(&self, table: &Table, pipelines: &Pipelines, to: Option<&dyn TakesLines>, memory: &QueryMemory, cancel: &Cancel) -> Result<Rows> {
         let input = WholeTable { engine: self, table, scan: &pipelines.scan, memory };
-        self.run(&input, &[(pipelines, self.filtering(table))], memory, cancel)
+        self.run(&input, &[(pipelines, self.filtering(table))], to, memory, cancel)
     }
 
     /// The same for several tables, one after the other, see [`Pipelines::over_sides`].
-    fn run_tables(&self, tables: &[Arc<Table>], pipelines: &[Pipelines], memory: &QueryMemory, cancel: &Cancel) -> Result<Rows> {
+    fn run_tables(&self, tables: &[Arc<Table>], pipelines: &[Pipelines], to: Option<&dyn TakesLines>, memory: &QueryMemory, cancel: &Cancel) -> Result<Rows> {
         let input = WholeTables { engine: self, tables: tables.iter().zip(pipelines).map(|(table, pipelines)| (&**table, &pipelines.scan)).collect(), memory };
         let pipelines: Vec<(&Pipelines, Filtering)> = pipelines.iter().zip(tables).map(|(pipelines, table)| (pipelines, self.filtering(table))).collect();
-        self.run(&input, &pipelines, memory, cancel)
+        self.run(&input, &pipelines, to, memory, cancel)
     }
 
     fn filtering(&self, table: &Table) -> Filtering {
@@ -488,14 +505,15 @@ impl Engine {
         if is_expensive { Filtering::First } else { self.options.filtering }
     }
 
-    /// Runs the pipelines of a query over all rows of the input. If these are from several tables, each of them has its own.
-    fn run(&self, input: &impl Input, tables: &[(&Pipelines, Filtering)], memory: &QueryMemory, cancel: &Cancel) -> Result<Rows> {
-        let rows = self.run_kind(input, tables, memory, cancel)?;
+    /// Runs the pipelines of a query over all rows of the input. If these are from several tables, each of them has its own. With `to`, rows that aren't sorted go to a
+    /// file right away, and aren't part of the result.
+    fn run(&self, input: &impl Input, tables: &[(&Pipelines, Filtering)], to: Option<&dyn TakesLines>, memory: &QueryMemory, cancel: &Cancel) -> Result<Rows> {
+        let rows = self.run_kind(input, tables, to, memory, cancel)?;
         // What's calculated after sorting isn't copied anymore.
         Ok(rows.with_constants(tables.iter().flat_map(|(pipelines, _)| pipelines.constant_texts()).collect()))
     }
 
-    fn run_kind(&self, input: &impl Input, tables: &[(&Pipelines, Filtering)], memory: &QueryMemory, cancel: &Cancel) -> Result<Rows> {
+    fn run_kind(&self, input: &impl Input, tables: &[(&Pipelines, Filtering)], to: Option<&dyn TakesLines>, memory: &QueryMemory, cancel: &Cancel) -> Result<Rows> {
         let kind = &tables[0].0.kind;
         if kind.output().limit == Some(0) {
             return Ok(Rows::default());
@@ -508,7 +526,7 @@ impl Engine {
                     OfTable::new(scan, TableKernel::new(&select.rows), [&select.rows], *filtering, memory)
                 });
                 let tables: Vec<OfTable<_>> = of_tables.collect();
-                let shared = rows::Results::new(&select.output, memory, &stop, input.rows_if_few());
+                let shared = rows::Results::new(&select.output, memory, &stop, input.rows_if_few()).going_to(to);
                 let workers = input.read(&stop, || Ok(rows::Worker::new(&shared, &tables)))?;
                 rows::finish(&shared, workers, &self.options, cancel)
             }
@@ -530,7 +548,7 @@ impl Engine {
                 let tables: Vec<OfTable<_>> = of_tables.collect();
                 let shared = groups::Groups::new(grouped, &tables, &self.options, memory, &stop, input.running().last().map_or(0, |groups| *groups as usize));
                 let workers = input.read(&stop, || groups::Worker::new(&shared))?;
-                groups::finish(&shared, workers, input.running(), cancel)
+                groups::finish(&shared, workers, input.running(), to, cancel)
             }
         }
     }

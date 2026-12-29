@@ -2,7 +2,7 @@
 
 use crate::{common::*, memory::table, orders::{random_rule, with_last}};
 use compiler::DAY;
-use runtime::{AtOnce, ByRows, Cancel, ComparingPairs, Engine, Error, Filtering, GroupOptions, GroupsFirst, JoinOptions, KeyFilters, MemoryColumn, MemoryTable, MergeEarly, OptimizerOptions, Options, Strategy, Tables, Type};
+use runtime::{AtOnce, ByRows, Cancel, ComparingPairs, Engine, Error, Filtering, GroupOptions, GroupsFirst, JoinOptions, JoinRule, Joins, KeyFilters, MemoryColumn, MemoryTable, MergeEarly, OptimizerOptions, Options, Stage, Strategy, Tables, Type};
 use std::{
     collections::HashMap,
     path::Path,
@@ -890,6 +890,68 @@ fn random_conditions_about_one_side() {
 #[test]
 fn random_pairs_that_are_compared() {
     check_random("pairs", 12, &query_comparing_pairs);
+}
+
+/// Joins that form a cycle, where a key can come from the only match in another table. `k` is unique in most of the small ones.
+#[test]
+fn random_cycles() {
+    let found = Arc::new(AtomicUsize::new(0));
+    for seed in random::seeds("JOIN_SEED", "JOIN_SETS", 8) {
+        let mut random = Random(seed);
+        let mut table_of = |rows: usize, is_unique: bool, keys: usize| {
+            let nulls = *random.pick(&[0, 0, 5]);
+            let mut column = |name: &str, ty: Type, value: &mut dyn FnMut(usize, &mut Random) -> i64| {
+                TestColumn::new(name, ty, (0..rows).map(|row| (nulls == 0 || random.below(nulls) > 0).then(|| value(row, &mut random))).collect(), nulls > 0)
+            };
+            let mut columns = vec![
+                column("k", Type::Int32, &mut |row, random| if is_unique { row as i64 * 3 } else { random.below(keys) as i64 * 3 }),
+                column("g", Type::Int64, &mut |_, random| random.below(keys / 2 + 1) as i64),
+                column("w", Type::Int32, &mut |_, random| random.below(12) as i64),
+                column("d", Type::Decimal { digits: 9, scale: 2 }, &mut |_, random| random.below(20) as i64 * 100),
+                column("id", Type::Text, &mut |_, random| random.below(keys / 2 + 1) as i64),
+            ];
+            columns[4].texts = (0..keys / 2 + 1).map(|number| if seed % 2 == 0 { format!("a longer name, number {number}") } else { format!("n{number}") }).collect();
+            columns
+        };
+        let keys = [5, 60, 400][seed as usize % 3];
+        let sizes = [("s", keys, seed % 4 > 0), ("t", keys, true), ("u", keys, true), ("a", 1200, false), ("b", 1200, false)];
+        let tables = sizes.map(|(name, rows, is_unique)| (name, table_of(rows, is_unique, keys)));
+        let directory = Directory::new(&format!("cycles-test-{seed}"));
+        let setup: String = tables.iter().map(|(name, columns)| create_named_table(name, columns, &directory.0)).collect();
+        let between = ["s.id = t.id", "s.g = t.g", "s.g + 1 = t.g", "s.d = t.d AND s.id = t.id", "s.g = u.k AND u.id = t.id", "s.w = t.w AND s.g <= t.g", "s.id = u.id AND u.k = t.k"];
+        let mut queries = vec![];
+        for between in between {
+            let from = format!("a JOIN b ON a.w = b.w{} JOIN s ON a.k = s.k JOIN t ON b.k = t.k{}", [" + 2", "", " AND a.d < b.d"][queries.len() % 3], if between.contains("u.") { " CROSS JOIN u" } else { "" });
+            queries.extend([
+                format!("SELECT count(*), sum(a.g), max(b.d), min(s.id), max(t.w) FROM {from} WHERE {between}"),
+                format!("SELECT s.id, t.k, count(*), sum(b.g) FROM {from} WHERE {between} AND a.g > 1 GROUP BY s.id, t.k"),
+                format!("SELECT a.k, count(*) FROM {from} LEFT JOIN (SELECT k, max(g) AS g FROM u GROUP BY k) AS v ON v.k = b.g WHERE {between} AND coalesce(v.g, 1) > 0 GROUP BY a.k"),
+                format!("SELECT count(*), count(DISTINCT a.k) FROM {from} WHERE {between} AND EXISTS (SELECT * FROM u AS v WHERE v.g = b.g AND v.id <> s.id)"),
+            ]);
+        }
+        queries.extend([
+            "SELECT count(*), sum(a.g), max(s.w) FROM a, b, s WHERE a.w = b.w AND a.k = s.k AND s.id = b.id".into(),
+            "SELECT count(*), sum(a.g), max(s.w) FROM a, b, s WHERE a.w = b.w AND a.k = s.k AND s.g = b.g AND s.id = b.id".into(),
+            "SELECT s.g, count(*), sum(b.w) FROM a, b, s WHERE a.w = b.w AND a.k = s.k AND s.g = b.k GROUP BY s.g".into(),
+        ]);
+        let expected = expected(&setup, &queries);
+        let counted = {
+            let (rule, found) = (random_rule(seed + 90), found.clone());
+            let has_gained = |joins: &Joins, stage: &Stage| !stage.keys.is_subset(&joins.keys_of(stage.table));
+            let rule: JoinRule = Arc::new(move |joins, finished, estimates| {
+                found.fetch_add(finished.last().is_some_and(|finished| has_gained(joins, &finished.stage)) as usize, Relaxed);
+                rule(joins, finished, estimates)
+            });
+            Engine::new(Options { threads: 3, joins: JoinOptions { rule, ..Default::default() }, ..Default::default() })
+        };
+        for (name, mut engine) in joining_engines(seed).into_iter().chain([("random order, counted".to_string(), counted)]) {
+            tables.iter().for_each(|(name, columns)| engine.add(*name, table(columns)));
+            for (query, expected) in queries.iter().zip(&expected) {
+                check(&format!("{name}, seed {seed}: {query}"), engine.query(query), expected);
+            }
+        }
+    }
+    assert!(found.load(Relaxed) > 0, "no table was stored by a key from another one");
 }
 
 /// A condition can only fail for pairs that are still there at the end, also if they are compared before that.

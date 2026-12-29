@@ -2,9 +2,12 @@
 //!
 //! They are checked as soon as a row has a single match in each of these tables. Then that's one more filter, which runs after the
 //! lookups. If there can be several matches, it's too early for that, and they have to wait until these are copied at the end.
+//!
+//! A key that was left out can also be a part of the key for another table. In `a.store = s.store AND b.store = t.store AND s.id = t.id AND a.week = b.week`, the rows of `b` are stored by
+//! the week and the id of their store in `t`. Then `a` first looks up its own store in `s`, and that one's id and the week in `b`. See [`Progress`](crate::Progress).
 
-use super::{Table, steps::Steps};
-use crate::{Comparison, Expr, ExprKind, Facts, Finished, Input, JoinedColumn, JoinedValue, Joins, Pipeline, PipelineColumn, Stage, Step, Type, optimizer::joins::find};
+use super::{Table, keys::key_rows, steps::Steps};
+use crate::{Bounds, ColumnType, Comparison, Expr, ExprKind, Facts, Finished, Input, JoinedColumn, JoinedValue, Joins, KeyRows, Pipeline, PipelineColumn, Stage, Step, Type, Value, optimizer::joins::find};
 use std::collections::BTreeSet;
 
 impl Joins {
@@ -41,8 +44,9 @@ impl Joins {
         let mut tables = Vec::from_iter(of.contains_key(&stage.table).then_some(stage.table));
         for table in self.joined(stage, finished) {
             let other = &find(table, finished).stage;
-            let is_same = |below: &usize| *below == table && other.keys.contains(&key);
-            tables.extend(self.different(key, other, finished).0.into_iter().filter(|below| !is_same(below)));
+            // If it was looked up by this key, its first value is the same.
+            let is_same = other.keys.contains(&key);
+            tables.extend(self.different(key, other, finished).0.into_iter().skip(is_same as usize));
         }
         let single = self.single(stage, finished);
         let is_early = !of.values().any(Expr::has_made);
@@ -126,37 +130,89 @@ impl Joins {
         self.children(stage, finished).into_iter().flat_map(|table| self.below(&find(table, finished).stage, finished)).chain([stage.table]).collect()
     }
 
-    /// Adds the filters for what a stage can check. Everything else that needs columns or lookups has to be there already. `facts` has
-    /// the columns of all tables, with what's known about them in rows that have a match in all lookups.
-    pub(super) fn add_checks(&self, table: &mut Table, stage: &Stage, finished: &[Finished], facts: &Facts) {
+    /// The value of a key in the rows of a stage, for the columns of all tables. If its table doesn't have it, it's from the first one of its only matches that does.
+    fn key_of_row(&self, key: usize, stage: &Stage, finished: &[Finished]) -> Expr {
+        let of = &self.keys[key].of;
+        let table = if of.contains_key(&stage.table) { stage.table } else { self.different(key, stage, finished).0[0] };
+        self.among_all(table, &of[&table])
+    }
+
+    /// Whether a table only has some of the keys of a stored one from its matches in others, so that these have to be looked up before.
+    pub(super) fn is_after_others(&self, table: usize, stored: &Finished) -> bool {
+        !stored.stage.keys.iter().all(|key| self.keys[*key].of.contains_key(&table))
+    }
+
+    /// The keys of a stage, for the columns of all tables.
+    pub(super) fn own_keys(&self, stage: &Stage, finished: &[Finished]) -> Vec<Expr> {
+        stage.keys.iter().map(|key| self.key_of_row(*key, stage, finished)).collect()
+    }
+
+    /// The same for a table that it looks up.
+    pub(super) fn keys_to_look_up(&self, stored: &Finished, stage: &Stage, finished: &[Finished]) -> Vec<Expr> {
+        stored.stage.keys.iter().map(|key| self.key_of_row(*key, stage, finished)).collect()
+    }
+
+    /// Adds everything that a stage does with its matches in several tables: lookups by a key from one of them, and filters for what it can check. If its rows are also stored by such
+    /// a key, this returns that. Everything else that needs columns or lookups has to be there already. `facts` has the columns of all tables, with what's known about them in rows that
+    /// have a match in all lookups.
+    pub(super) fn go_across(&self, table: &mut Table, stage: &Stage, finished: &[Finished], facts: &Facts, key: Option<&[Expr]>) -> Option<KeyRows> {
         let known = |number: usize| facts.of(number);
         let conditions: Vec<Expr> = self.checks(stage, finished).iter().map(|condition| condition.simplified(&known)).collect();
-        let is_own = |expr: &Expr| self.owner(first_column(expr)) == stage.table;
-        let within = |expr: &Expr| expr.map_columns(&|column| column - self.tables[stage.table].first);
+        // These can run before some of the filters.
+        let first = self.tables[stage.table].first;
+        let mut before_filters = facts.all_bounds();
+        before_filters[first..first + self.tables[stage.table].facts.columns.len()].copy_from_slice(&table.all.all_bounds()[..self.tables[stage.table].facts.columns.len()]);
+        let late: Vec<(usize, Vec<Expr>)> = (0..table.lookups.len()).filter_map(|number| {
+            let stored = find(table.lookups[number].table, finished);
+            self.is_after_others(stage.table, stored).then(|| (number, self.keys_to_look_up(stored, stage, finished)))
+        }).collect();
+
         // The numbers of all others depend on how many columns the table has.
+        let is_own = |expr: &Expr| self.owner(first_column(expr)) == stage.table;
+        let within = |expr: &Expr| expr.map_columns(&|column| column - first);
         for value in conditions.iter().flat_map(|condition| condition.inputs()).flat_map(values).filter(|value| is_own(value)) {
             table.column(&within(value));
         }
+        let all_bounds = facts.all_bounds();
+        for (key, known) in late.iter().map(|(_, key)| (&key[..], &before_filters)).chain(key.map(|key| (key, &all_bounds))) {
+            key_rows(key, known, &mut |steps, input, bounds| {
+                values(input).into_iter().filter(|value| is_own(value)).for_each(|value| _ = table.column(&within(value)));
+                steps.add_bounded(bounds, |out| Step::Column { out, column: 0, rest: false })
+            });
+        }
+
+        let keys = |table: &mut Table, key: &[Expr], known: &[Bounds]| {
+            let mut key = key_rows(key, known, &mut |steps, input, bounds| self.across(table, stage, finished, steps, input, bounds));
+            key.pipeline.columns = table.with_joined();
+            key
+        };
+        for (number, key) in late {
+            table.lookups[number].key = keys(table, &key, &before_filters);
+        }
         for condition in conditions {
             let mut steps = Steps::default();
-            steps.keep(&condition, &mut |steps, input| {
-                let mut position = |value: &Expr| if is_own(value) { table.column(&within(value)) } else { self.stored_value(table, stage, finished, value) };
-                let (column, rest) = match &input.kind {
-                    ExprKind::Compare { op, left, right } => {
-                        let sides = [position(left), position(right)];
-                        (table.joined_position(JoinedColumn { value: JoinedValue::Comparison(*op, sides), ty: input.ty.stored(), nullable: true }), false)
-                    }
-                    ExprKind::Rest(text) => (position(text), true),
-                    _ => (position(input), false),
-                };
-                steps.add_bounded(input.bounds(&known), |out| Step::Column { out, column, rest })
-            });
+            steps.keep(&condition, &mut |steps, input| self.across(table, stage, finished, steps, input, input.bounds(&known)));
             steps.push(Step::Buffer { hash: None });
-            let others = table.lookups.iter().map(|_| PipelineColumn::plain(crate::ColumnType::Int32, false));
-            let joined = table.joined.iter().map(|column| PipelineColumn::plain(column.ty, column.nullable));
-            let columns = table.columns.iter().cloned().chain(others).chain(joined).collect();
-            table.filters.push(Pipeline { columns, loops: vec![steps.build(Input::Batch)], ..Pipeline::default() });
+            table.filters.push(Pipeline { columns: table.with_joined(), loops: vec![steps.build(Input::Batch)], ..Pipeline::default() });
         }
+        key.map(|key| keys(table, key, &all_bounds))
+    }
+
+    /// Adds the step that reads a column of any table that a stage has, or a function of one.
+    fn across(&self, table: &mut Table, stage: &Stage, finished: &[Finished], steps: &mut Steps, input: &Expr, bounds: Bounds) -> Value {
+        let mut position = |value: &Expr| {
+            let is_own = self.owner(first_column(value)) == stage.table;
+            if is_own { table.column(&value.map_columns(&|column| column - self.tables[stage.table].first)) } else { self.stored_value(table, stage, finished, value) }
+        };
+        let (column, rest) = match &input.kind {
+            ExprKind::Compare { op, left, right } => {
+                let sides = [position(left), position(right)];
+                (table.joined_position(JoinedColumn { value: JoinedValue::Comparison(*op, sides), ty: input.ty.stored(), nullable: true }), false)
+            }
+            ExprKind::Rest(text) => (position(text), true),
+            _ => (position(input), false),
+        };
+        steps.add_bounded(bounds, |out| Step::Column { out, column, rest })
     }
 
     /// The position of a column of a stored table, or of a function of one.
@@ -189,7 +245,7 @@ impl Joins {
         }
         let rows = self.stored_rows(table, stage, finished, parent.stage.table);
         let value = JoinedValue::Match { rows, table: parent.stage.table, other };
-        table.joined_position(JoinedColumn { value, ty: crate::ColumnType::Int32, nullable: false })
+        table.joined_position(JoinedColumn { value, ty: ColumnType::Int32, nullable: false })
     }
 }
 
@@ -207,6 +263,13 @@ fn first_column(value: &Expr) -> usize {
 }
 
 impl Table<'_> {
+    /// All columns that filters can read once everything else is there: its own ones, the matches, and what's joined.
+    fn with_joined(&self) -> Vec<PipelineColumn> {
+        let matches = self.lookups.iter().map(|_| PipelineColumn::plain(ColumnType::Int32, false));
+        let joined = self.joined.iter().map(|column| PipelineColumn::plain(column.ty, column.nullable));
+        self.columns.iter().cloned().chain(matches).chain(joined).collect()
+    }
+
     fn joined_position(&mut self, column: JoinedColumn) -> usize {
         let number = self.joined.iter().position(|other| *other == column).unwrap_or_else(|| {
             self.joined.push(column);

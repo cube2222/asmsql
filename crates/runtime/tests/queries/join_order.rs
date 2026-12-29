@@ -337,6 +337,32 @@ fn cycles_avoid_keys_that_repeat() {
     }
 }
 
+/// A key that would be left out can come from the only match in a table that's looked up before.
+#[test]
+fn keys_from_other_tables() {
+    let keys = |sizes: &[(&str, usize)], sql: &str| {
+        let (mut engine, order) = usual(0);
+        small_tables(&mut engine, sizes);
+        engine.query(sql).unwrap();
+        let stages = order.lock().unwrap().clone();
+        stages.iter().map(|stage| format!("{}:{}", stage.table, stage.keys.len())).collect::<Vec<_>>().join(" ")
+    };
+    let sizes = [("s", 300), ("t", 300), ("a", 20_000), ("b", 10_000)];
+    // Each `v` is in 100 rows of `b`, and each `id` once in `s` and `t`.
+    let from = "SELECT count(*) FROM a, b, s, t WHERE a.v = b.v AND a.a = s.id AND b.a = t.id";
+    assert_eq!(keys(&sizes, &format!("{from} AND s.a = t.a")), "2:1 3:1 1:2 0:0");
+    // Two of them, or one that comes through two tables.
+    assert_eq!(keys(&sizes, &format!("{from} AND s.a = t.a AND s.b + 1 = t.b")), "2:1 3:1 1:3 0:0");
+    let chain = "SELECT count(*) FROM a, b, s, t, u WHERE a.v = b.v AND a.a = s.id AND b.a = t.id AND t.c = u.id AND s.a = u.a";
+    assert_eq!(keys(&[("s", 300), ("t", 300), ("u", 200), ("a", 20_000), ("b", 10_000)], chain), "4:1 2:1 3:1 1:2 0:0");
+    // Only one of the two gets it from another table.
+    assert_eq!(keys(&sizes[1..], "SELECT count(*) FROM a, b, t WHERE a.v = b.v AND a.a = t.id AND t.b = b.b"), "2:1 0:2 1:0");
+    // Without the key, there are only two rows for each one already.
+    assert_eq!(keys(&sizes, "SELECT count(*) FROM a, b, s, t WHERE a.id = b.id AND a.a = s.id AND b.a = t.id AND s.a = t.a"), "2:1 3:1 1:1 0:0");
+    // Several rows of `t` can have the same `a`, so it's compared at the end.
+    assert_eq!(keys(&sizes, "SELECT count(*) FROM a, b, s, t WHERE a.v = b.v AND a.a = s.id AND b.a = t.a AND s.b = t.b"), "2:1 3:1 1:1 0:0");
+}
+
 #[test]
 fn finished_tables_filter_others() {
     let sizes = [("small", 50), ("large", 100_000), ("other", 120_000), ("last", 300_000)];

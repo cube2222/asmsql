@@ -339,8 +339,10 @@ impl<'a> Sample<'a> {
         for table in checked {
             if !self.matches.contains_key(table) {
                 let finished = compiler::find_finished(*table, &run.finished);
-                let (rows, keys) = self.together(&finished.stage.keys);
-                let needs_match = run.joins.needs_match(of, *table);
+                // Some of the keys can be from its matches in other tables.
+                let has_keys = finished.stage.keys.iter().all(|key| self.keys.contains_key(key));
+                let (rows, keys) = if has_keys { self.together(&finished.stage.keys) } else { Default::default() };
+                let needs_match = run.joins.needs_match(of, *table).filter(|_| has_keys);
                 // If they mustn't have a match, all others are left, and if it doesn't matter, all of them.
                 let mut matches = vec![needs_match != Some(true); self.kept];
                 if let Some(needs_match) = needs_match {

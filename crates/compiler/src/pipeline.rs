@@ -77,10 +77,10 @@ pub struct Scan {
     /// How many of the first filters can run in any order. The others rely on what these have ruled out, so they come after
     /// them, in this order.
     pub any_order: usize,
-    /// These are filters as well, which can also run in any order. Only for queries with joins. Then some of these filters and the keys of
-    /// lookups can fail, but that only counts for rows that no other one rules out.
+    /// These are filters as well, which can also run in any order, unless their key needs what others have found. Only for queries with joins. Then some of these filters and the keys
+    /// of lookups can fail, but that only counts for rows that no other one rules out.
     pub lookups: Vec<Lookup>,
-    /// What the last filters need of the tables in which rows were looked up. The positions of these come after all lookups.
+    /// What the last filters and lookups need of the tables in which rows were looked up. The positions of these come after all lookups.
     pub joined: Vec<JoinedColumn>,
     /// If set, only this many of the first rows of the table matter, also for errors.
     pub enough: Option<usize>,
@@ -264,7 +264,7 @@ pub enum JoinedValue {
 }
 
 /// Makes a row with numbers for the key of each row. Two keys are the same if all of their numbers are, or their strings.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct KeyRows {
     /// Leaves out rows where a part of the key is null, because these never have a match. Puts the others into the buffer
     /// if there can be such rows.

@@ -595,7 +595,7 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
         ("generate_series" | "range", _) => Series::new(expr, scope)?.list(),
         ("typeof", [value]) => {
             let value = exact(value, scope)?;
-            Ok(Expr::text(if types::is_null(&value) { "\"NULL\"".into() } else { value.ty.name() }.as_bytes()))
+            Ok(Expr::text(if types::is_null(&value) && !types::is_typed_null(&value) { "\"NULL\"".into() } else { value.ty.name() }.as_bytes()))
         }
         ("setseed", [value]) => random::set_seed(expr, value),
         (name, _) if random::is_internal(name) => random::value(name, &arguments, scope),
@@ -786,7 +786,9 @@ pub fn alternatives(values: &[Option<&ast::Expr>], scope: &mut dyn Scope) -> Res
         }
     }
     let is_text = |value: &Option<&ast::Expr>| value.is_some_and(|value| string(value).is_some());
-    if let Some(ty) = values.iter().zip(&results).filter(|(value, _)| !is_text(value)).find_map(|(_, result)| result.as_ref().filter(|result| !types::is_null(result))).map(|value| value.ty) {
+    let others = || values.iter().zip(&results).filter(|(value, _)| !is_text(value)).filter_map(|(_, result)| result.as_ref());
+    // Whether a value is known to be null depends on the data, so it has the same say if its type is known.
+    if let Some(ty) = others().find(|value| !types::is_null(value)).or_else(|| others().find(|value| types::is_typed_null(value))).map(|value| value.ty) {
         for (value, result) in values.iter().zip(&mut results) {
             if let Some(Side::Value(number)) = value.and_then(string).map(|text| without_quotes(text, ty)).transpose()?.flatten() {
                 *result = Some(number);

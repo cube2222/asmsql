@@ -91,6 +91,22 @@ fn numbers_in_quotes() {
     }
 }
 
+/// It depends on the data whether the planner knows that a value is null. Its type must not depend on that.
+#[test]
+fn nulls_have_a_type() {
+    const NONE: &str = "FROM t WHERE a > 5";
+    check(&format!("SELECT ARRAY(SELECT b {NONE}), typeof(ARRAY(SELECT b {NONE}))"), "[] VARCHAR[]");
+    check(&format!("SELECT (ARRAY(SELECT b {NONE}))[1] <> 'x', coalesce((ARRAY(SELECT b {NONE}))[1], '')"), "NULL ");
+    check(&format!("SELECT ARRAY(SELECT b {NONE}) || ARRAY['x'], array_append(ARRAY(SELECT price {NONE}), 1.5)"), "[x] [1.50]");
+    check(&format!("SELECT coalesce((SELECT array_agg(b) {NONE}), []) = ['x'], CASE WHEN a > 5 THEN NULL::VARCHAR[] ELSE [] END || ['x'] FROM t LIMIT 1"), "false [x]");
+    check(&format!("SELECT coalesce((SELECT max(price) {NONE}), '2') + 1, coalesce((SELECT max(a)::BIGINT {NONE}), '2') + 1, coalesce((SELECT bool_or(f) {NONE}), 'true') AND true"), "3.00 3 true");
+    check("SELECT typeof(NULL::DATE), typeof(coalesce(NULL::DATE, NULL)), typeof(coalesce(NULL::BIGINT, '5')), typeof(NULL)", "DATE DATE BIGINT \"NULL\"");
+    check("SELECT typeof(x) FROM (SELECT NULL::BIGINT AS x UNION ALL SELECT 1) LIMIT 1", "BIGINT");
+    // Nothing says what type a plain one has, so it fits anywhere.
+    check("SELECT coalesce(x, '05'), coalesce(x, 1.5), coalesce(x, DATE '2024-05-06') FROM (SELECT NULL AS x)", "05 1.5 2024-05-06");
+    check_error("SELECT coalesce(NULL::BIGINT, 'x')", "cannot convert 'x' to BIGINT");
+}
+
 #[test]
 fn aggregates_with_more_words() {
     check("SELECT sum(ALL a), count(ALL a), max(b ORDER BY a), count(DISTINCT a ORDER BY a), avg(a ORDER BY b DESC), bool_or(a = 1 ORDER BY b) FROM t", "5 3 d 2 1.6666666666666667 true");

@@ -270,6 +270,11 @@ impl Steps {
                 let bounds = Bounds { nullable: bounds.nullable, ..exact.within(expr.ty.limits()) };
                 self.add_bounded(bounds, |out| Step::Limit { out, value, check })
             }
+            ExprKind::CountBits(value) => {
+                let value = self.expression(value, column);
+                let bounds = Bounds { nullable: self.bounds(value).nullable, ..Bounds::new(0, 64) };
+                self.add_bounded(bounds, |out| Step::CountBits { out, value })
+            }
             ExprKind::Abs(value) => {
                 let mut value = self.expression(value, column);
                 let (nullable, Bounds { max, .. }) = (self.bounds(value).nullable, expr.ty.limits());

@@ -1,6 +1,6 @@
 //! Turns expressions in SQL into typed ones.
 
-use super::{Columns, Output, best_rows::{self, Which}, days, grouping::Keys, intervals, json, level::Level, lists, making_json, outside::is_name, pairs, quantiles::{self, Quantiles}, series::Series, sort_key, star::Star, subqueries::{self, Around}, tables::TableScope, types, unnest, unsupported, windows, zones};
+use super::{Columns, Output, best_rows::{self, Which}, days, grouping::Keys, integers, intervals, json, level::Level, lists, making_json, outside::is_name, pairs, quantiles::{self, Quantiles}, series::Series, sort_key, star::Star, subqueries::{self, Around}, tables::TableScope, types, unnest, unsupported, windows, zones};
 use crate::{
     Aggregate, Arithmetic, CalculatedLike, CalculatedRegex, Case, Comparison, ConstantText, Error, Expr, ExprKind, FloatFunction, Regex, Result, RowFunction, SortKey, Spread, TextFunction, TextOfRows, Trim, Type, json_values::{Form, Shape}, parse_text,
     text::cannot_convert,
@@ -279,6 +279,7 @@ fn any_expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
         _ if intervals::can_be_interval(expr) => intervals::calculated(expr, scope)?.value(),
         ast::Expr::UnaryOp { op, expr: inner } => match op {
             UnaryOperator::Plus => expression(inner, scope),
+            UnaryOperator::BitwiseNot => integers::flipped(expression(inner, scope)?),
             UnaryOperator::Not => Ok(not(predicate(inner, scope)?)),
             _ => unsupported(expr),
         },
@@ -357,6 +358,10 @@ fn any_expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
         ast::Expr::IsNotFalse(value) => Ok(not(certain(not(decided(value, false, scope)?)))),
         ast::Expr::IsNotDistinctFrom(left, right) => distinct(left, Comparison::Eq, right, scope),
         ast::Expr::IsDistinctFrom(left, right) => distinct(left, Comparison::Ne, right, scope),
+        ast::Expr::Cast { kind, expr: value, data_type, format: None } if let Some(small) = integers::small(data_type) => match kind {
+            CastKind::Cast | CastKind::DoubleColon => small.cast(expression(value, scope)?),
+            CastKind::TryCast | CastKind::SafeCast => small.try_cast(expression(value, scope)?),
+        },
         ast::Expr::Cast { kind: CastKind::Cast | CastKind::DoubleColon, expr: value, data_type, format: None } => {
             let ty = sql_type(data_type, scope)?;
             match string(value) {
@@ -383,6 +388,17 @@ fn first_true(cases: Vec<(Expr, Expr)>, otherwise: Expr) -> Result<Expr> {
 }
 
 fn binary(expr: &ast::Expr, left: &ast::Expr, op: &BinaryOperator, right: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
+    let of_bits = match op {
+        BinaryOperator::BitwiseAnd => Some(Arithmetic::And),
+        BinaryOperator::BitwiseOr => Some(Arithmetic::Or),
+        BinaryOperator::PGBitwiseXor => Some(Arithmetic::Xor),
+        BinaryOperator::PGBitwiseShiftLeft => Some(Arithmetic::ShiftLeft),
+        BinaryOperator::PGBitwiseShiftRight => Some(Arithmetic::ShiftRight),
+        _ => None,
+    };
+    if let Some(op) = of_bits {
+        return integers::of_bits(op, expression(left, scope)?, expression(right, scope)?);
+    }
     let mut arithmetic = |op| types::arithmetic(op, expression(left, scope)?, expression(right, scope)?);
     let op = match op {
         BinaryOperator::Arrow => return json::access(expr, left, right, Form::Json, scope),
@@ -628,6 +644,8 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
         ("json_extract_string", [value, path]) => json::access(expr, value, path, Form::Text, scope),
         _ if let Some(function) = name.strip_prefix("jsonb_").or_else(|| name.strip_prefix("json_")) && let Some(result) = json::of_postgres(expr, function, &arguments, scope) => result,
         ("abs", [value]) => types::absolute(expression(value, scope)?),
+        ("xor", [left, right]) => integers::of_bits(Arithmetic::Xor, expression(left, scope)?, expression(right, scope)?),
+        ("bit_count", [value]) => integers::count_bits(expression(value, scope)?),
         ("round", [value]) => types::rounded(expression(value, scope)?, 0),
         ("round", [value, digits]) if let Some(digits) = integer(digits).and_then(|digits| i32::try_from(digits).ok()) => types::rounded(expression(value, scope)?, digits),
         ("trunc", [value]) => types::truncated(expression(value, scope)?, 0),
@@ -1046,8 +1064,8 @@ fn day_next_to(text: &ast::Value, ty: Type) -> Result<Expr> {
 fn sql_type(ty: &DataType, scope: &dyn Scope) -> Result<Type> {
     let decimal = |digits, scale| Type::Decimal { digits, scale };
     match ty {
-        DataType::Int(None) | DataType::Integer(None) | DataType::Int4(None) => Ok(Type::Int32),
-        DataType::BigInt(None) | DataType::Int8(None) => Ok(Type::Int64),
+        DataType::Int(None) | DataType::Integer(None) | DataType::Int4(None) | DataType::Int32 => Ok(Type::Int32),
+        DataType::BigInt(None) | DataType::Int8(None) | DataType::Int64 => Ok(Type::Int64),
         DataType::Boolean | DataType::Bool => Ok(Type::Boolean),
         // As in DuckDB, strings can have any length, even if the type has one.
         DataType::Varchar(_) | DataType::CharacterVarying(_) | DataType::CharVarying(_) | DataType::Char(_) | DataType::Character(_) => Ok(Type::Text),

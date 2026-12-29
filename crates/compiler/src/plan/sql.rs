@@ -21,6 +21,11 @@ fn sign_of(op: Arithmetic, is_float: bool) -> &'static str {
         Arithmetic::Divide | Arithmetic::Floor => "//",
         Arithmetic::Remainder | Arithmetic::Modulo => "%",
         Arithmetic::Power => "^",
+        Arithmetic::And => "&",
+        Arithmetic::Or => "|",
+        Arithmetic::Xor => "#",
+        Arithmetic::ShiftLeft => "<<",
+        Arithmetic::ShiftRight => ">>",
     }
 }
 
@@ -114,6 +119,7 @@ impl Expr {
                 ZoneKind::StartOf(_) => of(value),
             },
             ExprKind::Abs(value) => format!("abs({})", of(value)),
+            ExprKind::CountBits(value) => format!("bit_count({})", of(value)),
             ExprKind::Hash(values) => function("hash", values),
             ExprKind::OfFloat { function, value } => match function {
                 FloatFunction::Round(digits) => format!("round({}, {digits})", of(value)),

@@ -4,7 +4,7 @@
 
 use crate::{
     Arithmetic, BestText, Bounds, Check, Code, ColumnType, Error, Input, Layout, Loop, Packed, Pipeline, Result, Step, Text, TextFunction, TextPart, Value, converted,
-    Type, error_at, float_order, from_float_order, hash, large, lists::{Item, item}, merge_spreads, multiplied, pieces::{Piece, simple_piece}, plan::NO_RESULT, print::{padded, printed},
+    Type, error_at, float_order, from_float_order, hash, large, lists::{Item, item}, merge_spreads, multiplied, pieces::{Piece, simple_piece}, plan::{NO_RESULT, TOO_LARGE}, print::{padded, printed},
 };
 use std::{cmp::Ordering, collections::{BTreeMap, HashMap}, ptr::null};
 
@@ -176,8 +176,8 @@ impl Row<'_> {
                 Step::Arithmetic { out, op, left, right, check } => {
                     let exact = get(left).zip(get(right)).map(|(left, right)| op.apply(left, right));
                     let result = exact.map(|exact| checked(exact, check, &values)).transpose()?;
-                    // Where dividing by 0 doesn't matter, the result can be anything.
-                    (out, if exact == Some(NO_RESULT) { Some(l.bounds[out.0].min) } else { result })
+                    // Where dividing by 0 or moving too many bits doesn't matter, the result can be anything.
+                    (out, if exact.is_some_and(|exact| exact >= TOO_LARGE) { Some(l.bounds[out.0].min) } else { result })
                 }
                 Step::Limit { out, value, check } => {
                     (out, get(value).map(|value| checked(value as i128, &Some(*check), &values)).transpose()?)
@@ -186,6 +186,7 @@ impl Row<'_> {
                     (out, get(left).zip(get(right)).map(|(left, right)| op.apply_to_floats(left, right, *ty)))
                 }
                 Step::Abs { out, value } => (out, get(value).map(i64::abs)),
+                Step::CountBits { out, value } => (out, get(value).map(|number| number.count_ones() as i64)),
                 Step::OfFloat { out, function, value, ty } => (out, get(value).map(|value| function.apply(value, *ty))),
                 Step::Convert { out, value, from, to, when } => {
                     let matters = when.is_none_or(|when| values[&when] == Some(1));

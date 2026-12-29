@@ -89,6 +89,13 @@ impl Statement {
 #[derive(Debug)]
 struct QueryDialect;
 
+impl QueryDialect {
+    /// The priority of all operators for bits.
+    fn of_bits(&self) -> u8 {
+        self.prec_value(Precedence::PlusMinus) - 1
+    }
+}
+
 macro_rules! as_in_duckdb {
     ($($name:ident)*) => {$(
         fn $name(&self) -> bool {
@@ -107,21 +114,35 @@ impl Dialect for QueryDialect {
     /// it. In DuckDB, they come last, and in PostgreSQL somewhere in the middle, where both would cast the key.
     ///
     /// `^` is a power, and not an operation on bits. So it comes before `*`, but after a sign, for which the parser uses the same number as for `*`. As in
-    /// PostgreSQL and DuckDB, `||` comes after `+`, so `'a' || 1 + 2` is `a3`. `~` and its relatives are the same as `LIKE`.
+    /// PostgreSQL and DuckDB, `||` comes after `+`, so `'a' || 1 + 2` is `a3`. In between are the operators for bits, which are all equal. `~` and its relatives are the
+    /// same as `LIKE`, unless there's nothing before them.
     fn get_next_precedence(&self, parser: &Parser) -> Option<std::result::Result<u8, ParserError>> {
         let of_sign = self.prec_value(Precedence::MulDivModOp);
         match parser.peek_token_ref().token {
             Token::Arrow | Token::LongArrow | Token::HashArrow | Token::HashLongArrow => Some(Ok(self.prec_value(Precedence::DoubleColon) + 1)),
             Token::Caret => Some(Ok(of_sign)),
             Token::Mul | Token::Div | Token::DuckIntDiv | Token::Mod => Some(Ok(of_sign - 1)),
+            Token::Ampersand | Token::Pipe | Token::Sharp | Token::ShiftLeft | Token::ShiftRight => Some(Ok(self.of_bits())),
             // The others from PostgreSQL about JSON, such as `@>`, are next to `||`.
-            Token::StringConcat | Token::AtArrow | Token::ArrowAt | Token::Question | Token::QuestionPipe | Token::QuestionAnd => Some(Ok(self.prec_value(Precedence::PlusMinus) - 1)),
+            Token::StringConcat | Token::AtArrow | Token::ArrowAt | Token::Question | Token::QuestionPipe | Token::QuestionAnd => Some(Ok(self.of_bits() - 1)),
             // It's only between a key and a value, as in `json_object('a': 1)`.
             Token::Colon => Some(Ok(self.prec_unknown())),
             Token::Tilde | Token::TildeAsterisk | Token::ExclamationMarkTilde | Token::ExclamationMarkTildeAsterisk
             | Token::DoubleTilde | Token::DoubleTildeAsterisk | Token::ExclamationMarkDoubleTilde | Token::ExclamationMarkDoubleTildeAsterisk => Some(Ok(self.prec_value(Precedence::Like))),
             _ => None,
         }
+    }
+
+    /// For the bits of a number, `~` comes after `+`, so `~1 + 1` is -3, as in PostgreSQL and DuckDB.
+    fn parse_prefix(&self, parser: &mut Parser) -> Option<std::result::Result<ast::Expr, ParserError>> {
+        let is_flipped = parser.consume_token(&Token::Tilde);
+        is_flipped.then(|| Ok(ast::Expr::UnaryOp { op: ast::UnaryOperator::BitwiseNot, expr: Box::new(parser.parse_subexpr(self.of_bits())?) }))
+    }
+
+    /// The parser only knows `#` in PostgreSQL.
+    fn parse_infix(&self, parser: &mut Parser, left: &ast::Expr, precedence: u8) -> Option<std::result::Result<ast::Expr, ParserError>> {
+        let is_xor = parser.consume_token(&Token::Sharp);
+        is_xor.then(|| Ok(ast::Expr::BinaryOp { left: Box::new(left.clone()), op: ast::BinaryOperator::PGBitwiseXor, right: Box::new(parser.parse_subexpr(precedence)?) }))
     }
 
     /// As in PostgreSQL and DuckDB, `LIKE` comes before `=`, so `s LIKE 'a%' = true` is about whether it matches.

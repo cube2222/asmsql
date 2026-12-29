@@ -512,6 +512,12 @@ impl Generator<'_> {
                 let result = floats::arithmetic(self.f, *op, *ty, left, right, None);
                 (out, Scalar { number: self.from_vector(*out, result.cast(), *ty == ColumnType::Int32), present })
             }
+            Step::CountBits { out, value } => {
+                let bits = f.fmov_d_x(get(value).number);
+                let counts = f.cnt_16b(bits.cast());
+                let count = f.uaddlv_16b(counts);
+                (out, Scalar { number: f.fmov_x_d(count), ..get(value) })
+            }
             Step::Abs { out, value } => (out, Scalar { number: f.abs_x(get(value).number), ..get(value) }),
             Step::OfFloat { out, function, value, ty } => {
                 let (present, vector, is_narrow) = (get(value).present, self.vector(*value), *ty == ColumnType::Int32);
@@ -1139,6 +1145,9 @@ impl Generator<'_> {
         if op.divides() {
             return self.division(op, [left, right], [left_bounds, right_bounds], check, present);
         }
+        if op.is_about_bits() {
+            return self.of_bits(op, [left, right], [left_bounds, right_bounds], check, present);
+        }
         let exact = op.range(left_bounds, right_bounds);
         let check = match check {
             Some(check) if !exact.fits(Bounds::ANY) => check,
@@ -1170,6 +1179,38 @@ impl Generator<'_> {
         };
         self.limit(result, exact, check, present);
         result
+    }
+
+    fn of_bits(&mut self, op: Arithmetic, [left, right]: [Val<X>; 2], bounds: [Bounds; 2], check: Option<Check>, present: Option<Val<X>>) -> Val<X> {
+        let is_possible = Exact::from(bounds[1]).fits(Bounds::new(0, 63));
+        match op {
+            Arithmetic::And => self.f.and_x(left, right),
+            Arithmetic::Or => self.f.orr_x(left, right),
+            Arithmetic::Xor => self.f.eor_x(left, right),
+            Arithmetic::ShiftRight => {
+                let most = self.f.constant::<X>(63);
+                let by = if is_possible { right } else { self.f.select_x(right, Cond::Above, most, most, right) };
+                self.f.asr_x_by(left, by)
+            }
+            _ => {
+                let result = self.f.lsl_x_by(left, right);
+                let Some(check) = check else { return result };
+                // Nothing got lost if moving it back returns the same.
+                let back = self.f.asr_x_by(result, right);
+                let mut wrong = self.f.eor_x(back, left);
+                if !is_possible {
+                    let high = self.f.lsr_x(right, 6);
+                    wrong = self.f.orr_x(wrong, high);
+                }
+                // For 0, it doesn't matter how far.
+                let zero = self.f.constant::<X>(0);
+                let wrong = self.f.select_x(left, Cond::Eq, zero, zero, wrong);
+                let wrong = self.if_matters(wrong, check, present);
+                self.f.branch_x(wrong, Cond::Ne, zero, self.failures.range);
+                self.limit(result, op.range(bounds[0], bounds[1]), check, present);
+                result
+            }
+        }
     }
 
     fn division(&mut self, op: Arithmetic, [left, right]: [Val<X>; 2], bounds: [Bounds; 2], check: Option<Check>, present: Option<Val<X>>) -> Val<X> {

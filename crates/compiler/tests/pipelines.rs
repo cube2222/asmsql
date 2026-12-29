@@ -328,8 +328,27 @@ impl Expressions<'_> {
             let value = self.number(depth - 1);
             return if value.ty == Type::Boolean { value } else { value.abs() };
         }
+        if self.random.chance(15) {
+            return self.of_bits(depth - 1);
+        }
         let op = self.random.pick(&[Arithmetic::Add, Arithmetic::Subtract, Arithmetic::Multiply, Arithmetic::Multiply, Arithmetic::Divide, Arithmetic::Remainder]);
         let [left, right] = [self.number(depth - 1), self.number(depth - 1)];
+        Expr::arithmetic(op, left, right, ty)
+    }
+
+    /// Something with the bits of whole numbers. Moving them mostly goes by a small number, because others leave nothing.
+    fn of_bits(&mut self, depth: usize) -> Expr {
+        let as_number = |value: Expr| if value.ty == Type::Boolean { value.cast(Type::Int64) } else { value };
+        let left = as_number(self.number(depth));
+        let op = self.random.pick(&[Arithmetic::And, Arithmetic::Or, Arithmetic::Xor, Arithmetic::ShiftLeft, Arithmetic::ShiftRight]);
+        if self.random.chance(20) {
+            return left.count_bits();
+        }
+        let right = as_number(self.number(depth));
+        let is_shift = matches!(op, Arithmetic::ShiftLeft | Arithmetic::ShiftRight);
+        let most = self.random.pick(&[5, 32, 64, 70]);
+        let right = if is_shift && self.random.chance(80) { Expr::arithmetic(Arithmetic::Modulo, right, Expr::constant(most, Type::Int64), Type::Int64) } else { right };
+        let ty = if op == Arithmetic::ShiftRight { left.ty } else { Type::Int64 };
         Expr::arithmetic(op, left, right, ty)
     }
 

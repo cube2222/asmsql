@@ -20,10 +20,25 @@ pub enum Arithmetic {
     Modulo,
     /// The left side to the power of the right one. Only for floats.
     Power,
+    /// Of each bit of two whole numbers. Negative ones have a 1 in front of their bits, as often as needed.
+    And,
+    Or,
+    Xor,
+    /// Moves the bits of the left side by the right one, which is the same as multiplying with a power of two. Fails if that doesn't fit, and if they would be moved by a
+    /// negative number.
+    ShiftLeft,
+    /// The other way around, which is rounded down. If all bits are gone, or for a negative number, it's 0, or -1 if the left side is negative.
+    ShiftRight,
 }
 
 /// In place of the result of dividing by 0. It doesn't fit in any type, so that fails.
 pub const NO_RESULT: i128 = i128::MAX;
+
+/// The same where the bits of a number don't fit in anything.
+pub const TOO_LARGE: i128 = i128::MAX - 1;
+
+/// After that many, nothing is left of a number with 64 bits but its sign.
+const MOST_SHIFTED: i128 = 63;
 
 impl Arithmetic {
     /// The exact result.
@@ -42,6 +57,12 @@ impl Arithmetic {
             Arithmetic::Floor => left.div_euclid(right),
             Arithmetic::Modulo => left.rem_euclid(right),
             Arithmetic::Power => unreachable!("this is for floats"),
+            Arithmetic::And => left & right,
+            Arithmetic::Or => left | right,
+            Arithmetic::Xor => left ^ right,
+            Arithmetic::ShiftLeft if left == 0 => 0,
+            Arithmetic::ShiftLeft => if (0..=MOST_SHIFTED).contains(&right) { left.saturating_mul(1 << right) } else { TOO_LARGE },
+            Arithmetic::ShiftRight => left >> if (0..=MOST_SHIFTED).contains(&right) { right } else { MOST_SHIFTED },
         }
     }
 
@@ -64,13 +85,17 @@ impl Arithmetic {
                 let power = math::power(&mut math::Simple, bits[0], bits[1]);
                 return if is_narrow { narrowed(power) as i32 as i64 } else { power as i64 };
             }
-            Arithmetic::Floor | Arithmetic::Modulo => unreachable!("these are for whole numbers"),
+            Arithmetic::Floor | Arithmetic::Modulo | Arithmetic::And | Arithmetic::Or | Arithmetic::Xor | Arithmetic::ShiftLeft | Arithmetic::ShiftRight => unreachable!("these are for whole numbers"),
         };
         if is_narrow { or_nan32(result as f32, &[left as u32, right as u32]) as i32 as i64 } else { or_nan64(result, &bits) as i64 }
     }
 
     pub fn divides(self) -> bool {
         matches!(self, Arithmetic::Divide | Arithmetic::Remainder | Arithmetic::Floor | Arithmetic::Modulo)
+    }
+
+    pub fn is_about_bits(self) -> bool {
+        matches!(self, Arithmetic::And | Arithmetic::Or | Arithmetic::Xor | Arithmetic::ShiftLeft | Arithmetic::ShiftRight)
     }
 
     /// All results, including [`NO_RESULT`] if the right side can be 0.
@@ -82,7 +107,13 @@ impl Arithmetic {
 
     /// The same without that.
     pub fn results(self, left: impl Into<Exact>, right: impl Into<Exact>) -> Exact {
-        let (left, right) = (left.into(), right.into());
+        let (left, right): (Exact, Exact) = (left.into(), right.into());
+        if let Arithmetic::And | Arithmetic::Or | Arithmetic::Xor = self {
+            return self.results_of_bits(left, right);
+        }
+        if let Arithmetic::ShiftLeft | Arithmetic::ShiftRight = self {
+            return self.results_of_shift(left, right);
+        }
         if self == Arithmetic::Remainder {
             let largest = right.min.unsigned_abs().max(right.max.unsigned_abs()).saturating_sub(1) as i128;
             return Exact { min: left.min.clamp(-largest, 0), max: left.max.clamp(0, largest) };
@@ -100,6 +131,38 @@ impl Arithmetic {
             Some(Exact { min: min.min(result), max: max.max(result) })
         });
         range.unwrap_or(Exact { min: 0, max: 0 })
+    }
+
+    fn results_of_bits(self, left: Exact, right: Exact) -> Exact {
+        // Bits before the first one that differs from the sign stay the same.
+        let bits = [left.min, left.max, right.min, right.max].map(|number| 128 - (number ^ number >> 127).leading_zeros()).into_iter().max().expect("there are four");
+        let largest = i128::MAX >> (127 - bits);
+        let smallest = if left.min < 0 || right.min < 0 { -1 - largest } else { 0 };
+        match self {
+            // No larger than either side that can't be negative.
+            Arithmetic::And => match (left.min >= 0, right.min >= 0) {
+                (true, true) => Exact { min: 0, max: left.max.min(right.max) },
+                (true, false) => Exact { min: 0, max: left.max },
+                (false, true) => Exact { min: 0, max: right.max },
+                (false, false) => Exact { min: smallest, max: left.max.max(right.max) },
+            },
+            Arithmetic::Or if smallest == 0 => Exact { min: left.min.max(right.min), max: largest },
+            Arithmetic::Or => Exact { min: left.min.min(right.min), max: largest },
+            _ => Exact { min: smallest, max: largest },
+        }
+    }
+
+    fn results_of_shift(self, left: Exact, right: Exact) -> Exact {
+        let is_possible = Exact { min: 0, max: MOST_SHIFTED };
+        let is_always = is_possible.contains(right.min) && is_possible.contains(right.max);
+        if self == Arithmetic::ShiftLeft && !is_always && [left.min, left.max] != [0; 2] {
+            return Exact { min: self.apply_to_large(left.min.min(0), MOST_SHIFTED), max: TOO_LARGE };
+        }
+        // The last one stands for all that are too large or negative.
+        let ends = [right.min.clamp(0, MOST_SHIFTED), if is_always { right.max } else { MOST_SHIFTED }];
+        let results = ends.map(|by| [left.min, left.max].map(|left| self.apply_to_large(left, by)));
+        let all = || results.as_flattened().iter().copied();
+        Exact { min: all().min().expect("there are four"), max: all().max().expect("there are four") }
     }
 }
 

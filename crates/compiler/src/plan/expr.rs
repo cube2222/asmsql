@@ -70,6 +70,8 @@ pub enum ExprKind {
     InZone { function: ZoneFunction, value: Box<Expr> },
     /// A number without its sign. Fails if the type can't have it, which is only possible for the smallest integer.
     Abs(Box<Expr>),
+    /// How many of the 64 bits of a whole number are 1.
+    CountBits(Box<Expr>),
     /// Of two floats that have its type.
     FloatArithmetic { op: Arithmetic, left: Box<Expr>, right: Box<Expr> },
     /// A number that's always the same for the same values, and hardly ever for others. It has 62 bits, and is never negative. None of the values can be null.
@@ -511,6 +513,10 @@ impl Expr {
         Expr { ty: self.ty, kind: ExprKind::Abs(Box::new(self)) }
     }
 
+    pub fn count_bits(self) -> Expr {
+        Expr { ty: Type::Int32, kind: ExprKind::CountBits(Box::new(self)) }
+    }
+
     pub fn of_float(function: FloatFunction, value: Expr) -> Expr {
         Expr { ty: value.ty, kind: ExprKind::OfFloat { function, value: Box::new(value) } }
     }
@@ -559,7 +565,7 @@ impl Expr {
             ExprKind::Arithmetic { left, right, .. } | ExprKind::Compare { left, right, .. } | ExprKind::Extreme { left, right, .. } => vec![left, right],
             ExprKind::Parsed { value, error } => vec![value, error],
             ExprKind::FloatArithmetic { left, right, .. } => vec![left, right],
-            ExprKind::Convert(value) | ExprKind::OfDate { value, .. } | ExprKind::InZone { value, .. } | ExprKind::Abs(value) | ExprKind::OfFloat { value, .. } => vec![value],
+            ExprKind::Convert(value) | ExprKind::OfDate { value, .. } | ExprKind::InZone { value, .. } | ExprKind::Abs(value) | ExprKind::CountBits(value) | ExprKind::OfFloat { value, .. } => vec![value],
             ExprKind::Cast(value) | ExprKind::FloatOrder(value) | ExprKind::Not(value) | ExprKind::IsNull(value) => vec![value],
             ExprKind::In { value, .. } | ExprKind::FromFloatOrder(value) | ExprKind::Rest(value) | ExprKind::OfText { value, .. } | ExprKind::Padded { value, .. } => vec![value],
             ExprKind::EachValue { list, .. } => vec![list],
@@ -592,6 +598,7 @@ impl Expr {
             ExprKind::OfFloat { function, value } => ExprKind::OfFloat { function: *function, value: change(value) },
             ExprKind::Convert(value) => ExprKind::Convert(change(value)),
             ExprKind::Abs(value) => ExprKind::Abs(change(value)),
+            ExprKind::CountBits(value) => ExprKind::CountBits(change(value)),
             ExprKind::OfDate { function, value } => ExprKind::OfDate { function: *function, value: change(value) },
             ExprKind::InZone { function, value } => ExprKind::InZone { function: *function, value: change(value) },
             ExprKind::FloatOrder(value) => ExprKind::FloatOrder(change(value)),
@@ -654,6 +661,7 @@ impl Expr {
             ExprKind::Case { then, otherwise, .. } => either_bounds([then, otherwise], [bounds[1], bounds[2]]),
             ExprKind::Arithmetic { op, left, right } => Bounds { nullable, ..op.results(bounds[0].of(left.ty), bounds[1].of(right.ty)).within(self.ty.limits()) },
             ExprKind::Abs(value) => Bounds { nullable, ..bounds[0].of(value.ty).abs().within(self.ty.limits()) },
+            ExprKind::CountBits(_) => Bounds { nullable, ..Bounds::new(0, 64) },
             ExprKind::Cast(value) => Bounds { nullable, ..bounds[0].of(value.ty).within(self.ty.limits()) },
             ExprKind::OfDate { function, .. } => Bounds { nullable, ..Exact::from(function.bounds(bounds[0])).within(self.ty.limits()) },
             ExprKind::InZone { function, .. } => Bounds { nullable, ..function.bounds(bounds[0]).within(self.ty.limits()) },

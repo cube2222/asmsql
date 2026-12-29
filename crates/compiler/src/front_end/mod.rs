@@ -9,6 +9,7 @@ mod depth;
 mod expression;
 mod formats;
 mod grouping;
+mod integers;
 mod intervals;
 mod json;
 mod json_table;
@@ -1508,7 +1509,7 @@ mod tests {
             "select max(a - d) from ints",
             "select max(-d) from ints",
             "select max(cast(cast(a as decimal(38, 20)) as int)) from ints",
-            "select max(cast(a as smallint)) from ints",
+            "select max(cast(a as bit(3))) from ints",
             "select max(cast(a as decimal(39, 0))) from ints",
             "select max(try_cast(d as double)) from ints",
             "select max(a + 'text') from ints",

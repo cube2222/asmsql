@@ -1,7 +1,7 @@
 //! Intervals of all kinds: as they come out of a calculation, and stored with all of their parts. Compared with DuckDB, apart from sums, which it doesn't have.
 
 use crate::common::*;
-use runtime::{Engine, Options, Type, Value, Zone};
+use runtime::{Engine, MemoryColumn, MemoryTable, Options, Type, Value, Zone};
 
 const DAY: i64 = compiler::DAY;
 const HOUR: i64 = DAY / 24;
@@ -196,4 +196,29 @@ fn in_a_recursion() {
     // Those of the same length would have to be the same row.
     let error = engine.query("WITH RECURSIVE r AS (SELECT INTERVAL '1 month' AS i UNION SELECT i * 2 FROM r WHERE i < INTERVAL '5 years') SELECT i FROM r").unwrap_err();
     assert!(error.to_string().contains("`UNION ALL` works"), "{error}");
+}
+
+/// Whatever is printed can be read again, and so can other ways to write it. Texts that nothing needs can't fail.
+#[test]
+fn from_texts() {
+    let exprs = [
+        "i::VARCHAR::INTERVAL", "(j::VARCHAR)::INTERVAL + t", "days::VARCHAR::INTERVAL", "CAST(time::VARCHAR AS INTERVAL) * 2", "extract(day FROM i::VARCHAR::INTERVAL)",
+        "i::VARCHAR::INTERVAL = i", "CASE WHEN n > 2 THEN n || ' days' ELSE n || ' hours' END::INTERVAL", "TRY_CAST(n || CASE WHEN n > 0 THEN ' month' ELSE ' things' END AS INTERVAL)",
+        "CASE WHEN n > 0 THEN (n || CASE WHEN n > 0 THEN ' month' ELSE ' things' END)::INTERVAL END", "coalesce(TRY_CAST(n::VARCHAR || ' x' AS INTERVAL), i)",
+    ];
+    let mut queries: Vec<String> = exprs.iter().map(|expr| format!("SELECT {expr} FROM {{}}")).collect();
+    queries.extend(["SELECT max(i::VARCHAR::INTERVAL), min((n || ' days')::INTERVAL) FROM {}", "SELECT n, count(*) FROM {} WHERE (n || ' days')::INTERVAL > INTERVAL '25 hours' GROUP BY n"].map(Into::into));
+    check_queries(&queries, &[], 7, "UTC");
+
+    let mut engine = engine();
+    let texts = ["1 day", "", "1h30m", "2 weeks", "P1DT12H", "3 10:20:30", "1 day, 2:03:04", "1.5 months", "26:00:00", "-1 year 2 mons ago", "300000000 years", "1 thing"];
+    engine.add("t", MemoryTable::new(vec![("s".into(), MemoryColumn::text(&texts.map(|text| Some(text).filter(|text| !text.is_empty()))))]));
+    let read = |sql: &str| engine.query(sql).map(|result| result.rows.iter().map(|row| row.map(|value| value.map_or("NULL".into(), |value| value.to_string())).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>());
+    let expected = ["1 day", "NULL", "01:30:00", "14 days", "1 day 12:00:00", "3 days 10:20:30", "1 day 02:03:04", "1 month 15 days", "26:00:00", "10 months", "NULL", "NULL"];
+    assert_eq!(read("SELECT TRY_CAST(s AS INTERVAL) FROM t").unwrap(), expected);
+    assert_eq!(read("SELECT count(*) FROM t WHERE s LIKE '% day' AND s::INTERVAL = INTERVAL '24 hours'").unwrap(), ["1"]);
+    let error = read("SELECT s::INTERVAL FROM t WHERE s LIKE '1 t%'").unwrap_err().to_string();
+    assert!(error.contains("cannot convert '1 thing' to INTERVAL"), "{error}");
+    let error = read("SELECT count(*) FROM t WHERE coalesce(s, '')::INTERVAL > INTERVAL '1 day' AND s IS NULL").unwrap_err().to_string();
+    assert!(error.contains("cannot convert an empty string"), "{error}");
 }

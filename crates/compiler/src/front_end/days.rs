@@ -340,7 +340,7 @@ fn units_since_1970(expr: &ast::Expr, value: Timed, unit: i64) -> Result<Expr> {
 /// enough for all of them, and in nanoseconds, the first day would start before the first timestamp.
 fn start_of(name: &str, value: Expr) -> Result<Expr> {
     if types::is_null(&value) {
-        return Ok(Expr::null(if value.ty.is_time_of_day() { Type::Time } else { Type::Timestamp }));
+        return Ok(Expr::null(if value.ty.is_time_of_day() { Type::Time } else { value.ty.zone().map_or(Type::Timestamp, Type::TimestampTz) }));
     }
     // As for timestamps, microseconds are enough for all of them.
     let value = types::as_time(value, Type::Time);

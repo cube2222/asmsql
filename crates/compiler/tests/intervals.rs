@@ -2,12 +2,14 @@
 
 mod kernels;
 
+use backend::{Kernel, Pool};
 use compiler::{
-    DAY, IntervalKind, RowFunction, TextFunction, Type,
+    DAY, IntervalKind, RowFunction, Text, TextFn, TextFunction, TextWork, Type,
     intervals::{IntervalPart, MONTH, simple_pack, unpacked},
     write_interval,
 };
 use kernels::{Random, Row, Views, check, check_rows};
+use std::ptr::null_mut;
 
 /// The months, days and microseconds of one, where the length still fits.
 fn parts(random: &mut Random) -> [i64; 3] {
@@ -87,4 +89,76 @@ fn printing() {
     assert_eq!(text([14, 3, 26 * DAY / 24]), "1 year 2 months 3 days 26:00:00");
     assert_eq!(text([-1, 1, -1]), "-1 month 1 day -00:00:00.000001");
     assert_eq!(text([0, 0, 0]), "00:00:00");
+}
+
+/// Something like an interval, or exactly the usual ways to write one.
+fn written(is_usual: bool, random: &mut Random) -> String {
+    let digits = |random: &mut Random, most: usize| (0..1 + random.below(most)).map(|_| char::from(b'0' + random.below(10) as u8)).collect::<String>();
+    let mut text = String::new();
+    for part in 0..1 + random.below(3) {
+        if part > 0 {
+            text += if !is_usual && random.below(10) == 0 { ["", "  ", ", ", ","][random.below(4)] } else { " " };
+        }
+        text += ["", "", "-", "+"][random.below(4)];
+        if random.below(3) == 0 {
+            text += &format!("{}:{:02}:{:02}", digits(random, 3), random.below(if is_usual { 60 } else { 63 }), random.below(60));
+            if random.below(2) == 0 {
+                text += &format!(".{}", digits(random, if is_usual { 6 } else { 9 }));
+            }
+            continue;
+        }
+        let most = [2, 2, 4, if is_usual { 4 } else { 11 }][random.below(4)];
+        text += &digits(random, most);
+        text += if is_usual { "" } else { ["", "", "", ".5", ".25", "."][random.below(6)] };
+        text += [" ", " ", ""][random.below(3)];
+        let units = ["day", "days", "hour", "hours", "h", "m", "min", "MINUTES", "Seconds", "s", "month", "mons", "year", "years", "week", "quarter", "ms", "us", "decades"];
+        let others = ["millisecond", "microseconds", "centuries", "dayx", "", "d ago", "\u{e9}", "sundays", "@@@", "[", "week\0", "{"];
+        text += if !is_usual && random.below(5) == 0 { others[random.below(others.len())] } else { units[random.below(units.len())] };
+    }
+    if !is_usual && random.below(10) == 0 {
+        text = ["P1Y2M3DT4H5M6.5S", "PT15M", "P2W", "P", "PT", "P1H", "3 10:20:30", "5", "", " ", " 1 day", "1 day ", "1 day ago", "1 day -", "10:20", "-:10:20", "1:2:3", "1 1 1", "1 day5"][random.below(19)].into();
+    }
+    text
+}
+
+#[test]
+fn from_texts() {
+    let mut random = Random(3);
+    for round in 0..600 {
+        let texts: Vec<Vec<u8>> = (0..100).map(|_| written(false, &mut random).into_bytes()).collect();
+        let views = Views::new(&texts, &mut random);
+        for explains in [true, false] {
+            check(&TextFunction::ReadInterval { explains }, &texts, &views, round % 10 == 0, |_| true);
+        }
+    }
+}
+
+/// Plain Rust would be much slower.
+#[test]
+fn usual_texts_have_a_kernel() {
+    let mut random = Random(4);
+    let kernel = Kernel::new(&TextFunction::ReadInterval { explains: true }.generate().allocate(Pool::ALL));
+    for _ in 0..5000 {
+        let text = written(true, &mut random);
+        let views = Views::new(&[text.clone().into_bytes()], &mut Random(1));
+        let (mut result, mut memory) = (Text::default(), [0u8; 128]);
+        let mut work = TextWork { strings: memory.as_mut_ptr(), stack: null_mut(), bitmap: null_mut() };
+        let left = unsafe { kernel.function::<TextFn>()(views.views.as_ptr(), 1, (&raw mut result).cast(), &mut work) };
+        assert_eq!(left, 0, "{text}");
+    }
+}
+
+/// Every unit, also in uppercase, and texts that look like one.
+#[test]
+fn units() {
+    const NAMES: [&str; 33] = [
+        "millennium", "millennia", "century", "centuries", "c", "decade", "decades", "decs", "year", "years", "y", "yrs", "quarter", "quarters", "month", "mon", "mons", "week", "weeks", "w", "day",
+        "days", "d", "hours", "h", "hrs", "minutes", "min", "m", "seconds", "secs", "msec", "usecs",
+    ];
+    let mut texts: Vec<Vec<u8>> = vec![];
+    for name in NAMES {
+        texts.extend([format!("3 {name}"), format!("-3{}", name.to_uppercase()), format!("3 {name}x"), format!("3 x{name}"), format!("3 {}", &name[1..])].map(String::into_bytes));
+        assert!(TextFunction::ReadInterval { explains: false }.apply_text(format!("3 {name}").as_bytes()).len() >= 12, "{name}");
+    }
+    check(&TextFunction::ReadInterval { explains: true }, &texts, &Views::new(&texts, &mut Random(1)), true, |_| true);
 }

@@ -303,10 +303,11 @@ CLARIFICATIONS, CHOICES = "docs/clarifications.md", "docs/workdocs/choices-to-re
 ON_PURPOSE = [
     ("an error in all others", r"^SELECT a\.k FROM .* JOIN .* CAST\(a\.s|10 % x", f"An error in a row that the result doesn't need may disappear. {CLARIFICATIONS}#errors"),
     ("not supported here", r"^regexp_replace\(CAST\(NULL.*\\2\\1", f"A constant regular expression that's broken is always an error. {CLARIFICATIONS}#choices-that-kuba-doesnt-oppose"),
-    ("with columns", r"AS DATE\) [+-] INTERVAL", "A date plus days is a date, but an interval from a column could also have hours, so it's a timestamp. docs/sql-semantics.md#dates-and-timestamps"),
+    ("with columns", r"AS DATE\) [+-] (INTERVAL|CAST\(NULL AS INTERVAL)", "A date plus days is a date, but an interval from a column could also have hours, so it's a timestamp. docs/sql-semantics.md#dates-and-timestamps"),
     ("with columns", r"DECIMAL\((30,20|38,0)\)", "Both sides get as many digits after the point first, which can be more than 38 together. That's an error, as in DuckDB and DataFusion. docs/sql-semantics.md#numbers"),
-    ("with columns", r"AS VARCHAR\) AS INTERVAL|array_append.*VARCHAR.*NULL\)", "Not there yet: only constants can be cast to intervals. And a null of no type fits anywhere"),
+    ("with columns", r"array_append.*VARCHAR.*NULL\)", "A null of no type fits anywhere"),
     ("not supported here", r"week.*NULL AS INTERVAL", "There's no `week` of an interval. The others return null for null"),
+    ("another type", r"<< NULL", "`<<` always returns a BIGINT"),
     ("another order", r"", "Rows with the same key can come in any order, and others often agree about these anyway"),
     ("only works here", r" MINUS ", "Another word for `EXCEPT`, as in Oracle"),
     ("another value", r"(LIMIT|OFFSET) \d", "Which rows a `LIMIT` leaves is only certain if there's an order for all of them"),

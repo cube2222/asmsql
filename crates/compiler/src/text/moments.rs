@@ -327,7 +327,7 @@ impl MomentFormat {
         // After a text that didn't have all digits, some others aren't tried like that. If the next try fails, too, it's twice as many.
         const MOST_SKIPPED: u64 = 128;
         let (mut texts, at, [skipped, step, next_try]) = InTexts::with_state([0, 1, 0]);
-        texts.empty_error = self.empty.as_ptr() as u64;
+        texts.empty[1] = self.empty.as_ptr() as u64;
         let left = texts.left();
         let f = texts.f();
         let (at, again, one_by_one) = (f.variable(at), f.label(), f.label());

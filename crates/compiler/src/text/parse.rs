@@ -182,10 +182,10 @@ pub(crate) struct InTexts {
     len: Var<X>,
     end: Var<P>,
     next: Label,
-    empty: Label,
+    of_empty: Label,
     unusual: Label,
-    /// The address of the error for empty strings.
-    pub(crate) empty_error: u64,
+    /// Both numbers of the result for empty strings. At first, the second one is the address of an error.
+    pub(crate) empty: [u64; 2],
 }
 
 impl InTexts {
@@ -243,7 +243,7 @@ impl InTexts {
         let at = f.select_p(len, Cond::BelowEq, most, inside, outside);
         let end = f.add_p(at, len);
         let end = f.variable(end);
-        (InTexts { f, input, left, out, work, len, end, next, empty, unusual, empty_error: EMPTY.as_ptr() as u64 }, at, state)
+        (InTexts { f, input, left, out, work, len, end, next, of_empty: empty, unusual, empty: [0, EMPTY.as_ptr() as u64] }, at, state)
     }
 
     /// Continues with the next string, or returns after the last one.
@@ -269,9 +269,9 @@ impl OfValues for InTexts {
 
     fn into_function(mut self) -> Function {
         let f = &mut self.f;
-        f.place(self.empty);
-        let (zero, error) = (f.constant::<X>(0), f.constant::<X>(self.empty_error));
-        f.stp_x(zero, error, self.out, 0);
+        f.place(self.of_empty);
+        let [first, second] = self.empty.map(|number| f.constant::<X>(number));
+        f.stp_x(first, second, self.out, 0);
         self.advance();
         let mut f = self.f;
         f.place(self.unusual);

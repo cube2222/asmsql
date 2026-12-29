@@ -88,10 +88,13 @@ pub const DAYS_PER_MONTH: i64 = 30;
 pub const SECONDS_PER_DAY: f64 = 86_400.0;
 
 impl Interval {
-    /// Such as `3` and `MONTH`, or `1 year -2.5 days 10:20:30` without a unit.
+    /// Such as `3` and `MONTH`, or `1 year -2.5 days 10:20:30` without a unit. As in PostgreSQL, that can also be `1h30m`, `3 10:20:30`, or `P1DT12H` as in ISO 8601.
     pub fn new(text: &str, unit: Option<&DateTimeField>) -> Option<Interval> {
         if let Some(unit) = unit {
             return Interval::times(text.trim(), &unit.to_string());
+        }
+        if let Some(text) = text.trim().strip_prefix('P') {
+            return Interval::of_iso(text);
         }
         let mut sum = Interval::default();
         let mut words = words(text).into_iter().peekable();
@@ -100,12 +103,31 @@ impl Interval {
             let next = match word {
                 time if time.contains(':') => Interval { micros: clock(time)?, ..Default::default() },
                 "ago" if words.peek().is_none() => return sum.times_exactly(-1),
-                // At the end, a number without a unit is one of seconds.
+                // Before a time, a number without a unit is one of days, and at the end, it's one of seconds.
+                number if words.peek().is_some_and(|next| next.contains(':')) => Interval::times(number, "day")?,
                 number => Interval::times(number, words.next().unwrap_or("second"))?,
             };
             sum = sum.plus(next)?;
         }
         Some(sum)
+    }
+
+    /// What comes after the `P`, such as `1Y2M3DT4H5M6.5S`. An `M` stands for minutes after the `T`, and for months before it.
+    fn of_iso(text: &str) -> Option<Interval> {
+        let (days, time) = text.split_once('T').map_or((text, None), |(days, time)| (days, Some(time)));
+        let mut sum = None;
+        for (part, units) in [(days, &[('Y', "year"), ('M', "month"), ('W', "week"), ('D', "day")][..]), (time.unwrap_or(""), &[('H', "hour"), ('M', "minute"), ('S', "second")])] {
+            let mut rest = part;
+            while let Some(at) = rest.find(|char: char| char.is_ascii_alphabetic()) {
+                let (_, unit) = units.iter().find(|(letter, _)| rest[at..].starts_with(*letter))?;
+                sum = Some(Interval::times(&rest[..at], unit)?.plus(sum.unwrap_or_default())?);
+                rest = &rest[at + 1..];
+            }
+            if !rest.is_empty() {
+                return None;
+            }
+        }
+        sum
     }
 
     /// This many units, which can have digits after the point.
@@ -185,14 +207,10 @@ impl Interval {
     }
 }
 
-/// The words of a text, where a unit can also come right after its number.
+/// The words of a text, where a unit can also come right after its number, and a number right after the unit before. There can be commas in between.
 fn words(text: &str) -> Vec<&str> {
-    let split = |word| {
-        let word: &str = word;
-        let at = word.find(|char: char| char.is_ascii_alphabetic()).filter(|at| *at > 0);
-        at.map_or(vec![word], |at| vec![&word[..at], &word[at..]])
-    };
-    text.split_whitespace().flat_map(split).collect()
+    let words = text.split(|char: char| char.is_whitespace() || char == ',').filter(|word| !word.is_empty());
+    words.flat_map(|word| word.as_bytes().chunk_by(|a, b| a.is_ascii_alphabetic() == b.is_ascii_alphabetic())).map(|part| str::from_utf8(part).unwrap_or("?")).collect()
 }
 
 /// A number without its point, and how many digits come after it.
@@ -216,27 +234,56 @@ fn clock(text: &str) -> Option<i64> {
     (!text.starts_with(':') && minutes < 60 && seconds < 60).then_some(sign * (hours * HOUR + minutes * MINUTE + seconds * SECOND + micros))
 }
 
+/// Other names for some parts of a date or an interval.
+const OTHER_NAMES: [(&str, &str); 34] = [
+    ("y", "year"),
+    ("yr", "year"),
+    ("yrs", "year"),
+    ("mon", "month"),
+    ("mons", "month"),
+    ("w", "week"),
+    ("d", "day"),
+    ("dayofmonth", "day"),
+    ("h", "hour"),
+    ("hr", "hour"),
+    ("hrs", "hour"),
+    ("m", "minute"),
+    ("min", "minute"),
+    ("mins", "minute"),
+    ("s", "second"),
+    ("sec", "second"),
+    ("secs", "second"),
+    ("ms", "millisecond"),
+    ("msec", "millisecond"),
+    ("msecs", "millisecond"),
+    ("us", "microsecond"),
+    ("usec", "microsecond"),
+    ("usecs", "microsecond"),
+    ("centuries", "century"),
+    ("millennia", "millennium"),
+    ("millenia", "millennium"),
+    ("millenium", "millennium"),
+    ("weekofyear", "week"),
+    ("dayofweek", "dow"),
+    ("weekday", "dow"),
+    ("dayofyear", "doy"),
+    ("c", "century"),
+    ("dec", "decade"),
+    ("decs", "decade"),
+];
+
 /// The names of the same part of a date or an interval. Many have a second one for several of them.
 pub fn part_name(name: &str) -> String {
     let name = name.to_lowercase();
-    let short = match &name[..] {
-        "y" | "yr" | "yrs" => "year",
-        "mon" | "mons" => "month",
-        "w" => "week",
-        "d" | "dayofmonth" => "day",
-        "h" | "hr" | "hrs" => "hour",
-        "m" | "min" | "mins" => "minute",
-        "s" | "sec" | "secs" => "second",
-        "ms" | "msec" | "msecs" => "millisecond",
-        "us" | "usec" | "usecs" => "microsecond",
-        "centuries" => "century",
-        "millennia" | "millenia" | "millenium" => "millennium",
-        "weekofyear" => "week",
-        "dayofweek" | "weekday" => "dow",
-        "dayofyear" => "doy",
-        other => other.strip_suffix('s').unwrap_or(other),
-    };
-    short.into()
+    let other = OTHER_NAMES.iter().find(|(other, _)| *other == name).map(|(_, part)| *part);
+    other.unwrap_or(name.strip_suffix('s').unwrap_or(&name)).into()
+}
+
+/// All names that units can have, in lowercase.
+pub fn unit_names() -> Vec<String> {
+    let units = ["millennium", "century", "decade", "year", "quarter", "month", "week", "day", "hour", "minute", "second", "millisecond", "microsecond"];
+    let others = OTHER_NAMES.iter().filter(|(_, part)| units.contains(part)).map(|(other, _)| other.to_string());
+    units.iter().flat_map(|unit| [unit.to_string(), format!("{unit}s")]).chain(others).collect()
 }
 
 #[cfg(test)]
@@ -324,6 +371,13 @@ mod tests {
             ("90", interval(0, 0, 90 * SECOND)),
             ("1 day 2 hours ago", interval(0, -1, -2 * HOUR)),
             ("00:00:00.1234567", interval(0, 0, 123_456)),
+            ("1h30m", interval(0, 0, HOUR + 30 * MINUTE)),
+            ("2 days, 3:04:05", interval(0, 2, 3 * HOUR + 4 * MINUTE + 5 * SECOND)),
+            ("3 10:20", interval(0, 3, 10 * HOUR + 20 * MINUTE)),
+            ("P1Y2M3DT4H5M6.5S", interval(14, 3, 4 * HOUR + 5 * MINUTE + 6 * SECOND + SECOND / 2)),
+            (" PT-1.5H ", interval(0, 0, -HOUR - 30 * MINUTE)),
+            ("P2W", interval(0, 14, 0)),
+            ("P", None), ("PT", None), ("P1", None), ("P1H", None), ("PT1D", None), ("PD", None), ("p1D", None), ("P1DT1HT1H", None),
             ("day", None), ("", None), ("1 day 5x", None), ("1:2:3:4", None), ("10:60", None), ("10:00:60", None), (":10", None), ("1.2.3 days", None), ("1.-5 days", None), ("- days", None), ("ago 1 day", None),
             ("10:00:00.x", None), ("99999999999999999999 days", None), ("9223372036854775807 years", None),
         ] {

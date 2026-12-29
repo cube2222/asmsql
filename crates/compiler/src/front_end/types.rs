@@ -73,10 +73,11 @@ fn common_of<'a>(values: impl Iterator<Item = &'a Expr> + Clone, common: impl Fn
     Ok(nulls().fold(ty, |ty, null| common(ty, null).unwrap_or(ty)))
 }
 
-/// A null fits next to values of any type.
+/// A null fits next to values of any type. Its own one only counts if both have one in common.
 fn with_same_type([left, right]: [Expr; 2]) -> [Expr; 2] {
     let (left_ty, right_ty) = (left.ty, right.ty);
-    [if is_null(&left) { Expr::null(right_ty) } else { left }, if is_null(&right) { Expr::null(left_ty) } else { right }]
+    let next_to = |side: Expr, other: Type| if is_null(&side) && !(is_typed_null(&side) && common(side.ty, other).is_ok()) { Expr::null(other) } else { side };
+    [next_to(left, right_ty), next_to(right, left_ty)]
 }
 
 /// The number that's stored for a value with 64 bits plus or minus an offset that isn't negative. If the result doesn't fit, it's the last number in
@@ -497,7 +498,7 @@ pub fn cast(value: Expr, ty: Type) -> Result<Expr> {
         // Hardly anything fits in 64 bits then.
         (Text, Decimal { scale: 19.., .. }) => Ok(Expr::text_to_large(value, ty, false).as_small()),
         (Text, to) if can_parse(to) => Ok(Expr::parsed(value, to)),
-        (Text, Interval(_)) if let ExprKind::Text(text) = &value.kind => intervals::constant(&String::from_utf8_lossy(text.bytes()))?.value(),
+        (Text, Interval(_)) => intervals::of_text(value, false),
         (from, to) => unsupported(format!("casting {from} to {to}")),
     }
 }
@@ -525,6 +526,7 @@ pub fn try_cast(value: Expr, ty: Type) -> Result<Expr> {
         (Type::Json, Type::Map(to)) => maps::of_json(value, *to, true),
         (Type::Struct(_) | Type::Map(_), _) | (_, Type::Struct(_) | Type::Map(_)) => cast(value, ty),
         (Type::Text, to) if can_parse(to) => Ok(Expr::parsed_or_null(value, to)),
+        (Type::Text, Type::Interval(_)) => intervals::of_text(value, true),
         (Type::Json, to) if can_parse(to) && to != Type::Text => Ok(Expr::json_or_null(json_cast(to), value)),
         (Type::Json, Type::List(to)) => lists::of_json(value, *to, true),
         (Type::List(_), Type::List(to)) => lists::cast(value, *to, true),
@@ -1277,7 +1279,7 @@ pub fn concat_with(separator: Expr, values: Vec<Expr>) -> Result<Expr> {
 /// -1, 0 or 1. It's 0 for NaN, as in PostgreSQL and DuckDB.
 pub fn sign(value: Expr) -> Result<Expr> {
     if is_null(&value) {
-        return Ok(value);
+        return Ok(Expr::null(Type::Int32));
     }
     let ty = value.ty;
     let is_negative = against(Comparison::Lt, value.clone(), 0, 0)?;

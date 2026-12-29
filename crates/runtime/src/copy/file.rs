@@ -8,11 +8,11 @@ use crate::{Error, Result};
 use std::{
     ffi::OsStr,
     fs::{self, File, OpenOptions},
+    hash::{BuildHasher, RandomState},
     io::{self, Seek, Write},
     os::{fd::AsFd, unix::ffi::OsStrExt},
     path::{Path, PathBuf},
-    process,
-    sync::{Mutex, atomic::{AtomicUsize, Ordering::Relaxed}},
+    sync::Mutex,
 };
 
 /// What a statement writes: a file, or a folder with a file for each partition. All files have a number. A single one has 0.
@@ -76,12 +76,15 @@ fn remove(path: &Path) {
 }
 
 impl Places {
-    /// Another name in the same folder.
-    fn new(finished: PathBuf, folder: &Path) -> Places {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let unfinished = folder.join(format!(".sqlasm-{}-{}.unfinished", process::id(), NEXT.fetch_add(1, Relaxed)));
-        UNFINISHED.lock().unwrap().push(unfinished.clone());
-        Places { unfinished, finished }
+    /// Creates something with another name in this folder. If that fails, there are no places, because dropping them would remove what somebody else has there.
+    fn create<T>(finished: PathBuf, folder: &Path, create: impl FnOnce(&Path) -> io::Result<T>) -> io::Result<(T, Places)> {
+        // Every `RandomState` has different keys. The number of the process wouldn't be enough, because several containers can have the same ones, and write to the same disk.
+        let unfinished = folder.join(format!(".sqlasm-{:016x}.unfinished", RandomState::new().hash_one(())));
+        // Whoever removes all of them waits until this one is among them.
+        let mut all = UNFINISHED.lock().unwrap();
+        let created = create(&unfinished)?;
+        all.push(unfinished.clone());
+        Ok((created, Places { unfinished, finished }))
     }
 }
 
@@ -118,7 +121,7 @@ impl NewFiles {
     pub fn folder(name: &str, ending: &'static str, overwrites: bool) -> Result<NewFiles> {
         let error = |source| Error::Io { name: name.into(), source };
         let path = Path::new(name);
-        let places = match before(path).map_err(error)? {
+        let ((), places) = match before(path).map_err(error)? {
             Some(before) if !before.is_dir() => return Err(error(io::ErrorKind::NotADirectory.into())),
             Some(_) => {
                 if !overwrites && fs::read_dir(path).map_err(error)?.next().is_some() {
@@ -126,11 +129,10 @@ impl NewFiles {
                 }
                 let finished = fs::canonicalize(path).map_err(error)?;
                 // It can be on a disk of its own, and then nothing could be moved there.
-                Places::new(finished.clone(), &finished)
+                Places::create(finished.clone(), &finished, |place| fs::create_dir(place))
             }
-            None => Places::new(path.into(), parent(path)),
-        };
-        fs::create_dir(&places.unfinished).map_err(error)?;
+            None => Places::create(path.into(), parent(path), |place| fs::create_dir(place)),
+        }.map_err(error)?;
         Ok(NewFiles { name: name.into(), kind: Kind::Folder(Folder::new(ending)), places: Some(places), is_empty: true })
     }
 
@@ -154,8 +156,7 @@ impl NewFiles {
         }
         let finished = if before.is_some() { fs::canonicalize(path)? } else { path.into() };
         let folder = parent(&finished).to_path_buf();
-        let places = Places::new(finished, &folder);
-        let file = OpenOptions::new().write(true).create_new(true).open(&places.unfinished)?;
+        let (file, places) = Places::create(finished, &folder, |place| OpenOptions::new().write(true).create_new(true).open(place))?;
         if let Some(before) = before {
             file.set_permissions(before.permissions())?;
         }
@@ -272,5 +273,33 @@ impl Folder {
                 self.open -= 1;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Another process may be writing something with the same name.
+    #[test]
+    fn what_others_write_stays() {
+        let folder = std::env::temp_dir().join(format!("sqlasm-places-{}", std::process::id()));
+        fs::create_dir(&folder).unwrap();
+        let mut place = PathBuf::new();
+        let created = Places::create(folder.join("file"), &folder, |unfinished| {
+            place = unfinished.into();
+            fs::write(unfinished, "theirs")?;
+            OpenOptions::new().write(true).create_new(true).open(unfinished)
+        });
+        assert_eq!(created.map(|_| ()).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&place).unwrap(), "theirs");
+        assert!(!UNFINISHED.lock().unwrap().contains(&place));
+        // Our own is removed if nobody finishes it.
+        let ((), places) = Places::create(folder.join("file"), &folder, |unfinished| fs::create_dir(unfinished)).unwrap();
+        assert!(places.unfinished != place && places.unfinished.is_dir());
+        let ours = places.unfinished.clone();
+        drop(places);
+        assert!(!ours.exists());
+        fs::remove_dir_all(&folder).unwrap();
     }
 }

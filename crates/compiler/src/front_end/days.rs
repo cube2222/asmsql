@@ -547,7 +547,7 @@ pub fn age(end: Expr, start: Expr) -> Interval {
     let months = calculation(Arithmetic::Subtract, difference(DateFunction::Months), one, Type::Int64);
     let micros = signed(is_forward.clone(), sum(micros, more, Type::Int64), Type::Int64);
     let [days, micros] = [Arithmetic::Divide, Arithmetic::Remainder].map(|op| with_constant(op, micros.clone(), DAY, Type::Int64));
-    Interval::new(signed(is_forward, months, Type::Int64), days, micros)
+    Interval::of_same_values(signed(is_forward, months, Type::Int64), days, micros)
 }
 
 // ---- From parts ----

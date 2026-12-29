@@ -38,6 +38,8 @@ pub struct Interval {
     length: Option<Expr>,
     /// If the others only come from its length, the kind of value that this is.
     kind: Option<IntervalKind>,
+    /// Whether it's known that all parts that aren't constants are null if one of them is.
+    has_common_nulls: bool,
 }
 
 /// What an expression can be. Intervals aren't values yet.
@@ -80,7 +82,12 @@ impl From<dates::Interval> for Interval {
 
 impl Interval {
     pub fn new(months: Expr, days: Expr, micros: Expr) -> Interval {
-        Interval { months, days, micros, length: None, kind: None }
+        Interval { months, days, micros, length: None, kind: None, has_common_nulls: false }
+    }
+
+    /// The same, if all of them are calculated from the same values, and null if one of these is.
+    pub fn of_same_values(months: Expr, days: Expr, micros: Expr) -> Interval {
+        Interval { has_common_nulls: true, ..Interval::new(months, days, micros) }
     }
 
     /// Of a value that's stored.
@@ -163,7 +170,8 @@ impl Interval {
 
     fn times_whole(self, count: Expr) -> Interval {
         let [months, days, micros] = [self.months, self.days, self.micros].map(|part| product(part, count.clone(), Type::Int64));
-        Interval { length: self.length.map(|length| product(length, count, Type::Int64)), ..Interval::new(months, days, micros) }
+        let has_common_nulls = self.has_common_nulls && types::constant(&count).is_some();
+        Interval { length: self.length.map(|length| product(length, count, Type::Int64)), has_common_nulls, ..Interval::new(months, days, micros) }
     }
 
     /// This many times, or divided by that.
@@ -203,7 +211,8 @@ impl Interval {
     pub fn null_together(self) -> Interval {
         let parts = [&self.months, &self.days, &self.micros];
         // Whether a part is never null without another one.
-        let follows = |part: &Expr, other: &Expr| types::constant(part).is_some() || part.is_strict() && other.is_strict() && part.column_numbers().is_subset(&other.column_numbers());
+        let is_constant = |part: &Expr| types::constant(part).is_some();
+        let follows = |part: &Expr, other: &Expr| is_constant(part) || self.has_common_nulls && !is_constant(other) || part.is_strict() && other.is_strict() && part.column_numbers().is_subset(&other.column_numbers());
         let [months, days, micros] = parts.map(|part| {
             let mut others: Vec<&Expr> = vec![];
             for other in parts {

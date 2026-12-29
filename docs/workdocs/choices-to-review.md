@@ -86,6 +86,10 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 - **If something fails while the files of a folder appear on S3,** some of them may be there already. S3 can't make several files appear at once.
 - **`OVERWRITE_OR_IGNORE` works on S3 as on a disk.** DuckDB says that it doesn't support that there.
 - **If the process is killed during an upload, parts of it stay on S3** and cost money, although nobody sees them. A rule for the bucket can remove them, which [writing files](../architecture/writing-files.md) describes.
+- **`TABLESAMPLE` has two meanings,** because the others don't agree: after `BERNOULLI` and `SYSTEM`, a number is a percentage, as in PostgreSQL. `10%`, `10 ROWS` and a plain `10` mean the same as in DuckDB. `SYSTEM` looks at each row, and not at whole pages.
+- **`uuid()` and `gen_random_uuid()` return text,** because we have no type for UUIDs.
+- **After `setseed(0.5)`, `random()` returns the same numbers with any number of threads,** for the rows of tables, and for joins and groups of these. In DuckDB, that changes from run to run with 8 threads.
+- **`SELECT random() ... ORDER BY random()` is sorted by the number that's shown,** as in PostgreSQL and DuckDB.
 
 ## Waiting for Kuba
 

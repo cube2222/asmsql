@@ -109,9 +109,21 @@ fn with_kind(tree: JoinTree, new: JoinKind) -> JoinTree {
     JoinTree::Other { kind: new, left, right, on }
 }
 
-/// The column of the mark, after three of each table.
+/// How many columns each table has: three of its own, and the number of the row.
+const COLUMNS: usize = 4;
+
+/// A column of `b`.
+fn of_b(number: usize) -> Expr {
+    Expr::column(COLUMNS + number, Type::Int64)
+}
+
+/// The column of a mark, after those of all tables.
+fn mark_after(tables: usize, number: usize) -> Expr {
+    Expr::column(tables * COLUMNS + number, Type::Boolean)
+}
+
 fn mark() -> Expr {
-    Expr::column(6, Type::Boolean)
+    mark_after(2, 0)
 }
 
 #[test]
@@ -128,7 +140,7 @@ fn marks_and_in() {
         let is_in = random.below(2) == 0;
         let is_same = |a: &Row, b: &Row| Some(a.1? == b.1?);
         let value = |row: &Row| any(b.iter().filter(|other| matches(row, other)).map(|other| if is_in { is_same(row, other) } else { Some(true) }));
-        let kind = if is_in { JoinKind::In(2, Expr::compare(Comparison::Eq, Expr::column(1, Type::Int64), Expr::column(4, Type::Int64))) } else { JoinKind::Mark(2) };
+        let kind = if is_in { JoinKind::In(2, Expr::compare(Comparison::Eq, Expr::column(1, Type::Int64), of_b(1))) } else { JoinKind::Mark(2) };
         // As a value, as a condition, the opposite, and as a part of one.
         let conditions: [(Option<Expr>, fn(Option<bool>, &Row) -> bool); 4] = [
             (None, |_, _| true),
@@ -171,7 +183,7 @@ fn several_marks() {
         }
         let [on_b, on_c] = conditions.map(|(on, _)| on);
         let joins = format!("SEMI JOIN b ON {on_b} SEMI JOIN c ON {}", on_c.replace("b.", "c."));
-        let marks = [9, 10].map(|column| Expr::column(column, Type::Boolean));
+        let marks = [0, 1].map(|number| mark_after(3, number));
         let plan = plan(&joins, &[&a, &b, &c], |mut inputs, tree| {
             inputs.extend([JoinInput::Match, JoinInput::Match]);
             let JoinTree::Other { left, right, on, .. } = tree else { panic!("it's a semi join") };
@@ -197,7 +209,7 @@ fn single_matches() {
         if a.len() * b.len() > 100_000 && !on.starts_with("a.k = b.k") {
             continue;
         }
-        let plan = plan(&format!("SEMI JOIN b ON {on}"), &[&a, &b], |inputs, tree| (inputs, with_kind(tree, JoinKind::Single), vec![Expr::column(5, Type::Int64)]));
+        let plan = plan(&format!("SEMI JOIN b ON {on}"), &[&a, &b], |inputs, tree| (inputs, with_kind(tree, JoinKind::Single), vec![of_b(2)]));
         let all: Vec<Vec<i64>> = a.iter().map(|row| b.iter().filter(|other| matches(row, other)).map(|other| other.2).collect()).collect();
         let context = format!("{on}, {} and {} rows", a.len(), b.len());
         let result = run(&plan, &[&a, &b], round);

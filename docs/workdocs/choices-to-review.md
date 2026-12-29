@@ -12,7 +12,7 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 - **The sum of differences between timestamps is a single number,** so two times 1 day and 15 hours are `3 days 06:00:00`. PostgreSQL adds days and hours separately, and returns `2 days 30:00:00`. Both are equally long, and DuckDB can't sum intervals. That keeps such sums as fast as those of numbers.
 - **Joins with two inequalities got slower if nearly all pairs match:** 414 instead of 234 ms of CPU time for 250M pairs, where DuckDB takes 2,387. All others that we measured got faster, by 1.5 to 640 times. Avoiding this would cost all of them something.
 - **They also take more memory while the table is built:** 695 instead of 570 MB for 5M sessions.
-- **Small integer types become larger ones,** so `1::UINTEGER - 2::UINTEGER` is -1, and `~5::UINTEGER` is -6. In DuckDB, the first one is an error, and in DataFusion 4294967295. `DESCRIBE` shows the larger type. Only `UBIGINT` is a type of its own, and calculating with it gives a `DECIMAL(20, 0)`, so nothing fails below 0.
+- **Calculating with unsigned numbers never fails below 0:** `1::UINTEGER - 2::UINTEGER` is -1, and `~5::UINTEGER` is -6. In DuckDB, the first one is an error, and in DataFusion 4294967295. Calculations with a `UBIGINT` give a `DECIMAL(20, 0)`.
 - **`1 << 31` is 2147483648,** because `<<` always returns a `BIGINT`. Bits that get lost are an error. PostgreSQL wraps around.
 - **`-8 >> 100` is -1,** as when dividing by two again and again and rounding down. The others return -8 or 0.
 - **`&`, `|`, `<<` and `>>` have the same priority,** as in PostgreSQL and DuckDB. So `1 | 2 & 4` is 0. In DataFusion, `&` comes first, and it's 1.
@@ -70,7 +70,14 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 - **Rows without names,** such as `row(1, 'a')`, get the fields `element1`, `element2` and so on in files and in `r.*`, as in DuckDB.
 - **If a single field of a struct can't be read,** or differs between files, only that field and the struct as a whole can't be used.
 - **Parquet files always get Bloom filters where they pay off,** without an option: for texts and whole numbers whose column is at least 16 times as large as the filter. DuckDB also writes them by default, but has an option to turn them off.
+- **`sin('inf')`, `asin(2)` and `acosh(0.5)` are errors,** as in PostgreSQL, and like the root of -1. The others return `NaN`.
+- **Angles from 2^45 on are calculated by Rust,** and not by generated code. Nobody has such angles on purpose, and otherwise all others would get slower.
+- **`gcd` and `lcm` always return a `BIGINT`,** and `factorial` a decimal with up to 38 digits, so it's an error from 34 on, as in DuckDB.
+- **`regexp_count('aaa', 'a*')` is 1,** as in DataFusion. PostgreSQL says 2, because it also counts the empty text at the end.
+- **`encode(x, 'base64')` has `=` at the end and no line breaks.** PostgreSQL breaks lines after 76 characters, and DataFusion leaves out the `=`. `decode` returns text, because we have no type for bytes.
+- **`string_agg` over a window with `ROWS` is an error for now.** With `ORDER BY` alone, it works.
+- **`version()` returns `sqlasm 0.1.0`.**
 
 ## Waiting for Kuba
 
-- **Changing values in JSON, and conditions in paths, are plain Rust for now,** although [functions should be generated code](../clarifications.md#code-generation). They are on `main` like that, as large decimals were at first, so that the feature is there. Without reading the file, `jsonb_set` takes about 5 times as long as in DuckDB, and `$[*] ? (@.price > 90)` is slower even in total: 1,094 ms instead of 860. Kernels for both are planned for step 13.
+Nothing yet.

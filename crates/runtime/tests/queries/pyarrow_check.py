@@ -2,11 +2,13 @@
 next to them: <file>..."""
 
 import decimal
+import struct
 import sys
 
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
+import xxhash
 
 import parquet_rules
 
@@ -49,6 +51,28 @@ def is_fine(bounds, found, longest):
     return list(bounds) == found
 
 
+def check_filter(may_have, values, element, where):
+    """A Bloom filter has to know all values of a column, and only few others."""
+    type, is_unsigned = element[1], element.get(6) == 14
+    assert type in (parquet_rules.INT32, parquet_rules.INT64, parquet_rules.BYTE_ARRAY), where
+    values = pc.unique(physical(values).drop_null()).to_pylist()
+
+    def is_known(value):
+        if type == parquet_rules.BYTE_ARRAY:
+            data = value.encode() if isinstance(value, str) else value
+        else:
+            value = int(value.scaleb(element[7])) if isinstance(value, decimal.Decimal) else value
+            data = struct.pack("<i" if type == parquet_rules.INT32 else "<Q" if is_unsigned else "<q", value)
+        return may_have(xxhash.xxh64_intdigest(data))
+
+    # Python is slow, so these are only some of them.
+    some = values[:: len(values) // 1000 + 1]
+    assert all(map(is_known, some)), f"{where}: a value isn't in the Bloom filter"
+    others = [b"no text has this: %d" % number if type == parquet_rules.BYTE_ARRAY else 2_000_000_011 - 7919 * number for number in range(1000)]
+    if type == parquet_rules.BYTE_ARRAY or not set(others) & set(values):
+        assert sum(map(is_known, others)) < 100, f"{where}: the Bloom filter lets too much through"
+
+
 for path in sys.argv[1:]:
     indexes = parquet_rules.check(path)
     table = pq.read_table(path)
@@ -75,6 +99,8 @@ for path in sys.argv[1:]:
                 said = [parquet_rules.bound(bound, element) for bound in indexes[number, place, "bounds"]]
                 found = bounds_of(values, element)
                 assert is_fine(said, found, 256), f"{where}: {said} and {found}"
+            if indexes[number, place, "filter"]:
+                check_filter(indexes[number, place, "filter"], values, element, where)
             assert pages is not None or may_be_unknown, where
             for start, end, page in zip(first_rows, first_rows[1:] + [group.num_rows], pages or []):
                 found = bounds_of(innermost(around.slice(start, end - start), names[1:]), element)

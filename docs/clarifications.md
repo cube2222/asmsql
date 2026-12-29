@@ -56,6 +56,7 @@ Where SQL leaves room, we check PostgreSQL, DuckDB and DataFusion. PostgreSQL is
 - Math without a real result, such as the root of -1, is an error.
 - `floor` and `ceil` of a whole number are floats, as in the others.
 - A quantile goes by the fraction as it's written, so `percentile_disc(0.07)` of 1 to 100 is 7.
+- `SMALLINT`, `TINYINT` and the small unsigned types are types of their own, as in the others. If all three others return a `SMALLINT` for a calculation, so do we, and it's an error if the result doesn't fit.
 - Constants are keys in `GROUP BY ALL`. So `SELECT 5, sum(x) ... GROUP BY ALL` over an empty table returns no rows.
 
 ### Errors

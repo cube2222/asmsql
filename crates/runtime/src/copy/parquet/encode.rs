@@ -4,6 +4,7 @@
 
 use super::{
     super::texts::{Numbered, Texts},
+    bloom,
     bounds::{Bound, Bounds, Written},
     columns::{Column, Piece, Values},
     delta,
@@ -96,8 +97,21 @@ struct Flat {
 pub fn row_group(leaves: &[Leaf], pieces: &[(&Piece, Range<usize>)], options: &ParquetOptions, compression: Compression) -> Encoded {
     let rows = pieces.iter().map(|(_, rows)| rows.len()).sum();
     let mut bytes = vec![];
-    let columns = leaves.iter().map(|leaf| Flat::new(leaf, pieces, rows).encode(options, compression, &mut bytes));
-    let (columns, are_texts) = columns.unzip();
+    let chunks: Vec<_> = leaves.iter().map(|leaf| Flat::new(leaf, pieces, rows).encode(options, compression, &mut bytes)).collect();
+    let (mut columns, mut are_texts, mut filters) = (vec![], vec![], vec![]);
+    for (column, is_text, filter) in chunks {
+        columns.push(column);
+        are_texts.push(is_text);
+        filters.push(filter);
+    }
+    // All of them come after the columns, so that these stay next to each other.
+    for (column, filter) in columns.iter_mut().zip(filters) {
+        column.filter = filter.map(|filter| {
+            let part = (bytes.len(), filter.len());
+            bytes.extend(filter);
+            part
+        });
+    }
     Encoded { bytes, group: RowGroup { rows, start: 0, columns }, are_texts }
 }
 
@@ -251,8 +265,8 @@ impl Flat {
         pages
     }
 
-    /// Adds the column to `out`. Also returns whether it's valid text.
-    fn encode(mut self, options: &ParquetOptions, compression: Compression, out: &mut Vec<u8>) -> (ColumnChunk, bool) {
+    /// Adds the column to `out`. Also returns whether it's valid text, and its [Bloom filter](bloom).
+    fn encode(mut self, options: &ParquetOptions, compression: Compression, out: &mut Vec<u8>) -> (ColumnChunk, bool, Option<Vec<u8>>) {
         let mut dictionary = self.dictionary();
         if dictionary.is_none() {
             self.values = take(&mut self.values).plain();
@@ -325,8 +339,12 @@ impl Flat {
             statistics,
             contents: of_contents(&contents, self.physical, is_text),
             places,
+            filter: None,
         };
-        (chunk, is_text)
+        // Readers don't use one for the values of lists.
+        let different = dictionary.as_ref().map_or(&self.values, |dictionary| &dictionary.values);
+        let filter = if self.repetition.is_none() { bloom::filter(different, self.physical, out.len() - start) } else { None };
+        (chunk, is_text, filter)
     }
 
     /// How many rows start before this place.

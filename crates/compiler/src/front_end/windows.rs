@@ -515,7 +515,7 @@ impl Call {
             }
             let aggregates = aggregates(&ast::Expr::Function(plain.clone()), &plain, scope)?;
             if frame != Frame::WHOLE && aggregates.parts[0].needs_groups() {
-                return unsupported(format!("`{expr}`, because that's only possible for whole partitions"));
+                return unsupported(format!("`{expr}`, because that's only possible for whole partitions or up to the current row, without `ROWS`"));
             }
             Of::Aggregates(aggregates, frame)
         } else {

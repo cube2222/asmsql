@@ -188,10 +188,12 @@ pub struct ColumnChunk {
     pub places: Vec<PagePlace>,
     /// What's in these pages, already as bytes.
     pub contents: Option<Vec<u8>>,
+    /// The Bloom filter.
+    pub filter: Option<Part>,
 }
 
-/// Where something is in the file, and how many bytes it has.
-type Part = (usize, usize);
+/// Where something is, and how many bytes it has.
+pub type Part = (usize, usize);
 
 /// Everything after the last row group, which ends here.
 pub fn end(fields: &[Field], are_texts: &[bool], mut row_groups: Vec<RowGroup>, at: usize) -> Vec<u8> {
@@ -246,7 +248,8 @@ impl RowGroup {
                 .long(7, column.compressed as i64)
                 .long(9, (start + first_page) as i64)
                 .maybe(column.dictionary, |metadata, place| metadata.long(11, (start + place) as i64))
-                .structure(12, column.statistics);
+                .structure(12, column.statistics)
+                .maybe(column.filter, |metadata, (at, len)| metadata.long(14, (start + at) as i64).int(15, len as i32));
             Struct::default()
                 .long(2, first as i64)
                 .structure(3, metadata)

@@ -1,6 +1,6 @@
 """Checks a Parquet file against the rules of the format, from its bytes. Readers forgive a lot, so they can't show that a file is right.
 
-The rules are in https://github.com/apache/parquet-format, mostly in LogicalTypes.md, PageIndex.md and parquet.thrift. The numbers of fields and types are those of parquet.thrift."""
+The rules are in https://github.com/apache/parquet-format, mostly in LogicalTypes.md, PageIndex.md, BloomFilter.md and parquet.thrift. The numbers of fields and types are those of parquet.thrift."""
 
 import struct
 
@@ -211,8 +211,28 @@ def check_index(data, chunk, pages, element, is_flat, rows):
     return first_rows, bounds
 
 
+def filter_of(data, metadata):
+    """The Bloom filter of a column, as a function that says whether a value with this hash may be there."""
+    if 14 not in metadata:
+        return None
+    reader = Thrift(data, metadata[14])
+    header = reader.struct()
+    assert header == {1: header[1], 2: {1: {}}, 3: {1: {}}, 4: {1: {}}} and reader.at + header[1] == metadata[14] + metadata[15]
+    # Some readers insist on that.
+    assert header[1] >= 32 and header[1] & header[1] - 1 == 0
+    words = struct.unpack_from(f"<{header[1] // 4}I", data, reader.at)
+    salts = [0x47B6137B, 0x44974D91, 0x8824AD5B, 0xA2B7289D, 0x705495C7, 0x2DF1424B, 0x9EFC4947, 0x5C6BFB31]
+
+    def may_have(hash):
+        block = (hash >> 32) * (len(words) // 8) >> 32
+        return all(words[8 * block + place] >> ((hash * salt & 0xFFFFFFFF) >> 27) & 1 for place, salt in enumerate(salts))
+
+    return may_have
+
+
 def check(path):
-    """Returns the path, what [check_index] does, and the element, for each row group and column. For the same with `"bounds"`, it's those of the whole column."""
+    """Returns the path, what [check_index] does, and the element, for each row group and column. For the same with `"bounds"`, it's those of the whole
+    column, and with `"filter"`, its [Bloom filter](filter_of)."""
     data = open(path, "rb").read()
     length = int.from_bytes(data[-8:-4], "little")
     assert data[:4] == data[-4:] == b"PAR1"
@@ -245,8 +265,13 @@ def check(path):
                 sizes = {BOOLEAN: 1, INT32: 4, FLOAT: 4, INT64: 8, DOUBLE: 8, FIXED: element.get(2)}
                 assert all(len(bound) == sizes.get(element[1], len(bound)) for bound in bounds)
                 assert not bounds or element.get(6) != 21, "intervals have no order"
+                indexes[number, place, "filter"] = filter_of(data, metadata)
             except AssertionError as error:
                 raise AssertionError(f"{where}: {error}") from error
+        # The Bloom filters of a row group come right after its columns.
+        for metadata in (chunk[3] for chunk in group[1] if 14 in chunk[3]):
+            assert metadata[14] == end
+            end += metadata[15]
     # The bounds of all pages come right after the last row group, then all places, and then the footer.
     for field in (6, 4):
         for chunk in (chunk for group in footer[4] for chunk in group[1] if field in chunk):

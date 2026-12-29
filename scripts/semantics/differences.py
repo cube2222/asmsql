@@ -310,6 +310,8 @@ ON_PURPOSE = [
     ("another type", r"<< NULL", "`<<` always returns a BIGINT"),
     ("another order", r"", "Rows with the same key can come in any order, and others often agree about these anyway"),
     ("only works here", r" MINUS ", "Another word for `EXCEPT`, as in Oracle"),
+    ("only works here", r"SELECT TOP \d", "`TOP` is from SQL Server. docs/sql-semantics.md#names-from-other-databases"),
+    ("only works here", r'(?i)AS (\w+),.*\b\1"? AS \1\b', "A name from the same `SELECT` can be used again under the same name"),
     ("another value", r"(LIMIT|OFFSET) \d", "Which rows a `LIMIT` leaves is only certain if there's an order for all of them"),
     ("another value", r"chr\(10\)|E'a", "Only how it looks here: we print one line for each row, and this has line breaks"),
 ]

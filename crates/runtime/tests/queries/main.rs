@@ -49,6 +49,7 @@ mod nested;
 mod numbers;
 mod once;
 mod orders;
+mod other_names;
 mod pairs;
 mod parquet;
 mod parquet_writer;

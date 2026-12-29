@@ -1,6 +1,6 @@
 //! Parses SQL, and finds out what's in there before anything is known about the tables.
 
-use super::{Clauses, array_of, as_of, depth::{self, Balance, DEEPEST, DEEPEST_FOR_PARSER}, json_table, kept_order, lambda, outside, pivots, random, rows_in_select, script::{Command, commands}, star, structs, subqueries::{Carried, Change, Context, id}, unnest, unsupported, walk::{walk, walk_mut}, windows};
+use super::{Clauses, array_of, as_of, depth::{self, Balance, DEEPEST, DEEPEST_FOR_PARSER}, json_table, kept_order, lambda, other_names, outside, pivots, random, rows_in_select, script::{Command, commands}, star, structs, subqueries::{Carried, Change, Context, id}, unnest, unsupported, walk::{walk, walk_mut}, windows};
 use crate::{Error, Known, Program, Result, Schema, SubqueryId, Zone};
 use sqlparser::{
     ast::{self, LimitClause, ObjectNamePart, SetExpr, SetOperator, SetQuantifier, Visitor, VisitorMut},
@@ -43,8 +43,10 @@ impl Statement {
         _ = walk_mut(&mut query, &mut Balance);
         let levels = depth::depth(&query)?;
         let mut only_selects = OnlySelects::default();
+        other_names::replace(&mut query, false);
         random::samples_as_subqueries(&mut query, &mut || only_selects.new_place())?;
         let seed = random::next_seed(seed, random::number_calls(&mut query));
+        other_names::replace(&mut query, true);
         _ = walk_mut(&mut query, &mut only_selects);
         windows::without_names(&mut query)?;
         random::number_rows(&mut query, &mut || only_selects.new_place());
@@ -186,6 +188,11 @@ impl Dialect for QueryDialect {
         }
     }
 
+    /// `LIMIT 5, 10`
+    fn supports_limit_comma(&self) -> bool {
+        true
+    }
+
     /// Otherwise, `count(a = 1)` is a function with an argument that's called `a`. DuckDB itself doesn't have that either.
     fn supports_named_fn_args_with_eq_operator(&self) -> bool {
         false
@@ -313,6 +320,13 @@ pub(super) fn tokenized(sql: &str) -> Result<Vec<TokenWithSpan>> {
             && next.is_none_or(|next| next.token != Token::LParen)
         {
             result.extend(["IS", "NULL"].map(|word| TokenWithSpan::new(Token::make_keyword(word), token.span)));
+        } else if let Token::Word(word) = &token.token
+            && word.keyword == Keyword::TOP
+            && last.is_some_and(|last| matches!(&result[last].token, Token::Word(before) if [Keyword::SELECT, Keyword::DISTINCT, Keyword::ALL].contains(&before.keyword)))
+            && !next.is_some_and(|next| matches!(next.token, Token::Number(..) | Token::LParen))
+        {
+            // A column that's called like that. The parser only expects `TOP 10` there.
+            result.push(TokenWithSpan::new(Token::make_word(&word.value, Some('"')), token.span));
         } else if let Token::Placeholder(text) = &token.token && text == "?" {
             // In PostgreSQL, that's an operator for JSON, and so are `?|` and `?&`.
             let (operator, len) = match tokens.get(i + 1).map(|next| &next.token) {
@@ -492,6 +506,13 @@ pub(super) fn parsed(sql: &str) -> Box<ast::Query> {
     tokenized(sql).and_then(with_syntax).expect("it's valid")
 }
 
+/// The same for an expression.
+pub(super) fn parsed_expr(sql: &str) -> ast::Expr {
+    let SetExpr::Select(mut select) = *parsed(&format!("SELECT {sql}")).body else { unreachable!("it's a `SELECT`") };
+    let Some(ast::SelectItem::UnnamedExpr(expr)) = select.projection.pop() else { unreachable!("it has one item") };
+    expr
+}
+
 fn address(query: &ast::Query) -> usize {
     std::ptr::from_ref(query).addr()
 }
@@ -503,8 +524,21 @@ fn is_same_union(operation: (SetOperator, SetQuantifier), side: &SetExpr) -> boo
     is_simple && matches!(side, SetExpr::SetOperation { op, set_quantifier, .. } if (*op, *set_quantifier) == operation)
 }
 
-/// Turns `OFFSET 5 ROWS FETCH FIRST 10 ROWS ONLY` into `LIMIT 10 OFFSET 5`. Without a number, it's one row. Other kinds of `FETCH` stay.
+/// Turns `OFFSET 5 ROWS FETCH FIRST 10 ROWS ONLY` into `LIMIT 10 OFFSET 5`. Without a number, it's one row. Other kinds of `FETCH` stay. The same goes for `SELECT TOP 10` from
+/// SQL Server, and `LIMIT 5, 10` from MySQL.
 fn only_limit(query: &mut ast::Query) {
+    if let Some(LimitClause::OffsetCommaLimit { offset, limit }) = &query.limit_clause {
+        let offset = ast::Offset { value: offset.clone(), rows: ast::OffsetRows::None };
+        query.limit_clause = Some(LimitClause::LimitOffset { limit: Some(limit.clone()), offset: Some(offset), limit_by: vec![] });
+    }
+    if let SetExpr::Select(select) = &mut *query.body && query.limit_clause.is_none() && query.fetch.is_none() {
+        let top = select.top.take_if(|top| !top.with_ties && !top.percent && top.quantity.is_some());
+        let limit = top.and_then(|top| top.quantity).map(|quantity| match quantity {
+            ast::TopQuantity::Expr(rows) => rows,
+            ast::TopQuantity::Constant(rows) => ast::Expr::value(ast::Value::Number(rows.to_string(), false)),
+        });
+        query.limit_clause = limit.map(|limit| LimitClause::LimitOffset { limit: Some(limit), offset: None, limit_by: vec![] });
+    }
     if let Some(LimitClause::LimitOffset { offset: Some(offset), .. }) = &mut query.limit_clause {
         offset.rows = ast::OffsetRows::None;
     }

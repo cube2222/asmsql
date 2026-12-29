@@ -80,6 +80,7 @@ mod subqueries;
 mod syntax;
 mod text;
 mod tpcds;
+mod typical;
 mod windows;
 mod zones;
 

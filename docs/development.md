@@ -13,6 +13,7 @@ ALONE=1 scripts/heavy.sh cargo bench -p cli -- tpch                # queries wit
 ALONE=1 scripts/heavy.sh cargo bench -p cli -- all                 # all queries, about 15 minutes
 scripts/semantics/compare.py                                       # small queries in PostgreSQL, DuckDB, DataFusion and ours
 scripts/semantics/differences.py [syntax] [--seed=2 --random=9999] # 51,000 small questions, and where all three others agree and we don't. A minute or two
+scripts/semantics/typical.py [--write]                             # queries as people write them, in all four engines. `--write` stores the results for the test
 scripts/semantics/accuracy.py                                      # how far sin, ln, power and so on are away from the exact results
 scripts/growth.py                                                  # which queries of TPC-H and TPC-DS get slower than their data grows, about a minute
 scripts/standard/run.py --scale 100 --hits 100                     # ClickBench, TPC-H, TPC-DS and JOB at any size, also in ClickHouse. See benchmarks-large.md

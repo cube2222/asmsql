@@ -390,16 +390,16 @@ def in_one_process(command, questions):
     return parts
 
 
-def ask_ours(questions):
-    """The same for us. We stop at the first error, so then each half gets a process of its own."""
-    result = subprocess.run([SQLASM, with_marks(questions) if len(questions) > 1 else questions[0]], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=ENVIRONMENT, timeout=60)
+def ask_ours(questions, before=""):
+    """The same for us. We stop at the first error, so then each half gets a process of its own. `before` are statements that return nothing, such as views."""
+    result = subprocess.run([SQLASM, before + (with_marks(questions) if len(questions) > 1 else questions[0])], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=ENVIRONMENT, timeout=60)
     if len(questions) == 1:
         return [result.stdout if result.returncode in [0, 1] else f"error: it crashed with {result.returncode}: {result.stdout}"]
     if result.returncode == 0:
         # There's an empty line between all results.
         return [out.removeprefix("\n").removesuffix("\n") for out in at_marks(result.stdout)]
     middle = len(questions) // 2
-    return ask_ours(questions[:middle]) + ask_ours(questions[middle:])
+    return ask_ours(questions[:middle], before) + ask_ours(questions[middle:], before)
 
 
 COMMANDS = {

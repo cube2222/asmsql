@@ -1,66 +1,84 @@
-//! Calculates something for each value of the lists in a batch, such as a cast from `INTEGER[]` to `TEXT[]`. The values of all lists become a column for that, which
-//! goes through the same code as any other one, and the results are put together to lists again:
+//! Calculates something for each value of the lists in a batch, such as `x + 1` for `list_transform(a, lambda x: x + 1)`. The values of all lists become a column for that, next to
+//! their places and to columns with values of the row that each one is from. These go through the same code as any other table, also with a filter, and lists are made of the
+//! results:
 //!
 //! ```text
-//! [7, 8]              7          '7'          ['7', '8']
-//! []          →       8     →    '8'     →    []
-//! [NULL]              NULL       NULL         [NULL]
+//! lists       values   places   rows         results   lists
+//! [7, 8]      7        1        0            8         [8, 9]
+//! []      →   8        2        0       →    9     →   []
+//! [NULL]      NULL     1        2            NULL      [NULL]
 //! ```
 
 use crate::{
     Error, Result,
-    batch::{Batch, Columns, Filtering, Filters, Results, TextKernel, TextKernels, WorkBuffers},
-    joins::KeyKernel,
+    batch::{Batch, Columns, Filtering, Filters, Results, TextKernels, WorkBuffers},
     kernels::compile,
     limit::QueryMemory,
-    sink::{BATCH, NO_STATE},
+    sink::{BATCH, BatchKernel, NO_STATE},
 };
 use backend::Kernel;
-use compiler::{ColumnBatch, EachValue, ListFunction, ROWS_PER_STEP, TEXT_SLACK, Text, TextFunction, lists::ListKind, unnest::{UNNEST_SLACK, UnnestFn, UnnestState, unnest}};
-use std::{ptr::null, sync::OnceLock};
+use compiler::{
+    ColumnBatch, ColumnType, EachValue, GroupState, ROWS_PER_STEP, RowValue, TEXT_SLACK, Text, WorkSize,
+    lists::{GatherFn, GatherState, gather, gathered_size},
+    unnest::{UNNEST_SLACK, UnnestFn, UnnestState, unnest},
+};
+use std::{ptr::null, slice::{from_raw_parts, from_raw_parts_mut}};
 
 /// The code, which all threads share.
 pub struct EachValueKernels<'a> {
     of: &'a EachValue,
     filters: Filters<'a>,
-    items: KeyKernel<'a>,
+    /// Calculates what's in the new lists.
+    kernel: BatchKernel<'a>,
     unnest: Kernel,
-    /// Functions of the values.
+    /// Functions of the values, and of columns of the row.
     functions: TextKernels<'a>,
-    /// Puts items together.
-    function: TextFunction,
-    to_lists: Kernel,
-    other: OnceLock<Kernel>,
+    gather: Kernel,
 }
 
 /// What a thread has.
 pub struct EachValueBuffers<'a> {
     batch: Batch<'a>,
+    lists: Vec<Text>,
+    /// The next values: which row each one is from, the values, and which of them aren't null, first in bytes and then in bits.
     parents: Vec<u32>,
     values: Vec<u8>,
     present: Vec<u8>,
     valid: Vec<u8>,
-    keys: Vec<i64>,
-    numbers: Vec<u32>,
-    results: Vec<Results>,
-    /// The items of all rows, and where those of each row end.
-    items: Vec<u8>,
-    ends: Vec<usize>,
-    texts: Vec<Text>,
+    places: Vec<i64>,
+    others: Others,
+    functions: Vec<Results>,
+    found: Found,
 }
+
+/// What the new lists have, one after the other.
+#[derive(Default)]
+struct Found {
+    /// Numbers, or texts.
+    values: Vec<u64>,
+    /// Which of them aren't null, in bytes. Only if there are nulls.
+    present: Vec<u8>,
+    has_nulls: bool,
+    /// How many there are so far, and where those of each row end. 0 for rows that don't have any.
+    count: usize,
+    ends: Vec<u64>,
+    /// The long texts of all batches but the last one, because that memory is used again.
+    texts: Vec<Vec<u8>>,
+    valid: Vec<u64>,
+}
+
+/// How many words are readable after the values, and bytes after those that say which ones aren't null.
+pub const SLACK: usize = 16;
 
 impl<'a> EachValueKernels<'a> {
     pub fn new(of: &'a EachValue, memory: &'a QueryMemory) -> Self {
-        let items = KeyKernel::new(&of.items);
-        let function = TextFunction::List(ListFunction { of: of.to, kind: ListKind::OfItems });
+        let kernel = BatchKernel::new(&of.values);
         EachValueKernels {
-            filters: Filters::with_lookups(&of.scan, vec![], &[], items.reads().iter().copied(), Filtering::First, memory),
-            items,
+            filters: Filters::with_lookups(&of.scan, vec![], &[], kernel.reads.iter().copied(), Filtering::First, memory),
+            kernel,
             unnest: compile(|| unnest(of.from, false)),
             functions: TextKernels::new(&of.scan.columns, memory),
-            to_lists: compile(|| function.generate()),
-            function,
-            other: OnceLock::new(),
+            gather: compile(|| gather(of.to)),
             of,
         }
     }
@@ -68,90 +86,243 @@ impl<'a> EachValueKernels<'a> {
     pub fn buffers(&'a self) -> EachValueBuffers<'a> {
         EachValueBuffers {
             batch: Batch::new(&self.filters, &self.of.scan.columns),
+            lists: vec![],
             parents: vec![0; BATCH + UNNEST_SLACK],
             values: vec![0; (BATCH + UNNEST_SLACK) * self.of.from.stored().width()],
             present: vec![0; BATCH + UNNEST_SLACK],
             valid: vec![],
-            keys: vec![],
-            numbers: vec![0; BATCH + ROWS_PER_STEP],
-            results: self.of.scan.columns.iter().map(|_| Results::default()).collect(),
-            items: vec![],
-            ends: vec![],
-            texts: vec![],
+            places: vec![],
+            others: Others::new(&self.of.others),
+            functions: self.of.scan.columns.iter().map(|_| Results::default()).collect(),
+            found: Found::default(),
         }
     }
 
-    /// Makes a new list for each of these. Those that are null are empty texts.
+    /// Makes a new list for each of these rows, which are as [`EachValue::width`] says. A null list is an empty text.
     ///
     /// # Safety
-    /// All lists have to be there, with [`TEXT_SLACK`] bytes after the last one, and there has to be room for the results.
-    pub unsafe fn run(&'a self, lists: &[Text], buffers: &mut EachValueBuffers<'a>, results: *mut Text, work: &mut WorkBuffers) -> Result<()> {
-        let EachValueBuffers { batch, parents, values, present, valid, keys, numbers, results: of_functions, items, ends, texts } = buffers;
-        items.clear();
-        ends.clear();
+    /// All texts in the rows have to be there, with [`TEXT_SLACK`] bytes after the last row, and there has to be room for the results.
+    pub unsafe fn run(&'a self, rows: &[u64], buffers: &mut EachValueBuffers<'a>, results: *mut Text, work: &mut WorkBuffers) -> Result<()> {
+        let EachValueBuffers { batch, lists, parents, values, present, valid, places, others, functions, found } = buffers;
+        let count = rows.len() / self.of.width;
+        let lists = if self.of.width == 2 { rows.as_ptr().cast() } else {
+            lists.clear();
+            lists.extend(rows.chunks_exact(self.of.width).map(|row| Text { first: row[0], rest: row[1] }));
+            lists.resize(count + TEXT_SLACK.div_ceil(size_of::<Text>()), Text::default());
+            lists.as_ptr()
+        };
+        found.start(count);
         let mut state = UnnestState {
-            lists: lists.as_ptr(), rows: lists.len(), counts: null(), row: 0, done: 0, most: BATCH,
+            lists, rows: count, counts: null(), row: 0, done: 0, most: BATCH,
             parents: parents.as_mut_ptr(), values: values.as_mut_ptr(), present: present.as_mut_ptr(), has_nulls: 0,
         };
-        let mut count = BATCH;
-        while count == BATCH {
+        let mut read = BATCH;
+        while read == BATCH {
+            let first = (state.row, state.done);
             state.has_nulls = 0;
-            count = unsafe { self.unnest.function::<UnnestFn>()(&mut state) };
-            if count == 0 {
+            read = unsafe { self.unnest.function::<UnnestFn>()(&mut state) };
+            if read == 0 {
                 break;
             }
             let mut column = ColumnBatch { values: values.as_ptr(), valid: null() };
             if state.has_nulls != 0 {
-                valid.clear();
-                valid.extend(present[..count].chunks(8).map(|bits| bits.iter().rev().fold(0, |byte, bit| byte << 1 | bit)));
-                valid.resize(count.div_ceil(64) * 8, 0);
+                pack(&present[..read], valid);
                 column.valid = valid.as_ptr();
             }
-            of_functions.iter_mut().for_each(Results::start_batch);
-            let mut source = Values { column, count, functions: &self.functions, results: of_functions };
-            unsafe { batch.start(&mut source, count, &NO_STATE)? };
-            batch.with_columns(&mut source, self.items.reads(), |columns| unsafe { self.items.run(columns, count, numbers, keys) })?;
-            batch.end(count);
-            let before = items.capacity();
-            for (parent, text) in parents[..count].iter().zip(keys.chunks_exact(2)) {
-                ends.resize(*parent as usize, items.len());
-                let text = Text { first: text[0] as u64, rest: text[1] as u64 };
-                items.extend_from_slice(unsafe { text.bytes() });
+            functions.iter_mut().for_each(Results::start_batch);
+            let mut source = Values { of: self.of, column, rows, parents: &parents[..read], first, places, others, functions: &self.functions, results: functions };
+            let left = unsafe { batch.start(&mut source, read, &NO_STATE)? };
+            if left > 0 {
+                let mut state = found.room(left, self.of.to, self.functions.memory);
+                batch.with_columns(&mut source, &self.kernel.reads, |columns| unsafe { self.kernel.run(columns, left, false, &raw mut state) })?;
+                found.add(left, &parents[..read], batch.left_rows());
+                if read == BATCH && self.of.to.is_text() {
+                    unsafe { found.keep_texts(left, self.functions.memory) };
+                }
             }
-            self.functions.memory.keep(items.capacity() - before);
+            batch.end(left);
         }
-        ends.resize(lists.len(), items.len());
-        items.resize(items.len() + TEXT_SLACK, 0);
-        texts.clear();
-        let mut start = 0;
-        for end in &*ends {
-            if u32::try_from(end - start).is_err() {
-                return Err(Error::ListTooLong);
-            }
-            texts.push(Text::new(&items[start..*end]));
-            start = *end;
-        }
-        texts.resize(lists.len() + TEXT_SLACK.div_ceil(size_of::<Text>()), Text::default());
-        let kernel = TextKernel::new(&self.function, &self.to_lists, &self.other, self.functions.memory);
-        unsafe { kernel.run(texts.as_ptr(), lists.len(), results.cast(), work) }
+        unsafe { found.lists(self, results, work) }
     }
 }
 
-/// The values as the only column of a table, or functions of them.
+impl Found {
+    fn start(&mut self, rows: usize) {
+        (self.count, self.has_nulls) = (0, false);
+        self.ends.clear();
+        self.ends.resize(rows, 0);
+        // Their memory is used again.
+        self.texts.iter_mut().for_each(Vec::clear);
+    }
+
+    /// Room for this many more, for the pipeline.
+    fn room(&mut self, more: usize, ty: compiler::Type, memory: &QueryMemory) -> GroupState {
+        let cells = ty.stored().width().div_ceil(8);
+        let (before, start) = (self.values.capacity(), self.count * cells);
+        self.values.resize(start + (more + ROWS_PER_STEP) * cells + SLACK, 0);
+        memory.keep((self.values.capacity() - before) * size_of::<u64>());
+        self.valid.clear();
+        self.valid.resize(more.div_ceil(64), u64::MAX);
+        GroupState { output: self.values[start..].as_mut_ptr().cast(), valid: self.valid.as_mut_ptr(), ..NO_STATE }
+    }
+
+    /// They're there now. `parents` has the rows of all values that were looked at, and `left` the numbers of those that are left among these.
+    fn add(&mut self, more: usize, parents: &[u32], left: Option<&[u32]>) {
+        let last = self.valid.last_mut().expect("there's at least one");
+        // Only the bits of values that are there count.
+        *last |= u64::MAX.checked_shl((more % 64) as u32).filter(|_| !more.is_multiple_of(64)).unwrap_or(0);
+        if !self.has_nulls && self.valid.iter().any(|bits| *bits != u64::MAX) {
+            self.has_nulls = true;
+            self.present.clear();
+            self.present.resize(self.count, 1);
+        }
+        if self.has_nulls {
+            self.present.truncate(self.count);
+            self.present.extend((0..more).map(|number| (self.valid[number / 64] >> (number % 64) & 1) as u8));
+            self.present.resize(self.count + more + SLACK, 0);
+        }
+        let first = self.count as u64 + 1;
+        match left {
+            None => parents.iter().zip(first..).for_each(|(row, end)| self.ends[*row as usize] = end),
+            Some(left) => left.iter().zip(first..).for_each(|(value, end)| self.ends[parents[*value as usize] as usize] = end),
+        }
+        self.count += more;
+    }
+
+    /// Copies the last texts, because the next ones take their place.
+    unsafe fn keep_texts(&mut self, last: usize, memory: &QueryMemory) {
+        let texts = unsafe { from_raw_parts_mut(self.values.as_mut_ptr().cast::<Text>(), self.count) };
+        let new = &mut texts[self.count - last..];
+        let size: usize = new.iter().filter(|text| text.has_address()).map(Text::len).sum();
+        let mut kept = self.texts.iter().position(|kept| kept.is_empty() && kept.capacity() >= size + TEXT_SLACK).map(|number| self.texts.swap_remove(number)).unwrap_or_default();
+        let before = kept.capacity();
+        kept.reserve_exact(size + TEXT_SLACK);
+        memory.keep(kept.capacity() - before);
+        for text in new.iter_mut().filter(|text| text.has_address()) {
+            let start = kept.len();
+            kept.extend_from_slice(unsafe { text.bytes() });
+            text.rest = kept[start..].as_ptr() as u64;
+        }
+        kept.resize(size + TEXT_SLACK, 0);
+        self.texts.push(kept);
+    }
+
+    /// Makes a list for each row.
+    unsafe fn lists(&mut self, kernels: &EachValueKernels, results: *mut Text, work: &mut WorkBuffers) -> Result<()> {
+        let (of, mut last) = (kernels.of.to, 0);
+        for end in &mut self.ends {
+            last = last.max(*end);
+            *end = last;
+        }
+        let texts = if of.is_text() { unsafe { from_raw_parts(self.values.as_ptr().cast::<Text>(), self.count) } } else { &[] };
+        let size = |values: usize, texts: &[Text]| gathered_size(of, 1, values, texts.iter().map(Text::len).sum());
+        if size(self.count, texts) > u32::MAX as usize {
+            // Then it can be a single one.
+            let mut start = 0;
+            for end in self.ends.iter().map(|end| *end as usize) {
+                if size(end - start, if of.is_text() { &texts[start..end] } else { &[] }) > u32::MAX as usize {
+                    return Err(Error::ListTooLong);
+                }
+                start = end;
+            }
+        }
+        let strings = gathered_size(of, self.ends.len(), self.count, texts.iter().map(Text::len).sum());
+        let work = work.reserve(WorkSize { strings, ..WorkSize::default() }, kernels.functions.memory);
+        // Without any values, there may not be any memory to read either.
+        if self.values.is_empty() {
+            self.values.resize(SLACK, 0);
+        }
+        let present = if self.has_nulls { self.present.as_ptr() } else { null() };
+        let mut state = GatherState { values: self.values.as_ptr().cast(), present, ends: self.ends.as_ptr(), lists: self.ends.len(), results, strings: work.strings };
+        unsafe { kernels.gather.function::<GatherFn>()(&mut state) };
+        Ok(())
+    }
+}
+
+/// Packs bytes that are 0 or 1 into bits.
+pub fn pack(bytes: &[u8], bits: &mut Vec<u8>) {
+    bits.clear();
+    bits.extend(bytes.chunks(8).map(|bytes| bytes.iter().rev().fold(0, |byte, bit| byte << 1 | bit)));
+    bits.resize(bytes.len().div_ceil(64) * 8, 0);
+}
+
+/// The columns that a lambda can use: the value, its place in the list, and values of the row.
 struct Values<'b, 'a> {
+    of: &'a EachValue,
     column: ColumnBatch,
-    count: usize,
+    rows: &'b [u64],
+    parents: &'b [u32],
+    /// The row of the first one, and how many of its values came before.
+    first: (usize, usize),
+    places: &'b mut Vec<i64>,
+    others: &'b mut Others,
     functions: &'b TextKernels<'a>,
     results: &'b mut [Results],
 }
 
 impl Columns for Values<'_, '_> {
-    fn all(&mut self, number: usize) -> Result<ColumnBatch> {
-        let Values { column, count, functions, results } = self;
-        Ok(ColumnBatch { values: functions.calculate(results, number, column.values.cast(), *count)?, ..*column })
+    fn all(&mut self, column: usize) -> Result<ColumnBatch> {
+        let values = match self.of.scan.columns[column].number {
+            0 => self.column,
+            1 => self.places(),
+            number => self.others.column(number - 2, &self.of.others, self.rows, self.of.width, self.parents),
+        };
+        Ok(ColumnBatch { values: self.functions.calculate(self.results, column, values.values.cast(), self.parents.len())?, ..values })
     }
 
     fn some(&mut self, _: usize, _: &[u32], _: bool) -> Result<Option<ColumnBatch>> {
         Ok(None)
+    }
+}
+
+impl Values<'_, '_> {
+    fn places(&mut self) -> ColumnBatch {
+        let (mut last, mut place) = (self.first.0 as u32, self.first.1 as i64);
+        self.places.clear();
+        self.places.extend(self.parents.iter().map(|row| {
+            place = if *row == last { place + 1 } else { 1 };
+            last = *row;
+            place
+        }));
+        self.places.resize(self.parents.len() + ROWS_PER_STEP, 0);
+        ColumnBatch { values: self.places.as_ptr().cast(), valid: null() }
+    }
+}
+
+/// Values of a row next to those of its list.
+pub struct Others(Vec<(Vec<u64>, Vec<u8>)>);
+
+impl Others {
+    pub fn new(others: &[RowValue]) -> Others {
+        Others(others.iter().map(|_| Default::default()).collect())
+    }
+
+    /// The column of one of them, given the rows, how many numbers each of these has, and which row each value is from.
+    pub fn column(&mut self, number: usize, others: &[RowValue], rows: &[u64], width: usize, parents: &[u32]) -> ColumnBatch {
+        let (RowValue { ty, at, present }, (values, valid)) = (others[number], &mut self.0[number]);
+        let word = |row: &u32, at: usize| rows[*row as usize * width + at];
+        values.clear();
+        match ty {
+            ColumnType::Int32 => {
+                values.resize((parents.len() + ROWS_PER_STEP).div_ceil(2), 0);
+                let narrow = unsafe { from_raw_parts_mut(values.as_mut_ptr().cast::<i32>(), parents.len()) };
+                narrow.iter_mut().zip(parents).for_each(|(to, row)| *to = word(row, at) as i32);
+            }
+            ColumnType::Int64 => {
+                values.extend(parents.iter().map(|row| word(row, at)));
+                values.resize(parents.len() + ROWS_PER_STEP, 0);
+            }
+            ColumnType::Text => {
+                values.extend(parents.iter().flat_map(|row| [word(row, at), word(row, at + 1)]));
+                values.resize(2 * (parents.len() + ROWS_PER_STEP) + TEXT_SLACK / 8, 0);
+            }
+        }
+        let bits = present.map_or(null(), |present| {
+            valid.clear();
+            valid.extend(parents.chunks(8).map(|rows| rows.iter().rev().fold(0, |byte, row| byte << 1 | word(row, present) as u8)));
+            valid.resize(parents.len().div_ceil(64) * 8, 0);
+            valid.as_ptr()
+        });
+        ColumnBatch { values: values.as_ptr().cast(), valid: bits }
     }
 }

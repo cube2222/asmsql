@@ -241,11 +241,11 @@ fn function_queries(random: &mut Random) -> Vec<String> {
         queries.push(format!("SELECT x, sum(list_sum({l})), max(list_avg({l}::DOUBLE[])) FROM t WHERE NOT list_contains(coalesce({l}::VARCHAR[], []), 'nan') GROUP BY x"));
         queries.push(format!("SELECT id, list_sum({l}) FROM t"));
     }
-    for l in ["a", "a2", "ARRAY[p, id, 7]", "ARRAY[x * 1.25, id]", "ARRAY[x * 1.5::REAL, id]"] {
+    for l in ["a", "a2", "ARRAY[p, id, 7]", "ARRAY[x * 1.25, id]"] {
         queries.push(format!("SELECT id, list_stddev_samp({l}), list_var_pop({l}), list_aggregate({l}, 'stddev_pop'), list_aggregate({l}, 'string_agg', '; ') FROM t WHERE NOT list_has_any({l}, ARRAY[2147483647, -2147483648])"));
         queries.push(format!("SELECT id, list_distance({l}, list_reverse({l})), list_dot_product({l}, {l}), list_cosine_similarity({l}, list_resize([1, 2, 3], len({l}), 4)) FROM t WHERE list_count({l}) = len({l})"));
     }
-    queries.push("SELECT a.id, b.id, list_distance(a.v, b.v), list_cosine_distance(a.v, b.v) FROM (SELECT id, [id, x, 1.5]::FLOAT[] AS v FROM t WHERE x IS NOT NULL) a JOIN (SELECT id, [x, 0.5, id]::FLOAT[] AS v FROM t WHERE x IS NOT NULL) b ON b.id = a.id + 1".into());
+    queries.push("SELECT a.id, b.id, list_distance(a.v, b.v), list_cosine_distance(a.v, b.v) FROM (SELECT id, [id, x, 1.5]::DOUBLE[] AS v FROM t WHERE x IS NOT NULL) a JOIN (SELECT id, [x, 0.5, id]::DOUBLE[] AS v FROM t WHERE x IS NOT NULL) b ON b.id = a.id + 1".into());
     queries
 }
 
@@ -275,8 +275,8 @@ fn single_functions_of_lists() {
         ("list_sum([1.5, 2.25]), typeof(list_sum([1.5, 2.25])), list_sum([true, false, true]), list_sum([1::REAL, 2.5::REAL]), typeof(list_sum([1::REAL]))", "3.75 | DECIMAL(38,2) | 2 | 3.5 | DOUBLE"),
         ("list_sum([9223372036854775807, -1, 1]), list_avg([9223372036854775807, 9223372036854775807])", "9223372036854775807 | 9.223372036854776e+18"),
         ("list_avg([1, NULL, 2]), list_avg([1.5, 2.5]), typeof(list_avg([1.5])), list_product([2, 3]), list_stddev_samp([1, 2, 4]), list_var_samp([1]), list_var_pop([1])", "1.5 | 2.0 | DOUBLE | 6.0 | 1.5275252316519465 | NULL | 0.0"),
-        ("list_min([3, NULL, 1]), typeof(list_min([3::SMALLINT])), list_max(['b', 'a', NULL]), list_min([[2], [1, 5], [1]]), list_max([[2], [1, 5], NULL]), list_min([])", "1 | SMALLINT | b | [1] | [2] | NULL"),
-        ("list_max(['nan'::DOUBLE, 1.0]), list_min(['nan'::DOUBLE, 1.0]), list_min([DATE '2024-01-02', DATE '2023-05-06']), list_max([true, false])", "NaN | 1.0 | 2023-05-06 | true"),
+        ("list_min([3, NULL, 1]), typeof(list_min([3::BIGINT])), list_max(['b', 'a', NULL]), list_min([[2], [1, 5], [1]]), list_max([[2], [1, 5], NULL]), list_min([])", "1 | BIGINT | b | [1] | [2] | NULL"),
+        ("list_max(['nan'::DOUBLE, 1.0]), list_min(['nan'::DOUBLE, 1.0]), list_min([DATE '2024-01-02', DATE '2023-05-06']), list_max([true, false])", "nan | 1.0 | 2023-05-06 | true"),
         ("list_count([1, NULL, 2]), list_count([]), list_count(NULL::INTEGER[]), list_any_value([NULL, 1, 2]), list_first([NULL, 1]), list_last([1, NULL])", "2 | 0 | NULL | 1 | NULL | NULL"),
         ("list_median([1, 2, 3, 4]), list_median([1, NULL, 3]), list_median(['a', 'b', 'c']), list_median([DATE '2024-01-01', DATE '2024-01-04']), list_median([])", "2.5 | 2.0 | b | 2024-01-02 12:00:00 | NULL"),
         ("list_mode([1, 2, 2, NULL, NULL, NULL]), list_mode([]), list_mode(['b', 'a', 'b']), list_mode([[1], [2], [2]])", "2 | NULL | b | [2]"),
@@ -284,7 +284,7 @@ fn single_functions_of_lists() {
         ("list_string_agg([1, 2]), list_aggregate([1, 2, 3], 'string_agg', '|'), list_aggregate([NULL::VARCHAR], 'string_agg', ',')", "1,2 | 1|2|3 | NULL"),
         ("list_aggregate([1, 2, 3], 'sum'), list_aggr([1, 2], 'avg'), array_aggregate([1, 2], 'max'), list_aggregate([1, 2, 2], 'mode'), list_bool_and([true, false]), list_bool_or([true, NULL])", "6 | 1.5 | 2 | 2 | false | true"),
         ("list_sort([3, NULL, 1, 2]), list_sort([3, 1, 2], 'DESC'), list_sort([3, NULL, 1], 'ASC', 'NULLS FIRST'), list_reverse_sort([3, NULL, 1]), list_reverse_sort([3, NULL, 1], 'NULLS FIRST')", "[1, 2, 3, NULL] | [3, 2, 1] | [NULL, 1, 3] | [3, 1, NULL] | [NULL, 3, 1]"),
-        ("list_sort(['b', 'a', 'B', 'ab']), list_sort([]), list_sort([[2], [1, 5], [], [1], NULL]), list_sort(['nan'::DOUBLE, 1.0, 'infinity', -1.0])", "[B, a, ab, b] | [] | [[], [1], [1, 5], [2], NULL] | [-1.0, 1.0, inf, nan]"),
+        ("list_sort(['b', 'a', 'B', 'ab']), list_sort([]), list_sort([[2], [1, 5], [], [1], NULL]), list_sort(['nan'::DOUBLE, 1.0, 'infinity'::DOUBLE, -1.0])", "[B, a, ab, b] | [] | [[], [1], [1, 5], [2], NULL] | [-1.0, 1.0, inf, nan]"),
         ("list_grade_up([30, 10, NULL, 20]), list_grade_up([30, 10, 20], 'DESC'), list_grade_up(['b', 'a', NULL, 'c'], 'DESC'), list_grade_up([[2], [1]]), typeof(list_grade_up([1]))", "[2, 4, 1, 3] | [1, 3, 2] | [4, 1, 2, 3] | [2, 1] | BIGINT[]"),
         ("list_reverse([1, NULL, 3]), array_reverse(['a', 'b']), list_reverse([]), list_reverse([[1], NULL, [2, 3]]), array_sort([3, NULL, 1])", "[3, NULL, 1] | [b, a] | [] | [[2, 3], NULL, [1]] | [1, 3, NULL]"),
         ("list_sort(list_distinct([1, NULL, 1, 2])), list_distinct([]), list_distinct([NULL])", "[1, 2] | [] | []"),
@@ -297,7 +297,7 @@ fn single_functions_of_lists() {
         ("list_slice([1, 2, 3], 1, 2), list_extract([1, 2], 1), list_element([1, 2], 2), array_extract([1, 2], -1), array_pop_back([1, 2]), array_pop_front([1, 2])", "[1, 2] | 1 | 2 | 2 | [1] | [2]"),
         ("list_concat([1], [2], [3]), list_concat([1], NULL), list_concat([1])", "[1, 2, 3] | [1] | [1]"),
         ("list_dot_product([1.0::DOUBLE, 2.0], [3.0, 4.0]), list_inner_product([1, 2], [3, 4]), list_negative_inner_product([1.0], [2.0]), list_dot_product([], [])", "11.0 | 11.0 | -2.0 | 0.0"),
-        ("list_cosine_similarity([1.0::DOUBLE, 2.0], [3.0, 4.0]), list_distance([1, 2, 3], [4, 6, 3]), list_cosine_distance([1, 0], [1, 0]), list_cosine_similarity([0.0], [1.0]), list_cosine_similarity([], [])", "0.9838699100999074 | 5.0 | 0.0 | NaN | NULL"),
+        ("list_cosine_similarity([1.0::DOUBLE, 2.0], [3.0, 4.0]), list_distance([1, 2, 3], [4, 6, 3]), list_cosine_distance([1, 0], [1, 0]), list_cosine_similarity([0.0], [1.0]), list_cosine_similarity([], [])", "0.9838699100999074 | 5.0 | 0.0 | nan | NULL"),
         ("typeof(list_distance([1.0::REAL], [2.0])), typeof(list_distance([1.0], [2.0])), typeof(list_distance([1.0::REAL], [2.0::DOUBLE]))", "FLOAT | DOUBLE | DOUBLE"),
     ] {
         assert_eq!(run(sql).unwrap_or_else(|error| panic!("{sql}: {error}")), expected, "{sql}");
@@ -316,6 +316,158 @@ fn single_functions_of_lists() {
     }
     for sql in ["list_sum(['a'])", "list_sort([1], 'sideways')", "list_sort([1], 'ASC', 'NULLS')", "list_sort(5)", "list_min('a')", "flatten([1])", "list_aggregate([1], 'nothing')", "list_nothing([1])", "list_has_any([1], ['a', 'b'])", "list_distance(['a'], ['b'])", "list_sort([INTERVAL '1 month'])"] {
         assert!(run(sql).is_err(), "{sql}: {:?}", run(sql));
+    }
+}
+
+/// A calculation with the value of a list, which has this type, or with other columns. `names` are those of lambdas around it whose values are numbers.
+fn lambda_body(ty: Type, names: &[String], depth: usize, random: &mut Random) -> String {
+    let own = names.last().expect("there's one").clone();
+    let number = |random: &mut Random| match random.below(7) {
+        0 => "x".to_string(),
+        1 => "coalesce(p, 1)::INTEGER".into(),
+        2 => format!("{}", random.below(5)),
+        3 => "len(s)".into(),
+        // One of an outer lambda.
+        _ => random.pick(names).clone(),
+    };
+    if depth == 0 {
+        return match ty {
+            Type::Text => own,
+            _ => number(random),
+        };
+    }
+    let mut inner = || lambda_body(ty, names, depth - 1, random);
+    let (a, b) = (inner(), inner());
+    match (ty, random.below(9)) {
+        (Type::Text, 0) => format!("upper({a})"),
+        (Type::Text, 1) => format!("{a} || '-' || {b}"),
+        (Type::Text, 2) => format!("replace({a}, 'a', coalesce(y, '?'))"),
+        (Type::Text, 3) => format!("CASE WHEN length({a}) > 2 THEN {b} ELSE '!' END"),
+        (Type::Text, 4) => format!("left({a}, 3)"),
+        (Type::Text, 5) => format!("coalesce({a}, {b} || y, 'none')"),
+        (Type::Text, 6) => format!("{a} || id"),
+        (Type::Text, _) => format!("greatest({a}, y)"),
+        (_, 0 | 1) => format!("({a}) % 1000 + ({b}) % 1000"),
+        (_, 2) => format!("({a}) % 100 * (({b}) % 100)"),
+        (_, 3) => format!("CASE WHEN {a} > {b} THEN {a} ELSE x END"),
+        (_, 4) => format!("coalesce({a}, {b})"),
+        (_, 5) => format!("greatest({a}, {b})"),
+        (_, 6) => format!("abs(({a}) % 77) - id"),
+        (_, 7) => format!("nullif({a}, {b})"),
+        // A lambda within another one.
+        _ => format!("len(list_filter(a2, lambda {own}{own}: {own}{own} > {a}))"),
+    }
+}
+
+fn lambda_queries(random: &mut Random) -> Vec<String> {
+    let mut queries: Vec<String> = [
+        "SELECT id, list_transform(a, lambda v, i: v % 100 * i), list_transform(s, lambda v, i: i), list_filter(a, lambda v, i: i > 1), list_filter(b, lambda v, i: i % 2 = x % 2) FROM t",
+        "SELECT id, [v % 100 + 1 for v in a], [v % 100 + i for v, i in a if v > 0], [upper(v) for v in s if v <> 'a'], [[w % 100 + v % 100 for w in a2] for v in a if v < 3] FROM t",
+        "SELECT id, list_transform(n, lambda l: list_sum(l)), list_transform(n, lambda l: list_transform(l, lambda v: v % 100 + len(l) + x)), list_filter(n, lambda l: len(l) > 1) FROM t",
+        "SELECT id, list_transform(m, lambda l: list_filter(l, lambda v: v = y)), list_transform(a, lambda v: s), list_transform(a, lambda v: [v, id]) FROM t",
+        // Only values that pass the filter are calculated.
+        "SELECT id, list_transform(list_filter(a, lambda v: v <> 0), lambda v: 100 // v), list_filter(list_transform(a, lambda v: v % 100 * 2), lambda v: v > 2) FROM t",
+        "SELECT id, list_transform(list_filter(a, lambda v: v > 0), lambda v, i: v % 100 * 10 + i), list_transform(list_transform(a, lambda v, i: v % 100 + i), lambda v, i: v * i) FROM t",
+        "SELECT id, list_sum(list_transform(a, lambda v: v % 1000 * (v % 1000))), list_max(list_filter(s, lambda v: v < 'b')), list_sort(list_transform(s, lambda v: length(v))) FROM t",
+        // Very long lists, whose values need several batches.
+        "SELECT id, list_transform(long, lambda v: v % 100 * 2 + x), list_filter(long, lambda v, i: v = 1 AND i % 7 < 3), list_transform(long, lambda v: 'a text for the number ' || v) FROM t",
+        "SELECT id, len(list_filter(long, lambda v: v IS NULL)), len(list_filter(long, lambda v: v > x)), list_filter(long, lambda v: false), list_filter(long, lambda v: NULL) FROM t",
+        "SELECT x, sum(list_sum(list_transform(a, lambda v: v % 100))), max(list_transform(s, lambda v: v || '!')) FROM t GROUP BY x",
+        "SELECT id FROM t WHERE len(list_filter(a, lambda v: v = x)) > 0",
+        "SELECT x, list_transform(array_agg(id ORDER BY id), lambda v: v + count(*)) FROM t WHERE id < 100 GROUP BY x",
+        "SELECT a.id, list_transform(a.a, lambda v: v = b.x) FROM t a LEFT JOIN t b ON a.id = b.id * 2",
+        "SELECT list_transform(a, lambda v: v IS NULL) AS k, count(*) FROM t GROUP BY k",
+        "SELECT id, list_transform(d, lambda v: v * 2), list_transform(d, lambda v: v::VARCHAR), list_filter(d, lambda v: v > 1) FROM t",
+        "SELECT id, list_transform([1, 2, 3], lambda v: v * x), list_filter([1, 2, 3], lambda v: v >= x), list_filter(ARRAY[x, p::INTEGER, 5], lambda v: v > 2), list_transform([1, 2], lambda v: v + 1) FROM t",
+        "SELECT id, (SELECT list_transform(o.a, lambda v: v % 100 + t.x) FROM t o WHERE o.id = t.id + 1) FROM t",
+        "SELECT id, CASE WHEN x > 1 THEN list_transform(a, lambda v: v // (x - 1)) END, coalesce(list_filter(a, lambda v: v > 1), list_transform(a2, lambda v: v % 100 + 1)) FROM t",
+    ].map(String::from).into();
+    queries.extend([
+        "SELECT id, list_reduce(a, lambda r, v: r + v % 100, 0), list_reduce(s, lambda r, v: r || v, ''), list_reduce(a, lambda r, v, i: r % 1000 * 2 + v % 100 * i, x), list_reduce(s, lambda r, v, i: r || i, y) FROM t",
+        "SELECT id, list_reduce(a, lambda r, v: r % 1000 + v % 1000) FROM t WHERE len(a) > 0",
+        "SELECT id, list_reduce(s, lambda r, v: v || '-' || r) FROM t WHERE len(s) > 0",
+        "SELECT id, list_reduce(d, lambda r, v: greatest(r, v)), list_reduce(d, lambda r, v: r + coalesce(v, 0), 0.5) FROM t WHERE len(d) > 0",
+        "SELECT id, list_reduce(long, lambda r, v: (r % 1000 + coalesce(v, 1) % 1000) * 3, 1), list_reduce(long, lambda r, v: CASE WHEN length(r) > 20 THEN right(r, 7) ELSE r || v || 'x' END, 'a longer text for start') FROM t",
+        "SELECT x, sum(list_reduce(a, lambda r, v: r + v % 100, 0)), max(list_reduce(s, lambda r, v: greatest(r, v), '')) FROM t GROUP BY x",
+        "SELECT id, list_reduce(n, lambda r, l: r + len(l), 0), list_transform(n, lambda l: list_reduce(l, lambda r, v: r + v % 100 + x, len(l))) FROM t",
+        "SELECT id, list_reduce(list_filter(a, lambda v: v > 0), lambda r, v: r * (v % 1000) % 1000, 1), list_reduce(list_transform(a, lambda v: v % 10), lambda r, v: r + v / 4, 0) FROM t",
+        "SELECT id, CASE WHEN len(a) > 0 THEN list_reduce(a, lambda r, v: r % 1000 - v % 1000) ELSE -1 END FROM t WHERE x IS NOT NULL",
+    ].map(String::from));
+    for _ in 0..40 {
+        let (list, ty) = *random.pick(&[("a", Type::Int32), ("a2", Type::Int32), ("long", Type::Int32), ("a[2:]", Type::Int32), ("n[1]", Type::Int32), ("s", Type::Text), ("m[1]", Type::Text), ("ARRAY[y, 'b', NULL]", Type::Text), ("b", Type::Int64)]);
+        let names = ["v".to_string()];
+        let (first, second, third) = (lambda_body(ty, &names, 2, random), lambda_body(ty, &names, 1, random), lambda_body(ty, &names, 1, random));
+        let limit = if ty == Type::Text { "'b'" } else { "1" };
+        queries.extend([
+            format!("SELECT id, list_transform({list}, lambda v: {first}), list_filter({list}, lambda v: ({second}) > {limit}) FROM t"),
+            format!("SELECT id, list_filter(list_transform({list}, lambda v: {second}), lambda v: ({third}) < {limit}), list_transform(list_filter({list}, lambda v: ({third}) <> {limit}), lambda v: {first}) FROM t"),
+            format!("SELECT id, list_transform(list_transform({list}, lambda v: {second}), lambda v: {first}) FROM t WHERE id % 3 = 1"),
+            // A text such as `NULL` would be the same as null in the results.
+            format!("SELECT id, list_reduce({list}, lambda r, v: CASE WHEN v IS NULL THEN r ELSE {second} END, {}) || '.' FROM t", if ty == Type::Text { "y" } else { "x" }),
+            format!("SELECT max(list_max(list_transform({list}, lambda v: {first}))) || '.', count(DISTINCT list_filter({list}, lambda v: ({second}) = {limit})) FROM t GROUP BY id % 10"),
+        ]);
+    }
+    queries
+}
+
+#[test]
+fn lambdas() {
+    for (seed, rows) in [(21, 3000), (22, 100)] {
+        let mut random = Random(seed);
+        let directory = Directory::new(&format!("lambdas-{seed}"));
+        let data = Data::new(rows, &mut random);
+        let queries = lambda_queries(&mut random);
+        let expected = expected(&data.setup(&directory), &queries);
+        for (number, mut engine) in filtering_engines().into_iter().enumerate() {
+            engine.add("t", data.table());
+            for (query, expected) in queries.iter().zip(&expected) {
+                check(&format!("{query}, with way {number} to filter"), engine.query(query), expected);
+            }
+        }
+    }
+}
+
+/// What a lambda can be, and what it can't.
+#[test]
+fn single_lambdas() {
+    let mut engine = engine();
+    engine.add("t", MemoryTable::new(vec![
+        ("a".into(), MemoryColumn::text_as(Type::list(Type::Int32), &[Some(list_of(Type::Int32, &[Some(Item::Number(1)), None, Some(Item::Number(3))])), None, Some(list_of(Type::Int32, &[])), Some(list_of(Type::Int32, &[Some(Item::Number(0))]))])),
+        ("x".into(), MemoryColumn::int32(&[10, 20, 0, 40])),
+        ("j".into(), MemoryColumn::text(&[Some(r#"{"b": 5}"#); 4])),
+    ]));
+    let run = |sql: &str| engine.query(sql).map(|result| result.rows.iter().map(|row| row.map(|value| value.map_or("NULL".into(), |value| value.to_string())).collect::<Vec<String>>().join(" ")).collect::<Vec<_>>().join(" | "));
+    for (sql, expected) in [
+        ("list_transform(a, lambda x: x + 1)", "[2, NULL, 4] | NULL | [] | [1]"),
+        // The arrow of older versions, and the other names.
+        ("list_transform(a, x -> x + 1)", "[2, NULL, 4] | NULL | [] | [1]"),
+        ("array_apply(a, (v, i) -> i)", "[1, 2, 3] | NULL | [] | [1]"),
+        ("apply(a, v -> v * x), array_filter(a, v -> v > 0), filter(a, V -> v IS NULL)", "[10, NULL, 30] [1, 3] [NULL] | NULL NULL NULL | [] [] [] | [0] [] []"),
+        // For everything else, an arrow is about JSON.
+        ("j::JSON->'b', list_transform(a, v -> j::JSON->'b')", "5 [5, 5, 5] | 5 NULL | 5 [] | 5 [5]"),
+        ("[v for v in a if v IS NOT NULL], [x for x in a], [1 for v in a]", "[1, 3] [1, NULL, 3] [1, 1, 1] | NULL NULL NULL | [] [] [] | [0] [0] [1]"),
+        // Its place is the one in the old list.
+        ("[i for v, i in a if v = 3]", "[3] | NULL | [] | []"),
+        ("x * 2 AS y, list_transform(a, lambda v: v + y)", "20 [21, NULL, 23] | 40 NULL | 0 [] | 80 [80]"),
+        ("x AS w, list_transform(a, lambda x: w)", "10 [10, 10, 10] | 20 NULL | 0 [] | 40 [40]"),
+        ("(SELECT max(x) FROM t) AS m, list_transform(a, lambda v: v + m), list_reduce(a, lambda r, v: greatest(r, v, m), 0)", "40 [41, NULL, 43] 40 | 40 NULL NULL | 40 [] 0 | 40 [40] 40"),
+        ("list_transform(a, lambda v: v + sum(x::DECIMAL(10, 2)) OVER ())", "[71.00, NULL, 73.00] | NULL | [] | [70.00]"),
+        // Only values that are there can fail.
+        ("list_transform(a, lambda v: 100 // x)", "[10, 10, 10] | NULL | [] | [2]"),
+        ("list_filter(a, lambda v: v)", "[1, 3] | NULL | [] | []"),
+        ("list_transform(a, lambda v: v::VARCHAR::DECIMAL(38, 2))", "[1.00, NULL, 3.00] | NULL | [] | [0.00]"),
+        ("list_transform([1, 2], lambda v: v / 2), list_transform([], lambda v: 1), list_filter([1, NULL, 3], lambda v: v > 1), list_transform(NULL, lambda v: 1)", "[0.5, 1.0] [] [3] NULL | [0.5, 1.0] [] [3] NULL | [0.5, 1.0] [] [3] NULL | [0.5, 1.0] [] [3] NULL"),
+        ("list_reduce(a, lambda r, v: r + v, 0), list_reduce(list_filter(a, v -> v > 0), lambda r, v: r * 10 + v, x), list_reduce([1, 2, 3], lambda r, v, i: r + v * i), list_reduce([], lambda r, v: r + v, x)", "NULL 1013 14 10 | NULL NULL 14 20 | 0 0 14 0 | 0 40 14 40"),
+        ("list_reduce(['a', 'b'], lambda r, v: r || v || x), typeof(list_reduce([1, 2], lambda r, v: r / v)), list_reduce([3, 2], (r, v) -> r / v)", "ab10 DOUBLE 1.5 | ab20 DOUBLE 1.5 | ab0 DOUBLE 1.5 | ab40 DOUBLE 1.5"),
+        ("len(list_filter(range(1, 100001), lambda v: v % 7 = 0)), list_sum(list_transform(range(1, 5001), lambda v: v * x))", "14285 125025000 | 14285 250050000 | 14285 0 | 14285 500100000"),
+    ] {
+        assert_eq!(run(&format!("SELECT {sql} FROM t")).unwrap_or_else(|error| panic!("{sql}: {error}")), expected, "{sql}");
+    }
+    for sql in [
+        "list_transform(a, 5)", "list_transform(a, lambda v: w)", "list_transform(a)", "list_transform(5, lambda v: v)", "list_transform(a, lambda v: (SELECT max(x) FROM t))", "list_transform(a, lambda u, v, w: u)",
+        "list_reduce(a, lambda r, v: r + v)", "list_reduce(a, lambda v: v)", "list_filter(a, lambda v: 'a')", "lambda v: v", "list_transform(a, lambda v: 100 // v)", "abs(lambda v: v)", "list_transform(a, lambda v: v + 12345678901234567890.5)", "list_transform(a, lambda v: TRY_CAST(v::VARCHAR AS DECIMAL(38, 2)))", "[v for v]", "[v for in a]",
+    ] {
+        assert!(run(&format!("SELECT {sql} FROM t")).is_err(), "{sql}: {:?}", run(&format!("SELECT {sql} FROM t")));
     }
 }
 

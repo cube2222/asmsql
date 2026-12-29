@@ -17,6 +17,7 @@ mod json;
 mod json_table;
 mod kept_order;
 mod level;
+mod lambda;
 mod list_functions;
 mod lists;
 mod making_json;

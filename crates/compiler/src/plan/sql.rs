@@ -1,7 +1,7 @@
 //! Writes expressions as SQL again, for people who want to know how a query runs. It isn't always what was in the statement, because it's what became of that. A function
 //! that SQL doesn't have, or that hardly matters there, only gets a name.
 
-use super::{Aggregate, Arithmetic, Comparison, Expr, ExprKind, OfPairs, Rank, SortKey, Spread, Type, WindowFunction, WindowPlace, WindowValue, aggregates::collected};
+use super::{Aggregate, Arithmetic, Comparison, Each, Expr, ExprKind, OfPairs, Rank, Reduce, SortKey, Spread, Type, WindowFunction, WindowPlace, WindowValue, aggregates::collected};
 use crate::{
     Case, FloatFunction, NumberForm, RowFunction, TextFunction, ZoneKind,
     calendar::DateFunction, from_float_order,
@@ -103,7 +103,25 @@ impl Expr {
                 Err(sign) => format!("{} {sign} {}", values[0].within(column), values[1].within(column)),
             },
             ExprKind::OfRow { function: of, values } => function(&name_of(of), values),
-            ExprKind::EachValue { list, value } => format!("[{} for x in {}]", value.sql(&|_| "x".into()), of(list)),
+            ExprKind::Reduced { list, others, reduce } => {
+                let name = |number: usize| match number {
+                    Reduce::RESULT => "r".into(),
+                    Reduce::VALUE => "x".into(),
+                    Reduce::PLACE => "i".into(),
+                    _ => others[number - Reduce::OTHERS].within(column),
+                };
+                let start = reduce.start.map(|start| format!(", {}", of(&others[start])));
+                format!("list_reduce({}, lambda r, x, i: {}{})", of(list), reduce.next.sql(&name), start.unwrap_or_default())
+            }
+            ExprKind::EachValue { list, others, each } => {
+                let name = |number: usize| match number {
+                    Each::VALUE => "x".into(),
+                    Each::PLACE => "i".into(),
+                    _ => others[number - Each::OTHERS].within(column),
+                };
+                let filter = each.filter.as_ref().map(|filter| format!(" if {}", filter.sql(&name)));
+                format!("[{} for x in {}{}]", each.value.sql(&name), of(list), filter.unwrap_or_default())
+            }
             ExprKind::Place => "the place in the table".into(),
             ExprKind::Null => "NULL".into(),
             ExprKind::Unknown => "(a subquery)".into(),

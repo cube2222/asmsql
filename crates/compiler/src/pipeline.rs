@@ -755,24 +755,67 @@ pub enum MadeOf {
     Function(RowFunction),
     /// A list with something calculated for each value of another one, which is what the pipeline returns.
     Values(Box<EachValue>),
+    /// A value that's calculated from all values of a list, one after the other. The pipeline returns the list.
+    Reduced(Box<ReduceList>),
 }
 
-/// How to calculate something for each value of a list. The values of all lists in a batch become the only column of a table for that.
+impl MadeOf {
+    /// If it's about each value of a list: how many numbers each row has, see [`EachValue::width`].
+    pub fn width(&self) -> usize {
+        match self {
+            MadeOf::Values(of) => of.width,
+            MadeOf::Reduced(of) => of.width,
+            MadeOf::Parts { .. } | MadeOf::Function(_) => unreachable!("it isn't about the values of a list"),
+        }
+    }
+}
+
+/// How to calculate something for each value of a list. The values of all lists in a batch become a table for that, whose columns are as in [`Each`](crate::Each).
 #[derive(Debug)]
 pub struct EachValue {
     /// The type of the values, and the one of what's calculated from them.
     pub from: Type,
     pub to: Type,
+    /// What the pipeline before this returns for each row: how many numbers there are, of which the first two are the list, and where the others are among them.
+    pub width: usize,
+    pub others: Vec<RowValue>,
     pub scan: Scan,
-    /// Makes a text for each value, see [`items`](crate::lists::items). So a new list can be put together as for `array_agg`.
-    pub items: KeyRows,
+    /// Returns the new values, and which of them aren't null.
+    pub values: Pipeline,
+}
+
+/// How to calculate a value from a list, step by step. In each step, the lists of a batch that have more values are the rows of a table, whose columns are as in
+/// [`Reduce`](crate::Reduce).
+#[derive(Debug)]
+pub struct ReduceList {
+    /// The type of the values, and the one of the result.
+    pub from: Type,
+    pub to: Type,
+    /// As in [`EachValue`].
+    pub width: usize,
+    pub others: Vec<RowValue>,
+    /// What it starts with, if that's not the first value.
+    pub start: Option<RowValue>,
+    pub scan: Scan,
+    pub values: Pipeline,
+}
+
+/// Where a value of a row is among its numbers.
+#[derive(Clone, Copy, Debug)]
+pub struct RowValue {
+    pub ty: ColumnType,
+    /// Its number, or the first one of a text.
+    pub at: usize,
+    /// If it can be null, the number that's 1 if it isn't, and 0 otherwise.
+    pub present: Option<usize>,
 }
 
 impl Made {
     pub fn can_fail(&self) -> bool {
-        let of_values = |of: &EachValue| of.items.pipeline.can_fail() || of.scan.columns.iter().filter_map(|column| column.made.as_ref()).any(|made| made.can_fail());
+        let of_values = |of: &EachValue| of.values.can_fail() || of.scan.filters.iter().any(Pipeline::can_fail) || of.scan.columns.iter().filter_map(|column| column.made.as_ref()).any(|made| made.can_fail());
         let of_function = match &self.how {
             MadeOf::Values(of) => of_values(of),
+            MadeOf::Reduced(of) => of.start.is_none() || of.values.can_fail() || of.scan.columns.iter().filter_map(|column| column.made.as_ref()).any(|made| made.can_fail()),
             MadeOf::Function(function) => function.can_fail(),
             MadeOf::Parts { .. } => false,
         };
@@ -1547,7 +1590,11 @@ impl Pipelines {
 impl Scan {
     fn all(&self) -> Vec<&Pipeline> {
         let made = self.columns.iter().filter_map(|column| column.made.as_ref()).flat_map(|made| {
-            let of_values = if let MadeOf::Values(of) = &made.how { [of.scan.all(), vec![&of.items.pipeline]].concat() } else { vec![] };
+            let of_values = match &made.how {
+                MadeOf::Values(of) => [of.scan.all(), vec![&of.values]].concat(),
+                MadeOf::Reduced(of) => [of.scan.all(), vec![&of.values]].concat(),
+                _ => vec![],
+            };
             [vec![&made.pipeline], of_values].concat()
         });
         self.filters.iter().chain(made).collect()

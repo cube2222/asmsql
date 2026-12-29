@@ -54,7 +54,7 @@ pub fn function(expr: &ast::Expr, name: &str, arguments: &[ast::Expr], scope: &m
 }
 
 /// An argument that has to be a list. A null that has no type is one as well.
-fn list(expr: &ast::Expr, value: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
+pub fn list(expr: &ast::Expr, value: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
     let value = expression(value, scope)?;
     match values_of(value.ty) {
         Some(_) => Ok(value),

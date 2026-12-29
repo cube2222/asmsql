@@ -211,7 +211,7 @@ impl Steps {
         let has_no_table = std::mem::take(&mut self.has_no_table);
         match &expr.kind {
             ExprKind::Rest(text) if let ExprKind::Text(text) = &text.kind => self.text(text, true),
-            ExprKind::Column(_) | ExprKind::Rest(_) | ExprKind::OfText { .. } | ExprKind::Concat(_) | ExprKind::OfRow { .. } | ExprKind::EachValue { .. } | ExprKind::Place => column(self, expr),
+            ExprKind::Column(_) | ExprKind::Rest(_) | ExprKind::OfText { .. } | ExprKind::Concat(_) | ExprKind::OfRow { .. } | ExprKind::EachValue { .. } | ExprKind::Reduced { .. } | ExprKind::Place => column(self, expr),
             _ if expr.compares_texts() => column(self, expr),
             ExprKind::Constant(value) => self.constant(*value, expr.ty),
             ExprKind::Text(text) => self.text(text, false),

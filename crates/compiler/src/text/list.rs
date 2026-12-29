@@ -21,6 +21,7 @@
 mod concat;
 mod find;
 mod fold;
+mod gather;
 mod items;
 mod look;
 mod make;
@@ -33,6 +34,7 @@ mod two;
 use super::{ConstantText, NEW_TEXT_SLACK, Text, TextVars, WorkSize, intervals::unpacked};
 pub use concat::{Joined, SplitItems};
 pub use fold::Fold;
+pub use gather::{GatherFn, GatherState, gather, gathered_size};
 pub use items::{item, kernel as item_kernel};
 pub use look::{ListVars, add_entries, bit};
 pub use make::kernel as make_kernel;

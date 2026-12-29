@@ -5,8 +5,8 @@
 
 use super::{Table, numbers, steps::Steps};
 use crate::{
-    Bounds, Column, EachValue, Estimate, Expr, ExprKind, Facts, Input, Made, MadeOf, Nulls, NumberForm, Pipeline, PipelineColumn, RowFunction, Step, TextPart, Type, Value,
-    has_only_digits, lists::{ListRow, values_of}, print::longest,
+    Bounds, Column, Each, EachValue, Estimate, Expr, ExprKind, Facts, Input, Made, MadeOf, Nulls, NumberForm, Pipeline, PipelineColumn, Reduce, ReduceList, RowValue, Step, TextPart, Type, Value,
+    has_only_digits, lists::values_of, print::longest,
 };
 use std::sync::Arc;
 
@@ -26,9 +26,13 @@ impl Table<'_> {
                 self.values_of(&mut steps, function.nulls(), values, &known);
                 MadeOf::Function(*function)
             }
-            ExprKind::EachValue { list, value } => {
-                self.values_of(&mut steps, Nulls::Result, std::slice::from_ref(&**list), &known);
-                MadeOf::Values(Box::new(EachValue::new(values_of(list.ty).expect("it's a list"), value)))
+            ExprKind::EachValue { list, others, each } => {
+                let (others, width) = self.lists_with_others(&mut steps, list, others, &known);
+                MadeOf::Values(Box::new(EachValue::new(values_of(list.ty).expect("it's a list"), others, width, each)))
+            }
+            ExprKind::Reduced { list, others, reduce } => {
+                let (others, width) = self.lists_with_others(&mut steps, list, others, &known);
+                MadeOf::Reduced(Box::new(ReduceList::new(values_of(list.ty).expect("it's a list"), others, width, reduce)))
             }
             _ => unreachable!("{expr:?} isn't made from several columns"),
         };
@@ -44,6 +48,34 @@ impl Table<'_> {
     /// Adds the steps for the numbers that a value is stored as.
     fn numbers_of(&mut self, steps: &mut Steps, value: &Expr, known: &dyn Fn(usize) -> Bounds) -> Vec<Value> {
         numbers(value.clone()).iter().map(|number| steps.expression(number, &mut |steps, input| self.input(steps, input, input.bounds(known)))).collect()
+    }
+
+    /// Adds the steps for a list, and for other values that are needed for each value of it. Returns where these are, with their types, and how many numbers a row has.
+    fn lists_with_others(&mut self, steps: &mut Steps, list: &Expr, others: &[Expr], known: &dyn Fn(usize) -> Bounds) -> (Vec<(Type, RowValue)>, usize) {
+        let (mut cells, mut is_there) = (vec![], None);
+        let (mut places, mut present) = (vec![], vec![]);
+        for (number, value) in [list].into_iter().chain(others).enumerate() {
+            let value = value.simplified(known);
+            let (at, numbers) = (cells.len(), self.numbers_of(steps, &value, known));
+            let nullable = numbers.iter().find(|number| steps.bounds(**number).nullable).copied();
+            let flag = nullable.map(|value| steps.boolean(&[], |out| Step::Present { out, value }));
+            cells.extend(numbers.into_iter().map(|value| if nullable.is_some() { steps.add(|out| Step::OrZero { out, value }) } else { value }));
+            if number == 0 {
+                is_there = flag;
+                continue;
+            }
+            places.push((value.ty, RowValue { ty: value.ty.stored(), at, present: flag.map(|_| present.len()) }));
+            present.extend(flag);
+        }
+        // They come after all values.
+        places.iter_mut().for_each(|(_, place)| place.present = place.present.map(|number| cells.len() + number));
+        cells.extend(present);
+        let width = cells.len();
+        steps.push(Step::Output { cells });
+        if let Some(is_there) = is_there {
+            steps.push(Step::Valid(is_there));
+        }
+        (places, width)
     }
 
     fn put_together(&mut self, steps: &mut Steps, parts: &[Expr], known: &dyn Fn(usize) -> Bounds) -> MadeOf {
@@ -120,14 +152,49 @@ impl Table<'_> {
     }
 }
 
+/// The columns of a table that only exists while a list is looked at: these, and then values of its row.
+fn facts_of(own: Vec<Column>, others: &[(Type, RowValue)]) -> Facts {
+    let others = others.iter().map(|(ty, other)| Column::any(*ty, other.present.is_some()));
+    Facts { most_rows: usize::MAX, estimated_rows: Estimate(usize::MAX), columns: own.into_iter().chain(others).collect() }
+}
+
+/// The place of a value.
+fn place() -> Column {
+    Column::new(Type::Int64, Bounds::new(1, i32::MAX as i64))
+}
+
+impl Table<'_> {
+    /// The pipeline that returns a value, and which rows have one.
+    fn only_value(&mut self, value: &Expr) -> Pipeline {
+        let (known, mut steps) = (self.bounds.clone(), Steps::default());
+        self.values_of(&mut steps, Nulls::Result, &[value.simplified(&|number| known[number])], &|number| known[number]);
+        Pipeline { columns: self.columns.clone(), loops: vec![steps.build(Input::Buffer { filtered: false })], ..Pipeline::default() }
+    }
+}
+
+fn without_types(others: Vec<(Type, RowValue)>) -> Vec<RowValue> {
+    others.into_iter().map(|(_, other)| other).collect()
+}
+
 impl EachValue {
-    fn new(from: Type, value: &Expr) -> EachValue {
-        let facts = Facts { most_rows: usize::MAX, estimated_rows: Estimate(usize::MAX), columns: vec![Column::any(from, true)] };
+    fn new(from: Type, others: Vec<(Type, RowValue)>, width: usize, each: &Each) -> EachValue {
+        let facts = facts_of(vec![Column::any(from, true), place()], &others);
+        let mut table = Table::new(&facts, each.filter.as_ref());
+        // A list has only one kind of zero and of NaN.
+        let value = if each.value.ty.is_float() { each.value.clone().float_order().from_float_order(each.value.ty) } else { each.value.clone() };
+        let values = table.only_value(&value);
+        EachValue { from, to: value.ty, width, others: without_types(others), scan: table.scan(), values }
+    }
+}
+
+impl ReduceList {
+    fn new(from: Type, others: Vec<(Type, RowValue)>, width: usize, reduce: &Reduce) -> ReduceList {
+        let to = reduce.next.ty;
+        let facts = facts_of(vec![Column::any(to, true), Column::any(from, true), place()], &others);
         let mut table = Table::new(&facts, None);
-        let known = table.bounds.clone();
-        let item = Expr::of_row(RowFunction::List { of: value.ty, kind: ListRow::Item }, vec![value.clone()]);
-        let items = table.key_rows(&[&item], &known);
-        EachValue { from, to: value.ty, scan: table.scan(), items }
+        let values = table.only_value(&reduce.next);
+        let others = without_types(others);
+        ReduceList { from, to, width, start: reduce.start.map(|start| others[start]), others, scan: table.scan(), values }
     }
 }
 

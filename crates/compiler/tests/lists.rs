@@ -5,7 +5,7 @@ mod kernels;
 use backend::{Kernel, Pool};
 use compiler::{
     ColumnType, Comparison, ConstantText, DAY, ListFunction, RowFunction, Text, TextFn, TextFunction, TextWork, Type, Zone, float_order,
-    lists::{ConstantItem, Fold, Item, Joined, List, ListKind, ListOrder, ListRow, OfVectors, RANGES_SLACK, RangesFn, RangesKind, RangesState, SameFn, SplitItems, count_of, item, list_of, ranges, ranges_size, same, same_float, write_list},
+    lists::{ConstantItem, Fold, GatherFn, GatherState, Item, Joined, List, ListKind, ListOrder, ListRow, OfVectors, RANGES_SLACK, RangesFn, RangesKind, RangesState, SameFn, SplitItems, count_of, gather, gathered_size, item, list_of, ranges, ranges_size, same, same_float, write_list},
     run_rows,
     unnest::{MonthStep, SeriesFn, SeriesState, UNNEST_SLACK, UnnestFn, UnnestState, months, series, unnest},
 };
@@ -552,7 +552,7 @@ fn values_of_a_column() {
     }
 }
 
-fn bytes_of(numbers: &[u32]) -> std::ops::Range<usize> {
+fn bytes_of<T>(numbers: &[T]) -> std::ops::Range<usize> {
     let range = numbers.as_ptr_range();
     range.start as usize..range.end as usize
 }
@@ -766,6 +766,53 @@ fn values_of_two_lists() {
                 let float = |number: i64| if of == Type::Float32 { f32::from_bits(number as u32) as f64 } else { f64::from_bits(number as u64) };
                 let (actual, expected) = (float(actual), float(expected));
                 assert!((actual - expected).abs() < 1e-3 || actual.is_nan() && expected.is_nan(), "{function:?} of {len} values: {actual} instead of {expected}");
+            }
+        }
+    }
+}
+
+/// Lists that are made of a column, whose values are numbers with 64 bits or texts.
+#[test]
+fn lists_of_a_column() {
+    let mut random = Random(15);
+    for round in 0..80 {
+        for of in types() {
+            let nulls = [0, 0, 1, 5, 10][random.below(5)];
+            let most = [2, 5, 40, 300][random.below(4)];
+            let all: Vec<Vec<Option<Value>>> = (0..random.below(30)).map(|_| (0..random.below(most)).map(|_| (random.below(10) >= nulls).then(|| value(of, &mut random))).collect()).collect();
+            let flat: Vec<&Option<Value>> = all.iter().flatten().collect();
+            let texts: Vec<Vec<u8>> = flat.iter().map(|value| if let Some(Value::Bytes(bytes)) = value { bytes.clone() } else { vec![] }).collect();
+            let views = Views::new(&texts, &mut random);
+            let mut values: Vec<u64> = match of.stored() {
+                ColumnType::Text => views.all()[..texts.len()].iter().flat_map(|text| [text.first, text.rest]).collect(),
+                _ => flat.iter().map(|value| if let Some(Value::Number(number)) = value { *number as u64 } else { 0 }).collect(),
+            };
+            values.extend([random.next(); 4]);
+            let mut present: Vec<u8> = flat.iter().map(|value| value.is_some() as u8).collect();
+            present.extend([1; 16]);
+            let ends: Vec<u64> = all.iter().scan(0, |end, list| { *end += list.len() as u64; Some(*end) }).collect();
+            let has_nulls = flat.iter().any(|value| value.is_none());
+            let size = gathered_size(of, all.len(), flat.len(), texts.iter().map(Vec::len).sum());
+            let code = gather(of);
+            let kernel = Kernel::new(&code.allocate(Pool::ALL));
+            for interpreted in [false, true].into_iter().filter(|other| round % 8 == 0 || !other) {
+                let (mut results, mut strings) = (vec![Text::default(); all.len()], vec![0xa5u8; size]);
+                let mut state = [GatherState {
+                    values: values.as_ptr().cast(), present: if has_nulls || round % 2 == 0 { present.as_ptr() } else { std::ptr::null() }, ends: ends.as_ptr(), lists: all.len(),
+                    results: results.as_mut_ptr(), strings: strings.as_mut_ptr(),
+                }];
+                if interpreted {
+                    let place = state.as_ptr_range();
+                    let memory = [views.ranges(), vec![bytes_of(&values), range(&present), bytes_of(&ends), bytes_of(&results), range(&strings), place.start as usize..place.end as usize, compiler::unnest::memory()]].concat();
+                    assert_eq!(unsafe { code.interpret(&[state.as_mut_ptr() as u64], &memory) }, 0);
+                } else {
+                    unsafe { kernel.function::<GatherFn>()(state.as_mut_ptr()) };
+                }
+                for (list, result) in all.iter().zip(&results) {
+                    let expected = list_of(of, &list.iter().map(|value| value.as_ref().map(Value::item)).collect::<Vec<_>>());
+                    assert_eq!(unsafe { result.bytes() }, expected, "{of}[] of {list:?}, interpreted: {interpreted}");
+                    assert!(result.has_address() || *result == Text::new(&expected));
+                }
             }
         }
     }

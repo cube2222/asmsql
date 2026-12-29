@@ -34,6 +34,7 @@ mod program;
 mod progression;
 mod record;
 mod recursion;
+mod reduce;
 mod result;
 mod rows;
 mod s3;

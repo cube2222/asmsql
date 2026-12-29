@@ -96,7 +96,7 @@ impl Expr {
         match self.kind {
             ExprKind::OfRow { function, .. } if function.can_fail() => self.null_elsewhere(needed),
             ExprKind::Concat(_) | ExprKind::OfRow { .. } => self.map_parts(|part| part.null_elsewhere(needed)),
-            ExprKind::EachValue { .. } => self.null_elsewhere(needed),
+            ExprKind::EachValue { .. } | ExprKind::Reduced { .. } => self.null_elsewhere(needed),
             _ => self.map_parts(|part| part.only_needed(needed)),
         }
     }
@@ -111,10 +111,15 @@ impl Expr {
             return self.map_parts(|part| part.null_elsewhere(needed));
         }
         // Without a list, there's nothing to calculate.
-        if let ExprKind::EachValue { list, value } = &self.kind
-            && value.is_fallible()
+        if let ExprKind::Reduced { list, others, reduce } = &self.kind
+            && self.can_fail_for_any()
         {
-            return Expr::each_value(needed(list.null_elsewhere(needed)), (**value).clone());
+            return Expr::reduced(needed(list.null_elsewhere(needed)), others.iter().map(|other| other.null_elsewhere(needed)).collect(), (**reduce).clone());
+        }
+        if let ExprKind::EachValue { list, others, each } = &self.kind
+            && self.can_fail_for_any()
+        {
+            return Expr::each_value(needed(list.null_elsewhere(needed)), others.iter().map(|other| other.null_elsewhere(needed)).collect(), (**each).clone());
         }
         // The same goes for a regular expression without a pattern.
         if let ExprKind::OfRow { function, values } = &self.kind

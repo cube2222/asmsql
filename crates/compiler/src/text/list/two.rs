@@ -24,7 +24,7 @@ impl OfVectors {
             Some(Item::Number(number)) => f64::from_bits(number as u64),
             _ => 0.0,
         };
-        let sum = |a: List, b: List, value: fn(f64, f64) -> f64| a.iter().zip(b.iter()).map(|(a, b)| value(float(a), float(b))).sum::<f64>();
+        let sum = |a: List, b: List, value: fn(f64, f64) -> f64| a.iter().zip(b.iter()).map(|(a, b)| value(float(a), float(b))).fold(0.0, |sum, value| sum + value);
         let product = |a: f64, b: f64| a * b;
         let result = match self {
             OfVectors::Dot => sum(a, b, product),

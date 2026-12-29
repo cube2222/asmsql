@@ -464,6 +464,22 @@ DataFusion has no JSON type.
 | `array_agg(DISTINCT x)` | **Sorted** | Any order | Any order |
 
 - `ARRAY(SELECT x FROM t ORDER BY y)` keeps its order, and is an empty list without any row, in all three. DataFusion doesn't have it.
+- **Functions of whole lists** are those of DuckDB, with both names, such as `list_sort` and `array_sort`. They differ in what happens with nulls:
+
+  | | PostgreSQL | DuckDB | DataFusion | Ours |
+  |---|---|---|---|---|
+  | `array_sort([3, NULL, 1])` | `[1, 3, NULL]` | `[1, 3, NULL]` | `[NULL, 1, 3]` | `[1, 3, NULL]` |
+  | The same with `'DESC'` | `[NULL, 3, 1]` | `[3, 1, NULL]` | `[NULL, 3, 1]` | `[3, 1, NULL]` |
+  | `array_distinct([1, NULL, 1])` | None | `[1]` | `[1, NULL]` | `[1]` |
+  | `array_has_any([1, NULL], [NULL])`, or `&&` | False | False | True | False |
+  | `array_has_all([1, NULL], [NULL])`, or `@>` | False | True | True | True |
+  | `list_intersect(NULL, [1])` | None | `[]` | Not tested | Null |
+  | `list_sum([1, 2])` | None | 3 | 3.0 | 3 |
+  | `list_sum` of whole numbers beyond 64 bits | None | Works | A float | Error |
+  | `list_median` of decimals | None | A decimal | None | A float |
+  | `list_resize([1], NULL)` | None | `[]` | Not tested | Null |
+
+- **Lambdas** are `lambda x: x + 1`, as in DuckDB. DuckDB 2.0 has removed `x -> x + 1`, and we still take it, but only in functions that need a lambda. Everywhere else, `->` is about JSON. In `[i for x, i in a if x > 1]`, `i` is the place in the old list, as in DuckDB. DataFusion's command-line tool doesn't know lambdas, and PostgreSQL has none.
 - If a subquery in `FROM` is sorted, `array_agg(x)`, `string_agg` and `first` over it go by that order. It's the same in PostgreSQL and DuckDB. DataFusion goes by the order of the table.
 
 ## Series

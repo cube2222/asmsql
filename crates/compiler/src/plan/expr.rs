@@ -42,9 +42,10 @@ pub enum ExprKind {
     /// Of several values, of which the first ones are text and all others whole numbers. If some of them are constants, it can be an `OfText` instead,
     /// see [`Expr::of_row`].
     OfRow { function: RowFunction, values: Vec<Expr> },
-    /// A list with something calculated for each value of another one. `value` says how, and isn't about the input: column 0 is the value of the list there. Null if
-    /// the list is. See [`Expr::each_value`].
-    EachValue { list: Box<Expr>, value: Box<Expr> },
+    /// A list with something calculated for each value of another one. `others` are values of the row that this needs. Null if the list is. See [`Expr::each_value`].
+    EachValue { list: Box<Expr>, others: Vec<Expr>, each: Box<Each> },
+    /// A value that's calculated from the first two values of a list, and then from that and the next one, and so on. `others` are as above. Null if the list is.
+    Reduced { list: Box<Expr>, others: Vec<Expr>, reduce: Box<Reduce> },
     /// A number for the row of the table, which is larger for each row that comes later. The build of a query adds this where the order of the table matters.
     /// See [`GroupState::place`](crate::GroupState::place).
     Place,
@@ -96,6 +97,78 @@ pub enum ExprKind {
     /// Null if the value is.
     Not(Box<Expr>),
     IsNull(Box<Expr>),
+}
+
+/// What's calculated for each value of a list. These expressions aren't about the input: [column 0](Each::VALUE) is the value of the list, [column 1](Each::PLACE) its place, counted
+/// from 1, and after them come the [others](ExprKind::EachValue).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Each {
+    /// Only values for which this is true are part of the new list.
+    pub filter: Option<Expr>,
+    pub value: Expr,
+}
+
+impl Each {
+    pub const VALUE: usize = 0;
+    pub const PLACE: usize = 1;
+    pub const OTHERS: usize = 2;
+
+    /// Only something that's calculated.
+    pub fn of(value: Expr) -> Each {
+        Each { filter: None, value }
+    }
+
+    fn exprs(&self) -> impl Iterator<Item = &Expr> {
+        self.filter.iter().chain([&self.value])
+    }
+
+    fn with_columns(&self, change: &dyn Fn(usize) -> Expr) -> Each {
+        Each { filter: self.filter.as_ref().map(|filter| filter.with_columns(change)), value: self.value.with_columns(change) }
+    }
+
+    /// Both at once, given how many others the first one has. The others of the second one come after them. `None` if that's not possible, or would calculate something too often.
+    fn then(&self, others: usize, next: &Each) -> Option<Each> {
+        /// How large what's calculated several times can be.
+        const MOST_REPEATED: usize = 40;
+        fn size(expr: &Expr) -> usize {
+            1 + expr.parts().into_iter().map(size).sum::<usize>()
+        }
+        fn count(expr: &Expr, number: usize) -> usize {
+            if expr.kind == ExprKind::Column(number) { 1 } else { expr.parts().into_iter().map(|part| count(part, number)).sum() }
+        }
+        let uses = |number: usize| next.exprs().map(|expr| count(expr, number)).sum::<usize>();
+        if self.filter.is_some() && uses(Each::PLACE) > 0 || uses(Each::VALUE) > 1 && uses(Each::VALUE) * size(&self.value) > MOST_REPEATED {
+            return None;
+        }
+        let types: std::collections::HashMap<usize, Type> = next.exprs().flat_map(Expr::columns).map(|column| (column.column_number(), column.ty)).collect();
+        let next = next.with_columns(&|number| match number {
+            Each::VALUE => self.value.clone(),
+            Each::PLACE => Expr::column(number, types[&number]),
+            _ => Expr::column(number + others, types[&number]),
+        });
+        let filter = match (&self.filter, next.filter) {
+            (Some(first), Some(second)) => Some(first.clone().and(second)),
+            (first, second) => second.or(first.clone()),
+        };
+        Some(Each { filter, value: next.value })
+    }
+}
+
+/// What `list_reduce` calculates in each step. That isn't about the input either: [column 0](Reduce::RESULT) is the result so far, then come the next value of the list and its place,
+/// and after them the [others](ExprKind::Reduced).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Reduce {
+    /// Which of the others it starts with. Without one, that's the first value of the list, which can't be empty then.
+    pub start: Option<usize>,
+    /// It has the same type as the result so far.
+    pub next: Expr,
+}
+
+impl Reduce {
+    pub const RESULT: usize = 0;
+    pub const VALUE: usize = 1;
+    pub const PLACE: usize = 2;
+    pub const OTHERS: usize = 3;
 }
 
 /// Longer lists for `generate_series` are made while the query runs, and not while it's planned.
@@ -444,14 +517,44 @@ impl Expr {
         }
     }
 
-    /// See [`ExprKind::EachValue`].
-    pub fn each_value(list: Expr, value: Expr) -> Expr {
-        let ty = Type::list(value.ty);
-        match (&list.kind, &value.kind) {
-            (ExprKind::Null, _) => Expr::null(ty),
-            (_, ExprKind::Column(_)) if list.ty == ty => list,
-            _ => Expr { ty, kind: ExprKind::EachValue { list: Box::new(list), value: Box::new(value) } },
+    /// A list with something for each value of another one. If that's one of these itself, there's never a list in between.
+    pub fn each_value(list: Expr, others: Vec<Expr>, each: Each) -> Expr {
+        let ty = Type::list(each.value.ty);
+        match list.kind {
+            ExprKind::Null => return Expr::null(ty),
+            ExprKind::EachValue { list: inner, others: before, each: first } => match first.then(before.len(), &each) {
+                Some(both) => return Expr::each_value(*inner, [before, others].concat(), both),
+                None => return Expr { ty, kind: ExprKind::EachValue { list: Box::new(Expr { ty: list.ty, kind: ExprKind::EachValue { list: inner, others: before, each: first } }), others, each: Box::new(each) } },
+            },
+            _ if each == Each::of(Expr::column(Each::VALUE, each.value.ty)) && list.ty == ty => return list,
+            _ => {}
         }
+        // Constants are a part of the calculation, and each of the others is only there once.
+        let mut different: Vec<Expr> = vec![];
+        let places: Vec<Expr> = others.into_iter().map(|other| {
+            if matches!(other.kind, ExprKind::Constant(_) | ExprKind::Text(_) | ExprKind::Null) {
+                return other;
+            }
+            let number = different.iter().position(|known| *known == other).unwrap_or(different.len());
+            let column = Expr::column(Each::OTHERS + number, other.ty);
+            if number == different.len() {
+                different.push(other);
+            }
+            column
+        }).collect();
+        let value = crate::lists::values_of(list.ty).expect("it's a list");
+        let each = each.with_columns(&|number| match number {
+            Each::VALUE => Expr::column(number, value),
+            Each::PLACE => Expr::column(number, Type::Int64),
+            _ => places[number - Each::OTHERS].clone(),
+        });
+        Expr { ty, kind: ExprKind::EachValue { list: Box::new(list), others: different, each: Box::new(each) } }
+    }
+
+    /// See [`ExprKind::Reduced`].
+    pub fn reduced(list: Expr, others: Vec<Expr>, reduce: Reduce) -> Expr {
+        let ty = reduce.next.ty;
+        if list.kind == ExprKind::Null { Expr::null(ty) } else { Expr { ty, kind: ExprKind::Reduced { list: Box::new(list), others, reduce: Box::new(reduce) } } }
     }
 
     /// The larger or the smaller one of two values with the same type. Null doesn't count.
@@ -578,7 +681,7 @@ impl Expr {
             ExprKind::Convert(value) | ExprKind::OfDate { value, .. } | ExprKind::InZone { value, .. } | ExprKind::Abs(value) | ExprKind::CountBits(value) | ExprKind::OfFloat { value, .. } => vec![value],
             ExprKind::Cast(value) | ExprKind::FloatOrder(value) | ExprKind::Not(value) | ExprKind::IsNull(value) => vec![value],
             ExprKind::In { value, .. } | ExprKind::FromFloatOrder(value) | ExprKind::Rest(value) | ExprKind::OfText { value, .. } | ExprKind::InForm { value, .. } => vec![value],
-            ExprKind::EachValue { list, .. } => vec![list],
+            ExprKind::EachValue { list, others, .. } | ExprKind::Reduced { list, others, .. } => [&**list].into_iter().chain(others).collect(),
         }
     }
 
@@ -591,13 +694,14 @@ impl Expr {
             ExprKind::Or(parts) => return parts.iter().map(change).reduce(Expr::or).expect("there are at least two"),
             ExprKind::Hash(values) => return Expr::hash(values.iter().map(change).collect()),
             ExprKind::Extreme { largest, left, right } => return Expr::extreme(*largest, change(left), change(right)),
-            ExprKind::EachValue { list, value } => return Expr::each_value(change(list), (**value).clone()),
+            ExprKind::Reduced { list, others, reduce } => return Expr::reduced(change(list), others.iter().map(change).collect(), (**reduce).clone()),
+            ExprKind::EachValue { list, others, each } => return Expr::each_value(change(list), others.iter().map(change).collect(), (**each).clone()),
             _ => {}
         }
         let mut change = |part: &Expr| Box::new(change(part));
         let kind = match &self.kind {
             ExprKind::Column(_) | ExprKind::Constant(_) | ExprKind::LargeConstant(_) | ExprKind::Text(_) | ExprKind::Null | ExprKind::Unknown | ExprKind::Place => self.kind.clone(),
-            ExprKind::Concat(_) | ExprKind::OfRow { .. } | ExprKind::And(_) | ExprKind::Or(_) | ExprKind::Hash(_) | ExprKind::Extreme { .. } | ExprKind::EachValue { .. } => unreachable!("they are handled above"),
+            ExprKind::Concat(_) | ExprKind::OfRow { .. } | ExprKind::And(_) | ExprKind::Or(_) | ExprKind::Hash(_) | ExprKind::Extreme { .. } | ExprKind::EachValue { .. } | ExprKind::Reduced { .. } => unreachable!("they are handled above"),
             ExprKind::Case { condition, then, otherwise } => {
                 ExprKind::Case { condition: change(condition), then: change(then), otherwise: change(otherwise) }
             }
@@ -651,7 +755,10 @@ impl Expr {
             ExprKind::Column(number) if self.ty.has_order() => input(*number),
             ExprKind::Column(number) => Bounds { nullable: input(*number).nullable, ..self.ty.limits() },
             ExprKind::Rest(_) | ExprKind::Concat(_) | ExprKind::InForm { .. } | ExprKind::FromFloatOrder(_) | ExprKind::Parsed { .. } => Bounds { nullable, ..self.ty.limits() },
-            ExprKind::FloatArithmetic { .. } | ExprKind::OfFloat { .. } | ExprKind::Convert(_) | ExprKind::EachValue { .. } => Bounds { nullable, ..self.ty.limits() },
+            ExprKind::FloatArithmetic { .. } | ExprKind::OfFloat { .. } | ExprKind::Convert(_) => Bounds { nullable, ..self.ty.limits() },
+            ExprKind::Reduced { .. } => Bounds { nullable: true, ..self.ty.limits() },
+            // Whether one of the others is null has nothing to do with the list.
+            ExprKind::EachValue { .. } => Bounds { nullable: bounds[0].nullable, ..self.ty.limits() },
             ExprKind::OfText { function, .. } => Bounds { nullable, ..function.bounds() },
             ExprKind::Hash(_) => Bounds::ANY,
             ExprKind::OfRow { function, .. } => {
@@ -713,7 +820,8 @@ impl Expr {
             ExprKind::Parsed { .. } => true,
             ExprKind::OfDate { function, value } => !Exact::from(function.bounds(value.bounds(input))).fits(self.ty.limits()),
             ExprKind::InZone { function, value } => !function.bounds(value.bounds(input)).fits(self.ty.limits()),
-            ExprKind::EachValue { value, .. } => value.is_fallible(),
+            ExprKind::EachValue { each, .. } => each.exprs().any(Expr::is_fallible),
+            ExprKind::Reduced { reduce, .. } => reduce.start.is_none() || reduce.next.is_fallible(),
             ExprKind::OfRow { function, .. } => function.can_fail(),
             _ => false,
         }
@@ -748,7 +856,7 @@ impl Expr {
             return function.can_fail();
         }
         // Finding the columns of all others would take most of the time for large expressions.
-        if !matches!(self.kind, ExprKind::Arithmetic { .. } | ExprKind::Cast(_) | ExprKind::Abs(_) | ExprKind::Convert(_) | ExprKind::Parsed { .. } | ExprKind::OfDate { .. } | ExprKind::InZone { .. } | ExprKind::EachValue { .. }) {
+        if !matches!(self.kind, ExprKind::Arithmetic { .. } | ExprKind::Cast(_) | ExprKind::Abs(_) | ExprKind::Convert(_) | ExprKind::Parsed { .. } | ExprKind::OfDate { .. } | ExprKind::InZone { .. } | ExprKind::EachValue { .. } | ExprKind::Reduced { .. }) {
             return false;
         }
         let columns = self.columns();
@@ -830,7 +938,7 @@ impl Expr {
             _ => {}
         }
         // These may have other parts by now.
-        let has_changed = matches!(self.kind, ExprKind::Concat(_) | ExprKind::OfRow { .. } | ExprKind::EachValue { .. } | ExprKind::Extreme { .. } | ExprKind::Arithmetic { op: Arithmetic::Floor, .. });
+        let has_changed = matches!(self.kind, ExprKind::Concat(_) | ExprKind::OfRow { .. } | ExprKind::EachValue { .. } | ExprKind::Reduced { .. } | ExprKind::Extreme { .. } | ExprKind::Arithmetic { op: Arithmetic::Floor, .. });
         let bounds = if has_changed { expr.bounds(input) } else { expr.bounds_over(&parts, input) };
         if bounds.min == bounds.max && !bounds.nullable && !expr.can_fail(input) { constant(bounds.min) } else { (expr, bounds) }
     }
@@ -879,7 +987,7 @@ impl Expr {
     /// Whether it's one of these itself.
     pub fn is_input(&self) -> bool {
         match &self.kind {
-            ExprKind::Column(_) | ExprKind::OfText { .. } | ExprKind::Concat(_) | ExprKind::OfRow { .. } | ExprKind::EachValue { .. } | ExprKind::Place => true,
+            ExprKind::Column(_) | ExprKind::OfText { .. } | ExprKind::Concat(_) | ExprKind::OfRow { .. } | ExprKind::EachValue { .. } | ExprKind::Reduced { .. } | ExprKind::Place => true,
             ExprKind::Rest(text) => !matches!(text.kind, ExprKind::Text(_)),
             _ => self.compares_texts(),
         }
@@ -893,7 +1001,7 @@ impl Expr {
     /// Whether it's calculated for all rows of a batch, before anything knows where it's needed. That's the case for text that's put together,
     /// and for functions of several values, or of each value of a list.
     pub fn is_made(&self) -> bool {
-        matches!(self.kind, ExprKind::Concat(_) | ExprKind::OfRow { .. } | ExprKind::EachValue { .. })
+        matches!(self.kind, ExprKind::Concat(_) | ExprKind::OfRow { .. } | ExprKind::EachValue { .. } | ExprKind::Reduced { .. })
     }
 
     pub fn compares_texts(&self) -> bool {
@@ -961,6 +1069,9 @@ impl Expr {
             ExprKind::Case { then: value, otherwise: null, .. } | ExprKind::Case { then: null, otherwise: value, .. } if null.kind == ExprKind::Null => value.strict_columns(),
             ExprKind::Case { then, otherwise, .. } => &then.strict_columns() & &otherwise.strict_columns(),
             ExprKind::IsNull(_) => BTreeSet::new(),
+            ExprKind::EachValue { list, .. } => list.strict_columns(),
+            // It can also be null for other reasons.
+            ExprKind::Reduced { .. } => BTreeSet::new(),
             _ => self.parts().into_iter().flat_map(|part| part.strict_columns()).collect(),
         }
     }

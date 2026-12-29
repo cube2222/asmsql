@@ -393,12 +393,16 @@ impl TextFunction {
 
     /// Whether there's a second number that matters, although the result isn't text: the address of an error, or whether there's a value.
     pub fn has_second_number(&self) -> bool {
-        matches!(self, TextFunction::Parse { .. } | TextFunction::ParseMoment { .. } | TextFunction::Json(_))
+        self.is_list_that_can_fail() || matches!(self, TextFunction::Parse { .. } | TextFunction::ParseMoment { .. } | TextFunction::Json(_))
+    }
+
+    fn is_list_that_can_fail(&self) -> bool {
+        matches!(self, TextFunction::List(function) if function.can_fail())
     }
 
     /// Whether the second number of a result can be the address of an [error](error_at).
     pub fn has_errors(&self) -> bool {
-        matches!(self, TextFunction::Parse { explains: true, .. } | TextFunction::ParseMoment { explains: true, .. } | TextFunction::Json(JsonFunction { form: json::Form::Cast(_) | json::Form::Is(_), .. }))
+        self.is_list_that_can_fail() || matches!(self, TextFunction::Parse { explains: true, .. } | TextFunction::ParseMoment { explains: true, .. } | TextFunction::Json(JsonFunction { form: json::Form::Cast(_) | json::Form::Is(_), .. }))
     }
 
     /// The kernel for strings that [the first one](Self::generate) can't do, if there are such.
@@ -436,7 +440,7 @@ impl TextFunction {
         if let Some(strings) = strings {
             let [first, rest] = self.emit_new(&mut f, text, strings);
             f.stp_x(first, rest, out, 0);
-        } else if self.ty().is_text() {
+        } else if self.stored() == ColumnType::Text {
             let [first, rest] = self.emit_text(&mut f, text);
             f.stp_x(first, rest, out, 0);
         } else {

@@ -831,6 +831,9 @@ instructions! { cpu;
     fmla_2d(a: D2, n: D2, m: D2) -> (d: D2 = a)
         "fmla v{d}.2d, v{n}.2d, v{m}.2d" [0x4e60cc00 | m << 16 | n << 5 | d]
         { from_fn(|i| floats::multiply_add(a[i], n[i], m[i])) }
+    fmla_4s(a: S4, n: S4, m: S4) -> (d: S4 = a)
+        "fmla v{d}.4s, v{n}.4s, v{m}.4s" [0x4e20cc00 | m << 16 | n << 5 | d]
+        { from_fn(|i| floats::multiply_add32(a[i], n[i], m[i])) }
     /// The same, but with the sign of `n * m` changed.
     fmls_2d(a: D2, n: D2, m: D2) -> (d: D2 = a)
         "fmls v{d}.2d, v{n}.2d, v{m}.2d" [0x4ee0cc00 | m << 16 | n << 5 | d]

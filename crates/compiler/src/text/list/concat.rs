@@ -11,10 +11,31 @@ pub fn longest(len: usize) -> usize {
 
 /// The values of both lists. An empty text is an empty list. This starts new blocks. The new list goes to `strings`, which moves on.
 pub fn concat(f: &mut Builder, of: Type, lists: [TextVars; 2], strings: Var<P>) -> [Val<X>; 2] {
-    let (width, is_text) = (entry_width(of), of.is_text());
     let lists = lists.map(|list| ListVars::new(f, list));
-    let (count, has_nulls) = (f.add_x(lists[0].count, lists[1].count), f.orr_x(lists[0].has_nulls, lists[1].has_nulls));
-    let (count, has_nulls) = (f.variable(count), f.variable(has_nulls));
+    all(f, of, &mut |f, emit| lists.iter().for_each(|list| emit(f, *list)), strings)
+}
+
+/// The same for all lists that are the values of another one. Those that are null don't have any. `of` is the type of their own values.
+pub fn flat(f: &mut Builder, of: Type, outer: TextVars, strings: Var<P>) -> [Val<X>; 2] {
+    let outer = ListVars::new(f, outer);
+    all(f, of, &mut |f, emit| {
+        for_each(f, Type::list(of), outer, &mut |f, _, entry| if let Entry::Bytes { start, .. } = entry {
+            let list = ListVars::at(f, start);
+            emit(f, list);
+        });
+    }, strings)
+}
+
+/// The values of several lists. `each` emits something for each of them.
+fn all(f: &mut Builder, of: Type, each: &mut dyn FnMut(&mut Builder, &mut dyn FnMut(&mut Builder, ListVars)), strings: Var<P>) -> [Val<X>; 2] {
+    let (width, is_text) = (entry_width(of), of.is_text());
+    let zero = f.mov_x_imm(0);
+    let (count, has_nulls) = (f.variable(zero), f.variable(zero));
+    each(f, &mut |f, list| {
+        let (more, any) = (f.add_x(count, list.count), f.orr_x(has_nulls, list.has_nulls));
+        f.set(count, more);
+        f.set(has_nulls, any);
+    });
     let header = header(f, count.fixed(), has_nulls.fixed());
     f.str_w(header, strings, 0);
     let header = f.variable(header);
@@ -27,15 +48,13 @@ pub fn concat(f: &mut Builder, of: Type, lists: [TextVars; 2], strings: Var<P>) 
     f.branch_zero(has_nulls, known);
     let zero = f.mov_x_imm(0);
     let (byte, number) = (f.variable(zero), f.variable(zero));
-    for list in lists {
-        write_bits(f, of, list, bits, byte, number);
-    }
+    each(f, &mut |f, list| write_bits(f, of, list, bits, byte, number));
     f.place(known);
 
     let len = if is_text {
         let first = first_byte(f, count.fixed(), has_nulls.fixed());
         let end = f.variable(first);
-        for list in lists {
+        each(f, &mut |f, list| {
             let old_first = list.first_byte(f);
             let distance = f.sub_x(end, old_first);
             let (old_first, distance) = (f.variable(old_first), f.variable(distance));
@@ -61,15 +80,15 @@ pub fn concat(f: &mut Builder, of: Type, lists: [TextVars; 2], strings: Var<P>) 
             f.set(end, after);
             copy(f, from, there, len);
             f.place(done);
-        }
+        });
         end
     } else {
-        for list in lists {
+        each(f, &mut |f, list| {
             let (from, there, len) = (list.entries(f), f.get(to), f.lsl_x(list.count, width.ilog2() as usize));
             let after = f.add_p(to, len);
             f.set(to, after);
             copy_exactly(f, from, there, len);
-        }
+        });
         let after = f.add_x_imm(count, 7);
         let bytes = f.lsr_x(after, 3);
         let bytes = f.mul_x(bytes, has_nulls);

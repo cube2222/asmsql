@@ -210,7 +210,7 @@ impl Expr {
 
     /// The second number of what a function makes of a text, if it isn't text itself. It says whether something is wrong, see [`TextFunction::Parse`]
     /// and [`TextFunction::Json`].
-    pub(super) fn second_of_text(function: TextFunction, text: Expr) -> Expr {
+    pub fn second_of_text(function: TextFunction, text: Expr) -> Expr {
         let number = |number: u64| Expr::constant(number as i64, Type::Int64);
         text.for_each_case(&|text| match (&text.kind, &function) {
             (ExprKind::Null, _) => Expr::null(Type::Int64),
@@ -231,6 +231,7 @@ impl Expr {
                 None if !explains => number(1),
                 None => Expr::text(&format.error(text.bytes())).rest(),
             },
+            (ExprKind::Text(text), TextFunction::List(function)) => number(function.error(text.bytes()) as u64),
             _ => Expr::of_text(function.clone(), text).rest(),
         })
     }
@@ -424,7 +425,12 @@ impl Expr {
         let numbers: Option<Vec<i64>> = numbers.iter().map(|value| if let ExprKind::Constant(number) = value.kind { Some(number) } else { None }).collect();
         if let (Some(texts), Some(numbers)) = (texts.iter().copied().collect::<Option<Vec<&[u8]>>>(), &numbers) {
             // It may turn out that nothing needs it.
-            if matches!(function, RowFunction::List { kind: ListRow::Series, .. }) && numbers[2] > MOST_CONSTANT {
+            let count = match function {
+                RowFunction::List { kind: ListRow::Series, .. } => numbers[2],
+                RowFunction::List { kind: ListRow::Resize { .. }, .. } => numbers[0],
+                _ => 0,
+            };
+            if count > MOST_CONSTANT {
                 return Expr { ty, kind: ExprKind::OfRow { function, values } };
             }
             if function.can_fail() && function.with_constants(&texts[1..].iter().map(|text| Some(*text)).collect::<Vec<_>>(), numbers).is_none() {

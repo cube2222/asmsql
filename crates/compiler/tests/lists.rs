@@ -4,13 +4,13 @@ mod kernels;
 
 use backend::{Kernel, Pool};
 use compiler::{
-    Comparison, ConstantText, DAY, ListFunction, RowFunction, TextFunction, Type, Zone, float_order,
-    Text,
-    lists::{ConstantItem, Item, count_of, Joined, List, ListKind, ListRow, RANGES_SLACK, RangesFn, RangesKind, RangesState, SameFn, SplitItems, item, list_of, ranges, ranges_size, same, same_float, write_list},
+    ColumnType, Comparison, ConstantText, DAY, ListFunction, RowFunction, Text, TextFn, TextFunction, TextWork, Type, Zone, float_order,
+    lists::{ConstantItem, Fold, Item, Joined, List, ListKind, ListOrder, ListRow, OfVectors, RANGES_SLACK, RangesFn, RangesKind, RangesState, SameFn, SplitItems, count_of, item, list_of, ranges, ranges_size, same, same_float, write_list},
+    run_rows,
     unnest::{MonthStep, SeriesFn, SeriesState, UNNEST_SLACK, UnnestFn, UnnestState, months, series, unnest},
 };
 use kernels::{Random, Row, Views, applied, check, check_rows, range, text};
-use std::cmp::Ordering;
+use std::{cmp::Ordering, ptr::null_mut};
 
 const COMPARISONS: [Comparison; 6] = [Comparison::Eq, Comparison::Ne, Comparison::Lt, Comparison::Le, Comparison::Gt, Comparison::Ge];
 
@@ -604,4 +604,169 @@ fn printed_like_in_duckdb() {
     let inner = list_of(Type::Text, &[text("a,b"), None]);
     assert_eq!(printed(Type::list(Type::Text), &[Some(Item::Bytes(&inner)), None, Some(Item::Bytes(&[0; 4]))]), "[['a,b', NULL], NULL, []]");
     assert_eq!(printed(Type::Json, &[text("{\"a\": 1}")]), "[{\"a\": 1}]");
+}
+
+/// Whether a simple version adds up floats, so that the last digits can be different.
+fn is_about(function: &str, a: i64, b: i64, ty: Type) -> bool {
+    let float = |number: i64| if ty == Type::Float32 { f32::from_bits(number as u32) as f64 } else { f64::from_bits(number as u64) };
+    let (a, b) = (float(a), float(b));
+    let is_same = a == b || a.is_nan() && b.is_nan() || (a - b).abs() <= 1e-5 * a.abs().max(b.abs());
+    assert!(is_same, "{function}: {a} instead of {b}");
+    is_same
+}
+
+/// Runs a kernel for a function whose result is a float, and compares it with the simple version.
+fn check_floats(function: &TextFunction, lists: &[Vec<u8>], random: &mut Random) {
+    let views = Views::new(lists, random);
+    let kernel = Kernel::new(&function.generate().allocate(Pool::ALL));
+    let mut results = vec![0u8; lists.len() * function.stored().width()];
+    let mut work = TextWork { strings: null_mut(), stack: null_mut(), bitmap: null_mut() };
+    assert_eq!(unsafe { kernel.function::<TextFn>()(views.all().as_ptr(), lists.len(), results.as_mut_ptr(), &mut work) }, 0);
+    for (list, result) in lists.iter().zip(results.chunks_exact(8)) {
+        is_about(&format!("{function:?}"), i64::from_le_bytes(result.try_into().unwrap()), function.apply(list), Type::Float64);
+    }
+}
+
+#[test]
+fn numbers_from_all_values() {
+    let mut random = Random(11);
+    for round in 0..40 {
+        for of in types() {
+            let lists = lists(of, 40, &mut random);
+            let views = Views::new(&lists, &mut random);
+            let function = |fold: Fold| TextFunction::List(ListFunction { of, kind: ListKind::Fold(fold) });
+            let extremes = [false, true].map(|largest| Fold::Extreme { largest });
+            for fold in [Fold::Count].iter().chain(&extremes).filter(|_| !matches!(of, Type::List(_))) {
+                check(&function(*fold), &lists, &views, round % 5 == 0, |_| true);
+            }
+            if of.is_text() {
+                continue;
+            }
+            if !of.is_float() && of.stored() == ColumnType::Int32 {
+                check(&function(Fold::Sum), &lists, &views, round % 5 == 0, |_| true);
+            }
+            // NaN and infinity would hide everything else.
+            let floats: Vec<Vec<u8>> = (0..30).map(|_| {
+                let most = [1, 4, 10, 40, 200][random.below(5)];
+                let items: Vec<Option<Item>> = (0..random.below(most)).map(|_| (random.below(5) > 0).then(|| Item::Number(match of {
+                    Type::Float32 => ((random.below(100) as f32) / 4.0).to_bits() as i64,
+                    Type::Float64 => (random.below(1000) as f64 / 8.0).to_bits() as i64,
+                    _ => random.below(2) as i64,
+                }))).collect();
+                list_of(of, &items)
+            }).collect();
+            let folds = [Fold::Average, Fold::Squares, Fold::Product, Fold::Sum];
+            folds[..if of.is_float() { 4 } else { 3 }].iter().for_each(|fold| check_floats(&function(*fold), &floats, &mut random));
+        }
+    }
+}
+
+/// The sum of numbers with 64 bits has an error next to it if it doesn't fit.
+#[test]
+fn sums_with_64_bits() {
+    let mut random = Random(12);
+    for of in [Type::Int64, Type::Decimal { digits: 18, scale: 2 }] {
+        let function = TextFunction::List(ListFunction { of, kind: ListKind::Fold(Fold::Sum) });
+        let kernel = Kernel::new(&function.generate().allocate(Pool::ALL));
+        for _ in 0..300 {
+            let numbers: Vec<Option<i64>> = (0..random.below(40)).map(|_| match random.below(6) {
+                0 => None,
+                1 => Some([i64::MAX, i64::MIN, i64::MAX - 1, 1 << 62][random.below(4)]),
+                2 => Some(random.next() as i64),
+                _ => Some(random.below(1000) as i64 - 500),
+            }).collect();
+            let list = list_of(of, &numbers.iter().map(|number| number.map(Item::Number)).collect::<Vec<_>>());
+            let views = Views::new(std::slice::from_ref(&list), &mut random);
+            let (mut results, mut work) = ([0i64; 2], TextWork { strings: null_mut(), stack: null_mut(), bitmap: null_mut() });
+            assert_eq!(unsafe { kernel.function::<TextFn>()(views.all().as_ptr(), 1, results.as_mut_ptr().cast(), &mut work) }, 0);
+            let expected = i64::try_from(numbers.iter().flatten().map(|number| *number as i128).sum::<i128>());
+            assert_eq!(results[1] == 0, expected.is_ok(), "{numbers:?}");
+            if let Ok(expected) = expected {
+                assert_eq!((results[0], function.apply(&list)), (expected, expected), "{numbers:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn other_orders() {
+    let mut random = Random(13);
+    for round in 0..60 {
+        for of in types() {
+            let mut all = lists(of, 25, &mut random);
+            // Many different values, some of them already in order.
+            if !of.is_text() && !of.is_float() {
+                let limit = of.limits().max as u64;
+                for _ in 0..5 {
+                    let mut numbers: Vec<i64> = (0..random.below(300)).map(|_| ((random.next() >> random.below(60)) & limit) as i64 - (limit / 2) as i64).collect();
+                    match random.below(4) {
+                        0 => numbers.sort(),
+                        1 => numbers.sort_by_key(|number| std::cmp::Reverse(*number)),
+                        _ => {}
+                    }
+                    all.push(list_of(of, &numbers.into_iter().map(|number| Some(Item::Number(number))).collect::<Vec<_>>()));
+                }
+            }
+            let views = Views::new(&all, &mut random);
+            let run = |kind: ListKind| check(&TextFunction::List(ListFunction { of, kind }), &all, &views, round % 10 == 0, |_| true);
+            for order in 0..8 {
+                let [descending, nulls_first, of_places] = [0, 1, 2].map(|bit| order >> bit & 1 == 1);
+                run(ListKind::Sorted(ListOrder { descending, nulls_first, is_distinct: false, of_places }));
+            }
+            run(ListKind::Sorted(ListOrder::DISTINCT));
+            run(ListKind::Turned);
+            run(ListKind::LongestRun);
+            run(ListKind::FirstPresent);
+            if let Type::List(_) = of {
+                run(ListKind::Flat);
+            }
+
+            let rows: Vec<Row> = all.iter().filter(|list| !list.is_empty()).map(|list| Row { texts: vec![list.clone()], numbers: vec![random.below(40) as i64 - 3], present: vec![] }).collect();
+            for fills in [false, true] {
+                // There's always a last value, which is the one to fill with.
+                let rows: Vec<Row> = rows.iter().filter(|row| !fills || !List::new(of, &row.texts[0]).is_empty()).map(|row| Row { texts: row.texts.clone(), numbers: row.numbers.clone(), present: vec![] }).collect();
+                let function = RowFunction::List { of, kind: ListRow::Resize { fills } };
+                check_rows(function, &rows, round % 10 == 0, &mut random, &|row| Some(applied(function, row)));
+            }
+        }
+    }
+}
+
+#[test]
+fn values_of_two_lists() {
+    let mut random = Random(14);
+    for round in 0..60 {
+        for of in types() {
+            let distinct = ListFunction { of, kind: ListKind::Sorted(ListOrder::DISTINCT) };
+            let rows: Vec<Row> = (0..30).map(|_| {
+                let most = [2, 5, 30][random.below(3)];
+                Row { texts: (0..2).map(|_| distinct.apply_text(&list(of, most, &mut random))).collect(), numbers: vec![], present: vec![] }
+            }).collect();
+            for kind in [ListRow::Common, ListRow::CountCommon] {
+                let function = RowFunction::List { of, kind };
+                check_rows(function, &rows, round % 10 == 0, &mut random, &|row| Some(applied(function, row)));
+            }
+        }
+        for of in [Type::Float32, Type::Float64] {
+            let len = [0, 1, 3, 8, 17, 100, 777][random.below(7)];
+            let vector = |random: &mut Random| {
+                let numbers = (0..len).map(|_| random.below(1000) as f64 / 500.0 - 1.0).map(|float| if of == Type::Float32 { (float as f32).to_bits() as i32 as i64 } else { float.to_bits() as i64 });
+                list_of(of, &numbers.map(|number| Some(Item::Number(number))).collect::<Vec<_>>())
+            };
+            for function in [OfVectors::Dot, OfVectors::SquaredDistance, OfVectors::Cosine] {
+                let lists = [vector(&mut random), vector(&mut random)];
+                let views = Views::new(&lists, &mut random);
+                let row = RowFunction::List { of, kind: ListRow::OfVectors(function) };
+                let kernel = Kernel::new(&row.generate().allocate(Pool::ALL));
+                let values: Vec<u64> = views.all()[..2].iter().flat_map(|text| [text.first, text.rest]).chain([0; 8]).collect();
+                let (mut result, mut work) = ([0u8; 8], TextWork { strings: null_mut(), stack: null_mut(), bitmap: null_mut() });
+                unsafe { run_rows(row, kernel.function(), &values, 1, result.as_mut_ptr(), &mut work) };
+                // The products can cancel each other out.
+                let (actual, expected) = (i64::from_le_bytes(result), row.apply(&[&lists[0], &lists[1]], &[]));
+                let float = |number: i64| if of == Type::Float32 { f32::from_bits(number as u32) as f64 } else { f64::from_bits(number as u64) };
+                let (actual, expected) = (float(actual), float(expected));
+                assert!((actual - expected).abs() < 1e-3 || actual.is_nan() && expected.is_nan(), "{function:?} of {len} values: {actual} instead of {expected}");
+            }
+        }
+    }
 }

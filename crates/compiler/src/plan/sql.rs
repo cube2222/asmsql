@@ -8,7 +8,7 @@ use crate::{
     intervals::{IntervalPart, simple_text},
     json_values::{Form, Shape},
     large::{self, LargeKind},
-    lists::{ListKind, ListRow, write_list},
+    lists::{Fold, ListKind, ListOrder, ListRow, write_list},
     printed,
 };
 
@@ -330,7 +330,17 @@ fn of_text(function: &TextFunction, value: &Expr, column: Names) -> String {
         }
         TextFunction::JsonContains(contains) if contains.is_at_top() => format!("{within} @> {}", quoted(contains.to_string().as_bytes())),
         TextFunction::JsonContains(contains) => format!("json_contains({text}, {})", quoted(contains.to_string().as_bytes())),
-        TextFunction::List(function) if function.kind == ListKind::Length => format!("len({text})"),
+        TextFunction::List(function) => match &function.kind {
+            ListKind::Length => format!("len({text})"),
+            ListKind::Fold(Fold::Extreme { largest }) => format!("{}({text})", if *largest { "list_max" } else { "list_min" }),
+            ListKind::Fold(fold) => format!("list_{}({text})", name_of(fold)),
+            ListKind::Sorted(ListOrder::DISTINCT) => format!("list_distinct({text})"),
+            ListKind::Sorted(order) => format!("{}({text}{})", if order.of_places { "list_grade_up" } else { "list_sort" }, if order.descending { ", 'DESC'" } else { "" }),
+            ListKind::Turned => format!("list_reverse({text})"),
+            ListKind::Flat => format!("flatten({text})"),
+            _ => format!("{}({text})", name_of(function)),
+        },
+        TextFunction::CodePoint => format!("ascii({text})"),
         function => format!("{}({text})", name_of(function)),
     }
 }

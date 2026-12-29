@@ -209,6 +209,116 @@ fn random_lists() {
     }
 }
 
+/// Functions of whole lists. Their values can come in any order if DuckDB says so, and then they're sorted here.
+fn function_queries(random: &mut Random) -> Vec<String> {
+    let mut queries = vec!["SELECT id, flatten(n), flatten(m), len(flatten(n[p:])), flatten(ARRAY[a, long, a2]) FROM t".to_string()];
+    for kind in &KINDS {
+        for _ in 0..4 {
+            let l = *random.pick(kind.lists);
+            let r = *random.pick(kind.lists);
+            let v = *random.pick(&["coalesce(p, 2)", "5", "0", "id % 20"]);
+            let direction = *random.pick(&["ASC", "DESC"]);
+            let nulls = *random.pick(&["FIRST", "LAST"]);
+            queries.extend([
+                format!("SELECT id, list_sort({l}), list_sort({l}, '{direction}', 'NULLS {nulls}'), list_reverse_sort({r}), array_sort({r}, '{direction}') FROM t"),
+                format!("SELECT id, list_reverse({l}), array_reverse({r}), list_sort(list_distinct({l})), list_unique({r}) FROM t"),
+                // In DuckDB, a list without a value has none in common with others, and here the result is null as well.
+                format!("SELECT id, list_has_any({l}, {r}), list_has_all({l}, {r}), list_has_all({r}, {l}), CASE WHEN {l} IS NOT NULL AND {r} IS NOT NULL THEN list_sort(list_intersect({l}, {r})) END FROM t"),
+                format!("SELECT id, list_resize({l}, greatest({v}, 0)), list_slice({r}, 2, {v}), list_extract({l}, {v}), list_count({l}) FROM t"),
+                format!("SELECT id, list_first({l}), list_last({l}), list_any_value({r}), list_min({l}), list_max({r}) FROM t"),
+                format!("SELECT id FROM t WHERE list_has_any({l}, {r}) AND list_unique({l}) > 1"),
+                format!("SELECT list_min({l}) AS k, count(*), max(list_max({r})), max(len(list_distinct({l}))) FROM t GROUP BY k"),
+                format!("SELECT list_sort({l}) AS k, count(*) FROM t GROUP BY k ORDER BY count(*) DESC, k LIMIT 20"),
+                format!("SELECT id, CASE WHEN len({l}) > 1 THEN list_max({l}) ELSE list_first({r}) END, coalesce(list_min({r}), list_last({l})) FROM t"),
+                // Each value of the sorted list is where its place says.
+                format!("SELECT id, ({l})[list_grade_up({l}, '{direction}')[2]], len(list_grade_up({l})) FROM t"),
+            ]);
+        }
+    }
+    for l in ["a", "a2", "long", "d", "ARRAY[p, id, 7]", "ARRAY[x, p::INTEGER, 2]", "ARRAY[x * 1.25, id]", "ARRAY[x > 1, id > 3]", "d[2:]"] {
+        // The median of decimals is a decimal there.
+        queries.push(format!("SELECT id, list_avg({l}::DOUBLE[]), list_median({l}::DOUBLE[]), list_median({}), list_mode(ARRAY[x, 3, 3]) FROM t", if l.contains("1.25") { "a" } else { l }));
+        queries.push(format!("SELECT x, sum(list_sum({l})), max(list_avg({l}::DOUBLE[])) FROM t WHERE NOT list_contains(coalesce({l}::VARCHAR[], []), 'nan') GROUP BY x"));
+        queries.push(format!("SELECT id, list_sum({l}) FROM t"));
+    }
+    for l in ["a", "a2", "ARRAY[p, id, 7]", "ARRAY[x * 1.25, id]", "ARRAY[x * 1.5::REAL, id]"] {
+        queries.push(format!("SELECT id, list_stddev_samp({l}), list_var_pop({l}), list_aggregate({l}, 'stddev_pop'), list_aggregate({l}, 'string_agg', '; ') FROM t WHERE NOT list_has_any({l}, ARRAY[2147483647, -2147483648])"));
+        queries.push(format!("SELECT id, list_distance({l}, list_reverse({l})), list_dot_product({l}, {l}), list_cosine_similarity({l}, list_resize([1, 2, 3], len({l}), 4)) FROM t WHERE list_count({l}) = len({l})"));
+    }
+    queries.push("SELECT a.id, b.id, list_distance(a.v, b.v), list_cosine_distance(a.v, b.v) FROM (SELECT id, [id, x, 1.5]::FLOAT[] AS v FROM t WHERE x IS NOT NULL) a JOIN (SELECT id, [x, 0.5, id]::FLOAT[] AS v FROM t WHERE x IS NOT NULL) b ON b.id = a.id + 1".into());
+    queries
+}
+
+#[test]
+fn functions_of_lists() {
+    for (seed, rows) in [(11, 3000), (12, 100)] {
+        let mut random = Random(seed);
+        let directory = Directory::new(&format!("functions-of-lists-{seed}"));
+        let data = Data::new(rows, &mut random);
+        let queries = function_queries(&mut random);
+        let expected = expected(&data.setup(&directory), &queries);
+        for (number, mut engine) in filtering_engines().into_iter().enumerate() {
+            engine.add("t", data.table());
+            for (query, expected) in queries.iter().zip(&expected) {
+                check(&format!("{query}, with way {number} to filter"), engine.query(query), expected);
+            }
+        }
+    }
+}
+
+/// What DuckDB returns for all of these, apart from what a comment says.
+#[test]
+fn single_functions_of_lists() {
+    let run = |sql: &str| engine().query(&format!("SELECT {sql}")).map(|result| result.rows.iter().next().unwrap().map(|value| value.map_or("NULL".into(), |value| value.to_string())).collect::<Vec<String>>().join(" | "));
+    for (sql, expected) in [
+        ("list_sum([1, NULL, 2]), typeof(list_sum([1, 2])), list_sum([]), list_sum([NULL]), list_sum(NULL::INTEGER[])", "3 | BIGINT | NULL | NULL | NULL"),
+        ("list_sum([1.5, 2.25]), typeof(list_sum([1.5, 2.25])), list_sum([true, false, true]), list_sum([1::REAL, 2.5::REAL]), typeof(list_sum([1::REAL]))", "3.75 | DECIMAL(38,2) | 2 | 3.5 | DOUBLE"),
+        ("list_sum([9223372036854775807, -1, 1]), list_avg([9223372036854775807, 9223372036854775807])", "9223372036854775807 | 9.223372036854776e+18"),
+        ("list_avg([1, NULL, 2]), list_avg([1.5, 2.5]), typeof(list_avg([1.5])), list_product([2, 3]), list_stddev_samp([1, 2, 4]), list_var_samp([1]), list_var_pop([1])", "1.5 | 2.0 | DOUBLE | 6.0 | 1.5275252316519465 | NULL | 0.0"),
+        ("list_min([3, NULL, 1]), typeof(list_min([3::SMALLINT])), list_max(['b', 'a', NULL]), list_min([[2], [1, 5], [1]]), list_max([[2], [1, 5], NULL]), list_min([])", "1 | SMALLINT | b | [1] | [2] | NULL"),
+        ("list_max(['nan'::DOUBLE, 1.0]), list_min(['nan'::DOUBLE, 1.0]), list_min([DATE '2024-01-02', DATE '2023-05-06']), list_max([true, false])", "NaN | 1.0 | 2023-05-06 | true"),
+        ("list_count([1, NULL, 2]), list_count([]), list_count(NULL::INTEGER[]), list_any_value([NULL, 1, 2]), list_first([NULL, 1]), list_last([1, NULL])", "2 | 0 | NULL | 1 | NULL | NULL"),
+        ("list_median([1, 2, 3, 4]), list_median([1, NULL, 3]), list_median(['a', 'b', 'c']), list_median([DATE '2024-01-01', DATE '2024-01-04']), list_median([])", "2.5 | 2.0 | b | 2024-01-02 12:00:00 | NULL"),
+        ("list_mode([1, 2, 2, NULL, NULL, NULL]), list_mode([]), list_mode(['b', 'a', 'b']), list_mode([[1], [2], [2]])", "2 | NULL | b | [2]"),
+        ("list_unique([1, 1, NULL, 2]), list_unique([]), list_unique(NULL::INTEGER[]), list_unique([[1], [1], [2]])", "2 | 0 | NULL | 2"),
+        ("list_string_agg([1, 2]), list_aggregate([1, 2, 3], 'string_agg', '|'), list_aggregate([NULL::VARCHAR], 'string_agg', ',')", "1,2 | 1|2|3 | NULL"),
+        ("list_aggregate([1, 2, 3], 'sum'), list_aggr([1, 2], 'avg'), array_aggregate([1, 2], 'max'), list_aggregate([1, 2, 2], 'mode'), list_bool_and([true, false]), list_bool_or([true, NULL])", "6 | 1.5 | 2 | 2 | false | true"),
+        ("list_sort([3, NULL, 1, 2]), list_sort([3, 1, 2], 'DESC'), list_sort([3, NULL, 1], 'ASC', 'NULLS FIRST'), list_reverse_sort([3, NULL, 1]), list_reverse_sort([3, NULL, 1], 'NULLS FIRST')", "[1, 2, 3, NULL] | [3, 2, 1] | [NULL, 1, 3] | [3, 1, NULL] | [NULL, 3, 1]"),
+        ("list_sort(['b', 'a', 'B', 'ab']), list_sort([]), list_sort([[2], [1, 5], [], [1], NULL]), list_sort(['nan'::DOUBLE, 1.0, 'infinity', -1.0])", "[B, a, ab, b] | [] | [[], [1], [1, 5], [2], NULL] | [-1.0, 1.0, inf, nan]"),
+        ("list_grade_up([30, 10, NULL, 20]), list_grade_up([30, 10, 20], 'DESC'), list_grade_up(['b', 'a', NULL, 'c'], 'DESC'), list_grade_up([[2], [1]]), typeof(list_grade_up([1]))", "[2, 4, 1, 3] | [1, 3, 2] | [4, 1, 2, 3] | [2, 1] | BIGINT[]"),
+        ("list_reverse([1, NULL, 3]), array_reverse(['a', 'b']), list_reverse([]), list_reverse([[1], NULL, [2, 3]]), array_sort([3, NULL, 1])", "[3, NULL, 1] | [b, a] | [] | [[2, 3], NULL, [1]] | [1, 3, NULL]"),
+        ("list_sort(list_distinct([1, NULL, 1, 2])), list_distinct([]), list_distinct([NULL])", "[1, 2] | [] | []"),
+        // A null in both lists isn't something that they have in common.
+        ("list_has_any([1, 2], [2, 3]), list_has_any([1, NULL], [NULL]), list_has_any([], [1]), list_has_any([1, 2], [2.0]), list_has_any(['a'], ['b', 'a'])", "true | false | false | true | true"),
+        ("list_has_all([1, 2, 3], [2, 3]), list_has_all([1, NULL], [1, NULL]), list_has_all([1], []), list_has_all([1, 2], NULL), list_has_all(['a', 'b'], ['b', 'c'])", "true | true | true | NULL | false"),
+        ("list_sort(list_intersect([1, 1, 2, 3], [1, 3, 5])), list_intersect([1, NULL], [NULL]), list_intersect([[1], [2]], [[2]])", "[1, 3] | [] | [[2]]"),
+        ("list_resize([1, 2], 4), list_resize([1, 2, 3], 2), list_resize([1, 2], 4, 0), list_resize(['a', 'b'], 3, 'z'), list_resize([1, 2], 0)", "[1, 2, NULL, NULL] | [1, 2] | [1, 2, 0, 0] | [a, b, z] | []"),
+        ("flatten([[1, 2], NULL, [3, NULL], []]), flatten([[[1]], [[2]]]), flatten([['a', 'bb'], [NULL], ['ccc']]), flatten([[]])", "[1, 2, 3, NULL] | [[1], [2]] | [a, bb, NULL, ccc] | []"),
+        ("list_slice([1, 2, 3], 1, 2), list_extract([1, 2], 1), list_element([1, 2], 2), array_extract([1, 2], -1), array_pop_back([1, 2]), array_pop_front([1, 2])", "[1, 2] | 1 | 2 | 2 | [1] | [2]"),
+        ("list_concat([1], [2], [3]), list_concat([1], NULL), list_concat([1])", "[1, 2, 3] | [1] | [1]"),
+        ("list_dot_product([1.0::DOUBLE, 2.0], [3.0, 4.0]), list_inner_product([1, 2], [3, 4]), list_negative_inner_product([1.0], [2.0]), list_dot_product([], [])", "11.0 | 11.0 | -2.0 | 0.0"),
+        ("list_cosine_similarity([1.0::DOUBLE, 2.0], [3.0, 4.0]), list_distance([1, 2, 3], [4, 6, 3]), list_cosine_distance([1, 0], [1, 0]), list_cosine_similarity([0.0], [1.0]), list_cosine_similarity([], [])", "0.9838699100999074 | 5.0 | 0.0 | NaN | NULL"),
+        ("typeof(list_distance([1.0::REAL], [2.0])), typeof(list_distance([1.0], [2.0])), typeof(list_distance([1.0::REAL], [2.0::DOUBLE]))", "FLOAT | DOUBLE | DOUBLE"),
+    ] {
+        assert_eq!(run(sql).unwrap_or_else(|error| panic!("{sql}: {error}")), expected, "{sql}");
+    }
+    for (sql, expected) in [
+        // DuckDB has 128 bits for this.
+        ("list_sum([9223372036854775807, 1])", "the sum of a list doesn't fit in 64 bits"),
+        ("list_distance([1.0, 2.0], [3.0])", "both vectors need the same length"),
+        ("list_dot_product([1, NULL], [1, 2])", "a vector can't have nulls in it"),
+    ] {
+        let error = run(sql).unwrap_err().to_string();
+        assert!(error.contains(expected), "{sql}: {error}");
+        let of_rows = sql.replacen("([", "([x, ", 1).replace("], [", "], [x, ");
+        let error = run(&format!("max(v) FROM (SELECT {of_rows} AS v FROM (VALUES (0), (NULL)) AS t(x)) AS u")).unwrap_err().to_string();
+        assert!(error.contains(expected), "{of_rows}: {error}");
+    }
+    for sql in ["list_sum(['a'])", "list_sort([1], 'sideways')", "list_sort([1], 'ASC', 'NULLS')", "list_sort(5)", "list_min('a')", "flatten([1])", "list_aggregate([1], 'nothing')", "list_nothing([1])", "list_has_any([1], ['a', 'b'])", "list_distance(['a'], ['b'])", "list_sort([INTERVAL '1 month'])"] {
+        assert!(run(sql).is_err(), "{sql}: {:?}", run(sql));
+    }
+}
+
 /// Lists as the keys of a sort, in both directions and with nulls at both ends.
 #[test]
 fn sorted_by_lists() {

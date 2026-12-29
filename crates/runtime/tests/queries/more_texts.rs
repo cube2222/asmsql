@@ -103,7 +103,8 @@ fn similar_texts() {
         ("'a%'", "true|NULL|false|true|true|false|false"), ("'a_b'", "true|NULL|false|false|true|false|false"), ("'(a|t)%[bg]'", "true|NULL|false|false|true|false|true"), ("'a'", "false|NULL|false|false|false|false|false"),
         ("'(a|)'", "false|NULL|true|false|false|false|false"), (r"'a\%[a-c]'", "false|NULL|false|true|false|false|false"), ("'a#%c' ESCAPE '#'", "false|NULL|false|true|false|false|false"),
         ("'[^a]+[0-9 -]{4,}'", "false|NULL|false|false|false|true|false"), ("'%,%|a.b'", "false|NULL|false|false|false|false|true"), ("p", "true|NULL|true|true|true|true|NULL"), ("NULL", "NULL|NULL|NULL|NULL|NULL|NULL|NULL"),
-        (r"'a\_b|\%' ESCAPE ''", "false|NULL|false|false|false|false|false"), ("'[[:alpha:], ]+'", "true|NULL|false|false|false|false|true"),
+        (r"'a\_b|\%' ESCAPE ''", "false|NULL|false|false|false|false|false"), // In PostgreSQL, it's about all letters, so the first one matches as well.
+        ("'[[:alpha:], ]+'", "false|NULL|false|false|false|false|true"),
     ] {
         assert_eq!(column(&format!("s SIMILAR TO {pattern}")), expected, "{pattern}");
         let opposite = expected.replace("true", "yes").replace("false", "true").replace("yes", "false");

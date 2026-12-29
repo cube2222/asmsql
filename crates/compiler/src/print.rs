@@ -14,6 +14,7 @@ pub fn write_value(f: &mut dyn Write, number: i64, ty: Type) -> fmt::Result {
         Type::Timestamp => write_timestamp(f, number, 6),
         Type::TimestampNs => write_timestamp(f, number, 9),
         Type::TimestampTz(_) | Type::TimestampTzNs(_) => write_moment(f, number, ty),
+        Type::Small(small) => write_value(f, number, small.stored()),
         Type::Interval(IntervalKind::Parts) => panic!("it has two numbers, like text"),
         Type::Interval(kind) => write_interval(f, parts_of_interval(number, kind)),
         Type::Time => write_time(f, number, 6),
@@ -70,6 +71,7 @@ pub fn longest(ty: Type) -> usize {
         // A sign and 16 digits, although real ones have at most 10.
         Type::Int32 => 17,
         Type::Int64 | Type::UInt64 => 20,
+        Type::Small(small) => longest(small.stored()),
         // A sign, a digit before the point, and the point.
         Type::Decimal { scale, .. } => 20.max(scale as usize + 2) + 1,
         // Up to 8 digits for the year, of which real ones have 7, and `(BC)` after it.

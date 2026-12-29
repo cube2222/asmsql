@@ -16,7 +16,7 @@
 
 use super::{
     AliasScope, Body, Clauses, Columns, NoColumns, Output, as_of,
-    expression::{Results, Scope, aliased, expression, is_count, not, passes, predicate},
+    expression::{Results, Scope, aliased, exact, expression, is_count, not, passes, predicate},
     level::Level,
     numbers::{Number, Unnests, is_number, rows_of, values_of},
     outside::{is_name, known, name_outside, names, seen_from_outside},
@@ -341,8 +341,8 @@ impl Context<'_> {
                 (expr, descending, sort, columns)
             }
             BestBy::Extreme { value, is_largest } => {
-                let value = expression(value, &mut clauses.scope(&tables, around))?;
-                (value.clone(), is_largest, vec![], vec![Output { expr: value, name: String::new() }])
+                let value = exact(value, &mut clauses.scope(&tables, around))?;
+                (value.clone().without_small(), is_largest, vec![], vec![Output { expr: value, name: String::new() }])
             }
         };
         let (own_inputs, tree) = own.into_parts();

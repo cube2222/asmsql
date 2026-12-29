@@ -1,7 +1,7 @@
 //! What a Parquet file says about its columns, and the end of the file with that.
 
 use super::{index::{PagePlace, of_places}, thrift::Struct};
-use compiler::{StructFields, Type};
+use compiler::{SmallInt, StructFields, Type};
 use std::ops::RangeFrom;
 
 /// Numbers in `parquet.thrift`.
@@ -14,7 +14,8 @@ pub enum Physical {
     Boolean,
     Int32,
     Int64,
-    /// The same bits, but without a sign.
+    /// The same bits as in the ones above, but without a sign.
+    UInt32,
     UInt64,
     Float,
     Double,
@@ -30,6 +31,8 @@ impl Physical {
             Type::Int32 | Type::Date => Physical::Int32,
             // Readers have to support both, and that's half the size.
             Type::Decimal { digits: ..=9, .. } => Physical::Int32,
+            Type::Small(SmallInt::UInt32) => Physical::UInt32,
+            Type::Small(_) => Physical::Int32,
             Type::UInt64 => Physical::UInt64,
             Type::Float32 => Physical::Float,
             Type::Float64 => Physical::Double,
@@ -45,7 +48,7 @@ impl Physical {
     pub fn number(self) -> i32 {
         match self {
             Physical::Boolean => 0,
-            Physical::Int32 => 1,
+            Physical::Int32 | Physical::UInt32 => 1,
             Physical::Int64 | Physical::UInt64 => 2,
             Physical::Float => 4,
             Physical::Double => 5,
@@ -138,10 +141,18 @@ fn leaf(name: &str, ty: Type, is_text: bool) -> Struct {
     let of_time = |is_utc: bool, unit: u8| empty().boolean(1, is_utc).structure(2, empty().structure(unit, empty()));
     let [micros, nanos] = [2, 3];
     let decimal = |digits: u8, scale: u8| (Some(5), Some(empty().structure(5, empty().int(1, scale as i32).int(2, digits as i32))));
+    let integer = |old: i32, bits: u8, is_signed: bool| (Some(old), Some(empty().structure(10, empty().byte(1, bits).boolean(2, is_signed))));
     let (old, new) = match ty {
         Type::Text if is_text => (Some(0), Some(empty().structure(1, empty()))),
         Type::Json if is_text => (Some(19), Some(empty().structure(12, empty()))),
-        Type::UInt64 => (Some(14), Some(empty().structure(10, empty().byte(1, 64).boolean(2, false)))),
+        Type::UInt64 => integer(14, 64, false),
+        Type::Small(small) => match small {
+            SmallInt::UInt8 => integer(11, 8, false),
+            SmallInt::UInt16 => integer(12, 16, false),
+            SmallInt::UInt32 => integer(13, 32, false),
+            SmallInt::Int8 => integer(15, 8, true),
+            SmallInt::Int16 => integer(16, 16, true),
+        },
         Type::Date => (Some(6), Some(empty().structure(6, empty()))),
         // Many readers only know the old way, which is always about UTC. So the format says that local times have to look like that as well.
         Type::Time => (Some(8), Some(empty().structure(7, of_time(false, micros)))),

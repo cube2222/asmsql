@@ -17,7 +17,7 @@ use super::{
     Clauses,
     best_rows::Which,
     days,
-    expression::{Aggregates, Scope, aggregates, alternatives, expression, is_aggregate, unnamed_arguments},
+    expression::{Aggregates, Scope, aggregates, alternatives, exact, expression, is_aggregate, unnamed_arguments},
     intervals::{self, Timed},
     key_columns,
     level::Level,
@@ -605,7 +605,7 @@ fn value_of(expr: &ast::Expr, plain: ast::Function, nulls: Option<NullTreatment>
         return if nulls.is_some() { unsupported(expr) } else { Ok((vec![simple], Parts::Itself)) };
     }
     let of = |place: WindowPlace, value: &ast::Expr, ignores_nulls: bool, scope: &mut dyn Scope| {
-        let (values, parts) = Parts::of(expression(value, scope)?, ignores_nulls)?;
+        let (values, parts) = Parts::of(exact(value, scope)?, ignores_nulls)?;
         Ok((values.into_iter().map(|value| WindowValue::Of { place: place.clone(), value, frame: frame.clone(), ignores_nulls }).collect(), parts))
     };
     let whole = |number: &ast::Expr, scope: &mut dyn Scope| {

@@ -11,7 +11,7 @@
 //! For other functions, `x -> y` is about JSON.
 
 use super::{
-    expression::{Results, Scope, expression},
+    expression::{Results, Scope, exact, expression},
     list_functions::list,
     lists::{self, values_of},
     running_texts::call,
@@ -175,6 +175,7 @@ impl Items {
 
 /// A filter that isn't a boolean can still be cast to one, as in DuckDB.
 fn condition(expr: &ast::Expr, condition: Expr) -> Result<Expr> {
+    let condition = condition.without_small();
     match condition.ty {
         Type::Boolean => Ok(condition),
         _ if types::is_null(&condition) => Ok(Expr::null(Type::Boolean)),
@@ -191,7 +192,7 @@ fn own_columns(count: usize) -> usize {
 
 /// `list_reduce(a, lambda r, x: r + x, 0)`
 fn reduced(expr: &ast::Expr, values: &ast::Expr, next: &ast::Expr, start: Option<&ast::Expr>, scope: &mut dyn Scope) -> Result<Expr> {
-    let mut list = list(expr, values, scope)?;
+    let mut list = list(expr, values, scope)?.without_small();
     let next = Lambda::new(expr, next, 2)?;
     let start = start.map(|start| expression(start, scope)).transpose()?;
     let mut ty = match &start {
@@ -208,7 +209,7 @@ fn reduced(expr: &ast::Expr, values: &ast::Expr, next: &ast::Expr, start: Option
             list = lists::cast(list, ty, false)?;
         }
         let items = Items::of(list.clone());
-        let next = next.call(&[Expr::column(result, ty), items.value(), items.place()], scope)?;
+        let next = next.call(&[Expr::column(result, ty), items.value(), items.place()], scope)?.without_small();
         let common = if types::is_null(&next) { ty } else { types::common(ty, next.ty)? };
         if common == ty {
             break (items, types::cast(next, ty)?);
@@ -270,7 +271,7 @@ impl<'e> Lambda<'e> {
 
     /// What it calculates from these arguments.
     fn call(&self, arguments: &[Expr], scope: &mut dyn Scope) -> Result<Expr> {
-        expression(self.body, &mut LambdaScope { outer: scope, names: &self.names, arguments })
+        exact(self.body, &mut LambdaScope { outer: scope, names: &self.names, arguments })
     }
 }
 
@@ -331,7 +332,7 @@ impl<'a> Scope<'a> for LambdaScope<'_, 'a> {
         }
         // Outside of the lambda, names have the meaning that they have there, also those of other items of the same `SELECT`.
         if let ast::Expr::Identifier(_) = expr {
-            return expression(expr, &mut *self.outer).map(Some);
+            return exact(expr, &mut *self.outer).map(Some);
         }
         // Nobody else knows these names.
         if walk(expr, &mut Finder(&|name| self.argument(name).is_some())).is_break() { Ok(None) } else { self.outer.column(expr) }

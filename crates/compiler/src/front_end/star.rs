@@ -14,7 +14,7 @@
 use super::{
     Clauses, Columns, Output, conjuncts,
     depth::in_halves,
-    expression::{Scope, constant_text, expression, invalid},
+    expression::{Scope, constant_text, exact, invalid},
     outside::FindAggregates,
     tables::{TableName, TableScope},
     unsupported,
@@ -150,7 +150,7 @@ impl<'a> Star<'a> {
         let mut columns = scope.all(self)?;
         for column in &mut columns.supported {
             if let Some(new) = self.replacement(&column.name) {
-                *column = Output { expr: expression(&new.expr, scope)?, name: new.column_name.value.clone() };
+                *column = Output { expr: exact(&new.expr, scope)?, name: new.column_name.value.clone() };
             } else if let Some(new) = self.new_name(&column.name) {
                 column.name = new.value.clone();
             }
@@ -166,7 +166,7 @@ impl<'a> Star<'a> {
         }
         let key = |column: Output| match self.replacement(&column.name) {
             Some(new) if has_aggregate(&new.expr) => None,
-            Some(new) => Some(expression(&new.expr, scope)),
+            Some(new) => Some(exact(&new.expr, scope)),
             None => Some(Ok(column.expr)),
         };
         supported.into_iter().filter_map(key).collect()

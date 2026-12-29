@@ -50,6 +50,7 @@ WHERE l_shipdate >= DATE '1998-01-01' GROUP BY l_suppkey
 - **Nulls** are in a bitmap next to the values. There can be anything in their place.
 - **Text takes 16 bytes:** the length, and then up to 12 bytes of text, or its first 4 bytes and an address. That can point right into a page of a file. JSON and lists look the same, and so do intervals such as `1 month 2 days`, which start with their length, and decimals that need more than 64 bits.
 - **Structs are several values.** `{'a': 1, 'b': 2}` is a column for each field, and one that says whether the struct is there. A list of structs is a list for each of these, with the same lengths. That goes for all queries within a statement, so only the front end (`front_end/structs.rs`) and the printing of results know about them.
+- **Small integers are larger ones** with another name, also for most of the front end. Only what returns the same type asks for the exact one, such as `min` or a calculation. A result that may not fit is compared with the limits of its type, unless the bounds show that it does (`front_end/integers.rs`).
 - **Bounds** say how small and large a number can be, and whether it can be null. They come from statistics, filters, and earlier calculations.
 
 **Bounds matter everywhere.** They decide how wide a calculation is, whether it's checked for overflow, and how large groups and sort keys are. In the example, `l_suppkey` has 64 bits in the file, but is at most 10,000. So four hashes are calculated at once, and a group only takes 16 bytes: 4 for the key, 4 for the count, and 8 for the sum.

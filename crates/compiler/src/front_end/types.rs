@@ -1,7 +1,7 @@
 //! The types of results, and conversions between types. Mostly as in DuckDB, except that we don't have integers
 //! with less than 32 or more than 64 bits.
 
-use super::{intervals::{self, Interval, is_interval}, json, lists, structs, unsigned, unsupported, zones};
+use super::{integers, intervals::{self, Interval, is_interval}, json, lists, structs, unsigned, unsupported, zones};
 use crate::{
     Arithmetic, Bounds, Column, Comparison, Error, Exact, Expr, ExprKind, FloatFunction, IntervalKind, JsonFunction, Pad, Result, RowFunction, Stretches, Substring, TextFunction, TextList, Trim, Type, ZoneFunction, ZoneKind,
     calendar::DAY, converted as closest, float_order, floats::MOST_DIGITS,
@@ -16,6 +16,7 @@ fn digits(ty: Type) -> Option<(u8, u8)> {
     match ty {
         Type::Int32 => Some((10, 0)),
         Type::Int64 => Some((19, 0)),
+        Type::Small(small) => digits(small.stored()),
         Type::Decimal { digits, scale } => Some((digits, scale)),
         Type::Boolean | Type::Date | Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_) | Type::Time | Type::TimeNs | Type::Interval(_) | Type::Float32 | Type::Float64 | Type::Text | Type::Json | Type::List(_) | Type::Struct(_) | Type::LargeDecimal { .. } => None,
         // Calculating with it takes some more, see `unsigned.rs`.
@@ -158,6 +159,7 @@ fn exact_inverse(float: i64, ty: Type) -> Option<i64> {
 
 /// `/`, which always returns a float.
 pub fn quotient(left: Expr, right: Expr) -> Result<Expr> {
+    let [left, right] = [left, right].map(Expr::without_small);
     let [left, right] = with_same_type([left, right]);
     let [left, right] = [left, right].map(|side| if side.ty == Type::UInt64 { converted_float(side, Type::Float64) } else { side });
     if let Some(ty) = common_float(left.ty, right.ty) {
@@ -180,6 +182,9 @@ pub fn quotient(left: Expr, right: Expr) -> Result<Expr> {
 
 /// `//` isn't for floats and decimals, but `%` is.
 pub fn arithmetic(op: Arithmetic, left: Expr, right: Expr) -> Result<Expr> {
+    if [&left, &right].iter().any(|side| matches!(side.ty, Type::Small(_))) {
+        return integers::calculated([left, right], |[left, right]| arithmetic(op, left, right));
+    }
     if is_interval(left.ty) || is_interval(right.ty) {
         return intervals::arithmetic(op, left, right);
     }
@@ -271,6 +276,9 @@ fn decimal(op: Arithmetic, left: Expr, right: Expr, l: (u8, u8), r: (u8, u8)) ->
 }
 
 pub fn negative(value: Expr) -> Result<Expr> {
+    if let Type::Small(_) = value.ty {
+        return integers::calculated([value], |[value]| negative(value));
+    }
     if value.ty.is_float() {
         // The negative of 0 is -0, unlike `0 - 0`.
         let zero = Expr::constant(value.ty.stored().min(), value.ty);
@@ -311,6 +319,9 @@ pub fn is_finite(value: Expr) -> Expr {
 
 /// `abs`
 pub fn absolute(value: Expr) -> Result<Expr> {
+    if let Type::Small(_) = value.ty {
+        return integers::calculated([value], |[value]| absolute(value));
+    }
     let ty = value.ty;
     if ty.is_float() {
         return Ok(of_float(FloatFunction::Abs, value));
@@ -401,6 +412,10 @@ pub fn cast(value: Expr, ty: Type) -> Result<Expr> {
     use Type::*;
     match (value.ty, ty) {
         (from, to) if from == to => Ok(value),
+        // This is only about the name.
+        (from, to) if from.without_small() == to => Ok(value.without_small()),
+        (_, Small(to)) => integers::cast(value, to, false),
+        (Small(_), _) => cast(value.without_small(), ty),
         _ if is_null(&value) => Ok(Expr::null(ty)),
         (Struct(_), Struct(to)) => structs::cast(value, to, false),
         (Struct(_), Text) => structs::as_text(value),
@@ -477,6 +492,9 @@ pub fn long_decimal(text: &[u8], ty: Type) -> Option<Expr> {
 pub fn try_cast(value: Expr, ty: Type) -> Result<Expr> {
     match (value.ty, ty) {
         (from, to) if from == to => Ok(value),
+        (from, to) if from.without_small() == to => Ok(value.without_small()),
+        (_, Type::Small(to)) => integers::cast(value, to, true),
+        (Type::Small(_), _) => try_cast(value.without_small(), ty),
         // Nothing would tell a number that only needs more than 64 bits from one that can't be converted.
         (Type::Text, to) if to.can_be_large() => Ok(Expr::text_to_large(value, to, true).as_small()),
         (Type::Json, to) if to.can_be_large() => try_cast(text_of_json(value), to),
@@ -788,6 +806,7 @@ pub(super) fn converted(value: Expr, ty: Type) -> Expr {
 }
 
 pub fn compare(op: Comparison, left: Expr, right: Expr) -> Result<Expr> {
+    let [left, right] = [left, right].map(Expr::without_small);
     if is_null(&left) || is_null(&right) {
         return Ok(Expr::null(Type::Boolean));
     }
@@ -1332,6 +1351,8 @@ pub fn common(left: Type, right: Type) -> Result<Type> {
         return Ok(float);
     }
     match (left, right) {
+        (Type::Small(left), Type::Small(right)) => Ok(integers::common(left, right)),
+        (Type::Small(small), other) | (other, Type::Small(small)) => common(small.stored(), other),
         _ if is_moment(left) && is_moment(right) && let Some(zone) = left.zone().or(right.zone()) => {
             Ok(if left.has_nanos() || right.has_nanos() { Type::TimestampTzNs(zone) } else { Type::TimestampTz(zone) })
         }
@@ -1360,6 +1381,7 @@ fn are_intervals<'a>(values: impl IntoIterator<Item = &'a Expr>) -> bool {
 
 /// Constants that aren't negative can have the same type as a `UBIGINT`.
 fn next_to_unsigned(value: Expr, others: &[Type]) -> Expr {
+    let value = if others.contains(&Type::UInt64) { value.without_small() } else { value };
     let is_possible = others.contains(&Type::UInt64) && matches!(value.ty, Type::Int32 | Type::Int64) && constant(&value).is_some_and(|number| number >= 0);
     if is_possible { unsigned::of_signed(value) } else { value }
 }

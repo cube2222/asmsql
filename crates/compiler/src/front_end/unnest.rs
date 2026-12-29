@@ -8,7 +8,7 @@
 
 use super::{
     Clauses, Columns,
-    expression::{Scope, expression, unnamed_arguments},
+    expression::{Scope, exact, expression, unnamed_arguments},
     json,
     level::Level,
     list_functions,
@@ -135,7 +135,7 @@ impl PartsOfJson {
 
 /// What the rows are made from, given an argument of `unnest`, or a call of a function of JSON.
 fn lists_of(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Vec<Expr>> {
-    let (Some(parts), ast::Expr::Function(function)) = (PartsOfJson::of(expr), expr) else { return Ok(vec![checked(expr, expression(expr, scope)?)?]) };
+    let (Some(parts), ast::Expr::Function(function)) = (PartsOfJson::of(expr), expr) else { return Ok(vec![checked(expr, exact(expr, scope)?)?]) };
     match (parts, &unnamed_arguments(expr, function)?[..]) {
         (PartsOfJson::AtPath, [value, path]) => Ok(vec![json::found(expr, value, path, scope)?]),
         (PartsOfJson::AtPath, _) => unsupported(expr),
@@ -294,7 +294,7 @@ impl Clauses<'_> {
             },
             _ => {
                 let (value, levels) = levels_of(call)?;
-                let list = expression(value, scope)?;
+                let list = exact(value, scope)?;
                 if structs::fields_of(list.ty).is_some() {
                     return Ok(list);
                 }

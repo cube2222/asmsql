@@ -121,7 +121,11 @@ What PostgreSQL, DuckDB, DataFusion and we do where SQL leaves room, or where en
 |---|---|---|---|---|
 | Unsigned types | None | 8 to 128 bits | 8 to 64 bits | 8 to 64 bits |
 | `70000::SMALLINT`, `-1::UBIGINT` | Error | Error | Error | Error |
-| `SMALLINT + SMALLINT` beyond 16 bits | Error | Error | Wraps around | Works |
+| `SMALLINT + SMALLINT` | `SMALLINT` | `SMALLINT` | `SMALLINT` | `SMALLINT` |
+| The same beyond 16 bits | Error | Error | Wraps around | Error |
+| `SMALLINT + 1` | `INTEGER` | `SMALLINT` | `BIGINT` | `INTEGER` |
+| `UTINYINT + UTINYINT` | - | `UTINYINT` | `UTINYINT` | `INTEGER` |
+| 1 - 2, both `UINTEGER` | - | Error | Wraps around | -1 |
 | 1 - 2, both `UBIGINT` | - | Error | Wraps around | -1 |
 | `UBIGINT` with `BIGINT` | - | 128 bits | `DECIMAL(21, 0)` | `DECIMAL(21, 0)` |
 | A sum of `UBIGINT` | - | 128 bits | `UBIGINT` | `DECIMAL(38, 0)` |
@@ -138,7 +142,8 @@ What PostgreSQL, DuckDB, DataFusion and we do where SQL leaves room, or where en
 | `5.0 & 3` | Error | Error | 1 | Error |
 | `5 # 3`, `xor(5, 3)` | 6, no such function | Error, 6 | Neither | 6, 6 |
 
-- **Only `UBIGINT` is a type of its own.** `TINYINT`, `SMALLINT`, `UTINYINT` and `USMALLINT` become `INTEGER`, and `UINTEGER` becomes `BIGINT`. A cast checks the range, but calculations can go beyond it.
+- **`TINYINT` and `SMALLINT` stay what they are where all others agree on that:** in calculations with each other, in `min`, `lag`, `CASE`, lists and structs, and in Parquet files. Where they disagree, the result is an `INTEGER`, so nothing fails without need: next to constants, and for `round`, `sign` and `bit_count`.
+- **Unsigned integers become signed ones in calculations,** so nothing fails below 0: `UTINYINT` and `USMALLINT` an `INTEGER`, and `UINTEGER` a `BIGINT`.
 - **To calculate with a `UBIGINT`, it becomes a decimal,** so nothing wraps around, and negative results are fine. `%` and `//` with a positive constant stay in 64 bits, and return a `BIGINT`.
 - **Bits that get lost with `<<` are an error,** like any other result that's too large. `>>` is a division that's rounded down, however far it goes.
 - **All operators for bits have the same priority,** after `+` and before `||`.
@@ -419,6 +424,7 @@ A match never has null as its time, on either side.
 | Its name twice | Error | Works | Error | Works |
 | On the inner side of an outer join | Error | Works | Works | Error |
 | `n + 0.5` for a whole number | Error | Rounds | Error | Error |
+| `n + 1` for a `SMALLINT` | Error | Stays a `SMALLINT` | The same | Becomes an `INTEGER` |
 
 ## JSON
 

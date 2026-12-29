@@ -191,11 +191,14 @@ fn in_all_files(name: &str, files: &[Option<&FileColumn>], outside: usize, zone:
     let first = files[0].expect("the first file has it").content.as_ref().map_err(|reason| *reason)?;
     let contents: Vec<&ColumnContent> = files.iter().map(|file| file.and_then(|file| file.content.as_ref().ok())).collect::<Option<_>>().ok_or(DIFFERENT)?;
     match first {
-        ColumnContent::Values(Leaf { ty, .. }) => {
+        ColumnContent::Values(Leaf { ty, declared, .. }) => {
+            let is_same = contents.iter().all(|content| matches!(content, ColumnContent::Values(leaf) if leaf.declared == *declared));
             let leaf = |content: &&ColumnContent| if let ColumnContent::Values(leaf) = content { Some(leaf).filter(|leaf| leaf.ty == *ty).map(InFile::of_leaf) } else { None };
             let files = contents.iter().map(leaf).collect::<Option<_>>().ok_or(DIFFERENT)?;
             let ty = ty.with_other_zone(zone);
             columns.push(TableColumn { name: name.into(), ty, files });
+            // A small number in one file can be a larger one in another.
+            let ty = if is_same && declared.without_small() == ty { *declared } else { ty };
             Ok((0..outside).fold(ty, |ty, _| values_of(ty).expect("it's in as many lists")))
         }
         ColumnContent::Struct { is_there: Presence { lists, .. }, fields } => {

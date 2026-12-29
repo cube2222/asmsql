@@ -237,7 +237,7 @@ fn single((ty, item): Part) -> Option<Value> {
 
 /// The value that has these parts.
 fn put_together<'a>(ty: Type, parts: &[Part<'a>]) -> Option<Value<'a>> {
-    match ty {
+    match ty.without_small() {
         Type::Struct(of) => parts[0].1.map(|_| Value::Struct(Struct { of, parts: parts[1..].to_vec() })),
         Type::List(of) if of.is_composite() => parts[0].1.map(|_| {
             // Only broken files can have lists of different lengths. Whatever isn't there is null.
@@ -367,7 +367,7 @@ impl<'a> Value<'a> {
     pub fn new(number: i64, ty: Type) -> Value<'static> {
         match ty {
             Type::Boolean => Value::Boolean(number == 1),
-            Type::Int32 | Type::Int64 => Value::Integer(number),
+            Type::Int32 | Type::Int64 | Type::Small(_) => Value::Integer(number),
             Type::UInt64 => Value::Unsigned(unsigned(number)),
             Type::Date => Value::Date(number),
             Type::Timestamp => Value::Timestamp(number),

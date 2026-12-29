@@ -465,6 +465,7 @@ fn sort_key(list: Expr, with_list: bool) -> Expr {
 
 /// A text whose order is the one of a value of any type, where null comes last. It can be followed by others.
 pub fn order_key(value: Expr) -> Result<Expr> {
+    let value = value.without_small();
     match value.ty {
         Type::Struct(_) => types::concat(structs::order_columns(value)?.into_iter().map(order_key).collect::<Result<_>>()?),
         Type::List(_) if value.is_composite() => order_key(each_value(value, Type::Text, &order_key)?),
@@ -487,6 +488,10 @@ pub fn of_sort_key(key: Expr, of: Type) -> Expr {
 
 /// `greatest` or `least`.
 pub fn extreme(largest: bool, left: Expr, right: Expr) -> Result<Expr> {
+    let ty = left.ty;
+    if ty != ty.without_small() {
+        return extreme(largest, left.without_small(), right.without_small()).map(|value| value.with_small(ty));
+    }
     if left.is_composite() {
         return structs::extreme(largest, left, right);
     }

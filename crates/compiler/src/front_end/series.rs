@@ -73,7 +73,7 @@ impl Series {
             _ => return unsupported(expr),
         };
         let zero = ast::Expr::value(ast::Value::Number("0".into(), false));
-        let mut ends = alternatives(&[Some(start.unwrap_or(&zero)), Some(stop)], scope)?.into_iter();
+        let mut ends = alternatives(&[Some(start.unwrap_or(&zero)), Some(stop)], scope)?.into_iter().map(Expr::without_small);
         let (start, stop) = (ends.next().expect("there are two"), ends.next().expect("there are two"));
         let (ty, step, finish) = match (start.ty, step) {
             (Type::Int32 | Type::Int64, None) => (Type::Int64, Step::Fixed(long(1)), Finish::Same),

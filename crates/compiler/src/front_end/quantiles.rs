@@ -11,7 +11,7 @@
 //!
 //! With a list of fractions, the result is a list as well.
 
-use super::{expression::{Scope, distinct_and_order, expression, only_if, passes}, intervals, lists, sort_key, structs::Parts, types, unsupported};
+use super::{expression::{Scope, distinct_and_order, exact, expression, only_if, passes}, intervals, lists, sort_key, structs::Parts, types, unsupported};
 use crate::{Aggregate, Bounds, Expr, ExprKind, Fraction, Rank, Result, SortKey, Type};
 use sqlparser::ast::{self, FunctionArg, FunctionArgExpr};
 
@@ -81,8 +81,9 @@ impl Quantiles {
             From::Rounded => types::between_rounded(next(), next(), next()),
         });
         let values: Vec<Expr> = values.collect();
+        let mut values: Vec<Expr> = values.into_iter().map(|value| self.parts.value(&mut std::iter::once(value))).collect();
         if !self.is_list {
-            return self.parts.value(&mut values.into_iter());
+            return values.swap_remove(0);
         }
         // Without any values, there's no list either.
         let list = lists::make(values).expect("there aren't too many");
@@ -108,12 +109,15 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, list: &ast::Functi
         [ast::OrderByExpr { expr: value, options, .. }] => (value, options.clone()),
         _ => return unsupported(format!("`{expr}`, because it can only have one order")),
     };
-    let mut value = expression(value, scope)?;
-    let mut parts_of_value = Parts::Itself;
-    if value.is_composite() && which == Which::MostOften {
-        let (mut packed, parts) = Parts::of(value, true)?;
-        (value, parts_of_value) = (packed.remove(0), parts);
-    }
+    let value = exact(value, scope)?;
+    let is_simple = !value.clone().without_small().is_composite();
+    // What these return is one of the values, so it has the same type.
+    let (value, parts_of_value) = if which == Which::MostOften || which == Which::Discrete && is_simple {
+        let (mut value, parts) = Parts::of(value, true)?;
+        (value.remove(0), parts)
+    } else {
+        (value.without_small(), Parts::Itself)
+    };
     let is_rounded = matches!(which, Which::Approximate | Which::Median { is_approximate: true });
     // Something between two values is a float, and that doesn't fail for numbers from 2^63 on. If it's approximate, it's one of the values.
     let is_unsigned = value.ty == Type::UInt64;
@@ -167,7 +171,7 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, list: &ast::Functi
     if from.len() > MOST_FRACTIONS {
         return unsupported(format!("`{expr}` with more than {MOST_FRACTIONS} fractions"));
     }
-    Ok((parts, Quantiles { from, is_list, parts: Parts::Itself }))
+    Ok((parts, Quantiles { from, is_list, parts: parts_of_value }))
 }
 
 /// A list can't have more values than that, unless they are constants.

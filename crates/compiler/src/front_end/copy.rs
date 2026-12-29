@@ -285,6 +285,9 @@ impl CopyTo {
         };
         let mut columns: Vec<Expr> = outputs.iter().map(|Output { expr, .. }| if expr.is_composite() { expr.map_parts(&mut column) } else { column(expr) }).collect();
         let folder = self.partitions.as_ref().map(|partitions| partitions.take_columns(&mut names, &mut columns)).transpose()?;
+        if !matches!(self.format, CopyFormat::Parquet(_)) {
+            columns = columns.into_iter().map(Expr::without_small).collect();
+        }
         let (mut columns, mut names, start) = match &self.format {
             CopyFormat::Csv(options) => (vec![options.line(columns)?], vec!["line".into()], if options.has_header { options.header(&names) } else { vec![] }),
             CopyFormat::Json => (vec![json_line(names, columns)?], vec!["line".into()], vec![]),
@@ -360,6 +363,7 @@ impl PartitionBy {
 
 /// How a value is written in the name of a folder. As in DuckDB, Hive and Spark, null has a name of its own.
 fn folder_of(value: Expr) -> Result<Expr> {
+    let value = value.without_small();
     let null = Expr::text(b"__HIVE_DEFAULT_PARTITION__");
     if types::is_null(&value) {
         return Ok(null);

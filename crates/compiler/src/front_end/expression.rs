@@ -67,7 +67,7 @@ pub fn aliased<'a>(name: &ast::Expr, scope: &mut dyn Scope<'a>) -> Result<Expr> 
     let found = scope.results().and_then(|results| results.find(name));
     let Some((expr, number)) = found else { return Err(Error::UnknownColumn(name.to_string())) };
     // Each use has a copy of it, so a few items that use the one before twice would already be huge.
-    with_results(scope, number, |scope| expression(expr, scope)).and_then(checked_size)
+    with_results(scope, number, |scope| exact(expr, scope)).and_then(checked_size)
 }
 
 /// The keys and aggregates of each group, which are the columns of `Plan::Aggregate`. Collects the
@@ -140,18 +140,18 @@ impl<'a> Scope<'a> for GroupScope<'a> {
         {
             self.table.check_place(function)?;
             let keys = &self.keys;
-            return keys.grouping(expr, function, |key| Ok(keys.find(key, &context.only_columns(|| expression(key, &mut self.table))?, &self.table))).map(Some);
+            return keys.grouping(expr, function, |key| Ok(keys.find(key, &context.only_columns(|| exact(key, &mut self.table))?, &self.table))).map(Some);
         }
         match expr {
             _ if is_name(expr) && let Some(column) = json::column(expr, &mut self.table)? => {
-                if column.kind == ExprKind::Unknown {
+                if column.clone().stored()[0].kind == ExprKind::Unknown {
                     // It's from the query around this one, so it's the same for all rows.
                     return Ok(Some(column));
                 }
                 let key = self.keys.find(expr, &column, &self.table).or_else(|| self.fetched(&column));
                 key.ok_or_else(|| Error::NotGrouped(expr.to_string())).map(Some)
             }
-            _ => Ok(match expression(expr, &mut self.table) {
+            _ => Ok(match exact(expr, &mut self.table) {
                 Ok(value) => self.keys.find(expr, &value, &self.table).map(|key| {
                     // Constants stay constants, also if one is a key.
                     if types::constant(&value).is_some() && !self.keys.can_be_missing() { value } else { key }
@@ -242,7 +242,13 @@ impl<'a> Scope<'a> for NoColumns<'a> {
     }
 }
 
+/// The value of an expression. For small numbers, it has a [larger type](Expr::without_small), because it makes no difference to most of what's done with it.
 pub fn expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
+    exact(expr, scope).map(Expr::without_small)
+}
+
+/// The same with the type that it has in SQL.
+pub fn exact(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
     let value = any_expression(expr, scope)?;
     // Only these get copies of conditions. Without any, a long list of them is fine.
     let can_grow = match &value.kind {
@@ -268,7 +274,7 @@ fn any_expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
     match expr {
         ast::Expr::CompoundIdentifier(names) => json::field(names, scope),
         ast::Expr::CompoundFieldAccess { root, access_chain } => json::fields(expr, root, access_chain, scope),
-        ast::Expr::Nested(inner) => expression(inner, scope),
+        ast::Expr::Nested(inner) => exact(inner, scope),
         ast::Expr::Value(value) => literal(expr, &value.value),
         ast::Expr::TypedString(string) if let Some(ty) = day_type(&string.data_type, scope) => match literal_of(&string.value.value, with_nanos(ty)) {
             // The digits say how exact it has to be, as in standard SQL.
@@ -283,12 +289,12 @@ fn any_expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
         // Any other type, as in `INTEGER '5'`.
         ast::Expr::TypedString(string) => {
             let text = Box::new(ast::Expr::Value(string.value.clone()));
-            expression(&ast::Expr::Cast { kind: CastKind::Cast, expr: text, data_type: string.data_type.clone(), format: None }, scope)
+            exact(&ast::Expr::Cast { kind: CastKind::Cast, expr: text, data_type: string.data_type.clone(), format: None }, scope)
         }
         _ if intervals::can_be_interval(expr) => intervals::calculated(expr, scope)?.value(),
         ast::Expr::UnaryOp { op, expr: inner } => match op {
-            UnaryOperator::Plus => expression(inner, scope),
-            UnaryOperator::BitwiseNot => integers::flipped(expression(inner, scope)?),
+            UnaryOperator::Plus => exact(inner, scope),
+            UnaryOperator::BitwiseNot => integers::flipped(exact(inner, scope)?),
             UnaryOperator::Not => Ok(not(predicate(inner, scope)?)),
             _ => unsupported(expr),
         },
@@ -377,18 +383,14 @@ fn any_expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
         ast::Expr::IsNotFalse(value) => Ok(not(certain(not(decided(value, false, scope)?)))),
         ast::Expr::IsNotDistinctFrom(left, right) => distinct(left, Comparison::Eq, right, scope),
         ast::Expr::IsDistinctFrom(left, right) => distinct(left, Comparison::Ne, right, scope),
-        ast::Expr::Cast { kind, expr: value, data_type, format: None } if let Some(small) = integers::small(data_type) => match kind {
-            CastKind::Cast | CastKind::DoubleColon => small.cast(expression(value, scope)?),
-            CastKind::TryCast | CastKind::SafeCast => small.try_cast(expression(value, scope)?),
-        },
         ast::Expr::Cast { kind: CastKind::Cast | CastKind::DoubleColon, expr: value, data_type, format: None } => {
             let ty = sql_type(data_type, scope)?;
             match string(value) {
                 Some(text) if !(ty.is_text() || ty.is_composite()) || intervals::is_interval(ty) => literal_of(text, ty),
-                _ => types::cast(expression(value, scope)?, ty),
+                _ => types::cast(exact(value, scope)?, ty),
             }
         }
-        ast::Expr::Cast { kind: CastKind::TryCast | CastKind::SafeCast, expr: value, data_type, format: None } => types::try_cast(expression(value, scope)?, sql_type(data_type, scope)?),
+        ast::Expr::Cast { kind: CastKind::TryCast | CastKind::SafeCast, expr: value, data_type, format: None } => types::try_cast(exact(value, scope)?, sql_type(data_type, scope)?),
         ast::Expr::AtTimeZone { timestamp, time_zone } => match constant_text(time_zone) {
             Some(zone) => zones::at_time_zone(expr, &zone, timestamp, scope),
             None if is_null(time_zone) => Ok(Expr::null(Type::Timestamp)),
@@ -416,9 +418,9 @@ fn binary(expr: &ast::Expr, left: &ast::Expr, op: &BinaryOperator, right: &ast::
         _ => None,
     };
     if let Some(op) = of_bits {
-        return integers::of_bits(op, expression(left, scope)?, expression(right, scope)?);
+        return integers::of_bits(op, exact(left, scope)?, exact(right, scope)?);
     }
-    let mut arithmetic = |op| types::arithmetic(op, expression(left, scope)?, expression(right, scope)?);
+    let mut arithmetic = |op| types::arithmetic(op, exact(left, scope)?, exact(right, scope)?);
     let op = match op {
         BinaryOperator::Arrow => return json::access(expr, left, right, Form::Json, scope),
         BinaryOperator::LongArrow => return json::access(expr, left, right, Form::Text, scope),
@@ -439,8 +441,9 @@ fn binary(expr: &ast::Expr, left: &ast::Expr, op: &BinaryOperator, right: &ast::
         BinaryOperator::And => return Ok(types::and(predicate(left, scope)?, predicate(right, scope)?)),
         BinaryOperator::Or => return Ok(types::or(predicate(left, scope)?, predicate(right, scope)?)),
         BinaryOperator::StringConcat => {
-            let sides = [expression(left, scope)?, expression(right, scope)?];
+            let sides = [exact(left, scope)?, exact(right, scope)?];
             let is_list = sides.iter().any(|side| lists::values_of(side.ty).is_some());
+            let sides = if is_list { sides } else { sides.map(Expr::without_small) };
             if let Some(joined) = changing_json::join(&sides[0], &sides[1]) {
                 return Ok(joined);
             }
@@ -541,7 +544,7 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
         ("reverse", [text]) => of_text(expr, TextFunction::Reverse, text, scope),
         ("generate_series" | "range", _) => Series::new(expr, scope)?.list(),
         ("typeof", [value]) => {
-            let value = expression(value, scope)?;
+            let value = exact(value, scope)?;
             Ok(Expr::text(if types::is_null(&value) { "\"NULL\"".into() } else { value.ty.name() }.as_bytes()))
         }
         ("hash", [_, ..]) => types::hash(arguments.iter().map(|value| expression(value, scope)).collect::<Result<_>>()?),
@@ -594,10 +597,10 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
             texts::contains(expr, [value, part], [["starts_with", "prefix"], ["ends_with", "suffix"]].map(|names| names.contains(&&name[..])), scope)
         }
         ("array_position" | "list_position" | "array_indexof" | "list_indexof", [list, value]) if let Some(list) = list_argument(list, scope)? => lists::position(list, value, scope),
-        ("array_append" | "list_append" | "array_push_back", [list, value]) => lists::with_value(expression(list, scope)?, expression(value, scope)?, false),
-        ("array_prepend" | "list_prepend", [value, list]) => lists::with_value(expression(list, scope)?, expression(value, scope)?, true),
+        ("array_append" | "list_append" | "array_push_back", [list, value]) => lists::with_value(exact(list, scope)?, exact(value, scope)?, false),
+        ("array_prepend" | "list_prepend", [value, list]) => lists::with_value(exact(list, scope)?, exact(value, scope)?, true),
         ("array_cat" | "array_concat" | "list_cat" | "list_concat", [first, others @ ..]) => {
-            others.iter().try_fold(expression(first, scope)?, |list, other| lists::both(list, expression(other, scope)?))
+            others.iter().try_fold(exact(first, scope)?, |list, other| lists::both(list, exact(other, scope)?))
         }
         ("array_to_string", [list, separator, null @ ..]) if null.len() <= 1 && let Some(list) = list_argument(list, scope)? => {
             let (null, separator) = (null.first().filter(|null| !is_null(null)), constant_text(separator));
@@ -640,7 +643,7 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
             first_true(vec![(decided(condition, true, scope)?, then)], otherwise)
         }
         ("nullif", [value, other]) => {
-            let (condition, value) = (comparison(value, Comparison::Eq, other, scope)?, expression(value, scope)?);
+            let (condition, value) = (comparison(value, Comparison::Eq, other, scope)?, exact(value, scope)?);
             Ok(Expr::case_if_needed(condition, Expr::null(value.ty), value))
         }
         ("regexp_matches" | "regexp_like", [value, pattern, options @ ..]) if let Some([options]) = strings(options) => regex_operator(expr, value, pattern, &options, scope),
@@ -667,11 +670,11 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
         _ if name.starts_with("json") && let Some(result) = changing_json::function(expr, &name, &arguments, scope) => result,
         _ if let Some(function) = name.strip_prefix("jsonb_").or_else(|| name.strip_prefix("json_")) && let Some(result) = json::of_postgres(expr, function, &arguments, scope) => result,
         _ if let Some(result) = structs::function(expr, &name, &arguments, scope) => result,
-        ("abs", [value]) => types::absolute(expression(value, scope)?),
-        ("xor", [left, right]) => integers::of_bits(Arithmetic::Xor, expression(left, scope)?, expression(right, scope)?),
+        ("abs", [value]) => types::absolute(exact(value, scope)?),
+        ("xor", [left, right]) => integers::of_bits(Arithmetic::Xor, exact(left, scope)?, exact(right, scope)?),
         ("to_hex" | "hex", [value]) => integers::as_digits(expression(value, scope)?, 4),
         ("to_binary" | "to_bin" | "bin", [value]) => integers::as_digits(expression(value, scope)?, 1),
-        ("bit_count", [value]) => integers::count_bits(expression(value, scope)?),
+        ("bit_count", [value]) => integers::count_bits(exact(value, scope)?),
         ("round", [value]) => types::rounded(expression(value, scope)?, 0),
         ("round" | "trunc", [value, digits]) if is_null(digits) => Ok(Expr::null(expression(value, scope)?.ty)),
         ("round", [value, digits]) if let Some(digits) = integer(digits).and_then(|digits| i32::try_from(digits).ok()) => types::rounded(expression(value, scope)?, digits),
@@ -721,7 +724,7 @@ pub fn invalid<T>(pattern: &str, reason: String) -> Result<T> {
 pub fn alternatives(values: &[Option<&ast::Expr>], scope: &mut dyn Scope) -> Result<Vec<Expr>> {
     let mut results = vec![];
     for value in values {
-        results.push(value.filter(|value| !is_null(value)).map(|value| expression(value, scope)).transpose()?);
+        results.push(value.filter(|value| !is_null(value)).map(|value| exact(value, scope)).transpose()?);
     }
     if let Some(ty) = results.iter().flatten().map(|value| value.ty).find(|ty| types::is_time(*ty)) {
         for (value, result) in values.iter().zip(&mut results) {
@@ -1154,6 +1157,7 @@ fn sql_type(ty: &DataType, scope: &dyn Scope) -> Result<Type> {
         DataType::Int(None) | DataType::Integer(None) | DataType::Int4(None) | DataType::Int32 => Ok(Type::Int32),
         DataType::BigInt(None) | DataType::Int8(None) | DataType::Int64 => Ok(Type::Int64),
         _ if integers::is_unsigned(ty) => Ok(Type::UInt64),
+        _ if let Some(small) = integers::small(ty) => Ok(Type::Small(small)),
         DataType::Boolean | DataType::Bool => Ok(Type::Boolean),
         // As in DuckDB, strings can have any length, even if the type has one.
         DataType::Varchar(_) | DataType::CharacterVarying(_) | DataType::CharVarying(_) | DataType::Char(_) | DataType::Character(_) => Ok(Type::Text),
@@ -1218,6 +1222,8 @@ pub struct Aggregates {
     /// Most need a single one, but a quantile can be between two values.
     pub parts: Vec<Aggregate>,
     result: ResultOf,
+    /// The type that the value has, if that's [smaller](Type::Small).
+    small: Option<Type>,
 }
 
 /// How to get from the columns of the parts to the value.
@@ -1248,12 +1254,16 @@ enum ResultOf {
 
 impl Aggregates {
     fn new(parts: Vec<Aggregate>) -> Aggregates {
-        Aggregates { parts, result: ResultOf::Itself }
+        Aggregates::with(parts, ResultOf::Itself)
+    }
+
+    fn with(parts: Vec<Aggregate>, result: ResultOf) -> Aggregates {
+        Aggregates { parts, result, small: None }
     }
 
     /// Something of the best row, which can be a struct.
     fn of_best((best, parts): (Vec<BestRow>, Parts)) -> Aggregates {
-        Aggregates { parts: best.into_iter().map(|best| Aggregate::Best(Box::new(best))).collect(), result: ResultOf::Struct(parts) }
+        Aggregates::with(best.into_iter().map(|best| Aggregate::Best(Box::new(best))).collect(), ResultOf::Struct(parts))
     }
 
     /// Its value, given the columns with those of its parts.
@@ -1271,7 +1281,7 @@ impl Aggregates {
             return Expr::each_stored(Type::list(of), &mut |ty| lists::of_items(columns.next().expect("there's one for each part"), lists::values_of(ty).expect("it's a list")));
         }
         let value = columns.next().expect("there is one");
-        match self.result {
+        let value = match self.result {
             ResultOf::Itself | ResultOf::Quantiles(_) | ResultOf::Interval { .. } | ResultOf::Struct(_) | ResultOf::Items(_) => value,
             ResultOf::Stored { is_average } => unsigned::of_sum(value, columns.next().expect("there are two"), is_average),
             ResultOf::AverageOf(ty) => types::converted_float(value, ty),
@@ -1281,7 +1291,8 @@ impl Aggregates {
             ResultOf::SortKey(of) => lists::of_sort_key(value, of),
             ResultOf::PackedItems(of) => lists::each_value(lists::of_items(value, Type::Text), of, &|packed| Ok(structs::unpacked(packed, of))).expect("it's always possible"),
             ResultOf::Json { is_object } => making_json::of_rows(value, is_object),
-        }
+        };
+        if let Some(small) = self.small { value.with_small(small) } else { value }
     }
 }
 
@@ -1301,17 +1312,17 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Sc
             let is_any_order = matches!(result, ResultOf::Items(_) | ResultOf::PackedItems(_)) && of.is_distinct && of.order.is_empty();
             if is_any_order { Aggregate::Distinct(Box::new(Aggregate::Concat(Box::new(TextOfRows { is_distinct: false, ..of })))) } else { Aggregate::Concat(Box::new(of)) }
         };
-        return Ok(Aggregates { parts: texts.into_iter().map(aggregate).collect(), result });
+        return Ok(Aggregates::with(texts.into_iter().map(aggregate).collect(), result));
     }
     if let Some(which) = Which::of(&name) {
         return best_rows::value(expr, function, list, which, scope).map(Aggregates::of_best);
     }
     if let Some(which) = quantiles::Which::of(&name) {
-        return quantiles::aggregates(expr, function, list, which, scope).map(|(parts, quantiles)| Aggregates { parts, result: ResultOf::Quantiles(quantiles) });
+        return quantiles::aggregates(expr, function, list, which, scope).map(|(parts, quantiles)| Aggregates::with(parts, ResultOf::Quantiles(quantiles)));
     }
     if let Some(which) = pairs::Which::of(&name) {
         let result = if which.is_correlation() { ResultOf::Correlation } else { ResultOf::Itself };
-        return pairs::aggregate(expr, function, list, which, scope).map(|aggregate| Aggregates { parts: vec![aggregate], result });
+        return pairs::aggregate(expr, function, list, which, scope).map(|aggregate| Aggregates::with(vec![aggregate], result));
     }
     let [FunctionArg::Unnamed(argument)] = &list.args[..] else { return unsupported(expr) };
     let (name, is_distinct) = (function.name.to_string(), list.duplicate_treatment == Some(ast::DuplicateTreatment::Distinct));
@@ -1337,14 +1348,18 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Sc
             let value = filtered(predicate(condition, scope)?);
             return Ok(Aggregates::new(vec![if name == "bool_or" { Aggregate::Max(value) } else { Aggregate::Min(value) }]));
         }
-        FunctionArgExpr::Expr(value) => expression(value, scope).map(filtered),
+        FunctionArgExpr::Expr(value) => exact(value, scope).map(filtered),
         _ => return unsupported(expr),
     };
+    // Those that return one of the values, or some of their bits, do that with the same type.
+    let ty = value.as_ref().ok().map(|value| value.ty);
+    let small = ty.filter(|ty| *ty != ty.without_small() && !ty.without_small().is_composite());
+    let value = value.map(Expr::without_small);
     if is_distinct && ["sum", "avg"].contains(&&name[..]) && value.as_ref().is_ok_and(|value| value.ty == Type::UInt64) {
         // Finding the different ones is about what's stored.
         let value = value?;
         let parts = [Aggregate::Sum(unsigned::as_decimal(value.clone())), Aggregate::Count(value)].map(|part| Aggregate::Distinct(Box::new(part)));
-        return Ok(Aggregates { parts: parts.into(), result: ResultOf::Stored { is_average: name == "avg" } });
+        return Ok(Aggregates::with(parts.into(), ResultOf::Stored { is_average: name == "avg" }));
     }
     let of_numbers = |aggregate: &dyn Fn(Expr) -> Aggregate, value: Expr, others: &[Type]| {
         // Sums are exact, and all others are about floats anyway.
@@ -1384,7 +1399,7 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Sc
             let is_average = name == "avg";
             let count = is_average.then(|| Aggregate::Count(parts.micros.clone()));
             let sums = [parts.months, parts.days, parts.micros].map(Aggregate::Sum);
-            return Ok(Aggregates { parts: sums.into_iter().chain(count).collect(), result: ResultOf::Interval { is_average } });
+            return Ok(Aggregates::with(sums.into_iter().chain(count).collect(), ResultOf::Interval { is_average }));
         }
         "product" => of_numbers(&|of| Aggregate::Product(if of.ty.is_float() { of } else { of.convert(Type::Float64) }), value?, &[])?,
         "bit_and" | "bit_or" | "bit_xor" => {
@@ -1400,7 +1415,7 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Sc
             let aggregate = Aggregate::Bits { of: value, is_xor: name == "bit_xor" };
             // For the others, it makes no difference how often a value comes.
             let parts = vec![if is_distinct && name == "bit_xor" { Aggregate::Distinct(Box::new(aggregate)) } else { aggregate }];
-            return Ok(Aggregates { parts, result });
+            return Ok(Aggregates { parts, result, small });
         }
         "sum" => of_numbers(&Aggregate::Sum, value?, &[Type::Boolean])?,
         "avg" => {
@@ -1414,13 +1429,13 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Sc
             let mut value = value?;
             let mut result = ResultOf::Itself;
             if value.is_composite() {
-                return best_rows::extreme(value, name == "max", filter.as_ref()).map(Aggregates::of_best);
+                return best_rows::extreme(value.with_small(ty.expect("there's a value")), name == "max", filter.as_ref()).map(Aggregates::of_best);
             }
             intervals::check_key(value.ty)?;
             if let Some(of) = lists::values_of(value.ty) {
                 (value, result) = (lists::sort_key_with_list(value), ResultOf::SortKey(of));
             }
-            return Ok(Aggregates { parts: vec![if name == "min" { Aggregate::Min(value) } else { Aggregate::Max(value) }], result });
+            return Ok(Aggregates { parts: vec![if name == "min" { Aggregate::Min(value) } else { Aggregate::Max(value) }], result, small });
         }
         _ => return unsupported(expr),
     };
@@ -1506,7 +1521,9 @@ fn text_of_rows(expr: &ast::Expr, function: &ast::Function, list: &ast::Function
     };
     let (is_distinct, keys) = distinct_and_order(expr, function, list)?;
     let has_json = matches!(joins, Joins::Json | Joins::JsonWithKeys);
-    let mut value = if has_json { making_json::value(value, scope)? } else { expression(value, scope)? };
+    let value = if has_json { making_json::value(value, scope)? } else { exact(value, scope)? };
+    let ty = value.ty;
+    let mut value = value.without_small();
     if is_distinct && value.ty == intervals::PARTS {
         return unsupported(format!("`{expr}`, because intervals of the same length can look different"));
     }
@@ -1526,17 +1543,16 @@ fn text_of_rows(expr: &ast::Expr, function: &ast::Function, list: &ast::Function
         (Joins::JsonWithKeys, Some(other)) => (making_json::member(value.clone(), making_json::value(other, scope)?)?, ConstantText::new(b","), ResultOf::Json { is_object: true }),
         (Joins::Json, _) => (making_json::part(value.clone())?, ConstantText::new(b","), ResultOf::Json { is_object: false }),
         _ if value.is_composite() && is_distinct => {
-            let of = value.ty;
             value = structs::packed(value)?;
-            (lists::as_collected(value.clone()), ConstantText::new(b""), ResultOf::PackedItems(of))
+            (lists::as_collected(value.clone()), ConstantText::new(b""), ResultOf::PackedItems(ty))
         }
         _ if value.is_composite() => {
             let mut columns = value.clone().stored().into_iter().map(lists::as_collected);
             let first = columns.next().expect("that's whether it's there");
             more.extend(columns);
-            (first, ConstantText::new(b""), ResultOf::Items(value.ty))
+            (first, ConstantText::new(b""), ResultOf::Items(ty))
         }
-        _ => (lists::as_collected(value.clone()), ConstantText::new(b""), ResultOf::Items(value.ty)),
+        _ => (lists::as_collected(value.clone()), ConstantText::new(b""), ResultOf::Items(ty)),
     };
     let filter = function.filter.as_ref().map(|filter| passes(filter, scope)).transpose()?;
     let texts = [text].into_iter().chain(more).map(|text| only_if(filter.as_ref(), text));

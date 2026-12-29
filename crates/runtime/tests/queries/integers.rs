@@ -112,6 +112,74 @@ fn small_types_in_tables() {
     }
 }
 
+/// They are types of their own, also in lists, structs and files. The result of a calculation with two of them has the same type if all others agree on that.
+#[test]
+fn small_types() {
+    let directory = Directory::new("small-types");
+    let [path, other, ours, theirs] = ["t.parquet", "other.parquet", "ours.parquet", "theirs.parquet"].map(|name| directory.0.join(name));
+    let table = "SELECT x::SMALLINT AS s, x::TINYINT AS b, (x + 200)::UTINYINT AS u, (x + 60000)::USMALLINT AS w, (x + 4000000000)::UINTEGER AS i, x::INTEGER AS n, x::BIGINT AS g, DATE '2024-01-01' AS d,
+        [x::SMALLINT, NULL, 7::SMALLINT] AS l, [(x + 4000000000)::UINTEGER, 3::UINTEGER] AS li, {'a': x::SMALLINT, 'b': 'z', 'c': [x::TINYINT]} AS r, [{'a': x::SMALLINT, 'b': 1}] AS lr
+        FROM (SELECT nullif(range - 50, 0) AS x FROM range(101))";
+    duckdb(&format!("COPY ({table}) TO '{}';\nCOPY (SELECT 100000 AS s, 5::SMALLINT AS b, 7::UTINYINT AS u) TO '{}';\n", path.display(), other.display()));
+    let setup = format!("CREATE VIEW t AS SELECT * FROM read_parquet('{}');\n", path.display());
+    let mut engine = engine();
+    engine.add("t", engine.open(&[&path]).unwrap());
+
+    // The type is only written there where it's another one.
+    let lines: Vec<(&str, Option<&str>)> = include_str!("small_integers.sql").lines().filter(|line| !line.starts_with("--")).map(|line| line.split_once(" -- ").map_or((line, None), |(value, ty)| (value, Some(ty)))).collect();
+    let queries: Vec<String> = lines.iter().map(|(value, ty)| format!("SELECT {}, {value} FROM t", ty.map_or(format!("typeof({value})"), |ty| format!("'{ty}'")))).collect();
+    let mut wrong = vec![];
+    for ((value, _), expected) in lines.iter().zip(expected(&setup, &queries)) {
+        let sql = format!("SELECT typeof({value}), {value} FROM t");
+        let compare = || check(&sql, engine.query(&sql), &expected);
+        if let Err(error) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(compare)) {
+            wrong.push(format!("{value}: {}", error.downcast_ref::<String>().cloned().unwrap_or_default().chars().take(500).collect::<String>()));
+        }
+    }
+    assert!(wrong.is_empty(), "{} are wrong:\n{}", wrong.len(), wrong.join("\n"));
+
+    let one = |sql: &str| engine.query(sql).map(|result| result.rows.iter().next().unwrap().next().unwrap().map(|value| value.to_string()));
+    for sql in [
+        "32767::SMALLINT + 1::SMALLINT", "(-32768)::SMALLINT * (-1)::SMALLINT", "abs((-32768)::SMALLINT)", "-((-32768)::SMALLINT)", "100::TINYINT + 100::TINYINT", "16384::SMALLINT << 1::SMALLINT", "(-128)::TINYINT // (-1)::TINYINT",
+        "sum(s * 1000::SMALLINT)", "sum(b * b)", "[40000, 1]::SMALLINT[]", "{'a': 300}::STRUCT(a UTINYINT)", "max(b * 3::TINYINT)",
+    ] {
+        let result = one(&format!("SELECT {sql} FROM t"));
+        assert!(matches!(result, Err(Compiler(NoResult(_)))), "{sql}: {result:?}");
+    }
+    // Next to a larger one, and without a sign, there's more room.
+    for (sql, expected) in [
+        ("32767::SMALLINT + 1", "32768"), ("max(s * 1000)", "50000"), ("200::UTINYINT + 100::UTINYINT", "300"), ("1::UINTEGER - 2::UINTEGER", "-1"), ("-(5::UTINYINT)", "-5"), ("~5::UINTEGER", "-6"), ("sum(b * b::SMALLINT)", "85850"),
+        ("4294967295::UINTEGER + 1::UINTEGER", "4294967296"), ("127::TINYINT + 1::SMALLINT", "128"), ("max(b::SMALLINT * 3::TINYINT)", "150"),
+    ] {
+        assert_eq!(one(&format!("SELECT {sql} FROM t")).unwrap().as_deref(), Some(expected), "{sql}");
+    }
+
+    let described = |engine: &Engine, sql: &str| engine.query(sql).unwrap().rows.iter().map(|row| row.map(|value| value.unwrap().to_string()).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join(", ");
+    assert_eq!(described(&engine, "DESCRIBE SELECT s, s + s AS t, u, i, l, r FROM t"), "s SMALLINT, t SMALLINT, u UTINYINT, i UINTEGER, l SMALLINT[], r STRUCT(a SMALLINT, b VARCHAR, c TINYINT[])");
+    // If a column is larger in one of the files, it is in the table.
+    engine.add("two", engine.open(&[&path, &other]).unwrap());
+    assert_eq!(described(&engine, "SELECT typeof(max(s)), typeof(max(b)), typeof(min(u)), max(s), max(b), min(u) FROM two"), "INTEGER INTEGER UTINYINT 100000 50 7");
+
+    // Both write the same schema and the same bounds.
+    for version in ["v1", "v2"] {
+        let copy = |path: &std::path::Path| format!("COPY (SELECT * EXCLUDE d FROM t) TO '{}' (FORMAT parquet, PARQUET_VERSION {version})", path.display());
+        engine.query(&copy(&ours)).unwrap();
+        let [ours, theirs] = [&ours, &theirs].map(|path| {
+            let queries = [
+                // We only say more about integers if they are small.
+                format!("SELECT name, type, num_children, CASE WHEN converted_type NOT IN ('INT_32', 'INT_64') THEN converted_type END FROM parquet_schema('{}') OFFSET 1", path.display()),
+                format!("SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM '{}')", path.display()),
+                format!("SELECT path_in_schema, type, stats_min_value, stats_max_value, stats_null_count FROM parquet_metadata('{}')", path.display()),
+                format!("SELECT * FROM '{}'", path.display()),
+            ];
+            expected(&format!("{setup}{};\n", copy(&theirs)), &queries)
+        });
+        for (ours, theirs) in ours.iter().zip(&theirs) {
+            assert_eq!(ours, theirs, "{version}");
+        }
+    }
+}
+
 /// Those with 64 bits and no sign are stored as other numbers, so everything that isn't just about their order has to know that.
 #[test]
 fn unsigned_integers() {

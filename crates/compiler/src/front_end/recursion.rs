@@ -162,10 +162,12 @@ impl<'a> Recursion<'a> {
 
 /// The type for a column that has these ones in the first and in the second part. `None` if they are too different.
 ///
-/// The more often a decimal is added up, the more digits it has. That doesn't make it another type, as long as there are as many after the point.
+/// The more often a decimal is added up, the more digits it has. That doesn't make it another type, as long as there are as many after the point. A small integer becomes an
+/// `INTEGER` once something is added to it. As in PostgreSQL, the second part can also have a type that fits into the one of the first part.
 fn same_type(first: Type, next: Type) -> Option<Type> {
+    let common = types::common(first, next).ok();
     match (first, next) {
-        _ if first == next => Some(first),
+        _ if first.without_small() == next.without_small() || common == Some(first) => common,
         (Type::Decimal { digits, scale }, Type::Decimal { digits: other, scale: other_scale }) if scale == other_scale => {
             Some(if other <= digits { first } else { Type::Decimal { digits: digits.max(MOST_DIGITS), scale } })
         }

@@ -12,7 +12,7 @@
 //!
 //! The first of the expressions is true, or null if there's no struct. Then all others are null as well. That's what they are without a match in an outer join, too.
 
-use super::{Columns, Output, expression::{Scope, certain, constant_text, expression, integer}, intervals::check_key, lists, making_json, types, unsupported};
+use super::{Columns, Output, expression::{Scope, certain, constant_text, exact, integer}, intervals::check_key, lists, making_json, types, unsupported};
 use crate::{Comparison, Expr, ExprKind, StructFields, JsonFunction, Plan, Query, Result, SortKey, Type, UnsupportedColumn, json_values::{Form, Shape, Step}};
 use sqlparser::ast::{self, FunctionArg, FunctionArgExpr, FunctionArgOperator, FunctionArguments, Ident};
 
@@ -75,12 +75,12 @@ pub fn make(fields: Vec<(String, Expr)>) -> Result<Expr> {
 
 /// `{'a': 1, 'b': x}`
 pub fn literal(fields: &[ast::DictionaryField], scope: &mut dyn Scope) -> Result<Expr> {
-    make(fields.iter().map(|ast::DictionaryField { key, value }| Ok((key.value.clone(), expression(value, scope)?))).collect::<Result<_>>()?)
+    make(fields.iter().map(|ast::DictionaryField { key, value }| Ok((key.value.clone(), exact(value, scope)?))).collect::<Result<_>>()?)
 }
 
 /// `row(1, 'x')`, or `(1, 'x')`
 pub fn row(values: &[ast::Expr], scope: &mut dyn Scope) -> Result<Expr> {
-    make(values.iter().map(|value| Ok((String::new(), expression(value, scope)?))).collect::<Result<_>>()?)
+    make(values.iter().map(|value| Ok((String::new(), exact(value, scope)?))).collect::<Result<_>>()?)
 }
 
 /// A row of a table or a subquery, as in `SELECT t FROM t`.
@@ -107,17 +107,17 @@ fn named_arguments(expr: &ast::Expr, function: &ast::Function, others: usize, sc
     }
     let (first, named) = args.split_at(others);
     let value = |argument: &FunctionArg, scope: &mut dyn Scope| match argument {
-        FunctionArg::Unnamed(FunctionArgExpr::Expr(value)) => expression(value, scope),
+        FunctionArg::Unnamed(FunctionArgExpr::Expr(value)) => exact(value, scope),
         _ => unsupported(expr),
     };
     let first = first.iter().map(|argument| value(argument, scope)).collect::<Result<_>>()?;
     let named = named.iter().map(|argument| match argument {
         // `a => 1` means the same.
         FunctionArg::ExprNamed { name: ast::Expr::Identifier(name), arg: FunctionArgExpr::Expr(value), operator: FunctionArgOperator::RightArrow } => {
-            Ok((name.value.clone(), expression(value, scope)?))
+            Ok((name.value.clone(), exact(value, scope)?))
         }
         FunctionArg::Unnamed(FunctionArgExpr::Expr(ast::Expr::BinaryOp { left, op: ast::BinaryOperator::Assignment, right })) if let ast::Expr::Identifier(name) = &**left => {
-            Ok((name.value.clone(), expression(right, scope)?))
+            Ok((name.value.clone(), exact(right, scope)?))
         }
         _ => unsupported(format!("`{expr}`, because its fields need names, as in `a := 1`")),
     });
@@ -170,22 +170,22 @@ pub fn function(expr: &ast::Expr, name: &str, arguments: &[ast::Expr], scope: &m
         ("row", [_, ..]) => row(arguments, scope),
         ("named_struct", [_, ..]) if arguments.len().is_multiple_of(2) => {
             let field = |pair: &[ast::Expr]| match constant_text(&pair[0]) {
-                Some(name) => Ok((name, expression(&pair[1], scope)?)),
+                Some(name) => Ok((name, exact(&pair[1], scope)?)),
                 None => unsupported(format!("`{expr}`, because the names of fields have to be constants")),
             };
             arguments.chunks(2).map(field).collect::<Result<_>>().and_then(make)
         }
-        ("struct_extract" | "struct_extract_at" | "get_field", [value, field]) => expression(value, scope).and_then(|value| at(expr, argument(expr, value)?, field)),
-        ("struct_keys", [value]) => expression(value, scope).and_then(|value| {
+        ("struct_extract" | "struct_extract_at" | "get_field", [value, field]) => exact(value, scope).and_then(|value| at(expr, argument(expr, value)?, field)),
+        ("struct_keys", [value]) => exact(value, scope).and_then(|value| {
             let (is_there, fields) = taken_apart(argument(expr, value)?);
             let names = lists::make(fields.into_iter().map(|(name, _)| Expr::text(name.as_bytes())).collect())?;
             within(is_there, names)
         }),
-        ("struct_values", [value]) => expression(value, scope).and_then(|value| {
+        ("struct_values", [value]) => exact(value, scope).and_then(|value| {
             let (is_there, fields) = all_fields(argument(expr, value)?)?;
             within(is_there, make(fields.into_iter().map(|(_, value)| (String::new(), value)).collect())?)
         }),
-        ("struct_concat", [_, ..]) => arguments.iter().map(|value| all_fields(argument(expr, expression(value, scope)?)?)).collect::<Result<Vec<_>>>().and_then(|all| {
+        ("struct_concat", [_, ..]) => arguments.iter().map(|value| all_fields(argument(expr, exact(value, scope)?)?)).collect::<Result<Vec<_>>>().and_then(|all| {
             make(all.into_iter().flat_map(|(_, fields)| fields).collect())
         }),
         _ => return None,
@@ -431,6 +431,7 @@ pub fn extreme(largest: bool, left: Expr, right: Expr) -> Result<Expr> {
 
 /// The columns that decide about the order of a struct, one after the other. For a list of structs, those of all values would have to take turns, so it's a [text](lists::order_key).
 pub fn order_columns(value: Expr) -> Result<Vec<Expr>> {
+    let value = value.without_small();
     match value.ty {
         Type::Struct(_) => {
             let (is_there, fields) = all_fields(value)?;
@@ -498,8 +499,9 @@ impl Parts {
     /// What the functions are about, given the value.
     pub fn of(value: Expr, is_packed: bool) -> Result<(Vec<Expr>, Parts)> {
         let ty = value.ty;
+        let value = value.without_small();
         Ok(match value.is_composite() {
-            false => (vec![value], Parts::Itself),
+            false => (vec![value], if ty.is_composite() { Parts::Columns(ty) } else { Parts::Itself }),
             true if is_packed => (vec![packed(value)?], Parts::Packed(ty)),
             true => {
                 check(ty)?;

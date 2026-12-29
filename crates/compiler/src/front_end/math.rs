@@ -1,7 +1,7 @@
 //! Functions of numbers.
 
 use super::{
-    expression::{Scope, expression, first_true, whole_number},
+    expression::{Scope, exact, expression, first_true, whole_number},
     types::{self, calculation, either, long, unless},
 };
 use crate::{Arithmetic, Comparison, Expr, FloatFunction, Result, RowFunction, Type, math::Trigonometric};
@@ -34,7 +34,7 @@ pub fn function(expr: &ast::Expr, name: &str, arguments: &[ast::Expr], scope: &m
         ("degrees", [_]) => values(1).and_then(|mut values| types::times(values.remove(0), 180.0 / PI)),
         ("radians", [_]) => values(1).and_then(|mut values| types::times(values.remove(0), PI / 180.0)),
         ("pi", []) => Ok(types::float(PI, Type::Float64)),
-        ("mod", [_, _]) => of_two(values(2), |left, right| types::arithmetic(Arithmetic::Remainder, left, right)),
+        ("mod", [left, right]) => exact(left, scope).and_then(|left| types::arithmetic(Arithmetic::Remainder, left, exact(right, scope)?)),
         ("gcd" | "lcm", [left, right]) => {
             let numbers = whole_number(expr, left, scope).and_then(|left| Ok([left, whole_number(expr, right, scope)?]));
             numbers.and_then(if name == "gcd" { divisor } else { multiple })

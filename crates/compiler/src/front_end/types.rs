@@ -5,7 +5,7 @@ use super::{json, lists, unsupported, zones};
 use crate::{
     Arithmetic, Bounds, Column, Comparison, Error, Exact, Expr, ExprKind, FloatFunction, JsonFunction, Pad, Result, RowFunction, Stretches, Substring, TextFunction, TextList, Trim, Type, ZoneFunction, ZoneKind,
     calendar::DAY, converted as closest, float_order, floats::MOST_DIGITS,
-    from_float_order, json_values::Form, parse_text, plan::power_of_ten, text::{LONGEST_REPEATED, MOST_PADDED, cannot_convert, no_result},
+    from_float_order, json_values::Form, large::LARGEST, parse_text, plan::power_of_ten, text::{LONGEST_REPEATED, MOST_PADDED, cannot_convert, no_result},
 };
 use std::{cmp::Ordering, sync::Arc};
 
@@ -641,7 +641,8 @@ fn compare_units(op: Comparison, fine: Expr, coarse: Expr) -> Expr {
 /// The number divided by a power of 10. Rounds to the closest number, or to the one further away from 0 in the middle.
 fn without_digits(value: Expr, digits: u8) -> Expr {
     let number = |number: i64| Expr::constant(number, Type::Int64);
-    let calculate = |op, left: Expr, right: Expr| calculation(op, left, right, Type::Int64);
+    let ty = if value.ty.can_be_large() { Type::Decimal { digits: MAX_DIGITS, scale: 0 } } else { Type::Int64 };
+    let calculate = |op, left: Expr, right: Expr| calculation(op, left, right, ty);
     let (factor, limits) = (10i64.pow(digits as u32), value.ty.limits());
     if limits.max.checked_add(factor / 2).is_some() {
         // After moving it away from 0 by half of that, cutting off the digits is right.
@@ -767,6 +768,11 @@ fn compared(op: Comparison, value: Expr, number: i128) -> Expr {
     if let Some((value, start, end)) = without_rounding(&value, number) {
         return within(op, value, start, end);
     }
+    // A constant that doesn't fit is still right for a value that turns out to be larger as well.
+    if value.ty.can_be_large() && !is_inside(number) {
+        let constant = Expr::of_large_constant(number.clamp(-HUGE, HUGE), scale(value.ty));
+        return Expr::compare_large(op, value, constant);
+    }
     let ((op, number), ty) = (fit(op, number, value.ty), value.ty);
     Expr::compare(op, value, Expr::constant(number, ty))
 }
@@ -888,10 +894,11 @@ fn within(op: Comparison, value: Expr, start: i128, end: i128) -> Expr {
 /// which ones the same. This way, only whole numbers are compared, which can also be done with statistics.
 fn against_float(op: Comparison, value: Expr, constant: i64, float: Type) -> Expr {
     let from = value.ty;
-    against_growing(op, value.ordered(), constant, float, from, &|number| {
+    let compared = against_growing(op, value.clone().ordered(), constant, float, from, &|number| {
         let value = if from.is_float() { from_float_order(number, from.stored()) } else { number };
         closest(value, from, float).expect("every number has a closest float")
-    })
+    });
+    compared.unwrap_or_else(|| Expr::compare(op, converted_float(value, float).float_order(), Expr::constant(constant, float).float_order()))
 }
 
 /// The same for such a value that's multiplied with a positive number or divided by one, such as `extract(epoch FROM t) < 1700000000` or `x / 10 > 5`.
@@ -902,19 +909,20 @@ fn against_scaled(op: Comparison, value: &Expr, number: i64) -> Option<Expr> {
     let one = float_order(closest(1, Type::Int32, float)?, float.stored());
     // Far away from what could make all results 0 or infinite.
     let is_usual = factor > 0 && (float_order(factor, float.stored()) - one).unsigned_abs() < one as u64 / 2;
-    (is_usual && !from.is_float()).then(|| {
-        against_growing(op, (**inner).clone(), number, float, from, &|number| arithmetic.apply_to_floats(closest(number, from, float).expect("every number has a closest float"), factor, float.stored()))
-    })
+    let of = |number| arithmetic.apply_to_floats(closest(number, from, float).expect("every number has a closest float"), factor, float.stored());
+    if is_usual && !from.is_float() { against_growing(op, (**inner).clone(), number, float, from, &of) } else { None }
 }
 
-/// The same for anything that makes floats from the numbers of a type, where a larger number never has a smaller float.
-fn against_growing(op: Comparison, number: Expr, constant: i64, float: Type, from: Type, of: &dyn Fn(i64) -> i64) -> Expr {
+/// The same for anything that makes floats from the numbers of a type, where a larger number never has a smaller float. `None` if only numbers with more than 64 bits could reach
+/// the constant, and the type has some.
+fn against_growing(op: Comparison, number: Expr, constant: i64, float: Type, from: Type, of: &dyn Fn(i64) -> i64) -> Option<Expr> {
     let order = |number: i64| float_order(of(number), float.stored());
     let constant = float_order(constant, float.stored());
     let all = Column::widest(from);
     // The first number that's at least the constant, and the first larger one.
     let (start, end) = (first(all, &|number| order(number) < constant), first(all, &|number| order(number) <= constant));
-    within(op, number, start, end)
+    let is_known = !from.can_be_large() || [start, end].into_iter().all(is_inside);
+    is_known.then(|| within(op, number, start, end))
 }
 
 /// A constant. Infinity if it's too large.
@@ -1305,8 +1313,13 @@ fn to_scale(op: Comparison, number: i128, from: u8, to: u8) -> (Comparison, i128
     divided(op, number, 10i128.pow((from - to) as u32))
 }
 
-/// Further away than any number, also after moving some constants.
-const HUGE: i128 = 1 << 120;
+/// Further away than any number, also after moving some constants, and than any [large decimal](crate::large).
+const HUGE: i128 = LARGEST + 1;
+
+/// Whether there are numbers with 64 bits on both sides of it.
+fn is_inside(number: i128) -> bool {
+    i64::MIN as i128 + 1 <= number && number < i64::MAX as i128
+}
 
 /// These hold for no number, and for all of them. Not for null.
 const NEVER: (Comparison, i128) = (Comparison::Lt, -HUGE);
@@ -1379,10 +1392,12 @@ fn fit(op: Comparison, constant: i128, ty: Type) -> (Comparison, i64) {
 pub fn one_of(value: Expr, constants: &[(i128, u8)]) -> Result<Expr> {
     let equal = |&(number, after): &(i128, u8)| {
         let (op, number) = to_scale(Comparison::Eq, number, after, scale(value.ty));
-        (op == Comparison::Eq).then(|| number.try_into().ok()).flatten()
+        (op == Comparison::Eq).then_some(number)
     };
-    let list = constants.iter().filter_map(equal).collect();
-    Ok(one_of_numbers(value, list))
+    let (small, large): (Vec<i128>, Vec<i128>) = constants.iter().filter_map(equal).partition(|number| i64::try_from(*number).is_ok());
+    let is_small = one_of_numbers(value.clone(), small.into_iter().map(|number| number as i64).collect());
+    let large = if value.ty.can_be_large() { large } else { vec![] };
+    Ok(large.into_iter().map(|number| compared(Comparison::Eq, value.clone(), number)).fold(is_small, Expr::or))
 }
 
 /// The same for numbers as they are stored.

@@ -15,7 +15,7 @@ use crate::{Arithmetic, Type};
 use std::fmt;
 
 /// Decimals have at most 38 digits.
-const LARGEST: i128 = 10i128.pow(38) - 1;
+pub const LARGEST: i128 = 10i128.pow(38) - 1;
 
 /// What's calculated from one or two decimals, of which some have 64 bits. It's a [function of a row](crate::RowFunction), and the large ones come first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

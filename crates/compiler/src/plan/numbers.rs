@@ -1,7 +1,7 @@
 //! Calculations and comparisons with numbers, and the ranges of their results.
 
-use super::ColumnType;
-use crate::{TextRange, math};
+use super::{ColumnType, Type};
+use crate::{TextRange, large::LARGEST, math};
 use backend::floats::{narrowed, or_nan32, or_nan64, remainder, widened};
 use std::sync::Arc;
 
@@ -28,11 +28,15 @@ pub const NO_RESULT: i128 = i128::MAX;
 impl Arithmetic {
     /// The exact result.
     pub fn apply(self, left: i64, right: i64) -> i128 {
-        let (left, right) = (left as i128, right as i128);
+        self.apply_to_large(left as i128, right as i128)
+    }
+
+    /// The same for larger numbers. If the result doesn't fit, it's the last one in that direction.
+    pub fn apply_to_large(self, left: i128, right: i128) -> i128 {
         match self {
-            Arithmetic::Add => left + right,
-            Arithmetic::Subtract => left - right,
-            Arithmetic::Multiply => left * right,
+            Arithmetic::Add => left.saturating_add(right),
+            Arithmetic::Subtract => left.saturating_sub(right),
+            Arithmetic::Multiply => left.saturating_mul(right),
             Arithmetic::Divide => left.checked_div(right).unwrap_or(NO_RESULT),
             Arithmetic::Remainder => left.checked_rem(right).unwrap_or(NO_RESULT),
             Arithmetic::Floor => left.div_euclid(right),
@@ -70,25 +74,27 @@ impl Arithmetic {
     }
 
     /// All results, including [`NO_RESULT`] if the right side can be 0.
-    pub fn range(self, left: Bounds, right: Bounds) -> Exact {
+    pub fn range(self, left: impl Into<Exact>, right: impl Into<Exact>) -> Exact {
+        let (left, right) = (left.into(), right.into());
         let results = self.results(left, right);
         if self.divides() && right.contains(0) { Exact { max: NO_RESULT, ..results } } else { results }
     }
 
     /// The same without that.
-    pub fn results(self, left: Bounds, right: Bounds) -> Exact {
+    pub fn results(self, left: impl Into<Exact>, right: impl Into<Exact>) -> Exact {
+        let (left, right) = (left.into(), right.into());
         if self == Arithmetic::Remainder {
             let largest = right.min.unsigned_abs().max(right.max.unsigned_abs()).saturating_sub(1) as i128;
-            return Exact { min: (left.min as i128).clamp(-largest, 0), max: (left.max as i128).clamp(0, largest) };
+            return Exact { min: left.min.clamp(-largest, 0), max: left.max.clamp(0, largest) };
         }
-        if self == Arithmetic::Modulo && Arithmetic::Floor.apply(left.min, right.min) != Arithmetic::Floor.apply(left.max, right.min) {
-            return Exact { min: 0, max: right.min as i128 - 1 };
+        if self == Arithmetic::Modulo && Arithmetic::Floor.apply_to_large(left.min, right.min) != Arithmetic::Floor.apply_to_large(left.max, right.min) {
+            return Exact { min: 0, max: right.min - 1 };
         }
         // The largest results of a division come from the divisors that are the closest to 0.
         let smallest = [-1, 1].into_iter().filter(|_| self == Arithmetic::Divide);
-        let is_possible = |side: &i64| right.contains(*side as i128) && !(self == Arithmetic::Divide && *side == 0);
+        let is_possible = |side: &i128| right.contains(*side) && !(self == Arithmetic::Divide && *side == 0);
         let ends = [right.min, right.max].into_iter().chain(smallest).filter(is_possible);
-        let results = ends.flat_map(|right| [left.min, left.max].map(|left| self.apply(left, right)));
+        let results = ends.flat_map(|right| [left.min, left.max].map(|left| self.apply_to_large(left, right)));
         let range = results.fold(None, |range: Option<Exact>, result| {
             let Exact { min, max } = range.unwrap_or(Exact { min: result, max: result });
             Some(Exact { min: min.min(result), max: max.max(result) })
@@ -111,6 +117,10 @@ impl From<Bounds> for Exact {
 }
 
 impl Exact {
+    pub fn contains(self, value: i128) -> bool {
+        (self.min..=self.max).contains(&value)
+    }
+
     pub fn fits(self, limits: Bounds) -> bool {
         limits.contains(self.min) && limits.contains(self.max)
     }
@@ -128,7 +138,8 @@ impl Exact {
     }
 }
 
-/// What's known about a value: it's between `min` and `max`, unless it's null.
+/// What's known about a value: it's between `min` and `max`, unless it's null. If it's a decimal that [can become large](Type::can_be_large), the first and the last number with 64
+/// bits also stand for everything beyond them, see [`Bounds::of`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Bounds {
     pub min: i64,
@@ -150,6 +161,15 @@ impl Bounds {
 
     pub fn constant(value: i64) -> Bounds {
         Bounds::new(value, value)
+    }
+
+    /// All numbers that a value of this type can have.
+    pub fn of(self, ty: Type) -> Exact {
+        let Exact { min, max } = self.into();
+        if !ty.can_be_large() {
+            return Exact { min, max };
+        }
+        Exact { min: if self.min == i64::MIN { -LARGEST } else { min }, max: if self.max == i64::MAX { LARGEST } else { max } }
     }
 
     pub fn contains(self, value: i128) -> bool {
@@ -189,7 +209,7 @@ impl Comparison {
         }
     }
 
-    pub(super) fn bounds(self, left: Bounds, right: Bounds) -> Bounds {
+    pub(super) fn bounds(self, left: Exact, right: Exact) -> Bounds {
         match self {
             Comparison::Eq => Bounds::boolean(left.min == right.max && left.max == right.min, left.min <= right.max && right.min <= left.max),
             Comparison::Lt => Bounds::boolean(left.max < right.min, left.min < right.max),

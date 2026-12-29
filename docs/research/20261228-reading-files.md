@@ -191,7 +191,7 @@ In the fourth one, all files are opened, but only one is read. On S3, opening th
 
 ## When memory runs out: other engines
 
-For spilling to disk later. DuckDB 2.0.1 and DataFusion 56.0.0 had 300 MB of memory for 20M rows with two columns:
+For [spilling to disk](../workdocs/spilling.md) later. DuckDB 2.0.1 and DataFusion 56.0.0 had 300 MB of memory for 20M rows with two columns:
 
 | | DuckDB | DataFusion |
 |---|---|---|
@@ -200,6 +200,8 @@ For spilling to disk later. DuckDB 2.0.1 and DataFusion 56.0.0 had 300 MB of mem
 | Hash join with itself | Works, 643 MB on disk | Fails. A sort-merge join works, but has to be turned on |
 
 DuckDB has a limit of 80% of the machine's memory by default, so it spills without any settings. DataFusion's command line tool has none.
+
+**How fast the disk of the Linux machine is** (measured on 2026-12-29, with 2 GB): 132 MB/s for writing directly, and 98 for reading, also with four threads at once. Through the page cache, writing 1 GB took 0.2 s, but 2 GB with `fsync` took 22 s.
 
 ## Open questions
 

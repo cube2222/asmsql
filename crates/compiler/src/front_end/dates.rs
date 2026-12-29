@@ -97,7 +97,8 @@ impl Interval {
             return Interval::of_iso(text);
         }
         let mut sum = Interval::default();
-        let mut words = words(text).into_iter().peekable();
+        let words = words(text);
+        let mut words = words.iter().map(String::as_str).peekable();
         words.peek()?;
         while let Some(word) = words.next() {
             let next = match word {
@@ -208,9 +209,17 @@ impl Interval {
 }
 
 /// The words of a text, where a unit can also come right after its number, and a number right after the unit before. There can be commas in between.
-fn words(text: &str) -> Vec<&str> {
-    let words = text.split(|char: char| char.is_whitespace() || char == ',').filter(|word| !word.is_empty());
-    words.flat_map(|word| word.as_bytes().chunk_by(|a, b| a.is_ascii_alphabetic() == b.is_ascii_alphabetic())).map(|part| str::from_utf8(part).unwrap_or("?")).collect()
+fn words(text: &str) -> Vec<String> {
+    let mut words: Vec<String> = vec![];
+    for word in text.split(|char: char| char.is_whitespace() || char == ',').filter(|word| !word.is_empty()) {
+        match words.last_mut() {
+            // In `1 month - 1 day`, the sign belongs to what comes after it.
+            Some(sign) if ["+", "-"].contains(&&sign[..]) && word.starts_with(|char: char| char.is_ascii_digit()) => sign.push_str(word),
+            _ => words.push(word.into()),
+        }
+    }
+    let parts = |word: String| word.as_bytes().chunk_by(|a, b| a.is_ascii_alphabetic() == b.is_ascii_alphabetic()).map(|part| String::from_utf8_lossy(part).into_owned()).collect::<Vec<_>>();
+    words.into_iter().flat_map(parts).collect()
 }
 
 /// A number without its point, and how many digits come after it.

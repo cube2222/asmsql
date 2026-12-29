@@ -410,7 +410,16 @@ pub fn truncated(value: Expr, places: i32) -> Result<Expr> {
     if ty.is_float() && places == 0 {
         return Ok(of_float(FloatFunction::Truncate, value));
     }
-    let Some((total, scale)) = digits(ty) else { return unsupported(format!("`trunc` of {ty}{}", if ty.is_float() { " to some digits" } else { "" })) };
+    if ty.is_float() && places.abs() <= MOST_DIGITS {
+        // As in DuckDB, so 0.29 has 0.28 left, because 0.29 * 100 is a bit less than 29. Large numbers have nothing after the point.
+        let factor = float(10f64.powi(places.abs()), ty);
+        let (there, back) = if places > 0 { (Arithmetic::Multiply, Arithmetic::Divide) } else { (Arithmetic::Divide, Arithmetic::Multiply) };
+        let units = of_float(FloatFunction::Truncate, float_calculation(there, value.clone(), factor.clone()));
+        let is_large = compare(Comparison::Ge, absolute(value.clone())?, float(1e18, ty))?;
+        let cut = float_calculation(back, units, factor);
+        return Ok(if places > 0 { either(is_large, value, cut) } else { cut });
+    }
+    let Some((total, scale)) = digits(ty) else { return unsupported(format!("`trunc` of {ty}{}", if ty.is_float() { " to so many digits" } else { "" })) };
     let kept = places.max(0) as u8;
     match scale as i32 - places {
         ..=0 => Ok(value),

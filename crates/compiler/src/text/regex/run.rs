@@ -190,18 +190,17 @@ impl Interpreter {
 /// Whether something that isn't a character is at a place in a string.
 pub(super) fn is_at(text: &[u8], pos: usize, place: Place) -> bool {
     let is_word = |at: usize| at < text.len() && WORD.contains(char_at(text, at).0);
-    let is_word_end = || {
-        // Where the character before it starts.
-        let before = (0..pos).rev().find(|at| text[*at] & 0xc0 != 0x80);
-        before.is_some_and(is_word) != is_word(pos)
-    };
+    // Where the character before it starts.
+    let is_after_word = || (0..pos).rev().find(|at| text[*at] & 0xc0 != 0x80).is_some_and(is_word);
     match place {
         Place::Start => pos == 0,
         Place::End => pos == text.len(),
         Place::LineStart => pos == 0 || text[pos - 1] == b'\n',
         Place::LineEnd => pos == text.len() || text[pos] == b'\n',
-        Place::WordEnd => is_word_end(),
-        Place::NotWordEnd => !is_word_end(),
+        Place::WordEnd => is_after_word() != is_word(pos),
+        Place::NotWordEnd => is_after_word() == is_word(pos),
+        Place::BeforeWord => !is_after_word() && is_word(pos),
+        Place::AfterWord => is_after_word() && !is_word(pos),
     }
 }
 

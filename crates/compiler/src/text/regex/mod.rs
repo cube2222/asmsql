@@ -72,7 +72,7 @@ impl Version {
         let needs = generate::Needs::new(&program, has_bitmap);
         let sets = program.insts.iter().filter_map(|inst| match inst {
             Inst::Set { set, .. } | Inst::Run { set, .. } => Some(set),
-            Inst::At { place: Place::WordEnd | Place::NotWordEnd, .. } if has_words => Some(&*WORD),
+            Inst::At { place, .. } if has_words && place.is_about_words() => Some(&*WORD),
             _ => None,
         });
         let mut tables: Vec<(Set, Table)> = vec![];

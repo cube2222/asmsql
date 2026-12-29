@@ -52,6 +52,7 @@ mod orders;
 mod pairs;
 mod parquet;
 mod parquet_writer;
+mod parts;
 mod periods;
 mod quantiles;
 mod random_columns;

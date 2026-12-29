@@ -215,7 +215,8 @@ fn widen(part: i64, how: Merge) -> i128 {
 /// The opposite.
 fn narrow(total: i128, how: Merge) -> i64 {
     match how {
-        Merge::Same | Merge::Add | Merge::Sketch | Merge::Spread { .. } | Merge::OfSpread => total.try_into().expect("even the largest sum has a small high half"),
+        // Even the largest sum has a small high half, unless a file is wrong about how large its values are. Then the sum is wrong as well.
+        Merge::Same | Merge::Add | Merge::Sketch | Merge::Spread { .. } | Merge::OfSpread => total as i64,
         Merge::Max | Merge::AddFloats | Merge::MultiplyFloats | Merge::Or | Merge::Xor => total as u64 as i64,
         // They are taken over from the texts.
         Merge::Text { .. } | Merge::Pieces | Merge::Rest => 0,

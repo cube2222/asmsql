@@ -7,6 +7,7 @@ mod index;
 mod lists;
 mod metadata;
 mod pages;
+pub mod parts;
 mod present;
 mod runs;
 mod search;
@@ -34,6 +35,7 @@ use column::{Buffers as ColumnBuffers, ColumnReader};
 use compiler::{BestFirst, ColumnBatch, ColumnType, Condition, Conversion, ExtremeColumn, FirstKey, PipelineColumn, ROWS_PER_STEP, Scan, StructFields, UnsupportedColumn, grouped, lists::{ConstantItem, Needs, values_of}};
 use content::{PADDING, PageBuffer};
 use index::{GAP, Loaded, OfColumn, PageFilter, Stretch};
+use parts::{Opening, Part, Sharing, Work};
 use lists::{ListBuffers, ListReader, Values};
 use metadata::{ColumnContent, FileColumn, HasLevels, Leaf, Metadata, Nesting, Page, Physical, Piece, Presence, RowGroup, TAIL, footer_len};
 use futures_util::{FutureExt, StreamExt, future, stream::{self, Stream}};
@@ -42,7 +44,7 @@ pub use runs::bits_at;
 use runs::Definition;
 use search::Searches;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
     fmt,
     ops::Range,
     ptr::null,
@@ -151,6 +153,8 @@ pub struct ParquetTable {
     known: Arc<HashSet<(usize, usize)>>,
     /// The size of all files that are kept in memory.
     in_memory: usize,
+    /// See [`PartOptions::rows`].
+    rows_of_part: usize,
 }
 
 struct TableColumn {
@@ -305,19 +309,22 @@ fn in_all_files(name: &str, files: &[Option<&FileColumn>], outside: usize, zone:
     }
 }
 
-/// A row group.
+/// A row group, or some parts of it.
+#[derive(Clone)]
 pub struct Morsel {
-    /// See [`Fetch::number`].
+    /// The number of its first part, see [`Fetch::number`].
     number: usize,
-    /// The number that its row group has among all of the table, also those that are skipped.
+    /// The number that this one has among all parts of the table, also those that are skipped.
     place: usize,
     file: usize,
     row_group: usize,
+    /// If only some parts are left, and everything about them is known.
+    parts: Option<VecDeque<Part>>,
     /// If that's known already, the only rows that are needed.
     places: Option<Vec<Stretch>>,
     is_sample: bool,
     /// What was fetched of each column of the file, unless that's all of them.
-    fetched: Option<Vec<OfColumn>>,
+    fetched: Option<Arc<Vec<OfColumn>>>,
     /// See [`Fetch::least`].
     least: Vec<Start>,
     /// Whether none of its rows can pass, and it has no data. It still has its number, because others may wait for that.
@@ -373,7 +380,7 @@ impl ParquetTable {
 
     /// Opens files while others are still being searched for. Small files may take the given number of
     /// bytes in memory. The table has the rows in the order in which the files were found, or in the order of their names. Its moments are shown in this zone.
-    pub(crate) async fn open(mut found: UnboundedReceiver<Arc<dyn Storage>>, by_name: bool, folders: Option<Folders>, memory: usize, zone: Zone) -> Result<Self> {
+    pub(crate) async fn open(mut found: UnboundedReceiver<Arc<dyn Storage>>, by_name: bool, folders: Option<Folders>, memory: usize, zone: Zone, rows_of_part: usize) -> Result<Self> {
         let left = Arc::new(AtomicUsize::new(memory));
         // Dropping this stops opening the others, if one fails.
         let mut opening = JoinSet::new();
@@ -413,7 +420,9 @@ impl ParquetTable {
         let of_files: Vec<String> = files.iter().map(|file| file.storage.name()).collect();
         let file_columns = FileColumns::new(columns.len(), names.iter().map(|name| &name[..]), &unsupported, folders, &of_files);
         let in_memory = memory - left.load(Relaxed);
-        Ok(ParquetTable { files: Arc::new(files), columns: Arc::new(columns), names, composite, unsupported, file_columns, known: Default::default(), in_memory })
+        let row_groups: Vec<usize> = files.iter().flat_map(|file| &file.metadata.row_groups).map(|group| group.rows).collect();
+        let rows_of_part = parts::rows_of_part(&row_groups, rows_of_part);
+        Ok(ParquetTable { files: Arc::new(files), columns: Arc::new(columns), names, composite, unsupported, file_columns, known: Default::default(), in_memory, rows_of_part })
     }
 
     /// How much memory the table takes while nothing is read from it.
@@ -512,13 +521,20 @@ impl ParquetTable {
         let (mut morsels, stored) = (vec![], self.stored_columns(&scan.columns));
         // Nobody knows where the first of these rows are.
         let enough = scan.enough.filter(|_| chosen.is_none());
-        for (place, file, row_group) in self.needed_for(scan, enough).filter(|(place, ..)| chosen.is_none_or(|chosen| chosen.has_any(*place))) {
+        let mut next = 0;
+        for (place, file, row_group) in self.needed_for(scan, enough) {
             let ParquetFile { storage, metadata } = &self.files[file];
+            let rows = metadata.row_groups[row_group].rows;
+            let count = self.parts_of(&metadata.row_groups[row_group]);
+            if chosen.is_some_and(|chosen| !chosen.has_any(place..place + count)) {
+                continue;
+            }
             let ranges = self.leaves(&stored, file).0.into_iter().map(|leaf| metadata.row_groups[row_group].range(leaf)).collect();
-            let number = if scan.finds_places { place } else { morsels.len() };
+            let number = if scan.finds_places { place } else { next };
+            next += count;
             let fetch = Fetch { number, file: storage.clone(), ranges, padding: PADDING, least: vec![] };
-            let places = chosen.map(|chosen| chosen.stretches(place, metadata.row_groups[row_group].rows).map(Stretch::from).collect());
-            morsels.push((Morsel { number, place, file, row_group, places, is_sample: false, fetched: None, least: vec![], is_ruled_out: false }, fetch));
+            let places = chosen.map(|chosen| chosen.stretches(place..place + count, rows).map(Stretch::from).collect());
+            morsels.push((Morsel { number, place, file, row_group, parts: None, places, is_sample: false, fetched: None, least: vec![], is_ruled_out: false }, fetch));
         }
         morsels
     }
@@ -604,7 +620,7 @@ impl ParquetTable {
         let less = Fetch { ranges, least: fetch.least.clone(), file, ..*fetch };
         if less.bytes() < before {
             skipping.unread.fetch_add(before - less.bytes(), Relaxed);
-            (*fetch, morsel.fetched) = (less, Some(columns));
+            (*fetch, morsel.fetched) = (less, Some(Arc::new(columns)));
         }
         !rows.is_empty()
     }
@@ -637,12 +653,20 @@ impl ParquetTable {
         let bytes: u64 = morsels.iter().flat_map(|(_, fetch)| &fetch.ranges).map(|range| range.end - range.start).sum();
         let (columns, more) = (self.stored_columns(&scan.columns).len(), self.files.len() - 1);
         let files = if more > 0 { format!(" and {} more files", grouped(more)) } else { String::new() };
-        format!("  reading {}{files}: {} of {} row groups, {columns} of {} columns, {:.1} MB", self.files[0].storage.name(), grouped(morsels.len()), grouped(self.sizes().count()), self.columns.len(), bytes as f64 / 1e6)
+        format!("  reading {}{files}: {} of {} row groups, {columns} of {} columns, {:.1} MB", self.files[0].storage.name(), grouped(morsels.len()), grouped(self.row_groups().count()), self.columns.len(), bytes as f64 / 1e6)
     }
 
-    /// How many rows each row group of the table has.
+    /// How many rows each part of the table has.
     pub(crate) fn sizes(&self) -> impl Iterator<Item = usize> {
-        self.files.iter().flat_map(|file| &file.metadata.row_groups).map(|group| group.rows)
+        self.row_groups().flat_map(|group| (0..group.rows).step_by(self.rows_of_part).map(|start| (group.rows - start).min(self.rows_of_part)))
+    }
+
+    fn parts_of(&self, group: &RowGroup) -> usize {
+        group.rows.div_ceil(self.rows_of_part)
+    }
+
+    fn row_groups(&self) -> impl Iterator<Item = &RowGroup> {
+        self.files.iter().flat_map(|file| &file.metadata.row_groups)
     }
 
     /// The row groups for that, each with the number of its file.
@@ -650,12 +674,17 @@ impl ParquetTable {
         self.needed_for(scan, scan.enough).map(|(_, file, group)| (file, group))
     }
 
-    /// The same if this many rows are enough. The first number is the one that a row group has among those of all files.
+    /// The same if this many rows are enough. The first number is the one that the first part of a row group has among those of all files.
     fn needed_for(&self, scan: &Scan, enough: Option<usize>) -> impl Iterator<Item = (usize, usize, usize)> {
         let Scan { conditions, text_conditions, key_conditions, text_key_conditions, .. } = scan;
         let needed_files = self.file_columns.needed_files(scan);
         let groups = self.files.iter().enumerate().flat_map(|(i, file)| file.metadata.row_groups.iter().enumerate().map(move |(number, group)| (i, number, group)));
-        let groups = groups.enumerate();
+        let mut next = 0;
+        let groups = groups.map(move |found| {
+            let first = next;
+            next += self.parts_of(found.2);
+            (first, found)
+        });
         let mut rows = 0;
         let has_enough = move |group: &RowGroup| {
             let has_enough = enough.is_some_and(|enough| rows >= enough);
@@ -757,61 +786,134 @@ impl ParquetTable {
         Bound::of_enough(largest, needed, descending)
     }
 
+    /// Passes the needed rows of a morsel on. `sharing` can give parts of them to other threads.
     pub(crate) fn run(
         &self,
-        morsel: Morsel,
-        chosen: Option<&ChosenRows>,
-        Skipping { searches, pages: page_filter, .. }: &Skipping,
+        mut morsel: Morsel,
         data: &Fetched,
-        columns: &TextKernels,
+        Reading { chosen, skipping, columns, stop }: &Reading,
         buffers: &mut Vec<Buffers>,
         memory: &ReadMemory,
         sink: &mut impl Sink,
-        stop: &Stop,
+        sharing: &Sharing,
     ) -> Result<()> {
-        let is_done = || stop.is_stopped() || !stop.needs(morsel.number) || !stop.is_needed(&morsel.least);
-        if is_done() {
+        if stop.is_stopped() || !stop.needs(morsel.number) || !stop.is_needed(&morsel.least) {
             return Ok(());
         }
-        let leave_out = |sink: &mut _| {
-            Sink::start_morsel(sink, morsel.number);
-            Sink::end_morsel(sink);
-        };
-        if morsel.is_ruled_out {
-            leave_out(sink);
-            return Ok(());
-        }
-        let file = &self.files[morsel.file];
-        let row_group = &file.metadata.row_groups[morsel.row_group];
-        let read = |range: &Range<u64>| file.storage.cached(range.clone(), 0);
-        let selected = match morsel.places {
-            Some(places) => Some(places),
-            None => page_filter.as_ref().and_then(|pages| pages.select(self, morsel.file, row_group, stop, read)),
-        };
-        let stretches = selected.unwrap_or_else(|| vec![Stretch::from(0..row_group.rows)]);
-        if stretches.is_empty() {
-            leave_out(sink);
-            return Ok(());
-        }
+        let row_group = &self.files[morsel.file].metadata.row_groups[morsel.row_group];
+        let count = self.parts_of(row_group);
         let wanted = self.stored_columns(columns.columns);
         buffers.resize_with(wanted.len(), Buffers::default);
-        let (leaves, places) = self.leaves(&wanted, morsel.file);
-        let pieces = |range: usize| morsel.fetched.as_ref().map_or_else(|| vec![Piece::Pages { data: &data.ranges[range], starts: None }], |fetched| fetched[range].pieces(&data.ranges));
-        // Before anything is read, their dictionaries may say that it isn't necessary.
-        let mut searched: BTreeMap<usize, Vec<Page>> = BTreeMap::new();
-        for (((number, _), range), buffers) in wanted.iter().zip(&places).zip(&mut *buffers) {
-            let Some(searches) = searches.as_ref().filter(|searches| searches.is_about(*number)) else { continue };
+        let mut searched = BTreeMap::new();
+        let parts = match morsel.parts.take() {
+            Some(parts) => Some(parts),
+            None if morsel.is_ruled_out => None,
+            None => {
+                let filter = skipping.pages.as_deref();
+                let read = |range: &Range<u64>| self.files[morsel.file].storage.cached(range.clone(), 0);
+                let selected = morsel.places.take().or_else(|| filter?.select(self, morsel.file, row_group, stop, read));
+                let stretches = selected.unwrap_or_else(|| vec![Stretch::from(0..row_group.rows)]);
+                let is_needed = !stretches.is_empty() && !self.is_ruled_out_by_dictionary(&morsel, skipping, data, &wanted, buffers, memory, &mut searched)?;
+                is_needed.then(|| parts::split(stretches, count, self.rows_of_part, filter))
+            }
+        };
+        let Some(parts) = parts else {
+            // Others may wait for these numbers.
+            for number in morsel.number..morsel.number + count {
+                sink.start_morsel(number);
+                sink.end_morsel();
+            }
+            return Ok(());
+        };
+        let mut chosen = chosen.map(|chosen| chosen.of_morsels(morsel.place..morsel.place + count, columns.columns));
+        let mut work = Work::new(parts, count);
+        // Usually, the parts are in order, and this only happens once.
+        while !work.parts.is_empty() {
+            let mut batch = self.readers(&morsel, data, columns, &wanted, buffers, memory, std::mem::take(&mut searched))?;
+            let mut next = 0;
+            while let Some(part) = work.next(next) {
+                next = part.number + 1;
+                let is_done = || stop.is_stopped() || !stop.needs(morsel.number + part.number) || !stop.is_needed(&morsel.least);
+                if is_done() {
+                    continue;
+                }
+                sink.start_morsel(morsel.number + part.number);
+                for Stretch { rows: all, least } in part.stretches {
+                    for start in all.clone().step_by(BATCH) {
+                        if is_done() || !stop.is_needed(&least) {
+                            break;
+                        }
+                        let rows = BATCH.min(all.end - start);
+                        batch.start(start, rows);
+                        match &mut chosen {
+                            Some(chosen) => unsafe { chosen.batch(start..start + rows, &mut batch, sink)? },
+                            None => unsafe { sink.batch(&mut batch, rows)? },
+                        }
+                        sharing.share(&mut work, rows, || self.opening(&morsel, data, &wanted, memory), |given| Morsel { parts: Some(given), ..morsel.clone() })?;
+                    }
+                }
+                sink.end_morsel();
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the dictionary of a column doesn't have any of the values that a query looks for. The pages of the columns that were asked are kept in `searched`, because their
+    /// dictionary is decompressed now.
+    fn is_ruled_out_by_dictionary<'d>(
+        &self,
+        morsel: &'d Morsel,
+        skipping: &Skipping,
+        data: &'d Fetched,
+        wanted: &[(usize, Vec<usize>)],
+        buffers: &mut [Buffers],
+        memory: &ReadMemory,
+        searched: &mut BTreeMap<usize, Vec<Page<'d>>>,
+    ) -> Result<bool> {
+        let Some(searches) = &skipping.searches else { return Ok(false) };
+        let file = &self.files[morsel.file];
+        let row_group = &file.metadata.row_groups[morsel.row_group];
+        let (leaves, places) = self.leaves(wanted, morsel.file);
+        for (((number, _), range), buffers) in wanted.iter().zip(&places).zip(buffers).filter(|(((number, _), _), _)| searches.is_about(*number)) {
             let column = &self.columns[*number];
             let InFile::Values { physical, conversion, level, nesting: None, .. } = &column.files[morsel.file] else { continue };
             let has = HasLevels { repetition: false, definition: *level > 0 };
             let place = Place { file, column };
-            let mut pages = reading(|| place.to_string(), || row_group.pages(leaves[*range], has, pieces(*range), &mut buffers.pages, memory))?;
+            let mut pages = reading(|| place.to_string(), || row_group.pages(leaves[*range], has, morsel.pieces(*range, data), &mut buffers.pages, memory))?;
             if reading(|| place.to_string(), || Ok(searches.rules_out(*number, (*physical, *conversion), &mut pages, &mut buffers.dictionary, memory)))? {
-                leave_out(sink);
-                return Ok(());
+                return Ok(true);
             }
             searched.insert(*number, pages);
         }
+        Ok(false)
+    }
+
+    /// See [`Opening`].
+    fn opening(&self, morsel: &Morsel, data: &Fetched, wanted: &[(usize, Vec<usize>)], memory: &ReadMemory) -> Result<Opening> {
+        let file = &self.files[morsel.file];
+        let row_group = &file.metadata.row_groups[morsel.row_group];
+        // How much of each page belongs to levels doesn't matter here.
+        let pages = self.leaves(wanted, morsel.file).0.into_iter().enumerate().map(|(range, leaf)| {
+            reading(|| file.storage.name(), || row_group.pages(leaf, HasLevels::default(), morsel.pieces(range, data), &mut Counted::default(), memory))
+        });
+        let pages: Vec<Vec<Page>> = pages.collect::<Result<_>>()?;
+        Ok(Opening::new(pages.iter().map(|pages| &pages[..])))
+    }
+
+    /// Readers for all columns, which start before the first row.
+    fn readers<'b>(
+        &'b self,
+        morsel: &'b Morsel,
+        data: &'b Fetched,
+        columns: &'b TextKernels,
+        wanted: &'b [(usize, Vec<usize>)],
+        buffers: &'b mut [Buffers],
+        memory: &'b ReadMemory,
+        mut searched: BTreeMap<usize, Vec<Page<'b>>>,
+    ) -> Result<RowGroupBatch<'b>> {
+        let file = &self.files[morsel.file];
+        let row_group = &file.metadata.row_groups[morsel.row_group];
+        let (leaves, places) = self.leaves(wanted, morsel.file);
         let mut readers = vec![];
         for (((number, outputs), range), buffers) in wanted.iter().zip(places).zip(buffers) {
             let column = &self.columns[*number];
@@ -822,7 +924,7 @@ impl ParquetTable {
                 if let Some(pages) = searched.remove(number) {
                     return Ok(pages);
                 }
-                let mut pages = reading(|| place.to_string(), || row_group.pages(leaves[range], has, pieces(range), counted, memory))?;
+                let mut pages = reading(|| place.to_string(), || row_group.pages(leaves[range], has, morsel.pieces(range, data), counted, memory))?;
                 pages.iter_mut().for_each(|page| page.is_sampled = is_sampled);
                 Ok(pages)
             };
@@ -886,25 +988,29 @@ impl ParquetTable {
             let before = file.metadata.row_groups[..morsel.row_group].iter().map(|group| group.rows).sum::<usize>();
             RowNumbers { column, first: file_columns::first_number(morsel.file) + before as i64, numbers: vec![] }
         });
-        let mut batch = RowGroupBatch { readers, places, of_file: OfFile::new(columns, &self.file_columns, morsel.file), numbers, start: 0, rows: 0 };
-        let mut chosen = chosen.map(|chosen| chosen.of_morsel(morsel.place, columns.columns));
-        sink.start_morsel(morsel.number);
-        for Stretch { rows: all, least } in stretches {
-            for start in all.clone().step_by(BATCH) {
-                if is_done() || !stop.is_needed(&least) {
-                    break;
-                }
-                let rows = BATCH.min(all.end - start);
-                batch.start(start, rows);
-                match &mut chosen {
-                    Some(chosen) => unsafe { chosen.batch(start..start + rows, &mut batch, sink)? },
-                    None => unsafe { sink.batch(&mut batch, rows)? },
-                }
-            }
-        }
-        sink.end_morsel();
-        Ok(())
+        Ok(RowGroupBatch { readers, places, of_file: OfFile::new(columns, &self.file_columns, morsel.file), numbers, start: 0, rows: 0 })
     }
+}
+
+impl Morsel {
+    /// What was read of a column, given by its number among those that were.
+    fn pieces<'d, 'm>(&'m self, column: usize, data: &'d Fetched) -> Vec<Piece<'d>>
+    where
+        'm: 'd,
+    {
+        match &self.fetched {
+            Some(fetched) => fetched[column].pieces(&data.ranges),
+            None => vec![Piece::Pages { data: &data.ranges[column], starts: None }],
+        }
+    }
+}
+
+/// What a scan does with all of its morsels.
+pub(crate) struct Reading<'a> {
+    pub chosen: Option<&'a ChosenRows>,
+    pub skipping: &'a Skipping,
+    pub columns: &'a TextKernels<'a>,
+    pub stop: &'a Stop,
 }
 
 /// The first and the last start that rows can have by a key, given the smallest and largest value of its column, as a number or as text, and whether it can be null.

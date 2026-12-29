@@ -38,7 +38,7 @@ WHERE l_shipdate >= DATE '1998-01-01' GROUP BY l_suppkey
 
    Groups are looked up one by one, so they get a loop of their own.
 4. **Generating code.** Each step becomes a few instructions. The first one is a single comparison for every four rows.
-5. **Running it.** The table is split into **morsels**, such as a row group of a Parquet file. IO tasks fetch their bytes, and threads of our own, one per core, take those that are ready. For each **batch** of 2,048 rows, they get the needed columns, and call the pipeline. At the end, they merge the groups.
+5. **Running it.** The table is split into **morsels**, such as a part of a row group of a Parquet file. IO tasks fetch their bytes, and threads of our own, one per core, take those that are ready. For each **batch** of 2,048 rows, they get the needed columns, and call the pipeline. At the end, they merge the groups.
 
 **A query has several pipelines** if rows are stored on the way: for groups, for sorting, and for all tables of a join but the last one.
 
@@ -62,6 +62,7 @@ WHERE l_shipdate >= DATE '1998-01-01' GROUP BY l_suppkey
 - **Filtering before other columns are read:** rows left in earlier batches
 - **Grouping in a small table first, or not:** how many rows share a group
 - **How far to read ahead:** free memory, and whether a `LIMIT` may end the query early
+- **Sharing a row group with other threads:** whether they have nothing to do, and how long the rest would take
 
 In the example, 11% of the rows pass. After some batches, a separate filter runs first, and other columns are only read for the rows that are left.
 
@@ -107,7 +108,6 @@ A **kernel** is a generated function that's ready to run:
 ## What it can't do well
 
 - **The same query twice** generates its pipelines twice.
-- **Row groups** are never split, so threads can run out of work at the end.
 - **Results of parts** are stored completely before others read them.
 
 ## Where things are

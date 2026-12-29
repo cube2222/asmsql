@@ -12,11 +12,13 @@ use crossbeam_channel::{Receiver, Sender};
 use futures_util::{Stream, StreamExt};
 use std::{
     ops::Range,
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     pin::pin,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
     },
+    thread::Scope,
 };
 use tokio::{
     sync::{Notify, Semaphore},
@@ -316,7 +318,7 @@ impl Drop for Fetched {
 /// allows. `make` combines a morsel with its data. Stops when all are done or nothing more is needed.
 pub async fn fetch_all<M: Send + 'static, R: Send + 'static>(
     morsels: impl Stream<Item = (M, Fetch)> + Send + 'static,
-    make: fn(M, Fetched) -> R,
+    make: fn(M, Fetched, Sender<Result<R>>) -> R,
     ready: Sender<Result<R>>,
     budget: Arc<Budget>,
     pool: Arc<BufferPool>,
@@ -342,7 +344,7 @@ pub async fn fetch_all<M: Send + 'static, R: Send + 'static>(
             let (ready, pool) = (ready.clone(), pool.clone());
             budget.reads.fetch_add(1, Relaxed);
             reads.spawn(async move {
-                let fetched = fetch.run(pool, Some(reservation)).await.map(|fetched| make(morsel, fetched));
+                let fetched = fetch.run(pool, Some(reservation)).await.map(|fetched| make(morsel, fetched, ready.clone()));
                 // Nobody is left to receive it if the workers have stopped.
                 let _ = ready.send(fetched);
             });
@@ -396,27 +398,105 @@ pub fn run_workers<M: Send, S: Send>(
     start: impl Fn() -> Result<S> + Sync,
     process: impl Fn(&mut S, M) -> Result<()> + Sync,
 ) -> Result<Vec<S>> {
-    let work = || {
-        let mut state = catch(&start).inspect_err(|_| stop.cancel.cancel())?;
+    run_sharing(threads, threads, ready, stop, start, |state, morsel, _| process(state, morsel))
+}
+
+/// The same for morsels that can be split while they are processed. Only `first` threads start right away. The others, up to `most` of them, do if one that has a lot to do
+/// [calls](Helpers::call) them.
+pub fn run_sharing<M: Send, S: Send>(
+    first: usize,
+    most: usize,
+    ready: Receiver<Result<M>>,
+    stop: &Stop,
+    start: impl Fn() -> Result<S> + Sync,
+    process: impl Fn(&mut S, M, &Helpers) -> Result<()> + Sync,
+) -> Result<Vec<S>> {
+    let crew = Crew { ready, stop, start, process, waiting: AtomicUsize::new(0), left: AtomicUsize::new(most.saturating_sub(first)), states: Mutex::new(vec![]) };
+    std::thread::scope(|scope| {
+        if first <= 1 {
+            // The thread that asks for the result has nothing else to do.
+            crew.add_state(catch_unwind(AssertUnwindSafe(|| crew.work(scope))));
+        } else {
+            (0..first).for_each(|_| crew.start_thread(scope));
+        }
+    });
+    let mut states = vec![];
+    for state in crew.states.into_inner().unwrap() {
+        states.push(state.unwrap_or_else(|panic| resume_unwind(panic))?);
+    }
+    if stop.cancel.is_cancelled() { Err(Error::Cancelled) } else { Ok(states) }
+}
+
+/// The threads of [`run_sharing`].
+struct Crew<'a, M, S, A, P> {
+    ready: Receiver<Result<M>>,
+    stop: &'a Stop,
+    start: A,
+    process: P,
+    /// How many of them wait for the queue, and how many haven't started.
+    waiting: AtomicUsize,
+    left: AtomicUsize,
+    states: Mutex<Vec<std::thread::Result<Result<S>>>>,
+}
+
+impl<'a, M: Send, S: Send, A: Fn() -> Result<S> + Sync, P: Fn(&mut S, M, &Helpers) -> Result<()> + Sync> Crew<'a, M, S, A, P> {
+    fn start_thread<'scope>(&'scope self, scope: &'scope Scope<'scope, '_>) {
+        scope.spawn(move || self.add_state(catch_unwind(AssertUnwindSafe(|| self.work(scope)))));
+    }
+
+    fn add_state(&self, state: std::thread::Result<Result<S>>) {
+        self.states.lock().unwrap().push(state);
+    }
+
+    fn work<'scope>(&'scope self, scope: &'scope Scope<'scope, '_>) -> Result<S> {
+        let mut state = catch(&self.start).inspect_err(|_| self.stop.cancel.cancel())?;
+        let queued = || self.ready.len();
+        let start_thread = || self.start_thread(scope);
+        let helpers = Helpers { waiting: &self.waiting, left: &self.left, queued: &queued, start_thread: &start_thread };
         // The queue ends when the last sender is dropped, which also happens after stopping.
-        for morsel in &ready {
-            if stop.is_stopped() {
+        while let Some(morsel) = self.next() {
+            if self.stop.is_stopped() {
                 break;
             }
-            morsel.and_then(|morsel| catch(|| process(&mut state, morsel))).inspect_err(|_| stop.cancel.cancel())?;
+            morsel.and_then(|morsel| catch(|| (self.process)(&mut state, morsel, &helpers))).inspect_err(|_| self.stop.cancel.cancel())?;
         }
         Ok(state)
-    };
-    if threads == 1 {
-        let state = work()?;
-        return if stop.cancel.is_cancelled() { Err(Error::Cancelled) } else { Ok(vec![state]) };
     }
-    let results: Vec<Result<S>> = std::thread::scope(|scope| {
-        let threads: Vec<_> = (0..threads).map(|_| scope.spawn(work)).collect();
-        threads.into_iter().map(|t| t.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
-    });
-    let states = results.into_iter().collect::<Result<_>>()?;
-    if stop.cancel.is_cancelled() { Err(Error::Cancelled) } else { Ok(states) }
+
+    fn next(&self) -> Option<Result<M>> {
+        self.ready.try_recv().ok().or_else(|| {
+            self.waiting.fetch_add(1, Relaxed);
+            let next = self.ready.recv().ok();
+            self.waiting.fetch_sub(1, Relaxed);
+            next
+        })
+    }
+}
+
+/// Other threads that have nothing to do, or haven't even started.
+pub struct Helpers<'a> {
+    waiting: &'a AtomicUsize,
+    left: &'a AtomicUsize,
+    queued: &'a dyn Fn() -> usize,
+    start_thread: &'a dyn Fn(),
+}
+
+impl Helpers<'_> {
+    /// How many there are. Those that get something from the queue in a moment don't count.
+    pub fn count(&self) -> usize {
+        let (waiting, left) = (self.waiting.load(Relaxed), self.left.load(Relaxed));
+        if waiting + left == 0 { 0 } else { (waiting + left).saturating_sub((self.queued)()) }
+    }
+
+    /// To be called after adding something to the queue. If there's more in it than threads that wait for something, others start.
+    pub fn call(&self) {
+        let missing = (self.queued)().saturating_sub(self.waiting.load(Relaxed));
+        for _ in 0..missing {
+            if self.left.try_update(Relaxed, Relaxed, |left| left.checked_sub(1)).is_ok() {
+                (self.start_thread)();
+            }
+        }
+    }
 }
 
 /// Runs a function for each task on several threads, and returns what each thread has at the end.

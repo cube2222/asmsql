@@ -28,13 +28,25 @@ read:    l_extendedprice, only in these rows
 1. **Opening.** All footers are read before planning, even for a `LIMIT`. They have the smallest and largest values, so row groups without a possible match are skipped, also for [joins](joins-and-subqueries.md). `min`, `max` and `count` can even come from the footers alone, if these say that their bounds are exact. If not, `min` and `max` at least [start with the best row groups](grouping-and-sorting.md), also next to a `count` that the footers do have.
 2. **Looking for single values** (`parquet/search.rs`), for `x = 5`, `x IN (...)`, and joins with a small table. A Bloom filter says that a value certainly isn't in a row group, before anything else of it is read. If all pages of a column have codes, its dictionary says the same without decompressing the others, also for files without filters.
 3. **Leaving out pages** (`parquet/index.rs`). If the file has a page index, that says how small and large the values of each page are. With all conditions of a query, it gives ranges of rows, and no column needs the pages without any of them. For `ORDER BY t LIMIT 10`, it also says which pages have the first rows.
-4. **Fetching.** An IO task gets the needed columns of a row group and puts them into a queue, for [`ORDER BY` with `LIMIT`, `min` and `max`](grouping-and-sorting.md) the best ones first. One thread then processes the whole row group, as a [morsel](overview.md). If a file isn't in memory yet, only the needed pages are read.
+4. **Fetching.** An IO task gets the needed columns of a row group and puts them into a queue, for [`ORDER BY` with `LIMIT`, `min` and `max`](grouping-and-sorting.md) the best ones first. One thread then processes the row group. If a file isn't in memory yet, only the needed pages are read.
 5. **Decompressing.** Each column goes through its pages on its own, and skips those without any needed row. Long stretches that didn't compress can be used where they are.
 6. **Decoding,** for a **batch** of 2,048 rows at a time. Plain numbers can stay in the page. A string becomes 16 bytes, with an address in the page if it's long. A decimal with more than 18 digits is a number with 64 bits if the footers say that all values fit, and otherwise [looks like a string](overview.md#what-a-value-looks-like). Numbers that mean something else in memory are converted last, together with the bounds in the footer: milliseconds, and `UBIGINT`, which is stored as the number minus 2^63. That way, the order is the same as for other numbers, and only `front_end/unsigned.rs` has to know about it.
 7. **Dictionaries.** If a page only has codes for the entries of a dictionary, a function such as `LIKE` can run once for each entry, and the codes look up its result.
 8. **Nulls** aren't stored among the values. So a kernel moves these to their rows, unless the batch has no nulls.
 9. **Lists** are stored as single values with two **levels** each, small numbers that say where a list starts and what's null. A kernel makes lists of them if they're needed. `cardinality(a)` only looks at the levels, and `a[2]`, `m['key']` or `5 = ANY(a)` only at the values, without making any lists. (`parquet/answers.rs`)
 10. **Structs** aren't stored at all, only their fields, and each of these is a column. A level says how much of `a.b.c` is there. So [the planner sees a column for each field](overview.md#what-a-value-looks-like), and one that says whether the struct is there. That one is read from the levels of whatever field the query needs anyway (`parquet/present.rs`). A list of structs is a list for each field, a map is a list of keys and one of values, and all of these are made separately.
+
+**Several threads can share a row group** (`parquet/parts.rs`). It has parts of 30,720 rows, and for everything after the reader, each of them is a [morsel](overview.md). Usually, one thread goes through all of them with the same decoders:
+
+```
+row group:   | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 |
+one thread:    ────────────────────────────►
+with help:     ────────────►  ───────►  ────►
+```
+
+- **Only if others have nothing to do,** it gives them its last parts, and each of these threads starts decoders of its own. If there are fewer row groups than cores, the other threads don't even start before that.
+- **Only if it's worth it.** The thread looks every 4 batches how long it takes for its rows, and takes the faster one of the last two, because one of them may have opened a large page. A helper needs at least 200 µs of work, and twice as much as it takes to decompress the pages that its first row is in. Dictionaries also count.
+- **For `ORDER BY t LIMIT 10`,** the parts with the best rows come first, if the file has a page index.
 
 **Folders such as `year=2024/` are columns,** and so is the name of the file as `filename`, which isn't a part of `*` (`runtime/src/file_columns.rs`). They come after the columns of the files, and each file has a single value for them. So they're known like the bounds in a footer, also for joins, `min` and `ORDER BY` with `LIMIT`. The names of all files decide about their types.
 
@@ -93,6 +105,7 @@ A piece is a part of the compressed file, because only the number of these is kn
 
 - **Order of filters:** measured time per removed row
 - **Asking Bloom filters and dictionaries:** whether at least one in 16 row groups could be left out so far. On S3, only for row groups that need 1 MB or more
+- **Sharing a row group:** threads without work, the time for its rows so far, and the size of its pages
 - **Using a page index:** the same, if it leaves out at least an eighth of the rows of a row group
 - **Filtering first, or in one loop with the rest:** rows left in earlier batches. With text, JSON and CSV, it's always first
 - **Picking single values:** encoding, and number of rows left
@@ -130,11 +143,12 @@ A piece is a part of the compressed file, because only the number of these is kn
 - **The smallest and largest values in a footer are only bounds.** Long texts can be cut off, and some writers don't mention `NaN`. Nobody checks them, so wrong ones give wrong results. Sizes of memory must never come from them.
 - **Strings point into pages,** and are only valid until the next batch, unless they're copied.
 - **Nothing is read twice.** Rows that were removed never come back.
+- **Every part has a number, in the order of the file,** also those without any needed rows. A `LIMIT` and everything else that keeps the order waits for all of them.
 - **The order of filters never decides whether a query fails.** One that fails waits for the others, which may remove that row.
 
 ## What it can't do well
 
-- **A file with a single row group** is read by a single thread.
+- **A row group with a single page for each column,** as DuckDB writes them, is hardly ever shared, because every thread would have to decompress all of it.
 - **Two ranges with `OR`** are only known as the range around both, when row groups and pages are left out.
 - **Columns with lists** are always fetched as a whole, because a page doesn't say how many values its rows have.
 - **JSON and CSV have no statistics,** so no part can be skipped.

@@ -12,7 +12,7 @@ use crate::{
     random_columns::random_column,
 };
 use compiler::IntervalKind;
-use runtime::{BoxFuture, End, Engine, Filtering, Options, ParquetTable, Schema, SkipOptions, Storage, Type};
+use runtime::{BoxFuture, End, Engine, Filtering, Options, ParquetTable, PartOptions, Schema, SkipOptions, Storage, Type};
 use std::{
     io,
     ops::Range,
@@ -21,6 +21,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering::Relaxed},
     },
+    time::Duration,
 };
 
 struct RandomTable {
@@ -123,7 +124,9 @@ fn check_table(seed: u64) {
     // With a single thread, the same seed always does the same.
     let filtering = [Filtering::Adaptive, Filtering::First, Filtering::Together][seed as usize % 3];
     let skip = SkipOptions { always: seed % 3 > 0, ..Default::default() };
-    let mut chosen = Options { threads: 1, filtering, enough_known: 0, skip, ..options() };
+    // Except for these, where all threads work on small parts of the same row groups.
+    let (threads, parts) = if seed % 4 == 1 { (3, PartOptions { rows: 64 * (1 + seed as usize % 40), least: Duration::ZERO }) } else { (1, PartOptions::default()) };
+    let mut chosen = Options { threads, filtering, enough_known: 0, skip, parts, ..options() };
     chosen.optimizer.only_large_decimals = seed % 5 == 0;
     let mut engine = Engine::new(chosen);
     let in_memory = |file: &RandomFile| -> Arc<dyn Storage> { Arc::new(InMemory(Arc::new(file.bytes.clone()))) };

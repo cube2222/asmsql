@@ -203,9 +203,61 @@ DuckDB has a limit of 80% of the machine's memory by default, so it spills witho
 
 **How fast the disk of the Linux machine is** (measured on 2026-12-29, with 2 GB): 132 MB/s for writing directly, and 98 for reading, also with four threads at once. Through the page cache, writing 1 GB took 0.2 s, but 2 GB with `fsync` took 22 s.
 
+## Leaving out parts of Parquet files
+
+Measured on a Graviton5 with 8 cores, next to other jobs (2026-12-29). The table has 10M rows, sorted by time, with random users and MD5 hashes.
+
+**What's in the files depends on who wrote them.** We looked at the footers of files from the newest versions:
+
+| | Bloom filters | Page index |
+|---|---|---|
+| DuckDB 2.0.1 | For columns with a dictionary | No |
+| PyArrow 27 | No | Only with `write_page_index=True` |
+| DataFusion 56 | No | Yes |
+| ClickBench's files | No | No |
+| Ours | Where they pay off | Yes |
+
+- **A dictionary is as good as a Bloom filter, and never wrong.** If all pages of a column have codes, a value that isn't in the dictionary isn't in the row group. That needs the first page of the column, and nothing else is decompressed. So it helps for ClickBench Q20 as well, where a single user takes 5.1 ms of CPU time instead of 11.9.
+- **With both,** one hash takes 8 ms instead of 87 in our own file, and one user 4 ms of CPU time instead of 13 in DuckDB's. DuckDB has no filter for the hashes, so nothing changes there.
+- **The page index** helps the most if row groups are large, and if the file isn't in memory. The last 10 rows by time take 13 ms instead of 173 for PyArrow's file, and one minute 17 instead of 114. With our row groups of 122,880 rows, the footer alone already leaves out most.
+- **If the rows are everywhere, nothing helps,** and nothing gets slower either. That's why we stop asking if the first 16 row groups had no success.
+- **DataFusion's `COPY` mixes the rows** if it writes with several threads, so its page index can't rule out anything then. With `target_partitions = 1`, they stay in their order.
+
+## Several threads for one row group
+
+If only few row groups are left, there's nothing to do for most threads. How we split them is on the page about [reading files](../architecture/reading-files.md#how-a-parquet-file-is-read).
+
+**What others do:** ClickHouse reads several columns of a row group at the same time, but its rows one part after the other. DuckDB recommends as many row groups as threads.
+
+**What it brings,** in ms before and after, with 8 cores. The 10M rows are in a single row group here:
+
+| | PyArrow's file, many pages: clock | CPU time | DuckDB's file, one page per column: clock | CPU time |
+|---|---|---|---|---|
+| `WHERE id LIKE '%abc%'` | 200 → 46 | 206 → 214 | 211 → 166 | 218 → 283 |
+| Totals for 30 countries | 39 → 12 | 40 → 47 | 39 → 22 | 41 → 46 |
+| Totals for each user | 41 → 15 | 45 → 56 | 38 → 23 | 42 → 48 |
+| The last 10 rows of a country | 226 → 25 | 234 → 89 | 234 → 232 | 240 → 240 |
+| `sum` of two columns | 14 → 7 | 15 → 20 | 12 → 13 | 13 → 14 |
+
+ClickBench's Q37 to Q40 only read one of our 28 row groups, and take about half the time: 20 → 10, 13 → 7, 11 → 5, and 38 → 21 ms, for up to a third more CPU time. ClickBench as a whole takes 6% less on the clock and 1.3% more CPU time. TPC-H stays the same.
+
+**What it took to get there:**
+
+- **Splitting by time, and not in advance.** The thread that has a row group only gives something away if others have nothing to do. If nobody needs it, it costs nothing.
+- **Looking at the pages first.** DuckDB writes one page per column and row group, and whoever starts in the middle has to decompress everything before it. Without looking at that, `LIKE` over 10M rows in one row group went from 210 to 535 ms, with 8 times the CPU time. Now a helper has to have twice as much to do as what that takes, for which we assume 2 GB/s.
+- **Time of the thread instead of the clock.** On a busy machine, everything seems to take longer, and then far too much was given away.
+- **Two looks in a row have to agree.** All rows of ClickBench Q40 are in one place, so an average over everything says that hardly anything is left to do. But the latest few batches alone can be wrong as well: in one query, a page of 360 MB was only opened after 29% of the rows. That took 200 ms within a single batch, and looked as if everything had become 100 times slower. So a thread looks every 4 batches, and takes the faster one of the last two.
+- **The best rows first.** For `WHERE country = ... ORDER BY t DESC LIMIT 10`, the page index says that the last part of a row group is the best one. If it's read first, that takes 10 ms of CPU time instead of 30, for PyArrow's file with 10 row groups.
+
+**Not done:** passing on decompressed pages, which would help with DuckDB's files. And for tables on S3, the latest row of each customer could be found first, and then only its page read, as for local files.
+
+Sources: ClickHouse's [`ReadManager.cpp`](https://github.com/ClickHouse/ClickHouse/blob/master/src/Processors/Formats/Impl/Parquet/ReadManager.cpp), and DuckDB on [tuning](https://duckdb.org/docs/current/guides/performance/how_to_tune_workloads.html)
+
 ## Open questions
 
 - How fast are our kernels for zstd, JSON and CSV on the M4? They were only measured on Graviton5.
 - How fast are they on the M4's efficiency cores? At about 1.1 GHz, our Snappy beat C++ by less there, and lost with copies of 64 bytes.
 - Could a variant for columns like `l_orderkey` make Snappy faster there?
+- How much do the page index and Bloom filters save on real S3? Our limit of 1 MB for a row group is a guess.
+- Is 200 µs also the right limit for giving parts of a row group away on the M4, and with 32 cores?
 - Can zstd's tables be built faster? And can the second half of a stream be decoded early, because Huffman codes get back in step by themselves?

@@ -25,7 +25,8 @@ pub struct OverExtremes {
     pub conditions: Vec<Condition>,
     /// The same for all parts that have to be read: a row with the smallest and the largest value of each column, or how many there are.
     pub rest: Plan,
-    /// Its row has the smallest and largest values that files don't have, which are the last columns. If it's there, nothing else may have to be read.
+    /// Its row has the smallest and largest values that files don't have, which are the last columns. If it's there, nothing else may have to be read. It has no filter, because it's
+    /// only about the parts where all rows pass.
     pub search: Option<Plan>,
 }
 
@@ -111,12 +112,12 @@ impl Plan {
             ExtremeColumn::Present(number) => vec![Aggregate::Count(Expr::column(number, facts.columns[number].ty))],
         };
         let of_rest: Vec<Aggregate> = columns.iter().flat_map(of_rest).collect();
-        let row_of = |aggregates: Vec<Aggregate>| {
+        let row_of = |input: &Plan, aggregates: Vec<Aggregate>| {
             let columns = aggregates.iter().enumerate().map(|(number, aggregate)| Expr::column(number, aggregate.ty())).collect();
-            Plan::Project { input: Box::new(over((**input).clone(), aggregates)), columns }
+            Plan::Project { input: Box::new(over(input.clone(), aggregates)), columns }
         };
-        let search = (!searched.is_empty()).then(|| row_of(searched.into_iter().cloned().collect()));
-        Some(OverExtremes { plan: groups.then(above, &Expr::clone), columns, conditions, rest: row_of(of_rest), search })
+        let search = (!searched.is_empty()).then(|| row_of(self.source(), searched.into_iter().cloned().collect()));
+        Some(OverExtremes { plan: groups.then(above, &Expr::clone), columns, conditions, rest: row_of(input, of_rest), search })
     }
 }
 

@@ -270,6 +270,12 @@ impl ParquetTable {
         (all, [rows, left], ParquetTable { known: Arc::new(known), ..self.clone() })
     }
 
+    /// The table with only those row groups that another version of it doesn't have.
+    pub(crate) fn without_others(&self, others: &ParquetTable) -> ParquetTable {
+        let all = self.files.iter().enumerate().flat_map(|(file, ParquetFile { metadata, .. })| (0..metadata.row_groups.len()).map(move |number| (file, number)));
+        ParquetTable { known: Arc::new(all.filter(|group| !others.known.contains(group)).collect()), ..self.clone() }
+    }
+
     /// Splits the table into morsels, with the range of each column that they need. Leaves out row
     /// groups where no row can pass the filter, according to the footer, and the last ones if the others
     /// have enough rows.

@@ -1,10 +1,12 @@
 //! Kernels that only JSON needs.
 
+mod brackets;
 mod escapes;
 mod finder;
 pub(crate) mod nested;
 pub(crate) mod tokens;
 
+pub use brackets::{BlockMarks, Brackets, BracketsFn, brackets};
 pub use escapes::{EscapedTexts, UnescapeFn, memory, unescape};
 pub(crate) use escapes::unescape_string;
 pub use finder::{JsonFindFn, JsonFinder, JsonLines, JsonSearch, Key};

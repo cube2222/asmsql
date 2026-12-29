@@ -136,6 +136,24 @@ Hand-written code on one core of the Graviton5, in ms (2026-12-24). The JSON fil
 
 Kuba agreed to that, because broken lines should be noticed. **Still missed:** wrong words such as `tru` in fields that aren't needed. And within nested values, brackets of the wrong kind, a colon in a list, and a comma in place of a colon.
 
+## JSON without an object in each line
+
+The same query as [below](#compressed-csv-and-json) over 2M rows of `lineitem`, and one over 300,000 [book reviews](https://snap.stanford.edu/data/amazon/productGraph/categoryFiles/reviews_Books_5.json.gz), on 8 cores of a very busy Graviton5 (2026-12-29). So the CPU time says more than the time:
+
+| | Size | DuckDB, time | CPU time | Ours, time | CPU time |
+|---|---|---|---|---|---|
+| `lineitem`, an object in each line | 791 MB | 480 ms | 990 ms | 110 ms | 240 ms |
+| An array with an object in each line | 733 MB | 1,390 | 1,290 | 180 | 350 |
+| An array in a single line | 793 MB | 1,460 | 1,390 | 170 | 370 |
+| An array, pretty-printed | 933 MB | 1,690 | 1,490 | 130 | 430 |
+| Reviews, one in each line | 357 MB | 290 | 350 | 60 | 70 |
+| An array, pretty-printed | 375 MB | 640 | 550 | 110 | 160 |
+
+- **Finding out where objects end takes 100 to 190 ms here,** which is less than everything else if a query needs several fields, and more if it only needs one. The kernel that marks brackets and strings goes through 9 GB per second, so that's 100 of the 430 ms for the pretty-printed file.
+- **DuckDB hardly uses more than one thread for arrays.** Ours can all work at the same time, because a piece only has to know how many brackets are open before it.
+- **Many spaces cost little.** The pretty-printed file with each object in a single line, but all of its spaces, takes about a tenth longer than the one without them.
+- **Files with an object in each line take as long as before.**
+
 ## Compressed CSV and JSON
 
 `SELECT l_shipmode, count(*), sum(l_extendedprice) ... GROUP BY l_shipmode` over TPC-H's `lineitem`, on 8 cores of a busy Graviton5 (2026-12-29). The CSV file has 773 MB, or 225 to 237 MB once it's compressed. The JSON file has 2M rows and 729 MB, or 97 MB with gzip:

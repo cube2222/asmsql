@@ -3,7 +3,7 @@
 use backend::{Kernel, Pool};
 use compiler::{
     ConvertFn, Converter, Fields, LINES_SLACK, NullsFn, Text, ends,
-    json::{EscapedTexts, JsonFindFn, JsonLines, JsonSearch, Key, UnescapeFn, nulls, unescape},
+    json::{BlockMarks, Brackets, BracketsFn, EscapedTexts, JsonFindFn, JsonLines, JsonSearch, Key, UnescapeFn, brackets, nulls, unescape},
 };
 use std::{collections::HashMap, ops::Range, ptr::null};
 
@@ -784,5 +784,89 @@ fn nulls_and_missing_fields() {
                 assert!(out[row * width..][..*width].iter().all(|byte| *byte == 0));
             }
         }
+    }
+}
+
+/// What the kernel for brackets should return for some blocks.
+fn brackets_of(bytes: &[u8], text: &mut [u8], marks: &mut [BlockMarks], state: &mut Brackets) {
+    for (block, bytes) in bytes.chunks(64).enumerate() {
+        let mut found = BlockMarks::default();
+        for (i, byte) in bytes.iter().enumerate() {
+            let bit = 1u64 << i;
+            let is_escaped = std::mem::take(&mut state.is_escaped) == 1;
+            match byte {
+                b'\\' if !is_escaped => state.is_escaped = 1,
+                b'"' if !is_escaped => state.in_string = !state.in_string,
+                _ => {}
+            }
+            let in_string = state.in_string != 0;
+            found.strings |= if in_string { bit } else { 0 };
+            for (wanted, marks, number) in [(b"{[", &mut found.opening, 0), (b"}]", &mut found.closing, 1)] {
+                if wanted.contains(byte) {
+                    *marks |= bit;
+                    state.all[number] += 1;
+                    state.outside[number] += !in_string as u64;
+                }
+            }
+            if *byte == b'\n' {
+                found.breaks |= bit;
+                *if in_string { &mut state.breaks_in } else { &mut state.breaks_outside } |= bit;
+            }
+            text[block * 64 + i] = if *byte == b'\n' { b' ' } else { *byte };
+        }
+        marks[block] = found;
+    }
+}
+
+#[test]
+fn marks_of_brackets() {
+    let kernel = Kernel::new(&brackets().allocate(Pool::ALL));
+    let kernel = unsafe { kernel.function::<BracketsFn>() };
+    let mut random = Random(11);
+    for round in 0..600 {
+        let blocks = 1 + random.below(if round < 500 { 4 } else { 100 });
+        let usual = random.pick(&["ab, 1:", "ab, 1:\n[]", "\"{[]}\n", "\\\"a{", "{[]}"]).as_bytes();
+        let rare = 1 + random.below(40);
+        let bytes: Vec<u8> = (0..blocks * 64).map(|_| if random.below(rare) == 0 { random.pick(b"\"\\{}[]\n;[]|~") } else { random.pick(usual) }).collect();
+        let start = Brackets {
+            outside: [random.below(9) as u64, 5], all: [1 << 40, 7], bytes: bytes.as_ptr(), text: null::<u8>().cast_mut(), marks: null::<BlockMarks>().cast_mut(),
+            in_string: random.pick(&[0, u64::MAX]), is_escaped: random.pick(&[0, 0, 1]), breaks_in: 0, breaks_outside: 0,
+        };
+        let run = |run: &dyn Fn(&mut Brackets, &mut [u8], &mut [BlockMarks])| {
+            let (mut text, mut marks) = (vec![0; bytes.len()], vec![BlockMarks::default(); blocks]);
+            let mut state = Brackets { text: text.as_mut_ptr(), marks: marks.as_mut_ptr(), ..start };
+            run(&mut state, &mut text, &mut marks);
+            (text, marks, state.outside, state.all, state.in_string, state.is_escaped, state.breaks_in != 0, state.breaks_outside != 0)
+        };
+        let expected = run(&|state, text, marks| brackets_of(&bytes, text, marks, state));
+        let found = run(&|state, _, _| unsafe { assert_eq!(kernel(state, blocks), 0) });
+        assert_eq!(found, expected, "{:?}", String::from_utf8_lossy(&bytes));
+        if round % 5 == 0 {
+            let code = brackets();
+            let found = run(&|state, text, marks| {
+                let known = [range(&bytes), range(text), range(marks), range(std::slice::from_ref(state))];
+                unsafe { code.interpret(&[&raw mut *state as u64, blocks as u64], &known) };
+            });
+            assert_eq!(found, expected, "interpreted: {:?}", String::from_utf8_lossy(&bytes));
+        }
+    }
+}
+
+/// `cargo test --release -p compiler --test json brackets_speed -- --ignored --nocapture`, with a file in `FILE`.
+#[test]
+#[ignore]
+fn brackets_speed() {
+    let file = std::fs::read(std::env::var("FILE").unwrap()).unwrap();
+    let kernel = Kernel::new(&brackets().allocate(Pool::ALL));
+    let kernel = unsafe { kernel.function::<BracketsFn>() };
+    let (mut text, mut marks) = (vec![0u8; 1 << 20], vec![BlockMarks::default(); 1 << 14]);
+    for _ in 0..4 {
+        let start = std::time::Instant::now();
+        for piece in file.chunks_exact(1 << 20) {
+            let mut state = Brackets { outside: [0; 2], all: [0; 2], bytes: piece.as_ptr(), text: text.as_mut_ptr(), marks: marks.as_mut_ptr(), in_string: 0, is_escaped: 0, breaks_in: 0, breaks_outside: 0 };
+            unsafe { kernel(&mut state, piece.len() / 64) };
+        }
+        let time = start.elapsed().as_secs_f64();
+        println!("{:.0} ms, {:.1} GB/s", time * 1e3, file.len() as f64 / time / 1e9);
     }
 }

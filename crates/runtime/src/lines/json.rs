@@ -1,15 +1,16 @@
-//! JSON with an object in each line.
+//! JSON with an object in each line. Other files are changed so that they look like that, see `objects.rs`.
 //!
 //! Generated code finds the fields. Some lines are written in an unusual way, and what's here takes care of them: a simple
 //! version that looks at one key after the other. It also reads the sample.
 
 use super::{
     Broken, Finder, Format, Found, Lines, Marks, Read, Unescaped, Value,
+    objects::{AFTER_ARRAY, NO_COMMA},
     sample::Sample,
     search::{count, find, find_far},
-    split::{STATES, State},
+    split::{After, Before, STATES, State},
 };
-use crate::{Result, Type, kernels};
+use crate::{Result, Type, kernels, schedule::{BufferPool, Fetched}};
 use compiler::{
     Converter, Fields, Guess, NullsFn, Text, Zone, ends,
     json::{EscapedTexts, JsonLines, JsonSearch, Key},
@@ -19,6 +20,7 @@ use std::{
     collections::HashMap,
     ops::Range,
     ptr::{null, null_mut},
+    sync::Arc,
 };
 
 /// `{}` and a line break.
@@ -36,6 +38,8 @@ pub struct Json {
     order: Vec<usize>,
     /// Some parts of the sample.
     excerpt: Vec<u8>,
+    /// Whether a line can have a part of an object, or several of them.
+    are_apart: bool,
 }
 
 struct Column {
@@ -118,7 +122,7 @@ const EXCERPT: usize = 4 << 10;
 
 impl Json {
     /// Also returns the names and types of the columns.
-    pub fn new(samples: &[Sample], zone: Zone) -> Result<(Json, Vec<(String, Type)>)> {
+    pub fn new(samples: &[Sample], are_apart: bool, zone: Zone) -> Result<(Json, Vec<(String, Type)>)> {
         let mut known = Known::default();
         for sample in samples {
             known.read(sample, zone).map_err(|Broken { at, what }| sample.error(at, what))?;
@@ -127,7 +131,7 @@ impl Json {
         let bytes = samples[0].bytes();
         let excerpts = (0..EXCERPTS).map(|i| i * (bytes.len() / EXCERPTS)).flat_map(|at| &bytes[at..bytes.len().min(at + EXCERPT)]);
         let types = known.columns.iter().map(|column| (column.name.clone(), column.kind.ty())).collect();
-        Ok((Json { columns: known.columns, rows: known.lines, order, excerpt: excerpts.copied().collect() }, types))
+        Ok((Json { columns: known.columns, rows: known.lines, order, excerpt: excerpts.copied().collect(), are_apart }, types))
     }
 }
 
@@ -157,7 +161,7 @@ impl Known {
     fn read(&mut self, sample: &Sample, zone: Zone) -> Read<()> {
         let bytes = without_mark(sample.bytes());
         let skipped = sample.bytes().len() - bytes.len();
-        let (mut at, end) = (0, self.lines + sample.lines);
+        let (mut at, end) = (0, self.lines.saturating_add(sample.lines));
         while at < bytes.len() && self.lines < end {
             self.read_line(bytes, at, zone).map_err(|broken| Broken { at: broken.at + skipped, ..broken })?;
             at = find_far(bytes, at, b'\n').expect("each line has an end") + 1;
@@ -217,9 +221,22 @@ pub fn without_mark(bytes: &[u8]) -> &[u8] {
 }
 
 impl Format for Json {
+    fn explore(&self, piece: &mut Fetched, _: &[usize], marks: &mut Marks, pool: &Arc<BufferPool>) -> Option<After> {
+        self.are_apart.then(|| marks.objects.mark(piece, pool))
+    }
+
     /// A line break in a string has to be escaped.
-    fn explore(&self, _: &[u8], _: &[usize], _: &mut Marks) -> Option<[State; STATES]> {
+    fn mark(&self, _: &[u8], _: &[usize], marks: &mut Marks) -> Option<[State; STATES]> {
+        marks.objects.clear();
         None
+    }
+
+    fn separate(&self, piece: &mut Fetched, before: Before, marks: &mut Marks, pool: &Arc<BufferPool>) {
+        marks.objects.separate(piece, before, pool);
+    }
+
+    fn missing(&self, before: Before) -> Option<(&'static str, bool)> {
+        before.nesting.missing()
     }
 
     fn lines(&self, piece: &[u8], _: State, _: &mut Marks) -> Option<Range<usize>> {
@@ -481,7 +498,7 @@ struct Object<'a> {
     is_first: bool,
 }
 
-const NOT_AN_OBJECT: &str = "this isn't an object. Files need to have one JSON object in each line";
+const NOT_AN_OBJECT: &str = "there should be an object here, in curly brackets";
 const NO_VALUE: &str = "there should be a value";
 const NO_SEPARATOR: &str = "there should be a comma or a closing bracket";
 
@@ -492,6 +509,8 @@ impl<'a> Object<'a> {
         match bytes[at] {
             b'{' => Ok(Some(Object { bytes, at: at + 1, is_first: true })),
             b'\n' => Ok(None),
+            NO_COMMA => Err(Broken { at, what: "there should be a comma before this object" }),
+            AFTER_ARRAY => Err(Broken { at, what: "there's an object after the end of the array" }),
             _ => Err(Broken { at, what: NOT_AN_OBJECT }),
         }
     }

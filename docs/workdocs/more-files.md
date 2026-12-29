@@ -1,13 +1,11 @@
 # More kinds of files
 
-A part of step 12 of the [action plan](../current_status.md#action-plan). Designed on 2026-12-29. Parts 1 and 2 are done. The others don't depend on each other.
+A part of step 12 of the [action plan](../current_status.md#action-plan). Designed on 2026-12-29. Parts 1 to 3 are done.
 
 **Goal:** the files that people really have can be read as they are.
 
 | File | Today | DuckDB 2.0.1 |
 |---|---|---|
-| A JSON file with one large array, `[{...}, {...}]` | A clear error | Works |
-| JSON objects over several lines | A clear error | Works |
 | 10,000 small files on S3 with `LIMIT 10` | Reads all of them | Reads a few |
 
 ## 1. Compressed CSV and JSON
@@ -28,12 +26,7 @@ A part of step 12 of the [action plan](../current_status.md#action-plan). Design
 
 ## 3. JSON arrays, and objects over several lines
 
-Today, a line break is always the end of an object. For these files, the end is where the braces are closed again, outside of texts.
-
-- **A kernel marks quotes, braces and brackets** in 64 bytes at once, as [simdjson](https://arxiv.org/abs/1902.08318) does, and counts how deep it is. That's more work than looking for line breaks, so it's only used if the sample says that the file is like that.
-- **Several threads:** a piece in the middle doesn't know whether it starts within a text, or how deep. The same goes for CSV with quotes, where each piece waits until all before it have been searched. That's one pass that only counts, and it's fast.
-- **After that, everything is as it was,** except that line breaks within an object count as spaces.
-- **Several objects without anything between them,** and `[]`, work as well. A broken array is an error, also if it ends too early.
+**Done.** How it works is in the page on [reading files](../architecture/reading-files.md#how-json-and-csv-files-are-read), how fast it is in the [research notes](../research/20261228-reading-files.md#json-without-an-object-in-each-line), and what others do in the [note on semantics](../sql-semantics.md#json-and-csv-files).
 
 ## 4. Planning with only a few files
 
@@ -48,10 +41,8 @@ With many files, all of them are opened before planning, to know their columns, 
 
 ## Tests
 
-- **JSON:** the random tests for lines, written as arrays and over several lines, with pieces of a few bytes.
 - **S3** with the fake server, which counts requests and bytes.
 
 ## Measure
 
-- JSON arrays against the same objects in lines.
 - `LIMIT 10` over 10,000 files with a delay of 30 ms for each request.

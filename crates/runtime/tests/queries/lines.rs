@@ -266,9 +266,9 @@ fn many_rows() {
 /// Whatever is in a file, all sizes of pieces give the same result, or fail.
 #[test]
 fn any_bytes_in_any_pieces() {
-    const JSON: [&str; 26] = [
+    const JSON: [&str; 29] = [
         "{", "}", "\"a\"", "\"b\"", ":", ",", "\n", "{\"a\":1}\n", "{\"a\":", "\"b\": \"x\\\"", "\\", "\"", "[", "]", " ", "1", "-2.5", "null", "true", "\"\\u00e9\"", "\\ud83d", "\r\n",
-        "{\"b\": \"y\", \"a\": 2}\n", "{\"b\": {\"a\": [1, \"}\"]}, \"a\": 3}\n", "\u{feff}", "é",
+        "[\n", "{\"a\": 1},\n", "{\n\"a\": 4\n}\n", "{\"b\": \"y\", \"a\": 2}\n", "{\"b\": {\"a\": [1, \"}\"]}, \"a\": 3}\n", "\u{feff}", "é",
     ];
     const CSV: [&str; 18] = ["a", "b", ",", ",", "\n", "\n", "\"", "\"\"", "\"x\"", "\"x\ny\"", "\r\n", "1", "2.5", "a,b\n", "1,\"q \"\"r\"\"\"\n", ",\n", "\u{feff}", "2020-01-01"];
     let csv = LineFormat::Csv { delimiter: Some(b',') };
@@ -362,13 +362,18 @@ fn conditions_about_texts_of_several_tables() {
     }
 }
 
+/// The same objects as one large array.
+fn in_array(lines: &str) -> String {
+    format!("[{}]", lines.trim_end().replace('\n', ",\n"))
+}
+
 /// Rows come in the order of the file. If a line can't be read, that only matters if it's needed.
 #[test]
 fn first_rows() {
     let numbers = |from: usize, line: &dyn Fn(usize) -> String| (from..from + 5000).map(line).collect::<String>();
     let json = |from| numbers(from, &|i| format!("{{\"x\": \"{}\", \"i\": {i}}}\n", "x".repeat(i % 50)));
     let csv = |from| format!("x,i\n{}", numbers(from, &|i| format!("\"{}\n\",{i}\n", "x".repeat(i % 50))));
-    for (format, files) in [(LineFormat::Json, [json(0), json(5000)]), (LineFormat::Csv { delimiter: Some(b',') }, [csv(0), csv(5000)])] {
+    for (format, files) in [(LineFormat::Json, [json(0), json(5000)]), (LineFormat::Json, [in_array(&json(0)), in_array(&json(5000))]), (LineFormat::Csv { delimiter: Some(b',') }, [csv(0), csv(5000)])] {
         for is_slow in [false, true] {
             let mut engine = Engine::new(Options { threads: 3, lines: LineOptions { sample: 100, ..Default::default() }, ..options() });
             engine.add("t", open(&engine, format, &files, is_slow).unwrap());
@@ -407,9 +412,10 @@ fn many_files() {
 /// Also if lines are longer than a piece, so that some have no line that ends in them.
 #[test]
 fn a_limit_stops_reading() {
-    for (format, is_json) in [(LineFormat::Json, true), (LineFormat::Csv { delimiter: Some(b',') }, false)] {
+    for (format, is_json, is_array) in [(LineFormat::Json, true, false), (LineFormat::Json, true, true), (LineFormat::Csv { delimiter: Some(b',') }, false, false)] {
         let line = |i: usize| if is_json { format!("{{\"i\": {i}, \"x\": \"{}\"}}\n", "x".repeat(1000)) } else { format!("{i},{}\n", "x".repeat(1000)) };
-        let bytes = (if is_json { "" } else { "i,x\n" }.to_string() + &(0..20_000).map(line).collect::<String>()).into_bytes();
+        let bytes = if is_json { "" } else { "i,x\n" }.to_string() + &(0..20_000).map(line).collect::<String>();
+        let bytes = if is_array { in_array(&bytes) } else { bytes }.into_bytes();
         for piece in [300, 100_000] {
             let (size, read) = (bytes.len(), Arc::new(AtomicUsize::new(0)));
             let mut engine = Engine::new(Options { threads: 3, lines: LineOptions { sample: 10, piece, remote_piece: piece }, ..Default::default() });
@@ -430,11 +436,14 @@ fn errors_after_a_limit() {
     const BAD: usize = 7000;
     let csv = LineFormat::Csv { delimiter: Some(b',') };
     // A value that doesn't fit, and a line where it can't be found.
-    for (format, bad, message) in [
-        (LineFormat::Json, "{\"n\": 7000, \"i\": \"x\"}", "`\"x\"`"),
-        (LineFormat::Json, "{\"n\": 7000, \"i\" 5}", "colon"),
-        (csv, "7000,x", "`x`"),
-        (csv, "\"7000,5", "quote"),
+    for (format, is_array, bad, message) in [
+        (LineFormat::Json, false, "{\"n\": 7000, \"i\": \"x\"}", "`\"x\"`"),
+        (LineFormat::Json, false, "{\"n\": 7000, \"i\" 5}", "colon"),
+        (LineFormat::Json, true, "{\"n\": 7000, \"i\": \"x\"}", "`\"x\"`"),
+        (LineFormat::Json, true, "{\"n\": 7000, \"i\" 5}", "colon"),
+        (LineFormat::Json, true, "null", "there should be an object here"),
+        (csv, false, "7000,x", "`x`"),
+        (csv, false, "\"7000,5", "quote"),
     ] {
         let line = |i: usize| match format {
             _ if i == BAD => format!("{bad}\n"),
@@ -442,6 +451,7 @@ fn errors_after_a_limit() {
             _ => format!("{i},{i}\n"),
         };
         let file = if format == csv { "n,i\n" } else { "" }.to_string() + &(0..10_000).map(line).collect::<String>();
+        let file = if is_array { in_array(&file) } else { file };
         for (piece, filtering) in [(100, Filtering::First), (5000, Filtering::Together), (1 << 20, Filtering::Adaptive)] {
             let mut engine = Engine::new(Options { threads: 3, filtering, lines: LineOptions { sample: 100, piece, ..Default::default() }, ..options() });
             engine.add("t", open(&engine, format, &[&file], false).unwrap());

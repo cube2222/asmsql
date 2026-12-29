@@ -680,6 +680,24 @@ What `events/year=2024/month=5/a.parquet` means. Tried on 2026-12-29 with DuckDB
 
 Everybody reads an empty field in CSV as null, and also `""`.
 
+**JSON files without an object in each line.** Tried on 2026-12-29, also with ClickHouse 27.1.1. DataFusion only reads files with an object in each line, or with one array if a table is created with the option `'format.newline_delimited' 'false'`. Without that, all of these are errors there:
+
+| | DuckDB | ClickHouse | Ours |
+|---|---|---|---|
+| One array, `[{...}, {...}]` | Its objects | Its objects | Its objects |
+| Objects over several lines | Works | Works | Works |
+| Objects without anything between them, `{...}{...}` | Works | Works | Works |
+| Only the first object has a line of its own | Error | Works | Works, if the sample shows it |
+| Several arrays, `[{...}]⏎[{...}]` | A row for each array | Error | The objects of all of them |
+| `null` in the array | A row of nulls | Error | Error |
+| Numbers or lists in the array | A column called `json` | Error | Error |
+| A missing comma in the array | Error | Reads it | Error |
+| Two commas in a row, or one at the end | Error | Error | Error |
+| The array has no end | Error | Error after the last row | Error, but not if a `LIMIT` has enough before that |
+| Something after the array | Error | Error | Error |
+| A line break in a string | Error | Reads it | Error |
+| Line breaks in a nested value | It gets a type | It gets a type | They're spaces |
+
 **Compressed files** end with `.gz` or `.zst`. Tried on 2026-12-29, also with ClickHouse 27.1.1:
 
 | | DuckDB | DataFusion | ClickHouse | Ours |

@@ -19,7 +19,7 @@ There can be several statements with semicolons in between: queries, COPY, CREAT
 and EXPLAIN ANALYZE. If one of them fails, those after it don't run. Views are gone at the end.
 
 Tables are paths of files, such as 'hits.parquet', 'hits_*.parquet' or 's3://bucket/hits/*.parquet'. For S3,
-it uses the same settings as AWS's own tools. Besides Parquet, it reads JSON with an object in each line
+it uses the same settings as AWS's own tools. Besides Parquet, it reads JSON with an array or many objects
 ('.json', '.jsonl', '.ndjson'), and values with commas, semicolons, bars or tabs in between ('.csv', '.tsv'). Both can be
 compressed ('.csv.gz', '.json.zst').
 The first 1000 rows of these say which columns there are, and what their types are, unless there's another number.

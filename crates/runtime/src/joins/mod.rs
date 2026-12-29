@@ -57,7 +57,7 @@ pub use ways::GroupsFirst;
 use crate::{
     ColumnType, groups, Engine, Error, Input, Part, Result, Rows, Table,
     batch::{Batch, Filtering, Filters, OfTable, TableKernel, TextKernels},
-    copy::TakesLines,
+    copy::Target,
     limit::{QueryMemory, Reservation},
     memory::{self, StoredValues},
     recursion::Feeds,
@@ -170,7 +170,7 @@ fn position(scan: &Scan, source: ColumnSource) -> usize {
 
 impl Engine {
     /// `tables` are in the order of the query.
-    pub(crate) fn run_joins(&self, tables: &[Arc<Table>], names: &[String], joins: &Joins, to: Option<&dyn TakesLines>, memory: &QueryMemory, cancel: &Cancel) -> Result<Rows> {
+    pub(crate) fn run_joins(&self, tables: &[Arc<Table>], names: &[String], joins: &Joins, to: Option<&dyn Target>, memory: &QueryMemory, cancel: &Cancel) -> Result<Rows> {
         let mut run = Run { engine: self, tables, names, joins, to, memory, cancel, finished: vec![], stored: vec![] };
         let nothing = || self.run(&NoRows, &[(&joins.without_rows, self.options.filtering)], to, memory, cancel);
         if joins.without_rows.kind.output().limit == Some(0) {
@@ -269,7 +269,7 @@ struct Run<'a> {
     names: &'a [String],
     joins: &'a Joins,
     /// If the rows can go to a file right away.
-    to: Option<&'a dyn TakesLines>,
+    to: Option<&'a dyn Target>,
     memory: &'a QueryMemory,
     cancel: &'a Cancel,
     /// What's known about the tables that are stored, and the tables themselves.

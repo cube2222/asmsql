@@ -27,7 +27,7 @@ mod running;
 use crate::{
     Error, Options, Result,
     batch::{Batch, Columns, OfTable, TableKernel},
-    copy::TakesLines,
+    copy,
     group_table,
     limit::{QueryMemory, Reservation},
     pieces::{Buffers, Finisher, PieceRoom},
@@ -1248,7 +1248,7 @@ fn next_thread<'a>(shared: &'a Groups<'a>, waiting: &Mutex<Vec<Thread<'a>>>, tar
 }
 
 /// Merges what all threads have, and returns the result. For `running`, see [`Input::running`](crate::Input::running).
-pub fn finish(shared: &Groups, workers: Vec<Worker>, running: &[u32], to: Option<&dyn TakesLines>, cancel: &Cancel) -> Result<Rows> {
+pub fn finish(shared: &Groups, workers: Vec<Worker>, running: &[u32], to: Option<&dyn copy::Target>, cancel: &Cancel) -> Result<Rows> {
     let stop = Stop::new(cancel);
     let results = Results::of_groups(shared.output, shared.memory, &stop, true).going_to(to);
     let table = shared.table.map(|table| group_table::Ending::new(table, shared.output, shared.memory, &stop, to));

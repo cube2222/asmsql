@@ -42,6 +42,7 @@ Bugs that we came across in other engines and libraries while testing ours.
 | [Weekdays next to a week in `strptime`](#strptime-ignores-the-weekday-next-to-a-week) | DuckDB | Another day of the week | None found |
 | [`round` of a large float](#round-changes-a-number-thats-already-rounded) | Both | Last digit wrong | [Related](https://github.com/duckdb/duckdb/issues/29811), open |
 | [`round` with negative digits](#round-with-a-negative-number-of-digits-is-wrong-for-large-floats) | Both | Last digit wrong | None found |
+| [`COPY` to the output of the process](#copy-to-the-output-removes-what-was-written-before) | DuckDB | Earlier lines are lost | [Related](https://github.com/duckdb/duckdb/issues/2296) |
 | [Very long conditions](#very-long-conditions-end-the-process) | DataFusion | The process ends | [Open](https://github.com/apache/datafusion/issues/22936) |
 | [Aggregate that isn't used](#an-aggregate-that-isnt-used-can-cause-an-internal-error) | DuckDB | Internal error | None found |
 | [`\B` in regular expressions](#b-in-regular-expressions-causes-an-internal-error) | DuckDB | Internal error | [In RE2](https://github.com/google/re2/issues/677), open |
@@ -403,6 +404,21 @@ SELECT round(1964181474154481488::DOUBLE, -3);  -- 1.964181474154482e+18, but sh
 - **When:** it divides by 1,000 first, and the closest float to that ends in .5. Ours looks at what was cut off as well.
 - **Found:** 2026-12-28, by the random tests.
 - **Issue:** none found (2026-12-28).
+
+### `COPY` to the output removes what was written before
+
+DuckDB:
+
+```sh
+(echo before; duckdb -c "COPY (SELECT 1 AS a) TO '/dev/stdout' (FORMAT csv)"; echo after) > out.txt
+cat out.txt
+# "before" isn't there. Whatever is written later leaves a gap, if it was longer than the rows
+```
+
+- **Right:** the lines `before`, `a`, `1` and `after`, as with a pipe.
+- **When:** the output of the process is a file, and something was written there already. DuckDB opens the file again, which starts at its beginning and empties it. With a pipe in between, as in `duckdb ... | cat > out.txt`, it works.
+- **Found:** 2026-12-29, while trying `COPY`.
+- **Issue:** none found for this, on 2026-12-29. In an [older one](https://github.com/duckdb/duckdb/issues/2296), it wasn't possible at all.
 
 ## Crashes and errors
 

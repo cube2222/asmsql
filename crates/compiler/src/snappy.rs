@@ -1,4 +1,4 @@
-//! Generates Snappy decompressors.
+//! Generates Snappy decompressors, and a [compressor](snappy_compressor).
 //!
 //! Compressed data is a sequence of elements: literals, which are bytes of output, and copies of
 //! earlier output. The hard part is that an element's position depends on the size of the one before.
@@ -8,7 +8,10 @@
 //! Then a single load is enough to jump ahead by two elements. See
 //! `docs/research/20261228-reading-files.md`.
 
+mod compressor;
+
 use backend::{B16, BitRange, Builder, Cond, Function, Label, Mask, P, Val, Var, X};
+pub use compressor::{CompressFn, CompressorState, SNAPPY_BLOCK, SNAPPY_COMPRESSOR_SLACK, SNAPPY_PLACES, snappy_compressor};
 use std::{array::from_fn, mem::offset_of};
 
 /// The decompressors all do the same, but differ in what they are fast for. Elements that they aren't

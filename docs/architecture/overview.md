@@ -1,6 +1,6 @@
 # From SQL to a result
 
-How the engine works as a whole. More details: [planning](optimizer.md), [joins and subqueries](joins-and-subqueries.md), [grouping and sorting](grouping-and-sorting.md), [reading files](reading-files.md).
+How the engine works as a whole. More details: [planning](optimizer.md), [joins and subqueries](joins-and-subqueries.md), [grouping and sorting](grouping-and-sorting.md), [reading files](reading-files.md), [writing files](writing-files.md).
 
 ## The main idea
 

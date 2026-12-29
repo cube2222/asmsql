@@ -11,6 +11,7 @@ mod changes;
 mod common;
 mod conveniences;
 mod copy;
+mod copy_parquet;
 mod csv;
 mod dates;
 mod expressions;

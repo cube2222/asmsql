@@ -37,6 +37,8 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 - **A file isn't forced to the disk before it gets its name.** So it's always complete for other programs, but after a power failure, it could be broken. Waiting for the disk would make small files much slower.
 - **An empty text in CSV is `""`, and null is nothing,** as in PostgreSQL and DuckDB. If we read that again, [both are null](../clarifications.md#json-and-csv).
 - **In JSON files, line breaks within a value of the type `JSON` become spaces,** because each row has to stay on one line.
+- **If a column of texts has bytes that aren't valid UTF-8, a Parquet file declares all of it as bytes.** Otherwise, others couldn't read the file. DuckDB then shows it as `BLOB`.
+- **Intervals in Parquet files are cut to milliseconds,** because the format has nothing smaller, and negative ones are an error. Both are as in DuckDB.
 
 ## Waiting for Kuba
 

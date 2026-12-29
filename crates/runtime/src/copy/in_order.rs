@@ -108,19 +108,23 @@ impl<C: Consumer> InOrder<C> {
         self.lock().part(number).is_started = true;
     }
 
-    /// Adds something at the end of a part. It takes so many bytes. This waits if there's too much, unless `is_over`.
-    pub fn add(&self, number: usize, item: C::Item, bytes: usize, is_over: impl Fn() -> bool) -> Result<()> {
+    /// Adds something at the end of a part. It takes so many bytes.
+    pub fn add(&self, number: usize, item: C::Item, bytes: usize) -> Result<()> {
         let mut state = self.lock();
         state.part(number).items.push((item, bytes));
         state.waiting += bytes;
-        let mut state = self.pass_on(state)?;
+        self.pass_on(state).map(drop)
+    }
+
+    /// Whoever works on this part has to call this before making more of it. It waits if there's too much already, unless `is_over`.
+    pub fn wait(&self, number: usize, is_over: impl Fn() -> bool) {
+        let mut state = self.lock();
         while state.has_to_wait(number, self.most) && !is_over() {
             state = self.changed.wait_timeout(state, LOOK_AGAIN).unwrap().0;
         }
-        Ok(())
     }
 
-    /// Nothing else comes from this part after the last item. This never waits, because the thread has nothing left.
+    /// Nothing else comes from this part after the last item.
     pub fn end(&self, number: usize, last: Option<(C::Item, usize)>) -> Result<()> {
         let mut state = self.lock();
         state.waiting += last.as_ref().map_or(0, |(_, bytes)| *bytes);
@@ -200,7 +204,8 @@ mod tests {
                 }
                 order.start(number);
                 for item in 0..number * 7 % 5 {
-                    order.add(number, (number, item), 10, || false)?;
+                    order.add(number, (number, item), 10)?;
+                    order.wait(number, || false);
                 }
                 order.end(number, None)?;
             }
@@ -232,7 +237,8 @@ mod tests {
                 order.start(1);
                 has_started.wait();
                 for item in 0..100 {
-                    order.add(1, (1, item), 10, || false).unwrap();
+                    order.add(1, (1, item), 10).unwrap();
+                    order.wait(1, || false);
                     added.fetch_add(1, Relaxed);
                 }
                 order.end(1, None).unwrap();
@@ -242,7 +248,10 @@ mod tests {
             std::thread::sleep(Duration::from_millis(100));
             assert_eq!(added.load(Relaxed), 5);
             // This one never waits, although there's too much already.
-            (0..100).for_each(|item| order.add(0, (0, item), 10, || false).unwrap());
+            for item in 0..100 {
+                order.add(0, (0, item), 10).unwrap();
+                order.wait(0, || false);
+            }
             assert_eq!(added.load(Relaxed), 5);
             order.end(0, None).unwrap();
         });
@@ -261,8 +270,7 @@ mod tests {
         let order = InOrder::new(Collected { all: vec![], fails_after: usize::MAX, is_slow: false }, 0);
         for number in [2, 0, 1] {
             order.start(number);
-            // Nothing else runs that could make room.
-            order.add(number, (number, 0), 10, || true).unwrap();
+            order.add(number, (number, 0), 10).unwrap();
         }
         assert_eq!(order.finish().unwrap().all, [(0, 0), (1, 0), (2, 0)]);
     }

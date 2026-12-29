@@ -1027,6 +1027,13 @@ pub struct Loop {
     pub bounds: Vec<Bounds>,
 }
 
+impl Loop {
+    /// Whether it appends rows to partitions, which can have too little room for them. Then it [ends early](crate::GroupState::full), and goes on later.
+    pub fn fills_partitions(&self) -> bool {
+        matches!(self.steps.last(), Some(Step::Push { .. }))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Input {
     /// The rows of a batch, several at once.

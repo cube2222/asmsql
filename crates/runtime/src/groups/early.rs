@@ -6,7 +6,7 @@
 //! if no two rows share a group, all of this together doesn't move more than twice as much as there is in the end. And if there are only a
 //! few groups, its table can grow until it has all of them, and the partitions aren't needed anymore.
 
-use super::{Chunk, Collector, Merger, PARTITION_BITS, PATIENCE, Part, Strategy, first_chunk, in_order};
+use super::{Chunk, Collector, Merger, PARTITION_BITS, PATIENCE, Part, Strategy, in_order, next_chunk};
 use crate::Result;
 
 /// If it leaves less than one of this many groups, the next rows go to the table first, which may then get large enough for all of them.
@@ -14,10 +14,6 @@ const MANY_SHARED: usize = 4;
 
 /// But not larger than this, in bytes. The caches are smaller, and then partitions are as fast.
 const LARGEST_TABLE: usize = 64 << 20;
-
-/// Every partition always has a chunk with room for some batches. Merging can't change that, so it's only worth it if there's this many times
-/// as much in the partitions.
-const ENOUGH_CHUNKS: usize = 2;
 
 /// When to do that.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -38,12 +34,9 @@ impl Collector<'_> {
             MergeEarly::Always => true,
             MergeEarly::Never => false,
         };
-        let bytes = |partitions: &super::Partitions| (0..partitions.next.len()).map(|p| partitions.bytes(p)).sum::<usize>();
-        let least = match shared.options.groups.merge_early {
-            MergeEarly::Always => 0,
-            _ => ENOUGH_CHUNKS * (first_chunk(shared.layout().size) << PARTITION_BITS),
-        };
-        if !wants || bytes(partitions) < self.merge_at.max(least) {
+        let bytes = |partitions: &super::Partitions| (0..partitions.rooms.len()).map(|p| partitions.bytes(p)).sum::<usize>();
+        // They can't have more than their memory, and looking at that takes far less time.
+        if !wants || partitions.capacity < self.merge_at || bytes(partitions) < self.merge_at {
             return Ok(());
         }
         let before = bytes(partitions);
@@ -63,12 +56,11 @@ impl Collector<'_> {
     fn merge_partitions(&mut self) -> Result<()> {
         let Collector { shared, partitions: Some(partitions), texts, pieces, .. } = self else { unreachable!("there's something to merge") };
         let (layout, mut merger) = (shared.layout(), Merger::new(shared)?);
-        partitions.finish();
         partitions.start_morsel(None);
         // Better texts and pieces of all partitions are in here.
         let _others = (texts.start_again(PARTITION_BITS), pieces.start_again());
-        for number in 0..partitions.next.len() {
-            let (part, chunks) = (Part { number, bits: PARTITION_BITS }, std::mem::take(&mut partitions.chunks[number]));
+        for number in 0..partitions.rooms.len() {
+            let (part, chunks) = (Part { number, bits: PARTITION_BITS }, partitions.take(number));
             if chunks.is_empty() {
                 continue;
             }
@@ -78,11 +70,9 @@ impl Collector<'_> {
             let table = &merger.table;
             let _strings = texts.start_partition_again(number);
             let bytes = table.used * layout.size;
-            // With as much room for the next rows as a new partition has.
-            let capacity = bytes + first_chunk(layout.size);
+            let capacity = bytes + next_chunk(bytes, layout.size);
             let reservation = shared.memory.reserve(capacity)?;
             let mut chunk = Chunk { memory: Vec::with_capacity(capacity.div_ceil(8)), used: bytes, morsels: vec![], _reservation: reservation };
-            let end = unsafe { chunk.memory.as_mut_ptr().cast::<u8>().add(capacity) };
             let mut next = chunk.memory.as_mut_ptr().cast::<u8>();
             for group in (0..table.slots).filter(|slot| !table.is_empty(*slot)).map(|slot| table.pointer(slot)) {
                 unsafe {
@@ -95,10 +85,8 @@ impl Collector<'_> {
                 }
             }
             merger.groups = table.used << part.bits;
-            partitions.chunks[number].push(chunk);
-            (partitions.next[number], partitions.end[number], partitions.full[number]) = (next, end, 0);
+            partitions.push(number, chunk, capacity);
         }
-        partitions.room = 0;
         Ok(())
     }
 }

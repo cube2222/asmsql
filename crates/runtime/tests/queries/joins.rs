@@ -1152,9 +1152,9 @@ fn few_groups_of_many_pairs() {
     };
     let all = run(MergeEarly::Never, 8 << 30).unwrap();
     assert_eq!(all.len(), 2000);
-    assert!(matches!(run(MergeEarly::Never, 400 << 20), Err(Error::QueryMemory(_))));
-    assert!(run(MergeEarly::IfNeeded, 400 << 20).unwrap() == all);
-    assert!(run(MergeEarly::Always, 400 << 20).unwrap() == all);
+    assert!(matches!(run(MergeEarly::Never, 200 << 20), Err(Error::QueryMemory(_))));
+    assert!(run(MergeEarly::IfNeeded, 200 << 20).unwrap() == all);
+    assert!(run(MergeEarly::Always, 200 << 20).unwrap() == all);
 }
 
 /// Aggregates over all pairs in a range, by hand and as a subquery. They don't need the pairs, but the result has to be the same.

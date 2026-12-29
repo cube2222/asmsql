@@ -3,7 +3,7 @@
 //! All numbers are extended to 64 bits, with their sign unless they don't have one.
 
 use super::{
-    Failures, GroupState, NewText, Parameters, address, advance, calendar::{self, SingleDate}, column_pointers, concat::{FormPart, TextWriter}, condition, division, floats,
+    Failures, GroupState, NewText, Parameters, PartitionRoom, address, advance, calendar::{self, SingleDate}, column_pointers, concat::{FormPart, TextWriter}, condition, division, floats,
     pack,
     texts::{self, NewTexts},
 };
@@ -130,9 +130,14 @@ struct Table {
 }
 
 struct Partitions {
-    ends: Var<P>,
+    rooms: Var<P>,
     shift: Var<X>,
     mask: Var<X>,
+    /// The one of the current row, and where to go if it's full.
+    partition: Var<X>,
+    full: Label,
+    /// How many rows were done before.
+    start: Var<X>,
 }
 
 /// The rest of the code for finding a group. It's for the rare cases, so it comes after the loop.
@@ -232,10 +237,14 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
         group: f.uninitialized(),
     });
     let partitions = uses(|s| matches!(s, Step::Push { .. })).then(|| Partitions {
-        ends: pointer(f, offset_of!(GroupState, partitions)),
+        rooms: pointer(f, offset_of!(GroupState, partitions)),
         shift: number(f, offset_of!(GroupState, partition_shift)),
         mask: number(f, offset_of!(GroupState, partition_mask)),
+        partition: f.uninitialized(),
+        full: f.label(),
+        start: number(f, offset_of!(GroupState, start)),
     });
+    let start = partitions.as_ref().map(|partitions| partitions.start);
     let partition = uses(|s| matches!(s, Step::KeepPartition { .. }))
         .then(|| (number(f, offset_of!(GroupState, partition)), number(f, offset_of!(GroupState, partition_shift))));
     let output = uses(|s| matches!(s, Step::Output { .. } | Step::Concat { .. })).then(|| pointer(f, offset_of!(GroupState, output)));
@@ -276,9 +285,22 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
     let (done, next) = (f.label(), f.label());
     let left = match body.input {
         Input::Buffer { filtered: true } => f.ldr_x(state, offset_of!(GroupState, buffered)),
-        Input::Slots => find_groups(f, &pipeline.layout, parameters),
+        Input::Slots => match start {
+            None => find_groups(f, &pipeline.layout, parameters),
+            Some(start) => {
+                // They were found before.
+                let buffered = f.ldr_x(state, offset_of!(GroupState, buffered));
+                let (count, are_known) = (f.variable(buffered), f.label());
+                f.branch_not_zero(start, are_known);
+                let found = find_groups(f, &pipeline.layout, parameters);
+                f.set(count, found);
+                f.place(are_known);
+                f.get(count)
+            }
+        },
         _ => f.get(rows),
     };
+    let left = start.map_or(left, |start| f.sub_x(left, start));
     let left = f.variable(left);
     if body.input != Input::Queue {
         f.branch_zero(left, done);
@@ -289,21 +311,33 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
         Input::Batch | Input::NewTexts => unreachable!("these have their own kinds of loops"),
         Input::Buffer { filtered } => {
             let hashes = uses(|s| matches!(s, Step::BufferedHash(_))).then(|| pointer(f, offset_of!(GroupState, hashes)));
-            let zero = f.mov_x_imm(0);
-            let index = f.variable(zero);
+            let first = if let Some(start) = start { f.get(start) } else { f.mov_x_imm(0) };
+            let index = f.variable(first);
             numbers = filtered.then(|| pointer(f, offset_of!(GroupState, rows)));
             let row = if filtered { f.uninitialized() } else { index };
             Position::Batch { row, index, hashes }
         }
         Input::Groups | Input::Rows | Input::Queue => {
-            let first = f.get(input);
+            let first = if let Some(start) = start {
+                let size = f.constant::<X>(pipeline.layout.size as u64);
+                f.madd_p(input, start, size)
+            } else {
+                f.get(input)
+            };
             Position::Group(f.variable(first))
         }
         Input::RowPointers => {
             let first = f.get(input);
             Position::Pointer { next: f.variable(first), row: f.uninitialized() }
         }
-        Input::Slots => Position::Slot { next: pointer(f, offset_of!(GroupState, rows)), row: f.uninitialized() },
+        Input::Slots => {
+            let all = pointer(f, offset_of!(GroupState, rows));
+            let next = start.map_or(all, |start| {
+                let next = f.add_p_scaled(all, start, 2);
+                f.variable(next)
+            });
+            Position::Slot { next, row: f.uninitialized() }
+        }
         Input::Numbered => {
             let (others, number) = Numbered::new(f, steps, &pipeline.layout, parameters);
             numbered = Some(others);
@@ -361,7 +395,7 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
         }
     }
 
-    let Generator { f, position, output, .. } = &mut g;
+    let Generator { f, position, output, partitions, .. } = &mut g;
     if body.input == Input::Queue {
         // A row was added. If this one fails later on, those before it have to be known.
         let output = output.expect("it makes rows");
@@ -398,6 +432,20 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
     }
     f.branch_not_zero(left, start);
     f.jump(done);
+    if let Some(Partitions { partition, full, .. }) = partitions {
+        f.place(*full);
+        f.str_x(*partition, state, offset_of!(GroupState, full));
+        let done_before = match (position, body.input) {
+            (Position::Batch { index, .. }, _) => f.get(*index),
+            (_, Input::Slots) => {
+                let count = f.ldr_x(state, offset_of!(GroupState, buffered));
+                f.sub_x(count, left)
+            }
+            _ => f.sub_x(rows, left),
+        };
+        f.str_x(done_before, state, offset_of!(GroupState, start));
+        f.jump(done);
+    }
     g.rest_of_search();
     g.f.place(done);
     g.finish();
@@ -949,10 +997,14 @@ impl Generator<'_> {
                 return f.set(table.group, group);
             }
             Step::Push { hash, fields } => {
-                let &Partitions { ends, shift, mask } = self.partitions.as_ref().unwrap();
-                let partition = f.lsr_x_by(get(hash).number, shift);
-                let partition = f.and_x(partition, mask);
-                let end = f.ldr_p_at(ends, partition);
+                let &Partitions { rooms, shift, mask, partition, full, .. } = self.partitions.as_ref().unwrap();
+                let number = f.lsr_x_by(get(hash).number, shift);
+                let number = f.and_x(number, mask);
+                f.set(partition, number);
+                let room = f.add_p_scaled(rooms, partition, 4);
+                let (end, last) = f.ldp_p(room, offset_of!(PartitionRoom, next));
+                let left = f.distance(last, end);
+                f.branch_zero(left, full);
                 for (value, field) in fields.iter().zip(&self.made.fields) {
                     store(f, end, *field, get(value).number);
                 }
@@ -962,7 +1014,7 @@ impl Generator<'_> {
                     list.write_down(f, text, get(hash).number, has_address);
                 }
                 let end = f.add_bytes(end, self.made.size);
-                return f.str_p_at(end, ends, partition);
+                return f.str_p(end, room, offset_of!(PartitionRoom, next));
             }
             Step::OfText { out, function, text, rest } => {
                 let present = get(&text[0]).present;

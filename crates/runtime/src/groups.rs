@@ -38,7 +38,7 @@ use crate::{
     sort,
     text::{GroupTexts, Texts},
 };
-use compiler::{FieldType, GroupState, GroupTable, Grouped, Grouping, LARGEST_KNOWN, Layout, LeftOfGroup, Next, Output, OverTable, PLACES_IN_MORSEL, RowsToSort, RunningGroups, Ways, size_for};
+use compiler::{FieldType, GroupState, GroupTable, Grouped, Grouping, LARGEST_KNOWN, Layout, LeftOfGroup, NOT_FULL, Next, Output, OverTable, PLACES_IN_MORSEL, PartitionRoom, RowsToSort, RunningGroups, Ways, size_for};
 use first::{First, LOOK_AT_SLOTS, SharedFirst};
 use running::complete_all;
 pub use early::MergeEarly;
@@ -292,14 +292,12 @@ impl<'a> Shared<'a> {
     /// # Safety
     /// There must be this many groups or slots.
     unsafe fn partition<'b>(&'b self, groups: *const u8, count: usize, partitions: &mut Partitions<'b>) -> Result<()> {
-        let size = self.layout().size;
-        for start in (0..count).step_by(BATCH) {
-            let count = BATCH.min(count - start);
-            partitions.make_room(count, size, self.memory)?;
-            unsafe { self.partition_groups.run(groups.add(start * size), count, &mut partitions.state())? };
-            partitions.added(count, size);
+        let mut state = partitions.state();
+        loop {
+            unsafe { self.partition_groups.run(groups, count, &mut state)? };
+            let Some(partition) = take_full(&mut state) else { return Ok(()) };
+            partitions.make_room(partition, self.layout().size, self.memory)?;
         }
-        Ok(())
     }
 
     /// Into how many parts to split groups with so many bytes of text. Even a few of them are worth it then, because their texts still have to be put together, and
@@ -438,15 +436,14 @@ struct Partitions<'a> {
     /// The first of these bits, and how many there are.
     skip: usize,
     bits: usize,
-    /// For each partition, where the next group goes, and the end of the memory for it. That's always in
-    /// its last chunk.
-    next: Vec<*mut u8>,
-    end: Vec<*mut u8>,
+    /// Where the next group of each partition goes, which is always in its last chunk. If there's no more room, generated code stops, and
+    /// [`Self::make_room`] adds a chunk. So partitions without any groups don't have any memory either.
+    rooms: Vec<PartitionRoom>,
     chunks: Vec<Vec<Chunk<'a>>>,
     /// How much is in all chunks but the last one, in bytes.
     full: Vec<usize>,
-    /// How much certainly fits into every partition, in bytes. So most batches don't have to look at all of them.
-    room: usize,
+    /// How much memory all chunks have together, in bytes.
+    capacity: usize,
     /// The one that the next rows are from, and whether that's known for all of them. See [`Chunk::morsels`].
     morsel: Option<usize>,
     is_ordered: bool,
@@ -455,44 +452,55 @@ struct Partitions<'a> {
 // The pointers are to memory that it owns.
 unsafe impl Send for Partitions<'_> {}
 
-/// How much room a new partition has, given the size of a group. That's a batch at least, and the same again.
-fn first_chunk(size: usize) -> usize {
-    2 * BATCH * size
+const NO_ROOM: PartitionRoom = PartitionRoom { next: null_mut(), end: null_mut() };
+
+/// The size of a new chunk for a partition that has so much in the others, in bytes. It grows with that, so that at most a third of the memory isn't used. A chunk
+/// ends right after a group.
+fn next_chunk(before: usize, size: usize) -> usize {
+    (before / 2).clamp(FIRST_CHUNK, LARGEST_CHUNK).max(size) / size * size
+}
+
+const FIRST_CHUNK: usize = 4 << 10;
+const LARGEST_CHUNK: usize = 1 << 20;
+
+/// If generated code has stopped because a partition is full, this returns which one, and the same state can be used again to go on.
+fn take_full(state: &mut GroupState) -> Option<usize> {
+    let partition = std::mem::replace(&mut state.full, NOT_FULL);
+    (partition != NOT_FULL).then_some(partition as usize)
 }
 
 impl<'a> Partitions<'a> {
     fn new(skip: usize, bits: usize) -> Self {
-        let none = || vec![null_mut(); 1 << bits];
-        Partitions { skip, bits, next: none(), end: none(), chunks: (0..1 << bits).map(|_| vec![]).collect(), full: vec![0; 1 << bits], room: 0, morsel: None, is_ordered: true }
+        let rooms = vec![NO_ROOM; 1 << bits];
+        Partitions { skip, bits, rooms, chunks: (0..1 << bits).map(|_| vec![]).collect(), full: vec![0; 1 << bits], capacity: 0, morsel: None, is_ordered: true }
     }
 
-    /// Makes sure that this many groups fit into every partition.
-    fn make_room(&mut self, groups: usize, size: usize, memory: &'a QueryMemory) -> Result<()> {
-        let bytes = groups * size;
-        if self.room >= bytes {
-            return Ok(());
-        }
-        self.room = usize::MAX;
-        for p in 0..self.next.len() {
-            let left = self.end[p] as usize - self.next[p] as usize;
-            if left >= bytes {
-                self.room = self.room.min(left);
-                continue;
-            }
-            self.full[p] = self.bytes(p);
-            self.close(p);
-            // Starts small, for queries with few groups.
-            let chunks = &mut self.chunks[p];
-            let capacity = first_chunk(size) << chunks.len().min(3);
-            let reservation = memory.reserve(capacity)?;
-            let morsels = self.morsel.iter().filter(|_| self.is_ordered).map(|morsel| (*morsel, 0)).collect();
-            let mut chunk = Chunk { memory: Vec::with_capacity(capacity.div_ceil(8)), used: 0, morsels, _reservation: reservation };
-            self.next[p] = chunk.memory.as_mut_ptr().cast();
-            self.end[p] = unsafe { self.next[p].add(capacity) };
-            chunks.push(chunk);
-            self.room = self.room.min(capacity);
-        }
+    /// Adds a chunk to a partition whose last one is full.
+    fn make_room(&mut self, partition: usize, size: usize, memory: &'a QueryMemory) -> Result<()> {
+        self.close(partition);
+        self.full[partition] += self.chunks[partition].last().map_or(0, |chunk| chunk.used);
+        let capacity = next_chunk(self.full[partition], size);
+        let reservation = memory.reserve(capacity)?;
+        let morsels = self.morsel.iter().filter(|_| self.is_ordered).map(|morsel| (*morsel, 0)).collect();
+        self.push(partition, Chunk { memory: Vec::with_capacity(capacity.div_ceil(8)), used: 0, morsels, _reservation: reservation }, capacity);
         Ok(())
+    }
+
+    /// Adds a chunk with room for so many bytes. The next groups go there.
+    fn push(&mut self, partition: usize, mut chunk: Chunk<'a>, room: usize) {
+        let start = chunk.memory.as_mut_ptr().cast::<u8>();
+        self.rooms[partition] = unsafe { PartitionRoom { next: start.add(chunk.used), end: start.add(room) } };
+        self.capacity += chunk.memory.capacity() * 8;
+        self.chunks[partition].push(chunk);
+    }
+
+    /// Removes all chunks of a partition.
+    fn take(&mut self, partition: usize) -> Vec<Chunk<'a>> {
+        self.close(partition);
+        let chunks = std::mem::take(&mut self.chunks[partition]);
+        self.capacity -= chunks.iter().map(|chunk| chunk.memory.capacity() * 8).sum::<usize>();
+        (self.rooms[partition], self.full[partition]) = (NO_ROOM, 0);
+        chunks
     }
 
     /// The next rows are from this morsel. If they are from several ones, the order of the others doesn't help anymore.
@@ -501,7 +509,7 @@ impl<'a> Partitions<'a> {
             return;
         }
         (self.morsel, self.is_ordered) = (morsel, morsel.is_some());
-        for (chunks, next) in self.chunks.iter_mut().zip(&self.next) {
+        for (chunks, PartitionRoom { next, .. }) in self.chunks.iter_mut().zip(&self.rooms) {
             match (morsel, chunks.last_mut()) {
                 (Some(morsel), Some(chunk)) => chunk.morsels.push((morsel, *next as usize - chunk.memory.as_ptr() as usize)),
                 _ => chunks.iter_mut().for_each(|chunk| chunk.morsels.clear()),
@@ -509,22 +517,21 @@ impl<'a> Partitions<'a> {
         }
     }
 
-    /// To be called after generated code added groups. All of them could be in the same partition.
-    fn added(&mut self, groups: usize, size: usize) {
-        self.room -= groups * size;
-    }
-
     /// Sets the size of the last chunk.
     fn close(&mut self, partition: usize) {
         if let Some(chunk) = self.chunks[partition].last_mut() {
-            chunk.used = self.next[partition] as usize - chunk.memory.as_ptr() as usize;
+            chunk.used = self.rooms[partition].next as usize - chunk.memory.as_ptr() as usize;
         }
+    }
+
+    fn is_full(&self, partition: usize) -> bool {
+        self.rooms[partition].next == self.rooms[partition].end
     }
 
     /// For generated code.
     fn state(&mut self) -> GroupState {
         GroupState {
-            partitions: self.next.as_mut_ptr(),
+            partitions: self.rooms.as_mut_ptr(),
             partition_shift: (32 - self.skip - self.bits) as u64,
             partition_mask: (1 << self.bits) - 1,
             ..NO_STATE
@@ -534,12 +541,12 @@ impl<'a> Partitions<'a> {
     /// How much is in a partition.
     fn bytes(&self, partition: usize) -> usize {
         let start = self.chunks[partition].last().map_or(0, |chunk| chunk.memory.as_ptr() as usize);
-        self.full[partition] + self.next[partition] as usize - start
+        self.full[partition] + self.rooms[partition].next as usize - start
     }
 
     /// The groups in each partition.
     fn finish(&mut self) -> &mut [Vec<Chunk<'a>>] {
-        (0..self.next.len()).for_each(|p| self.close(p));
+        (0..self.rooms.len()).for_each(|p| self.close(p));
         &mut self.chunks
     }
 
@@ -550,7 +557,9 @@ impl<'a> Partitions<'a> {
             chunks.drain(..chunks.len().saturating_sub(1));
             chunks.iter_mut().for_each(|chunk| chunk.morsels.clear());
             self.full[p] = 0;
-            self.next[p] = chunks.last_mut().map_or(null_mut(), |chunk| chunk.memory.as_mut_ptr().cast());
+            if let Some(chunk) = chunks.last_mut() {
+                self.rooms[p].next = chunk.memory.as_mut_ptr().cast();
+            }
         }
         (self.morsel, self.is_ordered) = (None, true);
     }
@@ -583,7 +592,7 @@ impl Window {
     fn start(&mut self, partitions: &Partitions) {
         self.rows = 0;
         self.before.clear();
-        self.before.extend((0..partitions.next.len()).map(|p| partitions.bytes(p)));
+        self.before.extend((0..partitions.rooms.len()).map(|p| partitions.bytes(p)));
     }
 
     /// The same for new partitions, which are still empty.
@@ -654,50 +663,62 @@ impl<'a> Collector<'a> {
     }
 
     /// Adds at most this many rows. `run` does it with one of the kernels, and returns how many there were.
-    fn add<K>(&mut self, most: usize, ways: &Ways<K>, run: impl FnOnce(&K, &mut GroupState) -> Result<usize>) -> Result<()> {
+    fn add<K>(&mut self, most: usize, ways: &Ways<K>, mut run: impl FnMut(&K, &mut GroupState) -> Result<usize>) -> Result<()> {
         if self.in_table != self.morsel {
             self.end_morsel(false)?;
         }
         while self.direct == 0 && !self.table.has_room(most) {
             self.full(most)?;
         }
-        if self.direct > 0 && self.partitions.as_ref().is_some_and(|partitions| partitions.room < most * self.shared.layout().size) {
-            self.merge_if_needed()?;
+        if self.direct > 0 {
+            return self.add_directly(most, |state| run(&ways.partition_rows, state));
         }
-        let Collector { shared, table, .. } = self;
-        let direct = self.direct > 0;
-        let (kernel, mut state) = if direct {
-            let partitions = self.partitions.get_or_insert_with(|| Partitions::new(0, PARTITION_BITS));
-            partitions.start_morsel(self.morsel);
-            partitions.make_room(most, shared.layout().size, shared.memory)?;
-            (&ways.partition_rows, partitions.state())
-        } else {
-            self.in_table = self.morsel.filter(|_| self.rows == 0 || self.in_table == self.morsel);
-            // Once a table was full, a good part of the rows start a new group.
-            let kernel = if self.was_full { &ways.aggregate_new } else { &ways.aggregate };
-            (kernel, table.state(Part::ALL))
-        };
-        self.texts.start(&mut state, self.partitions.is_some().then_some(PARTITION_BITS));
-        self.pieces.start(&mut state, most)?;
+        let Collector { table, texts, pieces, .. } = self;
+        self.in_table = self.morsel.filter(|_| self.rows == 0 || self.in_table == self.morsel);
+        // Once a table was full, a good part of the rows start a new group.
+        let kernel = if self.was_full { &ways.aggregate_new } else { &ways.aggregate };
+        let mut state = table.state(Part::ALL);
+        texts.start(&mut state, self.partitions.is_some().then_some(PARTITION_BITS));
+        pieces.start(&mut state, most)?;
         let rows = run(kernel, &mut state)?;
         unsafe {
-            self.texts.finish(&state)?;
-            self.pieces.finish(&state)?;
+            texts.finish(&state)?;
+            pieces.finish(&state)?;
         }
-        if direct {
-            self.direct = self.direct.saturating_sub(rows);
-            self.window.rows += rows;
-            let partitions = self.partitions.as_mut().expect("rows were just added to them");
-            partitions.added(rows, shared.layout().size);
-            if self.window.rows >= WINDOW && shared.options.groups.strategy == Strategy::Adaptive {
-                if self.window.is_uneven(partitions, shared.layout().size) {
-                    (self.direct, self.patience) = (0, PATIENCE);
-                }
-                self.window.start(partitions);
+        table.used = state.used as usize;
+        self.rows += rows;
+        Ok(())
+    }
+
+    /// Adds rows to the partitions, each as a group of its own.
+    fn add_directly(&mut self, most: usize, mut run: impl FnMut(&mut GroupState) -> Result<usize>) -> Result<()> {
+        let morsel = self.morsel;
+        let partitions = self.partitions.get_or_insert_with(|| Partitions::new(0, PARTITION_BITS));
+        partitions.start_morsel(morsel);
+        let mut state = partitions.state();
+        let rows = loop {
+            self.texts.start(&mut state, Some(PARTITION_BITS));
+            self.pieces.start(&mut state, most)?;
+            let rows = run(&mut state)?;
+            unsafe {
+                self.texts.finish(&state)?;
+                self.pieces.finish(&state)?;
             }
-        } else {
-            table.used = state.used as usize;
-            self.rows += rows;
+            let Some(partition) = take_full(&mut state) else { break rows };
+            self.merge_if_needed()?;
+            let partitions = self.partitions.as_mut().expect("rows were just added to them");
+            if partitions.is_full(partition) {
+                partitions.make_room(partition, self.shared.layout().size, self.shared.memory)?;
+            }
+        };
+        self.direct = self.direct.saturating_sub(rows);
+        self.window.rows += rows;
+        let partitions = self.partitions.as_ref().expect("rows were just added to them");
+        if self.window.rows >= WINDOW && self.shared.options.groups.strategy == Strategy::Adaptive {
+            if self.window.is_uneven(partitions, self.shared.layout().size) {
+                (self.direct, self.patience) = (0, PATIENCE);
+            }
+            self.window.start(partitions);
         }
         Ok(())
     }

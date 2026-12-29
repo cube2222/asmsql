@@ -55,6 +55,22 @@ On the M4, on 2026-12-23:
 
 **Still open:** why distinct values and texts got slower, although the estimate was right for them. Claude's guess is that merging the large tables of all threads doesn't fit into the cache, unlike partitions. And whether only groups with several values, which gain the most, could have larger tables.
 
+### Partitions with chunks of the right size
+
+**Room for a whole batch in each partition was most of the memory.** Generated code used to append rows without any check. So each thread needed room for 2,048 groups in each of its 256 partitions, for every grouping, which is 25 MB for groups of 24 bytes, or more. Since 2026-12-29, the loop stops at a partition that's full, and goes on once it has a new chunk. These start with 4 KB, and later ones have half of what's there already. (The process as a whole, 8 threads, TPC-H at scale factor 1 and ClickBench's files on the Linux machine)
+
+| | Memory in MB | CPU time in ms |
+|---|---|---|
+| `count(DISTINCT l_partkey)` with `CUBE` over 3 keys | 2,600 → 888 | 709 → 711 |
+| `ROLLUP` over 3 keys, with 10,000 suppliers | 1,026 → 488 | 186 → 174 |
+| 4.6M different texts | 797 → 556 | 239 → 240 |
+| `string_agg` for 1.5M keys | 557 → 364 | 156 → 153 |
+| 200,000 keys | 213 → 147 | 64 → 62 |
+| All of ClickBench, added up | 16,586 → 12,395 | 5,138 → 5,109 |
+| All of TPC-H, added up | 3,666 → 3,515 | 1,703 → 1,703 |
+
+The check itself takes three more instructions for each row, which can't be measured. Smaller chunks without it, for a bit more than one batch, hadn't helped at all.
+
 ### When memory gets scarce
 
 Rows that go straight to the partitions can fill the memory, although there are few groups in the end. So threads merge their partitions early then. If no two rows share a group, that's in vain, and takes 2.1 times as long as with enough memory. (2026-12-25)

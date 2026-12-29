@@ -2,7 +2,7 @@
 
 use crate::{Result, batch::Columns, kernels::compile};
 use backend::Kernel;
-use compiler::{ColumnBatch, DIVISION_BY_ZERO, DONE, Error, GroupState, OUT_OF_RANGE, PLACES_IN_MORSEL, Pipeline, PipelineFn, ROWS_PER_STEP, SUM_OVERFLOW, error_at};
+use compiler::{ColumnBatch, DIVISION_BY_ZERO, DONE, Error, GroupState, NOT_FULL, OUT_OF_RANGE, PLACES_IN_MORSEL, Pipeline, PipelineFn, ROWS_PER_STEP, SUM_OVERFLOW, error_at};
 use std::{ptr::{null, null_mut}, sync::OnceLock};
 
 /// How many rows the generated code gets at once. A multiple of 64, so that batches start at whole
@@ -107,6 +107,8 @@ pub const NO_STATE: GroupState = GroupState {
     partitions: null_mut(),
     partition_shift: 0,
     partition_mask: 0,
+    full: NOT_FULL,
+    start: 0,
     partition: 0,
     hashes: null_mut(),
     rows: null_mut(),

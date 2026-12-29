@@ -60,11 +60,15 @@ pub struct GroupState {
     pub mask: u64,
     /// The number of slots that are taken.
     pub used: u64,
-    /// For each partition, where its next group goes. All of them need room for the whole input.
-    pub partitions: *mut *mut u8,
+    /// Where the groups of each partition go.
+    pub partitions: *mut PartitionRoom,
     /// A group goes to partition `hash >> partition_shift & partition_mask`.
     pub partition_shift: u64,
     pub partition_mask: u64,
+    /// If there's no more room in a partition, that's its number, and otherwise [`NOT_FULL`]. `start` is how many rows are done then. Once there's room, the same call goes on from
+    /// there.
+    pub full: u64,
+    pub start: u64,
     /// Which partition to merge. This is the whole `hash >> partition_shift`.
     pub partition: u64,
     /// Hashes and row numbers, passed from one loop to the next. They need room for 8 more than the batch
@@ -117,6 +121,17 @@ pub struct GroupState {
     /// For [`Input::Numbered`].
     pub windows: *const WindowState,
 }
+
+/// Memory for the groups of a partition: where the next one goes, and the end, which has to come right after one.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct PartitionRoom {
+    pub next: *mut u8,
+    pub end: *mut u8,
+}
+
+/// See [`GroupState::full`].
+pub const NOT_FULL: u64 = u64::MAX;
 
 /// A text that has to be copied.
 #[repr(C)]
@@ -183,7 +198,17 @@ impl Pipeline {
             (f.label(), f.variable(none))
         });
         let failures = Failures { sum: f.label(), range: f.label(), zero: f.label(), text };
-        for l in &self.loops {
+        // If there was no room in a partition, everything before the loop that fills them is done already.
+        let filling = self.loops.iter().position(|l| l.fills_partitions());
+        let goes_on = filling.filter(|number| *number > 0).map(|_| {
+            let (label, start) = (f.label(), f.ldr_x(parameters.state, offset_of!(GroupState, start)));
+            f.branch_not_zero(start, label);
+            label
+        });
+        for (number, l) in self.loops.iter().enumerate() {
+            if let Some(label) = goes_on.filter(|_| filling == Some(number)) {
+                f.place(label);
+            }
             match l.input {
                 Input::Batch => batch::generate(&mut f, self, l, nulls, few_pass, parameters, failures),
                 Input::NewTexts => texts::copy_all(&mut f, parameters.state),

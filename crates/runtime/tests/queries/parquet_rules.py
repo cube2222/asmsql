@@ -184,7 +184,7 @@ def bound(data, element):
     return struct.unpack(formats[type], data)[0] if type in formats else data
 
 
-def check_index(data, chunk, pages, element, path, rows):
+def check_index(data, chunk, pages, element, is_flat, rows):
     """What the end of the file says about these pages. Returns the first row of each, and its smallest and largest value, or `None` if it has none."""
     reader = Thrift(data, chunk[4])
     places = reader.struct()[1]
@@ -192,7 +192,7 @@ def check_index(data, chunk, pages, element, path, rows):
     assert [(place[1], place[2]) for place in places] == [page[:2] for page in pages]
     first_rows = [place[3] for place in places]
     assert first_rows[0] == 0 and all(a < b for a, b in zip(first_rows, first_rows[1:] + [rows]))
-    if len(path) == 1:
+    if is_flat:
         assert [end - start for start, end in zip(first_rows, first_rows[1:] + [rows])] == [page[2] for page in pages]
     if 6 not in chunk:
         return first_rows, None
@@ -212,7 +212,7 @@ def check_index(data, chunk, pages, element, path, rows):
 
 
 def check(path):
-    """Returns what [check_index] does, and the element, for each row group and path."""
+    """Returns the path, what [check_index] does, and the element, for each row group and column. For the same with `"bounds"`, it's those of the whole column."""
     data = open(path, "rb").read()
     length = int.from_bytes(data[-8:-4], "little")
     assert data[:4] == data[-4:] == b"PAR1"
@@ -227,7 +227,7 @@ def check(path):
     for number, group in enumerate(footer[4]):
         assert len(group[1]) == len(leaves)
         assert group[2] == sum(chunk[3][6] for chunk in group[1]) and group[6] == sum(chunk[3][7] for chunk in group[1])
-        for chunk, (names, element) in zip(group[1], leaves):
+        for place, (chunk, (names, element)) in enumerate(zip(group[1], leaves)):
             metadata = chunk[3]
             where = f"{path}, {b'.'.join(names).decode()}"
             try:
@@ -235,12 +235,13 @@ def check(path):
                 start = metadata.get(11, metadata[9])
                 assert start >= end
                 pages = check_pages(data, start, metadata, element[1])
-                indexes[number, b".".join(names).decode()] = (*check_index(data, chunk, pages, element, names, group[3]), element)
+                is_flat = metadata[5] == group[3] and (b"list", b"element") not in zip(names, names[1:])
+                indexes[number, place] = (names, *check_index(data, chunk, pages, element, is_flat, group[3]), element)
                 end = start + metadata[7]
                 statistics = metadata[12]
                 # These are for programs that don't know how to compare them.
                 assert 1 not in statistics and 2 not in statistics
-                bounds = [statistics[field] for field in (5, 6) if field in statistics]
+                bounds = indexes[number, place, "bounds"] = [statistics[field] for field in (6, 5) if field in statistics]
                 sizes = {BOOLEAN: 1, INT32: 4, FLOAT: 4, INT64: 8, DOUBLE: 8, FIXED: element.get(2)}
                 assert all(len(bound) == sizes.get(element[1], len(bound)) for bound in bounds)
                 assert not bounds or element.get(6) != 21, "intervals have no order"

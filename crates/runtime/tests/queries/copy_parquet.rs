@@ -15,7 +15,7 @@ fn asked(path: &Path, sql: &str) -> String {
 }
 
 /// Checks the rules of the format, which DuckDB doesn't mind, and lets PyArrow compare the values with what the files say about them.
-fn check_with_pyarrow(paths: &[&Path]) {
+pub fn check_with_pyarrow(paths: &[&Path]) {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/queries/pyarrow_check.py");
     let mut command = Command::new("uv");
     command.args(["run", "--quiet", "--no-project", "--with", "pyarrow", "python", "-B"]).arg(script).args(paths);
@@ -39,8 +39,6 @@ fn types() {
         asked(&path, "SET TimeZone = 'UTC'; SELECT * FROM '{}'"),
         "true,1,1,1.5,12345678.12345,1.5000000000,1.5,1.5,x,[1],2024-01-02,10:20:30.5,2024-01-02 03:04:05.6,2024-01-02 03:04:05.123456789,2024-01-02 03:04:05+00,1 year 2 months 3 days 04:00:00,\"[1, NULL]\",\"[[a], [], NULL]\",NULL,[],1,18446744073709551615,[1],\"{'a': 1, 'b': {'c d': [x, NULL]}}\",\"{'element1': 1, 'element2': 2.5}\"\n",
     );
-    // PyArrow can't read two columns with the same name.
-    copy(&engine, &sql.replace("1 AS a, 18", "1 AS w, 18"), &path, "");
     check_with_pyarrow(&[&path]);
 }
 
@@ -75,6 +73,20 @@ fn encodings() {
     assert_eq!(bounds, "20000,39999\n0,99\ntext 0,text 9\nfalse,true\n2,2\n");
     // Cut, but still not larger or smaller than any of them.
     assert_eq!(asked(&path, "SELECT strlen(a) <= 256, strlen(b) <= 256, a <= (SELECT min(long) FROM '{}'), b >= (SELECT max(long) FROM '{}') FROM (SELECT min(stats_min_value) AS a, max(stats_max_value) AS b FROM parquet_metadata('{}') WHERE path_in_schema = 'long')"), "true,true,true,true\n");
+    // The same within structs, which can be missing as well.
+    let of_structs = directory.0.join("structs.parquet");
+    let sql = "SELECT CASE WHEN i % 5 > 0 THEN {'n': i, 'in': CASE WHEN i % 7 > 0 THEN {'l': [i, i + 1], 'root': NULLIF(sqrt(i), 3), 'few': 'text ' || i % 10} END} END AS s FROM t";
+    copy(&engine, sql, &of_structs, "(PARQUET_VERSION v2)");
+    let about = asked(&of_structs, "SELECT path_in_schema, encodings, stats_null_count FROM parquet_metadata('{}') ORDER BY column_id");
+    let expected = [
+        "\"s, n\",\"RLE, DELTA_BINARY_PACKED\",10000",
+        "\"s, in, l, list, element\",\"RLE, DELTA_BINARY_PACKED\",15714",
+        "\"s, in, root\",\"RLE, BYTE_STREAM_SPLIT\",15715",
+        "\"s, in, few\",\"PLAIN, RLE, RLE_DICTIONARY\",15714",
+    ];
+    assert_eq!(about.lines().collect::<Vec<_>>(), expected);
+    assert_eq!(cells(&engine.query(&format!("SELECT s FROM '{}'", of_structs.display())).unwrap()), cells(&engine.query(sql).unwrap()));
+    check_with_pyarrow(&[&path, &usual, &of_structs]);
     // Only the texts of its own rows count for a row group, also if a thread had more of them.
     copy(&engine, "SELECT 'k' || (10000 + i // 100) AS s FROM t", &path, "(ROW_GROUP_SIZE 1500)");
     assert_eq!(asked(&path, "SELECT stats_min_value, stats_max_value, dictionary_page_offset IS NULL FROM parquet_metadata('{}') WHERE row_group_id < 2 ORDER BY row_group_id"), "k10000,k10014,false\nk10015,k10029,false\n");

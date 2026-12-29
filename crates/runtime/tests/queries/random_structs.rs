@@ -5,6 +5,7 @@
 use crate::{
     changes::Changes,
     common::*,
+    copy_parquet::check_with_pyarrow,
     nested::{NestedColumn, Node, random_nested},
     parquet_writer::{Contents, RandomFile, write_nested},
     random_columns::random_column,
@@ -150,11 +151,15 @@ fn check_table(seed: u64) {
 
     // The same from a file that we've written.
     let copied = directory.0.join("copied.parquet");
-    let options = format!("(ROW_GROUP_SIZE {}, COMPRESSION {})", random.pick(&[100, 1000, 122_880]), random.pick(&["snappy", "none", "zstd"]));
+    let options = format!("(ROW_GROUP_SIZE {}, COMPRESSION {}, PARQUET_VERSION {})", random.pick(&[100, 1000, 122_880]), random.pick(&["snappy", "none", "zstd"]), random.pick(&["v1", "v2"]));
     let copy = format!("COPY ({sql}) TO '{}' {options}", copied.display());
     engine.query(&copy).unwrap_or_else(|error| panic!("{copy}: {error}"));
     engine.add("c", engine.open(&[&copied]).unwrap());
     check_rows(&engine, &sql.replace("FROM t", "FROM c"), &all, &whole);
+    // That starts another program.
+    if seed.is_multiple_of(8) {
+        check_with_pyarrow(&[&copied]);
+    }
 
     // The same rows as in groups of the whole structs.
     for (column, texts) in table.nested.iter().zip(&texts) {

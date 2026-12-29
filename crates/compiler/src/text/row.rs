@@ -22,8 +22,8 @@ use std::{array::from_fn, mem::offset_of, ops::Range, slice::from_raw_parts};
 pub enum RowFunction {
     /// Of a text, the characters between two places, counted from 0. If there's no end, that's [`RowFunction::NO_END`].
     Substring,
-    /// The first bytes of a text, given how many. These have to be whole characters.
-    Start,
+    /// Of a text, the bytes between two places, counted from 0. These have to be whole characters.
+    Part,
     /// A text this many times. The result has at most [`LONGEST_REPEATED`](super::LONGEST_REPEATED) bytes.
     Repeat,
     /// Where the second text comes first in the first one, see [`TextFunction::Position`](super::TextFunction::Position).
@@ -165,7 +165,7 @@ impl RowFunction {
     /// How many texts it needs, which come first.
     pub fn texts(self) -> usize {
         match self {
-            RowFunction::Substring | RowFunction::Start | RowFunction::Repeat => 1,
+            RowFunction::Substring | RowFunction::Part | RowFunction::Repeat => 1,
             RowFunction::Position | RowFunction::Split | RowFunction::Extreme { .. } | RowFunction::Levenshtein => 2,
             RowFunction::Replace | RowFunction::Translate => 3,
             RowFunction::Like(like) => 1 + like.pieces(),
@@ -181,8 +181,8 @@ impl RowFunction {
     pub fn numbers(self) -> usize {
         match self {
             RowFunction::Interval => 3,
-            RowFunction::Substring | RowFunction::Gcd | RowFunction::Uuid => 2,
-            RowFunction::Start | RowFunction::Repeat | RowFunction::Split => 1,
+            RowFunction::Substring | RowFunction::Part | RowFunction::Gcd | RowFunction::Uuid => 2,
+            RowFunction::Repeat | RowFunction::Split => 1,
             RowFunction::Position | RowFunction::Replace | RowFunction::Translate | RowFunction::Extreme { .. } | RowFunction::Like(_) | RowFunction::Regex(_) | RowFunction::Json(_) | RowFunction::Levenshtein => 0,
             RowFunction::List { of, kind } => kind.numbers(of),
             RowFunction::Large(function) => function.small as usize,
@@ -290,7 +290,10 @@ impl RowFunction {
                 let [from, to] = [numbers[0], numbers[1]].map(|place| starts[place.clamp(0, starts.len() as i64 - 1) as usize]);
                 texts[0][from..to.max(from)].to_vec()
             }
-            RowFunction::Start => texts[0][..texts[0].len().min(numbers[0].max(0) as usize)].to_vec(),
+            RowFunction::Part => {
+                let [from, to] = [numbers[0], numbers[1]].map(|place| place.clamp(0, texts[0].len() as i64) as usize);
+                texts[0][from.min(to)..to].to_vec()
+            }
             RowFunction::Repeat => pad::simple_repeat(texts[0], numbers[0]),
             RowFunction::Replace => find::simple_replace(texts[0], texts[1], texts[2]),
             RowFunction::Translate => translate::simple(texts[0], texts[1], texts[2]),
@@ -322,7 +325,7 @@ impl RowFunction {
             RowFunction::Replace => TextFunction::Replace(Replace::new(texts[0]?, texts[1]?)),
             RowFunction::Translate => TextFunction::Translate(Translate::new(texts[0]?, texts[1]?)),
             RowFunction::Split => TextFunction::Split { delimiter: ConstantText::new(texts[0]?), number: numbers[0] },
-            RowFunction::Extreme { .. } | RowFunction::Large(_) | RowFunction::Json(_) | RowFunction::Interval | RowFunction::Gcd | RowFunction::Levenshtein | RowFunction::Uuid | RowFunction::Start => return None,
+            RowFunction::Extreme { .. } | RowFunction::Large(_) | RowFunction::Json(_) | RowFunction::Interval | RowFunction::Gcd | RowFunction::Levenshtein | RowFunction::Uuid | RowFunction::Part => return None,
             RowFunction::Like(like) => TextFunction::like(like.constant(&texts.iter().copied().collect::<Option<Vec<_>>>()?)),
             RowFunction::Regex(regex) => TextFunction::Regex(regex.regex(&texts.iter().copied().collect::<Option<Vec<_>>>()?).ok()?.into()),
             RowFunction::List { of, kind } => TextFunction::List(kind.with_constants(of, texts, numbers)?),
@@ -396,10 +399,15 @@ impl RowFunction {
     fn emit(self, f: &mut Builder, texts: &[TextVars], numbers: &[Var<X>], strings: Var<P>) -> [Val<X>; 2] {
         match self {
             RowFunction::Substring => substring(f, texts[0], [numbers[0], numbers[1]]),
-            RowFunction::Start => {
+            RowFunction::Part => {
                 let (start, len, zero) = (texts[0].start(f), length(f, texts[0].first), f.constant::<X>(0));
-                let count = f.select_x(numbers[0], Cond::Gt, zero, numbers[0].fixed(), zero);
-                let len = f.select_x(count, Cond::Below, len, count, len);
+                let mut within = |place: Var<X>, most: Val<X>| {
+                    let place = f.select_x(place, Cond::Gt, zero, place.fixed(), zero);
+                    f.select_x(place, Cond::Below, most, place, most)
+                };
+                let to = within(numbers[1], len);
+                let from = within(numbers[0], to);
+                let (start, len) = (f.add_p(start, from), f.sub_x(to, from));
                 super::text_at(f, len, start)
             }
             RowFunction::Repeat => pad::repeat(f, texts[0], numbers[0].fixed(), strings),

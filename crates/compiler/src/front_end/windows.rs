@@ -237,6 +237,11 @@ fn last_in_brackets(tokens: &[TokenWithSpan], words: &[&str]) -> Option<usize> {
     None
 }
 
+/// Whether something is excluded from a frame with this end.
+pub fn is_marked(end: &WindowFrameBound) -> bool {
+    without_mark(end).1 != Excluded::Nothing
+}
+
 /// The end of a frame, and what's excluded from it.
 fn without_mark(bound: &WindowFrameBound) -> (WindowFrameBound, Excluded) {
     let (WindowFrameBound::Preceding(Some(offset)) | WindowFrameBound::Following(Some(offset))) = bound else { return (bound.clone(), Excluded::Nothing) };
@@ -367,8 +372,11 @@ impl Clauses<'_> {
         // Everything reads the rows once more. If they have to be stored for that, it's better if that's the result of the last sort.
         if level.is_cheap(context) {
             let keeps_order = sorts.iter().any(Sort::depends_on_ties);
+            // A sort stores its rows with everything that they have by then. That would be another copy of the whole text of a partition for each of its rows.
+            let texts = if sorts.is_empty() { vec![] } else { groups.extract_if(.., |call| call.collects_in_order()).collect() };
             add_groups(level, context, groups, keeps_order);
             sorts.into_iter().for_each(|sort| sort.add(level, context));
+            add_groups(level, context, texts, false);
         } else {
             sorts.into_iter().for_each(|sort| sort.add(level, context));
             add_groups(level, context, groups, false);
@@ -515,7 +523,7 @@ impl Call {
             }
             let aggregates = aggregates(&ast::Expr::Function(plain.clone()), &plain, scope)?;
             if frame != Frame::WHOLE && aggregates.parts[0].needs_groups() {
-                return unsupported(format!("`{expr}`, because that's only possible for whole partitions or up to the current row, without `ROWS`"));
+                return unsupported(format!("`{expr}`, because that's only possible for whole partitions"));
             }
             Of::Aggregates(aggregates, frame)
         } else {
@@ -545,6 +553,11 @@ impl Call {
     /// Whether it's not enough to go through the rows once.
     fn needs_groups(&self) -> bool {
         self.aggregates().iter().any(Aggregate::needs_groups)
+    }
+
+    /// Whether it puts texts or lists together, and says itself in which order.
+    fn collects_in_order(&self) -> bool {
+        self.aggregates().iter().any(|aggregate| matches!(aggregate, Aggregate::Concat(of) if !of.order.is_empty()))
     }
 
     /// Whether it makes a difference in which order rows are that have the same place.

@@ -16,12 +16,12 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 The machine has 8 cores and 32 GB since 2026-12-28.
 
-**Running now:** [decimals with up to 38 digits](workdocs/large-decimals.md), closing gaps in the random tests (step 4), [joins by time](workdocs/joins-by-time.md), and intervals with parts, for [dates and times](workdocs/dates-and-times.md) (both step 10).
+**Running now:** [decimals with up to 38 digits](workdocs/large-decimals.md), [groups with a `LIMIT`](workdocs/first-groups.md), [joins by time](workdocs/joins-by-time.md), and intervals with parts, for [dates and times](workdocs/dates-and-times.md) (both step 10).
 
 **First of all, what fails or is slow in Kuba's benchmark on 32 cores,** with TPC-H and TPC-DS at scale factor 100. (Kuba, 2026-12-28) The next run is on 2026-12-29 at about 21:30 UTC or later. Until then, `main` should have everything in the table below. Other work goes on as usual, and is merged as usual.
 
 - **TPC-H Q21 took over 120 s,** which is fixed. Joins copied a list with a number for each stored key, again for each batch of rows.
-- **TPC-H Q1 fails, and Q11 from scale factor 5 on,** if it's written with `0.0001000000`. Decimals only have 64 bits. They get [up to 38 digits](workdocs/large-decimals.md), as in the others. Being built, and [JSON](workdocs/json-arrays.md) waits for that.
+- **TPC-H Q1 failed, and Q11 from scale factor 5 on,** because decimals only had 64 bits. Sums and calculations with them have [up to 38 digits](workdocs/large-decimals.md) now. Windows, `round`, `abs` and all casts are being built. [JSON](workdocs/json-arrays.md) waits for that.
 - **`scripts/growth.py`** compares scale factor 1 and 5, and finds nothing else in TPC-H and TPC-DS that fails or gets far too slow.
 - **TPC-DS Q95 took 6.2 s,** and 0.55 in DuckDB. That was the same mistake as in Q21. Now it's 0.36 s, and Q21 0.67 s, both faster than all others.
 - **Slower than the fastest other engine, on 32 cores,** in ms. How each of them uses the cores is in [benchmarks-large.md](benchmarks-large.md).
@@ -34,15 +34,15 @@ The machine has 8 cores and 32 GB since 2026-12-28.
   | ClickBench Q5 and Q16 | 82, 107 | 119, 139 | 27, 38 | 40, 41 | From 16 cores on, more of them hardly help. No lock is in the way: writing rows to partitions just [takes longer](workdocs/many-cores-profile.md), probably because of the memory. Waits for another measurement |
   | TPC-DS Q59 | 537 | 1,291 | 503 | 637 | Joins in a cycle [leave out a key](workdocs/small-fixes.md) |
   | ClickBench Q40 | 96 | 106 | 31 | 39 | Only 4 row groups are read, and each of them by a single thread. That goes for all selective queries, so [several threads should share a row group](workdocs/parts-of-row-groups.md) |
-- **ClickBench Q18 needs a design:** `GROUP BY` with a `LIMIT`, and an order by the keys or none at all. ClickHouse acts as if there were an order by the keys, keeps the smallest 10 keys that it has seen so far, and skips all rows with larger ones, and parts of the file as well. We do nothing like that yet, not even for `GROUP BY day ORDER BY day DESC LIMIT 7`, where it matters more. Without an order, we take the smallest keys, too, and never the groups that let us skip the most: these mostly have few rows, so the result would be misleading. (Kuba)
+- **ClickBench Q18:** [groups with a `LIMIT`](workdocs/first-groups.md), and an order by the keys or none at all, are being built. ClickHouse only keeps the groups with the best keys that it has seen so far, and skips the rows of all others. The same goes for `GROUP BY day ORDER BY day DESC LIMIT 7`, where it matters more.
 - **Nothing fails in TPC-DS and the Join Order Benchmark.** All times are in [benchmarks-large.md](benchmarks-large.md).
 
 **Next, in this order:**
 
-1. **The whole suite** passed at `273207e4`, with 860 tests, on 2026-12-29. It runs again every few merges, with `ALONE=1 scripts/heavy.sh scripts/test.sh`.
+1. **The whole suite** passed at `699917bc`, with 866 tests, on 2026-12-29. It runs again every few merges, with `ALONE=1 scripts/heavy.sh scripts/test.sh`.
 2. **The three open pieces** are done: subqueries over long lists, `LEFT JOIN`s with a condition about one side, and `CASE` with many `WHEN`s.
 3. **[Small fixes](workdocs/small-fixes.md):** the twelve confirmed ones are done. What's left is rare, or needs a design first.
-4. **Long runs of all random tests** with new seeds, for 45 minutes each: `scripts/heavy.sh scripts/random_tests.py 45`. There were three so far. Random subqueries now also have all kinds of joins, errors, `WITH`, window functions and `VALUES`, and the last 50,000 of them found nothing. What's left: one more long run with all of that, and a change so that conditions about the outer row no longer wait in a list that all parts of `FROM` share, because a wrong result and two crashes came from who took them first.
+4. **One more long run of all random tests** with new seeds, for 45 minutes: `scripts/heavy.sh scripts/random_tests.py 45`. It waits until Kuba's benchmarks are done. Random subqueries now also have all kinds of joins, errors, `WITH`, window functions and `VALUES`, and the last 50,000 of them found nothing. What the tests never try is in the [small fixes](workdocs/small-fixes.md).
 5. **Rename `Text` to `Bytes`,** the 16 bytes for a string, a list or JSON. That touches nearly everything, so nothing else should run meanwhile. The tests for three older fixes are a part of step 4 now: `498fd9c4` (constants in registers), `426fc2cc` (casting text to decimals) and `903423c6` (conditions with text functions over several tables).
 6. **A full benchmark.** On the new machine, DuckDB and DataFusion have to be measured again first, which takes over an hour. These points are left for it:
    - How fast is `array_agg(DISTINCT x)`? The queries are in `local/experiments/lists/distinct.sql`.

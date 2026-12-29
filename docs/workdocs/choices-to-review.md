@@ -19,6 +19,7 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 - **If a group has several equal intervals, such as 24 hours and 1 day,** any of them can be shown. The others show the first one.
 - **Intervals above 292,000 years are an error,** such as `INTERVAL '100000000 months'`. All three others can do that, so by your rule we should as well. It comes with the search for such differences after step 11, unless you want it earlier.
 - **A few things don't work yet for intervals with several parts,** such as `1 month 2 hours`: `mode`, `sum(DISTINCT ...)`, `array_agg(DISTINCT ...)`, comparing lists of them, and `UNION` without `ALL` in a recursion. They're clear errors.
+- **An `ASOF JOIN` by null has no matches,** instead of being an error.
 
 ## Waiting for Kuba
 

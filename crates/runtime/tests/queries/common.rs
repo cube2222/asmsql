@@ -1,11 +1,12 @@
 //! Test data, and DuckDB to compare with.
 
 use compiler::DAY;
-use runtime::{Cancel, ColumnType, Engine, Filtering, GroupOptions, MergeEarly, OptimizerOptions, Options, SortOptions, Strategy, Type, Value, Zone};
+use runtime::{Cancel, ColumnType, Engine, Filtering, Folder, GroupOptions, MergeEarly, OptimizerOptions, Options, SortOptions, SpillOptions, Strategy, Type, Value, Zone};
 use std::{
     io::Write,
+    ops::{Deref, DerefMut},
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
-    sync::mpsc::{RecvTimeoutError, channel},
+    sync::{Arc, mpsc::{RecvTimeoutError, channel}},
     time::Duration,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -51,12 +52,45 @@ pub fn filtering_engines() -> [Engine; 4] {
     [Filtering::First, Filtering::Together, Filtering::Adaptive, Filtering::AnyOrder].map(|filtering| Engine::new(Options { filtering, ..options() }))
 }
 
+/// An engine whose queries fail if they take far too long. Otherwise, nobody would notice for a long time that threads wait for each other forever, or that something is far slower than it
+/// should be.
+pub struct InTime(Engine);
+
+/// How many seconds. Tests are slow while others run, so that's a lot.
+const MOST_TIME: u64 = 120;
+
+impl InTime {
+    pub fn query(&self, sql: &str) -> runtime::Result<runtime::QueryResult> {
+        query_in_time(&self.0, sql, MOST_TIME)
+    }
+}
+
+impl From<Engine> for InTime {
+    fn from(engine: Engine) -> Self {
+        InTime(engine)
+    }
+}
+
+impl Deref for InTime {
+    type Target = Engine;
+
+    fn deref(&self) -> &Engine {
+        &self.0
+    }
+}
+
+impl DerefMut for InTime {
+    fn deref_mut(&mut self) -> &mut Engine {
+        &mut self.0
+    }
+}
+
 /// Engines that group in different ways, which are chosen so that rare cases happen all the time.
-pub fn grouping_engines() -> Vec<(&'static str, Engine)> {
+pub fn grouping_engines() -> Vec<(&'static str, InTime)> {
     random::some_of(0, all_grouping_engines())
 }
 
-pub fn all_grouping_engines() -> Vec<(&'static str, Engine)> {
+pub fn all_grouping_engines() -> Vec<(&'static str, InTime)> {
     // Otherwise, most tables here would be too small for some of the ways.
     let groups = |strategy, merge_size, hash_mask| GroupOptions { look_at_slots: 0, strategy, table_size: 0, merge_size, hash_mask, many_groups: 1, few_rows: 1 << 20, large_texts: 5000, ..Default::default() };
     let (all, large) = (u32::MAX, usize::MAX);
@@ -75,11 +109,25 @@ pub fn all_grouping_engines() -> Vec<(&'static str, Engine)> {
         // Groups that are passed on have texts of others that are merged after that.
         ("passes on some of them, merges early", GroupOptions { merge_early: MergeEarly::Always, few_shared: 80, ..groups(Strategy::Aggregate, large, all) }),
     ];
-    let engine = |groups, filtering| Engine::new(Options { groups, filtering, ..self::options() });
+    let engine = |groups, filtering| InTime(Engine::new(Options { groups, filtering, ..self::options() }));
     let filtering = [Filtering::Adaptive, Filtering::First, Filtering::Together].into_iter().cycle();
     let mut engines: Vec<_> = options.into_iter().zip(filtering).map(|((name, options), filtering)| (name, engine(options, filtering))).collect();
-    engines.push(("only large decimals", with_large_decimals()));
+    engines.push(("only large decimals", with_large_decimals().into()));
+    // With all groups on disk. The parts that are read again fit into the share of a thread, or are split some more, sometimes without any use because of bad hashes.
+    let on_disk = [("on disk", large, all, 4 << 20), ("on disk, split again", 1, all, 1), ("bad hashes, on disk", large, 0xc0fc_0000, 1)];
+    for (number, (name, merge_size, hash_mask, least)) in on_disk.into_iter().enumerate() {
+        let strategy = [Strategy::Partition, Strategy::Adaptive][number % 2];
+        engines.push((name, Engine::new(Options { groups: groups(strategy, merge_size, hash_mask), spill: all_on_disk(least), ..self::options() }).into()));
+    }
+    // Groups that are passed on have texts of others that go to disk after that. That's with only 4 partitions, because a tiny table writes a tiny block of each one whenever it's full.
+    let passes_on = GroupOptions { few_shared: 80, ..groups(Strategy::Aggregate, large, 0xc0ff_ffff) };
+    engines.push(("passes on some of them, on disk", Engine::new(Options { groups: passes_on, spill: all_on_disk(1), ..self::options() }).into()));
     engines
+}
+
+/// Everything goes to disk that can. A thread takes at least so much memory for what it reads again, in bytes.
+pub fn all_on_disk(least: usize) -> SpillOptions {
+    SpillOptions { to: Some(Arc::new(Folder(std::env::temp_dir()))), from: 0, least, block: 1..=1 }
 }
 
 /// One where all decimals with more than 18 digits have 128 bits, also if they're small.
@@ -89,13 +137,13 @@ pub fn with_large_decimals() -> Engine {
 }
 
 /// Engines that sort in different ways, so that rare cases happen all the time.
-pub fn sorting_engines() -> Vec<(&'static str, Engine)> {
+pub fn sorting_engines() -> Vec<(&'static str, InTime)> {
     let options = [
         ("default", SortOptions::default(), Filtering::Adaptive),
         ("tiny parts, filters first", SortOptions { part_size: 100, large_texts: 20, ..Default::default() }, Filtering::First),
         ("small digits, all of them", SortOptions { part_size: 1 << 12, digit_bits: 4, moves: 0, ..Default::default() }, Filtering::Together),
     ];
-    let engine = |sort, filtering| Engine::new(Options { sort, filtering, ..self::options() });
+    let engine = |sort, filtering| Engine::new(Options { sort, filtering, ..self::options() }).into();
     random::some_of(0, options.into()).into_iter().map(|(name, options, filtering)| (name, engine(options, filtering))).collect()
 }
 

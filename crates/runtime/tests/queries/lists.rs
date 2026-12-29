@@ -199,7 +199,7 @@ fn random_lists() {
         let data = Data::new(rows, &mut random);
         let queries = queries(&mut random);
         let expected = expected(&data.setup(&directory), &queries);
-        let engines = filtering_engines().into_iter().map(|engine| ("another way to filter", engine)).chain(grouping_engines());
+        let engines = filtering_engines().into_iter().map(|engine| ("another way to filter", engine.into())).chain(grouping_engines());
         for (kind, mut engine) in engines {
             engine.add("t", data.table());
             for (query, expected) in queries.iter().zip(&expected) {
@@ -574,7 +574,7 @@ fn lists_from_rows_and_back() {
             ]);
         }
         let expected = expected(&data.setup(&directory), &queries);
-        let engines = filtering_engines().into_iter().map(|engine| ("another way to filter", engine)).chain(grouping_engines());
+        let engines = filtering_engines().into_iter().map(|engine| ("another way to filter", engine.into())).chain(grouping_engines());
         for (kind, mut engine) in engines {
             engine.add("t", data.table());
             for (query, expected) in queries.iter().zip(&expected) {

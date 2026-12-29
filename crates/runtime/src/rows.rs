@@ -225,6 +225,8 @@ pub struct Writer<'a> {
     texts_at: Vec<usize>,
     /// The same for errors.
     errors_at: Vec<usize>,
+    /// Whether strings of groups don't stay, although they usually do.
+    copies_texts: bool,
     /// See [`Results::to`].
     file: Option<Box<dyn RowWriter + Send + 'a>>,
 }
@@ -250,6 +252,7 @@ impl<'a> Writer<'a> {
             texts: Texts::new(shared.memory),
             texts_at: order.map_or_else(|| columns.collect(), |order| order.strings.clone()),
             errors_at: order.map_or(vec![], |order| order.errors.clone()),
+            copies_texts: !shared.strings_stay,
             file: shared.to.map(|to| to.writer(shared.stop.clone(), shared.query.limit.is_some() || shared.query.offset > 0)),
         }
     }
@@ -331,7 +334,7 @@ impl<'a> Writer<'a> {
         self.in_morsel += ((numbers.len() - start) / width) as u64;
         let kept = best.add(&mut numbers[start..], position)?;
         numbers.truncate(start + kept);
-        if !self.shared.strings_stay && !(self.texts_at.is_empty() && self.errors_at.is_empty()) {
+        if self.copies_texts && !(self.texts_at.is_empty() && self.errors_at.is_empty()) {
             for row in best.replaced() {
                 let row = unsafe { std::slice::from_raw_parts_mut(*row, width) };
                 keep_texts(&mut self.texts, row, width, &self.texts_at, &self.errors_at)?;
@@ -400,7 +403,7 @@ impl<'a> Writer<'a> {
 
     /// Replaces the strings of the last rows by copies that stay.
     fn keep_texts(&mut self, numbers: usize) -> Result<()> {
-        if self.shared.strings_stay {
+        if !self.copies_texts {
             return Ok(());
         }
         let all = &mut self.chunks.last_mut().unwrap().numbers;
@@ -431,6 +434,11 @@ impl<'a> Writer<'a> {
         if let Some(file) = &mut self.file {
             file.start_part(self.morsel);
         }
+    }
+
+    /// Copies the strings of the next groups. From then on, it does that with all of them, because when it leaves out rows, it only keeps copies.
+    pub fn copy_texts(&mut self) {
+        self.copies_texts = true;
     }
 
     /// The next rows are for some groups that have nothing to do with the ones before.

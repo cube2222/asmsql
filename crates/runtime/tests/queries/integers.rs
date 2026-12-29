@@ -200,7 +200,8 @@ fn unsigned_integers() {
     let expected = results(&setup, &theirs);
     let mut wrong = vec![];
     for (name, mut engine) in grouping_engines() {
-        engine.add("t", engine.open(&[&path]).unwrap());
+        let t = engine.open(&[&path]).unwrap();
+        engine.add("t", t);
         for (sql, expected) in ours.iter().zip(&expected) {
             let compare = || match (engine.query(sql), expected) {
                 (Ok(ours), Ok(expected)) => check_any_order(sql, &ours, expected),

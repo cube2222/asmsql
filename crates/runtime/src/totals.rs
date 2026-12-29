@@ -77,7 +77,7 @@ impl<'a> Worker<'a> {
         let mut state = vec![0; fields];
         sketches.iter_mut().for_each(|(field, sketch)| state[*field] = &raw mut **sketch as i64);
         let without_start = (0..fields).filter(|field| layout.fields[*field].merge.is_spread()).collect();
-        let (texts, told) = (GroupTexts::new(layout, memory), vec![[0; 2]; query.extremes.len()]);
+        let (texts, told) = (GroupTexts::new(layout, None, memory), vec![[0; 2]; query.extremes.len()]);
         Ok(Worker { query, tables, kernels, batch, state, without_start, rows: 0, totals: vec![0; fields], texts, sketches, samples, told, stop, numbers, hashes, _reservation: reservation })
     }
 

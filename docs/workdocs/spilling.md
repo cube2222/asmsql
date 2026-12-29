@@ -1,6 +1,15 @@
 # Spilling to disk
 
-Designed on 2026-12-29. Not built yet.
+Designed on 2026-12-29.
+
+| Step | State |
+|---|---|
+| 1. Groups | Built, see [below](#step-1-groups-built). [How it works](../architecture/grouping-and-sorting.md#groups-on-disk) is in the architecture |
+| 2. Compressing blocks | Not started |
+| 3. Sorts and window functions | Not started |
+| 4. Joins | Not started |
+
+**To continue,** start with [what step 1 leaves open](#what-step-1-leaves-open). `runtime/src/spill/` knows nothing about groups, so sorts and joins can use it as it is: it writes rows with their texts, reads them again, and waits for the disk.
 
 **Goal:** groups, sorts and joins that don't fit into the memory limit still finish, and take only as much longer as the disk needs for what didn't fit. It's behind a flag that's off by default. ([Kuba](../clarifications.md#planning-and-running-queries)) Without it, nothing gets slower.
 
@@ -34,33 +43,69 @@ address │ rows: 4,000 groups of 24 bytes │ texts │ checksum
 
 **Addresses of texts** are the only thing that isn't valid anymore after reading. Texts are copied into the block as it's written, by the kernel that copies them today (`Sorter::CopyTexts`), so rows have addresses within the block. The block also says at which address it was. After reading, a small kernel adds the difference to each address, and generated code works on the rows as if nothing had happened. That's cheaper than DuckDB's way, which keeps a list of all pages with texts, and only texts that are still needed are written.
 
-**One file for each query,** which is deleted right after it's created. It exists until we close it, also if the process is killed, so no files are ever left behind, and nobody else can change it. Space is given back as soon as a partition is read, by punching holes.
+**One file for each run of a query.** On Linux, it never has a name (`O_TMPFILE`), and elsewhere it's deleted right after it's created. Only its owner could open it. It exists until we close it, so no files are ever left behind, also if the process is killed. A partition gives its space back as soon as it's read, by punching holes. If something runs a second time, such as sums that need 128 bits or joins that are planned again, the first run closes its file before that.
 
 **Writing:** a thread that has a full block hands it to an IO task, and goes on. Blocks on their way count towards the limit. If there are too many, the thread waits for one of them, so a slow disk slows down the query and doesn't fill the memory.
 
-**It goes through the page cache,** because our limit is half of the memory by default, so there's usually room for that. On the Linux machine, 1 GB took 0.2 s like this, and 8 s when it was written directly. So a small overflow never waits for the disk. For much more, writing directly could be better, which step 1 measures.
+**It goes through the page cache,** because our limit is half of the memory by default, so there's usually room for that. On the Linux machine, 1 GB took 0.2 s like this, and 8 s when it was written directly. So a small overflow never waits for the disk. For much more, writing directly could be better, but that wasn't measured yet.
+
+**`--record` and `EXPLAIN ANALYZE`** say what was written, how much, and why: `3 of 256 partitions went to disk, 1,230 MB so far, because more than 6,144 of 8,192 MB were in use`, and with compression also how much that was before.
 
 **Errors:** a full disk or a failed read is an error with the folder in it, and the query ends. The checksum makes sure that a broken disk can't give us a wrong address. It should cost far below 1%.
 
 ## When it starts
 
-- **At three quarters of the limit,** which is a guess for now. The rest is for merging, and for blocks on their way. `QueryMemory` already knows what's used, and is asked whenever a new chunk is needed. That's the only place that changes, so generated code stays the same, and there's no new check for each row or batch.
+- **At three quarters of the limit,** which is a guess for now. The rest is for merging, and for blocks on their way. `QueryMemory` already knows what's used, and is asked whenever a partition needs a new chunk. That's the only place that changes, so generated code stays the same, and there's no new check for each row or batch.
 - **Which partitions:** the last ones, and the same for all threads. A shared number says from which partition on they go to disk. If memory gets scarce again, it's lowered by as many as needed. So with a tenth too much, only about a tenth is written.
+- **From 88% on, threads wait for the disk** before they take more memory, as long as anything is on its way there. Otherwise, one thread takes what's left while the others wait with their blocks.
+- **A sixteenth of the limit is only for writing.** A block needs a copy of its texts, so without that, a thread couldn't write anymore exactly when it has to.
+- **If a reservation fails while blocks are on their way,** it waits for their memory and tries again. The IO threads give that back themselves, without going through the other blocks.
+- **Nobody waits in a circle.** The IO threads wait for nothing. Threads that merge a part that was only in memory only wait for the disk. Threads with a part from disk wait for these first, and a part also ends if its thread fails or a `LIMIT` has enough.
+- **Nothing is written twice for lack of memory.** A thread only writes what's enough for a block of at least 64 KB, never less to get some memory back, and it doesn't wait for others to free some. If it has written all that it can, it goes on until the limit, and then the query fails as it does today. So if the reader, other tables or a window without partitions take nearly everything, there's an error and no endless writing.
 - **Everything that takes memory shares one limit.** A query that groups rows, sorts and joins at once has all of them react to the same number. Nobody gets a fixed share.
 
-## Step 1: groups
+## Step 1: groups (built)
 
-1. Under pressure, a thread merges its partitions, as today. If that leaves more than a quarter, the last partitions go to disk.
-2. From then on, full chunks of these partitions are written right away.
-3. At the end, partitions in memory are merged first, which gives back memory. The others are read ahead while that happens, so threads rarely wait.
-4. A partition on disk is merged piece by piece. So it only needs memory for its different groups, and not for all that was written.
-5. If even these are too many for a thread's share, the partition is split by the next bits of the hash, and written again. With 256 partitions, 8 threads and 1 GB, that takes more than about 16 GB of groups.
+1. Under pressure, a thread merges its partitions, as before. While it does, all texts are there twice, so it only starts if there's memory for that and for a table. If more than three quarters are in use, the last partitions go to disk.
+2. From then on, a thread writes one of these partitions as soon as it has a block of it, which is 64 to 512 KB with its texts.
+3. At the end, partitions that are only in memory are merged first, which gives back memory. Then come the others, one for each thread.
+4. If a partition needs more than a thread's share of what's left, it's merged block by block. So it only needs memory for its different groups, and not for all that was written. Partitions that never were on disk go this way as well then.
+5. If even these are too many, the partition is split by the next bits of the hash, and written again. All rows of a group become a single one, so that always helps, up to 20 bits.
 
-**With a small limit, there are fewer partitions,** because each thread needs room for a batch in each of them. That's 256 × 100 KB for groups of 24 bytes, so 200 MB for 8 threads.
+**Texts of `min` and `max` can belong to groups of any partition,** because better ones replace others. So they're only gone after merging, or once a thread has written all of its partitions. It does that if there's too little memory for merging.
 
-**Texts of a result** are copied, because those of a block are gone after its partition. `Results` can do that already.
+**With a small limit, there are fewer partitions,** because each thread keeps up to a block of each. Together, these may take an eighth of the limit. With 8 threads, there are 256 partitions from 1 GB on, and never fewer than 16.
 
-**Not at first:** `string_agg` and `array_agg`. Their groups have addresses of many pieces, which are only put together at the end. Until then, these have to fit.
+**Texts of a result** are copied, because those of a block are gone after its partition. That's also why other groupings that share these texts get copies.
+
+**Not yet:** `string_agg` and `array_agg`. Their groups have addresses of many pieces, which are only put together at the end. Until then, these have to fit. And groups that are made before a join.
+
+**With less and less memory,** on 30M rows with 19M different comments (TPC-H at scale factor 5, 8 threads, 2026-12-30). Each number is the time in ms, and after it how many MB were written. Everything went through the page cache, so the slow disk of this machine hardly shows here.
+
+| | Limit | Ours | DuckDB | DataFusion |
+|---|---|---|---|---|
+| `GROUP BY l_orderkey, l_linenumber`, each row is a group | 8,000 MB | 196, 0 | 866, 0 | 1,191, 0 |
+| | 1,000 MB | 634, 132 | 1,347, 435 | 2,536, 1,201 |
+| | 500 MB | 616, 602 | 1,674, 730 | 2,175, 1,208 |
+| | 250 MB | 814, 1,316 | fails | 3,119, 2,191 |
+| | 125 MB | 1,205, 1,779 | fails | 4,161, 2,893 |
+| `GROUP BY l_orderkey`, 4 rows each | 500 MB | 165, 0 | 461, 0 | 794, 240 |
+| | 125 MB | 258, 154 | 931, 202 | 851, 431 |
+| `GROUP BY l_comment`, long texts | 8,000 MB | 475, 0 | 1,908, 0 | 1,620, 0 |
+| | 1,000 MB | 818, 1,036 | 2,883, 1,598 | 4,206, 1,763 |
+| | 500 MB | 2,824, 2,958 | 3,861, 2,020 | 13,541, 3,717 |
+| | 250 MB | 3,340, 3,597 | fails | 25,037, 5,296 |
+
+- **The first step is the largest:** with 1,000 MB, the first query takes three times as long as in memory, although only 132 MB are written. Its CPU time goes from 536 to 1,620 ms, and why wasn't looked at yet. Merging partitions early is a likely reason.
+- **With texts, we write more than DuckDB** from 500 MB on.
+- **Without the flag,** CPU time is the same within 1%: 1,856 and 1,871 ms for our own queries about groups, 1,716 and 1,727 for TPC-H, 5,288 and 5,287 for ClickBench. So is memory, within 2%.
+
+### What step 1 leaves open
+
+- **Close to the smallest limit, a query can fail in one run and work in the next.** With 3 threads, that was 2 of about 280 runs of the test `spilling::groups_that_do_not_fit` with 24 MB, 1 of 300 with 40 MB, and none of 900 with 60 MB. The blocks that threads collect take up to 6 MB alone there. Smaller blocks would help, but nobody needs that so far.
+- **`string_agg`, `array_agg`, and groups before a join** have to fit.
+- **When it starts** (75%), how much it frees (12%), and the shares in `on_disk.rs` are guesses. Only the whole was measured.
+- **On the M4,** nothing was tried: neither the speed nor punching holes.
 
 ## Step 2: compressing blocks
 
@@ -76,6 +121,8 @@ address │ rows: 4,000 groups of 24 bytes │ texts │ checksum
 2. All rows after that go to their range right away.
 3. At the end, one range after the other is read, sorted by all threads as today, and passed on.
 
+**Many rows with the same key** get a range of their own, which doesn't have to be sorted, so it's passed on block by block, however large it is.
+
 **If later rows are different,** for example in a table that's sorted by time, a range can get far too large. Then it gets more splitters while the query runs. What's already on disk stays there, and is split when it's read. So each row is written once, or twice in the worst case.
 
 **The result has to go somewhere while it's made.** `COPY ... TO` already takes rows part by part, so it gets them in order, and printing should work in the same way. Otherwise, a sorted table wouldn't fit into memory at the end.
@@ -90,6 +137,8 @@ address │ rows: 4,000 groups of 24 bytes │ texts │ checksum
 
 **Only one table of a stage is split.** All others stay in memory, so their row numbers stay valid. If two don't fit, the planner runs the first join on its own, and stores its result on disk, split by the key of the second one. It already plans again after each part, with exact sizes.
 
+**If a single key has too many rows,** splitting by more bits never helps. So if a partition doesn't get smaller, the other side is stored. If that one doesn't fit either, it's an error. That isn't worth more work: with 1 GB and rows of 16 bytes, both sides have over 60M rows with this key, which is 4 quadrillion pairs. `EXISTS` and `IN` only store each key once, so they don't have the problem unless there's another condition.
+
 **That works for all joins with an equality,** also outer ones, `EXISTS`, and joins by time, because everything about a key is in one partition. Without an equality, tables still have to fit.
 
 **Later:** results that are stored between the parts of a statement, such as a `WITH` that's used twice. They'd be blocks as well.
@@ -99,16 +148,17 @@ address │ rows: 4,000 groups of 24 bytes │ texts │ checksum
 - **An option says from how much memory on it spills.** With 0, every full chunk is written. The whole end-to-end suite runs like that, and all random tests about groups, sorts, joins and subqueries get it as one more way to run a query.
 - **Tiny limits:** each query of the suite with the smallest limit that it can have, also with tiny blocks and few partitions, so that partitions are split again.
 - **A fake disk** that's full after some bytes, fails at any read or write, takes long, or returns broken bytes. Each of these has to end with a clear error.
-- **After each test,** also a cancelled one: no memory counts anymore, the folder is empty, and no file is open.
+- **After each test,** also a cancelled one: no memory counts anymore, the folder is empty, and no file is open. The space of partitions that were read has to be free before the query is done.
+- **On the M4:** punching holes is another call there (`F_PUNCHHOLE`), only for whole blocks of 4 KB. All of ours are aligned to that, but it was never tried.
 
 ## Measuring
 
 - **How time grows as memory shrinks:** the same query with 100, 75, 50, 25 and 10% of the memory that it needs, next to DuckDB and DataFusion with the same limit. The goal is that there's no step: the time in memory, plus what the disk needs for the bytes that didn't fit.
 - **On this machine, the disk is so slow that it hides everything else.** So CPU time and bytes on disk count as well, and a folder in memory stands for a very fast disk.
-- **TPC-H at scale factor 10,** which takes 4 GB of the 37 that are free. `GROUP BY l_orderkey` has 15M groups, `ORDER BY l_extendedprice` 60M rows, and Q9, Q18 and Q21 have the largest joins.
+- **TPC-H at scale factor 10,** which takes 4 GB. Only about 30 are free, and others need some of it, so all files for tests are small. `GROUP BY l_orderkey` has 15M groups, `ORDER BY l_extendedprice` 60M rows, and Q9, Q18 and Q21 have the largest joins.
 - **Without the flag,** all benchmarks have to take as long as before. With it, and enough memory, too.
 
-## Open questions
+## Agreed
 
-- **Where to?** I'd ask for a folder, as in `sqlasm --spill /mnt/fast "..."`. `/tmp` is in memory on many Linux systems, so a default there would do the opposite. If a query fails for lack of memory, the message mentions the flag.
-- **How much of the disk?** DuckDB takes up to 90% of what's free. I'd have no limit at first, because the file is gone when the query ends.
+- **The flag takes a folder,** as in `sqlasm --spill /mnt/fast "..."`, and has no default. `/tmp` is in memory on many Linux systems, so writing there would do the opposite. If a query fails for lack of memory, the message mentions the flag.
+- **There's no limit for how much of the disk a query takes,** because it's all given back at the end. DuckDB takes up to 90% of what's free.

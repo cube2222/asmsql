@@ -110,7 +110,8 @@ fn groups_of_texts() {
             for (name, mut engine) in grouping_engines() {
                 let tests = queries.iter().zip(&expected).filter(move |(_, expected)| !name.starts_with("bad") || expected.len() < 5000);
                 scope.spawn(move || {
-                    engine.add("t", engine.open(&[file]).unwrap());
+                    let t = engine.open(&[file]).unwrap();
+                    engine.add("t", t);
                     tests.for_each(|(query, expected)| check(&format!("{query} -- {name}, {}", file.display()), engine.query(query), expected));
                 });
             }

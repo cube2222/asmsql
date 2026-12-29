@@ -269,7 +269,10 @@ fn compare_rows(rows: usize, count: usize) {
                 for (_, engine) in &mut engines {
                     match file {
                         None => engine.add("t", table(columns)),
-                        Some(file) => engine.add("t", engine.open(&[file]).unwrap()),
+                        Some(file) => {
+                            let t = engine.open(&[file]).unwrap();
+                            engine.add("t", t);
+                        }
                     }
                 }
                 for (query, expected) in queries.iter().zip(expected) {

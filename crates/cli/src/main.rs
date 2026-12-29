@@ -6,14 +6,15 @@
 //! sqlasm "CREATE VIEW few AS SELECT * FROM 'ints.parquet' WHERE a < 500000; SELECT sum(v) FROM few; SELECT max(v) FROM few"
 //! ```
 
-use runtime::{Cancel, Engine, GroupsFirst, Optimization, Options, QueryResult, SkipOptions, Zone, allow_many_files, clean_up_at_signals, use_large_regions};
+use runtime::{Cancel, Engine, Folder, GroupsFirst, Optimization, Options, QueryResult, SkipOptions, Zone, allow_many_files, clean_up_at_signals, use_large_regions};
 use std::{
     io::{self, BufWriter, Write},
     process::ExitCode,
+    sync::Arc,
     time::Instant,
 };
 
-const USAGE: &str = "usage: asmsql [--help] [--version] [--timing] [--record] [--without <optimization>] [--groups-first <always or never>] [--query-memory <megabytes>] [--sample <rows>] [--no-folders] [--union-by-name] [--time-zone <name>] <statements>
+const USAGE: &str = "usage: asmsql [--help] [--version] [--timing] [--record] [--without <optimization>] [--groups-first <always or never>] [--query-memory <megabytes>] [--spill <folder>] [--sample <rows>] [--no-folders] [--union-by-name] [--time-zone <name>] <statements>
 
 There can be several statements with semicolons in between: queries, COPY, CREATE VIEW, DROP VIEW, DESCRIBE, EXPLAIN
 and EXPLAIN ANALYZE. If one of them fails, those after it don't run. Views are gone at the end.
@@ -34,7 +35,8 @@ DELIMITER ';', QUOTE '\"', NULL 'NA') for CSV, or (COMPRESSION zstd, ROW_GROUP_S
 complete, and replaces another one with that name. 'result.csv.gz' and 'result.csv.zst' are compressed. With (FORMAT parquet,
 PARTITION_BY (a, b)), it's a folder with files such as 'a=1/b=2/data_0.parquet'. Both can also be on S3, such as
 's3://bucket/result.parquet'.
-Groups, sorting, joins and the result may take half of the machine's memory, unless there's another limit.
+Groups, sorting, joins and the result may take half of the machine's memory, unless there's another limit. With --spill,
+groups that don't fit go to a folder while the query runs. Its files have no names, and are gone after that.
 Timestamps with a time zone are shown in the one of the machine, or in another one such as Europe/Warsaw.
 With --record, it says what it decided while the query ran. To see what a decision is worth, --without leaves out an
 optimization as it's called there, and --groups-first says whether rows are grouped before a join.";
@@ -56,6 +58,9 @@ fn main() -> ExitCode {
     let mut options = Options::default();
     if let Some(megabytes) = take_number(&mut args, "--query-memory") {
         options.query_memory = megabytes << 20;
+    }
+    if let Some(folder) = take_value(&mut args, "--spill") {
+        options.spill.to = Some(Arc::new(Folder(folder.into())));
     }
     if let Some(rows) = take_number(&mut args, "--sample") {
         options.lines.sample = rows;
@@ -92,6 +97,7 @@ fn main() -> ExitCode {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     };
+    let can_spill = options.spill.to.is_some();
     let engine = Engine::new(options);
     let (mut start, mut is_first) = (Instant::now(), true);
     let done = engine.run_all(sql, &Cancel::new(), |result| {
@@ -109,6 +115,9 @@ fn main() -> ExitCode {
     });
     if let Err(error) = done {
         eprintln!("error: {error}");
+        if matches!(error, runtime::Error::QueryMemory(_)) && !can_spill {
+            eprintln!("With `--spill <folder>`, groups that don't fit go to files there while the query runs. `--query-memory <MB>` changes the limit.");
+        }
         return ExitCode::FAILURE;
     }
     // Nobody has to wait for closing connections and files, or for freeing memory.

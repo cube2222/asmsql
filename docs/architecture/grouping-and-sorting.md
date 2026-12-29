@@ -47,6 +47,19 @@ That's with 4 threads and [TPC-H](../development.md#data-and-tools) at scale fac
 - **`mode(x)`** groups by the keys and `x`, and counts. Then it's the best row of each group by that count.
 - **`arg_max`, `first` and similar ones** keep the [best row](#the-best-row-of-each-group) of each group.
 
+## Groups on disk
+
+**With `--spill <folder>`,** groups can take more memory than a query may have. Without it, such a query fails. (`runtime/src/groups/on_disk.rs`, `runtime/src/spill/`)
+
+1. **At three quarters of the limit,** some partitions are chosen, the last ones first, and the same for all threads. Only as many as needed go to disk. All others stay in memory.
+2. **Threads write blocks** of 64 to 512 KB: the groups of one partition as they are in memory, then their texts, and a checksum. IO tasks do the writing, and generated code doesn't know about it. If the disk can't keep up, threads wait for it. A sixteenth of the limit is only for that.
+3. **Partitions in memory are merged first,** which makes room. Then each thread takes one from disk, all at once if it fits into its share of the memory.
+4. **Otherwise it's merged block by block,** so only its different groups need memory. If even these are too many, they're split by more bits of the hash, and written again.
+
+**Addresses of texts change** when a block is read into other memory. All of them move by the same distance, so one number is added to each.
+
+**`string_agg` and `array_agg` don't go to disk yet,** and neither do sorts and joins.
+
 ## The best row of each group
 
 ```sql
@@ -95,6 +108,7 @@ SELECT * FROM orders QUALIFY row_number() OVER (PARTITION BY o_custkey ORDER BY 
 
 - **Own table, or straight to the partitions:** groups per 100 rows, and whether one partition gets over a third of the rows
 - **Merging partitions early:** whether over half of the memory limit is used
+- **What goes to disk:** whether over three quarters of it are used, and how large each partition is
 - **Early filtering for `rank() <= 3`:** how many rows it removes
 
 ## What's compiled at runtime
@@ -136,6 +150,8 @@ Mistakes here silently give wrong results, or worse:
 - **Bounds are certain.** They decide how many bits a value gets. A larger one would run into its neighbor.
 - **An empty slot is all zeros.** So every group has a number that's never 0.
 - **Generated code doesn't check for room** in tables and in the output. The runtime makes sure that any batch fits. Only partitions can be full: then the loop stops and says for which one and at which row, the runtime adds a chunk, and the same call goes on from there. So whatever comes before that in the loop may happen twice for this row.
+- **Texts stay as long as any group has their address.** Groups that were passed on to a smaller grouping set still have the ones of the larger set.
+- **Nobody waits in a circle.** Threads with a partition from disk may wait until those in memory are merged. The threads that merge these only wait for the disk, and IO tasks for nothing.
 - **Places are exact,** also after filtering. Otherwise, other rows would be read for the best ones.
 - **Both versions of the hash agree,** with and without SIMD. Otherwise, a group ends up in two partitions.
 - **Every grouping has [hashes of its own](../../crates/compiler/src/hash.rs).** Groups come in the order of their hashes. A second grouping with the same hashes would then fill neighboring slots of its table one after the other, and need quadratic time: 27 s instead of 0.1 for 6 million groups. So a grouping gets its seed from its number, and the types don't allow anything else.
@@ -144,7 +160,7 @@ Mistakes here silently give wrong results, or worse:
 
 ## What it can't do well
 
-- **Everything has to fit into the memory limit,** by default half of what the machine has.
+- **Everything has to fit into the memory limit,** by default half of what the machine has. Only groups can go to disk, and only with `--spill`.
 - **Slightly too many groups for a thread's table** fill it again and again.
 - **Windows with different orders** each sort and store all rows.
 
@@ -152,5 +168,5 @@ Mistakes here silently give wrong results, or worse:
 
 - `crates/compiler/src/build/`: `groups.rs`, `states.rs`, `best.rs`, `order.rs`, `windows.rs`
 - `crates/compiler/src/`: `sort.rs`, `windows.rs`, `best.rs`, `pieces.rs`
-- `crates/runtime/src/`: `groups.rs`, `sort/`, `totals.rs`, `rows.rs` (`LIMIT`)
-- `crates/runtime/tests/queries/`: `grouping_sets.rs`, `windows.rs`, `string_agg.rs`, `best_rows.rs`, `slow_storage.rs`
+- `crates/runtime/src/`: `groups.rs`, `groups/`, `spill/`, `sort/`, `totals.rs`, `rows.rs` (`LIMIT`)
+- `crates/runtime/tests/queries/`: `grouping_sets.rs`, `windows.rs`, `string_agg.rs`, `best_rows.rs`, `spilling.rs`, `slow_storage.rs`

@@ -277,7 +277,8 @@ fn in_the_order_of_a_file() {
     };
     let expected = expected(setup, &queries(" ORDER BY i"));
     for (name, mut engine) in grouping_engines() {
-        engine.add("t", engine.open(&[&path]).unwrap());
+        let t = engine.open(&[&path]).unwrap();
+        engine.add("t", t);
         for (sql, expected) in queries("").iter().zip(&expected) {
             check(&format!("{sql} -- {name}"), engine.query(sql), expected);
         }

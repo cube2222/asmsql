@@ -3,6 +3,7 @@
 
 use crate::{
     Error, Result,
+    choice::Choice,
     each_value::{EachValueBuffers, EachValueKernels},
     joins::{Lookup, LookupBuffers},
     kernels::{compile, decode},
@@ -283,6 +284,8 @@ pub struct Filters<'a> {
     /// How many of the first ones can run in any order, and what's known about them.
     any_order: usize,
     order: Shared,
+    /// Which of them only do something once there's a bound, see [`Scan::with_bound`].
+    with_bound: Vec<bool>,
     comparisons: Vec<Option<TextComparison>>,
     made: Vec<Option<MadeKernel<'a>>>,
     /// Those of text that is calculated from other columns. Whoever reads the table does all others.
@@ -379,9 +382,12 @@ impl<'a> Filters<'a> {
         // Those with a key from a match in another table have to wait for that.
         let (first, late): (Vec<_>, Vec<_>) = lookups.into_iter().partition(|(_, lookup)| lookup.reads().iter().all(|position| *position < scan.columns.len()));
         let any_order = scan.any_order + first.len();
+        let mut with_bound: Vec<bool> = (0..filters.len()).map(|number| scan.with_bound.contains(&number)).collect();
+        with_bound.splice(scan.any_order..scan.any_order, first.iter().chain(&late).map(|_| false));
         let of_lookup = |(number, lookup)| Filter::Lookup(number, lookup);
         filters.splice(scan.any_order..scan.any_order, first.into_iter().chain(late).map(of_lookup));
         filters.extend(last.into_iter().map(of_lookup));
+        with_bound.resize(filters.len(), false);
         let time = |filter: &Filter| {
             let reads = filter.reads().iter().map(|column| guess(&scan.columns[*column])).sum::<f64>();
             reads + if let Filter::Lookup(_, lookup) = filter { lookup.guess() } else { 0.0 }
@@ -395,6 +401,7 @@ impl<'a> Filters<'a> {
             needs_matches,
             any_order,
             order,
+            with_bound,
             comparisons: comparisons.map(|comparison| comparison.map(TextComparison::new)).collect(),
             made: scan.columns.iter().map(|column| column.made.as_ref().map(|made| MadeKernel::new(made, memory))).collect(),
             functions: TextKernels::new(&scan.columns, memory),
@@ -549,6 +556,62 @@ struct Calculated {
     patterns: Option<Box<PatternBuffers>>,
 }
 
+/// Whether it's worth it to run the filters that need a bound. If they remove only a few rows, adding all of them to their groups is faster.
+struct BoundFilters {
+    /// How many rows they got, and how many they have removed.
+    rows: usize,
+    removed: usize,
+    /// How many batches to wait before they are tried again, because the bound may be a better one by then.
+    wait: usize,
+    /// If they remove some rows, but not most, it depends on what comes after them. So whole batches are measured, and this is when the current one has started.
+    is_unclear: bool,
+    choice: Choice,
+    start: Option<Instant>,
+}
+
+/// After this many rows, it's clear enough how many they remove. They aren't worth it if it's fewer than one in `FEWEST_REMOVED`, and always if it's more than one in
+/// `MANY_REMOVED`.
+const TRIED_ROWS: usize = 16 * BATCH;
+const FEWEST_REMOVED: usize = 8;
+const MANY_REMOVED: usize = 2;
+/// For how many batches they aren't used then.
+const PAUSE: usize = 256;
+/// In between, so many batches are measured with and without them, once in each interval.
+const MEASURED_BATCHES: usize = 16;
+const MEASURE_AGAIN: usize = 1024;
+
+impl BoundFilters {
+    fn new() -> Self {
+        BoundFilters { rows: 0, removed: 0, wait: 0, is_unclear: false, choice: Choice::new(MEASURED_BATCHES, MEASURE_AGAIN), start: None }
+    }
+
+    /// Whether they are used for the next batch.
+    fn start(&mut self, state: &GroupState) -> bool {
+        let is_known = !state.bound.is_null() && unsafe { *state.bound } < u64::MAX;
+        self.wait = self.wait.saturating_sub(is_known as usize);
+        self.start = (is_known && self.is_unclear).then(Instant::now);
+        is_known && self.wait == 0 && (!self.is_unclear || self.choice.uses_second())
+    }
+
+    /// Tells that a batch of this many rows is done.
+    fn end(&mut self, rows: usize) {
+        if let Some(start) = self.start.take() {
+            self.choice.measure(rows, start.elapsed());
+        }
+    }
+
+    fn measure(&mut self, before: usize, left: usize) {
+        self.rows += before;
+        self.removed += before - left;
+        if self.rows >= TRIED_ROWS {
+            let are_few = self.removed * FEWEST_REMOVED < self.rows;
+            self.wait = if are_few { PAUSE } else { 0 };
+            self.is_unclear = !are_few && self.removed * MANY_REMOVED < self.rows;
+            (self.rows, self.removed) = (0, 0);
+        }
+    }
+}
+
 /// A thread's current batch.
 pub struct Batch<'a> {
     filters: &'a Filters<'a>,
@@ -558,6 +621,7 @@ pub struct Batch<'a> {
     order: Vec<usize>,
     choice: Option<Order<'a>>,
     last: Vec<usize>,
+    bound: BoundFilters,
     /// Whether the next batch has another order.
     is_new_order: bool,
     /// Whether to filter the next batch first.
@@ -633,6 +697,7 @@ impl<'a> Batch<'a> {
             order: (0..filters.filters.len()).collect(),
             choice: (filters.any_order > 1 && filters.filtering != Filtering::AnyOrder).then(|| Order::new(&filters.order)),
             last: vec![],
+            bound: BoundFilters::new(),
             is_new_order: false,
             filter_first: false,
             has_read_some: false,
@@ -699,13 +764,23 @@ impl<'a> Batch<'a> {
             Filtering::Together => false,
         };
         self.is_filtered = self.is_filtered || !self.order.is_empty() && !source.can_read_all();
+        // These are only there as a filter that comes first.
+        let is_bounded = self.filters.with_bound.contains(&true) && self.filters.filtering != Filtering::Together && self.bound.start(state);
+        self.is_filtered |= is_bounded;
         if self.is_filtered {
             if std::mem::take(&mut self.is_new_order) || self.filters.filtering == Filtering::AnyOrder {
                 self.reorder();
             }
             let (first, start) = (self.order.first().copied(), self.choice.is_some().then(Instant::now));
             for position in 0..self.order.len() {
+                let (needs_bound, before) = (self.filters.with_bound[self.order[position]], self.count());
+                if needs_bound && !is_bounded {
+                    continue;
+                }
                 unsafe { self.filter_or_wait(source, position, state)? };
+                if needs_bound {
+                    self.bound.measure(before, self.count());
+                }
                 if position == 0 && let (Some(choice), Some(start)) = (&mut self.choice, start) {
                     // If the first one had to wait for others, it took time, but hasn't removed anything.
                     let has_waited = first != Some(self.order[0]);
@@ -731,6 +806,7 @@ impl<'a> Batch<'a> {
 
     /// Tells how many rows of the batch were needed in the end.
     pub fn end(&mut self, needed: usize) {
+        self.bound.end(self.rows);
         if self.is_filtered && needed > 0 {
             self.can_read_some = self.has_read_some;
         }

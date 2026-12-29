@@ -1,7 +1,7 @@
 //! The last pipeline of a query, which makes the rows of the result, and the one before it if they are
 //! sorted.
 
-use super::{Ending, Query, Table, columns, numbers, filter::conjuncts, order::Packing, sets::View, states::{self, Centered, Extreme, State, Stored, Sum}, steps::{ColumnStep, Remembered, Steps}, windows::NumberedRows};
+use super::{Ending, Query, Table, columns, numbers, filter::conjuncts, first::FirstKeys, order::Packing, sets::View, states::{self, Centered, Extreme, State, Stored, Sum}, steps::{ColumnStep, Remembered, Steps}, windows::NumberedRows};
 use crate::{
     Aggregate, Arithmetic, BestRow, Bounds, Column, Comparison, ConstantText, Exact, Expr, ExprKind, Facts, FirstOfGroups, FirstOfKeys, FloatFunction, GroupTable, Input, KeyEnd, Layout, LeftOfGroup, Order, Output, OutputColumn, OverTable,
     OfPairs, Pipeline, Rank, RowsToSort, Select, SortKey, SortedGroups, Spread, Step, TextOfRows, Type, Value, Ways, products_of,
@@ -170,6 +170,8 @@ pub struct Complete<'a> {
     pub stored: &'a Stored,
     /// If these are only the groups of one of several sets of keys. Whatever comes next is the same for all of them then.
     pub view: Option<&'a View>,
+    /// If only the first groups are needed. All others may not be complete, so they are left out before anything can fail.
+    pub first: Option<&'a FirstKeys>,
 }
 
 impl Complete<'_> {
@@ -409,7 +411,11 @@ pub struct Groups<'a> {
 impl<'a> Groups<'a> {
     pub fn new(steps: &mut Steps, of: Complete<'a>) -> Self {
         let viewed = (0..of.view.map_or(0, |view| view.columns.len())).map(|_| None).collect();
-        Groups { of, keys: keys(steps, of.facts, of.stored), aggregates: of.query.aggregates.iter().map(|_| None).collect(), viewed }
+        let mut groups = Groups { of, keys: keys(steps, of.facts, of.stored), aggregates: of.query.aggregates.iter().map(|_| None).collect(), viewed };
+        if let Some(first) = of.first {
+            first.keep(steps, &mut groups);
+        }
+        groups
     }
 
     /// Only those that pass the filter. All of their aggregates are calculated, because a sum that doesn't fit is an error for
@@ -439,7 +445,7 @@ impl<'a> Groups<'a> {
         steps.expression(&expr.simplified(&|number| known[&number]), &mut |steps, input| self.input(steps, input))
     }
 
-    fn input(&mut self, steps: &mut Steps, input: &Expr) -> Value {
+    pub fn input(&mut self, steps: &mut Steps, input: &Expr) -> Value {
         of_columns(steps, input, &mut |steps, number| self.column(steps, number))
     }
 

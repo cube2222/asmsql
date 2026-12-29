@@ -82,6 +82,8 @@ pub struct GroupState {
     /// are text, their strings come after that, with two words each, and all of it is the smallest row that isn't good
     /// enough anymore. [`Text::UNKNOWN`](crate::Text::UNKNOWN) means that rows are good enough if everything before it is the same.
     pub bound: *const u64,
+    /// For [`Step::KeepFirst`](crate::Step::KeepFirst): the largest word of a group that has all of its rows.
+    pub first: u64,
     /// Room for the two numbers of a string that a function looks at, and for what it reads after them.
     pub text: [u64; 2 + TEXT_SLACK / 8],
     /// Texts in groups that have an address, but aren't copied yet. There must be room for all texts that the input

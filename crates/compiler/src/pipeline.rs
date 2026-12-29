@@ -76,6 +76,8 @@ pub struct Scan {
     /// How many of the first filters can run in any order. The others rely on what these have ruled out, so they come after
     /// them, in this order.
     pub any_order: usize,
+    /// The numbers of those that only do something once there's a bound for the rows that are good enough. Until then, nobody has to run them.
+    pub with_bound: Vec<usize>,
     /// These are filters as well, which can also run in any order, unless their key needs what others have found. Only for queries with joins. Then some of these filters and the keys
     /// of lookups can fail, but that only counts for rows that no other one rules out.
     pub lookups: Vec<Lookup>,
@@ -100,6 +102,8 @@ pub struct Scan {
 pub struct BestFirst {
     pub keys: Vec<FirstKey>,
     pub needed: usize,
+    /// Whether these are groups. How many of them some rows have isn't known before they are read.
+    pub are_groups: bool,
 }
 
 impl BestFirst {
@@ -375,9 +379,25 @@ pub struct Grouped {
     pub groupings: Vec<Grouping>,
     /// If set, any groups are right as long as there are this many, so the query doesn't need all of the table.
     pub enough: Option<usize>,
+    /// If only the first ones by their keys are needed.
+    pub first: Option<FirstGroups>,
     /// If it's set, the groupings make rows of this table, and not of the result.
     pub table: Option<Box<GroupTable<OverTable>>>,
     pub output: Output,
+}
+
+/// How to find out which groups can still be among the first ones. All others may not have all of their rows, so they are left out by [`Step::KeepFirst`] once the last bound
+/// is known.
+#[derive(Debug)]
+pub struct FirstGroups {
+    pub needed: usize,
+    /// Returns the first word of each group in a table of the first grouping. In [`Scan::with_bound`], rows are compared with these.
+    pub words: Pipeline,
+    /// Whether each of them is another group of the query. If they are only parts of these, they could all belong to the same one, unless their words are
+    /// different.
+    pub are_whole: bool,
+    /// The column that the word starts with, if it's one.
+    pub key: Option<FirstKey>,
 }
 
 /// Rows that are sorted by the keys of the groups, and then by something else. Only a single row of each group is left after that, which goes to another grouping.
@@ -990,9 +1010,10 @@ impl Kind {
             Kind::Rows(select) => {
                 let output = &select.output;
                 let order = output.order.as_ref().filter(|order| order.keeps_best && !output.can_fail)?;
-                Some(BestFirst { keys: vec![order.first.clone()?], needed: output.limit?.saturating_add(output.offset) })
+                Some(BestFirst { keys: vec![order.first.clone()?], needed: output.limit?.saturating_add(output.offset), are_groups: false })
             }
-            Kind::Totals(totals) if !totals.extremes.is_empty() => Some(BestFirst { keys: totals.extremes.iter().map(|extreme| extreme.key.clone()).collect(), needed: 1 }),
+            Kind::Groups(grouped) => grouped.first.as_ref().and_then(|first| Some(BestFirst { keys: vec![first.key.clone()?], needed: first.needed, are_groups: true })),
+            Kind::Totals(totals) if !totals.extremes.is_empty() => Some(BestFirst { keys: totals.extremes.iter().map(|extreme| extreme.key.clone()).collect(), needed: 1, are_groups: false }),
             _ => None,
         }
     }
@@ -1112,6 +1133,8 @@ pub enum Step {
     /// Skips rows that are larger than the bound, given their first words. Loops over a batch only look at
     /// one word. If there are keys with text, it also skips those that are as large as the bound. See [`GroupState::bound`](crate::GroupState::bound).
     KeepBest { words: Vec<Value>, texts: Vec<BestText> },
+    /// Skips groups whose word is larger than [`GroupState::first`](crate::GroupState::first), before anything of theirs can fail. See [`FirstGroups`].
+    KeepFirst(Value),
 
     // ---- Only in loops over a batch ----
 
@@ -1338,7 +1361,7 @@ impl Step {
             Step::Hash { .. } | Step::FloatOrder { .. } | Step::FromFloatOrder { .. } | Step::Pack { .. } | Step::Average { .. } => false,
             Step::Present { .. } | Step::OrZero { .. } | Step::Low { .. } | Step::High { .. } => false,
             Step::Tag { .. } | Step::Untag { .. } | Step::NullIfNone { .. } => false,
-            Step::Keep(_) | Step::KeepBest { .. } | Step::KeepPartition { .. } => false,
+            Step::Keep(_) | Step::KeepBest { .. } | Step::KeepFirst(_) | Step::KeepPartition { .. } => false,
             Step::CountRows { .. } | Step::CountValues { .. } | Step::Extreme { .. } | Step::FindGroup { .. } => false,
             // Their totals are only put together at the end, in `Whole`.
             Step::Sum { .. } | Step::SumLow { .. } | Step::SumHigh { .. } | Step::CombineBits { .. } | Step::Add { .. } | Step::Raise { .. } | Step::MergeBits { .. } | Step::Sketch { .. } => false,
@@ -1433,7 +1456,7 @@ impl Step {
             Step::MergeSpread { count, starts, sums, .. } => [count].into_iter().chain(starts).chain(sums).copied().collect(),
             Step::Compare { left, right, .. } | Step::And { left, right, .. } | Step::Or { left, right, .. } => vec![*left, *right],
             Step::Hash { of, .. } => of.iter().map(|(value, _)| *value).collect(),
-            Step::Keep(value) | Step::Valid(value) | Step::Sum { value, .. } | Step::SumLow { value, .. } | Step::SumHigh { value, .. } => vec![*value],
+            Step::Keep(value) | Step::KeepFirst(value) | Step::Valid(value) | Step::Sum { value, .. } | Step::SumLow { value, .. } | Step::SumHigh { value, .. } => vec![*value],
             Step::CountValues { values, .. } => values.clone(),
             Step::Extreme { value, .. } | Step::Abs { value, .. } | Step::OfFloat { value, .. } => vec![*value],
             Step::Assume { value, .. } | Step::OneOf { value, .. } | Step::Lookup { value, .. } | Step::ZoneOffset { value, .. } | Step::OfDate { value, .. } | Step::Not { value, .. } | Step::Raise { value, .. } => vec![*value],
@@ -1681,6 +1704,7 @@ impl fmt::Display for Step {
                 write!(f, "{out} = word {word} with {parts}")
             }
             Step::KeepBest { .. } => write!(f, "keep if {} is within bound", list(&self.uses())),
+            Step::KeepFirst(word) => write!(f, "keep if {word} is among the first groups"),
             Step::Unpack { out, words, packed } => write!(f, "{out} = {packed} of {}", list(words)),
             Step::BufferedHash(out) => write!(f, "{out} = buffered hash"),
             Step::Place { out, .. } => write!(f, "{out} = place in the table"),

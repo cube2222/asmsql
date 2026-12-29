@@ -39,6 +39,7 @@
 
 use super::{
     Ending, Query, RunningKey, Table,
+    first::FirstKeys,
     numbers,
     output::{self, Complete, Groups},
     sets::{self, View},
@@ -51,6 +52,7 @@ use std::{iter::repeat_n, ops::Range};
 /// Takes the groupings of the plan, starting with the one that reads the table.
 /// If the rows are groups already, `early` says what they have.
 pub fn build(queries: Vec<Query>, ending: &Ending, table: &mut Table, hashing: Hashing, running: Option<RunningKey>, early: Option<&EarlyStates>) -> Result<Grouped> {
+    let first = if let ([query], None) = (&queries[..], &running) { FirstKeys::new(query, ending, table).map(|first| (query.clone(), first)) } else { None };
     let mut levels: Vec<Level> = vec![];
     let mut facts = table.facts();
     let mut sorted = vec![];
@@ -99,14 +101,25 @@ pub fn build(queries: Vec<Query>, ending: &Ending, table: &mut Table, hashing: H
     let place = |number: usize| order.iter().position(|other| *other == number).expect("all of them are there");
 
     let scan: Vec<Ways<OverTable>> = from_table.iter().map(|number| levels[*number].over(table, None, early, hashing)).collect();
-    let results = ends.iter().map(|end| output::of_groups(levels[*end].complete(), ending));
+    // Not if there's something to count or to filter, or if a row could fail that isn't looked at then.
+    let row_can_fail = scan.iter().any(|ways| ways.aggregate.all.can_fail()) || table.can_fail() || table.filter_can_fail();
+    let any_is_right = levels.len() == 1 && ends.len() == 1 && levels[0].stored.states.is_empty() && levels[0].query.having.is_none() && ending.sort.is_empty();
+    // Then the first ones that are there are enough.
+    let first = first.filter(|_| !row_can_fail && !any_is_right && !from_table.is_empty());
+    let first_groups = first.as_ref().map(|(query, first)| {
+        first.filter(table);
+        let known = table.facts();
+        first.finish(query, &levels[from_table[0]], &|number| known.of(number))
+    });
+    // Without an order, others could be in the result that don't have all of their rows.
+    let ending = &Ending { sort: first.as_ref().filter(|_| ending.sort.is_empty()).map_or(ending.sort, |(_, first)| &first.sort), ..*ending };
+    let first = first.as_ref().map(|(_, first)| first);
+    let results = ends.iter().map(|end| output::of_groups(Complete { first, ..levels[*end].complete() }, ending));
     let (mut rows, others): (Vec<Pipeline>, Vec<_>) = results.map(|(rows, table, output)| (rows, (table, output))).unzip();
     let can_fail = others.iter().any(|(_, output)| output.can_fail);
     // They are the same for all of them, apart from that.
     let (group_table, output) = others.into_iter().next().expect("there is at least one grouping");
     let output = Output { can_fail, ..output };
-    // Not if there's something to count or to filter, or if a row could fail that isn't looked at then.
-    let any_is_right = levels.len() == 1 && ends.len() == 1 && levels[0].stored.states.is_empty() && levels[0].query.having.is_none() && ending.sort.is_empty();
     let can_fail = output.can_fail || scan.iter().any(|ways| ways.aggregate.all.can_fail()) || table.can_fail();
     let enough = ending.limit.filter(|_| any_is_right && !can_fail).map(|limit| limit.saturating_add(ending.offset));
     let groupings = order.iter().map(|&number| Grouping {
@@ -124,7 +137,7 @@ pub fn build(queries: Vec<Query>, ending: &Ending, table: &mut Table, hashing: H
         let rows = if let RowsToSort::OfGroups { from, rows } = sorted.rows { RowsToSort::OfGroups { from: place(from), rows } } else { sorted.rows };
         SortedGroups { to: place(to), rows, ..sorted }
     }).collect();
-    Ok(Grouped { scan, sorted, groupings, enough, table: group_table, output })
+    Ok(Grouped { scan, sorted, groupings, enough, first: first_groups, table: group_table, output })
 }
 
 /// What the rows of a table have for the states of a grouping if they are groups themselves, see [`early`].
@@ -253,7 +266,7 @@ pub fn early(table: &mut Table, facts: &Facts, columns: &[usize], states: &[Stat
 }
 
 /// A grouping, before its pipelines are made.
-struct Level {
+pub struct Level {
     query: Query,
     /// About its input.
     facts: Facts,
@@ -584,8 +597,12 @@ impl Level {
         self.next.push(Edge { to, parts: Some(Parts { names: self.query.keys.clone(), values: 0..0 }) });
     }
 
-    fn complete(&self) -> Complete<'_> {
-        Complete { query: &self.query, facts: &self.facts, stored: &self.stored, view: self.view.as_ref() }
+    pub fn keys(&self) -> &[Expr] {
+        &self.query.keys
+    }
+
+    pub fn complete(&self) -> Complete<'_> {
+        Complete { query: &self.query, facts: &self.facts, stored: &self.stored, view: self.view.as_ref(), first: None }
     }
 
     /// Adds the rows of a table. They can also be parts of groups.

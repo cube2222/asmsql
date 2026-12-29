@@ -852,6 +852,8 @@ impl Batch {
         // The first ones can run in any order.
         let mut order: Vec<usize> = (0..pipelines.scan.filters.len()).collect();
         (1..pipelines.scan.any_order).for_each(|i| order.swap(i, random.below(i + 1)));
+        // For rows that others rule out, these calculate anything, which the interpreter doesn't accept.
+        order.sort_by_key(|number| pipelines.scan.with_bound.contains(number));
         for filter in order.into_iter().map(|number| &pipelines.scan.filters[number]) {
             let mut memory = Memory::new(&Layout::default(), 1, 0, random);
             memory.bound = bound.to_vec();
@@ -889,6 +891,11 @@ impl Drop for Batch {
     fn drop(&mut self) {
         self.data.iter_mut().for_each(|data| data.texts.fill(b'?'));
     }
+}
+
+/// For the first words of groups. Often there's none.
+fn any_bound(random: &mut Random) -> u64 {
+    if random.chance(50) { u64::MAX } else { random.next() }
 }
 
 /// What generated code returns for this.
@@ -1365,6 +1372,7 @@ fn check_rows(
         // Only rows with a smaller key than this one are good enough.
         let end = random.pick(&rows);
         let mut bounded = Memory::new(&Layout::default(), words, room, random);
+        bounded.state[0].first = memory.state[0].first;
         let mut bound = Some(key(&end, order.key_bits)).filter(|_| !order.texts.is_empty()).or(before(&key(&end, order.key_bits)));
         // Sometimes, the first string isn't known, and nothing after it.
         let is_known = order.texts.is_empty() || random.chance(70);
@@ -2098,6 +2106,7 @@ impl Memory {
             partition_mask: PARTITIONS as u64 - 1,
             hashes: memory.hashes.as_mut_ptr(),
             rows: memory.rows.as_mut_ptr(),
+            first: any_bound(random),
             buffered: 0,
             passed: 0,
             output: memory.output.as_mut_ptr(),
@@ -2146,8 +2155,8 @@ impl Memory {
 
     /// The settings that the interpreter needs as well.
     fn results(&self) -> Results {
-        let GroupState { partition, partition_shift, partition_mask, place, .. } = self.state[0];
-        Results { partition, partition_shift, partition_mask, place, bound: self.bound.clone(), ..Default::default() }
+        let GroupState { partition, partition_shift, partition_mask, place, first, .. } = self.state[0];
+        Results { partition, partition_shift, partition_mask, place, bound: self.bound.clone(), first: Some(first), ..Default::default() }
     }
 
     /// What was appended to the output.
@@ -2324,8 +2333,8 @@ fn groups() {
             for (Added { memory, expected, .. }, ways) in added.iter_mut().zip(scan) {
                 for pipeline in [random.pick(&[&ways.aggregate, &ways.aggregate_new]), &ways.partition_rows] {
                     let status = batch.interpret(&pipeline.all, expected);
-                    // Filtering first has the same result.
-                    let left = if random.chance(50) { None } else { Some(batch.filtered(&pipelines, nulls, &[], random)) };
+                    // Filtering first has the same result, as long as there's no bound for the first groups.
+                    let left = if random.chance(50) { None } else { Some(batch.filtered(&pipelines, nulls, &[u64::MAX], random)) };
                     memory.start_pieces(batch.rows, random);
                     let actual = match &left {
                         None => {

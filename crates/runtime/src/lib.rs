@@ -8,6 +8,7 @@ mod batch;
 mod best;
 mod bound;
 mod broken;
+mod choice;
 mod chosen;
 mod each_value;
 mod describe;
@@ -556,7 +557,7 @@ impl Engine {
         let (table, chosen) = if let Table::Chosen(ChosenTable { table, rows }) = table { (&**table, Some(rows)) } else { (table, None) };
         let Scan { columns, enough, .. } = scan;
         let (sender, ready) = crossbeam_channel::unbounded();
-        let mut fetching = None;
+        let (mut fetching, mut counted) = (None, None);
         let kernels = &TextKernels::new(columns, memory);
         let (mut lines, mut threads) = (None, self.options.threads);
         // With many columns, all threads together can need more than a small limit allows. Half of it is for the rest of the query.
@@ -582,7 +583,8 @@ impl Engine {
                     table.sample(scan, &mut morsels);
                 }
                 let best = scan.best_first.as_ref().map(|best| table.best_first(&mut morsels, best));
-                if let Some(bounds) = best.clone().filter(|_| !scan.is_filtered && chosen.is_none()) {
+                let is_certain = !scan.is_filtered && chosen.is_none() && scan.best_first.as_ref().is_some_and(|best| !best.are_groups);
+                if let Some(bounds) = best.clone().filter(|_| is_certain) {
                     bounds.into_iter().enumerate().for_each(|(key, bound)| stop.tighten(key, Some(bound)));
                 }
                 if part == Part::All {
@@ -604,6 +606,7 @@ impl Engine {
                     None => most,
                 };
                 let budget = Budget::new(start, self.options.memory - table.in_memory());
+                counted = best.map(|_| (budget.clone(), morsels.len()));
                 let fetch = schedule::fetch_all(morsels, Morsel::Parquet, sender, budget, pool, stop.clone());
                 fetching = Some(self.io.spawn(fetch));
             }
@@ -654,6 +657,9 @@ impl Engine {
         if let Some(fetching) = fetching {
             // If it panicked, the queue ended early, and the result would be missing rows.
             self.io.block_on(fetching).unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()));
+        }
+        if let Some((budget, all)) = counted.filter(|(budget, all)| budget.reads() < *all) {
+            stop.note(|| format!("{} of {all} row groups were read, because the others have nothing that comes early enough", budget.reads()));
         }
         let (sinks, mut buffers): (Vec<S>, Vec<_>) = workers?.into_iter().map(|(sink, buffers, _)| (sink, buffers)).unzip();
         self.column_buffers.lock().unwrap().append(&mut buffers);

@@ -86,6 +86,8 @@ SELECT * FROM orders QUALIFY row_number() OVER (PARTITION BY o_custkey ORDER BY 
 - **With `ORDER BY`,** each thread only keeps the best rows. Once it has twice as many as needed, it drops the worse half. The worst one left is the **bound**, and generated code skips all rows that aren't better. Threads share the first word of it.
 - **Row groups with the best values come first,** going by the [footers](reading-files.md), and those that can't beat the bound aren't read. That needs a column as the first key, and nothing that can fail.
 - **`min` and `max` do the same** if a query without groups asks for nothing else. Each of them has a bound of its own, and a row group is only skipped if none of them needs it.
+- **The first groups by their keys** are found in the same way, as in `GROUP BY day ORDER BY day DESC LIMIT 7`. Adding rows to groups stays as it is, but now and then, a thread looks at the groups in its table. The 7th best of them is a bound for all rows. Threads put theirs together, because in a sorted table, each of them only has a few. No row of a group in the result is ever skipped, so these groups are complete. All others may not be. So once everything is read, those after the last bound are left out before their sums are checked or anything is calculated with them, because that could fail for only some of their rows. Without an order, it's as if there were one by the keys, starting with a number. (`build/first.rs`, `groups/first.rs`)
+- **The bound of groups is a filter of its own,** which runs before other columns are read, and only once there's a bound. If it removes fewer than one in 8 rows, it pauses for a while. Up to half of them, threads measure now and then whether it's faster with or without it.
 - **`LIMIT` alone** returns the [first rows](../clarifications.md#order-of-rows). A morsel stops once it has enough together with those before it. For groups, any are right.
 - **`rank() <= 3`** and similar conditions only keep the best rows for each `PARTITION BY` key. For just the first one, there's [a faster way](#the-best-row-of-each-group).
 
@@ -108,6 +110,7 @@ SELECT * FROM orders QUALIFY row_number() OVER (PARTITION BY o_custkey ORDER BY 
 | `merge` | Adds groups to the table of a partition |
 | `next` | Adds complete groups to another grouping |
 | `rows` | Turns them into results, or rows to sort |
+| `words` | Packs the start of each group's keys, to find the bound for the first groups |
 | `output` | Unpacks sorted rows |
 
 - **They're specialized for** the place and width of each field, which keys to compare, how each number is merged, and all constants.

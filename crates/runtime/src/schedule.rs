@@ -193,6 +193,8 @@ pub struct Budget {
     /// In units of `UNIT` bytes, like the permits.
     size: AtomicUsize,
     max: usize,
+    /// How many morsels were read.
+    reads: AtomicUsize,
 }
 
 const UNIT: usize = 1024;
@@ -200,7 +202,11 @@ const UNIT: usize = 1024;
 impl Budget {
     pub fn new(start: usize, max: usize) -> Arc<Self> {
         let (start, max) = (start.min(max).div_ceil(UNIT), max.div_ceil(UNIT));
-        Arc::new(Budget { permits: Arc::new(Semaphore::new(start)), size: AtomicUsize::new(start), max })
+        Arc::new(Budget { permits: Arc::new(Semaphore::new(start)), size: AtomicUsize::new(start), max, reads: AtomicUsize::new(0) })
+    }
+
+    pub fn reads(&self) -> usize {
+        self.reads.load(Relaxed)
     }
 
     /// Waits until there's room. Something that's larger than the whole budget gets all of it.
@@ -220,7 +226,7 @@ pub struct Reservation {
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        let Budget { permits, size, max } = &*self.budget;
+        let Budget { permits, size, max, .. } = &*self.budget;
         let before = size.try_update(Relaxed, Relaxed, |size| Some((size + self.units).min(*max))).unwrap();
         permits.add_permits(self.units + (before + self.units).min(*max) - before);
     }
@@ -302,6 +308,7 @@ pub async fn fetch_all<M: Send + 'static, R: Send + 'static>(
                 break;
             }
             let (ready, pool) = (ready.clone(), pool.clone());
+            budget.reads.fetch_add(1, Relaxed);
             reads.spawn(async move {
                 let fetched = fetch.run(pool, reservation).await.map(|fetched| make(morsel, fetched));
                 // Nobody is left to receive it if the workers have stopped.

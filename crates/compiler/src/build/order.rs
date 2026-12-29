@@ -28,12 +28,15 @@ pub struct Packing {
     pub text: Option<usize>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Key {
     expr: Expr,
+    /// Which one it is among those that the rows are sorted by.
+    position: usize,
     descending: bool,
-    /// What's packed for it: the key itself, or a number for its first bytes if it's text.
+    /// What's packed for it: the key itself, or a number for its first bytes if it's text. This is the function for that.
     number: Expr,
+    first_bytes: Option<TextFunction>,
     pieces: Pieces,
     can_fail: bool,
 }
@@ -58,23 +61,62 @@ impl Packing {
         Packing::starting_at(1, &ending, values.to_vec(), Estimate(0), false, bounds).expect("the place is a key")
     }
 
+    /// For the first ones of all groups, see [`first`](super::first). Nothing but the keys is packed. `None` if all of them are the same.
+    pub fn of_first(sort: &[SortKey], bounds: &dyn Fn(usize) -> Bounds) -> Option<Self> {
+        let ending = Ending { sort, first_of_each: None, offset: 0, limit: None, windows: None, outputs: &[], text: None };
+        Packing::starting_at(0, &ending, vec![], Estimate(0), false, bounds)
+    }
+
+    /// The same bits for the same values, where the keys are called something else.
+    pub fn with_keys(&self, sort: &[SortKey]) -> Self {
+        let key = |key: &Key| {
+            let expr = sort[key.position].expr.clone().ordered();
+            let number = key.first_bytes.clone().map_or_else(|| expr.clone(), |function| Expr::of_text(function, expr.clone()));
+            Key { expr, number, ..key.clone() }
+        };
+        Packing { keys: self.keys.iter().map(key).collect(), others: vec![], strings: vec![], ends: self.ends.clone(), best: None, ..*self }
+    }
+
+    /// How many of the keys have bits in the first word.
+    pub fn keys_in_first_word(&self) -> usize {
+        self.keys.iter().filter(|key| key.is_in_word(0)).count()
+    }
+
+    /// The first word of a row, going by only this many of the keys in it. The bits of all others are 0, so it's never larger than the whole one.
+    pub fn first_word(&self, steps: &mut Steps, keys: usize, column: &mut ColumnStep) -> Value {
+        let mut left = keys;
+        let of = self.key_values(steps, column, |key| {
+            let is_needed = left > 0 && key.is_in_word(0);
+            left -= is_needed as usize;
+            is_needed
+        });
+        pack(steps, 0, &of)
+    }
+
+    /// Skips rows in a loop over a batch if that shows that they aren't good enough.
+    pub fn keep_first(&self, steps: &mut Steps, keys: usize, column: &mut ColumnStep) {
+        let word = self.first_word(steps, keys, column);
+        steps.push(Step::KeepBest { words: vec![word], texts: vec![] });
+    }
+
     /// The same, but the first bits stay free.
     fn starting_at(free: usize, ending: &Ending, needed: Vec<Expr>, rows: Estimate, can_fail: bool, bounds: &dyn Fn(usize) -> Bounds) -> Option<Self> {
         let mut bits = free;
         let mut keys: Vec<Key> = vec![];
         let mut ends = vec![];
-        for (number, &SortKey { ref expr, descending, nulls_first }) in ending.sort.iter().enumerate() {
+        for (position, &SortKey { ref expr, descending, nulls_first }) in ending.sort.iter().enumerate() {
             let last = |keys: &[Key], bits: usize| (bits, keys.iter().filter(|key| key.expr.ty.is_text()).count());
-            ends.extend((number > 0).then(|| last(&keys, bits)));
+            ends.extend((position > 0).then(|| last(&keys, bits)));
             let expr = expr.simplified(bounds).ordered();
             // A key that comes again makes no difference, and neither does a constant string.
             if keys.iter().any(|earlier| earlier.expr == expr) || expr.ty.is_text() && matches!(expr.kind, ExprKind::Text(_) | ExprKind::Null) {
                 continue;
             }
-            let (number, possible) = if expr.ty.is_text() { first_bytes(&expr, &mut bits, bounds) } else { (expr.clone(), expr.bounds(bounds)) };
+            let (first_bytes, possible) = if expr.ty.is_text() { first_bytes(&expr, &mut bits, bounds) } else { (None, expr.bounds(bounds)) };
+            let number = first_bytes.clone().map_or_else(|| expr.clone(), |function| Expr::of_text(function, expr.clone()));
             let pieces = pieces(possible, descending, nulls_first, &mut bits);
             let can_fail = expr.can_fail(bounds);
-            keys.push(Key { expr, descending, number, pieces, can_fail });
+            keys.push(Key { expr, position, descending, number, first_bytes, pieces, can_fail });
         }
         ends.push((bits, keys.iter().filter(|key| key.expr.ty.is_text()).count()));
         // Neither does one that's the same for all rows. But errors count for all rows if there's an order, and only
@@ -295,7 +337,7 @@ impl Packing {
         pack(steps, word, &of)
     }
 
-    fn key_values(&self, steps: &mut Steps, column: &mut ColumnStep, is_needed: impl Fn(&Key) -> bool) -> Vec<(Value, Packed)> {
+    fn key_values(&self, steps: &mut Steps, column: &mut ColumnStep, mut is_needed: impl FnMut(&Key) -> bool) -> Vec<(Value, Packed)> {
         let mut of = vec![];
         for key in self.keys.iter().filter(|key| is_needed(key)) {
             let value = steps.expression(&key.number, column);
@@ -356,6 +398,10 @@ impl Key {
     fn words(&self) -> usize {
         self.pieces.last().map_or(0, |piece| (piece.start + piece.bits).div_ceil(64))
     }
+
+    fn is_in_word(&self, word: usize) -> bool {
+        self.pieces.iter().any(|piece| piece.bits > 0 && piece.words().contains(&word))
+    }
 }
 
 /// The text, or the other result of a function, that this is one of the two numbers of.
@@ -390,10 +436,10 @@ pub fn string(steps: &mut Steps, text: &Expr, column: &mut ColumnStep) -> [Value
     })
 }
 
-/// The number for the first bytes of a key with text. They fill the rest of the word, together with null if there is
+/// The function for the first bytes of a key with text, and what's known about its result. They fill the rest of the word, together with null if there is
 /// one, because the rest of the string comes before anything else that would be there. So the bounds don't depend on which
 /// strings are possible.
-fn first_bytes(text: &Expr, end: &mut usize, bounds: &dyn Fn(usize) -> Bounds) -> (Expr, Bounds) {
+fn first_bytes(text: &Expr, end: &mut usize, bounds: &dyn Fn(usize) -> Bounds) -> (Option<TextFunction>, Bounds) {
     if end.next_multiple_of(64) - *end < FEWEST_BITS {
         *end = end.next_multiple_of(64);
     }
@@ -401,7 +447,7 @@ fn first_bytes(text: &Expr, end: &mut usize, bounds: &dyn Fn(usize) -> Bounds) -
     let nullable = text.bounds(bounds).nullable;
     let function = TextFunction::Prefix((room - nullable as usize) as u32);
     let bounds = Bounds { nullable, ..function.bounds() };
-    (Expr::of_text(function, text.clone()), bounds)
+    (Some(function), bounds)
 }
 
 fn pieces(bounds: Bounds, descending: bool, nulls_first: bool, end: &mut usize) -> Pieces {

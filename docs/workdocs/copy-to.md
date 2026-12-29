@@ -67,7 +67,17 @@ Tried with DuckDB 2.0.1, DataFusion 56 and PostgreSQL 18.7. PostgreSQL's replaci
 5. **Done:** the other encodings, which are differences with few bits, texts with their lengths first, and splitting the bytes of floats.
 6. **Done:** the page index.
 7. **Done:** Bloom filters.
-8. S3.
+8. **Done:** S3.
+
+**To measure on real S3,** which isn't possible here:
+
+- How fast is it compared with DuckDB and with writing to a disk and uploading with `s5cmd`, for one large file and for 10,000 small ones?
+- Is 8 MB a good size for a part, and is it right to send as many bytes at once as for reading? That formula was measured for downloads.
+- Do slow parts need a second try at the same time, as for reading? Today, they're only repeated after 5 seconds without an answer.
+- Does finishing a very large file take longer than these 5 seconds without a sign of life?
+- How long does it take until an upload has started? The query waits for that, probably about 30 ms.
+- Does S3 answer `503 Slow Down` for thousands of small files?
+- Does it work with a bucket in another region, and with an empty file, which has a single empty part?
 
 **Tests:** all random tables of the tests are written and then read again, by us and by DuckDB, and Parquet also by PyArrow. Texts with quotes, delimiters, line breaks and bytes that aren't UTF-8. Queries that fail or get cancelled in the middle, a full disk, folders that aren't there, and files that nobody may write.
 
@@ -125,6 +135,7 @@ The first million rows as CSV have 128 MB. Both tools ran with one thread:
 - **They save space and time.** `lineitem` is 22% smaller with Snappy and 7% with zstd, and takes 28% less CPU time to write, because there's less to compress. Reading its five columns that changed takes us 0.11 s of CPU time instead of 0.16, DuckDB 0.35 instead of 0.53, and DataFusion 0.25 instead of 0.33. A file of ClickBench is 6% smaller, and 4% smaller than DuckDB's with `v2`. With zstd, DuckDB's is 2% smaller than ours, but only with `v1`.
 - **Floats hardly gain.** Splitting their bytes only wins with zstd, and then saves about a tenth.
 - **The page index** takes 0.1 to 0.2% of the file, and about 5% more CPU time to write. For 10,000 orders in a row, DataFusion reads one page of six with it, and 68 KB instead of 407. Our own reader ignores it so far, but [several threads for one row group](parts-of-row-groups.md) could use it to find the pages.
+- **S3 works with two servers on this machine:** a fake one in our tests, which is slow, fails and loses answers, and by hand with [moto](https://github.com/getmoto/moto) 5.2.7, which imitates AWS. The latter also checked the signatures of all requests, and refused a wrong secret. With Ctrl-C and `SIGTERM`, the process ended within 0.2 s, and no upload was left.
 - **Bloom filters** make finding a single text in 5M MD5 hashes much faster for others: DuckDB takes 30 ms instead of 90, and DataFusion 10 instead of 60. That file gets 2.4% larger, `lineitem` 0.3%, and a file of ClickBench 1.6%. Our own reader ignores them so far, and takes 30 to 40 ms.
 - **Programs that don't know Bloom filters ignore them,** and the page index as well. DuckDB 0.8.1, 0.10.3 and 1.1.3, Polars 0.19.19 and 2.2.0, PyArrow 11 and fastparquet read the same values with both and without them.
 - **The sample comes from eight places.** From only one, a few columns got 2 to 4% larger, because rows next to each other are alike.

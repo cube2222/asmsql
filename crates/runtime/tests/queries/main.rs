@@ -14,6 +14,7 @@ mod copy;
 mod copy_compressed;
 mod copy_parquet;
 mod copy_partitions;
+mod copy_s3;
 mod csv;
 mod dates;
 mod expressions;

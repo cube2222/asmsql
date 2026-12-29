@@ -3,7 +3,7 @@
 //! The body of a response can be read right into the buffers where it's needed in the end.
 
 use http::{
-    Request, Response,
+    Method, Request, Response,
     header::{CONNECTION, CONTENT_LENGTH, HOST, TRANSFER_ENCODING},
 };
 use std::{
@@ -43,6 +43,12 @@ pub enum Length {
     UntilClosed,
 }
 
+/// Up to this size, a body is copied to the end of the head.
+const SMALL_BODY: usize = 16 << 10;
+
+/// How many times longer to wait if a request has a larger one. That's a minute by default.
+const PATIENCE_FOR_BODIES: u32 = 12;
+
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
@@ -54,9 +60,46 @@ impl Connection {
 
     /// Sends a request and waits for the head of its response. The previous body must have been read.
     pub async fn send(&mut self, request: &Request<impl AsRef<[u8]>>) -> io::Result<Response<Length>> {
+        let body = request.body().as_ref();
+        let (started, mut head) = (Instant::now(), encode(request));
         self.longest_pause = self.patience;
-        self.stream.write_all(&encode(request)).await?;
-        self.stream.flush().await?;
+        // So that small ones are a single packet.
+        let rest = if body.len() <= SMALL_BODY {
+            head.extend_from_slice(body);
+            &[]
+        } else {
+            self.longest_pause = self.patience * PATIENCE_FOR_BODIES;
+            body
+        };
+        for bytes in [&head[..], rest] {
+            if let Err(error) = self.write(bytes, started).await {
+                // Servers that refuse a request may not wait for all of it.
+                let response = self.head().await.map_err(|_| error);
+                self.reusable = false;
+                return response;
+            }
+        }
+        self.longest_pause = self.longest_pause.max(started.elapsed());
+        self.head().await
+    }
+
+    /// The operating system takes some megabytes at once, and then nothing until most of that has arrived. Over a slow network, that takes long, but not longer than everything
+    /// before it.
+    async fn write(&mut self, mut bytes: &[u8], started: Instant) -> io::Result<()> {
+        let hangs = |_| io::Error::new(io::ErrorKind::TimedOut, "the server doesn't take more bytes");
+        while !bytes.is_empty() {
+            let longest_pause = self.longest_pause.max(started.elapsed());
+            let n = timeout(longest_pause, self.stream.write(bytes)).await.map_err(hangs)??;
+            if n == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            bytes = &bytes[n..];
+        }
+        timeout(self.longest_pause.max(started.elapsed()), self.stream.flush()).await.map_err(hangs)?
+    }
+
+    /// Waits for the head of a response.
+    async fn head(&mut self) -> io::Result<Response<Length>> {
         loop {
             if let Some((response, len)) = parse_head(&self.received[self.start..self.end])? {
                 self.start += len;
@@ -158,6 +201,7 @@ async fn read(stream: &mut (impl AsyncRead + Unpin), target: &mut [u8], longest_
     }
 }
 
+/// Everything that comes before the body.
 fn encode(request: &Request<impl AsRef<[u8]>>) -> Vec<u8> {
     let (uri, body) = (request.uri(), request.body().as_ref());
     let target = uri.path_and_query().map_or("/", |target| target.as_str());
@@ -166,11 +210,13 @@ fn encode(request: &Request<impl AsRef<[u8]>>) -> Vec<u8> {
     if !request.headers().contains_key(HOST) {
         header("host", uri.authority().map_or("", |host| host.as_str()).as_bytes());
     }
-    if !body.is_empty() && !request.headers().contains_key(CONTENT_LENGTH) {
+    // Without it, some servers don't take a request that could have a body.
+    if (!body.is_empty() || matches!(*request.method(), Method::PUT | Method::POST)) && !request.headers().contains_key(CONTENT_LENGTH) {
         header("content-length", body.len().to_string().as_bytes());
     }
     request.headers().iter().for_each(|(name, value)| header(name.as_str(), value.as_bytes()));
-    [&head, &b"\r\n"[..], body].concat()
+    head.extend(b"\r\n");
+    head
 }
 
 /// Returns `None` if it isn't complete yet, and otherwise also its length in bytes.
@@ -234,6 +280,44 @@ mod tests {
             let (_, body, reusable) = answer(b"HTTP/1.1 200 OK\r\n\r\nhello", step).unwrap();
             assert_eq!((&body[..], reusable), (&b"hello"[..], false));
         }
+    }
+
+    /// Sends a body to a server that reads so many bytes of the request, answers, and closes the connection. After every 1,000 bytes, it pauses for so many milliseconds.
+    fn send(len: usize, reads: usize, pause: u64) -> io::Result<(u16, Vec<u8>)> {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        runtime.block_on(async {
+            let (client, mut server) = tokio::io::duplex(1000);
+            let server = async move {
+                let mut request = vec![0; reads];
+                for bytes in request.chunks_mut(1000) {
+                    server.read_exact(bytes).await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(pause)).await;
+                }
+                server.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+                request
+            };
+            let client = async {
+                let mut connection = Connection::new(client, Duration::from_millis(50));
+                let response = connection.send(&Request::put("http://host/a").body(vec![b'x'; len]).unwrap()).await?;
+                Ok::<_, io::Error>(response.status().as_u16())
+            };
+            let (request, response) = tokio::join!(server, client);
+            Ok((response?, request))
+        })
+    }
+
+    #[test]
+    fn bodies_of_requests() {
+        for len in [0, 5, SMALL_BODY, SMALL_BODY + 1, 100_000] {
+            let head = format!("PUT /a HTTP/1.1\r\nhost: host\r\ncontent-length: {len}\r\n\r\n");
+            let (status, request) = send(len, head.len() + len, 0).unwrap();
+            assert_eq!(status, 403);
+            assert!(request.starts_with(head.as_bytes()) && request[head.len()..].iter().all(|byte| *byte == b'x'));
+        }
+        // It says no before it has read everything.
+        assert_eq!(send(100_000, 500, 0).unwrap().0, 403);
+        // Slow, but it never stops for 600 ms.
+        assert_eq!(send(40_000, 40_000, 20).unwrap().0, 403);
     }
 
     #[test]

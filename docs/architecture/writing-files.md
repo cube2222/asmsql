@@ -28,6 +28,15 @@ SELECT a || ',' || csv(s) || chr(10) FROM t WHERE a > 5
 
 **A folder also appears at the end.** If it's new, all of it is written under another name. If it was there before, the new files are in a hidden folder within it, and are moved at the end.
 
+**On S3** (`uploads.rs`, `s3/upload.rs`), a file is uploaded in parts while the query runs, and only appears once all of them are there:
+
+- **The upload starts before the query,** so missing rights or buckets are noticed right away.
+- **Parts have 8 MB.** S3 allows 10,000 of them, and nobody knows how large the file will be. So from the 2,000th on, they get larger, which is enough for 5 TB.
+- **The threads for IO upload them,** as many at once as for reading. If the network is slower than the query, whoever writes waits, as with a slow disk.
+- **A part that fails is sent again,** with the same waiting times as for reading. The last request can also return an error after it started with a 200. If its answer gets lost, S3 doesn't know the upload anymore, and then we look whether the file is there.
+- **With `PARTITION_BY`,** no file appears before all parts of all files are there. Small files are uploaded after that, up to 1,024 at the same time. If something fails then, some files may be there already.
+- **If the query fails, or the process gets a signal,** all uploads are cancelled, which takes 3 seconds at most.
+
 **If the query runs again,** because a first way failed, everything that was written is taken back. That's not possible for a pipe. So if something in the query can fail, its rows are collected first there.
 
 ## What's decided while the query runs, and from what
@@ -55,11 +64,12 @@ SELECT a || ',' || csv(s) || chr(10) FROM t WHERE a > 5
 ## What it can't do well
 
 - **Large row groups in the file that's read:** each is a single morsel, so with 1M rows in each, threads often wait for each other.
-- **No S3 so far.**
+- **S3 with many small partitions:** each file with less than 8 MB stays in memory until the end. If all of them need more than the query may take, it fails.
+- **Parts that nobody cancelled:** if the process is killed with `SIGKILL`, or the network is gone, parts of the upload stay on S3. Nobody sees them, but they cost money. A rule on the bucket can remove them after some days, called [`AbortIncompleteMultipartUpload`](https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpu-abort-incomplete-mpu-lifecycle-config.html).
 
 ## Where things are
 
 - `crates/compiler/src/front_end/copy.rs`: the statement, its options, and lines
-- `crates/runtime/src/copy/`: `file.rs`, `in_order.rs`, `jobs.rs`, `partitions.rs`, `lines.rs`, `compressed.rs`, and `parquet/`
+- `crates/runtime/src/copy/`: `file.rs`, `uploads.rs`, `in_order.rs`, `jobs.rs`, `partitions.rs`, `lines.rs`, `compressed.rs`, and `parquet/`
 - `crates/runtime/src/compress/`: zstd and gzip
-- Tests: `crates/runtime/tests/queries/copy.rs`, `copy_partitions.rs`, `copy_compressed.rs` and `copy_parquet.rs`, where DuckDB and PyArrow read our files. Both forgive mistakes, so `parquet_rules.py` checks the rules of the format from the bytes
+- Tests: `crates/runtime/tests/queries/copy.rs`, `copy_partitions.rs`, `copy_compressed.rs`, `copy_s3.rs` with a fake server, and `copy_parquet.rs`, where DuckDB and PyArrow read our files. Both forgive mistakes, so `parquet_rules.py` checks the rules of the format from the bytes

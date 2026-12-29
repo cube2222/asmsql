@@ -1,9 +1,9 @@
 //! Settings for the whole process.
 
-use crate::copy::remove_unfinished;
+use crate::{copy::remove_unfinished, s3::cancel_unfinished};
 use std::{mem::zeroed, ptr::{null, null_mut}, sync::atomic::{AtomicBool, Ordering::Relaxed}};
 
-/// Makes Ctrl-C and other signals that end the process first remove files that `COPY` hasn't finished. This is for programs to call when they start, before there are
+/// Makes Ctrl-C and other signals that end the process first remove files that `COPY` hasn't finished, also on S3. This is for programs to call when they start, before there are
 /// other threads.
 pub fn clean_up_at_signals() {
     unsafe {
@@ -23,6 +23,7 @@ pub fn clean_up_at_signals() {
             let mut signal = 0;
             libc::sigwait(&signals, &mut signal);
             remove_unfinished();
+            cancel_unfinished();
             // From here on, it's as if nobody had waited for it.
             libc::pthread_sigmask(libc::SIG_UNBLOCK, &signals, null_mut());
             libc::raise(signal);

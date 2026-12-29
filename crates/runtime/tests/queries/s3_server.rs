@@ -30,11 +30,13 @@ pub enum Answer {
     Stall,
     /// Closes the connection after the right answer, without announcing it.
     Last,
+    /// An answer that starts as if everything was fine, and then says that it wasn't.
+    LateError,
 }
 
 pub const NOW: Answer = Answer::After(Duration::ZERO);
 
-/// Decides about a request by its number and range, which is empty for listings and errors.
+/// Decides about a request by its number and range, which is empty for listings and errors. If it writes something, the range has the size of that.
 type Plan = Box<dyn Fn(usize, Range<usize>) -> Answer + Send + Sync>;
 
 pub struct Shared {
@@ -51,7 +53,23 @@ pub struct Shared {
     /// repetitions.
     pub in_progress: Mutex<Vec<(String, Range<usize>)>>,
     pub most: AtomicUsize,
+    /// Everything that was changed, such as `PUT /bucket/x?partNumber=1`, without the number of the upload.
+    pub changes: Mutex<Vec<String>>,
+    /// Uploads that are neither finished nor cancelled, by their numbers.
+    pub uploads: Mutex<BTreeMap<String, Pending>>,
+    /// How many parts a file was uploaded in.
+    parts: Mutex<BTreeMap<String, usize>>,
 }
+
+/// A file that consists of parts, which have numbers.
+#[derive(Default)]
+pub struct Pending {
+    key: String,
+    parts: BTreeMap<usize, Vec<u8>>,
+}
+
+/// The fewest bytes that a part needs, unless it's the last one. S3 wants 5 MB.
+pub const LEAST_PART: usize = 5000;
 
 pub struct Server {
     pub shared: Arc<Shared>,
@@ -80,6 +98,9 @@ impl Server {
             connections: Default::default(),
             in_progress: Default::default(),
             most: Default::default(),
+            changes: Default::default(),
+            uploads: Default::default(),
+            parts: Default::default(),
         });
         let listener = runtime.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -109,6 +130,7 @@ impl Shared {
         self.lists.store(0, SeqCst);
         self.connections.store(0, SeqCst);
         self.most.store(0, SeqCst);
+        self.changes.lock().unwrap().clear();
     }
 
     /// The ranges that were read, without repetitions. If the machine is busy, some requests are sent twice.
@@ -128,7 +150,10 @@ impl Shared {
             return (200, String::new(), self.list(query).into_bytes(), 0..0);
         }
         let Some(file) = self.files.lock().unwrap().get(&key).cloned() else { return error(404, "NoSuchKey") };
-        let etag = etag(&file);
+        let etag = self.etag(&key, &file);
+        if file.is_empty() {
+            return error(416, "InvalidRange");
+        }
         if headers.get("if-match").is_some_and(|expected| *expected != etag) {
             return error(412, "PreconditionFailed");
         }
@@ -142,16 +167,72 @@ impl Shared {
         (206, head, file[range.clone()].to_vec(), range)
     }
 
+    /// The same for a request that changes something.
+    fn change(&self, method: &str, target: &str, body: Vec<u8>) -> (u16, String, Vec<u8>, Range<usize>) {
+        let (path, query) = target.split_once('?').unwrap_or((target, ""));
+        let Some(key) = unescape(path).strip_prefix("/bucket/").map(String::from) else { return error(404, "NoSuchBucket") };
+        self.changes.lock().unwrap().push(format!("{method} {}", target.split("uploadId=").next().unwrap().trim_end_matches(['?', '&'])));
+        let (range, id) = (0..body.len(), parameter(query, "uploadId"));
+        let mut uploads = self.uploads.lock().unwrap();
+        if method == "PUT" && query.is_empty() {
+            self.parts.lock().unwrap().remove(&key);
+            self.files.lock().unwrap().insert(key, Arc::new(body));
+            return (200, String::new(), vec![], range);
+        }
+        if method == "POST" && query == "uploads=" {
+            // They can have characters that are special in a URL.
+            let id = format!("+{}/=", self.requests.load(SeqCst));
+            uploads.insert(id.clone(), Pending { key, ..Pending::default() });
+            let xml = format!("<InitiateMultipartUploadResult><Bucket>bucket</Bucket><UploadId>{id}</UploadId></InitiateMultipartUploadResult>");
+            return (200, String::new(), xml.into_bytes(), range);
+        }
+        let Some(upload) = uploads.get_mut(&id).filter(|upload| upload.key == key) else { return error(404, "NoSuchUpload") };
+        let etag = |part: &[u8]| format!("\"{:x}\"", part.iter().fold(part.len(), |hash, byte| hash.wrapping_mul(31).wrapping_add(*byte as usize)));
+        match method {
+            "PUT" => {
+                let number: usize = parameter(query, "partNumber").parse().unwrap();
+                assert!((1..=10_000).contains(&number));
+                let head = format!("etag: {}\r\n", etag(&body));
+                upload.parts.insert(number, body);
+                (200, head, vec![], range)
+            }
+            "POST" => {
+                let expected: String = upload.parts.iter().map(|(number, part)| format!("<Part><PartNumber>{number}</PartNumber><ETag>{}</ETag></Part>", etag(part))).collect();
+                if upload.parts.is_empty() || String::from_utf8(body).unwrap() != format!("<CompleteMultipartUpload>{expected}</CompleteMultipartUpload>") {
+                    return error(400, "InvalidPart");
+                }
+                if upload.parts.values().rev().skip(1).any(|part| part.len() < LEAST_PART) {
+                    return error(400, "EntityTooSmall");
+                }
+                let parts = uploads.remove(&id).unwrap().parts;
+                self.parts.lock().unwrap().insert(key.clone(), parts.len());
+                self.files.lock().unwrap().insert(key, Arc::new(parts.into_values().flatten().collect()));
+                (200, String::new(), b"<CompleteMultipartUploadResult></CompleteMultipartUploadResult>".to_vec(), range)
+            }
+            "DELETE" => {
+                uploads.remove(&id);
+                (204, String::new(), vec![], range)
+            }
+            other => panic!("nobody needs {other}"),
+        }
+    }
+
+    /// Every version of a file has its own address. A checksum of a large file for every request would take so long that they time out on a busy machine.
+    fn etag(&self, key: &str, file: &Arc<Vec<u8>>) -> String {
+        let parts = self.parts.lock().unwrap().get(key).map_or(String::new(), |parts| format!("-{parts}"));
+        format!("\"{:p}{parts}\"", Arc::as_ptr(file))
+    }
+
     fn list(&self, query: &str) -> String {
-        let parameter = |name| query.split('&').find_map(|p| Some(unescape(p.strip_prefix(name)?.strip_prefix('=')?))).unwrap_or_default();
-        let (prefix, after) = (parameter("prefix"), parameter("start-after"));
-        assert_eq!(parameter("list-type"), "2");
+        let (prefix, after) = (parameter(query, "prefix"), parameter(query, "start-after"));
+        assert_eq!(parameter(query, "list-type"), "2");
         let files = self.files.lock().unwrap();
         let mut matching = files.iter().filter(|(key, _)| key.starts_with(&prefix) && **key > after);
         let mut xml = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">");
         for (key, bytes) in matching.by_ref().take(self.page) {
+            let etag = self.etag(key, bytes);
             let key = key.replace('&', "&amp;").replace('<', "&lt;");
-            let etag = etag(bytes).replace('"', "&quot;");
+            let etag = etag.replace('"', "&quot;");
             xml += &format!("<Contents><Key>{key}</Key><ETag>{etag}</ETag><Size>{}</Size><StorageClass>STANDARD</StorageClass></Contents>", bytes.len());
         }
         xml + &format!("<IsTruncated>{}</IsTruncated></ListBucketResult>", matching.next().is_some())
@@ -163,10 +244,8 @@ fn error(status: u16, code: &str) -> (u16, String, Vec<u8>, Range<usize>) {
     (status, String::new(), xml.into_bytes(), 0..0)
 }
 
-/// Every version of a file has its own address. A checksum of a large file for every request would take so long that
-/// they time out on a busy machine.
-fn etag(file: &Arc<Vec<u8>>) -> String {
-    format!("\"{:p}\"", Arc::as_ptr(file))
+fn parameter(query: &str, name: &str) -> String {
+    query.split('&').find_map(|p| Some(unescape(p.strip_prefix(name)?.strip_prefix('=')?))).unwrap_or_default()
 }
 
 fn unescape(text: &str) -> String {
@@ -212,12 +291,28 @@ async fn serve(shared: &Shared, stream: TcpStream) -> Option<()> {
                 line => lines.push(line.to_string()),
             }
         }
-        let target = lines[0].strip_prefix("GET ").unwrap().strip_suffix(" HTTP/1.1").unwrap();
-        let headers = lines[1..].iter().map(|line| line.split_once(": ").map(|(name, value)| (name.to_string(), value.to_string())).unwrap());
-        let (mut status, mut head, mut body, range) = shared.respond(target, &headers.collect());
-        let answer = (shared.plan.lock().unwrap())(shared.requests.fetch_add(1, SeqCst), range.clone());
-        if let Answer::Status(other) = answer {
-            (status, head, body, _) = error(other, "SlowDown");
+        let (method, target) = lines[0].strip_suffix(" HTTP/1.1").unwrap().split_once(' ').unwrap();
+        let headers: BTreeMap<String, String> = lines[1..].iter().map(|line| line.split_once(": ").map(|(name, value)| (name.to_string(), value.to_string())).unwrap()).collect();
+        let is_change = method != "GET";
+        let mut sent = vec![0; headers.get("content-length").map_or(0, |len| len.parse().unwrap())];
+        assert!(is_change || sent.is_empty());
+        assert!(!matches!(method, "PUT" | "POST") || headers.contains_key("content-length"));
+        stream.read_exact(&mut sent).await.ok()?;
+        let plan = |range: &Range<usize>| (shared.plan.lock().unwrap())(shared.requests.fetch_add(1, SeqCst), range.clone());
+        let (answer, (mut status, mut head, mut body, range)) = if is_change {
+            let range = 0..sent.len();
+            let answer = plan(&range);
+            // If only the answer gets lost, the change happens anyway.
+            let is_refused = matches!(answer, Answer::Status(_) | Answer::LateError);
+            (answer, if is_refused { (200, String::new(), vec![], range) } else { shared.change(method, target, sent) })
+        } else {
+            let response = shared.respond(target, &headers);
+            (plan(&response.3), response)
+        };
+        match answer {
+            Answer::Status(other) => (status, head, body, _) = error(other, "SlowDown"),
+            Answer::LateError => (status, body) = (200, error(500, "InternalError").2),
+            _ => {}
         }
         let _in_progress = InProgress::new(shared, target, range.clone());
         let wait = async {
@@ -236,7 +331,7 @@ async fn serve(shared: &Shared, stream: TcpStream) -> Option<()> {
             return None;
         }
         // Listings of S3 come in chunks as well.
-        let chunked = target.starts_with("/bucket/?");
+        let chunked = target.starts_with("/bucket/?") && !is_change;
         let length = if chunked { "transfer-encoding: chunked".into() } else { format!("content-length: {}", body.len()) };
         let mut response = format!("HTTP/1.1 {status} Status\r\n{head}{length}\r\n\r\n").into_bytes();
         let start = response.len();

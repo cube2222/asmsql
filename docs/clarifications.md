@@ -126,6 +126,11 @@ Where SQL leaves room, we check PostgreSQL, DuckDB and DataFusion. PostgreSQL is
 
 - If the file of a `COPY TO` already exists, it's replaced, but only once the new one is complete. So a query that fails doesn't destroy the old one.
 
+### Many files
+
+- The first files say what the columns are. If a later one doesn't fit, that's an error that says what's different, as in DuckDB. The query doesn't run again in a slower way, because that would hide the change.
+- `union_by_name` is the option for files with different columns: they're matched by name, missing ones are null, and types get larger where they differ.
+
 ### Parquet
 
 - Files can come from somebody that nobody trusts. A bad file may return wrong results or crash the query, though a clear error is better. But it must never make us read or write memory that isn't ours, or run foreign code.

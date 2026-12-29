@@ -38,7 +38,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
 
 **Next, in this order:**
 
-1. **The whole suite** passed at `87f52334`, with 1,112 tests, on 2026-12-29. It runs again every few merges, with `ALONE=1 scripts/heavy.sh scripts/test.sh`.
+1. **The whole suite** passed at `89c9abde`, with 1,112 tests, on 2026-12-29. It runs again every few merges, with `ALONE=1 scripts/heavy.sh scripts/test.sh`.
 2. **The three open pieces** are done: subqueries over long lists, `LEFT JOIN`s with a condition about one side, and `CASE` with many `WHEN`s.
 3. **[Small fixes](workdocs/small-fixes.md):** the twelve confirmed ones are done. What's left is rare, or needs a design first.
 4. **One more long run of all random tests** is done, on `34ac527c`. It found two valid queries that failed, which are fixed, and no wrong results. What the tests never try is in the [small fixes](workdocs/small-fixes.md).
@@ -65,7 +65,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
     **Then look for more differences where all other engines agree, and we do something else,** and fix them. (Kuba) `scripts/semantics/differences.py` asks all four engines 51,000 questions: functions, operators, casts and aggregates with values at their limits, all kinds of clauses, and random queries. It found over 1,200 differences, and all of them are fixed. It also says why where we differ on purpose. Then 199 queries as people really write them, of which 15 failed. They all work now, and are a test: `tests/queries/typical/`. Of 177 more from other areas, two failed. Being built: these two, and names from other databases, such as `nvl` and `dateadd`.
 12. **Files in and out:**
     - `COPY TO` is done: Parquet, CSV and JSON, on all cores and with generated code, a folder for each value of a column, zstd and gzip, a page index and Bloom filters, and S3. How it works is in [writing files](architecture/writing-files.md), and what's left to measure on real S3 is in the [notes](research/20261229-writing-files.md).
-    - [More kinds of files](workdocs/more-files.md): folders such as `year=2024/` and compressed CSV and JSON work. So do JSON files with one large array, or with objects over several lines. Being built: planning queries over many S3 files with only a few of them, so that a `LIMIT` starts right away.
+    - [More kinds of files](workdocs/more-files.md): folders such as `year=2024/` and compressed CSV and JSON work. So do JSON files with one large array, or with objects over several lines. Being built: planning queries over many S3 files with only a few of them, so that a `LIMIT` starts right away. Then `union_by_name` for files with different columns. (Kuba)
 13. **Faster and larger:**
     - First profile a few queries in DuckDB, DataFusion and ours, to know where our lead comes from and what's left. One of them is how many sessions are active in each minute, where DuckDB took 2,305 ms and we 267, before joins with two inequalities got faster. It's in `local/experiments/asof/queries.sql`. (Kuba)
     - [Reading each array in JSON only once](workdocs/json-arrays.md), which takes up to two thirds of the time today. Conditions in paths and changing values get generated code with that, because they're plain Rust so far, and slower than in DuckDB. (Kuba agrees that this can wait until here.)

@@ -1,1456 +1,1456 @@
-# measured on 2026-12-28, m9g.8xlarge (Graviton5, 32 cores, 128 GB), Ubuntu 26.04
-# sqlasm 9329babc, DuckDB 2.0.1 (8d78114e90), DataFusion 56.0.0: compiled for this CPU
-# ClickHouse 27.1.1.2591: official program
+# m9g.8xlarge (Graviton5, 32 cores, 128 GB), Ubuntu 26.04
+# sqlasm 89c9abde, compiled for this CPU, measured on 2026-12-29
+# DuckDB 2.0.1 (8d78114e90) and DataFusion 56.0.0, compiled for this CPU, and ClickHouse 27.1.1.2591, the official program, measured on 2026-12-28
 # benchmark and size, cores, query, engine, best ms, median ms, runs, error
-clickbench 100 files	32	q1	sqlasm	0.389	0.413	9	
 clickbench 100 files	32	q1	duckdb	10.000	10.000	9	
 clickbench 100 files	32	q1	datafusion	1.000	1.000	9	
 clickbench 100 files	32	q1	clickhouse	8.000	8.000	9	
-clickbench 100 files	32	q2	sqlasm	2.000	2.100	9	
 clickbench 100 files	32	q2	duckdb	11.000	12.000	9	
 clickbench 100 files	32	q2	datafusion	6.000	7.000	9	
 clickbench 100 files	32	q2	clickhouse	7.000	7.000	9	
-clickbench 100 files	32	q3	sqlasm	4.400	4.700	9	
 clickbench 100 files	32	q3	duckdb	20.000	20.000	9	
 clickbench 100 files	32	q3	datafusion	15.000	16.000	9	
 clickbench 100 files	32	q3	clickhouse	12.000	12.000	9	
-clickbench 100 files	32	q4	sqlasm	4.400	4.600	9	
 clickbench 100 files	32	q4	duckdb	22.000	23.000	9	
 clickbench 100 files	32	q4	datafusion	15.000	16.000	9	
 clickbench 100 files	32	q4	clickhouse	19.000	19.000	9	
-clickbench 100 files	32	q5	sqlasm	39.800	42.700	9	
 clickbench 100 files	32	q5	duckdb	82.000	83.000	9	
 clickbench 100 files	32	q5	datafusion	119.000	121.000	9	
 clickbench 100 files	32	q5	clickhouse	27.000	28.000	9	
-clickbench 100 files	32	q6	sqlasm	54.100	54.500	9	
 clickbench 100 files	32	q6	duckdb	121.000	123.000	9	
 clickbench 100 files	32	q6	datafusion	128.000	130.000	9	
 clickbench 100 files	32	q6	clickhouse	65.000	70.000	9	
-clickbench 100 files	32	q7	sqlasm	1.000	1.100	9	
 clickbench 100 files	32	q7	duckdb	15.000	15.000	9	
 clickbench 100 files	32	q7	datafusion	1.000	1.000	9	
 clickbench 100 files	32	q7	clickhouse	6.000	6.000	9	
-clickbench 100 files	32	q8	sqlasm	2.400	2.600	9	
 clickbench 100 files	32	q8	duckdb	12.000	12.000	9	
 clickbench 100 files	32	q8	datafusion	7.000	7.000	9	
 clickbench 100 files	32	q8	clickhouse	7.000	8.000	9	
-clickbench 100 files	32	q9	sqlasm	45.800	49.200	9	
 clickbench 100 files	32	q9	duckdb	108.000	109.000	9	
 clickbench 100 files	32	q9	datafusion	148.000	150.000	9	
 clickbench 100 files	32	q9	clickhouse	98.000	98.000	9	
-clickbench 100 files	32	q10	sqlasm	81.900	86.300	9	
 clickbench 100 files	32	q10	duckdb	143.000	145.000	9	
 clickbench 100 files	32	q10	datafusion	205.000	206.000	9	
 clickbench 100 files	32	q10	clickhouse	117.000	119.000	9	
-clickbench 100 files	32	q11	sqlasm	12.700	13.000	9	
 clickbench 100 files	32	q11	duckdb	33.000	33.000	9	
 clickbench 100 files	32	q11	datafusion	34.000	34.000	9	
 clickbench 100 files	32	q11	clickhouse	24.000	24.000	9	
-clickbench 100 files	32	q12	sqlasm	13.700	14.300	9	
 clickbench 100 files	32	q12	duckdb	36.000	37.000	9	
 clickbench 100 files	32	q12	datafusion	38.000	40.000	9	
 clickbench 100 files	32	q12	clickhouse	26.000	26.000	9	
-clickbench 100 files	32	q13	sqlasm	47.700	47.900	9	
 clickbench 100 files	32	q13	duckdb	124.000	125.000	9	
 clickbench 100 files	32	q13	datafusion	142.000	144.000	9	
 clickbench 100 files	32	q13	clickhouse	95.000	98.000	9	
-clickbench 100 files	32	q14	sqlasm	85.000	85.500	9	
 clickbench 100 files	32	q14	duckdb	201.000	203.000	9	
 clickbench 100 files	32	q14	datafusion	221.000	230.000	9	
 clickbench 100 files	32	q14	clickhouse	115.000	118.000	9	
-clickbench 100 files	32	q15	sqlasm	54.600	55.200	9	
 clickbench 100 files	32	q15	duckdb	132.000	133.000	9	
 clickbench 100 files	32	q15	datafusion	150.000	151.000	9	
 clickbench 100 files	32	q15	clickhouse	97.000	103.000	9	
-clickbench 100 files	32	q16	sqlasm	41.200	43.000	9	
 clickbench 100 files	32	q16	duckdb	107.000	109.000	9	
 clickbench 100 files	32	q16	datafusion	139.000	142.000	9	
 clickbench 100 files	32	q16	clickhouse	38.000	39.000	9	
-clickbench 100 files	32	q17	sqlasm	127.500	130.500	9	
 clickbench 100 files	32	q17	duckdb	266.000	269.000	9	
 clickbench 100 files	32	q17	datafusion	305.000	307.000	9	
 clickbench 100 files	32	q17	clickhouse	143.000	147.000	9	
-clickbench 100 files	32	q18	sqlasm	80.900	82.800	9	
 clickbench 100 files	32	q18	duckdb	210.000	220.000	9	
 clickbench 100 files	32	q18	datafusion	298.000	306.000	9	
 clickbench 100 files	32	q18	clickhouse	15.000	16.000	9	
-clickbench 100 files	32	q19	sqlasm	201.000	202.700	9	
 clickbench 100 files	32	q19	duckdb	466.000	471.000	9	
 clickbench 100 files	32	q19	datafusion	642.000	664.000	9	
 clickbench 100 files	32	q19	clickhouse	218.000	225.000	9	
-clickbench 100 files	32	q20	sqlasm	4.000	4.200	9	
 clickbench 100 files	32	q20	duckdb	14.000	15.000	9	
 clickbench 100 files	32	q20	datafusion	14.000	15.000	9	
 clickbench 100 files	32	q20	clickhouse	10.000	10.000	9	
-clickbench 100 files	32	q21	sqlasm	93.200	94.000	9	
 clickbench 100 files	32	q21	duckdb	273.000	278.000	9	
 clickbench 100 files	32	q21	datafusion	257.000	261.000	9	
 clickbench 100 files	32	q21	clickhouse	160.000	174.000	9	
-clickbench 100 files	32	q22	sqlasm	98.400	99.100	9	
 clickbench 100 files	32	q22	duckdb	227.000	231.000	9	
 clickbench 100 files	32	q22	datafusion	257.000	262.000	9	
 clickbench 100 files	32	q22	clickhouse	180.000	186.000	9	
-clickbench 100 files	32	q23	sqlasm	137.100	138.300	9	
 clickbench 100 files	32	q23	duckdb	395.000	404.000	9	
 clickbench 100 files	32	q23	datafusion	541.000	553.000	9	
 clickbench 100 files	32	q23	clickhouse	261.000	270.000	9	
-clickbench 100 files	32	q24	sqlasm	51.900	52.600	9	
 clickbench 100 files	32	q24	duckdb	159.000	167.000	9	
 clickbench 100 files	32	q24	datafusion	1908.000	1912.000	3	
 clickbench 100 files	32	q24	clickhouse	59.000	61.000	9	
-clickbench 100 files	32	q25	sqlasm	9.800	10.800	9	
 clickbench 100 files	32	q25	duckdb	38.000	39.000	9	
 clickbench 100 files	32	q25	datafusion	29.000	30.000	9	
 clickbench 100 files	32	q25	clickhouse	16.000	17.000	9	
-clickbench 100 files	32	q26	sqlasm	19.800	20.100	9	
 clickbench 100 files	32	q26	duckdb	66.000	67.000	9	
 clickbench 100 files	32	q26	datafusion	49.000	50.000	9	
 clickbench 100 files	32	q26	clickhouse	79.000	81.000	9	
-clickbench 100 files	32	q27	sqlasm	10.200	12.000	9	
 clickbench 100 files	32	q27	duckdb	38.000	39.000	9	
 clickbench 100 files	32	q27	datafusion	30.000	31.000	9	
 clickbench 100 files	32	q27	clickhouse	16.000	17.000	9	
-clickbench 100 files	32	q28	sqlasm	111.100	111.900	9	
 clickbench 100 files	32	q28	duckdb	292.000	295.000	9	
 clickbench 100 files	32	q28	datafusion	312.000	317.000	9	
 clickbench 100 files	32	q28	clickhouse	249.000	264.000	9	
-clickbench 100 files	32	q29	sqlasm	203.600	205.300	9	
 clickbench 100 files	32	q29	duckdb	2132.000	2133.000	3	
 clickbench 100 files	32	q29	datafusion	1021.000	1025.000	3	
 clickbench 100 files	32	q29	clickhouse	529.000	533.000	9	
-clickbench 100 files	32	q30	sqlasm	5.200	5.600	9	
 clickbench 100 files	32	q30	duckdb	22.000	22.000	9	
 clickbench 100 files	32	q30	datafusion	19.000	20.000	9	
 clickbench 100 files	32	q30	clickhouse	463.000	464.000	9	
-clickbench 100 files	32	q31	sqlasm	37.400	37.700	9	
 clickbench 100 files	32	q31	duckdb	131.000	133.000	9	
 clickbench 100 files	32	q31	datafusion	141.000	143.000	9	
 clickbench 100 files	32	q31	clickhouse	93.000	97.000	9	
-clickbench 100 files	32	q32	sqlasm	43.300	43.600	9	
 clickbench 100 files	32	q32	duckdb	173.000	175.000	9	
 clickbench 100 files	32	q32	datafusion	167.000	173.000	9	
 clickbench 100 files	32	q32	clickhouse	122.000	126.000	9	
-clickbench 100 files	32	q33	sqlasm	137.400	138.200	9	
 clickbench 100 files	32	q33	duckdb	529.000	532.000	9	
 clickbench 100 files	32	q33	datafusion	591.000	615.000	9	
 clickbench 100 files	32	q33	clickhouse	246.000	247.000	9	
-clickbench 100 files	32	q34	sqlasm	320.200	324.200	9	
 clickbench 100 files	32	q34	duckdb	598.000	601.000	9	
 clickbench 100 files	32	q34	datafusion	770.000	777.000	9	
 clickbench 100 files	32	q34	clickhouse	421.000	446.000	9	
-clickbench 100 files	32	q35	sqlasm	313.400	322.700	9	
 clickbench 100 files	32	q35	duckdb	600.000	612.000	9	
 clickbench 100 files	32	q35	datafusion	765.000	776.000	9	
 clickbench 100 files	32	q35	clickhouse	433.000	445.000	9	
-clickbench 100 files	32	q36	sqlasm	28.800	29.500	9	
 clickbench 100 files	32	q36	duckdb	87.000	88.000	9	
 clickbench 100 files	32	q36	datafusion	121.000	123.000	9	
 clickbench 100 files	32	q36	clickhouse	77.000	78.000	9	
-clickbench 100 files	32	q37	sqlasm	19.600	20.100	9	
 clickbench 100 files	32	q37	duckdb	48.000	51.000	9	
 clickbench 100 files	32	q37	datafusion	53.000	53.000	9	
 clickbench 100 files	32	q37	clickhouse	25.000	28.000	9	
-clickbench 100 files	32	q38	sqlasm	12.200	12.700	9	
 clickbench 100 files	32	q38	duckdb	44.000	46.000	9	
 clickbench 100 files	32	q38	datafusion	29.000	29.000	9	
 clickbench 100 files	32	q38	clickhouse	20.000	21.000	9	
-clickbench 100 files	32	q39	sqlasm	11.100	11.100	9	
 clickbench 100 files	32	q39	duckdb	22.000	25.000	9	
 clickbench 100 files	32	q39	datafusion	34.000	34.000	9	
 clickbench 100 files	32	q39	clickhouse	19.000	21.000	9	
-clickbench 100 files	32	q40	sqlasm	38.800	40.600	9	
 clickbench 100 files	32	q40	duckdb	96.000	103.000	9	
 clickbench 100 files	32	q40	datafusion	106.000	106.000	9	
 clickbench 100 files	32	q40	clickhouse	31.000	34.000	9	
-clickbench 100 files	32	q41	sqlasm	4.000	4.000	9	
 clickbench 100 files	32	q41	duckdb	12.000	13.000	9	
 clickbench 100 files	32	q41	datafusion	11.000	11.000	9	
 clickbench 100 files	32	q41	clickhouse	11.000	11.000	9	
-clickbench 100 files	32	q42	sqlasm	3.500	3.600	9	
 clickbench 100 files	32	q42	duckdb	12.000	12.000	9	
 clickbench 100 files	32	q42	datafusion	11.000	11.000	9	
 clickbench 100 files	32	q42	clickhouse	10.000	10.000	9	
-clickbench 100 files	32	q43	sqlasm	3.500	3.500	9	
 clickbench 100 files	32	q43	duckdb	14.000	15.000	9	
 clickbench 100 files	32	q43	datafusion	11.000	11.000	9	
 clickbench 100 files	32	q43	clickhouse	8.000	9.000	9	
-tpch sf100	32	q1	sqlasm			0	error: error: the result of a sum doesn't fit in 64 bits
 tpch sf100	32	q1	duckdb	628.000	630.000	9	
 tpch sf100	32	q1	datafusion	1083.000	1087.000	3	
 tpch sf100	32	q1	clickhouse	1248.000	1268.000	3	
-tpch sf100	32	q2	sqlasm	100.500	102.400	9	
 tpch sf100	32	q2	duckdb	172.000	174.000	9	
 tpch sf100	32	q2	datafusion	392.000	394.000	9	
 tpch sf100	32	q2	clickhouse	173.000	175.000	9	
-tpch sf100	32	q3	sqlasm	237.100	240.300	9	
 tpch sf100	32	q3	duckdb	809.000	812.000	9	
 tpch sf100	32	q3	datafusion	967.000	978.000	9	
 tpch sf100	32	q3	clickhouse	1096.000	1114.000	3	
-tpch sf100	32	q4	sqlasm	192.000	193.400	9	
 tpch sf100	32	q4	duckdb	494.000	502.000	9	
 tpch sf100	32	q4	datafusion	385.000	391.000	9	
 tpch sf100	32	q4	clickhouse	354.000	358.000	9	
-tpch sf100	32	q5	sqlasm	373.500	377.700	9	
 tpch sf100	32	q5	duckdb	869.000	876.000	9	
 tpch sf100	32	q5	datafusion	1760.000	1771.000	3	
 tpch sf100	32	q5	clickhouse			0	timeout: longer than 120 s
-tpch sf100	32	q6	sqlasm	88.200	88.800	9	
 tpch sf100	32	q6	duckdb	350.000	354.000	9	
 tpch sf100	32	q6	datafusion	289.000	300.000	9	
 tpch sf100	32	q6	clickhouse	266.000	268.000	9	
-tpch sf100	32	q7	sqlasm	344.600	349.000	9	
 tpch sf100	32	q7	duckdb	822.000	828.000	9	
 tpch sf100	32	q7	datafusion	3139.000	3139.000	3	
 tpch sf100	32	q7	clickhouse	1560.000	1575.000	3	
-tpch sf100	32	q8	sqlasm	431.300	432.300	9	
 tpch sf100	32	q8	duckdb	1035.000	1039.000	3	
 tpch sf100	32	q8	datafusion	1111.000	1119.000	3	
 tpch sf100	32	q8	clickhouse	701.000	703.000	3	
-tpch sf100	32	q9	sqlasm	631.100	635.200	9	
 tpch sf100	32	q9	duckdb	1855.000	1858.000	3	
 tpch sf100	32	q9	datafusion	3004.000	3038.000	3	
 tpch sf100	32	q9	clickhouse	1701.000	1709.000	3	
-tpch sf100	32	q10	sqlasm	358.300	360.500	9	
 tpch sf100	32	q10	duckdb	877.000	885.000	9	
 tpch sf100	32	q10	datafusion	1354.000	1358.000	3	
 tpch sf100	32	q10	clickhouse	953.000	968.000	3	
-tpch sf100	32	q11	sqlasm	64.600	65.900	9	
 tpch sf100	32	q11	duckdb	149.000	150.000	9	
 tpch sf100	32	q11	datafusion	388.000	397.000	9	
 tpch sf100	32	q11	clickhouse	589.000	591.000	9	
-tpch sf100	32	q12	sqlasm	202.200	204.800	9	
 tpch sf100	32	q12	duckdb	458.000	460.000	9	
 tpch sf100	32	q12	datafusion	446.000	449.000	9	
 tpch sf100	32	q12	clickhouse	633.000	635.000	9	
-tpch sf100	32	q13	sqlasm	435.800	438.100	9	
 tpch sf100	32	q13	duckdb	1259.000	1264.000	3	
 tpch sf100	32	q13	datafusion	1430.000	1450.000	3	
 tpch sf100	32	q13	clickhouse	1624.000	1642.000	3	
-tpch sf100	32	q14	sqlasm	169.600	171.000	9	
 tpch sf100	32	q14	duckdb	595.000	602.000	9	
 tpch sf100	32	q14	datafusion	629.000	637.000	9	
 tpch sf100	32	q14	clickhouse	409.000	413.000	9	
-tpch sf100	32	q15	sqlasm	143.600	144.100	9	
 tpch sf100	32	q15	duckdb	555.000	558.000	9	
 tpch sf100	32	q15	datafusion	1165.000	1174.000	3	
 tpch sf100	32	q15	clickhouse	731.000	738.000	9	
-tpch sf100	32	q16	sqlasm	77.600	79.200	9	
 tpch sf100	32	q16	duckdb	191.000	193.000	9	
 tpch sf100	32	q16	datafusion	227.000	234.000	9	
 tpch sf100	32	q16	clickhouse	189.000	191.000	9	
-tpch sf100	32	q17	sqlasm	302.200	303.300	9	
 tpch sf100	32	q17	duckdb	882.000	887.000	9	
 tpch sf100	32	q17	datafusion	3532.000	3544.000	3	
 tpch sf100	32	q17	clickhouse	533.000	537.000	3	
-tpch sf100	32	q18	sqlasm	363.100	364.000	9	
 tpch sf100	32	q18	duckdb	1512.000	1516.000	3	
 tpch sf100	32	q18	datafusion	4810.000	4975.000	3	
 tpch sf100	32	q18	clickhouse	1714.000	1718.000	3	
-tpch sf100	32	q19	sqlasm	157.000	158.100	9	
 tpch sf100	32	q19	duckdb	566.000	567.000	9	
 tpch sf100	32	q19	datafusion	871.000	880.000	9	
 tpch sf100	32	q19	clickhouse	646.000	651.000	9	
-tpch sf100	32	q20	sqlasm	228.800	229.700	9	
 tpch sf100	32	q20	duckdb	675.000	679.000	9	
 tpch sf100	32	q20	datafusion	1210.000	1210.000	3	
 tpch sf100	32	q20	clickhouse	642.000	647.000	9	
-tpch sf100	32	q21	sqlasm			0	timeout: longer than 120 s
 tpch sf100	32	q21	duckdb	1836.000	1846.000	3	
 tpch sf100	32	q21	datafusion	4583.000	4653.000	3	
 tpch sf100	32	q21	clickhouse	4532.000	4533.000	3	
-tpch sf100	32	q22	sqlasm	98.500	99.500	9	
 tpch sf100	32	q22	duckdb	217.000	225.000	9	
 tpch sf100	32	q22	datafusion	183.000	187.000	9	
 tpch sf100	32	q22	clickhouse	182.000	185.000	9	
-tpcds sf100	32	q1	sqlasm	34.400	35.400	9	
 tpcds sf100	32	q1	duckdb	74.000	75.000	9	
 tpcds sf100	32	q1	datafusion	129.000	131.000	9	
 tpcds sf100	32	q1	clickhouse	96.000	97.000	9	
-tpcds sf100	32	q2	sqlasm	94.700	94.800	9	
 tpcds sf100	32	q2	duckdb	244.000	245.000	9	
 tpcds sf100	32	q2	datafusion	383.000	391.000	9	
 tpcds sf100	32	q2	clickhouse	191.000	193.000	9	
-tpcds sf100	32	q3	sqlasm	66.600	67.500	9	
 tpcds sf100	32	q3	duckdb	213.000	215.000	9	
 tpcds sf100	32	q3	datafusion	214.000	218.000	9	
 tpcds sf100	32	q3	clickhouse	148.000	150.000	9	
-tpcds sf100	32	q4	sqlasm	466.200	470.600	9	
 tpcds sf100	32	q4	duckdb	909.000	918.000	9	
 tpcds sf100	32	q4	datafusion	6124.000	6144.000	3	
 tpcds sf100	32	q4	clickhouse	1785.000	2553.000	3	
-tpcds sf100	32	q5	sqlasm	199.300	200.800	9	
 tpcds sf100	32	q5	duckdb	490.000	495.000	9	
 tpcds sf100	32	q5	datafusion	449.000	480.000	9	
 tpcds sf100	32	q5	clickhouse	466.000	479.000	9	
-tpcds sf100	32	q6	sqlasm	80.100	80.700	9	
 tpcds sf100	32	q6	duckdb	306.000	312.000	9	
 tpcds sf100	32	q6	datafusion	537.000	549.000	9	
 tpcds sf100	32	q6	clickhouse	164.000	165.000	9	
-tpcds sf100	32	q7	sqlasm	118.800	119.700	9	
 tpcds sf100	32	q7	duckdb	379.000	382.000	9	
 tpcds sf100	32	q7	datafusion	419.000	426.000	9	
 tpcds sf100	32	q7	clickhouse	239.000	244.000	9	
-tpcds sf100	32	q8	sqlasm	52.200	53.000	9	
 tpcds sf100	32	q8	duckdb	203.000	208.000	9	
 tpcds sf100	32	q8	datafusion	184.000	188.000	9	
 tpcds sf100	32	q8	clickhouse	126.000	128.000	9	
-tpcds sf100	32	q9	sqlasm	268.400	270.500	9	
 tpcds sf100	32	q9	duckdb	2054.000	2062.000	3	
 tpcds sf100	32	q9	datafusion	976.000	1026.000	9	
 tpcds sf100	32	q9	clickhouse	1091.000	1094.000	3	
-tpcds sf100	32	q10	sqlasm	68.700	70.300	9	
 tpcds sf100	32	q10	duckdb	304.000	307.000	9	
 tpcds sf100	32	q10	datafusion	208.000	211.000	9	
 tpcds sf100	32	q10	clickhouse	193.000	196.000	9	
-tpcds sf100	32	q11	sqlasm	298.500	300.500	9	
 tpcds sf100	32	q11	duckdb	564.000	570.000	9	
 tpcds sf100	32	q11	datafusion	4358.000	4396.000	3	
 tpcds sf100	32	q11	clickhouse	821.000	858.000	3	
-tpcds sf100	32	q12	sqlasm	38.300	39.200	9	
 tpcds sf100	32	q12	duckdb	88.000	90.000	9	
 tpcds sf100	32	q12	datafusion	186.000	188.000	9	
 tpcds sf100	32	q12	clickhouse	56.000	59.000	9	
-tpcds sf100	32	q13	sqlasm	100.800	102.400	9	
 tpcds sf100	32	q13	duckdb	402.000	406.000	9	
 tpcds sf100	32	q13	datafusion	553.000	563.000	9	
 tpcds sf100	32	q13	clickhouse	323.000	325.000	9	
-tpcds sf100	32	q14	sqlasm	526.300	527.500	9	
 tpcds sf100	32	q14	duckdb	2008.000	2025.000	3	
 tpcds sf100	32	q14	datafusion	3148.000	3156.000	3	
 tpcds sf100	32	q14	clickhouse	3575.000	3576.000	3	
-tpcds sf100	32	q15	sqlasm	34.300	34.700	9	
 tpcds sf100	32	q15	duckdb	87.000	89.000	9	
 tpcds sf100	32	q15	datafusion	85.000	86.000	9	
 tpcds sf100	32	q15	clickhouse	270.000	310.000	9	
-tpcds sf100	32	q16	sqlasm	18.900	19.300	9	
 tpcds sf100	32	q16	duckdb	154.000	155.000	9	
 tpcds sf100	32	q16	datafusion	208.000	209.000	9	
 tpcds sf100	32	q16	clickhouse	97.000	100.000	9	
-tpcds sf100	32	q17	sqlasm	159.700	160.500	9	
 tpcds sf100	32	q17	duckdb	482.000	487.000	9	
 tpcds sf100	32	q17	datafusion	1090.000	1101.000	3	
 tpcds sf100	32	q17	clickhouse	634.000	675.000	3	
-tpcds sf100	32	q18	sqlasm	54.000	54.500	9	
 tpcds sf100	32	q18	duckdb	163.000	171.000	9	
 tpcds sf100	32	q18	datafusion	224.000	226.000	9	
 tpcds sf100	32	q18	clickhouse	495.000	507.000	9	
-tpcds sf100	32	q19	sqlasm	90.900	92.600	9	
 tpcds sf100	32	q19	duckdb	286.000	289.000	9	
 tpcds sf100	32	q19	datafusion	269.000	272.000	9	
 tpcds sf100	32	q19	clickhouse	204.000	206.000	9	
-tpcds sf100	32	q20	sqlasm	21.400	21.800	9	
 tpcds sf100	32	q20	duckdb	93.000	95.000	9	
 tpcds sf100	32	q20	datafusion	91.000	91.000	9	
 tpcds sf100	32	q20	clickhouse	65.000	67.000	9	
-tpcds sf100	32	q21	sqlasm	14.600	14.700	9	
 tpcds sf100	32	q21	duckdb	43.000	45.000	9	
 tpcds sf100	32	q21	datafusion	203.000	204.000	9	
 tpcds sf100	32	q21	clickhouse	133.000	148.000	9	
-tpcds sf100	32	q22	sqlasm	267.200	268.500	9	
 tpcds sf100	32	q22	duckdb	328.000	350.000	9	
 tpcds sf100	32	q22	datafusion	550.000	558.000	9	
 tpcds sf100	32	q22	clickhouse	900.000	952.000	9	
-tpcds sf100	32	q23	sqlasm	1100.000	1100.000	3	
 tpcds sf100	32	q23	duckdb	2903.000	2977.000	3	
 tpcds sf100	32	q23	datafusion	6629.000	6663.000	3	
 tpcds sf100	32	q23	clickhouse	5162.000	5184.000	3	
-tpcds sf100	32	q24	sqlasm	152.100	153.600	9	
 tpcds sf100	32	q24	duckdb	430.000	433.000	9	
 tpcds sf100	32	q24	datafusion	1711.000	1730.000	3	
 tpcds sf100	32	q24	clickhouse	986.000	1014.000	9	
-tpcds sf100	32	q25	sqlasm	144.400	145.500	9	
 tpcds sf100	32	q25	duckdb	435.000	443.000	9	
 tpcds sf100	32	q25	datafusion	1196.000	1197.000	3	
 tpcds sf100	32	q25	clickhouse	551.000	566.000	3	
-tpcds sf100	32	q26	sqlasm	33.500	34.400	9	
 tpcds sf100	32	q26	duckdb	123.000	125.000	9	
 tpcds sf100	32	q26	datafusion	153.000	155.000	9	
 tpcds sf100	32	q26	clickhouse	125.000	130.000	9	
-tpcds sf100	32	q27	sqlasm	123.500	125.200	9	
 tpcds sf100	32	q27	duckdb	321.000	324.000	9	
 tpcds sf100	32	q27	datafusion	1234.000	1240.000	3	
 tpcds sf100	32	q27	clickhouse	652.000	654.000	9	
-tpcds sf100	32	q28	sqlasm	311.700	314.800	9	
 tpcds sf100	32	q28	duckdb	1385.000	1387.000	3	
 tpcds sf100	32	q28	datafusion	998.000	1026.000	3	
 tpcds sf100	32	q28	clickhouse	982.000	983.000	3	
-tpcds sf100	32	q29	sqlasm	164.700	166.500	9	
 tpcds sf100	32	q29	duckdb	527.000	532.000	9	
 tpcds sf100	32	q29	datafusion	1332.000	1337.000	3	
 tpcds sf100	32	q29	clickhouse	639.000	640.000	3	
-tpcds sf100	32	q30	sqlasm	35.900	36.500	9	
 tpcds sf100	32	q30	duckdb	60.000	63.000	9	
 tpcds sf100	32	q30	datafusion	102.000	105.000	9	
 tpcds sf100	32	q30	clickhouse	103.000	104.000	9	
-tpcds sf100	32	q31	sqlasm	108.000	109.200	9	
 tpcds sf100	32	q31	duckdb	368.000	384.000	9	
 tpcds sf100	32	q31	datafusion	764.000	784.000	9	
 tpcds sf100	32	q31	clickhouse	472.000	474.000	9	
-tpcds sf100	32	q32	sqlasm	8.500	8.700	9	
 tpcds sf100	32	q32	duckdb	130.000	130.000	9	
 tpcds sf100	32	q32	datafusion	100.000	100.000	9	
 tpcds sf100	32	q32	clickhouse	115.000	119.000	9	
-tpcds sf100	32	q33	sqlasm	117.200	119.500	9	
 tpcds sf100	32	q33	duckdb	449.000	458.000	9	
 tpcds sf100	32	q33	datafusion	301.000	306.000	9	
 tpcds sf100	32	q33	clickhouse	256.000	271.000	9	
-tpcds sf100	32	q34	sqlasm	74.900	75.200	9	
 tpcds sf100	32	q34	duckdb	222.000	224.000	9	
 tpcds sf100	32	q34	datafusion	235.000	246.000	9	
 tpcds sf100	32	q34	clickhouse	142.000	144.000	9	
-tpcds sf100	32	q35	sqlasm	117.200	133.700	9	
 tpcds sf100	32	q35	duckdb	402.000	409.000	9	
 tpcds sf100	32	q35	datafusion	401.000	413.000	9	
 tpcds sf100	32	q35	clickhouse	349.000	353.000	9	
-tpcds sf100	32	q36	sqlasm	104.100	105.200	9	
 tpcds sf100	32	q36	duckdb	414.000	417.000	9	
 tpcds sf100	32	q36	datafusion	1230.000	1237.000	3	
 tpcds sf100	32	q36	clickhouse	624.000	628.000	9	
-tpcds sf100	32	q37	sqlasm	39.800	40.700	9	
 tpcds sf100	32	q37	duckdb	139.000	140.000	9	
 tpcds sf100	32	q37	datafusion	251.000	263.000	9	
 tpcds sf100	32	q37	clickhouse	175.000	183.000	9	
-tpcds sf100	32	q38	sqlasm	224.600	229.300	9	
 tpcds sf100	32	q38	duckdb	446.000	449.000	9	
 tpcds sf100	32	q38	datafusion	435.000	444.000	9	
 tpcds sf100	32	q38	clickhouse	700.000	721.000	9	
-tpcds sf100	32	q39	sqlasm	40.600	40.900	9	
 tpcds sf100	32	q39	duckdb	126.000	130.000	9	
 tpcds sf100	32	q39	datafusion	584.000	586.000	9	
 tpcds sf100	32	q39	clickhouse	260.000	271.000	9	
-tpcds sf100	32	q40	sqlasm	18.100	19.000	9	
 tpcds sf100	32	q40	duckdb	89.000	91.000	9	
 tpcds sf100	32	q40	datafusion	95.000	98.000	9	
 tpcds sf100	32	q40	clickhouse	118.000	127.000	9	
-tpcds sf100	32	q41	sqlasm	7.700	7.800	9	
 tpcds sf100	32	q41	duckdb	13.000	14.000	9	
 tpcds sf100	32	q41	datafusion	20.000	20.000	9	
 tpcds sf100	32	q41	clickhouse	25.000	26.000	9	
-tpcds sf100	32	q42	sqlasm	63.900	64.500	9	
 tpcds sf100	32	q42	duckdb	212.000	216.000	9	
 tpcds sf100	32	q42	datafusion	176.000	182.000	9	
 tpcds sf100	32	q42	clickhouse	144.000	147.000	9	
-tpcds sf100	32	q43	sqlasm	68.600	69.000	9	
 tpcds sf100	32	q43	duckdb	245.000	247.000	9	
 tpcds sf100	32	q43	datafusion	228.000	233.000	9	
 tpcds sf100	32	q43	clickhouse	170.000	178.000	9	
-tpcds sf100	32	q44	sqlasm	151.700	152.500	9	
 tpcds sf100	32	q44	duckdb	744.000	745.000	9	
 tpcds sf100	32	q44	datafusion	489.000	500.000	9	
 tpcds sf100	32	q44	clickhouse	323.000	329.000	9	
-tpcds sf100	32	q45	sqlasm	53.700	57.400	9	
 tpcds sf100	32	q45	duckdb	121.000	123.000	9	
 tpcds sf100	32	q45	datafusion	315.000	321.000	9	
 tpcds sf100	32	q45	clickhouse	76.000	77.000	9	
-tpcds sf100	32	q46	sqlasm	140.800	143.900	9	
 tpcds sf100	32	q46	duckdb	371.000	377.000	9	
 tpcds sf100	32	q46	datafusion	441.000	453.000	9	
 tpcds sf100	32	q46	clickhouse	224.000	227.000	9	
-tpcds sf100	32	q47	sqlasm	190.300	191.800	9	
 tpcds sf100	32	q47	duckdb	640.000	644.000	9	
 tpcds sf100	32	q47	datafusion	3992.000	4006.000	3	
 tpcds sf100	32	q47	clickhouse	2227.000	2229.000	3	
-tpcds sf100	32	q48	sqlasm	91.400	93.200	9	
 tpcds sf100	32	q48	duckdb	353.000	356.000	9	
 tpcds sf100	32	q48	datafusion	525.000	532.000	9	
 tpcds sf100	32	q48	clickhouse	313.000	316.000	9	
-tpcds sf100	32	q49	sqlasm	144.800	147.200	9	
 tpcds sf100	32	q49	duckdb	512.000	515.000	9	
 tpcds sf100	32	q49	datafusion	680.000	717.000	9	
 tpcds sf100	32	q49	clickhouse	422.000	430.000	9	
-tpcds sf100	32	q50	sqlasm	138.500	139.800	9	
 tpcds sf100	32	q50	duckdb	400.000	404.000	9	
 tpcds sf100	32	q50	datafusion	818.000	836.000	9	
 tpcds sf100	32	q50	clickhouse	73041.000	73562.000	3	
-tpcds sf100	32	q51	sqlasm	311.800	315.100	9	
 tpcds sf100	32	q51	duckdb	1890.000	1899.000	3	
 tpcds sf100	32	q51	datafusion	1651.000	1672.000	3	
 tpcds sf100	32	q51	clickhouse	1100.000	1121.000	3	
-tpcds sf100	32	q52	sqlasm	64.500	64.800	9	
 tpcds sf100	32	q52	duckdb	214.000	218.000	9	
 tpcds sf100	32	q52	datafusion	175.000	184.000	9	
 tpcds sf100	32	q52	clickhouse	144.000	146.000	9	
-tpcds sf100	32	q53	sqlasm	82.200	83.200	9	
 tpcds sf100	32	q53	duckdb	258.000	260.000	9	
 tpcds sf100	32	q53	datafusion	284.000	291.000	9	
 tpcds sf100	32	q53	clickhouse	180.000	185.000	9	
-tpcds sf100	32	q54	sqlasm	76.300	77.800	9	
 tpcds sf100	32	q54	duckdb	269.000	272.000	9	
 tpcds sf100	32	q54	datafusion	355.000	362.000	9	
 tpcds sf100	32	q54	clickhouse	181.000	184.000	9	
-tpcds sf100	32	q55	sqlasm	63.800	64.500	9	
 tpcds sf100	32	q55	duckdb	214.000	215.000	9	
 tpcds sf100	32	q55	datafusion	176.000	180.000	9	
 tpcds sf100	32	q55	clickhouse	143.000	145.000	9	
-tpcds sf100	32	q56	sqlasm	117.500	118.700	9	
 tpcds sf100	32	q56	duckdb	453.000	460.000	9	
 tpcds sf100	32	q56	datafusion	310.000	314.000	9	
 tpcds sf100	32	q56	clickhouse	251.000	258.000	9	
-tpcds sf100	32	q57	sqlasm	91.200	91.800	9	
 tpcds sf100	32	q57	duckdb	259.000	262.000	9	
 tpcds sf100	32	q57	datafusion	1158.000	1161.000	3	
 tpcds sf100	32	q57	clickhouse	1116.000	1121.000	3	
-tpcds sf100	32	q58	sqlasm	132.200	132.600	9	
 tpcds sf100	32	q58	duckdb	376.000	380.000	9	
 tpcds sf100	32	q58	datafusion	863.000	887.000	9	
 tpcds sf100	32	q58	clickhouse	234.000	235.000	9	
-tpcds sf100	32	q59	sqlasm	636.900	639.100	9	
 tpcds sf100	32	q59	duckdb	537.000	539.000	9	
 tpcds sf100	32	q59	datafusion	1291.000	1293.000	3	
 tpcds sf100	32	q59	clickhouse	503.000	505.000	9	
-tpcds sf100	32	q60	sqlasm	137.500	140.500	9	
 tpcds sf100	32	q60	duckdb	508.000	512.000	9	
 tpcds sf100	32	q60	datafusion	322.000	328.000	9	
 tpcds sf100	32	q60	clickhouse	286.000	296.000	9	
-tpcds sf100	32	q61	sqlasm	185.100	187.700	9	
 tpcds sf100	32	q61	duckdb	596.000	600.000	9	
 tpcds sf100	32	q61	datafusion	663.000	686.000	9	
 tpcds sf100	32	q61	clickhouse	395.000	399.000	9	
-tpcds sf100	32	q62	sqlasm	26.300	26.900	9	
 tpcds sf100	32	q62	duckdb	81.000	82.000	9	
 tpcds sf100	32	q62	datafusion	132.000	135.000	9	
 tpcds sf100	32	q62	clickhouse	90.000	91.000	9	
-tpcds sf100	32	q63	sqlasm	81.100	82.200	9	
 tpcds sf100	32	q63	duckdb	259.000	260.000	9	
 tpcds sf100	32	q63	datafusion	284.000	290.000	9	
 tpcds sf100	32	q63	clickhouse	178.000	182.000	9	
-tpcds sf100	32	q64	sqlasm	239.400	243.000	9	
 tpcds sf100	32	q64	duckdb	849.000	854.000	9	
 tpcds sf100	32	q64	datafusion	5128.000	5137.000	3	
 tpcds sf100	32	q64	clickhouse	946.000	951.000	3	
-tpcds sf100	32	q65	sqlasm	280.400	281.300	9	
 tpcds sf100	32	q65	duckdb	968.000	972.000	9	
 tpcds sf100	32	q65	datafusion	1189.000	1191.000	3	
 tpcds sf100	32	q65	clickhouse	783.000	791.000	9	
-tpcds sf100	32	q66	sqlasm	50.400	51.700	9	
 tpcds sf100	32	q66	duckdb	196.000	200.000	9	
 tpcds sf100	32	q66	datafusion	545.000	549.000	9	
 tpcds sf100	32	q66	clickhouse	209.000	213.000	9	
-tpcds sf100	32	q67	sqlasm	1200.000	1200.000	3	
 tpcds sf100	32	q67	duckdb	3544.000	3561.000	3	
 tpcds sf100	32	q67	datafusion	24795.000	25270.000	3	
 tpcds sf100	32	q67	clickhouse	32568.000	33021.000	3	
-tpcds sf100	32	q68	sqlasm	128.100	138.400	9	
 tpcds sf100	32	q68	duckdb	382.000	385.000	9	
 tpcds sf100	32	q68	datafusion	478.000	491.000	9	
 tpcds sf100	32	q68	clickhouse	232.000	237.000	9	
-tpcds sf100	32	q69	sqlasm	70.500	72.900	9	
 tpcds sf100	32	q69	duckdb	293.000	294.000	9	
 tpcds sf100	32	q69	datafusion	208.000	213.000	9	
 tpcds sf100	32	q69	clickhouse	214.000	219.000	9	
-tpcds sf100	32	q70	sqlasm	113.800	114.700	9	
 tpcds sf100	32	q70	duckdb	414.000	417.000	9	
 tpcds sf100	32	q70	datafusion	498.000	504.000	9	
 tpcds sf100	32	q70	clickhouse	324.000	330.000	9	
-tpcds sf100	32	q71	sqlasm	115.400	116.100	9	
 tpcds sf100	32	q71	duckdb	368.000	371.000	9	
 tpcds sf100	32	q71	datafusion	281.000	286.000	9	
 tpcds sf100	32	q71	clickhouse	260.000	277.000	9	
-tpcds sf100	32	q72	sqlasm	372.400	379.200	9	
 tpcds sf100	32	q72	duckdb	716.000	748.000	9	
 tpcds sf100	32	q72	datafusion			0	timeout: longer than 120 s
 tpcds sf100	32	q72	clickhouse	10510.000	10539.000	3	
-tpcds sf100	32	q73	sqlasm	65.700	67.500	9	
 tpcds sf100	32	q73	duckdb	206.000	208.000	9	
 tpcds sf100	32	q73	datafusion	248.000	260.000	9	
 tpcds sf100	32	q73	clickhouse	131.000	134.000	9	
-tpcds sf100	32	q74	sqlasm	232.200	237.200	9	
 tpcds sf100	32	q74	duckdb	493.000	519.000	9	
 tpcds sf100	32	q74	datafusion	2389.000	2411.000	3	
 tpcds sf100	32	q74	clickhouse	569.000	595.000	3	
-tpcds sf100	32	q75	sqlasm	303.900	305.000	9	
 tpcds sf100	32	q75	duckdb	773.000	777.000	9	
 tpcds sf100	32	q75	datafusion	1642.000	1652.000	3	
 tpcds sf100	32	q75	clickhouse	1434.000	1445.000	3	
-tpcds sf100	32	q76	sqlasm	553.500	563.300	9	
 tpcds sf100	32	q76	duckdb	503.000	506.000	9	
 tpcds sf100	32	q76	datafusion	431.000	436.000	9	
 tpcds sf100	32	q76	clickhouse	303.000	309.000	9	
-tpcds sf100	32	q77	sqlasm	79.500	80.600	9	
 tpcds sf100	32	q77	duckdb	382.000	388.000	9	
 tpcds sf100	32	q77	datafusion	338.000	365.000	9	
 tpcds sf100	32	q77	clickhouse	213.000	219.000	9	
-tpcds sf100	32	q78	sqlasm	869.500	873.900	9	
 tpcds sf100	32	q78	duckdb	1900.000	1913.000	3	
 tpcds sf100	32	q78	datafusion	2891.000	2895.000	3	
 tpcds sf100	32	q78	clickhouse	2220.000	2229.000	3	
-tpcds sf100	32	q79	sqlasm	125.500	126.000	9	
 tpcds sf100	32	q79	duckdb	400.000	403.000	9	
 tpcds sf100	32	q79	datafusion	447.000	452.000	9	
 tpcds sf100	32	q79	clickhouse	242.000	246.000	9	
-tpcds sf100	32	q80	sqlasm	166.400	168.500	9	
 tpcds sf100	32	q80	duckdb	535.000	541.000	9	
 tpcds sf100	32	q80	datafusion	1774.000	1784.000	3	
 tpcds sf100	32	q80	clickhouse	511.000	518.000	9	
-tpcds sf100	32	q81	sqlasm	54.400	56.200	9	
 tpcds sf100	32	q81	duckdb	132.000	136.000	9	
 tpcds sf100	32	q81	datafusion	124.000	126.000	9	
 tpcds sf100	32	q81	clickhouse	108.000	112.000	9	
-tpcds sf100	32	q82	sqlasm	61.100	61.700	9	
 tpcds sf100	32	q82	duckdb	197.000	200.000	9	
 tpcds sf100	32	q82	datafusion	263.000	271.000	9	
 tpcds sf100	32	q82	clickhouse	230.000	239.000	9	
-tpcds sf100	32	q83	sqlasm	45.200	47.800	9	
 tpcds sf100	32	q83	duckdb	52.000	53.000	9	
 tpcds sf100	32	q83	datafusion	107.000	110.000	9	
 tpcds sf100	32	q83	clickhouse	71.000	74.000	9	
-tpcds sf100	32	q84	sqlasm	20.800	21.000	9	
 tpcds sf100	32	q84	duckdb	33.000	35.000	9	
 tpcds sf100	32	q84	datafusion	37.000	38.000	9	
 tpcds sf100	32	q84	clickhouse	189.000	191.000	9	
-tpcds sf100	32	q85	sqlasm	60.000	62.600	9	
 tpcds sf100	32	q85	duckdb	136.000	140.000	9	
 tpcds sf100	32	q85	datafusion	185.000	190.000	9	
 tpcds sf100	32	q85	clickhouse	132.000	133.000	9	
-tpcds sf100	32	q86	sqlasm	43.700	44.200	9	
 tpcds sf100	32	q86	duckdb	90.000	91.000	9	
 tpcds sf100	32	q86	datafusion	90.000	93.000	9	
 tpcds sf100	32	q86	clickhouse	81.000	82.000	9	
-tpcds sf100	32	q87	sqlasm	1600.000	1600.000	3	
 tpcds sf100	32	q87	duckdb	502.000	508.000	9	
 tpcds sf100	32	q87	datafusion	515.000	519.000	9	
 tpcds sf100	32	q87	clickhouse	745.000	761.000	9	
-tpcds sf100	32	q88	sqlasm	333.300	334.900	9	
 tpcds sf100	32	q88	duckdb	1392.000	1396.000	3	
 tpcds sf100	32	q88	datafusion	1145.000	1147.000	3	
 tpcds sf100	32	q88	clickhouse	694.000	700.000	9	
-tpcds sf100	32	q89	sqlasm	90.500	91.000	9	
 tpcds sf100	32	q89	duckdb	275.000	276.000	9	
 tpcds sf100	32	q89	datafusion	331.000	337.000	9	
 tpcds sf100	32	q89	clickhouse	203.000	206.000	9	
-tpcds sf100	32	q90	sqlasm	22.500	23.000	9	
 tpcds sf100	32	q90	duckdb	96.000	97.000	9	
 tpcds sf100	32	q90	datafusion	67.000	70.000	9	
 tpcds sf100	32	q90	clickhouse	58.000	60.000	9	
-tpcds sf100	32	q91	sqlasm	13.300	13.500	9	
 tpcds sf100	32	q91	duckdb	24.000	25.000	9	
 tpcds sf100	32	q91	datafusion	35.000	36.000	9	
 tpcds sf100	32	q91	clickhouse	32.000	33.000	9	
-tpcds sf100	32	q92	sqlasm	31.500	32.300	9	
 tpcds sf100	32	q92	duckdb	121.000	122.000	9	
 tpcds sf100	32	q92	datafusion	109.000	111.000	9	
 tpcds sf100	32	q92	clickhouse	80.000	83.000	9	
-tpcds sf100	32	q93	sqlasm	107.900	109.400	9	
 tpcds sf100	32	q93	duckdb	387.000	389.000	9	
 tpcds sf100	32	q93	datafusion	914.000	951.000	9	
 tpcds sf100	32	q93	clickhouse	1674.000	38159.000	3	
-tpcds sf100	32	q94	sqlasm	37.600	38.100	9	
 tpcds sf100	32	q94	duckdb	119.000	120.000	9	
 tpcds sf100	32	q94	datafusion	109.000	111.000	9	
 tpcds sf100	32	q94	clickhouse	82.000	83.000	9	
-tpcds sf100	32	q95	sqlasm	6200.000	6200.000	3	
 tpcds sf100	32	q95	duckdb	554.000	560.000	9	
 tpcds sf100	32	q95	datafusion	793.000	808.000	9	
 tpcds sf100	32	q95	clickhouse	3356.000	3476.000	3	
-tpcds sf100	32	q96	sqlasm	39.800	40.300	9	
 tpcds sf100	32	q96	duckdb	167.000	168.000	9	
 tpcds sf100	32	q96	datafusion	167.000	170.000	9	
 tpcds sf100	32	q96	clickhouse	83.000	85.000	9	
-tpcds sf100	32	q97	sqlasm	289.600	299.300	9	
 tpcds sf100	32	q97	duckdb	616.000	622.000	9	
 tpcds sf100	32	q97	datafusion	613.000	632.000	9	
 tpcds sf100	32	q97	clickhouse	675.000	683.000	9	
-tpcds sf100	32	q98	sqlasm	84.000	84.600	9	
 tpcds sf100	32	q98	duckdb	256.000	259.000	9	
 tpcds sf100	32	q98	datafusion	685.000	695.000	9	
 tpcds sf100	32	q98	clickhouse	156.000	157.000	9	
-tpcds sf100	32	q99	sqlasm	36.500	37.000	9	
 tpcds sf100	32	q99	duckdb	120.000	120.000	9	
 tpcds sf100	32	q99	datafusion	374.000	376.000	9	
 tpcds sf100	32	q99	clickhouse	203.000	208.000	9	
-job all	32	1a	sqlasm	4.700	4.800	9	
 job all	32	1a	duckdb	10.000	11.000	9	
 job all	32	1a	datafusion	15.000	15.000	9	
 job all	32	1a	clickhouse	18.000	19.000	9	
-job all	32	1b	sqlasm	3.900	4.000	9	
 job all	32	1b	duckdb	20.000	20.000	9	
 job all	32	1b	datafusion	19.000	19.000	9	
 job all	32	1b	clickhouse	21.000	22.000	9	
-job all	32	1c	sqlasm	4.200	4.200	9	
 job all	32	1c	duckdb	15.000	16.000	9	
 job all	32	1c	datafusion	11.000	11.000	9	
 job all	32	1c	clickhouse	17.000	18.000	9	
-job all	32	1d	sqlasm	4.000	4.000	9	
 job all	32	1d	duckdb	17.000	18.000	9	
 job all	32	1d	datafusion	15.000	15.000	9	
 job all	32	1d	clickhouse	21.000	22.000	9	
-job all	32	2a	sqlasm	8.300	8.500	9	
 job all	32	2a	duckdb	15.000	15.000	9	
 job all	32	2a	datafusion	17.000	18.000	9	
 job all	32	2a	clickhouse	20.000	21.000	9	
-job all	32	2b	sqlasm	8.100	8.300	9	
 job all	32	2b	duckdb	14.000	15.000	9	
 job all	32	2b	datafusion	16.000	17.000	9	
 job all	32	2b	clickhouse	19.000	20.000	9	
-job all	32	2c	sqlasm	4.400	4.500	9	
 job all	32	2c	duckdb	10.000	11.000	9	
 job all	32	2c	datafusion	7.000	7.000	9	
 job all	32	2c	clickhouse	16.000	17.000	9	
-job all	32	2d	sqlasm	9.500	9.600	9	
 job all	32	2d	duckdb	18.000	19.000	9	
 job all	32	2d	datafusion	24.000	25.000	9	
 job all	32	2d	clickhouse	29.000	33.000	9	
-job all	32	3a	sqlasm	48.100	50.500	9	
 job all	32	3a	duckdb	103.000	111.000	9	
 job all	32	3a	datafusion	83.000	85.000	9	
 job all	32	3a	clickhouse	73.000	76.000	9	
-job all	32	3b	sqlasm	49.000	50.400	9	
 job all	32	3b	duckdb	92.000	97.000	9	
 job all	32	3b	datafusion	82.000	84.000	9	
 job all	32	3b	clickhouse	71.000	72.000	9	
-job all	32	3c	sqlasm	51.900	53.200	9	
 job all	32	3c	duckdb	98.000	105.000	9	
 job all	32	3c	datafusion	83.000	84.000	9	
 job all	32	3c	clickhouse	73.000	74.000	9	
-job all	32	4a	sqlasm	9.000	9.200	9	
 job all	32	4a	duckdb	19.000	20.000	9	
 job all	32	4a	datafusion	20.000	20.000	9	
 job all	32	4a	clickhouse	23.000	24.000	9	
-job all	32	4b	sqlasm	7.900	8.100	9	
 job all	32	4b	duckdb	12.000	13.000	9	
 job all	32	4b	datafusion	17.000	17.000	9	
 job all	32	4b	clickhouse	18.000	19.000	9	
-job all	32	4c	sqlasm	9.900	10.100	9	
 job all	32	4c	duckdb	24.000	25.000	9	
 job all	32	4c	datafusion	21.000	21.000	9	
 job all	32	4c	clickhouse	24.000	25.000	9	
-job all	32	5a	sqlasm	2.600	2.800	9	
 job all	32	5a	duckdb	91.000	97.000	9	
 job all	32	5a	datafusion	5.000	6.000	9	
 job all	32	5a	clickhouse	72.000	73.000	9	
-job all	32	5b	sqlasm	4.300	4.500	9	
 job all	32	5b	duckdb	73.000	90.000	9	
 job all	32	5b	datafusion	6.000	6.000	9	
 job all	32	5b	clickhouse	13.000	14.000	9	
-job all	32	5c	sqlasm	48.700	48.900	9	
 job all	32	5c	duckdb	88.000	99.000	9	
 job all	32	5c	datafusion	83.000	84.000	9	
 job all	32	5c	clickhouse	73.000	76.000	9	
-job all	32	6a	sqlasm	10.700	10.900	9	
 job all	32	6a	duckdb	25.000	25.000	9	
 job all	32	6a	datafusion	34.000	34.000	9	
 job all	32	6a	clickhouse	23.000	24.000	9	
-job all	32	6b	sqlasm	11.700	12.000	9	
 job all	32	6b	duckdb	21.000	22.000	9	
 job all	32	6b	datafusion	33.000	36.000	9	
 job all	32	6b	clickhouse	25.000	26.000	9	
-job all	32	6c	sqlasm	10.600	10.900	9	
 job all	32	6c	duckdb	19.000	20.000	9	
 job all	32	6c	datafusion	31.000	32.000	9	
 job all	32	6c	clickhouse	23.000	23.000	9	
-job all	32	6d	sqlasm	12.300	12.500	9	
 job all	32	6d	duckdb	29.000	29.000	9	
 job all	32	6d	datafusion	37.000	39.000	9	
 job all	32	6d	clickhouse	27.000	28.000	9	
-job all	32	6e	sqlasm	10.800	11.100	9	
 job all	32	6e	duckdb	26.000	27.000	9	
 job all	32	6e	datafusion	35.000	36.000	9	
 job all	32	6e	clickhouse	23.000	24.000	9	
-job all	32	6f	sqlasm	19.600	19.700	9	
 job all	32	6f	duckdb	53.000	54.000	9	
 job all	32	6f	datafusion	176.000	181.000	9	
 job all	32	6f	clickhouse	51.000	51.000	9	
-job all	32	7a	sqlasm	14.700	14.900	9	
 job all	32	7a	duckdb	35.000	35.000	9	
 job all	32	7a	datafusion	46.000	46.000	9	
 job all	32	7a	clickhouse	39.000	40.000	9	
-job all	32	7b	sqlasm	11.000	11.300	9	
 job all	32	7b	duckdb	36.000	36.000	9	
 job all	32	7b	datafusion	36.000	38.000	9	
 job all	32	7b	clickhouse	36.000	38.000	9	
-job all	32	7c	sqlasm	29.500	31.000	9	
 job all	32	7c	duckdb	117.000	121.000	9	
 job all	32	7c	datafusion	74.000	76.000	9	
 job all	32	7c	clickhouse	68.000	68.000	9	
-job all	32	8a	sqlasm	15.200	15.500	9	
 job all	32	8a	duckdb	28.000	29.000	9	
 job all	32	8a	datafusion	35.000	36.000	9	
 job all	32	8a	clickhouse	50.000	50.000	9	
-job all	32	8b	sqlasm	12.700	13.100	9	
 job all	32	8b	duckdb	28.000	29.000	9	
 job all	32	8b	datafusion	38.000	40.000	9	
 job all	32	8b	clickhouse	35.000	36.000	9	
-job all	32	8c	sqlasm	20.200	20.500	9	
 job all	32	8c	duckdb	72.000	74.000	9	
 job all	32	8c	datafusion	160.000	162.000	9	
 job all	32	8c	clickhouse	116.000	119.000	9	
-job all	32	8d	sqlasm	16.900	17.000	9	
 job all	32	8d	duckdb	48.000	49.000	9	
 job all	32	8d	datafusion	43.000	44.000	9	
 job all	32	8d	clickhouse	68.000	70.000	9	
-job all	32	9a	sqlasm	20.500	20.600	9	
 job all	32	9a	duckdb	46.000	48.000	9	
 job all	32	9a	datafusion	61.000	61.000	9	
 job all	32	9a	clickhouse	73.000	75.000	9	
-job all	32	9b	sqlasm	18.900	19.100	9	
 job all	32	9b	duckdb	40.000	41.000	9	
 job all	32	9b	datafusion	219.000	248.000	9	
 job all	32	9b	clickhouse	67.000	70.000	9	
-job all	32	9c	sqlasm	21.900	22.500	9	
 job all	32	9c	duckdb	38.000	41.000	9	
 job all	32	9c	datafusion	67.000	68.000	9	
 job all	32	9c	clickhouse	58.000	60.000	9	
-job all	32	9d	sqlasm	25.400	25.900	9	
 job all	32	9d	duckdb	90.000	92.000	9	
 job all	32	9d	datafusion	70.000	70.000	9	
 job all	32	9d	clickhouse	69.000	71.000	9	
-job all	32	10a	sqlasm	12.500	12.700	9	
 job all	32	10a	duckdb	25.000	27.000	9	
 job all	32	10a	datafusion	46.000	47.000	9	
 job all	32	10a	clickhouse	53.000	54.000	9	
-job all	32	10b	sqlasm	8.900	9.200	9	
 job all	32	10b	duckdb	23.000	24.000	9	
 job all	32	10b	datafusion	29.000	29.000	9	
 job all	32	10b	clickhouse	51.000	52.000	9	
-job all	32	10c	sqlasm	16.300	17.000	9	
 job all	32	10c	duckdb	46.000	47.000	9	
 job all	32	10c	datafusion	53.000	54.000	9	
 job all	32	10c	clickhouse	59.000	60.000	9	
-job all	32	11a	sqlasm	8.600	8.800	9	
 job all	32	11a	duckdb	18.000	19.000	9	
 job all	32	11a	datafusion	27.000	28.000	9	
 job all	32	11a	clickhouse	35.000	36.000	9	
-job all	32	11b	sqlasm	8.300	8.400	9	
 job all	32	11b	duckdb	16.000	17.000	9	
 job all	32	11b	datafusion	22.000	23.000	9	
 job all	32	11b	clickhouse	35.000	36.000	9	
-job all	32	11c	sqlasm	8.000	8.100	9	
 job all	32	11c	duckdb	22.000	24.000	9	
 job all	32	11c	datafusion	27.000	27.000	9	
 job all	32	11c	clickhouse	34.000	35.000	9	
-job all	32	11d	sqlasm	8.800	8.800	9	
 job all	32	11d	duckdb	29.000	30.000	9	
 job all	32	11d	datafusion	49.000	51.000	9	
 job all	32	11d	clickhouse	35.000	35.000	9	
-job all	32	12a	sqlasm	12.100	12.400	9	
 job all	32	12a	duckdb	21.000	22.000	9	
 job all	32	12a	datafusion	39.000	39.000	9	
 job all	32	12a	clickhouse	88.000	91.000	9	
-job all	32	12b	sqlasm	8.400	8.500	9	
 job all	32	12b	duckdb	12.000	13.000	9	
 job all	32	12b	datafusion	62.000	63.000	9	
 job all	32	12b	clickhouse	34.000	35.000	9	
-job all	32	12c	sqlasm	13.600	14.300	9	
 job all	32	12c	duckdb	28.000	29.000	9	
 job all	32	12c	datafusion	36.000	36.000	9	
 job all	32	12c	clickhouse	91.000	95.000	9	
-job all	32	13a	sqlasm	12.500	12.600	9	
 job all	32	13a	duckdb	32.000	33.000	9	
 job all	32	13a	datafusion	38.000	39.000	9	
 job all	32	13a	clickhouse	76.000	90.000	9	
-job all	32	13b	sqlasm	11.700	11.900	9	
 job all	32	13b	duckdb	23.000	24.000	9	
 job all	32	13b	datafusion	41.000	42.000	9	
 job all	32	13b	clickhouse	41.000	67.000	9	
-job all	32	13c	sqlasm	10.600	10.900	9	
 job all	32	13c	duckdb	19.000	20.000	9	
 job all	32	13c	datafusion	39.000	39.000	9	
 job all	32	13c	clickhouse	61.000	67.000	9	
-job all	32	13d	sqlasm	14.100	14.300	9	
 job all	32	13d	duckdb	32.000	33.000	9	
 job all	32	13d	datafusion	40.000	41.000	9	
 job all	32	13d	clickhouse	46.000	53.000	9	
-job all	32	14a	sqlasm	10.600	11.100	9	
 job all	32	14a	duckdb	22.000	23.000	9	
 job all	32	14a	datafusion	40.000	41.000	9	
 job all	32	14a	clickhouse	80.000	88.000	9	
-job all	32	14b	sqlasm	10.600	11.300	9	
 job all	32	14b	duckdb	20.000	21.000	9	
 job all	32	14b	datafusion	43.000	44.000	9	
 job all	32	14b	clickhouse	86.000	87.000	9	
-job all	32	14c	sqlasm	12.800	13.200	9	
 job all	32	14c	duckdb	27.000	28.000	9	
 job all	32	14c	datafusion	43.000	43.000	9	
 job all	32	14c	clickhouse	88.000	98.000	9	
-job all	32	15a	sqlasm	15.300	16.000	9	
 job all	32	15a	duckdb	34.000	36.000	9	
 job all	32	15a	datafusion	73.000	74.000	9	
 job all	32	15a	clickhouse	88.000	90.000	9	
-job all	32	15b	sqlasm	13.400	13.700	9	
 job all	32	15b	duckdb	31.000	35.000	9	
 job all	32	15b	datafusion	71.000	73.000	9	
 job all	32	15b	clickhouse	87.000	90.000	9	
-job all	32	15c	sqlasm	15.300	16.000	9	
 job all	32	15c	duckdb	40.000	40.000	9	
 job all	32	15c	datafusion	98.000	99.000	9	
 job all	32	15c	clickhouse	87.000	90.000	9	
-job all	32	15d	sqlasm	15.200	15.300	9	
 job all	32	15d	duckdb	41.000	42.000	9	
 job all	32	15d	datafusion	48.000	49.000	9	
 job all	32	15d	clickhouse	40.000	41.000	9	
-job all	32	16a	sqlasm	16.400	16.700	9	
 job all	32	16a	duckdb	31.000	32.000	9	
 job all	32	16a	datafusion	2780.000	2820.000	3	
 job all	32	16a	clickhouse	61.000	62.000	9	
-job all	32	16b	sqlasm	24.700	25.100	9	
 job all	32	16b	duckdb	60.000	61.000	9	
 job all	32	16b	datafusion	2875.000	2912.000	3	
 job all	32	16b	clickhouse	75.000	77.000	9	
-job all	32	16c	sqlasm	20.500	20.700	9	
 job all	32	16c	duckdb	51.000	52.000	9	
 job all	32	16c	datafusion	2814.000	2822.000	3	
 job all	32	16c	clickhouse	132.000	134.000	9	
-job all	32	16d	sqlasm	20.200	20.600	9	
 job all	32	16d	duckdb	47.000	48.000	9	
 job all	32	16d	datafusion	2822.000	2829.000	3	
 job all	32	16d	clickhouse	64.000	64.000	9	
-job all	32	17a	sqlasm	17.300	17.700	9	
 job all	32	17a	duckdb	28.000	29.000	9	
 job all	32	17a	datafusion	967.000	1029.000	3	
 job all	32	17a	clickhouse	46.000	49.000	9	
-job all	32	17b	sqlasm	15.700	15.800	9	
 job all	32	17b	duckdb	27.000	28.000	9	
 job all	32	17b	datafusion	819.000	863.000	9	
 job all	32	17b	clickhouse	36.000	41.000	9	
-job all	32	17c	sqlasm	15.800	16.000	9	
 job all	32	17c	duckdb	27.000	28.000	9	
 job all	32	17c	datafusion	817.000	841.000	9	
 job all	32	17c	clickhouse	30.000	30.000	9	
-job all	32	17d	sqlasm	18.500	19.800	9	
 job all	32	17d	duckdb	32.000	32.000	9	
 job all	32	17d	datafusion	1220.000	1232.000	3	
 job all	32	17d	clickhouse	34.000	35.000	9	
-job all	32	17e	sqlasm	17.700	17.900	9	
 job all	32	17e	duckdb	45.000	47.000	9	
 job all	32	17e	datafusion	1455.000	1465.000	3	
 job all	32	17e	clickhouse	59.000	61.000	9	
-job all	32	17f	sqlasm	18.600	19.000	9	
 job all	32	17f	duckdb	36.000	37.000	9	
 job all	32	17f	datafusion	1193.000	1261.000	3	
 job all	32	17f	clickhouse	46.000	50.000	9	
-job all	32	18a	sqlasm	16.100	17.000	9	
 job all	32	18a	duckdb	31.000	32.000	9	
 job all	32	18a	datafusion	70.000	75.000	9	
 job all	32	18a	clickhouse	33.000	34.000	9	
-job all	32	18b	sqlasm	14.000	14.500	9	
 job all	32	18b	duckdb	27.000	28.000	9	
 job all	32	18b	datafusion	58.000	59.000	9	
 job all	32	18b	clickhouse	89.000	91.000	9	
-job all	32	18c	sqlasm	17.700	18.600	9	
 job all	32	18c	duckdb	36.000	37.000	9	
 job all	32	18c	datafusion	59.000	60.000	9	
 job all	32	18c	clickhouse	91.000	95.000	9	
-job all	32	19a	sqlasm	23.100	23.400	9	
 job all	32	19a	duckdb	56.000	57.000	9	
 job all	32	19a	datafusion	110.000	110.000	9	
 job all	32	19a	clickhouse	90.000	117.000	9	
-job all	32	19b	sqlasm	16.200	16.500	9	
 job all	32	19b	duckdb	36.000	38.000	9	
 job all	32	19b	datafusion	113.000	120.000	9	
 job all	32	19b	clickhouse	99.000	132.000	9	
-job all	32	19c	sqlasm	22.800	23.300	9	
 job all	32	19c	duckdb	50.000	51.000	9	
 job all	32	19c	datafusion	121.000	122.000	9	
 job all	32	19c	clickhouse	101.000	129.000	9	
-job all	32	19d	sqlasm	25.900	26.400	9	
 job all	32	19d	duckdb	86.000	88.000	9	
 job all	32	19d	datafusion	115.000	116.000	9	
 job all	32	19d	clickhouse	100.000	103.000	9	
-job all	32	20a	sqlasm	18.700	18.800	9	
 job all	32	20a	duckdb	44.000	45.000	9	
 job all	32	20a	datafusion	45.000	46.000	9	
 job all	32	20a	clickhouse	61.000	62.000	9	
-job all	32	20b	sqlasm	17.500	17.700	9	
 job all	32	20b	duckdb	44.000	45.000	9	
 job all	32	20b	datafusion	37.000	39.000	9	
 job all	32	20b	clickhouse	43.000	44.000	9	
-job all	32	20c	sqlasm	22.300	22.400	9	
 job all	32	20c	duckdb	44.000	45.000	9	
 job all	32	20c	datafusion	51.000	55.000	9	
 job all	32	20c	clickhouse	74.000	75.000	9	
-job all	32	21a	sqlasm	34.500	35.900	9	
 job all	32	21a	duckdb	88.000	95.000	9	
 job all	32	21a	datafusion	97.000	99.000	9	
 job all	32	21a	clickhouse	89.000	91.000	9	
-job all	32	21b	sqlasm	33.400	34.700	9	
 job all	32	21b	duckdb	86.000	95.000	9	
 job all	32	21b	datafusion	97.000	100.000	9	
 job all	32	21b	clickhouse	84.000	91.000	9	
-job all	32	21c	sqlasm	34.700	35.500	9	
 job all	32	21c	duckdb	76.000	98.000	9	
 job all	32	21c	datafusion	101.000	102.000	9	
 job all	32	21c	clickhouse	91.000	92.000	9	
-job all	32	22a	sqlasm	18.300	19.200	9	
 job all	32	22a	duckdb	48.000	50.000	9	
 job all	32	22a	datafusion	54.000	55.000	9	
 job all	32	22a	clickhouse	105.000	111.000	9	
-job all	32	22b	sqlasm	18.200	18.700	9	
 job all	32	22b	duckdb	39.000	40.000	9	
 job all	32	22b	datafusion	53.000	55.000	9	
 job all	32	22b	clickhouse	107.000	109.000	9	
-job all	32	22c	sqlasm	20.000	21.700	9	
 job all	32	22c	duckdb	72.000	73.000	9	
 job all	32	22c	datafusion	62.000	62.000	9	
 job all	32	22c	clickhouse	108.000	113.000	9	
-job all	32	22d	sqlasm	17.700	18.600	9	
 job all	32	22d	duckdb	60.000	62.000	9	
 job all	32	22d	datafusion	64.000	65.000	9	
 job all	32	22d	clickhouse	123.000	125.000	9	
-job all	32	23a	sqlasm	13.600	14.000	9	
 job all	32	23a	duckdb	32.000	32.000	9	
 job all	32	23a	datafusion	88.000	88.000	9	
 job all	32	23a	clickhouse	85.000	93.000	9	
-job all	32	23b	sqlasm	14.300	14.900	9	
 job all	32	23b	duckdb	30.000	31.000	9	
 job all	32	23b	datafusion	63.000	63.000	9	
 job all	32	23b	clickhouse	90.000	92.000	9	
-job all	32	23c	sqlasm	14.100	14.500	9	
 job all	32	23c	duckdb	34.000	35.000	9	
 job all	32	23c	datafusion	88.000	88.000	9	
 job all	32	23c	clickhouse	91.000	94.000	9	
-job all	32	24a	sqlasm	25.000	31.100	9	
 job all	32	24a	duckdb	48.000	49.000	9	
 job all	32	24a	datafusion	170.000	172.000	9	
 job all	32	24a	clickhouse	90.000	93.000	9	
-job all	32	24b	sqlasm	21.500	21.900	9	
 job all	32	24b	duckdb	36.000	38.000	9	
 job all	32	24b	datafusion	124.000	125.000	9	
 job all	32	24b	clickhouse	104.000	107.000	9	
-job all	32	25a	sqlasm	23.600	26.200	9	
 job all	32	25a	duckdb	40.000	41.000	9	
 job all	32	25a	datafusion	72.000	72.000	9	
 job all	32	25a	clickhouse	98.000	104.000	9	
-job all	32	25b	sqlasm	17.400	18.000	9	
 job all	32	25b	duckdb	33.000	33.000	9	
 job all	32	25b	datafusion	69.000	71.000	9	
 job all	32	25b	clickhouse	106.000	115.000	9	
-job all	32	25c	sqlasm	23.400	28.700	9	
 job all	32	25c	duckdb	45.000	45.000	9	
 job all	32	25c	datafusion	77.000	78.000	9	
 job all	32	25c	clickhouse	103.000	110.000	9	
-job all	32	26a	sqlasm	24.300	24.600	9	
 job all	32	26a	duckdb	52.000	53.000	9	
 job all	32	26a	datafusion	75.000	77.000	9	
 job all	32	26a	clickhouse	86.000	88.000	9	
-job all	32	26b	sqlasm	21.200	21.400	9	
 job all	32	26b	duckdb	43.000	43.000	9	
 job all	32	26b	datafusion	68.000	71.000	9	
 job all	32	26b	clickhouse	74.000	79.000	9	
-job all	32	26c	sqlasm	22.400	22.800	9	
 job all	32	26c	duckdb	56.000	58.000	9	
 job all	32	26c	datafusion	75.000	75.000	9	
 job all	32	26c	clickhouse	81.000	82.000	9	
-job all	32	27a	sqlasm	34.200	35.400	9	
 job all	32	27a	duckdb	82.000	87.000	9	
 job all	32	27a	datafusion	101.000	102.000	9	
 job all	32	27a	clickhouse	98.000	108.000	9	
-job all	32	27b	sqlasm	33.400	35.200	9	
 job all	32	27b	duckdb	89.000	95.000	9	
 job all	32	27b	datafusion	100.000	101.000	9	
 job all	32	27b	clickhouse	103.000	105.000	9	
-job all	32	27c	sqlasm	34.400	35.800	9	
 job all	32	27c	duckdb	88.000	97.000	9	
 job all	32	27c	datafusion	100.000	103.000	9	
 job all	32	27c	clickhouse	100.000	106.000	9	
-job all	32	28a	sqlasm	18.800	19.300	9	
 job all	32	28a	duckdb	56.000	57.000	9	
 job all	32	28a	datafusion	58.000	59.000	9	
 job all	32	28a	clickhouse	115.000	118.000	9	
-job all	32	28b	sqlasm	17.600	19.100	9	
 job all	32	28b	duckdb	35.000	35.000	9	
 job all	32	28b	datafusion	43.000	44.000	9	
 job all	32	28b	clickhouse	112.000	116.000	9	
-job all	32	28c	sqlasm	19.800	20.700	9	
 job all	32	28c	duckdb	49.000	51.000	9	
 job all	32	28c	datafusion	55.000	57.000	9	
 job all	32	28c	clickhouse	110.000	115.000	9	
-job all	32	29a	sqlasm	28.500	33.900	9	
 job all	32	29a	duckdb	37.000	37.000	9	
 job all	32	29a	datafusion	111.000	112.000	9	
 job all	32	29a	clickhouse	107.000	138.000	9	
-job all	32	29b	sqlasm	32.400	34.300	9	
 job all	32	29b	duckdb	39.000	42.000	9	
 job all	32	29b	datafusion	93.000	94.000	9	
 job all	32	29b	clickhouse	136.000	138.000	9	
-job all	32	29c	sqlasm	25.600	31.700	9	
 job all	32	29c	duckdb	49.000	51.000	9	
 job all	32	29c	datafusion	138.000	141.000	9	
 job all	32	29c	clickhouse	111.000	157.000	9	
-job all	32	30a	sqlasm	21.900	26.000	9	
 job all	32	30a	duckdb	36.000	37.000	9	
 job all	32	30a	datafusion	56.000	59.000	9	
 job all	32	30a	clickhouse	110.000	118.000	9	
-job all	32	30b	sqlasm	20.100	22.900	9	
 job all	32	30b	duckdb	29.000	30.000	9	
 job all	32	30b	datafusion	55.000	59.000	9	
 job all	32	30b	clickhouse	116.000	118.000	9	
-job all	32	30c	sqlasm	24.800	28.500	9	
 job all	32	30c	duckdb	38.000	38.000	9	
 job all	32	30c	datafusion	66.000	68.000	9	
 job all	32	30c	clickhouse	111.000	120.000	9	
-job all	32	31a	sqlasm	24.900	26.000	9	
 job all	32	31a	duckdb	44.000	45.000	9	
 job all	32	31a	datafusion	82.000	83.000	9	
 job all	32	31a	clickhouse	113.000	118.000	9	
-job all	32	31b	sqlasm	24.800	25.700	9	
 job all	32	31b	duckdb	39.000	40.000	9	
 job all	32	31b	datafusion	57.000	58.000	9	
 job all	32	31b	clickhouse	116.000	117.000	9	
-job all	32	31c	sqlasm	23.300	27.000	9	
 job all	32	31c	duckdb	46.000	46.000	9	
 job all	32	31c	datafusion	87.000	89.000	9	
 job all	32	31c	clickhouse	123.000	129.000	9	
-job all	32	32a	sqlasm	1.700	1.700	9	
 job all	32	32a	duckdb	12.000	13.000	9	
 job all	32	32a	datafusion	6.000	6.000	9	
 job all	32	32a	clickhouse	30.000	31.000	9	
-job all	32	32b	sqlasm	8.500	8.700	9	
 job all	32	32b	duckdb	16.000	16.000	9	
 job all	32	32b	datafusion	17.000	18.000	9	
 job all	32	32b	clickhouse	34.000	34.000	9	
-job all	32	33a	sqlasm	16.300	16.600	9	
 job all	32	33a	duckdb	23.000	24.000	9	
 job all	32	33a	datafusion	41.000	42.000	9	
 job all	32	33a	clickhouse	56.000	58.000	9	
-job all	32	33b	sqlasm	15.600	15.700	9	
 job all	32	33b	duckdb	27.000	27.000	9	
 job all	32	33b	datafusion	39.000	41.000	9	
 job all	32	33b	clickhouse	51.000	52.000	9	
-job all	32	33c	sqlasm	18.000	18.200	9	
 job all	32	33c	duckdb	24.000	25.000	9	
 job all	32	33c	datafusion	52.000	52.000	9	
 job all	32	33c	clickhouse	90.000	91.000	9	
-clickbench 100 files	8	q1	sqlasm	0.374	0.392	9	
 clickbench 100 files	8	q1	duckdb	14.000	15.000	9	
 clickbench 100 files	8	q1	datafusion	1.000	1.000	9	
 clickbench 100 files	8	q1	clickhouse	20.000	20.000	9	
-clickbench 100 files	8	q2	sqlasm	3.800	4.200	9	
 clickbench 100 files	8	q2	duckdb	22.000	24.000	9	
 clickbench 100 files	8	q2	datafusion	13.000	13.000	9	
 clickbench 100 files	8	q2	clickhouse	12.000	12.000	9	
-clickbench 100 files	8	q3	sqlasm	12.400	12.800	9	
 clickbench 100 files	8	q3	duckdb	58.000	61.000	9	
 clickbench 100 files	8	q3	datafusion	44.000	45.000	9	
 clickbench 100 files	8	q3	clickhouse	31.000	32.000	9	
-clickbench 100 files	8	q4	sqlasm	12.200	12.300	9	
 clickbench 100 files	8	q4	duckdb	62.000	64.000	9	
 clickbench 100 files	8	q4	datafusion	40.000	41.000	9	
 clickbench 100 files	8	q4	clickhouse	34.000	35.000	9	
-clickbench 100 files	8	q5	sqlasm	99.400	104.900	9	
 clickbench 100 files	8	q5	duckdb	240.000	243.000	9	
 clickbench 100 files	8	q5	datafusion	313.000	319.000	9	
 clickbench 100 files	8	q5	clickhouse	62.000	63.000	9	
-clickbench 100 files	8	q6	sqlasm	147.400	148.400	9	
 clickbench 100 files	8	q6	duckdb	384.000	386.000	9	
 clickbench 100 files	8	q6	datafusion	345.000	352.000	9	
 clickbench 100 files	8	q6	clickhouse	165.000	170.000	9	
-clickbench 100 files	8	q7	sqlasm	0.687	0.717	9	
 clickbench 100 files	8	q7	duckdb	36.000	38.000	9	
 clickbench 100 files	8	q7	datafusion	1.000	1.000	9	
 clickbench 100 files	8	q7	clickhouse	11.000	11.000	9	
-clickbench 100 files	8	q8	sqlasm	4.200	5.100	9	
 clickbench 100 files	8	q8	duckdb	23.000	24.000	9	
 clickbench 100 files	8	q8	datafusion	14.000	14.000	9	
 clickbench 100 files	8	q8	clickhouse	14.000	14.000	9	
-clickbench 100 files	8	q9	sqlasm	128.300	130.500	9	
 clickbench 100 files	8	q9	duckdb	328.000	333.000	9	
 clickbench 100 files	8	q9	datafusion	426.000	427.000	9	
 clickbench 100 files	8	q9	clickhouse	200.000	201.000	9	
-clickbench 100 files	8	q10	sqlasm	169.200	174.300	9	
 clickbench 100 files	8	q10	duckdb	452.000	464.000	9	
 clickbench 100 files	8	q10	datafusion	484.000	490.000	9	
 clickbench 100 files	8	q10	clickhouse	278.000	282.000	9	
-clickbench 100 files	8	q11	sqlasm	29.300	29.700	9	
 clickbench 100 files	8	q11	duckdb	96.000	97.000	9	
 clickbench 100 files	8	q11	datafusion	84.000	86.000	9	
 clickbench 100 files	8	q11	clickhouse	55.000	56.000	9	
-clickbench 100 files	8	q12	sqlasm	34.300	34.500	9	
 clickbench 100 files	8	q12	duckdb	112.000	113.000	9	
 clickbench 100 files	8	q12	datafusion	99.000	101.000	9	
 clickbench 100 files	8	q12	clickhouse	64.000	65.000	9	
-clickbench 100 files	8	q13	sqlasm	107.600	108.900	9	
 clickbench 100 files	8	q13	duckdb	382.000	389.000	9	
 clickbench 100 files	8	q13	datafusion	318.000	326.000	9	
 clickbench 100 files	8	q13	clickhouse	203.000	207.000	9	
-clickbench 100 files	8	q14	sqlasm	173.300	174.000	9	
 clickbench 100 files	8	q14	duckdb	584.000	592.000	9	
 clickbench 100 files	8	q14	datafusion	453.000	475.000	9	
 clickbench 100 files	8	q14	clickhouse	243.000	250.000	9	
-clickbench 100 files	8	q15	sqlasm	120.300	121.900	9	
 clickbench 100 files	8	q15	duckdb	412.000	436.000	9	
 clickbench 100 files	8	q15	datafusion	343.000	351.000	9	
 clickbench 100 files	8	q15	clickhouse	229.000	232.000	9	
-clickbench 100 files	8	q16	sqlasm	109.300	111.600	9	
 clickbench 100 files	8	q16	duckdb	296.000	300.000	9	
 clickbench 100 files	8	q16	datafusion	355.000	360.000	9	
 clickbench 100 files	8	q16	clickhouse	94.000	95.000	9	
-clickbench 100 files	8	q17	sqlasm	241.500	246.400	9	
 clickbench 100 files	8	q17	duckdb	776.000	788.000	9	
 clickbench 100 files	8	q17	datafusion	752.000	758.000	9	
 clickbench 100 files	8	q17	clickhouse	303.000	309.000	9	
-clickbench 100 files	8	q18	sqlasm	154.900	155.800	9	
 clickbench 100 files	8	q18	duckdb	651.000	658.000	9	
 clickbench 100 files	8	q18	datafusion	749.000	755.000	9	
 clickbench 100 files	8	q18	clickhouse	26.000	28.000	9	
-clickbench 100 files	8	q19	sqlasm	360.100	364.200	9	
 clickbench 100 files	8	q19	duckdb	1322.000	1329.000	3	
 clickbench 100 files	8	q19	datafusion	1424.000	1428.000	3	
 clickbench 100 files	8	q19	clickhouse	477.000	483.000	9	
-clickbench 100 files	8	q20	sqlasm	10.100	10.400	9	
 clickbench 100 files	8	q20	duckdb	24.000	25.000	9	
 clickbench 100 files	8	q20	datafusion	32.000	34.000	9	
 clickbench 100 files	8	q20	clickhouse	18.000	18.000	9	
-clickbench 100 files	8	q21	sqlasm	283.800	285.200	9	
 clickbench 100 files	8	q21	duckdb	882.000	889.000	9	
 clickbench 100 files	8	q21	datafusion	696.000	699.000	9	
 clickbench 100 files	8	q21	clickhouse	432.000	446.000	9	
-clickbench 100 files	8	q22	sqlasm	291.400	293.100	9	
 clickbench 100 files	8	q22	duckdb	772.000	783.000	9	
 clickbench 100 files	8	q22	datafusion	684.000	685.000	9	
 clickbench 100 files	8	q22	clickhouse	463.000	486.000	9	
-clickbench 100 files	8	q23	sqlasm	396.600	401.000	9	
 clickbench 100 files	8	q23	duckdb	1331.000	1349.000	3	
 clickbench 100 files	8	q23	datafusion	1274.000	1277.000	3	
 clickbench 100 files	8	q23	clickhouse	722.000	747.000	9	
-clickbench 100 files	8	q24	sqlasm	70.700	74.400	9	
 clickbench 100 files	8	q24	duckdb	308.000	330.000	9	
 clickbench 100 files	8	q24	datafusion	3997.000	4003.000	3	
 clickbench 100 files	8	q24	clickhouse	85.000	92.000	9	
-clickbench 100 files	8	q25	sqlasm	19.200	19.800	9	
 clickbench 100 files	8	q25	duckdb	78.000	79.000	9	
 clickbench 100 files	8	q25	datafusion	43.000	43.000	9	
 clickbench 100 files	8	q25	clickhouse	28.000	34.000	9	
-clickbench 100 files	8	q26	sqlasm	65.700	66.100	9	
 clickbench 100 files	8	q26	duckdb	226.000	229.000	9	
 clickbench 100 files	8	q26	datafusion	135.000	138.000	9	
 clickbench 100 files	8	q26	clickhouse	236.000	239.000	9	
-clickbench 100 files	8	q27	sqlasm	21.500	22.200	9	
 clickbench 100 files	8	q27	duckdb	81.000	84.000	9	
 clickbench 100 files	8	q27	datafusion	44.000	45.000	9	
 clickbench 100 files	8	q27	clickhouse	28.000	31.000	9	
-clickbench 100 files	8	q28	sqlasm	350.200	350.900	9	
 clickbench 100 files	8	q28	duckdb	935.000	953.000	9	
 clickbench 100 files	8	q28	datafusion	871.000	880.000	9	
 clickbench 100 files	8	q28	clickhouse	482.000	489.000	9	
-clickbench 100 files	8	q29	sqlasm	647.800	650.000	9	
 clickbench 100 files	8	q29	duckdb	7644.000	7692.000	3	
 clickbench 100 files	8	q29	datafusion	3274.000	3306.000	3	
 clickbench 100 files	8	q29	clickhouse	1101.000	1117.000	3	
-clickbench 100 files	8	q30	sqlasm	12.100	12.500	9	
 clickbench 100 files	8	q30	duckdb	52.000	55.000	9	
 clickbench 100 files	8	q30	datafusion	41.000	43.000	9	
 clickbench 100 files	8	q30	clickhouse	567.000	569.000	9	
-clickbench 100 files	8	q31	sqlasm	109.300	109.700	9	
 clickbench 100 files	8	q31	duckdb	433.000	438.000	9	
 clickbench 100 files	8	q31	datafusion	368.000	373.000	9	
 clickbench 100 files	8	q31	clickhouse	227.000	230.000	9	
-clickbench 100 files	8	q32	sqlasm	109.000	109.600	9	
 clickbench 100 files	8	q32	duckdb	504.000	516.000	9	
 clickbench 100 files	8	q32	datafusion	335.000	341.000	9	
 clickbench 100 files	8	q32	clickhouse	267.000	272.000	9	
-clickbench 100 files	8	q33	sqlasm	225.600	227.400	9	
 clickbench 100 files	8	q33	duckdb	1275.000	1278.000	3	
 clickbench 100 files	8	q33	datafusion	1089.000	1092.000	3	
 clickbench 100 files	8	q33	clickhouse	563.000	567.000	9	
-clickbench 100 files	8	q34	sqlasm	656.500	666.000	9	
 clickbench 100 files	8	q34	duckdb	1530.000	1536.000	3	
 clickbench 100 files	8	q34	datafusion	1706.000	1709.000	3	
 clickbench 100 files	8	q34	clickhouse	870.000	880.000	3	
-clickbench 100 files	8	q35	sqlasm	659.300	666.600	9	
 clickbench 100 files	8	q35	duckdb	1578.000	1608.000	3	
 clickbench 100 files	8	q35	datafusion	1707.000	1717.000	3	
 clickbench 100 files	8	q35	clickhouse	878.000	883.000	3	
-clickbench 100 files	8	q36	sqlasm	89.000	90.100	9	
 clickbench 100 files	8	q36	duckdb	270.000	277.000	9	
 clickbench 100 files	8	q36	datafusion	328.000	334.000	9	
 clickbench 100 files	8	q36	clickhouse	154.000	156.000	9	
-clickbench 100 files	8	q37	sqlasm	19.700	19.800	9	
 clickbench 100 files	8	q37	duckdb	50.000	54.000	9	
 clickbench 100 files	8	q37	datafusion	51.000	51.000	9	
 clickbench 100 files	8	q37	clickhouse	25.000	26.000	9	
-clickbench 100 files	8	q38	sqlasm	12.000	12.200	9	
 clickbench 100 files	8	q38	duckdb	48.000	51.000	9	
 clickbench 100 files	8	q38	datafusion	27.000	27.000	9	
 clickbench 100 files	8	q38	clickhouse	18.000	20.000	9	
-clickbench 100 files	8	q39	sqlasm	11.100	11.200	9	
 clickbench 100 files	8	q39	duckdb	26.000	28.000	9	
 clickbench 100 files	8	q39	datafusion	32.000	32.000	9	
 clickbench 100 files	8	q39	clickhouse	19.000	19.000	9	
-clickbench 100 files	8	q40	sqlasm	37.000	37.200	9	
 clickbench 100 files	8	q40	duckdb	99.000	109.000	9	
 clickbench 100 files	8	q40	datafusion	103.000	104.000	9	
 clickbench 100 files	8	q40	clickhouse	33.000	37.000	9	
-clickbench 100 files	8	q41	sqlasm	4.000	4.000	9	
 clickbench 100 files	8	q41	duckdb	18.000	19.000	9	
 clickbench 100 files	8	q41	datafusion	10.000	10.000	9	
 clickbench 100 files	8	q41	clickhouse	11.000	11.000	9	
-clickbench 100 files	8	q42	sqlasm	3.500	3.500	9	
 clickbench 100 files	8	q42	duckdb	17.000	19.000	9	
 clickbench 100 files	8	q42	datafusion	10.000	10.000	9	
 clickbench 100 files	8	q42	clickhouse	10.000	10.000	9	
-clickbench 100 files	8	q43	sqlasm	3.500	3.500	9	
 clickbench 100 files	8	q43	duckdb	19.000	20.000	9	
 clickbench 100 files	8	q43	datafusion	10.000	10.000	9	
 clickbench 100 files	8	q43	clickhouse	8.000	9.000	9	
-clickbench 100 files	16	q1	sqlasm	0.376	0.391	9	
 clickbench 100 files	16	q1	duckdb	11.000	11.000	9	
 clickbench 100 files	16	q1	datafusion	1.000	1.000	9	
 clickbench 100 files	16	q1	clickhouse	12.000	12.000	9	
-clickbench 100 files	16	q2	sqlasm	2.500	2.600	9	
 clickbench 100 files	16	q2	duckdb	15.000	15.000	9	
 clickbench 100 files	16	q2	datafusion	8.000	8.000	9	
 clickbench 100 files	16	q2	clickhouse	8.000	9.000	9	
-clickbench 100 files	16	q3	sqlasm	6.800	7.000	9	
 clickbench 100 files	16	q3	duckdb	32.000	33.000	9	
 clickbench 100 files	16	q3	datafusion	24.000	25.000	9	
 clickbench 100 files	16	q3	clickhouse	18.000	18.000	9	
-clickbench 100 files	16	q4	sqlasm	6.800	7.000	9	
 clickbench 100 files	16	q4	duckdb	35.000	36.000	9	
 clickbench 100 files	16	q4	datafusion	22.000	23.000	9	
 clickbench 100 files	16	q4	clickhouse	22.000	23.000	9	
-clickbench 100 files	16	q5	sqlasm	56.200	61.100	9	
 clickbench 100 files	16	q5	duckdb	136.000	137.000	9	
 clickbench 100 files	16	q5	datafusion	178.000	181.000	9	
 clickbench 100 files	16	q5	clickhouse	38.000	39.000	9	
-clickbench 100 files	16	q6	sqlasm	82.900	83.300	9	
 clickbench 100 files	16	q6	duckdb	206.000	209.000	9	
 clickbench 100 files	16	q6	datafusion	191.000	197.000	9	
 clickbench 100 files	16	q6	clickhouse	93.000	100.000	9	
-clickbench 100 files	16	q7	sqlasm	0.758	0.791	9	
 clickbench 100 files	16	q7	duckdb	21.000	22.000	9	
 clickbench 100 files	16	q7	datafusion	1.000	1.000	9	
 clickbench 100 files	16	q7	clickhouse	8.000	8.000	9	
-clickbench 100 files	16	q8	sqlasm	2.900	3.100	9	
 clickbench 100 files	16	q8	duckdb	15.000	16.000	9	
 clickbench 100 files	16	q8	datafusion	9.000	9.000	9	
 clickbench 100 files	16	q8	clickhouse	10.000	10.000	9	
-clickbench 100 files	16	q9	sqlasm	71.800	74.700	9	
 clickbench 100 files	16	q9	duckdb	180.000	182.000	9	
 clickbench 100 files	16	q9	datafusion	232.000	238.000	9	
 clickbench 100 files	16	q9	clickhouse	130.000	132.000	9	
-clickbench 100 files	16	q10	sqlasm	102.500	105.400	9	
 clickbench 100 files	16	q10	duckdb	245.000	249.000	9	
 clickbench 100 files	16	q10	datafusion	280.000	286.000	9	
 clickbench 100 files	16	q10	clickhouse	166.000	169.000	9	
-clickbench 100 files	16	q11	sqlasm	17.400	17.600	9	
 clickbench 100 files	16	q11	duckdb	51.000	54.000	9	
 clickbench 100 files	16	q11	datafusion	48.000	49.000	9	
 clickbench 100 files	16	q11	clickhouse	33.000	34.000	9	
-clickbench 100 files	16	q12	sqlasm	20.000	20.200	9	
 clickbench 100 files	16	q12	duckdb	60.000	61.000	9	
 clickbench 100 files	16	q12	datafusion	54.000	56.000	9	
 clickbench 100 files	16	q12	clickhouse	38.000	38.000	9	
-clickbench 100 files	16	q13	sqlasm	65.200	65.600	9	
 clickbench 100 files	16	q13	duckdb	205.000	209.000	9	
 clickbench 100 files	16	q13	datafusion	192.000	194.000	9	
 clickbench 100 files	16	q13	clickhouse	127.000	130.000	9	
-clickbench 100 files	16	q14	sqlasm	110.900	111.300	9	
 clickbench 100 files	16	q14	duckdb	336.000	340.000	9	
 clickbench 100 files	16	q14	datafusion	275.000	283.000	9	
 clickbench 100 files	16	q14	clickhouse	149.000	156.000	9	
-clickbench 100 files	16	q15	sqlasm	73.500	73.800	9	
 clickbench 100 files	16	q15	duckdb	224.000	228.000	9	
 clickbench 100 files	16	q15	datafusion	201.000	206.000	9	
 clickbench 100 files	16	q15	clickhouse	139.000	141.000	9	
-clickbench 100 files	16	q16	sqlasm	61.100	64.700	9	
 clickbench 100 files	16	q16	duckdb	172.000	175.000	9	
 clickbench 100 files	16	q16	datafusion	205.000	209.000	9	
 clickbench 100 files	16	q16	clickhouse	55.000	56.000	9	
-clickbench 100 files	16	q17	sqlasm	153.400	155.500	9	
 clickbench 100 files	16	q17	duckdb	429.000	434.000	9	
 clickbench 100 files	16	q17	datafusion	437.000	451.000	9	
 clickbench 100 files	16	q17	clickhouse	188.000	191.000	9	
-clickbench 100 files	16	q18	sqlasm	98.400	99.300	9	
 clickbench 100 files	16	q18	duckdb	349.000	362.000	9	
 clickbench 100 files	16	q18	datafusion	438.000	447.000	9	
 clickbench 100 files	16	q18	clickhouse	19.000	21.000	9	
-clickbench 100 files	16	q19	sqlasm	229.200	232.800	9	
 clickbench 100 files	16	q19	duckdb	740.000	756.000	9	
 clickbench 100 files	16	q19	datafusion	899.000	926.000	9	
 clickbench 100 files	16	q19	clickhouse	285.000	292.000	9	
-clickbench 100 files	16	q20	sqlasm	6.000	6.100	9	
 clickbench 100 files	16	q20	duckdb	17.000	18.000	9	
 clickbench 100 files	16	q20	datafusion	19.000	20.000	9	
 clickbench 100 files	16	q20	clickhouse	12.000	12.000	9	
-clickbench 100 files	16	q21	sqlasm	150.000	151.900	9	
 clickbench 100 files	16	q21	duckdb	455.000	476.000	9	
 clickbench 100 files	16	q21	datafusion	374.000	376.000	9	
 clickbench 100 files	16	q21	clickhouse	237.000	250.000	9	
-clickbench 100 files	16	q22	sqlasm	152.700	154.600	9	
 clickbench 100 files	16	q22	duckdb	404.000	412.000	9	
 clickbench 100 files	16	q22	datafusion	369.000	372.000	9	
 clickbench 100 files	16	q22	clickhouse	269.000	276.000	9	
-clickbench 100 files	16	q23	sqlasm	214.300	216.500	9	
 clickbench 100 files	16	q23	duckdb	694.000	701.000	9	
 clickbench 100 files	16	q23	datafusion	709.000	716.000	9	
 clickbench 100 files	16	q23	clickhouse	399.000	421.000	9	
-clickbench 100 files	16	q24	sqlasm	48.000	51.500	9	
 clickbench 100 files	16	q24	duckdb	201.000	210.000	9	
 clickbench 100 files	16	q24	datafusion	2391.000	2396.000	3	
 clickbench 100 files	16	q24	clickhouse	66.000	69.000	9	
-clickbench 100 files	16	q25	sqlasm	12.200	13.200	9	
 clickbench 100 files	16	q25	duckdb	47.000	50.000	9	
 clickbench 100 files	16	q25	datafusion	31.000	32.000	9	
 clickbench 100 files	16	q25	clickhouse	20.000	21.000	9	
-clickbench 100 files	16	q26	sqlasm	35.000	35.200	9	
 clickbench 100 files	16	q26	duckdb	117.000	120.000	9	
 clickbench 100 files	16	q26	datafusion	75.000	76.000	9	
 clickbench 100 files	16	q26	clickhouse	128.000	132.000	9	
-clickbench 100 files	16	q27	sqlasm	13.700	14.100	9	
 clickbench 100 files	16	q27	duckdb	48.000	51.000	9	
 clickbench 100 files	16	q27	datafusion	31.000	32.000	9	
 clickbench 100 files	16	q27	clickhouse	20.000	21.000	9	
-clickbench 100 files	16	q28	sqlasm	181.300	182.800	9	
 clickbench 100 files	16	q28	duckdb	483.000	495.000	9	
 clickbench 100 files	16	q28	datafusion	466.000	468.000	9	
 clickbench 100 files	16	q28	clickhouse	307.000	317.000	9	
-clickbench 100 files	16	q29	sqlasm	347.100	348.000	9	
 clickbench 100 files	16	q29	duckdb	3908.000	3925.000	3	
 clickbench 100 files	16	q29	datafusion	1766.000	1774.000	3	
 clickbench 100 files	16	q29	clickhouse	677.000	681.000	9	
-clickbench 100 files	16	q30	sqlasm	7.300	7.600	9	
 clickbench 100 files	16	q30	duckdb	32.000	33.000	9	
 clickbench 100 files	16	q30	datafusion	26.000	27.000	9	
 clickbench 100 files	16	q30	clickhouse	498.000	502.000	9	
-clickbench 100 files	16	q31	sqlasm	59.800	60.300	9	
 clickbench 100 files	16	q31	duckdb	230.000	234.000	9	
 clickbench 100 files	16	q31	datafusion	208.000	211.000	9	
 clickbench 100 files	16	q31	clickhouse	132.000	136.000	9	
-clickbench 100 files	16	q32	sqlasm	61.300	61.400	9	
 clickbench 100 files	16	q32	duckdb	281.000	283.000	9	
 clickbench 100 files	16	q32	datafusion	203.000	208.000	9	
 clickbench 100 files	16	q32	clickhouse	164.000	167.000	9	
-clickbench 100 files	16	q33	sqlasm	145.700	148.300	9	
 clickbench 100 files	16	q33	duckdb	744.000	769.000	9	
 clickbench 100 files	16	q33	datafusion	761.000	793.000	9	
 clickbench 100 files	16	q33	clickhouse	339.000	343.000	9	
-clickbench 100 files	16	q34	sqlasm	396.900	407.400	9	
 clickbench 100 files	16	q34	duckdb	883.000	917.000	9	
 clickbench 100 files	16	q34	datafusion	1029.000	1044.000	3	
 clickbench 100 files	16	q34	clickhouse	533.000	544.000	9	
-clickbench 100 files	16	q35	sqlasm	395.000	403.100	9	
 clickbench 100 files	16	q35	duckdb	937.000	943.000	9	
 clickbench 100 files	16	q35	datafusion	1032.000	1035.000	3	
 clickbench 100 files	16	q35	clickhouse	543.000	549.000	9	
-clickbench 100 files	16	q36	sqlasm	47.800	49.500	9	
 clickbench 100 files	16	q36	duckdb	145.000	150.000	9	
 clickbench 100 files	16	q36	datafusion	191.000	194.000	9	
 clickbench 100 files	16	q36	clickhouse	100.000	102.000	9	
-clickbench 100 files	16	q37	sqlasm	19.500	19.900	9	
 clickbench 100 files	16	q37	duckdb	47.000	52.000	9	
 clickbench 100 files	16	q37	datafusion	52.000	52.000	9	
 clickbench 100 files	16	q37	clickhouse	26.000	27.000	9	
-clickbench 100 files	16	q38	sqlasm	11.900	12.300	9	
 clickbench 100 files	16	q38	duckdb	43.000	47.000	9	
 clickbench 100 files	16	q38	datafusion	28.000	28.000	9	
 clickbench 100 files	16	q38	clickhouse	19.000	21.000	9	
-clickbench 100 files	16	q39	sqlasm	11.000	11.100	9	
 clickbench 100 files	16	q39	duckdb	24.000	25.000	9	
 clickbench 100 files	16	q39	datafusion	33.000	33.000	9	
 clickbench 100 files	16	q39	clickhouse	19.000	19.000	9	
-clickbench 100 files	16	q40	sqlasm	37.200	39.200	9	
 clickbench 100 files	16	q40	duckdb	100.000	105.000	9	
 clickbench 100 files	16	q40	datafusion	103.000	104.000	9	
 clickbench 100 files	16	q40	clickhouse	30.000	31.000	9	
-clickbench 100 files	16	q41	sqlasm	3.900	4.000	9	
 clickbench 100 files	16	q41	duckdb	13.000	15.000	9	
 clickbench 100 files	16	q41	datafusion	10.000	10.000	9	
 clickbench 100 files	16	q41	clickhouse	11.000	11.000	9	
-clickbench 100 files	16	q42	sqlasm	3.500	3.600	9	
 clickbench 100 files	16	q42	duckdb	13.000	15.000	9	
 clickbench 100 files	16	q42	datafusion	10.000	10.000	9	
 clickbench 100 files	16	q42	clickhouse	10.000	10.000	9	
-clickbench 100 files	16	q43	sqlasm	3.500	3.500	9	
 clickbench 100 files	16	q43	duckdb	14.000	16.000	9	
 clickbench 100 files	16	q43	datafusion	10.000	10.000	9	
 clickbench 100 files	16	q43	clickhouse	8.000	9.000	9	
+clickbench 100 files	32	q1	sqlasm	0.547	0.573	9	
+clickbench 100 files	32	q2	sqlasm	2.400	2.400	9	
+clickbench 100 files	32	q3	sqlasm	4.900	5.200	9	
+clickbench 100 files	32	q4	sqlasm	4.800	5.100	9	
+clickbench 100 files	32	q5	sqlasm	45.900	48.200	9	
+clickbench 100 files	32	q6	sqlasm	55.900	56.500	9	
+clickbench 100 files	32	q7	sqlasm	1.600	1.600	9	
+clickbench 100 files	32	q8	sqlasm	2.800	2.900	9	
+clickbench 100 files	32	q9	sqlasm	50.200	52.800	9	
+clickbench 100 files	32	q10	sqlasm	85.800	89.100	9	
+clickbench 100 files	32	q11	sqlasm	14.100	14.300	9	
+clickbench 100 files	32	q12	sqlasm	16.000	16.400	9	
+clickbench 100 files	32	q13	sqlasm	53.500	54.200	9	
+clickbench 100 files	32	q14	sqlasm	96.000	97.100	9	
+clickbench 100 files	32	q15	sqlasm	61.300	62.000	9	
+clickbench 100 files	32	q16	sqlasm	45.200	48.700	9	
+clickbench 100 files	32	q17	sqlasm	132.800	135.600	9	
+clickbench 100 files	32	q18	sqlasm	4.200	4.300	9	
+clickbench 100 files	32	q19	sqlasm	208.700	211.000	9	
+clickbench 100 files	32	q20	sqlasm	3.900	4.100	9	
+clickbench 100 files	32	q21	sqlasm	78.200	79.200	9	
+clickbench 100 files	32	q22	sqlasm	89.500	90.600	9	
+clickbench 100 files	32	q23	sqlasm	131.200	132.800	9	
+clickbench 100 files	32	q24	sqlasm	54.500	55.200	9	
+clickbench 100 files	32	q25	sqlasm	10.500	10.700	9	
+clickbench 100 files	32	q26	sqlasm	20.900	21.000	9	
+clickbench 100 files	32	q27	sqlasm	11.600	11.800	9	
+clickbench 100 files	32	q28	sqlasm	97.400	103.300	9	
+clickbench 100 files	32	q29	sqlasm	197.700	199.800	9	
+clickbench 100 files	32	q30	sqlasm	5.700	6.000	9	
+clickbench 100 files	32	q31	sqlasm	42.600	43.300	9	
+clickbench 100 files	32	q32	sqlasm	70.800	72.300	9	
+clickbench 100 files	32	q33	sqlasm	142.400	144.100	9	
+clickbench 100 files	32	q34	sqlasm	307.800	316.300	9	
+clickbench 100 files	32	q35	sqlasm	307.100	317.900	9	
+clickbench 100 files	32	q36	sqlasm	31.100	31.700	9	
+clickbench 100 files	32	q37	sqlasm	10.300	10.800	9	
+clickbench 100 files	32	q38	sqlasm	4.700	5.600	9	
+clickbench 100 files	32	q39	sqlasm	6.200	6.300	9	
+clickbench 100 files	32	q40	sqlasm	19.800	20.200	9	
+clickbench 100 files	32	q41	sqlasm	4.200	4.300	9	
+clickbench 100 files	32	q42	sqlasm	3.800	3.800	9	
+clickbench 100 files	32	q43	sqlasm	3.600	3.600	9	
+tpch sf100	32	q1	sqlasm	242.000	244.300	9	
+tpch sf100	32	q2	sqlasm	97.700	99.600	9	
+tpch sf100	32	q3	sqlasm	256.100	258.000	9	
+tpch sf100	32	q4	sqlasm	191.800	192.700	9	
+tpch sf100	32	q5	sqlasm	378.200	379.000	9	
+tpch sf100	32	q6	sqlasm	88.700	90.600	9	
+tpch sf100	32	q7	sqlasm	354.500	357.800	9	
+tpch sf100	32	q8	sqlasm	433.200	435.200	9	
+tpch sf100	32	q9	sqlasm	634.300	643.100	9	
+tpch sf100	32	q10	sqlasm	367.100	369.000	9	
+tpch sf100	32	q11	sqlasm	68.900	73.500	9	
+tpch sf100	32	q12	sqlasm	210.100	211.400	9	
+tpch sf100	32	q13	sqlasm	439.700	440.600	9	
+tpch sf100	32	q14	sqlasm	173.800	174.800	9	
+tpch sf100	32	q15	sqlasm	160.800	161.500	9	
+tpch sf100	32	q16	sqlasm	79.600	96.700	9	
+tpch sf100	32	q17	sqlasm	300.700	301.100	9	
+tpch sf100	32	q18	sqlasm	372.200	373.800	9	
+tpch sf100	32	q19	sqlasm	162.000	163.100	9	
+tpch sf100	32	q20	sqlasm	247.400	248.700	9	
+tpch sf100	32	q21	sqlasm	671.600	676.200	9	
+tpch sf100	32	q22	sqlasm	101.500	103.700	9	
+tpcds sf100	32	q1	sqlasm	37.200	38.500	9	
+tpcds sf100	32	q2	sqlasm	97.200	97.700	9	
+tpcds sf100	32	q3	sqlasm	67.900	68.800	9	
+tpcds sf100	32	q4	sqlasm	499.200	548.100	9	
+tpcds sf100	32	q5	sqlasm	201.700	203.300	9	
+tpcds sf100	32	q6	sqlasm	80.700	81.300	9	
+tpcds sf100	32	q7	sqlasm	129.800	134.200	9	
+tpcds sf100	32	q8	sqlasm	54.000	54.700	9	
+tpcds sf100	32	q9	sqlasm	270.800	272.900	9	
+tpcds sf100	32	q10	sqlasm	70.000	70.500	9	
+tpcds sf100	32	q11	sqlasm	344.300	353.800	9	
+tpcds sf100	32	q12	sqlasm	39.000	39.800	9	
+tpcds sf100	32	q13	sqlasm	103.600	104.600	9	
+tpcds sf100	32	q14	sqlasm	551.800	554.000	9	
+tpcds sf100	32	q15	sqlasm	33.900	33.900	9	
+tpcds sf100	32	q16	sqlasm	19.800	20.100	9	
+tpcds sf100	32	q17	sqlasm	159.300	162.100	9	
+tpcds sf100	32	q18	sqlasm	59.200	70.400	9	
+tpcds sf100	32	q19	sqlasm	92.200	93.700	9	
+tpcds sf100	32	q20	sqlasm	21.700	22.000	9	
+tpcds sf100	32	q21	sqlasm	15.700	16.200	9	
+tpcds sf100	32	q22	sqlasm	275.000	275.600	9	
+tpcds sf100	32	q23	sqlasm	1200.000	1200.000	3	
+tpcds sf100	32	q24	sqlasm	158.400	159.600	9	
+tpcds sf100	32	q25	sqlasm	144.100	145.400	9	
+tpcds sf100	32	q26	sqlasm	34.900	35.600	9	
+tpcds sf100	32	q27	sqlasm	127.200	130.200	9	
+tpcds sf100	32	q28	sqlasm	319.900	323.300	9	
+tpcds sf100	32	q29	sqlasm	166.500	167.400	9	
+tpcds sf100	32	q30	sqlasm	37.500	38.500	9	
+tpcds sf100	32	q31	sqlasm	109.200	110.500	9	
+tpcds sf100	32	q32	sqlasm	10.700	11.100	9	
+tpcds sf100	32	q33	sqlasm	119.700	122.100	9	
+tpcds sf100	32	q34	sqlasm	76.100	76.900	9	
+tpcds sf100	32	q35	sqlasm	111.300	113.000	9	
+tpcds sf100	32	q36	sqlasm	105.900	107.800	9	
+tpcds sf100	32	q37	sqlasm	41.500	42.500	9	
+tpcds sf100	32	q38	sqlasm	217.100	218.400	9	
+tpcds sf100	32	q39	sqlasm	47.100	47.300	9	
+tpcds sf100	32	q40	sqlasm	18.100	18.200	9	
+tpcds sf100	32	q41	sqlasm	7.700	7.800	9	
+tpcds sf100	32	q42	sqlasm	64.600	65.100	9	
+tpcds sf100	32	q43	sqlasm	70.400	70.800	9	
+tpcds sf100	32	q44	sqlasm	160.800	161.900	9	
+tpcds sf100	32	q45	sqlasm	55.300	62.600	9	
+tpcds sf100	32	q46	sqlasm	143.400	147.600	9	
+tpcds sf100	32	q47	sqlasm	199.100	201.300	9	
+tpcds sf100	32	q48	sqlasm	93.700	97.900	9	
+tpcds sf100	32	q49	sqlasm	137.400	151.000	9	
+tpcds sf100	32	q50	sqlasm	139.300	142.800	9	
+tpcds sf100	32	q51	sqlasm	313.700	315.700	9	
+tpcds sf100	32	q52	sqlasm	65.600	66.000	9	
+tpcds sf100	32	q53	sqlasm	83.800	84.400	9	
+tpcds sf100	32	q54	sqlasm	78.400	79.200	9	
+tpcds sf100	32	q55	sqlasm	63.800	64.900	9	
+tpcds sf100	32	q56	sqlasm	122.300	123.600	9	
+tpcds sf100	32	q57	sqlasm	95.800	96.800	9	
+tpcds sf100	32	q58	sqlasm	146.600	148.500	9	
+tpcds sf100	32	q59	sqlasm	224.800	225.100	9	
+tpcds sf100	32	q60	sqlasm	139.800	142.000	9	
+tpcds sf100	32	q61	sqlasm	189.400	191.300	9	
+tpcds sf100	32	q62	sqlasm	27.300	27.700	9	
+tpcds sf100	32	q63	sqlasm	82.000	84.300	9	
+tpcds sf100	32	q64	sqlasm	247.800	251.900	9	
+tpcds sf100	32	q65	sqlasm	289.600	291.600	9	
+tpcds sf100	32	q66	sqlasm	53.600	55.100	9	
+tpcds sf100	32	q67	sqlasm	1200.000	1200.000	3	
+tpcds sf100	32	q68	sqlasm	130.900	136.000	9	
+tpcds sf100	32	q69	sqlasm	70.900	72.900	9	
+tpcds sf100	32	q70	sqlasm	114.800	115.800	9	
+tpcds sf100	32	q71	sqlasm	116.100	117.700	9	
+tpcds sf100	32	q72	sqlasm	484.600	491.900	9	
+tpcds sf100	32	q73	sqlasm	67.400	68.800	9	
+tpcds sf100	32	q74	sqlasm	249.200	276.700	9	
+tpcds sf100	32	q75	sqlasm	319.800	321.000	9	
+tpcds sf100	32	q76	sqlasm	151.800	153.100	9	
+tpcds sf100	32	q77	sqlasm	81.800	83.200	9	
+tpcds sf100	32	q78	sqlasm	910.000	929.800	9	
+tpcds sf100	32	q79	sqlasm	140.600	143.000	9	
+tpcds sf100	32	q80	sqlasm	171.500	172.400	9	
+tpcds sf100	32	q81	sqlasm	48.100	49.500	9	
+tpcds sf100	32	q82	sqlasm	62.800	63.200	9	
+tpcds sf100	32	q83	sqlasm	46.600	47.600	9	
+tpcds sf100	32	q84	sqlasm	20.300	20.700	9	
+tpcds sf100	32	q85	sqlasm	65.200	66.900	9	
+tpcds sf100	32	q86	sqlasm	50.200	52.800	9	
+tpcds sf100	32	q87	sqlasm	317.100	319.300	9	
+tpcds sf100	32	q88	sqlasm	340.100	357.700	9	
+tpcds sf100	32	q89	sqlasm	91.500	92.600	9	
+tpcds sf100	32	q90	sqlasm	23.500	23.800	9	
+tpcds sf100	32	q91	sqlasm	14.200	14.600	9	
+tpcds sf100	32	q92	sqlasm	33.300	34.000	9	
+tpcds sf100	32	q93	sqlasm	109.700	111.200	9	
+tpcds sf100	32	q94	sqlasm	37.700	38.900	9	
+tpcds sf100	32	q95	sqlasm	316.000	317.900	9	
+tpcds sf100	32	q96	sqlasm	41.000	41.400	9	
+tpcds sf100	32	q97	sqlasm	282.000	292.200	9	
+tpcds sf100	32	q98	sqlasm	86.300	88.000	9	
+tpcds sf100	32	q99	sqlasm	37.300	38.200	9	
+job all	32	1a	sqlasm	5.100	5.200	9	
+job all	32	1b	sqlasm	4.200	4.300	9	
+job all	32	1c	sqlasm	4.500	4.600	9	
+job all	32	1d	sqlasm	4.200	4.200	9	
+job all	32	2a	sqlasm	9.300	9.600	9	
+job all	32	2b	sqlasm	9.300	9.600	9	
+job all	32	2c	sqlasm	4.700	4.900	9	
+job all	32	2d	sqlasm	10.400	10.600	9	
+job all	32	3a	sqlasm	51.900	53.500	9	
+job all	32	3b	sqlasm	51.400	52.800	9	
+job all	32	3c	sqlasm	52.800	54.600	9	
+job all	32	4a	sqlasm	9.900	10.000	9	
+job all	32	4b	sqlasm	8.700	9.100	9	
+job all	32	4c	sqlasm	10.700	10.900	9	
+job all	32	5a	sqlasm	2.900	3.000	9	
+job all	32	5b	sqlasm	4.600	4.700	9	
+job all	32	5c	sqlasm	49.000	49.900	9	
+job all	32	6a	sqlasm	11.700	12.000	9	
+job all	32	6b	sqlasm	12.900	13.000	9	
+job all	32	6c	sqlasm	11.700	11.900	9	
+job all	32	6d	sqlasm	13.400	13.600	9	
+job all	32	6e	sqlasm	11.800	12.100	9	
+job all	32	6f	sqlasm	20.700	21.000	9	
+job all	32	7a	sqlasm	13.700	13.700	9	
+job all	32	7b	sqlasm	11.900	11.900	9	
+job all	32	7c	sqlasm	30.500	31.100	9	
+job all	32	8a	sqlasm	17.300	17.700	9	
+job all	32	8b	sqlasm	14.100	14.300	9	
+job all	32	8c	sqlasm	19.900	20.100	9	
+job all	32	8d	sqlasm	17.200	17.500	9	
+job all	32	9a	sqlasm	22.100	22.400	9	
+job all	32	9b	sqlasm	20.200	20.700	9	
+job all	32	9c	sqlasm	22.800	23.200	9	
+job all	32	9d	sqlasm	26.000	26.700	9	
+job all	32	10a	sqlasm	13.600	14.000	9	
+job all	32	10b	sqlasm	9.800	10.000	9	
+job all	32	10c	sqlasm	17.000	17.500	9	
+job all	32	11a	sqlasm	9.000	9.100	9	
+job all	32	11b	sqlasm	8.800	8.900	9	
+job all	32	11c	sqlasm	8.500	8.600	9	
+job all	32	11d	sqlasm	9.100	9.200	9	
+job all	32	12a	sqlasm	13.200	13.500	9	
+job all	32	12b	sqlasm	8.900	9.000	9	
+job all	32	12c	sqlasm	15.200	15.400	9	
+job all	32	13a	sqlasm	13.100	13.500	9	
+job all	32	13b	sqlasm	12.500	12.800	9	
+job all	32	13c	sqlasm	11.500	11.700	9	
+job all	32	13d	sqlasm	14.400	14.800	9	
+job all	32	14a	sqlasm	11.600	11.800	9	
+job all	32	14b	sqlasm	11.300	11.500	9	
+job all	32	14c	sqlasm	14.100	14.500	9	
+job all	32	15a	sqlasm	16.300	16.600	9	
+job all	32	15b	sqlasm	14.200	16.000	9	
+job all	32	15c	sqlasm	16.200	16.900	9	
+job all	32	15d	sqlasm	16.400	16.600	9	
+job all	32	16a	sqlasm	18.000	18.100	9	
+job all	32	16b	sqlasm	26.200	26.700	9	
+job all	32	16c	sqlasm	22.500	22.700	9	
+job all	32	16d	sqlasm	22.100	22.500	9	
+job all	32	17a	sqlasm	18.900	19.300	9	
+job all	32	17b	sqlasm	17.400	17.700	9	
+job all	32	17c	sqlasm	17.400	17.800	9	
+job all	32	17d	sqlasm	19.300	19.800	9	
+job all	32	17e	sqlasm	19.200	19.700	9	
+job all	32	17f	sqlasm	20.300	20.500	9	
+job all	32	18a	sqlasm	16.100	16.200	9	
+job all	32	18b	sqlasm	15.100	15.500	9	
+job all	32	18c	sqlasm	18.900	19.200	9	
+job all	32	19a	sqlasm	25.000	25.400	9	
+job all	32	19b	sqlasm	19.900	20.100	9	
+job all	32	19c	sqlasm	25.000	25.400	9	
+job all	32	19d	sqlasm	27.000	27.300	9	
+job all	32	20a	sqlasm	19.800	20.100	9	
+job all	32	20b	sqlasm	19.200	19.300	9	
+job all	32	20c	sqlasm	23.700	24.100	9	
+job all	32	21a	sqlasm	36.500	37.400	9	
+job all	32	21b	sqlasm	33.800	35.100	9	
+job all	32	21c	sqlasm	35.300	36.300	9	
+job all	32	22a	sqlasm	20.300	20.600	9	
+job all	32	22b	sqlasm	20.200	20.400	9	
+job all	32	22c	sqlasm	21.500	21.900	9	
+job all	32	22d	sqlasm	19.800	20.200	9	
+job all	32	23a	sqlasm	15.000	15.400	9	
+job all	32	23b	sqlasm	15.600	16.000	9	
+job all	32	23c	sqlasm	15.100	15.300	9	
+job all	32	24a	sqlasm	27.800	29.500	9	
+job all	32	24b	sqlasm	25.600	25.700	9	
+job all	32	25a	sqlasm	22.300	23.100	9	
+job all	32	25b	sqlasm	17.800	18.100	9	
+job all	32	25c	sqlasm	24.700	25.500	9	
+job all	32	26a	sqlasm	26.600	26.800	9	
+job all	32	26b	sqlasm	23.000	23.300	9	
+job all	32	26c	sqlasm	24.400	24.800	9	
+job all	32	27a	sqlasm	35.000	36.700	9	
+job all	32	27b	sqlasm	36.200	36.600	9	
+job all	32	27c	sqlasm	35.100	37.000	9	
+job all	32	28a	sqlasm	20.600	21.200	9	
+job all	32	28b	sqlasm	19.800	20.300	9	
+job all	32	28c	sqlasm	21.600	21.900	9	
+job all	32	29a	sqlasm	32.100	37.900	9	
+job all	32	29b	sqlasm	33.000	38.800	9	
+job all	32	29c	sqlasm	31.300	36.100	9	
+job all	32	30a	sqlasm	23.700	24.100	9	
+job all	32	30b	sqlasm	20.400	21.300	9	
+job all	32	30c	sqlasm	25.900	29.600	9	
+job all	32	31a	sqlasm	23.600	27.500	9	
+job all	32	31b	sqlasm	23.100	26.100	9	
+job all	32	31c	sqlasm	25.100	26.300	9	
+job all	32	32a	sqlasm	1.800	1.800	9	
+job all	32	32b	sqlasm	9.000	9.200	9	
+job all	32	33a	sqlasm	17.800	18.000	9	
+job all	32	33b	sqlasm	17.100	17.300	9	
+job all	32	33c	sqlasm	19.500	19.700	9	
+clickbench 100 files	8	q1	sqlasm	0.553	0.577	9	
+clickbench 100 files	8	q2	sqlasm	4.300	4.800	9	
+clickbench 100 files	8	q3	sqlasm	12.600	13.200	9	
+clickbench 100 files	8	q4	sqlasm	12.500	13.000	9	
+clickbench 100 files	8	q5	sqlasm	106.500	110.300	9	
+clickbench 100 files	8	q6	sqlasm	149.600	150.800	9	
+clickbench 100 files	8	q7	sqlasm	1.300	1.300	9	
+clickbench 100 files	8	q8	sqlasm	5.100	5.700	9	
+clickbench 100 files	8	q9	sqlasm	133.300	135.100	9	
+clickbench 100 files	8	q10	sqlasm	175.800	180.800	9	
+clickbench 100 files	8	q11	sqlasm	31.400	31.700	9	
+clickbench 100 files	8	q12	sqlasm	36.700	37.000	9	
+clickbench 100 files	8	q13	sqlasm	113.900	115.000	9	
+clickbench 100 files	8	q14	sqlasm	185.800	186.700	9	
+clickbench 100 files	8	q15	sqlasm	127.100	127.800	9	
+clickbench 100 files	8	q16	sqlasm	115.100	116.400	9	
+clickbench 100 files	8	q17	sqlasm	252.600	255.900	9	
+clickbench 100 files	8	q18	sqlasm	3.900	4.400	9	
+clickbench 100 files	8	q19	sqlasm	375.500	377.700	9	
+clickbench 100 files	8	q20	sqlasm	4.800	5.000	9	
+clickbench 100 files	8	q21	sqlasm	280.700	282.800	9	
+clickbench 100 files	8	q22	sqlasm	292.500	294.100	9	
+clickbench 100 files	8	q23	sqlasm	397.700	401.700	9	
+clickbench 100 files	8	q24	sqlasm	71.800	82.000	9	
+clickbench 100 files	8	q25	sqlasm	19.900	20.500	9	
+clickbench 100 files	8	q26	sqlasm	66.700	67.200	9	
+clickbench 100 files	8	q27	sqlasm	22.500	22.900	9	
+clickbench 100 files	8	q28	sqlasm	349.000	350.900	9	
+clickbench 100 files	8	q29	sqlasm	653.100	653.900	9	
+clickbench 100 files	8	q30	sqlasm	12.400	13.600	9	
+clickbench 100 files	8	q31	sqlasm	114.600	115.100	9	
+clickbench 100 files	8	q32	sqlasm	113.200	114.300	9	
+clickbench 100 files	8	q33	sqlasm	237.200	241.200	9	
+clickbench 100 files	8	q34	sqlasm	665.000	672.400	9	
+clickbench 100 files	8	q35	sqlasm	665.700	669.100	9	
+clickbench 100 files	8	q36	sqlasm	89.800	90.700	9	
+clickbench 100 files	8	q37	sqlasm	10.700	11.000	9	
+clickbench 100 files	8	q38	sqlasm	5.600	6.300	9	
+clickbench 100 files	8	q39	sqlasm	6.300	6.400	9	
+clickbench 100 files	8	q40	sqlasm	19.400	21.600	9	
+clickbench 100 files	8	q41	sqlasm	4.300	4.400	9	
+clickbench 100 files	8	q42	sqlasm	3.600	3.800	9	
+clickbench 100 files	8	q43	sqlasm	3.500	3.800	9	
+clickbench 100 files	16	q1	sqlasm	0.555	0.580	9	
+clickbench 100 files	16	q2	sqlasm	2.700	2.800	9	
+clickbench 100 files	16	q3	sqlasm	7.300	7.600	9	
+clickbench 100 files	16	q4	sqlasm	7.500	7.700	9	
+clickbench 100 files	16	q5	sqlasm	62.800	64.100	9	
+clickbench 100 files	16	q6	sqlasm	85.000	85.300	9	
+clickbench 100 files	16	q7	sqlasm	1.400	1.400	9	
+clickbench 100 files	16	q8	sqlasm	3.200	3.400	9	
+clickbench 100 files	16	q9	sqlasm	77.300	78.800	9	
+clickbench 100 files	16	q10	sqlasm	109.700	112.000	9	
+clickbench 100 files	16	q11	sqlasm	18.900	19.500	9	
+clickbench 100 files	16	q12	sqlasm	22.200	22.900	9	
+clickbench 100 files	16	q13	sqlasm	70.600	71.300	9	
+clickbench 100 files	16	q14	sqlasm	121.400	123.200	9	
+clickbench 100 files	16	q15	sqlasm	79.500	79.800	9	
+clickbench 100 files	16	q16	sqlasm	67.500	69.800	9	
+clickbench 100 files	16	q17	sqlasm	160.200	161.400	9	
+clickbench 100 files	16	q18	sqlasm	3.600	3.800	9	
+clickbench 100 files	16	q19	sqlasm	238.600	241.400	9	
+clickbench 100 files	16	q20	sqlasm	3.700	3.900	9	
+clickbench 100 files	16	q21	sqlasm	144.800	145.800	9	
+clickbench 100 files	16	q22	sqlasm	153.800	154.900	9	
+clickbench 100 files	16	q23	sqlasm	213.800	215.500	9	
+clickbench 100 files	16	q24	sqlasm	50.800	56.200	9	
+clickbench 100 files	16	q25	sqlasm	13.100	13.800	9	
+clickbench 100 files	16	q26	sqlasm	36.100	36.500	9	
+clickbench 100 files	16	q27	sqlasm	14.200	15.100	9	
+clickbench 100 files	16	q28	sqlasm	178.900	181.100	9	
+clickbench 100 files	16	q29	sqlasm	345.600	348.100	9	
+clickbench 100 files	16	q30	sqlasm	7.800	8.300	9	
+clickbench 100 files	16	q31	sqlasm	64.800	65.200	9	
+clickbench 100 files	16	q32	sqlasm	66.600	66.900	9	
+clickbench 100 files	16	q33	sqlasm	154.800	156.700	9	
+clickbench 100 files	16	q34	sqlasm	390.900	404.400	9	
+clickbench 100 files	16	q35	sqlasm	400.800	407.500	9	
+clickbench 100 files	16	q36	sqlasm	49.900	50.700	9	
+clickbench 100 files	16	q37	sqlasm	10.300	10.900	9	
+clickbench 100 files	16	q38	sqlasm	5.600	5.600	9	
+clickbench 100 files	16	q39	sqlasm	6.300	6.300	9	
+clickbench 100 files	16	q40	sqlasm	19.600	19.700	9	
+clickbench 100 files	16	q41	sqlasm	4.300	4.400	9	
+clickbench 100 files	16	q42	sqlasm	3.600	3.800	9	
+clickbench 100 files	16	q43	sqlasm	3.500	3.600	9	

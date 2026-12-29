@@ -26,7 +26,6 @@ mod best;
 mod building;
 mod by_row;
 mod check;
-mod choice;
 mod copies;
 mod ends;
 mod estimates;

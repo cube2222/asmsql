@@ -8,8 +8,8 @@
 //!
 //! If the numbers are evenly spaced, such as the minutes or days of a calendar, nothing has to be searched. Then the place is calculated.
 
-use super::{JoinOptions, choice::Choice, pyramid::{Pyramid, WIDTH, search_short}, table::StoredTable};
-use crate::{limit::{QueryMemory, Reservation}, sink::BATCH};
+use super::{JoinOptions, pyramid::{Pyramid, WIDTH, search_short}, table::StoredTable};
+use crate::{choice::Choice, limit::{QueryMemory, Reservation}, sink::BATCH};
 use std::{
     sync::{
         OnceLock,

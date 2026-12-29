@@ -7,8 +7,10 @@
 //!
 //! After that, each thread measures now and then whether its lookups are faster with the filter or without.
 
-use super::choice::Choice;
-use crate::limit::{QueryMemory, Reservation};
+use crate::{
+    choice::Choice,
+    limit::{QueryMemory, Reservation},
+};
 use compiler::filter_bits;
 use std::{
     sync::{

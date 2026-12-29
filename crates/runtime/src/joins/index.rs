@@ -11,12 +11,11 @@
 use super::{
     JoinOptions,
     building::{Building, List, prefix_sums},
-    choice::Choice,
     filter::KeyFilter,
     parts::Part,
     places::Places,
 };
-use crate::{Result, kernels::key_finder, limit::Reservation, sink::BATCH};
+use crate::{Result, choice::Choice, kernels::key_finder, limit::Reservation, sink::BATCH};
 use compiler::{KEYS_IN_BUCKET, KeyBucket, KeyFindFn, KeyFinder, KeyShape, KeyState, ROWS_PER_STEP};
 use std::{
     ptr::{null, null_mut},

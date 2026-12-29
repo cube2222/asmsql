@@ -3,7 +3,7 @@
 use super::{expression::{Scope, expression, literal_of, string}, intervals, types, unsupported};
 use crate::{
     Comparison, ConstantText, Expr, ExprKind, JsonFunction, ListFunction, Result, RowFunction, TextFunction, Type,
-    json_values::Form,
+    json_values::{Form, Shape, Step},
     lists::{Item, Joined, List, ListKind, ListRow, MOST_MADE, SplitItems, list_of, same_float},
 };
 use sqlparser::ast::{self, Subscript};
@@ -91,15 +91,20 @@ pub fn each_value(list: Expr, to: Type, calculate: &dyn Fn(Expr) -> Result<Expr>
 
 /// The values of an array in JSON. Everything else that isn't null is an error, or null if `or_null`.
 pub fn of_json(json: Expr, to: Type, or_null: bool) -> Result<Expr> {
-    let find = |form: Form, json: Expr| Expr::json(JsonFunction { path: [].into(), form }, json);
-    let is_array = JsonFunction { path: [].into(), form: Form::IsArray };
-    let is_array = if or_null { Expr::json_or_null(is_array, json.clone()) } else { Expr::json(is_array, json.clone()) };
-    let values = Expr::case_if_needed(is_array, find(Form::Values, json), Expr::null(Type::list(Type::Json)));
-    each_value(values, to, &|value| match to {
-        // Without its quotes.
-        Type::Text => Ok(find(Form::Text, value)),
-        _ => if or_null { types::try_cast(value, to) } else { types::cast(value, to) },
-    })
+    // As text, they have no quotes.
+    let form = if to == Type::Text { Form::Text } else { Form::Json };
+    let values = parts_of_json(json, Shape::Array, JsonFunction { path: [Step::Values(Shape::Array)].into(), form }, or_null);
+    if values.ty == Type::list(to) {
+        return Ok(values);
+    }
+    each_value(values, to, &|value| if or_null { types::try_cast(value, to) } else { types::cast(value, to) })
+}
+
+/// A list that a function makes from JSON. It's an error if that isn't null and doesn't have this shape, or null if `or_null`.
+pub fn parts_of_json(json: Expr, shape: Shape, function: JsonFunction, or_null: bool) -> Expr {
+    let (has_shape, ty) = (JsonFunction { path: [].into(), form: Form::Is(shape) }, function.ty());
+    let has_shape = if or_null { Expr::json_or_null(has_shape, json.clone()) } else { Expr::json(has_shape, json.clone()) };
+    Expr::case_if_needed(has_shape, Expr::json(function, json), Expr::null(ty))
 }
 
 // ---- As text ----
@@ -115,7 +120,7 @@ pub fn as_text(list: Expr) -> Result<Expr> {
     Ok(joined(texts, Joined { separator: ConstantText::new(b", "), null: Some(ConstantText::new(b"NULL")), in_brackets: true }))
 }
 
-fn joined(texts: Expr, joined: Joined) -> Expr {
+pub fn joined(texts: Expr, joined: Joined) -> Expr {
     of_list(ListKind::Joined(joined), texts)
 }
 
@@ -196,7 +201,7 @@ fn values_made(list: &Expr) -> Option<&[Expr]> {
 }
 
 /// The value at a place, or null.
-fn item(list: Expr, place: Expr) -> Expr {
+pub fn item(list: Expr, place: Expr) -> Expr {
     let of = values_of(list.ty).expect("it's a list");
     if let (Some(values), Some(place)) = (values_made(&list), types::constant(&place)) {
         let number = if place > 0 { place - 1 } else { values.len() as i64 + place };

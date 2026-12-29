@@ -273,6 +273,8 @@ fn lists_and_texts() {
         let views = Views::new(&texts, &mut random);
         check(&TextFunction::List(ListFunction { of: Type::Text, kind: ListKind::SplitItems(split) }), &texts, &views, round % 5 == 0, |_| true);
         check(&TextFunction::Quote, &texts, &views, round % 5 == 0, |_| true);
+        let texts: Vec<Vec<u8>> = texts.into_iter().map(|text| [&text[..], &[random.below(40) as u8][..random.below(2)], &text[..text.len() / 2]].concat()).collect();
+        check(&TextFunction::JsonString, &texts, &Views::new(&texts, &mut random), round % 5 == 0, |_| true);
     }
     let split = |text: &str, separator: Option<&str>, null: Option<&str>| {
         let split = SplitItems { separator: separator.map(constant_text), null: null.map(constant_text) };

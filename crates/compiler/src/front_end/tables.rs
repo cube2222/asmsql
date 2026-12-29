@@ -13,7 +13,7 @@
 
 use super::{
     Body, Columns, Output, conjuncts, has_subquery,
-    expression::{NoColumns, Results, Scope, aliased, is_aggregate, is_grouping, passes},
+    expression::{NoColumns, Results, Scope, aliased, is_aggregate, is_grouping, makes_json, passes},
     level::Level,
     numbers::{Unnests, values_of},
     outside::{self, is_name, names, seen_from_outside},
@@ -133,6 +133,11 @@ impl<'a> FromClause<'a> {
         Ok(all.unwrap_or(Tables::unnamed(inner([], None))))
     }
 
+    /// Its table, if there's only one.
+    fn only_source(&self) -> Option<&Source<'a>> {
+        if let [Joined { first, joins, .. }] = &self.parts[..] && joins.is_empty() { Some(first) } else { None }
+    }
+
     /// Whether one of its tables has this name.
     pub fn has_table(&self, name: &str) -> bool {
         self.parts.iter().any(|part| part.has_table(name))
@@ -228,6 +233,10 @@ impl<'a> Joined<'a> {
                 Error::UnknownColumn(_) if before.is_some() => Error::Unsupported("`RIGHT JOIN` or `FULL JOIN` after something that uses the tables before it".into()),
                 error => error,
             })?,
+            (None, Some(left)) if let Some(lateral) = self.first.calculated(left, false, inputs, around)? => {
+                before = None;
+                lateral.joined(false, inputs)
+            }
             (None, Some(left)) if let Some(lateral) = self.first.lateral(left, &[], inputs, around, [is_inner, true])? => {
                 before = None;
                 lateral.joined(false, inputs)
@@ -402,9 +411,19 @@ impl<'a> Join<'a> {
     /// Joins its table with those before it. `before` are the ones before these in `FROM`, which it can take as well.
     fn with_tables(&self, before: &mut Option<Tables>, all: Tables, inputs: &mut Inputs, around: Around, is_inner: bool) -> Result<Tables> {
         let left = before.iter().cloned().chain([all.clone()]).reduce(Tables::with).expect("there's at least one");
-        if self.keeps_rows() && let Some(Lateral { left, right, .. }) = self.table.unnested(&left, true, inputs, around)? {
+        if self.keeps_rows() {
+            let found = match self.table.unnested(&left, true, inputs, around)? {
+                Some(found) => Some(found),
+                None => self.table.calculated(&left, true, inputs, around)?,
+            };
+            if let Some(Lateral { left, right, .. }) = found {
+                *before = None;
+                return Ok(left.with(right));
+            }
+        }
+        if self.kind.is_none() && let Some(Lateral { left, right, on, .. }) = self.table.calculated(&left, false, inputs, around)? {
             *before = None;
-            return Ok(left.with(right));
+            return self.resolve(before, left, right, on, inputs, around);
         }
         // The rows of an inner join have to pass its own condition as well.
         let filters = if let (None, JoinConstraint::On(on)) = (&self.kind, self.condition) { conjuncts(on) } else { vec![] };
@@ -977,15 +996,46 @@ impl<'a> Source<'a> {
         Ok(Some(Lateral { left: Tables { tree, ..left.clone() }, right: self.named(columns_with(names, columns), JoinTree::default())?, on: None, best: None }))
     }
 
+    /// A subquery that only calculates something for each value of a list of these tables, or leaves some of them out:
+    ///
+    /// ```text
+    /// FROM t, LATERAL (SELECT i->>'sku' AS sku FROM unnest(t.items) AS u (i) WHERE i->>'n' <> '0') AS x
+    /// ```
+    ///
+    /// That's `unnest` itself with other columns. Joining the rows with the subquery's would take several times as long. `None` if it's anything else, and also if a name isn't
+    /// clear without knowing where the subquery starts.
+    fn calculated(&self, left: &Tables, keeps_rows: bool, inputs: &mut Inputs, around: Around) -> Result<Option<Lateral>> {
+        let SourceKind::Subquery { body, is_named: false, .. } = &self.of else { return Ok(None) };
+        let Some(clauses) = body.about_rows().filter(|clauses| !clauses.has_subqueries()) else { return Ok(None) };
+        let Some(source @ Source { of: SourceKind::Unnest(_), name: TableName::Alias(name), .. }) = clauses.from.only_source() else { return Ok(None) };
+        let conditions = clauses.conditions();
+        let is_same_level = left.tree.tables().len() == inputs.count_tables() && !left.tables.iter().any(|table| table.name.is(name));
+        if around.context.is_looking() || around.context.has_columns || !is_same_level || keeps_rows && !conditions.is_empty() {
+            return Ok(None);
+        }
+        let mut own = inputs.clone();
+        let Ok(Some(Lateral { left, right: values, .. })) = source.unnested(left, keeps_rows, &mut own, around) else { return Ok(None) };
+        let both = left.clone().with(values.clone());
+        let Ok(on) = conditions.iter().map(|condition| passes(condition, &mut clauses.scope(&both, around))).collect::<Result<Vec<Expr>>>() else { return Ok(None) };
+        let Ok(columns) = clauses.columns_over(&values, &both, around) else { return Ok(None) };
+        // Without a value, there's no row of the subquery, so all of its columns have to be null.
+        let of_values: BTreeSet<usize> = values.tables.iter().flat_map(|table| &table.columns.supported).flat_map(|column| column.expr.column_numbers()).collect();
+        if keeps_rows && columns.supported.iter().any(|column| column.expr.strict_columns().is_disjoint(&of_values)) {
+            return Ok(None);
+        }
+        *inputs = own;
+        Ok(Some(Lateral { left, right: self.named(columns, JoinTree::default())?, on: on.into_iter().reduce(types::and), best: None }))
+    }
+
     fn names_of(&self, unnest: &Unnest) -> Vec<String> {
         unnest.names(if let (TableName::Alias(name), true) = (&self.name, self.columns.is_empty()) { Some(name) } else { None })
     }
 
     /// Gives the columns their names in the query.
     fn named(&self, mut columns: Columns, tree: JoinTree) -> Result<Tables> {
-        // As in DuckDB, `range` is a column of `range(5) AS t` as well.
-        if let SourceKind::Unnest(Unnest { function: Some(function), .. }) = self.of && let Some(first) = columns.supported.first() && first.name != function {
-            columns.hidden.push(Output { name: function.into(), ..first.clone() });
+        if let (SourceKind::Unnest(unnest), TableName::Alias(name)) = (&self.of, &self.name) && let Some(first) = columns.supported.first() {
+            let others = unnest.other_names(name).into_iter().filter(|name| *name != first.name).map(|name| Output { name: name.into(), ..first.clone() });
+            columns.hidden.extend(others);
         }
         if let (Some(name), Some(column)) = (self.columns.first(), columns.unsupported.first()) {
             return unsupported(format!("`{name}` and so on as names for columns, because of `{}`, {}", column.name, column.reason));
@@ -1408,6 +1458,10 @@ impl<'a> Scope<'a> for TableScope<'a> {
         Ok(Columns { supported: supported.collect(), unsupported: unsupported.collect(), hidden: vec![] })
     }
 
+    fn row(&self, name: &Ident) -> Option<Columns> {
+        if let Err(Error::UnknownColumn(_)) = self.named(name) { self.all(&Star::of_table(name)).ok() } else { None }
+    }
+
     fn results(&mut self) -> Option<&mut Results<'a>> {
         Some(&mut self.results)
     }
@@ -1465,7 +1519,9 @@ impl<'a> TableScope<'a> {
     /// mustn't need anything from here either.
     pub fn check_place(&self, aggregate: &ast::Function) -> Result<()> {
         let whole = ast::Expr::Function(aggregate.clone());
-        let are_outer = |names: &[ast::Expr]| !names.is_empty() && names.iter().all(|name| self.is_outer(name));
+        // Such as `json_agg(t)`.
+        let is_row = |name: &ast::Expr| makes_json(aggregate) && matches!(name, ast::Expr::Identifier(name) if self.row(name).is_some());
+        let are_outer = |names: &[ast::Expr]| !names.is_empty() && names.iter().all(|name| self.is_outer(name) && !is_row(name));
         if !are_outer(&names(&whole)) {
             return Ok(());
         }

@@ -8,17 +8,23 @@
 //!          ^    ^          ^       ^^^^           the key `y`, its object, the key `list`, and its first value
 //! ```
 //!
-//! `find.rs` has the kernel, `check.rs` the one that checks whether a text is JSON at all, and `parse.rs` simple versions of both.
+//! A path can also lead to several values, such as `$.y.list[*]`. Then the result is a [list](crate::lists) of them.
+//!
+//! `find.rs` has the kernel, `collect.rs` what it does for several values, `check.rs` the one that checks whether a text is JSON at all, and `parse.rs` simple versions of both.
 
 mod check;
+mod collect;
+mod contains;
 mod convert;
 mod find;
 mod parse;
+pub mod string;
 
 use super::{Text, TextWork, WorkSize};
 use crate::{Type, lines::Converter};
 use std::{fmt, ops::Range, sync::Arc};
 pub use check::kernel as check_kernel;
+pub use contains::Contains;
 pub use find::{InLine, MOST_TOGETHER, kernel as find_kernel};
 pub use parse::is_valid;
 
@@ -29,12 +35,38 @@ pub enum Step {
     Key(Arc<str>),
     /// The value at this place in an array. The first one is 0, and the last one -1.
     Position(i64),
+    /// All values in it, if it has this shape. Otherwise, there are none.
+    Values(Shape),
+    /// The value itself and everything in it. What's less deep comes first, as in DuckDB.
+    Everything,
+}
+
+impl Step {
+    /// Whether it can lead to any number of values.
+    fn is_several(&self) -> bool {
+        matches!(self, Step::Values(_) | Step::Everything)
+    }
+}
+
+/// What has other values in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Shape {
+    Array,
+    Object,
+    Either,
+}
+
+impl Shape {
+    /// Whether this is the first byte of such a value.
+    fn starts_with(self, byte: u8) -> bool {
+        byte == b'[' && self != Shape::Object || byte == b'{' && self != Shape::Array
+    }
 }
 
 /// The most that a position can be.
 const MOST: i64 = 1 << 40;
 
-/// What a value becomes.
+/// What a value becomes. If there are several, it's a list of these, which can only be the first two.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Form {
     /// The same text as in the original, without spaces around it.
@@ -47,14 +79,15 @@ pub enum Form {
     /// The whole number that a value is, however it's written, as `BIGINT`. All others are as if there was no value, and so are those with a
     /// fraction, so this never fails. It's for comparing large numbers, which a float would round.
     Whole,
-    /// The name of its type.
+    /// The name of its type in DuckDB, and in PostgreSQL, where all numbers have the same one.
     Kind,
+    PlainKind,
     /// How many values an array has, and 0 for everything else.
     Length,
-    /// Whether it's an array. Null is as if there was no value, and for everything else, there's an error as for a cast.
-    IsArray,
-    /// The values of an array as a list, each of them as it's written. Everything else is as if there was no value.
-    Values,
+    /// Whether it has this shape. Null is as if there was no value, and for everything else, there's an error as for a cast.
+    Is(Shape),
+    /// The keys of an object as a list. For an array, it's the places of the values if arrays count, and everything else has none.
+    Keys(Shape),
 }
 
 /// What a function makes of a text.
@@ -90,14 +123,25 @@ const LONGEST_NAME: usize = 8;
 
 impl JsonFunction {
     pub fn ty(&self) -> Type {
-        match self.form {
+        let ty = match self.form {
             Form::Json => Type::Json,
-            Form::Text | Form::Kind => Type::Text,
+            Form::Text | Form::Kind | Form::PlainKind => Type::Text,
             Form::Cast(ty) => ty,
             Form::Whole | Form::Length => Type::Int64,
-            Form::IsArray => Type::Boolean,
-            Form::Values => Type::list(Type::Json),
-        }
+            Form::Is(_) => Type::Boolean,
+            Form::Keys(_) => Type::list(Type::Text),
+        };
+        if self.has_several() { Type::list(ty) } else { ty }
+    }
+
+    /// Whether the path can lead to several values. Then the result is a list, also if there are none.
+    pub fn has_several(&self) -> bool {
+        self.path.iter().any(Step::is_several)
+    }
+
+    /// Whether it makes a list, for which it needs a kernel of its own.
+    pub fn makes_list(&self) -> bool {
+        matches!(self.ty(), Type::List(_))
     }
 
     /// Applies another function to the result of this one, which has to be JSON.
@@ -113,8 +157,8 @@ impl JsonFunction {
 
     pub fn work_size(&self, lens: impl Iterator<Item = usize>) -> WorkSize {
         match self.form {
-            Form::Cast(_) | Form::IsArray => super::parse::work_size(lens, true, super::parse::AROUND),
-            Form::Values => WorkSize { strings: lens.map(find::longest_list).sum::<usize>() + SLACK, ..WorkSize::default() },
+            _ if self.makes_list() => collect::work_size(self, lens),
+            Form::Cast(_) | Form::Is(_) => super::parse::work_size(lens, true, super::parse::AROUND),
             // What an escaped character stands for never takes more bytes, but there are names that take more than a number.
             _ => WorkSize { strings: lens.map(|len| len.max(LONGEST_NAME)).sum::<usize>() + SLACK, ..WorkSize::default() },
         }
@@ -187,10 +231,14 @@ impl JsonFunction {
     /// What comes after the JSON, such as `->'a'->>0`.
     pub fn path_in_sql(&self) -> String {
         let step = |(number, step): (usize, &Step)| {
-            let arrow = if number + 1 == self.path.len() && self.form != Form::Json { "->>" } else { "->" };
+            let is_text = matches!(self.form, Form::Text | Form::Cast(_));
+            let arrow = if number + 1 == self.path.len() && is_text { "->>" } else { "->" };
             match step {
                 Step::Key(key) => format!("{arrow}'{key}'"),
                 Step::Position(position) => format!("{arrow}{position}"),
+                Step::Values(Shape::Array) => format!("{arrow}'$[*]'"),
+                Step::Values(_) => format!("{arrow}'$.*'"),
+                Step::Everything => format!("{arrow}'$..'"),
             }
         };
         self.path.iter().enumerate().map(step).collect()
@@ -203,16 +251,41 @@ impl fmt::Debug for JsonFunction {
         self.path.iter().try_for_each(|step| match step {
             Step::Key(key) => write!(f, ".{key:?}"),
             Step::Position(position) => write!(f, "[{position}]"),
+            Step::Values(shape) => write!(f, "[* of {shape:?}]"),
+            Step::Everything => write!(f, ".."),
         })
     }
 }
 
-/// Reads a path such as `$.a."b c"[0][-1]`. As in DuckDB, `[#-1]` is the same as `[-1]`. The error says what's wrong with it.
+/// Reads a path such as `$.a."b c"[0][-1]`. As in DuckDB, `[#-1]` is the same as `[-1]`, and these stand for several values:
+///
+/// ```text
+/// $[*]  $.*        all values of an array, and of an object
+/// $..a  $..[0]     the same as $.a or $[0], but for the value and everything in it
+/// $..*  $.**       everything in it
+/// ```
+///
+/// The error says what's wrong with it.
 pub fn path(text: &str) -> Result<Vec<Step>, String> {
     let mut rest = text.strip_prefix('$').ok_or("it doesn't start with `$`")?;
     let mut steps = vec![];
     while !rest.is_empty() {
-        if let Some(key) = rest.strip_prefix('.') {
+        if let Some(after) = rest.strip_prefix("..*").or_else(|| rest.strip_prefix(".**")) {
+            // Before another step, the value itself counts as well.
+            steps.push(Step::Everything);
+            steps.extend(after.is_empty().then_some(Step::Values(Shape::Either)));
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("..").filter(|after| !after.is_empty() && !after.starts_with('.')) {
+            steps.push(Step::Everything);
+            // A key only has a single point in front of it.
+            rest = if after.starts_with('[') { after } else { &rest[1..] };
+        } else if let Some(after) = rest.strip_prefix(".*").filter(|after| after.is_empty() || after.starts_with(['.', '['])) {
+            steps.push(Step::Values(Shape::Object));
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("[*]") {
+            steps.push(Step::Values(Shape::Array));
+            rest = after;
+        } else if let Some(key) = rest.strip_prefix('.') {
             let (key, after) = if let Some(quoted) = key.strip_prefix('"') {
                 quoted_key(quoted).ok_or("a key has no closing quote")?
             } else {
@@ -221,15 +294,11 @@ pub fn path(text: &str) -> Result<Vec<Step>, String> {
             };
             match &key[..] {
                 "" if !rest.starts_with(".\"") => return Err("a key is missing after `.`".into()),
-                "*" | "**" if !rest.starts_with(".\"") => return Err("`*` stands for several values, which isn't supported yet".into()),
                 _ => steps.push(Step::Key(key.into())),
             }
             rest = after;
         } else if let Some(position) = rest.strip_prefix('[') {
             let (position, after) = position.split_once(']').ok_or("`]` is missing")?;
-            if position == "*" {
-                return Err("`*` stands for several values, which isn't supported yet".into());
-            }
             // The number of values is `#`, so there's only something at a place before that.
             let number = position.strip_prefix('#').filter(|number| number.starts_with('-')).unwrap_or(position);
             steps.push(self::position(number.parse().map_err(|_| format!("`{position}` isn't a position"))?));
@@ -259,25 +328,6 @@ fn quoted_key(text: &str) -> Option<(String, &str)> {
     None
 }
 
-/// How a key is usually written in JSON, without its quotes.
-fn written(key: &str) -> Vec<u8> {
-    let mut written = String::new();
-    for char in key.chars() {
-        match char {
-            '"' => written.push_str("\\\""),
-            '\\' => written.push_str("\\\\"),
-            '\n' => written.push_str("\\n"),
-            '\r' => written.push_str("\\r"),
-            '\t' => written.push_str("\\t"),
-            '\u{8}' => written.push_str("\\b"),
-            '\u{c}' => written.push_str("\\f"),
-            ..' ' => written.push_str(&format!("\\u{:04x}", char as u32)),
-            _ => written.push(char),
-        }
-    }
-    written.into_bytes()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -294,10 +344,17 @@ mod tests {
             (r#"$."".x"#, vec![key(""), key("x")]),
             (r#"$."*""#, vec![key("*")]),
             ("$[9223372036854775807]", vec![Step::Position(MOST)]),
+            ("$.a[*].b", vec![key("a"), Step::Values(Shape::Array), key("b")]),
+            ("$.*[0].a*", vec![Step::Values(Shape::Object), Step::Position(0), key("a*")]),
+            ("$..a", vec![Step::Everything, key("a")]),
+            (r#"$.a.."b c"[*]"#, vec![key("a"), Step::Everything, key("b c"), Step::Values(Shape::Array)]),
+            ("$..[-1]", vec![Step::Everything, Step::Position(-1)]),
+            ("$..*", vec![Step::Everything, Step::Values(Shape::Either)]),
+            ("$.**.a", vec![Step::Everything, key("a")]),
         ] {
             assert_eq!(path(text), Ok(steps), "{text}");
         }
-        for text in ["", "a", "$a", "$.", "$..a", "$.a.", "$[", "$[a]", "$[]", "$[#]", "$[0", "$[0]x", "$.*", "$[*]", r#"$."a"#, "$[\"a\"]"] {
+        for text in ["", "a", "$a", "$.", "$..", "$...a", "$.a.", "$[", "$[a]", "$[]", "$[#]", "$[0", "$[0]x", "$[**]", r#"$."a"#, "$[\"a\"]"] {
             assert!(path(text).is_err(), "{text}");
         }
     }

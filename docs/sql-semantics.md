@@ -375,6 +375,29 @@ DataFusion has no JSON type.
 | `2.5::INTEGER` | **3** | 2 | 2 |
 | `"7"` and `true` as numbers | Error | 7, 1 | 7, 1 |
 | JSON next to text in `CASE` | Error if it isn't JSON | JSON | Text |
+| Rows from `items`, if that's an object or a number | Error, with `json_array_elements` | Error, with `unnest(items::JSON[])` | Error, with both |
+| The same if it's `null` in JSON | Error | No rows | No rows |
+| `json_each` of an array | Error | The keys are the places, from 0 | Like DuckDB |
+| `json_each` of a number, or of `null` in JSON | Error | A row without a key | Error, no rows |
+| `n->'$.a[*].b'` | **Null, because it's a key.** `jsonb_path_query` has rows | A list | A list |
+| `json_exists` with such a path | True or false | A list with `true` for each value | True or false |
+| `json_typeof(n)`, `json_type(n)` | `number`, - | -, `UBIGINT` | Both |
+| `json_value(n, '$.a')` of a string | Without quotes | With quotes | Without quotes |
+| `to_json(1.50)` | 1.50 | 1.5 | 1.50 |
+| `to_json` of a timestamp | With a `T` | With a space | With a space |
+| `to_json` of `NaN` and infinity | The strings `"NaN"` and `"Infinity"` | `NaN` and `Infinity`, which isn't JSON | `null`, as in JavaScript |
+| JSON next to JSON with `\|\|` | Merges both, for `jsonb` | Puts the texts together | Error |
+| `json_extract(n, '/a/0')` | - | JSON Pointer, so the same as `$.a[0]` | Like DuckDB |
+| `n->'/a'` | The key `/a` | JSON Pointer | Like PostgreSQL |
+| `n @> '{"a": 1}'` | Whether it has at least that at the top | -, and `json_contains` also looks further inside | Both |
+| `'1'::jsonb = '1.0'::jsonb` | True, because it reads the numbers. Keys are sorted, and only the last one of each stays | -, no `jsonb` | **False:** `jsonb` is another name for `json`, and stays as it's written |
+| `JSON_TABLE` with `ERROR ON ERROR`, nested columns, or paths with conditions | Works | - | Error |
+| `to_json(t)` for a table `t` | An object with all columns | The same | The same |
+| `json_object('a', 1)` | Error, it's `json_build_object` | An object | An object, with both names |
+| `json_object('{a,b}', '{1,2}')` | **`{"a": "1", "b": "2"}`** | `{"{a,b}":"{1,2}"}` | Like DuckDB |
+| `json_array(1, NULL)` | **`[1]`,** and `[1, null]` with `json_build_array` | `[1,null]` | Like DuckDB, with both names |
+| The same key twice in `json_object` | Stays twice, but `jsonb` keeps the last one | Stays twice | Stays twice |
+| Null as a key in `json_object` | Error | Error | Error |
 
 ## Lists
 

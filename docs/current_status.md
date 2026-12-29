@@ -16,7 +16,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 The machine has 8 cores and 32 GB since 2026-12-28.
 
-**Running now:** [`COPY TO`](workdocs/copy-to.md) (step 12), [unsigned integers](workdocs/unsigned-integers.md) and kernels for [large decimals](workdocs/large-decimals.md) (step 11), and [JSON](workdocs/json-arrays.md), the last part of step 10.
+**Running now:** [`COPY TO`](workdocs/copy-to.md) (step 12), [unsigned integers](workdocs/unsigned-integers.md) and kernels for [large decimals](workdocs/large-decimals.md) (step 11), and the last gaps for JSON (step 10). After that come [more kinds of files](workdocs/more-files.md).
 
 **Features come first again.** (Kuba, 2026-12-29) What failed or was far too slow in Kuba's benchmark on 32 cores, with TPC-H and TPC-DS at scale factor 100, is done. What's left of it is only about speed, and waits for step 13. The next run is on 2026-12-29 at about 21:30 UTC or later.
 
@@ -59,7 +59,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
     - Aggregates are done: `arg_max`, `first`, `bool_and`, quantiles, `mode`, `corr`, bits and approximate counts, and "the latest row for each customer" with `row_number() = 1` or `DISTINCT ON` is a grouping now. Rare ones are left, such as `histogram`, `skewness`, `approx_top_k`, and quantiles in sliding frames.
     - Conveniences are done: names from the same `SELECT`, `SELECT * EXCLUDE`, `COLUMNS`, `GROUP BY ALL`, `generate_series`, `filename`, several statements in one call, views, `DESCRIBE`, and `EXPLAIN` in words.
     - Joins by time are done: as-of joins, periods that overlap, and totals for each point in time, such as how many sessions were active in each minute. All of them also work by text. In our measurements, most took between a quarter and a fiftieth of DuckDB's CPU time. They're in our benchmark as `periods`. What's left is in the [notes on joins](research/20261228-joins-and-subqueries.md).
-    - [JSON](workdocs/json-arrays.md): `unnest` for arrays, paths with wildcards, and making JSON. Being built.
+    - JSON: `unnest` for arrays, paths with wildcards, making JSON, whole rows, and what people from PostgreSQL write, such as `jsonb_to_recordset` and `@>`. Being built: changing values, and `ARRAY(SELECT ...)`. Reading each array [only once](workdocs/json-arrays.md) waits for step 13.
 11. **The missing types:** first [unsigned integers](workdocs/unsigned-integers.md) (Kuba), which `hash` returns in DuckDB as well, then the [rest of the large decimals](workdocs/large-decimals.md), which are kernels for calculations with them, and Parquet columns with more than 18 digits, then [`STRUCT` and `MAP`](workdocs/struct-and-map.md), and functions with functions in them, such as `list_transform`.
 
     **Then look for more differences where all other engines agree, and we do something else,** and fix them. (Kuba) Decimals with more than 18 digits are one that we only found through a benchmark. In [our notes](sql-semantics.md), there are only five others, where we just support more. So it's about what nobody has tried yet:
@@ -72,6 +72,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
     - [More kinds of files](workdocs/more-files.md): compressed CSV and JSON, folders such as `year=2024/`, JSON files with one large array, and planning queries over many S3 files with only a few of them, so that a `LIMIT` starts right away.
 13. **Faster and larger:**
     - First profile a few queries in DuckDB, DataFusion and ours, to know where our lead comes from and what's left. One of them is how many sessions are active in each minute, where DuckDB took 2,305 ms and we 267, before joins with two inequalities got faster. It's in `local/experiments/asof/queries.sql`. (Kuba)
+    - [Reading each array in JSON only once](workdocs/json-arrays.md), which takes up to two thirds of the time today.
     - [Several threads for one row group](workdocs/parts-of-row-groups.md), for queries that find few rows.
     - Find out why grouping many different values hardly gets faster from 16 to 32 cores.
     - Run independent parts of a statement at the same time. The planner can already hand out several, but `run_program` in `runtime/src/program.rs` runs one after the other. First measure how often threads have nothing to do because of that.

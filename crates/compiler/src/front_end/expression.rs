@@ -1,8 +1,8 @@
 //! Turns expressions in SQL into typed ones.
 
-use super::{Columns, Output, best_rows::{self, Which}, days, grouping::Keys, intervals, json, level::Level, lists, outside::is_name, pairs, quantiles::{self, Quantiles}, series::Series, sort_key, star::Star, subqueries::{self, Around}, tables::TableScope, types, unnest, unsupported, windows, zones};
+use super::{Columns, Output, best_rows::{self, Which}, days, grouping::Keys, intervals, json, level::Level, lists, making_json, outside::is_name, pairs, quantiles::{self, Quantiles}, series::Series, sort_key, star::Star, subqueries::{self, Around}, tables::TableScope, types, unnest, unsupported, windows, zones};
 use crate::{
-    Aggregate, Arithmetic, CalculatedLike, CalculatedRegex, Case, Comparison, ConstantText, Error, Expr, ExprKind, FloatFunction, Regex, Result, RowFunction, SortKey, Spread, TextFunction, TextOfRows, Trim, Type, json_values::Form, parse_text,
+    Aggregate, Arithmetic, CalculatedLike, CalculatedRegex, Case, Comparison, ConstantText, Error, Expr, ExprKind, FloatFunction, Regex, Result, RowFunction, SortKey, Spread, TextFunction, TextOfRows, Trim, Type, json_values::{Form, Shape}, parse_text,
     text::cannot_convert,
 };
 use sqlparser::ast::{
@@ -22,6 +22,11 @@ pub trait Scope<'a> {
     /// What `*` stands for. Columns that it replaces are still there.
     fn all(&self, _star: &Star) -> Result<Columns> {
         unsupported("`*` without a table")
+    }
+
+    /// All columns of a table that is called this, if no column is.
+    fn row(&self, _name: &Ident) -> Option<Columns> {
+        None
     }
 
     /// The items of the same `SELECT` whose names it can use.
@@ -341,6 +346,10 @@ fn any_expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
             subqueries::value(expr, scope)
         }
         ast::Expr::IsNull(value) => Ok(expression(value, scope)?.is_null()),
+        ast::Expr::IsJson { expr: value, kind, unique_keys: None | Some(ast::JsonKeyUniqueness::WithoutUniqueKeys), negated } => {
+            let is_json = json::is_json(expr, value, *kind, scope)?;
+            Ok(if *negated { is_json.negated() } else { is_json })
+        }
         ast::Expr::IsNotNull(value) => Ok(not(expression(value, scope)?.is_null())),
         ast::Expr::IsTrue(value) => Ok(certain(decided(value, true, scope)?)),
         ast::Expr::IsNotTrue(value) => Ok(not(certain(decided(value, true, scope)?))),
@@ -378,6 +387,12 @@ fn binary(expr: &ast::Expr, left: &ast::Expr, op: &BinaryOperator, right: &ast::
     let op = match op {
         BinaryOperator::Arrow => return json::access(expr, left, right, Form::Json, scope),
         BinaryOperator::LongArrow => return json::access(expr, left, right, Form::Text, scope),
+        BinaryOperator::HashArrow => return json::at_keys(expr, left, std::slice::from_ref(right), Form::Json, scope),
+        BinaryOperator::HashLongArrow => return json::at_keys(expr, left, std::slice::from_ref(right), Form::Text, scope),
+        BinaryOperator::AtArrow => return json::contains_at_top(expr, left, right, scope),
+        BinaryOperator::ArrowAt => return json::contains_at_top(expr, right, left, scope),
+        BinaryOperator::Question | BinaryOperator::QuestionPipe => return json::has_keys(expr, left, right, false, scope),
+        BinaryOperator::QuestionAnd => return json::has_keys(expr, left, right, true, scope),
         BinaryOperator::DuckIntegerDivide => return arithmetic(Arithmetic::Divide),
         BinaryOperator::Modulo => return arithmetic(Arithmetic::Remainder),
         // The parser has another name for `^`.
@@ -387,6 +402,9 @@ fn binary(expr: &ast::Expr, left: &ast::Expr, op: &BinaryOperator, right: &ast::
         BinaryOperator::StringConcat => {
             let sides = [expression(left, scope)?, expression(right, scope)?];
             let is_list = sides.iter().any(|side| lists::values_of(side.ty).is_some());
+            if sides.iter().all(|side| side.ty == Type::Json) {
+                return unsupported(format!("`{expr}`, because it merges both in PostgreSQL, and puts their texts together in DuckDB. For the second one, cast them to `VARCHAR`"));
+            }
             let [first, second] = sides;
             return match is_list {
                 false => types::concat(vec![first, second]),
@@ -464,12 +482,16 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
         return windows::value(expr, scope);
     }
     let name = function.name.to_string().to_lowercase();
-    if name == "unnest" {
+    if unnest::is_unnest(expr) {
         return unnest::value(expr, scope);
     }
     // Some come without brackets.
     let is_only_name = matches!(function.args, FunctionArguments::None);
-    let arguments: Vec<ast::Expr> = if is_only_name { vec![] } else { unnamed_arguments(expr, function)?.into_iter().cloned().collect() };
+    let arguments: Vec<ast::Expr> = match &name[..] {
+        _ if is_only_name => vec![],
+        "json_object" if let Some(arguments) = making_json::with_keys(function) => arguments,
+        _ => unnamed_arguments(expr, function)?.into_iter().cloned().collect(),
+    };
     match (&name[..], &arguments[..]) {
         ("btrim" | "ltrim" | "rtrim", [text, characters @ ..]) if characters.len() <= 1 => trim(expr, text, characters.first(), [name != "rtrim", name != "ltrim"], scope),
         ("initcap", [text]) => of_text(expr, TextFunction::Capitalize, text, scope),
@@ -591,12 +613,20 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
             let (Some(group), Some([options])) = (group.and_then(|group| usize::try_from(group).ok()), strings(options)) else { return unsupported(expr) };
             of_regex(expr, value, &[pattern], CalculatedRegex::extract(group, &options), scope)
         }
+        ("to_json" | "to_jsonb" | "row_to_json" | "json_quote" | "array_to_json", [value]) => making_json::to_json(making_json::value(value, scope)?),
+        ("json_object" | "json_build_object" | "jsonb_build_object", _) => making_json::object(expr, &arguments, scope),
+        ("json_array" | "json_build_array" | "jsonb_build_array", _) => making_json::array(&arguments, scope),
         ("json_type", _) => json::function(expr, Form::Kind, &arguments, scope),
         ("json_array_length", _) => json::function(expr, Form::Length, &arguments, scope),
+        ("json_keys", _) => json::function(expr, Form::Keys(Shape::Object), &arguments, scope),
         ("json_exists", [value, path]) => json::exists(expr, value, path, scope),
         ("json_valid", [value]) => json::is_valid(expr, value, scope),
-        ("json_extract" | "json_extract_path", [value, path]) => json::access(expr, value, path, Form::Json, scope),
-        ("json_extract_string" | "json_extract_path_text", [value, path]) => json::access(expr, value, path, Form::Text, scope),
+        ("json_contains", [value, wanted]) => json::contains(expr, value, wanted, scope),
+        ("json_value", [value, path]) => json::simple_value(expr, value, path, scope),
+        ("json_query", [value, path]) => json::access(expr, value, path, Form::Json, scope),
+        ("json_extract", [value, path]) => json::access(expr, value, path, Form::Json, scope),
+        ("json_extract_string", [value, path]) => json::access(expr, value, path, Form::Text, scope),
+        _ if let Some(function) = name.strip_prefix("jsonb_").or_else(|| name.strip_prefix("json_")) && let Some(result) = json::of_postgres(expr, function, &arguments, scope) => result,
         ("abs", [value]) => types::absolute(expression(value, scope)?),
         ("round", [value]) => types::rounded(expression(value, scope)?, 0),
         ("round", [value, digits]) if let Some(digits) = integer(digits).and_then(|digits| i32::try_from(digits).ok()) => types::rounded(expression(value, scope)?, digits),
@@ -1022,7 +1052,8 @@ fn sql_type(ty: &DataType, scope: &dyn Scope) -> Result<Type> {
         // As in DuckDB, strings can have any length, even if the type has one.
         DataType::Varchar(_) | DataType::CharacterVarying(_) | DataType::CharVarying(_) | DataType::Char(_) | DataType::Character(_) => Ok(Type::Text),
         DataType::Text | DataType::String(_) => Ok(Type::Text),
-        DataType::JSON => Ok(Type::Json),
+        // PostgreSQL has a type of its own that's faster to read. Here, both are the same.
+        DataType::JSON | DataType::JSONB => Ok(Type::Json),
         DataType::Interval { fields: None, precision: None } => Ok(intervals::PARTS),
         DataType::Time(None | Some(6), TimezoneInfo::None | TimezoneInfo::WithoutTimeZone) => Ok(Type::Time),
         DataType::Time(Some(9), TimezoneInfo::None | TimezoneInfo::WithoutTimeZone) => Ok(Type::TimeNs),
@@ -1064,7 +1095,7 @@ pub fn is_count(function: &ast::Function) -> bool {
 /// Not if it's a window function, which has a value for each row.
 pub fn is_aggregate(function: &ast::Function) -> bool {
     let name = function.name.to_string().to_lowercase();
-    let is_known = ["sum", "avg", "min", "max", "string_agg", "array_agg", "list", "bool_and", "every", "bool_or", "bit_and", "bit_or", "bit_xor", "product"].contains(&&name[..]);
+    let is_known = ["sum", "avg", "min", "max", "string_agg", "array_agg", "list", "json_group_array", "json_agg", "jsonb_agg", "json_group_object", "json_object_agg", "jsonb_object_agg", "bool_and", "every", "bool_or", "bit_and", "bit_or", "bit_xor", "product"].contains(&&name[..]);
     function.over.is_none() && (is_known || is_count(function) || spread(&name).is_some() || Which::of(&name).is_some() || quantiles::Which::of(&name).is_some() || pairs::Which::of(&name).is_some())
 }
 
@@ -1090,6 +1121,8 @@ enum ResultOf {
     SortKey(Type),
     /// The same for what was [collected](lists::as_collected) for a list.
     Items(Type),
+    /// Everything between the brackets of an array or an object in JSON.
+    Json { is_object: bool },
 }
 
 impl Aggregates {
@@ -1113,6 +1146,7 @@ impl Aggregates {
             ResultOf::OppositeBits => opposite_bits(value),
             ResultOf::SortKey(of) => lists::of_sort_key(value, of),
             ResultOf::Items(of) => lists::of_items(value, of),
+            ResultOf::Json { is_object } => making_json::of_rows(value, is_object),
         }
     }
 }
@@ -1126,11 +1160,10 @@ pub fn is_grouping(function: &ast::Function) -> bool {
 pub fn aggregates(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -> Result<Aggregates> {
     let FunctionArguments::List(list) = &function.args else { return unsupported(expr) };
     let name = function.name.to_string().to_lowercase();
-    if ["string_agg", "array_agg", "list"].contains(&&name[..]) {
-        let is_list = name != "string_agg";
-        let (of, result) = text_of_rows(expr, function, list, is_list, scope)?;
+    if let Some(result) = Joins::named(&name) {
+        let (of, result) = text_of_rows(expr, function, list, result, scope)?;
         // In a list, different values can have any order, unless there's one in the query. Texts come in the order of the table.
-        let is_any_order = is_list && of.is_distinct && of.order.is_empty();
+        let is_any_order = matches!(result, ResultOf::Items(_)) && of.is_distinct && of.order.is_empty();
         let aggregate = if is_any_order { Aggregate::Distinct(Box::new(Aggregate::Concat(Box::new(TextOfRows { is_distinct: false, ..of })))) } else { Aggregate::Concat(Box::new(of)) };
         return Ok(Aggregates { parts: vec![aggregate], result });
     }
@@ -1272,27 +1305,64 @@ pub fn distinct_and_order<'a>(expr: &ast::Expr, function: &ast::Function, list: 
     Ok((is_distinct, keys))
 }
 
-/// `string_agg(value, separator)`, also with `DISTINCT` and `ORDER BY`. The same goes for `array_agg(value)`, which puts texts together that have the values in
-/// them, but also counts nulls.
-fn text_of_rows(expr: &ast::Expr, function: &ast::Function, list: &ast::FunctionArgumentList, is_list: bool, scope: &mut dyn Scope) -> Result<(TextOfRows, ResultOf)> {
-    let (value, separator) = match &list.args[..] {
-        [FunctionArg::Unnamed(FunctionArgExpr::Expr(value))] if is_list => (value, None),
-        [FunctionArg::Unnamed(FunctionArgExpr::Expr(value)), FunctionArg::Unnamed(FunctionArgExpr::Expr(separator))] if !is_list => (value, Some(separator)),
-        _ if is_list => return unsupported(format!("`{expr}`, because it needs a single value")),
-        _ => return unsupported(format!("`{expr}`, because it needs a value and a separator")),
+/// The aggregates that put a text together from all rows.
+#[derive(Clone, Copy, PartialEq)]
+enum Joins {
+    /// `string_agg(value, separator)`
+    Texts,
+    /// `array_agg(value)`. Its texts have the values in them, and nulls count as well.
+    Values,
+    /// `json_group_array(value)` and `json_group_object(key, value)`, where nulls also count.
+    Json,
+    JsonWithKeys,
+}
+
+impl Joins {
+    fn named(name: &str) -> Option<Joins> {
+        Some(match name {
+            "string_agg" => Joins::Texts,
+            "array_agg" | "list" => Joins::Values,
+            "json_group_array" | "json_agg" | "jsonb_agg" => Joins::Json,
+            "json_group_object" | "json_object_agg" | "jsonb_object_agg" => Joins::JsonWithKeys,
+            _ => return None,
+        })
+    }
+}
+
+/// Whether it's an aggregate that can also be about whole rows, see [`making_json::value`].
+pub fn makes_json(aggregate: &ast::Function) -> bool {
+    matches!(Joins::named(&aggregate.name.to_string().to_lowercase()), Some(Joins::Json | Joins::JsonWithKeys))
+}
+
+/// The texts for these, also with `DISTINCT` and `ORDER BY`.
+fn text_of_rows(expr: &ast::Expr, function: &ast::Function, list: &ast::FunctionArgumentList, joins: Joins, scope: &mut dyn Scope) -> Result<(TextOfRows, ResultOf)> {
+    let (value, other) = match (&list.args[..], joins) {
+        ([FunctionArg::Unnamed(FunctionArgExpr::Expr(value))], Joins::Values | Joins::Json) => (value, None),
+        ([FunctionArg::Unnamed(FunctionArgExpr::Expr(value)), FunctionArg::Unnamed(FunctionArgExpr::Expr(other))], Joins::Texts | Joins::JsonWithKeys) => (value, Some(other)),
+        (_, Joins::Texts) => return unsupported(format!("`{expr}`, because it needs a value and a separator")),
+        (_, Joins::JsonWithKeys) => return unsupported(format!("`{expr}`, because it needs a key and a value")),
+        _ => return unsupported(format!("`{expr}`, because it needs a single value")),
     };
     let (is_distinct, keys) = distinct_and_order(expr, function, list)?;
-    let separator = match separator.map(|separator| text(expr, separator, scope)).transpose()?.map(|separator| separator.kind) {
-        Some(ExprKind::Text(separator)) => separator,
-        None | Some(ExprKind::Null) => ConstantText::new(b""),
-        _ => return unsupported(format!("`{expr}`, because the separator isn't a constant")),
-    };
-    let value = expression(value, scope)?;
+    let has_json = matches!(joins, Joins::Json | Joins::JsonWithKeys);
+    let value = if has_json { making_json::value(value, scope)? } else { expression(value, scope)? };
     if is_distinct && value.ty == intervals::PARTS {
         return unsupported(format!("`{expr}`, because intervals of the same length can look different"));
     }
+    let (text, separator, result) = match (joins, other) {
+        (Joins::Texts, Some(separator)) => {
+            let separator = match text(expr, separator, scope)?.kind {
+                ExprKind::Text(separator) => separator,
+                ExprKind::Null => ConstantText::new(b""),
+                _ => return unsupported(format!("`{expr}`, because the separator isn't a constant")),
+            };
+            (types::cast(value.clone(), Type::Text)?, separator, ResultOf::Itself)
+        }
+        (Joins::JsonWithKeys, Some(other)) => (making_json::member(value.clone(), making_json::value(other, scope)?)?, ConstantText::new(b","), ResultOf::Json { is_object: true }),
+        (Joins::Json, _) => (making_json::part(value.clone())?, ConstantText::new(b","), ResultOf::Json { is_object: false }),
+        _ => (lists::as_collected(value.clone()), ConstantText::new(b""), ResultOf::Items(value.ty)),
+    };
     let filter = function.filter.as_ref().map(|filter| passes(filter, scope)).transpose()?;
-    let (text, result) = if is_list { (lists::as_collected(value.clone()), ResultOf::Items(value.ty)) } else { (types::cast(value.clone(), Type::Text)?, ResultOf::Itself) };
     let text = only_if(filter.as_ref(), text);
     let value = lists::in_order(value);
     let mut order: Vec<SortKey> = vec![];

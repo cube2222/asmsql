@@ -38,7 +38,7 @@ pub use groups::{TextGroupState, TextGroups, TextGroupsFn, text_of};
 pub use like::{Pattern, has_cases};
 pub use order::{CompareFn, End, TextList, TextRange, compare_columns, compare_with};
 pub use pad::{LONGEST_REPEATED, MOST_PADDED, Pad};
-pub use parse::{description as cannot_convert, error as unreadable, error_at, error_bytes, no_result, parse as parse_text};
+pub use parse::{description as cannot_convert, error as unreadable, error_at, error_bytes, no_result, parse as parse_text, shown};
 pub use regex::{CalculatedRegex, Interpreter, Regex, RegexBuffers, WorkSize};
 pub use row::{Nulls, RowFn, RowFunction, run_rows};
 pub use substring::Substring;
@@ -170,6 +170,8 @@ pub enum TextFunction {
     Replace(Replace),
     /// With quotes where a printed list needs them, see [`quote`].
     Quote,
+    /// As a string in JSON, with its quotes.
+    JsonString,
     /// An interval with [all of its parts](intervals), as it's printed.
     IntervalText,
     /// The last character comes first.
@@ -190,6 +192,8 @@ pub enum TextFunction {
     ParseMoment { format: Arc<MomentFormat>, explains: bool },
     /// A value in JSON. If there's none, the second number of the result is [`json::MISSING`]. See [`Expr::json`](crate::Expr::json).
     Json(JsonFunction),
+    /// Whether a value is anywhere in JSON.
+    JsonContains(Arc<json::Contains>),
     /// Several of these at once. The result is a string with all of their results.
     JsonRecord(JsonRecord),
     /// The one with this number.
@@ -223,6 +227,7 @@ pub unsafe fn run_text(function: &TextFunction, kernel: TextFn, other: impl Fn()
             TextFunction::Parse { ty, explains } => parse::parse_unusual(some, *ty, *explains, to, work),
             TextFunction::ParseMoment { format, explains } => moments::read_unusual(format, some, *explains, to, work),
             TextFunction::Json(function) => json::find_unusual(std::slice::from_ref(function), some, to, work),
+            TextFunction::JsonContains(contains) => some.iter().enumerate().for_each(|(i, text)| unsafe { to.cast::<i32>().add(i).write_unaligned(contains.apply(text.bytes()) as i32) }),
             TextFunction::JsonRecord(record) => json::find_unusual(&record.functions, some, to, work),
             _ => _ = unsafe { other()(some.as_ptr(), now, to, work) },
         }
@@ -258,7 +263,7 @@ impl TextFunction {
     pub fn ty(&self) -> Type {
         match self {
             TextFunction::List(function) => function.ty(),
-            TextFunction::Equals(_) | TextFunction::Within(_) | TextFunction::In(_) | TextFunction::Like(_) => Type::Boolean,
+            TextFunction::Equals(_) | TextFunction::Within(_) | TextFunction::In(_) | TextFunction::Like(_) | TextFunction::JsonContains(_) => Type::Boolean,
             TextFunction::Hash => Type::Int32,
             TextFunction::Length | TextFunction::Characters | TextFunction::Prefix(_) | TextFunction::Number(_) | TextFunction::Position(_) | TextFunction::LongHash | TextFunction::IntervalPart(_) => Type::Int64,
             TextFunction::Substring(_) | TextFunction::Trim(_) | TextFunction::Split { .. } => Type::Text,
@@ -277,7 +282,7 @@ impl TextFunction {
         if let TextFunction::List(function) = self {
             return function.makes_text();
         }
-        matches!(self, TextFunction::Case(_) | TextFunction::Capitalize | TextFunction::Replace(_) | TextFunction::Quote | TextFunction::IntervalText | TextFunction::Reverse | TextFunction::Md5 | TextFunction::Pad(_) | TextFunction::Repeat(_))
+        matches!(self, TextFunction::Case(_) | TextFunction::Capitalize | TextFunction::Replace(_) | TextFunction::Quote | TextFunction::IntervalText | TextFunction::JsonString | TextFunction::Reverse | TextFunction::Md5 | TextFunction::Pad(_) | TextFunction::Repeat(_))
     }
 
     /// How the results are stored.
@@ -313,6 +318,7 @@ impl TextFunction {
             TextFunction::Within(range) => range.contains(text) as i64,
             TextFunction::In(list) => list.contains(text) as i64,
             TextFunction::Like(pattern) => pattern.matches(text) as i64,
+            TextFunction::JsonContains(contains) => contains.apply(text) as i64,
             TextFunction::Length => text.len() as i64,
             TextFunction::Characters => text.iter().filter(|byte| !is_continuation(**byte)).count() as i64,
             TextFunction::Hash => hash::of_text(text) as i64,
@@ -340,6 +346,7 @@ impl TextFunction {
             TextFunction::Capitalize => capitalize::simple(text),
             TextFunction::Replace(replace) => replace.apply(text),
             TextFunction::Quote => quote::simple(text),
+            TextFunction::JsonString => json::string::simple(text),
             TextFunction::IntervalText => intervals::simple_text(text),
             TextFunction::Reverse => reverse::simple(text),
             TextFunction::Md5 => md5::simple(text),
@@ -361,7 +368,7 @@ impl TextFunction {
 
     /// Whether the second number of a result can be the address of an [error](error_at).
     pub fn has_errors(&self) -> bool {
-        matches!(self, TextFunction::Parse { explains: true, .. } | TextFunction::ParseMoment { explains: true, .. } | TextFunction::Json(JsonFunction { form: json::Form::Cast(_) | json::Form::IsArray, .. }))
+        matches!(self, TextFunction::Parse { explains: true, .. } | TextFunction::ParseMoment { explains: true, .. } | TextFunction::Json(JsonFunction { form: json::Form::Cast(_) | json::Form::Is(_), .. }))
     }
 
     /// The kernel for strings that [the first one](Self::generate) can't do, if there are such.
@@ -378,6 +385,7 @@ impl TextFunction {
             TextFunction::Parse { ty, .. } => return parse::kernel(*ty),
             TextFunction::ParseMoment { format, .. } => return format.kernel(),
             TextFunction::Json(function) => return json::find_kernel(std::slice::from_ref(function), false),
+            TextFunction::JsonContains(contains) => return contains.kernel(),
             TextFunction::JsonRecord(record) => return json::find_kernel(&record.functions, false),
             _ => {}
         }
@@ -441,6 +449,7 @@ impl TextFunction {
             TextFunction::Replace(replace) => WorkSize { strings: lens.map(|len| replace.longest(len)).sum::<usize>() + NEW_TEXT_SLACK, ..WorkSize::default() },
             TextFunction::Quote => WorkSize { strings: lens.map(quote::longest).sum::<usize>() + NEW_TEXT_SLACK, ..WorkSize::default() },
             TextFunction::IntervalText => intervals::text_size(lens.count()),
+            TextFunction::JsonString => WorkSize { strings: lens.map(json::string::longest).sum::<usize>() + NEW_TEXT_SLACK, ..WorkSize::default() },
             TextFunction::Reverse => reverse::work_size(lens),
             TextFunction::Md5 => md5::work_size(lens),
             TextFunction::Pad(pad) => pad.work_size(lens),
@@ -499,6 +508,7 @@ impl TextFunction {
             TextFunction::Replace(replace) => replace.emit(f, text, strings),
             TextFunction::Quote => quote::emit(f, text, strings),
             TextFunction::IntervalText => intervals::print(f, text, strings),
+            TextFunction::JsonString => json::string::emit(f, text, strings),
             TextFunction::Reverse => reverse::emit(f, text, strings),
             TextFunction::Md5 => md5::emit(f, text, strings),
             TextFunction::Pad(pad) => pad.emit(f, text, strings),
@@ -546,6 +556,7 @@ impl TextFunction {
             TextFunction::Parse { ty, .. } => [Converter::memory(), ty.zone().map_or(vec![], Zone::memory)].concat(),
             TextFunction::ParseMoment { format, .. } => format.memory(),
             TextFunction::Json(function) => function.memory(),
+            TextFunction::JsonString => vec![json::string::memory()],
             TextFunction::JsonRecord(record) => record.memory(),
             TextFunction::List(function) => function.memory(),
             _ => vec![],
@@ -839,6 +850,7 @@ impl fmt::Debug for TextFunction {
             TextFunction::Capitalize => write!(f, "Capitalize"),
             TextFunction::Replace(replace) => write!(f, "{replace:?}"),
             TextFunction::Quote => write!(f, "Quote"),
+            TextFunction::JsonString => write!(f, "JsonString"),
             TextFunction::IntervalText => write!(f, "IntervalText"),
             TextFunction::Reverse => write!(f, "Reverse"),
             TextFunction::Md5 => write!(f, "Md5"),
@@ -848,6 +860,7 @@ impl fmt::Debug for TextFunction {
             TextFunction::ParseMoment { format, .. } => write!(f, "ParseMoment({format:?})"),
             TextFunction::Json(function) => write!(f, "{function:?}"),
             TextFunction::JsonRecord(record) => write!(f, "{:?}", record.functions),
+            TextFunction::JsonContains(contains) => write!(f, "JsonContains({contains})"),
             TextFunction::JsonEntry(number) => write!(f, "Entry({number})"),
             TextFunction::Regex(regex) => write!(f, "{regex:?}"),
             TextFunction::List(function) => write!(f, "{function:?}"),

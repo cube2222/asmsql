@@ -25,6 +25,11 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 - **Texts are compared byte by byte in an `ASOF JOIN` as well,** so `9:00` comes after `10:00`. By JSON, a list or a very large decimal, such a join is an error.
 - **Casting a `TIME_NS` to `TIME` cuts the last digits off,** as for our timestamps. DuckDB rounds.
 - **A date or timestamp plus a `TIME_NS` is a `TIMESTAMP_NS`,** so it's an error before 1677 and after 2262. The difference of two `TIME_NS` only has microseconds, because it's an interval.
+- **`JSONB` is another name for `JSON`,** and stays as it's written. So keys keep their order, and `'1'::jsonb = '1.0'::jsonb` is false. In PostgreSQL, it's true, and keys are sorted.
+- **`||` of two values in JSON** is going to merge them, as in PostgreSQL. DuckDB puts the texts together, which isn't JSON anymore, and that's what we did so far. (An error until it's built)
+- **`json_extract(j, '/a/0')` takes `/a/0` as a path,** as in DuckDB, but `j->'/a/0'` as a key, as in PostgreSQL.
+- **`json_each` of a number is an error,** as in PostgreSQL. DuckDB returns a row without a key.
+- **`NaN` and infinity become `null` in JSON,** as in DataFusion and in JavaScript. DuckDB writes `NaN`, which others can't read.
 
 ## Waiting for Kuba
 

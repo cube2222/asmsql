@@ -22,11 +22,14 @@ pub const AROUND: usize = 64;
 /// The error for empty strings. They are common, and nulls look like them.
 static EMPTY: [u8; 4 + 15] = *b"\x0f\0\0\0an empty string";
 
+/// The start of a string, for an error.
+pub fn shown(text: &[u8]) -> String {
+    format!("'{}{}'", String::from_utf8_lossy(&text[..text.len().min(MOST_SHOWN)]), if text.len() > MOST_SHOWN { "..." } else { "" })
+}
+
 /// Says which string can't be converted, and to what.
 pub fn description(text: &[u8], ty: Type) -> String {
-    let shown = String::from_utf8_lossy(&text[..text.len().min(MOST_SHOWN)]);
-    let more = if text.len() > MOST_SHOWN { "..." } else { "" };
-    if text.is_empty() { String::from_utf8_lossy(&EMPTY[4..]).into() } else { format!("'{shown}{more}' to {ty}") }
+    if text.is_empty() { String::from_utf8_lossy(&EMPTY[4..]).into() } else { format!("{} to {ty}", shown(text)) }
 }
 
 /// The same for generated code. It starts with its size, as 32 bits.

@@ -68,6 +68,11 @@ impl<'a> Star<'a> {
         }
     }
 
+    /// `t.*`
+    pub fn of_table(table: &'a Ident) -> Self {
+        Star { table: Some(table), ..Star::default() }
+    }
+
     fn new(table: Option<&'a Ident>, options: &'a WildcardAdditionalOptions) -> Result<Self> {
         // With all fields, so that there can't be another one that nobody looks at.
         let WildcardAdditionalOptions { wildcard_token: _, opt_ilike, opt_exclude, opt_except, opt_replace, opt_rename, opt_alias: None } = options else {

@@ -22,7 +22,7 @@
 //!
 //! [`TEXT_SLACK`]: super::super::TEXT_SLACK
 
-use super::{Form, JsonFunction, MISSING, Step, convert, written};
+use super::{Form, JsonFunction, MISSING, Shape, Step, collect::{self, Notes}, convert, parse::plain_kind, string::escaped};
 use crate::{
     Text, TextWork, Type,
     lines::{
@@ -33,7 +33,7 @@ use crate::{
         },
         others_before,
     },
-    text::{TextVars, address, length, new::NewString, text_at},
+    text::{TextVars, address, length, text_at},
 };
 use backend::{B16, BitRange, Builder, Cond, D, Function, Label, Mask, P, Val, Var, X};
 use std::{array::from_fn, mem::offset_of, ops::Range, sync::LazyLock};
@@ -56,6 +56,9 @@ pub struct InLine {
 /// See [`TextFn`](super::super::TextFn). Stops at a text that it can't do. With several functions, each result is a string with their results.
 /// If the texts are `in_lines`, it gets [`InLine`] instead of texts, and also stops at those that are broken.
 pub fn kernel(functions: &[JsonFunction], in_lines: bool) -> Function {
+    if let [function] = functions && function.makes_list() {
+        return collect::kernel(function, in_lines);
+    }
     let mut texts = Texts::new(functions.len(), in_lines);
     texts.follow(&Node::new(functions));
     texts.into_function()
@@ -63,17 +66,18 @@ pub fn kernel(functions: &[JsonFunction], in_lines: bool) -> Function {
 
 /// What to do with a value.
 #[derive(Default)]
-struct Node<'a> {
+pub struct Node<'a> {
     /// What it becomes, each with the number of the function.
     forms: Vec<(Form, usize)>,
     /// What to do with the values in it.
     keys: Vec<(&'a str, Node<'a>)>,
     positions: Vec<(i64, Node<'a>)>,
+    all: Vec<(Shape, Node<'a>)>,
 }
 
 impl<'a> Node<'a> {
     /// For the whole text.
-    fn new(functions: &'a [JsonFunction]) -> Node<'a> {
+    pub fn new(functions: &'a [JsonFunction]) -> Node<'a> {
         let mut root = Node::default();
         for (number, JsonFunction { path, form }) in functions.iter().enumerate() {
             let mut node = &mut root;
@@ -81,6 +85,8 @@ impl<'a> Node<'a> {
                 node = match step {
                     Step::Key(key) => child(&mut node.keys, &**key),
                     Step::Position(position) => child(&mut node.positions, *position),
+                    Step::Values(shape) => child(&mut node.all, *shape),
+                    Step::Everything => unreachable!("only the simple version does this"),
                 };
             }
             node.forms.push((*form, number));
@@ -89,8 +95,8 @@ impl<'a> Node<'a> {
     }
 
     /// If that's all there is to do.
-    fn only_form(&self) -> Option<(Form, usize)> {
-        if let ([form], [], []) = (&self.forms[..], &self.keys[..], &self.positions[..]) { Some(*form) } else { None }
+    pub fn only_form(&self) -> Option<(Form, usize)> {
+        if let ([form], [], [], []) = (&self.forms[..], &self.keys[..], &self.positions[..], &self.all[..]) { Some(*form) } else { None }
     }
 }
 
@@ -109,9 +115,9 @@ pub struct Texts {
     input: Var<P>,
     left: Var<X>,
     out: Var<P>,
-    work: Var<P>,
+    pub work: Var<P>,
     /// Where new strings go.
-    strings: Var<P>,
+    pub strings: Var<P>,
     /// How many results each text has, and where the ones of the current text go.
     count: usize,
     results: Var<P>,
@@ -124,12 +130,14 @@ pub struct Texts {
     ends: Var<X>,
     is_escaped: Var<X>,
     place: Var<P>,
+    /// If the path leads to several values, those that were found.
+    pub notes: Option<Notes>,
 
     /// Goes on after the current value, also if there is none.
     pub missing: Label,
     /// The simple version has to do this text.
     pub unusual: Label,
-    in_lines: bool,
+    pub in_lines: bool,
     next: Label,
     advance: Label,
     done: Label,
@@ -198,7 +206,7 @@ fn keys(f: &mut Builder, starts: Val<X>, quotes: Val<X>, ends: Val<X>, lens: &[u
 
 impl Texts {
     /// Starts with the next text, at its first value.
-    fn new(count: usize, in_lines: bool) -> Texts {
+    pub fn new(count: usize, in_lines: bool) -> Texts {
         assert!((1..=MOST_TOGETHER).contains(&count));
         let mut f = Builder::new();
         let (input, left, out, work) = (f.parameter::<P>(), f.parameter::<X>(), f.parameter::<P>(), f.parameter::<P>());
@@ -230,7 +238,7 @@ impl Texts {
         let (zero, nowhere) = (f.constant::<X>(0), f.constant::<X>(MISSING));
         (0..count).for_each(|number| f.stp_x(zero, nowhere, results, number * size_of::<Text>()));
         let (to, ends, is_escaped, place) = (f.uninitialized(), f.uninitialized(), f.uninitialized(), f.uninitialized());
-        let mut texts = Texts { f, input, left, out, work, strings, count, results, to, at, end, ends, is_escaped, place, missing: advance, unusual, in_lines, next, advance, done };
+        let mut texts = Texts { f, input, left, out, work, strings, count, results, to, at, end, ends, is_escaped, place, notes: None, missing: advance, unusual, in_lines, next, advance, done };
         if in_lines {
             let len = texts.f.distance(end, at);
             texts.f.branch_zero(len, advance);
@@ -240,7 +248,7 @@ impl Texts {
         texts
     }
 
-    fn into_function(self) -> Function {
+    pub fn into_function(self) -> Function {
         let Texts { mut f, input, left, out, work, strings, count, results, .. } = self;
         f.place(self.advance);
         if count > 1 {
@@ -278,21 +286,23 @@ impl Texts {
     }
 
     /// The next value is for this function.
-    fn set_result(&mut self, number: usize) {
+    pub fn set_result(&mut self, number: usize) {
         let to = self.f.add_p_imm(self.results, number * size_of::<Text>());
         self.f.set(self.to, to);
     }
 
     /// Does everything with the value that starts here.
-    fn follow(&mut self, node: &Node) {
+    pub fn follow(&mut self, node: &Node) {
         enum Part<'n, 'a> {
             Form(Form, usize),
             Keys,
             Position(i64, &'n Node<'a>),
+            All(Shape, &'n Node<'a>),
         }
         let forms = node.forms.iter().map(|(form, number)| Part::Form(*form, *number));
         let positions = node.positions.iter().map(|(position, node)| Part::Position(*position, node));
-        let parts: Vec<Part> = forms.chain((!node.keys.is_empty()).then_some(Part::Keys)).chain(positions).collect();
+        let all = node.all.iter().map(|(shape, node)| Part::All(*shape, node));
+        let parts: Vec<Part> = forms.chain((!node.keys.is_empty()).then_some(Part::Keys)).chain(positions).chain(all).collect();
         let start = (parts.len() > 1).then(|| self.f.variable(self.at.fixed()));
         let outer = self.missing;
         for (i, part) in parts.into_iter().enumerate() {
@@ -306,6 +316,7 @@ impl Texts {
                     self.set_result(number);
                     self.make(form);
                 }
+                Part::All(shape, node) => self.values(shape, node),
                 Part::Keys => self.keys(&node.keys),
                 Part::Position(position, node) => {
                     self.enter_array(position);
@@ -321,13 +332,19 @@ impl Texts {
     /// Writes what the value that starts here becomes.
     fn make(&mut self, form: Form) {
         let result = match form {
+            _ if self.notes.is_some() => {
+                self.note(form);
+                self.f.jump(self.missing);
+                return;
+            }
             Form::Cast(ty) => return convert::convert(self, ty),
             Form::Whole => return convert::convert(self, Type::Int64),
             Form::Json | Form::Text => self.value(form),
             Form::Kind => self.kind(),
+            Form::PlainKind => self.plain_kind(),
             Form::Length => self.count_values(),
-            Form::IsArray => self.is_array(),
-            Form::Values => self.values(),
+            Form::Is(shape) => self.has_shape(shape),
+            Form::Keys(shape) => self.list_of_keys(shape),
         };
         self.write(result);
     }
@@ -338,7 +355,7 @@ impl Texts {
     }
 
     /// Goes to the next byte that isn't a space.
-    fn skip_spaces(&mut self) {
+    pub fn skip_spaces(&mut self) {
         let cut_off = self.cut_off();
         let f = &mut self.f;
         let visible = f.label();
@@ -380,7 +397,8 @@ impl Texts {
             let all = f.constant::<X>((1 << keys.len()) - 1);
             f.set(level.remaining, all);
         }
-        let written: Vec<Vec<u8>> = keys.iter().map(|(key, _)| written(key)).collect();
+        // How they are usually written.
+        let written: Vec<Vec<u8>> = keys.iter().map(|(key, _)| escaped(key.as_bytes())).collect();
         let mut lens: Vec<usize> = written.iter().map(|key| key.len()).collect();
         lens.sort();
         lens.dedup();
@@ -787,7 +805,7 @@ impl Texts {
     }
 
     /// Where the value that starts here starts and ends.
-    fn range(&mut self, form: Form) -> [Var<P>; 2] {
+    pub fn range(&mut self, form: Form) -> [Var<P>; 2] {
         let [is_string, write] = from_fn(|_| self.f.label());
         let f = &mut self.f;
         let (from, to): (Var<P>, Var<P>) = (f.variable(self.at.fixed()), f.uninitialized());
@@ -802,7 +820,7 @@ impl Texts {
 
     /// Finds the end of a value that isn't a string, given its first byte.
     fn other_value(&mut self, byte: Val<X>, form: Form, [from, to]: [Var<P>; 2], write: Label) {
-        let ([is_nested, found, ended], level) = (from_fn(|_| self.f.label()), Level::new(&mut self.f));
+        let [is_nested, found] = from_fn(|_| self.f.label());
         let f = &mut self.f;
         let bit = f.constant::<X>((b'[' ^ b'{') as u64);
         let folded = f.orr_x(byte, bit);
@@ -832,6 +850,8 @@ impl Texts {
         let first = f.select_x(first, Cond::Lt, left, first, left);
         let end = f.add_p(self.at, first);
         f.set(to, end);
+        self.note_end(end);
+        let f = &mut self.f;
         let len = f.distance(end, from);
         f.branch_zero(len, self.missing);
         if form == Form::Text {
@@ -841,14 +861,27 @@ impl Texts {
         f.jump(write);
 
         f.place(is_nested);
-        let inside = f.add_p_imm(self.at, 1);
-        f.set(self.at, inside);
+        let end = self.end_of_nested();
+        self.f.set(to, end);
+        self.note_end(end);
+        self.f.jump(write);
+    }
+
+    /// Where the array or object ends that starts here.
+    pub fn end_of_nested(&mut self) -> Val<P> {
+        let (level, ended) = (Level::new(&mut self.f), self.f.label());
+        let inside = self.f.add_p_imm(self.at, 1);
+        self.f.set(self.at, inside);
         self.search(&level, Goal::End, ended);
-        let f = &mut self.f;
-        f.place(ended);
-        let end = f.add_p_imm(level.place, 1);
-        f.set(to, end);
-        f.jump(write);
+        self.f.place(ended);
+        self.f.add_p_imm(level.place, 1)
+    }
+
+    /// If the next value comes after this one, that's where it ends.
+    fn note_end(&mut self, end: Val<P>) {
+        if let Some(notes) = self.notes {
+            self.f.set(notes.end, end);
+        }
     }
 
     /// Finds the end of a string. Without its quotes, it's what it stands for, which can be a new string.
@@ -880,6 +913,9 @@ impl Texts {
         let byte = f.ldrb(end, 0);
         let after = f.add_p_imm(end, has_quotes as usize);
         f.set(to, after);
+        let after = f.add_p_imm(end, 1);
+        self.note_end(after);
+        let f = &mut self.f;
         f.branch_x_imm(byte, Cond::Eq, b'"' as usize, done);
 
         // Where it really ends, starting with the block that has the first backslash.
@@ -902,6 +938,9 @@ impl Texts {
         let end = f.add_p(self.at, first);
         let left = f.distance(self.end, end);
         f.branch_x_imm(left, Cond::Le, 0, cut_off);
+        let after = f.add_p_imm(end, 1);
+        self.note_end(after);
+        let f = &mut self.f;
         if has_quotes {
             let after = f.add_p_imm(end, 1);
             f.set(to, after);
@@ -944,62 +983,30 @@ impl Texts {
         [f.get(count), f.mov_x_imm(0)]
     }
 
-    /// 1 if an array starts here.
-    fn is_array(&mut self) -> [Val<X>; 2] {
-        let (array, f) = (self.f.label(), &mut self.f);
+    /// 1 if a value with this shape starts here.
+    fn has_shape(&mut self, shape: Shape) -> [Val<X>; 2] {
+        let (found, f) = (self.f.label(), &mut self.f);
         let byte = f.ldrb(self.at, 0);
-        f.branch_x_imm(byte, Cond::Eq, b'[' as usize, array);
+        for bracket in [b'[', b'{'].into_iter().filter(|bracket| shape.starts_with(*bracket)) {
+            f.branch_x_imm(byte, Cond::Eq, bracket as usize, found);
+        }
         f.branch_x_imm(byte, Cond::Eq, b'n' as usize, self.missing);
         // The simple version says what's wrong.
         f.jump(self.unusual);
-        f.place(array);
+        f.place(found);
         [f.mov_x_imm(1), f.mov_x_imm(0)]
     }
 
-    /// The values of the array that starts here as a list. First, this counts them, because that's how long the first part of the list is.
-    fn values(&mut self) -> [Val<X>; 2] {
+    /// The name of the kind of value that starts here, without any difference between numbers.
+    fn plain_kind(&mut self) -> [Val<X>; 2] {
         let f = &mut self.f;
-        let start = f.variable(self.at.fixed());
+        let (kinds, names) = (f.constant::<P>(KIND_OF.as_ptr() as u64), f.constant::<P>(PLAIN_KINDS.as_ptr() as u64));
         let byte = f.ldrb(self.at, 0);
-        f.branch_x_imm(byte, Cond::Ne, b'[' as usize, self.missing);
-        let [count, _] = self.count_values();
-        let f = &mut self.f;
-        let (count, inside, zero) = (f.variable(count), f.add_p_imm(start, 1), f.mov_x_imm(0));
-        f.set(self.at, inside);
-        f.str_w(count, self.strings, 0);
-        let new = NewString::new(f, self.strings);
-        let (entry, done) = (f.add_p_imm(self.strings, LIST_START), f.label());
-        let (entry, number) = (f.variable(entry), f.variable(zero));
-        let entries = f.lsl_x(count, LIST_ENTRY.ilog2() as usize);
-        let first = f.add_x_imm(entries, LIST_START);
-        new.skip(f, first);
-        f.branch_zero(count, done);
-
-        let next = f.place_here();
-        self.skip_spaces();
-        let [from, to] = self.range(Form::Json);
-        let f = &mut self.f;
-        let len = f.distance(to, from);
-        new.append(f, from.fixed(), len);
-        let end = f.distance(new.end, self.strings);
-        f.str_w(end, entry, 0);
-        let after = f.add_p_imm(entry, LIST_ENTRY);
-        f.set(entry, after);
-        let more = f.add_x_imm(number, 1);
-        f.set(number, more);
-        f.set(self.at, to.fixed());
-        let last = f.label();
-        f.branch_x(number, Cond::AboveEq, count, last);
-        self.skip_spaces();
-        let f = &mut self.f;
-        // A comma.
-        let after = f.add_p_imm(self.at, 1);
-        f.set(self.at, after);
-        f.jump(next);
-        f.place(last);
-        f.jump(done);
-        f.place(done);
-        new.finish(f)
+        let kind = f.ldrb_at(kinds, byte);
+        f.branch_zero(kind, self.missing);
+        let name = f.add_p_scaled(names, kind, 4);
+        let (first, rest) = f.ldp_x(name, 0);
+        [first, rest]
     }
 
     /// The name of the kind of value that starts here.
@@ -1040,15 +1047,6 @@ impl Texts {
     }
 }
 
-/// How a [list](crate::lists) starts, and what it has for each value before their bytes.
-const LIST_START: usize = 4;
-const LIST_ENTRY: usize = 4;
-
-/// The most bytes that the values of an array have as a list, from how many the array has. There's a comma or a bracket for each of them.
-pub fn longest_list(len: usize) -> usize {
-    LIST_START + len + len * LIST_ENTRY
-}
-
 /// The kinds of values, by their first byte. They are the numbers of their names in [`KINDS`].
 static KIND_OF: [u8; 256] = {
     let mut table = [0; 256];
@@ -1072,10 +1070,13 @@ const NUMBER: u8 = 7;
 static KINDS: LazyLock<[Text; 9]> = LazyLock::new(|| ["", "NULL", "BOOLEAN", "VARCHAR", "ARRAY", "OBJECT", "BIGINT", "UBIGINT", "DOUBLE"].map(|name| Text::new(name.as_bytes())));
 const FLOAT: u64 = 8;
 
+/// The same for [`Form::PlainKind`].
+static PLAIN_KINDS: LazyLock<[Text; 8]> = LazyLock::new(|| [b' ', b'n', b't', b'"', b'[', b'{', b'-', b'0'].map(|first| Text::new(plain_kind(first).as_bytes())));
+
 /// What the kernel for [`Form::Kind`] reads.
 pub fn memory() -> Vec<Range<usize>> {
-    let (kinds, names) = (KIND_OF.as_ptr_range(), KINDS.as_ptr_range());
-    vec![kinds.start as usize..kinds.end as usize, names.start as usize..names.end as usize]
+    let (kinds, names, plain) = (KIND_OF.as_ptr_range(), KINDS.as_ptr_range(), PLAIN_KINDS.as_ptr_range());
+    vec![kinds.start as usize..kinds.end as usize, names.start as usize..names.end as usize, plain.start as usize..plain.end as usize]
 }
 
 /// As many bits as there are bytes left, which has to be at least one, and at most all 64 of a block.

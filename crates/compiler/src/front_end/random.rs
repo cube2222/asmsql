@@ -98,6 +98,11 @@ pub fn is_numbered(expr: &ast::Expr) -> bool {
     matches!(expr, ast::Expr::Function(function) if name_of(function).is_some_and(|name| name.starts_with(NUMBERED)))
 }
 
+/// The number of the current row, see [`row`].
+pub fn current_row() -> ast::Expr {
+    call(ROW, [number(0)])
+}
+
 /// For texts that people see.
 pub fn without_numbers(text: String) -> String {
     let mut parts = text.split(NUMBERED);

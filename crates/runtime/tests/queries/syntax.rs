@@ -102,6 +102,7 @@ fn nulls_have_a_type() {
     check(&format!("SELECT coalesce((SELECT max(price) {NONE}), '2') + 1, coalesce((SELECT max(a)::BIGINT {NONE}), '2') + 1, coalesce((SELECT bool_or(f) {NONE}), 'true') AND true"), "3.00 3 true");
     check("SELECT typeof(NULL::DATE), typeof(coalesce(NULL::DATE, NULL)), typeof(coalesce(NULL::BIGINT, '5')), typeof(NULL)", "DATE DATE BIGINT \"NULL\"");
     check("SELECT typeof(x) FROM (SELECT NULL::BIGINT AS x UNION ALL SELECT 1) LIMIT 1", "BIGINT");
+    check("SELECT typeof(5::BIGINT + NULL::DECIMAL(10, 2)), typeof(1.5::REAL / NULL::DOUBLE), typeof(2 * NULL::BIGINT), typeof(NULL::DOUBLE % 5)", "DECIMAL(22,2) DOUBLE BIGINT DOUBLE");
     // Nothing says what type a plain one has, so it fits anywhere.
     check("SELECT coalesce(x, '05'), coalesce(x, 1.5), coalesce(x, DATE '2024-05-06') FROM (SELECT NULL AS x)", "05 1.5 2024-05-06");
     check_error("SELECT coalesce(NULL::BIGINT, 'x')", "cannot convert 'x' to BIGINT");

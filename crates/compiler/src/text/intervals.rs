@@ -47,7 +47,8 @@ pub fn unpacked(bytes: &[u8]) -> [i64; 3] {
     let [days, months] = match *rest {
         [a, b, c, d] => [i16::from_le_bytes([a, b]) as i64, i16::from_le_bytes([c, d]) as i64],
         [a, b, c, d, e, f, g, h] => [i32::from_le_bytes([a, b, c, d]) as i64, i32::from_le_bytes([e, f, g, h]) as i64],
-        _ => unreachable!("there are only two sizes"),
+        // It's an [error](super::TextFunction::ReadInterval) in place of an interval. Its value doesn't matter.
+        _ => return [0; 3],
     };
     // Together they fit, but one of them alone may not.
     [months, days, length.wrapping_sub(days * DAY).wrapping_sub(months.wrapping_mul(MONTH))]

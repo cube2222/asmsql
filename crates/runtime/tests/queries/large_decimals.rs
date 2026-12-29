@@ -61,6 +61,11 @@ const QUERIES: &[&str] = &[
     "SELECT arg_max(k, total), arg_max(total, k), median(k) FROM (SELECT k, sum(p) AS total FROM t GROUP BY k)",
     "SELECT stddev(total), regr_count(total, k) FROM (SELECT k, sum(p) AS total FROM t GROUP BY k)",
     "SELECT string_agg(total, '/' ORDER BY k) FROM (SELECT k, sum(p) AS total FROM t GROUP BY k)",
+    // Of different ones.
+    "SELECT sum(DISTINCT total), avg(DISTINCT total), count(DISTINCT total), sum(total) FROM (SELECT k, sum(p) AS total FROM t GROUP BY k UNION ALL SELECT k, sum(p) FROM t GROUP BY k)",
+    "SELECT b, sum(DISTINCT total), avg(DISTINCT total), sum(DISTINCT k), max(total) FROM (SELECT k, d > 0 AS b, sum(p) AS total FROM t GROUP BY ALL UNION ALL SELECT k, k > 3, sum(p) FROM t GROUP BY k) GROUP BY b",
+    "SELECT b, k, sum(DISTINCT total), count(DISTINCT total), sum(DISTINCT total * 2) FILTER (WHERE k > 1), sum(DISTINCT other), sum(other) FROM (SELECT k, d > 0 AS b, sum(p) AS total, sum(d) AS other FROM t GROUP BY ALL) GROUP BY CUBE (b, k)",
+    "SELECT k, sum(DISTINCT x::DECIMAL(38, 4)), avg(DISTINCT y::DECIMAL(38, 2)) FROM (SELECT k, p::DECIMAL(38, 4) * 1000 AS x, d::DECIMAL(38, 2) * 100 AS y FROM t) GROUP BY k",
     // Windows.
     "SELECT k, sum(sum(p)) OVER () FROM t GROUP BY k",
     "SELECT k, sum(sum(p)) OVER (ORDER BY k), avg(sum(p)) OVER (ORDER BY k) FROM t GROUP BY k",
@@ -557,7 +562,6 @@ fn errors() {
         ("SELECT unnest([1, (SELECT sum(x) FROM t)])", "needs more than 64 bits"),
         ("WITH RECURSIVE r AS (SELECT 1 AS n, (SELECT sum(x) FROM t) AS v UNION ALL SELECT n + 1, v + 1 FROM r WHERE n < 3) SELECT * FROM r", "needs more than 64 bits"),
         ("SELECT array_agg(s) FROM (SELECT sum(x) AS s FROM t)", "doesn't fit in 64 bits"),
-        ("SELECT sum(DISTINCT s) FROM (SELECT sum(x) AS s FROM t)", "doesn't fit in 64 bits"),
         ("SELECT median(s) FROM (SELECT sum(x) AS s FROM t)", "doesn't fit in 64 bits"),
         // Too large for another type.
         ("SELECT sum(x)::BIGINT FROM t", "out of range"),

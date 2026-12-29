@@ -1,6 +1,6 @@
 //! Window functions, compared with DuckDB.
 
-use crate::{common::*, memory::table, subqueries::compare_fixed};
+use crate::{common::*, conveniences, memory::table, subqueries::compare_fixed};
 use compiler::Error;
 use runtime::{Engine, Options, SortOptions, Type};
 
@@ -17,12 +17,34 @@ fn growing_texts() {
         // Rows with the same key are in each other's frame, in any order.
         "SELECT id, length(string_agg(s, ',') OVER (PARTITION BY m ORDER BY k)), array_length(array_agg(s) OVER (ORDER BY k, x)) FROM a",
         "SELECT id FROM a QUALIFY length(string_agg(s, ',') OVER (PARTITION BY k ORDER BY id)) > 3 ORDER BY string_agg(s, ',') OVER (PARTITION BY k ORDER BY id), id",
+        // Frames of all kinds.
+        "SELECT id, string_agg(s, ',') OVER (PARTITION BY k ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW), array_agg(s) OVER (PARTITION BY k ORDER BY id ROWS 2 PRECEDING) FROM a",
+        "SELECT id, string_agg(s, '') OVER (ORDER BY id DESC ROWS BETWEEN 1 PRECEDING AND 3 FOLLOWING), string_agg(s, 'é') OVER (ORDER BY id ROWS BETWEEN 4 PRECEDING AND 2 PRECEDING) FROM a",
+        "SELECT id, string_agg(s, ', ') OVER (PARTITION BY m ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING), list(x) OVER (ORDER BY id ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING) FROM a",
+        "SELECT id, string_agg(s, ',') FILTER (WHERE x > 3) OVER (ORDER BY id ROWS 3 PRECEDING), array_agg(x) FILTER (WHERE x > 3) OVER (PARTITION BY k ORDER BY id ROWS 1 PRECEDING) FROM a",
+        "SELECT id, string_agg(s, ',') OVER (ORDER BY id RANGE BETWEEN 5 PRECEDING AND 3 FOLLOWING), array_agg(id) OVER (ORDER BY id GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM a",
+        "SELECT id, string_agg(s, ',') OVER (PARTITION BY k ORDER BY id DESC ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING), array_agg(id) OVER (PARTITION BY k ORDER BY id DESC RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM a",
+        "SELECT id, string_agg(s, ',') OVER w, count(*) OVER w, sum(x) OVER w FROM (SELECT * FROM a WHERE x > 1) WINDOW w AS (PARTITION BY m ORDER BY id ROWS UNBOUNDED PRECEDING)",
+        "SELECT k, string_agg(max(s), ',') OVER (ORDER BY k ROWS 1 PRECEDING), array_agg(count(*)) OVER (ORDER BY k ROWS BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING) FROM a WHERE k IS NOT NULL GROUP BY k",
+        "SELECT id, json_group_array(s) OVER (PARTITION BY k ORDER BY id DESC ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING), json_group_array(x) OVER (ORDER BY id ROWS 1 PRECEDING) FROM a",
+        "SELECT id, json_group_object(id, s) OVER (PARTITION BY k ORDER BY id DESC ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM a WHERE id < 50",
+        // Rows with the same key can have any order, but it's the same for all of them.
+        "SELECT sum(a), max(b) FROM (SELECT length(string_agg('x', ',') OVER (PARTITION BY m ORDER BY k ROWS 3 PRECEDING)) AS a, array_length(array_agg(s) OVER (ORDER BY k ROWS UNBOUNDED PRECEDING)) AS b FROM a)",
+        "SELECT DISTINCT split_part(string_agg(id::VARCHAR, ',') OVER (ORDER BY k ROWS 1 PRECEDING), ',', -1) = id::VARCHAR FROM a",
+        "SELECT count(*) FROM (SELECT a.id, array_agg(a.id * 1000 + b.id) OVER (PARTITION BY a.k ORDER BY b.x ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS l FROM a JOIN b ON a.k = b.k) WHERE l[-1] // 1000 = id",
     ]);
+    // Each row only refers to its part of the text of the partition, also next to other functions. With a copy of all of it for each row, this would take 20 GB.
+    let mut engine = Engine::new(Options { query_memory: 1 << 30, ..options() });
+    engine.add("t", table(&[TestColumn::new("i", Type::Int64, (0..50_000).map(Some).collect(), false)]));
+    for (frame, expected) in [("ROWS 2 PRECEDING", "20 50000"), ("RANGE UNBOUNDED PRECEDING", "349999 50000")] {
+        let sql = format!("SELECT max(length(l)), max(n) FROM (SELECT string_agg((i + 100000)::VARCHAR, ',') OVER (ORDER BY i {frame}) AS l, row_number() OVER (ORDER BY i DESC) AS n FROM t)");
+        assert_eq!(conveniences::rows(&engine, &sql).unwrap().1, [expected]);
+    }
     // The name of the column stays what was written.
-    let engine = engine();
+    let engine = Engine::new(options());
     let result = engine.query("SELECT string_agg(s, ',') OVER (ORDER BY i) FROM (VALUES (1, 'a')) t(i, s)").unwrap();
     assert_eq!(result.names, ["string_agg(s, ',') OVER (ORDER BY i)"]);
-    let error = engine.query("SELECT string_agg(s, ',') OVER (ORDER BY i ROWS UNBOUNDED PRECEDING) FROM (VALUES (1, 'a')) t(i, s)").err().unwrap().to_string();
+    let error = engine.query("SELECT string_agg(s, ',') OVER (ORDER BY i ROWS 1 PRECEDING EXCLUDE CURRENT ROW) FROM (VALUES (1, 'a')) t(i, s)").err().unwrap().to_string();
     assert!(error.contains("only possible for whole partitions"), "{error}");
 }
 

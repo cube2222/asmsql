@@ -79,7 +79,7 @@ SELECT * FROM orders QUALIFY row_number() OVER (PARTITION BY o_custkey ORDER BY 
 
 **Text** fills up a word with its first bytes. If these are the same, the next 7 are compared, starting where the texts differ.
 
-**Window functions** sort by the partition and the order, and then calculate with row numbers. A sum of whole numbers over any frame is the difference of two running sums. Aggregates over whole partitions are usually a grouping that's joined with its own rows.
+**Window functions** sort by the partition and the order, and then calculate with row numbers. A sum of whole numbers over any frame is the difference of two running sums. Aggregates over whole partitions are usually a grouping that's joined with its own rows. So are texts and lists over any frame: each row has a part of the one of its partition, and two running sums say where that starts and ends. They're joined last, so that no sort copies the whole text for each row. (`front_end/running_texts.rs`)
 
 ## How `LIMIT`, `min` and `max` avoid work
 

@@ -407,6 +407,7 @@ impl Aggregate {
         let (value, count) = match self {
             Aggregate::Sum(value) | Aggregate::LargeSum(value) => (value, None),
             Aggregate::Average(value) => (value, Some(Aggregate::Count(value.clone()))),
+            Aggregate::Distinct(of) => return Some(of.pieces()?.into_iter().map(|piece| Aggregate::Distinct(Box::new(piece))).collect()),
             _ => return None,
         };
         value.ty.is_large().then(|| value.pieces().map(Aggregate::Sum).into_iter().chain(count).collect())
@@ -579,7 +580,7 @@ impl<'a> Enlarging<'a> {
             // The others work with any text.
             let is_possible = |aggregate: &Aggregate| matches!(aggregate, Aggregate::Min(_) | Aggregate::Max(_) | Aggregate::Count(_) | Aggregate::ApproximateCount { .. } | Aggregate::Best(_)) || aggregate.pieces().is_some();
             self.fails(!match aggregate {
-                Aggregate::Distinct(of) => matches!(**of, Aggregate::Count(_)),
+                Aggregate::Distinct(of) => matches!(**of, Aggregate::Count(_)) || of.pieces().is_some(),
                 aggregate => is_possible(aggregate),
             });
             return;

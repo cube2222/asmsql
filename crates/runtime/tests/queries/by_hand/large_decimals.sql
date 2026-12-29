@@ -32,3 +32,5 @@ WITH ids AS (SELECT (o_orderkey || lpad(o_custkey::VARCHAR, 15, '0'))::DECIMAL(3
 SELECT o_orderpriority, sum((o_totalprice::DOUBLE * 1e12)::DECIMAL(38, 4)) AS total, round(max(o_totalprice) * 123456789012345.678901, 3) AS largest FROM orders GROUP BY o_orderpriority ORDER BY o_orderpriority
 ;
 SELECT c_custkey, c_acctbal, TRY_CAST(replace(c_phone, '-', '') || c_custkey || '.25' AS DECIMAL(38, 1)) AS number, TRY_CAST(c_name AS DECIMAL(38, 1)) FROM customer WHERE c_acctbal * 10000000000000000000 > 99990000000000000000000 ORDER BY number LIMIT 20
+;
+SELECT n_regionkey, sum(DISTINCT total), avg(DISTINCT total), count(*) FROM (SELECT n_regionkey, c_mktsegment, sum(c_acctbal::DECIMAL(30, 10) * 1000000000) AS total FROM customer JOIN nation ON c_nationkey = n_nationkey GROUP BY ROLLUP (n_regionkey, c_mktsegment)) AS t GROUP BY n_regionkey

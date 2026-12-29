@@ -336,7 +336,7 @@ fn of_text(function: &TextFunction, value: &Expr, column: Names) -> String {
         TextFunction::Regex(regex) if regex.is_condition() => format!("{within} ~ '{}'", regex.pattern()),
         TextFunction::Regex(regex) => format!("regexp({text}, '{}')", regex.pattern()),
         TextFunction::Parse { ty, .. } => format!("{within}::{}", ty.name()),
-        TextFunction::LargeDecimal { .. } => format!("{within}::{}", function.ty().name()),
+        TextFunction::LargeDecimal { .. } | TextFunction::ReadInterval { .. } => format!("{within}::{}", function.ty().name()),
         TextFunction::IntervalPart(IntervalPart::Months) => format!("months({text})"),
         TextFunction::IntervalPart(IntervalPart::Days) => format!("days({text})"),
         TextFunction::IntervalText => format!("{within}::VARCHAR"),

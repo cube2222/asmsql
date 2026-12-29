@@ -36,3 +36,7 @@ SELECT x, last_value(x) OVER (ORDER BY x), sum(x) OVER (ORDER BY x DESC NULLS LA
 SELECT count(*) FROM (SELECT o_orderkey FROM orders QUALIFY row_number() OVER (PARTITION BY o_clerk ORDER BY o_orderkey) = 1 UNION ALL SELECT c_custkey FROM customer QUALIFY row_number() OVER (PARTITION BY c_nationkey ORDER BY c_custkey) <= 3) AS u
 ;
 SELECT a, stddev(CASE WHEN a = 1 THEN b ELSE 5000000007 END) FROM (VALUES (1, 5000000010), (1, NULL), (2, 3), (2, 4)) AS t(a, b) GROUP BY a
+;
+SELECT o_custkey, o_orderkey, string_agg(o_orderstatus, ' > ') OVER w AS last_three, array_agg(o_orderkey) OVER (PARTITION BY o_custkey ORDER BY o_orderdate, o_orderkey ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS around, sum(o_totalprice) OVER w FROM orders WHERE o_custkey < 2000 WINDOW w AS (PARTITION BY o_custkey ORDER BY o_orderdate, o_orderkey ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)
+;
+SELECT max(length(names)), sum(length(names)), count(DISTINCT names) FROM (SELECT string_agg(c_name, ', ') OVER (PARTITION BY c_nationkey ORDER BY c_acctbal, c_custkey ROWS 20 PRECEDING) AS names FROM customer) AS t

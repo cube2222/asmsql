@@ -240,6 +240,14 @@ impl Expr {
         from_fn(|number| of_values(LargeKind::Piece { number: number as u8 }, vec![self.clone()]))
     }
 
+    /// What this is a piece of, if it's one.
+    pub fn whole(&self) -> Option<&Expr> {
+        match &self.kind {
+            ExprKind::OfRow { function: RowFunction::Large(function), values } if matches!(function.kind, LargeKind::Piece { .. }) => values.first(),
+            _ => None,
+        }
+    }
+
     /// A sum, given those of all pieces.
     pub fn of_pieces(sums: [Expr; PIECES as usize], scale: u8) -> Expr {
         unless_empty(of_values(LargeKind::Pieces { scale }, sums.into()), TOO_LARGE)

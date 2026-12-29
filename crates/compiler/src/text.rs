@@ -23,6 +23,7 @@ mod pad;
 pub(crate) mod parse;
 mod path;
 mod quote;
+mod read_intervals;
 mod regex;
 mod reverse;
 mod row;
@@ -34,7 +35,7 @@ mod translate;
 mod trim;
 mod uuid;
 
-use crate::{Bounds, ColumnType, Type, Zone, hash, large, lines::Converter};
+use crate::{Bounds, ColumnType, IntervalKind, Type, Zone, hash, large, lines::Converter};
 use backend::{B16, BitRange, Builder, Cond, D2, Function, Mask, P, Val, Var, X};
 pub use calculated_like::{CalculatedLike, MOST_PIECES, Wildcards};
 pub use case::Case;
@@ -216,6 +217,8 @@ pub enum TextFunction {
     Parse { ty: Type, explains: bool },
     /// The same for a decimal with [128 bits](crate::large), which is an empty text if there's none.
     LargeDecimal { digits: u8, scale: u8 },
+    /// The [stored](intervals) interval that it stands for. If there's none, the result is an [error](error_at) that's longer than any interval, or an empty text without `explains`.
+    ReadInterval { explains: bool },
     /// The same for a date or a timestamp in a format.
     ParseMoment { format: Arc<MomentFormat>, explains: bool },
     /// A value in JSON. If there's none, the second number of the result is [`json::MISSING`]. See [`Expr::json`](crate::Expr::json).
@@ -255,6 +258,7 @@ pub unsafe fn run_text(function: &TextFunction, kernel: TextFn, other: impl Fn()
             TextFunction::Parse { ty, explains } => parse::parse_unusual(some, *ty, *explains, to, work),
             TextFunction::ParseMoment { format, explains } => moments::read_unusual(format, some, *explains, to, work),
             TextFunction::LargeDecimal { digits, scale } => unsafe { large::parse::parse_unusual(some, *digits, *scale, to.cast(), work) },
+            TextFunction::ReadInterval { explains } => read_intervals::read_unusual(some, *explains, to.cast(), work),
             TextFunction::Json(function) => json::find_unusual(std::slice::from_ref(function), some, to, work),
             TextFunction::JsonContains(contains) => some.iter().enumerate().for_each(|(i, text)| unsafe { to.cast::<i32>().add(i).write_unaligned(contains.apply(text.bytes()) as i32) }),
             TextFunction::JsonRecord(record) => json::find_unusual(&record.functions, some, to, work),
@@ -298,6 +302,7 @@ impl TextFunction {
             TextFunction::Substring(_) | TextFunction::Trim(_) | TextFunction::Split { .. } => Type::Text,
             TextFunction::JsonRecord(_) | TextFunction::JsonEntry(_) => Type::Text,
             TextFunction::LargeDecimal { digits, scale } => Type::LargeDecimal { digits: *digits, scale: *scale },
+            TextFunction::ReadInterval { .. } => Type::Interval(IntervalKind::Parts),
             _ if self.makes_text() => Type::Text,
             TextFunction::Regex(regex) => regex.ty(),
             TextFunction::Parse { ty, .. } => *ty,
@@ -312,7 +317,7 @@ impl TextFunction {
         if let TextFunction::List(function) = self {
             return function.makes_text();
         }
-        matches!(self, TextFunction::Case(_) | TextFunction::Capitalize | TextFunction::Replace(_) | TextFunction::Quote | TextFunction::Csv(_) | TextFunction::PathPart | TextFunction::IntervalText | TextFunction::JsonString | TextFunction::Reverse | TextFunction::Digest(_) | TextFunction::Encode(_) | TextFunction::Decode(_) | TextFunction::Translate(_) | TextFunction::Pad(_) | TextFunction::Repeat(_) | TextFunction::LargeDecimal { .. })
+        matches!(self, TextFunction::Case(_) | TextFunction::Capitalize | TextFunction::Replace(_) | TextFunction::Quote | TextFunction::Csv(_) | TextFunction::PathPart | TextFunction::IntervalText | TextFunction::JsonString | TextFunction::Reverse | TextFunction::Digest(_) | TextFunction::Encode(_) | TextFunction::Decode(_) | TextFunction::Translate(_) | TextFunction::Pad(_) | TextFunction::Repeat(_) | TextFunction::LargeDecimal { .. } | TextFunction::ReadInterval { .. })
     }
 
     /// How the results are stored.
@@ -393,6 +398,7 @@ impl TextFunction {
             TextFunction::Regex(regex) => regex.apply_text(text),
             TextFunction::List(function) => function.apply_text(text),
             TextFunction::LargeDecimal { digits, scale } => large::parse::parsed(text, *digits, *scale).map_or(vec![], large::to_bytes),
+            TextFunction::ReadInterval { explains } => read_intervals::simple(text, *explains),
             // It stays as it is, and the second number says whether it's valid.
             TextFunction::Parse { ty: Type::Json, .. } => text.to_vec(),
             TextFunction::Json(_) => unreachable!("there may be no result"),
@@ -428,6 +434,7 @@ impl TextFunction {
             TextFunction::Parse { ty, .. } => return parse::kernel(*ty),
             TextFunction::ParseMoment { format, .. } => return format.kernel(),
             TextFunction::LargeDecimal { digits, scale } => return large::parse::kernel(*digits, *scale),
+            TextFunction::ReadInterval { explains } => return read_intervals::kernel(*explains),
             TextFunction::Json(function) => return json::find_kernel(std::slice::from_ref(function), false),
             TextFunction::JsonContains(contains) => return contains.kernel(),
             TextFunction::JsonRecord(record) => return json::find_kernel(&record.functions, false),
@@ -505,6 +512,7 @@ impl TextFunction {
             TextFunction::Parse { explains, .. } => parse::work_size(lens, *explains, parse::AROUND),
             TextFunction::ParseMoment { format, explains } => parse::work_size(lens, *explains, format.around()),
             TextFunction::LargeDecimal { .. } => WorkSize { strings: lens.count() * large::LONGEST + NEW_TEXT_SLACK, ..WorkSize::default() },
+            TextFunction::ReadInterval { explains } => read_intervals::work_size(lens, *explains),
             TextFunction::Json(function) => function.work_size(lens),
             TextFunction::JsonRecord(record) => record.work_size(lens),
             TextFunction::List(function) => function.work_size(lens),
@@ -614,6 +622,7 @@ impl TextFunction {
             TextFunction::Parse { ty, .. } => [Converter::memory(), ty.zone().map_or(vec![], Zone::memory)].concat(),
             TextFunction::ParseMoment { format, .. } => format.memory(),
             TextFunction::LargeDecimal { .. } => large::parse::memory(),
+            TextFunction::ReadInterval { .. } => read_intervals::memory(),
             TextFunction::Json(function) => function.memory(),
             TextFunction::JsonString => vec![json::string::memory()],
             TextFunction::PathPart => vec![path::memory()],
@@ -958,7 +967,7 @@ impl fmt::Debug for TextFunction {
             TextFunction::Repeat(count) => write!(f, "Repeat({count})"),
             TextFunction::Parse { ty, .. } => write!(f, "Parse({ty})"),
             TextFunction::ParseMoment { format, .. } => write!(f, "ParseMoment({format:?})"),
-            TextFunction::LargeDecimal { .. } => write!(f, "Parse({})", self.ty()),
+            TextFunction::LargeDecimal { .. } | TextFunction::ReadInterval { .. } => write!(f, "Parse({})", self.ty()),
             TextFunction::Json(function) => write!(f, "{function:?}"),
             TextFunction::JsonRecord(record) => write!(f, "{:?}", record.functions),
             TextFunction::JsonContains(contains) => write!(f, "JsonContains({contains})"),

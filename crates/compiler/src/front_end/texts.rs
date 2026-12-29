@@ -3,7 +3,7 @@
 use super::{
     expression::{Scope, constant_text, integer, invalid, is_null, like, of_regex, of_text, text, whole_number},
     lists,
-    running_texts::START_OF_TEXT,
+    running_texts::PART_OF_TEXT,
     types::{self, calculation, either, long, unless},
     unsupported,
 };
@@ -31,8 +31,8 @@ pub fn function(expr: &ast::Expr, name: &str, arguments: &[ast::Expr], scope: &m
         ("unhex" | "from_hex", [value]) => text(expr, value, scope).and_then(|value| decoded(value, Encoding::Hex)),
         ("regexp_count", [value, pattern, others @ ..]) if others.len() <= 2 => counted(expr, value, pattern, others, scope),
         ("regexp_split_to_array" | "regexp_split" | "string_split_regex" | "str_split_regex", [value, pattern, options @ ..]) if options.len() <= 1 => split(expr, value, pattern, options.first(), scope),
-        (name, [value, count]) if name.trim_matches('"') == START_OF_TEXT => {
-            text(expr, value, scope).and_then(|value| Ok(Expr::of_row(RowFunction::Start, vec![value, whole_number(expr, count, scope)?])))
+        (name, [value, from, to]) if name.trim_matches('"') == PART_OF_TEXT => {
+            text(expr, value, scope).and_then(|value| Ok(Expr::of_row(RowFunction::Part, vec![value, whole_number(expr, from, scope)?, whole_number(expr, to, scope)?])))
         }
         ("version", []) => Ok(Expr::text(concat!("sqlasm ", env!("CARGO_PKG_VERSION")).as_bytes())),
         ("chr", [number]) => whole_number(expr, number, scope).and_then(character),

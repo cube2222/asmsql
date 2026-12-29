@@ -19,7 +19,7 @@ use super::{
 use crate::{
     Aggregate, Arithmetic, Comparison, Error, Expr, ExprKind, FloatFunction, IntervalKind, KeySet, Origin, Plan, Query, Result, RowFunction, TextFunction, Type,
     calendar::{DAY, SECOND},
-    intervals::{IntervalPart, MONTH},
+    intervals::{IntervalPart, LONG, MONTH},
     plan::type_of_missing_keys,
     text::cannot_convert,
 };
@@ -599,6 +599,23 @@ fn divided(expr: &ast::Expr, sides: (Timed, Timed)) -> Result<Timed> {
 /// The interval that a text stands for.
 pub fn constant(text: &str) -> Result<Interval> {
     dates::Interval::new(text, None).map(Interval::from).ok_or_else(|| Error::NotConverted(cannot_convert(text.as_bytes(), Type::Interval(IntervalKind::Parts))))
+}
+
+/// The same for a text that isn't known yet. If there's none, that's an error, or null.
+pub fn of_text(text: Expr, or_null: bool) -> Result<Expr> {
+    if let ExprKind::Text(text) = &text.kind {
+        let known = constant(&String::from_utf8_lossy(text.bytes()));
+        return if known.is_err() && or_null { Ok(Expr::null(PARTS)) } else { known?.value() };
+    }
+    let value = Expr::of_text(TextFunction::ReadInterval { explains: !or_null }, text);
+    let len = Expr::of_text(TextFunction::Length, value.clone().as_text(Type::Text));
+    let is = |op, count: usize| Expr::compare(op, len.clone(), number(count as i64));
+    if or_null {
+        return Ok(Expr::case(is(Comparison::Eq, 0), Expr::null(PARTS), value));
+    }
+    // An error is always longer than an interval.
+    let error = Expr::case(is(Comparison::Gt, LONG), value.clone().rest(), number(0));
+    Ok(Expr { ty: PARTS, kind: ExprKind::Parsed { value: Box::new(value), error: Box::new(error) } })
 }
 
 /// `INTERVAL '1 day'`, `INTERVAL '1' DAY` or `INTERVAL (n + 1) DAY`.

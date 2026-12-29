@@ -239,7 +239,7 @@ impl Aggregate {
             Aggregate::MostOften { of, .. } | Aggregate::ApproximateCount { of, is_sketch: false } => return Some(of),
             _ => return None,
         };
-        // Numbers are easier to compare than the texts that they become in a list.
-        of.value().filter(|_| of.ranked().is_none()).map(|value| if let Aggregate::Concat(_) = **of { collected(value).0 } else { value })
+        // Numbers are easier to compare than the texts that they become in a list. And different numbers can have some of the same pieces.
+        of.value().filter(|_| of.ranked().is_none()).map(|value| if let Aggregate::Concat(_) = **of { collected(value).0 } else { value.whole().unwrap_or(value) })
     }
 }

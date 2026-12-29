@@ -697,7 +697,7 @@ fn numbers_of_characters() {
 #[test]
 fn several_values() {
     const FUNCTIONS: [RowFunction; 8] =
-        [RowFunction::Substring, RowFunction::Start, RowFunction::Repeat, RowFunction::Position, RowFunction::Replace, RowFunction::Split, RowFunction::Extreme { largest: true }, RowFunction::Extreme { largest: false }];
+        [RowFunction::Substring, RowFunction::Part, RowFunction::Repeat, RowFunction::Position, RowFunction::Replace, RowFunction::Split, RowFunction::Extreme { largest: true }, RowFunction::Extreme { largest: false }];
     let mut random = Random(17);
     for round in 0..1000 {
         let function = FUNCTIONS[round % FUNCTIONS.len()];

@@ -62,7 +62,7 @@ struct Digits {
 /// See [`TextFn`](crate::TextFn). Stops at the first text that isn't written in the usual way, or that has no result.
 pub fn kernel(digits: u8, scale: u8) -> Function {
     let (mut texts, at) = InTexts::new();
-    texts.empty_error = 0;
+    texts.empty = [0; 2];
     let (end, out, work, unusual) = (texts.end(), texts.out(), texts.work(), texts.unusual());
     let f = texts.f();
     let (at, negative) = skip_sign(f, at);

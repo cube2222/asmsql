@@ -338,6 +338,9 @@ A `TIMESTAMPTZ` is a moment, and shown as the local time in the zone of the sess
 | `t + (u - t)` where clocks change in between | **An hour off** | `u` | `u` | `u` |
 | `INTERVAL '100000000 months'` | Works | Works | Works | Error |
 | `INTERVAL '1 day' * 2.5` | Works | Works | Error | Works |
+| `'1h30m'::INTERVAL` | Works | Works | Error | Works |
+| `'P1DT12H'`, `'3 10:20:30'` and `'1 day, 2:03:04'` as intervals | Works | Error | Error | Works |
+| `'5'::INTERVAL` | 5 seconds | 5 seconds | **5 months** | 5 seconds |
 
 - **An interval has months, days and time,** as in all others, and is printed the way it was written or calculated. If only its length matters, a month has 30 days and a day 24 hours: for comparing, joining, grouping and sorting. So `DISTINCT` returns one row for 24 hours and 1 day, as in PostgreSQL and DuckDB, and it can be either of them.
 - **The sum of differences between timestamps** is split into days and time again, because it's a single number in here. The others add the days and the time on their own. The length is the same.
@@ -660,7 +663,8 @@ What `events/year=2024/month=5/a.parquet` means. Tried on 2026-12-29 with DuckDB
 | Frames whose size depends on the row | Error | Works | Error | Not supported |
 | `median` in a sliding frame | Error | Works | Works | Not supported |
 | A running sum that's too large in between | Works | Works | Wraps around | Error |
-| `string_agg(s, ',') OVER (ORDER BY o)`, `array_agg` | Works | Works | Works | Works, but not with `ROWS` |
+| `string_agg(s, ',') OVER (ORDER BY o)`, `array_agg` | Works | Works | Works | Works |
+| The same with `ROWS BETWEEN 2 PRECEDING AND CURRENT ROW` | Works | Works | Error, also for all other frames that move | Works, but not with `EXCLUDE` |
 | `lag(x, 1, 1.5)` for whole numbers | Decimal | 2 | 1 | Decimal |
 | `nth_value(x, 0)` | Error | Null | Null | Error |
 | `arg_max(a, b)`, `max_by` | Error | Leaves out rows where either is null | Error | Like DuckDB |

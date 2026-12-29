@@ -12,8 +12,8 @@
 //!
 //! Here, both parts only become queries. How they run is up to the [`Planner`](crate::Planner).
 
-use super::{Body, sets::{SetOperation, Side}, statement::uses_itself, subqueries::{Context, Outer, Values, id}, tables::Inputs, types, unsupported};
-use crate::{Error, Expr, Facts, JoinTree, Origin, Plan, Query, Recursion as AllRounds, Result, Rounds, Schema, SubqueryId, Type};
+use super::{Body, sets::{SetOperation, Side}, statement::uses_itself, subqueries::{Context, Outer, Values, id}, tables::{Found, Inputs}, types, unsupported};
+use crate::{Error, Expr, Facts, Origin, Plan, Query, Recursion as AllRounds, Result, Rounds, Schema, SubqueryId, Type};
 use sqlparser::ast;
 use std::rc::Rc;
 
@@ -172,20 +172,18 @@ fn same_type(first: Type, next: Type) -> Option<Type> {
 const MOST_DIGITS: u8 = 18;
 
 /// The table with the rows of the last round. If each of them belongs to some values of the outer rows, it's only joined with these.
-pub fn last_round(round: RoundOf, context: &Context, inputs: &mut Inputs, outer: Option<&dyn Outer>) -> Result<(super::Columns, JoinTree)> {
+pub fn last_round(round: RoundOf, context: &Context, inputs: &mut Inputs, outer: Option<&dyn Outer>) -> Result<Found> {
     let Round { schema, values } = &*context.round(round.id());
     let (mut columns, tree) = inputs.add_table(Origin::LastRound(round.id()), schema.clone());
-    let Some(values) = values else { return Ok((columns, tree)) };
+    let Some(values) = values else { return Ok((columns, tree, vec![])) };
     let own = columns.supported.split_off(columns.supported.len() - values.keys);
     if context.is_looking() {
-        return Ok((columns, tree));
+        return Ok((columns, tree, vec![]));
     }
     // A subquery that reads it uses all of these values, and then it runs for the same ones.
-    let Some((outer, (_, exprs))) = outer.and_then(|outer| Some((outer, outer.values().filter(|(known, _)| known.query == values.query)?))) else {
+    let Some((_, exprs)) = outer.and_then(|outer| outer.values()).filter(|(known, _)| known.query == values.query) else {
         return round.unsupported("a subquery that uses the tables before it, and reads");
     };
-    for (number, own) in own.into_iter().enumerate() {
-        outer.link(values.is_same(number, exprs[number].clone(), own.expr));
-    }
-    Ok((columns, tree))
+    let open = own.into_iter().enumerate().map(|(number, own)| values.is_same(number, exprs[number].clone(), own.expr)).collect();
+    Ok((columns, tree, open))
 }

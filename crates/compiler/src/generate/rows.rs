@@ -8,7 +8,7 @@ use super::{
     texts::{self, NewTexts},
 };
 use crate::{
-    Arithmetic, BestText, Bounds, Check, ColumnType, ConstantText, DateFunction, Exact, Field, FieldType, Input, Layout, Loop, Pipeline, Step, Text, TextPart, TextVars, Type, Value, compare_texts,
+    Arithmetic, BestText, Bounds, Check, ColumnType, ConstantText, DateFunction, Exact, Field, FieldType, Input, Layout, Loop, NumberForm, Pipeline, Step, Text, TextPart, TextVars, Type, Value, compare_texts,
     WindowState, compare_with, conversion_can_fail, has_only_digits, hash, pieces::{Content, Pieces}, products_of, sketch::emit_add, Hashing};
 use backend::{BitRange, Builder, Cond, D, D2, Label, Mask, P, S4, Val, Var, X};
 use std::{collections::{BTreeMap, HashMap}, mem::offset_of};
@@ -1022,21 +1022,21 @@ impl Generator<'_> {
         let numbers: Vec<Vec<Var<X>>> = parts.iter().map(|part| match part {
             TextPart::Constant(_) => vec![],
             TextPart::Text(text) => text.iter().map(&mut number).collect(),
-            TextPart::Number { value, .. } | TextPart::Padded { value, .. } | TextPart::InBits { value, .. } => vec![number(value)],
+            TextPart::Number { value, .. } | TextPart::InForm { value, .. } => vec![number(value)],
         }).collect();
         let mut writer = TextWriter::new(self.f, self.strings.unwrap());
         let is_fixed = |part: &TextPart| match part {
             TextPart::Constant(_) => true,
-            TextPart::Padded { value, digits } => has_only_digits(self.bounds[value.0], *digits),
+            TextPart::InForm { value, form: NumberForm::Padded(digits) } => has_only_digits(self.bounds[value.0], *digits),
             _ => false,
         };
         let all: Vec<_> = parts.iter().zip(numbers).zip(options).collect();
         for group in all.chunk_by(|((left, _), _), ((right, _), _)| is_fixed(left) && is_fixed(right)) {
-            let is_form = group.iter().any(|((part, _), _)| is_fixed(part) && matches!(part, TextPart::Padded { .. }));
+            let is_form = group.iter().any(|((part, _), _)| is_fixed(part) && matches!(part, TextPart::InForm { .. }));
             if is_form {
                 let form: Vec<FormPart> = group.iter().map(|((part, numbers), _)| match part {
                     TextPart::Constant(text) => FormPart::Text(text.bytes()),
-                    TextPart::Padded { digits, .. } => FormPart::Number(numbers[0], *digits as usize),
+                    TextPart::InForm { form: NumberForm::Padded(digits), .. } => FormPart::Number(numbers[0], *digits as usize),
                     _ => unreachable!("it isn't fixed"),
                 }).collect();
                 writer.form_of(&form);
@@ -1047,8 +1047,11 @@ impl Generator<'_> {
                     TextPart::Constant(text) => writer.constant(text),
                     TextPart::Text(_) => writer.text([numbers[0], numbers[1]]),
                     TextPart::Number { value, ty, .. } => writer.value(numbers[0], *ty, self.bounds[value.0], *present),
-                    TextPart::Padded { value, digits } => writer.padded(numbers[0], *digits, self.bounds[value.0]),
-                    TextPart::InBits { each, .. } => writer.in_bits(numbers[0], *each),
+                    TextPart::InForm { value, form } => match form {
+                        NumberForm::Padded(digits) => writer.padded(numbers[0], *digits, self.bounds[value.0]),
+                        NumberForm::Bits(each) => writer.in_bits(numbers[0], *each),
+                        NumberForm::Character => writer.character(numbers[0]),
+                    },
                 }
             }
         }

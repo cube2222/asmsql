@@ -8,10 +8,11 @@
 //! ```
 
 use super::{
-    CalculatedLike, CalculatedRegex, ConstantText, NEW_TEXT_SLACK, Replace, Substring, Text, TextFunction, TextVars, TextWork, compare_texts, constants,
+    CalculatedLike, CalculatedRegex, ConstantText, NEW_TEXT_SLACK, Replace, Substring, Text, TextFunction, TextVars, TextWork, Translate, compare_texts, constants,
     find::{self, Needle, PartNumber, longest_replaced},
     intervals, json::JsonChange, length, list::{self, ListRow}, pad,
     substring::{branch_if_not_ascii, part, walk},
+    translate,
 };
 use crate::{Bounds, ColumnType, IntervalKind, Type, large::{self, LargeFunction}};
 use backend::{Builder, Cond, Function, P, Val, Var, X};
@@ -27,6 +28,8 @@ pub enum RowFunction {
     Position,
     /// The first text with the third one in place of the second one.
     Replace,
+    /// The first text with other characters in place of some, see [`translate`]. These are in the second one, and the others at the same places in the third one.
+    Translate,
     /// A part of the first text, which the second one splits. See [`TextFunction::Split`](super::TextFunction::Split).
     Split,
     /// The larger or the smaller one of two texts. Unlike for all others, null doesn't count.
@@ -151,7 +154,7 @@ impl RowFunction {
         match self {
             RowFunction::Substring | RowFunction::Repeat => 1,
             RowFunction::Position | RowFunction::Split | RowFunction::Extreme { .. } => 2,
-            RowFunction::Replace => 3,
+            RowFunction::Replace | RowFunction::Translate => 3,
             RowFunction::Like(like) => 1 + like.pieces(),
             RowFunction::Interval => 0,
             RowFunction::Regex(regex) => regex.texts(),
@@ -167,7 +170,7 @@ impl RowFunction {
             RowFunction::Interval => 3,
             RowFunction::Substring => 2,
             RowFunction::Repeat | RowFunction::Split => 1,
-            RowFunction::Position | RowFunction::Replace | RowFunction::Extreme { .. } | RowFunction::Like(_) | RowFunction::Regex(_) | RowFunction::Json(_) => 0,
+            RowFunction::Position | RowFunction::Replace | RowFunction::Translate | RowFunction::Extreme { .. } | RowFunction::Like(_) | RowFunction::Regex(_) | RowFunction::Json(_) => 0,
             RowFunction::List { of, kind } => kind.numbers(of),
             RowFunction::Large(function) => function.small as usize,
         }
@@ -220,6 +223,7 @@ impl RowFunction {
         match self {
             RowFunction::Repeat => rows.map(|row| pad::repeated(len(row, 0), row[2] as i64)).sum::<usize>() + NEW_TEXT_SLACK,
             RowFunction::Replace => rows.map(|row| longest_replaced(len(row, 0), len(row, 1), len(row, 2))).sum::<usize>() + NEW_TEXT_SLACK,
+            RowFunction::Translate => rows.map(|row| translate::longest(len(row, 0))).sum::<usize>() + NEW_TEXT_SLACK,
             RowFunction::List { of, kind } => kind.work_size(of, values, rows.len()),
             RowFunction::Large(function) if function.ty().is_text() => rows.len() * function.longest() + NEW_TEXT_SLACK,
             RowFunction::Interval => rows.len() * intervals::LONG + NEW_TEXT_SLACK,
@@ -271,6 +275,7 @@ impl RowFunction {
             }
             RowFunction::Repeat => pad::simple_repeat(texts[0], numbers[0]),
             RowFunction::Replace => find::simple_replace(texts[0], texts[1], texts[2]),
+            RowFunction::Translate => translate::simple(texts[0], texts[1], texts[2]),
             RowFunction::Split => find::simple_split(texts[1], texts[0], numbers[0]).to_vec(),
             RowFunction::Extreme { largest } => if (texts[0] > texts[1]) == largest { texts[0] } else { texts[1] }.to_vec(),
             RowFunction::List { of, kind: ListRow::Concat } => list::simple_concat(of, [texts[0], texts[1]]),
@@ -294,6 +299,7 @@ impl RowFunction {
             RowFunction::Repeat => TextFunction::Repeat(numbers[0].clamp(0, u32::MAX as i64) as u32),
             RowFunction::Position => TextFunction::Position(ConstantText::new(texts[0]?)),
             RowFunction::Replace => TextFunction::Replace(Replace::new(texts[0]?, texts[1]?)),
+            RowFunction::Translate => TextFunction::Translate(Translate::new(texts[0]?, texts[1]?)),
             RowFunction::Split => TextFunction::Split { delimiter: ConstantText::new(texts[0]?), number: numbers[0] },
             RowFunction::Extreme { .. } | RowFunction::Large(_) | RowFunction::Json(_) | RowFunction::Interval => return None,
             RowFunction::Like(like) => TextFunction::like(like.constant(&texts.iter().copied().collect::<Option<Vec<_>>>()?)),
@@ -367,6 +373,7 @@ impl RowFunction {
                 let [from, to] = [1, 2].map(|text| Needle::of(f, texts[text]));
                 find::replace(f, texts[0], strings, &from, &to)
             }
+            RowFunction::Translate => translate::emit(f, [texts[0], texts[1], texts[2]], strings),
             RowFunction::Split => {
                 let delimiter = Needle::of(f, texts[1]);
                 find::split(f, &delimiter, texts[0], PartNumber::Number(numbers[0]))

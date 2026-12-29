@@ -5,7 +5,7 @@
 
 use super::{Table, numbers, steps::Steps};
 use crate::{
-    Bounds, Column, EachValue, Estimate, Expr, ExprKind, Facts, Input, Made, MadeOf, Nulls, Pipeline, PipelineColumn, RowFunction, Step, TextPart, Type, Value,
+    Bounds, Column, EachValue, Estimate, Expr, ExprKind, Facts, Input, Made, MadeOf, Nulls, NumberForm, Pipeline, PipelineColumn, RowFunction, Step, TextPart, Type, Value,
     has_only_digits, lists::{ListRow, values_of}, print::longest,
 };
 use std::sync::Arc;
@@ -55,17 +55,16 @@ impl Table<'_> {
                 made.push(TextPart::Constant(text.clone()));
                 continue;
             }
-            if let ExprKind::Padded { value, digits } = &part.kind {
+            if let ExprKind::InForm { value, form } = &part.kind {
                 let value = self.numbers_of(steps, value, known)[0];
-                // Otherwise, there are at most 16 of them and a sign.
-                bytes += if has_only_digits(steps.bounds(value), *digits) { *digits as usize } else { 17 };
-                made.push(TextPart::Padded { value, digits: *digits });
-                continue;
-            }
-            if let ExprKind::InBits { value, each } = &part.kind {
-                let value = self.numbers_of(steps, value, known)[0];
-                bytes += 64 / *each as usize;
-                made.push(TextPart::InBits { value, each: *each });
+                bytes += match form {
+                    NumberForm::Padded(digits) if has_only_digits(steps.bounds(value), *digits) => *digits as usize,
+                    // At most 16 digits and a sign.
+                    NumberForm::Padded(_) => 17,
+                    NumberForm::Bits(each) => 64 / *each as usize,
+                    NumberForm::Character => char::MAX.len_utf8(),
+                };
+                made.push(TextPart::InForm { value, form: *form });
                 continue;
             }
             let number = optional_number(&part, known);

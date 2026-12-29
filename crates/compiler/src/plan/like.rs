@@ -2,7 +2,7 @@
 
 use super::{Expr, ExprKind, Type};
 use crate::{
-    CalculatedLike, Case, Pattern, RowFunction, TextFunction, Wildcards,
+    CalculatedLike, Case, NumberForm, Pattern, RowFunction, TextFunction, Wildcards,
     text::{MOST_PIECES, has_cases},
 };
 use std::slice::from_ref;
@@ -30,7 +30,7 @@ impl Expr {
     fn lowercase(self) -> Expr {
         match self.kind {
             ExprKind::Concat(parts) => Expr::concat(parts.into_iter().map(Expr::lowercase).collect()),
-            ExprKind::Padded { .. } | ExprKind::InBits { .. } => self,
+            ExprKind::InForm { form: NumberForm::Padded(_) | NumberForm::Bits(_), .. } => self,
             // They are printed like that. A year before the first one has a `(BC)` after it.
             _ if !self.ty.is_text() && !matches!(self.ty.without_zone(), Type::Date | Type::Timestamp | Type::TimestampNs) => self,
             _ => Expr::of_text(TextFunction::Case(Case::Lower), Expr::concat(vec![self])),
@@ -45,7 +45,7 @@ impl Expr {
         match &self.kind {
             ExprKind::Null => true,
             ExprKind::Text(text) => !String::from_utf8_lossy(text.bytes()).contains(is_special),
-            ExprKind::Padded { .. } | ExprKind::InBits { .. } => !escape.is_some_and(of_values),
+            ExprKind::InForm { form, .. } => *form != NumberForm::Character && !escape.is_some_and(of_values),
             _ if !self.ty.is_text() => !escape.is_some_and(of_values),
             // Changing the case of another letter could make one.
             _ if escape.is_some_and(|escape| of_values(escape) || has_cases(escape)) => false,

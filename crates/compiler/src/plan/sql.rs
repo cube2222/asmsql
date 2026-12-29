@@ -3,7 +3,7 @@
 
 use super::{Aggregate, Arithmetic, Comparison, Expr, ExprKind, OfPairs, Rank, SortKey, Spread, Type, WindowFunction, WindowPlace, WindowValue, aggregates::collected};
 use crate::{
-    Case, FloatFunction, RowFunction, TextFunction, ZoneKind,
+    Case, FloatFunction, NumberForm, RowFunction, TextFunction, ZoneKind,
     calendar::DateFunction, from_float_order,
     intervals::{IntervalPart, simple_text},
     json_values::{Form, Shape},
@@ -48,8 +48,12 @@ impl Expr {
         let function = |name: &str, values: &[Expr]| format!("{name}({})", values.iter().map(of).collect::<Vec<_>>().join(", "));
         match &self.kind {
             ExprKind::Column(number) => column(*number),
-            ExprKind::InBits { value, each } => format!("{}({})", if *each == 4 { "to_hex" } else { "to_binary" }, of(value)),
-            ExprKind::Rest(value) | ExprKind::Parsed { value, .. } | ExprKind::Padded { value, .. } | ExprKind::Cast(value) | ExprKind::FloatOrder(value) | ExprKind::FromFloatOrder(value) => of(value),
+            ExprKind::InForm { value, form } => match form {
+                NumberForm::Padded(_) => of(value),
+                NumberForm::Bits(each) => format!("{}({})", if *each == 4 { "to_hex" } else { "to_binary" }, of(value)),
+                NumberForm::Character => format!("chr({})", of(value)),
+            },
+            ExprKind::Rest(value) | ExprKind::Parsed { value, .. } | ExprKind::Cast(value) | ExprKind::FloatOrder(value) | ExprKind::FromFloatOrder(value) => of(value),
             ExprKind::OfText { function, value } => of_text(function, value, column),
             ExprKind::Constant(number) => constant(*number, self.ty),
             ExprKind::LargeConstant(number) => large::printed(*number, self.ty.scale()),
@@ -169,7 +173,7 @@ impl Expr {
     fn within(&self, column: Names) -> String {
         let text = self.sql(column);
         let is_single = match &self.kind {
-            ExprKind::Cast(value) | ExprKind::Rest(value) | ExprKind::Parsed { value, .. } | ExprKind::Padded { value, .. } | ExprKind::FloatOrder(value) | ExprKind::FromFloatOrder(value) => return value.within(column),
+            ExprKind::Cast(value) | ExprKind::Rest(value) | ExprKind::Parsed { value, .. } | ExprKind::InForm { value, form: NumberForm::Padded(_) } | ExprKind::FloatOrder(value) | ExprKind::FromFloatOrder(value) => return value.within(column),
             ExprKind::Concat(_) | ExprKind::Arithmetic { .. } | ExprKind::FloatArithmetic { .. } | ExprKind::Compare { .. } | ExprKind::In { .. } | ExprKind::And(_) | ExprKind::Or(_) | ExprKind::Not(_) | ExprKind::IsNull(_) | ExprKind::InZone { .. } => false,
             ExprKind::OfText { function, .. } => !matches!(function, TextFunction::Equals(_) | TextFunction::Within(_) | TextFunction::In(_) | TextFunction::Like(_) | TextFunction::Regex(_)),
             ExprKind::OfRow { function, .. } => !matches!(function, RowFunction::Like(_) | RowFunction::List { kind: ListRow::Any(_) | ListRow::Concat, .. }),

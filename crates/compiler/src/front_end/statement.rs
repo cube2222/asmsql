@@ -194,6 +194,11 @@ impl Dialect for QueryDialect {
         true
     }
 
+    /// As in `E'a\nb'`.
+    fn supports_string_escape_constant(&self) -> bool {
+        true
+    }
+
     fn supports_select_wildcard_except(&self) -> bool {
         true
     }
@@ -239,7 +244,14 @@ impl Dialect for QueryDialect {
 
 /// All tokens of a script. Each of them has another place, also in different statements.
 pub(super) fn tokenized(sql: &str) -> Result<Vec<TokenWithSpan>> {
-    let tokens = Tokenizer::new(&QueryDialect, sql).tokenize_with_location().map_err(ParserError::from)?;
+    let mut tokens = Tokenizer::new(&QueryDialect, sql).tokenize_with_location().map_err(ParserError::from)?;
+    // Only the tokenizer has to know that a text can be written like that.
+    for token in &mut tokens {
+        token.token = match std::mem::replace(&mut token.token, Token::EOF) {
+            Token::EscapedStringLiteral(text) | Token::DollarQuotedString(ast::DollarQuotedString { value: text, .. }) => Token::SingleQuotedString(text),
+            token => token,
+        };
+    }
     // The parser doesn't know these types in front of a string, but it knows other names for them.
     const NAMES: [(&str, &str); 3] = [("timestamp_ns", "TIMESTAMP"), ("timestamptz_ns", "TIMESTAMPTZ"), ("time_ns", "TIME")];
     let other_name = |token: &Token| match token {

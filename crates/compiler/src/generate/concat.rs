@@ -343,6 +343,35 @@ impl<'a> TextWriter<'a> {
         }
     }
 
+    /// The character with this number, which has to be one.
+    pub fn character(&mut self, number: Var<X>) {
+        let f = &mut *self.f;
+        // 6 bits for each byte, with the last ones in the lowest byte. The first byte also says how many there are.
+        let mut bytes = f.and_x_imm(number, Mask(BitRange { start: 0, len: 6 }));
+        for (place, bits) in [(1, 6), (2, 12), (3, 18)] {
+            let more = f.lsr_x(number, bits);
+            let more = f.and_x_imm(more, Mask(BitRange { start: 0, len: 6 }));
+            bytes = f.add_x_lsl(bytes, more, 8 * place);
+        }
+        let (mut marks, mut count) = (f.constant::<X>(0xf080_8080), f.constant::<X>(4));
+        for (len, limit, mark) in [(3, 0x10000, 0xe0_8080), (2, 0x800, 0xc080)] {
+            let (limit, mark, len) = (f.constant::<X>(limit), f.constant::<X>(mark), f.constant::<X>(len));
+            marks = f.select_x(number, Cond::Below, limit, mark, marks);
+            count = f.select_x(number, Cond::Below, limit, len, count);
+        }
+        let several = f.orr_x(bytes, marks);
+        let (limit, one) = (f.constant::<X>(0x80), f.constant::<X>(1));
+        let bytes = f.select_x(number, Cond::Below, limit, number.fixed(), several);
+        let count = f.select_x(number, Cond::Below, limit, one, count);
+        let all = f.constant::<X>(8);
+        let unused = f.sub_x(all, count);
+        let unused = f.lsl_x(unused, 3);
+        let bytes = f.lsl_x_by(bytes, unused);
+        let bytes = f.rev_x(bytes);
+        let bytes = f.fmov_d_x(bytes).cast();
+        self.write(bytes, count);
+    }
+
     /// Fixed texts, and numbers with a fixed number of digits in between. All that fit into a vector become digits together, and are written together:
     ///
     /// ```text

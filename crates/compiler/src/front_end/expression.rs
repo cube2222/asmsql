@@ -1,6 +1,6 @@
 //! Turns expressions in SQL into typed ones.
 
-use super::{Columns, Output, best_rows::{self, Which}, changing_json, days, grouping::Keys, integers, intervals, json, level::Level, lists, making_json, outside::is_name, pairs, quantiles::{self, Quantiles}, series::Series, sort_key, star::Star, subqueries::{self, Around}, tables::TableScope, types, unnest, unsigned, unsupported, windows, zones};
+use super::{Columns, Output, best_rows::{self, Which}, changing_json, days, grouping::Keys, integers, intervals, json, level::Level, lists, making_json, outside::is_name, pairs, quantiles::{self, Quantiles}, series::Series, sort_key, star::Star, subqueries::{self, Around}, tables::TableScope, texts, types, unnest, unsigned, unsupported, windows, zones};
 use crate::{
     Aggregate, Arithmetic, CalculatedLike, CalculatedRegex, Case, Comparison, ConstantText, Error, Expr, ExprKind, FloatFunction, Regex, Result, RowFunction, SortKey, Spread, TextFunction, TextOfRows, Trim, Type, json_values::{Form, Shape}, parse_text,
     text::cannot_convert,
@@ -276,6 +276,11 @@ fn any_expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
             let (time, exact) = (literal_of(&string.value.value, sql_type(&string.data_type, scope)?)?, literal_of(&string.value.value, Type::TimeNs)?);
             Ok(if types::constant(&types::as_time(time.clone(), Type::TimeNs)) == types::constant(&exact) { time } else { exact })
         }
+        // Any other type, as in `INTEGER '5'`.
+        ast::Expr::TypedString(string) => {
+            let text = Box::new(ast::Expr::Value(string.value.clone()));
+            expression(&ast::Expr::Cast { kind: CastKind::Cast, expr: text, data_type: string.data_type.clone(), format: None }, scope)
+        }
         _ if intervals::can_be_interval(expr) => intervals::calculated(expr, scope)?.value(),
         ast::Expr::UnaryOp { op, expr: inner } => match op {
             UnaryOperator::Plus => expression(inner, scope),
@@ -313,6 +318,10 @@ fn any_expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
             let conditions: Vec<Expr> = conditions.iter().map(condition).collect::<Result<_>>()?;
             first_true(conditions.into_iter().zip(values).collect(), otherwise)
         }
+        ast::Expr::SimilarTo { negated, expr: value, pattern, escape_char } => {
+            let matches = texts::similar(expr, value, pattern, escape_char.as_deref(), scope)?;
+            Ok(if *negated { not(matches) } else { matches })
+        }
         ast::Expr::Substring { expr: value, substring_from, substring_for, .. } => {
             let value = text(expr, value, scope)?;
             let start = substring_from.as_ref().map_or(Ok(Expr::constant(1, Type::Int64)), |start| whole_number(expr, start, scope))?;
@@ -329,6 +338,7 @@ fn any_expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
             let sides = [*trim_where != Some(TrimWhereField::Trailing), *trim_where != Some(TrimWhereField::Leading)];
             trim(expr, value, characters, sides, scope)
         }
+        ast::Expr::Overlay { expr: value, overlay_what, overlay_from, overlay_for } => texts::overlaid(expr, [value, overlay_what, overlay_from], overlay_for.as_deref(), scope),
         ast::Expr::Position { expr: needle, r#in: value } => Ok(Expr::of_row(RowFunction::Position, vec![text(expr, value, scope)?, text(expr, needle, scope)?])),
         ast::Expr::Floor { expr: value, field: CeilFloorKind::DateTimeField(DateTimeField::NoDateTime) } => types::whole(expression(value, scope)?, false),
         ast::Expr::Ceil { expr: value, field: CeilFloorKind::DateTimeField(DateTimeField::NoDateTime) } => types::whole(expression(value, scope)?, true),
@@ -451,7 +461,7 @@ fn binary(expr: &ast::Expr, left: &ast::Expr, op: &BinaryOperator, right: &ast::
     comparison(left, op, right, scope)
 }
 
-fn like(expr: &ast::Expr, value: &ast::Expr, pattern: &ast::Expr, escape: Option<&ast::Expr>, ignores_case: bool, scope: &mut dyn Scope) -> Result<Expr> {
+pub fn like(expr: &ast::Expr, value: &ast::Expr, pattern: &ast::Expr, escape: Option<&ast::Expr>, ignores_case: bool, scope: &mut dyn Scope) -> Result<Expr> {
     let (value, pattern) = (text(expr, value, scope)?, text(expr, pattern, scope)?);
     let Some(escape) = escape else { return Ok(Expr::like(value, pattern, Some('\\'), ignores_case)) };
     if is_null(escape) {
@@ -477,7 +487,7 @@ fn matches_regex(expr: &ast::Expr, value: &ast::Expr, pattern: &str, options: &s
 }
 
 /// The same, or something that's made from the matches, with a pattern that may be calculated. `others` are the pattern, and maybe what takes the place of a match.
-fn of_regex(expr: &ast::Expr, value: &ast::Expr, others: &[&ast::Expr], calculated: std::result::Result<CalculatedRegex, String>, scope: &mut dyn Scope) -> Result<Expr> {
+pub fn of_regex(expr: &ast::Expr, value: &ast::Expr, others: &[&ast::Expr], calculated: std::result::Result<CalculatedRegex, String>, scope: &mut dyn Scope) -> Result<Expr> {
     let texts: Vec<Expr> = [value].into_iter().chain(others.iter().copied()).map(|value| text(expr, value, scope)).collect::<Result<_>>()?;
     let calculated = calculated.map_err(|reason| Error::Unsupported(format!("`{expr}`: {reason}")))?;
     if let Some(constants) = others.iter().map(|other| constant_text(other)).collect::<Option<Vec<String>>>() {
@@ -598,7 +608,6 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
         ("length" | "len" | "char_length" | "character_length", [text]) => of_text(expr, TextFunction::Characters, text, scope),
         ("upper" | "ucase", [text]) => of_text(expr, TextFunction::Case(Case::Upper), text, scope),
         ("lower" | "lcase", [text]) => of_text(expr, TextFunction::Case(Case::Lower), text, scope),
-        ("strlen", [text]) => of_text(expr, TextFunction::Length, text, scope),
         ("coalesce" | "ifnull", [_, ..]) => {
             // Null makes no difference.
             let values: Vec<Option<&ast::Expr>> = arguments.iter().filter(|value| !is_null(value)).map(Some).collect();
@@ -660,6 +669,7 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
         ("trunc", [value]) => types::truncated(expression(value, scope)?, 0),
         ("trunc", [value, digits]) if let Some(digits) = integer(digits).and_then(|digits| i32::try_from(digits).ok()) => types::truncated(expression(value, scope)?, digits),
         ("ceiling", [value]) => types::whole(expression(value, scope)?, true),
+        _ if let Some(result) = texts::function(expr, &name, &arguments, scope) => result,
         _ => days::function(expr, &name, &arguments, scope),
     }
 }
@@ -715,7 +725,7 @@ pub fn is_null(expr: &ast::Expr) -> bool {
     matches!(expr, ast::Expr::Value(ast::ValueWithSpan { value: ast::Value::Null, .. }))
 }
 
-fn of_text(expr: &ast::Expr, function: TextFunction, text: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
+pub fn of_text(expr: &ast::Expr, function: TextFunction, text: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
     let value = expression(text, scope)?;
     if types::is_null(&value) {
         return Ok(Expr::null(function.ty()));
@@ -733,7 +743,7 @@ pub fn text(expr: &ast::Expr, value: &ast::Expr, scope: &mut dyn Scope) -> Resul
 }
 
 /// A whole number, or null.
-fn whole_number(expr: &ast::Expr, value: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
+pub fn whole_number(expr: &ast::Expr, value: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
     let value = expression(value, scope)?;
     if matches!(value.ty, Type::Int32 | Type::Int64) { types::cast(value, Type::Int64) } else { unsupported(expr) }
 }

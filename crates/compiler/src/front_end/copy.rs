@@ -97,7 +97,7 @@ impl Options {
                 None | Some(Token::Comma | Token::RParen) => None,
                 Some(Token::Word(word)) => Some(Given::Text(word.value.clone())),
                 Some(Token::Number(number, _)) => Some(Given::Text(number.clone())),
-                Some(Token::SingleQuotedString(text) | Token::EscapedStringLiteral(text)) => Some(Given::Text(text.clone())),
+                Some(Token::SingleQuotedString(text)) => Some(Given::Text(text.clone())),
                 Some(Token::LParen) => Some(Given::Names(tokens.names()?.into_iter().map(|name| name.value).collect())),
                 Some(_) => return tokens.unexpected("the value of an option"),
             };

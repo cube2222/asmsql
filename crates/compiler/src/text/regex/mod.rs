@@ -16,6 +16,7 @@ mod generate;
 mod parse;
 mod program;
 mod run;
+mod similar;
 mod table;
 
 use super::ConstantText;

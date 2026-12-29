@@ -31,6 +31,7 @@ mod star;
 mod statement;
 mod subqueries;
 mod tables;
+mod texts;
 mod types;
 mod unnest;
 mod unsigned;

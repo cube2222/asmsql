@@ -5,7 +5,7 @@
 
 use super::{days, types, unsupported, zones};
 use crate::{
-    Arithmetic, Comparison, Expr, MomentFormat, Result, Type, Zone,
+    Arithmetic, Comparison, Expr, MomentFormat, NumberForm, Result, Type, Zone,
     calendar::{DAY, HOUR, MINUTE, SECOND},
     moments::{MONTHS, Part, Unit, WEEKDAYS},
 };
@@ -180,11 +180,11 @@ pub fn formatted(value: Expr, pieces: &[Piece]) -> Result<Expr> {
         // Without a time zone, it's the one of UTC, which has no name.
         Piece::Offset => Ok(if moment.ty.zone().is_some() { moment.clone().offset_text() } else { Expr::text(b"+00") }),
         Piece::OffsetHours => Ok(sign_and_hours(&moment)?),
-        Piece::OffsetMinutes => Ok(Expr::padded(types::absolute(offset_part(&moment, "timezone_minute")?)?, 2)),
+        Piece::OffsetMinutes => Ok(Expr::in_form(types::absolute(offset_part(&moment, "timezone_minute")?)?, NumberForm::Padded(2))),
         Piece::Zone => Ok(Expr::text(moment.ty.zone().map_or("", Zone::name).as_bytes())),
         Piece::Text(text) => Ok(Expr::text(text.as_bytes())),
         Piece::Number(number, 0) => Ok(number_of(*number, value.clone())?),
-        Piece::Number(number, digits) => Ok(Expr::padded(number_of(*number, value.clone())?, *digits)),
+        Piece::Number(number, digits) => Ok(Expr::in_form(number_of(*number, value.clone())?, NumberForm::Padded(*digits))),
         Piece::Word(word, shape) => word_of(*word, *shape, value.clone()),
         Piece::Ending(number, is_upper) => ending_of(number_of(*number, value.clone())?, *is_upper),
     };
@@ -293,7 +293,7 @@ fn sign_and_hours(moment: &Expr) -> Result<Expr> {
     let offset = offset_part(moment, "timezone")?;
     let is_behind = types::against(Comparison::Lt, offset.clone(), 0, 0)?;
     let sign = types::either(is_behind, Expr::text(b"-"), Expr::text(b"+"));
-    types::concat(vec![sign, Expr::padded(types::with_constant(Arithmetic::Floor, types::absolute(offset)?, 3600, Type::Int64), 2)])
+    types::concat(vec![sign, Expr::in_form(types::with_constant(Arithmetic::Floor, types::absolute(offset)?, 3600, Type::Int64), NumberForm::Padded(2))])
 }
 
 /// Without a time zone, it's the one of UTC.

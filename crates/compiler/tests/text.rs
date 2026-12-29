@@ -5,7 +5,7 @@ mod kernels;
 use backend::{Builder, Kernel, P, Pool};
 use compiler::{
     CalculatedRegex, Case, ColumnType, CompareFn, Comparison, ConstantText, CsvField, End, Error, Nulls, Pad, Pattern, Regex, RegexBuffers, Replace, RowFunction, Substring, TEXT_DECODE_SLACK, TEXT_SLACK, Text, TextDecodeFn, TextDecoder, TextFn,
-    TextForms, TextFunction, TextInput, TextList, TextNumbers, TextRange, TextWork, Trim, Type, WorkSize, Zone, compare_columns, compare_texts, error_at, parse_text, run_text,
+    TextForms, TextFunction, TextInput, TextList, TextNumbers, TextRange, TextWork, Translate, Trim, Type, WorkSize, Zone, compare_columns, compare_texts, error_at, parse_text, run_text,
 };
 use kernels::{Random, Row, Views, applied, check, check_rows, text};
 use std::{ops::Range, ptr::{null, null_mut}};
@@ -513,6 +513,7 @@ fn new_strings() {
         let functions = [
             TextFunction::Reverse,
             TextFunction::Md5,
+            TextFunction::Sha256,
             TextFunction::Capitalize,
             TextFunction::Pad(Pad::new(len, fill, random.below(2) == 0)),
             TextFunction::Repeat(random.below(most_repeated) as u32),
@@ -528,6 +529,57 @@ fn new_strings() {
     }
     let capitalized = |text: &str| String::from_utf8(TextFunction::Capitalize.apply_text(text.as_bytes())).unwrap();
     assert_eq!(capitalized("hello wORLD o'neil x-ray_2ND 3rd élan ÉCOLE straße"), "Hello World O'Neil X-Ray_2nd 3rd Élan École Straße");
+}
+
+/// Characters that are often in these texts, and sometimes others.
+fn characters(texts: &[Vec<u8>], random: &mut Random) -> String {
+    let there: Vec<char> = texts.iter().flat_map(|text| String::from_utf8(text.clone()).unwrap().chars().collect::<Vec<_>>()).collect();
+    let most = [2, 5, 20, 80][random.below(4)];
+    (0..random.below(most)).map(|_| match random.below(3) {
+        0 => ['a', 'b', '-', '\0', '\u{7f}', '\u{80}', 'é', '€', '\u{ffff}', '😀', char::MAX][random.below(11)],
+        1 => char::from_u32(random.below(0x3000) as u32).unwrap(),
+        _ => there.get(random.below(there.len() + 1)).copied().unwrap_or(' '),
+    }).collect()
+}
+
+#[test]
+fn other_characters() {
+    let mut random = Random(18);
+    let byte = |random: &mut Random| [b'a', b' ', 0x80, 0xbf, 0xc3, 0xe2, 0xf0, 0xff, random.next() as u8][random.below(9)];
+    for round in 0..1000 {
+        let mut strings = texts(&mut random);
+        let more: Vec<Vec<u8>> = (0..6).map(|_| characters(&strings, &mut random).into_bytes()).collect();
+        strings.extend(more);
+        let [from, to] = [(); 2].map(|()| characters(&strings, &mut random).into_bytes());
+        let function = TextFunction::Translate(Translate::new(&from, &to));
+        check(&function, &strings, &Views::new(&strings, &mut random), round % 4 == 0, |_| true);
+        let invalid: Vec<Vec<u8>> = (0..30).map(|_| (0..random.below(40)).map(|_| byte(&mut random)).collect()).collect();
+        check(&function, &invalid, &Views::new(&invalid, &mut random), round % 4 == 0, |_| false);
+
+        // The same if the characters aren't constant.
+        let function = RowFunction::Translate;
+        let rows: Vec<Row> = (0..random.below(30)).map(|_| {
+            let [from, to] = [(); 2].map(|()| characters(&strings, &mut random).into_bytes());
+            Row { texts: vec![strings[random.below(strings.len())].clone(), from, to], numbers: vec![], present: vec![] }
+        }).collect();
+        check_rows(function, &rows, round % 4 == 0, &mut random, &|row| Some(applied(function, row)));
+    }
+    let translated = |text: &str, from: &str, to: &str| String::from_utf8(Translate::new(from.as_bytes(), to.as_bytes()).apply(text.as_bytes())).unwrap();
+    assert_eq!([translated("(030) 12", "() ", "-"), translated("Äpfel", "äÄ", "aA"), translated("aab", "aa", "xy"), translated("abc", "", "x")], ["-03012", "Apfel", "xxb", "abc"]);
+}
+
+#[test]
+fn numbers_of_characters() {
+    let mut random = Random(19);
+    let characters: Vec<char> = ('\0'..=char::MAX).filter(|char| (*char as u32) < 0x1_0000 || (*char as u32).is_multiple_of(97)).collect();
+    for (number, some) in characters.chunks(2000).enumerate() {
+        let after = ["", "a", "é😀", "more than twelve bytes"][number % 4];
+        let mut strings: Vec<Vec<u8>> = some.iter().map(|char| format!("{char}{after}").into_bytes()).collect();
+        strings.push(vec![]);
+        check(&TextFunction::CodePoint, &strings, &Views::new(&strings, &mut random), number < 4, |_| true);
+    }
+    let invalid: Vec<Vec<u8>> = (0..1000).map(|_| (0..random.below(20)).map(|_| random.next() as u8 | 0x80).collect()).collect();
+    check(&TextFunction::CodePoint, &invalid, &Views::new(&invalid, &mut random), true, |_| false);
 }
 
 /// Functions of several values in a row, with random ones for all of them.

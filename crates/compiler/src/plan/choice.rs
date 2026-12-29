@@ -58,7 +58,7 @@ fn parts_of(value: &Expr) -> Option<Vec<Part>> {
         _ if !value.repeats_conditions() => Some(vec![match value.kind {
             _ if !value.ty.is_text() => Part::Number(value.clone()),
             ExprKind::Case { .. } if is_only_about_null(value) => Part::Empty(value.clone()),
-            ExprKind::Padded { .. } | ExprKind::InBits { .. } => Part::Text(Expr::concat(vec![value.clone()])),
+            ExprKind::InForm { .. } => Part::Text(Expr::concat(vec![value.clone()])),
             _ if value.ty != Type::Text => Part::Text(value.clone().as_text(Type::Text)),
             _ => Part::Text(value.clone()),
         }]),

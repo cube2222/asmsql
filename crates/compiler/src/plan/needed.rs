@@ -106,8 +106,8 @@ impl Expr {
         if !self.is_fallible() {
             return self.clone();
         }
-        // Only a text can have digits like these, so it's the number that becomes null.
-        if let ExprKind::Padded { .. } = &self.kind {
+        // Only a part of a text can have such a form, so it's the number that becomes null.
+        if let ExprKind::InForm { .. } = &self.kind {
             return self.map_parts(|part| part.null_elsewhere(needed));
         }
         // Without a list, there's nothing to calculate.

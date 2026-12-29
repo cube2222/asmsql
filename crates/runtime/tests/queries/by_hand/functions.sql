@@ -53,3 +53,11 @@ SELECT count(TRY_CAST(o_orderkey * 1000 AS INTEGER)), sum(TRY_CAST(o_orderkey * 
 SELECT TRY_CAST(l_extendedprice * 10 AS DECIMAL(6, 2)) AS price, count(*), min(l_orderkey) FROM lineitem WHERE TRY_CAST(l_orderkey * 500 AS INTEGER) % 1000 = 0 AND l_quantity < 3 GROUP BY price
 ;
 SELECT count(*), sum(o_custkey) FROM orders WHERE o_custkey = 1 OR o_clerk = 'Clerk#000000951' OR o_clerk = 'Clerk#000000007' OR o_clerk = 'Clerk#000000124' OR o_orderkey % 1000 = 5 OR o_comment = 'nothing'
+;
+SELECT translate(c_phone, '-0123', ' abc') AS phone, count(*), min(translate(c_name, 'Cr#0', 'K')), sum(length(translate(c_comment, 'aeiou ', ''))) FROM customer GROUP BY phone ORDER BY phone LIMIT 20
+;
+SELECT chr(ascii(p_name) - 32) || substring(p_name, 2) AS n, sha256(p_name), overlay(p_type PLACING p_brand FROM 3 FOR p_size % 5), bit_length(p_comment) FROM part WHERE p_partkey % 100 = 7
+;
+SELECT left(sha256(o_orderkey::VARCHAR || E'\t' || o_comment), 2) AS digits, count(*), max(o_totalprice) FROM orders GROUP BY digits
+;
+SELECT p_brand, count(*), string_agg(DISTINCT chr(p_size + 64), $$'$$ ORDER BY chr(p_size + 64)) FROM part WHERE p_type SIMILAR TO '(STANDARD|SMALL) [A-Z]+ (TIN|BRASS)' GROUP BY p_brand

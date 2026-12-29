@@ -173,6 +173,13 @@ What PostgreSQL, DuckDB, DataFusion and we do where SQL leaves room, or where en
 | `.5` as text | `0.5` | `.5` | `0.5` | `0.5` |
 | `'1_000'::INTEGER` | 1000 | 1000 | Error | Error |
 | `' true '::BOOLEAN` | Works | Error | Works | Works |
+| `'abc' SIMILAR TO 'a%'` | True | **False** | True | True |
+| `E'\u00e4'` | `ä` | `u00e4` | `ä` | `ä` |
+| `chr(0)` | Error | A character | A character | Error |
+| `overlay('abc' PLACING 'x' FROM 0)` | Error | `xabc` | Error | Error |
+| `overlay('abcdef' PLACING 'x' FROM 2 FOR -1)` | `axabcdef` | `axcdef` | `axabcdef` | `axabcdef` |
+| `octet_length('é')` | 2 | Error | 2 | 2 |
+| `sha256('abc')` | Bytes, and only takes such | Text | Text | Text |
 | `split_part('a,,b', '', 1)` | `a,,b` | `a` | `a,,b` | `a,,b` |
 | `string_agg(DISTINCT x, ',')` | **Sorted** | Any order | Any order | In the order they first come |
 | `string_agg` of numbers | Error | Works | Works | Works |
@@ -182,6 +189,7 @@ What PostgreSQL, DuckDB, DataFusion and we do where SQL leaves room, or where en
 
 - **`ILIKE`:** two characters match if they have the same lowercase.
 - **Patterns that are calculated** mean the same as constants. In all of them, a value in a pattern can have wildcards in it, so for `'%' || x || '%'` with `x = '50%'`, `500` matches. `contains(s, x)` takes `x` as it is.
+- **`SIMILAR TO`** is standard SQL: `%` and `_` as in `LIKE`, and `|`, `*`, `+`, `?`, `{2,3}`, `()` and `[a-z]` as in regular expressions. It's always about all of the text. In DuckDB, the pattern is just a regular expression, so `.` stands for any character there, and `%` for itself.
 - **`~` and `LIKE` are equally strong** for us, and come before `=` but after `||`. For PostgreSQL, `~` comes before `||`.
 - **Text that isn't valid UTF-8** can give any result, as long as it's safe.
 

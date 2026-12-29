@@ -38,7 +38,7 @@ pub enum RowFunction {
     Regex(CalculatedRegex),
     /// Of a list, or of values that become one. `of` is the type of its values.
     List { of: Type, kind: ListRow },
-    /// Something that's calculated from decimals, of which some can need more than 64 bits. So far, there's no kernel for that.
+    /// Something that's calculated from decimals, of which some can need more than 64 bits. For a few rare functions, there's no kernel.
     Large(LargeFunction),
     /// An interval with all of its parts, from its length, its days and its months, see [`intervals`].
     Interval,
@@ -72,8 +72,9 @@ pub unsafe fn run_rows(function: RowFunction, kernel: RowFn, values: &[u64], row
         return;
     }
     if let RowFunction::Large(function) = function {
-        for (row, values) in values[(rows - left) * width..].chunks_exact(width).enumerate() {
-            let to = unsafe { results.add((rows - left + row) * size) };
+        // There's no kernel for this one.
+        for (row, values) in values.chunks_exact(width).take(rows).enumerate() {
+            let to = unsafe { results.add(row * size) };
             unsafe { run_large(function, values, to, work) };
         }
         return;
@@ -206,8 +207,9 @@ impl RowFunction {
     }
 
     /// The memory of the function itself that its code reads.
-    pub fn memory(self) -> Range<usize> {
-        constants()
+    pub fn memory(self) -> Vec<Range<usize>> {
+        let of_kernel = if let RowFunction::Large(_) = self { crate::generate::constants() } else { vec![] };
+        [vec![constants()], of_kernel].concat()
     }
 
     /// A simple version, for tests and constants. Only for functions whose result is a number.
@@ -273,8 +275,8 @@ impl RowFunction {
         if let RowFunction::Like(like) = self {
             return like.kernel();
         }
-        if let RowFunction::Large(_) = self {
-            return leaves_all_out();
+        if let RowFunction::Large(function) = self {
+            return function.kernel().unwrap_or_else(leaves_all_out);
         }
         let mut builder = Builder::new();
         let f = &mut builder;

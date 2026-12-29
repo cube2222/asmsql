@@ -7,14 +7,14 @@ use crate::{
     limit::{Counted, ReadMemory},
     zstd::Around,
 };
-use compiler::{Column, Condition, Conversion, KeyCondition, TextCondition, TimeUnit, float_order};
+use compiler::{Column, Condition, Conversion, KeyCondition, TextCondition, TimeUnit, float_order, large::{LARGEST, to_bytes}};
 use std::ops::Range;
 
 /// What the footer says about a file.
 pub struct Metadata {
     pub columns: Vec<FileColumn>,
     pub row_groups: Vec<RowGroup>,
-    /// All of it, for the bounds of texts.
+    /// All of it, for the bounds of texts. Those of decimals with more than 18 digits come after it.
     footer: Vec<u8>,
 }
 
@@ -73,6 +73,12 @@ pub enum Physical {
 pub fn big_endian(bytes: &[u8]) -> i64 {
     let is_negative = bytes.first().is_some_and(|b| *b >= 0x80);
     bytes.iter().fold(-(is_negative as i64), |value, byte| value << 8 | *byte as i64)
+}
+
+/// The same with 128 bits.
+pub fn wide(bytes: &[u8]) -> i128 {
+    let is_negative = bytes.first().is_some_and(|b| *b >= 0x80);
+    bytes.iter().fold(-(is_negative as i128), |value, byte| value << 8 | *byte as i128)
 }
 
 pub struct RowGroup {
@@ -159,6 +165,22 @@ impl Statistics {
         Statistics { min, max, nulls, are_exact: exact == 2, min_text, max_text }
     }
 
+    /// For decimals with more than 18 digits. Bounds beyond 64 bits become the first or the last number, see [`Bounds`](crate::Bounds). As texts, they're the same as the
+    /// [values](compiler::large), which isn't how the file stores them.
+    fn of_long_decimals(&mut self, footer: &mut Vec<u8>) {
+        let [min, max] = [self.min_text, self.max_text].map(|place| {
+            let (start, len) = place?;
+            Some(wide(&footer[start as usize..][..len as usize])).filter(|number| number.unsigned_abs() <= LARGEST as u128)
+        });
+        let in_64_bits = |number: i128| number.clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+        (self.min, self.max) = (min.map(in_64_bits), max.map(in_64_bits));
+        [self.min_text, self.max_text] = [min, max].map(|number| {
+            let (start, bytes) = (u32::try_from(footer.len()).ok()?, to_bytes(number?));
+            footer.extend(&bytes);
+            Some((start, bytes.len() as u32))
+        });
+    }
+
     /// Changes them in the same way as the values.
     fn convert(&mut self, conversion: Conversion) {
         for bound in [&mut self.min, &mut self.max] {
@@ -210,7 +232,7 @@ impl Metadata {
         let ranges = row_groups.iter().flat_map(|group| &group.chunks).map(|chunk| &chunk.range);
         ranges.for_each(|range| require(range.end <= size, "a column isn't inside of the file"));
 
-        let mut columns = vec![];
+        let (mut columns, mut footer) = (vec![], footer.to_vec());
         let (mut at, mut leaf) = (1, 0);
         for _ in 0..elements.first().map_or(0, |root| root.children) {
             let element = element_at(&elements, at);
@@ -235,6 +257,8 @@ impl Metadata {
                 row_groups.iter_mut().for_each(|group| group.chunk_mut(leaf).statistics = Statistics::default());
             } else if let Some(conversion) = element.conversion() {
                 row_groups.iter_mut().for_each(|group: &mut RowGroup| group.chunk_mut(leaf).statistics.convert(conversion));
+            } else if ty.is_ok_and(|ty| ty.can_be_large()) {
+                row_groups.iter_mut().for_each(|group| group.chunk_mut(leaf).statistics.of_long_decimals(&mut footer));
             }
             if ty.is_ok() {
                 let has_more_nulls = |group: &mut RowGroup| group.chunk_mut(leaf).statistics.nulls.is_some_and(|nulls| nulls > group.rows);
@@ -243,7 +267,7 @@ impl Metadata {
             leaf += skip_element(&elements, &mut at);
         }
         require(row_groups.iter().all(|group| group.chunks.len() >= leaf), "a row group doesn't have all columns");
-        Metadata { columns, row_groups, footer: footer.to_vec() }
+        Metadata { columns, row_groups, footer }
     }
 
     /// Like [`RowGroup::can_match`], for a column with text.
@@ -489,11 +513,12 @@ impl SchemaElement {
             // The table has them in the zone of the session.
             (INT64, Meaning::Timestamp { .. }) => Ok(Type::TimestampTz(Zone::utc())),
             (INT64, Meaning::Nanoseconds { .. }) => Ok(Type::TimestampTzNs(Zone::utc())),
-            (_, Meaning::Decimal(Decimal { digits: 19.., .. })) => Err("a decimal with more than 18 digits"),
+            (_, Meaning::Decimal(Decimal { digits: 39.., .. })) => Err("a decimal with more than 38 digits"),
             (_, Meaning::Decimal(Decimal { digits, scale })) if digits < 1 || !(0..=digits).contains(&scale) => Err("a decimal with an impossible number of digits"),
             (FIXED_LEN_BYTE_ARRAY, Meaning::Decimal(_)) if !(1..=i32::MAX as i64).contains(&self.len) => Err("a decimal with an impossible size"),
             // The specification rules this out.
             (INT32, Meaning::Decimal(Decimal { digits: 10.., .. })) => Err("a decimal with more digits than 32 bits can have"),
+            (INT64, Meaning::Decimal(Decimal { digits: 19.., .. })) => Err("a decimal with more digits than 64 bits can have"),
             (INT32 | INT64 | BYTE_ARRAY | FIXED_LEN_BYTE_ARRAY, Meaning::Decimal(Decimal { digits, scale })) => {
                 Ok(Type::Decimal { digits: digits as u8, scale: scale as u8 })
             }
@@ -569,6 +594,9 @@ impl Nesting {
         self.lists.push(ListLevels { present: self.value, filled: self.value + 1 });
         self.value += 1;
         let (of, element) = values(self)?;
+        if of.can_be_large() {
+            return Err("which has decimals with more than 18 digits in lists");
+        }
         Ok((Type::list(of), element))
     }
 

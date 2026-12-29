@@ -3,7 +3,7 @@
 //!
 //! All of them work on groups of 8 values, because 8 bit-packed values always end at a whole byte.
 
-use crate::{Arithmetic, ColumnType, calendar::DAY, generate::division::rounded_down};
+use crate::{Arithmetic, ColumnType, calendar::DAY, generate::division::rounded_down, large};
 use backend::{B16, BitRange, Builder, Cond, D2, Function, P, S4, Val, Var, X};
 use std::array::from_fn;
 
@@ -17,8 +17,9 @@ pub enum Decoder {
     /// Unpacks differences and adds them up. `extra` is a [`DeltaState`]. The differences can have up
     /// to 64 bits for both types, because some writers don't let them wrap around.
     Delta { ty: ColumnType, width: usize },
-    /// Decimals as bytes: signed integers of `bytes` bytes, with the most significant one first. They have to
-    /// fit in the type. `extra` isn't used.
+    /// Decimals as bytes: signed integers of `bytes` bytes, with the most significant one first. If they don't fit in
+    /// the type, their first bits are lost, and `extra` isn't used. For text, that's what [large ones](crate::large) are
+    /// stored as, and `extra` is memory for [`LONGEST`](crate::large::LONGEST) bytes of each value.
     BigEndian { ty: ColumnType, bytes: usize },
     /// The low halves of 64-bit integers. `extra` isn't used.
     Narrow,
@@ -66,7 +67,7 @@ pub type DecodeFn = unsafe extern "C" fn(*const u8, usize, *mut u8, *mut u8) -> 
 pub const DECODE_SLACK: usize = 16;
 
 /// The most bytes that 8 stored values have, which are old timestamps. Of the last group, maybe only the first one is needed, but all are read.
-pub const LARGEST_GROUP: usize = 8 * 12;
+pub const LARGEST_GROUP: usize = 8 * MAX_DECIMAL_BYTES;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -150,6 +151,7 @@ impl Decoder {
                 let next = f.fmov_x_d(next.cast());
                 f.str_x(next, extra, 0);
             }
+            Decoder::BigEndian { ty: ColumnType::Text, bytes } => return large::decoder(bytes),
             Decoder::BigEndian { ty, bytes } => {
                 assert!((1..=MAX_DECIMAL_BYTES).contains(&bytes));
                 repeat(&mut f, groups, |f| {
@@ -183,7 +185,7 @@ impl Decoder {
                         Conversion::Time(unit) => timestamps(f, unit, input, out),
                         Conversion::Unsigned32 | Conversion::Unsigned64 => unsigned(f, conversion, input, out),
                     }
-                    advance(f, input, if conversion == Conversion::Time(TimeUnit::Julian) { LARGEST_GROUP } else { 64 });
+                    advance(f, input, if conversion == Conversion::Time(TimeUnit::Julian) { 8 * 12 } else { 64 });
                     advance(f, out, 64);
                 });
             }
@@ -237,8 +239,8 @@ impl Decoder {
 /// The most that the format allows.
 pub const MAX_CODE_WIDTH: usize = 32;
 
-/// Wider ones would only have more copies of the sign.
-pub const MAX_DECIMAL_BYTES: usize = 8;
+/// That's enough for all decimals. Wider ones only have more copies of the sign.
+pub const MAX_DECIMAL_BYTES: usize = 16;
 
 fn repeat(f: &mut Builder, times: Var<X>, body: impl FnOnce(&mut Builder)) {
     let start = f.place_here();
@@ -476,6 +478,13 @@ fn big_endian(f: &mut Builder, ty: ColumnType, bytes: usize, input: Var<P>, out:
         f.tbl_16b(packed.cast(), table)
     };
     let wide = |f: &mut Builder, first: usize| -> Val<D2> {
+        if bytes > 8 {
+            // The others are only copies of the sign.
+            let [a, b] = [first, first + 1].map(|value| f.ldur_q(input, (value + 1) * bytes - 8).cast());
+            let both: Val<D2> = f.uzp1_2d(a, b);
+            let table = f.constant::<B16>(from_fn(|i| (i ^ 7) as u8));
+            return f.tbl_16b(both.cast(), table).cast();
+        }
         let lanes = lanes(f, 8, first).cast();
         if bytes == 8 { lanes } else { f.sshr_2d(lanes, 64 - 8 * bytes) }
     };
@@ -496,7 +505,7 @@ fn big_endian(f: &mut Builder, ty: ColumnType, bytes: usize, input: Var<P>, out:
             f.stp_q(a, b, out, 0);
             f.stp_q(c, d, out, 32);
         }
-        ColumnType::Text => unreachable!("strings aren't decimals"),
+        ColumnType::Text => unreachable!("these have a kernel of their own"),
     }
 }
 

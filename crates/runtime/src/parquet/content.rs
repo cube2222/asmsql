@@ -10,7 +10,7 @@ use std::slice::from_raw_parts;
 
 /// Bytes that must be readable after a page. The pipeline reads up to the end of a step, and kernels that decode values always take 8 of
 /// them. Snappy and zstd need 64 bytes.
-pub const PADDING: usize = 128;
+pub const PADDING: usize = 192;
 const _: () = assert!(LARGEST_GROUP + DECODE_SLACK <= PADDING && ROWS_PER_STEP * 8 <= PADDING);
 
 /// The most bytes that can be asked for at once. That's enough for all headers, and for 8 packed values.

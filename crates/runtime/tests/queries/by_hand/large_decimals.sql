@@ -23,3 +23,12 @@ SELECT l_returnflag, l_linestatus, sum(charge), avg(charge), max(charge), min(ch
 SELECT kind, total, abs(total), total::VARCHAR FROM (SELECT 'charged' AS kind, sum(l_extendedprice * 1000 * (1 - l_discount) * (1 + l_tax)) AS total FROM lineitem UNION ALL SELECT 'discount', -sum(l_extendedprice * 1000 * l_discount * (1 + l_tax)) FROM lineitem UNION ALL SELECT 'cost', sum(ps_supplycost * ps_availqty)::DECIMAL(38, 6) FROM partsupp) ORDER BY total
 ;
 SELECT s_nationkey, sum(ps_supplycost * ps_availqty) * 1000000 AS cost FROM partsupp JOIN supplier ON ps_suppkey = s_suppkey GROUP BY s_nationkey HAVING sum(ps_supplycost * ps_availqty) * 1000000 > (SELECT sum(ps_supplycost * ps_availqty) * 1000000 / 25 FROM partsupp) ORDER BY cost DESC
+;
+-- DuckDB: l_extendedprice * l_extendedprice → l_extendedprice::DECIMAL(38, 2) * l_extendedprice
+SELECT l_shipmode, sum(l_extendedprice * l_extendedprice), max(l_extendedprice * l_extendedprice * l_quantity * 100000) FROM lineitem GROUP BY l_shipmode ORDER BY 2 DESC
+;
+WITH ids AS (SELECT (o_orderkey || lpad(o_custkey::VARCHAR, 15, '0'))::DECIMAL(38, 0) AS id, o_orderstatus AS status FROM orders) SELECT status, count(*), min(id), max(id), count(DISTINCT id % 1000003) FROM ids WHERE id > 1234567000000000012345 GROUP BY status
+;
+SELECT o_orderpriority, sum((o_totalprice::DOUBLE * 1e12)::DECIMAL(38, 4)) AS total, round(max(o_totalprice) * 123456789012345.678901, 3) AS largest FROM orders GROUP BY o_orderpriority ORDER BY o_orderpriority
+;
+SELECT c_custkey, c_acctbal, TRY_CAST(replace(c_phone, '-', '') || c_custkey || '.25' AS DECIMAL(38, 1)) AS number, TRY_CAST(c_name AS DECIMAL(38, 1)) FROM customer WHERE c_acctbal * 10000000000000000000 > 99990000000000000000000 ORDER BY number LIMIT 20

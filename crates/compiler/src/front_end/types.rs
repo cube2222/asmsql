@@ -5,7 +5,7 @@ use super::{intervals::{self, Interval, is_interval}, json, lists, unsigned, uns
 use crate::{
     Arithmetic, Bounds, Column, Comparison, Error, Exact, Expr, ExprKind, FloatFunction, IntervalKind, JsonFunction, Pad, Result, RowFunction, Stretches, Substring, TextFunction, TextList, Trim, Type, ZoneFunction, ZoneKind,
     calendar::DAY, converted as closest, float_order, floats::MOST_DIGITS,
-    from_float_order, json_values::Form, large::LARGEST, parse_text, plan::power_of_ten, text::{LONGEST_REPEATED, MOST_PADDED, cannot_convert, no_result},
+    from_float_order, json_values::Form, large::{self, LARGEST}, parse_text, plan::power_of_ten, text::{LONGEST_REPEATED, MOST_PADDED, cannot_convert, no_result},
 };
 use std::{cmp::Ordering, sync::Arc};
 
@@ -102,6 +102,10 @@ pub(super) fn converted_float(value: Expr, ty: Type) -> Expr {
     }
     if is_null(&value) {
         return Expr::null(ty);
+    }
+    if let Some(number) = value.large_constant() {
+        let float: f64 = format!("{number}e-{}", scale(value.ty)).parse().expect("it's a number");
+        return converted_float(self::float(float, Type::Float64), ty);
     }
     match constant(&value).and_then(|number| exactly_converted(number, value.ty, ty)) {
         Some(number) => Expr::constant(number, ty),
@@ -256,9 +260,8 @@ fn decimal(op: Arithmetic, left: Expr, right: Expr, l: (u8, u8), r: (u8, u8)) ->
     if scale > MAX_DIGITS {
         return unsupported(format!("decimals with {scale} digits after the point"));
     }
-    // 18 digits are what fits in 64 bits. DuckDB prefers to stay there, even if the result may need more.
-    let digits = if l.0.max(r.0) <= 18 && scale < 18 { digits.min(18) } else { digits.min(MAX_DIGITS) };
-    Ok(calculation(op, left, right, Type::Decimal { digits, scale }))
+    // As in PostgreSQL, this only fails with more than 38 digits. In DuckDB, it already does with more than 18, if neither side has more.
+    Ok(calculation(op, left, right, Type::Decimal { digits: digits.min(MAX_DIGITS), scale }))
 }
 
 pub fn negative(value: Expr) -> Result<Expr> {
@@ -275,6 +278,11 @@ pub fn negative(value: Expr) -> Result<Expr> {
     }
     if digits(value.ty).is_none() {
         return unsupported(format!("the negative of {}", value.ty));
+    }
+    if let Some(number) = value.large_constant() {
+        // The smallest whole number has a positive one that doesn't fit.
+        let is_whole = number == i64::MIN.unsigned_abs() as i128 && scale(value.ty) == 0;
+        return Ok(Expr::decimal(-number, if is_whole { Type::Int64 } else { value.ty }));
     }
     let ty = value.ty;
     Ok(calculation(Arithmetic::Subtract, Expr::constant(0, ty), value, ty))
@@ -399,6 +407,10 @@ pub fn cast(value: Expr, ty: Type) -> Result<Expr> {
         (from @ (Boolean | Int32 | Int64 | Decimal { .. }), Int32 | Int64 | Decimal { .. }) if scale(from) == scale(ty) => Ok(converted(value, ty)),
         // The largest power of 10 that fits in 64 bits.
         (Decimal { scale: from, .. }, Int32 | Int64 | Decimal { .. }) if from - scale(ty) <= 18 => Ok(converted(without_digits(value, from - scale(ty)), ty)),
+        // The digits that the first step leaves are enough to round in the second one.
+        (Decimal { digits, scale: from }, Int32 | Int64 | Decimal { .. }) => {
+            cast(calculation(Arithmetic::Divide, value, Expr::constant(10i64.pow(18), Type::Int64), Decimal { digits, scale: from - 18 }), ty)
+        }
         (from, to) if is_moment(from) && is_moment(to) => Ok(moment_or_date(value, to)),
         // The local one.
         (from, Time) if is_moment(from) && from != Date => Ok(with_constant(Arithmetic::Modulo, moment_or_date(value, Timestamp), DAY, Time)),
@@ -417,22 +429,45 @@ pub fn cast(value: Expr, ty: Type) -> Result<Expr> {
         (Json, List(to)) => lists::of_json(value, *to, false),
         (List(_), _) | (_, List(_)) => unsupported(format!("casting {} to {ty}", value.ty)),
         (Json, Text) => Ok(value.as_text(ty)),
+        (Json, to) if to.can_be_large() => cast(text_of_json(value), to),
         (Json, to) if can_parse(to) => Ok(Expr::json(json_cast(to), value)),
         (Text, Json) if let ExprKind::Text(text) = &value.kind => match parse_text(text.bytes(), ty) {
             Some(_) => Ok(value.as_text(ty)),
             None => Err(Error::NotConverted(cannot_convert(text.bytes(), ty))),
         },
         (_, Text) => concat(vec![value]),
+        (Text, Decimal { digits: 19.., .. }) if let ExprKind::Text(text) = &value.kind && let Some(number) = long_decimal(text.bytes(), ty) => Ok(number),
+        // Then each text that needs it can have 128 bits, also constants.
+        (Text, Decimal { digits: 19.., .. }) if let ExprKind::Case { condition, then, otherwise } = &value.kind => {
+            let [then, otherwise] = [then, otherwise].map(|text| cast((**text).clone(), ty));
+            Ok(Expr::case((**condition).clone(), then?, otherwise?))
+        }
+        // The text can already be wrong, such as JSON that isn't valid.
+        (Text, Decimal { digits: 19.., .. }) if let ExprKind::Parsed { value: text, error } = &value.kind => {
+            let number = cast((**text).clone(), ty)?;
+            Ok(Expr { ty, kind: ExprKind::Parsed { value: Box::new(number), error: error.clone() } })
+        }
+        // Hardly anything fits in 64 bits then.
+        (Text, Decimal { scale: 19.., .. }) => Ok(Expr::text_to_large(value, ty, false).as_small()),
         (Text, to) if can_parse(to) => Ok(Expr::parsed(value, to)),
         (Text, Interval(_)) if let ExprKind::Text(text) = &value.kind => intervals::constant(&String::from_utf8_lossy(text.bytes()))?.value(),
         (from, to) => unsupported(format!("casting {from} to {to}")),
     }
 }
 
+/// The constant that a text stands for as a decimal with more than 18 digits, if it does.
+pub fn long_decimal(text: &[u8], ty: Type) -> Option<Expr> {
+    let Type::Decimal { digits: digits @ 19.., scale } = ty else { return None };
+    large::parse::parsed(text, digits, scale).map(|number| Expr::decimal(number, ty))
+}
+
 /// The same, but null for what can't be converted.
 pub fn try_cast(value: Expr, ty: Type) -> Result<Expr> {
     match (value.ty, ty) {
         (from, to) if from == to => Ok(value),
+        // Nothing would tell a number that only needs more than 64 bits from one that can't be converted.
+        (Type::Text, to) if to.can_be_large() => Ok(Expr::text_to_large(value, to, true).as_small()),
+        (Type::Json, to) if to.can_be_large() => try_cast(text_of_json(value), to),
         (Type::Text, to) if can_parse(to) => Ok(Expr::parsed_or_null(value, to)),
         (Type::Json, to) if can_parse(to) && to != Type::Text => Ok(Expr::json_or_null(json_cast(to), value)),
         (Type::Json, Type::List(to)) => lists::of_json(value, *to, true),
@@ -453,6 +488,10 @@ fn cast_if_possible(value: Expr, ty: Type) -> Result<Expr> {
     let from = value.ty;
     if is_null(&value) {
         return Ok(Expr::null(ty));
+    }
+    if ty.can_be_large() {
+        let value = if from.is_float() { Expr::float_to_large(value.convert_to_double(), ty, true) } else { value.large_cast_or_null(ty) };
+        return Ok(value.as_small());
     }
     let known = |number: i64| Expr::constant(number, from);
     let possible = |number: i64| cast(known(number), ty).ok().filter(|result| constant(result).is_some());
@@ -484,6 +523,11 @@ fn cast_if_possible(value: Expr, ty: Type) -> Result<Expr> {
     Ok(Expr::case(is_same(near), result, otherwise))
 }
 
+/// What a value stands for, where numbers can have any size.
+fn text_of_json(value: Expr) -> Expr {
+    Expr::json(JsonFunction { path: [].into(), form: Form::Text }, value)
+}
+
 fn json_cast(ty: Type) -> JsonFunction {
     JsonFunction { path: [].into(), form: Form::Cast(ty) }
 }
@@ -495,11 +539,15 @@ fn can_parse(ty: Type) -> bool {
 
 /// `||`: the text of all of them, one right after the other. Null if one of them is.
 pub fn concat(parts: Vec<Expr>) -> Result<Expr> {
-    // The largest power of 10 that fits in 64 bits.
-    if let Some(part) = parts.iter().find(|part| scale(part.ty) > 18 || matches!(part.ty, Type::List(_))) {
+    if let Some(part) = parts.iter().find(|part| matches!(part.ty, Type::List(_))) {
         return unsupported(format!("{} as text", part.ty));
     }
-    let text = |part: Expr| if part.ty == intervals::PARTS { Expr::of_text(TextFunction::IntervalText, part) } else { part };
+    let text = |part: Expr| match part.ty {
+        intervals::PARTS => Expr::of_text(TextFunction::IntervalText, part),
+        // The largest power of 10 that fits in 64 bits.
+        ty if scale(ty) > 18 => part.large_to_text(),
+        _ => part,
+    };
     Ok(Expr::concat(parts.into_iter().map(text).collect()))
 }
 

@@ -6,7 +6,7 @@
 
 use crate::{
     changes::{Changes, Number, in_snappy, in_zstd},
-    common::{Random, TestColumn, limits},
+    common::{Random, TestColumn, limits, long},
     random_columns::ListColumn,
     random_snappy, random_zstd,
 };
@@ -146,9 +146,9 @@ enum Physical<'a> {
     MillisecondsOfDay,
     /// Timestamps in an old format, see [`TimeUnit`](compiler::TimeUnit).
     Int96,
-    FixedBytes(usize),
+    FixedBytes { len: usize, digits: u8 },
     /// As many bytes as each number needs, and some more.
-    Bytes { more: usize },
+    Bytes { more: usize, digits: u8 },
     /// The numbers are positions of these strings.
     Text(&'a [String]),
 }
@@ -192,8 +192,8 @@ impl fmt::Debug for Physical<'_> {
             Physical::Milliseconds => write!(f, "Milliseconds"),
             Physical::MillisecondsOfDay => write!(f, "MillisecondsOfDay"),
             Physical::Int96 => write!(f, "Int96"),
-            Physical::FixedBytes(len) => write!(f, "FixedBytes({len})"),
-            Physical::Bytes { more } => write!(f, "Bytes with {more} more"),
+            Physical::FixedBytes { len, .. } => write!(f, "FixedBytes({len})"),
+            Physical::Bytes { more, .. } => write!(f, "Bytes with {more} more"),
             Physical::Text(texts) => write!(f, "{} different strings", texts.len()),
         }
     }
@@ -206,7 +206,7 @@ impl Physical<'_> {
             Physical::Int32 | Physical::Unsigned32 | Physical::MillisecondsOfDay => INT32,
             Physical::Int64 | Physical::Unsigned64 | Physical::Milliseconds => INT64,
             Physical::Int96 => INT96,
-            Physical::FixedBytes(_) => FIXED_LEN_BYTE_ARRAY,
+            Physical::FixedBytes { .. } => FIXED_LEN_BYTE_ARRAY,
             Physical::Bytes { .. } | Physical::Text(_) => BYTE_ARRAY,
         }
     }
@@ -231,7 +231,8 @@ impl Physical<'_> {
     }
 
     fn encode(self, value: i64) -> Vec<u8> {
-        let len = match self {
+        let number = |digits: u8| if digits > 18 { long(value, digits) } else { value as i128 };
+        let (value, len) = match self {
             Physical::Bit => return vec![value as u8],
             Physical::Int32 | Physical::Unsigned32 | Physical::MillisecondsOfDay => return (self.stored(value) as i32).to_le_bytes().to_vec(),
             Physical::Int64 | Physical::Unsigned64 | Physical::Milliseconds => return self.stored(value).to_le_bytes().to_vec(),
@@ -239,12 +240,12 @@ impl Physical<'_> {
                 let (day, time) = (value.div_euclid(DAY) + 2_440_588, value.rem_euclid(DAY) * 1000);
                 return [&time.to_le_bytes()[..], &(day as i32).to_le_bytes()].concat();
             }
-            Physical::FixedBytes(len) => len,
-            Physical::Bytes { more } => needed_bytes(value) + more,
+            Physical::FixedBytes { len, digits } => (number(digits), len),
+            Physical::Bytes { more, digits } => (number(digits), needed_bytes(number(digits)) + more),
             Physical::Text(texts) => return texts[value as usize].as_bytes().to_vec(),
         };
         let sign = if value < 0 { 0xff } else { 0 };
-        [vec![sign; len.saturating_sub(8)], value.to_be_bytes()[8 - len.min(8)..].to_vec()].concat()
+        [vec![sign; len.saturating_sub(16)], value.to_be_bytes()[16 - len.min(16)..].to_vec()].concat()
     }
 
     fn plain(self, values: &[i64]) -> Vec<u8> {
@@ -262,7 +263,7 @@ impl Physical<'_> {
             _ if self.is_integer() => &[PLAIN, DELTA_BINARY_PACKED],
             Physical::Bit => &[PLAIN, RLE],
             Physical::Int96 => &[PLAIN],
-            Physical::FixedBytes(_) => &[PLAIN, DELTA_BYTE_ARRAY],
+            Physical::FixedBytes { .. } => &[PLAIN, DELTA_BYTE_ARRAY],
             // DuckDB only reads the lengths of text.
             Physical::Bytes { .. } if !exotic => &[PLAIN, DELTA_BYTE_ARRAY],
             _ => &[PLAIN, DELTA_LENGTH_BYTE_ARRAY, DELTA_BYTE_ARRAY],
@@ -278,8 +279,8 @@ impl Physical<'_> {
 }
 
 /// How many bytes a signed number needs.
-fn needed_bytes(value: i64) -> usize {
-    (1..8).find(|n| value >> (8 * n - 1) == value >> 63).unwrap_or(8)
+fn needed_bytes(value: i128) -> usize {
+    (1..16).find(|n| value >> (8 * n - 1) == value >> 127).unwrap_or(16)
 }
 
 // ---- The file and its schema ----
@@ -408,7 +409,7 @@ impl Writer<'_> {
     /// Only decimals, timestamps and some integers have a choice.
     fn physical<'a>(&mut self, column: &'a TestColumn) -> Physical<'a> {
         let digits = match column.ty {
-            Type::Decimal { digits, .. } => digits,
+            Type::Decimal { digits, .. } | Type::LargeDecimal { digits, .. } => digits,
             Type::Boolean => return Physical::Bit,
             Type::UInt64 => return Physical::Unsigned64,
             Type::Int64 if column.values.iter().flatten().all(|value| u32::try_from(*value).is_ok()) && self.chance(2) => return Physical::Unsigned32,
@@ -430,21 +431,22 @@ impl Writer<'_> {
             }
             _ => return Physical::Int32,
         };
-        let needed = needed_bytes(limits(column.ty).1);
+        let needed = needed_bytes(10i128.pow(digits as u32) - 1);
         match self.random.below(8) {
             0 | 1 if digits <= 9 => Physical::Int32,
-            0..3 => Physical::Int64,
-            3 | 4 => Physical::FixedBytes(needed),
-            5 => Physical::FixedBytes(needed + self.random.below(20)),
-            6 => Physical::Bytes { more: 0 },
+            0..3 if digits <= 18 => Physical::Int64,
+            // Many programs always have 16.
+            0..5 => Physical::FixedBytes { len: if digits > 18 && self.chance(2) { 16 } else { needed }, digits },
+            5 => Physical::FixedBytes { len: needed + self.random.below(20), digits },
+            6 => Physical::Bytes { more: 0, digits },
             // There should only be as many as necessary.
-            _ => Physical::Bytes { more: self.random.below(10) },
+            _ => Physical::Bytes { more: self.random.below(10), digits },
         }
     }
 
     fn schema_element(&mut self, name: &str, column: &TestColumn, repetition: i64, physical: Physical) -> Struct {
         let mut element = Struct::new().i32(1, self.changes.apply(Number::PhysicalType, physical.number()));
-        if let Physical::FixedBytes(len) = physical {
+        if let Physical::FixedBytes { len, .. } = physical {
             element = element.i32(2, self.changes.apply(Number::TypeLen, len as i64));
         }
         element = element.i32(3, self.changes.apply(Number::Repetition, repetition)).binary(4, name.as_bytes());
@@ -480,7 +482,7 @@ impl Writer<'_> {
                 }
                 converted.map(|converted| (converted, 8, detail))
             }
-            Type::Decimal { digits, scale } => {
+            Type::Decimal { digits, scale } | Type::LargeDecimal { digits, scale } => {
                 let (scale, digits) = (self.changes.apply(Number::Scale, scale as i64), self.changes.apply(Number::Digits, digits as i64));
                 Some((5, 5, Struct::new().i32(1, scale).i32(2, digits)))
             }
@@ -500,7 +502,7 @@ impl Writer<'_> {
             let (has_converted, has_logical) = (!self.exotic || self.chance(2), column.ty.zone().is_some() || self.chance(2));
             if has_converted {
                 element = element.i32(6, self.changes.apply(Number::Meaning, converted));
-                if let Type::Decimal { digits, scale } = column.ty {
+                if let Type::Decimal { digits, scale } | Type::LargeDecimal { digits, scale } = column.ty {
                     // It's optional if it's 0, but not for DuckDB.
                     if scale > 0 || !self.exotic || self.chance(2) {
                         element = element.i32(7, self.changes.apply(Number::Scale, scale as i64));

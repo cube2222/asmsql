@@ -19,14 +19,14 @@ use std::{
 /// Memory for the strings of a batch, which is reused for the next one, and for what it takes to find them.
 #[derive(Default)]
 pub struct StringBuffers {
-    memory: BatchMemory,
+    pub memory: BatchMemory,
     /// Pages with strings of the batch, and buffers for others.
     pages: Vec<PageBuffer>,
     unused_pages: Vec<PageBuffer>,
     lengths: Vec<u32>,
     shared: Vec<u32>,
     addresses: Vec<*const u8>,
-    texts: Vec<Text>,
+    pub texts: Vec<Text>,
     /// For the last string before the batch, if others start like it, and for lengths that all come before the strings.
     before: Counted,
     lengths_of_page: Counted,

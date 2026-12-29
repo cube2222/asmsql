@@ -1,9 +1,10 @@
-//! Reads a column with text in batches. If the pages have codes, the values are only looked up at the end, and so are
+//! Reads a column with text in batches, or with something else that's stored like it. If the pages have codes, the values are only looked up at the end, and so are
 //! the results of functions, which only have to be calculated once for each entry of the dictionary.
 
 use super::{
-    column::{Codes, Encoded, NestedPage, Opening, Values, check_codes, code_width, gather},
+    column::{Codes, Encoded, NestedPage, Opening, Values, check_codes, code_width, gather, opening},
     content::{Content, PADDING, PageBuffer},
+    decimals::{DecimalBuffers, Decimals},
     metadata::{Encoding, Page, Physical},
     pages::{Ahead, Pages},
     runs::{Levels, find_present},
@@ -32,6 +33,7 @@ const _: () = assert!(TEXT_SLACK <= ROWS_PER_STEP * size_of::<Text>());
 pub struct TextBuffers {
     dictionary_page: PageBuffer,
     dictionary: Buffer<Text>,
+    decimals: DecimalBuffers,
     /// The current page, if it was compressed.
     page: PageBuffer,
     ahead: Ahead,
@@ -84,6 +86,9 @@ struct Output<'a> {
 
 pub struct TextReader<'a> {
     optional: bool,
+    /// If it's a column with [large decimals](Decimals), how the file stores them.
+    decimals: Option<Physical>,
+    decimal_buffers: &'a mut DecimalBuffers,
     dictionary_page: Option<Page<'a>>,
     dictionary_buffer: Option<&'a mut PageBuffer>,
     /// The pages after `open`.
@@ -127,6 +132,7 @@ struct OpenPage<'a> {
 enum PageValues<'a> {
     Codes(Box<Values<'a>>),
     Strings(Strings<'a>),
+    Decimals(Decimals<'a>),
 }
 
 /// What the query needs of a column: a function of it, or of another output with this number, and the type of the result.
@@ -211,12 +217,15 @@ impl<'a> Loaded<'a> {
 }
 
 impl<'a> TextReader<'a> {
-    pub fn new(optional: bool, pages: Vec<Page<'a>>, buffers: &'a mut TextBuffers, outputs: Vec<Wanted<'a>>, memory: &'a ReadMemory<'a>) -> Self {
-        let TextBuffers { dictionary_page, dictionary, page, ahead, strings, levels, positions, some_valid, all_codes, loaded } = buffers;
+    pub fn new(optional: bool, decimals: Option<Physical>, pages: Vec<Page<'a>>, buffers: &'a mut TextBuffers, outputs: Vec<Wanted<'a>>, memory: &'a ReadMemory<'a>) -> Self {
+        let TextBuffers { dictionary_page, dictionary, decimals: decimal_buffers, page, ahead, strings, levels, positions, some_valid, all_codes, loaded } = buffers;
         all_codes.resize(ROOM, 0);
+        decimal_buffers.dictionary.start_batch();
         let mut pages = Pages::new(pages, ahead, memory);
         TextReader {
             optional,
+            decimals,
+            decimal_buffers,
             dictionary_page: pages.dictionary(),
             dictionary_buffer: Some(dictionary_page),
             pages,
@@ -236,7 +245,7 @@ impl<'a> TextReader<'a> {
     fn next_page(&mut self) -> OpenPage<'a> {
         self.keep_strings();
         let page = self.pages.next(self.page);
-        let (levels, content) = page.open(self.optional, self.levels, how(&page), self.page, self.memory);
+        let (levels, content) = page.open(self.optional, self.levels, self.how(&page), self.page, self.memory);
         let values = self.values_of(&page, content);
         OpenPage { rows: page.values, levels: levels.map(Levels::new), values }
     }
@@ -246,10 +255,14 @@ impl<'a> TextReader<'a> {
     pub fn next_nested(&mut self, levels: &mut [Buffer<u8>; 2], only_levels: bool) -> Option<NestedPage<'a>> {
         self.keep_strings();
         let page = self.pages.next_if_any(self.page)?;
-        let how = if only_levels { Opening::InSteps } else { how(&page) };
+        let how = if only_levels { Opening::InSteps } else { self.how(&page) };
         let (levels, content) = page.open_nested(levels, how, self.page, self.memory);
         self.open = (!only_levels).then(|| OpenPage { rows: page.values, levels: None, values: self.values_of(&page, content) });
         Some(NestedPage { values: page.values, levels })
+    }
+
+    fn how(&self, page: &Page) -> Opening {
+        self.decimals.map_or_else(|| how(page), |physical| opening(physical, page))
     }
 
     fn keep_strings(&mut self) {
@@ -263,6 +276,8 @@ impl<'a> TextReader<'a> {
         if page.encoding() == Encoding::Dictionary {
             self.load_dictionary();
             PageValues::Codes(Box::new(codes(content)))
+        } else if let Some(physical) = self.decimals {
+            PageValues::Decimals(Decimals::new(physical, page, content, self.decimal_buffers, self.memory))
         } else {
             PageValues::Strings(Strings::new(page.encoding(), content, self.strings, self.memory))
         }
@@ -271,12 +286,18 @@ impl<'a> TextReader<'a> {
     fn load_dictionary(&mut self) {
         let (Some(page), Some(buffer)) = (self.dictionary_page.take(), self.dictionary_buffer.take()) else { return };
         let (_, content) = page.open(false, &mut Buffer::default(), Opening::Whole, buffer, self.memory);
-        // Each of them has a length.
-        require(page.values <= content.len() / size_of::<u32>(), "a dictionary has fewer values than it says");
+        // Each of them has a length, or that of all is known.
+        let least = if let Some(Physical::FixedBytes(size)) = self.decimals { size } else { size_of::<u32>() };
+        require(page.values <= content.len() / least, "a dictionary has fewer values than it says");
         self.entries = page.values;
         let count = page.values.max(1);
-        // Functions of text can read some more.
-        self.loaded.dictionary.make_room(count + TEXT_SLACK / size_of::<Text>(), self.memory);
+        // Functions of text can read some more, and decimals are written in whole steps.
+        self.loaded.dictionary.make_room(count + ROOM - BATCH, self.memory);
+        if let Some(physical) = self.decimals {
+            self.loaded.dictionary.resize(count.next_multiple_of(ROWS_PER_STEP), Text::default());
+            Decimals::plain(physical, content).read(page.values, self.loaded.dictionary, &mut self.decimal_buffers.dictionary, self.memory);
+            return self.loaded.dictionary.truncate(count);
+        }
         self.loaded.dictionary.resize(count, Text::default());
         Strings::new(Encoding::Plain, content, self.strings, self.memory).read(&mut self.loaded.dictionary[..page.values], self.strings, self.memory);
     }
@@ -308,6 +329,7 @@ impl<'a> TextReader<'a> {
             match &mut page.values {
                 PageValues::Codes(values) => values.skip(count, bytes(self.loaded.codes), &mut vec![]),
                 PageValues::Strings(strings) => strings.pick(count, &[], &mut [], self.strings, self.memory),
+                PageValues::Decimals(decimals) => decimals.skip(count),
             }
             page.rows -= now;
             rows -= now;
@@ -357,9 +379,19 @@ impl<'a> TextReader<'a> {
                         check_codes(self.loaded.codes[..positions.len()].iter().copied(), self.entries);
                     }
                     PageValues::Strings(strings) => strings.pick(count, positions, self.loaded.texts, self.strings, self.memory),
+                    PageValues::Decimals(decimals) => {
+                        let StringBuffers { memory, texts, .. } = &mut *self.strings;
+                        texts.resize(ROOM, Text::default());
+                        decimals.read(count, texts, memory, self.memory);
+                        pick(ColumnType::Text, texts, positions, self.loaded.texts);
+                    }
                 }
                 self.loaded.codes[self.loaded.present..][..ROWS_PER_STEP].fill(0);
                 return;
+            }
+            if self.loaded.has_codes && !matches!(page.values, PageValues::Codes(_)) {
+                self.loaded.has_codes = false;
+                pick(ColumnType::Text, self.loaded.dictionary, &self.loaded.codes[..self.loaded.present], self.loaded.texts);
             }
             match &mut page.values {
                 PageValues::Codes(values) => {
@@ -372,12 +404,8 @@ impl<'a> TextReader<'a> {
                         unsafe { gather(ColumnType::Text, self.loaded.dictionary.as_ptr().cast(), codes.as_ptr(), count, to) };
                     }
                 }
-                PageValues::Strings(strings) => {
-                    if std::mem::take(&mut self.loaded.has_codes) {
-                        pick(ColumnType::Text, self.loaded.dictionary, &self.loaded.codes[..self.loaded.present], self.loaded.texts);
-                    }
-                    strings.read(&mut self.loaded.texts[self.loaded.present..][..count], self.strings, self.memory);
-                }
+                PageValues::Strings(strings) => strings.read(&mut self.loaded.texts[self.loaded.present..][..count], self.strings, self.memory),
+                PageValues::Decimals(decimals) => decimals.read(count, &mut self.loaded.texts[self.loaded.present..], &mut self.strings.memory, self.memory),
             }
             done += n;
             self.loaded.present += count;
@@ -525,7 +553,7 @@ mod tests {
         let pipelines = Pipelines::new(&query.plan, compiler::Hashing::default()).unwrap();
         let memory = QueryMemory::new(usize::MAX);
         let (kernels, mut buffers) = (TextKernels::new(&pipelines.scan.columns, &memory), TextBuffers::default());
-        let mut reader = TextReader::new(true, pages, &mut buffers, outputs_of(&kernels, &[0]), unlimited());
+        let mut reader = TextReader::new(true, None, pages, &mut buffers, outputs_of(&kernels, &[0]), unlimited());
         for (rows, some, expected) in batches {
             let padded = some.map(|some| [some, &[0; ROWS_PER_STEP]].concat());
             let some = padded.as_ref().map(|rows| &rows[..expected.len()]);

@@ -25,10 +25,10 @@ static MOVE_TO_END: [[u8; 16]; 17] = {
 };
 
 /// The most digits that this can convert. They always fit in 64 bits without a sign.
-const MOST_DIGITS: usize = 19;
+pub(crate) const MOST_DIGITS: usize = 19;
 
 /// Powers of ten, as integers and as floats. They are exact.
-static POWERS: [u64; MOST_DIGITS + 1] = {
+pub(crate) static POWERS: [u64; MOST_DIGITS + 1] = {
     let mut powers = [1; MOST_DIGITS + 1];
     let mut i = 1;
     while i < powers.len() {
@@ -94,17 +94,27 @@ pub fn memory() -> Vec<Range<usize>> {
 }
 
 /// Loads 16 characters. If they are digits, these are their values, and otherwise something above 9.
-fn load(f: &mut Builder, at: Val<P>, offset: usize) -> Val<B16> {
+pub(crate) fn load(f: &mut Builder, at: Val<P>, offset: usize) -> Val<B16> {
     let (bytes, zeros) = (f.ldur_q(at, offset), f.constant::<B16>([b'0'; 16]));
     f.sub_16b(bytes.cast(), zeros)
 }
 
 /// The number that the first digits stand for, given 4 times how many there are.
 fn combine(f: &mut Builder, digits: Val<B16>, nibbles: Val<X>) -> Val<X> {
+    let digits = moved_to_end(f, digits, nibbles);
+    combine_all(f, digits)
+}
+
+/// The same digits with zeros before them, and nothing after them.
+pub(crate) fn moved_to_end(f: &mut Builder, digits: Val<B16>, nibbles: Val<X>) -> Val<B16> {
     let table = f.constant::<P>(MOVE_TO_END.as_ptr() as u64);
     let places = f.add_p_scaled(table, nibbles, 2);
     let places = f.ldr_q(places, 0);
-    let digits = f.tbl_16b(digits, places.cast());
+    f.tbl_16b(digits, places.cast())
+}
+
+/// The number that 16 digits stand for.
+pub(crate) fn combine_all(f: &mut Builder, digits: Val<B16>) -> Val<X> {
     // Pairs of neighbors are put together until there are only two numbers.
     let tens = f.constant::<B16>(std::array::from_fn(|i| if i % 2 == 0 { 10 } else { 1 }));
     let scaled = f.mul_16b(digits, tens);
@@ -121,7 +131,7 @@ fn combine(f: &mut Builder, digits: Val<B16>, nibbles: Val<X>) -> Val<X> {
 }
 
 /// Skips a minus, and returns 1 if there was one, or 0.
-fn skip_sign(f: &mut Builder, at: Val<P>) -> (Var<P>, Var<X>) {
+pub(crate) fn skip_sign(f: &mut Builder, at: Val<P>) -> (Var<P>, Var<X>) {
     let first = f.ldrb(at, 0);
     let negative = f.compare_x_imm(first, Cond::Eq, b'-' as usize);
     let at = f.add_p(at, negative);
@@ -322,7 +332,7 @@ pub fn float(source: &mut impl Source, at: Val<P>, ty: Type) {
 }
 
 /// The digits from `offset` on, if the point is at this place. Everything after it moves up.
-fn without_point(f: &mut Builder, digits: Val<B16>, at: Var<P>, offset: usize, point: Val<X>) -> Val<B16> {
+pub(crate) fn without_point(f: &mut Builder, digits: Val<B16>, at: Var<P>, offset: usize, point: Val<X>) -> Val<B16> {
     let moved = load(f, at.fixed(), offset + 1);
     let places = f.constant::<B16>(std::array::from_fn(|i| (offset + i) as u8));
     let point = f.dup_16b(point);

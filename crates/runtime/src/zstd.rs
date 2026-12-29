@@ -80,7 +80,7 @@ pub struct Pieces<'a> {
 impl<'a> Pieces<'a> {
     /// # Safety
     /// It must be possible to read 64 bytes after what comes after `data`, and as many before it as the header of a Parquet page has, and to
-    /// write `len + SLACK` bytes to `out`, where `len` is the length of the output.
+    /// write `len + SLACK` bytes to `out`, or `len + PADDING` if that is more, where `len` is the length of the output.
     ///
     /// `first_step` is about how much to decompress at first, see [`FIRST_STEP`](crate::parquet::content::FIRST_STEP). It's always whole
     /// blocks, and most of those have 128 KB.
@@ -161,7 +161,7 @@ pub mod tests {
         // The same for what comes before them. The smallest header of a page has more than this.
         const BEFORE: usize = 16;
         let start = Guarded::new(BEFORE + data.len() + 64);
-        let out = Guarded::new(expected.len() + SLACK);
+        let out = Guarded::new(expected.len() + PADDING.max(SLACK));
         unsafe {
             let page = start.start().add(BEFORE);
             page.copy_from_nonoverlapping(data.as_ptr(), data.len());
@@ -169,7 +169,7 @@ pub mod tests {
             assert!(from_raw_parts(out.start(), expected.len()) == expected, "{name}, at the start");
         }
         let in_pieces = |first_step: usize| {
-            let out = Guarded::new(expected.len() + SLACK);
+            let out = Guarded::new(expected.len() + PADDING.max(SLACK));
             let pieces = unsafe { Pieces::new(around(page, 0), out.start(), expected.len(), first_step) };
             let (all, sizes): (Vec<&[u8]>, Vec<usize>) = pieces.map(|(Piece::InPlace(bytes) | Piece::Buffered(bytes))| (bytes, bytes.len())).unzip();
             assert!(all.concat() == expected, "{name}, in pieces with a first step of {first_step}");

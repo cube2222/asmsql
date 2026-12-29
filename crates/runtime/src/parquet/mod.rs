@@ -2,6 +2,7 @@
 
 mod column;
 pub mod content;
+mod decimals;
 mod lists;
 mod metadata;
 mod pages;
@@ -459,6 +460,8 @@ impl ParquetTable {
             // How many values a list has is at the start of each page.
             let only_levels = in_file.nesting.is_some() && columns.needs(outputs) == Needs::Count;
             pages.iter_mut().for_each(|page| page.is_sampled = morsel.places.is_some() || only_levels);
+            // The planner decides that, and then functions can also take the place of the column.
+            let is_large = column.ty.can_be_large() && outputs.iter().map(|output| &columns.columns[*output]).any(|output| output.ty == ColumnType::Text || output.function.is_some());
             let kind = if let Some(nesting) = &in_file.nesting {
                 let of = std::iter::successors(values_of(column.ty), |ty| values_of(*ty)).last().expect("it's a list");
                 let needs = columns.needs(outputs);
@@ -467,13 +470,14 @@ impl ParquetTable {
                         Needs::Found { wanted: ConstantItem::Bytes(text), .. } if nesting.lists.len() == 1 => (Some(columns.is_same(outputs[0], text)), None, ColumnType::Int32),
                         _ => (None, None, ColumnType::Text),
                     };
-                    Values::Text(Box::new(TextReader::new(false, pages, text, vec![output], memory)))
+                    Values::Text(Box::new(TextReader::new(false, None, pages, text, vec![output], memory)))
                 } else {
                     Values::Numbers(Box::new(ColumnReader::new(of.stored(), in_file.physical, in_file.conversion, false, pages, numbers, memory)))
                 };
                 ReaderKind::Lists(Box::new(ListReader::new(column.ty, nesting, values, lists, needs, columns, outputs, memory)))
-            } else if column.ty.is_text() {
-                ReaderKind::Text(Box::new(TextReader::new(in_file.optional, pages, text, outputs_of(columns, outputs), memory)))
+            } else if column.ty.is_text() || is_large {
+                let decimals = is_large.then_some(in_file.physical);
+                ReaderKind::Text(Box::new(TextReader::new(in_file.optional, decimals, pages, text, outputs_of(columns, outputs), memory)))
             } else {
                 let InFile { physical, conversion, optional, .. } = *in_file;
                 ReaderKind::Numbers(Box::new(ColumnReader::new(column.ty.stored(), physical, conversion, optional, pages, numbers, memory)))

@@ -16,7 +16,7 @@ mod new;
 mod numbers;
 mod order;
 mod pad;
-mod parse;
+pub(crate) mod parse;
 mod quote;
 mod regex;
 mod reverse;
@@ -25,7 +25,7 @@ mod search;
 mod substring;
 mod trim;
 
-use crate::{Bounds, ColumnType, Type, Zone, hash, lines::Converter};
+use crate::{Bounds, ColumnType, Type, Zone, hash, large, lines::Converter};
 use backend::{B16, BitRange, Builder, Cond, D2, Function, Mask, P, Val, Var, X};
 pub use calculated_like::{CalculatedLike, MOST_PIECES, Wildcards};
 pub use case::Case;
@@ -40,7 +40,7 @@ pub use groups::{TextGroupState, TextGroups, TextGroupsFn, text_of};
 pub use like::{Pattern, has_cases};
 pub use order::{CompareFn, End, TextList, TextRange, compare_columns, compare_with};
 pub use pad::{LONGEST_REPEATED, MOST_PADDED, Pad};
-pub use parse::{description as cannot_convert, error as unreadable, error_at, error_bytes, no_result, parse as parse_text, shown};
+pub use parse::{description as cannot_convert, error as unreadable, error_at, error_bytes, no_result, not_converted, parse as parse_text, shown};
 pub use regex::{CalculatedRegex, Interpreter, Regex, RegexBuffers, WorkSize};
 pub use row::{Nulls, RowFn, RowFunction, run_rows};
 pub use substring::Substring;
@@ -192,6 +192,8 @@ pub enum TextFunction {
     /// The value that it stands for. This gives two numbers, like a string: the second one isn't 0 if it doesn't stand for one. If
     /// `explains`, that's the address of an error. See [`Expr::parsed`](crate::Expr::parsed).
     Parse { ty: Type, explains: bool },
+    /// The same for a decimal with [128 bits](crate::large), which is an empty text if there's none.
+    LargeDecimal { digits: u8, scale: u8 },
     /// The same for a date or a timestamp in a format.
     ParseMoment { format: Arc<MomentFormat>, explains: bool },
     /// A value in JSON. If there's none, the second number of the result is [`json::MISSING`]. See [`Expr::json`](crate::Expr::json).
@@ -230,6 +232,7 @@ pub unsafe fn run_text(function: &TextFunction, kernel: TextFn, other: impl Fn()
         match function {
             TextFunction::Parse { ty, explains } => parse::parse_unusual(some, *ty, *explains, to, work),
             TextFunction::ParseMoment { format, explains } => moments::read_unusual(format, some, *explains, to, work),
+            TextFunction::LargeDecimal { digits, scale } => unsafe { large::parse::parse_unusual(some, *digits, *scale, to.cast(), work) },
             TextFunction::Json(function) => json::find_unusual(std::slice::from_ref(function), some, to, work),
             TextFunction::JsonContains(contains) => some.iter().enumerate().for_each(|(i, text)| unsafe { to.cast::<i32>().add(i).write_unaligned(contains.apply(text.bytes()) as i32) }),
             TextFunction::JsonRecord(record) => json::find_unusual(&record.functions, some, to, work),
@@ -272,6 +275,7 @@ impl TextFunction {
             TextFunction::Length | TextFunction::Characters | TextFunction::Prefix(_) | TextFunction::Number(_) | TextFunction::Position(_) | TextFunction::LongHash | TextFunction::IntervalPart(_) => Type::Int64,
             TextFunction::Substring(_) | TextFunction::Trim(_) | TextFunction::Split { .. } => Type::Text,
             TextFunction::JsonRecord(_) | TextFunction::JsonEntry(_) => Type::Text,
+            TextFunction::LargeDecimal { digits, scale } => Type::LargeDecimal { digits: *digits, scale: *scale },
             _ if self.makes_text() => Type::Text,
             TextFunction::Regex(regex) => if regex.is_condition() { Type::Boolean } else { Type::Text },
             TextFunction::Parse { ty, .. } => *ty,
@@ -286,7 +290,7 @@ impl TextFunction {
         if let TextFunction::List(function) = self {
             return function.makes_text();
         }
-        matches!(self, TextFunction::Case(_) | TextFunction::Capitalize | TextFunction::Replace(_) | TextFunction::Quote | TextFunction::Csv(_) | TextFunction::IntervalText | TextFunction::JsonString | TextFunction::Reverse | TextFunction::Md5 | TextFunction::Pad(_) | TextFunction::Repeat(_))
+        matches!(self, TextFunction::Case(_) | TextFunction::Capitalize | TextFunction::Replace(_) | TextFunction::Quote | TextFunction::Csv(_) | TextFunction::IntervalText | TextFunction::JsonString | TextFunction::Reverse | TextFunction::Md5 | TextFunction::Pad(_) | TextFunction::Repeat(_) | TextFunction::LargeDecimal { .. })
     }
 
     /// How the results are stored.
@@ -359,6 +363,7 @@ impl TextFunction {
             TextFunction::Repeat(count) => pad::simple_repeat(text, *count as i64),
             TextFunction::Regex(regex) => regex.apply_text(text),
             TextFunction::List(function) => function.apply_text(text),
+            TextFunction::LargeDecimal { digits, scale } => large::parse::parsed(text, *digits, *scale).map_or(vec![], large::to_bytes),
             // It stays as it is, and the second number says whether it's valid.
             TextFunction::Parse { ty: Type::Json, .. } => text.to_vec(),
             TextFunction::Json(_) => unreachable!("there may be no result"),
@@ -389,6 +394,7 @@ impl TextFunction {
             TextFunction::Case(case) => return case::kernel(*case),
             TextFunction::Parse { ty, .. } => return parse::kernel(*ty),
             TextFunction::ParseMoment { format, .. } => return format.kernel(),
+            TextFunction::LargeDecimal { digits, scale } => return large::parse::kernel(*digits, *scale),
             TextFunction::Json(function) => return json::find_kernel(std::slice::from_ref(function), false),
             TextFunction::JsonContains(contains) => return contains.kernel(),
             TextFunction::JsonRecord(record) => return json::find_kernel(&record.functions, false),
@@ -461,6 +467,7 @@ impl TextFunction {
             TextFunction::Repeat(count) => WorkSize { strings: lens.map(|len| pad::repeated(len, *count as i64)).sum::<usize>() + NEW_TEXT_SLACK, ..WorkSize::default() },
             TextFunction::Parse { explains, .. } => parse::work_size(lens, *explains, parse::AROUND),
             TextFunction::ParseMoment { format, explains } => parse::work_size(lens, *explains, format.around()),
+            TextFunction::LargeDecimal { .. } => WorkSize { strings: lens.count() * large::LONGEST + NEW_TEXT_SLACK, ..WorkSize::default() },
             TextFunction::Json(function) => function.work_size(lens),
             TextFunction::JsonRecord(record) => record.work_size(lens),
             TextFunction::List(function) => function.work_size(lens),
@@ -561,6 +568,7 @@ impl TextFunction {
             TextFunction::IntervalText => crate::generate::constants(),
             TextFunction::Parse { ty, .. } => [Converter::memory(), ty.zone().map_or(vec![], Zone::memory)].concat(),
             TextFunction::ParseMoment { format, .. } => format.memory(),
+            TextFunction::LargeDecimal { .. } => large::parse::memory(),
             TextFunction::Json(function) => function.memory(),
             TextFunction::JsonString => vec![json::string::memory()],
             TextFunction::JsonRecord(record) => record.memory(),
@@ -865,6 +873,7 @@ impl fmt::Debug for TextFunction {
             TextFunction::Repeat(count) => write!(f, "Repeat({count})"),
             TextFunction::Parse { ty, .. } => write!(f, "Parse({ty})"),
             TextFunction::ParseMoment { format, .. } => write!(f, "ParseMoment({format:?})"),
+            TextFunction::LargeDecimal { .. } => write!(f, "Parse({})", self.ty()),
             TextFunction::Json(function) => write!(f, "{function:?}"),
             TextFunction::JsonRecord(record) => write!(f, "{:?}", record.functions),
             TextFunction::JsonContains(contains) => write!(f, "JsonContains({contains})"),

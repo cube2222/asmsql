@@ -647,7 +647,7 @@ impl Expressions<'_> {
             _ if is_integer(&left) && is_integer(&right) => Type::Int64,
             _ if op == "*" => {
                 let (digits, scale) = (l.0 + r.0, l.1 + r.1);
-                Type::Decimal { digits: digits.min(if l.0.max(r.0) <= 18 && scale < 18 { 18 } else { 38 }), scale }
+                Type::Decimal { digits: digits.min(38), scale }
             }
             _ => {
                 let scale = l.1.max(r.1);
@@ -656,6 +656,10 @@ impl Expressions<'_> {
         };
         let mut result = Sql { can_fail: true, ..Sql::of(&format!("({{}} {op} {{}})"), &[&left, &right], ty) };
         let is_wide = matches!(ty, Type::Decimal { digits: 19.., .. });
+        if op == "*" && is_wide && l.0.max(r.0) <= 18 {
+            // There, it would only have 18 digits.
+            result.duckdb = format!("({}::DECIMAL(38, {}) * {})::{ty}", left.duckdb, l.1, right.duckdb);
+        }
         if is_wide || result.huge {
             result = result.clone().fits(result.scale());
         }

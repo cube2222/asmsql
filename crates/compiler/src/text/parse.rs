@@ -9,6 +9,7 @@ use crate::{
     Error, Type,
     calendar::DAY,
     front_end::dates,
+    large,
     lines::{OfValues, Source, dates::{date, time, timestamp}, moment, numbers, others_before, whole_number},
 };
 use backend::{B16, Builder, Cond, Function, Label, P, Val, Var, X};
@@ -34,8 +35,16 @@ pub fn description(text: &[u8], ty: Type) -> String {
 
 /// The same for generated code. It starts with its size, as 32 bits.
 pub fn error(text: &[u8], ty: Type) -> Vec<u8> {
-    let description = description(text, ty);
-    [&(description.len() as u32).to_le_bytes(), description.as_bytes()].concat()
+    // If it only needs more than 64 bits, the planner has another way.
+    if let Type::Decimal { digits: digits @ 19.., scale } = ty && large::parse::parsed(text, digits, scale).is_some() {
+        return no_result(&Error::OutOfRange.to_string());
+    }
+    not_converted(&description(text, ty))
+}
+
+/// The same for something that can't be converted, given that and the type.
+pub fn not_converted(what: &str) -> Vec<u8> {
+    [&(what.len() as u32).to_le_bytes(), what.as_bytes()].concat()
 }
 
 /// Set in the size of an error that isn't about a conversion.
@@ -63,7 +72,11 @@ pub unsafe fn error_at(address: u64) -> Error {
     let (size, text) = unsafe { error_bytes(address) }.split_at(4);
     let text = str::from_utf8(text).expect("it was a string").into();
     // The highest byte comes last.
-    if size[3] & (IS_OTHER >> 24) as u8 != 0 { Error::NoResult(text) } else { Error::NotConverted(text) }
+    match size[3] & (IS_OTHER >> 24) as u8 {
+        0 => Error::NotConverted(text),
+        _ if text == Error::OutOfRange.to_string() => Error::OutOfRange,
+        _ => Error::NoResult(text),
+    }
 }
 
 /// The value of a string. `None` if it can't be converted.
@@ -159,11 +172,12 @@ pub fn kernel(ty: Type) -> Function {
 }
 
 /// Whole strings.
-pub(super) struct InTexts {
+pub(crate) struct InTexts {
     f: Builder,
     input: Var<P>,
     left: Var<X>,
     out: Var<P>,
+    work: Var<P>,
     /// Of the current string.
     len: Var<X>,
     end: Var<P>,
@@ -171,18 +185,33 @@ pub(super) struct InTexts {
     empty: Label,
     unusual: Label,
     /// The address of the error for empty strings.
-    pub(super) empty_error: u64,
+    pub(crate) empty_error: u64,
 }
 
 impl InTexts {
     /// Of the current string.
-    pub(super) fn end(&self) -> Var<P> {
+    pub(crate) fn end(&self) -> Var<P> {
         self.end
     }
 
     /// How many strings there are from the current one on.
     pub(super) fn left(&self) -> Var<X> {
         self.left
+    }
+
+    /// Where the current result goes.
+    pub(crate) fn out(&self) -> Var<P> {
+        self.out
+    }
+
+    /// The [`TextWork`].
+    pub(crate) fn work(&self) -> Var<P> {
+        self.work
+    }
+
+    /// For strings that aren't usual.
+    pub(crate) fn unusual(&self) -> Label {
+        self.unusual
     }
 
     /// Where strings go from now on that aren't usual. Returns where they went before.
@@ -193,7 +222,7 @@ impl InTexts {
     /// With variables that stay from one text to the next, and what they are at first.
     pub(super) fn with_state<const N: usize>(start: [u64; N]) -> (InTexts, Val<P>, [Var<X>; N]) {
         let mut f = Builder::new();
-        let (input, left, out, _) = (f.parameter::<P>(), f.parameter::<X>(), f.parameter::<P>(), f.parameter::<P>());
+        let (input, left, out, work) = (f.parameter::<P>(), f.parameter::<X>(), f.parameter::<P>(), f.parameter::<P>());
         let (some, empty, unusual) = (f.label(), f.label(), f.label());
         f.branch_not_zero(left, some);
         let done = f.mov_x_imm(0);
@@ -214,10 +243,11 @@ impl InTexts {
         let at = f.select_p(len, Cond::BelowEq, most, inside, outside);
         let end = f.add_p(at, len);
         let end = f.variable(end);
-        (InTexts { f, input, left, out, len, end, next, empty, unusual, empty_error: EMPTY.as_ptr() as u64 }, at, state)
+        (InTexts { f, input, left, out, work, len, end, next, empty, unusual, empty_error: EMPTY.as_ptr() as u64 }, at, state)
     }
 
-    fn advance(&mut self) {
+    /// Continues with the next string, or returns after the last one.
+    pub(crate) fn advance(&mut self) {
         let f = &mut self.f;
         for pointer in [self.input, self.out] {
             let after = f.add_p_imm(pointer, size_of::<Text>());

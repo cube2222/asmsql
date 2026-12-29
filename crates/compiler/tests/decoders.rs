@@ -1,7 +1,7 @@
 //! Compares every decode kernel with a simple implementation.
 
 use backend::{Kernel, Pool};
-use compiler::{ColumnType, Conversion, DAY, DECODE_SLACK, DecodeFn, Decoder, DeltaState, MAX_CODE_WIDTH, MAX_DECIMAL_BYTES, TimeUnit};
+use compiler::{ColumnType, Conversion, DAY, DECODE_SLACK, DecodeFn, Decoder, DeltaState, MAX_CODE_WIDTH, MAX_DECIMAL_BYTES, Text, TimeUnit, large::{LARGEST, LONGEST, to_bytes as to_bytes_of_large}};
 use std::ops::Range;
 
 const TYPES: [ColumnType; 2] = [ColumnType::Int32, ColumnType::Int64];
@@ -153,9 +153,33 @@ fn big_endian() {
             // They always fit in the type, even if they have more bytes.
             let bits = 8 * bytes.min(ty.width());
             let values: Vec<i64> = (0..VALUES).map(|_| (random.bits(bits) << (64 - bits)) as i64 >> (64 - bits)).collect();
-            let input: Vec<u8> = values.iter().flat_map(|v| v.to_be_bytes().into_iter().skip(8 - bytes)).collect();
+            let input: Vec<u8> = values.iter().flat_map(|v| (*v as i128).to_be_bytes().into_iter().skip(16 - bytes)).collect();
             let decoded = run(Decoder::BigEndian { ty, bytes }, &input, &mut [], None);
             assert_eq!(decoded, to_bytes(&values, ty), "{ty:?}, {bytes} bytes");
+        }
+    }
+}
+
+/// Those with more than 64 bits become texts, which are empty for more than 38 digits.
+#[test]
+fn large_decimals() {
+    let mut random = Random(10);
+    for bytes in 1..=MAX_DECIMAL_BYTES {
+        for few in [0, 1, 30] {
+            let values: Vec<i128> = (0..VALUES).map(|_| {
+                let any = (random.next() as i128) << 64 | random.next() as i128;
+                // Most columns have some bits that are never used.
+                any >> (128 - 8 * bytes) >> random.bits(7).min(few * 4)
+            }).collect();
+            let input: Vec<u8> = values.iter().flat_map(|value| value.to_be_bytes().into_iter().skip(16 - bytes)).collect();
+            let mut memory = vec![0; VALUES * LONGEST];
+            let decoded = run(Decoder::BigEndian { ty: ColumnType::Text, bytes }, &input, &mut memory, None);
+            for (value, text) in values.iter().zip(decoded.as_chunks::<16>().0) {
+                let text = unsafe { text.as_ptr().cast::<Text>().read_unaligned() };
+                let expected = if value.unsigned_abs() > LARGEST as u128 { vec![] } else { to_bytes_of_large(*value) };
+                assert_eq!(unsafe { text.bytes() }, expected, "{value} with {bytes} bytes");
+                assert!(text.has_address() || text == Text::new(&expected));
+            }
         }
     }
 }
@@ -233,13 +257,13 @@ fn numbers_are_unique() {
     let mut all = vec![];
     for ty in ALL_TYPES {
         all.extend((0..=MAX_CODE_WIDTH).map(|width| Decoder::Dictionary { ty, width }.number()));
+        all.extend((1..=MAX_DECIMAL_BYTES).map(|bytes| Decoder::BigEndian { ty, bytes }.number()));
         all.push(Decoder::Expand { ty }.number());
         all.push(Decoder::Gather { ty }.number());
         all.push(Decoder::Split { ty }.number());
     }
     for ty in TYPES {
         all.extend((0..=64).map(|width| Decoder::Delta { ty, width }.number()));
-        all.extend((1..=MAX_DECIMAL_BYTES).map(|bytes| Decoder::BigEndian { ty, bytes }.number()));
     }
     all.extend((0..=MAX_CODE_WIDTH).map(|width| Decoder::Codes { width }.number()));
     all.extend([Decoder::Narrow, Decoder::Widen].map(Decoder::number));

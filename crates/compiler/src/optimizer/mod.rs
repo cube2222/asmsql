@@ -328,7 +328,7 @@ impl<'a> Planner<'a> {
         self.states = self.program.queries.iter().map(|query| State::new(query.named.and_then(|named| self.named.get(&named)).map(|result| result.part))).collect();
         self.sides = self.count_sides();
         self.store_unrepeatable();
-        self.enlarge_constants()
+        self.enlarge_inputs()
     }
 
     /// The next part. `None` if everything that's left has to wait for parts that are still running.

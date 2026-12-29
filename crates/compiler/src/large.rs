@@ -11,7 +11,11 @@
 //! That's the same as a short text, so it doesn't need any other memory. Only numbers from about 3.9 * 10^28 on take the second way. There's a single way to write each
 //! number, so two of them are equal if their bytes are.
 
-use crate::{Arithmetic, Bounds, Type};
+mod kernel;
+pub(crate) mod parse;
+
+use crate::{Arithmetic, Bounds, SHORT_TEXT, Text, Type, plan::power_of_ten};
+pub(crate) use kernel::decoder;
 use std::fmt;
 
 /// Decimals have at most 38 digits.
@@ -35,6 +39,13 @@ pub enum LargeKind {
     /// Calculates with the numbers without their points, so those of a sum have the same scale. With `is_swapped`, the second one comes first. If there's no result, or if it
     /// needs more than 38 digits, it's an empty text, and whoever uses it has to look at that.
     Calculated { op: Arithmetic, scale: u8, is_swapped: bool },
+    /// The same for a quotient or a rest, where the second one is a constant that isn't 0. Then nothing has to be divided while the query runs.
+    DividedBy { op: Arithmetic, scale: u8, divisor: i64 },
+    /// A quotient as well, but the closest whole number, or the one further away from 0 in the middle of two.
+    Rounded { scale: u8, divisor: i64 },
+    /// The closest decimal to a float with 64 bits, given its bits. If two are equally close, it's the one further away from 0. An empty text if it has more digits, or if it's not
+    /// a number.
+    OfFloat { digits: u8, scale: u8 },
     /// 32 of its bits as a whole number, starting with the lowest ones as number 0. Only the last ones have a sign. What each of these adds up to for many numbers fits in 64
     /// bits.
     Piece { number: u8 },
@@ -54,7 +65,8 @@ pub const PIECES: u8 = 4;
 impl LargeFunction {
     pub fn ty(self) -> Type {
         match self.kind {
-            LargeKind::Same { scale } | LargeKind::Abs { scale } | LargeKind::Calculated { scale, .. } | LargeKind::Pieces { scale } => Type::LargeDecimal { digits: 38, scale },
+            LargeKind::Same { scale } | LargeKind::Abs { scale } | LargeKind::Calculated { scale, .. } | LargeKind::DividedBy { scale, .. } | LargeKind::Rounded { scale, .. } | LargeKind::Pieces { scale } => Type::LargeDecimal { digits: 38, scale },
+            LargeKind::OfFloat { digits, scale } => Type::LargeDecimal { digits, scale },
             LargeKind::Piece { .. } | LargeKind::Whole => Type::Int64,
             LargeKind::Float { .. } => Type::Float64,
             LargeKind::Text { .. } => Type::Text,
@@ -83,18 +95,17 @@ impl LargeFunction {
             (LargeKind::Same { .. }, [number]) => to_bytes(*number),
             (LargeKind::Abs { .. }, [number]) => to_bytes(number.abs()),
             (LargeKind::Calculated { op, is_swapped, .. }, [first, second]) => {
-                let (left, right) = if is_swapped { (*second, *first) } else { (*first, *second) };
-                or_empty(match op {
-                    Arithmetic::Add => left.checked_add(right),
-                    Arithmetic::Subtract => left.checked_sub(right),
-                    Arithmetic::Multiply => left.checked_mul(right),
-                    Arithmetic::Divide => left.checked_div(right),
-                    Arithmetic::Remainder => left.checked_rem(right),
-                    Arithmetic::Floor => left.checked_div_euclid(right),
-                    Arithmetic::Modulo => left.checked_rem_euclid(right),
-                    Arithmetic::Power => unreachable!("this is for floats"),
-                    Arithmetic::And | Arithmetic::Or | Arithmetic::Xor | Arithmetic::ShiftLeft | Arithmetic::ShiftRight => unreachable!("these are for whole numbers with 64 bits"),
-                })
+                or_empty(if is_swapped { calculated(op, *second, *first) } else { calculated(op, *first, *second) })
+            }
+            (LargeKind::DividedBy { op, divisor, .. }, [number]) => or_empty(calculated(op, *number, divisor as i128)),
+            (LargeKind::Rounded { divisor, .. }, [number]) => {
+                let (size, divisor) = (number.unsigned_abs(), divisor as u128);
+                or_empty(Some(((size + divisor / 2) / divisor) as i128 * number.signum()))
+            }
+            (LargeKind::OfFloat { digits, scale }, [bits]) => {
+                let rounded = (f64::from_bits(*bits as u64) * power_of_ten(scale)).round();
+                // Whatever is larger becomes the last number.
+                or_empty((!rounded.is_nan()).then_some(rounded as i128).filter(|number| number.unsigned_abs() < 10u128.pow(digits as u32)))
             }
             (LargeKind::Pieces { .. }, pieces) => {
                 let sum = pieces.iter().rev().try_fold(0i128, |higher, piece| higher.checked_mul(1 << 32)?.checked_add(*piece));
@@ -114,6 +125,21 @@ impl LargeFunction {
             (LargeKind::Float { scale }, [number]) => to_float(*number, scale).to_bits() as i64,
             _ => unreachable!("it has another number of values, or it's text"),
         }
+    }
+}
+
+/// `None` if there's no result, or if it needs more than 128 bits.
+pub fn calculated(op: Arithmetic, left: i128, right: i128) -> Option<i128> {
+    match op {
+        Arithmetic::Add => left.checked_add(right),
+        Arithmetic::Subtract => left.checked_sub(right),
+        Arithmetic::Multiply => left.checked_mul(right),
+        Arithmetic::Divide => left.checked_div(right),
+        Arithmetic::Remainder => left.checked_rem(right),
+        Arithmetic::Floor => left.checked_div_euclid(right),
+        Arithmetic::Modulo => left.checked_rem_euclid(right),
+        Arithmetic::Power => unreachable!("this is for floats"),
+        Arithmetic::And | Arithmetic::Or | Arithmetic::Xor | Arithmetic::ShiftLeft | Arithmetic::ShiftRight => unreachable!("these are for whole numbers with 64 bits"),
     }
 }
 
@@ -149,6 +175,26 @@ pub fn to_bytes(number: i128) -> Vec<u8> {
 pub fn from_bytes(bytes: &[u8]) -> i128 {
     let number = bytes.iter().skip((bytes.len() > 12) as usize).fold(0, |number, byte| number << 8 | *byte as u128);
     if bytes.len() > 12 { (number ^ 1 << 127) as i128 } else { number as i128 - SIGN }
+}
+
+/// The same as a text. If it's a long one, that uses some of this memory. If it has more than 38 digits, the text is empty.
+///
+/// # Safety
+/// There has to be room for [`LONGEST`] bytes.
+pub unsafe fn to_text(number: i128, memory: &mut *mut u8) -> Text {
+    if number.unsigned_abs() > LARGEST as u128 {
+        return Text::default();
+    }
+    let bytes = to_bytes(number);
+    if bytes.len() <= SHORT_TEXT {
+        return Text::new(&bytes);
+    }
+    unsafe {
+        let start = *memory;
+        start.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
+        *memory = start.add(bytes.len());
+        Text::new(std::slice::from_raw_parts(start, bytes.len()))
+    }
 }
 
 /// Writes one with this many digits after the point, like all other decimals.
@@ -205,6 +251,13 @@ mod tests {
                 assert_eq!(to_float(number, scale), format!("{number}e-{scale}").parse::<f64>().unwrap(), "{number} with {scale}");
             }
         }
+    }
+
+    #[test]
+    fn from_texts() {
+        let of = |text: &str| parse::parsed(text.as_bytes(), 25, 2);
+        let largest = "99999999999999999999999.99";
+        assert_eq!([of("1.005"), of(" -1.005 "), of("1e3"), of(".5"), of(largest), of(&largest.replace('.', "")), of("1.2.3"), of(""), of("-")], [Some(101), Some(-101), Some(100_000), Some(50), Some(10i128.pow(25) - 1), None, None, None, None]);
     }
 
     #[test]

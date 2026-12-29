@@ -81,6 +81,9 @@ impl Expr {
                         let (left, right) = if is_swapped { (second, first) } else { (first, second) };
                         format!("{left} {} {right}", sign_of(op, false))
                     }
+                    (LargeKind::DividedBy { op, divisor, .. }, [value]) => format!("{value} {} {divisor}", sign_of(op, false)),
+                    (LargeKind::Rounded { .. }, [_]) => function("round", values),
+                    (LargeKind::OfFloat { .. }, [value]) => format!("{value}::{}", of.ty().name()),
                     (LargeKind::Float { .. }, [value]) => format!("{value}::DOUBLE"),
                     (LargeKind::Whole, [value]) => format!("{value}::BIGINT"),
                     (LargeKind::Text { .. }, [value]) => format!("{value}::VARCHAR"),
@@ -274,13 +277,14 @@ fn is_about_json(condition: &Expr) -> bool {
 
 fn of_text(function: &TextFunction, value: &Expr, column: Names) -> String {
     let (within, text) = (value.within(column), value.sql(column));
+    let constant = |text: &[u8]| if let Type::LargeDecimal { scale, .. } = value.ty { large::printed(large::from_bytes(text), scale) } else { quoted(text) };
     match function {
-        TextFunction::Equals(other) => format!("{within} = {}", quoted(other)),
+        TextFunction::Equals(other) => format!("{within} = {}", constant(other)),
         TextFunction::Within(range) => {
-            let end = |end: &Option<crate::End>, sign: &str| end.as_ref().map(|end| format!("{within} {sign}{} {}", if end.included { "=" } else { "" }, quoted(&end.text)));
+            let end = |end: &Option<crate::End>, sign: &str| end.as_ref().map(|end| format!("{within} {sign}{} {}", if end.included { "=" } else { "" }, constant(&end.text)));
             end(&range.from, ">").into_iter().chain(end(&range.to, "<")).collect::<Vec<_>>().join(" AND ")
         }
-        TextFunction::In(list) => format!("{within} IN ({})", some(list.texts().iter().map(|text| quoted(text)), list.texts().len())),
+        TextFunction::In(list) => format!("{within} IN ({})", some(list.texts().iter().map(|text| constant(text)), list.texts().len())),
         TextFunction::Like(pattern) => format!("{within} LIKE '{}'", pattern.to_text()),
         TextFunction::Length => format!("strlen({text})"),
         TextFunction::Characters => format!("length({text})"),
@@ -294,6 +298,7 @@ fn of_text(function: &TextFunction, value: &Expr, column: Names) -> String {
         TextFunction::Regex(regex) if regex.is_condition() => format!("{within} ~ '{}'", regex.pattern()),
         TextFunction::Regex(regex) => format!("regexp({text}, '{}')", regex.pattern()),
         TextFunction::Parse { ty, .. } => format!("{within}::{}", ty.name()),
+        TextFunction::LargeDecimal { .. } => format!("{within}::{}", function.ty().name()),
         TextFunction::IntervalPart(IntervalPart::Months) => format!("months({text})"),
         TextFunction::IntervalPart(IntervalPart::Days) => format!("days({text})"),
         TextFunction::IntervalText => format!("{within}::VARCHAR"),

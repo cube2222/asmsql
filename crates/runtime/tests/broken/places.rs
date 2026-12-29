@@ -271,6 +271,10 @@ pub const PLACES: &[(&str, Expected, fn() -> Place)] = &[
     ("fewer narrow decimals than rows", Error, || {
         of(vec![Chunk { type_len: 5, meaning: Some(5), digits: (10, 2), ..chunk(FIXED_LEN_BYTE_ARRAY, vec![data_page(1000, PLAIN, vec![0; 50])]) }], 1000)
     }),
+    ("fewer decimals with 38 digits than rows", Error, || long_decimals(16, vec![data_page(1000, PLAIN, vec![0; 160])])),
+    ("fewer decimals with 2^31 bytes than rows", Error, || long_decimals(i32::MAX as i64, vec![data_page(1000, PLAIN, vec![0; 160])])),
+    ("fewer decimals in a dictionary than it says", Error, || long_decimals(16, vec![dictionary(100, vec![0; 160]), data_page(1000, RLE_DICTIONARY, codes(&[0; 1000], 7))])),
+    ("decimals with more than 38 digits", Safe, || long_decimals(16, vec![data_page(1000, PLAIN, [&[0x7f; 160][..], &[0x80; 160], &[0xff; 15_680]].concat())])),
     ("levels that are longer than what's there", Error, || {
         let content = [&[0xff; 4][..], &varint(10 << 1), &[1], &numbers(0..10)].concat();
         of(vec![Chunk { optional: true, ..chunk(INT64, vec![data_page(10, PLAIN, content)]) }], 10)
@@ -477,6 +481,12 @@ fn outside_of_bounds(min: i64, max: i64) -> Place {
     ];
     queries.extend(others.map(String::from));
     Place { queries, ..of(chunks, ROWS as i64) }
+}
+
+/// They're read as they are, and calculated with.
+fn long_decimals(size: i64, pages: Vec<Page>) -> Place {
+    let queries = strings(&["SELECT a FROM t", "SELECT CAST(a AS VARCHAR) FROM t", "SELECT a * 3, a - 1, CAST(a AS DOUBLE) FROM t", "SELECT a, count(*) FROM t GROUP BY a", "SELECT a FROM t ORDER BY a LIMIT 5", "SELECT count(*) FROM t WHERE a > 5"]);
+    Place { queries, ..of(vec![Chunk { type_len: size, meaning: Some(5), digits: (38, 2), ..chunk(FIXED_LEN_BYTE_ARRAY, pages) }], 1000) }
 }
 
 /// A page of a column with lists, and with this many numbers.

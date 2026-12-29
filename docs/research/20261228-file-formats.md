@@ -13,7 +13,7 @@ It was found from 2026-12-23 to 28, with DuckDB 2.0.1, DataFusion 56.0.0 and PyA
 - **"Optional" often doesn't mean that there are nulls.** DuckDB declares all calculated columns as optional, and so do ClickBench's files with all of theirs, without a single null. The footer has the number of nulls. The same column can be optional in one file and required in the next.
 - **Row groups can be empty.** PyArrow writes one for a table without rows, with an offset that points nowhere.
 - **The number of bits of the codes** could change with every page, but never did within a column of ClickBench's row groups.
-- **Decimals** are whole numbers of 32 or 64 bits, or bytes with the most significant one first. For the same `DECIMAL(15, 2)`, DuckDB writes 64 bits, and PyArrow 7 bytes.
+- **Decimals** are whole numbers of 32 or 64 bits, or bytes with the most significant one first. For the same `DECIMAL(15, 2)`, DuckDB writes 64 bits, and PyArrow 7 bytes. With more than 18 digits, DuckDB always writes 16 bytes, and PyArrow as few as the digits need. Both write the smallest and largest value as well.
 
 Sources: [encodings](https://github.com/apache/parquet-format/blob/master/Encodings.md), [overview](https://github.com/apache/parquet-format/blob/master/README.md), [logical types](https://github.com/apache/parquet-format/blob/master/LogicalTypes.md), and our own files
 

@@ -12,7 +12,7 @@ use crate::{
     random_columns::random_column,
 };
 use compiler::IntervalKind;
-use runtime::{BoxFuture, End, Engine, Filtering, Options, ParquetTable, Schema, Storage, Type};
+use runtime::{BoxFuture, End, Engine, Filtering, Options, ParquetTable, Schema, SkipOptions, Storage, Type};
 use std::{
     io,
     ops::Range,
@@ -122,7 +122,8 @@ fn check_table(seed: u64) {
 
     // With a single thread, the same seed always does the same.
     let filtering = [Filtering::Adaptive, Filtering::First, Filtering::Together][seed as usize % 3];
-    let mut chosen = Options { threads: 1, filtering, enough_known: 0, ..options() };
+    let skip = SkipOptions { always: seed % 3 > 0, ..Default::default() };
+    let mut chosen = Options { threads: 1, filtering, enough_known: 0, skip, ..options() };
     chosen.optimizer.only_large_decimals = seed % 5 == 0;
     let mut engine = Engine::new(chosen);
     let in_memory = |file: &RandomFile| -> Arc<dyn Storage> { Arc::new(InMemory(Arc::new(file.bytes.clone()))) };
@@ -174,6 +175,11 @@ fn check_table(seed: u64) {
         let (start, end) = (random.below(table.rows() + 1), random.below(table.rows() + 1));
         let filter = random.pick(&[String::new(), format!(" WHERE id >= {start}"), format!(" WHERE id BETWEEN {start} AND {end}"), format!(" WHERE id < {end} AND id <> {start}")]).clone();
         queries.push(format!("SELECT {}, count(*) FROM t{filter}", asked.join(", ")));
+    }
+    // The best rows are searched for first, and then only these are read.
+    for _ in 0..2 {
+        let names: Vec<&str> = columns.iter().map(|column| &column.name[..]).collect();
+        queries.push(format!("SELECT {} FROM t QUALIFY row_number() OVER (PARTITION BY {} ORDER BY id DESC) = 1", names.join(", "), random.pick(&names)));
     }
     let setup = create_table(columns, &directory.0);
     let expected_rows = expected(&setup, &queries);

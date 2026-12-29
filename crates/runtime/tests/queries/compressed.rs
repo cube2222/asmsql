@@ -3,7 +3,7 @@
 
 use crate::{common::*, conveniences::check_errors_of, lines};
 use runtime::{Engine, LineFormat, LineOptions, Options};
-use std::{fmt::Write, fs, path::Path, process::Command, time::Duration};
+use std::{fmt::Write, fs, path::Path, process::Command, sync::mpsc::{RecvTimeoutError, channel}, time::Duration};
 
 /// Rows with a number, some text, sometimes with a line break, and a float.
 fn rows_of(format: &str, rows: std::ops::Range<usize>) -> String {
@@ -192,15 +192,24 @@ fn a_limit_within_a_piece() {
         writeln!(rows, "{id},{}", if id < 5000 { noise(&mut random) } else { "x".repeat(60) }).unwrap();
     }
     let file = lines::compressed(rows.as_bytes(), true, 1);
-    let (sender, done) = std::sync::mpsc::channel();
+    let (sender, done) = channel();
     std::thread::spawn(move || {
         let mut engine = Engine::new(Options { threads: 3, lines: LineOptions { sample: 50, piece: 20_000, remote_piece: 20_000 }, ..options() });
         engine.add("t", lines::open_as_they_are(&engine, LineFormat::Csv { delimiter: Some(b',') }, vec![file], false).unwrap());
         // With fewer rows, there's only one piece at a time.
         for limit in (100_000..190_000).step_by(263) {
             assert_eq!(engine.query(&format!("SELECT md5(s || id) FROM t LIMIT {limit}")).unwrap().rows.len(), limit);
+            sender.send(limit).unwrap();
         }
-        sender.send(()).unwrap();
     });
-    assert!(done.recv_timeout(Duration::from_secs(100)).is_ok(), "a query failed, or never ends");
+    // Each query has its own time, because all of them together can take minutes on a busy machine.
+    let mut last = 0;
+    loop {
+        match done.recv_timeout(Duration::from_secs(100)) {
+            Ok(limit) => last = limit,
+            Err(RecvTimeoutError::Timeout) => panic!("the query after the one with LIMIT {last} never ends"),
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    assert!(last > 189_000, "the query after the one with LIMIT {last} failed");
 }

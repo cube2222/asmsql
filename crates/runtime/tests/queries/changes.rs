@@ -24,10 +24,20 @@ pub enum Number {
     Bound,
     FilterStart,
     FilterLen,
+    IndexStart,
+    IndexLen,
     // Bloom filters.
     FilterBlocks,
     FilterKind,
     FilterWord,
+    // Page indexes.
+    IndexedPages,
+    PageStart,
+    PageLen,
+    FirstRow,
+    HasOnlyNulls,
+    PageBound,
+    PageNulls,
     // Page headers.
     PageType,
     UncompressedLen,

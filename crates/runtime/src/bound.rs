@@ -2,7 +2,7 @@
 
 use compiler::Order;
 use std::{
-    cmp::Ordering,
+    cmp::{Ordering, Reverse},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
@@ -15,6 +15,13 @@ pub struct Start {
     pub word: u64,
     /// `None` if it's null, not text, or not known.
     pub text: Option<Arc<[u8]>>,
+}
+
+impl Start {
+    /// Its string as something that's sorted in the order of the rows. If it isn't known, it could be the smallest one.
+    pub fn text_in_order(&self, descending: bool) -> Option<(Option<Arc<[u8]>>, Option<Reverse<Arc<[u8]>>>)> {
+        self.text.clone().map(|text| if descending { (None, Some(Reverse(text))) } else { (Some(text), None) })
+    }
 }
 
 /// Rows are only good enough if their start isn't after this.
@@ -50,6 +57,18 @@ impl TextBound {
 impl Bound {
     /// All rows are good enough.
     pub const NONE: Bound = Bound { word: u64::MAX, text: None };
+
+    /// A bound for the best rows, if so many are needed. Takes the largest start that some rows can have, and how many they are.
+    pub fn of_enough(mut largest: Vec<(Start, usize)>, needed: usize, descending: bool) -> Bound {
+        // Without a string, the largest one could be anything.
+        largest.sort_by_cached_key(|(most, _)| (most.word, most.text.is_none(), most.text_in_order(descending)));
+        let mut rows = 0;
+        let enough = largest.into_iter().find(|(_, more)| {
+            rows += more;
+            rows >= needed
+        });
+        enough.map_or(Bound::NONE, |(Start { word, text }, _)| Bound { word, text: text.map(|text| TextBound { text, descending, included: true }) })
+    }
 
     /// Whether some rows may be good enough, given the smallest start that they can have.
     pub fn admits(&self, least: &Start) -> bool {

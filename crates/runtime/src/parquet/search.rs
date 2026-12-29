@@ -35,10 +35,10 @@ const LEAST_SUCCESS: usize = 16;
 const FEW_VALUES: usize = 8;
 
 /// Reading a filter is a request of its own, so it has to be at least so many times smaller than what it can save.
-const LEAST_SAVED: usize = 8;
+pub const LEAST_SAVED: usize = 8;
 
 /// On S3, a request takes as long as reading about 3 MB. If there are many of them at the same time, it's still worth it for less.
-const LEAST_REMOTE: usize = 1 << 20;
+pub const LEAST_REMOTE: usize = 1 << 20;
 
 /// All columns of a table that can only have some values.
 pub struct Searches {
@@ -72,18 +72,18 @@ enum Wanted {
 
 /// How often asking about a row group has helped.
 #[derive(Default)]
-struct Success {
+pub struct Success {
     asked: AtomicUsize,
     left_out: AtomicUsize,
 }
 
 impl Success {
-    fn is_worth_it(&self) -> bool {
+    pub fn is_worth_it(&self) -> bool {
         let asked = self.asked.load(Relaxed);
         asked < TRIES || self.left_out.load(Relaxed) * LEAST_SUCCESS >= asked
     }
 
-    fn count(&self, is_left_out: bool) {
+    pub fn count(&self, is_left_out: bool) {
         self.asked.fetch_add(1, Relaxed);
         self.left_out.fetch_add(is_left_out as usize, Relaxed);
     }
@@ -128,7 +128,7 @@ impl Searches {
         }
         let searches = || self.all.iter().filter(|search| search.column == column).filter_map(|search| search.of(physical, conversion));
         let [dictionary, others @ ..] = pages else { return false };
-        let has_codes = |page: &Page| page.values == 0 || matches!(page.kind, PageKind::V1(Encoding::Dictionary) | PageKind::V2(Encoding::Dictionary, _));
+        let has_codes = |page: &Page| page.values == 0 || matches!(page.kind, PageKind::V1(Encoding::Dictionary) | PageKind::V2(Encoding::Dictionary, _) | PageKind::Missing);
         if !matches!(dictionary.kind, PageKind::Dictionary) || !others.iter().all(has_codes) || searches().next().is_none() {
             return false;
         }

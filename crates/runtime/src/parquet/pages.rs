@@ -4,7 +4,7 @@ use super::{
     content::{PageBuffer, check_size, count_decoder, finished},
     metadata::{Codec, Page, PageKind},
 };
-use crate::{limit::ReadMemory, zstd::{self, Task}};
+use crate::{broken::require, limit::ReadMemory, zstd::{self, Task}};
 use std::{mem::swap, vec::IntoIter};
 
 /// The most pages to decompress at once, and how many compressed blocks they can have.
@@ -52,7 +52,9 @@ impl<'a> Pages<'a> {
             swap(buffer, &mut self.ahead.buffers[self.ahead.next]);
             self.ahead.next += 1;
         }
-        self.pages.next()
+        let page = self.pages.next();
+        require(!page.as_ref().is_some_and(|page| matches!(page.kind, PageKind::Missing)), "a page is needed that wasn't read");
+        page
     }
 
     /// Skips the next pages, as long as they don't have more than this many rows. Returns how many rows are left to skip.

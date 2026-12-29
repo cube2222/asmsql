@@ -76,7 +76,6 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 - **`gcd` and `lcm` always return a `BIGINT`,** and `factorial` a decimal with up to 38 digits, so it's an error from 34 on, as in DuckDB.
 - **`regexp_count('aaa', 'a*')` is 1,** as in DataFusion. PostgreSQL says 2, because it also counts the empty text at the end.
 - **`encode(x, 'base64')` has `=` at the end and no line breaks.** PostgreSQL breaks lines after 76 characters, and DataFusion leaves out the `=`. `decode` returns text, because we have no type for bytes.
-- **`string_agg` over a window with `ROWS` is an error for now.** With `ORDER BY` alone, it works.
 - **`version()` returns `sqlasm 0.1.0`.**
 - **The first bytes of a CSV or JSON file decide how it's compressed,** and not only its name. So an `x.csv.gz` that isn't compressed works, and so does gzip in a file called `x.csv`. DuckDB, DataFusion and ClickHouse fail for both.
 - **Zeros after the end of a gzip file are ignored,** as `gzip` itself does. A wrong checksum is an error, which DuckDB doesn't notice.
@@ -102,6 +101,9 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 - **`unnest(m)` of a map is an error,** as in DuckDB and DataFusion. `unnest(map_entries(m))` works.
 - **If a file has the same key twice in a map, `m[k]` is the first value,** as in DuckDB and DataFusion. Making such a map in a query is an error.
 - **`TRY_CAST` to a map is null as a whole** if one of its keys can't be converted.
+- **The page index of a Parquet file is only used for a row group if it rules out at least an eighth of its rows.** If its places don't fit the pages, it's ignored without a message, and the column is read as a whole. `--without 'reading page indexes'` turns it off.
+- **`'5'::INTERVAL` is 5 seconds,** as in PostgreSQL and DuckDB. In DataFusion, it's 5 months.
+- **If a CSV or JSON file has several broken lines, the error is about the first one,** whichever thread finds one first.
 
 ## Waiting for Kuba
 

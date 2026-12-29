@@ -54,6 +54,12 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 - **`median`, `quantile_cont` and `percentile_cont` of a `UBIGINT` are floats,** like for all other whole numbers. The approximate ones return one of the values.
 - **Our gzip files are about 19% larger than DuckDB's,** but all threads compress, for a tenth of the CPU time. There are no levels, so `COMPRESSION_LEVEL` is an error. If the size matters, zstd is better at both.
 - **Parquet files are compressed with Snappy by default,** as in DuckDB. `COMPRESSION zstd` makes them about a quarter smaller. gzip isn't an option there.
+- **Folders such as `year=2024/month=5/` become columns, after those of the files, and in the order of the path,** as in DataFusion and Spark. DuckDB and ClickHouse sort them by name. `--no-folders` turns that off.
+- **They are whole numbers or dates if all values fit, and otherwise text.** So with `month=1` and `month=02`, it's text, because the 0 would be lost.
+- **If the files have a column with the same name, the folder's value wins,** in the place of that column, as in DuckDB.
+- **If not all files have the same folders,** none of them becomes a column, as in DuckDB.
+- **`k=NULL` is the text `NULL`,** as in DataFusion and ClickHouse. DuckDB reads it as null. What `COPY` writes for null is `__HIVE_DEFAULT_PARTITION__`, and that's null when it's read.
+- **Special characters in the name of such a column stay as they are,** so `a%20b=1` is a column called `a%20b`, as in the other three. In values, they're decoded.
 
 ## Waiting for Kuba
 

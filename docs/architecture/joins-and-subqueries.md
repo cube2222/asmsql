@@ -51,6 +51,12 @@ The numbers are from [TPC-H's tables](../development.md#data-and-tools) at scale
 - **With more inequalities,** a sample of the stored rows decides which two of them to use. All others are checked for each pair. ([`joins/ends.rs`](../../crates/runtime/src/joins/ends.rs))
 - **For `EXISTS` with the smaller side stored,** a row is taken out of the pyramid once it has a match.
 
+**Totals over a range don't need pairs,** such as how many sessions were active in each minute. If the minutes are stored in order, a session is added to the first minute that it counts for, and subtracted from the first one after its end. Once all sessions are read, one pass over the minutes adds everything up. ([`joins/running.rs`](../../crates/compiler/src/optimizer/joins/running.rs))
+
+- **That works for `count`,** and for `sum` and `avg` of whole numbers and decimals. If there's only one inequality, as in running totals, nothing has to be subtracted, so all aggregates are possible.
+- **If the numbers are evenly spaced,** as in a calendar, the place of a minute is calculated, and not searched for.
+- **If a group is also about the sessions,** as in `GROUP BY s.country, m.minute`, all countries are looked for first, if a sample of the sessions says that they are long enough. Then each group is a row of a table with every minute for each country. ([`combined.rs`](../../crates/compiler/src/optimizer/combined.rs))
+
 ## How subqueries run
 
 In expressions, the first of these that's possible is taken:

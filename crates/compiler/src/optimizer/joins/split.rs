@@ -144,6 +144,7 @@ fn facts(tables: &[JoinTable], columns: &[ColumnOf], is_missing: &dyn Fn(usize) 
         }
         ColumnOf::Present(table) => boolean(!is_missing(table), true),
         ColumnOf::Mark(_) | ColumnOf::Pair => boolean(false, true),
+        ColumnOf::Sign => Column::new(Type::Int32, Bounds::new(-1, 1)),
         ColumnOf::Row(_) => Column::new(Type::Int32, Bounds::new(0, i32::MAX as i64)),
         ColumnOf::Nothing => boolean(false, false),
     };

@@ -981,6 +981,9 @@ fn ranges_over_large_tables() {
         "SELECT t.k, t.y, count(*), sum(f.v) FROM ties AS t JOIN few AS f ON f.k = t.k AND f.y % 500 < t.y GROUP BY t.k, t.y",
         "SELECT t.k, t.y, count(*), sum(f.v) FROM (SELECT DISTINCT k, y FROM ties) AS t JOIN few AS f ON f.k = t.k AND f.y % 500 < t.y GROUP BY t.k, t.y",
         "SELECT t.k, t.y, count(*), sum(f.v) FROM (SELECT DISTINCT k, y FROM ties) AS t JOIN few AS f ON f.k = t.k AND f.y % 500 < t.y GROUP BY ROLLUP (t.k, t.y)",
+        // The groups are grouped once more.
+        "SELECT count(*), max(n), sum(s) FROM (SELECT t.k, t.y, count(*) AS n, sum(f.v) AS s FROM (SELECT DISTINCT k, y FROM ties) AS t JOIN few AS f ON f.k = t.k AND f.y % 500 < t.y GROUP BY t.k, t.y)",
+        "SELECT k, max(n) FROM (SELECT t.k, t.y, count(*) AS n FROM (SELECT DISTINCT k, y FROM ties) AS t JOIN few AS f ON f.k = t.k AND f.y % 500 >= t.y GROUP BY t.k, t.y) GROUP BY k",
         "SELECT l.k, l.y, count(*), max(f.v) FROM large AS l JOIN few AS f ON f.k = l.k AND f.y > l.y WHERE l.y > 900000 GROUP BY l.k, l.y",
         // Several of their rows are in one group, so these do need the pairs.
         "SELECT t.k, count(*), sum(f.v) FROM (SELECT DISTINCT k, y FROM ties) AS t JOIN few AS f ON f.k = t.k AND f.y % 500 < t.y GROUP BY t.k",
@@ -1118,13 +1121,18 @@ fn aggregates_over_ranges() {
             let op = random.pick(&["<", "<=", ">", ">="]);
             let offset = random.pick(&["", "", " + 3", " - 1"]);
             let mut conditions = vec![format!("t.{other} {op} o.{own}{offset}")];
+            // Often, they only count from one number to another one, which can also be the smaller one.
+            if random.below(3) == 0 {
+                let opposite = if op.starts_with('<') { [">", ">="] } else { ["<", "<="] };
+                conditions.push(format!("t.{}{} {} o.{own}", random.pick(&["i", "l", "m", "v"]), random.pick(&["", " + 100", " - 7"]), random.pick(&opposite)));
+            }
             match random.below(6) {
                 0 | 1 => conditions.push("t.t = o.t".into()),
                 2 => conditions.push("t.i = o.l".into()),
                 3 => conditions.extend(["t.i = o.i".into(), "o.s = t.t".into()]),
                 _ => {}
             }
-            // Something in the way: a filter, or a second inequality, for which all pairs are needed.
+            // Something in the way: a filter, or another inequality, for which all pairs are needed.
             match random.below(8) {
                 0 => conditions.push("t.v % 3 = 0".into()),
                 1 => conditions.push("t.v < o.v".into()),
@@ -1166,7 +1174,8 @@ fn aggregates_over_ranges() {
                     let from = if random.below(2) == 0 { format!("{outer} AS o") } else { format!("(SELECT DISTINCT {columns} FROM {outer} AS o) AS o") };
                     // Without a condition, there must be no group for a row that has no match at all.
                     let having = if random.below(2) == 0 { String::new() } else { format!(" HAVING count(*) > {}", 1 + random.below(3)) };
-                    format!("SELECT {keys}, {a}, {b} FROM {from} JOIN {inner} AS t ON {on}{third} GROUP BY {keys}{having}")
+                    let kind = if random.below(3) == 0 { "LEFT JOIN" } else { "JOIN" };
+                    format!("SELECT {keys}, {a}, {b} FROM {from} {kind} {inner} AS t ON {on}{third} GROUP BY {keys}{having}")
                 }
             }
         }).collect();

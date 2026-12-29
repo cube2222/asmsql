@@ -5,13 +5,17 @@ The folder has a Parquet file for each table, or `hits_*.parquet` for the table 
 core, and then with twice as many until all are used. If the CPU time stays the same, but the time on the clock doesn't get shorter, something runs on a single thread, or waits. If the CPU
 time grows, the cores are in each other's way. Then `EXPLAIN ANALYZE` says when each step was done. The machine shouldn't do anything else meanwhile.
 
-With `PERF=1`, it shows where the CPU time goes with half of the cores and with all of them instead. That needs `perf`, and `sudo sysctl kernel.perf_event_paranoid=1`."""
-import json, os, re, subprocess, sys, tempfile, time
+With `PERF=1`, it shows which functions take more CPU time with all cores than with half of them. That needs `perf`, `sudo sysctl kernel.perf_event_paranoid=1 kernel.kptr_restrict=0`,
+and a build that keeps frame pointers, because `perf` can't follow the stack through generated code otherwise:
+`RUSTFLAGS="-C target-cpu=native -C force-frame-pointers=yes" cargo build --release -p cli --target-dir target/profiled`. Pass it as `SQLASM`."""
+import collections, json, os, re, subprocess, sys, tempfile, time
 
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sqlasm = os.environ.get("SQLASM", f"{root}/target/release/sqlasm")
 folder, queries = os.path.abspath(sys.argv[1]), sys.argv[2:]
 cores = sorted(os.sched_getaffinity(0))
+# For profiles: samples in each second of CPU time, how often a query runs, and how many functions are shown.
+FREQUENCY, PROFILED, SHOWN = 499, 5, 25
 
 
 def sql_of(query):
@@ -42,31 +46,82 @@ def run(sql, count):
     return (time.perf_counter() - start) * 1000, usage.ru_utime * 1000, usage.ru_stime * 1000
 
 
-def profile(sql, count):
-    """Where the CPU time goes, with only the first cores. Generated code has no names."""
+def short(symbol):
+    """The name of a function without its type parameters and hash."""
+    symbol = re.sub(r"\+0x[0-9a-f]+$", "", symbol)
+    while (shorter := re.sub(r"::<[^<>]*>|(?<=\w)<[^<>]*>", "", symbol)) != symbol:
+        symbol = shorter
+    return symbol[:110]
+
+
+def profile(sql, count, used):
+    """The CPU time of each function in ms with only the first cores, which `used` this much in total, and where it was called and which addresses in it took the longest. `perf` doesn't know the names of
+    generated kernels, but each has its own memory. So they're called after the function that runs them, and how many pages they have."""
+    times, callers, places = collections.Counter(), collections.defaultdict(collections.Counter), collections.defaultdict(collections.Counter)
     with tempfile.TemporaryDirectory() as directory:
-        run = ["perf", "record", "-q", "-F", "499", "--call-graph", "dwarf,16384", "-o", f"{directory}/perf", sqlasm, views(sql) + sql]
-        result = subprocess.run(run, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, preexec_fn=lambda: os.sched_setaffinity(0, cores[:count]))
-        if result.returncode:
-            sys.exit(f"perf failed: {result.stderr}")
-        report = lambda *options: subprocess.run(["perf", "report", "-i", f"{directory}/perf", "--stdio", "-q", "--no-inline", *options], capture_output=True, text=True).stdout
-        flat = [line for line in report("--no-children", "-g", "none", "--sort", "dso,symbol").splitlines() if "%" in line]
-        print(f"\n--- {count} cores, by function\n" + "\n".join(line[:180] for line in flat[:25]))
-        callers = [line for line in report("--no-children", "-g", "caller,0.5,callee,function,percent", "--max-stack", "12", "--sort", "symbol", "--percent-limit", "4").splitlines() if line.strip()]
-        print(f"\n--- {count} cores, who calls the largest ones\n" + "\n".join(line[:180] for line in callers[:110]))
+        for _ in range(PROFILED):
+            record = ["perf", "record", "-q", "-F", str(FREQUENCY), "--call-graph", "fp", "-o", f"{directory}/perf", sqlasm, views(sql) + sql]
+            result = subprocess.run(record, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, preexec_fn=lambda: os.sched_setaffinity(0, cores[:count]))
+            if result.returncode:
+                sys.exit(f"perf failed: {result.stderr}")
+            fields = ["perf", "script", "-i", f"{directory}/perf", "--no-inline", "--show-mmap-events", "-F", "comm,pid,time,period,ip,sym,symoff,dso"]
+            text = subprocess.run(fields, capture_output=True, text=True, check=True).stdout
+            kernels = {}
+            for sample in text.split("\n\n"):
+                for start, length in re.findall(r"PERF_RECORD_MMAP2? .*\[(0x[0-9a-f]+)\((0x[0-9a-f]+)\).*r-xp //anon", sample):
+                    # Linux joins the memory of neighbours, so only the pages that are new belong to this one.
+                    pages = range(int(start, 16), int(start, 16) + int(length, 16), 4096)
+                    new = [page for page in pages if page not in kernels] or pages
+                    kernels.update((page, (new[0], len(new))) for page in new)
+                frames = re.findall(r"^\s+([0-9a-f]+) (.*) \((.*?)\)$", sample, re.M)
+                # `perf` samples new threads more often at first, so not every sample stands for the same time.
+                header = re.search(r"^\S.* [\d.]+: +(\d+)", sample, re.M)
+                if not frames or not header:
+                    continue
+                cycles = int(header[1])
+                address, symbol, library = int(frames[0][0], 16), *frames[0][1:]
+                known = [short(name) for _, name, _ in frames[1:] if name != "[unknown]"]
+                ours = [name for name in known if "runtime::" in name and "tokio::" not in name and "std::" not in name]
+                start, pages = kernels.get(address & ~4095, (None, 0))
+                if pages:
+                    name, place = f"generated, {pages} pages, in {ours[0] if ours else '?'}", f"+{address - start:x}"
+                else:
+                    system = "kernel" in library
+                    name, place = ("system: " if system else "") + short(symbol), f"+{symbol.rpartition('+0x')[2]}"
+                times[name] += cycles
+                places[name][place] += cycles
+                callers[name][" < ".join((ours[1:] if pages else known)[:5])] += cycles
+    in_ms = used / times.total()
+    scaled = lambda counter: collections.Counter({key: number * in_ms for key, number in counter.items()})
+    return scaled(times), {name: scaled(found) for name, found in callers.items()}, {name: scaled(found) for name, found in places.items()}
+
+
+def compare(sql, used):
+    """Prints what takes more CPU time with more cores. `used` has the CPU time for both numbers of cores."""
+    counts = list(used)
+    (few, _, _), (many, callers, places) = (profile(sql, count, used[count]) for count in counts)
+    print(f"\nCPU time in ms, by how much it grows\n{f'{counts[0]} cores':>9} {f'{counts[1]} cores':>9}\n{few.total():9.1f} {many.total():9.1f}  everything")
+    for name in sorted(few | many, key=lambda name: few[name] - many[name])[:SHOWN]:
+        print(f"{few[name]:9.1f} {many[name]:9.1f}  {name}")
+        if many[name] < many.total() / 50:
+            continue
+        print(f"{'':21}  hottest: " + ", ".join(f"{place} {time:.0f}" for place, time in places[name].most_common(6)))
+        for caller, time in callers[name].most_common(3):
+            print(f"{'':21}  {time:.0f} from {caller}")
 
 
 for query in queries:
     sql = sql_of(query)
     print(f"\n=== {query}\n{'cores':>5} {'clock':>9} {'user':>9} {'system':>9}  cores in use")
     counts = [2**power for power in range(20) if 2**power < len(cores)] + [len(cores)]
+    used = {}
     for count in counts:
         # The first run may read from the disk.
         clock, user, system = min(run(views(sql) + sql, count) for _ in range(4))
+        used[count] = user + system
         print(f"{count:5} {clock:9.1f} {user:9.1f} {system:9.1f}  {(user + system) / clock:5.1f}")
     if os.environ.get("PERF"):
-        for count in counts[-2:]:
-            profile(sql, count)
+        compare(sql, {count: used[count] for count in counts[-2:]})
         continue
     plan = subprocess.run([sqlasm, views(sql) + "EXPLAIN ANALYZE " + sql], capture_output=True, text=True).stdout.replace(folder + "/", "")
     # Not how the plan was made, only what ran, and when.

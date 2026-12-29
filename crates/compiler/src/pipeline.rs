@@ -235,6 +235,8 @@ pub enum ColumnSource {
     Mark { table: usize, link: usize },
     /// Whether there's a row of this table.
     Present(usize),
+    /// Whether the row starts to count for others, or doesn't anymore. See [`Running::is_between`](crate::Running::is_between).
+    Sign,
     /// The number of the row in a table that was stored.
     Row(usize),
     /// It's not read, because it's made from others.

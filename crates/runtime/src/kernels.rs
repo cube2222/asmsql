@@ -12,10 +12,9 @@ use compiler::{
 };
 use std::{
     cell::Cell,
-    collections::HashMap,
-    hash::Hash,
+    hash::{DefaultHasher, Hash, Hasher},
     sync::{
-        LazyLock, OnceLock, RwLock,
+        LazyLock, OnceLock,
         atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
     },
     time::{Duration, Instant},
@@ -80,14 +79,14 @@ pub fn decode_text(decoder: TextDecoder) -> TextDecodeFn {
 
 /// The kernel that converts fields of text files. The first caller generates it.
 pub fn converter(converter: Converter) -> ConvertFn {
-    static KERNELS: Shared<Converter> = LazyLock::new(Default::default);
-    unsafe { shared(&KERNELS, converter, Converter::generate) }
+    static KERNELS: Shared<Converter> = Shared::new();
+    unsafe { KERNELS.get(converter, Converter::generate) }
 }
 
 /// The kernel that marks values, lines and quotes in CSV files. The first caller generates it, as for all of these.
 pub fn marker(marker: csv::Marker) -> csv::MarkFn {
-    static KERNELS: Shared<csv::Marker> = LazyLock::new(Default::default);
-    unsafe { shared(&KERNELS, marker, csv::Marker::generate) }
+    static KERNELS: Shared<csv::Marker> = Shared::new();
+    unsafe { KERNELS.get(marker, csv::Marker::generate) }
 }
 
 /// The kernel that removes the marks of what's in quotes.
@@ -104,20 +103,20 @@ pub fn lines(with_empty: bool) -> csv::LinesFn {
 
 /// The kernel that finds the nulls among the values that couldn't be converted, given how many bytes each one takes.
 pub fn nulls(width: usize) -> NullsFn {
-    static KERNELS: Shared<usize> = LazyLock::new(Default::default);
-    unsafe { shared(&KERNELS, width, csv::nulls) }
+    static KERNELS: Shared<usize> = Shared::new();
+    unsafe { KERNELS.get(width, csv::nulls) }
 }
 
 /// The same for JSON.
 pub fn json_nulls(width: usize) -> NullsFn {
-    static KERNELS: Shared<usize> = LazyLock::new(Default::default);
-    unsafe { shared(&KERNELS, width, json::nulls) }
+    static KERNELS: Shared<usize> = Shared::new();
+    unsafe { KERNELS.get(width, json::nulls) }
 }
 
 /// The kernel that finds fields in lines of JSON.
 pub fn json_finder(finder: JsonFinder) -> JsonFindFn {
-    static KERNELS: Shared<JsonFinder> = LazyLock::new(Default::default);
-    unsafe { shared(&KERNELS, finder, JsonFinder::generate) }
+    static KERNELS: Shared<JsonFinder> = Shared::new();
+    unsafe { KERNELS.get(finder, JsonFinder::generate) }
 }
 
 /// The kernel for strings in JSON with escaped characters, either few or many of them. The first caller generates it.
@@ -182,8 +181,8 @@ pub fn level_rows() -> RowsFn {
 
 /// The kernel that finds the numbers of this type that are the same as another one.
 pub fn same_numbers(of: Type) -> SameFn {
-    static KERNELS: Shared<Type> = LazyLock::new(Default::default);
-    unsafe { shared(&KERNELS, number_like(of), lists::same) }
+    static KERNELS: Shared<Type> = Shared::new();
+    unsafe { KERNELS.get(number_like(of), lists::same) }
 }
 
 /// Of all types with numbers that are copied and compared in the same way, always the same one.
@@ -198,20 +197,20 @@ pub fn number_like(of: Type) -> Type {
 
 /// The kernel that makes lists from the values of a column.
 pub fn make_lists(kind: RangesKind) -> RangesFn {
-    static KERNELS: Shared<RangesKind> = LazyLock::new(Default::default);
-    unsafe { shared(&KERNELS, kind, lists::ranges) }
+    static KERNELS: Shared<RangesKind> = Shared::new();
+    unsafe { KERNELS.get(kind, lists::ranges) }
 }
 
 /// The kernel for a step of sorting. The first caller generates it.
 pub fn sorter(sorter: Sorter) -> SortFn {
-    static KERNELS: Shared<Sorter> = LazyLock::new(Default::default);
-    unsafe { shared(&KERNELS, sorter, Sorter::generate) }
+    static KERNELS: Shared<Sorter> = Shared::new();
+    unsafe { KERNELS.get(sorter, Sorter::generate) }
 }
 
 /// The kernel that finds keys in the stored tables of joins. The first caller generates it.
 pub fn key_finder(finder: KeyFinder) -> KeyFindFn {
-    static KERNELS: Shared<KeyFinder> = LazyLock::new(Default::default);
-    unsafe { shared(&KERNELS, finder, |finder| finder.generate()) }
+    static KERNELS: Shared<KeyFinder> = Shared::new();
+    unsafe { KERNELS.get(finder, |finder| finder.generate()) }
 }
 
 /// The kernel that makes a list of all rows with some keys. The first caller generates it.
@@ -220,16 +219,77 @@ pub fn match_copier() -> CopyFn {
     unsafe { KERNEL.get_or_init(|| compile(copy_matches)).function() }
 }
 
-type Shared<K> = LazyLock<RwLock<HashMap<K, Kernel>>>;
-
-/// The kernel for something that there can be many of. They are never dropped.
+/// Kernels for something that there can be many of, by what they are for. They are never dropped.
 ///
-/// # Safety
-/// See [`Kernel::function`].
-unsafe fn shared<K: Clone + Eq + Hash, F: Copy>(kernels: &Shared<K>, key: K, generate: fn(K) -> Function) -> F {
-    if let Some(kernel) = kernels.read().unwrap().get(&key) {
-        return unsafe { kernel.function() };
+/// Threads look them up for each batch. So that mustn't write anything that others read: with 32 cores, even a lock that all of them only took for reading needed far more time than the
+/// query. Here, each entry is only written once, when it's added at the end of a list.
+struct Shared<K: 'static> {
+    lists: [Place<K>; LISTS],
+}
+
+type Place<K> = OnceLock<Box<Entry<K>>>;
+
+/// There are rarely more than a few dozen kernels of a kind, so nearly all lists have one entry at most.
+const LISTS: usize = 64;
+
+struct Entry<K: 'static> {
+    key: K,
+    kernel: Kernel,
+    next: Place<K>,
+}
+
+impl<K: Clone + Eq + Hash> Shared<K> {
+    const fn new() -> Self {
+        Shared { lists: [const { OnceLock::new() }; LISTS] }
     }
-    let mut kernels = kernels.write().unwrap();
-    unsafe { kernels.entry(key.clone()).or_insert_with(|| compile(|| generate(key))).function() }
+
+    /// The first caller generates the kernel, and others who need the same one wait for that.
+    ///
+    /// # Safety
+    /// See [`Kernel::function`].
+    unsafe fn get<F: Copy>(&self, key: K, generate: fn(K) -> Function) -> F {
+        let mut hasher = DefaultHasher::new();
+        key.hash(&mut hasher);
+        let mut place = &self.lists[hasher.finish() as usize % LISTS];
+        loop {
+            let entry = place.get_or_init(|| Box::new(Entry { key: key.clone(), kernel: compile(|| generate(key.clone())), next: OnceLock::new() }));
+            if entry.key == key {
+                return unsafe { entry.kernel.function() };
+            }
+            place = &entry.next;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use backend::{Builder, X};
+
+    /// A function that returns a number.
+    fn number(number: u64) -> Function {
+        let mut f = Builder::new();
+        let result = f.constant::<X>(number);
+        f.ret(result);
+        f.finish()
+    }
+
+    /// With far more keys than lists, from several threads that start in different places.
+    #[test]
+    fn shared_kernels() {
+        static KERNELS: Shared<u64> = Shared::new();
+        std::thread::scope(|scope| {
+            for thread in 0..4 {
+                scope.spawn(move || {
+                    for i in 0..1000 {
+                        let key = (i + thread * 77) % 500;
+                        let kernel: unsafe extern "C" fn() -> u64 = unsafe { KERNELS.get(key, number) };
+                        assert_eq!(unsafe { kernel() }, key);
+                    }
+                });
+            }
+        });
+        let entries = |list: &Place<u64>| std::iter::successors(list.get(), |entry| entry.next.get()).count();
+        assert_eq!(KERNELS.lists.iter().map(entries).sum::<usize>(), 500);
+    }
 }

@@ -32,12 +32,12 @@ These aren't official results of TPC.
 - **Q95 of TPC-DS** takes 11 times as long as in DuckDB, and over a quarter of our whole time for TPC-DS. Q87 takes 3 times as long.
 - **ClickHouse beats us in four queries of ClickBench.** Three of them make very many groups, such as one for each user. It doesn't answer them from a cache: without its caches, Q5 and Q18 are as fast. But in Q18, which wants any 10 groups, it stops after 41M of the 100M rows, and we read all of them.
 
-**Two of these are fixed in a newer version,** [`0e798e64`](https://github.com/cube2222/sql-asm-compiler/commit/0e798e64), measured on the same machine right after. The tables below don't include that:
+**Two of these are fixed in newer versions,** measured on the same machine right after. The tables below don't include that:
 
-| | DuckDB | DataFusion | ClickHouse | Ours, `9329babc` | Ours, `0e798e64` |
-|---|---|---|---|---|---|
-| TPC-H, Q21 | 1,836 | 4,583 | 4,532 | timeout | 669 |
-| TPC-DS, Q95 | 554 | 793 | 3,356 | 6,200 | 360 |
+| | DuckDB | DataFusion | ClickHouse | Ours, `9329babc` | Ours, `0e798e64` | Ours, `1e6e5cde` |
+|---|---|---|---|---|---|---|
+| TPC-H, Q21 | 1,836 | 4,583 | 4,532 | timeout | 669 | - |
+| TPC-DS, Q95 | 554 | 793 | 3,356 | 6,200 | 360 | 320 |
 
 <!-- Everything from here is written by scripts/standard/report.py -->
 
@@ -391,6 +391,15 @@ ClickBench on the same machine, with only some of its cores. In brackets is how 
 | 33c | 24 | 52 | 90 | 18 | 1.3x |
 
 <!-- Until here -->
+
+## Are the results right?
+
+`run.py --check` runs every query once more at the same size, and compares all results with DuckDB's. **All that our engine returned were right:**
+
+- **265 of our 275 results are the same,** up to a difference of one in a million for floats.
+- **Nine of ClickBench only differ in which rows they return,** because several tie at the `LIMIT`, or because there's no order. All of these rows are in DuckDB's complete result, too.
+- **In Q49 of TPC-DS, our ranks are exact, and 30 of DuckDB's 100 rows have one that's slightly off.** Its ratios are rounded floats, so equal ones can get different ranks. We calculated them with fractions to be sure.
+- **DataFusion** differs in ten queries, and **ClickHouse** in 23. We only looked at some of these. In ClickBench, most are ties as well. ClickHouse also cuts off digits when it divides decimals, counts the length of texts in bytes, and its average in Q4 of ClickBench overflows.
 
 ## How it's measured
 

@@ -18,7 +18,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
 
 **Running now:** [decimals with up to 38 digits](workdocs/large-decimals.md), closing gaps in the random tests (step 4), [joins by time](workdocs/joins-by-time.md), and intervals with parts, for [dates and times](workdocs/dates-and-times.md) (both step 10).
 
-**First of all, what fails in Kuba's benchmark on 32 cores,** with TPC-H and TPC-DS at scale factor 100. (Kuba, 2026-12-28)
+**First of all, what fails or is slow in Kuba's benchmark on 32 cores,** with TPC-H and TPC-DS at scale factor 100. (Kuba, 2026-12-28) The next run is on 2026-12-29 at about 21:30 UTC or later. Until then, `main` should have everything in the table below, tested, and nothing risky should be merged in the last hours before it.
 
 - **TPC-H Q21 took over 120 s,** which is fixed. Joins copied a list with a number for each stored key, again for each batch of rows.
 - **TPC-H Q1 fails, and Q11 from scale factor 5 on,** if it's written with `0.0001000000`. Decimals only have 64 bits. They get [up to 38 digits](workdocs/large-decimals.md), as in the others. Being built, and [JSON](workdocs/json-arrays.md) waits for that.
@@ -30,8 +30,8 @@ The machine has 8 cores and 32 GB since 2026-12-28.
   |---|---|---|---|---|---|
   | ClickBench Q18 | 210 | 298 | 15 | 81 | All groups are made, although only 10 are needed. Being built |
   | TPC-DS Q87 | 502 | 515 | 745 | 1,600 | The result of a grouping was grouped again, and both used the same hashes. Fixed |
-  | TPC-DS Q76 | 503 | 431 | 303 | 554 | With 32 cores, it takes 4 times the CPU time of 16. Waits for a profile from Kuba's machine |
-  | ClickBench Q5 and Q16 | 82, 107 | 119, 139 | 27, 38 | 40, 41 | From 16 cores on, more of them hardly help. Waits for the same |
+  | TPC-DS Q76 | 503 | 431 | 303 | 554 | All threads took a lock for each batch, to look up a kernel. Fixed |
+  | ClickBench Q5 and Q16 | 82, 107 | 119, 139 | 27, 38 | 40, 41 | From 16 cores on, more of them hardly help. No lock is in the way: writing rows to partitions just [takes longer](workdocs/many-cores-profile.md), probably because of the memory. Waits for another measurement |
   | TPC-DS Q59 | 537 | 1,291 | 503 | 637 | Joins in a cycle [leave out a key](workdocs/small-fixes.md) |
   | ClickBench Q40 | 96 | 106 | 31 | 39 | Only 4 row groups are read, and each of them by a single thread. That goes for all selective queries, so [several threads should share a row group](workdocs/parts-of-row-groups.md) |
 - **ClickBench Q18 needs a design:** `GROUP BY` with a `LIMIT`, and an order by the keys or none at all. ClickHouse acts as if there were an order by the keys, keeps the smallest 10 keys that it has seen so far, and skips all rows with larger ones, and parts of the file as well. We do nothing like that yet, not even for `GROUP BY day ORDER BY day DESC LIMIT 7`, where it matters more. Without an order, we take the smallest keys, too, and never the groups that let us skip the most: these mostly have few rows, so the result would be misleading. (Kuba)
@@ -39,7 +39,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
 
 **Next, in this order:**
 
-1. **The whole suite** passed at `0193cdaf`, with 851 tests, on 2026-12-28. It runs again every few merges, with `ALONE=1 scripts/heavy.sh scripts/test.sh`.
+1. **The whole suite** passed at `273207e4`, with 860 tests, on 2026-12-29. It runs again every few merges, with `ALONE=1 scripts/heavy.sh scripts/test.sh`.
 2. **The three open pieces** are done: subqueries over long lists, `LEFT JOIN`s with a condition about one side, and `CASE` with many `WHEN`s.
 3. **[Small fixes](workdocs/small-fixes.md):** the twelve confirmed ones are done. What's left is rare, or needs a design first.
 4. **Long runs of all random tests** with new seeds, for 45 minutes each: `scripts/heavy.sh scripts/random_tests.py 45`. There were three so far. Random subqueries now also have all kinds of joins, errors, `WITH`, window functions and `VALUES`, and the last 50,000 of them found nothing. What's left: one more long run with all of that, and a change so that conditions about the outer row no longer wait in a list that all parts of `FROM` share, because a wrong result and two crashes came from who took them first.
@@ -60,7 +60,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
     - [Dates and times](workdocs/dates-and-times.md): functions, time zones, formats, and the types for intervals and `TIME` work. Being built: intervals keep their months, days and hours separately, so that 26 hours stay 26 hours. (Kuba) After that comes `TIME_NS`, so that nanoseconds from Parquet files aren't cut. (Kuba) Left out are `to_char` for numbers and intervals, some of PostgreSQL's formats (`BC`, `RM`, `TZ`), formats and time zones from a column, and `TIMETZ`.
     - Aggregates are done: `arg_max`, `first`, `bool_and`, quantiles, `mode`, `corr`, bits and approximate counts, and "the latest row for each customer" with `row_number() = 1` or `DISTINCT ON` is a grouping now. Rare ones are left, such as `histogram`, `skewness`, `approx_top_k`, and quantiles in sliding frames.
     - Conveniences are done: names from the same `SELECT`, `SELECT * EXCLUDE`, `COLUMNS`, `GROUP BY ALL`, `generate_series`, `filename`, several statements in one call, views, `DESCRIBE`, and `EXPLAIN` in words.
-    - [Joins by time](workdocs/joins-by-time.md): as-of joins work, also written with `LATERAL` or a subquery, take about a fifth of DuckDB's time, and need little memory if the left table is small. Joins with two inequalities, such as events that overlap with a period, take 1.5 to 640 times less CPU time than before. Totals over them without making pairs are being built.
+    - [Joins by time](workdocs/joins-by-time.md): as-of joins, periods that overlap, and totals for each point in time work, such as how many sessions were active in each minute. In our measurements, they took between a quarter and a fiftieth of DuckDB's CPU time. Being built: keys that joins in a cycle leave out. After that come as-of joins by text.
     - [JSON](workdocs/json-arrays.md): `unnest` for arrays, paths with wildcards, and making JSON. Being built.
 11. **The missing types:** first [unsigned integers](workdocs/unsigned-integers.md) (Kuba), which `hash` returns in DuckDB as well, then `STRUCT` and `MAP`, Parquet columns with decimals of more than 18 digits, and functions with functions in them, such as `list_transform`.
 

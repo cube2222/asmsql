@@ -20,6 +20,8 @@ pub struct Combinations {
     pub scanned: Option<Vec<u32>>,
     /// Whether there's no row of the scanned table.
     pub without_scanned: bool,
+    /// See [`ColumnSource::Sign`].
+    pub sign: i32,
     /// The rows of each stored table that's looked up. The one after its last row stands for no match.
     pub rows: Vec<Vec<u32>>,
 }
@@ -38,7 +40,7 @@ impl Combinations {
     /// Replaces these by some of others, given their positions. Only the first tables have rows so far.
     pub fn pick(&mut self, from: &Combinations, positions: &[u32], tables: Range<usize>) {
         self.count = positions.len();
-        self.without_scanned = from.without_scanned;
+        (self.without_scanned, self.sign) = (from.without_scanned, from.sign);
         let scanned = self.scanned.get_or_insert_default();
         match &from.scanned {
             None => {
@@ -165,6 +167,7 @@ enum Source {
     Table(usize, ColumnBatch),
     /// Whether there's a row of the scanned table, or of another one, which has the row with this number if there isn't.
     PresentInScan,
+    Sign,
     Present(usize, u32),
     /// The number of the row.
     Row(usize),
@@ -187,6 +190,7 @@ impl<'a> Sources<'a> {
                 ColumnSource::Scan(position) => Source::Scan(position),
                 ColumnSource::Lookup(number) => Source::Scan(lookups + number),
                 ColumnSource::Calculated => Source::None,
+                ColumnSource::Sign => Source::Sign,
                 ColumnSource::Present(table) => match number(table) {
                     Some(number) => Source::Present(number, find(stored, table).rows as u32),
                     None => Source::PresentInScan,
@@ -261,6 +265,10 @@ impl JoinedBatch<'_, '_> {
             Source::Scan(_) if self.rows.without_scanned => return Ok(NOTHING),
             Source::Scan(position) => ((self.scan)(*position)?, self.rows.scanned.as_ref()),
             Source::Table(table, values) => (*values, Some(&self.rows.rows[*table])),
+            Source::Sign => {
+                static SIGNS: [[i32; BATCH + ROWS_PER_STEP]; 3] = [[-1; _], [0; _], [1; _]];
+                return Ok(ColumnBatch { values: SIGNS[(self.rows.sign + 1) as usize].as_ptr().cast(), valid: std::ptr::null() });
+            }
             Source::PresentInScan => return Ok(self.picked[column].numbers((0..count).map(|_| !self.rows.without_scanned as i32))),
             Source::Present(table, without) => {
                 let rows = &self.rows.rows[*table];

@@ -181,6 +181,15 @@ impl Aggregate {
         }
     }
 
+    /// Whether a value can be taken out again, and the result is exactly as if it had never been there.
+    pub fn can_be_subtracted(&self) -> bool {
+        match self {
+            Aggregate::CountRows | Aggregate::Count(_) => true,
+            Aggregate::Sum(value) | Aggregate::Average(value) => !value.ty.is_float() && value.ty != Type::Interval,
+            _ => false,
+        }
+    }
+
     pub fn is_count(&self) -> bool {
         match self {
             Aggregate::CountRows | Aggregate::Count(_) | Aggregate::ApproximateCount { .. } => true,

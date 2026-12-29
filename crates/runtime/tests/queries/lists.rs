@@ -314,6 +314,74 @@ fn lists_from_rows_and_back() {
     }
 }
 
+/// `ARRAY(SELECT ...)`, and what's collected from subqueries that are sorted.
+#[test]
+fn lists_from_subqueries() {
+    let mut random = Random(7);
+    let directory = Directory::new("lists-from-subqueries");
+    let data = Data::new(2000, &mut random);
+    let mut queries: Vec<String> = [
+        "SELECT ARRAY(SELECT id FROM t WHERE id < 0)",
+        "SELECT ARRAY(SELECT id FROM t ORDER BY id DESC)",
+        "SELECT ARRAY(SELECT id + 1 FROM t WHERE x = 2 ORDER BY y, id LIMIT 20 OFFSET 3)",
+        "SELECT ARRAY(SELECT DISTINCT x FROM t ORDER BY x DESC)",
+        "SELECT ARRAY(SELECT x FROM t GROUP BY x ORDER BY count(*), x)",
+        "SELECT ARRAY(SELECT count(*) FROM t GROUP BY x HAVING x > 2 ORDER BY x)",
+        "SELECT ARRAY(SELECT row_number() OVER (ORDER BY id) FROM t WHERE id < 50 ORDER BY 1)",
+        "SELECT ARRAY(SELECT x FROM t WHERE id < 5 UNION ALL SELECT id FROM t WHERE id < 3 ORDER BY 1)",
+        "SELECT ARRAY(SELECT * FROM (SELECT x FROM t WHERE id < 30 ORDER BY id) ORDER BY 1 NULLS FIRST)",
+        "SELECT ARRAY(SELECT x AS number FROM t WHERE id < 30 ORDER BY number, id)",
+        "SELECT ARRAY(WITH w AS (SELECT s, id FROM t WHERE id % 100 = 3) SELECT s FROM w ORDER BY id)",
+        "SELECT id, ARRAY(SELECT o.id FROM t o WHERE o.x = t.x AND o.id < t.id ORDER BY o.id DESC LIMIT 3) FROM t WHERE id < 200",
+        "SELECT id, ARRAY(SELECT o.id FROM t o WHERE o.x = t.x AND o.id < 100 ORDER BY o.y, o.id) FROM t WHERE id < 200",
+        "SELECT id, len(ARRAY(SELECT o.s FROM t o WHERE o.p = t.p AND o.x > 2)) FROM t",
+        "SELECT id, ARRAY(SELECT v FROM unnest(a) u(v) WHERE v > 1 ORDER BY v), ARRAY(SELECT DISTINCT v FROM unnest(s) u(v) ORDER BY v) FROM t",
+        "SELECT id, ARRAY(SELECT v::BIGINT * 2 + t.x FROM unnest(a) WITH ORDINALITY u(v, o) ORDER BY o DESC) FROM t",
+        "SELECT id, ARRAY(SELECT v FROM unnest(a) WITH ORDINALITY u(v, o) ORDER BY o LIMIT 2) FROM t WHERE id < 300",
+        "SELECT id FROM t WHERE x = ANY(ARRAY(SELECT v FROM unnest(a) u(v)))",
+        "SELECT id FROM t WHERE len(ARRAY(SELECT 1 FROM t o WHERE o.x = t.x)) > 100",
+        "SELECT ARRAY(SELECT ARRAY(SELECT o.id FROM t o WHERE o.x = k AND o.id < 60 ORDER BY o.id) FROM (SELECT DISTINCT x AS k FROM t) ORDER BY k)",
+        "SELECT x, ARRAY(SELECT v FROM (SELECT unnest(array_agg(id)) AS v) q ORDER BY v DESC) FROM t WHERE id < 100 GROUP BY x",
+        // Here, queries got the address of others that were gone, which were then taken for the same.
+        "WITH w AS (SELECT ARRAY(SELECT c FROM (SELECT 1 INTERSECT SELECT 1) t(c)) AS a, ARRAY(SELECT c FROM (SELECT 1 INTERSECT SELECT 1) t(c)) AS b, ARRAY(SELECT c FROM (SELECT 1 INTERSECT SELECT 1) t(c)) AS c) SELECT a, CASE WHEN EXISTS (SELECT o.x EXCEPT SELECT 2) THEN ARRAY(SELECT 1) END, CASE WHEN EXISTS (SELECT o.x EXCEPT SELECT 2) THEN ARRAY(SELECT 1) END, CASE WHEN EXISTS (SELECT o.x EXCEPT SELECT 2) THEN ARRAY(SELECT 1) END FROM w, (VALUES (1), (2)) o(x)",
+        // Lists that go by the order of a subquery.
+        "SELECT x, array_agg(id) FROM (SELECT x, id FROM t ORDER BY y DESC, id) GROUP BY x",
+        "SELECT array_agg(id) FROM (SELECT * FROM t ORDER BY s, id) WHERE x > 1",
+        "SELECT x, string_agg(id::VARCHAR, ','), count(*), array_agg(y) FILTER (WHERE id % 3 = 0) FROM (SELECT * FROM t ORDER BY id DESC) WHERE id < 500 GROUP BY x",
+        "SELECT x, first(id), last(id), first(s) FROM (SELECT * FROM t ORDER BY y, id DESC) GROUP BY x",
+        "SELECT x, array_agg(k) FROM (SELECT x, p AS k, count(*) FROM t GROUP BY x, p ORDER BY count(*) DESC, p) GROUP BY x",
+        "SELECT x, array_agg(id) FROM (SELECT * FROM (SELECT x, id FROM t ORDER BY id DESC LIMIT 100) WHERE id % 2 = 0) GROUP BY x",
+        "SELECT t.id, (SELECT array_agg(i) FROM (SELECT o.id AS i FROM t o WHERE o.x = t.x AND o.id < 80 ORDER BY o.id DESC) q) FROM t WHERE t.id < 50",
+        "SELECT t.id, (SELECT string_agg(i::VARCHAR, ',') FROM (SELECT o.id AS i, o.y FROM t o WHERE o.x = t.x ORDER BY 2 DESC, i LIMIT 4) q) FROM t WHERE t.id < 50",
+        "SELECT t.id, (SELECT to_json(list(q.i)) FROM (SELECT o.id AS i FROM t o WHERE o.x = t.x AND o.id < 60 ORDER BY o.y DESC NULLS FIRST, o.id + 0) q WHERE q.i % 2 = 0) FROM t WHERE t.id < 50",
+        "SELECT t.id, q.l, q.f FROM t, LATERAL (SELECT array_agg(i) AS l, first(i) AS f FROM (SELECT o.id AS i FROM t o WHERE o.x = t.x AND o.id < 60 ORDER BY o.id DESC) s) q WHERE t.id < 50",
+        "SELECT x, array_agg(c), max(COLUMNS(*)) FROM (SELECT x, count(*) AS c FROM t GROUP BY x, p ORDER BY sum(id)) GROUP BY x",
+        "SELECT array_agg(x) AS l FROM (SELECT DISTINCT x FROM t ORDER BY x DESC)",
+        "SELECT array_agg(k) FROM (SELECT x AS k, count(*) FROM t GROUP BY ALL ORDER BY k)",
+        // Outer joins with a condition.
+        "SELECT id, v FROM t LEFT JOIN unnest(a) AS u(v) ON v > t.x",
+        "SELECT t.id, v, o FROM t LEFT JOIN LATERAL unnest(s) WITH ORDINALITY AS u(v, o) ON o % 2 = 0 AND v <> 'a'",
+        "SELECT t.id, v, w FROM t LEFT JOIN unnest(t.a) AS u(v) ON v = 2 LEFT JOIN unnest(t.b) AS u2(w) ON w IS NOT NULL AND v IS NULL",
+        "SELECT count(*), count(v), sum(o.x) FROM t LEFT JOIN unnest(t.a) AS u(v) ON v > 0 JOIN t o ON o.id = t.x",
+    ].map(Into::into).into();
+    // Whether a list is null, in rows that are sorted.
+    for list in ["a", "s", "n", "CASE WHEN x > 1 THEN a END"] {
+        queries.extend([
+            format!("SELECT id, coalesce({list}, []) FROM t ORDER BY y, id"),
+            format!("SELECT id, ({list}) IS NULL FROM t ORDER BY y, id LIMIT 50"),
+            format!("SELECT id, coalesce({list}, []), row_number() OVER (ORDER BY id DESC) FROM t"),
+            format!("SELECT DISTINCT ON (x) x, id, coalesce({list}, []) FROM t ORDER BY x, id"),
+        ]);
+    }
+    let expected = expected(&data.setup(&directory), &queries);
+    for (kind, mut engine) in grouping_engines() {
+        engine.add("t", data.table());
+        for (query, expected) in queries.iter().zip(&expected) {
+            check(&format!("{query}, with {kind}"), engine.query(query), expected);
+        }
+    }
+}
+
 /// Without an order, values come in the one of the table.
 #[test]
 fn lists_in_the_order_of_the_table() {

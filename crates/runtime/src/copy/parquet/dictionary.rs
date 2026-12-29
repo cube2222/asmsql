@@ -1,6 +1,6 @@
 //! Finds the different values of a column, so that a file only has to say which one each row has.
 
-use super::columns::Texts;
+use super::super::texts::{Numbered, Texts};
 
 /// The different values in the order in which they first come, and for each value, the number of its own one.
 pub struct Dictionary<V> {
@@ -58,55 +58,6 @@ pub fn of_numbers<T: Copy + PartialEq + Into<i64>>(numbers: &[T], (min, max): (i
     Some(Dictionary { values, codes })
 }
 
-/// Different texts, and which number each of them has.
-#[derive(Clone, Debug, Default)]
-pub struct Numbered {
-    pub texts: Texts,
-    hashes: Vec<u64>,
-    /// The number of a text and a part of its hash, so that others are hardly ever compared.
-    slots: Vec<(u32, u32)>,
-}
-
-impl Numbered {
-    /// The number of a text, which may be a new one.
-    pub fn number(&mut self, text: &[u8]) -> u32 {
-        if 2 * self.hashes.len() >= self.slots.len() {
-            self.grow();
-        }
-        let hash = hash(text);
-        let mut at = self.first_slot(hash);
-        loop {
-            let (number, part) = self.slots[at];
-            if number == NONE {
-                let number = self.hashes.len() as u32;
-                self.slots[at] = (number, hash as u32);
-                self.hashes.push(hash);
-                self.texts.push(text);
-                return number;
-            }
-            if part == hash as u32 && self.texts.get(number as usize) == text {
-                return number;
-            }
-            at = (at + 1) & (self.slots.len() - 1);
-        }
-    }
-
-    fn first_slot(&self, hash: u64) -> usize {
-        (hash >> (64 - self.slots.len().trailing_zeros())) as usize
-    }
-
-    fn grow(&mut self) {
-        self.slots = vec![(NONE, 0); (4 * self.slots.len()).max(64)];
-        for (number, hash) in self.hashes.iter().enumerate() {
-            let mut at = self.first_slot(*hash);
-            while self.slots[at].0 != NONE {
-                at = (at + 1) & (self.slots.len() - 1);
-            }
-            self.slots[at] = (number as u32, *hash as u32);
-        }
-    }
-}
-
 /// The same for texts, if the different ones also have at most so many bytes together.
 pub fn of_texts(texts: &Texts, most: usize, most_bytes: usize) -> Option<Dictionary<Texts>> {
     let (mut all, mut codes) = (Numbered::default(), Vec::with_capacity(texts.len()));
@@ -117,18 +68,6 @@ pub fn of_texts(texts: &Texts, most: usize, most_bytes: usize) -> Option<Diction
         }
     }
     Some(Dictionary { values: all.texts, codes })
-}
-
-/// Any number that depends on all bytes. The first bits choose a slot.
-fn hash(text: &[u8]) -> u64 {
-    let mix = |hash: u64, word: u64| {
-        let product = (hash ^ word) as u128 * (MULTIPLIER | 1) as u128;
-        product as u64 ^ (product >> 64) as u64
-    };
-    let (words, rest) = text.as_chunks::<8>();
-    let hash = words.iter().fold(text.len() as u64 ^ 0x2545_f491_4f6c_dd1d, |hash, word| mix(hash, u64::from_le_bytes(*word)));
-    let last = rest.iter().rev().fold(0, |word, byte| word << 8 | *byte as u64);
-    mix(mix(hash, last), 0)
 }
 
 #[cfg(test)]

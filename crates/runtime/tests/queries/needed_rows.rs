@@ -403,7 +403,12 @@ fn functions_of_results(random: &mut Random, tables: &[&str]) -> String {
         1 => format!("SELECT {first}, count(*), min({second}) FROM ({inner}) AS q{filter} GROUP BY 1{}", conditions("HAVING", &["max(u)"], "count(*)", random)),
         2 => format!("SELECT k, {first}, {second} FROM ({inner}) AS q{filter}"),
         3 => format!("SELECT k, n, t, u FROM ({inner}) AS q{filter} ORDER BY {first} DESC, {second}, k, n, t, u LIMIT 10"),
-        4 => format!("SELECT t, u, row_number() OVER (PARTITION BY {first} ORDER BY k, n, t, u) FROM ({inner}) AS q{filter}{}", conditions("QUALIFY", &["t", "u"], "row_number() OVER (PARTITION BY k ORDER BY n, t, u)", random)),
+        4 => {
+            let qualify = conditions("QUALIFY", &["t", "u"], "row_number() OVER (PARTITION BY k ORDER BY n, t, u)", random);
+            // If only some of several equal rows stay, nobody knows which ones, but all of them have the same rank.
+            let number = if qualify.contains("row_number") { "rank" } else { "row_number" };
+            format!("SELECT t, u, {number}() OVER (PARTITION BY {first} ORDER BY k, n, t, u) FROM ({inner}) AS q{filter}{qualify}")
+        }
         5 => format!("SELECT k, max({first}) FROM ({inner}) AS q{filter} GROUP BY k{}", conditions("HAVING", &["max(t)", "min(u)"], "count(*)", random)),
         6 => format!("WITH q AS ({inner}) SELECT p.k, count(*), max({}) FROM q AS p JOIN q ON {} = {} AND p.k = q.k WHERE p.n < 9 GROUP BY p.k", function("q.u", random), function("p.t", random), function("q.t", random)),
         7 => format!("WITH q AS ({inner}) SELECT {first}, n FROM q{filter} UNION ALL SELECT {second}, k FROM q WHERE n <= 2"),

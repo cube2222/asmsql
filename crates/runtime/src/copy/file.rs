@@ -1,25 +1,33 @@
-//! A file that appears all at once.
+//! Files that appear all at once.
 //!
-//! While it's written, it has another name in the same folder. It only gets its own at the end, so nobody ever sees half of it, and one that was there before stays
-//! as it is until then. If something fails, the unfinished one is removed.
+//! While they are written, they have another name in the same folder. They only get their own at the end, so nobody ever sees half of one, and those that were there before stay
+//! as they are until then. If something fails, the unfinished ones are removed.
 
+use super::partitions::Partitions;
 use crate::{Error, Result};
 use std::{
+    ffi::OsStr,
     fs::{self, File, OpenOptions},
     io::{self, Seek, Write},
-    os::fd::AsFd,
+    os::{fd::AsFd, unix::ffi::OsStrExt},
     path::{Path, PathBuf},
     process,
     sync::{Mutex, atomic::{AtomicUsize, Ordering::Relaxed}},
 };
 
-pub struct NewFile {
+/// What a statement writes: a file, or a folder with a file for each partition. All files have a number. A single one has 0.
+pub struct NewFiles {
     /// As it was written.
     name: String,
-    file: File,
-    /// `None` for things that aren't files, such as pipes. They get everything right away.
+    kind: Kind,
+    /// Without it, this is something that isn't a file, such as a pipe. It gets everything right away.
     places: Option<Places>,
     is_empty: bool,
+}
+
+enum Kind {
+    File(File),
+    Folder(Folder),
 }
 
 struct Places {
@@ -28,20 +36,102 @@ struct Places {
     finished: PathBuf,
 }
 
+/// The files of a folder.
+struct Folder {
+    ending: &'static str,
+    /// By their numbers.
+    files: Vec<Option<InFolder>>,
+    /// How many are open, and how many writes there were.
+    open: usize,
+    writes: usize,
+}
+
+struct InFolder {
+    path: PathBuf,
+    /// With the number of the last write, if it's open.
+    file: Option<(File, usize)>,
+}
+
+/// A process can only have so many open files. If there are more partitions, those that weren't used for the longest time are closed.
+const MOST_OPEN: usize = 256;
+
 /// Those that this process is writing.
 static UNFINISHED: Mutex<Vec<PathBuf>> = Mutex::new(vec![]);
 
-/// Removes all files that aren't finished, for when the process ends right away.
+/// Removes everything that isn't finished, for when the process ends right away.
 pub fn remove_unfinished() {
     for path in UNFINISHED.lock().unwrap().drain(..) {
-        let _ = fs::remove_file(path);
+        // Other threads may still add files to a folder.
+        for _ in 0..10 {
+            remove(&path);
+            if !path.exists() {
+                break;
+            }
+        }
     }
 }
 
-impl NewFile {
+fn remove(path: &Path) {
+    let _ = if path.is_dir() { fs::remove_dir_all(path) } else { fs::remove_file(path) };
+}
+
+impl Places {
+    /// Another name in the same folder.
+    fn new(finished: PathBuf, folder: &Path) -> Places {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let unfinished = folder.join(format!(".sqlasm-{}-{}.unfinished", process::id(), NEXT.fetch_add(1, Relaxed)));
+        UNFINISHED.lock().unwrap().push(unfinished.clone());
+        Places { unfinished, finished }
+    }
+}
+
+impl Drop for Places {
+    /// Once it's finished, there's nothing with this name anymore.
+    fn drop(&mut self) {
+        remove(&self.unfinished);
+        UNFINISHED.lock().unwrap().retain(|path| *path != self.unfinished);
+    }
+}
+
+/// The folder that something is in.
+fn parent(path: &Path) -> &Path {
+    path.parent().filter(|folder| !folder.as_os_str().is_empty()).unwrap_or(Path::new("."))
+}
+
+/// What's there already, if anything is.
+fn before(path: &Path) -> io::Result<Option<fs::Metadata>> {
+    match fs::metadata(path) {
+        Ok(before) => Ok(Some(before)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+impl NewFiles {
     /// Fails right away if it couldn't be written at the end.
-    pub fn create(name: &str) -> Result<NewFile> {
-        NewFile::open(Path::new(name)).map(|(file, places)| NewFile { name: name.into(), file, places, is_empty: true }).map_err(|source| Error::Io { name: name.into(), source })
+    pub fn file(name: &str) -> Result<NewFiles> {
+        let opened = NewFiles::open(Path::new(name)).map_err(|source| Error::Io { name: name.into(), source });
+        opened.map(|(file, places)| NewFiles { name: name.into(), kind: Kind::File(file), places, is_empty: true })
+    }
+
+    /// The same for a folder, whose files have this ending. It has to be empty, unless it `overwrites`.
+    pub fn folder(name: &str, ending: &'static str, overwrites: bool) -> Result<NewFiles> {
+        let error = |source| Error::Io { name: name.into(), source };
+        let path = Path::new(name);
+        let places = match before(path).map_err(error)? {
+            Some(before) if !before.is_dir() => return Err(error(io::ErrorKind::NotADirectory.into())),
+            Some(_) => {
+                if !overwrites && fs::read_dir(path).map_err(error)?.next().is_some() {
+                    return Err(Error::NotEmpty(name.into()));
+                }
+                let finished = fs::canonicalize(path).map_err(error)?;
+                // It can be on a disk of its own, and then nothing could be moved there.
+                Places::new(finished.clone(), &finished)
+            }
+            None => Places::new(path.into(), parent(path)),
+        };
+        fs::create_dir(&places.unfinished).map_err(error)?;
+        Ok(NewFiles { name: name.into(), kind: Kind::Folder(Folder::new(ending)), places: Some(places), is_empty: true })
     }
 
     fn open(path: &Path) -> io::Result<(File, Option<Places>)> {
@@ -51,12 +141,10 @@ impl NewFile {
                 return Ok((output?.into(), None));
             }
         }
-        let before = match fs::metadata(path) {
-            Ok(before) if before.is_dir() => return Err(io::ErrorKind::IsADirectory.into()),
-            Ok(before) => Some(before),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error),
-        };
+        let before = before(path)?;
+        if before.as_ref().is_some_and(|before| before.is_dir()) {
+            return Err(io::ErrorKind::IsADirectory.into());
+        }
         if before.is_some() {
             // Replacing it only needs the right to change the folder, but nobody would expect that to work for a file that nobody may write.
             let file = OpenOptions::new().write(true).open(path)?;
@@ -65,11 +153,8 @@ impl NewFile {
             }
         }
         let finished = if before.is_some() { fs::canonicalize(path)? } else { path.into() };
-        let folder = finished.parent().filter(|folder| !folder.as_os_str().is_empty()).unwrap_or(Path::new("."));
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let unfinished = folder.join(format!(".sqlasm-{}-{}.unfinished", process::id(), NEXT.fetch_add(1, Relaxed)));
-        UNFINISHED.lock().unwrap().push(unfinished.clone());
-        let places = Places { unfinished, finished };
+        let folder = parent(&finished).to_path_buf();
+        let places = Places::new(finished, &folder);
         let file = OpenOptions::new().write(true).create_new(true).open(&places.unfinished)?;
         if let Some(before) = before {
             file.set_permissions(before.permissions())?;
@@ -81,9 +166,14 @@ impl NewFile {
         Error::Io { name: self.name.clone(), source }
     }
 
-    pub fn write(&mut self, bytes: &[u8]) -> Result<()> {
+    /// Adds something at the end of a file.
+    pub fn write(&mut self, number: usize, bytes: &[u8], partitions: &Partitions) -> Result<()> {
         self.is_empty &= bytes.is_empty();
-        self.file.write_all(bytes).map_err(|source| self.error(source))
+        let written = match &mut self.kind {
+            Kind::File(file) => file.write_all(bytes),
+            Kind::Folder(folder) => folder.file(number, &self.places.as_ref().expect("a folder has a place").unfinished, partitions).and_then(|mut file| file.write_all(bytes)),
+        };
+        written.map_err(|source| self.error(source))
     }
 
     /// Whether what was written can be taken back.
@@ -96,22 +186,91 @@ impl NewFile {
         if self.is_empty {
             return Ok(());
         }
-        assert!(self.can_start_again(), "something has to make sure of that before it's written");
         self.is_empty = true;
-        self.file.set_len(0).and_then(|()| self.file.rewind()).map_err(|source| self.error(source))
+        let places = self.places.as_ref().expect("something has to make sure of that before it's written");
+        let again = match &mut self.kind {
+            Kind::File(file) => file.set_len(0).and_then(|()| file.rewind()),
+            Kind::Folder(folder) => {
+                *folder = Folder::new(folder.ending);
+                fs::remove_dir_all(&places.unfinished).and_then(|()| fs::create_dir(&places.unfinished))
+            }
+        };
+        again.map_err(|source| self.error(source))
     }
 
-    /// Now it's complete.
+    /// Now everything is complete.
     pub fn finish(self) -> Result<()> {
-        let Some(places) = &self.places else { return Ok(()) };
-        fs::rename(&places.unfinished, &places.finished).map_err(|source| self.error(source))
+        let Some(Places { unfinished, finished }) = &self.places else { return Ok(()) };
+        // If a folder was there before, the new files are in there already, and only have to be moved.
+        let is_inside = matches!(self.kind, Kind::Folder(_)) && unfinished.parent() == Some(finished);
+        if is_inside { move_all(unfinished, finished) } else { fs::rename(unfinished, finished) }.map_err(|source| self.error(source))
     }
 }
 
-impl Drop for Places {
-    /// Once it's finished, there's nothing with this name anymore.
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.unfinished);
-        UNFINISHED.lock().unwrap().retain(|path| *path != self.unfinished);
+/// Moves everything in a folder to another one. Folders that are there already get what's new.
+fn move_all(from: &Path, to: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let to = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() && to.is_dir() { move_all(&entry.path(), &to)? } else { fs::rename(entry.path(), &to)? }
+    }
+    Ok(())
+}
+
+impl Folder {
+    fn new(ending: &'static str) -> Folder {
+        Folder { ending, files: vec![], open: 0, writes: 0 }
+    }
+
+    fn file(&mut self, number: usize, root: &Path, partitions: &Partitions) -> io::Result<&File> {
+        if self.files.len() <= number {
+            self.files.resize_with(number + 1, || None);
+        }
+        self.writes += 1;
+        if self.files[number].as_ref().is_none_or(|file| file.file.is_none()) {
+            if self.open >= MOST_OPEN {
+                self.close_some();
+            }
+            let file = match &self.files[number] {
+                Some(InFolder { path, .. }) => OpenOptions::new().append(true).open(path)?,
+                None => {
+                    let folder = root.join(OsStr::from_bytes(&partitions.folder(number)));
+                    fs::create_dir_all(&folder)?;
+                    let (path, file) = self.new_file(&folder)?;
+                    self.files[number] = Some(InFolder { path, file: None });
+                    file
+                }
+            };
+            self.files[number].as_mut().expect("it was there, or is new").file = Some((file, 0));
+            self.open += 1;
+        }
+        let (file, last) = self.files[number].as_mut().and_then(|file| file.file.as_mut()).expect("it was opened");
+        *last = self.writes;
+        Ok(file)
+    }
+
+    /// Usually, that's `data_0`. But for some file systems, `a=x` and `a=X` are the same folder, so there can be another one already.
+    fn new_file(&self, folder: &Path) -> io::Result<(PathBuf, File)> {
+        let mut number = 0;
+        loop {
+            let path = folder.join(format!("data_{number}.{}", self.ending));
+            match OpenOptions::new().append(true).create_new(true).open(&path) {
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => number += 1,
+                file => return file.map(|file| (path, file)),
+            }
+        }
+    }
+
+    /// Closes half of the files, those that weren't used for the longest time.
+    fn close_some(&mut self) {
+        let mut last: Vec<usize> = self.files.iter().flatten().filter_map(|file| file.file.as_ref()).map(|(_, last)| *last).collect();
+        last.sort_unstable();
+        let middle = last[last.len() / 2];
+        for file in self.files.iter_mut().flatten() {
+            if file.file.as_ref().is_some_and(|(_, last)| *last < middle) {
+                file.file = None;
+                self.open -= 1;
+            }
+        }
     }
 }

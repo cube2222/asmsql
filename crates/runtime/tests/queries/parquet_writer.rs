@@ -766,7 +766,9 @@ impl Writer<'_> {
                 _ if !is_loose => (encode(min), encode(max)),
                 Physical::Text(_) => self.shortened(encode(min), encode(max)),
                 _ => {
-                    let (loose, (lowest, highest)) = (self.random.below(1000) as i64, limits(ty));
+                    // The type is one with more bits.
+                    let limits = if physical == Physical::Unsigned32 { (0, u32::MAX as i64) } else { limits(ty) };
+                    let (loose, (lowest, highest)) = (self.random.below(1000) as i64, limits);
                     (encode(min.saturating_sub(loose).max(lowest)), encode(max.saturating_add(loose).min(highest)))
                 }
             };

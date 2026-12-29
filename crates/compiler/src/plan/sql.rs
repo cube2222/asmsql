@@ -94,6 +94,10 @@ impl Expr {
                     _ => unreachable!("they have values"),
                 }
             }
+            ExprKind::OfRow { function: RowFunction::Json(change), values } => match change.name() {
+                Ok(name) => function(name, values),
+                Err(sign) => format!("{} {sign} {}", values[0].within(column), values[1].within(column)),
+            },
             ExprKind::OfRow { function: of, values } => function(&name_of(of), values),
             ExprKind::EachValue { list, value } => format!("[{} for x in {}]", value.sql(&|_| "x".into()), of(list)),
             ExprKind::Place => "the place in the table".into(),
@@ -303,6 +307,7 @@ fn of_text(function: &TextFunction, value: &Expr, column: Names) -> String {
         TextFunction::IntervalPart(IntervalPart::Days) => format!("days({text})"),
         TextFunction::IntervalText => format!("{within}::VARCHAR"),
         TextFunction::Csv(_) => format!("csv({text})"),
+        TextFunction::PathPart => format!("url_encode({text})"),
         TextFunction::Prefix(64) if matches!(value.ty, Type::Interval(_)) => format!("microseconds({text})"),
         TextFunction::Json(function) => {
             let value = format!("{within}{}", function.path_in_sql());

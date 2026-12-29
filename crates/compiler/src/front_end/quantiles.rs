@@ -11,7 +11,7 @@
 //!
 //! With a list of fractions, the result is a list as well.
 
-use super::{expression::{Scope, distinct_and_order, expression, only_if, passes}, intervals, lists, sort_key, types, unsigned, unsupported};
+use super::{expression::{Scope, distinct_and_order, expression, only_if, passes}, intervals, lists, sort_key, types, unsupported};
 use crate::{Aggregate, Bounds, Expr, ExprKind, Fraction, Rank, Result, SortKey, Type};
 use sqlparser::ast::{self, FunctionArg, FunctionArgExpr};
 
@@ -107,8 +107,10 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, list: &ast::Functi
         _ => return unsupported(format!("`{expr}`, because it can only have one order")),
     };
     let value = expression(value, scope)?;
-    // Something between two values is calculated.
-    let value = if value.ty == Type::UInt64 && !matches!(which, Which::Discrete | Which::MostOften) { unsigned::signed(value) } else { value };
+    let is_rounded = matches!(which, Which::Approximate | Which::Median { is_approximate: true });
+    // Something between two values is a float, and that doesn't fail for numbers from 2^63 on. If it's approximate, it's one of the values.
+    let is_unsigned = value.ty == Type::UInt64;
+    let value = if is_unsigned && !is_rounded && !matches!(which, Which::Discrete | Which::MostOften) { types::converted_float(value, Type::Float64) } else { value };
     if lists::values_of(value.ty).is_some() {
         return unsupported(format!("`{expr}`, because it's of {}", value.ty));
     }
@@ -134,14 +136,13 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, list: &ast::Functi
         _ => return unsupported(expr),
     };
     let has_middle = types::has_middle(ty);
-    let is_discrete = which == Which::Discrete || which == Which::Median { is_approximate: false } && !has_middle;
+    let is_discrete = which == Which::Discrete || is_unsigned && is_rounded || which == Which::Median { is_approximate: false } && !has_middle;
     if !is_discrete && !has_middle {
         return unsupported(format!("`{expr}`, because there's nothing between two values of {ty}"));
     }
     let (mut parts, mut from) = (vec![], vec![]);
     for fraction in fractions {
         let ascending = if descending { fraction.rest() } else { fraction };
-        let is_rounded = matches!(which, Which::Approximate | Which::Median { is_approximate: true });
         let (ranks, how) = if is_discrete {
             (vec![if descending { Rank::Last(fraction) } else { Rank::First(fraction) }], From::Itself)
         } else if fraction == Fraction::HALF && !is_rounded {

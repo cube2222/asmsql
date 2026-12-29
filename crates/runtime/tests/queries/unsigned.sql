@@ -55,6 +55,8 @@ SELECT max(u) - min(u) AS d FROM t -- DuckDB: SELECT max(u)::HUGEINT - min(u) AS
 SELECT arg_max(u, id), first(small ORDER BY id), mode(few) IN (SELECT few FROM t) FROM t
 SELECT DISTINCT few FROM t ORDER BY few LIMIT 10
 SELECT quantile_disc(u, 0.3), median(small), quantile_cont(small, 0.25) FROM t
+SELECT median(u), quantile_cont(u, 0.25), quantile_cont(u, [0.1, 0.9]), percentile_cont(0.875) WITHIN GROUP (ORDER BY u DESC) FROM t
+SELECT id % 50, median(u), quantile_cont(u, 0.6) FROM t GROUP BY id % 50
 SELECT stddev(small), var_pop(tiny), corr(small, w) FROM t
 SELECT 9223372036854775808, 18446744073709551615, 18446744073709551615 % 10, 18446744073709551615 - 1, 18446744073709551615 // 5
 SELECT 18446744073709551615::UBIGINT + 1 AS x -- DuckDB: SELECT 18446744073709551616 AS x

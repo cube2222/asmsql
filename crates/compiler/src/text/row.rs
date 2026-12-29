@@ -10,12 +10,12 @@
 use super::{
     CalculatedLike, CalculatedRegex, ConstantText, NEW_TEXT_SLACK, Replace, Substring, Text, TextFunction, TextVars, TextWork, compare_texts, constants,
     find::{self, Needle, PartNumber, longest_replaced},
-    intervals, length, list::{self, ListRow}, pad,
+    intervals, json::JsonChange, length, list::{self, ListRow}, pad,
     substring::{branch_if_not_ascii, part, walk},
 };
 use crate::{Bounds, ColumnType, IntervalKind, Type, large::{self, LargeFunction}};
 use backend::{Builder, Cond, Function, P, Val, Var, X};
-use std::{array::from_fn, mem::offset_of, ops::Range};
+use std::{array::from_fn, mem::offset_of, ops::Range, slice::from_raw_parts};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RowFunction {
@@ -40,6 +40,8 @@ pub enum RowFunction {
     List { of: Type, kind: ListRow },
     /// Something that's calculated from decimals, of which some can need more than 64 bits. For a few rare functions, there's no kernel.
     Large(LargeFunction),
+    /// JSON that's changed. There's no kernel for that yet.
+    Json(JsonChange),
     /// An interval with all of its parts, from its length, its days and its months, see [`intervals`].
     Interval,
 }
@@ -79,6 +81,12 @@ pub unsafe fn run_rows(function: RowFunction, kernel: RowFn, values: &[u64], row
         }
         return;
     }
+    if let RowFunction::Json(change) = function {
+        for (row, values) in values[(rows - left) * width..].chunks_exact(width).enumerate() {
+            unsafe { write_new(&change.apply(&texts_of(values)), results.add((rows - left + row) * size), work) };
+        }
+        return;
+    }
     let RowFunction::Like(like) = function else { unreachable!("all others do every row") };
     let mut buffer = vec![];
     // As in `run_text`.
@@ -104,11 +112,32 @@ unsafe fn run_large(function: LargeFunction, values: &[u64], to: *mut u8, work: 
     if !function.ty().is_text() {
         return unsafe { to.cast::<i64>().write_unaligned(function.apply(&numbers)) };
     }
-    let result = function.apply_text(&numbers);
+    unsafe { write_new(&function.apply_text(&numbers), to, work) };
+}
+
+/// The texts of a row that has nothing else.
+///
+/// # Safety
+/// They have to be there for as long as the result.
+unsafe fn texts_of<'a>(values: &[u64]) -> Vec<&'a [u8]> {
+    values.chunks_exact(2).map(|text| unsafe { from_raw_parts(text.as_ptr().cast::<Text>(), 1)[0].bytes() }).collect()
+}
+
+/// How long the result for a row can be.
+///
+/// # Safety
+/// See [`texts_of`].
+unsafe fn longest_changed(change: JsonChange, values: &[u64]) -> usize {
+    let texts = unsafe { texts_of(values) };
+    change.longest(&texts)
+}
+
+/// Writes a new text that's the result of a row.
+unsafe fn write_new(result: &[u8], to: *mut u8, work: &mut TextWork) {
     unsafe {
         let place = work.strings;
         place.copy_from_nonoverlapping(result.as_ptr(), result.len());
-        let text = Text::new(std::slice::from_raw_parts(place, result.len()));
+        let text = Text::new(from_raw_parts(place, result.len()));
         work.strings = place.add(if text.has_address() { result.len() } else { 0 });
         to.cast::<Text>().write_unaligned(text);
     }
@@ -128,6 +157,7 @@ impl RowFunction {
             RowFunction::Regex(regex) => regex.texts(),
             RowFunction::List { of, kind } => kind.texts(of),
             RowFunction::Large(function) => function.large as usize,
+            RowFunction::Json(change) => change.texts(),
         }
     }
 
@@ -137,7 +167,7 @@ impl RowFunction {
             RowFunction::Interval => 3,
             RowFunction::Substring => 2,
             RowFunction::Repeat | RowFunction::Split => 1,
-            RowFunction::Position | RowFunction::Replace | RowFunction::Extreme { .. } | RowFunction::Like(_) | RowFunction::Regex(_) => 0,
+            RowFunction::Position | RowFunction::Replace | RowFunction::Extreme { .. } | RowFunction::Like(_) | RowFunction::Regex(_) | RowFunction::Json(_) => 0,
             RowFunction::List { of, kind } => kind.numbers(of),
             RowFunction::Large(function) => function.small as usize,
         }
@@ -165,6 +195,7 @@ impl RowFunction {
             RowFunction::List { of, kind } => kind.ty(of),
             RowFunction::Large(function) => function.ty(),
             RowFunction::Interval => Type::Interval(IntervalKind::Parts),
+            RowFunction::Json(_) => Type::Json,
             _ => Type::Text,
         }
     }
@@ -192,13 +223,19 @@ impl RowFunction {
             RowFunction::List { of, kind } => kind.work_size(of, values, rows.len()),
             RowFunction::Large(function) if function.ty().is_text() => rows.len() * function.longest() + NEW_TEXT_SLACK,
             RowFunction::Interval => rows.len() * intervals::LONG + NEW_TEXT_SLACK,
+            RowFunction::Json(change) => rows.map(|row| unsafe { longest_changed(change, row) }).sum::<usize>() + NEW_TEXT_SLACK,
             _ => 0,
         }
     }
 
     /// Whether a result could be longer than a string can be, given the values of all rows.
     pub fn is_too_long(self, values: &[u64]) -> bool {
-        if let RowFunction::List { of, kind } = self { values.chunks_exact(self.width()).any(|row| kind.is_too_long(of, row)) } else { false }
+        let mut rows = values.chunks_exact(self.width());
+        match self {
+            RowFunction::List { of, kind } => rows.any(|row| kind.is_too_long(of, row)),
+            RowFunction::Json(change) => rows.any(|row| unsafe { longest_changed(change, row) } > u32::MAX as usize),
+            _ => false,
+        }
     }
 
     /// Whether a row can have no result, which is an error.
@@ -245,6 +282,7 @@ impl RowFunction {
             RowFunction::Regex(regex) => TextFunction::Regex(regex.regex(&texts[1..]).expect("it isn't broken").into()).apply_text(texts[0]),
             RowFunction::Large(function) => function.apply_text(&large_values(texts, numbers)),
             RowFunction::Interval => intervals::simple_pack([numbers[0], numbers[1], numbers[2]]),
+            RowFunction::Json(change) => change.apply(texts),
             RowFunction::Position | RowFunction::Like(_) => unreachable!("the result is a number"),
         }
     }
@@ -257,7 +295,7 @@ impl RowFunction {
             RowFunction::Position => TextFunction::Position(ConstantText::new(texts[0]?)),
             RowFunction::Replace => TextFunction::Replace(Replace::new(texts[0]?, texts[1]?)),
             RowFunction::Split => TextFunction::Split { delimiter: ConstantText::new(texts[0]?), number: numbers[0] },
-            RowFunction::Extreme { .. } | RowFunction::Large(_) | RowFunction::Interval => return None,
+            RowFunction::Extreme { .. } | RowFunction::Large(_) | RowFunction::Json(_) | RowFunction::Interval => return None,
             RowFunction::Like(like) => TextFunction::like(like.constant(&texts.iter().copied().collect::<Option<Vec<_>>>()?)),
             RowFunction::Regex(regex) => TextFunction::Regex(regex.regex(&texts.iter().copied().collect::<Option<Vec<_>>>()?).ok()?.into()),
             RowFunction::List { of, kind } => TextFunction::List(kind.with_constants(of, texts, numbers)?),
@@ -274,6 +312,9 @@ impl RowFunction {
         }
         if let RowFunction::Like(like) = self {
             return like.kernel();
+        }
+        if let RowFunction::Json(_) = self {
+            return leaves_all_out();
         }
         if let RowFunction::Large(function) = self {
             return function.kernel().unwrap_or_else(leaves_all_out);
@@ -343,7 +384,7 @@ impl RowFunction {
             }
             RowFunction::List { of, kind } => kind.emit_text(f, of, texts, numbers, strings),
             RowFunction::Interval => intervals::pack(f, [numbers[0], numbers[1], numbers[2]], strings),
-            RowFunction::Position | RowFunction::Like(_) | RowFunction::Regex(_) | RowFunction::Large(_) => unreachable!("the result is a number, or it has a kernel of its own, or none"),
+            RowFunction::Position | RowFunction::Like(_) | RowFunction::Regex(_) | RowFunction::Large(_) | RowFunction::Json(_) => unreachable!("the result is a number, or it has a kernel of its own, or none"),
         }
     }
 }

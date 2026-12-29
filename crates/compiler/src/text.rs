@@ -17,6 +17,7 @@ mod numbers;
 mod order;
 mod pad;
 pub(crate) mod parse;
+mod path;
 mod quote;
 mod regex;
 mod reverse;
@@ -176,6 +177,8 @@ pub enum TextFunction {
     JsonString,
     /// As a field of a CSV file.
     Csv(CsvField),
+    /// As a part of a [path](path), with escapes.
+    PathPart,
     /// An interval with [all of its parts](intervals), as it's printed.
     IntervalText,
     /// The last character comes first.
@@ -290,7 +293,7 @@ impl TextFunction {
         if let TextFunction::List(function) = self {
             return function.makes_text();
         }
-        matches!(self, TextFunction::Case(_) | TextFunction::Capitalize | TextFunction::Replace(_) | TextFunction::Quote | TextFunction::Csv(_) | TextFunction::IntervalText | TextFunction::JsonString | TextFunction::Reverse | TextFunction::Md5 | TextFunction::Pad(_) | TextFunction::Repeat(_) | TextFunction::LargeDecimal { .. })
+        matches!(self, TextFunction::Case(_) | TextFunction::Capitalize | TextFunction::Replace(_) | TextFunction::Quote | TextFunction::Csv(_) | TextFunction::PathPart | TextFunction::IntervalText | TextFunction::JsonString | TextFunction::Reverse | TextFunction::Md5 | TextFunction::Pad(_) | TextFunction::Repeat(_) | TextFunction::LargeDecimal { .. })
     }
 
     /// How the results are stored.
@@ -356,6 +359,7 @@ impl TextFunction {
             TextFunction::Quote => quote::simple(text),
             TextFunction::JsonString => json::string::simple(text),
             TextFunction::Csv(field) => field.apply(text),
+            TextFunction::PathPart => path::simple(text),
             TextFunction::IntervalText => intervals::simple_text(text),
             TextFunction::Reverse => reverse::simple(text),
             TextFunction::Md5 => md5::simple(text),
@@ -460,6 +464,7 @@ impl TextFunction {
             TextFunction::Replace(replace) => WorkSize { strings: lens.map(|len| replace.longest(len)).sum::<usize>() + NEW_TEXT_SLACK, ..WorkSize::default() },
             TextFunction::Quote | TextFunction::Csv(_) => WorkSize { strings: lens.map(quote::longest).sum::<usize>() + NEW_TEXT_SLACK, ..WorkSize::default() },
             TextFunction::IntervalText => intervals::text_size(lens.count()),
+            TextFunction::PathPart => WorkSize { strings: lens.map(path::longest).sum::<usize>() + NEW_TEXT_SLACK, ..WorkSize::default() },
             TextFunction::JsonString => WorkSize { strings: lens.map(json::string::longest).sum::<usize>() + NEW_TEXT_SLACK, ..WorkSize::default() },
             TextFunction::Reverse => reverse::work_size(lens),
             TextFunction::Md5 => md5::work_size(lens),
@@ -520,6 +525,7 @@ impl TextFunction {
             TextFunction::Replace(replace) => replace.emit(f, text, strings),
             TextFunction::Quote => quote::emit(f, text, strings),
             TextFunction::Csv(field) => field.emit(f, text, strings),
+            TextFunction::PathPart => path::emit(f, text, strings),
             TextFunction::IntervalText => intervals::print(f, text, strings),
             TextFunction::JsonString => json::string::emit(f, text, strings),
             TextFunction::Reverse => reverse::emit(f, text, strings),
@@ -571,6 +577,7 @@ impl TextFunction {
             TextFunction::LargeDecimal { .. } => large::parse::memory(),
             TextFunction::Json(function) => function.memory(),
             TextFunction::JsonString => vec![json::string::memory()],
+            TextFunction::PathPart => vec![path::memory()],
             TextFunction::JsonRecord(record) => record.memory(),
             TextFunction::List(function) => function.memory(),
             _ => vec![],
@@ -866,6 +873,7 @@ impl fmt::Debug for TextFunction {
             TextFunction::Quote => write!(f, "Quote"),
             TextFunction::JsonString => write!(f, "JsonString"),
             TextFunction::Csv(field) => write!(f, "{field:?}"),
+            TextFunction::PathPart => write!(f, "PathPart"),
             TextFunction::IntervalText => write!(f, "IntervalText"),
             TextFunction::Reverse => write!(f, "Reverse"),
             TextFunction::Md5 => write!(f, "Md5"),

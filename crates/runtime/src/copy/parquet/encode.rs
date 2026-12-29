@@ -3,8 +3,9 @@
 //! Each column gets a dictionary if that makes it smaller, and it's only compressed if that does as well.
 
 use super::{
-    columns::{Column, Piece, Texts, Values},
-    dictionary::{self, Dictionary, Numbered},
+    super::texts::{Numbered, Texts},
+    columns::{Column, Piece, Values},
+    dictionary::{self, Dictionary},
     hybrid,
     schema::{ColumnChunk, Field, Physical, RowGroup},
     snappy,

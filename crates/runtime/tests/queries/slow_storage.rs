@@ -483,7 +483,9 @@ fn only_the_row_groups_with_the_smallest_and_largest_values_are_read() {
         // The footers have the counts, and the last number.
         ("SELECT max(s), count(*) FROM t", 1, 1),
         ("SELECT count(n), max(i), min(n) || count(*) AS x, count(*) FROM t", 1, 1),
-        ("SELECT count(*), max(s) FROM t WHERE i < 4096", 2, 1),
+        // Then the filter isn't needed either, because all rows of these row groups pass it.
+        ("SELECT count(*), max(s) FROM t WHERE i < 4096", 1, 1),
+        ("SELECT count(*), max(s), min(s) FROM t WHERE i >= 4096 AND i < 100 * 2048", 1, 2),
         ("SELECT count(*), max(s) FROM t WHERE i < 5000", 2, 3),
         // Everything counts for these.
         ("SELECT max(s), sum(a) FROM t", 2, all),

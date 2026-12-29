@@ -9,6 +9,7 @@
 //! of two moments, and [all three of them](crate::intervals) otherwise. They are compared, sorted and grouped by their length, where a month has 30 days and a day 24 hours.
 
 use super::{
+    changing_json,
     dates::{self, DAYS_PER_MONTH, SECONDS_PER_DAY},
     days, expression::{Scope, expression, integer, unnamed_arguments}, json, lists,
     subqueries::Context,
@@ -564,6 +565,9 @@ pub fn calculated(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Timed> {
                 _ => return divided(expr, (left, right)),
             };
             if let (Timed::Value(left), Timed::Value(right)) = (&left, &right) {
+                if left.ty == Type::Json && op == Arithmetic::Subtract {
+                    return changing_json::without(expr, left.clone(), right.clone()).map(Timed::Value);
+                }
                 return types::arithmetic(op, left.clone(), right.clone()).map(Timed::Value);
             }
             combined(op, left, right)?.map_or_else(|| unsupported(expr), Ok)

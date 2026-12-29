@@ -48,7 +48,7 @@ pub struct Notes {
 
 /// For a function that makes a list. See [`find::kernel`](super::find::kernel).
 pub fn kernel(function: &JsonFunction, in_lines: bool) -> Function {
-    if function.path.contains(&Step::Everything) {
+    if function.path.iter().any(Step::has_no_kernel) {
         return for_none();
     }
     let mut texts = Texts::new(1, in_lines);

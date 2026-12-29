@@ -18,7 +18,7 @@ impl Engine {
         let OverExtremes { plan, columns, rest, search, .. } = over;
         if left > 0 {
             let rest = Pipelines::new(&rest, hashing)?;
-            parts.push(only_row(&self.run_table(&others.into(), &rest, None, memory, cancel)?, &columns));
+            parts.push(only_row(&self.run_table(&others.clone().into(), &rest, None, memory, cancel)?, &columns));
         }
         let is_count = |column: &ExtremeColumn| !matches!(column, ExtremeColumn::Values(_));
         parts.push(columns.iter().map(|column| [is_count(column).then_some(0); 2]).collect());
@@ -29,7 +29,7 @@ impl Engine {
         };
         let mut columns: Vec<_> = columns.iter().enumerate().map(column).collect();
         if let Some(search) = search {
-            let found = self.run_table(table, &Pipelines::new(&search, hashing)?, None, memory, cancel)?;
+            let found = self.run_table(&parquet.without_others(&others).into(), &Pipelines::new(&search, hashing)?, None, memory, cancel)?;
             columns.extend(found.columns().iter().map(|column| (String::new(), only_value(&found, column, 2 * parts.len()))));
         }
         let table = MemoryTable::new(columns);

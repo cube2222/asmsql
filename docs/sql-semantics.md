@@ -419,12 +419,23 @@ DataFusion has no JSON type.
 | `to_json(1.50)` | 1.50 | 1.5 | 1.50 |
 | `to_json` of a timestamp | With a `T` | With a space | With a space |
 | `to_json` of `NaN` and infinity | The strings `"NaN"` and `"Infinity"` | `NaN` and `Infinity`, which isn't JSON | `null`, as in JavaScript |
-| JSON next to JSON with `\|\|` | Merges both, for `jsonb` | Puts the texts together | Error |
+| JSON next to JSON with `\|\|` | Merges both, for `jsonb` | Puts the texts together | Like PostgreSQL |
+| JSON next to a constant with `\|\|` | The same, and an error if it isn't JSON | Puts the texts together | Like PostgreSQL if it's an object or an array, and otherwise like DuckDB |
+| `n - 'a'`, `n - 1` and `n #- '{a,b}'` | Without that key, place or path | Error | Like PostgreSQL |
+| Where something is that changes | `jsonb_set(n, '{a,0}', ...)` | `json_set(n, '$.a[0]', ...)` | Both, by the name |
+| Setting `b.c` if there's no `b` | Nothing changes | Makes both | By the name |
+| Setting place 5 in an array of 2 | Comes last | Nothing changes | By the name |
+| Inserting where there's a value | Error in an object, and before it in an array | Nothing changes | By the name, but no error |
+| A place such as `x` in an array | Error | Nothing changes | Nothing changes |
+| `json_merge_patch('[1]', '{"a": 1, "b": null}')` | - | `{"a":1,"b":null}` | `{"a":1}`, as in [RFC 7396](https://www.rfc-editor.org/rfc/rfc7396) |
+| Spaces in a changed value | One after each comma and colon | None | None |
+| `$[*] ? (@ > 2)`, `n @? '...'` and `n @@ '...'` | Works | Error | Like PostgreSQL |
+| `$.a.b` if `a` is an array of objects | **All of them, with `jsonb_path_query`** | Null | Null, but like PostgreSQL within a condition |
 | `json_extract(n, '/a/0')` | - | JSON Pointer, so the same as `$.a[0]` | Like DuckDB |
 | `n->'/a'` | The key `/a` | JSON Pointer | Like PostgreSQL |
 | `n @> '{"a": 1}'` | Whether it has at least that at the top | -, and `json_contains` also looks further inside | Both |
 | `'1'::jsonb = '1.0'::jsonb` | True, because it reads the numbers. Keys are sorted, and only the last one of each stays | -, no `jsonb` | **False:** `jsonb` is another name for `json`, and stays as it's written |
-| `JSON_TABLE` with `ERROR ON ERROR`, nested columns, or paths with conditions | Works | - | Error |
+| `JSON_TABLE` with `ERROR ON ERROR` or nested columns | Works | - | Error |
 | `to_json(t)` for a table `t` | An object with all columns | The same | The same |
 | `json_object('a', 1)` | Error, it's `json_build_object` | An object | An object, with both names |
 | `json_object('{a,b}', '{1,2}')` | **`{"a": "1", "b": "2"}`** | `{"{a,b}":"{1,2}"}` | Like DuckDB |
@@ -443,6 +454,9 @@ DataFusion has no JSON type.
 | Length of `string_to_array('', ',')` | 0 | 1 | 0 |
 | `cardinality` of lists in lists | **Counts all inner values** | Counts the outer ones | Counts the outer ones |
 | `array_agg(DISTINCT x)` | **Sorted** | Any order | Any order |
+
+- `ARRAY(SELECT x FROM t ORDER BY y)` keeps its order, and is an empty list without any row, in all three. DataFusion doesn't have it.
+- If a subquery in `FROM` is sorted, `array_agg(x)`, `string_agg` and `first` over it go by that order. It's the same in PostgreSQL and DuckDB. DataFusion goes by the order of the table.
 
 ## Series
 
@@ -549,6 +563,11 @@ Everybody reads an empty field in CSV as null, and also `""`.
 | `NaN` in JSON | - | `NaN`, which isn't JSON | `null` | `null` |
 | `1.50` in JSON | - | `1.5` | `1.50` | `1.50` |
 | A failure in the middle | **Half a file** | The old file stays | **An empty file** | The old file stays |
+| `PARTITION_BY (a)` | - | `a=1/data_0.csv` | `PARTITIONED BY`, with random names | Like DuckDB |
+| Null and special characters in the name of a folder | - | `a=__HIVE_DEFAULT_PARTITION__`, and `%20` for a space | Null is an error, and `x y/z` becomes `x y%2Fz` | Like DuckDB |
+| A folder that isn't empty | - | Error, unless there's `OVERWRITE_OR_IGNORE` | Adds files | Like DuckDB |
+| A failure in the middle, with partitions | - | There's no folder afterwards | Not tried | The folder stays as it was |
+| The order of rows within a partition | - | As in the table, in what we tried | Not tried | As in the table |
 | `COPY ... TO '/dev/stdout'` into a file with something in it | - | [Overwrites it](other_engine_bugs.md#copy-to-the-output-removes-what-was-written-before) | - | Goes on after it |
 | Negative intervals in Parquet | - | Error | Error for all intervals | Error |
 | Intervals with microseconds in Parquet | - | Cut to milliseconds | Error for all intervals | Like DuckDB, because the format has nothing smaller |

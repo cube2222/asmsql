@@ -12,14 +12,19 @@ use super::{
     json,
     level::Level,
     lists,
+    outside::names,
     series::{self, Series},
+    statement::parsed,
     subqueries::Context,
     tables::Inputs,
     types, unsupported,
     walk::walk,
 };
 use crate::{Added, Column, Constants, Expr, ExprKind, Facts, JoinTree, JsonFunction, Origin, Result, Schema, Type, json_values::{Form, Shape, Step}, lists::List};
-use sqlparser::ast::{self, FunctionArg, FunctionArgExpr, FunctionArguments, TableFactor, Visitor};
+use sqlparser::{
+    ast::{self, FunctionArg, FunctionArgExpr, FunctionArguments, JoinConstraint, JoinOperator, TableAlias, TableFactor, Visitor},
+    tokenizer::Location,
+};
 use std::{ops::ControlFlow, sync::Arc};
 
 /// Gives all ways to write it in `FROM` the same form. `generate_series` and `range` are such as well: `FROM range(5)` becomes `FROM unnest(range(5))`, and a name that
@@ -42,6 +47,36 @@ pub fn in_one_form(table: &mut TableFactor) {
         array_exprs = vec![ast::Expr::Function(function)];
     }
     *table = TableFactor::UNNEST { alias: alias.take(), array_exprs, with_offset: false, with_offset_alias: own_name, with_ordinality: *with_ordinality };
+}
+
+/// An outer join only keeps the rows without any value, so its condition has to be decided before that:
+///
+/// ```text
+/// t LEFT JOIN unnest(t.a) AS u (x) ON u.x > 5
+/// t LEFT JOIN LATERAL (SELECT * FROM unnest(t.a) AS u (x) WHERE u.x > 5) AS u ON true
+/// ```
+///
+/// Not if a function like `json_each` has no names for its columns, because the name of the table can stand for one as well. A list that's the same for all rows is like any table.
+pub fn with_condition_inside(join: &mut ast::Join, place: Location) {
+    let (JoinOperator::Left(JoinConstraint::On(condition)) | JoinOperator::LeftOuter(JoinConstraint::On(condition))) = &mut join.join_operator else { return };
+    let (function, alias, lists) = match &join.relation {
+        TableFactor::Table { name, alias, args: Some(ast::TableFunctionArgs { args, settings: None }), .. } | TableFactor::Function { name, args, alias, .. } => (name.to_string().to_lowercase(), alias, args.clone()),
+        TableFactor::UNNEST { alias, array_exprs, .. } => ("unnest".into(), alias, array_exprs.iter().map(|list| FunctionArg::Unnamed(FunctionArgExpr::Expr(list.clone()))).collect()),
+        _ => return,
+    };
+    let has_names = ["unnest", "generate_series", "range"].contains(&&function[..]) || PartsOfJson::named(&function).is_some() && alias.as_ref().is_some_and(|alias| !alias.columns.is_empty());
+    let depends_on_rows = lists.iter().any(|list| if let FunctionArg::Unnamed(FunctionArgExpr::Expr(list)) = list { !names(list).is_empty() } else { false });
+    if !has_names || !depends_on_rows || condition.to_string().eq_ignore_ascii_case("true") {
+        return;
+    }
+    let alias = TableAlias { explicit: true, name: alias.as_ref().map_or_else(|| ast::Ident::new(function), |alias| alias.name.clone()), columns: vec![], at: None };
+    let mut subquery = parsed("SELECT * FROM t WHERE true");
+    let ast::SetExpr::Select(select) = &mut *subquery.body else { unreachable!("it's a `SELECT`") };
+    select.select_token.0.span.start = place;
+    let everything = select.selection.replace(condition.clone()).expect("it has a condition");
+    *condition = everything;
+    std::mem::swap(&mut select.from[0].relation, &mut join.relation);
+    join.relation = TableFactor::Derived { lateral: true, subquery, alias: Some(alias), sample: None };
 }
 
 /// Also for JSON, where it has other names.

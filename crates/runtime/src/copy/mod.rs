@@ -11,14 +11,17 @@ mod file;
 mod in_order;
 mod lines;
 mod parquet;
+mod partitions;
+mod texts;
 
 pub use file::remove_unfinished;
 
 use crate::{Result, Rows, limit::QueryMemory, schedule::{Cancel, Stop, in_parallel}};
-use compiler::{CopyFormat, CopyTo, OutputColumn, Type};
-use file::NewFile;
+use compiler::{CopyFormat, CopyTo, OutputColumn, PartitionBy, Type};
+use file::NewFiles;
 use lines::Lines;
 use parquet::RowGroups;
+use partitions::Partitions;
 use std::{ops::Range, sync::Mutex};
 
 #[derive(Clone)]
@@ -44,6 +47,9 @@ const ROWS_AT_ONCE: usize = 1 << 13;
 pub trait Target: Sync {
     /// Takes back everything that was written, because the query runs again in another way.
     fn start_again(&self) -> Result<()>;
+
+    /// Whether it can leave out some of the rows, going by their numbers in the table. Otherwise, they have to be collected first.
+    fn can_leave_out(&self) -> bool;
 
     /// Leaves out all other rows. That's before the first ones come, and the writers have to know that they are `some`.
     fn only(&self, needed: Range<usize>);
@@ -71,11 +77,12 @@ pub trait RowWriter {
     fn pass_on_rest(&mut self) -> Result<()>;
 }
 
-/// A file that a statement writes.
+/// The file or the folder that a statement writes.
 pub struct Copy<'a> {
     pub to: &'a CopyTo,
-    file: Mutex<NewFile>,
-    /// What comes before the first row.
+    files: Mutex<NewFiles>,
+    partitions: Partitions,
+    /// What comes before the first row of each file.
     start: Mutex<Vec<u8>>,
     options: &'a CopyOptions,
     threads: usize,
@@ -84,7 +91,11 @@ pub struct Copy<'a> {
 
 impl<'a> Copy<'a> {
     pub fn new(to: &'a CopyTo, options: &'a CopyOptions, threads: usize, memory: &'a QueryMemory) -> Result<Self> {
-        Ok(Copy { to, file: Mutex::new(NewFile::create(&to.file)?), start: Mutex::default(), options, threads, memory })
+        let files = match &to.partitions {
+            None => NewFiles::file(&to.file)?,
+            Some(PartitionBy { overwrites, .. }) => NewFiles::folder(&to.file, to.ending(), *overwrites)?,
+        };
+        Ok(Copy { to, files: Mutex::new(files), partitions: Partitions::default(), start: Mutex::default(), options, threads, memory })
     }
 
     /// See [`CopyTo::rows`]. That's known before any rows.
@@ -94,7 +105,7 @@ impl<'a> Copy<'a> {
 
     /// Whether what was written can be taken back.
     pub fn can_start_again(&self) -> bool {
-        self.file.lock().unwrap().can_start_again()
+        self.files.lock().unwrap().can_start_again()
     }
 
     /// Starts to write rows with these columns. If there are some from before in the file, they are gone.
@@ -138,6 +149,15 @@ impl<'a> Copy<'a> {
 
     /// All rows are there.
     pub fn finish(self) -> Result<()> {
-        self.file.into_inner().unwrap().finish()
+        self.files.into_inner().unwrap().finish()
+    }
+
+    /// Adds something at the end of a file.
+    fn write(&self, number: usize, bytes: &[u8]) -> Result<()> {
+        self.files.lock().unwrap().write(number, bytes, &self.partitions)
+    }
+
+    fn has_partitions(&self) -> bool {
+        self.to.partitions.is_some()
     }
 }

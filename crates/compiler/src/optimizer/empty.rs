@@ -93,8 +93,12 @@ impl Plan {
     fn never_true(&self) -> impl Fn(&Expr) -> bool {
         // A plan can have no such conditions, or several.
         let known = LazyCell::new(|| self.bounds_of_tables());
-        // An outer join can make any of them null.
-        move |condition| is_never_true(&condition.as_filter().simplified(&|number| Bounds { nullable: true, ..known[number] }))
+        move |condition| {
+            // Something in it can be null for all rows.
+            let needs_more = condition.needs(&|_| false, &|_| false);
+            // An outer join can make any of them null.
+            needs_more || is_never_true(&condition.as_filter().simplified(&|number| Bounds { nullable: true, ..known[number] }))
+        }
     }
 }
 

@@ -23,6 +23,10 @@ SELECT a || ',' || csv(s) || chr(10) FROM t WHERE a > 5
 5. **Row groups** (`copy/parquet/`) take a detour. Each thread turns its rows into columns while they are in the cache, in pieces of up to 16,384 rows. Pieces are put in order, and every 122,880 rows become a row group, wherever they're from. Whoever is free encodes it.
 6. **`InOrder` puts parts in order.** If more than 64 MB per thread are waiting, those ahead wait. There's one exception: if nobody has started the next part, somebody still has to, so they go on.
 
+**With `PARTITION_BY`,** the query returns the folder of each row as well, such as `a=1/b=2`, which `partitions.rs` turns into a number. Threads put rows of the same partition together before they pass them on, so everything after that handles ranges of rows. For Parquet, each partition collects its own row groups. A piece of rows would stay in memory for as long as any partition needs one of them, so from time to time, each partition gets a copy of its own rows. If all of them together have more than a quarter of the query's memory, the largest ones become row groups early. At most 256 files are open at the same time.
+
+**A folder also appears at the end.** If it's new, all of it is written under another name. If it was there before, the new files are in a hidden folder within it, and are moved at the end.
+
 **If the query runs again,** because a first way failed, everything that was written is taken back. That's not possible for a pipe. So if something in the query can fail, its rows are collected first there.
 
 ## What's decided while the query runs, and from what
@@ -47,10 +51,10 @@ SELECT a || ',' || csv(s) || chr(10) FROM t WHERE a > 5
 ## What it can't do well
 
 - **Large row groups in the file that's read:** each is a single morsel, so with 1M rows in each, threads often wait for each other.
-- **Only Snappy,** no other encodings but dictionaries, no page index, no folders and no S3 so far.
+- **Only Snappy,** no other encodings but dictionaries, no page index and no S3 so far.
 
 ## Where things are
 
 - `crates/compiler/src/front_end/copy.rs`: the statement, its options, and lines
-- `crates/runtime/src/copy/`: `file.rs`, `in_order.rs`, `lines.rs`, and `parquet/`
-- Tests: `crates/runtime/tests/queries/copy.rs` and `copy_parquet.rs`, where DuckDB and PyArrow read our files
+- `crates/runtime/src/copy/`: `file.rs`, `in_order.rs`, `partitions.rs`, `lines.rs`, and `parquet/`
+- Tests: `crates/runtime/tests/queries/copy.rs`, `copy_partitions.rs` and `copy_parquet.rs`, where DuckDB and PyArrow read our files

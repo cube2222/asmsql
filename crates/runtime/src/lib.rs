@@ -98,6 +98,9 @@ pub enum Error {
     NoFiles,
     #[error("{name}: {source}")]
     Io { name: String, source: io::Error },
+    /// See [`compiler::PartitionBy::overwrites`].
+    #[error("{0}: the folder isn't empty. With `OVERWRITE_OR_IGNORE`, files with the same names are replaced, and all others stay")]
+    NotEmpty(String),
     /// Something in a file that we can't read.
     #[error("{0}")]
     File(String),

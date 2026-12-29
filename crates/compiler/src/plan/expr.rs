@@ -195,8 +195,8 @@ impl Expr {
                 Found::Wrong(_) => Expr::constant(0, ty),
             },
             // Both paths together only take one kernel.
-            ExprKind::OfText { function: TextFunction::Json(first), value } if first.ty() == Type::Json && let TextFunction::Json(function) = &function => {
-                Expr { ty, kind: ExprKind::OfText { function: TextFunction::Json(first.then(function)), value } }
+            ExprKind::OfText { function: TextFunction::Json(ref first), ref value } if first.ty() == Type::Json && let TextFunction::Json(function) = &function && let Some(both) = first.then(function) => {
+                Expr { ty, kind: ExprKind::OfText { function: TextFunction::Json(both), value: value.clone() } }
             }
             ExprKind::Text(text) if ty.is_text() => Expr { ty, ..Expr::text(&function.apply_text(text.bytes())) },
             // The length of an interval, which is only null if one of the others is as well.
@@ -250,7 +250,7 @@ impl Expr {
 
     fn of_json(function: JsonFunction, value: Expr, or_null: bool) -> Expr {
         let (value, function) = match value.as_json() {
-            Some((first, value)) if first.ty() == Type::Json => (value.clone(), first.then(&function)),
+            Some((first, value)) if first.ty() == Type::Json && let Some(both) = first.then(&function) => (value.clone(), both),
             _ => (value, function),
         };
         let ty = function.ty();

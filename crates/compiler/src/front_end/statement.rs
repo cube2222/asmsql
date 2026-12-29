@@ -1,6 +1,6 @@
 //! Parses SQL, and finds out what's in there before anything is known about the tables.
 
-use super::{Clauses, as_of, depth::{self, Balance, DEEPEST, DEEPEST_FOR_PARSER}, json_table, outside, script::{Command, commands}, star, subqueries::{Carried, Change, Context, id}, unnest, unsupported, walk::{walk, walk_mut}, windows};
+use super::{Clauses, array_of, as_of, depth::{self, Balance, DEEPEST, DEEPEST_FOR_PARSER}, json_table, kept_order, outside, script::{Command, commands}, star, subqueries::{Carried, Change, Context, id}, unnest, unsupported, walk::{walk, walk_mut}, windows};
 use crate::{Error, Known, Program, Result, Schema, SubqueryId, Zone};
 use sqlparser::{
     ast::{self, LimitClause, ObjectNamePart, SetExpr, SetOperator, SetQuantifier, Visitor, VisitorMut},
@@ -124,7 +124,7 @@ impl Dialect for QueryDialect {
             Token::Mul | Token::Div | Token::DuckIntDiv | Token::Mod => Some(Ok(of_sign - 1)),
             Token::Ampersand | Token::Pipe | Token::Sharp | Token::ShiftLeft | Token::ShiftRight => Some(Ok(self.of_bits())),
             // The others from PostgreSQL about JSON, such as `@>`, are next to `||`.
-            Token::StringConcat | Token::AtArrow | Token::ArrowAt | Token::Question | Token::QuestionPipe | Token::QuestionAnd => Some(Ok(self.of_bits() - 1)),
+            Token::StringConcat | Token::HashMinus | Token::AtQuestion | Token::AtAt | Token::AtArrow | Token::ArrowAt | Token::Question | Token::QuestionPipe | Token::QuestionAnd => Some(Ok(self.of_bits() - 1)),
             // It's only between a key and a value, as in `json_object('a': 1)`.
             Token::Colon => Some(Ok(self.prec_unknown())),
             Token::Tilde | Token::TildeAsterisk | Token::ExclamationMarkTilde | Token::ExclamationMarkTildeAsterisk
@@ -402,7 +402,8 @@ fn with_brackets_around_keys(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
 /// `a UNION b ORDER BY x` becomes `SELECT * FROM (a UNION b) ORDER BY x`. The end of a query also gets simpler, see [`only_limit`].
 #[derive(Default)]
 struct OnlySelects {
-    /// The addresses of the subqueries in `FROM`. If they are only a list of values, or `UNION` and so on, they stay as they are.
+    /// The addresses of the subqueries in `FROM`. If they are only a list of values, or `UNION` and so on, they stay as they are. Each is only there until its turn comes, because after
+    /// that, another query can get the same one.
     in_from: Vec<usize>,
     /// The same for other places where that's possible for `UNION`, but not for values.
     others: Vec<usize>,
@@ -439,6 +440,19 @@ fn only_limit(query: &mut ast::Query) {
 }
 
 impl OnlySelects {
+    fn change_joins(&mut self, table: &mut ast::TableWithJoins) {
+        for join in &mut table.joins {
+            let place = self.new_place();
+            unnest::with_condition_inside(join, place);
+        }
+    }
+
+    /// One that nothing else has, because lines start at 1.
+    fn new_place(&mut self) -> Location {
+        self.added += 1;
+        Location { line: 0, column: self.added }
+    }
+
     /// Turns a side of `UNION` and so on into a query, unless it's one already.
     fn make_query(&mut self, side: &mut Box<SetExpr>) {
         if !matches!(**side, SetExpr::Query(_)) {
@@ -455,11 +469,30 @@ impl VisitorMut for OnlySelects {
     type Break = ();
 
     fn pre_visit_table_factor(&mut self, table: &mut ast::TableFactor) -> ControlFlow<()> {
+        if let ast::TableFactor::NestedJoin { table_with_joins, .. } = table {
+            self.change_joins(table_with_joins);
+        }
         json_table::as_subquery(table);
         unnest::in_one_form(table);
         if let ast::TableFactor::Derived { subquery, .. } = table {
             self.in_from.push(address(subquery));
         }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_select(&mut self, select: &mut ast::Select) -> ControlFlow<()> {
+        array_of::keep_names(select);
+        select.from.iter_mut().for_each(|table| self.change_joins(table));
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, query: &mut ast::Query) -> ControlFlow<()> {
+        kept_order::give_to_aggregates(query);
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_expr(&mut self, expr: &mut ast::Expr) -> ControlFlow<()> {
+        array_of::as_aggregate(expr, &mut || self.new_place());
         ControlFlow::Continue(())
     }
 
@@ -471,7 +504,11 @@ impl VisitorMut for OnlySelects {
         }
         only_limit(query);
         self.others.extend(query.with.iter().flat_map(|with| &with.cte_tables).map(|named| address(&named.query)));
-        let (is_in_from, is_other) = (self.in_from.contains(&address(query)), self.others.contains(&address(query)));
+        let [is_in_from, is_other] = [&mut self.in_from, &mut self.others].map(|all| {
+            let count = all.len();
+            all.retain(|other| *other != address(query));
+            all.len() < count
+        });
         let stays = match &*query.body {
             SetExpr::Values(_) => is_in_from && query.body.to_string() == query.to_string(),
             SetExpr::SetOperation { .. } => (is_in_from || is_other) && query.body.to_string() == query.to_string(),
@@ -481,9 +518,7 @@ impl VisitorMut for OnlySelects {
             let mut all = parsed("SELECT * FROM (SELECT 1)");
             std::mem::swap(&mut all.body, &mut query.body);
             let SetExpr::Select(select) = &mut *query.body else { unreachable!("it's a `SELECT`") };
-            // A place that nothing else has, because lines start at 1.
-            self.added += 1;
-            select.select_token.0.span.start = Location { line: 0, column: self.added };
+            select.select_token.0.span.start = self.new_place();
             let ast::TableFactor::Derived { subquery, .. } = &mut select.from[0].relation else { unreachable!("it's a subquery") };
             *subquery = all;
         }

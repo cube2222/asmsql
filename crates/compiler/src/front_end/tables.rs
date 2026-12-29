@@ -14,6 +14,7 @@
 use super::{
     Body, Columns, Output, conjuncts, has_subquery,
     expression::{NoColumns, Results, Scope, aliased, is_aggregate, is_grouping, makes_json, passes},
+    kept_order,
     level::Level,
     numbers::{Unnests, values_of},
     outside::{self, is_name, names, seen_from_outside},
@@ -1033,6 +1034,9 @@ impl<'a> Source<'a> {
 
     /// Gives the columns their names in the query.
     fn named(&self, mut columns: Columns, tree: JoinTree) -> Result<Tables> {
+        let (keys, supported) = columns.supported.into_iter().partition(|column| column.name.starts_with(kept_order::KEY));
+        columns.supported = supported;
+        columns.hidden.extend(keys);
         if let (SourceKind::Unnest(unnest), TableName::Alias(name)) = (&self.of, &self.name) && let Some(first) = columns.supported.first() {
             let others = unnest.other_names(name).into_iter().filter(|name| *name != first.name).map(|name| Output { name: name.into(), ..first.clone() });
             columns.hidden.extend(others);

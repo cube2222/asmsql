@@ -348,7 +348,9 @@ impl Expressions<'_> {
         let is_shift = matches!(op, Arithmetic::ShiftLeft | Arithmetic::ShiftRight);
         let most = self.random.pick(&[5, 32, 64, 70]);
         let right = if is_shift && self.random.chance(80) { Expr::arithmetic(Arithmetic::Modulo, right, Expr::constant(most, Type::Int64), Type::Int64) } else { right };
-        let ty = if op == Arithmetic::ShiftRight { left.ty } else { Type::Int64 };
+        // The result always fits, but only if the value does, and some of the others just say that they have a type.
+        let has_type = !matches!(left.kind, ExprKind::Case { .. } | ExprKind::Extreme { .. });
+        let ty = if op == Arithmetic::ShiftRight && has_type { left.ty } else { Type::Int64 };
         Expr::arithmetic(op, left, right, ty)
     }
 

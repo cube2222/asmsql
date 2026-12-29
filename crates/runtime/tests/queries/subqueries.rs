@@ -265,6 +265,12 @@ impl Generator<'_> {
             let alias = self.alias();
             return format!("(SELECT {}({alias}.c0) FROM ({}) AS {alias} (c0))", self.pick(&["min", "max"]), self.set(&[kind], scopes, depth));
         }
+        if self.below(12) == 0 {
+            // The number of a value from a list with all of them.
+            let (set, place) = (self.set(&[kind], scopes, depth), 1 + self.below(3));
+            let alias = self.alias();
+            return format!("(ARRAY(SELECT {alias}.c0 FROM ({set}) AS {alias} (c0) ORDER BY 1))[{place}]");
+        }
         let from = self.from(scopes, depth);
         let filter = self.filter(&from, scopes, depth);
         let inner = within(from.names.clone(), scopes);

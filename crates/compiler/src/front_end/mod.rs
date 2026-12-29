@@ -1,8 +1,10 @@
 //! Parses SQL and resolves names and types.
 
 pub(crate) mod dates;
+mod array_of;
 mod as_of;
 mod best_rows;
+mod changing_json;
 mod copy;
 mod days;
 mod depth;
@@ -13,6 +15,7 @@ mod integers;
 mod intervals;
 mod json;
 mod json_table;
+mod kept_order;
 mod level;
 mod lists;
 mod making_json;
@@ -39,7 +42,7 @@ mod zones;
 use crate::{Comparison, Error, Expr, ExprKind, FirstOfEach, FirstOfKeys, JoinTree, Origin, Plan, Query, Result, Schema, SortKey, Type, UnsupportedColumn, WindowFunction, WindowValue};
 use expression::{AliasScope, GroupScope, NoColumns, Scope, expression, integer, passes, with_results};
 use sqlparser::ast::{self, SelectItem, SetExpr, Visit, Visitor};
-pub use copy::{CopyFormat, CopyTo, CsvOptions, ParquetOptions};
+pub use copy::{CopyFormat, CopyTo, CsvOptions, ParquetOptions, PartitionBy};
 pub use depth::{DEEPEST, with_levels};
 pub use script::{Command, commands};
 pub use statement::Statement;

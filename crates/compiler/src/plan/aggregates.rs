@@ -218,6 +218,15 @@ impl Aggregate {
         matches!(self, Aggregate::ApproximateCount { is_sketch: false, .. } | Aggregate::Ranked { .. } | Aggregate::MostOften { .. } | Aggregate::Distinct(_) | Aggregate::Concat(_) | Aggregate::Best(_))
     }
 
+    /// Whether the order of the rows of its table is all that decides about the result.
+    pub fn needs_order_of_table(&self) -> bool {
+        match self {
+            Aggregate::Concat(of) => of.order.is_empty(),
+            Aggregate::Best(of) => matches!(&of.order[..], [key] if key.expr.kind == ExprKind::Place),
+            _ => false,
+        }
+    }
+
     /// Whether the values have to be sorted.
     pub fn sorts_values(&self) -> bool {
         self.ranked().is_some() || matches!(self, Aggregate::Concat(of) if of.needs_sorting())

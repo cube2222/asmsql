@@ -348,6 +348,10 @@ impl Packing {
 
     /// Adds the steps that get something with these bounds back from the words of a row. `load` gets one of these.
     pub fn input(&self, steps: &mut Steps, load: &mut WordStep, input: &Expr, bounds: Bounds) -> Value {
+        // Whether a list is null. There's no length if nothing else needs it, but the list itself.
+        if let ExprKind::OfText { value, .. } = &input.kind && value.for_presence() == *input && self.pieces(input).is_none() {
+            return self.input(steps, load, value, Bounds { nullable: bounds.nullable, ..Bounds::ANY });
+        }
         if let Some(text) = text_of(input) {
             let field = self.string(text) + (text != input) as usize;
             let value = load(steps, field);
@@ -356,7 +360,7 @@ impl Packing {
             let count = self.present(steps, load, pieces);
             return steps.add_bounded(bounds, |out| Step::NullIfNone { out, value, count });
         }
-        let pieces = self.pieces(input).expect("everything that the result needs is packed");
+        let pieces = self.pieces(input).unwrap_or_else(|| unreachable!("everything that the result needs is packed, but not {input:?}"));
         let mut unpack = |steps: &mut Steps, packed: Packed, bounds| {
             let words = packed.words().map(|word| load(steps, word)).collect();
             let packed = Packed { start: packed.start % 64, ..packed };

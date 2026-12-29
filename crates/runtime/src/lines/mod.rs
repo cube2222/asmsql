@@ -322,6 +322,10 @@ fn first_morsels(files: &[LineFile], needed: &[bool], piece: usize) -> Vec<usize
 }
 
 impl LineTable {
+    pub(crate) fn files(&self) -> impl Iterator<Item = &dyn Storage> {
+        self.files.iter().map(|file| &*file.storage)
+    }
+
     /// Opens files while others are still being searched for. They are sorted by their names, or stay in the order in which
     /// they were found.
     pub(crate) async fn open(mut found: UnboundedReceiver<Arc<dyn Storage>>, by_name: bool, format: LineFormat, options: &LineOptions, zone: Zone) -> Result<Self> {

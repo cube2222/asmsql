@@ -8,6 +8,7 @@
 //! parsed before the first one runs. So a mistake in a later one doesn't waste any time.
 
 use super::{
+    copy::{self, CopyTo},
     depth,
     statement::{Statement, TableNames, parsed, tokenized, with_syntax},
     unsupported,
@@ -27,19 +28,21 @@ pub enum Command {
     View { place: String, statement: Statement },
     /// `DESCRIBE`, about the columns of the result.
     Describe(Statement),
-    /// `EXPLAIN`, or with `runs`, `EXPLAIN ANALYZE`.
-    Explain { statement: Statement, runs: bool },
+    /// `EXPLAIN`, or with `runs`, `EXPLAIN ANALYZE`. The statement can be a query or `COPY`.
+    Explain { statement: Statement, to: Option<CopyTo>, runs: bool },
+    /// `COPY ... TO`. The result is a single number, which says how many rows there are.
+    Copy { statement: Statement, to: CopyTo },
 }
 
 impl Command {
     pub fn statement(&self) -> &Statement {
         match self {
-            Command::Query(statement) | Command::View { statement, .. } | Command::Describe(statement) | Command::Explain { statement, .. } => statement,
+            Command::Query(statement) | Command::View { statement, .. } | Command::Describe(statement) | Command::Explain { statement, .. } | Command::Copy { statement, .. } => statement,
         }
     }
 
     pub fn returns_rows(&self) -> bool {
-        !matches!(self, Command::View { .. })
+        !matches!(self, Command::View { .. }) && !matches!(self, Command::Copy { to, .. } if to.is_output())
     }
 }
 
@@ -112,15 +115,29 @@ impl Script {
             Command::Describe(self.statement(tokens.of_table_or_query())?)
         } else if tokens.take("explain") {
             let runs = tokens.take("analyze") || tokens.take("analyse");
-            Command::Explain { statement: self.statement(tokens.0.to_vec())?, runs }
+            if tokens.take("copy") {
+                let (statement, to) = self.copy(tokens)?;
+                Command::Explain { statement, to: Some(to), runs }
+            } else {
+                Command::Explain { statement: self.statement(tokens.0.to_vec())?, to: None, runs }
+            }
+        } else if tokens.take("copy") {
+            let (statement, to) = self.copy(tokens)?;
+            Command::Copy { statement, to }
         } else if ["select", "from", "with", "values"].iter().any(|word| tokens.is_next(word)) || tokens.peek().is_some_and(|token| token.token == Token::LParen) {
             Command::Query(self.statement(first.to_vec())?)
         } else {
             let word = tokens.peek().expect("it isn't empty").token.to_string();
-            return unsupported(format!("a statement that starts with `{word}`. There are queries, `CREATE VIEW`, `DROP VIEW`, `DESCRIBE` and `EXPLAIN`"));
+            return unsupported(format!("a statement that starts with `{word}`. There are queries, `CREATE VIEW`, `DROP VIEW`, `COPY ... TO`, `DESCRIBE` and `EXPLAIN`"));
         };
         self.commands.push(command);
         Ok(())
+    }
+
+    /// Everything after `COPY`.
+    fn copy(&self, tokens: Tokens) -> Result<(Statement, CopyTo)> {
+        let (query, file) = copy::split(tokens)?;
+        Ok((self.statement(query)?, CopyTo::parse(file)?))
     }
 
     /// Adds the commands that look for mistakes in the latest views.
@@ -258,44 +275,60 @@ fn names_of_tables(query: &ast::Query) -> Vec<String> {
 }
 
 /// What's left of a statement.
-struct Tokens<'a>(&'a [TokenWithSpan]);
+#[derive(Clone, Copy)]
+pub(super) struct Tokens<'a>(&'a [TokenWithSpan]);
 
-impl Tokens<'_> {
-    fn peek(&mut self) -> Option<&TokenWithSpan> {
+impl<'a> Tokens<'a> {
+    pub fn new(tokens: &'a [TokenWithSpan]) -> Self {
+        Tokens(tokens)
+    }
+
+    /// From the next token on.
+    pub fn rest(&mut self) -> &'a [TokenWithSpan] {
+        self.peek();
+        self.0
+    }
+
+    /// Goes on after the token that [`peek`](Self::peek) has returned.
+    pub fn skip(&mut self) {
+        self.0 = &self.0[1..];
+    }
+
+    pub fn peek(&mut self) -> Option<&TokenWithSpan> {
         while let [TokenWithSpan { token: Token::Whitespace(_), .. }, rest @ ..] = self.0 {
             self.0 = rest;
         }
         self.0.first()
     }
 
-    fn is_next(&mut self, word: &str) -> bool {
+    pub fn is_next(&mut self, word: &str) -> bool {
         self.peek().is_some_and(|token| matches!(&token.token, Token::Word(own) if own.quote_style.is_none() && own.value.eq_ignore_ascii_case(word)))
     }
 
     /// Whether this word comes next. Then it goes on after it.
-    fn take(&mut self, word: &str) -> bool {
+    pub fn take(&mut self, word: &str) -> bool {
         let is_next = self.is_next(word);
         self.0 = &self.0[is_next as usize..];
         is_next
     }
 
-    fn take_token(&mut self, token: &Token) -> bool {
+    pub fn take_token(&mut self, token: &Token) -> bool {
         let is_next = self.peek().is_some_and(|next| next.token == *token);
         self.0 = &self.0[is_next as usize..];
         is_next
     }
 
     /// The same if nothing else can come next.
-    fn expect(&mut self, word: &str) -> Result<bool> {
+    pub fn expect(&mut self, word: &str) -> Result<bool> {
         if self.take(word) { Ok(true) } else { self.unexpected(&format!("`{}`", word.to_uppercase())) }
     }
 
-    fn unexpected<T>(&mut self, expected: &str) -> Result<T> {
+    pub fn unexpected<T>(&mut self, expected: &str) -> Result<T> {
         let found = self.peek().map_or("the end".into(), |token| format!("`{}`", token.token));
         unsupported(format!("{found} in place of {expected}"))
     }
 
-    fn name(&mut self) -> Result<Ident> {
+    pub fn name(&mut self) -> Result<Ident> {
         let name = match self.peek().map(|token| &token.token) {
             Some(Token::Word(word)) => Ident { value: word.value.clone(), quote_style: word.quote_style, span: self.0[0].span },
             _ => return self.unexpected("a name"),
@@ -305,7 +338,7 @@ impl Tokens<'_> {
     }
 
     /// `DESCRIBE a` is about `FROM a`.
-    fn of_table_or_query(mut self) -> Vec<TokenWithSpan> {
+    pub fn of_table_or_query(mut self) -> Vec<TokenWithSpan> {
         let is_query = ["select", "from", "with", "values"].iter().any(|word| self.is_next(word)) || self.peek().is_some_and(|token| token.token == Token::LParen);
         let from = self.peek().filter(|_| !is_query).map(|first| TokenWithSpan::new(Token::make_keyword("FROM"), first.span));
         from.into_iter().chain(self.0.iter().cloned()).collect()

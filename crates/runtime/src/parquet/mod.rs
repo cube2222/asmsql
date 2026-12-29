@@ -144,6 +144,10 @@ impl ParquetFile {
 }
 
 impl ParquetTable {
+    pub(crate) fn files(&self) -> impl Iterator<Item = &dyn Storage> {
+        self.files.iter().map(|file| &*file.storage)
+    }
+
     /// Opens files while others are still being searched for. Small files may take the given number of
     /// bytes in memory. The table has the rows in the order in which the files were found, or in the order of their names. Its moments are shown in this zone.
     pub(crate) async fn open(mut found: UnboundedReceiver<Arc<dyn Storage>>, by_name: bool, memory: usize, zone: Zone) -> Result<Self> {

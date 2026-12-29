@@ -37,7 +37,7 @@ impl Run<'_> {
         let _reservation = memory.reserve(groups.len() * columns.iter().map(|column| column.ty.stored().width() + 1).sum::<usize>())?;
         let table: Table = MemoryTable::of_result(groups, &outputs, &columns.iter().map(|column| column.ty).collect::<Vec<_>>(), options.threads).into();
         let fetching = joins.fetching(by_row, &table.facts(), &self.finished)?;
-        engine.run(&Groups { engine, table: &table, fetching: &fetching, stored: &self.stored, memory }, &[(&fetching.pipelines, options.filtering)], memory, cancel)
+        engine.run(&Groups { engine, table: &table, fetching: &fetching, stored: &self.stored, memory }, &[(&fetching.pipelines, options.filtering)], self.to, memory, cancel)
     }
 }
 

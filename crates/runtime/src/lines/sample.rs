@@ -61,6 +61,10 @@ impl Storage for Started {
         self.storage.is_remote()
     }
 
+    fn version(&self) -> Vec<u8> {
+        self.storage.version()
+    }
+
     fn read_end(&self, len: usize) -> BoxFuture<io::Result<End>> {
         self.storage.read_end(len)
     }

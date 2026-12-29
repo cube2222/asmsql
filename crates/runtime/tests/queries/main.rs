@@ -10,6 +10,7 @@ mod calculated_regex;
 mod changes;
 mod common;
 mod conveniences;
+mod copy;
 mod csv;
 mod dates;
 mod expressions;

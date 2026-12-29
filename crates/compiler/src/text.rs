@@ -3,6 +3,7 @@
 mod calculated_like;
 mod capitalize;
 mod case;
+mod csv;
 mod find;
 mod groups;
 pub mod intervals;
@@ -28,6 +29,7 @@ use crate::{Bounds, ColumnType, Type, Zone, hash, lines::Converter};
 use backend::{B16, BitRange, Builder, Cond, D2, Function, Mask, P, Val, Var, X};
 pub use calculated_like::{CalculatedLike, MOST_PIECES, Wildcards};
 pub use case::Case;
+pub use csv::CsvField;
 pub use json::{JsonFunction, JsonRecord};
 pub use find::Replace;
 use intervals::IntervalPart;
@@ -172,6 +174,8 @@ pub enum TextFunction {
     Quote,
     /// As a string in JSON, with its quotes.
     JsonString,
+    /// As a field of a CSV file.
+    Csv(CsvField),
     /// An interval with [all of its parts](intervals), as it's printed.
     IntervalText,
     /// The last character comes first.
@@ -282,7 +286,7 @@ impl TextFunction {
         if let TextFunction::List(function) = self {
             return function.makes_text();
         }
-        matches!(self, TextFunction::Case(_) | TextFunction::Capitalize | TextFunction::Replace(_) | TextFunction::Quote | TextFunction::IntervalText | TextFunction::JsonString | TextFunction::Reverse | TextFunction::Md5 | TextFunction::Pad(_) | TextFunction::Repeat(_))
+        matches!(self, TextFunction::Case(_) | TextFunction::Capitalize | TextFunction::Replace(_) | TextFunction::Quote | TextFunction::Csv(_) | TextFunction::IntervalText | TextFunction::JsonString | TextFunction::Reverse | TextFunction::Md5 | TextFunction::Pad(_) | TextFunction::Repeat(_))
     }
 
     /// How the results are stored.
@@ -347,6 +351,7 @@ impl TextFunction {
             TextFunction::Replace(replace) => replace.apply(text),
             TextFunction::Quote => quote::simple(text),
             TextFunction::JsonString => json::string::simple(text),
+            TextFunction::Csv(field) => field.apply(text),
             TextFunction::IntervalText => intervals::simple_text(text),
             TextFunction::Reverse => reverse::simple(text),
             TextFunction::Md5 => md5::simple(text),
@@ -447,7 +452,7 @@ impl TextFunction {
             // As for the others.
             TextFunction::Capitalize => Case::Upper.work_size(lens),
             TextFunction::Replace(replace) => WorkSize { strings: lens.map(|len| replace.longest(len)).sum::<usize>() + NEW_TEXT_SLACK, ..WorkSize::default() },
-            TextFunction::Quote => WorkSize { strings: lens.map(quote::longest).sum::<usize>() + NEW_TEXT_SLACK, ..WorkSize::default() },
+            TextFunction::Quote | TextFunction::Csv(_) => WorkSize { strings: lens.map(quote::longest).sum::<usize>() + NEW_TEXT_SLACK, ..WorkSize::default() },
             TextFunction::IntervalText => intervals::text_size(lens.count()),
             TextFunction::JsonString => WorkSize { strings: lens.map(json::string::longest).sum::<usize>() + NEW_TEXT_SLACK, ..WorkSize::default() },
             TextFunction::Reverse => reverse::work_size(lens),
@@ -507,6 +512,7 @@ impl TextFunction {
             TextFunction::Capitalize => capitalize::emit(f, text, strings),
             TextFunction::Replace(replace) => replace.emit(f, text, strings),
             TextFunction::Quote => quote::emit(f, text, strings),
+            TextFunction::Csv(field) => field.emit(f, text, strings),
             TextFunction::IntervalText => intervals::print(f, text, strings),
             TextFunction::JsonString => json::string::emit(f, text, strings),
             TextFunction::Reverse => reverse::emit(f, text, strings),
@@ -851,6 +857,7 @@ impl fmt::Debug for TextFunction {
             TextFunction::Replace(replace) => write!(f, "{replace:?}"),
             TextFunction::Quote => write!(f, "Quote"),
             TextFunction::JsonString => write!(f, "JsonString"),
+            TextFunction::Csv(field) => write!(f, "{field:?}"),
             TextFunction::IntervalText => write!(f, "IntervalText"),
             TextFunction::Reverse => write!(f, "Reverse"),
             TextFunction::Md5 => write!(f, "Md5"),

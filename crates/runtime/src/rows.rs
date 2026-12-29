@@ -12,7 +12,9 @@ use crate::{
     Error, Options, Result,
     batch::{Batch, Columns, OfTable, TableKernel},
     best::Best,
+    broken::fail,
     bound::{Bound, TextBound},
+    copy::{LineWriter, TakesLines},
     first::FirstRows,
     kernels::compile,
     limit::{QueryMemory, Reservation},
@@ -57,6 +59,10 @@ pub struct Results<'a> {
     collected: AtomicUsize,
     /// If only the best rows of each partition are needed.
     best_of_each: Option<Kernel>,
+    /// If the rows are lines of a file, and don't become a result.
+    to: Option<&'a dyn TakesLines>,
+    /// How many parts of the groups have gone there. Their order doesn't matter.
+    parts: AtomicUsize,
 }
 
 impl<'a> Results<'a> {
@@ -65,6 +71,13 @@ impl<'a> Results<'a> {
         let is_first = query.order.is_none() && query.limit.is_some();
         let results = Results::with(query, memory, stop, false);
         Results { first: is_first.then(|| FirstRows::new(results.needed, stop, only_if_few)), ..results }
+    }
+
+    /// The rows go to a file right away, unless they have to be sorted first.
+    pub fn going_to(self, to: Option<&'a dyn TakesLines>) -> Self {
+        let to = to.filter(|_| self.query.order.is_none());
+        to.into_iter().for_each(|to| to.only(self.query.offset..self.needed));
+        Results { to, ..self }
     }
 
     /// For groups. `strings_stay` says whether their strings do until there's a result.
@@ -87,6 +100,8 @@ impl<'a> Results<'a> {
             strings_stay,
             collected: AtomicUsize::new(0),
             best_of_each: query.order.as_ref().and_then(|order| order.best_of_each.as_ref()).map(|best| compile(|| best.generate())),
+            to: None,
+            parts: AtomicUsize::new(0),
         }
     }
 
@@ -209,6 +224,8 @@ pub struct Writer<'a> {
     texts_at: Vec<usize>,
     /// The same for errors.
     errors_at: Vec<usize>,
+    /// See [`Results::to`].
+    lines: Option<LineWriter<'a>>,
 }
 
 impl<'a> Writer<'a> {
@@ -232,6 +249,7 @@ impl<'a> Writer<'a> {
             texts: Texts::new(shared.memory),
             texts_at: order.map_or_else(|| columns.collect(), |order| order.strings.clone()),
             errors_at: order.map_or(vec![], |order| order.errors.clone()),
+            lines: shared.to.map(|to| LineWriter::new(to, shared.stop.clone(), shared.query.limit.is_some() || shared.query.offset > 0)),
         }
     }
 
@@ -265,8 +283,13 @@ impl<'a> Writer<'a> {
             let before = if self.shared.takes_any() { made.fetch_add(new, Relaxed) } else { 0 };
             let kept = new.min(needed.saturating_sub(before));
             numbers.truncate(start + kept * self.width);
-            self.add_piece(start);
-            self.keep_texts(kept * self.width)?;
+            if let Some(lines) = &mut self.lines {
+                unsafe { lines.add(&numbers[start..], self.width, &self.shared.query.columns[0])? };
+                numbers.truncate(start);
+            } else {
+                self.add_piece(start);
+                self.keep_texts(kept * self.width)?;
+            }
             if let Some(first) = first {
                 first.add(self.morsel, kept);
             } else if before + new >= *needed {
@@ -401,8 +424,30 @@ impl<'a> Writer<'a> {
         self.in_piece = 0;
     }
 
+    fn start_morsel(&mut self, number: usize) {
+        self.morsel = self.shared.stop.start_morsel(number);
+        self.in_morsel = 0;
+        if let Some(lines) = &mut self.lines {
+            lines.start_part(self.morsel);
+        }
+    }
+
+    /// The next rows are for some groups that have nothing to do with the ones before.
+    pub fn start_groups(&mut self) {
+        if let Some(lines) = &mut self.lines {
+            lines.start_part(self.shared.parts.fetch_add(1, Relaxed));
+        }
+    }
+
+    pub fn end_groups(&mut self) -> Result<()> {
+        self.lines.as_mut().map_or(Ok(()), LineWriter::end_part)
+    }
+
     /// The next rows are from somewhere else.
     fn end_morsel(&mut self) {
+        if let Some(lines) = &mut self.lines {
+            lines.end_part().unwrap_or_else(|error| fail(error));
+        }
         if let Some(first) = &self.shared.first {
             first.end_morsel(self.morsel);
         }
@@ -547,8 +592,7 @@ impl Sink for Worker<'_> {
     }
 
     fn start_morsel(&mut self, number: usize) {
-        self.writer.morsel = self.writer.shared.stop.start_morsel(number);
-        self.writer.in_morsel = 0;
+        self.writer.start_morsel(number);
     }
 
     fn ends_at_errors(&self) -> bool {
@@ -602,7 +646,8 @@ pub fn collect(shared: &Results, writers: Vec<Writer>, options: &Options, cancel
         }
     }
     let (mut chunks, mut pieces, mut texts) = (vec![], vec![], vec![]);
-    for writer in writers {
+    for mut writer in writers {
+        writer.lines.as_mut().map_or(Ok(()), LineWriter::pass_on_rest)?;
         let before = chunks.len();
         pieces.extend(writer.pieces.into_iter().map(|(morsel, piece)| (morsel, Piece { part: before + piece.part, ..piece })));
         chunks.extend(writer.chunks);

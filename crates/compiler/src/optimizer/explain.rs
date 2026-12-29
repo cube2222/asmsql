@@ -13,11 +13,11 @@
 //! with what was decided meanwhile.
 
 use super::{For, FrontEnd, OptimizerOptions, Planner, Source, Then};
-use crate::{Added, Aggregate, Constants, Error, Estimate, Expr, ExprKind, Facts, JoinInput, JoinKind, JoinTree, Origin, Plan, Query, Rounds, Side, plan::all_to_sql, print::grouped};
+use crate::{Added, Aggregate, Constants, CopyTo, Error, Estimate, Expr, ExprKind, Facts, JoinInput, JoinKind, JoinTree, Origin, Plan, Query, Rounds, Side, plan::all_to_sql, print::grouped};
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 /// The lines of the plan. The tables have to know what their columns are called.
-pub fn explain(front_end: &FrontEnd, sources: Vec<Source>, options: &OptimizerOptions) -> Result<Vec<String>, Error> {
+pub fn explain(front_end: &FrontEnd, to: Option<&CopyTo>, sources: Vec<Source>, options: &OptimizerOptions) -> Result<Vec<String>, Error> {
     let mut planner = Planner::new(front_end, sources, options)?;
     planner.optimize();
     // That's only certain where nothing else has to run before.
@@ -26,7 +26,7 @@ pub fn explain(front_end: &FrontEnd, sources: Vec<Source>, options: &OptimizerOp
             planner.enlarge_decimals(number);
         }
     }
-    Ok(planner.explained())
+    Ok(planner.explained(to))
 }
 
 /// What's known about names, so that a query that others use many times is only looked at once.
@@ -45,7 +45,7 @@ impl Lines {
 }
 
 impl Planner<'_> {
-    fn explained(&self) -> Vec<String> {
+    fn explained(&self, to: Option<&CopyTo>) -> Vec<String> {
         let (names, mut lines) = (Names::default(), Lines(vec![]));
         lines.add(0, "Each line gets its rows from the lines below it that are further to the right.");
         lines.add(0, "");
@@ -53,7 +53,10 @@ impl Planner<'_> {
         let order = self.order();
         order.iter().flat_map(|number| self.program.queries[*number].plan.queries()).for_each(|inner| *uses.entry(inner).or_default() += 1);
         let is_shared = |number: usize| uses.get(&number).is_some_and(|uses| *uses > 1);
-        self.explain_query(self.program.root, &is_shared, &names, 0, &mut lines);
+        if let Some(to) = to {
+            lines.add(0, to.describe());
+        }
+        self.explain_query(self.program.root, &is_shared, &names, to.is_some() as usize, &mut lines);
         for first in &self.program.first {
             lines.add(0, "");
             lines.add(0, "Before that, a subquery whose value is needed:");

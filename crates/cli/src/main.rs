@@ -2,10 +2,11 @@
 //!
 //! ```sh
 //! sqlasm "SELECT sum(v), count(*) FROM 'ints.parquet' WHERE a < 500000"
+//! sqlasm "COPY (SELECT a, sum(v) AS total FROM 'ints.parquet' GROUP BY a) TO 'totals.csv'"
 //! sqlasm "CREATE VIEW few AS SELECT * FROM 'ints.parquet' WHERE a < 500000; SELECT sum(v) FROM few; SELECT max(v) FROM few"
 //! ```
 
-use runtime::{Cancel, Engine, GroupsFirst, Optimization, Options, QueryResult, Zone, allow_many_files, use_large_regions};
+use runtime::{Cancel, Engine, GroupsFirst, Optimization, Options, QueryResult, Zone, allow_many_files, clean_up_at_signals, use_large_regions};
 use std::{
     io::{self, BufWriter, Write},
     process::ExitCode,
@@ -14,13 +15,15 @@ use std::{
 
 const USAGE: &str = "usage: sqlasm [--timing] [--record] [--without <optimization>] [--groups-first <always or never>] [--query-memory <megabytes>] [--sample <rows>] [--time-zone <name>] <statements>
 
-There can be several statements with semicolons in between: queries, CREATE VIEW, DROP VIEW, DESCRIBE, EXPLAIN and
-EXPLAIN ANALYZE. If one of them fails, those after it don't run. Views are gone at the end.
+There can be several statements with semicolons in between: queries, COPY, CREATE VIEW, DROP VIEW, DESCRIBE, EXPLAIN
+and EXPLAIN ANALYZE. If one of them fails, those after it don't run. Views are gone at the end.
 
 Tables are paths of files, such as 'hits.parquet', 'hits_*.parquet' or 's3://bucket/hits/*.parquet'. For S3,
 it uses the same settings as AWS's own tools. Besides Parquet, it reads JSON with an object in each line
 ('.json', '.jsonl', '.ndjson'), and values with commas, semicolons, bars or tabs in between ('.csv', '.tsv').
 The first 1000 rows of these say which columns there are, and what their types are, unless there's another number.
+COPY (SELECT ...) TO 'result.csv' writes a file, also with options such as (FORMAT csv, HEADER false, DELIMITER ';',
+QUOTE '\"', NULL 'NA'). It appears once it's complete, and replaces another one with that name.
 Groups, sorting, joins and the result may take half of the machine's memory, unless there's another limit.
 Timestamps with a time zone are shown in the one of the machine, or in another one such as Europe/Warsaw.
 With --record, it says what it decided while the query ran. To see what a decision is worth, --without leaves out an
@@ -29,6 +32,7 @@ optimization as it's called there, and --groups-first says whether rows are grou
 fn main() -> ExitCode {
     use_large_regions();
     allow_many_files();
+    clean_up_at_signals();
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let timing = args.iter().position(|a| a == "--timing").map(|i| args.remove(i)).is_some();
     let mut options = Options::default();

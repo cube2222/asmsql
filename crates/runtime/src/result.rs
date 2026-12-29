@@ -48,6 +48,15 @@ impl Rows {
         Rows { columns, width, parts, pieces, _texts: texts, _constants: vec![] }
     }
 
+    /// A single row with a number.
+    pub(crate) fn of_number(number: i64) -> Self {
+        Rows::new(vec![OutputColumn { ty: Type::Int64, value: 0, present: None }], 1, vec![vec![number]], vec![])
+    }
+
+    pub(crate) fn number(&self) -> i64 {
+        self.parts[0][0]
+    }
+
     /// Some of these rows, by their position among them.
     pub(crate) fn slice(mut self, rows: Range<usize>) -> Self {
         let (wanted, mut end) = (rows.start.saturating_mul(self.width)..rows.end.saturating_mul(self.width), 0);

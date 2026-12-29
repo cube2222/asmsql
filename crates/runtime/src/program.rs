@@ -5,6 +5,7 @@ use crate::{
     Cancel, Engine, MemoryColumn, MemoryTable, Result, Rows, Table, Type,
     broken::catch,
     chosen::ChosenTable,
+    copy::{Copy, Lines},
     limit::{QueryMemory, Reservation},
     progression::ProgressionTable,
     record::in_ms,
@@ -12,7 +13,7 @@ use crate::{
     union::UnionTable,
     unnest::UnnestTable,
 };
-use compiler::{Added, Constants, Expr, ExprKind, Facts, FirstOfEach, FrontEnd, Joins, OptimizerOptions, Origin, Outcome, OutputColumn, Part, Pipelines, Plan, Planner, Schema, Side, Source, Statement, Stored, Then, Wanted, grouped, Hashing};
+use compiler::{Added, Constants, CopyTo, Expr, ExprKind, Facts, FirstOfEach, FrontEnd, Joins, Known, OptimizerOptions, Origin, Outcome, OutputColumn, Part, Pipelines, Plan, Planner, Schema, Side, Source, Statement, Stored, Then, Wanted, grouped, Hashing, seed_for_file};
 use std::{any::Any, collections::HashMap, sync::Arc, time::Instant};
 
 /// What's written down while a statement runs.
@@ -35,18 +36,34 @@ pub struct Execution<'a> {
     notes: Notes,
     /// The results that something still needs, by the numbers of their parts.
     stored: HashMap<usize, (Arc<Table>, Reservation<'a>)>,
+    /// If the rows of the statement go to a file. Then its result says how many there are.
+    copy: Option<(&'a CopyTo, &'a Copy<'a>)>,
+    /// For the [hashes](Hashing::of_part).
+    seed: u32,
 }
 
 impl<'a> Execution<'a> {
     pub fn new(engine: &'a Engine, tables: &'a [Arc<Table>], memory: &'a QueryMemory, notes: Notes) -> Self {
-        Execution { engine, tables, names: &[], memory, notes, stored: HashMap::new() }
+        Execution { engine, tables, names: &[], memory, notes, stored: HashMap::new(), copy: None, seed: 0 }
+    }
+
+    pub fn copying(self, copy: Option<(&'a CopyTo, &'a Copy<'a>)>) -> Self {
+        let seed = if copy.is_some() { seed_for_file(self.tables.iter().flat_map(|table| table.versions())) } else { 0 };
+        Execution { copy, seed, ..self }
     }
 
     /// Returns the rows of the statement, and the names of their columns.
     pub fn run(mut self, statement: &'a Statement, cancel: &Cancel) -> Result<(Rows, Vec<String>)> {
         self.names = statement.tables();
         let schemas: Vec<Schema> = self.tables.iter().map(|table| table.schema()).collect();
-        self.run_program(&|known| statement.program(&schemas, known), cancel)
+        let Some((to, copy)) = self.copy else { return self.run_program(&|known| statement.program(&schemas, known), cancel) };
+        let lines = |known: &Known| {
+            let (program, start) = to.lines(statement.program(&schemas, known)?)?;
+            copy.set_start(start);
+            Ok(program)
+        };
+        let (rows, _) = self.run_program(&lines, cancel)?;
+        Ok((rows, vec!["count".into()]))
     }
 
     pub fn run_program(mut self, front_end: &FrontEnd, cancel: &Cancel) -> Result<(Rows, Vec<String>)> {
@@ -163,9 +180,24 @@ impl<'a> Execution<'a> {
         reservation.grow_to(all.bytes())
     }
 
-    fn rows_of(&self, Part { number, plan, first_of_each, is_repeated, then, .. }: &Part, cancel: &Cancel) -> Result<Rows> {
-        let hashing = Hashing::of_part(*number, self.engine.options.groups.hash_mask);
-        let rows = self.rows(plan, hashing, matches!(then, Then::Store { unless: Some(_), .. }), cancel)?;
+    fn rows_of(&self, part: &Part, cancel: &Cancel) -> Result<Rows> {
+        let Some((_, copy)) = self.copy.filter(|_| matches!(part.then, Then::Return(_))) else { return self.collected(part, None, cancel) };
+        let lines = Lines::new(copy)?;
+        // If the part fails, it may run again in another way. Aggregates do that if a sum needs more than 64 bits.
+        let can_fail = || part.plan.operators().iter().any(|operator| matches!(operator, Plan::Aggregate { .. })) || part.plan.exprs().iter().any(|expr| expr.is_fallible());
+        let goes_on = copy.can_start_again() || !can_fail();
+        let rows = self.collected(part, Some(&lines).filter(|_| goes_on), cancel)?;
+        lines.add_rows(&rows, cancel)?;
+        let count = lines.finish()?;
+        cancel.note(|| format!("wrote {} row{}", grouped(count), if count == 1 { "" } else { "s" }));
+        Ok(Rows::of_number(count as i64))
+    }
+
+    /// With `to`, there are none if they can go to the file while the part runs.
+    fn collected(&self, Part { number, plan, first_of_each, is_repeated, then, .. }: &Part, to: Option<&Lines>, cancel: &Cancel) -> Result<Rows> {
+        let hashing = Hashing::of_part(*number, self.seed, self.engine.options.groups.hash_mask);
+        let to = to.filter(|_| first_of_each.is_none() && !is_repeated);
+        let rows = self.rows(plan, hashing, matches!(then, Then::Store { unless: Some(_), .. }), to, cancel)?;
         Ok(match *first_of_each {
             Some(FirstOfEach { columns, offset, rows: most }) => rows.first_of_each(columns, offset, most),
             None if *is_repeated => rows.repeated(),
@@ -175,18 +207,18 @@ impl<'a> Execution<'a> {
 
     /// Runs a plan that only reads tables and stored results. With `only_if_few`, nobody needs the rows if there are as many as its limit allows. If that's clear
     /// before, this returns [`Error::TooMany`](crate::Error::TooMany).
-    fn rows(&self, plan: &Plan, hashing: Hashing, only_if_few: bool, cancel: &Cancel) -> Result<Rows> {
+    fn rows(&self, plan: &Plan, hashing: Hashing, only_if_few: bool, to: Option<&Lines>, cancel: &Cancel) -> Result<Rows> {
         let (engine, memory) = (self.engine, self.memory);
         Ok(match plan.source() {
             Plan::Scan { origin: Origin::Union { sides, .. }, .. } => {
                 let tables: Vec<Arc<Table>> = sides.iter().map(|side| self.table(&side.origin, &side.facts)).collect();
-                engine.run_tables(&tables, &Pipelines::over_sides(plan, sides, hashing)?, memory, cancel)?
+                engine.run_tables(&tables, &Pipelines::over_sides(plan, sides, hashing)?, to.map(|to| to as _), memory, cancel)?
             }
             Plan::Scan { origin: origin @ Origin::Unnested(_), facts } => {
                 let table = self.table(origin, facts);
                 let mut plan = plan.clone();
                 plan.tables_mut().into_iter().for_each(|(_, facts)| *facts = table.facts());
-                engine.run_table(&table, &Pipelines::new(&plan, hashing)?, memory, cancel)?
+                engine.run_table(&table, &Pipelines::new(&plan, hashing)?, to.map(|to| to as _), memory, cancel)?
             }
             Plan::Scan { origin, facts } => {
                 let table = self.table(origin, facts);
@@ -195,11 +227,11 @@ impl<'a> Execution<'a> {
                     None => {
                         let mut pipelines = Pipelines::new(plan, hashing)?;
                         pipelines.scan.only_if_few = only_if_few;
-                        engine.run_table(&table, &pipelines, memory, cancel)?
+                        engine.run_table(&table, &pipelines, to.map(|to| to as _), memory, cancel)?
                     }
                 }
             }
-            _ => self.joined_rows(plan, hashing, cancel)?,
+            _ => self.joined_rows(plan, hashing, to, cancel)?,
         })
     }
 
@@ -215,18 +247,21 @@ impl<'a> Execution<'a> {
         plan.tables_mut().into_iter().map(table).unzip()
     }
 
-    fn joined_rows(&self, plan: &Plan, hashing: Hashing, cancel: &Cancel) -> Result<Rows> {
+    fn joined_rows(&self, plan: &Plan, hashing: Hashing, to: Option<&Lines>, cancel: &Cancel) -> Result<Rows> {
         let (engine, memory) = (self.engine, self.memory);
         let mut plan = plan.clone();
         let (tables, names) = self.tables_of(&mut plan);
         let joins = |filters_early: bool| Joins::new(&plan, hashing, filters_early).map(|joins| joins.expect("it has a join"));
         let first = joins(engine.options.joins.filters_early)?;
         if !first.filters_early || first.tables.iter().all(|table| table.then.is_empty()) {
-            return engine.run_joins(&tables, &names, &first, memory, cancel);
+            return engine.run_joins(&tables, &names, &first, to.map(|to| to as _), memory, cancel);
         }
         // Its error must not stop the second try, which decides whether the row with it matters.
-        match engine.run_joins(&tables, &names, &first, memory, &cancel.inner()) {
-            Err(crate::Error::Compiler(error)) if error.is_about_row() => engine.run_joins(&tables, &names, &joins(false)?, memory, cancel),
+        match engine.run_joins(&tables, &names, &first, to.map(|to| to as _), memory, &cancel.inner()) {
+            Err(crate::Error::Compiler(error)) if error.is_about_row() => {
+                to.map_or(Ok(()), Lines::start_again)?;
+                engine.run_joins(&tables, &names, &joins(false)?, to.map(|to| to as _), memory, cancel)
+            }
             rows => rows,
         }
     }
@@ -310,6 +345,15 @@ impl Table {
             Table::Parquet(table) => Source { is_repeatable: table.is_repeatable(), ..source },
             Table::Lines(table) => Source { is_repeatable: table.is_repeatable(), ..source },
             Table::Union(_) | Table::Unnest(_) | Table::Chosen(_) | Table::Progression(_) => unreachable!("only queries have these"),
+        }
+    }
+
+    /// The [versions](crate::Storage::version) of its files.
+    fn versions(&self) -> Vec<Vec<u8>> {
+        match self {
+            Table::Parquet(table) => table.files().map(|file| file.version()).collect(),
+            Table::Lines(table) => table.files().map(|file| file.version()).collect(),
+            _ => vec![],
         }
     }
 }

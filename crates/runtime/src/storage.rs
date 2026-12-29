@@ -8,7 +8,7 @@ use std::{
     future::Future,
     io,
     ops::{Deref, Range},
-    os::{fd::AsRawFd, unix::fs::FileExt},
+    os::{fd::AsRawFd, unix::fs::{FileExt, MetadataExt}},
     path::Path,
     pin::Pin,
     ptr::null_mut,
@@ -31,6 +31,11 @@ pub trait Storage: Send + Sync {
     /// Whether it can be read several times, and always has the same bytes. If not, its table is only read once after it was opened.
     fn is_repeatable(&self) -> bool {
         true
+    }
+
+    /// Any bytes that are probably different once the file has changed. Only after asking for its size or its end.
+    fn version(&self) -> Vec<u8> {
+        vec![]
     }
 
     /// How much to read from the end at first, before it's known how long the footer is. If every read
@@ -107,6 +112,11 @@ impl InMemory {
 impl Storage for InMemory {
     fn name(&self) -> String {
         self.name.clone()
+    }
+
+    fn version(&self) -> Vec<u8> {
+        let end = &self.bytes[self.len.saturating_sub(4096)..self.len];
+        [&self.len.to_le_bytes(), end].concat()
     }
 
     fn read_end(&self, len: usize) -> BoxFuture<io::Result<End>> {
@@ -208,6 +218,10 @@ impl LocalFile {
 impl Storage for LocalFile {
     fn name(&self) -> String {
         self.name.clone()
+    }
+
+    fn version(&self) -> Vec<u8> {
+        self.file.metadata().map_or(vec![], |file| [file.len(), file.mtime() as u64, file.mtime_nsec() as u64].map(u64::to_le_bytes).concat())
     }
 
     fn read_end(&self, len: usize) -> BoxFuture<io::Result<End>> {

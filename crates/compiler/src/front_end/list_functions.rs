@@ -2,7 +2,7 @@
 //! What looks into a list, or makes one, is in [`lists`].
 
 use super::{
-    expression::{Scope, constant_text, expression, is_null, whole_number},
+    expression::{Scope, constant_text, exact, is_null, whole_number},
     intervals,
     lists::{self, values_of},
     structs,
@@ -23,16 +23,20 @@ pub fn function(expr: &ast::Expr, name: &str, arguments: &[ast::Expr], scope: &m
         _ => name.strip_prefix("list_").or_else(|| name.strip_prefix("array_"))?,
     };
     let mut list = |number: usize| list(expr, &arguments[number], scope);
-    let of_one = |function: &dyn Fn(Expr) -> Result<Expr>, list: Result<Expr>| list.and_then(function);
+    // These return some of the values, or a list of them.
+    let has_values = ["reverse", "distinct", "sort", "reverse_sort", "flatten", "slice", "extract", "element", "pop_back", "pop_front", "min", "max", "first", "last", "any_value", "mode"];
+    let of_one = |short: &str, list: Result<Expr>, function: &dyn Fn(Expr) -> Result<Expr>| list.and_then(|list| {
+        if has_values.contains(&short) { of_same(list, function) } else { function(list.without_small()) }
+    });
     Some(match (short, arguments.len()) {
-        ("reverse", 1) => of_one(&|list| Ok(of_list(ListKind::Turned, list)), list(0)),
-        ("distinct", 1) => of_one(&distinct, list(0)),
-        ("unique", 1) => of_one(&|list| Ok(lists::length(distinct(list)?)), list(0)),
+        ("reverse", 1) => of_one(short, list(0), &|list| Ok(of_list(ListKind::Turned, list))),
+        ("distinct", 1) => of_one(short, list(0), &distinct),
+        ("unique", 1) => of_one(short, list(0), &|list| Ok(lists::length(distinct(list)?))),
         ("sort" | "reverse_sort" | "grade_up", 1..=3) => {
             let order = order(expr, short, &arguments[1..]);
-            list(0).and_then(|list| sorted(expr, list, order?))
+            order.and_then(|order| of_one(short, list(0), &|list| sorted(expr, list, order)))
         }
-        ("flatten", 1) => of_one(&|list| flat(expr, list), list(0)),
+        ("flatten", 1) => of_one(short, list(0), &|list| flat(expr, list)),
         ("has_any" | "has_all" | "intersect", 2) => list(0).and_then(|first| common(expr, short, first, list(1)?)),
         ("zip", 1..) => {
             let is_cut = if let ast::Expr::Value(ast::ValueWithSpan { value: ast::Value::Boolean(is_cut), .. }) = &arguments[arguments.len() - 1] { Some(*is_cut) } else { None };
@@ -45,28 +49,51 @@ pub fn function(expr: &ast::Expr, name: &str, arguments: &[ast::Expr], scope: &m
             Ok(of_row(ListRow::Slice, list, vec![from?, to?]))
         }),
         ("extract" | "element", 2) => list(0).and_then(|list| Ok(lists::item(list, whole_number(expr, &arguments[1], scope)?))),
-        ("pop_back" | "pop_front", 1) => of_one(&|list| {
+        ("pop_back" | "pop_front", 1) => of_one(short, list(0), &|list| {
             let [from, to] = if short == "pop_back" { [1, -2] } else { [2, i64::MAX] };
             Ok(of_list(ListKind::Slice(from, to), list))
-        }, list(0)),
+        }),
         ("aggregate" | "aggr", 2..) => {
             let Some(name) = constant_text(&arguments[1]) else { return Some(unsupported(format!("`{expr}`, because the name of the aggregate isn't a constant"))) };
-            list(0).and_then(|list| aggregate(expr, &name.to_lowercase(), list, &arguments[2..])).and_then(|result| result.map_or_else(|| unsupported(expr), Ok))
+            let name = name.to_lowercase();
+            of_one(&name, list(0), &|list| aggregate(expr, &name, list, &arguments[2..])?.map_or_else(|| unsupported(expr), Ok))
         }
-        (_, 2) if let Some((function, is_rest)) = of_vectors(short) => list(0).and_then(|first| vectors(expr, function, is_rest, [first, list(1)?])),
-        (_, 1..) => return list(0).and_then(|list| aggregate(expr, short, list, &arguments[1..])).transpose(),
+        (_, 2) if let Some((function, is_rest)) = of_vectors(short) => list(0).and_then(|first| vectors(expr, function, is_rest, [first, list(1)?].map(Expr::without_small))),
+        (_, 1..) => {
+            let mut is_known = true;
+            let result = list(0).and_then(|list| {
+                let mut of = |list: Expr| {
+                    let result = aggregate(expr, short, list, &arguments[1..])?;
+                    is_known = result.is_some();
+                    Ok(result.unwrap_or(Expr::null(Type::Boolean)))
+                };
+                if has_values.contains(&short) { of_same(list, of) } else { of(list.without_small()) }
+            });
+            return is_known.then_some(result);
+        }
         _ => return None,
     })
 }
 
 /// An argument that has to be a list. A null that has no type is one as well.
 pub fn list(expr: &ast::Expr, value: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
-    let value = expression(value, scope)?;
+    let value = exact(value, scope)?;
     match values_of(value.ty) {
         Some(_) => Ok(value),
         None if types::is_null(&value) => Ok(Expr::null(Type::list(Type::Int32))),
         None => unsupported(format!("`{expr}` with {} instead of a list", value.ty)),
     }
+}
+
+/// Does something with a list that returns some of its values, which still have the same type then.
+fn of_same(list: Expr, function: impl FnOnce(Expr) -> Result<Expr>) -> Result<Expr> {
+    let types = [Some(list.ty), values_of(list.ty)];
+    let result = function(list.without_small())?;
+    let same = types.into_iter().flatten().find(|ty| ty.without_small() == result.ty);
+    Ok(match same {
+        Some(ty) => result.with_small(ty),
+        None => result,
+    })
 }
 
 /// For a list of structs, that's only possible if it does the same with each part.
@@ -186,6 +213,13 @@ pub fn flat(expr: &ast::Expr, list: Expr) -> Result<Expr> {
 
 fn common(expr: &ast::Expr, name: &str, first: Expr, second: Expr) -> Result<Expr> {
     let both = types::alternatives(vec![Some(first), Some(second)])?;
+    let ty = both[0].ty;
+    if ty != ty.without_small() {
+        let mut both = both.into_iter().map(Expr::without_small);
+        let (Some(first), Some(second)) = (both.next(), both.next()) else { return unsupported(expr) };
+        let result = common(expr, name, first, second)?;
+        return Ok(if name == "intersect" { result.with_small(ty) } else { result });
+    }
     if both[0].is_composite() {
         let of = values_of(both[0].ty).expect("it's a list");
         let mut both = both.into_iter().map(packed);
@@ -222,7 +256,7 @@ fn zipped(expr: &ast::Expr, lists: Vec<Expr>, is_cut: bool) -> Result<Expr> {
 fn resized(expr: &ast::Expr, list: Expr, count: &ast::Expr, fill: Option<&ast::Expr>, scope: &mut dyn Scope) -> Result<Expr> {
     let count = whole_number(expr, count, scope)?;
     let list = match fill.filter(|fill| !is_null(fill)) {
-        Some(fill) => lists::with_value(list, expression(fill, scope)?, false)?,
+        Some(fill) => lists::with_value(list, exact(fill, scope)?, false)?,
         None => list,
     };
     Ok(of_row(ListRow::Resize { fills: fill.is_some_and(|fill| !is_null(fill)) }, list, vec![count]))

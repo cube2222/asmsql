@@ -193,8 +193,7 @@ impl Levels {
 
 impl Flat {
     fn new(leaf: &Leaf, pieces: &[(&Piece, Range<usize>)], rows: usize) -> Flat {
-        let ty = leaf.ty;
-        let physical = Physical::of(ty);
+        let (ty, physical) = (leaf.ty.without_small(), Physical::of(leaf.ty));
         let column = Column::gather(pieces, leaf.column);
         let structs: Vec<Column> = leaf.around.iter().filter_map(|around| if let Around::Struct(column) = around { Some(Column::gather(pieces, *column)) } else { None }).collect();
         let lists = leaf.around.len() - structs.len();
@@ -363,6 +362,9 @@ impl Flat {
                 hybrid::encode(&codes[range], width, out);
             }
             (Encoding::Differences, Values::Small(numbers)) => delta::encode(&numbers[range], out),
+            (Encoding::Differences, Values::Long(numbers)) if self.physical == Physical::UInt32 => {
+                delta::encode(&numbers[range].iter().map(|number| *number as u32 as i32).collect::<Vec<_>>(), out);
+            }
             (Encoding::Differences, Values::Long(numbers)) if self.physical == Physical::UInt64 => {
                 delta::encode(&numbers[range].iter().map(|number| unsigned(*number) as i64).collect::<Vec<_>>(), out);
             }
@@ -383,7 +385,7 @@ impl Flat {
         let usual = if dictionary.is_some() { Encoding::Dictionary } else { Encoding::Plain };
         let other = match (self.physical, usual) {
             _ if !options.has_new_encodings || self.values.len() == 0 => return usual,
-            (Physical::Int32 | Physical::Int64 | Physical::UInt64, _) => Encoding::Differences,
+            (Physical::Int32 | Physical::Int64 | Physical::UInt32 | Physical::UInt64, _) => Encoding::Differences,
             (Physical::Float | Physical::Double, Encoding::Plain) => Encoding::Split,
             (Physical::Bytes, Encoding::Plain) => Encoding::Lengths,
             _ => return usual,
@@ -504,6 +506,7 @@ fn plain(values: &Values, range: Range<usize>, physical: Physical, out: &mut Vec
             out.extend(numbers[range].chunks(8).map(|bits| bits.iter().rev().fold(0, |byte, bit| byte << 1 | *bit as u8)));
         }
         Values::Small(numbers) => out.extend_from_slice(bytes_of(&numbers[range])),
+        Values::Long(numbers) if physical == Physical::UInt32 => out.extend(numbers[range].iter().flat_map(|number| (*number as u32).to_le_bytes())),
         Values::Long(numbers) if physical == Physical::UInt64 => out.extend(numbers[range].iter().flat_map(|number| unsigned(*number).to_le_bytes())),
         Values::Long(numbers) => out.extend_from_slice(bytes_of(&numbers[range])),
         Values::Bytes(texts) => {

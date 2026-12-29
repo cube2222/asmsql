@@ -55,6 +55,7 @@ Agents only edit this section. A new rule replaces an old one where possible.
 - Up to four subagents that build code work at the same time, one for each job that `scripts/heavy.sh` allows. With more, they mostly wait for each other. Agents that only read and write documents don't count. Agents that would change the same files run one after the other.
 - Within one folder, only run one cargo command at a time, and don't change code meanwhile. A second one would only wait for the first.
 - Subagents never change a commit that they've passed on, and never push.
+- All workspaces share one history, so changing or moving a commit also moves the work of others that's on top of it. Before a `jj rebase`, look at what's there with `jj log -r 'descendants(<commit>)'`, and never use `jj new -A`.
 - A wrong estimate may make a query slower, but never its result wrong. And no optimization may make a query fail that would work as it's written.
 - If code only runs from a certain size on, that size is an option, so that tests with small tables get there.
 - When you try a query by hand, consider adding it to the end-to-end suite.

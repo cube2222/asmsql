@@ -225,6 +225,21 @@ impl Expr {
         matches!(self.kind, ExprKind::Composite(_))
     }
 
+    /// The same value with a [larger type](Type::without_small) for small numbers. That's all that most functions know.
+    pub fn without_small(self) -> Expr {
+        let ty = self.ty.without_small();
+        if ty == self.ty {
+            return self;
+        }
+        let mut parts = self.stored();
+        if ty.is_composite() { Expr { ty, kind: ExprKind::Composite(parts) } } else { parts.swap_remove(0) }
+    }
+
+    /// The other way round, for a type whose larger one this has.
+    pub fn with_small(self, ty: Type) -> Expr {
+        if ty == self.ty { self } else { Expr { ty, kind: ExprKind::Composite(self.stored()) } }
+    }
+
     /// Both values have the same type.
     pub fn case(condition: Expr, then: Expr, otherwise: Expr) -> Expr {
         if then.is_composite() {

@@ -298,7 +298,6 @@ SYNTAX = {
 # Where we differ on purpose, or where it's known what's missing: what the difference and the question look like, and why.
 CLARIFICATIONS, CHOICES = "docs/clarifications.md", "docs/workdocs/choices-to-review.md"
 ON_PURPOSE = [
-    ("another type|an error in all others", r"SMALLINT", f"`SMALLINT` becomes `INTEGER`, so nothing overflows below that. {CHOICES}"),
     ("an error in all others", r"^SELECT a\.k FROM .* JOIN .* CAST\(a\.s|10 % x", f"An error in a row that the result doesn't need may disappear. {CLARIFICATIONS}#errors"),
     ("not supported here", r"^regexp_replace\(CAST\(NULL.*\\2\\1", f"A constant regular expression that's broken is always an error. {CLARIFICATIONS}#choices-that-kuba-doesnt-oppose"),
     ("with columns", r"AS DATE\) [+-] INTERVAL", "A date plus days is a date, but an interval from a column could also have hours, so it's a timestamp. docs/sql-semantics.md#dates-and-timestamps"),

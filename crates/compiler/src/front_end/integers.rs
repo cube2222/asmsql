@@ -1,44 +1,63 @@
 //! Whole numbers: types that are stored as larger ones, and what's about single bits.
 
 use super::{types::{self, compare, constant, is_null, unless}, unsigned, unsupported};
-use crate::{Arithmetic, Bounds, Comparison, Expr, NumberForm, Result, Type};
+use crate::{Arithmetic, Comparison, Expr, NumberForm, Result, SmallInt, Type};
 use sqlparser::ast::DataType;
 
-/// A type for which we use a larger one. A cast makes sure that a number fits, but calculating with it can have any result that the larger one allows.
-pub struct Small {
-    name: &'static str,
-    pub stored: Type,
-    limits: Bounds,
-}
-
 /// If it's one of these.
-pub fn small(ty: &DataType) -> Option<Small> {
-    let (name, stored, min, max) = match &ty.to_string().to_uppercase()[..] {
-        "TINYINT" | "INT1" => ("TINYINT", Type::Int32, i8::MIN as i64, i8::MAX as i64),
-        "SMALLINT" | "INT2" | "INT16" | "SHORT" => ("SMALLINT", Type::Int32, i16::MIN as i64, i16::MAX as i64),
-        "UTINYINT" | "UINT8" | "TINYINT UNSIGNED" => ("UTINYINT", Type::Int32, 0, u8::MAX as i64),
-        "USMALLINT" | "UINT16" | "SMALLINT UNSIGNED" => ("USMALLINT", Type::Int32, 0, u16::MAX as i64),
-        "UINTEGER" | "UINT32" | "INTEGER UNSIGNED" | "INT UNSIGNED" => ("UINTEGER", Type::Int64, 0, u32::MAX as i64),
+pub fn small(ty: &DataType) -> Option<SmallInt> {
+    Some(match &ty.to_string().to_uppercase()[..] {
+        "TINYINT" | "INT1" => SmallInt::Int8,
+        "SMALLINT" | "INT2" | "INT16" | "SHORT" => SmallInt::Int16,
+        "UTINYINT" | "UINT8" | "TINYINT UNSIGNED" => SmallInt::UInt8,
+        "USMALLINT" | "UINT16" | "SMALLINT UNSIGNED" => SmallInt::UInt16,
+        "UINTEGER" | "UINT32" | "INTEGER UNSIGNED" | "INT UNSIGNED" => SmallInt::UInt32,
         _ => return None,
-    };
-    Some(Small { name, stored, limits: Bounds::new(min, max) })
+    })
 }
 
-impl Small {
-    pub fn cast(&self, value: Expr) -> Result<Expr> {
-        let number = types::cast(value, self.stored)?;
-        unless(self.is_outside(&number)?, &format!("a number doesn't fit in {}", self.name), number)
-    }
+/// A whole number of the type that stands for a small one, as that one. If it doesn't fit, that's an error, or null without one.
+fn fitted(number: Expr, to: SmallInt, error: Option<&str>) -> Result<Expr> {
+    let is_beyond = |op, limit: i64| compare(op, number.clone(), Expr::constant(limit, to.stored()));
+    let is_outside = types::or(is_beyond(Comparison::Lt, to.limits().min)?, is_beyond(Comparison::Gt, to.limits().max)?);
+    let number = match error {
+        Some(error) => unless(is_outside, error, number)?,
+        None => Expr::case_if_needed(is_outside, Expr::null(to.stored()), number),
+    };
+    Ok(number.with_small(Type::Small(to)))
+}
 
-    /// The same, but null for what can't be converted.
-    pub fn try_cast(&self, value: Expr) -> Result<Expr> {
-        let number = types::try_cast(value, self.stored)?;
-        Ok(Expr::case_if_needed(self.is_outside(&number)?, Expr::null(self.stored), number))
+/// A cast to a small number. If the value is one with a smaller range, it always fits.
+pub fn cast(value: Expr, to: SmallInt, or_null: bool) -> Result<Expr> {
+    if let Type::Small(from) = value.ty && from.stored() == to.stored() && from.limits().min >= to.limits().min && from.limits().max <= to.limits().max {
+        return Ok(value.without_small().with_small(Type::Small(to)));
     }
+    let value = value.without_small();
+    if or_null { fitted(types::try_cast(value, to.stored())?, to, None) } else { fitted(types::cast(value, to.stored())?, to, Some(&format!("a number doesn't fit in {to}"))) }
+}
 
-    fn is_outside(&self, number: &Expr) -> Result<Expr> {
-        let is_beyond = |op, limit: i64| compare(op, number.clone(), Expr::constant(limit, self.stored));
-        Ok(types::or(is_beyond(Comparison::Lt, self.limits.min)?, is_beyond(Comparison::Gt, self.limits.max)?))
+/// The smallest type that has all values of both.
+pub fn common(left: SmallInt, right: SmallInt) -> Type {
+    let holds = |ty: &SmallInt| [left, right].iter().all(|side| side.limits().min >= ty.limits().min && side.limits().max <= ty.limits().max);
+    match [SmallInt::Int8, SmallInt::UInt8, SmallInt::Int16, SmallInt::UInt16, SmallInt::UInt32].into_iter().find(holds) {
+        Some(small) => Type::Small(small),
+        None if [left, right].contains(&SmallInt::UInt32) => Type::Int64,
+        None => Type::Int32,
+    }
+}
+
+/// Calculates something with small numbers. If all of them have a sign, the result is one as well, and it's an error if it doesn't fit. All three others do that for two
+/// `SMALLINT`. Next to anything else, and without a sign, a small number is a larger one.
+pub fn calculated<const N: usize>(sides: [Expr; N], calculate: impl FnOnce([Expr; N]) -> Result<Expr>) -> Result<Expr> {
+    let small = |side: &Expr| if let Type::Small(small) = side.ty { Some(small).filter(|small| small.is_signed()) } else { None };
+    let to = sides.iter().map(small).collect::<Option<Vec<_>>>().and_then(|all| all.into_iter().max_by_key(|small| small.limits().max));
+    let result = calculate(sides.map(Expr::without_small))?;
+    match to {
+        Some(to) if types::is_number(result.ty) => {
+            let error = format!("a result doesn't fit in {to}. It has more room if one of the numbers is cast to INTEGER");
+            fitted(types::cast(result, to.stored())?, to, Some(&error))
+        }
+        _ => Ok(result),
     }
 }
 
@@ -49,6 +68,12 @@ pub fn is_unsigned(ty: &DataType) -> bool {
 
 /// `&`, `|`, `xor`, `<<` or `>>`.
 pub fn of_bits(op: Arithmetic, left: Expr, right: Expr) -> Result<Expr> {
+    // A null doesn't say anything about the type.
+    let [left, right] = [left, right].map(|side| if is_null(&side) { side.without_small() } else { side });
+    let is_small = |side: &Expr| matches!(side.ty, Type::Small(_));
+    if is_small(&left) || is_small(&right) {
+        return calculated([left, right], |[left, right]| of_bits(op, left, right));
+    }
     check([&left, &right])?;
     let is_shift = matches!(op, Arithmetic::ShiftLeft | Arithmetic::ShiftRight);
     let right = if is_shift && right.ty == Type::UInt64 { types::cast(right, Type::Int64)? } else { right };
@@ -73,6 +98,9 @@ pub fn of_bits(op: Arithmetic, left: Expr, right: Expr) -> Result<Expr> {
 
 /// `~`
 pub fn flipped(value: Expr) -> Result<Expr> {
+    if let Type::Small(_) = value.ty {
+        return calculated([value], |[value]| flipped(value));
+    }
     check([&value])?;
     if value.ty == Type::UInt64 {
         return Ok(unsigned::flipped(value));
@@ -83,6 +111,12 @@ pub fn flipped(value: Expr) -> Result<Expr> {
 
 /// `bit_count`. A negative number has as many bits as its type.
 pub fn count_bits(value: Expr) -> Result<Expr> {
+    if let Type::Small(small) = value.ty && small.is_signed() {
+        // A negative one only has as many as its own type.
+        let all = 2 * small.limits().max + 1;
+        return count_bits(types::calculation(Arithmetic::And, types::converted(value.without_small(), Type::Int64), types::long(all), Type::Int64));
+    }
+    let value = value.without_small();
     check([&value])?;
     let bits = match value.ty {
         Type::Int32 => types::calculation(Arithmetic::And, value, types::long(u32::MAX as i64), Type::Int64),

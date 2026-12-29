@@ -87,8 +87,54 @@ pub enum Type {
     LargeDecimal { digits: u8, scale: u8 },
     /// Values of another type. See [`text::list`](crate::text::list) for how they are stored. Equal types share the same address.
     List(&'static Type),
+    /// A smaller whole number. Only the front end and results know about these. Everything else has a larger type in its place, as for a struct with a single field.
+    Small(SmallInt),
     /// Several values with names. Nothing is stored like this: a value is an [`ExprKind::Struct`](crate::ExprKind::Struct) while planning, and queries have a column for each part.
     Struct(&'static StructFields),
+}
+
+/// Whole numbers for which 32 bits are more than enough, or with 32 bits and no sign.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SmallInt {
+    Int8,
+    Int16,
+    UInt8,
+    UInt16,
+    UInt32,
+}
+
+impl SmallInt {
+    pub fn is_signed(self) -> bool {
+        matches!(self, SmallInt::Int8 | SmallInt::Int16)
+    }
+
+    /// The type that stands for it.
+    pub fn stored(self) -> Type {
+        if self == SmallInt::UInt32 { Type::Int64 } else { Type::Int32 }
+    }
+
+    pub fn limits(self) -> Bounds {
+        match self {
+            SmallInt::Int8 => Bounds::new(i8::MIN as i64, i8::MAX as i64),
+            SmallInt::Int16 => Bounds::new(i16::MIN as i64, i16::MAX as i64),
+            SmallInt::UInt8 => Bounds::new(0, u8::MAX as i64),
+            SmallInt::UInt16 => Bounds::new(0, u16::MAX as i64),
+            SmallInt::UInt32 => Bounds::new(0, u32::MAX as i64),
+        }
+    }
+}
+
+/// As in SQL.
+impl fmt::Display for SmallInt {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(match self {
+            SmallInt::Int8 => "TINYINT",
+            SmallInt::Int16 => "SMALLINT",
+            SmallInt::UInt8 => "UTINYINT",
+            SmallInt::UInt16 => "USMALLINT",
+            SmallInt::UInt32 => "UINTEGER",
+        })
+    }
 }
 
 /// What a struct has.
@@ -141,6 +187,7 @@ impl Type {
             Type::Int64 | Type::UInt64 | Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_) | Type::Time | Type::TimeNs | Type::Decimal { .. } | Type::Float64 => ColumnType::Int64,
             Type::Interval(kind) if kind != IntervalKind::Parts => ColumnType::Int64,
             Type::Text | Type::Json | Type::List(_) | Type::Interval(_) | Type::LargeDecimal { .. } => ColumnType::Text,
+            Type::Small(_) => unreachable!("another type stands for it"),
             Type::Struct(_) => unreachable!("a struct is several values"),
         }
     }
@@ -167,6 +214,7 @@ impl Type {
         match self {
             Type::Struct(fields) => [Type::Boolean].into_iter().chain(fields.fields.iter().flat_map(|(_, ty)| ty.stored_types())).collect(),
             Type::List(of) if of.is_composite() => of.stored_types().into_iter().map(Type::list).collect(),
+            Type::Small(small) => vec![small.stored()],
             _ => vec![self],
         }
     }
@@ -186,12 +234,22 @@ impl Type {
         }
     }
 
-    /// Whether that can be several ones, because it has a struct in it.
+    /// Whether that's something else than the type itself, because it has a struct or a small number in it.
     pub fn is_composite(self) -> bool {
         match self {
-            Type::Struct(_) => true,
+            Type::Struct(_) | Type::Small(_) => true,
             Type::List(of) => of.is_composite(),
             _ => false,
+        }
+    }
+
+    /// The same with larger types for small numbers, also in lists and structs.
+    pub fn without_small(self) -> Type {
+        match self {
+            Type::Small(small) => small.stored(),
+            Type::List(of) => Type::list(of.without_small()),
+            Type::Struct(of) => Type::of_fields(StructFields { fields: of.fields.iter().map(|(name, ty)| (name.clone(), ty.without_small())).collect(), unsupported: of.unsupported.clone() }),
+            _ => self,
         }
     }
 
@@ -327,6 +385,7 @@ impl fmt::Display for Type {
             Type::Text => write!(f, "VARCHAR"),
             Type::Json => write!(f, "JSON"),
             Type::List(of) => write!(f, "{of}[]"),
+            Type::Small(small) => write!(f, "{small}"),
             Type::Struct(fields) => f.write_str(&fields.written(&|ty| ty.to_string())),
         }
     }

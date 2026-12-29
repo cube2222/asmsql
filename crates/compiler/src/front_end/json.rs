@@ -1,6 +1,6 @@
 //! JSON in SQL: getting values out of it, such as with `n->'x'`, `n->>'$.x.y'`, `n.x` and `n['x']`, comparing them, and functions.
 
-use super::{expression::{Scope, constant_text, expression, integer, one_of_constants, string}, lists, making_json, structs, types, unsupported};
+use super::{expression::{Scope, constant_text, exact, expression, integer, one_of_constants, string}, lists, making_json, structs, types, unsupported};
 use crate::{
     Comparison, Error, Expr, ExprKind, JsonFunction, Result, TextFunction, Type,
     json_values::{self, Contains, Filter, Form, Step, path, position, string::simple},
@@ -52,7 +52,7 @@ pub fn fields(expr: &ast::Expr, root: &ast::Expr, chain: &[AccessExpr], scope: &
         root => (root.clone(), chain),
     };
     // The first ones can look into lists and structs, whose values can be JSON.
-    let (mut value, mut chain) = (expression(&root, scope)?, chain);
+    let (mut value, mut chain) = (exact(&root, scope)?, chain);
     while let Some((part, rest)) = chain.split_first() {
         value = match (value.ty, part) {
             (Type::List(_), AccessExpr::Subscript(part)) => lists::part(expr, value, part, scope)?,

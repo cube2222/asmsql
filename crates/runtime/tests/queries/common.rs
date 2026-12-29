@@ -766,7 +766,7 @@ pub fn sql_type(ty: Type) -> String {
         Type::Text => "VARCHAR".into(),
         Type::Json => "JSON".into(),
         Type::List(of) => format!("{}[]", sql_type(*of)),
-        Type::Struct(_) => ty.name(),
+        Type::Struct(_) | Type::Small(_) => ty.name(),
     }
 }
 

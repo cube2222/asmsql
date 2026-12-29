@@ -47,7 +47,7 @@ mod windows;
 mod zones;
 
 use crate::{Comparison, Error, Expr, ExprKind, FirstOfEach, FirstOfKeys, JoinTree, Origin, Plan, Query, Result, SortKey, Type, UnsupportedColumn, WindowFunction, WindowValue};
-use expression::{AliasScope, GroupScope, NoColumns, Scope, expression, integer, passes, with_results};
+use expression::{AliasScope, GroupScope, NoColumns, Scope, exact, expression, integer, passes, with_results};
 use sqlparser::ast::{self, SelectItem, SetExpr, Visit, Visitor};
 pub use copy::{Compression, CopyFormat, CopyTo, CsvOptions, ParquetOptions, PartitionBy};
 pub use depth::{DEEPEST, with_levels};
@@ -300,7 +300,7 @@ impl<'a> Clauses<'a> {
             }
             let mut keys = Keys::new(&self.group_by, stars, |key| {
                 let key = if self.group_by.is_all { key } else { self.grouped_by(key, &table)? };
-                Ok((table.with_places(key), expression(key, &mut table)?))
+                Ok((table.with_places(key), exact(key, &mut table)?))
             })?;
             let own: Vec<Expr> = own.into_iter().map(|key| keys.carry(key)).collect();
             let mut groups = GroupScope { table, keys, aggregates: vec![], known: HashMap::new(), level: None };
@@ -621,6 +621,7 @@ fn sort_keys(expr: Expr, options: &ast::OrderByOptions) -> Result<Vec<SortKey>> 
 
 /// The same where only a single value is possible.
 fn sort_key(expr: Expr, options: &ast::OrderByOptions) -> Result<SortKey> {
+    let expr = expr.without_small();
     if expr.is_composite() {
         return unsupported(format!("sorting by {} here", expr.ty));
     }
@@ -661,7 +662,7 @@ fn output(item: &SelectItem, scope: &mut dyn Scope) -> Result<Columns> {
     if let Some(columns) = unnest::columns(expr, scope)? {
         return Ok(columns);
     }
-    Ok(Columns { supported: vec![Output { expr: expression(expr, scope)?, name }], ..Columns::default() })
+    Ok(Columns { supported: vec![Output { expr: exact(expr, scope)?, name }], ..Columns::default() })
 }
 
 #[cfg(test)]

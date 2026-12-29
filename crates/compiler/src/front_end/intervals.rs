@@ -11,7 +11,7 @@
 use super::{
     changing_json,
     dates::{self, DAYS_PER_MONTH, SECONDS_PER_DAY},
-    days, expression::{Scope, expression, integer, unnamed_arguments}, json, lists,
+    days, expression::{Scope, exact, expression, integer, unnamed_arguments}, json, lists,
     subqueries::Context,
     types::{self, float, with_constant},
     unsupported,
@@ -478,10 +478,17 @@ impl Timed {
         }
     }
 
+    fn without_small(self) -> Timed {
+        match self {
+            Timed::Value(value) => Timed::Value(value.without_small()),
+            interval => interval,
+        }
+    }
+
     /// For comparing it with something.
     pub fn for_comparison(self) -> Expr {
         match self {
-            Timed::Value(value) => value,
+            Timed::Value(value) => value.without_small(),
             Timed::Interval(interval) => types::converted(interval.length(), LENGTH),
         }
     }
@@ -520,7 +527,7 @@ pub fn timed(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Timed> {
                 interval => interval,
             }),
         },
-        _ => expression(expr, scope).map(timed_value),
+        _ => exact(expr, scope).map(timed_value),
     }
 }
 
@@ -570,6 +577,7 @@ pub fn calculated(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Timed> {
                 }
                 return types::arithmetic(op, left.clone(), right.clone()).map(Timed::Value);
             }
+            let [left, right] = [left, right].map(Timed::without_small);
             combined(op, left, right)?.map_or_else(|| unsupported(expr), Ok)
         }
         _ => unreachable!("`{expr}` is never an interval"),
@@ -579,7 +587,7 @@ pub fn calculated(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Timed> {
 fn divided(expr: &ast::Expr, sides: (Timed, Timed)) -> Result<Timed> {
     match sides {
         (Timed::Value(left), Timed::Value(right)) => types::quotient(left, right).map(Timed::Value),
-        (Timed::Interval(interval), Timed::Value(count)) => interval.times(count, true).map(Timed::Interval),
+        (Timed::Interval(interval), Timed::Value(count)) => interval.times(count.without_small(), true).map(Timed::Interval),
         _ => unsupported(expr),
     }
 }

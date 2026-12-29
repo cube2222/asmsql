@@ -397,6 +397,12 @@ fn types_of_both_parts() {
     assert_eq!(values("9.5", "(SELECT max(n * x) FROM (VALUES (1000), (0)) AS e (x))"), "9.5 9500.0 9500000.0 9500000000.0");
     assert_eq!(values("NULL", "NULL"), "NULL NULL NULL NULL");
     assert_eq!(values("1", "NULL"), "1 NULL NULL NULL");
+    // A smaller type becomes the one of the first part, as in PostgreSQL. A small integer can also become a larger one.
+    assert_eq!(values("1::BIGINT", "level + 4000000000"), "1 4000000000 4000000001 4000000002");
+    assert_eq!(values("1.5::DOUBLE", "n + level"), "1.5 1.5 2.5 4.5");
+    assert_eq!(values("5", "level::SMALLINT"), "5 0 1 2");
+    assert_eq!(values("32767::SMALLINT", "n + 1"), "32767 32768 32769 32770");
+    assert_eq!(values("[1::SMALLINT]", "[n[1] + 1]"), "[1] [2] [3] [4]");
 }
 
 // ---- All rounds at once ----

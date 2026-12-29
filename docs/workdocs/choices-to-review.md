@@ -13,6 +13,7 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 - **Joins with two inequalities got slower if nearly all pairs match:** 414 instead of 234 ms of CPU time for 250M pairs, where DuckDB takes 2,387. All others that we measured got faster, by 1.5 to 640 times. Avoiding this would cost all of them something.
 - **They also take more memory while the table is built:** 695 instead of 570 MB for 5M sessions.
 - **Calculating with unsigned numbers never fails below 0:** `1::UINTEGER - 2::UINTEGER` is -1, and `~5::UINTEGER` is -6. In DuckDB, the first one is an error, and in DataFusion 4294967295. Calculations with a `UBIGINT` give a `DECIMAL(20, 0)`.
+- **Next to a constant, a `SMALLINT` becomes an `INTEGER`,** as in PostgreSQL. So `32767::SMALLINT + 1` is 32768. In DuckDB, it's an error, and in DataFusion a `BIGINT`. Two `SMALLINT` are a `SMALLINT`, and it's an error if the result doesn't fit.
 - **`1 << 31` is 2147483648,** because `<<` always returns a `BIGINT`. Bits that get lost are an error. PostgreSQL wraps around.
 - **`-8 >> 100` is -1,** as when dividing by two again and again and rounding down. The others return -8 or 0.
 - **`&`, `|`, `<<` and `>>` have the same priority,** as in PostgreSQL and DuckDB. So `1 | 2 & 4` is 0. In DataFusion, `&` comes first, and it's 1.

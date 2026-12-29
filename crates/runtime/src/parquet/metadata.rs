@@ -7,7 +7,7 @@ use crate::{
     limit::{Counted, ReadMemory},
     zstd::Around,
 };
-use compiler::{Column, Condition, Conversion, IntervalKind, KeyCondition, TextCondition, TimeUnit, float_order, intervals::IN_FILE, large::{LARGEST, to_bytes}};
+use compiler::{Column, Condition, Conversion, IntervalKind, KeyCondition, SmallInt, TextCondition, TimeUnit, float_order, intervals::IN_FILE, large::{LARGEST, to_bytes}};
 use std::ops::Range;
 
 /// What the footer says about a file.
@@ -36,6 +36,8 @@ pub enum ColumnContent {
 /// A column with values.
 pub struct Leaf {
     pub ty: Type,
+    /// The type in SQL, which can be [smaller](Type::Small).
+    pub declared: Type,
     /// Its number among all of the file.
     pub number: usize,
     pub physical: Physical,
@@ -313,8 +315,9 @@ struct SchemaElement {
 /// What a stored number stands for.
 #[derive(Clone, Copy, PartialEq)]
 enum Meaning {
-    /// Itself. Unsigned integers count as well if they are small enough to be the same.
     Itself,
+    /// Itself, but only the numbers of a smaller type.
+    Small(SmallInt),
     /// A number without a sign, with this many bits. The largest ones look like negative ones.
     Unsigned32,
     Unsigned64,
@@ -355,7 +358,11 @@ impl Meaning {
             10 => Meaning::Timestamp { unit: None, is_utc: false },
             7 => Meaning::Time { unit: Some(TimeUnit::Milliseconds) },
             8 => Meaning::Time { unit: None },
-            11 | 12 | 15..=18 => Meaning::Itself,
+            11 => Meaning::Small(SmallInt::UInt8),
+            12 => Meaning::Small(SmallInt::UInt16),
+            15 => Meaning::Small(SmallInt::Int8),
+            16 => Meaning::Small(SmallInt::Int16),
+            17 | 18 => Meaning::Itself,
             13 => Meaning::Unsigned32,
             14 => Meaning::Unsigned64,
             21 => Meaning::Interval,
@@ -456,10 +463,14 @@ impl Meaning {
                 _ => r.skip(field.kind),
             }
         }
-        match bits {
-            _ if signed || bits <= 16 => Meaning::Itself,
-            32 => Meaning::Unsigned32,
-            64 => Meaning::Unsigned64,
+        match (bits, signed) {
+            (8, true) => Meaning::Small(SmallInt::Int8),
+            (16, true) => Meaning::Small(SmallInt::Int16),
+            (8, false) => Meaning::Small(SmallInt::UInt8),
+            (16, false) => Meaning::Small(SmallInt::UInt16),
+            (_, true) | (..32, false) => Meaning::Itself,
+            (32, false) => Meaning::Unsigned32,
+            (64, false) => Meaning::Unsigned64,
             _ => Meaning::Other,
         }
     }
@@ -510,8 +521,8 @@ impl SchemaElement {
         let meaning = self.meaning()?;
         match (self.physical.ok_or(UNKNOWN)?, meaning) {
             (BOOLEAN, Meaning::Itself) => Ok(Type::Boolean),
-            (INT32, Meaning::Itself) => Ok(Type::Int32),
-            (INT64, Meaning::Itself) | (INT32, Meaning::Unsigned32) => Ok(Type::Int64),
+            (INT32, Meaning::Itself | Meaning::Small(_)) => Ok(Type::Int32),
+            (INT64, Meaning::Itself | Meaning::Small(_)) | (INT32, Meaning::Unsigned32) => Ok(Type::Int64),
             (INT64, Meaning::Unsigned64) => Ok(Type::UInt64),
             (FLOAT, Meaning::Itself) => Ok(Type::Float32),
             (DOUBLE, Meaning::Itself) => Ok(Type::Float64),
@@ -684,8 +695,14 @@ impl Leaf {
         if !nesting.lists.is_empty() && of.can_be_large() {
             return Err("which has decimals with more than 18 digits in lists");
         }
-        let ty = nesting.lists.iter().fold(of, |ty, _| Type::list(ty));
-        Ok(Leaf { ty, number, physical: element.physical_type(), conversion: element.conversion(), level: nesting.value, nesting: Some(nesting).filter(|nesting| !nesting.lists.is_empty()) })
+        // The specification rules out others for larger numbers.
+        let declared = match element.meaning()? {
+            Meaning::Small(small) if of == Type::Int32 => Type::Small(small),
+            Meaning::Unsigned32 => Type::Small(SmallInt::UInt32),
+            _ => of,
+        };
+        let [ty, declared] = [of, declared].map(|of| nesting.lists.iter().fold(of, |ty, _| Type::list(ty)));
+        Ok(Leaf { ty, declared, number, physical: element.physical_type(), conversion: element.conversion(), level: nesting.value, nesting: Some(nesting).filter(|nesting| !nesting.lists.is_empty()) })
     }
 }
 
@@ -1094,8 +1111,9 @@ mod tests {
     fn unsigned_integers() {
         // The bits, and whether it's signed, in the field for integers.
         let meaning = |bits, signed: bool| Meaning::logical(&mut Reader::new(&[0xac, 0x13, bits, if signed { 0x11 } else { 0x12 }, 0, 0]));
-        for (bits, signed) in [(8, true), (32, true), (64, true), (8, false), (16, false)] {
-            assert!(meaning(bits, signed) == Meaning::Itself, "{bits} bits");
+        assert!(meaning(32, true) == Meaning::Itself && meaning(64, true) == Meaning::Itself);
+        for (bits, signed, small) in [(8, true, SmallInt::Int8), (16, true, SmallInt::Int16), (8, false, SmallInt::UInt8), (16, false, SmallInt::UInt16)] {
+            assert!(meaning(bits, signed) == Meaning::Small(small), "{bits} bits");
         }
         // The larger half of these would become negative.
         assert!(meaning(32, false) == Meaning::Unsigned32 && meaning(64, false) == Meaning::Unsigned64);

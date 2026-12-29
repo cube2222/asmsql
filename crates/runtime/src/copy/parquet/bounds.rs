@@ -69,6 +69,7 @@ impl<'a> Bounds<'a> {
         let of_number = |number: i64| match physical {
             Physical::Boolean => vec![number as u8],
             Physical::Int32 => (number as i32).to_le_bytes().to_vec(),
+            Physical::UInt32 => (number as u32).to_le_bytes().to_vec(),
             Physical::UInt64 => unsigned(number).to_le_bytes().to_vec(),
             _ => number.to_le_bytes().to_vec(),
         };

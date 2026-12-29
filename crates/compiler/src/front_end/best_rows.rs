@@ -9,7 +9,7 @@
 //!
 //! If rows are equally good, it's the one that comes first in the table.
 
-use super::{expression::{Scope, distinct_and_order, expression, passes}, sort_keys, structs::{self, Parts}, unsupported};
+use super::{expression::{Scope, distinct_and_order, exact, expression, passes}, sort_keys, structs::{self, Parts}, unsupported};
 use crate::{BestRow, Expr, Result, SortKey};
 use sqlparser::ast::{self, FunctionArg, FunctionArgExpr};
 
@@ -48,7 +48,7 @@ pub fn value(expr: &ast::Expr, function: &ast::Function, list: &ast::FunctionArg
         (_, [value]) => (value, None),
         _ => return unsupported(format!("`{expr}`, because it needs a single value")),
     };
-    let value = expression(value, scope)?;
+    let value = exact(value, scope)?;
     let mut conditions = vec![];
     if let Some(filter) = &function.filter {
         conditions.push(passes(filter, scope)?);

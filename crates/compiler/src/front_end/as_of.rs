@@ -9,7 +9,7 @@
 //! The condition has a single inequality between both tables, which says what the best match is. All other conditions have to be true for it, too.
 
 use super::{conjuncts, outside::names, unsupported};
-use crate::{Arithmetic, BestMatch, Comparison, Expr, ExprKind, JoinKind, Result, Type, build::without_offset};
+use crate::{Arithmetic, BestMatch, Comparison, Expr, ExprKind, JoinKind, Result, TextFunction, TextRange, Type, build::without_offset};
 use sqlparser::{
     ast,
     parser::ParserError,
@@ -87,6 +87,12 @@ fn inequality(condition: &Expr, is_left: impl Fn(&Expr) -> bool, right: &BTreeSe
     Some(((**own).clone(), matches!(op, Comparison::Lt | Comparison::Le)))
 }
 
+/// The same for a text on the right side that's compared with a constant, which is a function of it.
+fn inequality_with_text(condition: &Expr, right: &BTreeSet<usize>) -> Option<(Expr, bool)> {
+    let ExprKind::OfText { function: TextFunction::Within(TextRange { from, to }), value } = &condition.kind else { return None };
+    (from.is_some() != to.is_some() && is_of(value, right)).then(|| ((**value).clone(), to.is_some()))
+}
+
 /// All of these in the condition of a join, given the columns of both sides.
 fn inequalities(on: Option<&Expr>, [left, right]: [&BTreeSet<usize>; 2]) -> Vec<(Expr, bool)> {
     on.map_or(vec![], Expr::conjuncts).into_iter().filter_map(|condition| inequality(condition, |expr| is_of(expr, left), right)).collect()
@@ -126,14 +132,15 @@ pub fn best_by(on: Option<&Expr>, [left, right]: [&BTreeSet<usize>; 2], between_
     let mut found = inequalities(on, [left, right]);
     if found.is_empty() {
         // If the row with the constant can be missing, that's one more condition.
-        found.extend(between_names.iter().flat_map(Expr::conjuncts).filter_map(|condition| inequality(condition, |expr| expr.column_numbers().is_empty(), right)));
+        let with_constant = |condition| inequality(condition, |expr| expr.column_numbers().is_empty(), right).or_else(|| inequality_with_text(condition, right));
+        found.extend(between_names.iter().flat_map(Expr::conjuncts).filter_map(with_constant));
     }
     let [(by, is_largest)] = &found[..] else {
         let count = if found.is_empty() { "without an inequality" } else { "with several inequalities" };
         return unsupported(format!("an `ASOF JOIN` {count} between both tables. It needs exactly one, such as `a.time >= b.time`"));
     };
-    if by.ty.is_text() {
-        return unsupported("an `ASOF JOIN` by text");
+    if by.ty.is_text() && by.ty != Type::Text {
+        return unsupported(format!("an `ASOF JOIN` by {}", by.ty.name()));
     }
     // Two different moments could be the same in the unit in which they are compared.
     if !by.ty.has_nanos() && by.columns().iter().any(|column| column.ty.has_nanos()) {

@@ -43,6 +43,7 @@ mod search;
 mod slots;
 mod store;
 mod table;
+mod texts;
 mod ways;
 #[cfg(test)]
 mod tests;
@@ -382,10 +383,11 @@ impl<'a> Run<'a> {
         let workers = self.scan(stage, &plan.scan, &Stop::new(cancel), start)?;
         let rows = workers.into_iter().map(|worker| worker.rows).collect();
         let columns = self.with_no_match(shared.columns.iter().map(|(_, kept)| *kept));
-        let width = plan.key.width - plan.orders.len() - plan.equal;
+        let width = plan.key.width - plan.width_of_orders() - plan.equal;
         // For aggregates over ranges, each row of one table also comes on its own, without any of the others.
         let comes_alone = joins.running.as_ref().is_some_and(|running| running.table != stage.table);
-        let layout = Layout { width, texts: &plan.key.texts, columns, can_be_missing: joins.can_be_missing(stage.table) || comes_alone, only_keys: plan.only_keys, orders: &plan.orders, best: plan.best, is_sorted: plan.is_sorted };
+        let texts = &plan.key.texts[..plan.key.texts.partition_point(|at| *at < width)];
+        let layout = Layout { width, texts, columns, can_be_missing: joins.can_be_missing(stage.table) || comes_alone, only_keys: plan.only_keys, orders: &plan.orders, best: plan.best, is_sorted: plan.is_sorted };
         let mut table = StoredTable::new(rows, &layout, &engine.options, memory, cancel)?;
         table.is_needed |= joins.needs_presence(stage.table);
         Ok((self.finished_with(stage, &plan, &table), table))
@@ -414,10 +416,10 @@ impl<'a> Run<'a> {
             rows: table.rows,
             marked: 0,
             most_matches: table.most_matches,
-            order: plan.orders.get(table.order_number).filter(|_| table.sorted().is_some()).map(|order| StoredOrder { has_ties: table.has_ties, ..order.clone() }),
+            order: plan.orders.get(table.order_number).filter(|_| table.sorted().is_some()).map(|order| StoredOrder { has_ties: table.has_ties, numbers: table.numbers.clone(), ..order.clone() }),
             end: table.ends.as_ref().map(|Ends { number, distance, .. }| {
                 let StoredOrder { by, null, is_smaller, .. } = &plan.orders[*number];
-                StoredEnd { by: by.clone(), is_smaller: *is_smaller == Some(true), is_nullable: null.is_some(), distance: *distance }
+                StoredEnd { by: by.clone(), is_smaller: *is_smaller == Some(true), is_nullable: null.is_some(), distance: *distance, numbers: table.numbers.clone() }
             }),
             order_range: table.order_range,
             lookup_time: table.index.guess(),

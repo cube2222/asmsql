@@ -101,6 +101,13 @@ const MOST_ROWS: usize = 1 << 60;
 /// Some queries only work with up to this many rows, see `Stored::grouped`.
 const FEW_ROWS: usize = u32::MAX as usize;
 
+impl StoredStage {
+    /// How many numbers of the key are about the [order](Self::orders). A text has two.
+    pub fn width_of_orders(&self) -> usize {
+        self.orders.iter().map(|order| 1 + order.by.ty.is_text() as usize).sum()
+    }
+}
+
 impl Joins {
     /// The pipelines for a stage whose rows are stored.
     pub fn stored_stage(&self, stage: &Stage, finished: &[Finished]) -> StoredStage {
@@ -117,7 +124,7 @@ impl Joins {
         let mut table = self.scan_with_lookups(&facts, stage, finished, conditions);
         let known = table.bounds.clone();
         // Rows without that number never have a match either.
-        let new_order = |(by, is_smaller)| if best.is_some() { Some(StoredOrder { by, null: None, has_ties: true, is_smaller: None }) } else { StoredOrder::new(by, is_smaller, keeps_all, &known) };
+        let new_order = |(by, is_smaller)| if best.is_some() { Some(StoredOrder { by, null: None, has_ties: true, is_smaller: None, numbers: None }) } else { StoredOrder::new(by, is_smaller, keeps_all, &known) };
         let orders: Vec<StoredOrder> = orders.into_iter().filter_map(new_order).collect();
         let of_equal = if best.is_some() { self.numbers_of_equal(stage.table) } else { vec![] };
         let equal = of_equal.len();

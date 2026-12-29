@@ -2,7 +2,7 @@
 
 use crate::{common::*, memory::table, orders::{random_rule, with_last}};
 use compiler::DAY;
-use runtime::{Engine, Filtering, GroupsFirst, JoinOptions, KeyFilters, MemoryColumn, MemoryTable, Options, Tables, Type, Zone};
+use runtime::{Engine, Filtering, GroupsFirst, JoinOptions, KeyFilters, MemoryColumn, MemoryTable, Options, Tables, Type, Value, Zone};
 use std::collections::BTreeMap;
 
 /// Engines that store different tables, and find matches in different ways.
@@ -21,7 +21,7 @@ fn engines(seed: u64) -> Vec<(String, Engine)> {
 }
 
 /// What can be compared with each other: when something starts, when it ends, and others.
-const TIMES: [&[&str]; 5] = [&["t_from", "t_to", "u"], &["day_from", "time_from", "time_to"], &["f_from", "f_to", "small"], &["money_from", "money_to"], &["extreme", "t_from", "least"]];
+const TIMES: [&[&str]; 6] = [&["text_from", "text_to"], &["t_from", "t_to", "u"], &["day_from", "time_from", "time_to"], &["f_from", "f_to", "small"], &["money_from", "money_to"], &["extreme", "t_from", "least"]];
 
 /// A table with keys and periods. `id` is the number of the row.
 fn random_table(rows: usize, keys: usize, random: &mut Random) -> Vec<TestColumn> {
@@ -52,6 +52,10 @@ fn random_table(rows: usize, keys: usize, random: &mut Random) -> Vec<TestColumn
         (from[row], to[row]) = (-5, 1 << 21);
     }
     let texts: Vec<String> = (0..keys).map(|key| if key % 2 == 0 { format!("k{key}") } else { format!("a key that doesn't fit into 16 bytes {key}") }).collect();
+    // Dates that nobody has converted. Some have no end, and are written in several ways.
+    let day = |day: i64| Value::new(day.clamp(-5, 1 << 21) + 10_000, Type::Date).to_string();
+    let starts: Vec<String> = from.iter().map(|from| day(*from)).collect();
+    let ends: Vec<String> = to.iter().map(|to| match random.below(20) { 0 => "9999-12-31".into(), 1 => "none".into(), 2 => String::new(), _ => day(*to) }).collect();
     let float = |number: i64| if number % 50 == 7 { [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.0][number as usize % 4] } else { number as f64 / 2.0 };
     let mut column = |name: &str, ty: Type, texts: &[String], value: &mut dyn FnMut(usize, &mut Random) -> i64| {
         let values = (0..rows).map(|row| (!has_nulls || random.below(9) > 0).then(|| value(row, random))).collect();
@@ -67,6 +71,8 @@ fn random_table(rows: usize, keys: usize, random: &mut Random) -> Vec<TestColumn
         column("t_from", Type::Int64, &[], &mut |row, _| from[row]),
         column("t_to", Type::Int64, &[], &mut |row, _| to[row]),
         column("day_from", Type::Date, &[], &mut |row, _| from[row] % 1000),
+        column("text_from", Type::Text, &starts, &mut |row, _| row as i64),
+        column("text_to", Type::Text, &ends, &mut |row, _| row as i64),
         column("time_from", Type::Timestamp, &[], &mut |row, _| from[row] * (DAY / 4)),
         column("time_to", Type::Timestamp, &[], &mut |row, _| to[row] * (DAY / 4)),
         column("f_from", Type::Float64, &[], &mut |row, _| float(from[row]).to_bits() as i64),
@@ -85,7 +91,7 @@ fn random_table(rows: usize, keys: usize, random: &mut Random) -> Vec<TestColumn
 fn random_query(random: &mut Random) -> String {
     let times = random.pick(&TIMES);
     let is_period = times.iter().any(|column| column.ends_with("to"));
-    let has_offset = |column: &str| !matches!(column, "day_from" | "time_from" | "time_to" | "f_from" | "f_to" | "extreme" | "least");
+    let has_offset = |column: &str| !matches!(column, "day_from" | "text_from" | "text_to" | "time_from" | "time_to" | "f_from" | "f_to" | "extreme" | "least");
     let value = |table: &str, column: &str, random: &mut Random| match random.below(8) {
         0 if has_offset(column) => format!("{table}.{column} + 1"),
         1 if has_offset(column) => format!("{table}.{column} - 2"),

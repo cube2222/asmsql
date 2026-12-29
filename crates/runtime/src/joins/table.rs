@@ -10,6 +10,7 @@ use super::{
     index::{Found, Index},
     places::Places,
     store::{Kept, Rows, Values},
+    texts,
     too_many_rows,
 };
 use crate::{
@@ -19,8 +20,8 @@ use crate::{
     sink::BATCH,
     text::Texts,
 };
-use compiler::{Best, Bounds, Column, ColumnBatch, ColumnType, End, KeyValues, ROWS_PER_STEP, StoredOrder, TEXT_SLACK, Text, TextRange, float_order};
-use std::ptr::null;
+use compiler::{Best, Bounds, Column, ColumnBatch, ColumnType, End, KeyValues, ROWS_PER_STEP, StoredOrder, TEXT_SLACK, Text, TextNumbers, TextRange, float_order};
+use std::{ptr::null, sync::Arc};
 
 pub struct StoredTable<'a> {
     /// Without the one after the last, which stands for no match. Its columns are null, and it has no matches in other tables.
@@ -49,6 +50,8 @@ pub struct StoredTable<'a> {
     pub ends: Option<Ends<'a>>,
     /// The smallest and largest of the latter, if others are going to find the best matches for its rows.
     pub order_range: Option<(i64, i64)>,
+    /// If some of these are text, the numbers of that.
+    pub numbers: Option<Arc<TextNumbers>>,
     /// What keys and columns have the addresses of.
     _texts: Vec<Texts<'a>>,
     /// If some rows count as the same, the number of one of them for each row.
@@ -136,7 +139,8 @@ pub struct Layout<'k> {
 impl<'a> StoredTable<'a> {
     /// Puts together what all threads have.
     pub fn new(mut parts: Vec<Rows<'a>>, layout: &Layout, options: &Options, memory: &'a QueryMemory, cancel: &Cancel) -> Result<Self> {
-        let Layout { width, texts, only_keys, best, orders, .. } = *layout;
+        let Layout { width, only_keys, best, orders, .. } = *layout;
+        let (numbers, of_numbers) = texts::number(&mut parts, options.threads, memory, cancel)?.unzip();
         let (order_number, end_number) = ends::choose(&mut parts, orders);
         // If the rows are sorted, it helps to start in the order of the table. Otherwise, a chunk can have rows of several morsels, and the order makes no difference.
         let mut chunks: Vec<_> = parts.iter().flat_map(|part| &part.chunks).collect();
@@ -152,10 +156,11 @@ impl<'a> StoredTable<'a> {
             return Err(too_many_rows());
         }
         let key_values = (0..width).map(|at| key_values(&building, layout, at)).collect();
-        let (index, Places { of_rows, starts, most_matches, order, has_ties }) = Index::new(&building, width, texts, &options.joins)?;
+        let (index, Places { of_rows, starts, most_matches, order, has_ties }) = Index::new(&building, width, layout.texts, &options.joins)?;
         let of_ends = starts.as_ref().zip(order.as_ref()).zip(end_number.filter(|_| building.rows > 0));
         let ends = of_ends.map(|((starts, order), end)| Ends::new(&building, of_rows.as_ref(), starts, order, orders, (order_number, end))).transpose()?;
         let (columns, mut reservations) = gather(&all, of_rows.as_ref(), layout)?;
+        reservations.extend(of_numbers);
         let starts = starts.map(|starts| {
             let (starts, reservation) = unsafe { starts.finish() };
             reservations.push(reservation);
@@ -178,7 +183,7 @@ impl<'a> StoredTable<'a> {
         let is_needed = !only_keys && (!own.is_empty() || !matches.is_empty() || !marks.is_empty() || starts.is_some());
         let texts = parts.into_iter().map(|part| part.texts).collect();
         let most_matches = if best.is_some() { 1 } else { most_matches };
-        Ok(StoredTable { rows, most_matches, has_ties, best, is_needed, columns: own, matches, marks, index, key_values, starts, order, order_number, order_range, ends, _texts: texts, same_rows: None, _reservations: reservations })
+        Ok(StoredTable { rows, most_matches, has_ties, best, is_needed, columns: own, matches, marks, index, key_values, starts, order, order_number, order_range, numbers, ends, _texts: texts, same_rows: None, _reservations: reservations })
     }
 
     /// Calls `found` with the number of each key that some rows have, and the number of the same key in this table. It's for keys that

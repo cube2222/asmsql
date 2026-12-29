@@ -14,8 +14,10 @@ use std::slice::{from_raw_parts, from_raw_parts_mut};
 /// What all threads share.
 pub struct Shared<'a> {
     pub key: KeyKernel<'a>,
-    /// How many numbers that the rows with the same key can be sorted by come after each key, and how many more come after that.
-    orders: usize,
+    /// What the rows with the same key can be sorted by, whose numbers come after each key: which one is the first, and whether it's text, which has two of them.
+    orders: Vec<(usize, bool)>,
+    width_of_orders: usize,
+    /// How many more come after that.
     equal: usize,
     /// What to store, and its position in the scan.
     pub columns: Vec<(usize, Kept)>,
@@ -43,7 +45,14 @@ impl<'a> Shared<'a> {
         // For the others, it's enough that there was a match.
         let matches = plan.matches.iter().filter(|(table, _)| find(stored, *table).is_needed).map(|(table, source)| (position(&plan.scan, *source), Kept::Match(*table)));
         let marks = plan.marks.iter().map(|(link, source)| (position(&plan.scan, *source), Kept::Mark(*link)));
-        Shared { key: KeyKernel::new(&plan.key), orders: plan.orders.len(), equal: plan.equal, columns: columns.chain(matches).chain(marks).collect() }
+        let width_of_orders = plan.width_of_orders();
+        let first = plan.key.width - width_of_orders - plan.equal;
+        let orders = plan.orders.iter().scan(first, |next, order| {
+            let (at, is_text) = (*next, order.by.ty.is_text());
+            *next += 1 + is_text as usize;
+            Some((at, is_text))
+        });
+        Shared { key: KeyKernel::new(&plan.key), orders: orders.collect(), width_of_orders, equal: plan.equal, columns: columns.chain(matches).chain(marks).collect() }
     }
 
     /// What is needed after all filters, by its position in the scan.
@@ -69,6 +78,8 @@ pub struct Chunk<'a> {
     pub ranges: Vec<(i64, i64)>,
     /// The numbers that the rows with the same key can be sorted by, each with a value for every row. See [`StoredStage::orders`].
     pub numbers: Vec<Vec<i64>>,
+    /// The same for those that are text. They only have numbers once [all rows are there](super::texts).
+    pub texts: Vec<Vec<Text>>,
     /// The one that they are sorted by, if they are, and their [ends](super::ends). These are only there once it's known [which ones](super::ends::choose) that are.
     pub order: Vec<i64>,
     pub end: Vec<i64>,
@@ -98,11 +109,13 @@ pub struct Rows<'a> {
 impl<'a> Chunk<'a> {
     fn new(room: usize, shared: &Shared, memory: &'a QueryMemory) -> Result<Self> {
         // This may include the numbers to sort by.
-        let width = shared.key.rows.width - shared.orders - shared.equal;
+        let width = shared.key.rows.width - shared.width_of_orders - shared.equal;
         let size = |kept: &Kept| kept.stored().width() + 1;
         let reservation = memory.reserve(room * (shared.key.rows.width * 8 + shared.columns.iter().map(|(_, kept)| size(kept)).sum::<usize>()))?;
         let columns = shared.columns.iter().map(|(_, kept)| Values { kept: *kept, values: Vec::with_capacity(room * kept.stored().width()), present: vec![] });
-        Ok(Chunk { rows: 0, morsel: 0, room, keys: Vec::with_capacity(room * width), ranges: vec![(i64::MAX, i64::MIN); width], numbers: (0..shared.orders).map(|_| Vec::with_capacity(room)).collect(), order: vec![], end: vec![], of_equal: Vec::with_capacity(room * shared.equal), columns: columns.collect(), _reservation: reservation })
+        let numbers = shared.orders.iter().map(|(_, is_text)| Vec::with_capacity(if *is_text { 0 } else { room }));
+        let texts = shared.orders.iter().map(|(_, is_text)| Vec::with_capacity(if *is_text { room } else { 0 }));
+        Ok(Chunk { rows: 0, morsel: 0, room, keys: Vec::with_capacity(room * width), ranges: vec![(i64::MAX, i64::MIN); width], numbers: numbers.collect(), texts: texts.collect(), order: vec![], end: vec![], of_equal: Vec::with_capacity(room * shared.equal), columns: columns.collect(), _reservation: reservation })
     }
 
     /// Gives back the room that nothing needs anymore, if that's most of it. Otherwise, very many small morsels would take far more memory than their rows.
@@ -112,8 +125,10 @@ impl<'a> Chunk<'a> {
         }
         self.keys.shrink_to_fit();
         self.numbers.iter_mut().for_each(Vec::shrink_to_fit);
+        self.texts.iter_mut().for_each(Vec::shrink_to_fit);
         self.of_equal.shrink_to_fit();
         let mut bytes = self.numbers.iter().chain([&self.keys, &self.of_equal]).map(|numbers| size_of_val(&numbers[..])).sum::<usize>();
+        bytes += self.texts.iter().map(|texts| size_of_val(&texts[..])).sum::<usize>();
         for Values { values, present, .. } in &mut self.columns {
             values.shrink_to_fit();
             present.shrink_to_fit();
@@ -130,7 +145,7 @@ impl<'a> Chunk<'a> {
         let range = |at: usize| keys.iter().skip(at).step_by(width).fold((i64::MAX, i64::MIN), |(min, max), key| (min.min(*key), max.max(*key)));
         let (rows, ranges) = (keys.len() / width, (0..width).map(range).collect());
         let _reservation = memory.reserve(size_of_val(&keys[..]))?;
-        Ok(Chunk { rows, morsel: 0, room: rows, keys, ranges, numbers: vec![], order: vec![], end: vec![], of_equal: vec![], columns: vec![], _reservation })
+        Ok(Chunk { rows, morsel: 0, room: rows, keys, ranges, numbers: vec![], texts: vec![], order: vec![], end: vec![], of_equal: vec![], columns: vec![], _reservation })
     }
 
     /// Rows with a key that is a single number, and these columns.
@@ -248,7 +263,7 @@ impl<'a, 'm> Worker<'a, 'm> {
         let width = shared.key.rows.width;
         shared.key.rows.texts.iter().try_for_each(|at| unsafe { texts.keep_all(keys, width, *at) })?;
         let mut add = |chunks: &mut Vec<Chunk<'m>>, columns: &[ColumnBatch], count: usize| {
-            let last = chunks.last_mut().filter(|chunk| shared.orders == 0 || chunk.morsel == *morsel);
+            let last = chunks.last_mut().filter(|chunk| shared.orders.is_empty() || chunk.morsel == *morsel);
             if last.as_ref().is_none_or(|chunk| chunk.room - chunk.rows < count) {
                 let room = last.map_or(FIRST_CHUNK, |chunk| (2 * chunk.room).min(LARGEST_CHUNK));
                 if let Some(before) = chunks.last_mut().filter(|before| before.morsel != *morsel) {
@@ -278,14 +293,20 @@ impl<'a, 'm> Worker<'a, 'm> {
                 }
             }
         }
-        let Some(Chunk { keys: stored, ranges, numbers: of_rows, of_equal, .. }) = chunks.last_mut() else { return Ok(()) };
+        let Some(Chunk { keys: stored, ranges, numbers: of_rows, texts: texts_of_rows, of_equal, .. }) = chunks.last_mut() else { return Ok(()) };
         let mut width = width;
-        if shared.orders > 0 {
+        if !shared.orders.is_empty() {
             let all = width;
-            width -= shared.orders + shared.equal;
-            of_rows.iter_mut().enumerate().for_each(|(number, of_rows)| of_rows.extend(keys.iter().skip(width + number).step_by(all)));
+            width -= shared.width_of_orders + shared.equal;
+            for (((at, is_text), numbers), texts) in shared.orders.iter().zip(of_rows).zip(texts_of_rows) {
+                if *is_text {
+                    texts.extend(keys.chunks_exact(all).map(|key| Text { first: key[*at] as u64, rest: key[at + 1] as u64 }));
+                } else {
+                    numbers.extend(keys.iter().skip(*at).step_by(all));
+                }
+            }
             if shared.equal > 0 {
-                keys.chunks_exact(all).for_each(|numbers| of_equal.extend_from_slice(&numbers[width + shared.orders..]));
+                keys.chunks_exact(all).for_each(|numbers| of_equal.extend_from_slice(&numbers[all - shared.equal..]));
             }
             // Each key moves to an earlier place, or stays where it is.
             let count = keys.len() / all;

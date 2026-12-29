@@ -6,7 +6,7 @@
 
 use crate::{common::*, memory::table, orders::{random_rule, with_last}, subqueries::{compare_fixed, compare_rewritten}};
 use compiler::{DAY, Error};
-use runtime::{RangeSearch, Engine, Filtering, GroupsFirst, JoinOptions, KeyFilters, MemoryColumn, MemoryTable, Options, Tables, Type, Zone};
+use runtime::{RangeSearch, Engine, Filtering, GroupsFirst, JoinOptions, KeyFilters, MemoryColumn, MemoryTable, Options, Tables, Type, Value, Zone};
 use std::collections::BTreeMap;
 
 /// Engines that look for matches in different ways.
@@ -26,7 +26,7 @@ fn engines(seed: u64, time_zone: Zone) -> Vec<(String, Engine)> {
 }
 
 /// The columns that can be compared with each other.
-const TIMES: [&[&str]; 5] = [&["t", "u", "small"], &["time", "day", "moment"], &["f", "g", "t"], &["money", "price"], &["extreme", "t"]];
+const TIMES: [&[&str]; 7] = [&["text_day", "text_time"], &["text_day", "text_time", "word"], &["t", "u", "small"], &["time", "day", "moment"], &["f", "g", "t"], &["money", "price"], &["extreme", "t"]];
 
 /// A table with keys, and several columns that stand for a time. `id` is the number of the row.
 fn random_table(rows: usize, keys: usize, random: &mut Random) -> Vec<TestColumn> {
@@ -39,6 +39,11 @@ fn random_table(rows: usize, keys: usize, random: &mut Random) -> Vec<TestColumn
         (0..random.below(3)).for_each(|_| if rows > 0 { times[random.below(rows)] = random.below(spread) });
     }
     let texts: Vec<String> = (0..keys).map(|key| if key % 2 == 0 { format!("k{key}") } else { format!("a key that doesn't fit into 16 bytes {key}") }).collect();
+    // Dates and times that nobody has converted, and texts of any kind.
+    let days: Vec<String> = (0..1000).map(|day| Value::new(19_700 + day, Type::Date).to_string()).collect();
+    let moments: Vec<String> = days.iter().flat_map(|day| [day.clone(), format!("{day} 12:30:00")]).collect();
+    let long = "a long text that only differs after more than sixty-four bytes, such as this number: ";
+    let words: Vec<String> = (0..60).map(|i| match i % 4 { 0 => format!("{long}{i}"), 1 => days[i * 11].clone(), 2 => ["", "a", "ab", "é", "😀", "2023-12", "2024-01-011", "z"][i % 8].into(), _ => format!("{}", i * i) }).collect();
     let float = |i: usize| [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -0.0].get(i).copied().unwrap_or(i as f64 / 2.0);
     let mut column = |name: &str, ty: Type, texts: &[String], value: &mut dyn FnMut(usize, &mut Random) -> i64| {
         let values = (0..rows).map(|row| (!has_nulls || random.below(9) > 0).then(|| value(row, random))).collect();
@@ -55,6 +60,9 @@ fn random_table(rows: usize, keys: usize, random: &mut Random) -> Vec<TestColumn
         column("time", Type::Timestamp, &[], &mut |row, random| (20_000 + times[row] as i64 % 1000) * DAY + random.below(3) as i64 * (DAY / 2)),
         column("moment", Type::TimestampTz(Zone::utc()), &[], &mut |row, _| (20_000 + times[row] as i64 % 1000) * DAY),
         column("day", Type::Date, &[], &mut |row, _| 20_000 + times[row] as i64 % 1000),
+        column("text_day", Type::Text, &days, &mut |row, _| times[row] as i64 % 1000),
+        column("text_time", Type::Text, &moments, &mut |row, random| 2 * (times[row] as i64 % 1000) + random.below(2) as i64),
+        column("word", Type::Text, &words, &mut |_, random| random.below(60) as i64),
         column("f", Type::Float64, &[], &mut |_, random| float(random.below(40)).to_bits() as i64),
         column("g", Type::Float32, &[], &mut |_, random| (float(random.below(40)) as f32).to_bits() as i32 as i64),
         column("money", Type::Decimal { digits: 9, scale: 2 }, &[], &mut |row, _| times[row] as i64 * 50),
@@ -75,7 +83,7 @@ fn random_queries(random: &mut Random) -> Queries {
     let (op, opposite, direction) = *random.pick(&[(">=", "<=", "DESC"), (">", "<", "DESC"), ("<=", ">=", ""), ("<", ">", "")]);
     let keys = random.pick(&["", "a.k = b.k", "a.k = b.k", "a.s = b.s", "a.m = b.m", "a.k = b.k AND b.s = a.s", "a.k = b.k AND a.m = b.m", "a.k IS NOT DISTINCT FROM b.k", "a.k + 1 = b.k"]);
     // The later time can also be some time after the other one.
-    let has_offset = !matches!(right, "f" | "g" | "day" | "time" | "moment" | "extreme");
+    let has_offset = !matches!(right, "f" | "g" | "day" | "time" | "moment" | "extreme" | "text_day" | "text_time" | "word");
     let by = match random.below(6) {
         0 if has_offset => format!("b.{right} + 3"),
         1 if has_offset => format!("b.{right} - 2"),
@@ -205,6 +213,22 @@ fn with_others() {
         "SELECT p.id, p.n, q.id, q.s FROM (SELECT k, id, length(s) AS n FROM a UNION ALL SELECT k, id + 1000, 7 FROM c) AS p, LATERAL (SELECT * FROM (SELECT id * 2 AS id, k, upper(s) AS s FROM b UNION ALL SELECT id * 2 + 1, k, s FROM c) AS u WHERE u.k = p.k AND u.id <= p.n ORDER BY u.id DESC LIMIT 1) AS q",
         "WITH t AS (SELECT * FROM b WHERE x > 10) SELECT p.id, q.id FROM t AS p ASOF JOIN t AS q ON p.k = q.k AND p.id > q.id",
         "SELECT a.id, c.id, t.id FROM a CROSS JOIN (SELECT * FROM c WHERE id < 5) AS c ASOF JOIN b AS t ON a.k = t.k AND a.id > t.id",
+        // By text: a column, functions of one, numbers that become text, and one that only has a few values.
+        "SELECT a.id, b.s FROM a ASOF JOIN b ON a.k = b.k AND a.s >= b.s",
+        "SELECT a.id, b.s, c.id FROM a ASOF LEFT JOIN b ON a.k = b.k AND a.s < b.s ASOF LEFT JOIN c ON c.k = a.k AND c.id > a.id",
+        "SELECT a.id, upper(b.s) FROM a ASOF LEFT JOIN b ON a.k = b.k AND upper(a.s) < upper(b.s)",
+        "SELECT a.id, b.s FROM a ASOF LEFT JOIN b ON substring(a.s, 1, 2) > b.s",
+        "SELECT a.id, b.id FROM a ASOF JOIN b ON a.k = b.k AND a.id::VARCHAR >= b.id::VARCHAR",
+        "SELECT a.id, b.id FROM a ASOF JOIN b ON a.k = b.k AND a.s >= b.id::VARCHAR",
+        "SELECT a.id, b.s FROM a ASOF LEFT JOIN b ON a.k = b.k AND a.id::VARCHAR || 'x' < b.s",
+        "SELECT a.id, t.id FROM a ASOF JOIN (SELECT k, id, lpad(id::VARCHAR, 6, '0') AS day FROM b) AS t ON a.k = t.k AND lpad(a.id::VARCHAR, 6, '0') >= t.day",
+        "SELECT a.id, t.s FROM a ASOF JOIN (SELECT k, s FROM b UNION ALL SELECT k, upper(s) FROM c) AS t ON a.k = t.k AND a.s <= t.s",
+        "SELECT t.s, b.s FROM (VALUES ('b'), ('zz'), (''), (NULL)) AS t (s) ASOF LEFT JOIN b ON t.s > b.s",
+        "SELECT b.s FROM (SELECT 'k' AS s) AS t ASOF JOIN b ON b.s >= t.s",
+        "SELECT a.id, t.s, t.x FROM a, LATERAL (SELECT s, x FROM b WHERE b.k = a.k AND b.s <= a.s ORDER BY s DESC, x, id LIMIT 1) AS t",
+        "SELECT a.id, (SELECT max(b.s) FROM b WHERE b.k = a.k AND b.s < a.s), (SELECT min(b.s) FROM b WHERE b.s > a.s) FROM a",
+        "SELECT a.id, b.id FROM a JOIN b ON a.k = b.k AND a.s <= b.s AND b.id::VARCHAR < a.id::VARCHAR",
+        "SELECT a.id, b.id FROM a JOIN b ON b.s BETWEEN a.s AND concat(a.s, 'zz')",
         // Conditions after the join don't change which row is the match.
         "SELECT a.id, b.id FROM a ASOF JOIN b ON a.k = b.k AND a.id >= b.id WHERE b.x > 20",
         "SELECT a.id, b.id FROM a ASOF LEFT JOIN b ON a.k = b.k AND a.id >= b.id WHERE b.x IS NULL OR b.x > a.x",
@@ -289,7 +313,7 @@ fn unsupported_as_of_joins() {
     let mut engine = engine();
     let column = |name: &str, ty: Type| TestColumn::new(name, ty, vec![Some(1)], false);
     for name in ["a", "b"] {
-        engine.add(name, table(&[column("k", Type::Int64), column("t", Type::Int64), column("n", Type::TimestampNs), column("time", Type::Timestamp), column("nz", Type::TimestampTzNs(Zone::utc())), column("tz", Type::TimestampTz(Zone::utc())), TestColumn { texts: vec!["".into(), "x".into()], ..column("s", Type::Text) }]));
+        engine.add(name, table(&[column("k", Type::Int64), column("t", Type::Int64), column("n", Type::TimestampNs), column("time", Type::Timestamp), column("nz", Type::TimestampTzNs(Zone::utc())), column("tz", Type::TimestampTz(Zone::utc())), TestColumn { texts: vec!["".into(), "x".into()], ..column("s", Type::Text) }, TestColumn { texts: vec!["1".into(), "2".into()], ..column("j", Type::Json) }]));
     }
     let error = |sql: &str| match engine.query(sql) {
         Err(runtime::Error::Compiler(Error::Unsupported(reason))) => reason,
@@ -310,10 +334,10 @@ fn unsupported_as_of_joins() {
         ("ASOF ANTI JOIN b ON a.t > b.t AND a.k < b.k", "several inequalities"),
         ("ASOF JOIN b ON a.t BETWEEN b.t AND b.k", "several inequalities"),
         ("ASOF JOIN b MATCH_CONDITION (a.t > b.t) ON a.k < b.k", "several inequalities"),
-        ("ASOF JOIN b ON a.s > b.s", "by text"),
         ("ASOF JOIN b ON a.time > b.n", "nanoseconds"),
         ("ASOF JOIN b ON a.tz > b.nz", "nanoseconds"),
         ("ASOF JOIN b ON a.time > b.nz", "nanoseconds"),
+        ("ASOF JOIN b ON a.j > b.j", "JSON"),
         ("ASOF RIGHT SEMI JOIN b ON a.t > b.t", "RIGHT SEMI"),
         ("GLOBAL JOIN b ON a.t = b.t", "GLOBAL"),
     ] {

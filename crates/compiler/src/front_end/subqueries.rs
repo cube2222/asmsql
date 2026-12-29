@@ -350,8 +350,8 @@ impl Context<'_> {
         *inputs = own_inputs;
         // All others are from the query around it.
         let outer_columns: BTreeSet<usize> = on.iter().flat_map(|on| on.column_numbers()).filter(|column| !own_columns.contains(column)).collect();
-        let is_number = |expr: &Expr| !expr.ty.is_text() && !expr.is_fallible() && expr.column_numbers().is_subset(&own_columns);
-        let is_possible = is_number(&value) && then.iter().all(|key| is_number(&key.expr));
+        let is_possible = |expr: &Expr| !expr.is_fallible() && expr.column_numbers().is_subset(&own_columns);
+        let is_possible = (value.ty == Type::Text || !value.ty.is_text()) && is_possible(&value) && then.iter().all(|key| !key.expr.ty.is_text() && is_possible(&key.expr));
         let Some(by) = as_of::in_range(&value.ordered(), on.as_ref(), [&outer_columns, &own_columns]).filter(|_| is_possible) else {
             self.only_so_far(so_far);
             *inputs = level.next_inputs();

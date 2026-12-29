@@ -12,6 +12,7 @@ mod md5;
 pub mod list;
 pub mod moments;
 mod new;
+mod numbers;
 mod order;
 mod pad;
 mod parse;
@@ -32,6 +33,7 @@ pub use find::Replace;
 use intervals::IntervalPart;
 pub use list::ListFunction;
 pub use moments::MomentFormat;
+pub use numbers::{TextForms, TextNumbers, start_of};
 pub use groups::{TextGroupState, TextGroups, TextGroupsFn, text_of};
 pub use like::{Pattern, has_cases};
 pub use order::{CompareFn, End, TextList, TextRange, compare_columns, compare_with};
@@ -151,6 +153,8 @@ pub enum TextFunction {
     LongHash,
     /// This many bits of the first 8 bytes, with zeros after the end, as a number that has the same order.
     Prefix(u32),
+    /// A number with the same order, given some other strings.
+    Number(Arc<TextNumbers>),
     /// A part of it, which is a string again.
     Substring(Substring),
     /// The same without some characters at its ends.
@@ -256,7 +260,7 @@ impl TextFunction {
             TextFunction::List(function) => function.ty(),
             TextFunction::Equals(_) | TextFunction::Within(_) | TextFunction::In(_) | TextFunction::Like(_) => Type::Boolean,
             TextFunction::Hash => Type::Int32,
-            TextFunction::Length | TextFunction::Characters | TextFunction::Prefix(_) | TextFunction::Position(_) | TextFunction::LongHash | TextFunction::IntervalPart(_) => Type::Int64,
+            TextFunction::Length | TextFunction::Characters | TextFunction::Prefix(_) | TextFunction::Number(_) | TextFunction::Position(_) | TextFunction::LongHash | TextFunction::IntervalPart(_) => Type::Int64,
             TextFunction::Substring(_) | TextFunction::Trim(_) | TextFunction::Split { .. } => Type::Text,
             TextFunction::JsonRecord(_) | TextFunction::JsonEntry(_) => Type::Text,
             _ if self.makes_text() => Type::Text,
@@ -294,6 +298,7 @@ impl TextFunction {
             TextFunction::Prefix(64) => Bounds::ANY,
             TextFunction::IntervalPart(_) => Type::Int32.limits(),
             TextFunction::Prefix(bits) => Bounds::new(0, i64::MAX >> (63 - bits)),
+            TextFunction::Number(numbers) => numbers.bounds(),
             TextFunction::List(function) => function.bounds(),
             _ => self.ty().limits(),
         }
@@ -315,6 +320,7 @@ impl TextFunction {
             TextFunction::Position(needle) => find::simple_position(needle.bytes(), text) as i64,
             TextFunction::Prefix(64) => (u64::from_be_bytes(word(0)) ^ SIGN) as i64,
             TextFunction::Prefix(bits) => (u64::from_be_bytes(word(0)) >> (64 - bits)) as i64,
+            TextFunction::Number(numbers) => numbers.of(text),
             TextFunction::Regex(regex) => regex.apply(text),
             TextFunction::IntervalPart(part) => intervals::simple_part(*part, text),
             TextFunction::List(function) => function.apply(text),
@@ -462,6 +468,7 @@ impl TextFunction {
             TextFunction::Hash => hash::emit_text(f, first, rest),
             TextFunction::LongHash => hash::emit_long_text(f, first, rest),
             TextFunction::Prefix(bits) => prefix(f, first, rest, *bits),
+            TextFunction::Number(numbers) => numbers.emit(f, text),
             TextFunction::IntervalPart(part) => intervals::part(f, *part, text),
             TextFunction::Position(needle) => find::position(f, &Needle::Constant(needle.clone()), text),
             TextFunction::List(function) => function.emit(f, text),
@@ -529,6 +536,7 @@ impl TextFunction {
         let constants_of = |text: &ConstantText| vec![text.memory()];
         let of_kernel = match self {
             TextFunction::Regex(regex) => regex.memory(),
+            TextFunction::Number(numbers) => numbers.memory(),
             TextFunction::Case(case) => case.memory(),
             TextFunction::Capitalize => capitalize::memory(),
             TextFunction::Position(text) | TextFunction::Split { delimiter: text, .. } => constants_of(text),
@@ -821,6 +829,7 @@ impl fmt::Debug for TextFunction {
             TextFunction::Hash => write!(f, "Hash"),
             TextFunction::LongHash => write!(f, "LongHash"),
             TextFunction::Prefix(bits) => write!(f, "Prefix({bits})"),
+            TextFunction::Number(numbers) => write!(f, "Number({numbers:?})"),
             TextFunction::IntervalPart(part) => write!(f, "{part:?}"),
             TextFunction::Substring(substring) => write!(f, "{substring:?}"),
             TextFunction::Trim(trim) => write!(f, "{trim:?}"),

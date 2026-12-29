@@ -111,7 +111,7 @@ The usual joins take as long as before. Of 11 that we compared, 10 had the same 
 
 - `MATCH_CONDITION` keeps rows without a match, because that's how Snowflake does it.
 - Other conditions in `ON` decide what can be a match, also those about both sides, such as `a.x <> b.x`. That's the same in DuckDB.
-- By text, it's an error. So it is if the right side has nanoseconds and the left one doesn't, because several times could then count as the same one.
+- It's an error if the right side has nanoseconds and the left one doesn't, because several times could then count as the same one.
 - With `LIMIT 1` but without an inequality, a subquery is grouped now, and not sorted anymore. For the latest of 10M prices for each of 1,000 symbols, that's 98 instead of 208 ms of CPU time, and 168 instead of 555 MB.
 - `ORDER BY time DESC, id DESC LIMIT 1` is an as-of lookup as well. If one of the keys is a text, or can fail, all pairs are still made.
 
@@ -207,6 +207,28 @@ With fewer other jobs, the first one took 200 instead of 651 ms of CPU time, and
 
 **What's left:** if a filter leaves most of the sessions, pairs are still made in some cases where they aren't needed. The same goes if nothing is known about the minutes before they are read, such as in a CSV file.
 
+### Step 5, on 2026-12-29
+
+**As-of joins by text work,** and so do ranges with text on both sides, such as `t.day >= r.valid_from AND t.day < r.valid_to`. How that runs is in the [architecture](../architecture/joins-and-subqueries.md#how-a-join-runs). CPU time in ms, next to other jobs. The times are text, such as `2026-01-01 12:30:00`:
+
+| | DuckDB | Memory | Ours | Memory |
+|---|---|---|---|---|
+| 10M trades, the latest of 10M prices | 5,467 | 1,810 MB | 705 | 885 MB |
+| 10M trades with only the day, the rate of 31,000 days | 2,780 | 899 MB | 100 | 72 MB |
+| 10M trades, the valid one of 240,000 rates | 54,742 | 289 MB | 415 | 156 MB |
+| 2M random texts on both sides | 1,272 | 656 MB | 1,239 | 750 MB |
+
+With real timestamps, the first one takes 362 ms and 631 MB.
+
+- **The design was to compare the first 8 bytes,** and the whole text only where these are equal. But all days of a month have the same first 8 bytes, so nearly all rows would need the second step. Now each text gets a number that's exact, and nothing after that knows about texts.
+- **The number is calculated** if the texts have a similar form. At each position, there's a smallest and a largest byte, so a text is a number with a different base for each digit. Up to 2^61, that's enough for times with nanoseconds over some years. 16 bytes are added up at once.
+- **A text that isn't stored gets an odd number** between its neighbors, so `<` and `<=` are always right.
+- **Otherwise, the different texts are sorted,** and a binary search finds the place. It compares the first 8 bytes before it loads anything else, which made the last query three times as fast.
+- **Only the right side can be stored,** also if the left one is far smaller. The numbers only say how two texts compare if one of them is stored, but the best of several prices for a trade is found by comparing prices with each other.
+- **By JSON or lists, it's still an error.**
+
+**What's left:** `valid_to IS NULL OR t.day < valid_to` with text is checked for each row that the other condition finds.
+
 ## Tests
 
 - Random tables and conditions, compared with DuckDB, and with a simple version that compares all pairs. All ways have to be forced with an option, since tests are small.
@@ -219,7 +241,7 @@ With fewer other jobs, the first one took 200 instead of 651 ms of CPU time, and
 2. The other way around, and the choice between the two: done
 3. The pyramid for two inequalities: done
 4. Totals without pairs: done
-5. As-of joins by text, such as dates that are stored as text. DuckDB and DataFusion have both. The first 8 bytes as a number, and the whole text only where these are equal, could be enough. Today, `LATERAL` with `LIMIT 1` works, but makes all pairs.
+5. As-of joins by text, such as dates that are stored as text: done
 6. Any of several equally good rows can be the match (Kuba, 2026-12-28), as long as the same query returns the same rows each time. So find out whether steps 1 and 2 get faster without the first one in the table: the place in each slot, and sorting rows with the same time.
 
 After each step: measure, write down the result here, and report, so that it can be merged.

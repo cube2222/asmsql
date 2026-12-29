@@ -5,7 +5,7 @@ mod kernels;
 use backend::{Builder, Kernel, P, Pool};
 use compiler::{
     CalculatedRegex, Case, ColumnType, CompareFn, Comparison, ConstantText, End, Error, Nulls, Pad, Pattern, Regex, RegexBuffers, Replace, RowFunction, Substring, TEXT_DECODE_SLACK, TEXT_SLACK, Text, TextDecodeFn, TextDecoder, TextFn,
-    TextFunction, TextInput, TextList, TextRange, TextWork, Trim, Type, WorkSize, Zone, compare_columns, compare_texts, error_at, parse_text, run_text,
+    TextForms, TextFunction, TextInput, TextList, TextNumbers, TextRange, TextWork, Trim, Type, WorkSize, Zone, compare_columns, compare_texts, error_at, parse_text, run_text,
 };
 use kernels::{Random, Row, Views, applied, check, check_rows, text};
 use std::{ops::Range, ptr::{null, null_mut}};
@@ -751,6 +751,69 @@ fn functions() {
             check(&function, &strings, &views, true, |_| true);
         }
     }
+}
+
+/// Some strings have numbers in the same order, and any other one has its place between them.
+#[test]
+fn numbers_with_the_same_order() {
+    let mut calculated = 0;
+    for seed in 0..120 {
+        let random = &mut Random(seed);
+        // Dates and times in a few forms, sometimes with something else among them.
+        let time = |random: &mut Random| {
+            let mut below = |n: usize| random.below(n);
+            let day = format!("20{:02}-{:02}-{:02}", 19 + below(8), 1 + below(12), 1 + below(28));
+            match seed % 5 {
+                0 => day,
+                1 => format!("{day} {:02}:{:02}:{:02}", below(24), below(60), below(60)),
+                2 => format!("{day}T{:02}:{:02}:{:02}.{:09}Z", below(24), below(60), below(60), below(1_000_000_000)),
+                3 => day[..[4, 7, 10][below(3)]].to_string(),
+                _ => format!("{}/{}/20{:02}", 1 + below(12), 1 + below(28), 19 + below(8)),
+            }
+        };
+        let mut some: Vec<Vec<u8>> = (0..random.below(50)).map(|_| time(random).into_bytes()).collect();
+        if seed % 7 == 0 {
+            some.extend(strings(random));
+        }
+        // Their numbers are nearly too large, or a bit.
+        if seed % 7 == 1 {
+            let len = 5 + random.below(5);
+            some = (0..40).map(|_| (0..len).map(|_| random.next() as u8).collect()).collect();
+        }
+        let forms = some.chunks(7).map(|some| some.iter().fold(TextForms::default(), |mut forms, text| { forms.add(text); forms })).fold(TextForms::default(), TextForms::and);
+        some.sort();
+        some.dedup();
+        let of_forms = forms.numbers();
+        calculated += of_forms.is_some() as usize;
+        // Most others are nearly the same as one of them.
+        let mut all = [some.clone(), strings(random), (0..40).map(|_| time(random).into_bytes()).collect()].concat();
+        for _ in 0..60 {
+            let mut text = all[random.below(all.len())].clone();
+            match random.below(3) {
+                0 => text.push(random.next() as u8),
+                1 => drop(text.pop()),
+                _ if text.is_empty() => {}
+                _ => {
+                    let at = random.below(text.len());
+                    text[at] = text[at].wrapping_add([1, 255, 9, 100][random.below(4)]);
+                }
+            }
+            all.push(text);
+        }
+        let views = Views::new(&all, random);
+        let sorted = TextNumbers::sorted(&some.iter().map(|text| &text[..]).collect::<Vec<_>>());
+        for numbers in of_forms.into_iter().chain([sorted]) {
+            for text in &all {
+                let number = numbers.of(text);
+                assert!((numbers.bounds().min..=numbers.bounds().max).contains(&number));
+                for other in &some {
+                    assert_eq!(number.cmp(&numbers.of(other)), text.cmp(other), "{} and {}, {numbers:?}", String::from_utf8_lossy(text), String::from_utf8_lossy(other));
+                }
+            }
+            check(&TextFunction::Number(numbers.into()), &all, &views, true, |_| true);
+        }
+    }
+    assert!(calculated > 80, "{calculated}");
 }
 
 #[test]

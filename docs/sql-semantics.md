@@ -342,7 +342,7 @@ A `TIMESTAMPTZ` is a moment, and shown as the local time in the zone of the sess
 | Several rows with the same time | Any of them | Any of them | Any of them | Any of them. Today, it's the first one in the table, but that's no promise |
 | Other conditions in `ON`, such as `a.x <> b.x` | Decide what can be a match | Error | Error | The same as DuckDB |
 | A second inequality between both tables | Error | Error | Error | Error |
-| By text | Works | Error | Works | Error |
+| By text | Works | Error | Works | Works |
 
 A match never has null as its time, on either side.
 

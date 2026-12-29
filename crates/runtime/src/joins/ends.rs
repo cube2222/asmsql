@@ -105,7 +105,7 @@ mod tests {
         let mixed = |row: i64| row * 2_654_435_761 % 4_294_967_291 % ROWS;
         let numbers: [(&dyn Fn(i64) -> i64, bool); 3] = [(&|row| mixed(row + 5), false), (&|row| mixed(row) + row % 100, false), (&|row| mixed(row), true)];
         for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
-            let orders: Vec<StoredOrder> = order.iter().map(|number| StoredOrder { by: Expr::column(*number, Type::Int64), null: None, has_ties: true, is_smaller: Some(numbers[*number].1) }).collect();
+            let orders: Vec<StoredOrder> = order.iter().map(|number| StoredOrder { by: Expr::column(*number, Type::Int64), null: None, has_ties: true, is_smaller: Some(numbers[*number].1), numbers: None }).collect();
             let chunk = |first: i64| {
                 let rows = first..first + ROWS / 10;
                 let mut chunk = Chunk::with_keys(vec![0; rows.clone().count()], 1, &memory).unwrap();

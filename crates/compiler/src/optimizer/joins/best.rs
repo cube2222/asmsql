@@ -44,6 +44,10 @@ impl Joins {
         let (Some(best), [condition], [left], false) = (&link.best, &link.rest[..], &link.left[..], link.kind.keeps_right()) else { return None };
         let (of_left, of_right) = (self.end(condition, *left)?, self.end(condition, link.right)?);
         let is_smaller = matches!(of_right.op, Comparison::Lt | Comparison::Le);
+        // The numbers of texts only say which one of two is larger if one of them is stored.
+        if of_right.order.ty.is_text() {
+            return None;
+        }
         // Only filters can compare texts for pairs of rows.
         let compares_texts = [&of_left, &of_right].iter().any(|end| end.value.inputs().iter().any(|input| input.compares_texts()));
         let has_order = is_smaller == best.is_largest && self.best_of(link.right).is_some_and(|(order, _)| order == of_right.order);

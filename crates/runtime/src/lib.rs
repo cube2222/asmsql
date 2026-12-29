@@ -72,7 +72,7 @@ use bound::Start;
 use broken::catch;
 use chosen::ChosenTable;
 use compiler::{Command, CopyTo, Kind, Pipelines, Scan, SortedGroups, Statement, with_levels};
-use copy::{Copy, TakesLines};
+use copy::{Copy, Target};
 use find::Opened;
 use limit::{QueryMemory, ReadMemory};
 use program::{Execution, Notes};
@@ -466,8 +466,8 @@ impl Engine {
         let cancel = recording.as_ref().unwrap_or(cancel);
         let tables = self.tables_of(&statement, opened, cancel)?;
         let memory = QueryMemory::new(self.options.query_memory);
-        let copy = to.map(|to| Copy::new(&to.file, &self.options.copy, self.options.threads, &memory)).transpose()?;
-        let result = catch(|| Execution::new(self, &tables, &memory, notes).copying(to.zip(copy.as_ref())).run(&statement, cancel));
+        let copy = to.map(|to| Copy::new(to, &self.options.copy, self.options.threads, &memory)).transpose()?;
+        let result = catch(|| Execution::new(self, &tables, &memory, notes).copying(copy.as_ref()).run(&statement, cancel));
         self.keep_memory(memory.most());
         let (rows, names) = result.map_err(|error| if let Error::Line(broken) = error { self.io.block_on(broken.with_number()) } else { error })?;
         if let Some(copy) = copy {
@@ -487,13 +487,13 @@ impl Engine {
     }
 
     /// Runs a query over a single table.
-    fn run_table(&self, table: &Table, pipelines: &Pipelines, to: Option<&dyn TakesLines>, memory: &QueryMemory, cancel: &Cancel) -> Result<Rows> {
+    fn run_table(&self, table: &Table, pipelines: &Pipelines, to: Option<&dyn Target>, memory: &QueryMemory, cancel: &Cancel) -> Result<Rows> {
         let input = WholeTable { engine: self, table, scan: &pipelines.scan, memory };
         self.run(&input, &[(pipelines, self.filtering(table))], to, memory, cancel)
     }
 
     /// The same for several tables, one after the other, see [`Pipelines::over_sides`].
-    fn run_tables(&self, tables: &[Arc<Table>], pipelines: &[Pipelines], to: Option<&dyn TakesLines>, memory: &QueryMemory, cancel: &Cancel) -> Result<Rows> {
+    fn run_tables(&self, tables: &[Arc<Table>], pipelines: &[Pipelines], to: Option<&dyn Target>, memory: &QueryMemory, cancel: &Cancel) -> Result<Rows> {
         let input = WholeTables { engine: self, tables: tables.iter().zip(pipelines).map(|(table, pipelines)| (&**table, &pipelines.scan)).collect(), memory };
         let pipelines: Vec<(&Pipelines, Filtering)> = pipelines.iter().zip(tables).map(|(pipelines, table)| (pipelines, self.filtering(table))).collect();
         self.run(&input, &pipelines, to, memory, cancel)
@@ -507,13 +507,13 @@ impl Engine {
 
     /// Runs the pipelines of a query over all rows of the input. If these are from several tables, each of them has its own. With `to`, rows that aren't sorted go to a
     /// file right away, and aren't part of the result.
-    fn run(&self, input: &impl Input, tables: &[(&Pipelines, Filtering)], to: Option<&dyn TakesLines>, memory: &QueryMemory, cancel: &Cancel) -> Result<Rows> {
+    fn run(&self, input: &impl Input, tables: &[(&Pipelines, Filtering)], to: Option<&dyn Target>, memory: &QueryMemory, cancel: &Cancel) -> Result<Rows> {
         let rows = self.run_kind(input, tables, to, memory, cancel)?;
         // What's calculated after sorting isn't copied anymore.
         Ok(rows.with_constants(tables.iter().flat_map(|(pipelines, _)| pipelines.constant_texts()).collect()))
     }
 
-    fn run_kind(&self, input: &impl Input, tables: &[(&Pipelines, Filtering)], to: Option<&dyn TakesLines>, memory: &QueryMemory, cancel: &Cancel) -> Result<Rows> {
+    fn run_kind(&self, input: &impl Input, tables: &[(&Pipelines, Filtering)], to: Option<&dyn Target>, memory: &QueryMemory, cancel: &Cancel) -> Result<Rows> {
         let kind = &tables[0].0.kind;
         if kind.output().limit == Some(0) {
             return Ok(Rows::default());

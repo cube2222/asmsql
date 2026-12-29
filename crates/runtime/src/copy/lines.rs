@@ -1,45 +1,22 @@
 //! Collects the lines that a query returns, and writes them in order.
 
-use super::{Copy, in_order::{Consumer, InOrder}};
-use crate::{Result, Rows, limit::{QueryMemory, Reservation}, schedule::{Cancel, Stop, in_parallel}};
+use super::{Copy, RowWriter, Target, in_order::{Consumer, InOrder}};
+use crate::{Result, limit::Reservation, schedule::{Cancel, Stop}};
 use compiler::{OutputColumn, Text};
-use std::{mem::take, ops::Range};
-
-/// How many rows a thread copies at once, if they are in memory already.
-const ROWS_AT_ONCE: usize = 1 << 13;
+use std::{mem::{replace, take}, ops::Range};
 
 /// Blocks that are smaller than that are written together.
 const SMALL: usize = 1 << 18;
 
-/// The lines of a file while they are written. If the query runs again in another way, this [starts again](Self::start_again).
+/// The lines of a file while they are written.
 pub struct Lines<'a> {
     copy: &'a Copy<'a>,
     blocks: InOrder<Written<'a>>,
 }
 
-/// What a thread that makes lines needs of it.
-pub trait TakesLines: Sync {
-    /// Leaves out all other rows. The writers have to know that they are `some`.
-    fn only(&self, needed: Range<usize>);
-
-    fn memory(&self) -> &QueryMemory;
-
-    /// How many bytes a block should have.
-    fn block_size(&self) -> usize;
-
-    /// Has to be called for each part of the table, with its number.
-    fn start_part(&self, number: usize);
-
-    /// Adds lines to a part. Waits if there are too many already, unless the query stops.
-    fn add(&self, part: usize, block: Block, stop: &Stop) -> Result<()>;
-
-    /// Adds the last lines of a part.
-    fn end_part(&self, number: usize, block: Block) -> Result<()>;
-}
-
 /// Several lines, one after the other.
 #[derive(Default)]
-pub struct Block {
+struct Block {
     bytes: Vec<u8>,
     rows: usize,
     /// Where each line ends, if some of them may be left out.
@@ -102,80 +79,32 @@ impl<'a> Consumer for Written<'a> {
 impl<'a> Lines<'a> {
     /// If there are rows from before in the file, they are gone.
     pub fn new(copy: &'a Copy<'a>) -> Result<Self> {
-        let waiting = (copy.options.waiting * copy.threads).min(copy.memory.left() / 4);
-        Ok(Lines { copy, blocks: InOrder::new(Written::new(copy)?, waiting) })
+        Ok(Lines { copy, blocks: InOrder::new(Written::new(copy)?, copy.most_waiting()) })
     }
+}
 
-    /// Takes back everything that was written.
-    pub fn start_again(&self) -> Result<()> {
+impl Target for Lines<'_> {
+    fn start_again(&self) -> Result<()> {
         self.blocks.start_again(Written::new(self.copy)?);
         Ok(())
     }
 
-    /// Writes the rows of a result.
-    pub fn add_rows(&self, rows: &Rows, cancel: &Cancel) -> Result<()> {
-        if rows.is_empty() {
-            return Ok(());
-        }
-        let (width, column) = (rows.width(), &rows.columns()[0]);
-        let (mut tasks, mut room): (Vec<Vec<&[i64]>>, usize) = (vec![], 0);
-        for piece in rows.pieces().flat_map(|piece| piece.chunks(ROWS_AT_ONCE * width)) {
-            if piece.len() > room {
-                tasks.push(vec![]);
-                room = ROWS_AT_ONCE * width;
-            }
-            room -= piece.len();
-            tasks.last_mut().expect("there's one").push(piece);
-        }
-        let threads = self.copy.threads.min(tasks.len());
-        let start = || Ok(LineWriter::new(self, Stop::new(cancel), false));
-        in_parallel(threads, tasks.into_iter().enumerate(), cancel, start, |writer, (number, pieces)| {
-            writer.start_part(number);
-            // Their strings are in memory for as long as the rows.
-            pieces.into_iter().try_for_each(|piece| unsafe { writer.add(piece, width, column) })?;
-            writer.end_part()
-        })?;
-        Ok(())
-    }
-
-    /// Returns how many rows there are.
-    pub fn finish(self) -> Result<usize> {
-        self.blocks.finish()?.finish()
-    }
-}
-
-impl TakesLines for Lines<'_> {
     fn only(&self, needed: Range<usize>) {
         self.blocks.change(|written| written.needed = needed);
     }
 
-    fn memory(&self) -> &QueryMemory {
-        self.copy.memory
+    fn writer(&self, stop: Stop, are_some: bool) -> Box<dyn RowWriter + Send + '_> {
+        Box::new(LineWriter { to: self, stop, are_some, part: 0, block: Block::default(), usual: 0, reservation: self.copy.memory.nothing() })
     }
 
-    fn block_size(&self) -> usize {
-        self.copy.options.block
-    }
-
-    fn start_part(&self, number: usize) {
-        self.blocks.start(number);
-    }
-
-    fn add(&self, part: usize, block: Block, stop: &Stop) -> Result<()> {
-        let bytes = block.bytes.capacity();
-        self.blocks.add(part, (block, self.copy.memory.reserve(bytes)?), bytes, || stop.is_stopped())
-    }
-
-    fn end_part(&self, number: usize, block: Block) -> Result<()> {
-        let bytes = block.bytes.capacity();
-        let last = if block.rows > 0 { Some(((block, self.copy.memory.reserve(bytes)?), bytes)) } else { None };
-        self.blocks.end(number, last)
+    fn finish(self: Box<Self>, _: &Cancel) -> Result<usize> {
+        self.blocks.finish()?.finish()
     }
 }
 
 /// A thread's end of it.
-pub struct LineWriter<'a> {
-    to: &'a dyn TakesLines,
+struct LineWriter<'a, 'b> {
+    to: &'a Lines<'b>,
     stop: Stop,
     /// Whether some rows may be left out.
     are_some: bool,
@@ -184,25 +113,31 @@ pub struct LineWriter<'a> {
     /// What it has so far. The next one probably gets as large as the last one.
     block: Block,
     usual: usize,
-    reservation: Reservation<'a>,
+    reservation: Reservation<'b>,
 }
 
-impl<'a> LineWriter<'a> {
-    pub fn new(to: &'a dyn TakesLines, stop: Stop, are_some: bool) -> Self {
-        LineWriter { to, stop, are_some, part: 0, block: Block::default(), usual: 0, reservation: to.memory().nothing() }
+impl<'b> LineWriter<'_, 'b> {
+    /// Also returns its size.
+    fn take_block(&mut self) -> Option<((Block, Reservation<'b>), usize)> {
+        if self.block.rows == 0 {
+            return None;
+        }
+        self.usual = self.block.bytes.len();
+        let reservation = replace(&mut self.reservation, self.to.copy.memory.nothing());
+        let block = take(&mut self.block);
+        let size = block.bytes.capacity();
+        Some(((block, reservation), size))
     }
+}
 
-    pub fn start_part(&mut self, number: usize) {
+impl RowWriter for LineWriter<'_, '_> {
+    fn start_part(&mut self, number: usize) {
         self.part = number;
-        self.to.start_part(number);
+        self.to.blocks.start(number);
     }
 
-    /// Adds some rows. Each has `width` numbers, and its line is in this column.
-    ///
-    /// # Safety
-    /// The strings of the lines must be there. They aren't needed anymore afterwards.
-    pub unsafe fn add(&mut self, rows: &[i64], width: usize, column: &OutputColumn) -> Result<()> {
-        let at = column.value;
+    unsafe fn add(&mut self, rows: &[i64], width: usize, columns: &[OutputColumn]) -> Result<()> {
+        let at = columns[0].value;
         let lines = || rows.chunks_exact(width).map(|row| unsafe { &*row[at..at + 2].as_ptr().cast::<Text>() });
         let bytes = &mut self.block.bytes;
         bytes.reserve(lines().map(Text::len).sum::<usize>().max(self.usual.saturating_sub(bytes.len())));
@@ -223,30 +158,20 @@ impl<'a> LineWriter<'a> {
             }
         }
         bytes.extend_from_slice(run);
-        if bytes.len() >= self.to.block_size() {
-            let block = self.take_block();
-            self.to.add(self.part, block, &self.stop)?;
+        if bytes.len() >= self.to.copy.options.block && let Some((block, size)) = self.take_block() {
+            self.to.blocks.add(self.part, block, size)?;
+            self.to.blocks.wait(self.part, || self.stop.is_stopped());
         }
         Ok(())
     }
 
-    fn take_block(&mut self) -> Block {
-        self.usual = self.block.bytes.len();
-        self.reservation.shrink_to(0);
-        take(&mut self.block)
+    fn end_part(&mut self) -> Result<()> {
+        let last = self.take_block();
+        self.to.blocks.end(self.part, last)
     }
 
-    pub fn end_part(&mut self) -> Result<()> {
-        let block = self.take_block();
-        self.to.end_part(self.part, block)
-    }
-
-    /// The rest of a part that has no end because nothing more is needed. This is only for after all threads are done.
-    pub fn pass_on_rest(&mut self) -> Result<()> {
-        if self.block.rows == 0 {
-            return Ok(());
-        }
-        let block = self.take_block();
-        self.to.add(self.part, block, &self.stop)
+    fn pass_on_rest(&mut self) -> Result<()> {
+        let Some((block, size)) = self.take_block() else { return Ok(()) };
+        self.to.blocks.add(self.part, block, size)
     }
 }

@@ -1,6 +1,6 @@
 # Writing files with `COPY TO`
 
-A part of step 12 of the [action plan](../current_status.md#action-plan). Designed on 2026-12-29, and not built yet.
+A part of step 12 of the [action plan](../current_status.md#action-plan). Designed on 2026-12-29. Steps 1 and 2 are built, and how they work is in [writing files](../architecture/writing-files.md).
 
 **Goal:** the result of a query can go to a Parquet, CSV or JSON file, on all cores, and without all of it being in memory.
 
@@ -48,7 +48,7 @@ Tried with DuckDB 2.0.1, DataFusion 56 and PostgreSQL 18.7. PostgreSQL's replaci
 - **Files that are fast to read, also for others:** row groups of about 122,880 rows, exact smallest and largest values, a page index, and Bloom filters where a dictionary doesn't fit.
 - **Copying Parquet to Parquet** could take over pages as they are, if a column stays the same and no row is left out. That's for later.
 
-**Our own hashes:** rows of a grouping come in the order of their hashes. If such a file is read by another query, its [first part](../../crates/compiler/src/hash.rs) uses the same ones, and grouping could get slow. So a file must not have that order, or that order must not matter.
+**Our own hashes:** rows of a grouping come in the order of their hashes. If such a file is read by another query, its [first part](../../crates/compiler/src/hash.rs) would use the same ones, and grouping could get slow. So for `COPY`, they depend on which versions of which files are read: the size and the time of the last change, or the ETag on S3. A fixed other seed wouldn't be enough, because a statement can read what it has written before.
 
 ## What has to work
 
@@ -60,11 +60,27 @@ Tried with DuckDB 2.0.1, DataFusion 56 and PostgreSQL 18.7. PostgreSQL's replaci
 
 ## Steps
 
-1. The statement, CSV and JSON, in order, with memory that stays limited, and the change of names at the end.
-2. Parquet with plain values, dictionaries, statistics and Snappy.
+1. **Done:** the statement, CSV and JSON, in order, with memory that stays limited, and the change of names at the end.
+2. **Done:** Parquet with plain values, dictionaries, statistics and Snappy.
 3. The other encodings, zstd and gzip, the page index and Bloom filters.
 4. `PARTITION_BY`, and S3.
 
 **Tests:** all random tables of the tests are written and then read again, by us and by DuckDB, and Parquet also by PyArrow. Texts with quotes, delimiters, line breaks and bytes that aren't UTF-8. Queries that fail or get cancelled in the middle, a full disk, folders that aren't there, and files that nobody may write.
 
 **Measure:** `lineitem` in all formats against DuckDB and DataFusion, to `/dev/null` and to memory, so that the disk doesn't matter. Also how large the files are, and how fast each engine reads them.
+
+## Results so far
+
+`lineitem` at scale factor 1, read from a Parquet file and written to memory (JSON to `/dev/null`), on the Graviton5 with 8 cores, next to other jobs. CPU time, and the time on the clock:
+
+| | DuckDB | DataFusion | Ours |
+|---|---|---|---|
+| CSV | 4.0 s, 1.8 s | - | 1.2 s, 0.65 s |
+| JSON | 5.4 s, 2.3 s | - | 1.1 s, 0.45 to 0.7 s |
+| Parquet | 2.9 s, 1.3 s | 3.1 s, 1.8 s | 1.5 s, 0.65 s |
+| Size of the Parquet file | 205 MB | 154 MB, with zstd | 205 MB |
+
+- **Reading it again:** a query over nine columns takes both engines as long as with DuckDB's file, and longer with DataFusion's, because of zstd.
+- **Half of our time for Parquet is Snappy.** The first kernel was slower than plain Rust, because it compared 16 bytes at once. Most copies are short, and nothing can go on before the length is known, so it looks at 8 bytes in a normal register first. Now it takes 0.6 s of CPU time, about as long as Rust. What helps more comes with step 3: numbers such as `l_partkey` don't need Snappy at all if they're stored as differences with few bits, and take half of the space.
+- **Texts that come many times** are found by their address while rows arrive, without looking at them. That saved a fifth of the time without compression.
+- **Memory:** about 1 GB for ours, and 1.5 GB for DuckDB. Most of it is what's waiting, and the file that's read.

@@ -3,7 +3,7 @@
 use crate::broken::fail;
 use backend::{Function, Kernel, Pool};
 use compiler::{
-    ConvertFn, Converter, CopyFn, DecodeFn, Decoder, KeyFindFn, KeyFinder, NullsFn, Snappy, SnappyFn, SortFn, Sorter, TextDecodeFn, TextDecoder, copy_matches, csv,
+    CompressFn, ConvertFn, Converter, CopyFn, DecodeFn, Decoder, KeyFindFn, KeyFinder, NullsFn, Snappy, SnappyFn, SortFn, Sorter, TextDecodeFn, TextDecoder, copy_matches, csv,
     ColumnType, Type,
     json::{self, JsonFindFn, JsonFinder, UnescapeFn},
     levels::{self, MOST_LEVEL_BITS, ReachedFn, RowsFn, StartsFn, UnpackFn},
@@ -129,6 +129,12 @@ pub fn unescape(has_many: bool) -> UnescapeFn {
 pub fn snappy(variant: Snappy) -> SnappyFn {
     static KERNELS: [OnceLock<Kernel>; Snappy::ALL.len()] = [const { OnceLock::new() }; Snappy::ALL.len()];
     unsafe { KERNELS[variant as usize].get_or_init(|| compile(|| variant.generate())).function() }
+}
+
+/// The one for compressing.
+pub fn snappy_compressor() -> CompressFn {
+    static KERNEL: OnceLock<Kernel> = OnceLock::new();
+    unsafe { KERNEL.get_or_init(|| compile(compiler::snappy_compressor)).function() }
 }
 
 /// The kernel that decodes literals of this many blocks at once, for zstd. The first caller generates it, as for the next two.

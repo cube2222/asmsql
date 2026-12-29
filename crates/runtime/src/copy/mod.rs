@@ -1,39 +1,79 @@
 //! Writes the rows of a query to a file, for `COPY ... TO`.
 //!
 //! ```text
-//! threads make rows → each one collects lines in blocks → those that are next are written → the file gets its name
+//! threads make rows → each one collects some of them → those that are next are written → the file gets its name
 //! ```
 //!
-//! For CSV and JSON, the query returns [lines](compiler::CopyTo::lines), so its rows only have to be put together here. If nothing sorts or groups them, that
-//! happens while the query runs, and there are never more than some of them in memory.
+//! For CSV and JSON, the query returns [lines](compiler::CopyTo::rows), so these only have to be put together here. For Parquet, rows become columns. If nothing sorts them,
+//! all of that happens while the query runs, and there are never more than some rows in memory.
 
 mod file;
 mod in_order;
 mod lines;
+mod parquet;
 
 pub use file::remove_unfinished;
-pub use lines::{LineWriter, Lines, TakesLines};
 
-use crate::{Result, limit::QueryMemory};
+use crate::{Result, Rows, limit::QueryMemory, schedule::{Cancel, Stop, in_parallel}};
+use compiler::{CopyFormat, CopyTo, OutputColumn, Type};
 use file::NewFile;
-use std::sync::Mutex;
+use lines::Lines;
+use parquet::RowGroups;
+use std::{ops::Range, sync::Mutex};
 
 #[derive(Clone)]
 pub struct CopyOptions {
-    /// How many bytes a thread collects before it passes them on.
+    /// How many bytes of lines a thread collects before it passes them on.
     pub block: usize,
+    /// The same for the rows of a Parquet file.
+    pub piece: usize,
     /// How many bytes may wait for being written, for each thread.
     pub waiting: usize,
 }
 
 impl Default for CopyOptions {
     fn default() -> Self {
-        CopyOptions { block: 1 << 20, waiting: 64 << 20 }
+        CopyOptions { block: 1 << 20, piece: 1 << 14, waiting: 64 << 20 }
     }
+}
+
+/// How many rows a thread takes at once, if they are in memory already.
+const ROWS_AT_ONCE: usize = 1 << 13;
+
+/// Where the rows of a query go. All threads share it.
+pub trait Target: Sync {
+    /// Takes back everything that was written, because the query runs again in another way.
+    fn start_again(&self) -> Result<()>;
+
+    /// Leaves out all other rows. That's before the first ones come, and the writers have to know that they are `some`.
+    fn only(&self, needed: Range<usize>);
+
+    /// A thread's end of it.
+    fn writer(&self, stop: Stop, are_some: bool) -> Box<dyn RowWriter + Send + '_>;
+
+    /// Writes the rest. Returns how many rows there are.
+    fn finish(self: Box<Self>, cancel: &Cancel) -> Result<usize>;
+}
+
+pub trait RowWriter {
+    /// The next rows are from another part of the table, which has this number.
+    fn start_part(&mut self, number: usize);
+
+    /// Adds some rows. Each has `width` numbers. This waits if there are too many already, unless the query stops.
+    ///
+    /// # Safety
+    /// Their strings must be there. They aren't needed anymore afterwards.
+    unsafe fn add(&mut self, rows: &[i64], width: usize, columns: &[OutputColumn]) -> Result<()>;
+
+    fn end_part(&mut self) -> Result<()>;
+
+    /// The rest of a part that has no end because nothing more is needed. This is only for after all threads are done.
+    fn pass_on_rest(&mut self) -> Result<()>;
 }
 
 /// A file that a statement writes.
 pub struct Copy<'a> {
+    pub to: &'a CopyTo,
     file: Mutex<NewFile>,
     /// What comes before the first row.
     start: Mutex<Vec<u8>>,
@@ -43,11 +83,11 @@ pub struct Copy<'a> {
 }
 
 impl<'a> Copy<'a> {
-    pub fn new(name: &str, options: &'a CopyOptions, threads: usize, memory: &'a QueryMemory) -> Result<Self> {
-        Ok(Copy { file: Mutex::new(NewFile::create(name)?), start: Mutex::default(), options, threads, memory })
+    pub fn new(to: &'a CopyTo, options: &'a CopyOptions, threads: usize, memory: &'a QueryMemory) -> Result<Self> {
+        Ok(Copy { to, file: Mutex::new(NewFile::create(&to.file)?), start: Mutex::default(), options, threads, memory })
     }
 
-    /// See [`CopyTo::lines`](compiler::CopyTo::lines). That's known before any rows.
+    /// See [`CopyTo::rows`]. That's known before any rows.
     pub fn set_start(&self, start: Vec<u8>) {
         *self.start.lock().unwrap() = start;
     }
@@ -55,6 +95,45 @@ impl<'a> Copy<'a> {
     /// Whether what was written can be taken back.
     pub fn can_start_again(&self) -> bool {
         self.file.lock().unwrap().can_start_again()
+    }
+
+    /// Starts to write rows with these columns. If there are some from before in the file, they are gone.
+    pub fn start(&self, names: &[String], types: Vec<Type>) -> Result<Box<dyn Target + '_>> {
+        Ok(match &self.to.format {
+            CopyFormat::Csv(_) | CopyFormat::Json => Box::new(Lines::new(self)?),
+            CopyFormat::Parquet(options) => Box::new(RowGroups::new(self, options, names, types)?),
+        })
+    }
+
+    /// How many bytes may wait for being written.
+    fn most_waiting(&self) -> usize {
+        (self.options.waiting * self.threads).min(self.memory.left() / 4)
+    }
+
+    /// Writes the rows of a result.
+    pub fn add_rows(&self, to: &dyn Target, rows: &Rows, cancel: &Cancel) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let width = rows.width();
+        let (mut tasks, mut room): (Vec<Vec<&[i64]>>, usize) = (vec![], 0);
+        for piece in rows.pieces().flat_map(|piece| piece.chunks(ROWS_AT_ONCE * width)) {
+            if piece.len() > room {
+                tasks.push(vec![]);
+                room = ROWS_AT_ONCE * width;
+            }
+            room -= piece.len();
+            tasks.last_mut().expect("there's one").push(piece);
+        }
+        let threads = self.threads.min(tasks.len());
+        let start = || Ok(to.writer(Stop::new(cancel), false));
+        in_parallel(threads, tasks.into_iter().enumerate(), cancel, start, |writer, (number, pieces)| {
+            writer.start_part(number);
+            // Their strings are in memory for as long as the rows.
+            pieces.into_iter().try_for_each(|piece| unsafe { writer.add(piece, width, rows.columns()) })?;
+            writer.end_part()
+        })?;
+        Ok(())
     }
 
     /// All rows are there.

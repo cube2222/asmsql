@@ -46,7 +46,7 @@ impl Engine {
             let sources = tables.iter().zip(&schemas).zip(statement.tables()).map(|((table, schema), name)| table.source(name.clone()).with_columns(schema)).collect();
             let program = |known: &Known| {
                 let program = statement.program(&schemas, known)?;
-                Ok(if let Some(to) = to { to.lines(program)?.0 } else { program })
+                Ok(if let Some(to) = to { to.rows(program)?.0 } else { program })
             };
             let mut lines = compiler::explain(&program, to, sources, &self.options.optimizer)?;
             // About files that aren't needed.

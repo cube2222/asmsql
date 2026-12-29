@@ -8,7 +8,7 @@
 //! ```
 
 use super::{making_json, script::Tokens, types, unsupported};
-use crate::{CsvField, Expr, Facts, Origin, Plan, Program, Query, Replace, Result, TextFunction, Type, lists::values_of};
+use crate::{CsvField, Expr, Facts, Origin, Plan, Program, Query, Replace, Result, TextFunction, Type, lists::values_of, print::grouped};
 use sqlparser::tokenizer::{Token, TokenWithSpan};
 use std::collections::HashSet;
 
@@ -24,7 +24,20 @@ pub enum CopyFormat {
     Csv(CsvOptions),
     /// An object in each line.
     Json,
+    Parquet(ParquetOptions),
 }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParquetOptions {
+    /// With Snappy, unless that hardly makes a column smaller.
+    pub is_compressed: bool,
+    /// How many rows a row group has.
+    pub row_group: usize,
+}
+
+/// As in DuckDB. A thread needs all rows of a row group at the same time, and readers can skip each of them.
+const USUAL_ROW_GROUP: usize = 60 << 11;
+const MOST_IN_ROW_GROUP: usize = 100_000_000;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct CsvOptions {
@@ -124,7 +137,7 @@ impl CopyTo {
                 "csv" | "tsv" => "csv".into(),
                 "json" | "jsonl" | "ndjson" => "json".into(),
                 "parquet" => "parquet".into(),
-                _ => return unsupported(format!("`COPY` to `{file}`, because its ending doesn't say which format it should have. An option can: `(FORMAT csv)` or `(FORMAT json)`")),
+                _ => return unsupported(format!("`COPY` to `{file}`, because its ending doesn't say which format it should have. An option can: `(FORMAT csv)`, `(FORMAT json)` or `(FORMAT parquet)`")),
             },
         };
         let format = match &format[..] {
@@ -146,6 +159,22 @@ impl CopyTo {
                 given.end("JSON files", "only `FORMAT`")?;
                 CopyFormat::Json
             }
+            "parquet" => {
+                let is_compressed = match given.text(&["compression", "codec"])?.map(|name| name.to_lowercase()).as_deref() {
+                    None | Some("snappy") => true,
+                    Some("none" | "uncompressed") => false,
+                    Some(other) => return unsupported(format!("`{other}` for the option `COMPRESSION`, which can be `snappy` or `none`")),
+                };
+                let row_group = match given.text(&["row_group_size"])? {
+                    None => USUAL_ROW_GROUP,
+                    Some(rows) => match rows.parse() {
+                        Ok(rows @ 1..=MOST_IN_ROW_GROUP) => rows,
+                        _ => return unsupported(format!("`{rows}` for the option `ROW_GROUP_SIZE`, which is a number of rows, and at most 100 million")),
+                    },
+                };
+                given.end("Parquet files", "`COMPRESSION` and `ROW_GROUP_SIZE`")?;
+                CopyFormat::Parquet(ParquetOptions { is_compressed, row_group })
+            }
             other => return unsupported(format!("writing files with the format `{other}`")),
         };
         Ok(CopyTo { file, format })
@@ -156,15 +185,19 @@ impl CopyTo {
         self.file == "/dev/stdout"
     }
 
-    /// The same program, but its result is a line of the file for each row. Also returns what comes before the first one.
-    pub fn lines(&self, mut program: Program) -> Result<(Program, Vec<u8>)> {
-        let root = &program.queries[program.root];
+    /// The program for a file. For CSV and JSON, its result is a line for each row, and this also returns what comes before the first one.
+    pub fn rows(&self, mut program: Program) -> Result<(Program, Vec<u8>)> {
+        let root = &mut program.queries[program.root];
         let (names, columns) = (different(&root.names), root.all_columns());
+        if let CopyFormat::Parquet(_) = self.format {
+            root.names = names;
+            return Ok((program, vec![]));
+        }
         let types: Vec<Type> = columns.iter().map(|column| column.ty).collect();
         let columns = types.iter().zip(&columns).enumerate().map(|(number, (ty, column))| if types::is_null(column) { Expr::null(*ty) } else { Expr::column(number, *ty) }).collect();
         let (line, start) = match &self.format {
             CopyFormat::Csv(options) => (options.line(columns)?, if options.has_header { options.header(&names) } else { vec![] }),
-            CopyFormat::Json => (json_line(names, columns)?, vec![]),
+            _ => (json_line(names, columns)?, vec![]),
         };
         let facts = Facts::unknown(types);
         let plan = Plan::Project { input: Box::new(Plan::Scan { origin: Origin::Query(program.root), facts }), columns: vec![line] };
@@ -179,6 +212,7 @@ impl CopyTo {
         let format = match &self.format {
             CopyFormat::Csv(options) => format!("CSV with {} between the values, and {} header", character(options.delimiter), if options.has_header { "a" } else { "no" }),
             CopyFormat::Json => "JSON with an object in each line".into(),
+            CopyFormat::Parquet(options) => format!("Parquet with {} rows in each row group, {}", grouped(options.row_group), if options.is_compressed { "compressed with Snappy where that helps" } else { "without compression" }),
         };
         format!("write the rows to {} as {format}", self.file)
     }
@@ -236,7 +270,7 @@ impl CsvOptions {
     fn needs_quotes(&self, ty: Type) -> bool {
         let possible: &[u8] = match ty.without_zone() {
             Type::Boolean => b"truefalse",
-            Type::Int32 | Type::Int64 | Type::Decimal { .. } | Type::LargeDecimal { .. } => b"0123456789-.",
+            Type::Int32 | Type::Int64 | Type::UInt64 | Type::Decimal { .. } | Type::LargeDecimal { .. } => b"0123456789-.",
             Type::Float32 | Type::Float64 => b"0123456789-+.einfa",
             // Some are infinite, or before the year 1.
             Type::Date | Type::Time | Type::TimeNs | Type::Timestamp | Type::TimestampNs => b"0123456789-+:. (BC)infty",

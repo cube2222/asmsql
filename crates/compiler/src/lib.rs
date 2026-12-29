@@ -43,7 +43,7 @@ pub use optimizer::extremes::{ExtremeColumn, OverExtremes};
 pub use hash::{Hashing, seed_for_file};
 pub use finder::{BUCKET, CopyFn, CopyState, KEYS_IN_BUCKET, KeyBucket, KeyFindFn, KeyFinder, KeyShape, KeyState, copy_matches, filter_bits, hash_key};
 pub use floats::FloatFunction;
-pub use front_end::{Command, CopyFormat, CopyTo, CsvOptions, Statement, commands, with_levels};
+pub use front_end::{Command, CopyFormat, CopyTo, CsvOptions, ParquetOptions, Statement, commands, with_levels};
 pub use generate::{
     CONCAT_SLACK, ColumnBatch, DIVISION_BY_ZERO, DONE, GroupState, NewText, NumberSet, NumberTable, OUT_OF_RANGE, OffsetTable, PipelineFn, ROWS_PER_STEP, SUM_OVERFLOW, TextRoom, constants,
 };
@@ -64,7 +64,9 @@ pub use zones::{Stretches, Zone, ZoneFunction, ZoneKind, printed_offset};
 pub use optimizer::{ComparingPairs, FrontEnd, Optimization, OptimizerOptions, Outcome, Part, Planner, Source, Stored, SubqueryFilters, Then, explain, filters_of_names};
 pub use program::{Added, Chosen, Compared, Constants, First, FirstOfEach, Known, Line, Named, Origin, Program, Progression, Query, Recursion, Rounds, Side, SubqueryId, Unnested, Wanted};
 pub use sketch::{EXACT, Sketch};
-pub use snappy::{FIRST_CHUNK, SNAPPY_SLACK, SNAPPY_TAIL, Snappy, SnappyFn, SnappyState, SnappyTables};
+pub use snappy::{
+    CompressFn, CompressorState, FIRST_CHUNK, SNAPPY_BLOCK, SNAPPY_COMPRESSOR_SLACK, SNAPPY_PLACES, SNAPPY_SLACK, SNAPPY_TAIL, Snappy, SnappyFn, SnappyState, SnappyTables, snappy_compressor,
+};
 pub use sort::{GroupBounds, KNOWN_TEXTS, KnownText, Place, SortFn, SortState, Sorter, SplitNode, SplitTree, logarithm, string_word};
 pub use text::{intervals, json as json_values, list as lists, moments};
 pub use text::{

@@ -22,8 +22,9 @@ Tables are paths of files, such as 'hits.parquet', 'hits_*.parquet' or 's3://buc
 it uses the same settings as AWS's own tools. Besides Parquet, it reads JSON with an object in each line
 ('.json', '.jsonl', '.ndjson'), and values with commas, semicolons, bars or tabs in between ('.csv', '.tsv').
 The first 1000 rows of these say which columns there are, and what their types are, unless there's another number.
-COPY (SELECT ...) TO 'result.csv' writes a file, also with options such as (FORMAT csv, HEADER false, DELIMITER ';',
-QUOTE '\"', NULL 'NA'). It appears once it's complete, and replaces another one with that name.
+COPY (SELECT ...) TO 'result.parquet' writes a file. It can also be CSV or JSON, and have options, such as (HEADER false,
+DELIMITER ';', QUOTE '\"', NULL 'NA') for CSV, or (COMPRESSION none, ROW_GROUP_SIZE 100000) for Parquet. It appears once it's
+complete, and replaces another one with that name.
 Groups, sorting, joins and the result may take half of the machine's memory, unless there's another limit.
 Timestamps with a time zone are shown in the one of the machine, or in another one such as Europe/Warsaw.
 With --record, it says what it decided while the query ran. To see what a decision is worth, --without leaves out an

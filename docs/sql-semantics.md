@@ -544,7 +544,10 @@ Everybody reads an empty field in CSV as null, and also `""`.
 | `NaN` in JSON | - | `NaN`, which isn't JSON | `null` | `null` |
 | `1.50` in JSON | - | `1.5` | `1.50` | `1.50` |
 | A failure in the middle | **Half a file** | The old file stays | **An empty file** | The old file stays |
-| `COPY ... TO '/dev/stdout'` into a file with something in it | - | **Overwrites it** | - | Goes on after it |
+| `COPY ... TO '/dev/stdout'` into a file with something in it | - | [Overwrites it](other_engine_bugs.md#copy-to-the-output-removes-what-was-written-before) | - | Goes on after it |
+| Negative intervals in Parquet | - | Error | Error for all intervals | Error |
+| Intervals with microseconds in Parquet | - | Cut to milliseconds | Error for all intervals | Like DuckDB, because the format has nothing smaller |
+| Texts that aren't valid UTF-8 in Parquet | - | - | - | The column is declared as bytes |
 
 ## They all agree
 

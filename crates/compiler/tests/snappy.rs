@@ -1,8 +1,10 @@
 //! Runs the Snappy decompressors on random elements of all kinds, in the interpreter to check what
-//! memory they access, and as machine code.
+//! memory they access, and as machine code. The same goes for the compressor, with random bytes.
 
 use backend::{Kernel, Pool};
-use compiler::{FIRST_CHUNK, SNAPPY_SLACK, SNAPPY_TAIL, Snappy, SnappyFn, SnappyState, SnappyTables};
+use compiler::{
+    CompressFn, CompressorState, FIRST_CHUNK, SNAPPY_BLOCK, SNAPPY_COMPRESSOR_SLACK, SNAPPY_PLACES, SNAPPY_SLACK, SNAPPY_TAIL, Snappy, SnappyFn, SnappyState, SnappyTables, snappy_compressor,
+};
 use std::{mem::MaybeUninit, ops::Range};
 
 struct Random(u64);
@@ -279,4 +281,117 @@ fn invalid_lengths() {
             }
         }
     });
+}
+
+/// A simple version of the compressor, for a single block. It makes the same choices.
+fn simple_compressor(input: &[u8]) -> Vec<u8> {
+    fn literal(bytes: &[u8], out: &mut Vec<u8>) {
+        match bytes.len() {
+            0 => return,
+            ..=60 => out.push((bytes.len() as u8 - 1) << 2),
+            ..=256 => out.extend([60 << 2, (bytes.len() - 1) as u8]),
+            _ => out.extend([&[61 << 2][..], &(bytes.len() as u16).wrapping_sub(1).to_le_bytes()].concat()),
+        }
+        out.extend(bytes);
+    }
+    fn copy(offset: usize, len: usize, out: &mut Vec<u8>) {
+        match len {
+            68.. => {
+                copy(offset, 64, out);
+                copy(offset, len - 64, out);
+            }
+            65.. => {
+                copy(offset, 60, out);
+                copy(offset, len - 60, out);
+            }
+            ..12 if offset < 2048 => out.extend([(offset >> 8 << 5 | (len - 4) << 2 | 1) as u8, offset as u8]),
+            _ => out.extend([((len - 1) << 2 | 2) as u8, offset as u8, (offset >> 8) as u8]),
+        }
+    }
+    let word = |at: usize| u32::from_le_bytes(input[at..at + 4].try_into().unwrap());
+    let mut places = vec![0; SNAPPY_PLACES];
+    let mut look_up = |at: usize| std::mem::replace(&mut places[(word(at).wrapping_mul(0x1e35_a7bd) >> (32 - SNAPPY_PLACES.ilog2())) as usize], at);
+    let (last, mut out, mut done, mut at) = (input.len().saturating_sub(16), vec![], 0, 1);
+    while at < last {
+        let mut tries = 32;
+        let mut from = look_up(at);
+        while word(from) != word(at) {
+            at += tries >> 5;
+            tries += 1;
+            if at >= last {
+                literal(&input[done..], &mut out);
+                return out;
+            }
+            from = look_up(at);
+        }
+        literal(&input[done..at], &mut out);
+        while word(from) == word(at) {
+            let len = (at..input.len()).take_while(|place| input[*place] == input[from + place - at]).count();
+            copy(at - from, len, &mut out);
+            (at, done) = (at + len, at + len);
+            if at >= last {
+                break;
+            }
+            look_up(at - 1);
+            from = look_up(at);
+        }
+        at += 1;
+    }
+    literal(&input[done..], &mut out);
+    out
+}
+
+/// Bytes where some come again, near and far away.
+fn repetitive(random: &mut Random, size: usize, longest: usize) -> Vec<u8> {
+    let different = random.within(1..257);
+    let mut bytes: Vec<u8> = vec![];
+    while bytes.len() < size {
+        let len = random.within(1..longest);
+        match random.within(0..3) {
+            0 if !bytes.is_empty() => {
+                let start = random.within(0..bytes.len());
+                (start..start + len).for_each(|at| bytes.push(bytes[at]));
+            }
+            1 => bytes.extend((0..len).map(|_| random.within(0..different) as u8)),
+            _ => bytes.extend(vec![random.within(0..different) as u8; len]),
+        }
+    }
+    bytes.truncate(size);
+    bytes
+}
+
+#[test]
+fn compressor() {
+    let function = snappy_compressor();
+    let kernel = Kernel::new(&function.allocate(Pool::ALL));
+    let random = &mut Random(4);
+    let mut are_smaller = 0;
+    for round in 0..3000 {
+        let size = random.within(1..[40, 500, 5000, SNAPPY_BLOCK + 1][round % 4]);
+        let longest = [10, 100, 5000][random.within(0..3)];
+        let block = repetitive(random, size, longest);
+        let expected = simple_compressor(&block);
+        // Different bytes after the end, in case that they are the same as earlier ones.
+        let after = [0, block[0], 0xdd][round % 3];
+        let input = [&block[..], &[after; SNAPPY_COMPRESSOR_SLACK]].concat();
+        let mut output = vec![0xee; 32 + size + size / 6 + SNAPPY_COMPRESSOR_SLACK];
+        let mut places = vec![0u16; SNAPPY_PLACES];
+        let mut state = CompressorState { input: input.as_ptr(), input_end: input[size..].as_ptr(), done: input.as_ptr(), output: output.as_mut_ptr(), places: places.as_mut_ptr() };
+        if round < 400 {
+            let state = &raw mut state;
+            let memory = [range(&input), range(&output), places.as_ptr() as usize..places.as_ptr() as usize + 2 * SNAPPY_PLACES, state as usize..state as usize + size_of::<CompressorState>()];
+            unsafe { function.interpret(&[state as u64], &memory) };
+        } else {
+            unsafe { kernel.function::<CompressFn>()(&mut state) };
+        }
+        let (done, written) = (state.done as usize - input.as_ptr() as usize, state.output as usize - output.as_ptr() as usize);
+        output.truncate(written);
+        let rest = &block[done..];
+        assert!(done > 0 || written == 0);
+        let len = match rest.len() { 0 => 0, ..=60 => 1, ..=256 => 2, _ => 3 };
+        assert_eq!(expected.len(), written + len + rest.len(), "round {round}: {size} bytes");
+        assert!(expected.starts_with(&output) && expected.ends_with(rest), "round {round}: {size} bytes");
+        are_smaller += (expected.len() < size) as usize;
+    }
+    assert!(are_smaller > 1000, "{are_smaller}");
 }

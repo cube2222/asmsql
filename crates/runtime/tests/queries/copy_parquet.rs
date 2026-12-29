@@ -1,0 +1,187 @@
+//! Parquet files from `COPY ... TO`, read again by us, by DuckDB and by PyArrow.
+
+use crate::{common::*, conveniences::check_errors_of, memory::table, random_columns::{random_column, random_lists}};
+use runtime::{CopyOptions, Engine, MemoryColumn, MemoryTable, Options, Type};
+use std::{fs, path::{Path, PathBuf}, process::Command};
+
+fn copy(engine: &Engine, sql: &str, path: &Path, options: &str) {
+    let statement = format!("COPY ({sql}) TO '{}' {options}", path.display());
+    engine.query(&statement).unwrap_or_else(|error| panic!("{statement}: {error}"));
+}
+
+/// What DuckDB says about a file.
+fn asked(path: &Path, sql: &str) -> String {
+    duckdb(&format!(".mode csv\n.headers off\n{};\n", sql.replace("{}", &path.display().to_string()))).replace("\r\n", "\n")
+}
+
+/// The types that the columns have for others.
+#[test]
+fn types() {
+    let (engine, directory) = (engine(), Directory::new("copy-parquet-types"));
+    let path = directory.0.join("types.parquet");
+    let sql = "SELECT true AS a, 1 AS b, 1::BIGINT AS c, 1.5 AS d, 12345678.12345::DECIMAL(18, 5) AS e, 1.5::DECIMAL(38, 10) AS f, 1.5::REAL AS g, 1.5::DOUBLE AS h, 'x' AS i, '[1]'::JSON AS j, DATE '2024-01-02' AS k, TIME '10:20:30.5' AS l,
+        TIMESTAMP '2024-01-02 03:04:05.6' AS m, TIMESTAMP_NS '2024-01-02 03:04:05.123456789' AS n, TIMESTAMPTZ '2024-01-02 03:04:05+00' AS o, INTERVAL '14 months 3 days 4 hours' AS p, [1, NULL] AS q, [['a'], [], NULL] AS r, NULL AS s, []::INTEGER[] AS t, 1 AS a, 18446744073709551615::UBIGINT AS u, [1::UBIGINT] AS v";
+    copy(&engine, sql, &path, "");
+    assert_eq!(
+        asked(&path, "SELECT string_agg(column_name || ' ' || column_type, ', ') FROM (DESCRIBE SELECT * FROM '{}')").trim().trim_matches('"'),
+        "a BOOLEAN, b INTEGER, c BIGINT, d DECIMAL(2,1), e DECIMAL(18,5), f DECIMAL(38,10), g FLOAT, h DOUBLE, i VARCHAR, j JSON, k DATE, l TIME, m TIMESTAMP, n TIMESTAMP_NS, o TIMESTAMP WITH TIME ZONE, p INTERVAL, \
+         q INTEGER[], r VARCHAR[][], s INTEGER, t INTEGER[], a_1 INTEGER, u UBIGINT, v UBIGINT[]",
+    );
+    assert_eq!(
+        asked(&path, "SET TimeZone = 'UTC'; SELECT * FROM '{}'"),
+        "true,1,1,1.5,12345678.12345,1.5000000000,1.5,1.5,x,[1],2024-01-02,10:20:30.5,2024-01-02 03:04:05.6,2024-01-02 03:04:05.123456789,2024-01-02 03:04:05+00,1 year 2 months 3 days 04:00:00,\"[1, NULL]\",\"[[a], [], NULL]\",NULL,[],1,18446744073709551615,[1]\n",
+    );
+}
+
+/// What decides how a column is stored.
+#[test]
+fn encodings() {
+    let (mut engine, directory) = (Engine::new(Options { copy: CopyOptions { piece: 1000, ..Default::default() }, ..options() }), Directory::new("copy-parquet-encodings"));
+    let rows = 50_000;
+    engine.add("t", MemoryTable::new(vec![("i".into(), MemoryColumn::int64(&(0..rows).collect::<Vec<_>>()))]));
+    let path = directory.0.join("file.parquet");
+    copy(&engine, "SELECT i, hash(i) AS noise, i % 100 AS few, i * 7919 % 1000003 AS many, 'text ' || i % 10 AS texts, md5(i::VARCHAR) AS different, i % 2 = 0 AS b, NULLIF(i // 10000, 3) AS runs, repeat('long ', 100) || i AS long FROM t", &path, "(ROW_GROUP_SIZE 20000)");
+    assert_eq!(asked(&path, "SELECT num_rows, num_row_groups, created_by LIKE 'sqlasm version%' FROM parquet_file_metadata('{}')"), "50000,3,true\n");
+    let about = asked(&path, "SELECT path_in_schema, encodings LIKE '%DICTIONARY%', compression, stats_null_count FROM parquet_metadata('{}') WHERE row_group_id = 1 ORDER BY column_id");
+    assert_eq!(about, "i,false,SNAPPY,0\nnoise,false,UNCOMPRESSED,0\nfew,true,SNAPPY,0\nmany,false,SNAPPY,0\ntexts,true,SNAPPY,0\ndifferent,false,SNAPPY,0\nb,false,SNAPPY,0\nruns,true,UNCOMPRESSED,10000\nlong,false,SNAPPY,0\n");
+    let bounds = asked(&path, "SELECT stats_min_value, stats_max_value FROM parquet_metadata('{}') WHERE row_group_id = 1 AND path_in_schema IN ('i', 'few', 'texts', 'b', 'runs') ORDER BY column_id");
+    assert_eq!(bounds, "20000,39999\n0,99\ntext 0,text 9\nfalse,true\n2,2\n");
+    // Cut, but still not larger or smaller than any of them.
+    assert_eq!(asked(&path, "SELECT strlen(a) <= 256, strlen(b) <= 256, a <= (SELECT min(long) FROM '{}'), b >= (SELECT max(long) FROM '{}') FROM (SELECT min(stats_min_value) AS a, max(stats_max_value) AS b FROM parquet_metadata('{}') WHERE path_in_schema = 'long')"), "true,true,true,true\n");
+    // Only the texts of its own rows count for a row group, also if a thread had more of them.
+    copy(&engine, "SELECT 'k' || (10000 + i // 100) AS s FROM t", &path, "(ROW_GROUP_SIZE 1500)");
+    assert_eq!(asked(&path, "SELECT stats_min_value, stats_max_value, dictionary_page_offset IS NULL FROM parquet_metadata('{}') WHERE row_group_id < 2 ORDER BY row_group_id"), "k10000,k10014,false\nk10015,k10029,false\n");
+    copy(&engine, "SELECT i FROM t", &path, "(COMPRESSION none)");
+    assert_eq!(asked(&path, "SELECT compression, row_group_num_rows FROM parquet_metadata('{}')"), "UNCOMPRESSED,50000\n");
+}
+
+/// Texts that aren't valid would make a file unreadable for others, so they are bytes there.
+#[test]
+fn bytes_that_are_no_text() {
+    let (mut engine, directory) = (engine(), Directory::new("copy-parquet-bytes"));
+    let texts = [Some(&b"ok"[..]), None, Some(b"\xff\x00\xfe"), Some("ä".as_bytes())];
+    let halves = [Some(&b"\xc3"[..]), Some(b"\xa4"), None, None];
+    engine.add("t", MemoryTable::new(vec![("a".into(), MemoryColumn::text(&texts)), ("b".into(), MemoryColumn::text(&halves)), ("c".into(), MemoryColumn::text(&[texts[0], texts[3], None, None]))]));
+    let path = directory.0.join("file.parquet");
+    copy(&engine, "SELECT * FROM t", &path, "");
+    assert_eq!(asked(&path, "SELECT typeof(a), typeof(b), typeof(c) FROM '{}' LIMIT 1"), "BLOB,BLOB,VARCHAR\n");
+    let sql = "SELECT * FROM t";
+    let again = engine.query(&format!("SELECT * FROM '{}'", path.display())).unwrap();
+    assert_eq!(cells(&again), cells(&engine.query(sql).unwrap()));
+}
+
+/// Pages can't have more than 2 GB, so there are fewer rows in each then.
+#[test]
+fn long_texts() {
+    let (mut engine, directory) = (engine(), Directory::new("copy-parquet-long"));
+    let texts: Vec<Option<Vec<u8>>> = (0..5000).map(|row| (row % 7 > 0).then(|| format!("{row}, ").repeat(if row % 1000 == 1 { 1_000_000 } else { row % 50 }).into_bytes())).collect();
+    engine.add("t", MemoryTable::new(vec![("id".into(), MemoryColumn::int64(&(0..5000).collect::<Vec<_>>())), ("s".into(), MemoryColumn::text(&texts))]));
+    let path = directory.0.join("file.parquet");
+    copy(&engine, "SELECT id, s, [s, 'x', s] AS l FROM t", &path, "");
+    let sql = "SELECT id, length(s) AS n, md5(s) AS m, len(l) AS c, md5(l[3]) AS o FROM";
+    let ours = engine.query(&format!("{sql} (SELECT id, s, [s, 'x', s] AS l FROM t)")).unwrap();
+    assert!(cells(&engine.query(&format!("{sql} '{}'", path.display())).unwrap()) == cells(&ours));
+    check(sql, Ok(ours), &expected("", &[format!("{sql} '{}'", path.display())])[0]);
+}
+
+#[test]
+fn few_rows_and_mistakes() {
+    let (mut engine, directory) = (engine(), Directory::new("copy-parquet-few"));
+    engine.add("t", MemoryTable::new(vec![("a".into(), MemoryColumn::int64(&[1, 2, 3])), ("s".into(), MemoryColumn::text(&[Some("x"), None, Some("")]))]));
+    let path = directory.0.join("file.parquet");
+    for (sql, expected) in [
+        ("SELECT * FROM t", "1,x\n2,NULL\n3,\n"),
+        ("SELECT * FROM t WHERE a > 5", ""),
+        ("SELECT * FROM t LIMIT 0", ""),
+        ("SELECT a FROM t LIMIT 1 OFFSET 1", "2\n"),
+        ("SELECT a, s FROM t ORDER BY a DESC LIMIT 2", "3,\n2,NULL\n"),
+        ("SELECT count(*) FROM t", "3\n"),
+        ("SELECT s IS NULL AS n, count(*) FROM t GROUP BY n ORDER BY n", "false,2\ntrue,1\n"),
+    ] {
+        copy(&engine, sql, &path, "");
+        assert_eq!(asked(&path, "SELECT * FROM '{}'"), expected, "{sql}");
+        assert_eq!(engine.query(&format!("SELECT count(*) FROM '{}'", path.display())).unwrap().rows.iter().next().unwrap().next().unwrap().unwrap().to_string(), expected.lines().count().to_string());
+    }
+    let folder = directory.0.display();
+    let check = |sql: &str, error: &str| check_errors_of(&engine, &[(&sql.replace("{}", &folder.to_string()), error)]);
+    check("COPY t TO '{}/x.parquet' (HEADER)", "the option `HEADER` for Parquet files");
+    check("COPY t TO '{}/x.parquet' (COMPRESSION brotli)", "`brotli` for the option `COMPRESSION`");
+    check("COPY t TO '{}/x.parquet' (ROW_GROUP_SIZE 0)", "a number of rows");
+    check("COPY (SELECT 1 // (a - 3) AS x FROM t) TO '{}/file.parquet'", "divided by 0");
+    check("COPY (SELECT a * INTERVAL '-1 day' AS i FROM t) TO '{}/file.parquet'", "negative intervals");
+    assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 1);
+    // They have room for almost 50 days of milliseconds, and nothing smaller.
+    copy(&engine, "SELECT a * INTERVAL '597 hours' AS i, INTERVAL '1500 microseconds' AS s FROM t", &path, "");
+    assert_eq!(asked(&path, "SELECT * FROM '{}'"), "597:00:00,00:00:00.001\n49 days 18:00:00,00:00:00.001\n74 days 15:00:00,00:00:00.001\n");
+}
+
+/// All types, in row groups of all sizes, from tables whose rows arrive in all kinds of pieces.
+#[test]
+fn random_files_from_copy() {
+    let directory = Directory::new("copy-parquet-random");
+    let mut for_pyarrow: Vec<(PathBuf, Vec<Row>)> = vec![];
+    for seed in random::seeds("COPY_SEED", "COPY_TABLES", 40) {
+        let random = &mut Random(seed);
+        let rows = *random.pick(&[1, 100, 5000, 30_000, 150_000]);
+        let mut columns = vec![TestColumn::new("id", Type::Int64, (0..rows as i64).map(Some).collect(), false)];
+        columns.extend((0..1 + random.below(6)).map(|number| random_column(number, rows, random)));
+        let (bits, few) = (random.below(64), random.below(3) == 0);
+        let mut unsigned = |row: usize| if few { row as i64 / 100 } else { random.next() as i64 >> bits };
+        columns.push(TestColumn::new("random_unsigned", Type::UInt64, (0..rows).map(|row| (row % 9 != 4).then(|| unsigned(row))).collect(), true));
+        let copying = CopyOptions { piece: *random.pick(&[1, 1000, 1 << 14]), waiting: *random.pick(&[0, 10_000, 64 << 20]), ..Default::default() };
+        let mut engine = Engine::new(Options { threads: 1 + random.below(6), copy: copying, ..options() });
+        let lists = if rows > 30_000 { vec![] } else { (0..random.below(3)).map(|number| random_lists(number, rows, random)).collect() };
+        let of_lists: Vec<(String, MemoryColumn)> = lists.iter().map(|list| (list.values.name.clone(), MemoryColumn::text_as(list.ty(), &(0..rows).map(|row| list.list(row)).collect::<Vec<_>>()))).collect();
+        engine.add("t", table(&columns));
+        engine.add("l", MemoryTable::new([("id".to_string(), MemoryColumn::int64(&(0..rows as i64).collect::<Vec<_>>()))].into_iter().chain(of_lists).collect()));
+        let names: Vec<&str> = columns.iter().map(|column| &column.name[..]).collect();
+        let (one, some) = (*random.pick(&names), random.below(rows + 1));
+        let options = format!("(ROW_GROUP_SIZE {}, COMPRESSION {})", if rows > 1000 { *random.pick(&[1000, 7001, 20_000, 122_880]) } else { *random.pick(&[1, 7, 1000]) }, random.pick(&["snappy", "none"]));
+        let copied = [
+            "SELECT * FROM t".to_string(),
+            "SELECT * FROM l".to_string(),
+            format!("SELECT {one}, id FROM t WHERE id % 7 = 3 OR id < {some} LIMIT {} OFFSET {}", random.below(rows + 1), random.below(rows + 1)),
+            format!("SELECT id, {one} FROM t ORDER BY id % 100, id"),
+            format!("SELECT id, id % 1000 * INTERVAL '1 hour' AS h, id * INTERVAL '1 month 2 days' AS i, (id - 100)::DECIMAL(38, 5) / 7 AS d, (id - 5)::DECIMAL(25, 3) AS e FROM t WHERE {one} IS NOT NULL"),
+        ];
+        for (number, sql) in copied.iter().enumerate() {
+            let path = directory.0.join(format!("{seed}-{number}.parquet"));
+            copy(&engine, sql, &path, &options);
+            let expected = engine.query(sql).unwrap();
+            let context = format!("COPY_SEED={seed}: {sql} {options}");
+            let file = format!("SELECT * FROM '{}'", path.display());
+            // Our reader doesn't have these types yet.
+            if number < 4 {
+                let ours = engine.query(&file).unwrap_or_else(|error| panic!("{context}: {error}"));
+                assert!(cells(&ours) == cells(&expected), "{context}: we read something else");
+                for_pyarrow.push((path.clone(), cells(&expected)));
+            }
+            // DuckDB leaves out the 0 before the point, and in lists, that's hard to change.
+            if number != 1 || !lists.iter().any(|list| matches!(list.values.ty, Type::Decimal { .. })) {
+                let theirs = crate::common::expected("SET TimeZone = 'UTC';\n", std::slice::from_ref(&file));
+                check(&context, Ok(expected), &theirs[0]);
+            }
+        }
+        // With conditions, readers skip row groups by their statistics.
+        let path = directory.0.join(format!("{seed}-0.parquet"));
+        let columns: Vec<TestColumn> = columns.into_iter().filter(|column| column.ty != Type::Json).collect();
+        let queries = [queries(&columns, "t", 2, seed), extreme_queries(&columns, "t", 1, seed)].concat();
+        let setup = format!("SET TimeZone = 'UTC';\nCREATE VIEW t AS SELECT * FROM '{}';\n", path.display());
+        let theirs = crate::common::expected(&setup, &queries);
+        let mut reader = Engine::new(Options { enough_known: 0, ..crate::common::options() });
+        reader.add("t", reader.open(&[&path]).unwrap());
+        for (query, expected) in queries.iter().zip(&theirs) {
+            check(&format!("COPY_SEED={seed}, in memory: {query}"), engine.query(query), expected);
+            check(&format!("COPY_SEED={seed}, from the file: {query}"), reader.query(query), expected);
+        }
+    }
+    let python = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/queries/pyarrow_check.py");
+    let mut command = Command::new("uv");
+    command.args(["run", "--quiet", "--no-project", "--with", "pyarrow", "python"]).arg(python).args(for_pyarrow.iter().map(|(path, _)| path));
+    assert!(command.status().unwrap().success());
+    let engine = engine();
+    for (path, expected) in &for_pyarrow {
+        let sql = format!("SELECT * FROM '{}.again.parquet'", path.display());
+        assert!(cells(&engine.query(&sql).unwrap()) == *expected, "PyArrow reads something else from {}", path.display());
+    }
+}

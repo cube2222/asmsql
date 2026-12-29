@@ -265,13 +265,14 @@ fn groups_have_another_order_each_time() {
 #[test]
 fn pipes() {
     let directory = Directory::new("copy-pipes");
-    let path = directory.0.join("pipe");
-    assert!(Command::new("mkfifo").arg(&path).status().unwrap().success());
-    let mut engine = Engine::new(Options { copy: CopyOptions { block: 1, waiting: 0 }, ..options() });
+    let mut engine = Engine::new(Options { copy: CopyOptions { block: 1, piece: 1, waiting: 0 }, ..options() });
     let numbers: Vec<i64> = (0..100_000).collect();
     engine.add("t", MemoryTable::new(vec![("a".into(), MemoryColumn::int64(&numbers))]));
     engine.add("u", MemoryTable::new(vec![("a".into(), MemoryColumn::int64(&numbers[..99_990]))]));
-    let copy = |sql: &str| {
+    let copy = |name: &str, sql: &str| {
+        // Each one needs its own. While another test starts a process, that can have an earlier reader for a moment, so a query could be done before its own one is there.
+        let path = directory.0.join(name);
+        assert!(Command::new("mkfifo").arg(&path).status().unwrap().success());
         std::thread::scope(|scope| {
             let reader = scope.spawn(|| {
                 let mut text = String::new();
@@ -283,14 +284,14 @@ fn pipes() {
         })
     };
     let all: String = numbers.iter().map(|number| format!("{number}\n")).collect();
-    let (text, count) = copy("SELECT a FROM t");
+    let (text, count) = copy("all", "SELECT a FROM t");
     assert!(text == all && count.unwrap() == 100_000);
     // This first runs in a way that fails, because only the join rules out the last rows.
-    let (text, count) = copy("SELECT t.a // t.a + t.a - 1 AS a FROM t JOIN u ON t.a = u.a WHERE t.a > 0 AND 100 // (99995 - t.a) >= 0");
+    let (text, count) = copy("twice", "SELECT t.a // t.a + t.a - 1 AS a FROM t JOIN u ON t.a = u.a WHERE t.a > 0 AND 100 // (99995 - t.a) >= 0");
     let mut found: Vec<i64> = text.lines().map(|line| line.parse().unwrap()).collect();
     found.sort();
     assert!(found == numbers[1..99_990] && count.unwrap() == 99_989);
-    let (text, count) = copy("SELECT 1 // (a - 99999) AS a FROM t");
+    let (text, count) = copy("fails", "SELECT 1 // (a - 99999) AS a FROM t");
     assert!(text.is_empty() && count.unwrap_err().to_string().contains("divided by 0"));
 }
 
@@ -298,7 +299,7 @@ fn pipes() {
 #[test]
 fn cancelling() {
     let directory = Directory::new("copy-cancelling");
-    let mut engine = Engine::new(Options { copy: CopyOptions { block: 100, waiting: 1000 }, ..options() });
+    let mut engine = Engine::new(Options { copy: CopyOptions { block: 100, waiting: 1000, ..Default::default() }, ..options() });
     engine.add("t", MemoryTable::new(vec![("a".into(), MemoryColumn::int64(&(0..1_000_000).collect::<Vec<_>>()))]));
     for micros in [0, 10, 100, 1000, 5000, 20_000] {
         let cancel = Cancel::new();
@@ -322,7 +323,7 @@ fn random_queries() {
         let rows = *random.pick(&[1, 100, 5000, 30_000, 150_000]);
         let mut columns = vec![TestColumn::new("id", Type::Int64, (0..rows as i64).map(Some).collect(), false)];
         columns.extend((0..1 + random.below(5)).map(|number| random_column(number, rows, random)));
-        let copy = CopyOptions { block: *random.pick(&[1, 1000, 1 << 20]), waiting: *random.pick(&[0, 10_000, 64 << 20]) };
+        let copy = CopyOptions { block: *random.pick(&[1, 1000, 1 << 20]), waiting: *random.pick(&[0, 10_000, 64 << 20]), ..Default::default() };
         let mut engine = Engine::new(Options { threads: 1 + random.below(6), copy, ..options() });
         engine.add("t", table(&columns));
         let names: Vec<&str> = columns[1..].iter().map(|column| &column.name[..]).collect();

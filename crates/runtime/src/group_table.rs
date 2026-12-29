@@ -6,7 +6,7 @@
 use crate::{
     Options, Result,
     batch::{Batch, Columns, Filtering, Filters, OfTable, Results, TableKernel, TextKernels},
-    copy::TakesLines,
+    copy::Target,
     limit::QueryMemory,
     result, rows,
     schedule::{Cancel, Stop},
@@ -142,7 +142,7 @@ pub struct Ending<'a> {
 }
 
 impl<'a> Ending<'a> {
-    pub fn new(table: &'a GroupTable<OverTable>, output: &'a Output, memory: &'a QueryMemory, stop: &'a Stop, to: Option<&'a dyn TakesLines>) -> Self {
+    pub fn new(table: &'a GroupTable<OverTable>, output: &'a Output, memory: &'a QueryMemory, stop: &'a Stop, to: Option<&'a dyn Target>) -> Self {
         // The strings that are made for a batch don't stay for longer.
         let results = rows::Results::of_groups(output, memory, stop, false).going_to(to);
         let tables = [OfTable::new(&table.scan, TableKernel::new(&table.then), [&table.then], Filtering::First, memory)];

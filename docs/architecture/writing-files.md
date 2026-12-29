@@ -1,6 +1,6 @@
 # Writing files
 
-How `COPY ... TO` writes CSV, JSON and Parquet files.
+How `COPY ... TO` writes CSV, JSON and Parquet files. How fast that is, and what we found out about the formats, is in the [research note](../research/20261229-writing-files.md).
 
 ## The main idea
 

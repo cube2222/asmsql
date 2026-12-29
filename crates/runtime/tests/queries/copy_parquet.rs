@@ -51,7 +51,7 @@ fn encodings() {
     let rows = 50_000;
     engine.add("t", MemoryTable::new(vec![("i".into(), MemoryColumn::int64(&(0..rows).collect::<Vec<_>>()))]));
     let path = directory.0.join("file.parquet");
-    copy(&engine, "SELECT i, hash(i) AS noise, i % 100 AS few, i * 7919 % 1000003 AS many, 'text ' || i % 10 AS texts, md5(i::VARCHAR) AS different, i % 2 = 0 AS b, NULLIF(i // 10000, 3) AS runs, repeat('long ', 100) || i AS long, sqrt(i) AS root FROM t", &path, "(ROW_GROUP_SIZE 20000)");
+    copy(&engine, "SELECT i, hash(i) AS noise, i % 100 AS few, i * 7919 % 1000003 AS many, 'text ' || i % 10 AS texts, md5(i::VARCHAR) AS different, i % 2 = 0 AS b, NULLIF(i // 10000, 3) AS runs, repeat('long ', 100) || i AS long, sqrt(i) AS root FROM t", &path, "(ROW_GROUP_SIZE 20000, PARQUET_VERSION v2)");
     assert_eq!(asked(&path, "SELECT num_rows, num_row_groups, created_by LIKE 'sqlasm version%' FROM parquet_file_metadata('{}')"), "50000,3,true\n");
     let about = asked(&path, "SELECT path_in_schema, encodings, compression, stats_null_count FROM parquet_metadata('{}') WHERE row_group_id = 1 ORDER BY column_id");
     let expected = [
@@ -67,6 +67,10 @@ fn encodings() {
         "root,\"RLE, BYTE_STREAM_SPLIT\",SNAPPY,0",
     ];
     assert_eq!(about.lines().collect::<Vec<_>>(), expected);
+    // Not all programs can read the new ones, so nobody gets them without asking.
+    let usual = directory.0.join("usual.parquet");
+    copy(&engine, "SELECT i, sqrt(i) AS root, md5(i::VARCHAR) AS different, i % 10 AS few FROM t", &usual, "");
+    assert_eq!(asked(&usual, "SELECT encodings FROM parquet_metadata('{}') ORDER BY column_id"), "\"RLE, PLAIN\"\n\"RLE, PLAIN\"\n\"RLE, PLAIN\"\n\"PLAIN, RLE, RLE_DICTIONARY\"\n");
     let bounds = asked(&path, "SELECT stats_min_value, stats_max_value FROM parquet_metadata('{}') WHERE row_group_id = 1 AND path_in_schema IN ('i', 'few', 'texts', 'b', 'runs') ORDER BY column_id");
     assert_eq!(bounds, "20000,39999\n0,99\ntext 0,text 9\nfalse,true\n2,2\n");
     // Cut, but still not larger or smaller than any of them.
@@ -164,7 +168,7 @@ fn random_files_from_copy() {
         engine.add("l", MemoryTable::new([("id".to_string(), MemoryColumn::int64(&(0..rows as i64).collect::<Vec<_>>()))].into_iter().chain(of_lists).collect()));
         let names: Vec<&str> = columns.iter().map(|column| &column.name[..]).collect();
         let (one, some) = (*random.pick(&names), random.below(rows + 1));
-        let options = format!("(ROW_GROUP_SIZE {}, COMPRESSION {}, PARQUET_VERSION {})", if rows > 1000 { *random.pick(&[1000, 7001, 20_000, 122_880]) } else { *random.pick(&[1, 7, 1000]) }, random.pick(&["snappy", "none", "zstd"]), random.pick(&["v1", "v2", "v2"]));
+        let options = format!("(ROW_GROUP_SIZE {}, COMPRESSION {}, PARQUET_VERSION {})", if rows > 1000 { *random.pick(&[1000, 7001, 20_000, 122_880]) } else { *random.pick(&[1, 7, 1000]) }, random.pick(&["snappy", "none", "zstd"]), random.pick(&["v1", "v2"]));
         let copied = [
             "SELECT * FROM t".to_string(),
             "SELECT * FROM l".to_string(),

@@ -636,6 +636,7 @@ Everybody reads an empty field in CSV as null, and also `""`.
 | A failure in the middle, with partitions | - | There's no folder afterwards | Not tried | The folder stays as it was |
 | The order of rows within a partition | - | As in the table, in what we tried | Not tried | As in the table |
 | `COPY ... TO '/dev/stdout'` into a file with something in it | - | [Overwrites it](other_engine_bugs.md#copy-to-the-output-removes-what-was-written-before) | - | Goes on after it |
+| Newer encodings in Parquet | - | Only with `PARQUET_VERSION v2` | Only with an option | Like DuckDB, because not everybody can read them |
 | Negative intervals in Parquet | - | Error | Error for all intervals | Error |
 | Intervals in Parquet with a number from 2^31 on, which has no sign in the format | - | Negative | - | Like DuckDB |
 | Intervals with microseconds in Parquet | - | Cut to milliseconds | Error for all intervals | Like DuckDB, because the format has nothing smaller |

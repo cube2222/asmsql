@@ -80,8 +80,8 @@ Tried with DuckDB 2.0.1, DataFusion 56 and PostgreSQL 18.7. PostgreSQL's replaci
 |---|---|---|---|
 | CSV | 4.0 s, 1.8 s | - | 1.2 s, 0.65 s |
 | JSON | 5.4 s, 2.3 s | - | 1.1 s, 0.45 to 0.7 s |
-| Parquet | 2.9 s, 1.1 s | 3.1 s, 1.8 s | 1.2 s, 0.5 s |
-| Size of the Parquet file | 205 MB, or 163 MB with `PARQUET_VERSION v2` | 154 MB, with zstd | 160 MB, or 204 MB with `v1` |
+| Parquet | 2.9 s, 1.1 s | 3.1 s, 1.8 s | 1.6 s, 0.7 s, or 1.2 s, 0.5 s with `v2` |
+| Size of the Parquet file | 205 MB, or 163 MB with `PARQUET_VERSION v2` | 154 MB, with zstd | 204 MB, or 160 MB with `v2` |
 
 With partitions, to memory (CPU time, and the time on the clock):
 
@@ -99,7 +99,8 @@ Compressed, to memory (CPU time, time on the clock, and size):
 |---|---|---|
 | CSV with gzip | 50 s, 36 s, 225 MB | 4.7 s, 1.6 to 2.8 s, 267 MB |
 | CSV with zstd | 7.7 s, 4.1 s, 237 MB | 4.4 s, 1.1 to 1.7 s, 240 MB |
-| Parquet with zstd | 3.2 s, 0.9 s, 138 MB, with `v2` | 1.7 s, 0.9 s, 137 MB |
+| Parquet with zstd | 3.6 s, 1.4 s, 149 MB | 2.3 s, 1.1 s, 148 MB |
+| The same with `PARQUET_VERSION v2` | 3.2 s, 0.9 s, 138 MB | 1.7 s, 0.9 s, 137 MB |
 
 The first million rows as CSV have 128 MB. Both tools ran with one thread:
 
@@ -119,7 +120,8 @@ The first million rows as CSV have 128 MB. Both tools ran with one thread:
 - **Texts that come many times** are found by their address while rows arrive, without looking at them. That saved a fifth of the time without compression.
 - **Readers don't show that a file is right.** DuckDB read a `DECIMAL(25, 3)` with 64 bits, which the format doesn't allow, and nobody noticed that local timestamps had no old annotation. So `parquet_rules.py` checks the bytes: types, digits, annotations, lists, encodings, sizes and places. The page index and Bloom filters belong in there as well.
 - **Intervals can be read again.** 10M of them take 0.02 s, and 0.07 in DuckDB. Longer ones than 292,000 years are an error, as in calculations.
-- **The new encodings save space and time.** `lineitem` is 22% smaller with Snappy and 7% with zstd, and takes 28% less CPU time to write, because there's less to compress. Reading its five columns that changed takes us 0.11 s of CPU time instead of 0.16, DuckDB 0.35 instead of 0.53, and DataFusion 0.25 instead of 0.33. A file of ClickBench is 6% smaller, and 4% smaller than DuckDB's with `v2`. With zstd, DuckDB's is 2% smaller than ours, but only with `v1`.
+- **The new encodings are an option,** `PARQUET_VERSION v2`, as in DuckDB. According to a search, Impala's tests expect an error for `DELTA_BINARY_PACKED`, and Spark's fast reader couldn't read it for a long time (SPARK-36879, SPARK-40128). A column that somebody can't read is worse than a larger file.
+- **They save space and time.** `lineitem` is 22% smaller with Snappy and 7% with zstd, and takes 28% less CPU time to write, because there's less to compress. Reading its five columns that changed takes us 0.11 s of CPU time instead of 0.16, DuckDB 0.35 instead of 0.53, and DataFusion 0.25 instead of 0.33. A file of ClickBench is 6% smaller, and 4% smaller than DuckDB's with `v2`. With zstd, DuckDB's is 2% smaller than ours, but only with `v1`.
 - **Floats hardly gain.** Splitting their bytes only wins with zstd, and then saves about a tenth.
 - **The page index** takes 0.1 to 0.2% of the file, and about 5% more CPU time to write. For 10,000 orders in a row, DataFusion reads one page of six with it, and 68 KB instead of 407. Our own reader ignores it so far, but [several threads for one row group](parts-of-row-groups.md) could use it to find the pages.
 - **The sample comes from eight places.** From only one, a few columns got 2 to 4% larger, because rows next to each other are alike.

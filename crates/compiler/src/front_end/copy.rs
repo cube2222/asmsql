@@ -60,7 +60,7 @@ pub enum CopyFormat {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ParquetOptions {
-    /// Whether numbers can be stored as differences, texts with their lengths first, and floats byte by byte. Some old readers don't know these.
+    /// Whether numbers can be stored as differences, texts with their lengths first, and floats byte by byte. Some readers don't know these.
     pub has_new_encodings: bool,
     /// How many rows a row group has.
     pub row_group: usize,
@@ -249,8 +249,9 @@ impl CopyTo {
                     },
                 };
                 let has_new_encodings = match given.text(&["parquet_version"])?.map(|version| version.to_lowercase()).as_deref() {
-                    None | Some("v2") => true,
-                    Some("v1") => false,
+                    // Whoever doesn't know them can't read the column at all, and that's worse than a larger file.
+                    None | Some("v1") => false,
+                    Some("v2") => true,
                     Some(other) => return unsupported(format!("`{other}` for the option `PARQUET_VERSION`, which can be `v1` or `v2`")),
                 };
                 given.end("Parquet files", "`COMPRESSION`, `ROW_GROUP_SIZE` and `PARQUET_VERSION`")?;

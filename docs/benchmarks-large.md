@@ -28,9 +28,16 @@ These aren't official results of TPC.
 
 - **Two queries of TPC-H have no result in our engine at this size,** while DuckDB and DataFusion can run them. Averages and totals leave them out, so they look better than they should.
   - **Q1** is an error, because one of its sums needs about 1.1 * 10^19, which doesn't fit in 64 bits. The others calculate it with 128.
-  - **Q21** takes longer than 120 s, and 1.8 s in DuckDB. That's fixed since `ffcd194a`, which is newer than what was measured here: joins copied a list for each batch of rows.
-- **Q95 of TPC-DS** takes 11 times as long as in DuckDB, and over a quarter of our whole time for TPC-DS. At scale factor 1, it was only slightly slower. Q87 takes 3 times as long.
-- **ClickHouse beats us in four queries of ClickBench,** which mostly make very many groups, such as one for each user.
+  - **Q21** takes longer than 120 s, and 1.8 s in DuckDB, because joins copied a list for each batch of rows.
+- **Q95 of TPC-DS** takes 11 times as long as in DuckDB, and over a quarter of our whole time for TPC-DS. Q87 takes 3 times as long.
+- **ClickHouse beats us in four queries of ClickBench.** Three of them make very many groups, such as one for each user. It doesn't answer them from a cache: without its caches, Q5 and Q18 are as fast. But in Q18, which wants any 10 groups, it stops after 41M of the 100M rows, and we read all of them.
+
+**Two of these are fixed in a newer version,** [`0e798e64`](https://github.com/cube2222/sql-asm-compiler/commit/0e798e64), measured on the same machine right after. The tables below don't include that:
+
+| | DuckDB | DataFusion | ClickHouse | Ours, `9329babc` | Ours, `0e798e64` |
+|---|---|---|---|---|---|
+| TPC-H, Q21 | 1,836 | 4,583 | 4,532 | timeout | 669 |
+| TPC-DS, Q95 | 554 | 793 | 3,356 | 6,200 | 360 |
 
 <!-- Everything from here is written by scripts/standard/report.py -->
 
@@ -74,6 +81,17 @@ How many times as fast we are, as a geometric average over each query that both 
 | TPC-DS, Q59 | 537 | 1,291 | 503 | 637 | 0.79x |
 | ClickBench, Q40 | 96 | 106 | 31 | 38.8 | 0.80x |
 | ClickBench, Q16 | 107 | 139 | 38 | 41.2 | 0.92x |
+
+### With fewer cores
+
+ClickBench on the same machine, with only some of its cores. In brackets is how many times as fast that is as with the number before it, as a geometric average:
+
+|  | 8 cores | 16 cores | 32 cores |
+| --- | --- | --- | --- |
+| DuckDB | 24.45 s | 13.34 s (1.64x) | 8.14 s (1.45x) |
+| DataFusion | 23.12 s | 13.62 s (1.52x) | 9.86 s (1.28x) |
+| ClickHouse | 9.77 s | 6.11 s (1.47x) | 4.67 s (1.27x) |
+| Ours | 6.02 s | 3.53 s (1.52x) | 2.62 s (1.28x) |
 
 ### ClickBench, all queries
 

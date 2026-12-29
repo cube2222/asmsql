@@ -2,7 +2,6 @@
 
 mod column;
 pub mod content;
-mod decimals;
 mod lists;
 mod metadata;
 mod pages;
@@ -10,6 +9,7 @@ mod runs;
 mod strings;
 mod text;
 pub mod thrift;
+mod wide;
 
 use crate::{
     Bounds, Column, Error, Facts, Result, Schema, Type, Zone,
@@ -42,6 +42,7 @@ use std::{
 };
 use text::{TextBuffers, TextReader, outputs_of};
 use tokio::{sync::mpsc::UnboundedReceiver, task::JoinSet};
+use wide::{WideKind, intervals_of};
 
 /// Buffers for reading a column, which are reused for all morsels.
 #[derive(Default)]
@@ -482,14 +483,14 @@ impl ParquetTable {
                         Needs::Found { wanted: ConstantItem::Bytes(text), .. } if nesting.lists.len() == 1 => (Some(columns.is_same(outputs[0], text)), None, ColumnType::Int32),
                         _ => (None, None, ColumnType::Text),
                     };
-                    Values::Text(Box::new(TextReader::new(false, None, pages, text, vec![output], memory)))
+                    Values::Text(Box::new(TextReader::new(false, intervals_of(of), pages, text, vec![output], memory)))
                 } else {
                     Values::Numbers(Box::new(ColumnReader::new(of.stored(), in_file.physical, in_file.conversion, false, pages, numbers, memory)))
                 };
                 ReaderKind::Lists(Box::new(ListReader::new(column.ty, nesting, values, lists, needs, columns, outputs, memory)))
             } else if column.ty.is_text() || is_large {
-                let decimals = is_large.then_some(in_file.physical);
-                ReaderKind::Text(Box::new(TextReader::new(in_file.optional, decimals, pages, text, outputs_of(columns, outputs), memory)))
+                let wide = if is_large { Some(WideKind::Decimals(in_file.physical)) } else { intervals_of(column.ty) };
+                ReaderKind::Text(Box::new(TextReader::new(in_file.optional, wide, pages, text, outputs_of(columns, outputs), memory)))
             } else {
                 let InFile { physical, conversion, optional, .. } = *in_file;
                 ReaderKind::Numbers(Box::new(ColumnReader::new(column.ty.stored(), physical, conversion, optional, pages, numbers, memory)))

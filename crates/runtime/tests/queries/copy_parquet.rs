@@ -14,6 +14,14 @@ fn asked(path: &Path, sql: &str) -> String {
     duckdb(&format!(".mode csv\n.headers off\n{};\n", sql.replace("{}", &path.display().to_string()))).replace("\r\n", "\n")
 }
 
+/// Checks the rules of the format, which DuckDB doesn't mind, and lets PyArrow compare the values with what the files say about them.
+fn check_with_pyarrow(paths: &[&Path]) {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/queries/pyarrow_check.py");
+    let mut command = Command::new("uv");
+    command.args(["run", "--quiet", "--no-project", "--with", "pyarrow", "python", "-B"]).arg(script).args(paths);
+    assert!(command.status().unwrap().success());
+}
+
 /// The types that the columns have for others.
 #[test]
 fn types() {
@@ -31,6 +39,9 @@ fn types() {
         asked(&path, "SET TimeZone = 'UTC'; SELECT * FROM '{}'"),
         "true,1,1,1.5,12345678.12345,1.5000000000,1.5,1.5,x,[1],2024-01-02,10:20:30.5,2024-01-02 03:04:05.6,2024-01-02 03:04:05.123456789,2024-01-02 03:04:05+00,1 year 2 months 3 days 04:00:00,\"[1, NULL]\",\"[[a], [], NULL]\",NULL,[],1,18446744073709551615,[1]\n",
     );
+    // PyArrow can't read two columns with the same name.
+    copy(&engine, &sql.replace("1 AS a, 18", "1 AS w, 18"), &path, "");
+    check_with_pyarrow(&[&path]);
 }
 
 /// What decides how a column is stored.
@@ -70,6 +81,7 @@ fn bytes_that_are_no_text() {
     let sql = "SELECT * FROM t";
     let again = engine.query(&format!("SELECT * FROM '{}'", path.display())).unwrap();
     assert_eq!(cells(&again), cells(&engine.query(sql).unwrap()));
+    check_with_pyarrow(&[&path]);
 }
 
 /// Pages can't have more than 2 GB, so there are fewer rows in each then.
@@ -112,6 +124,8 @@ fn few_rows_and_mistakes() {
     check("COPY (SELECT 1 // (a - 3) AS x FROM t) TO '{}/file.parquet'", "divided by 0");
     check("COPY (SELECT a * INTERVAL '-1 day' AS i FROM t) TO '{}/file.parquet'", "negative intervals");
     assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 1);
+    copy(&engine, "SELECT * FROM t WHERE a > 5", &path, "");
+    check_with_pyarrow(&[&path]);
     // They have room for almost 50 days of milliseconds, and nothing smaller.
     copy(&engine, "SELECT a * INTERVAL '597 hours' AS i, INTERVAL '1500 microseconds' AS s FROM t", &path, "");
     assert_eq!(asked(&path, "SELECT * FROM '{}'"), "597:00:00,00:00:00.001\n49 days 18:00:00,00:00:00.001\n74 days 15:00:00,00:00:00.001\n");
@@ -121,7 +135,7 @@ fn few_rows_and_mistakes() {
 #[test]
 fn random_files_from_copy() {
     let directory = Directory::new("copy-parquet-random");
-    let mut for_pyarrow: Vec<(PathBuf, Vec<Row>)> = vec![];
+    let mut for_pyarrow: Vec<(PathBuf, Option<Vec<Row>>)> = vec![];
     for seed in random::seeds("COPY_SEED", "COPY_TABLES", 40) {
         let random = &mut Random(seed);
         let rows = *random.pick(&[1, 100, 5000, 30_000, 150_000]);
@@ -145,7 +159,7 @@ fn random_files_from_copy() {
             format!("SELECT {one}, id FROM t WHERE id % 7 = 3 OR id < {some} LIMIT {} OFFSET {}", random.below(rows + 1), random.below(rows + 1)),
             format!("SELECT id, {one} FROM t ORDER BY id % 100, id"),
             format!("SELECT id, (id - 100)::DECIMAL(30, 5) * 12345678901234567 AS d, (id - 5)::DECIMAL(25, 3) AS e, (id % 50)::DECIMAL(20, 0) * 1000000000000000000 AS f FROM t WHERE {one} IS NOT NULL"),
-            format!("SELECT id, id % 1000 * INTERVAL '1 hour' AS h, id * INTERVAL '1 month 2 days' AS i FROM t WHERE {one} IS NOT NULL"),
+            format!("SELECT id, id % 1000 * INTERVAL '1 hour' AS h, id * INTERVAL '1 month 2 days' AS i, [i, NULL, id % 9 * INTERVAL '1 day 3 seconds'] AS l FROM t WHERE {one} IS NOT NULL"),
         ];
         for (number, sql) in copied.iter().enumerate() {
             let path = directory.0.join(format!("{seed}-{number}.parquet"));
@@ -153,12 +167,10 @@ fn random_files_from_copy() {
             let expected = engine.query(sql).unwrap();
             let context = format!("COPY_SEED={seed}: {sql} {options}");
             let file = format!("SELECT * FROM '{}'", path.display());
-            // Our reader doesn't have intervals yet.
-            if number < 5 {
-                let ours = engine.query(&file).unwrap_or_else(|error| panic!("{context}: {error}"));
-                assert!(cells(&ours) == cells(&expected), "{context}: we read something else");
-                for_pyarrow.push((path.clone(), cells(&expected)));
-            }
+            let ours = engine.query(&file).unwrap_or_else(|error| panic!("{context}: {error}"));
+            assert!(cells(&ours) == cells(&expected), "{context}: we read something else");
+            // For PyArrow, intervals are only bytes.
+            for_pyarrow.push((path.clone(), (number < 5).then(|| cells(&expected))));
             // DuckDB leaves out the 0 before the point, and in lists, that's hard to change.
             if number != 1 || !lists.iter().any(|list| matches!(list.values.ty, Type::Decimal { .. })) {
                 let theirs = crate::common::expected("SET TimeZone = 'UTC';\n", std::slice::from_ref(&file));
@@ -178,12 +190,9 @@ fn random_files_from_copy() {
             check(&format!("COPY_SEED={seed}, from the file: {query}"), reader.query(query), expected);
         }
     }
-    let python = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/queries/pyarrow_check.py");
-    let mut command = Command::new("uv");
-    command.args(["run", "--quiet", "--no-project", "--with", "pyarrow", "python"]).arg(python).args(for_pyarrow.iter().map(|(path, _)| path));
-    assert!(command.status().unwrap().success());
+    check_with_pyarrow(&for_pyarrow.iter().map(|(path, _)| path.as_path()).collect::<Vec<_>>());
     let engine = engine();
-    for (path, expected) in &for_pyarrow {
+    for (path, expected) in for_pyarrow.iter().filter_map(|(path, rows)| Some((path, rows.as_ref()?))) {
         let sql = format!("SELECT * FROM '{}.again.parquet'", path.display());
         assert!(cells(&engine.query(&sql).unwrap()) == *expected, "PyArrow reads something else from {}", path.display());
     }

@@ -129,7 +129,6 @@ With a dictionary, which most files have for dates, each text is only read once.
 ## What isn't there
 
 - **Comparing lists of intervals that have several parts,** `UNION` without `ALL` in a recursion with them, and `mode`, `sum(DISTINCT ...)` and `array_agg(DISTINCT ...)` of them. These would have to see that 24 hours and 1 day are the same.
-- **Reading Parquet's own `INTERVAL`,** which has months, days and milliseconds. Hardly any file has one.
 - **`to_char` for numbers and intervals,** and in its formats: `TZ` for abbreviations such as `CEST`, `RM` for Roman numerals, `BC` and `AD`, `Y,YYY`, `IDDD`, `IYY`, `FX` and `TM`.
 - **Formats and time zones from a column.**
 - **`RANGE` frames of days or months over moments,** unless the zone always has the same offset. Around a change, the start of the frame would have to move back, which our loops can't do. A number of hours works.

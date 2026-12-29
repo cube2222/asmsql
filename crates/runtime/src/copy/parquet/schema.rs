@@ -108,9 +108,10 @@ fn leaf(name: &str, ty: Type, is_text: bool) -> Struct {
         Type::Json if is_text => (Some(19), Some(empty().structure(12, empty()))),
         Type::UInt64 => (Some(14), Some(empty().structure(10, empty().byte(1, 64).boolean(2, false)))),
         Type::Date => (Some(6), Some(empty().structure(6, empty()))),
-        Type::Time => (None, Some(empty().structure(7, of_time(false, micros)))),
+        // Many readers only know the old way, which is always about UTC. So the format says that local times have to look like that as well.
+        Type::Time => (Some(8), Some(empty().structure(7, of_time(false, micros)))),
         Type::TimeNs => (None, Some(empty().structure(7, of_time(false, nanos)))),
-        Type::Timestamp => (None, Some(empty().structure(8, of_time(false, micros)))),
+        Type::Timestamp => (Some(10), Some(empty().structure(8, of_time(false, micros)))),
         Type::TimestampNs => (None, Some(empty().structure(8, of_time(false, nanos)))),
         Type::TimestampTz(_) => (Some(10), Some(empty().structure(8, of_time(true, micros)))),
         Type::TimestampTzNs(_) => (None, Some(empty().structure(8, of_time(true, nanos)))),

@@ -41,7 +41,7 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 - **An empty text in CSV is `""`, and null is nothing,** as in PostgreSQL and DuckDB. If we read that again, [both are null](../clarifications.md#json-and-csv).
 - **In JSON files, line breaks within a value of the type `JSON` become spaces,** because each row has to stay on one line.
 - **If a column of texts has bytes that aren't valid UTF-8, a Parquet file declares all of it as bytes.** Otherwise, others couldn't read the file. DuckDB then shows it as `BLOB`.
-- **Intervals in Parquet files are cut to milliseconds,** because the format has nothing smaller, and negative ones are an error. Both are as in DuckDB.
+- **Intervals in Parquet files are cut to milliseconds,** because the format has nothing smaller, and negative ones are an error. Both are as in DuckDB. When reading, one that's longer than about 292,000 years is an error, as in our calculations. DuckDB can read these.
 
 - **The order of a sorted subquery also counts for aggregates over it,** as in PostgreSQL and DuckDB. So `array_agg(x) FROM (SELECT x FROM t ORDER BY y)` goes by `y`. Before, it silently went by the order of the table.
 - **`json || '{"b": 1}'` merges two objects, as in PostgreSQL,** if the constant is an object or an array. Any other text is put after it as text, as in DuckDB.

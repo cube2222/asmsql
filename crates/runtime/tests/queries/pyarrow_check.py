@@ -1,10 +1,13 @@
-"""Reads Parquet files that COPY has written, compares what they say about their columns with the values, and writes them again next to them: <file>..."""
+"""Checks Parquet files that COPY has written against the rules of the format, reads them, compares what they say about their columns with the values, and writes them again next to
+them: <file>..."""
 
 import sys
 
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
+
+import parquet_rules
 
 
 def physical(values):
@@ -18,6 +21,7 @@ def physical(values):
 
 
 for path in sys.argv[1:]:
+    parquet_rules.check(path)
     file = pq.ParquetFile(path)
     table = file.read()
     # 24:00:00 is a time for DuckDB and for us, but not here.
@@ -35,7 +39,9 @@ for path in sys.argv[1:]:
             assert statistics.null_count == values.null_count, where
             if not statistics.has_min_max:
                 has_nan = pa.types.is_floating(values.type) and pc.any(pc.is_nan(values)).as_py()
-                assert has_nan or values.null_count == len(values) or pa.types.is_binary(values.type), where
+                # Intervals are bytes here, and have no order.
+                has_no_order = pa.types.is_binary(values.type) or values.type == pa.binary(12)
+                assert has_nan or values.null_count == len(values) or has_no_order, where
                 continue
             found = pc.min_max(physical(values)).as_py()
             is_decimal = pa.types.is_decimal(values.type)

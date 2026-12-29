@@ -79,6 +79,7 @@ Fields that no filter needs are only searched for in the rows that are left, unl
 | Dictionary codes, delta-packed numbers | Bit width, and size of the values |
 | Strings | Way to store them, such as lengths first |
 | Decimals stored as bytes | How many bytes, and size of the values |
+| Intervals | - |
 | Nulls, and picking values | Size of the values |
 | Snappy | Short, medium or long pieces, or sorted numbers |
 | zstd | Step, blocks at once, and kind of data |

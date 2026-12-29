@@ -49,7 +49,8 @@ pub fn unpacked(bytes: &[u8]) -> [i64; 3] {
         [a, b, c, d, e, f, g, h] => [i32::from_le_bytes([a, b, c, d]) as i64, i32::from_le_bytes([e, f, g, h]) as i64],
         _ => unreachable!("there are only two sizes"),
     };
-    [months, days, length.wrapping_sub(days * DAY).wrapping_sub(months * MONTH)]
+    // Together they fit, but one of them alone may not.
+    [months, days, length.wrapping_sub(days * DAY).wrapping_sub(months.wrapping_mul(MONTH))]
 }
 
 pub fn simple_part(part: IntervalPart, bytes: &[u8]) -> i64 {
@@ -88,6 +89,27 @@ pub fn pack(f: &mut Builder, [length, days, months]: [Var<X>; 3], strings: Var<P
     let after = f.add_p(strings, used);
     f.set(strings, after);
     [first, rest]
+}
+
+/// How many bytes one has in a Parquet file.
+pub const IN_FILE: usize = 12;
+
+/// Reads one from a Parquet file, and [packs](pack) it. As in DuckDB, months and days have a sign, although the format has none. If it's longer than about 292,000 years, its
+/// length doesn't fit, and it's an empty text.
+pub fn from_file(f: &mut Builder, from: Var<P>, strings: Var<P>) -> [Val<X>; 2] {
+    let [months, days] = [0, 4].map(|at| f.ldrsw(from, at)).map(|part| f.variable(part));
+    // In milliseconds, all of them fit.
+    let [month, day, thousand] = [MONTH / 1000, DAY / 1000, 1000].map(|size| f.constant::<X>(size as u64));
+    let time = f.ldr_w(from, 8);
+    let with_days = f.madd_x(days, day, time);
+    let millis = f.madd_x(months, month, with_days);
+    let length = f.mul_x(millis, thousand);
+    let length = f.variable(length);
+    let [first, rest] = pack(f, [length, days, months], strings);
+    let (most, all) = (f.constant::<X>((i64::MAX / 1000) as u64), f.constant::<X>((i64::MAX / 1000 * 2) as u64));
+    let distance = f.add_x(millis, most);
+    let zero = f.constant::<X>(0);
+    [first, rest].map(|half| f.select_x(distance, Cond::BelowEq, all, half, zero))
 }
 
 /// The most bytes that one can have as text: `-178956970 years -11 months -2147483648 days -2562047788:00:54.775807`, and some more.

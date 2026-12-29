@@ -11,6 +11,7 @@ use crate::{
     parquet_writer::{Contents, RandomFile, write},
     random_columns::random_column,
 };
+use compiler::IntervalKind;
 use runtime::{BoxFuture, End, Engine, Filtering, Options, ParquetTable, Schema, Storage, Type};
 use std::{
     io,
@@ -209,4 +210,61 @@ fn random_files() {
             });
         }
     });
+}
+
+/// DuckDB gets the numbers that the intervals are made of, and reads the files as well, unless they have something that it can't read.
+#[test]
+fn random_intervals() {
+    for seed in random::seeds("PARQUET_SEED", "PARQUET_TABLES", 40) {
+        let random = &mut Random(seed);
+        let most = *random.pick(&[10, 3000, 10_000]);
+        let (rows, different) = (random.below(most + 1), *random.pick(&[3, 200, 1 << 20, 1 << 40]));
+        let numbers: Vec<Option<i64>> = (0..rows).map(|_| (random.below(8) > 0).then(|| random.below(different) as i64)).collect();
+        let id = TestColumn::new("id", Type::Int64, (0..rows as i64).map(Some).collect(), false);
+        let is_exotic = random.below(3) == 0;
+        let intervals = TestColumn::new("i", Type::Interval(IntervalKind::Parts), numbers.clone(), true);
+        let file = write(&[id.clone(), intervals], 0..rows, if is_exotic { Contents::Exotic } else { Contents::Mixed }, random);
+
+        let directory = Directory::new(&format!("random-intervals-{seed}"));
+        let path = directory.0.join("file.parquet");
+        std::fs::write(&path, &file.bytes).unwrap();
+        let mut engine = Engine::new(Options { filtering: *random.pick(&[Filtering::Adaptive, Filtering::First, Filtering::Together]), ..options() });
+        let opened = if seed.is_multiple_of(2) { engine.open(&[&path]) } else { engine.open_storage(vec![Arc::new(InMemory(Arc::new(file.bytes.clone())))]) };
+        engine.add("t", opened.unwrap());
+        let (a, b) = (random.below(rows + 1), random.below(rows + 1));
+        let queries: Vec<String> = [
+            "SELECT id, i FROM t",
+            &format!("SELECT i FROM t WHERE id IN ({a}, {b}, {}) OR id BETWEEN {a} AND {}", a / 2, a + 100),
+            &format!("SELECT id, i FROM t ORDER BY i DESC, id LIMIT 50 OFFSET {}", b / 2),
+            "SELECT count(*), count(i), min(i), max(i) FROM t",
+            "SELECT count(*), min(id) FROM t GROUP BY i",
+            "SELECT id, extract(month FROM i), extract(day FROM i), extract(minute FROM i), i + INTERVAL '1 month' FROM t WHERE i IS NOT NULL",
+            "SELECT id, TIMESTAMP '2024-01-31 10:00:00' + i FROM t",
+            "SELECT id FROM t WHERE i > INTERVAL '1 year 2 days' AND i < INTERVAL '50 years'",
+            &format!("SELECT count(*) FROM t WHERE i = (SELECT i FROM t WHERE id = {a})"),
+            "SELECT count(*), sum(o.id) FROM t JOIN t AS o ON t.i = o.i AND t.id < 100",
+        ].map(String::from).into();
+        let made = "to_months((v % 30)::INTEGER) + to_days((v // 30 % 100000)::INTEGER) + to_milliseconds(v % 1099511627776 * 977 % 4294967296)";
+        let setup = create_named_table("numbers", &[id, TestColumn::new("v", Type::Int64, numbers, true)], &directory.0) + &format!("CREATE VIEW t AS SELECT id, {made} AS i FROM numbers;\n");
+        let expected_rows = expected(&setup, &queries);
+        for (query, expected) in queries.iter().zip(&expected_rows) {
+            check(&format!("PARQUET_SEED={seed}: {query}\n{}", file.layout), engine.query(query), expected);
+        }
+        if !is_exotic {
+            let theirs = expected(&format!("CREATE VIEW t AS SELECT * FROM '{}';\n", path.display()), &queries[..2]);
+            assert!(theirs == expected_rows[..2], "PARQUET_SEED={seed}: DuckDB reads something else from the file");
+        }
+    }
+}
+
+/// Lengths have 64 bits, as in calculations. That's enough for 292,000 years.
+#[test]
+fn long_intervals() {
+    let directory = Directory::new("long-intervals");
+    let path = |name: &str| directory.0.join(format!("{name}.parquet")).display().to_string();
+    let write = |name: &str, months: i64| format!("COPY (SELECT to_months({months}) AS i FROM range(3)) TO '{}';\n", path(name));
+    duckdb(&(write("fits", 3_500_000) + &write("too_long", 3_600_000)));
+    let ask = |name: &str| engine().query(&format!("SELECT i, i > INTERVAL '1 day' FROM '{}' LIMIT 1", path(name)));
+    assert_eq!(cells(&ask("fits").unwrap()), [["291666 years 8 months", "true"].map(|text| Some(Cell::Text(text.into())))]);
+    assert_eq!(ask("too_long").unwrap_err().to_string(), format!("{}, column `i`: an interval is too long", path("too_long")));
 }

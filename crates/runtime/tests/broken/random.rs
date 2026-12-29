@@ -6,6 +6,7 @@ use crate::{
     parquet_writer::{Contents, write_lists},
     random_columns::{ListColumn, random_column, random_lists},
 };
+use compiler::IntervalKind;
 use runtime::{Filtering, Type};
 
 pub struct File {
@@ -22,6 +23,11 @@ pub fn file(seed: u64) -> File {
     let rows = random.below(most + 1);
     let mut columns = vec![TestColumn::new("id", Type::Int64, (0..rows as i64).map(Some).collect(), false)];
     columns.extend((0..1 + random.below(3)).map(|i| random_column(i, rows, &mut random)));
+    if random.below(5) == 0 {
+        let most = *random.pick(&[5, 1000, 1 << 40]);
+        let values = (0..rows).map(|_| (random.below(9) > 0).then(|| random.below(most) as i64)).collect();
+        columns.push(TestColumn::new("interval_1", Type::Interval(IntervalKind::Parts), values, true));
+    }
     let lists: Vec<ListColumn> = (0..*random.pick(&[0, 0, 1, 1, 2])).map(|i| random_lists(i, rows, &mut random)).collect();
     let contents = if random.below(2) == 0 { Contents::Mixed } else { Contents::Exotic };
 
@@ -110,6 +116,10 @@ pub fn queries_for(names: &[String], types: &[Type], random: &mut Random) -> Vec
             Type::Time | Type::TimeNs => queries.extend([
                 format!("SELECT extract(hour FROM {name}), extract(minute FROM {name}), count(*) FROM t GROUP BY 1, 2"),
                 format!("SELECT {name} + INTERVAL '5 hours', DATE '2024-01-01' + {name}, strftime({name}, '%H:%M:%S.%f %p'), CAST({name} AS VARCHAR) || '!' FROM t"),
+            ]),
+            Type::Interval(_) => queries.extend([
+                format!("SELECT TIMESTAMP '2024-01-31' + {name}, {name} + INTERVAL '1 month', extract(day FROM {name}), extract(hour FROM {name}) FROM t"),
+                format!("SELECT count(*) FROM t WHERE {name} > INTERVAL '1 year 2 days'"),
             ]),
             Type::Text => queries.extend([
                 format!("SELECT upper({name}), length({name}), substring({name}, 2, 5), reverse({name}) FROM t"),

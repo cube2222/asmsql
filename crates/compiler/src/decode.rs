@@ -3,7 +3,7 @@
 //!
 //! All of them work on groups of 8 values, because 8 bit-packed values always end at a whole byte.
 
-use crate::{Arithmetic, ColumnType, calendar::DAY, generate::division::rounded_down, large};
+use crate::{Arithmetic, ColumnType, Text, calendar::DAY, generate::division::rounded_down, intervals, large};
 use backend::{B16, BitRange, Builder, Cond, D2, Function, P, S4, Val, Var, X};
 use std::array::from_fn;
 
@@ -21,6 +21,9 @@ pub enum Decoder {
     /// the type, their first bits are lost, and `extra` isn't used. For text, that's what [large ones](crate::large) are
     /// stored as, and `extra` is memory for [`LONGEST`](crate::large::LONGEST) bytes of each value.
     BigEndian { ty: ColumnType, bytes: usize },
+    /// Months, days and milliseconds with 32 bits each, as an [interval with parts](crate::intervals). `extra` is memory for [`LONG`](crate::intervals::LONG) bytes of
+    /// each value. Those that are too long are empty.
+    Intervals,
     /// The low halves of 64-bit integers. `extra` isn't used.
     Narrow,
     /// Integers with 32 bits as ones with 64. `extra` isn't used.
@@ -104,6 +107,7 @@ impl Decoder {
                 };
                 return (Self::OTHERS + 4) * 3 + number;
             }
+            Decoder::Intervals => return (Self::OTHERS + 4) * 3 + 5,
         };
         kind * 3 + ty as usize
     }
@@ -158,6 +162,16 @@ impl Decoder {
                     big_endian(f, ty, bytes, input, out);
                     advance(f, input, 8 * bytes);
                     advance(f, out, 8 * ty.width());
+                });
+            }
+            Decoder::Intervals => {
+                let left = f.lsl_x(groups, 3);
+                let left = f.variable(left);
+                repeat(&mut f, left, |f| {
+                    let result = intervals::from_file(f, input, extra);
+                    f.stp_x(result[0], result[1], out, 0);
+                    advance(f, input, intervals::IN_FILE);
+                    advance(f, out, size_of::<Text>());
                 });
             }
             Decoder::Narrow => {

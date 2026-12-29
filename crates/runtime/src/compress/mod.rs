@@ -8,11 +8,11 @@ mod literals;
 pub mod zstd;
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::{deflate::{self, Checksum}, zstd};
 
     /// Bytes of all kinds: few or many different ones, with copies near and far away, and lines of a file.
-    fn samples() -> Vec<Vec<u8>> {
+    pub fn samples() -> Vec<Vec<u8>> {
         let mut state = 5;
         let mut next = |below: usize| (random::next(&mut state) % below.max(1) as u64) as usize;
         let mut all: Vec<Vec<u8>> = vec![vec![], vec![7], vec![7; 2], vec![7; 100_000], (0..=255).collect(), (0..=255).cycle().take(100_000).collect(), b"abc".to_vec()];

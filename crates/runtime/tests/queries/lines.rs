@@ -57,14 +57,61 @@ impl Storage for File {
     }
 }
 
+/// The tests don't need all of it.
+#[allow(dead_code)]
+#[path = "../../src/compress"]
+mod compress {
+    mod bits;
+    pub mod deflate;
+    mod fse;
+    mod lengths;
+    mod literals;
+    pub mod zstd;
+}
+
+/// The same file with gzip or zstd, in one or several streams or frames.
+pub fn compressed(file: &[u8], is_gzip: bool, streams: usize) -> Vec<u8> {
+    use compress::{deflate::{self, Checksum}, zstd};
+    let mut all = vec![];
+    for part in file.chunks(file.len().div_ceil(streams).max(1)).chain(file.is_empty().then_some(file)) {
+        if !is_gzip {
+            zstd::compress(part, &mut all);
+            continue;
+        }
+        all.extend(deflate::START);
+        deflate::compress(part, &mut all);
+        let Checksum { value, size } = Checksum::of(part);
+        all.extend(deflate::end(value, size));
+    }
+    all
+}
+
+/// Compresses some of the files, so that all tests are also about these. It's always the same ones, unless `COMPRESSED` says `none`, `gzip`, `zstd` or `frames` for all of them.
+fn sometimes_compressed(files: &[impl AsRef<[u8]>]) -> Vec<Vec<u8>> {
+    let mut random = Random(files.iter().map(|file| file.as_ref().iter().fold(7u64, |all, byte| all.wrapping_mul(31).wrapping_add(*byte as u64))).fold(0, u64::wrapping_add));
+    let how = std::env::var("COMPRESSED").unwrap_or_else(|_| random.pick(&["none", "none", "none", "gzip", "zstd", "frames"]).to_string());
+    let of = |file: &[u8]| match &how[..] {
+        "gzip" => compressed(file, true, 1 + file.len() % 3),
+        "zstd" => compressed(file, false, 1),
+        "frames" => compressed(file, false, 1 + file.len() / 1000),
+        _ => file.to_vec(),
+    };
+    files.iter().map(|file| of(file.as_ref())).collect()
+}
+
 /// An engine that uses pieces of this size.
 pub fn engine_with(piece: usize, filtering: Filtering) -> Engine {
     Engine::new(Options { threads: 3, filtering, lines: LineOptions { sample: usize::MAX, piece, remote_piece: piece }, ..options() })
 }
 
 pub fn open(engine: &Engine, format: LineFormat, files: &[impl AsRef<[u8]>], is_slow: bool) -> runtime::Result<LineTable> {
-    let file = |(i, bytes): (usize, _)| -> Arc<dyn Storage> { Arc::new(File { name: format!("file {i:03}"), bytes: AsRef::<[u8]>::as_ref(bytes).to_vec(), is_slow, read: Arc::default() }) };
-    engine.open_lines(format, files.iter().enumerate().map(file).collect())
+    open_as_they_are(engine, format, sometimes_compressed(files), is_slow)
+}
+
+/// The same without compressing any of them, for tests that depend on how many rows are expected.
+pub fn open_as_they_are(engine: &Engine, format: LineFormat, files: Vec<Vec<u8>>, is_slow: bool) -> runtime::Result<LineTable> {
+    let file = |(i, bytes): (usize, _)| -> Arc<dyn Storage> { Arc::new(File { name: format!("file {i:03}"), bytes, is_slow, read: Arc::default() }) };
+    engine.open_lines(format, files.into_iter().enumerate().map(file).collect())
 }
 
 /// Runs a query over a table `t` with a single file.
@@ -492,7 +539,9 @@ fn wrong_estimates() {
                 (engine, facts.estimated_rows.0)
             };
             let (wrong, estimate) = engine(400);
-            assert!(if first == 0 { estimate > 4 * ROWS } else { estimate < ROWS / 5 }, "{estimate}");
+            // Estimates for compressed files are better, because more of them has to be decompressed at once.
+            let is_compressed = sometimes_compressed(&[&file])[0] != file.as_bytes();
+            assert!(is_compressed || if first == 0 { estimate > 4 * ROWS } else { estimate < ROWS / 5 }, "{estimate}");
             let (right, estimate) = engine(usize::MAX);
             assert!((ROWS..ROWS + 2).contains(&estimate), "{estimate}");
 

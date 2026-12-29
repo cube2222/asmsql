@@ -59,6 +59,14 @@ If a check fails, the query gets an error with the file and the column.
 
 Fields that no filter needs are only searched for in the rows that are left, unless these are nearly all.
 
+**Compressed files** with gzip and zstd are decompressed on the way (`lines/compressed.rs`). Nobody can start in the middle of such a file, so there are three ways:
+
+- **Small files are one piece.** Whoever gets a file decompresses it, and goes through its lines right after that. With thousands of them, that's as parallel as it gets, and nothing has to be set up for each one.
+- **A large file gets a thread of its own,** which decompresses it from start to end and passes on what comes out. All others look for lines and fields in there.
+- **zstd files with many frames,** such as those from `COPY` and `pzstd`, are split at these. Finding them only takes a look at the header of each block.
+
+A piece is a part of the compressed file, because only the number of these is known in advance. A few bytes can stand for very many, A few bytes can stand for very many, so what comes out of a piece is passed on in **chunks**, usually of up to 2 MB.
+
 ## IO next to processing
 
 - **Local files** are used in place if they're cached, and otherwise read into a buffer.
@@ -95,7 +103,7 @@ Fields that no filter needs are only searched for in the rows that are left, unl
 
 `SELECT sum(l_quantity) FROM 'lineitem.parquet'` needs four, as `sqlasm --timing` shows: for Snappy, codes with 6 bits, the sum, and the result.
 
-**Plain Rust** reads footers, page headers, repeated codes, which rows are null, and unusual values.
+**Plain Rust** decompresses gzip, and reads footers, page headers, repeated codes, which rows are null, and unusual values.
 
 ## What must never break
 
@@ -110,6 +118,7 @@ Fields that no filter needs are only searched for in the rows that are left, unl
 - **A file with a single row group** is read by a single thread.
 - **Page indexes and Bloom filters** in Parquet files are ignored.
 - **JSON and CSV have no statistics,** so no part can be skipped.
+- **A large file with gzip,** or with zstd and a single frame, is decompressed by a single thread.
 - **If another program shortens a local file,** the process crashes.
 
 ## Where things are

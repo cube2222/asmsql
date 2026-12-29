@@ -34,6 +34,31 @@ impl<'a> Blocks<'a> {
         Blocks { rest: page, is_in_frame: false, has_checksum: false }
     }
 
+    /// Those of a single frame, given what comes after its header, or after some of its blocks.
+    pub fn in_frame(rest: &'a [u8]) -> Self {
+        Blocks { rest, is_in_frame: true, has_checksum: false }
+    }
+
+    /// How many bytes the next block has with its header, and whether it's the last one of the frame. The block itself doesn't have to be there. `None` if its header isn't.
+    pub fn len_of_next(rest: &[u8]) -> Option<(usize, bool)> {
+        let header = number(rest.get(..3)?);
+        let len = if header >> 1 & 3 == 1 { 1 } else { header >> 3 };
+        Some((3 + len, header & 1 == 1))
+    }
+
+    /// How many bytes the next blocks have, up to this many of them, as far as they are there. Also whether that's all of the frame.
+    pub fn complete(&self, most: usize) -> (usize, bool) {
+        let mut all = 0;
+        for _ in 0..most {
+            let Some((len, is_last)) = Blocks::len_of_next(&self.rest[all..]).filter(|(len, _)| all + len <= self.rest.len()) else { break };
+            all += len;
+            if is_last {
+                return (all, true);
+            }
+        }
+        (all, false)
+    }
+
     fn take(&mut self, len: usize) -> &'a [u8] {
         let Some((taken, rest)) = self.rest.split_at_checked(len) else { broken(BROKEN) };
         self.rest = rest;
@@ -75,7 +100,8 @@ impl<'a> Iterator for Blocks<'a> {
 
     fn next(&mut self) -> Option<Block<'a>> {
         let is_first = !self.is_in_frame;
-        if is_first && !self.next_frame() {
+        // If a page ends within a frame, that's noticed because output is missing.
+        if is_first && !self.next_frame() || self.rest.is_empty() {
             return None;
         }
         let header = number(self.take(3));
@@ -93,6 +119,41 @@ impl<'a> Iterator for Blocks<'a> {
             self.take(if self.has_checksum { 4 } else { 0 });
         }
         Some(Block { kind, data, len, is_first })
+    }
+}
+
+/// What a frame starts with.
+pub enum FrameHeader {
+    Frame { len: usize, window: u64, has_checksum: bool },
+    /// Something for other programs. That's the length of all of it.
+    Skipped { len: usize },
+}
+
+impl FrameHeader {
+    /// `None` if it isn't complete.
+    pub fn read(bytes: &[u8]) -> Option<FrameHeader> {
+        let magic = number(bytes.get(..4)?);
+        if magic >> 4 == 0x0184_d2a5 {
+            return Some(FrameHeader::Skipped { len: 8 + number(bytes.get(4..8)?) });
+        }
+        require(magic == 0xfd2f_b528, BROKEN);
+        let descriptor = *bytes.get(4)?;
+        require(descriptor & 3 == 0, "the data in zstd needs a dictionary");
+        let has_window = descriptor >> 5 & 1 == 0;
+        let size_len = match descriptor >> 6 {
+            0 => !has_window as usize,
+            code => 1 << code,
+        };
+        let len = 5 + has_window as usize + size_len;
+        let bytes = bytes.get(..len)?;
+        let window = if has_window {
+            let base = 1u64 << (10 + (bytes[5] >> 3));
+            base + base / 8 * (bytes[5] & 7) as u64
+        } else {
+            // All of the output, and its size.
+            number(&bytes[5..]) as u64 + if size_len == 2 { 256 } else { 0 }
+        };
+        Some(FrameHeader::Frame { len, window, has_checksum: descriptor >> 2 & 1 == 1 })
     }
 }
 

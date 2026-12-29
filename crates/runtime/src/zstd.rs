@@ -11,8 +11,9 @@ use crate::{
 use compiler::zstd::{self, LANES};
 use decoder::Decoder;
 pub use decoder::Task;
-use format::{Block, BlockKind, Blocks};
-use std::{cell::RefCell, slice::from_raw_parts};
+pub use format::{Blocks, FrameHeader};
+use format::{Block, BlockKind};
+use std::{cell::RefCell, ops::Range, slice::from_raw_parts};
 
 /// Bytes past the end of the output that may be overwritten.
 pub const SLACK: usize = zstd::COPY_SLACK;
@@ -60,6 +61,34 @@ pub unsafe fn finish(tasks: &mut [Task]) {
         }
     });
     require(tasks.iter().all(Task::is_done), BROKEN);
+}
+
+/// Decompresses the blocks of a frame in steps, where the output doesn't stay in the same place.
+#[derive(Default)]
+pub struct Resumed {
+    decoder: Option<Box<Decoder>>,
+    /// The last three distances.
+    recent: [u32; 3],
+}
+
+impl Resumed {
+    pub fn start_frame(&mut self) {
+        self.decoder.get_or_insert_with(|| Box::new(Decoder::new())).start_frame();
+        self.recent = decoder::START;
+    }
+
+    /// Decompresses these blocks, which have to be complete, and returns how much output they have.
+    ///
+    /// # Safety
+    /// There have to be 64 bytes before and after the blocks, and room for `room + SLACK` bytes at `output`. The `before` bytes in front of that are earlier output of the same frame.
+    pub unsafe fn run(&mut self, bytes: &[u8], blocks: Range<usize>, output: *mut u8, before: usize, room: usize) -> usize {
+        let around = Around { data: &bytes[blocks.clone()], before: blocks.start, after: bytes.len() - 64 - blocks.end };
+        let mut task = Task::resumed(around, output, before, room, self.recent);
+        let decoder = self.decoder.as_mut().expect("the frame was started");
+        while unsafe { decoder.run(std::slice::from_mut(&mut task), LANES) } {}
+        self.recent = task.recent();
+        task.output().addr() - output.addr()
+    }
 }
 
 /// The output of a page, in pieces. Blocks that weren't compressed don't have to be copied, as long as only such blocks came before.

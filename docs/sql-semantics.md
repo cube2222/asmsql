@@ -613,6 +613,17 @@ What `events/year=2024/month=5/a.parquet` means. Tried on 2026-12-29 with DuckDB
 
 Everybody reads an empty field in CSV as null, and also `""`.
 
+**Compressed files** end with `.gz` or `.zst`. Tried on 2026-12-29, also with ClickHouse 27.1.1:
+
+| | DuckDB | DataFusion | ClickHouse | Ours |
+|---|---|---|---|---|
+| Several streams of gzip after each other | All of them | All of them | All of them | All of them |
+| A file that's cut off | Error | Error | Error | Error, but not if a `LIMIT` has enough before that |
+| A wrong checksum in gzip | **Not noticed** | Error | Error | Error |
+| Zeros after the last stream of gzip | Error | Error | Error | Ignored, like `gzip` does |
+| `x.csv.gz` without any compression | Error | Error | Error | Reads it |
+| `x.csv` with gzip in it | Error | Error | Error | Reads it |
+
 ## Writing files
 
 `COPY (SELECT ...) TO 'file.csv'`, tried on 2026-12-29:

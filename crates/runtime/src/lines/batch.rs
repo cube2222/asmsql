@@ -1,6 +1,7 @@
 //! Batches of lines. Their fields are only converted to values once something needs them.
 
 use super::{
+    compressed::Decompressing,
     Broken, Finder, Format, Found, LineTable, Lines, Read, Scan, Unescaped, Value,
     json::{locate, raw},
 };
@@ -107,6 +108,7 @@ pub struct Buffers {
     /// Whether to find all fields at once in the next batch.
     together: bool,
     fixed: Counted,
+    pub decompressing: Decompressing,
 }
 
 #[derive(Default)]
@@ -528,7 +530,8 @@ mod tests {
             let pipelines = Pipelines::new(&query.plan, compiler::Hashing::default()).unwrap();
             let memory = QueryMemory::new(usize::MAX);
             let kernels = TextKernels::new(&pipelines.scan.columns, &memory);
-            let scan = Scan::new(&table, 1 << 20, &pipelines.scan, &kernels);
+            let pool = Default::default();
+            let scan = Scan::new(&table, table.pieces(None, 1).0, &pipelines.scan, &kernels, &pool);
             let start = if format == LineFormat::Json { 0 } else { 4 };
             let (bytes, mut marks) = (&bytes[..file.len()], Marks::default());
             table.format.explore(bytes, &scan.plan.columns, &mut marks);

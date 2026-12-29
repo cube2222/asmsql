@@ -9,6 +9,7 @@ mod calculated_regex;
 #[allow(dead_code)]
 mod changes;
 mod common;
+mod compressed;
 mod conveniences;
 mod copy;
 mod copy_compressed;

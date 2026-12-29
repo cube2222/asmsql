@@ -1,0 +1,188 @@
+//! Decompresses files with gzip and zstd from start to end, in steps: it gets the next bytes of a file, and returns what comes out of them.
+//!
+//! ```text
+//! input    ... ├─ what's left ─┼─ the next part of the file ─┤ zeros
+//! output   ├─ the last output that copies can refer to ─┼─ this step ─┤ some room that kernels write to
+//! ```
+//!
+//! Neither of them has a size that's known in advance: a few bytes can stand for many megabytes. So a step also ends once there's enough output.
+
+mod gzip;
+mod inflate;
+mod stream;
+
+use crate::{broken::require, limit::{Counted, ReadMemory}};
+use gzip::Gzip;
+use stream::Zstd;
+pub use stream::Frames;
+
+/// Zeros after the input, which can be read.
+const PADDING: usize = 64;
+
+/// How a file is compressed, going by its first bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Kind {
+    #[default]
+    None,
+    Gzip,
+    Zstd,
+}
+
+impl Kind {
+    pub fn of(start: &[u8]) -> Kind {
+        match start {
+            [0x1f, 0x8b, ..] => Kind::Gzip,
+            [0x28, 0xb5, 0x2f, 0xfd, ..] | [0x50..=0x5f, 0x2a, 0x4d, 0x18, ..] => Kind::Zstd,
+            _ => Kind::None,
+        }
+    }
+
+    /// The most bytes that a single one can stand for.
+    pub fn most(name: &str) -> usize {
+        // Two bits can stand for 258 bytes, and four bytes for a block of 128 KB.
+        if name.ends_with(".gz") { 1032 } else { 32 << 10 }
+    }
+}
+
+/// Whether the name of a file says that it's compressed.
+pub fn is_compressed(name: &str) -> bool {
+    without_ending(name) != name
+}
+
+/// The name without `.gz` or `.zst`.
+pub fn without_ending(name: &str) -> &str {
+    name.strip_suffix(".gz").or_else(|| name.strip_suffix(".zst")).unwrap_or(name)
+}
+
+/// Decompresses one file after the other, and uses its memory again for the next one.
+#[derive(Default)]
+pub struct Decompressor {
+    kind: Option<Kind>,
+    input: Input,
+    output: Output,
+    gzip: Gzip,
+    zstd: Zstd,
+    counted: Counted,
+}
+
+/// The bytes of a file that weren't used yet.
+#[derive(Default)]
+struct Input {
+    /// Kernels for zstd can also read a bit before what they need.
+    bytes: Vec<u8>,
+    /// The next byte, and where they end.
+    at: usize,
+    end: usize,
+    /// Whether nothing comes after them.
+    is_last: bool,
+}
+
+impl Input {
+    fn rest(&self) -> &[u8] {
+        &self.bytes[self.at..self.end]
+    }
+
+    /// If there are this many bytes, uses them. Without any more in the file, it's broken.
+    fn take(&mut self, count: usize) -> Option<&[u8]> {
+        if self.end - self.at < count {
+            require(!self.is_last, TOO_SHORT);
+            return None;
+        }
+        self.at += count;
+        Some(&self.bytes[self.at - count..self.at])
+    }
+}
+
+const TOO_SHORT: &str = "the compressed file ends too early";
+
+/// Where the output goes. Everything before it that copies can refer to stays there.
+#[derive(Default)]
+struct Output {
+    bytes: Vec<u8>,
+    /// Where the current step starts, and where the next byte goes.
+    start: usize,
+    at: usize,
+}
+
+impl Output {
+    /// Starts a step with room for this many bytes. The last `window` bytes stay, or as many as there are.
+    fn start(&mut self, window: usize, room: usize) {
+        if self.at + room > self.bytes.len() {
+            let kept = self.at.min(window);
+            self.bytes.copy_within(self.at - kept..self.at, 0);
+            self.at = kept;
+            // Moving all of it for every step would take too long.
+            let needed = kept + room.max(window);
+            if needed > self.bytes.len() {
+                self.bytes.resize(needed.max(2 * self.bytes.len().min(needed)), 0);
+            }
+        }
+        self.start = self.at;
+    }
+}
+
+impl Decompressor {
+    /// The next bytes are from the start of a file.
+    pub fn start(&mut self) {
+        self.kind = None;
+        (self.input.at, self.input.end, self.input.is_last) = (0, 0, false);
+        (self.output.start, self.output.at) = (0, 0);
+    }
+
+    /// Adds the next bytes of a file.
+    pub fn add(&mut self, bytes: &[u8], is_last: bool) {
+        let input = &mut self.input;
+        let left = input.end - input.at;
+        // What a kernel can read before the input.
+        const BEFORE: usize = 64;
+        if input.bytes.len() < BEFORE + left + bytes.len() + PADDING {
+            input.bytes.resize(BEFORE + left + bytes.len() + PADDING, 0);
+        }
+        input.bytes.copy_within(input.at..input.end, BEFORE);
+        (input.at, input.end) = (BEFORE, BEFORE + left + bytes.len());
+        input.bytes[BEFORE + left..input.end].copy_from_slice(bytes);
+        input.bytes[input.end..input.end + PADDING].fill(0);
+        input.is_last = is_last;
+    }
+
+    /// Decompresses more of the bytes that it has, up to about `most`. Without any output, it needs more bytes, or the file is over.
+    pub fn next(&mut self, most: usize) -> &[u8] {
+        if self.kind.is_none() {
+            // An empty file is one without compression.
+            if self.input.rest().len() < 4 && !self.input.is_last {
+                return &[];
+            }
+            let kind = Kind::of(self.input.rest());
+            self.kind = Some(kind);
+            match kind {
+                Kind::None => {}
+                Kind::Gzip => self.gzip.start(),
+                Kind::Zstd => self.zstd.start(),
+            }
+        }
+        let Decompressor { input, output, gzip, zstd, .. } = self;
+        match self.kind.expect("it's known by now") {
+            Kind::None => {
+                let count = (input.end - input.at).min(most);
+                input.at += count;
+                return &input.bytes[input.at - count..input.at];
+            }
+            Kind::Gzip => gzip.next(input, output, most),
+            Kind::Zstd => zstd.next(input, output, most),
+        }
+        &output.bytes[output.start..output.at]
+    }
+
+    /// How many bytes weren't used yet.
+    pub fn left(&self) -> usize {
+        self.input.end - self.input.at
+    }
+
+    /// Counts its memory. Has to be called after each step, because that's when it can grow.
+    pub fn count(&mut self, memory: &ReadMemory) {
+        self.counted.grow_to(self.input.bytes.len() + self.output.bytes.len(), memory);
+    }
+}
+
+#[cfg(test)]
+mod tests;

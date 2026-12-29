@@ -91,6 +91,18 @@ impl<'a> Task<'a> {
         Task { blocks: Blocks::new(data), readable: start.wrapping_sub(before)..end.wrapping_add(after), copy }
     }
 
+    /// For blocks of a frame that has some output already. That's `before` bytes, right in front of the place for more of it.
+    pub fn resumed(Around { data, before: bytes_before, after }: Around<'a>, output: *mut u8, before: usize, len: usize, recent: [u32; 3]) -> Self {
+        let mut task = Task::new(Around { data, before: bytes_before, after }, output, len);
+        task.blocks = Blocks::in_frame(data);
+        (task.copy.output_start, task.copy.recent) = (output.wrapping_sub(before), recent);
+        task
+    }
+
+    pub fn recent(&self) -> [u32; 3] {
+        self.copy.recent
+    }
+
     /// Where the next output goes.
     pub fn output(&self) -> *mut u8 {
         self.copy.output
@@ -115,7 +127,7 @@ impl<'a> Task<'a> {
 }
 
 /// What the last distances are at the start of a frame.
-const START: [u32; 3] = [1, 4, 8];
+pub const START: [u32; 3] = [1, 4, 8];
 
 /// What to do for a block, and for which page.
 struct Step<'a> {
@@ -245,10 +257,15 @@ impl Decoder {
         !batch.steps.is_empty()
     }
 
+    /// The next block is the first one of a frame, so it can't use earlier tables.
+    pub fn start_frame(&mut self) {
+        (self.recent, self.recent_codes) = ([None; KINDS], None);
+    }
+
     /// Builds the tables of a block, and finds its streams.
     unsafe fn prepare<'a>(&mut self, block: &Block<'a>, task: &Task<'a>, batch: &mut Batch<'a>) -> Action<'a> {
         if block.is_first {
-            (self.recent, self.recent_codes) = ([None; KINDS], None);
+            self.start_frame();
         }
         match block.kind {
             BlockKind::Stored => return Action::Store(block.data),

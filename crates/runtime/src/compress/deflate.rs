@@ -304,8 +304,16 @@ const POLYNOMIAL: u32 = 0xedb8_8320;
 
 impl Checksum {
     pub fn of(bytes: &[u8]) -> Checksum {
+        let mut checksum = Checksum::default();
+        checksum.add(bytes);
+        checksum
+    }
+
+    /// The same for more bytes after these.
+    pub fn add(&mut self, bytes: &[u8]) {
         // Every ARM64 CPU that we run on has it.
-        Checksum { value: unsafe { checksum(bytes) }, size: bytes.len() as u64 }
+        self.value = unsafe { add_to(self.value, bytes) };
+        self.size += bytes.len() as u64;
     }
 
     /// The one of these bytes with others after them.
@@ -340,9 +348,9 @@ fn multiply(a: u32, mut b: u32) -> u32 {
 }
 
 #[target_feature(enable = "crc")]
-fn checksum(bytes: &[u8]) -> u32 {
+fn add_to(before: u32, bytes: &[u8]) -> u32 {
     use std::arch::aarch64::{__crc32b, __crc32d};
     let (words, rest) = bytes.as_chunks::<8>();
-    let value = words.iter().fold(u32::MAX, |value, word| __crc32d(value, u64::from_le_bytes(*word)));
+    let value = words.iter().fold(!before, |value, word| __crc32d(value, u64::from_le_bytes(*word)));
     !rest.iter().fold(value, |value, byte| __crc32b(value, *byte))
 }

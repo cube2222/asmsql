@@ -366,11 +366,12 @@ fn broken_lines_with_filters() {
             for piece in [10_000, 1 << 20] {
                 let mut engine = Engine::new(Options { threads: 2, filtering, lines: LineOptions { sample: 1, piece, remote_piece: piece }, ..Default::default() });
                 let good = line(7, "\"x\": 1");
-                engine.add("t", open(&engine, LineFormat::Json, &[&(good + &file)], false).unwrap());
+                // The order of the join depends on how many rows are expected, and only one of them doesn't need the broken value.
+                engine.add("t", open_as_they_are(&engine, LineFormat::Json, vec![(good + &file).into_bytes()], false).unwrap());
                 // The first one doesn't have the broken line's row.
                 for (name, first) in [("others", broken + 1), ("all_rows", 0)] {
                     let keys: String = (first..first + rows).map(|key| format!("{{\"key\": {}}}\n", key % (rows + 1))).collect();
-                    engine.add(name, open(&engine, LineFormat::Json, &[&keys], false).unwrap());
+                    engine.add(name, open_as_they_are(&engine, LineFormat::Json, vec![keys.into_bytes()], false).unwrap());
                 }
                 let run = |filter: &str| engine.query(&format!("SELECT sum(x) FROM t WHERE {filter}")).map(|result| crate::common::rows(&result));
                 let join = |other: &str| engine.query(&format!("SELECT sum(x) FROM t JOIN {other} ON id = key")).map(|result| crate::common::rows(&result));

@@ -1,27 +1,23 @@
 # More kinds of files
 
-A part of step 12 of the [action plan](../current_status.md#action-plan). Designed on 2026-12-29. Part 2 is done. The others don't depend on each other.
+A part of step 12 of the [action plan](../current_status.md#action-plan). Designed on 2026-12-29. Parts 1 and 2 are done. The others don't depend on each other.
 
 **Goal:** the files that people really have can be read as they are.
 
 | File | Today | DuckDB 2.0.1 |
 |---|---|---|
-| `logs.csv.gz`, `logs.json.gz`, `logs.csv.zst` | "there is no table" | Works |
 | A JSON file with one large array, `[{...}, {...}]` | A clear error | Works |
 | JSON objects over several lines | A clear error | Works |
 | 10,000 small files on S3 with `LIMIT 10` | Reads all of them | Reads a few |
 
 ## 1. Compressed CSV and JSON
 
-**What makes it hard:** gzip is one long stream, in which everything can refer to the 32 KB before it. So a single thread has to go through all of it, and all others wait. DuckDB does it like that.
+**Done, the simple way.** How it works is in the page on [reading files](../architecture/reading-files.md#how-json-and-csv-files-are-read), how fast it is in the [research notes](../research/20261228-reading-files.md#compressed-csv-and-json), and what others do in the [note on semantics](../sql-semantics.md#json-and-csv-files).
 
-1. **First, the simple way:** one thread decompresses and passes on pieces of 1 MB, and the others look for lines and fields. That's much of the work already, above all for JSON. With several files, each of them has its own thread for that.
-2. **Then several threads for one gzip file.** A thread can start in the middle by guessing where a block begins, and notes what it can't know yet: "the byte that was 5,000 before here". Once the part before it is done, these are filled in. [Pugz](https://arxiv.org/abs/1905.07224) was the first to do that, but only for ASCII texts. [rapidgzip](https://arxiv.org/abs/2308.08955) can do it with any file: it keeps wrong guesses in a cache, where nobody asks for them. It says that it's 55 times as fast as `gzip` with 128 cores. Read both before building.
-3. **zstd** often has several frames that can be decompressed at the same time, for example from `pzstd`. For a single one, it's the simple way.
+**Left for later:**
 
-**Our own code for that:** zstd is there already, for Parquet. gzip needs a kernel for its Huffman codes, like the one for zstd. It's also a codec of Parquet files, which would work with that as well.
-
-**The sample** for names and types only decompresses the start of a file. What a file contains goes by its name (`.gz`, `.zst`), and if that says nothing, by its first bytes.
+- **Several threads for one gzip file.** Today, a single one decompresses it and decides how long that takes, 0.9 s for 773 MB. A thread can start in the middle by guessing where a block begins, and notes what it can't know yet: "the byte that was 5,000 before here". Once the part before it is done, these are filled in. [Pugz](https://arxiv.org/abs/1905.07224) was the first to do that, but only for ASCII texts. [rapidgzip](https://arxiv.org/abs/2308.08955) can do it with any file: it keeps wrong guesses in a cache, where nobody asks for them. It says that it's 55 times as fast as `gzip` with 128 cores. Read both before building.
+- **A kernel for gzip's Huffman codes,** like the one for zstd. Decompressing is about 75% of the CPU time, so it could help with many small files.
 
 ## 2. Columns from folder names
 
@@ -52,12 +48,10 @@ With many files, all of them are opened before planning, to know their columns, 
 
 ## Tests
 
-- **Compressed files** from gzip, pigz, zstd, pzstd and Python, with several members or frames, empty ones, and ones that are cut off. Broken ones like all [files that nobody trusts](../clarifications.md#parquet).
 - **JSON:** the random tests for lines, written as arrays and over several lines, with pieces of a few bytes.
 - **S3** with the fake server, which counts requests and bytes.
 
 ## Measure
 
-- gzip and zstd against DuckDB, for one large file and for a hundred small ones, with 1 and 8 cores.
 - JSON arrays against the same objects in lines.
 - `LIMIT 10` over 10,000 files with a delay of 30 ms for each request.

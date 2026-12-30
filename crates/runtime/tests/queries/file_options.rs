@@ -159,7 +159,7 @@ fn mistakes() {
         ("read_csv('~', types = {'a': 'NUMBERS'})", "the type NUMBERS"),
         ("read_csv('~', types = {'a': 'BIGINT[]'})", "casting VARCHAR to BIGINT[]"),
         ("read_csv('~', dateformat = '%Q')", "%Q"),
-        ("read_csv('~', union_by_name = true)", "It isn't supported yet"),
+        ("read_csv('~', union_by_name = 5)", "`union_by_name = 5` in `read_csv`. It's `true` or `false`"),
         ("read_csv(5)", "There has to be a path or a list of paths"),
         ("read_csv()", "`read_csv` without a path"),
         ("read_csv('~', 'y.csv')", "Several of them are a list"),

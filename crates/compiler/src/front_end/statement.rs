@@ -96,6 +96,39 @@ impl Statement {
         walk(&*self.query.borrow(), &mut Find(names)).is_break()
     }
 
+    /// Whether there's a `*` or `COLUMNS` in it, which stand for all columns.
+    pub fn uses_all_columns(&self) -> bool {
+        struct Find;
+        impl Visitor for Find {
+            type Break = ();
+
+            fn pre_visit_select(&mut self, select: &ast::Select) -> ControlFlow<()> {
+                let is_star = |item: &ast::SelectItem| matches!(item, ast::SelectItem::Wildcard(_) | ast::SelectItem::QualifiedWildcard(..));
+                if select.projection.iter().any(is_star) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+            }
+        }
+        self.has_columns.get() || walk(&*self.query.borrow(), &mut Find).is_break()
+    }
+
+    /// Whether it only uses columns with these names. Then it doesn't matter if there are others. That's not certain if it uses a name of something else, such as that of a result.
+    pub fn only_uses(&self, columns: &[String]) -> bool {
+        struct Find<'a>(&'a [String]);
+        impl Visitor for Find<'_> {
+            type Break = ();
+
+            fn pre_visit_expr(&mut self, expr: &ast::Expr) -> ControlFlow<()> {
+                let is_known = |name: &ast::Ident| self.0.iter().any(|column| column.eq_ignore_ascii_case(&name.value));
+                let is_other = match expr {
+                    ast::Expr::Identifier(name) => !is_known(name),
+                    ast::Expr::CompoundIdentifier(names) => !names.iter().any(is_known),
+                    _ => false,
+                };
+                if is_other { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+            }
+        }
+        !self.uses_all_columns() && walk(&*self.query.borrow(), &mut Find(columns)).is_continue()
+    }
+
     /// Everything that has to run. The schemas are in the order of the tables.
     pub fn program(&self, schemas: &[Schema], known: &Known) -> Result<Program> {
         loop {

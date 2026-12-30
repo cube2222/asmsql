@@ -138,7 +138,7 @@ impl Json {
         let excerpts = (0..EXCERPTS).map(|i| i * (bytes.len() / EXCERPTS)).flat_map(|at| &bytes[at..bytes.len().min(at + EXCERPT)]);
         let names: Vec<String> = known.columns.iter().map(|column| column.name.clone()).collect();
         let types = if options.columns.is_empty() { given_types(options, &names, zone)? } else { options.columns.iter().map(|(_, ty)| type_named(ty, zone).map(Some)).collect::<compiler::Result<_>>()? };
-        let columns = known.columns.iter_mut().zip(names).zip(types).map(|((column, name), ty)| Ok((name, column.reading(ty, &known.formats)?))).collect::<Result<_>>()?;
+        let columns = known.columns.iter_mut().zip(names).zip(types).map(|((column, name), ty)| Ok((name, Reading { is_certain: ty.is_some() || column.kind != Kind::Nothing, ..column.reading(ty, &known.formats)? }))).collect::<Result<_>>()?;
         Ok((Json { columns: known.columns, rows: known.lines, order, excerpt: excerpts.copied().collect(), are_apart }, columns))
     }
 }

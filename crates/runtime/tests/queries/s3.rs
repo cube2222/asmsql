@@ -689,9 +689,9 @@ fn files_that_are_not_like_the_first_ones() {
         assert_eq!(query(sql).unwrap(), expected, "{sql}");
     }
     for (sql, expected) in [
-        ("SELECT a, s FROM 's3://bucket/larger/*.parquet'", "column `a` is INTEGER in s3://bucket/larger/0000.parquet, and BIGINT in s3://bucket/larger/0300.parquet, but not all of its values fit. A filter about"),
+        ("SELECT a, s FROM 's3://bucket/larger/*.parquet'", "column `a` is INTEGER in s3://bucket/larger/0000.parquet, and BIGINT in s3://bucket/larger/0300.parquet, but not all of its values fit. The option `union_by_name` allows that"),
         ("SELECT sum(a) FROM 's3://bucket/other/*.parquet'", "column `a` is INTEGER in s3://bucket/other/0000.parquet, and VARCHAR in s3://bucket/other/0300.parquet, but converting 'text' to INTEGER isn't possible"),
-        ("SELECT max(more) FROM 's3://bucket/missing/*.parquet'", "and s3://bucket/missing/0300.parquet doesn't have it. A filter about `filename` can leave out files like that"),
+        ("SELECT max(more) FROM 's3://bucket/missing/*.parquet'", "and s3://bucket/missing/0300.parquet doesn't have it. The option `union_by_name` allows that, and a filter about `filename` can leave out files like that"),
         ("SELECT sum(a) FROM 's3://bucket/text/*.csv'", "s3://bucket/text/0299.csv, line 3 (byte 8): column `a` only has whole numbers in the first rows, but this is `x`"),
         ("SELECT sum(b) FROM 's3://bucket/column/*.csv'", "s3://bucket/column/0299.csv, line 1 (byte 0): there's no column `b`, which is in s3://bucket/column/0000.csv"),
         ("SELECT * FROM 's3://bucket/keys/*/*.csv'", "column `k`, which isn't the same in all files: it's BIGINT in s3://bucket/keys/k=0/x.csv, and s3://bucket/keys/z/x.csv doesn't have it"),

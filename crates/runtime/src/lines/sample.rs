@@ -111,6 +111,18 @@ const MOST: usize = 32 << 20;
 /// If the first file is too short, this many of them are used in total.
 pub const MOST_FILES: usize = 32;
 
+/// If all files say together what the columns are, about how many rows to look at in total, and how many at least in each of them.
+const ROWS_OF_ALL: usize = 100_000;
+const LEAST_ROWS: usize = 20;
+
+/// How much to read at first in each of them, for so many lines. That's more than what most of them need.
+fn start_for(lines: usize) -> u64 {
+    (4 * USUAL_LINE * lines).clamp(16 << 10, START as usize) as u64
+}
+
+/// How much of these is kept in memory, so that nobody has to read it again.
+const MOST_KEPT: usize = 256 << 20;
+
 /// About how many bytes a line has, before anything is known about it.
 const USUAL_LINE: usize = 50;
 
@@ -185,25 +197,29 @@ pub fn ratio(samples: &[Sample]) -> Option<f64> {
     is_compressed.then(|| (bytes.max(1) as f64 / of_file.max(1) as f64).max(0.5))
 }
 
-/// Reads about this many rows, from the first file if it has enough, or else from several. Keeps what it has read. Files can also be compressed if their names don't say so. In
-/// JSON, objects can have several lines, or be in a single one.
-pub async fn read(files: &mut [LineFile], lines: usize, are_compressed: bool, is_json: bool) -> Result<Vec<Sample>> {
+/// Reads about this many rows, from the first file if it has enough, or else from several. With `of_all`, it's up to so many from each of them. Keeps what it has read. Files can also be
+/// compressed if their names don't say so. In JSON, objects can have several lines, or be in a single one.
+pub async fn read(files: &mut [LineFile], lines: usize, of_all: bool, are_compressed: bool, is_json: bool) -> Result<Vec<Sample>> {
+    let of_all = of_all && files.len() > 1;
+    // If the query wants to look at all rows, it gets that.
+    let lines = if of_all && lines != usize::MAX { lines.min((ROWS_OF_ALL / files.len()).max(LEAST_ROWS)) } else { lines };
     // There can also be a header.
     let with_header = lines.saturating_add(1);
     let read_others = |are_compressed: bool| {
         let mut reading = JoinSet::new();
-        for (i, file) in files.iter().enumerate().take(MOST_FILES).skip(1) {
+        for (i, file) in files.iter().enumerate().take(if of_all { usize::MAX } else { MOST_FILES }).skip(1) {
             let file = file.clone();
-            reading.spawn(async move { read_file(&file, with_header, are_compressed, is_json).await.map(|sample| (i, sample)) });
+            let start = of_all.then(|| start_for(with_header));
+            reading.spawn(async move { read_file(&file, with_header, start, are_compressed, is_json).await.map(|sample| (i, sample)) });
         }
         reading
     };
     // If the first file is so small that it probably isn't enough, waiting for it would take longer than reading the others at the same time.
-    let is_small = files[0].storage.is_remote() && files[0].size < lines.saturating_mul(USUAL_LINE) as u64;
-    let early = is_small.then(|| read_others(are_compressed));
-    let mut samples = vec![read_file(&files[0], with_header, are_compressed, is_json).await?];
+    let is_small = files[0].size < lines.saturating_mul(USUAL_LINE) as u64;
+    let early = (files[0].storage.is_remote() && (is_small || of_all)).then(|| read_others(are_compressed));
+    let mut samples = vec![read_file(&files[0], with_header, None, are_compressed, is_json).await?];
     let is_compressed = samples[0].compressed.is_some();
-    if samples[0].breaks() < with_header {
+    if samples[0].breaks() < with_header || of_all {
         let reading = early.filter(|_| is_compressed == are_compressed).unwrap_or_else(|| read_others(is_compressed));
         let mut others = reading.join_all().await.into_iter().collect::<Result<Vec<_>>>()?;
         others.sort_by_key(|(i, _)| *i);
@@ -211,15 +227,20 @@ pub async fn read(files: &mut [LineFile], lines: usize, are_compressed: bool, is
     }
     // All of them together.
     let mut left = lines;
-    for sample in &mut samples {
+    for sample in samples.iter_mut().filter(|_| !of_all) {
         sample.lines = left;
         left = left.saturating_sub(sample.breaks());
     }
+    let mut kept = 0;
     for (file, sample) in files.iter_mut().zip(&samples) {
         let start = match sample {
             Sample { compressed: Some((start, _)), .. } | Sample { apart: Some(Apart { file: start, .. }), .. } => start,
             Sample { bytes, .. } => bytes,
         };
+        kept += start.len();
+        if of_all && kept > MOST_KEPT {
+            break;
+        }
         file.storage = Arc::new(Started { storage: file.storage.clone(), start: start.clone() });
     }
     Ok(samples)
@@ -228,8 +249,9 @@ pub async fn read(files: &mut [LineFile], lines: usize, are_compressed: bool, is
 /// A compressed file is an error if there's still no line after this many bytes.
 const LONGEST_LINE: usize = 1 << 30;
 
-async fn read_file(LineFile { storage, size }: &LineFile, lines: usize, is_compressed: bool, is_json: bool) -> Result<Sample> {
-    let (mut bytes, mut found, mut next) = (Vec::<u8>::new(), 0, if storage.is_remote() { REMOTE_START } else { START });
+/// `start` is how much to read at first, if that's not the usual size.
+async fn read_file(LineFile { storage, size }: &LineFile, lines: usize, start: Option<u64>, is_compressed: bool, is_json: bool) -> Result<Sample> {
+    let (mut bytes, mut found, mut next) = (Vec::<u8>::new(), 0, start.unwrap_or(if storage.is_remote() { REMOTE_START } else { START }));
     // If it's compressed, everything that was read, and what makes the bytes from it.
     let mut compressed: Option<(Vec<u8>, Decompressor)> = None;
     // Only spaces may come before what says whether there's an object in each line.
@@ -318,7 +340,7 @@ pub async fn lines(files: &[LineFile], density: Density, format: &Arc<dyn Format
 }
 
 async fn first_lines(file: &LineFile, lines: usize, are_apart: bool) -> Result<LineFile> {
-    let sample = read_file(file, lines, false, are_apart).await?;
+    let sample = read_file(file, lines, None, false, are_apart).await?;
     // Others in the table may be different, or later objects in this one.
     let sample = if are_apart && !sample.are_apart() { sample.apart() } else { sample };
     let bytes = sample.bytes().to_vec();

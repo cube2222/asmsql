@@ -65,9 +65,13 @@ impl FileSchema {
 
     /// The column with this name. Usually, all files of a table have it in the same place.
     pub fn column(&self, place: usize, name: &str) -> Option<&FileColumn> {
-        let is_it = |column: &&FileColumn| column.name == name;
-        self.columns.get(place).filter(is_it).or_else(|| self.columns.iter().find(is_it))
+        self.columns.get(place).filter(|column| column.name == name).or_else(|| find_column(&self.columns, name))
     }
+}
+
+/// The one with this name. Only capital letters can be different, if there's none that's exactly the same.
+pub fn find_column<'c>(columns: &'c [FileColumn], name: &str) -> Option<&'c FileColumn> {
+    columns.iter().find(|column| column.name == name).or_else(|| columns.iter().find(|column| column.name.eq_ignore_ascii_case(name)))
 }
 
 /// A column, or a field of a struct.

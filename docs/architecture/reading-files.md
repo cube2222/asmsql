@@ -71,10 +71,11 @@ read    up to 32 files, which say what the columns are    → enough rows
 - **The others come in chunks:** tables of their own with the same columns, which have whatever was found and opened in the meantime. All threads work on several of them at once. The files of a chunk leave the memory as soon as their rows were read. Their rows come in the order in which the files arrive, so without a `LIMIT`, that can change from run to run.
 - **With a `LIMIT`,** nobody asks for the next chunk before the last one is done. How many files it has goes by the rows that were found so far, and without any, it's all of them.
 - **If a later file doesn't fit, that's an error,** which says [what's different](../sql-semantics.md#files-that-arent-like-the-first-one). The query doesn't run again.
+- **With `union_by_name`,** all files say together what the columns are. DuckDB opens all of them first. We start with a few if the query names its columns, all of these are there already, and the footers or a `LIMIT` make sure that nothing goes unnoticed. If a later file makes a type larger, or there's a value that doesn't fit, the query starts again with all of them (`Error::NeedsAllFiles`).
 
 It's only for statements that read the files once. If the plan needs to know more, all files are opened before any of them is read. It also isn't used for `COPY`, for local files without a `LIMIT`, or if footers can answer more than the rows: `count(*)`, `min`, `max` and `ORDER BY` with `LIMIT` over Parquet files. Files of more than 512 KB with Parquet are opened first as well, because that's fast compared with reading them.
 
-**A Parquet file can have another type for a column than the first one** (`parquet/converted.rs`). Then a generated cast comes between that file and the query, as for one side of a `UNION ALL`. It's the same one for all files with these types. Bounds from the footer are only used if both types are whole numbers.
+**A Parquet file can have another type for a column than the table, or not have it at all** (`parquet/converted.rs`). Then a generated cast comes between that file and the query, as for one side of a `UNION ALL`, and a missing column is a null constant there. It's the same one for all files with these types. Bounds from the footer are only used if both types are whole numbers, and a filter about a missing column leaves out the whole file.
 
 **On S3, only folders that a filter needs are listed,** one level after the other: with `year = 2024 AND month = 5`, that's all years, the months of 2024, and one folder with files.
 

@@ -49,6 +49,8 @@ pub struct Csv {
     places: Option<Vec<Option<usize>>>,
     /// Whether that can happen, because there are several files.
     has_others: bool,
+    /// Whether a file can have only some of them, see [`FileOptions::by_name`].
+    by_name: bool,
     ends: [u8; 256],
     types: Vec<Type>,
     /// Texts that stand for null, where the column isn't text and none of them could be one of its values. All others are calculated from texts, see [`Reading`].
@@ -67,6 +69,7 @@ impl Csv {
             header: None,
             places: None,
             has_others: files > 1,
+            by_name: options.by_name == Some(true),
             ends: ends(&[delimiter, b'\n', b'\r'], quote == Some(b'"')),
             types: vec![],
             nulls: options.nulls.iter().map(|null| null.clone().into_bytes()).collect(),
@@ -92,20 +95,24 @@ impl Csv {
         }
         for sample in samples {
             let mut places = None;
-            csv.each_row(sample, |number, row| {
+            // It gets more columns along the way.
+            let reader = csv.clone();
+            reader.each_row(sample, |number, row| {
                 if csv.header.is_none() {
                     known.add(row.iter().map(|text| text.as_deref()));
                 } else if number == 0 {
-                    places = Some(csv.places(&names(row)).ok_or("the first line has other names than in the first file")?);
+                    let names = names(row);
+                    if csv.by_name {
+                        csv.add_names(&names);
+                    }
+                    places = Some(csv.places(&names).ok_or_else(|| format!("the first line has other names than in the first file. {ADVICE}"))?);
                 } else if let Some(places) = &places {
                     known.add(places.iter().map(|place| row.get((*place)?)?.as_deref()));
                 }
                 Ok(())
             })?;
         }
-        if csv.header.is_none() {
-            csv.columns = known.guesses.len();
-        }
+        csv.columns = csv.header.as_ref().map_or(known.guesses.len(), Vec::len);
         known.guesses.resize_with(csv.columns, Default::default);
         let names = column_names(csv.header.as_deref().unwrap_or_default(), csv.columns, &options.names);
         let columns = known.finish(names, &csv.nulls)?;
@@ -152,6 +159,17 @@ impl Csv {
             at = end + 1;
             if bytes[end] == b'\n' {
                 return Ok(at);
+            }
+        }
+    }
+
+    /// Adds the columns of a file that no other one had before.
+    fn add_names(&mut self, names: &[String]) {
+        let header = self.header.as_mut().expect("the files have names");
+        for (column, name) in names.iter().enumerate() {
+            let count = |names: &[String]| names.iter().filter(|other| other.eq_ignore_ascii_case(name)).count();
+            if count(header) < count(&names[..column + 1]) {
+                header.push(name.clone());
             }
         }
     }
@@ -300,7 +318,7 @@ impl<'o> Known<'o> {
             // Without it in the sample, dates are read in the usual way.
             let is_used = [is_date || given == Some(Type::Date), is_timestamp || given.is_some_and(|ty| ty.is_timestamp())];
             let formats = [0, 1].map(|kind| formats[kind].clone().filter(|_| is_used[kind]));
-            Ok((name, Reading::new(ty, nulls, &formats)?))
+            Ok((name, Reading { is_certain: given.is_some() || guesses.any != Guess::Nothing, ..Reading::new(ty, nulls, &formats)? }))
         };
         names.into_iter().zip(guesses).zip(types).map(column).collect()
     }
@@ -383,9 +401,10 @@ impl Format for Csv {
         if names == *header {
             return Ok(None);
         }
-        let places = self.places(&names).ok_or_else(|| (0, format!("the first line has other names than in {first}. {ADVICE}")))?;
+        let places = self.places(&names).or(self.by_name.then(|| vec![None; header.len()]));
+        let places = places.ok_or_else(|| (0, format!("the first line has other names than in {first}. {ADVICE}")))?;
         // No file has those after the header.
-        if let Some(missing) = columns.iter().find(|column| **column < header.len() && places[**column].is_none()) {
+        if let Some(missing) = columns.iter().find(|column| !self.by_name && **column < header.len() && places[**column].is_none()) {
             return Err((0, format!("there's no column `{}`, which is in {first}. {ADVICE}", header[*missing])));
         }
         Ok(Some(Box::new(Csv { columns: names.len(), places: Some(places), ..self.clone() })))

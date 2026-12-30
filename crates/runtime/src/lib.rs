@@ -89,7 +89,7 @@ use futures_util::{future::try_join_all, stream};
 use growing::GrowingTable;
 use limit::{QueryMemory, ReadMemory};
 use lines::{Failure, LineFile, OwnOr, Streams};
-use parquet::{Casts, Opener, Reading, Skipping, parts::Sharing};
+use parquet::{ColumnsOf, Casts, Opener, Reading, Skipping, parts::Sharing};
 use storage::open_all;
 use program::{Execution, Notes};
 use progression::ProgressionTable;
@@ -248,6 +248,11 @@ impl Table {
         }
     }
 
+    /// The names of its columns, but not of those where only other files can say what they are.
+    fn certain_names(&self) -> Vec<String> {
+        if let Table::Lines(table) = self { table.certain_names() } else { self.schema().stored_names() }
+    }
+
     /// The same files, if the columns of their folders have other types.
     fn with_folders(&self, folders: &Folders) -> Table {
         match self {
@@ -372,6 +377,8 @@ pub struct Options {
     pub copy: CopyOptions,
     /// Whether folders such as `year=2024` are columns, see [`file_columns`].
     pub folders: bool,
+    /// Whether all files of a table say together what its columns are, and not the first one. A query can also say that, with `union_by_name`.
+    pub by_name: bool,
     /// The time zone of all timestamps that have one. Usually, that's the one of the machine.
     pub time_zone: Zone,
     /// Whether queries can start before all files were found and opened, see [`growing`].
@@ -401,6 +408,7 @@ impl Default for Options {
             lines: LineOptions::default(),
             copy: CopyOptions::default(),
             folders: true,
+            by_name: false,
             // As for most programs, it's UTC if the machine has one that doesn't exist.
             time_zone: Zone::local().unwrap_or_else(|_| Zone::utc()),
             starts_early: true,
@@ -459,18 +467,18 @@ impl Engine {
         let paths: Vec<PathBuf> = paths.iter().map(|path| path.as_ref().into()).collect();
         let opener = Opener::new(0);
         let files = self.io.block_on(open_all(paths, self.options.threads, move |path, buffer| opener.open_local(path, buffer)))?;
-        if files.is_empty() { Err(Error::NoFiles) } else { ParquetTable::of_files(files, self.folders(), 0, self.options.time_zone, self.options.parts.rows) }
+        if files.is_empty() { Err(Error::NoFiles) } else { ParquetTable::of_files(files, self.columns_of(), self.folders(), 0, self.options.time_zone, self.options.parts.rows) }
     }
 
     pub fn open_storage(&self, files: Vec<Arc<dyn Storage>>) -> Result<ParquetTable> {
-        self.io.block_on(ParquetTable::open(found(files), false, self.folders(), self.memory_for_files(), self.options.time_zone, self.options.parts.rows))
+        self.io.block_on(ParquetTable::open(found(files), false, self.columns_of(), self.folders(), self.memory_for_files(), self.options.time_zone, self.options.parts.rows))
     }
 
     /// Opens files with JSON or CSV as a single table.
     pub fn open_lines(&self, format: LineFormat, files: Vec<Arc<dyn Storage>>) -> Result<LineTable> {
         self.io.block_on(async {
             let files = try_join_all(files.into_iter().map(LineFile::open)).await?;
-            if files.is_empty() { Err(Error::NoFiles) } else { LineTable::of_files(files, self.folders(), format, &self.options.lines, &FileOptions::default(), self.options.time_zone).await }
+            if files.is_empty() { Err(Error::NoFiles) } else { LineTable::of_files(files, self.folders(), format, &self.options.lines, &FileOptions { by_name: Some(self.options.by_name), ..Default::default() }, self.options.time_zone).await }
         })
     }
 
@@ -487,6 +495,10 @@ impl Engine {
                 () = cancel.cancelled() => Err(Error::Cancelled),
             }
         })
+    }
+
+    fn columns_of(&self) -> ColumnsOf {
+        if self.options.by_name { ColumnsOf::All } else { ColumnsOf::First }
     }
 
     /// The columns from folders, unless the names of the files say which ones there are.
@@ -555,7 +567,8 @@ impl Engine {
         if let Some(growing) = growing {
             tables.push(Arc::new(Table::Growing(growing)));
             match catch(|| Execution::new(self, &tables, &memory, notes).run(&statement, cancel)) {
-                Err(Error::NeedsAllFiles) => {
+                // If all files say what the columns are, nothing is wrong yet if a value doesn't fit, or if there's no such calculation for these types.
+                Err(error) if matches!(error, Error::NeedsAllFiles) || matches!((&error, &*tables[0]), (Error::Line(_) | Error::Compiler(_), Table::Growing(growing)) if growing.are_by_name()) => {
                     let Table::Growing(growing) = &*tables[0] else { unreachable!("it's this one") };
                     tables = vec![self.all_files(&statement, growing, cancel)?];
                 }

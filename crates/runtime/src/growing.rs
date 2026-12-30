@@ -35,7 +35,6 @@ use std::{
     },
     time::Duration,
 };
-use crossbeam_channel::Sender;
 use futures_util::{StreamExt, stream::{self, poll_fn}};
 use tokio::{
     sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc},
@@ -316,8 +315,8 @@ struct Morsel(usize, MorselOf);
 
 enum MorselOf {
     Lines(lines::Morsel, Fetched),
-    /// With the end of the queue where parts of it can go, if other threads have nothing to do.
-    Parquet(parquet::Morsel, Arc<Fetched>, Sender<Result<Morsel>>),
+    /// Other threads can get parts of it, so they share its data.
+    Parquet(parquet::Morsel, Arc<Fetched>),
 }
 
 /// The same before its data is there.
@@ -357,9 +356,9 @@ impl Engine {
         };
         // Whoever makes the morsels waits if nobody needs them yet.
         let (to_fetch, mut morsels) = mpsc::channel(if scan.can_end_early { 1 } else { 1 << 10 });
-        let make = |(number, morsel): (usize, ToFetch), data: Fetched, sender: Sender<Result<Morsel>>| match morsel {
+        let make = |(number, morsel): (usize, ToFetch), data: Fetched| match morsel {
             ToFetch::Lines(morsel) => Morsel(number, MorselOf::Lines(morsel, data)),
-            ToFetch::Parquet(morsel) => Morsel(number, MorselOf::Parquet(morsel, Arc::new(data), sender)),
+            ToFetch::Parquet(morsel) => Morsel(number, MorselOf::Parquet(morsel, Arc::new(data))),
         };
         let fetching = self.io.spawn(schedule::fetch_all(poll_fn(move |context| morsels.poll_recv(context)), make, sender.clone(), budget.clone(), self.read_buffers.clone(), stop.clone()));
 
@@ -368,14 +367,14 @@ impl Engine {
         let at_once = if scan.can_end_early { table.first.count_files() } else { usize::MAX };
         let mut incoming = Incoming { engine: self, table, first, needs_folders: table.needs_folders(&reads), can_end_early: scan.can_end_early, seen: 0, waiting: VecDeque::new(), opening: JoinSet::new(), at_once, memory: Arc::new(Semaphore::new(units)), most: units, opener: Opener::new(usize::MAX) };
         let given = &AtomicUsize::new(0);
-        let work = |(sink, buffers, memory): &mut (S, ColumnBuffers, ReadMemory), Morsel(number, morsel), helpers: &Helpers| {
+        let work = |(sink, buffers, memory): &mut (S, ColumnBuffers, ReadMemory), Morsel(number, morsel), helpers: &Helpers, give: &dyn Fn(Morsel)| {
             let chunk = chunks.lock().unwrap()[&number].clone();
             match (&chunk.of, morsel) {
                 (RunningChunk::Lines(scan), MorselOf::Lines(morsel, data)) => scan.run(morsel, data, &mut buffers.lines, memory, sink, stop)?,
-                (RunningChunk::Parquet(table, skipping, _), MorselOf::Parquet(morsel, data, sender)) => {
+                (RunningChunk::Parquet(table, skipping, _), MorselOf::Parquet(morsel, data)) => {
                     let give = |morsel| {
                         chunk.left.fetch_add(1, Relaxed);
-                        sender.send(Ok(Morsel(number, MorselOf::Parquet(morsel, data.clone(), sender.clone())))).expect("this thread also takes from the queue");
+                        give(Morsel(number, MorselOf::Parquet(morsel, data.clone())));
                     };
                     let sharing = Sharing { helpers, give: &give, least: self.options.parts.least, given };
                     table.run(morsel, &data, &Reading { chosen: None, skipping, columns: kernels, casts, stop }, &mut buffers.parquet, memory, sink, &sharing)?;

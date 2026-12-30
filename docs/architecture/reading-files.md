@@ -44,7 +44,7 @@ one thread:    ─────────────────────�
 with help:     ────────────►  ───────►  ────►
 ```
 
-- **Only if others have nothing to do,** it gives them its last parts, and each of these threads starts decoders of its own. If there are fewer row groups than cores, the other threads don't even start before that.
+- **Only if others have nothing to do,** it gives them its last parts, and each of these threads starts decoders of its own. If there are fewer row groups than cores, the other threads don't even start before that. And once everything is read and handed out, threads without work end, and one that needs help starts them again.
 - **Only if it's worth it.** The thread looks every 4 batches how long it takes for its rows, and takes the faster one of the last two, because one of them may have opened a large page. A helper needs at least 200 µs of work, and twice as much as it takes to decompress the pages that its first row is in. Dictionaries also count.
 - **For `ORDER BY t LIMIT 10`,** the parts with the best rows come first, if the file has a page index.
 

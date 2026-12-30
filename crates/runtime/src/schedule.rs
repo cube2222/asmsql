@@ -8,7 +8,7 @@
 //! anything but the queue.
 
 use crate::{Error, Result, bound::{Bound, SharedBound, Start}, broken::catch, record::Record, storage::{Bytes, Storage}};
-use crossbeam_channel::{Receiver, Sender};
+use crossbeam_channel::{Receiver, Sender, TryRecvError, select};
 use futures_util::{Stream, StreamExt};
 use std::{
     ops::Range,
@@ -16,7 +16,7 @@ use std::{
     pin::pin,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicUsize, Ordering::{Relaxed, SeqCst}},
     },
     thread::Scope,
 };
@@ -341,7 +341,7 @@ impl Drop for Fetched {
 /// allows. `make` combines a morsel with its data. Stops when all are done or nothing more is needed.
 pub async fn fetch_all<M: Send + 'static, R: Send + 'static>(
     morsels: impl Stream<Item = (M, Fetch)> + Send + 'static,
-    make: fn(M, Fetched, Sender<Result<R>>) -> R,
+    make: fn(M, Fetched) -> R,
     ready: Sender<Result<R>>,
     budget: Arc<Budget>,
     pool: Arc<BufferPool>,
@@ -367,7 +367,7 @@ pub async fn fetch_all<M: Send + 'static, R: Send + 'static>(
             let (ready, pool) = (ready.clone(), pool.clone());
             budget.reads.fetch_add(1, Relaxed);
             reads.spawn(async move {
-                let fetched = fetch.run(pool, Some(reservation)).await.map(|fetched| make(morsel, fetched, ready.clone()));
+                let fetched = fetch.run(pool, Some(reservation)).await.map(|fetched| make(morsel, fetched));
                 // Nobody is left to receive it if the workers have stopped.
                 let _ = ready.send(fetched);
             });
@@ -421,26 +421,30 @@ pub fn run_workers<M: Send, S: Send>(
     start: impl Fn() -> Result<S> + Sync,
     process: impl Fn(&mut S, M) -> Result<()> + Sync,
 ) -> Result<Vec<S>> {
-    run_sharing(threads, threads, ready, stop, start, |state, morsel, _| process(state, morsel))
+    run_sharing(threads, threads, ready, stop, start, |state, morsel, _, _| process(state, morsel))
 }
 
-/// The same for morsels that can be split while they are processed. Only `first` threads start right away. The others, up to `most` of them, do if one that has a lot to do
-/// [calls](Helpers::call) them.
+/// The same for morsels that can be split while they are processed. A thread that has a lot to do gives some of it away with the last argument of `process`, and then
+/// [calls](Helpers::call) others.
+///
+/// Only `first` threads start right away. The others, up to `most` of them, do once they're called. When the queue has ended, threads that have nothing to do end as well, and can be
+/// started again. If they waited until the last one is done, all of them would have to be woken up and ended at once, which took 1.3% of the time of short queries with 8 cores.
 pub fn run_sharing<M: Send, S: Send>(
     first: usize,
     most: usize,
     ready: Receiver<Result<M>>,
     stop: &Stop,
     start: impl Fn() -> Result<S> + Sync,
-    process: impl Fn(&mut S, M, &Helpers) -> Result<()> + Sync,
+    process: impl Fn(&mut S, M, &Helpers, &dyn Fn(M)) -> Result<()> + Sync,
 ) -> Result<Vec<S>> {
-    let crew = Crew { ready, stop, start, process, waiting: AtomicUsize::new(0), left: AtomicUsize::new(most.saturating_sub(first)), states: Mutex::new(vec![]) };
+    let left = AtomicUsize::new(most.saturating_sub(first));
+    let crew = Crew { ready, given: crossbeam_channel::unbounded(), stop, start, process, waiting: AtomicUsize::new(0), left, states: Mutex::new(vec![]) };
     std::thread::scope(|scope| {
         if first <= 1 {
             // The thread that asks for the result has nothing else to do.
-            crew.run_thread(scope);
+            crew.run_thread(scope, None);
         } else {
-            (0..first).for_each(|_| crew.start_thread(scope));
+            (0..first).for_each(|_| _ = scope.spawn(|| crew.run_thread(scope, None)));
         }
     });
     let (mut states, mut first) = (vec![], None);
@@ -461,57 +465,95 @@ pub fn run_sharing<M: Send, S: Send>(
 /// The threads of [`run_sharing`].
 struct Crew<'a, M, S, A, P> {
     ready: Receiver<Result<M>>,
+    /// What threads gave away. Whoever does that also takes from here before it ends, so nothing is left.
+    given: (Sender<M>, Receiver<M>),
     stop: &'a Stop,
     start: A,
     process: P,
-    /// How many of them wait for the queue, and how many haven't started.
+    /// How many of them wait for one of the queues, and how many haven't started or have ended.
     waiting: AtomicUsize,
     left: AtomicUsize,
     /// What each thread has at the end, and whether it has failed. Others can still use what's in there, such as texts of groups that they got from it. So it stays until all of them are
-    /// done, also after an error.
+    /// done, also after an error. A thread that starts later goes on with one of these.
     states: Mutex<Vec<(Option<S>, std::thread::Result<Result<()>>)>>,
 }
 
-impl<'a, M: Send, S: Send, A: Fn() -> Result<S> + Sync, P: Fn(&mut S, M, &Helpers) -> Result<()> + Sync> Crew<'a, M, S, A, P> {
-    fn start_thread<'scope>(&'scope self, scope: &'scope Scope<'scope, '_>) {
-        scope.spawn(move || self.run_thread(scope));
-    }
-
-    fn run_thread<'scope>(&'scope self, scope: &'scope Scope<'scope, '_>) {
-        let mut state = None;
-        let done = catch_unwind(AssertUnwindSafe(|| self.work(scope, &mut state)));
-        if done.is_err() {
-            self.stop.cancel.cancel();
+impl<'a, M: Send, S: Send, A: Fn() -> Result<S> + Sync, P: Fn(&mut S, M, &Helpers, &dyn Fn(M)) -> Result<()> + Sync> Crew<'a, M, S, A, P> {
+    /// Goes on with the state of a thread that has ended. If there's none, it starts with a new one, which the first threads always do: some of them have to take over something.
+    fn run_thread<'scope>(&'scope self, scope: &'scope Scope<'scope, '_>, mut state: Option<S>) {
+        loop {
+            let done = catch_unwind(AssertUnwindSafe(|| self.work(scope, &mut state)));
+            if done.is_err() {
+                self.stop.cancel.cancel();
+            }
+            let has_failed = !matches!(done, Ok(Ok(())));
+            self.states.lock().unwrap().push((state, done));
+            if has_failed || self.stop.is_stopped() {
+                return;
+            }
+            // From here on, others can start this one again. One of them may have given something away just before that, when there was nobody to call.
+            self.left.fetch_add(1, SeqCst);
+            if self.given.1.is_empty() || !take_one(&self.left) {
+                return;
+            }
+            state = self.state_of_another();
         }
-        self.states.lock().unwrap().push((state, done));
     }
 
+    /// What a thread has left behind that ended because it had nothing to do.
+    fn state_of_another(&self) -> Option<S> {
+        let mut states = self.states.lock().unwrap();
+        let found = states.iter().position(|(state, done)| state.is_some() && matches!(done, Ok(Ok(()))))?;
+        states.swap_remove(found).0
+    }
+
+    /// Works until there's nothing left to do.
     fn work<'scope>(&'scope self, scope: &'scope Scope<'scope, '_>, state: &mut Option<S>) -> Result<()> {
-        let state = state.insert(catch(&self.start).inspect_err(|_| self.stop.cancel.cancel())?);
-        let queued = || self.ready.len();
-        let start_thread = || self.start_thread(scope);
+        let state = match state {
+            Some(state) => state,
+            None => state.insert(catch(&self.start).inspect_err(|_| self.stop.cancel.cancel())?),
+        };
+        let queued = || self.ready.len() + self.given.1.len();
+        let start_thread = || _ = scope.spawn(|| self.run_thread(scope, self.state_of_another()));
         let helpers = Helpers { waiting: &self.waiting, left: &self.left, queued: &queued, start_thread: &start_thread };
-        // The queue ends when the last sender is dropped, which also happens after stopping.
+        let give = |morsel| self.given.0.send(morsel).expect("the queue is open");
         while let Some(morsel) = self.next() {
             if self.stop.is_stopped() {
                 break;
             }
-            morsel.and_then(|morsel| catch(|| (self.process)(state, morsel, &helpers))).inspect_err(|_| self.stop.cancel.cancel())?;
+            morsel.and_then(|morsel| catch(|| (self.process)(state, morsel, &helpers, &give))).inspect_err(|_| self.stop.cancel.cancel())?;
         }
         Ok(())
     }
 
+    /// The next morsel, if there is one or can still be one.
     fn next(&self) -> Option<Result<M>> {
-        self.ready.try_recv().ok().or_else(|| {
-            self.waiting.fetch_add(1, Relaxed);
-            let next = self.ready.recv().ok();
-            self.waiting.fetch_sub(1, Relaxed);
-            next
-        })
+        loop {
+            // The queue ends when the last sender is dropped, which also happens after stopping.
+            let has_ended = match self.ready.try_recv() {
+                Ok(morsel) => return Some(morsel),
+                Err(error) => error == TryRecvError::Disconnected,
+            };
+            if let Ok(given) = self.given.1.try_recv() {
+                return Some(Ok(given));
+            }
+            if has_ended {
+                return None;
+            }
+            self.waiting.fetch_add(1, SeqCst);
+            let next = select! {
+                recv(self.ready) -> next => next.ok(),
+                recv(self.given.1) -> next => next.ok().map(Ok),
+            };
+            self.waiting.fetch_sub(1, SeqCst);
+            if next.is_some() {
+                return next;
+            }
+        }
     }
 }
 
-/// Other threads that have nothing to do, or haven't even started.
+/// Other threads that have nothing to do, whether they wait for something, have ended, or haven't even started.
 pub struct Helpers<'a> {
     waiting: &'a AtomicUsize,
     left: &'a AtomicUsize,
@@ -520,21 +562,27 @@ pub struct Helpers<'a> {
 }
 
 impl Helpers<'_> {
-    /// How many there are. Those that get something from the queue in a moment don't count.
+    /// How many there are. Those that get something from a queue in a moment don't count.
     pub fn count(&self) -> usize {
         let (waiting, left) = (self.waiting.load(Relaxed), self.left.load(Relaxed));
         if waiting + left == 0 { 0 } else { (waiting + left).saturating_sub((self.queued)()) }
     }
 
-    /// To be called after adding something to the queue. If there's more in it than threads that wait for something, others start.
+    /// To be called after giving something away. If there's more to do than threads that wait for something, others start.
     pub fn call(&self) {
-        let missing = (self.queued)().saturating_sub(self.waiting.load(Relaxed));
+        // A thread that stops waiting looks into the queue after that. So it either still counts here, or it has seen what's in there.
+        let missing = (self.queued)().saturating_sub(self.waiting.load(SeqCst));
         for _ in 0..missing {
-            if self.left.try_update(Relaxed, Relaxed, |left| left.checked_sub(1)).is_ok() {
+            if take_one(self.left) {
                 (self.start_thread)();
             }
         }
     }
+}
+
+/// Whether there was one left.
+fn take_one(left: &AtomicUsize) -> bool {
+    left.try_update(SeqCst, SeqCst, |left| left.checked_sub(1)).is_ok()
 }
 
 /// Runs a function for each task on several threads, and returns what each thread has at the end.
@@ -559,7 +607,7 @@ pub fn in_parallel<T: Send, S: Send>(
 mod tests {
     use super::*;
     use crate::storage::{BoxFuture, End};
-    use std::{io, time::Duration};
+    use std::{io, time::{Duration, Instant}};
 
     fn runtime() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap()
@@ -615,6 +663,135 @@ mod tests {
             drop(all);
             assert_eq!(available(), 25);
         });
+    }
+
+    /// Waits for something that another thread does.
+    fn wait_until(is_done: impl Fn() -> bool) {
+        let started = Instant::now();
+        while !is_done() {
+            assert!(started.elapsed() < Duration::from_secs(20), "nobody does it");
+            std::thread::yield_now();
+        }
+    }
+
+    /// Once a thread has ended, another one can still get help: right after that, and also if both happens at the same moment.
+    #[test]
+    fn threads_that_have_ended_are_started_again() {
+        const LONG: usize = 0;
+        const GIVEN: usize = 1;
+        const SHORT: usize = 2;
+        for round in 0..2000 {
+            // The other one waits until the queue ends. That happens before it's called, at the same time, or after.
+            let (cancel, starts, by_others) = (Cancel::new(), AtomicUsize::new(0), AtomicUsize::new(0));
+            let (sender, ready) = crossbeam_channel::unbounded();
+            [LONG, SHORT].into_iter().for_each(|morsel| sender.send(Ok(morsel)).unwrap());
+            let sender = Mutex::new(Some(sender));
+            let end = || drop(sender.lock().unwrap().take());
+            let process = |_: &mut (), morsel: usize, helpers: &Helpers, give: &dyn Fn(usize)| {
+                match morsel {
+                    LONG => {
+                        wait_until(|| helpers.count() == 1);
+                        std::thread::scope(|scope| {
+                            match round % 4 {
+                                0 => {
+                                    end();
+                                    wait_until(|| helpers.left.load(SeqCst) == 1);
+                                }
+                                1 => end(),
+                                2 => _ = scope.spawn(end),
+                                _ => {}
+                            }
+                            give(GIVEN);
+                            helpers.call();
+                            wait_until(|| by_others.load(Relaxed) == 1);
+                        });
+                        end();
+                    }
+                    GIVEN => _ = by_others.fetch_add(1, Relaxed),
+                    _ => {}
+                }
+                Ok(())
+            };
+            let start = || Ok(_ = starts.fetch_add(1, Relaxed));
+            let states = run_sharing(2, 2, ready, &Stop::new(&cancel), start, process).unwrap().len();
+            assert!(states <= 2 && starts.into_inner() == states && by_others.into_inner() == 1);
+        }
+    }
+
+    /// Every part of every morsel is done once, whoever does it and whenever threads end. If something fails or is enough, all of them still come to an end.
+    #[test]
+    fn threads_share_and_end_at_any_time() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Ends {
+            AtTheEnd,
+            Enough,
+            Fails,
+            Panics,
+            Cancelled,
+        }
+        let mut seed = 77;
+        let mut below = |count: usize| random::next(&mut seed) as usize % count;
+        for _ in 0..4000 {
+            let (most, morsels) = (1 + below(6), below(8));
+            let first = 1 + below(most);
+            let parts: Vec<Vec<usize>> = (0..morsels).map(|_| (0..1 + below(12)).map(|_| below(2000)).collect()).collect();
+            let all = parts.iter().map(Vec::len).sum::<usize>();
+            let ends = [Ends::AtTheEnd, Ends::AtTheEnd, Ends::AtTheEnd, Ends::Enough, Ends::Fails, Ends::Panics, Ends::Cancelled][below(7)];
+            // One of the parts does that.
+            let last = below(all.max(1));
+            let (cancel, starts, done) = (Cancel::new(), AtomicUsize::new(0), AtomicUsize::new(0));
+            let stop = Stop::new(&cancel);
+            let (sender, ready) = crossbeam_channel::unbounded();
+            let is_slow = below(2) == 0;
+            let process = |own: &mut usize, mut parts: Vec<usize>, helpers: &Helpers, give: &dyn Fn(Vec<usize>)| {
+                while let Some(spins) = parts.pop() {
+                    (0..spins).for_each(|_| std::hint::spin_loop());
+                    *own += 1;
+                    if done.fetch_add(1, Relaxed) == last {
+                        match ends {
+                            Ends::AtTheEnd => {}
+                            Ends::Enough => stop.enough(),
+                            Ends::Fails => return Err(Error::QueryMemory(1)),
+                            Ends::Panics => resume_unwind(Box::new(())),
+                            Ends::Cancelled => cancel.cancel(),
+                        }
+                    }
+                    let others = helpers.count().min(parts.len());
+                    for _ in 0..others {
+                        give(vec![parts.pop().expect("there are as many")]);
+                    }
+                    if others > 0 {
+                        helpers.call();
+                    }
+                }
+                Ok(())
+            };
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                std::thread::scope(|scope| {
+                    let morsels = parts.clone();
+                    // Like reading, this ends when nothing more is needed.
+                    let stop = &stop;
+                    scope.spawn(move || {
+                        for morsel in morsels {
+                            if is_slow {
+                                (0..3000).for_each(|_| std::hint::spin_loop());
+                            }
+                            if stop.is_stopped() || sender.send(Ok(morsel)).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    run_sharing(first, most, ready, stop, || Ok(starts.fetch_add(1, Relaxed) * 0), process)
+                })
+            }));
+            // The first ones always start with a state of their own, and the others only if nobody has left one.
+            assert!((first..=most).contains(&starts.load(Relaxed)), "{} of {first} to {most}", starts.load(Relaxed));
+            match (result, if all == 0 { Ends::AtTheEnd } else { ends }) {
+                (Ok(Ok(states)), Ends::AtTheEnd) => assert_eq!((states.len(), states.iter().sum::<usize>()), (starts.into_inner(), all)),
+                (Ok(Ok(_)), Ends::Enough) | (Ok(Err(Error::QueryMemory(1))), Ends::Fails) | (Err(_), Ends::Panics) | (Ok(Err(Error::Cancelled)), Ends::Cancelled) => {}
+                (result, ends) => panic!("{ends:?}: {result:?}"),
+            }
+        }
     }
 
     /// Buffers are used again, so they can have something from another file.

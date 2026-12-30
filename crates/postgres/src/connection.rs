@@ -3,14 +3,19 @@
 use crate::{
     Error, Result, Secret, ServerError,
     cancel::Canceller,
-    connect::Route,
     error::broken,
     messages::{Column, Fields, Format, columns, server_error, write, write_text},
+    route::Route,
     rows::Rows,
     wire::{Next, Wire},
 };
-use std::{collections::{BTreeMap, VecDeque}, io, time::Duration};
-use tokio::{io::AsyncWriteExt, time::timeout};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    io,
+    sync::{Arc, atomic::{AtomicBool, Ordering::Relaxed}},
+    time::Duration,
+};
+use tokio::{io::AsyncWriteExt, time::{Instant, timeout, timeout_at}};
 
 /// How many hints and warnings are kept if nobody looks at them.
 const MOST_NOTICES: usize = 20;
@@ -18,7 +23,7 @@ const MOST_NOTICES: usize = 20;
 /// A server has about 15 of them.
 const MOST_PARAMETERS: usize = 100;
 
-/// A connection to a server that has let us in.
+/// A connection to a [server](crate::Server) that has let us in.
 ///
 /// ```ignore
 /// connection.send(&[Query::new("BEGIN READ ONLY"), Query::new("SELECT id FROM orders")])?;
@@ -36,8 +41,24 @@ pub struct Connection {
     /// How many columns the rows have that come next. `None` if there can't be any rows.
     columns: Option<usize>,
     transaction: Transaction,
+    early: Option<Early>,
     /// Nothing that comes after this makes sense anymore.
     is_over: bool,
+}
+
+/// Queries that were sent before the server had let us in, until something comes back.
+///
+/// Programs between us and a server could forget whatever comes together with a message for logging in, because nobody else sends anything there. So if it takes a while, we ask for something
+/// that nobody forgets now. If the answer to that comes first, the queries are lost, and are sent again. If they only take long, nothing happens.
+pub(crate) struct Early {
+    pub messages: Vec<u8>,
+    pub ask_at: Instant,
+    /// If they are lost, this gets true, and nobody tries it again.
+    pub is_careful: Arc<AtomicBool>,
+    pub has_asked: bool,
+    /// What's sent after that has to wait, because it can't come before them.
+    pub held: Vec<u8>,
+    pub held_expected: VecDeque<Expected>,
 }
 
 /// What the server says about itself.
@@ -53,13 +74,16 @@ pub struct Session {
 
 /// An answer that's missing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Expected {
+pub(crate) enum Expected {
     Parsed,
     Bound,
     Described,
     Finished,
     /// The end of everything that was sent together.
     Ready,
+    /// What we have [asked for](Early), and the end of that. Nobody else has to know.
+    Closed,
+    Unnoticed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,9 +167,57 @@ pub fn asynchronous(kind: u8, session: &mut Session, fields: &mut Fields) -> Res
     Ok(true)
 }
 
+/// Writes messages for some queries, and what has to come back.
+pub(crate) fn encode(queries: &[Query], to: &mut Vec<u8>, expected: &mut VecDeque<Expected>) -> Result<()> {
+    if queries.iter().any(|query| query.sql.contains('\0') || query.parameters.len() > u16::MAX as usize) {
+        return Err(Error::Settings("a query for PostgreSQL has a zero in its text, or more than 65,535 parameters".into()));
+    }
+    let code = |format: Format| (format == Format::Binary) as i16;
+    for Query { sql, parameters, results, most } in queries {
+        let count = (parameters.len() as u16).to_be_bytes();
+        // Nobody uses it a second time, so it has no name.
+        write(to, b'P', |to| {
+            write_text(to, b"");
+            write_text(to, sql.as_bytes());
+            to.extend(count);
+            parameters.iter().for_each(|parameter| to.extend(parameter.ty.to_be_bytes()));
+        });
+        write(to, b'B', |to| {
+            [b"", b""].into_iter().for_each(|name| write_text(to, name));
+            to.extend(count);
+            parameters.iter().for_each(|parameter| to.extend(code(parameter.format).to_be_bytes()));
+            to.extend(count);
+            for Parameter { value, .. } in *parameters {
+                to.extend(value.map_or(-1, |value| value.len() as i32).to_be_bytes());
+                to.extend(value.unwrap_or_default());
+            }
+            to.extend([1, code(*results)].map(i16::to_be_bytes).as_flattened());
+        });
+        write(to, b'D', |to| write_text(to, b"P"));
+        run(*most, to);
+        expected.extend([Expected::Parsed, Expected::Bound, Expected::Described, Expected::Finished]);
+    }
+    if !queries.is_empty() {
+        end(to);
+        expected.push_back(Expected::Ready);
+    }
+    Ok(())
+}
+
+fn run(most: u32, to: &mut Vec<u8>) {
+    write(to, b'E', |to| {
+        write_text(to, b"");
+        to.extend(most.min(i32::MAX as u32).to_be_bytes());
+    });
+}
+
+fn end(to: &mut Vec<u8>) {
+    write(to, b'S', |_| {});
+}
+
 impl Connection {
-    pub(crate) fn new(wire: Wire, session: Session, route: Route) -> Connection {
-        Connection { wire, session, route, expected: VecDeque::new(), columns: None, transaction: Transaction::None, is_over: false }
+    pub(crate) fn new(wire: Wire, session: Session, route: Route, expected: VecDeque<Expected>, early: Option<Early>) -> Connection {
+        Connection { wire, session, route, expected, columns: None, transaction: Transaction::None, early, is_over: false }
     }
 
     pub fn session(&self) -> &Session {
@@ -165,59 +237,22 @@ impl Connection {
     /// Adds some queries. They run one after the other, and once one fails, all others of them are left out. They're sent with the next [`flush`](Self::flush) or
     /// [`next`](Self::next).
     pub fn send(&mut self, queries: &[Query]) -> Result<()> {
-        for Query { sql, parameters, .. } in queries {
-            if sql.contains('\0') || parameters.len() > u16::MAX as usize {
-                return Err(Error::Settings("a query for PostgreSQL has a zero in its text, or more than 65,535 parameters".into()));
-            }
+        match &mut self.early {
+            Some(early) => encode(queries, &mut early.held, &mut early.held_expected),
+            None => encode(queries, self.wire.outgoing(), &mut self.expected),
         }
-        let code = |format: Format| (format == Format::Binary) as i16;
-        for Query { sql, parameters, results, most } in queries {
-            let to = self.wire.outgoing();
-            let count = (parameters.len() as u16).to_be_bytes();
-            // Nobody uses it a second time, so it has no name.
-            write(to, b'P', |to| {
-                write_text(to, b"");
-                write_text(to, sql.as_bytes());
-                to.extend(count);
-                parameters.iter().for_each(|parameter| to.extend(parameter.ty.to_be_bytes()));
-            });
-            write(to, b'B', |to| {
-                [b"", b""].into_iter().for_each(|name| write_text(to, name));
-                to.extend(count);
-                parameters.iter().for_each(|parameter| to.extend(code(parameter.format).to_be_bytes()));
-                to.extend(count);
-                for Parameter { value, .. } in *parameters {
-                    to.extend(value.map_or(-1, |value| value.len() as i32).to_be_bytes());
-                    to.extend(value.unwrap_or_default());
-                }
-                to.extend([1, code(*results)].map(i16::to_be_bytes).as_flattened());
-            });
-            write(to, b'D', |to| write_text(to, b"P"));
-            self.run(*most);
-            let at = self.expected.len() - 1;
-            [Expected::Described, Expected::Bound, Expected::Parsed].into_iter().for_each(|step| self.expected.insert(at, step));
-        }
-        self.end();
-        Ok(())
+    }
+
+    pub(crate) fn send_encoded(&mut self, messages: &[u8], expected: &VecDeque<Expected>) {
+        self.wire.outgoing().extend(messages);
+        self.expected.extend(expected);
     }
 
     /// Goes on with a query that's [paused](Event::Paused), for that many rows.
     pub fn more(&mut self, most: u32) {
-        self.run(most);
-        self.end();
-    }
-
-    fn run(&mut self, most: u32) {
-        write(self.wire.outgoing(), b'E', |to| {
-            write_text(to, b"");
-            to.extend(most.min(i32::MAX as u32).to_be_bytes());
-        });
-        self.expected.push_back(Expected::Finished);
-    }
-
-    fn end(&mut self) {
-        write(self.wire.outgoing(), b'S', |_| {});
-        self.expected.push_back(Expected::Ready);
+        run(most, self.wire.outgoing());
+        end(self.wire.outgoing());
+        self.expected.extend([Expected::Finished, Expected::Ready]);
     }
 
     /// Sends everything that was added, without waiting for any answer.
@@ -227,7 +262,7 @@ impl Connection {
 
     /// Whether everything that was sent is answered.
     pub fn is_idle(&self) -> bool {
-        self.expected.is_empty()
+        self.expected.iter().all(|expected| matches!(expected, Expected::Closed | Expected::Unnoticed)) && self.early.as_ref().is_none_or(|early| early.held_expected.is_empty())
     }
 
     /// Whether it can still be used.
@@ -257,13 +292,42 @@ impl Connection {
         loop {
             let expected = self.expected.front().copied();
             let columns = self.columns.filter(|_| expected == Some(Expected::Finished));
-            let (kind, range) = match self.wire.next(columns).await? {
+            let next = match &mut self.early {
+                Some(early) if !early.has_asked => match timeout_at(early.ask_at, self.wire.next(columns)).await {
+                    Ok(next) => next?,
+                    Err(_) => {
+                        early.has_asked = true;
+                        // A statement without a name, which doesn't have to be there.
+                        write(self.wire.outgoing(), b'C', |to| to.extend(b"S\0"));
+                        end(self.wire.outgoing());
+                        self.expected.extend([Expected::Closed, Expected::Unnoticed]);
+                        continue;
+                    }
+                },
+                _ => self.wire.next(columns).await?,
+            };
+            let (kind, range) = match next {
                 Next::Rows(rows) => return Ok(Event::Rows(rows)),
                 Next::Message(kind, range) => (kind, range),
             };
-            let mut fields = self.wire.fields(range);
+            let mut fields = self.wire.fields(range.clone());
             if asynchronous(kind, &mut self.session, &mut fields)? {
                 continue;
+            }
+            if let Some(early) = self.early.take() {
+                let is_lost = kind == b'3' && early.has_asked;
+                if is_lost {
+                    early.is_careful.store(true, Relaxed);
+                    self.expected.retain(|expected| !matches!(expected, Expected::Closed | Expected::Unnoticed));
+                    self.expected.push_front(Expected::Unnoticed);
+                    self.wire.outgoing().extend(early.messages);
+                }
+                self.wire.outgoing().extend(early.held);
+                self.expected.extend(early.held_expected);
+                if is_lost {
+                    continue;
+                }
+                fields = self.wire.fields(range);
             }
             if kind == b'E' {
                 let error = server_error(fields)?;
@@ -274,7 +338,7 @@ impl Connection {
                 return Err(Error::Server(Box::new(error)));
             }
             let event = match (expected, kind) {
-                (Some(Expected::Parsed), b'1') | (Some(Expected::Bound), b'2') => None,
+                (Some(Expected::Parsed), b'1') | (Some(Expected::Bound), b'2') | (Some(Expected::Closed), b'3') => None,
                 (Some(Expected::Described), b'T') => {
                     let columns = columns_of(fields)?;
                     self.columns = Some(columns.len());
@@ -293,6 +357,10 @@ impl Connection {
                 }
                 (Some(Expected::Finished), b'I') => Some(Event::Done(String::new())),
                 (Some(Expected::Finished), b's') => Some(Event::Paused),
+                (Some(Expected::Unnoticed), b'Z') => {
+                    self.expected.pop_front();
+                    continue;
+                }
                 (Some(Expected::Ready), b'Z') => {
                     self.transaction = match fields.byte()? {
                         b'I' => Transaction::None,

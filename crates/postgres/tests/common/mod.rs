@@ -2,7 +2,7 @@
 
 #![allow(dead_code)]
 
-use postgres::{Connection, Environment, Query, Settings};
+use postgres::{Connection, Environment, Query, Result, Server, Settings};
 use std::{
     fs,
     net::TcpListener,
@@ -25,7 +25,7 @@ fn tool(name: &str) -> Command {
 }
 
 /// A server with a folder and a port of its own. It ends together with the tests, whichever way they end.
-pub struct Server {
+pub struct Postgres {
     pub folder: PathBuf,
     pub port: u16,
     /// Waits until nobody can write to it anymore, and then stops the server and removes the folder.
@@ -50,9 +50,9 @@ hostnossl all open 127.0.0.1/32 scram-sha-256
 host all all 127.0.0.1/32 reject
 ";
 
-impl Server {
+impl Postgres {
     /// `None` if PostgreSQL isn't there. `options` are more lines for its settings, and `prepare` can put files into its folder.
-    pub fn start(options: &str, prepare: impl FnOnce(&Path)) -> Option<Server> {
+    pub fn start(options: &str, prepare: impl FnOnce(&Path)) -> Option<Postgres> {
         if !tools().exists() {
             eprintln!("Left out, because there's no PostgreSQL in local/tools/postgres");
             return None;
@@ -73,7 +73,7 @@ impl Server {
         let mut shell = Command::new("sh");
         shell.args(["-c", "\"$0\" -D \"$1\" > \"$1/log\" 2>&1 < /dev/null & read _; kill -QUIT $!; wait $!; rm -rf \"$1\""]).arg(tools().join("postgresql/18/bin/postgres")).arg(&folder);
         let guard = shell.env("LD_LIBRARY_PATH", tools().join("aarch64-linux-gnu")).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
-        let server = Server { folder, port, _guard: guard };
+        let server = Postgres { folder, port, _guard: guard };
         server.create_users();
         Some(server)
     }
@@ -116,12 +116,17 @@ pub fn settings(url: &str) -> Settings {
     Settings::new(url, "tests", &environment).unwrap_or_else(|error| panic!("{url}: {error}"))
 }
 
+/// Connects without knowing anything about the server.
+pub async fn connect(url: &str) -> Result<Connection> {
+    Server::new(settings(url))?.connect(&[]).await
+}
+
 pub async fn open(url: &str) -> Connection {
-    Connection::open(&settings(url)).await.unwrap_or_else(|error| panic!("{url}: {error}"))
+    connect(url).await.unwrap_or_else(|error| panic!("{url}: {error}"))
 }
 
 /// The only result of some queries that has columns, as text.
-pub async fn ask(connection: &mut Connection, sql: &str) -> postgres::Result<Vec<Vec<Option<String>>>> {
+pub async fn ask(connection: &mut Connection, sql: &str) -> Result<Vec<Vec<Option<String>>>> {
     connection.send(&[Query::new(sql).as_text()])?;
     let tables = connection.tables(100 << 20).await?;
     let rows = tables.into_iter().flat_map(|table| table.rows);
@@ -218,6 +223,23 @@ fn pass_on(mut from: impl AsyncReadExt + Unpin + Send + 'static, mut to: impl As
         }
         _ = to.shutdown().await;
     });
+}
+
+/// Connects several times, asks something each time, and returns how many connections and round trips that took. `url` leads to the server, without anybody in between.
+pub async fn trips(proxy: &Proxy, port: u16, url: &str) -> Vec<(usize, usize)> {
+    let server = Server::new(settings(&url.replace(&port.to_string(), &proxy.port.to_string()))).unwrap();
+    let mut all = vec![];
+    for _ in 0..3 {
+        proxy.seen.take();
+        let mut connection = server.connect(&[Query::new("SELECT 5").as_text()]).await.unwrap_or_else(|error| panic!("{url}: {error}"));
+        assert_eq!(connection.tables(1000).await.unwrap()[0].rows, [[Some(b"5".to_vec())]]);
+        all.push(proxy.seen.take());
+        // And after that, as always.
+        assert_eq!(value(&mut connection, "SELECT 6").await, "6");
+        connection.close().await;
+        sleep(Duration::from_millis(50)).await;
+    }
+    all
 }
 
 /// Waits until something is true, which it has to be soon.

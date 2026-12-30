@@ -45,7 +45,28 @@ SELECT pg_export_snapshot();
 SELECT ... FROM pg_class ...;       -- everything about all tables of the query
 ```
 
-**Round trips matter more than anything else over a long distance.** Logging in takes about 6 of them, so with 20 ms each, the first row comes after about 160 ms. More connections are opened at the same time, as soon as a table turns out to be large.
+**Round trips matter more than anything else over a long distance.** So `Server` in `crates/postgres` remembers how the first connection got in: which address answered, whether it can encrypt, how it lets us in, and what was calculated from the password. The next one sends all of that without waiting until it's asked.
+
+How many round trips it takes until the first row is there, without the one for TCP. The tests count them:
+
+| | Step by step, as `psql` does it | Our first connection | Each later one |
+|---|---|---|---|
+| **Without TLS:** no password | 2 | 2 | 1 |
+| Plain password | 3 | 2 | 1 |
+| MD5 | 3 | 2 | 2 |
+| SCRAM | 4 | 3 | 2 |
+| **With TLS:** no password | 4 | 4 | 2 |
+| Plain password | 5 | 4 | 2 |
+| MD5 | 5 | 4 | 3 |
+| SCRAM, and we don't know who the server is (`sslmode=require`) | 6 | 6 | 3 |
+| SCRAM, and its certificate is checked | 6 | 5 | 3 |
+
+- **The first queries go along with the last message of logging in.** But if we can't know yet who the server is, they wait until it has proven that it knows the password. That's the line with `sslmode=require`.
+- **From version 17 on, encryption starts without asking for it.** Older servers need one more round trip for each later connection. So does TLS 1.2, for all of them.
+- **With `sslmode=prefer`,** the default, a server without TLS takes one more for the first connection.
+- **If any of this fails, it's done step by step,** for example because the server wants something else by now, or because a program in between only expects one message at a time.
+- **Such a program could also just forget the queries.** PgBouncer [doesn't](../research/20261230-postgresql.md#how-we-read-the-values), but nobody has tried the others. So if nothing comes back for 200 ms, we ask for something small. If the answer to that comes first, the queries were lost, and are sent again. If they only take long, it makes no difference.
+- More connections are opened at the same time, as soon as a table turns out to be large.
 
 ## Planning
 
@@ -148,23 +169,25 @@ In this order, each only if everything about it means the same:
 
 ## Does it fit into the interface?
 
-`Source`, `Table` and `TableScan` are enough for the main path. Seven things don't fit yet, the most important ones first:
+Yes, with a few additions. All of them are agreed on, and most are in the [table](extensions.md) of what comes when:
 
-1. **A part can bring its data along.** In the interface, a part says what has to be fetched. Here, nobody knows how much comes next, so the connection's task makes parts out of what has arrived. It needs a way to ask for memory from the engine's budget, and to wait until there is some.
-2. **`takes` has to say how much it costs.** Yes or no isn't enough to choose between 5,000 keys and all pages. And whoever wants to know that has to ask the server, so it's a second, asynchronous function: `async fn estimate(&self, taken: &Taken) -> Estimate`, with rows and work. `takes` stays quick, and is only about meaning.
-3. **Several tables share something for one query:** the connections and the snapshot. `Services` needs a place where a source can keep that, and it has to be told when the last table was read.
-4. **New conditions while a scan runs.** `parts` should be able to look at what's known by now, such as the bound of the 10 best rows. We have that for Parquet, inside the engine.
-5. **A scan that ends early has to clean up,** such as to cancel a query. That's asynchronous, so dropping it isn't enough. A source needs to be able to start a task for that.
-6. **Conditions as a small type of their own:** a column, an operator and constants, with `AND`, `OR` and `NOT`. Extensions shouldn't have to go through our expressions.
-7. **Rows instead of columns.** `Columns` reads one column at a time, only when it's needed. Here, all of them are read at once, so a finished batch should be fine as well.
+1. **All tables of a query are opened at once,** with one round trip for everything about them.
+2. **Estimates are a type of their own.** What `pg_stats` knows is neither exact nor a limit, so it may only decide about the order of joins and such, and never about what's skipped.
+3. **A part brings its data along,** because nobody knows how much comes next. The engine asks for the next part when it has room for it, and only then we read from the network. If each connection has a task of its own, that has a queue of one or two buffers.
+4. **`estimate`** says how many rows and how much work it is, and may ask the server. `takes` stays quick, and is only about meaning.
+5. **All tables of a query share something:** the connections and the snapshot. The engine drops a `Table` once nothing needs it anymore, so the transaction ends with the last one.
+6. **New conditions while a scan runs.** `parts` can look at what's known by now, such as the bound of the 10 best rows.
+7. **Cleaning up can take a while,** such as cancelling a query. So a source can start a task for that.
+8. **Conditions are a small type of their own:** a column, an operator and constants, with `AND`, `OR` and `NOT`. Extensions don't have to know our expressions.
+9. **A finished batch** can be passed on, and not only columns that are read when they're needed. Here, all of them are read at once.
+10. **An error that isn't about a file,** with everything that the server says.
 
 For groups and joins, a source would have to take over a part of a plan, and return a `Table` for it. That can come later without changing the rest.
 
 ## Steps
 
 1. **The protocol,** in `crates/postgres`, which knows nothing about the engine. Tests run against servers that they start themselves, and against others that do something wrong.
-   - Done: all settings, logging in, TLS, several queries at once, rows as buffers of 256 KB, cancelling, and errors.
-   - Being built: fewer round trips for the second and all later connections.
+   - Done: all settings, logging in, TLS, several queries at once, rows as buffers of 256 KB, cancelling, errors, and few [round trips](#connecting).
    - Left out: certificates of version 1 for `verify-ca` and `verify-full`, unless the same one is in `sslrootcert`. Old instructions for `openssl` made those, and `rustls` can't check them. The error says so.
 2. **`ATTACH`, types, and reading whole tables** in ranges of pages.
 3. **Conditions, `LIMIT` and `count(*)`,** with `EXPLAIN`. The random queries run over tables in PostgreSQL as well, and have to return the same as over files.

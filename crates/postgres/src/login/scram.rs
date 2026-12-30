@@ -6,7 +6,7 @@
 //! client: c=biws,r=<nonce><more>,p=<proof>           server: v=<its own proof>
 //! ```
 
-use crate::{Error, Result, error::broken};
+use crate::{Error, Result, Secret, error::broken};
 use aws_lc_rs::{constant_time::verify_slices_are_equal, digest, hmac, pbkdf2, rand};
 use base64::prelude::{BASE64_STANDARD, Engine};
 use std::num::NonZeroU32;
@@ -38,6 +38,34 @@ impl Bound {
     }
 }
 
+/// What the server wants to know, in its first message.
+pub struct Challenge<'a> {
+    all: &'a str,
+    nonce: &'a str,
+    pub salt: Vec<u8>,
+    pub rounds: NonZeroU32,
+}
+
+/// A password together with the salt of a server. That takes a while to calculate, and is the same for all connections.
+#[derive(Debug)]
+pub struct Salted {
+    salt: Vec<u8>,
+    rounds: NonZeroU32,
+    key: Secret,
+}
+
+impl Salted {
+    pub fn new(password: &Secret, salt: Vec<u8>, rounds: NonZeroU32) -> Salted {
+        let mut key = [0; KEY];
+        pbkdf2::derive(pbkdf2::PBKDF2_HMAC_SHA256, rounds, &salt, &normalized(password.bytes()), &mut key);
+        Salted { salt, rounds, key: Secret::new(key) }
+    }
+
+    pub fn is_for(&self, challenge: &Challenge) -> bool {
+        self.salt == challenge.salt && self.rounds == challenge.rounds
+    }
+}
+
 /// What's needed for the next message.
 pub struct Scram {
     bound: Bound,
@@ -63,14 +91,19 @@ impl Scram {
         format!("n=,r={}", self.nonce)
     }
 
+    /// Whether the password is [bound](Bound::To) to the connection.
+    pub fn is_bound(&self) -> bool {
+        matches!(self.bound, Bound::To(_))
+    }
+
     pub fn first(&self) -> String {
         self.bound.header().to_string() + &self.first_without_header()
     }
 
-    /// The last message, given the first one of the server.
-    pub fn last(&self, password: &[u8], first_of_server: &[u8]) -> Result<(String, Expected)> {
-        let Ok(first_of_server) = str::from_utf8(first_of_server) else { return broken("its answer for SCRAM isn't text") };
-        let mut parts = first_of_server.split(',');
+    /// Reads the first message of the server.
+    pub fn challenge<'a>(&self, first_of_server: &'a [u8]) -> Result<Challenge<'a>> {
+        let Ok(all) = str::from_utf8(first_of_server) else { return broken("its answer for SCRAM isn't text") };
+        let mut parts = all.split(',');
         let mut part = |name: &str| parts.next().and_then(|part| part.strip_prefix(name)).map_or_else(|| broken("its answer for SCRAM has another form"), Ok);
         let (nonce, salt, rounds) = (part("r=")?, part("s=")?, part("i=")?);
         if !nonce.starts_with(&self.nonce) || nonce.len() == self.nonce.len() {
@@ -80,9 +113,12 @@ impl Scram {
         if rounds.get() > MOST_ROUNDS {
             return Err(Error::Login(format!("the server wants {rounds} rounds for the password, which would take too long. We do up to {MOST_ROUNDS}")));
         }
-        let mut salted = [0; KEY];
-        pbkdf2::derive(pbkdf2::PBKDF2_HMAC_SHA256, rounds, &salt, &normalized(password), &mut salted);
-        let salted = hmac::Key::new(hmac::HMAC_SHA256, &salted);
+        Ok(Challenge { all, nonce, salt, rounds })
+    }
+
+    /// The last message.
+    pub fn last(&self, salted: &Salted, Challenge { all: first_of_server, nonce, .. }: &Challenge) -> (String, Expected) {
+        let salted = hmac::Key::new(hmac::HMAC_SHA256, salted.key.bytes());
         let client_key = hmac::sign(&salted, b"Client Key");
         let stored_key = hmac::Key::new(hmac::HMAC_SHA256, digest::digest(&digest::SHA256, client_key.as_ref()).as_ref());
         let server_key = hmac::Key::new(hmac::HMAC_SHA256, hmac::sign(&salted, b"Server Key").as_ref());
@@ -92,7 +128,7 @@ impl Scram {
         let all = format!("{},{first_of_server},{without_proof}", self.first_without_header());
         let signature = hmac::sign(&stored_key, all.as_bytes());
         let proof: Vec<u8> = client_key.as_ref().iter().zip(signature.as_ref()).map(|(key, signature)| key ^ signature).collect();
-        Ok((format!("{without_proof},p={}", BASE64_STANDARD.encode(proof)), Expected(hmac::sign(&server_key, all.as_bytes()))))
+        (format!("{without_proof},p={}", BASE64_STANDARD.encode(proof)), Expected(hmac::sign(&server_key, all.as_bytes())))
     }
 }
 
@@ -119,6 +155,13 @@ fn normalized(password: &[u8]) -> Vec<u8> {
 mod tests {
     use super::*;
 
+    fn last(scram: &Scram, password: &[u8], first_of_server: &[u8]) -> Result<(String, Expected)> {
+        let challenge = scram.challenge(first_of_server)?;
+        let salted = Salted::new(&Secret::new(password), challenge.salt.clone(), challenge.rounds);
+        assert!(salted.is_for(&challenge) && !format!("{salted:?}").contains(&format!("{:?}", salted.key.bytes())));
+        Ok(scram.last(&salted, &challenge))
+    }
+
     /// The example of RFC 7677, which has a name.
     #[test]
     fn known_exchange() {
@@ -127,7 +170,7 @@ mod tests {
         // Ours is without the name, so the proof is another one. It was calculated with Python's `hashlib` and `hmac`.
         let scram = Scram::with_nonce(Bound::No, nonce.into());
         assert_eq!(scram.first(), format!("n,,n=,r={nonce}"));
-        let (last, expected) = scram.last(b"pencil", first_of_server.as_bytes()).unwrap();
+        let (last, expected) = last(&scram, b"pencil", first_of_server.as_bytes()).unwrap();
         assert_eq!(last, "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p=qvT2SWdEH5Q06albL+hjSYuUhCG7VndFyzIb7CK4n9k=");
         expected.check(b"v=3HO6Qt1M4MKJrmlKaoOqLAI0/0TV0HZe7J9H3MBtSOg=").unwrap();
         for wrong in ["v=3HO6Qt1M4MKJrmlKaoOqLAI0/0TV0HZe7J9H3MBtSOA=", "v=", "e=other-error", "", "v=c2VjcmV0"] {
@@ -140,11 +183,11 @@ mod tests {
         let scram = Scram::with_nonce(Bound::Refused, "abc".into());
         assert_eq!(scram.first(), "y,,n=,r=abc");
         for answer in ["", "r=abc", "r=abcd,s=", "r=abc,s=AAAA,i=4096", "r=abd1,s=AAAA,i=4096", "r=abcd,s=AA!A,i=4096", "r=abcd,s=AAAA,i=0", "r=abcd,s=AAAA,i=-1", "r=abcd,s=AAAA,i=x", "m=x,r=abcd,s=AAAA,i=4096", "s=AAAA,r=abcd,i=4096"] {
-            assert!(matches!(scram.last(b"x", answer.as_bytes()), Err(Error::Broken(_))), "{answer}");
+            assert!(matches!(last(&scram, b"x", answer.as_bytes()), Err(Error::Broken(_))), "{answer}");
         }
-        assert!(matches!(scram.last(b"x", b"r=abcd,s=AAAA,i=4000000000"), Err(Error::Login(_))));
-        assert!(matches!(scram.last(b"x", b"r=abcd\xff,s=AAAA,i=1"), Err(Error::Broken(_))));
-        assert!(scram.last(b"x", b"r=abcd,s=AAAA,i=1,more=x").is_ok());
+        assert!(matches!(last(&scram, b"x", b"r=abcd,s=AAAA,i=4000000000"), Err(Error::Login(_))));
+        assert!(matches!(last(&scram, b"x", b"r=abcd\xff,s=AAAA,i=1"), Err(Error::Broken(_))));
+        assert!(last(&scram, b"x", b"r=abcd,s=AAAA,i=1,more=x").is_ok());
         // Two nonces are never the same.
         assert_ne!(Scram::new(Bound::No).first(), Scram::new(Bound::No).first());
     }

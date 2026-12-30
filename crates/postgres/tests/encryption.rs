@@ -2,10 +2,10 @@
 
 mod common;
 
-use common::{ENCODED, PASSWORD, Proxy, Server, open, settings, value};
-use postgres::{Connection, Environment, Error, Query, Result, Settings};
-use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command, sync::{Arc, LazyLock}, time::Duration};
-use tokio::{io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional}, net::{TcpListener, TcpStream}, time::sleep};
+use common::{ENCODED, PASSWORD, Postgres, Proxy, connect, open, settings, trips, value};
+use postgres::{Connection, Environment, Error, Query, Result, Server, Settings};
+use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command, sync::{Arc, LazyLock, Mutex}, time::Duration};
+use tokio::{io::{AsyncReadExt, AsyncWriteExt, copy, split}, net::{TcpListener, TcpStream}, time::sleep};
 use tokio_rustls::{
     TlsAcceptor, TlsConnector,
     rustls::{ServerConfig, crypto::aws_lc_rs::default_provider, pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject}},
@@ -63,24 +63,24 @@ fn make_certificates(folder: &Path) {
 }
 
 /// Like the versions before 18, it only takes P-256 for the keys of a connection.
-static SERVER: LazyLock<Option<Server>> = LazyLock::new(|| start("ssl_groups = 'prime256v1'"));
+static SERVER: LazyLock<Option<Postgres>> = LazyLock::new(|| start("ssl_groups = 'prime256v1'"));
 
-fn start(options: &str) -> Option<Server> {
+fn start(options: &str) -> Option<Postgres> {
     if Command::new("openssl").arg("version").output().is_err() {
         eprintln!("Left out, because there's no openssl for making certificates");
         return None;
     }
-    Server::start(&format!("ssl = on\nssl_cert_file = 'usual.crt'\nssl_key_file = 'usual.key'\n{options}"), make_certificates)
+    Postgres::start(&format!("ssl = on\nssl_cert_file = 'usual.crt'\nssl_key_file = 'usual.key'\n{options}"), make_certificates)
 }
 
 /// The same host with a name, and with settings.
-fn with(server: &Server, user: &str, host: &str, settings: &str) -> String {
+fn with(server: &Postgres, user: &str, host: &str, settings: &str) -> String {
     let password = if user == "trusted" { String::new() } else { format!(":{ENCODED}") };
     format!("postgres://{user}{password}@{host}/postgres?hostaddr=127.0.0.1&port={}&{settings}", server.port)
 }
 
 async fn attempt(url: &str) -> Result<Connection> {
-    let result = Connection::open(&settings(url)).await;
+    let result = connect(url).await;
     if let Err(error) = &result {
         assert!(!format!("{error} {error:?}").contains(PASSWORD), "{error}");
     }
@@ -94,7 +94,7 @@ async fn version(connection: &mut Connection) -> String {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn modes() {
-    let (Some(server), Some(without)) = (&*SERVER, Server::start("ssl = off", |_| {})) else { return };
+    let (Some(server), Some(without)) = (&*SERVER, Postgres::start("ssl = off", |_| {})) else { return };
     let tls = Ok("TLSv1.3");
     let [checked, checked_name] = ["verify-ca", "verify-full&host=db.test"].map(|mode| format!("{mode}&sslrootcert={}/root.crt", server.folder.display()));
     for (user, mode, expected, expected_without) in [
@@ -249,7 +249,7 @@ async fn certificates() {
         for mode in ["require", "verify-ca"] {
             // No name is checked in both of them.
             let settings = Settings::new(&with(&server, "scram", "nobody.test", &format!("sslmode={mode}")), "tests", &environment).unwrap();
-            let result = Connection::open(&settings).await.map(|_| ()).map_err(|error| error.to_string());
+            let result = Server::new(settings).unwrap().connect(&[]).await.map(|_| ()).map_err(|error| error.to_string());
             assert!(if is_right { result.is_ok() } else { result.as_ref().is_err_and(|error| error.contains("isn't from anybody in")) }, "{file}, {mode}: {result:?}");
         }
     }
@@ -276,6 +276,21 @@ async fn round_trips() {
         sleep(Duration::from_millis(50)).await;
         proxy.seen.take();
     }
+    // Together with a query, and then again when the server is known already. If we don't know yet who it is, it doesn't get the query before it has proven that.
+    // These numbers are in `docs/workdocs/postgresql.md`.
+    let root = format!("sslmode=verify-ca&sslrootcert={}/root.crt", server.folder.display());
+    for (user, settings, first, later) in [
+        ("trusted", "sslmode=require", 4, 2),
+        ("plain", "sslmode=require", 4, 2),
+        ("md5", "sslmode=require", 4, 3),
+        ("scram", "sslmode=require", 6, 3),
+        ("scram", &root, 5, 3),
+        ("scram", "sslmode=require&sslnegotiation=direct", 5, 3),
+        ("scram", "sslmode=require&ssl_max_protocol_version=TLSv1.2", 7, 4),
+    ] {
+        let url = with(server, user, "localhost", settings);
+        assert_eq!(trips(&proxy, server.port, &url).await, [(1, first), (1, later), (1, later)], "{user}, {settings}");
+    }
 }
 
 /// Somebody in between has a certificate of their own, and passes on everything else. Without a file, we can't know that it isn't the server, but the password only works for that certificate.
@@ -291,6 +306,8 @@ async fn somebody_in_between() {
     let client = tokio_rustls::rustls::ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions().unwrap().with_root_certificates(roots).with_no_client_auth();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let (own, port) = (listener.local_addr().unwrap().port(), server.port);
+    let read = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let seen = read.clone();
     tokio::spawn(async move {
         while let Ok((mut from, _)) = listener.accept().await {
             let mut to = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
@@ -299,16 +316,35 @@ async fn somebody_in_between() {
             to.write_all(&request).await.unwrap();
             to.read_exact(&mut answer).await.unwrap();
             from.write_all(&answer).await.unwrap();
-            let mut from = TlsAcceptor::from(Arc::new(config.clone())).accept(from).await.unwrap();
-            let mut to = TlsConnector::from(Arc::new(client.clone())).connect(ServerName::try_from("db.test").unwrap(), to).await.unwrap();
-            _ = copy_bidirectional(&mut from, &mut to).await;
+            let from = TlsAcceptor::from(Arc::new(config.clone())).accept(from).await.unwrap();
+            let to = TlsConnector::from(Arc::new(client.clone())).connect(ServerName::try_from("db.test").unwrap(), to).await.unwrap();
+            let ((mut from_client, mut to_client), (mut from_server, mut to_server)) = (split(from), split(to));
+            let there = async {
+                let mut buffer = vec![0; 10_000];
+                while let Ok(count @ 1..) = from_client.read(&mut buffer).await {
+                    seen.lock().unwrap().extend(&buffer[..count]);
+                    to_server.write_all(&buffer[..count]).await.unwrap();
+                }
+            };
+            tokio::select! {
+                _ = there => {}
+                _ = copy(&mut from_server, &mut to_client) => {}
+            }
         }
     });
     let through = |settings: &str| with(server, "scram", "db.test", settings).replace(&port.to_string(), &own.to_string());
-    let error = attempt(&through("sslmode=require")).await.err().unwrap();
+    let remote = Server::new(settings(&through("sslmode=require"))).unwrap();
+    let error = remote.connect(&[Query::new("SELECT 'something private'")]).await.err().unwrap();
     assert!(matches!(&error, Error::Server(error) if error.message.contains("SCRAM channel binding check failed")), "{error}");
+    // They could read our name, but not what we want to know.
+    let has = |text: &str| read.lock().unwrap().windows(text.len()).any(|window| window == text.as_bytes());
+    assert!(has("SCRAM-SHA-256-PLUS") && !has("private"));
     // That's what it protects from.
-    attempt(&through("sslmode=require&channel_binding=disable")).await.unwrap();
+    let remote = Server::new(settings(&through("sslmode=require&channel_binding=disable"))).unwrap();
+    // The second time, it has to ask for encryption again, because this one hasn't said that it can start directly. Servers before version 17 don't either.
+    for _ in 0..2 {
+        remote.connect(&[]).await.unwrap();
+    }
     let error = attempt(&through(&format!("sslmode=verify-ca&sslrootcert={}/root.crt", server.folder.display()))).await.err().unwrap();
     assert!(error.to_string().contains("it isn't in `"), "{error}");
 }

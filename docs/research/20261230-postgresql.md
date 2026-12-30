@@ -65,6 +65,8 @@ CPU seconds of our own process for 6M rows, without the kernel:
 - **`tokio-postgres` makes an object for each row,** which costs more than reading all of its values.
 - **It would add 0.8 MB** to a small program with the runtime and the TLS library that we have, and 50 more crates. Our tool has 41 MB. (Both without debug information)
 - **Encryption** costs little: AES-128-GCM runs at 5.6 GB/s for each core here, so 1.2 GB take 0.2 s on each side. (`openssl speed`)
+- **The finished client** takes 0.13 s for 6M rows with 5 columns (335 MB) until they're in buffers, over a socket and with the kernel. That's another table than above. Over TCP, it's 0.13 to 0.17, and with TLS 0.24 to 0.26. So nearly all of it is the kernel, and encryption takes 0.1 s.
+- **PgBouncer 1.25.1 takes everything that we send early:** the first queries together with the last message of logging in, and for later connections also the password together with the first message. That's with SCRAM, MD5, plain passwords and none, with and without TLS, and in both `session` and `transaction` mode. It also knows how to start TLS without asking. So it needs as few [round trips](../workdocs/postgresql.md#connecting) as PostgreSQL itself. Other programs of this kind weren't tried.
 
 ## Conditions, and when an index is better
 

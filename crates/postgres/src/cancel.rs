@@ -1,4 +1,4 @@
-use crate::{Error, Result, Secret, connect::Route, messages::write_without_kind};
+use crate::{Error, Result, Secret, route::Route, messages::write_without_kind};
 use std::time::Duration;
 use tokio::{io::{AsyncReadExt, AsyncWriteExt}, time::timeout};
 

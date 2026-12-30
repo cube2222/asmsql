@@ -2,17 +2,17 @@
 
 mod common;
 
-use common::{ENCODED, PASSWORD, Proxy, Server, ask, open, settings, until, value};
-use postgres::{Connection, Error, Event, Format, Parameter, Query, Transaction};
-use std::{sync::LazyLock, time::{Duration, Instant}};
+use common::{ENCODED, PASSWORD, Postgres, Proxy, ask, connect, open, settings, trips, until, value};
+use postgres::{Connection, Error, Event, Format, Parameter, Query, Server, Transaction};
+use std::{fs, sync::LazyLock, time::{Duration, Instant}};
 use tokio::time::{sleep, timeout};
 
 /// Without TLS.
-static SERVER: LazyLock<Option<Server>> = LazyLock::new(|| Server::start("ssl = off", |_| {}));
+static SERVER: LazyLock<Option<Postgres>> = LazyLock::new(|| Postgres::start("ssl = off", |_| {}));
 
 /// None of them may have a password in it.
 async fn refused(url: &str) -> Error {
-    let error = Connection::open(&settings(url)).await.err().unwrap_or_else(|| panic!("{url} works"));
+    let error = connect(url).await.err().unwrap_or_else(|| panic!("{url} works"));
     let texts = format!("{error} {error:?}");
     assert!(!texts.contains(PASSWORD) && !texts.contains(ENCODED) && !texts.contains("wrong-one"), "{texts}");
     error
@@ -88,12 +88,76 @@ async fn round_trips() {
             proxy.seen.take();
         }
     }
+    // Together with a query, and then again when the server is known already. These numbers are in `docs/workdocs/postgresql.md`.
+    for (user, first, later) in [("trusted", 2, 1), ("plain", 2, 1), ("md5", 2, 2), ("scram", 3, 2)] {
+        for (mode, more) in [("disable", 0), ("prefer", 1)] {
+            let url = format!("{}?sslmode={mode}", server.url(user));
+            assert_eq!(trips(&proxy, server.port, &url).await, [(1, first + more), (1, later), (1, later)], "{user}, {mode}");
+        }
+    }
     let mut connection = open(&through("trusted", "disable")).await;
     proxy.seen.take();
     let queries = ["BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY", "SELECT pg_export_snapshot()", "SELECT oid, relname FROM pg_class", "COMMIT"].map(Query::new);
     connection.send(&queries).unwrap();
     assert_eq!(connection.tables(100 << 20).await.unwrap().len(), 4);
     assert_eq!(proxy.seen.take(), (0, 1));
+}
+
+/// What we know about the server isn't true anymore, so it has to be done step by step.
+#[tokio::test(flavor = "multi_thread")]
+async fn servers_that_change() {
+    let Some(postgres) = Postgres::start("ssl = off", |_| {}) else { return };
+    let mut control = open(&postgres.local_url("trusted")).await;
+    let mut change = async |login: &str| {
+        let loaded = "SELECT pg_conf_load_time()::text";
+        let before = value(&mut control, loaded).await;
+        fs::write(postgres.folder.join("pg_hba.conf"), format!("local all trusted trust\nhost all scram 127.0.0.1/32 {login}\n")).unwrap();
+        value(&mut control, "SELECT pg_reload_conf()").await;
+        until("the server should read its settings again", async || value(&mut open(&postgres.local_url("trusted")).await, loaded).await != before).await;
+    };
+    let five = [Query::new("SELECT 5").as_text()];
+    let ways = ["trust", "password", "scram-sha-256"];
+    for before in ways {
+        for after in ways.into_iter().filter(|after| *after != before) {
+            let server = Server::new(settings(&postgres.url("scram"))).unwrap();
+            for login in [before, after, before] {
+                change(login).await;
+                let mut connection = server.connect(&five).await.unwrap_or_else(|error| panic!("{before}, {after}: {error}"));
+                assert_eq!(connection.tables(1000).await.unwrap()[0].rows, [[Some(b"5".to_vec())]], "{before}, {after}");
+            }
+        }
+    }
+    let server = Server::new(settings(&postgres.url("scram"))).unwrap();
+    let mut connection = server.connect(&five).await.unwrap();
+    connection.tables(1000).await.unwrap();
+    change("scram-sha-256").await;
+    // The same password has another salt now.
+    let set = |password: &str| format!("ALTER USER scram PASSWORD '{password}'");
+    ask(&mut open(&postgres.local_url("trusted")).await, &set(PASSWORD)).await.unwrap();
+    server.connect(&five).await.unwrap().tables(1000).await.unwrap();
+    ask(&mut open(&postgres.local_url("trusted")).await, &set("another")).await.unwrap();
+    assert!(matches!(server.connect(&five).await, Err(Error::Server(error)) if error.code == "28P01"));
+    // Queries that go out early and take long, with others after them.
+    let server = Server::new(settings(&(postgres.url("scram") + "?sslmode=disable"))).unwrap();
+    ask(&mut open(&postgres.local_url("trusted")).await, &set(PASSWORD)).await.unwrap();
+    for first in ["SELECT 5, pg_sleep(0.5)", "SELECT 5 / (random() * 0)::int, pg_sleep(0.5)", "SELECT 5"] {
+        let mut connection = server.connect(&[Query::new(first).as_text()]).await.unwrap();
+        connection.send(&[Query::new("SELECT 7").as_text()]).unwrap();
+        let result = connection.tables(1000).await;
+        assert!(if first.contains('/') { result.is_err() } else { result.unwrap()[0].rows[0][0] == Some(b"5".to_vec()) }, "{first}");
+        assert!(!connection.is_idle());
+        assert_eq!(connection.tables(1000).await.unwrap()[0].rows, [[Some(b"7".to_vec())]], "{first}");
+        assert!(connection.is_idle());
+        assert_eq!(value(&mut connection, "SELECT 8").await, "8");
+    }
+    // Errors of the first queries are like all others.
+    let server = Server::new(settings(&postgres.local_url("trusted"))).unwrap();
+    for _ in 0..2 {
+        let mut connection = server.connect(&[Query::new("SELECT 1 / 0"), Query::new("SELECT 5")]).await.unwrap();
+        assert!(matches!(connection.tables(1000).await, Err(Error::Server(error)) if error.code == "22012"));
+        assert_eq!(value(&mut connection, "SELECT 1").await, "1");
+    }
+    assert!(matches!(server.connect(&[Query::new("\0")]).await, Err(Error::Settings(_))));
 }
 
 #[tokio::test]
